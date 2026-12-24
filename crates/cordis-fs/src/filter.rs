@@ -76,6 +76,12 @@ impl CompiledWatchFilter {
     });
     Ok(Self::Patterns(pred))
   }
+  pub fn may_match(&self, rel: &str) -> bool {
+    match self {
+      Self::Patterns(p) => p(rel, true),
+      Self::Predicate(_) => true,
+    }
+  }
   pub fn matches(&self, rel: &str, is_dir: bool) -> bool {
     match self {
       Self::Patterns(p) => p(rel, is_dir),

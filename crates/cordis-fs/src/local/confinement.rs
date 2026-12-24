@@ -145,16 +145,28 @@ pub(super) fn open_parent_nofollow<'a>(root: &'a Path, url: &Url, op: Op) -> FsR
   Ok((dir, name.to_os_string(), par))
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct FileRootIdentity {
+  pub(super) root: PathBuf,
+  pub(super) canon_path: PathBuf,
+  #[cfg(unix)]
+  pub(super) parent_dev_ino: (u64, u64),
+}
+impl FileRootIdentity {
+  pub(super) fn is_still_valid(&self, dir: &CapDir, name: &OsStr) -> bool {
+    let Some(par) = self.root.parent() else { return false };
+    self.canon_path.parent().is_some_and(|cp| {
+      dir_is_live(
+        dir, par, cp, #[cfg(unix)]
+        self.parent_dev_ino,
+      )
+    }) && !dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink())
+  }
+}
+
 pub(super) enum ConfinedRoot {
   Dir(Arc<ConfinedDir>),
-  File {
-    root: PathBuf,
-    dir: CapDir,
-    name: OsString,
-    canon_path: PathBuf,
-    #[cfg(unix)]
-    parent_dev_ino: (u64, u64),
-  },
+  File { identity: FileRootIdentity, dir: CapDir, name: OsString },
 }
 impl ConfinedRoot {
   pub(super) fn open(root: &Path, cache: Option<&RootCache>, url: &Url, op: Op, allow_missing: bool) -> FsResult<Self> {
@@ -167,12 +179,14 @@ impl ConfinedRoot {
         let parent_dev_ino = verify_dir_identity(&dir, par, &canon_path, url, op, "confinement parent changed")?;
         canon_path.push(decode_os(&name, url)?);
         Ok(Self::File {
-          root: root.to_path_buf(),
+          identity: FileRootIdentity {
+            root: root.to_path_buf(),
+            canon_path,
+            #[cfg(unix)]
+            parent_dev_ino,
+          },
           dir,
           name,
-          canon_path,
-          #[cfg(unix)]
-          parent_dev_ino,
         })
       }
       Err(e) => Err(e),
@@ -186,23 +200,10 @@ impl ConfinedRoot {
         }
         Ok(())
       }
-      Self::File {
-        root,
-        dir,
-        name,
-        canon_path,
-        #[cfg(unix)]
-        parent_dev_ino,
-      } => {
-        let par = root.parent().ok_or_else(|| denied(url, "no parent"))?;
-        let live = canon_path.parent().is_some_and(|cp| {
-          dir_is_live(
-            dir, par, cp, #[cfg(unix)]
-            *parent_dev_ino,
-          )
-        }) && !dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink());
-        if !live {
-          *self = Self::open(root, None, url, Op::Other, false)?;
+      Self::File { identity, dir, name } => {
+        if !identity.is_still_valid(dir, name) {
+          let root = identity.root.clone();
+          *self = Self::open(&root, None, url, Op::Other, false)?;
         }
         Ok(())
       }
@@ -222,7 +223,7 @@ impl ConfinedRoot {
           }
         }
       }
-      Self::File { root, dir, name, canon_path, .. } => (p == root || p == canon_path).then(|| dir.symlink_metadata(name).ok()).flatten()?,
+      Self::File { identity, dir, name } => (p == identity.root || p == identity.canon_path).then(|| dir.symlink_metadata(name).ok()).flatten()?,
     };
     Some((m.is_file(), m.is_dir(), m.file_type().is_symlink()))
   }
@@ -233,13 +234,13 @@ impl ConfinedRoot {
         let Ok((rr, _, meta)) = vd.resolve_rel(&rel, false, url, false) else { return false };
         meta.map_or_else(|| cap_meta(&vd.dir, &rr, true).is_ok_and(|m| m.is_dir()), |m| m.is_dir())
       }
-      Self::File { root, dir, name, canon_path, .. } => (p == root || p == canon_path) && dir.metadata(name).is_ok_and(|m| m.is_dir()),
+      Self::File { identity, dir, name } => (p == identity.root || p == identity.canon_path) && dir.metadata(name).is_ok_and(|m| m.is_dir()),
     }
   }
   pub(super) fn resolve_path_buf(&self, p: &Path, url: &Url, deep_missing: bool) -> FsResult<PathBuf> {
     match self {
       Self::Dir(vd) => Ok(vd.canon_root.join(vd.resolve_rel(&vd.rel_for(p, url)?, false, url, deep_missing)?.0)),
-      Self::File { root, .. } => resolve_realpath_sync(p, false, Some(root), None, url, deep_missing).and_then(|u| u.to_file_path().map_err(|()| inv(url, "invalid path"))),
+      Self::File { identity, .. } => resolve_realpath_sync(p, false, Some(&identity.root), None, url, deep_missing).and_then(|u| u.to_file_path().map_err(|()| inv(url, "invalid path"))),
     }
   }
 }
@@ -497,9 +498,9 @@ pub(super) fn resolve_realpath_sync(path: &Path, trailing: bool, root: Option<&P
         let (cur_rel, trail_u, _) = vd.resolve_rel(&rel, trailing, url, deep_missing)?;
         path_to_url(&vd.canon_root.join(&cur_rel), trail_u, url)
       }
-      Ok(ConfinedRoot::File { canon_path, .. }) => {
+      Ok(ConfinedRoot::File { identity, .. }) => {
         ensure(rel.as_os_str().is_empty() && !trailing, || not_dir(url))?;
-        path_to_url(&canon_path, false, url)
+        path_to_url(&identity.canon_path, false, url)
       }
       Err(e) if e.code == FsErrorCode::NotFound => {
         let (cur, root_missing) = walk_missing_ancestors(rp, url)?;

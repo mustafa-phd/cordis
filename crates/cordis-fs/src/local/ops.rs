@@ -399,9 +399,9 @@ pub(super) fn resolve_and_stat_with_root(url: &Url, opened: Option<(&Path, Resul
   let rel = clean_rel(rp, &e, url)?;
   match res {
     Err(err) => Err(fserr(err.code, url, err.message.clone())),
-    Ok(ConfinedRoot::File { dir, name, canon_path, .. }) => {
+    Ok(ConfinedRoot::File { identity, dir, name }) => {
       ensure(rel.as_os_str().is_empty() && !t, || not_dir(url))?;
-      let canonical = path_to_url(canon_path, false, url)?;
+      let canonical = path_to_url(&identity.canon_path, false, url)?;
       let m = (if fl { dir.metadata(name) } else { dir.symlink_metadata(name) }).map_err(|err| err_for(true, err, &canonical, Op::Other))?;
       Ok(ResolveAndStatResult { stats: cap_to_stats(&m), url: canonical })
     }

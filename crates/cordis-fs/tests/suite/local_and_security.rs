@@ -968,3 +968,256 @@ async fn cross_mount_local_rename_partial_file_cleanup_and_empty_dir() {
   assert!(dir.join("src_mount/dir_fail/x.txt").exists());
   assert_eq!(fs.read_text(dir.url("dst_mount/plain_file")).await.unwrap(), "not-a-dir");
 }
+
+#[tokio::test]
+async fn local_watcher_fifo_debounce_compaction_and_excluded_subtree_filtering() {
+  use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+  };
+
+  // 1. Rapid repeated writes to one file coalesce and trigger stale-generation compaction while
+  //    preserving delivery for all distinct files.
+  let dir = TestDir::new("watch-fifo-debounce");
+  let fs = confined_local_fs(&dir.url(""), FsPermissionSet::ALL);
+  let watcher = fs.watch_with(dir.url(""), WatchOptions { debounce_ms: Some(25), filter: None }).unwrap();
+  let (mut stream, _unsub) = watch_rx(&watcher);
+  wait_ready(&watcher).await;
+
+  dir.write("first.txt", "1");
+  for i in 0..300 {
+    dir.write("hot.txt", format!("v{i}"));
+  }
+  dir.write("second.txt", "2");
+
+  let (mut saw_first, mut saw_hot, mut saw_second) = (false, false, false);
+  let _ = next_matching_event(
+    &mut stream,
+    Duration::from_secs(3),
+    |_| {},
+    |e| {
+      if e.url.as_str().ends_with("/first.txt") {
+        saw_first = true;
+      } else if e.url.as_str().ends_with("/hot.txt") {
+        saw_hot = true;
+      } else if e.url.as_str().ends_with("/second.txt") {
+        saw_second = true;
+      }
+      saw_first && saw_hot && saw_second
+    },
+  )
+  .await;
+  assert!(saw_first && saw_hot && saw_second, "expected all debounced files (first={saw_first}, hot={saw_hot}, second={saw_second})");
+  watcher.dispose();
+
+  // 2. Confined watcher with WatchFilter::Patterns(["src/**"]) discards excluded target/ bursts
+  //    in memory without leaking events and still delivers src/ events and blocks symlink escapes.
+  let fdir = TestDir::new("watch-excluded-subtree");
+  fdir.mkdir("src");
+  fdir.mkdir("target");
+  let outside = TestDir::new("watch-excluded-outside");
+  outside.write("secret.txt", "classified");
+  let ffs = confined_local_fs(&fdir.url(""), FsPermissionSet::ALL);
+  let fwatch = ffs.watch_with(fdir.url(""), WatchOptions { debounce_ms: Some(15), filter: Some(WatchFilter::Patterns(vec!["src/**".into()])) }).unwrap();
+  let (mut fstream, _funsub) = watch_rx(&fwatch);
+  wait_ready(&fwatch).await;
+
+  for i in 0..100 {
+    fdir.write(&format!("target/build_{i}.o"), "obj");
+  }
+  #[cfg(unix)]
+  fdir.symlink(outside.join("secret.txt"), "src/escape_link");
+  fdir.write("src/sentinel.rs", "fn main() {}");
+
+  let mut leaked_excluded = false;
+  let mut leaked_escape = false;
+  let hit = next_matching_event(
+    &mut fstream,
+    Duration::from_secs(3),
+    |e| {
+      if e.url.as_str().contains("/target/") {
+        leaked_excluded = true;
+      }
+      if e.url.as_str().ends_with("/escape_link") || e.url.as_str().contains("secret.txt") {
+        leaked_escape = true;
+      }
+    },
+    |e| e.url.as_str().ends_with("/src/sentinel.rs"),
+  )
+  .await;
+  assert!(hit.is_some(), "expected sentinel event under src/");
+  assert!(!leaked_excluded, "excluded target/ events must not be emitted");
+  assert!(!leaked_escape, "escaping symlink under src/ must not be emitted");
+  fwatch.dispose();
+
+  // 3. WatchFilter::Predicate must never be invoked with is_dir=true for regular files.
+  let pdir = TestDir::new("watch-predicate-isdir");
+  pdir.mkdir("sub");
+  let pfs = confined_local_fs(&pdir.url(""), FsPermissionSet::ALL);
+  let wrong_file_flag = Arc::new(AtomicBool::new(false));
+  let wrong_clone = Arc::clone(&wrong_file_flag);
+  let pwatch = pfs
+    .watch_with(
+      pdir.url(""),
+      WatchOptions {
+        debounce_ms: Some(15),
+        filter: Some(WatchFilter::Predicate(Arc::new(move |rel, is_dir| {
+          if rel == "sub/plain.txt" && is_dir {
+            wrong_clone.store(true, Ordering::Release);
+          }
+          is_dir || rel.ends_with(".txt")
+        }))),
+      },
+    )
+    .unwrap();
+  let (mut pstream, _punsub) = watch_rx(&pwatch);
+  wait_ready(&pwatch).await;
+
+  pdir.write("sub/plain.txt", "hello");
+  let phit = next_matching_event(&mut pstream, Duration::from_secs(3), |_| {}, |e| e.url.as_str().ends_with("/sub/plain.txt")).await;
+  assert!(phit.is_some(), "expected predicate-matched file event");
+  assert!(!wrong_file_flag.load(Ordering::Acquire), "predicate must not receive is_dir=true for a regular file");
+  pwatch.dispose();
+}
+
+#[tokio::test]
+async fn atomic_write_rejects_mid_stream_root_rotation_for_subdir_and_file_roots() {
+  use cordis_fs::{FsProvider, OpContext};
+  use futures_util::stream;
+  use tokio::sync::oneshot;
+
+  fn gated_stream(payload: &'static [u8]) -> (cordis_fs::ByteStream, oneshot::Receiver<()>, oneshot::Sender<()>) {
+    let (opened_tx, opened_rx) = oneshot::channel();
+    let (proceed_tx, proceed_rx) = oneshot::channel();
+    let body: cordis_fs::ByteStream = Box::pin(stream::once(async move {
+      let _ = opened_tx.send(());
+      let _ = proceed_rx.await;
+      Ok(payload.to_vec())
+    }));
+    (body, opened_rx, proceed_tx)
+  }
+
+  fn has_temp_files(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| e.file_name().to_str().is_some_and(cordis_fs::is_temporary_file))
+  }
+
+  // 1. Subdirectory non-exclusive atomic write with mid-stream root rotation.
+  {
+    let parent = TestDir::new("atomic-midstream-subdir");
+    parent.mkdir("root/sub");
+    let fs = confined_local_fs(&parent.url("root/"), FsPermissionSet::ALL);
+    let (body, opened_rx, proceed_tx) = gated_stream(b"non-exclusive-payload");
+    let target_url = parent.url("root/sub/out.txt");
+    let write_task = tokio::spawn({
+      let fs = fs.clone();
+      let u = target_url.clone();
+      async move { fs.write_file_with(u, body, WriteOptions { atomic: true, exclusive: false, ..Default::default() }).await }
+    });
+    opened_rx.await.unwrap();
+    std::fs::rename(parent.join("root"), parent.join("root_old")).unwrap();
+    std::fs::create_dir_all(parent.join("root/sub")).unwrap();
+    proceed_tx.send(()).unwrap();
+
+    let err = write_task.await.unwrap().unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    assert!(!parent.join("root_old/sub/out.txt").exists(), "rotated-out subdir must not receive committed file");
+    assert!(!parent.join("root/sub/out.txt").exists(), "new root subdir must not receive stale file");
+    assert!(!has_temp_files(&parent.join("root_old/sub")), "temp file must be cleaned up on commit denial");
+  }
+
+  // 2. Subdirectory exclusive atomic write with mid-stream root rotation.
+  {
+    let parent = TestDir::new("atomic-midstream-subdir-excl");
+    parent.mkdir("root/sub");
+    let fs = confined_local_fs(&parent.url("root/"), FsPermissionSet::ALL);
+    let (body, opened_rx, proceed_tx) = gated_stream(b"exclusive-payload");
+    let target_url = parent.url("root/sub/excl.txt");
+    let write_task = tokio::spawn({
+      let fs = fs.clone();
+      let u = target_url.clone();
+      async move { fs.write_file_with(u, body, WriteOptions { atomic: true, exclusive: true, ..Default::default() }).await }
+    });
+    opened_rx.await.unwrap();
+    std::fs::rename(parent.join("root"), parent.join("root_old")).unwrap();
+    std::fs::create_dir_all(parent.join("root/sub")).unwrap();
+    proceed_tx.send(()).unwrap();
+
+    let err = write_task.await.unwrap().unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    assert!(!parent.join("root_old/sub/excl.txt").exists(), "rotated-out subdir must not receive exclusive file");
+    assert!(!parent.join("root/sub/excl.txt").exists());
+    assert!(!has_temp_files(&parent.join("root_old/sub")), "temp file must be cleaned up on exclusive commit denial");
+  }
+
+  // 3. Single-file confinement root with mid-stream parent rotation.
+  {
+    let parent = TestDir::new("atomic-midstream-fileroot");
+    let target_path = parent.write("root/target.txt", "original");
+    let file_url = parent.url("root/target.txt");
+    let local = std::sync::Arc::new(LocalFs::new());
+    let (body, opened_rx, proceed_tx) = gated_stream(b"rotated-file-root");
+    let write_task = tokio::spawn({
+      let local = std::sync::Arc::clone(&local);
+      let u = file_url.clone();
+      let ctx = OpContext::confined(target_path);
+      async move { local.write(u, body, WriteOptions { atomic: true, ..Default::default() }, &ctx).await }
+    });
+    opened_rx.await.unwrap();
+    std::fs::rename(parent.join("root"), parent.join("root_old")).unwrap();
+    std::fs::create_dir(parent.join("root")).unwrap();
+    proceed_tx.send(()).unwrap();
+
+    let err = write_task.await.unwrap().unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    assert_eq!(std::fs::read_to_string(parent.join("root_old/target.txt")).unwrap(), "original");
+    assert!(!has_temp_files(&parent.join("root_old")));
+  }
+
+  #[cfg(unix)]
+  {
+    // 4a. Symlink-replaced directory root during subdirectory atomic write.
+    let parent = TestDir::new("atomic-midstream-sym-dir");
+    let outside = TestDir::new("atomic-midstream-sym-out");
+    outside.mkdir("sub");
+    parent.mkdir("root/sub");
+    let fs = confined_local_fs(&parent.url("root/"), FsPermissionSet::ALL);
+    let (body, opened_rx, proceed_tx) = gated_stream(b"pwn-subdir");
+    let write_task = tokio::spawn({
+      let fs = fs.clone();
+      let u = parent.url("root/sub/pwn.txt");
+      async move { fs.write_file_with(u, body, WriteOptions { atomic: true, ..Default::default() }).await }
+    });
+    opened_rx.await.unwrap();
+    std::fs::rename(parent.join("root"), parent.join("root_old")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), parent.join("root")).unwrap();
+    proceed_tx.send(()).unwrap();
+
+    let err = write_task.await.unwrap().unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    assert!(!outside.join("sub/pwn.txt").exists());
+    assert!(!parent.join("root_old/sub/pwn.txt").exists());
+
+    // 4b. Symlink-replaced single-file confinement root mid-stream.
+    let fparent = TestDir::new("atomic-midstream-sym-file");
+    let foutside = TestDir::new("atomic-midstream-sym-file-out");
+    foutside.write("secret.txt", "keep-secret");
+    let target_path = fparent.write("root/target.txt", "orig");
+    let file_url = fparent.url("root/target.txt");
+    let local = std::sync::Arc::new(LocalFs::new());
+    let (body, opened_rx, proceed_tx) = gated_stream(b"pwn-file");
+    let write_task = tokio::spawn({
+      let local = std::sync::Arc::clone(&local);
+      let u = file_url.clone();
+      let ctx = OpContext::confined(target_path);
+      async move { local.write(u, body, WriteOptions { atomic: true, ..Default::default() }, &ctx).await }
+    });
+    opened_rx.await.unwrap();
+    std::fs::remove_file(fparent.join("root/target.txt")).unwrap();
+    std::os::unix::fs::symlink(foutside.join("secret.txt"), fparent.join("root/target.txt")).unwrap();
+    proceed_tx.send(()).unwrap();
+
+    let err = write_task.await.unwrap().unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    assert_eq!(std::fs::read_to_string(foutside.join("secret.txt")).unwrap(), "keep-secret");
+  }
+}

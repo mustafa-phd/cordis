@@ -1,5 +1,5 @@
 use super::{
-  confinement::{CapHandle, ConfinedRoot, RootCache, clean_rel, resolve_realpath_sync},
+  confinement::{CapHandle, ConfinedDir, ConfinedRoot, FileRootIdentity, RootCache, clean_rel, resolve_realpath_sync},
   io_util::{Op, cap_to_stats, classify_io, denied, err_for, io_err, is_dir_err, mismatch, not_dir, to_path},
   ops::resolve_symlink_parent,
   safe_open::SafeOpenOptions,
@@ -53,10 +53,19 @@ pub(super) struct GuardedFile {
   pub(super) file: std::fs::File,
   _guard: Arc<TempFileGuard>,
 }
+enum AtomicRoot {
+  Dir(Arc<ConfinedDir>),
+  File(FileRootIdentity),
+}
 pub(super) struct AtomicTempTarget {
   guard: Arc<TempFileGuard>,
   leaf: OsString,
-  pub(super) is_conf: bool,
+  conf_root: Option<AtomicRoot>,
+}
+impl AtomicTempTarget {
+  pub(super) fn is_conf(&self) -> bool {
+    self.conf_root.is_some()
+  }
 }
 fn stat_leaf_opt(dir: &CapDir, leaf: &OsStr, is_conf: bool, url: &Url) -> FsResult<Option<Stats>> {
   match dir.symlink_metadata(leaf) {
@@ -70,12 +79,12 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
     Some(exp) if e.code == FsErrorCode::NotFound => mismatch(url, exp, "no entry"),
     _ => e,
   };
-  let (parent_handle, leaf, is_conf) = if let Some(rp) = root {
+  let (parent_handle, leaf, conf_root) = if let Some(rp) = root {
     let rel = clean_rel(rp, path, url)?;
     match ConfinedRoot::open(rp, cache, url, Op::Mut, rel.as_os_str().is_empty()).map_err(&map_miss)? {
-      ConfinedRoot::File { dir, name, .. } => {
+      ConfinedRoot::File { identity, dir, name } => {
         ensure(rel.as_os_str().is_empty(), || not_dir(url))?;
-        (CapHandle::Owned(dir), name, true)
+        (CapHandle::Owned(dir), name, Some(AtomicRoot::File(identity)))
       }
       ConfinedRoot::Dir(vd) => {
         ensure(!rel.as_os_str().is_empty(), || is_dir_err(url))?;
@@ -89,7 +98,7 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
           let h = if pr.as_os_str().is_empty() { CapHandle::Cached(Arc::clone(&vd)) } else { CapHandle::Owned(vd.dir.open_dir(pr).map_err(|e| map_miss(err_for(true, e, url, Op::Mut)))?) };
           (h, leaf)
         };
-        (h, leaf, true)
+        (h, leaf, Some(AtomicRoot::Dir(vd)))
       }
     }
   } else {
@@ -99,8 +108,9 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
       path.to_path_buf()
     };
     let (par, leaf) = (dp.parent().ok_or_else(|| is_dir_err(url))?, dp.file_name().ok_or_else(|| is_dir_err(url))?.to_os_string());
-    (CapHandle::Owned(CapDir::open_ambient_dir(par, ambient_authority()).map_err(|e| map_miss(io_err(e, url, Op::Mut)))?), leaf, false)
+    (CapHandle::Owned(CapDir::open_ambient_dir(par, ambient_authority()).map_err(|e| map_miss(io_err(e, url, Op::Mut)))?), leaf, None)
   };
+  let is_conf = conf_root.is_some();
   let existing = stat_leaf_opt(&parent_handle, &leaf, is_conf, url)?;
   if let Some(ref exp) = opts.if_match {
     match_version(url, existing.as_ref(), exp, "local")?;
@@ -127,24 +137,27 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
   if let Some(m) = target_mode {
     gf.file.set_permissions(std::fs::Permissions::from_mode(m & 0o7777)).map_err(|e| err_for(is_conf, e, url, Op::Mut))?;
   }
-  Ok((gf, AtomicTempTarget { guard, leaf, is_conf }))
+  Ok((gf, AtomicTempTarget { guard, leaf, conf_root }))
 }
 pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: AtomicTempTarget, url: &Url, opts: &WriteOptions) -> FsResult<()> {
-  flush_file(&mut gf.file, tail, opts.sync).map_err(|e| err_for(target.is_conf, e, url, Op::Mut))?;
+  let is_conf = target.is_conf();
+  flush_file(&mut gf.file, tail, opts.sync).map_err(|e| err_for(is_conf, e, url, Op::Mut))?;
   drop(gf);
   let pdir = &*target.guard.parent;
-  if target.is_conf {
-    if let CapHandle::Cached(ref vd) = target.guard.parent {
-      ensure(vd.is_still_valid(), || denied(url, "confinement root changed"))?;
-    }
+  if let Some(ref root) = target.conf_root {
+    let valid = match root {
+      AtomicRoot::Dir(vd) => vd.is_still_valid(),
+      AtomicRoot::File(id) => id.is_still_valid(pdir, &target.leaf),
+    };
+    ensure(valid, || denied(url, "confinement root changed"))?;
     #[cfg(unix)]
     ensure(pdir.dir_metadata().is_ok_and(|m| m.nlink() > 0), || denied(url, "confinement root unlinked"))?;
   }
   if let Some(ref exp) = opts.if_match {
-    match_version(url, stat_leaf_opt(pdir, &target.leaf, target.is_conf, url)?.as_ref(), exp, "local")?;
+    match_version(url, stat_leaf_opt(pdir, &target.leaf, is_conf, url)?.as_ref(), exp, "local")?;
   }
   if opts.exclusive {
-    pdir.hard_link(&target.guard.temp_name, pdir, &target.leaf).map_err(|e| err_for(target.is_conf, e, url, Op::Mut))?;
+    pdir.hard_link(&target.guard.temp_name, pdir, &target.leaf).map_err(|e| err_for(is_conf, e, url, Op::Mut))?;
     let _ = pdir.remove_file(&target.guard.temp_name);
     target.guard.committed.store(true, Ordering::Release);
     return Ok(());
@@ -157,7 +170,7 @@ pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: Atomi
       }
       Err(e) => {
         let retry = classify_io(&e, Op::DirMut) == FsErrorCode::Busy;
-        Err((err_for(target.is_conf, e, url, Op::DirMut), retry))
+        Err((err_for(is_conf, e, url, Op::DirMut), retry))
       }
     },
     |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
