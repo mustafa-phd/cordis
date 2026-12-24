@@ -280,10 +280,14 @@ fn find_raw_tag_close_handles_quotes_comments_and_double_escaped_scripts() {
   }
   for unclosed in [
     "var x = 1;", "<!-- unclosed escaped comment", "<!-- <script> unclosed double-escaped", "<!-- <SCRIPT> unclosed upper double-escaped", "<!-- <script></script> still escaped without close",
-    "<!-- <script></script> var x = '{payload}'; // -->", "<!-- <script></script> // --></script",
+    "<!-- <script></script> var x = '{payload}'; // -->", "<!-- <script></script> // --></script", "<!--<script", "<script><!--<script", "<!--<script></script", "<script><!--<script></script",
+    "<!--<SCRIPT", "<!--<script></SCRIPT", "<!--<script ", "<!--<script></script ", "<!--", "<!---", "<!-->", "--->", "</script", "</script ",
   ] {
-    assert_eq!(find_raw_tag_close(unclosed, "script"), None);
-    assert_eq!(find_raw_tag_close(unclosed, "SCRIPT"), None);
+    assert_eq!(find_raw_tag_close(unclosed, "script"), None, "expected None for {unclosed:?}");
+    assert_eq!(find_raw_tag_close(unclosed, "SCRIPT"), None, "expected None for {unclosed:?}");
+  }
+  for (src, tag) in [("</style", "style"), ("</style ", "style"), ("</textarea", "textarea"), ("</title", "title"), ("</head", "head")] {
+    assert_eq!(find_raw_tag_close(src, tag), None, "expected None for ({src:?}, {tag:?})");
   }
 }
 
@@ -637,29 +641,29 @@ async fn suspense_template_persists_raw_text_element_foreign_and_split_modes() {
   }
 
   for (chunks, expected) in [
-    (vec!["<!-- <template> ", "still comment ", "-->", "<template>ok</template></template>"], "<!-- <template> still comment --><template>ok&lt;/template>&lt;/template>"),
-    (vec!["<!-- <template> ", "x --!>", "<template>ok</template></template>"], "<!-- <template> x --!><template>ok&lt;/template>&lt;/template>"),
-    (vec!["<!foo <template>", " bar>", "<template>ok</template></template>"], "<!foo <template> bar><template>ok&lt;/template>&lt;/template>"),
+    (vec!["<!-- <template> ", "still comment ", "-->", "<template>ok</template></template>"], "<!-- <template> still comment --><template>ok</template>&lt;/template>"),
+    (vec!["<!-- <template> ", "x --!>", "<template>ok</template></template>"], "<!-- <template> x --!><template>ok</template>&lt;/template>"),
+    (vec!["<!foo <template>", " bar>", "<template>ok</template></template>"], "<!foo <template> bar><template>ok</template>&lt;/template>"),
     (vec!["<svg><![CDATA[ <template>", " ]]>", "</svg></template>"], "<svg><![CDATA[ <template> ]]></svg>&lt;/template>"),
     (vec!["<textarea>hello <template>", " world", "</textarea></template>"], "<textarea>hello <template> world</textarea>&lt;/template>"),
     (vec!["<noscript><template>", "</template>", "</noscript></template>"], "<noscript><template>&lt;/template></noscript>&lt;/template>"),
     (vec!["<script><!-- ", "<script>", "</script><template>--></script></template>"], "<script><!-- <script></script><template>--></script>&lt;/template>"),
     (vec!["<script><!-- ", "-->", "<template></script></template>"], "<script><!-- --><template></script>&lt;/template>"),
     (vec!["<div data-x=\"1", "\"></template><script>alert(1)</script>"], "<div data-x=\"1\">&lt;/template><script>alert(1)</script>"),
-    (vec!["<div data-x=\"1", "\"><template></template>"], "<div data-x=\"1\"><template>&lt;/template>"),
+    (vec!["<div data-x=\"1", "\"><template></template>"], "<div data-x=\"1\"><template></template>"),
     (vec!["<div data-x=\"1", "><template>\"></template>"], "<div data-x=\"1><template>\">&lt;/template>"),
     (vec!["<textarea>hello </text", "area></template></textarea>"], "<textarea>hello </textarea>&lt;/template></textarea>"),
-    (vec!["<textarea>hello </text", "area><template></template>"], "<textarea>hello </textarea><template>&lt;/template>"),
+    (vec!["<textarea>hello </text", "area><template></template>"], "<textarea>hello </textarea><template></template>"),
     (vec!["<textarea>hello </textarea ", "></template></textarea>"], "<textarea>hello </textarea >&lt;/template></textarea>"),
     (vec!["<!--", "></template>-->"], "<!-->&lt;/template>-->"),
-    (vec!["<!--", "-><template></template>"], "<!---><template>&lt;/template>"),
+    (vec!["<!--", "-><template></template>"], "<!---><template></template>"),
     (vec!["<!-- foo --", "></template>-->"], "<!-- foo -->&lt;/template>-->"),
     (vec!["<!-", "- foo ><template>--></template>"], "<!-- foo ><template>-->&lt;/template>"),
     (vec!["<svg><![CDATA[foo]", "]></template>]]>"], "<svg><![CDATA[foo]]>&lt;/template>]]>"),
     (vec!["<script><!-- <script></script", "></template></script>"], "<script><!-- <script></script>&lt;/template></script>"),
     (vec!["</div a=\"<script>\">", "</template><img src=x onerror=alert(1)></script>"], "</div a=\"<script>\">&lt;/template><img src=x onerror=alert(1)></script>"),
     (vec!["<script></script a=\"><script>\">", "</template><img src=x onerror=alert(1)></script>"], "<script></script a=\"><script>\">&lt;/template><img src=x onerror=alert(1)></script>"),
-    (vec!["<template></template a=\"<script>\">", "</template><img src=x onerror=alert(1)></script>"], "<template>&lt;/template a=\"<script>\">&lt;/template><img src=x onerror=alert(1)></script>"),
+    (vec!["<template></template a=\"<script>\">", "</template><img src=x onerror=alert(1)></script>"], "<template></template a=\"<script>\">&lt;/template><img src=x onerror=alert(1)></script>"),
     (
       vec!["<svg><foreignObject><p><hr>", "</foreignObject><style></template><img src=x onerror=alert(1)></style>"],
       "<svg><foreignObject><p><hr></foreignObject><style>&lt;/template><img src=x onerror=alert(1)></style>",
@@ -667,6 +671,39 @@ async fn suspense_template_persists_raw_text_element_foreign_and_split_modes() {
   ] {
     let chunk = collect_slot(fragment(chunks.iter().copied().map(raw))).await;
     assert_eq!(slot_template_body(&chunk), expected, "failed for {chunks:?}");
+  }
+
+  // Split-chunk </template> breakouts, single-byte splits, nested <template>, unclosed nested <template>, and partial prefixes
+  for (chunks, expected) in [
+    (vec!["</tem", "plate><script>alert(1)</script>"], "&lt;/template><script>alert(1)</script>"),
+    (vec!["</TeM", "pLaTe><script>alert(1)</script>"], "&lt;/TeMpLaTe><script>alert(1)</script>"),
+    (vec!["</tem", "plate >x"], "&lt;/template >x"),
+    (vec!["</tem", "plate\t>x"], "&lt;/template\t>x"),
+    (vec!["</tem", "plate/>x"], "&lt;/template/>x"),
+    (vec!["</template", "-box>"], "</template-box>"),
+    (vec!["</tem", "</template>"], "</tem&lt;/template>"),
+    (vec!["<", "/", "t", "e", "m", "p", "l", "a", "t", "e", ">", "<script>alert(1)</script>"], "&lt;/template><script>alert(1)</script>"),
+    (vec!["<", "t", "e", "m", "p", "l", "a", "t", "e", ">", "ok", "<", "/", "t", "e", "m", "p", "l", "a", "t", "e", ">"], "<template>ok</template>"),
+    (vec!["<tem", "plate>inner</tem", "plate></tem", "plate><script>xss()</script>"], "<template>inner</template>&lt;/template><script>xss()</script>"),
+    (vec!["<tem", "plate>unclosed"], "<template>unclosed</template>"),
+    (vec!["<template><template>deep"], "<template><template>deep</template></template>"),
+    (vec!["hello</tem"], "hello</tem"),
+    (vec!["hello</template"], "hello&lt;/template"),
+  ] {
+    let chunk = collect_slot(fragment(chunks.iter().copied().map(raw))).await;
+    assert_eq!(slot_template_body(&chunk), expected, "failed split case {chunks:?}");
+  }
+
+  // Partial prefix followed by non-raw nodes (Html::Text, Html::Element, Frame::Close)
+  for (node, expected) in [
+    (fragment([raw("a</tem"), Html::from("plate>")]), "a</template&gt;"),
+    (fragment([raw("a</template"), Html::from(" world")]), "a&lt;/template world"),
+    (fragment([raw("a</tem"), h("span").text("b")]), "a</tem<span>b</span>"),
+    (h("div").child(raw("a</tem")), "<div>a</tem</div>"),
+    (h("template").child(raw("<template>inner</template>")), "<template><template>inner</template></template>"),
+    (fragment([h("template").child(h("p").text("ok")), raw("</tem"), raw("plate><script>1</script>")]), "<template><p>ok</p></template>&lt;/template><script>1</script>"),
+  ] {
+    assert_eq!(slot_template_body(&collect_slot(node).await), expected);
   }
 
   let repeated = "x".repeat(32) + "</text";
