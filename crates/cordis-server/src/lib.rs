@@ -121,8 +121,6 @@ enum IncomingBody {
   Empty,
   Buffered(InnerBytes),
   #[cfg(not(target_arch = "wasm32"))]
-  LazyNtex(tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<IncomingBody>>),
-  #[cfg(not(target_arch = "wasm32"))]
   NativeStream(BoxNativeByteStream),
   Consumed,
 }
@@ -345,18 +343,12 @@ impl Request {
       m
     })
   }
-  async fn take_body(&self) -> Res<IncomingBody> {
-    let body = std::mem::replace(&mut *lock(&self.inner.body), IncomingBody::Consumed);
-    #[cfg(not(target_arch = "wasm32"))]
-    if let IncomingBody::LazyNtex(trig_tx) = body {
-      let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-      return if trig_tx.send(reply_tx).is_err() { Ok(IncomingBody::Empty) } else { reply_rx.await.map_err(|_| ServerError::internal("request payload dropped")) };
-    }
-    Ok(body)
+  fn take_body(&self) -> IncomingBody {
+    std::mem::replace(&mut *lock(&self.inner.body), IncomingBody::Consumed)
   }
   pub async fn stream(&self) -> Res<BoxByteStream> {
     let lim = self.effective_body_limit();
-    match self.take_body().await? {
+    match self.take_body() {
       IncomingBody::Empty => Ok(Box::pin(stream::empty())),
       IncomingBody::Buffered(b) if lim.is_some_and(|m| b.len() > m) => Err(payload_too_large()),
       IncomingBody::Buffered(b) => {
@@ -379,14 +371,12 @@ impl Request {
           }
         })))
       }
-      #[cfg(not(target_arch = "wasm32"))]
-      IncomingBody::LazyNtex(_) => unreachable!(),
       IncomingBody::Consumed => Err(ServerError::internal("request body already consumed")),
     }
   }
   pub async fn body_bytes(&self) -> Res<Bytes> {
     let lim = self.effective_body_limit();
-    match self.take_body().await? {
+    match self.take_body() {
       IncomingBody::Empty => Ok(Bytes::new()),
       IncomingBody::Buffered(b) if lim.is_some_and(|m| b.len() > m) => Err(payload_too_large()),
       IncomingBody::Buffered(b) => {
@@ -410,8 +400,6 @@ impl Request {
         }
         Ok(acc.finish().map_or_else(Bytes::new, Bytes::from_owner))
       }
-      #[cfg(not(target_arch = "wasm32"))]
-      IncomingBody::LazyNtex(_) => unreachable!(),
       IncomingBody::Consumed => Err(ServerError::internal("request body already consumed")),
     }
   }
@@ -620,7 +608,23 @@ impl Response {
     self
   }
   #[cfg(feature = "ssr")]
-  pub fn set_html_stream_with_options(&self, html: cordis_ssr::Html, opts: cordis_ssr::RenderOptions) -> &Self {
+  pub fn set_html_stream_with_options(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> &Self {
+    #[cfg(not(target_arch = "wasm32"))]
+    if opts.nonce.is_none() && opts.nonce_policy == cordis_ssr::NoncePolicy::PerRequest {
+      match cordis_ssr::try_generate_csp_nonce() {
+        Ok(nonce) => opts.nonce = Some(nonce),
+        Err(e) => {
+          opts.response.seal();
+          return self.with_data(|d, fin| {
+            d.set_status(500);
+            d.headers.set_str("content-type", "text/plain; charset=utf-8");
+            (d.body, *fin) = (FinalizedBody::from_bytes(Bytes::from(format!("SSR nonce generation failed: {e}"))), true);
+          });
+        }
+      }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = &mut opts;
     self.with_data(|d, fin| {
       Self::apply_ssr_options_inner(d, &opts);
       let s = cordis_ssr::into_box_byte_stream(html, opts, |e| ServerError::internal(e.to_string()));
@@ -1227,21 +1231,37 @@ pub mod http {
       None
     }
     struct MediaRange<'a> {
-      ty: &'a str,
-      sub: &'a str,
-      params: Vec<(&'a str, Cow<'a, str>)>,
+      ty: Cow<'a, str>,
+      sub: Cow<'a, str>,
+      params: Vec<(Cow<'a, str>, Cow<'a, str>)>,
       q: f32,
     }
     const MAX_ACCEPT_RANGES: usize = 64;
     const MAX_MEDIA_PARAMS: usize = 16;
 
+    fn ascii_lower_cow(s: &str) -> Cow<'_, str> {
+      if s.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(s.to_ascii_lowercase()) } else { Cow::Borrowed(s) }
+    }
+    fn params_subset_sorted(need: &[(Cow<'_, str>, Cow<'_, str>)], have: &[(Cow<'_, str>, Cow<'_, str>)]) -> bool {
+      let mut j = 0usize;
+      for (rk, rv) in need {
+        while j < have.len() && have[j].0.as_ref() < rk.as_ref() {
+          j += 1;
+        }
+        if j >= have.len() || have[j].0.as_ref() != rk.as_ref() || have[j].1.as_ref() != rv.as_ref() {
+          return false;
+        }
+        j += 1;
+      }
+      true
+    }
     fn parse_media_type(item: &str, allow_wc: bool) -> Option<MediaRange<'_>> {
       let mut parts = split_unquoted(item, b';');
       let (ty, sub) = parts.next()?.trim().split_once('/')?;
       if ty.is_empty() || sub.is_empty() || !super::is_valid_http_token(ty) || !super::is_valid_http_token(sub) || (allow_wc && ty == "*" && sub != "*") || (!allow_wc && (ty == "*" || sub == "*")) {
         return None;
       }
-      let (mut params, mut q) = (Vec::<(&str, Cow<'_, str>)>::new(), 1.0f32);
+      let (mut params, mut q) = (Vec::<(Cow<'_, str>, Cow<'_, str>)>::new(), 1.0f32);
       for part in parts.map(str::trim).filter(|p| !p.is_empty()) {
         let (pk, pv) = part.split_once('=')?;
         let (pk, pv) = (pk.trim(), pv.trim());
@@ -1252,16 +1272,18 @@ pub mod http {
           q = parse_qvalue(pv)?;
           break;
         }
+        let key = ascii_lower_cow(pk);
         let val = unquote_param(pv)?;
-        if let Some((_, existing)) = params.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(pk)) {
+        if let Some((_, existing)) = params.iter_mut().find(|(k, _)| k.as_ref() == key.as_ref()) {
           *existing = val;
         } else if params.len() < MAX_MEDIA_PARAMS {
-          params.push((pk, val));
+          params.push((key, val));
         } else {
           return None;
         }
       }
-      Some(MediaRange { ty, sub, params, q })
+      params.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+      Some(MediaRange { ty: ascii_lower_cow(ty), sub: ascii_lower_cow(sub), params, q })
     }
     pub fn negotiate_media_type<'a>(header: Option<&str>, offered: &'a [&'a str]) -> Option<&'a str> {
       if offered.is_empty() {
@@ -1286,23 +1308,36 @@ pub mod http {
       if ranges.is_empty() {
         return None;
       }
+      let mut exact: std::collections::HashMap<(&str, &str), Vec<usize>> = std::collections::HashMap::new();
+      let mut type_wc: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+      let mut any_wc = Vec::new();
+      for (idx, r) in ranges.iter().enumerate() {
+        match (r.ty.as_ref(), r.sub.as_ref()) {
+          ("*", "*") => any_wc.push(idx),
+          (ty, "*") => type_wc.entry(ty).or_default().push(idx),
+          (ty, sub) => exact.entry((ty, sub)).or_default().push(idx),
+        }
+      }
       let mut best: Option<(&'a str, f32, (u8, usize))> = None;
       for &cand in offered {
         let Some(c) = parse_media_type(cand, false) else { continue };
         let mut matched: Option<((u8, usize), f32)> = None;
-        for r in &ranges {
-          let base = match (r.ty == "*", r.sub == "*") {
-            (true, true) => 0u8,
-            (false, true) if r.ty.eq_ignore_ascii_case(c.ty) => 1,
-            (false, false) if r.ty.eq_ignore_ascii_case(c.ty) && r.sub.eq_ignore_ascii_case(c.sub) => 2,
-            _ => continue,
-          };
-          if !r.params.is_empty() && !r.params.iter().all(|(rk, rv)| c.params.iter().any(|(ck, cv)| ck.eq_ignore_ascii_case(rk) && cv == rv)) {
-            continue;
+        let buckets =
+          [(2u8, exact.get(&(c.ty.as_ref(), c.sub.as_ref())).map(Vec::as_slice)), (1u8, type_wc.get(c.ty.as_ref()).map(Vec::as_slice)), (0u8, (!any_wc.is_empty()).then_some(any_wc.as_slice()))];
+        for (base, bucket) in buckets {
+          if matched.is_some_and(|((ms, _), _)| ms > base) {
+            break;
           }
-          let spec = (base, r.params.len());
-          if matched.is_none_or(|(ms, mq)| spec > ms || (spec == ms && r.q > mq)) {
-            matched = Some((spec, r.q));
+          let Some(indices) = bucket else { continue };
+          for &idx in indices {
+            let r = &ranges[idx];
+            if !r.params.is_empty() && !params_subset_sorted(&r.params, &c.params) {
+              continue;
+            }
+            let spec = (base, r.params.len());
+            if matched.is_none_or(|(ms, mq)| spec > ms || (spec == ms && r.q > mq)) {
+              matched = Some((spec, r.q));
+            }
           }
         }
         if let Some((spec, q)) = matched
@@ -2490,7 +2525,16 @@ pub mod server {
       {
         return;
       }
-      while let Some(c) = payload.next().await {
+      loop {
+        let next = payload.next();
+        let closed = tx.closed();
+        futures_util::pin_mut!(next, closed);
+        let Some(c) = (match futures_util::future::select(next, closed).await {
+          futures_util::future::Either::Left((item, _)) => item,
+          futures_util::future::Either::Right(_) => break,
+        }) else {
+          break;
+        };
         if tx.send(c.map_err(|e| ServerError::internal(format!("payload read: {e}")))).await.is_err() {
           break;
         }
@@ -2505,48 +2549,14 @@ pub mod server {
       return encode_ntex_response(early, native);
     }
     let peer_ip = nreq.peer_addr().map(|a| a.ip());
-    let (inc, lazy_payload) = match poll_ntex_body_eager(nreq.take_payload()) {
-      Ok(ready) => (ready, None),
-      Err((pre, payload)) => {
-        let (trig_tx, trig_rx) = oneshot::channel::<oneshot::Sender<IncomingBody>>();
-        (IncomingBody::LazyNtex(trig_tx), Some((pre, payload, trig_rx)))
-      }
+    let inc = match poll_ntex_body_eager(nreq.take_payload()) {
+      Ok(ready) => ready,
+      Err((pre, payload)) => spawn_ntex_body_stream(pre, payload),
     };
     let uri = nreq.uri().path_and_query().as_str().to_owned();
     let headers = Headers::from_ntex(std::mem::take(nreq.headers_mut()));
     let req = Request::from_ntex(nreq.method().as_str(), uri, headers, inc, state.config.body_limit, peer_ip);
-    let (resp, native) = if let Some((pre, payload, trig_rx)) = lazy_payload {
-      let mut pipe = std::pin::pin!(execute_http_pipeline_native(state, req, hbytes));
-      let mut trig_rx = std::pin::pin!(trig_rx);
-      let mut pending = Some((pre, payload));
-      std::future::poll_fn(|cx| {
-        let mut feed = |cx: &mut std::task::Context<'_>| -> bool {
-          if pending.is_some()
-            && let std::task::Poll::Ready(res) = trig_rx.as_mut().poll(cx)
-            && let Some((pre, p)) = pending.take()
-          {
-            if let Ok(reply_tx) = res {
-              let _ = reply_tx.send(spawn_ntex_body_stream(pre, p));
-            }
-            return true;
-          }
-          false
-        };
-        loop {
-          let fed = feed(cx);
-          if let std::task::Poll::Ready(resp) = pipe.as_mut().poll(cx) {
-            return std::task::Poll::Ready(resp);
-          }
-          if !fed && feed(cx) {
-            continue;
-          }
-          return std::task::Poll::Pending;
-        }
-      })
-      .await
-    } else {
-      execute_http_pipeline_native(state, req, hbytes).await
-    };
+    let (resp, native) = execute_http_pipeline_native(state, req, hbytes).await;
     encode_ntex_response(resp, native)
   }
 
@@ -2556,14 +2566,15 @@ pub mod server {
     REASONS.get(text).copied()
   }
 
+  type NtexBoxErr = std::rc::Rc<dyn std::error::Error>;
+
   fn encode_ntex_stream<S>(mut b: ntex::http::ResponseBuilder, stream: S, content_length: Option<u64>) -> HttpResponse
   where
     S: Stream<Item = Result<ntex::util::Bytes, std::io::Error>> + Unpin + 'static,
   {
     use ntex::http::body::{Body, SizedStream};
-    type BoxErr = std::rc::Rc<dyn std::error::Error>;
     match content_length {
-      Some(len) => b.body(Body::from_message(SizedStream::new(len, stream.map(|x| x.map_err(|e| std::rc::Rc::new(e) as BoxErr))))),
+      Some(len) => b.body(Body::from_message(SizedStream::new(len, stream.map(|x| x.map_err(|e| std::rc::Rc::new(e) as NtexBoxErr))))),
       None => b.streaming(stream),
     }
   }
@@ -2573,7 +2584,6 @@ pub mod server {
       http::body::{Body, SizedStream},
       util::Bytes as NB,
     };
-    type BoxErr = std::rc::Rc<dyn std::error::Error>;
     let status_code = resp.status_code();
     let mut b = HttpResponse::builder(status_code);
     if let Some(text) = resp.status_text.as_deref()
@@ -2585,42 +2595,22 @@ pub mod server {
     let close = resp.force_close || resp.headers.get_all_iter("connection").any(|v| v.eq_ignore_ascii_case("close"));
     let native_stream_cl = matches!(native, Some(NativeBody::Stream(_))).then(|| single_content_length(&resp.headers)).flatten();
     let mut hdrs = resp.headers.into_ntex();
+    let keep_zero_cl = native.is_none() && matches!(resp.body, FinalizedBody::Empty) && {
+      let mut vals = hdrs.get_all(ntex::http::header::CONTENT_LENGTH);
+      vals.next().is_some_and(|v| v.as_bytes() == b"0") && vals.next().is_none()
+    };
+    if !keep_zero_cl {
+      hdrs.remove(ntex::http::header::CONTENT_LENGTH);
+    }
     let mut r = match native {
-      Some(NativeBody::Bytes(nb)) => {
-        hdrs.remove(ntex::http::header::CONTENT_LENGTH);
-        b.body(nb)
-      }
-      Some(NativeBody::Stream(ns)) => {
-        hdrs.remove(ntex::http::header::CONTENT_LENGTH);
-        encode_ntex_stream(b, ns.map(|x| x.map_err(|e| std::io::Error::other(e.to_string()))), native_stream_cl)
-      }
+      Some(NativeBody::Bytes(nb)) => b.body(nb),
+      Some(NativeBody::Stream(ns)) => encode_ntex_stream(b, ns.map(|x| x.map_err(|e| std::io::Error::other(e.to_string()))), native_stream_cl),
       None => match resp.body {
-        FinalizedBody::Empty => {
-          let keep_zero_cl = {
-            let mut vals = hdrs.get_all(ntex::http::header::CONTENT_LENGTH);
-            vals.next().is_some_and(|v| v.as_bytes() == b"0") && vals.next().is_none()
-          };
-          if !keep_zero_cl {
-            hdrs.remove(ntex::http::header::CONTENT_LENGTH);
-          }
-          b.build()
-        }
-        FinalizedBody::Head { content_length: Some(len) } => {
-          hdrs.remove(ntex::http::header::CONTENT_LENGTH);
-          b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NB, BoxErr>>())))
-        }
-        FinalizedBody::Head { content_length: None } => {
-          hdrs.remove(ntex::http::header::CONTENT_LENGTH);
-          b.body(Body::None)
-        }
-        FinalizedBody::Bytes(d) => {
-          hdrs.remove(ntex::http::header::CONTENT_LENGTH);
-          b.body(bytes_to_native(d))
-        }
-        FinalizedBody::Stream { stream, content_length } => {
-          hdrs.remove(ntex::http::header::CONTENT_LENGTH);
-          encode_ntex_stream(b, into_inner(stream).map(|x| x.map(bytes_to_native).map_err(|e| std::io::Error::other(e.to_string()))), content_length)
-        }
+        FinalizedBody::Empty => b.build(),
+        FinalizedBody::Head { content_length: Some(len) } => b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NB, NtexBoxErr>>()))),
+        FinalizedBody::Head { content_length: None } => b.body(Body::None),
+        FinalizedBody::Bytes(d) => b.body(bytes_to_native(d)),
+        FinalizedBody::Stream { stream, content_length } => encode_ntex_stream(b, into_inner(stream).map(|x| x.map(bytes_to_native).map_err(|e| std::io::Error::other(e.to_string()))), content_length),
       },
     };
     extend_ntex_headers(r.headers_mut(), hdrs);
