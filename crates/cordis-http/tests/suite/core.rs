@@ -148,6 +148,26 @@ mod unit {
       }
       assert!(distinct.len() > 4, "expected jittered delays to spread across window, got {distinct:?}");
     }
+
+    #[test]
+    fn retry_allows_method_case_insensitive_and_long_custom_methods() {
+      let default_policy = test_policy(50, 1_000, 2.0, false);
+      for m in ["GET", "get", "Get", "HEAD", "head", "OPTIONS", "PUT", "DELETE", "DeLeTe"] {
+        assert!(default_policy.allows_method(m), "expected {m} to be allowed");
+      }
+      for m in ["POST", "post", "PATCH", "CONNECT", "CUSTOM_LONG_HTTP_METHOD_NAME"] {
+        assert!(!default_policy.allows_method(m), "expected {m} to be disallowed");
+      }
+
+      let custom = resolve_retry_policy(&RetryConfig { methods: Some(vec!["post".into(), "VERY_LONG_CUSTOM_RETRY_METHOD".into()]), ..RetryConfig::default() });
+      assert!(custom.allows_method("POST"));
+      assert!(custom.allows_method("post"));
+      assert!(custom.allows_method("Post"));
+      assert!(custom.allows_method("VERY_LONG_CUSTOM_RETRY_METHOD"));
+      assert!(custom.allows_method("very_long_custom_retry_method"));
+      assert!(custom.allows_method("Very_Long_Custom_Retry_Method"));
+      assert!(!custom.allows_method("GET"));
+    }
   }
 
   #[cfg(not(target_arch = "wasm32"))]

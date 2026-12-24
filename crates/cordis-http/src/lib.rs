@@ -140,14 +140,21 @@ pub fn mime_type_for_path(path: &str) -> &'static str {
     _ => "application/octet-stream",
   }
 }
-pub fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
-  let (b, mut i) = (input.as_bytes(), 0);
+fn validate_percent_escapes(b: &[u8]) -> Result<usize, &'static str> {
+  let (mut i, mut escapes) = (0usize, 0usize);
   while let Some(rel) = memchr::memchr(b'%', &b[i..]) {
     let p = i + rel;
     if !b.get(p + 1).is_some_and(u8::is_ascii_hexdigit) || !b.get(p + 2).is_some_and(u8::is_ascii_hexdigit) {
       return Err("malformed percent-encoding");
     }
+    escapes += 1;
     i = p + 3;
+  }
+  Ok(escapes)
+}
+pub fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
+  if validate_percent_escapes(input.as_bytes())? == 0 {
+    return Ok(input.to_owned());
   }
   percent_encoding::percent_decode_str(input).decode_utf8().map(Cow::into_owned).map_err(|_| "invalid UTF-8")
 }
@@ -650,66 +657,141 @@ pub fn split_host_port(s: &str) -> Option<(&str, Option<u16>)> {
 }
 
 #[derive(Clone)]
-enum NoProxyRule {
-  Wildcard,
-  Cidr(IpRange),
-  Ip(IpAddr, Option<u16>),
-  Domain(String, Option<u16>),
+enum PortMatch {
+  Any,
+  Ports(Vec<u16>),
 }
-fn parse_no_proxy_entry(entry: &str) -> Result<NoProxyRule, String> {
+impl PortMatch {
+  fn from_port(port: Option<u16>) -> Self {
+    port.map_or(Self::Any, |p| Self::Ports(vec![p]))
+  }
+  fn merge(&mut self, port: Option<u16>) {
+    match (self, port) {
+      (Self::Any, _) => {}
+      (slot, None) => *slot = Self::Any,
+      (Self::Ports(ports), Some(p)) if !ports.contains(&p) => ports.push(p),
+      (Self::Ports(_), Some(_)) => {}
+    }
+  }
+  fn matches(&self, target_port: Option<u16>) -> bool {
+    match self {
+      Self::Any => true,
+      Self::Ports(ports) => target_port.is_some_and(|p| ports.contains(&p)),
+    }
+  }
+}
+
+struct NoProxyMatcher {
+  wildcard: bool,
+  ips: HashMap<IpAddr, PortMatch>,
+  domains: HashMap<String, PortMatch>,
+  cidrs: Box<[IpRange]>,
+}
+impl NoProxyMatcher {
+  fn is_empty(&self) -> bool {
+    !self.wildcard && self.ips.is_empty() && self.domains.is_empty() && self.cidrs.is_empty()
+  }
+  fn matches(&self, url: &Url) -> bool {
+    let host = match url.host() {
+      Some(h) => h,
+      None => return false,
+    };
+    if self.wildcard {
+      return true;
+    }
+    let target_port = url.port_or_known_default();
+    match host {
+      url::Host::Ipv4(v4) => self.matches_ip(IpAddr::V4(v4), target_port),
+      url::Host::Ipv6(v6) => self.matches_ip(normalize_ip(IpAddr::V6(v6)), target_port),
+      url::Host::Domain(raw) => {
+        if self.domains.is_empty() {
+          return false;
+        }
+        let norm = security::normalize_hostname_cow(raw);
+        let mut suffix = norm.as_ref();
+        loop {
+          if self.domains.get(suffix).is_some_and(|pm| pm.matches(target_port)) {
+            return true;
+          }
+          match suffix.split_once('.') {
+            Some((_, rest)) if !rest.is_empty() => suffix = rest,
+            _ => return false,
+          }
+        }
+      }
+    }
+  }
+  fn matches_ip(&self, ip: IpAddr, target_port: Option<u16>) -> bool {
+    self.ips.get(&ip).is_some_and(|pm| pm.matches(target_port)) || self.cidrs.iter().any(|r| r.contains(ip))
+  }
+}
+
+fn parse_no_proxy_entry_into(entry: &str, wildcard: &mut bool, ips: &mut HashMap<IpAddr, PortMatch>, domains: &mut HashMap<String, PortMatch>, cidrs: &mut Vec<IpRange>) -> Result<(), String> {
   if entry == "*" {
-    return Ok(NoProxyRule::Wildcard);
+    *wildcard = true;
+    return Ok(());
   }
   if entry.contains('/') {
-    return IpRange::parse(entry).map(NoProxyRule::Cidr).ok_or_else(|| format!("invalid CIDR in no_proxy entry '{entry}'"));
+    let range = IpRange::parse(entry).ok_or_else(|| format!("invalid CIDR in no_proxy entry '{entry}'"))?;
+    cidrs.push(range);
+    return Ok(());
   }
   if entry.starts_with('[') {
     let (ip, port) = parse_bracketed_ipv6(entry).filter(|(_, p)| p.is_none_or(|n| n > 0)).ok_or_else(|| format!("invalid IPv6 in no_proxy entry '{entry}'"))?;
-    return Ok(NoProxyRule::Ip(normalize_ip(IpAddr::V6(ip)), port));
+    ips.entry(normalize_ip(IpAddr::V6(ip))).and_modify(|pm| pm.merge(port)).or_insert_with(|| PortMatch::from_port(port));
+    return Ok(());
   }
   if let Ok(ip) = entry.parse::<Ipv6Addr>() {
-    return Ok(NoProxyRule::Ip(normalize_ip(IpAddr::V6(ip)), None));
+    ips.entry(normalize_ip(IpAddr::V6(ip))).and_modify(|pm| pm.merge(None)).or_insert(PortMatch::Any);
+    return Ok(());
   }
   let (host_part, port) = split_host_port(entry).filter(|(_, p)| p.is_none_or(|n| n > 0)).ok_or_else(|| format!("invalid host or port in no_proxy entry '{entry}'"))?;
   if let Ok(ip) = host_part.parse::<Ipv4Addr>() {
-    return Ok(NoProxyRule::Ip(IpAddr::V4(ip), port));
+    ips.entry(IpAddr::V4(ip)).and_modify(|pm| pm.merge(port)).or_insert_with(|| PortMatch::from_port(port));
+    return Ok(());
   }
   let domain = host_part.strip_prefix("*.").unwrap_or(host_part).trim_start_matches('.').trim_end_matches('.');
   if domain.is_empty() || domain.contains('*') || domain.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
     return Err(format!("invalid host in no_proxy entry '{entry}'"));
   }
-  Ok(NoProxyRule::Domain(domain.to_ascii_lowercase(), port))
+  domains.entry(domain.to_ascii_lowercase()).and_modify(|pm| pm.merge(port)).or_insert_with(|| PortMatch::from_port(port));
+  Ok(())
 }
-fn parse_no_proxy_rules(rules: &str) -> Result<Arc<[NoProxyRule]>, String> {
-  rules.split(',').map(str::trim).filter(|s| !s.is_empty()).map(parse_no_proxy_entry).collect::<Result<Vec<_>, _>>().map(Arc::from)
-}
-fn host_matches_domain(host: &str, domain: &str) -> bool {
-  host.eq_ignore_ascii_case(domain) || (host.len() > domain.len() && host.as_bytes()[host.len() - domain.len() - 1] == b'.' && host[host.len() - domain.len()..].eq_ignore_ascii_case(domain))
-}
-fn matches_no_proxy_rules(rules: &[NoProxyRule], url: &Url) -> bool {
-  let target_port = url.port_or_known_default();
-  let (target_ip, domain_host) = match url.host() {
-    Some(url::Host::Ipv4(v4)) => (Some(IpAddr::V4(v4)), None),
-    Some(url::Host::Ipv6(v6)) => (Some(normalize_ip(IpAddr::V6(v6))), None),
-    Some(url::Host::Domain(raw)) => (None, Some(security::normalize_hostname_cow(raw))),
-    None => return false,
-  };
-  rules.iter().any(|rule| match rule {
-    NoProxyRule::Wildcard => true,
-    NoProxyRule::Cidr(range) => target_ip.is_some_and(|ip| range.contains(ip)),
-    NoProxyRule::Ip(ip, port) => port.is_none_or(|p| Some(p) == target_port) && target_ip == Some(*ip),
-    NoProxyRule::Domain(dom, port) => port.is_none_or(|p| Some(p) == target_port) && domain_host.as_deref().is_some_and(|h| host_matches_domain(h, dom)),
-  })
+
+fn parse_no_proxy_matcher(rules: &str) -> Result<Option<Arc<NoProxyMatcher>>, String> {
+  static CACHE: LazyLock<Mutex<cordis_core::LruCache<String, Arc<NoProxyMatcher>>>> = LazyLock::new(|| Mutex::new(cordis_core::LruCache::with_capacity(64)));
+  let trimmed = rules.trim();
+  if trimmed.is_empty() {
+    return Ok(None);
+  }
+  if let Ok(mut guard) = CACHE.lock()
+    && let Some(hit) = guard.get(trimmed)
+  {
+    return Ok(Some(Arc::clone(hit)));
+  }
+  let (mut wildcard, mut ips, mut domains, mut cidrs) = (false, HashMap::new(), HashMap::new(), Vec::new());
+  for entry in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    parse_no_proxy_entry_into(entry, &mut wildcard, &mut ips, &mut domains, &mut cidrs)?;
+  }
+  let matcher = NoProxyMatcher { wildcard, ips, domains, cidrs: cidrs.into_boxed_slice() };
+  if matcher.is_empty() {
+    return Ok(None);
+  }
+  let arc = Arc::new(matcher);
+  if let Ok(mut guard) = CACHE.lock() {
+    guard.insert(trimmed.to_owned(), Arc::clone(&arc));
+  }
+  Ok(Some(arc))
 }
 
 struct CompiledProxy {
   http: Option<ResolvedProxy>,
   https: Option<ResolvedProxy>,
-  no_proxy: Arc<[NoProxyRule]>,
+  no_proxy: Option<Arc<NoProxyMatcher>>,
 }
 impl CompiledProxy {
   fn resolve_for(&self, url: &Url) -> Option<ResolvedProxy> {
-    if !self.no_proxy.is_empty() && matches_no_proxy_rules(&self.no_proxy, url) {
+    if self.no_proxy.as_deref().is_some_and(|m| m.matches(url)) {
       return None;
     }
     match url.scheme() {
@@ -760,11 +842,11 @@ impl ProxyConfig {
     Self { http_proxy: pick("HTTP_PROXY", "http_proxy"), https_proxy: pick("HTTPS_PROXY", "https_proxy"), all_proxy: pick("ALL_PROXY", "all_proxy"), no_proxy: pick("NO_PROXY", "no_proxy") }
   }
   pub fn resolve_for(&self, url: &Url) -> Result<Option<ResolvedProxy>, HttpError> {
-    if let Some(np) = self.no_proxy.as_deref() {
-      let rules = parse_no_proxy_rules(np).map_err(HttpError::config_error)?;
-      if matches_no_proxy_rules(&rules, url) {
-        return Ok(None);
-      }
+    if let Some(np) = self.no_proxy.as_deref()
+      && let Some(matcher) = parse_no_proxy_matcher(np).map_err(HttpError::config_error)?
+      && matcher.matches(url)
+    {
+      return Ok(None);
     }
     let sel = match url.scheme() {
       "http" => self.http_proxy.as_deref().or(self.all_proxy.as_deref()),
@@ -1064,8 +1146,8 @@ fn validate_http_config_non_tls(config: &HttpConfig) -> Result<Option<Arc<Compil
     let https_p = parse_p("proxy.https_proxy", &p.https_proxy)?;
     let all_p = parse_p("proxy.all_proxy", &p.all_proxy)?;
     let no_proxy = match &p.no_proxy {
-      Some(np) => parse_no_proxy_rules(np).map_err(|message| ConfigValidationError { path: "proxy.no_proxy".into(), message })?,
-      None => Arc::from([]),
+      Some(np) => parse_no_proxy_matcher(np).map_err(|message| ConfigValidationError { path: "proxy.no_proxy".into(), message })?,
+      None => None,
     };
     compiled_proxy = Some(Arc::new(CompiledProxy { http: http_p.or_else(|| all_p.clone()), https: https_p.or(all_p), no_proxy }));
   }
@@ -2806,15 +2888,7 @@ fn decode_data_url_base64(data: &str, max: Option<usize>, keep_body: bool) -> Re
 
 fn decode_data_url_percent(data: &str, max: Option<usize>, keep_body: bool) -> Result<Bytes, HttpError> {
   let b = data.as_bytes();
-  let (mut i, mut escapes) = (0usize, 0usize);
-  while let Some(rel) = memchr::memchr(b'%', &b[i..]) {
-    let p = i + rel;
-    if !b.get(p + 1).is_some_and(u8::is_ascii_hexdigit) || !b.get(p + 2).is_some_and(u8::is_ascii_hexdigit) {
-      return Err(HttpError::decode_error("invalid percent-encoding: malformed percent-encoding"));
-    }
-    escapes += 1;
-    i = p + 3;
-  }
+  let escapes = validate_percent_escapes(b).map_err(|e| HttpError::decode_error(format!("invalid percent-encoding: {e}")))?;
   let decoded_len = b.len() - escapes * 2;
   if max.is_some_and(|m| decoded_len > m) {
     return Err(HttpError::decode_error("response body exceeded max_body_bytes"));

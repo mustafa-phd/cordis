@@ -2907,13 +2907,40 @@ mod proxy {
 
     // Malformed NO_PROXY entries must fail closed in resolve_for() and validate_http_config().
     let probe = Url::parse("http://internal.example.com/").unwrap();
-    for bad in ["a*b.example.com", "*.", "*..", "*.*.example.com", "foo*.example.com", "*:8080", "valid.example.com, a*b.example.com", "10.0.0.0/33", "example.com:0"] {
+    for bad in ["a*b.example.com", "*.", "*..", "*.*.example.com", "foo*.example.com", "*:8080", "valid.example.com, a*b.example.com", "*, a*b.example.com", "10.0.0.0/33", "example.com:0"] {
       let cfg = base.clone().with_no_proxy(bad);
       let err = cfg.resolve_for(&probe).expect_err(&format!("resolve_for must reject malformed no_proxy '{bad}'"));
       assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError for '{bad}': {err}");
 
       let verr = validate_http_config(&HttpConfig::default().with_proxy(cfg)).expect_err(&format!("validate_http_config must reject malformed no_proxy '{bad}'"));
       assert_eq!(verr.path, "proxy.no_proxy", "wrong path for '{bad}': {verr}");
+    }
+  }
+
+  #[test]
+  fn proxy_no_proxy_indexed_port_merging_and_large_ruleset() {
+    let base = ProxyConfig::all("http://proxy.local:8080");
+
+    // Duplicate domain/IP entries merge distinct ports, and an any-port entry widens port-specific entries in either order.
+    let multi_port =
+      base.clone().with_no_proxy("svc.internal:8080, svc.internal:8443, svc.internal:8080, 10.1.2.3:8080, 10.1.2.3:9090, widen-a.test:8080, widen-a.test, widen-b.test, widen-b.test:8080");
+    assert_no_proxy(
+      &multi_port,
+      &["http://svc.internal:8080/", "https://api.svc.internal:8443/", "http://10.1.2.3:8080/", "http://[::ffff:10.1.2.3]:9090/", "http://widen-a.test:9999/", "http://sub.widen-b.test:9999/"],
+      &["http://svc.internal/", "http://svc.internal:9000/", "http://10.1.2.3/", "http://10.1.2.3:7070/"],
+    );
+
+    // Large ruleset with 512 domains, exact IPs, and CIDRs resolves accurately across repeated calls.
+    let mut entries: Vec<String> = (0..512).map(|i| format!(".svc-{i}.corp.internal")).collect();
+    entries.push("198.51.100.42:8443".into());
+    entries.push("192.0.2.0/24".into());
+    let large_cfg = base.with_no_proxy(entries.join(", "));
+    for _ in 0..3 {
+      assert_no_proxy(
+        &large_cfg,
+        &["https://api.v2.svc-0.corp.internal/health", "http://SVC-511.CORP.INTERNAL./", "https://198.51.100.42:8443/", "http://192.0.2.99/"],
+        &["https://svc-512.corp.internal/", "https://badsvc-0.corp.internal/", "https://198.51.100.42:443/", "http://198.51.100.43/"],
+      );
     }
   }
 
