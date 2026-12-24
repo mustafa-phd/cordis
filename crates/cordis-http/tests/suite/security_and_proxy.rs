@@ -130,7 +130,7 @@ mod ssrf_and_security {
     assert_eq!(fetch_text(&transport, url_b, direct_fetch_init(Some(vec![srv_b.addr()]), false, false, None)).await, "srv-b");
     assert_eq!(srv_b.accepted_conns(), 1);
     assert_eq!(fetch_text(&transport, url_a, direct_fetch_init(Some(vec![srv_a.addr()]), false, false, None)).await, "srv-a");
-    assert_eq!(srv_a.accepted_conns(), 2, "distinct pinned target addresses have isolated pool entries and evict LRU at pool_limit");
+    assert_eq!(srv_a.accepted_conns(), 1, "distinct pinned target addresses share the worker client pool and reuse keep-alive beyond pool_limit while remaining isolated");
     transport.close();
   }
 
@@ -2971,6 +2971,91 @@ mod proxy {
     assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
     assert_eq!(origin_hits.load(Ordering::SeqCst), 0, "must never silently fall back to direct connection on proxy resolution error");
 
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn ssrf_direct_reuses_keep_alive_across_72_distinct_endpoints_beyond_pool_limit() {
+    use cordis_http::{FetchInit, HttpTransport, SSRF_BLOCKED_PREFIX};
+    let _fd_guard = crate::common::high_fd_test_guard().await;
+    let _tls_guard = tls_cache_read_guard().await;
+
+    const ENDPOINT_COUNT: usize = 72;
+    let mut servers = Vec::with_capacity(ENDPOINT_COUNT);
+    for i in 0..ENDPOINT_COUNT {
+      let body: &'static str = Box::leak(format!("ep-{i}").into_boxed_str());
+      servers.push(crate::common::spawn_keep_alive_server(body).await);
+    }
+
+    let dns_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 256, ttl: Duration::from_secs(60) }, |host, _| {
+      if host.ends_with(".cordis.test") { Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]) } else { Err(format!("unexpected host: {host}")) }
+    });
+    let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pool_limit(4).dns_cache(dns_cache)).unwrap();
+
+    for round in 1..=2 {
+      for (i, srv) in servers.iter().enumerate() {
+        let url = Url::parse(&format!("http://ep-{i}.cordis.test:{}/ping", srv.addr().port())).unwrap();
+        let resp = transport
+          .fetch(url, FetchInit { method: "GET".into(), keep_alive: Some(true), block_private_ips: true, allow_loopback: true, ..FetchInit::default() })
+          .await
+          .expect("SSRF request to distinct endpoint must succeed");
+        assert_eq!(resp.text().await.unwrap(), format!("ep-{i}"));
+        assert_eq!(srv.total_reqs.load(Ordering::SeqCst), round, "endpoint {i} request count mismatch in round {round}");
+      }
+    }
+
+    for (i, srv) in servers.iter().enumerate() {
+      assert_eq!(srv.accepted_conns(), 1, "endpoint {i} must reuse its keep-alive connection across >64 distinct SSRF SocketAddrs without LRU eviction");
+    }
+
+    // Strict SSRF (allow_loopback=false) must still fail closed without touching any server.
+    let blocked_url = Url::parse(&format!("http://ep-0.cordis.test:{}/blocked", servers[0].addr().port())).unwrap();
+    let err = transport
+      .fetch(blocked_url, FetchInit { method: "GET".into(), keep_alive: Some(true), block_private_ips: true, allow_loopback: false, ..FetchInit::default() })
+      .await
+      .expect_err("strict SSRF must block loopback");
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+    assert!(err.message().starts_with(SSRF_BLOCKED_PREFIX), "unexpected error: {}", err.message());
+    assert_eq!(servers[0].total_reqs.load(Ordering::SeqCst), 2, "blocked SSRF request must not reach server");
+
+    transport.close();
+  }
+
+  #[tokio::test]
+  async fn request_header_validators_reject_crlf_hop_by_hop_and_forbidden_headers_before_network() {
+    let _tls_guard = tls_cache_read_guard().await;
+    let srv = crate::common::spawn_ok_server(b"should-not-connect").await;
+    let (ctx, http) = crate::common::single_worker_http(HttpConfig::default());
+    let url = srv.url_for("/hdr-sec");
+
+    // 1. CRLF injection, NUL, C0 controls, and DEL in header values must fail closed before dialing.
+    for bad_val in ["ok\r\nX-Injected: 1", "ok\nX-Injected: 1", "ok\rX-Injected: 1", "nul\0byte", "ctrl\x1fbyte", "del\x7fbyte"] {
+      let err = http.get(&url).header("X-Test", bad_val).send().await.unwrap_err();
+      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError for header value {bad_val:?}, got: {err}");
+    }
+
+    // 2. Invalid header names (spaces, colons, separators, CRLF, empty) must fail closed before dialing.
+    for bad_name in ["", "Bad Name", "X:Colon", "X-Bad\r\n", "X/Slash", "X(Paren)"] {
+      let err = http.get(&url).header(bad_name, "ok").send().await.unwrap_err();
+      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError for header name {bad_name:?}, got: {err}");
+    }
+
+    // 3. Forbidden / malformed Host header values must fail closed before dialing.
+    for bad_host in ["", "evil.test/path", "evil.test?q=1", "evil.test#frag", "user@evil.test", "evil.test extra"] {
+      let err = http.get(&url).header("Host", bad_host).send().await.unwrap_err();
+      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError for Host={bad_host:?}, got: {err}");
+    }
+
+    // 4. Hop-by-hop / request-smuggling Transfer-Encoding & conflicting Content-Length must fail closed.
+    for bad_te in ["gzip", "identity", "chunked, chunked", "gzip, chunked", ""] {
+      let err = http.post(&url).header("Transfer-Encoding", bad_te).body("abc").send().await.unwrap_err();
+      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError for Transfer-Encoding={bad_te:?}, got: {err}");
+    }
+    let conflict_err = http.post(&url).header("Transfer-Encoding", "chunked").header("Content-Length", "3").body("abc").send().await.unwrap_err();
+    assert_eq!(conflict_err.code(), Some(HttpErrorCode::ConfigError));
+    assert!(conflict_err.message().contains("conflicting Transfer-Encoding and Content-Length"), "unexpected error: {conflict_err}");
+
+    assert_eq!(srv.accepted_conns(), 0, "all invalid/smuggled header requests must be rejected before dialing");
     ctx.fiber().dispose().await.unwrap();
   }
 }

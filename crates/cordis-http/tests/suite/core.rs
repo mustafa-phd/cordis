@@ -2953,3 +2953,55 @@ mod client_and_requests {
     }
   }
 }
+
+mod header_validator_security_tests {
+  use cordis_http::{HttpHeaders, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_token, sanitize_header_value, validate_http_headers};
+
+  #[test]
+  fn header_validators_reject_crlf_invalid_names_values_and_controls() {
+    // Valid RFC 9110 header names (tchar) and values (HTAB, SP, VCHAR, obs-text).
+    for ok_name in ["X-Custom-Header", "content-type", "X_Token.1!#$%&'*+^`|~", "a"] {
+      assert!(is_valid_http_token(ok_name), "expected valid token: {ok_name:?}");
+    }
+    for ok_val in ["", "application/json; charset=utf-8", "tab\tallowed", "obs-\u{0080}-text"] {
+      assert!(is_valid_http_field_value(ok_val), "expected valid field value: {ok_val:?}");
+      assert!(is_valid_http_header_value(ok_val), "expected valid header value: {ok_val:?}");
+    }
+    assert!(validate_http_headers(&[("X-Ok".into(), "value".into()), ("Accept".into(), "*/*".into())]).is_ok());
+
+    // Invalid header names: empty, whitespace, separators, CRLF, NUL, DEL, non-ASCII.
+    for bad_name in ["", "Bad Name", "X:Injected", "X-Bad\r\n", "X-Bad\n", "X-Bad\0", "X(paren)", "X/slash", "X=eq", "X\x7f", "X-Ü"] {
+      assert!(!is_valid_http_token(bad_name), "expected invalid token: {bad_name:?}");
+      let err = validate_http_headers(&[(bad_name.into(), "ok".into())]).unwrap_err();
+      assert_eq!(err, "invalid HTTP header name");
+    }
+
+    // Invalid header values: CRLF injection, bare CR/LF, NUL, C0 controls, DEL.
+    for bad_val in ["ok\r\nX-Injected: evil", "ok\nX-Injected: evil", "ok\rX-Injected: evil", "null\0byte", "bel\x07char", "bs\x08char", "vt\x0bchar", "ff\x0cchar", "esc\x1bchar", "del\x7fchar"] {
+      assert!(!is_valid_http_field_value(bad_val), "expected invalid field value: {bad_val:?}");
+      assert!(!is_valid_http_header_value(bad_val), "expected invalid header value: {bad_val:?}");
+      let err = validate_http_headers(&[("X-Test".into(), bad_val.into())]).unwrap_err();
+      assert_eq!(err, "invalid HTTP header value");
+      let sanitized = sanitize_header_value(bad_val);
+      assert!(is_valid_http_field_value(&sanitized), "sanitized value must be valid: {sanitized:?}");
+      assert!(!sanitized.contains('\r') && !sanitized.contains('\n') && !sanitized.contains('\0'));
+    }
+
+    // HttpHeaders::set_sanitized and append_sanitized drop invalid names and strip controls from values.
+    let mut h = HttpHeaders::new();
+    h.set_sanitized("Bad Header", "value");
+    h.append_sanitized("X:Injected", "value");
+    assert!(h.is_empty());
+    h.set_sanitized("X-Safe", "ok\r\nEvil: 1");
+    assert_eq!(h.get("x-safe"), Some("okEvil: 1"));
+
+    // Copy-on-write clone isolation: mutating a clone must not mutate the original.
+    let mut cloned = h.clone();
+    cloned.set("x-safe", "mutated");
+    cloned.set("x-extra", "added");
+    assert_eq!(h.get("x-safe"), Some("okEvil: 1"));
+    assert!(!h.contains("x-extra"));
+    assert_eq!(cloned.get("x-safe"), Some("mutated"));
+    assert_eq!(cloned.get("x-extra"), Some("added"));
+  }
+}
