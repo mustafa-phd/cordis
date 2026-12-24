@@ -2020,10 +2020,6 @@ impl WasmCapabilityCeilingPolicy {
       _ => None,
     }
   }
-
-  pub fn is_trust_gated_passthrough(&self) -> bool {
-    matches!(self, Self::TrustGatedPassthrough { .. })
-  }
 }
 
 struct FiberSubEntry {
@@ -3677,20 +3673,14 @@ impl WasmPluginObserver {
     }
   }
   pub fn with_on_event_dropped<F: Fn(&str) + Send + Sync + 'static>(self, h: F) -> Self {
-    self.set_on_event_dropped(h);
-    self
-  }
-  pub fn set_on_event_dropped<F: Fn(&str) + Send + Sync + 'static>(&self, h: F) {
     *lock(&self.inner.on_event_dropped) = Some(Arc::new(h));
     self.inner.has_drop_hook.store(true, Ordering::Release);
-  }
-  pub fn with_on_error<F: Fn(&WasmHostError) + Send + Sync + 'static>(self, h: F) -> Self {
-    self.set_on_error(h);
     self
   }
-  pub fn set_on_error<F: Fn(&WasmHostError) + Send + Sync + 'static>(&self, h: F) {
+  pub fn with_on_error<F: Fn(&WasmHostError) + Send + Sync + 'static>(self, h: F) -> Self {
     *lock(&self.inner.on_error) = Some(Arc::new(h));
     self.inner.has_error_hook.store(true, Ordering::Release);
+    self
   }
   fn record_handle(&self, h: WasmPluginHandle) {
     *lock(&self.inner.latest_handle) = Some(Box::new(h));
@@ -3720,20 +3710,16 @@ impl WasmPluginObserver {
   }
 }
 
-fn validate_artifact_file_path(path: &Path, expected_ext: &str, label: &str) -> Result<(), WasmHostError> {
+fn validate_wasm_file_path(path: &Path) -> Result<(), WasmHostError> {
   if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
     if FORBIDDEN_NATIVE_EXTENSIONS.iter().any(|f| f.strip_prefix('.').is_some_and(|stem| ext.eq_ignore_ascii_case(stem))) {
       return Err(WasmHostError::NativeAddonForbidden { path: path.to_path_buf() });
     }
-    if ext.eq_ignore_ascii_case(expected_ext) {
+    if ext.eq_ignore_ascii_case("wasm") {
       return Ok(());
     }
   }
-  Err(WasmHostError::InvalidArtifact { message: format!("expected a .{expected_ext} {label} file, got {}", path.display()) })
-}
-
-fn validate_wasm_file_path(path: &Path) -> Result<(), WasmHostError> {
-  validate_artifact_file_path(path, "wasm", "component")
+  Err(WasmHostError::InvalidArtifact { message: format!("expected a .wasm component file, got {}", path.display()) })
 }
 
 pub fn validate_wasm_component_header(path: Option<&Path>, bytes: &[u8]) -> Result<(), WasmHostError> {
@@ -3782,7 +3768,7 @@ fn resolve_manifest_plugin_name(m: &WasmPluginManifest, path: Option<&Path>) -> 
 fn has_wasm_sig_suffix(path: &Path) -> bool {
   path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
     let b = n.as_bytes();
-    (b.len() >= 9 && b[b.len() - 9..].eq_ignore_ascii_case(b".wasm.sig")) || (b.len() >= 10 && b[b.len() - 10..].eq_ignore_ascii_case(b".cwasm.sig"))
+    b.len() >= 9 && b[b.len() - 9..].eq_ignore_ascii_case(b".wasm.sig")
   })
 }
 
@@ -4026,7 +4012,6 @@ struct LivePluginInstance {
   limits: Arc<WasmResourceLimits>,
   tick_epoch: Arc<AtomicU64>,
   deadline_tick: Arc<AtomicU64>,
-  ignore_pool_abort: Arc<AtomicBool>,
   invocations: u64,
   last_used_at: tokio::time::Instant,
   disposed: bool,
@@ -4062,7 +4047,20 @@ fn arm_store_epoch_deadline(store: &mut Store<WasmStoreState>, tick_epoch: &Atom
 struct ConfiguredStore {
   store: Store<WasmStoreState>,
   deadline_tick: Arc<AtomicU64>,
-  ignore_pool_abort: Arc<AtomicBool>,
+}
+
+fn set_store_epoch_callback(store: &mut Store<WasmStoreState>, tick_epoch: &Arc<AtomicU64>, deadline_tick: &Arc<AtomicU64>, aborted: Option<&Arc<AtomicBool>>) {
+  let (tick_cb, dead_cb, abort_cb) = (Arc::clone(tick_epoch), Arc::clone(deadline_tick), aborted.cloned());
+  store.epoch_deadline_callback(move |_| {
+    if abort_cb.as_ref().is_some_and(|a| a.load(Ordering::Acquire)) {
+      return Ok(UpdateDeadline::Interrupt);
+    }
+    let d = dead_cb.load(Ordering::Acquire);
+    if d != u64::MAX && tick_cb.load(Ordering::Acquire) >= d {
+      return Ok(UpdateDeadline::Interrupt);
+    }
+    Ok(UpdateDeadline::Yield(1))
+  });
 }
 
 fn configure_store(
@@ -4082,20 +4080,9 @@ fn configure_store(
   };
   store.fuel_async_yield_interval(yield_iv).map_err(map_inst)?;
   let deadline_tick = Arc::new(AtomicU64::new(u64::MAX));
-  let ignore_pool_abort = Arc::new(AtomicBool::new(false));
-  let (tick_cb, dead_cb, abort_cb, ignore_abort_cb) = (Arc::clone(tick_epoch), Arc::clone(&deadline_tick), aborted.cloned(), Arc::clone(&ignore_pool_abort));
-  store.epoch_deadline_callback(move |_| {
-    if !ignore_abort_cb.load(Ordering::Acquire) && abort_cb.as_ref().is_some_and(|a| a.load(Ordering::Acquire)) {
-      return Ok(UpdateDeadline::Interrupt);
-    }
-    let d = dead_cb.load(Ordering::Acquire);
-    if d != u64::MAX && tick_cb.load(Ordering::Acquire) >= d {
-      return Ok(UpdateDeadline::Interrupt);
-    }
-    Ok(UpdateDeadline::Yield(1))
-  });
+  set_store_epoch_callback(&mut store, tick_epoch, &deadline_tick, aborted);
   arm_store_epoch_deadline(&mut store, tick_epoch, &deadline_tick, limits.epoch_deadline);
-  Ok(ConfiguredStore { store, deadline_tick, ignore_pool_abort })
+  Ok(ConfiguredStore { store, deadline_tick })
 }
 
 struct ComponentSpec {
@@ -4145,56 +4132,35 @@ fn validate_manifest_config_bytes(schema: &WasmConfigSchema, plugin_name: &str, 
 impl InstanceFactory {
   async fn instantiate_and_apply(&self) -> Result<LivePluginInstance, WasmHostError> {
     let spec = &self.spec;
-    let fs_root = spec.fs_root.as_deref().map(Arc::from);
-    let state = if spec.wasi_policy.preopened_dirs.is_empty() {
+    let needs_blocking = !spec.wasi_policy.preopened_dirs.is_empty();
+    let (s, ctx, event_tx, handle_slot, resources) = (Arc::clone(spec), self.ctx.clone(), self.event_tx.clone(), self.handle_slot.clone(), Arc::clone(&self.resources));
+    let build_state = move || {
+      let fs_root = s.fs_root.as_deref().map(Arc::from);
       WasmStoreState::new_with_capabilities(
-        Arc::clone(&spec.plugin_name),
-        self.ctx.clone(),
-        spec.inject.clone(),
-        Arc::clone(&spec.limits),
-        &spec.wasi_policy,
+        Arc::clone(&s.plugin_name),
+        ctx,
+        s.inject.clone(),
+        Arc::clone(&s.limits),
+        &s.wasi_policy,
         fs_root,
-        &spec.capabilities,
-        spec.capability_source,
-        self.event_tx.clone(),
-        spec.observer.clone(),
-        Some(self.handle_slot.clone()),
-        Arc::clone(&self.resources),
-        spec.log_sink.clone(),
-        spec.signer.is_some(),
+        &s.capabilities,
+        s.capability_source,
+        event_tx,
+        s.observer.clone(),
+        Some(handle_slot),
+        resources,
+        s.log_sink.clone(),
+        s.signer.is_some(),
         #[cfg(feature = "wasi-http")]
-        spec.wasi_http.clone(),
-      )?
-    } else {
-      let spec = Arc::clone(spec);
-      let ctx = self.ctx.clone();
-      let event_tx = self.event_tx.clone();
-      let handle_slot = self.handle_slot.clone();
-      let resources = Arc::clone(&self.resources);
-      tokio::task::spawn_blocking(move || {
-        WasmStoreState::new_with_capabilities(
-          Arc::clone(&spec.plugin_name),
-          ctx,
-          spec.inject.clone(),
-          Arc::clone(&spec.limits),
-          &spec.wasi_policy,
-          fs_root,
-          &spec.capabilities,
-          spec.capability_source,
-          event_tx,
-          spec.observer.clone(),
-          Some(handle_slot),
-          resources,
-          spec.log_sink.clone(),
-          spec.signer.is_some(),
-          #[cfg(feature = "wasi-http")]
-          spec.wasi_http.clone(),
-        )
-      })
-      .await
-      .map_err(|e| WasmHostError::from(e).with_context(WasmErrorContext::new(&*self.spec.plugin_name, WasmLifecycleStage::Instantiate)))??
+        s.wasi_http.clone(),
+      )
     };
-    let ConfiguredStore { mut store, deadline_tick, ignore_pool_abort } = configure_store(&spec.engine, state, &spec.plugin_name, &spec.limits, &spec.tick_epoch, Some(&self.aborted))?;
+    let state = if needs_blocking {
+      tokio::task::spawn_blocking(build_state).await.map_err(|e| WasmHostError::from(e).with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Instantiate)))??
+    } else {
+      build_state()?
+    };
+    let ConfiguredStore { mut store, deadline_tick } = configure_store(&spec.engine, state, &spec.plugin_name, &spec.limits, &spec.tick_epoch, Some(&self.aborted))?;
     let init_started = spec.limits.max_call_duration.map(|_| Instant::now());
     let bindings = match run_with_timeout(spec.limits.max_call_duration, spec.plugin_pre.instantiate_async(&mut store)).await {
       Ok(Ok(bindings)) => bindings,
@@ -4248,7 +4214,6 @@ impl InstanceFactory {
       limits: Arc::clone(&spec.limits),
       tick_epoch: Arc::clone(&spec.tick_epoch),
       deadline_tick,
-      ignore_pool_abort,
       invocations: 0,
       last_used_at: tokio::time::Instant::now(),
       disposed: false,
@@ -4552,6 +4517,11 @@ macro_rules! loader_cap_builders {
 loader_cap_builders!(with_allowed_inject, with_allowed_events, with_allowed_env, with_allowed_kv_stores, with_allowed_variables, with_allowed_provides);
 
 impl WasmPluginLoader {
+  fn verify_manifest_signature(&self, m: &WasmPluginManifest, digest: Blake3Hash, env: &WasmSignedEnvelope) -> Result<VerifiedWasmArtifact, WasmHostError> {
+    let expected_name = (!m.name.trim().is_empty()).then_some(m.name.as_str()).filter(|_| env.body.plugin_name.is_some());
+    verify_wasm_envelope_with_digest(&self.trust_store, digest, env, expected_name, Some(m))
+  }
+
   fn manifest_signature_eligible_for_passthrough(&self, m: &WasmPluginManifest) -> bool {
     let Some(ref env) = m.signature else {
       return false;
@@ -4563,8 +4533,7 @@ impl WasmPluginLoader {
       },
       None => env.body.artifact_digest,
     };
-    let expected_name = (!m.name.trim().is_empty()).then_some(m.name.as_str()).filter(|_| env.body.plugin_name.is_some());
-    verify_wasm_envelope_with_digest(&self.trust_store, digest, env, expected_name, Some(m)).is_ok()
+    self.verify_manifest_signature(m, digest, env).is_ok()
   }
 
   pub fn resolve_manifest_inject(&self, m: &WasmPluginManifest) -> Inject {
@@ -4667,13 +4636,8 @@ impl WasmPluginLoader {
         return Err(WasmHostError::DigestMismatch { expected, actual: digest });
       }
     }
-    let signer_key_id = if let Some(ref env) = manifest.signature {
-      let expected_name = (!manifest.name.trim().is_empty()).then_some(manifest.name.as_str()).filter(|_| env.body.plugin_name.is_some());
-      let verified = verify_wasm_envelope_with_digest(&self.trust_store, digest, env, expected_name, Some(manifest)).inspect_err(|_| reject(Some(env.key_id)))?;
-      verified.signer_key_id
-    } else {
-      existing_signer
-    };
+    let signer_key_id =
+      if let Some(ref env) = manifest.signature { self.verify_manifest_signature(manifest, digest, env).inspect_err(|_| reject(Some(env.key_id)))?.signer_key_id } else { existing_signer };
     Ok(VerifiedWasmArtifact { digest, signer_key_id })
   }
 
@@ -5081,31 +5045,27 @@ impl WasmPluginLoader {
         let (dh, dc, dobs) = (handle, ctx, spec.observer.clone());
         let delivery_stack = current_active_plugin_stack();
         let mut event_rx = event_rx;
-        let delivery_task = tokio::spawn(with_inherited_plugin_stack(delivery_stack.clone(), async move {
-          let mut workers = tokio::task::JoinSet::new();
-          let (h, c, obs, stack) = (dh.clone(), dc.clone(), dobs.clone(), delivery_stack);
-          workers.spawn(with_inherited_plugin_stack(stack, async move {
-            while h.is_alive().await {
-              let Some(env) = event_rx.recv().await else {
-                break;
-              };
-              if !h.is_alive().await {
-                break;
-              }
-              if let Err(err) = h.call_event_with_hops(&env.topic, &env.payload, env.hops).await
-                && !handle_delivery_err(h.is_alive().await, &obs, &c, &err)
-              {
-                break;
-              }
+        let delivery_task = tokio::spawn(with_inherited_plugin_stack(delivery_stack, async move {
+          while dh.is_alive().await {
+            let Some(env) = event_rx.recv().await else {
+              break;
+            };
+            if !dh.is_alive().await {
+              break;
             }
-          }));
-          while let Some(res) = workers.join_next().await {
-            if let Err(join_err) = res {
-              if !dh.is_alive().await && join_err.is_cancelled() {
-                break;
+            let res = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(dh.call_event_with_hops(&env.topic, &env.payload, env.hops))).await;
+            match res {
+              Ok(Ok(())) => {}
+              Ok(Err(err)) => {
+                if !handle_delivery_err(dh.is_alive().await, &dobs, &dc, &err) {
+                  break;
+                }
               }
-              let err = WasmHostError::TaskJoin(join_err.to_string()).with_context(WasmErrorContext::new(dh.name(), WasmLifecycleStage::Event));
-              let _ = handle_delivery_err(dh.is_alive().await || join_err.is_panic(), &dobs, &dc, &err);
+              Err(payload) => {
+                let msg = payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str)).unwrap_or("event delivery task panicked");
+                let err = WasmHostError::TaskJoin(format!("task panicked: {msg}")).with_context(WasmErrorContext::new(dh.name(), WasmLifecycleStage::Event));
+                let _ = handle_delivery_err(true, &dobs, &dc, &err);
+              }
             }
           }
         }));
@@ -5125,7 +5085,7 @@ impl WasmPluginLoader {
             if let Some(mut live) = live {
               if !live.disposed {
                 live.disposed = true;
-                live.ignore_pool_abort.store(true, Ordering::Release);
+                set_store_epoch_callback(&mut live.store, &live.tick_epoch, &live.deadline_tick, None);
                 if matches!(live.bindings, LiveBindings::CordisPlugin(_)) {
                   if let Err(e) = live.arm_invocation(live.limits.dispose_fuel, 0) {
                     dispose_err = Some(contextualize_wasmtime_error(&spec.plugin_name, WasmLifecycleStage::Dispose, None, &live.limits, e, None));

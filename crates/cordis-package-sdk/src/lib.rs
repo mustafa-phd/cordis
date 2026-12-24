@@ -12,7 +12,6 @@ pub use cordis_package_wasm::wire::{codec, fs, services};
 pub mod config {
   use alloc::format;
   use alloc::string::String;
-  use alloc::vec::Vec;
   use cordis_package_wasm::wire::codec::GuestError;
   pub use cordis_package_wasm::wire::config::{ConfigFieldSchema, ConfigFieldType, ConfigSchema, MAX_CONFIG_DECODE_DEPTH, WireConfigValue};
   use serde::de::{self, DeserializeOwned, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess, Visitor};
@@ -27,23 +26,8 @@ pub mod config {
     T::deserialize(ConfigDeserializer { value, depth: 0 })
   }
 
-  fn check_depth(depth: usize) -> Result<usize, GuestError> {
-    if depth >= MAX_CONFIG_DECODE_DEPTH {
-      return Err(GuestError::DepthExceeded { max: MAX_CONFIG_DECODE_DEPTH });
-    }
-    Ok(depth + 1)
-  }
-
-  fn visit_checked_int<'de, V: Visitor<'de>, T: TryFrom<i64>>(value: i64, type_name: &str, visit: impl FnOnce(V, T) -> Result<V::Value, GuestError>, visitor: V) -> Result<V::Value, GuestError> {
-    visit(visitor, T::try_from(value).map_err(|_| cfg_err(format!("integer {value} out of range for {type_name}")))?)
-  }
-
-  fn visit_single_char<'de, V: Visitor<'de>>(s: &str, visitor: V) -> Result<V::Value, GuestError> {
-    let mut chars = s.chars();
-    match (chars.next(), chars.next()) {
-      (Some(c), None) => visitor.visit_char(c),
-      _ => Err(cfg_err(format!("expected single char string, got {s:?}"))),
-    }
+  fn next_depth(depth: usize) -> Result<usize, GuestError> {
+    if depth >= MAX_CONFIG_DECODE_DEPTH { Err(GuestError::DepthExceeded { max: MAX_CONFIG_DECODE_DEPTH }) } else { Ok(depth + 1) }
   }
 
   struct ConfigDeserializer<'a> {
@@ -52,15 +36,13 @@ pub mod config {
   }
 
   macro_rules! checked_int_methods {
-    ($($method:ident => $ty:literal, $visit:ident;)*) => {
-      $(
-        fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-          match self.value {
-            WireConfigValue::Int(i) => visit_checked_int(*i, $ty, Visitor::$visit, visitor),
-            _ => self.deserialize_any(visitor),
-          }
+    ($($method:ident => $ty:ty, $visit:ident;)*) => {
+      $(fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+        match self.value {
+          WireConfigValue::Int(i) => visitor.$visit(<$ty>::try_from(*i).map_err(|_| cfg_err(format!("integer {i} out of range for {}", stringify!($ty))))?),
+          _ => self.deserialize_any(visitor),
         }
-      )*
+      })*
     };
   }
 
@@ -80,64 +62,14 @@ pub mod config {
     }
 
     checked_int_methods! {
-      deserialize_i8 => "i8", visit_i8;
-      deserialize_i16 => "i16", visit_i16;
-      deserialize_i32 => "i32", visit_i32;
-      deserialize_u8 => "u8", visit_u8;
-      deserialize_u16 => "u16", visit_u16;
-      deserialize_u32 => "u32", visit_u32;
-      deserialize_u64 => "u64", visit_u64;
-      deserialize_u128 => "u128", visit_u128;
-    }
-
-    fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::Int(i) => visitor.visit_i128(i128::from(*i)),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::Float(f) => visitor.visit_f32(*f as f32),
-        WireConfigValue::Int(i) => visitor.visit_f32(*i as f32),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::Float(f) => visitor.visit_f64(*f),
-        WireConfigValue::Int(i) => visitor.visit_f64(*i as f64),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::String(s) => visit_single_char(s, visitor),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::String(s) => visitor.visit_borrowed_bytes(s.as_bytes()),
-        WireConfigValue::Array(items) => {
-          let _ = check_depth(self.depth)?;
-          let mut buf = Vec::with_capacity(items.len());
-          for item in items {
-            let WireConfigValue::Int(i) = item else { return Err(cfg_err("expected integer byte in byte array")) };
-            buf.push(u8::try_from(*i).map_err(|_| cfg_err(format!("byte value {i} out of range for u8")))?);
-          }
-          visitor.visit_byte_buf(buf)
-        }
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      self.deserialize_bytes(visitor)
+      deserialize_i8 => i8, visit_i8;
+      deserialize_i16 => i16, visit_i16;
+      deserialize_i32 => i32, visit_i32;
+      deserialize_u8 => u8, visit_u8;
+      deserialize_u16 => u16, visit_u16;
+      deserialize_u32 => u32, visit_u32;
+      deserialize_u64 => u64, visit_u64;
+      deserialize_u128 => u128, visit_u128;
     }
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
@@ -161,7 +93,7 @@ pub mod config {
     }
 
     serde::forward_to_deserialize_any! {
-      bool i64 str string unit unit_struct seq tuple tuple_struct map struct identifier
+      bool i64 i128 f32 f64 char str string bytes byte_buf unit unit_struct seq tuple tuple_struct map struct identifier
     }
   }
 
@@ -172,15 +104,9 @@ pub mod config {
 
   impl<'de> SeqAccess<'de> for ConfigSeqAccess<'de> {
     type Error = GuestError;
-
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, GuestError> {
-      let Some(value) = self.iter.next() else {
-        return Ok(None);
-      };
-      let next_depth = check_depth(self.depth)?;
-      seed.deserialize(ConfigDeserializer { value, depth: next_depth }).map(Some)
+      self.iter.next().map(|value| seed.deserialize(ConfigDeserializer { value, depth: next_depth(self.depth)? })).transpose()
     }
-
     fn size_hint(&self) -> Option<usize> {
       Some(self.iter.len())
     }
@@ -194,22 +120,15 @@ pub mod config {
 
   impl<'de> MapAccess<'de> for ConfigMapAccess<'de> {
     type Error = GuestError;
-
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, GuestError> {
-      match self.iter.next() {
-        Some((k, v)) => {
-          self.current = Some(v);
-          seed.deserialize(IntoDeserializer::<GuestError>::into_deserializer(k.as_str())).map(Some)
-        }
-        None => Ok(None),
-      }
+      let Some((k, v)) = self.iter.next() else { return Ok(None) };
+      self.current = Some(v);
+      seed.deserialize(IntoDeserializer::<GuestError>::into_deserializer(k.as_str())).map(Some)
     }
-
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, GuestError> {
       let value = self.current.take().ok_or_else(|| cfg_err("map value requested before key"))?;
-      seed.deserialize(ConfigDeserializer { value, depth: check_depth(self.depth)? })
+      seed.deserialize(ConfigDeserializer { value, depth: next_depth(self.depth)? })
     }
-
     fn size_hint(&self) -> Option<usize> {
       Some(self.iter.len())
     }
@@ -223,43 +142,25 @@ pub mod config {
 
   impl<'de> EnumAccess<'de> for ConfigEnumAccess<'de> {
     type Error = GuestError;
-    type Variant = ConfigVariantAccess<'de>;
-
-    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant), GuestError> {
-      let val = seed.deserialize(IntoDeserializer::<GuestError>::into_deserializer(self.variant))?;
-      Ok((val, ConfigVariantAccess { payload: self.payload, depth: self.depth }))
+    type Variant = Self;
+    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self), GuestError> {
+      Ok((seed.deserialize(IntoDeserializer::<GuestError>::into_deserializer(self.variant))?, self))
     }
   }
 
-  struct ConfigVariantAccess<'a> {
-    payload: &'a WireConfigValue,
-    depth: usize,
-  }
-
-  impl<'de> ConfigVariantAccess<'de> {
-    fn into_deserializer(self) -> Result<ConfigDeserializer<'de>, GuestError> {
-      let depth = check_depth(self.depth)?;
-      Ok(ConfigDeserializer { value: self.payload, depth })
-    }
-  }
-
-  impl<'de> VariantAccess<'de> for ConfigVariantAccess<'de> {
+  impl<'de> VariantAccess<'de> for ConfigEnumAccess<'de> {
     type Error = GuestError;
-
     fn unit_variant(self) -> Result<(), GuestError> {
       if matches!(self.payload, WireConfigValue::Null) { Ok(()) } else { Err(cfg_err("expected null for unit variant")) }
     }
-
     fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, GuestError> {
-      seed.deserialize(self.into_deserializer()?)
+      seed.deserialize(ConfigDeserializer { value: self.payload, depth: next_depth(self.depth)? })
     }
-
     fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, GuestError> {
-      de::Deserializer::deserialize_seq(self.into_deserializer()?, visitor)
+      de::Deserializer::deserialize_seq(ConfigDeserializer { value: self.payload, depth: next_depth(self.depth)? }, visitor)
     }
-
     fn struct_variant<V: Visitor<'de>>(self, _fields: &'static [&'static str], visitor: V) -> Result<V::Value, GuestError> {
-      de::Deserializer::deserialize_map(self.into_deserializer()?, visitor)
+      de::Deserializer::deserialize_map(ConfigDeserializer { value: self.payload, depth: next_depth(self.depth)? }, visitor)
     }
   }
 }
@@ -366,7 +267,7 @@ pub mod wit {
 pub use alloc::collections::BTreeMap;
 pub use alloc::string::{String, ToString};
 pub use alloc::{format, vec, vec::Vec};
-pub use codec::{DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError, MAX_WIRE_PAYLOAD_BYTES, decode, decode_bounded, decode_bounded_with_depth, encode, encode_bounded};
+pub use codec::{DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError, decode, decode_bounded, decode_bounded_with_depth, encode, encode_bounded};
 pub use config::{ConfigFieldSchema, ConfigFieldType, ConfigSchema, MAX_CONFIG_DECODE_DEPTH, WireConfigValue};
 #[cfg(feature = "runtime")]
 pub use rpc::http::{HttpRequestStream, HttpResponseStream};
@@ -768,11 +669,6 @@ pub mod rpc {
     }
     pub fn post_postcard<T: Serialize + ?Sized>(url: impl AsRef<str>, value: &T) -> Result<HttpResponse, String> {
       with_encoded_str(value, |body| send_request("POST", url.as_ref(), &[("content-type", POSTCARD_CONTENT_TYPE)], body))
-    }
-    #[cfg(feature = "json")]
-    pub fn post_json<T: Serialize + ?Sized>(url: impl AsRef<str>, value: &T) -> Result<HttpResponse, String> {
-      let body = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-      send_request("POST", url.as_ref(), &[("content-type", crate::services::http::JSON_CONTENT_TYPE)], &body)
     }
 
     fn is_host_closed_stream_error(err: &str) -> bool {
@@ -1262,10 +1158,10 @@ pub mod prelude {
   pub use crate::ssr;
   pub use crate::{
     ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpRequestEnvelope,
-    HttpRequestStream, HttpResponseEnvelope, HttpResponseStream, HttpStreamingRequestEnvelope, KvStore, Logger, MAX_CONFIG_DECODE_DEPTH, MAX_WIRE_PAYLOAD_BYTES, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP,
-    SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, Serialize, ServiceRouter, String, ToString, Vec, WireConfigValue, call, call_raw, debug, decode,
-    decode_bounded, decode_bounded_with_depth, emit, emit_raw, encode, encode_bounded, env, error, export_plugin, format, fs, http, info, kv, log, logger, on, on_dispose, on_raw, plugin, provide,
-    register_callback, register_callback_raw, rpc, server, timer, trace, unregister_callback, variables, vec, warn,
+    HttpRequestStream, HttpResponseEnvelope, HttpResponseStream, HttpStreamingRequestEnvelope, KvStore, Logger, MAX_CONFIG_DECODE_DEPTH, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV,
+    SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, Serialize, ServiceRouter, String, ToString, Vec, WireConfigValue, call, call_raw, debug, decode, decode_bounded,
+    decode_bounded_with_depth, emit, emit_raw, encode, encode_bounded, env, error, export_plugin, format, fs, http, info, kv, log, logger, on, on_dispose, on_raw, plugin, provide, register_callback,
+    register_callback_raw, rpc, server, timer, trace, unregister_callback, variables, vec, warn,
   };
 }
 

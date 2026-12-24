@@ -753,16 +753,10 @@ mod host_abi_manifest_and_profiles {
       initial_fuel: Some(10_000),
       dispose_fuel: Some(1_000),
       epoch_deadline: Some(2),
-      max_concurrent_instances: Some(3),
-      prewarm_instances: Some(2),
-      min_idle_instances: Some(1),
       ..Default::default()
     };
     let res = ceiling.apply_manifest_limits(&tighter).unwrap();
-    assert_eq!(
-      (res.max_memory_bytes, res.max_table_elements, res.max_payload_bytes, res.min_timer_interval_ms, res.initial_fuel, res.prewarm_instances, res.min_idle_instances),
-      (4 << 20, 500, 256, 200, Some(10_000), 2, 1)
-    );
+    assert_eq!((res.max_memory_bytes, res.max_table_elements, res.max_payload_bytes, res.min_timer_interval_ms, res.initial_fuel), (4 << 20, 500, 256, 200, Some(10_000)));
     let looser = WasmManifestLimits {
       max_memory_bytes: Some(128 << 20),
       max_table_elements: Some(99_999),
@@ -774,21 +768,13 @@ mod host_abi_manifest_and_profiles {
       initial_fuel: Some(999_999_999),
       dispose_fuel: Some(999_999_999),
       epoch_deadline: Some(100),
-      prewarm_instances: Some(16),
-      min_idle_instances: Some(16),
       ..Default::default()
     };
     assert_eq!(ceiling.apply_manifest_limits(&looser).unwrap(), ceiling);
-    let lowered_conc = ceiling.apply_manifest_limits(&WasmManifestLimits { max_concurrent_instances: Some(1), ..Default::default() }).unwrap();
-    assert_eq!((lowered_conc.prewarm_instances, lowered_conc.min_idle_instances), (1, 1));
     for bad in [
       WasmManifestLimits { max_memory_bytes: Some(0), ..Default::default() },
       WasmManifestLimits { max_payload_bytes: Some(0), ..Default::default() },
       WasmManifestLimits { init_fuel: Some(0), ..Default::default() },
-      WasmManifestLimits { prewarm_instances: Some(0), ..Default::default() },
-      WasmManifestLimits { min_idle_instances: Some(0), ..Default::default() },
-      WasmManifestLimits { max_concurrent_instances: Some(2), prewarm_instances: Some(3), ..Default::default() },
-      WasmManifestLimits { max_concurrent_instances: Some(2), min_idle_instances: Some(3), ..Default::default() },
     ] {
       assert!(matches!(ceiling.apply_manifest_limits(&bad), Err(WasmHostError::InvalidManifest(_))));
     }

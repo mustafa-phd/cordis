@@ -465,7 +465,6 @@ pub mod limits {
     pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
     pub const DEFAULT_MAX_STDIO_BYTES: usize = 16 * 1024;
     pub const DEFAULT_MAX_STDIO_LINE_BYTES: usize = 4 * 1024;
-    pub const DEFAULT_MAX_STDIO_BUFFER_BYTES: usize = DEFAULT_MAX_STDIO_BYTES;
     pub const DEFAULT_MAX_WASI_ENV_ENTRIES: usize = 64;
     pub const DEFAULT_MAX_WASI_ARGS: usize = 64;
     pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 256;
@@ -480,9 +479,6 @@ pub mod limits {
     pub const DEFAULT_MAX_OPEN_HTTP_STREAMS: usize = 16;
     pub const DEFAULT_MAX_INBOUND_STREAM_BYTES: usize = 64 * 1024 * 1024;
     pub const DEFAULT_MAX_CACHED_COMPONENTS: usize = 64;
-    pub const DEFAULT_MAX_CONCURRENT_INSTANCES: usize = 1;
-    pub const DEFAULT_PREWARM_INSTANCES: usize = 1;
-    pub const DEFAULT_MIN_IDLE_INSTANCES: usize = 1;
     pub const DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES: u32 = 128;
     pub const DEFAULT_POOL_TOTAL_MEMORIES: u32 = 256;
     pub const DEFAULT_POOL_TOTAL_TABLES: u32 = 256;
@@ -571,7 +567,7 @@ pub mod limits {
           max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
           max_stdio_bytes: DEFAULT_MAX_STDIO_BYTES,
           max_stdio_line_bytes: DEFAULT_MAX_STDIO_LINE_BYTES,
-          max_stdio_buffer_bytes: DEFAULT_MAX_STDIO_BUFFER_BYTES,
+          max_stdio_buffer_bytes: DEFAULT_MAX_STDIO_BYTES,
           max_wasi_env_entries: DEFAULT_MAX_WASI_ENV_ENTRIES,
           max_wasi_args: DEFAULT_MAX_WASI_ARGS,
           wasi_allow_stdout: false,
@@ -592,9 +588,9 @@ pub mod limits {
           max_inbound_stream_bytes: DEFAULT_MAX_INBOUND_STREAM_BYTES,
           event_queue_capacity: DEFAULT_EVENT_QUEUE_CAPACITY,
           max_cached_components: DEFAULT_MAX_CACHED_COMPONENTS,
-          max_concurrent_instances: DEFAULT_MAX_CONCURRENT_INSTANCES,
-          prewarm_instances: DEFAULT_PREWARM_INSTANCES,
-          min_idle_instances: DEFAULT_MIN_IDLE_INSTANCES,
+          max_concurrent_instances: 1,
+          prewarm_instances: 1,
+          min_idle_instances: 1,
           enable_pooling_allocator: true,
           pool_total_component_instances: DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES,
           pool_total_memories: DEFAULT_POOL_TOTAL_MEMORIES,
@@ -662,13 +658,9 @@ pub mod limits {
         cf!(
           min
           max_memory_bytes, max_payload_bytes, max_stdio_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_wasi_env_entries, max_wasi_args, max_subscriptions, max_provided_services,
-          max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, max_outbound_http_timeout_ms, max_open_http_streams, max_inbound_stream_bytes, event_queue_capacity, max_concurrent_instances,
-          prewarm_instances, min_idle_instances, max_table_elements, max_instances, max_tables, max_memories,
+          max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, max_outbound_http_timeout_ms, max_open_http_streams, max_inbound_stream_bytes, event_queue_capacity,
+          max_table_elements, max_instances, max_tables, max_memories,
         );
-        let warm_cap =
-          if o.enable_pooling_allocator { o.max_concurrent_instances.min(usize::try_from(o.pool_total_component_instances.max(1)).unwrap_or(usize::MAX)) } else { o.max_concurrent_instances };
-        o.prewarm_instances = o.prewarm_instances.min(warm_cap);
-        o.min_idle_instances = o.min_idle_instances.min(warm_cap);
         cf!(and wasi_allow_stdout, wasi_allow_stderr, wasi_allow_env, wasi_allow_args, wasi_allow_wall_clock, wasi_allow_monotonic_clock);
         o.min_timer_interval_ms = self.min_timer_interval_ms.max(c.min_timer_interval_ms);
         o.init_fuel = clamp_opt(self.effective_init_fuel(), c.effective_init_fuel(), Ord::min);
@@ -689,7 +681,7 @@ pub mod limits {
           }
           set!(
             max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_subscriptions, max_provided_services, max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers,
-            min_timer_interval_ms, event_queue_capacity, max_concurrent_instances, prewarm_instances, min_idle_instances, max_table_elements, max_instances, max_tables, max_memories
+            min_timer_interval_ms, event_queue_capacity, max_table_elements, max_instances, max_tables, max_memories
           );
           if let Some(v) = o.max_stdio_buffer_bytes {
             m.max_stdio_buffer_bytes = v;
@@ -1052,9 +1044,6 @@ pub mod manifest {
     pub max_active_timers: Option<usize>,
     pub min_timer_interval_ms: Option<u64>,
     pub event_queue_capacity: Option<usize>,
-    pub max_concurrent_instances: Option<usize>,
-    pub prewarm_instances: Option<usize>,
-    pub min_idle_instances: Option<usize>,
     pub max_table_elements: Option<u32>,
     pub max_instances: Option<usize>,
     pub max_tables: Option<usize>,
@@ -1073,20 +1062,13 @@ pub mod manifest {
         ($($f:ident),+ $(,)?) => { $(if self.$f == Some(0) { return Err(inv(concat!("limits.", stringify!($f), " must be greater than 0"))); })+ };
       }
       nz!(
-        max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_head_hooks_per_plugin, event_queue_capacity, max_concurrent_instances, prewarm_instances,
-        min_idle_instances, max_table_elements, max_instances, max_tables, max_memories, init_fuel, initial_fuel, dispose_fuel, epoch_deadline, max_invocations_per_instance, max_idle_memory_bytes,
-        idle_ttl_ms
+        max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_head_hooks_per_plugin, event_queue_capacity, max_table_elements, max_instances, max_tables,
+        max_memories, init_fuel, initial_fuel, dispose_fuel, epoch_deadline, max_invocations_per_instance, max_idle_memory_bytes, idle_ttl_ms
       );
-      for (pair, msg) in [
-        ((self.max_stdio_line_bytes, self.max_stdio_buffer_bytes), "limits.max_stdio_line_bytes cannot exceed limits.max_stdio_buffer_bytes"),
-        ((self.prewarm_instances, self.max_concurrent_instances), "limits.prewarm_instances cannot exceed limits.max_concurrent_instances"),
-        ((self.min_idle_instances, self.max_concurrent_instances), "limits.min_idle_instances cannot exceed limits.max_concurrent_instances"),
-      ] {
-        if let (Some(a), Some(b)) = pair
-          && a > b
-        {
-          return Err(inv(msg));
-        }
+      if let (Some(a), Some(b)) = (self.max_stdio_line_bytes, self.max_stdio_buffer_bytes)
+        && a > b
+      {
+        return Err(inv("limits.max_stdio_line_bytes cannot exceed limits.max_stdio_buffer_bytes"));
       }
       Ok(())
     }
@@ -1193,13 +1175,6 @@ pub mod manifest {
   pub fn parse_blake3_hex(hex: &str) -> Result<cordis_integrity::Blake3Hash, WasmHostError> {
     let t = hex.trim();
     cordis_integrity::Blake3Hash::from_hex(t.strip_prefix("blake3:").unwrap_or(t)).map_err(|e| inv(format!("invalid expected_blake3: {e}")))
-  }
-  pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, WasmHostError> {
-    let t = hex.trim();
-    if t.is_empty() {
-      return Err(inv("hex byte field must be a non-empty even-length hex string"));
-    }
-    cordis_integrity::codec::decode_hex_bytes(t).map_err(|e| inv(format!("invalid hex byte field: {e}")))
   }
 
   #[cfg(not(target_arch = "wasm32"))]
@@ -1558,17 +1533,8 @@ pub mod manifest {
 /// and core config value wire encoding shared by `cordis-package-wasm` and `cordis-package-sdk`.
 pub mod wire {
 
-  use serde::{Deserialize, Serialize};
-
   /// Structured log severity level for `cordis:plugin/host@1.0.0`.
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-  pub enum HostLogLevel {
-    Trace,
-    Debug,
-    Info,
-    Warn,
-    Error,
-  }
+  pub use services::logger::LogLevel as HostLogLevel;
 
   pub mod codec {
     use alloc::format;
@@ -1581,7 +1547,6 @@ pub mod wire {
     use serde::de::DeserializeOwned;
 
     pub const DEFAULT_MAX_WIRE_PAYLOAD_BYTES: usize = 1024 * 1024;
-    pub const MAX_WIRE_PAYLOAD_BYTES: usize = DEFAULT_MAX_WIRE_PAYLOAD_BYTES;
     pub const DEFAULT_MAX_WIRE_DEPTH: usize = 128;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1924,29 +1889,6 @@ pub mod wire {
       Other,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    pub enum WatchEventKind {
-      Create,
-      Modify,
-      Remove,
-      Any,
-      CreateDir,
-      RemoveDir,
-    }
-
-    impl WatchEventKind {
-      pub const fn is_dir(self) -> bool {
-        matches!(self, Self::CreateDir | Self::RemoveDir)
-      }
-
-      pub const fn is_file(self) -> bool {
-        !self.is_dir()
-      }
-    }
-
-    wire_dto! {
-      hash WatchEvent { path: String, kind: WatchEventKind };
-    }
     wire_dto! {
       Stats { entry_type: EntryType, size: u64, mtime_ms: i64, mode: Option<u32>, ino: Option<u64>, dev: Option<u64>, version: Option<String> };
       DirEntry { name: String, entry_type: EntryType };
@@ -1987,8 +1929,6 @@ pub mod wire {
     pub const SERVICE_VARIABLES: &str = "variables";
 
     pub mod http {
-      #[cfg(feature = "json")]
-      pub use super::server::JSON_CONTENT_TYPE;
       use super::server::POSTCARD_CONTENT_TYPE;
       use crate::wire::codec::GuestError;
       use alloc::string::{String, ToString};
@@ -2136,11 +2076,6 @@ pub mod wire {
           }
           Ok(self)
         }
-        #[cfg(feature = "json")]
-        pub fn body_json<T: Serialize + ?Sized>(self, value: &T) -> Result<Self, serde_json::Error> {
-          let body = serde_json::to_vec(value)?;
-          Ok(self.body(body).set_header("content-type", JSON_CONTENT_TYPE))
-        }
       }
 
       impl HttpResponse {
@@ -2164,10 +2099,6 @@ pub mod wire {
         }
         pub fn postcard<T: DeserializeOwned>(&self) -> Result<T, GuestError> {
           crate::wire::codec::decode(&self.body)
-        }
-        #[cfg(feature = "json")]
-        pub fn json<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
-          serde_json::from_slice(&self.body)
         }
         #[inline]
         pub fn validate_headers(&self) -> Result<(), &'static str> {
@@ -2193,8 +2124,6 @@ pub mod wire {
       use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
       pub const POSTCARD_CONTENT_TYPE: &str = "application/x-postcard";
-      #[cfg(feature = "json")]
-      pub const JSON_CONTENT_TYPE: &str = "application/json";
 
       wire_dto! {
         RegisterRouteRequest { method: String, path: String, event_name: String };
@@ -2274,10 +2203,6 @@ pub mod wire {
         pub fn postcard<T: DeserializeOwned>(&self) -> Result<T, GuestError> {
           crate::wire::codec::decode(&self.body)
         }
-        #[cfg(feature = "json")]
-        pub fn json<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
-          serde_json::from_slice(&self.body)
-        }
       }
 
       impl HttpResponseEnvelope {
@@ -2307,15 +2232,6 @@ pub mod wire {
         }
         pub fn postcard<T: Serialize + ?Sized>(status: u16, value: &T) -> Result<Self, postcard::Error> {
           Ok(Self::new(status, crate::wire::codec::encode(value).map_err(map_encode_err)?))
-        }
-        #[cfg(feature = "json")]
-        pub fn ok_json<T: Serialize + ?Sized>(value: &T) -> Result<Self, serde_json::Error> {
-          Self::json(200, value)
-        }
-        #[cfg(feature = "json")]
-        pub fn json<T: Serialize + ?Sized>(status: u16, value: &T) -> Result<Self, serde_json::Error> {
-          let body = serde_json::to_vec(value)?;
-          Ok(Self { status, status_text: String::new(), headers: alloc::vec![("content-type".to_string(), JSON_CONTENT_TYPE.to_string())], body })
         }
         pub fn text(body: impl Into<String>) -> Self {
           Self { status: 200, status_text: String::new(), headers: alloc::vec![("content-type".to_string(), "text/plain;charset=UTF-8".to_string())], body: body.into().into_bytes() }

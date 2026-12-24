@@ -368,10 +368,10 @@ fn native_stubs_rpc_clients_logger_kv_and_stream_guards() {
   assert_unsupported(store.set_str("k", "v"));
 
   // Oversized payload checks across emit/call/fs/http/logger/kv.
-  let big = vec![0u8; MAX_WIRE_PAYLOAD_BYTES + 1];
-  let big_str = "x".repeat(MAX_WIRE_PAYLOAD_BYTES + 1);
-  assert!(matches!(emit("big", &big), Err(GuestError::PayloadTooLarge { limit: MAX_WIRE_PAYLOAD_BYTES, .. })));
-  assert!(matches!(call::<Vec<u8>, ()>("svc", "m", &big), Err(GuestError::PayloadTooLarge { limit: MAX_WIRE_PAYLOAD_BYTES, .. })));
+  let big = vec![0u8; DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 1];
+  let big_str = "x".repeat(DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 1);
+  assert!(matches!(emit("big", &big), Err(GuestError::PayloadTooLarge { limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES, .. })));
+  assert!(matches!(call::<Vec<u8>, ()>("svc", "m", &big), Err(GuestError::PayloadTooLarge { limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES, .. })));
   for err in [
     rpc::fs::write_file("/big", &big).unwrap_err(),
     rpc::http::post_bytes("https://example.test/big", big.clone()).unwrap_err(),
@@ -712,13 +712,6 @@ fn dx_helpers_plugin_macros_responses_timers_kv_and_http() {
   assert_eq!((redir.status, redir.headers.as_slice(), redir.body.is_empty()), (302, &[("location".to_string(), "/login".to_string())][..], true));
   let pc = HttpResponseEnvelope::postcard(201, &42u32).unwrap();
   assert_eq!((pc.status, decode::<u32>(&pc.body).unwrap()), (201, 42));
-  #[cfg(feature = "json")]
-  {
-    let js = HttpResponseEnvelope::json(202, &PluginConfig { greeting: "ok".into() }).unwrap();
-    assert_eq!(js.status, 202);
-    assert_eq!(js.headers.as_slice(), &[("content-type".to_string(), "application/json".to_string())][..]);
-    assert_eq!(serde_json::from_slice::<PluginConfig>(&js.body).unwrap().greeting, "ok");
-  }
 
   // 3. rpc::timer::{after, every, after_typed, every_typed} wire compatibility.
   let seen_timers = Arc::new(Mutex::new(Vec::<ScheduleTimerRequest>::new()));
