@@ -483,3 +483,54 @@ fn discriminated_union_o1_dispatch_pinpoint_errors_and_edge_cases() {
   let deep_err = deep_du.validate(&ConfigValue::object(vec![("k".into(), ConfigValue::String("a".into())), ("leaf".into(), ConfigValue::Bool(true))])).unwrap_err();
   assert!(deep_err.message.contains("depth"), "expected depth error, got {deep_err}");
 }
+
+#[test]
+fn path_stack_depths_16_and_17_formatting_and_union_truncation() {
+  for depth in [16usize, 17usize] {
+    // Build a mixed object/array schema and matching value of exact depth `depth` with an invalid leaf.
+    let mut leaf_schema = SchemaType::integer_range(Some(10), None);
+    let mut bad_val = ConfigValue::Int(1);
+    let mut ok_val = ConfigValue::Int(42);
+    let mut segs = Vec::with_capacity(depth);
+    for level in (0..depth).rev() {
+      if level % 2 == 0 {
+        let key = format!("k{level}");
+        leaf_schema = SchemaType::object().required_field(&key, leaf_schema).build();
+        bad_val = ConfigValue::object(vec![(key.clone(), bad_val)]);
+        ok_val = ConfigValue::object(vec![(key.clone(), ok_val)]);
+        segs.push(format!(".{key}"));
+      } else {
+        leaf_schema = SchemaType::array(leaf_schema).build();
+        bad_val = ConfigValue::Array(vec![bad_val]);
+        ok_val = ConfigValue::Array(vec![ok_val]);
+        segs.push("[0]".to_owned());
+      }
+    }
+    segs.reverse();
+    let expected_path = format!("${}", segs.concat());
+
+    assert!(leaf_schema.validate(&ok_val).is_ok());
+    let err = leaf_schema.validate(&bad_val).unwrap_err();
+    assert_eq!(err.path, expected_path);
+    assert!(err.message.contains("below the minimum 10"), "unexpected error: {err}");
+
+    // Union branch 1 fails at depth 16/17; path stack must truncate cleanly before trying branch 2.
+    let mut alt_schema = SchemaType::integer_range(Some(1), Some(5));
+    for level in (0..depth).rev() {
+      alt_schema = if level % 2 == 0 { SchemaType::object().required_field(&format!("k{level}"), alt_schema).build() } else { SchemaType::array(alt_schema).build() };
+    }
+    let union_pass = SchemaType::union(vec![leaf_schema.clone(), alt_schema]);
+    assert!(union_pass.validate(&bad_val).is_ok());
+
+    // When both union branches fail at depth 16/17, both reported reasons carry exact untruncated/uncorrupted paths.
+    let mut alt_fail = SchemaType::integer_range(Some(100), None);
+    for level in (0..depth).rev() {
+      alt_fail = if level % 2 == 0 { SchemaType::object().required_field(&format!("k{level}"), alt_fail).build() } else { SchemaType::array(alt_fail).build() };
+    }
+    let union_fail = SchemaType::union(vec![leaf_schema, alt_fail]);
+    let uerr = union_fail.validate(&bad_val).unwrap_err();
+    assert_eq!(uerr.path, "$");
+    assert!(uerr.message.contains(&format!("{expected_path}: 1 is below the minimum 10")), "missing first branch path: {uerr}");
+    assert!(uerr.message.contains(&format!("{expected_path}: 1 is below the minimum 100")), "missing second branch path: {uerr}");
+  }
+}
