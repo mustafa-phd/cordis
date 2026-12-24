@@ -741,17 +741,10 @@ async fn surfaces_async_delivery_traps_and_guest_errors_while_keeping_plugin_res
   // 4. Subsequent valid event (`payload[0] == 0`) must still be delivered cleanly!
   ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:test".to_owned(), payload: Arc::from([0u8]), hops: 0 }).unwrap();
 
-  tokio::time::timeout(Duration::from_secs(3), async {
-    loop {
-      let notified = delivery_notify.notified();
-      if observer.error_count() >= 3 && ok_deliveries.load(Ordering::SeqCst) >= 1 {
-        break;
-      }
-      notified.await;
-    }
+  common::wait_until(&delivery_notify, Duration::from_secs(3), "timed out waiting for 3 error deliveries and 1 ok delivery", || {
+    observer.error_count() >= 3 && ok_deliveries.load(Ordering::SeqCst) >= 1
   })
-  .await
-  .expect("timed out waiting for 3 error deliveries and 1 ok delivery");
+  .await;
 
   assert_eq!(observer.error_count(), 3);
   assert_eq!(ok_deliveries.load(Ordering::SeqCst), 1, "plugin must remain responsive for valid events after GuestError, Unreachable, and OutOfFuel");
@@ -819,17 +812,7 @@ async fn pooled_plugin_subscriptions_survive_single_slot_trap_and_deduplicate_ac
   //    `max_subscriptions: 1`), and delivers the event cleanly.
   ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:resilient".to_owned(), payload: Arc::from([9u8, 42]), hops: 1 }).unwrap();
 
-  tokio::time::timeout(Duration::from_secs(2), async {
-    loop {
-      let notified = recorded_notify.notified();
-      if !recorded.lock().unwrap().is_empty() {
-        break;
-      }
-      notified.await;
-    }
-  })
-  .await
-  .expect("subscription did not survive single-slot trap");
+  common::wait_until(&recorded_notify, Duration::from_secs(2), "subscription did not survive single-slot trap", || !recorded.lock().unwrap().is_empty()).await;
   assert_eq!(*recorded.lock().unwrap(), vec![vec![9, 42]]);
 
   // 3. Force a second pool slot to instantiate concurrently so both slots run `apply`
@@ -841,17 +824,7 @@ async fn pooled_plugin_subscriptions_survive_single_slot_trap_and_deduplicate_ac
 
   // 4. Emit once on `"topic:resilient"` with 2 warm pool slots: MUST deliver exactly ONCE.
   ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:resilient".to_owned(), payload: Arc::from([9u8, 99]), hops: 1 }).unwrap();
-  tokio::time::timeout(Duration::from_secs(2), async {
-    loop {
-      let notified = recorded_notify.notified();
-      if !recorded.lock().unwrap().is_empty() {
-        break;
-      }
-      notified.await;
-    }
-  })
-  .await
-  .expect("timed out waiting for deduplicated event delivery");
+  common::wait_until(&recorded_notify, Duration::from_secs(2), "timed out waiting for deduplicated event delivery", || !recorded.lock().unwrap().is_empty()).await;
   for _ in 0..8 {
     tokio::task::yield_now().await;
   }

@@ -950,17 +950,7 @@ async fn event_router_uses_single_shared_listener_and_handle_clone_shares_arc_na
 
   ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:a".to_owned(), payload: Arc::from([1u8, 2, 3]), hops: 0 }).unwrap();
 
-  tokio::time::timeout(Duration::from_secs(2), async {
-    loop {
-      let notified = hits_a_notify.notified();
-      if hits_a.load(Ordering::SeqCst) >= 1 {
-        break;
-      }
-      notified.await;
-    }
-  })
-  .await
-  .expect("timed out waiting for topic:a delivery");
+  common::wait_until(&hits_a_notify, Duration::from_secs(2), "timed out waiting for topic:a delivery", || hits_a.load(Ordering::SeqCst) >= 1).await;
   assert_eq!(hits_a.load(Ordering::SeqCst), 1);
   assert_eq!(hits_b.load(Ordering::SeqCst), 0);
 
@@ -1104,17 +1094,7 @@ async fn bidirectional_native_and_wasm_events_bridge_via_wasm_event() {
     .emit::<WasmEvent>(&WasmEventEnvelope { event_name: NativeToWasmTopic::NAME.to_owned(), payload: Arc::from(encode_postcard(&outbound).unwrap()), hops: 0 })
     .expect("typed native WasmEvent emit");
 
-  tokio::time::timeout(Duration::from_secs(2), async {
-    loop {
-      let notified = wasm_received_notify.notified();
-      if !wasm_received.lock().unwrap().is_empty() {
-        break;
-      }
-      notified.await;
-    }
-  })
-  .await
-  .expect("timed out waiting for native-to-wasm event");
+  common::wait_until(&wasm_received_notify, Duration::from_secs(2), "timed out waiting for native-to-wasm event", || !wasm_received.lock().unwrap().is_empty()).await;
   assert_eq!(*wasm_received.lock().unwrap(), vec![outbound]);
 
   // 2. WASM -> Native: WASM `host.emit("bridge:to-native", postcard_bytes)` delivers via `WasmEvent`.
@@ -1521,17 +1501,7 @@ async fn pooled_event_delivery_reports_task_join_panics_via_observer_and_error_e
 
   ctx.events().emit::<WasmEvent>(&cordis_package_wasm::WasmEventEnvelope { event_name: "pool:panic".to_owned(), payload: Arc::from(b"trigger".as_slice()), hops: 0 }).unwrap();
 
-  tokio::time::timeout(Duration::from_secs(3), async {
-    loop {
-      let notified = observer_notify.notified();
-      if observer.error_count() > 0 {
-        break;
-      }
-      notified.await;
-    }
-  })
-  .await
-  .expect("timed out waiting for pooled panic error notification");
+  common::wait_until(&observer_notify, Duration::from_secs(3), "timed out waiting for pooled panic error notification", || observer.error_count() > 0).await;
 
   assert!(observer.error_count() >= 1, "pooled delivery JoinError panic must increment observer.error_count()");
   {
@@ -2744,18 +2714,10 @@ async fn secondary_apply_flag_is_false_on_primary_and_true_only_during_secondary
   // Trigger a trap to force replenishment respawn; respawn apply() must observe true.
   let trap_err = handle.call_service("svc", "trap", b"T".to_vec()).await.unwrap_err();
   assert!(matches!(trap_err.trap_kind(), Some(WasmTrapKind::Unreachable)));
+  common::wait_until(&apply_notify, Duration::from_secs(2), "timed out waiting for respawn apply", || apply_flags.lock().unwrap().len() >= 3).await;
   tokio::time::timeout(Duration::from_secs(2), async {
-    loop {
-      let notified = apply_notify.notified();
-      let len = apply_flags.lock().unwrap().len();
-      if len >= 3 && handle.pool_metrics().idle_instances == 2 {
-        break;
-      }
-      if len < 3 {
-        notified.await;
-      } else {
-        tokio::task::yield_now().await;
-      }
+    while handle.pool_metrics().idle_instances != 2 {
+      tokio::task::yield_now().await;
     }
   })
   .await
@@ -2962,17 +2924,10 @@ async fn startup_replenishment_warms_pool_to_min_idle_instances_without_faults()
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
   let handle = observer.latest_handle().expect("handle");
 
+  common::wait_until(&apply_notify, Duration::from_secs(2), "timed out waiting for startup replenishment to reach min_idle_instances", || apply_flags.lock().unwrap().len() >= 3).await;
   tokio::time::timeout(Duration::from_secs(2), async {
-    loop {
-      let notified = apply_notify.notified();
-      if handle.pool_metrics().idle_instances >= 3 && apply_flags.lock().unwrap().len() >= 3 {
-        break;
-      }
-      if apply_flags.lock().unwrap().len() < 3 {
-        notified.await;
-      } else {
-        tokio::task::yield_now().await;
-      }
+    while handle.pool_metrics().idle_instances < 3 {
+      tokio::task::yield_now().await;
     }
   })
   .await

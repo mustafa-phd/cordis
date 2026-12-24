@@ -7,11 +7,11 @@ pub mod codec {
   use alloc::format;
   use alloc::string::String;
   use alloc::vec::Vec;
-  use core::cell::Cell;
+  use cordis_integrity::codec::{PostcardDecodeError, decode_postcard_with_limits};
   use core::fmt;
   use postcard::ser_flavors::Flavor;
   use serde::Serialize;
-  use serde::de::{self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
+  use serde::de::DeserializeOwned;
 
   pub const DEFAULT_MAX_WIRE_PAYLOAD_BYTES: usize = 1024 * 1024;
   pub const MAX_WIRE_PAYLOAD_BYTES: usize = DEFAULT_MAX_WIRE_PAYLOAD_BYTES;
@@ -135,88 +135,13 @@ pub mod codec {
     Ok(buf)
   }
 
-  struct DepthState(Cell<usize>, usize, Cell<bool>);
-  struct DepthGuard<'a>(&'a DepthState);
-  impl Drop for DepthGuard<'_> {
-    fn drop(&mut self) {
-      self.0.0.set(self.0.0.get().saturating_sub(1));
-    }
-  }
-  impl DepthState {
-    fn enter<E: de::Error>(&self) -> Result<DepthGuard<'_>, E> {
-      let cur = self.0.get();
-      if cur >= self.1 {
-        self.2.set(true);
-        return Err(de::Error::custom("wire nesting depth exceeded"));
-      }
-      self.0.set(cur + 1);
-      Ok(DepthGuard(self))
-    }
-  }
-  struct DepthWrap<'a, T>(T, &'a DepthState);
-  macro_rules! impl_depth_wrap {
-    (dl: $($m:ident($($a:ident: $t:ty),*)),*; dn: $($nm:ident($($na:ident: $nt:ty),*)),*; vv: $($vm:ident($($va:ident: $vt:ty)?)),*; vw: $($wm:ident<$wb:ident>),*) => {
-      impl<'a, 'de, D: Deserializer<'de>> Deserializer<'de> for DepthWrap<'a, D> {
-        type Error = D::Error;
-        fn is_human_readable(&self) -> bool { self.0.is_human_readable() }
-        $(fn $m<V: Visitor<'de>>(self, $($a: $t,)* v: V) -> Result<V::Value, Self::Error> { self.0.$m($($a,)* v) })*
-        $(fn $nm<V: Visitor<'de>>(self, $($na: $nt,)* v: V) -> Result<V::Value, Self::Error> { let _g = self.1.enter::<Self::Error>()?; self.0.$nm($($na,)* DepthWrap(v, self.1)) })*
-      }
-      impl<'a, 'de, V: Visitor<'de>> Visitor<'de> for DepthWrap<'a, V> {
-        type Value = V::Value;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.expecting(f) }
-        $(fn $vm<E: de::Error>(self $(, $va: $vt)?) -> Result<Self::Value, E> { self.0.$vm($($va)?) })*
-        $(fn $wm<T: $wb<'de>>(self, x: T) -> Result<Self::Value, T::Error> { self.0.$wm(DepthWrap(x, self.1)) })*
-      }
-      impl<'a, 'de, A: SeqAccess<'de>> SeqAccess<'de> for DepthWrap<'a, A> {
-        type Error = A::Error;
-        fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, s: T) -> Result<Option<T::Value>, Self::Error> { self.0.next_element_seed(DepthWrap(s, self.1)) }
-        fn size_hint(&self) -> Option<usize> { self.0.size_hint() }
-      }
-      impl<'a, 'de, A: MapAccess<'de>> MapAccess<'de> for DepthWrap<'a, A> {
-        type Error = A::Error;
-        fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, s: K) -> Result<Option<K::Value>, Self::Error> { self.0.next_key_seed(DepthWrap(s, self.1)) }
-        fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, s: V) -> Result<V::Value, Self::Error> { self.0.next_value_seed(DepthWrap(s, self.1)) }
-        fn next_entry_seed<K: DeserializeSeed<'de>, V: DeserializeSeed<'de>>(&mut self, k: K, v: V) -> Result<Option<(K::Value, V::Value)>, Self::Error> { self.0.next_entry_seed(DepthWrap(k, self.1), DepthWrap(v, self.1)) }
-        fn size_hint(&self) -> Option<usize> { self.0.size_hint() }
-      }
-      impl<'a, 'de, A: EnumAccess<'de>> EnumAccess<'de> for DepthWrap<'a, A> {
-        type Error = A::Error;
-        type Variant = DepthWrap<'a, A::Variant>;
-        fn variant_seed<V: DeserializeSeed<'de>>(self, s: V) -> Result<(V::Value, Self::Variant), Self::Error> { let (v, r) = self.0.variant_seed(DepthWrap(s, self.1))?; Ok((v, DepthWrap(r, self.1))) }
-      }
-      impl<'a, 'de, A: VariantAccess<'de>> VariantAccess<'de> for DepthWrap<'a, A> {
-        type Error = A::Error;
-        fn unit_variant(self) -> Result<(), Self::Error> { self.0.unit_variant() }
-        fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, s: T) -> Result<T::Value, Self::Error> { self.0.newtype_variant_seed(DepthWrap(s, self.1)) }
-        fn tuple_variant<V: Visitor<'de>>(self, l: usize, v: V) -> Result<V::Value, Self::Error> { self.0.tuple_variant(l, DepthWrap(v, self.1)) }
-        fn struct_variant<V: Visitor<'de>>(self, f: &'static [&'static str], v: V) -> Result<V::Value, Self::Error> { self.0.struct_variant(f, DepthWrap(v, self.1)) }
-      }
-      impl<'a, 'de, T: DeserializeSeed<'de>> DeserializeSeed<'de> for DepthWrap<'a, T> {
-        type Value = T::Value;
-        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { self.0.deserialize(DepthWrap(d, self.1)) }
-      }
-    };
-  }
-  impl_depth_wrap!(
-    dl: deserialize_bool(), deserialize_i8(), deserialize_i16(), deserialize_i32(), deserialize_i64(), deserialize_i128(), deserialize_u8(), deserialize_u16(), deserialize_u32(), deserialize_u64(), deserialize_u128(), deserialize_f32(), deserialize_f64(), deserialize_char(), deserialize_str(), deserialize_string(), deserialize_bytes(), deserialize_byte_buf(), deserialize_unit(), deserialize_unit_struct(n: &'static str), deserialize_identifier();
-    dn: deserialize_any(), deserialize_option(), deserialize_newtype_struct(n: &'static str), deserialize_seq(), deserialize_tuple(l: usize), deserialize_tuple_struct(n: &'static str, l: usize), deserialize_map(), deserialize_struct(n: &'static str, f: &'static [&'static str]), deserialize_enum(n: &'static str, v: &'static [&'static str]), deserialize_ignored_any();
-    vv: visit_bool(v: bool), visit_i8(v: i8), visit_i16(v: i16), visit_i32(v: i32), visit_i64(v: i64), visit_i128(v: i128), visit_u8(v: u8), visit_u16(v: u16), visit_u32(v: u32), visit_u64(v: u64), visit_u128(v: u128), visit_f32(v: f32), visit_f64(v: f64), visit_char(v: char), visit_str(v: &str), visit_borrowed_str(v: &'de str), visit_string(v: String), visit_bytes(v: &[u8]), visit_borrowed_bytes(v: &'de [u8]), visit_byte_buf(v: Vec<u8>), visit_none(), visit_unit();
-    vw: visit_some<Deserializer>, visit_newtype_struct<Deserializer>, visit_seq<SeqAccess>, visit_map<MapAccess>, visit_enum<EnumAccess>
-  );
-
   pub fn decode_bounded_with_depth<T: DeserializeOwned>(bytes: &[u8], max_bytes: usize, max_depth: usize) -> Result<T, GuestError> {
-    if bytes.len() > max_bytes {
-      return Err(GuestError::PayloadTooLarge { size: bytes.len(), limit: max_bytes });
-    }
-    let mut inner = postcard::Deserializer::from_bytes(bytes);
-    let state = DepthState(Cell::new(0), max_depth, Cell::new(false));
-    let value = T::deserialize(DepthWrap(&mut inner, &state)).map_err(|err| if state.2.get() { GuestError::DepthExceeded { max: max_depth } } else { GuestError::from(err) })?;
-    let trailing = inner.finalize().map_err(GuestError::from)?;
-    if !trailing.is_empty() {
-      return Err(GuestError::TrailingBytes { remaining: trailing.len() });
-    }
-    Ok(value)
+    decode_postcard_with_limits(bytes, max_bytes, max_depth).map_err(|err| match err {
+      PostcardDecodeError::PayloadTooLarge { actual, max } => GuestError::PayloadTooLarge { size: actual, limit: max },
+      PostcardDecodeError::DepthExceeded { max } => GuestError::DepthExceeded { max },
+      PostcardDecodeError::TrailingBytes { count } => GuestError::TrailingBytes { remaining: count },
+      PostcardDecodeError::Postcard(err) => GuestError::Postcard(err),
+    })
   }
 
   pub fn decode_bounded<T: DeserializeOwned>(bytes: &[u8], max_bytes: usize) -> Result<T, GuestError> {
