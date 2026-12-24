@@ -136,6 +136,9 @@ const GR: OptSpec = opt!(v "graph", None, "fmt", "Dependency graph format", ["do
 const OUT: OptSpec = opt!(v "out", Some('o'), "path", "Output file path");
 const KEY: OptSpec = opt!(v "key", Some('k'), "path", "ML-DSA-65 secret key");
 const LO: OptSpec = opt!(v "ledger-out", None, "path", "Write integrity ledger on shutdown");
+const PT: OptSpec = opt!(v "port", None, "port", "Override server bind port");
+const HS: OptSpec = opt!(v "host", None, "host", "Override server bind host");
+const LS: OptSpec = opt!(v "listen", None, "addr", "Override server bind host:port");
 const ROOT_O: &[OptSpec] = &[
   opt!(b "version", Some('v'), ['V'], "Show version"),
   opt!(v "cwd", Some('C'), "dir", "Change working directory"),
@@ -161,14 +164,17 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
   "run" ["start"] "cordis run [config] [options]" => "Start a Cordis application" : &[
     opt!(b "daemon", None, "Enable daemon supervision"), opt!(b "watch", Some('w'), "Watch for hot reload"), opt!(b "in-process", None, "Run in-process"),
     opt!(v "log-file", None, "path", "Log file path"), opt!(v "log-rotate", None, "spec", "Log rotation policy"), opt!(v "log-max-files", None, "n", "Max rotated log files"),
-    LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H
+    PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H
   ];
   "dev" [] "cordis dev [config] [options]" => "Build, watch, and run in dev mode" : &[
     opt!(v "debounce", None, "ms", "Watch debounce window"), opt!(v "hmr-port", None, "port", "Dev HMR port"),
     opt!(b "no-hmr", None, "Disable HMR server"), opt!(b "skip-build", None, "Skip initial plugin builds"),
-    PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H
+    PT, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H
   ];
-  "build" [] "cordis build [config] [options]" => "Build configured WASM plugins" : &[PL, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, JS, H];
+  "build" [] "cordis build [config] [options]" => "Build configured WASM plugins" : &[
+    opt!(b "watch", Some('w'), "Watch plugin sources and rebuild on changes"), opt!(b "run", Some('r'), "Run the application after building"),
+    PL, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, JS, H
+  ];
   "info" [] "cordis info [config] [options]" => "Show runtime and config summary" : &[LL, MD, EF, NE, EP, NEP, CF, JS, GR, H];
   "check" ["validate"] "cordis check [config] [options]" => "Validate config & policies" : &[WS, MD, EF, NE, EP, NEP, CF, JS, GR, H];
   "config" [] "cordis config [config] [options]" => "Inspect resolved configuration" : &[
@@ -826,7 +832,7 @@ mod runtime_actions {
   define_opts! {
     pub struct RunOptions { config: WorkerConfig, in_process: bool, env: EnvLoadOptions }
     pub struct DevOptions { config: WorkerConfig, build: BuildRunOptions, plugins: Vec<String>, skip_build: bool, debounce_ms: u64, hmr_port: u16, hmr_port_explicit: bool, no_hmr: bool, env: EnvLoadOptions }
-    #[derive(Eq)] pub struct BuildOptions { path: String, build: BuildRunOptions, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, plugins: Vec<String>, json: bool }
+    #[derive(Eq)] pub struct BuildOptions { path: String, build: BuildRunOptions, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, plugins: Vec<String>, json: bool, watch: bool, run: bool }
     #[derive(Eq)] pub struct InfoOptions { config_path: String, log_level: Option<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
     #[derive(Eq)] pub struct CheckOptions { path: String, extra_plugins: Vec<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
     #[derive(Eq)] pub struct ConfigOptions { path: String, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, format: ConfigFormat, key: Option<String>, origins: bool, diff: Option<String>, reveal: bool }
@@ -873,6 +879,45 @@ mod runtime_actions {
   fn merge_overrides(mut base: Vec<(String, String)>, p: &Parsed, cmd: &str) -> Result<Vec<(String, String)>, CliError> {
     base.extend(p.config_overrides(cmd)?);
     Ok(base)
+  }
+
+  fn parse_listen_addr(cmd: &str, raw: &str) -> Result<(String, u16), CliError> {
+    let t = raw.trim();
+    let (host, port_str) = if let Some(rest) = t.strip_prefix('[') {
+      rest.split_once("]:").ok_or_else(|| syn(cmd, format!("invalid `--listen` address `{raw}`: expected `[host]:port`")))?
+    } else {
+      let (h, p) = t.rsplit_once(':').ok_or_else(|| syn(cmd, format!("invalid `--listen` address `{raw}`: expected `host:port`")))?;
+      if h.contains(':') {
+        return Err(syn(cmd, format!("invalid `--listen` address `{raw}`: wrap IPv6 addresses in brackets like `[::1]:8080`")));
+      }
+      (h, p)
+    };
+    let host = host.trim();
+    if host.is_empty() {
+      return Err(syn(cmd, format!("invalid `--listen` address `{raw}`: host cannot be empty")));
+    }
+    let port = port_str.trim().parse::<u16>().map_err(|_| syn(cmd, format!("invalid `--listen` port `{port_str}` in `{raw}`")))?;
+    Ok((host.to_owned(), port))
+  }
+
+  fn apply_bind_overrides(cmd: &str, p: &Parsed, overrides: &mut Vec<(String, String)>) -> Result<(), CliError> {
+    if let Some(raw) = p.opt("listen") {
+      let (host, port) = parse_listen_addr(cmd, raw)?;
+      overrides.push(("server.host".to_owned(), host));
+      overrides.push(("server.port".to_owned(), port.to_string()));
+    }
+    if let Some(raw) = p.opt("host") {
+      let host = raw.trim();
+      if host.is_empty() {
+        return Err(syn(cmd, "`--host` cannot be empty"));
+      }
+      overrides.push(("server.host".to_owned(), host.to_owned()));
+    }
+    if let Some(raw) = p.opt("port") {
+      let port = raw.trim().parse::<u16>().map_err(|_| syn(cmd, format!("invalid `--port` `{raw}`: expected 0..=65535")))?;
+      overrides.push(("server.port".to_owned(), port.to_string()));
+    }
+    Ok(())
   }
 
   fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result<WorkerConfig, CliError> {
@@ -928,6 +973,7 @@ mod runtime_actions {
     c.env_allow.extend(p.list("env-allow"));
     c.trust_keys.extend(p.list("trust-key"));
     c.config_overrides = merge_overrides(c.config_overrides, p, cmd)?;
+    apply_bind_overrides(cmd, p, &mut c.config_overrides)?;
     Ok(c)
   }
 
@@ -1010,7 +1056,16 @@ mod runtime_actions {
       }
       "build" => {
         p.max_pos(c, 1)?;
-        Ok(CliAction::Build(BuildOptions { path, build: p.build_opts(c)?, env, config_overrides: merge_overrides(base.config_overrides, &p, c)?, plugins: p.list("plugin"), json: p.fl("json") }))
+        Ok(CliAction::Build(BuildOptions {
+          path,
+          build: p.build_opts(c)?,
+          env,
+          config_overrides: merge_overrides(base.config_overrides, &p, c)?,
+          plugins: p.list("plugin"),
+          json: p.fl("json"),
+          watch: p.fl("watch"),
+          run: p.fl("run"),
+        }))
       }
       "info" => {
         p.max_pos(c, 1)?;

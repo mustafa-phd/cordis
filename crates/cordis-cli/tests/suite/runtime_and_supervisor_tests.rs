@@ -2416,6 +2416,62 @@ mod consolidation {
     assert_ne!(result.exit_code, 0, "stalled worker must not exit 0");
   }
 
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn supervisor_ipc_rejects_mismatched_pid_and_drops_listener_after_accept() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use cordis_cli::runtime::config::DaemonConfig;
+    use cordis_cli::{Supervisor, WorkerConfig, WorkerLaunchSpec};
+
+    let dir = TempDir::new("sup-pid-single-accept");
+
+    // 1. Mismatched peer PID: shell spawns a child python process (different PID from child.id()) to connect to worker.sock.
+    let wrong_pid_marker = dir.join("wrong_pid_received_bootstrap.txt");
+    let wrong_pid_script = dir.join("wrong-pid-worker.sh");
+    std::fs::write(
+      &wrong_pid_script,
+      format!(
+        "#!/bin/sh\npython3 -c 'import socket,sys\ns=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\ns.connect(sys.argv[1])\ndata=s.recv(16)\nif data:\n  open(sys.argv[2],\"w\").write(\"leaked\")\n' \"$2\" '{}'\n",
+        wrong_pid_marker.display()
+      ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrong_pid_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = WorkerConfig { daemon: DaemonConfig { auto_restart: false, exit_timeout_ms: 200, ..DaemonConfig::default() }, ..WorkerConfig::default() };
+    let res_bad = Supervisor::new(cfg.clone(), WorkerLaunchSpec { program: wrong_pid_script, pre_args: Vec::new(), extra_env: Vec::new() })
+      .with_startup_timeout(Duration::from_secs(3))
+      .with_ipc_write_timeout(Duration::from_millis(300))
+      .run()
+      .await
+      .expect("supervisor run for mismatched PID");
+    assert_ne!(res_bad.exit_code, 0, "supervisor must reject peer with mismatched PID");
+    assert!(!wrong_pid_marker.exists(), "supervisor must not send bootstrap payload to mismatched PID");
+
+    // 2. Matching PID (via `exec python3`) succeeds AND second connection to worker.sock is refused immediately after accept.
+    let single_accept_marker = dir.join("single_accept_ok.txt");
+    let ok_script = dir.join("single-accept-worker.sh");
+    std::fs::write(
+      &ok_script,
+      format!(
+        "#!/bin/sh\nexec python3 -c 'import socket,sys\ns1=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\ns1.connect(sys.argv[1])\nhdr=b\"\"\nwhile len(hdr)<4:\n  c=s1.recv(4-len(hdr))\n  assert c\n  hdr+=c\nn=int.from_bytes(hdr,\"big\")\nbuf=b\"\"\nwhile len(buf)<n:\n  c=s1.recv(n-len(buf))\n  assert c\n  buf+=c\ns2=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\nrefused=False\ntry:\n  s2.connect(sys.argv[1])\nexcept OSError:\n  refused=True\nassert refused, \"listener must be dropped immediately after accept\"\nopen(sys.argv[2],\"w\").write(\"ok\")\ns1.close()\n' \"$2\" '{}'\n",
+        single_accept_marker.display()
+      ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let res_ok = Supervisor::new(cfg, WorkerLaunchSpec { program: ok_script, pre_args: Vec::new(), extra_env: Vec::new() })
+      .with_startup_timeout(Duration::from_secs(3))
+      .with_ipc_write_timeout(Duration::from_millis(300))
+      .run()
+      .await
+      .expect("supervisor run for single-accept");
+    assert_eq!(res_ok.exit_code, 0, "matching PID worker must succeed");
+    assert_eq!(std::fs::read_to_string(&single_accept_marker).unwrap(), "ok");
+  }
+
   #[cfg(feature = "builder")]
   mod bounded_io_and_lookup {
     use std::collections::BTreeMap;

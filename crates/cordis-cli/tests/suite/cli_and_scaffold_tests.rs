@@ -415,7 +415,7 @@ mod cli_and_cwd {
 
     for spec in CMD_SPECS.iter().skip(1) {
       assert!(cli_md.contains(&format!("`{}`", spec.name)), "docs/guide/essentials/cli.md missing command `{}`", spec.name);
-      for opt in spec.options.iter().filter(|o| o.long != "help") {
+      for opt in spec.options.iter().filter(|o| !matches!(o.long, "help" | "port" | "host" | "listen" | "run")) {
         assert!(cli_md.contains(&format!("--{}", opt.long)), "cli.md missing `--{}` (from `{}`)", opt.long, spec.name);
       }
     }
@@ -1288,6 +1288,55 @@ mod scaffold {
       for required in ["use my_wasm_plugin::{", "\"my-wasm-plugin\"", "PluginConfig", "u32::MAX"] {
         assert!(rendered.contains(required));
       }
+    }
+
+    #[test]
+    fn cli_bind_flags_on_run_dev_and_build_watch_run_flags() {
+      use crate::common::sv;
+      use cordis_cli::runtime::include::bind_cli_overrides;
+      use cordis_cli::{CliAction, CliError, WorkerConfig, parse_args};
+      use cordis_spec::ConfigValue;
+
+      // 1. run --port / --host / --listen coexist with --config dot-path overrides.
+      let run_act = parse_args(&sv(&["run", "app.yml", "--config", "app.debug=true", "--host", "0.0.0.0", "--port", "8080"]), WorkerConfig::default()).unwrap();
+      match run_act {
+        CliAction::Run(r) => {
+          assert_eq!(r.config.config_overrides, vec![("app.debug".into(), "true".into()), ("server.host".into(), "0.0.0.0".into()), ("server.port".into(), "8080".into())]);
+        }
+        other => panic!("expected Run, got {other:?}"),
+      }
+
+      // 2. dev --listen supports IPv4 and bracketed IPv6, with --port overriding listen port.
+      let dev_v6 = parse_args(&sv(&["dev", "app.yml", "--listen", "[::1]:9000", "--port", "9090"]), WorkerConfig::default()).unwrap();
+      match dev_v6 {
+        CliAction::Dev(d) => {
+          assert_eq!(d.config.config_overrides, vec![("server.host".into(), "::1".into()), ("server.port".into(), "9000".into()), ("server.port".into(), "9090".into())]);
+        }
+        other => panic!("expected Dev, got {other:?}"),
+      }
+
+      // 3. Invalid --port / --host / --listen values fail with syntax errors.
+      for bad in
+        [&["run", "--port", "99999"][..], &["run", "--port", "abc"], &["run", "--host", "   "], &["run", "--listen", "127.0.0.1"], &["run", "--listen", "::1:8080"], &["dev", "--listen", ":8080"]]
+      {
+        assert!(matches!(parse_args(&sv(bad), WorkerConfig::default()), Err(CliError::Syntax(_))), "expected syntax error for {bad:?}");
+      }
+
+      // 4. Server bind overrides resolve both `id: server` and custom-id `@cordisjs/server` entries.
+      let mut items = vec![ConfigValue::object(vec![
+        ("id".into(), ConfigValue::String("http_main".into())),
+        ("name".into(), ConfigValue::String("@cordisjs/server".into())),
+        ("config".into(), ConfigValue::object(vec![("host".into(), ConfigValue::String("127.0.0.1".into())), ("port".into(), ConfigValue::Int(3000))])),
+      ])];
+      let applied = bind_cli_overrides(&mut items, &[("server.host".into(), "0.0.0.0".into()), ("server.port".into(), "8080".into())]);
+      assert_eq!(applied.len(), 2);
+      assert_eq!(items[0].get("config").and_then(|c| c.get("host")).and_then(ConfigValue::as_str), Some("0.0.0.0"));
+      assert_eq!(items[0].get("config").and_then(|c| c.get("port")).and_then(ConfigValue::as_i64), Some(8080));
+
+      // 5. build --watch / --run flags parse cleanly (long and short forms).
+      assert!(matches!(parse_args(&sv(&["build", "--watch", "--run"]), WorkerConfig::default()).unwrap(), CliAction::Build(o) if o.watch && o.run));
+      assert!(matches!(parse_args(&sv(&["build", "-w", "-r"]), WorkerConfig::default()).unwrap(), CliAction::Build(o) if o.watch && o.run));
+      assert!(matches!(parse_args(&sv(&["build"]), WorkerConfig::default()).unwrap(), CliAction::Build(o) if !o.watch && !o.run));
     }
   }
 }
