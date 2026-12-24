@@ -1041,9 +1041,13 @@ async fn ephemeral_driver_respawns_on_post_rest_update_and_restart() {
   let comp = Component::with_config::<u32, _>(move |ctx, _cfg| {
     a.fetch_add(1, Ordering::SeqCst);
     let u2 = Arc::clone(&u);
-    ctx.on_update_sync::<u32, _>(move |cfg| {
-      u2.store(*cfg as usize, Ordering::SeqCst);
-      Ok(None)
+    ctx.fiber().on_update(move |cfg, _next| {
+      let u2 = Arc::clone(&u2);
+      Box::pin(async move {
+        let val = *cfg.downcast::<u32>().expect("u32 config");
+        u2.store(val as usize, Ordering::SeqCst);
+        Ok(())
+      })
     })?;
     Ok(EffectOutput::None)
   })

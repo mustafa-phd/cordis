@@ -1372,13 +1372,13 @@ async fn updating_provider_keeps_service_visible_without_spurious_restarts() {
       Component::with_config::<u32, _>(move |ctx, _cfg| {
         ctx.provide(Arc::new(ReadyGateSvc(55)))?;
         let (entered, release) = (Arc::clone(&entered_cb), Arc::clone(&release_cb));
-        ctx.on_update::<u32, _, _>(move |_new_cfg, _next| {
+        ctx.fiber().on_update(move |_new_cfg, _next| {
           let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
-          async move {
+          Box::pin(async move {
             entered.notify_one();
             release.notified().await;
             Ok(())
-          }
+          })
         })?;
         Ok(EffectOutput::None)
       })
