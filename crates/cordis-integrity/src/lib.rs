@@ -1183,11 +1183,6 @@ pub mod pqc {
       Ok(Zeroizing::new(self.inner()?.clone().into_bytes()))
     }
 
-    #[deprecated(note = "use try_to_bytes")]
-    pub fn to_bytes(&self) -> [u8; ML_DSA_65_SECRET_KEY_LEN] {
-      self.try_to_bytes().map(|b| *b).unwrap_or([0u8; ML_DSA_65_SECRET_KEY_LEN])
-    }
-
     pub fn key_id(&self) -> Blake3Hash {
       self.public.key_id()
     }

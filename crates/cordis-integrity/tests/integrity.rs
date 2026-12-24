@@ -20,7 +20,6 @@ fn blake3_hash_and_hex_round_trip() {
 
 #[cfg(feature = "pqc")]
 #[test]
-#[allow(deprecated)]
 fn ml_dsa_65_deterministic_keygen_sign_verify_and_postcard() {
   let seed = [0x11u8; ML_DSA_65_SEED_LEN];
   let kp = MlDsa65Keypair::from_seed(&seed);
@@ -48,8 +47,8 @@ fn ml_dsa_65_deterministic_keygen_sign_verify_and_postcard() {
   assert!(pk_rt.verify(msg, &sig_rt, ctx));
 
   // Secret key round-trip & public key derivation
-  let sk_bytes = kp.secret_key().to_bytes();
-  let sk_rt = MlDsa65SecretKey::try_from_slice(&sk_bytes).unwrap();
+  let sk_bytes = kp.secret_key().try_to_bytes().unwrap();
+  let sk_rt = MlDsa65SecretKey::try_from_slice(&*sk_bytes).unwrap();
   assert_eq!(sk_rt.public_key(), *kp.public_key());
 
   // Reject tampered message, wrong context, wrong key, or tampered signature
@@ -543,11 +542,10 @@ fn evicted_ledger_postcard_round_trip_checkpoint_and_tamper() {
 
 #[cfg(feature = "pqc")]
 #[test]
-#[allow(deprecated)]
 fn ml_dsa_65_secret_key_debug_redacts_key_bytes() {
   let kp = MlDsa65Keypair::from_seed(&[0x7au8; ML_DSA_65_SEED_LEN]);
   let sk = kp.secret_key();
-  let sk_bytes = sk.to_bytes();
+  let sk_bytes = sk.try_to_bytes().unwrap();
 
   let dbg_compact = format!("{sk:?}");
   let dbg_pretty = format!("{sk:#?}");
@@ -705,17 +703,16 @@ fn ledger_checkpoint_verify_with_trust_store_rotation_revocation_and_tamper() {
 
 #[cfg(feature = "pqc")]
 #[test]
-#[allow(deprecated)]
 fn ml_dsa_65_cached_key_accessors_equality_and_try_from_slice_parity() {
   let kp = MlDsa65Keypair::from_seed(&[0x71u8; ML_DSA_65_SEED_LEN]);
   let other_kp = MlDsa65Keypair::from_seed(&[0x72u8; ML_DSA_65_SEED_LEN]);
 
-  let sk_bytes = kp.secret_key().to_bytes();
-  let sk_rt = MlDsa65SecretKey::try_from_slice(&sk_bytes).expect("decode secret key");
+  let sk_bytes = kp.secret_key().try_to_bytes().expect("encode secret key");
+  let sk_rt = MlDsa65SecretKey::try_from_slice(&*sk_bytes).expect("decode secret key");
   let pk_bytes = kp.public_key().to_bytes();
   let pk_rt = MlDsa65PublicKey::try_from_slice(&pk_bytes).expect("decode public key");
 
-  // Cached key_id, public_key, public_key_ref, as_bytes, and to_bytes all match.
+  // Cached key_id, public_key, public_key_ref, as_bytes, and try_to_bytes all match.
   assert_eq!(kp.secret_key().key_id(), kp.public_key().key_id());
   assert_eq!(sk_rt.key_id(), kp.public_key().key_id());
   assert_eq!(pk_rt.key_id(), kp.public_key().key_id());
@@ -725,7 +722,7 @@ fn ml_dsa_65_cached_key_accessors_equality_and_try_from_slice_parity() {
   assert_eq!(kp.public_key().as_bytes(), &pk_bytes);
   assert_eq!(pk_rt.as_bytes(), &pk_bytes);
   assert_eq!(sk_rt.public_key_ref().as_bytes(), &pk_bytes);
-  assert_eq!(sk_rt.to_bytes(), sk_bytes);
+  assert_eq!(&*sk_rt.try_to_bytes().expect("re-encode secret key"), &*sk_bytes);
 
   // PartialEq matches for equivalent keys and rejects distinct keys.
   assert_eq!(pk_rt, *kp.public_key());
@@ -963,7 +960,6 @@ fn trust_store_resolve_key_public_api_handles_trusted_untrusted_and_revoked() {
 
 #[cfg(feature = "pqc")]
 #[test]
-#[allow(deprecated)]
 fn ml_dsa_65_secret_key_zeroize_on_drop_debug_clone_and_all_zero_after_zeroize() {
   use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -973,8 +969,8 @@ fn ml_dsa_65_secret_key_zeroize_on_drop_debug_clone_and_all_zero_after_zeroize()
   let kp = MlDsa65Keypair::from_seed(&[0xb1u8; ML_DSA_65_SEED_LEN]);
   let mut sk_clone = kp.secret_key().clone();
   let pk = kp.public_key().clone();
-  let sk_bytes = sk_clone.to_bytes();
-  assert_ne!(sk_bytes, [0u8; ML_DSA_65_SECRET_KEY_LEN]);
+  let sk_bytes = sk_clone.try_to_bytes().expect("active secret key exports");
+  assert_ne!(&*sk_bytes, &[0u8; ML_DSA_65_SECRET_KEY_LEN]);
 
   // Debug redacts raw secret key material.
   let dbg = format!("{sk_clone:?}");
@@ -986,9 +982,9 @@ fn ml_dsa_65_secret_key_zeroize_on_drop_debug_clone_and_all_zero_after_zeroize()
   let sig = sk_clone.sign_deterministic(b"post-drop-signing", b"cordis.drop.v1").expect("cloned secret key signs after original dropped");
   assert!(pk.verify_strict(b"post-drop-signing", &sig, b"cordis.drop.v1").is_ok());
 
-  // Explicit zeroize() wipes the underlying key bytes to all zeros.
+  // Explicit zeroize() wipes the underlying key and fails closed on export.
   sk_clone.zeroize();
-  assert_eq!(sk_clone.to_bytes(), [0u8; ML_DSA_65_SECRET_KEY_LEN]);
+  assert!(matches!(sk_clone.try_to_bytes(), Err(IntegrityError::InvalidKey(msg)) if msg.contains("zeroized")));
 }
 
 #[cfg(feature = "pqc")]
