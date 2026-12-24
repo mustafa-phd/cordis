@@ -4,24 +4,19 @@ use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
 
-/// Returns `true` if `s` is a valid non-empty RFC 9110 HTTP token (`1*tchar`).
-#[inline]
-pub fn is_valid_http_token(s: &str) -> bool {
-  !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
+fwd_methods! {
+  /// Returns `true` if `s` is a valid non-empty RFC 9110 HTTP token (`1*tchar`).
+  #[inline]
+  pub fn is_valid_http_token(s: &str) -> bool { !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')) }
+  /// Returns `true` if `value` is a valid RFC 9110 HTTP field value (`*( HTAB / SP / VCHAR / obs-text )`).
+  #[inline]
+  pub fn is_valid_http_field_value(value: &str) -> bool { value.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80) }
+  /// Returns `true` if `s` is a valid RFC 9110 HTTP header value.
+  #[inline]
+  pub fn is_valid_http_header_value(s: &str) -> bool { is_valid_http_field_value(s) }
+  pub fn sanitize_header_value(v: &str) -> Cow<'_, str> { if is_valid_http_field_value(v) { Cow::Borrowed(v) } else { Cow::Owned(v.chars().filter(|&c| !matches!(c, '\x00'..='\x08' | '\x0A'..='\x1F' | '\x7F')).collect()) } }
+  fn into_lower(mut s: String) -> String { if s.bytes().any(|b| b.is_ascii_uppercase()) { s.make_ascii_lowercase(); } s }
 }
-
-/// Returns `true` if `value` is a valid RFC 9110 HTTP field value (`*( HTAB / SP / VCHAR / obs-text )`).
-#[inline]
-pub fn is_valid_http_field_value(value: &str) -> bool {
-  value.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
-}
-
-/// Returns `true` if `s` is a valid RFC 9110 HTTP header value.
-#[inline]
-pub fn is_valid_http_header_value(s: &str) -> bool {
-  is_valid_http_field_value(s)
-}
-
 /// Validates all `(name, value)` HTTP headers in O(n) with zero heap allocations,
 /// rejecting invalid RFC 9110 header names, C0 control bytes, and DEL (`0x7F`).
 #[inline]
@@ -30,25 +25,11 @@ pub fn validate_http_headers(headers: &[(String, String)]) -> Result<(), &'stati
     if !is_valid_http_token(name) {
       return Err("invalid HTTP header name");
     }
-    if !is_valid_http_header_value(value) {
+    if !is_valid_http_field_value(value) {
       return Err("invalid HTTP header value");
     }
   }
   Ok(())
-}
-
-pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
-  if is_valid_http_field_value(v) {
-    return Cow::Borrowed(v);
-  }
-  Cow::Owned(v.chars().filter(|&c| !matches!(c, '\x00'..='\x08' | '\x0A'..='\x1F' | '\x7F')).collect())
-}
-
-fn into_lower(mut s: String) -> String {
-  if s.bytes().any(|b| b.is_ascii_uppercase()) {
-    s.make_ascii_lowercase();
-  }
-  s
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -114,10 +95,6 @@ fn lower_key(k: &str) -> Cow<'_, str> {
   if k.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(k.to_ascii_lowercase()) } else { Cow::Borrowed(k) }
 }
 
-macro_rules! fwd_methods {
-  ($($sig:item)*) => { $($sig)* };
-}
-
 impl HttpHeaders {
   fwd_methods! {
     pub fn new() -> Self { Self::default() }
@@ -131,6 +108,22 @@ impl HttpHeaders {
     pub fn get_first(&self, k: &str) -> Option<&str> { self.get(k) }
     pub fn get_all(&self, k: &str) -> Vec<&str> { self.get_all_iter(k).collect() }
     pub fn get_joined(&self, k: &str) -> Option<Cow<'_, str>> { join_header_vals(self.get_all_iter(k)) }
+  }
+  pub fn extend_from(&mut self, other: &Self) {
+    if other.is_empty() {
+      return;
+    }
+    if self.is_empty() {
+      self.map = Arc::clone(&other.map);
+      return;
+    }
+    let map = Arc::make_mut(&mut self.map);
+    #[cfg(not(target_arch = "wasm32"))]
+    other.map.iter().for_each(|(k, v)| {
+      map.append(k.clone(), v.clone());
+    });
+    #[cfg(target_arch = "wasm32")]
+    other.map.iter().for_each(|(k, vs)| map.entry(k.clone()).or_default().extend(vs.iter().cloned()));
   }
 }
 
@@ -176,19 +169,6 @@ impl HttpHeaders {
     Arc::make_mut(&mut self.map).remove(k);
     Some(prev)
   }
-  pub fn extend_from(&mut self, other: &Self) {
-    if other.is_empty() {
-      return;
-    }
-    if self.is_empty() {
-      self.map = Arc::clone(&other.map);
-      return;
-    }
-    let map = Arc::make_mut(&mut self.map);
-    other.map.iter().for_each(|(k, v)| {
-      map.append(k.clone(), v.clone());
-    });
-  }
   pub fn retain_keys(&mut self, mut keep: impl FnMut(&str) -> bool) {
     let drop_keys: Vec<_> = self.map.keys().filter(|k| !keep(k.as_str())).cloned().collect();
     if !drop_keys.is_empty() {
@@ -215,29 +195,29 @@ impl HttpHeaders {
 
 #[cfg(target_arch = "wasm32")]
 impl HttpHeaders {
+  fn mutate_wasm(&mut self, k: &str, v: String, append: bool) {
+    if is_valid_http_token(k) && is_valid_http_field_value(&v) {
+      let key = k.to_ascii_lowercase();
+      let map = Arc::make_mut(&mut self.map);
+      if append {
+        map.entry(key).or_default().push(v);
+      } else {
+        map.insert(key, vec![v]);
+      }
+    }
+  }
   fwd_methods! {
-    pub fn set_str(&mut self, k: &str, v: &str) { self.set(k, v); }
-    pub fn append_str(&mut self, k: &str, v: &str) { self.append(k, v); }
+    pub fn set_str(&mut self, k: &str, v: &str) { if is_valid_http_token(k) && is_valid_http_field_value(v) { self.mutate_wasm(k, v.to_owned(), false); } }
+    pub fn append_str(&mut self, k: &str, v: &str) { if is_valid_http_token(k) && is_valid_http_field_value(v) { self.mutate_wasm(k, v.to_owned(), true); } }
     pub fn remove_discard(&mut self, k: &str) { let lk = lower_key(k); if self.map.contains_key(lk.as_ref()) { Arc::make_mut(&mut self.map).remove(lk.as_ref()); } }
-    pub fn set(&mut self, k: impl AsRef<str>, v: impl Into<String>) { if is_valid_http_token(k.as_ref()) { Arc::make_mut(&mut self.map).insert(k.as_ref().to_ascii_lowercase(), vec![v.into()]); } }
-    pub fn append(&mut self, k: impl AsRef<str>, v: impl Into<String>) { if is_valid_http_token(k.as_ref()) { Arc::make_mut(&mut self.map).entry(k.as_ref().to_ascii_lowercase()).or_default().push(v.into()); } }
+    pub fn set(&mut self, k: impl AsRef<str>, v: impl Into<String>) { self.mutate_wasm(k.as_ref(), v.into(), false); }
+    pub fn append(&mut self, k: impl AsRef<str>, v: impl Into<String>) { self.mutate_wasm(k.as_ref(), v.into(), true); }
     pub fn remove(&mut self, k: &str) -> Option<Vec<String>> { let lk = lower_key(k); self.map.contains_key(lk.as_ref()).then(|| Arc::make_mut(&mut self.map).remove(lk.as_ref())).flatten() }
     pub fn contains(&self, k: &str) -> bool { self.map.contains_key(lower_key(k).as_ref()) }
     pub fn get(&self, k: &str) -> Option<&str> { self.map.get(lower_key(k).as_ref()).and_then(|v| v.first()).map(String::as_str) }
     pub fn get_all_iter<'a>(&'a self, k: &str) -> impl Iterator<Item = &'a str> { self.map.get(lower_key(k).as_ref()).into_iter().flat_map(|v| v.iter().map(String::as_str)) }
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> { self.map.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k.as_str(), v.as_str()))) }
     pub fn retain_keys(&mut self, mut keep: impl FnMut(&str) -> bool) { if !self.map.keys().all(|k| keep(k.as_str())) { Arc::make_mut(&mut self.map).retain(|k, _| keep(k.as_str())); } }
-  }
-  pub fn extend_from(&mut self, other: &Self) {
-    if other.is_empty() {
-      return;
-    }
-    if self.is_empty() {
-      self.map = Arc::clone(&other.map);
-      return;
-    }
-    let map = Arc::make_mut(&mut self.map);
-    other.map.iter().for_each(|(k, vs)| map.entry(k.clone()).or_default().extend(vs.iter().cloned()));
   }
 }
 

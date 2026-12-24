@@ -32,7 +32,7 @@ use url::Url;
 use super::proxy_wire::{HttpProxyConnector, ProxyBase, ProxyConnectConnector, TlsArg, conn_err};
 use super::{FetchFuture, FetchInit, HttpTransport};
 use crate::body::{HttpResponse, RequestBody, bytes_to_native, native_to_bytes};
-use crate::error::{HttpError, abort_reason_to_error};
+use crate::error::HttpError;
 use crate::headers::HttpHeaders;
 use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
 #[cfg(feature = "tls")]
@@ -43,20 +43,12 @@ use crate::url::{check_redirect_scheme, sanitize_parsed_url};
 const H1_KEEP_ALIVE_SECS: u64 = 60;
 const INLINE_BODY_LIMIT: usize = 64 * 1024;
 
-fn net_err(m: &str, u: &str, r: impl Into<String>) -> HttpError {
-  HttpError::network(m, u, r, None)
-}
-
-fn join_handles(hs: Vec<JoinHandle<()>>) {
-  for h in hs {
-    let _ = h.join();
-  }
-}
-
-fn hash_ascii_lower(s: &str, h: &mut impl Hasher) {
-  for b in s.bytes() {
-    b.to_ascii_lowercase().hash(h);
-  }
+crate::fwd_methods! {
+  fn net_err(m: &str, u: &str, r: impl Into<String>) -> HttpError { HttpError::network(m, u, r, None) }
+  fn join_handles(hs: Vec<JoinHandle<()>>) { for h in hs { let _ = h.join(); } }
+  fn hash_ascii_lower(s: &str, h: &mut impl Hasher) { for b in s.bytes() { b.to_ascii_lowercase().hash(h); } }
+  fn client_shared_cfg(tag: &'static str, no_ka: bool, lifetime_secs: Option<u16>) -> SharedCfg { let mut cfg = ClientConfig::new().set_response_timeout(Millis::ZERO); cfg = if no_ka { cfg.set_h1_keepalive(Seconds::ZERO) } else if let Some(lt) = lifetime_secs { cfg.set_h1_keepalive(Seconds((H1_KEEP_ALIVE_SECS as u16).min(lt))).set_h1_lifetime(Seconds(lt)).set_h2_lifetime(Seconds(lt)) } else { cfg.set_h1_keepalive(Seconds(H1_KEEP_ALIVE_SECS as u16)) }; SharedCfg::new(tag).add(cfg).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build() }
+  fn is_stale_disconnect(e: &ClientError) -> bool { match e { ClientError::Connect(ntex::client::error::ConnectError::Disconnected(None)) => true, ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_e))) | ClientError::Send(io_e) => matches!(io_e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionAborted), _ => false } }
 }
 
 #[derive(Clone)]
@@ -104,18 +96,6 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for SsrfDirectConnector {
   }
 }
 
-fn client_shared_cfg(tag: &'static str, no_ka: bool, lifetime_secs: Option<u16>) -> SharedCfg {
-  let mut cfg = ClientConfig::new().set_response_timeout(Millis::ZERO);
-  if no_ka {
-    cfg = cfg.set_h1_keepalive(Seconds::ZERO);
-  } else if let Some(lt) = lifetime_secs {
-    cfg = cfg.set_h1_keepalive(Seconds((H1_KEEP_ALIVE_SECS as u16).min(lt))).set_h1_lifetime(Seconds(lt)).set_h2_lifetime(Seconds(lt));
-  } else {
-    cfg = cfg.set_h1_keepalive(Seconds(H1_KEEP_ALIVE_SECS as u16));
-  }
-  SharedCfg::new(tag).add(cfg).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build()
-}
-
 fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>> + Clone + 'static>(
   conn: C, tls: &TlsArg, tag: &'static str, no_ka: bool, lifetime_secs: Option<u16>, timeout_ms: Option<u64>,
 ) -> Client {
@@ -158,61 +138,7 @@ impl NtexTransportConfig {
   ntex_cfg_setters!(val: [workers: usize, pool_limit: usize, pin_ttl: Duration]; opt: [tls: HttpTlsConfig, dns_cache: SsrfDnsCache]);
 }
 
-type ClientPool = Rc<RefCell<LruCache<ClientPoolKey, Client>>>;
-static NEXT_TRANSPORT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-const LOCAL_CLIENT_POOLS_CAP: usize = 16;
-
-thread_local! {
-  static LOCAL_CLIENT_POOLS: RefCell<Vec<(u64, ClientPool, Arc<AtomicBool>)>> = RefCell::new(Vec::with_capacity(LOCAL_CLIENT_POOLS_CAP));
-}
-
-fn drain_pool(pool: ClientPool) {
-  if let Ok(mut g) = pool.try_borrow_mut() {
-    g.drain_all();
-  }
-}
-
-fn retain_live(list: &mut Vec<(u64, ClientPool, Arc<AtomicBool>)>, drop_id: Option<u64>) {
-  let mut i = 0;
-  while i < list.len() {
-    if drop_id == Some(list[i].0) || list[i].2.load(Ordering::Acquire) {
-      drain_pool(list.remove(i).1);
-    } else {
-      i += 1;
-    }
-  }
-}
-
-fn evict_local_pool(id: u64) {
-  let _ = LOCAL_CLIENT_POOLS.try_with(|cell| {
-    if let Ok(mut list) = cell.try_borrow_mut() {
-      retain_live(&mut list, Some(id));
-    }
-  });
-}
-
-fn local_worker_env(id: u64, max_pool: usize, closed: &Arc<AtomicBool>, dns: SsrfDnsCache, pin_ttl: Duration) -> WorkerEnv {
-  let pool = LOCAL_CLIENT_POOLS.with(|cell| {
-    let mut list = cell.borrow_mut();
-    retain_live(&mut list, None);
-    if let Some(pos) = list.iter().position(|(eid, _, _)| *eid == id) {
-      let entry = list.remove(pos);
-      let p = Rc::clone(&entry.1);
-      list.push(entry);
-      return p;
-    }
-    if list.len() >= LOCAL_CLIENT_POOLS_CAP {
-      drain_pool(list.remove(0).1);
-    }
-    let p = Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1))));
-    list.push((id, Rc::clone(&p), Arc::clone(closed)));
-    p
-  });
-  WorkerEnv { pool, dns, pin_ttl }
-}
-
 pub struct NtexHttpTransport {
-  id: u64,
   worker_count: usize,
   workers: OnceLock<Vec<mpsc::UnboundedSender<WorkerCmd>>>,
   handles: Mutex<Vec<JoinHandle<()>>>,
@@ -240,9 +166,14 @@ macro_rules! tls_stat {
   };
 }
 impl NtexHttpTransport {
+  crate::fwd_methods! {
+    pub fn thread_count(&self) -> usize => self.workers.get().map_or(0, Vec::len);
+    pub fn is_closed(&self) -> bool => self.closed.load(Ordering::Acquire);
+    #[doc(hidden)]
+    pub fn local_pool_count() -> usize => 0;
+  }
   pub fn new() -> Self {
     Self::with_config(NtexTransportConfig::default()).unwrap_or_else(|_| Self {
-      id: NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed),
       worker_count: 0,
       workers: OnceLock::new(),
       handles: Mutex::new(Vec::new()),
@@ -254,19 +185,6 @@ impl NtexHttpTransport {
       #[cfg(feature = "tls")]
       default_tls: None,
     })
-  }
-  pub fn thread_count(&self) -> usize {
-    self.workers.get().map_or(0, Vec::len)
-  }
-  pub fn is_closed(&self) -> bool {
-    self.closed.load(Ordering::Acquire)
-  }
-  #[doc(hidden)]
-  pub fn local_pool_count() -> usize {
-    LOCAL_CLIENT_POOLS.try_with(|cell| cell.borrow().len()).unwrap_or(0)
-  }
-  fn next_worker_slot(&self, n: usize) -> usize {
-    if n == 0 { 0 } else { self.next_worker.fetch_add(1, Ordering::Relaxed) % n }
   }
   tls_stat!(tls_cache_len => validated_tls_cache_len: usize, tls_cache_builds => validated_tls_cache_builds: u64, tls_cache_hits => validated_tls_cache_hits: u64);
 
@@ -282,13 +200,9 @@ impl NtexHttpTransport {
         let effective_pin_ttl = cfg.pin_ttl.min(dns.ttl());
         (dns, effective_pin_ttl)
       }
-      None => {
-        let dns = SsrfDnsCache::with_config(DnsCacheConfig { ttl: cfg.pin_ttl, ..DnsCacheConfig::default() });
-        (dns, cfg.pin_ttl)
-      }
+      None => (SsrfDnsCache::with_config(DnsCacheConfig { ttl: cfg.pin_ttl, ..DnsCacheConfig::default() }), cfg.pin_ttl),
     };
     Ok(Self {
-      id: NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed),
       worker_count: cfg.workers.max(1),
       workers: OnceLock::new(),
       handles: Mutex::new(Vec::new()),
@@ -312,16 +226,16 @@ impl NtexHttpTransport {
     if self.is_closed() || self.worker_count == 0 {
       return Err("transport closed".to_owned());
     }
-    let mut senders: Vec<mpsc::UnboundedSender<WorkerCmd>> = Vec::with_capacity(self.worker_count);
+    let mut senders = Vec::with_capacity(self.worker_count);
     for i in 0..self.worker_count {
       let (tx, rx) = mpsc::unbounded_channel();
       let (wdns, max_pool, pin_ttl) = (self.dns.clone(), self.pool_limit, self.pin_ttl);
       let handle = match std::thread::Builder::new().name(format!("cordis-http-{i}")).spawn(move || run_worker(rx, max_pool, wdns, pin_ttl)) {
         Ok(h) => h,
         Err(e) => {
-          for s in &senders {
+          senders.iter().for_each(|s: &mpsc::UnboundedSender<WorkerCmd>| {
             let _ = s.send(WorkerCmd::Shutdown);
-          }
+          });
           join_handles(std::mem::take(&mut *handles));
           return Err(format!("spawn worker: {e}"));
         }
@@ -337,7 +251,7 @@ impl NtexHttpTransport {
       return 0;
     }
     if init.proxy.is_none() && url.host_str().is_none() {
-      return self.next_worker_slot(n);
+      return self.next_worker.fetch_add(1, Ordering::Relaxed) % n;
     }
     let mut h = DefaultHasher::new();
     if let Some(p) = &init.proxy {
@@ -361,7 +275,6 @@ impl NtexHttpTransport {
         let _ = tx.send(WorkerCmd::Shutdown);
       }
     }
-    evict_local_pool(self.id);
     handles.as_mut().map_or_default(|g| std::mem::take(&mut **g))
   }
 }
@@ -386,7 +299,7 @@ impl HttpTransport for NtexHttpTransport {
     if let Some(sig) = &init.signal
       && sig.is_aborted()
     {
-      let err = abort_reason_to_error(sig.reason().unwrap_or_else(|| "request aborted".into()), &init.method, url.as_str());
+      let err = HttpError::aborted(sig.reason().unwrap_or_else(|| "request aborted".into()));
       return Box::pin(async move { Err(err) });
     }
     #[cfg(feature = "tls")]
@@ -413,20 +326,15 @@ impl HttpTransport for NtexHttpTransport {
       }
       ((), None)
     };
+    let workers = match self.ensure_workers() {
+      Ok(ws) if !ws.is_empty() => ws,
+      Ok(_) => return Box::pin(async move { Err(net_err(&init.method, url.as_str(), "worker unavailable")) }),
+      Err(reason) => return Box::pin(async move { Err(net_err(&init.method, url.as_str(), reason)) }),
+    };
     let (tx, rx) = oneshot::channel();
-    if ntex::rt::System::try_current().is_some() {
-      let env = local_worker_env(self.id, self.pool_limit, &self.closed, self.dns.clone(), self.pin_ttl);
-      ntex::rt::spawn(async move { execute_fetch(env, url, init, tls, tls_digest, tx).await });
-    } else {
-      let workers = match self.ensure_workers() {
-        Ok(ws) if !ws.is_empty() => ws,
-        Ok(_) => return Box::pin(async move { Err(net_err(&init.method, url.as_str(), "worker unavailable")) }),
-        Err(reason) => return Box::pin(async move { Err(net_err(&init.method, url.as_str(), reason)) }),
-      };
-      let slot = self.worker_slot_for(workers.len(), &url, &init);
-      if let Err(mpsc::error::SendError(WorkerCmd::Fetch { url, init, .. })) = workers[slot].send(WorkerCmd::Fetch { url, init: Box::new(init), tls, tls_digest, reply: tx }) {
-        return Box::pin(async move { Err(net_err(&init.method, url.as_str(), "worker unavailable")) });
-      }
+    let slot = self.worker_slot_for(workers.len(), &url, &init);
+    if let Err(mpsc::error::SendError(WorkerCmd::Fetch { url, init, .. })) = workers[slot].send(WorkerCmd::Fetch { url, init: Box::new(init), tls, tls_digest, reply: tx }) {
+      return Box::pin(async move { Err(net_err(&init.method, url.as_str(), "worker unavailable")) });
     }
     Box::pin(async move { rx.await.unwrap_or_else(|_| Err(net_err("GET", "", "worker dropped reply"))) })
   }
@@ -494,19 +402,15 @@ fn validate_request_headers(headers: &HttpHeaders) -> Result<(), HttpError> {
   let (mut te_count, mut cl_count) = (0usize, 0usize);
   for v in map.get_all(&TRANSFER_ENCODING) {
     let s = v.to_str().map_err(|_| HttpError::config_error("invalid Transfer-Encoding request header"))?;
-    let toks: Vec<&str> = s.split(',').map(str::trim).collect();
-    if te_count > 0 || toks != ["chunked"] && !toks.iter().all(|t| t.eq_ignore_ascii_case("chunked")) || toks.len() != 1 {
+    if te_count > 0 || !s.trim().eq_ignore_ascii_case("chunked") {
       return Err(HttpError::config_error("unsupported Transfer-Encoding request header"));
     }
     te_count += 1;
   }
   for v in map.get_all(&CONTENT_LENGTH) {
-    if cl_count > 0 {
-      return Err(HttpError::config_error("duplicate Content-Length request header"));
-    }
     let s = v.to_str().map_err(|_| HttpError::config_error("invalid Content-Length request header"))?;
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || s.parse::<u64>().is_err() {
-      return Err(HttpError::config_error("invalid Content-Length request header"));
+    if cl_count > 0 || s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || s.parse::<u64>().is_err() {
+      return Err(HttpError::config_error(if cl_count > 0 { "duplicate Content-Length request header" } else { "invalid Content-Length request header" }));
     }
     cl_count += 1;
   }
@@ -554,16 +458,6 @@ fn map_client_err(e: &ClientError, init: &FetchInit, url_str: &str, req_to: Opti
   }
 }
 
-fn is_stale_disconnect(e: &ClientError) -> bool {
-  match e {
-    ClientError::Connect(ntex::client::error::ConnectError::Disconnected(None)) => true,
-    ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_e))) | ClientError::Send(io_e) => {
-      matches!(io_e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionAborted)
-    }
-    _ => false,
-  }
-}
-
 fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKey, tls: &TlsArg) -> Client {
   let mut pool = env.pool.borrow_mut();
   if let Some(client) = pool.get(key) {
@@ -592,18 +486,46 @@ fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKey, t
   client
 }
 
+async fn race_body_cancel<T>(
+  fut: impl Future<Output = T>, abort_fut: &mut Option<Pin<Box<dyn Future<Output = String> + Send>>>, body_sleep: &mut Option<Pin<Box<tokio::time::Sleep>>>, bt: Option<u64>, method: &str, url: &str,
+) -> Result<T, HttpError> {
+  futures_util::pin_mut!(fut);
+  future::poll_fn(|cx| {
+    if let Some(ab) = abort_fut.as_mut()
+      && let std::task::Poll::Ready(reason) = ab.as_mut().poll(cx)
+    {
+      return std::task::Poll::Ready(Err(HttpError::aborted(reason)));
+    }
+    if let Some(sl) = body_sleep.as_mut()
+      && sl.as_mut().poll(cx).is_ready()
+    {
+      return std::task::Poll::Ready(Err(HttpError::timeout(method, url, bt.unwrap_or(0))));
+    }
+    fut.as_mut().poll(cx).map(Ok)
+  })
+  .await
+}
+
+async fn select_until<T, U>(fut: impl Future<Output = T>, cancel: impl Future<Output = U>) -> Option<T> {
+  futures_util::pin_mut!(fut, cancel);
+  match future::select(fut, cancel).await {
+    future::Either::Left((v, _)) => Some(v),
+    future::Either::Right(_) => None,
+  }
+}
+
 async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsArg, tls_digest: Option<[u8; 32]>, mut reply: oneshot::Sender<Result<HttpResponse, HttpError>>) {
   let url_str = sanitize_parsed_url(&url);
   let head_fut = async {
     if let Some(sig) = &init.signal
       && sig.is_aborted()
     {
-      return Err(abort_reason_to_error(sig.reason().unwrap_or_else(|| "request aborted".into()), &init.method, &url_str));
+      return Err(HttpError::aborted(sig.reason().unwrap_or_else(|| "request aborted".into())));
+    }
+    if !matches!(url.scheme(), "http" | "https") {
+      return Err(HttpError::config_error(if init.block_private_ips { format!("{SSRF_BLOCKED_PREFIX} disallowed target scheme") } else { format!("unsupported URL scheme '{}'", url.scheme()) }));
     }
     let resolved_pinned = validate_ssrf_target(&env.dns, &url, init.pinned_addrs.take(), init.block_private_ips, init.allow_loopback).await?;
-    if !matches!(url.scheme(), "http" | "https") {
-      return Err(HttpError::config_error(format!("unsupported URL scheme '{}'", url.scheme())));
-    }
     if resolved_pinned.as_ref().is_some_and(Vec::is_empty) {
       return Err(net_err(&init.method, &url_str, "no addresses"));
     }
@@ -627,15 +549,13 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     let zero_pin_ttl = init.block_private_ips && env.pin_ttl.is_zero();
     let no_ka = wants_close || zero_pin_ttl || (init.proxy.is_some() && !is_https && !init.body.is_replayable());
     let connect_timeout = init.connect_timeout.filter(|&ms| ms > 0).or_else(|| init.headers_timeout.filter(|&ms| ms > 0));
-    let proxy_is_https = init.proxy.as_ref().is_some_and(|p| p.is_https);
-    let dns_gen = if init.block_private_ips { env.dns.generation() } else { 0 };
     let base_key = PoolKeyBase {
-      tls: if init.proxy.is_some() && !is_https && !proxy_is_https { None } else { tls_digest },
+      tls: if init.proxy.is_some() && !is_https && !init.proxy.as_ref().is_some_and(|p| p.is_https) { None } else { tls_digest },
       no_ka,
       connect_to: connect_timeout,
       bp: init.block_private_ips,
       lb: init.allow_loopback,
-      dns_gen,
+      dns_gen: if init.block_private_ips { env.dns.generation() } else { 0 },
     };
     let proxy_auth_digest = init.proxy.as_ref().and_then(|p| p.auth_digest());
     let make_pool_key = |target_addr: Option<SocketAddr>| ClientPoolKey {
@@ -673,7 +593,6 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
         match body {
           RequestBody::Empty => req.send().await,
           RequestBody::Bytes { data, .. } => req.send_body(bytes_to_native(data)).await,
-          RequestBody::NativeBytes { data, .. } => req.send_body(data).await,
           RequestBody::Stream { .. } => {
             let s = body.take_stream().ok_or(ClientError::Timeout)?;
             req.send_stream(s.map(|r| r.map(bytes_to_native).map_err(|e| io::Error::other(e.to_string())))).await
@@ -682,24 +601,15 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       }
     };
 
-    if matches!(init.body, RequestBody::Bytes { .. })
-      && let RequestBody::Bytes { data, content_type } = std::mem::take(&mut init.body)
-    {
-      init.body = RequestBody::NativeBytes { data: bytes_to_native(data), content_type };
-    }
     let addr_count = resolved_pinned.as_ref().map_or(1, Vec::len);
     let headers_dl = req_timeout.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     let remaining_to = || -> Result<Option<(Duration, u64)>, HttpError> {
       match (headers_dl, req_timeout) {
-        (Some(dl), Some(ms)) => match dl.checked_duration_since(Instant::now()) {
-          Some(rem) if !rem.is_zero() => Ok(Some((rem, ms))),
-          _ => Err(HttpError::timeout(&init.method, &url_str, ms)),
-        },
+        (Some(dl), Some(ms)) => dl.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).map(|rem| Some((rem, ms))).ok_or_else(|| HttpError::timeout(&init.method, &url_str, ms)),
         _ => Ok(None),
       }
     };
-    let mut last_res = None;
-    let mut used_pool_key = None;
+    let (mut last_res, mut used_pool_key) = (None, None);
     for idx in 0..addr_count {
       let attempt_to = remaining_to()?;
       let addr = resolved_pinned.as_ref().map(|v| v[idx]);
@@ -710,9 +620,8 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       let attempt_body = if !is_last || can_retry_stale { init.body.try_clone_replayable().unwrap_or_else(|| std::mem::take(&mut init.body)) } else { std::mem::take(&mut init.body) };
       let res = match run_with_timeout_and_abort(send_once(&client, attempt_body, addr), attempt_to, init.signal.as_ref(), &init.method, &url_str).await {
         Ok(Err(e)) if can_retry_stale && is_stale_disconnect(&e) => {
-          let retry_to = remaining_to()?;
           let retry_body = init.body.try_clone_replayable().unwrap_or_else(|| std::mem::take(&mut init.body));
-          run_with_timeout_and_abort(send_once(&client, retry_body, addr), retry_to, init.signal.as_ref(), &init.method, &url_str).await
+          run_with_timeout_and_abort(send_once(&client, retry_body, addr), remaining_to()?, init.signal.as_ref(), &init.method, &url_str).await
         }
         other => other,
       };
@@ -745,15 +654,9 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     let is_empty = method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !resp_headers.contains("transfer-encoding"));
     Ok((resp, status, status_text, resp_headers, decl_len, is_empty))
   };
-  let head_res: Result<_, HttpError> = {
-    let closed = reply.closed();
-    futures_util::pin_mut!(head_fut, closed);
-    match future::select(head_fut, closed).await {
-      future::Either::Left((res, _)) => res,
-      future::Either::Right(_) => return,
-    }
+  let Some(head_res) = select_until(head_fut, reply.closed()).await else {
+    return;
   };
-
   let (mut resp, status, status_text, resp_headers, decl_len, is_empty) = match head_res {
     Ok(v) => v,
     Err(e) => {
@@ -761,8 +664,8 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       return;
     }
   };
-  let finish_resp = |mut out: HttpResponse, u: String| {
-    out = out.with_url(u).with_headers(resp_headers);
+  let finish_resp = |out: HttpResponse, u: String| {
+    let mut out = out.with_url(u).with_headers(resp_headers);
     out.body.set_declared_content_length(decl_len);
     out
   };
@@ -772,22 +675,21 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
   }
   let inline_cap = init.max_body_bytes.map_or(INLINE_BODY_LIMIT, |m| m.min(INLINE_BODY_LIMIT));
   let (mut chunks, mut buffered_len, mut eof, mut immediate_err) = (Vec::<NtexBytes>::new(), 0usize, false, None);
-  loop {
-    match resp.next().now_or_never() {
-      None => break,
-      Some(None) => {
+  while let Some(next) = resp.next().now_or_never() {
+    match next {
+      None => {
         eof = true;
         break;
       }
-      Some(Some(Ok(c))) if !c.is_empty() => {
+      Some(Ok(c)) if !c.is_empty() => {
         buffered_len = buffered_len.saturating_add(c.len());
         chunks.push(c);
         if buffered_len > inline_cap {
           break;
         }
       }
-      Some(Some(Ok(_))) => {}
-      Some(Some(Err(e))) => {
+      Some(Ok(_)) => {}
+      Some(Err(e)) => {
         immediate_err = Some(net_err(&init.method, &url_str, e.to_string()));
         break;
       }
@@ -813,8 +715,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
   }
   let (tx, rx) = mpsc::channel::<Result<NtexBytes, HttpError>>(16);
   let terminal_err: Arc<Mutex<Option<HttpError>>> = Arc::new(Mutex::new(None));
-  let rx_err = Arc::clone(&terminal_err);
-  let rx_stream = stream::unfold((rx, Some(rx_err)), |(mut rx, err_slot)| async move {
+  let rx_stream = stream::unfold((rx, Some(Arc::clone(&terminal_err))), |(mut rx, err_slot)| async move {
     match rx.recv().await {
       Some(item) => Some((item.map(native_to_bytes), (rx, err_slot))),
       None => err_slot.and_then(|s| s.lock().ok().and_then(|mut g| g.take())).map(|e| (Err(e), (rx, None))),
@@ -826,72 +727,28 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
   }
   let bt = init.body_timeout.filter(|&ms| ms > 0);
   let mut body_sleep = bt.map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
-  let mut abort_fut = init.signal.as_ref().map(|s| Box::pin(s.aborted_with_reason()));
-  let deliver_err = |err: HttpError| {
-    if let Err(mpsc::error::TrySendError::Full(Err(e))) = tx.try_send(Err(err))
-      && let Ok(mut g) = terminal_err.lock()
-    {
-      *g = Some(e);
-    }
-  };
+  let mut abort_fut: Option<Pin<Box<dyn Future<Output = String> + Send>>> = init.signal.as_ref().map(|s| {
+    let s = s.clone();
+    Box::pin(async move { s.aborted_with_reason().await }) as Pin<Box<dyn Future<Output = String> + Send>>
+  });
   loop {
-    let permit = {
-      let reserve = tx.reserve();
-      futures_util::pin_mut!(reserve);
-      future::poll_fn(|cx| {
-        if let Some(ab) = abort_fut.as_mut()
-          && let std::task::Poll::Ready(reason) = ab.as_mut().poll(cx)
+    let permit = match race_body_cancel(tx.reserve(), &mut abort_fut, &mut body_sleep, bt, &init.method, &url_str).await {
+      Ok(Ok(p)) => p,
+      Ok(Err(_)) => break,
+      Err(err) => {
+        if let Err(mpsc::error::TrySendError::Full(Err(e))) = tx.try_send(Err(err))
+          && let Ok(mut g) = terminal_err.lock()
         {
-          return std::task::Poll::Ready(Err(Some(abort_reason_to_error(reason, &init.method, &url_str))));
+          *g = Some(e);
         }
-        if let Some(sl) = body_sleep.as_mut()
-          && sl.as_mut().poll(cx).is_ready()
-        {
-          return std::task::Poll::Ready(Err(Some(HttpError::timeout(&init.method, &url_str, bt.unwrap_or(0)))));
-        }
-        match reserve.as_mut().poll(cx) {
-          std::task::Poll::Ready(Ok(p)) => std::task::Poll::Ready(Ok(p)),
-          std::task::Poll::Ready(Err(_)) => std::task::Poll::Ready(Err(None)),
-          std::task::Poll::Pending => std::task::Poll::Pending,
-        }
-      })
-      .await
-    };
-    let permit = match permit {
-      Ok(p) => p,
-      Err(Some(e)) => {
-        deliver_err(e);
         break;
       }
-      Err(None) => break,
     };
-    let closed = tx.closed();
-    futures_util::pin_mut!(closed);
-    let chunk_res = future::poll_fn(|cx| {
-      if closed.as_mut().poll(cx).is_ready() {
-        return std::task::Poll::Ready(None);
-      }
-      if let Some(ab) = abort_fut.as_mut()
-        && let std::task::Poll::Ready(reason) = ab.as_mut().poll(cx)
-      {
-        return std::task::Poll::Ready(Some(Err(abort_reason_to_error(reason, &init.method, &url_str))));
-      }
-      if let Some(sl) = body_sleep.as_mut()
-        && sl.as_mut().poll(cx).is_ready()
-      {
-        return std::task::Poll::Ready(Some(Err(HttpError::timeout(&init.method, &url_str, bt.unwrap_or(0)))));
-      }
-      match futures_util::Stream::poll_next(Pin::new(&mut resp), cx) {
-        std::task::Poll::Ready(item) => std::task::Poll::Ready(Some(Ok(item))),
-        std::task::Poll::Pending => std::task::Poll::Pending,
-      }
-    })
-    .await;
-    let Some(chunk_res) = chunk_res else { break };
-    match chunk_res {
-      Ok(Some(Ok(b))) if !b.is_empty() => permit.send(Ok(b)),
-      Ok(Some(Ok(_))) => {}
-      Ok(Some(Err(e))) => {
+    match race_body_cancel(select_until(resp.next(), tx.closed()), &mut abort_fut, &mut body_sleep, bt, &init.method, &url_str).await {
+      Ok(None | Some(None)) => break,
+      Ok(Some(Some(Ok(b)))) if !b.is_empty() => permit.send(Ok(b)),
+      Ok(Some(Some(Ok(_)))) => {}
+      Ok(Some(Some(Err(e)))) => {
         permit.send(Err(net_err(&init.method, &url_str, e.to_string())));
         break;
       }
@@ -899,7 +756,6 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
         permit.send(Err(e));
         break;
       }
-      Ok(None) => break,
     }
   }
 }
@@ -916,7 +772,7 @@ async fn run_with_timeout_and_abort<F: Future<Output = T>, T>(fut: F, to_spec: O
     futures_util::pin_mut!(timed, ab);
     match future::select(timed, ab).await {
       future::Either::Left((res, _)) => res,
-      future::Either::Right((r, _)) => Err(abort_reason_to_error(r, m, u)),
+      future::Either::Right((r, _)) => Err(HttpError::aborted(r)),
     }
   } else {
     timed.await

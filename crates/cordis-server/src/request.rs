@@ -226,14 +226,7 @@ impl Request {
   }
   pub fn has_valid_target(&self) -> bool {
     let (m, t) = (self.method(), self.url());
-    let b = t.as_bytes();
-    if b.is_empty()
-      || b.iter().enumerate().any(|(i, &c)| {
-        c <= 0x20
-          || c >= 0x7f
-          || matches!(c, b'#' | b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}')
-          || (c == b'%' && (i + 2 >= b.len() || cordis_integrity::hex_nibble(b[i + 1]).is_none() || cordis_integrity::hex_nibble(b[i + 2]).is_none()))
-      })
+    if t.is_empty() || t.bytes().any(|c| c <= 0x20 || c >= 0x7f || matches!(c, b'#' | b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}')) || cordis_http::decode_percent_strict(t).is_err()
     {
       return false;
     }
@@ -243,11 +236,7 @@ impl Request {
     if m.eq_ignore_ascii_case("CONNECT") {
       return !t.contains(['/', '?', '@']) && t.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok());
     }
-    t.starts_with('/')
-      || t.split_once("://").is_some_and(|(s, r)| {
-        let auth = r.split(['/', '?']).next().unwrap_or("");
-        s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.')) && !auth.is_empty() && !auth.contains('@')
-      })
+    t.starts_with('/') || url::Url::parse(t).is_ok_and(|u| u.has_host() && !u.authority().contains('@'))
   }
   impl_delegators! {
     pub fn method(&self) -> &str => &self.inner.method;

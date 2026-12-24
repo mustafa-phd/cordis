@@ -6,14 +6,9 @@ use std::collections::BTreeMap;
 
 pub const POSTCARD_CONTENT_TYPE: &str = "application/x-postcard";
 
-fn encode_envelope<T: Serialize + ?Sized>(value: &T, valid: Result<(), &'static str>) -> Result<Vec<u8>, ServerError> {
-  valid.map_err(ServerError::internal)?;
-  cordis_integrity::codec::encode_postcard(value).map_err(|e| ServerError::internal(format!("postcard error: {e}")))
-}
-fn decode_envelope<T: serde::de::DeserializeOwned>(bytes: &[u8], validate: impl FnOnce(&T) -> Result<(), &'static str>) -> Result<T, ServerError> {
-  let value: T = cordis_integrity::codec::decode_postcard_bounded(bytes).map_err(|e| ServerError::internal(format!("postcard error: {e}")))?;
-  validate(&value).map_err(ServerError::internal)?;
-  Ok(value)
+impl_delegators! {
+  fn encode_envelope[T: Serialize + ?Sized](value: &T, valid: Result<(), &'static str>) -> Result<Vec<u8>, ServerError> => { valid.map_err(ServerError::internal)?; cordis_integrity::codec::encode_postcard(value).map_err(|e| ServerError::internal(format!("postcard error: {e}"))) };
+  fn decode_envelope[T: serde::de::DeserializeOwned](bytes: &[u8], validate: impl FnOnce(&T) -> Result<(), &'static str>) -> Result<T, ServerError> => { let value: T = cordis_integrity::codec::decode_postcard_bounded(bytes).map_err(|e| ServerError::internal(format!("postcard error: {e}")))?; validate(&value).map_err(ServerError::internal)?; Ok(value) };
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

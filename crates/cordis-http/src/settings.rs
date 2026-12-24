@@ -105,40 +105,28 @@ impl fmt::Debug for HttpConfig {
     f.debug_struct("HttpConfig").field("base_url", &self.base_url).field("timeout", &self.timeout).field("tls", &self.tls).field("proxy", &self.proxy).finish()
   }
 }
+macro_rules! fwd_methods {
+  ($($sig:item)*) => { $($sig)* };
+}
+
 impl HttpConfig {
-  pub fn new() -> Self {
-    Self::default()
-  }
   option_setters!(
-    timeout: u64,
-    connect_timeout: u64,
-    headers_timeout: u64,
-    body_timeout: u64,
-    redirect: RedirectMode,
-    max_redirects: usize,
-    max_body_bytes: usize,
-    auto_decompress: bool,
-    max_decompression_ratio: usize,
-    keep_alive: bool,
-    retry: RetryConfig,
-    tls: HttpTlsConfig,
-    proxy: ProxyConfig,
-    block_private_ips: bool,
-    allow_loopback: bool,
+    timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, redirect: RedirectMode,
+    max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize,
+    keep_alive: bool, retry: RetryConfig, tls: HttpTlsConfig, proxy: ProxyConfig, block_private_ips: bool, allow_loopback: bool,
   );
   header_patch_builders!(headers);
-  pub fn base_url(mut self, v: impl Into<String>) -> Self {
-    self.base_url = Some(v.into());
-    self
-  }
-  pub fn with_tls(self, tls: HttpTlsConfig) -> Self {
-    self.tls(tls)
-  }
-  pub fn with_proxy(self, proxy: ProxyConfig) -> Self {
-    self.proxy(proxy)
-  }
-  pub fn is_empty(&self) -> bool {
-    *self == Self::default()
+  fwd_methods! {
+    pub fn new() -> Self { Self::default() }
+    pub fn base_url(mut self, v: impl Into<String>) -> Self { self.base_url = Some(v.into()); self }
+    pub fn with_tls(self, tls: HttpTlsConfig) -> Self { self.tls(tls) }
+    pub fn with_proxy(self, proxy: ProxyConfig) -> Self { self.proxy(proxy) }
+    pub fn is_empty(&self) -> bool { *self == Self::default() }
+    pub fn merge_all<'a>(configs: impl IntoIterator<Item = &'a Self>) -> Self { configs.into_iter().fold(Self::default(), |a, c| a.merge(c)) }
+    pub fn effective_keep_alive(&self) -> bool { self.keep_alive.unwrap_or(true) }
+    pub fn effective_auto_decompress(&self) -> bool { self.auto_decompress.unwrap_or(true) }
+    pub fn effective_max_body_bytes(&self) -> Option<usize> { self.max_body_bytes.map_or(Some(DEFAULT_MAX_BODY_BYTES), |n| (n > 0).then_some(n)) }
+    pub fn effective_max_decompression_ratio(&self) -> Option<usize> { self.max_decompression_ratio.map_or(Some(DEFAULT_MAX_DECOMPRESSION_RATIO), |n| (n > 0).then_some(n)) }
   }
   pub fn merge(&self, ov: &Self) -> Self {
     macro_rules! pick { ($($f:ident),*) => { ($(ov.$f.or(self.$f)),*) }; }
@@ -170,21 +158,6 @@ impl HttpConfig {
       allow_loopback,
     }
   }
-  pub fn merge_all<'a>(configs: impl IntoIterator<Item = &'a Self>) -> Self {
-    configs.into_iter().fold(Self::default(), |a, c| a.merge(c))
-  }
-  pub fn effective_keep_alive(&self) -> bool {
-    self.keep_alive.unwrap_or(true)
-  }
-  pub fn effective_auto_decompress(&self) -> bool {
-    self.auto_decompress.unwrap_or(true)
-  }
-  pub fn effective_max_body_bytes(&self) -> Option<usize> {
-    self.max_body_bytes.map_or(Some(DEFAULT_MAX_BODY_BYTES), |n| (n > 0).then_some(n))
-  }
-  pub fn effective_max_decompression_ratio(&self) -> Option<usize> {
-    self.max_decompression_ratio.map_or(Some(DEFAULT_MAX_DECOMPRESSION_RATIO), |n| (n > 0).then_some(n))
-  }
 }
 
 #[derive(Default)]
@@ -208,8 +181,22 @@ macro_rules! req_cfg_setters {
   };
 }
 impl RequestConfig {
-  pub fn new() -> Self {
-    Self::default()
+  req_cfg_setters!(
+    cfg: [timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig];
+    own: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook];
+    dual: [redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool]
+  );
+  header_patch_builders!(config.headers);
+  fwd_methods! {
+    pub fn new() -> Self { Self::default() }
+    pub fn base_url(mut self, v: impl Into<String>) -> Self { self.config.base_url = Some(v.into()); self }
+    pub fn method(mut self, m: impl Into<String>) -> Self { self.method = Some(m.into()); self }
+    pub fn param(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.params.push((k.into(), v.into())); self }
+    pub fn body(mut self, b: impl Into<RequestBody>) -> Self { self.body = b.into(); self }
+    pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, ps: I) -> Self { self.params.extend(ps.into_iter().map(|(k, v)| (k.into(), v.into()))); self }
+    pub fn json<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> { self.body = RequestBody::json(v)?; Ok(self) }
+    pub fn form<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> { self.body = RequestBody::form(v)?; Ok(self) }
+    pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self { self.body = RequestBody::form_pairs(p); self }
   }
   pub fn try_clone(&self) -> Option<Self> {
     Some(Self {
@@ -225,48 +212,10 @@ impl RequestConfig {
       on_redirect: self.on_redirect.clone(),
     })
   }
-  req_cfg_setters!(
-    cfg: [timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig];
-    own: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook];
-    dual: [redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool]
-  );
-  header_patch_builders!(config.headers);
-  pub fn base_url(mut self, v: impl Into<String>) -> Self {
-    self.config.base_url = Some(v.into());
-    self
-  }
-  pub fn method(mut self, m: impl Into<String>) -> Self {
-    self.method = Some(m.into());
-    self
-  }
-  pub fn param(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-    self.params.push((k.into(), v.into()));
-    self
-  }
-  pub fn body(mut self, b: impl Into<RequestBody>) -> Self {
-    self.body = b.into();
-    self
-  }
-  pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, ps: I) -> Self {
-    self.params.extend(ps.into_iter().map(|(k, v)| (k.into(), v.into())));
-    self
-  }
   pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> {
     let qs = serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("query encode: {e}")))?;
     self.params.extend(url::form_urlencoded::parse(qs.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())));
     Ok(self)
-  }
-  pub fn json<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> {
-    self.body = RequestBody::json(v)?;
-    Ok(self)
-  }
-  pub fn form<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> {
-    self.body = RequestBody::form(v)?;
-    Ok(self)
-  }
-  pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self {
-    self.body = RequestBody::form_pairs(p);
-    self
   }
 }
 

@@ -78,45 +78,20 @@ impl SsrfDnsCache {
       resolver,
     }
   }
-  pub fn with_lookup_timeout(mut self, timeout: Duration) -> Self {
-    self.lookup_timeout = timeout.max(Duration::from_millis(1));
-    self
-  }
-  pub fn with_max_concurrent_lookups(mut self, max: usize) -> Self {
-    self.semaphore = Arc::new(Semaphore::new(max.max(1)));
-    self
-  }
-  fn shard_idx(&self, host: &str) -> usize {
-    (self.hasher.hash_one(host) as usize) & (DNS_SHARDS - 1)
-  }
-  pub fn new() -> Self {
-    Self::with_config(DnsCacheConfig::default())
-  }
-  pub fn with_config(cfg: DnsCacheConfig) -> Self {
-    Self::build(cfg, None)
+  crate::fwd_methods! {
+    pub fn with_lookup_timeout(mut self, timeout: Duration) -> Self => { self.lookup_timeout = timeout.max(Duration::from_millis(1)); self };
+    pub fn with_max_concurrent_lookups(mut self, max: usize) -> Self => { self.semaphore = Arc::new(Semaphore::new(max.max(1))); self };
+    fn shard_idx(&self, host: &str) -> usize => (self.hasher.hash_one(host) as usize) & (DNS_SHARDS - 1);
+    pub fn new() -> Self => Self::with_config(DnsCacheConfig::default());
+    pub fn with_config(cfg: DnsCacheConfig) -> Self => Self::build(cfg, None);
+    pub fn ttl(&self) -> Duration => self.ttl;
+    pub fn generation(&self) -> u64 => self.generation.load(Ordering::Acquire);
+    pub fn len(&self) -> usize => self.shards.iter().map(|s| s.lock().map_or(0, |g| g.cache.len())).sum();
+    pub fn is_empty(&self) -> bool => self.shards.iter().all(|s| s.lock().is_ok_and(|g| g.cache.is_empty()));
+    pub fn clear(&self) -> () => { for s in self.shards.iter() { if let Ok(mut g) = s.lock() { g.cache.clear(); } } self.generation.fetch_add(1, Ordering::AcqRel); };
   }
   pub fn with_config_and_resolver<F: Fn(&str, u16) -> Result<Vec<IpAddr>, String> + Send + Sync + 'static>(cfg: DnsCacheConfig, r: F) -> Self {
     Self::build(cfg, Some(Arc::new(r)))
-  }
-  pub fn ttl(&self) -> Duration {
-    self.ttl
-  }
-  pub fn generation(&self) -> u64 {
-    self.generation.load(Ordering::Acquire)
-  }
-  pub fn len(&self) -> usize {
-    self.shards.iter().map(|s| s.lock().map_or(0, |g| g.cache.len())).sum()
-  }
-  pub fn is_empty(&self) -> bool {
-    self.shards.iter().all(|s| s.lock().is_ok_and(|g| g.cache.is_empty()))
-  }
-  pub fn clear(&self) {
-    for s in self.shards.iter() {
-      if let Ok(mut g) = s.lock() {
-        g.cache.clear();
-      }
-    }
-    self.generation.fetch_add(1, Ordering::AcqRel);
   }
   pub async fn resolve_url(&self, url: &url::Url) -> Result<Vec<SocketAddr>, SsrfError> {
     self.resolve_url_with_loopback(url, false).await
@@ -129,6 +104,7 @@ impl SsrfDnsCache {
   }
   pub async fn resolve_and_validate(&self, host: &str, port: u16, lb: bool) -> Result<Vec<SocketAddr>, SsrfError> {
     let norm = normalize_hostname_cow(host);
+    let dns_err = |r: String| SsrfError::DnsResolutionFailed { host: norm.as_ref().to_owned(), reason: r };
     let check = |ips: &[IpAddr]| {
       if let Some(&ip) = ips.iter().find(|&&ip| is_blocked_ip(ip, lb)) {
         return Err(SsrfError::BlockedIp { host: norm.as_ref().to_owned(), ip });
@@ -143,7 +119,7 @@ impl SsrfDnsCache {
     }
     let sidx = self.shard_idx(norm.as_ref());
     let (cached, rx_and_lead) = {
-      let mut g = self.shards[sidx].lock().map_err(|_| SsrfError::DnsResolutionFailed { host: norm.as_ref().to_owned(), reason: "DNS cache lock poisoned".into() })?;
+      let mut g = self.shards[sidx].lock().map_err(|_| dns_err("DNS cache lock poisoned".into()))?;
       if let Some((addrs, exp)) = g.cache.get(norm.as_ref())
         && *exp > Instant::now()
       {
@@ -161,7 +137,7 @@ impl SsrfDnsCache {
       return check(&addrs);
     }
     let Some((mut rx, lead)) = rx_and_lead else {
-      return Err(SsrfError::DnsResolutionFailed { host: norm.as_ref().to_owned(), reason: "DNS lookup state missing".into() });
+      return Err(dns_err("DNS lookup state missing".into()));
     };
     if let Some((key, tx)) = lead {
       let (shards, custom, ttl, sem, lookup_to) = (Arc::clone(&self.shards), self.resolver.as_ref().map(Arc::clone), self.ttl, Arc::clone(&self.semaphore), self.lookup_timeout);
@@ -169,14 +145,9 @@ impl SsrfDnsCache {
         let mut guard = CleanupGuard(Arc::clone(&shards), sidx, Arc::clone(&key), true);
         let permit = match tokio::time::timeout(lookup_to, sem.acquire_owned()).await {
           Ok(Ok(p)) => p,
-          Ok(Err(_)) => {
+          r => {
             drop(guard);
-            let _ = tx.send(Some(Err("DNS lookup cancelled".into())));
-            return;
-          }
-          Err(_) => {
-            drop(guard);
-            let _ = tx.send(Some(Err("DNS lookup timed out waiting for concurrency limit".into())));
+            let _ = tx.send(Some(Err(if r.is_err() { "DNS lookup timed out waiting for concurrency limit" } else { "DNS lookup cancelled" }.into())));
             return;
           }
         };
@@ -208,12 +179,12 @@ impl SsrfDnsCache {
     }
     let resolved = tokio::time::timeout(self.lookup_timeout, rx.wait_for(Option::is_some))
       .await
-      .map_err(|_| SsrfError::DnsResolutionFailed { host: norm.as_ref().to_owned(), reason: "DNS lookup timed out".into() })?
-      .map_err(|e| SsrfError::DnsResolutionFailed { host: norm.as_ref().to_owned(), reason: e.to_string() })?
+      .map_err(|_| dns_err("DNS lookup timed out".into()))?
+      .map_err(|e| dns_err(e.to_string()))?
       .as_ref()
       .cloned()
-      .ok_or_else(|| SsrfError::DnsResolutionFailed { host: norm.as_ref().to_owned(), reason: "DNS lookup cancelled".into() })?
-      .map_err(|reason| SsrfError::DnsResolutionFailed { host: norm.as_ref().to_owned(), reason })?;
+      .ok_or_else(|| dns_err("DNS lookup cancelled".into()))?
+      .map_err(dns_err)?;
     check(&resolved)
   }
 }
