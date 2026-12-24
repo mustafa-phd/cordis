@@ -1672,3 +1672,109 @@ fn sharded_cache_handles_concurrent_warming_unnormalized_reads_and_invalidation(
     assert_eq!(svc.render(format!("./pages/../pages/p{i}.cordis"), &HashMap::new()).unwrap().html, expected);
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn watcher_remove_dir_uses_prefix_index_for_nested_transitive_and_reinsert_invalidation() {
+  use std::sync::{Arc, Mutex, RwLock};
+
+  use cordis_fs::{WatchEvent, WatchEventKind, WatchOptions, Watcher};
+  use cordis_template::TemplateWatcher;
+
+  let root_url = url::Url::parse("mem:///site/templates").unwrap();
+  let watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
+  let mut cache = TemplateCache::new();
+  cache.set_max_artifacts(512);
+
+  // Populate many unrelated templates plus prefix-colliding siblings (`blog2` vs `blog`).
+  for i in 0..200 {
+    cache.compile_and_insert(format!("/site/templates/other/d{i}/page.cordis"), &format!("<p>{i}</p>")).unwrap();
+  }
+  cache.compile_and_insert("/site/templates/blog2/post.cordis", "<article>keep-abs</article>").unwrap();
+  cache.compile_and_insert("blog2/post.cordis", "<article>keep-rel</article>").unwrap();
+
+  // Populate nested templates under `/site/templates/blog` (absolute and relative) + an external reverse dependent.
+  let a = cache.compile_and_insert("/site/templates/blog/a.cordis", "<p>a</p>").unwrap().id;
+  let deep = cache.compile_and_insert("/site/templates/blog/sub/deep/b.cordis", "<b>b</b>").unwrap().id;
+  let rel = cache.compile_and_insert("blog/rel.cordis", "<i>rel</i>").unwrap().id;
+  let page = cache.compile_and_insert("/site/templates/pages/index.cordis", "---\nimport B from \"../blog/sub/deep/b.cordis\";\n---\n<main><B /></main>").unwrap().id;
+
+  let cache = Arc::new(RwLock::new(cache));
+  let events = Arc::new(Mutex::new(Vec::new()));
+  let events_cb = Arc::clone(&events);
+  let tpl_watcher = TemplateWatcher::attach(
+    Arc::clone(&watcher),
+    Arc::clone(&cache),
+    Some(Arc::new(move |inv| {
+      events_cb.lock().unwrap().push(inv);
+    })),
+  );
+
+  // 1. Removing `/site/templates/blog` evicts nested abs/rel entries + transitive dependent, preserving `blog2` and `other/*`.
+  watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///site/templates/blog").unwrap(), kind: WatchEventKind::RemoveDir });
+  {
+    let c = cache.read().unwrap();
+    assert!(c.get_by_path("/site/templates/blog/a.cordis").is_none());
+    assert!(c.get_by_path("/site/templates/blog/sub/deep/b.cordis").is_none());
+    assert!(c.get_by_path("blog/rel.cordis").is_none());
+    assert!(c.get_by_path("/site/templates/pages/index.cordis").is_none(), "transitive dependent outside removed dir must be evicted");
+    assert!(c.get_by_path("/site/templates/blog2/post.cordis").is_some(), "prefix-colliding sibling dir must survive");
+    assert!(c.get_by_path("blog2/post.cordis").is_some(), "relative prefix-colliding sibling dir must survive");
+    for i in [0, 50, 123, 199] {
+      assert!(c.get_by_path(format!("/site/templates/other/d{i}/page.cordis")).is_some());
+    }
+  }
+  {
+    let evs = events.lock().unwrap();
+    assert_eq!(evs.len(), 1);
+    for expected_id in [a, deep, rel, page] {
+      assert!(evs[0].invalidated.contains(&expected_id), "missing invalidated id {expected_id:?}");
+    }
+    assert_eq!(evs[0].invalidated.len(), 4);
+  }
+
+  // 2. Removing a non-existent directory is a clean no-op.
+  watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///site/templates/nonexistent").unwrap(), kind: WatchEventKind::RemoveDir });
+  assert!(events.lock().unwrap().last().unwrap().invalidated.is_empty());
+
+  // 3. Re-inserting into the previously removed directory and removing again verifies dir_index stays consistent.
+  //    `deep` remains a dependency stub while `page` still references it, so removing `blog` again invalidates
+  //    `a2`, `rel2`, and the `deep -> page` edge; once `page` is removed, `deep` is pruned from `dir_index` too.
+  let (a2, rel2) = {
+    let mut c = cache.write().unwrap();
+    let a2 = c.compile_and_insert("/site/templates/blog/a.cordis", "<p>a2</p>").unwrap().id;
+    let rel2 = c.compile_and_insert("blog/rel.cordis", "<i>rel2</i>").unwrap().id;
+    (a2, rel2)
+  };
+  watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///site/templates/blog").unwrap(), kind: WatchEventKind::RemoveDir });
+  {
+    let c = cache.read().unwrap();
+    assert!(c.get_by_path("/site/templates/blog/a.cordis").is_none());
+    assert!(c.get_by_path("blog/rel.cordis").is_none());
+    assert!(c.get_by_path("/site/templates/blog2/post.cordis").is_some());
+  }
+  {
+    let evs = events.lock().unwrap();
+    let last = evs.last().unwrap();
+    for expected_id in [a2, rel2, deep, page] {
+      assert!(last.invalidated.contains(&expected_id), "missing invalidated id {expected_id:?}");
+    }
+    assert_eq!(last.invalidated.len(), 4);
+  }
+
+  // Removing `page` prunes the orphan `deep` stub from `dir_index`; a subsequent re-insert + RemoveDir only touches `a3`.
+  let a3 = {
+    let mut c = cache.write().unwrap();
+    c.remove_path("/site/templates/pages/index.cordis");
+    c.compile_and_insert("/site/templates/blog/a.cordis", "<p>a3</p>").unwrap().id
+  };
+  watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///site/templates/blog").unwrap(), kind: WatchEventKind::RemoveDir });
+  {
+    let evs = events.lock().unwrap();
+    let last = evs.last().unwrap();
+    assert_eq!(last.invalidated, vec![a3]);
+  }
+
+  tpl_watcher.dispose();
+  watcher.dispose();
+}
