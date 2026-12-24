@@ -807,7 +807,8 @@ impl Response {
     if let Some(status) = opts.response.status() {
       d.status = status;
     }
-    opts.response.apply_headers(|k, v| d.headers.set(k, v), |k, v| d.headers.append(k, v));
+    let headers = std::cell::RefCell::new(&mut d.headers);
+    opts.response.apply_headers(|k, v| headers.borrow_mut().set(k, v), |k, v| headers.borrow_mut().append(k, v));
     opts.response.seal();
     if let Some(nonce) = opts.nonce.as_deref().filter(|n| !n.is_empty() && n.bytes().all(|b| !b.is_ascii_control() && !b.is_ascii_whitespace() && b != b'\'' && b != b';')) {
       let csp = format!("script-src 'nonce-{nonce}'");
