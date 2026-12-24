@@ -2741,17 +2741,22 @@ pub mod include {
           if svc.is_empty() {
             continue;
           }
+          let optional = matches!(raw_spec, ConfigValue::Object(_) if matches!(raw_spec.get("required"), Some(ConfigValue::Bool(false))));
           match raw_spec {
             ConfigValue::Bool(false) | ConfigValue::Null => {}
             ConfigValue::Bool(true) => inject = inject.with_name(svc.clone()),
-            s @ ConfigValue::Object(_) if matches!(s.get("required"), Some(ConfigValue::Bool(false))) => {}
+            ConfigValue::Object(obj) if optional && obj.iter().all(|(k, _)| k == "required") => {
+              inject = inject.optional_name(svc.clone());
+            }
             other if svc == Fs::NAME => {
-              inject = inject.with_named_meta(svc.clone(), parse_fs_intercept(other)?);
+              let meta = parse_fs_intercept(other)?;
+              inject = if optional { inject.optional_named_meta(svc.clone(), meta) } else { inject.with_named_meta(svc.clone(), meta) };
             }
             other if svc == TEMPLATE_SERVICE_NAME => {
               #[cfg(all(feature = "template", not(target_arch = "wasm32")))]
               {
-                inject = inject.with_named_meta(svc.clone(), parse_template_intercept(other)?);
+                let meta = parse_template_intercept(other)?;
+                inject = if optional { inject.optional_named_meta(svc.clone(), meta) } else { inject.with_named_meta(svc.clone(), meta) };
               }
               #[cfg(not(all(feature = "template", not(target_arch = "wasm32"))))]
               {
@@ -2759,7 +2764,9 @@ pub mod include {
                 return Err(tplerr("built-in service `std:template` is not enabled in this build"));
               }
             }
-            other => inject = inject.with_named_meta(svc.clone(), other.clone()),
+            other => {
+              inject = if optional { inject.optional_named_meta(svc.clone(), other.clone()) } else { inject.with_named_meta(svc.clone(), other.clone()) };
+            }
           }
         }
       }

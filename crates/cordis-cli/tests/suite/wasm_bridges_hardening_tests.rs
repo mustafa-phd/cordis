@@ -2540,3 +2540,251 @@ async fn ssr_render_template_offloads_to_blocking_pool_and_redacts_all_error_var
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[cfg(all(feature = "ssr", feature = "template", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn optional_template_inject_starts_when_absent_confines_wasm_when_present_and_fails_closed() {
+  use std::sync::Mutex;
+
+  use cordis_cli::builder::hmr::{ReloadEvent, WasmHmr};
+  use cordis_cli::runtime::include::{ComponentMap, Include, IncludeConfig};
+  use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
+  use cordis_core::{Component, Context, EffectOutput};
+  use cordis_fs::{Fs, FsProvider, LocalFs};
+  use cordis_package_wasm::{RenderTemplateRequest, RenderTemplateResponse, SERVICE_SSR, WasmPluginLoader, WasmResourceProfile, WasmRpcService, WasmTrustPolicy};
+  use cordis_template::{TemplateConfig, TemplateService};
+  use url::Url;
+
+  fn build_render_template_wasm(req: &RenderTemplateRequest) -> Vec<u8> {
+    let req_bytes = encode_postcard(req).unwrap();
+    let req_hex = crate::common::wasm_helpers::escape_wat_bytes(&req_bytes);
+    let wat = format!(
+      r#"
+(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "call" (func $call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get 2) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "call" (func $host_call))
+  (core func $host_call_lower (canon lower (func $host_call) (memory $mem) (realloc $realloc)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 1))
+    (import "host" "call" (func $call (param i32 i32 i32 i32 i32 i32 i32)))
+    (data (i32.const 512) "ssr")
+    (data (i32.const 520) "render_template")
+    (data (i32.const 544) "probe")
+    (data (i32.const 552) "ok")
+    (data (i32.const 560) "err")
+    (data (i32.const 1024) "{req_hex}")
+    (func (export "apply") (param i32 i32) (result i32)
+      (call $call (i32.const 512) (i32.const 3) (i32.const 520) (i32.const 15) (i32.const 1024) (i32.const {req_len}) (i32.const 128))
+      (if (i32.eq (i32.load8_u (i32.const 128)) (i32.const 0))
+        (then (call $call (i32.const 544) (i32.const 5) (i32.const 552) (i32.const 2) (i32.load (i32.const 132)) (i32.load (i32.const 136)) (i32.const 160)))
+        (else (call $call (i32.const 544) (i32.const 5) (i32.const 560) (i32.const 3) (i32.load (i32.const 132)) (i32.load (i32.const 136)) (i32.const 160)))
+      )
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "dispose"))
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $mem))))
+    (with "host" (instance (export "call" (func $host_call_lower))))
+  ))
+  (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "apply") (memory $mem) (realloc $realloc)))
+  (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "on-event") (memory $mem) (realloc $realloc)))
+  (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $impl_inst "on-call") (memory $mem) (realloc $realloc)))
+  (func $dispose (canon lift (core func $impl_inst "dispose") (memory $mem) (realloc $realloc)))
+  (instance $g
+    (export "apply" (func $apply))
+    (export "on-event" (func $on_event))
+    (export "on-call" (func $on_call))
+    (export "dispose" (func $dispose))
+  )
+  (export "cordis:plugin/guest@1.0.0" (instance $g))
+)
+"#,
+      req_len = req_bytes.len(),
+    );
+    wat::parse_str(&wat).expect("valid render_template plugin WAT")
+  }
+
+  let dir = crate::common::TempDir::new("opt-tpl-wasm");
+  std::fs::write(dir.path().join("ok.wasm"), build_render_template_wasm(&RenderTemplateRequest { template_id: "pages/Home.cordis".into(), props: Vec::new() })).unwrap();
+  std::fs::write(dir.path().join("cross.wasm"), build_render_template_wasm(&RenderTemplateRequest { template_id: "../tenant_b/Secret.cordis".into(), props: Vec::new() })).unwrap();
+  std::fs::write(dir.path().join("direct_b.wasm"), build_render_template_wasm(&RenderTemplateRequest { template_id: "tenant_b/Secret.cordis".into(), props: Vec::new() })).unwrap();
+
+  let yml = r#"
+- id: p-ok
+  name: ./ok.wasm
+  inject:
+    ssr: true
+    probe: true
+    std:template:
+      required: false
+      namespace: tenant_a
+- id: p-cross
+  name: ./cross.wasm
+  inject:
+    ssr: true
+    probe: true
+    std:template:
+      required: false
+      namespace: tenant_a
+- id: p-direct-b
+  name: ./direct_b.wasm
+  inject:
+    ssr: true
+    probe: true
+    std:template:
+      required: false
+      namespace: tenant_a
+"#;
+  std::fs::write(dir.path().join("cordis.yml"), yml).unwrap();
+
+  let make_probe = |recorded: Arc<Mutex<Vec<Result<String, String>>>>| {
+    WasmRpcService::new("probe", move |method, payload| {
+      let rec_c = Arc::clone(&recorded);
+      let method = method.to_owned();
+      Box::pin(async move {
+        let mut g = rec_c.lock().unwrap();
+        if method == "ok" {
+          let resp: RenderTemplateResponse = decode_postcard(&payload).unwrap();
+          g.push(Ok(resp.html));
+        } else {
+          g.push(Err(String::from_utf8(payload).unwrap()));
+        }
+        Ok(Vec::new())
+      })
+    })
+  };
+
+  let make_loader = || {
+    WasmPluginLoader::with_profile(WasmResourceProfile::Minimal)
+      .unwrap()
+      .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+      .with_module_root(dir.path())
+      .with_allowed_inject([SERVICE_SSR, "probe", "std:template"])
+  };
+
+  // 1. When `std:template` is absent, WASM plugins with optional scoped `std:template` still start cleanly.
+  {
+    let ctx = Context::new();
+    let _p_ssr = ctx.provide_named(SERVICE_SSR, Arc::new(ssr_rpc_service(SsrBridge::new()))).unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let _p_probe = ctx.provide_named("probe", Arc::new(make_probe(Arc::clone(&recorded)))).unwrap();
+
+    let fs = Fs::with_base_url(Url::from_directory_path(dir.path()).unwrap()).unwrap();
+    let _mount = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
+    let inc = Include::start_with_wasm_loader(ctx.clone(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new(), make_loader()).await.expect("start absent");
+    inc.settle().await.expect("settle absent must succeed without std:template");
+
+    let results = recorded.lock().unwrap().clone();
+    assert_eq!(results.len(), 3, "all 3 plugins must run when optional std:template is absent: {results:?}");
+    assert!(results.iter().all(Result::is_err), "renders must fail cleanly when std:template is absent: {results:?}");
+
+    inc.dispose().await.unwrap();
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  // 2. When `std:template` is present, tenant_a renders succeed and other namespaces are denied,
+  //    and WasmHmr::reload_path preserves the optional confinement metadata across reload.
+  {
+    let ctx = Context::new();
+    let tpl_svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+    tpl_svc.register_template("tenant_a/pages/Home.cordis", "<p>opt-tenant-a</p>").unwrap();
+    tpl_svc.register_template("tenant_b/Secret.cordis", "<p>opt-tenant-b-secret</p>").unwrap();
+    let _p_tpl = ctx.provide(Arc::clone(&tpl_svc)).unwrap();
+    let _p_ssr = ctx.provide_named(SERVICE_SSR, Arc::new(ssr_rpc_service(SsrBridge::new()))).unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let _p_probe = ctx.provide_named("probe", Arc::new(make_probe(Arc::clone(&recorded)))).unwrap();
+
+    let fs = Fs::with_base_url(Url::from_directory_path(dir.path()).unwrap()).unwrap();
+    let _mount = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
+    let loader = make_loader();
+    let inc = Include::start_with_wasm_loader(ctx.clone(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new(), loader.clone()).await.expect("start present");
+    inc.settle().await.expect("settle present");
+
+    let results = recorded.lock().unwrap().clone();
+    assert_eq!(results.len(), 3, "expected 3 render outcomes, got {results:?}");
+    let ok_htmls: Vec<&str> = results.iter().filter_map(|r| r.as_ref().ok().map(String::as_str)).collect();
+    let errs: Vec<&str> = results.iter().filter_map(|r| r.as_ref().err().map(String::as_str)).collect();
+    assert_eq!(ok_htmls, vec!["<p>opt-tenant-a</p>"], "optional tenant_a template must render");
+    assert_eq!(errs, vec!["TEMPLATE_NOT_FOUND", "TEMPLATE_NOT_FOUND"], "cross-namespace renders must be denied");
+
+    // Reload `direct_b.wasm` via WasmHmr and confirm confinement to `tenant_a` is preserved.
+    let direct_b_path = dir.path().join("direct_b.wasm");
+    let active = inc.wasm_plugins().get(&direct_b_path).expect("direct_b active plugin");
+    let hmr = WasmHmr::with_defaults(ctx.clone(), loader);
+    hmr.register_with_reload_context(&active.path, active.component.clone(), (*active.manifest).clone(), Some(active.observer.clone()), active.reload_context.clone()).unwrap();
+    recorded.lock().unwrap().clear();
+    // Write a new wasm binary requesting `tenant_b/Secret.cordis` with an extra prop so digest changes.
+    std::fs::write(&direct_b_path, build_render_template_wasm(&RenderTemplateRequest { template_id: "tenant_b/Secret.cordis".into(), props: vec![0x00] })).unwrap();
+    let ev = hmr.reload_path(&direct_b_path).await;
+    assert!(matches!(ev, ReloadEvent::Reloaded { .. }), "expected Reloaded, got: {ev:?}");
+    let reloaded_results = recorded.lock().unwrap().clone();
+    assert_eq!(reloaded_results, vec![Err("TEMPLATE_NOT_FOUND".to_owned())], "optional std:template confinement must be preserved across WasmHmr reload");
+
+    inc.dispose().await.unwrap();
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  // 3. Malformed optional std:template confinement specs must fail closed during configuration parsing.
+  let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  for (case, bad_yml) in [
+    ("bad-opt-tpl-escape", "- id: c1\n  name: probe-comp\n  inject:\n    std:template:\n      required: false\n      namespace: ../tenant_b\n"),
+    ("bad-opt-tpl-empty", "- id: c1\n  name: probe-comp\n  inject:\n    std:template:\n      required: false\n      namespace: \"\"\n"),
+    ("bad-opt-tpl-missing-ns", "- id: c1\n  name: probe-comp\n  inject:\n    std:template:\n      required: false\n      typo: tenant_a\n"),
+  ] {
+    ran.store(false, std::sync::atomic::Ordering::SeqCst);
+    let ran_c = Arc::clone(&ran);
+    let comps = ComponentMap::new();
+    comps.register(
+      "probe-comp",
+      Component::new(move |_| {
+        ran_c.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(EffectOutput::None)
+      }),
+    );
+    let yml_name = format!("{case}.yml");
+    std::fs::write(dir.path().join(&yml_name), bad_yml).unwrap();
+    let fs = Fs::with_base_url(Url::from_directory_path(dir.path()).unwrap()).unwrap();
+    let _mount = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
+    let ctx = Context::new();
+    let failed = match Include::start(ctx.clone(), fs, IncludeConfig { path: yml_name, ..Default::default() }, comps).await {
+      Ok(inc) => {
+        let res = inc.settle().await;
+        let _ = inc.dispose().await;
+        res.is_err()
+      }
+      Err(_) => true,
+    };
+    assert!(failed, "{case}: malformed optional std:template confinement must fail closed");
+    assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "{case}: component must not execute when optional std:template confinement is invalid");
+    ctx.fiber().dispose().await.unwrap();
+  }
+}
