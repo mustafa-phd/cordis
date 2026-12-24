@@ -215,11 +215,95 @@ fn watcher_kind_classification_and_merging() {
   assert_eq!(map_event_kind(&EventKind::Create(CreateKind::File)), Some(WatchEventKind::Create));
   assert_eq!(classify_event_kind(&EventKind::Create(CreateKind::Folder), true, true, false), Some(WatchEventKind::CreateDir));
   assert_eq!(classify_event_kind(&EventKind::Remove(RemoveKind::Folder), false, false, true), Some(WatchEventKind::RemoveDir));
+  assert_eq!(classify_event_kind(&EventKind::Remove(RemoveKind::Any), false, false, true), Some(WatchEventKind::RemoveDir));
+  assert_eq!(classify_event_kind(&EventKind::Remove(RemoveKind::Any), false, false, false), Some(WatchEventKind::Remove));
+  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::From)), false, false, true), Some(WatchEventKind::RemoveDir));
+  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::From)), false, false, false), Some(WatchEventKind::Remove));
+  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Both)), false, false, true), Some(WatchEventKind::RemoveDir));
+  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Both)), false, false, false), Some(WatchEventKind::Remove));
+  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Both)), true, true, false), Some(WatchEventKind::CreateDir));
+  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Both)), true, false, false), Some(WatchEventKind::Modify));
+  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Any)), false, false, true), Some(WatchEventKind::RemoveDir));
+  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Any)), false, false, false), Some(WatchEventKind::Remove));
   assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Data(DataChange::Content)), true, true, false), None);
   assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::To)), true, true, false), Some(WatchEventKind::CreateDir));
   assert_eq!(merge_event_kind(WatchEventKind::Create, WatchEventKind::Modify), WatchEventKind::Create);
   assert_eq!(merge_event_kind(WatchEventKind::Create, WatchEventKind::Remove), WatchEventKind::Remove);
   assert_eq!(merge_event_kind(WatchEventKind::Any, WatchEventKind::Modify), WatchEventKind::Modify);
+}
+
+#[tokio::test]
+async fn local_watcher_directory_tracking_and_file_rename_classification() {
+  let dir = TestDir::new("watch-dir-track");
+  dir.mkdir("seeded_dir");
+  dir.write("src_file.txt", "hello");
+
+  let fs = local_fs();
+  let watcher = fs.watch_with(dir.url(""), WatchOptions { debounce_ms: Some(10), filter: None }).unwrap();
+  let (mut stream, _unsub) = watch_rx(&watcher);
+  let changes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<url::Url>::new()));
+  let changes_cb = std::sync::Arc::clone(&changes);
+  let _unsub_change = watcher.on_change(move |u| {
+    changes_cb.lock().expect("lock changes").push(u);
+  });
+  wait_ready(&watcher).await;
+
+  // 1. Removing a pre-existing seeded directory emits RemoveDir and does not fire on_change.
+  std::fs::remove_dir(dir.join("seeded_dir")).unwrap();
+  let ev_rm_seeded = next_matching_event(&mut stream, Duration::from_secs(3), |_| {}, |e| e.kind == WatchEventKind::RemoveDir && e.url.as_str().ends_with("/seeded_dir/")).await;
+  assert!(ev_rm_seeded.is_some(), "expected RemoveDir for seeded_dir");
+
+  // 2. Creating and renaming a directory emits RemoveDir for source and CreateDir for dest without firing on_change.
+  dir.mkdir("live_dir");
+  let ev_mk_live = next_matching_event(&mut stream, Duration::from_secs(3), |_| {}, |e| e.kind == WatchEventKind::CreateDir && e.url.as_str().ends_with("/live_dir/")).await;
+  assert!(ev_mk_live.is_some(), "expected CreateDir for live_dir");
+
+  std::fs::rename(dir.join("live_dir"), dir.join("renamed_dir")).unwrap();
+  let mut saw_rm_live = false;
+  let mut saw_mk_renamed = false;
+  let _ = next_matching_event(
+    &mut stream,
+    Duration::from_secs(3),
+    |_| {},
+    |e| {
+      if e.kind == WatchEventKind::RemoveDir && e.url.as_str().ends_with("/live_dir/") {
+        saw_rm_live = true;
+      }
+      if e.kind == WatchEventKind::CreateDir && e.url.as_str().ends_with("/renamed_dir/") {
+        saw_mk_renamed = true;
+      }
+      saw_rm_live && saw_mk_renamed
+    },
+  )
+  .await;
+  assert!(saw_rm_live, "expected RemoveDir for renamed source directory live_dir");
+  assert!(saw_mk_renamed, "expected CreateDir for renamed dest directory renamed_dir");
+
+  {
+    let recorded = changes.lock().expect("lock changes");
+    assert!(
+      !recorded.iter().any(|u| {
+        let s = u.as_str();
+        s.ends_with("/seeded_dir") || s.ends_with("/seeded_dir/") || s.ends_with("/live_dir") || s.ends_with("/live_dir/") || s.ends_with("/renamed_dir") || s.ends_with("/renamed_dir/")
+      }),
+      "directory remove/rename leaked into on_change: {recorded:?}"
+    );
+  }
+
+  // 3. Reusing a removed directory path as a regular file clears stale known_dirs state.
+  dir.write("seeded_dir", "reused-as-file");
+  let ev_file_create = next_matching_event(&mut stream, Duration::from_secs(3), |_| {}, |e| e.is_file() && e.url.as_str().ends_with("/seeded_dir")).await;
+  assert!(ev_file_create.is_some(), "expected file event for reused seeded_dir path");
+  std::fs::remove_file(dir.join("seeded_dir")).unwrap();
+  let ev_file_rm = next_matching_event(&mut stream, Duration::from_secs(3), |_| {}, |e| e.kind == WatchEventKind::Remove && e.url.as_str().ends_with("/seeded_dir")).await;
+  assert!(ev_file_rm.is_some(), "expected Remove (not RemoveDir) when file reusing directory path is removed");
+
+  // 4. Renaming a regular file emits Remove for the source path.
+  std::fs::rename(dir.join("src_file.txt"), dir.join("dst_file.txt")).unwrap();
+  let ev_src_rm = next_matching_event(&mut stream, Duration::from_secs(3), |_| {}, |e| e.kind == WatchEventKind::Remove && e.url.as_str().ends_with("/src_file.txt")).await;
+  assert!(ev_src_rm.is_some(), "expected Remove event for renamed file source path src_file.txt");
+
+  watcher.dispose();
 }
 
 #[tokio::test]
@@ -834,4 +918,53 @@ async fn root_cache_hit_reuse_and_deterministic_lru_eviction() {
   std::fs::remove_dir_all(root_dir.join("r0")).unwrap();
   assert_eq!(root_fs[0].read_text(root_dir.url("r0/a.txt")).await.unwrap_err().code, FsErrorCode::NotFound);
   assert_eq!(format!("{local:?}"), "LocalFs { cached_roots: 255 }");
+}
+
+#[tokio::test]
+async fn cross_mount_local_rename_partial_file_cleanup_and_empty_dir() {
+  let dir = TestDir::new("xmount-local-rename");
+  dir.mkdir("src_mount");
+  dir.mkdir("dst_mount");
+
+  let fs = Fs::new();
+  let _m_root = fs.mount("file:", std::sync::Arc::new(LocalFs::new())).unwrap();
+  let _m_dst = fs.mount(dir.url("dst_mount/").as_str(), std::sync::Arc::new(LocalFs::new())).unwrap();
+
+  // On Linux, /proc/self/mem opens cleanly but fails mid-read with EIO; cross-mount rename onto an
+  // absent destination must clean up the partially created file, while preserving a pre-existing target.
+  #[cfg(target_os = "linux")]
+  {
+    let proc_mem = url::Url::from_file_path("/proc/self/mem").unwrap();
+    let partial_dst = dir.join("dst_mount/no_partial.bin");
+    let res = fs.rename(&proc_mem, dir.url("dst_mount/no_partial.bin")).await;
+    assert!(res.is_err(), "cross-mount rename from /proc/self/mem should fail");
+    assert!(!partial_dst.exists(), "failed cross-mount file rename must not leave partial destination file behind");
+
+    let existing_dst = dir.write("dst_mount/pre_existing.bin", "keep-me");
+    let res2 = fs.rename(&proc_mem, dir.url("dst_mount/pre_existing.bin")).await;
+    assert!(res2.is_err(), "cross-mount rename from /proc/self/mem onto existing file should fail");
+    assert!(existing_dst.exists(), "failed cross-mount file rename must not delete pre-existing target file");
+  }
+
+  // Cross-mount directory rename onto an existing empty directory succeeds.
+  dir.write("src_mount/dir_ok/a.txt", "hello");
+  dir.write("src_mount/dir_ok/sub/b.txt", "world");
+  dir.mkdir("dst_mount/empty_target");
+  fs.rename(dir.url("src_mount/dir_ok"), dir.url("dst_mount/empty_target")).await.unwrap();
+  assert!(!dir.join("src_mount/dir_ok").exists());
+  assert_eq!(fs.read_text(dir.url("dst_mount/empty_target/a.txt")).await.unwrap(), "hello");
+  assert_eq!(fs.read_text(dir.url("dst_mount/empty_target/sub/b.txt")).await.unwrap(), "world");
+
+  // Cross-mount directory rename onto a non-empty directory fails with DirectoryNotEmpty.
+  dir.write("src_mount/dir_fail/x.txt", "x");
+  dir.write("dst_mount/non_empty/keep.txt", "stay");
+  assert_eq!(fs.rename(dir.url("src_mount/dir_fail"), dir.url("dst_mount/non_empty")).await.unwrap_err().code, FsErrorCode::DirectoryNotEmpty);
+  assert!(dir.join("src_mount/dir_fail/x.txt").exists());
+  assert_eq!(fs.read_text(dir.url("dst_mount/non_empty/keep.txt")).await.unwrap(), "stay");
+
+  // Cross-mount directory rename onto a regular file fails with NotADirectory.
+  dir.write("dst_mount/plain_file", "not-a-dir");
+  assert_eq!(fs.rename(dir.url("src_mount/dir_fail"), dir.url("dst_mount/plain_file")).await.unwrap_err().code, FsErrorCode::NotADirectory);
+  assert!(dir.join("src_mount/dir_fail/x.txt").exists());
+  assert_eq!(fs.read_text(dir.url("dst_mount/plain_file")).await.unwrap(), "not-a-dir");
 }

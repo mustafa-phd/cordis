@@ -389,24 +389,44 @@ impl Fs {
       ensure(!((is_trailing_dir(&from) || is_trailing_dir(&to)) && src_type.is_some_and(|et| et != EntryType::Directory)), || {
         fserr(FsErrorCode::NotADirectory, if is_trailing_dir(&from) { &from } else { &to }, "expected dir")
       })?;
+      let mut existing_empty_dir = false;
       if is_dir {
         ensure(!Self::is_same_or_descendant(&from, &to), || inv_path(&to, format!("cannot rename {from} into {to}")))?;
         if sm.provider.supported_ops().realpath || dm.provider.supported_ops().realpath {
           let (sc, dc) = (self.resolve_for_containment(&from).await, self.resolve_for_containment(&to).await);
           ensure(!Self::is_same_or_descendant(&sc, &dc), || inv_path(&to, format!("cannot rename {from} into {to}")))?;
         }
+        if dm.provider.supported_ops().stat {
+          match self.lstat_dest(&dm, &strip_trailing_slash(&to), "rename").await {
+            Ok(st) if st.entry_type == EntryType::Directory => {
+              let mut entries = self.readdir_stream(&to).await?;
+              ensure(entries.next().await.transpose()?.is_none(), || fserr(FsErrorCode::DirectoryNotEmpty, &to, "directory not empty"))?;
+              existing_empty_dir = true;
+            }
+            Ok(_) => return Err(fserr(FsErrorCode::NotADirectory, &to, "not a directory")),
+            Err(e) if e.code == FsErrorCode::NotFound => {}
+            Err(e) => return Err(e),
+          }
+        }
       }
       let target_absent = !is_dir && self.target_is_absent(&dm, &to, "rename").await;
-      let (copy_res, created_dir) = self.copy_tree_tracked(from.clone(), to.clone(), CopyOptions::default()).await;
+      let copy_opts = if existing_empty_dir { CopyOptions { recursive: true, ..CopyOptions::default() } } else { CopyOptions::default() };
+      let (copy_res, created_dir) = self.copy_tree_tracked(from.clone(), to.clone(), copy_opts).await;
       if let Err(err) = copy_res {
-        if created_dir {
-          let _ = self.remove_with(&to, RemoveOptions { recursive: true, force: true }).await;
+        if created_dir || target_absent {
+          let _ = self.remove_with(&to, RemoveOptions { recursive: is_dir, force: true }).await;
+        } else if existing_empty_dir {
+          self.clear_dir_children(&to).await;
         }
         return Err(err);
       }
       let res = self.remove_with(&from, RemoveOptions { recursive: is_dir, force: false }).await;
-      if res.is_err() && (created_dir || target_absent) {
-        let _ = self.remove_with(&to, RemoveOptions { recursive: is_dir, force: true }).await;
+      if res.is_err() {
+        if created_dir || target_absent {
+          let _ = self.remove_with(&to, RemoveOptions { recursive: is_dir, force: true }).await;
+        } else if existing_empty_dir {
+          self.clear_dir_children(&to).await;
+        }
       }
       return res;
     }
