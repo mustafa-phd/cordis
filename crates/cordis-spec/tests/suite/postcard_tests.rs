@@ -173,8 +173,8 @@ fn postcard_strict_decode_rejects_spoofed_huge_length_prefixes_without_oom() {
     // ConfigObject (serialized as Vec<(String, ConfigValue)>)
     assert_eq!(decode_strict::<ConfigObject>(huge_len), Err(postcard::Error::DeserializeUnexpectedEnd));
 
-    // SchemaType::Object (variant 6, BTreeMap<String, Field>) and SchemaType::Union (variant 7, Vec<SchemaType>)
-    for variant in [6u8, 7u8] {
+    // SchemaType::Object (variant 4, BTreeMap<String, Field>) and SchemaType::Union (variant 5, Vec<SchemaType>)
+    for variant in [4u8, 5u8] {
       let mut frame = vec![variant];
       frame.extend_from_slice(huge_len);
       assert_eq!(decode_strict::<SchemaType>(&frame), Err(postcard::Error::DeserializeUnexpectedEnd));

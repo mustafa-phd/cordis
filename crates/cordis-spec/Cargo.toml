@@ -7,8 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["std"]
+std = ["serde/std"]
+
 [dependencies]
-serde = { workspace = true, features = ["std"] }
+serde = { workspace = true }
 
 [dev-dependencies]
 postcard = { workspace = true }

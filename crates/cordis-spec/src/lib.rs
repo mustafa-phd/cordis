@@ -1,13 +1,84 @@
+#![no_std]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
+
+use alloc::borrow::{Cow, ToOwned};
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+use core::fmt::{self, Write as _};
+use core::hash::{BuildHasher as _, Hash, Hasher};
+use core::mem;
+use core::num::NonZeroUsize;
+use core::ops::Deref;
+use core::ptr;
+use core::slice;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt::{self, Write as _};
-use std::hash::{BuildHasher as _, DefaultHasher, Hash, Hasher, RandomState};
-use std::num::NonZeroUsize;
-use std::ops::Deref;
+
+#[cfg(feature = "std")]
+type KeyHasher = std::hash::RandomState;
+#[cfg(feature = "std")]
+type ValueHasher = std::hash::DefaultHasher;
+#[cfg(feature = "std")]
+type StrSet<'a> = std::collections::HashSet<&'a str>;
+#[cfg(feature = "std")]
+type BucketMap = std::collections::HashMap<u64, Vec<usize>>;
+#[cfg(feature = "std")]
+fn new_bucket_map(cap: usize) -> BucketMap {
+  BucketMap::with_capacity(cap)
+}
+
+#[cfg(not(feature = "std"))]
+#[derive(Debug, Clone, Default)]
+struct KeyHasher;
+#[cfg(not(feature = "std"))]
+impl KeyHasher {
+  fn new() -> Self {
+    Self
+  }
+}
+#[cfg(not(feature = "std"))]
+impl core::hash::BuildHasher for KeyHasher {
+  type Hasher = ValueHasher;
+  fn build_hasher(&self) -> ValueHasher {
+    ValueHasher::new()
+  }
+}
+#[cfg(not(feature = "std"))]
+struct ValueHasher(u64);
+#[cfg(not(feature = "std"))]
+impl ValueHasher {
+  fn new() -> Self {
+    Self(0xcbf2_9ce4_8422_2325)
+  }
+}
+#[cfg(not(feature = "std"))]
+impl Hasher for ValueHasher {
+  fn finish(&self) -> u64 {
+    self.0
+  }
+  fn write(&mut self, bytes: &[u8]) {
+    for &b in bytes {
+      self.0 ^= u64::from(b);
+      self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+    }
+  }
+}
+#[cfg(not(feature = "std"))]
+type StrSet<'a> = alloc::collections::BTreeSet<&'a str>;
+#[cfg(not(feature = "std"))]
+type BucketMap = BTreeMap<u64, Vec<usize>>;
+#[cfg(not(feature = "std"))]
+fn new_bucket_map(_: usize) -> BucketMap {
+  BucketMap::new()
+}
 
 pub mod value {
   pub use crate::{ConfigObject, ConfigValue, PathSegment, UntaggedConfigValue, UntaggedConfigValueRef, deep_equal};
@@ -37,11 +108,11 @@ macro_rules! visit_val {
 #[derive(Debug, Clone)]
 struct KeyIndex {
   slots: Vec<Option<NonZeroUsize>>,
-  hasher: RandomState,
+  hasher: KeyHasher,
 }
 impl KeyIndex {
   fn build(entries: &[(String, ConfigValue)]) -> Box<Self> {
-    let mut ix = Box::new(Self { slots: Vec::new(), hasher: RandomState::new() });
+    let mut ix = Box::new(Self { slots: Vec::new(), hasher: KeyHasher::new() });
     ix.rebuild(entries);
     ix
   }
@@ -161,7 +232,7 @@ impl From<Vec<(String, ConfigValue)>> for ConfigObject {
 }
 impl<'a> IntoIterator for &'a ConfigObject {
   type Item = &'a (String, ConfigValue);
-  type IntoIter = std::slice::Iter<'a, (String, ConfigValue)>;
+  type IntoIter = slice::Iter<'a, (String, ConfigValue)>;
   fn into_iter(self) -> Self::IntoIter {
     self.entries.iter()
   }
@@ -315,7 +386,8 @@ impl<'de, const STRICT_KEYS: bool> Deserialize<'de> for UntaggedConfigValue<STRI
 }
 
 fwd! {
-  fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> => if f.is_nan() { None } else if f < I64_MIN_F64 { Some(Ordering::Greater) } else if f >= -I64_MIN_F64 { Some(Ordering::Less) } else { let t = f.trunc(); match i.cmp(&(t as i64)) { Ordering::Equal => 0.0_f64.partial_cmp(&(f - t)), ord => Some(ord) } };
+  fn is_whole_f64(f: f64) -> bool => !(I64_MIN_F64..-I64_MIN_F64).contains(&f) || (f as i64) as f64 == f;
+  fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> => if f.is_nan() { None } else if f < I64_MIN_F64 { Some(Ordering::Greater) } else if f >= -I64_MIN_F64 { Some(Ordering::Less) } else { let ti = f as i64; match i.cmp(&ti) { Ordering::Equal => 0.0_f64.partial_cmp(&(f - ti as f64)), ord => Some(ord) } };
   fn objects_equal(a: &ConfigObject, b: &ConfigObject) -> bool => { let mut st = Vec::new(); a.len() == b.len() && a.entries.iter().all(|(k, v)| b.get(k).is_some_and(|ov| eq_step(v, ov, &mut st))) && eq_stack(st) };
   pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool => eq_flat(a, b).unwrap_or_else(|| eq_stack(vec![(a, b)]));
   fn val_bit(v: &ConfigValue) -> u8 => match v { ConfigValue::Null => 1, ConfigValue::Bool(_) => 2, ConfigValue::Int(_) | ConfigValue::Float(_) => 4, ConfigValue::String(_) => 8, ConfigValue::Array(_) => 16, ConfigValue::Object(_) => 32 };
@@ -326,7 +398,7 @@ fwd! {
   fn push_opt(out: &mut Vec<(String, ConfigValue)>, k: &str, v: Option<ConfigValue>) => if let Some(v) = v { out.push((k.into(), v)); };
   fn eq_step<'a>(a: &'a ConfigValue, b: &'a ConfigValue, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool => eq_flat(a, b).unwrap_or_else(|| { st.push((a, b)); true });
   fn format_path(segs: &[Seg<'_>]) -> String => { let mut out = String::from("$"); segs.iter().for_each(|&s| match s { Seg::Field(k) => _ = write!(out, ".{k}"), Seg::Index(i) => _ = write!(out, "[{i}]") }); out };
-  fn schema_kind_mask(s: &SchemaType, d: usize) -> u8 => if d >= schema::MAX_SCHEMA_DEPTH { 63 } else { match s { SchemaType::Any => 63, SchemaType::Null => 1, SchemaType::Boolean => 2, SchemaType::Number { .. } | SchemaType::Integer { .. } => 4, SchemaType::String { .. } => 8, SchemaType::Array { .. } | SchemaType::BoundedArray { .. } => 16, SchemaType::Object { .. } | SchemaType::Map { .. } => 32, SchemaType::Optional { inner } => 1 | schema_kind_mask(inner, d + 1), SchemaType::Union { variants } => variants.iter().fold(0, |m, v| m | schema_kind_mask(v, d + 1)) } };
+  fn schema_kind_mask(s: &SchemaType, d: usize) -> u8 => if d >= schema::MAX_SCHEMA_DEPTH { 63 } else { match s { SchemaType::Boolean => 2, SchemaType::Number { .. } | SchemaType::Integer { .. } => 4, SchemaType::String { .. } => 8, SchemaType::Array { .. } | SchemaType::BoundedArray { .. } => 16, SchemaType::Object { .. } | SchemaType::Map { .. } => 32, SchemaType::Optional { inner } => 1 | schema_kind_mask(inner, d + 1), SchemaType::Union { variants } => variants.iter().fold(0, |m, v| m | schema_kind_mask(v, d + 1)) } };
 }
 fn eq_flat(a: &ConfigValue, b: &ConfigValue) -> Option<bool> {
   use ConfigValue as V;
@@ -357,8 +429,6 @@ fn eq_stack<'a>(mut stack: Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SchemaType {
-  Any,
-  Null,
   Boolean,
   Number { min: Option<f64>, max: Option<f64>, integer: bool },
   String { min_len: Option<usize>, max_len: Option<usize>, one_of: Option<Vec<String>> },
@@ -414,7 +484,7 @@ impl fmt::Display for SchemaError {
     write!(f, "{}: {}", self.path, self.message)
   }
 }
-impl std::error::Error for SchemaError {}
+impl core::error::Error for SchemaError {}
 
 #[derive(Debug, Clone)]
 pub struct ArrayBuilder {
@@ -460,7 +530,7 @@ fn check_number<T: fmt::Display>(val: &ConfigValue, min: Option<(Option<Ordering
   if let ConfigValue::Float(f) = *val {
     if !f.is_finite() {
       return Err(err(segs, format!("expected finite number, got {f}")));
-    } else if integer && f.fract() != 0.0 {
+    } else if integer && !is_whole_f64(f) {
       return Err(err(segs, format!("expected integer, got {f}")));
     } else if integer && !(I64_MIN_F64..-I64_MIN_F64).contains(&f) {
       return Err(err(segs, format!("{f} is outside 64-bit signed integer range")));
@@ -478,18 +548,18 @@ fn check_number<T: fmt::Display>(val: &ConfigValue, min: Option<(Option<Ordering
   Ok(())
 }
 
-type FieldSetCache<'a> = Vec<(&'a BTreeMap<String, Field>, Option<HashSet<&'a str>>)>;
+type FieldSetCache<'a> = Vec<(&'a BTreeMap<String, Field>, Option<StrSet<'a>>)>;
 #[derive(Default)]
 struct EvalCtx<'a> {
   segs: Vec<Seg<'a>>,
-  one_of: Vec<(&'a [String], Option<HashSet<&'a str>>)>,
+  one_of: Vec<(&'a [String], Option<StrSet<'a>>)>,
   field_sets: FieldSetCache<'a>,
 }
-fn check_one_of<'a>(cache: &mut Vec<(&'a [String], Option<HashSet<&'a str>>)>, a: &'a [String], s: &str) -> bool {
+fn check_one_of<'a>(cache: &mut Vec<(&'a [String], Option<StrSet<'a>>)>, a: &'a [String], s: &str) -> bool {
   if a.len() <= ONE_OF_INDEX_THRESHOLD {
     return a.iter().any(|x| x == s);
   }
-  if let Some((_, slot)) = cache.iter_mut().find(|(k, _)| std::ptr::eq(*k, a)) {
+  if let Some((_, slot)) = cache.iter_mut().find(|(k, _)| ptr::eq(*k, a)) {
     return slot.get_or_insert_with(|| a.iter().map(String::as_str).collect()).contains(s);
   }
   if cache.len() < 16 {
@@ -499,12 +569,12 @@ fn check_one_of<'a>(cache: &mut Vec<(&'a [String], Option<HashSet<&'a str>>)>, a
 }
 fn find_unknown_field<'a>(cache: &mut FieldSetCache<'a>, fields: &'a BTreeMap<String, Field>, entries: &'a ConfigObject) -> Option<&'a str> {
   if fields.len() > OBJECT_INDEX_THRESHOLD {
-    if let Some((_, slot)) = cache.iter_mut().find(|(k, _)| std::ptr::eq(*k, fields)) {
+    if let Some((_, slot)) = cache.iter_mut().find(|(k, _)| ptr::eq(*k, fields)) {
       let set = slot.get_or_insert_with(|| fields.keys().map(String::as_str).collect());
       return entries.iter().find_map(|(u, _)| (!set.contains(u.as_str())).then_some(u.as_str()));
     }
     if entries.len() > OBJECT_INDEX_THRESHOLD {
-      let set: HashSet<&'a str> = fields.keys().map(String::as_str).collect();
+      let set: StrSet<'a> = fields.keys().map(String::as_str).collect();
       let unknown = entries.iter().find_map(|(u, _)| (!set.contains(u.as_str())).then_some(u.as_str()));
       if cache.len() < 16 {
         cache.push((fields, Some(set)));
@@ -518,7 +588,7 @@ fn find_unknown_field<'a>(cache: &mut FieldSetCache<'a>, fields: &'a BTreeMap<St
   entries.iter().find_map(|(u, _)| (!fields.contains_key(u)).then_some(u.as_str()))
 }
 
-fn hash_config_value(v: &ConfigValue, h: &mut DefaultHasher, d: usize) {
+fn hash_config_value(v: &ConfigValue, h: &mut ValueHasher, d: usize) {
   use ConfigValue as V;
   if d >= schema::MAX_SCHEMA_DEPTH {
     val_bit(v).hash(h);
@@ -535,7 +605,7 @@ fn hash_config_value(v: &ConfigValue, h: &mut DefaultHasher, d: usize) {
       i.hash(h);
     }
     V::Float(f) if f.is_nan() => 3u8.hash(h),
-    V::Float(f) if f.fract() == 0.0 && (I64_MIN_F64..-I64_MIN_F64).contains(f) => {
+    V::Float(f) if (I64_MIN_F64..-I64_MIN_F64).contains(f) && (*f as i64) as f64 == *f => {
       2u8.hash(h);
       (*f as i64).hash(h);
     }
@@ -559,7 +629,7 @@ fn hash_config_value(v: &ConfigValue, h: &mut DefaultHasher, d: usize) {
       obj.len().hash(h);
       let mut acc = 0u64;
       for (k, val) in obj {
-        let mut eh = DefaultHasher::new();
+        let mut eh = ValueHasher::new();
         k.hash(&mut eh);
         hash_config_value(val, &mut eh, d + 1);
         acc ^= eh.finish();
@@ -583,9 +653,9 @@ fn find_duplicate_item(items: &[ConfigValue]) -> Option<(usize, usize)> {
     }
     return None;
   }
-  let mut buckets: HashMap<u64, Vec<usize>> = HashMap::with_capacity(items.len());
+  let mut buckets = new_bucket_map(items.len());
   for (i, item) in items.iter().enumerate() {
-    let mut h = DefaultHasher::new();
+    let mut h = ValueHasher::new();
     hash_config_value(item, &mut h, 0);
     let bucket = buckets.entry(h.finish()).or_default();
     if let Some(&first) = bucket.iter().find(|&&j| deep_equal(&items[j], item)) {
@@ -695,9 +765,9 @@ fn eval_union<'a, const RESOLVE: bool>(variants: &'a [SchemaType], v: &'a Config
       continue;
     }
     sub.clear();
-    std::mem::swap(&mut ctx.segs, &mut sub);
+    mem::swap(&mut ctx.segs, &mut sub);
     let res = eval::<RESOLVE>(var, v, ctx, d + 1);
-    std::mem::swap(&mut ctx.segs, &mut sub);
+    mem::swap(&mut ctx.segs, &mut sub);
     if let Ok(ok) = res {
       return Ok(ok);
     }
@@ -705,9 +775,9 @@ fn eval_union<'a, const RESOLVE: bool>(variants: &'a [SchemaType], v: &'a Config
   let (mut base, mut reasons) = (None, Vec::with_capacity(variants.len()));
   for var in variants {
     sub.clear();
-    std::mem::swap(&mut ctx.segs, &mut sub);
+    mem::swap(&mut ctx.segs, &mut sub);
     let res = eval::<RESOLVE>(var, v, ctx, d + 1);
-    std::mem::swap(&mut ctx.segs, &mut sub);
+    mem::swap(&mut ctx.segs, &mut sub);
     if let Err(e) = res {
       reasons.push(if e.path == "$" { e.message } else { format!("{}{}: {}", base.get_or_insert_with(|| format_path(&ctx.segs)), &e.path[1..], e.message) });
     }
@@ -722,7 +792,7 @@ fn eval<'a, const RESOLVE: bool>(schema: &'a SchemaType, val: &'a ConfigValue, c
     return Err(err(&ctx.segs, format!("schema validation nesting depth exceeded (limit: {})", schema::MAX_SCHEMA_DEPTH)));
   }
   match (schema, val) {
-    (SchemaType::Any, _) | (SchemaType::Null, V::Null) | (SchemaType::Boolean, V::Bool(_)) | (SchemaType::Optional { .. }, V::Null) => Ok(Cow::Borrowed(val)),
+    (SchemaType::Boolean, V::Bool(_)) | (SchemaType::Optional { .. }, V::Null) => Ok(Cow::Borrowed(val)),
     (SchemaType::Number { min, max, integer }, V::Int(_) | V::Float(_)) => {
       check_number(val, min.map(|b| cmp_f64_bound(val, b)), max.map(|b| cmp_f64_bound(val, b)), *integer, &ctx.segs).map(|()| Cow::Borrowed(val))
     }
@@ -773,7 +843,7 @@ impl SchemaType {
   fwd! {
     pub fn array(items: SchemaType) -> ArrayBuilder => ArrayBuilder { items, min_items: None, max_items: None, unique_items: false };
     pub fn object() -> ObjectBuilder => ObjectBuilder { fields: BTreeMap::new(), strict: true, last: None };
-    pub fn name(&self) -> &'static str => match self { Self::Any => "any", Self::Null => "null", Self::Boolean => "boolean", Self::Number { .. } | Self::Integer { .. } => "number", Self::String { .. } => "string", Self::Array { .. } | Self::BoundedArray { .. } => "array", Self::Object { .. } => "object", Self::Union { .. } => "union", Self::Optional { .. } => "optional", Self::Map { .. } => "map" };
+    pub fn name(&self) -> &'static str => match self { Self::Boolean => "boolean", Self::Number { .. } | Self::Integer { .. } => "number", Self::String { .. } => "string", Self::Array { .. } | Self::BoundedArray { .. } => "array", Self::Object { .. } => "object", Self::Union { .. } => "union", Self::Optional { .. } => "optional", Self::Map { .. } => "map" };
     pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> => eval::<false>(self, value, &mut EvalCtx::default(), 0).map(|_| ());
     pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, SchemaError> => eval::<true>(self, value, &mut EvalCtx::default(), 0).map(Cow::into_owned);
     pub fn to_json_schema(&self, title: Option<&str>, description: Option<&str>) -> ConfigValue => { let mut e = vec![("$schema".into(), ConfigValue::String("https://json-schema.org/draft/2020-12/schema".into()))]; push_opt(&mut e, "title", title.map(|s| ConfigValue::String(s.into()))); push_opt(&mut e, "description", description.map(|s| ConfigValue::String(s.into()))); self.write_json_schema(0, &mut e); ConfigValue::object(e) };
@@ -791,14 +861,14 @@ impl SchemaType {
       V::object(e)
     };
     let type_name = match self {
-      Self::Any | Self::Union { .. } | Self::Optional { .. } => None,
+      Self::Union { .. } | Self::Optional { .. } => None,
       Self::Number { integer: true, .. } | Self::Integer { .. } => Some("integer"),
       Self::Map { .. } => Some("object"),
       _ => Some(self.name()),
     };
     push_opt(out, "type", type_name.map(ty));
     match self {
-      Self::Any | Self::Null | Self::Boolean => {}
+      Self::Boolean => {}
       Self::Number { min, max, .. } => {
         push_opt(out, "minimum", min.filter(|v| v.is_finite()).map(V::Float));
         push_opt(out, "maximum", max.filter(|v| v.is_finite()).map(V::Float));

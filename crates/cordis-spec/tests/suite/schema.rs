@@ -6,11 +6,6 @@ use cordis_spec::value::ConfigValue;
 trait TestSchema {
   fn schema() -> SchemaType;
 }
-impl TestSchema for () {
-  fn schema() -> SchemaType {
-    SchemaType::Union { variants: vec![SchemaType::Null, SchemaType::Object { fields: BTreeMap::new(), strict: true }] }
-  }
-}
 impl TestSchema for bool {
   fn schema() -> SchemaType {
     SchemaType::Boolean
@@ -19,11 +14,6 @@ impl TestSchema for bool {
 impl TestSchema for String {
   fn schema() -> SchemaType {
     SchemaType::String { min_len: None, max_len: None, one_of: None }
-  }
-}
-impl TestSchema for ConfigValue {
-  fn schema() -> SchemaType {
-    SchemaType::Any
   }
 }
 impl TestSchema for f32 {
@@ -93,19 +83,18 @@ impl<T: TestSchema> TestSchema for HashMap<String, T> {
 }
 
 #[test]
-fn validates_primitives_and_null() {
-  assert!(SchemaType::Any.validate(&ConfigValue::Null).is_ok());
-  assert!(SchemaType::Any.validate(&ConfigValue::Int(7)).is_ok());
-
-  assert!(SchemaType::Null.validate(&ConfigValue::Null).is_ok());
-  let err = SchemaType::Null.validate(&ConfigValue::Bool(true)).unwrap_err();
-  assert_eq!(err.path, "$");
-  assert_eq!(err.message, "expected null, got boolean");
-
+fn validates_primitives_and_optional_null() {
   assert!(SchemaType::Boolean.validate(&ConfigValue::Bool(false)).is_ok());
   let err = SchemaType::Boolean.validate(&ConfigValue::String("true".into())).unwrap_err();
   assert_eq!(err.path, "$");
   assert_eq!(err.message, "expected boolean, got string");
+
+  let opt_bool = SchemaType::Optional { inner: Box::new(SchemaType::Boolean) };
+  assert!(opt_bool.validate(&ConfigValue::Null).is_ok());
+  assert!(opt_bool.validate(&ConfigValue::Bool(true)).is_ok());
+  let err = opt_bool.validate(&ConfigValue::Int(7)).unwrap_err();
+  assert_eq!(err.path, "$");
+  assert_eq!(err.message, "expected boolean, got number");
 }
 
 #[test]
@@ -232,7 +221,7 @@ fn schema_type_round_trips_through_postcard() {
       },
       false,
     )
-    .field("flag", SchemaType::Union { variants: vec![SchemaType::Null, SchemaType::Boolean, SchemaType::Any] }, false)
+    .field("flag", SchemaType::Union { variants: vec![SchemaType::Boolean, String::schema(), u16::schema()] }, false)
     .field("headers", BTreeMap::<String, String>::schema(), false)
     .build();
 
@@ -1938,15 +1927,16 @@ fn array_builder_min_items_max_items_and_unique_items_validation() {
 #[test]
 fn unique_items_handles_numeric_equivalence_objects_resolved_defaults_and_large_arrays() {
   // 1. Numeric equivalence: Int(1) == Float(1.0) and Float(-0.0) == Int(0).
-  let num_arr = SchemaType::array(SchemaType::Any).unique_items(true).build();
+  let num_arr = SchemaType::array(SchemaType::Number { min: None, max: None, integer: false }).unique_items(true).build();
   assert!(num_arr.validate(&ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::Float(1.0)])).is_err());
   assert!(num_arr.validate(&ConfigValue::Array(vec![ConfigValue::Int(0), ConfigValue::Float(-0.0)])).is_err());
   assert!(num_arr.validate(&ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::Float(1.5)])).is_ok());
 
   // 2. Order-independent object duplicates.
+  let obj_arr = SchemaType::array(SchemaType::object().lenient().build()).unique_items(true).build();
   let obj_a = ConfigValue::object(vec![("a".into(), ConfigValue::Int(1)), ("b".into(), ConfigValue::Bool(true))]);
   let obj_b = ConfigValue::object(vec![("b".into(), ConfigValue::Bool(true)), ("a".into(), ConfigValue::Int(1))]);
-  assert!(num_arr.validate(&ConfigValue::Array(vec![obj_a, obj_b])).is_err());
+  assert!(obj_arr.validate(&ConfigValue::Array(vec![obj_a, obj_b])).is_err());
 
   // 3. Resolved defaults producing duplicates in `resolve()`.
   let item = SchemaType::object().field("name", String::schema(), true).field_with_default("enabled", bool::schema(), ConfigValue::Bool(true)).build();
@@ -1961,9 +1951,9 @@ fn unique_items_handles_numeric_equivalence_objects_resolved_defaults_and_large_
 
   // 4. Large array (> 16 items) exercising hash-bucketed duplicate detection.
   let mut large: Vec<ConfigValue> = (0..64).map(|i| ConfigValue::object(vec![("id".into(), ConfigValue::Int(i)), ("tag".into(), ConfigValue::String(format!("t{i}")))])).collect();
-  assert!(num_arr.validate(&ConfigValue::Array(large.clone())).is_ok());
+  assert!(obj_arr.validate(&ConfigValue::Array(large.clone())).is_ok());
   large.push(ConfigValue::object(vec![("tag".into(), ConfigValue::String("t17".into())), ("id".into(), ConfigValue::Float(17.0))]));
-  let err_large = num_arr.validate(&ConfigValue::Array(large)).unwrap_err();
+  let err_large = obj_arr.validate(&ConfigValue::Array(large)).unwrap_err();
   assert!(err_large.message.contains("duplicate item at index 64 (matches index 17)"), "unexpected: {err_large}");
 }
 
