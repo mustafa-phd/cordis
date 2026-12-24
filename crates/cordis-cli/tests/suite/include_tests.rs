@@ -654,3 +654,20 @@ async fn bare_optional_inject_objects_remain_valid_via_optional_name() {
   inc2.dispose().await.expect("dispose present");
   ctx2.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn parse_yaml_rejects_alias_bomb_before_cloning() {
+  // Exponential billion-laughs style YAML alias chain: 20 levels of 4x fanout = 4^20 > 1e12 nodes.
+  // Checking node budget before cloning anchor subtrees must reject this immediately in O(1) memory/time.
+  let mut yaml = String::from("a0: &a0 [1, 2, 3, 4]\n");
+  for i in 1..=20 {
+    yaml.push_str(&format!("a{i}: &a{i} [*a{prev}, *a{prev}, *a{prev}, *a{prev}]\n", prev = i - 1));
+  }
+  let ws = TempDir::new("yaml-alias-bomb");
+  ws.write_file("cordis.yml", &yaml);
+  let (fs, _m) = ws.local_fs();
+  let start = std::time::Instant::now();
+  let err = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().expect("YAML alias bomb must be rejected");
+  assert!(start.elapsed() < std::time::Duration::from_secs(2), "YAML alias bomb must fail fast without cloning, took {:?}", start.elapsed());
+  assert!(err.to_string().contains("YAML node limit exceeded"), "unexpected error: {err}");
+}

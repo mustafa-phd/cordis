@@ -368,20 +368,21 @@ async fn fs_bridge_remove_and_rename_preserve_leaf_symlinks_and_force_missing() 
 
   let dir = TempDir::new("fs-symlinks");
   let sandbox = dir.path().join("sandbox");
+  let sub = sandbox.join("sub");
   let outside = dir.path().join("outside");
-  std::fs::create_dir_all(&sandbox).unwrap();
+  std::fs::create_dir_all(&sub).unwrap();
   std::fs::create_dir_all(&outside).unwrap();
 
-  let target = sandbox.join("target.txt");
+  let target = sub.join("target.txt");
   std::fs::write(&target, b"precious").unwrap();
-  let link1 = sandbox.join("link1.txt");
+  let link1 = sub.join("link1.txt");
   symlink(&target, &link1).unwrap();
 
   let fs = Fs::with_base_url(Url::from_directory_path(&sandbox).unwrap()).unwrap();
   let _mount = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
   let scope = WasmFsScope::new(fs, Url::from_directory_path(&sandbox).unwrap()).unwrap();
   let rpc = fs_rpc_service(scope);
-  let plugin = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_fs_root(Some(".".into()));
+  let plugin = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_fs_root(Some("sub".into()));
 
   // 1. Removing a symlink deletes only the symlink and leaves target intact.
   rpc.call_with_context(&plugin, "remove", encode_postcard(&FsRemoveRequest { path: "link1.txt".into(), recursive: false, force: false }).unwrap()).await.expect("remove symlink");
@@ -389,19 +390,19 @@ async fn fs_bridge_remove_and_rename_preserve_leaf_symlinks_and_force_missing() 
   assert_eq!(std::fs::read(&target).unwrap(), b"precious", "target must remain intact");
 
   // 2. Renaming a symlink moves the symlink itself without dereferencing its target.
-  let link2 = sandbox.join("link2.txt");
+  let link2 = sub.join("link2.txt");
   symlink(&target, &link2).unwrap();
   rpc.call_with_context(&plugin, "rename", encode_postcard(&FsRenameRequest { from: "link2.txt".into(), to: "moved_link.txt".into() }).unwrap()).await.expect("rename symlink");
   assert!(std::fs::symlink_metadata(&link2).is_err());
-  assert!(std::fs::symlink_metadata(sandbox.join("moved_link.txt")).unwrap().file_type().is_symlink());
+  assert!(std::fs::symlink_metadata(sub.join("moved_link.txt")).unwrap().file_type().is_symlink());
   assert_eq!(std::fs::read(&target).unwrap(), b"precious");
 
   // 3. Renaming onto a destination symlink replaces the link without overwriting its target.
-  let other = sandbox.join("other.txt");
+  let other = sub.join("other.txt");
   std::fs::write(&other, b"new-content").unwrap();
   rpc.call_with_context(&plugin, "rename", encode_postcard(&FsRenameRequest { from: "other.txt".into(), to: "moved_link.txt".into() }).unwrap()).await.expect("rename over dest symlink");
   assert_eq!(std::fs::read(&target).unwrap(), b"precious", "symlink target must not be overwritten");
-  assert_eq!(std::fs::read(sandbox.join("moved_link.txt")).unwrap(), b"new-content");
+  assert_eq!(std::fs::read(sub.join("moved_link.txt")).unwrap(), b"new-content");
 
   // 4. remove(force=true) succeeds on nonexistent nested paths, NotADirectory parents, and dangling symlinks.
   rpc
@@ -412,15 +413,15 @@ async fn fs_bridge_remove_and_rename_preserve_leaf_symlinks_and_force_missing() 
     .call_with_context(&plugin, "remove", encode_postcard(&FsRemoveRequest { path: "target.txt/child".into(), recursive: false, force: true }).unwrap())
     .await
     .expect("force remove under regular file");
-  let dangling = sandbox.join("dangling_link");
-  symlink(sandbox.join("nonexistent_target"), &dangling).unwrap();
+  let dangling = sub.join("dangling_link");
+  symlink(sub.join("nonexistent_target"), &dangling).unwrap();
   rpc.call_with_context(&plugin, "remove", encode_postcard(&FsRemoveRequest { path: "dangling_link".into(), recursive: false, force: true }).unwrap()).await.expect("force remove dangling symlink");
   assert!(std::fs::symlink_metadata(&dangling).is_err());
 
   // 5. Escaping parent symlink STILL fails closed even with force=true.
   let outside_secret = outside.join("secret.txt");
   std::fs::write(&outside_secret, b"secret").unwrap();
-  symlink(&outside, sandbox.join("escape_dir")).unwrap();
+  symlink(&outside, sub.join("escape_dir")).unwrap();
   let esc_err = rpc.call_with_context(&plugin, "remove", encode_postcard(&FsRemoveRequest { path: "escape_dir/secret.txt".into(), recursive: false, force: true }).unwrap()).await;
   assert!(esc_err.is_err(), "escaping parent symlink must fail closed even with force=true");
   assert!(outside_secret.is_file(), "outside file must not be deleted");
@@ -542,7 +543,7 @@ async fn ssr_bridge_enforces_global_caps_and_collect_head_caps() {
   let slot_big = WasmPluginHandleSlot::new();
   slot_big.set(handle_big);
   let hooks_needed = (MAX_COLLECTED_HEAD_BYTES / (32 * 1024)) + 2;
-  let caller_big = WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::new()), &limits).with_plugin_handle(slot_big);
+  let caller_big = WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::new()), &limits).with_trusted(true).with_plugin_handle(slot_big);
   for i in 0..hooks_needed {
     svc_bytes.call_with_context(&caller_big, "register_head_hook", encode_postcard(&RegisterHeadHookRequest { priority: i as i32, event_name: format!("head-{i}") }).unwrap()).await.unwrap();
   }
@@ -916,4 +917,71 @@ async fn wasm_hmr_respects_configured_channel_capacity_and_clamps_zero() {
   hmr_two.publish_event(ReloadEvent::FullReload { reason: "e3".into() });
   assert!(matches!(rx_two.recv().await, Err(tokio::sync::broadcast::error::RecvError::Lagged(1))));
   ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn template_config_schema_and_parser_validate_all_seven_limits_and_reject_unknown_keys() {
+  let schema_str = cordis_cli::runtime::diagnostics::export_config_json_schema(Some("@cordisjs/template")).expect("export @cordisjs/template schema");
+  let schema: serde_json::Value = serde_json::from_str(&schema_str).expect("valid JSON schema");
+  let props = schema["properties"].as_object().expect("template schema properties");
+  for key in ["max_fuel", "max_depth", "max_loop_iterations", "max_allocations", "max_artifacts", "max_source_bytes", "max_scoped_per_shard"] {
+    assert!(props.contains_key(key), "template schema missing property `{key}`: {props:?}");
+    assert_eq!(props[key]["minimum"].as_u64(), Some(1), "template schema `{key}` must require minimum 1");
+  }
+  assert_eq!(schema["additionalProperties"].as_bool(), Some(false), "template schema must reject unknown keys");
+
+  #[cfg(feature = "template")]
+  {
+    use cordis_cli::WorkerConfig;
+    use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
+    use std::collections::BTreeMap;
+
+    let dir = TempDir::new("tpl-cfg-limits");
+    let boot_with = |yaml: &str| {
+      let p = dir.path().join("cordis.yml");
+      std::fs::write(&p, yaml).unwrap();
+      let mut cfg = WorkerConfig { base_url: Some(dir.path().to_string_lossy().into_owned()), path: p.to_string_lossy().into_owned(), ..WorkerConfig::default() };
+      cfg.env.no_env = true;
+      cfg
+    };
+
+    // Valid config with all 7 numeric limits boots cleanly.
+    let valid_cfg = boot_with(
+      "- id: tpl\n  name: '@cordisjs/template'\n  config:\n    max_fuel: 1000\n    max_depth: 16\n    max_loop_iterations: 500\n    max_allocations: 2000\n    max_artifacts: 64\n    max_source_bytes: 8192\n    max_scoped_per_shard: 32\n",
+    );
+    let log_svc = build_logger(&valid_cfg).unwrap();
+    let rt = NativeRuntime::boot_with_env(&valid_cfg, &log_svc.logger("cordis"), Some(&BTreeMap::new())).await.expect("valid 7-limit template config must boot");
+    rt.shutdown().await;
+
+    // Every numeric limit must reject 0.
+    for key in ["max_fuel", "max_depth", "max_loop_iterations", "max_allocations", "max_artifacts", "max_source_bytes", "max_scoped_per_shard"] {
+      let bad_cfg = boot_with(&format!("- id: tpl\n  name: '@cordisjs/template'\n  config:\n    {key}: 0\n"));
+      let err = NativeRuntime::boot_with_env(&bad_cfg, &log_svc.logger("cordis"), Some(&BTreeMap::new())).await.err().unwrap_or_else(|| panic!("{key}=0 must be rejected"));
+      assert!(err.to_string().contains(key) || err.to_string().contains(">= 1"), "unexpected error for {key}=0: {err}");
+    }
+
+    // Unknown keys must be rejected.
+    let unk_cfg = boot_with("- id: tpl\n  name: '@cordisjs/template'\n  config:\n    unknown_knob: 1\n");
+    let err = NativeRuntime::boot_with_env(&unk_cfg, &log_svc.logger("cordis"), Some(&BTreeMap::new())).await.err().expect("unknown template config key must be rejected");
+    assert!(err.to_string().contains("unknown_knob") || err.to_string().contains("unknown field"), "unexpected unknown-key error: {err}");
+  }
+}
+
+#[test]
+fn parse_fs_intercept_standalone_restrictions_fail_closed() {
+  use cordis_cli::runtime::include::parse_fs_intercept;
+  use cordis_fs::FsPermissionSet;
+  use cordis_spec::ConfigValue;
+
+  // Standalone `read_only: true` produces read-only permissions (never full read/write).
+  let ro_only = ConfigValue::object(vec![("read_only".into(), ConfigValue::Bool(true))]);
+  let parsed = parse_fs_intercept(&ro_only).expect("standalone read_only: true parses");
+  let rules = parsed.rules().expect("read_only must produce explicit rules");
+  assert_eq!(rules.len(), 1);
+  assert!(!rules[0].permissions.contains(FsPermissionSet::WRITE), "read_only must not grant WRITE");
+  assert!(rules[0].permissions.contains(FsPermissionSet::READ), "read_only must grant READ");
+
+  // Unknown key in fs intercept object must fail closed.
+  let bad_key = ConfigValue::object(vec![("root".into(), ConfigValue::String("data".into())), ("typo".into(), ConfigValue::Bool(true))]);
+  assert!(parse_fs_intercept(&bad_key).is_err(), "unknown key in fs intercept must fail closed");
 }
