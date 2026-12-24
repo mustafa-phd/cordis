@@ -116,12 +116,13 @@ async fn abort_controller_listeners_wakers_and_scoped_cleanup() {
     assert!(futures_util::poll!(fut.as_mut()).is_pending());
   }
 
-  let wait_task = tokio::spawn(sig.aborted_with_reason());
-  tokio::task::yield_now().await;
+  let wait_fut = sig.aborted_with_reason();
+  tokio::pin!(wait_fut);
+  assert!(futures_util::poll!(wait_fut.as_mut()).is_pending());
   ctrl.abort_with_reason("shutdown");
   assert!(sig.is_aborted());
   assert_eq!(sig.reason().as_deref(), Some("shutdown"));
-  assert_eq!(wait_task.await.unwrap(), "shutdown");
+  assert_eq!(wait_fut.await, "shutdown");
   assert_eq!(fired.load(Ordering::SeqCst), 1);
   assert_eq!(seen_reason.lock().unwrap().as_str(), "shutdown");
   assert_eq!(sig.listener_count(), 0);

@@ -803,10 +803,20 @@ async fn listener_introspection_metadata_scopes_cleanup_and_serde_roundtrip() {
   assert_eq!(remaining.len(), 1);
   assert_eq!(remaining[0].label.as_deref(), Some("child-only"));
 
-  // Verify serde Serialize + Deserialize bounds & roundtrip without external serde crates.
-  fn assert_serde<T: serde::Serialize + for<'de> serde::Deserialize<'de>>() {}
-  assert_serde::<ListenerInfo>();
-  assert_serde::<EventListenerKind>();
+  // Verify real postcard serialize + deserialize roundtrips with exact field equality.
+  for kind in [EventListenerKind::Sync, EventListenerKind::Async, EventListenerKind::Cascade, EventListenerKind::MutSync, EventListenerKind::MutAsync, EventListenerKind::Wildcard] {
+    assert_eq!(postcard_roundtrip(&kind), kind);
+  }
+  for info in all_ping
+    .iter()
+    .chain(root.listeners_of::<AsyncEv>().iter())
+    .chain(root.listeners_of::<CascadeEv>().iter())
+    .chain(root.listeners_of::<MutSyncEv>().iter())
+    .chain(root.listeners_of::<MutAsyncEv>().iter())
+  {
+    let decoded: ListenerInfo = postcard_roundtrip(info);
+    assert_eq!(decoded, *info);
+  }
 }
 
 #[tokio::test]
@@ -1174,6 +1184,8 @@ async fn traced_dispatch_sync_mut_async_mut_async_reports_and_serde() {
   assert_eq!(rep.skipped.len(), 1);
   assert_eq!(rep.skipped[0].label.as_deref(), Some("child"));
   assert_eq!(rep.skipped[0].reason, SkipReason::OutOfScope);
+  let rep_rt: DispatchReport = postcard_roundtrip(&rep);
+  assert_eq!(rep_rt, rep);
   let agg = rep.into_result().unwrap_err();
   assert_eq!(agg.errors.len(), 1);
 
@@ -1240,11 +1252,16 @@ async fn traced_dispatch_sync_mut_async_mut_async_reports_and_serde() {
   assert_eq!(marep.stopped_by, Some(marep.called[0].id));
   assert!(marep.skipped.iter().any(|s| s.label.as_deref() == Some("ma-after") && s.reason == SkipReason::PropagationStopped));
 
-  fn assert_serde<T: serde::Serialize + for<'de> serde::Deserialize<'de>>() {}
-  assert_serde::<DispatchReport>();
-  assert_serde::<ListenerTrace>();
-  assert_serde::<SkippedListener>();
-  assert_serde::<SkipReason>();
+  for reason in [SkipReason::OutOfScope, SkipReason::PropagationStopped, SkipReason::AlreadyFiredOrDisposed] {
+    assert_eq!(postcard_roundtrip(&reason), reason);
+  }
+  assert_eq!(postcard_roundtrip(&mrep), mrep);
+  assert_eq!(postcard_roundtrip(&arep), arep);
+  assert_eq!(postcard_roundtrip(&marep), marep);
+  let trace: &ListenerTrace = &mrep.called[0];
+  assert_eq!(postcard_roundtrip(trace), *trace);
+  let skipped: &SkippedListener = &mrep.skipped[0];
+  assert_eq!(postcard_roundtrip(skipped), *skipped);
 }
 
 #[tokio::test]
@@ -1488,5 +1505,222 @@ fn lazy_snapshots_batched_once_cleanup_and_concurrent_wildcard_churn() {
     }
   });
   assert_eq!(root.listener_count_of::<Ping>(), 0);
+  assert!(!root.has_any_hooks());
+}
+
+fn postcard_roundtrip<T>(value: &T) -> T
+where
+  T: serde::Serialize + for<'de> serde::Deserialize<'de> + PartialEq + std::fmt::Debug,
+{
+  let bytes = postcard::to_allocvec(value).expect("postcard serialize");
+  let decoded: T = postcard::from_bytes(&bytes).expect("postcard deserialize");
+  assert_eq!(&decoded, value);
+  decoded
+}
+
+#[tokio::test]
+async fn event_bus_32_shards_sorting_drain_and_emit_mut_with_boundaries() {
+  struct ShardTopic<const N: usize>;
+  const SHARD_TOPIC_NAMES: [&str; 96] = [
+    "z/topic-00", "a/topic-01", "m/topic-02", "b/topic-03", "y/topic-04", "c/topic-05", "x/topic-06", "d/topic-07", "w/topic-08", "e/topic-09", "v/topic-10", "f/topic-11", "u/topic-12", "g/topic-13",
+    "t/topic-14", "h/topic-15", "s/topic-16", "i/topic-17", "r/topic-18", "j/topic-19", "q/topic-20", "k/topic-21", "p/topic-22", "l/topic-23", "o/topic-24", "n/topic-25", "shard/026", "shard/027",
+    "shard/028", "shard/029", "shard/030", "shard/031", "shard/032", "shard/033", "shard/034", "shard/035", "shard/036", "shard/037", "shard/038", "shard/039", "shard/040", "shard/041", "shard/042",
+    "shard/043", "shard/044", "shard/045", "shard/046", "shard/047", "bus:048", "bus:049", "bus:050", "bus:051", "bus:052", "bus:053", "bus:054", "bus:055", "bus:056", "bus:057", "bus:058",
+    "bus:059", "bus:060", "bus:061", "bus:062", "bus:063", "net.064", "net.065", "net.066", "net.067", "net.068", "net.069", "net.070", "net.071", "net.072", "net.073", "net.074", "net.075",
+    "net.076", "net.077", "net.078", "net.079", "app/080", "app/081", "app/082", "app/083", "app/084", "app/085", "app/086", "app/087", "app/088", "app/089", "app/090", "app/091", "app/092",
+    "app/093", "app/094", "app/095",
+  ];
+  impl<const N: usize> EventKey for ShardTopic<N> {
+    const NAME: &'static str = SHARD_TOPIC_NAMES[N];
+    type Mode = SyncMode;
+    type Payload = usize;
+    type Output = ();
+  }
+
+  macro_rules! for_all_96 {
+    ($cb:ident) => {
+      $cb!(
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+        50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95
+      );
+    };
+  }
+
+  let root = Context::new();
+  let hits = Arc::new(AtomicUsize::new(0));
+  let mut disps = Vec::with_capacity(SHARD_TOPIC_NAMES.len());
+
+  macro_rules! register_and_emit {
+    ($($n:literal),+) => {
+      $(
+        {
+          let h = Arc::clone(&hits);
+          disps.push(
+            root
+              .on_default::<ShardTopic<$n>, _>(move |v| {
+                h.fetch_add(*v, Ordering::Relaxed);
+                Ok(())
+              })
+              .unwrap(),
+          );
+          assert_eq!(root.listener_count_of::<ShardTopic<$n>>(), 1);
+          root.emit::<ShardTopic<$n>>(&1).unwrap();
+        }
+      )+
+    };
+  }
+  for_all_96!(register_and_emit);
+
+  assert_eq!(hits.load(Ordering::Relaxed), SHARD_TOPIC_NAMES.len());
+  assert!(root.has_any_hooks());
+
+  let mut expected: Vec<String> = SHARD_TOPIC_NAMES.iter().map(|s| (*s).to_owned()).collect();
+  expected.sort_unstable();
+  assert_eq!(root.event_names(), expected);
+
+  for d in disps {
+    d.dispose_sync().unwrap();
+  }
+  for name in SHARD_TOPIC_NAMES {
+    assert_eq!(root.listener_count(name), 0);
+  }
+  assert!(!root.has_any_hooks());
+  assert!(root.event_names().is_empty());
+
+  // Direct Context::emit_mut_with: early-return skip when no hooks exist.
+  let sync_builds = Arc::new(AtomicUsize::new(0));
+  let sb = Arc::clone(&sync_builds);
+  let skipped = root
+    .emit_mut_with::<MutSyncEv>(move || {
+      sb.fetch_add(1, Ordering::SeqCst);
+      vec!["init".into()]
+    })
+    .unwrap();
+  assert!(skipped.is_none());
+  assert_eq!(sync_builds.load(Ordering::SeqCst), 0);
+
+  // Direct Context::emit_mut_with: mutation propagation and stop_propagation when hooks exist.
+  let dm1 = root
+    .on_mut::<MutSyncEv, _>(
+      |p, _| {
+        p.push("first".into());
+        Ok(())
+      },
+      EventOptions::priority(-10),
+    )
+    .unwrap();
+  let dm2 = root
+    .on_mut::<MutSyncEv, _>(
+      |p, ctrl| {
+        p.push("second-stop".into());
+        ctrl.stop_propagation();
+        Ok(())
+      },
+      EventOptions::priority(0),
+    )
+    .unwrap();
+  let dm3 = root
+    .on_mut::<MutSyncEv, _>(
+      |p, _| {
+        p.push("unreachable".into());
+        Ok(())
+      },
+      EventOptions::priority(10),
+    )
+    .unwrap();
+
+  let sb2 = Arc::clone(&sync_builds);
+  let (mutated, stopped) = root
+    .emit_mut_with::<MutSyncEv>(move || {
+      sb2.fetch_add(1, Ordering::SeqCst);
+      vec!["init".into()]
+    })
+    .unwrap()
+    .expect("hooks exist so payload must be built");
+  assert_eq!(sync_builds.load(Ordering::SeqCst), 1);
+  assert!(stopped);
+  assert_eq!(mutated, vec!["init", "first", "second-stop"]);
+  for d in [dm1, dm2, dm3] {
+    d.dispose_sync().unwrap();
+  }
+
+  // Direct Context::emit_mut_async_with: early-return skip when no hooks exist.
+  let async_builds = Arc::new(AtomicUsize::new(0));
+  let ab = Arc::clone(&async_builds);
+  let skipped_async = root
+    .emit_mut_async_with::<MutAsyncEv>(move || {
+      ab.fetch_add(1, Ordering::SeqCst);
+      vec!["init".into()]
+    })
+    .await
+    .unwrap();
+  assert!(skipped_async.is_none());
+  assert_eq!(async_builds.load(Ordering::SeqCst), 0);
+
+  // Direct Context::emit_mut_async_with: mutation propagation and stop_propagation when hooks exist.
+  let dma1 = root
+    .on_mut_async::<MutAsyncEv, _, _>(
+      |mut p, c| async move {
+        p.push("async-first".into());
+        Ok((p, c))
+      },
+      EventOptions::priority(-10),
+    )
+    .unwrap();
+  let dma2 = root
+    .on_mut_async::<MutAsyncEv, _, _>(
+      |mut p, mut c| async move {
+        p.push("async-stop".into());
+        c.stop_propagation();
+        Ok((p, c))
+      },
+      EventOptions::priority(0),
+    )
+    .unwrap();
+  let dma3 = root
+    .on_mut_async::<MutAsyncEv, _, _>(
+      |mut p, c| async move {
+        p.push("async-unreachable".into());
+        Ok((p, c))
+      },
+      EventOptions::priority(10),
+    )
+    .unwrap();
+
+  let ab2 = Arc::clone(&async_builds);
+  let (mutated_async, stopped_async) = root
+    .emit_mut_async_with::<MutAsyncEv>(move || {
+      ab2.fetch_add(1, Ordering::SeqCst);
+      vec!["init".into()]
+    })
+    .await
+    .unwrap()
+    .expect("hooks exist so async payload must be built");
+  assert_eq!(async_builds.load(Ordering::SeqCst), 1);
+  assert!(stopped_async);
+  assert_eq!(mutated_async, vec!["init", "async-first", "async-stop"]);
+  for d in [dma1, dma2, dma3] {
+    d.dispose_sync().unwrap();
+  }
+
+  // Wildcard-only listener triggers both emit_mut_with and emit_mut_async_with builders.
+  let wild_hits = Arc::new(AtomicUsize::new(0));
+  let wh = Arc::clone(&wild_hits);
+  let dw = root
+    .on_pattern_default("test/*", move |ev| {
+      if let Some(v) = ev.downcast_payload::<Vec<String>>() {
+        wh.fetch_add(v.len(), Ordering::SeqCst);
+      }
+      Ok(())
+    })
+    .unwrap();
+  let (w_sync, w_sync_stopped) = root.emit_mut_with::<MutSyncEv>(|| vec!["w1".into()]).unwrap().unwrap();
+  assert!(!w_sync_stopped);
+  assert_eq!(w_sync, vec!["w1"]);
+  let (w_async, w_async_stopped) = root.emit_mut_async_with::<MutAsyncEv>(|| vec!["w2".into(), "w3".into()]).await.unwrap().unwrap();
+  assert!(!w_async_stopped);
+  assert_eq!(w_async, vec!["w2", "w3"]);
+  assert_eq!(wild_hits.load(Ordering::SeqCst), 3);
+  dw.dispose_sync().unwrap();
   assert!(!root.has_any_hooks());
 }
