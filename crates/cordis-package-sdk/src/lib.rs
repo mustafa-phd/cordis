@@ -11,12 +11,17 @@ pub use cordis_package_wasm::wire::{codec, fs, services};
 /// Configuration value and schema re-exports and bounded-depth serde deserializers.
 pub mod config {
   use alloc::format;
+  use alloc::string::String;
   use alloc::vec::Vec;
   use cordis_package_wasm::wire::codec::GuestError;
   pub use cordis_package_wasm::wire::config::{
     ConfigFieldSchema, ConfigFieldType, ConfigSchema, MAX_CONFIG_DECODE_DEPTH, WasmConfigEntry, WasmConfigField, WasmConfigValue, WireConfigValue, config_entry_str,
   };
   use serde::de::{self, DeserializeOwned, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess, Visitor};
+
+  fn cfg_err(msg: impl Into<String>) -> GuestError {
+    GuestError::ConfigDecode(msg.into())
+  }
 
   /// Deserializes a slice of [`WasmConfigEntry`] items (from `cordis.yml` /
   /// `WasmPluginConfig::from_entries`) into any `serde::Deserialize` config type `T`.
@@ -64,25 +69,21 @@ pub mod config {
 
   fn resolve_node(nodes: &[WasmConfigValue], idx: u32, ancestors: AncestorStack) -> Result<&WasmConfigValue, GuestError> {
     if ancestors.contains(idx) {
-      return Err(GuestError::ConfigDecode(format!("cyclic config node reference at index {idx}")));
+      return Err(cfg_err(format!("cyclic config node reference at index {idx}")));
     }
-    let pos = usize::try_from(idx).map_err(|_| GuestError::ConfigDecode(format!("config node index {idx} out of bounds")))?;
-    nodes.get(pos).ok_or_else(|| GuestError::ConfigDecode(format!("config node index {idx} out of bounds (len {})", nodes.len())))
+    let pos = usize::try_from(idx).map_err(|_| cfg_err(format!("config node index {idx} out of bounds")))?;
+    nodes.get(pos).ok_or_else(|| cfg_err(format!("config node index {idx} out of bounds (len {})", nodes.len())))
   }
 
-  fn visit_checked_int<'de, V: Visitor<'de>, T>(value: i64, type_name: &str, visit: impl FnOnce(V, T) -> Result<V::Value, GuestError>, visitor: V) -> Result<V::Value, GuestError>
-  where
-    T: TryFrom<i64>,
-  {
-    let converted = T::try_from(value).map_err(|_| GuestError::ConfigDecode(format!("integer {value} out of range for {type_name}")))?;
-    visit(visitor, converted)
+  fn visit_checked_int<'de, V: Visitor<'de>, T: TryFrom<i64>>(value: i64, type_name: &str, visit: impl FnOnce(V, T) -> Result<V::Value, GuestError>, visitor: V) -> Result<V::Value, GuestError> {
+    visit(visitor, T::try_from(value).map_err(|_| cfg_err(format!("integer {value} out of range for {type_name}")))?)
   }
 
   fn visit_single_char<'de, V: Visitor<'de>>(s: &str, visitor: V) -> Result<V::Value, GuestError> {
     let mut chars = s.chars();
     match (chars.next(), chars.next()) {
       (Some(c), None) => visitor.visit_char(c),
-      _ => Err(GuestError::ConfigDecode(format!("expected single char string, got {s:?}"))),
+      _ => Err(cfg_err(format!("expected single char string, got {s:?}"))),
     }
   }
 
@@ -154,9 +155,8 @@ pub mod config {
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, GuestError> {
-      let entry = self.current.take().ok_or_else(|| GuestError::ConfigDecode(alloc::string::String::from("map value requested before key")))?;
-      let depth = check_depth(0)?;
-      seed.deserialize(ConfigDeserializer { cursor: ValueCursor::Node { value: &entry.value, nodes: &entry.nodes, ancestors: AncestorStack::empty() }, depth })
+      let entry = self.current.take().ok_or_else(|| cfg_err("map value requested before key"))?;
+      seed.deserialize(ConfigDeserializer { cursor: ValueCursor::Node { value: &entry.value, nodes: &entry.nodes, ancestors: AncestorStack::empty() }, depth: check_depth(0)? })
     }
 
     fn size_hint(&self) -> Option<usize> {
@@ -194,9 +194,10 @@ pub mod config {
         _ => None,
       }
     }
-    fn as_float(self) -> Option<f64> {
+    fn as_f64(self) -> Option<f64> {
       match self {
         Self::Node { value: WasmConfigValue::Float(f), .. } | Self::Wire(WireConfigValue::Float(f)) => Some(*f),
+        Self::Node { value: WasmConfigValue::Int(i), .. } | Self::Wire(WireConfigValue::Int(i)) => Some(*i as f64),
         _ => None,
       }
     }
@@ -320,22 +321,16 @@ pub mod config {
     }
 
     fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      if let Some(f) = self.cursor.as_float() {
-        visitor.visit_f32(f as f32)
-      } else if let Some(i) = self.cursor.as_int() {
-        visitor.visit_f32(i as f32)
-      } else {
-        self.deserialize_any(visitor)
+      match self.cursor.as_f64() {
+        Some(f) => visitor.visit_f32(f as f32),
+        None => self.deserialize_any(visitor),
       }
     }
 
     fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      if let Some(f) = self.cursor.as_float() {
-        visitor.visit_f64(f)
-      } else if let Some(i) = self.cursor.as_int() {
-        visitor.visit_f64(i as f64)
-      } else {
-        self.deserialize_any(visitor)
+      match self.cursor.as_f64() {
+        Some(f) => visitor.visit_f64(f),
+        None => self.deserialize_any(visitor),
       }
     }
 
@@ -354,10 +349,8 @@ pub mod config {
         let _ = check_depth(self.depth)?;
         let mut buf = Vec::with_capacity(seq.len());
         while let Some(child) = seq.next_child() {
-          let Some(i) = child.resolve()?.as_int() else {
-            return Err(GuestError::ConfigDecode(alloc::string::String::from("expected integer byte in byte array")));
-          };
-          buf.push(u8::try_from(i).map_err(|_| GuestError::ConfigDecode(format!("byte value {i} out of range for u8")))?);
+          let i = child.resolve()?.as_int().ok_or_else(|| cfg_err("expected integer byte in byte array"))?;
+          buf.push(u8::try_from(i).map_err(|_| cfg_err(format!("byte value {i} out of range for u8")))?);
         }
         return visitor.visit_byte_buf(buf);
       }
@@ -382,7 +375,7 @@ pub mod config {
       } else if let Some((variant, payload)) = self.cursor.single_object_entry() {
         visitor.visit_enum(ConfigEnumAccess { variant, payload, depth: self.depth })
       } else {
-        Err(GuestError::ConfigDecode(alloc::string::String::from("expected enum string or single-entry object")))
+        Err(cfg_err("expected enum string or single-entry object"))
       }
     }
 
@@ -436,9 +429,8 @@ pub mod config {
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, GuestError> {
-      let child = self.current.take().ok_or_else(|| GuestError::ConfigDecode(alloc::string::String::from("map value requested before key")))?;
-      let next_depth = check_depth(self.depth)?;
-      seed.deserialize(ConfigDeserializer { cursor: child.resolve()?, depth: next_depth })
+      let child = self.current.take().ok_or_else(|| cfg_err("map value requested before key"))?;
+      seed.deserialize(ConfigDeserializer { cursor: child.resolve()?, depth: check_depth(self.depth)? })
     }
 
     fn size_hint(&self) -> Option<usize> {
@@ -478,7 +470,7 @@ pub mod config {
     type Error = GuestError;
 
     fn unit_variant(self) -> Result<(), GuestError> {
-      if self.payload.resolve()?.is_null() { Ok(()) } else { Err(GuestError::ConfigDecode(alloc::string::String::from("expected null for unit variant"))) }
+      if self.payload.resolve()?.is_null() { Ok(()) } else { Err(cfg_err("expected null for unit variant")) }
     }
 
     fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, GuestError> {
@@ -1397,8 +1389,11 @@ pub mod rpc {
   use crate::decode_str;
   use crate::runtime::{call_raw, register_callback, unregister_callback, with_encoded};
 
+  fn with_encoded_str<T: Serialize + ?Sized, R>(value: &T, f: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
+    with_encoded(value, f).map_err(|e| e.to_string())?
+  }
   fn rpc_raw<Req: Serialize + ?Sized>(service: &str, method: &str, req: &Req) -> Result<Vec<u8>, String> {
-    with_encoded(req, |payload| call_raw(service, method, payload)).map_err(|e| e.to_string())?
+    with_encoded_str(req, |payload| call_raw(service, method, payload))
   }
   fn rpc<Req: Serialize + ?Sized, Res: DeserializeOwned>(service: &str, method: &str, req: &Req) -> Result<Res, String> {
     decode_str(&rpc_raw(service, method, req)?)
@@ -1568,7 +1563,7 @@ pub mod rpc {
       send_request("POST", url.as_ref(), &[], &body.into())
     }
     pub fn post_postcard<T: Serialize + ?Sized>(url: impl AsRef<str>, value: &T) -> Result<HttpResponse, String> {
-      with_encoded(value, |body| send_request("POST", url.as_ref(), &[("content-type", POSTCARD_CONTENT_TYPE)], body)).map_err(|e| e.to_string())?
+      with_encoded_str(value, |body| send_request("POST", url.as_ref(), &[("content-type", POSTCARD_CONTENT_TYPE)], body))
     }
     #[cfg(feature = "json")]
     pub fn post_json<T: Serialize + ?Sized>(url: impl AsRef<str>, value: &T) -> Result<HttpResponse, String> {
@@ -1900,13 +1895,13 @@ pub mod rpc {
         self.get_versioned(key)?.map(|e| decode_str(&e.value).map(|v| (v, e.version))).transpose()
       }
       pub fn set_postcard<T: Serialize + ?Sized>(&self, key: impl AsRef<str>, value: &T) -> Result<(), String> {
-        with_encoded(value, |bytes| self.set(key, bytes)).map_err(|e| e.to_string())?
+        with_encoded_str(value, |bytes| self.set(key, bytes))
       }
       pub fn set_postcard_with_ttl<T: Serialize + ?Sized>(&self, key: impl AsRef<str>, value: &T, ttl_ms: u64) -> Result<(), String> {
-        with_encoded(value, |bytes| self.set_with_ttl(key, bytes, ttl_ms)).map_err(|e| e.to_string())?
+        with_encoded_str(value, |bytes| self.set_with_ttl(key, bytes, ttl_ms))
       }
       pub fn compare_and_swap_postcard<T: Serialize + ?Sized>(&self, key: impl AsRef<str>, expected_version: Option<u64>, value: &T, ttl_ms: Option<u64>) -> Result<KvCasResult, String> {
-        with_encoded(value, |bytes| self.compare_and_swap(key, expected_version, bytes, ttl_ms)).map_err(|e| e.to_string())?
+        with_encoded_str(value, |bytes| self.compare_and_swap(key, expected_version, bytes, ttl_ms))
       }
       pub fn get_str(&self, key: impl AsRef<str>) -> Result<Option<String>, String> {
         self.get(key)?.map(|b| String::from_utf8(b).map_err(|e| e.to_string())).transpose()
@@ -2006,30 +2001,22 @@ pub trait CordisPlugin {
 #[cfg(feature = "runtime")]
 #[doc(hidden)]
 pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), String> {
+  let fmt_err = |e: GuestError| format!("config decode failed: {e}");
   if config_bytes.is_empty() {
-    if let Ok(cfg) = decode::<P::Config>(config_bytes) {
-      return P::apply(cfg);
-    }
-    let cfg = config::decode_config_entries::<P::Config>(&[]).map_err(|e| format!("config decode failed: {e}"))?;
+    let cfg = decode::<P::Config>(config_bytes).or_else(|_| config::decode_config_entries::<P::Config>(&[])).map_err(fmt_err)?;
     return P::apply(cfg);
   }
-
   let raw_err = match decode::<P::Config>(config_bytes) {
     Ok(cfg) => return P::apply(cfg),
     Err(err) => err,
   };
-
   if let Ok(entries) = decode_bounded_with_depth::<Vec<WasmConfigEntry>>(config_bytes, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, MAX_CONFIG_DECODE_DEPTH) {
-    let cfg = config::decode_config_entries::<P::Config>(&entries).map_err(|e| format!("config decode failed: {e}"))?;
-    return P::apply(cfg);
+    return P::apply(config::decode_config_entries::<P::Config>(&entries).map_err(fmt_err)?);
   }
-
   if let Ok(wire_val) = decode_bounded_with_depth::<WireConfigValue>(config_bytes, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, MAX_CONFIG_DECODE_DEPTH) {
-    let cfg = config::decode_wire_config::<P::Config>(&wire_val).map_err(|e| format!("config decode failed: {e}"))?;
-    return P::apply(cfg);
+    return P::apply(config::decode_wire_config::<P::Config>(&wire_val).map_err(fmt_err)?);
   }
-
-  Err(format!("config decode failed: {raw_err}"))
+  Err(fmt_err(raw_err))
 }
 
 /// Convenient prelude re-exporting commonly used SDK items.
