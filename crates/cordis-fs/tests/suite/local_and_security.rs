@@ -10,7 +10,7 @@ use cordis_fs::local::safe_open::{
   open_file_nofollow_in, open_file_nofollow_in_dir,
 };
 use cordis_fs::local::watcher::{classify_event_kind, map_event_kind, merge_event_kind};
-use cordis_fs::{FileTimes, FsErrorCode, FsIntercept, FsPermissionSet, RemoveOptions, StatOptions, WatchEventKind, WatchFilter, WatchOptions, WriteOptions};
+use cordis_fs::{CopyOptions, EntryType, FileTimes, FsErrorCode, FsIntercept, FsPermissionSet, RemoveOptions, StatOptions, WatchEventKind, WatchFilter, WatchOptions, WriteOptions};
 use futures_util::StreamExt;
 use notify::event::{CreateKind, DataChange, EventKind, ModifyKind, RemoveKind, RenameMode};
 use std::path::Path;
@@ -252,4 +252,103 @@ async fn local_watcher_events_filtering_and_policy_confinement() {
 
   watcher.dispose();
   assert!(watcher.is_closed());
+}
+
+#[tokio::test]
+async fn local_fs_copy_policies_recursive_merge_and_fileref_lifecycle() {
+  let dir = TestDir::new("local-cp");
+  let fs = local_fs();
+
+  // Single-file conflict controls.
+  dir.write("src.txt", "fresh-content");
+  dir.write("dst.txt", "keep");
+  let (src_u, dst_u) = (dir.url("src.txt"), dir.url("dst.txt"));
+  assert_eq!(fs.copy_with(&src_u, &dst_u, CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap(), 0);
+  assert_eq!(fs.read_text(&dst_u).await.unwrap(), "keep");
+  assert_eq!(fs.copy_with(&src_u, &dst_u, CopyOptions { recursive: false, force: false, error_on_exist: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.read_text(&dst_u).await.unwrap(), "keep");
+  assert_eq!(fs.copy_with(&src_u, &dst_u, CopyOptions::default()).await.unwrap(), 13);
+  assert_eq!(fs.read_text(&dst_u).await.unwrap(), "fresh-content");
+
+  // Recursive directory merge into existing destination directory.
+  dir.write("tree_src/shared.txt", "src-ver");
+  dir.write("tree_src/nested/new.txt", "new");
+  dir.write("tree_dst/pre.txt", "pre-existing");
+  dir.write("tree_dst/shared.txt", "dst-ver");
+  let (ts_u, td_u) = (dir.url("tree_src"), dir.url("tree_dst"));
+
+  assert_eq!(fs.copy_with(&ts_u, &td_u, CopyOptions { recursive: true, force: false, error_on_exist: false }).await.unwrap(), 3);
+  assert_eq!(fs.read_text(dir.url("tree_dst/pre.txt")).await.unwrap(), "pre-existing");
+  assert_eq!(fs.read_text(dir.url("tree_dst/shared.txt")).await.unwrap(), "dst-ver");
+  assert_eq!(fs.read_text(dir.url("tree_dst/nested/new.txt")).await.unwrap(), "new");
+
+  assert_eq!(fs.copy_with(&ts_u, &td_u, CopyOptions { recursive: true, force: false, error_on_exist: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.copy_with(&ts_u, &td_u, CopyOptions { recursive: true, force: true, error_on_exist: false }).await.unwrap(), 10);
+  assert_eq!(fs.read_text(dir.url("tree_dst/shared.txt")).await.unwrap(), "src-ver");
+  assert_eq!(fs.read_text(dir.url("tree_dst/pre.txt")).await.unwrap(), "pre-existing");
+
+  // Directory-over-file and file-over-directory collisions fail cleanly.
+  dir.write("plain_file", "stay");
+  assert_eq!(fs.copy_with(&ts_u, dir.url("plain_file"), CopyOptions { recursive: true, force: true, error_on_exist: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.read_text(dir.url("plain_file")).await.unwrap(), "stay");
+  assert_eq!(fs.copy_with(&src_u, &td_u, CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap_err().code, FsErrorCode::IsADirectory);
+
+  // FileRef lifecycle methods and slice guards on LocalFs.
+  let fref = fs.file(&src_u).unwrap();
+  assert!(fref.exists().await.unwrap());
+  assert_eq!(fref.stat().await.unwrap().size, 13);
+  assert_eq!(fref.lstat().await.unwrap().entry_type, EntryType::File);
+
+  let sl = fref.slice(Some(0), Some(5));
+  assert_eq!(sl.copy(dir.url("nope.txt")).await.unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_eq!(sl.rename(dir.url("nope.txt")).await.unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_eq!(sl.remove().await.unwrap_err().code, FsErrorCode::InvalidPath);
+
+  let cp_u = dir.url("via_ref.txt");
+  assert_eq!(fref.copy(&cp_u).await.unwrap(), 13);
+  assert_eq!(fref.copy_with(&cp_u, CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap(), 0);
+  let moved = fs.file(&cp_u).unwrap().rename(dir.url("via_ref_moved.txt")).await.unwrap();
+  assert_eq!(moved.url(), &dir.url("via_ref_moved.txt"));
+  assert!(!fs.exists(&cp_u).await.unwrap());
+  assert_eq!(moved.text().await.unwrap(), "fresh-content");
+  moved.remove().await.unwrap();
+  assert!(!moved.exists().await.unwrap());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_confined_copy_and_merge_preserve_nofollow_safety() {
+  let root = TestDir::new("cp-conf-root");
+  let outside = TestDir::new("cp-conf-out");
+  let secret = outside.write("secret.txt", "untouched");
+  root.write("src/a.txt", "payload");
+  root.write("target.txt", "internal");
+  root.symlink(&secret, "dst_escape.txt");
+  root.symlink(outside.path(), "dst_escape_dir");
+  root.mkdir("real_dir");
+  root.symlink("real_dir", "internal_dir_link");
+  root.symlink("target.txt", "internal_file_link");
+
+  let fs = confined_local_fs(&root.url(""), FsPermissionSet::ALL);
+  let out_str = outside.path().to_string_lossy().to_string();
+
+  // Escaping destination symlink is blocked under both force: true and force: false.
+  for opts in [CopyOptions::default(), CopyOptions { recursive: false, force: false, error_on_exist: false }, CopyOptions { recursive: false, force: false, error_on_exist: true }] {
+    let err = fs.copy_with(root.url("src/a.txt"), root.url("dst_escape.txt"), opts).await.unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    assert!(!err.message.contains(&out_str));
+  }
+  assert_eq!(std::fs::read_to_string(&secret).unwrap(), "untouched");
+
+  // Recursive merge rejects escaping directory symlink and internal directory symlink (never follows symlink as merge dir).
+  let err_dir = fs.copy_with(root.url("src"), root.url("dst_escape_dir"), CopyOptions { recursive: true, force: true, error_on_exist: false }).await.unwrap_err();
+  assert!(matches!(err_dir.code, FsErrorCode::InterceptDenied | FsErrorCode::AlreadyExists));
+  assert!(!outside.join("a.txt").exists());
+  let err_int = fs.copy_with(root.url("src"), root.url("internal_dir_link/"), CopyOptions { recursive: true, force: true, error_on_exist: false }).await.unwrap_err();
+  assert_eq!(err_int.code, FsErrorCode::AlreadyExists);
+  assert!(!root.join("real_dir/a.txt").exists());
+
+  // Internal file symlink is skipped under force: false without modifying target.
+  assert_eq!(fs.copy_with(root.url("src/a.txt"), root.url("internal_file_link"), CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap(), 0);
+  assert_eq!(fs.read_text(root.url("target.txt")).await.unwrap(), "internal");
 }

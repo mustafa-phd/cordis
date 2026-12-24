@@ -95,6 +95,15 @@ fn ensure_trailing_slash(url: &mut Url) {
     url.set_path(&p);
   }
 }
+fn strip_trailing_slash(url: &Url) -> Url {
+  if is_trailing_dir(url) {
+    let mut u = url.clone();
+    u.set_path(url.path().trim_end_matches('/'));
+    u
+  } else {
+    url.clone()
+  }
+}
 fn strip_to_dir(url: &mut Url) {
   url.set_query(None);
   url.set_fragment(None);
@@ -267,9 +276,17 @@ pub mod entry {
     pub recursive: bool,
     pub force: bool,
   }
-  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+  #[serde(default)]
   pub struct CopyOptions {
     pub recursive: bool,
+    pub force: bool,
+    pub error_on_exist: bool,
+  }
+  impl Default for CopyOptions {
+    fn default() -> Self {
+      Self { recursive: false, force: true, error_on_exist: false }
+    }
   }
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
   #[serde(default)]
@@ -584,7 +601,7 @@ async fn resolve_write_target(
 
 pub mod provider {
   use super::{
-    DirEntry, FileTimes, FsError, FsPolicy, FsResult, ReadOptions, RealpathResult, ResolveAndStatResult, StatOptions, Stats, TransferOptions, WatchDisposer, Watcher, WriteResult,
+    CopyOptions, DirEntry, FileTimes, FsError, FsPolicy, FsResult, ReadOptions, RealpathResult, ResolveAndStatResult, StatOptions, Stats, TransferOptions, WatchDisposer, Watcher, WriteResult,
     append_encoded_segments, is_trailing_dir, split_parent_leaf,
   };
   use futures_util::{Stream, StreamExt, future::join_all, stream};
@@ -747,6 +764,9 @@ pub mod provider {
     fn copy(&self, src: Url, _d: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
       unsup(src, "copy")
     }
+    fn copy_with(&self, src: Url, dest: Url, opts: CopyOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
+      if opts.force { self.copy(src, dest, ctx) } else { unsup(src, "copy_with") }
+    }
     fn symlink(&self, _t: String, link: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       unsup(link, "symlink")
     }
@@ -856,6 +876,35 @@ impl FileRef {
   }
   pub async fn set_times(&self, times: FileTimes) -> FsResult<()> {
     self.fs.set_times(self.url.clone(), times).await
+  }
+  pub async fn stat(&self) -> FsResult<Stats> {
+    self.fs.stat(self.url.clone()).await
+  }
+  pub async fn lstat(&self) -> FsResult<Stats> {
+    self.fs.lstat(self.url.clone()).await
+  }
+  pub async fn exists(&self) -> FsResult<bool> {
+    self.fs.exists(self.url.clone()).await
+  }
+  pub async fn remove(&self) -> FsResult<()> {
+    self.remove_with(RemoveOptions::default()).await
+  }
+  pub async fn remove_with(&self, opts: RemoveOptions) -> FsResult<()> {
+    self.reject_slice("remove")?;
+    self.fs.remove_with(self.url.clone(), opts).await
+  }
+  pub async fn copy(&self, dest: impl Into<PathInput>) -> FsResult<u64> {
+    self.copy_with(dest, CopyOptions::default()).await
+  }
+  pub async fn copy_with(&self, dest: impl Into<PathInput>, opts: CopyOptions) -> FsResult<u64> {
+    self.reject_slice("copy")?;
+    self.fs.copy_with(self.url.clone(), dest, opts).await
+  }
+  pub async fn rename(&self, dest: impl Into<PathInput>) -> FsResult<FileRef> {
+    self.reject_slice("rename")?;
+    let to = self.fs.resolve(dest)?;
+    self.fs.rename(self.url.clone(), to.clone()).await?;
+    Ok(FileRef { fs: self.fs.clone(), url: to, range: None })
   }
 }
 impl fmt::Debug for FileRef {
@@ -2578,19 +2627,34 @@ impl Fs {
     let Ok(root) = conf_root(self.policy.as_deref(), &canon, url, FsPermissionSet::WRITE, op) else { return false };
     matches!(m.provider.stat(canon, false, &op_ctx(root)).await, Err(e) if e.code == FsErrorCode::NotFound)
   }
-  async fn prep_pair(&self, src: (&Mount, &Url, FsPermissionSet), dst: (&Mount, &Url, FsPermissionSet), op: &str, fl: bool) -> FsResult<(Url, Url, OpContext)> {
-    let cf = resolve_policy_url_with(self.policy.as_deref(), src.0, src.1, src.2, op, fl).await?;
-    let ct = resolve_policy_url_with(self.policy.as_deref(), dst.0, dst.1, dst.2, op, fl).await?;
+  async fn prep_pair(&self, src: (&Mount, &Url, FsPermissionSet), dst: (&Mount, &Url, FsPermissionSet), op: &str, fl: (bool, bool)) -> FsResult<(Url, Url, OpContext)> {
+    let cf = resolve_policy_url_with(self.policy.as_deref(), src.0, src.1, src.2, op, fl.0).await?;
+    let ct = resolve_policy_url_with(self.policy.as_deref(), dst.0, dst.1, dst.2, op, fl.1).await?;
     let ctx = OpContext::confined_pair(conf_root(self.policy.as_deref(), &cf, src.1, src.2, op)?, conf_root(self.policy.as_deref(), &ct, dst.1, dst.2, op)?);
     Ok((cf, ct, ctx))
   }
-  async fn copy_single(&self, from: &Url, to: &Url, sm: &Mount, dm: &Mount) -> FsResult<u64> {
+  async fn handle_copy_exist(&self, dm: &Mount, to: &Url, err: FsError, error_on_exist: bool) -> FsResult<u64> {
+    if dm.provider.supported_ops().stat {
+      match self.lstat(&strip_trailing_slash(to)).await {
+        Ok(st) if st.entry_type == EntryType::Directory => return Err(fserr(FsErrorCode::IsADirectory, to, "is a directory")),
+        Err(se) if se.code == FsErrorCode::InterceptDenied => return Err(se),
+        _ => {}
+      }
+    }
+    if error_on_exist { Err(err) } else { Ok(0) }
+  }
+  async fn copy_single(&self, from: &Url, to: &Url, sm: &Mount, dm: &Mount, opts: CopyOptions) -> FsResult<u64> {
     if sm.id == dm.id && sm.provider.supported_ops().copy {
-      let (cf, ct, ctx) = self.prep_pair((sm, from, FsPermissionSet::READ), (dm, to, FsPermissionSet::WRITE), "copy", true).await?;
-      return sm.provider.copy(cf, ct, &ctx).await.map_err(|e| redact_err_any(self.policy.as_deref(), e, &[(from, FsPermissionSet::READ), (to, FsPermissionSet::WRITE)], "copy"));
+      let (cf, ct, ctx) = self.prep_pair((sm, from, FsPermissionSet::READ), (dm, to, FsPermissionSet::WRITE), "copy", (true, opts.force)).await?;
+      match sm.provider.copy_with(cf, ct, opts, &ctx).await {
+        Ok(n) => return Ok(n),
+        Err(e) if !opts.force && e.code == FsErrorCode::NotSupported => {}
+        Err(e) => return Err(redact_err_any(self.policy.as_deref(), e, &[(from, FsPermissionSet::READ), (to, FsPermissionSet::WRITE)], "copy")),
+      }
     }
     let (sops, dops) = (sm.provider.supported_ops(), dm.provider.supported_ops());
-    if sops.read
+    if opts.force
+      && sops.read
       && dops.write
       && sops.stat
       && dops.stat
@@ -2606,6 +2670,15 @@ impl Fs {
       return Ok(sr.stats.size);
     }
     let rd = self.open_read(from, None, None)?.await?;
+    let use_exclusive = !opts.force && dm.provider.capabilities().exclusive;
+    if !opts.force && !use_exclusive && dops.stat {
+      match self.lstat(&strip_trailing_slash(to)).await {
+        Ok(st) if st.entry_type == EntryType::Directory => return Err(fserr(FsErrorCode::IsADirectory, to, "is a directory")),
+        Ok(_) => return if opts.error_on_exist { Err(fserr(FsErrorCode::AlreadyExists, to, "already exists")) } else { Ok(0) },
+        Err(e) if e.code == FsErrorCode::NotFound => {}
+        Err(e) => return Err(e),
+      }
+    }
     let cleanup = self.target_is_absent(dm, to, "copy").await;
     let total = Arc::new(AtomicU64::new(0));
     let cnt = Arc::clone(&total);
@@ -2615,7 +2688,11 @@ impl Fs {
       }
       item
     }));
-    if let Err(err) = self.write_source(to, WriteSource::Stream(counted), WriteOptions::default()).await {
+    let write_opts = WriteOptions { exclusive: use_exclusive, ..Default::default() };
+    if let Err(err) = self.write_source(to, WriteSource::Stream(counted), write_opts).await {
+      if !opts.force && err.code == FsErrorCode::AlreadyExists {
+        return self.handle_copy_exist(dm, to, err, opts.error_on_exist).await;
+      }
       if cleanup && !matches!(err.code, FsErrorCode::AlreadyExists | FsErrorCode::IsADirectory | FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied) {
         let _ = self.remove_with(to, RemoveOptions { recursive: false, force: true }).await;
       }
@@ -2659,9 +2736,9 @@ impl Fs {
           ensure(!Self::is_same_or_descendant(&sc, &dc), || inv_path(&to, format!("cannot copy {from} into {to}")))?;
         }
       }
-      return self.copy_tree(from, to, sm, dm).await;
+      return self.copy_tree(from, to, sm, dm, opts).await;
     }
-    self.copy_single(&from, &to, &sm, &dm).await
+    self.copy_single(&from, &to, &sm, &dm, opts).await
   }
   pub async fn symlink(&self, target: impl Into<String>, link: impl Into<PathInput>) -> FsResult<()> {
     let (target, u) = (target.into(), self.resolve(link)?);
@@ -2680,23 +2757,57 @@ impl Fs {
   pub async fn read_link(&self, p: impl Into<PathInput>) -> FsResult<String> {
     self.run_op(p, FsPermissionSet::READ, |o| o.read_link, "read_link", false, |p, c, ctx| p.read_link(c, ctx)).await
   }
-  fn copy_tree<'a>(&'a self, from: Url, to: Url, sm: Mount, dm: Mount) -> BoxFuture<'a, FsResult<u64>> {
+  fn copy_tree<'a>(&'a self, from: Url, to: Url, sm: Mount, dm: Mount, opts: CopyOptions) -> BoxFuture<'a, FsResult<u64>> {
     Box::pin(async move {
       let et = if sm.provider.supported_ops().stat { self.lstat(&from).await?.entry_type } else { EntryType::File };
       match et {
         EntryType::Directory => {
-          self.mkdir(&to).await?;
+          if opts.recursive && dm.provider.supported_ops().stat {
+            match self.lstat(&strip_trailing_slash(&to)).await {
+              Ok(st) if st.entry_type == EntryType::Directory => {}
+              Ok(_) => return Err(fserr(FsErrorCode::AlreadyExists, &to, "already exists")),
+              Err(e) if e.code == FsErrorCode::NotFound => match self.mkdir(&to).await {
+                Ok(()) => {}
+                Err(me) if me.code == FsErrorCode::AlreadyExists => {
+                  ensure(self.lstat(&strip_trailing_slash(&to)).await?.entry_type == EntryType::Directory, || me)?;
+                }
+                Err(me) => return Err(me),
+              },
+              Err(e) => return Err(e),
+            }
+          } else {
+            self.mkdir(&to).await?;
+          }
           let (mut sd, mut dd, mut total) = (from, to, 0u64);
           ensure_trailing_slash(&mut sd);
           ensure_trailing_slash(&mut dd);
           let mut entries = self.readdir_stream(&sd).await?;
           while let Some(ent) = entries.next().await.transpose()? {
-            total += self.copy_tree(resolve_path([ent.name.as_str()], Some(&sd))?, resolve_path([ent.name.as_str()], Some(&dd))?, sm.clone(), dm.clone()).await?;
+            total += self.copy_tree(resolve_path([ent.name.as_str()], Some(&sd))?, resolve_path([ent.name.as_str()], Some(&dd))?, sm.clone(), dm.clone(), opts).await?;
           }
           Ok(total)
         }
-        EntryType::Symlink if sm.provider.supported_ops().read_link && dm.provider.supported_ops().symlink => self.symlink(self.read_link(&from).await?, &to).await.map(|()| 0),
-        _ => self.copy_single(&from, &to, &sm, &dm).await,
+        EntryType::Symlink if sm.provider.supported_ops().read_link && dm.provider.supported_ops().symlink => {
+          let target = self.read_link(&from).await?;
+          match self.symlink(target.clone(), &to).await {
+            Ok(()) => Ok(0),
+            Err(e) if e.code == FsErrorCode::AlreadyExists => {
+              if dm.provider.supported_ops().stat && self.lstat(&strip_trailing_slash(&to)).await?.entry_type == EntryType::Directory {
+                return Err(fserr(FsErrorCode::IsADirectory, &to, "is a directory"));
+              }
+              if opts.force {
+                self.remove_with(&to, RemoveOptions { recursive: false, force: false }).await?;
+                self.symlink(target, &to).await.map(|()| 0)
+              } else if opts.error_on_exist {
+                Err(e)
+              } else {
+                Ok(0)
+              }
+            }
+            Err(e) => Err(e),
+          }
+        }
+        _ => self.copy_single(&from, &to, &sm, &dm, opts).await,
       }
     })
   }
@@ -2710,7 +2821,7 @@ impl Fs {
       let is_dir = sm.provider.supported_ops().stat && self.lstat(&from).await?.entry_type == EntryType::Directory;
       let cleanup = self.target_is_absent(&dm, &to, "rename").await;
       let res = async {
-        self.copy_tree(from.clone(), to.clone(), sm, dm).await?;
+        self.copy_tree(from.clone(), to.clone(), sm, dm, CopyOptions::default()).await?;
         self.remove_with(&from, RemoveOptions { recursive: is_dir, force: false }).await
       }
       .await;
@@ -2720,7 +2831,7 @@ impl Fs {
       return res;
     }
     sm.require_op(|o| o.rename, "rename", &from)?;
-    let (cf, ct, ctx) = self.prep_pair((&sm, &from, FsPermissionSet::WRITE), (&sm, &to, FsPermissionSet::WRITE), "rename", false).await?;
+    let (cf, ct, ctx) = self.prep_pair((&sm, &from, FsPermissionSet::WRITE), (&sm, &to, FsPermissionSet::WRITE), "rename", (false, false)).await?;
     sm.provider.rename(cf, ct, &ctx).await.map_err(|e| redact_err_any(self.policy.as_deref(), e, &[(&from, FsPermissionSet::WRITE), (&to, FsPermissionSet::WRITE)], "rename"))
   }
   pub async fn stat(&self, p: impl Into<PathInput>) -> FsResult<Stats> {
@@ -3126,9 +3237,9 @@ pub mod memory {
   //! Pure-Rust in-memory virtual filesystem provider for Cordis.
 
   use crate::{
-    BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, DirEntry, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsProvider, FsResult, MAX_LINKS,
-    OpContext, RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps, TransferOptions, WatchDisposer, WatchEvent, WatchEventKind, Watcher,
-    WriteResult, bytes_stream, clamp_range, ensure, ensure_trailing_slash, fserr, now_millis, percent_decode_segment, resolve_path,
+    BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, CopyOptions, DirEntry, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsProvider, FsResult,
+    MAX_LINKS, OpContext, RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps, TransferOptions, WatchDisposer, WatchEvent, WatchEventKind,
+    Watcher, WriteResult, bytes_stream, clamp_range, ensure, ensure_trailing_slash, fserr, now_millis, percent_decode_segment, resolve_path,
   };
   use cordis_core::lock::{read, write};
   use futures_util::{StreamExt, stream};
@@ -3688,7 +3799,10 @@ pub mod memory {
         })
       })
     }
-    fn copy(&self, src: Url, dest: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
+    fn copy(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
+      self.copy_with(src, dest, CopyOptions::default(), ctx)
+    }
+    fn copy_with(&self, src: Url, dest: Url, opts: CopyOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
       self.write_op(src, |sl, st| {
         let dl = locate(dest, self.quotas)?;
         sl.check_file(false)?;
@@ -3698,10 +3812,13 @@ pub mod memory {
         let NodeKind::File(ref bytes) = sn.kind else { return Err(fserr(FsErrorCode::IsADirectory, &sl.url, "is a directory")) };
         let (data, mode) = (bytes.clone(), sn.mode);
         st.root_mut(&dl.root, now_millis());
-        let d_segs = st.resolve(&dl.root, &dl.segs, &dl.url, FOLLOW_MISS, self.quotas)?;
+        let d_segs = st.resolve(&dl.root, &dl.segs, &dl.url, if opts.force { FOLLOW_MISS } else { NO_FOLLOW_MISS }, self.quotas)?;
         ensure(!d_segs.is_empty(), || fserr(FsErrorCode::IsADirectory, &dl.url, "is a directory"))?;
         let prev = st.get(&dl.root, &d_segs);
         ensure(!prev.is_some_and(Node::is_dir), || fserr(FsErrorCode::IsADirectory, &dl.url, "is a directory"))?;
+        if !opts.force && prev.is_some() {
+          return if opts.error_on_exist { Err(fserr(FsErrorCode::AlreadyExists, &dl.url, "already exists")) } else { Ok((0, Vec::new())) };
+        }
         let (pb, len) = (prev.map(Node::bytes), data.len() as u64);
         Ok((len, self.commit_file(st, &dl, &d_segs, data, (mode, false, pb))?.1))
       })

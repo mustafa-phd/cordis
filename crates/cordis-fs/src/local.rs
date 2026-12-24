@@ -294,9 +294,9 @@ mod imp {
     watcher::watch_path,
   };
   use crate::{
-    ATOMIC_RENAME_RETRIES, ATOMIC_TEMP_ATTEMPTS, BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntry, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsProvider,
-    FsResult, MAX_LINKS, OpContext, RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, Stats, SupportedOps, TransferOptions, WatchDisposer, Watcher, WriteResult, ensure,
-    ensure_trailing_slash, fserr, next_temp_name, rename_retry_delay_ms, validate_atomic_target, validate_write_opts,
+    ATOMIC_RENAME_RETRIES, ATOMIC_TEMP_ATTEMPTS, BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, CopyOptions, DirEntry, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode,
+    FsProvider, FsResult, MAX_LINKS, OpContext, RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, Stats, SupportedOps, TransferOptions, WatchDisposer, Watcher,
+    WriteResult, ensure, ensure_trailing_slash, fserr, next_temp_name, rename_retry_delay_ms, validate_atomic_target, validate_write_opts,
   };
   #[cfg(unix)]
   use cap_std::fs::MetadataExt as CapMetadataExt;
@@ -959,9 +959,21 @@ mod imp {
       None => std::fs::rename(src.0, dst.0).map_err(|e| io_err(e, src.2, Op::DirMut)),
     }
   }
-  fn copy_sync(src: &Path, dst: &Path, s_root: Option<&Path>, d_root: Option<&Path>, cache: Option<&RootCache>, su: &Url, du: &Url) -> FsResult<u64> {
-    let (mut r, sm) = open_local(src, s_root, cache, su, Op::Read, SafeOpenOptions::read_only(), None)?;
-    let (mut w, dm) = open_local(dst, d_root, cache, du, Op::Mut, SafeOpenOptions { write: true, create: true, ..Default::default() }, None)?;
+  fn copy_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>, opts: CopyOptions) -> FsResult<u64> {
+    let (mut r, sm) = open_local(src.0, src.1, cache, src.2, Op::Read, SafeOpenOptions::read_only(), None)?;
+    let spec = SafeOpenOptions { write: true, create: opts.force, create_new: !opts.force, ..Default::default() };
+    let (mut w, dm) = match open_local(dst.0, dst.1, cache, dst.2, Op::Mut, spec, None) {
+      Ok(pair) => pair,
+      Err(e) if !opts.force && e.code == FsErrorCode::AlreadyExists => {
+        match stat_sync(dst.0, dst.1, cache, false, false, dst.2) {
+          Ok(st) if st.entry_type == EntryType::Directory => return Err(is_dir_err(dst.2)),
+          Err(se) if se.code == FsErrorCode::InterceptDenied => return Err(se),
+          _ => {}
+        }
+        return if opts.error_on_exist { Err(e) } else { Ok(0) };
+      }
+      Err(e) => return Err(e),
+    };
     #[cfg(unix)]
     if sm.dev() == dm.dev() && sm.ino() == dm.ino() {
       return Ok(sm.len());
@@ -969,15 +981,15 @@ mod imp {
     #[cfg(not(unix))]
     {
       let _ = dm;
-      if let (Ok(sc), Ok(dc)) = (std::fs::canonicalize(src), std::fs::canonicalize(dst))
+      if let (Ok(sc), Ok(dc)) = (std::fs::canonicalize(src.0), std::fs::canonicalize(dst.0))
         && sc == dc
       {
         return Ok(sm.len());
       }
     }
-    w.set_len(0).map_err(|e| err_for(d_root.is_some(), e, du, Op::Mut))?;
-    let n = io::copy(&mut r, &mut w).map_err(|e| err_for(d_root.is_some(), e, du, Op::Mut))?;
-    w.set_permissions(sm.permissions()).map_err(|e| err_for(d_root.is_some(), e, du, Op::Mut))?;
+    w.set_len(0).map_err(|e| err_for(dst.1.is_some(), e, dst.2, Op::Mut))?;
+    let n = io::copy(&mut r, &mut w).map_err(|e| err_for(dst.1.is_some(), e, dst.2, Op::Mut))?;
+    w.set_permissions(sm.permissions()).map_err(|e| err_for(dst.1.is_some(), e, dst.2, Op::Mut))?;
     Ok(n)
   }
   fn validate_symlink_target_confined(root: &Path, canon_root: &Path, link_rel: &Path, target: &str, url: &Url) -> FsResult<()> {
@@ -1630,12 +1642,15 @@ mod imp {
       })
     }
     fn copy(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
+      self.copy_with(src, dest, CopyOptions::default(), ctx)
+    }
+    fn copy_with(&self, src: Url, dest: Url, opts: CopyOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
       let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
       Box::pin(async move {
         let ((fp, ft), (tp, tt)) = (to_path(&src)?, to_path(&dest)?);
         assert_file(ft, &src)?;
         assert_file(tt, &dest)?;
-        spawn_fs(move || copy_sync(&fp, &tp, ctx.primary_root(), ctx.secondary_root(), Some(&roots), &src, &dest)).await
+        spawn_fs(move || copy_sync((&fp, ctx.primary_root(), &src), (&tp, ctx.secondary_root(), &dest), Some(&roots), opts)).await
       })
     }
     fn symlink(&self, target: String, link: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
