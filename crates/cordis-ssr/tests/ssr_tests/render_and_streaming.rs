@@ -1689,3 +1689,24 @@ async fn island_runtime_js_late_registration_disconnect_margin_and_streaming() {
   let output = std::process::Command::new("node").arg("-e").arg(ISLAND_RUNTIME_VM_TEST_JS).env("CORDIS_RUNTIME_JS", runtime_js).output().expect("spawn node");
   assert!(output.status.success(), "node runtime test failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }
+
+#[test]
+fn try_generate_csp_nonce_and_render_head_elements_sanitization() {
+  let a = try_generate_csp_nonce().expect("CSPRNG nonce");
+  let b = try_generate_csp_nonce().expect("second CSPRNG nonce");
+  assert_eq!(a.len(), 22);
+  assert_eq!(b.len(), 22);
+  assert_ne!(a, b);
+  assert!(a.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')));
+
+  let rendered = render_head_elements(&[
+    HeadElement::Meta { name: "description".into(), content: "a\"b<c>".into() },
+    HeadElement::Link { rel: "stylesheet".into(), href: "javascript:alert(1)".into() },
+    HeadElement::Link { rel: "canonical".into(), href: "https://example.com/a&b".into() },
+    HeadElement::Style("body{color:red}</style><script>x</script>".into()),
+  ]);
+  assert_eq!(
+    rendered,
+    "<meta name=\"description\" content=\"a&quot;b&lt;c&gt;\"><link rel=\"stylesheet\" href=\"about:blank\"><link rel=\"canonical\" href=\"https://example.com/a&amp;b\"><style>body{color:red}<\\/style><script>x<\\/script></style>"
+  );
+}
