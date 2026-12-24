@@ -17,19 +17,29 @@ const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
 
 #[test]
 fn emits_draft_2020_12_root_metadata_and_primitives() {
-  let any_plain = SchemaType::Any.to_json_schema(None, None);
-  assert_eq!(any_plain, ConfigValue::object(vec![("$schema".into(), ConfigValue::String(DRAFT_2020_12.into()))]));
+  let bool_plain = SchemaType::Boolean.to_json_schema(None, None);
+  assert_eq!(bool_plain, ConfigValue::object(vec![("$schema".into(), ConfigValue::String(DRAFT_2020_12.into())), ("type".into(), ConfigValue::String("boolean".into()))]));
 
-  let any_titled = SchemaType::Any.to_json_schema(Some("AnyConfig"), None);
-  assert_eq!(any_titled, ConfigValue::object(vec![("$schema".into(), ConfigValue::String(DRAFT_2020_12.into())), ("title".into(), ConfigValue::String("AnyConfig".into()))]));
-
-  let null_desc = SchemaType::Null.to_json_schema(None, Some("Must be null"));
+  let bool_titled = SchemaType::Boolean.to_json_schema(Some("FlagConfig"), None);
   assert_eq!(
-    null_desc,
+    bool_titled,
     ConfigValue::object(vec![
       ("$schema".into(), ConfigValue::String(DRAFT_2020_12.into())),
-      ("description".into(), ConfigValue::String("Must be null".into())),
-      ("type".into(), ConfigValue::String("null".into())),
+      ("title".into(), ConfigValue::String("FlagConfig".into())),
+      ("type".into(), ConfigValue::String("boolean".into())),
+    ])
+  );
+
+  let opt_desc = SchemaType::Optional { inner: Box::new(SchemaType::Boolean) }.to_json_schema(None, Some("Optional toggle"));
+  assert_eq!(
+    opt_desc,
+    ConfigValue::object(vec![
+      ("$schema".into(), ConfigValue::String(DRAFT_2020_12.into())),
+      ("description".into(), ConfigValue::String("Optional toggle".into())),
+      (
+        "anyOf".into(),
+        ConfigValue::Array(vec![ConfigValue::object(vec![("type".into(), ConfigValue::String("boolean".into()))]), ConfigValue::object(vec![("type".into(), ConfigValue::String("null".into()))]),]),
+      ),
     ])
   );
 
@@ -136,7 +146,7 @@ fn emits_object_strict_lenient_required_defaults_and_descriptions() {
     .with_description("Bind hostname")
     .field_with_default("port", s_u16(), ConfigValue::Int(8080))
     .with_description("TCP listening port")
-    .field("extra", SchemaType::Any, false)
+    .field("extra", SchemaType::object().lenient().build(), false)
     .with_default(ConfigValue::object(vec![("enabled".into(), ConfigValue::Bool(true))]))
     .with_description("Arbitrary extension payload")
     .build();
@@ -166,7 +176,8 @@ fn emits_object_strict_lenient_required_defaults_and_descriptions() {
   assert_eq!(port.get("default"), Some(&ConfigValue::Int(8080)));
 
   let extra = props.get("extra").expect("extra property");
-  assert_eq!(extra.get("type"), None);
+  assert_eq!(extra.get("type"), Some(&ConfigValue::String("object".into())));
+  assert_eq!(extra.get("additionalProperties"), None);
   assert_eq!(extra.get("description"), Some(&ConfigValue::String("Arbitrary extension payload".into())));
   assert_eq!(extra.get("default"), Some(&ConfigValue::object(vec![("enabled".into(), ConfigValue::Bool(true))])));
 
@@ -195,7 +206,7 @@ fn emits_complex_nested_schema_and_round_trips_postcard() {
     .field(
       "targets",
       SchemaType::Array {
-        items: Box::new(SchemaType::Union { variants: vec![s_str(), SchemaType::Union { variants: vec![SchemaType::Null, SchemaType::Object { fields: BTreeMap::new(), strict: true }] }] }),
+        items: Box::new(SchemaType::Union { variants: vec![s_str(), SchemaType::Optional { inner: Box::new(SchemaType::Object { fields: BTreeMap::new(), strict: true }) }] }),
         max_items: Some(10),
       },
       true,
