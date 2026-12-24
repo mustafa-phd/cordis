@@ -338,6 +338,13 @@ mod pqc_tests {
     let legacy_rt = TrustStore::from_postcard(&legacy_wire).unwrap();
     assert!(legacy_rt.contains(&id1) && legacy_rt.is_revoked(&id2));
     assert!(TrustStore::from_postcard(kp1.public_key().as_bytes()).unwrap().contains(&id1));
+    // Single postcard-encoded MlDsa65PublicKey (leading varint 1952 > DEFAULT_MAX_TRUST_STORE_KEYS) must still decode.
+    let single_pk_wire = encode_postcard(kp1.public_key()).unwrap();
+    assert!(TrustStore::from_postcard(&single_pk_wire).unwrap().contains(&id1));
+    // Oversized trust store key count (varint 1025 with >=1025 remaining bytes) must fail closed in O(1) with LimitExceeded.
+    let mut oversized_keys = vec![0x81u8, 0x08]; // varint 1025
+    oversized_keys.resize(2 + 1025, 0);
+    assert_eq!(TrustStore::from_postcard(&oversized_keys), Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, actual: 1025 }));
     assert!(serde_json::from_str::<TrustStore>(&serde_json::to_string(&store).unwrap()).is_ok());
     assert!(serde_json::from_str::<TrustStore>("[[]]").is_err());
 
@@ -508,18 +515,48 @@ fn ledger_checkpoint_sign_verify_trust_store_and_tamper() {
   assert!(ledger.verify_checkpoint(&rt, kp.public_key()).is_ok());
 
   let mut store = TrustStore::new();
+  // Untrusted key rejected before trusting.
+  assert!(matches!(rt.verify_signature_with_trust_store_at(&store, 150), Err(IntegrityError::UntrustedKey(_))));
+  assert!(matches!(ledger.verify_checkpoint_with_trust_store_at(&rt, &store, 150), Err(IntegrityError::UntrustedKey(_))));
+
   store.insert_with_window(kp.public_key().clone(), Some(100), Some(200)).unwrap();
-  assert!(ledger.verify_checkpoint_with_trust_store_at(&rt, &store, 150).is_ok());
-  assert!(matches!(ledger.verify_checkpoint_with_trust_store_at(&rt, &store, 250), Err(IntegrityError::Expired { .. })));
-  assert!(rt.verify_signature_with_trust_store_at(&store, 150).is_ok());
+  // Boundary and interior timestamps: not-yet-valid, valid [100, 200], expired.
+  assert!(matches!(rt.verify_signature_with_trust_store_at(&store, 99), Err(IntegrityError::NotYetValid { not_before: 100, now: 99, .. })));
+  assert!(matches!(ledger.verify_checkpoint_with_trust_store_at(&rt, &store, 99), Err(IntegrityError::NotYetValid { not_before: 100, now: 99, .. })));
+  for valid_ts in [100, 150, 200] {
+    assert!(rt.verify_signature_with_trust_store_at(&store, valid_ts).is_ok());
+    assert!(ledger.verify_checkpoint_with_trust_store_at(&rt, &store, valid_ts).is_ok());
+  }
+  assert!(matches!(rt.verify_signature_with_trust_store_at(&store, 201), Err(IntegrityError::Expired { expires_at: 200, now: 201, .. })));
+  assert!(matches!(ledger.verify_checkpoint_with_trust_store_at(&rt, &store, 201), Err(IntegrityError::Expired { expires_at: 200, now: 201, .. })));
+
+  // Non-_at trust-store helpers enforce real-clock expiration on native targets and fail closed on wasm32.
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    assert!(matches!(rt.verify_signature_with_trust_store(&store), Err(IntegrityError::Expired { expires_at: 200, .. })));
+    assert!(matches!(ledger.verify_checkpoint_with_trust_store(&rt, &store), Err(IntegrityError::Expired { expires_at: 200, .. })));
+    assert!(matches!(ledger.verify_extends_checkpoint_with_trust_store(&rt, &store), Err(IntegrityError::Expired { expires_at: 200, .. })));
+    assert!(matches!(ledger.verify_checkpoint_continuity_with_trust_store(&rt, &rt, &store), Err(IntegrityError::Expired { expires_at: 200, .. })));
+    let unbounded = TrustStore::new().with_key(kp.public_key().clone());
+    assert!(rt.verify_signature_with_trust_store(&unbounded).is_ok());
+    assert!(ledger.verify_checkpoint_with_trust_store(&rt, &unbounded).is_ok());
+  }
+  #[cfg(target_arch = "wasm32")]
+  {
+    assert!(matches!(rt.verify_signature_with_trust_store(&store), Err(IntegrityError::ClockUnavailable(_))));
+    assert!(matches!(ledger.verify_checkpoint_with_trust_store(&rt, &store), Err(IntegrityError::ClockUnavailable(_))));
+    assert!(matches!(ledger.verify_extends_checkpoint_with_trust_store(&rt, &store), Err(IntegrityError::ClockUnavailable(_))));
+    assert!(matches!(ledger.verify_checkpoint_continuity_with_trust_store(&rt, &rt, &store), Err(IntegrityError::ClockUnavailable(_))));
+  }
+
+  // Revoking key rejects both signature and checkpoint verification.
+  store.revoke(kp.public_key().key_id());
+  assert!(matches!(rt.verify_signature_with_trust_store_at(&store, 150), Err(IntegrityError::RevokedKey(_))));
+  assert!(matches!(ledger.verify_checkpoint_with_trust_store_at(&rt, &store, 150), Err(IntegrityError::RevokedKey(_))));
 
   // Appending to ledger invalidates checkpoint count match.
   ledger.append("next", blake3_hash(b"v2"));
   assert!(matches!(ledger.verify_checkpoint(&rt, kp.public_key()), Err(IntegrityError::SequenceMismatch { .. })));
-
-  // Revoking key rejects checkpoint.
-  store.revoke(kp.public_key().key_id());
-  assert!(matches!(rt.verify_signature_with_trust_store_at(&store, 150), Err(IntegrityError::RevokedKey(_))));
 }
 
 #[cfg(all(feature = "ledger", feature = "pqc"))]
