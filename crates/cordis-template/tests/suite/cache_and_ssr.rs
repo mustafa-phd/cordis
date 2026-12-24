@@ -2929,3 +2929,158 @@ fn template_request_serde_and_postcard_round_trip() {
   let json_decoded: TemplateRequest = serde_json::from_str(&json).expect("deserialize TemplateRequest from JSON");
   assert_eq!(json_decoded, req);
 }
+
+#[tokio::test]
+async fn resolved_cache_invalidate_paths_batches_across_all_shards_and_clears_scoped_and_all() {
+  use cordis_core::CallableService;
+
+  let (app, svc) = start_template_service().await;
+  svc.register_template("ns_a/shared/Badge.cordis", "<span>v1</span>").unwrap();
+  svc.register_template("ns_a/pages/unaffected.cordis", "<p>static</p>").unwrap();
+
+  let page_count = 64usize;
+  for i in 0..page_count {
+    let path = format!("ns_a/pages/p{i}.cordis");
+    let src = format!("---\nimport Badge from \"../shared/Badge.cordis\";\n---\n<div data-i=\"{i}\"><Badge /></div>");
+    svc.register_template(&path, &src).unwrap();
+  }
+
+  let scoped_ctx = app.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("ns_a".into()) });
+  let scoped_svc = scoped_ctx.get_service::<TemplateService>().unwrap();
+  let empty = HashMap::new();
+
+  // Populate unscoped shards, scoped shards, and resolved.all across all 32 shards.
+  for i in 0..page_count {
+    let full = format!("ns_a/pages/p{i}.cordis");
+    let rel = format!("pages/p{i}.cordis");
+    let expected = format!("<div data-i=\"{i}\"><span>v1</span></div>");
+    assert_eq!(svc.render(&full, &empty).unwrap().html, expected);
+    assert_eq!(scoped_svc.invoke(&scoped_svc, TemplateRequest { path: rel, props: HashMap::new() }).unwrap().html, expected);
+  }
+  assert_eq!(svc.render("ns_a/pages/unaffected.cordis", &empty).unwrap().html, "<p>static</p>");
+  assert_eq!(scoped_svc.invoke(&scoped_svc, TemplateRequest { path: "pages/unaffected.cordis".into(), props: HashMap::new() }).unwrap().html, "<p>static</p>");
+  assert!(svc.cache().read().unwrap().scoped_resolved_max_shard_len() >= 2, "expected multiple scoped paths per shard across 64+ pages");
+  let all_v1 = svc.render_context();
+  assert_eq!(render_to_string(&compile("<Badge />"), &empty, &all_v1).unwrap(), "<span>v1</span>");
+
+  // Reloading the shared dependency invalidates all 64 dependent pages across all shards in one batched pass.
+  svc.register_template("ns_a/shared/Badge.cordis", "<span>v2</span>").unwrap();
+  assert!(svc.cache().read().unwrap().scoped_resolved_max_shard_len() <= 1, "expected all 64 dependent scoped entries evicted, leaving at most the unaffected page");
+
+  for i in 0..page_count {
+    let full = format!("ns_a/pages/p{i}.cordis");
+    let rel = format!("pages/p{i}.cordis");
+    let expected = format!("<div data-i=\"{i}\"><span>v2</span></div>");
+    assert_eq!(svc.render(&full, &empty).unwrap().html, expected);
+    assert_eq!(scoped_svc.invoke(&scoped_svc, TemplateRequest { path: rel, props: HashMap::new() }).unwrap().html, expected);
+  }
+  assert_eq!(svc.render("ns_a/pages/unaffected.cordis", &empty).unwrap().html, "<p>static</p>");
+  let all_v2 = svc.render_context();
+  assert_eq!(render_to_string(&compile("<Badge />"), &empty, &all_v2).unwrap(), "<span>v2</span>");
+
+  app.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn concurrent_resolve_graph_and_invalidation_never_caches_stale_entries() {
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  let (app, svc) = start_template_service().await;
+  svc.register_template("shared/Leaf.cordis", "<em>v0</em>").unwrap();
+  for i in 0..8usize {
+    let src = format!("---\nimport Leaf from \"../shared/Leaf.cordis\";\n---\n<p data-p=\"{i}\"><Leaf /></p>");
+    svc.register_template(format!("pages/p{i}.cordis"), &src).unwrap();
+  }
+
+  let done = Arc::new(AtomicBool::new(false));
+  let mut readers = Vec::new();
+  for tid in 0..4usize {
+    let svc_r = svc.clone();
+    let done_r = Arc::clone(&done);
+    readers.push(std::thread::spawn(move || {
+      let empty = HashMap::new();
+      let mut iter = 0usize;
+      while !done_r.load(Ordering::Acquire) {
+        let idx = (tid + iter) % 8;
+        let path = format!("pages/p{idx}.cordis");
+        let html = svc_r.render(&path, &empty).unwrap().html;
+        assert!(html.starts_with(&format!("<p data-p=\"{idx}\"><em>v")) && html.ends_with("</em></p>"), "unexpected rendered HTML: {html}");
+        let _ = svc_r.render_context();
+        iter += 1;
+      }
+    }));
+  }
+
+  for rev in 1..=40usize {
+    svc.register_template("shared/Leaf.cordis", &format!("<em>v{rev}</em>")).unwrap();
+    std::thread::yield_now();
+  }
+  done.store(true, Ordering::Release);
+  for h in readers {
+    h.join().expect("reader thread must not panic");
+  }
+
+  let empty = HashMap::new();
+  for i in 0..8usize {
+    assert_eq!(svc.render(format!("pages/p{i}.cordis"), &empty).unwrap().html, format!("<p data-p=\"{i}\"><em>v40</em></p>"));
+  }
+  let all_ctx = svc.render_context();
+  assert_eq!(render_to_string(&compile("<Leaf />"), &empty, &all_ctx).unwrap(), "<em>v40</em>");
+
+  app.fiber().dispose().await.unwrap();
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test(flavor = "current_thread")]
+async fn server_mount_offloads_resolve_and_render_off_async_worker() {
+  use std::sync::{Mutex, mpsc};
+  use std::time::Duration;
+
+  use cordis_template::{mount_template_route, mount_template_stream_route};
+
+  use crate::{inject_bytes, inject_stream, start_server_with_templates};
+
+  let (ctx, server, svc) = start_server_with_templates(None).await;
+  svc.register_template("shared/Fast.cordis", "<p>fast</p>").unwrap();
+  svc.register_template("pages/Gated.cordis", "<p>{gate()}</p>").unwrap();
+
+  let _r_fast = mount_template_route(&ctx, "/fast", "shared/Fast.cordis", |_| HashMap::new()).unwrap();
+  let _r_buf = mount_template_route(&ctx, "/gated-buf", "pages/Gated.cordis", |_| HashMap::new()).unwrap();
+  let _r_stream = mount_template_stream_route(&ctx, "/gated-stream", "pages/Gated.cordis", |_| HashMap::new()).unwrap();
+
+  for (path, is_stream) in [("/gated-buf", false), ("/gated-stream", true)] {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+    let entered_cell = Mutex::new(Some(entered_tx));
+    let release_cell = Mutex::new(Some(release_rx));
+
+    svc.register_host_fn("gate", move |_| {
+      if let Some(tx) = entered_cell.lock().unwrap().take() {
+        let _ = tx.send(());
+      }
+      if let Some(rx) = release_cell.lock().unwrap().take() {
+        rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "gate timed out".to_owned())?;
+      }
+      Ok(TemplateValue::from("released"))
+    });
+
+    let server_bg = server.clone();
+    let gated_task = tokio::spawn(async move { if is_stream { inject_stream(&server_bg, path).await } else { inject_bytes(&server_bg, path).await } });
+
+    // Wait on the single-threaded Tokio worker for `gate()` to start inside spawn_blocking.
+    tokio::time::timeout(Duration::from_secs(2), entered_rx).await.expect("gated route must enter host fn without deadlocking current_thread runtime").expect("entered channel closed");
+
+    // While `/gated-*` is blocked inside `gate()`, the single async worker must still serve `/fast` immediately.
+    let (fast_status, _, fast_body) = tokio::time::timeout(Duration::from_secs(2), inject_bytes(&server, "/fast")).await.expect("async worker must not be blocked by mounted template render");
+    assert_eq!((fast_status, fast_body.as_str()), (200, "<p>fast</p>"));
+
+    // Release the blocking render and verify the gated route finishes cleanly.
+    release_tx.send(()).expect("release gate");
+    let (status, _, body) = tokio::time::timeout(Duration::from_secs(2), gated_task).await.expect("gated route timed out").expect("gated task panicked");
+    assert_eq!((status, body.as_str()), (200, "<p>released</p>"));
+  }
+
+  ctx.fiber().dispose().await.unwrap();
+}
