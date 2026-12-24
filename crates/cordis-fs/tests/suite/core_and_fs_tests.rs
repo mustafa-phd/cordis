@@ -1029,4 +1029,164 @@ mod async_fs_tests {
     w4.dispose();
     assert!(rec4.iter().all(|e| !e.url.as_str().contains("/self_loop/") && !e.url.as_str().contains("/parent_loop/")));
   }
+
+  #[cfg(feature = "memory")]
+  #[tokio::test]
+  async fn readdir_stream_bounded_local_memory_and_policy() {
+    use futures_util::StreamExt;
+
+    let (mfs, _) = crate::common::mem_fs();
+    mfs.mkdir("memory:///dir/sub", MkdirOptions { recursive: true }).await.unwrap();
+    mfs.write_file("memory:///dir/a.txt", "a", WriteOptions::default()).await.unwrap();
+    mfs.write_file("memory:///dir/b.txt", "b", WriteOptions::default()).await.unwrap();
+
+    let mut st = mfs.readdir_stream("memory:///dir").await.unwrap();
+    let mut names = Vec::new();
+    while let Some(ent) = st.next().await.transpose().unwrap() {
+      names.push((ent.name, ent.entry_type));
+    }
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(names, vec![("a.txt".into(), EntryType::File), ("b.txt".into(), EntryType::File), ("sub".into(), EntryType::Directory)]);
+
+    assert_err(mfs.readdir_stream("memory:///missing").await, FsErrorCode::NotFound);
+    assert_err(mfs.readdir_stream("memory:///dir/a.txt").await, FsErrorCode::NotADirectory);
+    assert_err(mfs.readdir_stream("opaque:not-hierarchical").await, FsErrorCode::InvalidPath);
+
+    let denied_fs = mfs.with_intercept(FsIntercept::allow("memory:///other/", FsPermissionSet::READ)).unwrap();
+    assert_err(denied_fs.readdir_stream("memory:///dir").await, FsErrorCode::InterceptDenied);
+
+    #[cfg(feature = "local")]
+    {
+      let dir = crate::common::TempDir::new("readdir-stream-bounded");
+      dir.mkdir("many");
+      for i in 0..300 {
+        dir.write(format!("many/entry-{i:03}.txt"), b"x");
+      }
+      dir.write("plain.txt", b"file");
+
+      let lfs = crate::common::local_fs();
+      let mut stream = lfs.readdir_stream(dir.url("many")).await.unwrap();
+      let first = stream.next().await.expect("at least one entry").unwrap();
+      assert!(first.name.starts_with("entry-") && first.entry_type == EntryType::File);
+      drop(stream);
+
+      assert_err(lfs.readdir_stream(dir.url("does-not-exist")).await, FsErrorCode::NotFound);
+      assert_err(lfs.readdir_stream(dir.url("plain.txt")).await, FsErrorCode::NotADirectory);
+
+      // Cross-mount rename exercises streaming copy_tree
+      let hybrid = Fs::new();
+      hybrid.mount("file:", Arc::new(cordis_fs::LocalFs::new())).unwrap().detach();
+      hybrid.mount("memory:", Arc::new(MemoryFs::new())).unwrap().detach();
+      dir.mkdir("tree/nested");
+      dir.write("tree/root.txt", b"root-val");
+      dir.write("tree/nested/leaf.txt", b"leaf-val");
+      hybrid.rename(dir.url("tree"), "memory:///moved_tree").await.unwrap();
+      assert_eq!(hybrid.read_text("memory:///moved_tree/root.txt", None).await.unwrap(), "root-val");
+      assert_eq!(hybrid.read_text("memory:///moved_tree/nested/leaf.txt", None).await.unwrap(), "leaf-val");
+    }
+  }
+
+  #[cfg(feature = "memory")]
+  #[tokio::test]
+  async fn mkdtemp_concurrent_retry_exhaustion_and_policy() {
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CollidingMkdirProvider {
+      inner: Arc<MemoryFs>,
+      fail_count: AtomicUsize,
+      remaining_collisions: AtomicUsize,
+    }
+    impl FsProvider for CollidingMkdirProvider {
+      fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+      }
+      fn supported_ops(&self) -> SupportedOps {
+        self.inner.supported_ops()
+      }
+      fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
+        self.inner.stat(url, follow, ctx)
+      }
+      fn mkdir(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+        self.fail_count.fetch_add(1, Ordering::SeqCst);
+        let rem = self.remaining_collisions.load(Ordering::SeqCst);
+        if rem > 0 && self.remaining_collisions.compare_exchange(rem, rem - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+          return Box::pin(async move { Err(FsError::new(FsErrorCode::AlreadyExists, Some(url), "simulated collision")) });
+        }
+        self.inner.mkdir(url, recursive, ctx)
+      }
+    }
+
+    // 1. Concurrent mkdtemp on MemoryFs (both leaf-prefix and trailing-slash forms)
+    let (mfs, _) = crate::common::mem_fs();
+    mfs.mkdir("memory:///work", MkdirOptions::default()).await.unwrap();
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+      let fs = mfs.clone();
+      handles.push(tokio::spawn(async move { fs.mkdtemp("memory:///work/app-").await.unwrap() }));
+    }
+    for _ in 0..8 {
+      let fs = mfs.clone();
+      handles.push(tokio::spawn(async move { fs.mkdtemp("memory:///work/").await.unwrap() }));
+    }
+    let mut created = HashSet::new();
+    for h in handles {
+      let url = h.await.unwrap();
+      assert!(url.as_str().ends_with('/'), "mkdtemp must return trailing slash: {url}");
+      assert!(url.as_str().starts_with("memory:///work/"));
+      assert_eq!(mfs.stat(&url, StatOptions::default()).await.unwrap().entry_type, EntryType::Directory);
+      assert!(created.insert(url), "concurrent mkdtemp produced duplicate URL");
+    }
+    assert_eq!(created.len(), 24);
+
+    // Non-hierarchical URL and missing parent fail immediately
+    assert_err(mfs.mkdtemp("opaque:foo").await, FsErrorCode::InvalidPath);
+    assert_err(mfs.mkdtemp("memory:///missing_parent/app-").await, FsErrorCode::NotFound);
+
+    // Policy write denial
+    let ro = mfs.with_intercept(FsIntercept::allow("memory:///work/", FsPermissionSet::READ)).unwrap();
+    assert_err(ro.mkdtemp("memory:///work/app-").await, FsErrorCode::InterceptDenied);
+
+    // 2. Retry on AlreadyExists succeeds
+    let mem_retry = Arc::new(MemoryFs::new());
+    let prov_retry = Arc::new(CollidingMkdirProvider { inner: mem_retry, fail_count: AtomicUsize::new(0), remaining_collisions: AtomicUsize::new(3) });
+    let fs_retry = Fs::new();
+    fs_retry.mount("mem:", Arc::clone(&prov_retry) as Arc<dyn FsProvider>).unwrap().detach();
+    let dir_u = fs_retry.mkdtemp("mem:///stage-").await.unwrap();
+    assert!(dir_u.as_str().starts_with("mem:///stage-") && dir_u.as_str().ends_with('/'));
+    assert_eq!(prov_retry.fail_count.load(Ordering::SeqCst), 4);
+    assert_eq!(fs_retry.stat(&dir_u, StatOptions::default()).await.unwrap().entry_type, EntryType::Directory);
+
+    // 3. Exhausting all 16 attempts returns AlreadyExists
+    let mem_ex = Arc::new(MemoryFs::new());
+    let prov_ex = Arc::new(CollidingMkdirProvider { inner: mem_ex, fail_count: AtomicUsize::new(0), remaining_collisions: AtomicUsize::new(100) });
+    let fs_ex = Fs::new();
+    fs_ex.mount("mem:", Arc::clone(&prov_ex) as Arc<dyn FsProvider>).unwrap().detach();
+    assert_err(fs_ex.mkdtemp("mem:///stage-").await, FsErrorCode::AlreadyExists);
+    assert_eq!(prov_ex.fail_count.load(Ordering::SeqCst), 16);
+
+    // 4. Concurrent mkdtemp on LocalFs
+    #[cfg(feature = "local")]
+    {
+      let tmp = crate::common::TempDir::new("mkdtemp-local");
+      let lfs = crate::common::local_fs();
+      let mut lhandles = Vec::new();
+      for _ in 0..12 {
+        let fs = lfs.clone();
+        let pref = tmp.url("stage-");
+        lhandles.push(tokio::spawn(async move { fs.mkdtemp(pref).await.unwrap() }));
+      }
+      let mut lcreated = HashSet::new();
+      for h in lhandles {
+        let url = h.await.unwrap();
+        assert!(url.as_str().ends_with('/'));
+        assert_eq!(lfs.stat(&url, StatOptions::default()).await.unwrap().entry_type, EntryType::Directory);
+        let child = url.join("probe.txt").unwrap();
+        lfs.write_file(&child, b"ok".to_vec(), WriteOptions::default()).await.unwrap();
+        assert_eq!(lfs.read_bytes(&child, None).await.unwrap(), b"ok");
+        assert!(lcreated.insert(url));
+      }
+      assert_eq!(lcreated.len(), 12);
+    }
+  }
 }
