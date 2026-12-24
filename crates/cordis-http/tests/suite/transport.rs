@@ -1090,8 +1090,6 @@ mod streaming_and_lifecycle {
   }
 
   mod protocols_and_streaming {
-    #[cfg(feature = "file-url")]
-    use std::collections::BTreeMap;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1099,40 +1097,20 @@ mod streaming_and_lifecycle {
 
     use bytes::Bytes;
     use cordis_core::{Context, EventOptions};
-    #[cfg(feature = "file-url")]
-    use cordis_fs::Fs;
-    #[cfg(feature = "file-url")]
-    use cordis_fs::memory::{MemoryFs, MemoryTree};
     use cordis_http::{
       DecodedValue, HeaderPatch, Http, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent, HttpResponse, IpClass, RedirectAction, RedirectMode, RequestBody, ResolvedProxy,
       ResponseType, RetryConfig, classify_ip, decode_percent_strict, from_postcard_bytes, handle_data_url, to_postcard_bytes, validate_http_config,
     };
-    #[cfg(feature = "file-url")]
-    use cordis_http::{NtexHttpTransport, RequestConfig};
     use futures_util::stream;
-    #[cfg(feature = "file-url")]
-    use futures_util::stream::StreamExt;
     use tokio::io::AsyncWriteExt;
     use url::Url;
 
-    #[cfg(feature = "file-url")]
-    use crate::common::GatedReadFs;
     use crate::common::{http_default, http_with_base, make_fetch_init, read_chunked_wire_step, read_http_head, spawn_http_server, spawn_raw_server, tls_cache_read_guard};
 
     #[tokio::test]
-    async fn data_url_and_file_url_protocols_via_cordis_fs() {
+    async fn data_url_protocol_and_file_url_rejected() {
       let _tls_guard = tls_cache_read_guard().await;
       let ctx = Context::new();
-      #[cfg(feature = "file-url")]
-      let (http, _mount) = {
-        let fs = Arc::new(Fs::new());
-        let mem = Arc::new(MemoryFs::new());
-        mem.populate("file:///", &BTreeMap::from([("hello.txt".to_string(), MemoryTree::text("from-memory-fs"))])).unwrap();
-        let mount = fs.mount("file:", mem).unwrap();
-        let transport = Arc::new(NtexHttpTransport::new());
-        (Http::register_with(&ctx, HttpConfig::default(), fs, transport).unwrap(), mount)
-      };
-      #[cfg(not(feature = "file-url"))]
       let http = Http::register(&ctx, HttpConfig::default()).unwrap();
 
       // data: base64
@@ -1147,20 +1125,10 @@ mod streaming_and_lifecycle {
       let err_405 = http.post("data:text/plain,hi").body(RequestBody::empty()).send_decoded().await.unwrap_err();
       assert_eq!(err_405.status(), Some(405));
 
-      #[cfg(feature = "file-url")]
-      {
-        // file: via cordis-fs MemoryFs
-        let file_text = http.get("file:///hello.txt").send_decoded().await.unwrap().into_text().unwrap();
-        assert_eq!(file_text, "from-memory-fs");
-
-        // file: missing -> 404
-        let err_404 = http.get("file:///does-not-exist.txt").send_decoded().await.unwrap_err();
-        assert_eq!(err_404.status(), Some(404));
-
-        // file: non-GET -> 405
-        let file_405 = http.post("file:///hello.txt").body(RequestBody::empty()).send_decoded().await.unwrap_err();
-        assert_eq!(file_405.status(), Some(405));
-      }
+      // file: is rejected as an unsupported scheme
+      let file_err = http.get("file:///hello.txt").send_decoded().await.unwrap_err();
+      assert_eq!(file_err.code(), Some(HttpErrorCode::ConfigError));
+      assert!(file_err.message().contains("unsupported URL scheme"), "expected unsupported scheme error, got: {}", file_err.message());
     }
 
     #[tokio::test]
@@ -1278,35 +1246,6 @@ mod streaming_and_lifecycle {
       let res = http.post(server.url_for("/stream-upload")).body(RequestBody::stream(body_stream, None)).send().await.unwrap().text().await.unwrap();
       assert_eq!(res, "direct:26");
       assert_eq!(*received_body.lock().unwrap(), b"first-direct-second-direct");
-    }
-
-    #[cfg(feature = "file-url")]
-    #[tokio::test]
-    async fn file_url_streams_incrementally_without_buffering_whole_file() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-      let fs = Arc::new(Fs::new());
-      let provider = Arc::new(GatedReadFs::new(b"file-chunk-1-".as_slice(), b"file-chunk-2".as_slice(), release_rx));
-      let _mount = fs.mount("file:", provider).unwrap();
-
-      let ctx = Context::new();
-      let transport = Arc::new(NtexHttpTransport::new());
-      let http = Http::register_with(&ctx, HttpConfig::default(), fs, transport).unwrap();
-
-      // `request()` must return 200 OK and yield chunk 1 BEFORE chunk 2 is released.
-      let resp =
-        tokio::time::timeout(Duration::from_secs(3), http.request("file:///streamed.txt", RequestConfig::default())).await.expect("file: URL response must resolve before whole file is read").unwrap();
-      assert_eq!(resp.status, 200);
-
-      let mut body = resp.stream();
-      let c1 = tokio::time::timeout(Duration::from_secs(3), body.next()).await.expect("first file chunk must arrive before second chunk is released").unwrap().unwrap();
-      assert_eq!(&c1[..], b"file-chunk-1-");
-
-      let _ = release_tx.send(());
-
-      let c2 = tokio::time::timeout(Duration::from_secs(3), body.next()).await.expect("second file chunk must arrive after release").unwrap().unwrap();
-      assert_eq!(&c2[..], b"file-chunk-2");
-      assert!(body.next().await.is_none());
     }
 
     #[test]

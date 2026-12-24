@@ -21,8 +21,6 @@ use std::time::{Duration, SystemTime};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 pub use cordis_core::{AbortController, AbortSignal, AbortSubscription};
 use cordis_core::{AsyncCascadeMode, Context, CoreError, Disposable, EffectOutput, EventKey};
-#[cfg(feature = "file-url")]
-use cordis_fs::Fs;
 use futures_util::stream::{self, Stream, StreamExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use url::Url;
@@ -150,17 +148,10 @@ fn validate_percent_escapes(b: &[u8]) -> Result<usize, &'static str> {
   Ok(escapes)
 }
 pub fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
-  #[cfg(feature = "file-url")]
-  {
-    cordis_fs::decode_percent_strict_result(input)
+  if validate_percent_escapes(input.as_bytes())? == 0 {
+    return Ok(input.to_owned());
   }
-  #[cfg(not(feature = "file-url"))]
-  {
-    if validate_percent_escapes(input.as_bytes())? == 0 {
-      return Ok(input.to_owned());
-    }
-    percent_encoding::percent_decode_str(input).decode_utf8().map(Cow::into_owned).map_err(|_| "invalid UTF-8")
-  }
+  percent_encoding::percent_decode_str(input).decode_utf8().map(Cow::into_owned).map_err(|_| "invalid UTF-8")
 }
 pub fn sanitize_url(raw: &str) -> String {
   Url::parse(raw).map_or_else(
@@ -3187,43 +3178,6 @@ pub fn handle_data_url(url: &Url, init: &FetchInit) -> Result<Option<HttpRespons
   Ok(Some(HttpResponse::new(200, "OK", body).with_url(url.as_str()).with_header("content-type", ct)))
 }
 
-#[cfg(feature = "file-url")]
-pub async fn handle_file_url(url: &Url, init: &FetchInit, fs: &Fs) -> Result<Option<HttpResponse>, HttpError> {
-  if url.scheme() != "file" {
-    return Ok(None);
-  }
-  if init.block_private_ips {
-    return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme 'file'")));
-  }
-  let href = url.as_str();
-  if !matches!(init.method.as_str(), "GET" | "HEAD") {
-    return Ok(Some(HttpResponse::empty(405, "Method Not Allowed").with_url(href)));
-  }
-  let Ok(file) = fs.file(href) else {
-    return Ok(Some(HttpResponse::empty(400, "Bad Request").with_url(href)));
-  };
-  let fs_err = |err: &dyn fmt::Display| {
-    let msg = err.to_string();
-    Ok(Some(HttpResponse::empty(if msg.contains("NotFound") || msg.contains("not found") { 404 } else { 500 }, msg).with_url(href)))
-  };
-  let mut stream = match file.stream() {
-    Ok(s) => s,
-    Err(err) => return fs_err(&err),
-  };
-  let ct = mime_type_for_path(url.path());
-  let first = match stream.next().await {
-    Some(Ok(b)) => Some(Bytes::from(b)),
-    Some(Err(err)) => return fs_err(&err),
-    None => None,
-  };
-  if init.method == "HEAD" {
-    return Ok(Some(HttpResponse::empty(200, "OK").with_url(href).with_header("content-type", ct)));
-  }
-  let (m_o, u_o) = (init.method.clone(), href.to_owned());
-  let rest = stream.map(move |c| c.map(Bytes::from).map_err(|e| HttpError::network(&m_o, &u_o, e.to_string(), None)));
-  Ok(Some(HttpResponse::streaming(200, "OK", stream::iter(first.into_iter().map(Ok)).chain(rest)).with_url(href).with_header("content-type", ct)))
-}
-
 pub type DecoderFn = Arc<dyn Fn(HttpResponse) -> Pin<Box<dyn Future<Output = Result<DecodedValue, HttpError>> + Send>> + Send + Sync>;
 pub fn default_transport() -> Arc<dyn HttpTransport> {
   #[cfg(not(target_arch = "wasm32"))]
@@ -3282,8 +3236,6 @@ impl CompiledConfig {
 
 struct HttpShared {
   transport: Arc<dyn HttpTransport>,
-  #[cfg(feature = "file-url")]
-  fs: Option<Arc<Fs>>,
   decoders: RwLock<HashMap<String, DecoderFn>>,
 }
 #[derive(Clone)]
@@ -3328,15 +3280,8 @@ impl Http {
   pub fn register(ctx: &Context, config: HttpConfig) -> Result<Self, CoreError> {
     Self::register_with_transport(ctx, config, default_transport())
   }
-  #[cfg(feature = "file-url")]
-  pub fn register_with(ctx: &Context, config: HttpConfig, fs: Arc<Fs>, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
-    Self::register_inner(ctx, config, Some(fs), transport)
-  }
   pub fn register_with_transport(ctx: &Context, config: HttpConfig, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
-    #[cfg(feature = "file-url")]
-    return Self::register_inner(ctx, config, ctx.get_named::<Fs>(<Fs as cordis_core::Service>::NAME).map(|s| Arc::new((*s).clone())), transport);
-    #[cfg(not(feature = "file-url"))]
-    return Self::register_inner(ctx, config, transport);
+    Self::register_inner(ctx, config, transport)
   }
   pub fn config(&self) -> &HttpConfig {
     &self.config
@@ -3349,13 +3294,8 @@ impl Http {
   pub fn for_context(&self, ctx: &Context) -> Self {
     Self::compile_with(ctx.use_site(), self.config.clone(), Arc::clone(&self.shared))
   }
-  fn register_inner(ctx: &Context, config: HttpConfig, #[cfg(feature = "file-url")] fs: Option<Arc<Fs>>, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
-    let shared = Arc::new(HttpShared {
-      transport: Arc::clone(&transport),
-      #[cfg(feature = "file-url")]
-      fs,
-      decoders: RwLock::new(HashMap::new()),
-    });
+  fn register_inner(ctx: &Context, config: HttpConfig, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
+    let shared = Arc::new(HttpShared { transport: Arc::clone(&transport), decoders: RwLock::new(HashMap::new()) });
     let svc = Self::compile_with(ctx.use_site(), config, shared);
     if let Err(e) = &svc.compiled {
       return Err(CoreError::custom(e.to_string()));
@@ -3647,23 +3587,8 @@ impl Http {
       if let Some(r) = handle_data_url(&cur_url, &init)? {
         return Ok(r.with_max_body_bytes(p.max_body));
       }
-      if cur_url.scheme() == "file" {
-        #[cfg(feature = "file-url")]
-        {
-          let ctx_fs;
-          let fs: &Fs = match self.shared.fs.as_deref() {
-            Some(f) => f,
-            None => {
-              ctx_fs = self.ctx.get_named::<Fs>(<Fs as cordis_core::Service>::NAME).ok_or_else(|| HttpError::config_error("file: URL requires std:fs service"))?;
-              &ctx_fs
-            }
-          };
-          if let Some(r) = handle_file_url(&cur_url, &init, fs).await? {
-            return Ok(r.with_max_body_bytes(p.max_body));
-          }
-        }
-        #[cfg(not(feature = "file-url"))]
-        return Err(HttpError::config_error("file: URLs require the `file-url` feature"));
+      if !matches!(cur_url.scheme(), "http" | "https") {
+        return Err(HttpError::config_error(format!("unsupported URL scheme '{}'", cur_url.scheme())));
       }
       let saved_method = if can_follow { String::new() } else { init.method.clone() };
       let mut hop_init = if can_follow { FetchInit { body: std::mem::take(&mut init.body), ..init.clone() } } else { std::mem::take(&mut init) };
@@ -5390,6 +5315,9 @@ mod transport_native {
         return Err(abort_reason_to_error(sig.reason().unwrap_or_else(|| "request aborted".into()), &init.method, &url_str));
       }
       let resolved_pinned = validate_ssrf_target(&env.dns, &url, init.pinned_addrs.as_deref(), init.block_private_ips, init.allow_loopback).await?;
+      if !matches!(url.scheme(), "http" | "https") {
+        return Err(HttpError::config_error(format!("unsupported URL scheme '{}'", url.scheme())));
+      }
       if resolved_pinned.as_ref().is_some_and(Vec::is_empty) {
         return Err(net_err(&init.method, &url_str, "no addresses"));
       }

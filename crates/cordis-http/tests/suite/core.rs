@@ -867,7 +867,7 @@ mod unit {
   }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), any(not(feature = "tls"), not(feature = "compression"), not(feature = "file-url"))))]
+#[cfg(all(not(target_arch = "wasm32"), any(not(feature = "tls"), not(feature = "compression"))))]
 mod feature_disabled {
   #[cfg(not(feature = "tls"))]
   mod tls_disabled {
@@ -982,27 +982,36 @@ mod feature_disabled {
       assert_eq!(resp2.bytes().await.unwrap().as_ref(), b"raw-gzip-payload");
     }
   }
+}
 
-  #[cfg(not(feature = "file-url"))]
-  mod file_url_disabled {
-    use cordis_core::Context;
-    use cordis_http::{Http, HttpConfig, HttpErrorCode};
+#[cfg(not(target_arch = "wasm32"))]
+mod unsupported_schemes {
+  use cordis_core::Context;
+  use cordis_http::{FetchInit, Http, HttpConfig, HttpErrorCode, HttpTransport, NtexHttpTransport, NtexTransportConfig};
+  use url::Url;
 
-    use crate::common::assert_ssrf_blocked;
+  use crate::common::assert_ssrf_blocked;
 
-    #[tokio::test]
-    async fn file_url_returns_config_error_when_feature_disabled() {
-      let _tls_guard = crate::common::tls_cache_read_guard().await;
-      let ctx = Context::new();
-      let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+  #[tokio::test]
+  async fn file_and_non_http_schemes_are_rejected_as_unsupported() {
+    let _tls_guard = crate::common::tls_cache_read_guard().await;
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
 
-      let err = http.get("file:///etc/hosts").send().await.expect_err("file:// must fail when file-url feature is disabled");
+    for (url, scheme) in [("file:///etc/hosts", "file"), ("FILE:///etc/hosts", "file"), ("ftp://example.com/resource.txt", "ftp")] {
+      let err = http.get(url).send().await.expect_err(&format!("{url} must be rejected as unsupported"));
       assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-      assert!(err.message().contains("file-url"), "expected file-url hint, got: {}", err.message());
+      assert!(err.message().contains("unsupported URL scheme"), "expected unsupported scheme error for {url}, got: {}", err.message());
+      assert!(err.message().contains(scheme), "expected scheme '{scheme}' in error message, got: {}", err.message());
 
-      let ssrf_err = http.get("file:///etc/hosts").block_private_ips(true).send().await.expect_err("file:// with block_private_ips must still fail closed with SSRF");
+      let ssrf_err = http.get(url).block_private_ips(true).send().await.expect_err(&format!("{url} with block_private_ips must fail closed with SSRF"));
       assert_ssrf_blocked(&ssrf_err);
     }
+
+    let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+    let direct_err = transport.fetch(Url::parse("file:///etc/hosts").unwrap(), FetchInit::default()).await.expect_err("direct transport fetch for file:// must be rejected");
+    assert_eq!(direct_err.code(), Some(HttpErrorCode::ConfigError));
+    assert!(direct_err.message().contains("unsupported URL scheme"), "expected unsupported scheme error, got: {}", direct_err.message());
   }
 }
 
