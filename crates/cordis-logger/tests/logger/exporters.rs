@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use cordis_logger::{
-  ConsoleExporter, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerType, Message, OutputFormat, PostcardDecodeError,
-  render_pretty,
+  Bindings, ConsoleExporter, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerType, Message, OutputFormat,
+  PostcardDecodeError, render_pretty,
 };
 
 use crate::common::{rec_exporter, service_without_console};
@@ -71,13 +71,13 @@ fn formatting_sanitization_typed_values_and_postcard_bounds() {
     kind: LoggerType::Info,
     level: LoggerLevel::Info.as_u8(),
     args: vec!["ready on".into(), "8080".into()],
-    bindings: Arc::new(BTreeMap::from([("env".to_owned(), LogValue::from("prod"))])),
+    bindings: Bindings::from(BTreeMap::from([("env".to_owned(), LogValue::from("prod"))])),
   };
   assert_eq!(render_pretty(&base), "00:00:01.234 [I] app \"ready on\" 8080 env=prod");
   let injected = Message {
     name: Arc::from("app\nforged"),
     args: vec!["ok\r\n[E] forged\x1b[31mred\x00\tkeep".into()],
-    bindings: Arc::new(BTreeMap::from([("k\r".to_owned(), LogValue::from("v\n2"))])),
+    bindings: Bindings::from(BTreeMap::from([("k\r".to_owned(), LogValue::from("v\n2"))])),
     ..base.clone()
   };
   assert_eq!(render_pretty(&injected), "00:00:01.234 [I] \"app\\nforged\" \"ok\\r\\n[E] forged\\x1b[31mred\\u{0000}\tkeep\" \"k\\r\"=\"v\\n2\"");
@@ -90,7 +90,7 @@ fn formatting_sanitization_typed_values_and_postcard_bounds() {
     kind: LoggerType::Info,
     level: LoggerLevel::Info.as_u8(),
     args: vec!["status".into(), LogValue::from(200u16), LogValue::from(true), LogValue::Null],
-    bindings: Arc::new(BTreeMap::from([
+    bindings: Bindings::from(BTreeMap::from([
       ("active".to_owned(), LogValue::from(true)),
       ("count".to_owned(), LogValue::from(42u64)),
       ("delta".to_owned(), LogValue::from(-7i64)),
@@ -144,10 +144,13 @@ fn exporter_config_hashmap_levels() {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
+  use std::collections::BTreeMap;
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
   use std::sync::{Arc, Barrier, Mutex, mpsc};
 
-  use cordis_logger::{ConsoleExporter, Exporter, ExporterConfig, FileExporter, FileExporterConfig, LogValue, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat, RotationPolicy};
+  use cordis_logger::{
+    Bindings, ConsoleExporter, Exporter, ExporterConfig, FileExporter, FileExporterConfig, LogValue, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat, RotationPolicy, render_pretty,
+  };
 
   use crate::common::{DAY_MS, GatingExporter, SharedBuf, TempDirGuard, decode_postcard_frames, list_rotated, make_message, rec_exporter, service_clean};
 
@@ -996,7 +999,7 @@ mod native {
       kind: LoggerType::Info,
       level: LoggerLevel::Info.as_u8(),
       args: vec!["score".into(), LogValue::Float(f64::NAN)],
-      bindings: Arc::new(std::collections::BTreeMap::new()),
+      bindings: Bindings::default(),
     };
     let inf_binding = Message {
       sn: 2,
@@ -1005,7 +1008,7 @@ mod native {
       kind: LoggerType::Info,
       level: LoggerLevel::Info.as_u8(),
       args: vec!["latency".into()],
-      bindings: Arc::new(std::collections::BTreeMap::from([("max".to_owned(), LogValue::Float(f64::INFINITY))])),
+      bindings: Bindings::from(std::collections::BTreeMap::from([("max".to_owned(), LogValue::Float(f64::INFINITY))])),
     };
     let neg_inf_arg = Message {
       sn: 3,
@@ -1014,7 +1017,7 @@ mod native {
       kind: LoggerType::Info,
       level: LoggerLevel::Info.as_u8(),
       args: vec![LogValue::Float(f64::NEG_INFINITY)],
-      bindings: Arc::new(std::collections::BTreeMap::new()),
+      bindings: Bindings::default(),
     };
 
     for bad in [&nan_arg, &inf_binding, &neg_inf_arg] {
@@ -1506,7 +1509,7 @@ mod native {
       kind: LoggerType::Warn,
       level: LoggerLevel::Warn.as_u8(),
       args: vec!["login failed".into(), "role=admin".into(), "quote=\"bad\"\\path".into(), "".into()],
-      bindings: Arc::new(BTreeMap::from([
+      bindings: Bindings::from(BTreeMap::from([
         ("empty".to_owned(), LogValue::from("")),
         ("forged=key".to_owned(), LogValue::from("v1")),
         ("normal".to_owned(), LogValue::from("ok")),
@@ -1646,8 +1649,15 @@ mod native {
     assert!(frames.iter().any(|m| m.bindings.get("kind") == Some(&LogValue::from("oversized"))));
 
     // Synchronous validation rejects non-finite JSON floats on caller thread before enqueueing.
-    let nan_msg =
-      Message { sn: 999, ts: 1_700_000_000_000, name: Arc::from("nan"), kind: LoggerType::Info, level: LoggerLevel::Info.as_u8(), args: vec![LogValue::Float(f64::NAN)], bindings: Arc::default() };
+    let nan_msg = Message {
+      sn: 999,
+      ts: 1_700_000_000_000,
+      name: Arc::from("nan"),
+      kind: LoggerType::Info,
+      level: LoggerLevel::Info.as_u8(),
+      args: vec![LogValue::Float(f64::NAN)],
+      bindings: Bindings::default(),
+    };
     let json_path = dir.join("nan.jsonl");
     let json_file = FileExporter::new(FileExporterConfig::new(&json_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json))).unwrap();
     let err = json_file.export(&nan_msg).unwrap_err();
@@ -1711,7 +1721,7 @@ mod native {
       kind: LoggerType::Info,
       level: LoggerLevel::Info.as_u8(),
       args: vec![LogValue::from("hello"), LogValue::Int(-42), LogValue::Uint(99), LogValue::Float(1.5), LogValue::Bool(true), LogValue::Null],
-      bindings: Arc::new(BTreeMap::from([
+      bindings: Bindings::from(BTreeMap::from([
         ("b".to_owned(), LogValue::Bool(false)),
         ("f".to_owned(), LogValue::Float(0.25)),
         ("i".to_owned(), LogValue::Int(-7)),
@@ -1732,5 +1742,275 @@ mod native {
     let v: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
     assert_eq!(v["args"], serde_json::json!(["hello", -42, 99, 1.5, true, null]));
     assert_eq!(v["bindings"], serde_json::json!({"b": false, "f": 0.25, "i": -7, "n": null, "s": "ok", "u": 200}));
+  }
+
+  #[test]
+  fn console_sink_batched_multi_exporter_flush_error_propagates_to_all() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    const CHILD_ENV: &str = "CORDIS_LOGGER_MULTI_FLUSH_ERR_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+      // Signal readiness on stderr after the Rust test harness has finished writing its header to stdout,
+      // then wait for parent to close stdout pipe and signal via stdin EOF.
+      let mut stderr = std::io::stderr().lock();
+      let _ = stderr.write_all(b"READY\n");
+      let _ = stderr.flush();
+      drop(stderr);
+      let mut wait = Vec::new();
+      let _ = std::io::stdin().read_to_end(&mut wait);
+
+      let cfg = ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8());
+      let exp1 = ConsoleExporter::with_config(cfg.clone());
+      let exp2 = ConsoleExporter::with_config(cfg);
+
+      // Small records (< 8 KiB) stay in BufWriter until flush(), so both exporters enter out_slots
+      // in the same flush batch and must BOTH receive the broken-pipe flush error.
+      let _ = exp1.export(&make_message(1, 1_700_000_000_001, "m1", LoggerType::Info, "small-1"));
+      let _ = exp2.export(&make_message(2, 1_700_000_000_002, "m2", LoggerType::Info, "small-2"));
+      exp1.flush();
+      exp2.flush();
+
+      let e1 = exp1.last_error();
+      let e2 = exp2.last_error();
+      assert!(e1.is_some(), "exp1 must record broken-pipe flush error");
+      assert!(e2.is_some(), "exp2 must record broken-pipe flush error");
+      std::mem::forget(exp1);
+      std::mem::forget(exp2);
+      std::process::exit(0);
+    }
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", "exporters::native::console_sink_batched_multi_exporter_flush_error_propagates_to_all", "--nocapture"])
+      .env(CHILD_ENV, "1")
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::piped())
+      .spawn()
+      .expect("spawn child");
+
+    // Wait until the child enters our test body before closing its stdout pipe.
+    let mut stderr = child.stderr.take().unwrap();
+    let mut ready_buf = [0u8; 6];
+    stderr.read_exact(&mut ready_buf).expect("read child READY marker");
+    assert_eq!(&ready_buf, b"READY\n");
+
+    // Close child's stdout read end so flushing stdout fails with EPIPE / broken pipe, then release child via stdin EOF.
+    drop(child.stdout.take());
+    drop(child.stdin.take());
+    let mut err_rest = String::new();
+    let _ = stderr.read_to_string(&mut err_rest);
+    let status = child.wait().expect("wait child");
+    assert!(status.success(), "child failed: stderr={err_rest}");
+  }
+
+  #[test]
+  fn console_sink_succeeding_flush_preserves_prior_write_error_and_custom_writer_reports_flush_error() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::AtomicBool;
+
+    const CHILD_ENV: &str = "CORDIS_LOGGER_PRESERVE_ERR_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+      // Wait for parent to close stderr pipe while keeping stdout open.
+      let mut wait = Vec::new();
+      let _ = std::io::stdin().read_to_end(&mut wait);
+
+      let exp = ConsoleExporter::with_config(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()));
+      // 1. Enqueue a small stdout record so `exp`'s slot is queued in `out_slots`.
+      let _ = exp.export(&make_message(1, 1_700_000_000_001, "ok", LoggerType::Info, "small-stdout"));
+      // 2. Enqueue a > 8 KiB stderr record so `err.write_all` overflows BufWriter immediately onto closed stderr pipe and records an error in `exp`'s ErrorSlot.
+      let big = "e".repeat(16 * 1024);
+      let _ = exp.export(&make_message(2, 1_700_000_000_002, "bad", LoggerType::Error, &big));
+      // 3. Flush drains `out_slots` and succeeds on stdout; it must NOT clear `exp`'s recorded error!
+      exp.flush();
+      assert!(exp.last_error().is_some(), "succeeding stdout flush must not clear prior stderr write error");
+      std::mem::forget(exp);
+      std::process::exit(0);
+    }
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", "exporters::native::console_sink_succeeding_flush_preserves_prior_write_error_and_custom_writer_reports_flush_error", "--nocapture"])
+      .env(CHILD_ENV, "1")
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::piped())
+      .spawn()
+      .expect("spawn child");
+
+    // Close stderr so stderr write fails, keep stdout drained so stdout flush succeeds.
+    drop(child.stderr.take());
+    let mut stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+      let mut sink = Vec::new();
+      let _ = stdout.read_to_end(&mut sink);
+    });
+    drop(child.stdin.take());
+    let status = child.wait().expect("wait child");
+    reader.join().unwrap();
+    assert!(status.success(), "child process failed with {status:?}");
+
+    // Also verify custom writer flush error reporting and recovery via `last_error()`.
+    struct FlakyFlushWriter {
+      fail_flush: Arc<AtomicBool>,
+      out: Arc<Mutex<Vec<u8>>>,
+    }
+    impl std::io::Write for FlakyFlushWriter {
+      fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.out.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+      }
+      fn flush(&mut self) -> std::io::Result<()> {
+        if self.fail_flush.load(Ordering::Acquire) { Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "forced flush failure")) } else { Ok(()) }
+      }
+    }
+
+    let fail_flush = Arc::new(AtomicBool::new(true));
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let exp = ConsoleExporter::with_writer(ExporterConfig::new(), FlakyFlushWriter { fail_flush: Arc::clone(&fail_flush), out: Arc::clone(&out) });
+    exp.export(&make_message(1, 0, "w", LoggerType::Info, "first")).unwrap();
+    exp.flush();
+    assert!(exp.last_error().as_deref().unwrap_or("").contains("forced flush failure"));
+
+    // Once writer recovers, a subsequent write clears last_error().
+    fail_flush.store(false, Ordering::Release);
+    exp.export(&make_message(2, 1, "w", LoggerType::Info, "second")).unwrap();
+    exp.flush();
+    assert_eq!(exp.last_error(), None);
+  }
+
+  #[test]
+  fn layered_bindings_overlay_shadowing_order_serialization_and_json_validation() {
+    let svc = service_clean();
+    let rec = rec_exporter(LoggerLevel::Trace);
+    svc.register_exporter(rec.clone());
+
+    let logger = svc.logger("svc:layer").child([("a", LogValue::from("parent-a")), ("c", LogValue::from("parent-c")), ("e", LogValue::from("parent-e"))]);
+
+    // Call-site fields shadow "c", insert "b" and "d", and deduplicate duplicate key "c" (last-write-wins).
+    logger.info_fields(vec!["evt".into()], [("d", LogValue::Uint(4)), ("c", LogValue::from("first-c")), ("b", LogValue::Bool(true)), ("c", LogValue::from("shadow-c"))]);
+
+    let msg = rec.snapshot().pop().unwrap();
+    assert!(Arc::ptr_eq(msg.bindings.parent(), &logger.bindings));
+    assert_eq!(msg.bindings.len(), 5);
+    assert!(!msg.bindings.is_empty());
+    assert_eq!(msg.bindings.get("a"), Some(&LogValue::from("parent-a")));
+    assert_eq!(msg.bindings.get("b"), Some(&LogValue::Bool(true)));
+    assert_eq!(msg.bindings.get("c"), Some(&LogValue::from("shadow-c")));
+    assert_eq!(msg.bindings.get("d"), Some(&LogValue::Uint(4)));
+    assert_eq!(msg.bindings.get("e"), Some(&LogValue::from("parent-e")));
+    assert_eq!(msg.bindings.get("missing"), None);
+
+    // Deterministic sorted key order across parent + overlay.
+    let pairs: Vec<(&str, &LogValue)> = msg.bindings.iter().collect();
+    let keys: Vec<&str> = pairs.iter().map(|(k, _)| *k).collect();
+    assert_eq!(keys, vec!["a", "b", "c", "d", "e"]);
+
+    // Flat Bindings built from BTreeMap compares equal to layered Bindings.
+    let flat = Bindings::from(BTreeMap::from([
+      ("a".to_owned(), LogValue::from("parent-a")),
+      ("b".to_owned(), LogValue::Bool(true)),
+      ("c".to_owned(), LogValue::from("shadow-c")),
+      ("d".to_owned(), LogValue::Uint(4)),
+      ("e".to_owned(), LogValue::from("parent-e")),
+    ]));
+    assert_eq!(msg.bindings, flat);
+
+    // Pretty and postcard serialization reflect shadowed values in sorted order.
+    let pretty = render_pretty(&msg);
+    assert!(pretty.ends_with("a=parent-a b=true c=shadow-c d=4 e=parent-e"), "pretty={pretty}");
+    let decoded = Message::from_postcard(&msg.to_postcard().unwrap()).unwrap();
+    assert_eq!(decoded, *msg);
+
+    // JSON validation respects shadowed keys: parent NaN shadowed by overlay Int succeeds; unshadowed parent NaN fails.
+    #[cfg(feature = "json")]
+    {
+      let (writer, buf) = SharedBuf::pair();
+      let json_exp = ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), writer);
+      let nan_parent = svc.logger("svc:nan").child([("bad", LogValue::Float(f64::NAN)), ("ok", LogValue::Int(1))]);
+      let rec2 = rec_exporter(LoggerLevel::Trace);
+      svc.register_exporter(rec2.clone());
+      nan_parent.info_fields(vec!["shadowed".into()], [("bad", LogValue::Int(42))]);
+      nan_parent.info(vec!["unshadowed".into()]);
+      let snap = rec2.snapshot();
+      let shadowed_msg = &snap[snap.len() - 2];
+      let unshadowed_msg = &snap[snap.len() - 1];
+
+      json_exp.export(shadowed_msg).expect("shadowed NaN should be valid JSON");
+      let err = json_exp.export(unshadowed_msg).unwrap_err();
+      assert!(err.contains("non-finite"), "expected non-finite error, got: {err}");
+      json_exp.flush();
+      let parsed: serde_json::Value = serde_json::from_str(SharedBuf::read_utf8(&buf).trim()).unwrap();
+      assert_eq!(parsed["bindings"], serde_json::json!({"bad": 42, "ok": 1}));
+    }
+  }
+
+  #[test]
+  fn nonblocking_queue_full_drops_record_error_and_blocking_flush_shutdown_unblock() {
+    use std::time::{Duration, Instant};
+
+    struct GatedWriter {
+      entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+      release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+      writes: Arc<Mutex<usize>>,
+    }
+    impl std::io::Write for GatedWriter {
+      fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+          let _ = tx.send(());
+        }
+        if let Some(rx) = self.release_rx.lock().unwrap().take() {
+          let _ = rx.recv();
+        }
+        *self.writes.lock().unwrap() += 1;
+        Ok(buf.len())
+      }
+      fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+      }
+    }
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let writes = Arc::new(Mutex::new(0usize));
+    let exp = ConsoleExporter::with_writer(ExporterConfig::new(), GatedWriter { entered_tx: Mutex::new(Some(entered_tx)), release_rx: Mutex::new(Some(release_rx)), writes: Arc::clone(&writes) });
+    // Keep release_tx in a guard declared AFTER `exp` so unwind drops it BEFORE `exp` and never deadlocks.
+    let mut release_tx = Some(release_tx);
+
+    // First message enters the writer and blocks on the gate.
+    exp.export(&make_message(0, 0, "q", LoggerType::Info, "gate")).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(2)).expect("worker entered gated writer");
+
+    // Fill the bounded channel until `export()` fails fast with "queue full".
+    let mut saw_full = false;
+    for i in 1..=(cordis_logger::DEFAULT_QUEUE_CAPACITY as u64 + 64) {
+      if let Err(err) = exp.export(&make_message(i, i, "q", LoggerType::Info, "fill")) {
+        assert!(err.contains("queue full"), "unexpected error: {err}");
+        saw_full = true;
+        break;
+      }
+    }
+    assert!(saw_full, "expected bounded channel to report queue full");
+    assert!(exp.last_error().as_deref().unwrap_or("").contains("queue full"));
+
+    // Release the worker shortly after calling blocking `flush()`, verifying flush unblocks promptly.
+    let tx = release_tx.take().unwrap();
+    let release_thread = std::thread::spawn(move || {
+      std::thread::sleep(Duration::from_millis(20));
+      let _ = tx.send(());
+    });
+    let start = Instant::now();
+    exp.flush();
+    release_thread.join().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2), "flush took too long: {:?}", start.elapsed());
+
+    // Subsequent successful write clears last_error() and Drop shuts down promptly.
+    exp.export(&make_message(9999, 9999, "q", LoggerType::Info, "after")).unwrap();
+    exp.flush();
+    assert_eq!(exp.last_error(), None);
+    let drop_start = Instant::now();
+    drop(exp);
+    assert!(drop_start.elapsed() < Duration::from_secs(2), "drop took too long: {:?}", drop_start.elapsed());
+    assert!(*writes.lock().unwrap() > 1);
   }
 }

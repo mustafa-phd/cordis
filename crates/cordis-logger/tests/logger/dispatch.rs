@@ -223,18 +223,21 @@ fn cache_invalidation_arc_sharing_and_name_level_mutation() {
   logger.trace(vec!["t2".into()]);
   let recs = trace_rec.snapshot();
   assert!(Arc::ptr_eq(&recs[0].name, &recs[1].name));
-  assert!(Arc::ptr_eq(&recs[0].bindings, &logger.bindings) && Arc::ptr_eq(&recs[0].bindings, &recs[1].bindings));
+  assert!(Arc::ptr_eq(recs[0].bindings.parent(), &logger.bindings) && recs[0].bindings.parent_ptr_eq(&recs[1].bindings));
 
   // Empty bindings share service empty_bindings Arc.
   let base = svc.logger("empty");
   base.info(vec!["e1".into()]);
   base.info(vec!["e2".into()]);
   let recs = trace_rec.snapshot();
-  assert!(Arc::ptr_eq(&recs[2].bindings, &recs[3].bindings));
+  assert!(recs[2].bindings.parent_ptr_eq(&recs[3].bindings));
 
+  // Call-site fields use an overlay on top of the shared parent Arc without cloning the parent map.
   logger.trace_fields(vec!["extra".into()], [("req", LogValue::from("r-1"))]);
   let recs = trace_rec.snapshot();
-  assert!(!Arc::ptr_eq(&recs[4].bindings, &logger.bindings) && recs[4].bindings.get("req") == Some(&LogValue::from("r-1")));
+  assert!(Arc::ptr_eq(recs[4].bindings.parent(), &logger.bindings));
+  assert_eq!(recs[4].bindings.overlay(), &[("req".to_owned(), LogValue::from("r-1"))]);
+  assert_eq!(recs[4].bindings.get("req"), Some(&LogValue::from("r-1")));
 
   // Direct Logger.name and Logger.level mutation take effect immediately.
   let exp_a = Arc::new(RecordingExporter::new(ExporterConfig::new().with_level_filter(&LogLevelFilter::parse("app=warn,alt=trace,*=error").unwrap())));

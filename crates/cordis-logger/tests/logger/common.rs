@@ -1,8 +1,7 @@
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cordis_logger::{Exporter, ExporterConfig, LogValue, LoggerLevel, LoggerService, LoggerType, Message};
+use cordis_logger::{Bindings, Exporter, ExporterConfig, LogValue, LoggerLevel, LoggerService, LoggerType, Message};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub const DAY_MS: u64 = 86_400_000;
@@ -167,7 +166,7 @@ pub fn make_message(sn: u64, ts: u64, name: &str, kind: LoggerType, text: &str) 
     LoggerType::Debug => LoggerLevel::Debug.as_u8(),
     LoggerType::Trace => LoggerLevel::Trace.as_u8(),
   };
-  Message { sn, ts, name: Arc::from(name), kind, level, args: vec![LogValue::from(text)], bindings: Arc::new(BTreeMap::new()) }
+  Message { sn, ts, name: Arc::from(name), kind, level, args: vec![LogValue::from(text)], bindings: Bindings::default() }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
