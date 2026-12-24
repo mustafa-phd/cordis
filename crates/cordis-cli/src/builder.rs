@@ -1157,10 +1157,9 @@ mod build_impl {
   use std::time::{Duration, Instant};
 
   use crate::runtime::include::resolve_config_sync;
-  use cordis_fs::{EntryType, Fs, GlobMatcher, LocalFs, WalkOptions, WatchFilter, WatchOptions};
+  use cordis_fs::{Fs, GlobMatcher, LocalFs, WatchFilter, WatchOptions};
   use cordis_integrity::{MlDsa65Keypair, MlDsa65SecretKey};
   use cordis_package_wasm::{WasmSignatureEnvelope, validate_wasm_component_header};
-  use futures_util::StreamExt;
   use tokio::process::Command;
   use tokio::sync::{Semaphore, mpsc};
   use url::Url;
@@ -1379,98 +1378,20 @@ mod build_impl {
   }
 
   pub fn detect_plugin_toolchain(dir: &Path) -> Option<PluginToolchain> {
-    use PluginToolchain::*;
-    let has = |f: &str| dir.join(f).is_file();
-    let by_file: &[(&[&str], PluginToolchain)] = &[(&["Cargo.toml"], Rust), (&["go.mod"], Go), (&["pyproject.toml", "app.py", "plugin.py", "main.py"], Python), (&["tsconfig.json"], TypeScript)];
-    for &(fs, tc) in by_file {
-      if fs.iter().any(|f| has(f)) {
-        return Some(tc);
-      }
-    }
-    let mut exts: Vec<String> = std::fs::read_dir(dir).ok()?.flatten().filter_map(|e| e.path().extension()?.to_str().map(str::to_ascii_lowercase)).collect();
-    if let Ok(src_rd) = std::fs::read_dir(dir.join("src")) {
-      exts.extend(src_rd.flatten().filter_map(|e| e.path().extension()?.to_str().map(str::to_ascii_lowercase)));
-    }
-    let ext = |l: &[&str]| exts.iter().any(|e| l.contains(&e.as_str()));
-    if has("package.json") {
-      return Some(if ext(&["ts", "mts", "cts"]) { TypeScript } else { JavaScript });
-    }
-    if has("CMakeLists.txt") {
-      return Some(if ext(&["cpp", "cc", "cxx", "hpp"]) { Cpp } else { C });
-    }
-    let by_ext: &[(PluginToolchain, &[&str])] =
-      &[(Cpp, &["cpp", "cc", "cxx"]), (C, &["c"]), (Python, &["py"]), (Go, &["go"]), (TypeScript, &["ts", "mts", "cts"]), (JavaScript, &["js", "mjs", "cjs"])];
-    by_ext.iter().find(|(_, l)| ext(l)).map(|(tc, _)| *tc)
+    dir.join("Cargo.toml").is_file().then_some(PluginToolchain::Rust)
   }
 
   pub fn resolve_plugin_toolchain(cfg: Option<PluginToolchain>, dir: &Path) -> Result<PluginToolchain> {
     match cfg {
       Some(PluginToolchain::Auto) | None => detect_plugin_toolchain(dir).ok_or_else(|| {
         bmsg(format!(
-          "unable to auto-detect plugin toolchain in `{}`; specify a built-in `toolchain` \
-         (rust, c, cpp, go, python, javascript, typescript) or configure an explicit `build: [...]` command in cordis.yml",
+          "unable to auto-detect plugin toolchain in `{}`; specify `toolchain: rust` \
+           or configure an explicit `build: [...]` command in cordis.yml",
           dir.display()
         ))
       }),
       Some(tc) => Ok(tc),
     }
-  }
-
-  const DEFAULT_ENTRY_STEMS: &[&str] = &["plugin", "main", "index", "lib", "app"];
-  const PYTHON_ENTRY_STEMS: &[&str] = &["main", "index", "lib", "app"];
-
-  fn probe_entry(dir: &Path, stems: &[&str], exts: &[&str], def: &str) -> String {
-    for stem in stems {
-      for ext in exts {
-        for pfx in ["src/", ""] {
-          let c = format!("{pfx}{stem}.{ext}");
-          if dir.join(&c).is_file() {
-            return c;
-          }
-        }
-      }
-    }
-    def.into()
-  }
-
-  fn parse_ts_out_dir(dir: &Path) -> std::result::Result<String, String> {
-    #[derive(serde::Deserialize)]
-    struct TsCompilerOptions {
-      #[serde(rename = "outDir")]
-      out_dir: Option<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct TsConfig {
-      #[serde(rename = "compilerOptions")]
-      compiler_options: Option<TsCompilerOptions>,
-    }
-    let tsconfig = dir.join("tsconfig.json");
-    if !tsconfig.exists() && std::fs::symlink_metadata(&tsconfig).is_err() {
-      return Ok("dist".into());
-    }
-    let raw_json = match crate::cli::env::io::read_bounded_string_nofollow(&tsconfig, crate::cli::env::io::MAX_CONFIG_FILE_BYTES) {
-      Ok(s) => s,
-      Err(e) => return Err(format!("tsconfig.json unreadable: {e}")),
-    };
-    let Ok(parsed) = serde_json::from_str::<TsConfig>(&raw_json) else {
-      return Ok("dist".into());
-    };
-    let Some(raw) = parsed.compiler_options.and_then(|c| c.out_dir) else {
-      return Ok("dist".into());
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-      return Ok("dist".into());
-    }
-    if trimmed.contains('\0') || trimmed.contains('\\') || has_traversal_or_abs(Path::new(trimmed)) {
-      return Err(format!("tsconfig.json compilerOptions.outDir `{trimmed}` must be a relative path within the plugin directory"));
-    }
-    let mut cleaned = trimmed;
-    while let Some(rest) = cleaned.strip_prefix("./") {
-      cleaned = rest;
-    }
-    let cleaned = cleaned.trim_end_matches('/');
-    if cleaned.is_empty() || cleaned == "." { Ok(".".into()) } else { Ok(cleaned.to_owned()) }
   }
 
   fn resolve_cargo_wasm_filename(source_dir: &Path) -> Option<String> {
@@ -1483,85 +1404,10 @@ mod build_impl {
     Some(format!("{}.wasm", name.replace('-', "_")))
   }
 
-  pub fn preset_build_steps(tc: PluginToolchain, dir: &Path, target: &str, world: &str, release: bool, output: &Path) -> Vec<Vec<String>> {
-    let out = output.to_string_lossy().into_owned();
-    let wit = ["wit", "wit/world.wit", "../wit"].into_iter().find(|c| dir.join(c).exists()).unwrap_or("wit");
-    let with_out = |mut v: Vec<String>| {
-      v.push(out.clone());
-      v
-    };
-    let wasi_sysroot =
-      || std::env::var("WASI_SDK_PATH").ok().filter(|s| !s.is_empty()).map(|sdk| PathBuf::from(sdk).join("share/wasi-sysroot")).filter(|p| p.is_dir()).map(|p| format!("--sysroot={}", p.display()));
-    let clang_step = |cc: &str, sysroot: Option<&str>| {
-      let mut step = vec![cc.to_owned(), "--target=wasm32-wasip2".into()];
-      if let Some(sr) = sysroot {
-        step.push(sr.to_owned());
-      }
-      step
-    };
+  pub fn preset_build_steps(tc: PluginToolchain, _dir: &Path, target: &str, _world: &str, release: bool, _output: &Path) -> Vec<Vec<String>> {
     match tc {
       PluginToolchain::Auto | PluginToolchain::Rust => {
         vec![argv(&format!("cargo build --target {target}{}", if release { " --release" } else { "" }))]
-      }
-      PluginToolchain::C => {
-        let entry = probe_entry(dir, DEFAULT_ENTRY_STEMS, &["c"], "src/plugin.c");
-        let world_stem = world.replace('-', "_");
-        let sysroot = wasi_sysroot();
-        let mut step = clang_step("clang", sysroot.as_deref());
-        step.push(if release { "-O2" } else { "-O0" }.into());
-        step.extend(argv("-mexec-model=reactor -Igen"));
-        step.push(entry);
-        step.extend(argv(&format!("gen/{world_stem}.c gen/{world_stem}_component_type.o -o")));
-        vec![argv(&format!("wit-bindgen c --world {world} --out-dir gen {wit}")), with_out(step)]
-      }
-      PluginToolchain::Cpp => {
-        let entry = probe_entry(dir, DEFAULT_ENTRY_STEMS, &["cpp", "cc", "cxx"], "src/plugin.cpp");
-        let world_stem = world.replace('-', "_");
-        let opt = if release { "-O2" } else { "-O0" };
-        let sysroot = wasi_sysroot();
-
-        let mut cc_step = clang_step("clang", sysroot.as_deref());
-        cc_step.push(opt.into());
-        cc_step.extend(argv(&format!("-Igen -c gen/{world_stem}.c -o gen/{world_stem}.o")));
-
-        let mut cxx_step = clang_step("clang++", sysroot.as_deref());
-        cxx_step.push("-std=c++20".into());
-        cxx_step.push(opt.into());
-        cxx_step.push("-fno-exceptions".into());
-        cxx_step.extend(argv("-mexec-model=reactor -Igen"));
-        cxx_step.push(entry);
-        cxx_step.extend(argv(&format!("gen/{world_stem}.o gen/{world_stem}_component_type.o -o")));
-
-        vec![argv(&format!("wit-bindgen c --world {world} --out-dir gen {wit}")), cc_step, with_out(cxx_step)]
-      }
-      PluginToolchain::Go => {
-        let mut c = with_out(argv(&format!("tinygo build -target=wasip2 --wit-package {wit} --wit-world {world} -o")));
-        c.push(".".into());
-        vec![argv(&format!("wit-bindgen-go generate --world {world} --out internal/gen {wit}")), c]
-      }
-      PluginToolchain::Python => {
-        let e = probe_entry(dir, PYTHON_ENTRY_STEMS, &["py"], "app.py");
-        let m = Path::new(&e).file_stem().and_then(|s| s.to_str()).unwrap_or("app");
-        let mut step = argv(&format!("componentize-py -d {wit} -w {world} componentize"));
-        if e.starts_with("src/") {
-          step.push("-p".into());
-          step.push("src".into());
-        }
-        step.push(m.into());
-        step.push("-o".into());
-        vec![with_out(step)]
-      }
-      PluginToolchain::JavaScript => {
-        let e = probe_entry(dir, DEFAULT_ENTRY_STEMS, &["js", "mjs"], "src/plugin.js");
-        vec![with_out(argv(&format!("jco componentize {e} --wit {wit} --world-name {world} -o")))]
-      }
-      PluginToolchain::TypeScript => {
-        let e = probe_entry(dir, DEFAULT_ENTRY_STEMS, &["ts", "mts"], "src/plugin.ts");
-        let stem = Path::new(&e).file_stem().and_then(|s| s.to_str()).unwrap_or("plugin");
-        let out_dir = parse_ts_out_dir(dir).unwrap_or_else(|_| "dist".into());
-        let js_entry = if out_dir == "." { format!("{stem}.js") } else { format!("{out_dir}/{stem}.js") };
-        let jco_step = vec!["jco".into(), "componentize".into(), js_entry, "--wit".into(), wit.into(), "--world-name".into(), world.into(), "-o".into(), out];
-        vec![vec!["tsc".into()], jco_step]
       }
     }
   }
@@ -1586,12 +1432,6 @@ mod build_impl {
     }
     let (names, exts): (&[&str], &[&str]) = match tc {
       PluginToolchain::Auto | PluginToolchain::Rust => (&["Cargo.toml", "Cargo.lock"], &["rs", "toml", "wit"]),
-      PluginToolchain::C => (&["CMakeLists.txt", "Makefile"], &["c", "h", "wit"]),
-      PluginToolchain::Cpp => (&["CMakeLists.txt", "Makefile"], &["cpp", "cc", "cxx", "hpp", "h", "wit"]),
-      PluginToolchain::Go => (&["go.mod", "go.sum"], &["go", "mod", "sum", "wit"]),
-      PluginToolchain::Python => (&["pyproject.toml"], &["py", "toml", "wit"]),
-      PluginToolchain::JavaScript => (&["package.json"], &["js", "mjs", "cjs", "wit"]),
-      PluginToolchain::TypeScript => (&["package.json", "tsconfig.json"], &["ts", "mts", "cts", "wit"]),
     };
     let p = Path::new(t);
     if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| names.contains(&n)) {
@@ -1605,7 +1445,15 @@ mod build_impl {
 
   pub fn try_source_watch_filter(tc: PluginToolchain, extra_ext: Vec<String>, extra_ignore: HashSet<String>, watch_ignore: &[String]) -> Result<WatchFilter> {
     let m = (!watch_ignore.is_empty()).then(|| GlobMatcher::try_new(watch_ignore).map_err(|e| bctx("invalid watch_ignore glob", e))).transpose()?;
-    Ok(WatchFilter::Predicate(Arc::new(move |rel: &str, _| matches_source_watch_path_with_filters(rel, tc, &extra_ext, &extra_ignore, m.as_ref()))))
+    Ok(WatchFilter::Predicate(Arc::new(move |rel: &str, is_dir: bool| {
+      if is_dir {
+        let norm = rel.replace('\\', "/");
+        let t = norm.trim_start_matches("./").trim_start_matches('/');
+        !t.is_empty() && !t.split('/').any(|s| DEFAULT_IGNORED_WATCH_DIRS.contains(&s) || extra_ignore.contains(s)) && !m.as_ref().is_some_and(|g| g.is_match(t))
+      } else {
+        matches_source_watch_path_with_filters(rel, tc, &extra_ext, &extra_ignore, m.as_ref())
+      }
+    })))
   }
 
   fn push_path_deps(t: &BTreeMap<String, CargoDepSpec>, pfx: &str, out: &mut Vec<(String, String)>) {
@@ -1676,13 +1524,8 @@ mod build_impl {
     Ok(())
   }
 
-  fn block_on_walk<T: Send>(fut: impl std::future::Future<Output = T> + Send) -> T {
-    let run = || tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime").block_on(fut);
-    if tokio::runtime::Handle::try_current().is_ok() { std::thread::scope(|s| s.spawn(run).join().expect("walk thread")) } else { run() }
-  }
-
   fn load_workspace_manifests(root: &Path, excludes: &[String], members: &[String], pol: &impl Fn(String) -> BuildError) -> Result<Vec<PathBuf>> {
-    GlobMatcher::try_new(members).map_err(|e| pol(format!("invalid workspace glob: {e}")))?;
+    let member_m = GlobMatcher::try_new(members).map_err(|e| pol(format!("invalid workspace glob: {e}")))?;
     let ex_m = (!excludes.is_empty()).then(|| GlobMatcher::try_new(excludes)).transpose().map_err(|e| pol(format!("invalid workspace exclude glob: {e}")))?;
     let excluded = |rel: &str| ex_m.as_ref().is_some_and(|ex| ex.is_match(rel) || rel.match_indices('/').any(|(i, _)| ex.is_match(&rel[..i])));
     let (mut dirs, mut has_glob) = (Vec::new(), false);
@@ -1701,36 +1544,43 @@ mod build_impl {
       }
     }
     if has_glob {
-      let fs = Fs::new();
-      let root_url = Url::from_directory_path(root).map_err(|()| pol(format!("cannot convert `{}` to file URL", root.display())))?;
-      let _mount = fs.mount(root_url.as_str(), Arc::new(LocalFs::new())).map_err(|e| pol(format!("workspace fs mount failed: {e}")))?;
-      let mut exclude_pats: Vec<String> = DEFAULT_IGNORED_WATCH_DIRS.iter().flat_map(|d| [(*d).to_owned(), format!("**/{d}")]).collect();
-      exclude_pats.extend(excludes.iter().cloned());
-      let opts = WalkOptions { include_dirs: true, follow_symlinks: false, exclude: exclude_pats, ..WalkOptions::default() };
-      let entries = block_on_walk(async {
-        let mut stream = fs.glob(root_url, members, opts);
-        let mut found = Vec::new();
-        while let Some(item) = stream.next().await {
-          if let Ok(entry) = item {
-            found.push(entry);
-          }
-        }
-        found
-      });
       let mut seen = HashSet::new();
-      for entry in entries {
-        let Ok(dir) = entry.url.to_file_path() else {
+      let mut stack = vec![(root.to_path_buf(), String::new())];
+      while let Some((cur, rel_prefix)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
           continue;
         };
-        if !matches!(entry.entry_type, EntryType::Directory | EntryType::Symlink) || !dir.is_dir() {
-          continue;
-        }
-        let canon = canonicalize_under_canon_root(root, &dir, true).map_err(|e| match e {
-          ConfineError::Escapes => pol(format!("workspace member `{}` escapes plugin root", dir.display())),
-          ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => pol(format!("workspace dir `{}` unreadable: {err}", dir.display())),
-        })?;
-        if seen.insert(canon) && dir.join("Cargo.toml").is_file() {
-          dirs.push(dir);
+        for entry in rd.flatten() {
+          let Ok(ft) = entry.file_type() else {
+            continue;
+          };
+          if !ft.is_dir() && !ft.is_symlink() {
+            continue;
+          }
+          let name_os = entry.file_name();
+          let Some(name) = name_os.to_str() else {
+            continue;
+          };
+          if DEFAULT_IGNORED_WATCH_DIRS.contains(&name) {
+            continue;
+          }
+          let rel = if rel_prefix.is_empty() { name.to_owned() } else { format!("{rel_prefix}/{name}") };
+          if excluded(&rel) {
+            continue;
+          }
+          let path = entry.path();
+          if member_m.is_match(&rel) && path.is_dir() {
+            let canon = canonicalize_under_canon_root(root, &path, true).map_err(|e| match e {
+              ConfineError::Escapes => pol(format!("workspace member `{}` escapes plugin root", path.display())),
+              ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => pol(format!("workspace dir `{}` unreadable: {err}", path.display())),
+            })?;
+            if seen.insert(canon) && path.join("Cargo.toml").is_file() {
+              dirs.push(path.clone());
+            }
+          }
+          if ft.is_dir() {
+            stack.push((path, rel));
+          }
         }
       }
     }
@@ -1975,9 +1825,6 @@ mod build_impl {
           ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => pol(format!("WIT path `{rel}` unreadable: {err}")),
         })?;
       }
-    }
-    if spec.toolchain == PluginToolchain::TypeScript {
-      parse_ts_out_dir(&spec.source_dir).map_err(pol)?;
     }
     Ok(())
   }

@@ -1,10 +1,7 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use cordis_cli::builder::preset_build_steps;
 use cordis_cli::cli::{InfoOptions, ManifestAction};
 use cordis_cli::run_manifest;
-use cordis_cli::runtime::config::PluginToolchain;
 use cordis_cli::runtime::diagnostics::{DependencyGraphSnapshot, collect_info, export_config_json_schema, run_check_with_env_and_overrides};
 use cordis_cli::{CliAction, GraphFormat, parse_args};
 use cordis_cli::{ConfigOutput, format_dependency_graph};
@@ -151,23 +148,6 @@ fn build_propagates_dotenv_variables_into_spawned_child_processes() {
   assert!(output.status.success(), "cordis build failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
   let captured = std::fs::read_to_string(&captured_path).expect("build script should have written captured-env.txt");
   assert_eq!(captured, "hello-from-dotenv");
-}
-
-/// Bug 6: `PluginToolchain::C` preset must replace `-` with `_` in the WIT world name
-/// for generated C source and component type object paths.
-#[test]
-fn c_plugin_preset_normalizes_hyphenated_wit_world_stem() {
-  let dir = TempDir::new("c-world-stem");
-  std::fs::create_dir_all(dir.path().join("src")).unwrap();
-  std::fs::create_dir_all(dir.path().join("wit")).unwrap();
-  std::fs::write(dir.path().join("src/plugin.c"), "int x = 0;\n").unwrap();
-
-  let steps = preset_build_steps(PluginToolchain::C, dir.path(), "wasm32-wasip2", "plugin-with-schema", false, Path::new("build/plugin.wasm"));
-
-  assert_eq!(steps.len(), 2, "expected wit-bindgen + clang steps: {steps:?}");
-  assert!(steps[0].contains(&"plugin-with-schema".to_string()), "wit-bindgen step should keep original world name: {:?}", steps[0]);
-  assert!(steps[1].contains(&"gen/plugin_with_schema.c".to_string()), "clang step should compile gen/plugin_with_schema.c: {:?}", steps[1]);
-  assert!(steps[1].contains(&"gen/plugin_with_schema_component_type.o".to_string()), "clang step should link gen/plugin_with_schema_component_type.o: {:?}", steps[1]);
 }
 
 /// Bug 7: `ManifestAction::Validate` with `json: true` must emit valid `serde_json`-escaped JSON

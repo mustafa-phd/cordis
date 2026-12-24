@@ -81,46 +81,26 @@ fn cli_templates_and_examples_match_canonical_wit_1_0_0_with_no_0_2_0_symbols() 
 }
 
 #[test]
-fn wit_world_validation_removes_plugin_with_schema_and_js_ts_presets_work() {
+fn wit_world_validation_removes_plugin_with_schema_and_rust_preset_works() {
   assert_eq!(SUPPORTED_WIT_WORLDS, &["plugin"]);
   assert_eq!(validate_wit_world("plugin"), Ok("plugin"));
   assert!(validate_wit_world("plugin-with-schema").is_err());
 
-  let dir = TempDir::new("js-ts-presets");
-  let js_dir = dir.path().join("js-plug");
-  std::fs::create_dir_all(js_dir.join("src")).unwrap();
-  std::fs::create_dir_all(js_dir.join("wit")).unwrap();
-  std::fs::write(js_dir.join("package.json"), "{}").unwrap();
-  std::fs::write(js_dir.join("src/plugin.js"), "export const guest = {};\n").unwrap();
-  assert_eq!(detect_plugin_toolchain(&js_dir), Some(PluginToolchain::JavaScript));
-  let js_steps = preset_build_steps(PluginToolchain::JavaScript, &js_dir, "wasm32-wasip2", "plugin", false, Path::new("build/p.wasm"));
-  assert_eq!(js_steps.len(), 1);
-  assert_eq!(js_steps[0][0], "jco");
-  assert!(js_steps[0].contains(&"src/plugin.js".to_string()));
-  assert!(js_steps[0].contains(&"build/p.wasm".to_string()));
-
-  let ts_dir = dir.path().join("ts-plug");
-  std::fs::create_dir_all(ts_dir.join("src")).unwrap();
-  std::fs::create_dir_all(ts_dir.join("wit")).unwrap();
-  std::fs::write(ts_dir.join("package.json"), "{}").unwrap();
-  std::fs::write(ts_dir.join("tsconfig.json"), "{}").unwrap();
-  std::fs::write(ts_dir.join("src/plugin.ts"), "export const guest = {};\n").unwrap();
-  assert_eq!(detect_plugin_toolchain(&ts_dir), Some(PluginToolchain::TypeScript));
-  let ts_steps = preset_build_steps(PluginToolchain::TypeScript, &ts_dir, "wasm32-wasip2", "plugin", true, Path::new("build/p.wasm"));
-  assert_eq!(ts_steps.len(), 2);
-  assert_eq!(ts_steps[0], vec!["tsc"]);
-  assert_eq!(ts_steps[1][0], "jco");
-  assert!(ts_steps[1].contains(&"dist/plugin.js".to_string()));
+  let dir = TempDir::new("rust-preset");
+  let rust_dir = dir.path().join("rust-plug");
+  std::fs::create_dir_all(rust_dir.join("src")).unwrap();
+  std::fs::write(rust_dir.join("Cargo.toml"), "[package]\nname=\"p\"\nversion=\"0.1.0\"\n").unwrap();
+  assert_eq!(detect_plugin_toolchain(&rust_dir), Some(PluginToolchain::Rust));
+  let rust_steps = preset_build_steps(PluginToolchain::Rust, &rust_dir, "wasm32-wasip2", "plugin", true, Path::new("build/p.wasm"));
+  assert_eq!(rust_steps, vec![vec!["cargo", "build", "--target", "wasm32-wasip2", "--release"]]);
 
   let empty_ignore = std::collections::HashSet::new();
-  assert!(matches_source_watch_path_with_filters("src/plugin.js", PluginToolchain::JavaScript, &[], &empty_ignore, None));
-  assert!(!matches_source_watch_path_with_filters("node_modules/pkg/index.js", PluginToolchain::JavaScript, &[], &empty_ignore, None));
-  assert!(matches_source_watch_path_with_filters("tsconfig.json", PluginToolchain::TypeScript, &[], &empty_ignore, None));
-  assert!(matches_source_watch_path_with_filters("src/plugin.ts", PluginToolchain::TypeScript, &[], &empty_ignore, None));
-  assert!(!matches_source_watch_path_with_filters("dist/plugin.js", PluginToolchain::TypeScript, &[], &empty_ignore, None));
+  assert!(matches_source_watch_path_with_filters("src/lib.rs", PluginToolchain::Rust, &[], &empty_ignore, None));
+  assert!(!matches_source_watch_path_with_filters("target/wasm32-wasip2/release/p.wasm", PluginToolchain::Rust, &[], &empty_ignore, None));
 
-  assert_eq!(BuiltinTemplate::from_name("wasm-plugin-js"), Some(BuiltinTemplate::WasmPluginJs));
-  assert_eq!(BuiltinTemplate::from_name("wasm-plugin-ts"), Some(BuiltinTemplate::WasmPluginTs));
+  assert_eq!(BuiltinTemplate::from_name("wasm-plugin"), Some(BuiltinTemplate::WasmPlugin));
+  assert_eq!(BuiltinTemplate::from_name("wasm-plugin-js"), None);
+  assert_eq!(BuiltinTemplate::from_name("wasm-plugin-ts"), None);
 }
 
 fn extract_call_args(source: &str, callee: &str) -> Vec<Vec<String>> {
@@ -242,37 +222,16 @@ fn polyglot_examples_and_templates_enforce_emit_arity_and_dispose_guards() {
 
   let root = workspace_root();
 
-  for rel in [
-    "examples/wasm-plugin-c/src/plugin.c", "examples/wasm-plugin-cpp/src/plugin.cpp", "crates/cordis-cli/templates/wasm-plugin-c/src/plugin.c",
-    "crates/cordis-cli/templates/wasm-plugin-cpp/src/plugin.cpp",
-  ] {
+  for rel in ["examples/wasm-plugin-c/src/plugin.c", "examples/wasm-plugin-cpp/src/plugin.cpp"] {
     let body = std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
     assert_c_emit_contract(rel, &body);
   }
 
-  for (tpl, file_path) in [(BuiltinTemplate::WasmPluginC, "src/plugin.c"), (BuiltinTemplate::WasmPluginCpp, "src/plugin.cpp")] {
-    let file = tpl.files().iter().find(|f| f.path == file_path).unwrap_or_else(|| panic!("{} missing {file_path}", tpl.name()));
-    assert_c_emit_contract(&format!("embedded {}:{}", tpl.name(), file_path), file.contents);
-  }
-
-  for rel in [
-    "examples/wasm-plugin-js/src/plugin.js", "examples/wasm-plugin-ts/src/plugin.ts", "crates/cordis-cli/templates/wasm-plugin-js/src/plugin.js",
-    "crates/cordis-cli/templates/wasm-plugin-ts/src/plugin.ts",
-  ] {
+  for rel in ["examples/wasm-plugin-js/src/plugin.js", "examples/wasm-plugin-ts/src/plugin.ts"] {
     let body = std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
     assert_js_dispose_guards_emit(rel, &body);
   }
 
-  for (tpl, file_path) in [(BuiltinTemplate::WasmPluginJs, "src/plugin.js"), (BuiltinTemplate::WasmPluginTs, "src/plugin.ts")] {
-    let file = tpl.files().iter().find(|f| f.path == file_path).unwrap_or_else(|| panic!("{} missing {file_path}", tpl.name()));
-    assert_js_dispose_guards_emit(&format!("embedded {}:{}", tpl.name(), file_path), file.contents);
-  }
-
-  for rel in ["examples/wasm-plugin-python/app.py", "crates/cordis-cli/templates/wasm-plugin-python/app.py"] {
-    let body = std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
-    assert_py_dispose_guards_emit(rel, &body);
-  }
-
-  let py_file = BuiltinTemplate::WasmPluginPython.files().iter().find(|f| f.path == "app.py").expect("wasm-plugin-python missing app.py");
-  assert_py_dispose_guards_emit("embedded wasm-plugin-python:app.py", py_file.contents);
+  let py_body = std::fs::read_to_string(root.join("examples/wasm-plugin-python/app.py")).unwrap_or_else(|e| panic!("read examples/wasm-plugin-python/app.py: {e}"));
+  assert_py_dispose_guards_emit("examples/wasm-plugin-python/app.py", &py_body);
 }

@@ -40,49 +40,30 @@ pub mod config {
     }
   }
 
-  enum ConfigValueTarget<'a> {
-    Val(&'a ConfigValue),
-    Arr(&'a [ConfigValue]),
-  }
-
-  pub(super) struct ConfigValueJson<'a> {
-    target: ConfigValueTarget<'a>,
-  }
-
-  impl<'a> ConfigValueJson<'a> {
-    pub(super) fn val(v: &'a ConfigValue) -> Self {
-      Self { target: ConfigValueTarget::Val(v) }
-    }
-    pub(super) fn arr(items: &'a [ConfigValue]) -> Self {
-      Self { target: ConfigValueTarget::Arr(items) }
-    }
-  }
+  pub(super) struct ConfigValueJson<'a>(pub(super) &'a ConfigValue);
 
   impl Serialize for ConfigValueJson<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
       use ConfigValue as V;
-      match self.target {
-        ConfigValueTarget::Arr(items) => {
+      match self.0 {
+        V::Null => s.serialize_unit(),
+        V::Bool(b) => s.serialize_bool(*b),
+        V::Int(i) => s.serialize_i64(*i),
+        V::Float(f) if f.is_finite() => s.serialize_f64(*f),
+        V::Float(_) => s.serialize_unit(),
+        V::String(st) => s.serialize_str(st),
+        V::Array(items) => {
           let mut seq = s.serialize_seq(Some(items.len()))?;
-          items.iter().try_for_each(|x| seq.serialize_element(&Self::val(x)))?;
+          items.iter().try_for_each(|x| seq.serialize_element(&Self(x)))?;
           seq.end()
         }
-        ConfigValueTarget::Val(v) => match v {
-          V::Null => s.serialize_unit(),
-          V::Bool(b) => s.serialize_bool(*b),
-          V::Int(i) => s.serialize_i64(*i),
-          V::Float(f) if f.is_finite() => s.serialize_f64(*f),
-          V::Float(_) => s.serialize_unit(),
-          V::String(st) => s.serialize_str(st),
-          V::Array(items) => Self::arr(items).serialize(s),
-          V::Object(obj) => {
-            let mut m = s.serialize_map(Some(obj.len()))?;
-            for (k, v) in obj {
-              m.serialize_entry(k.as_str(), &Self::val(v))?;
-            }
-            m.end()
+        V::Object(obj) => {
+          let mut m = s.serialize_map(Some(obj.len()))?;
+          for (k, v) in obj {
+            m.serialize_entry(k.as_str(), &Self(v))?;
           }
-        },
+          m.end()
+        }
       }
     }
   }
@@ -468,14 +449,6 @@ pub mod config {
   pub enum PluginToolchain {
     Auto,
     Rust,
-    C,
-    Cpp,
-    Go,
-    Python,
-    #[serde(alias = "js")]
-    JavaScript,
-    #[serde(alias = "ts")]
-    TypeScript,
   }
 
   impl PluginToolchain {
@@ -483,14 +456,8 @@ pub mod config {
       match raw.trim().to_ascii_lowercase().as_str() {
         "auto" => Ok(Self::Auto),
         "rust" | "rs" | "cargo" => Ok(Self::Rust),
-        "c" => Ok(Self::C),
-        "cpp" | "c++" | "cxx" => Ok(Self::Cpp),
-        "go" | "tinygo" => Ok(Self::Go),
-        "python" | "py" => Ok(Self::Python),
-        "javascript" | "js" | "jco" => Ok(Self::JavaScript),
-        "typescript" | "ts" => Ok(Self::TypeScript),
         o => Err(format!(
-          "unsupported plugin toolchain \"{o}\" (built-in presets: auto, rust, c, cpp, go, python, javascript, typescript; \
+          "unsupported plugin toolchain \"{o}\" (built-in presets: auto, rust; \
            for other languages, configure an explicit `build: [...]` command in cordis.yml)"
         )),
       }
@@ -500,12 +467,6 @@ pub mod config {
       match self {
         Self::Auto => "auto",
         Self::Rust => "rust",
-        Self::C => "c",
-        Self::Cpp => "cpp",
-        Self::Go => "go",
-        Self::Python => "python",
-        Self::JavaScript => "javascript",
-        Self::TypeScript => "typescript",
       }
     }
   }
@@ -4043,7 +4004,7 @@ pub mod include {
       }
 
       #[derive(Default, serde::Deserialize)]
-      struct DeclManifestOverlayRaw {
+      struct DeclManifestOverlay {
         #[serde(default)]
         inject: Option<InjectSpec>,
         #[serde(default, alias = "allowed_events")]
@@ -4074,53 +4035,6 @@ pub mod include {
         sha256: Option<String>,
       }
 
-      #[derive(Default)]
-      struct DeclManifestOverlay {
-        inject: Option<HashSet<String>>,
-        events: Option<HashSet<String>>,
-        allowed_outbound_hosts: Option<HashSet<String>>,
-        allowed_env: Option<HashSet<String>>,
-        allowed_kv_stores: Option<HashSet<String>>,
-        allowed_variables: Option<HashSet<String>>,
-        allowed_provides: Option<HashSet<String>>,
-        max_provided_services: Option<usize>,
-        fs_root: Option<String>,
-        profile: Option<WasmResourceProfile>,
-        limits: Option<WasmManifestLimits>,
-        wasi: Option<WasmWasiPolicy>,
-        config_schema: Option<WasmConfigSchema>,
-        signature: Option<WasmManifestSignature>,
-        blake3: Option<String>,
-        sha256: Option<String>,
-      }
-
-      impl DeclManifestOverlay {
-        fn from_config_value(decl: &ConfigValue) -> Result<Self, String> {
-          if !matches!(decl, ConfigValue::Object(_)) {
-            return Ok(Self::default());
-          }
-          let raw: DeclManifestOverlayRaw = crate::runtime::config::deserialize_config_value(decl, false, false).map_err(|e| e.to_string())?;
-          Ok(Self {
-            inject: raw.inject.map(InjectSpec::into_set),
-            events: raw.events.map(StringOrVec::into_set),
-            allowed_outbound_hosts: raw.allowed_outbound_hosts.map(StringOrVec::into_set),
-            allowed_env: raw.allowed_env.map(StringOrVec::into_set),
-            allowed_kv_stores: raw.allowed_kv_stores.map(StringOrVec::into_set),
-            allowed_variables: raw.allowed_variables.map(StringOrVec::into_set),
-            allowed_provides: raw.allowed_provides.map(StringOrVec::into_set),
-            max_provided_services: raw.max_provided_services,
-            fs_root: raw.fs_root,
-            profile: raw.profile.map(|s| WasmResourceProfile::parse(&s).ok_or_else(|| format!("unknown profile `{s}`"))).transpose()?,
-            limits: decl.get("limits").filter(|v| !matches!(v, ConfigValue::Null)).map(|v| crate::runtime::config::deserialize_config_value(v, true, true).map_err(|e| e.to_string())).transpose()?,
-            wasi: decl.get("wasi").filter(|v| !matches!(v, ConfigValue::Null)).map(|v| crate::runtime::config::deserialize_config_value(v, false, true).map_err(|e| e.to_string())).transpose()?,
-            config_schema: raw.config_schema.map(parse_config_schema).transpose()?,
-            signature: raw.signature,
-            blake3: raw.blake3,
-            sha256: raw.sha256,
-          })
-        }
-      }
-
       pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest, CoreError> {
         resolve_decl_wasm_manifest_with_sidecar(decl, None)
       }
@@ -4141,7 +4055,20 @@ pub mod include {
           }
           None => (WasmPluginManifest::new(logical.clone()), false, None),
         };
-        let overlay = DeclManifestOverlay::from_config_value(decl).map_err(|e| merr(&spec, e))?;
+        let overlay: DeclManifestOverlay = if matches!(decl, ConfigValue::Object(_)) {
+          crate::runtime::config::deserialize_config_value(decl, false, false).map_err(|e| merr(&spec, e.to_string()))?
+        } else {
+          DeclManifestOverlay::default()
+        };
+        let profile = overlay.profile.map(|s| WasmResourceProfile::parse(&s).ok_or_else(|| merr(&spec, format!("unknown profile `{s}`")))).transpose()?;
+        let limits: Option<WasmManifestLimits> = decl
+          .get("limits")
+          .filter(|v| !matches!(v, ConfigValue::Null))
+          .map(|v| crate::runtime::config::deserialize_config_value(v, true, true).map_err(|e| merr(&spec, e.to_string())))
+          .transpose()?;
+        let wasi: Option<WasmWasiPolicy> =
+          decl.get("wasi").filter(|v| !matches!(v, ConfigValue::Null)).map(|v| crate::runtime::config::deserialize_config_value(v, false, true).map_err(|e| merr(&spec, e.to_string()))).transpose()?;
+        let config_schema = overlay.config_schema.map(parse_config_schema).transpose().map_err(|e| merr(&spec, e))?;
         let deny = |k: &str| {
           let p = sc_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
           merr(&spec, format!("inline `{k}` cannot alter signed sidecar {p}"))
@@ -4157,13 +4084,13 @@ pub mod include {
           }
           Ok(())
         };
-        set("inject", overlay.inject, &mut m.inject)?;
-        set("events", overlay.events, &mut m.allowed_events)?;
-        set("allowed_outbound_hosts", overlay.allowed_outbound_hosts, &mut m.allowed_outbound_hosts)?;
-        set("allowed_env", overlay.allowed_env, &mut m.allowed_env)?;
-        set("allowed_kv_stores", overlay.allowed_kv_stores, &mut m.allowed_kv_stores)?;
-        set("allowed_variables", overlay.allowed_variables, &mut m.allowed_variables)?;
-        set("allowed_provides", overlay.allowed_provides, &mut m.allowed_provides)?;
+        set("inject", overlay.inject.map(InjectSpec::into_set), &mut m.inject)?;
+        set("events", overlay.events.map(StringOrVec::into_set), &mut m.allowed_events)?;
+        set("allowed_outbound_hosts", overlay.allowed_outbound_hosts.map(StringOrVec::into_set), &mut m.allowed_outbound_hosts)?;
+        set("allowed_env", overlay.allowed_env.map(StringOrVec::into_set), &mut m.allowed_env)?;
+        set("allowed_kv_stores", overlay.allowed_kv_stores.map(StringOrVec::into_set), &mut m.allowed_kv_stores)?;
+        set("allowed_variables", overlay.allowed_variables.map(StringOrVec::into_set), &mut m.allowed_variables)?;
+        set("allowed_provides", overlay.allowed_provides.map(StringOrVec::into_set), &mut m.allowed_provides)?;
         macro_rules! opt {
           ($k:expr, $val:expr => $dst:expr; $fill:expr) => {
             if let Some(v) = $val {
@@ -4175,8 +4102,8 @@ pub mod include {
           };
         }
         opt!("fs_root", overlay.fs_root => m.fs_root; false);
-        opt!("profile", overlay.profile => m.profile; false);
-        opt!("limits", overlay.limits => m.limits; false);
+        opt!("profile", profile => m.profile; false);
+        opt!("limits", limits => m.limits; false);
         if let Some(v) = overlay.max_provided_services {
           let existing = m.limits.as_ref().and_then(|l| l.max_provided_services);
           if signed && existing != Some(v) {
@@ -4184,8 +4111,8 @@ pub mod include {
           }
           m.limits.get_or_insert_with(Default::default).max_provided_services = Some(v);
         }
-        opt!("wasi", overlay.wasi => m.wasi; false);
-        opt!("config_schema", overlay.config_schema => m.config_schema; false);
+        opt!("wasi", wasi => m.wasi; false);
+        opt!("config_schema", config_schema => m.config_schema; false);
         opt!("signature", overlay.signature => m.signature; false);
         if let Some(raw) = overlay.blake3 {
           parse_blake3_hex(&raw).map_err(|e| merr(&spec, e))?;
@@ -4547,11 +4474,12 @@ pub mod diagnostics {
   pub const CORDIS_PLUGIN_WIT_V1_0_0: &str = crate::cli::scaffold::CANONICAL_CORDIS_PLUGIN_WIT;
 
   pub fn dump_json(value: &ConfigValue) -> String {
-    serde_json::to_string_pretty(&ConfigValueJson::val(value)).unwrap_or_default()
+    serde_json::to_string_pretty(&ConfigValueJson(value)).unwrap_or_default()
   }
 
   pub fn dump_json_array(items: &[ConfigValue]) -> String {
-    serde_json::to_string_pretty(&ConfigValueJson::arr(items)).unwrap_or_default()
+    let wrapped: Vec<ConfigValueJson<'_>> = items.iter().map(ConfigValueJson).collect();
+    serde_json::to_string_pretty(&wrapped).unwrap_or_default()
   }
 
   pub fn resolve_wit_contract(version: &str) -> Result<(&'static str, &'static str), String> {
@@ -5055,7 +4983,7 @@ pub mod diagnostics {
   /// pretty-printed JSON Schema Draft 2020-12 document.
   pub fn export_schema_type_json_schema(schema: &SchemaType, title: Option<&str>, description: Option<&str>) -> Result<String, String> {
     let doc = schema.to_json_schema(title, description);
-    let mut out = serde_json::to_string_pretty(&ConfigValueJson::val(&doc)).map_err(|e| e.to_string())?;
+    let mut out = serde_json::to_string_pretty(&ConfigValueJson(&doc)).map_err(|e| e.to_string())?;
     out.push('\n');
     Ok(out)
   }
@@ -5132,7 +5060,6 @@ pub mod diagnostics {
 
     #[cfg(feature = "builder")]
     fn check_plugin_build_toolchains(cfg_val: &ConfigValue, base: &Path, penv: &BTreeMap<String, String>, checks: &mut Vec<DoctorCheck>) {
-      use crate::runtime::config::PluginToolchain;
       use CheckStatus::*;
 
       let builds = match extract_plugin_builds(cfg_val) {
@@ -5165,20 +5092,8 @@ pub mod diagnostics {
         let required = crate::builder::preset_required_binaries(tc, &source_dir);
         let mut missing = Vec::new();
         for prog in &required {
-          let check_sdk_bin = matches!(prog.as_str(), "clang" | "clang++");
-          if !executable_available(prog, &source_dir, penv, check_sdk_bin) {
+          if !executable_available(prog, &source_dir, penv, false) {
             missing.push(prog.clone());
-          }
-        }
-        if matches!(tc, PluginToolchain::C | PluginToolchain::Cpp) {
-          match penv.get("WASI_SDK_PATH").map(String::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-            None => missing.push("WASI_SDK_PATH (missing share/wasi-sysroot)".to_owned()),
-            Some(sdk) => {
-              let sysroot = Path::new(sdk).join("share/wasi-sysroot");
-              if !sysroot.is_dir() {
-                missing.push(format!("WASI_SDK_PATH/share/wasi-sysroot ({})", sysroot.display()));
-              }
-            }
           }
         }
         if missing.is_empty() {
@@ -6940,6 +6855,7 @@ pub mod worker {
               wasm::LogRpcLevel::Warn => ch.warn(args),
               wasm::LogRpcLevel::Info => ch.info(args),
               wasm::LogRpcLevel::Debug => ch.debug(args),
+              wasm::LogRpcLevel::Trace => ch.trace(args),
             }
           }),
         )?;
@@ -7167,8 +7083,8 @@ pub mod worker {
       use cordis_integrity::{IntegrityLedger, MlDsa65PublicKey};
       use cordis_logger::{ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, Logger, LoggerService, RotationPolicy};
       use cordis_package_wasm::{
-        WasmCapabilitySet, WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmResourceProfile, WasmTrustPolicy, WasmTrustStore, is_wasm_path, read_regular_file_relative_bounded_io,
-        verify_manifest_ml_dsa_65_signature,
+        WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmResourceProfile, WasmTrustPolicy, WasmTrustStore, is_wasm_path,
+        read_regular_file_relative_bounded_io, verify_manifest_ml_dsa_65_signature,
       };
       use cordis_spec::ConfigValue;
       use tokio::net::UnixStream;
@@ -7297,7 +7213,7 @@ pub mod worker {
         Some(sidecar)
       }
 
-      fn collect_verified_sidecars(config: &WorkerConfig, cfg_dir: &Path, effective_tree: &[ConfigValue], trust_store: Option<&WasmTrustStore>) -> Vec<WasmPluginManifest> {
+      fn collect_verified_sidecars(config: &WorkerConfig, cfg_dir: &Path, effective_tree: &[ConfigValue], trust_store: Option<&WasmTrustStore>) -> Vec<(Option<String>, WasmPluginManifest)> {
         if trust_store.is_none() {
           return Vec::new();
         }
@@ -7305,19 +7221,26 @@ pub mod worker {
           return Vec::new();
         };
         let mut verified = Vec::new();
-        for raw in &config.wasm_plugins {
+        for (idx, raw) in config.wasm_plugins.iter().enumerate() {
           if let Some(sidecar) = load_verified_sidecar(cfg_dir, Some(&canon_cfg_dir), raw, trust_store) {
-            verified.push(sidecar);
+            let key = Path::new(raw).file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()).map(str::to_owned).or_else(|| Some(format!("cli-wasm-{idx}")));
+            verified.push((key, sidecar));
           }
         }
         for item in effective_tree {
-          let _ = walk_config_objects(item, &["plugins", "wasm_plugins", "wasmPlugins"], &mut |_, es, disabled| -> Result<(), ()> {
+          let _ = walk_config_objects(item, &["plugins", "wasm_plugins", "wasmPlugins"], &mut |decl, es, disabled| -> Result<(), ()> {
             if !disabled
               && let Some(name) = es.get("name").and_then(ConfigValue::as_str)
               && is_wasm_path(name)
               && let Some(sidecar) = load_verified_sidecar(cfg_dir, Some(&canon_cfg_dir), name, trust_store)
             {
-              verified.push(sidecar);
+              let decl_key = decl
+                .spec_id()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| Path::new(name).file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()).map(str::to_owned));
+              verified.push((decl_key, sidecar));
             }
             Ok(())
           });
@@ -7326,13 +7249,13 @@ pub mod worker {
       }
 
       fn resolve_worker_wasm_profile(
-        config: &WorkerConfig, effective_tree: &[ConfigValue], wasm_manifests: &HashMap<String, WasmPluginManifest>, verified_sidecars: &[WasmPluginManifest],
+        config: &WorkerConfig, effective_tree: &[ConfigValue], wasm_manifests: &HashMap<String, WasmPluginManifest>, verified_sidecars: &[(Option<String>, WasmPluginManifest)],
       ) -> WasmResourceProfile {
         if let Some(explicit) = config.wasm_profile {
           return explicit;
         }
         let mut highest = WasmResourceProfile::Minimal;
-        for m in wasm_manifests.values().chain(verified_sidecars.iter()) {
+        for m in wasm_manifests.values().chain(verified_sidecars.iter().map(|(_, m)| m)) {
           if let Some(p) = m.profile
             && profile_rank(p) > profile_rank(highest)
           {
@@ -7354,58 +7277,92 @@ pub mod worker {
         highest
       }
 
-      fn resolve_worker_wasm_capabilities(
-        config: &WorkerConfig, effective_tree: &[ConfigValue], wasm_manifests: &HashMap<String, WasmPluginManifest>, verified_sidecars: &[WasmPluginManifest],
-      ) -> Result<WasmCapabilitySet, StartupError> {
-        let mut inject = HashSet::new();
-        for svc in &config.wasm_inject {
-          let t = svc.trim();
-          if !t.is_empty() {
-            inject.insert(t.to_owned());
+      #[derive(Default)]
+      struct PluginCeilingAcc {
+        inject: HashSet<String>,
+        events: HashSet<String>,
+        outbound_hosts: HashSet<String>,
+        env: HashSet<String>,
+        kv_stores: HashSet<String>,
+        variables: HashSet<String>,
+        provides: HashSet<String>,
+      }
+
+      impl PluginCeilingAcc {
+        fn merge_manifest(&mut self, m: &WasmPluginManifest) {
+          self.inject.extend(m.inject.iter().cloned());
+          self.events.extend(m.allowed_events.iter().cloned());
+          self.outbound_hosts.extend(m.allowed_outbound_hosts.iter().cloned());
+          self.env.extend(m.allowed_env.iter().cloned());
+          self.kv_stores.extend(m.allowed_kv_stores.iter().cloned());
+          self.variables.extend(m.allowed_variables.iter().cloned());
+          self.provides.extend(m.allowed_provides.iter().cloned());
+        }
+
+        fn into_capability_set(mut self, env_allow: &HashSet<&str>) -> Result<WasmCapabilitySet, StartupError> {
+          self.env.retain(|k| env_allow.contains(k.as_str()));
+          let mut caps = WasmCapabilitySet::deny_all()
+            .with_allowed_inject(self.inject)
+            .with_allowed_events(self.events)
+            .with_allowed_env(self.env)
+            .with_allowed_kv_stores(self.kv_stores)
+            .with_allowed_variables(self.variables)
+            .with_allowed_provides(self.provides);
+          if !self.outbound_hosts.is_empty() {
+            caps = caps.with_allowed_outbound_hosts(self.outbound_hosts).map_err(StartupError::boot)?;
           }
+          Ok(caps)
         }
-        let mut events = HashSet::new();
-        let mut outbound_hosts = HashSet::new();
-        let mut env = HashSet::new();
-        let mut kv_stores = HashSet::new();
-        let mut variables = HashSet::new();
-        let mut provides = HashSet::new();
+      }
 
-        let mut merge = |m: &WasmPluginManifest| {
-          inject.extend(m.inject.iter().cloned());
-          events.extend(m.allowed_events.iter().cloned());
-          outbound_hosts.extend(m.allowed_outbound_hosts.iter().cloned());
-          env.extend(m.allowed_env.iter().cloned());
-          kv_stores.extend(m.allowed_kv_stores.iter().cloned());
-          variables.extend(m.allowed_variables.iter().cloned());
-          provides.extend(m.allowed_provides.iter().cloned());
-        };
+      fn resolve_worker_wasm_capabilities(
+        config: &WorkerConfig, effective_tree: &[ConfigValue], wasm_manifests: &HashMap<String, WasmPluginManifest>, verified_sidecars: &[(Option<String>, WasmPluginManifest)],
+      ) -> Result<WasmCapabilityCeilingPolicy, StartupError> {
+        let cli_inject: Vec<String> = config.wasm_inject.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+        let env_allow: HashSet<&str> = config.env_allow.iter().map(String::as_str).map(str::trim).filter(|s| !s.is_empty()).collect();
+        let mut per_plugin: HashMap<String, PluginCeilingAcc> = HashMap::new();
 
-        for m in wasm_manifests.values().chain(verified_sidecars.iter()) {
-          merge(m);
-        }
         for item in effective_tree {
-          let _ = walk_config_objects(item, &["plugins", "wasm_plugins", "wasmPlugins"], &mut |decl, _, disabled| -> Result<(), ()> {
+          let _ = walk_config_objects(item, &["plugins", "wasm_plugins", "wasmPlugins"], &mut |decl, _es, disabled| -> Result<(), ()> {
             if !disabled && let Ok(m) = parse_decl_wasm_manifest(decl) {
-              merge(&m);
+              let key = m.name.trim();
+              if !key.is_empty() {
+                let entry = per_plugin.entry(key.to_owned()).or_default();
+                entry.merge_manifest(&m);
+                if m.signature.is_none() {
+                  entry.inject.extend(cli_inject.iter().cloned());
+                }
+              }
             }
             Ok(())
           });
         }
-        let env_allow: HashSet<&str> = config.env_allow.iter().map(String::as_str).map(str::trim).filter(|s| !s.is_empty()).collect();
-        env.retain(|k| env_allow.contains(k.as_str()));
-
-        let mut caps = WasmCapabilitySet::deny_all()
-          .with_allowed_inject(inject)
-          .with_allowed_events(events)
-          .with_allowed_env(env)
-          .with_allowed_kv_stores(kv_stores)
-          .with_allowed_variables(variables)
-          .with_allowed_provides(provides);
-        if !outbound_hosts.is_empty() {
-          caps = caps.with_allowed_outbound_hosts(outbound_hosts).map_err(StartupError::boot)?;
+        for (id_key, m) in wasm_manifests {
+          let primary = m.name.trim();
+          let keys: Vec<&str> = [primary, id_key.trim()].into_iter().filter(|k| !k.is_empty()).collect();
+          for k in keys {
+            let entry = per_plugin.entry(k.to_owned()).or_default();
+            entry.merge_manifest(m);
+            if m.signature.is_none() {
+              entry.inject.extend(cli_inject.iter().cloned());
+            }
+          }
         }
-        Ok(caps)
+        for (decl_key, sidecar) in verified_sidecars {
+          let primary = sidecar.name.trim();
+          if !primary.is_empty() {
+            per_plugin.entry(primary.to_owned()).or_default().merge_manifest(sidecar);
+          }
+          if let Some(dk) = decl_key.as_deref().map(str::trim).filter(|k| !k.is_empty() && *k != primary) {
+            per_plugin.entry(dk.to_owned()).or_default().merge_manifest(sidecar);
+          }
+        }
+
+        let mut ceilings = HashMap::with_capacity(per_plugin.len());
+        for (plugin, acc) in per_plugin {
+          ceilings.insert(plugin, acc.into_capability_set(&env_allow)?);
+        }
+        Ok(WasmCapabilityCeilingPolicy::per_plugin(ceilings))
       }
 
       fn build_cli_wasm_patches(config: &WorkerConfig, base_dir: &Path, cfg_dir: &Path) -> Result<(Vec<PatchOptions>, HashMap<String, WasmPluginManifest>), StartupError> {
@@ -7671,10 +7628,11 @@ pub mod worker {
               cordis_package_wasm::WasmLogLevel::Error => ch.error(args),
               cordis_package_wasm::WasmLogLevel::Warn => ch.warn(args),
               cordis_package_wasm::WasmLogLevel::Info => ch.info(args),
-              cordis_package_wasm::WasmLogLevel::Debug | cordis_package_wasm::WasmLogLevel::Trace => ch.debug(args),
+              cordis_package_wasm::WasmLogLevel::Debug => ch.debug(args),
+              cordis_package_wasm::WasmLogLevel::Trace => ch.trace(args),
             }
           });
-          let mut loader = WasmPluginLoader::new(limits).map_err(StartupError::boot)?.with_log_sink(log_sink).with_capabilities(capabilities);
+          let mut loader = WasmPluginLoader::new(limits).map_err(StartupError::boot)?.with_log_sink(log_sink).with_fs_root(".").map_err(StartupError::boot)?.with_capability_ceiling(capabilities);
           if let Some(store) = trust_store {
             loader = loader.with_trust_store(store);
           }

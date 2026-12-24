@@ -144,7 +144,7 @@ const KEY: OptSpec = opt!(v "key", Some('k'), "path", "ML-DSA-65 secret key");
 const LO: OptSpec = opt!(v "ledger-out", None, "path", "Write integrity ledger on shutdown");
 const ROOT_O: &[OptSpec] = &[opt!(b "version", Some('v'), "Show version"), opt!(v "cwd", Some('C'), "dir", "Change working directory"), H];
 const SCAF_O: &[OptSpec] = &[
-  opt!(v "template", Some('t'), "tpl", "Project template", ["rust-app", "wasm-plugin", "wasm-plugin-c", "wasm-plugin-cpp", "wasm-plugin-go", "wasm-plugin-python", "wasm-plugin-js", "wasm-plugin-ts"]),
+  opt!(v "template", Some('t'), "tpl", "Project template", ["rust-app", "wasm-plugin"]),
   opt!(b "yes", Some('y'), "Accept defaults"),
   opt!(b "force", Some('f'), "Overwrite non-empty dir"),
   opt!(b "ignore-existing", None, "Keep existing files in non-empty dir"),
@@ -1049,7 +1049,7 @@ pub mod scaffold {
   }
 
   pub const CANONICAL_CORDIS_PLUGIN_WIT: &str = include_str!("../../cordis-package-wasm/wit/plugin.wit");
-  pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin, wasm-plugin-c, wasm-plugin-cpp, wasm-plugin-go, wasm-plugin-python, wasm-plugin-js, wasm-plugin-ts";
+  pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin";
 
   macro_rules! f {
     (wit) => {
@@ -1095,55 +1095,6 @@ pub mod scaffold {
         f!(wit),
         f!(".gitignore" => "wasm-plugin/gitignore.tmpl"),
         f!("README.md" => "wasm-plugin/README.md")
-      ];
-      WasmPluginC, "wasm-plugin-c", "Cordis C WASM Component Model plugin (cordis:plugin@1.0.0, wit-bindgen, wasi-sdk, postcard)", [
-        f!(wit),
-        f!("cordis.yml" => "wasm-plugin-c/cordis.yml"),
-        f!("Makefile" => "wasm-plugin-c/Makefile"),
-        f!("src/plugin.c" => "wasm-plugin-c/src/plugin.c"),
-        f!(".gitignore" => "wasm-plugin-c/gitignore.tmpl"),
-        f!("README.md" => "wasm-plugin-c/README.md")
-      ];
-      WasmPluginCpp, "wasm-plugin-cpp", "Cordis C++ WASM Component Model plugin (cordis:plugin@1.0.0, wit-bindgen, wasi-sdk clang++, postcard)", [
-        f!(wit),
-        f!("cordis.yml" => "wasm-plugin-cpp/cordis.yml"),
-        f!("Makefile" => "wasm-plugin-cpp/Makefile"),
-        f!("src/plugin.cpp" => "wasm-plugin-cpp/src/plugin.cpp"),
-        f!(".gitignore" => "wasm-plugin-cpp/gitignore.tmpl"),
-        f!("README.md" => "wasm-plugin-cpp/README.md")
-      ];
-      WasmPluginGo, "wasm-plugin-go", "Cordis Go WASM Component Model plugin (cordis:plugin@1.0.0, TinyGo wasip2, postcard)", [
-        f!(wit),
-        f!("cordis.yml" => "wasm-plugin-go/cordis.yml"),
-        f!("go.mod" => "wasm-plugin-go/go.mod"),
-        f!("main.go" => "wasm-plugin-go/main.go"),
-        f!(".gitignore" => "wasm-plugin-go/gitignore.tmpl"),
-        f!("README.md" => "wasm-plugin-go/README.md")
-      ];
-      WasmPluginPython, "wasm-plugin-python", "Cordis Python WASM Component Model plugin (cordis:plugin@1.0.0, componentize-py, postcard)", [
-        f!(wit),
-        f!("cordis.yml" => "wasm-plugin-python/cordis.yml"),
-        f!("pyproject.toml" => "wasm-plugin-python/pyproject.toml"),
-        f!("app.py" => "wasm-plugin-python/app.py"),
-        f!(".gitignore" => "wasm-plugin-python/gitignore.tmpl"),
-        f!("README.md" => "wasm-plugin-python/README.md")
-      ];
-      WasmPluginJs, "wasm-plugin-js", "Cordis JavaScript WASM Component Model plugin (cordis:plugin@1.0.0, jco componentize, postcard)", [
-        f!(wit),
-        f!("cordis.yml" => "wasm-plugin-js/cordis.yml"),
-        f!("package.json" => "wasm-plugin-js/package.json"),
-        f!("src/plugin.js" => "wasm-plugin-js/src/plugin.js"),
-        f!(".gitignore" => "wasm-plugin-js/gitignore.tmpl"),
-        f!("README.md" => "wasm-plugin-js/README.md")
-      ];
-      WasmPluginTs, "wasm-plugin-ts", "Cordis TypeScript WASM Component Model plugin (cordis:plugin@1.0.0, tsc + jco componentize, postcard)", [
-        f!(wit),
-        f!("cordis.yml" => "wasm-plugin-ts/cordis.yml"),
-        f!("package.json" => "wasm-plugin-ts/package.json"),
-        f!("tsconfig.json" => "wasm-plugin-ts/tsconfig.json"),
-        f!("src/plugin.ts" => "wasm-plugin-ts/src/plugin.ts"),
-        f!(".gitignore" => "wasm-plugin-ts/gitignore.tmpl"),
-        f!("README.md" => "wasm-plugin-ts/README.md")
       ];
   }
 
@@ -1375,10 +1326,7 @@ pub mod scaffold {
       }
       let rel = root.strip_prefix(cwd).ok().filter(|p| !p.as_os_str().is_empty());
       let cd = rel.map_or(String::new(), |p| format!("  cd {}\n", p.display()));
-      let cargo = to_valid_cargo_name(proj);
-      let id = cargo.replace('-', "_");
-      let flag = (cargo != id).then(|| format!(" --plugin-name {cargo}"));
-      let flag = flag.as_deref().unwrap_or("");
+      let id = to_valid_cargo_name(proj).replace('-', "_");
       let (sk, pk) = (crate::runtime::config::DEFAULT_SECRET_KEY_PATH, crate::runtime::config::DEFAULT_PUBLIC_KEY_PATH);
       match tpl {
         RustApp => print!("  You can build and run it with:\n\n{cd}  cargo check\n  cargo test\n  cargo run\n  cordis check\n  cordis doctor\n  cordis run\n\n"),
@@ -1391,17 +1339,6 @@ pub mod scaffold {
           sk = sk,
           pk = pk,
           id = id
-        ),
-        _ => print!(
-          concat!(
-            "  Next steps:\n\n{cd}  cordis dev\n  cordis keygen\n  cordis build --release --sign-key {sk}\n", "  cordis run --trust-key {pk}\n  cordis sign-wasm ./build/{id}.wasm --key {sk}{flag}\n",
-            "  cordis verify-wasm ./build/{id}.wasm --trust-key {pk}{flag}\n\n"
-          ),
-          cd = cd,
-          sk = sk,
-          pk = pk,
-          id = id,
-          flag = flag
         ),
       }
       Ok(())

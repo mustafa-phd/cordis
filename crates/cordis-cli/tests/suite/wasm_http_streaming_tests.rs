@@ -144,7 +144,7 @@ async fn http_bridge_streams_over_1mib_download_in_bounded_chunks() {
   let mut received = Vec::with_capacity(TOTAL_BYTES);
   let mut chunk_count = 0usize;
   loop {
-    let read_req = HttpStreamReadRequest { stream_id: open_resp.stream_id, max_bytes: Some(MAX_PAYLOAD) };
+    let read_req = HttpStreamReadRequest { stream_id: open_resp.stream_id, max_bytes: Some(MAX_PAYLOAD as u32) };
     let raw = rpc.call_with_context(&caller, "stream_read", encode_postcard(&read_req).unwrap()).await.expect("stream_read must succeed");
     assert!(raw.len() <= MAX_PAYLOAD, "encoded stream_read response ({} bytes) must fit within max_payload_bytes ({MAX_PAYLOAD})", raw.len());
     let resp: HttpStreamReadResponse = decode_postcard(&raw).unwrap();
@@ -250,7 +250,7 @@ async fn http_bridge_streams_over_1mib_upload_and_reads_response() {
     let write_req = HttpStreamWriteRequest { stream_id: open_resp.stream_id, chunk: chunk.to_vec() };
     let write_raw = rpc.call_with_context(&caller, "stream_write", encode_postcard(&write_req).unwrap()).await.expect("stream_write");
     let write_resp: HttpStreamWriteResponse = decode_postcard(&write_raw).unwrap();
-    assert_eq!(write_resp.written, chunk.len());
+    assert_eq!(write_resp.written, chunk.len() as u32);
   }
 
   let fin_raw = rpc.call_with_context(&caller, "stream_finish", encode_postcard(&HttpStreamFinishRequest { stream_id: open_resp.stream_id }).unwrap()).await.expect("stream_finish");

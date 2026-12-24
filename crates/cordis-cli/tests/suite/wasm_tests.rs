@@ -535,7 +535,10 @@ mod wasm_host_tests {
     let rt_trusted = NativeRuntime::boot_with_env_and_trust_keys(&wcfg_strict, &logger_svc.logger("cordis"), Some(&penv), &[trusted_kp.public_key().clone()])
       .await
       .expect("sidecar verified against trusted key should boot with declared profile and capabilities");
-    let trusted_caps = rt_trusted.wasm_loader().capabilities();
+    let trusted_policy = rt_trusted.wasm_loader().capability_ceiling();
+    assert!(trusted_policy.is_per_plugin());
+    assert!(!rt_trusted.wasm_loader().capabilities().allowed_events().contains("escalated:event"), "verified sidecar must not escalate default ceiling for other plugins");
+    let trusted_caps = trusted_policy.ceiling_for_plugin("plug");
     assert!(trusted_caps.allowed_events().contains("escalated:event"), "verified signed sidecar should grant declared allowed_events");
     assert!(trusted_caps.allowed_inject().contains("std:http"), "verified signed sidecar should grant declared inject");
     assert!(!trusted_caps.allowed_outbound_hosts().is_empty(), "verified signed sidecar should grant declared allowed_outbound_hosts");
@@ -586,5 +589,244 @@ mod wasm_host_tests {
     let err_inc =
       Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().expect("Include::start must reject symlinked sidecar");
     assert!(matches!(err_inc, IncludeError::Host(ref h) if h.code == "INVALID_WASM_MANIFEST" && h.message.contains("symlink")), "got: {err_inc:?}");
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn native_runtime_enforces_per_plugin_wasm_capability_ceilings_without_cross_plugin_leakage() {
+    use std::collections::BTreeMap;
+
+    use cordis_cli::WorkerConfig;
+    use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
+    use cordis_package_wasm::{KvGetRequest, WasmRpcService, encode_postcard, sign_manifest_ml_dsa_65_signature};
+
+    // Real WASM component whose `on-call` dispatches by method name:
+    //   "emit_alpha"    -> host::emit("alpha:evt", b"hi")
+    //   "kv_get"        -> host::call("std:kv", "get", payload)
+    //   "provide_alpha" -> host::provide("svc_a")
+    let build_probe_wasm = |probe_svc: &str| -> Vec<u8> {
+      let probe_hex = crate::common::wasm_helpers::escape_wat_bytes(probe_svc.as_bytes());
+      let probe_len = probe_svc.len();
+      let wat = format!(
+        r#"
+(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "emit" (func $emit (param "topic" string) (param "payload" (list u8)) (result (result u32 (error string)))))
+    (export "provide" (func $provide (param "service" string) (result (result (error string)))))
+    (export "call" (func $call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get 2) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "emit" (func $host_emit))
+  (alias export $host "provide" (func $host_provide))
+  (alias export $host "call" (func $host_call))
+  (core func $host_emit_lower (canon lower (func $host_emit) (memory $mem) (realloc $realloc)))
+  (core func $host_provide_lower (canon lower (func $host_provide) (memory $mem) (realloc $realloc)))
+  (core func $host_call_lower (canon lower (func $host_call) (memory $mem) (realloc $realloc)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 1))
+    (import "host" "emit" (func $emit (param i32 i32 i32 i32 i32)))
+    (import "host" "provide" (func $provide (param i32 i32 i32)))
+    (import "host" "call" (func $call (param i32 i32 i32 i32 i32 i32 i32)))
+    (data (i32.const 512) "alpha:evt")
+    (data (i32.const 528) "hi")
+    (data (i32.const 544) "kv")
+    (data (i32.const 560) "get")
+    (data (i32.const 576) "svc_a")
+    (data (i32.const 592) "ok")
+    (data (i32.const 608) "{probe_hex}")
+    (func (export "apply") (param i32 i32) (result i32)
+      (call $provide (i32.const 608) (i32.const {probe_len}) (i32.const 256))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param $s_ptr i32) (param $s_len i32) (param $m_ptr i32) (param $m_len i32) (param $p_ptr i32) (param $p_len i32) (result i32)
+      (local $tag i32)
+      (local.set $tag (i32.load8_u (local.get $m_ptr)))
+      ;; 'e' (101) -> emit_alpha
+      (if (i32.eq (local.get $tag) (i32.const 101))
+        (then
+          (call $emit (i32.const 512) (i32.const 9) (i32.const 528) (i32.const 2) (i32.const 128))
+          (if (i32.eq (i32.load8_u (i32.const 128)) (i32.const 0))
+            (then
+              (i32.store (i32.const 256) (i32.const 0))
+              (i32.store (i32.const 260) (i32.const 592))
+              (i32.store (i32.const 264) (i32.const 2))
+            )
+            (else
+              (i32.store (i32.const 256) (i32.const 1))
+              (i32.store (i32.const 260) (i32.load (i32.const 132)))
+              (i32.store (i32.const 264) (i32.load (i32.const 136)))
+            )
+          )
+          (return (i32.const 256))
+        )
+      )
+      ;; 'k' (107) -> kv_get
+      (if (i32.eq (local.get $tag) (i32.const 107))
+        (then
+          (call $call (i32.const 544) (i32.const 2) (i32.const 560) (i32.const 3) (local.get $p_ptr) (local.get $p_len) (i32.const 256))
+          (return (i32.const 256))
+        )
+      )
+      ;; 'p' (112) -> provide_alpha
+      (call $provide (i32.const 576) (i32.const 5) (i32.const 128))
+      (if (i32.eq (i32.load8_u (i32.const 128)) (i32.const 0))
+        (then
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const 592))
+          (i32.store (i32.const 264) (i32.const 2))
+        )
+        (else
+          (i32.store (i32.const 256) (i32.const 1))
+          (i32.store (i32.const 260) (i32.load (i32.const 132)))
+          (i32.store (i32.const 264) (i32.load (i32.const 136)))
+        )
+      )
+      (i32.const 256)
+    )
+    (func (export "dispose"))
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $mem))))
+    (with "host" (instance
+      (export "emit" (func $host_emit_lower))
+      (export "provide" (func $host_provide_lower))
+      (export "call" (func $host_call_lower))
+    ))
+  ))
+  (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "apply") (memory $mem) (realloc $realloc)))
+  (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "on-event") (memory $mem) (realloc $realloc)))
+  (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $impl_inst "on-call") (memory $mem) (realloc $realloc)))
+  (func $dispose (canon lift (core func $impl_inst "dispose") (memory $mem) (realloc $realloc)))
+  (instance $g
+    (export "apply" (func $apply))
+    (export "on-event" (func $on_event))
+    (export "on-call" (func $on_call))
+    (export "dispose" (func $dispose))
+  )
+  (export "cordis:plugin/guest@1.0.0" (instance $g))
+)
+"#
+      );
+      wat::parse_str(&wat).expect("valid multi-plugin isolation component WAT")
+    };
+    let wasm_a = build_probe_wasm("probe_a");
+    let wasm_b = build_probe_wasm("probe_b");
+
+    // 1. Declarative isolation: Plugin A's allowed_inject / allowed_events / allowed_provides MUST NOT leak to Plugin B.
+    let ws = TempDir::new("per-plugin-isolation");
+    let dir = ws.0.path();
+    std::fs::write(dir.join("plug_a.wasm"), &wasm_a).unwrap();
+    std::fs::write(dir.join("plug_b.wasm"), &wasm_b).unwrap();
+
+    // Unsigned sidecar on plug_b trying to escalate into plug_a's capabilities.
+    let mut b_sidecar = WasmPluginManifest::new("plugin-b");
+    b_sidecar.inject.insert("kv".into());
+    b_sidecar.allowed_kv_stores.insert("alpha_kv".into());
+    b_sidecar.allowed_events.insert("alpha:evt".into());
+    b_sidecar.allowed_provides.insert("svc_a".into());
+    b_sidecar.allowed_provides.insert("probe_b".into());
+    std::fs::write(dir.join("plug_b.wasm.postcard"), postcard::to_allocvec(&b_sidecar).unwrap()).unwrap();
+
+    let cfg_path = dir.join("cordis.yml");
+    std::fs::write(
+      &cfg_path,
+      r#"- id: plugin-a
+  name: ./plug_a.wasm
+  inject: ["kv"]
+  allowed_kv_stores: [alpha_kv]
+  allowed_events: ["alpha:evt"]
+  allowed_provides: [svc_a, probe_a]
+- id: plugin-b
+  name: ./plug_b.wasm
+  allowed_events: ["beta:evt"]
+  allowed_provides: [probe_b]
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = WorkerConfig { base_url: Some(dir.to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), allow_unsigned_wasm: true, ..WorkerConfig::default() };
+    cfg.env.no_env = true;
+    let logger_svc = build_logger(&cfg).expect("logger");
+    let rt = NativeRuntime::boot_with_env(&cfg, &logger_svc.logger("cordis"), Some(&BTreeMap::new())).await.expect("boot multi-plugin NativeRuntime");
+
+    let policy = rt.wasm_loader().capability_ceiling();
+    assert!(policy.is_per_plugin(), "NativeRuntime must use PerPlugin capability ceiling policy");
+    let ceil_a = policy.ceiling_for_plugin("plugin-a");
+    let ceil_b = policy.ceiling_for_plugin("plugin-b");
+    assert!(ceil_a.allowed_inject().contains("kv"));
+    assert!(ceil_a.allowed_events().contains("alpha:evt"));
+    assert!(ceil_a.allowed_provides().contains("svc_a"));
+    assert!(!ceil_b.allowed_inject().contains("kv"), "plugin-a inject must not leak to plugin-b ceiling");
+    assert!(!ceil_b.allowed_events().contains("alpha:evt"), "plugin-a allowed_events must not leak to plugin-b ceiling");
+    assert!(!ceil_b.allowed_provides().contains("svc_a"), "plugin-a allowed_provides must not leak to plugin-b ceiling");
+
+    let probe_a = rt.ctx().service_named::<WasmRpcService>("probe_a").expect("probe_a service");
+    let probe_b = rt.ctx().service_named::<WasmRpcService>("probe_b").expect("probe_b service");
+    let kv_payload = encode_postcard(&KvGetRequest { store: "alpha_kv".into(), key: "k".into() }).unwrap();
+
+    // Plugin A succeeds on its declared capabilities.
+    assert_eq!(probe_a.call("emit_alpha", Vec::new()).await.expect("plugin-a emit alpha:evt"), b"ok");
+    probe_a.call("kv_get", kv_payload.clone()).await.expect("plugin-a std:kv get on alpha_kv");
+    assert_eq!(probe_a.call("provide_alpha", Vec::new()).await.expect("plugin-a provide svc_a"), b"ok");
+
+    // Plugin B is denied all of Plugin A's capabilities even though both run in the same NativeRuntime.
+    assert!(probe_b.call("emit_alpha", Vec::new()).await.is_err(), "plugin-b must NOT be allowed to emit plugin-a's event");
+    assert!(probe_b.call("kv_get", kv_payload).await.is_err(), "plugin-b must NOT be allowed to call plugin-a's injected std:kv");
+    assert!(probe_b.call("provide_alpha", Vec::new()).await.is_err(), "plugin-b must NOT be allowed to provide plugin-a's service");
+
+    rt.shutdown().await;
+
+    // 2. Signed sidecar isolation: verified signed capabilities for plugin-a do NOT leak to plugin-b.
+    let ws_signed = TempDir::new("per-plugin-signed-isolation");
+    let sdir = ws_signed.0.path();
+    std::fs::write(sdir.join("signed_a.wasm"), &wasm_a).unwrap();
+    std::fs::write(sdir.join("signed_b.wasm"), &wasm_b).unwrap();
+
+    let kp = cordis_integrity::MlDsa65Keypair::generate().unwrap();
+    let mut m_a = WasmPluginManifest::new("signed-a");
+    m_a.allowed_events.insert("alpha:evt".into());
+    m_a.allowed_provides.insert("svc_a".into());
+    m_a.allowed_provides.insert("probe_a".into());
+    m_a.signature = Some(sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm_a, &m_a).unwrap());
+    std::fs::write(sdir.join("signed_a.wasm.postcard"), postcard::to_allocvec(&m_a).unwrap()).unwrap();
+
+    let mut m_b = WasmPluginManifest::new("signed-b");
+    m_b.allowed_events.insert("beta:evt".into());
+    m_b.allowed_provides.insert("probe_b".into());
+    m_b.signature = Some(sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm_b, &m_b).unwrap());
+    std::fs::write(sdir.join("signed_b.wasm.postcard"), postcard::to_allocvec(&m_b).unwrap()).unwrap();
+
+    let scfg_path = sdir.join("cordis.yml");
+    std::fs::write(&scfg_path, "- id: signed-a\n  name: ./signed_a.wasm\n- id: signed-b\n  name: ./signed_b.wasm\n").unwrap();
+    let mut scfg = WorkerConfig { base_url: Some(sdir.to_string_lossy().into_owned()), path: scfg_path.to_string_lossy().into_owned(), allow_unsigned_wasm: false, ..WorkerConfig::default() };
+    scfg.env.no_env = true;
+    let rt_s =
+      NativeRuntime::boot_with_env_and_trust_keys(&scfg, &logger_svc.logger("cordis"), Some(&BTreeMap::new()), &[kp.public_key().clone()]).await.expect("boot signed multi-plugin NativeRuntime");
+
+    let sp_a = rt_s.ctx().service_named::<WasmRpcService>("probe_a").expect("signed probe_a");
+    let sp_b = rt_s.ctx().service_named::<WasmRpcService>("probe_b").expect("signed probe_b");
+    assert_eq!(sp_a.call("emit_alpha", Vec::new()).await.expect("signed-a emit alpha:evt"), b"ok");
+    assert_eq!(sp_a.call("provide_alpha", Vec::new()).await.expect("signed-a provide svc_a"), b"ok");
+    assert!(sp_b.call("emit_alpha", Vec::new()).await.is_err(), "signed-a allowed_events must not leak to signed-b");
+    assert!(sp_b.call("provide_alpha", Vec::new()).await.is_err(), "signed-a allowed_provides must not leak to signed-b");
+
+    rt_s.shutdown().await;
   }
 }

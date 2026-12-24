@@ -6,15 +6,12 @@ use cordis_cli::cli::scaffold::{
 
 #[test]
 fn builtin_template_lookup_and_metadata() {
-  assert_eq!(BUILTIN_TEMPLATES.len(), 8);
+  assert_eq!(BUILTIN_TEMPLATES.len(), 2);
   assert_eq!(BuiltinTemplate::from_name("rust-app"), Some(BuiltinTemplate::RustApp));
   assert_eq!(BuiltinTemplate::from_name("wasm-plugin"), Some(BuiltinTemplate::WasmPlugin));
-  assert_eq!(BuiltinTemplate::from_name("wasm-plugin-c"), Some(BuiltinTemplate::WasmPluginC));
-  assert_eq!(BuiltinTemplate::from_name("wasm-plugin-cpp"), Some(BuiltinTemplate::WasmPluginCpp));
-  assert_eq!(BuiltinTemplate::from_name("wasm-plugin-go"), Some(BuiltinTemplate::WasmPluginGo));
-  assert_eq!(BuiltinTemplate::from_name("wasm-plugin-python"), Some(BuiltinTemplate::WasmPluginPython));
-  assert_eq!(BuiltinTemplate::from_name("wasm-plugin-js"), Some(BuiltinTemplate::WasmPluginJs));
-  assert_eq!(BuiltinTemplate::from_name("wasm-plugin-ts"), Some(BuiltinTemplate::WasmPluginTs));
+  for removed in ["wasm-plugin-c", "wasm-plugin-cpp", "wasm-plugin-go", "wasm-plugin-python", "wasm-plugin-js", "wasm-plugin-ts"] {
+    assert_eq!(BuiltinTemplate::from_name(removed), None, "legacy template {removed} should be removed");
+  }
   assert_eq!(BuiltinTemplate::from_name("@cordisjs/boilerplate"), None);
   assert_eq!(BuiltinTemplate::from_name("ts-app"), None);
   assert_eq!(BuiltinTemplate::from_name(""), None);
@@ -134,15 +131,7 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
 
   assert!(CANONICAL_CORDIS_PLUGIN_WIT.contains("package cordis:plugin@1.0.0;"));
 
-  let wasm_templates: &[(BuiltinTemplate, &str, &str)] = &[
-    (BuiltinTemplate::WasmPlugin, "rust", "standard"),
-    (BuiltinTemplate::WasmPluginC, "c", "standard"),
-    (BuiltinTemplate::WasmPluginCpp, "cpp", "standard"),
-    (BuiltinTemplate::WasmPluginGo, "go", "standard"),
-    (BuiltinTemplate::WasmPluginPython, "python", "polyglot"),
-    (BuiltinTemplate::WasmPluginJs, "javascript", "polyglot"),
-    (BuiltinTemplate::WasmPluginTs, "typescript", "polyglot"),
-  ];
+  let wasm_templates: &[(BuiltinTemplate, &str, &str)] = &[(BuiltinTemplate::WasmPlugin, "rust", "standard")];
 
   for &(tpl, expected_toolchain, expected_profile) in wasm_templates {
     assert!(tpl.description().contains("cordis:plugin@1.0.0"), "{} description must mention cordis:plugin@1.0.0: {}", tpl.name(), tpl.description());
@@ -164,18 +153,6 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
         assert!(!file.contents.contains(forbidden), "{} file {} must not reference {forbidden}", tpl.name(), file.path);
       }
     }
-  }
-
-  let go_main = BuiltinTemplate::WasmPluginGo.files().iter().find(|f| f.path == "main.go").expect("wasm-plugin-go main.go").contents;
-  assert!(go_main.contains("\"{{project_name}}/internal/gen/cordis/plugin/guest\""), "wasm-plugin-go main.go must import generated bindings via {{{{project_name}}}}");
-  assert!(!go_main.contains("cordis-example-wasm-plugin-go"), "wasm-plugin-go main.go must not hardcode cordis-example-wasm-plugin-go");
-
-  for &tpl in &[BuiltinTemplate::WasmPluginC, BuiltinTemplate::WasmPluginCpp, BuiltinTemplate::WasmPluginGo, BuiltinTemplate::WasmPluginPython] {
-    let readme = tpl.files().iter().find(|f| f.path == "README.md").unwrap_or_else(|| panic!("{} must include README.md", tpl.name())).contents;
-    assert!(readme.contains("cordis dev"), "{} README.md must document cordis dev", tpl.name());
-    assert!(readme.contains("cordis build"), "{} README.md must document cordis build", tpl.name());
-    assert!(readme.contains("cordis sign-wasm"), "{} README.md must document cordis sign-wasm", tpl.name());
-    assert!(readme.contains("postcard"), "{} README.md must document postcard binary framing", tpl.name());
   }
 }
 

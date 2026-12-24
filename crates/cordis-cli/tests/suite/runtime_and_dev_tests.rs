@@ -1632,7 +1632,12 @@ async fn native_runtime_derives_cli_capability_ceiling_and_clamps_allowed_env() 
   cfg.env_allow = vec!["ALLOWED_KEY".into()];
   let svc = build_logger(&cfg).expect("logger");
   let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&BTreeMap::new())).await.expect("boot runtime");
-  let caps = rt.wasm_loader().capabilities();
+  let policy = rt.wasm_loader().capability_ceiling();
+  assert!(policy.is_per_plugin(), "CLI runtime must use per-plugin capability ceilings");
+  let default_caps = rt.wasm_loader().capabilities();
+  assert!(!default_caps.allowed_provides().contains("my_svc"), "default ceiling for unknown plugins must remain deny-all");
+  assert!(!policy.ceiling_for_plugin("my-plug").allowed_provides().contains("disabled_svc"));
+  let caps = policy.ceiling_for_plugin("act");
   assert!(caps.allowed_provides().contains("my_svc"));
   assert!(!caps.allowed_provides().contains("disabled_svc"));
   assert!(caps.allowed_events().contains("lifecycle:disposed"));

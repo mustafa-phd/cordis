@@ -2788,3 +2788,183 @@ async fn optional_template_inject_starts_when_absent_confines_wasm_when_present_
     ctx.fiber().dispose().await.unwrap();
   }
 }
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_runtime_fs_root_ceiling_confines_std_fs_and_denies_escapes_or_omitted_root() {
+  use std::collections::BTreeMap;
+
+  use cordis_cli::WorkerConfig;
+  use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
+  use cordis_package_wasm::{FsReadFileRequest, FsReadFileResponse, WasmRpcService};
+
+  // Real WASM component whose `apply` registers `svc_name` via `host::provide` and whose
+  // `on-call` forwards `(service="std:fs", method="read_file", payload)` to `host::call`.
+  let build_fs_probe_wasm = |svc_name: &str| -> Vec<u8> {
+    let svc_hex = crate::common::wasm_helpers::escape_wat_bytes(svc_name.as_bytes());
+    let svc_len = svc_name.len();
+    let wat = format!(
+      r#"
+(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "provide" (func $provide (param "service" string) (result (result (error string)))))
+    (export "call" (func $call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get 2) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "provide" (func $host_provide))
+  (alias export $host "call" (func $host_call))
+  (core func $host_provide_lower (canon lower (func $host_provide) (memory $mem) (realloc $realloc)))
+  (core func $host_call_lower (canon lower (func $host_call) (memory $mem) (realloc $realloc)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 1))
+    (import "host" "provide" (func $provide (param i32 i32 i32)))
+    (import "host" "call" (func $call (param i32 i32 i32 i32 i32 i32 i32)))
+    (data (i32.const 512) "fs")
+    (data (i32.const 528) "read_file")
+    (data (i32.const 560) "{svc_hex}")
+    (func (export "apply") (param i32 i32) (result i32)
+      (call $provide (i32.const 560) (i32.const {svc_len}) (i32.const 256))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param $s_ptr i32) (param $s_len i32) (param $m_ptr i32) (param $m_len i32) (param $p_ptr i32) (param $p_len i32) (result i32)
+      (call $call (i32.const 512) (i32.const 2) (i32.const 528) (i32.const 9) (local.get $p_ptr) (local.get $p_len) (i32.const 256))
+      (i32.const 256)
+    )
+    (func (export "dispose"))
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $mem))))
+    (with "host" (instance
+      (export "provide" (func $host_provide_lower))
+      (export "call" (func $host_call_lower))
+    ))
+  ))
+  (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "apply") (memory $mem) (realloc $realloc)))
+  (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "on-event") (memory $mem) (realloc $realloc)))
+  (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $impl_inst "on-call") (memory $mem) (realloc $realloc)))
+  (func $dispose (canon lift (core func $impl_inst "dispose") (memory $mem) (realloc $realloc)))
+  (instance $g
+    (export "apply" (func $apply))
+    (export "on-event" (func $on_event))
+    (export "on-call" (func $on_call))
+    (export "dispose" (func $dispose))
+  )
+  (export "cordis:plugin/guest@1.0.0" (instance $g))
+)
+"#
+    );
+    wat::parse_str(&wat).expect("valid fs probe component WAT")
+  };
+
+  let tmp = crate::common::TempDir::new("native-rt-fs-ceiling");
+  let dir = tmp.path();
+  std::fs::create_dir_all(dir.join("data")).unwrap();
+  std::fs::write(dir.join("data/allowed.txt"), b"confined-ok").unwrap();
+  std::fs::write(dir.join("secret.txt"), b"outside-secret").unwrap();
+  std::fs::write(dir.join("fs_confined.wasm"), build_fs_probe_wasm("fs_confined")).unwrap();
+  std::fs::write(dir.join("fs_unrooted.wasm"), build_fs_probe_wasm("fs_unrooted")).unwrap();
+
+  let cfg_path = dir.join("cordis.yml");
+  std::fs::write(
+    &cfg_path,
+    r#"- id: fs-confined
+  name: ./fs_confined.wasm
+  inject: ["fs"]
+  fs_root: data
+  allowed_provides: [fs_confined]
+- id: fs-unrooted
+  name: ./fs_unrooted.wasm
+  inject: ["fs"]
+  allowed_provides: [fs_unrooted]
+"#,
+  )
+  .unwrap();
+
+  let mut cfg = WorkerConfig { base_url: Some(dir.to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), allow_unsigned_wasm: true, ..WorkerConfig::default() };
+  cfg.env.no_env = true;
+  let logger_svc = build_logger(&cfg).expect("logger");
+  let rt = NativeRuntime::boot_with_env(&cfg, &logger_svc.logger("cordis"), Some(&BTreeMap::new())).await.expect("boot NativeRuntime");
+
+  assert_eq!(rt.wasm_loader().fs_root(), Some("."), "NativeRuntime must configure WasmPluginLoader with fs_root ceiling '.'");
+
+  let confined_svc = rt.ctx().service_named::<WasmRpcService>("fs_confined").expect("fs_confined service");
+  let unrooted_svc = rt.ctx().service_named::<WasmRpcService>("fs_unrooted").expect("fs_unrooted service");
+
+  // 1. Confined plugin reading inside its declared `fs_root: data` succeeds.
+  let ok_raw = confined_svc.call("read", encode_postcard(&FsReadFileRequest { path: "allowed.txt".into() }).unwrap()).await.expect("confined std:fs read inside fs_root must succeed");
+  let ok_resp: FsReadFileResponse = decode_postcard(&ok_raw).unwrap();
+  assert_eq!(ok_resp.data, b"confined-ok");
+
+  // 2. Confined plugin attempting to escape `data/` via `../secret.txt` is rejected.
+  let esc_err = confined_svc.call("read", encode_postcard(&FsReadFileRequest { path: "../secret.txt".into() }).unwrap()).await.expect_err("path escape outside fs_root must be rejected");
+  assert!(!esc_err.contains("outside-secret"), "escape error must not leak file contents: {esc_err}");
+
+  // 3. Plugin that omits `fs_root` is denied `std:fs` access even with `inject: [std:fs]`.
+  let denied_err = unrooted_svc.call("read", encode_postcard(&FsReadFileRequest { path: "data/allowed.txt".into() }).unwrap()).await.expect_err("omitted fs_root must deny std:fs access");
+  assert!(denied_err.contains("fs_root") || denied_err.contains("denied"), "expected fs_root denial, got: {denied_err}");
+
+  rt.shutdown().await;
+}
+
+#[cfg(all(feature = "ssr", feature = "template", not(target_arch = "wasm32")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssr_render_template_redacts_cancelled_and_cancels_blocking_task_on_drop() {
+  use std::collections::HashMap;
+
+  use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
+  use cordis_package_wasm::{RenderTemplateRequest, RenderTemplateResponse};
+  use cordis_template::{SourceSpan, TemplateConfig, TemplateError, TemplateService, TemplateValue, VmErrorKind};
+
+  // 1. Verify centralized TemplateError::redacted_message() for Cancelled.
+  assert_eq!(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()).redacted_message(), "template eval error: cancelled");
+
+  // 2. Verify dropping an in-flight render_template future triggers RAII CancelOnDrop cleanly.
+  let ctx = cordis_core::Context::new();
+  let tpl = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+  tpl.register_template("loop.cordis", "{#each items as a}{#each items as b}{a}{/each}{/each}").unwrap();
+  tpl.register_template("ok.cordis", "hi {name}").unwrap();
+  let _prov = ctx.provide(Arc::clone(&tpl)).expect("provide TemplateService");
+
+  let rpc = ssr_rpc_service(SsrBridge::new());
+  let caller = WasmRpcCallerContext::host().with_context(ctx);
+
+  let mut loop_props: HashMap<String, TemplateValue> = HashMap::new();
+  loop_props.insert("items".into(), TemplateValue::List((0..300).map(TemplateValue::Int).collect()));
+  let payload = encode_postcard(&RenderTemplateRequest { template_id: "loop.cordis".into(), props: encode_postcard(&loop_props).unwrap() }).unwrap();
+
+  // Start render and abort while in-flight so CancelOnDrop flips the cancel flag on the blocking task.
+  let handle = tokio::spawn({
+    let rpc = rpc.clone();
+    let caller = caller.clone();
+    async move { rpc.call_with_context(&caller, "render_template", payload).await }
+  });
+  tokio::task::yield_now().await;
+  handle.abort();
+  let _ = handle.await;
+
+  // Subsequent normal render still succeeds cleanly on the same service.
+  let mut ok_props: HashMap<String, TemplateValue> = HashMap::new();
+  ok_props.insert("name".into(), TemplateValue::String("cordis".into()));
+  let ok_payload = encode_postcard(&RenderTemplateRequest { template_id: "ok.cordis".into(), props: encode_postcard(&ok_props).unwrap() }).unwrap();
+  let raw = rpc.call_with_context(&caller, "render_template", ok_payload).await.expect("render_template should succeed after prior cancelled render");
+  let resp: RenderTemplateResponse = decode_postcard(&raw).unwrap();
+  assert_eq!(resp.html, "hi cordis");
+}

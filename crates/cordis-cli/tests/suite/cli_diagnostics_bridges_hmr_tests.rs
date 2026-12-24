@@ -40,14 +40,13 @@ fn doctor_toolchain_probes_pass_fail_custom_auto_and_no_builds() {
 
   // 2. Polyglot + auto-detected + custom builds with missing tools in synthetic PATH.
   let rust_src = dir.path().join("rust_plug");
-  let c_src = dir.path().join("c_plug");
-  let cpp_src = dir.path().join("cpp_plug");
-  let ts_src = dir.path().join("ts_plug");
+  let explicit_rust_src = dir.path().join("explicit_rust_plug");
   let custom_src = dir.path().join("custom_plug");
-  for d in [&rust_src, &c_src, &cpp_src, &ts_src, &custom_src] {
+  for d in [&rust_src, &explicit_rust_src, &custom_src] {
     std::fs::create_dir_all(d).unwrap();
   }
   std::fs::write(rust_src.join("Cargo.toml"), "[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap();
+  std::fs::write(explicit_rust_src.join("Cargo.toml"), "[package]\nname = \"q\"\nversion = \"0.1.0\"\n").unwrap();
 
   let cfg_builds = dir.path().join("builds.yml");
   std::fs::write(
@@ -56,18 +55,10 @@ fn doctor_toolchain_probes_pass_fail_custom_auto_and_no_builds() {
   - id: auto-rust
     source: rust_plug
     output: dist/rust.wasm
-  - id: c-mod
-    source: c_plug
-    toolchain: c
-    output: dist/c.wasm
-  - id: cpp-mod
-    source: cpp_plug
-    toolchain: cpp
-    output: dist/cpp.wasm
-  - id: ts-mod
-    source: ts_plug
-    toolchain: typescript
-    output: dist/ts.wasm
+  - id: explicit-rust
+    source: explicit_rust_plug
+    toolchain: rust
+    output: dist/explicit-rust.wasm
   - id: custom-mod
     source: custom_plug
     build: [my-custom-compiler, --emit-wasm]
@@ -87,45 +78,23 @@ fn doctor_toolchain_probes_pass_fail_custom_auto_and_no_builds() {
   assert_eq!(rust_fail.status, CheckStatus::Fail);
   assert!(rust_fail.message.contains("cargo"), "got: {}", rust_fail.message);
 
-  let c_fail = find_check(&fail_report, "toolchain:c-mod");
-  assert_eq!(c_fail.status, CheckStatus::Fail);
-  assert!(c_fail.message.contains("wit-bindgen") && c_fail.message.contains("clang") && c_fail.message.contains("WASI_SDK_PATH"), "got: {}", c_fail.message);
-
-  let cpp_fail = find_check(&fail_report, "toolchain:cpp-mod");
-  assert_eq!(cpp_fail.status, CheckStatus::Fail);
-  assert!(cpp_fail.message.contains("clang++") && cpp_fail.message.contains("WASI_SDK_PATH"), "got: {}", cpp_fail.message);
-
-  let ts_fail = find_check(&fail_report, "toolchain:ts-mod");
-  assert_eq!(ts_fail.status, CheckStatus::Fail);
-  assert!(ts_fail.message.contains("tsc") && ts_fail.message.contains("jco"), "got: {}", ts_fail.message);
+  let explicit_fail = find_check(&fail_report, "toolchain:explicit-rust");
+  assert_eq!(explicit_fail.status, CheckStatus::Fail);
+  assert!(explicit_fail.message.contains("cargo"), "got: {}", explicit_fail.message);
 
   let custom_fail = find_check(&fail_report, "toolchain:custom-mod");
   assert_eq!(custom_fail.status, CheckStatus::Fail);
   assert!(custom_fail.message.contains("my-custom-compiler"), "got: {}", custom_fail.message);
 
-  // 3. Populate synthetic PATH + WASI_SDK_PATH without share/wasi-sysroot -> C/C++ still fail on sysroot.
+  // 3. Populate synthetic PATH -> all configured toolchains pass!
   let bin_dir = dir.path().join("bin");
-  for tool in ["cargo", "wit-bindgen", "tsc", "jco", "my-custom-compiler"] {
+  for tool in ["cargo", "my-custom-compiler"] {
     write_dummy_bin(&bin_dir, tool);
   }
-  let sdk_dir = dir.path().join("wasi-sdk");
-  write_dummy_bin(&sdk_dir.join("bin"), "clang");
-  write_dummy_bin(&sdk_dir.join("bin"), "clang++");
-
-  let partial_sdk_env = BTreeMap::from([("PATH".to_owned(), bin_dir.to_string_lossy().into_owned()), ("WASI_SDK_PATH".to_owned(), sdk_dir.to_string_lossy().into_owned())]);
-  let partial_report = run_doctor_with_env(&cfg_builds, &env_opts, &partial_sdk_env, &[], &[], true, dir.path());
-  assert_eq!(find_check(&partial_report, "toolchain:auto-rust").status, CheckStatus::Pass);
-  assert_eq!(find_check(&partial_report, "toolchain:ts-mod").status, CheckStatus::Pass);
-  assert_eq!(find_check(&partial_report, "toolchain:custom-mod").status, CheckStatus::Pass);
-  let c_sysroot_fail = find_check(&partial_report, "toolchain:c-mod");
-  assert_eq!(c_sysroot_fail.status, CheckStatus::Fail);
-  assert!(c_sysroot_fail.message.contains("share/wasi-sysroot"), "got: {}", c_sysroot_fail.message);
-
-  // 4. Create share/wasi-sysroot -> all configured toolchains pass!
-  std::fs::create_dir_all(sdk_dir.join("share/wasi-sysroot")).unwrap();
-  let pass_report = run_doctor_with_env(&cfg_builds, &env_opts, &partial_sdk_env, &[], &[], true, dir.path());
+  let pass_env = BTreeMap::from([("PATH".to_owned(), bin_dir.to_string_lossy().into_owned())]);
+  let pass_report = run_doctor_with_env(&cfg_builds, &env_opts, &pass_env, &[], &[], true, dir.path());
   assert!(!pass_report.has_failures(), "expected all checks to pass: {:?}", pass_report.checks);
-  for id in ["toolchain:auto-rust", "toolchain:c-mod", "toolchain:cpp-mod", "toolchain:ts-mod", "toolchain:custom-mod"] {
+  for id in ["toolchain:auto-rust", "toolchain:explicit-rust", "toolchain:custom-mod"] {
     assert_eq!(find_check(&pass_report, id).status, CheckStatus::Pass, "{id} should pass");
   }
 }

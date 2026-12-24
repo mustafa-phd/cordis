@@ -255,7 +255,7 @@ fn unknown_toolchain_fails_without_custom_build_and_succeeds_with_custom_build()
   for tc in [None, Some(PluginToolchain::Auto)] {
     let err = resolve_plugin_toolchain(tc, &zig_dir).expect_err("unrecognized dir must not silently fall back to Rust");
     let msg = err.to_string();
-    assert!(msg.contains("rust, c, cpp, go, python, javascript, typescript"), "expected preset list in error, got: {msg}");
+    assert!(msg.contains("toolchain: rust"), "expected rust preset guidance in error, got: {msg}");
     assert!(msg.contains("build:"), "expected custom build guidance in error, got: {msg}");
   }
 
@@ -288,7 +288,7 @@ fn unknown_toolchain_fails_without_custom_build_and_succeeds_with_custom_build()
   // 4. PluginToolchain::parse lists built-in presets and mentions custom build commands.
   for bad in ["ruby", "zig"] {
     let err = PluginToolchain::parse(bad).expect_err("unknown toolchain must be rejected");
-    assert!(err.contains("auto, rust, c, cpp, go, python, javascript, typescript"), "expected presets in parse error, got: {err}");
+    assert!(err.contains("auto, rust"), "expected presets in parse error, got: {err}");
     assert!(err.contains("build:"), "expected custom build guidance in parse error, got: {err}");
   }
 }
