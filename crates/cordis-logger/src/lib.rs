@@ -22,7 +22,7 @@ pub enum LoggerType {
   Trace,
 }
 impl LoggerType {
-  pub const fn badge(self) -> char {
+  const fn badge(self) -> char {
     ['E', 'W', 'I', 'D', 'T'][self as usize]
   }
   const fn ansi_color(self) -> &'static str {
@@ -167,13 +167,10 @@ pub struct Bindings {
   overlay: Box<[(String, LogValue)]>,
 }
 impl Bindings {
-  pub fn new() -> Self {
-    Self::default()
-  }
   pub fn from_parent(parent: BindingsArc) -> Self {
     Self { parent, overlay: Box::default() }
   }
-  pub fn with_overlay<K: Into<String>>(parent: BindingsArc, extra: impl IntoIterator<Item = (K, LogValue)>) -> Self {
+  fn with_overlay<K: Into<String>>(parent: BindingsArc, extra: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     let mut items: Vec<(String, LogValue)> = extra.into_iter().map(|(k, v)| (k.into(), v)).collect();
     if items.is_empty() {
       return Self::from_parent(parent);
@@ -195,12 +192,6 @@ impl Bindings {
     }
     Self { parent, overlay: items.into_boxed_slice() }
   }
-  pub fn parent(&self) -> &BindingsArc {
-    &self.parent
-  }
-  pub fn overlay(&self) -> &[(String, LogValue)] {
-    &self.overlay
-  }
   pub fn parent_ptr_eq(&self, other: &Self) -> bool {
     Arc::ptr_eq(&self.parent, &other.parent)
   }
@@ -211,9 +202,6 @@ impl Bindings {
       return Some(&self.overlay[idx].1);
     }
     self.parent.get(key)
-  }
-  pub fn contains_key(&self, key: &str) -> bool {
-    self.get(key).is_some()
   }
   pub fn is_empty(&self) -> bool {
     self.parent.is_empty() && self.overlay.is_empty()
@@ -229,9 +217,6 @@ impl Bindings {
   }
   pub fn iter(&self) -> BindingsIter<'_> {
     BindingsIter { parent: self.parent.iter().peekable(), overlay: self.overlay.iter().peekable() }
-  }
-  pub fn values(&self) -> impl Iterator<Item = &LogValue> {
-    self.iter().map(|(_, v)| v)
   }
 }
 
@@ -928,7 +913,7 @@ fn validate_record_format(format: OutputFormat, msg: &Message) -> Result<(), Str
     OutputFormat::Pretty | OutputFormat::Postcard => Ok(()),
     #[cfg(feature = "json")]
     OutputFormat::Json => {
-      if msg.args.iter().chain(msg.bindings.values()).any(|v| matches!(v, LogValue::Float(f) if !f.is_finite())) {
+      if msg.args.iter().chain(msg.bindings.iter().map(|(_, v)| v)).any(|v| matches!(v, LogValue::Float(f) if !f.is_finite())) {
         return Err("cannot serialize non-finite float to JSON".into());
       }
       Ok(())
