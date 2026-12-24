@@ -560,13 +560,9 @@ mod runtime {
       if task_state.is_cancelled() || !is_context_live(&task_ctx) {
         return;
       }
-      tokio::select! {
-        biased;
-        () = notified => {}
-        completed = body => {
-          exit_guard.completed_normally = completed && !task_state.is_cancelled();
-        }
-      }
+      let mut body = pin!(body);
+      let completed = std::future::poll_fn(|cx| if notified.as_mut().poll(cx).is_ready() { Poll::Ready(false) } else { body.as_mut().poll(cx) }).await;
+      exit_guard.completed_normally = completed && !task_state.is_cancelled();
     }) else {
       return TimerHandle(None);
     };
