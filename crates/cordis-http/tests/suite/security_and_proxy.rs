@@ -3422,4 +3422,55 @@ mod proxy {
       assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
   }
+
+  #[test]
+  fn proxy_http_bounded_line_length_and_strict_chunk_crlf() {
+    // 1. Oversized line (> 8 KiB) in single chunk or split across chunks without LF fails closed.
+    let huge_header = vec![b'a'; 8 * 1024 + 16];
+    let err_single = cordis_http::proxy_origin_prefix_rewrite("http://example.test", &[b"GET / HTTP/1.1\r\nX-Big: ", &huge_header, b"\r\n\r\n"]).expect_err("oversized proxy header line must fail");
+    assert_eq!(err_single.kind(), std::io::ErrorKind::InvalidData);
+
+    let half = vec![b'b'; 4 * 1024 + 8];
+    let err_split = cordis_http::proxy_origin_prefix_rewrite("http://example.test", &[b"GET / HTTP/1.1\r\n", &half, &half]).expect_err("split oversized proxy line without LF must fail");
+    assert_eq!(err_split.kind(), std::io::ErrorKind::InvalidData);
+
+    // 2. Valid chunked framing with split CRLF and trailers succeeds.
+    let ok = cordis_http::proxy_origin_prefix_rewrite(
+      "http://example.test",
+      &[b"POST /up HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r", b"\n0\r\nX-Trailer: 1\r\n\r\nGET /after HTTP/1.1\r\nHost: example.test\r\n\r\n"],
+    )
+    .expect("valid split CRLF chunk terminator must succeed");
+    let ok_str = String::from_utf8(ok).unwrap();
+    assert!(ok_str.contains("GET http://example.test/after HTTP/1.1\r\n"));
+
+    // 3. Invalid chunked terminators (wrong bytes, bare LF, or > 2 non-LF bytes) fail closed immediately.
+    for bad_term in [b"XX\r\n0\r\n\r\n".as_slice(), b"\n0\r\n\r\n".as_slice(), b"abc".as_slice()] {
+      let err = cordis_http::proxy_origin_prefix_rewrite("http://example.test", &[b"POST /up HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello", bad_term])
+        .expect_err("invalid chunk terminator must fail closed");
+      assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+  }
+
+  #[tokio::test]
+  async fn ssrf_dns_cache_concurrent_distinct_hosts_not_serialized() {
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let b = Arc::clone(&barrier);
+    let cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 32, ttl: Duration::from_secs(60) }, move |host, _port| {
+      b.wait();
+      match host {
+        "alpha.cordis.test" => Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 10))]),
+        "beta.cordis.test" => Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 11))]),
+        other => Err(format!("unexpected host: {other}")),
+      }
+    });
+
+    let (r1, r2) = tokio::time::timeout(Duration::from_secs(5), async {
+      tokio::join!(cache.resolve_host_port_with_loopback("alpha.cordis.test", 443, false), cache.resolve_host_port_with_loopback("beta.cordis.test", 443, false))
+    })
+    .await
+    .expect("concurrent distinct-host DNS lookups must not serialize on a global mutex");
+
+    assert_eq!(r1.unwrap(), vec!["93.184.216.10:443".parse().unwrap()]);
+    assert_eq!(r2.unwrap(), vec!["93.184.216.11:443".parse().unwrap()]);
+  }
 }
