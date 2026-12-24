@@ -90,6 +90,7 @@ pub mod cron {
       let (day_of_month, dom_last_offsets, dom_last_weekday, dom_nearest_weekday, dom_wildcard) = parse_dom(d)?;
       let (day_of_week, dow_last, dow_nth, dow_wildcard) = parse_dow(dw)?;
       if !dom_wildcard
+        && dow_wildcard
         && !MAX_D.iter().enumerate().any(|(i, &md)| {
           (month & (1 << (i + 1))) != 0
             && (dom_last_weekday || ((day_of_month | dom_nearest_weekday) & (((1u64 << (u32::from(md) + 1)) - 2) as u32)) != 0 || (dom_last_offsets & ((1u32 << md) - 1)) != 0)
@@ -559,11 +560,84 @@ mod runtime {
     TimerHandle { cancel_notify: Some(cancel_notify), cancelled }
   }
 
+  const CRON_MAX_SLICE_MS: u64 = 30_000;
+  const MAX_SLEEP_CHUNK: Duration = Duration::from_secs(30 * 86_400);
+
+  async fn sleep_checked(start: Instant, mut remaining: Duration) {
+    if remaining <= MAX_SLEEP_CHUNK
+      && let Some(deadline) = start.checked_add(remaining)
+    {
+      tokio::time::sleep_until(deadline).await;
+      return;
+    }
+    remaining = remaining.saturating_sub(start.elapsed());
+    while !remaining.is_zero() {
+      let step = remaining.min(MAX_SLEEP_CHUNK);
+      let Some(deadline) = Instant::now().checked_add(step) else {
+        std::future::pending::<()>().await;
+        return;
+      };
+      tokio::time::sleep_until(deadline).await;
+      remaining = remaining.saturating_sub(step);
+    }
+  }
+
+  fn effective_wall_ms<W: Fn() -> i64>(wall_clock: &W, os_start: std::time::Instant, tokio_start: Instant) -> i64 {
+    let tokio_elapsed = tokio_start.elapsed();
+    let os_elapsed = os_start.elapsed();
+    let virtual_lead_ms = tokio_elapsed.checked_sub(os_elapsed).map_or(0, |d| i64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(i64::MAX));
+    wall_clock().saturating_add(virtual_lead_ms)
+  }
+
+  #[doc(hidden)]
+  pub fn cron_with_clock<W, F, Fut>(ctx: &Context, schedule: CronSchedule, wall_clock: W, mut task: F) -> TimerHandle
+  where
+    W: Fn() -> i64 + Send + 'static,
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+  {
+    let os_start = std::time::Instant::now();
+    let tokio_start = Instant::now();
+    let initial_wall_ms = wall_clock();
+    spawn_scoped(ctx, |signal, cancelled| async move {
+      let mut cursor_ms = initial_wall_ms;
+      let mut sleep = std::pin::pin!(tokio::time::sleep_until(tokio_start));
+      loop {
+        let Some(next_ms) = schedule.next_utc_millis_after(cursor_ms) else {
+          return;
+        };
+        loop {
+          let now_ms = effective_wall_ms(&wall_clock, os_start, tokio_start);
+          let remaining_ms = next_ms.saturating_sub(now_ms);
+          if remaining_ms <= 0 {
+            break;
+          }
+          let slice = Duration::from_millis((remaining_ms as u64).min(CRON_MAX_SLICE_MS));
+          let Some(deadline) = Instant::now().checked_add(slice) else {
+            std::future::pending::<()>().await;
+            return;
+          };
+          sleep.as_mut().reset(deadline);
+          sleep.as_mut().await;
+          if should_stop(&signal, &cancelled) {
+            return;
+          }
+        }
+        if should_stop(&signal, &cancelled) {
+          return;
+        }
+        task().await;
+        let after_ms = effective_wall_ms(&wall_clock, os_start, tokio_start);
+        cursor_ms = next_ms.max(after_ms);
+      }
+    })
+  }
+
   impl Timers for Context {
     fn after<Fut: Future<Output = ()> + Send + 'static>(&self, delay: Duration, task: Fut) -> TimerHandle {
-      let deadline = Instant::now() + delay;
+      let start = Instant::now();
       spawn_scoped(self, |signal, cancelled| async move {
-        tokio::time::sleep_until(deadline).await;
+        sleep_checked(start, delay).await;
         if !should_stop(&signal, &cancelled) {
           task.await;
         }
@@ -572,40 +646,35 @@ mod runtime {
 
     fn every<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, period: Duration, mut task: F) -> TimerHandle {
       let period = period.max(Duration::from_nanos(1));
-      let first = Instant::now() + period;
+      let start = Instant::now();
+      let fast_first = (period <= MAX_SLEEP_CHUNK).then(|| start.checked_add(period)).flatten();
       spawn_scoped(self, |signal, cancelled| async move {
-        let mut ticks = tokio::time::interval_at(first, period);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-          ticks.tick().await;
-          if should_stop(&signal, &cancelled) {
-            return;
+        if let Some(first) = fast_first {
+          let mut ticks = tokio::time::interval_at(first, period);
+          ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+          loop {
+            ticks.tick().await;
+            if should_stop(&signal, &cancelled) {
+              return;
+            }
+            task().await;
           }
-          task().await;
+        } else {
+          let mut slice_start = start;
+          loop {
+            sleep_checked(slice_start, period).await;
+            if should_stop(&signal, &cancelled) {
+              return;
+            }
+            task().await;
+            slice_start = Instant::now();
+          }
         }
       })
     }
 
-    fn cron<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, schedule: CronSchedule, mut task: F) -> TimerHandle {
-      let (base_wall_ms, base_instant) = (cordis_core::now_epoch_ms() as i64, Instant::now());
-      spawn_scoped(self, |signal, cancelled| async move {
-        let mut cursor_ms = base_wall_ms;
-        let mut sleep = std::pin::pin!(tokio::time::sleep_until(base_instant));
-        loop {
-          let Some(next_ms) = schedule.next_utc_millis_after(cursor_ms) else {
-            return;
-          };
-          let offset_ms = next_ms.saturating_sub(base_wall_ms).max(0) as u64;
-          sleep.as_mut().reset(base_instant + Duration::from_millis(offset_ms));
-          sleep.as_mut().await;
-          if should_stop(&signal, &cancelled) {
-            return;
-          }
-          task().await;
-          let after_ms = base_wall_ms.saturating_add(base_instant.elapsed().as_millis() as i64);
-          cursor_ms = next_ms.max(after_ms);
-        }
-      })
+    fn cron<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, schedule: CronSchedule, task: F) -> TimerHandle {
+      cron_with_clock(self, schedule, || cordis_core::now_epoch_ms() as i64, task)
     }
   }
 
@@ -652,3 +721,7 @@ mod runtime {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use runtime::{TimerHandle, TimerService, Timers};
+
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use runtime::cron_with_clock;
