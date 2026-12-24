@@ -1,6 +1,6 @@
 #[cfg(unix)]
 use crate::common::create_fifo;
-use crate::common::{TestDir, confined_local_fs, local_fs, next_matching_event};
+use crate::common::{TestDir, confined_local_fs, local_fs, next_matching_event, wait_ready, watch_rx};
 use cordis_fs::local::confine::{
   ConfineError, canonicalize_confined, canonicalize_under_canon_root, has_traversal_or_abs, normalize_confined_rel_path, read_bounded_bytes, read_bounded_bytes_async, read_bounded_string,
   read_bounded_string_async, read_bounded_string_nofollow,
@@ -31,7 +31,7 @@ async fn local_fs_crud_atomic_exclusive_conditional_and_walk() {
   // Range read & append via FileRef.
   let fref = fs.file(&f_url).unwrap();
   assert_eq!(fref.slice(Some(0), Some(5)).text().await.unwrap(), "hello");
-  fref.append("!").await.unwrap();
+  fref.write_with("!", WriteOptions { append: true, ..Default::default() }).await.unwrap();
   assert_eq!(fref.text().await.unwrap(), "hello world!");
 
   // Conditional write (atomic) and version mismatch.
@@ -51,7 +51,7 @@ async fn local_fs_crud_atomic_exclusive_conditional_and_walk() {
   fs.truncate(&ex_url, 2).await.unwrap();
   assert_eq!(fs.read_text(&ex_url).await.unwrap(), "on");
   fs.set_permissions(&ex_url, 0o600).await.unwrap();
-  fs.file(&ex_url).unwrap().set_times(FileTimes { accessed_ms: None, modified_ms: Some(1_700_000_000_000) }).await.unwrap();
+  fs.set_times(&ex_url, FileTimes { accessed_ms: None, modified_ms: Some(1_700_000_000_000) }).await.unwrap();
 
   let cp_url = dir.url("sub/copy.txt");
   assert_eq!(fs.copy(&ex_url, &ex_url).await.unwrap(), 2);
@@ -154,7 +154,7 @@ async fn fifo_is_rejected_non_blockingly_everywhere() {
   let t = tokio::time::timeout(dl, fs.truncate(&fifo_url, 0)).await.expect("truncate hung on fifo").unwrap_err();
   assert_eq!(t.code, FsErrorCode::NotSupported);
 
-  let st = tokio::time::timeout(dl, fs.file(&fifo_url).unwrap().set_times(FileTimes { accessed_ms: None, modified_ms: Some(1_700_000_000_000) })).await.expect("set_times hung on fifo").unwrap_err();
+  let st = tokio::time::timeout(dl, fs.set_times(&fifo_url, FileTimes { accessed_ms: None, modified_ms: Some(1_700_000_000_000) })).await.expect("set_times hung on fifo").unwrap_err();
   assert_eq!(st.code, FsErrorCode::NotSupported);
 
   let werr = fs.watch(&fifo_url).err().expect("watch should reject fifo");
@@ -233,8 +233,8 @@ async fn local_watcher_events_filtering_and_policy_confinement() {
 
   let opts = WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Patterns(vec!["**/*.txt".into()])) };
   let watcher = confined.watch_with(dir.url("allowed/"), opts).unwrap();
-  let mut stream = watcher.stream(32);
-  watcher.ready().await;
+  let (mut stream, _unsub) = watch_rx(&watcher);
+  wait_ready(&watcher).await;
 
   dir.write("allowed/skip.tmp", "tmp");
   dir.write("denied/secret.txt", "no");
@@ -295,26 +295,22 @@ async fn local_fs_copy_policies_recursive_merge_and_fileref_lifecycle() {
   assert_eq!(fs.read_text(dir.url("plain_file")).await.unwrap(), "stay");
   assert_eq!(fs.copy_with(&src_u, &td_u, CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap_err().code, FsErrorCode::IsADirectory);
 
-  // FileRef lifecycle methods and slice guards on LocalFs.
+  // FileRef slice guards and Fs lifecycle methods on LocalFs.
   let fref = fs.file(&src_u).unwrap();
-  assert!(fref.exists().await.unwrap());
-  assert_eq!(fref.stat().await.unwrap().size, 13);
-  assert_eq!(fref.lstat().await.unwrap().entry_type, EntryType::File);
-
+  assert_eq!(fref.text().await.unwrap(), "fresh-content");
   let sl = fref.slice(Some(0), Some(5));
-  assert_eq!(sl.copy(dir.url("nope.txt")).await.unwrap_err().code, FsErrorCode::InvalidPath);
-  assert_eq!(sl.rename(dir.url("nope.txt")).await.unwrap_err().code, FsErrorCode::InvalidPath);
-  assert_eq!(sl.remove().await.unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_eq!(sl.text().await.unwrap(), "fresh");
+  assert_eq!(sl.write("nope").await.unwrap_err().code, FsErrorCode::InvalidPath);
 
   let cp_u = dir.url("via_ref.txt");
-  assert_eq!(fref.copy(&cp_u).await.unwrap(), 13);
-  assert_eq!(fref.copy_with(&cp_u, CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap(), 0);
-  let moved = fs.file(&cp_u).unwrap().rename(dir.url("via_ref_moved.txt")).await.unwrap();
-  assert_eq!(moved.url(), &dir.url("via_ref_moved.txt"));
+  assert_eq!(fs.copy(&src_u, &cp_u).await.unwrap(), 13);
+  assert_eq!(fs.copy_with(&src_u, &cp_u, CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap(), 0);
+  let mv_u = dir.url("via_ref_moved.txt");
+  fs.rename(&cp_u, &mv_u).await.unwrap();
   assert!(!fs.exists(&cp_u).await.unwrap());
-  assert_eq!(moved.text().await.unwrap(), "fresh-content");
-  moved.remove().await.unwrap();
-  assert!(!moved.exists().await.unwrap());
+  assert_eq!(fs.file(&mv_u).unwrap().text().await.unwrap(), "fresh-content");
+  fs.remove(&mv_u).await.unwrap();
+  assert!(!fs.exists(&mv_u).await.unwrap());
 }
 
 #[cfg(unix)]

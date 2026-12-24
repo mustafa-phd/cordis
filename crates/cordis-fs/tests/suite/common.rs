@@ -1,9 +1,9 @@
-use cordis_fs::{Fs, FsIntercept, FsPermissionSet, LocalFs, WatchEvent, WatchStream};
-use futures_util::StreamExt;
+use cordis_fs::{Fs, FsIntercept, FsPermissionSet, LocalFs, WatchEvent, Watcher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -90,14 +90,40 @@ pub fn create_fifo(path: &Path) {
   assert!(status.success(), "mkfifo failed for {}", path.display());
 }
 
-pub async fn next_matching_event(stream: &mut WatchStream, timeout: Duration, mut pred: impl FnMut(&WatchEvent) -> bool) -> Option<WatchEvent> {
+pub fn watch_rx(w: &Arc<Watcher>) -> (mpsc::UnboundedReceiver<WatchEvent>, Box<dyn FnOnce() + Send>) {
+  let (tx, rx) = mpsc::unbounded_channel();
+  let unsub = w.on_event(move |ev| {
+    let _ = tx.send(ev.clone());
+  });
+  (rx, unsub)
+}
+
+pub async fn wait_ready(w: &Arc<Watcher>) {
+  if w.is_ready() {
+    return;
+  }
+  let (tx, rx) = oneshot::channel();
+  let tx = std::sync::Mutex::new(Some(tx));
+  let _unsub = w.on_ready(move || {
+    if let Ok(mut guard) = tx.lock()
+      && let Some(sender) = guard.take()
+    {
+      let _ = sender.send(());
+    }
+  });
+  if !w.is_ready() {
+    let _ = rx.await;
+  }
+}
+
+pub async fn next_matching_event(rx: &mut mpsc::UnboundedReceiver<WatchEvent>, timeout: Duration, mut pred: impl FnMut(&WatchEvent) -> bool) -> Option<WatchEvent> {
   let deadline = tokio::time::Instant::now() + timeout;
   loop {
     let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
     if rem.is_zero() {
       return None;
     }
-    match tokio::time::timeout(rem, stream.next()).await {
+    match tokio::time::timeout(rem, rx.recv()).await {
       Ok(Some(ev)) if pred(&ev) => return Some(ev),
       Ok(Some(_)) => continue,
       Ok(None) | Err(_) => return None,
