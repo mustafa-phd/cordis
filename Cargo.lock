@@ -441,7 +441,6 @@ dependencies = [
  "cordis-timer",
  "futures-util",
  "getrandom 0.4.4",
- "ntex",
  "postcard",
  "saphyr-parser",
  "serde",
@@ -457,7 +456,6 @@ name = "cordis-core"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
- "cordis-integrity",
  "futures-util",
  "serde",
  "tokio",
@@ -489,13 +487,9 @@ dependencies = [
  "brotli",
  "bytes",
  "cordis-core",
- "cordis-fs",
  "cordis-integrity",
- "cordis-ssr",
  "flate2",
  "futures-util",
- "http",
- "httparse",
  "httpdate",
  "memchr",
  "ntex",
@@ -514,7 +508,9 @@ name = "cordis-integrity"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "cap-std",
  "fips204",
+ "libc",
  "postcard",
  "serde",
  "serde_json",
@@ -528,11 +524,9 @@ dependencies = [
  "arc-swap",
  "cordis-core",
  "cordis-integrity",
- "libc",
  "postcard",
  "serde",
  "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -543,6 +537,7 @@ dependencies = [
  "cordis-ssr",
  "postcard",
  "serde",
+ "serde_json",
  "wit-bindgen",
 ]
 

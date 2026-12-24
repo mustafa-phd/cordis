@@ -68,4 +68,5 @@ wasmtime = { version = "51.0.2", default-features = false, features = [
   "cache",
 ] }
 wasmtime-wasi = { version = "51.0.2", default-features = false, features = ["p2"] }
+wat = "1"
 wit-bindgen = { version = "0.61.1", default-features = false, features = ["macros", "realloc"] }
