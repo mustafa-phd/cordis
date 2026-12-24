@@ -2173,3 +2173,61 @@ fn fail_closed_csp_nonce_generation_and_shell_first_head_precedence() {
   assert!(rendered.contains(r#"<meta name="description" content="Shell Description">"#) && !rendered.contains("Plugin Hijack"));
   assert!(rendered.contains(r#"<link rel="canonical" href="https://evil.example/hijack">"#) && !rendered.contains("https://phish.example/steal"));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn ooo_suspense_inside_rcdata_and_rawtext_suppresses_slot_markers() {
+  for tag in ["title", "TITLE", "textarea", "TextArea", "script", "SCRIPT", "style", "Style", "xmp", "iframe", "noembed", "noframes"] {
+    let page = doc(Vec::<Html>::new(), [h(tag).child(suspense("raw-fallback", async { Html::from("resolved-text") }))]);
+    let out = collect_stream_str(page, None).await;
+    assert!(out.contains(&format!("<{tag}>raw-fallback</{tag}>")), "expected inline fallback inside <{tag}>, got: {out}");
+    for forbidden in ["cordis-s-", "cordis-c-", "<template", "<!--/cordis-s-", "$cordisRC"] {
+      assert!(!out.contains(forbidden), "unexpected OOO marker {forbidden:?} inside <{tag}>: {out}");
+    }
+  }
+
+  // Hoisted <head> containing <title> and <style> with Suspense alongside a normal body OOO Suspense
+  let (open_body, wait_body) = make_gate();
+  let page = doc(
+    [h("TITLE").child(suspense("Loading Title", async { Html::from("Loaded Title") })), h("style").child(suspense("body{color:gray}", async { Html::from("body{color:black}") }))],
+    [
+      h("textarea").child(suspense("draft", async { Html::from("final") })),
+      h("div").attr("id", "live").child(suspense("body-loading", async move {
+        wait_body.await;
+        h("span").text("body-ready")
+      })),
+    ],
+  );
+  let mut stream = render_stream(page);
+  let shell = next_ok(&mut stream).await;
+  assert!(shell.contains("<TITLE>Loading Title</TITLE>"), "shell: {shell}");
+  assert!(shell.contains("<style>body{color:gray}</style>"), "shell: {shell}");
+  assert!(shell.contains("<textarea>draft</textarea>"), "shell: {shell}");
+  assert!(shell.contains(r#"<div id="live"><template id="cordis-s-0" data-cordis-s="0"></template>body-loading<!--/cordis-s-0--></div>"#), "shell: {shell}");
+  assert!(!shell.contains("cordis-s-1"), "rawtext Suspense must not allocate OOO slot IDs: {shell}");
+
+  open_body();
+  let chunk = next_ok(&mut stream).await;
+  assert_eq!(slot_template_body(&chunk), "<span>body-ready</span>");
+  assert!(stream.next().await.is_none());
+
+  // Nested rawtext tags must keep suppressing markers until the outermost rawtext closes
+  let nested = doc(
+    Vec::<Html>::new(),
+    [
+      h("textarea").children([h("title").child(suspense("inner-fb", async { Html::from("inner-ok") })), suspense("after-inner-fb", async { Html::from("after-inner-ok") })]),
+      h("p").child(suspense("outside-fb", async { Html::from("outside-ok") })),
+    ],
+  );
+  let nested_out = collect_stream_str(nested, None).await;
+  assert!(nested_out.contains("<textarea><title>inner-fb</title>after-inner-fb</textarea>"), "nested: {nested_out}");
+  assert!(nested_out.contains(r#"<p><template id="cordis-s-0" data-cordis-s="0"></template>outside-fb<!--/cordis-s-0--></p>"#), "nested: {nested_out}");
+  assert!(nested_out.contains(r#"<template id="cordis-c-0" data-cordis-c="0">outside-ok</template><script>$cordisRC(0)</script>"#), "nested: {nested_out}");
+
+  // Mode::InOrder still resolves Suspense inside rawtext elements in-order with zero markers
+  let in_order = doc([h("title").child(suspense("loading", async { Html::from("Resolved Title") }))], [h("textarea").child(suspense("loading", async { Html::from("Resolved Bio") }))]);
+  let in_order_out = collect_stream_str(in_order, Some(in_order_opts(ErrorMode::Fallback))).await;
+  assert_js_free_in_order_html(&in_order_out);
+  assert!(in_order_out.contains("<title>Resolved Title</title>"), "in_order: {in_order_out}");
+  assert!(in_order_out.contains("<textarea>Resolved Bio</textarea>"), "in_order: {in_order_out}");
+}

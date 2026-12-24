@@ -226,14 +226,35 @@ fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_decls() {
     ("</script foo=\"bar\">rest", "script", Some(19)),
     ("</script/>rest", "script", Some(10)),
     ("</style/x>rest", "style", Some(10)),
-    ("</script a=\"><script>\">rest", "script", Some(23)),
-    ("</script a='><script>'>rest", "script", Some(23)),
-    ("</style/a=\"x>y\">rest", "style", Some(16)),
-    ("</script a=\">unclosed", "script", None),
-    ("</style a='>unclosed", "style", None),
+    ("</script a=\"><script>\">rest", "script", Some(13)),
+    ("</script a='><script>'>rest", "script", Some(13)),
+    ("</style/a=\"x>y\">rest", "style", Some(13)),
+    ("</script a=\">unclosed", "script", Some(13)),
+    ("</style a='>unclosed", "style", Some(12)),
+    ("</div \"foo>rest", "div", Some(11)),
+    ("</div 'foo>rest", "div", Some(11)),
+    ("</div \"foo", "div", None),
+    ("</script ' >rest", "script", Some(12)),
+    ("</script \"", "script", None),
   ] {
     assert_eq!(scan_close_tag(src, tag), expected, "scan_close_tag({src:?}, {tag:?})");
   }
+
+  for (src, tag, expected) in [
+    ("</div \"foo>rest", "div", CloseTagScan::Matched(11)),
+    ("</div 'foo>rest", "div", CloseTagScan::Matched(11)),
+    ("</div a=\"unclosed>rest", "div", CloseTagScan::Matched(18)),
+    ("</script ' >rest", "script", CloseTagScan::Matched(12)),
+    ("</div \"foo", "div", CloseTagScan::NoGt),
+    ("</div 'foo", "div", CloseTagScan::NoGt),
+    ("</div/unclosed", "div", CloseTagScan::NoGt),
+    ("</divx>", "div", CloseTagScan::NoMatch),
+  ] {
+    assert_eq!(scan_close_tag_status(src, tag), expected, "scan_close_tag_status({src:?}, {tag:?})");
+  }
+  assert_eq!(scan_close_tag_exact_status("</Div \"foo>rest", "Div"), CloseTagScan::Matched(11));
+  assert_eq!(scan_close_tag_exact_status("</div \"foo>rest", "Div"), CloseTagScan::NoMatch);
+  assert_eq!(scan_close_tag_exact_status("</Div \"foo", "Div"), CloseTagScan::NoGt);
 
   let (mut attrs, mut s) = (Vec::new(), " class=\"a b\" disabled data-id='42' is:global");
   while let Some((k, v, rest)) = scan_html_attr(s) {
@@ -247,12 +268,18 @@ fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_decls() {
 fn find_raw_tag_close_handles_quotes_comments_and_double_escaped_scripts() {
   for (src, tag, expected) in [
     ("body { color: red; } </style >after", "style", Some((21, 30))),
-    ("x</style a=\">\">tail", "style", Some((1, 15))),
-    ("x</style a='>'>tail", "style", Some((1, 15))),
-    ("x</style a=\">unclosed", "style", None),
-    ("x</script a=\"><script>\">tail", "script", Some((1, 24))),
-    ("x</script a='><script>'>tail", "script", Some((1, 24))),
-    ("x</script a=\">unclosed", "script", None),
+    ("x</style a=\">\">tail", "style", Some((1, 13))),
+    ("x</style a='>'>tail", "style", Some((1, 13))),
+    ("x</style a=\">unclosed", "style", Some((1, 13))),
+    ("x</script a=\"><script>\">tail", "script", Some((1, 14))),
+    ("x</script a='><script>'>tail", "script", Some((1, 14))),
+    ("x</script a=\">unclosed", "script", Some((1, 14))),
+    ("x</script \"foo>tail", "script", Some((1, 15))),
+    ("x</script 'foo>tail", "script", Some((1, 15))),
+    ("x</style \"foo>after</style>", "style", Some((1, 14))),
+    ("x</div \"foo><b>ok</b></div>", "div", Some((1, 12))),
+    ("x</script \"unclosed-no-gt", "script", None),
+    ("x</style 'unclosed-no-gt", "style", None),
     ("body { content: '</div'; }", "style", None),
     ("x</textarea a=b>tail", "textarea", Some((1, 16))),
     ("a </ style> b </style>after", "style", Some((14, 22))),
@@ -908,7 +935,7 @@ fn scan_close_tag_exact_status_and_decode_entities() {
     ("</Header \t>rest", "Header", Some(11)),
     ("</Header/>rest", "Header", Some(10)),
     ("</Header/x>rest", "Header", Some(11)),
-    ("</Header a=\">\">rest", "Header", Some(15)),
+    ("</Header a=\">\">rest", "Header", Some(13)),
     ("</header>rest", "Header", None),
     ("</HEADER>rest", "Header", None),
     ("</HeAdEr>rest", "Header", None),
@@ -927,7 +954,7 @@ fn scan_close_tag_exact_status_and_decode_entities() {
     ("</div", "div", CloseTagScan::NoMatch),
     ("</div  unclosed", "div", CloseTagScan::NoGt),
     ("</DIV/unclosed", "div", CloseTagScan::NoGt),
-    ("</div a=\">unclosed", "div", CloseTagScan::NoGt),
+    ("</div a=\">unclosed", "div", CloseTagScan::Matched(10)),
   ] {
     assert_eq!(scan_close_tag_status(src, tag), expected);
   }
@@ -940,7 +967,7 @@ fn scan_close_tag_exact_status_and_decode_entities() {
     ("</Card", "Card", CloseTagScan::NoMatch),
     ("</Card  unclosed", "Card", CloseTagScan::NoGt),
     ("</Card/unclosed", "Card", CloseTagScan::NoGt),
-    ("</Card a=\">unclosed", "Card", CloseTagScan::NoGt),
+    ("</Card a=\">unclosed", "Card", CloseTagScan::Matched(11)),
   ] {
     assert_eq!(scan_close_tag_exact_status(src, tag), expected);
   }
