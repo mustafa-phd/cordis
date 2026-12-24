@@ -1,0 +1,460 @@
+use super::capability::{CapabilitySource, OutboundHostMatcher, WasmCapabilitySet, format_capability_denial_with_source};
+use super::handle::{WasmPluginHandleSlot, WasmPluginObserver};
+use super::wire::{SharedWasmEvent, Wire};
+use crate::abi::is_reserved_service_name;
+use crate::limits::WasmResourceLimits;
+use cordis_core::lock::lock;
+use cordis_core::{Context, Disposable};
+use futures_util::future::BoxFuture;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use tokio::sync::mpsc;
+use url::Url;
+
+pub(super) struct FiberSubEntry {
+  pub(super) topic: String,
+  pub(super) wire: Arc<Wire>,
+  pub(super) seen_slots: HashSet<u64>,
+}
+
+pub(super) struct FiberServiceEntry {
+  pub(super) name: String,
+  pub(super) wire: Arc<Wire>,
+  pub(super) ctx_disposable: Disposable,
+}
+
+#[derive(Default)]
+pub(super) struct RegistryInner {
+  pub(super) closed: bool,
+  pub(super) subs_by_topic: HashMap<String, FiberSubEntry>,
+  pub(super) provided_services: HashMap<String, FiberServiceEntry>,
+  pub(super) service_listener: Option<Disposable>,
+}
+
+pub(super) const UNCACHED_SERVICE_EPOCH: u64 = u64::MAX;
+
+pub(super) struct PluginResourceRegistry {
+  pub(super) fiber_id: u64,
+  pub(super) max_subscriptions: usize,
+  pub(super) max_provided_services: usize,
+  pub(super) next_slot_id: AtomicU64,
+  pub(super) service_epoch: Arc<AtomicU64>,
+  pub(super) provide_lock: Mutex<()>,
+  pub(super) inner: Mutex<RegistryInner>,
+}
+
+impl PluginResourceRegistry {
+  pub(super) fn new(ctx: &Context, max_subscriptions: usize, max_provided_services: usize) -> Arc<Self> {
+    let service_epoch = Arc::new(AtomicU64::new(0));
+    let ep = Arc::clone(&service_epoch);
+    let listener = ctx
+      .services()
+      .on_service(move |_| {
+        let _ = ep.try_update(Ordering::Release, Ordering::Acquire, |c| {
+          if c == UNCACHED_SERVICE_EPOCH {
+            None
+          } else if c >= UNCACHED_SERVICE_EPOCH - 1 {
+            Some(UNCACHED_SERVICE_EPOCH)
+          } else {
+            Some(c + 1)
+          }
+        });
+        Ok(())
+      })
+      .ok();
+    if listener.is_none() {
+      service_epoch.store(UNCACHED_SERVICE_EPOCH, Ordering::Release);
+    }
+    Arc::new(Self {
+      fiber_id: ctx.fiber().id(),
+      max_subscriptions,
+      max_provided_services,
+      next_slot_id: AtomicU64::new(1),
+      service_epoch,
+      provide_lock: Mutex::new(()),
+      inner: Mutex::new(RegistryInner { service_listener: listener, ..Default::default() }),
+    })
+  }
+
+  pub(super) fn fiber_id(&self) -> u64 {
+    self.fiber_id
+  }
+
+  pub(super) fn service_epoch(&self) -> u64 {
+    self.service_epoch.load(Ordering::Acquire)
+  }
+
+  pub(super) fn alloc_slot_id(&self) -> u64 {
+    self.next_slot_id.fetch_add(1, Ordering::Relaxed)
+  }
+
+  pub(super) fn check_capacity(closed: bool, len: usize, max: usize, kind: &str) -> Result<(), String> {
+    if closed {
+      Err("plugin resource registry is closed".into())
+    } else if len >= max {
+      Err(format!("{kind} limit exceeded: max {max} {kind}s allowed"))
+    } else {
+      Ok(())
+    }
+  }
+
+  pub(super) fn subscribe(&self, slot_id: u64, root: &Context, topic: String, event_tx: mpsc::Sender<SharedWasmEvent>, observer: Option<WasmPluginObserver>) -> Result<(), String> {
+    {
+      let mut g = lock(&self.inner);
+      if !g.closed
+        && let Some(entry) = g.subs_by_topic.get_mut(&topic)
+      {
+        entry.seen_slots.insert(slot_id);
+        return Ok(());
+      }
+      Self::check_capacity(g.closed, g.subs_by_topic.len(), self.max_subscriptions, "subscription")?;
+    }
+    let wire = Wire::for_context(root)?;
+    wire.subscribe(root, self.fiber_id, &topic, event_tx, observer)?;
+    let mut g = lock(&self.inner);
+    if !g.closed
+      && let Some(entry) = g.subs_by_topic.get_mut(&topic)
+    {
+      entry.seen_slots.insert(slot_id);
+      drop(g);
+      wire.unsubscribe(self.fiber_id, &topic);
+      return Ok(());
+    }
+    if let Err(err) = Self::check_capacity(g.closed, g.subs_by_topic.len(), self.max_subscriptions, "subscription") {
+      drop(g);
+      wire.unsubscribe(self.fiber_id, &topic);
+      return Err(err);
+    }
+    g.subs_by_topic.insert(topic.clone(), FiberSubEntry { topic, wire, seen_slots: HashSet::from([slot_id]) });
+    Ok(())
+  }
+
+  pub(super) fn provide(&self, ctx: &Context, service: String, rpc: Arc<WasmRpcService>) -> Result<(), String> {
+    {
+      let g = lock(&self.inner);
+      if g.closed {
+        return Err("plugin resource registry is closed".into());
+      }
+      if g.provided_services.contains_key(&service) {
+        return Ok(());
+      }
+    }
+    let _provide_guard = lock(&self.provide_lock);
+    {
+      let g = lock(&self.inner);
+      if !g.closed && g.provided_services.contains_key(&service) {
+        return Ok(());
+      }
+      Self::check_capacity(g.closed, g.provided_services.len(), self.max_provided_services, "provided service")?;
+    }
+    let wire = Wire::for_context(ctx)?;
+    let ctx_disposable = ctx.provide_named(&service, Arc::clone(&rpc)).map_err(|e| format!("service \"{service}\" is already registered: {e}"))?;
+    if let Err(err) = wire.try_serve(self.fiber_id, service.clone(), rpc) {
+      let _ = ctx_disposable.dispose_sync();
+      return Err(err);
+    }
+    let mut g = lock(&self.inner);
+    if !g.closed && g.provided_services.contains_key(&service) {
+      drop(g);
+      let _ = ctx_disposable.dispose_sync();
+      return Ok(());
+    }
+    if let Err(err) = Self::check_capacity(g.closed, g.provided_services.len(), self.max_provided_services, "provided service") {
+      drop(g);
+      wire.unserve_owned(self.fiber_id, &service);
+      let _ = ctx_disposable.dispose_sync();
+      return Err(err);
+    }
+    g.provided_services.insert(service.clone(), FiberServiceEntry { name: service, wire, ctx_disposable });
+    Ok(())
+  }
+
+  pub(super) fn close(&self) {
+    self.service_epoch.store(UNCACHED_SERVICE_EPOCH, Ordering::Release);
+    lock(&self.inner).closed = true;
+  }
+
+  pub(super) fn drain_all(&self) {
+    self.service_epoch.store(UNCACHED_SERVICE_EPOCH, Ordering::Release);
+    let (subs, svcs, listener) = {
+      let mut g = lock(&self.inner);
+      g.closed = true;
+      (g.subs_by_topic.drain().map(|(_, v)| v).collect::<Vec<_>>(), g.provided_services.drain().map(|(_, v)| v).collect::<Vec<_>>(), g.service_listener.take())
+    };
+    if let Some(l) = listener {
+      let _ = l.dispose_sync();
+    }
+    for sub in subs {
+      sub.wire.unsubscribe(self.fiber_id, &sub.topic);
+    }
+    for svc in svcs {
+      svc.wire.unserve_owned(self.fiber_id, &svc.name);
+      let _ = svc.ctx_disposable.dispose_sync();
+    }
+  }
+}
+
+impl Drop for PluginResourceRegistry {
+  fn drop(&mut self) {
+    self.drain_all();
+  }
+}
+
+#[derive(Clone)]
+pub struct WasmRpcCallerContext {
+  pub(super) owner_id: Option<u64>,
+  pub(super) plugin_name: Option<Arc<str>>,
+  pub(super) ctx: Option<Context>,
+  pub(super) plugin_handle: Option<WasmPluginHandleSlot>,
+  pub(super) capability_source: CapabilitySource,
+  pub(super) fs_root: Option<Arc<str>>,
+  pub(super) capabilities: Option<WasmCapabilitySet>,
+  pub(super) limits: Arc<WasmResourceLimits>,
+  pub(super) trusted: bool,
+  pub(super) active_event_hops: Arc<AtomicU8>,
+}
+
+impl WasmRpcCallerContext {
+  pub fn host() -> Self {
+    Self {
+      owner_id: None,
+      plugin_name: None,
+      ctx: None,
+      plugin_handle: None,
+      capability_source: CapabilitySource::Loader,
+      fs_root: None,
+      capabilities: None,
+      limits: Arc::new(WasmResourceLimits::default()),
+      trusted: true,
+      active_event_hops: Arc::new(AtomicU8::new(0)),
+    }
+  }
+
+  pub fn for_plugin(owner_id: u64, allowed_events: Arc<HashSet<String>>, limits: &WasmResourceLimits) -> Self {
+    Self { owner_id: Some(owner_id), capabilities: Some(WasmCapabilitySet { allowed_events, ..WasmCapabilitySet::deny_all() }), limits: Arc::new(limits.clone()), trusted: false, ..Self::host() }
+  }
+
+  opt_builders! {
+    with_plugin_name(n: impl Into<Arc<str>>) => plugin_name = Some(n.into());
+    with_capability_source(s: CapabilitySource) => capability_source = s;
+    with_fs_root(r: Option<String>) => fs_root = r.map(Arc::from);
+    with_context(v: Context) => ctx = Some(v);
+    with_plugin_handle(v: WasmPluginHandleSlot) => plugin_handle = Some(v);
+    with_trusted(t: bool) => trusted = t;
+  }
+  pub(super) fn set_active_event_hops(&self, h: u8) {
+    self.active_event_hops.store(h, Ordering::Release);
+  }
+
+  pub fn owner_id(&self) -> Option<u64> {
+    self.owner_id
+  }
+  pub fn capability_source(&self) -> CapabilitySource {
+    self.capability_source
+  }
+  pub fn fs_root(&self) -> Option<&str> {
+    self.fs_root.as_deref()
+  }
+  pub fn plugin_name(&self) -> Option<&str> {
+    self.plugin_name.as_deref()
+  }
+  pub fn is_host(&self) -> bool {
+    self.owner_id.is_none()
+  }
+  pub fn is_trusted(&self) -> bool {
+    self.trusted
+  }
+  pub fn ctx(&self) -> Option<&Context> {
+    self.ctx.as_ref()
+  }
+  pub fn plugin_handle(&self) -> Option<&WasmPluginHandleSlot> {
+    self.plugin_handle.as_ref()
+  }
+  pub fn active_event_hops(&self) -> u8 {
+    self.active_event_hops.load(Ordering::Acquire)
+  }
+  pub fn allowed_variables(&self) -> Option<&HashSet<String>> {
+    self.capabilities.as_ref().map(|c| c.allowed_variables())
+  }
+
+  pub(super) fn deny(&self, k: &str, t: &str, f: &str) -> String {
+    format_capability_denial_with_source(self.plugin_name(), k, t, f, self.capability_source)
+  }
+
+  pub(super) fn check_set(&self, kind: &str, target: &str, field: &str, get: impl FnOnce(&WasmCapabilitySet) -> &HashSet<String>) -> Result<(), String> {
+    if self.capabilities.as_ref().is_some_and(|c| !get(c).contains(target)) {
+      return Err(self.deny(kind, target, field));
+    }
+    Ok(())
+  }
+
+  pub fn check_event_capability(&self, ev: &str) -> Result<(), String> {
+    self.check_set("event", ev, "allowed_events", WasmCapabilitySet::allowed_events)
+  }
+
+  pub fn check_inject_capability(&self, service: &str) -> Result<(), String> {
+    self.check_set("injected service", service, "inject", WasmCapabilitySet::allowed_inject)
+  }
+
+  pub fn check_outbound_host(&self, url: &Url) -> Result<(), String> {
+    if self.capabilities.as_ref().is_some_and(|c| !c.allowed_outbound_hosts().is_allowed(url)) {
+      let target = match (url.host_str(), url.port_or_known_default()) {
+        (Some(h), Some(p)) => format!("{}://{h}:{p}", url.scheme()),
+        (Some(h), None) => format!("{}://{h}", url.scheme()),
+        _ => url.as_str().to_owned(),
+      };
+      return Err(self.deny("outbound host", &target, "allowed_outbound_hosts"));
+    }
+    Ok(())
+  }
+
+  pub fn is_env_key_allowed(&self, k: &str) -> bool {
+    self.capabilities.as_ref().is_none_or(|c| c.allowed_env().contains(k))
+  }
+  pub fn check_env_key(&self, k: &str) -> Result<(), String> {
+    self.check_set("env key", k, "allowed_env", WasmCapabilitySet::allowed_env)
+  }
+
+  pub fn check_kv_store(&self, s: &str) -> Result<(), String> {
+    self.check_set("kv store", s, "allowed_kv_stores", WasmCapabilitySet::allowed_kv_stores)
+  }
+
+  pub fn is_variable_allowed(&self, k: &str) -> bool {
+    self.capabilities.as_ref().is_none_or(|c| c.allowed_variables().contains(k))
+  }
+  pub fn check_variable(&self, k: &str) -> Result<(), String> {
+    self.check_set("variable", k, "allowed_variables", WasmCapabilitySet::allowed_variables)
+  }
+
+  pub(super) fn check_provide_capability(&self, service: &str) -> Result<(), String> {
+    self.check_set("provided service", service, "allowed_provides", WasmCapabilitySet::allowed_provides)?;
+    if is_reserved_service_name(service) {
+      return Err(format!("cannot provide reserved host service \"{service}\""));
+    }
+    Ok(())
+  }
+
+  pub fn next_event_hops(&self, ev: &str) -> Result<u8, String> {
+    self.active_event_hops().checked_add(1).filter(|&h| h <= self.max_event_hops()).ok_or_else(|| format!("event hop limit exceeded: max {} hops allowed for \"{ev}\"", self.max_event_hops()))
+  }
+}
+
+macro_rules! caller_cap_setters {
+  ($($fn:ident($ty:ty) => $field:ident);+ $(;)?) => {
+    impl WasmRpcCallerContext {
+      $(
+        pub fn $fn(mut self, v: $ty) -> Self {
+          self.capabilities.get_or_insert_with(WasmCapabilitySet::deny_all).$field = v;
+          self
+        }
+      )+
+    }
+  };
+}
+caller_cap_setters! {
+  with_allowed_inject(Arc<HashSet<String>>) => allowed_inject;
+  with_allowed_outbound_hosts(Arc<OutboundHostMatcher>) => allowed_outbound_hosts;
+  with_allowed_env(Arc<HashSet<String>>) => allowed_env;
+  with_allowed_kv_stores(Arc<HashSet<String>>) => allowed_kv_stores;
+  with_allowed_variables(Arc<HashSet<String>>) => allowed_variables;
+}
+
+macro_rules! caller_limit_getters {
+  ($($field:ident: $ty:ty),+ $(,)?) => {
+    impl WasmRpcCallerContext {
+      $(
+        pub fn $field(&self) -> $ty {
+          self.limits.$field
+        }
+      )+
+    }
+  };
+}
+caller_limit_getters!(
+  max_payload_bytes: usize,
+  max_event_hops: u8,
+  max_routes_per_plugin: usize,
+  max_head_hooks_per_plugin: usize,
+  max_active_timers: usize,
+  min_timer_interval_ms: u64,
+  max_outbound_http_timeout_ms: u64,
+  max_open_http_streams: usize,
+  max_inbound_stream_bytes: usize,
+);
+
+pub(super) enum WasmRpcOutput {
+  Ready(Result<Vec<u8>, String>),
+  Future(BoxFuture<'static, Result<Vec<u8>, String>>),
+}
+
+pub(super) type WasmRpcDispatchHandler = Arc<dyn Fn(&WasmRpcCallerContext, &str, Vec<u8>) -> WasmRpcOutput + Send + Sync + 'static>;
+pub(super) type WasmRpcBorrowedSyncHandler = Arc<dyn Fn(&WasmRpcCallerContext, &str, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static>;
+
+#[derive(Clone)]
+pub(super) enum WasmRpcHandler {
+  Dynamic(WasmRpcDispatchHandler),
+  SyncBorrowed(WasmRpcBorrowedSyncHandler),
+}
+
+#[derive(Clone)]
+pub struct WasmRpcService {
+  pub(super) name: String,
+  pub(super) handler: WasmRpcHandler,
+}
+
+impl WasmRpcService {
+  pub fn new<F: Fn(&str, Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>> + Send + Sync + 'static>(n: impl Into<String>, h: F) -> Self {
+    let h = Arc::new(h);
+    Self { name: n.into(), handler: WasmRpcHandler::Dynamic(Arc::new(move |_, m, p| WasmRpcOutput::Future(h(m, p)))) }
+  }
+
+  pub fn new_with_context<F: Fn(&WasmRpcCallerContext, &str, Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>> + Send + Sync + 'static>(n: impl Into<String>, h: F) -> Self {
+    let h = Arc::new(h);
+    Self { name: n.into(), handler: WasmRpcHandler::Dynamic(Arc::new(move |c, m, p| WasmRpcOutput::Future(h(c, m, p)))) }
+  }
+
+  pub fn new_sync<F: Fn(&str, Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync + 'static>(n: impl Into<String>, h: F) -> Self {
+    let h = Arc::new(h);
+    Self { name: n.into(), handler: WasmRpcHandler::Dynamic(Arc::new(move |_, m, p| WasmRpcOutput::Ready(h(m, p)))) }
+  }
+
+  pub fn new_sync_with_context<F: Fn(&WasmRpcCallerContext, &str, Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync + 'static>(n: impl Into<String>, h: F) -> Self {
+    let h = Arc::new(h);
+    Self { name: n.into(), handler: WasmRpcHandler::Dynamic(Arc::new(move |c, m, p| WasmRpcOutput::Ready(h(c, m, p)))) }
+  }
+
+  pub fn new_sync_borrowed_with_context<F: Fn(&WasmRpcCallerContext, &str, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static>(n: impl Into<String>, h: F) -> Self {
+    Self { name: n.into(), handler: WasmRpcHandler::SyncBorrowed(Arc::new(h)) }
+  }
+
+  pub fn name(&self) -> &str {
+    &self.name
+  }
+
+  pub async fn call(&self, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, String> {
+    static HOST: LazyLock<WasmRpcCallerContext> = LazyLock::new(WasmRpcCallerContext::host);
+    self.call_with_context(&HOST, method, payload).await
+  }
+
+  pub(super) fn dispatch_sync_borrowed(&self, caller: &WasmRpcCallerContext, method: &str, payload: &[u8]) -> Option<Result<Vec<u8>, String>> {
+    match &self.handler {
+      WasmRpcHandler::SyncBorrowed(h) => Some(h(caller, method, payload)),
+      WasmRpcHandler::Dynamic(_) => None,
+    }
+  }
+
+  pub(super) fn dispatch_with_context(&self, caller: &WasmRpcCallerContext, method: &str, payload: Vec<u8>) -> WasmRpcOutput {
+    match &self.handler {
+      WasmRpcHandler::Dynamic(h) => h(caller, method, payload),
+      WasmRpcHandler::SyncBorrowed(h) => WasmRpcOutput::Ready(h(caller, method, &payload)),
+    }
+  }
+
+  pub async fn call_with_context(&self, caller: &WasmRpcCallerContext, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, String> {
+    match self.dispatch_with_context(caller, method, payload) {
+      WasmRpcOutput::Ready(r) => r,
+      WasmRpcOutput::Future(f) => f.await,
+    }
+  }
+}
