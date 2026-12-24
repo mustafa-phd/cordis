@@ -13,7 +13,7 @@ pub mod cli;
 pub mod runtime;
 #[doc(hidden)]
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub mod wasm_bridges;
+pub use cordis_package_wasm::bridges as wasm_bridges;
 
 // ── Minimal CLI & Runtime Public Surface (used by `main.rs`) ────────────────
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]

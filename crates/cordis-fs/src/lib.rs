@@ -1,5 +1,6 @@
 //! Pure-Rust virtual filesystem core and built-in providers (`local`, `memory`) for Cordis.
 
+pub mod env;
 #[cfg(any(not(target_arch = "wasm32"), feature = "local"))]
 pub mod local;
 
@@ -13,6 +14,11 @@ pub use glob::{GlobError, GlobMatcher, GlobPattern};
 pub use intercept::{FsIntercept, FsInterceptRule, FsPermissionSet, FsPolicy};
 #[cfg(feature = "local")]
 pub use local::LocalFs;
+#[cfg(not(target_arch = "wasm32"))]
+pub use local::confine::{
+  ConfineError, canonicalize_confined, canonicalize_under_canon_root, ensure_parent, has_traversal_or_abs, non_empty_parent, parent_dir_or_dot, read_bounded_bytes, read_bounded_bytes_async,
+  read_bounded_bytes_display, read_bounded_bytes_nofollow, read_bounded_string, read_bounded_string_async, read_bounded_string_display, read_bounded_string_nofollow, resolve_relative_path,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use local::safe_open::{
   self, CapDir, SafeOpenOptions, create_dir_all_leaf_nofollow, create_dir_all_nofollow, is_symlink_io_error, open_dir_leaf_nofollow, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow,

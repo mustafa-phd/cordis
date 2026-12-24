@@ -654,3 +654,64 @@ async fn bare_optional_inject_objects_remain_valid_via_optional_name() {
   inc2.dispose().await.expect("dispose present");
   ctx2.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn declarative_loader_reconciles_postcard_plan_by_id() {
+  use cordis_cli::runtime::include::{DeclarativeLoader, PlanEntry, decode_plan, encode_plan};
+
+  let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+  let comps = ComponentMap::new();
+  let l1 = Arc::clone(&log);
+  comps.register(
+    "say",
+    Component::with_config::<ConfigValue, _>(move |ctx, cfg| {
+      let msg = cfg.as_str().unwrap_or("").to_owned();
+      l1.lock().unwrap().push(format!("start:{msg}"));
+      let l2 = Arc::clone(&l1);
+      let _sub = ctx.fiber().on_update(move |next, _| {
+        let l2 = Arc::clone(&l2);
+        Box::pin(async move {
+          let v = next.downcast::<ConfigValue>().unwrap();
+          l2.lock().unwrap().push(format!("update:{}", v.as_str().unwrap_or("")));
+          Ok(())
+        })
+      })?;
+      Ok(EffectOutput::None)
+    }),
+  );
+
+  let ctx = Context::new();
+  let loader = DeclarativeLoader::new(ctx.clone(), comps);
+  let plan = vec![
+    PlanEntry::from_config("a", "say", &ConfigValue::String("one".into())).unwrap().in_realm("std:text", "r1"),
+    PlanEntry::from_config("b", "say", &ConfigValue::String("two".into())).unwrap().in_realm("std:text", "r2"),
+  ];
+  let wire = encode_plan(&plan).expect("encode postcard plan");
+  assert_eq!(decode_plan(&wire).expect("decode postcard plan"), plan);
+
+  let r1 = loader.apply(plan).await;
+  assert_eq!(r1.started, vec!["a", "b"]);
+  assert!(r1.failed.is_empty());
+
+  let mut missing = PlanEntry::from_config("d", "missing", &ConfigValue::Null).unwrap();
+  missing.plugin = "no-such-plugin".into();
+  let dup = PlanEntry::from_config("a", "say", &ConfigValue::String("dup".into())).unwrap();
+  let r2 = loader
+    .apply(vec![
+      PlanEntry::from_config("a", "say", &ConfigValue::String("one".into())).unwrap().in_realm("std:text", "r1"),
+      PlanEntry::from_config("b", "say", &ConfigValue::String("updated".into())).unwrap().in_realm("std:text", "r2"),
+      dup,
+      missing,
+    ])
+    .await;
+  assert_eq!(r2.unchanged, vec!["a"]);
+  assert_eq!(r2.updated, vec!["b"]);
+  assert_eq!(r2.failed.len(), 2);
+  assert!(loader.fiber("b").is_some());
+
+  let r3 = loader.apply(Vec::new()).await;
+  assert_eq!(r3.stopped.len(), 2);
+  assert!(loader.fiber("a").is_none());
+  assert!(loader.fiber("b").is_none());
+  ctx.fiber().dispose().await.unwrap();
+}

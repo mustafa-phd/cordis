@@ -9,8 +9,19 @@ repository.workspace = true
 
 [features]
 default = ["host"]
+std = []
 safe-open = ["dep:cordis-fs"]
+bridges = ["host", "dep:cordis-fs", "dep:getrandom"]
+bridge-server = ["bridges", "dep:cordis-server"]
+bridge-http = ["bridges", "dep:cordis-http"]
+bridge-timer = ["bridges", "dep:cordis-timer"]
+bridge-ssr = ["bridges", "dep:cordis-ssr"]
+bridge-template = ["bridge-ssr", "dep:cordis-template"]
+bridge-builder = ["bridges", "dep:toml"]
+bridge-hmr-http = ["bridge-server", "dep:ntex", "dep:serde_json"]
+all-bridges = ["bridges", "bridge-server", "bridge-http", "bridge-timer", "bridge-ssr", "bridge-template", "bridge-builder", "bridge-hmr-http"]
 host = [
+  "std",
   "safe-open",
   "dep:cordis-core",
   "cordis-integrity/std",
@@ -35,8 +46,17 @@ serde = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-fs = { path = "../cordis-fs", default-features = false, optional = true }
+cordis-http = { path = "../cordis-http", optional = true }
+cordis-server = { path = "../cordis-server", optional = true }
+cordis-ssr = { path = "../cordis-ssr", optional = true }
+cordis-template = { path = "../cordis-template", optional = true }
+cordis-timer = { path = "../cordis-timer", optional = true }
 futures-util = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"], optional = true }
+getrandom = { workspace = true, optional = true }
+ntex = { workspace = true, features = ["tokio"], optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"], optional = true }
+toml = { workspace = true, optional = true }
 url = { workspace = true, features = ["serde"], optional = true }
 wasmtime = { workspace = true, optional = true }
 wasmtime-wasi = { workspace = true, optional = true }

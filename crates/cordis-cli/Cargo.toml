@@ -12,12 +12,14 @@ default = ["runtime", "builder", "full-services"]
 runtime = [
   "dep:cordis-core",
   "dep:cordis-integrity",
-  "dep:cordis-fs",
+  "cordis-fs/local",
+  "cordis-fs/memory",
   "dep:cordis-logger",
   "dep:cordis-spec",
   "dep:cordis-package-sdk",
   "dep:cordis-package-wasm",
   "cordis-package-wasm/host",
+  "cordis-package-wasm/bridges",
   "dep:futures-util",
   "dep:getrandom",
   "dep:postcard",
@@ -26,14 +28,14 @@ runtime = [
   "dep:tokio",
   "dep:url",
 ]
-builder = ["runtime", "dep:toml"]
+builder = ["runtime", "cordis-package-wasm/bridge-builder"]
 full-services = ["runtime", "server", "http", "timer", "ssr", "template", "hmr"]
-server = ["runtime", "dep:cordis-server"]
-http = ["runtime", "dep:cordis-http"]
-timer = ["runtime", "dep:cordis-timer"]
-ssr = ["runtime", "dep:cordis-ssr"]
-template = ["runtime", "dep:cordis-template", "ssr"]
-hmr = ["runtime", "dep:ntex", "dep:cordis-server"]
+server = ["runtime", "dep:cordis-server", "cordis-package-wasm/bridge-server"]
+http = ["runtime", "dep:cordis-http", "cordis-package-wasm/bridge-http"]
+timer = ["runtime", "dep:cordis-timer", "cordis-package-wasm/bridge-timer"]
+ssr = ["runtime", "dep:cordis-ssr", "cordis-package-wasm/bridge-ssr"]
+template = ["runtime", "dep:cordis-template", "ssr", "cordis-package-wasm/bridge-template"]
+hmr = ["runtime", "dep:ntex", "dep:cordis-server", "cordis-package-wasm/bridge-hmr-http"]
 
 [[bin]]
 name = "cordis"
@@ -42,7 +44,7 @@ required-features = ["builder"]
 [dependencies]
 cordis-core = { path = "../cordis-core", optional = true }
 cordis-integrity = { path = "../cordis-integrity", features = ["pqc", "ledger"], optional = true }
-cordis-fs = { path = "../cordis-fs", optional = true }
+cordis-fs = { path = "../cordis-fs", default-features = false }
 cordis-logger = { path = "../cordis-logger", features = ["json"], optional = true }
 cordis-spec = { path = "../cordis-spec", optional = true }
 cordis-package-sdk = { path = "../cordis-package-sdk", default-features = false, optional = true }
@@ -74,7 +76,6 @@ tokio = { workspace = true, features = [
   "sync",
   "time",
 ], optional = true }
-toml = { workspace = true, optional = true }
 
 [dev-dependencies]
 postcard = { workspace = true }

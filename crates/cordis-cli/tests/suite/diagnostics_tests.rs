@@ -160,13 +160,15 @@ fn config_diff_compares_modes_across_formats_and_redacts_secrets() {
   assert_eq!(rev["changed"]["api_secret"]["from"], "dev-sec");
   assert_eq!(rev["changed"]["api_secret"]["to"], "prod-sec");
 
-  // YAML format.
+  // YAML 1.2 format.
   opts.format = ConfigFormat::Yaml;
   let ConfigOutput::Text(yaml_text) = run_config_with_process_env(&opts, &penv).expect("diff yaml") else {
     panic!("expected yaml text");
   };
-  assert!(yaml_text.contains("from_mode: development"));
-  assert!(yaml_text.contains("to_mode: production"));
+  let parsed_yaml = cordis_cli::runtime::include::parse_yaml(&yaml_text);
+  assert!(parsed_yaml.errors.is_empty(), "yaml errors: {:?}", parsed_yaml.errors);
+  assert_eq!(parsed_yaml.value.get("from_mode").and_then(ConfigValue::as_str), Some("development"));
+  assert_eq!(parsed_yaml.value.get("to_mode").and_then(ConfigValue::as_str), Some("production"));
 
   // Postcard binary format.
   opts.format = ConfigFormat::Postcard;
