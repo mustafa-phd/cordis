@@ -626,16 +626,31 @@ fn concurrent_compressed_streams_do_not_stall_small_blocking_pool() {
 
   rt.block_on(async {
     let encodings = [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Br];
-    let (mut senders, mut tasks) = (Vec::with_capacity(encodings.len()), Vec::with_capacity(encodings.len()));
+    let (mut senders, mut tasks, mut ready_rxs) = (Vec::with_capacity(encodings.len()), Vec::with_capacity(encodings.len()), Vec::with_capacity(encodings.len()));
 
     for (idx, enc) in encodings.into_iter().enumerate() {
       let (tx, mut rx) = mpsc::channel::<Result<Bytes, ServerError>>(4);
-      let compressed = inject_compressed_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx)))).await;
+      let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+      let mut ready_tx = Some(ready_tx);
+      let compressed = inject_compressed_stream(
+        enc,
+        Box::pin(stream::poll_fn(move |cx| {
+          let poll = rx.poll_recv(cx);
+          if let Some(tx) = ready_tx.take() {
+            let _ = tx.send(());
+          }
+          poll
+        })),
+      )
+      .await;
       tasks.push(tokio::spawn(async move { (idx, enc, collect_stream(compressed).await) }));
       senders.push(tx);
+      ready_rxs.push(ready_rx);
     }
 
-    tokio::task::yield_now().await;
+    for ready_rx in ready_rxs {
+      tokio::time::timeout(Duration::from_secs(2), ready_rx).await.expect("compressed stream did not start polling upstream").unwrap();
+    }
 
     let blocking_check = tokio::time::timeout(Duration::from_secs(2), async {
       let handles: Vec<_> = (0..4usize).map(|i| tokio::task::spawn_blocking(move || i * 2 + 1)).collect();
