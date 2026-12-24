@@ -94,7 +94,9 @@ pub async fn wait_ready(w: &Arc<Watcher>) {
   }
 }
 
-pub async fn next_matching_event(rx: &mut mpsc::UnboundedReceiver<WatchEvent>, timeout: Duration, mut pred: impl FnMut(&WatchEvent) -> bool) -> Option<WatchEvent> {
+pub async fn next_matching_event(
+  rx: &mut mpsc::UnboundedReceiver<WatchEvent>, timeout: Duration, mut inspect: impl FnMut(&WatchEvent), mut pred: impl FnMut(&WatchEvent) -> bool,
+) -> Option<WatchEvent> {
   let deadline = tokio::time::Instant::now() + timeout;
   loop {
     let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -102,8 +104,12 @@ pub async fn next_matching_event(rx: &mut mpsc::UnboundedReceiver<WatchEvent>, t
       return None;
     }
     match tokio::time::timeout(rem, rx.recv()).await {
-      Ok(Some(ev)) if pred(&ev) => return Some(ev),
-      Ok(Some(_)) => continue,
+      Ok(Some(ev)) => {
+        inspect(&ev);
+        if pred(&ev) {
+          return Some(ev);
+        }
+      }
       Ok(None) | Err(_) => return None,
     }
   }
