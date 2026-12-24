@@ -1801,6 +1801,29 @@ mod glob_walk {
   }
 
   #[test]
+  fn glob_deep_brace_nesting_and_watch_filter_complexity_cap() {
+    // 1. Deeply nested braces (50,000 levels) must fail cleanly without overflowing the stack
+    // even when leading slashes or leading braces trigger normalize_leading.
+    let deep = format!("{}a{}", "{".repeat(50_000), "}".repeat(50_000));
+    let deep_leading_slash = format!("/{deep}");
+    let deep_unmatched_prefix = format!("{}a{}", "{".repeat(50_000), "}".repeat(17));
+    for pat in [&deep, &deep_leading_slash, &deep_unmatched_prefix] {
+      assert!(matches!(GlobMatcher::try_new(std::slice::from_ref(pat)), Err(GlobError::NestedBraceTooDeep { max_depth: 16, .. })), "expected NestedBraceTooDeep");
+      let safe = GlobMatcher::new(std::slice::from_ref(pat));
+      assert!(!safe.is_match("a"));
+    }
+
+    // 2. GlobPattern::try_compile / compile and filter::create_filter enforce MAX_EXPANDED (never usize::MAX)
+    let oversized_pat = format!("{}*", "{a,b}".repeat(2_000));
+    assert!(matches!(GlobPattern::try_compile(&oversized_pat), Err(GlobError::PatternTooComplex { .. })));
+    let safe_pat = GlobPattern::compile(&oversized_pat);
+    assert!(!safe_pat.matches("a"));
+
+    let filter_err = create_filter(&WatchFilter::Patterns(vec![oversized_pat])).err().expect("oversized watch filter pattern must be rejected");
+    assert_eq!(filter_err.code, FsErrorCode::InvalidPath);
+  }
+
+  #[test]
   fn env_parser_loader_and_security_invariants() {
     use cordis_fs::env::{
       EnvConfig, EnvError, EnvMap, EnvParseDiagnosticKind, FileReader, expand_env, is_sensitive_key, load_env_from_files, load_env_with_config, loader, parse_dotenv_with_diagnostics,

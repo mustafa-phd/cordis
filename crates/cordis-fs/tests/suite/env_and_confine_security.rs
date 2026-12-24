@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use cordis_fs::env::{
   EnvConfig, EnvError, EnvLoadOptions, EnvMap, EnvParseDiagnosticKind, expand_env, is_sensitive_key, loader, parse_dotenv, parse_dotenv_with_diagnostics,
-  parser::{MAX_EXPANDED_VALUE_BYTES, MAX_EXPANSION_DEPTH},
+  parser::{MAX_EXPANDED_ENTRIES, MAX_EXPANDED_VALUE_BYTES, MAX_EXPANSION_DEPTH, MAX_TOTAL_EXPANDED_BYTES},
   push_str_capped, try_resolve_env_files,
 };
 
@@ -121,6 +121,39 @@ fn env_dangerous_keys_sensitive_redaction_and_boundary_parsing() {
   assert!(expand_env(&exp_bomb, &BTreeMap::new())["B20"].len() <= MAX_EXPANDED_VALUE_BYTES);
 }
 
+#[test]
+fn env_unmatched_open_brace_linear_time_and_total_budgets() {
+  use std::time::{Duration, Instant};
+
+  // 1. Unmatched `${` repeated 50,000 times with a trailing `}` must complete in linear time (not O(N^2)).
+  let n = 50_000usize;
+  let hostile = format!("{}}}", "${".repeat(n));
+  let start = Instant::now();
+  let expanded = expand_env(&[("HOSTILE".into(), hostile)], &BTreeMap::new());
+  let elapsed = start.elapsed();
+  assert!(elapsed < Duration::from_secs(2), "expand_env took too long on unmatched ${{ with trailing }}: {elapsed:?}");
+  assert_eq!(expanded["HOSTILE"], "${".repeat(n - 1));
+
+  // Mixed unmatched outer `${` and matched inner `${INNER}` preserves outer prefix and expands inner.
+  let mixed = format!("{}prefix_${{INNER}}", "${".repeat(10_000));
+  let mixed_out = expand_env(&[("INNER".into(), "ok".into()), ("MIXED".into(), mixed)], &BTreeMap::new());
+  assert_eq!(mixed_out["MIXED"], format!("{}prefix_ok", "${".repeat(10_000)));
+
+  // 2. Total expanded bytes across all keys must stay bounded by MAX_TOTAL_EXPANDED_BYTES.
+  let mut entries = vec![("BASE".into(), "x".repeat(MAX_EXPANDED_VALUE_BYTES))];
+  for i in 0..64 {
+    entries.push((format!("K{i}"), "${BASE}".into()));
+  }
+  let budgeted = expand_env(&entries, &BTreeMap::new());
+  let total_bytes: usize = budgeted.values().map(String::len).sum();
+  assert!(total_bytes <= MAX_TOTAL_EXPANDED_BYTES, "total expanded bytes {total_bytes} exceeded budget {MAX_TOTAL_EXPANDED_BYTES}");
+
+  // 3. Entry-count cap bounds the number of expanded keys.
+  let many: Vec<(String, String)> = (0..(MAX_EXPANDED_ENTRIES + 500)).map(|i| (format!("E{i}"), "v".into())).collect();
+  let capped = expand_env(&many, &BTreeMap::new());
+  assert!(capped.len() <= MAX_EXPANDED_ENTRIES, "expanded entry count {} exceeded cap {MAX_EXPANDED_ENTRIES}", capped.len());
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native_security {
   use std::collections::BTreeMap;
@@ -133,8 +166,8 @@ mod native_security {
   use cordis_fs::{
     ConfineError, SafeOpenOptions, canonicalize_confined, canonicalize_under_canon_root, create_dir_all_leaf_nofollow, create_dir_all_nofollow, ensure_parent, has_traversal_or_abs,
     is_symlink_io_error, non_empty_parent, open_dir_leaf_nofollow, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow, open_file_nofollow_in, open_file_nofollow_in_dir, parent_dir_or_dot,
-    read_bounded_bytes, read_bounded_bytes_async, read_bounded_bytes_display, read_bounded_bytes_nofollow, read_bounded_string, read_bounded_string_async, read_bounded_string_display,
-    read_bounded_string_nofollow, resolve_relative_path,
+    read_bounded_bytes, read_bounded_bytes_async, read_bounded_bytes_display, read_bounded_bytes_in_dir, read_bounded_bytes_nofollow, read_bounded_string, read_bounded_string_async,
+    read_bounded_string_display, read_bounded_string_in_dir, read_bounded_string_nofollow, resolve_relative_path,
   };
 
   #[cfg(unix)]
@@ -314,6 +347,16 @@ mod native_security {
     assert_eq!(open_file_nofollow_in_dir(&anchor, Path::new("sub/data.txt"), SafeOpenOptions::write_create_new()).unwrap_err().kind(), ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read(&reg).unwrap(), b"abcdef");
 
+    // CapDir-anchored bounded reads enforce size limit and reject traversal
+    assert_eq!(read_bounded_bytes_in_dir(&anchor, Path::new("sub/data.txt"), Path::new("virt/data.txt"), 6).unwrap(), b"abcdef");
+    assert_eq!(read_bounded_string_in_dir(&anchor, Path::new("sub/data.txt"), Path::new("virt/data.txt"), 6).unwrap(), "abcdef");
+    assert_eq!(read_bounded_bytes_in_dir(&anchor, Path::new("sub/data.txt"), Path::new("virt/data.txt"), 5).unwrap_err().kind(), ErrorKind::InvalidData);
+    assert_eq!(read_bounded_string_in_dir(&anchor, Path::new("../root_sibling/secret.txt"), Path::new("virt/escape"), 64).unwrap_err().kind(), ErrorKind::InvalidInput);
+
+    // ensure_parent rejects '..' traversal without creating escaped directories
+    assert!(ensure_parent(&base.join("../escaped_parent/leaf.txt")).is_err());
+    assert!(!parent.join("escaped_parent").exists());
+
     // is_symlink_io_error returns false for ordinary NotFound on non-symlink paths
     let nf_err = open_file_nofollow_in_dir(&anchor, Path::new("sub/missing.txt"), SafeOpenOptions::read_only()).unwrap_err();
     assert!(!is_symlink_io_error(&nf_err, &anchor, Path::new("sub/missing.txt")));
@@ -346,10 +389,9 @@ mod native_security {
 
     // 1. FsFileReader rejects all escaping symlinks, dangling symlinks, and FIFOs without hanging
     let reader = FsFileReader::new(base.path());
-    for bad in ["escape_leaf.env", "escape_dir/secret.env", "chained_escape.env"] {
+    for bad in ["escape_leaf.env", "escape_dir/secret.env", "chained_escape.env", "dangling.env", "in_file_link.env", "in_dir_link/ok.env"] {
       assert!(matches!(reader.read_to_string(bad), Err(EnvError::PermissionDenied(_))), "expected PermissionDenied for {bad:?}");
     }
-    assert!(matches!(reader.read_to_string("dangling.env"), Err(EnvError::NotFound(_))));
 
     let reader_for_fifo = reader.clone();
     let fifo_err =
@@ -371,6 +413,12 @@ mod native_security {
     assert!(matches!(canonicalize_confined(base.path(), &base.join("chained_escape.env"), true), Err(ConfineError::Escapes)));
     assert!(read_bounded_bytes_nofollow(&in_dir_link.join("ok.env"), 64).is_err());
     assert!(read_bounded_string_nofollow(&base.join("in_file_link.env"), 64).is_err());
+
+    // ensure_parent must reject intermediate symlinks without creating directories outside
+    assert!(ensure_parent(&base.join("escape_dir/should_not_exist/leaf.txt")).is_err());
+    assert!(!outside.join("should_not_exist").exists());
+    assert!(ensure_parent(&base.join("in_dir_link/via_symlink/leaf.txt")).is_err());
+    assert!(!nested.join("via_symlink").exists());
 
     // open_dir_leaf_nofollow: permits symlinked ancestor, rejects leaf symlink and regular file
     assert!(open_dir_leaf_nofollow(&in_dir_link).is_err());
