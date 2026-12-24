@@ -6,8 +6,8 @@ pub mod env;
 pub mod local;
 
 pub use entry::{
-  CopyOptions, DirEntry, EntryType, FileTimes, MkdirOptions, ReadOptions, ReaddirEntry, RealpathResult, RemoveOptions, ResolveAndStatResult, StatOptions, Stats, TransferOptions, VersionedText,
-  WalkEntry, WalkOptions, WriteOptions, WriteResult, now_millis,
+  CopyOptions, DirEntry, EntryType, FileTimes, MkdirOptions, ReadOptions, ReaddirEntry, RealpathResult, RemoveOptions, ResolveAndStatResult, StatOptions, Stats, VersionedText, WalkEntry, WalkOptions,
+  WriteOptions, WriteResult, now_millis,
 };
 pub use error::{FsError, FsErrorCode, FsResult};
 pub use filter::{CompiledWatchFilter, FilterPredicate, WatchFilter, create_filter};
@@ -298,7 +298,6 @@ pub mod entry {
     pub append: bool,
     pub sync: bool,
   }
-  pub type TransferOptions = WriteOptions;
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
   pub struct WriteResult {
     pub version: Option<String>,
@@ -601,7 +600,7 @@ async fn resolve_write_target(
 
 pub mod provider {
   use super::{
-    CopyOptions, DirEntry, FileTimes, FsError, FsPolicy, FsResult, ReadOptions, RealpathResult, ResolveAndStatResult, StatOptions, Stats, TransferOptions, WatchDisposer, Watcher, WriteResult,
+    CopyOptions, DirEntry, FileTimes, FsError, FsPolicy, FsResult, ReadOptions, RealpathResult, ResolveAndStatResult, StatOptions, Stats, WatchDisposer, Watcher, WriteOptions, WriteResult,
     append_encoded_segments, is_trailing_dir, split_parent_leaf,
   };
   use futures_util::{Stream, StreamExt, future::join_all, stream};
@@ -737,7 +736,7 @@ pub mod provider {
     fn read(&self, url: Url, _o: ReadOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
       unsup(url, "read")
     }
-    fn write(&self, url: Url, _b: ByteStream, _o: TransferOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
+    fn write(&self, url: Url, _b: ByteStream, _o: WriteOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
       unsup(url, "write")
     }
     fn rename(&self, src: Url, _d: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
@@ -3238,8 +3237,8 @@ pub mod memory {
 
   use crate::{
     BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, CopyOptions, DirEntry, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsProvider, FsResult,
-    MAX_LINKS, OpContext, RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps, TransferOptions, WatchDisposer, WatchEvent, WatchEventKind,
-    Watcher, WriteResult, bytes_stream, clamp_range, ensure, ensure_trailing_slash, fserr, now_millis, percent_decode_segment, resolve_path,
+    MAX_LINKS, OpContext, RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps, WatchDisposer, WatchEvent, WatchEventKind, Watcher,
+    WriteOptions, WriteResult, bytes_stream, clamp_range, ensure, ensure_trailing_slash, fserr, now_millis, percent_decode_segment, resolve_path,
   };
   use cordis_core::lock::{read, write};
   use futures_util::{StreamExt, stream};
@@ -3771,7 +3770,7 @@ pub mod memory {
         Ok(ReadResult { stream: bytes_stream(data[from as usize..to as usize].to_vec()), version: Some(node.version.clone()) })
       })
     }
-    fn write(&self, url: Url, mut body: ByteStream, opts: TransferOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
+    fn write(&self, url: Url, mut body: ByteStream, opts: WriteOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
       Box::pin(async move {
         let (loc, has_im) = (locate(url, self.quotas)?, opts.if_match.is_some());
         loc.check_file(has_im)?;
