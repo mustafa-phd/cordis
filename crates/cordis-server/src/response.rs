@@ -3,6 +3,8 @@ use crate::{BoxByteStream, Headers, Res, ServerError, http};
 use crate::{BoxNativeByteStream, NativeBytes};
 use bytes::Bytes;
 use cordis_core::lock::lock;
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_http::NativeBytesWriter;
 use futures_util::StreamExt;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -73,13 +75,44 @@ pub(crate) fn sanitize_status_text(raw: String) -> Option<String> {
   (!val.is_empty()).then_some(val)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum NativeBody {
+  Bytes(NativeBytes),
+  Stream(BoxNativeByteStream),
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl NativeBody {
+  pub(crate) fn into_finalized(self, content_length: Option<u64>) -> FinalizedBody {
+    match self {
+      Self::Bytes(b) => FinalizedBody::from_bytes(cordis_http::native_to_bytes(b)),
+      Self::Stream(s) => FinalizedBody::Stream { stream: Mutex::new(Box::pin(s.map(|r| r.map(cordis_http::native_to_bytes)))), content_length },
+    }
+  }
+}
+
 struct ResponseInner {
   data: HttpResponseData,
   finalized: bool,
+  #[cfg(not(target_arch = "wasm32"))]
+  native: Option<NativeBody>,
 }
 impl ResponseInner {
   fn set_vec(&mut self, b: Vec<u8>) {
-    self.data.body = FinalizedBody::from_bytes(Bytes::from(b));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      self.data.body = FinalizedBody::Empty;
+      self.native = (!b.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from(b)));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      self.data.body = FinalizedBody::from_bytes(Bytes::from(b));
+    }
+    self.finalized = true;
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn set_native(&mut self, nb: Option<NativeBody>) {
+    self.data.body = FinalizedBody::Empty;
+    self.native = nb;
     self.finalized = true;
   }
 }
@@ -95,7 +128,7 @@ impl Default for Response {
 }
 impl Response {
   impl_delegators! {
-    pub fn new() -> Self => Self { inner: Arc::new(Mutex::new(ResponseInner { data: HttpResponseData::new(200, Bytes::new()), finalized: false })) };
+    pub fn new() -> Self => Self { inner: Arc::new(Mutex::new(ResponseInner { data: HttpResponseData::new(200, Bytes::new()), finalized: false, #[cfg(not(target_arch = "wasm32"))] native: None })) };
     pub fn status(&self, s: u16) -> &Self => { lock(&self.inner).data.set_status(s); self };
     pub fn status_code(&self) -> u16 => lock(&self.inner).data.status;
     pub fn status_text(&self) -> String => { let g = lock(&self.inner); g.data.status_text.as_deref().unwrap_or_else(|| crate::protocol::default_status_message(g.data.status)).to_owned() };
@@ -109,7 +142,9 @@ impl Response {
     pub fn with_headers(&self, f: impl FnOnce(&mut Headers)) -> &Self => { f(&mut lock(&self.inner).data.headers); self };
     pub(crate) fn with_data(&self, f: impl FnOnce(&mut HttpResponseData, &mut bool)) -> &Self => {
       let mut g = lock(&self.inner);
-      let ResponseInner { data, finalized } = &mut *g;
+      #[cfg(not(target_arch = "wasm32"))]
+      { g.native = None; }
+      let ResponseInner { data, finalized, .. } = &mut *g;
       f(data, finalized);
       self
     };
@@ -122,14 +157,29 @@ impl Response {
       self
     };
     pub(crate) fn finish_empty(&self, status: u16, f: impl FnOnce(&mut Headers)) -> &Self => self.with_data(|d, fin| { d.set_status(status); f(&mut d.headers); (d.body, *fin) = (FinalizedBody::Empty, true); });
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn finish_native_with(&self, f: impl FnOnce(&mut HttpResponseData), nb: Option<NativeBody>) -> &Self => { let mut g = lock(&self.inner); f(&mut g.data); g.set_native(nb); self };
     pub fn bytes(&self, d: impl Into<Bytes>) -> &Self => self.finish(FinalizedBody::from_bytes(d.into()));
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn native_bytes(&self, d: impl Into<NativeBytes>) -> &Self => self.bytes(cordis_http::native_to_bytes(d.into()));
+    pub fn native_bytes(&self, d: impl Into<NativeBytes>) -> &Self => { let d = d.into(); lock(&self.inner).set_native((!d.is_empty()).then_some(NativeBody::Bytes(d))); self };
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn native_stream(&self, s: BoxNativeByteStream) -> &Self => self.stream(Box::pin(s.map(|r| r.map(cordis_http::native_to_bytes))));
+    pub fn native_stream(&self, s: BoxNativeByteStream) -> &Self => { lock(&self.inner).set_native(Some(NativeBody::Stream(s))); self };
     pub fn text(&self, text: impl Into<String>) -> &Self => self.finish_with_ct("text/plain; charset=utf-8", false, text.into().into_bytes());
     pub fn html(&self, html: impl Into<String>) -> &Self => self.finish_with_ct("text/html; charset=utf-8", false, html.into().into_bytes());
-    pub fn json[T: Serialize](&self, v: &T) -> Res<&Self> => Ok(self.finish_with_ct("application/json", true, serde_json::to_vec(v).map_err(|e| ServerError::internal(e.to_string()))?));
+    pub fn json[T: Serialize](&self, v: &T) -> Res<&Self> => {
+      #[cfg(not(target_arch = "wasm32"))]
+      {
+        let mut w = NativeBytesWriter::default();
+        serde_json::to_writer(&mut w, v).map_err(|e| ServerError::internal(e.to_string()))?;
+        let mut g = lock(&self.inner);
+        g.data.headers.set_str("content-type", "application/json");
+        let b = w.0.freeze();
+        g.set_native((!b.is_empty()).then_some(NativeBody::Bytes(b)));
+        Ok(self)
+      }
+      #[cfg(target_arch = "wasm32")]
+      Ok(self.finish_with_ct("application/json", true, serde_json::to_vec(v).map_err(|e| ServerError::internal(e.to_string()))?))
+    };
     pub fn postcard[T: Serialize](&self, value: &T) -> Res<&Self> => Ok(self.finish_with_ct(crate::protocol::POSTCARD_CONTENT_TYPE, true, cordis_integrity::codec::encode_postcard(value).map_err(|e| ServerError::internal(format!("postcard error: {e}")))?));
     /// Appends a formatted `Set-Cookie` header using `http::cookie::format_set_cookie`.
     pub fn set_cookie(&self, name: &str, value: &str, options: &http::cookie::CookieOptions) -> Res<&Self> => Ok(self.append_header("set-cookie", http::cookie::format_set_cookie(name, value, options)?));
@@ -226,11 +276,29 @@ impl Response {
       (dst.body, *fin) = (d.body, true);
     });
   }
-  pub fn finalize(&self) -> HttpResponseData {
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn finalize_native(&self) -> (HttpResponseData, Option<NativeBody>) {
     let mut g = lock(&self.inner);
     g.finalized = true;
     let st = g.data.status;
-    std::mem::replace(&mut g.data, HttpResponseData::new(st, Bytes::new()))
+    (std::mem::replace(&mut g.data, HttpResponseData::new(st, Bytes::new())), g.native.take())
+  }
+  pub fn finalize(&self) -> HttpResponseData {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      let (mut data, native) = self.finalize_native();
+      if let Some(nb) = native {
+        data.body = nb.into_finalized(None);
+      }
+      data
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      let mut g = lock(&self.inner);
+      g.finalized = true;
+      let st = g.data.status;
+      std::mem::replace(&mut g.data, HttpResponseData::new(st, Bytes::new()))
+    }
   }
 }
 
@@ -262,12 +330,37 @@ macro_rules! impl_into_resp {
   };
 }
 impl_into_resp! {
-  impl[] () => |self, r| { r.with_data(|d, fin| if !*fin { (d.body, *fin) = (FinalizedBody::Empty, true); }); Ok(()) };
+  impl[] () => |self, r| {
+    let mut g = lock(&r.inner);
+    if !g.finalized {
+      #[cfg(not(target_arch = "wasm32"))]
+      { g.native = None; }
+      (g.data.body, g.finalized) = (FinalizedBody::Empty, true);
+    }
+    Ok(())
+  };
   impl[] String => |self, r| { r.text(self); Ok(()) };
-  impl[] &'static str => |self, r| { r.text(self); Ok(()) };
+  impl[] &'static str => |self, r| {
+    let mut g = lock(&r.inner);
+    if !g.data.headers.has("content-type") { g.data.headers.set_str("content-type", "text/plain; charset=utf-8"); }
+    #[cfg(not(target_arch = "wasm32"))]
+    g.set_native((!self.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from_static(self.as_bytes()))));
+    #[cfg(target_arch = "wasm32")]
+    {
+      g.data.body = FinalizedBody::from_bytes(Bytes::from_static(self.as_bytes()));
+      g.finalized = true;
+    }
+    Ok(())
+  };
   impl[] Bytes => |self, r| { r.bytes(self); Ok(()) };
-  impl[] Vec<u8> => |self, r| { r.bytes(self); Ok(()) };
-  impl[] &'static [u8] => |self, r| { r.bytes(Bytes::from_static(self)); Ok(()) };
+  impl[] Vec<u8> => |self, r| { lock(&r.inner).set_vec(self); Ok(()) };
+  impl[] &'static [u8] => |self, r| {
+    #[cfg(not(target_arch = "wasm32"))]
+    r.native_bytes(NativeBytes::from_static(self));
+    #[cfg(target_arch = "wasm32")]
+    r.bytes(Bytes::from_static(self));
+    Ok(())
+  };
   impl[] HttpResponseData => |self, r| { r.apply_data(self); Ok(()) };
   impl[T: Serialize] Json<T> => |self, r| { r.json(&self.0)?; Ok(()) };
   impl[T: Into<String>] Html<T> => |self, r| { r.html(self.0); Ok(()) };

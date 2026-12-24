@@ -100,9 +100,11 @@ pub(super) struct DispatchSnapshot {
 #[derive(Default)]
 struct DispatchMutable {
   routes: RouteTable<Arc<RouteEntry>>,
+  routes_dirty: bool,
   global_hooks: GlobalHooks,
   app_state: Arc<AppStateMap>,
   fallbacks: FallbackTable,
+  fallbacks_dirty: bool,
 }
 
 pub(super) struct ServerState {
@@ -122,21 +124,56 @@ pub(super) struct ServerState {
   pub(super) has_global_hooks: AtomicBool,
   pub(super) has_error_hooks: AtomicBool,
   pub(super) has_fallbacks: AtomicBool,
+  pub(super) dispatch_dirty: AtomicBool,
   pub(super) dispatch_ver: AtomicU64,
   dispatch_pub: RwLock<Arc<DispatchSnapshot>>,
   dispatch_write: Mutex<DispatchMutable>,
   runtime: Mutex<Option<NtexRuntime>>,
 }
 impl ServerState {
+  fn flush_dirty_locked(m: &mut DispatchMutable, next: &mut DispatchSnapshot) -> bool {
+    let mut changed = false;
+    if m.routes_dirty {
+      next.routes = Arc::new(m.routes.clone());
+      m.routes_dirty = false;
+      changed = true;
+    }
+    if m.fallbacks_dirty {
+      next.fallbacks = Arc::new(m.fallbacks.clone());
+      m.fallbacks_dirty = false;
+      changed = true;
+    }
+    changed
+  }
+  pub(super) fn load_dispatch_versioned(&self) -> (u64, Arc<DispatchSnapshot>) {
+    if self.dispatch_dirty.load(Ordering::Acquire) {
+      let mut m = lock(&self.dispatch_write);
+      if m.routes_dirty || m.fallbacks_dirty {
+        let mut next = (**read(&self.dispatch_pub)).clone();
+        Self::flush_dirty_locked(&mut m, &mut next);
+        let snap = Arc::new(next);
+        *write(&self.dispatch_pub) = Arc::clone(&snap);
+        let ver = self.dispatch_ver.fetch_add(1, Ordering::Release) + 1;
+        self.dispatch_dirty.store(false, Ordering::Release);
+        return (ver, snap);
+      }
+      self.dispatch_dirty.store(false, Ordering::Release);
+    }
+    let ver = self.dispatch_ver.load(Ordering::Acquire);
+    let snap = Arc::clone(&read(&self.dispatch_pub));
+    (ver, snap)
+  }
   pub(super) fn load_dispatch(&self) -> Arc<DispatchSnapshot> {
-    Arc::clone(&read(&self.dispatch_pub))
+    self.load_dispatch_versioned().1
   }
   fn update_dispatch<R>(&self, f: impl FnOnce(&mut DispatchMutable, &mut DispatchSnapshot) -> R) -> R {
     let mut m = lock(&self.dispatch_write);
     let mut next = (**read(&self.dispatch_pub)).clone();
+    Self::flush_dirty_locked(&mut m, &mut next);
     let out = f(&mut m, &mut next);
     *write(&self.dispatch_pub) = Arc::new(next);
     self.dispatch_ver.fetch_add(1, Ordering::Release);
+    self.dispatch_dirty.store(false, Ordering::Release);
     out
   }
   fn sync_hook_flags(&self, hooks: &GlobalHooks, next: &mut DispatchSnapshot) {
@@ -188,19 +225,20 @@ macro_rules! dispose_handle {
   };
 }
 dispose_handle!(HttpRoute, |st, id| {
-  st.update_dispatch(|m, next| {
-    if m.routes.remove(id) {
-      next.routes = Arc::new(m.routes.clone());
-    }
-  });
+  let mut m = lock(&st.dispatch_write);
+  if m.routes.remove(id) {
+    m.routes_dirty = true;
+    st.dispatch_dirty.store(true, Ordering::Release);
+  }
 });
 dispose_handle!(FallbackHandle, |st, id| {
-  st.update_dispatch(|m, next| {
-    m.fallbacks.fallbacks.remove(&id);
+  let mut m = lock(&st.dispatch_write);
+  if m.fallbacks.fallbacks.remove(&id).is_some() {
     m.fallbacks.index.remove(id);
-    next.fallbacks = Arc::new(m.fallbacks.clone());
+    m.fallbacks_dirty = true;
     st.has_fallbacks.store(!m.fallbacks.fallbacks.is_empty(), Ordering::Release);
-  });
+    st.dispatch_dirty.store(true, Ordering::Release);
+  }
 });
 dispose_handle!(ServerHookHandle, |st, id| {
   st.remove_global_hook(id);
@@ -323,6 +361,7 @@ impl Server {
       has_global_hooks: AtomicBool::new(false),
       has_error_hooks: AtomicBool::new(false),
       has_fallbacks: AtomicBool::new(false),
+      dispatch_dirty: AtomicBool::new(false),
       dispatch_ver: AtomicU64::new(1),
       dispatch_pub: RwLock::new(Arc::new(DispatchSnapshot::default())),
       dispatch_write: Mutex::new(DispatchMutable::default()),
@@ -379,7 +418,7 @@ impl Server {
   impl_delegators! {
     pub fn new_in_memory(ctx: &Context, cfg: ServerConfig) -> Res<Self> => { let p = cfg.port; Self::create(ctx, cfg, p) };
     pub fn port(&self) -> u16 => self.state.bound_port;
-    pub fn routes(&self) -> Vec<RouteDescriptor> => read(&self.state.dispatch_pub).routes.descriptors();
+    pub fn routes(&self) -> Vec<RouteDescriptor> => if self.state.dispatch_dirty.load(Ordering::Acquire) { lock(&self.state.dispatch_write).routes.descriptors() } else { read(&self.state.dispatch_pub).routes.descriptors() };
     pub fn fallback(&self, ctx: &Context, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> => self.prefix_fallback(ctx, "/", h, RouteOptions::new());
     pub fn group(&self, ctx: &Context, prefix: impl Into<String>) -> RouteGroup => RouteGroup { server: self.clone(), ctx: ctx.clone(), prefix: prefix_from_path(prefix.into()), options: RouteOptions::new(), hooks: RouteHooks::new() };
     pub fn with_state[T: Send + Sync + 'static](&self, value: T) -> &Self => { let _ = self.set_state(value); self };
@@ -438,10 +477,10 @@ impl Server {
     let (id, method) = (self.state.next_route_id.fetch_add(1, Ordering::Relaxed), m.to_ascii_lowercase());
     let (full, desc) = self.make_descriptor(ctx, id, method.clone(), p, options);
     let handle = HttpRoute::register(ctx, "server.http_route", id, &self.state)?;
-    self.state.update_dispatch(|m, next| {
-      m.routes.insert(id, method, &full, Arc::clone(&desc), Arc::new((desc, h)));
-      next.routes = Arc::new(m.routes.clone());
-    });
+    let mut m = lock(&self.state.dispatch_write);
+    m.routes.insert(id, method, &full, Arc::clone(&desc), Arc::new((desc, h)));
+    m.routes_dirty = true;
+    self.state.dispatch_dirty.store(true, Ordering::Release);
     Ok(handle)
   }
   impl_route_methods!(server);
@@ -449,12 +488,12 @@ impl Server {
     let id = self.state.next_fallback_id.fetch_add(1, Ordering::Relaxed);
     let (full_prefix, desc) = self.make_descriptor(ctx, id, "all".into(), prefix, options);
     let handle = FallbackHandle::register(ctx, "server.fallback", id, &self.state)?;
-    self.state.update_dispatch(|m, next| {
-      m.fallbacks.fallbacks.insert(id, Arc::new((desc, h)));
-      m.fallbacks.index.insert(id, &full_prefix);
-      next.fallbacks = Arc::new(m.fallbacks.clone());
-      self.state.has_fallbacks.store(true, Ordering::Release);
-    });
+    let mut m = lock(&self.state.dispatch_write);
+    m.fallbacks.fallbacks.insert(id, Arc::new((desc, h)));
+    m.fallbacks.index.insert(id, &full_prefix);
+    m.fallbacks_dirty = true;
+    self.state.has_fallbacks.store(true, Ordering::Release);
+    self.state.dispatch_dirty.store(true, Ordering::Release);
     Ok(handle)
   }
   pub async fn inject(&self, req: Request) -> HttpResponseData {
