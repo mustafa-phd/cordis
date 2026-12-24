@@ -1,7 +1,7 @@
 use crate::common::{Counter, EventLog, Flag, Gate, async_disposer, dispose_timeout_opts, mount, mount_with, noop_component, postcard_roundtrip, provide_typed_component, strings, sync_component};
 use crate::define_event;
 use cordis_core::{
-  AbortController, AggregateError, AsyncCascadeMode, Component, Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, FiberOptions, FiberState, Inject, Service, SyncMode,
+  AbortController, AggregateError, AsyncCascadeMode, AsyncMode, Component, Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, FiberOptions, FiberState, Inject, Service, SyncMode,
 };
 use std::sync::{Arc, Barrier as StdBarrier, Mutex};
 use std::thread;
@@ -1356,4 +1356,259 @@ async fn direct_context_sync_and_async_dispatch_with_concurrent_mutations() {
     h.join().unwrap();
   }
   assert_eq!(sync_hits.get(), 4 * 400);
+}
+
+// ---------------------------------------------------------------------------
+// AsyncMode: serial emit_async and bounded-concurrency emit_async_parallel
+// ---------------------------------------------------------------------------
+
+define_event!(AsyncLogEvent, "async/log", AsyncMode, String);
+define_event!(AsyncCountEvent, "async/count", AsyncMode, usize);
+
+#[tokio::test]
+async fn async_mode_serial_order_prepend_scope_global_and_with() {
+  let root = Context::new();
+  let child_a = root.with_child_scope();
+  let child_b = root.with_child_scope();
+  let order = EventLog::<String>::new();
+
+  let listen = |ctx: &Context, label: &'static str, opts: EventOptions, yields: usize| {
+    let order = order.clone();
+    ctx
+      .on_async::<AsyncLogEvent, _, _>(
+        move |payload| {
+          let order = order.clone();
+          async move {
+            for _ in 0..yields {
+              tokio::task::yield_now().await;
+            }
+            order.push(format!("{label}:{}", payload.as_str()));
+            Ok(())
+          }
+        },
+        opts,
+      )
+      .unwrap()
+  };
+
+  let _d1 = listen(&root, "root_append", EventOptions::default(), 4);
+  let _d2 = listen(&root, "root_prepend", EventOptions::prepend(), 6);
+  let _d3 = listen(&child_a, "child_a", EventOptions::default(), 2);
+  let _d4 = listen(&child_b, "child_b", EventOptions::default(), 1);
+  let _d5 = listen(&child_b, "child_b_global", EventOptions::global(), 1);
+
+  child_a.emit_async::<AsyncLogEvent>(Arc::new("one".to_owned())).await.unwrap();
+  assert_eq!(order.take(), vec!["root_prepend:one", "root_append:one", "child_a:one", "child_b_global:one"]);
+
+  root.emit_async_with::<AsyncLogEvent>(&child_b, Arc::new("two".to_owned())).await.unwrap();
+  assert_eq!(order.take(), vec!["root_prepend:two", "root_append:two", "child_b:two", "child_b_global:two"]);
+
+  let other_root = Context::new();
+  let err_serial = root.emit_async_with::<AsyncLogEvent>(&other_root, Arc::new("x".to_owned())).await.unwrap_err();
+  assert!(err_serial.to_string().contains("different root"), "got: {err_serial}");
+  let err_par = root.emit_async_parallel_with::<AsyncLogEvent>(&other_root, Arc::new("x".to_owned()), 2).await.unwrap_err();
+  assert!(err_par.to_string().contains("different root"), "got: {err_par}");
+}
+
+#[tokio::test]
+async fn async_mode_once_async_fires_once_under_racing_emitters() {
+  let root = Context::new();
+  let serial_hits = Counter::new();
+  let parallel_hits = Counter::new();
+
+  let sh = serial_hits.clone();
+  root
+    .once_async::<AsyncCountEvent, _, _>(
+      move |v| {
+        let sh = sh.clone();
+        async move {
+          tokio::task::yield_now().await;
+          sh.add(*v);
+          Ok(())
+        }
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let (r1, r2, r3) = tokio::join!(root.emit_async::<AsyncCountEvent>(Arc::new(1)), root.emit_async::<AsyncCountEvent>(Arc::new(1)), root.emit_async::<AsyncCountEvent>(Arc::new(1)),);
+  r1.unwrap();
+  r2.unwrap();
+  r3.unwrap();
+  assert_eq!(serial_hits.get(), 1);
+  assert_eq!(root.listener_count_of::<AsyncCountEvent>(), 0);
+
+  let ph = parallel_hits.clone();
+  root
+    .once_async::<AsyncCountEvent, _, _>(
+      move |v| {
+        let ph = ph.clone();
+        async move {
+          tokio::task::yield_now().await;
+          ph.add(*v);
+          Ok(())
+        }
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let (p1, p2, p3) = tokio::join!(
+    root.emit_async_parallel::<AsyncCountEvent>(Arc::new(1), 4),
+    root.emit_async_parallel::<AsyncCountEvent>(Arc::new(1), 4),
+    root.emit_async_parallel::<AsyncCountEvent>(Arc::new(1), 4),
+  );
+  p1.unwrap();
+  p2.unwrap();
+  p3.unwrap();
+  assert_eq!(parallel_hits.get(), 1);
+  assert_eq!(root.listener_count_of::<AsyncCountEvent>(), 0);
+}
+
+#[tokio::test]
+async fn async_mode_parallel_bounds_concurrency_clamps_zero_and_shares_payload() {
+  let root = Context::new();
+  let in_flight = Counter::new();
+  let peak = Counter::new();
+  let completed = Counter::new();
+  let ptrs = EventLog::<usize>::new();
+
+  for _ in 0..8usize {
+    let (inf, pk, comp, ptrs) = (in_flight.clone(), peak.clone(), completed.clone(), ptrs.clone());
+    root
+      .on_async::<AsyncCountEvent, _, _>(
+        move |payload| {
+          let (inf, pk, comp, ptrs) = (inf.clone(), pk.clone(), comp.clone(), ptrs.clone());
+          async move {
+            let cur = inf.inc();
+            pk.max(cur);
+            ptrs.push(Arc::as_ptr(&payload) as usize);
+            for _ in 0..4 {
+              tokio::task::yield_now().await;
+            }
+            inf.dec();
+            comp.inc();
+            Ok(())
+          }
+        },
+        EventOptions::default(),
+      )
+      .unwrap();
+  }
+
+  let payload = Arc::new(42usize);
+  let expected_ptr = Arc::as_ptr(&payload) as usize;
+  root.emit_async_parallel::<AsyncCountEvent>(Arc::clone(&payload), 3).await.unwrap();
+  assert_eq!(completed.get(), 8);
+  assert_eq!(in_flight.get(), 0);
+  assert_eq!(peak.get(), 3, "peak concurrency must reach and never exceed configured bound 3");
+  let seen_ptrs = ptrs.take();
+  assert_eq!(seen_ptrs.len(), 8);
+  assert!(seen_ptrs.iter().all(|&p| p == expected_ptr), "all listeners must share the same Arc<Payload> without cloning");
+
+  peak.set(0);
+  completed.set(0);
+  root.emit_async_parallel::<AsyncCountEvent>(Arc::clone(&payload), 0).await.unwrap();
+  assert_eq!(completed.get(), 8);
+  assert_eq!(in_flight.get(), 0);
+  assert_eq!(peak.get(), 1, "concurrency = 0 must clamp safely to 1");
+}
+
+#[tokio::test]
+async fn async_mode_collects_errors_and_panics_without_cancelling_siblings() {
+  let root = Context::new();
+  let siblings_done = Counter::new();
+
+  let s1 = siblings_done.clone();
+  root
+    .on_async::<AsyncCountEvent, _, _>(
+      move |_| {
+        let s1 = s1.clone();
+        async move {
+          tokio::task::yield_now().await;
+          s1.inc();
+          Ok(())
+        }
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  root.on_async::<AsyncCountEvent, _, _>(|_| async { Err(CoreError::custom("async err")) }, EventOptions::default()).unwrap();
+  root
+    .on_async::<AsyncCountEvent, _, _>(
+      |_| async {
+        tokio::task::yield_now().await;
+        panic!("async future panic")
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  root
+    .on_async::<AsyncCountEvent, _, _>(
+      |_| -> futures_util::future::BoxFuture<'static, Result<(), CoreError>> {
+        panic!("sync setup panic");
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let s2 = siblings_done.clone();
+  root
+    .on_async::<AsyncCountEvent, _, _>(
+      move |_| {
+        let s2 = s2.clone();
+        async move {
+          for _ in 0..4 {
+            tokio::task::yield_now().await;
+          }
+          s2.inc();
+          Ok(())
+        }
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let err_serial = root.emit_async::<AsyncCountEvent>(Arc::new(1)).await.unwrap_err();
+  assert_eq!(siblings_done.get(), 2);
+  assert_eq!(err_serial.errors.len(), 3);
+  let serial_msg = err_serial.to_string();
+  for expected in ["async err", "async future panic", "sync setup panic"] {
+    assert!(serial_msg.contains(expected), "missing {expected:?} in: {serial_msg}");
+  }
+
+  siblings_done.set(0);
+  let err_par = root.emit_async_parallel::<AsyncCountEvent>(Arc::new(2), 4).await.unwrap_err();
+  assert_eq!(siblings_done.get(), 2);
+  assert_eq!(err_par.errors.len(), 3);
+  let par_msg = err_par.to_string();
+  for expected in ["async err", "async future panic", "sync setup panic"] {
+    assert!(par_msg.contains(expected), "missing {expected:?} in: {par_msg}");
+  }
+}
+
+#[tokio::test]
+async fn async_mode_mismatch_diagnostics_distinguish_sync_async_and_cascade() {
+  define_event!(ColSync, "collision/tri-mode", SyncMode, i32);
+  define_event!(ColAsync, "collision/tri-mode", AsyncMode, i32);
+  define_event!(ColAsyncStr, "collision/tri-mode", AsyncMode, String);
+  define_event!(ColCascade, "collision/tri-mode", AsyncCascadeMode, i32);
+
+  let ctx = Context::new();
+  ctx.on::<ColSync, _>(|_| Ok(()), EventOptions::default()).unwrap();
+  let err = ctx.emit_async::<ColAsync>(Arc::new(1)).await.unwrap_err().to_string();
+  assert!(err.contains("incompatible sync listener"), "got: {err}");
+
+  let ctx = Context::new();
+  ctx.on_cascade_async::<ColCascade, _>(|_, next| next(), EventOptions::default()).unwrap();
+  let err = ctx.emit_async_parallel::<ColAsync>(Arc::new(1), 2).await.unwrap_err().to_string();
+  assert!(err.contains("incompatible cascade listener"), "got: {err}");
+
+  let ctx = Context::new();
+  ctx.on_async::<ColAsync, _, _>(|_| async { Ok(()) }, EventOptions::default()).unwrap();
+  let err_sync = ctx.emit::<ColSync>(&1).unwrap_err().to_string();
+  assert!(err_sync.contains("incompatible async listener"), "got: {err_sync}");
+  let err_cas = ctx.cascade_async::<ColCascade, _>(Arc::new(1), || Box::pin(async { Ok(()) })).await.unwrap_err().to_string();
+  assert!(err_cas.contains("incompatible async listener"), "got: {err_cas}");
+  let err_payload = ctx.emit_async::<ColAsyncStr>(Arc::new("bad".to_owned())).await.unwrap_err().to_string();
+  assert!(err_payload.contains("payload type mismatch"), "got: {err_payload}");
 }
