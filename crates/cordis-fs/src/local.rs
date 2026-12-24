@@ -1159,22 +1159,36 @@ mod imp {
       LocalTarget::Ambient(p) => decode_os(std::fs::read_link(p).map_err(|e| io_err(e, url, Op::Read))?.as_os_str(), url),
     }
   }
-  enum DirIter {
+  pub(super) enum DirIter {
     Confined(cap_std::fs::ReadDir),
     Ambient(std::fs::ReadDir),
   }
   impl DirIter {
-    fn next_entry(&mut self, url: &Url) -> Option<FsResult<DirEntry>> {
+    pub(super) fn next_raw(&mut self) -> Option<io::Result<(OsString, bool, bool, bool)>> {
       macro_rules! step {
-        ($rd:expr, $map:expr) => {
-          $rd.next()?.and_then(|e| Ok((e.file_name(), e.file_type()?))).map(|(n, ft)| (n, entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink()))).map_err($map)
+        ($rd:expr) => {
+          $rd.next()?.and_then(|e| {
+            let ft = e.file_type()?;
+            Ok((e.file_name(), ft.is_file(), ft.is_dir(), ft.is_symlink()))
+          })
         };
       }
-      let raw = match self {
-        Self::Confined(rd) => step!(rd, |e| map_conf_err(e, url, Op::Other)),
-        Self::Ambient(rd) => step!(rd, |e| io_err(e, url, Op::Other)),
-      };
-      Some(raw.and_then(|(n, entry_type)| Ok(DirEntry { name: decode_os(&n, url)?, entry_type })))
+      Some(match self {
+        Self::Confined(rd) => step!(rd),
+        Self::Ambient(rd) => step!(rd),
+      })
+    }
+    pub(super) fn next_ok(&mut self) -> Option<(OsString, bool, bool, bool)> {
+      loop {
+        if let Ok(item) = self.next_raw()? {
+          return Some(item);
+        }
+      }
+    }
+    fn next_entry(&mut self, url: &Url) -> Option<FsResult<DirEntry>> {
+      let is_conf = matches!(self, Self::Confined(_));
+      let raw = self.next_raw()?;
+      Some(raw.map_err(|e| err_for(is_conf, e, url, Op::Other)).and_then(|(n, f, d, s)| Ok(DirEntry { name: decode_os(&n, url)?, entry_type: entry_type_of(f, d, s) })))
     }
   }
   fn read_dir_batch(iter: &mut DirIter, url: &Url, limit: usize) -> (VecDeque<FsResult<DirEntry>>, bool) {
@@ -1885,7 +1899,7 @@ mod imp {
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
 pub mod watcher {
-  use super::imp::{ConfinedDir, ConfinedRoot, Op, classify_io, clean_rel, io_err, resolve_rel_in_dir, stat_sync};
+  use super::imp::{ConfinedDir, ConfinedRoot, DirIter, Op, classify_io, clean_rel, io_err, resolve_rel_in_dir, stat_sync};
   use crate::{CompiledWatchFilter, EntryType, FsError, FsErrorCode, FsPermissionSet, FsPolicy, FsResult, WatchDisposer, WatchEvent, WatchEventKind, Watcher, fserr, is_temporary_file};
   use cordis_core::lock::lock;
   use notify::{
@@ -2076,34 +2090,10 @@ pub mod watcher {
       known_dirs.insert(path);
     }
   }
-  enum ScanDirIter {
-    Confined(cap_std::fs::ReadDir),
-    Ambient(std::fs::ReadDir),
-  }
-  impl Iterator for ScanDirIter {
-    type Item = (OsString, bool, bool, bool);
-    fn next(&mut self) -> Option<Self::Item> {
-      loop {
-        let (name, ft) = match self {
-          Self::Confined(rd) => {
-            let Ok(e) = rd.next()? else { continue };
-            let Ok(ft) = e.file_type() else { continue };
-            (e.file_name(), (ft.is_file(), ft.is_dir(), ft.is_symlink()))
-          }
-          Self::Ambient(rd) => {
-            let Ok(e) = rd.next()? else { continue };
-            let Ok(ft) = e.file_type() else { continue };
-            (e.file_name(), (ft.is_file(), ft.is_dir(), ft.is_symlink()))
-          }
-        };
-        return Some((name, ft.0, ft.1, ft.2));
-      }
-    }
-  }
-  fn open_scan_dir(dir: &Path, rel: &Path, cap: Option<&ConfinedDir>) -> Option<ScanDirIter> {
+  fn open_scan_dir(dir: &Path, rel: &Path, cap: Option<&ConfinedDir>) -> Option<DirIter> {
     match cap {
-      Some(vd) => (if rel.as_os_str().is_empty() { vd.dir.entries() } else { vd.dir.read_dir(rel) }).ok().map(ScanDirIter::Confined),
-      None => std::fs::read_dir(dir).ok().map(ScanDirIter::Ambient),
+      Some(vd) => (if rel.as_os_str().is_empty() { vd.dir.entries() } else { vd.dir.read_dir(rel) }).ok().map(DirIter::Confined),
+      None => std::fs::read_dir(dir).ok().map(DirIter::Ambient),
     }
   }
   fn resolve_symlink_dir(path: &Path, rel: &Path, name: &OsStr, pol: Option<&FsPolicy>, cap: Option<&ConfinedDir>) -> Option<PathBuf> {
@@ -2156,8 +2146,8 @@ pub mod watcher {
         }
         break;
       }
-      let Some(iter) = open_scan_dir(&dir, &rel, ctx.conf_dir) else { continue };
-      for (name, is_file, is_dir, is_sym) in iter {
+      let Some(mut iter) = open_scan_dir(&dir, &rel, ctx.conf_dir) else { continue };
+      while let Some((name, is_file, is_dir, is_sym)) = iter.next_ok() {
         if ctx.stop.is_some_and(|s| s.load(Ordering::Acquire)) {
           break 'scan;
         }
@@ -2636,19 +2626,7 @@ pub mod confine {
     }
     Ok(())
   }
-  enum BoundedSource<'a> {
-    InDir(&'a super::safe_open::CapDir, &'a Path),
-    LeafNoFollow(&'a Path),
-    NoFollow(&'a Path),
-  }
-  fn read_bounded_source(src: BoundedSource<'_>, display_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    use super::safe_open::{SafeOpenOptions, open_file_leaf_nofollow, open_file_nofollow, open_file_nofollow_in_dir};
-    let ro = SafeOpenOptions::read_only();
-    let file = match src {
-      BoundedSource::InDir(anchor, rel) => open_file_nofollow_in_dir(anchor, rel, ro)?,
-      BoundedSource::LeafNoFollow(p) => open_file_leaf_nofollow(p, ro)?,
-      BoundedSource::NoFollow(p) => open_file_nofollow(p, ro)?,
-    };
+  fn read_bounded_file(file: std::fs::File, display_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1) as u64).read_to_end(&mut buf)?;
     if buf.len() > max_bytes {
@@ -2660,13 +2638,13 @@ pub mod confine {
     String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", display_path.display())))
   }
   pub fn read_bounded_bytes_in_dir(anchor: &super::safe_open::CapDir, rel_path: &Path, display_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    read_bounded_source(BoundedSource::InDir(anchor, rel_path), display_path, max_bytes)
+    read_bounded_file(super::safe_open::open_file_nofollow_in_dir(anchor, rel_path, super::safe_open::SafeOpenOptions::read_only())?, display_path, max_bytes)
   }
   pub fn read_bounded_string_in_dir(anchor: &super::safe_open::CapDir, rel_path: &Path, display_path: &Path, max_bytes: usize) -> io::Result<String> {
     bytes_to_utf8(read_bounded_bytes_in_dir(anchor, rel_path, display_path, max_bytes)?, display_path)
   }
   pub fn read_bounded_bytes_display(target: &Path, display_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    read_bounded_source(BoundedSource::LeafNoFollow(target), display_path, max_bytes)
+    read_bounded_file(super::safe_open::open_file_leaf_nofollow(target, super::safe_open::SafeOpenOptions::read_only())?, display_path, max_bytes)
   }
   pub fn read_bounded_bytes(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     read_bounded_bytes_display(path, path, max_bytes)
@@ -2678,7 +2656,7 @@ pub mod confine {
     read_bounded_string_display(path, path, max_bytes)
   }
   pub fn read_bounded_bytes_nofollow(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    read_bounded_source(BoundedSource::NoFollow(path), path, max_bytes)
+    read_bounded_file(super::safe_open::open_file_nofollow(path, super::safe_open::SafeOpenOptions::read_only())?, path, max_bytes)
   }
   pub fn read_bounded_string_nofollow(path: &Path, max_bytes: usize) -> io::Result<String> {
     bytes_to_utf8(read_bounded_bytes_nofollow(path, max_bytes)?, path)
