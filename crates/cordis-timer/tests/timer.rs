@@ -1170,14 +1170,12 @@ mod runtime_tests {
     yield_rounds(4).await;
     assert_eq!(signal.listener_count(), 0, "timers must not register AbortInner listeners via on_abort_scoped");
     assert_eq!(signal.waker_count(), 2, "each active timer should hold one bounded abort waiter");
-    assert_eq!(signal.waker_slot_count(), 2, "bounded abort waiter slots must match active timers");
 
     for _ in 0..3 {
       tokio::time::advance(Duration::from_secs(1)).await;
       yield_rounds(4).await;
       assert_eq!(signal.listener_count(), 0, "AbortInner.listeners must stay empty across ticks");
       assert_eq!(signal.waker_count(), 2, "abort waiter count must stay bounded across ticks");
-      assert_eq!(signal.waker_slot_count(), 2);
     }
 
     assert!(every_ticks.load(Ordering::SeqCst) >= 3);

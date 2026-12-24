@@ -580,7 +580,6 @@ impl AbortSignal {
     pub fn reason(&self) -> Option<String> => self.inner.tx.borrow().as_ref().and_then(Clone::clone);
     pub fn listener_count(&self) -> usize => lock(&self.inner.listeners).len();
     #[doc(hidden)] pub fn waker_count(&self) -> usize => if self.is_aborted() { 0 } else { self.inner.tx.receiver_count() };
-    #[doc(hidden)] pub fn waker_slot_count(&self) -> usize => self.waker_count();
     pub fn ptr_eq(&self, other: &Self) -> bool => Arc::ptr_eq(&self.inner, &other.inner);
     pub fn aborted(&self) -> AbortedFuture => AbortedFuture(AbortWait { inner: Arc::clone(&self.inner), waiter: Mutex::new(None) });
     pub fn aborted_with_reason(&self) -> AbortedReasonFuture => AbortedReasonFuture(AbortWait { inner: Arc::clone(&self.inner), waiter: Mutex::new(None) });
