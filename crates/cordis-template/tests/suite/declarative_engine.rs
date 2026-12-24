@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::sync::{
   Arc,
   atomic::{AtomicUsize, Ordering},
@@ -10,7 +11,7 @@ use cordis_template::{
   template_value_from_postcard_map, template_value_to_postcard,
 };
 
-use crate::common::{collect_stream, compile, ctx_with_components, map, props, render, render_all_modes};
+use crate::{collect_stream, compile, ctx_with_components, map, props, render, render_all_modes};
 
 #[test]
 fn escapes_interpolations_and_preserves_raw_html_and_literal_braces() {
@@ -533,8 +534,6 @@ async fn decodes_entities_safely_with_multibyte_utf8_in_dynamic_url_and_srcset_a
 
 #[test]
 fn compiles_expression_dense_multiline_template_in_linear_time_with_exact_spans() {
-  use std::fmt::Write as _;
-
   const LINES: usize = 3_000;
   let mut src = String::from("---\nconst a = 1;\n---\n");
   for i in 0..LINES {
@@ -934,8 +933,6 @@ fn quoted_attr_with_thousands_of_unclosed_braces_fails_in_linear_time() {
 
 #[test]
 fn bulk_scans_large_static_html_and_multibyte_utf8_accurately() {
-  use std::fmt::Write as _;
-
   let mut src = String::with_capacity(280 * 1024);
   let mut expected = String::with_capacity(280 * 1024);
   let chunk = "<section class=\"card\" data-lang=\"ja\"><h2>日本語タイトル 🚀 café &amp; naïve</h2><p>1 < 2 &amp; {{escaped}} }}text{{</p><!-- comment --></section>\n";
@@ -1460,8 +1457,6 @@ fn scans_repeated_unclosed_close_tags_in_linear_time() {
 
 #[test]
 fn reports_exact_deferred_error_spans_for_multiline_expressions_and_compiles_large_expr_linearly() {
-  use std::fmt::Write as _;
-
   use cordis_template::compile_expression;
 
   let limits = VmLimits::default();
@@ -1705,8 +1700,6 @@ fn routes_direct_slot_outlets_via_static_slot_attributes() {
 
 #[test]
 fn many_named_slots_o1_lookup_replay_fallback_and_bounded_alloc_weight() {
-  use std::fmt::Write as _;
-
   // 1. Component with 16 named slots (> SMALL_SLOTS = 8): lookup, replay, and missing-slot fallback.
   let mut comp = String::from("<section>");
   let mut call = String::from("<Many>");
@@ -1807,8 +1800,6 @@ fn bounds_vm_comparisons_by_fuel_and_depth_with_nested_numeric_and_nan_semantics
 
 #[test]
 fn stop_keyword_matching_is_linear_and_enforces_exact_boundaries() {
-  use std::fmt::Write as _;
-
   // 1. Thousands of `{:else if}` branches with large trailing whitespace compile linearly and render accurately.
   let mut src = String::from("{#if flag}hit");
   for i in 0..2_000 {

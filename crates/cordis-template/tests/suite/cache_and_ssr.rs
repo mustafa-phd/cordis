@@ -6,7 +6,7 @@ use cordis_template::{
   render_to_string, render_to_string_async, render_via_ssr_document_stream_async,
 };
 
-use crate::common::{collect_stream, compile, props, start_template_service};
+use crate::{collect_stream, compile, props, start_template_service};
 
 #[test]
 fn template_cache_is_bounded_by_default_and_evicts_fifo_in_o1() {
@@ -190,11 +190,11 @@ async fn template_watcher_invalidates_normalized_absolute_and_relative_paths() {
   use std::sync::{Arc, Mutex, RwLock};
   use std::time::Duration;
 
-  use cordis_fs::{Fs, WatchOptions};
+  use cordis_fs::Fs;
   use cordis_template::TemplateWatcher;
-  use tokio::sync::{Notify, oneshot};
+  use tokio::sync::Notify;
 
-  use crate::common::TempDirGuard;
+  use crate::{TempDirGuard, attach_ready_watcher};
 
   let dir = TempDirGuard::new("cordis-tpl-watch");
   let sub = dir.path().join("sub");
@@ -222,23 +222,17 @@ async fn template_watcher_invalidates_normalized_absolute_and_relative_paths() {
   // Exercise TemplateWatcher::watch constructor as well as deterministic attach + on_ready.
   TemplateWatcher::watch(&fs, watch_url.clone(), Arc::clone(&cache), Some(10), None).unwrap().dispose();
 
-  let fs_watcher = fs.watch(watch_url, WatchOptions { filter: None, debounce_ms: Some(10) }).unwrap();
-  let (ready_tx, ready_rx) = oneshot::channel::<()>();
-  let ready_cell = Arc::new(Mutex::new(Some(ready_tx)));
-  let _ready_unsub = fs_watcher.on_ready(move || {
-    if let Some(tx) = ready_cell.lock().unwrap().take() {
-      let _ = tx.send(());
-    }
-  });
-  let watcher = TemplateWatcher::attach(
-    fs_watcher,
+  let watcher = attach_ready_watcher(
+    &fs,
+    watch_url,
     Arc::clone(&cache),
-    Some(Arc::new(move |inv| {
+    Arc::new(move |inv| {
       ev_sink.lock().unwrap().push(inv);
       inv_notify_cb.notify_one();
-    })),
-  );
-  tokio::time::timeout(Duration::from_secs(5), ready_rx).await.expect("timed out waiting for template watcher readiness").expect("watcher ready channel closed");
+    }),
+    "template watcher",
+  )
+  .await;
 
   let wait_for_eviction = |reason: &'static str| {
     let cache = Arc::clone(&cache);
@@ -288,7 +282,7 @@ async fn server_route_helpers_mount_buffered_and_streaming_routes() {
 
   use cordis_template::{mount_template_route, mount_template_stream_route};
 
-  use crate::common::{inject_bytes, inject_stream, start_server_with_templates};
+  use crate::{extract_csp_nonce, inject_bytes, inject_stream, start_server_with_templates};
 
   let cfg = TemplateConfig { render_options: RenderOptions::new().with_nonce("srv-nonce"), ..TemplateConfig::default() };
   cfg.render_options.response.set_status(418);
@@ -319,10 +313,9 @@ async fn server_route_helpers_mount_buffered_and_streaming_routes() {
     assert_eq!(status, 200);
     assert_eq!(headers.get("x-leaked"), None);
     let csp = headers.get("content-security-policy").expect("streaming route must emit CSP header");
-    let header_nonce = csp.strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix('\'')).expect("valid CSP nonce header");
+    let header_nonce = extract_csp_nonce(&csp);
     assert_ne!(header_nonce, "srv-nonce");
-    assert_eq!(header_nonce.len(), 22);
-    seen_nonces.push(header_nonce.to_owned());
+    seen_nonces.push(header_nonce.clone());
     assert_eq!(body, expected);
 
     // Subsequent render_context() must have a fresh, unsealed ResponseMeta and a rotated per-request nonce.
@@ -412,7 +405,7 @@ async fn template_service_renders_imported_child_and_nested_components() {
 async fn server_routes_render_templates_with_nested_child_components() {
   use cordis_template::{mount_template_route, mount_template_stream_route};
 
-  use crate::common::{inject_bytes, inject_stream, start_server_with_templates};
+  use crate::{inject_bytes, inject_stream, start_server_with_templates};
 
   let (ctx, server, svc) = start_server_with_templates(None).await;
   svc.register_template("components/Tag.cordis", "<span>[{text}]</span>").unwrap();
@@ -740,32 +733,18 @@ fn cache_evicts_cyclic_stubs_bounds_dedup_paths_protects_hot_entries_and_isolate
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn mounted_template_routes_redact_errors_rotate_csp_nonces_and_preserve_custom_csp() {
-  use std::sync::{Arc, Mutex};
+  use std::sync::Arc;
 
-  use cordis_server::{ErrorFormat, RouteOptions, Server, ServerConfig, ServerErrorEvent, ServerRequestEvent};
+  use cordis_server::{ErrorFormat, RouteOptions, Server, ServerConfig, ServerRequestEvent};
   use cordis_template::{mount_template_route, mount_template_stream_route, render_to_ssr_html, template_component};
 
-  use crate::common::{inject_bytes, inject_stream};
+  use crate::{extract_csp_nonce, inject_bytes, inject_stream, observe_server_errors};
 
   // 1. 404 cache-miss redaction & 500 host/eval redaction in both Legacy and ProblemDetails formats,
   //    while ServerErrorEvent receives full diagnostics.
   for format in [ErrorFormat::Legacy, ErrorFormat::ProblemDetails] {
     let ctx = cordis_core::Context::new();
-    let observed = Arc::new(Mutex::new(Vec::<String>::new()));
-    let observed_hook = Arc::clone(&observed);
-    ctx
-      .events()
-      .on_cascade_async::<ServerErrorEvent, _>(
-        move |p, next| {
-          let observed_hook = Arc::clone(&observed_hook);
-          Box::pin(async move {
-            observed_hook.lock().unwrap().push(p.error.to_string());
-            next().await
-          })
-        },
-        Default::default(),
-      )
-      .unwrap();
+    let observed = observe_server_errors(&ctx);
 
     let server = Server::new_in_memory(&ctx, ServerConfig { error_format: format, ..ServerConfig::default() }).unwrap();
     let fiber = ctx.use_component(template_component()).unwrap();
@@ -845,29 +824,23 @@ async fn mounted_template_routes_redact_errors_rotate_csp_nonces_and_preserve_cu
     )
     .unwrap();
 
-  let extract_nonce = |csp: String| -> String {
-    let n = csp.strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix('\'')).expect("CSP nonce directive");
-    assert_eq!(n.len(), 22, "expected 128-bit base64url nonce: {n}");
-    n.to_owned()
-  };
-
   let (s1, h1, _) = inject_bytes(&server, "/buf").await;
   let (s2, h2, _) = inject_bytes(&server, "/buf").await;
   assert_eq!((s1, s2), (200, 200));
-  let b1 = extract_nonce(h1.get("content-security-policy").expect("buf CSP 1"));
-  let b2 = extract_nonce(h2.get("content-security-policy").expect("buf CSP 2"));
+  let b1 = extract_csp_nonce(&h1.get("content-security-policy").expect("buf CSP 1"));
+  let b2 = extract_csp_nonce(&h2.get("content-security-policy").expect("buf CSP 2"));
   assert_ne!(b1, b2, "buffered template routes must rotate CSP nonces");
 
   let (ss1, hs1, _) = inject_stream(&server, "/stream").await;
   let (ss2, hs2, _) = inject_stream(&server, "/stream").await;
   assert_eq!((ss1, ss2), (200, 200));
-  let st1 = extract_nonce(hs1.get("content-security-policy").expect("stream CSP 1"));
-  let st2 = extract_nonce(hs2.get("content-security-policy").expect("stream CSP 2"));
+  let st1 = extract_csp_nonce(&hs1.get("content-security-policy").expect("stream CSP 1"));
+  let st2 = extract_csp_nonce(&hs2.get("content-security-policy").expect("stream CSP 2"));
   assert_ne!(st1, st2, "streaming template routes must rotate CSP nonces");
 
   let (su_s, su_h, su_body) = inject_stream(&server, "/suspense-stream").await;
   assert_eq!(su_s, 200);
-  let su_nonce = extract_nonce(su_h.get("content-security-policy").expect("suspense CSP"));
+  let su_nonce = extract_csp_nonce(&su_h.get("content-security-policy").expect("suspense CSP"));
   let expected_script = format!("<script nonce=\"{su_nonce}\">");
   let script_count = su_body.matches("<script").count();
   assert!(script_count >= 2, "expected Suspense runtime and swap scripts in {su_body}");
@@ -936,7 +909,7 @@ async fn scoped_graph_resolution_blocks_transitive_cross_namespace_imports_and_p
 async fn scoped_server_routes_enforce_namespace_bounds_at_mount_and_render() {
   use cordis_template::{mount_template_route, mount_template_stream_route};
 
-  use crate::common::{inject_bytes, inject_stream, start_server_with_templates};
+  use crate::{inject_bytes, inject_stream, start_server_with_templates};
 
   let (ctx, server, root_svc) = start_server_with_templates(None).await;
   root_svc.register_template("tenant_b/Secret.cordis", "<p>secret</p>").unwrap();
@@ -989,14 +962,14 @@ async fn scoped_server_routes_enforce_namespace_bounds_at_mount_and_render() {
 #[tokio::test]
 async fn template_watcher_canonicalizes_symlink_root_and_scopes_overflow_eviction() {
   use std::os::unix::fs::symlink;
-  use std::sync::{Arc, Mutex, RwLock};
+  use std::sync::{Arc, RwLock};
   use std::time::Duration;
 
   use cordis_fs::{Fs, WatchEvent, WatchEventKind, WatchOptions, Watcher};
   use cordis_template::TemplateWatcher;
-  use tokio::sync::{Notify, oneshot};
+  use tokio::sync::Notify;
 
-  use crate::common::TempDirGuard;
+  use crate::{TempDirGuard, attach_ready_watcher};
 
   let dir = TempDirGuard::new("cordis-tpl-symlink");
   let real_root = dir.path().join("real");
@@ -1031,22 +1004,16 @@ async fn template_watcher_canonicalizes_symlink_root_and_scopes_overflow_evictio
   let _mount = fs.mount("file://", Arc::new(cordis_fs::LocalFs::new())).unwrap();
   let link_url = url::Url::from_directory_path(&link_root).unwrap();
 
-  let fs_watcher = fs.watch(link_url.clone(), WatchOptions { filter: None, debounce_ms: Some(10) }).unwrap();
-  let (ready_tx, ready_rx) = oneshot::channel::<()>();
-  let ready_cell = Arc::new(Mutex::new(Some(ready_tx)));
-  let _ready_unsub = fs_watcher.on_ready(move || {
-    if let Some(tx) = ready_cell.lock().unwrap().take() {
-      let _ = tx.send(());
-    }
-  });
-  let watcher = TemplateWatcher::attach(
-    fs_watcher,
+  let watcher = attach_ready_watcher(
+    &fs,
+    link_url.clone(),
     Arc::clone(&cache),
-    Some(Arc::new(move |_| {
+    Arc::new(move |_| {
       inv_notify_cb.notify_one();
-    })),
-  );
-  tokio::time::timeout(Duration::from_secs(5), ready_rx).await.expect("timed out waiting for symlink watcher readiness").expect("watcher ready channel closed");
+    }),
+    "symlink watcher",
+  )
+  .await;
 
   std::fs::write(&canonical_file, "<p>v2</p>").unwrap();
   tokio::time::timeout(Duration::from_secs(5), async {
@@ -1389,14 +1356,16 @@ async fn per_entry_atomic_slots_handle_concurrent_cold_start_shrink_hmr_dir_evic
 #[tokio::test]
 async fn live_loopback_tcp_streaming_error_redaction_and_missing_service_errors() {
   use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicUsize, Ordering},
   };
 
-  use cordis_server::{Server, ServerConfig, ServerErrorEvent};
+  use cordis_server::{Server, ServerConfig};
   use cordis_template::{mount_template_route, mount_template_stream_route, template_component};
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use tokio::net::TcpStream;
+
+  use crate::{extract_csp_nonce, observe_server_errors};
 
   fn decode_chunked_strict(raw: &[u8]) -> Vec<u8> {
     let mut data = raw;
@@ -1450,21 +1419,7 @@ async fn live_loopback_tcp_streaming_error_redaction_and_missing_service_errors(
 
   // 2. Missing `TemplateService` error path when `Server` is registered on a live loopback socket.
   let ctx = cordis_core::Context::new();
-  let observed = Arc::new(Mutex::new(Vec::<String>::new()));
-  let observed_hook = Arc::clone(&observed);
-  ctx
-    .events()
-    .on_cascade_async::<ServerErrorEvent, _>(
-      move |p, next| {
-        let observed_hook = Arc::clone(&observed_hook);
-        Box::pin(async move {
-          observed_hook.lock().unwrap().push(p.error.to_string());
-          next().await
-        })
-      },
-      Default::default(),
-    )
-    .unwrap();
+  let observed = observe_server_errors(&ctx);
 
   let server = Server::start(&ctx, ServerConfig { host: "127.0.0.1".into(), port: 0, max_port: None, ..ServerConfig::default() }).await.expect("start loopback server");
   let err_tpl_buf = mount_template_route(&ctx, "/missing-tpl", "home.cordis", |_| HashMap::new()).err().expect("missing TemplateService should error");
@@ -1499,9 +1454,7 @@ async fn live_loopback_tcp_streaming_error_redaction_and_missing_service_errors(
     assert!(headers.get("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")), "expected chunked transfer-encoding, got {headers:?}");
     assert!(headers.get("content-type").is_some_and(|v| v.contains("text/html")), "expected text/html content-type, got {headers:?}");
     let csp = headers.get("content-security-policy").expect("streaming TCP route must emit CSP nonce header");
-    let nonce = csp.strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix('\'')).expect("valid CSP nonce header");
-    assert_eq!(nonce.len(), 22);
-    nonces.push(nonce.to_owned());
+    nonces.push(extract_csp_nonce(csp));
     assert_eq!(body, expected);
   }
   assert_ne!(nonces[0], nonces[1], "live TCP streaming requests must rotate CSP nonces");
@@ -1518,4 +1471,204 @@ async fn live_loopback_tcp_streaming_error_redaction_and_missing_service_errors(
   assert!(seen.iter().filter(|m| m.contains("secret-live-tcp-stack-trace")).count() >= 2, "ServerErrorEvent should receive full diagnostics for both 500 routes: {seen:?}");
 
   ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn unnormalized_paths_hit_fast_path_without_recompilation_or_cache_lock() {
+  use std::sync::Arc;
+  use std::time::Duration;
+
+  let svc = Arc::new(TemplateService::new());
+  svc.register_template("components/Badge.cordis", "<span>{label}</span>").unwrap();
+  let home_src = "---\nimport Badge from \"../components/Badge.cordis\";\n---\n<main><Badge label={label} /></main>";
+  let initial = svc.register_template("pages/home.cordis", home_src).unwrap();
+  assert_eq!(initial.status, CacheStatus::Compiled);
+
+  // Re-registering via un-normalized paths skips recompilation and keeps compile_count unchanged.
+  let unnorm_variants = ["./pages/home.cordis", "pages/./home.cordis", "pages/../pages/home.cordis", "pages//home.cordis", "pages/home.cordis/"];
+  {
+    let cache_arc = svc.cache();
+    let mut cache = cache_arc.write().unwrap();
+    let before_compiles = cache.compile_count();
+    let before_skips = cache.skip_count();
+    for path in unnorm_variants {
+      let out = cache.compile_and_insert(path, home_src).unwrap();
+      assert_eq!(out.status, CacheStatus::Unchanged, "expected Unchanged for `{path}`");
+      assert_eq!(out.id, initial.id);
+      assert_eq!(out.hash, initial.hash);
+    }
+    assert_eq!(cache.compile_count(), before_compiles);
+    assert_eq!(cache.skip_count(), before_skips + unnorm_variants.len() as u64);
+  }
+
+  // Warm the resolved cache using the canonical path and capture its Arc<ComponentLibrary>.
+  let p = props([("label", TemplateValue::from("fast"))]);
+  let base_resp = svc.render("pages/home.cordis", &p).unwrap();
+  assert_eq!(base_resp.html, "<main><span>fast</span></main>");
+  let base_rc = svc.render_context_for("pages/home.cordis");
+  let base_all = svc.render_context();
+
+  // Hold TemplateCache's write lock to prove un-normalized lookups hit the sharded fast path without falling back to the cache lock.
+  let cache_arc = svc.cache();
+  let _write_guard = cache_arc.write().unwrap();
+  let (tx, rx) = std::sync::mpsc::channel();
+  let svc_c = Arc::clone(&svc);
+  let base_comps = Arc::clone(&base_rc.components);
+  let base_all_comps = Arc::clone(&base_all.components);
+  let handle = std::thread::spawn(move || {
+    let p_local = props([("label", TemplateValue::from("fast"))]);
+    for path in unnorm_variants {
+      let rc = svc_c.render_context_for(path);
+      assert!(Arc::ptr_eq(&rc.components, &base_comps), "un-normalized path `{path}` missed fast-path cache");
+      let resp = svc_c.render(path, &p_local).unwrap();
+      assert_eq!(resp.html, "<main><span>fast</span></main>");
+      assert_eq!(resp.digest, base_resp.digest);
+    }
+    let all_rc = svc_c.render_context();
+    assert!(Arc::ptr_eq(&all_rc.components, &base_all_comps), "render_context() should hit lock-free `all` cache");
+    let _ = tx.send(());
+  });
+
+  rx.recv_timeout(Duration::from_secs(2)).expect("un-normalized fast-path lookups blocked on TemplateCache write lock");
+  handle.join().unwrap();
+  drop(_write_guard);
+
+  // Streaming path with un-normalized path also renders identically.
+  assert_eq!(collect_stream(svc.render_stream("./pages/../pages//home.cordis", &p).unwrap()).await, "<main><span>fast</span></main>");
+}
+
+#[tokio::test]
+async fn sharded_cache_single_template_and_dependency_invalidation_preserves_unrelated_entries() {
+  use std::sync::Arc;
+
+  let (app, svc) = start_template_service().await;
+  svc.register_template("components/Leaf.cordis", "<i>v1</i>").unwrap();
+  svc.register_template("components/Mid.cordis", "---\nimport Leaf from \"./Leaf.cordis\";\n---\n<div><Leaf /></div>").unwrap();
+  svc.register_template("pages/App.cordis", "---\nimport Mid from \"../components/Mid.cordis\";\n---\n<main><Mid /></main>").unwrap();
+  svc.register_template("pages/Independent.cordis", "<p>indep-v1</p>").unwrap();
+  svc.register_template("pages/Unrelated.cordis", "<p>keep</p>").unwrap();
+  svc.register_template("ns_a/Leaf.cordis", "<b>a1</b>").unwrap();
+  svc.register_template("ns_a/View.cordis", "---\nimport Leaf from \"./Leaf.cordis\";\n---\n<section><Leaf /></section>").unwrap();
+  svc.register_template("ns_b/View.cordis", "<section>b1</section>").unwrap();
+
+  let scoped_a = app.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("ns_a".into()) }).get_service::<TemplateService>().unwrap();
+  let scoped_b = app.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("ns_b".into()) }).get_service::<TemplateService>().unwrap();
+
+  // Warm all entries.
+  let app_rc1 = svc.render_context_for("pages/App.cordis");
+  let indep_rc1 = svc.render_context_for("pages/Independent.cordis");
+  let unrel_rc1 = svc.render_context_for("pages/Unrelated.cordis");
+  let all_rc1 = svc.render_context();
+  assert_eq!(scoped_a.call(TemplateRequest { path: "View.cordis".into(), props: HashMap::new() }).unwrap().html, "<section><b>a1</b></section>");
+  assert_eq!(scoped_b.call(TemplateRequest { path: "View.cordis".into(), props: HashMap::new() }).unwrap().html, "<section>b1</section>");
+
+  // 1. Single-template update invalidates only Independent + `all`, preserving App and Unrelated Arc pointers.
+  svc.register_template("./pages/../pages/Independent.cordis", "<p>indep-v2</p>").unwrap();
+  let indep_rc2 = svc.render_context_for("pages/Independent.cordis");
+  assert!(!Arc::ptr_eq(&indep_rc1.components, &indep_rc2.components));
+  assert!(Arc::ptr_eq(&app_rc1.components, &svc.render_context_for("pages/App.cordis").components));
+  assert!(Arc::ptr_eq(&unrel_rc1.components, &svc.render_context_for("pages/Unrelated.cordis").components));
+  assert!(!Arc::ptr_eq(&all_rc1.components, &svc.render_context().components));
+  assert_eq!(svc.render("pages/Independent.cordis", &HashMap::new()).unwrap().html, "<p>indep-v2</p>");
+
+  // 2. Transitive dependency invalidation via un-normalized path evicts Leaf/Mid/App while preserving Unrelated and Independent.
+  {
+    let cache_arc = svc.cache();
+    let mut cache = cache_arc.write().unwrap();
+    let evicted = cache.invalidate_path("./components/../components//Leaf.cordis");
+    assert_eq!(evicted.len(), 3);
+  }
+  assert!(matches!(svc.render("pages/App.cordis", &HashMap::new()), Err(TemplateError::Cache(_))));
+  assert!(Arc::ptr_eq(&unrel_rc1.components, &svc.render_context_for("pages/Unrelated.cordis").components));
+  assert!(Arc::ptr_eq(&indep_rc2.components, &svc.render_context_for("pages/Independent.cordis").components));
+
+  // Re-register Leaf/Mid/App with v2 and verify fresh graph renders v2.
+  svc.register_template("components/Leaf.cordis", "<i>v2</i>").unwrap();
+  svc.register_template("components/Mid.cordis", "---\nimport Leaf from \"./Leaf.cordis\";\n---\n<div><Leaf /></div>").unwrap();
+  svc.register_template("pages/App.cordis", "---\nimport Mid from \"../components/Mid.cordis\";\n---\n<main><Mid /></main>").unwrap();
+  assert_eq!(svc.render("pages/App.cordis", &HashMap::new()).unwrap().html, "<main><div><i>v2</i></div></main>");
+
+  // 3. Scoped dependency update invalidates ns_a/View (scoped & unscoped) while leaving ns_b/View and Unrelated intact.
+  svc.register_template("ns_a/Leaf.cordis", "<b>a2</b>").unwrap();
+  assert_eq!(scoped_a.call(TemplateRequest { path: "./View.cordis".into(), props: HashMap::new() }).unwrap().html, "<section><b>a2</b></section>");
+  assert_eq!(scoped_b.call(TemplateRequest { path: "View.cordis".into(), props: HashMap::new() }).unwrap().html, "<section>b1</section>");
+  assert!(Arc::ptr_eq(&unrel_rc1.components, &svc.render_context_for("pages/Unrelated.cordis").components));
+}
+
+#[test]
+fn sharded_cache_handles_concurrent_warming_unnormalized_reads_and_invalidation() {
+  use std::sync::{
+    Arc, Barrier,
+    atomic::{AtomicBool, Ordering},
+  };
+
+  const PAGES: usize = 96;
+  let svc = Arc::new(TemplateService::new());
+  svc.register_template("shared/Tag.cordis", "<em>v1</em>").unwrap();
+  for i in 0..PAGES {
+    svc.register_template(format!("pages/p{i}.cordis"), &format!("---\nimport Tag from \"../shared/Tag.cordis\";\n---\n<div data-i=\"{i}\"><Tag /></div>")).unwrap();
+  }
+
+  let done = Arc::new(AtomicBool::new(false));
+  let barrier = Arc::new(Barrier::new(5));
+  let mut handles = Vec::new();
+  for t in 0..4usize {
+    let svc_c = Arc::clone(&svc);
+    let done_c = Arc::clone(&done);
+    let bar_c = Arc::clone(&barrier);
+    handles.push(std::thread::spawn(move || {
+      bar_c.wait();
+      let mut round = 0usize;
+      while !done_c.load(Ordering::Acquire) || round == 0 {
+        for k in 0..PAGES {
+          let idx = (k + t * 23 + round) % PAGES;
+          let path = match (idx + t) % 3 {
+            0 => format!("pages/p{idx}.cordis"),
+            1 => format!("./pages/p{idx}.cordis"),
+            _ => format!("pages/../pages//p{idx}.cordis"),
+          };
+          match svc_c.render(&path, &HashMap::new()) {
+            Ok(resp) => {
+              let v1 = format!("<div data-i=\"{idx}\"><em>v1</em></div>");
+              let v2 = format!("<div data-i=\"{idx}\"><em>v2</em></div>");
+              assert!(resp.html == v1 || resp.html == v2, "corrupted html for {path}: {}", resp.html);
+            }
+            Err(TemplateError::Cache(_)) => {}
+            Err(e) => panic!("unexpected render error for {path}: {e}"),
+          }
+        }
+        let _ = svc_c.render_context();
+        round += 1;
+      }
+    }));
+  }
+
+  barrier.wait();
+  for step in 0..6 {
+    let ver = if step % 2 == 0 { "v2" } else { "v1" };
+    svc.register_template("shared/Tag.cordis", &format!("<em>{ver}</em>")).unwrap();
+    // Also exercise single-template invalidation + re-insertion on a subset of pages.
+    let target = format!("pages/p{}.cordis", step * 7 % PAGES);
+    {
+      let cache_arc = svc.cache();
+      let mut cache = cache_arc.write().unwrap();
+      cache.invalidate_path(&target);
+    }
+    let idx = step * 7 % PAGES;
+    svc.register_template(&target, &format!("---\nimport Tag from \"../shared/Tag.cordis\";\n---\n<div data-i=\"{idx}\"><Tag /></div>")).unwrap();
+    std::thread::yield_now();
+  }
+  svc.register_template("shared/Tag.cordis", "<em>v2</em>").unwrap();
+  done.store(true, Ordering::Release);
+
+  for h in handles {
+    h.join().unwrap();
+  }
+
+  // Final steady state: every page renders v2 consistently via both normalized and un-normalized paths.
+  for i in 0..PAGES {
+    let expected = format!("<div data-i=\"{i}\"><em>v2</em></div>");
+    assert_eq!(svc.render(format!("pages/p{i}.cordis"), &HashMap::new()).unwrap().html, expected);
+    assert_eq!(svc.render(format!("./pages/../pages/p{i}.cordis"), &HashMap::new()).unwrap().html, expected);
+  }
 }
