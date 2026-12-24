@@ -1,13 +1,10 @@
-#![forbid(unsafe_code)]
-#![cfg(all(not(target_arch = "wasm32"), feature = "runtime", feature = "std"))]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cordis_package_sdk::prelude::*;
 use cordis_package_sdk::testing::{RecordedLog, TestHarness, http_request};
 
-const UNSUPPORTED_HOST_MSG: &str = "cordis:plugin/host@1.0.0 is only available on wasm32 targets";
+use crate::common::UNSUPPORTED_HOST_MSG;
 
 #[test]
 fn from_chunks_respects_max_bytes_for_smaller_equal_and_oversized_chunks() {
