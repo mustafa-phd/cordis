@@ -3571,9 +3571,16 @@ impl<'a> RequestBuilder<'a> {
       } else {
         match resp.headers.get("content-type").map(|c| c.split(';').next().unwrap_or("").trim()) {
           None => ResponseType::Json,
-          Some(ct) if ct.eq_ignore_ascii_case("application/json") || (ct.len() >= 5 && ct[ct.len() - 5..].eq_ignore_ascii_case("+json")) => ResponseType::Json,
-          Some(ct) if ct.len() >= 5 && ct[..5].eq_ignore_ascii_case("text/") => ResponseType::Text,
-          Some(_) => ResponseType::ArrayBuffer,
+          Some(ct) => {
+            let b = ct.as_bytes();
+            if ct.eq_ignore_ascii_case("application/json") || b.get(b.len().saturating_sub(5)..).is_some_and(|s| s.eq_ignore_ascii_case(b"+json")) {
+              ResponseType::Json
+            } else if b.get(..5).is_some_and(|s| s.eq_ignore_ascii_case(b"text/")) {
+              ResponseType::Text
+            } else {
+              ResponseType::ArrayBuffer
+            }
+          }
         }
       }
     });
@@ -3723,7 +3730,7 @@ pub mod security {
     !classify_ip(ip).is_public()
   }
   pub const fn is_loopback_ip(ip: IpAddr) -> bool {
-    ip.is_loopback()
+    normalize_ip(ip).is_loopback()
   }
   pub const fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     !(allow_loopback && is_loopback_ip(ip)) && is_private_ip(ip)
