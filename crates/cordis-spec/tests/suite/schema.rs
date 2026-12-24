@@ -1966,3 +1966,115 @@ fn unique_items_handles_numeric_equivalence_objects_resolved_defaults_and_large_
   let err_large = num_arr.validate(&ConfigValue::Array(large)).unwrap_err();
   assert!(err_large.message.contains("duplicate item at index 64 (matches index 17)"), "unexpected: {err_large}");
 }
+
+#[test]
+fn eval_object_incremental_build_and_map_lazy_resolution_across_threshold_12() {
+  let item = SchemaType::object().field("id", String::schema(), true).field_with_default("enabled", bool::schema(), ConfigValue::Bool(true)).build();
+  let populated = |id: &str| ConfigValue::object(vec![("id".into(), ConfigValue::String(id.into())), ("enabled".into(), ConfigValue::Bool(false))]);
+  let omitted = |id: &str| ConfigValue::object(vec![("id".into(), ConfigValue::String(id.into()))]);
+
+  // 12 present fields in reverse order + 2 appended defaults -> crosses 12 -> 14 with out-of-order updates.
+  let mut builder = SchemaType::object();
+  let present_keys: Vec<String> = (0..12).rev().map(|i| format!("f_{i:02}")).collect();
+  for k in &present_keys {
+    builder = builder.field(k, item.clone(), true);
+  }
+  builder =
+    builder.field_with_default("def_a", item.clone(), ConfigValue::object(vec![("id".into(), ConfigValue::String("da".into()))])).field_with_default("def_z", u16::schema(), ConfigValue::Int(8080));
+  let obj_schema = builder.build();
+
+  let input_entries: Vec<(String, ConfigValue)> = present_keys.iter().enumerate().map(|(i, k)| (k.clone(), if i == 0 || i == 5 || i == 11 { omitted(k) } else { populated(k) })).collect();
+  let input = ConfigValue::object(input_entries);
+  let snapshot = input.clone();
+
+  let mut resolved = obj_schema.resolve(&input).expect("resolve incremental object crossing 12 -> 14");
+  assert_eq!(input, snapshot);
+  let expected_keys: Vec<String> = present_keys.iter().cloned().chain(["def_a".into(), "def_z".into()]).collect();
+  let actual_keys: Vec<&str> = resolved.as_object().unwrap().iter().map(|(k, _)| k.as_str()).collect();
+  assert_eq!(actual_keys, expected_keys.iter().map(String::as_str).collect::<Vec<_>>());
+  for (i, k) in present_keys.iter().enumerate() {
+    let want_enabled = i == 0 || i == 5 || i == 11;
+    assert_eq!(resolved.get(k).unwrap().get("enabled"), Some(&ConfigValue::Bool(want_enabled)));
+  }
+  assert_eq!(resolved.get("def_a").unwrap().get("enabled"), Some(&ConfigValue::Bool(true)));
+  assert_eq!(resolved.get("def_z"), Some(&ConfigValue::Int(8080)));
+
+  // Post-resolution mutations verify the promoted KeyIndex on the 14-field object.
+  let obj_mut = resolved.as_object_mut().unwrap();
+  assert!(obj_mut.remove("f_11").is_some());
+  assert_eq!(obj_mut.get("def_z"), Some(&ConfigValue::Int(8080)));
+  obj_mut.insert("extra", ConfigValue::Bool(true));
+  assert_eq!(obj_mut.get("extra"), Some(&ConfigValue::Bool(true)));
+
+  // Lazy SchemaType::Map resolution at exact threshold (12) and above (13, 16).
+  let map_schema = SchemaType::Map { values: Box::new(item) };
+  for count in [12usize, 13, 16] {
+    let keys: Vec<String> = (0..count).map(|i| format!("m_{i:02}")).collect();
+    for mutated in [vec![], vec![0], vec![count / 2], vec![count - 1], vec![0, count - 1]] {
+      let entries: Vec<(String, ConfigValue)> = keys.iter().enumerate().map(|(i, k)| (k.clone(), if mutated.contains(&i) { omitted(k) } else { populated(k) })).collect();
+      let map_in = ConfigValue::object(entries);
+      let mut map_out = map_schema.resolve(&map_in).expect("resolve lazy map");
+      let out_keys: Vec<&str> = map_out.as_object().unwrap().iter().map(|(k, _)| k.as_str()).collect();
+      assert_eq!(out_keys, keys.iter().map(String::as_str).collect::<Vec<_>>());
+      for (i, k) in keys.iter().enumerate() {
+        assert_eq!(map_out.get(k).unwrap().get("enabled"), Some(&ConfigValue::Bool(mutated.contains(&i))));
+      }
+      let m_obj = map_out.as_object_mut().unwrap();
+      assert!(m_obj.remove(&keys[0]).is_some());
+      assert_eq!(m_obj.get(&keys[count - 1]).unwrap().get("id"), Some(&ConfigValue::String(keys[count - 1].clone())));
+    }
+  }
+}
+
+#[test]
+fn wide_schema_object_o1_lookup_and_live_field_mutations_between_calls() {
+  let mut builder = SchemaType::object();
+  for i in 0..24 {
+    builder = builder.field(&format!("f_{i:02}"), u32::schema(), i == 0);
+  }
+  let mut schema = builder.build();
+
+  let make_full = |extra: Option<(&str, ConfigValue)>| {
+    let mut entries: Vec<(String, ConfigValue)> = (0..24_i64).map(|i| (format!("f_{i:02}"), ConfigValue::Int(i))).collect();
+    if let Some((k, v)) = extra {
+      entries.push((k.into(), v));
+    }
+    ConfigValue::object(entries)
+  };
+
+  let valid = make_full(None);
+  let with_added = make_full(Some(("added_live", ConfigValue::String("hello".into()))));
+
+  assert!(schema.validate(&valid).is_ok());
+  assert_eq!(schema.validate(&with_added).unwrap_err().message, "unknown field \"added_live\"");
+
+  // Array of wide objects exercises per-call EvalCtx field_sets reuse across elements.
+  let arr_schema = SchemaType::Array { items: Box::new(schema.clone()), max_items: None };
+  let arr_bad = ConfigValue::Array(vec![valid.clone(), with_added.clone()]);
+  let arr_err = arr_schema.validate(&arr_bad).unwrap_err();
+  assert_eq!(arr_err.path, "$[1]");
+  assert_eq!(arr_err.message, "unknown field \"added_live\"");
+
+  // 1. Live insert into SchemaType::Object.fields: previously unknown field is now valid & defaulted.
+  if let SchemaType::Object { fields, .. } = &mut schema {
+    fields.insert("added_live".into(), Field::new(String::schema(), false).with_default(ConfigValue::String("def".into())));
+  }
+  assert!(schema.validate(&with_added).is_ok());
+  assert_eq!(schema.resolve(&valid).unwrap().get("added_live"), Some(&ConfigValue::String("def".into())));
+
+  // 2. Live remove from SchemaType::Object.fields: previously known field is now rejected as unknown.
+  if let SchemaType::Object { fields, .. } = &mut schema {
+    fields.remove("f_10");
+  }
+  assert_eq!(schema.validate(&valid).unwrap_err().message, "unknown field \"f_10\"");
+
+  // 3. Live strict toggle: unknown field accepted when lenient, rejected again when strict.
+  if let SchemaType::Object { strict, .. } = &mut schema {
+    *strict = false;
+  }
+  assert!(schema.validate(&valid).is_ok());
+  if let SchemaType::Object { strict, .. } = &mut schema {
+    *strict = true;
+  }
+  assert_eq!(schema.validate(&valid).unwrap_err().message, "unknown field \"f_10\"");
+}

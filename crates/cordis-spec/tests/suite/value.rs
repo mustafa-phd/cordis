@@ -1246,3 +1246,69 @@ fn untagged_config_value_duplicate_keys_strict_vs_lenient() {
   );
   assert_eq!(decode_strict(array_nested_dup).unwrap_err().to_string(), "duplicate config field `dup`");
 }
+
+#[test]
+fn config_object_threshold_12_promotion_swap_remove_and_duplicate_overwrites() {
+  let mut obj = ConfigObject::new();
+  let mut expected: Vec<(String, ConfigValue)> = Vec::new();
+
+  // Populate exactly 12 unique entries (OBJECT_INDEX_THRESHOLD = 12).
+  for i in 0..12_i64 {
+    let k = format!("f{i:02}");
+    let v = ConfigValue::Int(i);
+    obj.insert(k.clone(), v.clone());
+    expected.push((k, v));
+    assert_object_matches(&obj, &expected);
+  }
+
+  // Duplicate overwrites at len == 12 keep exact order and length without promoting.
+  for (idx, val) in [(0, 100), (6, 106), (11, 111)] {
+    obj.insert(expected[idx].0.clone(), ConfigValue::Int(val));
+    expected[idx].1 = ConfigValue::Int(val);
+    assert_object_matches(&obj, &expected);
+  }
+
+  // Promote across 12 -> 13 and grow to 15.
+  for i in 12..15_i64 {
+    let k = format!("f{i:02}");
+    let v = ConfigValue::Int(i);
+    obj.insert(k.clone(), v.clone());
+    expected.push((k, v));
+    assert_object_matches(&obj, &expected);
+  }
+
+  // Duplicate overwrites across boundary indices (0, 11, 12, 14) while indexed.
+  for (idx, val) in [(0, 200), (11, 211), (12, 212), (14, 214)] {
+    obj.insert(expected[idx].0.clone(), ConfigValue::Int(val));
+    expected[idx].1 = ConfigValue::Int(val);
+  }
+  assert_object_matches(&obj, &expected);
+
+  // swap_remove from front and middle while staying > 12 (15 -> 14 -> 13), then cross 13 -> 12.
+  for remove_idx in [0usize, 6, 0] {
+    let (k, v) = expected.swap_remove(remove_idx);
+    assert_eq!(obj.remove(&k), Some(v));
+    assert!(!obj.contains_key(&k));
+    assert_eq!(obj.get(&k), None);
+    assert_object_matches(&obj, &expected);
+  }
+  assert_eq!(obj.len(), 12);
+
+  // Re-promote 12 -> 13 and verify swapped-tail and newly inserted keys.
+  obj.insert("promoted_13", ConfigValue::String("ok".into()));
+  expected.push(("promoted_13".into(), ConfigValue::String("ok".into())));
+  assert_object_matches(&obj, &expected);
+
+  // from_entries with duplicates collapsing to exactly 12 vs 13 unique keys.
+  let mut raw_12: Vec<(String, ConfigValue)> = (0..12_i64).map(|i| (format!("u{i:02}"), ConfigValue::Int(i))).collect();
+  raw_12.extend([("u00".into(), ConfigValue::Int(500)), ("u11".into(), ConfigValue::Int(511)), ("u00".into(), ConfigValue::Int(600))]);
+  let mut obj_12 = ConfigObject::from_entries(raw_12);
+  let mut exp_12: Vec<(String, ConfigValue)> = (0..12_i64).map(|i| (format!("u{i:02}"), ConfigValue::Int(i))).collect();
+  exp_12[0].1 = ConfigValue::Int(600);
+  exp_12[11].1 = ConfigValue::Int(511);
+  assert_object_matches(&obj_12, &exp_12);
+
+  obj_12.insert("u12", ConfigValue::Int(12));
+  exp_12.push(("u12".into(), ConfigValue::Int(12)));
+  assert_object_matches(&obj_12, &exp_12);
+}
