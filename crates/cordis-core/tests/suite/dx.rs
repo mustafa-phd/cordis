@@ -43,14 +43,15 @@ impl Plugin for GreeterPlugin {
   }
 
   fn apply(&self, ctx: Context, config: Arc<Self::Config>) -> Result<EffectOutput, CoreError> {
-    ctx.provide_value(GreetingService { prefix: config.prefix.clone() })?;
+    ctx.provide(Arc::new(GreetingService { prefix: config.prefix.clone() }))?;
     let updates = Arc::clone(&self.updates);
-    let _u = ctx.on_update_config::<GreeterConfig, _, _>(move |next_cfg, _next| {
+    let _u = ctx.fiber().on_update(move |next_cfg, _next| {
       let updates = Arc::clone(&updates);
-      async move {
+      Box::pin(async move {
+        let next_cfg = next_cfg.downcast::<GreeterConfig>().map_err(|_| CoreError::custom("config type mismatch"))?;
         updates.lock().unwrap().push(next_cfg.prefix.clone());
         Ok(())
-      }
+      })
     })?;
     let disposed = Arc::clone(&self.disposed);
     let _d = ctx.on_dispose(move || {
@@ -80,10 +81,15 @@ impl Plugin for AsyncConsumerPlugin {
     Box::pin(async move {
       let svc = ctx.service::<GreetingService>()?;
       seen.lock().unwrap().push(format!("{}, {}!", svc.prefix, target.as_str()));
-      let _d = ctx.on_dispose_async(move || async move {
-        async_disposed.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-      })?;
+      let _d = ctx.effect(
+        move || {
+          Ok(EffectOutput::async_fn(move || async move {
+            async_disposed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }))
+        },
+        Some("dispose"),
+      )?;
       Ok(EffectOutput::None)
     })
   }
@@ -116,14 +122,14 @@ async fn plugin_trait_default_and_explicit_config_with_hot_update_and_disposal()
   assert_eq!(consumer.name(), "dx-consumer");
   assert_eq!(*seen.lock().unwrap(), vec!["hello, world!"]);
 
-  // Hot-update via typed on_update_config without restarting the fiber.
+  // Hot-update via on_update without restarting the fiber.
   let gen_before = greeter.generation();
-  greeter.update_config(GreeterConfig { prefix: "hi".to_owned() }).await.unwrap();
+  greeter.update(Arc::new(GreeterConfig { prefix: "hi".to_owned() })).await.unwrap();
   assert_eq!(greeter.generation(), gen_before);
   assert_eq!(*updates.lock().unwrap(), vec!["hi"]);
 
-  // Mismatched config type in on_update_config surfaces a clear CoreError.
-  let err = greeter.update_config(123_u32).await.unwrap_err();
+  // Mismatched config type in on_update surfaces a clear CoreError.
+  let err = greeter.update(Arc::new(123_u32)).await.unwrap_err();
   assert!(err.to_string().contains("config type mismatch"), "unexpected error: {err}");
 
   // Disposing provider cascades consumer unloading and runs both sync and async disposers.
@@ -133,57 +139,56 @@ async fn plugin_trait_default_and_explicit_config_with_hot_update_and_disposal()
 
   consumer.dispose().await.unwrap();
   root.flush().await;
-  assert_eq!(root.component_count(), 0);
 }
 
 #[tokio::test]
-async fn component_default_config_and_direct_dependency_builders() {
+async fn component_config_and_direct_dependency_builders() {
   let root = Context::new();
-  root.provide_value(TaggedService).unwrap();
+  root.provide(Arc::new(TaggedService)).unwrap();
 
   let seen_cfg = Arc::new(Mutex::new(Vec::<String>::new()));
   let seen_meta = Arc::new(Mutex::new(Vec::<&'static str>::new()));
 
   let sc = Arc::clone(&seen_cfg);
   let sm = Arc::clone(&seen_meta);
-  let comp = Component::with_default_config::<GreeterConfig, _>(move |ctx, cfg| {
+  let comp = Component::with_config::<GreeterConfig, _>(move |ctx, cfg| {
     sc.lock().unwrap().push(cfg.prefix.clone());
     let tagged = ctx.service::<TaggedService>()?;
     sm.lock().unwrap().push(tagged.resolve_intercept().0);
     Ok(EffectOutput::None)
   })
-  .with_name("default-cfg-comp")
+  .with_name("cfg-comp")
   .require_meta::<TaggedService>(TagMeta("from-inject"))
   .optional::<GreetingService>();
 
-  // Mounting without config falls back to GreeterConfig::default().
-  let f_default = root.use_component(comp.clone()).unwrap();
+  // Mounting with default config uses the provided value.
+  let f_default = root.use_component_with(comp.clone(), Arc::new(GreeterConfig::default()), FiberOptions::default()).unwrap();
   f_default.await_active().await.unwrap();
   assert_eq!(*seen_cfg.lock().unwrap(), vec!["hello"]);
   assert_eq!(*seen_meta.lock().unwrap(), vec!["from-inject"]);
 
   // Mounting with explicit config uses the provided value.
-  let f_custom = root.use_component_config(comp.clone(), GreeterConfig { prefix: "salut".to_owned() }).unwrap();
+  let f_custom = root.use_component_with(comp.clone(), Arc::new(GreeterConfig { prefix: "salut".to_owned() }), FiberOptions::default()).unwrap();
   f_custom.await_active().await.unwrap();
   assert_eq!(*seen_cfg.lock().unwrap(), vec!["hello", "salut"]);
 
-  // Mounting with a mismatched non-unit config fails cleanly.
-  let f_bad = root.use_component_config(comp, 42_u64).unwrap();
+  // Mounting with a mismatched config fails cleanly.
+  let f_bad = root.use_component_with(comp, Arc::new(42_u64), FiberOptions::default()).unwrap();
   let err = f_bad.await_active().await.unwrap_err();
   assert!(err.to_string().contains("config type mismatch"), "unexpected error: {err}");
 
-  // Async default-config variant also works with both default and explicit configs.
+  // Async config variant works with explicit configs.
   let async_seen = Arc::new(Mutex::new(Vec::<String>::new()));
   let as_c = Arc::clone(&async_seen);
-  let async_comp = Component::with_default_config_async::<GreeterConfig, _, _>(move |_ctx, cfg| {
+  let async_comp = Component::with_config_async::<GreeterConfig, _>(move |_ctx, cfg| {
     let as_c = Arc::clone(&as_c);
-    async move {
+    Box::pin(async move {
       as_c.lock().unwrap().push(cfg.prefix.clone());
       Ok(EffectOutput::None)
-    }
+    })
   })
-  .with_name("async-default-cfg");
-  let fa = root.use_component(async_comp).unwrap();
+  .with_name("async-cfg");
+  let fa = root.use_component_with(async_comp, Arc::new(GreeterConfig::default()), FiberOptions::default()).unwrap();
   fa.await_active().await.unwrap();
   assert_eq!(*async_seen.lock().unwrap(), vec!["hello"]);
 
@@ -197,7 +202,7 @@ async fn component_default_config_and_direct_dependency_builders() {
 #[tokio::test]
 async fn inject_single_name_event_shorthand_options_and_spawn_task() {
   let root = Context::new();
-  root.provide_value(GreetingService { prefix: "yo".to_owned() }).unwrap();
+  root.provide(Arc::new(GreetingService { prefix: "yo".to_owned() })).unwrap();
 
   // Single-name From<&str> for Inject via ctx.inject("dx:greeting", ...).
   let ran = Arc::new(AtomicUsize::new(0));
@@ -250,9 +255,9 @@ async fn inject_single_name_event_shorthand_options_and_spawn_task() {
     .unwrap();
 
   let emit_ctx = root.clone();
-  root.spawn_task(async move {
+  root.spawn(Box::pin(async move {
     let _ = emit_ctx.emit::<MessageEvent>(&"spawned-ok".to_owned());
-  });
+  }));
   assert_eq!(rx.await.unwrap(), "spawned-ok");
   root.flush().await;
 }

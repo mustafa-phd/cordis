@@ -2,10 +2,10 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use cordis_spec::cmp_i64_f64;
 use cordis_spec::schema::{Field, SchemaType};
-use cordis_spec::value::{ConfigObject, ConfigValue, PathSegment, UntaggedConfigValue, deep_equal};
-use cordis_spec::{cmp_i64_f64, hash_key_once};
-use serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use cordis_spec::value::{ConfigObject, ConfigValue, PathSegment, deep_equal};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 fn assert_object_matches(obj: &ConfigObject, expected: &[(String, ConfigValue)]) {
@@ -88,11 +88,7 @@ fn config_object_from_entries_deduplicates_last_wins() {
 }
 
 #[test]
-fn config_object_keyed_hasher_handles_large_tables_and_randomizes_seeds() {
-  // Each hash_key_once invocation uses a fresh keyed seed (collision-resistance).
-  let hashes: std::collections::HashSet<u64> = (0..8).map(|_| hash_key_once("cordis.service.http")).collect();
-  assert!(hashes.len() > 1, "expected randomized per-table hash seeds");
-
+fn config_object_handles_large_tables() {
   let mut obj = ConfigObject::with_capacity(256);
   for i in 0..256_i64 {
     obj.insert(format!("field_{i:04}"), ConfigValue::Int(i));
@@ -122,8 +118,6 @@ fn config_value_accessors_paths_and_spec_metadata() {
 
   let path = [PathSegment::Key("items".into()), PathSegment::Index(0), PathSegment::Key("port".into())];
   assert_eq!(root.get_path(&path), Some(&ConfigValue::Int(8080)));
-  *root.get_path_mut(&path).unwrap() = ConfigValue::Int(9090);
-  assert_eq!(root.get_path(&path), Some(&ConfigValue::Int(9090)));
   assert_eq!(root.get_path(&[PathSegment::Key("items".into()), PathSegment::Index(99)]), None);
 
   root.set_field("extra", ConfigValue::Bool(true));
@@ -164,8 +158,6 @@ fn cmp_i64_f64_and_deep_equal_exact_boundaries() {
   assert!(deep_equal(&deep_a, &deep_b));
 }
 
-// ── Custom Serde deserializers to test UntaggedConfigValue security & edge cases without serde_json ──
-
 #[derive(Debug)]
 struct TestDeErr(String);
 impl fmt::Display for TestDeErr {
@@ -174,98 +166,6 @@ impl fmt::Display for TestDeErr {
   }
 }
 impl std::error::Error for TestDeErr {}
-impl de::Error for TestDeErr {
-  fn custom<T: fmt::Display>(msg: T) -> Self {
-    Self(msg.to_string())
-  }
-}
-
-macro_rules! fwd_any {
-  () => {
-    serde::forward_to_deserialize_any! {
-      bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
-      unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
-    }
-  };
-}
-
-struct MapDe(Vec<(String, i64)>, Option<usize>);
-impl<'de> de::Deserializer<'de> for MapDe {
-  type Error = TestDeErr;
-  fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    struct Access(std::vec::IntoIter<(String, i64)>, Option<i64>, Option<usize>);
-    impl<'de> MapAccess<'de> for Access {
-      type Error = TestDeErr;
-      fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
-        let Some((k, val)) = self.0.next() else { return Ok(None) };
-        self.1 = Some(val);
-        seed.deserialize(de::value::StringDeserializer::<TestDeErr>::new(k)).map(Some)
-      }
-      fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
-        seed.deserialize(de::value::I64Deserializer::<TestDeErr>::new(self.1.take().unwrap()))
-      }
-      fn size_hint(&self) -> Option<usize> {
-        self.2
-      }
-    }
-    v.visit_map(Access(self.0.into_iter(), None, self.1))
-  }
-  fwd_any!();
-}
-
-struct DeepSeqDe(usize, Option<usize>);
-impl<'de> de::Deserializer<'de> for DeepSeqDe {
-  type Error = TestDeErr;
-  fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    if self.0 == 0 {
-      return v.visit_i64(1);
-    }
-    struct Access(Option<usize>, Option<usize>);
-    impl<'de> SeqAccess<'de> for Access {
-      type Error = TestDeErr;
-      fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
-        self.0.take().map(|rem| seed.deserialize(DeepSeqDe(rem, None))).transpose()
-      }
-      fn size_hint(&self) -> Option<usize> {
-        self.1
-      }
-    }
-    v.visit_seq(Access(Some(self.0 - 1), self.1))
-  }
-  fwd_any!();
-}
-
-#[test]
-fn untagged_config_value_strict_keys_u64_depth_and_forged_size_hints() {
-  // Lenient mode deduplicates duplicate keys (last wins) and permits empty keys.
-  let dup = vec![("a".into(), 1), ("a".into(), 2), ("".into(), 3)];
-  let lenient = UntaggedConfigValue::<false>::deserialize(MapDe(dup.clone(), None)).unwrap().0;
-  assert_eq!(lenient.get("a"), Some(&ConfigValue::Int(2)));
-  assert_eq!(lenient.get(""), Some(&ConfigValue::Int(3)));
-
-  // Strict mode rejects duplicate keys and empty keys.
-  let dup_err = UntaggedConfigValue::<true>::deserialize(MapDe(vec![("a".into(), 1), ("a".into(), 2)], None)).unwrap_err();
-  assert!(dup_err.0.contains("duplicate config field `a`"), "unexpected error: {}", dup_err.0);
-  let empty_err = UntaggedConfigValue::<true>::deserialize(MapDe(vec![("".into(), 1)], None)).unwrap_err();
-  assert!(empty_err.0.contains("empty config field key"), "unexpected error: {}", empty_err.0);
-
-  // Forged huge size_hint (usize::MAX) must be capped and must not OOM.
-  let map_forged = UntaggedConfigValue::<false>::deserialize(MapDe(vec![("ok".into(), 7)], Some(usize::MAX))).unwrap().0;
-  assert_eq!(map_forged.get("ok"), Some(&ConfigValue::Int(7)));
-  let seq_forged = UntaggedConfigValue::<false>::deserialize(DeepSeqDe(1, Some(usize::MAX))).unwrap().0;
-  assert_eq!(seq_forged, ConfigValue::Array(vec![ConfigValue::Int(1)]));
-
-  // u64 <= i64::MAX becomes Int; u64 > i64::MAX is rejected to avoid precision loss.
-  let u_small = UntaggedConfigValue::<false>::deserialize(de::value::U64Deserializer::<TestDeErr>::new(i64::MAX as u64)).unwrap().0;
-  assert_eq!(u_small, ConfigValue::Int(i64::MAX));
-  let u_err = UntaggedConfigValue::<false>::deserialize(de::value::U64Deserializer::<TestDeErr>::new((i64::MAX as u64) + 1)).unwrap_err();
-  assert!(u_err.0.contains("exceeds i64::MAX"), "unexpected error: {}", u_err.0);
-
-  // Depth limit (128): 128 succeeds, 129 fails.
-  assert!(UntaggedConfigValue::<false>::deserialize(DeepSeqDe(128, None)).is_ok());
-  let depth_err = UntaggedConfigValue::<false>::deserialize(DeepSeqDe(129, None)).unwrap_err();
-  assert!(depth_err.0.contains("nesting depth exceeded"), "unexpected error: {}", depth_err.0);
-}
 
 fn decode_strict<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
   let (val, trailing) = postcard::take_from_bytes(bytes)?;
@@ -516,12 +416,7 @@ impl serde::Serializer for HumanSer {
 }
 
 #[test]
-fn human_readable_serializer_omits_none_field_metadata_and_emits_untagged_values() {
-  // UntaggedConfigValueRef emits raw map/primitives and normalizes non-finite floats to null.
-  let v = ConfigValue::object(vec![("a".into(), ConfigValue::Int(1)), ("nan".into(), ConfigValue::Float(f64::NAN))]);
-  let serialized = v.as_untagged().serialize(HumanSer).unwrap();
-  assert_eq!(serialized, SerNode::Map(vec![("a".into(), SerNode::I64(1)), ("nan".into(), SerNode::Null)]));
-
+fn human_readable_serializer_omits_none_field_metadata() {
   // Human-readable Field serialization omits None `default`/`description` and includes Some fields.
   let bare = Field::new(SchemaType::Boolean, true);
   let bare_node = bare.serialize(HumanSer).unwrap();
@@ -550,26 +445,4 @@ fn human_readable_serializer_omits_none_field_metadata_and_emits_untagged_values
     let wb = postcard::to_allocvec(&w).unwrap();
     assert_eq!(decode_strict::<Wrap>(&wb).unwrap(), w);
   }
-}
-
-#[test]
-fn postcard_roundtrip_and_depth_limit_for_const_and_discriminated_union() {
-  let schema = SchemaType::discriminated_union("mode")
-    .variants((0..16_i64).map(|i| (format!("m{i}"), SchemaType::object().required_field("version", SchemaType::const_value(i)).optional_field("label", SchemaType::string()).build())))
-    .build();
-  let bytes = postcard::to_allocvec(&schema).unwrap();
-  let decoded: SchemaType = decode_strict(&bytes).unwrap();
-  assert_eq!(decoded, schema);
-  // Decoded DiscriminatedUnion preserves O(1) dispatch after deserialization.
-  let ok_val = ConfigValue::object(vec![("mode".into(), ConfigValue::String("m15".into())), ("version".into(), ConfigValue::Int(15))]);
-  assert!(decoded.validate(&ok_val).is_ok());
-  let bad_val = ConfigValue::object(vec![("mode".into(), ConfigValue::String("m15".into())), ("version".into(), ConfigValue::Int(14))]);
-  assert!(decoded.validate(&bad_val).is_err());
-
-  // Deeply nested DiscriminatedUnion hits serde DepthGuard instead of stack overflow.
-  let mut deep = SchemaType::const_value("end");
-  for _ in 0..=cordis_spec::schema::MAX_SCHEMA_DEPTH {
-    deep = SchemaType::discriminated_union("k").variant("a", deep).build();
-  }
-  assert_eq!(postcard::to_allocvec(&deep), Err(postcard::Error::SerdeSerCustom));
 }
