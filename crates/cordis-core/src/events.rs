@@ -465,14 +465,18 @@ impl HookEntry {
   fn is_alive(&self) -> bool {
     self.alive.load(Ordering::Acquire)
   }
-  fn stopped_skip_reason(&self, scope: &Scope) -> SkipReason {
+  #[inline]
+  fn check_eligible(&self, scope: &Scope) -> Result<(), SkipReason> {
     if !self.matches(scope) {
-      SkipReason::OutOfScope
+      Err(SkipReason::OutOfScope)
     } else if !self.is_alive() {
-      SkipReason::AlreadyFiredOrDisposed
+      Err(SkipReason::AlreadyFiredOrDisposed)
     } else {
-      SkipReason::PropagationStopped
+      Ok(())
     }
+  }
+  fn stopped_skip_reason(&self, scope: &Scope) -> SkipReason {
+    self.check_eligible(scope).err().unwrap_or(SkipReason::PropagationStopped)
   }
   fn claim(self: &Arc<Self>, bus: &EventBus, once_list: &mut Vec<Arc<HookEntry>>, scope: &Scope) -> bool {
     self.claim_traced(bus, once_list, scope).is_ok()
@@ -1126,6 +1130,18 @@ impl EventBus {
       self.wildcards.store.remove_batch(&wild_items, false);
     }
   }
+  #[inline]
+  fn is_sync_compatible<E: EventKey<Mode = SyncMode>>(h: &HookEntry) -> bool {
+    h.is_wildcard() || (matches!(h.handler, HookHandler::Sync { .. }) && h.payload_ty == TypeId::of::<E::Payload>())
+  }
+  #[inline]
+  fn is_mut_sync_compatible<E: EventKey<Mode = MutSyncMode>>(h: &HookEntry) -> bool {
+    h.is_wildcard() || (matches!(h.handler, HookHandler::SyncMut { .. }) && h.payload_ty == TypeId::of::<E::Payload>())
+  }
+  #[inline]
+  fn is_async_compatible<E: EventKey<Mode = AsyncMode>>(h: &HookEntry) -> bool {
+    h.is_wildcard() || (matches!(h.handler, HookHandler::Async { .. }) && h.payload_ty == TypeId::of::<E::Payload>())
+  }
   fn dispatch_wildcard<E: EventKey>(h: &HookEntry, payload: &E::Payload) -> Result<(), CoreError> {
     match &h.handler {
       HookHandler::Wildcard(f) => f(&WildcardEvent { name: E::NAME, payload }),
@@ -1206,7 +1222,17 @@ impl EventBus {
   fn emit_slow_in_scope_counted<E: EventKey<Mode = SyncMode>>(&self, scope: &Scope, payload: &E::Payload) -> Result<usize, AggregateError> {
     let Some(entries) = self.merged_entries(E::NAME) else { return Ok(0) };
     let (mut claimed, mut errors, mut guard) = (0usize, Vec::new(), self.once_guard());
-    for h in entries.iter().filter(|h| h.claim(self, &mut guard.fired, scope)) {
+    for h in entries.iter() {
+      if h.check_eligible(scope).is_err() {
+        continue;
+      }
+      if !Self::is_sync_compatible::<E>(h) {
+        errors.push(mismatch_err::<E>(h, EventListenerKind::Sync, "output").to_string());
+        continue;
+      }
+      if !h.claim(self, &mut guard.fired, scope) {
+        continue;
+      }
       claimed += 1;
       if let Err(err) = Self::dispatch_sync::<E>(h, payload) {
         errors.push(err.to_string());
@@ -1236,6 +1262,13 @@ impl EventBus {
       if control.is_propagation_stopped() {
         break;
       }
+      if h.check_eligible(scope).is_err() {
+        continue;
+      }
+      if !Self::is_mut_sync_compatible::<E>(h) {
+        errors.push(mismatch_err::<E>(h, EventListenerKind::MutSync, "output").to_string());
+        continue;
+      }
       if h.claim(self, &mut guard.fired, scope)
         && let Err(err) = Self::dispatch_mut_sync::<E>(h, payload, &mut control)
       {
@@ -1252,16 +1285,25 @@ impl EventBus {
       if control.is_propagation_stopped() {
         break;
       }
-      if !h.claim(self, &mut guard.fired, scope) {
+      if h.check_eligible(scope).is_err() {
         continue;
       }
       if h.is_wildcard() {
+        if !h.claim(self, &mut guard.fired, scope) {
+          continue;
+        }
         Self::dispatch_wildcard::<E>(h, &cur)?;
       } else {
-        match &h.handler {
-          HookHandler::AsyncMut(b) if let Some(f) = b.downcast_ref::<TypedAsyncMut<E::Payload>>() => (cur, control) = f(cur, control).await?,
-          _ => return Err(mismatch_err::<E>(h, EventListenerKind::MutAsync, "output")),
+        let HookHandler::AsyncMut(b) = &h.handler else {
+          return Err(mismatch_err::<E>(h, EventListenerKind::MutAsync, "output"));
+        };
+        let Some(f) = b.downcast_ref::<TypedAsyncMut<E::Payload>>() else {
+          return Err(mismatch_err::<E>(h, EventListenerKind::MutAsync, "output"));
+        };
+        if !h.claim(self, &mut guard.fired, scope) {
+          continue;
         }
+        (cur, control) = f(cur, control).await?;
       }
     }
     drop(guard);
@@ -1270,7 +1312,17 @@ impl EventBus {
   async fn emit_async_in_scope<E: EventKey<Mode = AsyncMode>>(&self, scope: &Scope, payload: Arc<E::Payload>) -> Result<(), AggregateError> {
     let Some(entries) = self.merged_entries(E::NAME) else { return Ok(()) };
     let (payload_any, mut errors, mut guard): (AnyArc, Vec<String>, _) = (Arc::clone(&payload) as AnyArc, Vec::new(), self.once_guard());
-    for h in entries.iter().filter(|h| h.claim(self, &mut guard.fired, scope)) {
+    for h in entries.iter() {
+      if h.check_eligible(scope).is_err() {
+        continue;
+      }
+      if !Self::is_async_compatible::<E>(h) {
+        errors.push(mismatch_err::<E>(h, EventListenerKind::Async, "output").to_string());
+        continue;
+      }
+      if !h.claim(self, &mut guard.fired, scope) {
+        continue;
+      }
       if let Err(err) = Self::dispatch_async::<E>(h, payload.as_ref(), Arc::clone(&payload_any)).await {
         errors.push(err.to_string());
       }
@@ -1281,11 +1333,16 @@ impl EventBus {
   async fn emit_async_parallel_in_scope<E: EventKey<Mode = AsyncMode>>(&self, scope: &Scope, payload: Arc<E::Payload>, concurrency: usize) -> Result<(), AggregateError> {
     let Some(entries) = self.merged_entries(E::NAME) else { return Ok(()) };
     let (payload_any, mut errors, mut guard, mut claimed): (AnyArc, Vec<String>, _, Vec<Arc<HookEntry>>) = (Arc::clone(&payload) as AnyArc, Vec::new(), self.once_guard(), Vec::new());
-    for h in entries.iter().filter(|h| h.claim(self, &mut guard.fired, scope)) {
-      if h.is_wildcard() || (matches!(h.handler, HookHandler::Async { .. }) && h.payload_ty == TypeId::of::<E::Payload>()) {
-        claimed.push(Arc::clone(h));
-      } else {
+    for h in entries.iter() {
+      if h.check_eligible(scope).is_err() {
+        continue;
+      }
+      if !Self::is_async_compatible::<E>(h) {
         errors.push(mismatch_err::<E>(h, EventListenerKind::Async, "output").to_string());
+        continue;
+      }
+      if h.claim(self, &mut guard.fired, scope) {
+        claimed.push(Arc::clone(h));
       }
     }
     let mut stream = futures_util::stream::iter(claimed.into_iter().map(|h| {
@@ -1301,13 +1358,23 @@ impl EventBus {
     drop(guard);
     finish_agg(E::NAME, (), errors)
   }
-  fn run_traced_sync(&self, event: &str, scope: &Scope, mut dispatch: impl FnMut(&HookEntry, &mut EventControl) -> Result<(), CoreError>) -> DispatchReport {
+  fn run_traced_sync(
+    &self, event: &str, scope: &Scope, mut check: impl FnMut(&HookEntry) -> Result<(), CoreError>, mut dispatch: impl FnMut(&HookEntry, &mut EventControl) -> Result<(), CoreError>,
+  ) -> DispatchReport {
     let total_t = TraceTimer::start();
     let (mut called, mut skipped, mut control, mut stopped_by, mut guard) = (Vec::new(), Vec::new(), EventControl::default(), None, self.once_guard());
     if let Some(entries) = self.merged_entries(event) {
       for h in entries.iter() {
         if control.is_propagation_stopped() {
           skipped.push(h.to_skipped(h.stopped_skip_reason(scope)));
+          continue;
+        }
+        if let Err(reason) = h.check_eligible(scope) {
+          skipped.push(h.to_skipped(reason));
+          continue;
+        }
+        if let Err(err) = check(h) {
+          called.push(h.to_trace(Duration::ZERO, false, Some(err.to_string())));
           continue;
         }
         if let Err(reason) = h.claim_traced(self, &mut guard.fired, scope) {
@@ -1327,16 +1394,34 @@ impl EventBus {
     DispatchReport { event: event.to_owned(), called, skipped, stopped_by, total_duration: total_t.elapsed() }
   }
   fn emit_traced_in_scope<E: EventKey<Mode = SyncMode>>(&self, scope: &Scope, payload: &E::Payload) -> DispatchReport {
-    self.run_traced_sync(E::NAME, scope, |h, _| Self::dispatch_sync::<E>(h, payload))
+    self.run_traced_sync(
+      E::NAME,
+      scope,
+      |h| Self::is_sync_compatible::<E>(h).then_some(()).ok_or_else(|| mismatch_err::<E>(h, EventListenerKind::Sync, "output")),
+      |h, _| Self::dispatch_sync::<E>(h, payload),
+    )
   }
   fn emit_mut_traced_in_scope<E: EventKey<Mode = MutSyncMode>>(&self, scope: &Scope, payload: &mut E::Payload) -> DispatchReport {
-    self.run_traced_sync(E::NAME, scope, |h, ctrl| Self::dispatch_mut_sync::<E>(h, payload, ctrl))
+    self.run_traced_sync(
+      E::NAME,
+      scope,
+      |h| Self::is_mut_sync_compatible::<E>(h).then_some(()).ok_or_else(|| mismatch_err::<E>(h, EventListenerKind::MutSync, "output")),
+      |h, ctrl| Self::dispatch_mut_sync::<E>(h, payload, ctrl),
+    )
   }
   async fn emit_async_traced_in_scope<E: EventKey<Mode = AsyncMode>>(&self, scope: &Scope, payload: Arc<E::Payload>) -> DispatchReport {
     let total_t = TraceTimer::start();
     let (payload_any, mut called, mut skipped, mut guard): (AnyArc, _, _, _) = (Arc::clone(&payload) as AnyArc, Vec::new(), Vec::new(), self.once_guard());
     if let Some(entries) = self.merged_entries(E::NAME) {
       for h in entries.iter() {
+        if let Err(reason) = h.check_eligible(scope) {
+          skipped.push(h.to_skipped(reason));
+          continue;
+        }
+        if !Self::is_async_compatible::<E>(h) {
+          called.push(h.to_trace(Duration::ZERO, false, Some(mismatch_err::<E>(h, EventListenerKind::Async, "output").to_string())));
+          continue;
+        }
         if let Err(reason) = h.claim_traced(self, &mut guard.fired, scope) {
           skipped.push(h.to_skipped(reason));
           continue;
@@ -1358,17 +1443,26 @@ impl EventBus {
           skipped.push(h.to_skipped(h.stopped_skip_reason(scope)));
           continue;
         }
-        if let Err(reason) = h.claim_traced(self, &mut guard.fired, scope) {
+        if let Err(reason) = h.check_eligible(scope) {
           skipped.push(h.to_skipped(reason));
           continue;
         }
-        let t = TraceTimer::start();
         if h.is_wildcard() {
+          if let Err(reason) = h.claim_traced(self, &mut guard.fired, scope) {
+            skipped.push(h.to_skipped(reason));
+            continue;
+          }
+          let t = TraceTimer::start();
           let err = Self::dispatch_wildcard::<E>(h, cur.as_ref().expect("payload present")).err().map(|e| e.to_string());
           called.push(h.to_trace(t.elapsed(), false, err));
         } else if let HookHandler::AsyncMut(b) = &h.handler
           && let Some(f) = b.downcast_ref::<TypedAsyncMut<E::Payload>>()
         {
+          if let Err(reason) = h.claim_traced(self, &mut guard.fired, scope) {
+            skipped.push(h.to_skipped(reason));
+            continue;
+          }
+          let t = TraceTimer::start();
           match f(cur.take().expect("payload present"), control).await {
             Ok((next_cur, next_ctrl)) => {
               (cur, control) = (Some(next_cur), next_ctrl);
@@ -1384,7 +1478,7 @@ impl EventBus {
             }
           }
         } else {
-          called.push(h.to_trace(t.elapsed(), false, Some(mismatch_err::<E>(h, EventListenerKind::MutAsync, "output").to_string())));
+          called.push(h.to_trace(Duration::ZERO, false, Some(mismatch_err::<E>(h, EventListenerKind::MutAsync, "output").to_string())));
         }
       }
     }
@@ -1576,13 +1670,22 @@ impl Context {
   pub fn bail<E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static>(&self, payload: &E::Payload) -> Result<Option<R>, CoreError> {
     self.inner.root.events.with_snap(E::NAME, Ok(None), |snap| {
       let mut guard = self.inner.root.events.once_guard();
-      for h in snap.entries.iter().filter(|h| h.claim(&self.inner.root.events, &mut guard.fired, &self.inner.scope)) {
-        match &h.handler {
-          HookHandler::Sync { bail: Some(b), .. } if let Some(f) = b.downcast_ref::<TypedSync<E::Payload, Option<R>>>() => match f(payload) {
-            Ok(None) => continue,
-            res => return res,
-          },
-          _ => return Err(mismatch_err::<E>(h, EventListenerKind::Sync, "bail output")),
+      for h in snap.entries.iter() {
+        if h.check_eligible(&self.inner.scope).is_err() {
+          continue;
+        }
+        let HookHandler::Sync { bail: Some(b), .. } = &h.handler else {
+          return Err(mismatch_err::<E>(h, EventListenerKind::Sync, "bail output"));
+        };
+        let Some(f) = b.downcast_ref::<TypedSync<E::Payload, Option<R>>>() else {
+          return Err(mismatch_err::<E>(h, EventListenerKind::Sync, "bail output"));
+        };
+        if !h.claim(&self.inner.root.events, &mut guard.fired, &self.inner.scope) {
+          continue;
+        }
+        match f(payload) {
+          Ok(None) => continue,
+          res => return res,
         }
       }
       Ok(None)
@@ -1591,13 +1694,22 @@ impl Context {
   pub async fn bail_async<E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static>(&self, payload: Arc<E::Payload>) -> Result<Option<R>, CoreError> {
     let Some(snap) = self.inner.root.events.snapshot(E::NAME) else { return Ok(None) };
     let mut guard = self.inner.root.events.once_guard();
-    for h in snap.entries.iter().filter(|h| h.claim(&self.inner.root.events, &mut guard.fired, &self.inner.scope)) {
-      match &h.handler {
-        HookHandler::Async { bail: Some(b), .. } if let Some(f) = b.downcast_ref::<TypedAsync<E::Payload, Option<R>>>() => match f(Arc::clone(&payload)).await {
-          Ok(None) => continue,
-          res => return res,
-        },
-        _ => return Err(mismatch_err::<E>(h, EventListenerKind::Async, "bail output")),
+    for h in snap.entries.iter() {
+      if h.check_eligible(&self.inner.scope).is_err() {
+        continue;
+      }
+      let HookHandler::Async { bail: Some(b), .. } = &h.handler else {
+        return Err(mismatch_err::<E>(h, EventListenerKind::Async, "bail output"));
+      };
+      let Some(f) = b.downcast_ref::<TypedAsync<E::Payload, Option<R>>>() else {
+        return Err(mismatch_err::<E>(h, EventListenerKind::Async, "bail output"));
+      };
+      if !h.claim(&self.inner.root.events, &mut guard.fired, &self.inner.scope) {
+        continue;
+      }
+      match f(Arc::clone(&payload)).await {
+        Ok(None) => continue,
+        res => return res,
       }
     }
     Ok(None)
