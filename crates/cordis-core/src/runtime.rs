@@ -1451,6 +1451,40 @@ impl ComponentRegistryInner {
     fn remove_if_drained(&self, rt: &Arc<ComponentRuntime>) => if read(&rt.fibers).0.is_empty() { let mut rts = write(&self.runtimes); if rts.get(&rt.id).is_some_and(|cur| Arc::ptr_eq(cur, rt) && read(&cur.fibers).0.is_empty()) { rts.remove(&rt.id); } };
     fn detect_cycle_for(&self, id: u64, name: &str, ctx: &Context, inject: &Inject, provide: &[(String, RealmId)]) -> Result<(), CoreError> => if !inject.has_required() || provide.is_empty() { Ok(()) } else { let mut overlay: HashMap<String, Vec<u64>> = HashMap::new(); provide.iter().for_each(|(svc, _)| overlay.entry(svc.clone()).or_default().push(id)); let overrides = HashMap::from([(id, OverrideSpec { name: name.to_owned(), ctx: ctx.clone(), inject, provide: provide.to_vec() })]); cycle_dfs(self, id, id, &overrides, &overlay, &mut HashMap::new(), &mut vec![id], &mut HashSet::from([id])).map_or(Ok(()), |cycle| Err(CoreError::CircularDependency { component: Some(name.to_owned()), cycle })) };
   }
+  fn resolve_alias(&self, c: &Component) -> Component {
+    let aliases = read(&self.aliases);
+    let Some(mut cur) = aliases.get(&c.id) else {
+      return c.clone();
+    };
+    if cur.id == c.id {
+      return cur.clone();
+    }
+    let mut visited = HashSet::from([c.id, cur.id]);
+    while let Some(next) = aliases.get(&cur.id) {
+      if !visited.insert(next.id) {
+        break;
+      }
+      cur = next;
+    }
+    cur.clone()
+  }
+  fn resolve_alias_id(&self, id: u64) -> u64 {
+    let aliases = read(&self.aliases);
+    let Some(mut cur) = aliases.get(&id).map(|c| c.id) else {
+      return id;
+    };
+    if cur == id {
+      return cur;
+    }
+    let mut visited = HashSet::from([id, cur]);
+    while let Some(next) = aliases.get(&cur) {
+      if !visited.insert(next.id) {
+        break;
+      }
+      cur = next.id;
+    }
+    cur
+  }
 }
 
 #[derive(Clone)]
@@ -1459,8 +1493,8 @@ impl ComponentRegistry {
   fwd! {
     fn inner(&self) -> &ComponentRegistryInner => &self.0.inner.root.components;
     pub fn events(&self) -> EventEmitter => self.0.events();
-    pub fn get(&self, c: &Component) -> Option<Arc<ComponentRuntime>> => read(&self.inner().runtimes).get(&c.id).cloned();
-    pub fn has(&self, c: &Component) -> bool => read(&self.inner().runtimes).contains_key(&c.id);
+    pub fn get(&self, c: &Component) -> Option<Arc<ComponentRuntime>> => read(&self.inner().runtimes).get(&self.inner().resolve_alias_id(c.id)).cloned();
+    pub fn has(&self, c: &Component) -> bool => read(&self.inner().runtimes).contains_key(&self.inner().resolve_alias_id(c.id));
     pub fn len(&self) -> usize => read(&self.inner().runtimes).len();
     pub fn is_empty(&self) -> bool => self.len() == 0;
     #[doc(hidden)] pub fn subscriber_bucket_count(&self) -> usize => read(&self.0.inner.root.services.watchers).len();
@@ -1473,8 +1507,9 @@ impl ComponentRegistry {
     fn validate_provide(&self, owner: &Context, name: &str) -> Result<(), CoreError> => { let (fiber, rt) = (owner.fiber(), read(&owner.fiber().inner.data).runtime.clone()); if rt.as_ref().is_some_and(|rt| !rt.provide_set.is_empty() && !rt.provide_set.contains(name)) { return Err(CoreError::custom(format!("component `{}` attempted to provide undeclared service `{name}`", fiber.name()))); } let inject = fiber.inject(); if !inject.has_required() { return Ok(()); } let mut provs = fiber.live_provisions(); let _ = rt.as_ref().map(|rt| provs.extend(declared_provisions(&fiber.ctx(), &rt.provide))); provs.push((name.to_owned(), owner.realm_id(name))); self.inner().detect_cycle_for(fiber.id(), &fiber.name(), &fiber.ctx(), &inject, &provs) };
   }
   pub fn try_replace(&self, old: &Component, new_comp: Component) -> Result<Vec<Fiber>, CoreError> {
+    let old_id = self.inner().resolve_alias_id(old.id);
     let (mut overrides, mut overlay, mut replaced_ids) = (HashMap::new(), HashMap::<String, Vec<u64>>::new(), Vec::new());
-    if let Some(old_rt) = self.get(old) {
+    if let Some(old_rt) = read(&self.inner().runtimes).get(&old_id).cloned() {
       let inherit_live = new_comp.provide.is_empty() && old_rt.provide.is_empty();
       for f in old_rt.fibers() {
         let (fid, fctx) = (f.id(), f.ctx());
@@ -1499,32 +1534,22 @@ impl ComponentRegistry {
         return Err(CoreError::CircularDependency { component: Some(spec.name.clone()), cycle });
       }
     }
-    let same_id = old.id == new_comp.id;
+    let same_id = old_id == new_comp.id;
     {
       let mut aliases = write(&self.inner().aliases);
-      if same_id {
-        aliases.remove(&old.id);
-      } else {
-        let mut cur = new_comp.id;
-        for _ in 0..32 {
-          let Some(next) = aliases.get(&cur) else { break };
-          if next.id == old.id {
-            aliases.remove(&cur);
-            break;
-          }
-          cur = next.id;
-        }
-        aliases.insert(old.id, new_comp.clone());
+      aliases.remove(&new_comp.id);
+      if !same_id {
+        aliases.insert(old_id, new_comp.clone());
       }
     }
     let (old_rt, new_rt) = if same_id {
       let mut rts = write(&self.inner().runtimes);
-      let Some(slot) = rts.get_mut(&old.id) else { return Ok(Vec::new()) };
+      let Some(slot) = rts.get_mut(&old_id) else { return Ok(Vec::new()) };
       let fresh = ComponentRuntime::from_component(&new_comp);
       let prev = std::mem::replace(slot, Arc::clone(&fresh));
       (prev, fresh)
     } else {
-      let Some(old_rt) = self.get(old) else { return Ok(Vec::new()) };
+      let Some(old_rt) = read(&self.inner().runtimes).get(&old_id).cloned() else { return Ok(Vec::new()) };
       let new_rt = self.inner().get_or_insert_runtime(&new_comp);
       (old_rt, new_rt)
     };
@@ -1536,17 +1561,8 @@ impl ComponentRegistry {
     self.inner().remove_if_drained(&new_rt);
     Ok(updated)
   }
-  pub fn use_component_with(&self, mut component: Component, config: AnyArc, options: FiberOptions) -> Result<Fiber, CoreError> {
-    {
-      let aliases = read(&self.inner().aliases);
-      for _ in 0..32 {
-        let Some(next) = aliases.get(&component.id) else { break };
-        if next.id == component.id {
-          break;
-        }
-        component = next.clone();
-      }
-    }
+  pub fn use_component_with(&self, component: Component, config: AnyArc, options: FiberOptions) -> Result<Fiber, CoreError> {
+    let component = self.inner().resolve_alias(&component);
     let owner = self.0.clone();
     owner.fiber().assert_running_generation(owner.generation())?;
     if component.inject.has_required() && !component.provide.is_empty() {

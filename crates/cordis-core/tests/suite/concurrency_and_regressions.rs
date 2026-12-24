@@ -2258,8 +2258,9 @@ async fn same_id_try_replace_swaps_runtime_updates_providers_and_cleans_drained_
   fiber.await_active().await.unwrap();
   assert_eq!(fiber.name(), "RepV3");
   assert_eq!(*root.service_named::<u32>("rep_out_c").unwrap(), 30);
-  assert!(!root.components().has(&comp_v1_same_id), "drained old runtime must be removed from registry");
+  assert!(root.components().has(&comp_v1_same_id), "old component must resolve through alias to active runtime");
   assert!(root.components().has(&comp_v3));
+  assert!(Arc::ptr_eq(&root.components().get(&comp_v1_same_id).unwrap(), &root.components().get(&comp_v3).unwrap()));
   assert_eq!(root.components().len(), 1);
 
   // Rollback (A -> B followed by B -> A) must break alias cycle cleanly.
@@ -2267,10 +2268,194 @@ async fn same_id_try_replace_swaps_runtime_updates_providers_and_cleans_drained_
   root.components().try_replace(&comp_v3, comp_rollback.clone()).unwrap();
   fiber.await_active().await.unwrap();
   assert_eq!(fiber.name(), "RepV1");
-  assert!(!root.components().has(&comp_v3));
+  assert!(root.components().has(&comp_v3));
+  assert!(root.components().has(&comp_rollback));
+  assert!(Arc::ptr_eq(&root.components().get(&comp_v3).unwrap(), &root.components().get(&comp_rollback).unwrap()));
   assert_eq!(root.components().len(), 1);
 
   fiber.dispose().await.unwrap();
+  assert_eq!(root.components().len(), 0);
+}
+
+#[tokio::test]
+async fn try_replace_round_trip_swap_breaks_cycles_and_migrates_fibers() {
+  let root = Context::new();
+  let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+  let log_a = Arc::clone(&log);
+  let comp_a = Component::new(move |_| {
+    log_a.lock().unwrap().push("A");
+    Ok(EffectOutput::None)
+  })
+  .with_name("CompA");
+
+  let log_b = Arc::clone(&log);
+  let comp_b = Component::new(move |_| {
+    log_b.lock().unwrap().push("B");
+    Ok(EffectOutput::None)
+  })
+  .with_name("CompB");
+
+  let f1 = root.use_component(comp_a.clone()).unwrap();
+  f1.await_active().await.unwrap();
+  assert_eq!(f1.name(), "CompA");
+  assert_eq!(root.components().len(), 1);
+
+  // Round-trip via try_replace(A, B) then try_replace(B, A).
+  let migrated_ab = root.components().try_replace(&comp_a, comp_b.clone()).unwrap();
+  assert_eq!(migrated_ab.len(), 1);
+  f1.await_active().await.unwrap();
+  assert_eq!(f1.name(), "CompB");
+  assert_eq!(root.components().len(), 1);
+  assert!(Arc::ptr_eq(&root.components().get(&comp_a).unwrap(), &root.components().get(&comp_b).unwrap()));
+
+  let migrated_ba = root.components().try_replace(&comp_b, comp_a.clone()).unwrap();
+  assert_eq!(migrated_ba.len(), 1);
+  f1.await_active().await.unwrap();
+  assert_eq!(f1.name(), "CompA");
+  assert_eq!(root.components().len(), 1);
+  assert!(root.components().has(&comp_a));
+  assert!(root.components().has(&comp_b));
+  assert!(Arc::ptr_eq(&root.components().get(&comp_a).unwrap(), &root.components().get(&comp_b).unwrap()));
+
+  // Subsequent use_component on both A and B must resolve to A without looping.
+  let f2 = root.use_component(comp_a.clone()).unwrap();
+  let f3 = root.use_component(comp_b.clone()).unwrap();
+  f2.await_active().await.unwrap();
+  f3.await_active().await.unwrap();
+  assert_eq!(f2.name(), "CompA");
+  assert_eq!(f3.name(), "CompA");
+  assert_eq!(root.components().len(), 1);
+  assert_eq!(root.components().get(&comp_a).unwrap().fibers().len(), 3);
+
+  // Round-trip via try_replace(A, B) then try_replace(A, A) (resolving old A -> B).
+  let migrated_ab2 = root.components().try_replace(&comp_a, comp_b.clone()).unwrap();
+  assert_eq!(migrated_ab2.len(), 3);
+  for f in [&f1, &f2, &f3] {
+    f.await_active().await.unwrap();
+    assert_eq!(f.name(), "CompB");
+  }
+  let migrated_aa = root.components().try_replace(&comp_a, comp_a.clone()).unwrap();
+  assert_eq!(migrated_aa.len(), 3);
+  for f in [&f1, &f2, &f3] {
+    f.await_active().await.unwrap();
+    assert_eq!(f.name(), "CompA");
+  }
+  assert_eq!(root.components().len(), 1);
+  assert_eq!(*log.lock().unwrap(), vec!["A", "B", "A", "A", "A", "B", "B", "B", "A", "A", "A"]);
+
+  for f in [f1, f2, f3] {
+    f.dispose().await.unwrap();
+  }
+  assert_eq!(root.components().len(), 0);
+}
+
+#[tokio::test]
+async fn try_replace_chained_replacements_migrate_all_fibers_without_zombie_runtimes() {
+  // Case 1: try_replace(A, B) then try_replace(A, C) (re-replacing via original handle A).
+  {
+    let root = Context::new();
+    let comp_a = Component::new(|_| Ok(EffectOutput::None)).with_name("ChainA");
+    let comp_b = Component::new(|_| Ok(EffectOutput::None)).with_name("ChainB");
+    let comp_c = Component::new(|_| Ok(EffectOutput::None)).with_name("ChainC");
+
+    let f1 = root.use_component(comp_a.clone()).unwrap();
+    f1.await_active().await.unwrap();
+
+    assert_eq!(root.components().try_replace(&comp_a, comp_b.clone()).unwrap().len(), 1);
+    f1.await_active().await.unwrap();
+    assert_eq!(f1.name(), "ChainB");
+    assert_eq!(root.components().len(), 1);
+
+    let f2 = root.use_component(comp_a.clone()).unwrap();
+    f2.await_active().await.unwrap();
+    assert_eq!(f2.name(), "ChainB");
+
+    let migrated = root.components().try_replace(&comp_a, comp_c.clone()).unwrap();
+    assert_eq!(migrated.len(), 2, "chained try_replace(A, C) must migrate all live fibers from B to C");
+    f1.await_active().await.unwrap();
+    f2.await_active().await.unwrap();
+    assert_eq!(f1.name(), "ChainC");
+    assert_eq!(f2.name(), "ChainC");
+    assert_eq!(root.components().len(), 1, "no zombie runtimes should remain");
+    assert!(root.components().has(&comp_a));
+    assert!(root.components().has(&comp_b));
+    assert!(root.components().has(&comp_c));
+    let rt_c = root.components().get(&comp_c).unwrap();
+    assert!(Arc::ptr_eq(&root.components().get(&comp_a).unwrap(), &rt_c));
+    assert!(Arc::ptr_eq(&root.components().get(&comp_b).unwrap(), &rt_c));
+    assert_eq!(rt_c.fibers().len(), 2);
+
+    let f3 = root.use_component(comp_a.clone()).unwrap();
+    f3.await_active().await.unwrap();
+    assert_eq!(f3.name(), "ChainC");
+
+    for f in [f1, f2, f3] {
+      f.dispose().await.unwrap();
+    }
+    assert_eq!(root.components().len(), 0);
+  }
+
+  // Case 2: try_replace(A, B) then try_replace(B, C) (re-replacing via intermediate handle B).
+  {
+    let root = Context::new();
+    let comp_a = Component::new(|_| Ok(EffectOutput::None)).with_name("StepA");
+    let comp_b = Component::new(|_| Ok(EffectOutput::None)).with_name("StepB");
+    let comp_c = Component::new(|_| Ok(EffectOutput::None)).with_name("StepC");
+
+    let f1 = root.use_component(comp_a.clone()).unwrap();
+    f1.await_active().await.unwrap();
+
+    assert_eq!(root.components().try_replace(&comp_a, comp_b.clone()).unwrap().len(), 1);
+    f1.await_active().await.unwrap();
+    assert_eq!(root.components().try_replace(&comp_b, comp_c.clone()).unwrap().len(), 1);
+    f1.await_active().await.unwrap();
+    assert_eq!(f1.name(), "StepC");
+    assert_eq!(root.components().len(), 1);
+
+    let rt_c = root.components().get(&comp_c).unwrap();
+    assert!(Arc::ptr_eq(&root.components().get(&comp_a).unwrap(), &rt_c));
+    assert!(Arc::ptr_eq(&root.components().get(&comp_b).unwrap(), &rt_c));
+
+    let f2 = root.use_component(comp_a.clone()).unwrap();
+    f2.await_active().await.unwrap();
+    assert_eq!(f2.name(), "StepC");
+    assert_eq!(root.components().len(), 1);
+
+    f1.dispose().await.unwrap();
+    f2.dispose().await.unwrap();
+    assert_eq!(root.components().len(), 0);
+  }
+}
+
+#[tokio::test]
+async fn repeated_component_replacements_do_not_leak_drained_runtimes() {
+  let root = Context::new();
+  let initial = Component::new(|_| Ok(EffectOutput::None)).with_name("Gen0");
+  let fiber = root.use_component(initial.clone()).unwrap();
+  fiber.await_active().await.unwrap();
+  assert_eq!(root.components().len(), 1);
+
+  let mut prev = initial.clone();
+  for i in 1..=40usize {
+    let next = Component::new(|_| Ok(EffectOutput::None)).with_name(format!("Gen{i}"));
+    let migrated = root.components().try_replace(&prev, next.clone()).unwrap();
+    assert_eq!(migrated.len(), 1);
+    fiber.await_active().await.unwrap();
+    assert_eq!(fiber.name(), format!("Gen{i}"));
+    assert_eq!(root.components().len(), 1, "runtimes.len() must not grow monotonically at generation {i}");
+    prev = next;
+  }
+
+  // Even after >32 chained replacements, the original handle still resolves to Gen40.
+  assert!(Arc::ptr_eq(&root.components().get(&initial).unwrap(), &root.components().get(&prev).unwrap()));
+  let f2 = root.use_component(initial.clone()).unwrap();
+  f2.await_active().await.unwrap();
+  assert_eq!(f2.name(), "Gen40");
+  assert_eq!(root.components().len(), 1);
+
+  fiber.dispose().await.unwrap();
+  f2.dispose().await.unwrap();
   assert_eq!(root.components().len(), 0);
 }
 
