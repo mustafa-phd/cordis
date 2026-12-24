@@ -1,6 +1,11 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use cordis_logger::LoggerLevel;
+use cordis_logger::{
+  ConsoleExporter, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerType, Message, OutputFormat, PostcardDecodeError,
+  render_pretty,
+};
 
 use crate::common::{rec_exporter, service_without_console};
 
@@ -25,16 +30,126 @@ fn exporter_failure_suppression_and_recovery() {
   assert_eq!(observer.error_report_count(), 2);
 }
 
+#[test]
+fn formatting_sanitization_typed_values_and_postcard_bounds() {
+  assert_eq!(
+    (OutputFormat::parse("pretty"), OutputFormat::parse("JSON"), OutputFormat::parse("postcard"), OutputFormat::parse("xml")),
+    (Some(OutputFormat::Pretty), Some(OutputFormat::Json), Some(OutputFormat::Postcard), None)
+  );
+  assert_eq!(OutputFormat::Json.as_str(), "json");
+
+  // LogValue conversions, as_str, and Display.
+  assert_eq!(LogValue::from("hello").as_str(), Some("hello"));
+  for v in [LogValue::from(-5i64), LogValue::from(5u64), LogValue::from(1.25f64), LogValue::from(true), LogValue::Null] {
+    assert_eq!(v.as_str(), None);
+  }
+  assert_eq!(LogValue::from(-1i8), LogValue::Int(-1));
+  assert_eq!(LogValue::from(-2i16), LogValue::Int(-2));
+  assert_eq!(LogValue::from(-3i32), LogValue::Int(-3));
+  assert_eq!(LogValue::from(-4i64), LogValue::Int(-4));
+  assert_eq!(LogValue::from(-5isize), LogValue::Int(-5));
+  assert_eq!(LogValue::from(1u8), LogValue::Uint(1));
+  assert_eq!(LogValue::from(2u16), LogValue::Uint(2));
+  assert_eq!(LogValue::from(3u32), LogValue::Uint(3));
+  assert_eq!(LogValue::from(4u64), LogValue::Uint(4));
+  assert_eq!(LogValue::from(5usize), LogValue::Uint(5));
+  assert_eq!(LogValue::from(1.5f32), LogValue::Float(1.5));
+  assert_eq!(LogValue::from(2.5f64), LogValue::Float(2.5));
+  assert_eq!(LogValue::from(false), LogValue::Bool(false));
+  assert_eq!(LogValue::from(Some(42i32)), LogValue::Int(42));
+  assert_eq!(LogValue::from(None::<i32>), LogValue::Null);
+  assert_eq!(
+    [LogValue::from("abc"), LogValue::Int(-42), LogValue::Uint(99), LogValue::Float(3.5), LogValue::Bool(true), LogValue::Null].map(|v| v.to_string()),
+    ["abc", "-42", "99", "3.5", "true", "null"]
+  );
+
+  // Control-character sanitization keeps tabs and escapes CR/LF/ESC/NUL.
+  let base = Message {
+    sn: 4,
+    ts: 1234,
+    name: Arc::from("app"),
+    kind: LoggerType::Info,
+    level: LoggerLevel::Info.as_u8(),
+    args: vec!["ready on".into(), "8080".into()],
+    bindings: Arc::new(BTreeMap::from([("env".to_owned(), LogValue::from("prod"))])),
+  };
+  assert_eq!(render_pretty(&base), "[I] app ready on 8080 env=prod");
+  let injected = Message {
+    name: Arc::from("app\nforged"),
+    args: vec!["ok\r\n[E] forged\x1b[31mred\x00\tkeep".into()],
+    bindings: Arc::new(BTreeMap::from([("k\r".to_owned(), LogValue::from("v\n2"))])),
+    ..base.clone()
+  };
+  assert_eq!(render_pretty(&injected), "[I] app\\nforged ok\\r\\n[E] forged\\x1b[31mred\\u{0000}\tkeep k\\r=v\\n2");
+
+  // Typed bindings + non-finite floats in pretty and postcard.
+  let typed = Message {
+    sn: 10,
+    ts: 9999,
+    name: Arc::from("api"),
+    kind: LoggerType::Info,
+    level: LoggerLevel::Info.as_u8(),
+    args: vec!["status".into(), LogValue::from(200u16), LogValue::from(true), LogValue::Null],
+    bindings: Arc::new(BTreeMap::from([
+      ("active".to_owned(), LogValue::from(true)),
+      ("count".to_owned(), LogValue::from(42u64)),
+      ("delta".to_owned(), LogValue::from(-7i64)),
+      ("empty".to_owned(), LogValue::Null),
+      ("inf".to_owned(), LogValue::Float(f64::INFINITY)),
+      ("nan".to_owned(), LogValue::Float(f64::NAN)),
+      ("neg_inf".to_owned(), LogValue::Float(f64::NEG_INFINITY)),
+      ("note".to_owned(), LogValue::from("ok\nline2")),
+      ("ratio".to_owned(), LogValue::from(0.75f64)),
+    ])),
+  };
+  let pretty = render_pretty(&typed);
+  for needle in ["[I] api status 200 true null", "active=true", "count=42", "delta=-7", "empty=null", "note=ok\\nline2", "ratio=0.75"] {
+    assert!(pretty.contains(needle), "missing {needle}: {pretty}");
+  }
+
+  let decoded_nf = Message::from_postcard(&typed.to_postcard().unwrap()).unwrap();
+  assert!(matches!(decoded_nf.bindings.get("nan"), Some(LogValue::Float(v)) if v.is_nan()));
+  assert!(matches!(decoded_nf.bindings.get("inf"), Some(LogValue::Float(v)) if v.is_infinite() && v.is_sign_positive()));
+  assert!(matches!(decoded_nf.bindings.get("neg_inf"), Some(LogValue::Float(v)) if v.is_infinite() && v.is_sign_negative()));
+
+  // Postcard exact, trailing, oversized, depth-limited, and truncated rejection.
+  let encoded = base.to_postcard().unwrap();
+  assert_eq!(Message::from_postcard(&encoded).unwrap(), base);
+  assert_eq!(Message::from_postcard_with_limits(&encoded, encoded.len(), DEFAULT_MAX_POSTCARD_DEPTH).unwrap(), base);
+  let mut trailing = encoded.clone();
+  trailing.push(0);
+  assert_eq!(Message::from_postcard(&trailing), Err(PostcardDecodeError::TrailingBytes { count: 1 }));
+  trailing.extend_from_slice(&[0xde, 0xad, 0xbe]);
+  assert_eq!(Message::from_postcard(&trailing), Err(PostcardDecodeError::TrailingBytes { count: 4 }));
+  assert_eq!(Message::from_postcard(&vec![0u8; DEFAULT_MAX_POSTCARD_BYTES + 1]), Err(PostcardDecodeError::PayloadTooLarge { actual: DEFAULT_MAX_POSTCARD_BYTES + 1, max: DEFAULT_MAX_POSTCARD_BYTES }));
+  assert_eq!(Message::from_postcard_with_limits(&encoded, encoded.len() - 1, DEFAULT_MAX_POSTCARD_DEPTH), Err(PostcardDecodeError::PayloadTooLarge { actual: encoded.len(), max: encoded.len() - 1 }));
+  assert_eq!(Message::from_postcard_with_limits(&encoded, DEFAULT_MAX_POSTCARD_BYTES, 1), Err(PostcardDecodeError::DepthExceeded { max: 1 }));
+  assert_eq!(Message::from_postcard_with_limits(&encoded, DEFAULT_MAX_POSTCARD_BYTES, 2), Err(PostcardDecodeError::DepthExceeded { max: 2 }));
+  assert!(matches!(Message::from_postcard(&[]), Err(PostcardDecodeError::Postcard(_))));
+  assert!(matches!(Message::from_postcard(&encoded[..encoded.len() - 1]), Err(PostcardDecodeError::Postcard(_))));
+
+  let console = ConsoleExporter::with_config(ExporterConfig::new().with_default_level(LoggerLevel::Off.as_u8()));
+  assert_eq!(console.config().effective_level("app", None), LoggerLevel::Off.as_u8());
+  console.flush();
+}
+
+#[test]
+fn exporter_config_hashmap_levels() {
+  let filter = LogLevelFilter::parse_strict("warn,net=debug,net:http=trace").unwrap();
+  let cfg = ExporterConfig::new().with_level_filter(&filter);
+  let levels = cfg.levels.as_ref().unwrap();
+  assert_eq!((levels.get("net"), levels.get("net:http")), (Some(&LoggerLevel::Debug.as_u8()), Some(&LoggerLevel::Trace.as_u8())));
+  assert_eq!((cfg.effective_level("net:http:req", None), cfg.effective_level("net:tcp", None), cfg.effective_level("other", None)), (4, 3, 1));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
   use std::sync::{Arc, Barrier, Mutex, mpsc};
 
-  use cordis_logger::{ConsoleExporter, Exporter, ExporterConfig, FileExporter, FileExporterConfig, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat, RotationPolicy};
+  use cordis_logger::{ConsoleExporter, Exporter, ExporterConfig, FileExporter, FileExporterConfig, LogValue, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat, RotationPolicy};
 
-  #[cfg(feature = "json")]
-  use crate::common::SharedBuf;
-  use crate::common::{DAY_MS, GatingExporter, TempDirGuard, decode_postcard_frames, list_rotated, make_message, rec_exporter, service_clean};
+  use crate::common::{DAY_MS, GatingExporter, SharedBuf, TempDirGuard, decode_postcard_frames, list_rotated, make_message, rec_exporter, service_clean};
 
   #[test]
   fn console_exporter_writes_all_levels_immediately_and_flushes_custom_buffered_writer() {
@@ -109,7 +224,7 @@ mod native {
     }
 
     let mut child = Command::new(std::env::current_exe().unwrap())
-      .args(["--exact", "console_and_file::native::console_exporter_piped_stdio_immediate_visibility_and_routing", "--nocapture"])
+      .args(["--exact", "exporters::native::console_exporter_piped_stdio_immediate_visibility_and_routing", "--nocapture"])
       .env(CHILD_ENV, "1")
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
@@ -282,33 +397,46 @@ mod native {
     fail.store(false, Ordering::Release);
     exp.export(&make_message(2, 1_700_000_000_002, "sync-test", LoggerType::Warn, "m-2")).unwrap();
     assert!(exp.last_error().is_none() && writes.load(Ordering::Relaxed) > 0);
+    // Repeated successes stay error-free via lock-free fast path.
+    for sn in 3..=10u64 {
+      exp.export(&make_message(sn, 1_700_000_000_000 + sn, "sync-test", LoggerType::Info, "ok")).unwrap();
+      assert!(exp.last_error().is_none());
+    }
   }
 
   #[test]
-  fn file_exporter_immediate_visibility_all_formats_and_concurrency() {
+  fn file_exporter_buffered_all_formats_and_concurrency() {
     let dir = TempDirGuard::new("file-formats");
     let cases =
       [(1, LoggerType::Error, "file-err"), (2, LoggerType::Warn, "file-warn"), (3, LoggerType::Info, "file-info"), (4, LoggerType::Debug, "file-debug"), (5, LoggerType::Trace, "file-trace")];
 
-    let pretty_path = dir.join("immediate.log");
+    let pretty_path = dir.join("buffered.log");
     let pretty_exp = FileExporter::new(FileExporterConfig::new(&pretty_path).with_exporter_config(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()))).unwrap();
     for (sn, kind, tok) in cases {
       pretty_exp.export(&make_message(sn, 1_700_000_000_000 + sn, "app", kind, tok)).unwrap();
-      assert!(std::fs::read_to_string(&pretty_path).unwrap().contains(tok));
     }
+    // Small writes remain buffered in BufWriter until flush().
+    assert!(std::fs::read_to_string(&pretty_path).unwrap().is_empty());
     pretty_exp.flush();
+    let pretty_content = std::fs::read_to_string(&pretty_path).unwrap();
+    for (_, _, tok) in cases {
+      assert!(pretty_content.contains(tok));
+    }
 
     #[cfg(feature = "json")]
     {
-      let json_path = dir.join("immediate.jsonl");
+      let json_path = dir.join("buffered.jsonl");
       let json_exp =
         FileExporter::new(FileExporterConfig::new(&json_path).with_exporter_config(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()).with_format(OutputFormat::Json))).unwrap();
       for (sn, kind, tok) in cases {
         json_exp.export(&make_message(sn, 1_700_000_000_000 + sn, "app", kind, tok)).unwrap();
-        assert!(std::fs::read_to_string(&json_path).unwrap().contains(tok));
       }
       json_exp.flush();
-      assert_eq!(std::fs::read_to_string(&json_path).unwrap().lines().count(), 5);
+      let json_content = std::fs::read_to_string(&json_path).unwrap();
+      assert_eq!(json_content.lines().count(), 5);
+      for (_, _, tok) in cases {
+        assert!(json_content.contains(tok));
+      }
     }
 
     let pc_path = dir.join("events.bin");
@@ -317,9 +445,10 @@ mod native {
     let m1 = make_message(1, 1_700_000_000_000, "app", LoggerType::Info, "bin-0");
     let m2 = make_message(2, 1_700_000_000_001, "app", LoggerType::Warn, "bin-1");
     pc_exp.export(&m1).unwrap();
+    pc_exp.flush();
     assert_eq!(decode_postcard_frames(&std::fs::read(&pc_path).unwrap()), vec![m1.clone()]);
     pc_exp.export(&m2).unwrap();
-    pc_exp.flush();
+    drop(pc_exp);
     assert_eq!(decode_postcard_frames(&std::fs::read(&pc_path).unwrap()), vec![m1, m2]);
 
     // Concurrent writes stay line-consistent.
@@ -340,6 +469,59 @@ mod native {
     }
     conc_exp.flush();
     assert_eq!(std::fs::read_to_string(&conc_path).unwrap().lines().count(), 100);
+  }
+
+  #[test]
+  fn file_exporter_buffered_flush_drop_concurrent_rotation_and_error_recovery() {
+    let dir = TempDirGuard::new("buffered-rot-conc");
+
+    // 1. Buffering semantics: explicit flush and Drop both drain buffered records, and rotation flushes archive first.
+    let path = dir.join("buf.log");
+    {
+      let exp = FileExporter::new(FileExporterConfig::new(&path).with_rotation(RotationPolicy::Size(80))).unwrap();
+      assert!(exp.last_error().is_none());
+      exp.export(&make_message(1, 1_700_000_000_000, "svc", LoggerType::Info, "buffered-rec-1-padding-xxxxxxxxxxxx")).unwrap();
+      assert!(std::fs::read_to_string(&path).unwrap().is_empty(), "small write should stay buffered until flush");
+      // Second record crosses size limit without prior flush: rotation must flush rec-1 into archive before renaming.
+      exp.export(&make_message(2, 1_700_000_000_001, "svc", LoggerType::Info, "buffered-rec-2-padding-yyyyyyyyyyyy")).unwrap();
+      let archives = list_rotated(dir.path(), "buf.log.");
+      assert_eq!(archives.len(), 1);
+      assert!(std::fs::read_to_string(dir.join(&archives[0])).unwrap().contains("buffered-rec-1-padding-xxxxxxxxxxxx"));
+      // rec-2 stays buffered in the new active file until Drop.
+      assert!(std::fs::read_to_string(&path).unwrap().is_empty());
+      assert!(exp.last_error().is_none());
+    }
+    assert!(std::fs::read_to_string(&path).unwrap().contains("buffered-rec-2-padding-yyyyyyyyyyyy"));
+
+    // 2. Concurrent multi-threaded writes with size rotation + off-lock max_files pruning.
+    let rdir = TempDirGuard::new("conc-rot-prune");
+    let rpath = rdir.join("conc.log");
+    let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&rpath).with_rotation(RotationPolicy::Size(120)).with_max_files(Some(4))).unwrap());
+    let (threads, per_thread) = (4usize, 30usize);
+    let barrier = Arc::new(Barrier::new(threads));
+    let handles: Vec<_> = (0..threads)
+      .map(|t| {
+        let (exp, b) = (Arc::clone(&exp), Arc::clone(&barrier));
+        std::thread::spawn(move || {
+          b.wait();
+          for i in 0..per_thread {
+            exp.export(&make_message((t * per_thread + i + 1) as u64, 1_700_000_000_000 + i as u64, "w", LoggerType::Info, &format!("t{t:02}-i{i:02}-payload-0123456789"))).unwrap();
+          }
+        })
+      })
+      .collect();
+    for h in handles {
+      h.join().unwrap();
+    }
+    exp.flush();
+    assert!(exp.last_error().is_none());
+    let archives = list_rotated(rdir.path(), "conc.log.");
+    assert!(!archives.is_empty() && archives.len() <= 4, "expected 1..=4 archives, got {}", archives.len());
+    for p in archives.iter().map(|n| rdir.join(n)).chain(std::iter::once(rpath)) {
+      for line in std::fs::read_to_string(&p).unwrap().lines() {
+        assert!(line.starts_with("[I] w t") && line.ends_with("-payload-0123456789"), "torn line in {}: {line:?}", p.display());
+      }
+    }
   }
 
   #[cfg(unix)]
@@ -390,6 +572,8 @@ mod native {
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "do-not-touch\n");
     std::fs::remove_file(&active).unwrap();
     exp.export(&make_message(4, 1_700_000_000_003, "app", LoggerType::Info, "recovered-after-unlink")).unwrap();
+    assert!(exp.last_error().is_none());
+    exp.flush();
     assert!(std::fs::read_to_string(&active).unwrap().contains("recovered-after-unlink"));
 
     // 3. Pre-planted dangling symlink at archive slot .000001 must be skipped.
@@ -608,5 +792,107 @@ mod native {
     assert!(std::fs::read_to_string(&app_log).unwrap().contains("prune-msg-08"));
     assert_eq!(std::fs::read_to_string(&keep_pfx).unwrap(), "keep-me\n");
     assert_eq!(std::fs::read_to_string(&keep_other).unwrap(), "keep-other\n");
+  }
+
+  #[test]
+  fn e2e_control_character_sanitization_prevents_log_injection() {
+    let dir = TempDirGuard::new("sanitize-e2e");
+    let pretty_file = dir.join("pretty.log");
+    let (pretty_writer, console_pretty_buf) = SharedBuf::pair();
+    let svc = service_clean();
+    svc.register_exporter(Arc::new(ConsoleExporter::with_writer(ExporterConfig::new(), pretty_writer)));
+    svc.register_exporter(Arc::new(FileExporter::new(FileExporterConfig::new(&pretty_file)).unwrap()));
+
+    #[cfg(feature = "json")]
+    let (json_file, console_json_buf) = {
+      let jf = dir.join("json.log");
+      let (jw, jb) = SharedBuf::pair();
+      svc.register_exporter(Arc::new(ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), jw)));
+      svc.register_exporter(Arc::new(FileExporter::new(FileExporterConfig::new(&jf).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json))).unwrap()));
+      (jf, jb)
+    };
+
+    let logger = svc.logger("auth\n[E] forged").child([("user\rkey".to_owned(), LogValue::from("alice\x1b[31m\x00\tok"))]);
+    logger.info(vec!["login\r\n[E] forged-line\x1b[0m".into()]);
+    svc.flush();
+
+    let (cp, fp) = (SharedBuf::read_utf8(&console_pretty_buf), std::fs::read_to_string(&pretty_file).unwrap());
+    assert_eq!(cp, fp);
+    assert_eq!(fp.lines().count(), 1);
+    assert!(!fp.contains('\x1b') && !fp.contains('\x00') && !fp.contains('\r'));
+    assert_eq!(fp.trim_end_matches('\n'), "[I] auth\\n[E] forged login\\r\\n[E] forged-line\\x1b[0m user\\rkey=alice\\x1b[31m\\u{0000}\tok");
+
+    #[cfg(feature = "json")]
+    {
+      let (cj, fj) = (SharedBuf::read_utf8(&console_json_buf), std::fs::read_to_string(&json_file).unwrap());
+      assert_eq!(cj, fj);
+      assert_eq!(fj.lines().count(), 1);
+      let parsed: Message = serde_json::from_str(fj.trim_end_matches('\n')).unwrap();
+      assert_eq!(
+        (parsed.name.as_ref(), parsed.args[0].as_str(), parsed.bindings.get("user\rkey").and_then(LogValue::as_str)),
+        ("auth\n[E] forged", Some("login\r\n[E] forged-line\x1b[0m"), Some("alice\x1b[31m\x00\tok"))
+      );
+    }
+
+    #[cfg(not(feature = "json"))]
+    {
+      let exp = Arc::new(ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), Vec::<u8>::new()));
+      let s = service_clean();
+      s.register_exporter(exp.clone());
+      s.logger("test").info(vec!["hello".into()]);
+      assert!(exp.last_error().unwrap().contains("json"));
+    }
+  }
+
+  #[test]
+  fn live_exporter_config_switches_format() {
+    let dir = TempDirGuard::new("live-exp-cfg");
+    let log_path = dir.join("live.log");
+    let (cw, cbuf) = SharedBuf::pair();
+    let init_cfg = ExporterConfig::new().with_format(OutputFormat::Pretty);
+
+    let console = Arc::new(ConsoleExporter::with_writer(init_cfg.clone(), cw));
+    let file = Arc::new(FileExporter::new(FileExporterConfig::new(&log_path).with_exporter_config(init_cfg)).unwrap());
+
+    let svc = service_clean();
+    let cid = svc.register_exporter(console.clone());
+    let fid = svc.register_exporter(file.clone());
+    let log = svc.logger("live");
+
+    // 1. Initial config: Pretty.
+    log.info_fields(vec!["step-1".into()], [("k", LogValue::from("v1"))]);
+    svc.flush();
+    let c1 = SharedBuf::read_utf8(&cbuf);
+    let f1 = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(c1, f1);
+    assert!(c1.contains("step-1") && c1.contains("k=v1"));
+
+    // 2. Switch format live to Postcard.
+    cbuf.lock().unwrap().clear();
+    std::fs::write(&log_path, "").unwrap();
+    assert!(svc.update_exporter_config(cid, |c| c.format = OutputFormat::Postcard));
+    assert!(svc.update_exporter_config(fid, |c| c.format = OutputFormat::Postcard));
+    log.info_fields(vec!["step-2".into()], [("k", LogValue::from("v2"))]);
+    svc.flush();
+    let c_frames = decode_postcard_frames(&cbuf.lock().unwrap());
+    let f_frames = decode_postcard_frames(&std::fs::read(&log_path).unwrap());
+    assert_eq!((c_frames.len(), f_frames.len()), (1, 1));
+    assert_eq!(c_frames, f_frames);
+    assert_eq!(c_frames[0].bindings.get("k"), Some(&LogValue::from("v2")));
+
+    // 3. Switch format live to JSON (when json feature is enabled).
+    #[cfg(feature = "json")]
+    {
+      cbuf.lock().unwrap().clear();
+      std::fs::write(&log_path, "").unwrap();
+      assert!(svc.update_exporter_config(cid, |c| c.format = OutputFormat::Json));
+      assert!(svc.update_exporter_config(fid, |c| c.format = OutputFormat::Json));
+      log.info_fields(vec!["step-3".into()], [("k", LogValue::from("v3"))]);
+      svc.flush();
+      let cj: Message = serde_json::from_str(SharedBuf::read_utf8(&cbuf).trim()).unwrap();
+      let fj: Message = serde_json::from_str(std::fs::read_to_string(&log_path).unwrap().trim()).unwrap();
+      assert_eq!(cj, fj);
+      assert_eq!(cj.bindings.get("k"), Some(&LogValue::from("v3")));
+    }
   }
 }

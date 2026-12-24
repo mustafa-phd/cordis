@@ -1,10 +1,22 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
 
-use cordis_logger::{ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, render_pretty};
+use cordis_logger::{Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, Message, render_pretty};
 
 use crate::common::{RecordingExporter, assert_ordered_sn, make_message, rec_exporter, service_clean, service_without_console};
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let mut fut = Box::pin(fut);
+  let mut cx = Context::from_waker(Waker::noop());
+  loop {
+    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+      return out;
+    }
+  }
+}
 
 #[test]
 fn level_parsing_env_precedence_and_hierarchical_filter_resolution() {
@@ -62,7 +74,7 @@ fn level_parsing_env_precedence_and_hierarchical_filter_resolution() {
   // Trace formatting & postcard round-trip.
   let msg = make_message(9, 5678, "net", LoggerType::Trace, "packet");
   assert_eq!(render_pretty(&msg), "[T] net packet");
-  assert_eq!(cordis_logger::Message::from_postcard(&msg.to_postcard().unwrap()).unwrap(), msg);
+  assert_eq!(Message::from_postcard(&msg.to_postcard().unwrap()).unwrap(), msg);
 
   // Env precedence: CORDIS_LOG_LEVEL > LOG_LEVEL > RUST_LOG, invalid falls back to lower var, unset falls back to Info.
   let svc = service_without_console();
@@ -502,4 +514,116 @@ fn concurrent_dispatch_dynamic_registry_and_runtime_reloads_are_consistent() {
   let (before_exp, before_dbg) = (explicit_sink.len(), debug_sink.len());
   post.debug(vec!["post-dbg".into()]);
   assert_eq!((explicit_sink.len(), debug_sink.len()), (before_exp, before_dbg + 1));
+}
+
+#[test]
+fn disabled_ring_buffer_off_short_circuit_and_snapshot_isolation() {
+  // Ring buffer disabled with no exporters: is_enabled is false, seq does not advance, snapshot empty.
+  let svc = service_clean();
+  svc.set_buffer_size(0);
+  let log = svc.logger("fast:path");
+  assert!(!log.is_enabled(LoggerLevel::Error.as_u8()));
+  assert!(!log.is_enabled(LoggerLevel::Off.as_u8()));
+  let sn0 = svc.sequence_number();
+  log.error(vec!["dropped".into()]);
+  log.log(LoggerType::Error, LoggerLevel::Off.as_u8(), vec!["off".into()]);
+  assert_eq!(svc.sequence_number(), sn0);
+  assert!(svc.buffer_snapshot().is_empty());
+
+  // Ring buffer disabled with an active exporter: exporter receives messages while ring buffer stays empty.
+  let rec = rec_exporter(LoggerLevel::Info);
+  let rec_id = svc.register_exporter(rec.clone());
+  assert!(log.is_enabled(LoggerLevel::Info.as_u8()));
+  assert!(!log.is_enabled(LoggerLevel::Debug.as_u8()));
+  log.debug(vec!["filtered-dbg".into()]);
+  assert_eq!(svc.sequence_number(), sn0);
+  log.info(vec!["delivered".into()]);
+  assert_eq!(svc.sequence_number(), sn0 + 1);
+  assert_eq!(rec.len(), 1);
+  assert!(svc.buffer_snapshot().is_empty());
+
+  // Removing the last exporter with ring buffer disabled immediately disables logging again.
+  assert!(svc.remove_exporter(rec_id));
+  assert!(!log.is_enabled(LoggerLevel::Error.as_u8()));
+  log.error(vec!["after-remove".into()]);
+  assert_eq!(svc.sequence_number(), sn0 + 1);
+  assert!(svc.buffer_snapshot().is_empty());
+
+  // Re-enabling ring buffer restores buffering without any registered exporter.
+  svc.set_buffer_size(4);
+  assert!(log.is_enabled(LoggerLevel::Info.as_u8()));
+  log.info(vec!["buffered-again".into()]);
+  let snap = svc.buffer_snapshot();
+  assert_eq!(snap.len(), 1);
+  assert_eq!(snap[0].args[0].as_str(), Some("buffered-again"));
+}
+
+#[test]
+fn logger_service_implements_cordis_core_service_and_scoped_exporter_disposal() {
+  use cordis_core::{Component, Context, EffectOutput, Inject, Service};
+
+  struct FlushTracker(RecordingExporter, AtomicUsize);
+  impl FlushTracker {
+    fn new() -> Self {
+      Self(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())), AtomicUsize::new(0))
+    }
+    fn flushes(&self) -> usize {
+      self.1.load(Ordering::Acquire)
+    }
+  }
+  impl Exporter for FlushTracker {
+    fn config(&self) -> ExporterConfig {
+      self.0.config()
+    }
+    fn export(&self, msg: &Message) -> Result<(), String> {
+      self.0.export(msg)
+    }
+    fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
+      self.0.export_shared(msg)
+    }
+    fn flush(&self) {
+      self.1.fetch_add(1, Ordering::AcqRel);
+    }
+  }
+
+  assert_eq!(<LoggerService as Service>::NAME, "std:logger");
+  let root = Context::new();
+  let svc = Arc::new(service_clean());
+  let _prov = root.provide(Arc::clone(&svc)).unwrap();
+
+  let (fiber_exp, explicit_exp) = (Arc::new(FlushTracker::new()), Arc::new(FlushTracker::new()));
+  let (disp_slot, ctx_slot) = (Arc::new(std::sync::Mutex::new(None)), Arc::new(std::sync::Mutex::new(None)));
+  let (fe, ee, ds, cs) = (Arc::clone(&fiber_exp), Arc::clone(&explicit_exp), Arc::clone(&disp_slot), Arc::clone(&ctx_slot));
+
+  let comp = Component::new(move |ctx: Context| {
+    let resolved = ctx.service::<LoggerService>()?;
+    let named = ctx.get_named::<LoggerService>("std:logger").unwrap();
+    assert_eq!(resolved.sequence_number(), named.sequence_number());
+    let _fiber_bound = resolved.register_exporter_scoped(&ctx, Arc::clone(&fe) as _)?;
+    *ds.lock().unwrap() = Some(resolved.register_exporter_scoped(&ctx, Arc::clone(&ee) as _)?);
+    *cs.lock().unwrap() = Some(ctx);
+    Ok(EffectOutput::None)
+  })
+  .with_name("logger-plugin")
+  .with_inject(Inject::empty().require::<LoggerService>());
+
+  let fiber = root.use_component(comp).unwrap();
+  block_on(root.flush());
+  let log = svc.logger("core:test");
+  log.info(vec!["active".into()]);
+  assert_eq!((fiber_exp.0.len(), explicit_exp.0.len(), fiber_exp.flushes(), explicit_exp.flushes()), (1, 1, 0, 0));
+
+  disp_slot.lock().unwrap().take().unwrap().dispose_sync().unwrap();
+  log.info(vec!["after-explicit".into()]);
+  assert_eq!((explicit_exp.flushes(), explicit_exp.0.len(), fiber_exp.flushes(), fiber_exp.0.len()), (1, 1, 0, 2));
+
+  block_on(fiber.dispose()).unwrap();
+  log.info(vec!["after-fiber".into()]);
+  assert_eq!((fiber_exp.flushes(), explicit_exp.flushes(), fiber_exp.0.len()), (1, 1, 2));
+  assert!(!svc.has_external_exporter());
+
+  let stale_ctx = ctx_slot.lock().unwrap().take().unwrap();
+  let late = Arc::new(FlushTracker::new());
+  assert!(svc.register_exporter_scoped(&stale_ctx, Arc::clone(&late) as _).is_err());
+  assert!(!svc.has_external_exporter() && late.flushes() == 0);
 }
