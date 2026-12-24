@@ -708,10 +708,11 @@ async fn fs_bridge_bounded_read_rejects_oversized_file_and_guards_root_rename() 
   let rpc = fs_rpc_service(scope);
 
   let host = WasmRpcCallerContext::host();
-  rpc.call_with_context(&host, "write_file", encode_postcard(&FsWriteFileRequest { path: "big.bin".into(), data: vec![b'x'; 256] }).unwrap()).await.expect("host write");
+  rpc.call_with_context(&host, "mkdir", encode_postcard(&cordis_package_sdk::fs::MkdirRequest { path: "sub".into(), recursive: true }).unwrap()).await.expect("host mkdir");
+  rpc.call_with_context(&host, "write_file", encode_postcard(&FsWriteFileRequest { path: "sub/big.bin".into(), data: vec![b'x'; 256] }).unwrap()).await.expect("host write");
 
   let tight_limits = WasmResourceLimits { max_payload_bytes: 64, ..WasmResourceLimits::default() };
-  let plugin = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &tight_limits).with_fs_root(Some(".".into()));
+  let plugin = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &tight_limits).with_fs_root(Some("sub".into()));
   let err = rpc.call_with_context(&plugin, "read_file", encode_postcard(&FsReadFileRequest { path: "big.bin".into() }).unwrap()).await.expect_err("oversized read must fail");
   assert!(err.contains("exceeds maximum allowed payload size"), "got: {err}");
 
@@ -1725,7 +1726,8 @@ async fn ssr_render_template_enforces_template_namespace_bounds() {
 
   // 2. Scoped WASM plugin in namespace "tenant_a" renders its own namespace-relative template with intra-namespace imports.
   let scoped_ctx = root_ctx.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("tenant_a".into()) });
-  let plugin_caller = WasmRpcCallerContext::for_plugin(9, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_context(scoped_ctx);
+  let plugin_caller =
+    WasmRpcCallerContext::for_plugin(9, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_allowed_inject(Arc::new(HashSet::from(["std:template".to_owned()]))).with_context(scoped_ctx);
 
   let mut ok_props = HashMap::new();
   ok_props.insert("tag".to_owned(), TemplateValue::String("v1".to_owned()));
@@ -2702,12 +2704,29 @@ async fn native_runtime_fs_root_ceiling_confines_std_fs_and_denies_escapes_or_om
   )
   .unwrap();
 
-  let mut cfg = WorkerConfig { base_url: Some(dir.to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), allow_unsigned_wasm: true, ..WorkerConfig::default() };
-  cfg.env.no_env = true;
-  let logger_svc = build_logger(&cfg).expect("logger");
+  // 0. By default (wasm_fs_root = None), NativeRuntime denies std:fs access to all WASM plugins.
+  let mut default_cfg = WorkerConfig { base_url: Some(dir.to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), allow_unsigned_wasm: true, ..WorkerConfig::default() };
+  default_cfg.env.no_env = true;
+  let logger_svc = build_logger(&default_cfg).expect("logger");
+  let default_rt = NativeRuntime::boot_with_env(&default_cfg, &logger_svc.logger("cordis"), Some(&BTreeMap::new())).await.expect("boot default NativeRuntime");
+  assert_eq!(default_rt.wasm_loader().fs_root(), None, "NativeRuntime must default to no wasm_fs_root ceiling (deny FS by default)");
+  let default_confined = default_rt.ctx().service_named::<WasmRpcService>("fs_confined").expect("fs_confined service");
+  let default_err =
+    default_confined.call("read", encode_postcard(&FsReadFileRequest { path: "allowed.txt".into() }).unwrap()).await.expect_err("default runtime must deny std:fs even with manifest fs_root");
+  assert!(default_err.contains("fs_root") || default_err.contains("denied"), "expected default fs denial, got: {default_err}");
+  default_rt.shutdown().await;
+
+  // 0b. Explicitly configuring wasm_fs_root = "." must fail closed at boot.
+  let mut dot_cfg = default_cfg.clone();
+  dot_cfg.wasm_fs_root = Some(".".into());
+  assert!(NativeRuntime::boot_with_env(&dot_cfg, &logger_svc.logger("cordis"), Some(&BTreeMap::new())).await.is_err(), "NativeRuntime must reject wasm_fs_root = '.'");
+
+  // 1-3. With explicit confined wasm_fs_root = Some("data"), fs-confined works inside data/, escapes fail, and omitted fs_root is denied.
+  let mut cfg = default_cfg;
+  cfg.wasm_fs_root = Some("data".into());
   let rt = NativeRuntime::boot_with_env(&cfg, &logger_svc.logger("cordis"), Some(&BTreeMap::new())).await.expect("boot NativeRuntime");
 
-  assert_eq!(rt.wasm_loader().fs_root(), Some("."), "NativeRuntime must configure WasmPluginLoader with fs_root ceiling '.'");
+  assert_eq!(rt.wasm_loader().fs_root(), Some("data"), "NativeRuntime must configure WasmPluginLoader with explicit confined fs_root");
 
   let confined_svc = rt.ctx().service_named::<WasmRpcService>("fs_confined").expect("fs_confined service");
   let unrooted_svc = rt.ctx().service_named::<WasmRpcService>("fs_unrooted").expect("fs_unrooted service");

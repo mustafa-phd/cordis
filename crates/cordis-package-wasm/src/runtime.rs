@@ -1154,6 +1154,7 @@ pub struct WasmRpcCallerContext {
   fs_root: Option<String>,
   capabilities: Option<WasmCapabilitySet>,
   limits: Arc<WasmResourceLimits>,
+  trusted: bool,
   active_event_hops: Arc<AtomicU8>,
   secondary_apply: Arc<AtomicBool>,
 }
@@ -1169,13 +1170,14 @@ impl WasmRpcCallerContext {
       fs_root: None,
       capabilities: None,
       limits: Arc::new(WasmResourceLimits::default()),
+      trusted: true,
       active_event_hops: Arc::new(AtomicU8::new(0)),
       secondary_apply: Arc::new(AtomicBool::new(false)),
     }
   }
 
   pub fn for_plugin(owner_id: u64, allowed_events: Arc<HashSet<String>>, limits: &WasmResourceLimits) -> Self {
-    Self { owner_id: Some(owner_id), capabilities: Some(WasmCapabilitySet { allowed_events, ..WasmCapabilitySet::deny_all() }), limits: Arc::new(limits.clone()), ..Self::host() }
+    Self { owner_id: Some(owner_id), capabilities: Some(WasmCapabilitySet { allowed_events, ..WasmCapabilitySet::deny_all() }), limits: Arc::new(limits.clone()), trusted: false, ..Self::host() }
   }
 
   opt_builders! {
@@ -1184,6 +1186,7 @@ impl WasmRpcCallerContext {
     with_fs_root(r: Option<String>) => fs_root = r;
     with_context(v: Context) => ctx = Some(v);
     with_plugin_handle(v: WasmPluginHandleSlot) => plugin_handle = Some(v);
+    with_trusted(t: bool) => trusted = t;
   }
   fn set_active_event_hops(&self, h: u8) {
     self.active_event_hops.store(h, Ordering::Release);
@@ -1206,6 +1209,9 @@ impl WasmRpcCallerContext {
   }
   pub fn is_host(&self) -> bool {
     self.owner_id.is_none()
+  }
+  pub fn is_trusted(&self) -> bool {
+    self.trusted
   }
   pub fn ctx(&self) -> Option<&Context> {
     self.ctx.as_ref()
@@ -1298,6 +1304,7 @@ macro_rules! caller_cap_setters {
   };
 }
 caller_cap_setters! {
+  with_allowed_inject(Arc<HashSet<String>>) => allowed_inject;
   with_allowed_outbound_hosts(Arc<OutboundHostMatcher>) => allowed_outbound_hosts;
   with_allowed_env(Arc<HashSet<String>>) => allowed_env;
   with_allowed_kv_stores(Arc<HashSet<String>>) => allowed_kv_stores;
@@ -1536,6 +1543,7 @@ impl WasmStoreState {
   fn new_with_capabilities(
     plugin_name: Arc<str>, ctx: Context, inject: Inject, limits: Arc<WasmResourceLimits>, wp: &WasmWasiPolicy, fs_root: Option<String>, cap: &WasmCapabilitySet, capability_source: CapabilitySource,
     event_tx: mpsc::Sender<SharedWasmEvent>, observer: Option<WasmPluginObserver>, handle_slot: Option<WasmPluginHandleSlot>, resources: Arc<PluginResourceRegistry>, log_sink: Option<WasmLogSink>,
+    trusted: bool,
   ) -> Self {
     let slot_id = resources.alloc_slot_id();
     let max_buf = wp.max_stdio_buffer_bytes.unwrap_or(limits.effective_max_stdio_buffer_bytes()).min(limits.effective_max_stdio_buffer_bytes());
@@ -1568,6 +1576,7 @@ impl WasmStoreState {
       fs_root,
       capabilities: Some(cap.clone()),
       limits,
+      trusted,
       active_event_hops: Arc::new(AtomicU8::new(0)),
       secondary_apply: Arc::new(AtomicBool::new(false)),
     });
@@ -2718,6 +2727,9 @@ pub fn validate_fs_root(sub_root: &str) -> Result<String, WasmHostError> {
   if t.contains('\0') || t.split(['/', '\\']).any(|s| s == "..") || (t.len() >= 2 && t.as_bytes()[0].is_ascii_alphabetic() && t.as_bytes()[1] == b':') {
     return Err(WasmHostError::CapabilityDenied(format!("fs_root {sub_root:?} contains forbidden path traversal, prefix, or NUL byte")));
   }
+  if !t.split(['/', '\\']).any(|s| !s.is_empty() && s != ".") {
+    return Err(WasmHostError::CapabilityDenied(format!("fs_root {sub_root:?} cannot be unconfined workspace root `.`; specify a confined subdirectory")));
+  }
   Ok(t.to_owned())
 }
 
@@ -3204,6 +3216,7 @@ impl InstanceFactory {
       Some(self.handle_slot.clone()),
       Arc::clone(&self.resources),
       spec.log_sink.clone(),
+      spec.signer.is_some(),
     );
     let ConfiguredStore { mut store, deadline_tick, ignore_pool_abort } = configure_store(&spec.engine, state, &spec.plugin_name, &spec.limits, &spec.tick_epoch, Some(&self.aborted))?;
     let init_started = spec.limits.max_call_duration.map(|_| Instant::now());
@@ -3933,7 +3946,10 @@ impl WasmPluginLoader {
     } else {
       return Ok(None);
     };
-    Ok(Some(if narrower.is_empty() { ".".to_owned() } else { narrower.join("/") }))
+    if narrower.is_empty() {
+      return Ok(None);
+    }
+    Ok(Some(narrower.join("/")))
   }
 
   pub fn cached_component_count(&self) -> usize {

@@ -28,14 +28,14 @@ runtime = [
   "dep:tokio",
   "dep:url",
 ]
-builder = ["runtime", "cordis-package-wasm/bridge-builder"]
+builder = ["runtime", "dep:toml"]
 full-services = ["runtime", "server", "http", "timer", "ssr", "template", "hmr"]
 server = ["runtime", "dep:cordis-server", "cordis-package-wasm/bridge-server"]
 http = ["runtime", "dep:cordis-http", "cordis-package-wasm/bridge-http"]
 timer = ["runtime", "dep:cordis-timer", "cordis-package-wasm/bridge-timer"]
 ssr = ["runtime", "dep:cordis-ssr", "cordis-package-wasm/bridge-ssr"]
 template = ["runtime", "dep:cordis-template", "ssr", "cordis-package-wasm/bridge-template"]
-hmr = ["runtime", "dep:cordis-server", "cordis-package-wasm/bridge-hmr-http"]
+hmr = ["runtime", "dep:cordis-server", "dep:ntex", "cordis-package-wasm/bridge-server"]
 
 [[bin]]
 name = "cordis"
@@ -59,6 +59,7 @@ cordis-template = { path = "../cordis-template", optional = true }
 cordis-timer = { path = "../cordis-timer", optional = true }
 futures-util = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
+ntex = { workspace = true, features = ["tokio"], optional = true }
 postcard = { workspace = true, optional = true }
 saphyr-parser = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -73,6 +74,7 @@ tokio = { workspace = true, features = [
   "sync",
   "time",
 ], optional = true }
+toml = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
 [dev-dependencies]

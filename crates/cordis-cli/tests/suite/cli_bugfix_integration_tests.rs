@@ -178,9 +178,7 @@ fn exported_config_json_schema_omits_js_ts_and_populate() {
   let toolchains: Vec<&str> = toolchain_enum.iter().filter_map(|v| v.as_str()).collect();
   assert!(!toolchains.contains(&"js"), "schema must omit js: {toolchains:?}");
   assert!(!toolchains.contains(&"ts"), "schema must omit ts: {toolchains:?}");
-  for kept in ["rust", "c", "cpp", "go", "python"] {
-    assert!(toolchains.contains(&kept), "schema must retain {kept}: {toolchains:?}");
-  }
+  assert_eq!(toolchains, vec!["auto", "rust"], "schema must retain only auto and rust toolchains: {toolchains:?}");
 
   let env_schema_str = export_config_json_schema(Some("@cordisjs/env")).expect("export @cordisjs/env JSON schema");
   let env_schema: serde_json::Value = serde_json::from_str(&env_schema_str).expect("valid @cordisjs/env JSON schema");

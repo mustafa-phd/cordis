@@ -265,10 +265,8 @@ async fn legacy_js_ts_toolchains_are_rejected_and_missing_output_dirs_are_create
 #[test]
 fn validate_polyglot_plugin_source_rejects_removed_js_compilers_and_path_separators() {
   let dir = TempDir::new("sec");
-  for prog in ["cargo", "tinygo", "wit-bindgen-go", "componentize-py", "wit-bindgen", "clang", "clang++", "jco", "tsc"] {
-    assert!(is_allowed_preset_compiler(prog), "{prog} should be allowed");
-  }
-  for disallowed in ["esbuild", "node", "node_modules/.bin/jco", "sh"] {
+  assert!(is_allowed_preset_compiler("cargo"), "cargo should be allowed");
+  for disallowed in ["tinygo", "wit-bindgen-go", "componentize-py", "wit-bindgen", "clang", "clang++", "jco", "tsc", "esbuild", "node", "node_modules/.bin/jco", "sh"] {
     assert!(!is_allowed_preset_compiler(disallowed), "{disallowed} must not be an allowed preset compiler");
   }
 
@@ -303,7 +301,7 @@ fn validate_polyglot_plugin_source_rejects_removed_js_compilers_and_path_separat
     assert!(matches!(err, BuildError::Policy(_)), "expected BuildError::Policy for {bad:?}, got {err:?}");
   }
 
-  let good = vec![vec!["componentize-py".to_string(), "--version".into()]];
+  let good = vec![vec!["cargo".to_string(), "--version".into()]];
   assert!(validate_polyglot_plugin_source(&spec, &good).is_ok());
 }
 
