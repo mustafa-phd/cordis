@@ -1141,20 +1141,21 @@ mod runtime_tests {
     );
 
     yield_rounds(4).await;
-    assert_eq!(signal.waker_count(), 0, "timers must not register entries in AbortInner.wakers");
-    assert_eq!(signal.waker_slot_count(), 0, "AbortInner.wakers must stay empty");
-    assert_eq!(signal.listener_count(), 2, "each active timer should hold one scoped abort listener");
+    assert_eq!(signal.listener_count(), 0, "timers must not register AbortInner listeners via on_abort_scoped");
+    assert_eq!(signal.waker_count(), 2, "each active timer should hold one bounded abort waiter");
+    assert_eq!(signal.waker_slot_count(), 2, "bounded abort waiter slots must match active timers");
 
     for _ in 0..3 {
       tokio::time::advance(Duration::from_secs(1)).await;
       yield_rounds(4).await;
-      assert_eq!(signal.waker_count(), 0, "AbortInner.wakers must stay empty across ticks");
-      assert_eq!(signal.waker_slot_count(), 0);
+      assert_eq!(signal.listener_count(), 0, "AbortInner.listeners must stay empty across ticks");
+      assert_eq!(signal.waker_count(), 2, "abort waiter count must stay bounded across ticks");
+      assert_eq!(signal.waker_slot_count(), 2);
     }
 
     assert!(every_ticks.load(Ordering::SeqCst) >= 3);
     assert!(cron_ticks.load(Ordering::SeqCst) >= 3);
-    assert_eq!(max_wakers.load(Ordering::SeqCst), 0, "waker_count must be 0 during active timer callbacks");
+    assert_eq!(max_wakers.load(Ordering::SeqCst), 2, "waker_count must stay bounded at 2 during active timer callbacks");
 
     root.fiber().dispose().await.unwrap();
     assert_eq!(signal.waker_count(), 0);
@@ -1166,23 +1167,25 @@ mod runtime_tests {
     let root = Context::new();
     let signal = root.fiber().signal();
     assert_eq!(signal.listener_count(), 0);
+    assert_eq!(signal.waker_count(), 0);
 
     let h_every = root.every(Duration::from_secs(10), || async {});
     let h_cron = cron_with_clock(&root, CronSchedule::parse("* * * * * *").unwrap(), || utc(2025, 1, 1, 0, 0, 0) * 1_000, || async {});
     yield_rounds(4).await;
-    assert_eq!(signal.listener_count(), 2);
-    assert_eq!(signal.waker_count(), 0);
+    assert_eq!(signal.listener_count(), 0);
+    assert_eq!(signal.waker_count(), 2);
 
     h_every.cancel();
     yield_rounds(4).await;
-    assert_eq!(signal.listener_count(), 1, "cancelling every timer must drop its AbortSubscription");
+    assert_eq!(signal.listener_count(), 0);
+    assert_eq!(signal.waker_count(), 1, "cancelling every timer must drop its abort waiter");
 
     h_cron.cancel();
     yield_rounds(4).await;
-    assert_eq!(signal.listener_count(), 0, "cancelling cron timer must drop its AbortSubscription");
-    assert_eq!(signal.waker_count(), 0);
+    assert_eq!(signal.listener_count(), 0);
+    assert_eq!(signal.waker_count(), 0, "cancelling cron timer must drop its abort waiter");
 
-    // Cancelling before the spawned task runs its first poll must also leave zero listeners.
+    // Cancelling before the spawned task runs its first poll must also leave zero listeners and waiters.
     let h_imm_every = root.every(Duration::from_secs(10), || async {});
     let h_imm_cron = cron_with_clock(&root, CronSchedule::parse("* * * * * *").unwrap(), || utc(2025, 1, 1, 0, 0, 0) * 1_000, || async {});
     h_imm_every.cancel();
@@ -1238,8 +1241,8 @@ mod runtime_tests {
     yield_rounds(4).await;
     assert!(active_every_hits.load(Ordering::SeqCst) >= 1);
     assert!(active_cron_hits.load(Ordering::SeqCst) >= 1);
-    assert_eq!(active_signal.waker_count(), 0);
-    assert_eq!(active_signal.listener_count(), 2);
+    assert_eq!(active_signal.listener_count(), 0);
+    assert_eq!(active_signal.waker_count(), 2);
 
     let every_before = active_every_hits.load(Ordering::SeqCst);
     let cron_before = active_cron_hits.load(Ordering::SeqCst);
@@ -2067,14 +2070,16 @@ mod runtime_tests {
 
     yield_rounds(4).await;
     assert!(final_handle.is_active());
-    assert_eq!(signal.listener_count(), 1);
+    assert_eq!(signal.listener_count(), 0);
+    assert_eq!(signal.waker_count(), 1);
 
     tokio::time::advance(Duration::from_secs(1)).await;
     yield_rounds(6).await;
     assert_eq!(final_hits.load(Ordering::SeqCst), 1, "cron must fire its final representable occurrence");
     assert!(!final_handle.is_active(), "cron handle must complete after schedule exhaustion");
     assert!(!final_handle.is_cancelled(), "naturally exhausted cron handle must remain uncancelled");
-    assert_eq!(signal.listener_count(), 0, "exhausted cron task must drop its abort listener after final firing");
+    assert_eq!(signal.listener_count(), 0, "exhausted cron task must leave zero abort listeners after final firing");
+    assert_eq!(signal.waker_count(), 0, "exhausted cron task must drop its abort waiter after final firing");
 
     root.fiber().dispose().await.unwrap();
   }
@@ -2175,6 +2180,171 @@ mod runtime_tests {
       assert_eq!(earlier_hits.load(Ordering::SeqCst), expected);
     }
     h_earlier.cancel();
+
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn immediate_fiber_disposal_marks_unpolled_timers_cancelled_and_inactive_with_zero_listeners() {
+    let root = Context::new();
+    let child_ctx_slot = Arc::new(std::sync::Mutex::new(None::<Context>));
+    let slot_c = Arc::clone(&child_ctx_slot);
+    let child_fiber = root
+      .inject(cordis_core::Inject::default(), move |ctx| {
+        *slot_c.lock().unwrap() = Some(ctx.clone());
+        Ok(EffectOutput::None)
+      })
+      .expect("mount child fiber");
+    yield_rounds(4).await;
+
+    let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
+    let child_signal = child_ctx.fiber().signal();
+
+    // First, complete one timer naturally before disposal to ensure it stays uncancelled after disposal.
+    let completed = child_ctx.after(Duration::ZERO, async {});
+    yield_rounds(4).await;
+    assert!(!completed.is_active());
+    assert!(!completed.is_cancelled());
+    assert_eq!(child_signal.listener_count(), 0);
+    assert_eq!(child_signal.waker_count(), 0);
+
+    // Schedule after/every/cron timers WITHOUT yielding so none of their spawned tasks have polled yet.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (h1, h2, h3) = (Arc::clone(&hits), Arc::clone(&hits), Arc::clone(&hits));
+    let unpolled_after = child_ctx.after(Duration::from_secs(10), async move {
+      h1.fetch_add(1, Ordering::SeqCst);
+    });
+    let unpolled_every = child_ctx.every(Duration::from_secs(10), move || {
+      let h2 = Arc::clone(&h2);
+      async move {
+        h2.fetch_add(1, Ordering::SeqCst);
+      }
+    });
+    let unpolled_cron = cron_with_clock(
+      &child_ctx,
+      CronSchedule::parse("* * * * * *").unwrap(),
+      || utc(2025, 1, 1, 0, 0, 0) * 1_000 + 500,
+      move || {
+        let h3 = Arc::clone(&h3);
+        async move {
+          h3.fetch_add(1, Ordering::SeqCst);
+        }
+      },
+    );
+
+    assert!(unpolled_after.is_active() && !unpolled_after.is_cancelled());
+    assert!(unpolled_every.is_active() && !unpolled_every.is_cancelled());
+    assert!(unpolled_cron.is_active() && !unpolled_cron.is_cancelled());
+    assert_eq!(child_signal.listener_count(), 0, "unpolled timers must not register abort listeners");
+    assert_eq!(child_signal.waker_count(), 0, "unpolled timers have not polled abort waiter yet");
+
+    // Observe handle state synchronously inside an abort hook, before any spawned timer task has polled.
+    let observed_in_hook = Arc::new(AtomicBool::new(false));
+    let obs = Arc::clone(&observed_in_hook);
+    let (c_chk, a_chk, e_chk, cr_chk) = (completed.clone(), unpolled_after.clone(), unpolled_every.clone(), unpolled_cron.clone());
+    let _hook = child_signal.on_abort_scoped(move || {
+      assert!(!c_chk.is_cancelled() && !c_chk.is_active(), "completed timer must stay uncancelled when abort fires");
+      assert!(a_chk.is_cancelled() && !a_chk.is_active(), "unpolled after timer must report cancelled immediately on abort");
+      assert!(e_chk.is_cancelled() && !e_chk.is_active(), "unpolled every timer must report cancelled immediately on abort");
+      assert!(cr_chk.is_cancelled() && !cr_chk.is_active(), "unpolled cron timer must report cancelled immediately on abort");
+      obs.store(true, Ordering::SeqCst);
+    });
+
+    child_fiber.dispose().await.expect("dispose child fiber");
+
+    assert!(observed_in_hook.load(Ordering::SeqCst), "synchronous abort hook must have verified unpolled handle state");
+    assert!(!completed.is_cancelled() && !completed.is_active());
+    assert!(unpolled_after.is_cancelled() && !unpolled_after.is_active());
+    assert!(unpolled_every.is_cancelled() && !unpolled_every.is_active());
+    assert!(unpolled_cron.is_cancelled() && !unpolled_cron.is_active());
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(child_signal.listener_count(), 0);
+    assert_eq!(child_signal.waker_count(), 0);
+
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn biased_cancellation_wins_over_ready_callbacks_with_zero_lingering_listeners() {
+    let root = Context::new();
+    let root_signal = root.fiber().signal();
+
+    // 1. Handle cancellation wins over a simultaneously ready in-flight callback.
+    let entered = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let resumed_after_cancel = Arc::new(AtomicBool::new(false));
+
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    entered_wait.as_mut().enable();
+
+    let (e1, g1, r1) = (Arc::clone(&entered), Arc::clone(&gate), Arc::clone(&resumed_after_cancel));
+    let handle = root.after(Duration::ZERO, async move {
+      let w = g1.notified();
+      tokio::pin!(w);
+      w.as_mut().enable();
+      e1.notify_one();
+      w.await;
+      r1.store(true, Ordering::SeqCst);
+    });
+
+    entered_wait.await;
+    assert_eq!(root_signal.listener_count(), 0);
+    assert_eq!(root_signal.waker_count(), 1);
+
+    // Make both the callback future and handle cancellation ready before yielding.
+    gate.notify_one();
+    handle.cancel();
+    yield_rounds(6).await;
+
+    assert!(!resumed_after_cancel.load(Ordering::SeqCst), "biased handle cancellation must win over simultaneously ready callback");
+    assert!(handle.is_cancelled() && !handle.is_active());
+    assert_eq!(root_signal.listener_count(), 0);
+    assert_eq!(root_signal.waker_count(), 0);
+
+    // 2. Fiber disposal (signal.aborted()) wins over a simultaneously ready in-flight callback.
+    let child_ctx_slot = Arc::new(std::sync::Mutex::new(None::<Context>));
+    let slot_c = Arc::clone(&child_ctx_slot);
+    let child_fiber = root
+      .inject(cordis_core::Inject::default(), move |ctx| {
+        *slot_c.lock().unwrap() = Some(ctx.clone());
+        Ok(EffectOutput::None)
+      })
+      .expect("mount child fiber");
+    yield_rounds(4).await;
+
+    let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
+    let child_signal = child_ctx.fiber().signal();
+    let child_entered = Arc::new(Notify::new());
+    let child_gate = Arc::new(Notify::new());
+    let resumed_after_dispose = Arc::new(AtomicBool::new(false));
+
+    let child_entered_wait = child_entered.notified();
+    tokio::pin!(child_entered_wait);
+    child_entered_wait.as_mut().enable();
+
+    let (e2, g2, r2) = (Arc::clone(&child_entered), Arc::clone(&child_gate), Arc::clone(&resumed_after_dispose));
+    let child_handle = child_ctx.after(Duration::ZERO, async move {
+      let w = g2.notified();
+      tokio::pin!(w);
+      w.as_mut().enable();
+      e2.notify_one();
+      w.await;
+      r2.store(true, Ordering::SeqCst);
+    });
+
+    child_entered_wait.await;
+    assert_eq!(child_signal.listener_count(), 0);
+    assert_eq!(child_signal.waker_count(), 1);
+
+    // Make both the callback future and fiber abort signal ready before yielding.
+    child_gate.notify_one();
+    child_fiber.dispose().await.expect("dispose child fiber");
+
+    assert!(!resumed_after_dispose.load(Ordering::SeqCst), "biased fiber disposal must win over simultaneously ready callback");
+    assert!(child_handle.is_cancelled() && !child_handle.is_active());
+    assert_eq!(child_signal.listener_count(), 0);
+    assert_eq!(child_signal.waker_count(), 0);
 
     root.fiber().dispose().await.unwrap();
   }
