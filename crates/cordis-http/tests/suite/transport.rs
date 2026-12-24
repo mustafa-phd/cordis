@@ -3818,4 +3818,90 @@ mod hardening_and_perf {
     tokio::time::timeout(Duration::from_secs(2), server_closed.notified()).await.expect("upstream socket must close promptly after compressed stream error");
     ctx.fiber().dispose().await.unwrap();
   }
+
+  #[cfg(feature = "compression")]
+  #[tokio::test(flavor = "current_thread")]
+  async fn coalesced_streaming_decompression_handles_many_small_chunks_across_codecs_and_limits() {
+    use flate2::Compression;
+    use flate2::write::{DeflateEncoder, ZlibEncoder};
+    use std::io::Write;
+
+    let _tls_guard = tls_cache_read_guard().await;
+    let mut state: u64 = 0xd1b5_4a32_d192_ed03;
+    let payload: Vec<u8> = (0..256 * 1024)
+      .map(|i| {
+        if i % 4 == 0 {
+          state ^= state << 13;
+          state ^= state >> 7;
+          state ^= state << 17;
+        }
+        ((state >> ((i % 4) * 8)) as u8) & 0x7f
+      })
+      .collect();
+    let gz = Arc::new(cordis_http::codec::compress_bytes(cordis_http::CompressionEncoding::Gzip, &payload).unwrap());
+    let br = Arc::new(cordis_http::codec::compress_bytes(cordis_http::CompressionEncoding::Br, &payload).unwrap());
+    let zl = Arc::new({
+      let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+      enc.write_all(&payload).unwrap();
+      enc.finish().unwrap()
+    });
+    let raw = Arc::new({
+      let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+      enc.write_all(&payload).unwrap();
+      enc.finish().unwrap()
+    });
+    let stacked = Arc::new(cordis_http::codec::compress_bytes(cordis_http::CompressionEncoding::Br, &gz).unwrap());
+    let bomb = Arc::new(cordis_http::codec::compress_bytes(cordis_http::CompressionEncoding::Gzip, &vec![b'0'; 2 * 1024 * 1024]).unwrap());
+
+    let (gz_s, br_s, zl_s, raw_s, stacked_s, bomb_s) = (Arc::clone(&gz), Arc::clone(&br), Arc::clone(&zl), Arc::clone(&raw), Arc::clone(&stacked), Arc::clone(&bomb));
+    let server = spawn_raw_server(move |mut sock| {
+      let (gz_c, br_c, zl_c, raw_c, stacked_c, bomb_c) = (Arc::clone(&gz_s), Arc::clone(&br_s), Arc::clone(&zl_s), Arc::clone(&raw_s), Arc::clone(&stacked_s), Arc::clone(&bomb_s));
+      async move {
+        let mut leftover = Vec::new();
+        let Some((req_line, _, _)) = read_http_request(&mut sock, &mut leftover).await else {
+          return;
+        };
+        let (enc, data): (&str, Arc<Vec<u8>>) = if req_line.contains("/br") {
+          ("br", br_c)
+        } else if req_line.contains("/zl") {
+          ("deflate", zl_c)
+        } else if req_line.contains("/raw") {
+          ("deflate", raw_c)
+        } else if req_line.contains("/stacked") {
+          ("gzip, br", stacked_c)
+        } else if req_line.contains("/bomb") {
+          ("gzip", bomb_c)
+        } else {
+          ("gzip", gz_c)
+        };
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Encoding: {enc}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+        let _ = sock.write_all(head.as_bytes()).await;
+        // Write many small 512-byte HTTP chunks so the decompressor coalesces ready input.
+        for chunk in data.chunks(512) {
+          let frame_head = format!("{:x}\r\n", chunk.len());
+          if sock.write_all(frame_head.as_bytes()).await.is_err() || sock.write_all(chunk).await.is_err() || sock.write_all(b"\r\n").await.is_err() {
+            return;
+          }
+        }
+        let _ = sock.write_all(b"0\r\n\r\n").await;
+        let _ = sock.flush().await;
+      }
+    })
+    .await;
+
+    let (ctx, http) = http_default();
+    for path in ["/gzip", "/br", "/zl", "/raw", "/stacked"] {
+      let resp = http.get(server.url_for(path)).send().await.unwrap();
+      let decoded = resp.bytes().await.unwrap();
+      assert_eq!(decoded.len(), payload.len(), "decompressed length mismatch for {path}");
+      assert_eq!(decoded.as_ref(), payload.as_slice(), "decompressed payload mismatch for {path}");
+    }
+
+    // Decompression bomb ratio limit must still trigger cleanly across small coalesced chunks.
+    let bomb_resp = http.request(&server.url_for("/bomb"), cordis_http::RequestConfig::new().max_decompression_ratio(10)).await.unwrap();
+    let bomb_err = bomb_resp.bytes().await.unwrap_err();
+    assert_eq!(bomb_err.code(), Some(HttpErrorCode::DecodeError));
+
+    ctx.fiber().dispose().await.unwrap();
+  }
 }
