@@ -428,3 +428,104 @@ async fn mount_prefix_matching_and_memory_dir_rename_watch_and_depth() {
   assert!(events.iter().any(|e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/moved/inner/b.txt")));
   watcher.dispose();
 }
+
+#[tokio::test]
+async fn copy_tree_reroutes_nested_mounts_for_source_and_destination() {
+  let fs = Fs::new();
+  let root_mem = Arc::new(MemoryFs::new());
+  let nested_src = Arc::new(MemoryFs::new());
+  let nested_dst = Arc::new(MemoryFs::new());
+  let _m_root = fs.mount("memory:", Arc::clone(&root_mem) as _).unwrap();
+  // Seed root_mem with a decoy under memory:///src/nested/ before mounting nested_src.
+  fs.mkdir_all("memory:///src/nested").await.unwrap();
+  fs.write_file("memory:///src/top.txt", "top").await.unwrap();
+  fs.write_file("memory:///src/nested/decoy.txt", "decoy").await.unwrap();
+
+  let m_src = fs.mount("memory:///src/nested", Arc::clone(&nested_src) as _).unwrap();
+  fs.mkdir_all("memory:///src/nested").await.unwrap();
+  fs.write_file("memory:///src/nested/real.txt", "from-nested").await.unwrap();
+  let m_dst = fs.mount("memory:///dst/nested", Arc::clone(&nested_dst) as _).unwrap();
+  fs.mkdir_all("memory:///dst/nested").await.unwrap();
+
+  let copied = fs.copy_with("memory:///src", "memory:///dst", CopyOptions { recursive: true, ..Default::default() }).await.unwrap();
+  assert_eq!(copied, 3 + 11);
+  assert_eq!(fs.read_text("memory:///dst/top.txt").await.unwrap(), "top");
+  assert_eq!(fs.read_text("memory:///dst/nested/real.txt").await.unwrap(), "from-nested");
+  assert!(!fs.exists("memory:///dst/nested/decoy.txt").await.unwrap());
+
+  // Unmount nested mounts to prove real.txt was routed to nested_dst, NOT root_mem.
+  drop(m_dst);
+  drop(m_src);
+  assert!(!fs.exists("memory:///dst/nested/real.txt").await.unwrap());
+  assert_eq!(fs.read_text("memory:///src/nested/decoy.txt").await.unwrap(), "decoy");
+}
+
+#[tokio::test]
+async fn memory_fs_hard_link_shared_inode_unlink_quotas_and_policy() {
+  let fs = mounted_mem();
+  let _m2 = fs.mount("mem2:", Arc::new(MemoryFs::new())).unwrap();
+  fs.mkdir_all("memory:///dir").await.unwrap();
+  fs.write_file("memory:///a.txt", "hello").await.unwrap();
+  fs.hard_link("memory:///a.txt", "memory:///b.txt").await.unwrap();
+
+  // Shared dev/ino and content.
+  let sa = fs.stat("memory:///a.txt").await.unwrap();
+  let sb = fs.stat("memory:///b.txt").await.unwrap();
+  assert!(sa.dev.is_some() && sa.ino.is_some());
+  assert_eq!((sa.dev, sa.ino), (sb.dev, sb.ino));
+  assert_eq!(fs.read_text("memory:///b.txt").await.unwrap(), "hello");
+
+  // Non-atomic write, truncate, and set_permissions mutate shared inode.
+  fs.write_file("memory:///b.txt", "shared-update").await.unwrap();
+  assert_eq!(fs.read_text("memory:///a.txt").await.unwrap(), "shared-update");
+  assert_eq!(fs.stat("memory:///a.txt").await.unwrap().version, fs.stat("memory:///b.txt").await.unwrap().version);
+  fs.truncate("memory:///a.txt", 6).await.unwrap();
+  assert_eq!(fs.read_text("memory:///b.txt").await.unwrap(), "shared");
+  fs.set_permissions("memory:///b.txt", 0o600).await.unwrap();
+  assert_eq!(fs.stat("memory:///a.txt").await.unwrap().mode, Some(0o600));
+
+  // Atomic write replaces link with a new inode, leaving the other link untouched.
+  fs.write_file_with("memory:///b.txt", "atomic-detached", WriteOptions { atomic: true, ..Default::default() }).await.unwrap();
+  assert_eq!(fs.read_text("memory:///a.txt").await.unwrap(), "shared");
+  assert_eq!(fs.read_text("memory:///b.txt").await.unwrap(), "atomic-detached");
+  assert_ne!(fs.stat("memory:///a.txt").await.unwrap().ino, fs.stat("memory:///b.txt").await.unwrap().ino);
+
+  // Unlink preserves remaining hard link; FileRef::hard_link works and rejects slices.
+  let fref = fs.file("memory:///a.txt").unwrap();
+  assert_eq!(fref.slice(Some(0), Some(2)).hard_link("memory:///bad.txt").await.unwrap_err().code, FsErrorCode::InvalidPath);
+  fref.hard_link("memory:///c.txt").await.unwrap();
+  fs.remove("memory:///a.txt").await.unwrap();
+  assert!(!fs.exists("memory:///a.txt").await.unwrap());
+  assert_eq!(fs.read_text("memory:///c.txt").await.unwrap(), "shared");
+
+  // Error cases: AlreadyExists, IsADirectory, NotSupported (symlink), CrossesDevices.
+  assert_eq!(fs.hard_link("memory:///c.txt", "memory:///b.txt").await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.hard_link("memory:///dir", "memory:///dir_link").await.unwrap_err().code, FsErrorCode::IsADirectory);
+  fs.symlink("c.txt", "memory:///sym").await.unwrap();
+  assert_eq!(fs.hard_link("memory:///sym", "memory:///sym_hl").await.unwrap_err().code, FsErrorCode::NotSupported);
+  assert_eq!(fs.hard_link("memory:///c.txt", "mem2:///x.txt").await.unwrap_err().code, FsErrorCode::CrossesDevices);
+  assert_eq!(fs.hard_link("memory:///c.txt", "memory://other-host/x.txt").await.unwrap_err().code, FsErrorCode::CrossesDevices);
+
+  // Policy: read-only source cannot be hard-linked into writable destination.
+  fs.mkdir_all("memory:///ro").await.unwrap();
+  fs.mkdir_all("memory:///rw").await.unwrap();
+  fs.write_file("memory:///ro/src.txt", "secret").await.unwrap();
+  let scoped = fs.with_intercept(FsIntercept::allow("memory:///ro/", FsPermissionSet::READ).with_rule("memory:///rw/", FsPermissionSet::READ | FsPermissionSet::WRITE)).unwrap();
+  assert_eq!(scoped.hard_link("memory:///ro/src.txt", "memory:///rw/esc.txt").await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+  // Quota accounting: hard_link charges 0 extra bytes and +1 entry; bytes freed only when nlink reaches 0.
+  let qfs = Fs::new();
+  let _qm = qfs.mount("qm:", Arc::new(MemoryFs::new().with_max_total_bytes(16).with_max_entries(4))).unwrap();
+  qfs.write_file("qm:///f1", "123456789012").await.unwrap(); // 12 bytes, 1 entry
+  qfs.hard_link("qm:///f1", "qm:///f2").await.unwrap(); // still 12 bytes, 2 entries
+  qfs.hard_link("qm:///f1", "qm:///f3").await.unwrap(); // 3 entries
+  qfs.hard_link("qm:///f1", "qm:///f4").await.unwrap(); // 4 entries
+  assert!(qfs.hard_link("qm:///f1", "qm:///f5").await.is_err()); // exceeds max_entries
+  qfs.remove("qm:///f1").await.unwrap();
+  qfs.remove("qm:///f2").await.unwrap();
+  qfs.remove("qm:///f3").await.unwrap();
+  // f4 still holds the 12-byte inode, so writing 10 bytes must exceed max_total_bytes (16).
+  assert!(qfs.write_file("qm:///other", "0123456789").await.is_err());
+  qfs.remove("qm:///f4").await.unwrap(); // last link unlinked -> 12 bytes freed
+  qfs.write_file("qm:///other", "0123456789abcdef").await.unwrap(); // 16 bytes now fits
+}
