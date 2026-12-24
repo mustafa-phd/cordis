@@ -10,7 +10,7 @@ repository.workspace = true
 [dependencies]
 base64 = { workspace = true }
 bytes = { workspace = true }
-cordis-integrity = { path = "../cordis-integrity" }
+cordis-integrity = { path = "../cordis-integrity", default-features = false }
 futures-util = { workspace = true }
 memchr = { workspace = true }
 serde = { workspace = true }
