@@ -1198,51 +1198,57 @@ fn deep_html_node_and_html_iterative_conversion_render_and_drop() {
 
 #[test]
 fn rfc8288_link_header_formatting_and_injection_rejection() {
-  assert_eq!(HeadElement::Link { rel: "stylesheet".into(), href: "/assets/app.css".into() }.to_link_header().as_deref(), Some("</assets/app.css>; rel=preload; as=style"));
-  assert_eq!(HeadElement::Link { rel: "MODULEPRELOAD".into(), href: "/assets/app.js".into() }.to_link_header().as_deref(), Some("</assets/app.js>; rel=modulepreload"));
-  assert_eq!(
-    HeadElement::Preload { href: "/fonts/inter.woff2".into(), as_type: "font".into(), crossorigin: Some("anonymous".into()) }.to_link_header().as_deref(),
-    Some("</fonts/inter.woff2>; rel=preload; as=font; crossorigin=anonymous")
-  );
-  assert_eq!(
-    HeadElement::Preload { href: "/img/hero.webp".into(), as_type: "IMAGE".into(), crossorigin: Some("".into()) }.to_link_header().as_deref(),
-    Some("</img/hero.webp>; rel=preload; as=image; crossorigin")
-  );
-  assert_eq!(
-    HeadElement::Preload { href: "/data/init.bin".into(), as_type: "fetch".into(), crossorigin: Some("use-credentials".into()) }.to_link_header().as_deref(),
-    Some("</data/init.bin>; rel=preload; as=fetch; crossorigin=use-credentials")
-  );
-  assert_eq!(HeadElement::Link { rel: "canonical".into(), href: "/home".into() }.to_link_header(), None);
-  assert_eq!(HeadElement::Meta { name: "description".into(), content: "hi".into() }.to_link_header(), None);
+  for (el, expected) in [
+    (HeadElement::Link { rel: "stylesheet".into(), href: "/assets/app.css".into() }, Some("</assets/app.css>; rel=preload; as=style")),
+    (HeadElement::Link { rel: "MODULEPRELOAD".into(), href: "/assets/app.js".into() }, Some("</assets/app.js>; rel=modulepreload")),
+    (
+      HeadElement::Preload { href: "/fonts/inter.woff2".into(), as_type: "font".into(), crossorigin: Some("anonymous".into()) },
+      Some("</fonts/inter.woff2>; rel=preload; as=font; crossorigin=anonymous"),
+    ),
+    (HeadElement::Preload { href: "/img/hero.webp".into(), as_type: "IMAGE".into(), crossorigin: Some("".into()) }, Some("</img/hero.webp>; rel=preload; as=image; crossorigin")),
+    (
+      HeadElement::Preload { href: "/data/init.bin".into(), as_type: "fetch".into(), crossorigin: Some("use-credentials".into()) },
+      Some("</data/init.bin>; rel=preload; as=fetch; crossorigin=use-credentials"),
+    ),
+    (HeadElement::Link { rel: "canonical".into(), href: "/home".into() }, None),
+    (HeadElement::Meta { name: "description".into(), content: "hi".into() }, None),
+  ] {
+    assert_eq!(el.to_link_header().as_deref(), expected);
+  }
 
   for bad_href in [
     "/a.css\r\nX-Injected: 1", "/a.css\nSet-Cookie: a=b", "/a.css\x00evil", "/a.css>; rel=evil", "/a.css<tag>", "/a.css, </evil.js>; rel=preload", "/a.css; as=script", "/a\"b.css", "/a b.css",
     "/\\evil.example/a.css", "//evil.example/a.css", "https://evil.example/a.css", "http://evil.example/a.css", "javascript:alert(1)", "data:text/css,body{}", "relative/app.css",
   ] {
-    assert_eq!(format_link_header(bad_href, "stylesheet", None, None), None, "stylesheet must reject {bad_href:?}");
-    assert_eq!(format_link_header(bad_href, "modulepreload", None, None), None, "modulepreload must reject {bad_href:?}");
-    assert_eq!(format_link_header(bad_href, "preload", Some("font"), Some("anonymous")), None, "preload must reject {bad_href:?}");
+    for (rel, as_type, crossorigin) in [("stylesheet", None, None), ("modulepreload", None, None), ("preload", Some("font"), Some("anonymous"))] {
+      assert_eq!(format_link_header(bad_href, rel, as_type, crossorigin), None, "{rel} must reject {bad_href:?}");
+    }
   }
-  assert_eq!(format_link_header("/ok.js", "preload", Some("script"), None), None);
-  assert_eq!(format_link_header("/ok.woff2", "preload", Some("font"), Some("anonymous; evil=1")), None);
-  assert_eq!(format_link_header("/ok.woff2", "preload", None, None), None);
+  for (href, as_type, crossorigin) in [("/ok.js", Some("script"), None), ("/ok.woff2", Some("font"), Some("anonymous; evil=1")), ("/ok.woff2", None, None)] {
+    assert_eq!(format_link_header(href, "preload", as_type, crossorigin), None);
+  }
 }
 
 #[test]
 fn brace_aware_scanner_and_dom_id_helpers() {
   use cordis_ssr::{AttrScanError, TagOpenError, find_closing_brace, is_dom_id_attr, scan_html_attr_with, scan_tag_open_with, scan_unquoted_bytes};
 
-  assert!(is_dom_id_attr("id") && is_dom_id_attr("ID") && is_dom_id_attr("name") && is_dom_id_attr("Name"));
-  assert!(!is_dom_id_attr("class") && !is_dom_id_attr("data-id") && !is_dom_id_attr("id-x"));
+  for (name, expected) in [("id", true), ("ID", true), ("name", true), ("Name", true), ("class", false), ("data-id", false), ("id-x", false)] {
+    assert_eq!(is_dom_id_attr(name), expected);
+  }
 
   assert_eq!(scan_unquoted_bytes(b"\"a/b\" // c", |i, b| b == b'/' && b"\"a/b\" // c".get(i + 1) == Some(&b'/')), Some(6));
   assert_eq!(find_closing_brace("a + { b: \"}\" } } tail"), Some(15));
   assert_eq!(find_closing_brace("unclosed { brace"), None);
 
-  assert_eq!(scan_tag_open_with(" x={a > b ? \"}\" : \"c\"} />rest", Some(find_closing_brace)), Ok((" x={a > b ? \"}\" : \"c\"} ", "rest", true)));
-  assert_eq!(scan_tag_open_with(" x=\"unclosed", Some(find_closing_brace)), Err(TagOpenError::UnclosedQuote(3)));
-  assert_eq!(scan_tag_open_with(" x={unbalanced", Some(find_closing_brace)), Err(TagOpenError::UnbalancedBrace(3)));
-  assert_eq!(scan_tag_open_with(" x={ok}", Some(find_closing_brace)), Err(TagOpenError::UnclosedTag));
+  for (input, expected) in [
+    (" x={a > b ? \"}\" : \"c\"} />rest", Ok((" x={a > b ? \"}\" : \"c\"} ", "rest", true))),
+    (" x=\"unclosed", Err(TagOpenError::UnclosedQuote(3))),
+    (" x={unbalanced", Err(TagOpenError::UnbalancedBrace(3))),
+    (" x={ok}", Err(TagOpenError::UnclosedTag)),
+  ] {
+    assert_eq!(scan_tag_open_with(input, Some(find_closing_brace)), expected);
+  }
 
   let s = "a={1 + 2} b=\"x\" c";
   let a = scan_html_attr_with(s, 0, s.len(), |sl, q| if q { Ok(Some(1)) } else { find_closing_brace(&sl[1..]).map(|r| Some(2 + r)).ok_or(()) }).unwrap().unwrap();
@@ -1251,10 +1257,14 @@ fn brace_aware_scanner_and_dom_id_helpers() {
   assert_eq!((b.name, b.val, b.next), ("b", Some((12, Some('"'), 13, 14)), 15));
   let c = scan_html_attr_with(s, 16, s.len(), |_, _| Ok(Some(1))).unwrap().unwrap();
   assert_eq!((c.name, c.val, c.next), ("c", None, 17));
-  assert_eq!(scan_html_attr_with("a=", 0, 2, |_, _| Ok(Some(1))), Err(AttrScanError::MissingValue(2)));
-  assert_eq!(scan_html_attr_with("a=x\"y", 0, 5, |_, _| Ok(Some(1))), Err(AttrScanError::UnquotedQuote(3)));
-  assert_eq!(scan_html_attr_with("a=\"unclosed", 0, 11, |_, _| Ok(Some(1))), Err(AttrScanError::UnclosedQuote(2)));
-  assert_eq!(scan_html_attr_with("a={bad", 0, 6, |_, _| Err(())), Err(AttrScanError::UnbalancedBrace(2)));
+  for (input, ok_cb, expected) in [
+    ("a=", true, Err(AttrScanError::MissingValue(2))),
+    ("a=x\"y", true, Err(AttrScanError::UnquotedQuote(3))),
+    ("a=\"unclosed", true, Err(AttrScanError::UnclosedQuote(2))),
+    ("a={bad", false, Err(AttrScanError::UnbalancedBrace(2))),
+  ] {
+    assert_eq!(scan_html_attr_with(input, 0, input.len(), |_, _| if ok_cb { Ok(Some(1)) } else { Err(()) }), expected);
+  }
 }
 
 #[test]

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis_logger::{
@@ -251,34 +251,20 @@ fn rotation_policy_parse_and_display() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "../../../tests/common_temp_dir.rs"]
+mod common_temp_dir;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod native {
+  use super::common_temp_dir::TempDir;
   use super::*;
-  use std::path::{Path, PathBuf};
+  use std::path::Path;
   use std::sync::{Barrier, mpsc};
   use std::time::Duration;
 
   use cordis_logger::{FileExporter, FileExporterConfig};
 
   const DAY_MS: u64 = 86_400_000;
-
-  struct TempDir(PathBuf);
-  impl TempDir {
-    fn new(prefix: &str) -> Self {
-      static NEXT: AtomicUsize = AtomicUsize::new(1);
-      let path = std::env::temp_dir().join(format!("cordis-logger-{prefix}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-      let _ = std::fs::remove_dir_all(&path);
-      std::fs::create_dir_all(&path).unwrap();
-      Self(path)
-    }
-    fn path(&self) -> &Path {
-      &self.0
-    }
-  }
-  impl Drop for TempDir {
-    fn drop(&mut self) {
-      let _ = std::fs::remove_dir_all(&self.0);
-    }
-  }
 
   fn list_rotated(dir: &Path, prefix: &str) -> Vec<String> {
     let mut out: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(prefix)).collect();

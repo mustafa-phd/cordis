@@ -1259,39 +1259,52 @@ async fn deferred_head_waves_dedupe_and_chunk_ordering() {
 #[tokio::test(start_paused = true)]
 async fn head_suspense_overrides_errors_and_timeouts() {
   // Suspense inside <head> + body Html::Head override, nested in <title>, errors & timeouts
-  let make_head_susp = || {
-    doc(
-      [h("title").text("Init"), h("meta").attr("charset", "utf-8"), suspense(meta("s", "loading"), async { meta("s", "ready") }), meta("after", "1")],
-      [Html::Head(vec![h("title").text("Overridden"), meta("extra", "2")]), h("main").text("ok")],
-    )
-  };
-  let exp_hs = "<!doctype html><html lang=\"en\"><head><title>Init</title><meta charset=\"utf-8\"><meta name=\"s\" content=\"ready\"><meta name=\"after\" content=\"1\"><meta name=\"extra\" content=\"2\"></head><body><main>ok</main></body></html>";
-  assert_eq!(render_to_string(make_head_susp()).await, exp_hs);
-  assert_eq!(collect_stream_str(make_head_susp(), Some(in_order_opts(ErrorMode::Fallback))).await, exp_hs);
-
-  let make_nested_title = || doc([h("title").child(suspense("loading", async { Html::from("Async Title") }))], [h("p").text("body")]);
-  assert_eq!(render_to_string(make_nested_title()).await, "<!doctype html><html lang=\"en\"><head><title>Async Title</title></head><body><p>body</p></body></html>");
-
-  let make_hoisted_susp = || {
-    doc(
-      [h("title").text("Old"), h("meta").attr("charset", "utf-8")],
-      [Html::Head(vec![h("title").child(suspense("loading", async { Html::from("Hoisted Async") })), meta("extra", "yes")]), h("main").text("sync-body")],
-    )
-  };
-  let exp_hoisted = "<!doctype html><html lang=\"en\"><head><title>Old</title><meta charset=\"utf-8\"><meta name=\"extra\" content=\"yes\"></head><body><main>sync-body</main></body></html>";
-  assert_eq!(render_to_string(make_hoisted_susp()).await, exp_hoisted);
-  assert_eq!(collect_stream_str(make_hoisted_susp(), Some(in_order_opts(ErrorMode::Fallback))).await, exp_hoisted);
+  for (make_tree, check_io, expected) in [
+    (
+      (|| {
+        doc(
+          [h("title").text("Init"), h("meta").attr("charset", "utf-8"), suspense(meta("s", "loading"), async { meta("s", "ready") }), meta("after", "1")],
+          [Html::Head(vec![h("title").text("Overridden"), meta("extra", "2")]), h("main").text("ok")],
+        )
+      }) as fn() -> Html,
+      true,
+      "<!doctype html><html lang=\"en\"><head><title>Init</title><meta charset=\"utf-8\"><meta name=\"s\" content=\"ready\"><meta name=\"after\" content=\"1\"><meta name=\"extra\" content=\"2\"></head><body><main>ok</main></body></html>",
+    ),
+    (
+      || doc([h("title").child(suspense("loading", async { Html::from("Async Title") }))], [h("p").text("body")]),
+      false,
+      "<!doctype html><html lang=\"en\"><head><title>Async Title</title></head><body><p>body</p></body></html>",
+    ),
+    (
+      || {
+        doc(
+          [h("title").text("Old"), h("meta").attr("charset", "utf-8")],
+          [Html::Head(vec![h("title").child(suspense("loading", async { Html::from("Hoisted Async") })), meta("extra", "yes")]), h("main").text("sync-body")],
+        )
+      },
+      true,
+      "<!doctype html><html lang=\"en\"><head><title>Old</title><meta charset=\"utf-8\"><meta name=\"extra\" content=\"yes\"></head><body><main>sync-body</main></body></html>",
+    ),
+    (
+      || doc([try_suspense_with_fallback(h("title").text("w"), Some(h("title").text("FB")), async { Err::<Html, _>("head-boom") })], [h("p").text("ok")]),
+      false,
+      "<!doctype html><html lang=\"en\"><head><title>FB</title></head><body><p>ok</p></body></html>",
+    ),
+  ] {
+    assert_eq!(render_to_string(make_tree()).await, expected);
+    if check_io {
+      assert_eq!(collect_stream_str(make_tree(), Some(in_order_opts(ErrorMode::Fallback))).await, expected);
+    }
+  }
 
   let make_fail_head = || doc([try_suspense_with_fallback(h("title").text("w"), Some(h("title").text("FB")), async { Err::<Html, _>("head-boom") })], [h("p").text("ok")]);
-  assert_eq!(render_to_string(make_fail_head()).await, "<!doctype html><html lang=\"en\"><head><title>FB</title></head><body><p>ok</p></body></html>");
   assert_eq!(render_to_string_with_options(make_fail_head(), &in_order_opts(ErrorMode::Strict)).await.unwrap_err(), SsrError::Deferred("head-boom".into()));
   let mut shs = render_stream_with_options(make_fail_head(), in_order_opts(ErrorMode::Strict));
   assert_eq!(next_err(&mut shs).await, SsrError::Deferred("head-boom".into()));
   assert!(shs.next().await.is_none());
 
   let make_hoisted_err = || doc([h("title").text("Old")], [Html::Head(vec![try_suspense("w", async { Err::<Html, _>("hoisted-boom") })]), h("p").text("ok")]);
-  let mut hes = render_stream_with_options(make_hoisted_err(), in_order_opts(ErrorMode::Strict));
-  assert_eq!(next_err(&mut hes).await, SsrError::Deferred("hoisted-boom".into()));
+  assert_eq!(next_err(&mut render_stream_with_options(make_hoisted_err(), in_order_opts(ErrorMode::Strict))).await, SsrError::Deferred("hoisted-boom".into()));
 
   let make_stalled_head = || doc([suspense(h("title").text("w"), async { std::future::pending::<Html>().await })], [h("p").text("b")]);
   let to_io = opts(StreamingMode::InOrder, ErrorMode::Strict, Some(Duration::from_millis(20)), None);
@@ -1611,11 +1624,10 @@ async fn in_order_streaming_defers_island_runtime_until_final_chunk() {
   open_gate();
   let c2 = next_ok(&mut stream).await;
   assert!(stream.next().await.is_none());
-  assert!(c2.contains("data-cordis-island=\"ChunkTwo\""));
-  assert!(c2.contains("data-cordis-margin=\"150px\""));
-  assert!(c2.contains("<div><span>parsed-child</span></div></cordis-island>"));
+  for needle in ["data-cordis-island=\"ChunkTwo\"", "data-cordis-margin=\"150px\"", "<div><span>parsed-child</span></div></cordis-island>", expected_open] {
+    assert!(c2.contains(needle), "missing {needle} in final chunk");
+  }
   assert_eq!(c2.matches(ISLAND_RUNTIME_MARKER).count(), 1, "final chunk must emit island runtime once");
-  assert!(c2.contains(expected_open), "final chunk must preserve escaped CSP nonce");
   assert!(c2.find(ISLAND_RUNTIME_MARKER).unwrap() < c2.find("</body></html>").unwrap());
 
   // Fragment ending with an empty Suspense after an earlier island must still emit the runtime at completion.
@@ -1963,63 +1975,48 @@ fn response_meta_indexed_replace_multi_append_and_equality() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn streaming_output_byte_and_suspense_fanout_caps_across_modes() {
-  // 1. Output byte cap in render_to_string_with_options, InOrder, and OutOfOrder (even in Fallback mode)
-  let big_opts = RenderOptions::new().with_max_output_bytes(Some(64));
-  assert!(matches!(render_to_string_with_options(h("p").text("x".repeat(128)), &big_opts).await, Err(SsrError::Limit(_))));
-
-  let mut ooo_big = render_stream_with_options(h("p").text("x".repeat(128)), big_opts.clone());
-  assert!(matches!(next_err(&mut ooo_big).await, SsrError::Limit(_)));
-  assert!(ooo_big.next().await.is_none());
-
-  let mut io_big = render_stream_with_options(h("p").text("x".repeat(128)), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(64)));
-  assert!(matches!(next_err(&mut io_big).await, SsrError::Limit(_)));
-  assert!(io_big.next().await.is_none());
-
-  // Deferred chunk exceeding cumulative max_output_bytes in InOrder & OutOfOrder
-  let make_deferred_big = || h("div").child(suspense("wait", async { h("p").text("y".repeat(256)) }));
-  let mut io_def = render_stream_with_options(make_deferred_big(), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(64)));
-  let _prefix = next_ok(&mut io_def).await;
-  assert!(matches!(next_err(&mut io_def).await, SsrError::Limit(_)));
-  assert!(io_def.next().await.is_none());
-
-  let mut ooo_def = render_stream_with_options(make_deferred_big(), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_max_output_bytes(Some(3000)));
-  let _shell = next_ok(&mut ooo_def).await;
-  // Shell is ~2.1 KiB; deferred chunk with 2 KiB payload pushes past 3000 bytes
-  let mut ooo_def2 =
-    render_stream_with_options(h("div").child(suspense("w", async { h("p").text("z".repeat(2048)) })), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_max_output_bytes(Some(3000)));
-  let _shell2 = next_ok(&mut ooo_def2).await;
-  assert!(matches!(next_err(&mut ooo_def2).await, SsrError::Limit(_)));
-  assert!(ooo_def2.next().await.is_none());
-
-  // 2. Suspense boundary fan-out cap (flat & nested) across all modes
-  let make_fanout = || {
-    let mut d = h("div");
-    for i in 0..5 {
-      d = d.child(suspense(format!("fb-{i}"), async move { h("span").text(format!("s-{i}")) }));
+  async fn assert_stream_limit(tree: Html, o: RenderOptions, skip_first: bool) {
+    let mut s = render_stream_with_options(tree, o);
+    if skip_first {
+      let _ = next_ok(&mut s).await;
     }
-    d
-  };
-  let cap_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_max_suspense_boundaries(Some(3));
-  assert!(matches!(render_to_string_with_options(make_fanout(), &cap_opts).await, Err(SsrError::Limit(_))));
-  let mut ooo_fan = render_stream_with_options(make_fanout(), cap_opts.clone());
-  assert!(matches!(next_err(&mut ooo_fan).await, SsrError::Limit(_)));
-  let mut io_fan = render_stream_with_options(make_fanout(), in_order_opts(ErrorMode::Fallback).with_max_suspense_boundaries(Some(3)));
-  assert!(matches!(next_err(&mut io_fan).await, SsrError::Limit(_)));
+    assert!(matches!(next_err(&mut s).await, SsrError::Limit(_)));
+    assert!(s.next().await.is_none());
+  }
 
-  // Nested fan-out: 1 outer + 2 inner = 3 boundaries > cap of 2
+  let make_fanout = || (0..5).fold(h("div"), |d, i| d.child(suspense(format!("fb-{i}"), async move { h("span").text(format!("s-{i}")) })));
   let make_nested_fanout = || h("div").child(suspense("outer", async { fragment([suspense("i1", async { h("b").text("1") }), suspense("i2", async { h("b").text("2") })]) }));
-  assert!(matches!(
-    render_to_string_with_options(make_nested_fanout(), &RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_max_suspense_boundaries(Some(2))).await,
-    Err(SsrError::Limit(_))
-  ));
-  let mut ooo_nested = render_stream_with_options(make_nested_fanout(), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_max_suspense_boundaries(Some(2)));
-  let _ = next_ok(&mut ooo_nested).await;
-  assert!(matches!(next_err(&mut ooo_nested).await, SsrError::Limit(_)));
+
+  let big_opts = RenderOptions::new().with_max_output_bytes(Some(64));
+  let no_nonce = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled);
+  let cap3_opts = no_nonce.clone().with_max_suspense_boundaries(Some(3));
+  let cap2_opts = no_nonce.clone().with_max_suspense_boundaries(Some(2));
+
+  // Buffered limit rejections (output byte cap, flat fan-out, nested fan-out)
+  for (tree, o) in [(h("p").text("x".repeat(128)), &big_opts), (make_fanout(), &cap3_opts), (make_nested_fanout(), &cap2_opts)] {
+    assert!(matches!(render_to_string_with_options(tree, o).await, Err(SsrError::Limit(_))));
+  }
+
+  // Shell under 3000-byte cap succeeds for small deferred payload
+  let mut ooo_def = render_stream_with_options(h("div").child(suspense("wait", async { h("p").text("y".repeat(256)) })), no_nonce.clone().with_max_output_bytes(Some(3000)));
+  let _shell = next_ok(&mut ooo_def).await;
+
+  // Streaming limit rejections across OutOfOrder & InOrder (initial & deferred chunks, flat & nested fan-out)
+  for (tree, o, skip_first) in [
+    (h("p").text("x".repeat(128)), big_opts, false),
+    (h("p").text("x".repeat(128)), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(64)), false),
+    (h("div").child(suspense("wait", async { h("p").text("y".repeat(256)) })), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(64)), true),
+    (h("div").child(suspense("w", async { h("p").text("z".repeat(2048)) })), no_nonce.with_max_output_bytes(Some(3000)), true),
+    (make_fanout(), cap3_opts, false),
+    (make_fanout(), in_order_opts(ErrorMode::Fallback).with_max_suspense_boundaries(Some(3)), false),
+    (make_nested_fanout(), cap2_opts, true),
+  ] {
+    assert_stream_limit(tree, o, skip_first).await;
+  }
 
   // for_request preserves configured caps
   let req_opts = RenderOptions::new().with_max_output_bytes(Some(1024)).with_max_suspense_boundaries(Some(8)).for_request();
-  assert_eq!(req_opts.max_output_bytes, Some(1024));
-  assert_eq!(req_opts.max_suspense_boundaries, Some(8));
+  assert_eq!((req_opts.max_output_bytes, req_opts.max_suspense_boundaries), (Some(1024), Some(8)));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2069,18 +2066,18 @@ async fn head_element_opengraph_charset_http_equiv_and_preload_dedup_and_streami
   let deferred = next_ok(&mut stream).await;
   assert!(stream.next().await.is_none());
 
-  assert_eq!(shell.matches("charset=").count(), 1);
-  assert!(shell.contains(r#"<meta charset="iso-8859-1">"#));
+  for needle in ["charset=", "x-ua-compatible", "/font.woff2"] {
+    assert_eq!(shell.matches(needle).count(), 1, "expected single {needle} in shell");
+  }
   assert_eq!(shell.matches("og:title").count() + shell.matches("OG:TITLE").count(), 1);
-  assert!(shell.contains(r#"<meta property="og:title" content="Shell OG">"#));
-  assert_eq!(shell.matches("x-ua-compatible").count(), 1);
-  assert!(shell.contains(r#"<meta http-equiv="x-ua-compatible" content="IE=10">"#));
-  assert_eq!(shell.matches("/font.woff2").count(), 1);
-  assert!(shell.contains("http-equiv"));
+  for needle in [r#"<meta charset="iso-8859-1">"#, r#"<meta property="og:title" content="Shell OG">"#, r#"<meta http-equiv="x-ua-compatible" content="IE=10">"#, "http-equiv"] {
+    assert!(shell.contains(needle), "missing {needle} in shell");
+  }
   // Deferred chunk must omit duplicate /font.woff2 preload, emit new /hero.webp preload and content-language
   assert!(!deferred.contains("/font.woff2"));
-  assert!(deferred.contains(r#"<link rel="preload" href="/hero.webp" as="image">"#));
-  assert!(deferred.contains(r#"<meta http-equiv="content-language" content="en-US">"#));
+  for needle in [r#"<link rel="preload" href="/hero.webp" as="image">"#, r#"<meta http-equiv="content-language" content="en-US">"#] {
+    assert!(deferred.contains(needle), "missing {needle} in deferred chunk");
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2268,23 +2265,15 @@ async fn automatic_rfc8288_link_header_synthesis_dedup_limits_and_toggle() {
   let _ = render_to_string_with_options(make_page(), &buf_opts).await.expect("buffered render");
   assert_eq!(buf_opts.response.headers(), expected_links);
 
-  // 2. OutOfOrder streaming populates Link headers immediately during initial head assembly before polling.
-  let ooo_opts = RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled);
-  let ooo_resp = ooo_opts.response.clone();
-  let mut ooo_stream = render_stream_with_options(make_page(), ooo_opts);
-  assert_eq!(ooo_resp.headers(), expected_links);
-  while let Some(res) = ooo_stream.next().await {
-    res.expect("ooo chunk");
-  }
-
-  // 3. InOrder streaming populates Link headers immediately during initial head assembly before polling.
-  let mut io_opts = in_order_opts(ErrorMode::Fallback);
-  let io_resp = io_opts.response.clone();
-  io_opts.emit_link_headers = true;
-  let mut io_stream = render_stream_with_options(make_page(), io_opts);
-  assert_eq!(io_resp.headers(), expected_links);
-  while let Some(res) = io_stream.next().await {
-    res.expect("io chunk");
+  // 2. OutOfOrder & InOrder streaming populate Link headers immediately during initial head assembly before polling.
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let o = opts(mode, ErrorMode::Fallback, None, None).with_emit_link_headers(true);
+    let resp = o.response.clone();
+    let mut stream = render_stream_with_options(make_page(), o);
+    assert_eq!(resp.headers(), expected_links, "{mode:?}");
+    while let Some(res) = stream.next().await {
+      res.expect("stream chunk");
+    }
   }
 
   // 4. emit_link_headers = false suppresses Link header synthesis.
@@ -2554,19 +2543,18 @@ fn ergonomic_island_head_attr_and_render_options_builders_and_response_headers()
     h("body").children([cordis_ssr::head([cordis_ssr::meta("robots", "index")]), counter, idle_island, media_island, only_island, load_island, only_plain, h("input").attr("required", "")]),
   );
   let html = render_sync(page);
-  assert!(html.contains(r#"<meta charset="utf-8"><title>Builders</title><meta name="description" content="desc"><meta property="og:title" content="OG">"#));
-  assert!(html.contains(r#"<link rel="canonical" href="/home"><link rel="stylesheet" href="/app.css">"#));
-  assert!(html.contains(r#"<script src="/legacy.js"></script><script type="module" src="/app.mjs"></script>"#));
-  assert!(html.contains(r#"<script id="state" type="application/json">{"x":"\u003c/script\u003e\u0026"}</script>"#));
-  assert!(html.contains(r#"<meta name="robots" content="index"></head>"#));
-  assert!(html.contains(r#"data-cordis-island="Counter" data-cordis-client="visible" data-cordis-margin="100px""#));
-  assert!(html.contains(r#"<button disabled="" data-k="v">7</button></cordis-island>"#));
-  assert!(html.contains(r#"data-cordis-island="Clock" data-cordis-client="idle""#));
-  assert!(html.contains(r#"data-cordis-island="Chart" data-cordis-client="media" data-cordis-media="(min-width: 600px)""#));
-  assert!(html.contains(r#"data-cordis-island="Editor" data-cordis-client="only" data-cordis-only="preact""#));
-  assert!(html.contains(r#"data-cordis-island="Nav" data-cordis-client="load""#));
-  assert!(html.contains(r#"data-cordis-island="Modal" data-cordis-client="only""#));
-  assert!(html.contains(r#"<input required="">"#) && !html.contains("checked="));
+  for needle in [
+    r#"<meta charset="utf-8"><title>Builders</title><meta name="description" content="desc"><meta property="og:title" content="OG">"#,
+    r#"<link rel="canonical" href="/home"><link rel="stylesheet" href="/app.css">"#, r#"<script src="/legacy.js"></script><script type="module" src="/app.mjs"></script>"#,
+    r#"<script id="state" type="application/json">{"x":"\u003c/script\u003e\u0026"}</script>"#, r#"<meta name="robots" content="index"></head>"#,
+    r#"data-cordis-island="Counter" data-cordis-client="visible" data-cordis-margin="100px""#, r#"<button disabled="" data-k="v">7</button></cordis-island>"#,
+    r#"data-cordis-island="Clock" data-cordis-client="idle""#, r#"data-cordis-island="Chart" data-cordis-client="media" data-cordis-media="(min-width: 600px)""#,
+    r#"data-cordis-island="Editor" data-cordis-client="only" data-cordis-only="preact""#, r#"data-cordis-island="Nav" data-cordis-client="load""#,
+    r#"data-cordis-island="Modal" data-cordis-client="only""#, r#"<input required="">"#,
+  ] {
+    assert!(html.contains(needle), "missing {needle}");
+  }
+  assert!(!html.contains("checked="));
 
   // Verify postcard props round-trip from rendered data-cordis-props attribute
   let marker = "data-cordis-island=\"Counter\" data-cordis-client=\"visible\" data-cordis-margin=\"100px\" data-cordis-props=\"";
@@ -2575,80 +2563,58 @@ fn ergonomic_island_head_attr_and_render_options_builders_and_response_headers()
   let raw_bytes = base64::engine::general_purpose::STANDARD.decode(&html[start..end]).expect("base64");
   assert_eq!(decode_postcard::<CounterProps>(&raw_bytes, 1024).expect("postcard"), props);
 
+  fn collect_applied_headers(ropts: &RenderOptions) -> (u16, Vec<(String, String)>) {
+    let mut status = 200u16;
+    let hdrs: std::cell::RefCell<Vec<(String, String)>> = std::cell::RefCell::new(Vec::new());
+    ropts.apply_response_headers(
+      |s| status = s,
+      |k| hdrs.borrow().iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k)),
+      |k, v| {
+        let mut h = hdrs.borrow_mut();
+        h.retain(|(hk, _)| !hk.eq_ignore_ascii_case(k));
+        h.push((k.to_ascii_lowercase(), v.to_owned()));
+      },
+      |k, v| hdrs.borrow_mut().push((k.to_ascii_lowercase(), v.to_owned())),
+    );
+    (status, hdrs.into_inner())
+  }
+
   // RenderOptions fluent setters + shared apply_response_headers
   let meta_resp = ResponseMeta::new();
-  assert!(meta_resp.set_status(201));
-  assert!(meta_resp.insert_header("x-custom", "yes"));
-  assert!(meta_resp.append_header("set-cookie", "a=1"));
-  assert!(meta_resp.append_header("set-cookie", "b=2"));
+  assert!(meta_resp.set_status(201) && meta_resp.insert_header("x-custom", "yes") && meta_resp.append_header("set-cookie", "a=1") && meta_resp.append_header("set-cookie", "b=2"));
   let ropts = RenderOptions::new()
     .with_streaming_mode(StreamingMode::InOrder)
     .with_boundary_timeout(Some(Duration::from_secs(3)))
     .with_render_timeout(Some(Duration::from_secs(10)))
     .with_nonce("nonceABC_123")
     .with_response_meta(meta_resp);
-  assert_eq!(ropts.streaming_mode, StreamingMode::InOrder);
-  assert_eq!(ropts.boundary_timeout, Some(Duration::from_secs(3)));
-  assert_eq!(ropts.render_timeout, Some(Duration::from_secs(10)));
+  assert_eq!((ropts.streaming_mode, ropts.boundary_timeout, ropts.render_timeout), (StreamingMode::InOrder, Some(Duration::from_secs(3)), Some(Duration::from_secs(10))));
 
-  let mut status = 200u16;
-  let hdrs: std::cell::RefCell<Vec<(String, String)>> = std::cell::RefCell::new(Vec::new());
-  ropts.apply_response_headers(
-    |s| status = s,
-    |k| hdrs.borrow().iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k)),
-    |k, v| {
-      let mut h = hdrs.borrow_mut();
-      h.retain(|(hk, _)| !hk.eq_ignore_ascii_case(k));
-      h.push((k.to_ascii_lowercase(), v.to_owned()));
-    },
-    |k, v| hdrs.borrow_mut().push((k.to_ascii_lowercase(), v.to_owned())),
-  );
-  let hdrs = hdrs.into_inner();
+  let (status, hdrs) = collect_applied_headers(&ropts);
   assert_eq!(status, 201);
   assert!(ropts.response.is_sealed());
-  assert!(hdrs.contains(&("x-custom".into(), "yes".into())));
-  assert!(hdrs.contains(&("set-cookie".into(), "a=1".into())));
-  assert!(hdrs.contains(&("set-cookie".into(), "b=2".into())));
-  assert!(hdrs.contains(&("content-security-policy".into(), "script-src 'nonce-nonceABC_123'".into())));
-  assert!(hdrs.contains(&("content-type".into(), "text/html; charset=utf-8".into())));
-  assert!(hdrs.contains(&("x-content-type-options".into(), "nosniff".into())));
-  assert!(hdrs.contains(&("cache-control".into(), "no-store".into())));
+  for (k, v) in [
+    ("x-custom", "yes"),
+    ("set-cookie", "a=1"),
+    ("set-cookie", "b=2"),
+    ("content-security-policy", "script-src 'nonce-nonceABC_123'"),
+    ("content-type", "text/html; charset=utf-8"),
+    ("x-content-type-options", "nosniff"),
+    ("cache-control", "no-store"),
+  ] {
+    assert!(hdrs.contains(&(k.into(), v.into())), "missing header {k}: {v}");
+  }
 
   // Custom CSP header is preserved and not overwritten by nonce default
   let meta_custom_csp = ResponseMeta::new();
   assert!(meta_custom_csp.insert_header("Content-Security-Policy", "default-src 'self'"));
-  let ropts_csp = RenderOptions::new().with_nonce("nonceXYZ").with_response_meta(meta_custom_csp);
-  let hdrs2: std::cell::RefCell<Vec<(String, String)>> = std::cell::RefCell::new(Vec::new());
-  ropts_csp.apply_response_headers(
-    |_| {},
-    |k| hdrs2.borrow().iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k)),
-    |k, v| {
-      let mut h = hdrs2.borrow_mut();
-      h.retain(|(hk, _)| !hk.eq_ignore_ascii_case(k));
-      h.push((k.to_ascii_lowercase(), v.to_owned()));
-    },
-    |k, v| hdrs2.borrow_mut().push((k.to_ascii_lowercase(), v.to_owned())),
-  );
-  assert!(hdrs2.into_inner().contains(&("content-security-policy".into(), "default-src 'self'".into())));
+  let (_, hdrs2) = collect_applied_headers(&RenderOptions::new().with_nonce("nonceXYZ").with_response_meta(meta_custom_csp));
+  assert!(hdrs2.contains(&("content-security-policy".into(), "default-src 'self'".into())));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn foreign_content_font_annotation_xml_and_math_text_ip_reentry() {
-  let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled);
-  let collect_slot = |body: Html| {
-    let opts = opts.clone();
-    async move {
-      let html = Html::Element("html", vec![], vec![Html::Element("body", vec![], vec![suspense("fb", async move { body })])]);
-      render_stream_with_options(html, opts).collect::<Vec<_>>().await.into_iter().map(Result::unwrap).collect::<String>()
-    }
-  };
-  fn slot_body(s: &str) -> &str {
-    let a = s.find("<template id=\"cordis-c-0\" data-cordis-c=\"0\">").unwrap() + "<template id=\"cordis-c-0\" data-cordis-c=\"0\">".len();
-    let b = s.rfind("</template><script>$cordisRC(0)</script>").unwrap();
-    &s[a..b]
-  }
-
   for (payload, expected) in [
     // <font> without color/face/size stays in foreign content -> </template> escaped
     ("<svg><font><template>hi</template></font></svg>", "<svg><font><template>hi&lt;/template></font></svg>"),
@@ -2692,15 +2658,20 @@ async fn foreign_content_font_annotation_xml_and_math_text_ip_reentry() {
     ("<svg><math><mtext><template>hi</template></mtext></math></svg>", "<svg><math><mtext><template>hi&lt;/template></mtext></math></svg>"),
   ] {
     let chunk = collect_slot(raw(payload)).await;
-    assert_eq!(slot_body(&chunk), expected, "foreign breakout mismatch for {payload:?}");
+    assert_eq!(slot_template_body(&chunk), expected, "foreign breakout mismatch for {payload:?}");
     assert!(chunk.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
   }
 
   // Split-chunk attribute inspection across chunk boundaries
-  let split_font = collect_slot(fragment([raw("<svg><fo"), raw("nt co"), raw("lor=\"r"), raw("ed\"><template>ok</template></template>")])).await;
-  assert_eq!(slot_body(&split_font), "<svg><font color=\"red\"><template>ok</template>&lt;/template>");
-  let split_ann = collect_slot(fragment([raw("<math><annotation-"), raw("xml enco"), raw("ding=\"text/"), raw("html\"><template>ok</template></annotation-xml></math></template>")])).await;
-  assert_eq!(slot_body(&split_ann), "<math><annotation-xml encoding=\"text/html\"><template>ok</template></annotation-xml></math>&lt;/template>");
+  for (chunks, expected) in [
+    (["<svg><fo", "nt co", "lor=\"r", "ed\"><template>ok</template></template>"], "<svg><font color=\"red\"><template>ok</template>&lt;/template>"),
+    (
+      ["<math><annotation-", "xml enco", "ding=\"text/", "html\"><template>ok</template></annotation-xml></math></template>"],
+      "<math><annotation-xml encoding=\"text/html\"><template>ok</template></annotation-xml></math>&lt;/template>",
+    ),
+  ] {
+    assert_eq!(slot_template_body(&collect_slot(fragment(chunks.into_iter().map(raw))).await), expected);
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2708,132 +2679,114 @@ async fn foreign_content_font_annotation_xml_and_math_text_ip_reentry() {
 async fn late_hoisted_head_suspense_in_order_and_ooo_dedup() {
   // 1. InOrder: late-hoisted head block containing nested Suspense resolves rather than dropping the future,
   //    escapes </template> inside the late head template, and deduplicates against initial head keys.
-  let (tx_body, rx_body) = tokio::sync::oneshot::channel::<()>();
-  let (tx_head, rx_head) = tokio::sync::oneshot::channel::<()>();
-  let io_doc = Html::Element(
-    "html",
-    vec![],
-    vec![
-      Html::Element("head", vec![], vec![title("Initial Title"), meta("description", "initial")]),
-      Html::Element(
-        "body",
-        vec![],
-        vec![suspense("loading-body", async move {
-          let _ = rx_body.await;
-          fragment([
-            head([suspense("dropped-fb", async move {
-              let _ = rx_head.await;
-              fragment([meta("description", "duplicate-desc"), meta("author", "async-author"), raw("<!--</template>-->")])
-            })]),
-            h("p").text("body-done"),
-          ])
-        })],
-      ),
-    ],
+  let ((open_body, wait_body), (open_head, wait_head)) = (make_gate(), make_gate());
+  let io_doc = doc(
+    [title("Initial Title"), meta("description", "initial")],
+    [suspense("loading-body", async move {
+      wait_body.await;
+      fragment([
+        head([suspense("dropped-fb", async move {
+          wait_head.await;
+          fragment([meta("description", "duplicate-desc"), meta("author", "async-author"), raw("<!--</template>-->")])
+        })]),
+        h("p").text("body-done"),
+      ])
+    })],
   );
-  let io_opts = RenderOptions::new().with_streaming_mode(StreamingMode::InOrder).with_nonce("ioNonce1");
-  let mut io_stream = render_stream_with_options(io_doc, io_opts);
-  let first = io_stream.next().await.expect("initial shell chunk").unwrap();
+  let mut io_stream = render_stream_with_options(io_doc, in_order_opts(ErrorMode::Fallback).with_nonce("ioNonce1"));
+  let first = next_ok(&mut io_stream).await;
   assert!(first.contains("<title>Initial Title</title>") && first.contains("content=\"initial\""));
-  tx_body.send(()).unwrap();
-  tx_head.send(()).unwrap();
+  open_body();
+  open_head();
   let mut rest = String::new();
-  while let Some(c) = io_stream.next().await {
-    rest.push_str(&c.unwrap());
+  drain_stream(&mut io_stream, &mut rest).await;
+  for needle in ["name=\"author\" content=\"async-author\"", "<!--&lt;/template>-->", "$cordisRC(0)</script>", "<p>body-done</p>"] {
+    assert!(rest.contains(needle), "missing {needle} in {rest}");
   }
-  assert!(rest.contains("name=\"author\" content=\"async-author\""), "nested late-hoisted head Suspense must resolve: {rest}");
-  assert!(!rest.contains("dropped-fb"), "nested late-hoisted head Suspense must not fall back/drop future: {rest}");
-  assert!(!rest.contains("duplicate-desc"), "nested late-hoisted head Suspense must dedupe head keys: {rest}");
-  assert!(rest.contains("<!--&lt;/template>-->"), "late-hoisted head template must escape </template>: {rest}");
-  assert!(rest.contains("$cordisRC(0)</script>"));
-  assert!(rest.contains("<p>body-done</p>"));
+  for forbidden in ["dropped-fb", "duplicate-desc"] {
+    assert!(!rest.contains(forbidden), "unexpected {forbidden} in {rest}");
+  }
 
   // 2. OutOfOrder: nested head Suspense spawned inside an OOO slot is registered in head_slots for deduplication.
-  let ooo_doc = Html::Element(
-    "html",
-    vec![],
-    vec![
-      Html::Element("head", vec![], vec![title("Shell Title"), meta("description", "shell-desc")]),
-      Html::Element(
-        "body",
-        vec![],
-        vec![suspense("fb-outer", async move {
-          fragment([
-            head([suspense("fb-inner-head", async move { fragment([title("Duplicate OOO Title"), meta("description", "duplicate-ooo-desc"), meta("keywords", "unique-ooo")]) })]),
-            h("div").text("outer-done"),
-          ])
-        })],
-      ),
-    ],
+  let ooo_doc = doc(
+    [title("Shell Title"), meta("description", "shell-desc")],
+    [suspense("fb-outer", async move {
+      fragment([
+        head([suspense("fb-inner-head", async move { fragment([title("Duplicate OOO Title"), meta("description", "duplicate-ooo-desc"), meta("keywords", "unique-ooo")]) })]),
+        h("div").text("outer-done"),
+      ])
+    })],
   );
-  let ooo_opts = RenderOptions::new().with_streaming_mode(StreamingMode::OutOfOrder).with_nonce("oooNonce1");
-  let ooo_out = render_stream_with_options(ooo_doc, ooo_opts).collect::<Vec<_>>().await.into_iter().map(Result::unwrap).collect::<String>();
-  assert!(ooo_out.contains("<title>Shell Title</title>"));
-  assert!(!ooo_out.contains("Duplicate OOO Title"), "nested OOO head slot must dedupe title: {ooo_out}");
-  assert!(!ooo_out.contains("duplicate-ooo-desc"), "nested OOO head slot must dedupe meta description: {ooo_out}");
-  assert!(ooo_out.contains("name=\"keywords\" content=\"unique-ooo\""), "unique nested OOO head tag must be preserved: {ooo_out}");
+  let ooo_out = collect_stream_str(ooo_doc, Some(RenderOptions::new().with_streaming_mode(StreamingMode::OutOfOrder).with_nonce("oooNonce1"))).await;
+  assert!(ooo_out.contains("<title>Shell Title</title>") && ooo_out.contains("name=\"keywords\" content=\"unique-ooo\""));
+  assert!(!ooo_out.contains("Duplicate OOO Title") && !ooo_out.contains("duplicate-ooo-desc"));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn in_order_and_ooo_head_assembly_large_body_suspense_and_limits() {
+  async fn assert_all_modes_eq(make_doc: impl Fn() -> Html, base_opts: &RenderOptions) -> String {
+    let buffered = render_to_string_with_options(make_doc(), base_opts).await.unwrap();
+    for mode in [StreamingMode::InOrder, StreamingMode::OutOfOrder] {
+      assert_eq!(buffered, collect_stream_str(make_doc(), Some(base_opts.clone().with_streaming_mode(mode))).await, "{mode:?}");
+    }
+    buffered
+  }
+
   let large = "x".repeat(64 * 1024);
+  let base_opts = RenderOptions::new().with_nonce("n1");
 
   // 1. Identical HTML across buffered, InOrder, and OutOfOrder with <head>, hoisted head tags, islands, and large body
-  let make_static_doc = || {
-    doc(
-      [title("Perf Head"), stylesheet("/app.css")],
-      [
-        Html::Head(vec![meta("description", "desc"), stylesheet("/app.css"), stylesheet("/extra.css")]),
-        h("main").child(h("p").text(large.clone())).child(make_island("Widget", Some(ClientDirective::Load))),
-      ],
-    )
-  };
-  let base_opts = RenderOptions::new().with_nonce("n1");
-  let buffered = render_to_string_with_options(make_static_doc(), &base_opts).await.unwrap();
-  let io_streamed = collect_stream_str(make_static_doc(), Some(base_opts.clone().with_streaming_mode(StreamingMode::InOrder))).await;
-  let ooo_streamed = collect_stream_str(make_static_doc(), Some(base_opts.clone().with_streaming_mode(StreamingMode::OutOfOrder))).await;
-  assert_eq!(buffered, io_streamed);
-  assert_eq!(buffered, ooo_streamed);
+  let buffered = assert_all_modes_eq(
+    || {
+      doc(
+        [title("Perf Head"), stylesheet("/app.css")],
+        [
+          Html::Head(vec![meta("description", "desc"), stylesheet("/app.css"), stylesheet("/extra.css")]),
+          h("main").child(h("p").text(large.clone())).child(make_island("Widget", Some(ClientDirective::Load))),
+        ],
+      )
+    },
+    &base_opts,
+  )
+  .await;
   assert!(buffered.starts_with("<!doctype html><html lang=\"en\"><head><title>Perf Head</title><link rel=\"stylesheet\" href=\"/app.css\"><meta name=\"description\" content=\"desc\"><link rel=\"stylesheet\" href=\"/extra.css\"></head><body>"));
-  assert!(buffered.contains(&large));
-  assert!(buffered.contains(ISLAND_RUNTIME_MARKER));
+  assert!(buffered.contains(&large) && buffered.contains(ISLAND_RUNTIME_MARKER));
 
   // 2. Suspense immediately after <head> (empty body before flush) + large resolved body
-  let make_suspense_doc = || {
-    let payload = large.clone();
-    doc([title("Susp")], [suspense("loading", async move { fragment([Html::Head(vec![meta("late", "1")]), h("section").text(payload)]) })])
-  };
-  let susp_buf = render_to_string_with_options(make_suspense_doc(), &base_opts).await.unwrap();
-  assert!(susp_buf.contains("<head><title>Susp</title><meta name=\"late\" content=\"1\"></head><body><section>"));
-  assert!(susp_buf.contains(&large));
+  let susp_buf = render_to_string_with_options(
+    doc(
+      [title("Susp")],
+      [suspense("loading", {
+        let payload = large.clone();
+        async move { fragment([Html::Head(vec![meta("late", "1")]), h("section").text(payload)]) }
+      })],
+    ),
+    &base_opts,
+  )
+  .await
+  .unwrap();
+  assert!(susp_buf.contains("<head><title>Susp</title><meta name=\"late\" content=\"1\"></head><body><section>") && susp_buf.contains(&large));
 
-  let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+  let (open, wait) = make_gate();
   let gated_payload = large.clone();
   let gated_doc = doc(
     [title("SuspStream")],
     [suspense("loading", async move {
-      let _ = rx.await;
+      wait.await;
       h("section").text(gated_payload)
     })],
   );
   let mut io_s = render_stream_with_options(gated_doc, base_opts.clone().with_streaming_mode(StreamingMode::InOrder));
-  let head_chunk = io_s.next().await.expect("head chunk").unwrap();
+  let head_chunk = next_ok(&mut io_s).await;
   assert_eq!(head_chunk, "<!doctype html><html lang=\"en\"><head><title>SuspStream</title></head><body>");
-  tx.send(()).unwrap();
-  let mut rest = String::new();
-  while let Some(c) = io_s.next().await {
-    rest.push_str(&c.unwrap());
-  }
-  assert_eq!(format!("{head_chunk}{rest}"), format!("<!doctype html><html lang=\"en\"><head><title>SuspStream</title></head><body><section>{large}</section></body></html>"));
+  open();
+  let mut full = head_chunk;
+  drain_stream(&mut io_s, &mut full).await;
+  assert_eq!(full, format!("<!doctype html><html lang=\"en\"><head><title>SuspStream</title></head><body><section>{large}</section></body></html>"));
 
   // 3. Multiple <head> tags before flush preserve exact closing tag order across buffered, InOrder, and OutOfOrder
-  let make_multi_head = || fragment([raw("<!doctype html><html>"), h("head").child(title("T1")), h("head").child(meta("k", "v")), h("body").child(h("p").text("ok")), raw("</html>")]);
-  let mh_buf = render_to_string_with_options(make_multi_head(), &base_opts).await.unwrap();
-  let mh_io = collect_stream_str(make_multi_head(), Some(base_opts.clone().with_streaming_mode(StreamingMode::InOrder))).await;
-  let mh_ooo = collect_stream_str(make_multi_head(), Some(base_opts.clone().with_streaming_mode(StreamingMode::OutOfOrder))).await;
-  assert_eq!(mh_buf, mh_io);
-  assert_eq!(mh_buf, mh_ooo);
+  assert_all_modes_eq(|| fragment([raw("<!doctype html><html>"), h("head").child(title("T1")), h("head").child(meta("k", "v")), h("body").child(h("p").text("ok")), raw("</html>")]), &base_opts).await;
 
   // 4. max_output_bytes accounts for deferred </head> closing tag in InOrder
   let small_doc = || doc([title("A")], [h("p").text("body")]);

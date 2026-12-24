@@ -1,71 +1,49 @@
+use crate::common_temp_dir::TempDir;
 use cordis_fs::{Fs, FsIntercept, FsPermissionSet, LocalFs, WatchEvent, Watcher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-pub struct TestDir {
-  path: PathBuf,
-}
+pub struct TestDir(TempDir);
 
 impl TestDir {
   pub fn new(prefix: &str) -> Self {
-    let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let base = std::env::temp_dir().join(format!("cordis-fs-{prefix}-{}-{ts}-{seq}", std::process::id()));
-    std::fs::create_dir_all(&base).expect("create temp test dir");
-    let canon = std::fs::canonicalize(&base).unwrap_or(base);
-    Self { path: canon }
+    Self(TempDir::new_canonical(&format!("fs-{prefix}")))
   }
 
   pub fn path(&self) -> &Path {
-    &self.path
+    self.0.path()
   }
 
   pub fn join(&self, rel: &str) -> PathBuf {
-    self.path.join(rel)
+    self.0.join(rel)
   }
 
   pub fn url(&self, rel: &str) -> Url {
     let is_dir = rel.is_empty() || rel.ends_with('/');
     let trimmed = rel.trim_matches('/');
-    let p = if trimmed.is_empty() { self.path.clone() } else { self.path.join(trimmed) };
+    let p = if trimmed.is_empty() { self.0.path().to_path_buf() } else { self.0.join(trimmed) };
     if is_dir { Url::from_directory_path(&p).expect("dir url") } else { Url::from_file_path(&p).expect("file url") }
   }
 
   pub fn write(&self, rel: &str, data: impl AsRef<[u8]>) -> PathBuf {
-    let p = self.path.join(rel);
-    if let Some(par) = p.parent() {
-      std::fs::create_dir_all(par).expect("mkdir parent");
-    }
-    std::fs::write(&p, data).expect("write file");
-    p
+    self.0.write_file(rel, data)
   }
 
   pub fn mkdir(&self, rel: &str) -> PathBuf {
-    let p = self.path.join(rel);
-    std::fs::create_dir_all(&p).expect("mkdir");
-    p
+    self.0.create_dir(rel)
   }
 
   #[cfg(unix)]
   pub fn symlink(&self, target: impl AsRef<Path>, link_rel: &str) -> PathBuf {
-    let p = self.path.join(link_rel);
+    let p = self.0.join(link_rel);
     if let Some(par) = p.parent() {
       std::fs::create_dir_all(par).expect("mkdir parent");
     }
     std::os::unix::fs::symlink(target, &p).expect("symlink");
     p
-  }
-}
-
-impl Drop for TestDir {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_dir_all(&self.path);
   }
 }
 

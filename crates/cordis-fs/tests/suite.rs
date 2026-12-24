@@ -3,6 +3,9 @@
 #[cfg(feature = "local")]
 #[path = "suite/common.rs"]
 mod common;
+#[cfg(feature = "local")]
+#[path = "../../../tests/common_temp_dir.rs"]
+mod common_temp_dir;
 #[path = "suite/core_memory.rs"]
 mod core_memory;
 #[cfg(feature = "local")]
