@@ -26,9 +26,8 @@ pub mod host {
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub mod loader {
   pub use crate::runtime::{
-    CompiledWasmPlugin, FORBIDDEN_NATIVE_EXTENSIONS, WasmAllocatorMetricsSnapshot, WasmEventDropHook, WasmLoaderMetricsSnapshot, WasmPluginErrorHook, WasmPluginHandle, WasmPluginHandleSlot,
-    WasmPluginHealth, WasmPluginLoader, WasmPluginMetricsSnapshot, WasmPluginObserver, WasmPoolMetrics, WasmSignatureVerifier, sha256_bytes, sha256_hex, validate_fs_root,
-    validate_wasm_component_header,
+    CompiledWasmPlugin, WasmAllocatorMetricsSnapshot, WasmEventDropHook, WasmLoaderMetricsSnapshot, WasmPluginErrorHook, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth, WasmPluginLoader,
+    WasmPluginMetricsSnapshot, WasmPluginObserver, WasmPoolMetrics, WasmSignatureVerifier, sha256_bytes, sha256_hex, validate_fs_root, validate_wasm_component_header,
   };
 }
 #[cfg(feature = "host")]
@@ -39,7 +38,6 @@ pub use manifest::signature;
 #[cfg(feature = "host")]
 pub mod wasm_policy {
   pub const FORBIDDEN_NATIVE_EXTENSIONS: &[&str] = &[".node", ".so", ".dylib", ".dll", ".pyd", ".sl"];
-  pub const FORBIDDEN_NATIVE_EXTENSION_STEMS: &[&str] = &["node", "so", "dylib", "dll", "pyd", "sl"];
 
   #[inline]
   pub fn strip_query_and_fragment(path: &str) -> &str {
@@ -81,7 +79,7 @@ pub use manifest::*;
 #[cfg(feature = "host")]
 pub use signature::*;
 #[cfg(feature = "host")]
-pub use wasm_policy::{FORBIDDEN_NATIVE_EXTENSION_STEMS, find_forbidden_native_extension, is_forbidden_native_extension, is_wasm_path, strip_query_and_fragment};
+pub use wasm_policy::{FORBIDDEN_NATIVE_EXTENSIONS, find_forbidden_native_extension, is_forbidden_native_extension, is_wasm_path, strip_query_and_fragment};
 
 #[cfg(feature = "host")]
 pub mod abi {

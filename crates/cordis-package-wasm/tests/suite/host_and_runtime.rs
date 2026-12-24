@@ -2984,3 +2984,325 @@ async fn startup_replenishment_warms_pool_to_min_idle_instances_without_faults()
 
   fiber.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn prewarm_4_host_provide_succeeds_across_repeated_runs_and_rejects_second_fiber() {
+  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, escape_wat_bytes};
+  use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy};
+
+  let svc_name = "prewarm-repeat-svc";
+  let svc_hex = escape_wat_bytes(svc_name.as_bytes());
+  let svc_len = svc_name.len();
+  let wat = format!(
+    r#"(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "provide" (func (param "service" string) (result (result (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
+      (local $p i32) (local $m i32)
+      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
+      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $p) (local.get $n)))
+      (local.get $p)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "provide" (func $host_provide))
+  (core func $core_host_provide (canon lower (func $host_provide) (memory $memory) (realloc $realloc)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "host_provide" (func $host_provide (param i32 i32 i32)))
+    (data (i32.const 1024) "{svc_hex}")
+    (func (export "apply") (param i32 i32) (result i32)
+      (call $host_provide (i32.const 1024) (i32.const {svc_len}) (i32.const 256))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (local.get 4))
+      (i32.store (i32.const 264) (local.get 5))
+      (i32.const 256)
+    )
+    (func (export "dispose"))
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $memory)) (export "host_provide" (func $core_host_provide))))
+  ))
+  {GUEST_LIFTS_AND_EXPORT_WAT}
+)"#
+  );
+  let wasm = wat::parse_str(&wat).expect("valid provide plugin WAT");
+
+  let limits = WasmResourceLimits { max_concurrent_instances: 4, prewarm_instances: 4, min_idle_instances: 4, ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides([svc_name]);
+  let compiled = loader.compile_bytes_async("prewarm-repeat-provider", wasm).await.unwrap();
+
+  for run in 0..5 {
+    let ctx = Context::new();
+    let observer = WasmPluginObserver::new();
+    let comp = loader.into_component_with_observer(compiled.clone(), Inject::empty(), Some(observer.clone()));
+    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active, "run {run} must activate cleanly");
+    let handle = observer.latest_handle().expect("handle");
+    assert_eq!(handle.pool_metrics().idle_instances, 4);
+
+    let svc = ctx.get_named::<WasmRpcService>(svc_name).expect("service must be registered");
+    assert_eq!(svc.call("echo", b"ping".to_vec()).await.unwrap(), b"ping");
+
+    if run == 0 {
+      // A second fiber trying to provide the same service name must fail.
+      let second_comp = loader.into_component(compiled.clone(), Inject::empty());
+      let second_fiber = ctx.components().use_component_with(second_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+      assert_ne!(second_fiber.settle().await, FiberSnapshot::Active, "second fiber providing the same service must fail");
+    }
+
+    fiber.dispose().await.unwrap();
+  }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_drain_disposal_runs_idle_dispose_while_hung_call_stays_aborted() {
+  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, escape_wat_bytes};
+  use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginHealth, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::time::Duration;
+
+  let gate_svc = "partial-drain-gate";
+  let tracker_svc = "partial-drain-dispose";
+  let wat = format!(
+    r#"(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
+      (local $p i32) (local $m i32)
+      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
+      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $p) (local.get $n)))
+      (local.get $p)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "call" (func $host_call))
+  (core func $core_host_call (canon lower (func $host_call) (memory $memory) (realloc $realloc)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32 i32)))
+    (data (i32.const 64) "{gate_hex}")
+    (data (i32.const 128) "{tracker_hex}")
+    (data (i32.const 192) "block")
+    (data (i32.const 208) "start")
+    (data (i32.const 224) "finish")
+    (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (call $host_call (i32.const 64) (i32.const {gate_len}) (i32.const 192) (i32.const 5) (i32.const 0) (i32.const 0) (i32.const 256))
+      (i32.const 256)
+    )
+    (func (export "dispose")
+      (local $i i32)
+      (call $host_call (i32.const 128) (i32.const {tracker_len}) (i32.const 208) (i32.const 5) (i32.const 0) (i32.const 0) (i32.const 320))
+      (local.set $i (i32.const 128))
+      (loop $spin
+        (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+        (br_if $spin (i32.gt_u (local.get $i) (i32.const 0)))
+      )
+      (call $host_call (i32.const 128) (i32.const {tracker_len}) (i32.const 224) (i32.const 6) (i32.const 0) (i32.const 0) (i32.const 320))
+    )
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $memory)) (export "host_call" (func $core_host_call))))
+  ))
+  {GUEST_LIFTS_AND_EXPORT_WAT}
+)"#,
+    gate_hex = escape_wat_bytes(gate_svc.as_bytes()),
+    tracker_hex = escape_wat_bytes(tracker_svc.as_bytes()),
+    gate_len = gate_svc.len(),
+    tracker_len = tracker_svc.len(),
+  );
+  let wasm = wat::parse_str(&wat).expect("valid partial-drain WAT");
+
+  let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+  let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+  let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+  let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+  let dispose_finished = Arc::new(AtomicUsize::new(0));
+
+  let ctx = Context::new();
+  ctx
+    .provide_named(
+      gate_svc,
+      Arc::new(WasmRpcService::new_sync(gate_svc, move |_m, _p| {
+        if let Some(tx) = entered_tx.lock().unwrap().take() {
+          let _ = tx.send(());
+        }
+        let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+  let df = Arc::clone(&dispose_finished);
+  ctx
+    .provide_named(
+      tracker_svc,
+      Arc::new(WasmRpcService::new(tracker_svc, move |method, _p| {
+        let df = Arc::clone(&df);
+        let is_start = method == "start";
+        let is_finish = method == "finish";
+        Box::pin(async move {
+          if is_start {
+            // Let multiple 5ms epoch ticks fire while pool.factory.aborted is true.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+          } else if is_finish {
+            df.fetch_add(1, Ordering::AcqRel);
+          }
+          Ok(Vec::new())
+        })
+      })),
+    )
+    .unwrap();
+
+  let limits = WasmResourceLimits {
+    max_concurrent_instances: 3,
+    prewarm_instances: 3,
+    min_idle_instances: 3,
+    epoch_tick_interval: Some(Duration::from_millis(5)),
+    epoch_deadline: Some(100),
+    max_call_duration: Some(Duration::from_millis(80)),
+    ..WasmResourceLimits::default()
+  };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let compiled = loader.compile_bytes_async("partial-drain-plugin", wasm).await.unwrap();
+  let observer = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(compiled, Inject::from_names([gate_svc, tracker_svc]), Some(observer.clone()));
+
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = observer.latest_handle().expect("handle");
+
+  let h_call = handle.clone();
+  let hung_task = tokio::spawn(async move { h_call.call_service("svc", "hang", Vec::new()).await });
+  entered_rx.recv_timeout(Duration::from_secs(2)).expect("hung call entered sync gate");
+  assert_eq!(handle.pool_metrics().active_instances, 1);
+  assert_eq!(handle.pool_metrics().idle_instances, 2);
+
+  // Drain will time out after 80ms leaving pool.factory.aborted == true, yet both idle instances must cleanly run guest.dispose().
+  fiber.dispose().await.unwrap();
+  assert_eq!(dispose_finished.load(Ordering::Acquire), 2, "both healthy idle instances must complete guest.dispose() after drain timeout");
+  assert_eq!(handle.health(), WasmPluginHealth::Disposed);
+
+  let _ = release_tx.send(());
+  let hung_res = hung_task.await.unwrap();
+  assert!(hung_res.is_err(), "hung call must fail after disposal/abort");
+}
+
+#[tokio::test]
+async fn idle_dispose_still_enforces_dispose_fuel_and_epoch_deadline() {
+  use crate::common::GUEST_LIFTS_AND_EXPORT_WAT;
+  use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmTrustPolicy};
+  use std::time::Duration;
+
+  let wat = format!(
+    r#"(component
+  (core module $impl_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
+      (local $p i32) (local $m i32)
+      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
+      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $p) (local.get $n)))
+      (local.get $p)
+    )
+    (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "dispose") (loop $spin (br $spin)))
+  )
+  (core instance $impl_inst (instantiate $impl_mod))
+  (alias core export $impl_inst "memory" (core memory $memory))
+  (alias core export $impl_inst "realloc" (core func $realloc))
+  {GUEST_LIFTS_AND_EXPORT_WAT}
+)"#
+  );
+  let wasm = wat::parse_str(&wat).expect("valid infinite-dispose WAT");
+
+  // 1. Per-store dispose_fuel still traps cleanly.
+  {
+    let ctx = Context::new();
+    let dispose_errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let dispose_errors_cb = Arc::clone(&dispose_errors);
+    let _err_listener = ctx
+      .components()
+      .events()
+      .on::<cordis_core::ErrorEvent, _>(
+        move |report| {
+          dispose_errors_cb.lock().unwrap().push(report.error.to_string());
+          Ok(())
+        },
+        cordis_core::EventOptions::default(),
+      )
+      .unwrap();
+    let limits = WasmResourceLimits { dispose_fuel: Some(5_000), epoch_deadline: Some(1_000), max_call_duration: Some(Duration::from_secs(2)), ..WasmResourceLimits::default() };
+    let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let compiled = loader.compile_bytes_async("dispose-fuel-trap", wasm.clone()).await.unwrap();
+    let comp = loader.into_component(compiled, Inject::empty());
+    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    fiber.dispose().await.unwrap();
+    let errs = dispose_errors.lock().unwrap();
+    assert!(errs.iter().any(|m| m.contains("out of fuel")), "expected out of fuel trap during dispose, got: {errs:?}");
+  }
+
+  // 2. Per-store epoch_deadline still traps cleanly even with ignore_pool_abort enabled.
+  {
+    let ctx = Context::new();
+    let dispose_errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let dispose_errors_cb = Arc::clone(&dispose_errors);
+    let _err_listener = ctx
+      .components()
+      .events()
+      .on::<cordis_core::ErrorEvent, _>(
+        move |report| {
+          dispose_errors_cb.lock().unwrap().push(report.error.to_string());
+          Ok(())
+        },
+        cordis_core::EventOptions::default(),
+      )
+      .unwrap();
+    let limits = WasmResourceLimits {
+      dispose_fuel: None,
+      epoch_tick_interval: Some(Duration::from_millis(5)),
+      epoch_deadline: Some(4),
+      max_call_duration: Some(Duration::from_secs(2)),
+      ..WasmResourceLimits::default()
+    };
+    let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let compiled = loader.compile_bytes_async("dispose-epoch-trap", wasm).await.unwrap();
+    let comp = loader.into_component(compiled, Inject::empty());
+    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    fiber.dispose().await.unwrap();
+    let errs = dispose_errors.lock().unwrap();
+    assert!(errs.iter().any(|m| m.contains("epoch interrupted")), "expected epoch interrupted trap during dispose, got: {errs:?}");
+  }
+}

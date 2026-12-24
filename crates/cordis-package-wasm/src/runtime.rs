@@ -7,7 +7,7 @@ use crate::manifest::{
 };
 use crate::safe_open::create_dir_all_leaf_nofollow;
 use crate::signature::{VerifiedWasmArtifact, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore, manifest_signing_payload, verify_manifest_ml_dsa_65_signature_with_digest};
-pub use crate::wasm_policy::FORBIDDEN_NATIVE_EXTENSION_STEMS as FORBIDDEN_NATIVE_EXTENSIONS;
+use crate::wasm_policy::FORBIDDEN_NATIVE_EXTENSIONS;
 use cap_std::{ambient_authority, fs::Dir as CapDir};
 use cordis_core::lock::{lock, read, write};
 use cordis_core::{Component, Context, CoreError, Disposable, EffectOutput, ErrorEvent, EventKey, EventOptions, FiberErrorReport, Inject, LruCache, SyncMode};
@@ -773,6 +773,15 @@ impl PluginResourceRegistry {
   }
 
   fn provide(&self, ctx: &Context, service: String, rpc: Arc<WasmRpcService>) -> Result<(), String> {
+    {
+      let g = lock(&self.inner);
+      if g.closed {
+        return Err("plugin resource registry is closed".into());
+      }
+      if g.provided_services.contains_key(&service) {
+        return Ok(());
+      }
+    }
     let _provide_guard = lock(&self.provide_lock);
     {
       let g = lock(&self.inner);
@@ -2199,11 +2208,10 @@ impl WasmPluginObserver {
 
 fn validate_wasm_file_path(path: &Path) -> Result<(), WasmHostError> {
   if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-    let lower = ext.to_ascii_lowercase();
-    if FORBIDDEN_NATIVE_EXTENSIONS.contains(&lower.as_str()) {
+    if FORBIDDEN_NATIVE_EXTENSIONS.iter().any(|f| f.strip_prefix('.').is_some_and(|stem| ext.eq_ignore_ascii_case(stem))) {
       return Err(WasmHostError::NativeAddonForbidden { path: path.to_path_buf() });
     }
-    if lower == "wasm" {
+    if ext.eq_ignore_ascii_case("wasm") {
       return Ok(());
     }
   }
@@ -2658,6 +2666,7 @@ struct LivePluginInstance {
   limits: WasmResourceLimits,
   tick_epoch: Arc<AtomicU64>,
   deadline_tick: Arc<AtomicU64>,
+  ignore_pool_abort: Arc<AtomicBool>,
   disposed: bool,
 }
 
@@ -2672,9 +2681,15 @@ fn arm_store_epoch_deadline(store: &mut Store<WasmStoreState>, tick_epoch: &Atom
   store.set_epoch_deadline(1);
 }
 
+struct ConfiguredStore {
+  store: Store<WasmStoreState>,
+  deadline_tick: Arc<AtomicU64>,
+  ignore_pool_abort: Arc<AtomicBool>,
+}
+
 fn configure_store(
   engine: &Engine, state: WasmStoreState, plugin: &str, limits: &WasmResourceLimits, tick_epoch: &Arc<AtomicU64>, aborted: Option<&Arc<AtomicBool>>,
-) -> Result<(Store<WasmStoreState>, Arc<AtomicU64>), WasmHostError> {
+) -> Result<ConfiguredStore, WasmHostError> {
   let mut store = Store::new(engine, state);
   store.limiter(|s| &mut s.limits);
   let map_inst = |e| contextualize_wasmtime_error(plugin, WasmLifecycleStage::Instantiate, None, limits, e, None);
@@ -2687,9 +2702,10 @@ fn configure_store(
   };
   store.fuel_async_yield_interval(yield_iv).map_err(map_inst)?;
   let deadline_tick = Arc::new(AtomicU64::new(u64::MAX));
-  let (tick_cb, dead_cb, abort_cb) = (Arc::clone(tick_epoch), Arc::clone(&deadline_tick), aborted.cloned());
+  let ignore_pool_abort = Arc::new(AtomicBool::new(false));
+  let (tick_cb, dead_cb, abort_cb, ignore_abort_cb) = (Arc::clone(tick_epoch), Arc::clone(&deadline_tick), aborted.cloned(), Arc::clone(&ignore_pool_abort));
   store.epoch_deadline_callback(move |_| {
-    if abort_cb.as_ref().is_some_and(|a| a.load(Ordering::Acquire)) {
+    if !ignore_abort_cb.load(Ordering::Acquire) && abort_cb.as_ref().is_some_and(|a| a.load(Ordering::Acquire)) {
       return Ok(UpdateDeadline::Interrupt);
     }
     let d = dead_cb.load(Ordering::Acquire);
@@ -2699,7 +2715,7 @@ fn configure_store(
     Ok(UpdateDeadline::Yield(1))
   });
   arm_store_epoch_deadline(&mut store, tick_epoch, &deadline_tick, limits.epoch_deadline);
-  Ok((store, deadline_tick))
+  Ok(ConfiguredStore { store, deadline_tick, ignore_pool_abort })
 }
 
 struct InstanceFactory {
@@ -2755,7 +2771,7 @@ impl InstanceFactory {
       Arc::clone(&self.resources),
       self.log_sink.clone(),
     );
-    let (mut store, deadline_tick) = configure_store(&self.engine, state, &self.plugin_name, &self.limits, &self.tick_epoch, Some(&self.aborted))?;
+    let ConfiguredStore { mut store, deadline_tick, ignore_pool_abort } = configure_store(&self.engine, state, &self.plugin_name, &self.limits, &self.tick_epoch, Some(&self.aborted))?;
     let init_started = self.limits.max_call_duration.map(|_| Instant::now());
     let bindings = match run_with_timeout(self.limits.max_call_duration, self.plugin_pre.instantiate_async(&mut store)).await {
       Ok(Ok(bindings)) => bindings,
@@ -2809,7 +2825,7 @@ impl InstanceFactory {
         return Err(WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Init).with_trap(WasmTrapKind::CallTimedOut { timeout })));
       }
     }
-    Ok(LivePluginInstance { store, bindings, limits: self.limits.clone(), tick_epoch: Arc::clone(&self.tick_epoch), deadline_tick, disposed: false })
+    Ok(LivePluginInstance { store, bindings, limits: self.limits.clone(), tick_epoch: Arc::clone(&self.tick_epoch), deadline_tick, ignore_pool_abort, disposed: false })
   }
 }
 
@@ -3888,13 +3904,9 @@ impl WasmPluginLoader {
             let _ = delivery_task.await;
             let max_p = u32::try_from(pool.max_instances).unwrap_or(u32::MAX);
             let drained = run_with_timeout(pool.factory.limits.max_call_duration, pool.permits.acquire_many(max_p)).await.ok().and_then(Result::ok);
-            let all_drained = drained.is_some();
             pool.permits.close();
             drop(drained);
             let instances = std::mem::take(&mut pool.lock_state().idle);
-            if all_drained {
-              pool.factory.aborted.store(false, Ordering::Release);
-            }
             let futs = instances.into_iter().map(|mut live| {
               let name = Arc::clone(&name);
               async move {
@@ -3904,6 +3916,7 @@ impl WasmPluginLoader {
                   if let Err(e) = live.store.set_fuel(live.limits.dispose_fuel.unwrap_or(u64::MAX)) {
                     err_out = Some(contextualize_wasmtime_error(&name, WasmLifecycleStage::Dispose, None, &live.limits, e, None));
                   } else {
+                    live.ignore_pool_abort.store(true, Ordering::Release);
                     live.arm_epoch_deadline();
                     live.store.data_mut().reset_host_call_budget(live.limits.dispose_fuel);
                     match run_with_timeout(live.limits.max_call_duration, live.bindings.cordis_plugin_guest().call_dispose(&mut live.store)).await {
