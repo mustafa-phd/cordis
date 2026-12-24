@@ -751,16 +751,19 @@ impl RuntimeTracker {
     fn enter_work(&self) => _ = self.active.fetch_add(1, Ordering::AcqRel);
     fn exit_work(&self) => if self.active.fetch_sub(1, Ordering::AcqRel) == 1 { self.idle.notify_waiters(); };
     fn spawn(self: &Arc<Self>, fut: BoxFuture<'static, ()>) => { self.enter_work(); let t = Arc::clone(self); self.spawn_driver(Box::pin(async move { let _g = DropGuard(Some(move || t.exit_work())); fut.await; })); };
-    fn spawn_driver(self: &Arc<Self>, fut: BoxFuture<'static, ()>) => if let Ok(h) = tokio::runtime::Handle::try_current() { h.spawn(fut); } else { lock(&self.deferred).push(fut); self.has_deferred.store(true, Ordering::Release); self.idle.notify_waiters(); };
-    fn drain_deferred(&self) => if self.has_deferred.load(Ordering::Acquire) && let Ok(h) = tokio::runtime::Handle::try_current() { let batch = std::mem::take(&mut *lock(&self.deferred)); self.has_deferred.store(false, Ordering::Release); batch.into_iter().for_each(|fut| drop(h.spawn(fut))); };
+    fn spawn_driver(self: &Arc<Self>, fut: BoxFuture<'static, ()>) => if let Ok(h) = tokio::runtime::Handle::try_current() { h.spawn(fut); } else { { let mut q = lock(&self.deferred); q.push(fut); self.has_deferred.store(true, Ordering::Release); } self.idle.notify_waiters(); };
+    fn drain_deferred(&self) => if self.has_deferred.load(Ordering::Acquire) && let Ok(h) = tokio::runtime::Handle::try_current() { let batch = { let mut q = lock(&self.deferred); let batch = std::mem::take(&mut *q); self.has_deferred.store(false, Ordering::Release); batch }; batch.into_iter().for_each(|fut| drop(h.spawn(fut))); };
   }
   fn poll_deferred(&self, cx: &mut TaskContext<'_>) {
     while self.has_deferred.load(Ordering::Acquire) {
-      let batch = std::mem::take(&mut *lock(&self.deferred));
-      if batch.is_empty() {
-        self.has_deferred.store(false, Ordering::Release);
-        break;
-      }
+      let batch = {
+        let mut q = lock(&self.deferred);
+        if q.is_empty() {
+          self.has_deferred.store(false, Ordering::Release);
+          break;
+        }
+        std::mem::take(&mut *q)
+      };
       let (mut pending, mut progressed) = (Vec::new(), false);
       for mut task in batch {
         if matches!(std::panic::catch_unwind(AssertUnwindSafe(|| task.as_mut().poll(cx))), Ok(Poll::Pending)) {
@@ -1866,7 +1869,6 @@ impl Fiber {
     fn report_if_err(&self, r: Result<(), CoreError>) => if let Err(e) = r { self.report_error(e); };
     fn notify_provisions_if(&self, notify: bool) => if notify { let provs: Vec<_> = read(&self.inner.data).provisions.values().cloned().collect(); let svcs = &self.inner.root.services; for b in provs { if svcs.has_binding_id(&b.name, b.realm, b.id) { svcs.notify_service_change(&b.ctx, &b.name, b.realm); } } };
     pub fn ctx(&self) -> Context => { let d = read(&self.inner.data); d.ctx.clone().unwrap_or_else(|| self.make_ctx(d.generation)) };
-    pub fn signal(&self) -> AbortSignal => { let mut d = write(&self.inner.data); if !d.is_running() { AbortSignal { inner: AbortInner::new(true) } } else { d.signal.get_or_insert_with(|| AbortSignal { inner: AbortInner::new(false) }).clone() } };
     pub fn effect[F: FnOnce() -> Result<EffectOutput, CoreError>](&self, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> => self.effect_in_context(&self.ctx(), setup, label);
     pub fn leak(&self, d: &Disposable) => d.entry.detach_from_owner();
     pub fn on_update[F: Fn(AnyArc, AsyncNext<()>) -> BoxFuture<'static, Result<(), CoreError>> + Send + Sync + 'static](&self, l: F) -> Result<Disposable, CoreError> => { let l = Arc::new(l); self.register_update_hook(Arc::new(move |cell, next| l(Arc::clone(&*lock(&cell)), next))) };
@@ -1893,6 +1895,19 @@ impl Fiber {
     fn spawn(&self, fut: BoxFuture<'static, ()>) => { if self.is_root() { self.inner.root.runtime.spawn(fut); return; } let cancel = { let mut d = write(&self.inner.data); if d.disposed || d.state == FiberState::Disposed { return; } self.inner.active_tasks.fetch_add(1, Ordering::AcqRel); d.tasks_cancel.get_or_insert_with(|| AbortSignal { inner: AbortInner::new(false) }).clone() }; let fiber = self.clone(); self.inner.root.runtime.spawn(Box::pin(async move { let _g = DropGuard(Some(move || fiber.inner.exit_task())); let _ = futures_util::future::select(fut, cancel.aborted()).await; })); };
     pub fn task[T: Send + 'static, Fut: Future<Output = T> + Send + 'static](&self, fut: Fut) -> Result<BoxFuture<'static, T>, CoreError> => { { let d = read(&self.inner.data); if d.disposed || d.state == FiberState::Disposed { return Err(CoreError::Disposed); } else if !d.is_running() { return Err(CoreError::NotRunning); } self.inner.active_tasks.fetch_add(1, Ordering::AcqRel); } let fiber = self.clone(); let guard = DropGuard(Some(move || fiber.inner.exit_task())); Ok(Box::pin(async move { let _g = guard; fut.await })) };
     fn record_failure(&self, err: CoreError) => { let err = match err { CoreError::Custom(m) if !m.contains(" (at ") => CoreError::Custom(format!("{m} (at {})", self.name())), other => other }; let mut d = write(&self.inner.data); if d.disposed { return; } else if std::mem::take(&mut d.contender_retry) { (d.failure, d.needs_reeval) = (None, true); return; } d.failure = Some(err.clone()); self.set_state_locked(&mut d, FiberState::Failed); drop(d); self.report_error(err); };
+  }
+  pub fn signal(&self) -> AbortSignal {
+    {
+      let d = read(&self.inner.data);
+      if !d.is_running() {
+        return AbortSignal { inner: AbortInner::new(true) };
+      }
+      if let Some(sig) = &d.signal {
+        return sig.clone();
+      }
+    }
+    let mut d = write(&self.inner.data);
+    if !d.is_running() { AbortSignal { inner: AbortInner::new(true) } } else { d.signal.get_or_insert_with(|| AbortSignal { inner: AbortInner::new(false) }).clone() }
   }
   pub async fn settle(&self) -> FiberSnapshot {
     self.inner.root.runtime.drain_deferred();

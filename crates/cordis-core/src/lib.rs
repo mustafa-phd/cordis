@@ -136,56 +136,8 @@ pub mod chain {
 }
 
 #[inline]
-pub fn hex_nibble(b: u8) -> Option<u8> {
-  match b {
-    b'0'..=b'9' => Some(b - b'0'),
-    b'a'..=b'f' => Some(b - b'a' + 10),
-    b'A'..=b'F' => Some(b - b'A' + 10),
-    _ => None,
-  }
-}
-#[inline]
 pub fn now_epoch_ms() -> u64 {
   std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-#[inline]
-fn advance_char(s: &str) -> &str {
-  let mut c = s.chars();
-  c.next();
-  c.as_str()
-}
-
-#[inline]
-pub fn wildcard_match(mut pattern: &str, mut text: &str) -> bool {
-  let (mut star_p, mut star_t) = (None, "");
-  while !text.is_empty() {
-    let mut p_chars = pattern.chars();
-    match p_chars.next() {
-      Some('*') => {
-        pattern = p_chars.as_str().trim_start_matches('*');
-        if pattern.is_empty() {
-          return true;
-        }
-        (star_p, star_t) = (Some(pattern), text);
-        continue;
-      }
-      Some('?') => {
-        (pattern, text) = (p_chars.as_str(), advance_char(text));
-        continue;
-      }
-      Some(pc) => {
-        if let Some(rest) = text.strip_prefix(pc) {
-          (pattern, text) = (p_chars.as_str(), rest);
-          continue;
-        }
-      }
-      None => {}
-    }
-    let Some(sp) = star_p else { return false };
-    star_t = advance_char(star_t);
-    (text, pattern) = (star_t, sp);
-  }
-  pattern.bytes().all(|b| b == b'*')
 }
 
 pub use effect::sleep_ms;
