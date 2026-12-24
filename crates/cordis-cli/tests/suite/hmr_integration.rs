@@ -5,19 +5,16 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::{
+  HmrTestClient, PluginVersion, SseBodyStream, TempDir, allow_unsigned_wasm_loader as test_loader, build_static_plugin_wasm, build_trapping_init_plugin_wasm, extract_body_bytes, next_sse_chunk,
+  setup_local_fs, wait_watcher_ready,
+};
 use cordis_cli::builder::hmr::{
   HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, HmrConfig, HmrError, HmrHttpControl, HmrReloadRequest, HmrReloadResponse, JS_CONTENT_TYPE, POSTCARD_CONTENT_TYPE,
   ReloadError, ReloadErrorPhase, ReloadEvent, SSE_CONTENT_TYPE, WasmHmr, decode_postcard, encode_postcard, is_css_path, is_forbidden_native_extension, is_wasm_path, loopback_bind_addr,
 };
 use cordis_core::{Component, Context, FiberOptions, FiberSnapshot};
 use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmTrustPolicy};
-use ntex::util::Bytes;
-use ntex::web::test::TestRequest;
-
-use common::{
-  PluginVersion, SseBodyStream, TempDir, allow_unsigned_wasm_loader as test_loader, build_static_plugin_wasm, build_trapping_init_plugin_wasm, extract_body_bytes, next_sse_chunk, setup_local_fs,
-  wait_watcher_ready,
-};
 
 fn write_wasm_atomic(path: &Path, bytes: &[u8]) {
   #[cfg(feature = "builder")]
@@ -296,40 +293,30 @@ async fn http_control_security_auth_client_js_reload_and_sse() {
   let ctrl = HmrHttpControl::new(hmr.clone());
   let token = ctrl.auth_token().to_owned();
   assert_eq!(token.len(), 64);
+  let client = HmrTestClient::new(&ctrl);
+  let bearer = format!("Bearer {token}");
 
   // 1. Loopback Host / Origin / Referer / Sec-Fetch-Site guards.
   for bad_host in ["evil.com:3000", "127.0.0.2:3000", "localhost@evil.com", "0.0.0.0:3000"] {
-    let req = TestRequest::get().uri(HMR_CLIENT_ROUTE).header("host", bad_host).to_http_request();
-    assert_eq!(ctrl.handle_ntex_request(&req, Bytes::new()).await.status(), 403, "host {bad_host} must be forbidden");
+    assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", bad_host)], &[]).await.status, 403, "host {bad_host} must be forbidden");
   }
-  let no_host = TestRequest::get().uri(HMR_CLIENT_ROUTE).to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&no_host, Bytes::new()).await.status(), 403);
-
-  let cross_site = TestRequest::get().uri(HMR_CLIENT_ROUTE).header("host", "127.0.0.1:3000").header("sec-fetch-site", "cross-site").to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&cross_site, Bytes::new()).await.status(), 403);
-
-  let bad_origin = TestRequest::get().uri(HMR_CLIENT_ROUTE).header("host", "localhost:3000").header("origin", "https://evil.example").to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&bad_origin, Bytes::new()).await.status(), 403);
+  assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[], &[]).await.status, 403);
+  assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "127.0.0.1:3000"), ("sec-fetch-site", "cross-site")], &[]).await.status, 403);
+  assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "localhost:3000"), ("origin", "https://evil.example")], &[]).await.status, 403);
 
   // same-site without Origin/Referer is rejected, and same-site on POST /hmr/reload is rejected.
-  let ss_no_orig = TestRequest::get().uri(HMR_CLIENT_ROUTE).header("host", "localhost:3000").header("sec-fetch-site", "same-site").to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&ss_no_orig, Bytes::new()).await.status(), 403);
-  let ss_post = TestRequest::post()
-    .uri(HMR_RELOAD_ROUTE)
-    .header("host", "localhost:3000")
-    .header("sec-fetch-site", "same-site")
-    .header("origin", "http://localhost:5173")
-    .header("authorization", format!("Bearer {token}"))
-    .to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&ss_post, Bytes::new()).await.status(), 403);
+  assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "localhost:3000"), ("sec-fetch-site", "same-site")], &[]).await.status, 403);
+  assert_eq!(
+    client.send("POST", HMR_RELOAD_ROUTE, &[("host", "localhost:3000"), ("sec-fetch-site", "same-site"), ("origin", "http://localhost:5173"), ("authorization", &bearer)], &[]).await.status,
+    403
+  );
 
   // 2. GET /hmr/client.js sets HttpOnly SameSite=Strict cookie with a separate read-only events token + no-store + safe client JS.
-  let get_js = TestRequest::get().uri(HMR_CLIENT_ROUTE).header("host", "[::1]:3000").to_http_request();
-  let resp_js = ctrl.handle_ntex_request(&get_js, Bytes::new()).await;
-  assert_eq!(resp_js.status(), 200);
-  assert_eq!(resp_js.headers().get("cache-control").unwrap(), "no-store");
-  assert_eq!(resp_js.headers().get("content-type").unwrap(), JS_CONTENT_TYPE);
-  let set_cookie = resp_js.headers().get("set-cookie").unwrap().to_str().unwrap();
+  let resp_js = client.send("GET", HMR_CLIENT_ROUTE, &[("host", "[::1]:3000")], &[]).await;
+  assert_eq!(resp_js.status, 200);
+  assert_eq!(resp_js.headers.get("cache-control").unwrap(), "no-store");
+  assert_eq!(resp_js.headers.get("content-type").unwrap(), JS_CONTENT_TYPE);
+  let set_cookie = resp_js.headers.get("set-cookie").unwrap();
   assert!(set_cookie.contains("HttpOnly"));
   assert!(set_cookie.contains("SameSite=Strict"));
   assert!(set_cookie.contains("Path=/hmr/events"));
@@ -338,7 +325,7 @@ async fn http_control_security_auth_client_js_reload_and_sse() {
   assert!(!events_cookie_token.is_empty());
   assert_ne!(events_cookie_token, token, "Set-Cookie on GET /hmr/client.js must never equal reload Bearer auth_token");
   assert!(!set_cookie.contains(&token), "Set-Cookie header must not contain reload Bearer auth_token");
-  let js_body = String::from_utf8(extract_body_bytes(resp_js).to_vec()).unwrap();
+  let js_body = String::from_utf8(extract_body_bytes(resp_js)).unwrap();
   // Verify JS lexical/structural syntax: strict-mode IIFE wrapper, no unterminated strings/comments, and balanced (), {}, [].
   let trimmed_js = js_body.trim();
   assert!(trimmed_js.starts_with(";(function () {") && trimmed_js.ends_with("})()"), "client JS must be wrapped in an IIFE");
@@ -420,59 +407,40 @@ async fn http_control_security_auth_client_js_reload_and_sse() {
   }
 
   // 3. HEAD /hmr/client.js with loopback Origin sets CORS headers & 204, emitting only the events cookie token.
-  let head_js = TestRequest::default()
-    .method(ntex::http::Method::HEAD)
-    .uri(HMR_CLIENT_ROUTE)
-    .header("host", "127.0.0.1:3000")
-    .header("origin", "http://localhost:5173")
-    .header("sec-fetch-site", "same-site")
-    .to_http_request();
-  let resp_head = ctrl.handle_ntex_request(&head_js, Bytes::new()).await;
-  assert_eq!(resp_head.status(), 204);
-  assert_eq!(resp_head.headers().get("access-control-allow-origin").unwrap(), "http://localhost:5173");
-  assert_eq!(resp_head.headers().get("access-control-allow-credentials").unwrap(), "true");
-  let head_set_cookie = resp_head.headers().get("set-cookie").unwrap().to_str().unwrap();
+  let resp_head = client.send("HEAD", HMR_CLIENT_ROUTE, &[("host", "127.0.0.1:3000"), ("origin", "http://localhost:5173"), ("sec-fetch-site", "same-site")], &[]).await;
+  assert_eq!(resp_head.status, 204);
+  assert_eq!(resp_head.headers.get("access-control-allow-origin").unwrap(), "http://localhost:5173");
+  assert_eq!(resp_head.headers.get("access-control-allow-credentials").unwrap(), "true");
+  let head_set_cookie = resp_head.headers.get("set-cookie").unwrap();
   assert!(head_set_cookie.contains(&format!("{HMR_SESSION_COOKIE_NAME}={events_cookie_token}")));
   assert!(!head_set_cookie.contains(&token), "HEAD /hmr/client.js Set-Cookie must never emit reload Bearer auth_token");
 
   // 4. POST /hmr/reload auth, content-type, and postcard execution.
   let cookie_hdr = format!("{HMR_SESSION_COOKIE_NAME}={events_cookie_token}");
-  let reload_cookie_only = TestRequest::post().uri(HMR_RELOAD_ROUTE).header("host", "127.0.0.1:3000").header("cookie", &cookie_hdr).header("content-type", POSTCARD_CONTENT_TYPE).to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&reload_cookie_only, Bytes::new()).await.status(), 401);
+  assert_eq!(client.send("POST", HMR_RELOAD_ROUTE, &[("host", "127.0.0.1:3000"), ("cookie", &cookie_hdr), ("content-type", POSTCARD_CONTENT_TYPE)], &[]).await.status, 401);
 
   // Replaying the minted events cookie token as Authorization: Bearer on POST /hmr/reload must return 401.
-  let reload_cookie_as_bearer = TestRequest::post()
-    .uri(HMR_RELOAD_ROUTE)
-    .header("host", "127.0.0.1:3000")
-    .header("authorization", format!("Bearer {events_cookie_token}"))
-    .header("content-type", POSTCARD_CONTENT_TYPE)
-    .to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&reload_cookie_as_bearer, Bytes::new()).await.status(), 401);
+  let cookie_as_bearer = format!("Bearer {events_cookie_token}");
+  assert_eq!(client.send("POST", HMR_RELOAD_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", &cookie_as_bearer), ("content-type", POSTCARD_CONTENT_TYPE)], &[]).await.status, 401);
 
-  let reload_bad_ct =
-    TestRequest::post().uri(HMR_RELOAD_ROUTE).header("host", "127.0.0.1:3000").header("authorization", format!("Bearer {token}")).header("content-type", "application/json").to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&reload_bad_ct, Bytes::new()).await.status(), 415);
+  assert_eq!(client.send("POST", HMR_RELOAD_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", &bearer), ("content-type", "application/json")], &[]).await.status, 415);
 
-  let reload_req =
-    TestRequest::post().uri(HMR_RELOAD_ROUTE).header("host", "127.0.0.1:3000").header("authorization", format!("Bearer {token}")).header("content-type", POSTCARD_CONTENT_TYPE).to_http_request();
-  let reload_resp = ctrl.handle_ntex_request(&reload_req, Bytes::new()).await;
-  assert_eq!(reload_resp.status(), 200);
-  assert_eq!(reload_resp.headers().get("content-type").unwrap(), POSTCARD_CONTENT_TYPE);
+  let reload_resp = client.send("POST", HMR_RELOAD_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", &bearer), ("content-type", POSTCARD_CONTENT_TYPE)], &[]).await;
+  assert_eq!(reload_resp.status, 200);
+  assert_eq!(reload_resp.headers.get("content-type").unwrap(), POSTCARD_CONTENT_TYPE);
   let parsed: HmrReloadResponse = decode_postcard(&extract_body_bytes(reload_resp)).unwrap();
   assert_eq!(parsed.results.len(), 1);
   assert!(matches!(parsed.results[0], ReloadEvent::Reloaded { .. }));
 
   // 5. GET /hmr/events requires bearer or minted events session cookie (not raw auth_token in cookie), and streams valid JSON SSE frames.
-  let sse_unauth = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&sse_unauth, Bytes::new()).await.status(), 401);
+  assert_eq!(client.send("GET", HMR_EVENTS_ROUTE, &[("host", "127.0.0.1:3000")], &[]).await.status, 401);
 
-  let sse_auth_token_in_cookie = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", format!("{HMR_SESSION_COOKIE_NAME}={token}")).to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&sse_auth_token_in_cookie, Bytes::new()).await.status(), 401);
+  let raw_token_cookie = format!("{HMR_SESSION_COOKIE_NAME}={token}");
+  assert_eq!(client.send("GET", HMR_EVENTS_ROUTE, &[("host", "127.0.0.1:3000"), ("cookie", &raw_token_cookie)], &[]).await.status, 401);
 
-  let sse_req = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", &cookie_hdr).to_http_request();
-  let mut sse_resp = ctrl.handle_ntex_request(&sse_req, Bytes::new()).await;
-  assert_eq!(sse_resp.status(), 200);
-  assert_eq!(sse_resp.headers().get("content-type").unwrap(), SSE_CONTENT_TYPE);
+  let mut sse_resp = client.send("GET", HMR_EVENTS_ROUTE, &[("host", "127.0.0.1:3000"), ("cookie", &cookie_hdr)], &[]).await;
+  assert_eq!(sse_resp.status, 200);
+  assert_eq!(sse_resp.headers.get("content-type").unwrap(), SSE_CONTENT_TYPE);
   let first_frame = next_sse_chunk(&mut sse_resp).await;
   assert!(first_frame.contains("event: connected\n"));
   let data_line = first_frame.lines().find_map(|l| l.strip_prefix("data: ")).expect("SSE data line");
@@ -481,8 +449,7 @@ async fn http_control_security_auth_client_js_reload_and_sse() {
   assert!(json.get("event").and_then(|v| v.get("latest_seq")).is_some());
 
   // Also verify a live broadcast event (Failed with snake_case phase) serializes cleanly over SSE.
-  let sse_req2 = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("authorization", format!("Bearer {token}")).to_http_request();
-  let mut sse_resp2 = ctrl.handle_ntex_request(&sse_req2, Bytes::new()).await;
+  let mut sse_resp2 = client.send("GET", HMR_EVENTS_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", &bearer)], &[]).await;
   let mut sse = SseBodyStream::from_response(&mut sse_resp2);
   // Drain initial connected frame.
   let _ = sse.next_chunk().await;
@@ -499,9 +466,9 @@ async fn http_control_security_auth_client_js_reload_and_sse() {
   assert_eq!(v.get("event").and_then(|e| e.get("error")).and_then(|e| e.get("phase")).and_then(|x| x.as_str()), Some("compile"));
 }
 
-#[ntex::test]
-async fn configure_ntex_mounts_routes_in_real_app() {
-  let dir = TempDir::new("ntex-app");
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configure_cordis_server_mounts_routes_in_real_app() {
+  let dir = TempDir::new("cordis-server-app");
   let wasm_path = dir.path().join("app.wasm");
   let v1 = encode_postcard(&PluginVersion { version: "v1".into(), build: 1 }).unwrap();
   std::fs::write(&wasm_path, build_static_plugin_wasm(&v1, b"e1")).unwrap();
@@ -516,35 +483,30 @@ async fn configure_ntex_mounts_routes_in_real_app() {
 
   let ctrl = HmrHttpControl::new(hmr.clone());
   let token = ctrl.auth_token().to_owned();
-  let app = ntex::web::test::init_service(ntex::web::App::new().configure(move |cfg| ctrl.clone().configure_ntex(cfg))).await;
+  let bearer = format!("Bearer {token}");
+  let client = HmrTestClient::new(&ctrl);
 
   // GET /hmr/client.js
-  let req_js = TestRequest::get().uri(HMR_CLIENT_ROUTE).header("host", "127.0.0.1:3000").to_request();
-  let resp_js = ntex::web::test::call_service(&app, req_js).await;
-  assert_eq!(resp_js.status(), 200);
-  assert_eq!(resp_js.headers().get("content-type").unwrap(), JS_CONTENT_TYPE);
+  let resp_js = client.send("GET", HMR_CLIENT_ROUTE, &[("host", "127.0.0.1:3000")], &[]).await;
+  assert_eq!(resp_js.status, 200);
+  assert_eq!(resp_js.headers.get("content-type").unwrap(), JS_CONTENT_TYPE);
 
   // HEAD /hmr/client.js
-  let req_head = TestRequest::default().method(ntex::http::Method::HEAD).uri(HMR_CLIENT_ROUTE).header("host", "127.0.0.1:3000").to_request();
-  let resp_head = ntex::web::test::call_service(&app, req_head).await;
-  assert_eq!(resp_head.status(), 204);
+  let resp_head = client.send("HEAD", HMR_CLIENT_ROUTE, &[("host", "127.0.0.1:3000")], &[]).await;
+  assert_eq!(resp_head.status, 204);
 
   // GET /hmr/events
-  let req_events = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("authorization", format!("Bearer {token}")).to_request();
-  let resp_events = ntex::web::test::call_service(&app, req_events).await;
-  assert_eq!(resp_events.status(), 200);
-  assert_eq!(resp_events.headers().get("content-type").unwrap(), SSE_CONTENT_TYPE);
+  let resp_events = client.send("GET", HMR_EVENTS_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", &bearer)], &[]).await;
+  assert_eq!(resp_events.status, 200);
+  assert_eq!(resp_events.headers.get("content-type").unwrap(), SSE_CONTENT_TYPE);
 
   // POST /hmr/reload
-  let req_reload =
-    TestRequest::post().uri(HMR_RELOAD_ROUTE).header("host", "127.0.0.1:3000").header("authorization", format!("Bearer {token}")).header("content-type", POSTCARD_CONTENT_TYPE).to_request();
-  let resp_reload = ntex::web::test::call_service(&app, req_reload).await;
-  assert_eq!(resp_reload.status(), 200);
+  let resp_reload = client.send("POST", HMR_RELOAD_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", &bearer), ("content-type", POSTCARD_CONTENT_TYPE)], &[]).await;
+  assert_eq!(resp_reload.status, 200);
 
   // Unknown route -> 404
-  let req_unknown = TestRequest::get().uri("/hmr/does-not-exist").header("host", "127.0.0.1:3000").header("authorization", format!("Bearer {token}")).to_request();
-  let resp_unknown = ntex::web::test::call_service(&app, req_unknown).await;
-  assert_eq!(resp_unknown.status(), 404);
+  let resp_unknown = client.send("GET", "/hmr/does-not-exist", &[("host", "127.0.0.1:3000"), ("authorization", &bearer)], &[]).await;
+  assert_eq!(resp_unknown.status, 404);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -564,89 +526,66 @@ async fn http_auth_headers_cookies_and_reload_status_codes() {
 
   // 1. Empty token control rejects client.js (GET/HEAD), events, and reload with 401.
   let empty_ctrl = HmrHttpControl::with_token(hmr.clone(), "");
-  let req_js = TestRequest::get().uri(HMR_CLIENT_ROUTE).header("host", "127.0.0.1:3000").to_http_request();
-  assert_eq!(empty_ctrl.handle_ntex_request(&req_js, Bytes::new()).await.status(), 401);
-  let req_js_head = TestRequest::default().method(ntex::http::Method::HEAD).uri(HMR_CLIENT_ROUTE).header("host", "127.0.0.1:3000").to_http_request();
-  assert_eq!(empty_ctrl.handle_ntex_request(&req_js_head, Bytes::new()).await.status(), 401);
-  let req_empty_events = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", format!("{HMR_SESSION_COOKIE_NAME}=")).to_http_request();
-  assert_eq!(empty_ctrl.handle_ntex_request(&req_empty_events, Bytes::new()).await.status(), 401);
-  let req_empty_bearer = TestRequest::post().uri(HMR_RELOAD_ROUTE).header("host", "127.0.0.1:3000").header("authorization", "Bearer ").header("content-type", POSTCARD_CONTENT_TYPE).to_http_request();
-  assert_eq!(empty_ctrl.handle_ntex_request(&req_empty_bearer, Bytes::new()).await.status(), 401);
+  let empty_client = HmrTestClient::new(&empty_ctrl);
+  assert_eq!(empty_client.send("GET", HMR_CLIENT_ROUTE, &[("host", "127.0.0.1:3000")], &[]).await.status, 401);
+  assert_eq!(empty_client.send("HEAD", HMR_CLIENT_ROUTE, &[("host", "127.0.0.1:3000")], &[]).await.status, 401);
+  let empty_cookie = format!("{HMR_SESSION_COOKIE_NAME}=");
+  assert_eq!(empty_client.send("GET", HMR_EVENTS_ROUTE, &[("host", "127.0.0.1:3000"), ("cookie", &empty_cookie)], &[]).await.status, 401);
+  assert_eq!(empty_client.send("POST", HMR_RELOAD_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", "Bearer "), ("content-type", POSTCARD_CONTENT_TYPE)], &[]).await.status, 401);
 
   let ctrl = HmrHttpControl::with_token(hmr.clone(), "secret-token-123");
   let token = ctrl.auth_token();
-  let resp_js = ctrl.handle_ntex_request(&req_js, Bytes::new()).await;
-  assert_eq!(resp_js.status(), 200);
-  let cookie_token = resp_js.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().trim().strip_prefix(&format!("{HMR_SESSION_COOKIE_NAME}=")).unwrap().to_owned();
+  let bearer = format!("Bearer {token}");
+  let client = HmrTestClient::new(&ctrl);
+  let resp_js = client.send("GET", HMR_CLIENT_ROUTE, &[("host", "127.0.0.1:3000")], &[]).await;
+  assert_eq!(resp_js.status, 200);
+  let cookie_token = resp_js.headers.get("set-cookie").unwrap().split(';').next().unwrap().trim().strip_prefix(&format!("{HMR_SESSION_COOKIE_NAME}=")).unwrap().to_owned();
   assert_ne!(cookie_token, token);
 
   // 2. Invalid Bearer tokens rejected (including replaying the events cookie token); case-insensitive ` bearer  ` prefix accepted.
   for bad_auth in ["Basic dXNlcjpwYXNz".to_owned(), "Bearer wrong-token".to_owned(), "Bearer".to_owned(), "Bearersecret-token-123".to_owned(), format!("Bearer {cookie_token}")] {
-    let req = TestRequest::post().uri(HMR_RELOAD_ROUTE).header("host", "127.0.0.1:3000").header("authorization", bad_auth.as_str()).header("content-type", POSTCARD_CONTENT_TYPE).to_http_request();
-    assert_eq!(ctrl.handle_ntex_request(&req, Bytes::new()).await.status(), 401, "bad auth {bad_auth:?} must return 401");
+    assert_eq!(
+      client.send("POST", HMR_RELOAD_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", bad_auth.as_str()), ("content-type", POSTCARD_CONTENT_TYPE)], &[]).await.status,
+      401,
+      "bad auth {bad_auth:?} must return 401"
+    );
   }
 
-  let req_ci_bearer = TestRequest::post()
-    .uri(HMR_RELOAD_ROUTE)
-    .header("host", "127.0.0.1:3000")
-    .header("authorization", format!(" bearer  {token} "))
-    .header("content-type", "application/x-postcard; charset=utf-8")
-    .to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&req_ci_bearer, Bytes::new()).await.status(), 200);
+  let ci_bearer = format!(" bearer  {token} ");
+  assert_eq!(client.send("POST", HMR_RELOAD_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", &ci_bearer), ("content-type", "application/x-postcard; charset=utf-8")], &[]).await.status, 200);
 
   // 3. Invalid cookies (including reload Bearer token in cookie), quoted events cookie, >4096 bytes, >64 pairs.
-  let req_bad_cookie = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", format!("{HMR_SESSION_COOKIE_NAME}=wrong")).to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&req_bad_cookie, Bytes::new()).await.status(), 401);
+  let bad_cookie = format!("{HMR_SESSION_COOKIE_NAME}=wrong");
+  assert_eq!(client.send("GET", HMR_EVENTS_ROUTE, &[("host", "127.0.0.1:3000"), ("cookie", &bad_cookie)], &[]).await.status, 401);
 
-  let req_bearer_in_cookie = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", format!("{HMR_SESSION_COOKIE_NAME}={token}")).to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&req_bearer_in_cookie, Bytes::new()).await.status(), 401);
+  let bearer_in_cookie = format!("{HMR_SESSION_COOKIE_NAME}={token}");
+  assert_eq!(client.send("GET", HMR_EVENTS_ROUTE, &[("host", "127.0.0.1:3000"), ("cookie", &bearer_in_cookie)], &[]).await.status, 401);
 
-  let req_quoted_cookie = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", format!("{HMR_SESSION_COOKIE_NAME}=\"{cookie_token}\"")).to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&req_quoted_cookie, Bytes::new()).await.status(), 200);
+  let quoted_cookie = format!("{HMR_SESSION_COOKIE_NAME}=\"{cookie_token}\"");
+  assert_eq!(client.send("GET", HMR_EVENTS_ROUTE, &[("host", "127.0.0.1:3000"), ("cookie", &quoted_cookie)], &[]).await.status, 200);
 
   let overlong_cookie = format!("pad={}; {HMR_SESSION_COOKIE_NAME}={cookie_token}", "a".repeat(4100));
-  let req_long_cookie = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", overlong_cookie).to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&req_long_cookie, Bytes::new()).await.status(), 401);
+  assert_eq!(client.send("GET", HMR_EVENTS_ROUTE, &[("host", "127.0.0.1:3000"), ("cookie", &overlong_cookie)], &[]).await.status, 401);
 
   let mut many_pairs = (0..64).map(|i| format!("k{i}=v{i}")).collect::<Vec<_>>().join("; ");
   many_pairs.push_str(&format!("; {HMR_SESSION_COOKIE_NAME}={cookie_token}"));
-  let req_many_pairs = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", many_pairs).to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&req_many_pairs, Bytes::new()).await.status(), 401);
+  assert_eq!(client.send("GET", HMR_EVENTS_ROUTE, &[("host", "127.0.0.1:3000"), ("cookie", &many_pairs)], &[]).await.status, 401);
 
   // 4. Duplicate headers in single_hdr and per-header byte limits.
-  let dup_auth = TestRequest::post()
-    .uri(HMR_RELOAD_ROUTE)
-    .header("host", "127.0.0.1:3000")
-    .header("authorization", format!("Bearer {token}"))
-    .header("authorization", format!("Bearer {token}"))
-    .header("content-type", POSTCARD_CONTENT_TYPE)
-    .to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&dup_auth, Bytes::new()).await.status(), 401);
-
-  let dup_host = TestRequest::get().uri(HMR_CLIENT_ROUTE).header("host", "127.0.0.1:3000").header("host", "localhost:3000").to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&dup_host, Bytes::new()).await.status(), 403);
-
-  let overlong_host = TestRequest::get().uri(HMR_CLIENT_ROUTE).header("host", format!("localhost:{}", "3".repeat(130))).to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&overlong_host, Bytes::new()).await.status(), 403);
-
-  let overlong_ct = TestRequest::post()
-    .uri(HMR_RELOAD_ROUTE)
-    .header("host", "127.0.0.1:3000")
-    .header("authorization", format!("Bearer {token}"))
-    .header("content-type", format!("{POSTCARD_CONTENT_TYPE}; p={}", "x".repeat(260)))
-    .to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&overlong_ct, Bytes::new()).await.status(), 415);
+  assert_eq!(
+    client.send("POST", HMR_RELOAD_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", &bearer), ("authorization", &bearer), ("content-type", POSTCARD_CONTENT_TYPE)], &[]).await.status,
+    401
+  );
+  assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "127.0.0.1:3000"), ("host", "localhost:3000")], &[]).await.status, 403);
+  let overlong_host = format!("localhost:{}", "3".repeat(130));
+  assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", &overlong_host)], &[]).await.status, 403);
+  let overlong_ct = format!("{POSTCARD_CONTENT_TYPE}; p={}", "x".repeat(260));
+  assert_eq!(client.send("POST", HMR_RELOAD_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", &bearer), ("content-type", &overlong_ct)], &[]).await.status, 415);
 
   // 5. POST /hmr/reload status codes: 400 invalid postcard, 404 unknown route with auth, 415 bad media type.
-  let bad_postcard =
-    TestRequest::post().uri(HMR_RELOAD_ROUTE).header("host", "127.0.0.1:3000").header("authorization", format!("Bearer {token}")).header("content-type", POSTCARD_CONTENT_TYPE).to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&bad_postcard, Bytes::from_static(&[0xff, 0xff, 0xff])).await.status(), 400);
-
-  let unknown_authed = TestRequest::post().uri("/hmr/unknown").header("host", "127.0.0.1:3000").header("authorization", format!("Bearer {token}")).to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&unknown_authed, Bytes::new()).await.status(), 404);
-
-  let bad_media = TestRequest::post().uri(HMR_RELOAD_ROUTE).header("host", "127.0.0.1:3000").header("authorization", format!("Bearer {token}")).header("content-type", "text/plain").to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&bad_media, Bytes::new()).await.status(), 415);
+  assert_eq!(client.send("POST", HMR_RELOAD_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", &bearer), ("content-type", POSTCARD_CONTENT_TYPE)], &[0xff, 0xff, 0xff]).await.status, 400);
+  assert_eq!(client.send("POST", "/hmr/unknown", &[("host", "127.0.0.1:3000"), ("authorization", &bearer)], &[]).await.status, 404);
+  assert_eq!(client.send("POST", HMR_RELOAD_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", &bearer), ("content-type", "text/plain")], &[]).await.status, 415);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -655,11 +594,11 @@ async fn loopback_security_obfuscated_ips_referer_and_sec_fetch_site() {
   let loader = test_loader();
   let hmr = WasmHmr::with_defaults(ctx, loader);
   let ctrl = HmrHttpControl::new(hmr);
+  let client = HmrTestClient::new(&ctrl);
 
   // Obfuscated IPs, port 0, backslashes, userinfo prefixes in Host.
   for bad_host in ["2130706433", "0x7f000001", "[::ffff:127.0.0.1]", "[0:0:0:0:0:0:0:1]", "localhost:0", "localhost\\evil", "user@localhost:3000", "@localhost:3000"] {
-    let req = TestRequest::get().uri(HMR_CLIENT_ROUTE).header("host", bad_host).to_http_request();
-    assert_eq!(ctrl.handle_ntex_request(&req, Bytes::new()).await.status(), 403, "host {bad_host:?} must be rejected");
+    assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", bad_host)], &[]).await.status, 403, "host {bad_host:?} must be rejected");
   }
 
   // Obfuscated IPs, port 0, backslashes, userinfo, and trailing delimiters in Origin.
@@ -667,21 +606,16 @@ async fn loopback_security_obfuscated_ips_referer_and_sec_fetch_site() {
     "http://2130706433:3000", "http://0x7f000001:3000", "http://[::ffff:127.0.0.1]:3000", "http://[0:0:0:0:0:0:0:1]:3000", "http://localhost:0", "http://localhost\\evil.com",
     "http://user:pass@localhost:3000", "http://@localhost:3000", "http://localhost:3000/", "http://localhost:", "http://localhost?", "http://localhost#",
   ] {
-    let req = TestRequest::get().uri(HMR_CLIENT_ROUTE).header("host", "localhost:3000").header("origin", bad_origin).to_http_request();
-    assert_eq!(ctrl.handle_ntex_request(&req, Bytes::new()).await.status(), 403, "origin {bad_origin:?} must be rejected");
+    assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "localhost:3000"), ("origin", bad_origin)], &[]).await.status, 403, "origin {bad_origin:?} must be rejected");
   }
 
   // Referer fallback accepted for sec-fetch-site: same-site when Origin is absent.
-  let referer_ok =
-    TestRequest::get().uri(HMR_CLIENT_ROUTE).header("host", "localhost:3000").header("sec-fetch-site", "same-site").header("referer", "http://localhost:5173/app/index.html?x=1").to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&referer_ok, Bytes::new()).await.status(), 200);
+  assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "localhost:3000"), ("sec-fetch-site", "same-site"), ("referer", "http://localhost:5173/app/index.html?x=1")], &[]).await.status, 200);
 
   // Duplicate or overlong sec-fetch-site headers rejected.
-  let dup_sfs = TestRequest::get().uri(HMR_CLIENT_ROUTE).header("host", "localhost:3000").header("sec-fetch-site", "same-origin").header("sec-fetch-site", "same-origin").to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&dup_sfs, Bytes::new()).await.status(), 403);
-
-  let overlong_sfs = TestRequest::get().uri(HMR_CLIENT_ROUTE).header("host", "localhost:3000").header("sec-fetch-site", "a".repeat(33)).to_http_request();
-  assert_eq!(ctrl.handle_ntex_request(&overlong_sfs, Bytes::new()).await.status(), 403);
+  assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "localhost:3000"), ("sec-fetch-site", "same-origin"), ("sec-fetch-site", "same-origin")], &[]).await.status, 403);
+  let overlong_sfs = "a".repeat(33);
+  assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "localhost:3000"), ("sec-fetch-site", &overlong_sfs)], &[]).await.status, 403);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -772,10 +706,11 @@ async fn sse_backpressure_lagged_and_closed() {
   let hmr = WasmHmr::with_defaults(ctx, loader);
   let ctrl = HmrHttpControl::new(hmr.clone());
   let token = ctrl.auth_token().to_owned();
+  let bearer = format!("Bearer {token}");
+  let client = HmrTestClient::new(&ctrl);
 
-  let sse_req = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("authorization", format!("Bearer {token}")).to_http_request();
-  let mut resp = ctrl.handle_ntex_request(&sse_req, Bytes::new()).await;
-  assert_eq!(resp.status(), 200);
+  let mut resp = client.send("GET", HMR_EVENTS_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", &bearer)], &[]).await;
+  assert_eq!(resp.status, 200);
 
   let mut sse = SseBodyStream::from_response(&mut resp);
 
@@ -791,7 +726,8 @@ async fn sse_backpressure_lagged_and_closed() {
   let lagged_str = sse.next_chunk().await;
   assert!(lagged_str.contains("event: full-reload\n"), "expected full-reload on lag, got: {lagged_str}");
 
-  // 3. Drop WasmHmr & HmrHttpControl -> RecvError::Closed ends the stream.
+  // 3. Drop WasmHmr, HmrHttpControl, & HmrTestClient -> RecvError::Closed ends the stream.
+  drop(client);
   drop(ctrl);
   drop(hmr);
   let ended = tokio::time::timeout(Duration::from_secs(2), async {

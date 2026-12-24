@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![recursion_limit = "256"]
 
 //! Declarative command-line parser, help renderer, table-driven shell completions,
@@ -6,14 +7,8 @@
 #[doc(hidden)]
 #[cfg(all(any(feature = "builder", feature = "hmr"), not(target_arch = "wasm32")))]
 pub mod builder;
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-pub(crate) mod builder_core;
 #[doc(hidden)]
 pub mod cli;
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub(crate) mod decl;
-#[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
-pub(crate) mod hmr;
 #[doc(hidden)]
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub mod runtime;

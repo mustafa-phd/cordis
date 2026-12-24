@@ -103,7 +103,7 @@ mod app {
       CliAction::None => {}
       CliAction::Init(o) | CliAction::New(o) => {
         let sc = ScaffoldOptions { name: "cordis".into(), version: CORDIS_VERSION.into(), ..Default::default() };
-        exit_if(run_scaffold_with_args(sc, o.to_create_args(), &cwd));
+        exit_if(run_scaffold_with_args(sc, o, &cwd));
       }
       CliAction::Info(o) => match o.graph {
         Some(gf) => emit_graph("info", &o.config_path, &o.env, &o.config_overrides, gf, c_err),

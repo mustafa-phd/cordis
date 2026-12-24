@@ -580,7 +580,7 @@ fn optspec_values_validation_typo_suggestions_and_short_flag_clustering() {
   }
   match parse_args(&sv(&["new", "demo", "-fytwasm-plugin"]), WorkerConfig::default()).expect("parse -fytwasm-plugin") {
     CliAction::New(o) => {
-      assert!(o.force);
+      assert!(o.forced);
       assert!(o.yes);
       assert_eq!(o.template.as_deref(), Some("wasm-plugin"));
     }
