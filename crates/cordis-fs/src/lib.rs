@@ -17,8 +17,7 @@ pub use local::LocalFs;
 #[cfg(not(target_arch = "wasm32"))]
 pub use local::confine::{
   ConfineError, canonicalize_confined, canonicalize_under_canon_root, ensure_parent, has_traversal_or_abs, non_empty_parent, normalize_confined_rel_path, parent_dir_or_dot, read_bounded_bytes,
-  read_bounded_bytes_async, read_bounded_bytes_display, read_bounded_bytes_in_dir, read_bounded_bytes_nofollow, read_bounded_string, read_bounded_string_async, read_bounded_string_display,
-  read_bounded_string_in_dir, read_bounded_string_nofollow, resolve_relative_path,
+  read_bounded_bytes_async, read_bounded_string, read_bounded_string_async, read_bounded_string_display, read_bounded_string_in_dir, read_bounded_string_nofollow, resolve_relative_path,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use local::safe_open::{
@@ -474,27 +473,21 @@ fn normalize_prefix(prefix: &str, check_hier: bool, kind: &str) -> FsResult<Stri
 fn path_prefix_match(pre: &str, path: &str) -> bool {
   pre.is_empty() || path == pre || (path.len() > pre.len() && path.starts_with(pre) && path.as_bytes()[pre.len()] == b'/')
 }
-pub fn encode_name(name: &str) -> String {
-  utf8_percent_encode(name, NAME_ENCODE_SET).to_string()
-}
-pub fn decode_percent_strict_result(input: &str) -> Result<String, &'static str> {
+pub fn decode_percent_strict(input: &str) -> Option<String> {
   let b = input.as_bytes();
   let Some(mut i) = b.iter().position(|&c| c == b'%') else {
-    return Ok(input.to_owned());
+    return Some(input.to_owned());
   };
   loop {
     if !b.get(i + 1).is_some_and(u8::is_ascii_hexdigit) || !b.get(i + 2).is_some_and(u8::is_ascii_hexdigit) {
-      return Err("malformed percent-encoding");
+      return None;
     }
     match b[i + 3..].iter().position(|&c| c == b'%') {
       Some(rel) => i += 3 + rel,
       None => break,
     }
   }
-  percent_decode_str(input).decode_utf8().map(Cow::into_owned).map_err(|_| "invalid UTF-8")
-}
-pub fn decode_percent_strict(input: &str) -> Option<String> {
-  decode_percent_strict_result(input).ok()
+  percent_decode_str(input).decode_utf8().ok().map(Cow::into_owned)
 }
 fn write_segments<'a>(names: impl IntoIterator<Item = &'a str>, base: &Url, out: &mut String) -> bool {
   let (mut count, mut last_was_dotdot) = (0usize, false);
@@ -574,29 +567,29 @@ pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<
 pub fn assert_location(url: &Url) -> FsResult<()> {
   let href = url.as_str();
   let sc_len = url.scheme().len();
-  if !url.path().starts_with('/') && href.as_bytes().get(sc_len..sc_len + 3) != Some(b"://") {
-    return Ok(());
+  let hierarchical = url.path().starts_with('/') || href.as_bytes().get(sc_len..sc_len + 3) == Some(b"://");
+  if hierarchical {
+    ensure(url.query().is_none() && url.fragment().is_none() && !href.ends_with(['?', '#']), || inv_path(url, format!("query/fragment disallowed: {href}")))?;
   }
-  ensure(url.query().is_none() && url.fragment().is_none() && !href.ends_with(['?', '#']), || inv_path(url, format!("query/fragment disallowed: {href}")))?;
-  let path = url.path();
-  if !path.as_bytes().contains(&b'%') {
-    return Ok(());
-  }
-  for seg in path.split('/') {
+  for seg in url.path().split('/') {
+    ensure(!matches!(seg, "." | ".."), || inv_path(url, format!("dot segment disallowed: {href}")))?;
     let b = seg.as_bytes();
     let Some(mut i) = b.iter().position(|&c| c == b'%') else { continue };
     loop {
       let (Some(&h1), Some(&h2)) = (b.get(i + 1), b.get(i + 2)) else {
         return Err(inv_path(url, format!("invalid percent-encoding in {url}")));
       };
-      ensure(!(h1 == b'2' && h2.eq_ignore_ascii_case(&b'f')), || inv_path(url, format!("encoded '/' disallowed: {href}")))?;
+      if hierarchical {
+        ensure(!(h1 == b'2' && h2.eq_ignore_ascii_case(&b'f')), || inv_path(url, format!("encoded '/' disallowed: {href}")))?;
+      }
       ensure(h1.is_ascii_hexdigit() && h2.is_ascii_hexdigit(), || inv_path(url, format!("invalid percent-encoding in {url}")))?;
       match b[i + 3..].iter().position(|&c| c == b'%') {
         Some(rel) => i += 3 + rel,
         None => break,
       }
     }
-    percent_decode_str(seg).decode_utf8().map_err(|_| inv_path(url, format!("invalid percent-encoding in {url}")))?;
+    let dec = percent_decode_str(seg).decode_utf8().map_err(|_| inv_path(url, format!("invalid percent-encoding in {url}")))?;
+    ensure(!matches!(dec.as_ref(), "." | ".."), || inv_path(url, format!("encoded dot segment disallowed: {href}")))?;
   }
   Ok(())
 }
@@ -794,7 +787,6 @@ pub mod provider {
       truncate: true,
       set_times: true,
     };
-    pub const WITHOUT_SYMLINKS: Self = Self { realpath: false, symlink: false, read_link: false, ..Self::ALL };
   }
   fn unsup<T: Send + 'static>(url: Url, op: &'static str) -> BoxFuture<'static, FsResult<T>> {
     Box::pin(async move { Err(FsError::not_supported(Some(url), format!("provider does not support {op}()"))) })
@@ -1490,9 +1482,6 @@ pub mod watcher {
     }
     pub fn ready(&self) -> WatchReady<'_> {
       WatchReady { watcher: self, waker_id: None }
-    }
-    pub fn emit_change(&self, url: Url) {
-      self.emit_event(WatchEvent { url, kind: WatchEventKind::Any });
     }
     fn add_hook(self: &Arc<Self>, hook: Hook) -> (Box<dyn FnOnce() + Send>, bool) {
       let (id, ready) = {
@@ -2689,15 +2678,17 @@ impl Fs {
     })))
   }
   async fn prep_confined(&self, url: &Url, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, name: &str, fl: bool) -> FsResult<(Mount, Url, OpContext)> {
-    let root = conf_root(self.policy.as_deref(), url, url, req, name)?;
+    self.check_policy(url, req, name)?;
     let m = self.route(url)?;
     m.require_op(chk, name, url)?;
-    if m.provider.capabilities().local_confinement && root.is_some() {
-      return Ok((m, url.clone(), OpContext::from_arcs(root, None)));
-    }
-    let c = resolve_policy_url_with(self.policy.as_deref(), &m, url, req, name, fl).await?;
-    let ctx_root = if c == *url { root } else { conf_root(self.policy.as_deref(), &c, url, req, name)? };
-    Ok((m, c, op_ctx(ctx_root)))
+    let (c, ctx) = resolve_target_with(self.policy.as_deref(), &m, url, req, name, fl).await?;
+    Ok((m, c, ctx))
+  }
+  fn resolve_pair(&self, src: impl Into<PathInput>, dst: impl Into<PathInput>, sp: FsPermissionSet, dp: FsPermissionSet, op: &str) -> FsResult<(Url, Url, Mount, Mount)> {
+    let (from, to) = (self.resolve(src)?, self.resolve(dst)?);
+    self.check_policy(&from, sp, op)?;
+    self.check_policy(&to, dp, op)?;
+    Ok((from.clone(), to.clone(), self.route(&from)?, self.route(&to)?))
   }
   async fn run_op<T>(
     &self, p: impl Into<PathInput>, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, op: &str, fl: bool,
@@ -2864,10 +2855,7 @@ impl Fs {
     self.copy_with(src, dest, CopyOptions::default()).await
   }
   pub async fn copy_with(&self, src: impl Into<PathInput>, dest: impl Into<PathInput>, opts: CopyOptions) -> FsResult<u64> {
-    let (from, to) = (self.resolve(src)?, self.resolve(dest)?);
-    self.check_policy(&from, FsPermissionSet::READ, "copy")?;
-    self.check_policy(&to, FsPermissionSet::WRITE, "copy")?;
-    let (sm, dm) = (self.route(&from)?, self.route(&to)?);
+    let (from, to, sm, dm) = self.resolve_pair(src, dest, FsPermissionSet::READ, FsPermissionSet::WRITE, "copy")?;
     if opts.recursive {
       if sm.provider.supported_ops().stat && self.lstat(&from).await?.entry_type == EntryType::Directory {
         ensure(!Self::is_same_or_descendant(&from, &to), || inv_path(&to, format!("cannot copy {from} into {to}")))?;
@@ -2881,11 +2869,8 @@ impl Fs {
     self.copy_single(&from, &to, &sm, &dm, opts).await
   }
   pub async fn hard_link(&self, src: impl Into<PathInput>, dest: impl Into<PathInput>) -> FsResult<()> {
-    let (from, to) = (self.resolve(src)?, self.resolve(dest)?);
     let src_perms = FsPermissionSet::READ | FsPermissionSet::WRITE;
-    self.check_policy(&from, src_perms, "hard_link")?;
-    self.check_policy(&to, FsPermissionSet::WRITE, "hard_link")?;
-    let (sm, dm) = (self.route(&from)?, self.route(&to)?);
+    let (from, to, sm, dm) = self.resolve_pair(src, dest, src_perms, FsPermissionSet::WRITE, "hard_link")?;
     ensure(sm.id == dm.id, || fserr(FsErrorCode::CrossesDevices, &from, format!("cross-mount hard_link {from} -> {to}")))?;
     sm.require_op(|o| o.hard_link, "hard_link", &from)?;
     let (cf, ct, ctx) = self.prep_pair((&sm, &from, src_perms), (&dm, &to, FsPermissionSet::WRITE), "hard_link", (false, false)).await?;
@@ -2968,10 +2953,7 @@ impl Fs {
     Ok(total)
   }
   pub async fn rename(&self, src: impl Into<PathInput>, dest: impl Into<PathInput>) -> FsResult<()> {
-    let (from, to) = (self.resolve(src)?, self.resolve(dest)?);
-    self.check_policy(&from, FsPermissionSet::WRITE, "rename")?;
-    self.check_policy(&to, FsPermissionSet::WRITE, "rename")?;
-    let (sm, dm) = (self.route(&from)?, self.route(&to)?);
+    let (from, to, sm, dm) = self.resolve_pair(src, dest, FsPermissionSet::WRITE, FsPermissionSet::WRITE, "rename")?;
     if sm.id != dm.id {
       self.check_policy(&from, FsPermissionSet::READ, "rename")?;
       let is_dir = sm.provider.supported_ops().stat && self.lstat(&from).await?.entry_type == EntryType::Directory;
@@ -3433,6 +3415,18 @@ pub mod memory {
   fn ready_fut<'a, T: Send + 'a>(res: FsResult<T>) -> BoxFuture<'a, FsResult<T>> {
     Box::pin(std::future::ready(res))
   }
+  fn not_found(u: &Url) -> FsError {
+    fserr(FsErrorCode::NotFound, u, "not found")
+  }
+  fn is_dir_err(u: &Url) -> FsError {
+    fserr(FsErrorCode::IsADirectory, u, "is a directory")
+  }
+  fn not_dir_err(u: &Url) -> FsError {
+    fserr(FsErrorCode::NotADirectory, u, "not a directory")
+  }
+  fn exists_err(u: &Url) -> FsError {
+    fserr(FsErrorCode::AlreadyExists, u, "already exists")
+  }
   type Notes = Vec<(Arc<Watcher>, WatchEvent)>;
 
   struct FileInode {
@@ -3642,6 +3636,9 @@ pub mod memory {
         return Ok(Cow::Borrowed(&[]));
       }
       let Some(tree) = self.roots.get(root) else {
+        if segs.iter().any(|s| s == "..") {
+          return self.resolve_slow(&Node::dir(0), segs, url, flags, q, 0).map(Cow::Owned);
+        }
         return if deep_miss || (allow_miss && segs.len() == 1) { Ok(Cow::Borrowed(segs)) } else { Err(fserr(FsErrorCode::NotFound, url, "not found")) };
       };
       let mut cur_node = tree;
@@ -3657,7 +3654,10 @@ pub mod memory {
             }
             Some(n) if !is_last && !n.is_dir() => return Err(fserr(FsErrorCode::NotADirectory, url, "not a directory")),
             Some(n) => cur_node = n,
-            None if (is_last && allow_miss) || deep_miss => return Ok(Cow::Borrowed(segs)),
+            None if is_last && allow_miss => return Ok(Cow::Borrowed(segs)),
+            None if deep_miss => {
+              return if segs[idx + 1..].iter().any(|s| s == "..") { self.resolve_slow(tree, segs, url, flags, q, idx).map(Cow::Owned) } else { Ok(Cow::Borrowed(segs)) };
+            }
             None => return Err(fserr(FsErrorCode::NotFound, url, "not found")),
           },
           _ => return Err(fserr(FsErrorCode::NotADirectory, url, "not a directory")),
@@ -3738,6 +3738,7 @@ pub mod memory {
     let (trail, mut segs) = (path.len() > 1 && path.ends_with('/'), Vec::new());
     for raw in path.split('/').filter(|s| !s.is_empty()) {
       let dec = percent_decode_segment(raw, &url)?;
+      ensure(!matches!(dec.as_str(), "." | "..") && !dec.contains('/'), || FsError::invalid_path(Some(url.clone()), "dot or slash segment disallowed"))?;
       ensure(dec.len() <= q.max_seg, || FsError::invalid_path(Some(url.clone()), "segment too long"))?;
       segs.push(dec);
     }
@@ -3865,7 +3866,7 @@ pub mod memory {
           for i in 1..loc.segs.len() + usize::from(!is_file) {
             match lookup(staged, &loc.root, &loc.segs[..i]) {
               Some(None) => {}
-              Some(Some(_)) => return Err(fserr(FsErrorCode::NotADirectory, &loc.url, "not a directory")),
+              Some(Some(_)) => return Err(not_dir_err(&loc.url)),
               None => {
                 staged.entry(loc.root.clone()).or_default().insert(loc.segs[..i].to_vec(), None);
                 acc.1 += 1;
@@ -3877,7 +3878,7 @@ pub mod memory {
               loc.check_file(false)?;
               ensure(data.len() <= q.max_file, || fserr(FsErrorCode::Unknown, &loc.url, "exceeds max_file_bytes"))?;
               match lookup(staged, &loc.root, &loc.segs) {
-                Some(None) => return Err(fserr(FsErrorCode::IsADirectory, &loc.url, "is a directory")),
+                Some(None) => return Err(is_dir_err(&loc.url)),
                 Some(Some(prev)) => acc.0 += data.len() as isize - prev as isize,
                 None => (acc.0, acc.1) = (acc.0 + data.len() as isize, acc.1 + 1),
               }
@@ -3940,9 +3941,9 @@ pub mod memory {
       self.with_write(|st| {
         let segs = st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW, self.quotas)?.into_owned();
         let (is_d, file_ino) = {
-          let node = st.get(&loc.root, &segs).ok_or_else(|| fserr(FsErrorCode::NotFound, &loc.url, "not found"))?;
+          let node = st.get(&loc.root, &segs).ok_or_else(|| not_found(&loc.url))?;
           let is_d = node.is_dir();
-          ensure(!(loc.trail && !is_d), || fserr(FsErrorCode::NotADirectory, &loc.url, "not a directory"))?;
+          ensure(!(loc.trail && !is_d), || not_dir_err(&loc.url))?;
           (is_d, if let NodeKind::File(ino) = node.kind { Some(ino) } else { None })
         };
         if let Some(ino) = file_ino {
@@ -4016,8 +4017,8 @@ pub mod memory {
         return Ok((Stats { entry_type: EntryType::Directory, size: 0, mtime_ms: now_millis(), mode: Some(0o755), version: None, dev: None, ino: None }, Cow::Borrowed(&[])));
       }
       let segs = st.resolve(&loc.root, &loc.segs, &loc.url, if follow || loc.trail { FOLLOW } else { NO_FOLLOW }, self.quotas)?;
-      let node = st.get(&loc.root, &segs).ok_or_else(|| fserr(FsErrorCode::NotFound, &loc.url, "not found"))?;
-      ensure(!(loc.trail && !node.is_dir()), || fserr(FsErrorCode::NotADirectory, &loc.url, "not a directory"))?;
+      let node = st.get(&loc.root, &segs).ok_or_else(|| not_found(&loc.url))?;
+      ensure(!(loc.trail && !node.is_dir()), || not_dir_err(&loc.url))?;
       Ok((node.stats(&st.inodes, self.dev), segs))
     }
     fn resolve_and_stat_one(&self, st: &State, url: Url, follow: bool) -> FsResult<ResolveAndStatResult> {
@@ -4044,7 +4045,7 @@ pub mod memory {
     fn realpath(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
       self.read_op(url, |loc, st| {
         let segs = st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW_MISS, self.quotas)?;
-        ensure(!(loc.trail && !segs.is_empty() && st.get(&loc.root, &segs).is_some_and(|n| !n.is_dir())), || fserr(FsErrorCode::NotADirectory, &loc.url, "not a directory"))?;
+        ensure(!(loc.trail && !segs.is_empty() && st.get(&loc.root, &segs).is_some_and(|n| !n.is_dir())), || not_dir_err(&loc.url))?;
         Ok(RealpathResult { url: segs_to_url(&loc.root, &segs, loc.trail)? })
       })
     }
@@ -4114,8 +4115,8 @@ pub mod memory {
           ensure(opts.if_match.as_ref().is_none_or(|exp| matches!(prev, Some(Node { kind: NodeKind::File(ino), .. }) if st.inodes[ino].version == *exp)), || {
             fserr(FsErrorCode::VersionMismatch, &loc.url, "version mismatch")
           })?;
-          ensure(!(opts.exclusive && prev.is_some()), || fserr(FsErrorCode::AlreadyExists, &loc.url, "already exists"))?;
-          ensure(!prev.is_some_and(Node::is_dir), || fserr(FsErrorCode::IsADirectory, &loc.url, "is a directory"))?;
+          ensure(!(opts.exclusive && prev.is_some()), || exists_err(&loc.url))?;
+          ensure(!prev.is_some_and(Node::is_dir), || is_dir_err(&loc.url))?;
           let prev_mode = prev.map(|p| match p.kind {
             NodeKind::File(ino) => st.inodes[&ino].mode,
             _ => p.mode,
@@ -4135,15 +4136,15 @@ pub mod memory {
         sl.check_file(false)?;
         dl.check_file(false)?;
         let s_segs = st.resolve(&sl.root, &sl.segs, &sl.url, FOLLOW, self.quotas)?.into_owned();
-        let sn = st.get(&sl.root, &s_segs).ok_or_else(|| fserr(FsErrorCode::NotFound, &sl.url, "not found"))?;
-        let NodeKind::File(s_ino) = sn.kind else { return Err(fserr(FsErrorCode::IsADirectory, &sl.url, "is a directory")) };
+        let sn = st.get(&sl.root, &s_segs).ok_or_else(|| not_found(&sl.url))?;
+        let NodeKind::File(s_ino) = sn.kind else { return Err(is_dir_err(&sl.url)) };
         st.root_mut(&dl.root, now_millis());
         let d_segs = st.resolve(&dl.root, &dl.segs, &dl.url, if opts.force { FOLLOW_MISS } else { NO_FOLLOW_MISS }, self.quotas)?.into_owned();
-        ensure(!d_segs.is_empty(), || fserr(FsErrorCode::IsADirectory, &dl.url, "is a directory"))?;
+        ensure(!d_segs.is_empty(), || is_dir_err(&dl.url))?;
         let prev = st.get(&dl.root, &d_segs);
-        ensure(!prev.is_some_and(Node::is_dir), || fserr(FsErrorCode::IsADirectory, &dl.url, "is a directory"))?;
+        ensure(!prev.is_some_and(Node::is_dir), || is_dir_err(&dl.url))?;
         if !opts.force && prev.is_some() {
-          return if opts.error_on_exist { Err(fserr(FsErrorCode::AlreadyExists, &dl.url, "already exists")) } else { Ok((0, Vec::new())) };
+          return if opts.error_on_exist { Err(exists_err(&dl.url)) } else { Ok((0, Vec::new())) };
         }
         let sf = &st.inodes[&s_ino];
         let len = sf.data.len() as u64;
@@ -4164,17 +4165,17 @@ pub mod memory {
         st.root_mut(&sl.root, now);
         let s_segs = st.resolve(&sl.root, &sl.segs, &sl.url, NO_FOLLOW, self.quotas)?.into_owned();
         let d_segs = st.resolve(&dl.root, &dl.segs, &dl.url, NO_FOLLOW_MISS, self.quotas)?.into_owned();
-        ensure(!s_segs.is_empty(), || fserr(FsErrorCode::IsADirectory, &sl.url, "is a directory"))?;
-        ensure(!d_segs.is_empty(), || fserr(FsErrorCode::IsADirectory, &dl.url, "is a directory"))?;
-        let src_node = st.get(&sl.root, &s_segs).ok_or_else(|| fserr(FsErrorCode::NotFound, &sl.url, "not found"))?;
+        ensure(!s_segs.is_empty(), || is_dir_err(&sl.url))?;
+        ensure(!d_segs.is_empty(), || is_dir_err(&dl.url))?;
+        let src_node = st.get(&sl.root, &s_segs).ok_or_else(|| not_found(&sl.url))?;
         let ino = match src_node.kind {
           NodeKind::File(ino) => ino,
-          NodeKind::Dir(_) => return Err(fserr(FsErrorCode::IsADirectory, &sl.url, "is a directory")),
+          NodeKind::Dir(_) => return Err(is_dir_err(&sl.url)),
           NodeKind::Symlink(_) => return Err(FsError::not_supported(Some(sl.url), "cannot hard_link symlink")),
         };
-        ensure(st.get(&dl.root, &d_segs).is_none(), || fserr(FsErrorCode::AlreadyExists, &dl.url, "already exists"))?;
+        ensure(st.get(&dl.root, &d_segs).is_none(), || exists_err(&dl.url))?;
         st.check_quotas(self.quotas, 0, 1, None, &dl.url)?;
-        st.inodes.get_mut(&ino).ok_or_else(|| fserr(FsErrorCode::NotFound, &sl.url, "not found"))?.nlink += 1;
+        st.inodes.get_mut(&ino).ok_or_else(|| not_found(&sl.url))?.nlink += 1;
         st.root_mut(&dl.root, now).insert_at(&d_segs, Node::file(ino), now);
         st.apply_delta(0, 1);
         Ok(((), notify(st, &dl.root, &d_segs, &dl.url, WatchEventKind::Create)))
@@ -4187,8 +4188,8 @@ pub mod memory {
         let now = now_millis();
         st.root_mut(&loc.root, now);
         let segs = st.resolve(&loc.root, &loc.segs, &loc.url, NO_FOLLOW_MISS, self.quotas)?.into_owned();
-        ensure(!segs.is_empty(), || fserr(FsErrorCode::IsADirectory, &loc.url, "is a directory"))?;
-        ensure(st.get(&loc.root, &segs).is_none(), || fserr(FsErrorCode::AlreadyExists, &loc.url, "already exists"))?;
+        ensure(!segs.is_empty(), || is_dir_err(&loc.url))?;
+        ensure(st.get(&loc.root, &segs).is_none(), || exists_err(&loc.url))?;
         let bd = target.len() as isize;
         st.check_quotas(self.quotas, bd, 1, Some(target.len()), &loc.url)?;
         st.root_mut(&loc.root, now).insert_at(&segs, Node { kind: NodeKind::Symlink(target), mtime: now, mode: 0o777 }, now);
@@ -4198,9 +4199,9 @@ pub mod memory {
     }
     fn read_link(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<String>> {
       self.read_op(url, |loc, st| {
-        ensure(!loc.trail, || fserr(FsErrorCode::NotADirectory, &loc.url, "not a directory"))?;
+        ensure(!loc.trail, || not_dir_err(&loc.url))?;
         let segs = st.resolve(&loc.root, &loc.segs, &loc.url, NO_FOLLOW, self.quotas)?;
-        match &st.get(&loc.root, &segs).ok_or_else(|| fserr(FsErrorCode::NotFound, &loc.url, "not found"))?.kind {
+        match &st.get(&loc.root, &segs).ok_or_else(|| not_found(&loc.url))?.kind {
           NodeKind::Symlink(t) => Ok(t.clone()),
           _ => Err(FsError::invalid_path(Some(loc.url.clone()), "not a symlink")),
         }
@@ -4214,8 +4215,8 @@ pub mod memory {
         loc.check_file(false)?;
         let new_len = usize::try_from(len).ok().filter(|&n| n <= self.quotas.max_file && isize::try_from(n).is_ok()).ok_or_else(|| fserr(FsErrorCode::Unknown, &loc.url, "exceeds max_file_bytes"))?;
         let segs = st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW, self.quotas)?.into_owned();
-        let NodeKind::File(ino) = st.get(&loc.root, &segs).ok_or_else(|| fserr(FsErrorCode::NotFound, &loc.url, "not found"))?.kind else {
-          return Err(fserr(FsErrorCode::IsADirectory, &loc.url, "is a directory"));
+        let NodeKind::File(ino) = st.get(&loc.root, &segs).ok_or_else(|| not_found(&loc.url))?.kind else {
+          return Err(is_dir_err(&loc.url));
         };
         let bd = new_len as isize - st.inodes[&ino].data.len() as isize;
         st.check_quotas(self.quotas, bd, 0, Some(new_len), &loc.url)?;
@@ -4240,7 +4241,7 @@ pub mod memory {
         let (now, s_segs, d_segs) =
           (now_millis(), st.resolve(&sl.root, &sl.segs, &sl.url, NO_FOLLOW, self.quotas)?.into_owned(), st.resolve(&dl.root, &dl.segs, &dl.url, NO_FOLLOW_MISS, self.quotas)?.into_owned());
         ensure(!s_segs.is_empty() && !d_segs.is_empty(), || fserr(FsErrorCode::PermissionDenied, &sl.url, "cannot rename root"))?;
-        let src_node = st.get(&sl.root, &s_segs).ok_or_else(|| fserr(FsErrorCode::NotFound, &sl.url, "not found"))?;
+        let src_node = st.get(&sl.root, &s_segs).ok_or_else(|| not_found(&sl.url))?;
         let src_dir = src_node.is_dir();
         ensure(!((sl.trail || dl.trail) && !src_dir), || fserr(FsErrorCode::NotADirectory, if sl.trail { &sl.url } else { &dl.url }, "not a directory"))?;
         if s_segs == d_segs {
@@ -4261,7 +4262,7 @@ pub mod memory {
         let has_subs = st.subs.contains_key(&sl.root);
         let (mut moved, mut old_dst) = (Vec::new(), None);
         {
-          let tree = st.roots.get_mut(&sl.root).ok_or_else(|| fserr(FsErrorCode::NotFound, &sl.url, "not found"))?;
+          let tree = st.roots.get_mut(&sl.root).ok_or_else(|| not_found(&sl.url))?;
           if has_dst {
             old_dst = tree.remove_at(&d_segs, now);
           }
@@ -4297,13 +4298,13 @@ pub mod memory {
         ensure(!loc.segs.is_empty(), || fserr(FsErrorCode::PermissionDenied, &loc.url, "cannot remove root"))?;
         let (now, segs) = (now_millis(), st.resolve(&loc.root, &loc.segs, &loc.url, NO_FOLLOW, self.quotas)?.into_owned());
         ensure(!segs.is_empty(), || fserr(FsErrorCode::PermissionDenied, &loc.url, "cannot remove root"))?;
-        let node = st.get(&loc.root, &segs).ok_or_else(|| fserr(FsErrorCode::NotFound, &loc.url, "not found"))?;
+        let node = st.get(&loc.root, &segs).ok_or_else(|| not_found(&loc.url))?;
         let (dir, non_empty) = (node.is_dir(), matches!(&node.kind, NodeKind::Dir(c) if !c.is_empty()));
-        ensure(!(loc.trail && !dir), || fserr(FsErrorCode::NotADirectory, &loc.url, "not a directory"))?;
+        ensure(!(loc.trail && !dir), || not_dir_err(&loc.url))?;
         ensure(!(dir && !recursive && non_empty), || fserr(FsErrorCode::DirectoryNotEmpty, &loc.url, "dir not empty"))?;
         let has_subs = st.subs.contains_key(&loc.root);
         let mut removed = Vec::new();
-        let old = st.roots.get_mut(&loc.root).ok_or_else(|| fserr(FsErrorCode::NotFound, &loc.url, "not found"))?.remove_at(&segs, now);
+        let old = st.roots.get_mut(&loc.root).ok_or_else(|| not_found(&loc.url))?.remove_at(&segs, now);
         if let Some(old) = old {
           if dir && recursive && has_subs {
             old.collect_postorder(&mut segs.clone(), &mut removed);
@@ -4339,8 +4340,8 @@ pub mod memory {
           return Ok(Box::pin(stream::empty()) as DirEntryStream);
         }
         let segs = st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW, self.quotas)?;
-        let NodeKind::Dir(children) = &st.get(&loc.root, &segs).ok_or_else(|| fserr(FsErrorCode::NotFound, &loc.url, "not found"))?.kind else {
-          return Err(fserr(FsErrorCode::NotADirectory, &loc.url, "not a directory"));
+        let NodeKind::Dir(children) = &st.get(&loc.root, &segs).ok_or_else(|| not_found(&loc.url))?.kind else {
+          return Err(not_dir_err(&loc.url));
         };
         let entries: Vec<_> = children.iter().map(|(name, n)| Ok(DirEntry { name: name.clone(), entry_type: n.entry_type() })).collect();
         Ok(Box::pin(stream::iter(entries)) as DirEntryStream)
@@ -4351,11 +4352,11 @@ pub mod memory {
         let now = now_millis();
         st.root_mut(&loc.root, now);
         if loc.segs.is_empty() {
-          return if recursive { Ok(((), Vec::new())) } else { Err(fserr(FsErrorCode::AlreadyExists, &loc.url, "already exists")) };
+          return if recursive { Ok(((), Vec::new())) } else { Err(exists_err(&loc.url)) };
         }
         let (segs, to_add) = if !recursive {
           let segs = st.resolve(&loc.root, &loc.segs, &loc.url, NO_FOLLOW_MISS, self.quotas)?.into_owned();
-          ensure(st.get(&loc.root, &segs).is_none(), || fserr(FsErrorCode::AlreadyExists, &loc.url, "already exists"))?;
+          ensure(st.get(&loc.root, &segs).is_none(), || exists_err(&loc.url))?;
           (segs.clone(), vec![segs])
         } else {
           let (mut cur, mut to_add) = (Vec::with_capacity(loc.segs.len()), Vec::new());
@@ -4369,20 +4370,17 @@ pub mod memory {
             }
             match st.get(&loc.root, &cur) {
               Some(Node { kind: NodeKind::Symlink(_), .. }) => {
-                let res = st
-                  .resolve(&loc.root, &cur, &loc.url, FOLLOW, self.quotas)
-                  .map_err(|e| if e.code == FsErrorCode::NotFound { fserr(FsErrorCode::AlreadyExists, &loc.url, "already exists") } else { e })?
-                  .into_owned();
+                let res = st.resolve(&loc.root, &cur, &loc.url, FOLLOW, self.quotas).map_err(|e| if e.code == FsErrorCode::NotFound { exists_err(&loc.url) } else { e })?.into_owned();
                 match st.get(&loc.root, &res) {
                   Some(t) if t.is_dir() && is_last => return Ok(((), Vec::new())),
                   Some(t) if t.is_dir() => cur = res,
                   Some(_) => return Err(fserr(if is_last { FsErrorCode::AlreadyExists } else { FsErrorCode::NotADirectory }, &loc.url, "not a directory")),
-                  None => return Err(fserr(FsErrorCode::AlreadyExists, &loc.url, "already exists")),
+                  None => return Err(exists_err(&loc.url)),
                 }
               }
-              Some(n) if is_last => return if n.is_dir() { Ok(((), Vec::new())) } else { Err(fserr(FsErrorCode::AlreadyExists, &loc.url, "already exists")) },
+              Some(n) if is_last => return if n.is_dir() { Ok(((), Vec::new())) } else { Err(exists_err(&loc.url)) },
               Some(n) if n.is_dir() => {}
-              Some(_) => return Err(fserr(FsErrorCode::NotADirectory, &loc.url, "not a directory")),
+              Some(_) => return Err(not_dir_err(&loc.url)),
               None => to_add.push(cur.clone()),
             }
           }
@@ -4393,7 +4391,8 @@ pub mod memory {
         let tree = st.root_mut(&loc.root, now);
         to_add.into_iter().for_each(|p| _ = tree.insert_at(&p, Node::dir(now), now));
         st.apply_delta(0, ed);
-        Ok(((), notify(st, &loc.root, &segs, &loc.url, WatchEventKind::CreateDir)))
+        let ev_url = loc.ev_url(&segs);
+        Ok(((), notify(st, &loc.root, &segs, &ev_url, WatchEventKind::CreateDir)))
       })
     }
   }

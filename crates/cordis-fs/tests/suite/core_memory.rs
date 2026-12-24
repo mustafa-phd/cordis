@@ -529,3 +529,99 @@ async fn memory_fs_hard_link_shared_inode_unlink_quotas_and_policy() {
   qfs.remove("qm:///f4").await.unwrap(); // last link unlinked -> 12 bytes freed
   qfs.write_file("qm:///other", "0123456789abcdef").await.unwrap(); // 16 bytes now fits
 }
+
+#[tokio::test]
+async fn encoded_dot_segments_rejected_and_memory_fs_quota_and_resolve_guarded() {
+  use cordis_fs::{FsProvider, OpContext};
+
+  // assert_location rejects all percent-encoded and raw dot segments (opaque URLs preserve literal segments across Url::parse).
+  for bad in [
+    "memory:a/%2e/b", "memory:a/%2E/b", "memory:a/%2e%2e/b", "memory:a/.%2e/b", "memory:a/%2e./b", "memory:a/%2E%2E/b", "memory:a/%2e%2E", "memory:%2e", "memory:%2e%2e", "memory:a/../b",
+    "memory:a/./b",
+  ] {
+    let u = Url::parse(bad).unwrap();
+    let err = assert_location(&u).unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InvalidPath, "expected InvalidPath for {bad}");
+  }
+
+  // Valid dot-containing filenames remain allowed (both hierarchical and opaque forms).
+  for ok in ["memory:///a/.env", "memory:///a/..foo", "memory:///a/file%2etxt", "memory:///a/%2eenv", "memory:///a/%2e%2efoo", "memory:a/.env", "memory:a/..foo", "memory:a/file%2etxt"] {
+    let u = Url::parse(ok).unwrap();
+    assert!(assert_location(&u).is_ok(), "expected Ok for {ok}");
+  }
+
+  // Direct MemoryFs calls reject encoded/raw dot segments without inserting literal ".." keys or leaking entry quota.
+  let mem = MemoryFs::new().with_max_entries(2);
+  let ctx = OpContext::unconfined();
+  for bad in ["memory:a/%2e%2e/b", "memory:a/.%2e/b", "memory:a/%2e/b", "memory:%2E%2E", "memory:a/../b"] {
+    let u = Url::parse(bad).unwrap();
+    assert_eq!(mem.mkdir(u.clone(), false, &ctx).await.unwrap_err().code, FsErrorCode::InvalidPath);
+    assert_eq!(mem.mkdir(u.clone(), true, &ctx).await.unwrap_err().code, FsErrorCode::InvalidPath);
+    assert_eq!(mem.stat(u.clone(), true, &ctx).await.unwrap_err().code, FsErrorCode::InvalidPath);
+    assert_eq!(mem.realpath(u.clone(), &ctx).await.unwrap_err().code, FsErrorCode::InvalidPath);
+    let w = Arc::new(Watcher::new(u.clone(), WatchOptions::default()));
+    assert_eq!(mem.watch(w).err().unwrap().code, FsErrorCode::InvalidPath);
+    assert_eq!(mem.resolve_watch_url(&u).unwrap().unwrap_err().code, FsErrorCode::InvalidPath);
+  }
+  // populate also rejects encoded dot segments and leaves quota intact.
+  let bad_tree = BTreeMap::from([("memory:a/%2e%2e/leak".to_string(), MemoryTree::text("x"))]);
+  assert_eq!(mem.populate("memory:///", &bad_tree).unwrap_err().code, FsErrorCode::InvalidPath);
+
+  // Entry quota of 2 is still completely available after all rejected dot-segment calls.
+  mem.mkdir(Url::parse("memory:///d1").unwrap(), false, &ctx).await.unwrap();
+  mem.mkdir(Url::parse("memory:///d2").unwrap(), false, &ctx).await.unwrap();
+  assert!(mem.mkdir(Url::parse("memory:///d3").unwrap(), false, &ctx).await.is_err());
+
+  // Missing-root and deep-miss resolution never leaks ".." while relative symlink targets with ".." still work.
+  let fresh = MemoryFs::new();
+  assert_eq!(fresh.resolve_watch_url(&Url::parse("memory:///missing/sub/file.txt").unwrap()).unwrap().unwrap().as_str(), "memory:///missing/sub/file.txt");
+  let fs = Fs::new();
+  let _m = fs.mount("memory:", Arc::new(fresh)).unwrap();
+  fs.mkdir_all("memory:///base/a/b").await.unwrap();
+  fs.mkdir_all("memory:///base/target").await.unwrap();
+  fs.write_file("memory:///base/target/ok.txt", "resolved-via-dotdot").await.unwrap();
+  fs.symlink("../../target", "memory:///base/a/b/rel_link").await.unwrap();
+  assert_eq!(fs.realpath("memory:///base/a/b/rel_link/ok.txt").await.unwrap().as_str(), "memory:///base/target/ok.txt");
+  assert_eq!(fs.read_text("memory:///base/a/b/rel_link/ok.txt").await.unwrap(), "resolved-via-dotdot");
+  // Deep-miss through a relative symlink containing ".." resolves cleanly without "..".
+  let watched = fs.with_intercept(FsIntercept::allow("memory:///base/", FsPermissionSet::ALL)).unwrap();
+  let w = watched.watch("memory:///base/a/b/rel_link/future/nested/").unwrap();
+  assert_eq!(w.url().as_str(), "memory:///base/target/future/nested/");
+  w.dispose();
+}
+
+#[tokio::test]
+async fn memory_fs_mkdir_through_symlinks_emits_resolved_watch_urls() {
+  let fs = mounted_mem();
+  fs.mkdir_all("memory:///proj/real").await.unwrap();
+  fs.mkdir_all("memory:///proj/nested/dir").await.unwrap();
+  // Direct symlink, chained symlink, and relative symlink pointing to memory:///proj/real.
+  fs.symlink("real", "memory:///proj/link1").await.unwrap();
+  fs.symlink("link1", "memory:///proj/link2").await.unwrap();
+  fs.symlink("../../real", "memory:///proj/nested/dir/rel_link").await.unwrap();
+
+  // Watch the canonical target directory under a policy scoped strictly to memory:///proj/real/.
+  let confined = fs.with_intercept(FsIntercept::allow("memory:///proj/real/", FsPermissionSet::WATCH)).unwrap();
+  let watcher = confined.watch("memory:///proj/real/").unwrap();
+  let mut stream = watcher.stream(16);
+
+  // Non-recursive mkdir through direct symlink.
+  fs.mkdir("memory:///proj/link1/one").await.unwrap();
+  let ev1 = stream.next().await.unwrap();
+  assert_eq!(ev1.kind, WatchEventKind::CreateDir);
+  assert_eq!(ev1.url.as_str(), "memory:///proj/real/one");
+
+  // Recursive mkdir through chained symlink.
+  fs.mkdir_all("memory:///proj/link2/two/deep").await.unwrap();
+  let ev2 = stream.next().await.unwrap();
+  assert_eq!(ev2.kind, WatchEventKind::CreateDir);
+  assert_eq!(ev2.url.as_str(), "memory:///proj/real/two/deep");
+
+  // Recursive mkdir through relative symlink with "..".
+  fs.mkdir_all("memory:///proj/nested/dir/rel_link/three/sub").await.unwrap();
+  let ev3 = stream.next().await.unwrap();
+  assert_eq!(ev3.kind, WatchEventKind::CreateDir);
+  assert_eq!(ev3.url.as_str(), "memory:///proj/real/three/sub");
+
+  watcher.dispose();
+}
