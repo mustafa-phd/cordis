@@ -165,7 +165,7 @@ impl FsProvider for LocalFs {
       if opts.atomic {
         let (op_u, o_opts) = (Arc::clone(&u_arc), opts.clone());
         let (gf, target) = spawn_fs(move || open_atomic_temp(&p, ctx.primary_root(), Some(&roots), &op_u, &o_opts)).await?;
-        let (gf, pending) = stream_write_chunks(gf, body, &u_arc, target.is_conf, false, |f, b| f.file.write_all(b)).await?;
+        let (gf, pending) = stream_write_chunks(gf, body, &u_arc, target.is_conf(), false, |f, b| f.file.write_all(b)).await?;
         spawn_fs(move || commit_atomic_temp(gf, &pending, target, &u_arc, &opts)).await?;
         return Ok(WriteResult::default());
       }

@@ -893,3 +893,168 @@ async fn cross_mount_rename_cleanup_and_empty_dir_replacement() {
   assert_eq!(fs.read_text("memory:///rb_src/a_ok.txt").await.unwrap(), "ok");
   assert_eq!(fs.read_text("memory:///rb_src/z_too_big.txt").await.unwrap(), "0123456789");
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_fs_cow_isolation_after_copy_with_append_and_truncate() {
+  let fs = mounted_mem();
+  let payload = vec![b'A'; 256 * 1024];
+  fs.write_file("memory:///src.bin", payload.clone()).await.unwrap();
+
+  assert_eq!(fs.copy("memory:///src.bin", "memory:///dst_append.bin").await.unwrap(), payload.len() as u64);
+  assert_eq!(fs.copy("memory:///src.bin", "memory:///dst_trunc.bin").await.unwrap(), payload.len() as u64);
+  assert_eq!(fs.copy("memory:///src.bin", "memory:///dst_keep.bin").await.unwrap(), payload.len() as u64);
+
+  // Appending to a CoW copy must not mutate the source or sibling copies.
+  fs.write_file_with("memory:///dst_append.bin", b"-tail".to_vec(), WriteOptions { append: true, ..Default::default() }).await.unwrap();
+  assert_eq!(fs.read_bytes("memory:///src.bin").await.unwrap(), payload);
+  assert_eq!(fs.read_bytes("memory:///dst_keep.bin").await.unwrap(), payload);
+  let appended = fs.read_bytes("memory:///dst_append.bin").await.unwrap();
+  assert_eq!(appended.len(), payload.len() + 5);
+  assert_eq!(&appended[payload.len()..], b"-tail");
+
+  // Truncating a CoW copy (shrink and grow) must not mutate the source.
+  fs.truncate("memory:///dst_trunc.bin", 16).await.unwrap();
+  assert_eq!(fs.read_bytes("memory:///dst_trunc.bin").await.unwrap(), vec![b'A'; 16]);
+  fs.truncate("memory:///dst_trunc.bin", 32).await.unwrap();
+  let grown = fs.read_bytes("memory:///dst_trunc.bin").await.unwrap();
+  assert_eq!(&grown[..16], &[b'A'; 16]);
+  assert_eq!(&grown[16..], &[0u8; 16]);
+  assert_eq!(fs.read_bytes("memory:///src.bin").await.unwrap(), payload);
+
+  // Appending to the original source must not mutate remaining copies.
+  fs.write_file_with("memory:///src.bin", b"-src".to_vec(), WriteOptions { append: true, ..Default::default() }).await.unwrap();
+  assert_eq!(fs.read_bytes("memory:///dst_keep.bin").await.unwrap(), payload);
+  assert_eq!(fs.read_bytes("memory:///src.bin").await.unwrap().len(), payload.len() + 4);
+
+  // Concurrent reads and metadata queries on a large file must all succeed cleanly.
+  let mut tasks = Vec::new();
+  for i in 0..8 {
+    let fs_c = fs.clone();
+    let expected_len = payload.len();
+    tasks.push(tokio::spawn(async move {
+      if i % 2 == 0 {
+        let got = fs_c.read_bytes("memory:///dst_keep.bin").await.unwrap();
+        assert_eq!(got.len(), expected_len);
+      } else {
+        let st = fs_c.stat("memory:///dst_keep.bin").await.unwrap();
+        assert_eq!(st.size, expected_len as u64);
+      }
+    }));
+  }
+  for t in tasks {
+    t.await.unwrap();
+  }
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_fs_deep_path_64_scaling_populate_and_symlinks() {
+  let mem = Arc::new(MemoryFs::new());
+  let depth = 64usize;
+
+  // Build a 64-level nested MemoryTree and populate it in one pass.
+  let mut tree = MemoryTree::text("populated-leaf");
+  for i in (0..depth).rev() {
+    tree = MemoryTree::Dir(BTreeMap::from([(format!("p{i}"), tree)]));
+  }
+  let root_tree = BTreeMap::from([("pop".to_string(), tree)]);
+  mem.populate("memory:///", &root_tree).unwrap();
+
+  let fs = Fs::new();
+  let _guard = fs.mount("memory:", mem).unwrap();
+
+  let pop_path: String = (0..depth).map(|i| format!("p{i}")).collect::<Vec<_>>().join("/");
+  let pop_url = format!("memory:///pop/{pop_path}");
+  assert_eq!(fs.read_text(pop_url.as_str()).await.unwrap(), "populated-leaf");
+  assert_eq!(fs.stat(pop_url.as_str()).await.unwrap().size, 14);
+
+  // Recursive mkdir, write, stat, and relative `..` symlink traversal at depth 64.
+  let deep_dir: String = (0..depth).map(|i| format!("d{i}")).collect::<Vec<_>>().join("/");
+  let deep_dir_url = format!("memory:///{deep_dir}");
+  let deep_file_url = format!("{deep_dir_url}/leaf.txt");
+  fs.mkdir_all(deep_dir_url.as_str()).await.unwrap();
+  fs.write_file(deep_file_url.as_str(), "depth-64-ok").await.unwrap();
+  assert_eq!(fs.stat(deep_file_url.as_str()).await.unwrap().size, 11);
+  assert_eq!(fs.read_text(deep_file_url.as_str()).await.unwrap(), "depth-64-ok");
+
+  fs.mkdir_all("memory:///sibling").await.unwrap();
+  fs.write_file("memory:///sibling/target.txt", "across-64").await.unwrap();
+  let up_64 = vec![".."; depth].join("/");
+  let rel_link = format!("{deep_dir_url}/to_sibling");
+  fs.symlink(format!("{up_64}/sibling/target.txt"), rel_link.as_str()).await.unwrap();
+  assert_eq!(fs.read_text(rel_link.as_str()).await.unwrap(), "across-64");
+  assert_eq!(fs.realpath(rel_link.as_str()).await.unwrap().as_str(), "memory:///sibling/target.txt");
+
+  // Symlink loop at depth 64 fails cleanly with InvalidPath.
+  let loop_link = format!("{deep_dir_url}/loop");
+  fs.symlink("loop", loop_link.as_str()).await.unwrap();
+  assert_eq!(fs.stat(loop_link.as_str()).await.unwrap_err().code, FsErrorCode::InvalidPath);
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_fs_prefix_scoped_watcher_fanout_and_dead_pruning() {
+  let fs = mounted_mem();
+  fs.mkdir_all("memory:///alpha/sub").await.unwrap();
+  fs.mkdir_all("memory:///beta").await.unwrap();
+
+  let w_root = fs.watch("memory:///").unwrap();
+  let w_alpha = fs.watch("memory:///alpha/").unwrap();
+  let w_beta = fs.watch("memory:///beta/").unwrap();
+  let (mut rx_root, _u_root) = watch_rx(&w_root);
+  let (mut rx_alpha, _u_alpha) = watch_rx(&w_alpha);
+  let (mut rx_beta, _u_beta) = watch_rx(&w_beta);
+
+  // Register 32 unrelated sibling watchers and dispose half to exercise lazy pruning.
+  let mut unrelated = Vec::new();
+  for i in 0..32 {
+    let w = fs.watch(format!("memory:///sib_{i}/")).unwrap();
+    if i % 2 == 0 {
+      w.dispose();
+    } else {
+      unrelated.push((w, std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0))));
+    }
+  }
+  let mut _unsubs = Vec::new();
+  for (w, cnt) in &unrelated {
+    let c = Arc::clone(cnt);
+    _unsubs.push(w.on_event(move |_| {
+      c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }));
+  }
+
+  // Register a dead watcher on alpha/ and dispose it before mutating.
+  let w_dead = fs.watch("memory:///alpha/").unwrap();
+  w_dead.dispose();
+
+  fs.write_file("memory:///alpha/sub/a.txt", "hello").await.unwrap();
+  let ev_r = rx_root.recv().await.unwrap();
+  let ev_a = rx_alpha.recv().await.unwrap();
+  assert_eq!(ev_r.kind, WatchEventKind::Create);
+  assert_eq!(ev_r.url.as_str(), "memory:///alpha/sub/a.txt");
+  assert_eq!(ev_a, ev_r);
+
+  // Subtree remove delivers bottom-up events to matching prefix watchers only.
+  fs.remove_all("memory:///alpha/sub").await.unwrap();
+  let mut alpha_evs = Vec::new();
+  for _ in 0..2 {
+    alpha_evs.push(rx_alpha.recv().await.unwrap());
+    let _ = rx_root.recv().await.unwrap();
+  }
+  assert!(alpha_evs.iter().any(|e| e.kind == WatchEventKind::Remove && e.url.as_str() == "memory:///alpha/sub/a.txt"));
+  assert!(alpha_evs.iter().any(|e| e.kind == WatchEventKind::RemoveDir && e.url.as_str() == "memory:///alpha/sub/"));
+
+  // Unrelated beta and sibling watchers must receive zero events.
+  assert!(rx_beta.try_recv().is_err(), "unrelated beta watcher must not receive alpha events");
+  for (_, cnt) in &unrelated {
+    assert_eq!(cnt.load(std::sync::atomic::Ordering::Relaxed), 0);
+  }
+
+  w_root.dispose();
+  w_alpha.dispose();
+  w_beta.dispose();
+  for (w, _) in unrelated {
+    w.dispose();
+  }
+}
