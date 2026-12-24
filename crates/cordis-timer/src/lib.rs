@@ -646,7 +646,7 @@ mod runtime {
   use std::task::Poll;
   use std::time::Duration;
 
-  use cordis_core::{AbortSignal, Context, CoreError, ErrorEvent, FiberErrorReport, FiberState, Service};
+  use cordis_core::{AbortSignal, Context, CoreError, FiberState, Service};
   use tokio::sync::Notify;
   use tokio::time::{Instant, Sleep};
 
@@ -742,16 +742,7 @@ mod runtime {
   }
 
   fn report_panic(ctx: &Context, label: &str, payload: Box<dyn Any + Send>) {
-    let err = CoreError::from_panic(payload, label);
-    let fiber = ctx.fiber();
-    let emitter = ctx.events();
-    if emitter.has_hooks_of::<ErrorEvent>() {
-      if let Err(le) = emitter.emit::<ErrorEvent>(&FiberErrorReport { fiber: fiber.clone(), error: err.clone() }) {
-        eprintln!("[cordis] error in {} (fiber #{}): {err} (on_error listener failed: {le})", fiber.name(), fiber.id());
-      }
-    } else {
-      eprintln!("[cordis] error in {} (fiber #{}): {err}", fiber.name(), fiber.id());
-    }
+    ctx.report_error(CoreError::from_panic(payload, label));
   }
 
   async fn run_guarded<Fut: Future<Output = ()>>(ctx: &Context, label: &str, f: impl FnOnce() -> Fut) -> bool {

@@ -632,6 +632,101 @@ mod runtime_tests {
   }
 
   #[tokio::test(start_paused = true)]
+  async fn scoped_panic_delivers_to_matching_listener_only() {
+    let root = Context::new();
+    let timer = TimerService;
+    let scope_a = root.with_child_scope();
+    let scope_b = root.with_child_scope();
+
+    let errors_a = Arc::new(Mutex::new(Vec::<String>::new()));
+    let errors_b = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ea = Arc::clone(&errors_a);
+    let eb = Arc::clone(&errors_b);
+    let _sub_a = scope_a
+      .on_error(move |rep| {
+        ea.lock().unwrap().push(rep.error.to_string());
+        Ok(())
+      })
+      .unwrap();
+    let _sub_b = scope_b
+      .on_error(move |rep| {
+        eb.lock().unwrap().push(rep.error.to_string());
+        Ok(())
+      })
+      .unwrap();
+
+    let hp = timer.after_in(&scope_a, Duration::from_millis(10), async {
+      panic!("scoped-a-boom");
+    });
+    tokio::time::advance(Duration::from_millis(10)).await;
+    yield_rounds(6).await;
+
+    assert!(hp.is_cancelled() && !hp.is_active());
+    let got_a = errors_a.lock().unwrap().clone();
+    let got_b = errors_b.lock().unwrap().clone();
+    assert_eq!(got_a.len(), 1, "expected matching scope listener to receive panic, got {got_a:?}");
+    assert!(got_a[0].contains("timer after panicked: scoped-a-boom"), "unexpected error message: {}", got_a[0]);
+    assert!(got_b.is_empty(), "unrelated sibling scope listener must not receive panic, got {got_b:?}");
+
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn isolated_scope_panic_falls_back_to_stderr_when_only_sibling_listens() {
+    const PROBE_ENV: &str = "CORDIS_TIMER_STDERR_FALLBACK_PROBE";
+    const PANIC_MSG: &str = "isolated-sibling-stderr-probe";
+
+    if std::env::var_os(PROBE_ENV).is_some() {
+      let root = Context::new();
+      let timer = TimerService;
+      let sibling_scope = root.with_child_scope();
+      let timer_scope = root.with_child_scope();
+
+      let sibling_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+      let se = Arc::clone(&sibling_errors);
+      let _sub = sibling_scope
+        .on_error(move |rep| {
+          se.lock().unwrap().push(rep.error.to_string());
+          Ok(())
+        })
+        .unwrap();
+
+      // Root-wide listener count is non-zero because of the sibling scope,
+      // even though timer_scope itself has zero matching listeners.
+      assert!(timer_scope.has_hooks_of::<ErrorEvent>());
+
+      let hp = timer.after_in(&timer_scope, Duration::from_millis(10), async {
+        panic!("{PANIC_MSG}");
+      });
+      tokio::time::advance(Duration::from_millis(10)).await;
+      yield_rounds(6).await;
+
+      assert!(hp.is_cancelled() && !hp.is_active());
+      assert!(sibling_errors.lock().unwrap().is_empty(), "sibling scope listener must not receive timer_scope panic");
+      root.fiber().dispose().await.unwrap();
+      return;
+    }
+
+    let exe = std::env::current_exe().expect("current test binary path");
+    let output = std::process::Command::new(exe)
+      .args(["--exact", "runtime_tests::isolated_scope_panic_falls_back_to_stderr_when_only_sibling_listens", "--nocapture"])
+      .env(PROBE_ENV, "1")
+      .output()
+      .expect("spawn stderr fallback probe subprocess");
+
+    assert!(
+      output.status.success(),
+      "stderr fallback probe subprocess failed: status={:?}\nstdout={}\nstderr={}",
+      output.status,
+      String::from_utf8_lossy(&output.stdout),
+      String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("[cordis] error in "), "expected Context::report_error stderr fallback prefix, got stderr:\n{stderr}");
+    assert!(stderr.contains(&format!("timer after panicked: {PANIC_MSG}")), "expected panic message in Context::report_error stderr fallback, got stderr:\n{stderr}");
+  }
+
+  #[tokio::test(start_paused = true)]
   async fn fiber_scoping_stale_contexts_and_self_disposal_without_deadlock() {
     let root = Context::new();
     let timer = TimerService;
