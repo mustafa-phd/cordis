@@ -181,3 +181,238 @@ fn postcard_strict_decode_rejects_spoofed_huge_length_prefixes_without_oom() {
     }
   }
 }
+
+fn drop_config_value_iteratively(root: ConfigValue) {
+  let mut stack = vec![root];
+  while let Some(val) = stack.pop() {
+    match val {
+      ConfigValue::Array(items) => stack.extend(items),
+      ConfigValue::Object(obj) => stack.extend(obj.into_entries().into_iter().map(|(_, v)| v)),
+      _ => {}
+    }
+  }
+}
+
+fn drop_schema_iteratively(root: SchemaType) {
+  let mut stack = vec![root];
+  while let Some(s) = stack.pop() {
+    match s {
+      SchemaType::Array { items, .. } | SchemaType::BoundedArray { items, .. } => stack.push(*items),
+      SchemaType::Optional { inner } => stack.push(*inner),
+      SchemaType::Map { values } => stack.push(*values),
+      SchemaType::Union { variants } => stack.extend(variants),
+      SchemaType::Object { fields, .. } => {
+        for (_, f) in fields {
+          stack.push(f.schema);
+          if let Some(def) = f.default {
+            drop_config_value_iteratively(def);
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+}
+
+#[test]
+fn postcard_decode_rejects_deeply_nested_config_value_and_config_object_without_stack_overflow() {
+  use cordis_spec::schema::MAX_SCHEMA_DEPTH;
+  use cordis_spec::value::ConfigObject;
+
+  // ConfigValue::Array (variant 5, len 1) repeated `depth` times + ConfigValue::Null (variant 0).
+  let nested_cv_array = |depth: usize| {
+    let mut buf = Vec::with_capacity(depth * 2 + 1);
+    for _ in 0..depth {
+      buf.extend_from_slice(&[5, 1]);
+    }
+    buf.push(0);
+    buf
+  };
+
+  // ConfigValue::Object (variant 6, len 1, key "a") repeated `depth` times + ConfigValue::Null (0).
+  let nested_cv_object = |depth: usize| {
+    let mut buf = Vec::with_capacity(depth * 4 + 1);
+    for _ in 0..depth {
+      buf.extend_from_slice(&[6, 1, 1, b'a']);
+    }
+    buf.push(0);
+    buf
+  };
+
+  // Bare ConfigObject (len 1, key "a", then ConfigValue::Object...) repeated `depth` times + Null (0).
+  let nested_bare_object = |depth: usize| {
+    let mut buf = Vec::with_capacity(depth * 4);
+    buf.extend_from_slice(&[1, 1, b'a']);
+    for _ in 1..depth {
+      buf.extend_from_slice(&[6, 1, 1, b'a']);
+    }
+    buf.push(0);
+    buf
+  };
+
+  // Exact MAX_SCHEMA_DEPTH succeeds.
+  assert!(decode_strict::<ConfigValue>(&nested_cv_array(MAX_SCHEMA_DEPTH)).is_ok());
+  assert!(decode_strict::<ConfigValue>(&nested_cv_object(MAX_SCHEMA_DEPTH)).is_ok());
+  assert!(decode_strict::<ConfigObject>(&nested_bare_object(MAX_SCHEMA_DEPTH)).is_ok());
+
+  // Exceeding MAX_SCHEMA_DEPTH (including adversarial depth 512) rejects cleanly without stack overflow.
+  for depth in [MAX_SCHEMA_DEPTH + 1, MAX_SCHEMA_DEPTH + 512] {
+    assert_eq!(decode_strict::<ConfigValue>(&nested_cv_array(depth)), Err(postcard::Error::SerdeDeCustom));
+    assert_eq!(decode_strict::<ConfigValue>(&nested_cv_object(depth)), Err(postcard::Error::SerdeDeCustom));
+    assert_eq!(decode_strict::<ConfigObject>(&nested_bare_object(depth)), Err(postcard::Error::SerdeDeCustom));
+  }
+}
+
+#[test]
+fn postcard_decode_rejects_deeply_nested_schema_type_and_field_without_stack_overflow() {
+  use cordis_spec::schema::{Field, MAX_SCHEMA_DEPTH};
+
+  // SchemaType::Optional (variant 6) repeated `depth` times + SchemaType::Boolean (variant 0).
+  let nested_optional = |depth: usize| {
+    let mut buf = vec![6; depth];
+    buf.push(0);
+    buf
+  };
+
+  // SchemaType::Array (variant 3, items, max_items = None (0))
+  let nested_array = |depth: usize| {
+    let mut buf = Vec::with_capacity(depth * 2 + 1);
+    buf.resize(depth, 3);
+    buf.push(0);
+    buf.resize(depth * 2 + 1, 0);
+    buf
+  };
+
+  // SchemaType::Union (variant 5, len 1) repeated `depth` times + SchemaType::Boolean (0).
+  let nested_union = |depth: usize| {
+    let mut buf = Vec::with_capacity(depth * 2 + 1);
+    for _ in 0..depth {
+      buf.extend_from_slice(&[5, 1]);
+    }
+    buf.push(0);
+    buf
+  };
+
+  // SchemaType::Object (variant 4, map len 1, key "a", Field { schema, required: false, default: None, description: None }, strict: true).
+  let nested_object_schema = |depth: usize| {
+    let mut buf = Vec::new();
+    for _ in 0..depth {
+      buf.extend_from_slice(&[4, 1, 1, b'a']);
+    }
+    buf.push(0); // SchemaType::Boolean leaf
+    for _ in 0..depth {
+      // Field tail: required=false(0), default=None(0), description=None(0); then Object strict=true(1)
+      buf.extend_from_slice(&[0, 0, 0, 1]);
+    }
+    buf
+  };
+
+  // Field with deeply nested `schema` (Optional chain) and Field with deeply nested `default` (ConfigValue::Array chain).
+  let field_with_deep_schema = |depth: usize| {
+    let mut buf = nested_optional(depth);
+    buf.extend_from_slice(&[1, 0, 0]); // required=true, default=None, description=None
+    buf
+  };
+  let field_with_deep_default = |depth: usize| {
+    let mut buf = vec![0, 0, 1]; // schema=Boolean, required=false, default=Some(...)
+    for _ in 0..depth {
+      buf.extend_from_slice(&[5, 1]); // ConfigValue::Array len 1
+    }
+    buf.push(0); // ConfigValue::Null
+    buf.push(0); // description=None
+    buf
+  };
+
+  // Exact MAX_SCHEMA_DEPTH succeeds.
+  assert!(decode_strict::<SchemaType>(&nested_optional(MAX_SCHEMA_DEPTH)).is_ok());
+  assert!(decode_strict::<SchemaType>(&nested_array(MAX_SCHEMA_DEPTH)).is_ok());
+  assert!(decode_strict::<SchemaType>(&nested_union(MAX_SCHEMA_DEPTH)).is_ok());
+  assert!(decode_strict::<SchemaType>(&nested_object_schema(MAX_SCHEMA_DEPTH)).is_ok());
+  assert!(decode_strict::<Field>(&field_with_deep_schema(MAX_SCHEMA_DEPTH)).is_ok());
+  assert!(decode_strict::<Field>(&field_with_deep_default(MAX_SCHEMA_DEPTH)).is_ok());
+
+  // Exceeding MAX_SCHEMA_DEPTH rejects cleanly without stack overflow.
+  for depth in [MAX_SCHEMA_DEPTH + 1, MAX_SCHEMA_DEPTH + 512] {
+    assert_eq!(decode_strict::<SchemaType>(&nested_optional(depth)), Err(postcard::Error::SerdeDeCustom));
+    assert_eq!(decode_strict::<SchemaType>(&nested_array(depth)), Err(postcard::Error::SerdeDeCustom));
+    assert_eq!(decode_strict::<SchemaType>(&nested_union(depth)), Err(postcard::Error::SerdeDeCustom));
+    assert_eq!(decode_strict::<SchemaType>(&nested_object_schema(depth)), Err(postcard::Error::SerdeDeCustom));
+    assert_eq!(decode_strict::<Field>(&field_with_deep_schema(depth)), Err(postcard::Error::SerdeDeCustom));
+    assert_eq!(decode_strict::<Field>(&field_with_deep_default(depth)), Err(postcard::Error::SerdeDeCustom));
+  }
+}
+
+#[test]
+fn serialize_enforces_max_schema_depth_for_config_value_object_untagged_schema_and_field() {
+  use cordis_spec::schema::{Field, MAX_SCHEMA_DEPTH};
+  use cordis_spec::value::{ConfigObject, UntaggedConfigValue};
+
+  let build_arr = |depth: usize| {
+    let mut v = ConfigValue::Null;
+    for _ in 0..depth {
+      v = ConfigValue::Array(vec![v]);
+    }
+    v
+  };
+  let build_obj = |depth: usize| {
+    let mut v = ConfigValue::Null;
+    for _ in 0..depth {
+      v = ConfigValue::object(vec![("a".into(), v)]);
+    }
+    v
+  };
+  let build_schema = |depth: usize| {
+    let mut s = SchemaType::Boolean;
+    for _ in 0..depth {
+      s = SchemaType::Optional { inner: Box::new(s) };
+    }
+    s
+  };
+
+  // Exact MAX_SCHEMA_DEPTH serializes cleanly.
+  let ok_arr = build_arr(MAX_SCHEMA_DEPTH);
+  assert!(postcard::to_allocvec(&ok_arr).is_ok());
+  assert!(postcard::to_allocvec(&ok_arr.as_untagged()).is_ok());
+  assert!(postcard::to_allocvec(&UntaggedConfigValue::<false>(ok_arr.clone())).is_ok());
+  drop_config_value_iteratively(ok_arr);
+
+  let ok_obj = build_obj(MAX_SCHEMA_DEPTH);
+  assert!(postcard::to_allocvec(&ok_obj).is_ok());
+  assert!(postcard::to_allocvec(&ok_obj.as_untagged()).is_ok());
+  if let ConfigValue::Object(ref o) = ok_obj {
+    assert!(postcard::to_allocvec(o).is_ok());
+  }
+  drop_config_value_iteratively(ok_obj);
+
+  let ok_schema = build_schema(MAX_SCHEMA_DEPTH);
+  assert!(postcard::to_allocvec(&ok_schema).is_ok());
+  let ok_field = Field::new(ok_schema, true);
+  assert!(postcard::to_allocvec(&ok_field).is_ok());
+  drop_schema_iteratively(ok_field.schema);
+
+  // Exceeding MAX_SCHEMA_DEPTH returns a clean serde error instead of overflowing the stack.
+  let deep_arr = build_arr(MAX_SCHEMA_DEPTH + 1);
+  assert_eq!(postcard::to_allocvec(&deep_arr), Err(postcard::Error::SerdeSerCustom));
+  assert_eq!(postcard::to_allocvec(&deep_arr.as_untagged()), Err(postcard::Error::SerdeSerCustom));
+  drop_config_value_iteratively(deep_arr);
+
+  let deep_obj = build_obj(MAX_SCHEMA_DEPTH + 1);
+  assert_eq!(postcard::to_allocvec(&deep_obj), Err(postcard::Error::SerdeSerCustom));
+  assert_eq!(postcard::to_allocvec(&deep_obj.as_untagged()), Err(postcard::Error::SerdeSerCustom));
+  let ConfigValue::Object(bare_deep_obj) = deep_obj else { panic!("expected object") };
+  assert_eq!(postcard::to_allocvec(&bare_deep_obj), Err(postcard::Error::SerdeSerCustom));
+  drop_config_value_iteratively(ConfigValue::Object(bare_deep_obj));
+
+  let deep_schema = build_schema(MAX_SCHEMA_DEPTH + 1);
+  assert_eq!(postcard::to_allocvec(&deep_schema), Err(postcard::Error::SerdeSerCustom));
+  let deep_field = Field::new(deep_schema, false);
+  assert_eq!(postcard::to_allocvec(&deep_field), Err(postcard::Error::SerdeSerCustom));
+  drop_schema_iteratively(deep_field.schema);
+
+  let deep_default_field = Field::new(SchemaType::Boolean, false).with_default(build_arr(MAX_SCHEMA_DEPTH + 1));
+  assert_eq!(postcard::to_allocvec(&deep_default_field), Err(postcard::Error::SerdeSerCustom));
+  if let Some(def) = deep_default_field.default {
+    drop_config_value_iteratively(def);
+  }
+  let _ = ConfigObject::new();
+}

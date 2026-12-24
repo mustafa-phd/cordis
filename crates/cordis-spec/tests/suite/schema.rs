@@ -2068,3 +2068,99 @@ fn wide_schema_object_o1_lookup_and_live_field_mutations_between_calls() {
   }
   assert_eq!(schema.validate(&valid).unwrap_err().message, "unknown field \"f_10\"");
 }
+
+#[test]
+fn deeply_nested_eval_union_completes_in_linear_time_without_exponential_blowup() {
+  use std::time::Instant;
+
+  // Nested union chain where every level matches the value's kind mask (String),
+  // failing only at the leaf constraint. With two-pass re-evaluation, depth 40 would
+  // trigger O(2^40) recursive evaluations and hang indefinitely.
+  for depth in [40usize, 80, MAX_SCHEMA_DEPTH - 2] {
+    let mut schema = SchemaType::String { min_len: Some(10), max_len: None, one_of: None };
+    for _ in 0..depth {
+      schema = SchemaType::Union { variants: vec![schema, SchemaType::Boolean] };
+    }
+
+    let failing = ConfigValue::String("short".into());
+    let start = Instant::now();
+    let val_err = schema.validate(&failing).unwrap_err();
+    let res_err = schema.resolve(&failing).unwrap_err();
+    let elapsed = start.elapsed();
+
+    assert!(elapsed.as_secs() < 2, "nested union depth {depth} took too long: {elapsed:?}");
+    assert_eq!(val_err, res_err);
+    assert!(val_err.message.contains("shorter than 10 chars"), "unexpected error: {val_err:?}");
+    assert!(schema.validate(&ConfigValue::String("long_enough_string".into())).is_ok());
+  }
+
+  // Exceeding MAX_SCHEMA_DEPTH inside nested unions must return a clean nesting depth error.
+  let mut too_deep = SchemaType::Boolean;
+  for _ in 0..=MAX_SCHEMA_DEPTH {
+    too_deep = SchemaType::Union { variants: vec![too_deep] };
+  }
+  let err = too_deep.validate(&ConfigValue::Bool(true)).unwrap_err();
+  assert!(err.message.contains("nesting depth exceeded"), "unexpected error: {err:?}");
+}
+
+#[test]
+fn unique_items_handles_adversarial_and_deeply_nested_inputs() {
+  // 1. Large array (>16 items, triggering hashed bucket path) of deeply nested objects & arrays
+  //    at MAX_SCHEMA_DEPTH - 2 (distinct leaves) plus a duplicate at the end.
+  let wrap_nested = |depth: usize, leaf: ConfigValue| {
+    let mut v = leaf;
+    for i in 0..depth {
+      if i % 2 == 0 {
+        v = ConfigValue::Array(vec![v]);
+      } else {
+        v = ConfigValue::object(vec![("k".into(), v)]);
+      }
+    }
+    v
+  };
+
+  let inner_depth = MAX_SCHEMA_DEPTH - 4;
+  let mut inner_schema = SchemaType::Integer { min: None, max: None };
+  for i in 0..inner_depth {
+    if i % 2 == 0 {
+      inner_schema = SchemaType::Array { items: Box::new(inner_schema), max_items: None };
+    } else {
+      inner_schema = SchemaType::object().field("k", inner_schema, true).build();
+    }
+  }
+  let unique_nested = SchemaType::array(inner_schema).unique_items(true).build();
+
+  let mut items: Vec<ConfigValue> = (0..128_i64).map(|i| wrap_nested(inner_depth, ConfigValue::Int(i))).collect();
+  assert!(unique_nested.validate(&ConfigValue::Array(items.clone())).is_ok());
+
+  // Duplicate using Float(42.0) matching Int(42) at deep leaf.
+  items.push(wrap_nested(inner_depth, ConfigValue::Float(42.0)));
+  let err = unique_nested.validate(&ConfigValue::Array(items)).unwrap_err();
+  assert!(err.message.contains("duplicate item at index 128 (matches index 42)"), "unexpected: {err:?}");
+
+  // 2. Objects with many keys in different insertion orders (must detect duplicate via order-independent seeded hash).
+  let unique_objs = SchemaType::array(SchemaType::object().lenient().build()).unique_items(true).build();
+  let mut objs: Vec<ConfigValue> =
+    (0..64_i64).map(|i| ConfigValue::object(vec![("a".into(), ConfigValue::Int(i)), ("b".into(), ConfigValue::String(format!("v{i}"))), ("c".into(), ConfigValue::Bool(i % 2 == 0))])).collect();
+  assert!(unique_objs.validate(&ConfigValue::Array(objs.clone())).is_ok());
+
+  objs.push(ConfigValue::object(vec![("c".into(), ConfigValue::Bool(true)), ("b".into(), ConfigValue::String("v10".into())), ("a".into(), ConfigValue::Int(10))]));
+  let err = unique_objs.validate(&ConfigValue::Array(objs)).unwrap_err();
+  assert!(err.message.contains("duplicate item at index 64 (matches index 10)"), "unexpected: {err:?}");
+
+  // 3. Values whose inner nesting exceeds MAX_SCHEMA_DEPTH inside a lenient object validated by unique_items.
+  let deep_obj_arr = SchemaType::array(SchemaType::object().lenient().build()).unique_items(true).build();
+  let make_beyond_depth = |tag: i64| {
+    let mut v = ConfigValue::object(vec![(format!("leaf_{tag}"), ConfigValue::Int(tag))]);
+    for _ in 0..MAX_SCHEMA_DEPTH {
+      v = ConfigValue::Array(vec![v]);
+    }
+    ConfigValue::object(vec![("payload".into(), v)])
+  };
+  let mut deep_items: Vec<ConfigValue> = (0..40_i64).map(make_beyond_depth).collect();
+  assert!(deep_obj_arr.validate(&ConfigValue::Array(deep_items.clone())).is_ok());
+
+  deep_items.push(make_beyond_depth(17));
+  let err = deep_obj_arr.validate(&ConfigValue::Array(deep_items)).unwrap_err();
+  assert!(err.message.contains("duplicate item at index 40 (matches index 17)"), "unexpected: {err:?}");
+}
