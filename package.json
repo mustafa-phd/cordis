@@ -29,6 +29,7 @@
     "rust:clippy:wasm": "cargo clippy --locked --workspace --target wasm32-unknown-unknown -- -D warnings && cargo clippy --locked -p cordis-package-sdk --target wasm32-wasip2 -- -D warnings && cargo clippy --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 -- -D warnings && cargo clippy --locked --manifest-path crates/cordis-package-wasm/tests/e2e_guest/Cargo.toml --target wasm32-wasip2 -- -D warnings",
     "rust:test": "cargo test --locked --workspace --all-targets && cargo test --locked --workspace --doc && cargo test --manifest-path examples/wasm-plugin/Cargo.toml --all-targets && cargo test --manifest-path examples/rust-server/Cargo.toml --all-targets && cargo test --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets && cargo test --locked --workspace --all-features --all-targets && cargo test --locked --workspace --all-features --doc",
     "rust:test:doc": "cargo test --locked --workspace --doc && cargo test --locked --workspace --all-features --doc",
+    "rust:test:no-sleep": "node scripts/rust-test-no-sleep.mjs",
     "examples:smoke": "cargo test --manifest-path examples/rust-server/Cargo.toml --all-targets && cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml"
   },
   "devDependencies": {
