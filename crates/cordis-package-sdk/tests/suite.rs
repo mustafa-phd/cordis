@@ -1034,6 +1034,7 @@ mod rpc_contract {
             },
             102 => HttpStreamOpenResponse { stream_id: 202, status: 204, headers: vec![(String::from("X-Empty"), String::from("true"))] },
             103 => HttpStreamOpenResponse { stream_id: 203, status: 200, headers: Vec::new() },
+            104 => HttpStreamOpenResponse { stream_id: 104, status: 200, headers: vec![(String::from("X-Same-Id"), String::from("1"))] },
             other => return Err(format!("unexpected finish stream_id {other}")),
           };
           encode(&resp).map_err(|e| e.to_string())
@@ -1044,6 +1045,7 @@ mod rpc_contract {
           let resp = match req.stream_id {
             201 => http::HttpStreamReadResponse { chunk: b"ack".to_vec(), eof: false },
             202 => http::HttpStreamReadResponse { chunk: Vec::new(), eof: true },
+            104 => http::HttpStreamReadResponse { chunk: b"same-id".to_vec(), eof: false },
             other => return Err(format!("unexpected read stream_id {other}")),
           };
           encode(&resp).map_err(|e| e.to_string())
@@ -1101,13 +1103,39 @@ mod rpc_contract {
         assert!(explicit_resp.is_closed());
         assert!(!explicit_resp.close().expect("second close is no-op"));
         drop(explicit_resp);
+
+        // 4) Same stream_id ownership transfer: consumed HttpRequestStream must not close 104 before HttpResponseStream drops.
+        let same_id_req = HttpRequestStream::from_stream_id(104);
+        let mut same_id_resp = same_id_req.finish().expect("finish reusing stream_id");
+        assert_eq!(same_id_resp.stream_id(), 104);
+        assert_eq!(same_id_resp.header("x-same-id"), Some("1"));
+        assert_eq!(*close_calls.borrow(), vec![201, 203]);
+        let same_chunk = same_id_resp.read(Some(64)).expect("read reused stream_id");
+        assert_eq!(same_chunk.chunk, b"same-id");
+        assert!(!same_chunk.eof);
+        drop(same_id_resp);
       },
     );
 
-    assert_eq!(*close_calls.borrow(), vec![201, 203]);
+    assert_eq!(*close_calls.borrow(), vec![201, 203, 104]);
     assert_eq!(
       *events.borrow(),
-      vec![("open", 101), ("write", 101), ("write", 101), ("finish", 101), ("read", 201), ("close", 201), ("open", 102), ("finish", 102), ("read", 202), ("finish", 103), ("close", 203),]
+      vec![
+        ("open", 101),
+        ("write", 101),
+        ("write", 101),
+        ("finish", 101),
+        ("read", 201),
+        ("close", 201),
+        ("open", 102),
+        ("finish", 102),
+        ("read", 202),
+        ("finish", 103),
+        ("close", 203),
+        ("finish", 104),
+        ("read", 104),
+        ("close", 104),
+      ]
     );
   }
 
@@ -1217,11 +1245,18 @@ mod rpc_contract {
         assert_eq!(unfinished.write(b"partial").expect("write partial"), 7);
         assert!(!unfinished.is_closed());
         drop(unfinished);
+
+        // Local wire-limit error from write() skips stream_write RPC and still closes once on Drop.
+        let mut oversized_req = HttpRequestStream::from_stream_id(123);
+        let oversized = vec![0u8; MAX_WIRE_PAYLOAD_BYTES + 1];
+        assert!(oversized_req.write(&oversized).unwrap_err().contains("exceeds limit"));
+        assert!(!oversized_req.is_closed());
+        drop(oversized_req);
       },
     );
 
     assert_eq!(*write_calls.borrow(), vec![(120, b"bad".to_vec()), (121, b"bad".to_vec()), (122, b"partial".to_vec())]);
-    assert_eq!(*close_calls.borrow(), vec![120, 121, 122]);
+    assert_eq!(*close_calls.borrow(), vec![120, 121, 122, 123]);
   }
 }
 
