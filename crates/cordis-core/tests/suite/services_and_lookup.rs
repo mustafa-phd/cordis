@@ -268,7 +268,7 @@ async fn lean_scoped_preserves_def_site_use_site_caller_and_shadow() {
   assert!(outer.use_site().ptr_eq(&root));
   assert!(outer.caller().ptr_eq(&root));
 
-  let inner_via_shadow = outer.shadow_ctx().service::<InnerSvc>().unwrap();
+  let inner_via_shadow = outer.def_site().service::<InnerSvc>().unwrap();
   assert_eq!(inner_via_shadow.0, "ok");
   assert!(inner_via_shadow.def_site().ptr_eq(&inner_fiber.ctx()));
   assert!(inner_via_shadow.use_site().ptr_eq(&outer_fiber.ctx()));

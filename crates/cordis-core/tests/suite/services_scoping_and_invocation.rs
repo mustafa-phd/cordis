@@ -448,17 +448,17 @@ impl Inner {
 define_service!(Outer, "outer");
 impl Outer {
   fn inspect(&self, scope: &Scoped<Self>) -> (Context, Context, Context) {
-    let shadow = scope.shadow_ctx();
+    let shadow = scope.def_site().clone();
     let inner = shadow.service::<Inner>().unwrap();
-    (inner.caller().clone(), inner.shadow_ctx().def_site(), shadow.def_site())
+    (inner.caller().clone(), inner.def_site().clone(), shadow)
   }
 
   fn inspect_via_get(&self, scope: &Scoped<Self>) -> Context {
-    scope.shadow_ctx().get_service::<Inner>().unwrap().caller().clone()
+    scope.def_site().get_service::<Inner>().unwrap().caller().clone()
   }
 
   fn derive(&self, scope: &Scoped<Self>) -> (String, Context) {
-    let derived = scope.shadow_ctx().extend_with("tag", "derived".to_owned());
+    let derived = scope.def_site().extend_with("tag", "derived".to_owned());
     let tag = derived.meta::<String>("tag").unwrap().as_str().to_owned();
     let inner = derived.service::<Inner>().unwrap();
     (tag, inner.caller().clone())
@@ -557,13 +557,13 @@ async fn applies_service_inject_when_entered_from_root_and_allows_root_provided_
     .unwrap();
 
   let scoped = root.service::<UninjectedOuter>().unwrap();
-  let err = scoped.shadow_ctx().service::<Inner>().unwrap_err();
+  let err = scoped.def_site().service::<Inner>().unwrap_err();
   assert!(matches!(err, CoreError::NotInjected(_)));
   assert_eq!(err.to_string(), "cannot get property \"inner\" without inject");
 
   root.provide(Arc::new(Rooted)).unwrap();
   let rooted = root.service::<Rooted>().unwrap();
-  assert_eq!(rooted.shadow_ctx().service::<Inner>().unwrap().hello(), "hello");
+  assert_eq!(rooted.def_site().service::<Inner>().unwrap().hello(), "hello");
 }
 
 #[tokio::test]
@@ -635,7 +635,7 @@ async fn exposes_caller_to_callable_service_and_strips_shadow_on_component_creat
   define_service!(CallerOuter, "caller_outer");
   impl CallerOuter {
     fn call(&self, scope: &Scoped<Self>) -> Context {
-      scope.shadow_ctx().service::<Callable>().unwrap().call(())
+      scope.def_site().service::<Callable>().unwrap().call(())
     }
   }
 
@@ -768,7 +768,7 @@ async fn callable_extensions_use_service_shadow_for_dependencies() {
     type Output = &'static str;
 
     fn invoke(&self, scope: &Scoped<Self>, _input: ()) -> &'static str {
-      scope.shadow_ctx().service::<Dependency>().unwrap().0
+      scope.def_site().service::<Dependency>().unwrap().0
     }
   }
 

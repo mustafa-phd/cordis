@@ -292,5 +292,5 @@ pub use lru::LruCache;
 pub use runtime::{
   AbortController, AbortSignal, AbortSubscription, AbortedFuture, AbortedReasonFuture, AsyncCascadeMode, CallableService, Component, ComponentRegistry, ComponentRuntime, Context,
   DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, Disposable, DisposerFn, EffectOutput, ErrorEvent, EventEmitter, EventKey, EventMode, EventOptions, Fiber, FiberErrorReport, FiberOptions,
-  FiberSnapshot, FiberState, Inject, RealmId, Scope, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceRegistry, SyncMode, UpdateNext,
+  FiberSnapshot, FiberState, Inject, RealmId, Scope, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceRegistry, SyncMode,
 };
