@@ -714,7 +714,8 @@ fn html_node_allowlist_drops_forbidden_tags_and_neutralizes_urls() {
       r#"<img src="about:blank" srcset="about:blank 1x, https://cdn.example.com/ok.png 2x, about:blank 3x" alt="pic"></div>"#,
     )
   );
-  assert_eq!(render_sync(HeadElement::Link { rel: "stylesheet".to_owned(), href: "//evil.com/style.css".to_owned() }.into_html()), r#"<link rel="stylesheet" href="about:blank">"#);
+  assert_eq!(render_sync(HeadElement::Link { rel: "stylesheet".to_owned(), href: "//evil.com/style.css".to_owned() }.into_html()), "");
+  assert_eq!(render_sync(HeadElement::Link { rel: "canonical".to_owned(), href: "//evil.com/page".to_owned() }.into_html()), r#"<link rel="canonical" href="about:blank">"#);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -869,4 +870,145 @@ fn scan_close_tag_exact_status_and_decode_entities() {
   ] {
     assert_eq!(decode_entities(input).as_ref(), expected);
   }
+}
+
+#[test]
+fn html_node_blocks_dom_clobbering_ids_and_data_cordis_attrs() {
+  for blocked_id in [
+    "cordis-s-0", "cordis-c-1", "cordis-head-2", "cordis-live", "CORDIS-S-99", "  cordis-live  ", "$cordisRC", "$cordisIslands", "cordis", "window", "DOCUMENT", "location", "currentScript",
+    "__proto__", "constructor", "prototype", "toString", "", "   ",
+  ] {
+    let node = HtmlNode::element("div").attr("id", blocked_id).attr("class", "kept").child("hi");
+    assert_eq!(render_sync(node.into_html()), r#"<div class="kept">hi</div>"#, "id {blocked_id:?} must be blocked");
+  }
+
+  let reserved_data = HtmlNode::element("section")
+    .attr("id", "safe-section")
+    .attr("data-cordis-s", "0")
+    .attr("DATA-CORDIS-ISLAND", "Evil")
+    .attr("data-cordis-client", "load")
+    .attr("data-cordis-props", "AAAA")
+    .attr("data-cordis", "1")
+    .attr("data-safe", "ok")
+    .attr("aria-label", "Region")
+    .child("body");
+  assert_eq!(render_sync(reserved_data.into_html()), r#"<section id="safe-section" data-safe="ok" aria-label="Region">body</section>"#);
+}
+
+#[test]
+fn head_element_link_rel_allowlist_and_new_metadata_variants() {
+  for disallowed_rel in ["stylesheet", "STYLESHEET", "import", "modulepreload", "preload", "prefetch", "manifest", "canonical stylesheet", "evil", ""] {
+    let el = HeadElement::Link { rel: disallowed_rel.into(), href: "https://example.com/a".into() };
+    assert_eq!(render_sync(el.clone().into_html()), "", "rel {disallowed_rel:?} must be blocked in IntoHtml");
+    assert_eq!(render_head_elements(&[el]), "", "rel {disallowed_rel:?} must be blocked in render_head_elements");
+  }
+  for (rel, canonical) in [
+    ("canonical", "canonical"),
+    ("ICON", "icon"),
+    (" alternate ", "alternate"),
+    ("author", "author"),
+    ("license", "license"),
+    ("help", "help"),
+    ("prev", "prev"),
+    ("next", "next"),
+    ("nofollow", "nofollow"),
+    ("noopener", "noopener"),
+    ("noreferrer", "noreferrer"),
+    ("dns-prefetch", "dns-prefetch"),
+    ("preconnect", "preconnect"),
+  ] {
+    let el = HeadElement::Link { rel: rel.into(), href: "https://example.com/x".into() };
+    let expected = format!(r#"<link rel="{canonical}" href="https://example.com/x">"#);
+    assert_eq!(render_sync(el.clone().into_html()), expected);
+    assert_eq!(render_head_elements(&[el]), expected);
+  }
+
+  // OpenGraph PropertyMeta, Charset, HttpEquiv, and Preload validation & rendering
+  let valid_els = vec![
+    HeadElement::PropertyMeta { property: "og:title".into(), content: "Cordis <SSR>".into() },
+    HeadElement::Charset("UTF-8".into()),
+    HeadElement::HttpEquiv { http_equiv: "X-UA-Compatible".into(), content: "IE=edge".into() },
+    HeadElement::HttpEquiv { http_equiv: "content-language".into(), content: "en".into() },
+    HeadElement::Preload { href: "/fonts/inter.woff2".into(), as_type: "FONT".into(), crossorigin: Some("ANONYMOUS".into()) },
+    HeadElement::Preload { href: "/hero.webp".into(), as_type: "image".into(), crossorigin: None },
+    HeadElement::Preload { href: "javascript:alert(1)".into(), as_type: "style".into(), crossorigin: Some("".into()) },
+  ];
+  let expected_valid = concat!(
+    r#"<meta property="og:title" content="Cordis &lt;SSR&gt;">"#, r#"<meta charset="utf-8">"#, r#"<meta http-equiv="x-ua-compatible" content="IE=edge">"#,
+    r#"<meta http-equiv="content-language" content="en">"#, r#"<link rel="preload" href="/fonts/inter.woff2" as="font" crossorigin="anonymous">"#,
+    r#"<link rel="preload" href="/hero.webp" as="image">"#, r#"<link rel="preload" href="about:blank" as="style" crossorigin="">"#,
+  );
+  assert_eq!(render_head_elements(&valid_els), expected_valid);
+  assert_eq!(render_sync(fragment(valid_els.into_iter().map(IntoHtml::into_html))), expected_valid);
+
+  let blocked_els = vec![
+    HeadElement::PropertyMeta { property: "   ".into(), content: "x".into() },
+    HeadElement::Charset("utf-7".into()),
+    HeadElement::Charset("utf-16".into()),
+    HeadElement::HttpEquiv { http_equiv: "refresh".into(), content: "0;url=https://evil.test".into() },
+    HeadElement::HttpEquiv { http_equiv: "Set-Cookie".into(), content: "a=1".into() },
+    HeadElement::HttpEquiv { http_equiv: "Content-Security-Policy".into(), content: "default-src *".into() },
+    HeadElement::HttpEquiv { http_equiv: "content-type".into(), content: "text/html; charset=utf-7".into() },
+    HeadElement::Preload { href: "/evil.js".into(), as_type: "script".into(), crossorigin: None },
+    HeadElement::Preload { href: "/doc.html".into(), as_type: "document".into(), crossorigin: None },
+    HeadElement::Preload { href: "/f.woff2".into(), as_type: "font".into(), crossorigin: Some("evil".into()) },
+  ];
+  assert_eq!(render_head_elements(&blocked_els), "");
+  assert_eq!(render_sync(fragment(blocked_els.into_iter().map(IntoHtml::into_html))), "");
+}
+
+#[test]
+fn deep_html_node_and_html_iterative_conversion_render_and_drop() {
+  const DEPTH: usize = 20_000;
+  let mut node = HtmlNode::text("leaf");
+  for _ in 0..DEPTH {
+    node = HtmlNode::element("div").child(node);
+  }
+  // Drop a deeply nested HtmlNode directly without stack overflow
+  let cloned_for_drop = {
+    let mut n = HtmlNode::text("drop-only");
+    for _ in 0..DEPTH {
+      n = HtmlNode::element("span").child(n);
+    }
+    n
+  };
+  drop(cloned_for_drop);
+
+  // Convert deeply nested HtmlNode -> Html iteratively and drop an unrendered Html directly
+  let html_for_drop = {
+    let mut n = HtmlNode::text("drop-html");
+    for _ in 0..DEPTH {
+      n = HtmlNode::element("div").child(n);
+    }
+    n.into_html()
+  };
+  drop(html_for_drop);
+
+  // Convert & render deeply nested HtmlNode iteratively
+  let rendered = render_sync(node.into_html());
+  assert_eq!(rendered.len(), DEPTH * ("<div>".len() + "</div>".len()) + "leaf".len());
+  assert!(rendered.starts_with("<div><div>") && rendered.contains("<div>leaf</div>") && rendered.ends_with("</div></div>"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn svg_and_mathml_foreign_content_does_not_latch_raw_mode() {
+  use super::{collect_slot, slot_template_body};
+
+  for (chunks, expected) in [
+    (vec!["<svg><title/></svg><template>ok</template>"], "<svg><title/></svg><template>ok</template>"),
+    (vec!["<svg><style/></svg><template>ok</template>"], "<svg><style/></svg><template>ok</template>"),
+    (vec!["<math><title/></math><template>ok</template>"], "<math><title/></math><template>ok</template>"),
+    (vec!["<svg><title/>", "</svg><template>ok</template>"], "<svg><title/></svg><template>ok</template>"),
+    (vec!["<svg><ti", "tle/>", "</svg><tem", "plate>ok</tem", "plate>"], "<svg><title/></svg><template>ok</template>"),
+    (vec!["<svg><style/>", "</svg><template>ok</template></template>"], "<svg><style/></svg><template>ok</template>&lt;/template>"),
+    (vec!["<svg><script/></svg><template>ok</template>"], "<svg><script/></svg><template>ok</template>"),
+    (vec!["<svg><title>svg title</title></svg><template>ok</template>"], "<svg><title>svg title</title></svg><template>ok</template>"),
+  ] {
+    let chunk = collect_slot(fragment(chunks.iter().copied().map(raw))).await;
+    assert_eq!(slot_template_body(&chunk), expected, "failed foreign-content case {chunks:?}");
+  }
+
+  let structured = fragment([h("svg").child(h("title").text("icon")), h("template").child(h("span").text("ok")), raw("</template>")]);
+  assert_eq!(slot_template_body(&collect_slot(structured).await), "<svg><title>icon</title></svg><template><span>ok</span></template>&lt;/template>");
 }
