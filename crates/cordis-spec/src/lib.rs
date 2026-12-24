@@ -299,18 +299,35 @@ impl Bound {
   }
 }
 fn check_number(val: &ConfigValue, min: Option<Bound>, max: Option<Bound>, integer: bool, segs: &[Seg<'_>]) -> Result<(), SchemaError> {
-  let num_str = match val {
+  if let ConfigValue::Float(f) = *val {
+    if !f.is_finite() {
+      return Err(err(segs, format!("expected finite number, got {f}")));
+    }
+    if integer && f.fract() != 0.0 {
+      return Err(err(segs, format!("expected integer, got {f}")));
+    }
+    if integer && !(I64_MIN_F64..I64_UPPER_F64).contains(&f) {
+      return Err(err(segs, format!("{f} is outside 64-bit signed integer range")));
+    }
+  }
+  let fmt_val = || match val {
     ConfigValue::Int(i) => i.to_string(),
-    ConfigValue::Float(f) if !f.is_finite() => return Err(err(segs, format!("expected finite number, got {f}"))),
-    ConfigValue::Float(f) if integer && f.fract() != 0.0 => return Err(err(segs, format!("expected integer, got {f}"))),
     ConfigValue::Float(f) => f.to_string(),
     _ => String::new(),
   };
-  if let Some(m) = min.filter(|m| m.cmp_val(val) == Some(Ordering::Less)) {
-    return Err(err(segs, format!("{num_str} is below the minimum {m}")));
+  if let Some(m) = min {
+    match m.cmp_val(val) {
+      Some(Ordering::Less) => return Err(err(segs, format!("{} is below the minimum {m}", fmt_val()))),
+      None => return Err(err(segs, format!("invalid minimum bound {m}"))),
+      _ => {}
+    }
   }
-  if let Some(m) = max.filter(|m| m.cmp_val(val) == Some(Ordering::Greater)) {
-    return Err(err(segs, format!("{num_str} is above the maximum {m}")));
+  if let Some(m) = max {
+    match m.cmp_val(val) {
+      Some(Ordering::Greater) => return Err(err(segs, format!("{} is above the maximum {m}", fmt_val()))),
+      None => return Err(err(segs, format!("invalid maximum bound {m}"))),
+      _ => {}
+    }
   }
   Ok(())
 }
@@ -380,7 +397,7 @@ fn eval<'a, const RESOLVE: bool>(schema: &'a SchemaType, val: &'a ConfigValue, s
       let mut out: Option<ConfigObject> = None;
       let mut matched = 0usize;
       for (k, f) in fields {
-        match entries.get(k) {
+        match if matched < entries.len() { entries.get(k) } else { None } {
           Some(v) => {
             matched += 1;
             segs.push(Seg::Field(k));
@@ -392,8 +409,7 @@ fn eval<'a, const RESOLVE: bool>(schema: &'a SchemaType, val: &'a ConfigValue, s
               out.get_or_insert_with(|| entries.clone()).insert(k.clone(), u);
             }
           }
-          None if RESOLVE && f.default.is_some() => {
-            let def = f.default.as_ref().expect("checked");
+          None if RESOLVE && let Some(def) = &f.default => {
             segs.push(Seg::Field(k));
             let res = eval::<true>(&f.schema, def, segs, d + 1);
             segs.pop();
@@ -428,13 +444,19 @@ fn eval<'a, const RESOLVE: bool>(schema: &'a SchemaType, val: &'a ConfigValue, s
     }
     (SchemaType::Optional { inner }, v) => eval::<RESOLVE>(inner, v, segs, d + 1),
     (SchemaType::Union { variants }, v) => {
-      let base = format_path(segs);
-      let mut reasons = Vec::with_capacity(variants.len());
+      let mut base = None;
+      let mut reasons = Vec::new();
+      let mut sub = Vec::new();
       for var in variants {
-        let mut sub = Vec::new();
+        sub.clear();
         match eval::<RESOLVE>(var, v, &mut sub, d + 1) {
           Ok(ok) => return Ok(ok),
-          Err(e) => reasons.push(if e.path == "$" { e.message } else { format!("{base}{}: {}", &e.path[1..], e.message) }),
+          Err(e) => reasons.push(if e.path == "$" {
+            e.message
+          } else {
+            let b = base.get_or_insert_with(|| format_path(segs));
+            format!("{b}{}: {}", &e.path[1..], e.message)
+          }),
         }
       }
       let s = if reasons.is_empty() { String::new() } else { format!(" ({})", reasons.join("; ")) };
