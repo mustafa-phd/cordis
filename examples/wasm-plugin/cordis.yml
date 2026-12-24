@@ -1,7 +1,14 @@
 # Cordis configuration for cordis-example-wasm-plugin (cordis:plugin@1.0.0)
-# Build the WebAssembly component first:
+# Develop with live reload using `cordis dev` (ephemeral ML-DSA-65 dev signing).
+# For signed production builds:
+#   cordis keygen
+#   cordis build --release --sign-key ./cordis.ml-dsa-65.sk
+#   cordis run --trust-key ./cordis.ml-dsa-65.pk
+# For local unsigned runs after a manual cargo build, pass `--allow-unsigned-wasm`:
 #   cargo build --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 --release
-# Then validate with `cordis check`, diagnose with `cordis doctor`, and run with `cordis run`.
+#   cordis run --allow-unsigned-wasm
+# Validate with `cordis check` and diagnose with `cordis doctor --trust-key ./cordis.ml-dsa-65.pk`
+# (or `cordis doctor --allow-unsigned-wasm`).
 - id: cordis-example-wasm-plugin
   name: ./target/wasm32-wasip2/release/cordis_example_wasm_plugin.wasm
   source: .

@@ -140,6 +140,10 @@ case "${LANG}" in
       -o "${WASM_PATH}" .
     ;;
   js)
+    if [ -d "${EXAMPLE_DIR}/node_modules/.bin" ]; then
+      PATH="${EXAMPLE_DIR}/node_modules/.bin${PATH:+:${PATH}}"
+      export PATH
+    fi
     require_cmd jco
     require_cmd wasm-tools
     cd "${EXAMPLE_DIR}"
@@ -157,6 +161,10 @@ case "${LANG}" in
       -o "${WASM_PATH}"
     ;;
   ts)
+    if [ -d "${EXAMPLE_DIR}/node_modules/.bin" ]; then
+      PATH="${EXAMPLE_DIR}/node_modules/.bin${PATH:+:${PATH}}"
+      export PATH
+    fi
     require_cmd tsc
     require_cmd jco
     require_cmd wasm-tools
