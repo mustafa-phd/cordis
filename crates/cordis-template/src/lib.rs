@@ -17,7 +17,7 @@ use std::task::{Context, Poll};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use cordis_core::{CallableService, Component, Context as CordisContext, CoreError, EffectOutput, Scoped, Service, lock};
-use cordis_integrity::codec::{PostcardDecodeError, decode_postcard_with_limits, encode_postcard};
+use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard_with_limits, encode_postcard};
 use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger};
 use cordis_ssr::{
   CloseTagScan, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, decode_entities, find_raw_tag_close, fragment, h, html_tag_name_len, is_event_handler_attr, is_raw_text_tag,
@@ -27,10 +27,9 @@ use cordis_ssr::{
 use futures_util::{future::BoxFuture, stream::Stream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH};
 pub use cordis_package_wasm::wire::services::ssr::{DEFAULT_MAX_JSON_DEPTH, TemplateValue};
 
-pub fn from_postcard_bounded<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, TemplateError> {
+fn from_postcard_bounded<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, TemplateError> {
   Ok(cordis_integrity::codec::decode_postcard_bounded(bytes)?)
 }
 
@@ -166,16 +165,16 @@ pub fn alloc_weight_capped(value: &TemplateValue, limit: usize) -> usize {
   value.alloc_weight_capped(limit)
 }
 
-pub const DEFAULT_SLOT: &str = "default";
+const DEFAULT_SLOT: &str = "default";
 pub const TEMPLATE_HASH_DOMAIN: &[u8] = b"cordis-template-ir-v3\0";
-pub const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
+const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1024 * 1024;
 
 pub type PropSchema = BTreeMap<String, Option<TemplateValue>>;
 pub type ComponentLibrary = HashMap<String, Arc<CompiledTemplate>>;
-pub type HostFn = Arc<dyn Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync>;
+type HostFn = Arc<dyn Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync>;
 pub type HostRegistry = HashMap<String, HostFn>;
-pub type AsyncSlotProducer = Arc<dyn Fn() -> BoxFuture<'static, Result<String, TemplateError>> + Send + Sync>;
+type AsyncSlotProducer = Arc<dyn Fn() -> BoxFuture<'static, Result<String, TemplateError>> + Send + Sync>;
 
 // ---------------------------------------------------------------------------
 // Limits, budgets, and expression / frontmatter AST
@@ -231,14 +230,14 @@ impl VmBudget {
   const fn remaining_alloc(&self) -> usize {
     self.limits.max_allocations.saturating_sub(self.allocations)
   }
-  pub fn enter_depth(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
+  fn enter_depth(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
     if self.depth >= self.limits.max_depth {
       return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: self.limits.max_depth }, sp));
     }
     self.depth += 1;
     Ok(())
   }
-  pub fn exit_depth(&mut self) {
+  fn exit_depth(&mut self) {
     self.depth = self.depth.saturating_sub(1);
   }
   pub fn charge_fuel(&mut self, units: u64, sp: SourceSpan) -> Result<(), TemplateError> {
@@ -246,7 +245,7 @@ impl VmBudget {
     self.fuel_remaining = self.fuel_remaining.checked_sub(units).ok_or_else(|| TemplateError::vm(VmErrorKind::FuelExhausted { limit: self.limits.max_fuel }, sp))?;
     Ok(())
   }
-  pub fn consume_fuel(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
+  fn consume_fuel(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
     self.charge_fuel(1, sp)
   }
   pub fn charge_loop_iteration(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
@@ -254,7 +253,7 @@ impl VmBudget {
     self.loop_iterations = self.loop_iterations.saturating_add(1);
     (self.loop_iterations <= self.limits.max_loop_iterations).then_some(()).ok_or_else(|| TemplateError::vm(VmErrorKind::LoopLimitExceeded { limit: self.limits.max_loop_iterations }, sp))
   }
-  pub fn charge_alloc(&mut self, units: usize, sp: SourceSpan) -> Result<(), TemplateError> {
+  fn charge_alloc(&mut self, units: usize, sp: SourceSpan) -> Result<(), TemplateError> {
     self.allocations = self.allocations.saturating_add(units);
     (self.allocations <= self.limits.max_allocations).then_some(()).ok_or_else(|| TemplateError::vm(VmErrorKind::AllocationLimitExceeded { limit: self.limits.max_allocations }, sp))
   }
@@ -322,10 +321,6 @@ fn strip_inline_comment(line: &str) -> &str {
     }
   }
   line
-}
-
-pub fn compile_frontmatter(src: &str, limits: &VmLimits) -> Result<Frontmatter, TemplateError> {
-  compile_frontmatter_with_base(src, SourceSpan::new(1, 1, 0), limits)
 }
 
 fn trim_with_lead(s: &str) -> (&str, usize) {
@@ -1018,7 +1013,7 @@ fn split_frontmatter_with_offset(src: &str) -> Result<FrontmatterSplit<'_>, Temp
   Err(TemplateError::parse("unclosed frontmatter delimiter `---`", SourceSpan::from_offset(src, pos)))
 }
 
-pub fn compute_template_hash(source: &str, props: &PropSchema) -> Blake3Hash {
+fn compute_template_hash(source: &str, props: &PropSchema) -> Blake3Hash {
   let mut h = Blake3Hasher::new();
   h.update(TEMPLATE_HASH_DOMAIN).update_len_prefixed(source.as_bytes());
   if !props.is_empty()
@@ -2948,7 +2943,7 @@ impl TemplateCache {
   pub fn max_artifacts(&self) -> usize {
     self.max_artifacts
   }
-  pub fn set_max_scoped_per_shard(&mut self, cap: usize) {
+  fn set_max_scoped_per_shard(&mut self, cap: usize) {
     self.resolved.set_max_scoped_per_shard(cap);
   }
   pub fn scoped_resolved_max_shard_len(&self) -> usize {
@@ -3230,7 +3225,7 @@ impl TemplateCache {
     self.ledger.append(if dedup { "template.deduplicate" } else { "template.compile" }, hash);
     CacheUpdateOutcome { status: if dedup { CacheStatus::Deduplicated } else { CacheStatus::Compiled }, id, hash, template }
   }
-  pub fn compile_and_insert_with_props(&mut self, path: impl AsRef<Path>, source: &str, props: PropSchema) -> Result<CacheUpdateOutcome, TemplateError> {
+  fn compile_and_insert_with_props(&mut self, path: impl AsRef<Path>, source: &str, props: PropSchema) -> Result<CacheUpdateOutcome, TemplateError> {
     self.compiler.check_source_size(source)?;
     let norm = normalize_path(path.as_ref());
     let hash = compute_template_hash(source, &props);
@@ -3671,7 +3666,7 @@ mod watcher_impl {
   use std::path::{Path, PathBuf};
   use std::sync::{Arc, Mutex, RwLock};
 
-  pub const DEFAULT_TEMPLATE_DEBOUNCE_MS: u64 = 50;
+  const DEFAULT_TEMPLATE_DEBOUNCE_MS: u64 = 50;
 
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub struct TemplateWatchInvalidation {
@@ -3752,7 +3747,7 @@ mod watcher_impl {
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub use watcher_impl::{DEFAULT_TEMPLATE_DEBOUNCE_MS, InvalidationListener, TemplateWatchInvalidation, TemplateWatcher, is_template_path};
+pub use watcher_impl::{InvalidationListener, TemplateWatchInvalidation, TemplateWatcher, is_template_path};
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 mod server_impl {
