@@ -1,9 +1,12 @@
 //! Lean binary-first structured logging service for Cordis.
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use cordis_core::lock::{lock, read, write};
@@ -373,16 +376,55 @@ impl Entry {
   }
 }
 
-struct Registry {
-  next_id: u64,
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct ErrorSlot {
+  has_error: AtomicBool,
+  msg: Mutex<Option<String>>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl ErrorSlot {
+  fn get(&self) -> Option<String> {
+    if !self.has_error.load(Ordering::Acquire) {
+      return None;
+    }
+    lock(&self.msg).clone()
+  }
+  fn set(&self, err: String) {
+    let mut g = lock(&self.msg);
+    *g = Some(err);
+    self.has_error.store(true, Ordering::Release);
+  }
+  fn clear(&self) {
+    if self.has_error.load(Ordering::Acquire) {
+      let mut g = lock(&self.msg);
+      *g = None;
+      self.has_error.store(false, Ordering::Release);
+    }
+  }
+  fn record(&self, res: &Result<(), String>) {
+    match res {
+      Ok(()) => self.clear(),
+      Err(err) => self.set(err.clone()),
+    }
+  }
+}
+
+struct DispatchSnapshot {
   exporters: Vec<Arc<Entry>>,
   env_filter: Option<LogLevelFilter>,
+}
+
+struct Registry {
+  next_id: u64,
   console_id: Option<u64>,
+  snapshot: Arc<DispatchSnapshot>,
 }
 
 struct ServiceInner {
   reg: RwLock<Registry>,
   ring: Mutex<(usize, VecDeque<Arc<Message>>)>,
+  ring_capacity: AtomicUsize,
   empty_bindings: BindingsArc,
   logger_name: Arc<str>,
   seq: AtomicU64,
@@ -404,21 +446,26 @@ impl LoggerService {
     #[cfg(target_arch = "wasm32")]
     let env_filter = None;
     let console = Entry::new(1, Arc::new(ConsoleExporter::new()), ExporterConfig::default());
+    let snapshot = Arc::new(DispatchSnapshot { exporters: vec![console], env_filter });
     Self {
       inner: Arc::new(ServiceInner {
-        reg: RwLock::new(Registry { next_id: 1, exporters: vec![console], env_filter, console_id: Some(1) }),
+        reg: RwLock::new(Registry { next_id: 1, console_id: Some(1), snapshot }),
         ring: Mutex::new((DEFAULT_BUFFER_SIZE, VecDeque::new())),
+        ring_capacity: AtomicUsize::new(DEFAULT_BUFFER_SIZE),
         empty_bindings: Arc::new(BTreeMap::new()),
         logger_name: Arc::from("logger"),
         seq: AtomicU64::new(0),
       }),
     }
   }
+  fn snapshot(&self) -> Arc<DispatchSnapshot> {
+    Arc::clone(&read(&self.inner.reg).snapshot)
+  }
   pub fn console_exporter_id(&self) -> Option<u64> {
     read(&self.inner.reg).console_id
   }
   pub fn has_external_exporter(&self) -> bool {
-    !read(&self.inner.reg).exporters.is_empty()
+    !read(&self.inner.reg).snapshot.exporters.is_empty()
   }
   pub fn sequence_number(&self) -> u64 {
     self.inner.seq.load(Ordering::Acquire)
@@ -428,7 +475,9 @@ impl LoggerService {
     let mut reg = write(&self.inner.reg);
     reg.next_id += 1;
     let id = reg.next_id;
-    reg.exporters.push(Entry::new(id, exp, cfg));
+    let mut exporters = reg.snapshot.exporters.clone();
+    exporters.push(Entry::new(id, exp, cfg));
+    reg.snapshot = Arc::new(DispatchSnapshot { exporters, env_filter: reg.snapshot.env_filter.clone() });
     id
   }
   pub fn register_exporter_scoped(&self, ctx: &cordis_core::Context, exp: Arc<dyn Exporter>) -> Result<cordis_core::Disposable, cordis_core::CoreError> {
@@ -447,30 +496,38 @@ impl LoggerService {
   }
   pub fn remove_exporter(&self, id: u64) -> bool {
     let mut reg = write(&self.inner.reg);
-    let before = reg.exporters.len();
-    reg.exporters.retain(|e| e.id != id);
+    let before = reg.snapshot.exporters.len();
+    let exporters: Vec<_> = reg.snapshot.exporters.iter().filter(|e| e.id != id).cloned().collect();
+    if exporters.len() == before {
+      return false;
+    }
     if reg.console_id == Some(id) {
       reg.console_id = None;
     }
-    reg.exporters.len() != before
+    reg.snapshot = Arc::new(DispatchSnapshot { exporters, env_filter: reg.snapshot.env_filter.clone() });
+    true
   }
   pub fn refresh_env_log_filter_from<F: Fn(&str) -> Option<String>>(&self, get_var: F) {
-    write(&self.inner.reg).env_filter = env_filter(get_var);
+    self.set_level_filter(env_filter(get_var));
   }
   pub fn set_level_filter(&self, filter: Option<LogLevelFilter>) {
-    write(&self.inner.reg).env_filter = filter;
+    let mut reg = write(&self.inner.reg);
+    reg.snapshot = Arc::new(DispatchSnapshot { exporters: reg.snapshot.exporters.clone(), env_filter: filter });
   }
   pub fn level_filter(&self) -> Option<LogLevelFilter> {
-    read(&self.inner.reg).env_filter.clone()
+    read(&self.inner.reg).snapshot.env_filter.clone()
   }
   pub fn update_exporter_config(&self, id: u64, f: impl FnOnce(&mut ExporterConfig)) -> bool {
     let mut reg = write(&self.inner.reg);
-    let Some(slot) = reg.exporters.iter_mut().find(|e| e.id == id) else {
+    let Some(idx) = reg.snapshot.exporters.iter().position(|e| e.id == id) else {
       return false;
     };
+    let mut exporters = reg.snapshot.exporters.clone();
+    let slot = &exporters[idx];
     let mut cfg = slot.cfg.clone();
     f(&mut cfg);
-    *slot = Arc::new(Entry { id: slot.id, exp: Arc::clone(&slot.exp), cfg, state: Arc::clone(&slot.state) });
+    exporters[idx] = Arc::new(Entry { id: slot.id, exp: Arc::clone(&slot.exp), cfg, state: Arc::clone(&slot.state) });
+    reg.snapshot = Arc::new(DispatchSnapshot { exporters, env_filter: reg.snapshot.env_filter.clone() });
     true
   }
   pub fn set_buffer_size(&self, capacity: usize) {
@@ -478,13 +535,17 @@ impl LoggerService {
     ring.0 = capacity;
     let excess = ring.1.len().saturating_sub(capacity);
     ring.1.drain(..excess);
+    self.inner.ring_capacity.store(capacity, Ordering::Release);
   }
   pub fn buffer_snapshot(&self) -> Vec<Message> {
+    if self.inner.ring_capacity.load(Ordering::Acquire) == 0 {
+      return Vec::new();
+    }
     lock(&self.inner.ring).1.iter().map(|m| (**m).clone()).collect()
   }
   pub fn flush(&self) {
-    let exporters: Vec<_> = read(&self.inner.reg).exporters.clone();
-    for e in exporters {
+    let snap = self.snapshot();
+    for e in &snap.exporters {
       e.exp.flush();
     }
   }
@@ -494,36 +555,51 @@ impl LoggerService {
     Logger { name, level: None, bindings: Arc::clone(&self.inner.empty_bindings), shared_name, service: self.clone() }
   }
   pub fn is_enabled(&self, level: u8, name: &str, level_override: Option<u8>) -> bool {
+    if level == LoggerLevel::Off.as_u8() {
+      return false;
+    }
     let reg = read(&self.inner.reg);
-    let fb = reg.env_filter.as_ref().and_then(|f| f.effective_level(name)).or(level_override);
-    let max = if reg.exporters.is_empty() {
-      if lock(&self.inner.ring).0 == 0 { LoggerLevel::Off.as_u8() } else { fb.unwrap_or(LoggerLevel::Info.as_u8()) }
+    let snap = &reg.snapshot;
+    let fb = snap.env_filter.as_ref().and_then(|f| f.effective_level(name)).or(level_override);
+    if snap.exporters.is_empty() {
+      if self.inner.ring_capacity.load(Ordering::Acquire) == 0 {
+        return false;
+      }
+      let eff = fb.unwrap_or(LoggerLevel::Info.as_u8());
+      eff != LoggerLevel::Off.as_u8() && level <= eff
     } else {
-      reg.exporters.iter().map(|e| e.cfg.effective_level(name, fb)).filter(|&t| t != LoggerLevel::Off.as_u8()).max().unwrap_or(LoggerLevel::Off.as_u8())
-    };
-    max != LoggerLevel::Off.as_u8() && level <= max
+      snap.exporters.iter().any(|e| {
+        let t = e.cfg.effective_level(name, fb);
+        t != LoggerLevel::Off.as_u8() && level <= t
+      })
+    }
   }
-  fn dispatch(&self, meta: (LoggerType, u8, bool), name: Arc<str>, level_override: Option<u8>, args: Vec<LogValue>, make_bindings: &mut dyn FnMut() -> BindingsArc) {
+  fn dispatch(&self, meta: (LoggerType, u8, bool), name: &str, shared_name: &Arc<str>, level_override: Option<u8>, args: Vec<LogValue>, make_bindings: &mut dyn FnMut() -> BindingsArc) {
     let (kind, level, is_report) = meta;
-    let (exporters, fb) = {
-      let reg = read(&self.inner.reg);
-      let fb = reg.env_filter.as_ref().and_then(|f| f.effective_level(&name)).or(level_override);
-      (reg.exporters.clone(), fb)
-    };
+    if level == LoggerLevel::Off.as_u8() {
+      return;
+    }
+    let snap = self.snapshot();
+    let ring_enabled = self.inner.ring_capacity.load(Ordering::Acquire) > 0;
+    if snap.exporters.is_empty() && !ring_enabled {
+      return;
+    }
+    let fb = snap.env_filter.as_ref().and_then(|f| f.effective_level(name)).or(level_override);
     let (mut args, mut msg, mut failures) = (Some(args), None::<Arc<Message>>, Vec::new());
     let mut make_msg = || {
+      let msg_name = if shared_name.as_ref() == name { Arc::clone(shared_name) } else { Arc::from(name) };
       Arc::new(Message {
         sn: self.inner.seq.fetch_add(1, Ordering::Relaxed) + 1,
         ts: cordis_core::now_epoch_ms(),
-        name: Arc::clone(&name),
+        name: msg_name,
         kind,
         level,
         args: args.take().unwrap_or_default(),
         bindings: make_bindings(),
       })
     };
-    for e in &exporters {
-      let target = e.cfg.effective_level(&name, fb);
+    for e in &snap.exporters {
+      let target = e.cfg.effective_level(name, fb);
       if target == LoggerLevel::Off.as_u8() || target < level {
         continue;
       }
@@ -550,13 +626,15 @@ impl LoggerService {
         _ => {}
       }
     }
-    if exporters.is_empty() && lock(&self.inner.ring).0 > 0 {
+    if snap.exporters.is_empty() && ring_enabled {
       let eff = fb.unwrap_or(LoggerLevel::Info.as_u8());
       if eff != LoggerLevel::Off.as_u8() && eff >= level {
         let _ = msg.get_or_insert_with(&mut make_msg);
       }
     }
-    if let Some(m) = msg {
+    if let Some(m) = msg
+      && self.inner.ring_capacity.load(Ordering::Acquire) > 0
+    {
       let mut ring = lock(&self.inner.ring);
       if ring.0 > 0 {
         let pos = if ring.1.back().is_none_or(|last| m.sn >= last.sn) { ring.1.len() } else { ring.1.partition_point(|x| x.sn < m.sn) };
@@ -569,7 +647,7 @@ impl LoggerService {
       }
     }
     for err in failures {
-      self.dispatch((LoggerType::Error, 0, true), Arc::clone(&self.inner.logger_name), None, vec![LogValue::String(err)], &mut || Arc::clone(&self.inner.empty_bindings));
+      self.dispatch((LoggerType::Error, 0, true), &self.inner.logger_name, &self.inner.logger_name, None, vec![LogValue::String(err)], &mut || Arc::clone(&self.inner.empty_bindings));
     }
   }
 }
@@ -620,12 +698,8 @@ impl Logger {
     Arc::new(map)
   }
   fn dispatch_inner<I: IntoIterator<Item = (K, LogValue)>, K: Into<String>>(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, fields: Option<I>) {
-    if !self.is_enabled(level) {
-      return;
-    }
     let mut fields = fields;
-    let name = if self.shared_name.as_ref() == self.name { Arc::clone(&self.shared_name) } else { Arc::from(self.name.as_str()) };
-    self.service.dispatch((kind, level, false), name, self.level, args, &mut || self.bind_fields(fields.take()));
+    self.service.dispatch((kind, level, false), &self.name, &self.shared_name, self.level, args, &mut || self.bind_fields(fields.take()));
   }
   pub fn log(&self, kind: LoggerType, level: u8, args: Vec<LogValue>) {
     self.dispatch_inner(kind, level, args, None::<std::iter::Empty<(String, LogValue)>>);
@@ -729,14 +803,40 @@ fn encode_record_into(format: OutputFormat, msg: &Message, buf: &mut Vec<u8>) ->
   }
 }
 
+fn with_encoded_record<R>(format: OutputFormat, msg: &Message, f: impl FnOnce(Result<&[u8], String>) -> R) -> R {
+  const MAX_RETAINED_SCRATCH: usize = 64 * 1024;
+  thread_local! {
+    static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+  }
+  SCRATCH.with(|cell| {
+    if let Ok(mut buf) = cell.try_borrow_mut() {
+      let out = match encode_record_into(format, msg, &mut buf) {
+        Ok(()) => f(Ok(&buf)),
+        Err(err) => f(Err(err)),
+      };
+      if buf.capacity() > MAX_RETAINED_SCRATCH {
+        buf.clear();
+        buf.shrink_to(4096);
+      }
+      out
+    } else {
+      let mut buf = Vec::new();
+      match encode_record_into(format, msg, &mut buf) {
+        Ok(()) => f(Ok(&buf)),
+        Err(err) => f(Err(err)),
+      }
+    }
+  })
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native_exporters {
   use std::fs::{self, File, OpenOptions};
-  use std::io::{self, Write};
+  use std::io::{self, BufWriter, Write};
   use std::path::{Path, PathBuf};
   use std::sync::{Arc, Mutex};
 
-  use crate::{Exporter, ExporterConfig, Message, OutputFormat, RotationPolicy, encode_record_into, lock};
+  use crate::{ErrorSlot, Exporter, ExporterConfig, Message, OutputFormat, RotationPolicy, lock, with_encoded_record};
 
   const DAY_MS: u64 = 86_400_000;
 
@@ -827,9 +927,8 @@ mod native_exporters {
     Ok(cur.join(file_name))
   }
 
-  fn open_log_file_nofollow(path: &Path) -> io::Result<(File, u64)> {
-    let resolved = ensure_parent_nofollow(path)?;
-    if matches!(fs::symlink_metadata(&resolved), Ok(m) if m.file_type().is_symlink()) {
+  fn open_resolved_log_file_nofollow(resolved: &Path) -> io::Result<(BufWriter<File>, u64)> {
+    if matches!(fs::symlink_metadata(resolved), Ok(m) if m.file_type().is_symlink()) {
       return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlinked log file {}", resolved.display())));
     }
     let mut opts = OpenOptions::new();
@@ -844,14 +943,19 @@ mod native_exporters {
       use std::os::windows::fs::OpenOptionsExt;
       opts.custom_flags(0x0020_0000);
     }
-    let file = opts.open(&resolved).map_err(|e| {
-      if matches!(fs::symlink_metadata(&resolved), Ok(m) if m.file_type().is_symlink()) { io::Error::new(io::ErrorKind::InvalidInput, format!("symlinked log file {}", resolved.display())) } else { e }
+    let file = opts.open(resolved).map_err(|e| {
+      if matches!(fs::symlink_metadata(resolved), Ok(m) if m.file_type().is_symlink()) { io::Error::new(io::ErrorKind::InvalidInput, format!("symlinked log file {}", resolved.display())) } else { e }
     })?;
     let meta = file.metadata()?;
     if !meta.is_file() {
       return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("log path {} is not a regular file", resolved.display())));
     }
-    Ok((file, meta.len()))
+    Ok((BufWriter::new(file), meta.len()))
+  }
+
+  fn open_log_file_nofollow(path: &Path) -> io::Result<(BufWriter<File>, u64)> {
+    let resolved = ensure_parent_nofollow(path)?;
+    open_resolved_log_file_nofollow(&resolved)
   }
 
   fn utc_ymd(days: u64) -> (i64, u32, u32) {
@@ -940,12 +1044,11 @@ mod native_exporters {
   }
 
   struct FileState {
-    file: Option<File>,
+    file: Option<BufWriter<File>>,
     size: u64,
     day: Option<u64>,
     last_archive_day: Option<u64>,
     seq: u64,
-    scratch: Vec<u8>,
   }
   impl FileState {
     fn day_crossed(&mut self, msg_day: u64) -> bool {
@@ -974,7 +1077,7 @@ mod native_exporters {
         }
       }
     }
-    fn rotate(&mut self, path: &Path, max_files: Option<usize>, archive_day: u64, next_day: u64) -> io::Result<()> {
+    fn rotate(&mut self, path: &Path, archive_day: u64, next_day: u64) -> io::Result<PathBuf> {
       if let Some(f) = self.file.as_mut() {
         f.flush()?;
       }
@@ -989,14 +1092,11 @@ mod native_exporters {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
       }
-      let (file, size) = open_log_file_nofollow(&resolved)?;
+      let (file, size) = open_resolved_log_file_nofollow(&resolved)?;
       self.file = Some(file);
       self.size = size;
       self.day = Some(next_day);
-      if let Some(limit) = max_files {
-        prune_archives(&resolved, limit)?;
-      }
-      Ok(())
+      Ok(resolved)
     }
   }
 
@@ -1006,7 +1106,8 @@ mod native_exporters {
     rotation: RotationPolicy,
     max_files: Option<usize>,
     state: Mutex<FileState>,
-    last_error: Mutex<Option<String>>,
+    prune_lock: Mutex<()>,
+    last_error: ErrorSlot,
   }
   impl FileExporter {
     pub fn new(config: FileExporterConfig) -> io::Result<Self> {
@@ -1022,17 +1123,21 @@ mod native_exporters {
         config: config.exporter,
         rotation: config.rotation,
         max_files: config.max_files,
-        state: Mutex::new(FileState { file: Some(file), size, day: None, last_archive_day: None, seq: 0, scratch: Vec::new() }),
-        last_error: Mutex::new(None),
+        state: Mutex::new(FileState { file: Some(file), size, day: None, last_archive_day: None, seq: 0 }),
+        prune_lock: Mutex::new(()),
+        last_error: ErrorSlot::default(),
       })
     }
     pub fn last_error(&self) -> Option<String> {
-      lock(&self.last_error).clone()
+      self.last_error.get()
     }
     fn write_record(&self, msg: &Message, format: OutputFormat) -> Result<(), String> {
-      let mut g = lock(&self.state);
-      let res = encode_record_into(format, msg, &mut g.scratch).and_then(|()| {
-        let (rec_len, msg_day, cur_size) = (g.scratch.len() as u64, msg.ts / DAY_MS, g.size);
+      let mut prune_target = None;
+      let write_res = with_encoded_record(format, msg, |encoded| {
+        let bytes = encoded?;
+        let (rec_len, msg_day) = (bytes.len() as u64, msg.ts / DAY_MS);
+        let mut g = lock(&self.state);
+        let cur_size = g.size;
         let size_exceeded = |limit| cur_size > 0 && cur_size.saturating_add(rec_len) > limit;
         let rotate = match self.rotation {
           RotationPolicy::None => false,
@@ -1042,7 +1147,10 @@ mod native_exporters {
         };
         if rotate {
           let archive_day = g.day.unwrap_or(msg_day);
-          g.rotate(&self.path, self.max_files, archive_day, msg_day).map_err(|e| e.to_string())?;
+          let resolved = g.rotate(&self.path, archive_day, msg_day).map_err(|e| e.to_string())?;
+          if let Some(limit) = self.max_files {
+            prune_target = Some((resolved, limit));
+          }
         }
         let state = &mut *g;
         let file = match state.file.as_mut() {
@@ -1053,11 +1161,21 @@ mod native_exporters {
             state.file.insert(f)
           }
         };
-        file.write_all(&state.scratch).map_err(|e| e.to_string())?;
+        if let Err(err) = file.write_all(bytes) {
+          let _ = file.flush();
+          return Err(err.to_string());
+        }
         state.size = state.size.saturating_add(rec_len);
         Ok(())
       });
-      *lock(&self.last_error) = res.as_ref().err().cloned();
+      let res = write_res.and_then(|()| {
+        if let Some((resolved, limit)) = prune_target {
+          let _prune_guard = lock(&self.prune_lock);
+          prune_archives(&resolved, limit).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+      });
+      self.last_error.record(&res);
       res
     }
   }
@@ -1075,7 +1193,7 @@ mod native_exporters {
       if let Some(f) = lock(&self.state).file.as_mut()
         && let Err(err) = f.flush()
       {
-        *lock(&self.last_error) = Some(err.to_string());
+        self.last_error.set(err.to_string());
       }
     }
   }
@@ -1092,9 +1210,9 @@ pub use native_exporters::{FileExporter, FileExporterConfig};
 pub struct ConsoleExporter {
   config: ExporterConfig,
   #[cfg(not(target_arch = "wasm32"))]
-  sink: Mutex<(native_exporters::ConsoleSink, Vec<u8>)>,
+  sink: Mutex<native_exporters::ConsoleSink>,
   #[cfg(not(target_arch = "wasm32"))]
-  last_error: Mutex<Option<String>>,
+  last_error: ErrorSlot,
 }
 impl Default for ConsoleExporter {
   fn default() -> Self {
@@ -1109,32 +1227,33 @@ impl ConsoleExporter {
     Self {
       config,
       #[cfg(not(target_arch = "wasm32"))]
-      sink: Mutex::new((native_exporters::ConsoleSink::stdio(), Vec::new())),
+      sink: Mutex::new(native_exporters::ConsoleSink::stdio()),
       #[cfg(not(target_arch = "wasm32"))]
-      last_error: Mutex::new(None),
+      last_error: ErrorSlot::default(),
     }
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn with_writer<W: std::io::Write + Send + 'static>(config: ExporterConfig, writer: W) -> Self {
-    Self { config, sink: Mutex::new((native_exporters::ConsoleSink::custom(writer), Vec::new())), last_error: Mutex::new(None) }
+    Self { config, sink: Mutex::new(native_exporters::ConsoleSink::custom(writer)), last_error: ErrorSlot::default() }
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn last_error(&self) -> Option<String> {
-    lock(&self.last_error).clone()
+    self.last_error.get()
   }
   fn write_record(&self, msg: &Message, format: OutputFormat) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-      let mut g = lock(&self.sink);
-      let (sink, scratch) = &mut *g;
-      let res = encode_record_into(format, msg, scratch).and_then(|()| sink.write_bytes(scratch, matches!(msg.kind, LoggerType::Error | LoggerType::Warn)));
-      *lock(&self.last_error) = res.as_ref().err().cloned();
+      let to_stderr = matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
+      let res = with_encoded_record(format, msg, |encoded| {
+        let bytes = encoded?;
+        lock(&self.sink).write_bytes(bytes, to_stderr)
+      });
+      self.last_error.record(&res);
       res
     }
     #[cfg(target_arch = "wasm32")]
     {
-      let mut scratch = Vec::new();
-      encode_record_into(format, msg, &mut scratch)
+      with_encoded_record(format, msg, |encoded| encoded.map(|_| ()))
     }
   }
 }
@@ -1150,8 +1269,8 @@ impl Exporter for ConsoleExporter {
   }
   fn flush(&self) {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Err(err) = lock(&self.sink).0.flush() {
-      *lock(&self.last_error) = Some(err);
+    if let Err(err) = lock(&self.sink).flush() {
+      self.last_error.set(err);
     }
   }
 }
