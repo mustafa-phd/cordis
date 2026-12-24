@@ -10,10 +10,12 @@ mod net {
     use crate::wasm_bridges::{decode_rpc, encode_rpc};
     use cordis_core::lock::lock;
     use cordis_core::{Context, FiberState};
-    use cordis_package_wasm::{
+    use cordis_package_sdk::services::SERVICE_SERVER;
+    use cordis_package_sdk::services::server::{
       HttpRequestEnvelope, HttpResponseEnvelope, HttpStreamChunkRequest, HttpStreamChunkResponse, HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse, HttpStreamRouteResponse,
-      RegisterRouteRequest, RegisterRouteResponse, SERVICE_SERVER, UnregisterRouteRequest, UnregisterRouteResponse, WasmPluginHandle, WasmPluginHandleSlot, WasmRpcService,
+      RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse,
     };
+    use cordis_package_wasm::{WasmPluginHandle, WasmPluginHandleSlot, WasmRpcService};
     use cordis_server::{BodyLimit, BoxByteStream, HttpError, HttpMiddleware, HttpRoute, RouteOptions, Server, ServerError};
     use futures_util::stream;
     use std::collections::BTreeMap;
@@ -499,10 +501,12 @@ mod net {
     use cordis_core::Context;
     use cordis_core::lock::lock;
     use cordis_http::{BoxByteStream, Bytes, Http, HttpError, RedirectAction, RedirectMode, RequestBody, RequestConfig, ResponseBody};
-    use cordis_package_wasm::{
-      HttpRpcRequest, HttpRpcResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadRequest,
-      HttpStreamReadResponse, HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse, SERVICE_HTTP, WasmRpcCallerContext, WasmRpcService,
+    use cordis_package_sdk::services::SERVICE_HTTP;
+    use cordis_package_sdk::services::http::{
+      HttpRequest as HttpRpcRequest, HttpResponse as HttpRpcResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse,
+      HttpStreamReadRequest, HttpStreamReadResponse, HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
     };
+    use cordis_package_wasm::{WasmRpcCallerContext, WasmRpcService};
     use futures_util::{StreamExt, stream};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -961,10 +965,11 @@ pub use ssr::{SsrBridge, ssr_rpc_service};
 pub use timer::timer_rpc_service;
 
 use cordis_core::lock::{read, write};
-use cordis_package_wasm::{
-  EnvGetRequest, EnvGetResponse, EnvListResponse, LogRpcRequest, SERVICE_ENV, SERVICE_LOGGER, SERVICE_VARIABLES, VariableGetRequest, VariableGetResponse, VariableListKeysResponse,
-  WasmRpcCallerContext, WasmRpcService, decode_postcard, encode_postcard,
-};
+use cordis_package_sdk::services::env::{EnvGetRequest, EnvGetResponse, EnvListResponse};
+use cordis_package_sdk::services::logger::LogEntry as LogRpcRequest;
+use cordis_package_sdk::services::variables::{VariableGetRequest, VariableGetResponse, VariableListKeysResponse};
+use cordis_package_sdk::services::{SERVICE_ENV, SERVICE_LOGGER, SERVICE_VARIABLES};
+use cordis_package_wasm::{WasmRpcCallerContext, WasmRpcService, decode_postcard, encode_postcard};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
@@ -1282,10 +1287,12 @@ pub fn variables_rpc_service(store: VariablesStore) -> WasmRpcService {
 pub mod kv {
   use crate::wasm_bridges::{decode_rpc, encode_rpc};
   use cordis_core::lock::{read, write};
-  use cordis_package_wasm::{
+  use cordis_package_sdk::services::SERVICE_KV;
+  use cordis_package_sdk::services::kv::{
     KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest,
-    KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest, SERVICE_KV, WasmRpcService,
+    KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest,
   };
+  use cordis_package_wasm::WasmRpcService;
   use std::cmp::Reverse;
   use std::collections::{BTreeSet, BinaryHeap, HashMap};
   use std::ops::Bound;
@@ -1863,10 +1870,12 @@ pub mod fs {
   use crate::wasm_bridges::{decode_rpc, encode_rpc};
   use cordis_core::lock::{read, write};
   use cordis_fs::{Fs, FsErrorCode, FsIntercept, FsPermissionSet, MkdirOptions, ReaddirEntry, RemoveOptions, StatOptions, WriteOptions, WriteSource, assert_location, resolve_path};
-  use cordis_package_wasm::{
-    FsDirEntry, FsMkdirRequest, FsReadDirRequest, FsReadDirResponse, FsReadFileRequest, FsReadFileResponse, FsRemoveRequest, FsRenameRequest, FsStatRequest, FsWriteFileRequest, SERVICE_FS,
-    WasmHostError, WasmRpcService, format_capability_denial_with_source,
+  use cordis_package_sdk::fs::{
+    DirEntry as FsDirEntry, EntryType as FsEntryType, MkdirRequest as FsMkdirRequest, ReadDirRequest as FsReadDirRequest, ReadDirResponse as FsReadDirResponse, ReadFileRequest as FsReadFileRequest,
+    ReadFileResponse as FsReadFileResponse, RemoveRequest as FsRemoveRequest, RenameRequest as FsRenameRequest, StatRequest as FsStatRequest, WriteFileRequest as FsWriteFileRequest,
   };
+  use cordis_package_sdk::services::SERVICE_FS;
+  use cordis_package_wasm::{WasmHostError, WasmRpcService, format_capability_denial_with_source};
   use futures_util::StreamExt;
   use std::collections::HashMap;
   use std::path::{Path, PathBuf};
@@ -2179,10 +2188,10 @@ pub mod fs {
 
   fn map_entry(e: ReaddirEntry) -> FsDirEntry {
     let entry_type = match e.entry_type() {
-      cordis_fs::EntryType::File => cordis_package_wasm::FsEntryType::File,
-      cordis_fs::EntryType::Directory => cordis_package_wasm::FsEntryType::Directory,
-      cordis_fs::EntryType::Symlink => cordis_package_wasm::FsEntryType::Symlink,
-      cordis_fs::EntryType::Other => cordis_package_wasm::FsEntryType::Other,
+      cordis_fs::EntryType::File => FsEntryType::File,
+      cordis_fs::EntryType::Directory => FsEntryType::Directory,
+      cordis_fs::EntryType::Symlink => FsEntryType::Symlink,
+      cordis_fs::EntryType::Other => FsEntryType::Other,
     };
     FsDirEntry { name: e.name(), entry_type }
   }
@@ -2316,11 +2325,12 @@ pub mod timer {
   use crate::wasm_bridges::{decode_rpc, encode_rpc};
   use cordis_core::Context;
   use cordis_core::lock::lock;
-  use cordis_package_wasm::{
+  use cordis_package_sdk::services::SERVICE_TIMER;
+  use cordis_package_sdk::services::timer::{
     CancelTimerRequest, CancelTimerResponse, ConflictPolicy, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerInfo, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse,
-    ResumeNamedTimerResponse, SERVICE_TIMER, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse, WasmEvent, WasmEventEnvelope, WasmRpcCallerContext,
-    WasmRpcService,
+    ResumeNamedTimerResponse, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse,
   };
+  use cordis_package_wasm::{WasmEvent, WasmEventEnvelope, WasmRpcCallerContext, WasmRpcService};
   use cordis_timer::{CronSchedule, TimerHandle, TimerService};
   use std::collections::BTreeMap;
   use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -2729,13 +2739,15 @@ pub mod timer {
 pub mod ssr {
   use crate::wasm_bridges::{decode_rpc, encode_rpc};
   use cordis_core::lock::lock;
+  use cordis_package_sdk::services::SERVICE_SSR;
   #[cfg(feature = "template")]
-  use cordis_package_wasm::RenderTemplateResponse;
-  use cordis_package_wasm::{
-    RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse, RenderTemplateRequest, SERVICE_SSR,
-    SlotProviderSource, SsrFragmentBody, SsrHeadElement, SsrHtmlNode, UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
-    WasmPluginHandleSlot, WasmRpcService,
+  use cordis_package_sdk::services::ssr::RenderTemplateResponse;
+  use cordis_package_sdk::services::ssr::{
+    FragmentBody as SsrFragmentBody, HeadElement as SsrHeadElement, HtmlNode as SsrHtmlNode, RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest,
+    RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse, RenderTemplateRequest, SlotProviderSource, UnregisterHeadHookRequest, UnregisterHeadHookResponse,
+    UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
   };
+  use cordis_package_wasm::{WasmPluginHandleSlot, WasmRpcService};
   use cordis_ssr::escape_text;
   use std::collections::{BTreeSet, HashMap};
   use std::sync::atomic::{AtomicU64, Ordering};
@@ -2912,8 +2924,17 @@ pub mod ssr {
       lock(&self.inner).slot_providers.len()
     }
 
+    pub fn to_ssr_head_element(el: &SsrHeadElement) -> cordis_ssr::HeadElement {
+      match el {
+        SsrHeadElement::Meta { name, content } => cordis_ssr::HeadElement::Meta { name: name.clone(), content: content.clone() },
+        SsrHeadElement::Link { rel, href } => cordis_ssr::HeadElement::Link { rel: rel.clone(), href: href.clone() },
+        SsrHeadElement::Style(s) => cordis_ssr::HeadElement::Style(s.clone()),
+      }
+    }
+
     pub fn render_head_elements(elements: &[SsrHeadElement]) -> String {
-      cordis_ssr::render_head_elements(elements)
+      let converted: Vec<cordis_ssr::HeadElement> = elements.iter().map(Self::to_ssr_head_element).collect();
+      cordis_ssr::render_head_elements(&converted)
     }
 
     pub async fn collect_head_elements(&self, path: &str, title: &str) -> Vec<SsrHeadElement> {
@@ -3025,6 +3046,17 @@ pub mod ssr {
   }
 
   #[cfg(feature = "template")]
+  fn redact_props_decode_err(err: cordis_integrity::codec::PostcardDecodeError) -> &'static str {
+    use cordis_integrity::codec::PostcardDecodeError;
+    match err {
+      PostcardDecodeError::Postcard(_) => "template props decode error",
+      PostcardDecodeError::TrailingBytes { .. } => "template props trailing bytes rejected",
+      PostcardDecodeError::PayloadTooLarge { .. } => "template props payload too large",
+      PostcardDecodeError::DepthExceeded { .. } => "template props nesting depth exceeded",
+    }
+  }
+
+  #[cfg(feature = "template")]
   fn normalize_template_namespace(raw: &str) -> Option<std::path::PathBuf> {
     let mut out = std::path::PathBuf::new();
     for seg in raw.split(['/', '\\']) {
@@ -3117,20 +3149,6 @@ pub mod ssr {
     Ok(())
   }
 
-  #[cfg(feature = "template")]
-  fn redact_guest_err(err: cordis_package_wasm::wire::codec::GuestError) -> &'static str {
-    use cordis_package_wasm::wire::codec::GuestError;
-    match err {
-      GuestError::Postcard(_) => "template props decode error",
-      GuestError::TrailingBytes { .. } => "template props trailing bytes rejected",
-      GuestError::PayloadTooLarge { .. } => "template props payload too large",
-      GuestError::DepthExceeded { .. } => "template props nesting depth exceeded",
-      GuestError::Host(_) => "template props host error",
-      GuestError::HandlerNotFound(_) => "template props handler not found",
-      GuestError::ConfigDecode(_) => "template props config decode error",
-    }
-  }
-
   pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
     #[cfg(feature = "template")]
     let render_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TEMPLATE_RENDERS));
@@ -3213,7 +3231,11 @@ pub mod ssr {
                 TEMPLATE_RENDER_TIMEOUT,
                 tokio::task::spawn_blocking(move || {
                   let _permit = permit;
-                  let props = if req.props.is_empty() { HashMap::new() } else { cordis_template::TemplateValue::from_postcard_map(&req.props).map_err(|e| redact_guest_err(e).to_owned())? };
+                  let props = if req.props.is_empty() {
+                    HashMap::new()
+                  } else {
+                    cordis_integrity::codec::decode_postcard_bounded::<HashMap<String, cordis_template::TemplateValue>>(&req.props).map_err(|e| redact_props_decode_err(e).to_owned())?
+                  };
                   let ns = svc.resolve_intercept().namespace;
                   let (ns_path, resolved_path) = match ns.as_deref() {
                     Some(ns_str) => {

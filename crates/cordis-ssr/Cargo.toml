@@ -11,7 +11,6 @@ repository.workspace = true
 base64 = { workspace = true }
 bytes = { workspace = true }
 cordis-integrity = { path = "../cordis-integrity" }
-cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
 futures-util = { workspace = true }
 memchr = { workspace = true }
 serde = { workspace = true }

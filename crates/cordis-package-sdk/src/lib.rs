@@ -10,7 +10,8 @@
 
 extern crate alloc;
 
-pub use cordis_package_wasm::wire::{codec, config, fs, services};
+mod wire_services;
+pub use wire_services::{codec, config, fs, services};
 
 #[cfg(all(feature = "runtime", target_arch = "wasm32"))]
 #[doc(hidden)]

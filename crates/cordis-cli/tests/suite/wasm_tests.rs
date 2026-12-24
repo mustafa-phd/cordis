@@ -14,8 +14,8 @@ mod wasm_host_tests {
   use cordis_core::Context;
   use cordis_fs::{Fs, FsProvider, LocalFs, MountGuard};
   use cordis_package_wasm::{
-    WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits, WasmManifestSignature, WasmPluginLoader, WasmPluginManifest, WasmResourceProfile, WasmTrustPolicy,
-    WasmWasiPolicy, WasmWasiStdioMode,
+    WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits, WasmPluginLoader, WasmPluginManifest, WasmResourceProfile, WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode,
+    sign_wasm_artifact,
   };
   use url::Url;
 
@@ -164,10 +164,12 @@ mod wasm_host_tests {
   #[tokio::test]
   async fn rejects_inline_override_of_signed_sidecar_manifest() {
     let ws = TempDir::new("signed-sidecar");
-    std::fs::write(ws.0.path().join("signed.wasm"), minimal_component_wasm()).expect("write wasm");
+    let wasm_bytes = minimal_component_wasm();
+    std::fs::write(ws.0.path().join("signed.wasm"), &wasm_bytes).expect("write wasm");
+    let kp = cordis_integrity::MlDsa65Keypair::generate().expect("keygen");
     let mut sidecar = WasmPluginManifest::new("signed-plugin");
     sidecar.allowed_events.insert("safe/event".into());
-    sidecar.signature = Some(WasmManifestSignature { algorithm: "ed25519".into(), public_key: vec![0u8; 32], signature: vec![1u8; 64] });
+    sidecar.signature = Some(sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some(sidecar.name.clone()), Some(&sidecar)).expect("sign"));
     let bytes = postcard::to_allocvec(&sidecar).expect("encode sidecar");
     std::fs::write(ws.0.path().join("signed.wasm.postcard"), bytes).expect("write sidecar");
     std::fs::write(ws.0.path().join("cordis.yml"), "- id: s1\n  name: ./signed.wasm\n  events:\n    - evil/event\n").expect("write yml");
@@ -260,7 +262,6 @@ mod wasm_host_tests {
         ]),
       ),
       ("configSchema", obj([("strict", ConfigValue::Bool(true)), ("fields", obj([("mode", ConfigValue::String("string".into()))]))])),
-      ("signature", obj([("algorithm", ConfigValue::String("ed25519".into())), ("publicKey", ConfigValue::String("0a0b0c0d".into())), ("signature", ConfigValue::String("deadbeef".into()))])),
       ("expected_blake3", ConfigValue::String(format!("  {blake3_upper}  "))),
       ("expected_sha256", ConfigValue::String(format!("  {sha256_upper}  "))),
     ]);
@@ -289,10 +290,6 @@ mod wasm_host_tests {
     let schema = m.config_schema.as_ref().expect("config_schema");
     assert!(schema.strict);
     assert_eq!(schema.fields["mode"].field_type, WasmConfigFieldType::String);
-    let sig = m.signature.as_ref().expect("signature");
-    assert_eq!(sig.algorithm, "ed25519");
-    assert_eq!(sig.public_key, vec![0x0a, 0x0b, 0x0c, 0x0d]);
-    assert_eq!(sig.signature, vec![0xde, 0xad, 0xbe, 0xef]);
     assert_eq!(m.expected_blake3.as_deref(), Some(blake3_upper.to_ascii_lowercase().as_str()));
     assert_eq!(m.expected_sha256.as_deref(), Some(sha256_upper.to_ascii_lowercase().as_str()));
   }
@@ -328,12 +325,14 @@ mod wasm_host_tests {
     schema.fields.insert("retries".into(), WasmConfigFieldSchema::required(WasmConfigFieldType::Int).with_secret(true).with_default(ConfigValue::Int(5)));
     schema.fields.insert("weight".into(), WasmConfigFieldSchema::optional(WasmConfigFieldType::Number));
 
+    let kp = cordis_integrity::MlDsa65Keypair::generate().expect("keygen");
     let mut sidecar = WasmPluginManifest::new("signed-plugin")
       .with_limits(WasmManifestLimits { max_memory_bytes: Some(2 * 1024 * 1024), ..WasmManifestLimits::default() })
       .with_wasi(WasmWasiPolicy::bounded_logger().with_env("MODE", "prod").with_arg("--strict"))
-      .with_config_schema(schema)
-      .with_signature(WasmManifestSignature { algorithm: "ed25519".into(), public_key: vec![0xaa; 32], signature: vec![0xbb; 64] });
+      .with_config_schema(schema);
     sidecar.allowed_events.insert("safe/event".into());
+    let sig = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some(sidecar.name.clone()), Some(&sidecar)).expect("sign");
+    sidecar.signature = Some(sig);
 
     // Verify binary postcard sidecar round-trip preserves every field exactly.
     let bytes = postcard::to_allocvec(&sidecar).expect("encode sidecar");
@@ -354,7 +353,7 @@ mod wasm_host_tests {
     // Inline `blake3` filling `None` on a signed sidecar is permitted and loads cleanly.
     let digest = cordis_integrity::blake3_hash(&wasm_bytes).to_hex();
     std::fs::write(ws.0.path().join("cordis.yml"), format!("- id: s1\n  name: ./signed.wasm\n  blake3: {digest}\n")).expect("write yml");
-    let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Minimal).expect("loader").with_signature_verifier(Arc::new(|_, _, _| Ok(()))).with_module_root(ws.0.path());
+    let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Minimal).expect("loader").with_trusted_key(kp.public_key().clone()).with_module_root(ws.0.path());
     let (fs, _mount) = ws.fs();
     let inc = Include::start_with_wasm_loader(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new(), loader)
       .await
@@ -417,11 +416,12 @@ mod wasm_host_tests {
 
     // 3. Conflicting inline allowed_provides and max_provided_services against signed sidecar are rejected.
     let ws = TempDir::new("signed-provides");
-    std::fs::write(ws.0.path().join("signed.wasm"), minimal_component_wasm()).expect("write wasm");
-    let mut sidecar = WasmPluginManifest::new("signed-prov")
-      .with_limits(WasmManifestLimits { max_provided_services: Some(2), ..WasmManifestLimits::default() })
-      .with_signature(WasmManifestSignature { algorithm: "ed25519".into(), public_key: vec![0x11; 32], signature: vec![0x22; 64] });
+    let wasm_bytes = minimal_component_wasm();
+    std::fs::write(ws.0.path().join("signed.wasm"), &wasm_bytes).expect("write wasm");
+    let kp = cordis_integrity::MlDsa65Keypair::generate().expect("keygen");
+    let mut sidecar = WasmPluginManifest::new("signed-prov").with_limits(WasmManifestLimits { max_provided_services: Some(2), ..WasmManifestLimits::default() });
     sidecar.allowed_provides.insert("custom:safe".into());
+    sidecar.signature = Some(sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some(sidecar.name.clone()), Some(&sidecar)).expect("sign"));
     std::fs::write(ws.0.path().join("signed.wasm.postcard"), postcard::to_allocvec(&sidecar).unwrap()).expect("write sidecar");
 
     for bad_yml in [
@@ -473,7 +473,7 @@ mod wasm_host_tests {
 
     use cordis_cli::runtime::config::WorkerConfig;
     use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
-    use cordis_package_wasm::{WasmResourceLimits, WasmResourceProfile, sign_manifest_ml_dsa_65_signature};
+    use cordis_package_wasm::{WasmResourceLimits, WasmResourceProfile};
 
     let ws = TempDir::new("sidecar-trust-boundary");
     let wasm_bytes = minimal_component_wasm();
@@ -517,7 +517,7 @@ mod wasm_host_tests {
     let trusted_kp = cordis_integrity::MlDsa65Keypair::generate().unwrap();
     let untrusted_kp = cordis_integrity::MlDsa65Keypair::generate().unwrap();
     let mut untrusted_signed = unsigned_cap.clone();
-    untrusted_signed.signature = Some(sign_manifest_ml_dsa_65_signature(untrusted_kp.secret_key(), &wasm_bytes, &untrusted_signed).unwrap());
+    untrusted_signed.signature = Some(sign_wasm_artifact(untrusted_kp.secret_key(), &wasm_bytes, Some(untrusted_signed.name.clone()), Some(&untrusted_signed)).unwrap());
     std::fs::write(&sidecar_path, postcard::to_allocvec(&untrusted_signed).unwrap()).expect("write untrusted signed sidecar");
 
     let wcfg_strict = mk_cfg(false);
@@ -529,7 +529,7 @@ mod wasm_host_tests {
 
     // 3. Sidecar signed by a TRUSTED key in extra_trust_keys passes verification, raises profile, and grants declared capabilities.
     let mut trusted_signed = unsigned_cap;
-    trusted_signed.signature = Some(sign_manifest_ml_dsa_65_signature(trusted_kp.secret_key(), &wasm_bytes, &trusted_signed).unwrap());
+    trusted_signed.signature = Some(sign_wasm_artifact(trusted_kp.secret_key(), &wasm_bytes, Some(trusted_signed.name.clone()), Some(&trusted_signed)).unwrap());
     std::fs::write(&sidecar_path, postcard::to_allocvec(&trusted_signed).unwrap()).expect("write trusted signed sidecar");
 
     let rt_trusted = NativeRuntime::boot_with_env_and_trust_keys(&wcfg_strict, &logger_svc.logger("cordis"), Some(&penv), &[trusted_kp.public_key().clone()])
@@ -597,7 +597,8 @@ mod wasm_host_tests {
 
     use cordis_cli::WorkerConfig;
     use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
-    use cordis_package_wasm::{KvGetRequest, WasmRpcService, encode_postcard, sign_manifest_ml_dsa_65_signature};
+    use cordis_package_sdk::services::kv::KvGetRequest;
+    use cordis_package_wasm::{WasmRpcService, encode_postcard};
 
     // Real WASM component whose `on-call` dispatches by method name:
     //   "emit_alpha"    -> host::emit("alpha:evt", b"hi")
@@ -804,13 +805,13 @@ mod wasm_host_tests {
     m_a.allowed_events.insert("alpha:evt".into());
     m_a.allowed_provides.insert("svc_a".into());
     m_a.allowed_provides.insert("probe_a".into());
-    m_a.signature = Some(sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm_a, &m_a).unwrap());
+    m_a.signature = Some(sign_wasm_artifact(kp.secret_key(), &wasm_a, Some(m_a.name.clone()), Some(&m_a)).unwrap());
     std::fs::write(sdir.join("signed_a.wasm.postcard"), postcard::to_allocvec(&m_a).unwrap()).unwrap();
 
     let mut m_b = WasmPluginManifest::new("signed-b");
     m_b.allowed_events.insert("beta:evt".into());
     m_b.allowed_provides.insert("probe_b".into());
-    m_b.signature = Some(sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm_b, &m_b).unwrap());
+    m_b.signature = Some(sign_wasm_artifact(kp.secret_key(), &wasm_b, Some(m_b.name.clone()), Some(&m_b)).unwrap());
     std::fs::write(sdir.join("signed_b.wasm.postcard"), postcard::to_allocvec(&m_b).unwrap()).unwrap();
 
     let scfg_path = sdir.join("cordis.yml");

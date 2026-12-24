@@ -11,7 +11,7 @@ repository.workspace = true
 default = ["std", "hash"]
 std = []
 hash = ["dep:blake3", "dep:sha2"]
-pqc = ["std", "hash", "dep:fips204", "dep:zeroize"]
+pqc = ["std", "hash", "dep:fips204", "dep:zeroize", "dep:cordis-fs"]
 ledger = ["std", "hash"]
 
 [dependencies]
@@ -23,6 +23,7 @@ sha2 = { workspace = true, optional = true }
 zeroize = { version = "1.9", default-features = false, features = ["alloc", "serde"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cordis-fs = { path = "../cordis-fs", default-features = false, optional = true }
 fips204 = { workspace = true, features = ["default-rng"], optional = true }
 
 [lints]

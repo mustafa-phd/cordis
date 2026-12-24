@@ -2926,7 +2926,139 @@ pub mod protocol {
   use serde::{Deserialize, Serialize};
   use std::{collections::BTreeMap, fmt};
 
-  pub use cordis_package_wasm::wire::services::server::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
+  pub const POSTCARD_CONTENT_TYPE: &str = "application/x-postcard";
+
+  fn encode_envelope<T: Serialize + ?Sized>(value: &T, valid: Result<(), &'static str>) -> Result<Vec<u8>, postcard::Error> {
+    valid.map_err(|_| postcard::Error::SerdeSerCustom)?;
+    cordis_integrity::codec::encode_postcard(value)
+  }
+
+  fn decode_envelope<T: serde::de::DeserializeOwned>(bytes: &[u8], validate: impl FnOnce(&T) -> Result<(), &'static str>) -> Result<T, postcard::Error> {
+    let value: T = cordis_integrity::codec::decode_postcard_bounded(bytes).map_err(|err| match err {
+      cordis_integrity::codec::PostcardDecodeError::Postcard(e) => e,
+      _ => postcard::Error::DeserializeBadEncoding,
+    })?;
+    validate(&value).map_err(|_| postcard::Error::DeserializeBadEncoding)?;
+    Ok(value)
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct HttpRequestEnvelope {
+    pub method: String,
+    pub url: String,
+    pub path: String,
+    pub query: Vec<(String, String)>,
+    pub headers: Vec<(String, String)>,
+    pub params: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+  }
+
+  impl HttpRequestEnvelope {
+    pub fn header(&self, name: &str) -> Option<&str> {
+      self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
+    pub fn query_param(&self, name: &str) -> Option<&str> {
+      self.query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    pub fn param(&self, name: &str) -> Option<&str> {
+      self.params.get(name).map(String::as_str)
+    }
+
+    pub fn text(&self) -> Result<&str, std::str::Utf8Error> {
+      std::str::from_utf8(&self.body)
+    }
+
+    pub fn postcard<T: serde::de::DeserializeOwned>(&self) -> Result<T, cordis_integrity::codec::PostcardDecodeError> {
+      cordis_integrity::codec::decode_postcard_bounded(&self.body)
+    }
+
+    #[inline]
+    pub fn validate_headers(&self) -> Result<(), &'static str> {
+      cordis_http::validate_http_headers(&self.headers)
+    }
+
+    pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+      encode_envelope(self, self.validate_headers())
+    }
+
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
+      decode_envelope(bytes, Self::validate_headers)
+    }
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct HttpResponseEnvelope {
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+  }
+
+  impl HttpResponseEnvelope {
+    pub fn new(status: u16, body: Vec<u8>) -> Self {
+      Self { status, status_text: String::new(), headers: vec![("content-type".to_string(), POSTCARD_CONTENT_TYPE.to_string())], body }
+    }
+
+    pub fn ok(body: impl Into<Vec<u8>>) -> Self {
+      Self::new(200, body.into())
+    }
+
+    pub fn created(body: impl Into<Vec<u8>>) -> Self {
+      Self::new(201, body.into())
+    }
+
+    pub fn no_content() -> Self {
+      Self { status: 204, status_text: String::new(), headers: Vec::new(), body: Vec::new() }
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+      Self::text(message).status(400)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+      Self::text(message).status(404)
+    }
+
+    pub fn internal_error(message: impl Into<String>) -> Self {
+      Self::text(message).status(500)
+    }
+
+    pub fn status(mut self, status: u16) -> Self {
+      self.status = status;
+      self
+    }
+
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+      self.headers.push((name.into(), value.into()));
+      self
+    }
+
+    pub fn ok_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Self, postcard::Error> {
+      Ok(Self::new(200, cordis_integrity::codec::encode_postcard(value)?))
+    }
+
+    pub fn text(body: impl Into<String>) -> Self {
+      Self { status: 200, status_text: String::new(), headers: vec![("content-type".to_string(), "text/plain;charset=UTF-8".to_string())], body: body.into().into_bytes() }
+    }
+
+    #[inline]
+    pub fn validate_headers(&self) -> Result<(), &'static str> {
+      if !cordis_http::is_valid_http_header_value(&self.status_text) {
+        return Err("invalid HTTP status text");
+      }
+      cordis_http::validate_http_headers(&self.headers)
+    }
+
+    pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+      encode_envelope(self, self.validate_headers())
+    }
+
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
+      decode_envelope(bytes, Self::validate_headers)
+    }
+  }
 
   macro_rules! cfg_disabled {
       ($($t:ty),*) => { $(impl $t { pub fn disabled() -> Self { Self { enabled: false, ..Self::default() } } })* };

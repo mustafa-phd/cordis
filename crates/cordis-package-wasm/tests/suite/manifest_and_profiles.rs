@@ -1,31 +1,16 @@
 use crate::common::{self, TempDir};
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
-use cordis_integrity::blake3_hash;
 use cordis_package_wasm::manifest::{DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, load_wasm_sidecar_manifest_confined};
 use cordis_package_wasm::{
-  WasmConfigEntry, WasmConfigField, WasmConfigFieldType, WasmConfigSchema, WasmConfigValue, WasmHostError, WasmManifestLimits, WasmManifestSignature, WasmPluginConfig, WasmPluginLoader,
-  WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcService, WasmSignatureVerifier, WasmTrapKind, WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode,
-  decode_postcard, encode_postcard, find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, manifest_signing_payload, sha256_hex,
+  WasmArtifactSignatureBody, WasmConfigEntry, WasmConfigField, WasmConfigFieldType, WasmConfigSchema, WasmConfigValue, WasmHostError, WasmManifestLimits, WasmPluginConfig, WasmPluginLoader,
+  WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcService, WasmTrapKind, WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode, decode_postcard, encode_postcard,
+  find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, sha256_hex,
 };
 use cordis_spec::ConfigValue;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-fn make_sig_verifier(expected_algo: &'static str, calls: Arc<AtomicUsize>, accept: bool) -> WasmSignatureVerifier {
-  Arc::new(move |_wasm_bytes: &[u8], _manifest: &WasmPluginManifest, signature: &WasmManifestSignature| {
-    calls.fetch_add(1, Ordering::SeqCst);
-    if !accept {
-      return Err("signature rejected by test verifier".to_owned());
-    }
-    if signature.algorithm != expected_algo {
-      return Err(format!("unexpected algorithm {}", signature.algorithm));
-    }
-    Ok(())
-  })
-}
 
 use crate::common::RevTag;
 
@@ -125,45 +110,97 @@ async fn sibling_plugins_have_isolated_manifest_capabilities_and_limits() {
 
   // Plugin A calling svc_a succeeds.
   let wasm_call_a = common::build_service_calling_plugin_wasm_with_payload("svc_a", "ping", b"hi", None);
-  let compiled_a = loader.compile_bytes_with_manifest_async(&manifest_a, wasm_call_a).await.unwrap();
+  let compiled_a = loader
+    .compile(
+      cordis_package_wasm::WasmSource::Bytes { name: manifest_a.name.clone(), bytes: (wasm_call_a) },
+      cordis_package_wasm::CompileOptions { manifest: Some(manifest_a.clone()), ..cordis_package_wasm::CompileOptions::default() },
+    )
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
   let obs_a = WasmPluginObserver::new();
-  let comp_a = loader.into_component_with_manifest(compiled_a, &manifest_a, Some(obs_a.clone())).unwrap();
+  let comp_a = loader.into_component(compiled_a, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest_a.clone()), observer: Some(obs_a.clone()) }).unwrap();
   let fiber_a = ctx.components().use_component_with(comp_a, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   fiber_a.settle().await;
   assert_eq!(fiber_a.state(), FiberState::Active);
 
   // Plugin A trying to call svc_b fails because manifest_a only declares svc_a.
   let wasm_call_b = common::build_service_calling_plugin_wasm("svc_b", "ping", None);
-  let compiled_a_bad = loader.compile_bytes_with_manifest_async(&manifest_a, wasm_call_b).await.unwrap();
-  let comp_a_bad = loader.into_component_with_manifest(compiled_a_bad, &manifest_a, None).unwrap();
+  let compiled_a_bad = loader
+    .compile(
+      cordis_package_wasm::WasmSource::Bytes { name: manifest_a.name.clone(), bytes: (wasm_call_b) },
+      cordis_package_wasm::CompileOptions { manifest: Some(manifest_a.clone()), ..cordis_package_wasm::CompileOptions::default() },
+    )
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
+  let comp_a_bad = loader.into_component(compiled_a_bad, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest_a.clone()), observer: None }).unwrap();
   let fiber_a_bad = ctx.components().use_component_with(comp_a_bad, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   fiber_a_bad.settle().await;
   assert_eq!(fiber_a_bad.state(), FiberState::Failed);
 
   // Plugin A payload > 64 bytes is rejected by its tightened per-plugin manifest limit.
   let wasm_call_a_big = common::build_service_calling_plugin_wasm_with_payload("svc_a", "ping", &[b'x'; 80], None);
-  let compiled_a_big = loader.compile_bytes_with_manifest_async(&manifest_a, wasm_call_a_big).await.unwrap();
-  let comp_a_big = loader.into_component_with_manifest(compiled_a_big, &manifest_a, None).unwrap();
+  let compiled_a_big = loader
+    .compile(
+      cordis_package_wasm::WasmSource::Bytes { name: manifest_a.name.clone(), bytes: (wasm_call_a_big) },
+      cordis_package_wasm::CompileOptions { manifest: Some(manifest_a.clone()), ..cordis_package_wasm::CompileOptions::default() },
+    )
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
+  let comp_a_big = loader.into_component(compiled_a_big, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest_a.clone()), observer: None }).unwrap();
   let fiber_a_big = ctx.components().use_component_with(comp_a_big, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   fiber_a_big.settle().await;
   assert_eq!(fiber_a_big.state(), FiberState::Failed);
 
   // Plugin B with default payload limit succeeds on 80-byte payload to svc_b.
   let wasm_call_b_big = common::build_service_calling_plugin_wasm_with_payload("svc_b", "ping", &[b'x'; 80], None);
-  let compiled_b_big = loader.compile_bytes_with_manifest_async(&manifest_b, wasm_call_b_big).await.unwrap();
-  let comp_b_big = loader.into_component_with_manifest(compiled_b_big, &manifest_b, None).unwrap();
+  let compiled_b_big = loader
+    .compile(
+      cordis_package_wasm::WasmSource::Bytes { name: manifest_b.name.clone(), bytes: (wasm_call_b_big) },
+      cordis_package_wasm::CompileOptions { manifest: Some(manifest_b.clone()), ..cordis_package_wasm::CompileOptions::default() },
+    )
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
+  let comp_b_big = loader.into_component(compiled_b_big, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest_b.clone()), observer: None }).unwrap();
   let fiber_b_big = ctx.components().use_component_with(comp_b_big, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   fiber_b_big.settle().await;
   assert_eq!(fiber_b_big.state(), FiberState::Active);
 
   // Event isolation: Plugin A can subscribe to "a:ping", Plugin B (empty allowed_events) is denied.
   let wasm_sub_a = common::build_event_pubsub_plugin_wasm("a:ping", "svc_a");
-  let comp_sub_a = loader.into_component_with_manifest(loader.compile_bytes_with_manifest_async(&manifest_a, wasm_sub_a.clone()).await.unwrap(), &manifest_a, None).unwrap();
+  let comp_sub_a = loader
+    .into_component(
+      loader
+        .compile(
+          cordis_package_wasm::WasmSource::Bytes { name: manifest_a.name.clone(), bytes: (wasm_sub_a.clone()) },
+          cordis_package_wasm::CompileOptions { manifest: Some(manifest_a.clone()), ..cordis_package_wasm::CompileOptions::default() },
+        )
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest_a.clone()), observer: None },
+    )
+    .unwrap();
   let f_sub_a = ctx.components().use_component_with(comp_sub_a, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   f_sub_a.settle().await;
   assert_eq!(f_sub_a.state(), FiberState::Active);
 
-  let comp_sub_b = loader.into_component_with_manifest(loader.compile_bytes_with_manifest_async(&manifest_b, wasm_sub_a).await.unwrap(), &manifest_b, None).unwrap();
+  let comp_sub_b = loader
+    .into_component(
+      loader
+        .compile(
+          cordis_package_wasm::WasmSource::Bytes { name: manifest_b.name.clone(), bytes: (wasm_sub_a) },
+          cordis_package_wasm::CompileOptions { manifest: Some(manifest_b.clone()), ..cordis_package_wasm::CompileOptions::default() },
+        )
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest_b.clone()), observer: None },
+    )
+    .unwrap();
   let f_sub_b = ctx.components().use_component_with(comp_sub_b, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   f_sub_b.settle().await;
   assert_eq!(f_sub_b.state(), FiberState::Failed);
@@ -180,29 +217,71 @@ async fn manifest_sha256_and_signature_verifier_enforce_integrity() {
   let hash_v1 = sha256_hex(&wasm_v1);
   let wrong_hash = "0".repeat(64);
 
-  let calls = Arc::new(AtomicUsize::new(0));
-  let accepting_verifier = make_sig_verifier("ml-dsa-65", Arc::clone(&calls), true);
-  let loader = WasmPluginLoader::with_defaults().unwrap().with_signature_verifier(accepting_verifier);
+  let kp = cordis_integrity::MlDsa65Keypair::generate().unwrap();
+  let other_kp = cordis_integrity::MlDsa65Keypair::generate().unwrap();
+  let base_manifest_v1 = WasmPluginManifest::new("signed-plugin").with_expected_sha256(hash_v1.to_uppercase());
+  let sig = cordis_package_wasm::sign_wasm_artifact(kp.secret_key(), &wasm_v1, Some("signed-plugin".to_owned()), Some(&base_manifest_v1)).unwrap();
+  let manifest_v1 = base_manifest_v1.with_signature(sig);
 
-  let sig = WasmManifestSignature { algorithm: "ml-dsa-65".to_owned(), public_key: vec![1, 2, 3, 4], signature: vec![0xde, 0xad, 0xbe, 0xef] };
-
-  let manifest_v1 = WasmPluginManifest::new("signed-plugin").with_expected_sha256(hash_v1.to_uppercase()).with_signature(sig.clone());
-  let compiled_v1 = loader.compile_bytes_with_manifest_async(&manifest_v1, wasm_v1.clone()).await.unwrap();
-  assert_eq!(calls.load(Ordering::SeqCst), 1);
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trusted_key(kp.public_key().clone());
+  let compiled_v1 = loader
+    .compile(
+      cordis_package_wasm::WasmSource::Bytes { name: manifest_v1.name.clone(), bytes: wasm_v1.clone() },
+      cordis_package_wasm::CompileOptions { manifest: Some(manifest_v1.clone()), ..cordis_package_wasm::CompileOptions::default() },
+    )
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
 
   let bad_hash_manifest = WasmPluginManifest::new("signed-plugin").with_expected_sha256(wrong_hash);
-  assert!(matches!(loader.compile_bytes_with_manifest_async(&bad_hash_manifest, wasm_v1.clone()).await, Err(WasmHostError::IntegrityMismatch { .. })));
+  assert!(matches!(
+    loader
+      .compile(
+        cordis_package_wasm::WasmSource::Bytes { name: bad_hash_manifest.name.clone(), bytes: wasm_v1.clone() },
+        cordis_package_wasm::CompileOptions { manifest: Some(bad_hash_manifest.clone()), ..cordis_package_wasm::CompileOptions::default() },
+      )
+      .await
+      .map(|o| o.unwrap()),
+    Err(WasmHostError::IntegrityMismatch { .. })
+  ));
 
-  let rejecting_loader = WasmPluginLoader::with_defaults().unwrap().with_signature_verifier(make_sig_verifier("ml-dsa-65", Arc::clone(&calls), false));
-  assert!(matches!(rejecting_loader.compile_bytes_with_manifest_async(&manifest_v1, wasm_v1.clone()).await, Err(WasmHostError::IntegrityMismatch { .. })));
+  let rejecting_loader = WasmPluginLoader::with_defaults().unwrap().with_trusted_key(other_kp.public_key().clone());
+  assert!(matches!(
+    rejecting_loader
+      .compile(
+        cordis_package_wasm::WasmSource::Bytes { name: manifest_v1.name.clone(), bytes: wasm_v1.clone() },
+        cordis_package_wasm::CompileOptions { manifest: Some(manifest_v1.clone()), ..cordis_package_wasm::CompileOptions::default() },
+      )
+      .await
+      .map(|o| o.unwrap()),
+    Err(WasmHostError::UntrustedKey { .. })
+  ));
 
   let plain_loader = WasmPluginLoader::with_defaults().unwrap();
-  assert!(matches!(plain_loader.compile_bytes_with_manifest_async(&manifest_v1, wasm_v1).await, Err(WasmHostError::IntegrityMismatch { .. })));
+  assert!(matches!(
+    plain_loader
+      .compile(
+        cordis_package_wasm::WasmSource::Bytes { name: manifest_v1.name.clone(), bytes: wasm_v1 },
+        cordis_package_wasm::CompileOptions { manifest: Some(manifest_v1.clone()), ..cordis_package_wasm::CompileOptions::default() },
+      )
+      .await
+      .map(|o| o.unwrap()),
+    Err(WasmHostError::UntrustedKey { .. })
+  ));
 
-  assert!(matches!(loader.compile_bytes_with_manifest_async(&manifest_v1, wasm_v2).await, Err(WasmHostError::IntegrityMismatch { .. })));
+  assert!(matches!(
+    loader
+      .compile(
+        cordis_package_wasm::WasmSource::Bytes { name: manifest_v1.name.clone(), bytes: wasm_v2 },
+        cordis_package_wasm::CompileOptions { manifest: Some(manifest_v1.clone()), ..cordis_package_wasm::CompileOptions::default() },
+      )
+      .await
+      .map(|o| o.unwrap()),
+    Err(WasmHostError::IntegrityMismatch { .. })
+  ));
 
   let ctx = Context::new();
-  let comp_v1 = loader.into_component_with_manifest(compiled_v1, &manifest_v1, None).unwrap();
+  let comp_v1 = loader.into_component(compiled_v1, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest_v1.clone()), observer: None }).unwrap();
   let fiber = ctx.components().use_component_with(comp_v1, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   fiber.settle().await;
   assert_eq!(fiber.state(), FiberState::Active);
@@ -231,15 +310,15 @@ fn manifest_postcard_roundtrip_and_default_events_are_empty() {
 
   // Reserved built-in host service names and __cordis_ prefix must be rejected by manifest validation.
   for reserved in [
-    cordis_package_wasm::SERVICE_ENV,
-    cordis_package_wasm::SERVICE_FS,
-    cordis_package_wasm::SERVICE_HTTP,
-    cordis_package_wasm::SERVICE_KV,
-    cordis_package_wasm::SERVICE_LOGGER,
-    cordis_package_wasm::SERVICE_SERVER,
-    cordis_package_wasm::SERVICE_SSR,
-    cordis_package_wasm::SERVICE_TIMER,
-    cordis_package_wasm::SERVICE_VARIABLES,
+    cordis_package_sdk::SERVICE_ENV,
+    cordis_package_sdk::SERVICE_FS,
+    cordis_package_sdk::SERVICE_HTTP,
+    cordis_package_sdk::SERVICE_KV,
+    cordis_package_sdk::SERVICE_LOGGER,
+    cordis_package_sdk::SERVICE_SERVER,
+    cordis_package_sdk::SERVICE_SSR,
+    cordis_package_sdk::SERVICE_TIMER,
+    cordis_package_sdk::SERVICE_VARIABLES,
     "__cordis_internal",
     " kv ",
   ] {
@@ -532,7 +611,8 @@ fn shared_sidecar_manifest_discovery_precedence_and_error_handling() {
 async fn direct_embedder_into_component_with_manifest_enforces_config_schema() {
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
   let wasm = common::build_static_plugin_wasm(&encode_postcard(&RevTag { rev: 42 }).unwrap(), b"ok");
-  let compiled = loader.compile_bytes_async("direct-schema", wasm).await.unwrap();
+  let compiled =
+    loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("direct-schema").into(), bytes: (wasm) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap();
 
   let manifest = WasmPluginManifest::new("direct-schema").with_config_schema(WasmConfigSchema::new().with_strict(true).with_field("token", WasmConfigFieldType::String, true).with_field(
     "retries",
@@ -542,17 +622,18 @@ async fn direct_embedder_into_component_with_manifest_enforces_config_schema() {
 
   let ctx = Context::new();
 
-  let comp_missing = loader.into_component_with_manifest(compiled.clone(), &manifest, None).unwrap();
+  let comp_missing = loader.into_component(compiled.clone(), cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest.clone()), observer: None }).unwrap();
   let fiber_missing = ctx.components().use_component_with(comp_missing, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_ne!(fiber_missing.settle().await, FiberSnapshot::Active);
 
-  let comp_unknown = loader.into_component_with_manifest(compiled.clone(), &manifest, None).unwrap();
+  let comp_unknown = loader.into_component(compiled.clone(), cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest.clone()), observer: None }).unwrap();
   let unknown_cfg = ConfigValue::object(vec![("token".to_owned(), ConfigValue::String("abc".to_owned())), ("extra".to_owned(), ConfigValue::Bool(true))]);
   let fiber_unknown = ctx.components().use_component_with(comp_unknown, Arc::new(WasmPluginConfig::from_value(&unknown_cfg).unwrap()), FiberOptions::default()).unwrap();
   assert_ne!(fiber_unknown.settle().await, FiberSnapshot::Active);
 
   let observer = WasmPluginObserver::new();
-  let comp_ok = loader.into_component_with_manifest(compiled.clone(), &manifest, Some(observer.clone())).unwrap();
+  let comp_ok =
+    loader.into_component(compiled.clone(), cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest.clone()), observer: Some(observer.clone()) }).unwrap();
   let ok_cfg = ConfigValue::object(vec![("token".to_owned(), ConfigValue::String("abc".to_owned())), ("retries".to_owned(), ConfigValue::Int(3))]);
   let fiber_ok = ctx.components().use_component_with(comp_ok, Arc::new(WasmPluginConfig::from_value(&ok_cfg).unwrap()), FiberOptions::default()).unwrap();
   assert_eq!(fiber_ok.settle().await, FiberSnapshot::Active);
@@ -563,23 +644,24 @@ async fn direct_embedder_into_component_with_manifest_enforces_config_schema() {
   let scalar = |key: &str, value: WasmConfigValue| WasmConfigEntry { key: key.to_owned(), value, nodes: Vec::new() };
   let empty_key_obj =
     [WasmConfigEntry { key: String::new(), value: WasmConfigValue::Object(vec![WasmConfigField { key: "token".to_owned(), node: 0 }]), nodes: vec![WasmConfigValue::String("abc".to_owned())] }];
-  let comp_empty_key = loader.into_component_with_manifest(compiled.clone(), &manifest, None).unwrap();
+  let comp_empty_key = loader.into_component(compiled.clone(), cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest.clone()), observer: None }).unwrap();
   let f_empty_key = ctx.components().use_component_with(comp_empty_key, Arc::new(WasmPluginConfig::from_entries(&empty_key_obj).unwrap()), FiberOptions::default()).unwrap();
   assert_ne!(f_empty_key.settle().await, FiberSnapshot::Active);
 
   let dup_entries = [scalar("token", WasmConfigValue::String("a".to_owned())), scalar("token", WasmConfigValue::String("b".to_owned()))];
-  let comp_dup = loader.into_component_with_manifest(compiled.clone(), &manifest, None).unwrap();
+  let comp_dup = loader.into_component(compiled.clone(), cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest.clone()), observer: None }).unwrap();
   let f_dup = ctx.components().use_component_with(comp_dup, Arc::new(WasmPluginConfig::from_entries(&dup_entries).unwrap()), FiberOptions::default()).unwrap();
   assert_ne!(f_dup.settle().await, FiberSnapshot::Active);
 
   let bad_type_entries = [scalar("token", WasmConfigValue::String("abc".to_owned())), scalar("retries", WasmConfigValue::String("not-int".to_owned()))];
-  let comp_bad_type = loader.into_component_with_manifest(compiled.clone(), &manifest, None).unwrap();
+  let comp_bad_type = loader.into_component(compiled.clone(), cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest.clone()), observer: None }).unwrap();
   let f_bad_type = ctx.components().use_component_with(comp_bad_type, Arc::new(WasmPluginConfig::from_entries(&bad_type_entries).unwrap()), FiberOptions::default()).unwrap();
   assert_ne!(f_bad_type.settle().await, FiberSnapshot::Active);
 
   let valid_entries = [scalar("token", WasmConfigValue::String("abc".to_owned())), scalar("retries", WasmConfigValue::Int(2))];
   let obs_entries = WasmPluginObserver::new();
-  let comp_entries_ok = loader.into_component_with_manifest(compiled, &manifest, Some(obs_entries.clone())).unwrap();
+  let comp_entries_ok =
+    loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest.clone()), observer: Some(obs_entries.clone()) }).unwrap();
   let f_entries_ok = ctx.components().use_component_with(comp_entries_ok, Arc::new(WasmPluginConfig::from_entries(&valid_entries).unwrap()), FiberOptions::default()).unwrap();
   assert_eq!(f_entries_ok.settle().await, FiberSnapshot::Active);
   assert_eq!(obs_entries.latest_handle().unwrap().call_service_bytes("s", "m", &[]).await.unwrap(), b"ok");
@@ -913,9 +995,10 @@ async fn separate_init_fuel_funds_heavy_init_while_on_event_enforces_initial_fue
 
   let limits = WasmResourceLimits { init_fuel: Some(500_000), initial_fuel: Some(5_000), epoch_deadline: None, epoch_tick_interval: None, ..WasmResourceLimits::default() };
   let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-  let compiled = loader.compile_bytes_async("heavy-init", wasm.clone()).await.unwrap();
+  let compiled =
+    loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("heavy-init").into(), bytes: (wasm.clone()) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap();
   let observer = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
+  let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(observer.clone()) }).unwrap();
 
   let ctx = Context::new();
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
@@ -928,8 +1011,12 @@ async fn separate_init_fuel_funds_heavy_init_while_on_event_enforces_initial_fue
 
   let fallback_limits = WasmResourceLimits { init_fuel: None, initial_fuel: Some(5_000), epoch_deadline: None, epoch_tick_interval: None, ..WasmResourceLimits::default() };
   let fallback_loader = WasmPluginLoader::new(fallback_limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-  let compiled_fallback = fallback_loader.compile_bytes_async("heavy-init-fallback", wasm).await.unwrap();
-  let fallback_comp = fallback_loader.into_component(compiled_fallback, Inject::empty());
+  let compiled_fallback = fallback_loader
+    .compile(cordis_package_wasm::WasmSource::Bytes { name: ("heavy-init-fallback").into(), bytes: (wasm) }, cordis_package_wasm::CompileOptions::default())
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
+  let fallback_comp = fallback_loader.into_component(compiled_fallback, cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() }).unwrap();
   let fallback_ctx = Context::new();
   let fallback_fiber = fallback_ctx.components().use_component_with(fallback_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   match fallback_fiber.settle().await {
@@ -976,16 +1063,14 @@ fn manifest_profile_and_init_fuel_clamp_downward_and_affect_signing_payload() {
   let decoded: WasmPluginManifest = decode_postcard(&encoded).unwrap();
   assert_eq!(decoded, high_manifest);
 
-  let wasm_digest = blake3_hash(b"dummy-wasm");
-  let key_id = blake3_hash(b"dummy-key");
-  let payload_polyglot = manifest_signing_payload(&wasm_digest, &key_id, &high_manifest);
+  let digest_polyglot = cordis_package_wasm::manifest_canonical_digest(&high_manifest);
   let mut mutated_profile = high_manifest.clone();
   mutated_profile.profile = Some(WasmResourceProfile::Standard);
-  assert_ne!(payload_polyglot, manifest_signing_payload(&wasm_digest, &key_id, &mutated_profile));
+  assert_ne!(digest_polyglot, cordis_package_wasm::manifest_canonical_digest(&mutated_profile));
 
   let mut mutated_init_fuel = high_manifest.clone();
   mutated_init_fuel.limits.as_mut().unwrap().init_fuel = Some(123_456);
-  assert_ne!(payload_polyglot, manifest_signing_payload(&wasm_digest, &key_id, &mutated_init_fuel));
+  assert_ne!(digest_polyglot, cordis_package_wasm::manifest_canonical_digest(&mutated_init_fuel));
 }
 
 #[test]
@@ -1031,8 +1116,13 @@ async fn heavy_init_component_traps_on_clamped_host_fallback_init_fuel() {
   let loader = WasmPluginLoader::new(host_limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
   let polyglot_manifest = WasmPluginManifest::new("heavy-init-polyglot-attempt").with_profile(WasmResourceProfile::Polyglot);
-  let compiled_polyglot = loader.compile_bytes_async("heavy-init-polyglot-attempt", wasm.clone()).await.unwrap();
-  let comp_polyglot = loader.into_component_with_manifest(compiled_polyglot, &polyglot_manifest, None).unwrap();
+  let compiled_polyglot = loader
+    .compile(cordis_package_wasm::WasmSource::Bytes { name: ("heavy-init-polyglot-attempt").into(), bytes: (wasm.clone()) }, cordis_package_wasm::CompileOptions::default())
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
+  let comp_polyglot =
+    loader.into_component(compiled_polyglot, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(polyglot_manifest.clone()), observer: None }).unwrap();
   let ctx_polyglot = Context::new();
   let fiber_polyglot = ctx_polyglot.components().use_component_with(comp_polyglot, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   match fiber_polyglot.settle().await {
@@ -1044,8 +1134,13 @@ async fn heavy_init_component_traps_on_clamped_host_fallback_init_fuel() {
 
   let mut override_manifest = WasmPluginManifest::new("heavy-init-override-attempt");
   override_manifest.limits = Some(WasmManifestLimits { init_fuel: Some(500_000), ..WasmManifestLimits::default() });
-  let compiled_override = loader.compile_bytes_async("heavy-init-override-attempt", wasm).await.unwrap();
-  let comp_override = loader.into_component_with_manifest(compiled_override, &override_manifest, None).unwrap();
+  let compiled_override = loader
+    .compile(cordis_package_wasm::WasmSource::Bytes { name: ("heavy-init-override-attempt").into(), bytes: (wasm) }, cordis_package_wasm::CompileOptions::default())
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
+  let comp_override =
+    loader.into_component(compiled_override, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(override_manifest.clone()), observer: None }).unwrap();
   let ctx_override = Context::new();
   let fiber_override = ctx_override.components().use_component_with(comp_override, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   match fiber_override.settle().await {
@@ -1143,9 +1238,13 @@ async fn wasmtime_runtime_enforces_max_table_elements_on_table_grow() {
   for enable_pooling_allocator in [true, false] {
     let limits = WasmResourceLimits { max_table_elements: 16, enable_pooling_allocator, ..WasmResourceLimits::default() };
     let loader = WasmPluginLoader::new(limits).expect("create loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-    let compiled = loader.compile_bytes_async("table-grow-plugin", wasm.clone()).await.expect("compile table-grow component");
+    let compiled = loader
+      .compile(cordis_package_wasm::WasmSource::Bytes { name: ("table-grow-plugin").into(), bytes: (wasm.clone()) }, cordis_package_wasm::CompileOptions::default())
+      .await
+      .map(|o| o.unwrap())
+      .expect("compile table-grow component");
     let observer = WasmPluginObserver::new();
-    let comp = loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
+    let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(observer.clone()) }).unwrap();
 
     let ctx = Context::new();
     let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
@@ -1170,7 +1269,11 @@ async fn wasmtime_runtime_enforces_max_instances_on_core_component_instantiation
     let tight_loader = WasmPluginLoader::new(WasmResourceLimits { max_instances: 2, enable_pooling_allocator, ..WasmResourceLimits::default() })
       .expect("create tight loader")
       .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-    match tight_loader.compile_bytes_async("multi-inst-tight", wasm.clone()).await {
+    match tight_loader
+      .compile(cordis_package_wasm::WasmSource::Bytes { name: ("multi-inst-tight").into(), bytes: (wasm.clone()) }, cordis_package_wasm::CompileOptions::default())
+      .await
+      .map(|o| o.unwrap())
+    {
       Err(err) => {
         assert!(enable_pooling_allocator, "on-demand allocator should defer instance limit check to instantiation, got compile error: {err:?}");
         assert!(err.is_wasmtime(), "expected Wasmtime error, got: {err:?}");
@@ -1178,7 +1281,7 @@ async fn wasmtime_runtime_enforces_max_instances_on_core_component_instantiation
         assert!(msg.contains("instance") && msg.contains("2"), "expected pooling allocator max_instances=2 rejection, got: {msg}");
       }
       Ok(tight_compiled) => {
-        let tight_comp = tight_loader.into_component(tight_compiled, Inject::empty());
+        let tight_comp = tight_loader.into_component(tight_compiled, cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() }).unwrap();
         let tight_ctx = Context::new();
         let tight_fiber = tight_ctx.components().use_component_with(tight_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
         match tight_fiber.settle().await {
@@ -1193,9 +1296,13 @@ async fn wasmtime_runtime_enforces_max_instances_on_core_component_instantiation
     let wide_loader = WasmPluginLoader::new(WasmResourceLimits { max_instances: 8, enable_pooling_allocator, ..WasmResourceLimits::default() })
       .expect("create wide loader")
       .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-    let wide_compiled = wide_loader.compile_bytes_async("multi-inst-wide", wasm.clone()).await.expect("compile multi-instance component");
+    let wide_compiled = wide_loader
+      .compile(cordis_package_wasm::WasmSource::Bytes { name: ("multi-inst-wide").into(), bytes: (wasm.clone()) }, cordis_package_wasm::CompileOptions::default())
+      .await
+      .map(|o| o.unwrap())
+      .expect("compile multi-instance component");
     let wide_observer = WasmPluginObserver::new();
-    let wide_comp = wide_loader.into_component_with_observer(wide_compiled, Inject::empty(), Some(wide_observer.clone()));
+    let wide_comp = wide_loader.into_component(wide_compiled, cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(wide_observer.clone()) }).unwrap();
     let wide_ctx = Context::new();
     let wide_fiber = wide_ctx.components().use_component_with(wide_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
     assert_eq!(wide_fiber.settle().await, FiberSnapshot::Active);
@@ -1328,7 +1435,7 @@ fn manifest_and_signature_deny_unknown_fields() {
     .expect_err("unknown field in WasmPluginManifest must fail deserialization");
   assert!(err_manifest.to_string().contains("unknown field"), "unexpected manifest error: {err_manifest}");
 
-  let err_sig = WasmManifestSignature::deserialize(MapDeserializer::<_, ValueDeError>::new([("algorithm", "ml-dsa-65"), ("unexpected_sig_field", "x")].into_iter()))
-    .expect_err("unknown field in WasmManifestSignature must fail deserialization");
+  let err_sig = WasmArtifactSignatureBody::deserialize(MapDeserializer::<_, ValueDeError>::new([("unexpected_sig_field", "x")].into_iter()))
+    .expect_err("unknown field in WasmArtifactSignatureBody must fail deserialization");
   assert!(err_sig.to_string().contains("unknown field"), "unexpected signature error: {err_sig}");
 }

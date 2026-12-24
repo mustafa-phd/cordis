@@ -52,6 +52,7 @@ pub enum IntegrityError {
   EntryHashMismatch { index: usize, expected: Blake3Hash, actual: Blake3Hash },
   DigestMismatch { label: String, expected: Blake3Hash, actual: Blake3Hash },
   LimitExceeded { kind: &'static str, limit: usize, actual: usize },
+  Io { path: String, message: String },
 }
 
 #[cfg(feature = "hash")]
@@ -72,6 +73,7 @@ impl fmt::Display for IntegrityError {
       Self::EntryHashMismatch { index, expected, actual } => write!(f, "ledger entry hash mismatch at entry {index}: expected {expected}, got {actual}"),
       Self::DigestMismatch { label, expected, actual } => write!(f, "BLAKE3 digest mismatch for {label}: expected {expected}, got {actual}"),
       Self::LimitExceeded { kind, limit, actual } => write!(f, "{kind} limit exceeded: max {limit}, got {actual}"),
+      Self::Io { path, message } => write!(f, "I/O error for {path}: {message}"),
     }
   }
 }
@@ -1253,8 +1255,16 @@ pub mod pqc {
   }
 
   impl TrustStore {
+    pub const DEFAULT_MAX_TRUST_STORE_FILE_BYTES: usize = 64 * 1024;
+    pub const DEFAULT_MAX_TRUST_STORE_DIR_FILES: usize = 256;
+
     pub fn new() -> Self {
       Self::default()
+    }
+
+    pub fn with_key(mut self, pk: MlDsa65PublicKey) -> Self {
+      let _ = self.insert(pk);
+      self
     }
 
     pub fn insert(&mut self, pk: MlDsa65PublicKey) -> Result<Blake3Hash, IntegrityError> {
@@ -1348,6 +1358,81 @@ pub mod pqc {
       let mut s = Self::new();
       let _ = s.insert(pk);
       Ok(s)
+    }
+
+    /// Loads a [`TrustStore`] from a single regular file or a directory of `.pk` / `.pub` /
+    /// `.trust.postcard` files using `cordis_fs::safe_open` with strict symlink rejection and size/count bounds.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn load_from_path(path: &std::path::Path) -> Result<Self, IntegrityError> {
+      use cordis_fs::safe_open::{SafeOpenOptions, open_dir_leaf_nofollow, open_file_leaf_nofollow, open_file_nofollow_in_dir};
+      use std::io::Read as _;
+
+      fn io_err(p: &std::path::Path, msg: impl fmt::Display) -> IntegrityError {
+        IntegrityError::Io { path: p.display().to_string(), message: msg.to_string() }
+      }
+      fn read_bounded(file: std::fs::File, p: &std::path::Path, max_bytes: usize) -> Result<Vec<u8>, IntegrityError> {
+        let meta = file.metadata().map_err(|e| io_err(p, e))?;
+        if !meta.is_file() {
+          return Err(io_err(p, format!("path {} is not a regular file", p.display())));
+        }
+        let len = meta.len();
+        if len > max_bytes as u64 {
+          return Err(IntegrityError::LimitExceeded { kind: "trust store file bytes", limit: max_bytes, actual: usize::try_from(len).unwrap_or(usize::MAX) });
+        }
+        let mut buf = Vec::with_capacity(usize::try_from(len).unwrap_or(max_bytes).min(max_bytes));
+        file.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf).map_err(|e| io_err(p, e))?;
+        if buf.len() > max_bytes {
+          return Err(IntegrityError::LimitExceeded { kind: "trust store file bytes", limit: max_bytes, actual: buf.len() });
+        }
+        Ok(buf)
+      }
+
+      let meta = std::fs::symlink_metadata(path).map_err(|e| io_err(path, e))?;
+      if meta.file_type().is_symlink() {
+        return Err(io_err(path, format!("trust key path {} must not be a symlink", path.display())));
+      }
+      if meta.is_file() {
+        let file = open_file_leaf_nofollow(path, SafeOpenOptions::read_only()).map_err(|e| io_err(path, e))?;
+        let bytes = read_bounded(file, path, Self::DEFAULT_MAX_TRUST_STORE_FILE_BYTES)?;
+        return Self::from_postcard(&bytes);
+      }
+      if meta.is_dir() {
+        let cap_dir = open_dir_leaf_nofollow(path).map_err(|e| io_err(path, e))?;
+        let mut names = Vec::new();
+        for (seen, entry) in cap_dir.entries().map_err(|e| io_err(path, e))?.enumerate() {
+          if seen >= Self::DEFAULT_MAX_TRUST_STORE_DIR_FILES {
+            return Err(IntegrityError::LimitExceeded { kind: "trust key directory entries", limit: Self::DEFAULT_MAX_TRUST_STORE_DIR_FILES, actual: seen + 1 });
+          }
+          let entry = entry.map_err(|e| io_err(path, e))?;
+          let name = entry.file_name();
+          let p = path.join(&name);
+          let ok = name.to_str().is_some_and(|n| {
+            let l = n.to_ascii_lowercase();
+            l.ends_with(".pk") || l.ends_with(".pub") || l.ends_with(".trust.postcard")
+          });
+          if !ok {
+            continue;
+          }
+          let ft = entry.file_type().map_err(|e| io_err(&p, e))?;
+          if ft.is_dir() {
+            continue;
+          }
+          if ft.is_symlink() {
+            return Err(io_err(&p, format!("trust key path {} must be a regular file, not a symlink", p.display())));
+          }
+          names.push(name);
+        }
+        names.sort();
+        let mut store = Self::new();
+        for name in names {
+          let p = path.join(&name);
+          let file = open_file_nofollow_in_dir(&cap_dir, std::path::Path::new(&name), SafeOpenOptions::read_only()).map_err(|e| io_err(&p, e))?;
+          let bytes = read_bounded(file, &p, Self::DEFAULT_MAX_TRUST_STORE_FILE_BYTES)?;
+          store.extend_from(Self::from_postcard(&bytes)?);
+        }
+        return Ok(store);
+      }
+      Err(IntegrityError::Serialization(format!("trust key path {} is neither a regular file nor a directory", path.display())))
     }
   }
 

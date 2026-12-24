@@ -15,7 +15,7 @@ use cordis_cli::{CliAction, parse_args};
 use cordis_cli::{EnvLoadOptions, WorkerConfig};
 use cordis_cli::{run_keygen, run_sign_ledger, run_sign_wasm, run_verify_ledger, run_verify_wasm};
 use cordis_integrity::IntegrityLedger;
-use cordis_package_wasm::{WasmPluginManifest, WasmSignatureEnvelope};
+use cordis_package_wasm::WasmPluginManifest;
 use cordis_spec::ConfigValue;
 
 use crate::common::TempDir;
@@ -78,7 +78,7 @@ fn diagnostics_rejects_oversized_and_non_regular_files() {
   run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), force: true }).unwrap();
   let valid_wasm = dir.path().join("ok.wasm");
   std::fs::write(&valid_wasm, VALID_COMPONENT_WASM).unwrap();
-  let sidecar = WasmSignatureEnvelope::sidecar_path_for(&valid_wasm);
+  let sidecar = cordis_package_wasm::wasm_signature_sidecar_path(&valid_wasm);
   create_sparse_file(&sidecar, (MAX_SIGNATURE_FILE_BYTES + 1) as u64);
 
   let doc_sig = run_doctor_with_env(&ok_cfg, &env_opts, &penv, &[valid_wasm.to_string_lossy().into_owned()], &[pk.to_string_lossy().into_owned()], false, dir.path());

@@ -20,7 +20,6 @@ bytes = { workspace = true }
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs", optional = true }
 cordis-integrity = { path = "../cordis-integrity" }
-cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
 futures-util = { workspace = true }
 http = "1"
 httpdate = { workspace = true }

@@ -12,7 +12,6 @@ default = ["host"]
 safe-open = ["dep:cordis-fs"]
 host = [
   "safe-open",
-  "dep:cap-std",
   "dep:cordis-core",
   "cordis-integrity/std",
   "cordis-integrity/hash",
@@ -33,10 +32,8 @@ cordis-integrity = { path = "../cordis-integrity", default-features = false }
 cordis-spec = { path = "../cordis-spec", optional = true }
 postcard = { workspace = true }
 serde = { workspace = true }
-serde_json = { version = "1", default-features = false, features = ["alloc"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-cap-std = { workspace = true, optional = true }
 cordis-fs = { path = "../cordis-fs", default-features = false, optional = true }
 futures-util = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"], optional = true }
@@ -45,6 +42,7 @@ wasmtime = { workspace = true, optional = true }
 wasmtime-wasi = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+cordis-package-sdk = { path = "../cordis-package-sdk", default-features = false }
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 wat = { workspace = true }
 

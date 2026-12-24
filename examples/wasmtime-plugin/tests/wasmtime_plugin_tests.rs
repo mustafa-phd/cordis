@@ -6,7 +6,10 @@ use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
 use cordis_example_wasmtime_plugin::{
   PluginRequest, PluginResponse, build_demo_config, create_demo_loader, parse_profile_args, resolve_compiled_plugin_wasm, resolve_guest_target_dir, run_plugin_demo, sign_plugin_with_ephemeral_key,
 };
-use cordis_package_wasm::{WasmHostError, WasmPluginLoader, WasmPluginObserver, WasmResourceProfile, WasmRpcService, WasmSignatureEnvelope, WasmTrustPolicy, encode_postcard};
+use cordis_package_wasm::{
+  CompileOptions, ComponentOptions, WasmHostError, WasmPluginLoader, WasmPluginObserver, WasmResourceProfile, WasmRpcService, WasmSource, WasmTrustPolicy, encode_postcard,
+  wasm_signature_sidecar_path,
+};
 
 #[test]
 fn parses_profile_cli_flags_and_rejects_invalid_values() {
@@ -39,10 +42,10 @@ async fn enforces_inject_capability_scoping_on_compiled_guest() {
   let wasm_path = resolve_compiled_plugin_wasm().unwrap();
   let trusted_key = sign_plugin_with_ephemeral_key(&wasm_path).unwrap();
   let loader = create_demo_loader(WasmResourceProfile::Standard, trusted_key).unwrap();
-  let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
+  let compiled = loader.compile(WasmSource::File(wasm_path), CompileOptions::default()).await.unwrap().unwrap();
   let observer = WasmPluginObserver::new();
   // Omit "greeter" from Inject to verify the host denies the capability call.
-  let component = loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
+  let component = loader.into_component(compiled, ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(observer.clone()) }).unwrap();
 
   let plugin_config = build_demo_config("Hello");
   let fiber = ctx.components().use_component_with(component, Arc::new(plugin_config), FiberOptions::default()).unwrap();
@@ -63,8 +66,8 @@ async fn denies_service_provide_without_allowed_provides() {
   let wasm_path = resolve_compiled_plugin_wasm().unwrap();
   let trusted_key = sign_plugin_with_ephemeral_key(&wasm_path).unwrap();
   let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trusted_key(trusted_key).with_allowed_events(["lifecycle:disposed"]);
-  let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
-  let component = loader.into_component_with_observer(compiled, Inject::empty(), None);
+  let compiled = loader.compile(WasmSource::File(wasm_path), CompileOptions::default()).await.unwrap().unwrap();
+  let component = loader.into_component(compiled, ComponentOptions::default()).unwrap();
 
   let plugin_config = build_demo_config("Hello");
   let fiber = ctx.components().use_component_with(component, Arc::new(plugin_config), FiberOptions::default()).unwrap();
@@ -107,7 +110,7 @@ async fn enforces_strict_ml_dsa_65_verification_policy() {
   // A strict loader without the trusted key must reject the signed artifact.
   let untrusted_loader = WasmPluginLoader::with_defaults().unwrap();
   assert_eq!(untrusted_loader.trust_policy(), WasmTrustPolicy::Strict);
-  match untrusted_loader.compile_file_async(&wasm_path).await {
+  match untrusted_loader.compile(WasmSource::File(wasm_path.clone()), CompileOptions::default()).await {
     Err(WasmHostError::UntrustedKey { .. }) => {}
     Err(other) => panic!("expected UntrustedKey, got: {other}"),
     Ok(_) => panic!("strict loader without trusted key must reject signed artifact"),
@@ -115,9 +118,9 @@ async fn enforces_strict_ml_dsa_65_verification_policy() {
 
   // A strict loader must reject an unsigned copy with MissingSignature.
   let unsigned_copy = std::env::temp_dir().join(format!("cordis-unsigned-test-{}.wasm", std::process::id()));
-  let _ = std::fs::remove_file(WasmSignatureEnvelope::sidecar_path_for(&unsigned_copy));
+  let _ = std::fs::remove_file(wasm_signature_sidecar_path(&unsigned_copy));
   std::fs::copy(&wasm_path, &unsigned_copy).unwrap();
-  let missing_res = loader.compile_file_async(&unsigned_copy).await;
+  let missing_res = loader.compile(WasmSource::File(unsigned_copy.clone()), CompileOptions::default()).await;
   let _ = std::fs::remove_file(&unsigned_copy);
   match missing_res {
     Err(WasmHostError::MissingSignature { .. }) => {}

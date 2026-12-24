@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
 pub use cordis_example_wasm_plugin::{PluginConfig, PluginRequest, PluginResponse};
 use cordis_integrity::{MlDsa65Keypair, MlDsa65PublicKey};
-use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceProfile, WasmRpcService, WasmSignatureEnvelope, decode_postcard, encode_postcard};
+use cordis_package_wasm::{
+  CompileOptions, ComponentOptions, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceProfile, WasmRpcService, WasmSource, decode_postcard, encode_postcard, encode_wasm_envelope,
+  sign_wasm_artifact, wasm_signature_sidecar_path,
+};
 
 static BUILD_LOCK: Mutex<()> = Mutex::new(());
 static SIGN_LOCK: Mutex<()> = Mutex::new(());
@@ -100,9 +103,9 @@ pub fn sign_plugin_with_ephemeral_key(wasm_path: &Path) -> Result<MlDsa65PublicK
 
   let wasm_bytes = std::fs::read(wasm_path)?;
   let plugin_name = wasm_path.file_stem().map(|s| s.to_string_lossy().into_owned());
-  let envelope = WasmSignatureEnvelope::sign(keypair.secret_key(), &wasm_bytes, plugin_name)?;
-  let sidecar_path = WasmSignatureEnvelope::sidecar_path_for(wasm_path);
-  std::fs::write(&sidecar_path, envelope.to_postcard()?)?;
+  let envelope = sign_wasm_artifact(keypair.secret_key(), &wasm_bytes, plugin_name, None)?;
+  let sidecar_path = wasm_signature_sidecar_path(wasm_path);
+  std::fs::write(&sidecar_path, encode_wasm_envelope(&envelope)?)?;
 
   Ok(keypair.public_key().clone())
 }
@@ -136,9 +139,9 @@ pub async fn run_plugin_demo(profile: WasmResourceProfile) -> Result<(PluginResp
   let wasm_path = resolve_compiled_plugin_wasm()?;
   let trusted_key = sign_plugin_with_ephemeral_key(&wasm_path)?;
   let loader = create_demo_loader(profile, trusted_key)?;
-  let compiled = loader.compile_file_async(&wasm_path).await?;
+  let compiled = loader.compile(WasmSource::File(wasm_path), CompileOptions::default()).await?.ok_or("unexpected cache skip")?;
   let observer = WasmPluginObserver::new();
-  let component = loader.into_component_with_observer(compiled, Inject::from(["greeter"]), Some(observer.clone()));
+  let component = loader.into_component(compiled, ComponentOptions { inject: Inject::from(["greeter"]), manifest: None, observer: Some(observer.clone()) })?;
 
   // 3. Pass binary `postcard` configuration and activate the plugin fiber.
   let plugin_config = build_demo_config("Welcome");

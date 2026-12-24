@@ -2,7 +2,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use cordis_cli::wasm_bridges::{KvStore, kv_rpc_service};
-use cordis_package_wasm::{KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse, WasmResourceLimits, WasmRpcCallerContext, decode_postcard, encode_postcard};
+use cordis_package_sdk::services::kv::KvListKeysPrefixRequest;
+use cordis_package_sdk::services::kv::KvListKeysRequest;
+use cordis_package_sdk::services::kv::KvListKeysResponse;
+use cordis_package_wasm::{WasmResourceLimits, WasmRpcCallerContext, decode_postcard, encode_postcard};
 
 #[tokio::test]
 async fn kv_list_keys_and_prefix_enforce_caller_max_payload_bytes() {
@@ -66,7 +69,8 @@ async fn http_bridge_clamps_zero_timeout_and_enforces_wall_clock_timeout() {
   use cordis_cli::wasm_bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
   use cordis_core::Context;
   use cordis_http::{Http, HttpConfig};
-  use cordis_package_wasm::{HttpRpcRequest, HttpRpcResponse};
+  use cordis_package_sdk::services::http::HttpRequest as HttpRpcRequest;
+  use cordis_package_sdk::services::http::HttpResponse as HttpRpcResponse;
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
   // 1. Stalled TCP server that accepts a connection and never sends a response.
@@ -158,7 +162,9 @@ async fn ssr_plugin_wires_render_head_async_hook_to_ssr_bridge() {
 
 #[tokio::test]
 async fn kv_bridge_rejects_overflow_ttl_and_preserves_zero_ttl() {
-  use cordis_package_wasm::{KvGetRequest, KvGetResponse, KvSetWithTtlRequest};
+  use cordis_package_sdk::services::kv::KvGetRequest;
+  use cordis_package_sdk::services::kv::KvGetResponse;
+  use cordis_package_sdk::services::kv::KvSetWithTtlRequest;
 
   let store = KvStore::new();
   // Direct KvStore::set must never panic even on u64::MAX.
@@ -188,7 +194,7 @@ async fn kv_bridge_rejects_overflow_ttl_and_preserves_zero_ttl() {
 #[test]
 fn ssr_bridge_render_head_elements_sanitizes_style_and_link_href() {
   use cordis_cli::wasm_bridges::SsrBridge;
-  use cordis_package_wasm::SsrHeadElement;
+  use cordis_package_sdk::services::ssr::HeadElement as SsrHeadElement;
 
   let style_html = SsrBridge::render_head_elements(&[
     SsrHeadElement::Style("body{color:red}</STYLE><meta data-canary=\"escaped\">".to_owned()),
@@ -230,10 +236,19 @@ async fn timer_bridge_enforces_named_owner_isolation_quotas_and_delay_bounds() {
 
   use cordis_cli::wasm_bridges::timer_rpc_service;
   use cordis_core::{Context, EventOptions};
-  use cordis_package_wasm::{
-    CancelTimerResponse, ConflictPolicy, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse, ResumeNamedTimerResponse, ScheduleCronRequest,
-    ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse, WasmEvent,
-  };
+  use cordis_package_sdk::services::timer::CancelTimerResponse;
+  use cordis_package_sdk::services::timer::ConflictPolicy;
+  use cordis_package_sdk::services::timer::GetNamedTimerResponse;
+  use cordis_package_sdk::services::timer::ListNamedTimersResponse;
+  use cordis_package_sdk::services::timer::NamedTimerKind;
+  use cordis_package_sdk::services::timer::NamedTimerRequest;
+  use cordis_package_sdk::services::timer::PauseNamedTimerResponse;
+  use cordis_package_sdk::services::timer::ResumeNamedTimerResponse;
+  use cordis_package_sdk::services::timer::ScheduleCronRequest;
+  use cordis_package_sdk::services::timer::ScheduleNamedTimerRequest;
+  use cordis_package_sdk::services::timer::ScheduleTimerRequest;
+  use cordis_package_sdk::services::timer::ScheduleTimerResponse;
+  use cordis_package_wasm::WasmEvent;
   use tokio::sync::Notify;
 
   let ctx = Context::new();
@@ -422,7 +437,12 @@ async fn timer_bridge_enforces_named_owner_isolation_quotas_and_delay_bounds() {
 async fn fs_bridge_confines_symlinks_caches_sub_scopes_and_supports_lazy_root_and_mem_mount() {
   use cordis_cli::wasm_bridges::{WasmFsScope, fs_rpc_service};
   use cordis_fs::{Fs, FsProvider, LocalFs, MemoryFs};
-  use cordis_package_wasm::{FsMkdirRequest, FsReadFileRequest, FsReadFileResponse, FsRenameRequest, FsStatRequest, FsWriteFileRequest};
+  use cordis_package_sdk::fs::MkdirRequest as FsMkdirRequest;
+  use cordis_package_sdk::fs::ReadFileRequest as FsReadFileRequest;
+  use cordis_package_sdk::fs::ReadFileResponse as FsReadFileResponse;
+  use cordis_package_sdk::fs::RenameRequest as FsRenameRequest;
+  use cordis_package_sdk::fs::StatRequest as FsStatRequest;
+  use cordis_package_sdk::fs::WriteFileRequest as FsWriteFileRequest;
   use url::Url;
 
   let tmp = crate::common::TempDir::new("fs-bridge-hardening");
@@ -591,9 +611,14 @@ fn parse_template_config_value_applies_max_artifacts() {
 async fn ssr_bridge_quota_priority_disposal_dead_handle_fallback_and_missing_template_service() {
   use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
   use cordis_core::Context;
-  use cordis_package_wasm::{
-    RegisterHeadHookRequest, RegisterSlotProviderRequest, RenderFragmentRequest, RenderFragmentResponse, RenderTemplateRequest, SlotProviderSource, SsrFragmentBody, WasmPluginHandleSlot,
-  };
+  use cordis_package_sdk::services::ssr::FragmentBody as SsrFragmentBody;
+  use cordis_package_sdk::services::ssr::RegisterHeadHookRequest;
+  use cordis_package_sdk::services::ssr::RegisterSlotProviderRequest;
+  use cordis_package_sdk::services::ssr::RenderFragmentRequest;
+  use cordis_package_sdk::services::ssr::RenderFragmentResponse;
+  use cordis_package_sdk::services::ssr::RenderTemplateRequest;
+  use cordis_package_sdk::services::ssr::SlotProviderSource;
+  use cordis_package_wasm::WasmPluginHandleSlot;
 
   let bridge = SsrBridge::new();
   let rpc = ssr_rpc_service(bridge.clone());
@@ -634,7 +659,7 @@ async fn ssr_bridge_quota_priority_disposal_dead_handle_fallback_and_missing_tem
   let matched_req = encode_postcard(&RenderFragmentRequest { path: "/docs".into(), fragment: "sidebar".into(), props: vec![] }).unwrap();
   let matched_raw = rpc.call_with_context(&WasmRpcCallerContext::host(), "render_fragment", matched_req).await.expect("render_fragment matched");
   let matched_resp: RenderFragmentResponse = decode_postcard(&matched_raw).unwrap();
-  assert_eq!(matched_resp.body, SsrFragmentBody::Nodes(vec![cordis_package_wasm::SsrHtmlNode::Text("<b>winner</b>".into())]));
+  assert_eq!(matched_resp.body, SsrFragmentBody::Nodes(vec![cordis_package_sdk::services::ssr::HtmlNode::Text("<b>winner</b>".into())]));
 
   let frag_req = encode_postcard(&RenderFragmentRequest { path: "/docs?a=1&b=<tag>".into(), fragment: "unknown-slot".into(), props: vec![] }).unwrap();
   let frag_raw = rpc.call_with_context(&WasmRpcCallerContext::host(), "render_fragment", frag_req).await.expect("render_fragment");
@@ -667,7 +692,9 @@ async fn ssr_bridge_quota_priority_disposal_dead_handle_fallback_and_missing_tem
 async fn fs_bridge_bounded_read_rejects_oversized_file_and_guards_root_rename() {
   use cordis_cli::wasm_bridges::{WasmFsScope, fs_rpc_service};
   use cordis_fs::{Fs, FsProvider, MemoryFs};
-  use cordis_package_wasm::{FsReadFileRequest, FsRenameRequest, FsWriteFileRequest};
+  use cordis_package_sdk::fs::ReadFileRequest as FsReadFileRequest;
+  use cordis_package_sdk::fs::RenameRequest as FsRenameRequest;
+  use cordis_package_sdk::fs::WriteFileRequest as FsWriteFileRequest;
   use url::Url;
 
   let mem_url = Url::parse("mem:///").unwrap();
@@ -694,7 +721,11 @@ async fn fs_bridge_bounded_read_rejects_oversized_file_and_guards_root_rename() 
 async fn timer_bridge_cleans_up_timers_on_plugin_fiber_unload() {
   use cordis_cli::wasm_bridges::timer_rpc_service;
   use cordis_core::Context;
-  use cordis_package_wasm::{ConflictPolicy, ListNamedTimersResponse, NamedTimerKind, ScheduleNamedTimerRequest, ScheduleTimerRequest};
+  use cordis_package_sdk::services::timer::ConflictPolicy;
+  use cordis_package_sdk::services::timer::ListNamedTimersResponse;
+  use cordis_package_sdk::services::timer::NamedTimerKind;
+  use cordis_package_sdk::services::timer::ScheduleNamedTimerRequest;
+  use cordis_package_sdk::services::timer::ScheduleTimerRequest;
 
   let root = Context::new();
   let svc = timer_rpc_service(root.clone());
@@ -734,7 +765,11 @@ async fn timer_bridge_cleans_up_timers_on_plugin_fiber_unload() {
 
 #[tokio::test]
 async fn kv_increment_atomic_signed_updates_ttl_overflow_and_capabilities() {
-  use cordis_package_wasm::{KvGetRequest, KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvSetRequest};
+  use cordis_package_sdk::services::kv::KvGetRequest;
+  use cordis_package_sdk::services::kv::KvGetResponse;
+  use cordis_package_sdk::services::kv::KvIncrementRequest;
+  use cordis_package_sdk::services::kv::KvIncrementResponse;
+  use cordis_package_sdk::services::kv::KvSetRequest;
 
   let store = KvStore::new();
   let rpc = kv_rpc_service(store);
@@ -787,7 +822,11 @@ async fn cordis_env_fails_closed_when_env_allow_is_empty_and_isolates_process_en
   use cordis_cli::WorkerConfig;
   use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
   use cordis_cli::wasm_bridges::env_rpc_service_with_keys;
-  use cordis_package_wasm::{EnvGetRequest, EnvGetResponse, EnvListResponse, SERVICE_ENV, WasmRpcService};
+  use cordis_package_sdk::SERVICE_ENV;
+  use cordis_package_sdk::services::env::EnvGetRequest;
+  use cordis_package_sdk::services::env::EnvGetResponse;
+  use cordis_package_sdk::services::env::EnvListResponse;
+  use cordis_package_wasm::WasmRpcService;
 
   let tmp = crate::common::TempDir::new("env-live");
   let dir = tmp.path();
@@ -851,7 +890,11 @@ async fn cordis_variables_enforces_host_env_allowlist_preserves_explicit_values_
 
   use cordis_cli::WorkerConfig;
   use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
-  use cordis_package_wasm::{SERVICE_VARIABLES, VariableGetRequest, VariableGetResponse, VariableListKeysResponse, WasmRpcService};
+  use cordis_package_sdk::SERVICE_VARIABLES;
+  use cordis_package_sdk::services::variables::VariableGetRequest;
+  use cordis_package_sdk::services::variables::VariableGetResponse;
+  use cordis_package_sdk::services::variables::VariableListKeysResponse;
+  use cordis_package_wasm::WasmRpcService;
 
   let tmp = crate::common::TempDir::new("variables-env-allow");
   let dir = tmp.path();
@@ -947,7 +990,8 @@ async fn cordis_variables_enforces_host_env_allowlist_preserves_explicit_values_
 
 #[tokio::test]
 async fn kv_store_enforces_quotas_byte_accounting_and_compacts_expiry_heap() {
-  use cordis_package_wasm::{KvSetRequest, KvSetWithTtlRequest};
+  use cordis_package_sdk::services::kv::KvSetRequest;
+  use cordis_package_sdk::services::kv::KvSetWithTtlRequest;
 
   // 1. Per-store and global key-count quotas.
   let store = KvStore::new().with_max_keys_per_store(2).with_max_total_keys(3);
@@ -1023,7 +1067,10 @@ async fn server_bridge_enforces_quotas_fiber_disposal_and_inbound_body_cap() {
   use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
   use cordis_core::{Component, Context, FiberOptions, FiberSnapshot, Inject};
   use cordis_http::{Http, HttpConfig};
-  use cordis_package_wasm::{HttpResponseEnvelope, RegisterRouteRequest, SERVICE_SERVER, WasmPluginConfig, WasmPluginLoader, WasmTrustPolicy};
+  use cordis_package_sdk::SERVICE_SERVER;
+  use cordis_package_sdk::services::server::HttpResponseEnvelope;
+  use cordis_package_sdk::services::server::RegisterRouteRequest;
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmTrustPolicy};
   use cordis_server::{Server, ServerConfig};
 
   // 1. Per-plugin and global route quotas + fiber disposal cleanup (both regular and streaming routes).
@@ -1148,8 +1195,10 @@ async fn server_bridge_enforces_quotas_fiber_disposal_and_inbound_body_cap() {
 
   let tight_limits = WasmResourceLimits { max_payload_bytes: 256, ..WasmResourceLimits::default() };
   let loader = WasmPluginLoader::new(tight_limits).expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-  let compiled = loader.compile_bytes_async("echo-plugin", wasm).await.expect("compile");
-  let comp: Component = loader.into_component(compiled, Inject::from_names([SERVICE_SERVER]));
+  let compiled =
+    loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("echo-plugin").into(), bytes: (wasm) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).expect("compile");
+  let comp: Component =
+    loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Inject::from_names([SERVICE_SERVER]), ..cordis_package_wasm::ComponentOptions::default() }).unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount");
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
   assert_eq!(live_reg.route_count(), 1);
@@ -1178,7 +1227,8 @@ async fn server_bridge_enforces_quotas_fiber_disposal_and_inbound_body_cap() {
 async fn ssr_bridge_reload_clears_disposed_slot_provider_without_shadowing() {
   use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
   use cordis_core::Context;
-  use cordis_package_wasm::{RegisterSlotProviderRequest, SlotProviderSource};
+  use cordis_package_sdk::services::ssr::RegisterSlotProviderRequest;
+  use cordis_package_sdk::services::ssr::SlotProviderSource;
 
   let bridge = SsrBridge::new();
   let rpc = ssr_rpc_service(bridge.clone());
@@ -1223,9 +1273,15 @@ async fn timer_bridge_disposal_and_paused_named_timeout_cleanup_deterministic() 
 
   use cordis_cli::wasm_bridges::timer_rpc_service;
   use cordis_core::{Context, EventOptions};
-  use cordis_package_wasm::{
-    ConflictPolicy, ListNamedTimersResponse, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, WasmEvent,
-  };
+  use cordis_package_sdk::services::timer::ConflictPolicy;
+  use cordis_package_sdk::services::timer::ListNamedTimersResponse;
+  use cordis_package_sdk::services::timer::NamedTimerKind;
+  use cordis_package_sdk::services::timer::NamedTimerRequest;
+  use cordis_package_sdk::services::timer::PauseNamedTimerResponse;
+  use cordis_package_sdk::services::timer::ScheduleCronRequest;
+  use cordis_package_sdk::services::timer::ScheduleNamedTimerRequest;
+  use cordis_package_sdk::services::timer::ScheduleTimerRequest;
+  use cordis_package_wasm::WasmEvent;
   use tokio::sync::Notify;
 
   let root = Context::new();
@@ -1409,7 +1465,8 @@ async fn http_bridge_buffered_request_fails_fast_at_max_payload_bytes() {
   use cordis_cli::wasm_bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
   use cordis_core::Context;
   use cordis_http::{Http, HttpConfig};
-  use cordis_package_wasm::{HttpRpcRequest, OutboundHostMatcher};
+  use cordis_package_sdk::services::http::HttpRequest as HttpRpcRequest;
+  use cordis_package_wasm::OutboundHostMatcher;
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
   // Server advertises a 1 MiB Content-Length and then stalls without sending the body.
@@ -1448,10 +1505,16 @@ async fn timer_bridge_repeated_fire_cancel_replace_cycles_and_fiber_disposal() {
 
   use cordis_cli::wasm_bridges::timer_rpc_service;
   use cordis_core::{Context, EventOptions};
-  use cordis_package_wasm::{
-    CancelTimerRequest, CancelTimerResponse, ConflictPolicy, ListNamedTimersResponse, NamedTimerKind, NamedTimerRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse,
-    WasmEvent,
-  };
+  use cordis_package_sdk::services::timer::CancelTimerRequest;
+  use cordis_package_sdk::services::timer::CancelTimerResponse;
+  use cordis_package_sdk::services::timer::ConflictPolicy;
+  use cordis_package_sdk::services::timer::ListNamedTimersResponse;
+  use cordis_package_sdk::services::timer::NamedTimerKind;
+  use cordis_package_sdk::services::timer::NamedTimerRequest;
+  use cordis_package_sdk::services::timer::ScheduleNamedTimerRequest;
+  use cordis_package_sdk::services::timer::ScheduleTimerRequest;
+  use cordis_package_sdk::services::timer::ScheduleTimerResponse;
+  use cordis_package_wasm::WasmEvent;
   use tokio::sync::Notify;
 
   let root = Context::new();
@@ -1552,7 +1615,8 @@ async fn ssr_render_template_rejects_deeply_nested_props_and_renders_shallow_pro
 
   use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
   use cordis_core::Context;
-  use cordis_package_wasm::{RenderTemplateRequest, RenderTemplateResponse};
+  use cordis_package_sdk::services::ssr::RenderTemplateRequest;
+  use cordis_package_sdk::services::ssr::RenderTemplateResponse;
   use cordis_template::{TemplateConfig, TemplateService, TemplateValue};
 
   let ctx = Context::new();
@@ -1591,10 +1655,15 @@ async fn ssr_render_template_rejects_deeply_nested_props_and_renders_shallow_pro
 async fn ssr_bridge_repeated_register_unregister_cycles_and_fiber_disposal() {
   use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
   use cordis_core::Context;
-  use cordis_package_wasm::{
-    RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest, RegisterSlotProviderResponse, SlotProviderSource, UnregisterHeadHookRequest, UnregisterHeadHookResponse,
-    UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
-  };
+  use cordis_package_sdk::services::ssr::RegisterHeadHookRequest;
+  use cordis_package_sdk::services::ssr::RegisterHeadHookResponse;
+  use cordis_package_sdk::services::ssr::RegisterSlotProviderRequest;
+  use cordis_package_sdk::services::ssr::RegisterSlotProviderResponse;
+  use cordis_package_sdk::services::ssr::SlotProviderSource;
+  use cordis_package_sdk::services::ssr::UnregisterHeadHookRequest;
+  use cordis_package_sdk::services::ssr::UnregisterHeadHookResponse;
+  use cordis_package_sdk::services::ssr::UnregisterSlotProviderRequest;
+  use cordis_package_sdk::services::ssr::UnregisterSlotProviderResponse;
 
   let bridge = SsrBridge::new();
   let rpc = ssr_rpc_service(bridge.clone());
@@ -1666,7 +1735,8 @@ async fn ssr_render_template_enforces_template_namespace_bounds() {
 
   use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
   use cordis_core::Context;
-  use cordis_package_wasm::{RenderTemplateRequest, RenderTemplateResponse};
+  use cordis_package_sdk::services::ssr::RenderTemplateRequest;
+  use cordis_package_sdk::services::ssr::RenderTemplateResponse;
   use cordis_template::{TemplateConfig, TemplateInterceptMeta, TemplateService, TemplateValue};
 
   let root_ctx = Context::new();
@@ -1720,10 +1790,16 @@ async fn ssr_render_template_enforces_template_namespace_bounds() {
 async fn ssr_bridge_rejects_reentrant_render_fragment_immediately() {
   use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
   use cordis_core::{Component, Context, FiberOptions, FiberSnapshot, Inject};
-  use cordis_package_wasm::{
-    RegisterHeadHookRequest, RegisterSlotProviderRequest, RenderFragmentRequest, RenderFragmentResponse, SERVICE_SSR, SlotProviderSource, SsrFragmentBody, SsrHeadElement, SsrHtmlNode,
-    WasmPluginConfig, WasmPluginLoader, WasmResourceLimits, WasmTrustPolicy,
-  };
+  use cordis_package_sdk::SERVICE_SSR;
+  use cordis_package_sdk::services::ssr::FragmentBody as SsrFragmentBody;
+  use cordis_package_sdk::services::ssr::HeadElement as SsrHeadElement;
+  use cordis_package_sdk::services::ssr::HtmlNode as SsrHtmlNode;
+  use cordis_package_sdk::services::ssr::RegisterHeadHookRequest;
+  use cordis_package_sdk::services::ssr::RegisterSlotProviderRequest;
+  use cordis_package_sdk::services::ssr::RenderFragmentRequest;
+  use cordis_package_sdk::services::ssr::RenderFragmentResponse;
+  use cordis_package_sdk::services::ssr::SlotProviderSource;
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmResourceLimits, WasmTrustPolicy};
 
   fn build_reentrant_plugin_wasm(reg_method: &str, reg_payload: &[u8], next_slot: Option<&str>, head_mode: bool) -> Vec<u8> {
     let ok_leaf = encode_postcard(&"LEAF".to_owned()).unwrap();
@@ -1854,19 +1930,45 @@ async fn ssr_bridge_rejects_reentrant_render_fragment_immediately() {
   let reg_leaf = encode_postcard(&RegisterSlotProviderRequest { slot_name: "slot_leaf".into(), priority: 0, source: SlotProviderSource::Event("render".into()) }).unwrap();
   let reg_head = encode_postcard(&RegisterHeadHookRequest { priority: 0, event_name: "head".into() }).unwrap();
 
-  let outer_comp = loader.into_component(
-    loader.compile_bytes_async("ssr-outer", build_reentrant_plugin_wasm("register_slot_provider", &reg_outer, Some("slot_leaf"), false)).await.expect("compile outer"),
-    Inject::from_names([SERVICE_SSR]),
-  );
-  let leaf_comp: Component = loader.into_component_with_observer(
-    loader.compile_bytes_async("ssr-leaf", build_reentrant_plugin_wasm("register_slot_provider", &reg_leaf, None, false)).await.expect("compile leaf"),
-    Inject::from_names([SERVICE_SSR]),
-    Some(leaf_obs.clone()),
-  );
-  let head_comp = loader.into_component(
-    loader.compile_bytes_async("ssr-head", build_reentrant_plugin_wasm("register_head_hook", &reg_head, Some("slot_leaf"), true)).await.expect("compile head"),
-    Inject::from_names([SERVICE_SSR]),
-  );
+  let outer_comp = loader
+    .into_component(
+      loader
+        .compile(
+          cordis_package_wasm::WasmSource::Bytes { name: ("ssr-outer").into(), bytes: (build_reentrant_plugin_wasm("register_slot_provider", &reg_outer, Some("slot_leaf"), false)) },
+          cordis_package_wasm::CompileOptions::default(),
+        )
+        .await
+        .map(|o| o.unwrap())
+        .expect("compile outer"),
+      cordis_package_wasm::ComponentOptions { inject: Inject::from_names([SERVICE_SSR]), ..cordis_package_wasm::ComponentOptions::default() },
+    )
+    .unwrap();
+  let leaf_comp: Component = loader
+    .into_component(
+      loader
+        .compile(
+          cordis_package_wasm::WasmSource::Bytes { name: ("ssr-leaf").into(), bytes: (build_reentrant_plugin_wasm("register_slot_provider", &reg_leaf, None, false)) },
+          cordis_package_wasm::CompileOptions::default(),
+        )
+        .await
+        .map(|o| o.unwrap())
+        .expect("compile leaf"),
+      cordis_package_wasm::ComponentOptions { inject: Inject::from_names([SERVICE_SSR]), manifest: None, observer: Some(leaf_obs.clone()) },
+    )
+    .unwrap();
+  let head_comp = loader
+    .into_component(
+      loader
+        .compile(
+          cordis_package_wasm::WasmSource::Bytes { name: ("ssr-head").into(), bytes: (build_reentrant_plugin_wasm("register_head_hook", &reg_head, Some("slot_leaf"), true)) },
+          cordis_package_wasm::CompileOptions::default(),
+        )
+        .await
+        .map(|o| o.unwrap())
+        .expect("compile head"),
+      cordis_package_wasm::ComponentOptions { inject: Inject::from_names([SERVICE_SSR]), ..cordis_package_wasm::ComponentOptions::default() },
+    )
+    .unwrap();
 
   let f_outer = ctx.components().use_component_with(outer_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount outer");
   let f_leaf = ctx.components().use_component_with(leaf_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount leaf");
@@ -1902,10 +2004,15 @@ async fn ssr_bridge_rejects_reentrant_render_fragment_immediately() {
 async fn secondary_prewarm_apply_deduplicates_ssr_server_and_timer_registrations() {
   use cordis_cli::wasm_bridges::{ServerRouteRegistry, SsrBridge, VariablesStore, server_rpc_service, ssr_rpc_service, timer_rpc_service};
   use cordis_core::{Component, Context, FiberOptions, FiberSnapshot};
-  use cordis_package_wasm::{
-    RegisterHeadHookRequest, RegisterRouteRequest, RegisterSlotProviderRequest, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, ScheduleTimerRequest, SlotProviderSource, WasmPluginConfig,
-    WasmPluginLoader, WasmResourceLimits, WasmTrustPolicy,
-  };
+  use cordis_package_sdk::SERVICE_SERVER;
+  use cordis_package_sdk::SERVICE_SSR;
+  use cordis_package_sdk::SERVICE_TIMER;
+  use cordis_package_sdk::services::server::RegisterRouteRequest;
+  use cordis_package_sdk::services::ssr::RegisterHeadHookRequest;
+  use cordis_package_sdk::services::ssr::RegisterSlotProviderRequest;
+  use cordis_package_sdk::services::ssr::SlotProviderSource;
+  use cordis_package_sdk::services::timer::ScheduleTimerRequest;
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmResourceLimits, WasmTrustPolicy};
 
   let head_req = encode_postcard(&RegisterHeadHookRequest { priority: 5, event_name: "on_head".into() }).unwrap();
   let slot_req = encode_postcard(&RegisterSlotProviderRequest { slot_name: "banner".into(), priority: 1, source: SlotProviderSource::Text("hello".into()) }).unwrap();
@@ -2033,8 +2140,12 @@ async fn secondary_prewarm_apply_deduplicates_ssr_server_and_timer_registrations
   man.allowed_events.insert("tick".into());
   let loader =
     WasmPluginLoader::new(limits).expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_inject([SERVICE_SSR, SERVICE_SERVER, SERVICE_TIMER]).with_allowed_events(["tick"]);
-  let compiled = loader.compile_bytes_async("prewarm-dedup", wasm).await.expect("compile");
-  let comp: Component = loader.into_component_with_manifest(compiled, &man, None).expect("component");
+  let compiled = loader
+    .compile(cordis_package_wasm::WasmSource::Bytes { name: ("prewarm-dedup").into(), bytes: (wasm) }, cordis_package_wasm::CompileOptions::default())
+    .await
+    .map(|o| o.unwrap())
+    .expect("compile");
+  let comp: Component = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(man.clone()), observer: None }).expect("component");
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount");
   assert_eq!(fiber.settle().await, FiberSnapshot::Active, "secondary prewarm apply must deduplicate instead of hitting per-plugin quotas");
 
@@ -2065,7 +2176,10 @@ async fn declarative_template_intercepts_and_injects_confine_wasm_plugins_and_re
   use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
   use cordis_core::{Component, Context, EffectOutput};
   use cordis_fs::{Fs, FsProvider, LocalFs};
-  use cordis_package_wasm::{RenderTemplateRequest, RenderTemplateResponse, SERVICE_SSR, WasmPluginLoader, WasmResourceProfile, WasmRpcService, WasmTrustPolicy};
+  use cordis_package_sdk::SERVICE_SSR;
+  use cordis_package_sdk::services::ssr::RenderTemplateRequest;
+  use cordis_package_sdk::services::ssr::RenderTemplateResponse;
+  use cordis_package_wasm::{WasmPluginLoader, WasmResourceProfile, WasmRpcService, WasmTrustPolicy};
   use cordis_template::{TemplateConfig, TemplateInterceptMeta, TemplateService};
   use url::Url;
 
@@ -2401,7 +2515,9 @@ async fn wasm_fs_scope_confines_policy_rejects_symlink_fs_root_and_does_not_cach
   use crate::common::TempDir;
   use cordis_cli::wasm_bridges::{WasmFsScope, fs_rpc_service};
   use cordis_fs::{Fs, FsProvider, LocalFs};
-  use cordis_package_wasm::{FsMkdirRequest, FsWriteFileRequest, WasmResourceLimits, WasmRpcCallerContext};
+  use cordis_package_sdk::fs::MkdirRequest as FsMkdirRequest;
+  use cordis_package_sdk::fs::WriteFileRequest as FsWriteFileRequest;
+  use cordis_package_wasm::{WasmResourceLimits, WasmRpcCallerContext};
   use url::Url;
 
   let dir = TempDir::new("wasm-fs-confinement");
@@ -2436,7 +2552,7 @@ async fn wasm_fs_scope_confines_policy_rejects_symlink_fs_root_and_does_not_cach
   let limits = WasmResourceLimits::default();
   let lazy_caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits).with_fs_root(Some("swapped_lazy".into()));
   // First call fails (stat on missing file) without caching the uncanonicalized sub-scope.
-  let _ = rpc.call_with_context(&lazy_caller, "stat", encode_postcard(&cordis_package_wasm::FsStatRequest { path: "missing.txt".into() }).unwrap()).await;
+  let _ = rpc.call_with_context(&lazy_caller, "stat", encode_postcard(&cordis_package_sdk::fs::StatRequest { path: "missing.txt".into() }).unwrap()).await;
   // Now replace swapped_lazy with a symlink pointing outside; because it wasn't cached, the next call must reject it!
   symlink(&outside_dir, ws_dir.join("swapped_lazy")).unwrap();
   let write_err = rpc.call_with_context(&lazy_caller, "write_file", encode_postcard(&FsWriteFileRequest { path: "pwn.txt".into(), data: b"x".to_vec() }).unwrap()).await;
@@ -2469,7 +2585,7 @@ async fn ssr_render_template_offloads_to_blocking_pool_and_redacts_all_error_var
 
   use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
   use cordis_core::Context;
-  use cordis_package_wasm::RenderTemplateRequest;
+  use cordis_package_sdk::services::ssr::RenderTemplateRequest;
   use cordis_template::{TemplateConfig, TemplateService, TemplateValue};
 
   let ctx = Context::new();
@@ -2549,7 +2665,10 @@ async fn optional_template_inject_starts_when_absent_confines_wasm_when_present_
   use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
   use cordis_core::{Component, Context, EffectOutput};
   use cordis_fs::{Fs, FsProvider, LocalFs};
-  use cordis_package_wasm::{RenderTemplateRequest, RenderTemplateResponse, SERVICE_SSR, WasmPluginLoader, WasmResourceProfile, WasmRpcService, WasmTrustPolicy};
+  use cordis_package_sdk::SERVICE_SSR;
+  use cordis_package_sdk::services::ssr::RenderTemplateRequest;
+  use cordis_package_sdk::services::ssr::RenderTemplateResponse;
+  use cordis_package_wasm::{WasmPluginLoader, WasmResourceProfile, WasmRpcService, WasmTrustPolicy};
   use cordis_template::{TemplateConfig, TemplateService};
   use url::Url;
 
@@ -2794,7 +2913,9 @@ async fn native_runtime_fs_root_ceiling_confines_std_fs_and_denies_escapes_or_om
 
   use cordis_cli::WorkerConfig;
   use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
-  use cordis_package_wasm::{FsReadFileRequest, FsReadFileResponse, WasmRpcService};
+  use cordis_package_sdk::fs::ReadFileRequest as FsReadFileRequest;
+  use cordis_package_sdk::fs::ReadFileResponse as FsReadFileResponse;
+  use cordis_package_wasm::WasmRpcService;
 
   // Real WASM component whose `apply` registers `svc_name` via `host::provide` and whose
   // `on-call` forwards `(service="std:fs", method="read_file", payload)` to `host::call`.
@@ -2928,7 +3049,8 @@ async fn ssr_render_template_redacts_cancelled_and_cancels_blocking_task_on_drop
   use std::collections::HashMap;
 
   use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
-  use cordis_package_wasm::{RenderTemplateRequest, RenderTemplateResponse};
+  use cordis_package_sdk::services::ssr::RenderTemplateRequest;
+  use cordis_package_sdk::services::ssr::RenderTemplateResponse;
   use cordis_template::{SourceSpan, TemplateConfig, TemplateError, TemplateService, TemplateValue, VmErrorKind};
 
   // 1. Verify centralized TemplateError::redacted_message() for Cancelled.

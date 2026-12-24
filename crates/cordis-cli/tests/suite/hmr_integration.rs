@@ -35,8 +35,15 @@ fn write_wasm_atomic(path: &Path, bytes: &[u8]) {
 }
 
 async fn load_comp(loader: &WasmPluginLoader, path: &Path, man: &WasmPluginManifest, obs: Option<WasmPluginObserver>) -> Component {
-  let compiled = loader.compile_file_with_manifest_async(path, man).await.expect("compile wasm");
-  loader.into_component_with_manifest(compiled, man, obs).expect("into_component")
+  let compiled = loader
+    .compile(
+      cordis_package_wasm::WasmSource::File(std::path::PathBuf::from(path)),
+      cordis_package_wasm::CompileOptions { manifest: Some((man).clone()), ..cordis_package_wasm::CompileOptions::default() },
+    )
+    .await
+    .map(|o| o.unwrap())
+    .expect("compile wasm");
+  loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some((man).clone()), observer: obs }).expect("into_component")
 }
 
 async fn mount_comp(ctx: &Context, comp: Component) {
@@ -640,14 +647,15 @@ async fn loopback_security_obfuscated_ips_referer_and_sec_fetch_site() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_ml_dsa_65_reload_strict_and_tamper_rejection() {
   use cordis_integrity::MlDsa65Keypair;
-  use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore};
+  use cordis_integrity::TrustStore;
+  use cordis_package_wasm::{encode_wasm_envelope, sign_wasm_artifact};
 
   let dir = TempDir::new("signed-hmr");
   let wasm_path = dir.path().join("signed.wasm");
-  let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+  let sig_path = cordis_package_wasm::wasm_signature_sidecar_path(&wasm_path);
 
   let kp = MlDsa65Keypair::generate().expect("generate ML-DSA-65 keypair");
-  let store = WasmTrustStore::new().with_key(kp.public_key().clone());
+  let store = TrustStore::new().with_key(kp.public_key().clone());
   let loader = WasmPluginLoader::with_defaults().expect("loader").with_trust_store(store).with_trust_policy(WasmTrustPolicy::Strict);
 
   let v1 = encode_postcard(&PluginVersion { version: "v1".into(), build: 1 }).unwrap();
@@ -658,8 +666,8 @@ async fn signed_ml_dsa_65_reload_strict_and_tamper_rejection() {
   let wasm_v3 = build_static_plugin_wasm(&v3, b"e3");
 
   let sign_to = |bytes: &[u8], out: &Path| {
-    let env = WasmSignatureEnvelope::sign(kp.secret_key(), bytes, Some("signed".into())).expect("sign wasm");
-    std::fs::write(out, env.to_postcard().expect("encode sig")).unwrap();
+    let env = sign_wasm_artifact(kp.secret_key(), bytes, Some("signed".into()), None).expect("sign wasm");
+    std::fs::write(out, encode_wasm_envelope(&env).expect("encode sig")).unwrap();
   };
 
   std::fs::write(&wasm_path, &wasm_v1).unwrap();
@@ -669,8 +677,10 @@ async fn signed_ml_dsa_65_reload_strict_and_tamper_rejection() {
   let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
   let man = WasmPluginManifest::new("signed");
   let obs1 = WasmPluginObserver::new();
-  let compiled1 = loader.compile_file_async(&wasm_path).await.expect("compile signed wasm");
-  let comp1 = loader.into_component_with_manifest(compiled1, &man, Some(obs1.clone())).expect("into_component");
+  let compiled1 =
+    loader.compile(cordis_package_wasm::WasmSource::File(std::path::PathBuf::from(&wasm_path)), cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).expect("compile signed wasm");
+  let comp1 =
+    loader.into_component(compiled1, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(man.clone()), observer: Some(obs1.clone()) }).expect("into_component");
   hmr.register(&wasm_path, comp1.clone(), man, Some(obs1)).unwrap();
   mount_comp(&ctx, comp1.clone()).await;
 
@@ -987,19 +997,20 @@ async fn wasm_hmr_burst_overflow_recovers_with_full_reload_and_plugin_sweep() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wasm_sig_sidecar_change_or_removal_forces_reverification_with_unchanged_wasm() {
   use cordis_integrity::MlDsa65Keypair;
-  use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore};
+  use cordis_integrity::TrustStore;
+  use cordis_package_wasm::{encode_wasm_envelope, sign_wasm_artifact};
 
   let dir = TempDir::new("sig-only-reverify");
   let wasm_path = dir.path().join("plugin.wasm");
-  let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+  let sig_path = cordis_package_wasm::wasm_signature_sidecar_path(&wasm_path);
 
   let kp = MlDsa65Keypair::generate().expect("generate ML-DSA-65 keypair");
-  let store = WasmTrustStore::new().with_key(kp.public_key().clone());
+  let store = TrustStore::new().with_key(kp.public_key().clone());
   let loader = WasmPluginLoader::with_defaults().expect("loader").with_trust_store(store).with_trust_policy(WasmTrustPolicy::Strict);
 
   let payload = encode_postcard(&PluginVersion { version: "v1".into(), build: 1 }).unwrap();
   let wasm_bytes = build_static_plugin_wasm(&payload, b"ev1");
-  let valid_sig = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("plugin".into())).expect("sign wasm").to_postcard().expect("encode sig");
+  let valid_sig = encode_wasm_envelope(&sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("plugin".into()), None).expect("sign wasm")).expect("encode sig");
 
   std::fs::write(&wasm_path, &wasm_bytes).unwrap();
   std::fs::write(&sig_path, &valid_sig).unwrap();
@@ -1008,8 +1019,9 @@ async fn wasm_sig_sidecar_change_or_removal_forces_reverification_with_unchanged
   let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
   let man = WasmPluginManifest::new("plugin");
   let obs = WasmPluginObserver::new();
-  let compiled = loader.compile_file_async(&wasm_path).await.expect("compile signed wasm");
-  let comp = loader.into_component_with_manifest(compiled, &man, Some(obs.clone())).expect("into_component");
+  let compiled =
+    loader.compile(cordis_package_wasm::WasmSource::File(std::path::PathBuf::from(&wasm_path)), cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).expect("compile signed wasm");
+  let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(man.clone()), observer: Some(obs.clone()) }).expect("into_component");
   hmr.register(&wasm_path, comp.clone(), man, Some(obs)).unwrap();
   mount_comp(&ctx, comp).await;
 
@@ -1077,12 +1089,13 @@ async fn wasm_sig_sidecar_change_or_removal_forces_reverification_with_unchanged
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manifest_name() {
+  use cordis_integrity::TrustStore;
   use cordis_integrity::{MlDsa65Keypair, blake3_hash};
-  use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore};
+  use cordis_package_wasm::{encode_wasm_envelope, sign_wasm_artifact};
 
   let dir = TempDir::new("strict-manifest-checks");
   let kp = MlDsa65Keypair::generate().expect("generate ML-DSA-65 keypair");
-  let store = WasmTrustStore::new().with_key(kp.public_key().clone());
+  let store = TrustStore::new().with_key(kp.public_key().clone());
   let strict_loader = WasmPluginLoader::with_defaults().expect("strict loader").with_trust_store(store).with_trust_policy(WasmTrustPolicy::Strict);
   let permissive_loader = test_loader();
 
@@ -1091,9 +1104,9 @@ async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manife
 
   // 1. Valid sidecar-signed plugin whose manifest.name differs from the .wasm filename reloads in Strict mode.
   let renamed_path = dir.path().join("artifact_file.wasm");
-  let renamed_sig_path = WasmSignatureEnvelope::sidecar_path_for(&renamed_path);
+  let renamed_sig_path = cordis_package_wasm::wasm_signature_sidecar_path(&renamed_path);
   let renamed_man = WasmPluginManifest::new("custom-manifest-name");
-  let sig_v1 = WasmSignatureEnvelope::sign(kp.secret_key(), &v1_bytes, Some("custom-manifest-name".into())).expect("sign v1").to_postcard().expect("encode sig v1");
+  let sig_v1 = encode_wasm_envelope(&sign_wasm_artifact(kp.secret_key(), &v1_bytes, Some("custom-manifest-name".into()), None).expect("sign v1")).expect("encode sig v1");
   std::fs::write(&renamed_path, &v1_bytes).unwrap();
   std::fs::write(&renamed_sig_path, &sig_v1).unwrap();
 
@@ -1104,7 +1117,7 @@ async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manife
   hmr.register(&renamed_path, comp1.clone(), renamed_man, Some(obs)).unwrap();
   mount_comp(&ctx, comp1.clone()).await;
 
-  let sig_v2 = WasmSignatureEnvelope::sign(kp.secret_key(), &v2_bytes, Some("custom-manifest-name".into())).expect("sign v2").to_postcard().expect("encode sig v2");
+  let sig_v2 = encode_wasm_envelope(&sign_wasm_artifact(kp.secret_key(), &v2_bytes, Some("custom-manifest-name".into()), None).expect("sign v2")).expect("encode sig v2");
   std::fs::write(&renamed_path, &v2_bytes).unwrap();
   std::fs::write(&renamed_sig_path, &sig_v2).unwrap();
 
@@ -1148,8 +1161,8 @@ async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manife
 
   // 2. Unsigned manifest with policy overrides must be rejected in Strict mode even with a valid sidecar.
   let override_path = dir.path().join("override_plugin.wasm");
-  let override_sig_path = WasmSignatureEnvelope::sidecar_path_for(&override_path);
-  let override_sig = WasmSignatureEnvelope::sign(kp.secret_key(), &v1_bytes, Some("override_plugin".into())).expect("sign override").to_postcard().expect("encode override sig");
+  let override_sig_path = cordis_package_wasm::wasm_signature_sidecar_path(&override_path);
+  let override_sig = encode_wasm_envelope(&sign_wasm_artifact(kp.secret_key(), &v1_bytes, Some("override_plugin".into()), None).expect("sign override")).expect("encode override sig");
   std::fs::write(&override_path, &v1_bytes).unwrap();
   std::fs::write(&override_sig_path, &override_sig).unwrap();
 
@@ -1167,8 +1180,8 @@ async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manife
 
   // 3. expected_blake3 mismatch must be rejected on strict reload.
   let blake3_path = dir.path().join("pinned_blake3.wasm");
-  let blake3_sig_path = WasmSignatureEnvelope::sidecar_path_for(&blake3_path);
-  let blake3_sig_v1 = WasmSignatureEnvelope::sign(kp.secret_key(), &v1_bytes, Some("pinned_blake3".into())).expect("sign blake3 v1").to_postcard().expect("encode blake3 sig v1");
+  let blake3_sig_path = cordis_package_wasm::wasm_signature_sidecar_path(&blake3_path);
+  let blake3_sig_v1 = encode_wasm_envelope(&sign_wasm_artifact(kp.secret_key(), &v1_bytes, Some("pinned_blake3".into()), None).expect("sign blake3 v1")).expect("encode blake3 sig v1");
   std::fs::write(&blake3_path, &v1_bytes).unwrap();
   std::fs::write(&blake3_sig_path, &blake3_sig_v1).unwrap();
 
@@ -1177,7 +1190,7 @@ async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manife
   hmr.register(&blake3_path, blake3_comp.clone(), blake3_man, None).unwrap();
   mount_comp(&ctx, blake3_comp.clone()).await;
 
-  let blake3_sig_v2 = WasmSignatureEnvelope::sign(kp.secret_key(), &v2_bytes, Some("pinned_blake3".into())).expect("sign blake3 v2").to_postcard().expect("encode blake3 sig v2");
+  let blake3_sig_v2 = encode_wasm_envelope(&sign_wasm_artifact(kp.secret_key(), &v2_bytes, Some("pinned_blake3".into()), None).expect("sign blake3 v2")).expect("encode blake3 sig v2");
   std::fs::write(&blake3_path, &v2_bytes).unwrap();
   std::fs::write(&blake3_sig_path, &blake3_sig_v2).unwrap();
 
@@ -1187,8 +1200,8 @@ async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manife
 
   // 4. expected_sha256 mismatch must be rejected on strict reload.
   let sha_path = dir.path().join("pinned_sha256.wasm");
-  let sha_sig_path = WasmSignatureEnvelope::sidecar_path_for(&sha_path);
-  let sha_sig = WasmSignatureEnvelope::sign(kp.secret_key(), &v1_bytes, Some("pinned_sha256".into())).expect("sign sha").to_postcard().expect("encode sha sig");
+  let sha_sig_path = cordis_package_wasm::wasm_signature_sidecar_path(&sha_path);
+  let sha_sig = encode_wasm_envelope(&sign_wasm_artifact(kp.secret_key(), &v1_bytes, Some("pinned_sha256".into()), None).expect("sign sha")).expect("encode sha sig");
   std::fs::write(&sha_path, &v1_bytes).unwrap();
   std::fs::write(&sha_sig_path, &sha_sig).unwrap();
 
@@ -1250,21 +1263,22 @@ async fn register_seeds_initial_digest_and_skips_unchanged_watch_event() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wasm_sig_unchanged_rewrite_skips_and_changed_sig_reloads() {
   use cordis_integrity::MlDsa65Keypair;
-  use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore};
+  use cordis_integrity::TrustStore;
+  use cordis_package_wasm::{encode_wasm_envelope, sign_wasm_artifact};
 
   let dir = TempDir::new("sig-digest-dedup");
   let wasm_path = dir.path().join("signed.wasm");
-  let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+  let sig_path = cordis_package_wasm::wasm_signature_sidecar_path(&wasm_path);
 
   let kp1 = MlDsa65Keypair::generate().expect("generate keypair 1");
   let kp2 = MlDsa65Keypair::generate().expect("generate keypair 2");
-  let store = WasmTrustStore::new().with_key(kp1.public_key().clone()).with_key(kp2.public_key().clone());
+  let store = TrustStore::new().with_key(kp1.public_key().clone()).with_key(kp2.public_key().clone());
   let loader = WasmPluginLoader::with_defaults().expect("loader").with_trust_store(store).with_trust_policy(WasmTrustPolicy::Strict);
 
   let payload = encode_postcard(&PluginVersion { version: "v1".into(), build: 1 }).unwrap();
   let wasm_bytes = build_static_plugin_wasm(&payload, b"ev1");
-  let sig1 = WasmSignatureEnvelope::sign(kp1.secret_key(), &wasm_bytes, Some("signed".into())).expect("sign 1").to_postcard().expect("encode sig 1");
-  let sig2 = WasmSignatureEnvelope::sign(kp2.secret_key(), &wasm_bytes, Some("signed".into())).expect("sign 2").to_postcard().expect("encode sig 2");
+  let sig1 = encode_wasm_envelope(&sign_wasm_artifact(kp1.secret_key(), &wasm_bytes, Some("signed".into()), None).expect("sign 1")).expect("encode sig 1");
+  let sig2 = encode_wasm_envelope(&sign_wasm_artifact(kp2.secret_key(), &wasm_bytes, Some("signed".into()), None).expect("sign 2")).expect("encode sig 2");
   assert_ne!(sig1, sig2);
 
   std::fs::write(&wasm_path, &wasm_bytes).unwrap();
@@ -1805,7 +1819,7 @@ async fn wasm_hmr_declarative_reload_preserves_overrides_inject_and_enforces_pol
   use cordis_cli::runtime::include::{ComponentMap, Include, IncludeConfig};
   use cordis_fs::{Fs, LocalFs};
   use cordis_integrity::MlDsa65Keypair;
-  use cordis_package_wasm::{WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmWasiPolicy, sign_manifest_ml_dsa_65_signature};
+  use cordis_package_wasm::{WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmWasiPolicy, sign_wasm_artifact};
   use url::Url;
 
   let dir = TempDir::new("hmr-decl-reload");
@@ -1863,7 +1877,7 @@ async fn wasm_hmr_declarative_reload_preserves_overrides_inject_and_enforces_pol
   let mut signed_sc = WasmPluginManifest::new("plug");
   signed_sc.allowed_events.insert("ev1".into());
   let wasm_v2_bytes = std::fs::read(&wasm_path).unwrap();
-  signed_sc.signature = Some(sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm_v2_bytes, &signed_sc).unwrap());
+  signed_sc.signature = Some(sign_wasm_artifact(kp.secret_key(), &wasm_v2_bytes, Some(signed_sc.name.clone()), Some(&signed_sc)).unwrap());
   std::fs::write(&sidecar_path, encode_postcard(&signed_sc).unwrap()).unwrap();
   let ev_signed = hmr.reload_path(&wasm_path).await;
   assert!(matches!(ev_signed, ReloadEvent::Failed { .. }), "signed sidecar mismatch must fail reload, got: {ev_signed:?}");
@@ -1896,8 +1910,16 @@ async fn wasm_hmr_declarative_reload_preserves_overrides_inject_and_enforces_pol
   let direct_path = dir.path().join("direct.wasm");
   std::fs::write(&direct_path, build_static_plugin_wasm(b"d1", b"ev1")).unwrap();
   let direct_man = WasmPluginManifest::new("direct");
-  let compiled = loader.compile_file_with_manifest_async(&direct_path, &direct_man).await.unwrap();
-  let direct_comp = loader.into_component_with_manifest(compiled, &direct_man, None).unwrap().with_inject(["std:custom"]);
+  let compiled = loader
+    .compile(
+      cordis_package_wasm::WasmSource::File(std::path::PathBuf::from(&direct_path)),
+      cordis_package_wasm::CompileOptions { manifest: Some(direct_man.clone()), ..cordis_package_wasm::CompileOptions::default() },
+    )
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
+  let direct_comp =
+    loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(direct_man.clone()), observer: None }).unwrap().with_inject(["std:custom"]);
   let direct_fiber = ctx.components().use_component_with(direct_comp.clone(), Arc::new(WasmPluginConfig::default()), FiberOptions::default()).unwrap();
   direct_fiber.settle().await;
   hmr.register(&direct_path, direct_comp, direct_man, None).unwrap();

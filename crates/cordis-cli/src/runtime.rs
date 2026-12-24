@@ -3803,8 +3803,8 @@ pub mod include {
       use cordis_integrity::{Blake3Hash, IntegrityError, IntegrityLedger};
       use cordis_package_wasm::wasm_policy::{is_wasm_path, strip_query_and_fragment};
       use cordis_package_wasm::{
-        WasmConfigEntry, WasmConfigField, WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmConfigValue, WasmManifestLimits, WasmManifestSignature, WasmPluginAbiVersion,
-        WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceProfile, WasmWasiPolicy, parse_blake3_hex, parse_sha256_hex,
+        CompileOptions, ComponentOptions, WasmConfigEntry, WasmConfigField, WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmConfigValue, WasmManifestLimits, WasmPluginAbiVersion,
+        WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceProfile, WasmSignedEnvelope, WasmSource, WasmWasiPolicy, parse_blake3_hex, parse_sha256_hex,
       };
       use cordis_spec::ConfigValue;
       use url::Url;
@@ -3975,7 +3975,7 @@ pub mod include {
         #[serde(default, alias = "configSchema")]
         config_schema: Option<ConfigSchemaRaw>,
         #[serde(default)]
-        signature: Option<WasmManifestSignature>,
+        signature: Option<WasmSignedEnvelope>,
         #[serde(default, alias = "expected_blake3")]
         blake3: Option<String>,
         #[serde(default, alias = "expected_sha256")]
@@ -4352,14 +4352,21 @@ pub mod include {
             if is_decl_disabled(&cur) {
               return Ok(EffectOutput::None);
             }
-            let compiled = loader.compile_file_with_manifest_async(path, manifest).await.map_err(|e| cerr(format!("WASM_COMPILE_FAILED: {e}")))?;
+            let compiled = loader
+              .compile(WasmSource::File(path.clone()), CompileOptions { manifest: Some((**manifest).clone()), ..CompileOptions::default() })
+              .await
+              .map_err(|e| cerr(format!("WASM_COMPILE_FAILED: {e}")))?
+              .ok_or_else(|| cerr("WASM_COMPILE_FAILED: unexpected cache skip"))?;
             let (digest, signer_key_id) = (compiled.digest(), compiled.signer_key_id());
             let wasm_cfg = match (compiled.abi_version(), cur.get("config")) {
               (WasmPluginAbiVersion::V1_0_0, Some(v)) => WasmPluginConfig::from_entries(&lower_config_value_to_entries(v)?).map_err(|e| cerr(format!("WASM_CONFIG_ENCODE_FAILED: {e}")))?,
               _ => WasmPluginConfig::empty(),
             };
             let observer = WasmPluginObserver::new();
-            let component = loader.into_component_with_manifest(compiled, manifest, Some(observer.clone())).map_err(|e| cerr(format!("WASM_POLICY_DENIED: {e}")))?.with_inject(child_inject.clone());
+            let component = loader
+              .into_component(compiled, ComponentOptions { manifest: Some((**manifest).clone()), observer: Some(observer.clone()), ..ComponentOptions::default() })
+              .map_err(|e| cerr(format!("WASM_POLICY_DENIED: {e}")))?
+              .with_inject(child_inject.clone());
             let child = ctx.use_component_with(component.clone(), Arc::new(wasm_cfg), FiberOptions::default())?;
             child.await_active().await?;
             let fid = ctx.fiber().id();
@@ -4947,18 +4954,19 @@ pub mod diagnostics {
     use crate::cli::{CORDIS_VERSION, CheckOptions, ConfigFormat, ConfigOptions, DoctorOptions, InfoOptions};
     use crate::runtime::config::{EnvLoadOptions, compiled_features, disabled_optional_features};
     use crate::runtime::include::{ResolvedConfig, dump_yaml, env_origins_for_path, lookup_winning_file, resolve_config_sync, validate_mode_name};
-    use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore, is_wasm_path, validate_wasm_component_header};
+    use cordis_integrity::TrustStore;
+    use cordis_package_wasm::{decode_wasm_envelope, is_wasm_path, validate_wasm_component_header, verify_wasm_envelope, wasm_signature_sidecar_path};
     use std::collections::{BTreeMap, HashMap, HashSet};
     use std::path::{Path, PathBuf};
 
-    pub fn load_trust_store_from_paths(paths: &[String], base: Option<&Path>) -> Result<WasmTrustStore, String> {
-      let mut store = WasmTrustStore::new();
+    pub fn load_trust_store_from_paths(paths: &[String], base: Option<&Path>) -> Result<TrustStore, String> {
+      let mut store = TrustStore::new();
       for raw in paths {
         let res = match base {
           Some(b) => crate::cli::internal::resolve_relative_path(b, raw),
           None => PathBuf::from(raw),
         };
-        store.extend_from(WasmTrustStore::load_from_path(&res).map_err(|e| format!("load trust key: {e}"))?);
+        store.extend_from(TrustStore::load_from_path(&res).map_err(|e| format!("load trust key: {e}"))?);
       }
       Ok(store)
     }
@@ -5344,9 +5352,9 @@ pub mod diagnostics {
           validate_wasm_component_header(Some(&p), &bytes).map_err(|e| format!("invalid WASM component header: {e}"))?;
           if let Some(ref st) = store {
             let se = |e: &dyn std::fmt::Display| format!("signature verification failed: {e}");
-            let sb = read_bounded_bytes(&WasmSignatureEnvelope::sidecar_path_for(&p), MAX_SIGNATURE_FILE_BYTES).map_err(|e| se(&e))?;
-            let env = WasmSignatureEnvelope::from_postcard(&sb).map_err(|e| se(&e))?;
-            st.verify_envelope(&bytes, &env, None).map_err(|e| se(&e))?;
+            let sb = read_bounded_bytes(&wasm_signature_sidecar_path(&p), MAX_SIGNATURE_FILE_BYTES).map_err(|e| se(&e))?;
+            let env = decode_wasm_envelope(&sb).map_err(|e| se(&e))?;
+            verify_wasm_envelope(st, &bytes, &env, None, None).map_err(|e| se(&e))?;
             Ok("valid WASM component and signature")
           } else if unsigned {
             Ok("valid WASM component header (unsigned allowed)")
@@ -5414,7 +5422,9 @@ pub mod diagnostics {
 
       use cordis_integrity::codec::PostcardCodec;
       use cordis_integrity::{Blake3Hash, IntegrityLedger, LedgerCheckpoint, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, MlDsa65SecretKey, Zeroizing};
-      use cordis_package_wasm::{WasmSignatureEnvelope, decode_postcard, encode_postcard, validate_wasm_component_header};
+      use cordis_package_wasm::{
+        decode_postcard, decode_wasm_envelope, encode_postcard, encode_wasm_envelope, sign_wasm_artifact, validate_wasm_component_header, verify_wasm_envelope, wasm_signature_sidecar_path,
+      };
       use serde::{Deserialize, Serialize};
 
       use super::resolve_wit_contract;
@@ -5570,10 +5580,10 @@ pub mod diagnostics {
         validate_secret_key_permissions(sk_path)?;
         let (bytes, sk) = (read_valid_wasm(&wp)?, load_secret_key(sk_path)?);
         let plugin_name = resolve_wasm_signing_plugin_name(&wp, o.plugin_name.as_deref(), None).ok_or_else(|| "unable to determine plugin name (pass --plugin-name)".to_string())?;
-        let env = WasmSignatureEnvelope::sign(&sk, &bytes, Some(plugin_name.clone())).map_err(|e| em("sign failed", e))?;
-        let sp = o.out_path.as_ref().map_or_else(|| WasmSignatureEnvelope::sidecar_path_for(&wp), PathBuf::from);
-        write_file_atomic(&sp, &env.to_postcard().map_err(|e| e.to_string())?, "signature")?;
-        let (digest, signer_key_id) = (env.artifact_digest, env.key_id);
+        let env = sign_wasm_artifact(&sk, &bytes, Some(plugin_name.clone()), None).map_err(|e| em("sign failed", e))?;
+        let sp = o.out_path.as_ref().map_or_else(|| wasm_signature_sidecar_path(&wp), PathBuf::from);
+        write_file_atomic(&sp, &encode_wasm_envelope(&env).map_err(|e| e.to_string())?, "signature")?;
+        let (digest, signer_key_id) = (env.body.artifact_digest, env.key_id);
         Ok(SignWasmOutput { wasm_path: wp, signature_path: sp, digest, signer_key_id, plugin_name })
       }
 
@@ -5618,11 +5628,12 @@ pub mod diagnostics {
         }
         let wp = PathBuf::from(&o.wasm_path);
         let bytes = read_valid_wasm(&wp)?;
-        let sp = o.sig_path.as_ref().map_or_else(|| WasmSignatureEnvelope::sidecar_path_for(&wp), PathBuf::from);
+        let sp = o.sig_path.as_ref().map_or_else(|| wasm_signature_sidecar_path(&wp), PathBuf::from);
         let raw = read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES).map_err(|e| em("read sig", e))?;
-        let env = WasmSignatureEnvelope::from_postcard(&raw).map_err(|e| em("invalid sig", e))?;
-        load_trust_store_from_paths(&o.trust_keys, None)?.verify_envelope(&bytes, &env, o.plugin_name.as_deref()).map_err(|e| em("verify failed", e))?;
-        let (digest, signer_key_id, plugin_name) = (env.artifact_digest, env.key_id, env.plugin_name);
+        let env = decode_wasm_envelope(&raw).map_err(|e| em("invalid sig", e))?;
+        let store = load_trust_store_from_paths(&o.trust_keys, None)?;
+        verify_wasm_envelope(&store, &bytes, &env, o.plugin_name.as_deref(), None).map_err(|e| em("verify failed", e))?;
+        let (digest, signer_key_id, plugin_name) = (env.body.artifact_digest, env.key_id, env.body.plugin_name);
         Ok(VerifyWasmOutput { wasm_path: wp, signature_path: sp, digest, signer_key_id, plugin_name })
       }
 
@@ -6724,7 +6735,7 @@ pub mod worker {
         }
         pub fn as_rpc_service(&self) -> wasm::WasmRpcService {
           let inner = Arc::clone(&self.inner);
-          wasm::WasmRpcService::new_with_context(wasm::SERVICE_HTTP, move |caller, method, payload| {
+          wasm::WasmRpcService::new_with_context(cordis_package_sdk::SERVICE_HTTP, move |caller, method, payload| {
             let target = {
               let g = read(&inner);
               g.0.as_ref().map(|(_, s)| Arc::clone(s)).or_else(|| g.1.clone())
@@ -6767,7 +6778,7 @@ pub mod worker {
         let lt = logger.clone();
         pn(
           ctx,
-          wasm::SERVICE_LOGGER,
+          cordis_package_sdk::SERVICE_LOGGER,
           wasm_bridges::logger_rpc_service_with_sink(move |e| {
             let mut ch = if e.fields.is_empty() { lt.clone() } else { lt.child(e.fields.into_iter().map(|(k, v)| (k, LogValue::String(v)))) };
             if !e.target.trim().is_empty() {
@@ -6775,23 +6786,23 @@ pub mod worker {
             }
             let args = vec![e.message.into()];
             match e.level {
-              wasm::LogRpcLevel::Error => ch.error(args),
-              wasm::LogRpcLevel::Warn => ch.warn(args),
-              wasm::LogRpcLevel::Info => ch.info(args),
-              wasm::LogRpcLevel::Debug => ch.debug(args),
-              wasm::LogRpcLevel::Trace => ch.trace(args),
+              cordis_package_sdk::services::logger::LogLevel::Error => ch.error(args),
+              cordis_package_sdk::services::logger::LogLevel::Warn => ch.warn(args),
+              cordis_package_sdk::services::logger::LogLevel::Info => ch.info(args),
+              cordis_package_sdk::services::logger::LogLevel::Debug => ch.debug(args),
+              cordis_package_sdk::services::logger::LogLevel::Trace => ch.trace(args),
             }
           }),
         )?;
         let er = Arc::clone(&live_env);
         let env_svc = wasm_bridges::env_rpc_service_with_keys(allow, move |k| read(&er).get(k).cloned());
-        pn(ctx, wasm::SERVICE_ENV, env_svc)?;
-        pn(ctx, wasm::SERVICE_KV, wasm_bridges::kv_rpc_service(kv))?;
-        pn(ctx, wasm::SERVICE_VARIABLES, wasm_bridges::variables_rpc_service(variables))?;
+        pn(ctx, cordis_package_sdk::SERVICE_ENV, env_svc)?;
+        pn(ctx, cordis_package_sdk::SERVICE_KV, wasm_bridges::kv_rpc_service(kv))?;
+        pn(ctx, cordis_package_sdk::SERVICE_VARIABLES, wasm_bridges::variables_rpc_service(variables))?;
         #[cfg(feature = "server")]
-        pn(ctx, wasm::SERVICE_SERVER, wasm_bridges::server_rpc_service(route_registry.clone()))?;
+        pn(ctx, cordis_package_sdk::SERVICE_SERVER, wasm_bridges::server_rpc_service(route_registry.clone()))?;
         #[cfg(feature = "timer")]
-        pn(ctx, wasm::SERVICE_TIMER, wasm_bridges::timer_rpc_service(ctx.clone()))?;
+        pn(ctx, cordis_package_sdk::SERVICE_TIMER, wasm_bridges::timer_rpc_service(ctx.clone()))?;
         #[cfg(feature = "http")]
         let http_bridge = {
           let bridge = LateBindingHttpBridge::new();
@@ -6799,7 +6810,7 @@ pub mod worker {
             let pol = wasm_bridges::WasmHttpPolicy::default().with_allow_loopback(allow_loopback_http);
             bridge.set_fallback(Arc::new(wasm_bridges::http_client_rpc_service_with_policy(Arc::new(fb), pol)));
           }
-          pn(ctx, wasm::SERVICE_HTTP, bridge.as_rpc_service())?;
+          pn(ctx, cordis_package_sdk::SERVICE_HTTP, bridge.as_rpc_service())?;
           bridge
         };
         #[cfg(not(feature = "http"))]
@@ -6926,11 +6937,11 @@ pub mod worker {
           head.register_async_fn(move |info| {
             let br = hook_br.clone();
             let (path, title) = (info.path.clone(), info.title.clone());
-            async move { br.collect_head_elements(&path, &title).await.into_iter().map(cordis_ssr::IntoHtml::into_html).collect() }
+            async move { br.collect_head_elements(&path, &title).await.iter().map(|el| cordis_ssr::IntoHtml::into_html(wasm_bridges::ssr::SsrBridge::to_ssr_head_element(el))).collect() }
           });
           pn(&ctx, "std:ssr", head)?;
           pn(&ctx, SSR_BRIDGE_SERVICE, br.clone())?;
-          pn(&ctx, wasm::SERVICE_SSR, wasm_bridges::ssr_rpc_service(br))?;
+          pn(&ctx, cordis_package_sdk::SERVICE_SSR, wasm_bridges::ssr_rpc_service(br))?;
           Ok(EffectOutput::None)
         });
 
@@ -6990,11 +7001,11 @@ pub mod worker {
 
       use cordis_core::Context;
       use cordis_fs::{Fs, LocalFs, MountGuard, WatchFilter, WatchOptions, Watcher};
-      use cordis_integrity::{IntegrityLedger, MlDsa65PublicKey};
+      use cordis_integrity::{IntegrityLedger, MlDsa65PublicKey, TrustStore};
       use cordis_logger::{ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, Logger, LoggerService, RotationPolicy};
       use cordis_package_wasm::{
-        WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmResourceProfile, WasmTrustPolicy, WasmTrustStore, is_wasm_path,
-        read_regular_file_relative_bounded_io, verify_manifest_ml_dsa_65_signature,
+        WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmResourceProfile, WasmTrustPolicy, is_wasm_path,
+        read_regular_file_relative_bounded_io, verify_wasm_envelope,
       };
       use cordis_spec::ConfigValue;
       use tokio::net::UnixStream;
@@ -7099,7 +7110,7 @@ pub mod worker {
         }
       }
 
-      fn load_verified_sidecar(cfg_dir: &Path, canon_cfg_dir: Option<&Path>, raw: &str, trust_store: Option<&WasmTrustStore>) -> Option<WasmPluginManifest> {
+      fn load_verified_sidecar(cfg_dir: &Path, canon_cfg_dir: Option<&Path>, raw: &str, trust_store: Option<&TrustStore>) -> Option<WasmPluginManifest> {
         let store = trust_store?;
         let canon_dir = canon_cfg_dir?;
         let wp = crate::cli::internal::resolve_relative_path(cfg_dir, raw);
@@ -7119,11 +7130,11 @@ pub mod worker {
         }
         let anchor = cordis_fs::open_dir_nofollow(canon_dir).ok()?;
         let wasm_bytes = read_regular_file_relative_bounded_io(&anchor, rel_wasm, &wp, crate::cli::env::io::MAX_WASM_FILE_BYTES).ok()?;
-        verify_manifest_ml_dsa_65_signature(&wasm_bytes, &sidecar, sig, Some(store)).ok()?;
+        verify_wasm_envelope(store, &wasm_bytes, sig, None, Some(&sidecar)).ok()?;
         Some(sidecar)
       }
 
-      fn collect_verified_sidecars(config: &WorkerConfig, cfg_dir: &Path, effective_tree: &[ConfigValue], trust_store: Option<&WasmTrustStore>) -> Vec<(Option<String>, WasmPluginManifest)> {
+      fn collect_verified_sidecars(config: &WorkerConfig, cfg_dir: &Path, effective_tree: &[ConfigValue], trust_store: Option<&TrustStore>) -> Vec<(Option<String>, WasmPluginManifest)> {
         if trust_store.is_none() {
           return Vec::new();
         }
@@ -7494,7 +7505,7 @@ pub mod worker {
           ctx.provide_named("std:logger", Arc::new(logger.clone())).map_err(StartupError::boot)?;
           let wasm_fs = fs.with_intercept(cordis_fs::FsIntercept::allow(base_url.as_str(), cordis_fs::FsPermissionSet::ALL)).map_err(StartupError::boot)?;
           let fs_scope = crate::wasm_bridges::WasmFsScope::new(wasm_fs, base_url.clone()).map_err(StartupError::boot)?;
-          ctx.provide_named(cordis_package_wasm::SERVICE_FS, Arc::new(crate::wasm_bridges::fs_rpc_service(fs_scope))).map_err(StartupError::boot)?;
+          ctx.provide_named(cordis_package_sdk::SERVICE_FS, Arc::new(crate::wasm_bridges::fs_rpc_service(fs_scope))).map_err(StartupError::boot)?;
 
           let ienv: HashMap<String, String> = env_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
           let env_prefix = config.env.env_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned);
@@ -7513,7 +7524,7 @@ pub mod worker {
           let preloaded = Include::preload_config(&fs, &icfg).await.map_err(StartupError::boot)?;
 
           let trust_store = if !config.trust_keys.is_empty() || !extra_trust_keys.is_empty() {
-            let mut store = if config.trust_keys.is_empty() { WasmTrustStore::new() } else { load_trust_store_from_paths(&config.trust_keys, Some(&base_dir)).map_err(StartupError::boot)? };
+            let mut store = if config.trust_keys.is_empty() { TrustStore::new() } else { load_trust_store_from_paths(&config.trust_keys, Some(&base_dir)).map_err(StartupError::boot)? };
             for pk in extra_trust_keys {
               store = store.with_key(pk.clone());
             }

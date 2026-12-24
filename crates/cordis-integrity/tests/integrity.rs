@@ -1463,3 +1463,52 @@ fn zeroizing_vec_u8_supports_alloc_and_transparent_serde() {
   let decoded: PqcZeroizing<Vec<u8>> = decode_postcard(&wire_zeroizing).expect("decode Zeroizing<Vec<u8>>");
   assert_eq!(&*decoded, &raw);
 }
+
+#[cfg(all(feature = "pqc", not(target_arch = "wasm32")))]
+#[test]
+fn trust_store_load_from_path_handles_file_dir_revocation_oversized_and_symlinks() {
+  use cordis_integrity::{MlDsa65Keypair, TrustStore};
+  use std::fs;
+  use std::time::{SystemTime, UNIX_EPOCH};
+
+  let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+  let root = std::env::temp_dir().join(format!("cordis-integrity-trust-store-{}-{unique}", std::process::id()));
+  fs::create_dir_all(&root).unwrap();
+
+  let kp1 = MlDsa65Keypair::generate().unwrap();
+  let kp2 = MlDsa65Keypair::generate().unwrap();
+  let key1_path = root.join("key1.pub");
+  fs::write(&key1_path, kp1.public_key().to_bytes()).unwrap();
+
+  let single = TrustStore::load_from_path(&key1_path).expect("load single raw key file");
+  assert_eq!(single.len(), 1);
+  assert!(single.contains(&kp1.public_key().key_id()));
+
+  let keys_dir = root.join("keys");
+  fs::create_dir_all(&keys_dir).unwrap();
+  fs::write(keys_dir.join("a.pub"), kp1.public_key().to_bytes()).unwrap();
+  fs::write(keys_dir.join("b.pub"), encode_postcard(kp2.public_key()).unwrap()).unwrap();
+  let mut loaded_dir = TrustStore::load_from_path(&keys_dir).expect("load key directory");
+  assert_eq!(loaded_dir.len(), 2);
+  assert!(loaded_dir.contains(&kp1.public_key().key_id()));
+  assert!(loaded_dir.contains(&kp2.public_key().key_id()));
+  assert!(loaded_dir.revoke(kp1.public_key().key_id()));
+  assert!(loaded_dir.is_revoked(&kp1.public_key().key_id()));
+
+  let oversized_path = root.join("oversized.pub");
+  fs::write(&oversized_path, vec![0u8; TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES + 1]).unwrap();
+  assert!(matches!(TrustStore::load_from_path(&oversized_path), Err(IntegrityError::LimitExceeded { .. })));
+
+  #[cfg(unix)]
+  {
+    let symlink_file = root.join("link.pub");
+    std::os::unix::fs::symlink(&key1_path, &symlink_file).unwrap();
+    assert!(matches!(TrustStore::load_from_path(&symlink_file), Err(IntegrityError::Io { .. })));
+
+    let symlink_dir = root.join("link-dir");
+    std::os::unix::fs::symlink(&keys_dir, &symlink_dir).unwrap();
+    assert!(matches!(TrustStore::load_from_path(&symlink_dir), Err(IntegrityError::Io { .. })));
+  }
+
+  let _ = fs::remove_dir_all(&root);
+}
