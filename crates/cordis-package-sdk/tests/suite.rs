@@ -389,7 +389,6 @@ mod wit_contract {
 #[cfg(all(feature = "runtime", feature = "std"))]
 mod rpc_contract {
   use cordis_package_sdk::prelude::*;
-  use cordis_package_sdk::rpc::BorrowedSlotProviderSource;
   use cordis_package_sdk::services::http::HttpStreamOpenResponse;
   use cordis_package_sdk::{HttpRequestStream as RootReqStream, HttpResponseStream as RootRespStream, KvStore as RootKvStore, Logger as RootLogger, env, fs, http, kv, server, ssr, timer, variables};
 
@@ -434,14 +433,6 @@ mod rpc_contract {
     assert_wire_parity(&("API_URL",), &variables::VariableGetRequest { key: String::from("API_URL") });
     assert_wire_parity(&("GET", "/items", "ev.items"), &server::RegisterRouteRequest { method: String::from("GET"), path: String::from("/items"), event_name: String::from("ev.items") });
     assert_wire_parity(&("head.seo", 10i32), &ssr::RegisterHeadHookRequest { event_name: String::from("head.seo"), priority: 10 });
-    assert_wire_parity(
-      &("nav", BorrowedSlotProviderSource::Text("<nav/>"), 1i32),
-      &ssr::RegisterSlotProviderRequest { slot_name: String::from("nav"), source: ssr::SlotProviderSource::Text(String::from("<nav/>")), priority: 1 },
-    );
-    assert_wire_parity(
-      &("hero", BorrowedSlotProviderSource::Event("ev.hero"), -2i32),
-      &ssr::RegisterSlotProviderRequest { slot_name: String::from("hero"), source: ssr::SlotProviderSource::Event(String::from("ev.hero")), priority: -2 },
-    );
   }
 
   #[test]
@@ -2791,9 +2782,7 @@ mod config_entries_and_apply {
   use std::cell::RefCell;
   use std::collections::BTreeMap;
 
-  use cordis_package_sdk::{
-    __apply_trait_plugin, CordisPlugin, Deserialize, GuestError, MAX_CONFIG_DECODE_DEPTH, Serialize, WasmConfigEntry, WasmConfigField, WasmConfigValue, decode_config_entries, encode,
-  };
+  use cordis_package_sdk::{__apply_trait_plugin, CordisPlugin, Deserialize, GuestError, Serialize, WasmConfigEntry, WasmConfigField, WasmConfigValue, decode_config_entries, encode};
 
   fn default_greeting() -> String {
     String::from("Hello")
@@ -3011,12 +3000,12 @@ mod config_entries_and_apply {
     let err = decode_config_entries::<BTreeMap<String, BTreeMap<String, String>>>(&oob_object).unwrap_err();
     assert!(matches!(err, GuestError::ConfigDecode(ref msg) if msg.contains("out of bounds")));
 
-    // Cyclic node reference triggers nesting depth limit.
+    // Cyclic node reference is rejected immediately by the per-entry visited-node bitset.
     #[derive(Debug, Deserialize)]
     struct RecursiveList(#[allow(dead_code)] Vec<RecursiveList>);
     let cyclic = vec![WasmConfigEntry { key: String::from("loop"), value: WasmConfigValue::Array(vec![0]), nodes: vec![WasmConfigValue::Array(vec![0])] }];
     let err = decode_config_entries::<BTreeMap<String, RecursiveList>>(&cyclic).unwrap_err();
-    assert!(matches!(err, GuestError::ConfigDecode(ref msg) if msg.contains(&MAX_CONFIG_DECODE_DEPTH.to_string())), "expected depth limit error, got {err:?}");
+    assert!(matches!(err, GuestError::ConfigDecode(ref msg) if msg.contains("already visited")), "expected visited-node cycle error, got {err:?}");
 
     // Non-empty entries rejected for unit type ().
     let non_empty = vec![WasmConfigEntry { key: String::from("extra"), value: WasmConfigValue::Bool(true), nodes: Vec::new() }];
