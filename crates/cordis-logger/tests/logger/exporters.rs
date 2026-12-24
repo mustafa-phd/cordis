@@ -366,6 +366,60 @@ mod native {
   }
 
   #[test]
+  fn out_of_order_success_before_delayed_failure_does_not_suppress_subsequent_failure() {
+    struct OutOfOrderExporter {
+      entered: Arc<Barrier>,
+      release: Arc<Barrier>,
+    }
+    impl Exporter for OutOfOrderExporter {
+      fn config(&self) -> ExporterConfig {
+        ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8())
+      }
+      fn export(&self, message: &Message) -> Result<(), String> {
+        if message.name.as_ref() == "logger" {
+          return Ok(());
+        }
+        match message.args.first().and_then(LogValue::as_str) {
+          Some("fail-1") => {
+            assert_eq!(message.sn, 1);
+            self.entered.wait();
+            self.release.wait();
+            Err("delayed sn=1 failure".to_owned())
+          }
+          Some("ok-2") => {
+            assert_eq!(message.sn, 2);
+            Ok(())
+          }
+          _ => Err("subsequent failure".to_owned()),
+        }
+      }
+    }
+
+    let svc = service_clean();
+    let observer = rec_exporter(LoggerLevel::Debug);
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let exporter = Arc::new(OutOfOrderExporter { entered: Arc::clone(&entered), release: Arc::clone(&release) });
+    svc.register_exporter(observer.clone());
+    svc.register_exporter(exporter);
+
+    let svc_t = svc.clone();
+    let handle = std::thread::spawn(move || svc_t.logger("worker").info(vec!["fail-1".into()]));
+
+    entered.wait();
+    svc.logger("worker").info(vec!["ok-2".into()]);
+    release.wait();
+    handle.join().unwrap();
+    assert_eq!(observer.error_report_count(), 1);
+
+    svc.logger("worker").info(vec!["fail-3".into()]);
+    assert_eq!(observer.error_report_count(), 2, "failure after sn=2 success must be reported");
+
+    svc.logger("worker").info(vec!["fail-4".into()]);
+    assert_eq!(observer.error_report_count(), 2, "consecutive failures without intervening success must remain deduplicated");
+  }
+
+  #[test]
   fn console_exporter_spawns_zero_worker_threads_and_tracks_last_error() {
     struct ToggleFailWriter(Arc<AtomicBool>, Arc<AtomicUsize>);
     impl std::io::Write for ToggleFailWriter {
