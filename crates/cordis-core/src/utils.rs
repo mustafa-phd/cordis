@@ -1,27 +1,36 @@
-use crate::fiber::Disposable;
-use crate::reflect::RealmId;
-use futures_util::FutureExt;
-use futures_util::future::{BoxFuture, Either, ready};
+use crate::{fiber::Disposable, reflect::RealmId};
+use futures_util::{
+  FutureExt,
+  future::{BoxFuture, Either, ready},
+};
 use serde::{Deserialize, Serialize};
-use std::any::Any;
-use std::borrow::Borrow;
-use std::collections::HashMap;
-use std::fmt;
-use std::future::Future;
-use std::hash::Hash;
-use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::{
+  any::Any,
+  borrow::Borrow,
+  collections::HashMap,
+  fmt,
+  future::Future,
+  hash::Hash,
+  panic::AssertUnwindSafe,
+  sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+  },
+  time::Duration,
+};
 use tokio::sync::{oneshot, watch};
 
 use chain::{Chain, Key};
 use lock::lock;
 
-macro_rules! fns { ($($i:item)+) => { $($i)+ }; }
 macro_rules! impl_default_new { ($($ty:ty),+ $(,)?) => { $(impl Default for $ty { fn default() -> Self { Self::new() } })+ }; }
 macro_rules! impl_from { ($($src:ty => $dst:ty: |$v:ident| $body:expr;)+) => { $(impl From<$src> for $dst { fn from($v: $src) -> Self { $body } })+ }; }
 macro_rules! impl_debug { ($($ty:ty: |$s:ident, $f:ident| $body:expr;)+) => { $(impl fmt::Debug for $ty { fn fmt(&self, $f: &mut fmt::Formatter<'_>) -> fmt::Result { let $s = self; $body } })+ }; }
+macro_rules! getters {
+  (|$s:ident| $($(#[$a:meta])* $vis:vis fn $m:ident(&self $(, $p:ident: $pt:ty)*) -> $r:ty => $e:expr;)+) => {
+    $($(#[$a])* #[inline] $vis fn $m(&self $(, $p: $pt)*) -> $r { let $s = self; $e })+
+  };
+}
 
 #[doc(hidden)]
 pub mod chain {
@@ -44,52 +53,112 @@ pub mod chain {
     tail: u32,
     len: usize,
   }
-  fns! {
-    impl<T> Default for Chain<T> { fn default() -> Self { Self::new() } }
-    impl<'a, T> IntoIterator for &'a Chain<T> { type Item = (Key, &'a T); type IntoIter = Iter<'a, T>; fn into_iter(self) -> Iter<'a, T> { self.iter() } }
+  impl<T> Default for Chain<T> {
+    fn default() -> Self {
+      Self::new()
+    }
+  }
+  impl<'a, T> IntoIterator for &'a Chain<T> {
+    type Item = (Key, &'a T);
+    type IntoIter = Iter<'a, T>;
+    fn into_iter(self) -> Iter<'a, T> {
+      self.iter()
+    }
   }
   impl<T> Chain<T> {
-    fns! {
-      pub const fn new() -> Self { Self { nodes: Vec::new(), free: NIL, head: NIL, tail: NIL, len: 0 } }
-      #[inline] pub fn len(&self) -> usize { self.len }
-      #[inline] pub fn is_empty(&self) -> bool { self.len == 0 }
-      #[inline] pub fn slot_count(&self) -> usize { self.nodes.len() }
-      #[inline] pub fn get(&self, key: Key) -> Option<&T> { self.nodes.get(key.index as usize).filter(|n| n.version == key.version).and_then(|n| n.value.as_ref()) }
-      #[inline] pub fn get_mut(&mut self, key: Key) -> Option<&mut T> { self.nodes.get_mut(key.index as usize).filter(|n| n.version == key.version).and_then(|n| n.value.as_mut()) }
-      pub fn pop_front(&mut self) -> Option<T> { (self.head != NIL).then(|| Key { index: self.head, version: self.nodes[self.head as usize].version }).and_then(|k| self.remove(k)) }
-      pub fn pop_back(&mut self) -> Option<T> { (self.tail != NIL).then(|| Key { index: self.tail, version: self.nodes[self.tail as usize].version }).and_then(|k| self.remove(k)) }
-      pub fn iter(&self) -> Iter<'_, T> { Iter { chain: self, next: self.head } }
-      pub fn push_back(&mut self, value: T) -> Key { let idx = self.allocate(value); self.link_back(idx); Key { index: idx, version: self.nodes[idx as usize].version } }
-      pub fn move_to_back(&mut self, key: Key) { if self.tail != key.index && self.nodes.get(key.index as usize).is_some_and(|n| n.version == key.version && n.value.is_some()) { self.unlink(key.index); self.link_back(key.index); } }
-      pub fn drain_values(&mut self) -> Vec<T> { (self.free, self.head, self.tail, self.len) = (NIL, NIL, NIL, 0); self.nodes.drain(..).filter_map(|n| n.value).collect() }
-      fn link_back(&mut self, idx: u32) { let t = self.tail; (self.nodes[idx as usize].prev, self.nodes[idx as usize].next, self.tail) = (t, NIL, idx); if t == NIL { self.head = idx; } else { self.nodes[t as usize].next = idx; } }
-      fn unlink(&mut self, idx: u32) {
-        let (p, n) = (self.nodes[idx as usize].prev, self.nodes[idx as usize].next);
-        if p == NIL { self.head = n; } else { self.nodes[p as usize].next = n; }
-        if n == NIL { self.tail = p; } else { self.nodes[n as usize].prev = p; }
-      }
-      pub fn push_front(&mut self, value: T) -> Key {
-        let (idx, h) = (self.allocate(value), self.head);
-        (self.nodes[idx as usize].prev, self.nodes[idx as usize].next, self.head) = (NIL, h, idx);
-        if h == NIL { self.tail = idx; } else { self.nodes[h as usize].prev = idx; }
-        Key { index: idx, version: self.nodes[idx as usize].version }
-      }
-      fn allocate(&mut self, value: T) -> u32 {
-        self.len += 1;
-        if self.free != NIL { let idx = self.free; let n = &mut self.nodes[idx as usize]; (self.free, n.value) = (n.next, Some(value)); return idx; }
-        let idx = u32::try_from(self.nodes.len()).unwrap_or(NIL);
-        assert!(idx != NIL, "a chain holds fewer than u32::MAX values");
-        self.nodes.push(Node { version: 0, prev: NIL, next: NIL, value: Some(value) });
-        idx
-      }
-      pub fn remove(&mut self, key: Key) -> Option<T> {
-        let value = self.nodes.get_mut(key.index as usize).filter(|n| n.version == key.version)?.value.take()?;
+    pub const fn new() -> Self {
+      Self { nodes: Vec::new(), free: NIL, head: NIL, tail: NIL, len: 0 }
+    }
+    getters! { |s|
+      pub fn len(&self) -> usize => s.len;
+      pub fn is_empty(&self) -> bool => s.len == 0;
+      pub fn slot_count(&self) -> usize => s.nodes.len();
+      pub fn get(&self, key: Key) -> Option<&T> => s.nodes.get(key.index as usize).filter(|n| n.version == key.version)?.value.as_ref();
+      pub fn iter(&self) -> Iter<'_, T> => Iter { chain: s, next: s.head };
+    }
+    #[inline]
+    pub fn get_mut(&mut self, key: Key) -> Option<&mut T> {
+      self.nodes.get_mut(key.index as usize).filter(|n| n.version == key.version)?.value.as_mut()
+    }
+    fn pop_end(&mut self, idx: u32) -> Option<T> {
+      (idx != NIL).then(|| Key { index: idx, version: self.nodes[idx as usize].version }).and_then(|k| self.remove(k))
+    }
+    pub fn pop_front(&mut self) -> Option<T> {
+      self.pop_end(self.head)
+    }
+    pub fn pop_back(&mut self) -> Option<T> {
+      self.pop_end(self.tail)
+    }
+    pub fn push_back(&mut self, value: T) -> Key {
+      self.push_end(value, true)
+    }
+    pub fn push_front(&mut self, value: T) -> Key {
+      self.push_end(value, false)
+    }
+    fn push_end(&mut self, value: T, back: bool) -> Key {
+      let idx = self.allocate(value);
+      self.link(idx, back);
+      Key { index: idx, version: self.nodes[idx as usize].version }
+    }
+    pub fn move_to_back(&mut self, key: Key) {
+      if self.tail != key.index && self.nodes.get(key.index as usize).is_some_and(|n| n.version == key.version && n.value.is_some()) {
         self.unlink(key.index);
-        let n = &mut self.nodes[key.index as usize];
-        (n.version, n.prev, n.next, self.free) = (n.version.wrapping_add(1), NIL, self.free, key.index);
-        self.len -= 1;
-        Some(value)
+        self.link(key.index, true);
       }
+    }
+    pub fn drain_values(&mut self) -> Vec<T> {
+      (self.free, self.head, self.tail, self.len) = (NIL, NIL, NIL, 0);
+      self.nodes.drain(..).filter_map(|n| n.value).collect()
+    }
+    fn link(&mut self, idx: u32, back: bool) {
+      let end = if back { self.tail } else { self.head };
+      let n = &mut self.nodes[idx as usize];
+      (n.prev, n.next) = if back { (end, NIL) } else { (NIL, end) };
+      if back {
+        self.tail = idx;
+      } else {
+        self.head = idx;
+      }
+      match (back, end == NIL) {
+        (true, true) => self.head = idx,
+        (true, false) => self.nodes[end as usize].next = idx,
+        (false, true) => self.tail = idx,
+        (false, false) => self.nodes[end as usize].prev = idx,
+      }
+    }
+    fn unlink(&mut self, idx: u32) {
+      let (p, n) = (self.nodes[idx as usize].prev, self.nodes[idx as usize].next);
+      if p == NIL {
+        self.head = n;
+      } else {
+        self.nodes[p as usize].next = n;
+      }
+      if n == NIL {
+        self.tail = p;
+      } else {
+        self.nodes[n as usize].prev = p;
+      }
+    }
+    fn allocate(&mut self, value: T) -> u32 {
+      self.len += 1;
+      if self.free != NIL {
+        let idx = self.free;
+        let n = &mut self.nodes[idx as usize];
+        (self.free, n.value) = (n.next, Some(value));
+        return idx;
+      }
+      let idx = u32::try_from(self.nodes.len()).unwrap_or(NIL);
+      assert!(idx != NIL, "a chain holds fewer than u32::MAX values");
+      self.nodes.push(Node { version: 0, prev: NIL, next: NIL, value: Some(value) });
+      idx
+    }
+    pub fn remove(&mut self, key: Key) -> Option<T> {
+      let value = self.nodes.get_mut(key.index as usize).filter(|n| n.version == key.version)?.value.take()?;
+      self.unlink(key.index);
+      let n = &mut self.nodes[key.index as usize];
+      (n.version, n.prev, n.next, self.free) = (n.version.wrapping_add(1), NIL, self.free, key.index);
+      self.len -= 1;
+      Some(value)
     }
   }
   pub struct Iter<'a, T> {
@@ -176,13 +245,21 @@ pub enum CoreError {
   Custom(String),
 }
 impl CoreError {
-  fns! {
-    pub fn aborted() -> Self { Self::Aborted }
-    pub fn custom(msg: impl Into<String>) -> Self { Self::Custom(msg.into()) }
-    pub fn from_panic(payload: Box<dyn Any + Send>, ctx: &str) -> Self {
-      let d = payload.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_else(|| "non-string panic payload".to_owned());
-      Self::Panic(format!("{ctx} panicked: {d}"))
+  pub fn aborted() -> Self {
+    Self::Aborted
+  }
+  pub fn custom(msg: impl Into<String>) -> Self {
+    Self::Custom(msg.into())
+  }
+  pub(super) fn with_fiber(self, name: &str) -> Self {
+    match self {
+      Self::Custom(m) if !m.contains(" (at ") => Self::Custom(format!("{m} (at {name})")),
+      other => other,
     }
+  }
+  pub fn from_panic(payload: Box<dyn Any + Send>, ctx: &str) -> Self {
+    let d = payload.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_else(|| "non-string panic payload".to_owned());
+    Self::Panic(format!("{ctx} panicked: {d}"))
   }
 }
 impl fmt::Display for CoreError {
@@ -201,9 +278,10 @@ impl fmt::Display for CoreError {
         (None, None) => write!(f, "fiber {phase} timed out"),
       },
       Self::CircularDependency { component, cycle } => {
-        match component.as_deref().filter(|n| !n.is_empty()) {
-          Some(n) => write!(f, "circular dependency detected for fiber <{n}>")?,
-          None => f.write_str("circular dependency detected")?,
+        if let Some(n) = component.as_deref().filter(|n| !n.is_empty()) {
+          write!(f, "circular dependency detected for fiber <{n}>")?;
+        } else {
+          f.write_str("circular dependency detected")?;
         }
         if !cycle.is_empty() {
           write!(f, ": {}", cycle.join(" -> "))?;
@@ -232,25 +310,66 @@ pub struct LruCache<K, V> {
   order: Chain<(K, V)>,
 }
 impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
-  fns! {
-    pub fn with_capacity(cap: usize) -> Self { Self { cap, map: HashMap::with_capacity(cap.min(64)), order: Chain::new() } }
-    pub fn len(&self) -> usize { self.map.len() }
-    pub fn is_empty(&self) -> bool { self.map.is_empty() }
-    #[doc(hidden)] pub fn slab_len(&self) -> usize { self.order.slot_count() }
-    pub fn clear(&mut self) { let _ = self.drain_all(); }
-    pub fn drain_all(&mut self) -> Vec<V> { self.map.clear(); self.order.drain_values().into_iter().map(|(_, v)| v).collect() }
-    pub fn get<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&V> where K: Borrow<Q> { let key = *self.map.get(k)?; self.order.move_to_back(key); self.order.get(key).map(|(_, v)| v) }
-    pub fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&mut V> where K: Borrow<Q> { let key = *self.map.get(k)?; self.order.move_to_back(key); self.order.get_mut(key).map(|(_, v)| v) }
-    pub fn remove<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<V> where K: Borrow<Q> { self.map.remove(k).and_then(|key| self.order.remove(key)).map(|(_, v)| v) }
-    pub fn insert(&mut self, k: K, v: V) -> Option<V> {
-      if self.cap == 0 { return None; }
-      if let Some(&key) = self.map.get(&k) { self.order.move_to_back(key); return self.order.get_mut(key).map(|(_, old)| std::mem::replace(old, v)); }
-      let mut evicted = None;
-      while self.map.len() >= self.cap && let Some((ek, ev)) = self.order.pop_front() { self.map.remove(&ek); evicted = Some(ev); }
-      let key = self.order.push_back((k.clone(), v));
-      self.map.insert(k, key);
-      evicted
+  pub fn with_capacity(cap: usize) -> Self {
+    Self { cap, map: HashMap::with_capacity(cap.min(64)), order: Chain::new() }
+  }
+  getters! { |s|
+    pub fn len(&self) -> usize => s.map.len();
+    pub fn is_empty(&self) -> bool => s.map.is_empty();
+    #[doc(hidden)] pub fn slab_len(&self) -> usize => s.order.slot_count();
+  }
+  pub fn clear(&mut self) {
+    let _ = self.drain_all();
+  }
+  pub fn drain_all(&mut self) -> Vec<V> {
+    self.map.clear();
+    self.order.drain_values().into_iter().map(|(_, v)| v).collect()
+  }
+  fn touch<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<Key>
+  where
+    K: Borrow<Q>,
+  {
+    let key = *self.map.get(k)?;
+    self.order.move_to_back(key);
+    Some(key)
+  }
+  pub fn get<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&V>
+  where
+    K: Borrow<Q>,
+  {
+    let key = self.touch(k)?;
+    self.order.get(key).map(|(_, v)| v)
+  }
+  pub fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&mut V>
+  where
+    K: Borrow<Q>,
+  {
+    let key = self.touch(k)?;
+    self.order.get_mut(key).map(|(_, v)| v)
+  }
+  pub fn remove<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<V>
+  where
+    K: Borrow<Q>,
+  {
+    self.map.remove(k).and_then(|key| self.order.remove(key)).map(|(_, v)| v)
+  }
+  pub fn insert(&mut self, k: K, v: V) -> Option<V> {
+    if self.cap == 0 {
+      return None;
     }
+    if let Some(key) = self.touch(&k) {
+      return self.order.get_mut(key).map(|(_, old)| std::mem::replace(old, v));
+    }
+    let mut evicted = None;
+    while self.map.len() >= self.cap
+      && let Some((ek, ev)) = self.order.pop_front()
+    {
+      self.map.remove(&ek);
+      evicted = Some(ev);
+    }
+    let key = self.order.push_back((k.clone(), v));
+    self.map.insert(k, key);
+    evicted
   }
 }
 
@@ -259,65 +378,141 @@ pub(super) type Deadline = Option<(Duration, tokio::time::Instant)>;
 type AbortListener = Box<dyn FnOnce(&str) + Send>;
 
 pub(super) struct DropGuard<F: FnOnce()>(pub(super) Option<F>);
-fns! {
-  impl<F: FnOnce()> Drop for DropGuard<F> { fn drop(&mut self) { if let Some(f) = self.0.take() { f(); } } }
-  pub(super) fn catch_sync<T>(ctx: &str, f: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> { std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| Err(CoreError::from_panic(p, ctx))) }
-  pub(super) fn catch_async_call<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(name: &'static str, f: impl FnOnce() -> Fut) -> BoxFuture<'static, Result<O, CoreError>> {
-    match catch_sync(name, || Ok(f())) { Ok(fut) => Box::pin(catch_async_res(name, move || fut)), Err(e) => Box::pin(ready(Err(e))) }
+impl<F: FnOnce()> Drop for DropGuard<F> {
+  fn drop(&mut self) {
+    if let Some(f) = self.0.take() {
+      f();
+    }
   }
-  pub(super) fn append_u64(base: &[u64], id: u64) -> Arc<[u64]> { base.iter().copied().chain([id]).collect() }
-  pub(super) fn start_deadline(d: Option<Duration>) -> Deadline { d.filter(|d| !d.is_zero()).and_then(|d| tokio::runtime::Handle::try_current().ok().map(|_| (d, tokio::time::Instant::now() + d))) }
-  pub(super) fn finish_agg<T>(event: &str, ok: T, errors: Vec<String>) -> Result<T, AggregateError> { if errors.is_empty() { Ok(ok) } else { Err(AggregateError::new(event, errors)) } }
-  pub(super) async fn catch_async_res<T, Fut: Future<Output = Result<T, CoreError>>>(ctx: &str, f: impl FnOnce() -> Fut) -> Result<T, CoreError> {
-    match std::panic::catch_unwind(AssertUnwindSafe(f)) { Ok(fut) => AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, ctx))), Err(p) => Err(CoreError::from_panic(p, ctx)) }
+}
+pub(super) fn catch_sync<T>(ctx: &str, f: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
+  std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| Err(CoreError::from_panic(p, ctx)))
+}
+pub(super) fn catch_async_call<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
+  name: &'static str, f: impl FnOnce() -> Fut,
+) -> BoxFuture<'static, Result<O, CoreError>> {
+  match catch_sync(name, || Ok(f())) {
+    Ok(fut) => Box::pin(catch_async_res(name, move || fut)),
+    Err(e) => Box::pin(ready(Err(e))),
   }
-  pub async fn sleep_ms(ms: u64) { tokio::time::sleep(Duration::from_millis(ms)).await; }
-  pub(super) async fn run_before<F: Future>(deadline: Deadline, fut: F) -> Result<F::Output, Duration> { match deadline { Some((total, at)) => tokio::time::timeout_at(at, fut).await.map_err(|_| total), None => Ok(fut.await) } }
-  pub(super) fn into_any_arc<C: Any + Send + Sync + 'static>(config: C) -> AnyArc {
-    let mut opt = Some(config);
-    if let Some(any_arc) = (&mut opt as &mut dyn Any).downcast_mut::<Option<AnyArc>>() && let Some(arc) = any_arc.take() { return arc; }
-    Arc::new(opt.expect("config present"))
+}
+pub(super) fn append_u64(base: &[u64], id: u64) -> Arc<[u64]> {
+  base.iter().copied().chain([id]).collect()
+}
+pub(super) fn start_deadline(d: Option<Duration>) -> Deadline {
+  d.filter(|d| !d.is_zero()).and_then(|d| tokio::runtime::Handle::try_current().ok().map(|_| (d, tokio::time::Instant::now() + d)))
+}
+pub(super) fn finish_agg<T>(event: &str, ok: T, errors: Vec<String>) -> Result<T, AggregateError> {
+  if errors.is_empty() { Ok(ok) } else { Err(AggregateError::new(event, errors)) }
+}
+pub(super) async fn catch_async_res<T, Fut: Future<Output = Result<T, CoreError>>>(ctx: &str, f: impl FnOnce() -> Fut) -> Result<T, CoreError> {
+  match std::panic::catch_unwind(AssertUnwindSafe(f)) {
+    Ok(fut) => AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, ctx))),
+    Err(p) => Err(CoreError::from_panic(p, ctx)),
   }
+}
+pub async fn sleep_ms(ms: u64) {
+  tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+pub(super) async fn run_before<F: Future>(deadline: Deadline, fut: F) -> Result<F::Output, Duration> {
+  match deadline {
+    Some((total, at)) => tokio::time::timeout_at(at, fut).await.map_err(|_| total),
+    None => Ok(fut.await),
+  }
+}
+pub(super) fn into_any_arc<C: Any + Send + Sync + 'static>(config: C) -> AnyArc {
+  let mut opt = Some(config);
+  if let Some(any_arc) = (&mut opt as &mut dyn Any).downcast_mut::<Option<AnyArc>>()
+    && let Some(arc) = any_arc.take()
+  {
+    return arc;
+  }
+  Arc::new(opt.expect("config present"))
 }
 
 #[derive(Clone)]
 pub(super) struct RealmMap<V>(HashMap<Arc<str>, HashMap<RealmId, V>>);
-fns! { impl<V> Default for RealmMap<V> { fn default() -> Self { Self(HashMap::new()) } } }
+impl<V> Default for RealmMap<V> {
+  fn default() -> Self {
+    Self(HashMap::new())
+  }
+}
 impl<V> RealmMap<V> {
-  fns! {
-    #[inline] pub(super) fn is_empty(&self) -> bool { self.0.is_empty() }
-    #[inline] pub(super) fn get(&self, name: &str, realm: RealmId) -> Option<&V> { self.0.get(name)?.get(&realm) }
-    #[inline] pub(super) fn get_mut(&mut self, name: &str, realm: RealmId) -> Option<&mut V> { self.0.get_mut(name)?.get_mut(&realm) }
-    #[inline] pub(super) fn contains(&self, name: &str, realm: RealmId) -> bool { self.get(name, realm).is_some() }
-    #[inline] pub(super) fn contains_name(&self, name: &str) -> bool { self.0.contains_key(name) }
-    pub(super) fn insert(&mut self, name: Arc<str>, realm: RealmId, value: V) -> Option<V> { self.0.entry(name).or_default().insert(realm, value) }
-    pub(super) fn entry_or_default(&mut self, name: Arc<str>, realm: RealmId) -> &mut V where V: Default { self.0.entry(name).or_default().entry(realm).or_default() }
-    pub(super) fn clear(&mut self) { self.0.clear(); }
-    pub(super) fn values(&self) -> impl Iterator<Item = &V> { self.0.values().flat_map(HashMap::values) }
-    pub(super) fn into_values(self) -> impl Iterator<Item = V> { self.0.into_values().flat_map(HashMap::into_values) }
-    pub(super) fn retain(&mut self, mut f: impl FnMut(&V) -> bool) { self.0.retain(|_, m| { m.retain(|_, v| f(v)); !m.is_empty() }); }
-    pub(super) fn retain_mut(&mut self, mut f: impl FnMut(&mut V) -> bool) { self.0.retain(|_, m| { m.retain(|_, v| f(v)); !m.is_empty() }); }
-    pub(super) fn remove(&mut self, name: &str, realm: RealmId) -> Option<V> { let m = self.0.get_mut(name)?; let val = m.remove(&realm)?; if m.is_empty() { self.0.remove(name); } Some(val) }
+  getters! { |s|
+    pub(super) fn is_empty(&self) -> bool => s.0.is_empty();
+    pub(super) fn get(&self, name: &str, realm: RealmId) -> Option<&V> => s.0.get(name)?.get(&realm);
+    pub(super) fn contains(&self, name: &str, realm: RealmId) -> bool => s.get(name, realm).is_some();
+    pub(super) fn contains_name(&self, name: &str) -> bool => s.0.contains_key(name);
+  }
+  #[inline]
+  pub(super) fn get_mut(&mut self, name: &str, realm: RealmId) -> Option<&mut V> {
+    self.0.get_mut(name)?.get_mut(&realm)
+  }
+  pub(super) fn insert(&mut self, name: Arc<str>, realm: RealmId, value: V) -> Option<V> {
+    self.0.entry(name).or_default().insert(realm, value)
+  }
+  pub(super) fn entry_or_default(&mut self, name: Arc<str>, realm: RealmId) -> &mut V
+  where
+    V: Default,
+  {
+    self.0.entry(name).or_default().entry(realm).or_default()
+  }
+  pub(super) fn clear(&mut self) {
+    self.0.clear();
+  }
+  pub(super) fn values(&self) -> impl Iterator<Item = &V> {
+    self.0.values().flat_map(HashMap::values)
+  }
+  pub(super) fn into_values(self) -> impl Iterator<Item = V> {
+    self.0.into_values().flat_map(HashMap::into_values)
+  }
+  pub(super) fn retain(&mut self, mut f: impl FnMut(&V) -> bool) {
+    self.retain_mut(|v| f(v));
+  }
+  pub(super) fn retain_mut(&mut self, mut f: impl FnMut(&mut V) -> bool) {
+    self.0.retain(|_, m| {
+      m.retain(|_, v| f(v));
+      !m.is_empty()
+    });
+  }
+  pub(super) fn remove(&mut self, name: &str, realm: RealmId) -> Option<V> {
+    let m = self.0.get_mut(name)?;
+    let val = m.remove(&realm)?;
+    if m.is_empty() {
+      self.0.remove(name);
+    }
+    Some(val)
   }
 }
 
 static NEXT_ABORT_ID: AtomicU64 = AtomicU64::new(1);
-
-fns! {
-  fn abort_err(sig: &AbortSignal) -> CoreError { sig.reason().map_or(CoreError::Aborted, CoreError::Custom) }
-  pub(super) fn wait_with<T: Send + 'static>(signal: Option<AbortSignal>, reg: impl FnOnce(Mutex<Option<oneshot::Sender<T>>>) -> Result<Disposable, CoreError>) -> BoxFuture<'static, Result<T, CoreError>> {
-    if let Some(ref sig) = signal && sig.is_aborted() { return Box::pin(ready(Err(abort_err(sig)))); }
-    let (tx, rx) = oneshot::channel();
-    let d = match reg(Mutex::new(Some(tx))) { Ok(d) => d, Err(e) => return Box::pin(ready(Err(e))) };
-    let guard = DropGuard(Some(move || drop(d.dispose_sync())));
-    Box::pin(async move {
-      let _guard = guard;
-      match signal {
-        Some(sig) => match futures_util::future::select(rx, std::pin::pin!(sig.aborted())).await { Either::Left((res, _)) => res.map_err(|_| CoreError::Disposed), Either::Right(((), _)) => Err(abort_err(&sig)) },
-        None => rx.await.map_err(|_| CoreError::Disposed),
-      }
-    })
+fn abort_err(sig: &AbortSignal) -> CoreError {
+  sig.reason().map_or(CoreError::Aborted, CoreError::Custom)
+}
+pub(super) fn wait_with<T: Send + 'static>(
+  signal: Option<AbortSignal>, reg: impl FnOnce(Mutex<Option<oneshot::Sender<T>>>) -> Result<Disposable, CoreError>,
+) -> BoxFuture<'static, Result<T, CoreError>> {
+  if let Some(ref sig) = signal
+    && sig.is_aborted()
+  {
+    return Box::pin(ready(Err(abort_err(sig))));
   }
+  let (tx, rx) = oneshot::channel();
+  let d = match reg(Mutex::new(Some(tx))) {
+    Ok(d) => d,
+    Err(e) => return Box::pin(ready(Err(e))),
+  };
+  let guard = DropGuard(Some(move || drop(d.dispose_sync())));
+  Box::pin(async move {
+    let _guard = guard;
+    match signal {
+      Some(sig) => match futures_util::future::select(rx, std::pin::pin!(sig.aborted())).await {
+        Either::Left((res, _)) => res.map_err(|_| CoreError::Disposed),
+        Either::Right(((), _)) => Err(abort_err(&sig)),
+      },
+      None => rx.await.map_err(|_| CoreError::Disposed),
+    }
+  })
 }
 
 pub(super) struct AbortInner {
@@ -326,10 +521,16 @@ pub(super) struct AbortInner {
   listeners: Mutex<HashMap<u64, AbortListener>>,
 }
 impl AbortInner {
-  fns! {
-    pub(super) fn new(aborted: bool) -> Arc<Self> { Arc::new(Self { aborted: AtomicBool::new(aborted), tx: watch::channel(aborted.then_some(None)).0, listeners: Mutex::new(HashMap::new()) }) }
-    fn resolved_reason(&self) -> String { self.tx.borrow().as_ref().and_then(Clone::clone).unwrap_or_else(|| "aborted".to_owned()) }
-    async fn wait_aborted(&self) { if !self.aborted.load(Ordering::SeqCst) { let _ = self.tx.subscribe().wait_for(Option::is_some).await; } }
+  pub(super) fn new(aborted: bool) -> Arc<Self> {
+    Arc::new(Self { aborted: AtomicBool::new(aborted), tx: watch::channel(aborted.then_some(None)).0, listeners: Mutex::new(HashMap::new()) })
+  }
+  fn resolved_reason(&self) -> String {
+    self.tx.borrow().as_ref().and_then(Clone::clone).unwrap_or_else(|| "aborted".to_owned())
+  }
+  async fn wait_aborted(&self) {
+    if !self.aborted.load(Ordering::SeqCst) {
+      let _ = self.tx.subscribe().wait_for(Option::is_some).await;
+    }
   }
 }
 
@@ -338,9 +539,17 @@ pub struct AbortSubscription {
   inner: Option<Weak<AbortInner>>,
   id: u64,
 }
-fns! {
-  impl AbortSubscription { pub fn detach(mut self) { self.inner = None; } }
-  impl Drop for AbortSubscription { fn drop(&mut self) { if let Some(inner) = self.inner.take().and_then(|w| w.upgrade()) { lock(&inner.listeners).remove(&self.id); } } }
+impl AbortSubscription {
+  pub fn detach(mut self) {
+    self.inner = None;
+  }
+}
+impl Drop for AbortSubscription {
+  fn drop(&mut self) {
+    if let Some(inner) = self.inner.take().and_then(|w| w.upgrade()) {
+      lock(&inner.listeners).remove(&self.id);
+    }
+  }
 }
 
 #[derive(Clone)]
@@ -348,31 +557,57 @@ pub struct AbortSignal {
   pub(super) inner: Arc<AbortInner>,
 }
 impl AbortSignal {
-  fns! {
-    pub fn is_aborted(&self) -> bool { self.inner.aborted.load(Ordering::SeqCst) }
-    pub fn reason(&self) -> Option<String> { self.inner.tx.borrow().as_ref().and_then(Clone::clone) }
-    pub fn listener_count(&self) -> usize { lock(&self.inner.listeners).len() }
-    pub fn ptr_eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.inner, &other.inner) }
-    pub fn on_abort_scoped<F: FnOnce() + Send + 'static>(&self, l: F) -> AbortSubscription { self.register(Box::new(move |_| l())) }
-    pub fn on_abort_with_reason_scoped<F: FnOnce(&str) + Send + 'static>(&self, l: F) -> AbortSubscription { self.register(Box::new(l)) }
-    pub fn on_abort<F: FnOnce() + Send + 'static>(&self, l: F) { self.on_abort_scoped(l).detach(); }
-    pub fn aborted(&self) -> impl Future<Output = ()> + Send + 'static { let inner = Arc::clone(&self.inner); async move { inner.wait_aborted().await } }
-    pub fn aborted_with_reason(&self) -> impl Future<Output = String> + Send + 'static { let inner = Arc::clone(&self.inner); async move { inner.wait_aborted().await; inner.resolved_reason() } }
-    fn register(&self, listener: AbortListener) -> AbortSubscription {
+  getters! { |s|
+    pub fn is_aborted(&self) -> bool => s.inner.aborted.load(Ordering::SeqCst);
+    pub fn reason(&self) -> Option<String> => s.inner.tx.borrow().as_ref().and_then(Clone::clone);
+    pub fn listener_count(&self) -> usize => lock(&s.inner.listeners).len();
+    pub fn ptr_eq(&self, other: &Self) -> bool => Arc::ptr_eq(&s.inner, &other.inner);
+  }
+  pub fn on_abort_scoped<F: FnOnce() + Send + 'static>(&self, l: F) -> AbortSubscription {
+    self.register(Box::new(move |_| l()))
+  }
+  pub fn on_abort_with_reason_scoped<F: FnOnce(&str) + Send + 'static>(&self, l: F) -> AbortSubscription {
+    self.register(Box::new(l))
+  }
+  pub fn on_abort<F: FnOnce() + Send + 'static>(&self, l: F) {
+    self.on_abort_scoped(l).detach();
+  }
+  pub fn aborted(&self) -> impl Future<Output = ()> + Send + 'static {
+    let inner = Arc::clone(&self.inner);
+    async move { inner.wait_aborted().await }
+  }
+  pub fn aborted_with_reason(&self) -> impl Future<Output = String> + Send + 'static {
+    let inner = Arc::clone(&self.inner);
+    async move {
+      inner.wait_aborted().await;
+      inner.resolved_reason()
+    }
+  }
+  fn register(&self, listener: AbortListener) -> AbortSubscription {
+    if !self.is_aborted() {
+      let mut map = lock(&self.inner.listeners);
       if !self.is_aborted() {
-        let mut map = lock(&self.inner.listeners);
-        if !self.is_aborted() { let id = NEXT_ABORT_ID.fetch_add(1, Ordering::Relaxed); map.insert(id, listener); return AbortSubscription { inner: Some(Arc::downgrade(&self.inner)), id }; }
+        let id = NEXT_ABORT_ID.fetch_add(1, Ordering::Relaxed);
+        map.insert(id, listener);
+        return AbortSubscription { inner: Some(Arc::downgrade(&self.inner)), id };
       }
-      listener(&self.inner.resolved_reason());
-      AbortSubscription { inner: None, id: 0 }
     }
-    pub(super) fn trigger(&self, reason: Option<String>) {
-      let mut resolved = None;
-      self.inner.tx.send_if_modified(|slot| slot.is_none() && { resolved = Some(reason.as_deref().unwrap_or("aborted").to_owned()); *slot = Some(reason); self.inner.aborted.store(true, Ordering::SeqCst); true });
-      let Some(resolved) = resolved else { return };
-      let ls: Vec<_> = lock(&self.inner.listeners).drain().collect();
-      ls.into_iter().for_each(|(_, l)| _ = std::panic::catch_unwind(AssertUnwindSafe(|| l(&resolved))));
-    }
+    listener(&self.inner.resolved_reason());
+    AbortSubscription { inner: None, id: 0 }
+  }
+  pub(super) fn trigger(&self, reason: Option<String>) {
+    let mut resolved = None;
+    self.inner.tx.send_if_modified(|slot| {
+      slot.is_none() && {
+        resolved = Some(reason.as_deref().unwrap_or("aborted").to_owned());
+        *slot = Some(reason);
+        self.inner.aborted.store(true, Ordering::SeqCst);
+        true
+      }
+    });
+    let Some(resolved) = resolved else { return };
+    let ls: Vec<_> = lock(&self.inner.listeners).drain().collect();
+    ls.into_iter().for_each(|(_, l)| _ = std::panic::catch_unwind(AssertUnwindSafe(|| l(&resolved))));
   }
 }
 
@@ -382,12 +617,16 @@ pub struct AbortController {
 }
 impl_default_new!(AbortController);
 impl AbortController {
-  fns! {
-    pub fn new() -> Self { Self { signal: AbortSignal { inner: AbortInner::new(false) } } }
-    pub fn signal(&self) -> AbortSignal { self.signal.clone() }
-    pub fn is_aborted(&self) -> bool { self.signal.is_aborted() }
-    pub fn abort(&self) { self.signal.trigger(None); }
-    pub fn abort_with_reason(&self, r: impl Into<String>) { self.signal.trigger(Some(r.into())); }
+  pub fn new() -> Self {
+    Self { signal: AbortSignal { inner: AbortInner::new(false) } }
+  }
+  getters! { |s|
+    pub fn signal(&self) -> AbortSignal => s.signal.clone();
+    pub fn is_aborted(&self) -> bool => s.signal.is_aborted();
+    pub fn abort(&self) -> () => s.signal.trigger(None);
+  }
+  pub fn abort_with_reason(&self, r: impl Into<String>) {
+    self.signal.trigger(Some(r.into()));
   }
 }
 

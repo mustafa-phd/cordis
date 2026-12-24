@@ -1246,8 +1246,8 @@ async fn traced_dispatch_sync_mut_async_mut_async_reports_and_serde() {
       EventOptions::priority(10).with_label("ma-after"),
     )
     .unwrap();
-  let (out, marep) = root.emit_mut_async_traced::<MutAsyncEv>(Vec::new()).await.unwrap();
-  assert_eq!(out, vec!["ma1"]);
+  let (out, marep) = root.emit_mut_async_traced::<MutAsyncEv>(Vec::new()).await;
+  assert_eq!(out, Some(vec!["ma1".to_string()]));
   assert!(marep.is_propagation_stopped());
   assert_eq!(marep.stopped_by, Some(marep.called[0].id));
   assert!(marep.skipped.iter().any(|s| s.label.as_deref() == Some("ma-after") && s.reason == SkipReason::PropagationStopped));
@@ -1262,6 +1262,160 @@ async fn traced_dispatch_sync_mut_async_mut_async_reports_and_serde() {
   assert_eq!(postcard_roundtrip(trace), *trace);
   let skipped: &SkippedListener = &mrep.skipped[0];
   assert_eq!(postcard_roundtrip(skipped), *skipped);
+}
+
+#[tokio::test]
+async fn traced_mut_async_errors_and_post_stop_skip_attribution() {
+  use cordis_core::prelude::SkipReason;
+  use std::sync::atomic::AtomicBool;
+
+  // 1. MutAsync listener error preserves DispatchReport, prior traces, and cleans up fired once hook while leaving later once hooks intact.
+  let root = Context::new();
+  let later_once_ran = Arc::new(AtomicUsize::new(0));
+  let _ma_ok = root
+    .on_mut_async::<MutAsyncEv, _, _>(
+      |mut p, c| async move {
+        p.push("ok".into());
+        Ok((p, c))
+      },
+      EventOptions::priority(-10).with_label("ma-ok"),
+    )
+    .unwrap();
+  let _ma_wild_err = root.on_pattern("test/*", |_| Err(CoreError::custom("wild-boom")), EventOptions::priority(-5).with_label("wild-err")).unwrap();
+  let _ma_fail_once = root.once_mut_async::<MutAsyncEv, _, _>(|_, _| async move { Err(CoreError::custom("ma-fail")) }, EventOptions::priority(0).with_label("ma-fail-once")).unwrap();
+  let lor = Arc::clone(&later_once_ran);
+  let _ma_later_once = root
+    .once_mut_async::<MutAsyncEv, _, _>(
+      move |mut p, c| {
+        let lor = Arc::clone(&lor);
+        async move {
+          lor.fetch_add(1, Ordering::SeqCst);
+          p.push("later-once".into());
+          Ok((p, c))
+        }
+      },
+      EventOptions::priority(10).with_label("ma-later-once"),
+    )
+    .unwrap();
+
+  let (out, rep) = root.emit_mut_async_traced::<MutAsyncEv>(Vec::new()).await;
+  assert_eq!(out, None);
+  assert!(rep.has_errors());
+  assert_eq!(rep.called.len(), 3);
+  assert_eq!(rep.called[0].label.as_deref(), Some("ma-ok"));
+  assert!(rep.called[0].error.is_none());
+  assert_eq!(rep.called[1].label.as_deref(), Some("wild-err"));
+  assert!(rep.called[1].error.as_deref().is_some_and(|e| e.contains("wild-boom")));
+  assert_eq!(rep.called[2].label.as_deref(), Some("ma-fail-once"));
+  assert!(rep.called[2].error.as_deref().is_some_and(|e| e.contains("ma-fail")));
+  assert_eq!(later_once_ran.load(Ordering::SeqCst), 0);
+  // Second emit: ma-fail-once was cleaned up; wild-err still errors without dropping payload; ma-later-once runs now.
+  let (out2, rep2) = root.emit_mut_async_traced::<MutAsyncEv>(Vec::new()).await;
+  assert_eq!(out2, Some(vec!["ok".to_string(), "later-once".to_string()]));
+  assert!(rep2.has_errors());
+  assert_eq!(rep2.called.iter().map(|c| c.label.as_deref()).collect::<Vec<_>>(), vec![Some("ma-ok"), Some("wild-err"), Some("ma-later-once")]);
+  assert_eq!(later_once_ran.load(Ordering::SeqCst), 1);
+
+  // 2. Post-stop skip attribution in emit_mut_traced: OutOfScope, AlreadyFiredOrDisposed, PropagationStopped, and unconsumed once hooks.
+  let root2 = Context::new();
+  let child2 = root2.with_child_scope();
+  let disp_target: Arc<Mutex<Option<cordis_core::Disposable>>> = Arc::new(Mutex::new(None));
+  let dt = Arc::clone(&disp_target);
+  let stop_flag = Arc::new(AtomicBool::new(true));
+  let sf = Arc::clone(&stop_flag);
+  let _s_stop = root2
+    .on_mut::<MutSyncEv, _>(
+      move |p, ctrl| {
+        p.push("stopper".into());
+        if let Some(d) = dt.lock().unwrap().take() {
+          d.dispose_sync().unwrap();
+        }
+        if sf.load(Ordering::SeqCst) {
+          ctrl.stop_propagation();
+        }
+        Ok(())
+      },
+      EventOptions::priority(-10).with_label("stopper"),
+    )
+    .unwrap();
+  let _s_oos = child2.on_mut::<MutSyncEv, _>(|_, _| Ok(()), EventOptions::priority(0).with_label("oos")).unwrap();
+  let d_dead = root2.on_mut::<MutSyncEv, _>(|_, _| Ok(()), EventOptions::priority(5).with_label("dead")).unwrap();
+  *disp_target.lock().unwrap() = Some(d_dead);
+  let _s_once = root2
+    .once_mut::<MutSyncEv, _>(
+      |p, _| {
+        p.push("once-ran".into());
+        Ok(())
+      },
+      EventOptions::priority(10).with_label("unconsumed-once"),
+    )
+    .unwrap();
+
+  let mut v = Vec::new();
+  let mrep = root2.emit_mut_traced::<MutSyncEv>(&mut v);
+  assert_eq!(v, vec!["stopper"]);
+  assert!(mrep.is_propagation_stopped());
+  assert_eq!(
+    mrep.skipped.iter().map(|s| (s.label.as_deref(), s.reason)).collect::<Vec<_>>(),
+    vec![(Some("oos"), SkipReason::OutOfScope), (Some("dead"), SkipReason::AlreadyFiredOrDisposed), (Some("unconsumed-once"), SkipReason::PropagationStopped),]
+  );
+  // Disable stop and emit again: unconsumed-once MUST still fire!
+  stop_flag.store(false, Ordering::SeqCst);
+  let mut v2 = Vec::new();
+  let mrep2 = root2.emit_mut_traced::<MutSyncEv>(&mut v2);
+  assert_eq!(v2, vec!["stopper", "once-ran"]);
+  assert!(!mrep2.is_propagation_stopped());
+
+  // 3. Post-stop skip attribution in emit_mut_async_traced: OutOfScope, AlreadyFiredOrDisposed, PropagationStopped, and unconsumed once hooks.
+  let root3 = Context::new();
+  let child3 = root3.with_child_scope();
+  let disp_target3: Arc<Mutex<Option<cordis_core::Disposable>>> = Arc::new(Mutex::new(None));
+  let dt3 = Arc::clone(&disp_target3);
+  let stop_flag3 = Arc::new(AtomicBool::new(true));
+  let sf3 = Arc::clone(&stop_flag3);
+  let _a_stop = root3
+    .on_mut_async::<MutAsyncEv, _, _>(
+      move |mut p, mut ctrl| {
+        let dt3 = Arc::clone(&dt3);
+        let sf3 = Arc::clone(&sf3);
+        async move {
+          p.push("a-stopper".into());
+          if let Some(d) = dt3.lock().unwrap().take() {
+            d.dispose_sync().unwrap();
+          }
+          if sf3.load(Ordering::SeqCst) {
+            ctrl.stop_propagation();
+          }
+          Ok((p, ctrl))
+        }
+      },
+      EventOptions::priority(-10).with_label("a-stopper"),
+    )
+    .unwrap();
+  let _a_oos = child3.on_mut_async::<MutAsyncEv, _, _>(|p, c| async move { Ok((p, c)) }, EventOptions::priority(0).with_label("a-oos")).unwrap();
+  let d_dead3 = root3.on_mut_async::<MutAsyncEv, _, _>(|p, c| async move { Ok((p, c)) }, EventOptions::priority(5).with_label("a-dead")).unwrap();
+  *disp_target3.lock().unwrap() = Some(d_dead3);
+  let _a_once = root3
+    .once_mut_async::<MutAsyncEv, _, _>(
+      |mut p, c| async move {
+        p.push("a-once-ran".into());
+        Ok((p, c))
+      },
+      EventOptions::priority(10).with_label("a-unconsumed-once"),
+    )
+    .unwrap();
+
+  let (out3, arep3) = root3.emit_mut_async_traced::<MutAsyncEv>(Vec::new()).await;
+  assert_eq!(out3, Some(vec!["a-stopper".to_string()]));
+  assert!(arep3.is_propagation_stopped());
+  assert_eq!(
+    arep3.skipped.iter().map(|s| (s.label.as_deref(), s.reason)).collect::<Vec<_>>(),
+    vec![(Some("a-oos"), SkipReason::OutOfScope), (Some("a-dead"), SkipReason::AlreadyFiredOrDisposed), (Some("a-unconsumed-once"), SkipReason::PropagationStopped),]
+  );
+  stop_flag3.store(false, Ordering::SeqCst);
+  let (out4, arep4) = root3.emit_mut_async_traced::<MutAsyncEv>(Vec::new()).await;
+  assert_eq!(out4, Some(vec!["a-stopper".to_string(), "a-once-ran".to_string()]));
+  assert!(!arep4.is_propagation_stopped());
 }
 
 #[tokio::test]
