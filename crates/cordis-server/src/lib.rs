@@ -130,8 +130,8 @@ impl Headers {
 #[cfg(not(target_arch = "wasm32"))]
 impl Headers {
   impl_delegators! {
-    pub fn from_ntex(map: ntex::http::HeaderMap) -> Self => Self(map);
-    pub fn into_ntex(self) -> ntex::http::HeaderMap => self.0;
+    fn from_ntex(map: ntex::http::HeaderMap) -> Self => Self(map);
+    fn into_ntex(self) -> ntex::http::HeaderMap => self.0;
     fn set_str(&mut self, k: &str, v: &str) => if let Some((n, hv)) = Self::parse_pair(k, v) { self.0.insert(n, hv); };
     fn append_str(&mut self, k: &str, v: &str) => if let Some((n, hv)) = Self::parse_pair(k, v) { self.0.append(n, hv); };
     pub fn get_all(&self, k: &str) -> Vec<&str> => self.0.get_all(k).filter_map(|v| v.to_str().ok()).collect();
@@ -501,7 +501,7 @@ impl Request {
 }
 
 fn sanitize_status_text(raw: String) -> Option<String> {
-  let val = match http::sanitize_header_value(&raw) {
+  let val = match cordis_http::sanitize_header_value(&raw) {
     Cow::Borrowed(_) => raw,
     Cow::Owned(s) => s,
   };
@@ -1141,13 +1141,10 @@ fn encoding_q_pair(header: &str, a: &str, b: &str) -> (f32, f32) {
 }
 
 pub mod http {
-  pub use super::{BoxByteStream, FinalizedBody, Headers, HttpResponseData, Request, Response};
   #[cfg(not(target_arch = "wasm32"))]
-  pub use super::{BoxNativeByteStream, NativeBytes};
-  use super::{Res, is_valid_http_token};
+  use super::{BoxByteStream, FinalizedBody};
+  use super::{Headers, Res, is_valid_http_token};
   use std::borrow::Cow;
-
-  pub use cordis_http::sanitize_header_value;
 
   pub fn decode_percent_lenient(s: &str) -> Cow<'_, str> {
     percent_encoding::percent_decode_str(s).decode_utf8_lossy()
@@ -1648,10 +1645,9 @@ pub mod server {
       }
     };
   }
-  dispose_handle!(RouteHandle, |st, id| {
+  dispose_handle!(HttpRoute, |st, id| {
     write(&st.routes).remove(id);
   });
-  pub type HttpRoute = RouteHandle;
   dispose_handle!(FallbackHandle, |st, id| {
     let mut table = write(&st.fallbacks);
     table.fallbacks.remove(&id);
@@ -1845,7 +1841,6 @@ pub mod server {
     }
     impl_delegators! {
       pub fn port(&self) -> u16 => self.state.bound_port;
-      pub fn http_routes(&self) -> Vec<RouteDescriptor> => self.routes();
       pub fn routes(&self) -> Vec<RouteDescriptor> => read(&self.state.routes).descriptors();
       pub fn fallback(&self, ctx: &Context, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> => self.prefix_fallback(ctx, "/", h, RouteOptions::new());
       pub fn group(&self, ctx: &Context, prefix: impl Into<String>) -> RouteGroup => RouteGroup { server: self.clone(), ctx: ctx.clone(), prefix: prefix_from_path(prefix.into()), options: RouteOptions::new(), hooks: RouteHooks::new() };
@@ -1872,7 +1867,7 @@ pub mod server {
       let id = self.state.next_route_id.fetch_add(1, Ordering::Relaxed);
       let method = m.to_ascii_lowercase();
       let (full, desc) = self.make_descriptor(ctx, id, method.clone(), p, options);
-      let handle = Arc::new(RouteHandle { id, state: Arc::clone(&self.state), disposed: AtomicBool::new(false) });
+      let handle = Arc::new(HttpRoute { id, state: Arc::clone(&self.state), disposed: AtomicBool::new(false) });
       let rd = Arc::clone(&handle);
       on_dispose(ctx, "server.http_route", move || rd.dispose())?;
       write(&self.state.routes).insert(id, method, &full, Arc::clone(&desc), Arc::new((desc, h)));
@@ -3334,8 +3329,8 @@ pub mod middleware {
 
   #[cfg(feature = "forwarded")]
   pub mod forwarded {
-    pub use cordis_http::{IpRange, normalize_ip};
-    use cordis_http::{parse_bracketed_ipv6, split_host_port};
+    pub use cordis_http::IpRange;
+    use cordis_http::{normalize_ip, parse_bracketed_ipv6, split_host_port};
     use serde::{Deserialize, Serialize};
     use std::{
       collections::{BTreeMap, HashSet},
