@@ -1,0 +1,137 @@
+use alloc::string::{String, ToString};
+use core::fmt;
+
+use crate::error::{IntegrityError, to_arr};
+
+pub const BLAKE3_HASH_LEN: usize = 32;
+
+#[inline]
+pub fn blake3_hash(d: &[u8]) -> Blake3Hash {
+  Blake3Hash(*blake3::hash(d).as_bytes())
+}
+
+#[inline]
+pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+  blake3::Hash::from(*a) == blake3::Hash::from(*b)
+}
+
+#[allow(clippy::derived_hash_with_manual_eq)]
+#[derive(Clone, Copy, Eq, PartialOrd, Ord, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[repr(transparent)]
+pub struct Blake3Hash([u8; BLAKE3_HASH_LEN]);
+
+impl Blake3Hash {
+  pub const ZERO: Self = Self([0u8; BLAKE3_HASH_LEN]);
+  #[inline]
+  pub const fn from_bytes(b: [u8; BLAKE3_HASH_LEN]) -> Self {
+    Self(b)
+  }
+  #[inline]
+  pub const fn as_bytes(&self) -> &[u8; BLAKE3_HASH_LEN] {
+    &self.0
+  }
+  pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
+    to_arr(s, "BLAKE3 hash").map(Self)
+  }
+  pub fn to_hex(&self) -> String {
+    String::from(blake3::Hash::from(self.0).to_hex().as_str())
+  }
+  pub fn from_hex(h: &str) -> Result<Self, IntegrityError> {
+    crate::codec::decode_hex_array::<BLAKE3_HASH_LEN>(h).map(Self).map_err(|e| IntegrityError::InvalidHex(e.to_string()))
+  }
+}
+impl PartialEq for Blake3Hash {
+  #[inline]
+  fn eq(&self, o: &Self) -> bool {
+    constant_time_eq_32(&self.0, &o.0)
+  }
+}
+impl fmt::Display for Blake3Hash {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(blake3::Hash::from(self.0).to_hex().as_str())
+  }
+}
+impl fmt::Debug for Blake3Hash {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "Blake3Hash({self})")
+  }
+}
+impl AsRef<[u8]> for Blake3Hash {
+  fn as_ref(&self) -> &[u8] {
+    &self.0
+  }
+}
+impl From<[u8; BLAKE3_HASH_LEN]> for Blake3Hash {
+  fn from(b: [u8; BLAKE3_HASH_LEN]) -> Self {
+    Self(b)
+  }
+}
+impl From<Blake3Hash> for [u8; BLAKE3_HASH_LEN] {
+  fn from(h: Blake3Hash) -> Self {
+    h.0
+  }
+}
+
+#[derive(Clone, Default)]
+pub struct Blake3Hasher {
+  inner: blake3::Hasher,
+}
+
+impl fmt::Debug for Blake3Hasher {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Blake3Hasher").finish_non_exhaustive()
+  }
+}
+impl Blake3Hasher {
+  #[inline]
+  pub fn new() -> Self {
+    Self::default()
+  }
+  #[inline]
+  pub fn update(&mut self, i: &[u8]) -> &mut Self {
+    self.inner.update(i);
+    self
+  }
+  #[inline]
+  pub fn update_len_prefixed(&mut self, i: &[u8]) -> &mut Self {
+    self.inner.update(&(i.len() as u64).to_le_bytes()).update(i);
+    self
+  }
+  #[inline]
+  pub fn update_postcard<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<(), postcard::Error> {
+    postcard::serialize_with_flavor(value, Blake3HashFlavor(self))
+  }
+  #[inline]
+  pub fn finalize(&self) -> Blake3Hash {
+    Blake3Hash(*self.inner.finalize().as_bytes())
+  }
+}
+
+/// Streaming `postcard` serialization flavor that feeds canonical bytes directly into a [`Blake3Hasher`].
+#[derive(Debug)]
+pub struct Blake3HashFlavor<'a>(pub &'a mut Blake3Hasher);
+
+impl<'a> Blake3HashFlavor<'a> {
+  #[inline]
+  pub fn new(hasher: &'a mut Blake3Hasher) -> Self {
+    Self(hasher)
+  }
+}
+
+impl postcard::ser_flavors::Flavor for Blake3HashFlavor<'_> {
+  type Output = ();
+  #[inline]
+  fn try_push(&mut self, data: u8) -> postcard::Result<()> {
+    self.0.update(&[data]);
+    Ok(())
+  }
+  #[inline]
+  fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+    self.0.update(data);
+    Ok(())
+  }
+  #[inline]
+  fn finalize(self) -> postcard::Result<Self::Output> {
+    Ok(())
+  }
+}
