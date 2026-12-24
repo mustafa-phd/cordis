@@ -9,28 +9,26 @@ use cordis_fs::{
 use cordis_http::{HttpTlsConfig, build_rustls_client_config};
 #[cfg(feature = "compression")]
 use cordis_server::CompressionEncoding;
+#[cfg(feature = "tls")]
+use cordis_server::ServerTlsConfig;
 #[cfg(feature = "static-files")]
 use cordis_server::static_files::{self, StaticConfig};
 use cordis_server::{BodyLimit, BoxByteStream, FinalizedBody, Headers, Request, Server, ServerConfig};
 use futures_util::StreamExt;
 #[cfg(feature = "tls")]
 use ntex::{SharedCfg, client::Client, tls::rustls::TlsConnector};
+#[cfg(feature = "tls")]
+use rcgen::{BasicConstraints, CertificateParams, CertifiedKey, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, generate_simple_self_signed};
 use std::path::{Path, PathBuf};
-#[cfg(feature = "static-files")]
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "static-files")]
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 #[cfg(feature = "static-files")]
 use url::Url;
 
-/// Configurable [`FsProvider`] wrapper over [`LocalFs`] for static-files tests.
-///
-/// Tracks `read`, root `realpath`, `resolve_and_stat`, and `resolve_and_stat_batch` calls,
-/// and supports injecting one-shot root `realpath` failures or fail-closed non-root `realpath` errors.
 #[cfg(feature = "static-files")]
 pub struct HookedLocalFs {
   inner: LocalFs,
@@ -57,42 +55,33 @@ impl HookedLocalFs {
       fail_non_root_realpath: false,
     }
   }
-
   pub fn with_root_dir(mut self, root: &Path) -> Self {
     self.root_url = Some(Url::from_directory_path(root).expect("valid root directory path").as_str().trim_end_matches('/').to_owned());
     self
   }
-
   pub fn fail_first_root_realpath(self) -> Self {
     self.fail_first_root_realpath.store(true, Ordering::SeqCst);
     self
   }
-
   pub fn fail_non_root_realpath(mut self) -> Self {
     self.fail_non_root_realpath = true;
     self
   }
-
   pub fn read_calls(&self) -> usize {
     self.read_calls.load(Ordering::SeqCst)
   }
-
   pub fn root_realpath_calls(&self) -> usize {
     self.root_realpath_calls.load(Ordering::Relaxed)
   }
-
   pub fn resolve_and_stat_calls(&self) -> usize {
     self.resolve_and_stat_calls.load(Ordering::Relaxed)
   }
-
   pub fn resolve_batches(&self) -> Vec<Vec<String>> {
     self.resolve_batches.lock().unwrap().clone()
   }
-
   pub fn clear_batches(&self) {
     self.resolve_batches.lock().unwrap().clear();
   }
-
   fn is_root(&self, url: &Url) -> bool {
     self.root_url.as_deref().is_some_and(|root| url.as_str().trim_end_matches('/') == root)
   }
@@ -103,20 +92,16 @@ impl FsProvider for HookedLocalFs {
   fn capabilities(&self) -> Capabilities {
     self.inner.capabilities()
   }
-
   fn supported_ops(&self) -> SupportedOps {
     self.inner.supported_ops()
   }
-
   fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
     self.read_calls.fetch_add(1, Ordering::SeqCst);
     self.inner.read(url, opts, ctx)
   }
-
   fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
     self.inner.stat(url, follow, ctx)
   }
-
   fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
     if self.is_root(&url) {
       self.root_realpath_calls.fetch_add(1, Ordering::Relaxed);
@@ -130,7 +115,6 @@ impl FsProvider for HookedLocalFs {
     }
     self.inner.realpath(url, ctx)
   }
-
   fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
     self.resolve_and_stat_calls.fetch_add(1, Ordering::Relaxed);
     if self.fail_non_root_realpath && !self.is_root(&url) {
@@ -138,19 +122,14 @@ impl FsProvider for HookedLocalFs {
     }
     self.inner.resolve_and_stat(url, follow, ctx)
   }
-
   fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
     self.resolve_batches.lock().unwrap().push(urls.iter().map(|u| u.as_str().to_owned()).collect());
     if self.fail_non_root_realpath {
-      let (owned, ctx): (Vec<Url>, OpContext) = (urls.to_vec(), ctx.clone());
+      let (owned, ctx) = (urls.to_vec(), ctx.clone());
       return Box::pin(async move {
         let mut out = Vec::with_capacity(owned.len());
         for url in owned {
-          if self.is_root(&url) {
-            out.push(self.inner.resolve_and_stat(url, opts.follow, &ctx).await);
-          } else {
-            out.push(Err(FsError::not_supported(Some(url), "no realpath")));
-          }
+          out.push(if self.is_root(&url) { self.inner.resolve_and_stat(url, opts.follow, &ctx).await } else { Err(FsError::not_supported(Some(url), "no realpath")) });
         }
         out
       });
@@ -165,27 +144,29 @@ pub fn decompress_all(enc: CompressionEncoding, data: &[u8]) -> Vec<u8> {
 }
 
 pub struct TempDirGuard(PathBuf);
-
 impl TempDirGuard {
   pub fn new(prefix: &str) -> Self {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let pid = std::process::id();
-    let path = std::env::temp_dir().join(format!("{prefix}-{pid}-{nanos}-{n}"));
+    let path = std::env::temp_dir().join(format!("{prefix}-{}-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(), COUNTER.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&path).expect("create temp dir");
     Self(path)
   }
-
   pub fn path(&self) -> &Path {
     &self.0
   }
 }
-
 impl Drop for TempDirGuard {
   fn drop(&mut self) {
     let _ = std::fs::remove_dir_all(&self.0);
   }
+}
+
+pub fn hdrs(pairs: &[(&str, &str)]) -> Headers {
+  let mut h = Headers::new();
+  for &(k, v) in pairs {
+    h.append(k, v);
+  }
+  h
 }
 
 #[derive(Debug, Clone)]
@@ -196,28 +177,16 @@ pub struct TestRequest {
   pub body: Option<Vec<u8>>,
 }
 
+macro_rules! req_verbs {
+  ($($f:ident => $m:literal),* $(,)?) => {
+    $(pub fn $f(url: impl Into<String>) -> Self { Self::new($m, url) })*
+  };
+}
 impl TestRequest {
   pub fn new(m: impl Into<String>, url: impl Into<String>) -> Self {
     Self { method: m.into().to_ascii_uppercase(), url: url.into(), headers: Vec::new(), body: None }
   }
-  pub fn get(url: impl Into<String>) -> Self {
-    Self::new("GET", url)
-  }
-  pub fn head(url: impl Into<String>) -> Self {
-    Self::new("HEAD", url)
-  }
-  pub fn post(url: impl Into<String>) -> Self {
-    Self::new("POST", url)
-  }
-  pub fn put(url: impl Into<String>) -> Self {
-    Self::new("PUT", url)
-  }
-  pub fn delete(url: impl Into<String>) -> Self {
-    Self::new("DELETE", url)
-  }
-  pub fn options(url: impl Into<String>) -> Self {
-    Self::new("OPTIONS", url)
-  }
+  req_verbs!(get => "GET", head => "HEAD", post => "POST", put => "PUT", delete => "DELETE", options => "OPTIONS");
   pub fn header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self {
     self.headers.push((k.as_ref().to_owned(), v.into()));
     self
@@ -235,7 +204,6 @@ pub struct TestResponse {
   pub headers: Headers,
   pub body: Vec<u8>,
 }
-
 impl TestResponse {
   pub fn status(&self) -> u16 {
     self.status
@@ -266,14 +234,9 @@ async fn body_bytes(body: FinalizedBody) -> Vec<u8> {
 }
 
 pub async fn inject_req(server: &Server, method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> (u16, Headers, Vec<u8>) {
-  let mut hdrs = Headers::new();
-  for &(k, v) in headers {
-    hdrs.append(k, v);
-  }
-  let req = Request::new(method, url, hdrs, (!body.is_empty()).then(|| body.to_vec()), BodyLimit::default());
+  let req = Request::new(method, url, hdrs(headers), (!body.is_empty()).then(|| body.to_vec()), BodyLimit::default());
   let res = server.inject(req).await;
-  let bytes = body_bytes(res.body).await;
-  (res.status, res.headers, bytes)
+  (res.status, res.headers, body_bytes(res.body).await)
 }
 
 pub async fn inject_get(server: &Server, url: &str) -> (u16, Headers, Vec<u8>) {
@@ -324,17 +287,45 @@ impl StaticApp {
   pub async fn new(prefix: &str, files: &[(&str, &[u8])], cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
     Self::with_opts(prefix, files, Arc::new(LocalFs::new()), ServerConfig::default(), cfg_fn).await
   }
-
   pub async fn with_opts(prefix: &str, files: &[(&str, &[u8])], provider: Arc<dyn FsProvider>, srv_cfg: ServerConfig, cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
     let dir = TempDirGuard::new(prefix);
     write_files(dir.path(), files);
     let (ctx, server, _mount) = mount_static(dir.path(), provider, srv_cfg, cfg_fn).await;
     Self { dir, ctx, server, _mount }
   }
-
   pub async fn dispose(self) {
     self.ctx.fiber().dispose().await.unwrap();
   }
+}
+
+#[cfg(feature = "tls")]
+pub struct CertBundle {
+  pub cert_pem: Vec<u8>,
+  pub cert_der: Vec<u8>,
+  pub key_pem: Vec<u8>,
+  pub key_der: Vec<u8>,
+}
+
+#[cfg(feature = "tls")]
+pub fn generate_ca(cn: &str) -> (CertBundle, Issuer<'static, KeyPair>) {
+  let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+  params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+  params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+  params.distinguished_name.push(DnType::CommonName, cn);
+  let key = KeyPair::generate().unwrap();
+  let cert = params.self_signed(&key).unwrap();
+  let bundle = CertBundle { cert_pem: cert.pem().into_bytes(), cert_der: cert.der().to_vec(), key_pem: key.serialize_pem().into_bytes(), key_der: key.serialize_der() };
+  (bundle, Issuer::new(params, key))
+}
+
+#[cfg(feature = "tls")]
+pub fn generate_leaf(sans: Vec<String>, cn: &str, eku: ExtendedKeyUsagePurpose, issuer: &Issuer<'static, KeyPair>) -> CertBundle {
+  let mut params = CertificateParams::new(sans).unwrap();
+  params.distinguished_name.push(DnType::CommonName, cn);
+  params.extended_key_usages = vec![eku];
+  let key = KeyPair::generate().unwrap();
+  let cert = params.signed_by(&key, issuer).unwrap();
+  CertBundle { cert_pem: cert.pem().into_bytes(), cert_der: cert.der().to_vec(), key_pem: key.serialize_pem().into_bytes(), key_der: key.serialize_der() }
 }
 
 #[cfg(feature = "tls")]
@@ -346,8 +337,7 @@ where
 {
   let rustls_cfg = build_rustls_client_config(&tls_cfg, alpn).map_err(|e| e.to_string())?;
   tokio::task::spawn_blocking(move || {
-    let sys = ntex::rt::System::new(name, ntex::rt::DefaultRuntime);
-    sys.block_on(async move {
+    ntex::rt::System::new(name, ntex::rt::DefaultRuntime).block_on(async move {
       let client = Client::builder().tls_connector(TlsConnector::from(rustls_cfg)).build(SharedCfg::new(name));
       f(client).await
     })
@@ -356,11 +346,38 @@ where
   .map_err(|e| e.to_string())
 }
 
+#[cfg(feature = "tls")]
+pub async fn start_h2_server(cfg_fn: impl FnOnce(&mut ServerConfig)) -> (Context, Server, Vec<u8>) {
+  let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+  let cert_pem = cert.pem().into_bytes();
+  let mut cfg = ServerConfig::new(0).with_tls(ServerTlsConfig::from_pem(cert_pem.clone(), signing_key.serialize_pem().into_bytes()));
+  cfg_fn(&mut cfg);
+  let ctx = Context::new();
+  let srv = start_server(&ctx, cfg).await;
+  (ctx, srv, cert_pem)
+}
+
+#[cfg(feature = "tls")]
+pub async fn run_h2_client<F, Fut, T>(cert_pem: Vec<u8>, f: F) -> T
+where
+  F: FnOnce(Client) -> Fut + Send + 'static,
+  Fut: std::future::Future<Output = T>,
+  T: Send + 'static,
+{
+  run_tls_client(HttpTlsConfig::new().with_custom_ca_pem(cert_pem), vec![b"h2".to_vec()], "h2-test-client", f).await.unwrap()
+}
+
 pub async fn start_server(ctx: &Context, mut cfg: ServerConfig) -> Server {
   cfg.host = "127.0.0.1".into();
   cfg.port = 0;
   cfg.max_port = None;
   Server::start(ctx, cfg).await.expect("start loopback test server")
+}
+
+pub fn in_mem(cfg: ServerConfig) -> (Context, Server) {
+  let ctx = Context::new();
+  let srv = Server::new_in_memory(&ctx, cfg).unwrap();
+  (ctx, srv)
 }
 
 pub fn text_route(server: &Server, ctx: &Context, method: &str, path: &str, body: &'static str) {
@@ -388,63 +405,43 @@ pub async fn open_raw(server: &Server, wire: &[u8]) -> TcpStream {
 }
 
 pub async fn open_raw_get(server: &Server, path: &str) -> TcpStream {
-  let port = server.port();
-  let wire = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-  open_raw(server, wire.as_bytes()).await
+  open_raw(server, format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", server.port()).as_bytes()).await
 }
 
 pub async fn send_raw(server: &Server, wire: &[u8]) -> Vec<u8> {
-  let mut stream = connect_loopback(server.port()).await;
-  stream.write_all(wire).await.unwrap_or_else(|e| panic!("send_raw write failed ({} bytes): {e}", wire.len()));
-  stream.flush().await.unwrap_or_else(|e| panic!("send_raw flush failed: {e}"));
-
+  let mut stream = open_raw(server, wire).await;
   let mut raw = Vec::new();
-  let mut buf = [0u8; 8192];
-  loop {
-    match stream.read(&mut buf).await {
-      Ok(0) => break,
-      Ok(n) => raw.extend_from_slice(&buf[..n]),
-      Err(e) => panic!("send_raw read failed after {} bytes: {e}", raw.len()),
-    }
-  }
+  stream.read_to_end(&mut raw).await.unwrap_or_else(|e| panic!("send_raw read failed after {} bytes: {e}", raw.len()));
   raw
 }
 
 pub async fn send_raw_chunked<C: AsRef<[u8]>>(server: &Server, head: &[u8], chunks: &[C]) -> Vec<u8> {
-  let mut stream = connect_loopback(server.port()).await;
-  stream.write_all(head).await.expect("write chunked request head");
+  let mut stream = open_raw(server, head).await;
   for piece in chunks {
-    let bytes = piece.as_ref();
-    let frame = format!("{:x}\r\n", bytes.len());
-    stream.write_all(frame.as_bytes()).await.expect("write chunk size");
-    stream.write_all(bytes).await.expect("write chunk body");
+    let b = piece.as_ref();
+    stream.write_all(format!("{:x}\r\n", b.len()).as_bytes()).await.expect("write chunk size");
+    stream.write_all(b).await.expect("write chunk body");
     stream.write_all(b"\r\n").await.expect("write chunk trailer");
     stream.flush().await.expect("flush chunk");
   }
   stream.write_all(b"0\r\n\r\n").await.expect("write terminal chunk");
   stream.flush().await.expect("flush terminal chunk");
-
   let mut raw = Vec::new();
   stream.read_to_end(&mut raw).await.expect("read chunked response");
   raw
 }
 
 pub async fn send(server: &Server, req: TestRequest) -> TestResponse {
-  let port = server.port();
-
-  let has_host = req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
-  let has_conn = req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("connection"));
-  let has_cl = req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
-
+  let has = |name: &str| req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
   let mut wire = format!("{} {} HTTP/1.1\r\n", req.method, req.url).into_bytes();
-  if !has_host {
-    wire.extend_from_slice(format!("Host: 127.0.0.1:{port}\r\n").as_bytes());
+  if !has("host") {
+    wire.extend_from_slice(format!("Host: 127.0.0.1:{}\r\n", server.port()).as_bytes());
   }
-  if !has_conn {
+  if !has("connection") {
     wire.extend_from_slice(b"Connection: close\r\n");
   }
   if let Some(ref b) = req.body
-    && !has_cl
+    && !has("content-length")
   {
     wire.extend_from_slice(format!("Content-Length: {}\r\n", b.len()).as_bytes());
   }
@@ -455,36 +452,28 @@ pub async fn send(server: &Server, req: TestRequest) -> TestResponse {
   if let Some(ref b) = req.body {
     wire.extend_from_slice(b);
   }
+  parse_http_response(&send_raw(server, &wire).await, req.method.eq_ignore_ascii_case("HEAD"))
+}
 
-  let raw = send_raw(server, &wire).await;
-  parse_http_response(&raw, req.method.eq_ignore_ascii_case("HEAD"))
+pub async fn send_get(server: &Server, url: &str) -> TestResponse {
+  send(server, TestRequest::get(url)).await
 }
 
 fn parse_http_response(raw: &[u8], is_head: bool) -> TestResponse {
-  let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-    panic!("malformed HTTP response (no CRLFCRLF): {:?}", String::from_utf8_lossy(raw));
-  };
-  let head = std::str::from_utf8(&raw[..head_end]).expect("UTF-8 response head");
-  let mut lines = head.split("\r\n");
-  let status_line = lines.next().expect("status line");
-  let mut sp = status_line.splitn(3, ' ');
-  let _ver = sp.next();
+  let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or_else(|| panic!("malformed HTTP response: {:?}", String::from_utf8_lossy(raw)));
+  let mut lines = std::str::from_utf8(&raw[..head_end]).expect("UTF-8 response head").split("\r\n");
+  let mut sp = lines.next().expect("status line").splitn(3, ' ');
+  let _ = sp.next();
   let status: u16 = sp.next().expect("status code").parse().expect("u16 status");
   let status_text = sp.next().unwrap_or("").to_owned();
-
-  let mut headers = Headers::new();
-  let mut chunked = false;
-  for line in lines {
-    if let Some((k, v)) = line.split_once(':') {
-      let k = k.trim();
-      let v = v.trim();
-      if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
-        chunked = true;
-      }
-      headers.append(k, v);
+  let (mut headers, mut chunked) = (Headers::new(), false);
+  for (k, v) in lines.filter_map(|l| l.split_once(':')) {
+    let (k, v) = (k.trim(), v.trim());
+    if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
+      chunked = true;
     }
+    headers.append(k, v);
   }
-
   let body_raw = &raw[head_end + 4..];
   let body = if is_head {
     Vec::new()
@@ -493,33 +482,22 @@ fn parse_http_response(raw: &[u8], is_head: bool) -> TestResponse {
   } else {
     body_raw.to_vec()
   };
-
   TestResponse { status, status_text, headers, body }
 }
 
 fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
   let mut out = Vec::new();
   loop {
-    let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
-      panic!("malformed chunked body: missing CRLF after chunk size (remaining: {:?})", String::from_utf8_lossy(data));
-    };
-    let size_header = std::str::from_utf8(&data[..pos]).unwrap_or_else(|e| panic!("malformed chunked body: non-UTF-8 chunk size line: {e}"));
-    let size_line = size_header.split(';').next().unwrap_or("").trim();
-    let size = usize::from_str_radix(size_line, 16).unwrap_or_else(|e| panic!("malformed chunked body: invalid hex chunk size {size_line:?}: {e}"));
+    let pos = data.windows(2).position(|w| w == b"\r\n").unwrap_or_else(|| panic!("malformed chunked body: {:?}", String::from_utf8_lossy(data)));
+    let size_line = std::str::from_utf8(&data[..pos]).expect("UTF-8 chunk size").split(';').next().unwrap_or("").trim();
+    let size = usize::from_str_radix(size_line, 16).unwrap_or_else(|e| panic!("invalid hex chunk size {size_line:?}: {e}"));
     data = &data[pos + 2..];
     if size == 0 {
-      if !data.starts_with(b"\r\n") && !data.windows(4).any(|w| w == b"\r\n\r\n") {
-        panic!("malformed chunked body: missing terminal CRLF after 0-length chunk (remaining: {:?})", String::from_utf8_lossy(data));
-      }
+      assert!(data.starts_with(b"\r\n") || data.windows(4).any(|w| w == b"\r\n\r\n"), "missing terminal CRLF after 0-length chunk");
       return out;
     }
-    if data.len() < size + 2 {
-      panic!("malformed chunked body: truncated chunk (expected {size} bytes + CRLF, got {} bytes)", data.len());
-    }
+    assert!(data.len() >= size + 2 && &data[size..size + 2] == b"\r\n", "truncated or malformed chunk of {size} bytes");
     out.extend_from_slice(&data[..size]);
-    if &data[size..size + 2] != b"\r\n" {
-      panic!("malformed chunked body: missing CRLF after {size}-byte chunk");
-    }
     data = &data[size + 2..];
   }
 }
