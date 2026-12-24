@@ -1479,3 +1479,56 @@ async fn local_watcher_partial_policy_escape_redaction_and_fifo_rejection() {
   let dl = Duration::from_secs(2);
   assert_eq!(tokio::time::timeout(dl, fs.watch_async(&fifo_url, WatchOptions::default())).await.unwrap().err().unwrap().code, FsErrorCode::NotSupported);
 }
+
+#[tokio::test]
+async fn local_fs_root_cache_o1_lru_eviction_and_invalidation() {
+  let tmp = TempDir::new("root-cache-lru");
+  let (r1, r2, r3) = (tmp.mkdir("r1"), tmp.mkdir("r2"), tmp.mkdir("r3"));
+  let (f1, f2, f3) = (tmp.write("r1/a.txt", b"1"), tmp.write("r2/b.txt", b"2"), tmp.write("r3/c.txt", b"3"));
+  let (u1, u2, u3) = (file_url(&f1), file_url(&f2), file_url(&f3));
+  let (c1, c2, c3) = (OpContext::confined(&r1), OpContext::confined(&r2), OpContext::confined(&r3));
+
+  // Capacity 2: verify MRU promotion and single-entry LRU eviction (no full clear)
+  let local = LocalFs::with_root_cache_capacity(2);
+  assert_eq!(local.root_cache_len(), 0);
+  assert_eq!(local.stat(u1.clone(), true, &c1).await.unwrap().size, 1);
+  assert_eq!(local.root_cache_len(), 1);
+  assert!(local.root_cache_contains(&r1));
+
+  assert_eq!(local.stat(u2.clone(), true, &c2).await.unwrap().size, 1);
+  assert_eq!(local.root_cache_len(), 2);
+  assert!(local.root_cache_contains(&r1) && local.root_cache_contains(&r2));
+
+  // Touch r1 -> promotes r1 to MRU; r2 becomes LRU
+  assert_eq!(local.stat(u1.clone(), true, &c1).await.unwrap().size, 1);
+  assert_eq!(local.root_cache_len(), 2);
+
+  // Insert r3 -> evicts only r2 (LRU), retaining r1 (MRU) and r3
+  assert_eq!(local.stat(u3.clone(), true, &c3).await.unwrap().size, 1);
+  assert_eq!(local.root_cache_len(), 2);
+  assert!(local.root_cache_contains(&r1) && !local.root_cache_contains(&r2) && local.root_cache_contains(&r3));
+
+  // Re-open evicted r2 -> evicts r1 (now LRU), retaining r3 and r2
+  assert_eq!(local.stat(u2.clone(), true, &c2).await.unwrap().size, 1);
+  assert_eq!(local.root_cache_len(), 2);
+  assert!(!local.root_cache_contains(&r1) && local.root_cache_contains(&r2) && local.root_cache_contains(&r3));
+
+  // Deleting cached root r3 invalidates and purges it from the cache on next access
+  std::fs::remove_dir_all(&r3).unwrap();
+  assert_err(local.stat(u3, true, &c3).await, FsErrorCode::NotFound);
+  assert!(!local.root_cache_contains(&r3));
+  assert_eq!(local.root_cache_len(), 1);
+  assert!(local.root_cache_contains(&r2));
+
+  // Capacity 0 never caches; capacity 1 retains only the single most recently used root
+  let zero = LocalFs::with_root_cache_capacity(0);
+  assert_eq!(zero.stat(u1.clone(), true, &c1).await.unwrap().size, 1);
+  assert_eq!(zero.root_cache_len(), 0);
+  assert!(!zero.root_cache_contains(&r1));
+
+  let one = LocalFs::with_root_cache_capacity(1);
+  assert_eq!(one.stat(u1, true, &c1).await.unwrap().size, 1);
+  assert!(one.root_cache_len() == 1 && one.root_cache_contains(&r1));
+  assert_eq!(one.stat(u2, true, &c2).await.unwrap().size, 1);
+  assert!(one.root_cache_len() == 1 && !one.root_cache_contains(&r1) && one.root_cache_contains(&r2));
+}

@@ -851,7 +851,7 @@ impl fmt::Debug for FileRef {
 }
 
 pub mod intercept {
-  use super::{FsResult, normalize_prefix, path_prefix_match};
+  use super::{FsResult, normalize_prefix};
   use serde::{Deserialize, Serialize};
   use std::{
     collections::HashMap,
@@ -954,25 +954,41 @@ pub mod intercept {
       let rules = match (&self.rules, &other.rules) {
         (None, r) | (r, None) => r.clone(),
         (Some(lhs), Some(rhs)) => {
-          let mut out = Vec::<FsInterceptRule>::new();
-          for (na, pa) in lhs.iter().filter_map(|a| normalize_prefix(&a.prefix, true, "intercept").ok().map(|n| (n, a.permissions))) {
-            for (nb, pb) in rhs.iter().filter_map(|b| normalize_prefix(&b.prefix, true, "intercept").ok().map(|n| (n, b.permissions))) {
-              let perms = pa & pb;
-              let p = if perms.is_empty() {
-                continue;
-              } else if prefix_contains(&na, &nb) {
-                nb
-              } else if prefix_contains(&nb, &na) {
-                na.clone()
-              } else {
-                continue;
-              };
-              if let Some(r) = out.iter_mut().find(|r| r.prefix == p) {
-                r.permissions |= perms;
-              } else {
-                out.push(FsInterceptRule::new(p, perms));
+          let norm = |rs: &[FsInterceptRule]| -> Vec<(String, FsPermissionSet)> {
+            let mut out = Vec::with_capacity(rs.len());
+            let mut idx = HashMap::with_capacity(rs.len());
+            for r in rs.iter().filter(|r| !r.permissions.is_empty()) {
+              if let Ok(p) = normalize_prefix(&r.prefix, true, "intercept") {
+                if let Some(&i) = idx.get(&p) {
+                  let (_, perms): &mut (String, FsPermissionSet) = &mut out[i];
+                  *perms |= r.permissions;
+                } else {
+                  idx.insert(p.clone(), out.len());
+                  out.push((p, r.permissions));
+                }
               }
             }
+            out
+          };
+          let (la, rb) = (norm(lhs), norm(rhs));
+          let (idx_a, idx_b) = (PolicyIndex::from_pairs(&la), PolicyIndex::from_pairs(&rb));
+          let (mut out, mut seen) = (Vec::<FsInterceptRule>::new(), HashMap::<String, usize>::new());
+          let mut push = |p: &str, perms: FsPermissionSet| {
+            if perms.is_empty() {
+              return;
+            }
+            if let Some(&i) = seen.get(p) {
+              out[i].permissions |= perms;
+            } else {
+              seen.insert(p.to_owned(), out.len());
+              out.push(FsInterceptRule::new(p, perms));
+            }
+          };
+          for (p, perms) in &rb {
+            push(p, *perms & idx_a.ancestors_perms(p));
+          }
+          for (p, perms) in &la {
+            push(p, *perms & idx_b.ancestors_perms(p));
           }
           Some(out)
         }
@@ -987,24 +1003,6 @@ pub mod intercept {
     });
     &s[..s.trim_end_matches('/').len().max(min_len)]
   }
-  fn prefix_contains(outer: &str, inner: &str) -> bool {
-    if outer.is_empty() || inner.is_empty() {
-      outer.is_empty()
-    } else if let Some(os) = outer.strip_suffix(':') {
-      inner.strip_suffix(':').map_or_else(|| inner.split(':').next() == Some(os), |s| s == os)
-    } else if inner.ends_with(':') {
-      false
-    } else {
-      let (o, i) = (trim_prefix_key(outer), trim_prefix_key(inner));
-      if o.ends_with('/') { i.starts_with(o) } else { path_prefix_match(o, i) }
-    }
-  }
-  #[derive(Debug, Clone, Default)]
-  struct PolicyNode {
-    perms: FsPermissionSet,
-    prefix: Option<String>,
-    children: HashMap<String, PolicyNode>,
-  }
   fn url_segments(url: &str) -> Option<(&str, &str, &str)> {
     let (scheme, rest) = url.split_once(':')?;
     Some(if let Some(after) = rest.strip_prefix("//") {
@@ -1018,47 +1016,65 @@ pub mod intercept {
   fn trie_segs<'a>(root_seg: &'a str, tail: &'a str) -> impl Iterator<Item = &'a str> {
     (!root_seg.is_empty()).then_some(root_seg).into_iter().chain((!tail.is_empty()).then(|| tail.split('/')).into_iter().flatten())
   }
-  #[derive(Debug, Clone)]
-  pub struct FsPolicy {
-    intercept: FsIntercept,
-    unrestricted: bool,
+  #[derive(Debug, Clone, Default)]
+  struct PolicyNode {
+    perms: FsPermissionSet,
+    prefix: Option<String>,
+    children: HashMap<String, PolicyNode>,
+  }
+  #[derive(Debug, Clone, Default)]
+  struct PolicyIndex {
     catch_all: FsPermissionSet,
     schemes: HashMap<String, FsPermissionSet>,
     prefixes: HashMap<String, PolicyNode>,
   }
-  impl FsPolicy {
-    pub fn compile(intercept: FsIntercept) -> FsResult<Self> {
-      let (mut norm, mut seen, unrestricted) = (Vec::<FsInterceptRule>::new(), HashMap::<String, usize>::new(), intercept.rules.is_none());
-      let (mut catch_all, mut schemes, mut prefixes) = (FsPermissionSet::NONE, HashMap::new(), HashMap::<String, PolicyNode>::new());
-      if let Some(raw) = &intercept.rules {
-        for r in raw {
-          let p = normalize_prefix(&r.prefix, true, "intercept")?;
-          if let Some(&idx) = seen.get(&p) {
-            norm[idx].permissions |= r.permissions;
-          } else {
-            seen.insert(p.clone(), norm.len());
-            norm.push(FsInterceptRule::new(p, r.permissions));
-          }
-        }
-        for r in norm.iter().filter(|r| !r.permissions.is_empty()) {
-          if r.prefix.is_empty() {
-            catch_all |= r.permissions;
-          } else if let Some(sc) = r.prefix.strip_suffix(':') {
-            *schemes.entry(sc.to_owned()).or_insert(FsPermissionSet::NONE) |= r.permissions;
-          } else if let Some((sc, root_seg, tail)) = url_segments(&r.prefix) {
-            let node = trie_segs(root_seg, tail).fold(prefixes.entry(sc.to_owned()).or_default(), |n, s| n.children.entry(s.to_owned()).or_default());
-            node.perms |= r.permissions;
-            node.prefix.get_or_insert_with(|| trim_prefix_key(&r.prefix).to_owned());
-          }
+  impl PolicyIndex {
+    fn insert(&mut self, prefix: &str, perms: FsPermissionSet, store_key: bool) {
+      if perms.is_empty() {
+        return;
+      }
+      if prefix.is_empty() {
+        self.catch_all |= perms;
+      } else if let Some(sc) = prefix.strip_suffix(':') {
+        *self.schemes.entry(sc.to_owned()).or_insert(FsPermissionSet::NONE) |= perms;
+      } else if let Some((sc, root_seg, tail)) = url_segments(prefix) {
+        let node = trie_segs(root_seg, tail).fold(self.prefixes.entry(sc.to_owned()).or_default(), |n, s| n.children.entry(s.to_owned()).or_default());
+        node.perms |= perms;
+        if store_key {
+          node.prefix.get_or_insert_with(|| trim_prefix_key(prefix).to_owned());
         }
       }
-      Ok(Self { intercept: FsIntercept { rules: intercept.rules.as_ref().map(|_| norm), base_url: intercept.base_url }, unrestricted, catch_all, schemes, prefixes })
     }
-    pub fn intercept(&self) -> &FsIntercept {
-      &self.intercept
+    fn from_pairs(pairs: &[(String, FsPermissionSet)]) -> Self {
+      let mut idx = Self::default();
+      pairs.iter().for_each(|(p, perms)| idx.insert(p, *perms, false));
+      idx
     }
     fn base_perms(&self, sc: &str) -> FsPermissionSet {
       self.catch_all | self.schemes.get(sc).copied().unwrap_or(FsPermissionSet::NONE)
+    }
+    fn ancestors_perms(&self, prefix: &str) -> FsPermissionSet {
+      if prefix.is_empty() {
+        return self.catch_all;
+      }
+      if let Some(sc) = prefix.strip_suffix(':') {
+        return self.base_perms(sc);
+      }
+      let Some((sc, root_seg, tail)) = url_segments(prefix) else {
+        return self.catch_all;
+      };
+      let mut g = self.base_perms(sc);
+      let Some(mut node) = self.prefixes.get(sc) else {
+        return g;
+      };
+      for seg in trie_segs(root_seg, tail) {
+        let Some(next) = node.children.get(seg) else {
+          break;
+        };
+        node = next;
+        g |= node.perms;
+      }
+      g
     }
     fn match_trie(&self, url: &Url, req: FsPermissionSet) -> Option<&str> {
       let (mut g, mut node, (_, root_seg, tail)) = (self.base_perms(url.scheme()), self.prefixes.get(url.scheme())?, url_segments(url.as_str())?);
@@ -1075,14 +1091,41 @@ pub mod intercept {
       }
       None
     }
+  }
+  #[derive(Debug, Clone)]
+  pub struct FsPolicy {
+    intercept: FsIntercept,
+    unrestricted: bool,
+    index: PolicyIndex,
+  }
+  impl FsPolicy {
+    pub fn compile(intercept: FsIntercept) -> FsResult<Self> {
+      let (mut norm, mut seen, unrestricted, mut index) = (Vec::<FsInterceptRule>::new(), HashMap::<String, usize>::new(), intercept.rules.is_none(), PolicyIndex::default());
+      if let Some(raw) = &intercept.rules {
+        for r in raw {
+          let p = normalize_prefix(&r.prefix, true, "intercept")?;
+          if let Some(&idx) = seen.get(&p) {
+            norm[idx].permissions |= r.permissions;
+          } else {
+            seen.insert(p.clone(), norm.len());
+            norm.push(FsInterceptRule::new(p, r.permissions));
+          }
+        }
+        norm.iter().for_each(|r| index.insert(&r.prefix, r.permissions, true));
+      }
+      Ok(Self { intercept: FsIntercept { rules: intercept.rules.as_ref().map(|_| norm), base_url: intercept.base_url }, unrestricted, index })
+    }
+    pub fn intercept(&self) -> &FsIntercept {
+      &self.intercept
+    }
     pub fn permits(&self, url: &Url, req: FsPermissionSet) -> bool {
-      self.unrestricted || req.is_empty() || self.base_perms(url.scheme()).contains(req) || self.match_trie(url, req).is_some()
+      self.unrestricted || req.is_empty() || self.index.base_perms(url.scheme()).contains(req) || self.index.match_trie(url, req).is_some()
     }
     pub(super) fn requires_local_confinement(&self, url: &Url, req: FsPermissionSet) -> bool {
-      !self.unrestricted && !req.is_empty() && url.scheme() == "file" && !self.base_perms("file").contains(req)
+      !self.unrestricted && !req.is_empty() && url.scheme() == "file" && !self.index.base_perms("file").contains(req)
     }
     pub fn confinement_root(&self, url: &Url, req: FsPermissionSet) -> Option<Url> {
-      self.requires_local_confinement(url, req).then(|| self.match_trie(url, req)).flatten().and_then(|p| Url::parse(p).ok())
+      self.requires_local_confinement(url, req).then(|| self.index.match_trie(url, req)).flatten().and_then(|p| Url::parse(p).ok())
     }
   }
 }
@@ -1299,7 +1342,6 @@ pub mod glob {
   };
   const MAX_BRACE_DEPTH: usize = 16;
   const MAX_EXPANDED: usize = 4096;
-  const STACK_WORDS: usize = 8; // 512 bits -> zero heap allocations for paths up to 511 bytes
   type Ranges = Box<[(char, char)]>;
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub enum GlobError {
@@ -1325,50 +1367,24 @@ pub mod glob {
     GlobSuffix,
     Bracket(Ranges, bool),
     Alt(Vec<Vec<Pat>>),
-    Fail,
-  }
-  #[derive(Debug, Clone)]
-  struct CompiledPat(Vec<Pat>);
-  impl CompiledPat {
-    fn matches(&self, text: &str, mode: StepMode) -> bool {
-      match_seq(&self.0, text, mode)
-    }
-    fn prefix_dirs(&self) -> Vec<String> {
-      pat_prefix_dirs(&self.0)
-    }
-    fn max_depth(&self) -> Option<usize> {
-      Some(pat_max_slashes(&self.0)? + 1)
-    }
-    fn can_end_with_slash(&self) -> bool {
-      pat_can_end_with_slash(&self.0)
-    }
-    fn first_segments(&self) -> Option<Vec<String>> {
-      extract_first_segments(&self.0)
-    }
-    fn required_ext(&self) -> Option<String> {
-      extract_required_ext(&self.0)
-    }
-    fn first_byte(&self) -> Option<u8> {
-      extract_first_byte(&self.0)
-    }
   }
   #[derive(Debug, Clone)]
   enum PatRepr {
     Lit(String),
-    Compiled(CompiledPat),
+    Seq(Vec<Pat>),
   }
   #[derive(Debug, Clone)]
   pub struct GlobPattern(PatRepr);
   impl GlobPattern {
     pub fn compile(pat: &str) -> Self {
       let p = pat.trim_end_matches('/');
-      Self(if let Some(lit) = as_literal(p, false) { PatRepr::Lit(lit) } else { PatRepr::Compiled(CompiledPat(parse_seq(p, p, false, 0, true, &mut 0, usize::MAX).unwrap())) })
+      Self(as_literal(p, false).map_or_else(|| PatRepr::Seq(parse_seq(p, p, false, 0, true, &mut 0, usize::MAX).unwrap()), PatRepr::Lit))
     }
     pub fn matches(&self, path: &str) -> bool {
       let p = path.trim_start_matches('/');
       match &self.0 {
         PatRepr::Lit(l) => l == p,
-        PatRepr::Compiled(pat) => pat.matches(p, StepMode::Exact),
+        PatRepr::Seq(seq) => match_seq(seq, p, StepMode::Exact),
       }
     }
   }
@@ -1376,13 +1392,11 @@ pub mod glob {
   pub struct GlobMatcher {
     literals: HashSet<String>,
     literal_ancestors: HashSet<String>,
-    dir_literals: HashSet<String>,
-    patterns: Vec<CompiledPat>,
+    patterns: Vec<Vec<Pat>>,
     seg_buckets: HashMap<String, Vec<usize>>,
     ext_buckets: HashMap<String, Vec<usize>>,
-    byte_buckets: HashMap<u8, Vec<usize>>,
     fallback: Vec<usize>,
-    has_trailing_slash_pat: bool,
+    has_trailing_slash: bool,
     states: usize,
   }
   impl GlobMatcher {
@@ -1396,11 +1410,10 @@ pub mod glob {
       raw.iter().for_each(|r| _ = m.push_raw(r));
       m
     }
-    fn check_buckets(&self, s: &str, mode: StepMode, check_all_exts: bool) -> bool {
-      let any = |v: &[usize]| v.iter().any(|&i| self.patterns[i].matches(s, mode));
+    fn check_buckets(&self, s: &str, mode: StepMode, all_exts: bool) -> bool {
+      let any = |v: &[usize]| v.iter().any(|&i| match_seq(&self.patterns[i], s, mode));
       self.seg_buckets.get(s.split('/').next().unwrap_or(s)).is_some_and(|v| any(v))
-        || self.byte_buckets.get(&s.as_bytes()[0]).is_some_and(|v| any(v))
-        || if check_all_exts {
+        || if all_exts {
           self.ext_buckets.values().any(|v| any(v))
         } else {
           mode == StepMode::Exact && s.rsplit('/').next().unwrap_or(s).rsplit_once('.').is_some_and(|(_, ext)| !ext.is_empty() && self.ext_buckets.get(ext).is_some_and(|v| any(v)))
@@ -1415,19 +1428,18 @@ pub mod glob {
       let n = path.trim_start_matches('/');
       !n.is_empty()
         && (self.literals.contains(n)
-          || self.dir_literals.contains(n)
           || self.check_buckets(n, StepMode::Exact, false)
-          || (self.has_trailing_slash_pat && self.check_buckets(n, StepMode::TrailingSlash, false)))
+          || (self.has_trailing_slash && (self.literals.contains(&format!("{n}/")) || self.check_buckets(n, StepMode::TrailingSlash, false))))
     }
     pub fn static_prefix_dirs(&self) -> Vec<String> {
-      common_prefix(self.literals.iter().map(|l| split_valid_prefix_dirs(l.rsplit_once('/').map_or("", |(d, _)| d))).chain(self.patterns.iter().map(CompiledPat::prefix_dirs)))
+      common_prefix(self.literals.iter().map(|l| split_prefix_dirs(l.rsplit_once('/').map_or("", |(d, _)| d))).chain(self.patterns.iter().map(|p| pat_prefix_dirs(p))))
     }
     pub fn max_depth(&self) -> Option<usize> {
       if self.literals.is_empty() && self.patterns.is_empty() {
         return Some(0);
       }
       let best = self.literals.iter().map(|l| l.trim_end_matches('/').bytes().filter(|&b| b == b'/').count() + 1).max().unwrap_or(0);
-      self.patterns.iter().try_fold(best, |b, pat| Some(b.max(pat.max_depth()?)))
+      self.patterns.iter().try_fold(best, |b, seq| Some(b.max(pat_max_slashes(seq)? + 1)))
     }
     pub fn can_match_under(&self, dir_rel: &str) -> bool {
       let d = dir_rel.trim_matches('/');
@@ -1439,37 +1451,36 @@ pub mod glob {
         return Ok(());
       }
       if let Some(lit) = as_literal(t, true) {
-        self.dir_literals.extend(lit.strip_suffix('/').filter(|s| !s.is_empty()).map(str::to_owned));
-        insert_literal_ancestors(&mut self.literal_ancestors, &lit);
+        self.has_trailing_slash |= lit.ends_with('/') && lit.len() > 1;
+        let mut end = lit.len();
+        while let Some(pos) = lit[..end].rfind('/') {
+          if pos > 0 {
+            self.literal_ancestors.insert(lit[..pos].to_owned());
+          }
+          end = pos;
+        }
         self.literals.insert(lit);
         return Ok(());
       }
-      let pat = CompiledPat(parse_seq(t, raw, true, 0, true, &mut self.states, MAX_EXPANDED)?);
-      self.has_trailing_slash_pat |= pat.can_end_with_slash();
+      let seq = parse_seq(t, raw, true, 0, true, &mut self.states, MAX_EXPANDED)?;
+      self.has_trailing_slash |= pat_tail_info(&seq).0;
       let idx = self.patterns.len();
-      if let Some(segs) = pat.first_segments() {
+      if let Some(segs) = first_segments(&seq) {
         segs.into_iter().for_each(|s| self.seg_buckets.entry(s).or_default().push(idx));
-      } else if let Some(ext) = pat.required_ext() {
-        self.ext_buckets.entry(ext).or_default().push(idx);
-      } else if let Some(b) = pat.first_byte() {
-        self.byte_buckets.entry(b).or_default().push(idx);
+      } else if let Some(Pat::Str(s)) = seq.last()
+        && let Some((_, ext)) = s.rsplit_once('.')
+        && !ext.is_empty()
+        && !ext.contains('/')
+      {
+        self.ext_buckets.entry(ext.to_owned()).or_default().push(idx);
       } else {
         self.fallback.push(idx);
       }
-      self.patterns.push(pat);
+      self.patterns.push(seq);
       Ok(())
     }
   }
-  fn insert_literal_ancestors(ancestors: &mut HashSet<String>, lit: &str) {
-    let mut end = lit.len();
-    while let Some(pos) = lit[..end].rfind('/') {
-      if pos > 0 {
-        ancestors.insert(lit[..pos].to_owned());
-      }
-      end = pos;
-    }
-  }
-  fn split_valid_prefix_dirs(dir: &str) -> Vec<String> {
+  fn split_prefix_dirs(dir: &str) -> Vec<String> {
     dir.split('/').take_while(|s| !s.is_empty() && *s != "." && *s != "..").map(str::to_owned).collect()
   }
   fn common_prefix(iter: impl IntoIterator<Item = Vec<String>>) -> Vec<String> {
@@ -1486,21 +1497,23 @@ pub mod glob {
     common.unwrap_or_default()
   }
   fn pat_prefix_dirs(seq: &[Pat]) -> Vec<String> {
-    let (mut lead, mut idx) = (String::new(), 0);
-    while let Some(Pat::Str(s)) = seq.get(idx) {
-      lead.push_str(s);
-      idx += 1;
-    }
+    let lead: String = seq
+      .iter()
+      .take_while(|p| matches!(p, Pat::Str(_)))
+      .map(|p| match p {
+        Pat::Str(s) => s.as_ref(),
+        _ => "",
+      })
+      .collect();
     if !lead.is_empty() {
-      let dir = if matches!(seq.get(idx), Some(Pat::GlobSuffix)) && !lead.ends_with('/') { lead.as_str() } else { lead.rsplit_once('/').map_or("", |(d, _)| d) };
-      return split_valid_prefix_dirs(dir);
+      let next = seq.iter().find(|p| !matches!(p, Pat::Str(_)));
+      let dir = if matches!(next, Some(Pat::GlobSuffix)) && !lead.ends_with('/') { lead.as_str() } else { lead.rsplit_once('/').map_or("", |(d, _)| d) };
+      return split_prefix_dirs(dir);
     }
-    if let Some(Pat::Alt(alts)) = seq.first()
-      && !alts.is_empty()
-    {
-      return common_prefix(alts.iter().map(|a| pat_prefix_dirs(a)));
+    match seq.first() {
+      Some(Pat::Alt(alts)) if !alts.is_empty() => common_prefix(alts.iter().map(|a| pat_prefix_dirs(a))),
+      _ => Vec::new(),
     }
-    Vec::new()
   }
   fn pat_max_slashes(seq: &[Pat]) -> Option<usize> {
     seq.iter().try_fold(0usize, |acc, p| {
@@ -1508,38 +1521,36 @@ pub mod glob {
         acc
           + match p {
             Pat::Str(s) => s.bytes().filter(|&b| b == b'/').count(),
-            Pat::Any | Pat::Star | Pat::Bracket(..) | Pat::Fail => 0,
+            Pat::Any | Pat::Star | Pat::Bracket(..) => 0,
             Pat::AnyStar | Pat::GlobPrefix | Pat::GlobSuffix => return None,
             Pat::Alt(alts) => alts.iter().try_fold(0usize, |m, a| Some(m.max(pat_max_slashes(a)?)))?,
           },
       )
     })
   }
-  fn pat_matches_empty(seq: &[Pat]) -> bool {
-    seq.iter().all(|p| match p {
-      Pat::Str(s) => s.is_empty(),
-      Pat::Star | Pat::AnyStar | Pat::GlobPrefix | Pat::GlobSuffix => true,
-      Pat::Any | Pat::Bracket(..) | Pat::Fail => false,
-      Pat::Alt(alts) => alts.iter().any(|a| pat_matches_empty(a)),
-    })
-  }
-  fn pat_can_end_with_slash(seq: &[Pat]) -> bool {
+  fn pat_tail_info(seq: &[Pat]) -> (bool, bool) {
+    let (mut slash, mut empty) = (false, true);
     for p in seq.iter().rev() {
-      match p {
-        Pat::Str(s) if s.ends_with('/') => return true,
-        Pat::AnyStar | Pat::GlobPrefix | Pat::GlobSuffix => return true,
-        Pat::Alt(alts) if alts.iter().any(|a| pat_can_end_with_slash(a)) => return true,
-        Pat::Str(s) if s.is_empty() => {}
-        Pat::Star => {}
-        Pat::Alt(alts) if alts.iter().any(|a| pat_matches_empty(a)) => {}
-        _ => return false,
+      let (ps, pe) = match p {
+        Pat::Str(s) => (s.ends_with('/'), s.is_empty()),
+        Pat::Star => (false, true),
+        Pat::AnyStar | Pat::GlobPrefix | Pat::GlobSuffix => (true, true),
+        Pat::Any | Pat::Bracket(..) => (false, false),
+        Pat::Alt(alts) => alts.iter().map(|a| pat_tail_info(a)).fold((false, false), |(s, e), (as_, ae)| (s || as_, e || ae)),
+      };
+      if empty && ps {
+        slash = true;
+      }
+      empty &= pe;
+      if !empty {
+        break;
       }
     }
-    false
+    (slash, empty)
   }
-  fn extract_first_segments(seq: &[Pat]) -> Option<Vec<String>> {
+  fn first_segments(seq: &[Pat]) -> Option<Vec<String>> {
     match seq.first()? {
-      Pat::Str(s) => s.split_once('/').map(|(first, _)| vec![first.to_owned()]).or_else(|| (matches!(seq.get(1), Some(Pat::GlobSuffix)) && !s.is_empty()).then(|| vec![(**s).to_owned()])),
+      Pat::Str(s) => s.split_once('/').map(|(f, _)| vec![f.to_owned()]).or_else(|| (matches!(seq.get(1), Some(Pat::GlobSuffix)) && !s.is_empty()).then(|| vec![(**s).to_owned()])),
       Pat::Alt(alts) if !alts.is_empty() && (matches!(seq.get(1), Some(Pat::Str(s)) if s.starts_with('/')) || matches!(seq.get(1), Some(Pat::GlobSuffix))) => alts
         .iter()
         .map(|a| match a.as_slice() {
@@ -1549,16 +1560,6 @@ pub mod glob {
         .collect(),
       _ => None,
     }
-  }
-  fn extract_required_ext(seq: &[Pat]) -> Option<String> {
-    let Pat::Str(s) = seq.last()? else {
-      return None;
-    };
-    let (_, ext) = s.rsplit_once('.')?;
-    (!ext.is_empty() && !ext.contains('/')).then(|| ext.to_owned())
-  }
-  fn extract_first_byte(seq: &[Pat]) -> Option<u8> {
-    if let Some(Pat::Str(s)) = seq.first() { s.as_bytes().first().copied() } else { None }
   }
   pub(super) fn as_literal(s: &str, braces: bool) -> Option<String> {
     let (mut out, mut cs) = (String::with_capacity(s.len()), s.chars());
@@ -1617,11 +1618,6 @@ pub mod glob {
     }
     None
   }
-  fn flush_lit(lit: &mut String, out: &mut Vec<Pat>) {
-    if !lit.is_empty() {
-      out.push(Pat::Str(std::mem::take(lit).into_boxed_str()));
-    }
-  }
   fn parse_seq(s: &str, pat: &str, braces: bool, depth: usize, at_start: bool, cost: &mut usize, cap: usize) -> Result<Vec<Pat>, GlobError> {
     let (s, mut i, mut out, mut lit) = (if at_start { s.trim_start_matches('/') } else { s }, 0, Vec::new(), String::new());
     let b = s.as_bytes();
@@ -1631,15 +1627,16 @@ pub mod glob {
         return Err(GlobError::PatternTooComplex { pattern: pat.into(), max_states: cap });
       }
       let tok = match b[i] {
-        b'\\' => {
-          if let Some(ch) = s[i + 1..].chars().next() {
-            i += 1 + ch.len_utf8();
-            lit.push(ch);
+        b'\\' => match s[i + 1..].chars().next() {
+          Some(ch) => {
+            (i, _) = (i + 1 + ch.len_utf8(), lit.push(ch));
             continue;
           }
-          i += 1;
-          Pat::Fail
-        }
+          None => {
+            i += 1;
+            Pat::Alt(Vec::new())
+          }
+        },
         b'{' if braces => match find_brace(&s[i..]) {
           Some((alts, len)) if depth < MAX_BRACE_DEPTH => {
             let at_head = at_start && i == 0;
@@ -1691,43 +1688,30 @@ pub mod glob {
           continue;
         }
       };
-      flush_lit(&mut lit, &mut out);
+      if !lit.is_empty() {
+        out.push(Pat::Str(std::mem::take(&mut lit).into_boxed_str()));
+      }
       out.push(tok);
     }
-    flush_lit(&mut lit, &mut out);
+    if !lit.is_empty() {
+      out.push(Pat::Str(lit.into_boxed_str()));
+    }
     Ok(out)
   }
-  #[derive(Clone)]
-  enum BitSet {
-    Stack([u64; STACK_WORDS]),
-    Heap(Vec<u64>),
-  }
+  struct BitSet(Vec<u64>);
   impl BitSet {
     fn new(bits: usize) -> Self {
-      let w = bits.div_ceil(64).max(1);
-      if w <= STACK_WORDS { Self::Stack([0; STACK_WORDS]) } else { Self::Heap(vec![0; w]) }
-    }
-    fn words(&self) -> &[u64] {
-      match self {
-        Self::Stack(a) => a,
-        Self::Heap(v) => v,
-      }
-    }
-    fn words_mut(&mut self) -> &mut [u64] {
-      match self {
-        Self::Stack(a) => a,
-        Self::Heap(v) => v,
-      }
+      Self(vec![0; bits.div_ceil(64).max(1)])
     }
     fn get(&self, i: usize) -> bool {
-      (self.words()[i >> 6] & (1u64 << (i & 63))) != 0
+      (self.0[i >> 6] & (1u64 << (i & 63))) != 0
     }
     fn set(&mut self, i: usize, v: bool) {
-      let (m, w) = (1u64 << (i & 63), &mut self.words_mut()[i >> 6]);
+      let (m, w) = (1u64 << (i & 63), &mut self.0[i >> 6]);
       *w = if v { *w | m } else { *w & !m };
     }
     fn first_set(&self, limit: usize) -> Option<usize> {
-      self.words().iter().enumerate().find_map(|(wi, &w)| (w != 0).then(|| (wi << 6) + w.trailing_zeros() as usize).filter(|&idx| idx < limit))
+      self.0.iter().enumerate().find_map(|(wi, &w)| (w != 0).then(|| (wi << 6) + w.trailing_zeros() as usize).filter(|&idx| idx < limit))
     }
   }
   #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1735,10 +1719,6 @@ pub mod glob {
     Exact,
     TrailingSlash,
     Prefix,
-  }
-  fn slice_eq(b: &[u8], start: usize, needle: &[u8], has_slash: bool) -> bool {
-    let n = b.len();
-    if start + needle.len() <= n { &b[start..start + needle.len()] == needle } else { has_slash && b[start..] == needle[..n - start] && needle[n - start] == b'/' }
   }
   fn fill_boundaries(cur: &mut BitSet, b: &[u8], from: usize, has_slash: bool) {
     b.iter().enumerate().skip(from).filter(|&(_, &byte)| (byte & 0xC0) != 0x80).for_each(|(j, _)| cur.set(j, true));
@@ -1764,9 +1744,12 @@ pub mod glob {
           let next_past = is_prefix
             && (*past || cur.get(total) || first.is_some_and(|f| (f.max(total.saturating_sub(m) + 1)..total).any(|i| cur.get(i) && m > blen - i && lb[..blen - i] == b[i..] && lb[blen - i] == b'/')));
           if m > total {
-            cur.words_mut().fill(0);
+            cur.0.fill(0);
           } else {
-            (0..=total - m).rev().for_each(|i| cur.set(i + m, cur.get(i) && slice_eq(b, i, lb, has_slash)));
+            for i in (0..=total - m).rev() {
+              let eq = cur.get(i) && if i + m <= blen { &b[i..i + m] == lb } else { has_slash && b[i..] == lb[..blen - i] && lb[blen - i] == b'/' };
+              cur.set(i + m, eq);
+            }
             (0..m).for_each(|i| cur.set(i, false));
           }
           *past = next_past;
@@ -1777,19 +1760,13 @@ pub mod glob {
           let next_past = is_prefix && (*past || cur.get(total)) && can_past;
           cur.set(total, false);
           for i in (first.unwrap_or(total)..total).rev() {
-            if !cur.get(i) {
-              continue;
-            }
-            cur.set(i, false);
-            if i < blen {
-              let ch = text[i..].chars().next().unwrap();
-              if ch != '/'
-                && match p {
-                  Pat::Bracket(rs, neg) => rs.iter().any(|&(lo, hi)| ch >= lo && ch <= hi) != *neg,
-                  _ => true,
+            if cur.get(i) {
+              cur.set(i, false);
+              if i < blen {
+                let ch = text[i..].chars().next().unwrap();
+                if ch != '/' && (matches!(p, Pat::Any) || matches!(p, Pat::Bracket(rs, neg) if rs.iter().any(|&(lo, hi)| ch >= lo && ch <= hi) != *neg)) {
+                  cur.set(i + ch.len_utf8(), true);
                 }
-              {
-                cur.set(i + ch.len_utf8(), true);
               }
             }
           }
@@ -1821,18 +1798,14 @@ pub mod glob {
         Pat::Alt(alts) => {
           let (mut acc, mut sub, mut acc_past) = (BitSet::new(total + 1), BitSet::new(total + 1), false);
           for alt in alts {
-            sub.words_mut().copy_from_slice(cur.words());
+            sub.0.copy_from_slice(&cur.0);
             let mut sub_past = *past;
             step(alt, text, &mut sub, mode, &mut sub_past);
-            acc.words_mut().iter_mut().zip(sub.words()).for_each(|(a, &bw)| *a |= bw);
+            acc.0.iter_mut().zip(&sub.0).for_each(|(a, &bw)| *a |= bw);
             acc_past |= sub_past;
           }
-          cur.words_mut().copy_from_slice(acc.words());
+          cur.0.copy_from_slice(&acc.0);
           *past = is_prefix && acc_past;
-        }
-        Pat::Fail => {
-          cur.words_mut().fill(0);
-          *past = false;
         }
       }
     }
@@ -3172,9 +3145,6 @@ pub mod memory {
   fn ready_fut<'a, T: Send + 'a>(res: FsResult<T>) -> BoxFuture<'a, FsResult<T>> {
     Box::pin(std::future::ready(res))
   }
-  fn ev_url_for(loc: &Loc, segs: &[String]) -> Url {
-    if segs == loc.segs.as_slice() { loc.url.clone() } else { segs_to_url(&loc.root, segs, false).unwrap_or_else(|_| loc.url.clone()) }
-  }
   fn has_children(t: &BTreeMap<Vec<String>, Node>, p: &[String]) -> bool {
     t.range::<[String], _>((Bound::Excluded(p), Bound::Unbounded)).next().is_some_and(|(k, _)| k.starts_with(p))
   }
@@ -3185,9 +3155,6 @@ pub mod memory {
     ensure(!loc.trail && !loc.segs.is_empty(), || if has_im { ver_err(&loc.url) } else { is_dir(&loc.url) })
   }
   type Notes = Vec<(Arc<Watcher>, WatchEvent)>;
-  fn emit(notes: Notes) {
-    notes.into_iter().for_each(|(w, ev)| w.emit_event(ev));
-  }
 
   #[derive(Clone)]
   enum NodeKind {
@@ -3209,14 +3176,8 @@ pub mod memory {
     fn file(d: Vec<u8>, mtime: i64, mode: u32, version: String) -> Self {
       Self { kind: NodeKind::File(d), mtime, mode, version }
     }
-    fn symlink(t: String, mtime: i64) -> Self {
-      Self { kind: NodeKind::Symlink(t), mtime, mode: 0o777, version: String::new() }
-    }
     fn is_dir(&self) -> bool {
       matches!(self.kind, NodeKind::Dir)
-    }
-    fn is_file(&self) -> bool {
-      matches!(self.kind, NodeKind::File(_))
     }
     fn bytes(&self) -> usize {
       match &self.kind {
@@ -3224,12 +3185,6 @@ pub mod memory {
         NodeKind::File(d) => d.len(),
         NodeKind::Symlink(t) => t.len(),
       }
-    }
-    fn file_bytes(&self) -> Option<&[u8]> {
-      if let NodeKind::File(d) = &self.kind { Some(d) } else { None }
-    }
-    fn link_target(&self) -> Option<&str> {
-      if let NodeKind::Symlink(t) = &self.kind { Some(t) } else { None }
     }
     fn entry_type(&self) -> EntryType {
       match &self.kind {
@@ -3239,8 +3194,11 @@ pub mod memory {
       }
     }
     fn stats(&self) -> Stats {
-      let size = self.file_bytes().map_or(0, |d| d.len() as u64);
-      Stats { entry_type: self.entry_type(), size, mtime_ms: self.mtime, mode: Some(self.mode), version: self.is_file().then(|| self.version.clone()), dev: None, ino: None }
+      let (size, ver) = match &self.kind {
+        NodeKind::File(d) => (d.len() as u64, Some(self.version.clone())),
+        _ => (0, None),
+      };
+      Stats { entry_type: self.entry_type(), size, mtime_ms: self.mtime, mode: Some(self.mode), version: ver, dev: None, ino: None }
     }
   }
 
@@ -3263,6 +3221,11 @@ pub mod memory {
     segs: Vec<String>,
     trail: bool,
     url: Url,
+  }
+  impl Loc {
+    fn ev_url(&self, segs: &[String]) -> Url {
+      if segs == self.segs.as_slice() { self.url.clone() } else { segs_to_url(&self.root, segs, false).unwrap_or_else(|_| self.url.clone()) }
+    }
   }
 
   #[derive(Default)]
@@ -3310,10 +3273,9 @@ pub mod memory {
           continue;
         }
         match tree.get(&cur) {
-          Some(n) if n.link_target().is_some() && (!queue.is_empty() || follow_leaf) => {
+          Some(Node { kind: NodeKind::Symlink(target), .. }) if !queue.is_empty() || follow_leaf => {
             ensure(links < MAX_LINKS, || inv(url, "too many symlinks"))?;
             links += 1;
-            let target = n.link_target().unwrap();
             cur.pop();
             if target.starts_with('/') {
               cur.clear();
@@ -3373,7 +3335,6 @@ pub mod memory {
     ensure(!(bd > 0 && st.total_bytes.saturating_add(bd as usize) > q.max_total), || quota_err(url, "max_total_bytes"))?;
     ensure(!(ed > 0 && st.total_entries.saturating_add(ed as usize) > q.max_entries), || quota_err(url, "max_entries"))
   }
-
   fn apply_delta(st: &mut State, budget: &AtomicUsize, bd: isize, ed: isize) {
     (st.total_bytes, st.total_entries) = (st.total_bytes.saturating_add_signed(bd), st.total_entries.saturating_add_signed(ed));
     let _ = if bd >= 0 { budget.fetch_add(bd as usize, Ordering::AcqRel) } else { budget.fetch_sub((-bd) as usize, Ordering::AcqRel) };
@@ -3383,7 +3344,6 @@ pub mod memory {
       p.mtime = now;
     }
   }
-
   fn notify_subtree(st: &mut State, root: &str, items: impl IntoIterator<Item = (Vec<String>, bool)>, root_segs: &[String], root_url: &Url, fk: WatchEventKind, dk: WatchEventKind) -> Notes {
     if !st.subs.contains_key(root) {
       return Vec::new();
@@ -3396,7 +3356,6 @@ pub mod memory {
     }
     n
   }
-
   fn notify(st: &mut State, root: &str, segs: &[String], url: &Url, kind: WatchEventKind) -> Notes {
     let Some(by_prefix) = st.subs.get_mut(root) else {
       return Vec::new();
@@ -3472,7 +3431,6 @@ pub mod memory {
       self.quotas.max_entries = n;
       self
     }
-
     pub fn populate(&self, mount_prefix: &str, tree: &BTreeMap<String, MemoryTree>) -> FsResult<()> {
       let base = if mount_prefix.is_empty() {
         Url::parse("memory:///").unwrap()
@@ -3484,8 +3442,8 @@ pub mod memory {
         ensure_trailing_slash(&mut u);
         u
       };
-      type StageAcc = (HashMap<(String, Vec<String>), Option<usize>>, Vec<(Loc, Option<Vec<u8>>)>, isize, isize);
-      fn visit(q: Quotas, st: &State, acc: &mut StageAcc, tree: &BTreeMap<String, MemoryTree>, base: &Url) -> FsResult<()> {
+      type Stage = (HashMap<(String, Vec<String>), Option<Vec<u8>>>, Option<Url>, isize, isize);
+      fn visit(q: Quotas, st: &State, acc: &mut Stage, tree: &BTreeMap<String, MemoryTree>, base: &Url) -> FsResult<()> {
         for (k, v) in tree {
           let url = if crate::is_url(k) {
             let u = Url::parse(k).map_err(|e| FsError::invalid_path(None, e.to_string()))?;
@@ -3495,8 +3453,9 @@ pub mod memory {
             resolve_path(k.as_str(), Some(base))?
           };
           let (loc, is_file) = (locate(&url, q)?, matches!(v, MemoryTree::File(_)));
-          let lookup = |pend: &HashMap<(String, Vec<String>), Option<usize>>, r: &str, s: &[String]| {
-            pend.get(&(r.to_owned(), s.to_vec())).copied().or_else(|| st.get(r, s).map(|n| (!n.is_dir()).then_some(n.bytes()))).or_else(|| s.is_empty().then_some(None))
+          acc.1.get_or_insert_with(|| url.clone());
+          let lookup = |pend: &HashMap<(String, Vec<String>), Option<Vec<u8>>>, r: &str, s: &[String]| {
+            pend.get(&(r.to_owned(), s.to_vec())).map(|v| v.as_ref().map(Vec::len)).or_else(|| st.get(r, s).map(|n| (!n.is_dir()).then_some(n.bytes()))).or_else(|| s.is_empty().then_some(None))
           };
           for i in 1..loc.segs.len() + usize::from(!is_file) {
             match lookup(&acc.0, &loc.root, &loc.segs[..i]) {
@@ -3517,11 +3476,12 @@ pub mod memory {
                 Some(Some(prev)) => acc.2 += data.len() as isize - prev as isize,
                 None => (acc.2, acc.3) = (acc.2 + data.len() as isize, acc.3 + 1),
               }
-              acc.0.insert((loc.root.clone(), loc.segs.clone()), Some(data.len()));
-              acc.1.push((loc, Some(data.clone())));
+              acc.0.insert((loc.root, loc.segs), Some(data.clone()));
             }
             MemoryTree::Dir(children) => {
-              acc.1.push((loc, None));
+              if loc.segs.is_empty() {
+                acc.0.entry((loc.root, loc.segs)).or_insert(None);
+              }
               let mut sub = url.clone();
               ensure_trailing_slash(&mut sub);
               visit(q, st, acc, children, &sub)?;
@@ -3530,17 +3490,16 @@ pub mod memory {
         }
         Ok(())
       }
-      let (now, mut st, mut acc) = (now_millis(), write(&self.state), StageAcc::default());
+      let (now, mut st, mut acc) = (now_millis(), write(&self.state), Stage::default());
       visit(self.quotas, &st, &mut acc, tree, &base)?;
-      let (_, ops, bd, ed) = acc;
-      check_quotas(&st, self.quotas, bd, ed, None, ops.first().map_or(&base, |(l, _)| &l.url))?;
-      for (loc, data) in ops {
+      let (stage, first_url, bd, ed) = acc;
+      check_quotas(&st, self.quotas, bd, ed, None, first_url.as_ref().unwrap_or(&base))?;
+      for ((root, segs), data) in stage {
         let ver = data.is_some().then(|| st.next_version());
-        let t = st.root_mut(&loc.root, now);
-        (1..loc.segs.len()).for_each(|i| _ = t.entry(loc.segs[..i].to_vec()).or_insert_with(|| Node::dir(now)));
+        let t = st.root_mut(&root, now);
         match data {
-          Some(bytes) => _ = t.insert(loc.segs, Node::file(bytes, now, 0o644, ver.unwrap())),
-          None => _ = t.entry(loc.segs).or_insert_with(|| Node::dir(now)),
+          Some(bytes) => _ = t.insert(segs, Node::file(bytes, now, 0o644, ver.unwrap())),
+          None => _ = t.entry(segs).or_insert_with(|| Node::dir(now)),
         }
       }
       apply_delta(&mut st, &self.budget, bd, ed);
@@ -3548,8 +3507,14 @@ pub mod memory {
     }
     fn with_write<T>(&self, f: impl FnOnce(&mut State) -> FsResult<(T, Notes)>) -> FsResult<T> {
       let (val, notes) = f(&mut write(&self.state))?;
-      emit(notes);
+      notes.into_iter().for_each(|(w, ev)| w.emit_event(ev));
       Ok(val)
+    }
+    fn read_op<'a, T: Send + 'a>(&self, url: Url, f: impl FnOnce(Loc, &State) -> FsResult<T>) -> BoxFuture<'a, FsResult<T>> {
+      ready_fut(locate(&url, self.quotas).and_then(|loc| f(loc, &read(&self.state))))
+    }
+    fn write_op<'a, T: Send + 'a>(&self, url: Url, f: impl FnOnce(Loc, &mut State) -> FsResult<(T, Notes)>) -> BoxFuture<'a, FsResult<T>> {
+      ready_fut(locate(&url, self.quotas).and_then(|loc| self.with_write(|st| f(loc, st))))
     }
     fn mutate_meta(&self, url: Url, use_ev_url: bool, f: impl FnOnce(&mut Node)) -> FsResult<()> {
       let loc = locate(&url, self.quotas)?;
@@ -3559,15 +3524,14 @@ pub mod memory {
         let is_d = node.is_dir();
         ensure(!(loc.trail && !is_d), || not_dir(&url))?;
         f(node);
-        if node.is_file() {
+        if matches!(node.kind, NodeKind::File(_)) {
           st.next_ver += 1;
           node.version = format!("v{}", st.next_ver);
         }
-        let notes = if is_d { Vec::new() } else { notify(st, &loc.root, &segs, &if use_ev_url { ev_url_for(&loc, &segs) } else { url }, WatchEventKind::Modify) };
+        let notes = if is_d { Vec::new() } else { notify(st, &loc.root, &segs, &if use_ev_url { loc.ev_url(&segs) } else { url }, WatchEventKind::Modify) };
         Ok(((), notes))
       })
     }
-
     fn commit_file(&self, st: &mut State, root: &str, segs: &[String], data: Vec<u8>, (mode, append, prev): (u32, bool, Option<usize>), (u, ev_u): (&Url, &Url)) -> FsResult<(String, Notes)> {
       let (now, created, pb) = (now_millis(), prev.is_none(), prev.unwrap_or(0));
       let new_len = if append && !created { pb.saturating_add(data.len()) } else { data.len() };
@@ -3580,10 +3544,9 @@ pub mod memory {
       }
       if append && !created {
         let node = tree.get_mut(segs).unwrap();
-        if let NodeKind::File(ref mut buf) = node.kind {
-          buf.extend_from_slice(&data);
-        } else {
-          node.kind = NodeKind::File(data);
+        match &mut node.kind {
+          NodeKind::File(buf) => buf.extend_from_slice(&data),
+          _ => node.kind = NodeKind::File(data),
         }
         (node.mtime, node.mode, node.version) = (now, mode, ver.clone());
       } else {
@@ -3605,12 +3568,11 @@ pub mod memory {
       Some(locate(url, self.quotas).and_then(|loc| read(&self.state).resolve_segs(&loc, DEEP, self.quotas).and_then(|s| segs_to_url(&loc.root, &s, loc.trail))))
     }
     fn realpath(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
-      ready_fut((|| {
-        let (loc, st) = (locate(&url, self.quotas)?, read(&self.state));
+      self.read_op(url, |loc, st| {
         let segs = st.resolve_segs(&loc, FOLLOW_MISS, self.quotas)?;
-        ensure(!(loc.trail && !segs.is_empty() && st.get(&loc.root, &segs).is_some_and(|n| !n.is_dir())), || not_dir(&url))?;
+        ensure(!(loc.trail && !segs.is_empty() && st.get(&loc.root, &segs).is_some_and(|n| !n.is_dir())), || not_dir(&loc.url))?;
         Ok(RealpathResult { url: segs_to_url(&loc.root, &segs, loc.trail)? })
-      })())
+      })
     }
     fn watch(&self, watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
       let (loc, filter) = (locate(watcher.url(), self.quotas)?, watcher.options().filter.as_ref().map(CompiledWatchFilter::compile).transpose()?);
@@ -3625,32 +3587,30 @@ pub mod memory {
       watcher.emit_ready();
       Ok(Box::new(move || {
         let mut st = write(&state);
-        if st.subs.get_mut(&root).is_some_and(|by_p| {
-          if by_p.get_mut(&prefix).is_some_and(|v| {
+        if let Some(by_p) = st.subs.get_mut(&root) {
+          if let Some(v) = by_p.get_mut(&prefix) {
             v.retain(|s| s.id != id);
-            v.is_empty()
-          }) {
-            by_p.remove(&prefix);
+            if v.is_empty() {
+              by_p.remove(&prefix);
+            }
           }
-          by_p.is_empty()
-        }) {
-          st.subs.remove(&root);
+          if by_p.is_empty() {
+            st.subs.remove(&root);
+          }
         }
       }))
     }
     fn read(&self, url: Url, opts: ReadOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
-      ready_fut((|| {
-        let (loc, has_im) = (locate(&url, self.quotas)?, opts.if_match.is_some());
+      self.read_op(url, |loc, st| {
+        let has_im = opts.if_match.is_some();
         check_file_loc(&loc, has_im)?;
-        let st = read(&self.state);
-        let segs = st.resolve_segs(&loc, FOLLOW, self.quotas).map_err(|e| if e.code == FsErrorCode::NotFound && has_im { ver_err(&url) } else { e })?;
-        let node = st.get(&loc.root, &segs).ok_or_else(|| if has_im { ver_err(&url) } else { nf(&url) })?;
-        ensure(node.is_file(), || if has_im { ver_err(&url) } else { is_dir(&url) })?;
-        ensure(opts.if_match.as_ref().is_none_or(|exp| node.version == *exp), || ver_err(&url))?;
-        let data = node.file_bytes().unwrap_or(&[]);
+        let segs = st.resolve_segs(&loc, FOLLOW, self.quotas).map_err(|e| if e.code == FsErrorCode::NotFound && has_im { ver_err(&loc.url) } else { e })?;
+        let node = st.get(&loc.root, &segs).ok_or_else(|| if has_im { ver_err(&loc.url) } else { nf(&loc.url) })?;
+        let NodeKind::File(data) = &node.kind else { return Err(if has_im { ver_err(&loc.url) } else { is_dir(&loc.url) }) };
+        ensure(opts.if_match.as_ref().is_none_or(|exp| node.version == *exp), || ver_err(&loc.url))?;
         let (from, to) = clamp_range(opts.start, opts.end, data.len() as u64);
         Ok(ReadResult { stream: bytes_stream(data[from as usize..to as usize].to_vec()), version: Some(node.version.clone()) })
-      })())
+      })
     }
     fn write(&self, url: Url, mut body: ByteStream, opts: TransferOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
       Box::pin(async move {
@@ -3661,7 +3621,7 @@ pub mod memory {
           0
         } else {
           let st = read(&self.state);
-          st.resolve_segs(&loc, wmode, self.quotas).ok().and_then(|s| st.get(&loc.root, &s).filter(|n| n.is_file()).map(Node::bytes)).unwrap_or(0)
+          st.resolve_segs(&loc, wmode, self.quotas).ok().and_then(|s| st.get(&loc.root, &s).filter(|n| matches!(n.kind, NodeKind::File(_))).map(Node::bytes)).unwrap_or(0)
         };
         let (mut incoming, mut guards) = (Vec::new(), Vec::new());
         while let Some(c) = body.next().await.transpose()? {
@@ -3680,200 +3640,184 @@ pub mod memory {
           st.root_mut(&loc.root, now_millis());
           let segs = st.resolve_segs(&loc, wmode, self.quotas).map_err(|e| if e.code == FsErrorCode::NotFound && has_im { ver_err(&url) } else { e })?;
           ensure(!segs.is_empty(), || if has_im { ver_err(&url) } else { is_dir(&url) })?;
-          let (prev_bytes, prev_mode) = {
-            let prev = st.get(&loc.root, &segs);
-            ensure(opts.if_match.as_ref().is_none_or(|exp| matches!(prev, Some(n) if n.is_file() && n.version == *exp)), || ver_err(&url))?;
-            ensure(!(opts.exclusive && prev.is_some()), || exists(&url))?;
-            ensure(!prev.is_some_and(Node::is_dir), || is_dir(&url))?;
-            (prev.map(Node::bytes), prev.map(|p| p.mode))
-          };
+          let prev = st.get(&loc.root, &segs);
+          ensure(opts.if_match.as_ref().is_none_or(|exp| matches!(prev, Some(n) if matches!(n.kind, NodeKind::File(_)) && n.version == *exp)), || ver_err(&url))?;
+          ensure(!(opts.exclusive && prev.is_some()), || exists(&url))?;
+          ensure(!prev.is_some_and(Node::is_dir), || is_dir(&url))?;
+          let (prev_bytes, prev_mode) = (prev.map(Node::bytes), prev.map(|p| p.mode));
           guards.iter_mut().for_each(BudgetGuard::release);
-          let (mode, ev_url) = (opts.mode.or(prev_mode).unwrap_or(0o644) & 0o7777, ev_url_for(&loc, &segs));
+          let (mode, ev_url) = (opts.mode.or(prev_mode).unwrap_or(0o644) & 0o7777, loc.ev_url(&segs));
           let (ver, notes) = self.commit_file(st, &loc.root, &segs, incoming, (mode, opts.append, prev_bytes), (&url, &ev_url))?;
           Ok((WriteResult { version: Some(ver) }, notes))
         })
       })
     }
     fn copy(&self, src: Url, dest: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
-      ready_fut((|| {
-        let (sl, dl) = (locate(&src, self.quotas)?, locate(&dest, self.quotas)?);
+      self.write_op(src, |sl, st| {
+        let dl = locate(&dest, self.quotas)?;
         check_file_loc(&sl, false)?;
         check_file_loc(&dl, false)?;
-        self.with_write(|st| {
-          let s_segs = st.resolve_segs(&sl, FOLLOW, self.quotas)?;
-          let sn = st.get(&sl.root, &s_segs).ok_or_else(|| nf(&src))?;
-          let (data, mode) = (sn.file_bytes().ok_or_else(|| is_dir(&src))?.to_vec(), sn.mode);
-          st.root_mut(&dl.root, now_millis());
-          let d_segs = st.resolve_segs(&dl, FOLLOW_MISS, self.quotas)?;
-          ensure(!d_segs.is_empty(), || is_dir(&dest))?;
-          let prev = st.get(&dl.root, &d_segs);
-          ensure(!prev.is_some_and(Node::is_dir), || is_dir(&dest))?;
-          let (prev_bytes, len) = (prev.map(Node::bytes), data.len() as u64);
-          Ok((len, self.commit_file(st, &dl.root, &d_segs, data, (mode, false, prev_bytes), (&dest, &dest))?.1))
-        })
-      })())
+        let s_segs = st.resolve_segs(&sl, FOLLOW, self.quotas)?;
+        let sn = st.get(&sl.root, &s_segs).ok_or_else(|| nf(&sl.url))?;
+        let NodeKind::File(ref bytes) = sn.kind else { return Err(is_dir(&sl.url)) };
+        let (data, mode) = (bytes.clone(), sn.mode);
+        st.root_mut(&dl.root, now_millis());
+        let d_segs = st.resolve_segs(&dl, FOLLOW_MISS, self.quotas)?;
+        ensure(!d_segs.is_empty(), || is_dir(&dest))?;
+        let prev = st.get(&dl.root, &d_segs);
+        ensure(!prev.is_some_and(Node::is_dir), || is_dir(&dest))?;
+        let (prev_bytes, len) = (prev.map(Node::bytes), data.len() as u64);
+        Ok((len, self.commit_file(st, &dl.root, &d_segs, data, (mode, false, prev_bytes), (&dest, &dest))?.1))
+      })
     }
     fn symlink(&self, target: String, link: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      ready_fut((|| {
-        let loc = locate(&link, self.quotas)?;
+      self.write_op(link, |loc, st| {
         check_file_loc(&loc, false)?;
-        ensure(!target.is_empty(), || inv(&link, "empty symlink target"))?;
-        self.with_write(|st| {
-          let now = now_millis();
-          st.root_mut(&loc.root, now);
-          let segs = st.resolve_segs(&loc, NO_FOLLOW_MISS, self.quotas)?;
-          ensure(!segs.is_empty(), || is_dir(&link))?;
-          ensure(st.get(&loc.root, &segs).is_none(), || exists(&link))?;
-          let bd = target.len() as isize;
-          check_quotas(st, self.quotas, bd, 1, Some(target.len()), &link)?;
-          let tree = st.root_mut(&loc.root, now);
-          touch_parent(tree, &segs, now);
-          tree.insert(segs.clone(), Node::symlink(target, now));
-          apply_delta(st, &self.budget, bd, 1);
-          Ok(((), notify(st, &loc.root, &segs, &link, WatchEventKind::Create)))
-        })
-      })())
+        ensure(!target.is_empty(), || inv(&loc.url, "empty symlink target"))?;
+        let now = now_millis();
+        st.root_mut(&loc.root, now);
+        let segs = st.resolve_segs(&loc, NO_FOLLOW_MISS, self.quotas)?;
+        ensure(!segs.is_empty(), || is_dir(&loc.url))?;
+        ensure(st.get(&loc.root, &segs).is_none(), || exists(&loc.url))?;
+        let bd = target.len() as isize;
+        check_quotas(st, self.quotas, bd, 1, Some(target.len()), &loc.url)?;
+        let tree = st.root_mut(&loc.root, now);
+        touch_parent(tree, &segs, now);
+        tree.insert(segs.clone(), Node { kind: NodeKind::Symlink(target), mtime: now, mode: 0o777, version: String::new() });
+        apply_delta(st, &self.budget, bd, 1);
+        Ok(((), notify(st, &loc.root, &segs, &loc.url, WatchEventKind::Create)))
+      })
     }
     fn read_link(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<String>> {
-      ready_fut((|| {
-        let (loc, st) = (locate(&url, self.quotas)?, read(&self.state));
-        ensure(!loc.trail, || not_dir(&url))?;
+      self.read_op(url, |loc, st| {
+        ensure(!loc.trail, || not_dir(&loc.url))?;
         let segs = st.resolve_segs(&loc, NO_FOLLOW, self.quotas)?;
-        st.get(&loc.root, &segs).ok_or_else(|| nf(&url))?.link_target().map(str::to_owned).ok_or_else(|| inv(&url, "not a symlink"))
-      })())
+        match &st.get(&loc.root, &segs).ok_or_else(|| nf(&loc.url))?.kind {
+          NodeKind::Symlink(t) => Ok(t.clone()),
+          _ => Err(inv(&loc.url, "not a symlink")),
+        }
+      })
     }
     fn set_permissions(&self, url: Url, mode: u32, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       ready_fut(self.mutate_meta(url, false, |n| n.mode = mode & 0o7777))
     }
     fn truncate(&self, url: Url, len: u64, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      ready_fut((|| {
-        let loc = locate(&url, self.quotas)?;
+      self.write_op(url, |loc, st| {
         check_file_loc(&loc, false)?;
-        let new_len = usize::try_from(len).ok().filter(|&n| n <= self.quotas.max_file && isize::try_from(n).is_ok()).ok_or_else(|| quota_err(&url, "max_file_bytes"))?;
-        self.with_write(|st| {
-          let segs = st.resolve_segs(&loc, FOLLOW, self.quotas)?;
-          ensure(!segs.is_empty(), || is_dir(&url))?;
-          let prev_len = st.get(&loc.root, &segs).ok_or_else(|| nf(&url))?.file_bytes().ok_or_else(|| is_dir(&url))?.len();
-          let bd = new_len as isize - prev_len as isize;
-          check_quotas(st, self.quotas, bd, 0, Some(new_len), &url)?;
-          let (now, ver) = (now_millis(), st.next_version());
-          let node = st.roots.get_mut(&loc.root).unwrap().get_mut(&segs).unwrap();
-          if let NodeKind::File(ref mut buf) = node.kind {
-            buf.resize(new_len, 0);
-          }
-          (node.mtime, node.version) = (now, ver);
-          apply_delta(st, &self.budget, bd, 0);
-          let ev_url = ev_url_for(&loc, &segs);
-          Ok(((), notify(st, &loc.root, &segs, &ev_url, WatchEventKind::Modify)))
-        })
-      })())
+        let new_len = usize::try_from(len).ok().filter(|&n| n <= self.quotas.max_file && isize::try_from(n).is_ok()).ok_or_else(|| quota_err(&loc.url, "max_file_bytes"))?;
+        let segs = st.resolve_segs(&loc, FOLLOW, self.quotas)?;
+        ensure(!segs.is_empty(), || is_dir(&loc.url))?;
+        let NodeKind::File(ref d) = st.get(&loc.root, &segs).ok_or_else(|| nf(&loc.url))?.kind else { return Err(is_dir(&loc.url)) };
+        let bd = new_len as isize - d.len() as isize;
+        check_quotas(st, self.quotas, bd, 0, Some(new_len), &loc.url)?;
+        let (now, ver) = (now_millis(), st.next_version());
+        let node = st.roots.get_mut(&loc.root).unwrap().get_mut(&segs).unwrap();
+        if let NodeKind::File(ref mut buf) = node.kind {
+          buf.resize(new_len, 0);
+        }
+        (node.mtime, node.version) = (now, ver);
+        apply_delta(st, &self.budget, bd, 0);
+        let ev_url = loc.ev_url(&segs);
+        Ok(((), notify(st, &loc.root, &segs, &ev_url, WatchEventKind::Modify)))
+      })
     }
     fn set_times(&self, url: Url, times: FileTimes, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       ready_fut(self.mutate_meta(url, true, |n| times.modified_ms.into_iter().for_each(|m| n.mtime = m)))
     }
     fn rename(&self, src: Url, dest: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      ready_fut((|| {
-        let (sl, dl) = (locate(&src, self.quotas)?, locate(&dest, self.quotas)?);
-        ensure(sl.root == dl.root, || fserr(FsErrorCode::CrossesDevices, &src, "cross-root rename"))?;
-        ensure(!sl.segs.is_empty() && !dl.segs.is_empty(), || fserr(FsErrorCode::PermissionDenied, &src, "cannot rename root"))?;
-        self.with_write(|st| {
-          let now = now_millis();
-          let (s_segs, d_segs) = (st.resolve_segs(&sl, NO_FOLLOW, self.quotas)?, st.resolve_segs(&dl, NO_FOLLOW_MISS, self.quotas)?);
-          ensure(!s_segs.is_empty() && !d_segs.is_empty(), || fserr(FsErrorCode::PermissionDenied, &src, "cannot rename root"))?;
-          let src_dir = st.get(&sl.root, &s_segs).ok_or_else(|| nf(&src))?.is_dir();
-          ensure(!((sl.trail || dl.trail) && !src_dir), || not_dir(if sl.trail { &src } else { &dest }))?;
-          if s_segs == d_segs {
-            return Ok(((), Vec::new()));
-          }
-          ensure(!d_segs.starts_with(&s_segs), || inv(&dest, "cannot rename into self"))?;
-          let has_dst = st.roots.get(&dl.root).and_then(|t| t.get(&d_segs).map(|dn| (t, dn))).map_or(Ok(false), |(tree, dn)| -> FsResult<bool> {
-            ensure(dn.is_dir() == src_dir, || if dn.is_dir() { is_dir(&dest) } else { not_dir(&dest) })?;
-            ensure(!(dn.is_dir() && has_children(tree, &d_segs)), || fserr(FsErrorCode::DirectoryNotEmpty, &dest, "dir not empty"))?;
-            Ok(true)
-          })?;
-          let (mut bd, mut ed, mut moved, tree) = (0isize, 0isize, Vec::new(), st.roots.get_mut(&sl.root).unwrap());
-          let keys = if src_dir { subtree_keys(tree, &s_segs) } else { vec![s_segs.clone()] };
-          ensure(!keys.iter().any(|k| d_segs.len() + k.len() - s_segs.len() > self.quotas.max_depth), || inv(&dest, "depth exceeds max_path_depth"))?;
-          if has_dst && let Some(old) = tree.remove(&d_segs) {
-            (bd, ed) = (-(old.bytes() as isize), -1);
-          }
-          for k in keys {
-            if let Some(node) = tree.remove(&k) {
-              let nk = [d_segs.as_slice(), &k[s_segs.len()..]].concat();
-              if src_dir {
-                moved.push((k, nk.clone(), node.is_dir()));
-              }
-              tree.insert(nk, node);
+      self.write_op(src, |sl, st| {
+        let dl = locate(&dest, self.quotas)?;
+        ensure(sl.root == dl.root, || fserr(FsErrorCode::CrossesDevices, &sl.url, "cross-root rename"))?;
+        ensure(!sl.segs.is_empty() && !dl.segs.is_empty(), || fserr(FsErrorCode::PermissionDenied, &sl.url, "cannot rename root"))?;
+        let (now, s_segs, d_segs) = (now_millis(), st.resolve_segs(&sl, NO_FOLLOW, self.quotas)?, st.resolve_segs(&dl, NO_FOLLOW_MISS, self.quotas)?);
+        ensure(!s_segs.is_empty() && !d_segs.is_empty(), || fserr(FsErrorCode::PermissionDenied, &sl.url, "cannot rename root"))?;
+        let src_dir = st.get(&sl.root, &s_segs).ok_or_else(|| nf(&sl.url))?.is_dir();
+        ensure(!((sl.trail || dl.trail) && !src_dir), || not_dir(if sl.trail { &sl.url } else { &dest }))?;
+        if s_segs == d_segs {
+          return Ok(((), Vec::new()));
+        }
+        ensure(!d_segs.starts_with(&s_segs), || inv(&dest, "cannot rename into self"))?;
+        let has_dst = st.roots.get(&dl.root).and_then(|t| t.get(&d_segs).map(|dn| (t, dn))).map_or(Ok(false), |(tree, dn)| -> FsResult<bool> {
+          ensure(dn.is_dir() == src_dir, || if dn.is_dir() { is_dir(&dest) } else { not_dir(&dest) })?;
+          ensure(!(dn.is_dir() && has_children(tree, &d_segs)), || fserr(FsErrorCode::DirectoryNotEmpty, &dest, "dir not empty"))?;
+          Ok(true)
+        })?;
+        let (mut bd, mut ed, mut moved, tree) = (0isize, 0isize, Vec::new(), st.roots.get_mut(&sl.root).unwrap());
+        let keys = if src_dir { subtree_keys(tree, &s_segs) } else { vec![s_segs.clone()] };
+        ensure(!keys.iter().any(|k| d_segs.len() + k.len() - s_segs.len() > self.quotas.max_depth), || inv(&dest, "depth exceeds max_path_depth"))?;
+        if has_dst && let Some(old) = tree.remove(&d_segs) {
+          (bd, ed) = (-(old.bytes() as isize), -1);
+        }
+        for k in keys {
+          if let Some(node) = tree.remove(&k) {
+            let nk = [d_segs.as_slice(), &k[s_segs.len()..]].concat();
+            if src_dir {
+              moved.push((k, nk.clone(), node.is_dir()));
             }
+            tree.insert(nk, node);
           }
-          touch_parent(tree, &s_segs, now);
-          touch_parent(tree, &d_segs, now);
-          apply_delta(st, &self.budget, bd, ed);
-          let mut notes = if src_dir {
-            notify_subtree(st, &sl.root, moved.iter().map(|(o, _, d)| (o.clone(), *d)), &s_segs, &src, WatchEventKind::Remove, WatchEventKind::RemoveDir)
-          } else {
-            notify(st, &sl.root, &s_segs, &src, WatchEventKind::Remove)
-          };
-          notes.extend(if src_dir {
-            notify_subtree(st, &dl.root, moved.into_iter().map(|(_, n, d)| (n, d)), &d_segs, &dest, WatchEventKind::Create, WatchEventKind::CreateDir)
-          } else {
-            notify(st, &dl.root, &d_segs, &dest, if has_dst { WatchEventKind::Modify } else { WatchEventKind::Create })
-          });
-          Ok(((), notes))
-        })
-      })())
+        }
+        touch_parent(tree, &s_segs, now);
+        touch_parent(tree, &d_segs, now);
+        apply_delta(st, &self.budget, bd, ed);
+        let mut notes = if src_dir {
+          notify_subtree(st, &sl.root, moved.iter().map(|(o, _, d)| (o.clone(), *d)), &s_segs, &sl.url, WatchEventKind::Remove, WatchEventKind::RemoveDir)
+        } else {
+          notify(st, &sl.root, &s_segs, &sl.url, WatchEventKind::Remove)
+        };
+        notes.extend(if src_dir {
+          notify_subtree(st, &dl.root, moved.into_iter().map(|(_, n, d)| (n, d)), &d_segs, &dest, WatchEventKind::Create, WatchEventKind::CreateDir)
+        } else {
+          notify(st, &dl.root, &d_segs, &dest, if has_dst { WatchEventKind::Modify } else { WatchEventKind::Create })
+        });
+        Ok(((), notes))
+      })
     }
     fn remove(&self, url: Url, recursive: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      ready_fut((|| {
-        let loc = locate(&url, self.quotas)?;
-        ensure(!loc.segs.is_empty(), || fserr(FsErrorCode::PermissionDenied, &url, "cannot remove root"))?;
-        self.with_write(|st| {
-          let now = now_millis();
-          let segs = st.resolve_segs(&loc, NO_FOLLOW, self.quotas)?;
-          ensure(!segs.is_empty(), || fserr(FsErrorCode::PermissionDenied, &url, "cannot remove root"))?;
-          let dir = st.get(&loc.root, &segs).ok_or_else(|| nf(&url))?.is_dir();
-          ensure(!(loc.trail && !dir), || not_dir(&url))?;
-          let (mut bd, mut ed, mut removed, tree) = (0isize, 0isize, Vec::new(), st.roots.get_mut(&loc.root).unwrap());
-          ensure(!(dir && !recursive && has_children(tree, &segs)), || fserr(FsErrorCode::DirectoryNotEmpty, &url, "dir not empty"))?;
-          for k in if dir && recursive { subtree_keys(tree, &segs) } else { vec![segs.clone()] } {
-            if let Some(old) = tree.remove(&k) {
-              (bd, ed) = (bd - old.bytes() as isize, ed - 1);
-              if dir && recursive {
-                removed.push((k, old.is_dir()));
-              }
+      self.write_op(url, |loc, st| {
+        ensure(!loc.segs.is_empty(), || fserr(FsErrorCode::PermissionDenied, &loc.url, "cannot remove root"))?;
+        let (now, segs) = (now_millis(), st.resolve_segs(&loc, NO_FOLLOW, self.quotas)?);
+        ensure(!segs.is_empty(), || fserr(FsErrorCode::PermissionDenied, &loc.url, "cannot remove root"))?;
+        let dir = st.get(&loc.root, &segs).ok_or_else(|| nf(&loc.url))?.is_dir();
+        ensure(!(loc.trail && !dir), || not_dir(&loc.url))?;
+        let (mut bd, mut ed, mut removed, tree) = (0isize, 0isize, Vec::new(), st.roots.get_mut(&loc.root).unwrap());
+        ensure(!(dir && !recursive && has_children(tree, &segs)), || fserr(FsErrorCode::DirectoryNotEmpty, &loc.url, "dir not empty"))?;
+        for k in if dir && recursive { subtree_keys(tree, &segs) } else { vec![segs.clone()] } {
+          if let Some(old) = tree.remove(&k) {
+            (bd, ed) = (bd - old.bytes() as isize, ed - 1);
+            if dir && recursive {
+              removed.push((k, old.is_dir()));
             }
           }
-          touch_parent(tree, &segs, now);
-          apply_delta(st, &self.budget, bd, ed);
-          let notes = if dir && recursive {
-            notify_subtree(st, &loc.root, removed.into_iter().rev(), &segs, &url, WatchEventKind::Remove, WatchEventKind::RemoveDir)
-          } else {
-            notify(st, &loc.root, &segs, &url, if dir { WatchEventKind::RemoveDir } else { WatchEventKind::Remove })
-          };
-          Ok(((), notes))
-        })
-      })())
+        }
+        touch_parent(tree, &segs, now);
+        apply_delta(st, &self.budget, bd, ed);
+        let notes = if dir && recursive {
+          notify_subtree(st, &loc.root, removed.into_iter().rev(), &segs, &loc.url, WatchEventKind::Remove, WatchEventKind::RemoveDir)
+        } else {
+          notify(st, &loc.root, &segs, &loc.url, if dir { WatchEventKind::RemoveDir } else { WatchEventKind::Remove })
+        };
+        Ok(((), notes))
+      })
     }
     fn stat(&self, url: Url, follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
-      ready_fut((|| {
-        let (loc, st) = (locate(&url, self.quotas)?, read(&self.state));
+      self.read_op(url, |loc, st| {
         if loc.segs.is_empty() && !st.roots.contains_key(&loc.root) {
           return Ok(Node::dir(now_millis()).stats());
         }
         let segs = st.resolve_segs(&loc, if follow || loc.trail { FOLLOW } else { NO_FOLLOW }, self.quotas)?;
-        let node = st.get(&loc.root, &segs).ok_or_else(|| nf(&url))?;
-        ensure(!(loc.trail && !node.is_dir()), || not_dir(&url))?;
+        let node = st.get(&loc.root, &segs).ok_or_else(|| nf(&loc.url))?;
+        ensure(!(loc.trail && !node.is_dir()), || not_dir(&loc.url))?;
         Ok(node.stats())
-      })())
+      })
     }
     fn readdir(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
-      ready_fut((|| {
-        let (loc, st) = (locate(&url, self.quotas)?, read(&self.state));
+      self.read_op(url, |loc, st| {
         if loc.segs.is_empty() && !st.roots.contains_key(&loc.root) {
           return Ok(Box::pin(stream::empty()) as DirEntryStream);
         }
         let segs = st.resolve_segs(&loc, FOLLOW, self.quotas)?;
-        ensure(st.get(&loc.root, &segs).ok_or_else(|| nf(&url))?.is_dir(), || not_dir(&url))?;
+        ensure(st.get(&loc.root, &segs).ok_or_else(|| nf(&loc.url))?.is_dir(), || not_dir(&loc.url))?;
         let (tree, depth, mut entries, mut next_bound) = (st.roots.get(&loc.root).unwrap(), segs.len(), Vec::new(), None::<Vec<String>>);
         'scan: loop {
           let start = next_bound.as_deref().map_or(Bound::Excluded(segs.as_slice()), Bound::Included);
@@ -3893,61 +3837,59 @@ pub mod memory {
           break;
         }
         Ok(Box::pin(stream::iter(entries)) as DirEntryStream)
-      })())
+      })
     }
     fn mkdir(&self, url: Url, recursive: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      ready_fut((|| {
-        let (loc, now) = (locate(&url, self.quotas)?, now_millis());
-        self.with_write(|st| {
-          st.root_mut(&loc.root, now);
-          if loc.segs.is_empty() {
-            return if recursive { Ok(((), Vec::new())) } else { Err(exists(&url)) };
-          }
-          let (segs, to_add) = if !recursive {
-            let segs = st.resolve_segs(&loc, NO_FOLLOW_MISS, self.quotas)?;
-            ensure(st.get(&loc.root, &segs).is_none(), || exists(&url))?;
-            (segs.clone(), vec![segs])
-          } else {
-            let (mut cur, mut to_add) = (Vec::new(), Vec::new());
-            for (idx, seg) in loc.segs.iter().enumerate() {
-              let is_last = idx + 1 == loc.segs.len();
-              cur.push(seg.clone());
-              ensure(cur.len() <= self.quotas.max_depth, || inv(&url, "path too deep"))?;
-              if !to_add.is_empty() {
-                to_add.push(cur.clone());
-                continue;
-              }
-              match st.get(&loc.root, &cur) {
-                Some(n) if n.link_target().is_some() => {
-                  let res = st
-                    .resolve_segs(&Loc { root: loc.root.clone(), segs: cur, trail: false, url: url.clone() }, FOLLOW, self.quotas)
-                    .map_err(|e| if e.code == FsErrorCode::NotFound { exists(&url) } else { e })?;
-                  match st.get(&loc.root, &res) {
-                    Some(t) if t.is_dir() && is_last => return Ok(((), Vec::new())),
-                    Some(t) if t.is_dir() => cur = res,
-                    Some(_) => return Err(if is_last { exists(&url) } else { not_dir(&url) }),
-                    None => return Err(exists(&url)),
-                  }
-                }
-                Some(n) if is_last => return if n.is_dir() { Ok(((), Vec::new())) } else { Err(exists(&url)) },
-                Some(n) if n.is_dir() => {}
-                Some(_) => return Err(not_dir(&url)),
-                None => to_add.push(cur.clone()),
-              }
+      self.write_op(url, |loc, st| {
+        let now = now_millis();
+        st.root_mut(&loc.root, now);
+        if loc.segs.is_empty() {
+          return if recursive { Ok(((), Vec::new())) } else { Err(exists(&loc.url)) };
+        }
+        let (segs, to_add) = if !recursive {
+          let segs = st.resolve_segs(&loc, NO_FOLLOW_MISS, self.quotas)?;
+          ensure(st.get(&loc.root, &segs).is_none(), || exists(&loc.url))?;
+          (segs.clone(), vec![segs])
+        } else {
+          let (mut cur, mut to_add) = (Vec::new(), Vec::new());
+          for (idx, seg) in loc.segs.iter().enumerate() {
+            let is_last = idx + 1 == loc.segs.len();
+            cur.push(seg.clone());
+            ensure(cur.len() <= self.quotas.max_depth, || inv(&loc.url, "path too deep"))?;
+            if !to_add.is_empty() {
+              to_add.push(cur.clone());
+              continue;
             }
-            (cur, to_add)
-          };
-          let ed = to_add.len() as isize;
-          check_quotas(st, self.quotas, 0, ed, None, &url)?;
-          let tree = st.root_mut(&loc.root, now);
-          if let Some(first) = to_add.first() {
-            touch_parent(tree, first, now);
+            match st.get(&loc.root, &cur) {
+              Some(Node { kind: NodeKind::Symlink(_), .. }) => {
+                let res = st
+                  .resolve_segs(&Loc { root: loc.root.clone(), segs: cur, trail: false, url: loc.url.clone() }, FOLLOW, self.quotas)
+                  .map_err(|e| if e.code == FsErrorCode::NotFound { exists(&loc.url) } else { e })?;
+                match st.get(&loc.root, &res) {
+                  Some(t) if t.is_dir() && is_last => return Ok(((), Vec::new())),
+                  Some(t) if t.is_dir() => cur = res,
+                  Some(_) => return Err(if is_last { exists(&loc.url) } else { not_dir(&loc.url) }),
+                  None => return Err(exists(&loc.url)),
+                }
+              }
+              Some(n) if is_last => return if n.is_dir() { Ok(((), Vec::new())) } else { Err(exists(&loc.url)) },
+              Some(n) if n.is_dir() => {}
+              Some(_) => return Err(not_dir(&loc.url)),
+              None => to_add.push(cur.clone()),
+            }
           }
-          to_add.into_iter().for_each(|p| _ = tree.insert(p, Node::dir(now)));
-          apply_delta(st, &self.budget, 0, ed);
-          Ok(((), notify(st, &loc.root, &segs, &url, WatchEventKind::CreateDir)))
-        })
-      })())
+          (cur, to_add)
+        };
+        let ed = to_add.len() as isize;
+        check_quotas(st, self.quotas, 0, ed, None, &loc.url)?;
+        let tree = st.root_mut(&loc.root, now);
+        if let Some(first) = to_add.first() {
+          touch_parent(tree, first, now);
+        }
+        to_add.into_iter().for_each(|p| _ = tree.insert(p, Node::dir(now)));
+        apply_delta(st, &self.budget, 0, ed);
+        Ok(((), notify(st, &loc.root, &segs, &loc.url, WatchEventKind::CreateDir)))
+      })
     }
   }
 }

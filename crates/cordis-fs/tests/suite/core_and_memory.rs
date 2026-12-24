@@ -243,6 +243,61 @@ mod core_and_fs {
   }
 
   #[test]
+  fn fs_intercept_intersect_edge_cases_and_subcubic_scaling() {
+    let rw = FsPermissionSet::READ | FsPermissionSet::WRITE;
+
+    // Identity, annihilation, and base_url precedence
+    let base_a = u("file:///a/");
+    let base_b = u("file:///b/");
+    let a = FsIntercept::allow("file:///a/", FsPermissionSet::READ).with_base_url(base_a.clone());
+    assert_eq!(FsIntercept::unrestricted().intersect(&a).base_url(), Some(&base_a));
+    assert_eq!(a.intersect(&FsIntercept::unrestricted()).rules(), a.rules());
+    assert_eq!(a.intersect(&FsIntercept::deny_all().with_base_url(base_b.clone())).base_url(), Some(&base_b));
+    assert!(a.intersect(&FsIntercept::deny_all()).rules().unwrap().is_empty());
+
+    // Multi-level cumulative permissions, catch-all, scheme, duplicates, and invalid prefixes
+    let lhs = FsIntercept::allow("", FsPermissionSet::READ)
+      .with_rule("file:///ws/", FsPermissionSet::WRITE)
+      .with_rule("file:///ws/", FsPermissionSet::WATCH)
+      .with_rule("not-a-valid-prefix", FsPermissionSet::ALL)
+      .with_rule("memory:///dup/", FsPermissionSet::NONE);
+    let rhs = FsIntercept::deny_all()
+      .with_scheme("file", FsPermissionSet::READ)
+      .with_rule("file:///ws/sub/", FsPermissionSet::WRITE | FsPermissionSet::WATCH)
+      .with_rule("file:///ws/sub/", FsPermissionSet::READ)
+      .with_rule("memory:///other/", FsPermissionSet::ALL);
+    for merged in [lhs.intersect(&rhs), rhs.intersect(&lhs)] {
+      let p = FsPolicy::compile(merged).unwrap();
+      assert!(p.permits(&u("file:///anywhere.txt"), FsPermissionSet::READ));
+      assert!(!p.permits(&u("file:///anywhere.txt"), FsPermissionSet::WRITE));
+      assert!(p.permits(&u("file:///ws/top.txt"), FsPermissionSet::READ));
+      assert!(!p.permits(&u("file:///ws/top.txt"), FsPermissionSet::WRITE));
+      assert!(p.permits(&u("file:///ws/sub/deep.txt"), FsPermissionSet::ALL));
+      assert!(!p.permits(&u("memory:///other/a.txt"), FsPermissionSet::WRITE));
+      assert!(p.permits(&u("memory:///other/a.txt"), FsPermissionSet::READ));
+    }
+
+    // Large rule-set intersection (500 x 500 rules): exact result and sub-cubic latency
+    let (mut big_a, mut big_b) = (FsIntercept::deny_all(), FsIntercept::deny_all());
+    for i in 0..500usize {
+      big_a = big_a.with_rule(format!("file:///tenants/t{i:04}/"), rw);
+      big_b = big_b.with_rule(format!("file:///tenants/t{i:04}/sub/"), FsPermissionSet::READ_WATCH);
+    }
+    let start = std::time::Instant::now();
+    let merged = big_a.intersect(&big_b);
+    let elapsed = start.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(2), "intersect took too long: {elapsed:?}");
+    let rules = merged.rules().unwrap();
+    assert_eq!(rules.len(), 500);
+    let pol = FsPolicy::compile(merged).unwrap();
+    assert!(pol.permits(&u("file:///tenants/t0000/sub/f.txt"), FsPermissionSet::READ));
+    assert!(!pol.permits(&u("file:///tenants/t0000/sub/f.txt"), FsPermissionSet::WRITE));
+    assert!(!pol.permits(&u("file:///tenants/t0000/sub/f.txt"), FsPermissionSet::WATCH));
+    assert!(!pol.permits(&u("file:///tenants/t0000/other.txt"), FsPermissionSet::READ));
+    assert!(pol.permits(&u("file:///tenants/t0499/sub/f.txt"), FsPermissionSet::READ));
+  }
+
+  #[test]
   fn fs_policy_lookup_scales_sublinearly_with_many_rules() {
     let mut intercept = FsIntercept::deny_all();
     for i in 0..5_000usize {
