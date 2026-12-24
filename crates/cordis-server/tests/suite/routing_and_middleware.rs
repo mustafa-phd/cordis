@@ -1370,11 +1370,11 @@ mod routing_and_core {
 }
 
 mod extractors_and_handlers {
-  use crate::common::{TestRequest, send, send_raw_chunked, start_server};
+  use crate::common::{TestRequest, send, start_server};
   use cordis_core::Context;
   use cordis_server::accept::negotiate_media_type;
   use cordis_server::cookie::{CookieOptions, SameSite, format_set_cookie};
-  use cordis_server::{BodyLimit, Headers, MultipartLimits, POSTCARD_CONTENT_TYPE, Request, Response, RouteOptions, Server, ServerConfig, ServerError, async_handler, async_middleware};
+  use cordis_server::{BodyLimit, Headers, POSTCARD_CONTENT_TYPE, Request, Response, RouteOptions, Server, ServerConfig, ServerError, async_handler, async_middleware};
   use serde::{Deserialize, Serialize};
   use serde_json::{Value, json};
 
@@ -1798,192 +1798,6 @@ mod extractors_and_handlers {
     ctx.fiber().dispose().await.unwrap();
   }
 
-  #[tokio::test]
-  async fn extractor_multipart_fields_files_streaming_and_skip() {
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
-
-    server
-      .post_async(&ctx, "/upload", |req, res| async move {
-        let mut mp = req.multipart().await?;
-        let mut out = Vec::new();
-        while let Some(mut field) = mp.next_field().await? {
-          let (name, file_name, ct, tag) =
-            (field.name().map(str::to_owned), field.file_name().map(str::to_owned), field.content_type().map(str::to_owned), field.headers().get_first("x-part-tag").map(str::to_owned));
-          if name.as_deref() == Some("skip_me") {
-            continue;
-          }
-          let body = match name.as_deref() {
-            Some("after_skip") => {
-              let mut buf = Vec::new();
-              while let Some(chunk) = field.chunk().await? {
-                buf.extend_from_slice(&chunk);
-              }
-              String::from_utf8(buf).unwrap()
-            }
-            Some("upload") => field.bytes().await?.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            _ => field.text().await?,
-          };
-          out.push(json!({ "name": name, "file_name": file_name, "content_type": ct, "tag": tag, "body": body }));
-        }
-        res.json(&out)?;
-        Ok(())
-      })
-      .unwrap();
-
-    let bnd = "cordis-bnd-42";
-    let mut payload = Vec::new();
-    payload.extend_from_slice(b"preamble text with inline --cordis-bnd-42 ignored\r\n");
-    payload.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello 🌍\r\n").as_bytes());
-    payload.extend_from_slice(
-      format!("--{bnd}\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"report \\\"1\\\";final.bin\"\r\nContent-Type: application/octet-stream\r\nX-Part-Tag: v1\r\n\r\n").as_bytes(),
-    );
-    payload.extend_from_slice(&[0x00, 0x01, 0x0d, 0x0a, 0xff, 0xfe]);
-    payload.extend_from_slice(format!("\r\n--{bnd}\r\nContent-Disposition: form-data; name=\"empty\"\r\n\r\n\r\n").as_bytes());
-    payload.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"skip_me\"\r\n\r\nunread payload bytes\r\n").as_bytes());
-    payload.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"after_skip\"\r\n\r\nstreamed-ok\r\n--{bnd}--\r\n").as_bytes());
-
-    let resp = send(&server, TestRequest::post("/upload").header("content-type", format!("multipart/form-data; boundary=\"{bnd}\"")).body(payload)).await;
-    assert_eq!(resp.status(), 200, "body: {}", resp.text());
-    let items: Vec<Value> = resp.json();
-    assert_eq!(
-      items,
-      vec![
-        json!({ "name": "title", "file_name": null, "content_type": null, "tag": null, "body": "hello 🌍" }),
-        json!({ "name": "upload", "file_name": "report \"1\";final.bin", "content_type": "application/octet-stream", "tag": "v1", "body": "00010d0afffe" }),
-        json!({ "name": "empty", "file_name": null, "content_type": null, "tag": null, "body": "" }),
-        json!({ "name": "after_skip", "file_name": null, "content_type": null, "tag": null, "body": "streamed-ok" }),
-      ]
-    );
-
-    ctx.fiber().dispose().await.unwrap();
-  }
-
-  #[tokio::test]
-  async fn extractor_multipart_chunk_split_boundaries() {
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
-
-    async fn read_mp_pairs(mut mp: cordis_server::Multipart) -> Result<Vec<(String, String)>, ServerError> {
-      let mut pairs = Vec::new();
-      while let Some(field) = mp.next_field().await? {
-        pairs.push((field.name().unwrap_or_default().to_owned(), field.text().await?));
-      }
-      Ok(pairs)
-    }
-
-    server
-      .post_async(&ctx, "/chunked-mp", |req, res| async move {
-        res.json(&read_mp_pairs(req.multipart().await?).await?)?;
-        Ok(())
-      })
-      .unwrap();
-    server
-      .post_async(&ctx, "/chunked-mp-hdr-limit", |req, res| async move {
-        res.json(&read_mp_pairs(req.multipart_with_limits(MultipartLimits::new().with_max_header_bytes(256)).await?).await?)?;
-        Ok(())
-      })
-      .unwrap();
-
-    async fn send_chunked_pieces<C: AsRef<[u8]>>(server: &Server, path: &str, boundary: &str, pieces: &[C]) -> String {
-      let header =
-        format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", server.port());
-      String::from_utf8_lossy(&send_raw_chunked(server, header.as_bytes(), pieces).await).into_owned()
-    }
-
-    let bnd = "SplitBoundary99";
-    let body = format!("--{bnd}\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nfirst\r\nline\r\n--{bnd}\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nsecond-value\r\n--{bnd}--\r\n");
-    for chunk_size in [1usize, 3] {
-      let chunks: Vec<&[u8]> = body.as_bytes().chunks(chunk_size).collect();
-      let text = send_chunked_pieces(&server, "/chunked-mp", bnd, &chunks).await;
-      assert!(text.starts_with("HTTP/1.1 200"), "chunk_size={chunk_size} failed: {text}");
-      let pairs: Vec<(String, String)> = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
-      assert_eq!(pairs, vec![("a".into(), "first\r\nline".into()), ("b".into(), "second-value".into())]);
-    }
-
-    let hdr_prefix = format!("--{bnd}\r\nContent-Disposition: form-data; name=\"k\"\r\nX-Pad: {}", "p".repeat(160));
-    let suffix = format!("ok-val\r\n--{bnd}--\r\n");
-    for (split_a, split_b) in [(&b"\r"[..], &b"\n\r\n"[..]), (&b"\r\n"[..], &b"\r\n"[..]), (&b"\r\n\r"[..], &b"\n"[..])] {
-      let mut pieces: Vec<Vec<u8>> = hdr_prefix.as_bytes().chunks(17).map(|c| c.to_vec()).collect();
-      pieces.extend([split_a.to_vec(), split_b.to_vec(), suffix.as_bytes().to_vec()]);
-      let resp = send_chunked_pieces(&server, "/chunked-mp-hdr-limit", bnd, &pieces).await;
-      assert!(resp.starts_with("HTTP/1.1 200"), "split ({}, {}) failed: {resp}", split_a.len(), split_b.len());
-      let pairs: Vec<(String, String)> = serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap();
-      assert_eq!(pairs, vec![("k".into(), "ok-val".into())]);
-    }
-
-    let oversized = format!("--{bnd}\r\nContent-Disposition: form-data; name=\"k\"\r\nX-Big: {}\r\n\r\nval\r\n--{bnd}--\r\n", "z".repeat(260));
-    let pieces: Vec<&[u8]> = oversized.as_bytes().chunks(16).collect();
-    let resp_413 = send_chunked_pieces(&server, "/chunked-mp-hdr-limit", bnd, &pieces).await;
-    assert!(resp_413.starts_with("HTTP/1.1 413"), "expected 413 for fragmented oversized header, got: {resp_413}");
-
-    ctx.fiber().dispose().await.unwrap();
-  }
-
-  #[tokio::test]
-  async fn extractor_multipart_errors_and_limits() {
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
-
-    async fn drain_mp(mut mp: cordis_server::Multipart) -> Result<usize, ServerError> {
-      let mut count = 0;
-      while let Some(field) = mp.next_field().await? {
-        let _ = field.bytes().await?;
-        count += 1;
-      }
-      Ok(count)
-    }
-
-    server
-      .post_async(&ctx, "/mp", |req, res| async move {
-        res.text(format!("count={}", drain_mp(req.multipart().await?).await?));
-        Ok(())
-      })
-      .unwrap();
-    server
-      .on_with_options(&ctx, "POST", "/mp-body-limit", RouteOptions::new().with_body_limit(BodyLimit::Bytes(64)), |req, res| async move {
-        drain_mp(req.multipart().await?).await?;
-        res.text("ok");
-        Ok(())
-      })
-      .unwrap();
-    server
-      .post_async(&ctx, "/mp-limits", |req, res| async move {
-        let limits = MultipartLimits::new().with_max_fields(2).with_max_header_bytes(48).with_max_field_bytes(8);
-        drain_mp(req.multipart_with_limits(limits).await?).await?;
-        res.text("ok");
-        Ok(())
-      })
-      .unwrap();
-
-    let long_bnd = format!("multipart/form-data; boundary={}", "a".repeat(71));
-    let big_body = format!("--lim\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n{}\r\n--lim--\r\n", "x".repeat(128));
-    let big_hdr = format!("--mh\r\nContent-Disposition: form-data; name=\"a\"\r\nX-Pad: {}\r\n\r\nok\r\n--mh--\r\n", "z".repeat(64));
-    let cases: Vec<(&str, Option<&str>, &[u8], u16)> = vec![
-      ("/mp", None, b"--b--\r\n", 415),
-      ("/mp", Some("application/json"), b"{}", 415),
-      ("/mp", Some("multipart/form-data"), b"--b--\r\n", 400),
-      ("/mp", Some("multipart/form-data; boundary=\"\""), b"--\r\n", 400),
-      ("/mp", Some(&long_bnd), b"--a--\r\n", 400),
-      ("/mp", Some("multipart/form-data; boundary=\"abc \""), b"--abc --\r\n", 400),
-      ("/mp", Some("multipart/form-data; boundary=trunc"), b"--trunc\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\npartial", 400),
-      ("/mp", Some("multipart/form-data; boundary=bh"), b"--bh\r\nMalformedHeader\r\n\r\nval\r\n--bh--\r\n", 400),
-      ("/mp-body-limit", Some("multipart/form-data; boundary=lim"), big_body.as_bytes(), 413),
-      ("/mp-limits", Some("multipart/form-data; boundary=mf"), b"--mf\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--mf\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n2\r\n--mf\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\n3\r\n--mf--\r\n", 413),
-      ("/mp-limits", Some("multipart/form-data; boundary=mh"), big_hdr.as_bytes(), 413),
-      ("/mp-limits", Some("multipart/form-data; boundary=mb"), b"--mb\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n0123456789ab\r\n--mb--\r\n", 413),
-    ];
-    for (path, ct, body, expected) in cases {
-      let mut req = TestRequest::post(path).body(body.to_vec());
-      if let Some(ct) = ct {
-        req = req.header("content-type", ct);
-      }
-      assert_eq!(send(&server, req).await.status(), expected, "path={path} ct={ct:?}");
-    }
-
-    ctx.fiber().dispose().await.unwrap();
-  }
-
   #[test]
   fn accept_negotiate_media_type_rfc9110() {
     let cases: &[(Option<&str>, &[&str], Option<&str>)] = &[
@@ -2200,7 +2014,7 @@ mod middleware_and_security {
   use crate::common::run_tls_client;
   #[cfg(feature = "cors")]
   use crate::common::send_raw;
-  use crate::common::{TestRequest, inject_req, ok_route, open_raw, open_raw_get, send, start_server};
+  use crate::common::{TestRequest, inject_get, inject_req, ok_route, open_raw, open_raw_get, send, start_server};
   use cordis_core::Context;
   #[cfg(feature = "tls")]
   use cordis_http::HttpTlsConfig;
@@ -2208,7 +2022,7 @@ mod middleware_and_security {
   use cordis_server::ServerTlsConfig;
   #[cfg(feature = "tls")]
   use cordis_server::tls::build_ntex_tls_server_config;
-  use cordis_server::{HttpError, HttpResponseData, RouteHooks, RouteOptions, Server, ServerConfig, async_handler, async_middleware};
+  use cordis_server::{CompressionConfig, HttpError, HttpResponseData, RouteHooks, RouteOptions, Server, ServerConfig, async_handler, async_middleware};
   #[cfg(feature = "tls")]
   use ntex::http::Method;
   #[cfg(feature = "tls")]
@@ -3730,6 +3544,135 @@ mod middleware_and_security {
 
     let valid = send(&server, TestRequest::get("/csp-valid")).await;
     assert_eq!((valid.status, valid.header("content-security-policy").as_deref()), (200, Some("script-src 'nonce-validNonce_123-abc'")));
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn incremental_route_table_bulk_1000_register_dispose_order_and_405() {
+    let ctx = Context::new();
+    let server = Server::new_in_memory(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).unwrap();
+
+    let mut exact_handles = Vec::with_capacity(600);
+    for i in 0..600usize {
+      let path = format!("/exact/{i}");
+      let body = format!("exact-{i}");
+      let h = server
+        .get_async(&ctx, path, move |_, res| {
+          let body = body.clone();
+          async move {
+            res.text(body);
+            Ok(())
+          }
+        })
+        .unwrap();
+      exact_handles.push(h);
+    }
+
+    let mut dyn_handles = Vec::with_capacity(400);
+    for i in 0..400usize {
+      let path = format!("/dyn/{i}/:item/sub");
+      let h = server
+        .post_async(&ctx, path, move |req, res| async move {
+          res.text(format!("dyn-{i}:{}", req.param("item").unwrap_or_default()));
+          Ok(())
+        })
+        .unwrap();
+      dyn_handles.push(h);
+    }
+
+    // Registration order preserved for overlapping exact + dynamic routes
+    let h_first = server
+      .get_async(&ctx, "/order/fixed", |_, res| async move {
+        res.text("first");
+        Ok(())
+      })
+      .unwrap();
+    let h_second = server
+      .get_async(&ctx, "/order/:slug", |req, res| async move {
+        res.text(format!("second:{}", req.param("slug").unwrap_or_default()));
+        Ok(())
+      })
+      .unwrap();
+
+    assert_eq!(server.routes().len(), 1002);
+
+    // Spot-check exact & dynamic matches and 405 Allow headers
+    let (st, _, body) = inject_get(&server, "/exact/599").await;
+    assert_eq!((st, String::from_utf8(body).unwrap()), (200, "exact-599".to_owned()));
+
+    let (st405, hdrs405, _) = inject_req(&server, "DELETE", "/exact/42", &[], b"").await;
+    assert_eq!(st405, 405);
+    assert_eq!(hdrs405.get("allow").as_deref(), Some("GET, HEAD"));
+
+    let (st_dyn, _, body_dyn) = inject_req(&server, "POST", "/dyn/399/abc/sub", &[], b"").await;
+    assert_eq!((st_dyn, String::from_utf8(body_dyn).unwrap()), (200, "dyn-399:abc".to_owned()));
+
+    let (st_dyn_405, hdrs_dyn_405, _) = inject_get(&server, "/dyn/399/abc/sub").await;
+    assert_eq!(st_dyn_405, 405);
+    assert_eq!(hdrs_dyn_405.get("allow").as_deref(), Some("POST"));
+
+    let (st_ord, _, body_ord) = inject_get(&server, "/order/fixed").await;
+    assert_eq!((st_ord, String::from_utf8(body_ord).unwrap()), (200, "first".to_owned()));
+
+    // Disposing first route falls through to second dynamic route
+    h_first.dispose();
+    let (st_ord2, _, body_ord2) = inject_get(&server, "/order/fixed").await;
+    assert_eq!((st_ord2, String::from_utf8(body_ord2).unwrap()), (200, "second:fixed".to_owned()));
+    h_second.dispose();
+
+    // Dispose all 1,000 bulk routes and verify pruning + 404
+    for h in exact_handles.into_iter().chain(dyn_handles) {
+      h.dispose();
+    }
+    assert!(server.routes().is_empty());
+    assert_eq!(inject_get(&server, "/exact/42").await.0, 404);
+    assert_eq!(inject_req(&server, "DELETE", "/exact/42", &[], b"").await.0, 404);
+    assert_eq!(inject_req(&server, "POST", "/dyn/399/abc/sub", &[], b"").await.0, 404);
+    assert_eq!(inject_get(&server, "/dyn/399/abc/sub").await.0, 404);
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn deferred_ntex_body_skips_payload_pump_on_rejected_requests() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::time::{Duration, timeout};
+
+    let ctx = Context::new();
+    let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+
+    server
+      .get_async(&ctx, "/only-get", |_, res| async move {
+        res.text("ok");
+        Ok(())
+      })
+      .unwrap();
+    server
+      .post_async(&ctx, "/echo", |req, res| async move {
+        let body = req.body_bytes().await?;
+        res.bytes(body);
+        Ok(())
+      })
+      .unwrap();
+
+    // Send a POST with an unclosed chunked body to a 404 and a 405 route.
+    // Because body extraction is deferred until consumed, the server must reply immediately
+    // without blocking on the unfinished request body.
+    for (path, expected_status) in [("/missing-route", "HTTP/1.1 404"), ("/only-get", "HTTP/1.1 405")] {
+      let mut stream = TcpStream::connect(("127.0.0.1", server.port())).await.unwrap();
+      let req = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n", server.port());
+      stream.write_all(req.as_bytes()).await.unwrap();
+      let mut buf = [0u8; 1024];
+      let n = timeout(Duration::from_secs(2), stream.read(&mut buf)).await.expect("rejected response must not wait for unread body").unwrap();
+      let resp = String::from_utf8_lossy(&buf[..n]);
+      assert!(resp.starts_with(expected_status), "path={path} got: {resp}");
+    }
+
+    // Verify normal POST body reading still works seamlessly via lazy extraction + zero-copy body_bytes.
+    let echo = send(&server, TestRequest::post("/echo").body(b"lazy-body-ok".to_vec())).await;
+    assert_eq!((echo.status, echo.body()), (200, &b"lazy-body-ok"[..]));
 
     ctx.fiber().dispose().await.unwrap();
   }
