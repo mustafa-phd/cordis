@@ -588,4 +588,93 @@ mod config_entries_and_apply {
     let overflow = WireConfigValue::Object(vec![("_port".into(), WireConfigValue::Int(70_000))]);
     assert!(matches!(decode_wire_config::<PortCfg>(&overflow), Err(GuestError::ConfigDecode(m)) if m.contains("out of range")));
   }
+
+  #[test]
+  fn apply_trait_plugin_decodes_deeply_nested_wire_config_and_surfaces_limit_errors() {
+    use cordis_package_sdk::{DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES};
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(untagged)]
+    enum DeepVal {
+      Int(i64),
+      Str(String),
+      Bool(bool),
+      Null,
+      List(Vec<DeepVal>),
+      Map(BTreeMap<String, DeepVal>),
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+    struct DefaultedCfg {
+      #[serde(default)]
+      name: String,
+    }
+
+    fn nested_objects(depth: usize, leaf: WireConfigValue) -> WireConfigValue {
+      (0..depth).fold(leaf, |acc, i| WireConfigValue::Object(vec![(format!("l{i}"), acc)]))
+    }
+
+    fn nested_arrays(depth: usize, leaf: WireConfigValue) -> WireConfigValue {
+      (0..depth).fold(leaf, |acc, _| WireConfigValue::Array(vec![acc]))
+    }
+
+    // Valid nested WireConfigValue objects up to MAX_CONFIG_DECODE_DEPTH (32) round-trip cleanly
+    // through __apply_trait_plugin (previously falsely rejected at depth >= 11 because each
+    // Object consumes 3 postcard serde container frames).
+    let max_obj = nested_objects(MAX_CONFIG_DECODE_DEPTH, WireConfigValue::Int(42));
+    let decoded_obj = apply_and_capture::<DeepVal>(&encode(&max_obj).unwrap()).expect("depth 32 nested objects must decode");
+    let expected_obj = decode_wire_config::<DeepVal>(&max_obj).unwrap();
+    assert_eq!(decoded_obj, expected_obj);
+
+    // Valid nested WireConfigValue arrays up to MAX_CONFIG_DECODE_DEPTH (32) round-trip cleanly.
+    let max_arr = nested_arrays(MAX_CONFIG_DECODE_DEPTH, WireConfigValue::String("leaf".into()));
+    let decoded_arr = apply_and_capture::<DeepVal>(&encode(&max_arr).unwrap()).expect("depth 32 nested arrays must decode");
+    assert_eq!(decoded_arr, decode_wire_config::<DeepVal>(&max_arr).unwrap());
+
+    // Valid mixed nested maps/lists/primitives at depth 16 (> old broken threshold of 11).
+    let mut mixed = WireConfigValue::Object(vec![("flag".into(), WireConfigValue::Bool(true)), ("empty".into(), WireConfigValue::Null), ("count".into(), WireConfigValue::Int(-7))]);
+    for i in 0..8 {
+      mixed = WireConfigValue::Object(vec![(format!("group_{i}"), WireConfigValue::Array(vec![mixed]))]);
+    }
+    let decoded_mixed = apply_and_capture::<DeepVal>(&encode(&mixed).unwrap()).expect("mixed depth-16 nested WireConfigValue must decode");
+    assert_eq!(decoded_mixed, decode_wire_config::<DeepVal>(&mixed).unwrap());
+
+    // Depth MAX_CONFIG_DECODE_DEPTH + 1 (33) is explicitly rejected with DepthExceeded (32).
+    let too_deep_obj = nested_objects(MAX_CONFIG_DECODE_DEPTH + 1, WireConfigValue::Int(1));
+    let err = apply_and_capture::<DeepVal>(&encode(&too_deep_obj).unwrap()).unwrap_err();
+    assert!(err.contains(&format!("nesting depth exceeds limit of {MAX_CONFIG_DECODE_DEPTH}")), "expected explicit depth limit error, got: {err}");
+
+    let too_deep_arr = nested_arrays(MAX_CONFIG_DECODE_DEPTH + 1, WireConfigValue::Int(1));
+    let err = apply_and_capture::<DeepVal>(&encode(&too_deep_arr).unwrap()).unwrap_err();
+    assert!(err.contains(&format!("nesting depth exceeds limit of {MAX_CONFIG_DECODE_DEPTH}")), "expected explicit depth limit error, got: {err}");
+
+    // Over-deep subtree inside an ignored field is also rejected rather than silently skipped.
+    let ignored_deep = WireConfigValue::Object(vec![("name".into(), WireConfigValue::String("ok".into())), ("extra".into(), nested_objects(MAX_CONFIG_DECODE_DEPTH, WireConfigValue::Int(1)))]);
+    assert_eq!(decode_wire_config::<DefaultedCfg>(&ignored_deep), Err(GuestError::DepthExceeded { max: MAX_CONFIG_DECODE_DEPTH }));
+    let err = apply_and_capture::<DefaultedCfg>(&encode(&ignored_deep).unwrap()).unwrap_err();
+    assert!(err.contains(&format!("nesting depth exceeds limit of {MAX_CONFIG_DECODE_DEPTH}")), "expected depth error for ignored field, got: {err}");
+
+    // Extreme nesting depth exceeding DEFAULT_MAX_WIRE_DEPTH (128 serde frames) surfaces
+    // explicit DepthExceeded instead of being swallowed as a raw postcard decode error.
+    let extreme_obj = nested_objects(50, WireConfigValue::Int(1));
+    let extreme_bytes = postcard::to_allocvec(&extreme_obj).unwrap();
+    let err = apply_and_capture::<DefaultedCfg>(&extreme_bytes).unwrap_err();
+    assert!(err.contains(&format!("nesting depth exceeds limit of {DEFAULT_MAX_WIRE_DEPTH}")), "expected explicit wire depth limit error, got: {err}");
+
+    // Oversized WireConfigValue payload surfaces explicit PayloadTooLarge error.
+    let oversized_wire = WireConfigValue::Object(vec![("name".into(), WireConfigValue::String("x".repeat(DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 64)))]);
+    let oversized_bytes = postcard::to_allocvec(&oversized_wire).unwrap();
+    let err = apply_and_capture::<DefaultedCfg>(&oversized_bytes).unwrap_err();
+    assert!(err.contains(&format!("exceeds limit of {DEFAULT_MAX_WIRE_PAYLOAD_BYTES}")), "expected explicit payload size limit error, got: {err}");
+
+    // Valid WireConfigValue with trailing bytes surfaces explicit TrailingBytes error.
+    let mut with_trailing = encode(&WireConfigValue::Object(vec![("name".into(), WireConfigValue::String("ok".into()))])).unwrap();
+    with_trailing.push(0xAA);
+    let err = apply_and_capture::<DefaultedCfg>(&with_trailing).unwrap_err();
+    assert!(err.contains("trailing bytes rejected (1 unread)"), "expected explicit trailing bytes error, got: {err}");
+
+    // Non-empty malformed bytes for a #[serde(default)] config must fail explicitly, never default.
+    let err = apply_and_capture::<DefaultedCfg>(&[0xFF, 0xFF, 0xFF]).unwrap_err();
+    assert!(err.starts_with("config decode failed:"), "expected explicit decode error, got: {err}");
+  }
 }

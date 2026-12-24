@@ -13,7 +13,19 @@ fn cfg_err(msg: impl Into<String>) -> GuestError {
 /// Deserializes a [`WireConfigValue`] (wire-compatible with `cordis_spec::ConfigValue`)
 /// into any `serde::Deserialize` config type `T`, enforcing [`MAX_CONFIG_DECODE_DEPTH`].
 pub fn decode_wire_config<T: DeserializeOwned>(value: &WireConfigValue) -> Result<T, GuestError> {
+  check_depth(value, 0)?;
   T::deserialize(ConfigDeserializer { value, depth: 0 })
+}
+
+fn check_depth(value: &WireConfigValue, depth: usize) -> Result<(), GuestError> {
+  if depth > MAX_CONFIG_DECODE_DEPTH {
+    return Err(GuestError::DepthExceeded { max: MAX_CONFIG_DECODE_DEPTH });
+  }
+  match value {
+    WireConfigValue::Array(items) => items.iter().try_for_each(|v| check_depth(v, depth + 1)),
+    WireConfigValue::Object(entries) => entries.iter().try_for_each(|(_, v)| check_depth(v, depth + 1)),
+    _ => Ok(()),
+  }
 }
 
 fn next_depth(depth: usize) -> Result<usize, GuestError> {
