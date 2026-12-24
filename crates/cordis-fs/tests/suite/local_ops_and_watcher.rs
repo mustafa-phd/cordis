@@ -951,10 +951,18 @@ mod ops {
 
     use cordis_fs::{ByteStream, FsError, FsResult, is_temporary_file};
     use futures_util::stream;
-    use tokio::sync::mpsc;
+    use tokio::sync::{Notify, mpsc};
 
-    fn channel_stream(rx: mpsc::Receiver<FsResult<Vec<u8>>>) -> ByteStream {
-      Box::pin(stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }))
+    fn channel_stream(rx: mpsc::Receiver<FsResult<Vec<u8>>>, on_next_poll: Arc<Notify>) -> ByteStream {
+      Box::pin(stream::unfold((rx, false), move |(mut rx, yielded)| {
+        let on_next_poll = Arc::clone(&on_next_poll);
+        async move {
+          if yielded {
+            on_next_poll.notify_one();
+          }
+          rx.recv().await.map(|item| (item, (rx, true)))
+        }
+      }))
     }
 
     fn list_temp_files(dir: &Path) -> Vec<(String, u64)> {
@@ -968,15 +976,9 @@ mod ops {
         .collect()
     }
 
-    async fn wait_for_temp_size(dir: &Path, min_bytes: u64) {
-      let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-      loop {
-        if list_temp_files(dir).iter().any(|(_, sz)| *sz >= min_bytes) {
-          return;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for temp file >= {min_bytes} bytes; entries: {:?}", list_temp_files(dir));
-        tokio::time::sleep(Duration::from_millis(10)).await;
-      }
+    async fn wait_for_chunk_flush(on_next_poll: &Notify, dir: &Path, min_bytes: u64) {
+      tokio::time::timeout(Duration::from_secs(5), on_next_poll.notified()).await.unwrap_or_else(|_| panic!("timed out waiting for stream repoll after flush; entries: {:?}", list_temp_files(dir)));
+      assert!(list_temp_files(dir).iter().any(|(_, sz)| *sz >= min_bytes), "expected temp file >= {min_bytes} bytes after chunk flush; entries: {:?}", list_temp_files(dir));
     }
 
     let dir = TempDir::new("atomic-stream");
@@ -988,12 +990,13 @@ mod ops {
 
     // 1. Multi-chunk atomic write flushes chunk 1 to temp file before stream finishes, then swaps atomically
     let (tx, rx) = mpsc::channel::<FsResult<Vec<u8>>>(4);
+    let on_next_poll = Arc::new(Notify::new());
     let write_task = {
-      let (fs, u) = (fs.clone(), target_url.clone());
-      tokio::spawn(async move { fs.write_file(&u, channel_stream(rx), WriteOptions { atomic: true, sync: true, ..Default::default() }).await })
+      let (fs, u, on_next_poll) = (fs.clone(), target_url.clone(), Arc::clone(&on_next_poll));
+      tokio::spawn(async move { fs.write_file(&u, channel_stream(rx, on_next_poll), WriteOptions { atomic: true, sync: true, ..Default::default() }).await })
     };
     tx.send(Ok(chunk1.clone())).await.unwrap();
-    wait_for_temp_size(dir.path(), chunk1.len() as u64).await;
+    wait_for_chunk_flush(&on_next_poll, dir.path(), chunk1.len() as u64).await;
     assert_eq!(dir.read("target.bin"), b"original-content", "destination must stay untouched until atomic swap");
     tx.send(Ok(chunk2.clone())).await.unwrap();
     drop(tx);
@@ -1008,12 +1011,13 @@ mod ops {
     // 2. Mid-stream error cleans up temp file and preserves prior destination file
     dir.write("target.bin", b"before-error");
     let (tx, rx) = mpsc::channel::<FsResult<Vec<u8>>>(4);
+    let on_next_poll = Arc::new(Notify::new());
     let write_task = {
-      let (fs, u) = (fs.clone(), target_url.clone());
-      tokio::spawn(async move { fs.write_file(&u, channel_stream(rx), WriteOptions { atomic: true, ..Default::default() }).await })
+      let (fs, u, on_next_poll) = (fs.clone(), target_url.clone(), Arc::clone(&on_next_poll));
+      tokio::spawn(async move { fs.write_file(&u, channel_stream(rx, on_next_poll), WriteOptions { atomic: true, ..Default::default() }).await })
     };
     tx.send(Ok(chunk1.clone())).await.unwrap();
-    wait_for_temp_size(dir.path(), chunk1.len() as u64).await;
+    wait_for_chunk_flush(&on_next_poll, dir.path(), chunk1.len() as u64).await;
     tx.send(Err(FsError::new(FsErrorCode::Unknown, None, "stream boom"))).await.unwrap();
     drop(tx);
     assert_err(write_task.await.unwrap(), FsErrorCode::Unknown);
@@ -1023,19 +1027,16 @@ mod ops {
     // 3. Future cancellation / drop mid-stream cleans up temp file and preserves prior destination file
     dir.write("target.bin", b"before-cancel");
     let (tx, rx) = mpsc::channel::<FsResult<Vec<u8>>>(4);
+    let on_next_poll = Arc::new(Notify::new());
     let write_task = {
-      let (fs, u) = (fs.clone(), target_url.clone());
-      tokio::spawn(async move { fs.write_file(&u, channel_stream(rx), WriteOptions { atomic: true, ..Default::default() }).await })
+      let (fs, u, on_next_poll) = (fs.clone(), target_url.clone(), Arc::clone(&on_next_poll));
+      tokio::spawn(async move { fs.write_file(&u, channel_stream(rx, on_next_poll), WriteOptions { atomic: true, ..Default::default() }).await })
     };
     tx.send(Ok(chunk1.clone())).await.unwrap();
-    wait_for_temp_size(dir.path(), chunk1.len() as u64).await;
+    wait_for_chunk_flush(&on_next_poll, dir.path(), chunk1.len() as u64).await;
     write_task.abort();
     let _ = write_task.await;
     drop(tx);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while !list_temp_files(dir.path()).is_empty() && tokio::time::Instant::now() < deadline {
-      tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     assert_eq!(dir.read("target.bin"), b"before-cancel");
     assert!(list_temp_files(dir.path()).is_empty(), "temp file leaked after cancel: {:?}", list_temp_files(dir.path()));
 
@@ -1046,10 +1047,14 @@ mod ops {
       dir.write("allowed/confined.bin", b"old");
       let confined = fs.with_intercept(FsIntercept::allow(dir.url("allowed/").as_str(), FsPermissionSet::ALL)).unwrap();
       let (tx, rx) = mpsc::channel::<FsResult<Vec<u8>>>(4);
+      let on_next_poll = Arc::new(Notify::new());
       let c_url = dir.url("allowed/confined.bin");
-      let task = tokio::spawn(async move { confined.write_file(&c_url, channel_stream(rx), WriteOptions { atomic: true, ..Default::default() }).await });
+      let task = {
+        let on_next_poll = Arc::clone(&on_next_poll);
+        tokio::spawn(async move { confined.write_file(&c_url, channel_stream(rx, on_next_poll), WriteOptions { atomic: true, ..Default::default() }).await })
+      };
       tx.send(Ok(chunk1.clone())).await.unwrap();
-      wait_for_temp_size(&allowed, chunk1.len() as u64).await;
+      wait_for_chunk_flush(&on_next_poll, &allowed, chunk1.len() as u64).await;
       assert_eq!(dir.read("allowed/confined.bin"), b"old");
       tx.send(Ok(chunk2.clone())).await.unwrap();
       drop(tx);
