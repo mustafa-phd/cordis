@@ -1289,3 +1289,20 @@ fn prewarm_and_min_idle_defaults_validation_and_clamping() {
   let decoded: WasmPluginManifest = decode_postcard(&encode_postcard(&manifest).unwrap()).unwrap();
   assert_eq!(decoded, manifest);
 }
+
+#[test]
+fn manifest_and_signature_deny_unknown_fields() {
+  use serde::Deserialize;
+  use serde::de::value::{Error as ValueDeError, MapDeserializer};
+
+  let ok_manifest: WasmPluginManifest = WasmPluginManifest::deserialize(MapDeserializer::<_, ValueDeError>::new([("name", "strict-ok")].into_iter())).expect("known manifest fields deserialize");
+  assert_eq!(ok_manifest.name, "strict-ok");
+
+  let err_manifest = WasmPluginManifest::deserialize(MapDeserializer::<_, ValueDeError>::new([("name", "strict-bad"), ("unknown_capability", "all")].into_iter()))
+    .expect_err("unknown field in WasmPluginManifest must fail deserialization");
+  assert!(err_manifest.to_string().contains("unknown field"), "unexpected manifest error: {err_manifest}");
+
+  let err_sig = WasmManifestSignature::deserialize(MapDeserializer::<_, ValueDeError>::new([("algorithm", "ml-dsa-65"), ("unexpected_sig_field", "x")].into_iter()))
+    .expect_err("unknown field in WasmManifestSignature must fail deserialization");
+  assert!(err_sig.to_string().contains("unknown field"), "unexpected signature error: {err_sig}");
+}

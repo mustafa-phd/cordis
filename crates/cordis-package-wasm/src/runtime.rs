@@ -35,7 +35,7 @@ use tokio::io::AsyncWrite;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, Semaphore, TryAcquireError, mpsc, watch};
 use url::Url;
-use wasmtime::component::{Component as WasmComponent, Linker};
+use wasmtime::component::{Component as WasmComponent, Linker, WasmList, WasmStr};
 use wasmtime::{Cache, CacheConfig, Config, Engine, EngineWeak, InstanceAllocationStrategy, PoolingAllocationConfig, Store, StoreContextMut, StoreLimits, Trap, UpdateDeadline};
 use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
 use wasmtime_wasi::clocks::{HostMonotonicClock, HostWallClock};
@@ -1188,8 +1188,12 @@ impl WasmRpcService {
     self.call_with_context(&HOST, method, payload).await
   }
 
+  fn dispatch_with_context(&self, caller: &WasmRpcCallerContext, method: &str, payload: Vec<u8>) -> WasmRpcOutput {
+    (self.handler)(caller, method, payload)
+  }
+
   pub async fn call_with_context(&self, caller: &WasmRpcCallerContext, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, String> {
-    match (self.handler)(caller, method, payload) {
+    match self.dispatch_with_context(caller, method, payload) {
       WasmRpcOutput::Ready(r) => r,
       WasmRpcOutput::Future(f) => f.await,
     }
@@ -1499,6 +1503,13 @@ impl WasmStoreState {
     Ok(())
   }
 
+  fn cached_wire_ref(&mut self) -> Option<&Wire> {
+    if self.wire.is_none() {
+      self.wire = Wire::for_context(&self.root_ctx).ok();
+    }
+    self.wire.as_deref()
+  }
+
   fn cached_wire(&mut self) -> Option<Arc<Wire>> {
     if self.wire.is_none() {
       self.wire = Wire::for_context(&self.root_ctx).ok();
@@ -1513,7 +1524,7 @@ impl WasmStoreState {
       self.service_cache_epoch = (ctx_epoch, 0);
       return false;
     }
-    let wire_epoch = self.cached_wire().as_ref().map_or(0, |w| w.service_epoch());
+    let wire_epoch = self.cached_wire_ref().map_or(0, |w| w.service_epoch());
     let cur = (ctx_epoch, wire_epoch);
     if self.service_cache_epoch != cur {
       self.service_cache.clear();
@@ -1544,7 +1555,7 @@ impl WasmStoreState {
     }
     Err(format!("service \"{service}\" is not registered"))
   }
-  fn host_log(&mut self, level: bindings::cordis::plugin::host::Level, message: String) {
+  fn host_log_str(&self, level: bindings::cordis::plugin::host::Level, message: &str) {
     use bindings::cordis::plugin::host::Level as L;
     let mapped = match level {
       L::Trace => WasmLogLevel::Trace,
@@ -1560,27 +1571,30 @@ impl WasmStoreState {
     }
   }
 
-  fn host_subscribe(&mut self, topic: String) -> Result<(), String> {
-    self.check_ident_len("event topic", &topic)?;
-    self.caller_context.check_event_capability(&topic)?;
+  fn validate_host_subscribe(&self, topic: &str) -> Result<(), String> {
+    self.check_ident_len("event topic", topic)?;
+    self.caller_context.check_event_capability(topic)
+  }
+
+  fn host_subscribe_validated(&mut self, topic: String) -> Result<(), String> {
     self.resources.subscribe(self.slot_id, &self.root_ctx, topic, self.event_tx.clone(), self.observer.clone())
   }
 
-  fn host_emit(&mut self, topic: String, payload: Vec<u8>) -> Result<u32, String> {
+  fn validate_host_emit(&self, topic: &str, payload_len: usize) -> Result<u8, String> {
     let check = self
-      .check_ident_len("event topic", &topic)
-      .and_then(|()| self.caller_context.check_event_capability(&topic))
-      .and_then(|()| self.check_payload_size(payload.len()))
-      .and_then(|()| self.caller_context.next_event_hops(&topic));
-    let next_hops = match check {
-      Ok(h) => h,
-      Err(err) => {
-        if let Some(sink) = &self.log_sink {
-          sink(self.plugin_name(), WasmLogLevel::Warn, &err);
-        }
-        return Err(err);
-      }
-    };
+      .check_ident_len("event topic", topic)
+      .and_then(|()| self.caller_context.check_event_capability(topic))
+      .and_then(|()| self.check_payload_size(payload_len))
+      .and_then(|()| self.caller_context.next_event_hops(topic));
+    if let Err(ref err) = check
+      && let Some(sink) = &self.log_sink
+    {
+      sink(self.plugin_name(), WasmLogLevel::Warn, err);
+    }
+    check
+  }
+
+  fn host_emit_validated(&mut self, topic: &str, payload: Vec<u8>, next_hops: u8) -> Result<u32, String> {
     let Some(wire) = self.cached_wire() else {
       let err = "event wire is unavailable for this plugin context".to_owned();
       if let Some(sink) = &self.log_sink {
@@ -1588,19 +1602,26 @@ impl WasmStoreState {
       }
       return Err(err);
     };
-    wire.publish(&self.root_ctx, &topic, payload, next_hops).inspect_err(|err| {
+    wire.publish(&self.root_ctx, topic, payload, next_hops).inspect_err(|err| {
       if let Some(sink) = &self.log_sink {
         sink(self.plugin_name(), WasmLogLevel::Warn, err);
       }
     })
   }
 
-  fn host_provide(&mut self, service: String) -> Result<(), String> {
-    self.check_ident_len("service name", &service)?;
+  fn validate_host_provide(&self, service: &str) -> Result<(), String> {
+    self.check_ident_len("service name", service)?;
     if service.trim().is_empty() {
       return Err("service name cannot be empty".into());
     }
-    self.caller_context.check_provide_capability(&service)?;
+    self.caller_context.check_provide_capability(service)?;
+    if self.caller_context.plugin_handle().is_none() {
+      return Err("cannot provide a service outside a running plugin fiber".into());
+    }
+    Ok(())
+  }
+
+  fn host_provide_validated(&mut self, service: String) -> Result<(), String> {
     let Some(handle_slot) = self.caller_context.plugin_handle().cloned() else {
       return Err("cannot provide a service outside a running plugin fiber".into());
     };
@@ -1619,27 +1640,28 @@ impl WasmStoreState {
     self.resources.provide(&self.ctx, service, rpc)
   }
 
-  async fn host_call(&mut self, service: String, method: String, payload: Vec<u8>) -> Result<Vec<u8>, String> {
-    self.check_ident_len("service name", &service)?;
-    self.check_ident_len("rpc method name", &method)?;
-    self.check_service_capability(&service)?;
-    self.check_payload_size(payload.len())?;
-    let svc = self.resolve_rpc_service(&service)?;
-    let fiber_id = self.resources.fiber_id();
-    let in_active_call = active_plugin_fiber_depth(fiber_id) > 0;
-    let call_fut = async {
-      if in_active_call {
-        svc.call_with_context(&self.caller_context, &method, payload).await
-      } else {
-        with_active_plugin_fiber(fiber_id, svc.call_with_context(&self.caller_context, &method, payload)).await
+  fn validate_host_call(&self, service: &str, method: &str, payload_len: usize) -> Result<(), String> {
+    self.check_ident_len("service name", service)?;
+    self.check_ident_len("rpc method name", method)?;
+    self.check_service_capability(service)?;
+    self.check_payload_size(payload_len)
+  }
+
+  async fn host_call_with_service(&mut self, svc: Arc<WasmRpcService>, service: &str, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, String> {
+    let response = match svc.dispatch_with_context(&self.caller_context, method, payload) {
+      WasmRpcOutput::Ready(res) => res?,
+      WasmRpcOutput::Future(fut) => {
+        let fiber_id = self.resources.fiber_id();
+        let in_active_call = active_plugin_fiber_depth(fiber_id) > 0;
+        let call_fut = async { if in_active_call { fut.await } else { with_active_plugin_fiber(fiber_id, fut).await } };
+        match self.caller_context.limits.max_call_duration {
+          Some(dur) => {
+            let budget = if in_active_call { dur.saturating_add(Duration::from_millis(10)) } else { dur };
+            tokio::time::timeout(budget, call_fut).await.map_err(|_| format!("rpc call \"{service}.{method}\" timed out after {}ms", dur.as_millis()))??
+          }
+          None => call_fut.await?,
+        }
       }
-    };
-    let response = match self.caller_context.limits.max_call_duration {
-      Some(dur) => {
-        let budget = if in_active_call { dur.saturating_add(Duration::from_millis(10)) } else { dur };
-        tokio::time::timeout(budget, call_fut).await.map_err(|_| format!("rpc call \"{service}.{method}\" timed out after {}ms", dur.as_millis()))??
-      }
-      None => call_fut.await?,
     };
     self.check_payload_size(response.len())?;
     Ok(response)
@@ -1673,26 +1695,40 @@ fn charge_host_call(store: &mut StoreContextMut<'_, WasmStoreState>, import_name
 
 fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
   let mut inst = linker.instance("cordis:plugin/host@1.0.0")?;
-  macro_rules! wrap_result_host {
-    ($name:literal, $params:ty, |$state:ident, $args:pat_param| $body:expr) => {
-      inst.func_wrap($name, |mut store, $args: $params| match charge_host_call(&mut store, $name)? {
-        Err(err) => Ok((Err(err),)),
-        Ok(()) => {
-          let $state = store.data_mut();
-          Ok(($body,))
-        }
-      })?;
-    };
-  }
-  inst.func_wrap("log", |mut store, (level, message): (bindings::cordis::plugin::host::Level, String)| {
-    if charge_host_call(&mut store, "log")?.is_ok() {
-      store.data_mut().host_log(level, message);
+  inst.func_wrap("log", |mut store, (level, message): (bindings::cordis::plugin::host::Level, WasmStr)| {
+    if charge_host_call(&mut store, "log")?.is_ok() && store.data().log_sink.is_some() {
+      let msg = message.to_str(&store)?;
+      store.data().host_log_str(level, &msg);
     }
     Ok(())
   })?;
-  wrap_result_host!("subscribe", (String,), |s, (topic,)| s.host_subscribe(topic));
-  wrap_result_host!("provide", (String,), |s, (service,)| s.host_provide(service));
-  inst.func_wrap("emit", |mut store, (topic, payload): (String, Vec<u8>)| {
+  inst.func_wrap("subscribe", |mut store, (topic,): (WasmStr,)| {
+    if let Err(err) = charge_host_call(&mut store, "subscribe")? {
+      return Ok((Err(err),));
+    }
+    let topic_owned = {
+      let topic_str = topic.to_str(&store)?;
+      if let Err(err) = store.data().validate_host_subscribe(&topic_str) {
+        return Ok((Err(err),));
+      }
+      topic_str.into_owned()
+    };
+    Ok((store.data_mut().host_subscribe_validated(topic_owned),))
+  })?;
+  inst.func_wrap("provide", |mut store, (service,): (WasmStr,)| {
+    if let Err(err) = charge_host_call(&mut store, "provide")? {
+      return Ok((Err(err),));
+    }
+    let service_owned = {
+      let service_str = service.to_str(&store)?;
+      if let Err(err) = store.data().validate_host_provide(&service_str) {
+        return Ok((Err(err),));
+      }
+      service_str.into_owned()
+    };
+    Ok((store.data_mut().host_provide_validated(service_owned),))
+  })?;
+  inst.func_wrap("emit", |mut store, (topic, payload): (WasmStr, WasmList<u8>)| {
     if let Err(err) = charge_host_call(&mut store, "emit")? {
       let state = store.data();
       if let Some(sink) = &state.log_sink {
@@ -1700,14 +1736,35 @@ fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<(
       }
       return Ok((Err(err),));
     }
-    Ok((store.data_mut().host_emit(topic, payload),))
+    let (topic_owned, next_hops, payload_vec) = {
+      let topic_str = topic.to_str(&store)?;
+      let next_hops = match store.data().validate_host_emit(&topic_str, payload.len()) {
+        Ok(h) => h,
+        Err(err) => return Ok((Err(err),)),
+      };
+      (topic_str.into_owned(), next_hops, payload.as_le_slice(&store).to_vec())
+    };
+    Ok((store.data_mut().host_emit_validated(&topic_owned, payload_vec, next_hops),))
   })?;
-  inst.func_wrap_async("call", |mut store, (service, method, payload): (String, String, Vec<u8>)| {
+  inst.func_wrap_async("call", |mut store, (service, method, payload): (WasmStr, WasmStr, WasmList<u8>)| {
     Box::new(async move {
-      match charge_host_call(&mut store, "call")? {
-        Err(err) => Ok((Err(err),)),
-        Ok(()) => Ok((store.data_mut().host_call(service, method, payload).await,)),
+      if let Err(err) = charge_host_call(&mut store, "call")? {
+        return Ok((Err(err),));
       }
+      let (service_owned, method_owned) = {
+        let svc_str = service.to_str(&store)?;
+        let meth_str = method.to_str(&store)?;
+        if let Err(err) = store.data().validate_host_call(&svc_str, &meth_str, payload.len()) {
+          return Ok((Err(err),));
+        }
+        (svc_str.into_owned(), meth_str.into_owned())
+      };
+      let svc = match store.data_mut().resolve_rpc_service(&service_owned) {
+        Ok(svc) => svc,
+        Err(err) => return Ok((Err(err),)),
+      };
+      let payload_vec = payload.as_le_slice(&store).to_vec();
+      Ok((store.data_mut().host_call_with_service(svc, &service_owned, &method_owned, payload_vec).await,))
     })
   })?;
   Ok(())
@@ -1717,8 +1774,25 @@ pub type WasmEventDropHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
 pub type WasmPluginErrorHook = Arc<dyn Fn(&WasmHostError) + Send + Sync + 'static>;
 pub type WasmSignatureVerifier = Arc<dyn Fn(&[u8], &WasmPluginManifest, &WasmManifestSignature) -> Result<(), String> + Send + Sync + 'static>;
 
+const MAX_GUEST_ERROR_BYTES: usize = 4 * 1024;
+
+fn truncate_guest_error(mut msg: String) -> String {
+  if msg.len() > MAX_GUEST_ERROR_BYTES {
+    let end = msg.floor_char_boundary(MAX_GUEST_ERROR_BYTES);
+    msg.truncate(end);
+  }
+  msg
+}
+
 type PluginPre = bindings::PluginPre<WasmStoreState>;
-type InFlightCompileOutcome = Option<Result<Arc<PluginPre>, String>>;
+
+#[derive(Clone)]
+struct CachedCompiledPlugin {
+  plugin_pre: Arc<PluginPre>,
+  sha256: [u8; 32],
+}
+
+type InFlightCompileOutcome = Option<Result<CachedCompiledPlugin, String>>;
 type InFlightCompileSender = watch::Sender<InFlightCompileOutcome>;
 type InFlightCompileMap = Arc<Mutex<HashMap<Blake3Hash, InFlightCompileSender>>>;
 type PendingDiskCacheWarning = (Option<PathBuf>, String);
@@ -2126,7 +2200,7 @@ impl WasmPluginHandle {
         } else {
           drop(live);
         }
-        guest_res.map(|v| (v, used_affinity)).map_err(|msg| WasmHostError::GuestError(msg).with_context(err_ctx()))
+        guest_res.map(|v| (v, used_affinity)).map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx()))
       }
       Err(err) => {
         let lbl = label();
@@ -2894,6 +2968,8 @@ fn configure_store(
 ) -> Result<ConfiguredStore, WasmHostError> {
   let mut store = Store::new(engine, state);
   store.limiter(|s| &mut s.limits);
+  let hostcall_fuel_cap = limits.max_payload_bytes.saturating_add(2 * MAX_HOST_IDENT_BYTES).saturating_add(MAX_GUEST_ERROR_BYTES);
+  store.set_hostcall_fuel(hostcall_fuel_cap);
   let map_inst = |e| contextualize_wasmtime_error(plugin, WasmLifecycleStage::Instantiate, None, limits, e, None);
   store.set_fuel(limits.effective_init_fuel().unwrap_or(u64::MAX)).map_err(map_inst)?;
   let yield_iv = match limits.fuel_async_yield_interval {
@@ -3016,7 +3092,7 @@ impl InstanceFactory {
       }
       Ok(Ok(Err(msg))) => {
         store.data_mut().flush_stdio();
-        return Err(WasmHostError::GuestError(msg).with_context(WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Init)));
+        return Err(WasmHostError::GuestError(truncate_guest_error(msg)).with_context(WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Init)));
       }
       Ok(Err(e)) => {
         let ex = store.data_mut().flush_stdio_and_take_stderr_excerpt();
@@ -3259,14 +3335,21 @@ fn handle_pooled_delivery_result(plugin_name: &str, alive: bool, obs: &Option<Wa
 struct PreparedWasmMeta {
   name: String,
   digest: Blake3Hash,
-  sha256: [u8; 32],
+  sha256: Option<[u8; 32]>,
   signer: Option<Blake3Hash>,
   verified_custom_manifest: Option<Blake3Hash>,
 }
 
 impl PreparedWasmMeta {
-  fn into_compiled(self, plugin_pre: Arc<PluginPre>) -> CompiledWasmPlugin {
-    CompiledWasmPlugin { name: self.name, digest: self.digest, sha256: self.sha256, signer_key_id: self.signer, verified_custom_manifest: self.verified_custom_manifest, plugin_pre }
+  fn into_compiled(self, cached: CachedCompiledPlugin) -> CompiledWasmPlugin {
+    CompiledWasmPlugin {
+      name: self.name,
+      digest: self.digest,
+      sha256: self.sha256.unwrap_or(cached.sha256),
+      signer_key_id: self.signer,
+      verified_custom_manifest: self.verified_custom_manifest,
+      plugin_pre: cached.plugin_pre,
+    }
   }
 }
 
@@ -3335,7 +3418,7 @@ pub struct WasmPluginLoader {
   trust_policy: WasmTrustPolicy,
   trust_store: Arc<WasmTrustStore>,
   ledger: Arc<Mutex<IntegrityLedger>>,
-  component_cache: Arc<Mutex<LruCache<Blake3Hash, Arc<PluginPre>>>>,
+  component_cache: Arc<Mutex<LruCache<Blake3Hash, CachedCompiledPlugin>>>,
   in_flight: InFlightCompileMap,
   tick_epoch: Arc<AtomicU64>,
   epoch_tick_interval: Option<Duration>,
@@ -3636,7 +3719,7 @@ impl WasmPluginLoader {
   pub fn clear_component_cache(&self) {
     self.lock_cache().clear();
   }
-  fn lock_cache(&self) -> MutexGuard<'_, LruCache<Blake3Hash, Arc<PluginPre>>> {
+  fn lock_cache(&self) -> MutexGuard<'_, LruCache<Blake3Hash, CachedCompiledPlugin>> {
     lock(&self.component_cache)
   }
   fn lock_in_flight(&self) -> MutexGuard<'_, HashMap<Blake3Hash, InFlightCompileSender>> {
@@ -3832,22 +3915,23 @@ impl WasmPluginLoader {
   }
 
   fn prepare_input(&self, input: CompileInput) -> Result<Option<PreparedWasmModule>, WasmHostError> {
-    let (bytes, path, fallback_name, env, manifest, skip_if_digest) = match input {
+    let (bytes, digest, path, fallback_name, env, manifest, skip_if_digest) = match input {
       CompileInput::Bytes { name, bytes, env, manifest } => {
         let resolved_name = manifest.as_ref().map_or(name, |m| resolve_manifest_plugin_name(m, None));
         self.check_wasm_bytes_len(&resolved_name, &bytes)?;
-        (bytes, None, resolved_name, env, manifest, None)
+        let digest = blake3_hash(&bytes);
+        (bytes, digest, None, resolved_name, env, manifest, None)
       }
       CompileInput::File { path, manifest, skip_if_digest } => {
-        let (resolved_path, bytes, _) = self.read_verified_wasm_file(&path)?;
+        let (resolved_path, bytes, digest) = self.read_verified_wasm_file(&path)?;
         let default_name = default_plugin_name_from_path(&resolved_path);
-        (bytes, Some(resolved_path), default_name, None, manifest, skip_if_digest)
+        (bytes, digest, Some(resolved_path), default_name, None, manifest, skip_if_digest)
       }
     };
-    let digest = blake3_hash(&bytes);
     let (name, signer, verified_sha256, verified_custom_manifest) = match (manifest.as_ref(), env.as_ref()) {
       (Some(m), _) => {
-        let (v, sha) = self.verify_manifest_integrity(m, &m.name, CustomVerifierInput::Bytes(&bytes), digest, || sha256_bytes(&bytes))?;
+        let (v, sha) =
+          self.verify_manifest_integrity(m, &m.name, CustomVerifierInput::Bytes(&bytes), digest, || self.lock_cache().get(&digest).map(|c| c.sha256).unwrap_or_else(|| sha256_bytes(&bytes)))?;
         let name = if path.is_some() { resolve_manifest_plugin_name(m, path.as_deref()) } else { fallback_name };
         let signer = if self.trust_policy == WasmTrustPolicy::Strict && m.signature.is_none() {
           if path.is_none() || m.has_policy_overrides() {
@@ -3883,8 +3967,7 @@ impl WasmPluginLoader {
     if skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
       return Ok(None);
     }
-    let sha256 = verified_sha256.unwrap_or_else(|| sha256_bytes(&bytes));
-    Ok(Some(PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest, sha256, signer, verified_custom_manifest } }))
+    Ok(Some(PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest, sha256: verified_sha256, signer, verified_custom_manifest } }))
   }
 
   async fn compile_verified_bytes_async_inner(&self, prepared: PreparedWasmModule) -> Result<CompiledWasmPlugin, WasmHostError> {
@@ -3916,7 +3999,7 @@ impl WasmPluginLoader {
         match rx.wait_for(|v| v.is_some()).await {
           Ok(g) => match g.as_ref().expect("watch value present") {
             Ok(c) => {
-              let c = Arc::clone(c);
+              let c = c.clone();
               drop(g);
               drop(bytes);
               return Ok(meta.into_compiled(c));
@@ -3930,24 +4013,29 @@ impl WasmPluginLoader {
       let guard = InFlightCompileGuard { map: Arc::clone(&self.in_flight), digest, tx: tx.clone() };
       self.compile_count.fetch_add(1, Ordering::Release);
       let (engine, linker) = (self.engine.clone(), Arc::clone(&self.linker));
-      let res = tokio::task::spawn_blocking(move || compile_component_pre(&engine, &linker, &bytes))
-        .await
-        .map_err(|e| WasmHostError::from(e).with_context(ctx()))
-        .and_then(|r| r.map_err(|e| WasmHostError::from(e).with_context(ctx())));
+      let precomputed_sha256 = meta.sha256;
+      let res = tokio::task::spawn_blocking(move || {
+        let pre = compile_component_pre(&engine, &linker, &bytes)?;
+        let sha256 = precomputed_sha256.unwrap_or_else(|| sha256_bytes(&bytes));
+        Ok::<_, wasmtime::Error>((pre, sha256))
+      })
+      .await
+      .map_err(|e| WasmHostError::from(e).with_context(ctx()))
+      .and_then(|r| r.map_err(|e| WasmHostError::from(e).with_context(ctx())));
       match res {
-        Ok(pre) => {
+        Ok((pre, sha256)) => {
           let c = {
             let mut cache = self.lock_cache();
             if let Some(existing) = cache.get(&digest) {
-              Arc::clone(existing)
+              existing.clone()
             } else {
-              let pre = Arc::new(pre);
-              cache.insert(digest, Arc::clone(&pre));
-              pre
+              let entry = CachedCompiledPlugin { plugin_pre: Arc::new(pre), sha256 };
+              cache.insert(digest, entry.clone());
+              entry
             }
           };
           drop(guard);
-          let _ = tx.send(Some(Ok(Arc::clone(&c))));
+          let _ = tx.send(Some(Ok(c.clone())));
           return Ok(meta.into_compiled(c));
         }
         Err(err) => {
@@ -4137,6 +4225,22 @@ impl WasmPluginLoader {
         let (dh, dc, dobs) = (handle.clone(), ctx.clone(), observer.clone());
         let delivery_stack = current_active_plugin_stack();
         let delivery_task = tokio::spawn(with_inherited_plugin_stack(delivery_stack, async move {
+          if max_instances <= 1 {
+            while dh.is_alive().await {
+              let Some(env) = event_rx.recv().await else {
+                break;
+              };
+              if !dh.is_alive().await {
+                break;
+              }
+              if let Err(err) = dh.call_event_with_hops(&env.topic, &env.payload, env.hops).await
+                && !handle_delivery_err(dh.is_alive().await, &dobs, &dc, &err)
+              {
+                break;
+              }
+            }
+            return;
+          }
           enum Step {
             Event(Option<SharedWasmEvent>),
             Done(Result<Result<(), WasmHostError>, tokio::task::JoinError>),

@@ -239,7 +239,8 @@ mod wire_roundtrips {
 
     let oversized_req = HttpRequestEnvelope { body: vec![0xAA; DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 16], ..req.clone() };
     assert!(matches!(oversized_req.to_postcard_bounded(), Err(GuestError::PayloadTooLarge { limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES, .. })));
-    let raw_oversized_req = oversized_req.to_postcard().expect("raw postcard encode");
+    assert_eq!(oversized_req.to_postcard(), Err(postcard::Error::SerializeBufferFull));
+    let raw_oversized_req = postcard::to_allocvec(&oversized_req).expect("raw postcard encode");
     assert!(matches!(HttpRequestEnvelope::from_postcard_bounded(&raw_oversized_req), Err(GuestError::PayloadTooLarge { limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES, .. })));
     assert_eq!(HttpRequestEnvelope::from_postcard(&raw_oversized_req), Err(postcard::Error::DeserializeBadEncoding));
 
@@ -258,9 +259,16 @@ mod wire_roundtrips {
 
     let oversized_resp = HttpResponseEnvelope::ok(vec![0xBB; DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 16]);
     assert!(matches!(oversized_resp.to_postcard_bounded(), Err(GuestError::PayloadTooLarge { limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES, .. })));
-    let raw_oversized_resp = oversized_resp.to_postcard().expect("raw postcard encode");
+    assert_eq!(oversized_resp.to_postcard(), Err(postcard::Error::SerializeBufferFull));
+    let raw_oversized_resp = postcard::to_allocvec(&oversized_resp).expect("raw postcard encode");
     assert!(matches!(HttpResponseEnvelope::from_postcard_bounded(&raw_oversized_resp), Err(GuestError::PayloadTooLarge { limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES, .. })));
     assert_eq!(HttpResponseEnvelope::from_postcard(&raw_oversized_resp), Err(postcard::Error::DeserializeBadEncoding));
+
+    let ok_small = HttpResponseEnvelope::ok_postcard(&"small-body").expect("small ok_postcard");
+    assert_eq!(ok_small.status, 200);
+    assert_eq!(decode::<String>(&ok_small.body).unwrap(), "small-body");
+    let oversized_body = vec![0xCCu8; DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 16];
+    assert_eq!(HttpResponseEnvelope::ok_postcard(&oversized_body), Err(postcard::Error::SerializeBufferFull));
   }
 
   #[test]

@@ -965,9 +965,16 @@ pub mod services {
 
     pub type UnregisterRouteRequest = RegisterRouteResponse;
 
+    fn map_encode_guest_error(err: GuestError) -> postcard::Error {
+      match err {
+        GuestError::Postcard(e) => e,
+        GuestError::PayloadTooLarge { .. } => postcard::Error::SerializeBufferFull,
+        _ => postcard::Error::SerdeSerCustom,
+      }
+    }
+
     fn encode_validated_postcard<T: Serialize>(v: &T, valid: Result<(), &'static str>) -> Result<Vec<u8>, postcard::Error> {
-      valid.map_err(|_| postcard::Error::SerdeSerCustom)?;
-      postcard::to_allocvec(v)
+      encode_validated_postcard_bounded(v, valid).map_err(map_encode_guest_error)
     }
 
     fn encode_validated_postcard_bounded<T: Serialize>(v: &T, valid: Result<(), &'static str>) -> Result<Vec<u8>, GuestError> {
@@ -1095,7 +1102,7 @@ pub mod services {
       }
 
       pub fn ok_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Self, postcard::Error> {
-        Ok(Self::new(200, postcard::to_allocvec(value)?))
+        Ok(Self::new(200, crate::wire::codec::encode(value).map_err(map_encode_guest_error)?))
       }
 
       pub fn text(body: impl Into<String>) -> Self {

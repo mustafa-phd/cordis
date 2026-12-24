@@ -3537,3 +3537,48 @@ async fn affinity_fails_cleanly_when_instance_is_recycled_or_disposed() {
   let disp_err = handle.call_service_typed_on_instance::<u8, (u8, u8)>(affinity_c, "svc", "get", &0u8).await.unwrap_err();
   assert!(disp_err.to_string().contains("disposed"), "expected disposed error, got: {disp_err}");
 }
+
+#[tokio::test]
+async fn sync_host_calls_and_inline_event_delivery_when_concurrency_is_one() {
+  use cordis_package_wasm::{WasmEvent, WasmEventEnvelope};
+  use std::time::Duration;
+
+  let ctx = Context::new();
+  let (delivered_tx, mut delivered_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Vec<u8>)>();
+
+  // Synchronous context-aware host service exercising the Ready fast path.
+  ctx
+    .provide_named(
+      "sync_rec",
+      Arc::new(WasmRpcService::new_sync_with_context("sync_rec", move |caller, method, payload| {
+        assert_eq!(caller.plugin_name(), Some("inline-evt-plugin"));
+        delivered_tx.send((method.to_owned(), payload)).map_err(|e| e.to_string())?;
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+
+  let limits = WasmResourceLimits { max_concurrent_instances: 1, max_payload_bytes: 256, ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events(["inline:seq"]);
+  let wasm = common::build_event_pubsub_plugin_wasm("inline:seq", "sync_rec");
+  let compiled = loader.compile_bytes_async("inline-evt-plugin", wasm).await.unwrap();
+  let comp = loader.into_component(compiled, Inject::from_names(["sync_rec"]));
+
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+  // Emit 5 sequential events; with max_concurrent_instances == 1 they run inline in strict FIFO order.
+  for seq in 0u8..5 {
+    ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "inline:seq".to_owned(), payload: Arc::from([seq]), hops: 0 }).unwrap();
+  }
+
+  let mut received = Vec::new();
+  for _ in 0..5 {
+    let (topic, payload) = tokio::time::timeout(Duration::from_secs(2), delivered_rx.recv()).await.expect("timed out waiting for inline event delivery").expect("channel open");
+    assert_eq!(topic, "inline:seq");
+    received.push(payload);
+  }
+  assert_eq!(received, vec![vec![0], vec![1], vec![2], vec![3], vec![4]]);
+
+  fiber.dispose().await.unwrap();
+}
