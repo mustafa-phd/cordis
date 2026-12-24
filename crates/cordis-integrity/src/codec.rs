@@ -1,0 +1,238 @@
+//! Shared `postcard` binary serialization and strict ASCII hex helpers.
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::Cell;
+use core::fmt;
+use serde::Serialize;
+use serde::de::{self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
+
+pub const DEFAULT_MAX_POSTCARD_BYTES: usize = 4 * 1024 * 1024;
+pub const DEFAULT_MAX_POSTCARD_DEPTH: usize = 128;
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+const HEX_LUT: [u8; 256] = {
+  let mut t = [0xFFu8; 256];
+  let mut i = 0u8;
+  while i < 10 {
+    t[(b'0' + i) as usize] = i;
+    i += 1;
+  }
+  let mut i = 0u8;
+  while i < 6 {
+    t[(b'a' + i) as usize] = 10 + i;
+    t[(b'A' + i) as usize] = 10 + i;
+    i += 1;
+  }
+  t
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostcardDecodeError {
+  PayloadTooLarge { actual: usize, max: usize },
+  DepthExceeded { max: usize },
+  TrailingBytes { count: usize },
+  Postcard(postcard::Error),
+}
+impl_display_error!(PostcardDecodeError, |s, f| match s {
+  Self::PayloadTooLarge { actual, max } => write!(f, "postcard payload {actual} exceeds {max} bytes"),
+  Self::DepthExceeded { max } => write!(f, "postcard nesting depth exceeded ({max})"),
+  Self::TrailingBytes { count } => write!(f, "unexpected {count} trailing byte(s) in postcard"),
+  Self::Postcard(e) => fmt::Display::fmt(e, f),
+});
+impl From<postcard::Error> for PostcardDecodeError {
+  fn from(e: postcard::Error) -> Self {
+    Self::Postcard(e)
+  }
+}
+
+#[inline]
+pub fn hex_nibble(b: u8) -> Option<u8> {
+  let v = HEX_LUT[b as usize];
+  (v != 0xFF).then_some(v)
+}
+#[inline]
+pub fn encode_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, postcard::Error> {
+  postcard::to_allocvec(value)
+}
+#[inline]
+pub fn decode_postcard<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
+  decode_postcard_bounded(bytes).map_err(|e| match e {
+    PostcardDecodeError::Postcard(err) => err,
+    _ => postcard::Error::DeserializeBadEncoding,
+  })
+}
+#[inline]
+pub fn decode_postcard_bounded<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, PostcardDecodeError> {
+  decode_postcard_with_limits(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH)
+}
+pub fn decode_postcard_with_limits<T: DeserializeOwned>(bytes: &[u8], max_bytes: usize, max_depth: usize) -> Result<T, PostcardDecodeError> {
+  if bytes.len() > max_bytes {
+    return Err(PostcardDecodeError::PayloadTooLarge { actual: bytes.len(), max: max_bytes });
+  }
+  let mut inner = postcard::Deserializer::from_bytes(bytes);
+  let st = DepthState(Cell::new(max_depth), Cell::new(false));
+  let val = T::deserialize(DepthWrap(&mut inner, &st)).map_err(|e| if st.1.get() { PostcardDecodeError::DepthExceeded { max: max_depth } } else { e.into() })?;
+  let rem = inner.finalize()?;
+  if !rem.is_empty() {
+    return Err(PostcardDecodeError::TrailingBytes { count: rem.len() });
+  }
+  Ok(val)
+}
+
+struct DepthState(Cell<usize>, Cell<bool>);
+struct DepthGuard<'a>(&'a DepthState);
+struct DepthWrap<'a, T>(T, &'a DepthState);
+impl Drop for DepthGuard<'_> {
+  #[inline]
+  fn drop(&mut self) {
+    self.0.0.set(self.0.0.get() + 1);
+  }
+}
+impl DepthState {
+  #[inline]
+  fn enter<E: de::Error>(&self) -> Result<DepthGuard<'_>, E> {
+    let rem = self.0.get();
+    if rem == 0 {
+      self.1.set(true);
+      return Err(de::Error::custom("postcard nesting depth exceeded"));
+    }
+    self.0.set(rem - 1);
+    Ok(DepthGuard(self))
+  }
+}
+
+macro_rules! impl_depth_wrap {
+  (dl: $($m:ident($($a:ident: $t:ty),*)),*; dn: $($nm:ident($($na:ident: $nt:ty),*)),*; vv: $($vm:ident($($va:ident: $vt:ty)?)),*; vw: $($wm:ident<$wb:ident>),*) => {
+    impl<'a, 'de, D: Deserializer<'de>> Deserializer<'de> for DepthWrap<'a, D> {
+      type Error = D::Error;
+      #[inline]
+      fn is_human_readable(&self) -> bool { self.0.is_human_readable() }
+      $(#[inline] fn $m<V: Visitor<'de>>(self, $($a: $t,)* v: V) -> Result<V::Value, Self::Error> { self.0.$m($($a,)* v) })*
+      $(#[inline] fn $nm<V: Visitor<'de>>(self, $($na: $nt,)* v: V) -> Result<V::Value, Self::Error> { let _g = self.1.enter::<Self::Error>()?; self.0.$nm($($na,)* DepthWrap(v, self.1)) })*
+    }
+    impl<'a, 'de, V: Visitor<'de>> Visitor<'de> for DepthWrap<'a, V> {
+      type Value = V::Value;
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.expecting(f) }
+      $(#[inline] fn $vm<E: de::Error>(self $(, $va: $vt)?) -> Result<Self::Value, E> { self.0.$vm($($va)?) })*
+      $(#[inline] fn $wm<T: $wb<'de>>(self, x: T) -> Result<Self::Value, T::Error> { self.0.$wm(DepthWrap(x, self.1)) })*
+    }
+    impl<'a, 'de, A: SeqAccess<'de>> SeqAccess<'de> for DepthWrap<'a, A> {
+      type Error = A::Error;
+      #[inline]
+      fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, s: T) -> Result<Option<T::Value>, Self::Error> { self.0.next_element_seed(DepthWrap(s, self.1)) }
+      #[inline]
+      fn size_hint(&self) -> Option<usize> { self.0.size_hint() }
+    }
+    impl<'a, 'de, A: MapAccess<'de>> MapAccess<'de> for DepthWrap<'a, A> {
+      type Error = A::Error;
+      #[inline]
+      fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, s: K) -> Result<Option<K::Value>, Self::Error> { self.0.next_key_seed(DepthWrap(s, self.1)) }
+      #[inline]
+      fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, s: V) -> Result<V::Value, Self::Error> { self.0.next_value_seed(DepthWrap(s, self.1)) }
+      #[inline]
+      fn next_entry_seed<K: DeserializeSeed<'de>, V: DeserializeSeed<'de>>(&mut self, k: K, v: V) -> Result<Option<(K::Value, V::Value)>, Self::Error> {
+        self.0.next_entry_seed(DepthWrap(k, self.1), DepthWrap(v, self.1))
+      }
+      #[inline]
+      fn size_hint(&self) -> Option<usize> { self.0.size_hint() }
+    }
+    impl<'a, 'de, A: EnumAccess<'de>> EnumAccess<'de> for DepthWrap<'a, A> {
+      type Error = A::Error;
+      type Variant = DepthWrap<'a, A::Variant>;
+      #[inline]
+      fn variant_seed<V: DeserializeSeed<'de>>(self, s: V) -> Result<(V::Value, Self::Variant), Self::Error> {
+        let (v, r) = self.0.variant_seed(DepthWrap(s, self.1))?;
+        Ok((v, DepthWrap(r, self.1)))
+      }
+    }
+    impl<'a, 'de, A: VariantAccess<'de>> VariantAccess<'de> for DepthWrap<'a, A> {
+      type Error = A::Error;
+      #[inline]
+      fn unit_variant(self) -> Result<(), Self::Error> { self.0.unit_variant() }
+      #[inline]
+      fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, s: T) -> Result<T::Value, Self::Error> { self.0.newtype_variant_seed(DepthWrap(s, self.1)) }
+      #[inline]
+      fn tuple_variant<V: Visitor<'de>>(self, l: usize, v: V) -> Result<V::Value, Self::Error> { self.0.tuple_variant(l, DepthWrap(v, self.1)) }
+      #[inline]
+      fn struct_variant<V: Visitor<'de>>(self, f: &'static [&'static str], v: V) -> Result<V::Value, Self::Error> { self.0.struct_variant(f, DepthWrap(v, self.1)) }
+    }
+    impl<'a, 'de, T: DeserializeSeed<'de>> DeserializeSeed<'de> for DepthWrap<'a, T> {
+      type Value = T::Value;
+      #[inline]
+      fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { self.0.deserialize(DepthWrap(d, self.1)) }
+    }
+  };
+}
+
+impl_depth_wrap!(
+  dl: deserialize_bool(), deserialize_i8(), deserialize_i16(), deserialize_i32(), deserialize_i64(), deserialize_i128(), deserialize_u8(), deserialize_u16(), deserialize_u32(), deserialize_u64(),
+    deserialize_u128(), deserialize_f32(), deserialize_f64(), deserialize_char(), deserialize_str(), deserialize_string(), deserialize_bytes(), deserialize_byte_buf(), deserialize_unit(),
+    deserialize_unit_struct(n: &'static str), deserialize_identifier();
+  dn: deserialize_any(), deserialize_option(), deserialize_newtype_struct(n: &'static str), deserialize_seq(), deserialize_tuple(l: usize), deserialize_tuple_struct(n: &'static str, l: usize),
+    deserialize_map(), deserialize_struct(n: &'static str, f: &'static [&'static str]), deserialize_enum(n: &'static str, v: &'static [&'static str]), deserialize_ignored_any();
+  vv: visit_bool(v: bool), visit_i8(v: i8), visit_i16(v: i16), visit_i32(v: i32), visit_i64(v: i64), visit_i128(v: i128), visit_u8(v: u8), visit_u16(v: u16), visit_u32(v: u32),
+    visit_u64(v: u64), visit_u128(v: u128), visit_f32(v: f32), visit_f64(v: f64), visit_char(v: char), visit_str(v: &str), visit_borrowed_str(v: &'de str), visit_string(v: String),
+    visit_bytes(v: &[u8]), visit_borrowed_bytes(v: &'de [u8]), visit_byte_buf(v: Vec<u8>), visit_none(), visit_unit();
+  vw: visit_some<Deserializer>, visit_newtype_struct<Deserializer>, visit_seq<SeqAccess>, visit_map<MapAccess>, visit_enum<EnumAccess>
+);
+
+pub fn encode_hex_lower(bytes: &[u8]) -> String {
+  let mut out = vec![0u8; bytes.len().saturating_mul(2)];
+  for (&b, dst) in bytes.iter().zip(out.as_chunks_mut::<2>().0) {
+    dst[0] = HEX_LOWER[(b >> 4) as usize];
+    dst[1] = HEX_LOWER[(b & 0x0f) as usize];
+  }
+  String::from_utf8(out).unwrap_or_default()
+}
+
+fn decode_hex_into(bytes: &[u8], out: &mut [u8]) -> Result<(), String> {
+  for (i, &[hi_b, lo_b]) in bytes.as_chunks::<2>().0.iter().enumerate() {
+    let hi = HEX_LUT[hi_b as usize];
+    let lo = HEX_LUT[lo_b as usize];
+    if (hi | lo) >= 0x80 {
+      let off = if hi == 0xFF { i * 2 } else { i * 2 + 1 };
+      return Err(alloc::format!("invalid hex byte at offset {off}"));
+    }
+    out[i] = (hi << 4) | lo;
+  }
+  Ok(())
+}
+
+pub fn decode_hex_array<const N: usize>(hex: &str) -> Result<[u8; N], String> {
+  let b = hex.as_bytes();
+  if b.len() != N * 2 {
+    return Err(alloc::format!("expected {} hex chars, got {}", N * 2, b.len()));
+  }
+  let mut out = [0u8; N];
+  decode_hex_into(b, &mut out)?;
+  Ok(out)
+}
+pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
+  let b = hex.as_bytes();
+  if !b.len().is_multiple_of(2) {
+    return Err(alloc::format!("expected even number of hex chars, got {}", b.len()));
+  }
+  let mut out = vec![0u8; b.len() / 2];
+  decode_hex_into(b, &mut out)?;
+  Ok(out)
+}
+pub trait PostcardCodec: Serialize + DeserializeOwned {
+  #[inline]
+  fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+    encode_postcard(self)
+  }
+  #[inline]
+  fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
+    decode_postcard(bytes)
+  }
+  #[inline]
+  fn from_postcard_bounded(bytes: &[u8]) -> Result<Self, PostcardDecodeError> {
+    decode_postcard_bounded(bytes)
+  }
+  #[inline]
+  fn from_postcard_with_limits(bytes: &[u8], max_bytes: usize, max_depth: usize) -> Result<Self, PostcardDecodeError> {
+    decode_postcard_with_limits(bytes, max_bytes, max_depth)
+  }
+}
+impl<T: Serialize + DeserializeOwned> PostcardCodec for T {}
