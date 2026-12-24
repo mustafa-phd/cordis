@@ -315,19 +315,11 @@ impl TrustStore {
     Ok(())
   }
 
-  pub fn extend_from(&mut self, other: Self) {
-    for id in other.revoked {
-      self.revoke(id);
-    }
-    for (id, entry) in other.keys {
-      if !self.revoked.contains(&id) && matches!(self.insert_with_window(entry.key, entry.not_before, entry.expires_at), Err(IntegrityError::InvalidKey(_))) {
-        self.revoke(id);
-      }
-    }
-    self.version = self.version.max(other.version);
+  pub fn extend_from(&mut self, other: Self) -> Result<(), IntegrityError> {
+    self.try_extend_from(other)
   }
 
-  fn from_wire(wire_keys: Vec<MlDsa65PublicKey>, wire_revoked: Vec<Blake3Hash>, wire_windows: Option<Vec<(Option<u64>, Option<u64>)>>) -> Result<Self, IntegrityError> {
+  fn from_wire(wire_keys: Vec<MlDsa65PublicKey>, wire_revoked: Vec<Blake3Hash>, wire_windows: Option<Vec<(Option<u64>, Option<u64>)>>, version: u64) -> Result<Self, IntegrityError> {
     let windows = match wire_windows {
       Some(w) if w.len() == wire_keys.len() => Some(w),
       Some(w) => {
@@ -345,7 +337,7 @@ impl TrustStore {
         upsert_entry(&mut keys, id, TrustStoreEntry { key, not_before, expires_at }, None)?;
       }
     }
-    Ok(Self { keys, revoked, version: 0 })
+    Ok(Self { keys, revoked, version })
   }
 
   pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
@@ -362,25 +354,42 @@ impl TrustStore {
     Ok(bytes)
   }
 
-  /// Decodes a full `TrustStore` bundle (windowed 3-tuple `(keys, revoked, windows)` or legacy
-  /// 2-tuple `(keys, revoked)`), a single postcard-encoded `MlDsa65PublicKey`, or raw
-  /// `ML_DSA_65_PUBLIC_KEY_LEN` bytes.
+  /// Decodes a full `TrustStore` bundle (versioned 4-tuple `(keys, revoked, windows, version)`,
+  /// windowed 3-tuple `(keys, revoked, windows)`, or legacy 2-tuple `(keys, revoked)`), a single
+  /// postcard-encoded `MlDsa65PublicKey`, or raw `ML_DSA_65_PUBLIC_KEY_LEN` bytes.
   pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
     let guard = DecodeGuard::enter_with(|_| {});
     match decode_postcard_with_limits::<TrustStoreWire>(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH) {
-      Ok(TrustStoreWire(keys, revoked, windows)) => Self::from_wire(keys, revoked, Some(windows)),
+      Ok(TrustStoreWire(keys, revoked, windows, version)) => Self::from_wire(keys, revoked, Some(windows), version),
       Err(decode_err) => {
         if matches!(decode_err, PostcardDecodeError::PayloadTooLarge { .. } | PostcardDecodeError::DepthExceeded { .. }) {
           return Err(map_decode_err(decode_err, "trust store bytes", "trust store"));
         }
         let seed_err = guard.take_err();
         if seed_err.is_none() && matches!(decode_err, PostcardDecodeError::Postcard(postcard::Error::DeserializeUnexpectedEnd)) {
-          let legacy_guard = DecodeGuard::enter_with(|_| {});
-          match decode_postcard_with_limits::<TrustStoreLegacyWire>(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH) {
-            Ok(TrustStoreLegacyWire(keys, revoked)) => return Self::from_wire(keys, revoked, None),
-            Err(_) => {
-              if let Some(err) = legacy_guard.take_err() {
+          let v3_guard = DecodeGuard::enter_with(|_| {});
+          match decode_postcard_with_limits::<TrustStoreWindowedLegacyWire>(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH) {
+            Ok(TrustStoreWindowedLegacyWire(keys, revoked, windows)) => return Self::from_wire(keys, revoked, Some(windows), 0),
+            Err(v3_err) => {
+              if matches!(v3_err, PostcardDecodeError::PayloadTooLarge { .. } | PostcardDecodeError::DepthExceeded { .. }) {
+                return Err(map_decode_err(v3_err, "trust store bytes", "trust store"));
+              }
+              if let Some(err) = v3_guard.take_err() {
                 return Err(err);
+              }
+              if matches!(v3_err, PostcardDecodeError::Postcard(postcard::Error::DeserializeUnexpectedEnd)) {
+                let legacy_guard = DecodeGuard::enter_with(|_| {});
+                match decode_postcard_with_limits::<TrustStoreLegacyWire>(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH) {
+                  Ok(TrustStoreLegacyWire(keys, revoked)) => return Self::from_wire(keys, revoked, None, 0),
+                  Err(legacy_err) => {
+                    if matches!(legacy_err, PostcardDecodeError::PayloadTooLarge { .. } | PostcardDecodeError::DepthExceeded { .. }) {
+                      return Err(map_decode_err(legacy_err, "trust store bytes", "trust store"));
+                    }
+                    if let Some(err) = legacy_guard.take_err() {
+                      return Err(err);
+                    }
+                  }
+                }
               }
             }
           }
@@ -513,6 +522,14 @@ struct TrustStoreWire(
   #[serde(deserialize_with = "de_trust_keys")] Vec<MlDsa65PublicKey>,
   #[serde(deserialize_with = "de_trust_revoked")] Vec<Blake3Hash>,
   #[serde(deserialize_with = "de_trust_windows")] Vec<ValidityWindow>,
+  u64,
+);
+
+#[derive(Deserialize)]
+struct TrustStoreWindowedLegacyWire(
+  #[serde(deserialize_with = "de_trust_keys")] Vec<MlDsa65PublicKey>,
+  #[serde(deserialize_with = "de_trust_revoked")] Vec<Blake3Hash>,
+  #[serde(deserialize_with = "de_trust_windows")] Vec<ValidityWindow>,
 );
 
 #[derive(Deserialize)]
@@ -540,12 +557,12 @@ impl Serialize for TrustStore {
     entries.sort_unstable_by_key(|e| e.key.key_id());
     let mut revoked: Vec<Blake3Hash> = self.revoked.iter().copied().collect();
     revoked.sort_unstable();
-    (SerEntries(&entries, false), &revoked, SerEntries(&entries, true)).serialize(s)
+    (SerEntries(&entries, false), &revoked, SerEntries(&entries, true), self.version).serialize(s)
   }
 }
 impl<'de> Deserialize<'de> for TrustStore {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    let TrustStoreWire(keys, revoked, windows) = TrustStoreWire::deserialize(d)?;
-    Self::from_wire(keys, revoked, Some(windows)).map_err(de::Error::custom)
+    let TrustStoreWire(keys, revoked, windows, version) = TrustStoreWire::deserialize(d)?;
+    Self::from_wire(keys, revoked, Some(windows), version).map_err(de::Error::custom)
   }
 }
