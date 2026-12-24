@@ -781,3 +781,164 @@ fn deep_equal_exact_int_float_boundaries_and_equivalence() {
     }
   }
 }
+
+fn drop_iteratively(root: ConfigValue) {
+  let mut stack = vec![root];
+  while let Some(val) = stack.pop() {
+    match val {
+      ConfigValue::Array(items) => stack.extend(items),
+      ConfigValue::Object(obj) => stack.extend(obj.into_entries().into_iter().map(|(_, v)| v)),
+      _ => {}
+    }
+  }
+}
+
+fn nested_array(depth: usize, leaf: ConfigValue) -> ConfigValue {
+  let mut val = leaf;
+  for i in 0..depth {
+    val = ConfigValue::Array(vec![ConfigValue::Int(i as i64), val]);
+  }
+  val
+}
+
+fn nested_object(depth: usize, leaf: ConfigValue, reverse_keys: bool) -> ConfigObject {
+  let mut val = leaf;
+  let mut root = ConfigObject::new();
+  for i in 0..depth {
+    let mut obj = ConfigObject::new();
+    if reverse_keys {
+      obj.insert("child", val);
+      obj.insert("depth", ConfigValue::Float(i as f64));
+    } else {
+      obj.insert("depth", ConfigValue::Int(i as i64));
+      obj.insert("child", val);
+    }
+    if i + 1 == depth {
+      root = obj;
+      break;
+    }
+    val = ConfigValue::Object(obj);
+  }
+  root
+}
+
+fn nested_alternating(depth: usize, leaf: ConfigValue) -> ConfigValue {
+  let mut val = leaf;
+  for i in 0..depth {
+    val = if i % 2 == 0 {
+      let mut obj = ConfigObject::new();
+      obj.insert("step", ConfigValue::Int(i as i64));
+      obj.insert("next", val);
+      ConfigValue::Object(obj)
+    } else {
+      ConfigValue::Array(vec![val, ConfigValue::Bool(i % 4 == 1)])
+    };
+  }
+  val
+}
+
+#[test]
+fn deep_equal_deeply_nested_arrays_without_stack_overflow() {
+  use cordis_spec::value::deep_equal;
+
+  const DEPTH: usize = 5_000;
+  let a = nested_array(DEPTH, ConfigValue::Int(42));
+  let b = nested_array(DEPTH, ConfigValue::Float(42.0));
+  let c = nested_array(DEPTH, ConfigValue::Int(43));
+  let nan_a = nested_array(DEPTH, ConfigValue::Float(f64::NAN));
+  let nan_b = nested_array(DEPTH, ConfigValue::Float(f64::NAN));
+
+  assert!(deep_equal(&a, &b));
+  assert_eq!(a, b);
+  assert!(!deep_equal(&a, &c));
+  assert_ne!(a, c);
+  assert!(deep_equal(&nan_a, &nan_b));
+  assert_eq!(nan_a, nan_b);
+
+  // Array order sensitivity at depth.
+  let ordered_a = nested_array(DEPTH, ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::Int(2)]));
+  let ordered_b = nested_array(DEPTH, ConfigValue::Array(vec![ConfigValue::Int(2), ConfigValue::Int(1)]));
+  assert!(!deep_equal(&ordered_a, &ordered_b));
+  assert_ne!(ordered_a, ordered_b);
+
+  for v in [a, b, c, nan_a, nan_b, ordered_a, ordered_b] {
+    drop_iteratively(v);
+  }
+}
+
+#[test]
+fn deep_equal_deeply_nested_objects_without_stack_overflow() {
+  use cordis_spec::value::deep_equal;
+
+  const DEPTH: usize = 5_000;
+  let obj_a = nested_object(DEPTH, ConfigValue::String("leaf".into()), false);
+  let obj_b = nested_object(DEPTH, ConfigValue::String("leaf".into()), true);
+  let obj_c = nested_object(DEPTH, ConfigValue::String("other".into()), true);
+
+  assert_eq!(obj_a, obj_b);
+  assert_ne!(obj_a, obj_c);
+
+  let val_a = ConfigValue::Object(obj_a);
+  let val_b = ConfigValue::Object(obj_b);
+  let val_c = ConfigValue::Object(obj_c);
+
+  assert!(deep_equal(&val_a, &val_b));
+  assert_eq!(val_a, val_b);
+  assert!(!deep_equal(&val_a, &val_c));
+  assert_ne!(val_a, val_c);
+
+  for v in [val_a, val_b, val_c] {
+    drop_iteratively(v);
+  }
+}
+
+#[test]
+fn deep_equal_deeply_nested_alternating_array_object_without_stack_overflow() {
+  use cordis_spec::value::deep_equal;
+
+  const DEPTH: usize = 5_000;
+  let a = nested_alternating(DEPTH, ConfigValue::Int(7));
+  let b = nested_alternating(DEPTH, ConfigValue::Float(7.0));
+  let c = nested_alternating(DEPTH, ConfigValue::Int(8));
+
+  assert!(deep_equal(&a, &b));
+  assert_eq!(a, b);
+  assert!(!deep_equal(&a, &c));
+  assert_ne!(a, c);
+
+  for v in [a, b, c] {
+    drop_iteratively(v);
+  }
+}
+
+#[test]
+fn config_object_remove_preserves_swapped_key_index_integrity() {
+  let mut obj =
+    ConfigObject::from_entries(vec![("alpha".into(), ConfigValue::Int(1)), ("beta".into(), ConfigValue::Int(2)), ("gamma".into(), ConfigValue::Int(3)), ("delta".into(), ConfigValue::Int(4))]);
+
+  // Removing "alpha" at index 0 swaps tail "delta" into index 0.
+  assert_eq!(obj.remove("alpha"), Some(ConfigValue::Int(1)));
+  assert!(!obj.contains_key("alpha"));
+  assert_eq!(obj.get("alpha"), None);
+  assert_eq!(obj.as_slice()[0].0, "delta");
+  assert!(obj.contains_key("delta"));
+  assert_eq!(obj.get("delta"), Some(&ConfigValue::Int(4)));
+
+  // Mutating and overwriting the swapped-in key must update slot 0 in place without duplicating.
+  *obj.get_mut("delta").expect("swapped-in key must be indexed") = ConfigValue::Int(40);
+  assert_eq!(obj.as_slice()[0], ("delta".into(), ConfigValue::Int(40)));
+  obj.insert("delta", ConfigValue::Int(400));
+  assert_eq!(obj.len(), 3);
+  assert_eq!(obj.get("delta"), Some(&ConfigValue::Int(400)));
+  assert_eq!(obj.as_slice()[0], ("delta".into(), ConfigValue::Int(400)));
+
+  // Removing "beta" swaps "gamma" into index 1, then removing "delta" swaps "gamma" again into index 0.
+  assert_eq!(obj.remove("beta"), Some(ConfigValue::Int(2)));
+  assert_eq!(obj.get("gamma"), Some(&ConfigValue::Int(3)));
+  assert_eq!(obj.remove("delta"), Some(ConfigValue::Int(400)));
+  assert_eq!(obj.len(), 1);
+  assert_eq!(obj.as_slice()[0], ("gamma".into(), ConfigValue::Int(3)));
+  assert_eq!(obj.get("gamma"), Some(&ConfigValue::Int(3)));
+  assert_eq!(obj.remove("gamma"), Some(ConfigValue::Int(3)));
+  assert!(obj.is_empty());
+}
