@@ -388,8 +388,8 @@ pub use runtime::*;
 #[cfg(feature = "runtime")]
 mod runtime {
   use super::{
-    FragmentBody, FragmentResponse, HeadElement, HtmlNode, allowlisted_crossorigin, allowlisted_preload_as, encode_postcard, format_link_header, is_protocol_relative, is_same_origin_path,
-    is_valid_http_field_value, is_valid_http_token, lookup_sorted,
+    FragmentBody, FragmentResponse, HeadElement, HtmlNode, allowlisted_crossorigin, allowlisted_preload_as, format_link_header, is_protocol_relative, is_same_origin_path, is_valid_http_field_value,
+    is_valid_http_token, lookup_sorted,
   };
   #[cfg(not(target_arch = "wasm32"))]
   use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -569,112 +569,12 @@ mod runtime {
   pub fn meta(name: impl Into<Cow<'static, str>>, content: impl Into<Cow<'static, str>>) -> Html {
     h("meta").attr("name", name).attr("content", content)
   }
-  pub fn meta_property(property: impl Into<Cow<'static, str>>, content: impl Into<Cow<'static, str>>) -> Html {
-    h("meta").attr("property", property).attr("content", content)
-  }
-  pub fn link(rel: impl Into<Cow<'static, str>>, href: impl Into<Cow<'static, str>>) -> Html {
-    h("link").attr("rel", rel).attr("href", href)
-  }
-  pub fn stylesheet(href: impl Into<Cow<'static, str>>) -> Html {
-    link("stylesheet", href)
-  }
-  pub fn script(src: impl Into<Cow<'static, str>>) -> Html {
-    h("script").attr("src", src)
-  }
-  pub fn script_module(src: impl Into<Cow<'static, str>>) -> Html {
-    h("script").attr("type", "module").attr("src", src)
-  }
-  pub fn script_json(id: impl Into<Cow<'static, str>>, json: impl Into<Cow<'static, str>>) -> Html {
-    let json = json.into();
-    let esc = match escape_script_json(&json) {
-      Cow::Borrowed(_) => json,
-      Cow::Owned(s) => Cow::Owned(s),
-    };
-    h("script").attr("id", id).attr("type", "application/json").child(Html::Raw(esc))
-  }
-  pub struct IslandBuilder {
-    name: Cow<'static, str>,
-    props: Vec<u8>,
-    directive: Option<ClientDirective>,
-    fallback: Html,
-  }
-  impl IslandBuilder {
-    pub fn props_bytes(mut self, props: impl Into<Vec<u8>>) -> Self {
-      self.props = props.into();
-      self
-    }
-    pub fn try_props<T: Serialize>(mut self, props: &T) -> Result<Self, SsrError> {
-      self.props = encode_postcard(props).map_err(|e| SsrError::Codec(e.to_string()))?;
-      Ok(self)
-    }
-    pub fn directive(mut self, dir: ClientDirective) -> Self {
-      self.directive = Some(dir);
-      self
-    }
-    pub fn client_load(self) -> Self {
-      self.directive(ClientDirective::Load)
-    }
-    pub fn client_idle(self) -> Self {
-      self.directive(ClientDirective::Idle)
-    }
-    pub fn client_visible(self) -> Self {
-      self.directive(ClientDirective::Visible(None))
-    }
-    pub fn client_visible_margin(self, margin: impl Into<Cow<'static, str>>) -> Self {
-      self.directive(ClientDirective::Visible(Some(margin.into())))
-    }
-    pub fn client_media(self, query: impl Into<Cow<'static, str>>) -> Self {
-      self.directive(ClientDirective::Media(query.into()))
-    }
-    pub fn client_only(self) -> Self {
-      self.directive(ClientDirective::Only(None))
-    }
-    pub fn client_only_hint(self, hint: impl Into<Cow<'static, str>>) -> Self {
-      self.directive(ClientDirective::Only(Some(hint.into())))
-    }
-    pub fn fallback(mut self, child: impl Into<Html>) -> Self {
-      self.fallback = child.into();
-      self
-    }
-    pub fn child(self, child: impl Into<Html>) -> Self {
-      self.fallback(child)
-    }
-    pub fn build(self) -> Html {
-      Html::Island(self.name, self.props, self.directive, Box::new(self.fallback))
-    }
-  }
-  impl From<IslandBuilder> for Html {
-    fn from(b: IslandBuilder) -> Self {
-      b.build()
-    }
-  }
-  pub fn island(name: impl Into<Cow<'static, str>>) -> IslandBuilder {
-    IslandBuilder { name: name.into(), props: Vec::new(), directive: None, fallback: Html::Empty }
-  }
-  pub fn try_island<T: Serialize>(name: impl Into<Cow<'static, str>>, props: &T) -> Result<IslandBuilder, SsrError> {
-    island(name).try_props(props)
-  }
   impl Html {
-    pub fn island(name: impl Into<Cow<'static, str>>) -> IslandBuilder {
-      island(name)
-    }
-    pub fn try_island<T: Serialize>(name: impl Into<Cow<'static, str>>, props: &T) -> Result<IslandBuilder, SsrError> {
-      try_island(name, props)
-    }
     pub fn attr(mut self, k: impl Into<Cow<'static, str>>, v: impl Into<Cow<'static, str>>) -> Self {
       if let Html::Element(_, a, _) = &mut self {
         a.push((k.into(), v.into()));
       }
       self
-    }
-    pub fn bool_attr(self, k: impl Into<Cow<'static, str>>, present: bool) -> Self {
-      if present { self.attr(k, Cow::Borrowed("")) } else { self }
-    }
-    pub fn attr_opt(self, k: impl Into<Cow<'static, str>>, v: Option<impl Into<Cow<'static, str>>>) -> Self {
-      match v {
-        Some(val) => self.attr(k, val),
-        None => self,
-      }
     }
     pub fn child(self, c: impl Into<Html>) -> Self {
       self.children([c])
@@ -749,12 +649,6 @@ mod runtime {
         }
       }
     }
-  }
-  /// Collects deduplicated RFC 8288 HTTP `Link` preload header values from head HTML nodes.
-  pub fn collect_html_link_headers(nodes: &[Html]) -> Vec<String> {
-    let (mut seen, mut out) = (HashSet::new(), Vec::new());
-    collect_link_headers_from_nodes(nodes, &mut seen, |hdr| out.push(hdr));
-    out
   }
   #[derive(Default)]
   struct HeadCollector(Vec<Html>, HashMap<HeadKey, usize>);
@@ -884,7 +778,9 @@ mod runtime {
     }
     /// Collects deduplicated RFC 8288 HTTP `Link` preload header values from synchronous head hooks.
     pub fn collect_link_headers(&self, info: &PageInfo) -> Vec<String> {
-      collect_html_link_headers(&self.collect(info))
+      let (mut seen, mut out) = (HashSet::new(), Vec::new());
+      collect_link_headers_from_nodes(&self.collect(info), &mut seen, |hdr| out.push(hdr));
+      out
     }
     pub async fn collect_async_with_options(&self, info: &PageInfo, opts: &RenderOptions) -> Result<Vec<Html>, SsrError> {
       let futs: Vec<_> = self
@@ -1094,7 +990,6 @@ mod runtime {
     OutOfOrder,
     InOrder,
   }
-  pub type ErrorFallback = Arc<dyn Fn(&SsrError) -> String + Send + Sync>;
 
   type HeaderEntry = (u64, bool, String, String);
   #[derive(Clone)]
@@ -1269,11 +1164,6 @@ mod runtime {
     getrandom::fill(&mut bytes).map_err(|e| SsrError::Deferred(format!("OS CSPRNG failed: {e}")))?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
   }
-  /// Generates a fresh 128-bit cryptographic CSP nonce encoded as URL-safe base64 without padding.
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn generate_csp_nonce() -> String {
-    try_generate_csp_nonce().expect("OS CSPRNG failed while generating CSP nonce")
-  }
   #[inline]
   fn is_valid_csp_nonce(nonce: &str) -> bool {
     !nonce.is_empty() && nonce.bytes().all(|b| !b.is_ascii_control() && !b.is_ascii_whitespace() && b != b'\'' && b != b';')
@@ -1285,6 +1175,8 @@ mod runtime {
       (None, NoncePolicy::PerRequest) => Err(SsrError::Deferred("missing CSP nonce for NoncePolicy::PerRequest".into())),
     }
   }
+
+  type ErrorFallback = Arc<dyn Fn(&SsrError) -> String + Send + Sync>;
 
   #[derive(Clone)]
   pub struct RenderOptions {
@@ -1486,11 +1378,6 @@ mod runtime {
         _ => {}
       }
     }
-  }
-  pub fn write_island_open_with_encoded_props(n: &str, p: &str, d: Option<&ClientDirective>, o: &mut String) {
-    write_island_open_prefix(n, d, o);
-    write_attr(o, "data-cordis-props", p);
-    o.push('>');
   }
 
   enum Frame {
@@ -2803,7 +2690,16 @@ mod runtime {
     });
     1
   }
-  fn write_escaped_attr_from(s: &str, mut next_a: Option<usize>, mut next_b: Option<usize>, o: &mut String) {
+  #[inline]
+  fn find_two_cursor(b: &[u8], find_b: impl Fn(&[u8], usize, usize) -> Option<usize>) -> Option<(Option<usize>, Option<usize>)> {
+    let next_a = memchr3(b'&', b'<', b'>', b);
+    let next_b = find_b(b, 0, next_a.unwrap_or(b.len()));
+    (next_a.is_some() || next_b.is_some()).then_some((next_a, next_b))
+  }
+  #[inline]
+  fn write_two_cursor(
+    s: &str, mut next_a: Option<usize>, mut next_b: Option<usize>, o: &mut String, find_b: impl Fn(&[u8], usize, usize) -> Option<usize>, emit: impl Fn(&str, usize, &mut String) -> usize,
+  ) {
     let b = s.as_bytes();
     o.reserve(s.len().saturating_add(8));
     let mut last = 0;
@@ -2814,36 +2710,24 @@ mod runtime {
         (None, None) => break,
       };
       o.push_str(&s[last..pos]);
-      last = pos + esc_byte(s, pos, o);
-      if hit_b {
-        next_b = memchr2(b'"', b'\'', &b[last..next_a.unwrap_or(b.len())]).map(|r| last + r);
-      } else {
+      last = pos + emit(s, pos, o);
+      if !hit_b {
         next_a = memchr3(b'&', b'<', b'>', &b[last..]).map(|r| last + r);
-        next_b = memchr2(b'"', b'\'', &b[last..next_a.unwrap_or(b.len())]).map(|r| last + r);
       }
+      next_b = find_b(b, last, next_a.unwrap_or(b.len()));
     }
     o.push_str(&s[last..]);
   }
   #[inline]
-  fn find_attr_esc(s: &str) -> Option<(Option<usize>, Option<usize>)> {
-    let b = s.as_bytes();
-    let next_a = memchr3(b'&', b'<', b'>', b);
-    let next_b = memchr2(b'"', b'\'', &b[..next_a.unwrap_or(b.len())]);
-    (next_a.is_some() || next_b.is_some()).then_some((next_a, next_b))
+  fn find_attr_quotes(b: &[u8], i: usize, limit: usize) -> Option<usize> {
+    memchr2(b'"', b'\'', &b[i..limit]).map(|r| i + r)
   }
   pub fn write_escaped_attr(s: &str, o: &mut String) {
-    if let Some((a, b)) = find_attr_esc(s) {
-      write_escaped_attr_from(s, a, b, o);
+    if let Some((a, b)) = find_two_cursor(s.as_bytes(), find_attr_quotes) {
+      write_two_cursor(s, a, b, o, find_attr_quotes, esc_byte);
     } else {
       o.push_str(s);
     }
-  }
-  pub fn escape_attr(s: &str) -> Cow<'_, str> {
-    find_attr_esc(s).map_or(Cow::Borrowed(s), |(a, b)| {
-      let mut o = String::with_capacity(s.len().saturating_add(8));
-      write_escaped_attr_from(s, a, b, &mut o);
-      Cow::Owned(o)
-    })
   }
   #[inline]
   fn find_line_sep(b: &[u8], mut i: usize, limit: usize) -> Option<usize> {
@@ -2856,45 +2740,10 @@ mod runtime {
     }
     None
   }
-  fn write_escaped_script_json_from(s: &str, mut next_a: Option<usize>, mut next_ls: Option<usize>, o: &mut String) {
-    let b = s.as_bytes();
-    o.reserve(s.len().saturating_add(8));
-    let mut last = 0;
-    loop {
-      let (pos, hit_ls) = match (next_ls, next_a) {
-        (Some(pl), _) => (pl, true),
-        (None, Some(pa)) => (pa, false),
-        (None, None) => break,
-      };
-      o.push_str(&s[last..pos]);
-      last = pos + esc_script_json_char(s, pos, o);
-      if hit_ls {
-        next_ls = find_line_sep(b, last, next_a.unwrap_or(b.len()));
-      } else {
-        next_a = memchr3(b'<', b'>', b'&', &b[last..]).map(|r| last + r);
-        next_ls = find_line_sep(b, last, next_a.unwrap_or(b.len()));
-      }
-    }
-    o.push_str(&s[last..]);
-  }
-  #[inline]
-  fn find_script_json_esc(s: &str) -> Option<(Option<usize>, Option<usize>)> {
-    let b = s.as_bytes();
-    let next_a = memchr3(b'<', b'>', b'&', b);
-    let next_ls = find_line_sep(b, 0, next_a.unwrap_or(b.len()));
-    (next_a.is_some() || next_ls.is_some()).then_some((next_a, next_ls))
-  }
-  pub fn write_escaped_script_json(s: &str, o: &mut String) {
-    if let Some((a, ls)) = find_script_json_esc(s) {
-      write_escaped_script_json_from(s, a, ls, o);
-    } else {
-      o.push_str(s);
-    }
-  }
   pub fn escape_script_json(s: &str) -> Cow<'_, str> {
-    find_script_json_esc(s).map_or(Cow::Borrowed(s), |(a, ls)| {
+    find_two_cursor(s.as_bytes(), find_line_sep).map_or(Cow::Borrowed(s), |(a, ls)| {
       let mut o = String::with_capacity(s.len().saturating_add(8));
-      write_escaped_script_json_from(s, a, ls, &mut o);
+      write_two_cursor(s, a, ls, &mut o, find_line_sep, esc_script_json_char);
       Cow::Owned(o)
     })
   }
@@ -3754,9 +3603,6 @@ mod runtime {
     let t = url.trim_start_matches(|c: char| (c as u32) <= 0x20);
     if is_protocol_relative(t) || t.find([':', '/', '?', '#']).is_some_and(|i| t.as_bytes()[i] == b':' && !is_safe_url_scheme(&t[..i])) { "about:blank" } else { t }
   }
-  pub fn sanitize_url_attr(url: &str) -> Cow<'_, str> {
-    Cow::Borrowed(sanitize_url_slice(url))
-  }
   pub fn visit_sanitized_url_attr<E>(url: &str, mut emit: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
     let s = sanitize_url_slice(url);
     if !s.is_empty() {
@@ -3806,22 +3652,6 @@ mod runtime {
   }
   pub fn visit_sanitized_srcset_attr<E>(srcset: &str, mut emit: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
     scan_srcset(srcset, |seg, _| if seg.is_empty() { Ok(()) } else { emit(seg) })
-  }
-  pub fn sanitize_srcset_attr(srcset: &str) -> Cow<'_, str> {
-    let (mut out, mut clean_len): (Option<String>, usize) = (None, 0);
-    let Ok(()) = scan_srcset::<std::convert::Infallible>(srcset, |seg, changed| {
-      if let Some(buf) = out.as_mut() {
-        buf.push_str(seg);
-      } else if changed {
-        let mut buf = String::with_capacity(srcset.len().max(clean_len.saturating_add(seg.len())));
-        buf.extend([&srcset[..clean_len], seg]);
-        out = Some(buf);
-      } else {
-        clean_len += seg.len();
-      }
-      Ok(())
-    });
-    out.map_or(Cow::Borrowed(srcset), Cow::Owned)
   }
 
   /// Scans `bytes` outside quoted string literals (`"..."` / `'...'` with `\` escapes),
@@ -3900,11 +3730,6 @@ mod runtime {
     Err(TagOpenError::UnclosedTag)
   }
 
-  /// Scans an HTML start-tag header starting immediately after `<`.
-  pub fn scan_tag_open(s: &str) -> Option<(&str, &str, bool)> {
-    scan_tag_open_with(s, None).ok()
-  }
-
   fn scan_gt_state(b: &[u8], mut step_gt: impl FnMut(&[u8]) -> bool) -> Option<usize> {
     let mut i = 0;
     while let Some(rel) = memchr(b'>', &b[i..]) {
@@ -3917,8 +3742,7 @@ mod runtime {
     None
   }
 
-  /// Scans an HTML comment starting at `<!--`, returning its byte length per HTML5.
-  pub fn scan_html_comment(src: &str) -> Option<usize> {
+  fn scan_html_comment(src: &str) -> Option<usize> {
     let mut st = CommentState::default();
     scan_gt_state(src.strip_prefix("<!--")?.as_bytes(), |seg| {
       st.step(seg);
@@ -4136,28 +3960,5 @@ mod runtime {
       return Err(AttrScanError::MissingValue(val_start));
     }
     Ok(Some(HtmlAttr { name, after_name, val: Some((val_start, None, val_start, cur)), next: cur }))
-  }
-
-  /// Scans the next HTML attribute from a tag header slice, returning `(name, optional_value, rest)`.
-  pub fn scan_html_attr(mut s: &str) -> Option<(&str, Option<&str>, &str)> {
-    loop {
-      s = s.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
-      if s.is_empty() {
-        return None;
-      }
-      match scan_html_attr_with(s, 0, s.len(), |_, _| Ok(Some(1))) {
-        Ok(Some(a)) => return Some((a.name, a.val.map(|(_, _, vs, ve)| &s[vs..ve]), &s[a.next..])),
-        Ok(None) => s = &s[1..],
-        Err(AttrScanError::UnclosedQuote(vs)) => return Some((s[..vs].trim_end_matches(|c: char| c.is_ascii_whitespace() || c == '='), Some(&s[vs + 1..]), "")),
-        Err(AttrScanError::MissingValue(p)) => return Some((s[..p].trim_end_matches(|c: char| c.is_ascii_whitespace() || c == '='), Some(""), &s[p..])),
-        Err(AttrScanError::UnquotedQuote(_)) => {
-          let (lhs, rhs) = s.split_once('=')?;
-          let rhs = rhs.trim_start();
-          let (v, rest) = rhs.split_at(rhs.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rhs.len()));
-          return Some((lhs.trim_end(), Some(v), rest));
-        }
-        Err(AttrScanError::UnbalancedBrace(_)) => return None,
-      }
-    }
   }
 }

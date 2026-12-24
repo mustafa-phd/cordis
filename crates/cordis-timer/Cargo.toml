@@ -1,6 +1,6 @@
 [package]
 name = "cordis-timer"
-description = "Cancellation-scoped timeout, interval, throttle, and debounce timers for Cordis"
+description = "Cancellation-scoped timeout, interval, and bitmask cron scheduler for Cordis"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

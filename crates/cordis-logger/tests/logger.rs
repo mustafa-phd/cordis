@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use cordis_logger::{
   Bindings, ConsoleExporter, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat,
-  PostcardDecodeError, RotationPolicy, render_pretty, render_pretty_with,
+  PostcardDecodeError, RotationPolicy,
 };
 
 struct RecordingExporter {
@@ -143,7 +143,6 @@ fn dispatch_bindings_overlay_arc_sharing_and_runtime_filter_updates() {
   assert_eq!(s1.len(), 1);
   assert_eq!(s2.len(), 1);
   assert!(Arc::ptr_eq(&s1[0], &s2[0]));
-  assert!(s1[0].bindings.parent_ptr_eq(&Bindings::from_parent(Arc::clone(&log.bindings))));
   assert_eq!(s1[0].bindings.len(), 5);
   assert_eq!(s1[0].bindings.get("c"), Some(&LogValue::from("shadow-c-final")));
   assert_eq!(s1[0].bindings.get("missing"), None);
@@ -214,7 +213,7 @@ fn formatting_sanitization_typed_values_and_postcard_bounds() {
   assert_eq!(OutputFormat::Postcard.as_str(), "postcard");
   assert_eq!(OutputFormat::parse("yaml"), None);
 
-  // Forged KV, CRLF, ANSI ESC, C1 controls, Unicode line separators & bidi controls.
+  // Postcard round-trip and decode bounds.
   let msg = Message {
     sn: 42,
     ts: 1_700_000_000_042,
@@ -224,16 +223,6 @@ fn formatting_sanitization_typed_values_and_postcard_bounds() {
     args: vec!["line1\r\n[E] forged\x1b[31m\u{0085}\u{2028}\u{2029}\u{202E}rtl".into(), "".into()],
     bindings: Bindings::from(BTreeMap::from([("forged=k".into(), LogValue::from("v1")), ("ok".into(), LogValue::from("plain"))])),
   };
-  let rendered = render_pretty(&msg);
-  assert!(!rendered.contains('\n') && !rendered.contains('\r') && !rendered.contains('\x1b') && !rendered.contains('\u{202E}'));
-  assert!(rendered.starts_with("22:13:20.042 [W] \"auth role=admin\" "));
-  assert!(rendered.contains("\\r\\n[E] forged\\x1b[31m\\u{0085}\\u{2028}\\u{2029}\\u{202e}rtl"));
-  assert!(rendered.ends_with(" \"\" \"forged=k\"=v1 ok=plain"));
-
-  let no_ts_ansi = render_pretty_with(&msg, false, true);
-  assert!(no_ts_ansi.starts_with("\x1b[33m[W]\x1b[0m "));
-
-  // Postcard round-trip and decode bounds.
   let encoded = msg.to_postcard().unwrap();
   assert_eq!(Message::from_postcard(&encoded).unwrap(), msg);
   assert_eq!(Message::from_postcard_with_limits(&encoded, 4, DEFAULT_MAX_POSTCARD_DEPTH), Err(PostcardDecodeError::PayloadTooLarge { actual: encoded.len(), max: 4 }));
@@ -241,39 +230,6 @@ fn formatting_sanitization_typed_values_and_postcard_bounds() {
   let mut trailing = encoded.clone();
   trailing.push(0xAA);
   assert_eq!(Message::from_postcard(&trailing), Err(PostcardDecodeError::TrailingBytes { count: 1 }));
-
-  // Timestamp boundaries, integer extremes, ANSI timestamps/badges, and ASCII/Unicode sanitization edge cases.
-  let edge_msg = Message {
-    sn: 1,
-    ts: 86_399_999,
-    name: Arc::from("café"),
-    kind: LoggerType::Trace,
-    level: LoggerLevel::Trace.as_u8(),
-    args: vec![
-      LogValue::Int(i64::MIN),
-      LogValue::Int(i64::MAX),
-      LogValue::Int(0),
-      LogValue::Uint(0),
-      LogValue::Uint(u64::MAX),
-      LogValue::Bool(false),
-      LogValue::Null,
-      LogValue::from("日本語"),
-      LogValue::from("a\tb"),
-      LogValue::from("a\"b\\c\x00\x0b\x0c\x7f"),
-      LogValue::from("a\u{00A0}b"),
-      LogValue::from("日本語\u{202E}x"),
-    ],
-    bindings: Bindings::default(),
-  };
-  let edge_rendered = render_pretty(&edge_msg);
-  assert_eq!(
-    edge_rendered,
-    "23:59:59.999 [T] café -9223372036854775808 9223372036854775807 0 0 18446744073709551615 false null 日本語 \"a\tb\" \"a\\\"b\\\\c\\u{0000}\\u{000b}\\u{000c}\\u{007f}\" \"a\u{00A0}b\" \"日本語\\u{202e}x\""
-  );
-  let ansi_edge = render_pretty_with(&edge_msg, true, true);
-  assert!(ansi_edge.starts_with("\x1b[2m23:59:59.999\x1b[0m \x1b[90m[T]\x1b[0m café "));
-  let zero_ts = make_msg(1, 0, "z", LoggerType::Error, "ok");
-  assert_eq!(render_pretty(&zero_ts), "00:00:00.000 [E] z ok");
 
   // Single non-default target in ExporterConfig must fall back for unmatched names, and empty-target LogLevelFilter must resolve directly.
   let simple_filter = LogLevelFilter::parse("warn").unwrap();
@@ -297,12 +253,11 @@ fn rotation_policy_parse_and_display() {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
   use super::*;
-  use std::io::Write;
   use std::path::{Path, PathBuf};
   use std::sync::{Barrier, mpsc};
   use std::time::Duration;
 
-  use cordis_logger::{DEFAULT_QUEUE_CAPACITY, FileExporter, FileExporterConfig};
+  use cordis_logger::{FileExporter, FileExporterConfig};
 
   const DAY_MS: u64 = 86_400_000;
 
@@ -322,26 +277,6 @@ mod native {
   impl Drop for TempDir {
     fn drop(&mut self) {
       let _ = std::fs::remove_dir_all(&self.0);
-    }
-  }
-
-  struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-  impl SharedBuf {
-    fn pair() -> (Self, Arc<Mutex<Vec<u8>>>) {
-      let buf = Arc::new(Mutex::new(Vec::new()));
-      (Self(Arc::clone(&buf)), buf)
-    }
-    fn utf8(buf: &Arc<Mutex<Vec<u8>>>) -> String {
-      String::from_utf8(buf.lock().unwrap().clone()).unwrap()
-    }
-  }
-  impl Write for SharedBuf {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-      self.0.lock().unwrap().extend_from_slice(buf);
-      Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-      Ok(())
     }
   }
 
@@ -442,60 +377,68 @@ mod native {
   }
 
   #[test]
-  fn console_writer_formats_error_recovery_and_buffer_shrinking() {
-    // 1. Custom writer error + flush error + recovery.
-    struct FlakyWriter {
-      fail_write: Arc<AtomicBool>,
-      fail_flush: Arc<AtomicBool>,
-      buf: Arc<Mutex<Vec<u8>>>,
-    }
-    impl Write for FlakyWriter {
-      fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if self.fail_write.load(Ordering::Acquire) {
-          return Err(std::io::Error::other("write failed"));
-        }
-        self.buf.lock().unwrap().extend_from_slice(data);
-        Ok(data.len())
-      }
-      fn flush(&mut self) -> std::io::Result<()> {
-        if self.fail_flush.load(Ordering::Acquire) { Err(std::io::Error::other("flush failed")) } else { Ok(()) }
-      }
-    }
-    let fail_write = Arc::new(AtomicBool::new(true));
-    let fail_flush = Arc::new(AtomicBool::new(false));
-    let out = Arc::new(Mutex::new(Vec::new()));
-    let exp = ConsoleExporter::with_writer(ExporterConfig::new(), FlakyWriter { fail_write: Arc::clone(&fail_write), fail_flush: Arc::clone(&fail_flush), buf: Arc::clone(&out) });
-    exp.export(&make_msg(1, 0, "c", LoggerType::Info, "fail")).unwrap();
-    exp.flush();
-    assert!(exp.last_error().as_deref().unwrap_or("").contains("write failed"));
-
-    fail_write.store(false, Ordering::Release);
-    fail_flush.store(true, Ordering::Release);
-    exp.export(&make_msg(2, 1, "c", LoggerType::Info, "flush-fail")).unwrap();
-    exp.flush();
-    assert!(exp.last_error().as_deref().unwrap_or("").contains("flush failed"));
-
-    fail_flush.store(false, Ordering::Release);
-    // Buffer shrinking boundary transitions (threshold = 64 KiB): below, exact, +1, oversized, then small.
+  fn sink_formats_sanitization_and_buffer_shrinking() {
+    let dir = TempDir::new("formats");
     const SHRINK_THRESHOLD: usize = 64 * 1024;
-    let prefix_len = render_pretty(&make_msg(3, 2, "c", LoggerType::Info, "")).len() - 2 + 1; // minus `""`, plus `\n`
-    let below = "A".repeat(32 * 1024);
-    let exact = "B".repeat(SHRINK_THRESHOLD - prefix_len);
-    let above_one = "C".repeat(SHRINK_THRESHOLD - prefix_len + 1);
+
+    // 1. Pretty format sanitization + ANSI + timestamp boundaries + buffer shrinking via FileExporter.
+    let pretty_path = dir.path().join("pretty.log");
+    let exp = FileExporter::new(FileExporterConfig::new(&pretty_path)).unwrap();
+    let msg = Message {
+      sn: 42,
+      ts: 1_700_000_000_042,
+      name: Arc::from("auth role=admin"),
+      kind: LoggerType::Warn,
+      level: LoggerLevel::Warn.as_u8(),
+      args: vec!["line1\r\n[E] forged\x1b[31m\u{0085}\u{2028}\u{2029}\u{202E}rtl".into(), "".into()],
+      bindings: Bindings::from(BTreeMap::from([("forged=k".into(), LogValue::from("v1")), ("ok".into(), LogValue::from("plain"))])),
+    };
+    let edge_msg = Message {
+      sn: 1,
+      ts: 86_399_999,
+      name: Arc::from("café"),
+      kind: LoggerType::Trace,
+      level: LoggerLevel::Trace.as_u8(),
+      args: vec![
+        LogValue::Int(i64::MIN),
+        LogValue::Int(i64::MAX),
+        LogValue::Int(0),
+        LogValue::Uint(0),
+        LogValue::Uint(u64::MAX),
+        LogValue::Bool(false),
+        LogValue::Null,
+        LogValue::from("日本語"),
+        LogValue::from("a\tb"),
+        LogValue::from("a\"b\\c\x00\x0b\x0c\x7f"),
+        LogValue::from("a\u{00A0}b"),
+        LogValue::from("日本語\u{202E}x"),
+      ],
+      bindings: Bindings::default(),
+    };
+    let zero_ts = make_msg(1, 0, "z", LoggerType::Error, "ok");
     let big = "X".repeat(96 * 1024);
-    assert_eq!(render_pretty(&make_msg(4, 3, "c", LoggerType::Info, &exact)).len() + 1, SHRINK_THRESHOLD);
-    assert_eq!(render_pretty(&make_msg(5, 4, "c", LoggerType::Info, &above_one)).len() + 1, SHRINK_THRESHOLD + 1);
-    for (sn, payload) in [(3, below.as_str()), (4, exact.as_str()), (5, above_one.as_str()), (6, big.as_str()), (7, "after-shrink")] {
-      exp.export(&make_msg(sn, sn, "c", LoggerType::Info, payload)).unwrap();
-    }
+    exp.export(&msg).unwrap();
+    exp.export(&edge_msg).unwrap();
+    exp.export(&zero_ts).unwrap();
+    exp.export(&make_msg(6, 6, "c", LoggerType::Info, &big)).unwrap();
+    exp.export(&make_msg(7, 7, "c", LoggerType::Info, "after-shrink")).unwrap();
     exp.flush();
     assert_eq!(exp.last_error(), None);
-    let text = SharedBuf::utf8(&out);
-    assert!(text.contains(&below) && text.contains(&exact) && text.contains(&above_one) && text.contains(&big) && text.contains("after-shrink"));
+    let lines: Vec<String> = std::fs::read_to_string(&pretty_path).unwrap().lines().map(str::to_owned).collect();
+    assert!(!lines[0].contains('\r') && !lines[0].contains('\x1b') && !lines[0].contains('\u{202E}'));
+    assert!(lines[0].starts_with("22:13:20.042 [W] \"auth role=admin\" "));
+    assert!(lines[0].contains("\\r\\n[E] forged\\x1b[31m\\u{0085}\\u{2028}\\u{2029}\\u{202e}rtl"));
+    assert!(lines[0].ends_with(" \"\" \"forged=k\"=v1 ok=plain"));
+    assert_eq!(
+      lines[1],
+      "23:59:59.999 [T] café -9223372036854775808 9223372036854775807 0 0 18446744073709551615 false null 日本語 \"a\tb\" \"a\\\"b\\\\c\\u{0000}\\u{000b}\\u{000c}\\u{007f}\" \"a\u{00A0}b\" \"日本語\\u{202e}x\""
+    );
+    assert_eq!(lines[2], "00:00:00.000 [E] z ok");
+    assert!(lines[3].contains(&big) && lines[4].contains("after-shrink"));
 
-    // 2. Postcard framing on ConsoleExporter, including >64 KiB shrink boundary.
-    let (pw, pbuf) = SharedBuf::pair();
-    let pexp = ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Postcard), pw);
+    // 2. Postcard framing, including >64 KiB shrink boundary.
+    let pc_path = dir.path().join("frames.bin");
+    let pexp = FileExporter::new(FileExporterConfig::new(&pc_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Postcard))).unwrap();
     let m1 = make_msg(1, 100, "pc", LoggerType::Info, "frame-1");
     let m2 = make_msg(2, 200, "pc", LoggerType::Error, &"P".repeat(SHRINK_THRESHOLD + 1024));
     let m3 = make_msg(3, 300, "pc", LoggerType::Info, "frame-after-shrink");
@@ -503,21 +446,21 @@ mod native {
     pexp.export(&m2).unwrap();
     pexp.export(&m3).unwrap();
     pexp.flush();
-    assert_eq!(decode_postcard_frames(&pbuf.lock().unwrap()), vec![m1, m2, m3]);
+    assert_eq!(decode_postcard_frames(&std::fs::read(&pc_path).unwrap()), vec![m1, m2, m3]);
 
     // 3. ExporterConfig timestamps=false + ansi=true end-to-end (including export_shared).
-    let (aw, abuf) = SharedBuf::pair();
-    let aexp = ConsoleExporter::with_writer(ExporterConfig::new().with_timestamps(false).with_ansi(true), aw);
+    let ansi_path = dir.path().join("ansi.log");
+    let aexp = FileExporter::new(FileExporterConfig::new(&ansi_path).with_exporter_config(ExporterConfig::new().with_timestamps(false).with_ansi(true))).unwrap();
     aexp.export(&make_msg(1, 0, "ansi", LoggerType::Warn, "styled")).unwrap();
     aexp.export_shared(&Arc::new(make_msg(2, 0, "ansi", LoggerType::Debug, "shared"))).unwrap();
     aexp.flush();
-    assert_eq!(SharedBuf::utf8(&abuf), "\x1b[33m[W]\x1b[0m ansi styled\n\x1b[36m[D]\x1b[0m ansi shared\n");
+    assert_eq!(std::fs::read_to_string(&ansi_path).unwrap(), "\x1b[33m[W]\x1b[0m ansi styled\n\x1b[36m[D]\x1b[0m ansi shared\n");
 
     // 4. JSON format: flat primitives, bidi sanitization, non-finite float rejection, and >64 KiB bidi scratch shrinking.
     #[cfg(feature = "json")]
     {
-      let (jw, jbuf) = SharedBuf::pair();
-      let jexp = ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), jw);
+      let json_path = dir.path().join("out.jsonl");
+      let jexp = FileExporter::new(FileExporterConfig::new(&json_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json))).unwrap();
       let mut bad_msg = make_msg(1, 0, "j", LoggerType::Info, "bad");
       bad_msg.args.push(LogValue::Float(f64::NAN));
       assert!(jexp.export(&bad_msg).unwrap_err().contains("non-finite"));
@@ -533,7 +476,7 @@ mod native {
       jexp.export(&make_msg(2, 1, "j", LoggerType::Info, &big_bidi)).unwrap();
       jexp.export(&make_msg(3, 2, "j", LoggerType::Info, "ok\u{2066}after")).unwrap();
       jexp.flush();
-      let raw = SharedBuf::utf8(&jbuf);
+      let raw = std::fs::read_to_string(&json_path).unwrap();
       assert!(!raw.contains('\u{202E}') && !raw.contains('\u{2066}'));
       let lines: Vec<&str> = raw.lines().collect();
       assert_eq!(lines.len(), 3);
@@ -547,127 +490,14 @@ mod native {
     }
     #[cfg(not(feature = "json"))]
     {
-      let (jw, _) = SharedBuf::pair();
-      let jexp = ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), jw);
-      let err = jexp.export(&make_msg(1, 0, "j", LoggerType::Info, "no-json")).unwrap_err();
+      let cexp = ConsoleExporter::with_config(ExporterConfig::new().with_format(OutputFormat::Json));
+      let err = cexp.export(&make_msg(1, 0, "j", LoggerType::Info, "no-json")).unwrap_err();
       assert!(err.contains("requires the `json` feature"));
-      assert_eq!(jexp.last_error().as_deref(), Some(err.as_str()));
+      assert_eq!(cexp.last_error().as_deref(), Some(err.as_str()));
     }
-  }
-
-  #[test]
-  fn bounded_queue_backpressure_non_blocking_flush_and_drop_durability() {
-    struct GatedWriter {
-      entered: Option<mpsc::Sender<()>>,
-      release: Option<mpsc::Receiver<()>>,
-      lines: Arc<AtomicUsize>,
-    }
-    impl Write for GatedWriter {
-      fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Some(tx) = self.entered.take() {
-          let _ = tx.send(());
-        }
-        if let Some(rx) = self.release.take() {
-          let _ = rx.recv();
-        }
-        self.lines.fetch_add(buf.iter().filter(|&&b| b == b'\n').count(), Ordering::Relaxed);
-        Ok(buf.len())
-      }
-      fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-      }
-    }
-
-    let (e_tx, e_rx) = mpsc::channel();
-    let (r_tx, r_rx) = mpsc::channel();
-    let lines = Arc::new(AtomicUsize::new(0));
-    let exp = ConsoleExporter::with_writer(ExporterConfig::new(), GatedWriter { entered: Some(e_tx), release: Some(r_rx), lines: Arc::clone(&lines) });
-    // Keep release sender declared AFTER `exp` so unwind never deadlocks Drop.
-    let mut release_tx = Some(r_tx);
-
-    exp.export(&make_msg(1, 1, "q", LoggerType::Info, "gate")).unwrap();
-    e_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-
-    let extra = 32usize;
-    let mut overflow = 0usize;
-    for i in 0..(DEFAULT_QUEUE_CAPACITY + extra) {
-      if let Err(err) = exp.export(&make_msg((i + 2) as u64, i as u64, "q", LoggerType::Info, "fill")) {
-        assert!(err.contains("queue full"), "unexpected error: {err}");
-        overflow += 1;
-      }
-    }
-    assert_eq!(overflow, extra);
-    assert!(exp.last_error().as_deref().unwrap_or("").contains("queue full"));
-
-    // Flush while queue is saturated must block until space opens and drain all queued records.
-    let exp = Arc::new(exp);
-    let exp_flush = Arc::clone(&exp);
-    let (flush_started_tx, flush_started_rx) = mpsc::sync_channel(1);
-    let (flush_done_tx, flush_done_rx) = mpsc::sync_channel(1);
-    let flush_thread = std::thread::spawn(move || {
-      flush_started_tx.send(()).unwrap();
-      exp_flush.flush();
-      flush_done_tx.send(()).unwrap();
-    });
-    flush_started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(flush_done_rx.recv_timeout(Duration::from_millis(30)), Err(mpsc::RecvTimeoutError::Timeout), "flush() must block while the queue is saturated");
-    assert_eq!(lines.load(Ordering::Relaxed), 0, "gated writer must still be holding the worker");
-    release_tx.take().unwrap().send(()).unwrap();
-    flush_done_rx.recv_timeout(Duration::from_secs(5)).expect("flush() must complete once writer is released");
-    flush_thread.join().unwrap();
-    assert_eq!(lines.load(Ordering::Relaxed), 1 + DEFAULT_QUEUE_CAPACITY);
-
-    exp.export(&make_msg(999_999, 999_999, "q", LoggerType::Info, "recovered")).unwrap();
-    drop(exp);
-    assert_eq!(lines.load(Ordering::Relaxed), 2 + DEFAULT_QUEUE_CAPACITY);
-
-    // Shutdown (Drop) while queue is saturated must block until space opens and drain all queued records.
-    let (e2_tx, e2_rx) = mpsc::channel();
-    let (r2_tx, r2_rx) = mpsc::channel();
-    let lines2 = Arc::new(AtomicUsize::new(0));
-    let exp2 = ConsoleExporter::with_writer(ExporterConfig::new(), GatedWriter { entered: Some(e2_tx), release: Some(r2_rx), lines: Arc::clone(&lines2) });
-    let mut release2_tx = Some(r2_tx);
-    exp2.export(&make_msg(1, 1, "q2", LoggerType::Info, "gate")).unwrap();
-    e2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    for i in 0..DEFAULT_QUEUE_CAPACITY {
-      exp2.export(&make_msg((i + 2) as u64, i as u64, "q2", LoggerType::Info, "fill")).unwrap();
-    }
-    let (drop_started_tx, drop_started_rx) = mpsc::sync_channel(1);
-    let (drop_done_tx, drop_done_rx) = mpsc::sync_channel(1);
-    let drop_thread = std::thread::spawn(move || {
-      drop_started_tx.send(()).unwrap();
-      drop(exp2);
-      drop_done_tx.send(()).unwrap();
-    });
-    drop_started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(drop_done_rx.recv_timeout(Duration::from_millis(30)), Err(mpsc::RecvTimeoutError::Timeout), "Drop must block while the queue is saturated");
-    assert_eq!(lines2.load(Ordering::Relaxed), 0, "gated writer must still be holding the worker before release");
-    release2_tx.take().unwrap().send(()).unwrap();
-    drop_done_rx.recv_timeout(Duration::from_secs(5)).expect("Drop must complete once writer is released");
-    drop_thread.join().unwrap();
-    assert_eq!(lines2.load(Ordering::Relaxed), 1 + DEFAULT_QUEUE_CAPACITY);
-
-    // Deterministic idle-drain flush without calling flush() or drop() (channel-synchronized, no polling).
-    struct NotifyFlushWriter {
-      buf: Arc<Mutex<Vec<u8>>>,
-      flushed: mpsc::SyncSender<()>,
-    }
-    impl Write for NotifyFlushWriter {
-      fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.buf.lock().unwrap().extend_from_slice(data);
-        Ok(data.len())
-      }
-      fn flush(&mut self) -> std::io::Result<()> {
-        let _ = self.flushed.try_send(());
-        Ok(())
-      }
-    }
-    let (flushed_tx, flushed_rx) = mpsc::sync_channel(1);
-    let idle_buf = Arc::new(Mutex::new(Vec::new()));
-    let idle_exp = ConsoleExporter::with_writer(ExporterConfig::new(), NotifyFlushWriter { buf: Arc::clone(&idle_buf), flushed: flushed_tx });
-    idle_exp.export(&make_msg(1, 1_700_000_000_000, "idle", LoggerType::Info, "persisted-on-idle")).unwrap();
-    flushed_rx.recv_timeout(Duration::from_secs(2)).expect("worker must flush on idle drain without explicit flush()");
-    assert!(SharedBuf::utf8(&idle_buf).contains("persisted-on-idle"));
+    // Smoke-check ConsoleExporter::with_config construction.
+    let cexp = ConsoleExporter::with_config(ExporterConfig::new());
+    assert_eq!(cexp.last_error(), None);
   }
 
   #[test]

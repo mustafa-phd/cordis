@@ -4,12 +4,11 @@
 pub mod cron {
   //! Zero-dependency bitmask cron parser and O(1) UTC next-run calculator (WASM-compatible).
 
-  use std::{fmt, str::FromStr, sync::Arc};
+  use std::{fmt, str::FromStr};
 
   use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
   const SECS_PER_DAY: i64 = 86_400;
-  const MAX_DST_CANDIDATES: usize = 100_000;
   pub const MIN_UTC_OFFSET_SECS: i32 = -43_200;
   pub const MAX_UTC_OFFSET_SECS: i32 = 50_400;
   pub const MAX_CRON_EXPR_BYTES: usize = 1024;
@@ -49,100 +48,6 @@ pub mod cron {
     }
   }
   impl std::error::Error for CronError {}
-
-  /// Calendar date and wall-clock time without a timezone offset.
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-  pub struct CivilDateTime {
-    pub year: i64,
-    pub month: u8,
-    pub day: u8,
-    pub hour: u8,
-    pub minute: u8,
-    pub second: u8,
-  }
-
-  /// Resolution of a local civil date-time to UTC offset(s) in seconds.
-  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-  pub enum LocalOffset {
-    /// Unambiguous local time with a single UTC offset in seconds.
-    Unique(i32),
-    /// Repeated local time during a fall-back transition, with the earlier and later UTC offsets in seconds.
-    Ambiguous { earlier: i32, later: i32 },
-    /// Non-existent local time during a spring-forward gap, with the UTC Unix timestamp (seconds) of the transition instant.
-    Skipped { transition_utc_secs: i64 },
-  }
-
-  /// Policy governing how DST spring-forward gaps and fall-back overlaps are resolved.
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-  pub enum DstPolicy {
-    /// Spring-forward skipped times fire at the transition instant; fall-back ambiguous times fire once at the earlier offset.
-    #[default]
-    ShiftEarlier,
-    /// Spring-forward skipped times fire at the transition instant; fall-back ambiguous times fire once at the later offset.
-    ShiftLater,
-    /// Spring-forward skipped times fire at the transition instant; fall-back ambiguous times fire on both occurrences.
-    ShiftBoth,
-    /// Spring-forward skipped times are skipped; fall-back ambiguous times fire once at the earlier offset.
-    SkipEarlier,
-    /// Spring-forward skipped times are skipped; fall-back ambiguous times fire once at the later offset.
-    SkipLater,
-    /// Spring-forward skipped times are skipped; fall-back ambiguous times fire on both occurrences.
-    SkipBoth,
-  }
-
-  /// Zero-dependency timezone offset resolver for DST-aware cron scheduling.
-  pub trait TzOffsetResolver {
-    /// Returns the UTC offset in seconds in effect at the given UTC Unix timestamp.
-    fn offset_at_utc(&self, utc_secs: i64) -> i32;
-    /// Resolves a local civil date-time to its UTC offset(s), or indicates a spring-forward gap.
-    fn resolve_local(&self, local: CivilDateTime) -> LocalOffset;
-  }
-
-  impl<T: TzOffsetResolver + ?Sized> TzOffsetResolver for &T {
-    fn offset_at_utc(&self, utc_secs: i64) -> i32 {
-      (**self).offset_at_utc(utc_secs)
-    }
-    fn resolve_local(&self, local: CivilDateTime) -> LocalOffset {
-      (**self).resolve_local(local)
-    }
-  }
-
-  impl<T: TzOffsetResolver + ?Sized> TzOffsetResolver for Arc<T> {
-    fn offset_at_utc(&self, utc_secs: i64) -> i32 {
-      (**self).offset_at_utc(utc_secs)
-    }
-    fn resolve_local(&self, local: CivilDateTime) -> LocalOffset {
-      (**self).resolve_local(local)
-    }
-  }
-
-  /// Built-in fixed UTC offset resolver with no DST transitions.
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-  pub struct FixedOffset(i32);
-
-  impl FixedOffset {
-    /// Creates a fixed UTC offset resolver validated against `MIN_UTC_OFFSET_SECS..=MAX_UTC_OFFSET_SECS`.
-    pub fn new(utc_offset_secs: i32) -> Result<Self, CronError> {
-      check_utc_offset(utc_offset_secs).map(Self)
-    }
-    /// UTC (`+00:00`).
-    pub const fn utc() -> Self {
-      Self(0)
-    }
-    /// Returns the fixed UTC offset in seconds.
-    pub const fn utc_offset_secs(self) -> i32 {
-      self.0
-    }
-  }
-
-  impl TzOffsetResolver for FixedOffset {
-    fn offset_at_utc(&self, _utc_secs: i64) -> i32 {
-      self.0
-    }
-    fn resolve_local(&self, _local: CivilDateTime) -> LocalOffset {
-      LocalOffset::Unique(self.0)
-    }
-  }
 
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub struct CronSchedule {
@@ -188,11 +93,9 @@ pub mod cron {
       Ok(Self { expression: trimmed.to_owned(), second, minute, dow_nth, hour, dom, utc_offset_secs: 0, month, dow, flags })
     }
     pub fn parse_with_offset(expr: &str, utc_offset_secs: i32) -> Result<Self, CronError> {
-      Self::parse(expr)?.with_utc_offset(utc_offset_secs)
-    }
-    pub fn with_utc_offset(mut self, utc_offset_secs: i32) -> Result<Self, CronError> {
-      self.utc_offset_secs = check_utc_offset(utc_offset_secs)?;
-      Ok(self)
+      let mut schedule = Self::parse(expr)?;
+      schedule.utc_offset_secs = check_utc_offset(utc_offset_secs)?;
+      Ok(schedule)
     }
     pub const fn utc_offset_secs(&self) -> i32 {
       self.utc_offset_secs
@@ -206,82 +109,6 @@ pub mod cron {
     }
     pub fn next_utc_millis_after(&self, after_unix_millis: i64) -> Option<i64> {
       self.next_utc_secs_after(after_unix_millis.div_euclid(1_000))?.checked_mul(1_000)
-    }
-    pub fn next_utc_secs_after_in<R: TzOffsetResolver + ?Sized>(&self, after_unix_secs: i64, resolver: &R, policy: DstPolicy) -> Option<i64> {
-      let off_now = valid_offset(resolver.offset_at_utc(after_unix_secs))?;
-      let local_after = after_unix_secs.checked_add(off_now)?;
-      let min_next_utc = after_unix_secs.checked_add(1);
-      let mut forward_best = None;
-      if let Some(mut cursor) = local_after.checked_add(1) {
-        for _ in 0..MAX_DST_CANDIDATES {
-          let Some(cand) = self.next_local_secs_at_or_after(cursor) else {
-            break;
-          };
-          match resolve_candidate(cand, after_unix_secs, resolver, policy) {
-            CandidateResult::Fire(utc) => {
-              forward_best = Some(utc);
-              break;
-            }
-            CandidateResult::Skip => {
-              let Some(next) = cand.checked_add(1) else {
-                break;
-              };
-              cursor = next;
-            }
-            CandidateResult::Invalid => return None,
-          }
-        }
-      }
-      if forward_best.is_some() && forward_best == min_next_utc {
-        return forward_best;
-      }
-      let mut min_off = off_now;
-      for delta in [3_600i64, 7_200, 86_400] {
-        if let Some(probe) = after_unix_secs.checked_add(delta)
-          && forward_best.is_none_or(|fb| probe < fb)
-        {
-          min_off = min_off.min(valid_offset(resolver.offset_at_utc(probe))?);
-        }
-      }
-      if let Some(fb) = forward_best
-        && let Some(probe) = fb.checked_sub(1)
-        && probe > after_unix_secs
-      {
-        min_off = min_off.min(valid_offset(resolver.offset_at_utc(probe))?);
-      }
-      let mut best = forward_best;
-      if min_off < off_now
-        && let Some(mut cursor) = min_next_utc.and_then(|t| t.checked_add(min_off))
-      {
-        for _ in 0..MAX_DST_CANDIDATES {
-          let Some(cand) = self.next_local_secs_at_or_after(cursor) else {
-            break;
-          };
-          if cand > local_after {
-            break;
-          }
-          match resolve_candidate(cand, after_unix_secs, resolver, policy) {
-            CandidateResult::Fire(utc) => {
-              if best.is_none_or(|b| utc < b) {
-                best = Some(utc);
-                if best == min_next_utc {
-                  break;
-                }
-              }
-            }
-            CandidateResult::Skip => {}
-            CandidateResult::Invalid => return None,
-          }
-          let Some(next) = cand.checked_add(1) else {
-            break;
-          };
-          cursor = next;
-        }
-      }
-      best
-    }
-    pub fn next_utc_millis_after_in<R: TzOffsetResolver + ?Sized>(&self, after_unix_millis: i64, resolver: &R, policy: DstPolicy) -> Option<i64> {
-      self.next_utc_secs_after_in(after_unix_millis.div_euclid(1_000), resolver, policy)?.checked_mul(1_000)
     }
     fn next_local_secs_at_or_after(&self, local_secs: i64) -> Option<i64> {
       let (days, h, m, s) = split_local(local_secs);
@@ -498,39 +325,6 @@ pub mod cron {
       .ok_or_else(|| CronError(format!("invalid token '{full}' in {field} field")))
   }
 
-  enum CandidateResult {
-    Fire(i64),
-    Skip,
-    Invalid,
-  }
-  fn valid_offset(off: i32) -> Option<i64> {
-    (MIN_UTC_OFFSET_SECS..=MAX_UTC_OFFSET_SECS).contains(&off).then(|| i64::from(off))
-  }
-  fn resolve_candidate<R: TzOffsetResolver + ?Sized>(local_secs: i64, after_unix_secs: i64, resolver: &R, policy: DstPolicy) -> CandidateResult {
-    let (days, hour, minute, second) = split_local(local_secs);
-    let (year, month, day) = civil_from_days(days);
-    let fire = |utc: i64| if utc > after_unix_secs { CandidateResult::Fire(utc) } else { CandidateResult::Skip };
-    let to_utc = |off: i32| valid_offset(off).and_then(|o| local_secs.checked_sub(o));
-    match resolver.resolve_local(CivilDateTime { year, month, day, hour, minute, second }) {
-      LocalOffset::Unique(off) => to_utc(off).map_or(CandidateResult::Invalid, fire),
-      LocalOffset::Ambiguous { earlier, later } => {
-        let (Some(u1), Some(u2)) = (to_utc(earlier), to_utc(later)) else {
-          return CandidateResult::Invalid;
-        };
-        let (u_early, u_late) = (u1.min(u2), u1.max(u2));
-        match policy {
-          DstPolicy::ShiftEarlier | DstPolicy::SkipEarlier => fire(u_early),
-          DstPolicy::ShiftLater | DstPolicy::SkipLater => fire(u_late),
-          DstPolicy::ShiftBoth | DstPolicy::SkipBoth => fire(if u_early > after_unix_secs { u_early } else { u_late }),
-        }
-      }
-      LocalOffset::Skipped { transition_utc_secs } => match policy {
-        DstPolicy::ShiftEarlier | DstPolicy::ShiftLater | DstPolicy::ShiftBoth => fire(transition_utc_secs),
-        DstPolicy::SkipEarlier | DstPolicy::SkipLater | DstPolicy::SkipBoth => CandidateResult::Skip,
-      },
-    }
-  }
-
   const fn valid_days(dim: u8) -> u32 {
     ((1u64 << (dim as u32 + 1)) - 2) as u32
   }
@@ -571,7 +365,7 @@ pub mod cron {
   }
 }
 
-pub use cron::{CivilDateTime, CronError, CronSchedule, DstPolicy, FixedOffset, LocalOffset, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS, TzOffsetResolver};
+pub use cron::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod runtime {
@@ -588,7 +382,7 @@ mod runtime {
   use tokio::sync::Notify;
   use tokio::time::{Instant, Sleep};
 
-  use crate::{CronSchedule, DstPolicy, TzOffsetResolver};
+  use crate::CronSchedule;
 
   const CRON_MAX_SLICE_MS: u64 = 30_000;
   const MAX_SLEEP_CHUNK: Duration = Duration::from_secs(30 * 86_400);
@@ -740,55 +534,6 @@ mod runtime {
     }
   }
 
-  fn cron_loop<N: FnMut(i64) -> Option<i64> + Send + 'static, W: Fn() -> i64 + Send + 'static, F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(
-    ctx: &Context, mut next_utc_ms: N, wall_clock: W, mut task: F,
-  ) -> TimerHandle {
-    if !is_context_live(ctx) {
-      return TimerHandle(None);
-    }
-    let (os_start, tokio_start, mut cursor_ms) = (std::time::Instant::now(), Instant::now(), wall_clock());
-    let now_ms = move || {
-      let lead = tokio_start.elapsed().checked_sub(os_start.elapsed()).map_or(0, |d| i64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(i64::MAX));
-      wall_clock().saturating_add(lead)
-    };
-    spawn_scoped(ctx, |ctx, state| async move {
-      let mut sleep = pin!(tokio::time::sleep_until(tokio_start));
-      while let Some(next_ms) = next_utc_ms(cursor_ms) {
-        while !state.is_cancelled() {
-          let rem = next_ms.saturating_sub(now_ms());
-          if rem <= 0 {
-            break;
-          }
-          let Some(d) = Instant::now().checked_add(Duration::from_millis((rem as u64).min(CRON_MAX_SLICE_MS))) else {
-            return std::future::pending().await;
-          };
-          sleep.as_mut().reset(d);
-          sleep.as_mut().await;
-        }
-        if state.is_cancelled() || !is_context_live(&ctx) {
-          return false;
-        }
-        let _ = run_guarded(&ctx, "timer cron", &mut task).await;
-        cursor_ms = next_ms.max(now_ms());
-      }
-      true
-    })
-  }
-
-  #[doc(hidden)]
-  pub fn cron_with_clock<W: Fn() -> i64 + Send + 'static, F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(
-    ctx: &Context, schedule: CronSchedule, wall_clock: W, task: F,
-  ) -> TimerHandle {
-    cron_loop(ctx, move |cursor_ms| schedule.next_utc_millis_after(cursor_ms), wall_clock, task)
-  }
-
-  #[doc(hidden)]
-  pub fn cron_in_tz_with_clock<R: TzOffsetResolver + Send + 'static, W: Fn() -> i64 + Send + 'static, F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(
-    ctx: &Context, schedule: CronSchedule, resolver: R, policy: DstPolicy, wall_clock: W, task: F,
-  ) -> TimerHandle {
-    cron_loop(ctx, move |cursor_ms| schedule.next_utc_millis_after_in(cursor_ms, &resolver, policy), wall_clock, task)
-  }
-
   /// Stateless `"std:timer"` service delegating to fiber-scoped Tokio timers.
   #[derive(Debug, Default, Clone, Copy)]
   pub struct TimerService;
@@ -823,14 +568,37 @@ mod runtime {
       })
     }
     /// Runs `task` on every firing instant matching `schedule` scoped to `ctx`, cancelling on fiber disposal.
-    pub fn cron_in<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, schedule: CronSchedule, task: F) -> TimerHandle {
-      cron_with_clock(ctx, schedule, || cordis_core::now_epoch_ms() as i64, task)
-    }
-    /// Runs `task` on every firing instant matching `schedule` in the timezone resolved by `resolver` under `policy`, scoped to `ctx`.
-    pub fn cron_in_tz<R: TzOffsetResolver + Send + 'static, F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(
-      &self, ctx: &Context, schedule: CronSchedule, resolver: R, policy: DstPolicy, task: F,
-    ) -> TimerHandle {
-      cron_in_tz_with_clock(ctx, schedule, resolver, policy, || cordis_core::now_epoch_ms() as i64, task)
+    pub fn cron_in<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, schedule: CronSchedule, mut task: F) -> TimerHandle {
+      if !is_context_live(ctx) {
+        return TimerHandle(None);
+      }
+      let (os_start, tokio_start, mut cursor_ms) = (std::time::Instant::now(), Instant::now(), cordis_core::now_epoch_ms() as i64);
+      let now_ms = move || {
+        let lead = tokio_start.elapsed().checked_sub(os_start.elapsed()).map_or(0, |d| i64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(i64::MAX));
+        (cordis_core::now_epoch_ms() as i64).saturating_add(lead)
+      };
+      spawn_scoped(ctx, |ctx, state| async move {
+        let mut sleep = pin!(tokio::time::sleep_until(tokio_start));
+        while let Some(next_ms) = schedule.next_utc_millis_after(cursor_ms) {
+          while !state.is_cancelled() {
+            let rem = next_ms.saturating_sub(now_ms());
+            if rem <= 0 {
+              break;
+            }
+            let Some(d) = Instant::now().checked_add(Duration::from_millis((rem as u64).min(CRON_MAX_SLICE_MS))) else {
+              return std::future::pending().await;
+            };
+            sleep.as_mut().reset(d);
+            sleep.as_mut().await;
+          }
+          if state.is_cancelled() || !is_context_live(&ctx) {
+            return false;
+          }
+          let _ = run_guarded(&ctx, "timer cron", &mut task).await;
+          cursor_ms = next_ms.max(now_ms());
+        }
+        true
+      })
     }
   }
   impl Service for TimerService {
@@ -841,6 +609,3 @@ mod runtime {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use runtime::{TimerHandle, TimerService};
-#[cfg(not(target_arch = "wasm32"))]
-#[doc(hidden)]
-pub use runtime::{cron_in_tz_with_clock, cron_with_clock};

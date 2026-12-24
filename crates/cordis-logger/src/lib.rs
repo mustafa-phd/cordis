@@ -196,9 +196,6 @@ impl Bindings {
     }
     Self { parent, overlay: items.into_boxed_slice() }
   }
-  pub fn parent_ptr_eq(&self, other: &Self) -> bool {
-    Arc::ptr_eq(&self.parent, &other.parent)
-  }
   pub fn get(&self, key: &str) -> Option<&LogValue> {
     if !self.overlay.is_empty()
       && let Ok(idx) = self.overlay.binary_search_by(|(k, _)| k.as_str().cmp(key))
@@ -292,10 +289,18 @@ impl<'de> Deserialize<'de> for Bindings {
   }
 }
 
+fn ser_arc_str<S: serde::Serializer>(s: &Arc<str>, ser: S) -> Result<S::Ok, S::Error> {
+  ser.serialize_str(s)
+}
+fn de_arc_str<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Arc<str>, D::Error> {
+  String::deserialize(de).map(Arc::from)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
   pub sn: u64,
   pub ts: u64,
+  #[serde(serialize_with = "ser_arc_str", deserialize_with = "de_arc_str")]
   pub name: Arc<str>,
   #[serde(rename = "type")]
   pub kind: LoggerType,
@@ -403,19 +408,12 @@ impl ExporterConfig {
     self.levels.get_or_insert_default().insert("default".into(), level);
     self
   }
-  fn apply_filter(map: &mut HashMap<String, u8>, filter: &LogLevelFilter) {
+  pub fn set_level_filter(&mut self, filter: &LogLevelFilter) {
+    let mut map = HashMap::with_capacity(filter.targets.len() + usize::from(filter.default_level.is_some()));
     if let Some(d) = filter.default_level {
       map.insert("default".into(), d);
     }
     map.extend(filter.targets().map(|(t, l)| (t.to_owned(), l)));
-  }
-  pub fn with_level_filter(mut self, filter: &LogLevelFilter) -> Self {
-    Self::apply_filter(self.levels.get_or_insert_default(), filter);
-    self
-  }
-  pub fn set_level_filter(&mut self, filter: &LogLevelFilter) {
-    let mut map = HashMap::with_capacity(filter.targets.len() + usize::from(filter.default_level.is_some()));
-    Self::apply_filter(&mut map, filter);
     self.levels = (!map.is_empty()).then_some(map);
   }
   pub fn with_format(mut self, format: OutputFormat) -> Self {
@@ -861,14 +859,6 @@ fn write_pretty(out: &mut impl fmt::Write, msg: &Message, timestamps: bool, ansi
     write_val(out, v);
   }
 }
-pub fn render_pretty(msg: &Message) -> String {
-  render_pretty_with(msg, true, false)
-}
-pub fn render_pretty_with(msg: &Message, timestamps: bool, ansi: bool) -> String {
-  let mut line = String::with_capacity(64 + msg.name.len() + msg.args.len() * 16);
-  write_pretty(&mut line, msg, timestamps, ansi);
-  line
-}
 #[derive(Debug, Clone, Copy)]
 struct FormatOptions {
   format: OutputFormat,
@@ -1196,57 +1186,29 @@ mod native {
       }
     }
   }
-  enum ConsoleBackendInner {
-    Stdio { wrote: AtomicBool },
-    Custom(LazyWorker<Box<dyn Write + Send>>),
+  pub(super) struct ConsoleBackend {
+    wrote: AtomicBool,
   }
-  pub(super) struct ConsoleBackend(ConsoleBackendInner);
   impl ConsoleBackend {
     pub(super) fn stdio() -> Self {
-      Self(ConsoleBackendInner::Stdio { wrote: AtomicBool::new(false) })
-    }
-    pub(super) fn custom(writer: Box<dyn Write + Send>) -> Self {
-      Self(ConsoleBackendInner::Custom(LazyWorker::new("cordis-writer", "console exporter", writer)))
+      Self { wrote: AtomicBool::new(false) }
     }
     pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
-      match &self.0 {
-        ConsoleBackendInner::Stdio { wrote } => {
-          validate_for_slot(opts.format, msg, last_error)?;
-          if !wrote.load(Ordering::Relaxed) {
-            wrote.store(true, Ordering::Release);
-          }
-          send_record(stdio_worker(), msg, opts, Arc::clone(last_error), last_error, "console exporter")
-        }
-        ConsoleBackendInner::Custom(worker) => worker.write_record(
-          msg,
-          opts,
-          last_error,
-          |writer, dirty, _, buf| {
-            let res = writer.write_all(buf).map_err(|e| e.to_string());
-            *dirty = res.is_ok();
-            res
-          },
-          |writer| writer.flush(),
-        ),
+      validate_for_slot(opts.format, msg, last_error)?;
+      if !self.wrote.load(Ordering::Relaxed) {
+        self.wrote.store(true, Ordering::Release);
       }
+      send_record(stdio_worker(), msg, opts, Arc::clone(last_error), last_error, "console exporter")
     }
     pub(super) fn flush(&self) {
-      match &self.0 {
-        ConsoleBackendInner::Stdio { wrote } => {
-          if wrote.load(Ordering::Acquire)
-            && let Some(Ok(w)) = STDIO_WORKER.get()
-          {
-            w.flush_blocking();
-          }
-        }
-        ConsoleBackendInner::Custom(worker) => worker.flush(),
+      if self.wrote.load(Ordering::Acquire)
+        && let Some(Ok(w)) = STDIO_WORKER.get()
+      {
+        w.flush_blocking();
       }
     }
     pub(super) fn shutdown(&self) {
-      match &self.0 {
-        ConsoleBackendInner::Stdio { .. } => self.flush(),
-        ConsoleBackendInner::Custom(worker) => worker.shutdown(),
-      }
+      self.flush();
     }
   }
   fn utc_date(days: u64) -> String {
@@ -1492,10 +1454,6 @@ impl ConsoleExporter {
   }
   pub fn with_config(config: ExporterConfig) -> Self {
     Self { config, backend: native::ConsoleBackend::stdio(), last_error: Arc::default() }
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn with_writer<W: std::io::Write + Send + 'static>(config: ExporterConfig, writer: W) -> Self {
-    Self { config, backend: native::ConsoleBackend::custom(Box::new(writer)), last_error: Arc::default() }
   }
   pub fn last_error(&self) -> Option<String> {
     self.last_error.get()
