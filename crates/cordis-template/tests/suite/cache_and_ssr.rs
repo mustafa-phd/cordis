@@ -734,3 +734,73 @@ fn template_cache_o1_reattachment_and_consistent_read_snapshots() {
   }
   assert_eq!(svc.render("root.cordis", &HashMap::new()).unwrap().html, "<div data-v=\"v200\"><span>v200</span></div>");
 }
+
+#[test]
+fn template_service_render_permit_config_accessors_and_overloaded_redaction() {
+  use std::time::Duration;
+
+  let default_svc = TemplateService::new();
+  assert_eq!(default_svc.max_concurrent_renders(), cordis_template::DEFAULT_MAX_CONCURRENT_RENDERS);
+  assert_eq!(default_svc.render_permit_timeout(), cordis_template::DEFAULT_RENDER_PERMIT_TIMEOUT);
+
+  let clamped = TemplateService::with_config(TemplateConfig { max_concurrent_renders: 0, render_permit_timeout: Duration::ZERO, ..Default::default() });
+  assert_eq!(clamped.max_concurrent_renders(), 1);
+  assert_eq!(clamped.render_permit_timeout(), Duration::ZERO);
+
+  let custom = TemplateService::with_config(TemplateConfig { max_concurrent_renders: 4, render_permit_timeout: Duration::from_millis(750), ..Default::default() });
+  assert_eq!(custom.max_concurrent_renders(), 4);
+  assert_eq!(custom.render_permit_timeout(), Duration::from_millis(750));
+
+  assert_eq!(TemplateError::Overloaded.redacted_message(), "TEMPLATE_OVERLOADED");
+  assert_eq!(TemplateError::Overloaded.to_string(), "TEMPLATE_OVERLOADED");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn template_service_acquire_render_permit_zero_timeout_fails_fast() {
+  use std::time::Duration;
+
+  let svc = TemplateService::with_config(TemplateConfig { max_concurrent_renders: 2, render_permit_timeout: Duration::ZERO, ..Default::default() });
+  let p1 = svc.acquire_render_permit().await.expect("first permit must succeed");
+  let p2 = svc.acquire_render_permit().await.expect("second permit must succeed");
+
+  let err = svc.acquire_render_permit().await.expect_err("saturated semaphore with zero timeout must fail fast");
+  assert_eq!(err, TemplateError::Overloaded);
+  assert_eq!(err.redacted_message(), "TEMPLATE_OVERLOADED");
+
+  drop(p1);
+  let p3 = svc.acquire_render_permit().await.expect("releasing a permit must allow immediate acquisition");
+  drop((p2, p3));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn template_service_acquire_render_permit_timeout_and_release() {
+  use std::time::Duration;
+
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::from_secs(5), ..Default::default() }));
+
+  // 1. Saturation past non-zero render_permit_timeout returns TEMPLATE_OVERLOADED
+  let held = svc.acquire_render_permit().await.expect("initial permit must succeed");
+  let err = svc.acquire_render_permit().await.expect_err("saturated permit must time out with TEMPLATE_OVERLOADED");
+  assert_eq!(err, TemplateError::Overloaded);
+  assert_eq!(err.redacted_message(), "TEMPLATE_OVERLOADED");
+
+  // 2. Queued waiter succeeds once held permit is released before timeout
+  let started = Arc::new(tokio::sync::Notify::new());
+  let waiter = tokio::spawn({
+    let svc = Arc::clone(&svc);
+    let started = Arc::clone(&started);
+    async move {
+      started.notify_one();
+      svc.acquire_render_permit().await
+    }
+  });
+  started.notified().await;
+  tokio::time::advance(Duration::from_millis(10)).await;
+  assert!(!waiter.is_finished(), "waiter must remain queued while permit is held");
+
+  drop(held);
+  let acquired = waiter.await.expect("waiter task must not panic").expect("waiter must acquire permit once released");
+  drop(acquired);
+}
