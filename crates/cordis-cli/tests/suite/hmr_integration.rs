@@ -2016,3 +2016,84 @@ async fn declarative_hmr_binds_template_registry_and_deduplicates_registry_refs_
   watcher.dispose();
   let _ = hmr_fiber.dispose().await;
 }
+
+#[cfg(feature = "builder")]
+#[tokio::test]
+async fn dev_rebuild_sync_hmr_preserves_reload_context_overrides_confinement_and_injections() {
+  use cordis_cli::builder::sync_hmr_wasm_plugins;
+  use cordis_cli::runtime::include::{ComponentMap, Include, IncludeConfig};
+  use cordis_fs::{Fs, LocalFs};
+  use cordis_integrity::MlDsa65Keypair;
+  use cordis_package_wasm::{WasmPluginManifest, WasmTrustPolicy, encode_postcard, sign_wasm_artifact};
+  use std::collections::HashMap;
+  use url::Url;
+
+  let dir = TempDir::new("hmr-dev-rebuild-context");
+  let wasm_path = dir.path().join("plug.wasm");
+  let sidecar_path = dir.path().join("plug.wasm.postcard");
+  std::fs::write(&wasm_path, build_static_plugin_wasm(b"v1", b"ev1")).unwrap();
+  std::fs::write(
+    dir.path().join("cordis.yml"),
+    r#"- id: plug
+  name: ./plug.wasm
+  inject:
+    - std:custom
+  events:
+    - ev1
+    - ev2
+  config:
+    mode: dev
+"#,
+  )
+  .unwrap();
+
+  let ctx = Context::new();
+  let _prov = ctx.provide_named("std:custom", Arc::new(99u32)).expect("provide std:custom");
+  let fs = Fs::new();
+  let _mount = fs.mount("file://", Arc::new(LocalFs::new())).unwrap();
+
+  let mut preloaded = HashMap::new();
+  let mut cli_man = WasmPluginManifest::new("plug");
+  cli_man.allowed_events.insert("ev_cli".into());
+  preloaded.insert("plug".to_owned(), cli_man);
+
+  let loader =
+    WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_inject(["std:custom", "std:extra"]).with_allowed_events(["ev1", "ev2", "ev_cli"]);
+  let icfg = IncludeConfig { path: Url::from_file_path(dir.path().join("cordis.yml")).unwrap().to_string(), wasm_manifests: preloaded, ..Default::default() };
+  let inc = Include::start_with_wasm_loader(ctx.clone(), fs, icfg, ComponentMap::new(), loader.clone()).await.expect("start include");
+  inc.settle().await.expect("settle include");
+
+  // Simulate dev-mode rebuild registration via `sync_hmr_wasm_plugins` on an `Hmr` instance
+  // that did not yet track this plugin.
+  let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
+  assert!(hmr.get_component(&wasm_path).is_none());
+  sync_hmr_wasm_plugins(&hmr, &inc.wasm_plugins());
+  assert!(hmr.get_component(&wasm_path).is_some(), "sync_hmr_wasm_plugins must register newly built plugin");
+
+  // Calling `sync_hmr_wasm_plugins` again is a no-op for already-registered plugins.
+  sync_hmr_wasm_plugins(&hmr, &inc.wasm_plugins());
+
+  // 1. Overwrite WASM binary and reload -> inline `events` overrides and `inject` dependencies must survive.
+  std::fs::write(&wasm_path, build_static_plugin_wasm(b"v2", b"ev2")).unwrap();
+  let ev = hmr.reload_path(&wasm_path).await;
+  assert!(matches!(ev, ReloadEvent::Reloaded { .. }), "expected Reloaded after dev rebuild sync, got: {ev:?}");
+  let comp_v2 = hmr.get_component(&wasm_path).unwrap();
+  assert!(comp_v2.inject_deps().contains("std:custom"), "dev rebuild HMR registration must retain declared inject deps across reloads");
+  let man_v2 = hmr.manifest(&wasm_path).unwrap();
+  assert!(man_v2.allowed_events.contains("ev1") && man_v2.allowed_events.contains("ev2"), "dev rebuild HMR registration must retain inline manifest event overrides across reloads");
+
+  // 2. Conflicting signed sidecar on disk must be rejected by the retained preloaded-manifest / sidecar confinement context.
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let mut signed_sc = WasmPluginManifest::new("plug");
+  signed_sc.allowed_events.insert("ev1".into());
+  let wasm_v2_bytes = std::fs::read(&wasm_path).unwrap();
+  signed_sc.signature = Some(sign_wasm_artifact(kp.secret_key(), &wasm_v2_bytes, Some(signed_sc.name.clone()), Some(&signed_sc)).unwrap());
+  std::fs::write(&sidecar_path, encode_postcard(&signed_sc).unwrap()).unwrap();
+  let ev_signed = hmr.reload_path(&wasm_path).await;
+  assert!(matches!(ev_signed, ReloadEvent::Failed { .. }), "retained reload context must reject conflicting signed sidecar on reload, got: {ev_signed:?}");
+  assert_eq!(hmr.manifest(&wasm_path).unwrap().allowed_events, man_v2.allowed_events, "failed reload must preserve prior manifest");
+
+  hmr.dispose();
+  inc.dispose().await.unwrap();
+  ctx.fiber().dispose().await.unwrap();
+}

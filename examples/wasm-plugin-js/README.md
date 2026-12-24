@@ -20,7 +20,7 @@ npm run build
 
 ## Using with `cordis build` and `cordis dev`
 
-Configure a custom `build` command and `watch_extensions` in `cordis.yml`:
+Configure a custom `build` command and `watch_extensions` in `cordis.yml` (the built-in `toolchain:` presets in `cordis-cli` are `auto` and `rust`):
 
 ```yaml
 - id: wasm-plugin-js

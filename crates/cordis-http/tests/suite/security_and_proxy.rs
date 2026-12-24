@@ -2598,7 +2598,8 @@ mod proxy {
     assert_eq!(http.request("http://evict.test/a", RequestConfig::new().proxy(pa.clone())).await.unwrap().text().await.unwrap(), "proxy-a");
     assert_eq!(http.request("http://evict.test/b", RequestConfig::new().proxy(pb.clone())).await.unwrap().text().await.unwrap(), "proxy-b");
 
-    let eof_a = proxy_a.eof_notify.notified();
+    let mut eof_a = std::pin::pin!(proxy_a.eof_notify.notified());
+    eof_a.as_mut().enable();
     assert_eq!(http.request("http://evict.test/c", RequestConfig::new().proxy(pc)).await.unwrap().text().await.unwrap(), "proxy-c");
     tokio::time::timeout(Duration::from_secs(2), eof_a).await.expect("evicting pooled proxy client A must close its idle keep-alive socket");
 
@@ -3056,6 +3057,65 @@ mod proxy {
     assert!(conflict_err.message().contains("conflicting Transfer-Encoding and Content-Length"), "unexpected error: {conflict_err}");
 
     assert_eq!(srv.accepted_conns(), 0, "all invalid/smuggled header requests must be rejected before dialing");
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn request_header_validators_reject_crlf_null_host_override_and_hop_by_hop_smuggling() {
+    let _tls_guard = tls_cache_read_guard().await;
+    let srv = crate::common::spawn_http_server(|_req| async { (200, Vec::new(), b"should-not-reach".to_vec()) }).await;
+    let (ctx, http) = crate::common::single_worker_http(HttpConfig::default());
+
+    // 1. CRLF injection, null bytes, C0 controls, DEL, and invalid header names fail closed before dialing.
+    for (name, val) in [
+      ("X-Test", "ok\r\nX-Injected: evil"),
+      ("X-Test", "ok\nX-Injected: evil"),
+      ("X-Test", "ok\rX-Injected: evil"),
+      ("X-Test", "bad\0null"),
+      ("X-Test", "bad\x7fdel"),
+      ("X-Test", "bad\x0bvt"),
+      ("Bad Name", "val"),
+      ("Bad:Name", "val"),
+      ("Bad\r\nName", "val"),
+      ("Bad\0Name", "val"),
+      ("", "val"),
+    ] {
+      let err = http.get(srv.url_for("/hdr")).header(name, val).send().await.expect_err(&format!("must reject header ({name:?}, {val:?})"));
+      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError for ({name:?}, {val:?})");
+    }
+
+    // 2. Malicious Host override headers (empty, whitespace, path/query/fragment/userinfo injection) fail closed.
+    for bad_host in ["", "evil.com/path", "evil.com?q=1", "evil.com#frag", "user@evil.com", "evil.com host2", "evil.com\r\nX-Smuggled: 1"] {
+      let err = http.get(srv.url_for("/host")).header("Host", bad_host).send().await.expect_err(&format!("must reject Host override {bad_host:?}"));
+      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError for Host: {bad_host:?}");
+    }
+
+    // 3. Forbidden / unsupported hop-by-hop Transfer-Encoding values and CL+TE request smuggling fail closed.
+    for bad_te in ["", "gzip", "identity", "chunked, chunked", "gzip, chunked", "chunked, deflate"] {
+      let err = http.post(srv.url_for("/te")).header("Transfer-Encoding", bad_te).body("abc").send().await.expect_err(&format!("must reject Transfer-Encoding: {bad_te:?}"));
+      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError for Transfer-Encoding: {bad_te:?}");
+    }
+    let dup_te = http
+      .post(srv.url_for("/dup-te"))
+      .header("Transfer-Encoding", "chunked")
+      .append_header("Transfer-Encoding", "chunked")
+      .body("abc")
+      .send()
+      .await
+      .expect_err("must reject duplicate Transfer-Encoding");
+    assert_eq!(dup_te.code(), Some(HttpErrorCode::ConfigError));
+
+    let smuggle = http
+      .post(srv.url_for("/smuggle"))
+      .header("Transfer-Encoding", "chunked")
+      .header("Content-Length", "3")
+      .body("abc")
+      .send()
+      .await
+      .expect_err("must reject conflicting Transfer-Encoding + Content-Length");
+    assert_eq!(smuggle.code(), Some(HttpErrorCode::ConfigError));
+
+    assert_eq!(srv.accepted_conns(), 0, "all rejected header cases must fail before dialing upstream");
     ctx.fiber().dispose().await.unwrap();
   }
 }

@@ -481,6 +481,9 @@ pub struct ResolvedRetryPolicy {
 }
 impl ResolvedRetryPolicy {
   pub fn allows_method(&self, m: &str) -> bool {
+    if !m.bytes().any(|b| b.is_ascii_lowercase()) {
+      return self.methods.contains(m);
+    }
     if m.len() <= 16 && m.is_ascii() {
       let mut buf = [0u8; 16];
       for (dst, &b) in buf.iter_mut().zip(m.as_bytes()) {
@@ -490,7 +493,7 @@ impl ResolvedRetryPolicy {
         return self.methods.contains(s);
       }
     }
-    self.methods.contains(&m.to_ascii_uppercase())
+    self.methods.iter().any(|allowed| allowed.eq_ignore_ascii_case(m))
   }
   pub fn allows_status(&self, s: u16) -> bool {
     self.status_codes.contains(&s)
@@ -518,9 +521,9 @@ pub fn compute_backoff_delay_with_random(p: &ResolvedRetryPolicy, attempt: u32, 
   let raw = (p.delay.as_millis() as f64 * p.backoff_factor.powi(attempt.min(30) as i32)).min(p.max_delay.as_millis() as f64);
   Duration::from_millis((if p.jitter { raw * (0.5 + 0.5 * rand.clamp(0.0, 1.0)) } else { raw }).max(0.0) as u64)
 }
-fn next_entropy_hash() -> blake3::Hash {
+fn next_entropy_hash() -> cordis_integrity::Blake3Hash {
   static SEQ: AtomicU64 = AtomicU64::new(1);
-  let mut h = blake3::Hasher::new();
+  let mut h = cordis_integrity::Blake3Hasher::new();
   h.update(b"cordis-http:entropy:v1").update(&SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
   #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
   if let Ok(d) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
@@ -586,7 +589,7 @@ impl ResolvedProxy {
     Ok(Self { host: normalize_hostname(raw_host), port: parsed.port_or_known_default().unwrap_or(80), authorization, sanitized_url: sanitize_parsed_url(&parsed) })
   }
   pub fn auth_digest(&self) -> Option<[u8; 32]> {
-    self.authorization.as_deref().map(|a| *blake3::hash(a.as_bytes()).as_bytes())
+    self.authorization.as_deref().map(|a| *cordis_integrity::blake3_hash(a.as_bytes()).as_bytes())
   }
 }
 
@@ -685,15 +688,37 @@ fn host_matches_domain(host: &str, domain: &str) -> bool {
   host.eq_ignore_ascii_case(domain) || (host.len() > domain.len() && host.as_bytes()[host.len() - domain.len() - 1] == b'.' && host[host.len() - domain.len()..].eq_ignore_ascii_case(domain))
 }
 fn matches_no_proxy_rules(rules: &[NoProxyRule], url: &Url) -> bool {
-  let Some(raw_host) = url.host_str() else { return false };
-  let host = normalize_hostname_cow(raw_host);
-  let (target_port, target_ip) = (url.port_or_known_default(), host.parse::<IpAddr>().ok().map(normalize_ip));
+  let target_port = url.port_or_known_default();
+  let (target_ip, domain_host) = match url.host() {
+    Some(url::Host::Ipv4(v4)) => (Some(IpAddr::V4(v4)), None),
+    Some(url::Host::Ipv6(v6)) => (Some(normalize_ip(IpAddr::V6(v6))), None),
+    Some(url::Host::Domain(raw)) => (None, Some(security::normalize_hostname_cow(raw))),
+    None => return false,
+  };
   rules.iter().any(|rule| match rule {
     NoProxyRule::Wildcard => true,
     NoProxyRule::Cidr(range) => target_ip.is_some_and(|ip| range.contains(ip)),
     NoProxyRule::Ip(ip, port) => port.is_none_or(|p| Some(p) == target_port) && target_ip == Some(*ip),
-    NoProxyRule::Domain(dom, port) => port.is_none_or(|p| Some(p) == target_port) && host_matches_domain(&host, dom),
+    NoProxyRule::Domain(dom, port) => port.is_none_or(|p| Some(p) == target_port) && domain_host.as_deref().is_some_and(|h| host_matches_domain(h, dom)),
   })
+}
+
+struct CompiledProxy {
+  http: Option<ResolvedProxy>,
+  https: Option<ResolvedProxy>,
+  no_proxy: Arc<[NoProxyRule]>,
+}
+impl CompiledProxy {
+  fn resolve_for(&self, url: &Url) -> Option<ResolvedProxy> {
+    if !self.no_proxy.is_empty() && matches_no_proxy_rules(&self.no_proxy, url) {
+      return None;
+    }
+    match url.scheme() {
+      "http" => self.http.clone(),
+      "https" => self.https.clone(),
+      _ => None,
+    }
+  }
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -736,12 +761,11 @@ impl ProxyConfig {
     Self { http_proxy: pick("HTTP_PROXY", "http_proxy"), https_proxy: pick("HTTPS_PROXY", "https_proxy"), all_proxy: pick("ALL_PROXY", "all_proxy"), no_proxy: pick("NO_PROXY", "no_proxy") }
   }
   pub fn resolve_for(&self, url: &Url) -> Result<Option<ResolvedProxy>, HttpError> {
-    let parsed = self.no_proxy.as_deref().map(parse_no_proxy_rules).transpose().map_err(HttpError::config_error)?;
-    self.resolve_for_with_rules(url, parsed.as_deref())
-  }
-  fn resolve_for_with_rules(&self, url: &Url, no_proxy: Option<&[NoProxyRule]>) -> Result<Option<ResolvedProxy>, HttpError> {
-    if no_proxy.is_some_and(|rules| matches_no_proxy_rules(rules, url)) {
-      return Ok(None);
+    if let Some(np) = self.no_proxy.as_deref() {
+      let rules = parse_no_proxy_rules(np).map_err(HttpError::config_error)?;
+      if matches_no_proxy_rules(&rules, url) {
+        return Ok(None);
+      }
     }
     let sel = match url.scheme() {
       "http" => self.http_proxy.as_deref().or(self.all_proxy.as_deref()),
@@ -1013,7 +1037,7 @@ fn validate_retry_config(r: &RetryConfig) -> Result<(), ConfigValidationError> {
   }
   Ok(())
 }
-fn validate_http_config_non_tls(config: &HttpConfig) -> Result<Option<Arc<[NoProxyRule]>>, ConfigValidationError> {
+fn validate_http_config_non_tls(config: &HttpConfig) -> Result<Option<Arc<CompiledProxy>>, ConfigValidationError> {
   let ve = |path: String, message: &str| Err(ConfigValidationError { path, message: message.into() });
   if let Some(base) = &config.base_url
     && !Url::parse(base).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
@@ -1033,18 +1057,21 @@ fn validate_http_config_non_tls(config: &HttpConfig) -> Result<Option<Arc<[NoPro
   if let Some(r) = &config.retry {
     validate_retry_config(r)?;
   }
-  let mut no_proxy = None;
+  let mut compiled_proxy = None;
   if let Some(p) = &config.proxy {
-    for (path, raw) in [("proxy.http_proxy", &p.http_proxy), ("proxy.https_proxy", &p.https_proxy), ("proxy.all_proxy", &p.all_proxy)] {
-      if let Some(s) = raw {
-        ResolvedProxy::from_url(s).map_err(|e| ConfigValidationError { path: path.into(), message: e.message().to_owned() })?;
-      }
-    }
-    if let Some(np) = &p.no_proxy {
-      no_proxy = Some(parse_no_proxy_rules(np).map_err(|message| ConfigValidationError { path: "proxy.no_proxy".into(), message })?);
-    }
+    let parse_p = |path: &str, raw: &Option<String>| -> Result<Option<ResolvedProxy>, ConfigValidationError> {
+      raw.as_deref().map(|s| ResolvedProxy::from_url(s).map_err(|e| ConfigValidationError { path: path.into(), message: e.message().to_owned() })).transpose()
+    };
+    let http_p = parse_p("proxy.http_proxy", &p.http_proxy)?;
+    let https_p = parse_p("proxy.https_proxy", &p.https_proxy)?;
+    let all_p = parse_p("proxy.all_proxy", &p.all_proxy)?;
+    let no_proxy = match &p.no_proxy {
+      Some(np) => parse_no_proxy_rules(np).map_err(|message| ConfigValidationError { path: "proxy.no_proxy".into(), message })?,
+      None => Arc::from([]),
+    };
+    compiled_proxy = Some(Arc::new(CompiledProxy { http: http_p.or_else(|| all_p.clone()), https: https_p.or(all_p), no_proxy }));
   }
-  Ok(no_proxy)
+  Ok(compiled_proxy)
 }
 pub fn validate_http_config(config: &HttpConfig) -> Result<(), ConfigValidationError> {
   validate_http_config_non_tls(config)?;
@@ -2731,15 +2758,6 @@ impl EventKey for HttpFetchEvent {
   type Output = Result<HttpResponse, HttpError>;
 }
 
-fn hex_nibble(b: u8) -> u8 {
-  match b {
-    b'0'..=b'9' => b - b'0',
-    b'a'..=b'f' => b - b'a' + 10,
-    b'A'..=b'F' => b - b'A' + 10,
-    _ => 0,
-  }
-}
-
 fn decode_data_url_base64(data: &str, max: Option<usize>, keep_body: bool) -> Result<Bytes, HttpError> {
   let (mut non_ws, mut last2, mut last1) = (0usize, 0u8, 0u8);
   for &b in data.as_bytes() {
@@ -2806,47 +2824,8 @@ fn decode_data_url_percent(data: &str, max: Option<usize>, keep_body: bool) -> R
   if escapes == 0 {
     return Ok(if keep_body { Bytes::copy_from_slice(b) } else { Bytes::new() });
   }
-  let mut out = if keep_body { Vec::with_capacity(decoded_len) } else { Vec::new() };
-  let mut buf = [0u8; 4096];
-  let (mut pos, mut len) = (0usize, 0usize);
-  while pos < b.len() {
-    buf[len] = if b[pos] == b'%' {
-      let v = (hex_nibble(b[pos + 1]) << 4) | hex_nibble(b[pos + 2]);
-      pos += 3;
-      v
-    } else {
-      let v = b[pos];
-      pos += 1;
-      v
-    };
-    len += 1;
-    if len == buf.len() {
-      match std::str::from_utf8(&buf[..len]) {
-        Ok(_) => {
-          if keep_body {
-            out.extend_from_slice(&buf[..len]);
-          }
-          len = 0;
-        }
-        Err(e) if e.error_len().is_none() => {
-          let valid = e.valid_up_to();
-          if keep_body {
-            out.extend_from_slice(&buf[..valid]);
-          }
-          buf.copy_within(valid..len, 0);
-          len -= valid;
-        }
-        Err(_) => return Err(HttpError::decode_error("invalid percent-encoding: invalid UTF-8")),
-      }
-    }
-  }
-  if len > 0 {
-    std::str::from_utf8(&buf[..len]).map_err(|_| HttpError::decode_error("invalid percent-encoding: invalid UTF-8"))?;
-    if keep_body {
-      out.extend_from_slice(&buf[..len]);
-    }
-  }
-  Ok(Bytes::from(out))
+  let decoded = percent_encoding::percent_decode_str(data).decode_utf8().map_err(|_| HttpError::decode_error("invalid percent-encoding: invalid UTF-8"))?;
+  Ok(if keep_body { Bytes::from(decoded.into_owned().into_bytes()) } else { Bytes::new() })
 }
 
 pub fn handle_data_url(url: &Url, init: &FetchInit) -> Result<Option<HttpResponse>, HttpError> {
@@ -2933,8 +2912,7 @@ struct EffectiveRequest<'a> {
   auto_dec: bool,
   retry_policy: Option<Arc<ResolvedRetryPolicy>>,
   tls: Option<Arc<HttpTlsConfig>>,
-  proxy: Option<Arc<ProxyConfig>>,
-  no_proxy: Option<Arc<[NoProxyRule]>>,
+  proxy: Option<Arc<CompiledProxy>>,
 }
 
 struct CompiledConfig {
@@ -2944,12 +2922,11 @@ struct CompiledConfig {
   auto_dec: bool,
   retry_policy: Option<Arc<ResolvedRetryPolicy>>,
   tls: Option<Arc<HttpTlsConfig>>,
-  proxy: Option<Arc<ProxyConfig>>,
-  no_proxy: Option<Arc<[NoProxyRule]>>,
+  proxy: Option<Arc<CompiledProxy>>,
 }
 impl CompiledConfig {
   fn compile_raw(config: HttpConfig) -> Result<Self, ConfigValidationError> {
-    let no_proxy = validate_http_config_non_tls(&config)?;
+    let proxy = validate_http_config_non_tls(&config)?;
     if let Some(t) = config.tls.as_ref() {
       validate_tls(t)?;
     }
@@ -2963,8 +2940,8 @@ impl CompiledConfig {
       headers.clone()
     };
     let retry_policy = config.retry.as_ref().filter(|r| r.max_retries.unwrap_or(0) > 0).map(|r| Arc::new(resolve_retry_policy(r)));
-    let (tls, proxy) = (config.tls.clone().map(Arc::new), config.proxy.clone().map(Arc::new));
-    Ok(Self { config, headers, headers_auto_dec, auto_dec, retry_policy, tls, proxy, no_proxy })
+    let tls = config.tls.clone().map(Arc::new);
+    Ok(Self { config, headers, headers_auto_dec, auto_dec, retry_policy, tls, proxy })
   }
   fn compile(config: HttpConfig) -> Result<Arc<Self>, ConfigValidationError> {
     Self::compile_raw(config).map(Arc::new)
@@ -3007,8 +2984,7 @@ struct HopPolicy {
 }
 
 struct HopCtx {
-  proxy: Option<Arc<ProxyConfig>>,
-  no_proxy: Option<Arc<[NoProxyRule]>>,
+  proxy: Option<Arc<CompiledProxy>>,
   on_redirect: Option<RedirectHook>,
   policy: HopPolicy,
 }
@@ -3110,10 +3086,9 @@ impl Http {
         retry_policy: base.retry_policy.as_ref().map(Arc::clone),
         tls: base.tls.as_ref().map(Arc::clone),
         proxy: base.proxy.as_ref().map(Arc::clone),
-        no_proxy: base.no_proxy.as_ref().map(Arc::clone),
       }),
       Ok(base) => {
-        let ov_no_proxy = validate_http_config_non_tls(&ov).map_err(|e| HttpError::config_error(e.to_string()))?;
+        let ov_proxy = validate_http_config_non_tls(&ov).map_err(|e| HttpError::config_error(e.to_string()))?;
         let has_ov_retry = ov.retry.is_some();
         let merged = base.config.merge(&ov);
         if base.config.retry.is_some()
@@ -3143,13 +3118,13 @@ impl Http {
           }
           (headers, auto_dec)
         };
-        let (proxy, no_proxy) = if let Some(p) = ov.proxy { (Some(Arc::new(p)), ov_no_proxy) } else { (base.proxy.as_ref().map(Arc::clone), base.no_proxy.as_ref().map(Arc::clone)) };
-        Ok(EffectiveRequest { config: Cow::Owned(merged), headers, auto_dec, retry_policy, tls, proxy, no_proxy })
+        let proxy = if ov.proxy.is_some() { ov_proxy } else { base.proxy.as_ref().map(Arc::clone) };
+        Ok(EffectiveRequest { config: Cow::Owned(merged), headers, auto_dec, retry_policy, tls, proxy })
       }
       Err(err) if ov.is_empty() => Err(HttpError::config_error(err.to_string())),
       Err(_) => {
         let c = CompiledConfig::compile_raw(cordis_core::Service::resolve_intercept(self, &self.ctx).merge(&ov)).map_err(|e| HttpError::config_error(e.to_string()))?;
-        Ok(EffectiveRequest { config: Cow::Owned(c.config), headers: c.headers_auto_dec, auto_dec: c.auto_dec, retry_policy: c.retry_policy, tls: c.tls, proxy: c.proxy, no_proxy: c.no_proxy })
+        Ok(EffectiveRequest { config: Cow::Owned(c.config), headers: c.headers_auto_dec, auto_dec: c.auto_dec, retry_policy: c.retry_policy, tls: c.tls, proxy: c.proxy })
       }
     }
   }
@@ -3165,7 +3140,7 @@ impl Http {
     if req_cfg.allow_loopback && req_cfg.config.allow_loopback.is_none() {
       req_cfg.config.allow_loopback = Some(true);
     }
-    let EffectiveRequest { config: eff, headers: mut base_headers, auto_dec, retry_policy, tls, proxy, no_proxy } = self.resolve_request_effective(req_cfg.config)?;
+    let EffectiveRequest { config: eff, headers: mut base_headers, auto_dec, retry_policy, tls, proxy } = self.resolve_request_effective(req_cfg.config)?;
     let target = resolve_url(url, eff.base_url.as_deref(), &req_cfg.params)?;
     check_abort(req_cfg.signal.as_ref(), &method, target.as_str())?;
     if let Some(ct) = body.default_content_type()
@@ -3206,7 +3181,7 @@ impl Http {
       tls,
       proxy: None,
     });
-    let hop_ctx = Arc::new(HopCtx { proxy, no_proxy, on_redirect: req_cfg.on_redirect.take(), policy });
+    let hop_ctx = Arc::new(HopCtx { proxy, on_redirect: req_cfg.on_redirect.take(), policy });
     let eff_ref = eff.as_ref();
     let run_attempts = async {
       let mut attempt = 0u32;
@@ -3268,10 +3243,7 @@ impl Http {
       let follow = p.redirect_mode == RedirectMode::Follow;
       let body_backup = if follow { init.body.try_clone_replayable() } else { None };
       init.signal = req_sig.cloned();
-      init.proxy = match hop_ctx.proxy.as_ref() {
-        Some(pr) => pr.resolve_for_with_rules(&cur_url, hop_ctx.no_proxy.as_deref())?,
-        None => None,
-      };
+      init.proxy = hop_ctx.proxy.as_deref().and_then(|pr| pr.resolve_for(&cur_url));
       if init.block_private_ips && !matches!(cur_url.scheme(), "http" | "https") {
         return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme '{}'", cur_url.scheme())));
       }
@@ -3761,7 +3733,7 @@ pub mod security {
       Self::default()
     }
     pub fn digest(&self) -> [u8; 32] {
-      cordis_integrity::codec::encode_postcard(self).map(|b| *blake3::hash(&b).as_bytes()).unwrap_or_else(|_| *blake3::hash(&[]).as_bytes())
+      cordis_integrity::codec::encode_postcard(self).map(|b| *cordis_integrity::blake3_hash(&b).as_bytes()).unwrap_or_else(|_| *cordis_integrity::blake3_hash(&[]).as_bytes())
     }
     tls_accessors!(
       copy: [require_pq_kex: bool => with_require_pq_kex, use_webpki_roots: bool => with_webpki_roots, session_cache_capacity: usize => with_session_cache_capacity];

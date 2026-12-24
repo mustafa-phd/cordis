@@ -4,7 +4,6 @@
 use cordis_core::lock::{lock, read, write};
 pub use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 #[cfg(not(target_arch = "wasm32"))]
@@ -12,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 pub const DEFAULT_BUFFER_SIZE: usize = 1_000;
+pub const DEFAULT_QUEUE_CAPACITY: usize = 4_096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -214,23 +214,20 @@ impl RotationPolicy {
   pub fn parse(raw: &str) -> Result<Self, String> {
     let err = || format!("invalid log rotation policy \"{raw}\"");
     let t = raw.trim();
-    if t.eq_ignore_ascii_case("none") {
-      return Ok(Self::None);
-    } else if t.eq_ignore_ascii_case("daily") {
-      return Ok(Self::Daily);
-    }
-    let (pfx, rest) = t.split_once(':').ok_or_else(err)?;
+    let (pfx, rest) = match t {
+      _ if t.eq_ignore_ascii_case("none") => return Ok(Self::None),
+      _ if t.eq_ignore_ascii_case("daily") => return Ok(Self::Daily),
+      _ => t.split_once(':').ok_or_else(err)?,
+    };
     let s = rest.trim();
     let split = s.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(s.len());
     let (n, u) = (s[..split].parse::<u64>().map_err(|_| err())?, s[split..].trim());
     let mult = if u.is_empty() || u.eq_ignore_ascii_case("b") { 1 } else { Self::UNITS.iter().find_map(|&(k, m)| u.eq_ignore_ascii_case(k).then_some(m)).ok_or_else(err)? };
     let bytes = n.checked_mul(mult).filter(|&b| b > 0).ok_or_else(err)?;
-    if pfx.eq_ignore_ascii_case("size") {
-      Ok(Self::Size(bytes))
-    } else if pfx.eq_ignore_ascii_case("daily-or-size") {
-      Ok(Self::DailyOrSize(bytes))
-    } else {
-      Err(err())
+    match pfx {
+      _ if pfx.eq_ignore_ascii_case("size") => Ok(Self::Size(bytes)),
+      _ if pfx.eq_ignore_ascii_case("daily-or-size") => Ok(Self::DailyOrSize(bytes)),
+      _ => Err(err()),
     }
   }
 }
@@ -371,6 +368,14 @@ struct DispatchSnapshot {
   exporters: Vec<Entry>,
   env_filter: Option<LogLevelFilter>,
   ring: Option<Arc<RingBuffer>>,
+}
+impl DispatchSnapshot {
+  fn fallback(&self, name: &str, level_override: Option<u8>) -> Option<u8> {
+    self.env_filter.as_ref().and_then(|f| f.effective_level(name)).or(level_override)
+  }
+  fn ring_allows(&self, fb: Option<u8>, level: u8) -> bool {
+    self.ring.is_some() && level_allows(fb.unwrap_or(LoggerLevel::Info.as_u8()), level)
+  }
 }
 fn compute_fast_level(snap: &DispatchSnapshot) -> u16 {
   let info = LoggerLevel::Info.as_u8();
@@ -532,12 +537,8 @@ impl LoggerService {
       return enabled;
     }
     let snap = self.snapshot();
-    let fb = snap.env_filter.as_ref().and_then(|f| f.effective_level(name)).or(level_override);
-    if snap.exporters.is_empty() {
-      snap.ring.is_some() && level_allows(fb.unwrap_or(LoggerLevel::Info.as_u8()), level)
-    } else {
-      snap.exporters.iter().any(|(_, _, cfg, _)| level_allows(cfg.effective_level(name, fb), level))
-    }
+    let fb = snap.fallback(name, level_override);
+    if snap.exporters.is_empty() { snap.ring_allows(fb, level) } else { snap.exporters.iter().any(|(_, _, cfg, _)| level_allows(cfg.effective_level(name, fb), level)) }
   }
   fn dispatch(&self, meta: (LoggerType, u8, bool), name: &str, shared_name: &Arc<str>, level_override: Option<u8>, args: Vec<LogValue>, make_bindings: &mut dyn FnMut() -> BindingsArc) {
     let (kind, level, is_report) = meta;
@@ -548,7 +549,7 @@ impl LoggerService {
     if snap.exporters.is_empty() && snap.ring.is_none() {
       return;
     }
-    let fb = snap.env_filter.as_ref().and_then(|f| f.effective_level(name)).or(level_override);
+    let fb = snap.fallback(name, level_override);
     let (mut args, mut msg, mut failures) = (Some(args), None::<Arc<Message>>, Vec::new());
     let mut mk = || {
       let msg_name = if shared_name.as_ref() == name { Arc::clone(shared_name) } else { Arc::from(name) };
@@ -576,7 +577,7 @@ impl LoggerService {
         _ => {}
       }
     }
-    if snap.exporters.is_empty() && snap.ring.is_some() && level_allows(fb.unwrap_or(LoggerLevel::Info.as_u8()), level) {
+    if snap.exporters.is_empty() && snap.ring_allows(fb, level) {
       msg.get_or_insert_with(&mut mk);
     }
     if let (Some(m), Some(ring)) = (msg, &snap.ring) {
@@ -636,24 +637,11 @@ impl Logger {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __cordis_log_fields {
-  ($logger:expr, $level:ident, [$($fields:expr),*] ; $($msg:tt)+) => {
-    $logger.log_with_fields(
-      $crate::LoggerType::$level,
-      $crate::LoggerLevel::$level.as_u8(),
-      ::std::vec![$crate::LogValue::String(::std::format!($($msg)+))],
-      [$($fields),*],
-    )
-  };
-  ($logger:expr, $level:ident, [$($fields:expr),*], ; $($msg:tt)+) => {
-    $crate::__cordis_log_fields!($logger, $level, [$($fields),*] ; $($msg)+)
+  ($logger:expr, $level:ident, [$($fields:expr),*] $(,)? ; $($msg:tt)+) => {
+    $logger.log_with_fields($crate::LoggerType::$level, $crate::LoggerLevel::$level.as_u8(), ::std::vec![$crate::LogValue::String(::std::format!($($msg)+))], [$($fields),*])
   };
   ($logger:expr, $level:ident, [$($fields:expr),*] $(,)?) => {
-    $logger.log_with_fields(
-      $crate::LoggerType::$level,
-      $crate::LoggerLevel::$level.as_u8(),
-      ::std::vec::Vec::new(),
-      [$($fields),*],
-    )
+    $logger.log_with_fields($crate::LoggerType::$level, $crate::LoggerLevel::$level.as_u8(), ::std::vec::Vec::new(), [$($fields),*])
   };
   ($logger:expr, $level:ident, [$($fields:expr),*], $k:ident = $($rest:tt)+) => {
     $crate::__cordis_log_fields!($logger, $level, [$($fields),*] @ (::std::stringify!($k)) = $($rest)+)
@@ -693,26 +681,18 @@ macro_rules! __cordis_log_fields {
 /// Emits a lazy structured log event, short-circuiting before evaluating arguments or fields when disabled.
 #[macro_export]
 macro_rules! log_event {
-  ($logger:expr, $level:ident, $k:ident = $($rest:tt)+) => {{
+  ($logger:expr, $level:ident, $k:ident = $($rest:tt)+) => { $crate::log_event!(@fields $logger, $level, $k = $($rest)+) };
+  ($logger:expr, $level:ident, $k:literal = $($rest:tt)+) => { $crate::log_event!(@fields $logger, $level, $k = $($rest)+) };
+  (@fields $logger:expr, $level:ident, $($rest:tt)+) => {{
     let __cordis_logger = &($logger);
     if __cordis_logger.is_enabled($crate::LoggerLevel::$level.as_u8()) {
-      $crate::__cordis_log_fields!(__cordis_logger, $level, [], $k = $($rest)+);
-    }
-  }};
-  ($logger:expr, $level:ident, $k:literal = $($rest:tt)+) => {{
-    let __cordis_logger = &($logger);
-    if __cordis_logger.is_enabled($crate::LoggerLevel::$level.as_u8()) {
-      $crate::__cordis_log_fields!(__cordis_logger, $level, [], $k = $($rest)+);
+      $crate::__cordis_log_fields!(__cordis_logger, $level, [], $($rest)+);
     }
   }};
   ($logger:expr, $level:ident, $($msg:tt)+) => {{
     let __cordis_logger = &($logger);
     if __cordis_logger.is_enabled($crate::LoggerLevel::$level.as_u8()) {
-      __cordis_logger.log(
-        $crate::LoggerType::$level,
-        $crate::LoggerLevel::$level.as_u8(),
-        ::std::vec![$crate::LogValue::String(::std::format!($($msg)+))],
-      );
+      __cordis_logger.log($crate::LoggerType::$level, $crate::LoggerLevel::$level.as_u8(), ::std::vec![$crate::LogValue::String(::std::format!($($msg)+))]);
     }
   }};
 }
@@ -831,20 +811,10 @@ fn encode_record_into(format: OutputFormat, msg: &Message, buf: &mut Vec<u8>) ->
   }
   Ok(())
 }
-fn with_encoded_record<R>(format: OutputFormat, msg: &Message, f: impl FnOnce(Result<&[u8], String>) -> R) -> R {
-  thread_local! { static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) }; }
-  let run = |buf: &mut Vec<u8>| f(encode_record_into(format, msg, buf).map(|()| buf.as_slice()));
-  SCRATCH.with(|c| match c.try_borrow_mut() {
-    Ok(mut buf) => {
-      let out = run(&mut buf);
-      if buf.capacity() > 65_536 {
-        buf.clear();
-        buf.shrink_to(4096);
-      }
-      out
-    }
-    Err(_) => run(&mut Vec::new()),
-  })
+fn encode_record(format: OutputFormat, msg: &Message) -> Result<Vec<u8>, String> {
+  let mut buf = Vec::with_capacity(128);
+  encode_record_into(format, msg, &mut buf)?;
+  Ok(buf)
 }
 macro_rules! impl_sink_exporter {
   ($ty:ty) => {
@@ -864,7 +834,7 @@ macro_rules! impl_sink_exporter {
     }
     impl Drop for $ty {
       fn drop(&mut self) {
-        self.flush();
+        self.shutdown_sink();
       }
     }
   };
@@ -872,17 +842,19 @@ macro_rules! impl_sink_exporter {
 
 #[cfg(target_arch = "wasm32")]
 mod native {
-  pub(super) struct ConsoleSink;
-  impl ConsoleSink {
+  use super::*;
+  pub(super) struct ConsoleBackend;
+  impl ConsoleBackend {
     pub(super) fn stdio() -> Self {
       Self
     }
-    pub(super) fn write_all(&mut self, _: &[u8], _: bool) -> Result<(), String> {
-      Ok(())
+    pub(super) fn write_record(&self, msg: &Message, format: OutputFormat, last_error: &ErrorSlot) -> Result<(), String> {
+      let res = encode_record(format, msg).map(|_| ());
+      last_error.set(res.as_ref().err().cloned());
+      res
     }
-    pub(super) fn flush(&mut self) -> Result<(), String> {
-      Ok(())
-    }
+    pub(super) fn flush(&self) {}
+    pub(super) fn shutdown(&self) {}
   }
 }
 
@@ -892,6 +864,8 @@ mod native {
   use std::fs::{self, File, OpenOptions};
   use std::io::{self, BufWriter, Write};
   use std::path::{Path, PathBuf};
+  use std::sync::{OnceLock, mpsc};
+  use std::thread;
   const DAY_SECS: u64 = 86_400;
   const DAY_MS: u64 = DAY_SECS * 1_000;
   #[cfg(unix)]
@@ -908,28 +882,213 @@ mod native {
   fn is_symlink(p: &Path) -> bool {
     matches!(fs::symlink_metadata(p), Ok(m) if m.file_type().is_symlink())
   }
-  pub(super) enum ConsoleSink {
-    Stdio,
-    Custom(Box<dyn Write + Send>),
+  struct WorkerHandle<T> {
+    tx: Mutex<mpsc::SyncSender<T>>,
+    join: Mutex<Option<thread::JoinHandle<()>>>,
+  }
+  impl<T: Send + 'static> WorkerHandle<T> {
+    fn spawn(name: &str, cap: usize, run: impl FnOnce(mpsc::Receiver<T>) + Send + 'static) -> Result<Self, String> {
+      let (tx, rx) = mpsc::sync_channel(cap);
+      let handle = thread::Builder::new().name(name.to_owned()).spawn(move || run(rx)).map_err(|e| format!("failed to spawn {name} worker: {e}"))?;
+      Ok(Self { tx: Mutex::new(tx), join: Mutex::new(Some(handle)) })
+    }
+    fn try_send(&self, cmd: T, dropped: &AtomicU64, last_error: &ErrorSlot, label: &str) -> Result<(), String> {
+      match lock(&self.tx).try_send(cmd) {
+        Ok(()) => Ok(()),
+        Err(mpsc::TrySendError::Full(_)) => {
+          dropped.fetch_add(1, Ordering::Relaxed);
+          let err = format!("{label} queue full; record dropped");
+          last_error.set(Some(err.clone()));
+          Err(err)
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+          dropped.fetch_add(1, Ordering::Relaxed);
+          let err = format!("{label} worker disconnected");
+          last_error.set(Some(err.clone()));
+          Err(err)
+        }
+      }
+    }
+    fn send_blocking(&self, cmd: T) -> bool {
+      let tx = lock(&self.tx).clone();
+      tx.send(cmd).is_ok()
+    }
+    fn shutdown(&self, cmd: T) {
+      let _ = self.send_blocking(cmd);
+      if let Some(handle) = lock(&self.join).take() {
+        let _ = handle.join();
+      }
+    }
+  }
+  enum StdioCmd {
+    Write { bytes: Vec<u8>, stderr: bool, err_slot: Arc<ErrorSlot> },
+    Flush(mpsc::SyncSender<()>),
+  }
+  enum CustomCmd {
+    Write(Vec<u8>),
+    Flush(mpsc::SyncSender<()>),
+    Shutdown,
+  }
+  struct ConsoleSink {
+    out: BufWriter<io::Stdout>,
+    err: BufWriter<io::Stderr>,
+    out_slot: Option<Arc<ErrorSlot>>,
+    err_slot: Option<Arc<ErrorSlot>>,
   }
   impl ConsoleSink {
+    fn stdio() -> Self {
+      Self { out: BufWriter::new(io::stdout()), err: BufWriter::new(io::stderr()), out_slot: None, err_slot: None }
+    }
+    fn write_bytes(&mut self, bytes: &[u8], stderr: bool, slot: Arc<ErrorSlot>) {
+      let (res, pending) = if stderr { (self.err.write_all(bytes), &mut self.err_slot) } else { (self.out.write_all(bytes), &mut self.out_slot) };
+      match res {
+        Ok(()) => {
+          if let Some(prev) = pending.replace(slot) {
+            prev.set(None);
+          }
+        }
+        Err(e) => slot.set(Some(e.to_string())),
+      }
+    }
+    fn flush_dirty(&mut self) {
+      if let Some(slot) = self.out_slot.take() {
+        slot.set(self.out.flush().err().map(|e| e.to_string()));
+      }
+      if let Some(slot) = self.err_slot.take() {
+        slot.set(self.err.flush().err().map(|e| e.to_string()));
+      }
+    }
+    fn handle(&mut self, cmd: StdioCmd) {
+      match cmd {
+        StdioCmd::Write { bytes, stderr, err_slot } => self.write_bytes(&bytes, stderr, err_slot),
+        StdioCmd::Flush(ack) => {
+          self.flush_dirty();
+          let _ = ack.send(());
+        }
+      }
+    }
+  }
+  static STDIO_WORKER: OnceLock<Result<WorkerHandle<StdioCmd>, String>> = OnceLock::new();
+  fn stdio_worker() -> &'static Result<WorkerHandle<StdioCmd>, String> {
+    STDIO_WORKER.get_or_init(|| {
+      WorkerHandle::spawn("cordis-console-0", DEFAULT_QUEUE_CAPACITY, |rx| {
+        let mut sink = ConsoleSink::stdio();
+        while let Ok(first) = rx.recv() {
+          sink.handle(first);
+          while let Ok(cmd) = rx.try_recv() {
+            sink.handle(cmd);
+          }
+          sink.flush_dirty();
+        }
+        sink.flush_dirty();
+      })
+    })
+  }
+  enum ConsoleBackendInner {
+    Stdio { wrote: AtomicBool },
+    Custom { state: OnceLock<Result<WorkerHandle<CustomCmd>, String>>, init: Mutex<Option<Box<dyn Write + Send>>> },
+  }
+  pub(super) struct ConsoleBackend(ConsoleBackendInner);
+  impl ConsoleBackend {
     pub(super) fn stdio() -> Self {
-      Self::Stdio
+      Self(ConsoleBackendInner::Stdio { wrote: AtomicBool::new(false) })
     }
-    pub(super) fn write_all(&mut self, bytes: &[u8], err: bool) -> Result<(), String> {
-      match self {
-        Self::Stdio if err => io::stderr().write_all(bytes),
-        Self::Stdio => io::stdout().write_all(bytes),
-        Self::Custom(w) => w.write_all(bytes),
-      }
-      .map_err(|e| e.to_string())
+    pub(super) fn custom(writer: Box<dyn Write + Send>) -> Self {
+      Self(ConsoleBackendInner::Custom { state: OnceLock::new(), init: Mutex::new(Some(writer)) })
     }
-    pub(super) fn flush(&mut self) -> Result<(), String> {
-      match self {
-        Self::Stdio => io::stdout().flush().and(io::stderr().flush()),
-        Self::Custom(w) => w.flush(),
+    pub(super) fn write_record(&self, msg: &Message, format: OutputFormat, last_error: &Arc<ErrorSlot>, dropped: &AtomicU64) -> Result<(), String> {
+      let bytes = match encode_record(format, msg) {
+        Ok(b) => b,
+        Err(err) => {
+          last_error.set(Some(err.clone()));
+          return Err(err);
+        }
+      };
+      match &self.0 {
+        ConsoleBackendInner::Stdio { wrote } => {
+          wrote.store(true, Ordering::Release);
+          match stdio_worker() {
+            Ok(w) => w.try_send(StdioCmd::Write { bytes, stderr: matches!(msg.kind, LoggerType::Error | LoggerType::Warn), err_slot: Arc::clone(last_error) }, dropped, last_error, "console exporter"),
+            Err(err) => {
+              dropped.fetch_add(1, Ordering::Relaxed);
+              last_error.set(Some(err.clone()));
+              Err(err.clone())
+            }
+          }
+        }
+        ConsoleBackendInner::Custom { state, init } => {
+          let worker = state.get_or_init(|| {
+            let mut writer = lock(init).take().ok_or_else(|| "console writer unavailable".to_owned())?;
+            let slot = Arc::clone(last_error);
+            WorkerHandle::spawn("cordis-writer", DEFAULT_QUEUE_CAPACITY, move |rx| {
+              while let Ok(cmd) = rx.recv() {
+                match cmd {
+                  CustomCmd::Write(bytes) => slot.set(writer.write_all(&bytes).err().map(|e| e.to_string())),
+                  CustomCmd::Flush(ack) => {
+                    if let Err(e) = writer.flush() {
+                      slot.set(Some(e.to_string()));
+                    }
+                    let _ = ack.send(());
+                  }
+                  CustomCmd::Shutdown => {
+                    if let Err(e) = writer.flush() {
+                      slot.set(Some(e.to_string()));
+                    }
+                    break;
+                  }
+                }
+              }
+            })
+          });
+          match worker {
+            Ok(w) => w.try_send(CustomCmd::Write(bytes), dropped, last_error, "console exporter"),
+            Err(err) => {
+              dropped.fetch_add(1, Ordering::Relaxed);
+              last_error.set(Some(err.clone()));
+              Err(err.clone())
+            }
+          }
+        }
       }
-      .map_err(|e| e.to_string())
+    }
+    pub(super) fn flush(&self) {
+      match &self.0 {
+        ConsoleBackendInner::Stdio { wrote } => {
+          if wrote.load(Ordering::Acquire)
+            && let Some(Ok(w)) = STDIO_WORKER.get()
+          {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if w.send_blocking(StdioCmd::Flush(ack_tx)) {
+              let _ = ack_rx.recv();
+            }
+          }
+        }
+        ConsoleBackendInner::Custom { state, .. } => {
+          if let Some(Ok(w)) = state.get() {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if w.send_blocking(CustomCmd::Flush(ack_tx)) {
+              let _ = ack_rx.recv();
+            }
+          }
+        }
+      }
+    }
+    pub(super) fn shutdown(&self) {
+      match &self.0 {
+        ConsoleBackendInner::Stdio { .. } => self.flush(),
+        ConsoleBackendInner::Custom { state, .. } => {
+          if let Some(Ok(w)) = state.get() {
+            w.shutdown(CustomCmd::Shutdown);
+          }
+        }
+      }
+    }
+  }
+  fn check_dir_nofollow(p: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(p)? {
+      m if m.file_type().is_symlink() => Err(invalid("symlinked log directory")),
+      m if !m.is_dir() => Err(invalid("log parent is not a directory")),
+      _ => Ok(()),
     }
   }
   fn ensure_parent_nofollow(path: &Path) -> io::Result<PathBuf> {
@@ -938,15 +1097,12 @@ mod native {
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
       return Ok(path.to_path_buf());
     };
-    let mut cur = PathBuf::new();
-    let mut rest = parent;
-    let temp_dir = std::env::temp_dir();
+    let (mut cur, mut rest, temp_dir) = (PathBuf::new(), parent, std::env::temp_dir());
     for trusted in [temp_dir.as_path(), Path::new("/tmp")] {
       if let Ok(stripped) = parent.strip_prefix(trusted)
         && let Ok(canon) = fs::canonicalize(trusted)
       {
-        cur = canon;
-        rest = stripped;
+        (cur, rest) = (canon, stripped);
         break;
       }
     }
@@ -954,27 +1110,19 @@ mod native {
       match comp {
         Component::Prefix(p) => cur.push(p.as_os_str()),
         Component::RootDir => cur.push(comp.as_os_str()),
-        Component::CurDir => {
-          if cur.as_os_str().is_empty() {
-            cur.push(".");
-          }
-        }
+        Component::CurDir if cur.as_os_str().is_empty() => cur.push("."),
+        Component::CurDir => {}
         Component::ParentDir => return Err(invalid("parent directory traversal in log path")),
         Component::Normal(name) => {
           cur.push(name);
-          match fs::symlink_metadata(&cur) {
-            Ok(m) if m.file_type().is_symlink() => return Err(invalid("symlinked log directory")),
-            Ok(m) if !m.is_dir() => return Err(invalid("log parent is not a directory")),
-            Ok(_) => {}
+          match check_dir_nofollow(&cur) {
+            Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
               if let Err(ce) = fs::create_dir(&cur) {
                 if ce.kind() != io::ErrorKind::AlreadyExists {
                   return Err(ce);
                 }
-                let m = fs::symlink_metadata(&cur)?;
-                if m.file_type().is_symlink() || !m.is_dir() {
-                  return Err(invalid("invalid log directory"));
-                }
+                check_dir_nofollow(&cur)?;
               }
             }
             Err(e) => return Err(e),
@@ -982,10 +1130,7 @@ mod native {
         }
       }
     }
-    let meta = fs::symlink_metadata(&cur)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-      return Err(invalid("invalid log directory"));
-    }
+    check_dir_nofollow(&cur)?;
     Ok(cur.join(file_name))
   }
   fn open_resolved_nofollow(resolved: &Path) -> io::Result<(BufWriter<File>, u64, Option<u64>)> {
@@ -1007,34 +1152,38 @@ mod native {
     let day = (size > 0).then(|| meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() / DAY_SECS)).flatten();
     Ok((BufWriter::new(file), size, day))
   }
-  fn utc_ymd(days: u64) -> (i64, u32, u32) {
+  fn utc_date(days: u64) -> String {
     let z = days as i64 + 719_468;
     let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097) as u64);
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
-    (yoe as i64 + era * 400 + i64::from(m <= 2), m as u32, d as u32)
+    format!("{:04}-{m:02}-{d:02}", yoe as i64 + era * 400 + i64::from(m <= 2))
   }
   fn archive_dir_and_name(path: &Path) -> io::Result<(&Path, &str)> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     Ok((dir, path.file_name().and_then(|n| n.to_str()).ok_or_else(|| invalid("invalid log file name"))?))
   }
-  fn prune_archives(path: &Path, max_files: usize) -> io::Result<()> {
-    let (dir, base) = archive_dir_and_name(path)?;
-    let parse_arc = |s: &str| -> Option<([u8; 10], u64)> {
-      let suf = s.strip_prefix(base)?.strip_prefix('.')?;
-      let b = suf.as_bytes();
-      let ok = b.len() >= 12 && b[4] == b'-' && b[7] == b'-' && b[10] == b'.' && b.iter().enumerate().all(|(i, c)| matches!(i, 4 | 7 | 10) || c.is_ascii_digit());
-      ok.then(|| Some((b[..10].try_into().ok()?, suf[11..].parse().ok()?)))?
-    };
-    let mut archives = Vec::new();
+  fn parse_archive_name(base: &str, name: &str) -> Option<([u8; 10], u64)> {
+    let suf = name.strip_prefix(base)?.strip_prefix('.')?;
+    let b = suf.as_bytes();
+    let ok = b.len() >= 12 && b[4] == b'-' && b[7] == b'-' && b[10] == b'.' && b.iter().enumerate().all(|(i, c)| matches!(i, 4 | 7 | 10) || c.is_ascii_digit());
+    ok.then(|| Some((b[..10].try_into().ok()?, suf[11..].parse().ok()?)))?
+  }
+  fn scan_archives(dir: &Path, base: &str) -> io::Result<Vec<([u8; 10], u64, PathBuf)>> {
+    let mut out = Vec::new();
     for entry in fs::read_dir(dir)? {
       let entry = entry?;
-      if let Some((date, seq)) = entry.file_name().to_str().and_then(parse_arc) {
-        archives.push((date, seq, entry.path()));
+      if let Some((date, seq)) = entry.file_name().to_str().and_then(|n| parse_archive_name(base, n)) {
+        out.push((date, seq, entry.path()));
       }
     }
+    Ok(out)
+  }
+  fn prune_archives(path: &Path, max_files: usize) -> io::Result<()> {
+    let (dir, base) = archive_dir_and_name(path)?;
+    let mut archives = scan_archives(dir, base)?;
     if archives.len() > max_files {
       archives.sort_unstable_by_key(|a| (a.0, a.1));
       for (_, _, old) in archives.drain(..archives.len() - max_files) {
@@ -1071,6 +1220,7 @@ mod native {
       self
     }
   }
+  #[derive(Default)]
   struct FileState {
     file: Option<BufWriter<File>>,
     size: u64,
@@ -1079,12 +1229,42 @@ mod native {
     seq: u64,
   }
   impl FileState {
+    fn open_resolved(&mut self, resolved: &Path, override_day: Option<u64>) -> io::Result<()> {
+      let (file, size, mtime_day) = open_resolved_nofollow(resolved)?;
+      (self.file, self.size, self.day) = (Some(file), size, override_day.or(self.day).or(mtime_day));
+      Ok(())
+    }
+    fn open_path(&mut self, path: &Path) -> io::Result<()> {
+      self.open_resolved(&ensure_parent_nofollow(path)?, None)
+    }
     fn day_crossed(&mut self, msg_day: u64) -> bool {
       let crossed = self.day.is_some_and(|cur| msg_day > cur && self.size > 0);
       if !crossed && self.day.is_none_or(|cur| msg_day > cur) {
         self.day = Some(msg_day);
       }
       crossed
+    }
+    fn next_archive_path(&mut self, resolved: &Path, archive_day: u64) -> io::Result<PathBuf> {
+      let (dir, base) = archive_dir_and_name(resolved)?;
+      let date = utc_date(archive_day);
+      let next_seq = |s: u64| s.checked_add(1).ok_or_else(|| invalid("archive sequence overflow"));
+      let (mut seq, mut scanned) = (if self.last_archive_day == Some(archive_day) { next_seq(self.seq)? } else { 1 }, false);
+      loop {
+        let cand = dir.join(format!("{base}.{date}.{seq:06}"));
+        match fs::symlink_metadata(&cand) {
+          Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            (self.last_archive_day, self.seq) = (Some(archive_day), seq);
+            return Ok(cand);
+          }
+          Ok(_) if !scanned => {
+            scanned = true;
+            let max_seq = scan_archives(dir, base)?.into_iter().filter(|(d, _, _)| d.as_slice() == date.as_bytes()).map(|(_, s, _)| s).max().unwrap_or(seq);
+            seq = next_seq(max_seq.max(seq))?;
+          }
+          Ok(_) => seq = next_seq(seq)?,
+          Err(e) => return Err(e),
+        }
+      }
     }
     fn rotate(&mut self, path: &Path, archive_day: u64, next_day: u64) -> io::Result<PathBuf> {
       if let Some(mut f) = self.file.take() {
@@ -1093,94 +1273,140 @@ mod native {
       let resolved = ensure_parent_nofollow(path)?;
       match fs::symlink_metadata(&resolved) {
         Ok(m) if m.file_type().is_symlink() => return Err(invalid("symlinked log file")),
-        Ok(_) => {
-          let (dir, base) = archive_dir_and_name(&resolved)?;
-          let (y, m, d) = utc_ymd(archive_day);
-          let mut seq = if self.last_archive_day == Some(archive_day) { self.seq + 1 } else { 1 };
-          let archive = loop {
-            let cand = dir.join(format!("{base}.{y:04}-{m:02}-{d:02}.{seq:06}"));
-            match fs::symlink_metadata(&cand) {
-              Ok(_) => seq = seq.saturating_add(1),
-              Err(e) if e.kind() == io::ErrorKind::NotFound => break cand,
-              Err(e) => return Err(e),
-            }
-          };
-          (self.last_archive_day, self.seq) = (Some(archive_day), seq);
-          fs::rename(&resolved, archive)?;
-        }
+        Ok(_) => fs::rename(&resolved, self.next_archive_path(&resolved, archive_day)?)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
       }
-      let (file, size, _) = open_resolved_nofollow(&resolved)?;
-      (self.file, self.size, self.day) = (Some(file), size, Some(next_day));
+      self.open_resolved(&resolved, Some(next_day))?;
       Ok(resolved)
     }
+  }
+  enum FileCmd {
+    Write { bytes: Vec<u8>, msg_day: u64 },
+    Flush(mpsc::SyncSender<()>),
+    Shutdown,
   }
   pub struct FileExporter {
     path: PathBuf,
     config: ExporterConfig,
     rotation: RotationPolicy,
     max_files: Option<usize>,
-    state: Mutex<FileState>,
-    prune_lock: Mutex<()>,
-    last_error: ErrorSlot,
+    init_state: Mutex<Option<FileState>>,
+    worker: OnceLock<Result<WorkerHandle<FileCmd>, String>>,
+    last_error: Arc<ErrorSlot>,
+    dropped: AtomicU64,
   }
   impl FileExporter {
     pub fn new(config: FileExporterConfig) -> io::Result<Self> {
       if matches!(config.rotation, RotationPolicy::Size(0) | RotationPolicy::DailyOrSize(0)) || config.max_files == Some(0) {
         return Err(invalid("rotation size and max_files must be greater than 0"));
       }
-      let (file, size, day) = open_resolved_nofollow(&ensure_parent_nofollow(&config.path)?)?;
-      let state = Mutex::new(FileState { file: Some(file), size, day, last_archive_day: None, seq: 0 });
-      Ok(Self { path: config.path, config: config.exporter, rotation: config.rotation, max_files: config.max_files, state, prune_lock: Mutex::new(()), last_error: ErrorSlot::default() })
+      let mut state = FileState::default();
+      state.open_path(&config.path)?;
+      Ok(Self {
+        path: config.path,
+        config: config.exporter,
+        rotation: config.rotation,
+        max_files: config.max_files,
+        init_state: Mutex::new(Some(state)),
+        worker: OnceLock::new(),
+        last_error: Arc::default(),
+        dropped: AtomicU64::new(0),
+      })
     }
     pub fn last_error(&self) -> Option<String> {
       self.last_error.get()
     }
+    pub fn dropped_count(&self) -> u64 {
+      self.dropped.load(Ordering::Relaxed)
+    }
+    fn worker(&self) -> &Result<WorkerHandle<FileCmd>, String> {
+      self.worker.get_or_init(|| {
+        let mut state = lock(&self.init_state).take().ok_or_else(|| "file state unavailable".to_owned())?;
+        let (path, rotation, max_files, slot) = (self.path.clone(), self.rotation, self.max_files, Arc::clone(&self.last_error));
+        WorkerHandle::spawn("cordis-file", DEFAULT_QUEUE_CAPACITY, move |rx| {
+          let process_write = |state: &mut FileState, bytes: &[u8], msg_day: u64| -> Result<(), String> {
+            let rec_len = bytes.len() as u64;
+            let rotate = match rotation {
+              RotationPolicy::None => false,
+              RotationPolicy::Daily => state.day_crossed(msg_day),
+              RotationPolicy::Size(l) => state.size > 0 && state.size.saturating_add(rec_len) > l,
+              RotationPolicy::DailyOrSize(l) => state.day_crossed(msg_day) || (state.size > 0 && state.size.saturating_add(rec_len) > l),
+            };
+            let prune_target = if rotate {
+              let archive_day = state.day.unwrap_or(msg_day);
+              let resolved = state.rotate(&path, archive_day, msg_day).map_err(|e| e.to_string())?;
+              max_files.map(|limit| (resolved, limit))
+            } else {
+              None
+            };
+            if state.file.is_none() {
+              state.open_path(&path).map_err(|e| e.to_string())?;
+            }
+            if let Some(file) = state.file.as_mut() {
+              file.write_all(bytes).map_err(|e| {
+                let _ = file.flush();
+                e.to_string()
+              })?;
+              state.size = state.size.saturating_add(rec_len);
+            }
+            if let Some((resolved, limit)) = prune_target {
+              prune_archives(&resolved, limit).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+          };
+          while let Ok(cmd) = rx.recv() {
+            match cmd {
+              FileCmd::Write { bytes, msg_day } => slot.set(process_write(&mut state, &bytes, msg_day).err()),
+              FileCmd::Flush(ack) => {
+                if let Some(f) = state.file.as_mut()
+                  && let Err(e) = f.flush()
+                {
+                  slot.set(Some(e.to_string()));
+                }
+                let _ = ack.send(());
+              }
+              FileCmd::Shutdown => {
+                if let Some(f) = state.file.as_mut()
+                  && let Err(e) = f.flush()
+                {
+                  slot.set(Some(e.to_string()));
+                }
+                break;
+              }
+            }
+          }
+        })
+      })
+    }
     fn write_record(&self, msg: &Message, format: OutputFormat) -> Result<(), String> {
-      let mut prune_target = None;
-      let mut res = with_encoded_record(format, msg, |encoded| {
-        let bytes = encoded?;
-        let (rec_len, msg_day) = (bytes.len() as u64, msg.ts / DAY_MS);
-        let mut g = lock(&self.state);
-        let rotate = match self.rotation {
-          RotationPolicy::None => false,
-          RotationPolicy::Daily => g.day_crossed(msg_day),
-          RotationPolicy::Size(l) => g.size > 0 && g.size.saturating_add(rec_len) > l,
-          RotationPolicy::DailyOrSize(l) => g.day_crossed(msg_day) || (g.size > 0 && g.size.saturating_add(rec_len) > l),
-        };
-        if rotate {
-          let archive_day = g.day.unwrap_or(msg_day);
-          let resolved = g.rotate(&self.path, archive_day, msg_day).map_err(|e| e.to_string())?;
-          prune_target = self.max_files.map(|limit| (resolved, limit));
+      let bytes = match encode_record(format, msg) {
+        Ok(b) => b,
+        Err(err) => {
+          self.last_error.set(Some(err.clone()));
+          return Err(err);
         }
-        if g.file.is_none() {
-          let (f, size, mtime_day) = open_resolved_nofollow(&ensure_parent_nofollow(&self.path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-          (g.file, g.size, g.day) = (Some(f), size, g.day.or(mtime_day));
+      };
+      match self.worker() {
+        Ok(w) => w.try_send(FileCmd::Write { bytes, msg_day: msg.ts / DAY_MS }, &self.dropped, &self.last_error, "file exporter"),
+        Err(err) => {
+          self.dropped.fetch_add(1, Ordering::Relaxed);
+          self.last_error.set(Some(err.clone()));
+          Err(err.clone())
         }
-        if let Some(file) = g.file.as_mut() {
-          file.write_all(bytes).map_err(|e| {
-            let _ = file.flush();
-            e.to_string()
-          })?;
-          g.size = g.size.saturating_add(rec_len);
-        }
-        Ok(())
-      });
-      if res.is_ok()
-        && let Some((resolved, limit)) = prune_target
-      {
-        let _guard = lock(&self.prune_lock);
-        res = prune_archives(&resolved, limit).map_err(|e| e.to_string());
       }
-      self.last_error.set(res.as_ref().err().cloned());
-      res
     }
     fn flush_sink(&self) {
-      if let Some(f) = lock(&self.state).file.as_mut()
-        && let Err(err) = f.flush()
-      {
-        self.last_error.set(Some(err.to_string()));
+      if let Some(Ok(w)) = self.worker.get() {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if w.send_blocking(FileCmd::Flush(ack_tx)) {
+          let _ = ack_rx.recv();
+        }
+      }
+    }
+    fn shutdown_sink(&self) {
+      if let Some(Ok(w)) = self.worker.get() {
+        w.shutdown(FileCmd::Shutdown);
       }
     }
   }
@@ -1191,8 +1417,13 @@ pub use native::{FileExporter, FileExporterConfig};
 
 pub struct ConsoleExporter {
   config: ExporterConfig,
-  sink: Mutex<native::ConsoleSink>,
+  backend: native::ConsoleBackend,
+  #[cfg(not(target_arch = "wasm32"))]
+  last_error: Arc<ErrorSlot>,
+  #[cfg(target_arch = "wasm32")]
   last_error: ErrorSlot,
+  #[cfg(not(target_arch = "wasm32"))]
+  dropped: AtomicU64,
 }
 impl Default for ConsoleExporter {
   fn default() -> Self {
@@ -1204,25 +1435,41 @@ impl ConsoleExporter {
     Self::default()
   }
   pub fn with_config(config: ExporterConfig) -> Self {
-    Self { config, sink: Mutex::new(native::ConsoleSink::stdio()), last_error: ErrorSlot::default() }
+    Self {
+      config,
+      backend: native::ConsoleBackend::stdio(),
+      last_error: Default::default(),
+      #[cfg(not(target_arch = "wasm32"))]
+      dropped: AtomicU64::new(0),
+    }
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn with_writer<W: std::io::Write + Send + 'static>(config: ExporterConfig, writer: W) -> Self {
-    Self { config, sink: Mutex::new(native::ConsoleSink::Custom(Box::new(writer))), last_error: ErrorSlot::default() }
+    Self { config, backend: native::ConsoleBackend::custom(Box::new(writer)), last_error: Arc::default(), dropped: AtomicU64::new(0) }
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn last_error(&self) -> Option<String> {
     self.last_error.get()
   }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn dropped_count(&self) -> u64 {
+    self.dropped.load(Ordering::Relaxed)
+  }
   fn write_record(&self, msg: &Message, format: OutputFormat) -> Result<(), String> {
-    let res = with_encoded_record(format, msg, |enc| lock(&self.sink).write_all(enc?, matches!(msg.kind, LoggerType::Error | LoggerType::Warn)));
-    self.last_error.set(res.as_ref().err().cloned());
-    res
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      self.backend.write_record(msg, format, &self.last_error, &self.dropped)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      self.backend.write_record(msg, format, &self.last_error)
+    }
   }
   fn flush_sink(&self) {
-    if let Err(err) = lock(&self.sink).flush() {
-      self.last_error.set(Some(err));
-    }
+    self.backend.flush();
+  }
+  fn shutdown_sink(&self) {
+    self.backend.shutdown();
   }
 }
 impl_sink_exporter!(ConsoleExporter);

@@ -785,7 +785,7 @@ async fn suspense_template_persists_raw_text_element_foreign_and_split_modes() {
     (vec!["<tem", "plate>inner</tem", "plate></tem", "plate><script>xss()</script>"], "<template>inner</template>&lt;/template><script>xss()</script>"),
     (vec!["<tem", "plate>unclosed"], "<template>unclosed</template>"),
     (vec!["<template><template>deep"], "<template><template>deep</template></template>"),
-    (vec!["hello</tem"], "hello</tem"),
+    (vec!["hello</tem"], "hello&lt;/tem"),
     (vec!["hello</template"], "hello&lt;/template"),
   ] {
     let chunk = collect_slot(fragment(chunks.iter().copied().map(raw))).await;
@@ -794,10 +794,10 @@ async fn suspense_template_persists_raw_text_element_foreign_and_split_modes() {
 
   // Partial prefix followed by non-raw nodes (Html::Text, Html::Element, Frame::Close)
   for (node, expected) in [
-    (fragment([raw("a</tem"), Html::from("plate>")]), "a</template&gt;"),
+    (fragment([raw("a</tem"), Html::from("plate>")]), "a&lt;/template&gt;"),
     (fragment([raw("a</template"), Html::from(" world")]), "a&lt;/template world"),
-    (fragment([raw("a</tem"), h("span").text("b")]), "a</tem<span>b</span>"),
-    (h("div").child(raw("a</tem")), "<div>a</tem</div>"),
+    (fragment([raw("a</tem"), h("span").text("b")]), "a&lt;/tem<span>b</span>"),
+    (h("div").child(raw("a</tem")), "<div>a&lt;/tem</div>"),
     (h("template").child(raw("<template>inner</template>")), "<template><template>inner</template></template>"),
     (fragment([h("template").child(h("p").text("ok")), raw("</tem"), raw("plate><script>1</script>")]), "<template><p>ok</p></template>&lt;/template><script>1</script>"),
   ] {

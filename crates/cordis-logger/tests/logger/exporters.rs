@@ -170,6 +170,7 @@ mod native {
     let exp = ConsoleExporter::with_writer(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()), CountingWriter(Arc::clone(&sink), Arc::clone(&writes)));
     for (idx, (kind, token)) in [(LoggerType::Error, "err"), (LoggerType::Warn, "warn"), (LoggerType::Info, "info"), (LoggerType::Debug, "dbg"), (LoggerType::Trace, "trc")].into_iter().enumerate() {
       exp.export(&make(idx as u64 + 1, kind, token)).unwrap();
+      exp.flush();
       assert_eq!(writes.load(Ordering::Relaxed), idx + 1);
       assert!(String::from_utf8(sink.lock().unwrap().clone()).unwrap().contains(token));
     }
@@ -435,27 +436,35 @@ mod native {
       }
     }
 
+    #[cfg(target_os = "linux")]
+    let count_console_workers =
+      || std::fs::read_dir("/proc/self/task").unwrap().flatten().filter(|e| std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim().starts_with("cordis-console-"))).count();
+    #[cfg(target_os = "linux")]
+    let workers_before = count_console_workers();
     let _services: Vec<LoggerService> = (0..16).map(|_| LoggerService::new()).collect();
     #[cfg(target_os = "linux")]
     {
-      let workers = std::fs::read_dir("/proc/self/task").unwrap().flatten().filter(|e| std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim().starts_with("cordis-console-"))).count();
-      assert_eq!(workers, 0);
+      let workers_after = count_console_workers();
+      assert_eq!(workers_after, workers_before, "constructing LoggerService::new() must spawn zero worker threads");
+      assert!(workers_after <= 1, "at most one shared stdio console worker may exist");
     }
 
     let (fail, writes) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)));
     let exp = ConsoleExporter::with_writer(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8()), ToggleFailWriter(Arc::clone(&fail), Arc::clone(&writes)));
     assert!(exp.last_error().is_none());
-    let err = exp.export(&make_message(1, 1_700_000_000_001, "sync-test", LoggerType::Warn, "m-1")).unwrap_err();
-    assert!(err.contains("injected write error"));
+    exp.export(&make_message(1, 1_700_000_000_001, "sync-test", LoggerType::Warn, "m-1")).unwrap();
+    exp.flush();
     assert!(exp.last_error().as_deref().is_some_and(|e| e.contains("injected write error")));
     fail.store(false, Ordering::Release);
     exp.export(&make_message(2, 1_700_000_000_002, "sync-test", LoggerType::Warn, "m-2")).unwrap();
+    exp.flush();
     assert!(exp.last_error().is_none() && writes.load(Ordering::Relaxed) > 0);
     // Repeated successes stay error-free via lock-free fast path.
     for sn in 3..=10u64 {
       exp.export(&make_message(sn, 1_700_000_000_000 + sn, "sync-test", LoggerType::Info, "ok")).unwrap();
-      assert!(exp.last_error().is_none());
     }
+    exp.flush();
+    assert!(exp.last_error().is_none());
   }
 
   #[test]
@@ -538,7 +547,14 @@ mod native {
       assert!(std::fs::read_to_string(&path).unwrap().is_empty(), "small write should stay buffered until flush");
       // Second record crosses size limit without prior flush: rotation must flush rec-1 into archive before renaming.
       exp.export(&make_message(2, 1_700_000_000_001, "svc", LoggerType::Info, "buffered-rec-2-padding-yyyyyyyyyyyy")).unwrap();
-      let archives = list_rotated(dir.path(), "buf.log.");
+      let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+      let archives = loop {
+        let found = list_rotated(dir.path(), "buf.log.");
+        if !found.is_empty() || std::time::Instant::now() >= deadline {
+          break found;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+      };
       assert_eq!(archives.len(), 1);
       assert!(std::fs::read_to_string(dir.join(&archives[0])).unwrap().contains("buffered-rec-1-padding-xxxxxxxxxxxx"));
       // rec-2 stays buffered in the new active file until Drop.
@@ -618,16 +634,20 @@ mod native {
     std::fs::write(&victim, "do-not-touch\n").unwrap();
     let exp = FileExporter::new(FileExporterConfig::new(&active).with_rotation(RotationPolicy::Size(64))).unwrap();
     exp.export(&make_message(1, 1_700_000_000_000, "app", LoggerType::Info, "first-record-payload-padding-000000")).unwrap();
+    exp.flush();
     std::fs::remove_file(&active).unwrap();
     symlink(&victim, &active).unwrap();
-    assert!(exp.export(&make_message(2, 1_700_000_000_001, "app", LoggerType::Info, "trigger-rotation-payload-padding-111111")).is_err());
-    assert!(exp.last_error().is_some());
-    assert!(exp.export(&make_message(3, 1_700_000_000_002, "app", LoggerType::Info, "still-symlinked")).is_err());
+    exp.export(&make_message(2, 1_700_000_000_001, "app", LoggerType::Info, "trigger-rotation-payload-padding-111111")).unwrap();
+    exp.flush();
+    assert!(exp.last_error().as_deref().is_some_and(|e| e.contains("symlink")));
+    exp.export(&make_message(3, 1_700_000_000_002, "app", LoggerType::Info, "still-symlinked")).unwrap();
+    exp.flush();
+    assert!(exp.last_error().as_deref().is_some_and(|e| e.contains("symlink")));
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "do-not-touch\n");
     std::fs::remove_file(&active).unwrap();
     exp.export(&make_message(4, 1_700_000_000_003, "app", LoggerType::Info, "recovered-after-unlink")).unwrap();
-    assert!(exp.last_error().is_none());
     exp.flush();
+    assert!(exp.last_error().is_none());
     assert!(std::fs::read_to_string(&active).unwrap().contains("recovered-after-unlink"));
 
     // 3. Pre-planted dangling symlink at archive slot .000001 must be skipped.
@@ -682,9 +702,10 @@ mod native {
     exp.flush();
     std::fs::rename(&sub_dir, rot_root.join("logs_orig")).unwrap();
     symlink(outside.path(), &sub_dir).unwrap();
-    let rot_err = exp.export(&make_message(2, 1_700_000_000_001, "svc", LoggerType::Info, "second-record-triggers-rotation-here")).unwrap_err();
+    exp.export(&make_message(2, 1_700_000_000_001, "svc", LoggerType::Info, "second-record-triggers-rotation-here")).unwrap();
+    exp.flush();
+    let rot_err = exp.last_error().expect("expected background rotation symlink error");
     assert!(rot_err.contains("symlink"), "unexpected rotation error: {rot_err}");
-    assert!(exp.last_error().is_some());
     assert!(list_rotated(outside.path(), "svc.log").is_empty());
     assert!(!outside.join("svc.log").exists());
 
@@ -835,6 +856,7 @@ mod native {
     let combo = FileExporter::new(FileExporterConfig::new(&combo_path).with_rotation(RotationPolicy::DailyOrSize(60))).unwrap();
     combo.export(&make_message(1, day0, "svc", LoggerType::Info, "size-burst-1-aaaaaaaaaaaaaaaaaaaaaa")).unwrap();
     combo.export(&make_message(2, day0 + 1, "svc", LoggerType::Info, "size-burst-2-bbbbbbbbbbbbbbbbbbbbbb")).unwrap();
+    combo.flush();
     assert_eq!(list_rotated(dir.path(), "combo.log."), vec!["combo.log.2023-11-14.000001"]);
     combo.export(&make_message(3, day1, "svc", LoggerType::Info, "day1-small")).unwrap();
     combo.flush();
@@ -1079,10 +1101,10 @@ mod native {
     let ok_msg = make_message(4, 1_700_000_000_004, "metrics", LoggerType::Info, "recovered");
     console.export(&ok_msg).unwrap();
     file.export(&ok_msg).unwrap();
-    assert!(console.last_error().is_none());
-    assert!(file.last_error().is_none());
     console.flush();
     file.flush();
+    assert!(console.last_error().is_none());
+    assert!(file.last_error().is_none());
     let console_out = SharedBuf::read_utf8(&console_buf);
     let file_out = std::fs::read_to_string(&log_path).unwrap();
     assert_eq!(console_out, file_out);
@@ -1184,5 +1206,304 @@ mod native {
       assert_eq!(parsed.bindings.get("bad\r\nkey\x1b[1m").and_then(LogValue::as_str), Some(raw_val));
       assert_eq!(parsed.bindings.get("disp").and_then(LogValue::as_str), Some(raw_val));
     }
+  }
+
+  #[test]
+  fn file_exporter_restart_jumps_past_existing_archive_sequences_in_single_pass() {
+    let dir = TempDirGuard::new("restart-archive-jump");
+    let log_path = dir.join("svc.log");
+    let day0 = 1_700_000_000_000u64; // 2023-11-14 UTC
+
+    // Pre-populate archive .000001 and a high-sequence archive .000250 (with a gap in between),
+    // plus an archive from a different date that must not affect 2023-11-14's sequence.
+    std::fs::write(dir.join("svc.log.2023-11-14.000001"), "existing-1\n").unwrap();
+    std::fs::write(dir.join("svc.log.2023-11-14.000250"), "existing-250\n").unwrap();
+    std::fs::write(dir.join("svc.log.2023-11-13.009999"), "prev-day\n").unwrap();
+
+    let exp = FileExporter::new(FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(45))).unwrap();
+    exp.export(&make_message(1, day0, "svc", LoggerType::Info, "first-record-padding-00000000000000")).unwrap();
+    exp.export(&make_message(2, day0 + 1, "svc", LoggerType::Info, "second-record-padding-1111111111111")).unwrap();
+    exp.export(&make_message(3, day0 + 2, "svc", LoggerType::Info, "third-record-padding-22222222222222")).unwrap();
+    exp.flush();
+
+    let archives = list_rotated(dir.path(), "svc.log.");
+    assert_eq!(archives, vec!["svc.log.2023-11-13.009999", "svc.log.2023-11-14.000001", "svc.log.2023-11-14.000250", "svc.log.2023-11-14.000251", "svc.log.2023-11-14.000252"]);
+    assert_eq!(std::fs::read_to_string(dir.join("svc.log.2023-11-14.000001")).unwrap(), "existing-1\n");
+    assert_eq!(std::fs::read_to_string(dir.join("svc.log.2023-11-14.000250")).unwrap(), "existing-250\n");
+    assert!(std::fs::read_to_string(dir.join("svc.log.2023-11-14.000251")).unwrap().contains("first-record-padding"));
+    assert!(std::fs::read_to_string(dir.join("svc.log.2023-11-14.000252")).unwrap().contains("second-record-padding"));
+    assert!(std::fs::read_to_string(&log_path).unwrap().contains("third-record-padding"));
+  }
+
+  #[test]
+  fn console_exporter_timer_responsiveness_under_stalled_sink() {
+    use std::time::{Duration, Instant};
+
+    // Part A: Hard-blocked sink must not block caller threads when enqueueing within queue capacity.
+    struct GatedWriter {
+      entered: Option<mpsc::Sender<()>>,
+      release: Option<mpsc::Receiver<()>>,
+      written: Arc<Mutex<Vec<u8>>>,
+    }
+    impl std::io::Write for GatedWriter {
+      fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(tx) = self.entered.take() {
+          let _ = tx.send(());
+        }
+        if let Some(rx) = self.release.take() {
+          let _ = rx.recv();
+        }
+        self.written.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+      }
+      fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+      }
+    }
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let exp = ConsoleExporter::with_writer(
+      ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8()),
+      GatedWriter { entered: Some(entered_tx), release: Some(release_rx), written: Arc::clone(&written) },
+    );
+
+    exp.export(&make_message(1, 1_700_000_000_001, "stall", LoggerType::Info, "gate-0")).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(2)).expect("worker entered write");
+
+    let start = Instant::now();
+    for sn in 2..=128u64 {
+      exp.export(&make_message(sn, 1_700_000_000_000 + sn, "stall", LoggerType::Info, "non-blocking")).unwrap();
+    }
+    let enqueue_elapsed = start.elapsed();
+    assert!(enqueue_elapsed < Duration::from_millis(50), "caller stalled while sink was blocked: {enqueue_elapsed:?}");
+
+    release_tx.send(()).unwrap();
+    exp.flush();
+    assert_eq!(String::from_utf8(written.lock().unwrap().clone()).unwrap().lines().count(), 128);
+
+    // Part B: 2ms timer ticks alongside 4 concurrent logging threads hitting a 200us-stalled sink.
+    struct SlowWriter {
+      delay: Duration,
+      lines: Arc<AtomicUsize>,
+    }
+    impl std::io::Write for SlowWriter {
+      fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        std::thread::sleep(self.delay);
+        self.lines.fetch_add(buf.iter().filter(|&&b| b == b'\n').count(), Ordering::Relaxed);
+        Ok(buf.len())
+      }
+      fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+      }
+    }
+
+    let lines = Arc::new(AtomicUsize::new(0));
+    let slow_exp =
+      Arc::new(ConsoleExporter::with_writer(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8()), SlowWriter { delay: Duration::from_micros(200), lines: Arc::clone(&lines) }));
+    let svc = service_clean();
+    svc.register_exporter(slow_exp.clone());
+
+    let done = Arc::new(AtomicBool::new(false));
+    let timer_done = Arc::clone(&done);
+    let timer_handle = std::thread::spawn(move || {
+      let interval = Duration::from_millis(2);
+      let mut lags = Vec::new();
+      while !timer_done.load(Ordering::Acquire) {
+        let target = Instant::now() + interval;
+        std::thread::sleep(interval);
+        lags.push(Instant::now().saturating_duration_since(target));
+      }
+      lags
+    });
+
+    let barrier = Arc::new(Barrier::new(4));
+    let workers: Vec<_> = (0..4usize)
+      .map(|tid| {
+        let (svc, b) = (svc.clone(), Arc::clone(&barrier));
+        std::thread::spawn(move || {
+          let log = svc.logger(format!("worker:{tid}"));
+          b.wait();
+          let t0 = Instant::now();
+          for i in 0..100u64 {
+            log.info(vec![format!("burst-{tid}-{i}").into()]);
+          }
+          t0.elapsed()
+        })
+      })
+      .collect();
+
+    for h in workers {
+      let elapsed = h.join().unwrap();
+      // 100 synchronous 200us writes across 4 threads would take >= 80ms; background worker returns in <15ms.
+      assert!(elapsed < Duration::from_millis(50), "logging caller thread stalled: {elapsed:?}");
+    }
+    done.store(true, Ordering::Release);
+    let mut lags = timer_handle.join().unwrap();
+    if !lags.is_empty() {
+      lags.sort_unstable();
+      let p99 = lags[(lags.len() * 99) / 100];
+      assert!(p99 < Duration::from_millis(20), "timer p99 lag too high under stalled sink: {p99:?}");
+    }
+    svc.flush();
+    assert_eq!(lines.load(Ordering::Relaxed) + slow_exp.dropped_count() as usize, 400);
+  }
+
+  #[test]
+  fn bounded_queue_overflow_is_non_blocking_tracks_drops_and_records_last_error() {
+    use std::time::{Duration, Instant};
+
+    use cordis_logger::DEFAULT_QUEUE_CAPACITY;
+
+    struct BlockingWriter {
+      entered: Option<mpsc::Sender<()>>,
+      release: Option<mpsc::Receiver<()>>,
+      lines: Arc<AtomicUsize>,
+    }
+    impl std::io::Write for BlockingWriter {
+      fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(tx) = self.entered.take() {
+          let _ = tx.send(());
+        }
+        if let Some(rx) = self.release.take() {
+          let _ = rx.recv();
+        }
+        self.lines.fetch_add(buf.iter().filter(|&&b| b == b'\n').count(), Ordering::Relaxed);
+        Ok(buf.len())
+      }
+      fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+      }
+    }
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let lines = Arc::new(AtomicUsize::new(0));
+    let exp = ConsoleExporter::with_writer(
+      ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8()),
+      BlockingWriter { entered: Some(entered_tx), release: Some(release_rx), lines: Arc::clone(&lines) },
+    );
+
+    // Block worker thread inside first write().
+    exp.export(&make_message(1, 1_700_000_000_001, "ovf", LoggerType::Info, "first")).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(2)).expect("worker blocked on gate");
+
+    let extra = 64usize;
+    let total_burst = DEFAULT_QUEUE_CAPACITY + extra;
+    let start = Instant::now();
+    let mut overflow_errs = 0usize;
+    for i in 0..total_burst {
+      if let Err(err) = exp.export(&make_message((i + 2) as u64, 1_700_000_000_002 + i as u64, "ovf", LoggerType::Info, "msg")) {
+        assert!(err.contains("queue full"), "unexpected overflow error: {err}");
+        overflow_errs += 1;
+      }
+    }
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(2), "try_send overflow path must be non-blocking: {elapsed:?}");
+    assert_eq!(overflow_errs, extra);
+    assert_eq!(exp.dropped_count(), extra as u64);
+    assert!(exp.last_error().as_deref().is_some_and(|e| e.contains("queue full")));
+
+    // Release gate and flush: all accepted records must reach the writer.
+    release_tx.send(()).unwrap();
+    exp.flush();
+    assert_eq!(lines.load(Ordering::Relaxed), 1 + DEFAULT_QUEUE_CAPACITY);
+
+    // Subsequent successful write clears last_error().
+    exp.export(&make_message(999_999, 1_700_000_999_999, "ovf", LoggerType::Info, "recovered")).unwrap();
+    exp.flush();
+    assert!(exp.last_error().is_none());
+    assert_eq!(lines.load(Ordering::Relaxed), 2 + DEFAULT_QUEUE_CAPACITY);
+  }
+
+  #[test]
+  fn flush_and_drop_barriers_guarantee_full_durability_for_console_and_file() {
+    let dir = TempDirGuard::new("barrier-durability");
+    let flush_path = dir.join("flush.log");
+    let drop_path = dir.join("drop.log");
+
+    // 1. Explicit LoggerService::flush() barrier across concurrent producers.
+    let (cw, cbuf) = SharedBuf::pair();
+    let console = Arc::new(ConsoleExporter::with_writer(ExporterConfig::new(), cw));
+    let file = Arc::new(FileExporter::new(FileExporterConfig::new(&flush_path)).unwrap());
+    let svc = service_clean();
+    svc.register_exporter(console.clone());
+    svc.register_exporter(file.clone());
+
+    let (threads, per_thread) = (4usize, 100usize);
+    let barrier = Arc::new(Barrier::new(threads));
+    let handles: Vec<_> = (0..threads)
+      .map(|t| {
+        let (svc, b) = (svc.clone(), Arc::clone(&barrier));
+        std::thread::spawn(move || {
+          let log = svc.logger(format!("dur:{t}"));
+          b.wait();
+          for i in 0..per_thread {
+            log.info(vec![format!("flush-{t}-{i}").into()]);
+          }
+        })
+      })
+      .collect();
+    for h in handles {
+      h.join().unwrap();
+    }
+    svc.flush();
+    let expected = threads * per_thread;
+    assert_eq!(console.dropped_count(), 0);
+    assert_eq!(file.dropped_count(), 0);
+    assert_eq!(SharedBuf::read_utf8(&cbuf).lines().count(), expected);
+    assert_eq!(std::fs::read_to_string(&flush_path).unwrap().lines().count(), expected);
+
+    // 2. Drop barrier without explicit flush() writes and flushes 100% of accepted records.
+    let (dcw, dcbuf) = SharedBuf::pair();
+    {
+      let drop_console = ConsoleExporter::with_writer(ExporterConfig::new(), dcw);
+      let drop_file = FileExporter::new(FileExporterConfig::new(&drop_path)).unwrap();
+      for i in 0..200u64 {
+        let msg = make_message(i + 1, 1_700_000_000_000 + i, "drop", LoggerType::Info, &format!("drop-rec-{i}"));
+        drop_console.export(&msg).unwrap();
+        drop_file.export(&msg).unwrap();
+      }
+    }
+    assert_eq!(SharedBuf::read_utf8(&dcbuf).lines().count(), 200);
+    assert_eq!(std::fs::read_to_string(&drop_path).unwrap().lines().count(), 200);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn file_exporter_background_worker_rotation_pruning_and_symlink_rejection() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDirGuard::new("bg-file-rot-sym");
+    let outside = TempDirGuard::new("bg-file-outside");
+    let log_path = dir.join("worker.log");
+    let victim = outside.join("victim.log");
+    std::fs::write(&victim, "untouched\n").unwrap();
+
+    let exp = FileExporter::new(FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(64)).with_max_files(Some(3))).unwrap();
+    for i in 1..=20u64 {
+      exp.export(&make_message(i, 1_700_000_000_000 + i, "bg", LoggerType::Info, &format!("rot-payload-{i:02}-0123456789abcdef"))).unwrap();
+    }
+    exp.flush();
+    assert_eq!(exp.dropped_count(), 0);
+    assert!(exp.last_error().is_none());
+    let archives = list_rotated(dir.path(), "worker.log.");
+    assert!(!archives.is_empty() && archives.len() <= 3, "expected 1..=3 pruned archives, got {}", archives.len());
+
+    // Replace active file with a symlink and trigger background rotation: must reject via O_NOFOLLOW and report via last_error().
+    std::fs::remove_file(&log_path).unwrap();
+    symlink(&victim, &log_path).unwrap();
+    exp.export(&make_message(21, 1_700_000_000_021, "bg", LoggerType::Info, "trigger-symlink-rot-0123456789abcdef0123456789")).unwrap();
+    exp.flush();
+    assert!(exp.last_error().as_deref().is_some_and(|e| e.contains("symlink")));
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched\n");
+
+    // Unlink symlink and recover on background worker.
+    std::fs::remove_file(&log_path).unwrap();
+    exp.export(&make_message(22, 1_700_000_000_022, "bg", LoggerType::Info, "bg-recovered")).unwrap();
+    exp.flush();
+    assert!(exp.last_error().is_none());
+    assert!(std::fs::read_to_string(&log_path).unwrap().contains("bg-recovered"));
   }
 }

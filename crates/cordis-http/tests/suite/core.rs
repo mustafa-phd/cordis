@@ -760,15 +760,22 @@ mod unit {
   }
 
   mod http_helpers {
-    use cordis_http::{is_valid_http_field_value, mime_type_for_path};
+    use std::borrow::Cow;
+
+    use cordis_http::{
+      HeaderPatch, HttpConfig, HttpHeaders, RetryConfig, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_token, mime_type_for_path, resolve_retry_policy, sanitize_header_value,
+      validate_http_config, validate_http_headers,
+    };
 
     #[test]
     fn is_valid_http_field_value_boundaries() {
       for valid in ["", "text/plain; charset=utf-8", " ", "~", "a\tb", "\t", "café", "日本語", "obs-\u{0080}-text"] {
         assert!(is_valid_http_field_value(valid), "expected valid HTTP field value: {valid:?}");
+        assert!(is_valid_http_header_value(valid), "expected valid HTTP header value: {valid:?}");
       }
       for invalid in ["\x00", "bad\x00val", "\x08", "\x0B", "\x0C", "\x1F", "\x7F", "ok\r\nX-Injected: 1", "line1\rline2", "line1\nline2"] {
         assert!(!is_valid_http_field_value(invalid), "expected invalid HTTP field value: {invalid:?}");
+        assert!(!is_valid_http_header_value(invalid), "expected invalid HTTP header value: {invalid:?}");
       }
       for b in 0u8..=0x7F {
         let bytes = [b];
@@ -776,6 +783,62 @@ mod unit {
         let expected = b == b'\t' || (0x20..=0x7E).contains(&b);
         assert_eq!(is_valid_http_field_value(s), expected, "unexpected result for ASCII byte 0x{b:02X}");
       }
+    }
+
+    #[test]
+    fn http_token_and_header_validators_reject_injection_and_malformed_inputs() {
+      for valid_name in ["X-Custom-Header", "content-type", "Accept", "!#$%&'*+-.^_`|~09AZaz"] {
+        assert!(is_valid_http_token(valid_name), "expected valid token: {valid_name:?}");
+      }
+      for invalid_name in [
+        "", " ", "X Test", "X\tTest", "X:Test", "X/Test", "X(Test)", "X<Test>", "X=Test", "X?Test", "X@Test", "X[Test]", "X\\Test", "X{Test}", "X\"Test\"", "X,Test", "X;Test", "X\r\nInjected",
+        "X\nInjected", "X\0Null", "X\x7fDel", "X-café",
+      ] {
+        assert!(!is_valid_http_token(invalid_name), "expected invalid token: {invalid_name:?}");
+      }
+
+      assert_eq!(validate_http_headers(&[("X-Ok".into(), "value\t1".into()), ("Accept".into(), "*/*".into())]), Ok(()));
+      for bad_name in ["", "Bad Name", "Bad:Name", "Bad\r\nName", "Bad\0Name", "X-é"] {
+        assert_eq!(validate_http_headers(&[(bad_name.into(), "ok".into())]), Err("invalid HTTP header name"), "expected name rejection for {bad_name:?}");
+      }
+      for bad_val in ["ok\r\nX-Evil: 1", "ok\nX-Evil: 1", "ok\rX-Evil: 1", "nul\0byte", "del\x7fchar", "ctl\x01char", "vt\x0bchar", "ff\x0cchar"] {
+        assert_eq!(validate_http_headers(&[("X-Test".into(), bad_val.into())]), Err("invalid HTTP header value"), "expected value rejection for {bad_val:?}");
+      }
+
+      // sanitize_header_value borrows valid values and strips C0/CRLF/NUL/DEL from invalid values.
+      assert!(matches!(sanitize_header_value("clean\tvalue"), Cow::Borrowed("clean\tvalue")));
+      assert_eq!(sanitize_header_value("a\r\nb\0c\x7fd\x01e\tf").as_ref(), "abcde\tf");
+
+      // HttpHeaders::set_sanitized / append_sanitized drop invalid names and strip control bytes.
+      let mut hdrs = HttpHeaders::new();
+      hdrs.set_sanitized("Bad Name", "val");
+      hdrs.append_sanitized("Bad\r\nName", "val");
+      hdrs.set_sanitized("X-Safe", "v1\r\nInjected: 1\0");
+      hdrs.append_sanitized("X-Safe", "v2\x7f");
+      assert_eq!(hdrs.len(), 1);
+      assert_eq!(hdrs.get_all("x-safe"), &["v1Injected: 1".to_owned(), "v2".to_owned()]);
+
+      // validate_http_config rejects invalid header names/values in HttpConfig::headers.
+      for bad_patch in
+        [HeaderPatch::new().set("Bad:Name", "ok"), HeaderPatch::new().set("X-Test", "val\r\nX-Injected: 1"), HeaderPatch::new().append("X-Test", "val\0null"), HeaderPatch::new().omit("Bad Name")]
+      {
+        let cfg = HttpConfig { headers: bad_patch, ..HttpConfig::default() };
+        assert!(validate_http_config(&cfg).is_err(), "validate_http_config must reject invalid header patch");
+      }
+    }
+
+    #[test]
+    fn retry_policy_allows_method_case_insensitive_and_long_methods() {
+      let policy = resolve_retry_policy(&RetryConfig { methods: Some(vec!["get".into(), "VERY-LONG-CUSTOM-HTTP-METHOD".into()]), ..RetryConfig::default() });
+      assert!(policy.allows_method("GET"));
+      assert!(policy.allows_method("get"));
+      assert!(policy.allows_method("GeT"));
+      assert!(policy.allows_method("VERY-LONG-CUSTOM-HTTP-METHOD"));
+      assert!(policy.allows_method("very-long-custom-http-method"));
+      assert!(policy.allows_method("Very-Long-Custom-Http-Method"));
+      assert!(!policy.allows_method("POST"));
+      assert!(!policy.allows_method("very-long-other-custom-method"));
+      assert!(!policy.allows_method("géT"));
     }
 
     #[test]
@@ -2723,7 +2786,7 @@ mod client_and_requests {
           "content_length": req.header("content-length"),
           "transfer_encoding": req.header("transfer-encoding"),
           "body_len": req.body.len(),
-          "body_hash": blake3::hash(&req.body).to_hex().to_string(),
+          "body_hash": cordis_integrity::blake3_hash(&req.body).to_hex(),
         });
         (200, vec![("Content-Type".into(), "application/json".into())], serde_json::to_vec(&resp).unwrap())
       })
@@ -2744,7 +2807,7 @@ mod client_and_requests {
       expected.extend_from_slice(b"\r\n--stream-bound\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"report.txt\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n");
       expected.extend_from_slice(&file_data);
       expected.extend_from_slice(b"\r\n--stream-bound--\r\n");
-      let expected_hash = blake3::hash(&expected).to_hex().to_string();
+      let expected_hash = cordis_integrity::blake3_hash(&expected).to_hex();
 
       // 1. All parts have known length (text + bytes + stream_with_length + file) -> exact Content-Length, no chunked.
       let known_form = MultipartForm::with_boundary("stream-bound")
@@ -2788,7 +2851,7 @@ mod client_and_requests {
       assert!(!mem_stream_body.is_replayable());
       let mem_resp: serde_json::Value = http.post("/upload-mem-stream").body(mem_stream_body).send().await.unwrap().json().await.unwrap();
       assert_eq!(mem_resp["content_length"], mem_expected.len().to_string());
-      assert_eq!(mem_resp["body_hash"], blake3::hash(&mem_expected).to_hex().to_string());
+      assert_eq!(mem_resp["body_hash"], cordis_integrity::blake3_hash(&mem_expected).to_hex());
 
       // 4. Error handling: missing file and invalid streaming form boundary fail eagerly with ConfigError.
       let missing_err = MultipartPart::file(tmp.path().join("does-not-exist.bin")).await.unwrap_err();

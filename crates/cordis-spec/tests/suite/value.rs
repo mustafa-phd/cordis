@@ -1014,8 +1014,6 @@ fn untagged_config_value_decodes_all_scalar_variants_in_lenient_and_strict_modes
     (RawInput::U64(0), ConfigValue::Int(0)),
     (RawInput::U64(99), ConfigValue::Int(99)),
     (RawInput::U64(i64::MAX as u64), ConfigValue::Int(i64::MAX)),
-    (RawInput::U64((i64::MAX as u64) + 1), ConfigValue::Int(i64::MAX)),
-    (RawInput::U64(u64::MAX), ConfigValue::Int(i64::MAX)),
     (RawInput::F64(-3.25), ConfigValue::Float(-3.25)),
     (RawInput::F64(1.5), ConfigValue::Float(1.5)),
     (RawInput::Str("borrowed"), ConfigValue::String("borrowed".into())),
@@ -1036,7 +1034,7 @@ fn untagged_config_value_decodes_nested_arrays_and_objects() {
       "items".into(),
       RawInput::Seq(vec![
         RawInput::None,
-        RawInput::U64(u64::MAX),
+        RawInput::U64(i64::MAX as u64),
         RawInput::Map(vec![("nested_str".into(), RawInput::String("ok".into())), ("nested_arr".into(), RawInput::Seq(vec![RawInput::Bool(true), RawInput::F64(2.5)]))]),
       ]),
     ),
@@ -1056,6 +1054,153 @@ fn untagged_config_value_decodes_nested_arrays_and_objects() {
 
   assert_eq!(decode_lenient(input.clone()).expect("lenient nested"), expected);
   assert_eq!(decode_strict(input).expect("strict nested"), expected);
+}
+
+#[test]
+fn untagged_config_value_rejects_u64_above_i64_max() {
+  let max_ok = RawInput::U64(i64::MAX as u64);
+  assert_eq!(decode_lenient(max_ok.clone()).expect("lenient i64::MAX"), ConfigValue::Int(i64::MAX));
+  assert_eq!(decode_strict(max_ok).expect("strict i64::MAX"), ConfigValue::Int(i64::MAX));
+
+  let overflow_cases =
+    [RawInput::U64((i64::MAX as u64) + 1), RawInput::U64(u64::MAX), RawInput::Seq(vec![RawInput::U64((i64::MAX as u64) + 1)]), RawInput::Map(vec![("big".into(), RawInput::U64(u64::MAX))])];
+  for input in overflow_cases {
+    let err_lenient = decode_lenient(input.clone()).unwrap_err().to_string();
+    assert!(err_lenient.contains("exceeds i64::MAX"), "unexpected lenient error: {err_lenient}");
+    let err_strict = decode_strict(input).unwrap_err().to_string();
+    assert!(err_strict.contains("exceeds i64::MAX"), "unexpected strict error: {err_strict}");
+  }
+}
+
+#[test]
+fn untagged_config_value_rejects_excessive_nesting_depth() {
+  use cordis_spec::schema::MAX_SCHEMA_DEPTH;
+
+  let build_seq = |depth: usize| {
+    let mut v = RawInput::I64(1);
+    for _ in 0..depth {
+      v = RawInput::Seq(vec![v]);
+    }
+    v
+  };
+  let build_map = |depth: usize| {
+    let mut v = RawInput::I64(1);
+    for _ in 0..depth {
+      v = RawInput::Map(vec![("k".into(), v)]);
+    }
+    v
+  };
+  let build_mixed = |depth: usize| {
+    let mut v = RawInput::Bool(true);
+    for i in 0..depth {
+      v = if i % 2 == 0 { RawInput::Seq(vec![v]) } else { RawInput::Map(vec![("k".into(), v)]) };
+    }
+    v
+  };
+
+  // Exact MAX_SCHEMA_DEPTH succeeds for arrays, maps, and mixed nesting.
+  for ok_input in [build_seq(MAX_SCHEMA_DEPTH), build_map(MAX_SCHEMA_DEPTH), build_mixed(MAX_SCHEMA_DEPTH)] {
+    assert!(decode_lenient(ok_input.clone()).is_ok());
+    assert!(decode_strict(ok_input).is_ok());
+  }
+
+  // Exceeding MAX_SCHEMA_DEPTH fails cleanly with a serde error.
+  for too_deep in [build_seq(MAX_SCHEMA_DEPTH + 1), build_map(MAX_SCHEMA_DEPTH + 1), build_mixed(MAX_SCHEMA_DEPTH + 1), build_seq(MAX_SCHEMA_DEPTH + 32), build_map(MAX_SCHEMA_DEPTH + 32)] {
+    let err_lenient = decode_lenient(too_deep.clone()).unwrap_err().to_string();
+    assert!(err_lenient.contains("nesting depth exceeded"), "unexpected lenient error: {err_lenient}");
+    let err_strict = decode_strict(too_deep).unwrap_err().to_string();
+    assert!(err_strict.contains("nesting depth exceeded"), "unexpected strict error: {err_strict}");
+  }
+}
+
+struct ForgedSeqAccess {
+  hint: Option<usize>,
+  items: std::vec::IntoIter<RawInput>,
+}
+impl<'de> serde::de::SeqAccess<'de> for ForgedSeqAccess {
+  type Error = serde::de::value::Error;
+  fn next_element_seed<T: serde::de::DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
+    match self.items.next() {
+      Some(item) => seed.deserialize(item).map(Some),
+      None => Ok(None),
+    }
+  }
+  fn size_hint(&self) -> Option<usize> {
+    self.hint
+  }
+}
+
+struct ForgedMapAccess {
+  hint: Option<usize>,
+  entries: std::vec::IntoIter<(String, RawInput)>,
+  pending: Option<RawInput>,
+}
+impl<'de> serde::de::MapAccess<'de> for ForgedMapAccess {
+  type Error = serde::de::value::Error;
+  fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
+    match self.entries.next() {
+      Some((k, v)) => {
+        self.pending = Some(v);
+        seed.deserialize(RawInput::String(k)).map(Some)
+      }
+      None => Ok(None),
+    }
+  }
+  fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
+    let v = self.pending.take().expect("next_value_seed called without next_key_seed");
+    seed.deserialize(v)
+  }
+  fn size_hint(&self) -> Option<usize> {
+    self.hint
+  }
+}
+
+enum ForgedContainer {
+  Seq(Option<usize>, Vec<RawInput>),
+  Map(Option<usize>, Vec<(String, RawInput)>),
+}
+impl<'de> serde::Deserializer<'de> for ForgedContainer {
+  type Error = serde::de::value::Error;
+  fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    match self {
+      Self::Seq(hint, items) => visitor.visit_seq(ForgedSeqAccess { hint, items: items.into_iter() }),
+      Self::Map(hint, entries) => visitor.visit_map(ForgedMapAccess { hint, entries: entries.into_iter(), pending: None }),
+    }
+  }
+  serde::forward_to_deserialize_any! {
+    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+    bytes byte_buf option unit unit_struct newtype_struct seq tuple
+    tuple_struct map struct enum identifier ignored_any
+  }
+}
+
+#[test]
+fn untagged_config_value_caps_forged_size_hint_without_oom() {
+  for hint in [Some(usize::MAX), Some(1_000_000_000)] {
+    // Empty seq & map with forged huge size_hint.
+    let empty_seq_lenient: cordis_spec::UntaggedConfigValue = serde::Deserialize::deserialize(ForgedContainer::Seq(hint, vec![])).expect("lenient empty forged seq");
+    assert_eq!(empty_seq_lenient.0, ConfigValue::Array(vec![]));
+    let empty_seq_strict: cordis_spec::value::UntaggedConfigValue<true> = serde::Deserialize::deserialize(ForgedContainer::Seq(hint, vec![])).expect("strict empty forged seq");
+    assert_eq!(empty_seq_strict.0, ConfigValue::Array(vec![]));
+
+    let empty_map_lenient: cordis_spec::UntaggedConfigValue = serde::Deserialize::deserialize(ForgedContainer::Map(hint, vec![])).expect("lenient empty forged map");
+    assert_eq!(empty_map_lenient.0, ConfigValue::object(vec![]));
+    let empty_map_strict: cordis_spec::value::UntaggedConfigValue<true> = serde::Deserialize::deserialize(ForgedContainer::Map(hint, vec![])).expect("strict empty forged map");
+    assert_eq!(empty_map_strict.0, ConfigValue::object(vec![]));
+
+    // Small non-empty seq & map with forged huge size_hint.
+    let seq_items = vec![RawInput::I64(1), RawInput::Str("two")];
+    let seq_lenient: cordis_spec::UntaggedConfigValue = serde::Deserialize::deserialize(ForgedContainer::Seq(hint, seq_items.clone())).expect("lenient forged seq");
+    assert_eq!(seq_lenient.0, ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::String("two".into())]));
+    let seq_strict: cordis_spec::value::UntaggedConfigValue<true> = serde::Deserialize::deserialize(ForgedContainer::Seq(hint, seq_items)).expect("strict forged seq");
+    assert_eq!(seq_strict.0, ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::String("two".into())]));
+
+    let map_entries = vec![("a".into(), RawInput::I64(10)), ("b".into(), RawInput::Bool(true))];
+    let map_lenient: cordis_spec::UntaggedConfigValue = serde::Deserialize::deserialize(ForgedContainer::Map(hint, map_entries.clone())).expect("lenient forged map");
+    assert_eq!(map_lenient.0, ConfigValue::object(vec![("a".into(), ConfigValue::Int(10)), ("b".into(), ConfigValue::Bool(true))]));
+    let map_strict: cordis_spec::value::UntaggedConfigValue<true> = serde::Deserialize::deserialize(ForgedContainer::Map(hint, map_entries)).expect("strict forged map");
+    assert_eq!(map_strict.0, ConfigValue::object(vec![("a".into(), ConfigValue::Int(10)), ("b".into(), ConfigValue::Bool(true))]));
+  }
 }
 
 #[test]
@@ -1100,4 +1245,70 @@ fn untagged_config_value_duplicate_keys_strict_vs_lenient() {
     ConfigValue::Array(vec![ConfigValue::object(vec![("dup".into(), ConfigValue::Bool(false))])])
   );
   assert_eq!(decode_strict(array_nested_dup).unwrap_err().to_string(), "duplicate config field `dup`");
+}
+
+#[test]
+fn config_object_threshold_12_promotion_swap_remove_and_duplicate_overwrites() {
+  let mut obj = ConfigObject::new();
+  let mut expected: Vec<(String, ConfigValue)> = Vec::new();
+
+  // Populate exactly 12 unique entries (OBJECT_INDEX_THRESHOLD = 12).
+  for i in 0..12_i64 {
+    let k = format!("f{i:02}");
+    let v = ConfigValue::Int(i);
+    obj.insert(k.clone(), v.clone());
+    expected.push((k, v));
+    assert_object_matches(&obj, &expected);
+  }
+
+  // Duplicate overwrites at len == 12 keep exact order and length without promoting.
+  for (idx, val) in [(0, 100), (6, 106), (11, 111)] {
+    obj.insert(expected[idx].0.clone(), ConfigValue::Int(val));
+    expected[idx].1 = ConfigValue::Int(val);
+    assert_object_matches(&obj, &expected);
+  }
+
+  // Promote across 12 -> 13 and grow to 15.
+  for i in 12..15_i64 {
+    let k = format!("f{i:02}");
+    let v = ConfigValue::Int(i);
+    obj.insert(k.clone(), v.clone());
+    expected.push((k, v));
+    assert_object_matches(&obj, &expected);
+  }
+
+  // Duplicate overwrites across boundary indices (0, 11, 12, 14) while indexed.
+  for (idx, val) in [(0, 200), (11, 211), (12, 212), (14, 214)] {
+    obj.insert(expected[idx].0.clone(), ConfigValue::Int(val));
+    expected[idx].1 = ConfigValue::Int(val);
+  }
+  assert_object_matches(&obj, &expected);
+
+  // swap_remove from front and middle while staying > 12 (15 -> 14 -> 13), then cross 13 -> 12.
+  for remove_idx in [0usize, 6, 0] {
+    let (k, v) = expected.swap_remove(remove_idx);
+    assert_eq!(obj.remove(&k), Some(v));
+    assert!(!obj.contains_key(&k));
+    assert_eq!(obj.get(&k), None);
+    assert_object_matches(&obj, &expected);
+  }
+  assert_eq!(obj.len(), 12);
+
+  // Re-promote 12 -> 13 and verify swapped-tail and newly inserted keys.
+  obj.insert("promoted_13", ConfigValue::String("ok".into()));
+  expected.push(("promoted_13".into(), ConfigValue::String("ok".into())));
+  assert_object_matches(&obj, &expected);
+
+  // from_entries with duplicates collapsing to exactly 12 vs 13 unique keys.
+  let mut raw_12: Vec<(String, ConfigValue)> = (0..12_i64).map(|i| (format!("u{i:02}"), ConfigValue::Int(i))).collect();
+  raw_12.extend([("u00".into(), ConfigValue::Int(500)), ("u11".into(), ConfigValue::Int(511)), ("u00".into(), ConfigValue::Int(600))]);
+  let mut obj_12 = ConfigObject::from_entries(raw_12);
+  let mut exp_12: Vec<(String, ConfigValue)> = (0..12_i64).map(|i| (format!("u{i:02}"), ConfigValue::Int(i))).collect();
+  exp_12[0].1 = ConfigValue::Int(600);
+  exp_12[11].1 = ConfigValue::Int(511);
+  assert_object_matches(&obj_12, &exp_12);
+
+  obj_12.insert("u12", ConfigValue::Int(12));
+  exp_12.push(("u12".into(), ConfigValue::Int(12)));
+  assert_object_matches(&obj_12, &exp_12);
 }
