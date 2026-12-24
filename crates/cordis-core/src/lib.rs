@@ -730,6 +730,26 @@ pub trait EventKey: 'static {
   type Output: Send + Sync + 'static;
 }
 
+#[macro_export]
+macro_rules! event_key {
+  ($(#[$meta:meta])* $vis:vis $name:ident => $str_name:literal, $payload:ty $(,)?) => {
+    $crate::event_key!($(#[$meta])* $vis $name => $str_name, $crate::SyncMode, $payload, ());
+  };
+  ($(#[$meta:meta])* $vis:vis $name:ident => $str_name:literal, $mode:ty, $payload:ty $(,)?) => {
+    $crate::event_key!($(#[$meta])* $vis $name => $str_name, $mode, $payload, ());
+  };
+  ($(#[$meta:meta])* $vis:vis $name:ident => $str_name:literal, $mode:ty, $payload:ty, $output:ty $(,)?) => {
+    $(#[$meta])*
+    $vis struct $name;
+    impl $crate::EventKey for $name {
+      const NAME: &'static str = $str_name;
+      type Mode = $mode;
+      type Payload = $payload;
+      type Output = $output;
+    }
+  };
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EventOptions {
   pub prepend: bool,
@@ -1872,13 +1892,19 @@ impl Context {
     }
   }
   pub fn on_service<F: Fn(&ServiceChangePayload) -> Result<(), CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
-    self.on::<ServiceEvent, _>(l, EventOptions::default())
+    self.on_default::<ServiceEvent, _>(l)
   }
   pub fn notify(&self, names: &[&str]) {
     names.iter().for_each(|&n| self.inner.root.services.notify_service_change(self, n, self.realm_id(n)));
   }
   pub fn use_component(&self, component: Component) -> Result<Fiber, CoreError> {
     self.use_component_with(component, Arc::new(()), FiberOptions::default())
+  }
+  pub fn use_component_config<C: Any + Send + Sync + 'static>(&self, component: Component, config: C) -> Result<Fiber, CoreError> {
+    self.use_component_with(component, into_any_arc(config), FiberOptions::default())
+  }
+  pub fn use_component_config_with<C: Any + Send + Sync + 'static>(&self, component: Component, config: C, options: FiberOptions) -> Result<Fiber, CoreError> {
+    self.use_component_with(component, into_any_arc(config), options)
   }
   pub fn inject<F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(&self, deps: impl Into<Inject>, cb: F) -> Result<Fiber, CoreError> {
     self.use_component(Component::new(cb).with_inject(deps))
@@ -1887,7 +1913,7 @@ impl Context {
     self.try_replace(old, new_comp).unwrap_or_default()
   }
   pub fn on_error<F: Fn(&FiberErrorReport) -> Result<(), CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
-    self.on::<ErrorEvent, _>(l, EventOptions::default())
+    self.on_default::<ErrorEvent, _>(l)
   }
   #[doc(hidden)]
   pub fn component_count(&self) -> usize {
@@ -1943,23 +1969,44 @@ impl Context {
   pub fn on<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> {
     self.reg_sync::<E, F>(l, o, false)
   }
+  pub fn on_default<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
+    self.on::<E, F>(l, EventOptions::default())
+  }
   pub fn once<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> {
     self.reg_sync::<E, F>(l, o, true)
+  }
+  pub fn once_default<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
+    self.once::<E, F>(l, EventOptions::default())
   }
   pub fn on_async<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(
     &self, l: F, o: EventOptions,
   ) -> Result<Disposable, CoreError> {
     self.reg_async::<E, F, Fut>(l, o, false)
   }
+  pub fn on_async_default<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(
+    &self, l: F,
+  ) -> Result<Disposable, CoreError> {
+    self.on_async::<E, F, Fut>(l, EventOptions::default())
+  }
   pub fn once_async<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(
     &self, l: F, o: EventOptions,
   ) -> Result<Disposable, CoreError> {
     self.reg_async::<E, F, Fut>(l, o, true)
   }
+  pub fn once_async_default<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(
+    &self, l: F,
+  ) -> Result<Disposable, CoreError> {
+    self.once_async::<E, F, Fut>(l, EventOptions::default())
+  }
   pub fn on_cascade_async<E: EventKey<Mode = AsyncCascadeMode>, F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync + 'static>(
     &self, l: F, o: EventOptions,
   ) -> Result<Disposable, CoreError> {
     self.register::<E>(HookHandler::Cascade(Box::new(Arc::new(move |p, next| catch_async_call(E::NAME, || l(p, next))) as TypedAsyncCascade<E::Payload, E::Output>)), o, false)
+  }
+  pub fn on_cascade_async_default<E: EventKey<Mode = AsyncCascadeMode>, F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync + 'static>(
+    &self, l: F,
+  ) -> Result<Disposable, CoreError> {
+    self.on_cascade_async::<E, F>(l, EventOptions::default())
   }
   pub fn emit<E: EventKey<Mode = SyncMode>>(&self, payload: &E::Payload) -> Result<(), AggregateError> {
     self.inner.root.events.emit_in_scope::<E>(&self.inner.scope, payload)
@@ -2132,6 +2179,13 @@ impl Context {
       )
     })
   }
+  pub fn wait_for_default<E: EventKey<Mode = SyncMode>>(&self, signal: Option<AbortSignal>) -> BoxFuture<'static, Result<E::Payload, CoreError>>
+  where
+    E::Payload: Clone,
+    E::Output: Default,
+  {
+    self.wait_for::<E>(EventOptions::default(), signal)
+  }
   pub fn wait_for_async<E: EventKey<Mode = AsyncMode>>(&self, o: EventOptions, signal: Option<AbortSignal>) -> BoxFuture<'static, Result<Arc<E::Payload>, CoreError>>
   where
     E::Output: Default,
@@ -2145,6 +2199,12 @@ impl Context {
         o,
       )
     })
+  }
+  pub fn wait_for_async_default<E: EventKey<Mode = AsyncMode>>(&self, signal: Option<AbortSignal>) -> BoxFuture<'static, Result<Arc<E::Payload>, CoreError>>
+  where
+    E::Output: Default,
+  {
+    self.wait_for_async::<E>(EventOptions::default(), signal)
   }
   fn same_root_scope<'a>(&self, src: &'a Context) -> Result<&'a Scope, CoreError> {
     Arc::ptr_eq(&self.inner.root, &src.inner.root).then_some(&src.inner.scope).ok_or_else(|| CoreError::custom("cannot emit event with source context from a different root"))
@@ -2361,6 +2421,16 @@ impl Context {
   }
 }
 
+fn into_any_arc<C: Any + Send + Sync + 'static>(config: C) -> AnyArc {
+  let mut opt = Some(config);
+  if let Some(any_arc) = (&mut opt as &mut dyn Any).downcast_mut::<Option<AnyArc>>()
+    && let Some(arc) = any_arc.take()
+  {
+    return arc;
+  }
+  Arc::new(opt.expect("config present"))
+}
+
 // --- Services, scoped handles, and registry ---
 
 type ValueCheckFn = fn(&(dyn Any + Send + Sync), &Context) -> bool;
@@ -2479,18 +2549,12 @@ impl<T: ?Sized> fmt::Debug for Scoped<T> {
   }
 }
 
-macro_rules! sync_event_key {
-  ($($name:ident => $str_name:literal, $payload:ty);+ $(;)?) => {
-    $(pub struct $name; impl EventKey for $name { const NAME: &'static str = $str_name; type Mode = SyncMode; type Payload = $payload; type Output = (); })+
-  };
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceChangePayload {
   pub name: String,
   pub realm: RealmId,
 }
-sync_event_key! { ServiceEvent => "service", ServiceChangePayload; }
+event_key!(pub ServiceEvent => "service", ServiceChangePayload);
 
 struct BindingValue {
   value: AnyArc,
@@ -2895,7 +2959,7 @@ pub struct FiberErrorReport {
   pub fiber: Fiber,
   pub error: CoreError,
 }
-sync_event_key! { ErrorEvent => "error", FiberErrorReport; }
+event_key!(pub ErrorEvent => "error", FiberErrorReport);
 
 #[derive(Clone)]
 struct InjectEntry {
@@ -3838,6 +3902,9 @@ impl Fiber {
       }
       Ok(())
     })
+  }
+  pub fn update_config<C: Any + Send + Sync + 'static>(&self, config: C) -> BoxFuture<'static, Result<(), CoreError>> {
+    self.update(into_any_arc(config))
   }
   pub fn update(&self, config: AnyArc) -> BoxFuture<'static, Result<(), CoreError>> {
     let ((tx, mut rx), mut disposed, mut superseded) = (oneshot::channel(), false, None);

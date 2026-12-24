@@ -137,13 +137,11 @@ async fn parent_child_cascade_disposal_and_error_reporting() {
   assert_eq!(root.component_count(), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn apply_and_dispose_timeouts_with_paused_clock() {
-  tokio::time::pause();
-
   let root = Context::new();
   let slow_apply = Component::new_async(|_| async {
-    tokio::time::sleep(Duration::from_secs(60)).await;
+    std::future::pending::<()>().await;
     Ok(EffectOutput::None)
   });
   let opts = FiberOptions { apply_timeout: Some(Duration::from_millis(50)), dispose_timeout: Some(Duration::from_millis(50)) };
@@ -167,7 +165,7 @@ async fn apply_and_dispose_timeouts_with_paused_clock() {
     .unwrap();
   let slow_dispose = Component::new(|_| {
     Ok(EffectOutput::async_fn(|| async {
-      tokio::time::sleep(Duration::from_secs(60)).await;
+      std::future::pending::<()>().await;
       Ok(())
     }))
   });
@@ -203,6 +201,43 @@ async fn fiber_task_and_concurrent_mount_dispose_race_freedom() {
   for h in handles {
     h.await.unwrap();
   }
+  root.flush().await;
+  assert_eq!(root.component_count(), 0);
+}
+
+#[tokio::test]
+async fn typed_component_config_and_update_config_avoid_double_boxing_any_arc() {
+  let root = Context::new();
+  let seen = Arc::new(Mutex::new(Vec::<u32>::new()));
+  let s = seen.clone();
+
+  let comp = Component::with_config::<u32, _>(move |_ctx, cfg| {
+    s.lock().unwrap().push(*cfg);
+    Ok(EffectOutput::None)
+  })
+  .with_name("typed-cfg");
+
+  // Direct typed value without manual Arc::new(...).
+  let fiber = root.use_component_config(comp.clone(), 10_u32).unwrap();
+  fiber.await_active().await.unwrap();
+  assert_eq!(fiber.config_as::<u32>().as_deref(), Some(&10));
+
+  fiber.update_config(20_u32).await.unwrap();
+  assert_eq!(fiber.config_as::<u32>().as_deref(), Some(&20));
+
+  // Pre-erased Arc<dyn Any + Send + Sync> must not be double-boxed into Arc<AnyArc>.
+  let erased: Arc<dyn std::any::Any + Send + Sync> = Arc::new(30_u32);
+  fiber.update_config(erased).await.unwrap();
+  assert_eq!(fiber.config_as::<u32>().as_deref(), Some(&30));
+
+  let erased_init: Arc<dyn std::any::Any + Send + Sync> = Arc::new(40_u32);
+  let fiber2 = root.use_component_config_with(comp, erased_init, FiberOptions::default()).unwrap();
+  fiber2.await_active().await.unwrap();
+  assert_eq!(fiber2.config_as::<u32>().as_deref(), Some(&40));
+  assert_eq!(*seen.lock().unwrap(), vec![10, 20, 30, 40]);
+
+  fiber.dispose().await.unwrap();
+  fiber2.dispose().await.unwrap();
   root.flush().await;
   assert_eq!(root.component_count(), 0);
 }

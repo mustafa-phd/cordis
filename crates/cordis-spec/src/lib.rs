@@ -804,6 +804,10 @@ impl Field {
     self.default = Some(default);
     self
   }
+  pub fn with_description(mut self, description: impl Into<String>) -> Self {
+    self.description = Some(description.into());
+    self
+  }
 }
 impl Serialize for Field {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -878,6 +882,12 @@ impl ObjectBuilder {
     self.fields.insert(name.into(), Field::new(schema, required));
     self.last = Some(name.into());
     self
+  }
+  pub fn required_field(self, name: &str, schema: SchemaType) -> Self {
+    self.field(name, schema, true)
+  }
+  pub fn optional_field(self, name: &str, schema: SchemaType) -> Self {
+    self.field(name, schema, false)
   }
   pub fn field_with_default(self, name: &str, schema: SchemaType, default: ConfigValue) -> Self {
     self.field(name, schema, false).with_default(default)
@@ -1326,8 +1336,38 @@ fn eval<'a, const RESOLVE: bool, const COLLECT: bool>(schema: &'a SchemaType, va
 }
 
 impl SchemaType {
+  pub const fn boolean() -> Self {
+    Self::Boolean
+  }
+  pub const fn string() -> Self {
+    Self::String { min_len: None, max_len: None, one_of: None }
+  }
+  pub fn one_of(values: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    Self::String { min_len: None, max_len: None, one_of: Some(values.into_iter().map(Into::into).collect()) }
+  }
+  pub const fn number() -> Self {
+    Self::Number { min: None, max: None, integer: false }
+  }
+  pub const fn integer() -> Self {
+    Self::Integer { min: None, max: None }
+  }
+  pub const fn integer_range(min: Option<i64>, max: Option<i64>) -> Self {
+    Self::Integer { min, max }
+  }
+  pub const fn number_range(min: Option<f64>, max: Option<f64>) -> Self {
+    Self::Number { min, max, integer: false }
+  }
+  pub fn optional(self) -> Self {
+    Self::Optional { inner: Box::new(self) }
+  }
   pub fn array(items: SchemaType) -> ArrayBuilder {
     ArrayBuilder { items, min_items: None, max_items: None, unique_items: false }
+  }
+  pub fn map(values: SchemaType) -> Self {
+    Self::Map { values: Box::new(values) }
+  }
+  pub fn union(variants: impl Into<Vec<SchemaType>>) -> Self {
+    Self::Union { variants: variants.into() }
   }
   pub fn object() -> ObjectBuilder {
     ObjectBuilder { fields: BTreeMap::new(), strict: true, last: None }
