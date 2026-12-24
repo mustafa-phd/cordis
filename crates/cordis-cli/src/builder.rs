@@ -655,7 +655,7 @@ pub mod hmr {
           if n.is_empty() { "wasm-plugin" } else { n }.to_owned()
         };
         let sidecar_base = non_empty_parent(&key);
-        let effective_manifest = match cordis_package_wasm::load_wasm_sidecar_manifest_confined(&key, sidecar_base, crate::cli::env::io::MAX_MANIFEST_FILE_BYTES) {
+        let effective_manifest = match crate::runtime::config::load_confined_sidecar_manifest(&key, sidecar_base) {
           Ok(Some((_, loaded))) => {
             if let Err(er) = loader.resolve_manifest_limits(&loaded).and_then(|_| loader.resolve_manifest_fs_root(&loaded)) {
               if !manifest_unchanged && let Some(slot) = lock(&self.inner.plugins).get_mut(&key) {
@@ -673,10 +673,7 @@ pub mod hmr {
             if !manifest_unchanged && let Some(slot) = lock(&self.inner.plugins).get_mut(&key) {
               slot.manifest_digest = Some(Blake3Hash::ZERO);
             }
-            return ReloadEvent::Failed {
-              path: pstr.clone(),
-              error: ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: fallback_name, path: pstr, message: er.to_string(), fiber_ids: vec![] },
-            };
+            return ReloadEvent::Failed { path: pstr.clone(), error: ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: fallback_name, path: pstr, message: er, fiber_ids: vec![] } };
           }
         };
         let n = effective_manifest.name.trim();
@@ -1055,21 +1052,42 @@ pub mod hmr {
     }
 
     #[derive(serde::Serialize)]
-    struct SseWireEnvelope {
+    #[serde(untagged)]
+    enum SseEventPayload<'a> {
+      Connected { latest_seq: u64 },
+      FullReload { reason: &'a str },
+      Reloaded { path: &'a str, plugin_name: &'a str, replaced_fibers: usize },
+      Failed { path: &'a str, error: &'a super::ReloadError },
+      Skipped { path: &'a str, reason: &'a str },
+      Custom { event: &'a str, payload: &'a str },
+      CssUpdated { path: &'a str, href: &'a str, timestamp_ms: u64 },
+    }
+
+    impl<'a> From<&'a ReloadEvent> for SseEventPayload<'a> {
+      fn from(ev: &'a ReloadEvent) -> Self {
+        match ev {
+          ReloadEvent::Connected { latest_seq } => Self::Connected { latest_seq: *latest_seq },
+          ReloadEvent::FullReload { reason } => Self::FullReload { reason },
+          ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => Self::Reloaded { path, plugin_name, replaced_fibers: *replaced_fibers },
+          ReloadEvent::Failed { path, error } => Self::Failed { path, error },
+          ReloadEvent::Skipped { path, reason } => Self::Skipped { path, reason },
+          ReloadEvent::Custom { event, payload } => Self::Custom { event, payload },
+          ReloadEvent::CssUpdated { path, href, timestamp_ms } => Self::CssUpdated { path, href, timestamp_ms: *timestamp_ms },
+        }
+      }
+    }
+
+    #[derive(serde::Serialize)]
+    struct SseWireEnvelope<'a> {
       seq: u64,
       timestamp_ms: u64,
       #[serde(rename = "type")]
       event_type: &'static str,
-      event: serde_json::Value,
+      event: SseEventPayload<'a>,
     }
 
     fn encode_sse(env: &HmrEventEnvelope) -> Bytes {
-      let event = match serde_json::to_value(&env.event) {
-        Ok(serde_json::Value::Object(m)) if m.len() == 1 => m.into_values().next().unwrap_or(serde_json::Value::Null),
-        Ok(v) => v,
-        Err(_) => serde_json::Value::Null,
-      };
-      let wire = SseWireEnvelope { seq: env.seq, timestamp_ms: env.timestamp_ms, event_type: env.event.event_type(), event };
+      let wire = SseWireEnvelope { seq: env.seq, timestamp_ms: env.timestamp_ms, event_type: env.event.event_type(), event: SseEventPayload::from(&env.event) };
       let data = serde_json::to_string(&wire).unwrap_or_default();
       SseEvent::new().id(env.seq.to_string()).and_then(|e| e.event(env.event.event_type())).map(|e| Bytes::from(e.data(&data).into_bytes().to_vec())).unwrap_or_default()
     }
@@ -1236,8 +1254,81 @@ mod build_impl {
   fn bctx(ctx: &str, e: impl fmt::Display) -> BuildError {
     BuildError::Message(format!("{ctx}: {e}"))
   }
-  fn tget<'a>(v: &'a toml::Value, a: &str, b: &str) -> Option<&'a toml::Value> {
-    v.get(a)?.get(b)
+  #[derive(serde::Deserialize)]
+  #[serde(untagged)]
+  enum PackageBuild {
+    Bool(bool),
+    Other(serde::de::IgnoredAny),
+  }
+
+  #[derive(Default, serde::Deserialize)]
+  struct CargoPackage {
+    name: Option<String>,
+    build: Option<PackageBuild>,
+  }
+
+  #[derive(Default, serde::Deserialize)]
+  struct CargoLib {
+    name: Option<String>,
+    #[serde(rename = "proc-macro", alias = "proc_macro")]
+    proc_macro: Option<bool>,
+  }
+
+  #[derive(serde::Deserialize)]
+  #[serde(untagged)]
+  enum CargoDepSpec {
+    Table { path: Option<String>, workspace: Option<bool> },
+    Other(serde::de::IgnoredAny),
+  }
+
+  impl CargoDepSpec {
+    fn path(&self) -> Option<&str> {
+      match self {
+        Self::Table { path: Some(p), .. } => Some(p.as_str()),
+        _ => None,
+      }
+    }
+    fn is_workspace(&self) -> bool {
+      matches!(self, Self::Table { workspace: Some(true), .. })
+    }
+  }
+
+  #[derive(Default, serde::Deserialize)]
+  struct CargoWorkspace {
+    members: Option<Vec<String>>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
+    dependencies: BTreeMap<String, CargoDepSpec>,
+  }
+
+  #[derive(Default, serde::Deserialize)]
+  struct CargoTargetDeps {
+    #[serde(default)]
+    dependencies: BTreeMap<String, CargoDepSpec>,
+    #[serde(default, rename = "dev-dependencies")]
+    dev_dependencies: BTreeMap<String, CargoDepSpec>,
+    #[serde(default, rename = "build-dependencies")]
+    build_dependencies: BTreeMap<String, CargoDepSpec>,
+  }
+
+  #[derive(Default, serde::Deserialize)]
+  struct CargoManifest {
+    package: Option<CargoPackage>,
+    lib: Option<CargoLib>,
+    workspace: Option<CargoWorkspace>,
+    #[serde(default)]
+    dependencies: BTreeMap<String, CargoDepSpec>,
+    #[serde(default, rename = "dev-dependencies")]
+    dev_dependencies: BTreeMap<String, CargoDepSpec>,
+    #[serde(default, rename = "build-dependencies")]
+    build_dependencies: BTreeMap<String, CargoDepSpec>,
+    #[serde(default)]
+    target: BTreeMap<String, CargoTargetDeps>,
+    #[serde(default)]
+    patch: BTreeMap<String, BTreeMap<String, CargoDepSpec>>,
+    #[serde(default)]
+    replace: BTreeMap<String, CargoDepSpec>,
   }
 
   pub fn detect_plugin_toolchain(dir: &Path) -> Option<PluginToolchain> {
@@ -1296,6 +1387,16 @@ mod build_impl {
   }
 
   fn parse_ts_out_dir(dir: &Path) -> std::result::Result<String, String> {
+    #[derive(serde::Deserialize)]
+    struct TsCompilerOptions {
+      #[serde(rename = "outDir")]
+      out_dir: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct TsConfig {
+      #[serde(rename = "compilerOptions")]
+      compiler_options: Option<TsCompilerOptions>,
+    }
     let tsconfig = dir.join("tsconfig.json");
     if !tsconfig.exists() && std::fs::symlink_metadata(&tsconfig).is_err() {
       return Ok("dist".into());
@@ -1304,10 +1405,10 @@ mod build_impl {
       Ok(s) => s,
       Err(e) => return Err(format!("tsconfig.json unreadable: {e}")),
     };
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw_json) else {
+    let Ok(parsed) = serde_json::from_str::<TsConfig>(&raw_json) else {
       return Ok("dist".into());
     };
-    let Some(raw) = parsed.get("compilerOptions").and_then(|c| c.get("outDir")).and_then(serde_json::Value::as_str) else {
+    let Some(raw) = parsed.compiler_options.and_then(|c| c.out_dir) else {
       return Ok("dist".into());
     };
     let trimmed = raw.trim();
@@ -1327,8 +1428,8 @@ mod build_impl {
 
   fn resolve_cargo_wasm_filename(source_dir: &Path) -> Option<String> {
     let raw = crate::cli::env::io::read_bounded_string_nofollow(&source_dir.join("Cargo.toml"), crate::cli::env::io::MAX_CONFIG_FILE_BYTES).ok()?;
-    let parsed: toml::Value = toml::from_str(&raw).ok()?;
-    let name = tget(&parsed, "lib", "name").and_then(toml::Value::as_str).or_else(|| tget(&parsed, "package", "name").and_then(toml::Value::as_str))?.trim();
+    let parsed: CargoManifest = toml::from_str(&raw).ok()?;
+    let name = parsed.lib.as_ref().and_then(|l| l.name.as_deref()).or_else(|| parsed.package.as_ref().and_then(|p| p.name.as_deref()))?.trim();
     if name.is_empty() {
       return None;
     }
@@ -1460,76 +1561,50 @@ mod build_impl {
     Ok(WatchFilter::Predicate(Arc::new(move |rel: &str, _| matches_source_watch_path_with_filters(rel, tc, &extra_ext, &extra_ignore, m.as_ref()))))
   }
 
-  fn collect_override_path_deps(parsed: &toml::Value, out: &mut Vec<(String, String)>) {
-    let mut push = |t: &toml::Table, pfx: &str| {
-      for (n, v) in t {
-        if let Some(dp) = v.get("path").and_then(toml::Value::as_str) {
-          out.push((format!("{pfx} `{n}`"), dp.to_string()));
-        }
+  fn push_path_deps(t: &BTreeMap<String, CargoDepSpec>, pfx: &str, out: &mut Vec<(String, String)>) {
+    for (n, v) in t {
+      if let Some(dp) = v.path() {
+        out.push((format!("{pfx} `{n}`"), dp.to_owned()));
       }
-    };
-    if let Some(patches) = parsed.get("patch").and_then(toml::Value::as_table) {
-      for (src, v) in patches {
-        if let Some(t) = v.as_table() {
-          push(t, &format!("patch.{src}"));
-        }
-      }
-    }
-    if let Some(t) = parsed.get("replace").and_then(toml::Value::as_table) {
-      push(t, "replace");
     }
   }
 
-  fn collect_local_path_deps(parsed: &toml::Value, include_workspace_deps: bool, out: &mut Vec<(String, String)>) {
-    let mut push = |t: &toml::Table, pfx: &str| {
-      for (n, v) in t {
-        if let Some(dp) = v.get("path").and_then(toml::Value::as_str) {
-          out.push((format!("{pfx} `{n}`"), dp.to_string()));
-        }
-      }
-    };
-    let secs = ["dependencies", "dev-dependencies", "build-dependencies"];
-    for s in secs {
-      if let Some(t) = parsed.get(s).and_then(toml::Value::as_table) {
-        push(t, s);
-      }
+  fn collect_override_path_deps(parsed: &CargoManifest, out: &mut Vec<(String, String)>) {
+    for (src, t) in &parsed.patch {
+      push_path_deps(t, &format!("patch.{src}"), out);
     }
-    if include_workspace_deps && let Some(t) = tget(parsed, "workspace", "dependencies").and_then(toml::Value::as_table) {
-      push(t, "workspace.dependencies");
+    push_path_deps(&parsed.replace, "replace", out);
+  }
+
+  fn collect_local_path_deps(parsed: &CargoManifest, include_workspace_deps: bool, out: &mut Vec<(String, String)>) {
+    for (s, t) in [("dependencies", &parsed.dependencies), ("dev-dependencies", &parsed.dev_dependencies), ("build-dependencies", &parsed.build_dependencies)] {
+      push_path_deps(t, s, out);
     }
-    if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
-      for (cfg, v) in targets {
-        for s in secs {
-          if let Some(t) = v.get(s).and_then(toml::Value::as_table) {
-            push(t, &format!("target.{cfg}.{s}"));
-          }
-        }
+    if include_workspace_deps && let Some(ref ws) = parsed.workspace {
+      push_path_deps(&ws.dependencies, "workspace.dependencies", out);
+    }
+    for (cfg, td) in &parsed.target {
+      for (s, t) in [("dependencies", &td.dependencies), ("dev-dependencies", &td.dev_dependencies), ("build-dependencies", &td.build_dependencies)] {
+        push_path_deps(t, &format!("target.{cfg}.{s}"), out);
       }
     }
     collect_override_path_deps(parsed, out);
   }
 
-  fn collect_workspace_inherited_deps(parsed: &toml::Value, out: &mut Vec<(String, String)>) {
-    let mut push = |t: &toml::Table, pfx: &str| {
+  fn collect_workspace_inherited_deps(parsed: &CargoManifest, out: &mut Vec<(String, String)>) {
+    let mut push = |t: &BTreeMap<String, CargoDepSpec>, pfx: &str| {
       for (n, v) in t {
-        if v.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+        if v.is_workspace() {
           out.push((format!("{pfx} `{n}`"), n.clone()));
         }
       }
     };
-    let secs = ["dependencies", "dev-dependencies", "build-dependencies"];
-    for s in secs {
-      if let Some(t) = parsed.get(s).and_then(toml::Value::as_table) {
-        push(t, s);
-      }
+    for (s, t) in [("dependencies", &parsed.dependencies), ("dev-dependencies", &parsed.dev_dependencies), ("build-dependencies", &parsed.build_dependencies)] {
+      push(t, s);
     }
-    if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
-      for (cfg, v) in targets {
-        for s in secs {
-          if let Some(t) = v.get(s).and_then(toml::Value::as_table) {
-            push(t, &format!("target.{cfg}.{s}"));
-          }
-        }
+    for (cfg, td) in &parsed.target {
+      for (s, t) in [("dependencies", &td.dependencies), ("dev-dependencies", &td.dev_dependencies), ("build-dependencies", &td.build_dependencies)] {
+        push(t, &format!("target.{cfg}.{s}"));
       }
     }
   }
@@ -1559,10 +1634,9 @@ mod build_impl {
     if tokio::runtime::Handle::try_current().is_ok() { std::thread::scope(|s| s.spawn(run).join().expect("walk thread")) } else { run() }
   }
 
-  fn load_workspace_manifests(root: &Path, parsed: &toml::Value, members: &[String], pol: &impl Fn(String) -> BuildError) -> Result<Vec<PathBuf>> {
+  fn load_workspace_manifests(root: &Path, excludes: &[String], members: &[String], pol: &impl Fn(String) -> BuildError) -> Result<Vec<PathBuf>> {
     GlobMatcher::try_new(members).map_err(|e| pol(format!("invalid workspace glob: {e}")))?;
-    let excludes: Vec<String> = tget(parsed, "workspace", "exclude").and_then(toml::Value::as_array).into_iter().flatten().filter_map(toml::Value::as_str).map(ToString::to_string).collect();
-    let ex_m = (!excludes.is_empty()).then(|| GlobMatcher::try_new(&excludes)).transpose().map_err(|e| pol(format!("invalid workspace exclude glob: {e}")))?;
+    let ex_m = (!excludes.is_empty()).then(|| GlobMatcher::try_new(excludes)).transpose().map_err(|e| pol(format!("invalid workspace exclude glob: {e}")))?;
     let excluded = |rel: &str| ex_m.as_ref().is_some_and(|ex| ex.is_match(rel) || rel.match_indices('/').any(|(i, _)| ex.is_match(&rel[..i])));
     let (mut dirs, mut has_glob) = (Vec::new(), false);
     for raw in members {
@@ -1616,11 +1690,11 @@ mod build_impl {
     Ok(dirs)
   }
 
-  fn find_enclosing_workspace_root(root: &Path, home: Option<&Path>, pol: &impl Fn(String) -> BuildError) -> Option<(PathBuf, toml::Value)> {
+  fn find_enclosing_workspace_root(root: &Path, home: Option<&Path>, pol: &impl Fn(String) -> BuildError) -> Option<(PathBuf, CargoManifest)> {
     let root_manifest = canonicalize_under_canon_root(root, &root.join("Cargo.toml"), true).ok()?;
     let root_text = crate::cli::env::io::read_bounded_string_nofollow(&root_manifest, crate::cli::env::io::MAX_CONFIG_FILE_BYTES).ok()?;
-    let root_parsed: toml::Value = toml::from_str(&root_text).ok()?;
-    if root_parsed.get("workspace").is_some() {
+    let root_parsed: CargoManifest = toml::from_str(&root_text).ok()?;
+    if root_parsed.workspace.is_some() {
       return None;
     }
     for anc in root.ancestors().skip(1) {
@@ -1634,19 +1708,17 @@ mod build_impl {
       let Ok(text) = crate::cli::env::io::read_bounded_string_nofollow(&canon_cand, crate::cli::env::io::MAX_CONFIG_FILE_BYTES) else {
         continue;
       };
-      let Ok(parsed) = toml::from_str::<toml::Value>(&text) else {
+      let Ok(parsed) = toml::from_str::<CargoManifest>(&text) else {
         continue;
       };
-      if parsed.get("workspace").is_none() {
+      let Some(ref ws) = parsed.workspace else {
         continue;
-      }
-      let members = tget(&parsed, "workspace", "members").and_then(toml::Value::as_array)?;
-      let pats: Option<Vec<String>> = members.iter().map(|v| v.as_str().filter(|raw| !has_traversal_or_abs(Path::new(raw))).map(ToString::to_string)).collect();
-      let pats = pats?;
-      if pats.is_empty() {
+      };
+      let members = ws.members.as_deref()?;
+      if members.is_empty() || members.iter().any(|raw| has_traversal_or_abs(Path::new(raw))) {
         return None;
       }
-      let Ok(member_dirs) = load_workspace_manifests(anc, &parsed, &pats, pol) else {
+      let Ok(member_dirs) = load_workspace_manifests(anc, &ws.exclude, members, pol) else {
         return None;
       };
       if member_dirs.iter().any(|md| canonicalize_under_canon_root(anc, md, true).ok().as_deref() == Some(root)) {
@@ -1664,8 +1736,8 @@ mod build_impl {
     }
     let dep_manifest = canonicalize_under_canon_root(&canon_dep, &canon_dep.join("Cargo.toml"), true).ok()?;
     let dep_text = crate::cli::env::io::read_bounded_string_nofollow(&dep_manifest, crate::cli::env::io::MAX_CONFIG_FILE_BYTES).ok()?;
-    let dep_parsed: toml::Value = toml::from_str(&dep_text).ok()?;
-    if tget(&dep_parsed, "package", "name").and_then(toml::Value::as_str) != Some("cordis-package-sdk") {
+    let dep_parsed: CargoManifest = toml::from_str(&dep_text).ok()?;
+    if dep_parsed.package.as_ref().and_then(|p| p.name.as_deref()) != Some("cordis-package-sdk") {
       return None;
     }
     for anc in root.ancestors().skip(1) {
@@ -1679,10 +1751,10 @@ mod build_impl {
       let Ok(text) = crate::cli::env::io::read_bounded_string_nofollow(&canon_cand, crate::cli::env::io::MAX_CONFIG_FILE_BYTES) else {
         continue;
       };
-      let Ok(parsed) = toml::from_str::<toml::Value>(&text) else {
+      let Ok(parsed) = toml::from_str::<CargoManifest>(&text) else {
         continue;
       };
-      if parsed.get("workspace").is_none() {
+      if parsed.workspace.is_none() {
         continue;
       }
       if canon_dep.starts_with(anc) {
@@ -1726,10 +1798,10 @@ mod build_impl {
         let c = inside(confinement_root, &ws_root.join(&dp), &format!("workspace {dlbl}"), scope_label)?;
         queue.push_back(c);
       }
-      if let Some(t) = tget(ws_parsed, "workspace", "dependencies").and_then(toml::Value::as_table) {
-        for (n, v) in t {
-          if let Some(dp) = v.get("path").and_then(toml::Value::as_str) {
-            ws_path_deps.insert(n.clone(), dp.to_string());
+      if let Some(ref ws) = ws_parsed.workspace {
+        for (n, v) in &ws.dependencies {
+          if let Some(dp) = v.path() {
+            ws_path_deps.insert(n.clone(), dp.to_owned());
           }
         }
       }
@@ -1766,26 +1838,25 @@ mod build_impl {
         return Err(pol(format!("build.rs is forbidden in {lbl}")));
       }
       let mpath = inside(&cdir, &cdir.join("Cargo.toml"), &format!("{lbl} Cargo.toml"), "crate root")?;
-      let parsed: toml::Value = toml::from_str(&crate::cli::env::io::read_bounded_string_nofollow(&mpath, crate::cli::env::io::MAX_CONFIG_FILE_BYTES).map_err(|e| pol(e.to_string()))?)
+      let parsed: CargoManifest = toml::from_str(&crate::cli::env::io::read_bounded_string_nofollow(&mpath, crate::cli::env::io::MAX_CONFIG_FILE_BYTES).map_err(|e| pol(e.to_string()))?)
         .map_err(|e| pol(format!("invalid {lbl} Cargo.toml: {e}")))?;
-      if tget(&parsed, "package", "build").is_some_and(|b| b.as_bool() != Some(false)) {
+      if parsed.package.as_ref().and_then(|p| p.build.as_ref()).is_some_and(|b| !matches!(b, PackageBuild::Bool(false))) {
         return Err(pol(format!("custom package.build is forbidden in {lbl}")));
       }
-      if tget(&parsed, "lib", "proc-macro").and_then(toml::Value::as_bool) == Some(true) || tget(&parsed, "lib", "proc_macro").and_then(toml::Value::as_bool) == Some(true) {
+      if parsed.lib.as_ref().and_then(|l| l.proc_macro) == Some(true) {
         return Err(pol(format!("proc-macro crates are forbidden in {lbl}")));
       }
       if cdir == root
-        && let Some(members) = tget(&parsed, "workspace", "members").and_then(toml::Value::as_array)
+        && let Some(ref ws) = parsed.workspace
+        && let Some(ref members) = ws.members
       {
-        let pats: Vec<String> = members
-          .iter()
-          .map(|v| {
-            let raw = v.as_str().ok_or_else(|| pol("workspace member must be a string".into()))?;
-            if has_traversal_or_abs(Path::new(raw)) { Err(pol(format!("workspace member `{raw}` escapes {scope_label}"))) } else { Ok(raw.to_string()) }
-          })
-          .collect::<Result<_>>()?;
-        if !pats.is_empty() {
-          for md in load_workspace_manifests(&cdir, &parsed, &pats, &pol)? {
+        for raw in members {
+          if has_traversal_or_abs(Path::new(raw)) {
+            return Err(pol(format!("workspace member `{raw}` escapes {scope_label}")));
+          }
+        }
+        if !members.is_empty() {
+          for md in load_workspace_manifests(&cdir, &ws.exclude, members, &pol)? {
             let c = inside(&cdir, &md, &format!("workspace member `{}`", md.display()), "workspace root")?;
             if !visited.contains(&c) {
               queue.push_back(c);
@@ -2160,26 +2231,26 @@ mod build_impl {
   }
 
   pub fn format_build_summary_json(sum: &BuildSummary) -> Result<String> {
-    let outcomes: Vec<serde_json::Value> = sum
+    #[derive(serde::Serialize)]
+    #[serde(tag = "status", rename_all = "lowercase")]
+    enum BuildOutcomeJson<'a> {
+      Success { id: &'a str, output_path: std::borrow::Cow<'a, str>, bytes: usize, duration_ms: u64, signed: bool },
+      Failed { id: &'a str, error: String },
+    }
+    #[derive(serde::Serialize)]
+    struct BuildSummaryJson<'a> {
+      ok: bool,
+      outcomes: Vec<BuildOutcomeJson<'a>>,
+    }
+    let outcomes = sum
       .outcomes
       .iter()
       .map(|o| match o {
-        PluginBuildOutcome::Success(s) => serde_json::json!({
-          "id": s.id,
-          "status": "success",
-          "output_path": s.output_path.to_string_lossy(),
-          "bytes": s.bytes,
-          "duration_ms": s.duration_ms,
-          "signed": s.signed,
-        }),
-        PluginBuildOutcome::Failed { id, error } => serde_json::json!({
-          "id": id,
-          "status": "failed",
-          "error": error.to_string(),
-        }),
+        PluginBuildOutcome::Success(s) => BuildOutcomeJson::Success { id: &s.id, output_path: s.output_path.to_string_lossy(), bytes: s.bytes, duration_ms: s.duration_ms, signed: s.signed },
+        PluginBuildOutcome::Failed { id, error } => BuildOutcomeJson::Failed { id, error: error.to_string() },
       })
       .collect();
-    serde_json::to_string_pretty(&serde_json::json!({ "ok": sum.all_succeeded(), "outcomes": outcomes })).map_err(bmsg)
+    serde_json::to_string_pretty(&BuildSummaryJson { ok: sum.all_succeeded(), outcomes }).map_err(bmsg)
   }
 
   pub async fn run_build(opts: &BuildOptions, env_map: &BTreeMap<String, String>) -> Result<i32> {

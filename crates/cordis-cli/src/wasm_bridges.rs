@@ -2100,20 +2100,27 @@ pub mod fs {
           let (Ok(boundary_path), Ok(root_path)) = (boundary.to_file_path(), self.root_url.to_file_path()) else {
             return Err(format!("access denied: invalid sandbox root path for {vp:?}"));
           };
-          let canon_boundary = std::fs::canonicalize(&boundary_path).map_err(|_| format!("access denied: uncanonicalized ancestor root for {vp:?}"))?;
-          if canon_boundary != boundary_path {
-            return Err(format!("access denied: uncanonicalized ancestor root for {vp:?}"));
-          }
-          verify_child_path_confined(&canon_boundary, &root_path).map_err(|_| format!("access denied: virtual path {vp:?} escapes sandbox root"))?;
+          let vp_owned = vp.to_owned();
+          tokio::task::spawn_blocking(move || {
+            let canon_boundary = std::fs::canonicalize(&boundary_path).map_err(|_| format!("access denied: uncanonicalized ancestor root for {vp_owned:?}"))?;
+            if canon_boundary != boundary_path {
+              return Err(format!("access denied: uncanonicalized ancestor root for {vp_owned:?}"));
+            }
+            verify_child_path_confined(&canon_boundary, &root_path).map_err(|_| format!("access denied: virtual path {vp_owned:?} escapes sandbox root"))?;
+            Ok::<(), String>(())
+          })
+          .await
+          .map_err(|_| format!("access denied: failed to verify sandbox root for {vp:?}"))??;
           lexical
         }
       };
-      if let Ok(target_path) = target.to_file_path()
-        && let Ok(meta) = std::fs::symlink_metadata(&target_path)
-        && meta.file_type().is_symlink()
-        && std::fs::metadata(&target_path).is_err()
-      {
-        return Err(format!("access denied: dangling symlink leaf for {vp:?}"));
+      if let Ok(target_path) = target.to_file_path() {
+        let is_dangling = tokio::task::spawn_blocking(move || std::fs::symlink_metadata(&target_path).is_ok_and(|meta| meta.file_type().is_symlink() && std::fs::metadata(&target_path).is_err()))
+          .await
+          .map_err(|_| format!("access denied: failed to inspect target path for {vp:?}"))?;
+        if is_dangling {
+          return Err(format!("access denied: dangling symlink leaf for {vp:?}"));
+        }
       }
       Ok(target)
     }
