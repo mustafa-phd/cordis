@@ -3087,4 +3087,192 @@ mod header_validator_security_tests {
     assert_eq!(cloned.get("x-safe"), Some("mutated"));
     assert_eq!(cloned.get("x-extra"), Some("added"));
   }
+
+  #[cfg(feature = "compression")]
+  #[test]
+  fn compress_stream_keeps_small_chunks_inline_after_threshold() {
+    use std::io::Read as _;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::Poll;
+
+    use cordis_http::{Bytes, CompressionEncoding, codec::compress_stream};
+    use futures_util::{Stream as _, StreamExt};
+    use tokio::sync::mpsc;
+
+    fn decompress_all(enc: CompressionEncoding, data: &[u8]) -> Vec<u8> {
+      let mut out = Vec::new();
+      match enc {
+        CompressionEncoding::Gzip => {
+          flate2::read::GzDecoder::new(data).read_to_end(&mut out).unwrap();
+        }
+        CompressionEncoding::Deflate => {
+          flate2::read::ZlibDecoder::new(data).read_to_end(&mut out).unwrap();
+        }
+        CompressionEncoding::Br => {
+          brotli::Decompressor::new(data, 4096).read_to_end(&mut out).unwrap();
+        }
+      }
+      out
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
+    rt.block_on(async {
+      let threshold = 16 * 1024;
+      let block_32k: Bytes = Bytes::from((0..(32 * 1024)).map(|i| ((i * 31) % 251) as u8).collect::<Vec<u8>>());
+      let small_chunk: Bytes = Bytes::from_static(b"small-inline-chunk-after-threshold");
+
+      for enc in [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Br] {
+        let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+        let polled_pending = Arc::new(AtomicBool::new(false));
+        let polled_pending_s = Arc::clone(&polled_pending);
+
+        let inp = futures_util::stream::poll_fn(move |cx| match rx.poll_recv(cx) {
+          Poll::Ready(Some(item)) => {
+            polled_pending_s.store(false, Ordering::Release);
+            Poll::Ready(Some(item))
+          }
+          Poll::Ready(None) => Poll::Ready(None),
+          Poll::Pending => {
+            polled_pending_s.store(true, Ordering::Release);
+            Poll::Pending
+          }
+        });
+        let mut s = compress_stream(enc, inp, threshold, |e| e);
+
+        // 1. Feed 32 KiB (> threshold) so cumulative total_in >= offload_threshold.
+        tx.send(Ok(block_32k.clone())).await.unwrap();
+        let mut compressed = Vec::new();
+        while let Some(chunk) = futures_util::future::poll_fn(|cx| match Pin::new(&mut s).poll_next(cx) {
+          Poll::Ready(Some(item)) => Poll::Ready(Some(item)),
+          Poll::Ready(None) => panic!("stream ended early for {enc:?}"),
+          Poll::Pending if polled_pending.load(Ordering::Acquire) => Poll::Ready(None),
+          Poll::Pending => Poll::Pending,
+        })
+        .await
+        {
+          compressed.extend_from_slice(&chunk.unwrap());
+        }
+
+        // 2. Occupy the sole blocking thread.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+          let _ = entered_tx.send(());
+          let _ = release_rx.recv();
+        });
+        entered_rx.await.unwrap();
+
+        // 3. Feed a small chunk (< threshold) while the blocking pool is occupied.
+        // Because compress_stream checks batch_len >= offload_threshold (not total_in),
+        // it must compress inline and reach input Poll::Pending without blocking.
+        polled_pending.store(false, Ordering::Release);
+        tx.send(Ok(small_chunk.clone())).await.unwrap();
+        let drain_small = async {
+          while let Some(chunk) = futures_util::future::poll_fn(|cx| match Pin::new(&mut s).poll_next(cx) {
+            Poll::Ready(Some(item)) => Poll::Ready(Some(item)),
+            Poll::Ready(None) => panic!("stream ended early on small chunk for {enc:?}"),
+            Poll::Pending if polled_pending.load(Ordering::Acquire) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+          })
+          .await
+          {
+            compressed.extend_from_slice(&chunk.unwrap());
+          }
+        };
+        tokio::time::timeout(std::time::Duration::from_millis(500), drain_small).await.unwrap_or_else(|_| panic!("small chunk after threshold must run inline without blocking pool for {enc:?}"));
+
+        // 4. Release blocking pool, send EOF, and verify full roundtrip.
+        release_tx.send(()).unwrap();
+        blocker.await.unwrap();
+        drop(tx);
+        while let Some(chunk) = s.next().await {
+          compressed.extend_from_slice(&chunk.unwrap());
+        }
+        let mut expected = block_32k.to_vec();
+        expected.extend_from_slice(&small_chunk);
+        assert_eq!(decompress_all(enc, &compressed), expected, "roundtrip mismatch for {enc:?}");
+      }
+    });
+  }
+
+  #[tokio::test]
+  async fn multipart_part_file_streams_multi_chunk_and_empty_files() {
+    use cordis_http::{HttpConfig, MultipartForm, MultipartPart, RequestBody};
+
+    let tmp = crate::common::TempDirGuard::new("cordis-http-mp-file-stream");
+    let big_path = tmp.path().join("payload.bin");
+    let big_data: Vec<u8> = (0..(192 * 1024 + 37)).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+    std::fs::write(&big_path, &big_data).unwrap();
+
+    let empty_path = tmp.path().join("empty.txt");
+    std::fs::write(&empty_path, b"").unwrap();
+
+    let srv = crate::common::spawn_http_server(|req| async move {
+      let hash = cordis_integrity::blake3_hash(&req.body).to_hex();
+      let cl = req.headers.get("content-length").and_then(|v| v.first()).cloned();
+      let payload = serde_json::json!({ "body_len": req.body.len(), "body_hash": hash, "content_length": cl });
+      (200, vec![("content-type".into(), "application/json".into())], serde_json::to_vec(&payload).unwrap())
+    })
+    .await;
+
+    let (ctx, http) = crate::common::single_worker_http(HttpConfig { base_url: Some(srv.url_for("")), ..HttpConfig::default() });
+
+    let expected_form = MultipartForm::with_boundary("multi-chunk-b")
+      .part("big", MultipartPart::bytes(big_data.clone()).file_name("payload.bin").mime_str("application/octet-stream"))
+      .part("empty", MultipartPart::bytes(Vec::new()).file_name("empty.txt").mime_str(cordis_http::mime_type_for_path("empty.txt")));
+    let expected_bytes = expected_form.encode().unwrap().1;
+    let expected_hash = cordis_integrity::blake3_hash(&expected_bytes).to_hex();
+
+    let file_form = MultipartForm::with_boundary("multi-chunk-b").file("big", &big_path).await.unwrap().file("empty", &empty_path).await.unwrap();
+    let body = RequestBody::multipart(file_form).unwrap();
+    assert_eq!(body.content_length(), Some(expected_bytes.len() as u64));
+
+    let resp: serde_json::Value = http.post("/upload-files").body(body).send().await.unwrap().json().await.unwrap();
+    assert_eq!(resp["content_length"], expected_bytes.len().to_string());
+    assert_eq!(resp["body_len"], expected_bytes.len());
+    assert_eq!(resp["body_hash"], expected_hash);
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[test]
+  fn bytes_to_native_and_tls_config_digest_caching() {
+    use cordis_http::{Bytes, HttpTlsConfig, bytes_to_native};
+
+    // bytes_to_native handles empty, uniquely-owned, and shared/sliced Bytes accurately.
+    assert!(bytes_to_native(Bytes::new()).is_empty());
+    let owned = Bytes::from(vec![1u8, 2, 3, 4, 5]);
+    assert_eq!(bytes_to_native(owned).as_ref(), &[1, 2, 3, 4, 5]);
+    let shared_base = Bytes::from_static(b"hello-world");
+    let shared_slice = shared_base.slice(6..11);
+    assert_eq!(bytes_to_native(shared_slice).as_ref(), b"world");
+
+    // HttpTlsConfig::digest caches across repeated calls and clones, and invalidates on mutation.
+    let base = HttpTlsConfig::new();
+    let d_base = base.digest();
+    assert_eq!(base.digest(), d_base);
+    assert_eq!(base.clone().digest(), d_base);
+
+    let m_pq = base.clone().with_require_pq_kex(true);
+    assert_ne!(m_pq.digest(), d_base);
+    assert_eq!(m_pq.digest(), HttpTlsConfig::new().with_require_pq_kex(true).digest());
+
+    let m_roots = base.clone().with_webpki_roots(false);
+    assert_ne!(m_roots.digest(), d_base);
+    assert_eq!(m_roots.digest(), HttpTlsConfig::new().with_webpki_roots(false).digest());
+
+    let m_cap = base.clone().with_session_cache_capacity(128);
+    assert_ne!(m_cap.digest(), d_base);
+    assert_eq!(m_cap.digest(), HttpTlsConfig::new().with_session_cache_capacity(128).digest());
+
+    let m_ca = base.clone().with_custom_ca_pem(b"dummy-pem".to_vec());
+    assert_ne!(m_ca.digest(), d_base);
+    assert_eq!(m_ca.digest(), HttpTlsConfig::new().with_custom_ca_pem(b"dummy-pem".to_vec()).digest());
+
+    let m_id = base.clone().with_client_identity_pem(b"cert".to_vec(), b"key".to_vec());
+    assert_ne!(m_id.digest(), d_base);
+    assert_eq!(m_id.digest(), HttpTlsConfig::new().with_client_identity_pem(b"cert".to_vec(), b"key".to_vec()).digest());
+  }
 }
