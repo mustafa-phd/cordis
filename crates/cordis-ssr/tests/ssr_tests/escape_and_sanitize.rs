@@ -519,6 +519,103 @@ fn attr_classifiers_and_url_srcset_sanitizers() {
 }
 
 #[test]
+fn srcset_lazy_cow_streaming_parity_and_short_circuit_errors() {
+  fn collect_url(input: &str) -> String {
+    let mut out = String::new();
+    let Ok(()) = visit_sanitized_url_attr::<std::convert::Infallible>(input, |seg| {
+      assert!(!seg.is_empty(), "visitor must not emit empty segments for {input:?}");
+      out.push_str(seg);
+      Ok(())
+    });
+    out
+  }
+  fn collect_srcset(input: &str) -> String {
+    let mut out = String::new();
+    let Ok(()) = visit_sanitized_srcset_attr::<std::convert::Infallible>(input, |seg| {
+      assert!(!seg.is_empty(), "visitor must not emit empty segments for {input:?}");
+      out.push_str(seg);
+      Ok(())
+    });
+    out
+  }
+
+  // Exact pointer identity for clean srcset inputs (zero heap allocations).
+  let clean_srcsets = [
+    "", "   ", ",,,", "  ,,,  ", "https://example.com/img.png", "https://example.com/a.jpg 1x, https://example.com/b.jpg 2x",
+    "https://res.cloudinary.com/demo/image/upload/w_300,c_scale/a.jpg 300w, https://res.cloudinary.com/demo/image/upload/w_600,c_scale/b.jpg 600w", "/a.png (1,2/3), /b.png 2x",
+    "/a.png ((1,2/3), /b.png 2x", "/a.png,,, /b.png,,",
+  ];
+  for input in clean_srcsets {
+    let sanitized = sanitize_srcset_attr(input);
+    match sanitized {
+      Cow::Borrowed(borrowed) => {
+        assert_eq!(borrowed.as_ptr(), input.as_ptr(), "borrowed pointer mismatch for {input:?}");
+        assert_eq!(borrowed.len(), input.len(), "borrowed length mismatch for {input:?}");
+      }
+      Cow::Owned(_) => panic!("expected Cow::Borrowed for clean srcset {input:?}"),
+    }
+    assert_eq!(collect_srcset(input), input, "streaming parity mismatch for clean srcset {input:?}");
+  }
+
+  // Dirty, mixed, and control-char-trimmed srcset inputs allocate Cow::Owned and match streaming visitor.
+  let dirty_srcsets = [
+    ("javascript:alert(1)", "about:blank"),
+    ("https://example.com/ok.png 1x, javascript:alert(1) 2x", "https://example.com/ok.png 1x, about:blank 2x"),
+    ("https://res.cloudinary.com/demo/w_300,c_scale/a.jpg 300w, data:text/html,<svg/> 600w", "https://res.cloudinary.com/demo/w_300,c_scale/a.jpg 300w, about:blank 600w"),
+    ("  \x01/ok.png 1x", "  /ok.png 1x"),
+    ("  \x00", "  "),
+    ("/a.png 1x, \x00 2x", "/a.png 1x,  2x"),
+    ("/a.png (1,2/3), //evil.com/x.png 2x, /b.png,,, vbscript:bad(),,", "/a.png (1,2/3), about:blank 2x, /b.png,,, about:blank,,"),
+  ];
+  for (input, expected) in dirty_srcsets {
+    let sanitized = sanitize_srcset_attr(input);
+    assert!(matches!(sanitized, Cow::Owned(_)), "expected Cow::Owned for dirty srcset {input:?}");
+    assert_eq!(sanitized.as_ref(), expected, "sanitize_srcset_attr mismatch for {input:?}");
+    assert_eq!(collect_srcset(input), expected, "visit_sanitized_srcset_attr mismatch for {input:?}");
+  }
+
+  // URL streaming parity across clean, padded, empty, and unsafe inputs.
+  for input in [
+    "", "   \t\x00", "/", "  \x01/dashboard", "https://example.com/path?a=1&b=2#frag", "javascript:alert(1)", "  \t\n\x00javascript:alert(1)", "//evil.com/x", r"/\evil.com/x",
+    "data:text/html,<script>alert(1)</script>",
+  ] {
+    assert_eq!(collect_url(input), sanitize_url_attr(input).as_ref(), "visit_sanitized_url_attr mismatch for {input:?}");
+  }
+
+  // Short-circuit error propagation in visit_sanitized_url_attr.
+  let mut url_calls = 0usize;
+  let url_err = visit_sanitized_url_attr("https://example.com/ok", |seg| {
+    url_calls += 1;
+    assert_eq!(seg, "https://example.com/ok");
+    Err("stop-url")
+  });
+  assert_eq!(url_err, Err("stop-url"));
+  assert_eq!(url_calls, 1);
+  let mut empty_url_calls = 0usize;
+  assert_eq!(
+    visit_sanitized_url_attr::<&str>("  \x00", |_| {
+      empty_url_calls += 1;
+      Err("must-not-run")
+    }),
+    Ok(())
+  );
+  assert_eq!(empty_url_calls, 0);
+
+  // Short-circuit error propagation in visit_sanitized_srcset_attr stops immediately without scanning the rest.
+  let mut large = String::from("https://example.com/first.png 1x, javascript:alert(1) 2x");
+  for i in 0..500 {
+    large.push_str(&format!(", https://example.com/img-{i}.png {w}w", w = i + 100));
+  }
+  let mut seen = Vec::new();
+  let err = visit_sanitized_srcset_attr(&large, |seg| {
+    seen.push(seg.to_owned());
+    if seen.len() == 4 { Err(42usize) } else { Ok(()) }
+  });
+  assert_eq!(err, Err(42));
+  assert_eq!(seen, vec!["https://example.com/first.png", " 1x,", " ", "about:blank"]);
+}
+
+#[test]
 fn render_to_string_sanitizes_dangerous_attrs() {
   let tree = fragment([
     h("a").attr("href", "javascript:alert(1)").attr("onclick", "alert(1)").attr("ONERROR", "alert(2)").attr("srcdoc", "<script>evil()</script>").attr("class", "link").text("click"),
