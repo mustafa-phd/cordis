@@ -3087,7 +3087,7 @@ pub mod memory {
   use futures_util::{StreamExt, stream};
   use serde::{Deserialize, Serialize};
   use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::Bound,
     sync::{
       Arc, RwLock, Weak,
@@ -3236,6 +3236,7 @@ pub mod memory {
     next_ver: u64,
     next_sub: u64,
     subs: HashMap<String, HashMap<Vec<String>, Vec<Sub>>>,
+    claimed_credits: HashSet<(String, Vec<String>)>,
   }
   impl State {
     fn next_version(&mut self) -> String {
@@ -3303,9 +3304,19 @@ pub mod memory {
   }
   struct BudgetGuard(Arc<AtomicUsize>, usize);
   impl BudgetGuard {
-    fn reserve(b: &Arc<AtomicUsize>, amount: usize, max_total: usize, url: &Url) -> FsResult<Self> {
-      b.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(amount).filter(|&n| n <= max_total)).map_err(|_| quota_err(url, "max_total_bytes"))?;
-      Ok(Self(Arc::clone(b), amount))
+    fn new(b: &Arc<AtomicUsize>) -> Self {
+      Self(Arc::clone(b), 0)
+    }
+    fn reserve_more(&mut self, amount: usize, max_total: usize, url: &Url) -> FsResult<()> {
+      if amount == 0 {
+        return Ok(());
+      }
+      self.0.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(amount).filter(|&n| n <= max_total)).map_err(|_| quota_err(url, "max_total_bytes"))?;
+      self.1 += amount;
+      Ok(())
+    }
+    fn disarm(&mut self) {
+      self.1 = 0;
     }
     fn release(&mut self) {
       if self.1 > 0 {
@@ -3317,6 +3328,39 @@ pub mod memory {
   impl Drop for BudgetGuard {
     fn drop(&mut self) {
       self.release();
+    }
+  }
+  struct CreditGuard {
+    state: Arc<RwLock<State>>,
+    key: Option<(String, Vec<String>)>,
+  }
+  impl CreditGuard {
+    fn claim(state: &Arc<RwLock<State>>, loc: &Loc, wmode: (bool, bool, bool), quotas: Quotas) -> (Self, usize) {
+      let mut st = write(state);
+      let claimed = st.resolve_segs(loc, wmode, quotas).ok().and_then(|segs| {
+        let bytes = st.get(&loc.root, &segs).filter(|n| matches!(n.kind, NodeKind::File(_))).map(Node::bytes).unwrap_or(0);
+        if bytes == 0 {
+          return None;
+        }
+        let key = (loc.root.clone(), segs);
+        st.claimed_credits.insert(key.clone()).then_some((key, bytes))
+      });
+      match claimed {
+        Some((key, bytes)) => (Self { state: Arc::clone(state), key: Some(key) }, bytes),
+        None => (Self { state: Arc::clone(state), key: None }, 0),
+      }
+    }
+    fn release_with(&mut self, st: &mut State) {
+      if let Some(key) = self.key.take() {
+        st.claimed_credits.remove(&key);
+      }
+    }
+  }
+  impl Drop for CreditGuard {
+    fn drop(&mut self) {
+      if let Some(key) = self.key.take() {
+        write(&self.state).claimed_credits.remove(&key);
+      }
     }
   }
   fn locate(url: &Url, q: Quotas) -> FsResult<Loc> {
@@ -3532,11 +3576,24 @@ pub mod memory {
         Ok(((), notes))
       })
     }
-    fn commit_file(&self, st: &mut State, root: &str, segs: &[String], data: Vec<u8>, (mode, append, prev): (u32, bool, Option<usize>), (u, ev_u): (&Url, &Url)) -> FsResult<(String, Notes)> {
+    fn commit_file(
+      &self, st: &mut State, root: &str, segs: &[String], data: Vec<u8>, (mode, append, prev, guard): (u32, bool, Option<usize>, Option<&mut BudgetGuard>), (u, ev_u): (&Url, &Url),
+    ) -> FsResult<(String, Notes)> {
       let (now, created, pb) = (now_millis(), prev.is_none(), prev.unwrap_or(0));
       let new_len = if append && !created { pb.saturating_add(data.len()) } else { data.len() };
       let (bd, ed) = (new_len as isize - pb as isize, isize::from(created));
       check_quotas(st, self.quotas, bd, ed, Some(new_len), u)?;
+      let reserved = guard.as_ref().map_or(0, |g| g.1);
+      let (add, sub) = if bd >= 0 { (bd as usize, reserved) } else { (0, reserved.saturating_add(bd.unsigned_abs())) };
+      if add > sub {
+        let delta = add - sub;
+        self.budget.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(delta).filter(|&n| n <= self.quotas.max_total)).map_err(|_| quota_err(u, "max_total_bytes"))?;
+      } else if sub > add {
+        self.budget.fetch_sub(sub - add, Ordering::AcqRel);
+      }
+      if let Some(g) = guard {
+        g.disarm();
+      }
       let ver = st.next_version();
       let tree = st.root_mut(root, now);
       if created {
@@ -3552,7 +3609,7 @@ pub mod memory {
       } else {
         tree.insert(segs.to_vec(), Node::file(data, now, mode, ver.clone()));
       }
-      apply_delta(st, &self.budget, bd, ed);
+      (st.total_bytes, st.total_entries) = (st.total_bytes.saturating_add_signed(bd), st.total_entries.saturating_add_signed(ed));
       Ok((ver, notify(st, root, segs, ev_u, if created { WatchEventKind::Create } else { WatchEventKind::Modify })))
     }
   }
@@ -3617,13 +3674,9 @@ pub mod memory {
         let (loc, has_im) = (locate(&url, self.quotas)?, opts.if_match.is_some());
         check_file_loc(&loc, has_im)?;
         let wmode = if opts.exclusive { NO_FOLLOW_MISS } else { FOLLOW_MISS };
-        let mut credit = if opts.append {
-          0
-        } else {
-          let st = read(&self.state);
-          st.resolve_segs(&loc, wmode, self.quotas).ok().and_then(|s| st.get(&loc.root, &s).filter(|n| matches!(n.kind, NodeKind::File(_))).map(Node::bytes)).unwrap_or(0)
-        };
-        let (mut incoming, mut guards) = (Vec::new(), Vec::new());
+        let (mut credit_guard, mut credit) =
+          if opts.append || opts.exclusive { (CreditGuard { state: Arc::clone(&self.state), key: None }, 0) } else { CreditGuard::claim(&self.state, &loc, wmode, self.quotas) };
+        let (mut incoming, mut guard) = (Vec::new(), BudgetGuard::new(&self.budget));
         while let Some(c) = body.next().await.transpose()? {
           if c.is_empty() {
             continue;
@@ -3631,12 +3684,11 @@ pub mod memory {
           ensure(incoming.len().saturating_add(c.len()) <= self.quotas.max_file, || quota_err(&url, "max_file_bytes"))?;
           let need = c.len().saturating_sub(credit);
           credit = credit.saturating_sub(c.len());
-          if need > 0 {
-            guards.push(BudgetGuard::reserve(&self.budget, need, self.quotas.max_total, &url)?);
-          }
+          guard.reserve_more(need, self.quotas.max_total, &url)?;
           incoming.extend_from_slice(&c);
         }
         self.with_write(|st| {
+          credit_guard.release_with(st);
           st.root_mut(&loc.root, now_millis());
           let segs = st.resolve_segs(&loc, wmode, self.quotas).map_err(|e| if e.code == FsErrorCode::NotFound && has_im { ver_err(&url) } else { e })?;
           ensure(!segs.is_empty(), || if has_im { ver_err(&url) } else { is_dir(&url) })?;
@@ -3645,9 +3697,8 @@ pub mod memory {
           ensure(!(opts.exclusive && prev.is_some()), || exists(&url))?;
           ensure(!prev.is_some_and(Node::is_dir), || is_dir(&url))?;
           let (prev_bytes, prev_mode) = (prev.map(Node::bytes), prev.map(|p| p.mode));
-          guards.iter_mut().for_each(BudgetGuard::release);
           let (mode, ev_url) = (opts.mode.or(prev_mode).unwrap_or(0o644) & 0o7777, loc.ev_url(&segs));
-          let (ver, notes) = self.commit_file(st, &loc.root, &segs, incoming, (mode, opts.append, prev_bytes), (&url, &ev_url))?;
+          let (ver, notes) = self.commit_file(st, &loc.root, &segs, incoming, (mode, opts.append, prev_bytes, Some(&mut guard)), (&url, &ev_url))?;
           Ok((WriteResult { version: Some(ver) }, notes))
         })
       })
@@ -3667,7 +3718,7 @@ pub mod memory {
         let prev = st.get(&dl.root, &d_segs);
         ensure(!prev.is_some_and(Node::is_dir), || is_dir(&dest))?;
         let (prev_bytes, len) = (prev.map(Node::bytes), data.len() as u64);
-        Ok((len, self.commit_file(st, &dl.root, &d_segs, data, (mode, false, prev_bytes), (&dest, &dest))?.1))
+        Ok((len, self.commit_file(st, &dl.root, &d_segs, data, (mode, false, prev_bytes, None), (&dest, &dest))?.1))
       })
     }
     fn symlink(&self, target: String, link: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {

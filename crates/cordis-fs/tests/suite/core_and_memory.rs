@@ -2844,4 +2844,135 @@ mod memory {
     assert_eq!(lock(&prov.files).get("/dir/target.txt").map(Vec::as_slice), Some(b"updated-stream".as_slice()));
     assert!(lock(&prov.files).keys().all(|k| !is_temporary_file(k.rsplit('/').next().unwrap_or(k))));
   }
+
+  #[tokio::test]
+  async fn memory_fs_concurrent_overwrite_enforces_max_total_bytes_and_reconciles_quota() {
+    use cordis_fs::{FsError, FsResult};
+    use futures_util::stream;
+    use tokio::sync::{mpsc, oneshot};
+
+    fn gated_stream(first: Vec<u8>, started: oneshot::Sender<()>, release: oneshot::Receiver<FsResult<Vec<u8>>>) -> ByteStream {
+      Box::pin(stream::unfold((Some(first), Some(started), Some(release)), |(first, started, release)| async move {
+        if let Some(chunk) = first {
+          return Some((Ok(chunk), (None, started, release)));
+        }
+        if let Some(tx) = started {
+          let _ = tx.send(());
+        }
+        let rx = release?;
+        match rx.await {
+          Ok(item) => Some((item, (None, None, None))),
+          Err(_) => None,
+        }
+      }))
+    }
+
+    fn channel_stream(rx: mpsc::Receiver<FsResult<Vec<u8>>>) -> ByteStream {
+      Box::pin(stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }))
+    }
+
+    // 1. Strict max_total_bytes == S (+ symlink target): concurrent overwrites cannot double-claim existing file credit
+    let s = 1024usize;
+    let fs = Fs::with_base_url("memory:///").unwrap();
+    let mem = Arc::new(MemoryFs::new().with_max_total_bytes(s + 5));
+    fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>).unwrap().detach();
+    fs.write_file("a.txt", vec![b'0'; s], WriteOptions::default()).await.unwrap();
+    fs.symlink("a.txt", "alias").await.unwrap(); // 5 bytes -> total_bytes == s + 5 == max_total
+
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let writer0 = {
+      let fs = fs.clone();
+      tokio::spawn(async move { fs.write_file("a.txt", gated_stream(vec![b'1'; s / 2], started_tx, release_rx), WriteOptions::default()).await })
+    };
+    started_rx.await.unwrap();
+
+    // Concurrent overwrites (direct and via symlink alias) must not double-claim credit
+    let mut concurrent = Vec::new();
+    for target in ["a.txt", "a.txt", "a.txt", "alias"] {
+      let fs = fs.clone();
+      concurrent.push(tokio::spawn(async move {
+        let (tx, rx) = mpsc::channel::<FsResult<Vec<u8>>>(2);
+        tx.send(Ok(vec![b'2'; s / 2])).await.unwrap();
+        tx.send(Ok(vec![b'2'; s / 2])).await.unwrap();
+        drop(tx);
+        fs.write_file(target, channel_stream(rx), WriteOptions::default()).await
+      }));
+    }
+    for task in concurrent {
+      let err = assert_err(task.await.unwrap(), FsErrorCode::Unknown);
+      assert!(err.message.contains("max_total_bytes"), "unexpected error: {err}");
+    }
+
+    // Complete writer0 -> succeeds and reconciles quota
+    release_tx.send(Ok(vec![b'1'; s / 2])).unwrap();
+    writer0.await.unwrap().unwrap();
+    assert_eq!(fs.read_bytes("a.txt", None).await.unwrap(), vec![b'1'; s]);
+    fs.write_file("a.txt", vec![b'3'; s], WriteOptions::default()).await.unwrap();
+    assert_eq!(fs.read_bytes("a.txt", None).await.unwrap(), vec![b'3'; s]);
+
+    // 2. max_total_bytes == 2 * S: 2 concurrent overwrites succeed (1 via credit, 1 via budget), 3rd fails, and quota reconciles
+    let fs2 = Fs::with_base_url("memory:///").unwrap();
+    fs2.mount("memory:", Arc::new(MemoryFs::new().with_max_total_bytes(2 * s)) as Arc<dyn FsProvider>).unwrap().detach();
+    fs2.write_file("a.txt", vec![b'0'; s], WriteOptions::default()).await.unwrap();
+
+    let (s1_tx, s1_rx) = oneshot::channel();
+    let (r1_tx, r1_rx) = oneshot::channel();
+    let w1 = {
+      let fs = fs2.clone();
+      tokio::spawn(async move { fs.write_file("a.txt", gated_stream(vec![b'A'; s], s1_tx, r1_rx), WriteOptions::default()).await })
+    };
+    s1_rx.await.unwrap();
+
+    let (s2_tx, s2_rx) = oneshot::channel();
+    let (r2_tx, r2_rx) = oneshot::channel();
+    let w2 = {
+      let fs = fs2.clone();
+      tokio::spawn(async move { fs.write_file("a.txt", gated_stream(vec![b'B'; s], s2_tx, r2_rx), WriteOptions::default()).await })
+    };
+    s2_rx.await.unwrap();
+
+    // Budget is now 2 * S (stored S + w2 reserved S); a 3rd overwrite must fail
+    let err3 = assert_err(fs2.write_file("a.txt", vec![b'C'; 1], WriteOptions::default()).await, FsErrorCode::Unknown);
+    assert!(err3.message.contains("max_total_bytes"), "unexpected error: {err3}");
+
+    // Commit w2 first, then w1; both succeed and total_bytes + budget reconcile to S
+    drop(r2_tx);
+    w2.await.unwrap().unwrap();
+    drop(r1_tx);
+    w1.await.unwrap().unwrap();
+    assert_eq!(fs2.read_bytes("a.txt", None).await.unwrap(), vec![b'A'; s]);
+    fs2.write_file("b.txt", vec![b'D'; s], WriteOptions::default()).await.unwrap();
+    let err_full = assert_err(fs2.write_file("c.txt", vec![b'E'; 1], WriteOptions::default()).await, FsErrorCode::Unknown);
+    assert!(err_full.message.contains("max_total_bytes"), "unexpected error: {err_full}");
+
+    // 3. Stream error and future cancellation release claimed overwrite credit
+    let fs3 = Fs::with_base_url("memory:///").unwrap();
+    fs3.mount("memory:", Arc::new(MemoryFs::new().with_max_total_bytes(s)) as Arc<dyn FsProvider>).unwrap().detach();
+    fs3.write_file("a.txt", vec![b'0'; s], WriteOptions::default()).await.unwrap();
+
+    let (se_tx, se_rx) = oneshot::channel();
+    let (re_tx, re_rx) = oneshot::channel();
+    let w_err = {
+      let fs = fs3.clone();
+      tokio::spawn(async move { fs.write_file("a.txt", gated_stream(vec![b'X'; s / 2], se_tx, re_rx), WriteOptions::default()).await })
+    };
+    se_rx.await.unwrap();
+    re_tx.send(Err(FsError::new(FsErrorCode::Unknown, None, "stream fail"))).unwrap();
+    assert_err(w_err.await.unwrap(), FsErrorCode::Unknown);
+    fs3.write_file("a.txt", vec![b'Y'; s], WriteOptions::default()).await.unwrap();
+    assert_eq!(fs3.read_bytes("a.txt", None).await.unwrap(), vec![b'Y'; s]);
+
+    let (sc_tx, sc_rx) = oneshot::channel();
+    let (_rc_tx, rc_rx) = oneshot::channel();
+    let w_cancel = {
+      let fs = fs3.clone();
+      tokio::spawn(async move { fs.write_file("a.txt", gated_stream(vec![b'Z'; s / 2], sc_tx, rc_rx), WriteOptions::default()).await })
+    };
+    sc_rx.await.unwrap();
+    w_cancel.abort();
+    let _ = w_cancel.await;
+    fs3.write_file("a.txt", vec![b'W'; s], WriteOptions::default()).await.unwrap();
+    assert_eq!(fs3.read_bytes("a.txt", None).await.unwrap(), vec![b'W'; s]);
+  }
 }

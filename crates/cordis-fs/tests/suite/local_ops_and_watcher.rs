@@ -944,6 +944,120 @@ mod ops {
       assert_eq!(dir.read("outside/secret.txt"), b"OUTSIDE_SECRET");
     }
   }
+
+  #[tokio::test]
+  async fn local_fs_atomic_write_streams_incrementally_and_cleans_up_temp_files() {
+    use std::path::Path;
+
+    use cordis_fs::{ByteStream, FsError, FsResult, is_temporary_file};
+    use futures_util::stream;
+    use tokio::sync::mpsc;
+
+    fn channel_stream(rx: mpsc::Receiver<FsResult<Vec<u8>>>) -> ByteStream {
+      Box::pin(stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }))
+    }
+
+    fn list_temp_files(dir: &Path) -> Vec<(String, u64)> {
+      std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+          let name = e.file_name().to_string_lossy().into_owned();
+          is_temporary_file(&name).then(|| (name, e.metadata().map(|m| m.len()).unwrap_or(0)))
+        })
+        .collect()
+    }
+
+    async fn wait_for_temp_size(dir: &Path, min_bytes: u64) {
+      let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+      loop {
+        if list_temp_files(dir).iter().any(|(_, sz)| *sz >= min_bytes) {
+          return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for temp file >= {min_bytes} bytes; entries: {:?}", list_temp_files(dir));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+      }
+    }
+
+    let dir = TempDir::new("atomic-stream");
+    dir.write("target.bin", b"original-content");
+    let fs = local_fs();
+    let target_url = dir.url("target.bin");
+    let chunk1 = vec![b'A'; 300 * 1024];
+    let chunk2 = vec![b'B'; 300 * 1024];
+
+    // 1. Multi-chunk atomic write flushes chunk 1 to temp file before stream finishes, then swaps atomically
+    let (tx, rx) = mpsc::channel::<FsResult<Vec<u8>>>(4);
+    let write_task = {
+      let (fs, u) = (fs.clone(), target_url.clone());
+      tokio::spawn(async move { fs.write_file(&u, channel_stream(rx), WriteOptions { atomic: true, sync: true, ..Default::default() }).await })
+    };
+    tx.send(Ok(chunk1.clone())).await.unwrap();
+    wait_for_temp_size(dir.path(), chunk1.len() as u64).await;
+    assert_eq!(dir.read("target.bin"), b"original-content", "destination must stay untouched until atomic swap");
+    tx.send(Ok(chunk2.clone())).await.unwrap();
+    drop(tx);
+    write_task.await.unwrap().unwrap();
+
+    let mut expected = Vec::with_capacity(chunk1.len() + chunk2.len());
+    expected.extend_from_slice(&chunk1);
+    expected.extend_from_slice(&chunk2);
+    assert_eq!(dir.read("target.bin"), expected);
+    assert!(list_temp_files(dir.path()).is_empty(), "temp file leaked after commit: {:?}", list_temp_files(dir.path()));
+
+    // 2. Mid-stream error cleans up temp file and preserves prior destination file
+    dir.write("target.bin", b"before-error");
+    let (tx, rx) = mpsc::channel::<FsResult<Vec<u8>>>(4);
+    let write_task = {
+      let (fs, u) = (fs.clone(), target_url.clone());
+      tokio::spawn(async move { fs.write_file(&u, channel_stream(rx), WriteOptions { atomic: true, ..Default::default() }).await })
+    };
+    tx.send(Ok(chunk1.clone())).await.unwrap();
+    wait_for_temp_size(dir.path(), chunk1.len() as u64).await;
+    tx.send(Err(FsError::new(FsErrorCode::Unknown, None, "stream boom"))).await.unwrap();
+    drop(tx);
+    assert_err(write_task.await.unwrap(), FsErrorCode::Unknown);
+    assert_eq!(dir.read("target.bin"), b"before-error");
+    assert!(list_temp_files(dir.path()).is_empty(), "temp file leaked after stream error: {:?}", list_temp_files(dir.path()));
+
+    // 3. Future cancellation / drop mid-stream cleans up temp file and preserves prior destination file
+    dir.write("target.bin", b"before-cancel");
+    let (tx, rx) = mpsc::channel::<FsResult<Vec<u8>>>(4);
+    let write_task = {
+      let (fs, u) = (fs.clone(), target_url.clone());
+      tokio::spawn(async move { fs.write_file(&u, channel_stream(rx), WriteOptions { atomic: true, ..Default::default() }).await })
+    };
+    tx.send(Ok(chunk1.clone())).await.unwrap();
+    wait_for_temp_size(dir.path(), chunk1.len() as u64).await;
+    write_task.abort();
+    let _ = write_task.await;
+    drop(tx);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !list_temp_files(dir.path()).is_empty() && tokio::time::Instant::now() < deadline {
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(dir.read("target.bin"), b"before-cancel");
+    assert!(list_temp_files(dir.path()).is_empty(), "temp file leaked after cancel: {:?}", list_temp_files(dir.path()));
+
+    // 4. Confined streaming atomic write succeeds without leaking temp files
+    #[cfg(unix)]
+    {
+      let allowed = dir.mkdir("allowed");
+      dir.write("allowed/confined.bin", b"old");
+      let confined = fs.with_intercept(FsIntercept::allow(dir.url("allowed/").as_str(), FsPermissionSet::ALL)).unwrap();
+      let (tx, rx) = mpsc::channel::<FsResult<Vec<u8>>>(4);
+      let c_url = dir.url("allowed/confined.bin");
+      let task = tokio::spawn(async move { confined.write_file(&c_url, channel_stream(rx), WriteOptions { atomic: true, ..Default::default() }).await });
+      tx.send(Ok(chunk1.clone())).await.unwrap();
+      wait_for_temp_size(&allowed, chunk1.len() as u64).await;
+      assert_eq!(dir.read("allowed/confined.bin"), b"old");
+      tx.send(Ok(chunk2.clone())).await.unwrap();
+      drop(tx);
+      task.await.unwrap().unwrap();
+      assert_eq!(dir.read("allowed/confined.bin"), expected);
+      assert!(list_temp_files(&allowed).is_empty());
+    }
+  }
 }
 
 mod watcher {
