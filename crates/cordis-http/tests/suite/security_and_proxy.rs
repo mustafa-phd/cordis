@@ -2468,6 +2468,67 @@ mod proxy {
   }
 
   #[tokio::test]
+  async fn proxy_http_chunked_stream_upload_early_100_continue_preserves_request_line_body() {
+    let _tls_guard = crate::common::tls_cache_read_guard().await;
+    let (interim_sent, seen_req_lines) = (Arc::new(Notify::new()), Arc::new(Mutex::new(Vec::<String>::new())));
+    let (interim_sent_srv, seen_req_lines_srv) = (Arc::clone(&interim_sent), Arc::clone(&seen_req_lines));
+    let chunk1 = b"chunk-one\r\n";
+    let chunk2 = b"GET / HTTP/1.1\r\nHost: evil.test\r\n\r\n";
+    let expected_body: Vec<u8> = [chunk1.as_slice(), chunk2.as_slice()].concat();
+
+    let srv = spawn_raw_server(move |mut sock| {
+      let (interim_sent_conn, seen_conn) = (Arc::clone(&interim_sent_srv), Arc::clone(&seen_req_lines_srv));
+      async move {
+        let mut leftover = Vec::new();
+        let Some((req_line, headers)) = read_http_head(&mut sock, &mut leftover).await else {
+          return;
+        };
+        seen_conn.lock().unwrap().push(req_line);
+        let is_chunked = headers.iter().any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
+        assert!(is_chunked, "streaming upload without Content-Length must use chunked transfer encoding");
+
+        let mut received = Vec::new();
+        let first = crate::common::read_chunked_wire_step(&mut sock, &mut leftover).await.expect("first chunk must arrive").expect("first chunk must be non-EOF");
+        received.extend_from_slice(&first);
+
+        // Send early 100 Continue while the chunked request body is still streaming.
+        sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.unwrap();
+        sock.flush().await.unwrap();
+        interim_sent_conn.notify_one();
+
+        while let Some(step) = crate::common::read_chunked_wire_step(&mut sock, &mut leftover).await {
+          match step {
+            Some(data) => received.extend_from_slice(&data),
+            None => break,
+          }
+        }
+        crate::common::write_http_ok(&mut sock, &received, false).await.unwrap();
+        sock.flush().await.unwrap();
+      }
+    })
+    .await;
+
+    let (_ctx, http) = single_worker_proxy_http(srv.port());
+    let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, HttpError>>();
+    let body_stream = stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
+    let http_client = http.clone();
+    let send_task =
+      tokio::spawn(
+        async move { http_client.post("http://example.test/chunked-upload").body(RequestBody::stream(body_stream, Some("text/plain".into()))).send().await.unwrap().bytes().await.unwrap() },
+      );
+
+    tx.send(Ok(Bytes::from_static(chunk1))).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), interim_sent.notified()).await.expect("proxy must send early 100 Continue");
+    tokio::task::yield_now().await;
+    tx.send(Ok(Bytes::from_static(chunk2))).unwrap();
+    drop(tx);
+
+    let echoed = tokio::time::timeout(Duration::from_secs(2), send_task).await.expect("POST response").unwrap();
+    assert_eq!(echoed.as_ref(), expected_body.as_slice(), "early 100 Continue during chunked streaming upload must not corrupt 'GET / HTTP/1.1\\r\\n' in body");
+    assert_eq!(*seen_req_lines.lock().unwrap(), vec!["POST http://example.test/chunked-upload HTTP/1.1"]);
+  }
+
+  #[tokio::test]
   async fn proxy_ssrf_reuses_keep_alive_across_128_hosts_beyond_pool_limit() {
     let _fd_guard = crate::common::high_fd_test_guard().await;
     let _tls_guard = crate::common::tls_cache_read_guard().await;
@@ -3020,6 +3081,116 @@ mod proxy {
     assert_eq!(servers[0].total_reqs.load(Ordering::SeqCst), 2, "blocked SSRF request must not reach server");
 
     transport.close();
+  }
+
+  #[tokio::test]
+  async fn pinned_direct_ssrf_and_https_connect_proxy_isolate_target_ip_changes() {
+    use cordis_http::{FetchInit, HttpTransport, ProxyConfig};
+    let _tls_guard = tls_cache_read_guard().await;
+
+    // 1. Direct with block_private_ips=true (allow_loopback=true): explicit pinned_addrs changes
+    //    on the same hostname must isolate pooled connections while reusing keep-alive per IP.
+    let (srv_a, srv_b) = (crate::common::spawn_keep_alive_server("ssrf-a").await, crate::common::spawn_keep_alive_server("ssrf-b").await);
+    let direct_transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+    let direct_url = Url::parse(&format!("http://ssrf-pin.cordis.test:{}/probe", srv_a.addr().port())).unwrap();
+    let fetch_ssrf = |addr: std::net::SocketAddr| {
+      let t = &direct_transport;
+      let u = direct_url.clone();
+      async move {
+        t.fetch(u, FetchInit { method: "GET".into(), keep_alive: Some(true), block_private_ips: true, allow_loopback: true, pinned_addrs: Some(vec![addr]), ..FetchInit::default() })
+          .await
+          .unwrap()
+          .text()
+          .await
+          .unwrap()
+      }
+    };
+    assert_eq!(fetch_ssrf(srv_a.addr()).await, "ssrf-a");
+    assert_eq!(fetch_ssrf(srv_b.addr()).await, "ssrf-b");
+    assert_eq!(fetch_ssrf(srv_a.addr()).await, "ssrf-a");
+    assert_eq!(fetch_ssrf(srv_b.addr()).await, "ssrf-b");
+    assert_eq!((srv_a.accepted_conns(), srv_a.total_reqs.load(Ordering::SeqCst)), (1, 2));
+    assert_eq!((srv_b.accepted_conns(), srv_b.total_reqs.load(Ordering::SeqCst)), (1, 2));
+    direct_transport.close();
+
+    // 2. Proxied HTTPS CONNECT tunnels: distinct pinned target IPs on the same HTTPS hostname
+    //    must open separate CONNECT tunnels and never alias across IP changes, for both
+    //    block_private_ips=false and block_private_ips=true (allow_loopback=true).
+    #[cfg(feature = "tls")]
+    {
+      use crate::common::tls_pki::{TEST_CA_CERT_PEM, build_default_tls_server_config, spawn_tls_raw_server};
+      use cordis_http::HttpTlsConfig;
+      use std::io::{Read as _, Write as _};
+      use tokio::io::AsyncWriteExt;
+
+      let spawn_tls_ka = |tag: &'static str| async move {
+        spawn_tls_raw_server(build_default_tls_server_config(), move |stream| {
+          let mut buf = Vec::new();
+          let mut tmp = [0u8; 2048];
+          loop {
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+              match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+              }
+            }
+            let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            buf.drain(..head_end);
+            if stream.write_all(&crate::common::http_ok_response(tag.as_bytes(), true)).is_err() || stream.flush().is_err() {
+              return;
+            }
+          }
+        })
+        .await
+      };
+      let (tls_a, tls_b) = (spawn_tls_ka("connect-tls-a").await, spawn_tls_ka("connect-tls-b").await);
+
+      for block_private_ips in [false, true] {
+        let seen_connects = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen_connects);
+        let proxy = crate::common::spawn_raw_server(move |mut client_sock| {
+          let seen = Arc::clone(&seen_srv);
+          async move {
+            let mut leftover = Vec::new();
+            let Some((req_line, _headers, _)) = crate::common::read_http_request(&mut client_sock, &mut leftover).await else {
+              return;
+            };
+            seen.lock().unwrap().push(req_line.clone());
+            let authority = req_line.split_whitespace().nth(1).unwrap_or("");
+            let Ok(mut upstream) = tokio::net::TcpStream::connect(authority).await else {
+              let _ = client_sock.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
+              return;
+            };
+            let _ = client_sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
+            let _ = tokio::io::copy_bidirectional(&mut client_sock, &mut upstream).await;
+          }
+        })
+        .await;
+
+        let tls_cfg = HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes());
+        let mut cfg = HttpConfig::default().with_tls(tls_cfg).with_proxy(ProxyConfig::https(proxy.url()));
+        cfg.keep_alive = Some(true);
+        if block_private_ips {
+          cfg.block_private_ips = Some(true);
+          cfg.allow_loopback = Some(true);
+        }
+        let (ctx, http) = crate::common::single_worker_http(cfg);
+        let https_url = format!("https://localhost:{}/probe", tls_a.port());
+
+        assert_eq!(http.get(&https_url).pinned_addrs(vec![tls_a.addr()]).send().await.unwrap().text().await.unwrap(), "connect-tls-a");
+        assert_eq!(http.get(&https_url).pinned_addrs(vec![tls_b.addr()]).send().await.unwrap().text().await.unwrap(), "connect-tls-b");
+        assert_eq!(http.get(&https_url).pinned_addrs(vec![tls_a.addr()]).send().await.unwrap().text().await.unwrap(), "connect-tls-a");
+        assert_eq!(http.get(&https_url).pinned_addrs(vec![tls_b.addr()]).send().await.unwrap().text().await.unwrap(), "connect-tls-b");
+
+        let connects = seen_connects.lock().unwrap().clone();
+        assert_eq!(
+          connects,
+          vec![format!("CONNECT {} HTTP/1.1", tls_a.addr()), format!("CONNECT {} HTTP/1.1", tls_b.addr())],
+          "block_private_ips={block_private_ips}: distinct pinned target IPs must establish 2 isolated CONNECT tunnels and reuse each without aliasing"
+        );
+        ctx.fiber().dispose().await.unwrap();
+      }
+    }
   }
 
   #[tokio::test]

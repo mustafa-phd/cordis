@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust HTTP and SSE client service (`std:http`) built on `ntex`.
 
-pub use self as client;
 pub use self as config;
 pub use bytes::Bytes;
 #[cfg(not(target_arch = "wasm32"))]
@@ -797,7 +796,6 @@ pub struct HttpConfig {
   pub block_private_ips: Option<bool>,
   pub allow_loopback: Option<bool>,
 }
-pub type HttpIntercept = HttpConfig;
 impl fmt::Debug for HttpConfig {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("HttpConfig").field("base_url", &self.base_url).field("timeout", &self.timeout).field("tls", &self.tls).field("proxy", &self.proxy).finish()
@@ -2968,7 +2966,7 @@ impl fmt::Debug for Http {
 }
 impl cordis_core::Service for Http {
   const NAME: &'static str = "std:http";
-  type Metadata = HttpIntercept;
+  type Metadata = HttpConfig;
   fn merge_intercept(&self, values: &[Self::Metadata]) -> Self::Metadata {
     values.iter().fold(self.config.clone(), |acc, v| acc.merge(v))
   }
