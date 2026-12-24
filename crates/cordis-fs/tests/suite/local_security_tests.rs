@@ -1050,3 +1050,223 @@ async fn explicit_op_context_direct_and_spawned_fs_ops() {
   assert_err(remote_fs.stat("file://remote-host/share/data.txt", StatOptions::default()).await, FsErrorCode::InterceptDenied);
   assert!(std::fs::read(&secret).unwrap() == b"OUTSIDE_SECRET" && !out.join("pwn.txt").exists() && std::fs::read(in_a.join("renamed.txt")).unwrap() == b"staged-ok");
 }
+
+#[tokio::test]
+async fn policy_error_redaction_symlink_copy_rename_write_and_watch() {
+  use std::sync::atomic::AtomicUsize;
+
+  struct RedactTestProvider {
+    ops: SupportedOps,
+    caps: Capabilities,
+    secret_url: Url,
+    fail_mode: Arc<std::sync::Mutex<&'static str>>,
+    write_stage_calls: AtomicUsize,
+  }
+
+  impl FsProvider for RedactTestProvider {
+    fn capabilities(&self) -> Capabilities {
+      self.caps
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      self.ops
+    }
+    fn stat(&self, url: Url, _follow: bool, _ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<Stats>> {
+      let mode = *self.fail_mode.lock().unwrap();
+      let secret = self.secret_url.clone();
+      Box::pin(async move {
+        if mode == "check_ver_leak" {
+          return Err(FsError::new(FsErrorCode::PermissionDenied, Some(secret), "secret stat err"));
+        }
+        if mode == "staged_commit_leak" && url.path().ends_with("/target.txt") {
+          return Ok(Stats { entry_type: EntryType::File, size: 4, mtime_ms: 1, mode: Some(0o644), ino: None, dev: None, version: Some("v1".into()) });
+        }
+        Err(FsError::new(FsErrorCode::NotFound, Some(url), "not found"))
+      })
+    }
+    fn realpath(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<RealpathResult>> {
+      let secret = self.secret_url.clone();
+      Box::pin(async move {
+        if url.path().ends_with("/escape") {
+          return Ok(RealpathResult { url: secret });
+        }
+        Ok(RealpathResult { url })
+      })
+    }
+    fn copy(&self, _from: Url, to: Url, _ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<u64>> {
+      let mode = *self.fail_mode.lock().unwrap();
+      let secret = self.secret_url.clone();
+      Box::pin(async move {
+        match mode {
+          "copy_dst_exists" => Err(FsError::new(FsErrorCode::AlreadyExists, Some(to), "dest already exists")),
+          "copy_leak" => Err(FsError::new(FsErrorCode::PermissionDenied, Some(secret), "secret copy err")),
+          _ => Ok(0),
+        }
+      })
+    }
+    fn rename(&self, _from: Url, _to: Url, _ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+      let mode = *self.fail_mode.lock().unwrap();
+      let secret = self.secret_url.clone();
+      Box::pin(async move {
+        match mode {
+          "rename_leak" | "staged_commit_leak" => Err(FsError::new(FsErrorCode::PermissionDenied, Some(secret), "secret rename err")),
+          "rename_denied" => Err(FsError::intercept_denied(Some(secret), "raw denied")),
+          "rename_not_found" => Err(FsError::new(FsErrorCode::NotFound, Some(u("red:///dst/missing.txt")), "missing")),
+          _ => Ok(()),
+        }
+      })
+    }
+    fn write(&self, url: Url, _data: ByteStream, _opts: TransferOptions, _ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<WriteResult>> {
+      let mode = *self.fail_mode.lock().unwrap();
+      let secret = self.secret_url.clone();
+      let call = self.write_stage_calls.fetch_add(1, Ordering::SeqCst);
+      Box::pin(async move {
+        match mode {
+          "write_leak" => Err(FsError::new(FsErrorCode::PermissionDenied, Some(secret), "secret write err")),
+          "staged_write_leak" => Err(FsError::new(FsErrorCode::PermissionDenied, Some(secret), "secret stage err")),
+          "staged_commit_leak" if call < 10 => Ok(WriteResult::default()),
+          _ => Ok(WriteResult { version: Some(url.to_string()) }),
+        }
+      })
+    }
+    fn remove(&self, _url: Url, _recursive: bool, _ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+      Box::pin(async { Ok(()) })
+    }
+    fn resolve_watch_url_with_policy(&self, url: &Url, _policy: Option<&cordis_fs::FsPolicy>) -> Option<cordis_fs::FsResult<Url>> {
+      if url.path().ends_with("/escape") {
+        return Some(Ok(self.secret_url.clone()));
+      }
+      Some(Ok(url.clone()))
+    }
+    fn watch(&self, _watcher: Arc<cordis_fs::Watcher>) -> cordis_fs::FsResult<cordis_fs::WatchDisposer> {
+      Err(FsError::new(FsErrorCode::PermissionDenied, Some(self.secret_url.clone()), "secret watch err"))
+    }
+  }
+
+  let fail_mode = Arc::new(std::sync::Mutex::new(""));
+  let secret_url = u("red:///secret/hidden_canonical_target.txt");
+  let prov = Arc::new(RedactTestProvider {
+    ops: SupportedOps { stat: true, realpath: true, copy: true, rename: true, write: true, remove: true, watch: true, ..Default::default() },
+    caps: Capabilities { exclusive: true, atomic: false, local_confinement: false, conditional: cordis_fs::ConditionalCapabilities { stat: true, ..Default::default() }, ..Default::default() },
+    secret_url: secret_url.clone(),
+    fail_mode: Arc::clone(&fail_mode),
+    write_stage_calls: AtomicUsize::new(0),
+  });
+
+  let base = Fs::new();
+  let _g = base.mount("red:", prov).unwrap();
+  let scoped =
+    base.with_intercept(FsIntercept::allow("red:///src/", FsPermissionSet::READ).with_rule("red:///dst/", FsPermissionSet::WRITE).with_rule("red:///watch/", FsPermissionSet::WATCH)).unwrap();
+
+  // 1. resolve_policy_url_with must never leak resolved canonical URL in InterceptDenied message
+  let esc_read = u("red:///src/escape");
+  let err = assert_err(scoped.stat(&esc_read, StatOptions { follow: true }).await, FsErrorCode::InterceptDenied);
+  assert_uniform_denied(&err, &esc_read, &["secret", "hidden_canonical_target"], "resolve_policy_url_with");
+
+  // 2. Fs::copy preserves valid write-only destination errors while redacting unpermitted error URLs
+  let (src_file, dst_file) = (u("red:///src/a.txt"), u("red:///dst/b.txt"));
+  *fail_mode.lock().unwrap() = "copy_dst_exists";
+  let err = assert_err(scoped.copy(&src_file, &dst_file).await, FsErrorCode::AlreadyExists);
+  assert_eq!(err.url(), Some(&dst_file), "write-only destination error must be preserved");
+
+  *fail_mode.lock().unwrap() = "copy_leak";
+  let err = assert_err(scoped.copy(&src_file, &dst_file).await, FsErrorCode::InterceptDenied);
+  assert_uniform_denied(&err, &src_file, &["secret", "hidden_canonical_target"], "copy_leak");
+
+  // 3. Same-mount Fs::rename redacts unpermitted error URLs and InterceptDenied while preserving permitted errors
+  let (ren_src, ren_dst) = (u("red:///dst/from.txt"), u("red:///dst/to.txt"));
+  *fail_mode.lock().unwrap() = "rename_leak";
+  let err = assert_err(scoped.rename(&ren_src, &ren_dst).await, FsErrorCode::InterceptDenied);
+  assert_uniform_denied(&err, &ren_src, &["secret", "hidden_canonical_target"], "rename_leak");
+
+  *fail_mode.lock().unwrap() = "rename_denied";
+  let err = assert_err(scoped.rename(&ren_src, &ren_dst).await, FsErrorCode::InterceptDenied);
+  assert_uniform_denied(&err, &ren_src, &["secret", "hidden_canonical_target"], "rename_denied");
+
+  *fail_mode.lock().unwrap() = "rename_not_found";
+  let err = assert_err(scoped.rename(&ren_src, &ren_dst).await, FsErrorCode::NotFound);
+  assert_eq!(err.url(), Some(&u("red:///dst/missing.txt")));
+
+  // 4. Non-confined Fs::write_source redacts direct write, check_ver, exclusive write, staging write, and commit rename errors
+  let w_target = u("red:///dst/target.txt");
+  *fail_mode.lock().unwrap() = "write_leak";
+  let err = assert_err(scoped.write_file(&w_target, b"abc".to_vec(), WriteOptions::default()).await, FsErrorCode::InterceptDenied);
+  assert_uniform_denied(&err, &w_target, &["secret", "hidden_canonical_target"], "write_direct_leak");
+
+  let err = assert_err(scoped.write_file(&w_target, b"abc".to_vec(), WriteOptions { exclusive: true, ..Default::default() }).await, FsErrorCode::InterceptDenied);
+  assert_uniform_denied(&err, &w_target, &["secret", "hidden_canonical_target"], "write_exclusive_leak");
+
+  *fail_mode.lock().unwrap() = "check_ver_leak";
+  let err = assert_err(scoped.write_file(&w_target, b"abc".to_vec(), WriteOptions { if_match: Some("v1".into()), ..Default::default() }).await, FsErrorCode::InterceptDenied);
+  assert_uniform_denied(&err, &w_target, &["secret", "hidden_canonical_target"], "write_check_ver_leak");
+
+  *fail_mode.lock().unwrap() = "staged_write_leak";
+  let err = assert_err(scoped.write_file(&w_target, b"abc".to_vec(), WriteOptions { atomic: true, ..Default::default() }).await, FsErrorCode::InterceptDenied);
+  assert_uniform_denied(&err, &w_target, &["secret", "hidden_canonical_target"], "write_staged_leak");
+
+  *fail_mode.lock().unwrap() = "staged_commit_leak";
+  let err = assert_err(scoped.write_file(&w_target, b"abc".to_vec(), WriteOptions { atomic: true, ..Default::default() }).await, FsErrorCode::InterceptDenied);
+  assert_uniform_denied(&err, &w_target, &["secret", "hidden_canonical_target"], "write_commit_leak");
+
+  // 5. Fs::start_watcher redacts resolve_watch_url denial and provider.watch errors
+  let w_escape = u("red:///watch/escape");
+  let err = scoped.watch(&w_escape, WatchOptions::default()).err().expect("expected InterceptDenied");
+  assert_uniform_denied(&err, &w_escape, &["secret", "hidden_canonical_target"], "watch_resolve_denied");
+
+  let w_ok = u("red:///watch/dir");
+  let err = scoped.watch(&w_ok, WatchOptions::default()).err().expect("expected InterceptDenied");
+  assert_uniform_denied(&err, &w_ok, &["secret", "hidden_canonical_target"], "watch_provider_leak");
+}
+
+#[tokio::test]
+async fn confined_mkdir_and_remove_through_in_policy_absolute_symlinks() {
+  let (_base, inside, outside, fs, _g) = make_confined_pair("confined-mkdir-remove-abs-sym");
+  let real_sub = inside.join("real_sub");
+  std::fs::create_dir_all(&real_sub).unwrap();
+  std::fs::write(outside.join("keep_outside.txt"), b"OUTSIDE_UNTOUCHED").unwrap();
+
+  let abs_link = inside.join("abs_link");
+  let escape_link = inside.join("escape_link");
+  symlink(&real_sub, &abs_link).unwrap();
+  symlink(&outside, &escape_link).unwrap();
+
+  // Confined mkdir (non-recursive and recursive) through in-policy absolute symlink parent
+  fs.mkdir(file_url(&abs_link.join("single_dir")), MkdirOptions { recursive: false }).await.unwrap();
+  assert!(real_sub.join("single_dir").is_dir());
+
+  fs.mkdir(file_url(&abs_link.join("nested/a/b")), MkdirOptions { recursive: true }).await.unwrap();
+  assert!(real_sub.join("nested/a/b").is_dir());
+
+  // Out-of-policy absolute symlink parent must still be denied
+  assert_err(fs.mkdir(file_url(&escape_link.join("pwn_single")), MkdirOptions { recursive: false }).await, FsErrorCode::InterceptDenied);
+  assert_err(fs.mkdir(file_url(&escape_link.join("pwn_deep/x/y")), MkdirOptions { recursive: true }).await, FsErrorCode::InterceptDenied);
+  assert!(!outside.join("pwn_single").exists() && !outside.join("pwn_deep").exists());
+
+  // Confined remove: regular file, symlink leaf (unlinked without following), empty dir, trailing-slash dir, recursive dir
+  std::fs::write(real_sub.join("victim.txt"), b"bye").unwrap();
+  fs.remove(file_url(&abs_link.join("victim.txt")), RemoveOptions::default()).await.unwrap();
+  assert!(!real_sub.join("victim.txt").exists());
+
+  let keep_target = real_sub.join("keep_target.txt");
+  std::fs::write(&keep_target, b"stay").unwrap();
+  symlink(&keep_target, real_sub.join("leaf_sym")).unwrap();
+  fs.remove(file_url(&abs_link.join("leaf_sym")), RemoveOptions::default()).await.unwrap();
+  assert!(std::fs::symlink_metadata(real_sub.join("leaf_sym")).is_err());
+  assert_eq!(std::fs::read(&keep_target).unwrap(), b"stay");
+
+  std::fs::create_dir(real_sub.join("empty_dir")).unwrap();
+  fs.remove(file_url(&abs_link.join("empty_dir")), RemoveOptions::default()).await.unwrap();
+  assert!(!real_sub.join("empty_dir").exists());
+
+  std::fs::create_dir(real_sub.join("trail_dir")).unwrap();
+  fs.remove(dir_url(&abs_link.join("trail_dir")), RemoveOptions::default()).await.unwrap();
+  assert!(!real_sub.join("trail_dir").exists());
+
+  std::fs::create_dir_all(real_sub.join("rec_dir/child")).unwrap();
+  std::fs::write(real_sub.join("rec_dir/child/f.txt"), b"nested").unwrap();
+  fs.remove(file_url(&abs_link.join("rec_dir")), RemoveOptions { recursive: true, force: false }).await.unwrap();
+  assert!(!real_sub.join("rec_dir").exists());
+
+  // Out-of-policy remove through absolute symlink parent must still be denied
+  assert_err(fs.remove(file_url(&escape_link.join("keep_outside.txt")), RemoveOptions::default()).await, FsErrorCode::InterceptDenied);
+  assert_eq!(std::fs::read(outside.join("keep_outside.txt")).unwrap(), b"OUTSIDE_UNTOUCHED");
+}

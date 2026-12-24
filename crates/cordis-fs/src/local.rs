@@ -819,21 +819,29 @@ mod imp {
       }
       Err(e) => return Err(e),
     };
-    (if recursive { dir.create_dir_all(&rel) } else { dir.create_dir(&rel) }).map_err(|e| map_conf_err(e, url, Op::Other))
+    let mut target = LocalTarget::Confined { handle: dir, rel, is_root: false };
+    target
+      .retry_io(true, false, url, recursive, |t| match t {
+        LocalTarget::Confined { handle, rel, .. } if recursive => handle.create_dir_all(rel),
+        LocalTarget::Confined { handle, rel, .. } => handle.create_dir(rel),
+        LocalTarget::Ambient(_) => unreachable!(),
+      })?
+      .map_err(|e| target.map_err(e, url, Op::Other))
   }
   fn remove_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, recursive: bool, trail: bool, url: &Url) -> FsResult<()> {
     let mut target = LocalTarget::open(path, root, cache, url, Op::DirMut, true, false)?;
-    let is_dir = target.stat_raw(false).map_err(|e| target.map_err(e, url, Op::DirMut))?.entry_type == EntryType::Directory;
-    target.require_dir_if(trail, false, url, Op::DirMut)?;
-    match &target {
-      LocalTarget::Confined { handle, rel, .. } if !is_dir => handle.remove_file(rel),
-      LocalTarget::Confined { handle, rel, .. } if recursive => handle.remove_dir_all(rel),
-      LocalTarget::Confined { handle, rel, .. } => handle.remove_dir(rel),
-      LocalTarget::Ambient(p) if !is_dir => std::fs::remove_file(p),
-      LocalTarget::Ambient(p) if recursive => std::fs::remove_dir_all(p),
-      LocalTarget::Ambient(p) => std::fs::remove_dir(p),
-    }
-    .map_err(|e| target.map_err(e, url, Op::DirMut))
+    let is_dir = target.retry_io(false, false, url, false, |t| t.stat_raw(false))?.map_err(|e| target.map_err(e, url, Op::DirMut))?.entry_type == EntryType::Directory;
+    target.require_dir_if(trail, true, url, Op::DirMut)?;
+    target
+      .retry_io(false, false, url, false, |t| match t {
+        LocalTarget::Confined { handle, rel, .. } if !is_dir => handle.remove_file(rel),
+        LocalTarget::Confined { handle, rel, .. } if recursive => handle.remove_dir_all(rel),
+        LocalTarget::Confined { handle, rel, .. } => handle.remove_dir(rel),
+        LocalTarget::Ambient(p) if !is_dir => std::fs::remove_file(p),
+        LocalTarget::Ambient(p) if recursive => std::fs::remove_dir_all(p),
+        LocalTarget::Ambient(p) => std::fs::remove_dir(p),
+      })?
+      .map_err(|e| target.map_err(e, url, Op::DirMut))
   }
   fn rename_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>, require_dir: bool) -> FsResult<()> {
     let pair = (src.1.is_some() || dst.1.is_some())
