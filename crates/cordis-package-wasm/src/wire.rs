@@ -132,12 +132,13 @@ pub mod codec {
   /// ```
   /// use cordis_package_wasm::wire::codec::{GuestError, decode_bounded, encode_bounded};
   ///
-  /// let bytes = encode_bounded(&42u32, 16).unwrap();
-  /// assert_eq!(decode_bounded::<u32>(&bytes, 16).unwrap(), 42);
+  /// let bytes = encode_bounded(&42u32, 16)?;
+  /// assert_eq!(decode_bounded::<u32>(&bytes, 16)?, 42);
   /// assert!(matches!(
-  ///     encode_bounded(&[0u8; 32][..], 8),
-  ///     Err(GuestError::PayloadTooLarge { limit: 8, .. })
+  ///   encode_bounded(&[0u8; 32][..], 8),
+  ///   Err(GuestError::PayloadTooLarge { limit: 8, .. })
   /// ));
+  /// # Ok::<(), GuestError>(())
   /// ```
   pub fn encode_bounded<T: Serialize + ?Sized>(value: &T, max_bytes: usize) -> Result<Vec<u8>, GuestError> {
     let mut buf = Vec::with_capacity(INITIAL_ENCODE_CAPACITY.min(max_bytes));
@@ -191,6 +192,28 @@ pub mod config {
     pub nodes: Vec<WasmConfigValue>,
   }
 
+  macro_rules! impl_config_value_eq {
+    ($($ty:ty),+ $(,)?) => {
+      $(
+        impl PartialEq for $ty {
+          fn eq(&self, other: &Self) -> bool {
+            match (self, other) {
+              (Self::Null, Self::Null) => true,
+              (Self::Bool(a), Self::Bool(b)) => a == b,
+              (Self::Int(a), Self::Int(b)) => a == b,
+              (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
+              (Self::String(a), Self::String(b)) => a == b,
+              (Self::Array(a), Self::Array(b)) => a == b,
+              (Self::Object(a), Self::Object(b)) => a == b,
+              _ => false,
+            }
+          }
+        }
+        impl Eq for $ty {}
+      )+
+    };
+  }
+
   /// Indexed configuration value node used by [`WasmConfigEntry`].
   #[derive(Debug, Clone, Serialize, Deserialize)]
   pub enum WasmConfigValue {
@@ -202,23 +225,6 @@ pub mod config {
     Array(Vec<u32>),
     Object(Vec<WasmConfigField>),
   }
-
-  impl PartialEq for WasmConfigValue {
-    fn eq(&self, other: &Self) -> bool {
-      match (self, other) {
-        (Self::Null, Self::Null) => true,
-        (Self::Bool(a), Self::Bool(b)) => a == b,
-        (Self::Int(a), Self::Int(b)) => a == b,
-        (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
-        (Self::String(a), Self::String(b)) => a == b,
-        (Self::Array(a), Self::Array(b)) => a == b,
-        (Self::Object(a), Self::Object(b)) => a == b,
-        _ => false,
-      }
-    }
-  }
-
-  impl Eq for WasmConfigValue {}
 
   /// Looks up the first string value with the given `key` in a [`WasmConfigEntry`] slice.
   pub fn config_entry_str<'a>(entries: &'a [WasmConfigEntry], key: &str) -> Option<&'a str> {
@@ -246,22 +252,7 @@ pub mod config {
     Object(Vec<(String, WireConfigValue)>),
   }
 
-  impl PartialEq for WireConfigValue {
-    fn eq(&self, other: &Self) -> bool {
-      match (self, other) {
-        (Self::Null, Self::Null) => true,
-        (Self::Bool(a), Self::Bool(b)) => a == b,
-        (Self::Int(a), Self::Int(b)) => a == b,
-        (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
-        (Self::String(a), Self::String(b)) => a == b,
-        (Self::Array(a), Self::Array(b)) => a == b,
-        (Self::Object(a), Self::Object(b)) => a == b,
-        _ => false,
-      }
-    }
-  }
-
-  impl Eq for WireConfigValue {}
+  impl_config_value_eq!(WasmConfigValue, WireConfigValue);
 
   /// Supported scalar/structural field types in a plugin [`ConfigSchema`].
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,21 +376,14 @@ pub mod config {
 }
 
 macro_rules! wire_dto {
-  ($(copy $name:ident { $field:ident: $ty:ty };)+) => {
-    $(
-      #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-      pub struct $name {
-        pub $field: $ty,
-      }
-    )+
+  ($(copy $name:ident { $($field:ident: $ty:ty),+ $(,)? };)+) => {
+    $(#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub struct $name { $(pub $field: $ty,)+ })+
   };
-  ($($name:ident { $field:ident: $ty:ty };)+) => {
-    $(
-      #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-      pub struct $name {
-        pub $field: $ty,
-      }
-    )+
+  ($(hash $name:ident { $($field:ident: $ty:ty),+ $(,)? };)+) => {
+    $(#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)] pub struct $name { $(pub $field: $ty,)+ })+
+  };
+  ($($name:ident { $($field:ident: $ty:ty),+ $(,)? };)+) => {
+    $(#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct $name { $(pub $field: $ty,)+ })+
   };
 }
 
@@ -443,23 +427,6 @@ pub mod fs {
     Other,
   }
 
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct Stats {
-    pub entry_type: EntryType,
-    pub size: u64,
-    pub mtime_ms: i64,
-    pub mode: Option<u32>,
-    pub ino: Option<u64>,
-    pub dev: Option<u64>,
-    pub version: Option<String>,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct DirEntry {
-    pub name: String,
-    pub entry_type: EntryType,
-  }
-
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
   pub enum WatchEventKind {
     Create,
@@ -480,41 +447,19 @@ pub mod fs {
     }
   }
 
-  #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-  pub struct WatchEvent {
-    pub path: String,
-    pub kind: WatchEventKind,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct MkdirRequest {
-    pub path: String,
-    pub recursive: bool,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct RemoveRequest {
-    pub path: String,
-    pub recursive: bool,
-    pub force: bool,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct RenameRequest {
-    pub from: String,
-    pub to: String,
-  }
-
   wire_dto! {
+    hash WatchEvent { path: String, kind: WatchEventKind };
+  }
+  wire_dto! {
+    Stats { entry_type: EntryType, size: u64, mtime_ms: i64, mode: Option<u32>, ino: Option<u64>, dev: Option<u64>, version: Option<String> };
+    DirEntry { name: String, entry_type: EntryType };
+    MkdirRequest { path: String, recursive: bool };
+    RemoveRequest { path: String, recursive: bool, force: bool };
+    RenameRequest { from: String, to: String };
     ReadFileRequest { path: String };
     ReadFileResponse { data: Vec<u8> };
     ReadDirResponse { entries: Vec<DirEntry> };
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct WriteFileRequest {
-    pub path: String,
-    pub data: Vec<u8>,
+    WriteFileRequest { path: String, data: Vec<u8> };
   }
 
   pub type StatRequest = ReadFileRequest;
@@ -573,35 +518,34 @@ pub mod services {
       Ok(())
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpRequest {
-      pub method: String,
-      pub url: String,
-      pub headers: Vec<(String, String)>,
-      pub body: Vec<u8>,
-      pub timeout_ms: Option<u64>,
+    wire_dto! {
+      HttpRequest { method: String, url: String, headers: Vec<(String, String)>, body: Vec<u8>, timeout_ms: Option<u64> };
+      HttpResponse { status: u16, headers: Vec<(String, String)>, body: Vec<u8> };
+      HttpStreamOpenResponse { stream_id: u64, status: u16, headers: Vec<(String, String)> };
+      HttpStreamReadResponse { chunk: Vec<u8>, eof: bool };
+      HttpStreamRequestOpenRequest { method: String, url: String, headers: Vec<(String, String)>, timeout_ms: Option<u64> };
+      HttpStreamWriteRequest { stream_id: u64, chunk: Vec<u8> };
+    }
+    wire_dto! {
+      copy HttpStreamReadRequest { stream_id: u64, max_bytes: Option<u32> };
+      copy HttpStreamCloseRequest { stream_id: u64 };
+      copy HttpStreamCloseResponse { closed: bool };
+      copy HttpStreamWriteResponse { written: u32 };
+    }
+
+    pub type HttpStreamOpenRequest = HttpRequest;
+    pub type HttpStreamRequestOpenResponse = HttpStreamCloseRequest;
+    pub type HttpStreamFinishRequest = HttpStreamCloseRequest;
+
+    macro_rules! http_method_fns {
+      ($($fn_name:ident => $verb:literal),+ $(,)?) => {
+        $(pub fn $fn_name(url: impl Into<String>) -> Self { Self::new($verb, url) })+
+      };
     }
 
     macro_rules! http_request_builders {
       () => {
-        pub fn get(url: impl Into<String>) -> Self {
-          Self::new("GET", url)
-        }
-        pub fn post(url: impl Into<String>) -> Self {
-          Self::new("POST", url)
-        }
-        pub fn put(url: impl Into<String>) -> Self {
-          Self::new("PUT", url)
-        }
-        pub fn patch(url: impl Into<String>) -> Self {
-          Self::new("PATCH", url)
-        }
-        pub fn delete(url: impl Into<String>) -> Self {
-          Self::new("DELETE", url)
-        }
-        pub fn head(url: impl Into<String>) -> Self {
-          Self::new("HEAD", url)
-        }
+        http_method_fns!(get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD");
         pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
           self.headers.push((name.into(), value.into()));
           self
@@ -630,19 +574,15 @@ pub mod services {
       pub fn new(method: impl Into<String>, url: impl Into<String>) -> Self {
         Self { method: method.into(), url: url.into(), headers: Vec::new(), body: Vec::new(), timeout_ms: None }
       }
-
       http_request_builders!();
-
       pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
         self.body = body.into();
         self
       }
-
       pub fn body_text(mut self, body: impl Into<String>) -> Self {
         self.body = body.into().into_bytes();
         self
       }
-
       pub fn body_postcard<T: Serialize + ?Sized>(mut self, value: &T) -> Result<Self, GuestError> {
         self.body = crate::wire::codec::encode(value)?;
         if !self.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
@@ -652,96 +592,37 @@ pub mod services {
       }
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpResponse {
-      pub status: u16,
-      pub headers: Vec<(String, String)>,
-      pub body: Vec<u8>,
-    }
-
     impl HttpResponse {
       pub const fn is_success(&self) -> bool {
         self.status >= 200 && self.status < 300
       }
-
       pub const fn is_client_error(&self) -> bool {
         self.status >= 400 && self.status < 500
       }
-
       pub const fn is_server_error(&self) -> bool {
         self.status >= 500 && self.status < 600
       }
-
       pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
       }
-
       pub fn text(&self) -> Result<&str, Utf8Error> {
         core::str::from_utf8(&self.body)
       }
-
       pub fn postcard<T: DeserializeOwned>(&self) -> Result<T, GuestError> {
         crate::wire::codec::decode(&self.body)
       }
-
       #[inline]
       pub fn validate_headers(&self) -> Result<(), &'static str> {
         validate_http_headers(&self.headers)
       }
     }
 
-    pub type HttpStreamOpenRequest = HttpRequest;
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpStreamOpenResponse {
-      pub stream_id: u64,
-      pub status: u16,
-      pub headers: Vec<(String, String)>,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpStreamReadRequest {
-      pub stream_id: u64,
-      pub max_bytes: Option<u32>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpStreamReadResponse {
-      pub chunk: Vec<u8>,
-      pub eof: bool,
-    }
-
-    wire_dto! {
-      copy HttpStreamCloseRequest { stream_id: u64 };
-      copy HttpStreamCloseResponse { closed: bool };
-      copy HttpStreamWriteResponse { written: u32 };
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpStreamRequestOpenRequest {
-      pub method: String,
-      pub url: String,
-      pub headers: Vec<(String, String)>,
-      pub timeout_ms: Option<u64>,
-    }
-
     impl HttpStreamRequestOpenRequest {
       pub fn new(method: impl Into<String>, url: impl Into<String>) -> Self {
         Self { method: method.into(), url: url.into(), headers: Vec::new(), timeout_ms: None }
       }
-
       http_request_builders!();
     }
-
-    pub type HttpStreamRequestOpenResponse = HttpStreamCloseRequest;
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpStreamWriteRequest {
-      pub stream_id: u64,
-      pub chunk: Vec<u8>,
-    }
-
-    pub type HttpStreamFinishRequest = HttpStreamCloseRequest;
   }
 
   pub mod server {
@@ -755,13 +636,12 @@ pub mod services {
 
     pub const POSTCARD_CONTENT_TYPE: &str = "application/x-postcard";
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct RegisterRouteRequest {
-      pub method: String,
-      pub path: String,
-      pub event_name: String,
+    wire_dto! {
+      RegisterRouteRequest { method: String, path: String, event_name: String };
+      HttpRequestEnvelope { method: String, url: String, path: String, query: Vec<(String, String)>, headers: Vec<(String, String)>, params: BTreeMap<String, String>, body: Vec<u8> };
+      HttpResponseEnvelope { status: u16, status_text: String, headers: Vec<(String, String)>, body: Vec<u8> };
+      HttpStreamRouteResponse { status: u16, status_text: String, headers: Vec<(String, String)>, stream_id: u64, initial_chunk: Vec<u8>, eof: bool };
     }
-
     wire_dto! {
       copy RegisterRouteResponse { route_id: u64 };
       copy UnregisterRouteResponse { removed: bool };
@@ -771,178 +651,103 @@ pub mod services {
 
     macro_rules! impl_validated_envelope_codec {
       ($($ty:ty),+ $(,)?) => {
-        $(
-          impl $ty {
-            pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-              self.to_postcard_bounded().map_err(map_encode_err)
-            }
-            pub fn to_postcard_bounded(&self) -> Result<Vec<u8>, GuestError> {
-              encode_validated(self, self.validate_headers())
-            }
-            pub fn from_postcard_bounded(bytes: &[u8]) -> Result<Self, GuestError> {
-              decode_validated(bytes, Self::validate_headers)
-            }
-            pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-              Self::from_postcard_bounded(bytes).map_err(map_decode_err)
-            }
-          }
-        )+
+        $(impl $ty {
+          pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> { self.to_postcard_bounded().map_err(map_encode_err) }
+          pub fn to_postcard_bounded(&self) -> Result<Vec<u8>, GuestError> { encode_validated(self, self.validate_headers()) }
+          pub fn from_postcard_bounded(bytes: &[u8]) -> Result<Self, GuestError> { decode_validated(bytes, Self::validate_headers) }
+          pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> { Self::from_postcard_bounded(bytes).map_err(map_decode_err) }
+        })+
       };
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpRequestEnvelope {
-      pub method: String,
-      pub url: String,
-      pub path: String,
-      pub query: Vec<(String, String)>,
-      pub headers: Vec<(String, String)>,
-      pub params: BTreeMap<String, String>,
-      pub body: Vec<u8>,
+    macro_rules! impl_http_response_common {
+      ($($ty:ty),+ $(,)?) => {
+        $(impl $ty {
+          pub fn status(mut self, status: u16) -> Self { self.status = status; self }
+          pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self { self.headers.push((name.into(), value.into())); self }
+          #[inline]
+          pub fn validate_headers(&self) -> Result<(), &'static str> {
+            if !super::http::is_valid_http_header_value(&self.status_text) {
+              return Err("invalid HTTP status text");
+            }
+            super::http::validate_http_headers(&self.headers)
+          }
+        })+
+      };
     }
 
     impl HttpRequestEnvelope {
       pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
       }
-
       pub fn query_param(&self, name: &str) -> Option<&str> {
         self.query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
       }
-
       pub fn param(&self, name: &str) -> Option<&str> {
         self.params.get(name).map(String::as_str)
       }
-
       pub fn text(&self) -> Result<&str, Utf8Error> {
         core::str::from_utf8(&self.body)
       }
-
       pub fn postcard<T: DeserializeOwned>(&self) -> Result<T, GuestError> {
         crate::wire::codec::decode(&self.body)
       }
-
       #[inline]
       pub fn validate_headers(&self) -> Result<(), &'static str> {
         super::http::validate_http_headers(&self.headers)
       }
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpResponseEnvelope {
-      pub status: u16,
-      pub status_text: String,
-      pub headers: Vec<(String, String)>,
-      pub body: Vec<u8>,
     }
 
     impl HttpResponseEnvelope {
       pub fn new(status: u16, body: Vec<u8>) -> Self {
         Self { status, status_text: String::new(), headers: alloc::vec![("content-type".to_string(), POSTCARD_CONTENT_TYPE.to_string())], body }
       }
-
       pub fn ok(body: impl Into<Vec<u8>>) -> Self {
         Self::new(200, body.into())
       }
-
       pub fn created(body: impl Into<Vec<u8>>) -> Self {
         Self::new(201, body.into())
       }
-
       pub fn no_content() -> Self {
         Self { status: 204, status_text: String::new(), headers: Vec::new(), body: Vec::new() }
       }
-
       pub fn bad_request(message: impl Into<String>) -> Self {
         Self::text(message).status(400)
       }
-
       pub fn not_found(message: impl Into<String>) -> Self {
         Self::text(message).status(404)
       }
-
       pub fn internal_error(message: impl Into<String>) -> Self {
         Self::text(message).status(500)
       }
-
-      pub fn status(mut self, status: u16) -> Self {
-        self.status = status;
-        self
-      }
-
-      pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.push((name.into(), value.into()));
-        self
-      }
-
       pub fn ok_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Self, postcard::Error> {
         Ok(Self::new(200, crate::wire::codec::encode(value).map_err(map_encode_err)?))
       }
-
       pub fn text(body: impl Into<String>) -> Self {
         Self { status: 200, status_text: String::new(), headers: alloc::vec![("content-type".to_string(), "text/plain;charset=UTF-8".to_string())], body: body.into().into_bytes() }
-      }
-
-      #[inline]
-      pub fn validate_headers(&self) -> Result<(), &'static str> {
-        if !super::http::is_valid_http_header_value(&self.status_text) {
-          return Err("invalid HTTP status text");
-        }
-        super::http::validate_http_headers(&self.headers)
       }
     }
 
     impl_validated_envelope_codec!(HttpRequestEnvelope, HttpResponseEnvelope);
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpStreamRouteResponse {
-      pub status: u16,
-      pub status_text: String,
-      pub headers: Vec<(String, String)>,
-      pub stream_id: u64,
-      pub initial_chunk: Vec<u8>,
-      pub eof: bool,
-    }
+    impl_http_response_common!(HttpResponseEnvelope, HttpStreamRouteResponse);
 
     impl HttpStreamRouteResponse {
       pub fn new(status: u16, stream_id: u64) -> Self {
         Self { status, status_text: String::new(), headers: Vec::new(), stream_id, initial_chunk: Vec::new(), eof: false }
       }
-
       pub fn ok(stream_id: u64) -> Self {
         Self::new(200, stream_id)
       }
-
       pub fn sse(stream_id: u64) -> Self {
         Self::ok(stream_id).header("content-type", "text/event-stream; charset=utf-8").header("cache-control", "no-cache")
       }
-
-      pub fn status(mut self, status: u16) -> Self {
-        self.status = status;
-        self
-      }
-
-      pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.push((name.into(), value.into()));
-        self
-      }
-
       pub fn initial_chunk(mut self, chunk: impl Into<Vec<u8>>) -> Self {
         self.initial_chunk = chunk.into();
         self
       }
-
       pub fn eof(mut self, eof: bool) -> Self {
         self.eof = eof;
         self
-      }
-
-      #[inline]
-      pub fn validate_headers(&self) -> Result<(), &'static str> {
-        if !super::http::is_valid_http_header_value(&self.status_text) {
-          return Err("invalid HTTP status text");
-        }
-        super::http::validate_http_headers(&self.headers)
       }
     }
 
@@ -1024,47 +829,17 @@ pub mod services {
       Error(String),
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct FragmentRequest {
-      pub slot_id: u64,
-      pub plugin: String,
-      pub fragment: String,
-      pub path: String,
-      pub props: Vec<u8>,
+    wire_dto! {
+      FragmentRequest { slot_id: u64, plugin: String, fragment: String, path: String, props: Vec<u8> };
+      FragmentResponse { slot_id: u64, head: Vec<HeadElement>, body: FragmentBody };
+      RenderFragmentRequest { fragment: String, path: String, props: Vec<u8> };
+      RenderFragmentResponse { head: Vec<HeadElement>, body: FragmentBody };
+      RegisterHeadHookRequest { event_name: String, priority: i32 };
+      RenderTemplateResponse { html: String };
     }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct FragmentResponse {
-      pub slot_id: u64,
-      pub head: Vec<HeadElement>,
-      pub body: FragmentBody,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct RenderFragmentRequest {
-      pub fragment: String,
-      pub path: String,
-      pub props: Vec<u8>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct RenderFragmentResponse {
-      pub head: Vec<HeadElement>,
-      pub body: FragmentBody,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct RegisterHeadHookRequest {
-      pub event_name: String,
-      pub priority: i32,
-    }
-
     wire_dto! {
       copy RegisterHeadHookResponse { hook_id: u64 };
       copy RegisterSlotProviderResponse { slot_id: u64 };
-    }
-    wire_dto! {
-      RenderTemplateResponse { html: String };
     }
 
     pub type UnregisterHeadHookRequest = RegisterHeadHookResponse;
@@ -1263,22 +1038,14 @@ pub mod services {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct RenderTemplateRequest {
-      pub template_id: String,
-      pub props: Vec<u8>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub enum SlotProviderSource {
       Text(String),
       Event(String),
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct RegisterSlotProviderRequest {
-      pub slot_name: String,
-      pub source: SlotProviderSource,
-      pub priority: i32,
+    wire_dto! {
+      RenderTemplateRequest { template_id: String, props: Vec<u8> };
+      RegisterSlotProviderRequest { slot_name: String, source: SlotProviderSource, priority: i32 };
     }
 
     pub type UnregisterSlotProviderRequest = RegisterSlotProviderResponse;
@@ -1289,28 +1056,6 @@ pub mod services {
     use alloc::string::String;
     use alloc::vec::Vec;
     use serde::{Deserialize, Serialize};
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct ScheduleTimerRequest {
-      pub delay_ms: u64,
-      pub event_name: String,
-      pub payload: Vec<u8>,
-      pub repeat: bool,
-    }
-
-    wire_dto! {
-      copy ScheduleTimerResponse { timer_id: u64 };
-      copy CancelTimerResponse { cancelled: bool };
-      copy PauseNamedTimerResponse { paused: bool };
-      copy ResumeNamedTimerResponse { resumed: bool };
-    }
-    wire_dto! {
-      NamedTimerRequest { name: String };
-      GetNamedTimerResponse { info: Option<NamedTimerInfo> };
-      ListNamedTimersResponse { timers: Vec<NamedTimerInfo> };
-    }
-
-    pub type CancelTimerRequest = ScheduleTimerResponse;
 
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
     pub enum ConflictPolicy {
@@ -1326,35 +1071,23 @@ pub mod services {
       Cron { expression: String, utc_offset_secs: i32 },
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct NamedTimerInfo {
-      pub name: String,
-      pub timer_id: u64,
-      pub kind: NamedTimerKind,
-      pub next_run_utc_ms: Option<i64>,
-      pub paused: bool,
-      pub last_run_utc_ms: Option<i64>,
-      pub run_count: u64,
-      pub skipped_count: u64,
-      pub running: bool,
+    wire_dto! {
+      copy ScheduleTimerResponse { timer_id: u64 };
+      copy CancelTimerResponse { cancelled: bool };
+      copy PauseNamedTimerResponse { paused: bool };
+      copy ResumeNamedTimerResponse { resumed: bool };
+    }
+    wire_dto! {
+      ScheduleTimerRequest { delay_ms: u64, event_name: String, payload: Vec<u8>, repeat: bool };
+      NamedTimerRequest { name: String };
+      GetNamedTimerResponse { info: Option<NamedTimerInfo> };
+      ListNamedTimersResponse { timers: Vec<NamedTimerInfo> };
+      NamedTimerInfo { name: String, timer_id: u64, kind: NamedTimerKind, next_run_utc_ms: Option<i64>, paused: bool, last_run_utc_ms: Option<i64>, run_count: u64, skipped_count: u64, running: bool };
+      ScheduleCronRequest { expression: String, utc_offset_secs: i32, event_name: String, payload: Vec<u8> };
+      ScheduleNamedTimerRequest { name: String, kind: NamedTimerKind, policy: ConflictPolicy, event_name: String, payload: Vec<u8> };
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct ScheduleCronRequest {
-      pub expression: String,
-      pub utc_offset_secs: i32,
-      pub event_name: String,
-      pub payload: Vec<u8>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct ScheduleNamedTimerRequest {
-      pub name: String,
-      pub kind: NamedTimerKind,
-      pub policy: ConflictPolicy,
-      pub event_name: String,
-      pub payload: Vec<u8>,
-    }
+    pub type CancelTimerRequest = ScheduleTimerResponse;
   }
 
   pub mod env {
@@ -1374,22 +1107,14 @@ pub mod services {
     use alloc::vec::Vec;
     use serde::{Deserialize, Serialize};
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct KvGetRequest {
-      pub store: String,
-      pub key: String,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct KvSetRequest {
-      pub store: String,
-      pub key: String,
-      pub value: Vec<u8>,
-    }
-
     wire_dto! {
+      KvGetRequest { store: String, key: String };
+      KvSetRequest { store: String, key: String, value: Vec<u8> };
       KvGetResponse { value: Option<Vec<u8>> };
       KvListKeysRequest { store: String };
+      KvListKeysPrefixRequest { store: String, prefix: String };
+      KvSetWithTtlRequest { store: String, key: String, value: Vec<u8>, ttl_ms: u64 };
+      KvIncrementRequest { store: String, key: String, delta: i64, ttl_ms: Option<u64> };
     }
     wire_dto! {
       copy KvDeleteResponse { deleted: bool };
@@ -1399,30 +1124,7 @@ pub mod services {
 
     pub type KvDeleteRequest = KvGetRequest;
     pub type KvExistsRequest = KvGetRequest;
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct KvListKeysPrefixRequest {
-      pub store: String,
-      pub prefix: String,
-    }
-
     pub type KvListKeysResponse = super::env::EnvListResponse;
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct KvSetWithTtlRequest {
-      pub store: String,
-      pub key: String,
-      pub value: Vec<u8>,
-      pub ttl_ms: u64,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct KvIncrementRequest {
-      pub store: String,
-      pub key: String,
-      pub delta: i64,
-      pub ttl_ms: Option<u64>,
-    }
   }
 
   pub mod logger {
@@ -1442,44 +1144,25 @@ pub mod services {
       Trace = 4,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct LogEntry {
-      pub level: LogLevel,
-      pub target: String,
-      pub message: String,
-      pub fields: Vec<(String, String)>,
+    wire_dto! {
+      LogEntry { level: LogLevel, target: String, message: String, fields: Vec<(String, String)> };
+    }
+
+    macro_rules! log_entry_levels {
+      ($($fn_name:ident => $lvl:ident),+ $(,)?) => {
+        $(pub fn $fn_name(target: impl Into<String>, message: impl Into<String>) -> Self { Self::new(LogLevel::$lvl, target, message) })+
+      };
     }
 
     impl LogEntry {
       pub fn new(level: LogLevel, target: impl Into<String>, message: impl Into<String>) -> Self {
         Self { level, target: target.into(), message: message.into(), fields: Vec::new() }
       }
-
-      pub fn error(target: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::new(LogLevel::Error, target, message)
-      }
-
-      pub fn warn(target: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::new(LogLevel::Warn, target, message)
-      }
-
-      pub fn info(target: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::new(LogLevel::Info, target, message)
-      }
-
-      pub fn debug(target: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::new(LogLevel::Debug, target, message)
-      }
-
-      pub fn trace(target: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::new(LogLevel::Trace, target, message)
-      }
-
+      log_entry_levels!(error => Error, warn => Warn, info => Info, debug => Debug, trace => Trace);
       pub fn field(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.fields.push((key.into(), value.into()));
         self
       }
-
       pub fn fields<I, K, V>(mut self, fields: I) -> Self
       where
         I: IntoIterator<Item = (K, V)>,
