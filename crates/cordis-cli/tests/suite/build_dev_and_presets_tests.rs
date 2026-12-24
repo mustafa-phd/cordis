@@ -496,8 +496,8 @@ mod build_dev_doctor_presets {
   #[cfg(unix)]
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn dev_reloads_cordis_yml_build_specs_without_restart() {
-    use cordis_cli::builder::run_dev_with_shutdown;
-    use cordis_cli::cli::DevOptions;
+    use cordis_cli::builder::run_dev_with_ready_and_shutdown_and_cli_env_and_output;
+    use cordis_cli::cli::{CliOutputOptions, DevOptions};
     use std::time::Duration;
 
     let dir = TempDir::new("dev-reload-specs");
@@ -508,6 +508,9 @@ mod build_dev_doctor_presets {
     let (out_a, out_b, cfg_path) = (dir.path().join("dist/a.wasm"), dir.path().join("dist/b.wasm"), dir.path().join("cordis.yml"));
     std::fs::write(&cfg_path, format!("- id: dyn-a\n  name: ./dist/a.wasm\n  source: plug-a\n  build: [sh, -c, \"mkdir -p dist && cp '{}' '{}'\"]\n", stub.display(), out_a.display())).unwrap();
 
+    let env_opts = EnvLoadOptions { no_env: true, ..Default::default() };
+    let env_res = cordis_cli::cli::env::loader::load_cli_env_for_config_with_process_env(&cfg_path.to_string_lossy(), &env_opts, &BTreeMap::new()).unwrap();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let opts = DevOptions {
       config: WorkerConfig { path: cfg_path.to_string_lossy().into_owned(), base_url: Some(dir.path().to_string_lossy().into_owned()), allow_unsigned_wasm: true, watch: true, ..Default::default() },
@@ -518,14 +521,17 @@ mod build_dev_doctor_presets {
       hmr_port: 0,
       hmr_port_explicit: false,
       no_hmr: true,
-      env: EnvLoadOptions { no_env: true, ..Default::default() },
+      env: env_opts,
     };
     let dev_task = tokio::spawn(async move {
-      run_dev_with_shutdown(opts, &BTreeMap::new(), async move {
+      run_dev_with_ready_and_shutdown_and_cli_env_and_output(opts, &env_res, CliOutputOptions::default(), Some(ready_tx), async move {
         let _ = rx.await;
       })
       .await
     });
+
+    tokio::time::timeout(Duration::from_secs(5), ready_rx).await.expect("dev runtime must become ready").expect("dev runtime signaled ready");
+    assert!(out_a.is_file(), "expected initial build {}", out_a.display());
 
     let wait_file = |p: std::path::PathBuf| async move {
       tokio::time::timeout(Duration::from_secs(5), async {
@@ -540,7 +546,6 @@ mod build_dev_doctor_presets {
       .await
       .unwrap_or(false)
     };
-    assert!(wait_file(out_a.clone()).await, "expected initial build {}", out_a.display());
 
     std::fs::write(
       &cfg_path,

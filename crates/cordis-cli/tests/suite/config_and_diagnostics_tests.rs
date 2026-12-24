@@ -2744,5 +2744,78 @@ mod diagnostics {
       assert!(reload_hits.load(Ordering::SeqCst) >= 1);
       rt.shutdown().await;
     }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn config_de_decodes_pascal_case_enum_variants_and_deduplicates_mixed_case_overlays() {
+      use cordis_cli::runtime::config::EnvLoadOptions;
+      use cordis_cli::runtime::include::resolve_config_sync;
+      use cordis_cli::runtime::worker::builtin_registry::validate_builtin_service_config;
+
+      let dir = TempDir::new("config-de-enum-and-mixed-case");
+      let cfg_path = dir.path().join("cordis.yml");
+      let local_path = dir.path().join("cordis.local.yml");
+
+      // Base config uses camelCase keys and PascalCase enum variants (unit + newtype).
+      std::fs::write(
+        &cfg_path,
+        concat!(
+          "- id: srv\n", "  name: \"@cordisjs/server\"\n", "  config:\n", "    maxConnections: 64\n", "    bodyLimit:\n", "      Bytes: 4096\n", "    trustProxy:\n", "      Hops: 2\n",
+          "    errorFormat: ProblemDetails\n", "    cors:\n", "      origin:\n", "        Exact: https://example.com\n",
+        ),
+      )
+      .unwrap();
+      // Overlay overrides camelCase base keys with snake_case equivalents and a PascalCase enum variant.
+      std::fs::write(&local_path, concat!("- id: srv\n", "  name: \"@cordisjs/server\"\n", "  config:\n", "    max_connections: 128\n", "    body_limit:\n", "      Bytes: 8192\n",)).unwrap();
+
+      let env_opts = EnvLoadOptions { no_env: true, ..Default::default() };
+      let env_res = cordis_cli::cli::env::loader::load_cli_env_for_config_with_process_env(&cfg_path.to_string_lossy(), &env_opts, &BTreeMap::new()).unwrap();
+      let resolved = resolve_config_sync(&cfg_path, &env_res, None, &[]).expect("resolve base + mixed-case overlay");
+      let srv_cfg = resolved.value.as_array().unwrap()[0].get("config").unwrap();
+      validate_builtin_service_config("@cordisjs/server", srv_cfg).expect("PascalCase enum variants and mixed-case overlay keys must decode cleanly");
+    }
+
+    #[test]
+    fn load_trust_store_from_paths_fails_closed_on_capacity_cap_and_disjoint_windows() {
+      use cordis_cli::runtime::diagnostics::load_trust_store_from_paths;
+      use cordis_integrity::{MlDsa65Keypair, TrustStore};
+
+      let dir = TempDir::new("trust-store-fail-closed");
+
+      // 1. Disjoint validity windows for the same key across two files must fail closed.
+      let kp = MlDsa65Keypair::generate().unwrap();
+      let mut s1 = TrustStore::new();
+      s1.insert_with_window(kp.public_key().clone(), Some(100), Some(200)).unwrap();
+      let mut s2 = TrustStore::new();
+      s2.insert_with_window(kp.public_key().clone(), Some(300), Some(400)).unwrap();
+      let p1 = dir.path().join("window-a.trust.postcard");
+      let p2 = dir.path().join("window-b.trust.postcard");
+      std::fs::write(&p1, s1.to_postcard().unwrap()).unwrap();
+      std::fs::write(&p2, s2.to_postcard().unwrap()).unwrap();
+      let err =
+        load_trust_store_from_paths(&[p1.to_string_lossy().into_owned(), p2.to_string_lossy().into_owned()], None).expect_err("disjoint validity windows across trust store files must fail closed");
+      assert!(err.contains("merge trust store"), "unexpected disjoint window error: {err}");
+
+      // 2. Exceeding DEFAULT_MAX_TRUST_STORE_KEYS across multiple files must fail closed instead of dropping keys.
+      let base_bytes = kp.public_key().to_bytes();
+      let make_pk = |n: u32| {
+        let mut buf = base_bytes;
+        buf[..4].copy_from_slice(&n.to_le_bytes());
+        cordis_integrity::MlDsa65PublicKey::try_from_slice(&buf).unwrap()
+      };
+      let mut full = TrustStore::new();
+      for i in 0..TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS {
+        full.insert(make_pk(u32::try_from(i).unwrap())).unwrap();
+      }
+      let mut extra = TrustStore::new();
+      extra.insert(make_pk(u32::try_from(TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS).unwrap())).unwrap();
+      let full_path = dir.path().join("full-store.trust.postcard");
+      let extra_path = dir.path().join("extra-store.trust.postcard");
+      std::fs::write(&full_path, full.to_postcard().unwrap()).unwrap();
+      std::fs::write(&extra_path, extra.to_postcard().unwrap()).unwrap();
+      let cap_err = load_trust_store_from_paths(&[full_path.to_string_lossy().into_owned(), extra_path.to_string_lossy().into_owned()], None)
+        .expect_err("exceeding trust store key capacity across files must fail closed");
+      assert!(cap_err.contains("merge trust store") || cap_err.contains("limit"), "unexpected capacity error: {cap_err}");
+    }
   }
 }
