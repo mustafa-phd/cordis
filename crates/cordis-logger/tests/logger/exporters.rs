@@ -1675,4 +1675,65 @@ mod native {
     let regular_archives: Vec<_> = list_rotated(dir.path(), "app.log.2023-").into_iter().collect();
     assert_eq!(regular_archives.len(), 2);
   }
+
+  #[test]
+  fn worker_side_encoding_reuses_buffer_across_formats_and_validates_synchronously() {
+    let dir = TempDirGuard::new("worker-encode-formats");
+    let postcard_path = dir.join("records.postcard");
+    let pretty_path = dir.join("records.log");
+    let (writer, console_buf) = SharedBuf::pair();
+
+    let svc = service_clean();
+    let console_exp = Arc::new(ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Pretty), writer));
+    let file_pretty = Arc::new(FileExporter::new(FileExporterConfig::new(&pretty_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Pretty))).unwrap());
+    let file_postcard = Arc::new(FileExporter::new(FileExporterConfig::new(&postcard_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Postcard))).unwrap());
+
+    svc.register_exporter(console_exp);
+    svc.register_exporter(file_pretty);
+    svc.register_exporter(file_postcard);
+
+    // Emit records concurrently across threads, including an oversized payload (> 64 KiB) to exercise
+    // worker buffer reuse and shrink-back without losing or corrupting any frames.
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for tid in 0..4usize {
+      let s = svc.clone();
+      let b = Arc::clone(&barrier);
+      handles.push(std::thread::spawn(move || {
+        let log = s.logger(format!("worker:{tid}"));
+        b.wait();
+        if tid == 0 {
+          log.info_fields(vec![LogValue::from("x".repeat(70 * 1024))], [("kind", LogValue::from("oversized"))]);
+        }
+        for i in 0..25u64 {
+          log.info_fields(vec![LogValue::from(format!("msg-{tid}-{i}"))], [("tid", LogValue::Uint(tid as u64)), ("idx", LogValue::Uint(i))]);
+        }
+      }));
+    }
+    for h in handles {
+      h.join().unwrap();
+    }
+    svc.flush();
+
+    let console_out = SharedBuf::read_utf8(&console_buf);
+    let pretty_out = std::fs::read_to_string(&pretty_path).unwrap();
+    assert_eq!(console_out.lines().count(), 101);
+    assert_eq!(pretty_out.lines().count(), 101);
+
+    let frames = decode_postcard_frames(&std::fs::read(&postcard_path).unwrap());
+    assert_eq!(frames.len(), 101);
+    assert!(frames.iter().any(|m| m.bindings.get("kind") == Some(&LogValue::from("oversized"))));
+
+    // Synchronous validation rejects non-finite JSON floats on caller thread before enqueueing.
+    let nan_msg =
+      Message { sn: 999, ts: 1_700_000_000_000, name: Arc::from("nan"), kind: LoggerType::Info, level: LoggerLevel::Info.as_u8(), args: vec![LogValue::Float(f64::NAN)], bindings: Arc::default() };
+    let json_path = dir.join("nan.jsonl");
+    let json_file = FileExporter::new(FileExporterConfig::new(&json_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json))).unwrap();
+    let err = json_file.export(&nan_msg).unwrap_err();
+    #[cfg(feature = "json")]
+    assert!(err.contains("non-finite"), "unexpected error: {err}");
+    #[cfg(not(feature = "json"))]
+    assert!(err.contains("json"), "unexpected error: {err}");
+    assert_eq!(json_file.last_error().as_deref(), Some(err.as_str()));
+  }
 }

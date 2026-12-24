@@ -436,7 +436,8 @@ pub mod parser {
   pub const MAX_TOTAL_EXPANDED_BYTES: usize = 16 * 1024 * 1024;
   pub const MAX_EXPANDED_ENTRIES: usize = 4_096;
   pub const MAX_EXPANSION_DEPTH: usize = 64;
-  const MAX_EXPANSION_STEPS: usize = 4_096;
+  pub const MAX_EXPANSION_STEPS: usize = 4_096;
+  pub const MAX_TOTAL_EXPANSION_STEPS: usize = 65_536;
 
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
   pub enum EnvParseDiagnosticKind {
@@ -597,6 +598,7 @@ pub mod parser {
     memo: HashMap<&'a str, String>,
     active: HashSet<&'a str>,
     remaining_steps: usize,
+    total_remaining_steps: usize,
     total_bytes: usize,
   }
   impl<'a> ExpandCtx<'a> {
@@ -629,7 +631,15 @@ pub mod parser {
       return process_env.clone();
     }
     let raw: HashMap<&str, &str> = parsed.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let mut ctx = ExpandCtx { process_env, raw, memo: HashMap::with_capacity(parsed.len().min(MAX_EXPANDED_ENTRIES)), active: HashSet::new(), remaining_steps: MAX_EXPANSION_STEPS, total_bytes: 0 };
+    let mut ctx = ExpandCtx {
+      process_env,
+      raw,
+      memo: HashMap::with_capacity(parsed.len().min(MAX_EXPANDED_ENTRIES)),
+      active: HashSet::new(),
+      remaining_steps: MAX_EXPANSION_STEPS,
+      total_remaining_steps: MAX_TOTAL_EXPANSION_STEPS,
+      total_bytes: 0,
+    };
     for (key, _) in parsed {
       if ctx.memo.len() >= MAX_EXPANDED_ENTRIES || ctx.remaining_bytes() == 0 {
         break;
@@ -640,7 +650,7 @@ pub mod parser {
       }
       let val = ctx.raw[k];
       let cap = ctx.value_cap();
-      (ctx.remaining_steps, _) = (MAX_EXPANSION_STEPS, ctx.active.insert(k));
+      (ctx.remaining_steps, _) = (MAX_EXPANSION_STEPS.min(ctx.total_remaining_steps), ctx.active.insert(k));
       let (mut out, mut tainted) = (String::with_capacity(val.len().min(cap)), false);
       expand_template(val, &mut out, 0, &mut EnvExpandDriver { ctx: &mut ctx, tainted: &mut tainted });
       ctx.active.remove(k);
@@ -714,11 +724,12 @@ pub mod parser {
     }
     let (&key_ref, &raw) = ctx.raw.get_key_value(name)?;
     let cap = ctx.value_cap();
-    if depth + 1 >= MAX_EXPANSION_DEPTH || ctx.remaining_steps == 0 || cap == 0 {
+    if depth + 1 >= MAX_EXPANSION_DEPTH || ctx.remaining_steps == 0 || ctx.total_remaining_steps == 0 || cap == 0 {
       *tainted = true;
       return Some(Cow::Borrowed(""));
     }
     ctx.remaining_steps -= 1;
+    ctx.total_remaining_steps -= 1;
     ctx.active.insert(key_ref);
     let (mut out, mut child_tainted) = (String::with_capacity(raw.len().min(cap)), false);
     expand_template(raw, &mut out, depth + 1, &mut EnvExpandDriver { ctx, tainted: &mut child_tainted });
@@ -749,127 +760,5 @@ pub struct EnvLoadOptions {
 impl Default for EnvLoadOptions {
   fn default() -> Self {
     Self { mode: None, env_files: Vec::new(), no_env: false, env_prefix: default_env_prefix() }
-  }
-}
-
-/// Shared `.env` cascade loader for CLI commands (`check`, `doctor`, `config`, `run`, `dev`, `build`).
-pub mod loader {
-  #[cfg(not(target_arch = "wasm32"))]
-  use std::collections::BTreeMap;
-
-  #[cfg(not(target_arch = "wasm32"))]
-  use super::{EnvConfig, EnvError, EnvLoadOptions, EnvMap, EnvValueSource, FileReader, effective_mode, load_env_from_files, try_resolve_env_files};
-  use super::{EnvParseDiagnostic, LoadedEnv};
-
-  #[derive(Debug, Clone, PartialEq)]
-  pub struct CliEnvResult {
-    pub loaded: LoadedEnv,
-    pub disabled: bool,
-    pub mode: String,
-  }
-
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn resolve_effective_mode(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> String {
-    effective_mode(opts.mode.as_deref(), penv).to_string()
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn build_env_config(opts: &EnvLoadOptions) -> EnvConfig {
-    EnvConfig { mode: opts.mode.clone(), env_file_path: opts.env_files.clone(), ..EnvConfig::default() }
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn resolve_cli_env_files(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> Result<Vec<String>, EnvError> {
-    if opts.env_files.is_empty() {
-      return try_resolve_env_files(&build_env_config(opts), penv);
-    }
-    opts
-      .env_files
-      .iter()
-      .map(|raw| {
-        if raw.as_bytes().contains(&0) {
-          Err(EnvError::Config("env_file_path must not contain NUL bytes".into()))
-        } else if raw.trim().is_empty() {
-          Err(EnvError::Config("env_file_path must not contain empty file paths".into()))
-        } else {
-          Ok(raw.trim().to_string())
-        }
-      })
-      .collect()
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn load_cli_env_with_reader(reader: &dyn FileReader, penv: &BTreeMap<String, String>, opts: &EnvLoadOptions) -> Result<CliEnvResult, EnvError> {
-    let mode = resolve_effective_mode(opts, penv);
-    if opts.no_env {
-      let sources = penv.keys().map(|k| (k.clone(), EnvValueSource::ProcessEnv)).collect();
-      return Ok(CliEnvResult { loaded: LoadedEnv { env: EnvMap::new(penv.clone()), file_keys: Vec::new(), diagnostics: Vec::new(), sources }, disabled: true, mode });
-    }
-    let cfg = build_env_config(opts);
-    let files = if opts.env_files.is_empty() { try_resolve_env_files(&cfg, penv)? } else { resolve_cli_env_files(opts, penv)? };
-    let loaded = load_env_from_files(reader, penv, &files, !opts.env_files.is_empty(), &cfg)?;
-    Ok(CliEnvResult { loaded, disabled: false, mode })
-  }
-
-  #[cfg(not(target_arch = "wasm32"))]
-  struct ExplicitCliEnvReader(std::path::PathBuf);
-  #[cfg(not(target_arch = "wasm32"))]
-  impl FileReader for ExplicitCliEnvReader {
-    fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
-      if path.as_bytes().contains(&0) {
-        return Err(EnvError::Config(format!("{path}: path contains NUL byte")));
-      }
-      let full = crate::resolve_relative_path(&self.0, path);
-      super::read_bounded_regular_file(&full, &full, super::DEFAULT_MAX_ENV_FILE_BYTES)
-    }
-  }
-
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn resolve_env_base_dir(config_path: &str) -> std::path::PathBuf {
-    crate::non_empty_parent(std::path::Path::new(config_path)).map_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")), std::path::Path::to_path_buf)
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn load_cli_env_for_config(config_path: &str, opts: &EnvLoadOptions) -> Result<CliEnvResult, EnvError> {
-    load_cli_env_for_config_with_process_env(config_path, opts, &std::env::vars().collect())
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn load_cli_env_for_config_with_process_env(config_path: &str, opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> Result<CliEnvResult, EnvError> {
-    let base_dir = resolve_env_base_dir(config_path);
-    if !opts.env_files.is_empty() { load_cli_env_with_reader(&ExplicitCliEnvReader(base_dir), penv, opts) } else { load_cli_env_with_reader(&super::FsFileReader::new(base_dir), penv, opts) }
-  }
-
-  const DANGEROUS_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "RUSTC", "RUSTDOC", "CARGO_BUILD_", "CARGO_TARGET_", "CARGO_ENV_", "CARGO_REGISTRIES_", "CARGO_HTTP_", "CARGO_NET_"];
-  const DANGEROUS_ENV_EXACT: &[&str] = &[
-    "PATH", "IFS", "ENV", "BASH_ENV", "ZDOTDIR", "GCONV_PATH", "LOCPATH", "HOSTALIASES", "RESOLV_HOST_CONF", "TMPDIR", "WASI_SDK_PATH", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_HOME",
-    "PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE", "NODE_OPTIONS", "NODE_PATH", "GOFLAGS", "GOENV", "GOPATH", "GOCACHE", "CC", "CXX",
-  ];
-
-  /// Returns `true` if `key` is an invalid or security-sensitive environment variable name.
-  pub fn is_dangerous_env_key(key: &str) -> bool {
-    let t = key.trim();
-    key.bytes().any(|b| b == b'=' || b == 0)
-      || t.is_empty()
-      || DANGEROUS_ENV_PREFIXES.iter().any(|p| t.len() >= p.len() && t.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
-      || DANGEROUS_ENV_EXACT.iter().any(|e| t.eq_ignore_ascii_case(e))
-  }
-  pub fn extra_env_pairs(loaded: &LoadedEnv) -> Vec<(String, String)> {
-    loaded
-      .file_keys
-      .iter()
-      .filter_map(|k| {
-        if is_dangerous_env_key(k) {
-          eprintln!("cordis warning: ignoring dangerous .env key `{k}`");
-          None
-        } else {
-          loaded.env.get(k).map(|v| (k.clone(), v.to_string()))
-        }
-      })
-      .collect()
-  }
-  pub fn format_env_parse_warning(d: &EnvParseDiagnostic) -> String {
-    let loc = d.file.as_deref().map_or_else(|| format!("at line {}", d.line), |f| format!("in {f}:{}", d.line));
-    format!("cordis warning: .env parse issue {loc} ({}): {}", d.kind, d.message)
-  }
-  pub fn report_env_parse_warnings(diagnostics: &[EnvParseDiagnostic]) {
-    for d in diagnostics {
-      eprintln!("{}", format_env_parse_warning(d));
-    }
   }
 }

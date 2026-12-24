@@ -1113,3 +1113,102 @@ mod redaction {
     assert!(!decoded_dbg.contains("pw-top-secret-456"));
   }
 }
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod cli_loader {
+  use std::collections::BTreeMap;
+
+  use cordis_cli::cli::env::{DEFAULT_MAX_ENV_FILE_BYTES, EnvConfig, EnvError, EnvParseDiagnostic, EnvParseDiagnosticKind, FileReader, FsFileReader, load_env_with_config, loader};
+  use cordis_cli::runtime::config::EnvLoadOptions;
+
+  use crate::common::TempDir;
+
+  #[test]
+  fn cli_loader_rejects_dangerous_keys_bad_env_files_and_formats_warnings() {
+    let empty_penv = BTreeMap::new();
+    for bad in ["", "   ", "\0", "a\0b.env"] {
+      let opts = EnvLoadOptions { env_files: vec![bad.into()], ..Default::default() };
+      assert!(matches!(loader::resolve_cli_env_files(&opts, &empty_penv), Err(EnvError::Config(_))), "cli env_files={bad:?} must be rejected");
+    }
+
+    let dangerous_keys = [
+      "", "   ", "\t", "A=B", "=VALUE", "KEY\0NAME", "\0", "LD_PRELOAD", "ld_library_path", " LD_AUDIT ", "DYLD_INSERT_LIBRARIES", "dyld_framework_path", "RUSTC", "rustc_wrapper", "RUSTDOC",
+      "rustdocflags", "CARGO_BUILD_RUSTC", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "CARGO_ENV_FOO", "CARGO_REGISTRIES_CRATES_IO_TOKEN", "CARGO_HTTP_PROXY", "CARGO_NET_OFFLINE", "PATH",
+      "path", " PATH ", "IFS", "ENV", "BASH_ENV", "ZDOTDIR", "GCONV_PATH", "LOCPATH", "HOSTALIASES", "RESOLV_HOST_CONF", "TMPDIR", "WASI_SDK_PATH", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+      "CARGO_HOME", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE", "NODE_OPTIONS", "NODE_PATH", "GOFLAGS", "GOENV", "GOPATH", "GOCACHE", "CC", "CXX",
+    ];
+    for key in dangerous_keys {
+      assert!(loader::is_dangerous_env_key(key), "expected dangerous env key: {key:?}");
+    }
+    for safe in ["CORDIS_PORT", "APP_NAME", "MY_PATH", "CUSTOM_CC_FLAG", "CARGO_PKG_NAME"] {
+      assert!(!loader::is_dangerous_env_key(safe), "unexpected dangerous env key: {safe:?}");
+    }
+
+    struct MapReader(BTreeMap<String, String>);
+    impl FileReader for MapReader {
+      fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
+        self.0.get(path).cloned().ok_or_else(|| EnvError::NotFound(path.to_string()))
+      }
+    }
+    let reader = MapReader(BTreeMap::from([("./.env".into(), "CORDIS_OK=1\nLD_PRELOAD=/tmp/evil.so\nPATH=/evil\n".into())]));
+    let loaded = load_env_with_config(&reader, &empty_penv, &EnvConfig::default()).unwrap();
+    let extra = loader::extra_env_pairs(&loaded);
+    assert!(extra.iter().any(|(k, v)| k == "CORDIS_OK" && v == "1"));
+    assert!(!extra.iter().any(|(k, _)| k == "LD_PRELOAD" || k == "PATH"));
+
+    let diag = EnvParseDiagnostic { file: Some(".env".into()), line: 3, kind: EnvParseDiagnosticKind::InvalidKey, message: "bad key".into() };
+    assert_eq!(loader::format_env_parse_warning(&diag), "cordis warning: .env parse issue in .env:3 (invalid key): bad key");
+  }
+
+  #[test]
+  fn cli_loader_enforces_no_env_nul_oversized_and_symlink_confinement() {
+    let dir = TempDir::new("cli-loader-sec");
+    let base = dir.join("base");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(base.join(".env"), "APP_MODE=safe\nCORDIS_OVERRIDE=from_file\n").unwrap();
+    std::fs::write(base.join("oversized.env"), vec![b'X'; DEFAULT_MAX_ENV_FILE_BYTES + 1]).unwrap();
+    let outside_secret = outside.join("secret.env");
+    std::fs::write(&outside_secret, "OUTSIDE_SECRET=leaked\n").unwrap();
+
+    let cfg_str = base.join("cordis.toml").to_string_lossy().to_string();
+    let penv = BTreeMap::from([("CORDIS_OVERRIDE".into(), "from_proc".into())]);
+
+    let ok_res = loader::load_cli_env_for_config_with_process_env(&cfg_str, &EnvLoadOptions::default(), &penv).unwrap();
+    assert!(!ok_res.disabled);
+    assert_eq!(ok_res.loaded.env.get("APP_MODE"), Some("safe"));
+    assert_eq!(ok_res.loaded.env.get("CORDIS_OVERRIDE"), Some("from_proc"));
+
+    let disabled = loader::load_cli_env_for_config_with_process_env(&cfg_str, &EnvLoadOptions { no_env: true, ..Default::default() }, &penv).unwrap();
+    assert!(disabled.disabled);
+    assert!(disabled.loaded.file_keys.is_empty());
+    assert_eq!(disabled.loaded.env.get("APP_MODE"), None);
+    assert_eq!(disabled.loaded.env.get("CORDIS_OVERRIDE"), Some("from_proc"));
+
+    let nul_opts = EnvLoadOptions { env_files: vec!["bad\0.env".into()], ..Default::default() };
+    assert!(matches!(loader::load_cli_env_for_config_with_process_env(&cfg_str, &nul_opts, &BTreeMap::new()), Err(EnvError::Config(_))));
+
+    let big_opts = EnvLoadOptions { env_files: vec!["oversized.env".into()], ..Default::default() };
+    assert!(matches!(loader::load_cli_env_for_config_with_process_env(&cfg_str, &big_opts, &BTreeMap::new()), Err(EnvError::Io(_))));
+
+    let reader = FsFileReader::new(&base);
+    let via_reader = loader::load_cli_env_with_reader(&reader, &penv, &EnvLoadOptions::default()).unwrap();
+    assert_eq!(via_reader.loaded.env.get("APP_MODE"), Some("safe"));
+
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::symlink;
+      let cascade_dir = dir.join("cascade");
+      std::fs::create_dir_all(&cascade_dir).unwrap();
+      symlink(&outside_secret, cascade_dir.join(".env")).unwrap();
+      let cascade_cfg = cascade_dir.join("cordis.toml").to_string_lossy().to_string();
+      let res = loader::load_cli_env_for_config_with_process_env(&cascade_cfg, &EnvLoadOptions::default(), &BTreeMap::new());
+      assert!(matches!(res, Err(EnvError::PermissionDenied(_))), "cascade must fail closed on escaping .env symlink, got {res:?}");
+
+      symlink(&outside_secret, base.join("escape_leaf.env")).unwrap();
+      let sym_opts = EnvLoadOptions { env_files: vec!["escape_leaf.env".into()], ..Default::default() };
+      assert!(loader::load_cli_env_for_config_with_process_env(&cfg_str, &sym_opts, &BTreeMap::new()).is_err());
+    }
+  }
+}
