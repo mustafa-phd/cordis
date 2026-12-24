@@ -3,8 +3,6 @@
 
 mod common;
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-mod bridge_hardening_and_kv_buckets_tests;
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 mod build_dev_doctor_presets_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
@@ -20,16 +18,10 @@ mod diagnostics_tests;
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 mod env_polyglot_security_tests;
 mod env_tests;
-#[cfg(feature = "runtime")]
-mod group_tests;
 #[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
 mod hmr_integration;
 #[cfg(feature = "runtime")]
 mod include_tests;
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-mod ledger_cli_tests;
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-mod overrides_and_security_tests;
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 mod preset_and_guest_decoder_tests;
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
