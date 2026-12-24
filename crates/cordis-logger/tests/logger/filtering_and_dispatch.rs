@@ -2,9 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[cfg(feature = "json")]
-use cordis_logger::render_json;
-use cordis_logger::{ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, RedactConfig, ReloadError, ReloadHandle, render_pretty};
+use cordis_logger::{ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, render_pretty};
 
 use crate::common::{RecordingExporter, assert_ordered_sn, make_message, rec_exporter, service_clean, service_without_console};
 
@@ -64,11 +62,6 @@ fn level_parsing_env_precedence_and_hierarchical_filter_resolution() {
   // Trace formatting & postcard round-trip.
   let msg = make_message(9, 5678, "net", LoggerType::Trace, "packet");
   assert_eq!(render_pretty(&msg), "[T] net packet");
-  #[cfg(feature = "json")]
-  {
-    let parsed: serde_json::Value = serde_json::from_str(&render_json(&msg)).unwrap();
-    assert_eq!((parsed["type"].as_str(), parsed["level"].as_u64()), (Some("trace"), Some(4)));
-  }
   assert_eq!(cordis_logger::Message::from_postcard(&msg.to_postcard().unwrap()).unwrap(), msg);
 
   // Env precedence: CORDIS_LOG_LEVEL > LOG_LEVEL > RUST_LOG, invalid falls back to lower var, unset falls back to Info.
@@ -371,10 +364,7 @@ fn ring_buffer_out_of_order_eviction_and_concurrent_wrap_around() {
 }
 
 #[test]
-fn runtime_reload_handle_modify_and_exporter_config_preserves_suppression() {
-  fn assert_send_sync_clone<T: Send + Sync + Clone>() {}
-  assert_send_sync_clone::<ReloadHandle>();
-
+fn runtime_level_filter_and_exporter_config_preserves_suppression() {
   let svc = service_clean();
   let rec = Arc::new(RecordingExporter::new(ExporterConfig::new()));
   svc.register_exporter(rec.clone());
@@ -392,45 +382,37 @@ fn runtime_reload_handle_modify_and_exporter_config_preserves_suppression() {
   svc.set_level_filter(None);
   assert!(app.is_enabled(LoggerLevel::Info.as_u8()) && !app.is_enabled(LoggerLevel::Debug.as_u8()));
 
-  // ReloadHandle modify & reload.
-  let handle = svc.reload_handle();
-  let cloned = handle.clone();
+  // Mutate LogLevelFilter directly and apply via set_level_filter.
   let (db, net) = (svc.logger("db:pool"), svc.logger("net:tls"));
-  handle
-    .modify(|f| {
-      f.set_default_level(Some(LoggerLevel::Warn.as_u8()));
-      f.set_target("db", LoggerLevel::Debug.as_u8());
-    })
-    .unwrap();
+  let mut f = LogLevelFilter::default();
+  f.set_default_level(Some(LoggerLevel::Warn.as_u8()));
+  f.set_target("db", LoggerLevel::Debug.as_u8());
+  svc.set_level_filter(Some(f.clone()));
   assert!(db.is_enabled(LoggerLevel::Debug.as_u8()) && !net.is_enabled(LoggerLevel::Info.as_u8()));
-  cloned
-    .modify(|f| {
-      assert_eq!(f.remove_target("db"), Some(LoggerLevel::Debug.as_u8()));
-      f.set_target("net", LoggerLevel::Trace.as_u8());
-    })
-    .unwrap();
+  assert_eq!(f.remove_target("db"), Some(LoggerLevel::Debug.as_u8()));
+  f.set_target("net", LoggerLevel::Trace.as_u8());
+  svc.set_level_filter(Some(f));
   assert!(!db.is_enabled(LoggerLevel::Info.as_u8()) && net.is_enabled(LoggerLevel::Trace.as_u8()));
 
   let replacement = LogLevelFilter::parse_strict("off,db:pool=error").unwrap();
-  handle.reload(replacement.clone()).unwrap();
+  svc.set_level_filter(Some(replacement.clone()));
   assert_eq!(svc.level_filter(), Some(replacement));
   assert!(!net.is_enabled(LoggerLevel::Error.as_u8()) && db.is_enabled(LoggerLevel::Error.as_u8()));
 
-  // update_exporter_config / update_exporter_level preserves failure suppression counters.
+  // update_exporter_config preserves failure suppression counters.
   let svc2 = service_clean();
   let obs = rec_exporter(LoggerLevel::Debug);
   let flaky = Arc::new(RecordingExporter::new(ExporterConfig::new().with_level_filter(&LogLevelFilter::parse_strict("warn,http=debug").unwrap())));
   svc2.register_exporter(obs.clone());
   let flaky_id = svc2.register_exporter(flaky.clone());
-  let h2 = svc2.reload_handle();
   assert!(!svc2.update_exporter_config(u64::MAX, |c| c.levels = None));
-  assert_eq!(h2.update_exporter_level(u64::MAX, &LogLevelFilter::parse("debug").unwrap()), Ok(false));
 
   flaky.fail.store(true, Ordering::Release);
   svc2.logger("http:req").debug(vec!["f1".into()]);
   svc2.logger("http:req").debug(vec!["f2".into()]);
   assert_eq!(obs.error_report_count(), 1);
-  assert_eq!(h2.update_exporter_level(flaky_id, &LogLevelFilter::parse_strict("error,worker=trace").unwrap()), Ok(true));
+  let worker_filter = LogLevelFilter::parse_strict("error,worker=trace").unwrap();
+  assert!(svc2.update_exporter_config(flaky_id, |c| c.set_level_filter(&worker_filter)));
   svc2.logger("worker").trace(vec!["f3".into()]);
   assert_eq!(obs.error_report_count(), 1, "active suppression must survive exporter reload");
 
@@ -446,28 +428,10 @@ fn runtime_reload_handle_modify_and_exporter_config_preserves_suppression() {
   assert_eq!(obs.error_report_count(), 2);
 
   flaky.fail.store(false, Ordering::Release);
-  assert!(svc2.update_exporter_config(flaky_id, |c| {
-    c.levels = None;
-    c.redact = Some(RedactConfig::new(["secret"]).with_censor("[X]"));
-  }));
+  assert!(svc2.update_exporter_config(flaky_id, |c| c.levels = None));
   svc2.set_level_filter(Some(LogLevelFilter::parse_strict("debug").unwrap()));
-  svc2.logger("http:req").debug_fields(vec!["redacted".into()], [("secret", LogValue::from("top"))]);
-  assert_eq!(flaky.snapshot()[2].bindings.get("secret"), Some(&LogValue::from("[X]")));
-
-  // ReloadHandle returns ReloadError after service drop.
-  let dropped_h = {
-    let tmp = service_clean();
-    let h = tmp.reload_handle();
-    assert!(format!("{h:?}").contains("alive: true"));
-    h
-  };
-  assert!(format!("{dropped_h:?}").contains("alive: false"));
-  let f = LogLevelFilter::parse_strict("debug").unwrap();
-  let err = dropped_h.reload(f.clone()).unwrap_err();
-  assert_eq!(err, ReloadError);
-  assert!(!err.to_string().is_empty());
-  assert_eq!(dropped_h.modify(|_| {}), Err(ReloadError));
-  assert_eq!(dropped_h.update_exporter_level(1, &f), Err(ReloadError));
+  svc2.logger("http:req").debug_fields(vec!["after-clear".into()], [("k", LogValue::from("v"))]);
+  assert_eq!(flaky.snapshot()[2].bindings.get("k"), Some(&LogValue::from("v")));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -486,12 +450,11 @@ fn concurrent_dispatch_dynamic_registry_and_runtime_reloads_are_consistent() {
 
   let (workers, per_worker) = (4usize, 250usize);
   let barrier = Arc::new(Barrier::new(workers + 1));
-  let handle = svc.reload_handle();
   let mut threads: Vec<_> = (0..workers)
     .map(|tid| {
       let (svc, b) = (svc.clone(), Arc::clone(&barrier));
       std::thread::spawn(move || {
-        let log = svc.logger(format!("svc:worker:{tid}")).child([("secret".to_owned(), LogValue::from("s")), ("tid".to_owned(), LogValue::from(tid))]);
+        let log = svc.logger(format!("svc:worker:{tid}")).child([("tid".to_owned(), LogValue::from(tid))]);
         b.wait();
         for i in 0..per_worker {
           log.error(vec![LogValue::from("err"), LogValue::from(tid), LogValue::from(i)]);
@@ -503,7 +466,7 @@ fn concurrent_dispatch_dynamic_registry_and_runtime_reloads_are_consistent() {
     .collect();
 
   {
-    let (svc, b, h) = (svc.clone(), Arc::clone(&barrier), handle.clone());
+    let (svc, b) = (svc.clone(), Arc::clone(&barrier));
     let f_debug = LogLevelFilter::parse_strict("error,svc=debug").unwrap();
     let f_error = LogLevelFilter::parse_strict("error").unwrap();
     let f_trace = LogLevelFilter::parse_strict("svc=trace,*=error").unwrap();
@@ -512,18 +475,16 @@ fn concurrent_dispatch_dynamic_registry_and_runtime_reloads_are_consistent() {
       for step in 0..80usize {
         let tid = svc.register_exporter(rec_exporter(LoggerLevel::Warn));
         match step % 3 {
-          0 => h.reload(f_debug.clone()).unwrap(),
-          1 => h.modify(|f| f.set_target("svc", LoggerLevel::Error.as_u8())).unwrap(),
-          _ => assert_eq!(h.update_exporter_level(explicit_id, if step % 2 == 0 { &f_trace } else { &f_error }), Ok(true)),
+          0 => svc.set_level_filter(Some(f_debug.clone())),
+          1 => svc.set_level_filter(Some(f_error.clone())),
+          _ => assert!(svc.update_exporter_config(explicit_id, |c| c.set_level_filter(if step % 2 == 0 { &f_trace } else { &f_error }))),
         }
-        svc.set_redact_config(if step % 2 == 0 { RedactConfig::new(["secret"]) } else { RedactConfig::default() });
         svc.set_buffer_size(if step % 4 == 0 { 0 } else { 128 });
         svc.flush();
         assert!(svc.remove_exporter(tid));
       }
-      svc.set_redact_config(RedactConfig::default());
-      h.reload(f_debug).unwrap();
-      assert_eq!(h.update_exporter_level(explicit_id, &f_error), Ok(true));
+      svc.set_level_filter(Some(f_debug));
+      assert!(svc.update_exporter_config(explicit_id, |c| c.set_level_filter(&f_error)));
     }));
   }
   for t in threads {

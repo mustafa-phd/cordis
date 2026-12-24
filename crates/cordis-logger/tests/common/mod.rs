@@ -162,13 +162,6 @@ pub fn service_clean() -> LoggerService {
   svc
 }
 
-pub fn service_with_rec(level: LoggerLevel) -> (LoggerService, Arc<RecordingExporter>) {
-  let svc = service_clean();
-  let rec = rec_exporter(level);
-  svc.register_exporter(Arc::clone(&rec) as _);
-  (svc, rec)
-}
-
 pub fn make_message(sn: u64, ts: u64, name: &str, kind: LoggerType, text: &str) -> Message {
   let level = match kind {
     LoggerType::Error => LoggerLevel::Error.as_u8(),
