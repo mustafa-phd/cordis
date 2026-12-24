@@ -459,4 +459,45 @@ mod native_security {
       assert_eq!(open_file_nofollow(&ro_file, SafeOpenOptions::append_create()).unwrap_err().kind(), ErrorKind::PermissionDenied);
     }
   }
+
+  #[test]
+  fn expand_env_empty_process_override_wins_before_after_and_posix_ops() {
+    use cordis_fs::env::{expand_env, parse_dotenv};
+    use std::collections::BTreeMap;
+
+    let raw = "\
+BEFORE=$FOO
+BEFORE_DEF=${FOO:-fallback}
+BEFORE_UNSET=${FOO-fallback}
+BEFORE_ALT_COLON=${FOO:+alt}
+BEFORE_ALT=${FOO+alt}
+FOO=from_dotenv
+AFTER=$FOO
+AFTER_DEF=${FOO:-fallback}
+AFTER_UNSET=${FOO-fallback}
+AFTER_ALT_COLON=${FOO:+alt}
+AFTER_ALT=${FOO+alt}
+SELF=$SELF:suffix
+USE_SELF=prefix:${SELF}:end
+";
+    let parsed = parse_dotenv(raw);
+    let mut process_env = BTreeMap::new();
+    process_env.insert("FOO".into(), String::new());
+    process_env.insert("SELF".into(), String::new());
+
+    let expanded = expand_env(&parsed, &process_env);
+    assert_eq!(expanded.get("FOO").map(String::as_str), Some(""));
+    assert_eq!(expanded.get("BEFORE").map(String::as_str), Some(""));
+    assert_eq!(expanded.get("AFTER").map(String::as_str), Some(""));
+    assert_eq!(expanded.get("BEFORE_DEF").map(String::as_str), Some("fallback"));
+    assert_eq!(expanded.get("AFTER_DEF").map(String::as_str), Some("fallback"));
+    assert_eq!(expanded.get("BEFORE_UNSET").map(String::as_str), Some(""));
+    assert_eq!(expanded.get("AFTER_UNSET").map(String::as_str), Some(""));
+    assert_eq!(expanded.get("BEFORE_ALT_COLON").map(String::as_str), Some(""));
+    assert_eq!(expanded.get("AFTER_ALT_COLON").map(String::as_str), Some(""));
+    assert_eq!(expanded.get("BEFORE_ALT").map(String::as_str), Some("alt"));
+    assert_eq!(expanded.get("AFTER_ALT").map(String::as_str), Some("alt"));
+    assert_eq!(expanded.get("SELF").map(String::as_str), Some(""));
+    assert_eq!(expanded.get("USE_SELF").map(String::as_str), Some("prefix::end"));
+  }
 }

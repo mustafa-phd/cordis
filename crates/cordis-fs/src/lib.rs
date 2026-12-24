@@ -1548,21 +1548,8 @@ pub mod glob {
   impl std::error::Error for GlobError {}
 
   #[derive(Debug, Clone)]
-  enum DescentSeg {
-    Lit(String),
-    Glob(GlobNfa),
-  }
-  impl DescentSeg {
-    fn matches(&self, seg: &str) -> bool {
-      match self {
-        Self::Lit(l) => l == seg,
-        Self::Glob(nfa) => nfa.matches(seg),
-      }
-    }
-  }
-  #[derive(Debug, Clone)]
   struct SegmentPlan {
-    segs: Vec<DescentSeg>,
+    segs: Vec<CompiledGlob>,
     has_globstar: bool,
   }
   impl SegmentPlan {
@@ -1624,7 +1611,13 @@ pub mod glob {
         Some(ds) => (&segs[..ds], true),
         None => (segs.as_slice(), false),
       };
-      let compiled = prefix.iter().map(|&s| as_literal(s, braces).map_or_else(|| DescentSeg::Glob(GlobNfa::compile(s, braces)), DescentSeg::Lit)).collect();
+      let mut compiled = Vec::with_capacity(prefix.len());
+      for &s in prefix {
+        match CompiledGlob::compile_segment(s, braces) {
+          Some(seg) => compiled.push(seg),
+          None => return false,
+        }
+      }
       out.push(SegmentPlan { segs: compiled, has_globstar });
       true
     }
@@ -1640,9 +1633,22 @@ pub mod glob {
   enum CompiledGlob {
     Never,
     Lit(String),
-    Pattern { raw: String, fg: Option<String>, fg_prefix_len: Option<usize>, nfa: Option<GlobNfa>, descent: DescentPlan, has_char_wild: bool, trailing_slash: bool },
+    Pattern { raw: String, braces: bool, fg: Option<String>, fg_prefix_len: Option<usize>, descent: DescentPlan, has_char_wild: bool, trailing_slash: bool },
   }
   impl CompiledGlob {
+    fn compile_segment(seg: &str, braces: bool) -> Option<Self> {
+      if let Some(lit) = as_literal(seg, braces) {
+        return Some(Self::Lit(lit));
+      }
+      let mut cost = 0usize;
+      let mut flags = (false, false);
+      scan_pat(seg, seg, braces, 0, &mut cost, MAX_EXPANDED, &mut flags).ok()?;
+      if flags.1 {
+        return Some(Self::Never);
+      }
+      let fg = prepare_fast_glob(seg, braces);
+      Some(Self::Pattern { raw: seg.to_owned(), braces, fg, fg_prefix_len: None, descent: DescentPlan::Always, has_char_wild: flags.0, trailing_slash: false })
+    }
     fn compile(raw: &str, orig: &str, braces: bool, cost: &mut usize, cap: usize) -> Result<Self, GlobError> {
       if braces {
         check_brace_depth(raw, orig)?;
@@ -1651,18 +1657,13 @@ pub mod glob {
       if let Some(lit) = as_literal(&norm, braces) {
         return Ok(Self::Lit(lit));
       }
-      let mut flags = (false, false, false);
+      let mut flags = (false, false);
       scan_pat(&norm, orig, braces, 0, cost, cap, &mut flags)?;
-      let (wild, dangling, fg_bad) = flags;
+      let (wild, dangling) = flags;
       if dangling {
         return Ok(Self::Never);
       }
-      let fg = (!fg_bad && !norm.contains('{'))
-        .then(|| {
-          let s = if let Some(rest) = norm.strip_prefix('!') { format!(r"\!{rest}") } else { norm.clone() };
-          fast_glob::validate(&s).ok().map(|()| s)
-        })
-        .flatten();
+      let fg = prepare_fast_glob(&norm, braces);
       let fg_prefix_len = fg.as_deref().and_then(|s| {
         let mut pre = s.strip_suffix("/**").filter(|p| p.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0)?;
         while let Some(next) = pre.strip_suffix("/**") {
@@ -1670,10 +1671,9 @@ pub mod glob {
         }
         Some(pre.len())
       });
-      let nfa = (fg.is_none() || wild).then(|| GlobNfa::compile(&norm, braces));
       let descent = DescentPlan::compile(&norm, braces);
       let trailing_slash = pattern_ends_with_slash(&norm, braces);
-      Ok(Self::Pattern { raw: norm, fg, fg_prefix_len, nfa, descent, has_char_wild: wild, trailing_slash })
+      Ok(Self::Pattern { raw: norm, braces, fg, fg_prefix_len, descent, has_char_wild: wild, trailing_slash })
     }
     fn has_trailing_slash(&self) -> bool {
       matches!(self, Self::Pattern { trailing_slash: true, .. })
@@ -1682,15 +1682,13 @@ pub mod glob {
       match self {
         Self::Never => false,
         Self::Lit(l) => l == path,
-        Self::Pattern { fg, fg_prefix_len, nfa, has_char_wild, .. } => {
+        Self::Pattern { raw, braces, fg, fg_prefix_len, has_char_wild, .. } => {
           if let Some(fg) = fg
             && (!*has_char_wild || path.is_ascii())
           {
             fast_glob::glob_match(fg, path) || fg_prefix_len.is_some_and(|n| fast_glob::glob_match(&fg[..n], path))
-          } else if let Some(nfa) = nfa {
-            nfa.matches(path)
           } else {
-            false
+            match_glob_fallback(raw, path, *braces)
           }
         }
       }
@@ -1724,6 +1722,8 @@ pub mod glob {
     literals: HashSet<String>,
     dir_literals: HashSet<String>,
     literal_ancestors: HashSet<String>,
+    ext_any: HashSet<String>,
+    ext_root: HashSet<String>,
     patterns: Vec<CompiledGlob>,
     seg_buckets: HashMap<String, Vec<usize>>,
     fallback: Vec<usize>,
@@ -1756,6 +1756,12 @@ pub mod glob {
     fn match_buckets(&self, s: &str) -> bool {
       self.any_in_buckets(s.split('/').next().unwrap_or(s), |p| p.matches(s))
     }
+    fn match_ext(&self, n: &str) -> bool {
+      if self.ext_any.is_empty() && self.ext_root.is_empty() {
+        return false;
+      }
+      file_extension(n).is_some_and(|ext| self.ext_any.contains(ext) || (!n.contains('/') && self.ext_root.contains(ext)))
+    }
     fn match_dir_trailing(&self, n: &str) -> bool {
       let first = n.split('/').next().unwrap_or(n);
       if n.len() < 256 {
@@ -1771,13 +1777,16 @@ pub mod glob {
     }
     pub fn is_match(&self, path: &str) -> bool {
       let n = path.trim_start_matches('/');
-      !n.is_empty() && (self.literals.contains(n) || self.match_buckets(n))
+      !n.is_empty() && (self.literals.contains(n) || self.match_ext(n) || self.match_buckets(n))
     }
     pub(super) fn is_match_dir(&self, path: &str) -> bool {
       let n = path.trim_start_matches('/');
-      !n.is_empty() && (self.literals.contains(n) || self.dir_literals.contains(n) || self.match_buckets(n) || (self.has_trailing_slash && self.match_dir_trailing(n)))
+      !n.is_empty() && (self.literals.contains(n) || self.dir_literals.contains(n) || self.match_ext(n) || self.match_buckets(n) || (self.has_trailing_slash && self.match_dir_trailing(n)))
     }
     pub fn static_prefix_dirs(&self) -> Vec<String> {
+      if !self.ext_any.is_empty() || !self.ext_root.is_empty() {
+        return Vec::new();
+      }
       common_prefix(self.literals.iter().map(|l| lit_prefix_dirs(l)).chain(self.patterns.iter().map(|p| match p {
         CompiledGlob::Pattern { raw, .. } => raw_prefix_dirs(raw),
         CompiledGlob::Lit(l) => lit_prefix_dirs(l),
@@ -1785,10 +1794,13 @@ pub mod glob {
       })))
     }
     pub fn max_depth(&self) -> Option<usize> {
-      if self.literals.is_empty() && self.patterns.is_empty() {
+      if !self.ext_any.is_empty() {
+        return None;
+      }
+      if self.literals.is_empty() && self.patterns.is_empty() && self.ext_root.is_empty() {
         return Some(0);
       }
-      let best = self.literals.iter().map(|l| lit_depth(l)).max().unwrap_or(0);
+      let best = self.literals.iter().map(|l| lit_depth(l)).max().unwrap_or(0).max(usize::from(!self.ext_root.is_empty()));
       self.patterns.iter().try_fold(best, |b, p| match p {
         CompiledGlob::Never => Some(b),
         CompiledGlob::Lit(l) => Some(b.max(lit_depth(l))),
@@ -1798,9 +1810,9 @@ pub mod glob {
     pub fn can_match_under(&self, dir_rel: &str) -> bool {
       let d = dir_rel.trim_matches('/');
       if d.is_empty() {
-        return !self.literals.is_empty() || !self.patterns.is_empty();
+        return !self.literals.is_empty() || !self.patterns.is_empty() || !self.ext_any.is_empty() || !self.ext_root.is_empty();
       }
-      self.literal_ancestors.contains(d) || self.any_in_buckets(d.split('/').next().unwrap_or(d), |p| p.can_match_under(d))
+      !self.ext_any.is_empty() || self.literal_ancestors.contains(d) || self.any_in_buckets(d.split('/').next().unwrap_or(d), |p| p.can_match_under(d))
     }
     fn push_raw(&mut self, raw: &str) -> Result<(), GlobError> {
       let t = raw.trim_start_matches('/');
@@ -1823,6 +1835,16 @@ pub mod glob {
         self.literals.insert(lit);
         return Ok(());
       }
+      if let Some((is_any, exts)) = extract_ext_pattern(t) {
+        check_brace_depth(t, raw)?;
+        let mut flags = (false, false);
+        scan_pat(t, raw, true, 0, &mut self.states, MAX_EXPANDED, &mut flags)?;
+        if !flags.1 {
+          let target = if is_any { &mut self.ext_any } else { &mut self.ext_root };
+          target.extend(exts);
+          return Ok(());
+        }
+      }
       let compiled = CompiledGlob::compile(t, raw, true, &mut self.states, MAX_EXPANDED)?;
       if let CompiledGlob::Pattern { ref raw, trailing_slash, .. } = compiled {
         self.has_trailing_slash |= trailing_slash;
@@ -1837,6 +1859,22 @@ pub mod glob {
     }
   }
 
+  fn file_extension(path: &str) -> Option<&str> {
+    path.rsplit('/').next()?.rsplit_once('.').map(|(_, ext)| ext).filter(|e| !e.is_empty())
+  }
+  fn extract_ext_pattern(t: &str) -> Option<(bool, Vec<String>)> {
+    let (is_any, rest) = if let Some(r) = t.strip_prefix("**/*.") { (true, r) } else { (false, t.strip_prefix("*.")?) };
+    let valid_ext = |s: &str| as_literal(s, true).filter(|e| !e.is_empty() && !e.contains('/') && !e.contains('.'));
+    if let Some(ext) = valid_ext(rest) {
+      return Some((is_any, vec![ext]));
+    }
+    let (alts, len) = rest.starts_with('{').then(|| find_brace(rest)).flatten()?;
+    if len != rest.len() || alts.is_empty() {
+      return None;
+    }
+    let exts: Option<Vec<String>> = alts.into_iter().map(valid_ext).collect();
+    Some((is_any, exts?))
+  }
   fn esc_len(s: &str, i: usize) -> usize {
     1 + s[i + 1..].chars().next().map_or(0, char::len_utf8)
   }
@@ -1853,7 +1891,7 @@ pub mod glob {
   fn lit_depth(lit: &str) -> usize {
     lit.trim_end_matches('/').bytes().filter(|&b| b == b'/').count() + 1
   }
-  fn scan_pat(s: &str, orig: &str, braces: bool, depth: usize, cost: &mut usize, cap: usize, flags: &mut (bool, bool, bool)) -> Result<(), GlobError> {
+  fn scan_pat(s: &str, orig: &str, braces: bool, depth: usize, cost: &mut usize, cap: usize, flags: &mut (bool, bool)) -> Result<(), GlobError> {
     let (b, mut i) = (s.as_bytes(), 0);
     while i < b.len() {
       *cost = cost.saturating_add(1);
@@ -1862,25 +1900,24 @@ pub mod glob {
       }
       match b[i] {
         b'\\' => match s[i + 1..].chars().next() {
-          Some(ch) => (flags.2 |= matches!(ch, 'a' | 'b' | 'n' | 'r' | 't'), i += 1 + ch.len_utf8()).0,
+          Some(ch) => i += 1 + ch.len_utf8(),
           None => (flags.1, i) = (true, i + 1),
         },
         b'{' if braces => match find_brace(&s[i..]) {
           Some((alts, len)) if depth < MAX_BRACE_DEPTH => {
             for a in alts {
-              let mut sub = (false, false, false);
+              let mut sub = (false, false);
               scan_pat(a, orig, true, depth + 1, cost, cap, &mut sub)?;
               flags.0 |= sub.0;
-              flags.2 |= sub.2 || sub.1;
             }
             i += len;
           }
           Some(_) => return Err(GlobError::NestedBraceTooDeep { pattern: orig.into(), max_depth: MAX_BRACE_DEPTH }),
-          None => (flags.2, i) = (true, i + 1),
+          None => i += 1,
         },
         b'[' => match parse_bracket(&s[i..]) {
-          Some((_, _, len, non_fg)) => (flags.0, flags.2, i) = (true, flags.2 || non_fg, i + len),
-          None => (flags.2, i) = (true, i + 1),
+          Some((_, _, len, _)) => (flags.0, i) = (true, i + len),
+          None => i += 1,
         },
         b'?' => (flags.0, i) = (true, i + 1),
         _ => match s[i..].chars().next() {
@@ -1890,6 +1927,94 @@ pub mod glob {
       }
     }
     Ok(())
+  }
+  fn prepare_fast_glob(norm: &str, braces: bool) -> Option<String> {
+    fn emit_fg(s: &str, braces: bool, at_seg_start: bool, depth: usize, groups: &mut usize, out: &mut String) -> Option<()> {
+      let (b, mut i) = (s.as_bytes(), 0);
+      while i < b.len() {
+        let cur_seg_start = (i == 0 && at_seg_start) || (i > 0 && b[i - 1] == b'/');
+        match b[i] {
+          b'!' if out.is_empty() && i == 0 => {
+            out.push_str(r"\!");
+            i += 1;
+          }
+          b'\\' => {
+            let ch = s[i + 1..].chars().next()?;
+            if matches!(ch, '\\' | '*' | '?' | '[' | ']' | '{' | '}' | ',' | '!') {
+              out.push('\\');
+            }
+            out.push(ch);
+            i += 1 + ch.len_utf8();
+          }
+          b'{' => {
+            if !braces {
+              out.push_str(r"\{");
+              i += 1;
+            } else if let Some((alts, len)) = find_brace(&s[i..]) {
+              *groups += 1;
+              if depth >= 10 || *groups > 10 {
+                return None;
+              }
+              out.push('{');
+              for (idx, alt) in alts.iter().enumerate() {
+                if idx > 0 {
+                  out.push(',');
+                }
+                if (!cur_seg_start && (alt.starts_with("**/") || *alt == "**")) || alt.ends_with("/**") {
+                  return None;
+                }
+                emit_fg(alt, true, cur_seg_start, depth + 1, groups, out)?;
+              }
+              out.push('}');
+              i += len;
+            } else {
+              out.push_str(r"\{");
+              i += 1;
+            }
+          }
+          b'[' => {
+            if let Some((rs, neg, len, non_fg)) = parse_bracket(&s[i..]) {
+              if non_fg && rs.iter().any(|&(lo, hi)| !lo.is_ascii() || !hi.is_ascii()) {
+                return None;
+              }
+              out.push('[');
+              if neg {
+                out.push('!');
+              }
+              for &(lo, hi) in &rs {
+                let push_cls_char = |out: &mut String, c: char| {
+                  if matches!(c, '\\' | ']' | '-') {
+                    out.push('\\');
+                  }
+                  out.push(c);
+                };
+                push_cls_char(out, lo);
+                if lo != hi {
+                  out.push('-');
+                  push_cls_char(out, hi);
+                }
+              }
+              out.push(']');
+              i += len;
+            } else {
+              out.push_str(r"\[");
+              i += 1;
+            }
+          }
+          _ => {
+            let ch = s[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+          }
+        }
+      }
+      Some(())
+    }
+    let mut out = String::with_capacity(norm.len() + 4);
+    let mut groups = 0usize;
+    emit_fg(norm, braces, true, 0, &mut groups, &mut out)?;
+    fast_glob::validate(&out).ok()?;
+    Some(out)
   }
   fn check_brace_depth(s: &str, orig: &str) -> Result<(), GlobError> {
     let (b, mut i) = (s.as_bytes(), 0);
@@ -2114,204 +2239,123 @@ pub mod glob {
     }
     None
   }
-  #[derive(Debug, Clone)]
-  enum NfaState {
-    Match,
-    Dead,
-    Lit(char, usize),
-    AnyNonSlash(usize),
-    AnyChar(usize),
-    Bracket(Vec<(char, char)>, bool, usize),
-    Split(usize, usize),
-    SlashOrEnd(usize, usize),
-  }
-  enum GlobTok<'a> {
-    Dead,
-    Lit(char),
-    AnyNonSlash,
-    Bracket(Vec<(char, char)>, bool),
-    Star,
-    GlobstarSlash,
-    GlobstarEnd,
-    SlashGlobstarEnd,
-    Brace(Vec<&'a str>, bool),
-  }
-  #[derive(Debug, Clone)]
-  struct GlobNfa {
-    states: Vec<NfaState>,
-    start: usize,
-  }
-  impl GlobNfa {
-    fn compile(pat: &str, braces: bool) -> Self {
-      let mut states = vec![NfaState::Match];
-      let start = Self::compile_slice(&mut states, pat, braces, 0, true, 0);
-      Self { states, start }
+  fn build_brace_map(pat: &str, braces: bool) -> Vec<usize> {
+    if !braces || !pat.contains('{') {
+      return Vec::new();
     }
-    fn push(states: &mut Vec<NfaState>, st: NfaState) -> usize {
-      let id = states.len();
-      states.push(st);
-      id
-    }
-    fn tokenize<'a>(s: &'a str, braces: bool, depth: usize, at_seg_start: bool) -> Vec<GlobTok<'a>> {
-      let (sb, mut i, mut toks) = (s.as_bytes(), 0, Vec::new());
-      while i < sb.len() {
-        match sb[i] {
-          b'\\' => match s[i + 1..].chars().next() {
-            Some(ch) => {
-              toks.push(GlobTok::Lit(ch));
-              i += 1 + ch.len_utf8();
-            }
-            None => {
-              toks.push(GlobTok::Dead);
-              i += 1;
-            }
-          },
-          b'{' if braces && depth < MAX_BRACE_DEPTH => match find_brace(&s[i..]) {
-            Some((alts, len)) => {
-              let brace_seg_start = (i == 0 && at_seg_start) || (i > 0 && sb[i - 1] == b'/');
-              toks.push(GlobTok::Brace(alts, brace_seg_start));
-              i += len;
-            }
-            None => {
-              toks.push(GlobTok::Lit('{'));
-              i += 1;
-            }
-          },
-          b'/' if i + 3 == sb.len() && &sb[i..] == b"/**" => {
-            toks.push(GlobTok::SlashGlobstarEnd);
-            i = sb.len();
+    let (b, mut i, mut close_of, mut stack) = (pat.as_bytes(), 0, vec![0usize; pat.len()], Vec::<(usize, Vec<usize>)>::new());
+    while i < b.len() {
+      if let Some(next) = skip_atom(pat, i) {
+        i = next;
+        continue;
+      }
+      match b[i] {
+        b'{' => (stack.push((i, Vec::new())), i += 1).0,
+        b',' => {
+          if let Some((_, commas)) = stack.last_mut() {
+            commas.push(i);
           }
-          b'*' => {
-            let (j, mut is_globstar) = star_run(sb, i, sb.len());
-            if i == 0 && !at_seg_start {
-              is_globstar = false;
+          i += 1;
+        }
+        b'}' => {
+          if let Some((open, commas)) = stack.pop() {
+            close_of[open] = i;
+            close_of[i] = i;
+            for c in commas {
+              close_of[c] = i;
             }
-            if is_globstar && j < sb.len() {
-              toks.push(GlobTok::GlobstarSlash);
-              i = j + 1;
-            } else if is_globstar {
-              toks.push(GlobTok::GlobstarEnd);
-              i = j;
+          }
+          i += 1;
+        }
+        _ => i += 1,
+      }
+    }
+    close_of
+  }
+  fn match_glob_fallback(pat: &str, text: &str, braces: bool) -> bool {
+    let close_of = build_brace_map(pat, braces);
+    let stride = text.len() + 1;
+    let total_bits = (pat.len() + 1).saturating_mul(stride).saturating_mul(2);
+    let mut visited = vec![0u64; total_bits.div_ceil(64)];
+    #[allow(clippy::too_many_arguments)]
+    fn go(pat: &str, text: &str, close_of: &[usize], braces: bool, pi: usize, ti: usize, seg_start: bool, visited: &mut [u64]) -> bool {
+      let bit = ((pi * (text.len() + 1) + ti) << 1) | usize::from(seg_start);
+      let (word, mask) = (bit >> 6, 1u64 << (bit & 63));
+      if visited[word] & mask != 0 {
+        return false;
+      }
+      visited[word] |= mask;
+      let (pb, tb) = (pat.as_bytes(), text.as_bytes());
+      if pi == pb.len() {
+        return ti == tb.len();
+      }
+      let is_branch_end = |idx: usize| idx == pb.len() || (braces && close_of.get(idx).copied().unwrap_or(0) != 0 && matches!(pb[idx], b',' | b'}'));
+      match pb[pi] {
+        b',' | b'}' if braces && close_of.get(pi).copied().unwrap_or(0) != 0 => go(pat, text, close_of, braces, close_of[pi] + 1, ti, seg_start, visited),
+        b'{' if braces && close_of.get(pi).copied().unwrap_or(0) != 0 => {
+          let close = close_of[pi];
+          let (mut alt_start, mut i) = (pi + 1, pi + 1);
+          while i < close {
+            if let Some(next) = skip_atom(pat, i) {
+              i = next;
+              continue;
+            }
+            if pb[i] == b'{' && close_of[i] != 0 {
+              i = close_of[i] + 1;
+            } else if pb[i] == b',' {
+              if go(pat, text, close_of, braces, alt_start, ti, seg_start, visited) {
+                return true;
+              }
+              i += 1;
+              alt_start = i;
             } else {
-              toks.push(GlobTok::Star);
-              i = j;
-            }
-          }
-          b'?' => {
-            toks.push(GlobTok::AnyNonSlash);
-            i += 1;
-          }
-          b'[' => match parse_bracket(&s[i..]) {
-            Some((rs, neg, len, _)) => {
-              toks.push(GlobTok::Bracket(rs, neg));
-              i += len;
-            }
-            None => {
-              toks.push(GlobTok::Lit('['));
               i += 1;
             }
-          },
-          _ => {
-            let Some(ch) = s[i..].chars().next() else { break };
-            toks.push(GlobTok::Lit(ch));
-            i += ch.len_utf8();
           }
+          go(pat, text, close_of, braces, alt_start, ti, seg_start, visited)
         }
-      }
-      toks
-    }
-    fn push_loop(states: &mut Vec<NfaState>, next: usize, body: fn(usize) -> NfaState) -> usize {
-      let loop_s = states.len();
-      states.push(NfaState::Split(next, loop_s + 1));
-      states.push(body(loop_s));
-      loop_s
-    }
-    fn compile_slice(states: &mut Vec<NfaState>, s: &str, braces: bool, depth: usize, at_seg_start: bool, mut next: usize) -> usize {
-      for tok in Self::tokenize(s, braces, depth, at_seg_start).into_iter().rev() {
-        next = match tok {
-          GlobTok::Dead => Self::push(states, NfaState::Dead),
-          GlobTok::Lit(ch) => Self::push(states, NfaState::Lit(ch, next)),
-          GlobTok::AnyNonSlash => Self::push(states, NfaState::AnyNonSlash(next)),
-          GlobTok::Bracket(rs, neg) => Self::push(states, NfaState::Bracket(rs, neg, next)),
-          GlobTok::Star => Self::push_loop(states, next, NfaState::AnyNonSlash),
-          GlobTok::GlobstarEnd => Self::push_loop(states, next, NfaState::AnyChar),
-          GlobTok::GlobstarSlash => {
-            let loop_s = states.len();
-            states.push(NfaState::Split(next, loop_s + 1));
-            states.push(NfaState::Split(loop_s + 2, loop_s + 3));
-            states.push(NfaState::Lit('/', loop_s));
-            states.push(NfaState::AnyNonSlash(loop_s + 1));
-            loop_s
+        b'/' if pi + 3 <= pb.len() && &pb[pi..pi + 3] == b"/**" && is_branch_end(pi + 3) => {
+          go(pat, text, close_of, braces, pi + 3, ti, false, visited) || (ti < tb.len() && tb[ti] == b'/' && go(pat, text, close_of, braces, pi + 1, ti + 1, true, visited))
+        }
+        b'*' => {
+          let mut j = pi;
+          while j < pb.len() && pb[j] == b'*' {
+            j += 1;
           }
-          GlobTok::SlashGlobstarEnd => {
-            let loop_s = Self::push_loop(states, next, NfaState::AnyChar);
-            Self::push(states, NfaState::SlashOrEnd(next, loop_s))
-          }
-          GlobTok::Brace(alts, brace_seg_start) => {
-            let mut acc: Option<usize> = None;
-            for a in alts {
-              let e = Self::compile_slice(states, a, true, depth + 1, brace_seg_start, next);
-              acc = Some(match acc {
-                None => e,
-                Some(prev) => Self::push(states, NfaState::Split(prev, e)),
-              });
+          let is_gs = j - pi == 2 && seg_start && (is_branch_end(j) || pb.get(j) == Some(&b'/'));
+          if is_gs && pb.get(j) == Some(&b'/') {
+            if go(pat, text, close_of, braces, j + 1, ti, true, visited) {
+              return true;
             }
-            acc.unwrap_or(next)
-          }
-        };
-      }
-      next
-    }
-    fn add_eps(&self, start: usize, at_end: bool, stamp: u32, seen: &mut [u32], out: &mut Vec<usize>, stack: &mut Vec<usize>) {
-      stack.push(start);
-      while let Some(id) = stack.pop() {
-        if seen[id] == stamp {
-          continue;
-        }
-        seen[id] = stamp;
-        match self.states[id] {
-          NfaState::Split(a, b) => {
-            stack.push(b);
-            stack.push(a);
-          }
-          NfaState::SlashOrEnd(on_end, _) if at_end => stack.push(on_end),
-          NfaState::Dead => {}
-          _ => out.push(id),
-        }
-      }
-    }
-    fn matches(&self, text: &str) -> bool {
-      let (mut cur, mut next, mut stack, mut seen, mut stamp) = (Vec::new(), Vec::new(), Vec::new(), vec![0u32; self.states.len()], 1u32);
-      self.add_eps(self.start, text.is_empty(), stamp, &mut seen, &mut cur, &mut stack);
-      let mut chars = text.chars().peekable();
-      while let Some(ch) = chars.next() {
-        if cur.is_empty() {
-          return false;
-        }
-        stamp = stamp.wrapping_add(1);
-        if stamp == 0 {
-          seen.fill(0);
-          stamp = 1;
-        }
-        let at_end = chars.peek().is_none();
-        next.clear();
-        for &id in &cur {
-          let dst = match &self.states[id] {
-            NfaState::Lit(c, d) if *c == ch => Some(*d),
-            NfaState::AnyNonSlash(d) if ch != '/' => Some(*d),
-            NfaState::AnyChar(d) => Some(*d),
-            NfaState::Bracket(rs, neg, d) if ch != '/' && (rs.iter().any(|&(lo, hi)| ch >= lo && ch <= hi) != *neg) => Some(*d),
-            NfaState::SlashOrEnd(_, on_slash) if ch == '/' => Some(*on_slash),
-            _ => None,
-          };
-          if let Some(d) = dst {
-            self.add_eps(d, at_end, stamp, &mut seen, &mut next, &mut stack);
+            if let Some(rel) = tb[ti..].iter().position(|&c| c == b'/') {
+              return go(pat, text, close_of, braces, pi, ti + rel + 1, true, visited);
+            }
+            false
+          } else if is_gs {
+            if go(pat, text, close_of, braces, j, ti, false, visited) {
+              return true;
+            }
+            ti < tb.len() && go(pat, text, close_of, braces, pi, ti + text[ti..].chars().next().map_or(1, char::len_utf8), true, visited)
+          } else {
+            if go(pat, text, close_of, braces, j, ti, false, visited) {
+              return true;
+            }
+            ti < tb.len() && tb[ti] != b'/' && go(pat, text, close_of, braces, pi, ti + text[ti..].chars().next().map_or(1, char::len_utf8), false, visited)
           }
         }
-        std::mem::swap(&mut cur, &mut next);
+        b'?' => text[ti..].chars().next().is_some_and(|c| c != '/' && go(pat, text, close_of, braces, pi + 1, ti + c.len_utf8(), false, visited)),
+        b'[' => match parse_bracket(&pat[pi..]) {
+          Some((rs, neg, len, _)) => text[ti..]
+            .chars()
+            .next()
+            .is_some_and(|c| c != '/' && (rs.iter().any(|&(lo, hi)| c >= lo && c <= hi) != neg) && go(pat, text, close_of, braces, pi + len, ti + c.len_utf8(), false, visited)),
+          None => ti < tb.len() && tb[ti] == b'[' && go(pat, text, close_of, braces, pi + 1, ti + 1, false, visited),
+        },
+        b'\\' => pat[pi + 1..].chars().next().is_some_and(|ch| text[ti..].starts_with(ch) && go(pat, text, close_of, braces, pi + 1 + ch.len_utf8(), ti + ch.len_utf8(), ch == '/', visited)),
+        _ => pat[pi..].chars().next().is_some_and(|ch| text[ti..].starts_with(ch) && go(pat, text, close_of, braces, pi + ch.len_utf8(), ti + ch.len_utf8(), ch == '/', visited)),
       }
-      cur.contains(&0)
     }
+    go(pat, text, &close_of, braces, 0, 0, true, &mut visited)
   }
 }
 
@@ -2549,13 +2593,16 @@ impl MountTable {
       }
     }
   }
-  fn match_url(&self, url: &Url) -> Option<Mount> {
+  fn match_url_ref(&self, url: &Url) -> Option<&Mount> {
     let sc = url.scheme();
     if let Some(m) = self.catch_all.as_ref().or_else(|| self.schemes.get(sc)) {
-      return Some(m.clone());
+      return Some(m);
     }
     let (map, s) = (self.prefixes.get(sc)?, url.as_str());
-    map.range::<str, _>((Bound::Unbounded, Bound::Included(s))).next_back().filter(|(k, _)| s.starts_with(k.as_str())).map(|(_, m)| m).or_else(|| map.get(&format!("{s}/"))).cloned()
+    map.range::<str, _>((Bound::Unbounded, Bound::Included(s))).next_back().filter(|(k, _)| s.starts_with(k.as_str())).map(|(_, m)| m).or_else(|| map.get(&format!("{s}/")))
+  }
+  fn match_url(&self, url: &Url) -> Option<Mount> {
+    self.match_url_ref(url).cloned()
   }
 }
 pub struct MountGuard {
@@ -2739,6 +2786,7 @@ struct WalkState {
   cur_frame: Option<WalkDirFrame>,
   pending: VecDeque<(String, EntryType)>,
   prefix_pending: VecDeque<WalkEntry>,
+  rel_buf: String,
   visited: HashSet<Url>,
   yielded: usize,
   init_root: Option<Url>,
@@ -2841,17 +2889,12 @@ impl WalkState {
     }
     Ok(true)
   }
-  async fn eval_entry(&mut self, frame_url: &Url, frame_canon: Option<&Url>, name: String, raw_type: EntryType, rel: String, depth: usize) -> FsResult<Option<WalkEntry>> {
+  #[allow(clippy::too_many_arguments)]
+  async fn eval_entry(
+    &mut self, frame_url: &Url, frame_canon: Option<&Url>, name: String, raw_type: EntryType, rel: String, depth: usize, descend: bool, can_yield: bool,
+  ) -> FsResult<Option<WalkEntry>> {
     let is_dir = raw_type == EntryType::Directory;
-    if self.is_excluded(&rel, is_dir) {
-      return Ok(None);
-    }
     let is_sym = raw_type == EntryType::Symlink && self.opts.follow_symlinks;
-    let descend = (is_dir || is_sym) && self.can_descend(&rel, depth);
-    let can_yield = self.matches_entry(&rel, depth, is_dir);
-    if !descend && !can_yield && !(is_dir && self.opts.follow_symlinks) {
-      return Ok(None);
-    }
     let url = resolve_path([name.as_str()], Some(frame_url))?;
     if !self.permits_read(&url) {
       return Ok(None);
@@ -2911,10 +2954,28 @@ impl WalkState {
       return Some(Ok(entry));
     }
     loop {
-      if let (Some((name, raw_type)), Some(f)) = (self.pending.pop_front(), self.cur_frame.as_ref()) {
-        let (frame_url, frame_canon, rel, depth) =
-          (Arc::clone(&f.url), f.canon_url.as_ref().map(Arc::clone), if f.rel_prefix.is_empty() { name.clone() } else { format!("{}/{name}", f.rel_prefix) }, f.depth);
-        match self.eval_entry(&frame_url, frame_canon.as_deref(), name, raw_type, rel, depth).await {
+      if let Some((name, raw_type)) = self.pending.pop_front()
+        && let Some(f) = self.cur_frame.as_ref()
+      {
+        self.rel_buf.clear();
+        if !f.rel_prefix.is_empty() {
+          self.rel_buf.push_str(&f.rel_prefix);
+          self.rel_buf.push('/');
+        }
+        self.rel_buf.push_str(&name);
+        let is_dir = raw_type == EntryType::Directory;
+        if self.is_excluded(&self.rel_buf, is_dir) {
+          continue;
+        }
+        let depth = f.depth;
+        let is_sym = raw_type == EntryType::Symlink && self.opts.follow_symlinks;
+        let descend = (is_dir || is_sym) && self.can_descend(&self.rel_buf, depth);
+        let can_yield = self.matches_entry(&self.rel_buf, depth, is_dir);
+        if !descend && !can_yield && !(is_dir && self.opts.follow_symlinks) {
+          continue;
+        }
+        let (frame_url, frame_canon, rel) = (Arc::clone(&f.url), f.canon_url.as_ref().map(Arc::clone), self.rel_buf.clone());
+        match self.eval_entry(&frame_url, frame_canon.as_deref(), name, raw_type, rel, depth, descend, can_yield).await {
           Ok(Some(entry)) => {
             self.yielded += 1;
             return Some(Ok(entry));
@@ -3339,6 +3400,7 @@ impl Fs {
         cur_frame: None,
         pending: VecDeque::new(),
         prefix_pending: VecDeque::new(),
+        rel_buf: String::new(),
         visited: HashSet::new(),
         yielded: 0,
         init_root: Some(root_url),
@@ -3438,39 +3500,43 @@ impl Fs {
     if urls.is_empty() {
       return Ok(Vec::new());
     }
-    let mut routed = Vec::with_capacity(urls.len());
-    for u in urls {
-      assert_location(u)?;
-      let root = conf_root(self.policy.as_deref(), u, u, FsPermissionSet::READ, "resolve_and_stat_batch")?;
-      let m = self.route(u)?;
-      m.require_op(|o| o.stat, "resolve_and_stat_batch", u)?;
-      routed.push((m, root));
+    let mut runs: Vec<(Mount, Option<PathBuf>, usize, usize)> = Vec::new();
+    {
+      let st = read(&self.inner.state);
+      for (idx, u) in urls.iter().enumerate() {
+        assert_location(u)?;
+        let root = conf_root(self.policy.as_deref(), u, u, FsPermissionSet::READ, "resolve_and_stat_batch")?;
+        let m = st.mounts.match_url_ref(u).ok_or_else(|| fserr(FsErrorCode::NoProvider, u, format!("no provider for {u}")))?;
+        m.require_op(|o| o.stat, "resolve_and_stat_batch", u)?;
+        if let Some(last) = runs.last_mut()
+          && last.0.id == m.id
+          && last.1 == root
+        {
+          last.3 = idx + 1;
+        } else {
+          runs.push((m.clone(), root, idx, idx + 1));
+        }
+      }
     }
     let check_item = |item: Option<FsResult<ResolveAndStatResult>>, u: &Url| match item {
       Some(Ok(r)) => self.check_policy(&r.url, FsPermissionSet::READ, "resolve_and_stat_batch").map(|()| r),
       Some(Err(err)) => Err(self.redact_policy_err(err, u, FsPermissionSet::READ, "resolve_and_stat_batch")),
       None => Err(fserr(FsErrorCode::Unknown, u, "provider returned short batch")),
     };
-    let (mut out, mut start) = (Vec::with_capacity(urls.len()), 0);
-    while start < urls.len() {
-      let (ref m, ref root) = routed[start];
-      let mut end = start + 1;
-      while end < urls.len() && routed[end].0.id == m.id && routed[end].1 == *root {
-        end += 1;
-      }
+    let mut out = Vec::with_capacity(urls.len());
+    for (m, root, start, end) in runs {
       let slice = &urls[start..end];
-      let (mut pre, mut dispatch) = (Vec::with_capacity(slice.len()), Vec::with_capacity(slice.len()));
       if self.policy.is_some() && m.provider.supported_ops().realpath && root.is_none() {
+        let (mut pre, mut dispatch) = (Vec::with_capacity(slice.len()), Vec::with_capacity(slice.len()));
         for u in slice {
-          pre.push(self.resolve_policy_url(m, u, FsPermissionSet::READ, "resolve_and_stat_batch", opts.follow || is_trailing_dir(u)).await.map(|c| dispatch.push(c)));
+          pre.push(self.resolve_policy_url(&m, u, FsPermissionSet::READ, "resolve_and_stat_batch", opts.follow || is_trailing_dir(u)).await.map(|c| dispatch.push(c)));
         }
+        let mut batch = if dispatch.is_empty() { Vec::new() } else { m.provider.resolve_and_stat_batch(&dispatch, opts, &op_ctx(root)).await }.into_iter();
+        out.extend(slice.iter().zip(pre).map(|(u, p)| p.and_then(|()| check_item(batch.next(), u))));
       } else {
-        dispatch.extend_from_slice(slice);
-        pre.resize_with(slice.len(), || Ok(()));
+        let mut batch = m.provider.resolve_and_stat_batch(slice, opts, &op_ctx(root)).await.into_iter();
+        out.extend(slice.iter().map(|u| check_item(batch.next(), u)));
       }
-      let mut batch = if dispatch.is_empty() { Vec::new() } else { m.provider.resolve_and_stat_batch(&dispatch, opts, &op_ctx(root.clone())).await }.into_iter();
-      out.extend(slice.iter().zip(pre).map(|(u, p)| p.and_then(|()| check_item(batch.next(), u))));
-      start = end;
     }
     Ok(out)
   }
@@ -3709,13 +3775,14 @@ pub mod memory {
 
   use crate::{
     BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, DirEntry, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsProvider, FsResult, MAX_LINKS,
-    OpContext, RangeCapability, ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps, TransferOptions, WatchDisposer, WatchEvent, WatchEventKind, Watcher, WriteResult, bytes_stream,
-    clamp_range, ensure, ensure_trailing_slash, fserr, now_millis, percent_decode_segment, resolve_path,
+    OpContext, RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps, TransferOptions, WatchDisposer, WatchEvent, WatchEventKind, Watcher,
+    WriteResult, bytes_stream, clamp_range, ensure, ensure_trailing_slash, fserr, now_millis, percent_decode_segment, resolve_path,
   };
   use cordis_core::lock::{read, write};
   use futures_util::{StreamExt, stream};
   use serde::{Deserialize, Serialize};
   use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::Bound,
     sync::{
@@ -3807,6 +3874,9 @@ pub mod memory {
     fn is_dir(&self) -> bool {
       matches!(self.kind, NodeKind::Dir)
     }
+    fn is_symlink(&self) -> bool {
+      matches!(self.kind, NodeKind::Symlink(_))
+    }
     fn bytes(&self) -> usize {
       match &self.kind {
         NodeKind::Dir => 0,
@@ -3861,6 +3931,7 @@ pub mod memory {
     roots: HashMap<String, BTreeMap<Vec<String>, Node>>,
     total_bytes: usize,
     total_entries: usize,
+    symlink_count: usize,
     next_ver: u64,
     next_sub: u64,
     subs: HashMap<String, HashMap<Vec<String>, Vec<Sub>>>,
@@ -3877,16 +3948,43 @@ pub mod memory {
     fn get(&self, root: &str, segs: &[String]) -> Option<&Node> {
       self.roots.get(root).and_then(|t| t.get(segs))
     }
-    fn resolve_segs(&self, loc: &Loc, mode: (bool, bool, bool), q: Quotas) -> FsResult<Vec<String>> {
+    fn resolve_segs<'a>(&self, loc: &'a Loc, mode: (bool, bool, bool), q: Quotas) -> FsResult<Cow<'a, [String]>> {
       self.resolve_parts(&loc.root, &loc.segs, &loc.url, mode, q)
     }
-    fn resolve_parts(&self, root: &str, segs: &[String], url: &Url, (follow_leaf, allow_missing, deep_missing): (bool, bool, bool), q: Quotas) -> FsResult<Vec<String>> {
+    fn resolve_parts<'a>(&self, root: &str, segs: &'a [String], url: &Url, (follow_leaf, allow_missing, deep_missing): (bool, bool, bool), q: Quotas) -> FsResult<Cow<'a, [String]>> {
       if segs.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Cow::Borrowed(segs));
       }
       let Some(tree) = self.roots.get(root) else {
-        return if deep_missing || (allow_missing && segs.len() == 1) { Ok(segs.to_vec()) } else { Err(nf(url)) };
+        return if deep_missing || (allow_missing && segs.len() == 1) { Ok(Cow::Borrowed(segs)) } else { Err(nf(url)) };
       };
+      if self.symlink_count == 0 && !segs.iter().any(|s| s == "..") {
+        ensure(segs.len() <= q.max_depth, || inv(url, "path too deep"))?;
+        for s in segs {
+          ensure(s.len() <= q.max_seg, || inv(url, "segment too long"))?;
+        }
+        if tree.contains_key(segs) {
+          return Ok(Cow::Borrowed(segs));
+        }
+        if allow_missing && !deep_missing {
+          if segs.len() == 1 {
+            return Ok(Cow::Borrowed(segs));
+          }
+          match tree.get(&segs[..segs.len() - 1]) {
+            Some(n) if n.is_dir() => return Ok(Cow::Borrowed(segs)),
+            Some(_) => return Err(not_dir(url)),
+            None => {}
+          }
+        }
+        for i in 1..segs.len() {
+          match tree.get(&segs[..i]) {
+            Some(n) if !n.is_dir() => return Err(not_dir(url)),
+            Some(_) => {}
+            None => return if deep_missing { Ok(Cow::Borrowed(segs)) } else { Err(nf(url)) },
+          }
+        }
+        return if deep_missing { Ok(Cow::Borrowed(segs)) } else { Err(nf(url)) };
+      }
       let push_seg = |cur: &mut Vec<String>, s: String| -> FsResult<()> {
         if s == ".." {
           cur.pop();
@@ -3929,18 +4027,18 @@ pub mod memory {
           }
           Some(n) if !is_last && !n.is_dir() => return Err(not_dir(url)),
           Some(_) => {}
-          None if is_last && allow_missing => return Ok(cur),
+          None if is_last && allow_missing => return Ok(Cow::Owned(cur)),
           None if deep_missing => {
             match queue {
               Some(q) => q.into_iter().try_for_each(|rem| push_seg(&mut cur, rem))?,
               None => segs[idx..].iter().try_for_each(|rem| push_seg(&mut cur, rem.clone()))?,
             }
-            return Ok(cur);
+            return Ok(Cow::Owned(cur));
           }
           None => return Err(nf(url)),
         }
       }
-      Ok(cur)
+      Ok(Cow::Owned(cur))
     }
   }
 
@@ -4008,7 +4106,7 @@ pub mod memory {
         if bytes == 0 {
           return None;
         }
-        let key = (loc.root.clone(), segs);
+        let key = (loc.root.clone(), segs.into_owned());
         st.claimed_credits.insert(key.clone()).then_some((key, bytes))
       });
       match claimed {
@@ -4065,7 +4163,12 @@ pub mod memory {
       return Vec::new();
     };
     for (segs, is_dir) in items {
-      let u = if segs == root_segs { root_url.clone() } else { crate::append_encoded_segments(&root_u, segs, false) };
+      let u = if segs == root_segs {
+        root_url.clone()
+      } else {
+        let encoded: Vec<String> = segs.iter().map(|s| crate::encode_name(s)).collect();
+        crate::append_encoded_segments(&root_u, &encoded, is_dir)
+      };
       n.extend(notify(st, root, segs, &u, if is_dir { dk } else { fk }));
     }
     n
@@ -4218,7 +4321,9 @@ pub mod memory {
         match data {
           Some(bytes) => {
             let ver = st.next_version();
-            st.root_mut(&root, now).insert(segs, Node::file(bytes, now, 0o644, ver));
+            if st.root_mut(&root, now).insert(segs, Node::file(bytes, now, 0o644, ver)).is_some_and(|old| old.is_symlink()) {
+              st.symlink_count = st.symlink_count.saturating_sub(1);
+            }
           }
           None => {
             st.root_mut(&root, now).entry(segs).or_insert_with(|| Node::dir(now));
@@ -4248,7 +4353,7 @@ pub mod memory {
       let loc = locate(url, self.quotas)?;
       self.with_write(|st| {
         let segs = st.resolve_segs(&loc, FOLLOW, self.quotas)?;
-        let node = st.roots.get_mut(&loc.root).and_then(|t| t.get_mut(&segs)).ok_or_else(|| nf(&loc.url))?;
+        let node = st.roots.get_mut(&loc.root).and_then(|t| t.get_mut(segs.as_ref())).ok_or_else(|| nf(&loc.url))?;
         let is_d = node.is_dir();
         ensure(!(loc.trail && !is_d), || not_dir(&loc.url))?;
         f(node);
@@ -4256,7 +4361,12 @@ pub mod memory {
           st.next_ver += 1;
           node.version = format!("v{}", st.next_ver);
         }
-        let notes = if is_d { Vec::new() } else { notify(st, &loc.root, &segs, &if use_ev_url { loc.ev_url(&segs) } else { loc.url }, WatchEventKind::Modify) };
+        let notes = if is_d {
+          Vec::new()
+        } else {
+          let ev_u = if use_ev_url { Cow::Owned(loc.ev_url(&segs)) } else { Cow::Borrowed(&loc.url) };
+          notify(st, &loc.root, &segs, &ev_u, WatchEventKind::Modify)
+        };
         Ok(((), notes))
       })
     }
@@ -4273,19 +4383,42 @@ pub mod memory {
       if created {
         touch_parent(tree, segs, now);
       }
+      let mut removed_symlink = false;
       if append
         && !created
         && let Some(node) = tree.get_mut(segs)
       {
         match &mut node.kind {
           NodeKind::File(buf) => buf.extend_from_slice(&data),
-          _ => node.kind = NodeKind::File(data),
+          _ => {
+            removed_symlink = node.is_symlink();
+            node.kind = NodeKind::File(data);
+          }
         }
         (node.mtime, node.mode, node.version) = (now, mode, ver.clone());
-      } else {
-        tree.insert(segs.to_vec(), Node::file(data, now, mode, ver.clone()));
+      } else if tree.insert(segs.to_vec(), Node::file(data, now, mode, ver.clone())).is_some_and(|old| old.is_symlink()) {
+        removed_symlink = true;
+      }
+      if removed_symlink {
+        st.symlink_count = st.symlink_count.saturating_sub(1);
       }
       Ok((ver, notify(st, root, segs, ev_u, if created { WatchEventKind::Create } else { WatchEventKind::Modify })))
+    }
+    fn resolve_and_stat_one(&self, st: &State, url: Url, follow: bool) -> FsResult<ResolveAndStatResult> {
+      let loc = locate(url, self.quotas)?;
+      if loc.segs.is_empty() && !st.roots.contains_key(&loc.root) {
+        return Ok(ResolveAndStatResult { stats: Node::dir(now_millis()).stats(), url: segs_to_url(&loc.root, &[], loc.trail)? });
+      }
+      let fl = follow || loc.trail;
+      let segs = st.resolve_segs(&loc, if fl { FOLLOW } else { NO_FOLLOW }, self.quotas)?;
+      let node = st.get(&loc.root, &segs).ok_or_else(|| nf(&loc.url))?;
+      ensure(!(loc.trail && !node.is_dir()), || not_dir(&loc.url))?;
+      let canonical = if st.symlink_count == 0 && !loc.url.path().contains('%') && !loc.url.path().contains("//") && !loc.segs.iter().any(|s| s == "..") {
+        loc.url
+      } else {
+        segs_to_url(&loc.root, &segs, loc.trail)?
+      };
+      Ok(ResolveAndStatResult { stats: node.stats(), url: canonical })
     }
   }
 
@@ -4412,7 +4545,8 @@ pub mod memory {
         guard.reserve_more(target.len(), self.quotas.max_total, &loc.url)?;
         let tree = st.root_mut(&loc.root, now);
         touch_parent(tree, &segs, now);
-        tree.insert(segs.clone(), Node { kind: NodeKind::Symlink(target), mtime: now, mode: 0o777, version: String::new() });
+        tree.insert(segs.to_vec(), Node { kind: NodeKind::Symlink(target), mtime: now, mode: 0o777, version: String::new() });
+        st.symlink_count += 1;
         self.commit_budget(st, bd, 1, Some(&mut guard), &loc.url)?;
         Ok(((), notify(st, &loc.root, &segs, &loc.url, WatchEventKind::Create)))
       })
@@ -4444,7 +4578,7 @@ pub mod memory {
           guard.reserve_more(bd as usize, self.quotas.max_total, &loc.url)?;
         }
         let (now, ver) = (now_millis(), st.next_version());
-        let node = st.roots.get_mut(&loc.root).and_then(|t| t.get_mut(&segs)).ok_or_else(|| nf(&loc.url))?;
+        let node = st.roots.get_mut(&loc.root).and_then(|t| t.get_mut(segs.as_ref())).ok_or_else(|| nf(&loc.url))?;
         if let NodeKind::File(ref mut buf) = node.kind {
           buf.resize(new_len, 0);
         }
@@ -4470,21 +4604,22 @@ pub mod memory {
           return Ok(((), Vec::new()));
         }
         ensure(!d_segs.starts_with(&s_segs), || inv(&dl.url, "cannot rename into self"))?;
-        let has_dst = st.roots.get(&dl.root).and_then(|t| t.get(&d_segs).map(|dn| (t, dn))).map_or(Ok(false), |(tree, dn)| -> FsResult<bool> {
+        let has_dst = st.roots.get(&dl.root).and_then(|t| t.get(d_segs.as_ref()).map(|dn| (t, dn))).map_or(Ok(false), |(tree, dn)| -> FsResult<bool> {
           ensure(dn.is_dir() == src_dir, || if dn.is_dir() { is_dir(&dl.url) } else { not_dir(&dl.url) })?;
           ensure(!(dn.is_dir() && has_children(tree, &d_segs)), || fserr(FsErrorCode::DirectoryNotEmpty, &dl.url, "dir not empty"))?;
           Ok(true)
         })?;
-        let (mut bd, mut ed, mut moved) = (0isize, 0isize, Vec::new());
+        let (mut bd, mut ed, mut sym_removed, mut moved) = (0isize, 0isize, 0usize, Vec::new());
         let tree = st.roots.get_mut(&sl.root).ok_or_else(|| nf(&sl.url))?;
-        let keys = if src_dir { subtree_keys(tree, &s_segs) } else { vec![s_segs.clone()] };
+        let keys = if src_dir { subtree_keys(tree, &s_segs) } else { vec![s_segs.to_vec()] };
         ensure(!keys.iter().any(|k| d_segs.len() + k.len() - s_segs.len() > self.quotas.max_depth), || inv(&dl.url, "depth exceeds max_path_depth"))?;
-        if has_dst && let Some(old) = tree.remove(&d_segs) {
+        if has_dst && let Some(old) = tree.remove(d_segs.as_ref()) {
           (bd, ed) = (-(old.bytes() as isize), -1);
+          sym_removed += usize::from(old.is_symlink());
         }
         for k in keys {
           if let Some(node) = tree.remove(&k) {
-            let nk = [d_segs.as_slice(), &k[s_segs.len()..]].concat();
+            let nk = [d_segs.as_ref(), &k[s_segs.len()..]].concat();
             if src_dir {
               moved.push((k, nk.clone(), node.is_dir()));
             }
@@ -4493,6 +4628,7 @@ pub mod memory {
         }
         touch_parent(tree, &s_segs, now);
         touch_parent(tree, &d_segs, now);
+        st.symlink_count = st.symlink_count.saturating_sub(sym_removed);
         release_delta(st, &self.budget, bd, ed);
         let mut notes = if src_dir {
           notify_subtree(st, &sl.root, moved.iter().map(|(o, _, d)| (o.as_slice(), *d)), &s_segs, &sl.url, WatchEventKind::Remove, WatchEventKind::RemoveDir)
@@ -4514,18 +4650,20 @@ pub mod memory {
         ensure(!segs.is_empty(), || fserr(FsErrorCode::PermissionDenied, &loc.url, "cannot remove root"))?;
         let dir = st.get(&loc.root, &segs).ok_or_else(|| nf(&loc.url))?.is_dir();
         ensure(!(loc.trail && !dir), || not_dir(&loc.url))?;
-        let (mut bd, mut ed, mut removed) = (0isize, 0isize, Vec::new());
+        let (mut bd, mut ed, mut sym_removed, mut removed) = (0isize, 0isize, 0usize, Vec::new());
         let tree = st.roots.get_mut(&loc.root).ok_or_else(|| nf(&loc.url))?;
         ensure(!(dir && !recursive && has_children(tree, &segs)), || fserr(FsErrorCode::DirectoryNotEmpty, &loc.url, "dir not empty"))?;
-        for k in if dir && recursive { subtree_keys(tree, &segs) } else { vec![segs.clone()] } {
+        for k in if dir && recursive { subtree_keys(tree, &segs) } else { vec![segs.to_vec()] } {
           if let Some(old) = tree.remove(&k) {
             (bd, ed) = (bd - old.bytes() as isize, ed - 1);
+            sym_removed += usize::from(old.is_symlink());
             if dir && recursive {
               removed.push((k, old.is_dir()));
             }
           }
         }
         touch_parent(tree, &segs, now);
+        st.symlink_count = st.symlink_count.saturating_sub(sym_removed);
         release_delta(st, &self.budget, bd, ed);
         let notes = if dir && recursive {
           notify_subtree(st, &loc.root, removed.iter().rev().map(|(k, d)| (k.as_slice(), *d)), &segs, &loc.url, WatchEventKind::Remove, WatchEventKind::RemoveDir)
@@ -4546,6 +4684,15 @@ pub mod memory {
         Ok(node.stats())
       })
     }
+    fn resolve_and_stat(&self, url: Url, follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
+      let st = read(&self.state);
+      ready_fut(self.resolve_and_stat_one(&st, url, follow))
+    }
+    fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, _ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
+      let st = read(&self.state);
+      let out = urls.iter().map(|u| self.resolve_and_stat_one(&st, u.clone(), opts.follow)).collect();
+      Box::pin(std::future::ready(out))
+    }
     fn readdir(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
       self.read_op(url, |loc, st| {
         if loc.segs.is_empty() && !st.roots.contains_key(&loc.root) {
@@ -4554,19 +4701,26 @@ pub mod memory {
         let segs = st.resolve_segs(&loc, FOLLOW, self.quotas)?;
         ensure(st.get(&loc.root, &segs).ok_or_else(|| nf(&loc.url))?.is_dir(), || not_dir(&loc.url))?;
         let tree = st.roots.get(&loc.root).ok_or_else(|| nf(&loc.url))?;
-        let (depth, mut entries, mut next_bound) = (segs.len(), Vec::new(), None::<Vec<String>>);
+        let (depth, mut entries, mut bound, mut use_bound) = (segs.len(), Vec::new(), Vec::<String>::new(), false);
         'scan: loop {
-          let start = next_bound.as_deref().map_or(Bound::Excluded(segs.as_slice()), Bound::Included);
+          let start = if use_bound { Bound::Included(bound.as_slice()) } else { Bound::Excluded(segs.as_ref()) };
           for (k, n) in tree.range::<[String], _>((start, Bound::Unbounded)) {
-            if !k.starts_with(&segs) {
+            if !k.starts_with(segs.as_ref()) {
               break 'scan;
             }
-            let is_child = k.len() == depth + 1;
-            if is_child {
+            if k.len() == depth + 1 {
               entries.push(Ok(DirEntry { name: k[depth].clone(), entry_type: n.entry_type() }));
-            }
-            if !is_child || n.is_dir() {
-              next_bound = Some([segs.as_slice(), &[format!("{}\0", k[depth])]].concat());
+            } else {
+              if bound.is_empty() {
+                bound.reserve_exact(depth + 1);
+                bound.extend(segs.iter().cloned());
+                bound.push(String::new());
+              }
+              let slot = &mut bound[depth];
+              slot.clear();
+              slot.push_str(&k[depth]);
+              slot.push('\0');
+              use_bound = true;
               continue 'scan;
             }
           }
@@ -4583,7 +4737,7 @@ pub mod memory {
           return if recursive { Ok(((), Vec::new())) } else { Err(exists(&loc.url)) };
         }
         let (segs, to_add) = if !recursive {
-          let segs = st.resolve_segs(&loc, NO_FOLLOW_MISS, self.quotas)?;
+          let segs = st.resolve_segs(&loc, NO_FOLLOW_MISS, self.quotas)?.into_owned();
           ensure(st.get(&loc.root, &segs).is_none(), || exists(&loc.url))?;
           (segs.clone(), vec![segs])
         } else {
@@ -4598,7 +4752,7 @@ pub mod memory {
             }
             match st.get(&loc.root, &cur) {
               Some(Node { kind: NodeKind::Symlink(_), .. }) => {
-                let res = st.resolve_parts(&loc.root, &cur, &loc.url, FOLLOW, self.quotas).map_err(|e| if e.code == FsErrorCode::NotFound { exists(&loc.url) } else { e })?;
+                let res = st.resolve_parts(&loc.root, &cur, &loc.url, FOLLOW, self.quotas).map_err(|e| if e.code == FsErrorCode::NotFound { exists(&loc.url) } else { e })?.into_owned();
                 match st.get(&loc.root, &res) {
                   Some(t) if t.is_dir() && is_last => return Ok(((), Vec::new())),
                   Some(t) if t.is_dir() => cur = res,
