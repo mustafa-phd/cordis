@@ -2333,3 +2333,215 @@ fn concurrent_valid_and_mismatched_emits_fire_once_listener_exactly_once() {
     assert_eq!(root.listener_count_of::<Ping>(), 0);
   }
 }
+
+#[test]
+fn wildcard_epoch_hook_snap_caching_priority_tiebreak_once_scope_panic_and_churn() {
+  let root = Context::new();
+  let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+  // 1. Unrelated wildcard does not disturb exact FastSyncSlice / FastMutSyncSlice dispatch.
+  let unrelated_hits = Arc::new(AtomicUsize::new(0));
+  let uh = Arc::clone(&unrelated_hits);
+  let d_unrelated = root
+    .on_pattern_default("audit.*", move |_| {
+      uh.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+  let exact_hits = Arc::new(AtomicUsize::new(0));
+  let eh = Arc::clone(&exact_hits);
+  let d_exact = root
+    .on_default::<Ping, _>(move |v| {
+      eh.fetch_add(*v as usize, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+  root.emit::<Ping>(&3).unwrap();
+  root.emit::<Ping>(&4).unwrap();
+  assert_eq!(exact_hits.load(Ordering::Relaxed), 7);
+  assert_eq!(unrelated_hits.load(Ordering::Relaxed), 0);
+  d_unrelated.dispose_sync().unwrap();
+  root.emit::<Ping>(&5).unwrap();
+  assert_eq!(exact_hits.load(Ordering::Relaxed), 12);
+  d_exact.dispose_sync().unwrap();
+
+  // 2. Exact + matching wildcard priority ordering & exact-before-wildcard tie-breaking, once, scope, and panic isolation.
+  let child = root.with_child_scope();
+  let o1 = Arc::clone(&order);
+  let d_e0 = root
+    .on::<Ping, _>(
+      move |_| {
+        o1.lock().unwrap().push("exact-0");
+        Ok(())
+      },
+      EventOptions::priority(0),
+    )
+    .unwrap();
+  let o2 = Arc::clone(&order);
+  let d_w0 = root
+    .on_pattern(
+      "test/*",
+      move |_| {
+        o2.lock().unwrap().push("wild-0");
+        Ok(())
+      },
+      EventOptions::priority(0),
+    )
+    .unwrap();
+  let o3 = Arc::clone(&order);
+  let _d_w_once = root
+    .once_pattern(
+      "test/*",
+      move |_| {
+        o3.lock().unwrap().push("wild-once--5");
+        Ok(())
+      },
+      EventOptions::priority(-5),
+    )
+    .unwrap();
+  let o4 = Arc::clone(&order);
+  let d_child_w = child
+    .on_pattern(
+      "test/*",
+      move |_| {
+        o4.lock().unwrap().push("child-wild-1");
+        Ok(())
+      },
+      EventOptions::priority(1),
+    )
+    .unwrap();
+  let d_panic = root.on_pattern("test/*", |_| panic!("wild-panic"), EventOptions::priority(2)).unwrap();
+  let o5 = Arc::clone(&order);
+  let d_e3 = root
+    .on::<Ping, _>(
+      move |_| {
+        o5.lock().unwrap().push("exact-3");
+        Ok(())
+      },
+      EventOptions::priority(3),
+    )
+    .unwrap();
+
+  let err1 = root.emit::<Ping>(&1).unwrap_err();
+  assert_eq!(err1.errors.len(), 1);
+  assert!(err1.errors[0].contains("wild-panic"));
+  assert_eq!(*order.lock().unwrap(), vec!["wild-once--5", "exact-0", "wild-0", "exact-3"]);
+
+  // Second emit on child scope: once listener is gone, child-scoped wildcard runs, panic still isolated.
+  order.lock().unwrap().clear();
+  let err2 = child.emit::<Ping>(&1).unwrap_err();
+  assert_eq!(err2.errors.len(), 1);
+  assert_eq!(*order.lock().unwrap(), vec!["exact-0", "wild-0", "child-wild-1", "exact-3"]);
+
+  d_e0.dispose_sync().unwrap();
+  d_w0.dispose_sync().unwrap();
+  d_child_w.dispose_sync().unwrap();
+  d_panic.dispose_sync().unwrap();
+  d_e3.dispose_sync().unwrap();
+
+  // 3. MutSync exact + wildcard priority ordering and stop_propagation.
+  let mut_log = Arc::new(Mutex::new(Vec::<String>::new()));
+  let ml1 = Arc::clone(&mut_log);
+  let d_mw = root
+    .on_pattern(
+      "test/*",
+      move |ev| {
+        if let Some(v) = ev.downcast_payload::<Vec<String>>() {
+          ml1.lock().unwrap().push(format!("wild:{}", v.len()));
+        }
+        Ok(())
+      },
+      EventOptions::priority(0),
+    )
+    .unwrap();
+  let d_me1 = root
+    .on_mut::<MutSyncEv, _>(
+      |v, ctrl| {
+        v.push("exact-0".into());
+        ctrl.stop_propagation();
+        Ok(())
+      },
+      EventOptions::priority(0),
+    )
+    .unwrap();
+  let mut payload = Vec::new();
+  assert!(root.emit_mut::<MutSyncEv>(&mut payload).unwrap());
+  assert_eq!(payload, vec!["exact-0"]);
+  // Exact priority 0 runs before wildcard priority 0 and stops propagation before wildcard.
+  assert!(mut_log.lock().unwrap().is_empty());
+  d_me1.dispose_sync().unwrap();
+  d_mw.dispose_sync().unwrap();
+
+  // 4. Wildcard-only topic (single-bucket and multi-bucket).
+  let wo_hits = Arc::new(AtomicUsize::new(0));
+  let wh1 = Arc::clone(&wo_hits);
+  let d_wo1 = root
+    .on_pattern_default("test/*", move |_| {
+      wh1.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+  root.emit::<Ping>(&1).unwrap();
+  assert_eq!(wo_hits.load(Ordering::Relaxed), 1);
+  let wh2 = Arc::clone(&wo_hits);
+  let d_wo2 = root
+    .on_any_default(move |_| {
+      wh2.fetch_add(10, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+  root.emit::<Ping>(&1).unwrap();
+  assert_eq!(wo_hits.load(Ordering::Relaxed), 12);
+  d_wo1.dispose_sync().unwrap();
+  d_wo2.dispose_sync().unwrap();
+
+  // 5. Concurrent wildcard registration/disposal during multi-threaded emit and emit_mut.
+  let c_hits = Arc::new(AtomicUsize::new(0));
+  let ch = Arc::clone(&c_hits);
+  let d_hot = root
+    .on_default::<Ping, _>(move |_| {
+      ch.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+  let d_mut = root
+    .on_mut_default::<MutSyncEv, _>(|v, _| {
+      v.push("m".into());
+      Ok(())
+    })
+    .unwrap();
+  let barrier = Arc::new(std::sync::Barrier::new(6));
+  std::thread::scope(|s| {
+    for t in 0..4 {
+      let r = root.clone();
+      let b = Arc::clone(&barrier);
+      s.spawn(move || {
+        b.wait();
+        for i in 0..500_i32 {
+          if t % 2 == 0 {
+            r.emit::<Ping>(&i).unwrap();
+          } else {
+            let mut v = Vec::new();
+            r.emit_mut::<MutSyncEv>(&mut v).unwrap();
+            assert_eq!(v.len(), 1);
+          }
+        }
+      });
+    }
+    for w in 0..2 {
+      let r = root.clone();
+      let b = Arc::clone(&barrier);
+      s.spawn(move || {
+        b.wait();
+        let pat = if w == 0 { "test/*" } else { "unrelated/*" };
+        for _ in 0..200 {
+          let d = r.on_pattern_default(pat, |_| Ok(())).unwrap();
+          d.dispose_sync().unwrap();
+        }
+      });
+    }
+  });
+  assert_eq!(c_hits.load(Ordering::Relaxed), 1_000);
+  d_hot.dispose_sync().unwrap();
+  d_mut.dispose_sync().unwrap();
+}

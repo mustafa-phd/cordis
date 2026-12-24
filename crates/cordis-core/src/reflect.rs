@@ -2,10 +2,7 @@ use crate::{
   context::Context,
   fiber::{Fiber, FiberInner},
   service::Service,
-  utils::{
-    AnyArc, CoreError,
-    lock::{read, write},
-  },
+  utils::{AnyArc, CoreError, FastMap, lock::read},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,7 +17,7 @@ use std::{
 
 static NEXT_REALM_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_ISOLATE_VER: AtomicU64 = AtomicU64::new(1);
-pub(super) type IsolateMap = HashMap<Cow<'static, str>, (RealmId, u64)>;
+pub(super) type IsolateMap = FastMap<Cow<'static, str>, (RealmId, u64)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RealmId(u64);
@@ -134,34 +131,82 @@ impl Inject {
 impl_from! { &str => Inject: |n| Self::empty().with_name(n); String => Inject: |n| Self::empty().with_name(n); Vec<String> => Inject: |n| Self::from_names(n); Vec<&str> => Inject: |n| Self::from_names(n); &[&str] => Inject: |n| Self::from_names(n.iter().copied()); }
 
 const ADM_CACHE_CAP: usize = 512;
-type AdmVal = Option<(Option<Weak<FiberInner>>, bool)>;
+const ADM_SMALL_CAP: usize = 8;
 
-#[derive(Default)]
+#[derive(Clone)]
+enum AdmTarget {
+  None,
+  SelfFiber,
+  Ancestor(Weak<FiberInner>),
+}
+type AdmVal = Option<(AdmTarget, bool)>;
+
+#[derive(Clone)]
+struct AdmEntry {
+  name: Arc<str>,
+  realm: RealmId,
+  iso_ver: u64,
+  svc_epoch: u64,
+  val: AdmVal,
+}
+
+type AdmMap = FastMap<Arc<str>, FastMap<(RealmId, u64), (u64, AdmVal)>>;
+
+#[derive(Clone)]
+enum AdmEntries {
+  Small(Vec<AdmEntry>),
+  Map(AdmMap, usize),
+}
+
+#[derive(Clone)]
 pub(super) struct FiberAdmCache {
-  epoch: u64,
-  len: usize,
-  map: HashMap<Arc<str>, HashMap<(RealmId, u64), AdmVal>>,
+  struct_epoch: u64,
+  entries: AdmEntries,
 }
 impl FiberAdmCache {
-  fn get(&self, epoch: u64, name: &str, realm: RealmId, iso_ver: u64) -> Option<Option<(Option<Fiber>, bool)>> {
-    if self.epoch != epoch {
-      return None;
-    }
-    match self.map.get(name)?.get(&(realm, iso_ver))? {
-      None => Some(None),
-      Some((None, opt)) => Some(Some((None, *opt))),
-      Some((Some(w), opt)) => Some(Some((Some(Fiber { inner: w.upgrade()? }), *opt))),
+  fn new(struct_epoch: u64) -> Self {
+    Self { struct_epoch, entries: AdmEntries::Small(Vec::new()) }
+  }
+  fn len(&self) -> usize {
+    match &self.entries {
+      AdmEntries::Small(v) => v.len(),
+      AdmEntries::Map(_, len) => *len,
     }
   }
-  fn insert(&mut self, epoch: u64, name: &str, realm: RealmId, iso_ver: u64, val: &Option<(Option<Fiber>, bool)>) {
-    if self.epoch != epoch || self.len >= ADM_CACHE_CAP {
-      self.map.clear();
-      (self.len, self.epoch) = (0, epoch);
+  #[inline]
+  fn get(&self, struct_ep: u64, svc_ep: u64, name: &str, realm: RealmId, iso_ver: u64) -> Option<&AdmVal> {
+    if self.struct_epoch != struct_ep {
+      return None;
     }
-    let stored = val.as_ref().map(|(f, opt)| (f.as_ref().map(|f| Arc::downgrade(&f.inner)), *opt));
-    let inner = if let Some(m) = self.map.get_mut(name) { m } else { self.map.entry(Arc::from(name)).or_default() };
-    if inner.insert((realm, iso_ver), stored).is_none() {
-      self.len += 1;
+    match &self.entries {
+      AdmEntries::Small(v) => v.iter().find(|e| e.realm == realm && e.iso_ver == iso_ver && e.name.as_ref() == name).and_then(|e| (e.svc_epoch == svc_ep).then_some(&e.val)),
+      AdmEntries::Map(m, _) => m.get(name)?.get(&(realm, iso_ver)).and_then(|(ep, v)| (*ep == svc_ep).then_some(v)),
+    }
+  }
+  fn insert(&mut self, name: &str, realm: RealmId, iso_ver: u64, svc_epoch: u64, val: AdmVal) {
+    if let AdmEntries::Small(v) = &mut self.entries {
+      if let Some(e) = v.iter_mut().find(|e| e.realm == realm && e.iso_ver == iso_ver && e.name.as_ref() == name) {
+        (e.svc_epoch, e.val) = (svc_epoch, val);
+        return;
+      }
+      if v.len() < ADM_SMALL_CAP {
+        v.push(AdmEntry { name: Arc::from(name), realm, iso_ver, svc_epoch, val });
+        return;
+      }
+      let mut m = AdmMap::default();
+      let mut len = 0;
+      for e in v.drain(..) {
+        if m.entry(e.name).or_default().insert((e.realm, e.iso_ver), (e.svc_epoch, e.val)).is_none() {
+          len += 1;
+        }
+      }
+      self.entries = AdmEntries::Map(m, len);
+    }
+    if let AdmEntries::Map(m, len) = &mut self.entries {
+      let inner = if let Some(inner) = m.get_mut(name) { inner } else { m.entry(Arc::from(name)).or_default() };
+      if inner.insert((realm, iso_ver), (svc_epoch, val)).is_none() {
+        *len += 1;
+      }
     }
   }
 }
@@ -172,15 +217,35 @@ pub(super) fn downcast_cfg<C: Any + Send + Sync + 'static>(name: &str, cfg: AnyA
 pub(super) fn declared_provisions(ctx: &Context, provide: &[String]) -> Vec<(String, RealmId)> {
   provide.iter().map(|n| (n.clone(), ctx.realm_id(n))).collect()
 }
-pub(super) fn check_admission(ctx: &Context, name: &str) -> Option<(Option<Fiber>, bool)> {
+#[inline]
+pub(super) fn with_admission<R>(ctx: &Context, name: &str, realm: RealmId, iso_ver: u64, f: impl FnOnce(Option<(Option<&Fiber>, bool)>) -> R) -> R {
   let fiber = ctx.fiber();
   if fiber.is_root() {
-    return Some((None, false));
+    return f(Some((None, false)));
   }
-  let ((realm, iso_ver), epoch) = (ctx.realm_and_version(name), ctx.inner.root.adm_epoch.load(Ordering::Acquire));
-  if let Some(hit) = read(&fiber.inner.adm_cache).get(epoch, name, realm, iso_ver) {
-    return hit;
+  let (struct_ep, svc_ep) = ctx.inner.root.adm_epoch(name);
+  let guard = fiber.inner.adm_cache.load();
+  if let Some(cache) = guard.as_ref()
+    && let Some(val) = cache.get(struct_ep, svc_ep, name, realm, iso_ver)
+  {
+    match val {
+      None => return f(None),
+      Some((AdmTarget::None, opt)) => return f(Some((None, *opt))),
+      Some((AdmTarget::SelfFiber, opt)) => return f(Some((Some(fiber), *opt))),
+      Some((AdmTarget::Ancestor(w), opt)) => {
+        if let Some(inner) = w.upgrade() {
+          let anc = Fiber { inner };
+          return f(Some((Some(&anc), *opt)));
+        }
+      }
+    }
   }
+  drop(guard);
+  let res = compute_and_cache_admission(ctx, fiber, name, realm, iso_ver, struct_ep, svc_ep);
+  f(res.as_ref().map(|(af, opt)| (af.as_ref(), *opt)))
+}
+#[cold]
+fn compute_and_cache_admission(ctx: &Context, fiber: &Fiber, name: &str, realm: RealmId, iso_ver: u64, struct_ep: u64, svc_ep: u64) -> Option<(Option<Fiber>, bool)> {
   let (prefix, mut cur, mut res) = (name.split_once('.').map(|(p, _)| p), Some(ctx), None);
   while let Some(cur_ctx) = cur {
     if cur_ctx.realm_and_version(name).1 != iso_ver {
@@ -200,6 +265,25 @@ pub(super) fn check_admission(ctx: &Context, name: &str) -> Option<(Option<Fiber
     drop(d);
     cur = (!f.is_root() && check_inject).then(|| f.inner.parent.as_ref()).flatten();
   }
-  write(&fiber.inner.adm_cache).insert(epoch, name, realm, iso_ver, &res);
+  let stored: AdmVal = res.as_ref().map(|(af, opt)| {
+    let target = match af {
+      None => AdmTarget::None,
+      Some(af) if af.id() == fiber.id() => AdmTarget::SelfFiber,
+      Some(af) => AdmTarget::Ancestor(Arc::downgrade(&af.inner)),
+    };
+    (target, *opt)
+  });
+  fiber.inner.adm_cache.rcu(|cur| {
+    let mut next = match cur.as_deref() {
+      Some(c) if c.struct_epoch == struct_ep && c.len() < ADM_CACHE_CAP => c.clone(),
+      _ => FiberAdmCache::new(struct_ep),
+    };
+    next.insert(name, realm, iso_ver, svc_ep, stored.clone());
+    Some(Arc::new(next))
+  });
   res
+}
+pub(super) fn check_admission(ctx: &Context, name: &str) -> Option<(Option<Fiber>, bool)> {
+  let (realm, iso_ver) = ctx.realm_and_version(name);
+  with_admission(ctx, name, realm, iso_ver, |adm| adm.map(|(af, opt)| (af.cloned(), opt)))
 }

@@ -4,7 +4,7 @@ use crate::{
   reflect::{Inject, RealmId, declared_provisions, downcast_cfg},
   service::Service,
   utils::{
-    AnyArc, CoreError,
+    AnyArc, CoreError, FastSet,
     chain::{Chain, Key},
     into_any_arc,
     lock::{read, write},
@@ -185,7 +185,7 @@ pub(super) struct ComponentRuntime {
   pub(super) id: u64,
   pub(super) name: Option<String>,
   pub(super) provide: Vec<String>,
-  pub(super) provide_set: HashSet<String>,
+  pub(super) provide_set: FastSet<String>,
   pub(super) executor: ExecutorFn,
   fibers: RwLock<(Chain<Fiber>, HashMap<u64, Key>)>,
 }
@@ -260,6 +260,9 @@ pub(super) struct ComponentRegistryInner {
 }
 impl ComponentRegistryInner {
   fn get_or_insert_runtime(&self, c: &Component) -> Arc<ComponentRuntime> {
+    if let Some(rt) = read(&self.runtimes).get(&c.id) {
+      return Arc::clone(rt);
+    }
     Arc::clone(write(&self.runtimes).entry(c.id).or_insert_with(|| ComponentRuntime::from_component(c)))
   }
   fn resolve_alias(&self, c: &Component) -> Component {
@@ -379,8 +382,8 @@ impl Context {
       (prev, fresh, dropped)
     };
     drop(dropped_comp);
-    let updated = old_rt.fibers();
-    updated.iter().for_each(|f| f.replace_runtime(Arc::clone(&new_rt), new_comp.inject.clone()));
+    let (updated, new_inject) = (old_rt.fibers(), Arc::new(new_comp.inject));
+    updated.iter().for_each(|f| f.replace_runtime(Arc::clone(&new_rt), Arc::clone(&new_inject)));
     if !same_id {
       comps.remove_if_drained(&old_rt);
     }
@@ -397,8 +400,10 @@ impl Context {
       comps.detect_cycle_for(0, &name, &owner, &component.inject, &declared_provisions(&owner, &component.provide))?;
     }
     let runtime = comps.get_or_insert_runtime(&component);
-    let fiber = Fiber::new_child(Arc::clone(&owner.inner.root), owner.clone(), options, config, component.inject, Arc::clone(&runtime));
-    write(&fiber.inner.data).ctx = Some(owner.map_inner(|i| (i.fiber, i.generation) = (fiber.clone(), 0)));
+    let inject = Arc::new(component.inject);
+    let fiber = Fiber::new_child(Arc::clone(&owner.inner.root), owner.clone(), options, config, Arc::clone(&inject), Arc::clone(&runtime));
+    let fiber_ctx = owner.map_inner(|i| (i.fiber, i.generation) = (fiber.clone(), 0));
+    write(&fiber.inner.data).ctx = Some(fiber_ctx.clone());
     runtime.add_fiber(fiber.clone());
     let (f_disp, owner_weak) = (fiber.clone(), Arc::downgrade(&owner.fiber().inner));
     let parent_disp = owner.fiber().effect_with_entry(&owner, move || Ok(EffectEntry::from_internal(InternalDisposer::ChildFiber(f_disp), Some("fiber"), Some(owner_weak)))).inspect_err(|_| {
@@ -406,13 +411,14 @@ impl Context {
       comps.remove_if_drained(&runtime);
       write(&fiber.inner.data).ctx = None;
     })?;
-    write(&fiber.inner.data).parent_disposer = Some(parent_disp);
     if !runtime.provide.is_empty() {
       let mut idx = write(&comps.providers);
       runtime.provide.iter().for_each(|svc| idx.add(&fiber, svc));
     }
-    self.inner.root.services.update_watchers(&fiber, &fiber.ctx(), &Inject::empty(), &fiber.inject());
-    fiber.trigger_reevaluate();
+    if !inject.is_empty() {
+      self.inner.root.services.update_watchers(&fiber, &fiber_ctx, &Inject::empty(), &inject);
+    }
+    fiber.finish_mount(parent_disp);
     Ok(fiber)
   }
 }
