@@ -3801,7 +3801,10 @@ impl TemplateService {
     }
     lock::read(&self.cache).resolve_for_render_cached(&norm, namespace)
   }
-  fn render_buffered(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> {
+  fn render_buffered(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>) -> Result<TemplateResponse, TemplateError> {
+    if cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
+      return Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()));
+    }
     let entry = self.resolve_for_render(path, namespace)?;
     let hosts = self.hosts.load();
     let ctx = EvalCtx {
@@ -3811,7 +3814,7 @@ impl TemplateService {
       max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
       async_slots: None,
       scoped_components: Some(&entry.graph.scoped),
-      cancel: None,
+      cancel,
     };
     Ok(TemplateResponse { digest: entry.tpl.hash, html: eval_to_string(&entry.tpl, props, ctx)? })
   }
@@ -3833,7 +3836,16 @@ impl TemplateService {
     )
   }
   pub fn render(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> {
-    self.render_buffered(path.as_ref(), None, props)
+    self.render_buffered(path.as_ref(), None, props, None)
+  }
+  pub fn render_with_cancel(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>, cancel: impl Into<Option<Arc<AtomicBool>>>) -> Result<TemplateResponse, TemplateError> {
+    let cancel = cancel.into();
+    self.render_buffered(path.as_ref(), None, props, cancel.as_ref())
+  }
+  pub fn call_with_cancel(scope: &Scoped<Self>, input: TemplateRequest, cancel: impl Into<Option<Arc<AtomicBool>>>) -> Result<TemplateResponse, TemplateError> {
+    let (path, ns) = resolve_scoped_entry(scope, &input.path)?;
+    let cancel = cancel.into();
+    scope.render_buffered(&path, ns.as_deref(), &input.props, cancel.as_ref())
   }
   pub fn render_stream(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateStream, TemplateError> {
     let entry = self.resolve_for_render(path.as_ref(), None)?;
@@ -3881,8 +3893,7 @@ impl CallableService for TemplateService {
   type Input = TemplateRequest;
   type Output = Result<TemplateResponse, TemplateError>;
   fn invoke(&self, scope: &Scoped<Self>, input: Self::Input) -> Self::Output {
-    let (path, ns) = resolve_scoped_entry(scope, &input.path)?;
-    self.render_buffered(&path, ns.as_deref(), &input.props)
+    Self::call_with_cancel(scope, input, None)
   }
 }
 
