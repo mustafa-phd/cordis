@@ -20,7 +20,7 @@ use cordis_cli::runtime::diagnostics::{CheckStatus, build_dependency_graph_for_c
 use cordis_cli::{run_keygen, run_sign_ledger, run_sign_wasm, run_verify_wasm};
 use cordis_integrity::{IntegrityLedger, blake3_hash};
 #[cfg(all(unix, feature = "hmr"))]
-use cordis_package_wasm::WasmSignatureEnvelope;
+use cordis_package_wasm::verify_wasm_envelope;
 
 const VALID_COMPONENT_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
 
@@ -72,7 +72,7 @@ async fn run_dev_ephemeral_signing_boots_strict_without_flags() {
     Err(_) => panic!("strict zero-flag run_dev timed out waiting for ready"),
   }
 
-  let sig_path = WasmSignatureEnvelope::sidecar_path_for(&out_wasm);
+  let sig_path = cordis_package_wasm::wasm_signature_sidecar_path(&out_wasm);
   assert!(sig_path.is_file(), "ephemeral dev signing must write .wasm.sig sidecar");
 
   let _ = shutdown_tx.send(());
@@ -395,7 +395,7 @@ async fn build_all_plugins_with_signing_and_env_enforces_jobs_aggregates_failure
 
   use cordis_cli::builder::{PluginBuildOutcome, build_all_plugins_with_signing_and_env};
   use cordis_integrity::MlDsa65Keypair;
-  use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore};
+  use cordis_integrity::TrustStore;
 
   let dir = TempDir::new("build-all-orchestration");
   let stub_wasm = dir.path().join("stub.wasm");
@@ -452,12 +452,12 @@ async fn build_all_plugins_with_signing_and_env_enforces_jobs_aggregates_failure
     match outcome {
       PluginBuildOutcome::Success(s) => {
         assert!(s.signed, "plugin {} must be signed", s.id);
-        let sig_path = WasmSignatureEnvelope::sidecar_path_for(&s.output_path);
+        let sig_path = cordis_package_wasm::wasm_signature_sidecar_path(&s.output_path);
         assert!(sig_path.is_file(), "signature sidecar must exist at {}", sig_path.display());
-        let env = WasmSignatureEnvelope::from_postcard(&std::fs::read(&sig_path).unwrap()).expect("decode signature envelope");
+        let env = cordis_package_wasm::decode_wasm_envelope(&std::fs::read(&sig_path).unwrap()).expect("decode signature envelope");
         let wasm_bytes = std::fs::read(&s.output_path).unwrap();
-        let trust_store = WasmTrustStore::new().with_key(kp.public_key().clone());
-        trust_store.verify_envelope(&wasm_bytes, &env, Some(s.id.as_str())).expect("ML-DSA-65 sidecar signature must verify");
+        let trust_store = TrustStore::new().with_key(kp.public_key().clone());
+        verify_wasm_envelope(&trust_store, &wasm_bytes, &env, Some(s.id.as_str()), None).expect("ML-DSA-65 sidecar signature must verify");
       }
       PluginBuildOutcome::Failed { id, error } => panic!("unexpected build failure for {id}: {error}"),
     }
@@ -666,7 +666,8 @@ async fn build_signing_omitted_id_loads_strict_file_and_declarative_and_rejects_
   use cordis_core::Context;
   use cordis_fs::{Fs, FsProvider, LocalFs};
   use cordis_integrity::MlDsa65Keypair;
-  use cordis_package_wasm::{WasmHostError, WasmPluginLoader, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore};
+  use cordis_integrity::TrustStore;
+  use cordis_package_wasm::{WasmHostError, WasmPluginLoader, WasmTrustPolicy};
   use url::Url;
 
   let dir = TempDir::new("build-sign-omitted-id");
@@ -677,7 +678,7 @@ async fn build_signing_omitted_id_loads_strict_file_and_declarative_and_rejects_
   std::fs::write(&stub_wasm, crate::common::build_static_plugin_wasm(b"v1", b"ev")).unwrap();
 
   let kp = MlDsa65Keypair::generate().expect("generate ML-DSA-65 keypair");
-  let trust = WasmTrustStore::new().with_key(kp.public_key().clone());
+  let trust = TrustStore::new().with_key(kp.public_key().clone());
   let strict_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(trust).with_trust_policy(WasmTrustPolicy::Strict).with_module_root(dir.path());
 
   let cfg = PluginBuildConfig {
@@ -702,12 +703,16 @@ async fn build_signing_omitted_id_loads_strict_file_and_declarative_and_rejects_
   assert!(success.signed);
 
   // Signature envelope must bind to the .wasm file stem ("my_plug"), never the synthetic "plugin-0".
-  let sig_path = WasmSignatureEnvelope::sidecar_path_for(&out_wasm);
-  let env = WasmSignatureEnvelope::from_postcard(&std::fs::read(&sig_path).unwrap()).unwrap();
-  assert_eq!(env.plugin_name.as_deref(), Some("my_plug"));
+  let sig_path = cordis_package_wasm::wasm_signature_sidecar_path(&out_wasm);
+  let env = cordis_package_wasm::decode_wasm_envelope(&std::fs::read(&sig_path).unwrap()).unwrap();
+  assert_eq!(env.body.plugin_name.as_deref(), Some("my_plug"));
 
   // 1. Strict WasmHost / WasmPluginLoader file loading succeeds.
-  strict_loader.compile_file_async(&out_wasm).await.expect("strict file loading must succeed for omitted-id signed plugin");
+  strict_loader
+    .compile(cordis_package_wasm::WasmSource::File(std::path::PathBuf::from(&out_wasm)), cordis_package_wasm::CompileOptions::default())
+    .await
+    .map(|o| o.unwrap())
+    .expect("strict file loading must succeed for omitted-id signed plugin");
 
   // 2. Strict declarative loading (omitted id in cordis.yml) succeeds.
   std::fs::write(dir.path().join("cordis.yml"), "- name: \"./my_plug.wasm\"\n").unwrap();
@@ -722,10 +727,15 @@ async fn build_signing_omitted_id_loads_strict_file_and_declarative_and_rejects_
 
   // 3. Negative test: renaming the signed .wasm + .wasm.sig pair still fails strict verification with PluginNameMismatch.
   let renamed_wasm = dir.path().join("renamed_plug.wasm");
-  let renamed_sig = WasmSignatureEnvelope::sidecar_path_for(&renamed_wasm);
+  let renamed_sig = cordis_package_wasm::wasm_signature_sidecar_path(&renamed_wasm);
   std::fs::copy(&out_wasm, &renamed_wasm).unwrap();
   std::fs::copy(&sig_path, &renamed_sig).unwrap();
-  let err = strict_loader.compile_file_async(&renamed_wasm).await.err().expect("renamed signed pair must fail strict verification");
+  let err = strict_loader
+    .compile(cordis_package_wasm::WasmSource::File(std::path::PathBuf::from(&renamed_wasm)), cordis_package_wasm::CompileOptions::default())
+    .await
+    .map(|o| o.unwrap())
+    .err()
+    .expect("renamed signed pair must fail strict verification");
   assert!(
     matches!(err, WasmHostError::PluginNameMismatch { ref expected, ref actual } if expected == "renamed_plug" && actual.as_deref() == Some("my_plug")),
     "expected PluginNameMismatch {{ expected: \"renamed_plug\", actual: Some(\"my_plug\") }}, got: {err:?}"
@@ -739,7 +749,8 @@ async fn build_signing_prefers_sidecar_manifest_name_with_or_without_explicit_id
 
   use cordis_cli::builder::build_single_plugin_with_signing;
   use cordis_integrity::MlDsa65Keypair;
-  use cordis_package_wasm::{WasmPluginLoader, WasmPluginManifest, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore};
+  use cordis_integrity::TrustStore;
+  use cordis_package_wasm::{WasmPluginLoader, WasmPluginManifest, WasmTrustPolicy};
 
   let dir = TempDir::new("build-sign-sidecar-precedence");
   let src_dir = dir.path().join("plug-src");
@@ -753,7 +764,7 @@ async fn build_signing_prefers_sidecar_manifest_name_with_or_without_explicit_id
   std::fs::write(&sidecar_manifest_path, cordis_package_wasm::encode_postcard(&manifest).unwrap()).unwrap();
 
   let kp = MlDsa65Keypair::generate().expect("generate ML-DSA-65 keypair");
-  let trust = WasmTrustStore::new().with_key(kp.public_key().clone());
+  let trust = TrustStore::new().with_key(kp.public_key().clone());
   let strict_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(trust).with_trust_policy(WasmTrustPolicy::Strict).with_module_root(dir.path());
 
   for id_opt in [Some("custom-build-label".to_owned()), None] {
@@ -775,10 +786,17 @@ async fn build_signing_prefers_sidecar_manifest_name_with_or_without_explicit_id
     let success = build_single_plugin_with_signing(&spec, Some(Arc::new(kp.secret_key().clone()))).await.expect("build and sign with sidecar manifest");
     assert!(success.signed);
 
-    let sig_path = WasmSignatureEnvelope::sidecar_path_for(&out_wasm);
-    let env = WasmSignatureEnvelope::from_postcard(&std::fs::read(&sig_path).unwrap()).unwrap();
-    assert_eq!(env.plugin_name.as_deref(), Some("canonical-sidecar-name"), "sidecar manifest name must win when id={id_opt:?}");
+    let sig_path = cordis_package_wasm::wasm_signature_sidecar_path(&out_wasm);
+    let env = cordis_package_wasm::decode_wasm_envelope(&std::fs::read(&sig_path).unwrap()).unwrap();
+    assert_eq!(env.body.plugin_name.as_deref(), Some("canonical-sidecar-name"), "sidecar manifest name must win when id={id_opt:?}");
 
-    strict_loader.compile_file_with_manifest_async(&out_wasm, &manifest).await.expect("strict load with sidecar manifest must succeed");
+    strict_loader
+      .compile(
+        cordis_package_wasm::WasmSource::File(std::path::PathBuf::from(&out_wasm)),
+        cordis_package_wasm::CompileOptions { manifest: Some(manifest.clone()), ..cordis_package_wasm::CompileOptions::default() },
+      )
+      .await
+      .map(|o| o.unwrap())
+      .expect("strict load with sidecar manifest must succeed");
   }
 }

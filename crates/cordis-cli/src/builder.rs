@@ -15,7 +15,8 @@ pub mod hmr {
   use cordis_package_wasm::WasmHostError;
   use serde::{Deserialize, Serialize};
 
-  pub use cordis_package_wasm::{POSTCARD_CONTENT_TYPE, decode_postcard, encode_postcard, is_forbidden_native_extension, is_wasm_path};
+  pub use cordis_package_sdk::POSTCARD_CONTENT_TYPE;
+  pub use cordis_package_wasm::{decode_postcard, encode_postcard, is_forbidden_native_extension, is_wasm_path};
 
   pub use cordis_server::sse::SSE_CONTENT_TYPE;
   pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(50);
@@ -139,7 +140,7 @@ pub mod hmr {
     use cordis_core::{Component, Context, FiberSnapshot};
     use cordis_fs::{Fs, PathInput, WatchFilter, WatchOptions, Watcher};
     use cordis_integrity::{Blake3Hash, blake3_hash};
-    use cordis_package_wasm::{WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmSignatureEnvelope};
+    use cordis_package_wasm::{CompileOptions, ComponentOptions, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmSource, wasm_signature_sidecar_path};
     use futures_util::future::join_all;
     use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
     use tokio::task::JoinHandle;
@@ -721,7 +722,7 @@ pub mod hmr {
         let name = if n.is_empty() { fallback_name } else { n.to_owned() };
         let err = |phase, message, fiber_ids| ReloadEvent::Failed { path: pstr.clone(), error: ReloadError { phase, plugin_name: name.clone(), path: pstr.clone(), message, fiber_ids } };
         let skip = (skip_unchanged && sig_unchanged && manifest_unchanged && e.digest != Blake3Hash::ZERO).then_some(e.digest);
-        let comp = match loader.compile_file_with_manifest_if_changed_async(&key, &effective_manifest, skip).await {
+        let comp = match loader.compile(WasmSource::File(key.clone()), CompileOptions { manifest: Some((*effective_manifest).clone()), skip_if_digest: skip, ..CompileOptions::default() }).await {
           Ok(Some(c)) => c,
           Ok(None) => return ReloadEvent::Skipped { path: pstr, reason: "artifact digest unchanged".into() },
           Err(er) => {
@@ -740,7 +741,7 @@ pub mod hmr {
         };
         let digest = comp.digest();
         let obs = e.observer.as_ref().map(|_| WasmPluginObserver::new());
-        let new_comp = match loader.into_component_with_manifest(comp, &effective_manifest, obs.clone()) {
+        let new_comp = match loader.into_component(comp, ComponentOptions { manifest: Some((*effective_manifest).clone()), observer: obs.clone(), ..ComponentOptions::default() }) {
           Ok(nc) => {
             let new_inject = match &e.reload_context {
               Some(rc) => crate::runtime::include::merge_component_inject(&loader.resolve_manifest_inject(&effective_manifest), rc.decl_inject.clone()),
@@ -828,7 +829,7 @@ pub mod hmr {
     }
 
     fn hash_sidecar(wasm_path: &Path) -> Option<Blake3Hash> {
-      hash_bounded_file(&WasmSignatureEnvelope::sidecar_path_for(wasm_path), MAX_SIG_SIDECAR_BYTES)
+      hash_bounded_file(&wasm_signature_sidecar_path(wasm_path), MAX_SIG_SIDECAR_BYTES)
     }
 
     fn hash_manifest_sidecar(wasm_path: &Path) -> Option<Blake3Hash> {
@@ -1159,7 +1160,7 @@ mod build_impl {
   use crate::runtime::include::resolve_config_sync;
   use cordis_fs::{Fs, GlobMatcher, LocalFs, WatchFilter, WatchOptions};
   use cordis_integrity::{MlDsa65Keypair, MlDsa65SecretKey};
-  use cordis_package_wasm::{WasmSignatureEnvelope, validate_wasm_component_header};
+  use cordis_package_wasm::{WasmSignedEnvelope, decode_wasm_envelope, encode_wasm_envelope, sign_wasm_artifact, validate_wasm_component_header, verify_wasm_envelope, wasm_signature_sidecar_path};
   use tokio::process::Command;
   use tokio::sync::{Semaphore, mpsc};
   use url::Url;
@@ -1833,9 +1834,9 @@ mod build_impl {
     validate_wasm_component_header(Some(dest), bytes).map_err(|e| bctx("invalid WASM component", e))?;
     write_file_atomic(dest, bytes, "wasm artifact").map_err(bmsg)
   }
-  pub fn atomic_write_wasm_signature(dest: &Path, env: &WasmSignatureEnvelope) -> Result<PathBuf> {
-    let sp = WasmSignatureEnvelope::sidecar_path_for(dest);
-    write_file_atomic(&sp, &env.to_postcard().map_err(bmsg)?, "wasm signature").map_err(bmsg)?;
+  pub fn atomic_write_wasm_signature(dest: &Path, env: &WasmSignedEnvelope) -> Result<PathBuf> {
+    let sp = wasm_signature_sidecar_path(dest);
+    write_file_atomic(&sp, &encode_wasm_envelope(env).map_err(bmsg)?, "wasm signature").map_err(bmsg)?;
     Ok(sp)
   }
 
@@ -2038,7 +2039,7 @@ mod build_impl {
     };
     let signed = if let Some(key) = sk {
       let plugin_name = resolve_wasm_signing_plugin_name(&spec.output_path, None, spec.explicit_id.as_deref());
-      atomic_write_wasm_signature(&spec.output_path, &WasmSignatureEnvelope::sign(&key, &bytes, plugin_name).map_err(bmsg)?)?;
+      atomic_write_wasm_signature(&spec.output_path, &sign_wasm_artifact(&key, &bytes, plugin_name, None).map_err(bmsg)?)?;
       true
     } else {
       false
@@ -2285,11 +2286,11 @@ mod build_impl {
             continue;
           }
           let valid = if let Some(ref store) = trust_store {
-            let sig_path = WasmSignatureEnvelope::sidecar_path_for(&u.output_path);
+            let sig_path = wasm_signature_sidecar_path(&u.output_path);
             let wasm_bytes = crate::cli::env::io::read_bounded_bytes(&u.output_path, crate::cli::env::io::MAX_WASM_FILE_BYTES).ok();
             let sig_bytes = crate::cli::env::io::read_bounded_bytes(&sig_path, crate::cli::env::io::MAX_MANIFEST_FILE_BYTES).ok();
             match (wasm_bytes, sig_bytes) {
-              (Some(wb), Some(sb)) => WasmSignatureEnvelope::from_postcard(&sb).ok().and_then(|env| store.verify_envelope(&wb, &env, None).ok()).is_some(),
+              (Some(wb), Some(sb)) => decode_wasm_envelope(&sb).ok().and_then(|env| verify_wasm_envelope(store, &wb, &env, None, None).ok()).is_some(),
               _ => false,
             }
           } else {

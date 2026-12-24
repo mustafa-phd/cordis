@@ -272,18 +272,10 @@ async fn cli_wasm_manifest_name_first_partial_duplicate_unmatched_and_signed() {
   let kp = cordis_integrity::MlDsa65Keypair::generate().unwrap();
   let mut signed_man = WasmPluginManifest::new("alpha");
   signed_man.allowed_events.insert("ev:signed".into());
-  let sig = cordis_package_wasm::sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm_bytes, &signed_man).unwrap();
-  let signed_json = serde_json::json!({
-    "name": "alpha",
-    "allowed_events": ["ev:signed"],
-    "signature": {
-      "algorithm": sig.algorithm,
-      "public_key": cordis_integrity::codec::encode_hex_lower(&sig.public_key),
-      "signature": cordis_integrity::codec::encode_hex_lower(&sig.signature),
-    }
-  });
+  let sig = cordis_package_wasm::sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some(signed_man.name.clone()), Some(&signed_man)).unwrap();
+  signed_man.signature = Some(sig);
   let man_signed_path = dir.path().join("alpha_signed.manifest.json");
-  std::fs::write(&man_signed_path, serde_json::to_string(&signed_json).unwrap()).unwrap();
+  std::fs::write(&man_signed_path, serde_json::to_string(&signed_man).unwrap()).unwrap();
   let cfg_signed = mk_cfg(vec![wasm_a.to_string_lossy().into_owned()], vec![man_signed_path.to_string_lossy().into_owned()]);
   let rt_signed = NativeRuntime::boot_with_env_and_trust_keys(&cfg_signed, &svc.logger("cordis"), Some(&penv), &[kp.public_key().clone()]).await.expect("signed manifest should boot");
   assert!(rt_signed.include().wasm_plugins().all()[0].manifest.signature.is_some());
@@ -297,7 +289,8 @@ async fn fs_bridge_remove_and_rename_preserve_leaf_symlinks_and_force_missing() 
 
   use cordis_cli::wasm_bridges::{WasmFsScope, fs_rpc_service};
   use cordis_fs::{Fs, LocalFs};
-  use cordis_package_wasm::{FsRemoveRequest, FsRenameRequest};
+  use cordis_package_sdk::fs::RemoveRequest as FsRemoveRequest;
+  use cordis_package_sdk::fs::RenameRequest as FsRenameRequest;
   use url::Url;
 
   let dir = TempDir::new("fs-symlinks");
@@ -365,7 +358,11 @@ async fn fs_bridge_remove_and_rename_preserve_leaf_symlinks_and_force_missing() 
 async fn ssr_bridge_enforces_global_caps_and_collect_head_caps() {
   use cordis_cli::wasm_bridges::ssr::{MAX_COLLECTED_HEAD_BYTES, MAX_COLLECTED_HEAD_ELEMENTS, MAX_GLOBAL_HEAD_HOOKS, MAX_GLOBAL_SLOT_PROVIDERS};
   use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
-  use cordis_package_wasm::{RegisterHeadHookRequest, RegisterSlotProviderRequest, SlotProviderSource, SsrHeadElement, WasmPluginHandleSlot, WasmPluginLoader, WasmTrustPolicy};
+  use cordis_package_sdk::services::ssr::HeadElement as SsrHeadElement;
+  use cordis_package_sdk::services::ssr::RegisterHeadHookRequest;
+  use cordis_package_sdk::services::ssr::RegisterSlotProviderRequest;
+  use cordis_package_sdk::services::ssr::SlotProviderSource;
+  use cordis_package_wasm::{WasmPluginHandleSlot, WasmPluginLoader, WasmTrustPolicy};
 
   let bridge = SsrBridge::new();
   let svc = ssr_rpc_service(bridge.clone());
@@ -417,7 +414,19 @@ async fn ssr_bridge_enforces_global_caps_and_collect_head_caps() {
   std::fs::write(&wasm_many, build_static_plugin_wasm(&encode_postcard(&many_els).unwrap(), b"")).unwrap();
   let obs_many = cordis_package_wasm::WasmPluginObserver::new();
   let man_many = WasmPluginManifest::new("many");
-  let comp_many = loader.into_component_with_manifest(loader.compile_file_with_manifest_async(&wasm_many, &man_many).await.unwrap(), &man_many, Some(obs_many.clone())).unwrap();
+  let comp_many = loader
+    .into_component(
+      loader
+        .compile(
+          cordis_package_wasm::WasmSource::File(std::path::PathBuf::from(&wasm_many)),
+          cordis_package_wasm::CompileOptions { manifest: Some(man_many.clone()), ..cordis_package_wasm::CompileOptions::default() },
+        )
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(man_many.clone()), observer: Some(obs_many.clone()) },
+    )
+    .unwrap();
   let f_many = ctx.components().use_component_with(comp_many, Arc::new(cordis_package_wasm::WasmPluginConfig::empty()), cordis_core::FiberOptions::default()).unwrap();
   assert_eq!(f_many.settle().await, cordis_core::FiberSnapshot::Active);
   let handle_many = obs_many.latest_handle().unwrap();
@@ -438,7 +447,19 @@ async fn ssr_bridge_enforces_global_caps_and_collect_head_caps() {
   std::fs::write(&wasm_big, build_static_plugin_wasm(&encode_postcard(&big_els).unwrap(), b"")).unwrap();
   let obs_big = cordis_package_wasm::WasmPluginObserver::new();
   let man_big = WasmPluginManifest::new("big");
-  let comp_big = loader.into_component_with_manifest(loader.compile_file_with_manifest_async(&wasm_big, &man_big).await.unwrap(), &man_big, Some(obs_big.clone())).unwrap();
+  let comp_big = loader
+    .into_component(
+      loader
+        .compile(
+          cordis_package_wasm::WasmSource::File(std::path::PathBuf::from(&wasm_big)),
+          cordis_package_wasm::CompileOptions { manifest: Some(man_big.clone()), ..cordis_package_wasm::CompileOptions::default() },
+        )
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(man_big.clone()), observer: Some(obs_big.clone()) },
+    )
+    .unwrap();
   let f_big = ctx.components().use_component_with(comp_big, Arc::new(cordis_package_wasm::WasmPluginConfig::empty()), cordis_core::FiberOptions::default()).unwrap();
   assert_eq!(f_big.settle().await, cordis_core::FiberSnapshot::Active);
   let handle_big = obs_big.latest_handle().unwrap();
@@ -460,10 +481,15 @@ async fn ssr_bridge_enforces_global_caps_and_collect_head_caps() {
 #[tokio::test]
 async fn ssr_bridge_builder_caps_slot_output_bounds_and_priority_ordering() {
   use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
-  use cordis_package_wasm::{
-    RegisterHeadHookRequest, RegisterSlotProviderRequest, RenderFragmentRequest, RenderFragmentResponse, SlotProviderSource, SsrFragmentBody, SsrHtmlNode, UnregisterSlotProviderRequest,
-    decode_postcard,
-  };
+  use cordis_package_sdk::services::ssr::FragmentBody as SsrFragmentBody;
+  use cordis_package_sdk::services::ssr::HtmlNode as SsrHtmlNode;
+  use cordis_package_sdk::services::ssr::RegisterHeadHookRequest;
+  use cordis_package_sdk::services::ssr::RegisterSlotProviderRequest;
+  use cordis_package_sdk::services::ssr::RenderFragmentRequest;
+  use cordis_package_sdk::services::ssr::RenderFragmentResponse;
+  use cordis_package_sdk::services::ssr::SlotProviderSource;
+  use cordis_package_sdk::services::ssr::UnregisterSlotProviderRequest;
+  use cordis_package_wasm::decode_postcard;
 
   // 1. Custom builder global caps + per-owner O(1) quota + unregister decrement.
   let bridge = SsrBridge::new().with_max_global_head_hooks(2).with_max_global_slot_providers(3).with_max_rendered_slot_bytes(10);
@@ -480,7 +506,7 @@ async fn ssr_bridge_builder_caps_slot_output_bounds_and_priority_ordering() {
   assert!(err.contains("global head hook limit exceeded (max 2)"), "got: {err}");
 
   // Per-owner slot cap of 2 and slot priority ordering (lower priority value wins).
-  let s1: cordis_package_wasm::RegisterSlotProviderResponse = decode_postcard(
+  let s1: cordis_package_sdk::services::ssr::RegisterSlotProviderResponse = decode_postcard(
     &svc
       .call_with_context(
         &owner1,
@@ -491,7 +517,7 @@ async fn ssr_bridge_builder_caps_slot_output_bounds_and_priority_ordering() {
       .unwrap(),
   )
   .unwrap();
-  let s2: cordis_package_wasm::RegisterSlotProviderResponse = decode_postcard(
+  let s2: cordis_package_sdk::services::ssr::RegisterSlotProviderResponse = decode_postcard(
     &svc
       .call_with_context(
         &owner1,
@@ -593,8 +619,15 @@ async fn hmr_watches_and_atomically_reloads_sidecar_manifest_with_rollback() {
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
   let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(30), max_wait: Duration::from_millis(120), ..Default::default() });
   let obs = WasmPluginObserver::new();
-  let compiled = loader.compile_file_with_manifest_async(&wasm_path, &m1).await.unwrap();
-  let comp = loader.into_component_with_manifest(compiled, &m1, Some(obs.clone())).unwrap();
+  let compiled = loader
+    .compile(
+      cordis_package_wasm::WasmSource::File(std::path::PathBuf::from(&wasm_path)),
+      cordis_package_wasm::CompileOptions { manifest: Some(m1.clone()), ..cordis_package_wasm::CompileOptions::default() },
+    )
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
+  let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(m1.clone()), observer: Some(obs.clone()) }).unwrap();
   hmr.register(&wasm_path, comp.clone(), m1.clone(), Some(obs)).unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);

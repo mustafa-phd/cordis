@@ -8,11 +8,19 @@ use crate::common::spawn_test_http_server;
 use cordis_cli::wasm_bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
 use cordis_core::{Component, Context, EffectOutput, FiberOptions, FiberSnapshot, Inject};
 use cordis_http::{Http, HttpConfig};
-use cordis_package_wasm::{
-  HttpRpcRequest, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadRequest, HttpStreamReadResponse,
-  HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse, OutboundHostMatcher, WasmResourceLimits, WasmRpcCallerContext, decode_postcard,
-  encode_postcard,
-};
+use cordis_package_sdk::services::http::HttpRequest as HttpRpcRequest;
+use cordis_package_sdk::services::http::HttpStreamCloseRequest;
+use cordis_package_sdk::services::http::HttpStreamCloseResponse;
+use cordis_package_sdk::services::http::HttpStreamFinishRequest;
+use cordis_package_sdk::services::http::HttpStreamOpenRequest;
+use cordis_package_sdk::services::http::HttpStreamOpenResponse;
+use cordis_package_sdk::services::http::HttpStreamReadRequest;
+use cordis_package_sdk::services::http::HttpStreamReadResponse;
+use cordis_package_sdk::services::http::HttpStreamRequestOpenRequest;
+use cordis_package_sdk::services::http::HttpStreamRequestOpenResponse;
+use cordis_package_sdk::services::http::HttpStreamWriteRequest;
+use cordis_package_sdk::services::http::HttpStreamWriteResponse;
+use cordis_package_wasm::{OutboundHostMatcher, WasmResourceLimits, WasmRpcCallerContext, decode_postcard, encode_postcard};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -355,9 +363,12 @@ async fn http_bridge_enforces_stream_quota_owner_isolation_and_fiber_disposal() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_bridge_streams_over_1mib_inbound_response_from_wasm_plugin() {
   use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
-  use cordis_package_wasm::{
-    HttpStreamChunkResponse, HttpStreamRouteCloseResponse, HttpStreamRouteResponse, RegisterRouteRequest, SERVICE_SERVER, WasmPluginConfig, WasmPluginLoader, WasmTrustPolicy,
-  };
+  use cordis_package_sdk::SERVICE_SERVER;
+  use cordis_package_sdk::services::server::HttpStreamChunkResponse;
+  use cordis_package_sdk::services::server::HttpStreamRouteCloseResponse;
+  use cordis_package_sdk::services::server::HttpStreamRouteResponse;
+  use cordis_package_sdk::services::server::RegisterRouteRequest;
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmTrustPolicy};
   use cordis_server::{Server, ServerConfig};
 
   const CHUNK_LEN: usize = 32 * 1024; // 32 KiB per chunk (fits well inside 64 KiB max_payload_bytes)
@@ -528,8 +539,12 @@ async fn server_bridge_streams_over_1mib_inbound_response_from_wasm_plugin() {
 
   let limits = WasmResourceLimits { max_payload_bytes: MAX_PAYLOAD, ..WasmResourceLimits::default() };
   let loader = WasmPluginLoader::new(limits).expect("create loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-  let compiled = loader.compile_bytes_async("streaming-route-plugin", wasm).await.expect("compile wasm");
-  let comp = loader.into_component(compiled, Inject::from_names([SERVICE_SERVER]));
+  let compiled = loader
+    .compile(cordis_package_wasm::WasmSource::Bytes { name: ("streaming-route-plugin").into(), bytes: (wasm) }, cordis_package_wasm::CompileOptions::default())
+    .await
+    .map(|o| o.unwrap())
+    .expect("compile wasm");
+  let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Inject::from_names([SERVICE_SERVER]), ..cordis_package_wasm::ComponentOptions::default() }).unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount plugin");
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
@@ -603,7 +618,10 @@ async fn http_bridge_repeated_stream_open_close_cycles_and_fiber_disposal() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_bridge_unregister_detaches_disposer_and_reattach_prunes_stale_routes() {
   use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
-  use cordis_package_wasm::{RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse};
+  use cordis_package_sdk::services::server::RegisterRouteRequest;
+  use cordis_package_sdk::services::server::RegisterRouteResponse;
+  use cordis_package_sdk::services::server::UnregisterRouteRequest;
+  use cordis_package_sdk::services::server::UnregisterRouteResponse;
   use cordis_server::{Server, ServerConfig};
 
   let registry = ServerRouteRegistry::new();
@@ -679,9 +697,12 @@ async fn server_bridge_unregister_detaches_disposer_and_reattach_prunes_stale_ro
 #[tokio::test]
 async fn server_bridge_calls_stream_close_on_host_abort_but_not_guest_eof() {
   use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
-  use cordis_package_wasm::{
-    HttpStreamChunkResponse, HttpStreamRouteCloseResponse, HttpStreamRouteResponse, RegisterRouteRequest, SERVICE_SERVER, WasmPluginConfig, WasmPluginLoader, WasmRpcService, WasmTrustPolicy,
-  };
+  use cordis_package_sdk::SERVICE_SERVER;
+  use cordis_package_sdk::services::server::HttpStreamChunkResponse;
+  use cordis_package_sdk::services::server::HttpStreamRouteCloseResponse;
+  use cordis_package_sdk::services::server::HttpStreamRouteResponse;
+  use cordis_package_sdk::services::server::RegisterRouteRequest;
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmRpcService, WasmTrustPolicy};
   use cordis_server::{Server, ServerConfig};
   use std::sync::atomic::{AtomicUsize, Ordering};
   use tokio::sync::Notify;
@@ -854,8 +875,14 @@ async fn server_bridge_calls_stream_close_on_host_abort_but_not_guest_eof() {
     ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(registry.clone()))).unwrap();
 
     let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_inject([SERVICE_SERVER, "probe"]);
-    let compiled = loader.compile_bytes_async("streaming-abort-test", wasm_bytes).await.unwrap();
-    let component = loader.into_component(compiled, cordis_core::Inject::from([SERVICE_SERVER, "probe"]));
+    let compiled = loader
+      .compile(cordis_package_wasm::WasmSource::Bytes { name: ("streaming-abort-test").into(), bytes: (wasm_bytes) }, cordis_package_wasm::CompileOptions::default())
+      .await
+      .map(|o| o.unwrap())
+      .unwrap();
+    let component = loader
+      .into_component(compiled, cordis_package_wasm::ComponentOptions { inject: cordis_core::Inject::from([SERVICE_SERVER, "probe"]), ..cordis_package_wasm::ComponentOptions::default() })
+      .unwrap();
     let fiber = ctx.components().use_component_with(component, Arc::new(WasmPluginConfig::default()), cordis_core::FiberOptions::default()).unwrap();
     fiber.settle().await;
 
@@ -890,7 +917,11 @@ async fn server_bridge_calls_stream_close_on_host_abort_but_not_guest_eof() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wasm_server_routes_preserve_multi_value_headers_for_buffered_and_streaming() {
   use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
-  use cordis_package_wasm::{HttpResponseEnvelope, HttpStreamRouteResponse, RegisterRouteRequest, SERVICE_SERVER, WasmPluginConfig, WasmPluginLoader, WasmTrustPolicy};
+  use cordis_package_sdk::SERVICE_SERVER;
+  use cordis_package_sdk::services::server::HttpResponseEnvelope;
+  use cordis_package_sdk::services::server::HttpStreamRouteResponse;
+  use cordis_package_sdk::services::server::RegisterRouteRequest;
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmTrustPolicy};
   use cordis_server::{Server, ServerConfig};
 
   fn wat_bytes(b: &[u8]) -> String {
@@ -1007,8 +1038,13 @@ async fn wasm_server_routes_preserve_multi_value_headers_for_buffered_and_stream
     ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(registry.clone()))).unwrap();
 
     let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_inject([SERVICE_SERVER]);
-    let compiled = loader.compile_bytes_async("multi-header-test", wasm_bytes).await.unwrap();
-    let component = loader.into_component(compiled, cordis_core::Inject::from([SERVICE_SERVER]));
+    let compiled = loader
+      .compile(cordis_package_wasm::WasmSource::Bytes { name: ("multi-header-test").into(), bytes: (wasm_bytes) }, cordis_package_wasm::CompileOptions::default())
+      .await
+      .map(|o| o.unwrap())
+      .unwrap();
+    let component =
+      loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: cordis_core::Inject::from([SERVICE_SERVER]), ..cordis_package_wasm::ComponentOptions::default() }).unwrap();
     let fiber = ctx.components().use_component_with(component, Arc::new(WasmPluginConfig::default()), cordis_core::FiberOptions::default()).unwrap();
     fiber.settle().await;
 

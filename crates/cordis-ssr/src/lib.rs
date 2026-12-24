@@ -7,8 +7,95 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits};
-use cordis_package_wasm::wire::services::http::{is_valid_http_field_value, is_valid_http_token};
-pub use cordis_package_wasm::wire::services::ssr::{FragmentBody, FragmentRequest, FragmentResponse, HeadElement, HtmlNode};
+
+#[inline]
+fn is_valid_http_token(s: &str) -> bool {
+  !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
+}
+
+#[inline]
+fn is_valid_http_field_value(value: &str) -> bool {
+  value.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HeadElement {
+  Meta { name: String, content: String },
+  Link { rel: String, href: String },
+  Style(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HtmlNode {
+  Text(String),
+  Element { tag: String, attrs: Vec<(String, String)>, children: Vec<HtmlNode> },
+}
+
+impl HtmlNode {
+  pub fn text(s: impl Into<String>) -> Self {
+    Self::Text(s.into())
+  }
+
+  pub fn element(tag: impl Into<String>) -> Self {
+    Self::Element { tag: tag.into(), attrs: Vec::new(), children: Vec::new() }
+  }
+
+  pub fn attr(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+    if let Self::Element { ref mut attrs, .. } = self {
+      attrs.push((name.into(), value.into()));
+    }
+    self
+  }
+
+  pub fn child(mut self, child: impl Into<Self>) -> Self {
+    if let Self::Element { ref mut children, .. } = self {
+      children.push(child.into());
+    }
+    self
+  }
+
+  pub fn children(mut self, items: impl IntoIterator<Item = impl Into<Self>>) -> Self {
+    if let Self::Element { ref mut children, .. } = self {
+      children.extend(items.into_iter().map(Into::into));
+    }
+    self
+  }
+}
+
+impl From<String> for HtmlNode {
+  fn from(s: String) -> Self {
+    Self::Text(s)
+  }
+}
+
+impl From<&str> for HtmlNode {
+  fn from(s: &str) -> Self {
+    Self::Text(s.to_owned())
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FragmentBody {
+  Text(String),
+  Nodes(Vec<HtmlNode>),
+  Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FragmentRequest {
+  pub slot_id: u64,
+  pub plugin: String,
+  pub fragment: String,
+  pub path: String,
+  pub props: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FragmentResponse {
+  pub slot_id: u64,
+  pub head: Vec<HeadElement>,
+  pub body: FragmentBody,
+}
 use futures_util::{
   FutureExt,
   future::BoxFuture,

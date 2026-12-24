@@ -15,7 +15,8 @@ pub use intercept::{FsIntercept, FsInterceptRule, FsPermissionSet, FsPolicy};
 pub use local::LocalFs;
 #[cfg(not(target_arch = "wasm32"))]
 pub use local::safe_open::{
-  self, SafeOpenOptions, create_dir_all_leaf_nofollow, create_dir_all_nofollow, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow, open_file_nofollow_in, open_file_nofollow_in_dir,
+  self, CapDir, SafeOpenOptions, create_dir_all_leaf_nofollow, create_dir_all_nofollow, is_symlink_io_error, open_dir_leaf_nofollow, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow,
+  open_file_nofollow_in, open_file_nofollow_in_dir,
 };
 #[cfg(feature = "memory")]
 pub use memory::{MemoryFs, MemoryTree};

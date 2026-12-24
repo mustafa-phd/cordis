@@ -34,14 +34,32 @@ async fn isolates_trapping_and_infinite_loop_plugins_while_sibling_keeps_running
   let ok_bytes = encode_postcard(&"healthy-sibling").unwrap();
   let sibling_wasm = common::build_static_plugin_wasm(&ok_bytes, &ok_bytes);
   let sibling_observer = WasmPluginObserver::new();
-  let sibling_comp = loader.into_component_with_observer(loader.compile_bytes_async("healthy-sibling", sibling_wasm).await.unwrap(), Inject::empty(), Some(sibling_observer.clone()));
+  let sibling_comp = loader
+    .into_component(
+      loader
+        .compile(cordis_package_wasm::WasmSource::Bytes { name: ("healthy-sibling").into(), bytes: (sibling_wasm) }, cordis_package_wasm::CompileOptions::default())
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(sibling_observer.clone()) },
+    )
+    .unwrap();
   let sibling_fiber = ctx.components().use_component_with(sibling_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(sibling_fiber.settle().await, FiberSnapshot::Active);
   assert_eq!(sibling_fiber.state(), FiberState::Active);
 
   // 2. Trapping plugin (`unreachable`).
   let trap_wasm = common::build_trapping_plugin_wasm();
-  let trap_comp = loader.into_component(loader.compile_bytes_async("trapping-plugin", trap_wasm).await.unwrap(), Inject::empty());
+  let trap_comp = loader
+    .into_component(
+      loader
+        .compile(cordis_package_wasm::WasmSource::Bytes { name: ("trapping-plugin").into(), bytes: (trap_wasm) }, cordis_package_wasm::CompileOptions::default())
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() },
+    )
+    .unwrap();
   let trap_fiber = ctx.components().use_component_with(trap_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   let trap_snapshot = trap_fiber.settle().await;
   assert_eq!(trap_fiber.state(), FiberState::Failed);
@@ -53,7 +71,16 @@ async fn isolates_trapping_and_infinite_loop_plugins_while_sibling_keeps_running
 
   // 3. Infinite-loop plugin (fuel exhaustion).
   let loop_wasm = common::build_infinite_loop_plugin_wasm();
-  let loop_comp = loader.into_component(loader.compile_bytes_async("infinite-loop-plugin", loop_wasm).await.unwrap(), Inject::empty());
+  let loop_comp = loader
+    .into_component(
+      loader
+        .compile(cordis_package_wasm::WasmSource::Bytes { name: ("infinite-loop-plugin").into(), bytes: (loop_wasm) }, cordis_package_wasm::CompileOptions::default())
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() },
+    )
+    .unwrap();
   let loop_fiber = ctx.components().use_component_with(loop_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   let loop_snapshot = loop_fiber.settle().await;
   assert_eq!(loop_fiber.state(), FiberState::Failed);
@@ -68,7 +95,16 @@ async fn isolates_trapping_and_infinite_loop_plugins_while_sibling_keeps_running
 
   // 4. Memory-bomb plugin (`StoreLimits` violation).
   let mem_wasm = common::build_memory_bomb_plugin_wasm(64); // 64 pages = 4 MiB > 512 KiB limit
-  let mem_comp = loader.into_component(loader.compile_bytes_async("memory-bomb-plugin", mem_wasm).await.unwrap(), Inject::empty());
+  let mem_comp = loader
+    .into_component(
+      loader
+        .compile(cordis_package_wasm::WasmSource::Bytes { name: ("memory-bomb-plugin").into(), bytes: (mem_wasm) }, cordis_package_wasm::CompileOptions::default())
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() },
+    )
+    .unwrap();
   let mem_fiber = ctx.components().use_component_with(mem_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   let mem_snapshot = mem_fiber.settle().await;
   assert_eq!(mem_fiber.state(), FiberState::Failed);
@@ -155,7 +191,12 @@ async fn isolates_epoch_abort_between_concurrent_plugins_and_runs_dispose() {
   // Plugin A: enters an infinite loop in `on-event` and reports `dispose()` via host RPC.
   let spin_wasm = common::build_spin_and_dispose_tracker_plugin_wasm("ready", "dispose_tracker");
   let spin_observer = WasmPluginObserver::new();
-  let spin_comp = loader.into_component_with_observer(loader.compile_bytes_async("spinner", spin_wasm).await.unwrap(), Inject::from(["ready", "dispose_tracker"]), Some(spin_observer.clone()));
+  let spin_comp = loader
+    .into_component(
+      loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("spinner").into(), bytes: (spin_wasm) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::from(["ready", "dispose_tracker"]), manifest: None, observer: Some(spin_observer.clone()) },
+    )
+    .unwrap();
   let spin_fiber = ctx.components().use_component_with(spin_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(spin_fiber.settle().await, FiberSnapshot::Active);
 
@@ -163,8 +204,16 @@ async fn isolates_epoch_abort_between_concurrent_plugins_and_runs_dispose() {
   let sibling_reply = encode_postcard(&"sibling-survived").unwrap();
   let sibling_wasm = common::build_gated_loop_plugin_wasm("gate", "dispose_tracker", 10_000, &sibling_reply);
   let sibling_observer = WasmPluginObserver::new();
-  let sibling_comp =
-    loader.into_component_with_observer(loader.compile_bytes_async("healthy-sibling", sibling_wasm).await.unwrap(), Inject::from(["gate", "dispose_tracker"]), Some(sibling_observer.clone()));
+  let sibling_comp = loader
+    .into_component(
+      loader
+        .compile(cordis_package_wasm::WasmSource::Bytes { name: ("healthy-sibling").into(), bytes: (sibling_wasm) }, cordis_package_wasm::CompileOptions::default())
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::from(["gate", "dispose_tracker"]), manifest: None, observer: Some(sibling_observer.clone()) },
+    )
+    .unwrap();
   let sibling_fiber = ctx.components().use_component_with(sibling_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(sibling_fiber.settle().await, FiberSnapshot::Active);
 
@@ -216,13 +265,27 @@ async fn enforces_epoch_tick_interval_timeout_without_fuel_limit() {
   let ok_bytes = encode_postcard(&"fast-ok").unwrap();
   let ok_wasm = common::build_static_plugin_wasm(&ok_bytes, &ok_bytes);
   let ok_observer = WasmPluginObserver::new();
-  let ok_comp = loader.into_component_with_observer(loader.compile_bytes_async("fast-plugin", ok_wasm).await.unwrap(), Inject::empty(), Some(ok_observer.clone()));
+  let ok_comp = loader
+    .into_component(
+      loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("fast-plugin").into(), bytes: (ok_wasm) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(ok_observer.clone()) },
+    )
+    .unwrap();
   let ok_fiber = ctx.components().use_component_with(ok_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(ok_fiber.settle().await, FiberSnapshot::Active);
 
   // Infinite-loop plugin with no fuel limit must be interrupted by `epoch_tick_interval`.
   let loop_wasm = common::build_infinite_loop_plugin_wasm();
-  let loop_comp = loader.into_component(loader.compile_bytes_async("epoch-timeout-loop", loop_wasm).await.unwrap(), Inject::empty());
+  let loop_comp = loader
+    .into_component(
+      loader
+        .compile(cordis_package_wasm::WasmSource::Bytes { name: ("epoch-timeout-loop").into(), bytes: (loop_wasm) }, cordis_package_wasm::CompileOptions::default())
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() },
+    )
+    .unwrap();
   let loop_fiber = ctx.components().use_component_with(loop_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
 
   let snapshot = tokio::time::timeout(Duration::from_secs(5), loop_fiber.settle()).await.expect("epoch_tick_interval ticker did not interrupt infinite-loop plugin");
@@ -248,12 +311,26 @@ async fn enforces_stack_overflow_limit_while_sibling_keeps_running() {
   let ok_bytes = encode_postcard(&"stack-sibling").unwrap();
   let sibling_wasm = common::build_static_plugin_wasm(&ok_bytes, &ok_bytes);
   let sibling_observer = WasmPluginObserver::new();
-  let sibling_comp = loader.into_component_with_observer(loader.compile_bytes_async("sibling", sibling_wasm).await.unwrap(), Inject::empty(), Some(sibling_observer.clone()));
+  let sibling_comp = loader
+    .into_component(
+      loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("sibling").into(), bytes: (sibling_wasm) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(sibling_observer.clone()) },
+    )
+    .unwrap();
   let sibling_fiber = ctx.components().use_component_with(sibling_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(sibling_fiber.settle().await, FiberSnapshot::Active);
 
   let overflow_wasm = common::build_stack_overflow_plugin_wasm();
-  let overflow_comp = loader.into_component(loader.compile_bytes_async("stack-overflow", overflow_wasm).await.unwrap(), Inject::empty());
+  let overflow_comp = loader
+    .into_component(
+      loader
+        .compile(cordis_package_wasm::WasmSource::Bytes { name: ("stack-overflow").into(), bytes: (overflow_wasm) }, cordis_package_wasm::CompileOptions::default())
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() },
+    )
+    .unwrap();
   let overflow_fiber = ctx.components().use_component_with(overflow_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   let snapshot = overflow_fiber.settle().await;
   assert_eq!(overflow_fiber.state(), FiberState::Failed);
@@ -283,8 +360,9 @@ async fn default_epoch_ticker_interrupts_runaway_plugin_without_manual_configura
 
   let ctx = Context::new();
   let wasm = common::build_infinite_loop_plugin_wasm();
-  let compiled = loader.compile_bytes_async("default-epoch-loop", wasm).await.unwrap();
-  let comp = loader.into_component(compiled, Inject::empty());
+  let compiled =
+    loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("default-epoch-loop").into(), bytes: (wasm) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap();
+  let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() }).unwrap();
 
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
 
@@ -331,7 +409,16 @@ async fn cooperative_yields_allow_sibling_progress_under_epoch_ticking() {
   let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
   let loop_wasm = common::build_infinite_loop_plugin_wasm();
-  let loop_comp = loader.into_component(loader.compile_bytes_async("epoch-yield-loop", loop_wasm).await.unwrap(), Inject::empty());
+  let loop_comp = loader
+    .into_component(
+      loader
+        .compile(cordis_package_wasm::WasmSource::Bytes { name: ("epoch-yield-loop").into(), bytes: (loop_wasm) }, cordis_package_wasm::CompileOptions::default())
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() },
+    )
+    .unwrap();
 
   let guest_done = Arc::new(AtomicBool::new(false));
   let sibling_ticks = Arc::new(AtomicUsize::new(0));
@@ -367,7 +454,16 @@ async fn cooperative_yields_allow_sibling_progress_in_fuel_only_mode() {
     let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
     let loop_wasm = common::build_infinite_loop_plugin_wasm();
-    let loop_comp = loader.into_component(loader.compile_bytes_async("fuel-yield-loop", loop_wasm).await.unwrap(), Inject::empty());
+    let loop_comp = loader
+      .into_component(
+        loader
+          .compile(cordis_package_wasm::WasmSource::Bytes { name: ("fuel-yield-loop").into(), bytes: (loop_wasm) }, cordis_package_wasm::CompileOptions::default())
+          .await
+          .map(|o| o.unwrap())
+          .unwrap(),
+        cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() },
+      )
+      .unwrap();
 
     let guest_done = Arc::new(AtomicBool::new(false));
     let sibling_ticks = Arc::new(AtomicUsize::new(0));
@@ -419,7 +515,12 @@ async fn enforces_event_hop_limit_and_prevents_infinite_bounce() {
 
   let wasm = common::build_event_bounce_plugin_wasm("topic:bounce", "recorder");
   let observer = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(loader.compile_bytes_async("bouncer", wasm).await.unwrap(), Inject::from(["recorder"]), Some(observer.clone()));
+  let comp = loader
+    .into_component(
+      loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("bouncer").into(), bytes: (wasm) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::from(["recorder"]), manifest: None, observer: Some(observer.clone()) },
+    )
+    .unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
@@ -471,16 +572,35 @@ async fn enforces_payload_size_limits_across_service_and_events() {
 
   // 1. host.call accepts 64 bytes and rejects 65 bytes.
   let svc_wasm_ok = common::build_service_calling_plugin_wasm_with_payload("echo", "echo", &[b'a'; 64], None);
-  let svc_compiled_ok = loader.compile_bytes_async("svc-payload-ok", svc_wasm_ok).await.unwrap();
+  let svc_compiled_ok =
+    loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("svc-payload-ok").into(), bytes: (svc_wasm_ok) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap();
 
-  let ok_svc = ctx.components().use_component_with(loader.into_component(svc_compiled_ok, Inject::from(["echo"])), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  let ok_svc = ctx
+    .components()
+    .use_component_with(
+      loader.into_component(svc_compiled_ok, cordis_package_wasm::ComponentOptions { inject: Inject::from(["echo"]), ..cordis_package_wasm::ComponentOptions::default() }).unwrap(),
+      Arc::new(WasmPluginConfig::empty()),
+      FiberOptions::default(),
+    )
+    .unwrap();
   assert_eq!(ok_svc.settle().await, FiberSnapshot::Active);
   ok_svc.dispose().await.unwrap();
 
   let svc_wasm_bad = common::build_service_calling_plugin_wasm_with_payload("echo", "echo", &[b'a'; 65], None);
-  let svc_compiled_bad = loader.compile_bytes_async("svc-payload-bad", svc_wasm_bad).await.unwrap();
+  let svc_compiled_bad = loader
+    .compile(cordis_package_wasm::WasmSource::Bytes { name: ("svc-payload-bad").into(), bytes: (svc_wasm_bad) }, cordis_package_wasm::CompileOptions::default())
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
 
-  let bad_svc = ctx.components().use_component_with(loader.into_component(svc_compiled_bad, Inject::from(["echo"])), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  let bad_svc = ctx
+    .components()
+    .use_component_with(
+      loader.into_component(svc_compiled_bad, cordis_package_wasm::ComponentOptions { inject: Inject::from(["echo"]), ..cordis_package_wasm::ComponentOptions::default() }).unwrap(),
+      Arc::new(WasmPluginConfig::empty()),
+      FiberOptions::default(),
+    )
+    .unwrap();
   match bad_svc.settle().await {
     FiberSnapshot::Failed { reason } => assert!(reason.contains("payload size 65 exceeds maximum allowed 64 bytes"), "unexpected host.call error: {reason}"),
     other => panic!("expected Failed snapshot for oversized host.call, got {other:?}"),
@@ -488,17 +608,39 @@ async fn enforces_payload_size_limits_across_service_and_events() {
 
   // 2. host.emit accepts 64 bytes and drops + warns on 65 bytes.
   let emit_wasm_ok = common::build_event_emit_plugin_wasm_with_payload("topic:payload", &[b'b'; 64]);
-  let emit_compiled_ok = loader.compile_bytes_async("emit-payload-ok", emit_wasm_ok).await.unwrap();
+  let emit_compiled_ok = loader
+    .compile(cordis_package_wasm::WasmSource::Bytes { name: ("emit-payload-ok").into(), bytes: (emit_wasm_ok) }, cordis_package_wasm::CompileOptions::default())
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
 
-  let ok_emit = ctx.components().use_component_with(loader.into_component(emit_compiled_ok, Inject::empty()), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  let ok_emit = ctx
+    .components()
+    .use_component_with(
+      loader.into_component(emit_compiled_ok, cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() }).unwrap(),
+      Arc::new(WasmPluginConfig::empty()),
+      FiberOptions::default(),
+    )
+    .unwrap();
   assert_eq!(ok_emit.settle().await, FiberSnapshot::Active);
   assert!(warnings.lock().unwrap().is_empty(), "64-byte emit must not warn");
   ok_emit.dispose().await.unwrap();
 
   let emit_wasm_bad = common::build_event_emit_plugin_wasm_with_payload("topic:payload", &[b'b'; 65]);
-  let emit_compiled_bad = loader.compile_bytes_async("emit-payload-bad", emit_wasm_bad).await.unwrap();
+  let emit_compiled_bad = loader
+    .compile(cordis_package_wasm::WasmSource::Bytes { name: ("emit-payload-bad").into(), bytes: (emit_wasm_bad) }, cordis_package_wasm::CompileOptions::default())
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
 
-  let bad_emit = ctx.components().use_component_with(loader.into_component(emit_compiled_bad, Inject::empty()), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  let bad_emit = ctx
+    .components()
+    .use_component_with(
+      loader.into_component(emit_compiled_bad, cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() }).unwrap(),
+      Arc::new(WasmPluginConfig::empty()),
+      FiberOptions::default(),
+    )
+    .unwrap();
   assert_eq!(bad_emit.settle().await, FiberSnapshot::Active);
   let logged = warnings.lock().unwrap().clone();
   assert!(logged.iter().any(|m| m.contains("payload size 65 exceeds maximum allowed 64 bytes")), "expected oversized emit warning, got: {logged:?}");
@@ -526,7 +668,16 @@ async fn enforces_subscription_cap_and_deny_by_default_event_gating() {
   let denied_sub = ctx
     .components()
     .use_component_with(
-      default_loader.into_component(default_loader.compile_bytes_async("denied-sub", sub_wasm).await.unwrap(), Inject::empty()),
+      default_loader
+        .into_component(
+          default_loader
+            .compile(cordis_package_wasm::WasmSource::Bytes { name: ("denied-sub").into(), bytes: (sub_wasm) }, cordis_package_wasm::CompileOptions::default())
+            .await
+            .map(|o| o.unwrap())
+            .unwrap(),
+          cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() },
+        )
+        .unwrap(),
       Arc::new(WasmPluginConfig::empty()),
       FiberOptions::default(),
     )
@@ -540,7 +691,16 @@ async fn enforces_subscription_cap_and_deny_by_default_event_gating() {
   let denied_emit = ctx
     .components()
     .use_component_with(
-      default_loader.into_component(default_loader.compile_bytes_async("denied-emit", emit_wasm).await.unwrap(), Inject::empty()),
+      default_loader
+        .into_component(
+          default_loader
+            .compile(cordis_package_wasm::WasmSource::Bytes { name: ("denied-emit").into(), bytes: (emit_wasm) }, cordis_package_wasm::CompileOptions::default())
+            .await
+            .map(|o| o.unwrap())
+            .unwrap(),
+          cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() },
+        )
+        .unwrap(),
       Arc::new(WasmPluginConfig::empty()),
       FiberOptions::default(),
     )
@@ -559,7 +719,16 @@ async fn enforces_subscription_cap_and_deny_by_default_event_gating() {
   let ok_sub = ctx
     .components()
     .use_component_with(
-      capped_loader.into_component(capped_loader.compile_bytes_async("sub-3", ok_sub_wasm).await.unwrap(), Inject::empty()),
+      capped_loader
+        .into_component(
+          capped_loader
+            .compile(cordis_package_wasm::WasmSource::Bytes { name: ("sub-3").into(), bytes: (ok_sub_wasm) }, cordis_package_wasm::CompileOptions::default())
+            .await
+            .map(|o| o.unwrap())
+            .unwrap(),
+          cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() },
+        )
+        .unwrap(),
       Arc::new(WasmPluginConfig::empty()),
       FiberOptions::default(),
     )
@@ -571,7 +740,16 @@ async fn enforces_subscription_cap_and_deny_by_default_event_gating() {
   let over_sub = ctx
     .components()
     .use_component_with(
-      capped_loader.into_component(capped_loader.compile_bytes_async("sub-4", over_sub_wasm).await.unwrap(), Inject::empty()),
+      capped_loader
+        .into_component(
+          capped_loader
+            .compile(cordis_package_wasm::WasmSource::Bytes { name: ("sub-4").into(), bytes: (over_sub_wasm) }, cordis_package_wasm::CompileOptions::default())
+            .await
+            .map(|o| o.unwrap())
+            .unwrap(),
+          cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() },
+        )
+        .unwrap(),
       Arc::new(WasmPluginConfig::empty()),
       FiberOptions::default(),
     )
@@ -590,7 +768,12 @@ async fn preserves_wasmtime_error_source_and_structured_event_trap_context() {
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
   // 1. Compilation error carries plugin name, Compile stage, and `Error::source() == Some`.
-  let compile_err = loader.compile_bytes_async("bad-compile", b"\0asm\x0d\x00\x01\x00invalid".to_vec()).await.err().expect("expected compilation failure");
+  let compile_err = loader
+    .compile(cordis_package_wasm::WasmSource::Bytes { name: ("bad-compile").into(), bytes: (b"\0asm\x0d\x00\x01\x00invalid".to_vec()) }, cordis_package_wasm::CompileOptions::default())
+    .await
+    .map(|o| o.unwrap())
+    .err()
+    .expect("expected compilation failure");
   assert_eq!(compile_err.plugin_name(), Some("bad-compile"));
   assert_eq!(compile_err.stage(), Some(WasmLifecycleStage::Compile));
   assert!(compile_err.is_wasmtime());
@@ -602,7 +785,12 @@ async fn preserves_wasmtime_error_source_and_structured_event_trap_context() {
   let ctx = Context::new();
   let trap_wasm = common::build_trapping_event_plugin_wasm();
   let observer = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(loader.compile_bytes_async("event-trapper", trap_wasm).await.unwrap(), Inject::empty(), Some(observer.clone()));
+  let comp = loader
+    .into_component(
+      loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("event-trapper").into(), bytes: (trap_wasm) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(observer.clone()) },
+    )
+    .unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
@@ -663,7 +851,12 @@ async fn tracks_event_queue_overflow_drops_via_observer_counter_and_callback() {
   });
 
   let wasm = common::build_event_pubsub_plugin_wasm("topic:burst", "blocker");
-  let comp = loader.into_component_with_observer(loader.compile_bytes_async("burst-sub", wasm).await.unwrap(), Inject::from(["blocker"]), Some(observer.clone()));
+  let comp = loader
+    .into_component(
+      loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("burst-sub").into(), bytes: (wasm) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::from(["blocker"]), manifest: None, observer: Some(observer.clone()) },
+    )
+    .unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
@@ -734,7 +927,12 @@ async fn surfaces_async_delivery_traps_and_guest_errors_while_keeping_plugin_res
   let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events(["topic:test"]);
 
   let wasm = common::build_subscribed_conditional_trap_plugin_wasm("topic:test", "delivery_rec");
-  let comp = loader.into_component_with_observer(loader.compile_bytes_async("faulty-delivery", wasm).await.unwrap(), Inject::from(["delivery_rec"]), Some(observer.clone()));
+  let comp = loader
+    .into_component(
+      loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("faulty-delivery").into(), bytes: (wasm) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::from(["delivery_rec"]), manifest: None, observer: Some(observer.clone()) },
+    )
+    .unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
@@ -802,7 +1000,12 @@ async fn pooled_plugin_subscriptions_survive_single_slot_trap_and_deduplicate_ac
 
   let wasm = common::build_subscribed_conditional_trap_plugin_wasm("topic:resilient", "recorder");
   let observer = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(loader.compile_bytes_async("resilient-pool", wasm).await.unwrap(), Inject::from_names(["recorder"]), Some(observer.clone()));
+  let comp = loader
+    .into_component(
+      loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("resilient-pool").into(), bytes: (wasm) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::from_names(["recorder"]), manifest: None, observer: Some(observer.clone()) },
+    )
+    .unwrap();
 
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
@@ -1026,9 +1229,10 @@ async fn forwards_wasi_stdout_and_stderr_to_log_sink_without_reemitting_on_poole
   let loader = WasmPluginLoader::with_defaults().expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_log_sink(sink.sink());
 
   let wasm = build_wasi_stdio_plugin(b"init-out-1\ninit-out-2\n", b"init-err-1\n", false, b"event-out\n", b"event-err\n", false, b"", false, b"dispose-err\n", false);
-  let compiled = loader.compile_bytes_async("stdio-plugin", wasm).await.expect("compile");
+  let compiled =
+    loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("stdio-plugin").into(), bytes: (wasm) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).expect("compile");
   let observer = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
+  let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(observer.clone()) }).unwrap();
 
   let ctx = Context::new();
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount");
@@ -1072,7 +1276,16 @@ async fn attaches_stderr_excerpt_on_traps_across_apply_event_call_and_dispose() 
   // 1. Trap in `apply` attaches stderr excerpt to the fiber error message.
   let init_trap_wasm = build_wasi_stdio_plugin(b"", b"panicked at init: boom-init\n", true, b"", b"", false, b"", false, b"", false);
   let ctx = Context::new();
-  let comp = loader.into_component(loader.compile_bytes_async("init-trapper", init_trap_wasm).await.unwrap(), Inject::empty());
+  let comp = loader
+    .into_component(
+      loader
+        .compile(cordis_package_wasm::WasmSource::Bytes { name: ("init-trapper").into(), bytes: (init_trap_wasm) }, cordis_package_wasm::CompileOptions::default())
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() },
+    )
+    .unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   let init_err = match fiber.settle().await {
     FiberSnapshot::Failed { reason } => reason,
@@ -1083,7 +1296,16 @@ async fn attaches_stderr_excerpt_on_traps_across_apply_event_call_and_dispose() 
   // 2. Trap in `on-event` attaches stderr excerpt to WasmHostError::stderr_excerpt() and Display.
   let event_trap_wasm = build_wasi_stdio_plugin(b"", b"", false, b"", b"panicked at on-event: boom-event\n", true, b"", false, b"", false);
   let observer = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(loader.compile_bytes_async("event-trapper", event_trap_wasm).await.unwrap(), Inject::empty(), Some(observer.clone()));
+  let comp = loader
+    .into_component(
+      loader
+        .compile(cordis_package_wasm::WasmSource::Bytes { name: ("event-trapper").into(), bytes: (event_trap_wasm) }, cordis_package_wasm::CompileOptions::default())
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(observer.clone()) },
+    )
+    .unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
   let handle = observer.latest_handle().expect("handle");
@@ -1097,7 +1319,16 @@ async fn attaches_stderr_excerpt_on_traps_across_apply_event_call_and_dispose() 
   // 3. Trap in `on-call` attaches stderr excerpt.
   let call_trap_wasm = build_wasi_stdio_plugin(b"", b"", false, b"", b"", false, b"panicked at on-call: boom-call\n", true, b"", false);
   let call_observer = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(loader.compile_bytes_async("call-trapper", call_trap_wasm).await.unwrap(), Inject::empty(), Some(call_observer.clone()));
+  let comp = loader
+    .into_component(
+      loader
+        .compile(cordis_package_wasm::WasmSource::Bytes { name: ("call-trapper").into(), bytes: (call_trap_wasm) }, cordis_package_wasm::CompileOptions::default())
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(call_observer.clone()) },
+    )
+    .unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
   let call_handle = call_observer.latest_handle().expect("call handle");
@@ -1122,7 +1353,16 @@ async fn attaches_stderr_excerpt_on_traps_across_apply_event_call_and_dispose() 
     .unwrap();
 
   let dispose_trap_wasm = build_wasi_stdio_plugin(b"", b"", false, b"", b"", false, b"", false, b"panicked at dispose: boom-dispose\n", true);
-  let comp = loader.into_component(loader.compile_bytes_async("dispose-trapper", dispose_trap_wasm).await.unwrap(), Inject::empty());
+  let comp = loader
+    .into_component(
+      loader
+        .compile(cordis_package_wasm::WasmSource::Bytes { name: ("dispose-trapper").into(), bytes: (dispose_trap_wasm) }, cordis_package_wasm::CompileOptions::default())
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() },
+    )
+    .unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
   fiber.dispose().await.unwrap();
@@ -1139,7 +1379,12 @@ async fn caps_stdio_buffers_and_truncates_utf8_safely_under_log_floods() {
   let flood = format!("err:{}", "🔥".repeat(25));
   let wasm = build_wasi_stdio_plugin(b"", b"", false, b"", flood.as_bytes(), true, b"", false, b"", false);
   let observer = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(loader.compile_bytes_async("flood-trapper", wasm).await.unwrap(), Inject::empty(), Some(observer.clone()));
+  let comp = loader
+    .into_component(
+      loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("flood-trapper").into(), bytes: (wasm) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(observer.clone()) },
+    )
+    .unwrap();
   let ctx = Context::new();
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
@@ -1312,7 +1557,12 @@ async fn pooled_plugin_exceeding_max_stdio_bytes_across_calls_never_closes_and_s
   let wasm = build_checked_stdio_pooled_plugin(stdout_line.as_bytes(), stderr_line.as_bytes(), b"panicked after 40KiB cumulative stdio\n");
 
   let observer = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(loader.compile_bytes_async("pooled-stdio-plugin", wasm).await.unwrap(), Inject::empty(), Some(observer.clone()));
+  let comp = loader
+    .into_component(
+      loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("pooled-stdio-plugin").into(), bytes: (wasm) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(observer.clone()) },
+    )
+    .unwrap();
   let ctx = Context::new();
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
@@ -1344,7 +1594,12 @@ async fn zero_max_stdio_bytes_discards_writes_without_closing_or_trapping() {
 
   let wasm = build_checked_stdio_pooled_plugin(b"discarded stdout line\n", b"discarded stderr line\n", b"discarded trap stderr\n");
   let observer = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(loader.compile_bytes_async("zero-stdio-plugin", wasm).await.unwrap(), Inject::empty(), Some(observer.clone()));
+  let comp = loader
+    .into_component(
+      loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("zero-stdio-plugin").into(), bytes: (wasm) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(observer.clone()) },
+    )
+    .unwrap();
   let ctx = Context::new();
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
@@ -1372,8 +1627,15 @@ async fn manifest_wasi_policy_enforces_stdio_mode_per_line_truncation_and_partia
   let wasm = build_wasi_stdio_plugin(init_stdout.as_bytes(), b"stderr-partial-no-newline", false, b"", b"", false, b"", false, b"", false);
 
   let manifest = WasmPluginManifest::new("line-trunc-plugin").with_wasi(WasmWasiPolicy::bounded_logger().with_max_stdio_line_bytes(16).with_max_stdio_buffer_bytes(128));
-  let compiled = loader.compile_bytes_with_manifest_async(&manifest, wasm.clone()).await.expect("compile");
-  let comp = loader.into_component_with_manifest(compiled, &manifest, None).expect("component");
+  let compiled = loader
+    .compile(
+      cordis_package_wasm::WasmSource::Bytes { name: manifest.name.clone(), bytes: (wasm.clone()) },
+      cordis_package_wasm::CompileOptions { manifest: Some(manifest.clone()), ..cordis_package_wasm::CompileOptions::default() },
+    )
+    .await
+    .map(|o| o.unwrap())
+    .expect("compile");
+  let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest.clone()), observer: None }).expect("component");
 
   let ctx = Context::new();
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount");
@@ -1394,8 +1656,16 @@ async fn manifest_wasi_policy_enforces_stdio_mode_per_line_truncation_and_partia
   let drop_sink = TestLogSink::new();
   let drop_loader = WasmPluginLoader::with_defaults().expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_log_sink(drop_sink.sink());
   let drop_manifest = WasmPluginManifest::new("drop-stdio-plugin").with_wasi(WasmWasiPolicy::new().with_stdio_mode(WasmWasiStdioMode::Drop));
-  let compiled_drop = drop_loader.compile_bytes_with_manifest_async(&drop_manifest, wasm).await.expect("compile");
-  let comp_drop = drop_loader.into_component_with_manifest(compiled_drop, &drop_manifest, None).expect("component");
+  let compiled_drop = drop_loader
+    .compile(
+      cordis_package_wasm::WasmSource::Bytes { name: drop_manifest.name.clone(), bytes: (wasm) },
+      cordis_package_wasm::CompileOptions { manifest: Some(drop_manifest.clone()), ..cordis_package_wasm::CompileOptions::default() },
+    )
+    .await
+    .map(|o| o.unwrap())
+    .expect("compile");
+  let comp_drop =
+    drop_loader.into_component(compiled_drop, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(drop_manifest.clone()), observer: None }).expect("component");
   let fiber_drop = ctx.components().use_component_with(comp_drop, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount");
   assert_eq!(fiber_drop.settle().await, FiberSnapshot::Active);
   assert!(drop_sink.snapshot().is_empty(), "Drop stdio mode must not forward stdout or stderr to log sink");
@@ -1525,8 +1795,19 @@ async fn manifest_wasi_policy_enforces_env_args_isolation_and_clock_policy() {
   let default_loader = WasmPluginLoader::with_defaults().expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned);
   let default_manifest = WasmPluginManifest::new("isolated-plugin");
   let obs1 = WasmPluginObserver::new();
-  let comp1 =
-    default_loader.into_component_with_manifest(default_loader.compile_bytes_with_manifest_async(&default_manifest, wasm.clone()).await.unwrap(), &default_manifest, Some(obs1.clone())).unwrap();
+  let comp1 = default_loader
+    .into_component(
+      default_loader
+        .compile(
+          cordis_package_wasm::WasmSource::Bytes { name: default_manifest.name.clone(), bytes: (wasm.clone()) },
+          cordis_package_wasm::CompileOptions { manifest: Some(default_manifest.clone()), ..cordis_package_wasm::CompileOptions::default() },
+        )
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(default_manifest.clone()), observer: Some(obs1.clone()) },
+    )
+    .unwrap();
   let f1 = ctx.components().use_component_with(comp1, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(f1.settle().await, FiberSnapshot::Active);
   let out1 = obs1.latest_handle().unwrap().call_service("probe", "run", Vec::new()).await.unwrap();
@@ -1545,8 +1826,19 @@ async fn manifest_wasi_policy_enforces_env_args_isolation_and_clock_policy() {
   let explicit_manifest = WasmPluginManifest::new("explicit-wasi-plugin")
     .with_wasi(WasmWasiPolicy::bounded_logger().with_env("APP_MODE", "staging").with_args(["--mode", "fast"]).with_wall_clock(true).with_monotonic_clock(true));
   let obs2 = WasmPluginObserver::new();
-  let comp2 =
-    clock_loader.into_component_with_manifest(clock_loader.compile_bytes_with_manifest_async(&explicit_manifest, wasm.clone()).await.unwrap(), &explicit_manifest, Some(obs2.clone())).unwrap();
+  let comp2 = clock_loader
+    .into_component(
+      clock_loader
+        .compile(
+          cordis_package_wasm::WasmSource::Bytes { name: explicit_manifest.name.clone(), bytes: (wasm.clone()) },
+          cordis_package_wasm::CompileOptions { manifest: Some(explicit_manifest.clone()), ..cordis_package_wasm::CompileOptions::default() },
+        )
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(explicit_manifest.clone()), observer: Some(obs2.clone()) },
+    )
+    .unwrap();
   let f2 = ctx.components().use_component_with(comp2, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(f2.settle().await, FiberSnapshot::Active);
   let out2 = obs2.latest_handle().unwrap().call_service("probe", "run", Vec::new()).await.unwrap();
@@ -1559,7 +1851,19 @@ async fn manifest_wasi_policy_enforces_env_args_isolation_and_clock_policy() {
 
   // 3. Manifest requesting clocks on a loader whose ceiling denies clocks still receives 0.
   let obs3 = WasmPluginObserver::new();
-  let comp3 = default_loader.into_component_with_manifest(default_loader.compile_bytes_with_manifest_async(&explicit_manifest, wasm).await.unwrap(), &explicit_manifest, Some(obs3.clone())).unwrap();
+  let comp3 = default_loader
+    .into_component(
+      default_loader
+        .compile(
+          cordis_package_wasm::WasmSource::Bytes { name: explicit_manifest.name.clone(), bytes: (wasm) },
+          cordis_package_wasm::CompileOptions { manifest: Some(explicit_manifest.clone()), ..cordis_package_wasm::CompileOptions::default() },
+        )
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(explicit_manifest.clone()), observer: Some(obs3.clone()) },
+    )
+    .unwrap();
   let f3 = ctx.components().use_component_with(comp3, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(f3.settle().await, FiberSnapshot::Active);
   let out3 = obs3.latest_handle().unwrap().call_service("probe", "run", Vec::new()).await.unwrap();
@@ -1588,7 +1892,10 @@ async fn selective_wasi_linker_rejects_filesystem_and_sockets_imports() {
 )
 "#;
   let fs_wasm = wat::parse_str(fs_wat).expect("valid fs-import component WAT");
-  assert!(loader.compile_bytes_async("raw-wasi-fs", fs_wasm).await.is_err(), "wasi:filesystem/* must not be linked");
+  assert!(
+    loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("raw-wasi-fs").into(), bytes: (fs_wasm) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).is_err(),
+    "wasi:filesystem/* must not be linked"
+  );
 
   let net_wat = r#"
 (component
@@ -1603,5 +1910,8 @@ async fn selective_wasi_linker_rejects_filesystem_and_sockets_imports() {
 )
 "#;
   let net_wasm = wat::parse_str(net_wat).expect("valid sockets-import component WAT");
-  assert!(loader.compile_bytes_async("raw-wasi-sockets", net_wasm).await.is_err(), "wasi:sockets/* must not be linked");
+  assert!(
+    loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("raw-wasi-sockets").into(), bytes: (net_wasm) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).is_err(),
+    "wasi:sockets/* must not be linked"
+  );
 }

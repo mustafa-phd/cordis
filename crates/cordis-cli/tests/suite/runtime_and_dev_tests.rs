@@ -16,7 +16,7 @@ use cordis_cli::{EnvLoadOptions, WorkerConfig};
 use cordis_integrity::MlDsa65Keypair;
 use cordis_logger::{LogValue, OutputFormat};
 #[cfg(feature = "hmr")]
-use cordis_package_wasm::{WasmPluginManifest, WasmSignatureEnvelope, WasmTrustPolicy};
+use cordis_package_wasm::{WasmPluginManifest, WasmTrustPolicy, encode_wasm_envelope, sign_wasm_artifact};
 #[cfg(feature = "hmr")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
@@ -199,19 +199,27 @@ async fn native_runtime_wires_trust_keys_unsigned_policy_and_hmr_policy() {
 
   assert_eq!(rt.wasm_loader().trust_policy(), WasmTrustPolicy::Strict);
   // Unsigned .wasm must be rejected by the runtime loader.
-  assert!(rt.wasm_loader().compile_file_async(&wasm_path).await.is_err(), "strict loader must reject unsigned .wasm");
+  assert!(
+    rt.wasm_loader().compile(cordis_package_wasm::WasmSource::File(std::path::PathBuf::from(&wasm_path)), cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).is_err(),
+    "strict loader must reject unsigned .wasm"
+  );
 
   // @cordisjs/hmr service registered in Context must enforce the same strict policy.
   let hmr =
     rt.ctx().get_named::<WasmHmr>("std:hmr").or_else(|| rt.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<WasmHmr>("std:hmr"))).expect("@cordisjs/hmr should register std:hmr");
   // Sign the artifact with the trusted key -> strict compile_file succeeds!
-  let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
-  let env = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("hello".into())).expect("sign wasm");
-  std::fs::write(&sig_path, env.to_postcard().unwrap()).unwrap();
+  let sig_path = cordis_package_wasm::wasm_signature_sidecar_path(&wasm_path);
+  let env = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("hello".into()), None).expect("sign wasm");
+  std::fs::write(&sig_path, encode_wasm_envelope(&env).unwrap()).unwrap();
 
-  let compiled = rt.wasm_loader().compile_file_async(&wasm_path).await.expect("strict loader should accept signed .wasm");
+  let compiled = rt
+    .wasm_loader()
+    .compile(cordis_package_wasm::WasmSource::File(std::path::PathBuf::from(&wasm_path)), cordis_package_wasm::CompileOptions::default())
+    .await
+    .map(|o| o.unwrap())
+    .expect("strict loader should accept signed .wasm");
   let man = WasmPluginManifest::new("hello");
-  let comp = rt.wasm_loader().into_component_with_manifest(compiled, &man, None).unwrap();
+  let comp = rt.wasm_loader().into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(man.clone()), observer: None }).unwrap();
   hmr.register(&wasm_path, comp, man, None).unwrap();
 
   // Remove the signature -> @cordisjs/hmr reload_path must reject unsigned reload under strict policy!
@@ -226,7 +234,7 @@ async fn native_runtime_wires_trust_keys_unsigned_policy_and_hmr_policy() {
   let svc2 = build_logger(&unsigned_cfg).unwrap();
   let rt2 = NativeRuntime::boot_with_env(&unsigned_cfg, &svc2.logger("cordis"), Some(&penv)).await.expect("boot unsigned runtime");
   assert_eq!(rt2.wasm_loader().trust_policy(), WasmTrustPolicy::AllowUnsigned);
-  assert!(rt2.wasm_loader().compile_file_async(&wasm_path).await.is_ok());
+  assert!(rt2.wasm_loader().compile(cordis_package_wasm::WasmSource::File(std::path::PathBuf::from(&wasm_path)), cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).is_ok());
   rt2.shutdown().await;
 }
 
@@ -1423,7 +1431,7 @@ async fn env_reload_replaces_std_env_atomically_without_empty_lookup_gap() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_dev_guards_ephemeral_keygen_and_rejects_unsigned_unselected_plugins() {
   use cordis_integrity::MlDsa65Keypair;
-  use cordis_package_wasm::WasmSignatureEnvelope;
+  use cordis_package_wasm::{encode_wasm_envelope, sign_wasm_artifact};
 
   let dir = TempDir::new("dev-signing-guard");
   let cfg_path = dir.path().join("cordis.yml");
@@ -1478,8 +1486,8 @@ async fn run_dev_guards_ephemeral_keygen_and_rejects_unsigned_unselected_plugins
   let kp = MlDsa65Keypair::generate().unwrap();
   let pk_path = dir.path().join("beta.ml-dsa-65.pk");
   std::fs::write(&pk_path, kp.public_key().to_bytes()).unwrap();
-  let env_b = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("beta".into())).unwrap();
-  std::fs::write(WasmSignatureEnvelope::sidecar_path_for(&out_b), env_b.to_postcard().unwrap()).unwrap();
+  let env_b = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("beta".into()), None).unwrap();
+  std::fs::write(cordis_package_wasm::wasm_signature_sidecar_path(&out_b), encode_wasm_envelope(&env_b).unwrap()).unwrap();
 
   let mut trusted_cfg = base_worker_config(cfg_path.clone());
   trusted_cfg.base_url = Some(dir.path().to_string_lossy().into_owned());
@@ -1511,7 +1519,7 @@ async fn run_dev_guards_ephemeral_keygen_and_rejects_unsigned_unselected_plugins
   assert_eq!(handle.await.unwrap().expect("clean shutdown"), 0);
 
   // 3. --skip-build with allow_unsigned_wasm=false does not generate an ephemeral signing key or sign a.wasm.
-  let sig_a = WasmSignatureEnvelope::sidecar_path_for(&out_a);
+  let sig_a = cordis_package_wasm::wasm_signature_sidecar_path(&out_a);
   let _ = std::fs::remove_file(&sig_a);
   let mut skip_cfg = base_worker_config(cfg_path);
   skip_cfg.base_url = Some(dir.path().to_string_lossy().into_owned());

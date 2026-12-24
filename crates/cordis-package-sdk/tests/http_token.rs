@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use cordis_package_wasm::wire::codec::encode;
-use cordis_package_wasm::wire::services::http::{HttpRequest, HttpResponse, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_token, validate_http_headers};
-use cordis_package_wasm::wire::services::server::{HttpRequestEnvelope, HttpResponseEnvelope};
+use cordis_package_sdk::codec::encode;
+use cordis_package_sdk::services::http::{HttpRequest, HttpResponse, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_token, validate_http_headers};
+use cordis_package_sdk::services::server::{HttpRequestEnvelope, HttpResponseEnvelope};
 
 #[test]
 fn accepts_valid_http_tokens() {
@@ -79,7 +79,6 @@ fn matches_rfc9110_tchar_across_all_ascii_bytes() {
       valid_count += 1;
     }
   }
-  // 26 upper + 26 lower + 10 digits + 15 tchar punctuation = 77
   assert_eq!(valid_count, 77);
 }
 
@@ -177,10 +176,8 @@ fn field_value_validator_matches_rfc9110_across_all_ascii_and_obs_text() {
       valid_ascii_count += 1;
     }
   }
-  // HTAB (0x09) + SP..=~ (0x20..=0x7E, 95 bytes) = 96 valid ASCII bytes.
   assert_eq!(valid_ascii_count, 96);
 
-  // Non-ASCII UTF-8 (>= 0x80 bytes) and HTAB are accepted.
   for ok in ["", "\t", "a\tb", " ", " ~", "é", "héader", "日本語", "val-🚀", "\u{0080}", "\u{00A0}", "café\tlatte"] {
     assert!(is_valid_http_field_value(ok), "expected {ok:?} to be valid field value");
     assert!(is_valid_http_header_value(ok), "expected {ok:?} to be valid header value");
@@ -188,7 +185,6 @@ fn field_value_validator_matches_rfc9110_across_all_ascii_and_obs_text() {
     assert!(HttpResponseEnvelope::text("ok").header("x-ok", ok).validate_headers().is_ok());
   }
 
-  // All C0 controls (0x00..=0x08, 0x0A..=0x1F) and DEL (0x7F) are rejected across all validators.
   for byte in (0x00u8..=0x08u8).chain(0x0Au8..=0x1Fu8).chain(core::iter::once(0x7Fu8)) {
     let ch = byte as char;
     let bad = format!("v{ch}1");

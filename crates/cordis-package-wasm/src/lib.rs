@@ -7,29 +7,12 @@ extern crate alloc;
 
 pub mod wire;
 #[cfg(not(feature = "host"))]
-pub use wire::config::{WasmConfigEntry, WasmConfigField, WasmConfigValue, config_entry_str};
+pub use wire::HostLogLevel;
 #[cfg(not(feature = "host"))]
-pub use wire::services::logger::HostLogLevel;
+pub use wire::config::{WasmConfigEntry, WasmConfigField, WasmConfigValue, config_entry_str};
 
 #[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
 pub use cordis_fs::safe_open;
-
-#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
-fn is_symlink_io_error(err: &std::io::Error, anchor: &cap_std::fs::Dir, rel: &std::path::Path) -> bool {
-  if err.kind() == std::io::ErrorKind::InvalidInput && err.to_string().contains("symlink") {
-    return true;
-  }
-  let mut prefix = std::path::PathBuf::new();
-  for comp in rel.components() {
-    if let std::path::Component::Normal(seg) = comp {
-      prefix.push(seg);
-      if anchor.symlink_metadata(&prefix).is_ok_and(|m| m.file_type().is_symlink()) {
-        return true;
-      }
-    }
-  }
-  false
-}
 
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 fn normalize_confined_rel(raw_rel: &std::path::Path, path: &std::path::Path, root: &std::path::Path, kind: &str, root_label: &str) -> Result<std::path::PathBuf, WasmHostError> {
@@ -61,8 +44,8 @@ pub mod host {
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub mod loader {
   pub use crate::runtime::{
-    CompiledWasmPlugin, WasmAllocatorMetricsSnapshot, WasmInstanceAffinity, WasmLoaderMetricsSnapshot, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth, WasmPluginLoader,
-    WasmPluginMetricsSnapshot, WasmPluginObserver, WasmPoolMetrics, WasmSignatureVerifier, validate_fs_root, validate_wasm_component_header,
+    CompileOptions, CompiledWasmPlugin, ComponentOptions, WasmAllocatorMetricsSnapshot, WasmInstanceAffinity, WasmLoaderMetricsSnapshot, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth,
+    WasmPluginLoader, WasmPluginMetricsSnapshot, WasmPluginObserver, WasmPoolMetrics, WasmSource, validate_fs_root, validate_wasm_component_header,
   };
 }
 #[cfg(feature = "host")]
@@ -117,35 +100,15 @@ pub use wasm_policy::{FORBIDDEN_NATIVE_EXTENSIONS, find_forbidden_native_extensi
 #[cfg(feature = "host")]
 pub mod abi {
   use crate::error::WasmHostError;
+  pub use crate::wire::HostLogLevel;
+  pub use crate::wire::HostLogLevel as WasmLogLevel;
   pub use crate::wire::config::{WasmConfigEntry, WasmConfigField, WasmConfigValue, config_entry_str};
-  pub use crate::wire::fs::{
-    DirEntry as FsDirEntry, EntryType as FsEntryType, MkdirRequest as FsMkdirRequest, ReadDirRequest as FsReadDirRequest, ReadDirResponse as FsReadDirResponse, ReadFileRequest as FsReadFileRequest,
-    ReadFileResponse as FsReadFileResponse, RemoveRequest as FsRemoveRequest, RenameRequest as FsRenameRequest, StatRequest as FsStatRequest, Stats as FsStats, WatchEvent as FsWatchEvent,
-    WatchEventKind as FsWatchEventKind, WriteFileRequest as FsWriteFileRequest,
-  };
-  pub use crate::wire::services::env::*;
-  pub use crate::wire::services::http::{
-    HttpRequest as HttpRpcRequest, HttpResponse as HttpRpcResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse,
-    HttpStreamReadRequest, HttpStreamReadResponse, HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
-  };
-  pub use crate::wire::services::kv::*;
-  pub use crate::wire::services::logger::{HostLogLevel, HostLogLevel as WasmLogLevel, LogEntry as LogRpcRequest, LogLevel as LogRpcLevel};
-  pub use crate::wire::services::server::*;
-  pub use crate::wire::services::ssr::{
-    FragmentBody as SsrFragmentBody, FragmentRequest as SsrFragmentRequest, FragmentResponse as SsrFragmentResponse, HeadElement as SsrHeadElement, HtmlNode as SsrHtmlNode, RegisterHeadHookRequest,
-    RegisterHeadHookResponse, RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse, RenderTemplateRequest, RenderTemplateResponse,
-    SlotProviderSource, UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
-  };
-  pub use crate::wire::services::timer::*;
-  pub use crate::wire::services::variables::*;
-  pub use crate::wire::services::{SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES};
 
   pub const RESERVED_INTERNAL_SERVICE_PREFIX: &str = "__cordis_";
 
   pub fn is_reserved_service_name(name: &str) -> bool {
     let trimmed = name.trim();
-    matches!(trimmed, SERVICE_ENV | SERVICE_FS | SERVICE_HTTP | SERVICE_KV | SERVICE_LOGGER | SERVICE_SERVER | SERVICE_SSR | SERVICE_TIMER | SERVICE_VARIABLES)
-      || trimmed.starts_with(RESERVED_INTERNAL_SERVICE_PREFIX)
+    matches!(trimmed, "env" | "fs" | "http" | "kv" | "logger" | "server" | "ssr" | "timer" | "variables") || trimmed.starts_with(RESERVED_INTERNAL_SERVICE_PREFIX)
   }
   use alloc::sync::Arc;
   use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -943,61 +906,61 @@ pub mod manifest {
       if entries.is_empty() {
         return self.validate_config_value(plugin, None).map_err(wrap);
       }
-      let decoded: StrictConfigValue = crate::wire::config::decode_config_entries(entries).map_err(|e| wrap(inv(format!("wasm plugin `{plugin}`: {e}"))))?;
-      self.validate_config_value(plugin, Some(&decoded.0)).map_err(wrap)
+      let decoded = entries_to_config_value(entries).map_err(|msg| wrap(inv(format!("wasm plugin `{plugin}`: {msg}"))))?;
+      self.validate_config_value(plugin, Some(&decoded)).map_err(wrap)
     }
   }
 
-  struct StrictConfigValue(ConfigValue);
-
-  impl<'de> Deserialize<'de> for StrictConfigValue {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-      struct Visitor;
-      impl<'de> serde::de::Visitor<'de> for Visitor {
-        type Value = StrictConfigValue;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-          f.write_str("a configuration value")
-        }
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-          Ok(StrictConfigValue(ConfigValue::Null))
-        }
-        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
-          Ok(StrictConfigValue(ConfigValue::Bool(v)))
-        }
-        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-          Ok(StrictConfigValue(ConfigValue::Int(v)))
-        }
-        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
-          Ok(StrictConfigValue(ConfigValue::Float(v)))
-        }
-        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-          Ok(StrictConfigValue(ConfigValue::String(v.to_owned())))
-        }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-          let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-          while let Some(item) = seq.next_element::<StrictConfigValue>()? {
-            out.push(item.0);
-          }
-          Ok(StrictConfigValue(ConfigValue::Array(out)))
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-          let cap = map.size_hint().unwrap_or(0);
-          let mut seen = HashSet::with_capacity(cap);
-          let mut pairs = Vec::with_capacity(cap);
-          while let Some((key, val)) = map.next_entry::<String, StrictConfigValue>()? {
-            if key.is_empty() {
-              return Err(serde::de::Error::custom("empty config field key"));
-            }
-            if !seen.insert(key.clone()) {
-              return Err(serde::de::Error::custom(format!("duplicate config field `{key}`")));
-            }
-            pairs.push((key, val.0));
-          }
-          Ok(StrictConfigValue(ConfigValue::object(pairs)))
-        }
-      }
-      deserializer.deserialize_any(Visitor)
+  fn entry_value_to_config_value(val: &crate::abi::WasmConfigValue, nodes: &[crate::abi::WasmConfigValue], depth: usize) -> Result<ConfigValue, String> {
+    if depth > crate::wire::config::MAX_CONFIG_DECODE_DEPTH {
+      return Err(format!("config nesting depth exceeds maximum ({})", crate::wire::config::MAX_CONFIG_DECODE_DEPTH));
     }
+    let resolve = |idx: u32| -> Result<&crate::abi::WasmConfigValue, String> {
+      usize::try_from(idx).ok().and_then(|i| nodes.get(i)).ok_or_else(|| format!("config node index {idx} out of bounds (len {})", nodes.len()))
+    };
+    Ok(match val {
+      crate::abi::WasmConfigValue::Null => ConfigValue::Null,
+      crate::abi::WasmConfigValue::Bool(b) => ConfigValue::Bool(*b),
+      crate::abi::WasmConfigValue::Int(i) => ConfigValue::Int(*i),
+      crate::abi::WasmConfigValue::Float(f) => ConfigValue::Float(*f),
+      crate::abi::WasmConfigValue::String(s) => ConfigValue::String(s.clone()),
+      crate::abi::WasmConfigValue::Array(indices) => {
+        let mut out = Vec::with_capacity(indices.len());
+        for &idx in indices {
+          out.push(entry_value_to_config_value(resolve(idx)?, nodes, depth + 1)?);
+        }
+        ConfigValue::Array(out)
+      }
+      crate::abi::WasmConfigValue::Object(fields) => {
+        let mut seen = HashSet::with_capacity(fields.len());
+        let mut pairs = Vec::with_capacity(fields.len());
+        for field in fields {
+          if field.key.is_empty() {
+            return Err("empty config field key".into());
+          }
+          if !seen.insert(field.key.as_str()) {
+            return Err(format!("duplicate config field `{}`", field.key));
+          }
+          pairs.push((field.key.clone(), entry_value_to_config_value(resolve(field.node)?, nodes, depth + 1)?));
+        }
+        ConfigValue::object(pairs)
+      }
+    })
+  }
+
+  fn entries_to_config_value(entries: &[WasmConfigEntry]) -> Result<ConfigValue, String> {
+    let mut seen = HashSet::with_capacity(entries.len());
+    let mut pairs = Vec::with_capacity(entries.len());
+    for entry in entries {
+      if entry.key.is_empty() {
+        return Err("empty config field key".into());
+      }
+      if !seen.insert(entry.key.as_str()) {
+        return Err(format!("duplicate config field `{}`", entry.key));
+      }
+      pairs.push((entry.key.clone(), entry_value_to_config_value(&entry.value, &entry.nodes, 0)?));
+    }
+    Ok(ConfigValue::object(pairs))
   }
   fn matches_cv(v: &ConfigValue, t: WasmConfigFieldType) -> bool {
     match t {
@@ -1195,46 +1158,6 @@ pub mod manifest {
     }
   }
 
-  fn deserialize_hex_or_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-    if !d.is_human_readable() {
-      return Vec::<u8>::deserialize(d);
-    }
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum HexOrBytes {
-      Hex(String),
-      Bytes(Vec<u8>),
-    }
-    match HexOrBytes::deserialize(d)? {
-      HexOrBytes::Hex(s) => decode_hex_bytes(&s).map_err(serde::de::Error::custom),
-      HexOrBytes::Bytes(b) => Ok(b),
-    }
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  #[serde(deny_unknown_fields)]
-  pub struct WasmManifestSignature {
-    pub algorithm: String,
-    #[serde(alias = "publicKey", deserialize_with = "deserialize_hex_or_bytes")]
-    pub public_key: Vec<u8>,
-    #[serde(deserialize_with = "deserialize_hex_or_bytes")]
-    pub signature: Vec<u8>,
-  }
-  impl WasmManifestSignature {
-    pub fn validate(&self) -> Result<(), WasmHostError> {
-      if self.algorithm.trim().is_empty() {
-        return Err(inv("signature.algorithm cannot be empty"));
-      }
-      if self.public_key.is_empty() {
-        return Err(inv("signature.public_key cannot be empty"));
-      }
-      if self.signature.is_empty() {
-        return Err(inv("signature.signature cannot be empty"));
-      }
-      Ok(())
-    }
-  }
-
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
   #[serde(default, deny_unknown_fields)]
   pub struct WasmPluginManifest {
@@ -1252,7 +1175,7 @@ pub mod manifest {
     pub wasi: Option<WasmWasiPolicy>,
     pub config_schema: Option<WasmConfigSchema>,
     pub expected_blake3: Option<String>,
-    pub signature: Option<WasmManifestSignature>,
+    pub signature: Option<signature::WasmSignedEnvelope>,
   }
   impl WasmPluginManifest {
     pub fn new(name: impl Into<String>) -> Self {
@@ -1274,7 +1197,7 @@ pub mod manifest {
       with_wasi(w: WasmWasiPolicy) => wasi = Some(w);
       with_config_schema(s: WasmConfigSchema) => config_schema = Some(s);
       with_expected_blake3(s: impl Into<String>) => expected_blake3 = Some(s.into());
-      with_signature(s: WasmManifestSignature) => signature = Some(s);
+      with_signature(s: signature::WasmSignedEnvelope) => signature = Some(s);
     }
     pub fn has_policy_overrides(&self) -> bool {
       !self.inject.is_empty()
@@ -1324,8 +1247,10 @@ pub mod manifest {
       if let Some(ref h) = self.expected_blake3 {
         parse_blake3_hex(h)?;
       }
-      if let Some(ref s) = self.signature {
-        s.validate()?;
+      if let Some(ref s) = self.signature
+        && s.version != signature::WASM_SIGNATURE_ENVELOPE_VERSION
+      {
+        return Err(inv(format!("unsupported signature envelope version {} (expected {})", s.version, signature::WASM_SIGNATURE_ENVELOPE_VERSION)));
       }
       Ok(())
     }
@@ -1348,8 +1273,7 @@ pub mod manifest {
     use super::{DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, WASM_MANIFEST_SIDECAR_EXT, WasmPluginManifest, inv};
     use crate::abi::decode_postcard;
     use crate::error::WasmHostError;
-    use crate::safe_open::{SafeOpenOptions, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow_in_dir};
-    use cap_std::fs::Dir as CapDir;
+    use crate::safe_open::{CapDir, SafeOpenOptions, is_symlink_io_error, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow_in_dir};
     use std::io::{self, Read as _};
     use std::path::{Path, PathBuf};
 
@@ -1390,14 +1314,6 @@ pub mod manifest {
       let file = open_file_leaf_nofollow(path, SafeOpenOptions::read_only()).map_err(|source| WasmHostError::Io { path: path.to_path_buf(), source })?;
       read_open_regular_file_bounded(file, path, max_bytes)
     }
-    pub(super) fn open_dir_leaf_nofollow(path: &Path) -> io::Result<CapDir> {
-      let Some(leaf) = path.file_name() else {
-        return open_dir_nofollow(path);
-      };
-      let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-      let canon_parent = std::fs::canonicalize(parent)?;
-      open_dir_nofollow(&canon_parent.join(leaf))
-    }
     fn decode_and_validate_sidecar(bytes: &[u8], path: &Path) -> Result<WasmPluginManifest, WasmHostError> {
       let manifest: WasmPluginManifest = decode_postcard(bytes).map_err(|e| inv(format!("failed to decode postcard wasm sidecar manifest {}: {e}", path.display())))?;
       manifest.validate().map_err(|e| inv(format!("invalid wasm sidecar manifest {}: {e}", path.display())))?;
@@ -1419,7 +1335,7 @@ pub mod manifest {
             Ok(bytes) => return Ok(Some((display.clone(), decode_and_validate_sidecar(&bytes, &display)?))),
             Err(WasmHostError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => continue,
             Err(e @ WasmHostError::FileTooLarge { .. }) => return Err(e),
-            Err(WasmHostError::Io { source, .. }) if crate::is_symlink_io_error(&source, &anchor, &rel_cand) => {
+            Err(WasmHostError::Io { source, .. }) if is_symlink_io_error(&source, &anchor, &rel_cand) => {
               return Err(WasmHostError::CapabilityDenied(format!("symlink rejected for wasm sidecar manifest {} within base directory {}: {source}", display.display(), base.display())));
             }
             Err(WasmHostError::Io { source, .. }) => return Err(inv(format!("failed to read wasm sidecar manifest {}: {source}", display.display()))),
@@ -1454,27 +1370,23 @@ pub mod manifest {
     }
   }
   #[cfg(not(target_arch = "wasm32"))]
-  use sidecar_io::open_dir_leaf_nofollow;
-  #[cfg(not(target_arch = "wasm32"))]
   pub use sidecar_io::{find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, load_wasm_sidecar_manifest_confined, read_regular_file_bounded_io, read_regular_file_relative_bounded_io};
 
   pub mod signature {
-    use super::{WasmManifestSignature, WasmPluginManifest};
+    use super::{WasmManifestLimits, WasmPluginManifest, WasmWasiPolicy};
     use crate::error::WasmHostError;
-    use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, SignedEnvelope, TrustStore, blake3_hash, sidecar_path_for, sign_digest};
+    use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, MlDsa65SecretKey, blake3_hash, sidecar_path_for};
+    pub use cordis_integrity::{SignedEnvelope, TrustStore};
     use cordis_spec::ConfigValue;
-    use postcard::ser_flavors::Flavor;
     use serde::{Deserialize, Serialize};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::path::{Path, PathBuf};
-    #[cfg(not(target_arch = "wasm32"))]
-    use std::sync::Arc;
 
     pub const WASM_SIGNATURE_ENVELOPE_VERSION: u16 = 1;
     pub const WASM_SIGNATURE_CONTEXT: &[u8] = b"cordis:wasm:plugin:v1";
     pub const WASM_SIGNATURE_SIDECAR_EXT: &str = "sig";
     const SIGNING_PAYLOAD_DOMAIN: &[u8] = b"cordis:wasm:sig-envelope:v1\0";
-    const MANIFEST_DOMAIN_V2: &[u8] = b"cordis:wasm:manifest-sig:v2\0";
+    const MANIFEST_DIGEST_DOMAIN: &[u8] = b"cordis:wasm:manifest-digest:v1\0";
 
     fn sig_err(e: impl std::fmt::Display) -> WasmHostError {
       WasmHostError::InvalidSignatureEnvelope { reason: e.to_string() }
@@ -1486,313 +1398,274 @@ pub mod manifest {
       Strict,
       AllowUnsigned,
     }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct VerifiedWasmArtifact {
       pub digest: Blake3Hash,
       pub signer_key_id: Option<Blake3Hash>,
     }
+
+    /// Unified signed envelope body binding the WASM artifact BLAKE3 digest, optional plugin name,
+    /// and optional canonical manifest digest.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct WasmSignatureEnvelope {
-      pub version: u16,
-      pub key_id: Blake3Hash,
+    #[serde(deny_unknown_fields)]
+    pub struct WasmArtifactSignatureBody {
       pub artifact_digest: Blake3Hash,
       pub plugin_name: Option<String>,
-      pub signature: MlDsa65Signature,
-    }
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub struct WasmTrustStore {
-      inner: TrustStore,
+      pub manifest_digest: Option<Blake3Hash>,
     }
 
-    impl std::ops::Deref for WasmTrustStore {
-      type Target = TrustStore;
-      #[inline]
-      fn deref(&self) -> &Self::Target {
-        &self.inner
-      }
-    }
+    pub type WasmSignedEnvelope = SignedEnvelope<WasmArtifactSignatureBody>;
 
-    impl std::ops::DerefMut for WasmTrustStore {
-      #[inline]
-      fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
+    fn hash_opt_str(h: &mut Blake3Hasher, s: Option<&str>) {
+      match s {
+        Some(v) => {
+          h.update(&[1]).update_len_prefixed(v.as_bytes());
+        }
+        None => {
+          h.update(&[0]);
+        }
       }
     }
 
-    impl WasmSignatureEnvelope {
-      pub fn signing_payload(v: u16, key_id: &Blake3Hash, digest: &Blake3Hash, name: Option<&str>) -> Blake3Hash {
-        let mut h = Blake3Hasher::new();
-        h.update(SIGNING_PAYLOAD_DOMAIN).update(&v.to_le_bytes()).update(key_id.as_bytes()).update(digest.as_bytes());
-        match name {
-          Some(s) => {
-            h.update(&[1]).update_len_prefixed(s.as_bytes());
-          }
-          None => {
-            h.update(&[0]);
-          }
+    fn hash_opt_u64(h: &mut Blake3Hasher, v: Option<u64>) {
+      match v {
+        Some(n) => {
+          h.update(&[1]).update(&n.to_le_bytes());
         }
-        h.finalize()
-      }
-      fn to_envelope(&self) -> SignedEnvelope<(Blake3Hash, Option<String>)> {
-        SignedEnvelope { version: self.version, key_id: self.key_id, body: (self.artifact_digest, self.plugin_name.clone()), signature: self.signature.clone() }
-      }
-      fn from_envelope(env: SignedEnvelope<(Blake3Hash, Option<String>)>) -> Self {
-        Self { version: env.version, key_id: env.key_id, artifact_digest: env.body.0, plugin_name: env.body.1, signature: env.signature }
-      }
-      fn sign_with(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, det: bool) -> Result<Self, WasmHostError> {
-        SignedEnvelope::sign_with(
-          sk,
-          WASM_SIGNATURE_ENVELOPE_VERSION,
-          (blake3_hash(wasm), plugin_name),
-          |v, key_id, (digest, name)| Self::signing_payload(v, key_id, digest, name.as_deref()),
-          WASM_SIGNATURE_CONTEXT,
-          det,
-        )
-        .map(Self::from_envelope)
-        .map_err(sig_err)
-      }
-      #[cfg(not(target_arch = "wasm32"))]
-      pub fn sign(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>) -> Result<Self, WasmHostError> {
-        Self::sign_with(sk, wasm, plugin_name, false)
-      }
-      pub fn sign_deterministic(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>) -> Result<Self, WasmHostError> {
-        Self::sign_with(sk, wasm, plugin_name, true)
-      }
-      pub fn to_postcard(&self) -> Result<Vec<u8>, WasmHostError> {
-        self.to_envelope().to_postcard().map_err(sig_err)
-      }
-      pub fn from_postcard(bytes: &[u8]) -> Result<Self, WasmHostError> {
-        SignedEnvelope::<(Blake3Hash, Option<String>)>::from_postcard(bytes, WASM_SIGNATURE_ENVELOPE_VERSION, "signature envelope").map(Self::from_envelope).map_err(sig_err)
-      }
-      pub fn sidecar_path_for(wasm_path: &Path) -> PathBuf {
-        sidecar_path_for(wasm_path, WASM_SIGNATURE_SIDECAR_EXT)
+        None => {
+          h.update(&[0]);
+        }
       }
     }
 
-    impl WasmTrustStore {
-      pub fn new() -> Self {
-        Self::default()
-      }
-      pub fn with_key(mut self, pk: MlDsa65PublicKey) -> Self {
-        let _ = self.inner.insert(pk);
-        self
-      }
-      pub fn extend_from(&mut self, other: Self) {
-        self.inner.extend_from(other.inner);
-      }
-      pub fn from_postcard(bytes: &[u8]) -> Result<Self, WasmHostError> {
-        TrustStore::from_postcard(bytes).map(|inner| Self { inner }).map_err(sig_err)
-      }
-      pub const DEFAULT_MAX_TRUST_STORE_FILE_BYTES: usize = 64 * 1024;
-      pub const DEFAULT_MAX_TRUST_STORE_DIR_FILES: usize = 256;
-
-      #[cfg(not(target_arch = "wasm32"))]
-      pub fn load_from_path(path: &Path) -> Result<Self, WasmHostError> {
-        let io = |p: &Path, source| WasmHostError::Io { path: p.to_path_buf(), source };
-        let meta = std::fs::symlink_metadata(path).map_err(|e| io(path, e))?;
-        if meta.file_type().is_symlink() {
-          return Err(io(path, std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("trust key path {} must not be a symlink", path.display()))));
-        }
-        if meta.is_file() {
-          let bytes = super::read_regular_file_bounded_io(path, Self::DEFAULT_MAX_TRUST_STORE_FILE_BYTES)?;
-          return Self::from_postcard(&bytes);
-        }
-        if meta.is_dir() {
-          let cap_dir = super::open_dir_leaf_nofollow(path).map_err(|e| io(path, e))?;
-          let mut names = Vec::new();
-          for (seen, entry) in cap_dir.entries().map_err(|e| io(path, e))?.enumerate() {
-            if seen >= Self::DEFAULT_MAX_TRUST_STORE_DIR_FILES {
-              return Err(sig_err(format!("trust key directory {} exceeds maximum entry limit ({})", path.display(), Self::DEFAULT_MAX_TRUST_STORE_DIR_FILES)));
-            }
-            let entry = entry.map_err(|e| io(path, e))?;
-            let name = entry.file_name();
-            let p = path.join(&name);
-            let ok = name.to_str().is_some_and(|n| {
-              let l = n.to_ascii_lowercase();
-              l.ends_with(".pk") || l.ends_with(".pub") || l.ends_with(".trust.postcard")
-            });
-            if !ok {
-              continue;
-            }
-            let ft = entry.file_type().map_err(|e| io(&p, e))?;
-            if ft.is_dir() {
-              continue;
-            }
-            if ft.is_symlink() {
-              return Err(io(&p, std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("trust key path {} must be a regular file, not a symlink", p.display()))));
-            }
-            names.push(name);
-          }
-          names.sort();
-          let mut store = Self::new();
-          for name in names {
-            let p = path.join(&name);
-            let bytes = super::read_regular_file_relative_bounded_io(&cap_dir, Path::new(&name), &p, Self::DEFAULT_MAX_TRUST_STORE_FILE_BYTES)?;
-            store.extend_from(Self::from_postcard(&bytes)?);
-          }
-          return Ok(store);
-        }
-        Err(sig_err(format!("trust key path {} is neither a regular file nor a directory", path.display())))
-      }
-      pub fn verify_envelope(&self, wasm: &[u8], env: &WasmSignatureEnvelope, expected_name: Option<&str>) -> Result<VerifiedWasmArtifact, WasmHostError> {
-        self.verify_envelope_with_digest(blake3_hash(wasm), env, expected_name)
-      }
-      pub fn verify_envelope_with_digest(&self, actual: Blake3Hash, env: &WasmSignatureEnvelope, expected_name: Option<&str>) -> Result<VerifiedWasmArtifact, WasmHostError> {
-        if env.version != WASM_SIGNATURE_ENVELOPE_VERSION {
-          return Err(sig_err(format!("unsupported signature envelope version {} (expected {WASM_SIGNATURE_ENVELOPE_VERSION})", env.version)));
-        }
-        if actual != env.artifact_digest {
-          return Err(WasmHostError::DigestMismatch { expected: env.artifact_digest, actual });
-        }
-        env
-          .to_envelope()
-          .verify_with_trust_store(
-            WASM_SIGNATURE_ENVELOPE_VERSION,
-            &self.inner,
-            |v, key_id, (digest, name)| WasmSignatureEnvelope::signing_payload(v, key_id, digest, name.as_deref()),
-            WASM_SIGNATURE_CONTEXT,
-            "signature envelope",
-          )
-          .map_err(|err| match err {
-            IntegrityError::RevokedKey(key_id) => WasmHostError::RevokedKey { key_id },
-            IntegrityError::UntrustedKey(key_id) => WasmHostError::UntrustedKey { key_id },
-            IntegrityError::VerificationFailed => WasmHostError::InvalidSignature { key_id: env.key_id },
-            other => sig_err(other),
-          })?;
-        if let Some(exp) = expected_name
-          && env.plugin_name.as_deref() != Some(exp)
-        {
-          return Err(WasmHostError::PluginNameMismatch { expected: exp.to_owned(), actual: env.plugin_name.clone() });
-        }
-        Ok(VerifiedWasmArtifact { digest: actual, signer_key_id: Some(env.key_id) })
+    fn hash_sorted_set(h: &mut Blake3Hasher, set: &HashSet<String>) {
+      let sorted: BTreeSet<&str> = set.iter().map(String::as_str).collect();
+      h.update(&(sorted.len() as u64).to_le_bytes());
+      for item in sorted {
+        h.update_len_prefixed(item.as_bytes());
       }
     }
 
-    #[derive(Serialize)]
-    enum CanonicalConfigValue<'a> {
-      Null,
-      Bool(bool),
-      Int(i64),
-      Float(u64),
-      String(&'a str),
-      Array(Vec<CanonicalConfigValue<'a>>),
-      Object(BTreeMap<&'a str, CanonicalConfigValue<'a>>),
-    }
-    impl<'a> CanonicalConfigValue<'a> {
-      fn from_value(v: &'a ConfigValue) -> Self {
-        match v {
-          ConfigValue::Null => Self::Null,
-          ConfigValue::Bool(b) => Self::Bool(*b),
-          ConfigValue::Int(i) => Self::Int(*i),
-          ConfigValue::Float(f) => Self::Float(if *f == 0.0 {
+    fn hash_config_value(h: &mut Blake3Hasher, v: &ConfigValue) {
+      match v {
+        ConfigValue::Null => {
+          h.update(&[0]);
+        }
+        ConfigValue::Bool(b) => {
+          h.update(&[1, u8::from(*b)]);
+        }
+        ConfigValue::Int(i) => {
+          h.update(&[2]).update(&i.to_le_bytes());
+        }
+        ConfigValue::Float(f) => {
+          let bits = if *f == 0.0 {
             0.0f64.to_bits()
           } else if f.is_nan() {
             f64::NAN.to_bits()
           } else {
             f.to_bits()
-          }),
-          ConfigValue::String(s) => Self::String(s.as_str()),
-          ConfigValue::Array(items) => Self::Array(items.iter().map(Self::from_value).collect()),
-          ConfigValue::Object(obj) => Self::Object(obj.iter().map(|(k, v)| (k.as_str(), Self::from_value(v))).collect()),
+          };
+          h.update(&[3]).update(&bits.to_le_bytes());
+        }
+        ConfigValue::String(s) => {
+          h.update(&[4]).update_len_prefixed(s.as_bytes());
+        }
+        ConfigValue::Array(items) => {
+          h.update(&[5]).update(&(items.len() as u64).to_le_bytes());
+          for item in items {
+            hash_config_value(h, item);
+          }
+        }
+        ConfigValue::Object(obj) => {
+          let sorted: BTreeMap<&str, &ConfigValue> = obj.iter().map(|(k, v)| (k.as_str(), v)).collect();
+          h.update(&[6]).update(&(sorted.len() as u64).to_le_bytes());
+          for (k, val) in sorted {
+            h.update_len_prefixed(k.as_bytes());
+            hash_config_value(h, val);
+          }
         }
       }
     }
 
-    struct Blake3Flavor(Blake3Hasher);
-
-    impl Flavor for Blake3Flavor {
-      type Output = Blake3Hash;
-
-      #[inline]
-      fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
-        self.0.update(&[data]);
-        Ok(())
+    fn hash_limits(h: &mut Blake3Hasher, l: &WasmManifestLimits) {
+      for v in [
+        l.max_memory_bytes.map(|x| x as u64),
+        l.max_payload_bytes.map(|x| x as u64),
+        l.max_stdio_line_bytes.map(|x| x as u64),
+        l.max_stdio_buffer_bytes.map(|x| x as u64),
+        l.max_subscriptions.map(|x| x as u64),
+        l.max_provided_services.map(|x| x as u64),
+        l.max_event_hops.map(u64::from),
+        l.max_routes_per_plugin.map(|x| x as u64),
+        l.max_head_hooks_per_plugin.map(|x| x as u64),
+        l.max_active_timers.map(|x| x as u64),
+        l.min_timer_interval_ms,
+        l.event_queue_capacity.map(|x| x as u64),
+        l.max_concurrent_instances.map(|x| x as u64),
+        l.prewarm_instances.map(|x| x as u64),
+        l.min_idle_instances.map(|x| x as u64),
+        l.max_table_elements.map(u64::from),
+        l.max_instances.map(|x| x as u64),
+        l.max_tables.map(|x| x as u64),
+        l.max_memories.map(|x| x as u64),
+        l.init_fuel,
+        l.initial_fuel,
+        l.dispose_fuel,
+        l.epoch_deadline,
+      ] {
+        hash_opt_u64(h, v);
       }
-
-      #[inline]
-      fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
-        self.0.update(data);
-        Ok(())
-      }
-
-      #[inline]
-      fn finalize(self) -> Result<Self::Output, postcard::Error> {
-        Ok(self.0.finalize())
-      }
     }
 
-    pub fn manifest_signing_payload(key_id: &Blake3Hash, digest: &Blake3Hash, m: &WasmPluginManifest) -> Blake3Hash {
-      fn sorted_set(s: &std::collections::HashSet<String>) -> BTreeSet<&str> {
-        s.iter().map(String::as_str).collect()
-      }
-      let wasi = m
-        .wasi
-        .as_ref()
-        .map(|w| (w.stdio_mode, w.allow_stdout, w.allow_stderr, w.allow_wall_clock, w.allow_monotonic_clock, w.max_stdio_line_bytes, w.max_stdio_buffer_bytes, &w.env, w.args.as_slice()));
-      let config_schema = m.config_schema.as_ref().map(|s| {
-        let fields: BTreeMap<&str, _> = s.fields.iter().map(|(k, f)| (k.as_str(), (f.field_type, f.required, f.secret, f.default.as_ref().map(CanonicalConfigValue::from_value)))).collect();
-        (s.strict, fields)
-      });
-      let payload = (
-        key_id,
-        digest,
-        m.name.as_str(),
-        sorted_set(&m.inject),
-        sorted_set(&m.allowed_events),
-        sorted_set(&m.allowed_outbound_hosts),
-        sorted_set(&m.allowed_env),
-        sorted_set(&m.allowed_kv_stores),
-        sorted_set(&m.allowed_variables),
-        sorted_set(&m.allowed_provides),
-        m.fs_root.as_deref(),
-        m.profile,
-        m.limits.as_ref(),
-        wasi,
-        config_schema,
-      );
-      let mut h = Blake3Hasher::new();
-      h.update(MANIFEST_DOMAIN_V2);
-      postcard::serialize_with_flavor(&payload, Blake3Flavor(h)).expect("canonical manifest payload serializes")
-    }
-    fn sign_manifest_with(sk: &MlDsa65SecretKey, wasm: &[u8], m: &WasmPluginManifest, det: bool) -> Result<WasmManifestSignature, WasmHostError> {
-      let pk = sk.public_key();
-      let p = manifest_signing_payload(&pk.key_id(), &blake3_hash(wasm), m);
-      let sig = sign_digest(sk, &p, WASM_SIGNATURE_CONTEXT, det).map_err(sig_err)?;
-      Ok(WasmManifestSignature { algorithm: "ml-dsa-65".into(), public_key: pk.to_bytes().to_vec(), signature: sig.as_bytes().to_vec() })
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn sign_manifest_ml_dsa_65_signature(sk: &MlDsa65SecretKey, wasm: &[u8], m: &WasmPluginManifest) -> Result<WasmManifestSignature, WasmHostError> {
-      sign_manifest_with(sk, wasm, m, false)
-    }
-    pub fn sign_manifest_ml_dsa_65_signature_deterministic(sk: &MlDsa65SecretKey, wasm: &[u8], m: &WasmPluginManifest) -> Result<WasmManifestSignature, WasmHostError> {
-      sign_manifest_with(sk, wasm, m, true)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn ml_dsa_65_signature_verifier(store: Arc<WasmTrustStore>) -> crate::loader::WasmSignatureVerifier {
-      Arc::new(move |w, m, s| verify_manifest_ml_dsa_65_signature(w, m, s, Some(&store)))
-    }
-    pub fn verify_manifest_ml_dsa_65_signature(wasm: &[u8], m: &WasmPluginManifest, s: &WasmManifestSignature, store: Option<&WasmTrustStore>) -> Result<(), String> {
-      verify_manifest_ml_dsa_65_signature_with_digest(blake3_hash(wasm), m, s, store).map(|_| ())
-    }
-    pub fn verify_manifest_ml_dsa_65_signature_with_digest(digest: Blake3Hash, m: &WasmPluginManifest, ms: &WasmManifestSignature, store: Option<&WasmTrustStore>) -> Result<Blake3Hash, String> {
-      if !ms.algorithm.eq_ignore_ascii_case("ml-dsa-65") {
-        return Err(format!("unsupported signature algorithm {:?} (expected \"ml-dsa-65\")", ms.algorithm));
-      }
-      let pk = MlDsa65PublicKey::try_from_slice(&ms.public_key).map_err(|e| format!("invalid ML-DSA-65 public key: {e}"))?;
-      let key_id = pk.key_id();
-      let verify_pk = match store {
-        Some(s) => s.resolve_key(&key_id).map_err(|err| match err {
-          cordis_integrity::IntegrityError::RevokedKey(id) => format!("revoked ML-DSA-65 signing key {id}"),
-          cordis_integrity::IntegrityError::UntrustedKey(id) => format!("untrusted ML-DSA-65 signing key {id}"),
-          other => other.to_string(),
-        })?,
-        None => &pk,
+    fn hash_wasi(h: &mut Blake3Hasher, w: &WasmWasiPolicy) {
+      let mode = match w.stdio_mode {
+        super::WasmWasiStdioMode::Drop => 0u8,
+        super::WasmWasiStdioMode::BoundedLogger => 1u8,
       };
-      let sig = MlDsa65Signature::try_from_slice(&ms.signature).map_err(|e| format!("invalid ML-DSA-65 signature: {e}"))?;
-      let payload = manifest_signing_payload(&key_id, &digest, m);
-      verify_pk.verify_strict(payload.as_bytes(), &sig, WASM_SIGNATURE_CONTEXT).map_err(|_| format!("ML-DSA-65 signature verification failed for key {key_id}"))?;
-      Ok(key_id)
+      h.update(&[mode, u8::from(w.allow_stdout), u8::from(w.allow_stderr), u8::from(w.allow_wall_clock), u8::from(w.allow_monotonic_clock)]);
+      hash_opt_u64(h, w.max_stdio_line_bytes.map(|x| x as u64));
+      hash_opt_u64(h, w.max_stdio_buffer_bytes.map(|x| x as u64));
+      h.update(&(w.env.len() as u64).to_le_bytes());
+      for (k, v) in &w.env {
+        h.update_len_prefixed(k.as_bytes()).update_len_prefixed(v.as_bytes());
+      }
+      h.update(&(w.args.len() as u64).to_le_bytes());
+      for arg in &w.args {
+        h.update_len_prefixed(arg.as_bytes());
+      }
     }
+
+    /// Computes a deterministic canonical BLAKE3 digest of all policy-bearing fields in `m`
+    /// (excluding `signature` and `expected_blake3`).
+    pub fn manifest_canonical_digest(m: &WasmPluginManifest) -> Blake3Hash {
+      let mut h = Blake3Hasher::new();
+      h.update(MANIFEST_DIGEST_DOMAIN).update_len_prefixed(m.name.as_bytes());
+      for set in [&m.inject, &m.allowed_events, &m.allowed_outbound_hosts, &m.allowed_env, &m.allowed_kv_stores, &m.allowed_variables, &m.allowed_provides] {
+        hash_sorted_set(&mut h, set);
+      }
+      hash_opt_str(&mut h, m.fs_root.as_deref());
+      hash_opt_str(&mut h, m.profile.map(|p| p.as_str()));
+      match m.limits.as_ref() {
+        Some(l) => {
+          h.update(&[1]);
+          hash_limits(&mut h, l);
+        }
+        None => {
+          h.update(&[0]);
+        }
+      }
+      match m.wasi.as_ref() {
+        Some(w) => {
+          h.update(&[1]);
+          hash_wasi(&mut h, w);
+        }
+        None => {
+          h.update(&[0]);
+        }
+      }
+      match m.config_schema.as_ref() {
+        Some(s) => {
+          h.update(&[1, u8::from(s.strict)]).update(&(s.fields.len() as u64).to_le_bytes());
+          for (k, f) in &s.fields {
+            h.update_len_prefixed(k.as_bytes()).update_len_prefixed(f.field_type.as_str().as_bytes()).update(&[u8::from(f.required), u8::from(f.secret)]);
+            match f.default.as_ref() {
+              Some(d) => {
+                h.update(&[1]);
+                hash_config_value(&mut h, d);
+              }
+              None => {
+                h.update(&[0]);
+              }
+            }
+          }
+        }
+        None => {
+          h.update(&[0]);
+        }
+      }
+      h.finalize()
+    }
+
+    pub fn wasm_envelope_signing_payload(v: u16, key_id: &Blake3Hash, body: &WasmArtifactSignatureBody) -> Blake3Hash {
+      let mut h = Blake3Hasher::new();
+      h.update(SIGNING_PAYLOAD_DOMAIN).update(&v.to_le_bytes()).update(key_id.as_bytes()).update(body.artifact_digest.as_bytes());
+      hash_opt_str(&mut h, body.plugin_name.as_deref());
+      match body.manifest_digest.as_ref() {
+        Some(d) => {
+          h.update(&[1]).update(d.as_bytes());
+        }
+        None => {
+          h.update(&[0]);
+        }
+      }
+      h.finalize()
+    }
+
+    fn sign_artifact_with(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>, det: bool) -> Result<WasmSignedEnvelope, WasmHostError> {
+      let body = WasmArtifactSignatureBody { artifact_digest: blake3_hash(wasm), plugin_name, manifest_digest: manifest.map(manifest_canonical_digest) };
+      SignedEnvelope::sign_with(sk, WASM_SIGNATURE_ENVELOPE_VERSION, body, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, det).map_err(sig_err)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sign_wasm_artifact(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>) -> Result<WasmSignedEnvelope, WasmHostError> {
+      sign_artifact_with(sk, wasm, plugin_name, manifest, false)
+    }
+
+    pub fn sign_wasm_artifact_deterministic(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>) -> Result<WasmSignedEnvelope, WasmHostError> {
+      sign_artifact_with(sk, wasm, plugin_name, manifest, true)
+    }
+
+    pub fn encode_wasm_envelope(env: &WasmSignedEnvelope) -> Result<Vec<u8>, WasmHostError> {
+      env.to_postcard().map_err(sig_err)
+    }
+
+    pub fn decode_wasm_envelope(bytes: &[u8]) -> Result<WasmSignedEnvelope, WasmHostError> {
+      WasmSignedEnvelope::from_postcard(bytes, WASM_SIGNATURE_ENVELOPE_VERSION, "signature envelope").map_err(sig_err)
+    }
+
+    pub fn wasm_signature_sidecar_path(wasm_path: &Path) -> PathBuf {
+      sidecar_path_for(wasm_path, WASM_SIGNATURE_SIDECAR_EXT)
+    }
+
+    pub fn verify_wasm_envelope(
+      store: &TrustStore, wasm: &[u8], env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>,
+    ) -> Result<VerifiedWasmArtifact, WasmHostError> {
+      verify_wasm_envelope_with_digest(store, blake3_hash(wasm), env, expected_name, expected_manifest)
+    }
+
+    pub fn verify_wasm_envelope_with_digest(
+      store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>,
+    ) -> Result<VerifiedWasmArtifact, WasmHostError> {
+      if env.version != WASM_SIGNATURE_ENVELOPE_VERSION {
+        return Err(sig_err(format!("unsupported signature envelope version {} (expected {WASM_SIGNATURE_ENVELOPE_VERSION})", env.version)));
+      }
+      if actual != env.body.artifact_digest {
+        return Err(WasmHostError::DigestMismatch { expected: env.body.artifact_digest, actual });
+      }
+      env.verify_with_trust_store(WASM_SIGNATURE_ENVELOPE_VERSION, store, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, "signature envelope").map_err(|err| match err {
+        IntegrityError::RevokedKey(key_id) => WasmHostError::RevokedKey { key_id },
+        IntegrityError::UntrustedKey(key_id) => WasmHostError::UntrustedKey { key_id },
+        IntegrityError::VerificationFailed => WasmHostError::InvalidSignature { key_id: env.key_id },
+        other => sig_err(other),
+      })?;
+      if let Some(exp) = expected_name
+        && env.body.plugin_name.as_deref() != Some(exp)
+      {
+        return Err(WasmHostError::PluginNameMismatch { expected: exp.to_owned(), actual: env.body.plugin_name.clone() });
+      }
+      if let Some(manifest) = expected_manifest {
+        let actual_md = manifest_canonical_digest(manifest);
+        if env.body.manifest_digest != Some(actual_md) {
+          return Err(WasmHostError::IntegrityMismatch {
+            plugin_name: expected_name.unwrap_or(&manifest.name).to_owned(),
+            reason: "signature envelope manifest_digest does not match canonical manifest".into(),
+          });
+        }
+      }
+      Ok(VerifiedWasmArtifact { digest: actual, signer_key_id: Some(env.key_id) })
+    }
+
     pub fn blake3_hex(data: &[u8]) -> String {
       blake3_hash(data).to_hex()
     }

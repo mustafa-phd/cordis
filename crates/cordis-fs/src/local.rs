@@ -22,12 +22,12 @@ impl crate::FsProvider for LocalFs {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod safe_open {
   //! `cap-std`-backed atomic symlink-safe file and directory open helpers.
+  pub use cap_std::fs::Dir as CapDir;
+  #[cfg(unix)]
+  pub use cap_std::fs::MetadataExt as CapMetadataExt;
   #[cfg(any(unix, windows))]
   use cap_std::fs::OpenOptionsExt as _;
-  use cap_std::{
-    ambient_authority,
-    fs::{Dir as CapDir, OpenOptions as CapOpenOptions},
-  };
+  use cap_std::{ambient_authority, fs::OpenOptions as CapOpenOptions};
   use std::{
     ffi::OsStr,
     fs::File,
@@ -244,6 +244,30 @@ pub mod safe_open {
     let leaf = path.file_name().ok_or_else(|| invalid(format!("path {} has no file name", path.display())))?;
     let dir = CapDir::open_ambient_dir(&std::fs::canonicalize(parent_or_dot(path))?, ambient_authority())?;
     open_leaf_in_dir(&dir, leaf, opts)
+  }
+  /// Opens a directory rejecting a symlink at the leaf while permitting symlinked ancestors.
+  pub fn open_dir_leaf_nofollow(path: &Path) -> io::Result<CapDir> {
+    let Some(leaf) = path.file_name() else {
+      return open_dir_nofollow(path);
+    };
+    let canon_parent = std::fs::canonicalize(parent_or_dot(path))?;
+    open_dir_nofollow(&canon_parent.join(leaf))
+  }
+  /// Returns `true` if `err` indicates a symlink rejection or if any component of `rel` under `anchor` is a symlink.
+  pub fn is_symlink_io_error(err: &io::Error, anchor: &CapDir, rel: &Path) -> bool {
+    if err.kind() == io::ErrorKind::InvalidInput && err.to_string().contains("symlink") {
+      return true;
+    }
+    let mut prefix = PathBuf::new();
+    for comp in rel.components() {
+      if let Component::Normal(seg) = comp {
+        prefix.push(seg);
+        if anchor.symlink_metadata(&prefix).is_ok_and(|m| m.file_type().is_symlink()) {
+          return true;
+        }
+      }
+    }
+    false
   }
   /// Opens or creates a directory rejecting symlinks at the leaf and any newly created suffix while
   /// permitting symlinked existing ancestors.

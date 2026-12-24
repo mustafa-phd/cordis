@@ -15,6 +15,7 @@ runtime = [
   "dep:cordis-fs",
   "dep:cordis-logger",
   "dep:cordis-spec",
+  "dep:cordis-package-sdk",
   "dep:cordis-package-wasm",
   "cordis-package-wasm/host",
   "dep:futures-util",
@@ -44,6 +45,7 @@ cordis-integrity = { path = "../cordis-integrity", features = ["pqc", "ledger"],
 cordis-fs = { path = "../cordis-fs", optional = true }
 cordis-logger = { path = "../cordis-logger", features = ["json"], optional = true }
 cordis-spec = { path = "../cordis-spec", optional = true }
+cordis-package-sdk = { path = "../cordis-package-sdk", default-features = false, optional = true }
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false, optional = true }
 futures-util = { workspace = true, optional = true }
 postcard = { workspace = true, optional = true }

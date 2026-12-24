@@ -9,10 +9,14 @@ use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
 use cordis_cli::wasm_bridges::{KvStore, WasmFsScope, fs_rpc_service_with_max_dir_entries, kv_rpc_service};
 use cordis_core::Context;
 use cordis_fs::{Fs, FsProvider, LocalFs};
-use cordis_package_wasm::{
-  FsReadDirRequest, FsReadDirResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysResponse, KvSetRequest, WasmManifestSignature, WasmPluginLoader, WasmPluginManifest,
-  WasmResourceLimits, WasmRpcCallerContext, WasmTrustPolicy, decode_postcard, encode_postcard,
-};
+use cordis_package_sdk::fs::ReadDirRequest as FsReadDirRequest;
+use cordis_package_sdk::fs::ReadDirResponse as FsReadDirResponse;
+use cordis_package_sdk::services::kv::KvIncrementRequest;
+use cordis_package_sdk::services::kv::KvIncrementResponse;
+use cordis_package_sdk::services::kv::KvListKeysPrefixRequest;
+use cordis_package_sdk::services::kv::KvListKeysResponse;
+use cordis_package_sdk::services::kv::KvSetRequest;
+use cordis_package_wasm::{WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmRpcCallerContext, WasmTrustPolicy, decode_postcard, encode_postcard, sign_wasm_artifact};
 use url::Url;
 
 use crate::common::TempDir;
@@ -21,7 +25,9 @@ use crate::common::TempDir;
 #[tokio::test]
 async fn server_rpc_route_prefix_isolation_blocks_reserved_traversal_and_unscoped_paths() {
   use cordis_cli::wasm_bridges::{ServerRouteRegistry, server_rpc_service};
-  use cordis_package_wasm::{RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest};
+  use cordis_package_sdk::services::server::RegisterRouteRequest;
+  use cordis_package_sdk::services::server::RegisterRouteResponse;
+  use cordis_package_sdk::services::server::UnregisterRouteRequest;
 
   let limits = WasmResourceLimits { max_routes_per_plugin: 4, ..WasmResourceLimits::default() };
   let plugin = WasmRpcCallerContext::for_plugin(10, Arc::new(HashSet::new()), &limits);
@@ -88,7 +94,11 @@ async fn http_stream_upload_enforces_cumulative_byte_limit_and_releases_slot() {
   use crate::common::spawn_test_http_server;
   use cordis_cli::wasm_bridges::{WasmHttpPolicy, http_client_rpc_service_with_upload_limit};
   use cordis_http::{Http, HttpConfig};
-  use cordis_package_wasm::{HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse, OutboundHostMatcher};
+  use cordis_package_sdk::services::http::HttpStreamRequestOpenRequest;
+  use cordis_package_sdk::services::http::HttpStreamRequestOpenResponse;
+  use cordis_package_sdk::services::http::HttpStreamWriteRequest;
+  use cordis_package_sdk::services::http::HttpStreamWriteResponse;
+  use cordis_package_wasm::OutboundHostMatcher;
   use tokio::io::AsyncReadExt;
 
   let (addr, server_task) = spawn_test_http_server(|mut sock| async move {
@@ -201,7 +211,9 @@ async fn wasm_fs_scope_invalid_url_and_native_runtime_boot_propagates_error() {
 #[tokio::test]
 async fn ssr_bridge_indexed_head_and_slot_ordering_quotas_and_fiber_cleanup() {
   use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
-  use cordis_package_wasm::{RegisterHeadHookRequest, RegisterSlotProviderRequest, SlotProviderSource};
+  use cordis_package_sdk::services::ssr::RegisterHeadHookRequest;
+  use cordis_package_sdk::services::ssr::RegisterSlotProviderRequest;
+  use cordis_package_sdk::services::ssr::SlotProviderSource;
 
   let bridge = SsrBridge::new();
   let rpc = ssr_rpc_service(bridge.clone());
@@ -334,7 +346,8 @@ async fn include_accepts_typed_wasm_manifests_and_enforces_signed_sidecar_immuta
   // 2. Signed sidecar immutability is still enforced even when preloaded/inline fields attempt to override it.
   let mut signed_sidecar = WasmPluginManifest::new("demo");
   signed_sidecar.allowed_events.insert("safe:event".into());
-  signed_sidecar.signature = Some(WasmManifestSignature { algorithm: "ml-dsa-65".into(), public_key: vec![0u8; 32], signature: vec![1u8; 64] });
+  let kp = cordis_integrity::MlDsa65Keypair::generate().unwrap();
+  signed_sidecar.signature = Some(sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some(signed_sidecar.name.clone()), Some(&signed_sidecar)).unwrap());
   std::fs::write(tmp.path().join("demo.wasm.postcard"), postcard::to_allocvec(&signed_sidecar).unwrap()).unwrap();
   std::fs::write(tmp.path().join("cordis.yml"), "- id: p1\n  name: ./demo.wasm\n  events:\n    - evil:event\n").unwrap();
 

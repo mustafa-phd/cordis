@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
 use cordis_integrity::MlDsa65Keypair;
+use cordis_package_sdk::SERVICE_KV;
 use cordis_package_wasm::{
-  SERVICE_KV, WasmHostError, WasmLogLevel, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcService, WasmSignatureEnvelope,
-  WasmTrustPolicy, decode_postcard, encode_postcard, sign_manifest_ml_dsa_65_signature,
+  WasmHostError, WasmLogLevel, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcService, WasmTrustPolicy, decode_postcard,
+  encode_postcard, sign_wasm_artifact,
 };
 use serde::{Deserialize, Serialize};
 
@@ -84,8 +85,8 @@ async fn byte_bus_host_rpc_guest_to_guest_rpc_and_pubsub_roundtrip() {
 
   let kp = MlDsa65Keypair::generate().unwrap();
   let wasm = guest_wasm_bytes();
-  let sig_a = WasmSignatureEnvelope::sign(kp.secret_key(), wasm, Some("plugin-a".into())).unwrap();
-  let sig_b = WasmSignatureEnvelope::sign(kp.secret_key(), wasm, Some("plugin-b".into())).unwrap();
+  let sig_a = sign_wasm_artifact(kp.secret_key(), wasm, Some("plugin-a".into()), None).unwrap();
+  let sig_b = sign_wasm_artifact(kp.secret_key(), wasm, Some("plugin-b".into()), None).unwrap();
 
   let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard)
     .unwrap()
@@ -99,10 +100,17 @@ async fn byte_bus_host_rpc_guest_to_guest_rpc_and_pubsub_roundtrip() {
 
   // Plugin A provides `svc_a` and subscribes to `bus:ping`.
   let man_a_base = WasmPluginManifest::new("plugin-a").with_allowed_events(["bus:ping", "e2e:disposed"]).with_allowed_provides(["svc_a"]).with_inject(["host_echo"]);
-  let man_a = man_a_base.clone().with_signature(sign_manifest_ml_dsa_65_signature(kp.secret_key(), wasm, &man_a_base).unwrap());
-  let comp_a_compiled = loader.compile_signed_bytes_async("plugin-a", wasm.to_vec(), sig_a).await.unwrap();
+  let man_a = man_a_base.clone().with_signature(sign_wasm_artifact(kp.secret_key(), wasm, None, Some(&man_a_base)).unwrap());
+  let comp_a_compiled = loader
+    .compile(
+      cordis_package_wasm::WasmSource::Bytes { name: ("plugin-a").into(), bytes: (wasm.to_vec()) },
+      cordis_package_wasm::CompileOptions { envelope: Some((sig_a).clone()), ..cordis_package_wasm::CompileOptions::default() },
+    )
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
   let obs_a = WasmPluginObserver::new();
-  let comp_a = loader.into_component_with_manifest(comp_a_compiled, &man_a, Some(obs_a.clone())).unwrap();
+  let comp_a = loader.into_component(comp_a_compiled, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(man_a.clone()), observer: Some(obs_a.clone()) }).unwrap();
   let cfg_a = WasmPluginConfig::from_value(&E2eConfig { service_name: "svc_a".into(), subscribe_topic: "bus:ping".into(), greeting: "from-a".into() }).unwrap();
   let fiber_a = ctx.components().use_component_with(comp_a, Arc::new(cfg_a), FiberOptions::default()).unwrap();
   assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
@@ -110,10 +118,17 @@ async fn byte_bus_host_rpc_guest_to_guest_rpc_and_pubsub_roundtrip() {
 
   // Plugin B provides `svc_b`, can call `svc_a` (guest-to-guest!) and emit `bus:ping`.
   let man_b_base = WasmPluginManifest::new("plugin-b").with_allowed_events(["bus:ping", "e2e:disposed"]).with_allowed_provides(["svc_b"]).with_inject(["svc_a"]);
-  let man_b = man_b_base.clone().with_signature(sign_manifest_ml_dsa_65_signature(kp.secret_key(), wasm, &man_b_base).unwrap());
-  let comp_b_compiled = loader.compile_signed_bytes_async("plugin-b", wasm.to_vec(), sig_b).await.unwrap();
+  let man_b = man_b_base.clone().with_signature(sign_wasm_artifact(kp.secret_key(), wasm, None, Some(&man_b_base)).unwrap());
+  let comp_b_compiled = loader
+    .compile(
+      cordis_package_wasm::WasmSource::Bytes { name: ("plugin-b").into(), bytes: (wasm.to_vec()) },
+      cordis_package_wasm::CompileOptions { envelope: Some((sig_b).clone()), ..cordis_package_wasm::CompileOptions::default() },
+    )
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
   let obs_b = WasmPluginObserver::new();
-  let comp_b = loader.into_component_with_manifest(comp_b_compiled, &man_b, Some(obs_b.clone())).unwrap();
+  let comp_b = loader.into_component(comp_b_compiled, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(man_b.clone()), observer: Some(obs_b.clone()) }).unwrap();
   let cfg_b = WasmPluginConfig::from_value(&E2eConfig { service_name: "svc_b".into(), subscribe_topic: String::new(), greeting: "from-b".into() }).unwrap();
   let fiber_b = ctx.components().use_component_with(comp_b, Arc::new(cfg_b), FiberOptions::default()).unwrap();
   assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
@@ -124,21 +139,21 @@ async fn byte_bus_host_rpc_guest_to_guest_rpc_and_pubsub_roundtrip() {
   assert_eq!(r1, EchoResponse { message: "from-a:world".into(), count: 2 });
 
   // 1b. Typed HtmlNode SSR fragment over postcard.
-  let frag_resp: cordis_package_wasm::SsrFragmentResponse = handle_a
+  let frag_resp: cordis_package_sdk::services::ssr::FragmentResponse = handle_a
     .call_service_typed(
       "svc_a",
       "render_fragment",
-      &cordis_package_wasm::SsrFragmentRequest { slot_id: 7, plugin: "plugin-a".into(), fragment: "card".into(), path: "/docs".into(), props: Vec::new() },
+      &cordis_package_sdk::services::ssr::FragmentRequest { slot_id: 7, plugin: "plugin-a".into(), fragment: "card".into(), path: "/docs".into(), props: Vec::new() },
     )
     .await
     .unwrap();
   assert_eq!(
     frag_resp,
-    cordis_package_wasm::SsrFragmentResponse {
+    cordis_package_sdk::services::ssr::FragmentResponse {
       slot_id: 7,
-      head: vec![cordis_package_wasm::SsrHeadElement::Meta { name: "x-plugin".into(), content: "plugin-a".into() }],
-      body: cordis_package_wasm::SsrFragmentBody::Nodes(vec![
-        cordis_package_wasm::SsrHtmlNode::element("section").attr("class", "card").child(cordis_package_wasm::SsrHtmlNode::element("p").child("from-a:/docs")),
+      head: vec![cordis_package_sdk::services::ssr::HeadElement::Meta { name: "x-plugin".into(), content: "plugin-a".into() }],
+      body: cordis_package_sdk::services::ssr::FragmentBody::Nodes(vec![
+        cordis_package_sdk::services::ssr::HtmlNode::element("section").attr("class", "card").child(cordis_package_sdk::services::ssr::HtmlNode::element("p").child("from-a:/docs")),
       ]),
     }
   );
@@ -190,16 +205,26 @@ async fn enforces_capability_denial_and_ml_dsa_65_rejection() {
 
   // Strict loader without trusted key rejects signed bytes.
   let kp = MlDsa65Keypair::generate().unwrap();
-  let sig = WasmSignatureEnvelope::sign(kp.secret_key(), wasm, Some("denied".into())).unwrap();
+  let sig = sign_wasm_artifact(kp.secret_key(), wasm, Some("denied".to_owned()), None).unwrap();
   let strict = WasmPluginLoader::with_defaults().unwrap();
   assert_eq!(strict.trust_policy(), WasmTrustPolicy::Strict);
-  assert!(matches!(strict.compile_signed_bytes_async("denied", wasm.to_vec(), sig).await, Err(WasmHostError::UntrustedKey { .. })));
+  assert!(matches!(
+    strict
+      .compile(
+        cordis_package_wasm::WasmSource::Bytes { name: ("denied").into(), bytes: (wasm.to_vec()) },
+        cordis_package_wasm::CompileOptions { envelope: Some((sig).clone()), ..cordis_package_wasm::CompileOptions::default() }
+      )
+      .await
+      .map(|o| o.unwrap()),
+    Err(WasmHostError::UntrustedKey { .. })
+  ));
 
   // Unsigned loader with empty `Inject` denies guest `host.call("host_echo", ...)`.
   let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["cap"]);
-  let compiled = loader.compile_bytes_async("cap-test", wasm.to_vec()).await.unwrap();
+  let compiled =
+    loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("cap-test").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap();
   let obs = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(compiled, Inject::empty(), Some(obs.clone()));
+  let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(obs.clone()) }).unwrap();
   let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "cap".into(), subscribe_topic: String::new(), greeting: "hi".into() }).unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
@@ -223,9 +248,10 @@ async fn traps_on_fuel_exhaustion_and_memory_limit_exceeded() {
   limits.init_fuel = Some(5_000_000);
 
   let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["trap"]);
-  let compiled = loader.compile_bytes_async("trap-test", wasm.to_vec()).await.unwrap();
+  let compiled =
+    loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("trap-test").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap();
   let obs = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(compiled, Inject::empty(), Some(obs.clone()));
+  let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(obs.clone()) }).unwrap();
   let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "trap".into(), subscribe_topic: String::new(), greeting: "hi".into() }).unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
@@ -248,7 +274,7 @@ async fn traps_on_fuel_exhaustion_and_memory_limit_exceeded() {
 type KvStoreMap = BTreeMap<(String, String), Vec<u8>>;
 
 fn build_kv_rpc_service(store: Arc<Mutex<KvStoreMap>>, call_counter: Option<Arc<AtomicUsize>>) -> Arc<WasmRpcService> {
-  use cordis_package_wasm::wire::services::kv::{
+  use cordis_package_sdk::services::kv::{
     KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest,
     KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest,
   };
@@ -311,7 +337,7 @@ async fn guest_kv_call<Req: Serialize, Res: for<'de> Deserialize<'de>>(handle: &
 
 #[tokio::test]
 async fn byte_bus_kv_rpc_and_concurrent_pool() {
-  use cordis_package_wasm::wire::services::kv::{
+  use cordis_package_sdk::services::kv::{
     KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest,
     KvListKeysResponse, KvSetRequest,
   };
@@ -322,17 +348,24 @@ async fn byte_bus_kv_rpc_and_concurrent_pool() {
 
   let kp = MlDsa65Keypair::generate().unwrap();
   let wasm = guest_wasm_bytes();
-  let sig = WasmSignatureEnvelope::sign(kp.secret_key(), wasm, Some("kv-guest".into())).unwrap();
+  let sig = sign_wasm_artifact(kp.secret_key(), wasm, Some("kv-guest".into()), None).unwrap();
 
   let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
   limits.max_concurrent_instances = 4;
 
   let loader = WasmPluginLoader::new(limits).unwrap().with_trusted_key(kp.public_key().clone()).with_allowed_inject([SERVICE_KV]).with_allowed_provides(["kv_client"]);
   let manifest_base = WasmPluginManifest::new("kv-guest").with_inject([SERVICE_KV]).with_allowed_provides(["kv_client"]);
-  let manifest = manifest_base.clone().with_signature(sign_manifest_ml_dsa_65_signature(kp.secret_key(), wasm, &manifest_base).unwrap());
-  let compiled = loader.compile_signed_bytes_async("kv-guest", wasm.to_vec(), sig).await.unwrap();
+  let manifest = manifest_base.clone().with_signature(sign_wasm_artifact(kp.secret_key(), wasm, None, Some(&manifest_base)).unwrap());
+  let compiled = loader
+    .compile(
+      cordis_package_wasm::WasmSource::Bytes { name: ("kv-guest").into(), bytes: (wasm.to_vec()) },
+      cordis_package_wasm::CompileOptions { envelope: Some((sig).clone()), ..cordis_package_wasm::CompileOptions::default() },
+    )
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
   let obs = WasmPluginObserver::new();
-  let comp = loader.into_component_with_manifest(compiled, &manifest, Some(obs.clone())).unwrap();
+  let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest.clone()), observer: Some(obs.clone()) }).unwrap();
   let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "kv_client".into(), subscribe_topic: String::new(), greeting: "kv".into() }).unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
@@ -406,7 +439,7 @@ async fn byte_bus_kv_rpc_and_concurrent_pool() {
 
 #[tokio::test]
 async fn byte_bus_enforces_payload_overflow_on_host_call_and_service_return() {
-  use cordis_package_wasm::wire::services::kv::KvGetRequest;
+  use cordis_package_sdk::services::kv::KvGetRequest;
 
   let ctx = Context::new();
   let kv_store: Arc<Mutex<KvStoreMap>> = Arc::new(Mutex::new(BTreeMap::new()));
@@ -421,9 +454,13 @@ async fn byte_bus_enforces_payload_overflow_on_host_call_and_service_return() {
 
   let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["overflow"]);
   let wasm = guest_wasm_bytes();
-  let compiled = loader.compile_bytes_async("overflow-test", wasm.to_vec()).await.unwrap();
+  let compiled = loader
+    .compile(cordis_package_wasm::WasmSource::Bytes { name: ("overflow-test").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default())
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
   let obs = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(compiled, Inject::from_names([SERVICE_KV]), Some(obs.clone()));
+  let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Inject::from_names([SERVICE_KV]), manifest: None, observer: Some(obs.clone()) }).unwrap();
   let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "overflow".into(), subscribe_topic: String::new(), greeting: "ovf".into() }).unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
@@ -473,8 +510,12 @@ async fn unprivileged_plugin_cannot_hijack_host_kv_service() {
 
   // Unprivileged plugin (deny_all capabilities, empty Inject) tries to provide "kv".
   let attacker_loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-  let attacker_compiled = attacker_loader.compile_bytes_async("attacker", wasm.to_vec()).await.unwrap();
-  let attacker_comp = attacker_loader.into_component(attacker_compiled, Inject::empty());
+  let attacker_compiled = attacker_loader
+    .compile(cordis_package_wasm::WasmSource::Bytes { name: ("attacker").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default())
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
+  let attacker_comp = attacker_loader.into_component(attacker_compiled, cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() }).unwrap();
   let attacker_cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: SERVICE_KV.into(), subscribe_topic: String::new(), greeting: "HIJACKED_MARKER".into() }).unwrap();
   let attacker_fiber = ctx.components().use_component_with(attacker_comp, Arc::new(attacker_cfg), FiberOptions::default()).unwrap();
   match attacker_fiber.settle().await {
@@ -486,9 +527,14 @@ async fn unprivileged_plugin_cannot_hijack_host_kv_service() {
 
   // Victim plugin authorized to call "kv" still receives the genuine host response.
   let victim_loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["victim"]);
-  let victim_compiled = victim_loader.compile_bytes_async("victim", wasm.to_vec()).await.unwrap();
+  let victim_compiled = victim_loader
+    .compile(cordis_package_wasm::WasmSource::Bytes { name: ("victim").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default())
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
   let victim_obs = WasmPluginObserver::new();
-  let victim_comp = victim_loader.into_component_with_observer(victim_compiled, Inject::from_names([SERVICE_KV]), Some(victim_obs.clone()));
+  let victim_comp =
+    victim_loader.into_component(victim_compiled, cordis_package_wasm::ComponentOptions { inject: Inject::from_names([SERVICE_KV]), manifest: None, observer: Some(victim_obs.clone()) }).unwrap();
   let victim_cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "victim".into(), subscribe_topic: String::new(), greeting: "victim".into() }).unwrap();
   let victim_fiber = ctx.components().use_component_with(victim_comp, Arc::new(victim_cfg), FiberOptions::default()).unwrap();
   assert_eq!(victim_fiber.settle().await, FiberSnapshot::Active);
@@ -514,15 +560,28 @@ async fn reserved_host_service_names_rejected_by_manifest_and_host_provide() {
   for reserved in [SERVICE_KV, "__cordis_internal"] {
     let manifest = WasmPluginManifest::new("reserved-test").with_allowed_provides([reserved]);
     assert!(matches!(manifest.validate(), Err(WasmHostError::InvalidManifest(_))));
-    assert!(matches!(loader.compile_bytes_with_manifest_async(&manifest, wasm.to_vec()).await, Err(WasmHostError::InvalidManifest(_))));
+    assert!(matches!(
+      loader
+        .compile(
+          cordis_package_wasm::WasmSource::Bytes { name: manifest.name.clone(), bytes: (wasm.to_vec()) },
+          cordis_package_wasm::CompileOptions { manifest: Some(manifest.clone()), ..cordis_package_wasm::CompileOptions::default() }
+        )
+        .await
+        .map(|o| o.unwrap()),
+      Err(WasmHostError::InvalidManifest(_))
+    ));
   }
 
   // 2. Even if granted via loader capabilities, host::provide rejects reserved names at runtime.
   let active_loader =
     WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["probe_svc", SERVICE_KV, "__cordis_internal"]);
-  let compiled = active_loader.compile_bytes_async("reserved-runtime", wasm.to_vec()).await.unwrap();
+  let compiled = active_loader
+    .compile(cordis_package_wasm::WasmSource::Bytes { name: ("reserved-runtime").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default())
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
   let obs = WasmPluginObserver::new();
-  let comp = active_loader.into_component_with_observer(compiled, Inject::from_names([SERVICE_KV]), Some(obs.clone()));
+  let comp = active_loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Inject::from_names([SERVICE_KV]), manifest: None, observer: Some(obs.clone()) }).unwrap();
   let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "probe_svc".into(), subscribe_topic: String::new(), greeting: "bad".into() }).unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
@@ -548,7 +607,12 @@ async fn host_provide_enforces_exclusive_ownership_and_dispose_isolation() {
 
   // Plugin 1 owns "shared_svc".
   let loader1 = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["shared_svc"]);
-  let comp1 = loader1.into_component(loader1.compile_bytes_async("owner-1", wasm.to_vec()).await.unwrap(), Inject::empty());
+  let comp1 = loader1
+    .into_component(
+      loader1.compile(cordis_package_wasm::WasmSource::Bytes { name: ("owner-1").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), ..cordis_package_wasm::ComponentOptions::default() },
+    )
+    .unwrap();
   let cfg1 = WasmPluginConfig::from_value(&E2eConfig { service_name: "shared_svc".into(), subscribe_topic: String::new(), greeting: "owner1".into() }).unwrap();
   let fiber1 = ctx.components().use_component_with(comp1, Arc::new(cfg1), FiberOptions::default()).unwrap();
   assert_eq!(fiber1.settle().await, FiberSnapshot::Active);
@@ -556,7 +620,12 @@ async fn host_provide_enforces_exclusive_ownership_and_dispose_isolation() {
   // Plugin 2 owns "plugin2_svc" and is also allowed to provide "shared_svc" (and call it).
   let loader2 = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["plugin2_svc", "shared_svc"]);
   let obs2 = WasmPluginObserver::new();
-  let comp2 = loader2.into_component_with_observer(loader2.compile_bytes_async("owner-2", wasm.to_vec()).await.unwrap(), Inject::from_names(["shared_svc"]), Some(obs2.clone()));
+  let comp2 = loader2
+    .into_component(
+      loader2.compile(cordis_package_wasm::WasmSource::Bytes { name: ("owner-2").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::from_names(["shared_svc"]), manifest: None, observer: Some(obs2.clone()) },
+    )
+    .unwrap();
   let cfg2 = WasmPluginConfig::from_value(&E2eConfig { service_name: "plugin2_svc".into(), subscribe_topic: String::new(), greeting: "owner2".into() }).unwrap();
   let fiber2 = ctx.components().use_component_with(comp2, Arc::new(cfg2), FiberOptions::default()).unwrap();
   assert_eq!(fiber2.settle().await, FiberSnapshot::Active);
@@ -572,7 +641,12 @@ async fn host_provide_enforces_exclusive_ownership_and_dispose_isolation() {
   // Caller Plugin 3 can still invoke Plugin 1's "shared_svc".
   let loader3 = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["caller3"]);
   let obs3 = WasmPluginObserver::new();
-  let comp3 = loader3.into_component_with_observer(loader3.compile_bytes_async("caller-3", wasm.to_vec()).await.unwrap(), Inject::from_names(["shared_svc"]), Some(obs3.clone()));
+  let comp3 = loader3
+    .into_component(
+      loader3.compile(cordis_package_wasm::WasmSource::Bytes { name: ("caller-3").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::from_names(["shared_svc"]), manifest: None, observer: Some(obs3.clone()) },
+    )
+    .unwrap();
   let cfg3 = WasmPluginConfig::from_value(&E2eConfig { service_name: "caller3".into(), subscribe_topic: String::new(), greeting: "caller3".into() }).unwrap();
   let fiber3 = ctx.components().use_component_with(comp3, Arc::new(cfg3), FiberOptions::default()).unwrap();
   assert_eq!(fiber3.settle().await, FiberSnapshot::Active);
@@ -597,7 +671,12 @@ async fn host_provide_enforces_max_provided_services_cap() {
 
   let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["svc_1", "svc_2", "svc_3"]);
   let obs = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(loader.compile_bytes_async("cap-limit", wasm.to_vec()).await.unwrap(), Inject::empty(), Some(obs.clone()));
+  let comp = loader
+    .into_component(
+      loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("cap-limit").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(obs.clone()) },
+    )
+    .unwrap();
   // apply() provides "svc_1" (count = 1).
   let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "svc_1".into(), subscribe_topic: String::new(), greeting: "cap".into() }).unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
@@ -628,7 +707,12 @@ async fn wire_direct_mutation_invalidates_store_service_cache() {
 
   let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["caller"]);
   let obs = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(loader.compile_bytes_async("wire-cache", wasm.to_vec()).await.unwrap(), Inject::empty().optional_name("wire_dyn"), Some(obs.clone()));
+  let comp = loader
+    .into_component(
+      loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("wire-cache").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty().optional_name("wire_dyn"), manifest: None, observer: Some(obs.clone()) },
+    )
+    .unwrap();
   let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "caller".into(), subscribe_topic: String::new(), greeting: "c".into() }).unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
@@ -680,13 +764,23 @@ async fn reentrant_self_and_mutual_rpc_cycles_fail_fast_and_dispose_cleanly() {
 
   let loader_b = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["cycle_b"]);
   let obs_b = WasmPluginObserver::new();
-  let comp_b = loader_b.into_component_with_observer(loader_b.compile_bytes_async("cycle-b", wasm.to_vec()).await.unwrap(), Inject::from_names(["bridge_a"]), Some(obs_b.clone()));
+  let comp_b = loader_b
+    .into_component(
+      loader_b.compile(cordis_package_wasm::WasmSource::Bytes { name: ("cycle-b").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::from_names(["bridge_a"]), manifest: None, observer: Some(obs_b.clone()) },
+    )
+    .unwrap();
   let cfg_b = WasmPluginConfig::from_value(&E2eConfig { service_name: "cycle_b".into(), subscribe_topic: String::new(), greeting: "b".into() }).unwrap();
   let fiber_b = ctx.components().use_component_with(comp_b, Arc::new(cfg_b), FiberOptions::default()).unwrap();
   assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
 
   let loader_a = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["cycle_a"]);
-  let comp_a = loader_a.into_component_with_observer(loader_a.compile_bytes_async("cycle-a", wasm.to_vec()).await.unwrap(), Inject::from_names(["bridge_a", "cycle_b"]), Some(obs_a.clone()));
+  let comp_a = loader_a
+    .into_component(
+      loader_a.compile(cordis_package_wasm::WasmSource::Bytes { name: ("cycle-a").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::from_names(["bridge_a", "cycle_b"]), manifest: None, observer: Some(obs_a.clone()) },
+    )
+    .unwrap();
   let cfg_a = WasmPluginConfig::from_value(&E2eConfig { service_name: "cycle_a".into(), subscribe_topic: String::new(), greeting: "a".into() }).unwrap();
   let fiber_a = ctx.components().use_component_with(comp_a, Arc::new(cfg_a), FiberOptions::default()).unwrap();
   assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
@@ -733,7 +827,16 @@ async fn wall_clock_call_timeout_drops_stalled_instance_releases_permit_and_reco
   limits.max_call_duration = Some(Duration::from_millis(60));
   let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["timeout_svc"]);
   let obs = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(loader.compile_bytes_async("timeout-plugin", wasm.to_vec()).await.unwrap(), Inject::from_names(["stalled_host"]), Some(obs.clone()));
+  let comp = loader
+    .into_component(
+      loader
+        .compile(cordis_package_wasm::WasmSource::Bytes { name: ("timeout-plugin").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default())
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::from_names(["stalled_host"]), manifest: None, observer: Some(obs.clone()) },
+    )
+    .unwrap();
   let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "timeout_svc".into(), subscribe_topic: String::new(), greeting: "alive".into() }).unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
@@ -762,7 +865,16 @@ async fn inbound_payload_limits_reject_oversized_calls_and_events_before_enterin
   limits.max_payload_bytes = 64;
   let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["bound_svc"]).with_allowed_events(["bound:ev"]);
   let obs = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(loader.compile_bytes_async("inbound-bound", wasm.to_vec()).await.unwrap(), Inject::empty(), Some(obs.clone()));
+  let comp = loader
+    .into_component(
+      loader
+        .compile(cordis_package_wasm::WasmSource::Bytes { name: ("inbound-bound").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default())
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(obs.clone()) },
+    )
+    .unwrap();
   let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "bound_svc".into(), subscribe_topic: "bound:ev".into(), greeting: "b".into() }).unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
@@ -813,7 +925,16 @@ async fn fiber_dispose_cancels_in_flight_host_rpc_without_hanging_at_acquire_man
   limits.max_call_duration = None;
   let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["dispose_svc"]);
   let obs = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(loader.compile_bytes_async("dispose-cancel", wasm.to_vec()).await.unwrap(), Inject::from_names(["blocking_host"]), Some(obs.clone()));
+  let comp = loader
+    .into_component(
+      loader
+        .compile(cordis_package_wasm::WasmSource::Bytes { name: ("dispose-cancel").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default())
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::from_names(["blocking_host"]), manifest: None, observer: Some(obs.clone()) },
+    )
+    .unwrap();
   let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "dispose_svc".into(), subscribe_topic: String::new(), greeting: "d".into() }).unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
@@ -854,7 +975,16 @@ async fn host_emit_fails_closed_for_capability_and_hop_limit_and_returns_ok_zero
     }));
 
   let obs = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(loader.compile_bytes_async("emit-fail-closed", wasm.to_vec()).await.unwrap(), Inject::empty(), Some(obs.clone()));
+  let comp = loader
+    .into_component(
+      loader
+        .compile(cordis_package_wasm::WasmSource::Bytes { name: ("emit-fail-closed").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default())
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(obs.clone()) },
+    )
+    .unwrap();
   let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "emit_svc".into(), subscribe_topic: String::new(), greeting: "e".into() }).unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
@@ -884,7 +1014,16 @@ async fn host_emit_fails_closed_for_capability_and_hop_limit_and_returns_ok_zero
       },
     ));
   let hop_obs = WasmPluginObserver::new();
-  let hop_comp = hop_loader.into_component_with_observer(hop_loader.compile_bytes_async("emit-hop-limit", wasm.to_vec()).await.unwrap(), Inject::empty(), Some(hop_obs.clone()));
+  let hop_comp = hop_loader
+    .into_component(
+      hop_loader
+        .compile(cordis_package_wasm::WasmSource::Bytes { name: ("emit-hop-limit").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default())
+        .await
+        .map(|o| o.unwrap())
+        .unwrap(),
+      cordis_package_wasm::ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(hop_obs.clone()) },
+    )
+    .unwrap();
   let hop_cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "hop_svc".into(), subscribe_topic: String::new(), greeting: "h".into() }).unwrap();
   let hop_fiber = ctx.components().use_component_with(hop_comp, Arc::new(hop_cfg), FiberOptions::default()).unwrap();
   assert_eq!(hop_fiber.settle().await, FiberSnapshot::Active);
@@ -899,31 +1038,31 @@ async fn host_emit_fails_closed_for_capability_and_hop_limit_and_returns_ok_zero
 #[tokio::test]
 async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
   use cordis_core::EventOptions;
-  use cordis_package_wasm::WasmEvent;
-  use cordis_package_wasm::wire::fs::{
+  use cordis_package_sdk::fs::{
     DirEntry, EntryType, MkdirRequest, ReadDirRequest, ReadDirResponse, ReadFileRequest, ReadFileResponse, RemoveRequest, RenameRequest, StatRequest, Stats, WriteFileRequest,
   };
-  use cordis_package_wasm::wire::services::env::{EnvGetRequest, EnvGetResponse, EnvListResponse};
-  use cordis_package_wasm::wire::services::http::{
+  use cordis_package_sdk::services::env::{EnvGetRequest, EnvGetResponse, EnvListResponse};
+  use cordis_package_sdk::services::http::{
     HttpRequest, HttpResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadRequest, HttpStreamReadResponse,
     HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
   };
-  use cordis_package_wasm::wire::services::kv::{
+  use cordis_package_sdk::services::kv::{
     KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest,
     KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest,
   };
-  use cordis_package_wasm::wire::services::logger::LogEntry;
-  use cordis_package_wasm::wire::services::server::{RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse};
-  use cordis_package_wasm::wire::services::ssr::{
+  use cordis_package_sdk::services::logger::LogEntry;
+  use cordis_package_sdk::services::server::{RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse};
+  use cordis_package_sdk::services::ssr::{
     FragmentBody, HeadElement, RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse,
     RenderTemplateRequest, RenderTemplateResponse, SlotProviderSource, UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
   };
-  use cordis_package_wasm::wire::services::timer::{
+  use cordis_package_sdk::services::timer::{
     CancelTimerRequest, CancelTimerResponse, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerInfo, NamedTimerRequest, PauseNamedTimerResponse, ResumeNamedTimerResponse, ScheduleCronRequest,
     ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse,
   };
-  use cordis_package_wasm::wire::services::variables::{VariableGetRequest, VariableGetResponse, VariableListKeysResponse};
-  use cordis_package_wasm::wire::services::{SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES};
+  use cordis_package_sdk::services::variables::{VariableGetRequest, VariableGetResponse, VariableListKeysResponse};
+  use cordis_package_sdk::services::{SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES};
+  use cordis_package_wasm::WasmEvent;
 
   let ctx = Context::new();
   let calls_log: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1319,10 +1458,11 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
     .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
     .with_allowed_provides(["sdk_rpc"])
     .with_allowed_events(["raw:topic", "e2e:disposed"]);
-  let compiled = loader.compile_bytes_async("sdk-rpc-e2e", wasm.to_vec()).await.unwrap();
+  let compiled =
+    loader.compile(cordis_package_wasm::WasmSource::Bytes { name: ("sdk-rpc-e2e").into(), bytes: (wasm.to_vec()) }, cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap();
   let obs = WasmPluginObserver::new();
   let inject = Inject::from_names([SERVICE_FS, SERVICE_HTTP, SERVICE_TIMER, SERVICE_LOGGER, SERVICE_ENV, SERVICE_KV, SERVICE_VARIABLES, SERVICE_SERVER, SERVICE_SSR]);
-  let comp = loader.into_component_with_observer(compiled, inject, Some(obs.clone()));
+  let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject, manifest: None, observer: Some(obs.clone()) }).unwrap();
   let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "sdk_rpc".into(), subscribe_topic: String::new(), greeting: "sdk".into() }).unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
