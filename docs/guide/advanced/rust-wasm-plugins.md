@@ -10,29 +10,23 @@ Any language that compiles to the WebAssembly Component Model (WASI Preview 2 / 
 
 ## Runnable Examples & Offline Scaffolder
 
-Scaffold a self-contained offline plugin starter in any of the seven built-in preset languages (Rust, C, C++, Go, Python, JavaScript, TypeScript) using `cordis new` (alias `create`) or `cordis init` from the native Rust `cordis-cli` crate (no Node.js required for scaffolding):
+Scaffold a self-contained offline Rust WASM plugin starter (`wasm-plugin`) using `cordis new` (alias `create`) or `cordis init` from the native Rust `cordis-cli` crate (no Node.js required for scaffolding):
 
 ```bash
-cargo run -p cordis-cli -- new my-rust-plugin   --template wasm-plugin        --yes
-cargo run -p cordis-cli -- new my-c-plugin      --template wasm-plugin-c      --yes
-cargo run -p cordis-cli -- new my-cpp-plugin    --template wasm-plugin-cpp    --yes
-cargo run -p cordis-cli -- new my-go-plugin     --template wasm-plugin-go     --yes
-cargo run -p cordis-cli -- new my-python-plugin --template wasm-plugin-python --yes
-cargo run -p cordis-cli -- new my-js-plugin     --template wasm-plugin-js     --yes
-cargo run -p cordis-cli -- new my-ts-plugin     --template wasm-plugin-ts     --yes
+cargo run -p cordis-cli -- new my-rust-plugin --template wasm-plugin --yes
 ```
 
-Every scaffolded WASM template embeds `wit/cordis-plugin.wit` directly from `crates/cordis-package-wasm/wit/plugin.wit` at compile time so the guest contract stays in lockstep with the host. For Component Model languages outside the seven built-in presets, configure an explicit `build: [...]` command and `watch_extensions: [...]` in `cordis.yml`.
+The `wasm-plugin` template embeds `wit/cordis-plugin.wit` directly from `crates/cordis-package-wasm/wit/plugin.wit` at compile time so the guest contract stays in lockstep with the host. For Component Model plugins written in other languages (C, C++, Go, Python, JavaScript, TypeScript, etc.), configure an explicit `build: [...]` command and `watch_extensions: [...]` in `cordis.yml`.
 
 Complete standalone examples in this repository:
 
-- [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin) — Rust (`cordis-package-sdk` `CordisPlugin`, `wasm32-wasip2`)
+- [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin) — Rust (`cordis-package-sdk` `CordisPlugin`, `wasm32-wasip2`, built-in `toolchain: rust` preset)
 - [`examples/wasm-plugin-c`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-c) — C (`wit-bindgen c`, `wasi-sdk`)
 - [`examples/wasm-plugin-cpp`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-cpp) — C++20 (`wit-bindgen c`, `wasi-sdk` `clang++`)
 - [`examples/wasm-plugin-go`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-go) — Go (TinyGo `-target=wasip2`, `wit-bindgen-go`)
 - [`examples/wasm-plugin-python`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-python) — Python (`componentize-py`)
-- [`examples/wasm-plugin-js`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-js) — JavaScript (`jco componentize`, built-in `toolchain: javascript` preset)
-- [`examples/wasm-plugin-ts`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-ts) — TypeScript (`tsc` + `jco componentize`, built-in `toolchain: typescript` preset)
+- [`examples/wasm-plugin-js`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-js) — JavaScript (`jco componentize`)
+- [`examples/wasm-plugin-ts`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-ts) — TypeScript (`tsc` + `jco componentize`)
 - [`examples/wasmtime-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasmtime-plugin) — Native Rust Wasmtime host (`cordis-package-wasm`) with `--profile <minimal|standard|polyglot>` and strict ML-DSA-65 verification
 
 See also the [Rust Quickstart](../rust-quickstart.md).
@@ -85,7 +79,7 @@ Key properties of `1.0.0`:
 | `standard` | 32 MiB          | 64 MiB              | 100,000,000     | 10,000,000     | **Rust, C, C++, Go**                                           |
 | `polyglot` | **64 MiB**      | **256 MiB**         | **500,000,000** | **25,000,000** | **Python (`componentize-py`), JS/TS (`jco` / StarlingMonkey)** |
 
-Embedded-runtime components (CPython in `componentize-py`, SpiderMonkey/StarlingMonkey in `jco componentize`) commonly exceed 32 MiB on disk and require larger heap/fuel budgets during startup. All Python, JavaScript, and TypeScript templates default to `profile: polyglot` in `cordis.yml`.
+Embedded-runtime components (CPython in `componentize-py`, SpiderMonkey/StarlingMonkey in `jco componentize`) commonly exceed 32 MiB on disk and require larger heap/fuel budgets during startup. Python, JavaScript, and TypeScript plugins should configure `profile: polyglot` in `cordis.yml`.
 
 ### `WasmWasiPolicy`
 
@@ -95,21 +89,21 @@ By default, `WasmPluginLoader` attaches a capability-scoped WASI Preview 2 conte
 - All external capabilities (KV, virtual filesystem, HTTP routes, host services, events, SSR) are mediated exclusively through the capability-scoped `cordis:plugin@1.0.0` `host` WIT interface.
 - Host integrators can pass `WasmWasiPolicy::new()` to drop `stdout`/`stderr` completely, or explicitly configure env vars, CLI args, and clock access via `WasmWasiPolicy` builders when required by polyglot runtimes.
 
-## Polyglot `cordis dev` & `cordis build` Workflow
+## `cordis dev` & `cordis build` Workflow
 
-Every scaffolded WASM plugin includes a `cordis.yml` with `source: .`, an explicit built-in `toolchain:` (`rust`, `c`, `cpp`, `go`, `python`, `javascript` / `js`, `typescript` / `ts`, or `auto` for automatic project-file detection), and a matching `profile:` (`standard` or `polyglot`):
+A scaffolded Rust WASM plugin includes a `cordis.yml` with `source: .`, a built-in `toolchain:` (`rust`, or `auto` for automatic `Cargo.toml` detection), and a matching `profile:` (`standard` or `polyglot`):
 
 ```yaml
 - id: my-plugin
-  name: ./build/my_plugin.wasm
+  name: ./target/wasm32-wasip2/release/my_plugin.wasm
   source: .
-  toolchain: python
-  profile: polyglot
+  toolchain: rust
+  profile: standard
   config:
     greeting: Hello from Cordis
 ```
 
-For languages outside the seven built-in presets (or when overriding a preset's default build steps), configure an explicit `build` command plus `watch_extensions`:
+For other Component Model languages (C, C++, Go, Python, JavaScript, TypeScript, Zig, etc.) — or when overriding the Rust preset's default build steps — configure an explicit `build: [...]` command plus `watch_extensions`:
 
 ```yaml
 - id: my-custom-plugin
@@ -120,7 +114,7 @@ For languages outside the seven built-in presets (or when overriding a preset's 
   watch_extensions: ['zig', 'wit']
 ```
 
-Use the unified `cordis` CLI across both built-in presets and custom build commands:
+Use the unified `cordis` CLI across both built-in Rust presets and custom build commands:
 
 ```bash
 # Watch source files, rebuild the wasm32-wasip2 component, and hot-reload
@@ -267,17 +261,18 @@ componentize-py -d wit -w plugin componentize app \
 
 See [`examples/wasm-plugin-python`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-python).
 
-### JavaScript (`toolchain: javascript` / `jco componentize`)
+### JavaScript (`jco componentize`)
 
-Prerequisites: Node.js `>=20` and `jco` (`@bytecodealliance/jco` / `@bytecodealliance/componentize-js`, installed via `npm install` or available on `PATH`).
+Prerequisites: Node.js `>=20` and `jco` (`@bytecodealliance/jco` / `@bytecodealliance/componentize-js`, installed in the plugin directory or available on `PATH`).
 
-Scaffold with `cordis new my-js-plugin --template wasm-plugin-js --yes`. The built-in `toolchain: javascript` preset (YAML alias: `js`; auto-detected when `package.json` is present without TypeScript sources) probes `src/plugin.js` (or `plugin`/`main`/`index`/`lib`/`app` with `.js`/`.mjs`), runs `jco componentize <entry> --wit <wit> --world-name <world> -o <output>`, and watches `package.json` plus `.js`, `.mjs`, `.cjs`, and `.wit` files:
+Configure an explicit `build` command and `watch_extensions` in `cordis.yml` with `profile: polyglot`:
 
 ```yaml
 - id: my-js-plugin
   name: ./build/my_js_plugin.wasm
   source: .
-  toolchain: javascript
+  build: ['jco', 'componentize', 'src/plugin.js', '--wit', 'wit', '--world-name', 'plugin', '-o', 'build/my_js_plugin.wasm']
+  watch_extensions: ['js', 'mjs', 'cjs', 'wit']
   profile: polyglot
   config:
     greeting: Hello
@@ -292,17 +287,18 @@ jco componentize src/plugin.js --wit wit --world-name plugin \
 
 See [`examples/wasm-plugin-js`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-js).
 
-### TypeScript (`toolchain: typescript` / `tsc` + `jco componentize`)
+### TypeScript (`tsc` + `jco componentize`)
 
-Prerequisites: Node.js `>=20`, `typescript` (`tsc`), and `jco` (`npm install`).
+Prerequisites: Node.js `>=20`, `typescript` (`tsc`), and `jco` (`@bytecodealliance/jco` / `@bytecodealliance/componentize-js`).
 
-Scaffold with `cordis new my-ts-plugin --template wasm-plugin-ts --yes`. The built-in `toolchain: typescript` preset (YAML alias: `ts`; auto-detected from `tsconfig.json` or `.ts`/`.mts`/`.cts` sources) probes `src/plugin.ts` (or `plugin`/`main`/`index`/`lib`/`app` with `.ts`/`.mts`), runs `tsc` followed by `jco componentize dist/<stem>.js --wit <wit> --world-name <world> -o <output>`, and watches `package.json`, `tsconfig.json`, and `.ts`, `.mts`, `.cts`, and `.wit` files:
+Configure an explicit `build` command and `watch_extensions` in `cordis.yml` with `profile: polyglot`:
 
 ```yaml
 - id: my-ts-plugin
   name: ./build/my_ts_plugin.wasm
   source: .
-  toolchain: typescript
+  build: ['sh', '-c', 'tsc && jco componentize dist/plugin.js --wit wit --world-name plugin -o build/my_ts_plugin.wasm']
+  watch_extensions: ['ts', 'mts', 'cts', 'wit']
   profile: polyglot
   config:
     greeting: Hello
@@ -359,4 +355,4 @@ CORDIS_WASM_PLUGIN_PATH=examples/wasm-plugin-python/build/cordis_example_wasm_pl
 
 - [`crates/cordis-package-wasm`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-wasm) — Wasmtime Component Model host runtime with `cordis:plugin@1.0.0` WIT interfaces, `WasmWasiPolicy`, `WasmResourceProfile`, `postcard` framing, ML-DSA-65 + BLAKE3 verification, and in-process `.wasm` hot reload.
 - [`crates/cordis-package-sdk`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-sdk) — Ergonomic Rust guest SDK (`CordisPlugin` / `export_plugin!`) targeting `wasm32-wasip2`, supporting native Rust unit tests with `encode` and `decode` helpers alongside end-to-end testing with `examples/wasmtime-plugin`.
-- [`crates/cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli) — Native Rust `cordis` CLI (`init`, `new`/`create`, `run`, `dev`, `build`, `info`, `check`, `config`, `doctor`, `keygen`, `sign-wasm`, `sign-ledger`, `verify-ledger`, `verify-wasm`, `wit`, `schema`, `manifest`, `completions`), including offline scaffolding for `rust-app` and seven built-in WASM Component Model plugin presets (Rust, C, C++, Go, Python, JavaScript, TypeScript), plus custom `build` steps for other languages.
+- [`crates/cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli) — Native Rust `cordis` CLI (`init`, `new`/`create`, `run`, `dev`, `build`, `info`, `check`, `config`, `doctor`, `keygen`, `sign-wasm`, `sign-ledger`, `verify-ledger`, `verify-wasm`, `wit`, `schema`, `manifest`, `completions`), including offline scaffolding for `rust-app` and `wasm-plugin` (Rust), built-in `auto`/`rust` build toolchains, plus custom `build: [...]` steps for other Component Model languages.

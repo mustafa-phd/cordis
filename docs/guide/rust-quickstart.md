@@ -147,11 +147,12 @@ cargo clippy --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets -
 ```rust
 use std::path::Path;
 use std::sync::Arc;
-use cordis_integrity::MlDsa65Keypair;
 use cordis_core::{Context, FiberOptions, Inject};
+use cordis_integrity::MlDsa65Keypair;
 use cordis_package_wasm::{
-    WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmRpcService, WasmSignatureEnvelope,
-    decode_postcard, encode_postcard,
+    CompileOptions, ComponentOptions, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver,
+    WasmRpcService, WasmSource, decode_postcard, encode_postcard, encode_wasm_envelope,
+    sign_wasm_artifact, wasm_signature_sidecar_path,
 };
 
 let ctx = Context::new();
@@ -169,23 +170,29 @@ ctx.provide_named("greeter", greeter)?;
 let wasm_path = Path::new("./my_plugin.wasm");
 let keypair = MlDsa65Keypair::generate()?;
 let wasm_bytes = std::fs::read(wasm_path)?;
-let envelope = WasmSignatureEnvelope::sign(keypair.secret_key(), &wasm_bytes, Some("my-plugin".into()))?;
+let envelope = sign_wasm_artifact(keypair.secret_key(), &wasm_bytes, Some("my-plugin".into()), None)?;
 std::fs::write(
-    WasmSignatureEnvelope::sidecar_path_for(wasm_path),
-    envelope.to_postcard()?,
+    wasm_signature_sidecar_path(wasm_path),
+    encode_wasm_envelope(&envelope)?,
 )?;
 
 let loader = WasmPluginLoader::with_defaults()?
     .with_trusted_key(keypair.public_key().clone())
     .with_allowed_provides(["example"])
     .with_allowed_events(["lifecycle:disposed"]);
-let compiled = loader.compile_file_async(wasm_path).await?;
+let compiled = loader
+    .compile(WasmSource::File(wasm_path.to_path_buf()), CompileOptions::default())
+    .await?
+    .ok_or("unexpected cache skip")?;
 let observer = WasmPluginObserver::new();
-let component = loader.into_component_with_observer(
+let component = loader.into_component(
     compiled,
-    Inject::from(["greeter"]),
-    Some(observer.clone()),
-);
+    ComponentOptions {
+        inject: Inject::from(["greeter"]),
+        manifest: None,
+        observer: Some(observer.clone()),
+    },
+)?;
 
 let config = WasmPluginConfig::from_value(&PluginConfig { greeting: "Welcome".to_owned() })?;
 let fiber = ctx

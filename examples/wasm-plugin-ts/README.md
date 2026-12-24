@@ -20,13 +20,14 @@ npm run build
 
 ## Using with `cordis build` and `cordis dev`
 
-TypeScript plugins are supported by the built-in `toolchain: typescript` preset (YAML alias: `ts`) in `cordis.yml`:
+Configure an explicit `build` command and `watch_extensions` in `cordis.yml` (the built-in `toolchain:` presets in `cordis-cli` are `auto` and `rust`):
 
 ```yaml
 - id: wasm-plugin-ts
   name: ./build/cordis_example_wasm_plugin_ts.wasm
   source: .
-  toolchain: typescript
+  build: ['sh', '-c', 'tsc && jco componentize dist/plugin.js --wit ../wit --world-name plugin -o build/cordis_example_wasm_plugin_ts.wasm']
+  watch_extensions: ['ts', 'mts', 'cts', 'wit']
   profile: polyglot
   allowed_provides: [example]
   allowed_events: [lifecycle:disposed]
