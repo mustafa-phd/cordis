@@ -7,7 +7,6 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use bytes::Bytes;
 use cordis_core::Context;
-use cordis_fs::Fs;
 use cordis_http::{
   DnsCacheConfig, Http, HttpConfig, HttpError, HttpErrorCode, NtexHttpTransport, NtexTransportConfig, ProxyConfig, RedirectMode, RequestBody, RequestConfig, SsrfDnsCache, validate_http_config,
 };
@@ -481,9 +480,8 @@ async fn proxy_ssrf_pins_http_absolute_form_and_https_connect_and_blocks_rebindi
 
   let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).dns_cache(dns_cache)).unwrap());
   let ctx = Context::new();
-  let fs = Arc::new(Fs::new());
   let http_cfg = HttpConfig { block_private_ips: Some(true), allow_loopback: Some(true), proxy: Some(ProxyConfig::all(proxy_srv.url())), ..HttpConfig::default() };
-  let http = Http::register_with(&ctx, http_cfg, fs, transport).unwrap();
+  let http = Http::register_with_transport(&ctx, http_cfg, transport).unwrap();
 
   let body = http.request("http://rebind.example/secret", RequestConfig::new().block_private_ips(true)).await.unwrap().text().await.unwrap();
   assert_eq!(body, "pinned-ok");
@@ -1325,7 +1323,7 @@ async fn proxy_ssrf_reuses_keep_alive_across_128_hosts_beyond_pool_limit() {
   let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pool_limit(4).dns_cache(dns_cache)).unwrap());
   let ctx = Context::new();
   let http_cfg = HttpConfig { block_private_ips: Some(true), allow_loopback: Some(true), keep_alive: Some(true), proxy: Some(ProxyConfig::http(proxy_srv.url())), ..HttpConfig::default() };
-  let http = Http::register_with(&ctx, http_cfg, Arc::new(Fs::new()), transport).unwrap();
+  let http = Http::register_with_transport(&ctx, http_cfg, transport).unwrap();
 
   const HOST_COUNT: usize = 128;
   let urls: Vec<String> = (0..HOST_COUNT).map(|i| format!("http://host-{i}.proxy-128.test/ping")).collect();
@@ -1364,7 +1362,7 @@ async fn proxy_shards_distinct_origins_across_workers_and_keeps_same_origin_affi
 
   let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(4)).unwrap());
   let ctx = Context::new();
-  let http = Http::register_with(&ctx, HttpConfig::default().with_proxy(ProxyConfig::http(proxy_srv.url())), Arc::new(Fs::new()), transport).unwrap();
+  let http = Http::register_with_transport(&ctx, HttpConfig::default().with_proxy(ProxyConfig::http(proxy_srv.url())), transport).unwrap();
 
   // Distinct origins through the same proxy must fan out across multiple worker threads.
   let seen_workers = Arc::new(Mutex::new(HashSet::<String>::new()));
@@ -1418,7 +1416,7 @@ async fn proxy_pool_lru_eviction_closes_idle_socket_deterministically() {
 
   let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pool_limit(2)).unwrap());
   let ctx = Context::new();
-  let http = Http::register_with(&ctx, HttpConfig::default(), Arc::new(Fs::new()), transport).unwrap();
+  let http = Http::register_with_transport(&ctx, HttpConfig::default(), transport).unwrap();
 
   let pa = ProxyConfig::http(proxy_a.server.url());
   let pb = ProxyConfig::http(proxy_b.server.url());
@@ -1459,7 +1457,7 @@ async fn proxy_ssrf_blocks_loopback_private_and_blocked_proxy_hosts() {
   let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).dns_cache(dns_cache)).unwrap());
   let ctx = Context::new();
   let http_cfg = HttpConfig { block_private_ips: Some(true), allow_loopback: Some(false), ..HttpConfig::default() };
-  let http = Http::register_with(&ctx, http_cfg, Arc::new(Fs::new()), transport).unwrap();
+  let http = Http::register_with_transport(&ctx, http_cfg, transport).unwrap();
 
   for proxy_url in [proxy_srv.url(), "http://10.0.0.1:8080".to_owned(), "http://localhost:8080".to_owned(), "http://private-proxy.example:8080".to_owned()] {
     assert_ssrf_blocked(
@@ -1509,7 +1507,7 @@ async fn proxy_ssrf_pins_proxy_hostname_via_dns_cache_without_second_lookup() {
   let ctx = Context::new();
   let proxy_url = format!("http://corp-proxy.nonexistent.invalid:{}", proxy_srv.port());
   let http_cfg = HttpConfig { block_private_ips: Some(true), allow_loopback: Some(true), proxy: Some(ProxyConfig::all(proxy_url)), ..HttpConfig::default() };
-  let http = Http::register_with(&ctx, http_cfg, Arc::new(Fs::new()), transport).unwrap();
+  let http = Http::register_with_transport(&ctx, http_cfg, transport).unwrap();
 
   let body = http.get("http://target.nonexistent.invalid/hello").send().await.unwrap().text().await.unwrap();
   assert_eq!(body, "proxy-pinned-ok");

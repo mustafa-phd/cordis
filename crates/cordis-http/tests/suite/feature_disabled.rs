@@ -103,3 +103,25 @@ mod compression_disabled {
     assert_eq!(resp2.bytes().await.unwrap().as_ref(), b"raw-gzip-payload");
   }
 }
+
+#[cfg(not(feature = "file-url"))]
+mod file_url_disabled {
+  use cordis_core::Context;
+  use cordis_http::{Http, HttpConfig, HttpErrorCode};
+
+  use crate::common::assert_ssrf_blocked;
+
+  #[tokio::test]
+  async fn file_url_returns_config_error_when_feature_disabled() {
+    let _tls_guard = crate::common::tls_cache_read_guard().await;
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+    let err = http.get("file:///etc/hosts").send().await.expect_err("file:// must fail when file-url feature is disabled");
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+    assert!(err.message().contains("file-url"), "expected file-url hint, got: {}", err.message());
+
+    let ssrf_err = http.get("file:///etc/hosts").block_private_ips(true).send().await.expect_err("file:// with block_private_ips must still fail closed with SSRF");
+    assert_ssrf_blocked(&ssrf_err);
+  }
+}

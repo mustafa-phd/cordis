@@ -1219,6 +1219,7 @@ mod errors_and_timeouts {
 }
 
 mod protocols_and_streaming {
+  #[cfg(feature = "file-url")]
   use std::collections::BTreeMap;
   use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
   use std::sync::Arc;
@@ -1227,29 +1228,41 @@ mod protocols_and_streaming {
 
   use bytes::Bytes;
   use cordis_core::{Context, EventOptions};
+  #[cfg(feature = "file-url")]
   use cordis_fs::Fs;
+  #[cfg(feature = "file-url")]
   use cordis_fs::memory::{MemoryFs, MemoryTree};
   use cordis_http::{
-    DecodedValue, HeaderPatch, Http, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent, HttpResponse, IpClass, NtexHttpTransport, RedirectAction, RedirectMode, RequestBody,
-    RequestConfig, ResolvedProxy, ResponseType, RetryConfig, classify_ip, decode_percent_strict, from_postcard_bytes, handle_data_url, to_postcard_bytes, validate_http_config,
+    DecodedValue, HeaderPatch, Http, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent, HttpResponse, IpClass, RedirectAction, RedirectMode, RequestBody, ResolvedProxy,
+    ResponseType, RetryConfig, classify_ip, decode_percent_strict, from_postcard_bytes, handle_data_url, to_postcard_bytes, validate_http_config,
   };
-  use futures_util::stream::{self, StreamExt};
+  #[cfg(feature = "file-url")]
+  use cordis_http::{NtexHttpTransport, RequestConfig};
+  use futures_util::stream;
+  #[cfg(feature = "file-url")]
+  use futures_util::stream::StreamExt;
   use tokio::io::AsyncWriteExt;
   use url::Url;
 
-  use crate::common::{GatedReadFs, http_default, http_with_base, make_fetch_init, read_chunked_wire_step, read_http_head, spawn_http_server, spawn_raw_server, tls_cache_read_guard};
+  #[cfg(feature = "file-url")]
+  use crate::common::GatedReadFs;
+  use crate::common::{http_default, http_with_base, make_fetch_init, read_chunked_wire_step, read_http_head, spawn_http_server, spawn_raw_server, tls_cache_read_guard};
 
   #[tokio::test]
   async fn data_url_and_file_url_protocols_via_cordis_fs() {
     let _tls_guard = tls_cache_read_guard().await;
     let ctx = Context::new();
-    let fs = Arc::new(Fs::new());
-    let mem = Arc::new(MemoryFs::new());
-    mem.populate("file:///", &BTreeMap::from([("hello.txt".to_string(), MemoryTree::text("from-memory-fs"))])).unwrap();
-    let _mount = fs.mount("file:", mem).unwrap();
-
-    let transport = Arc::new(NtexHttpTransport::new());
-    let http = Http::register_with(&ctx, HttpConfig::default(), fs, transport).unwrap();
+    #[cfg(feature = "file-url")]
+    let (http, _mount) = {
+      let fs = Arc::new(Fs::new());
+      let mem = Arc::new(MemoryFs::new());
+      mem.populate("file:///", &BTreeMap::from([("hello.txt".to_string(), MemoryTree::text("from-memory-fs"))])).unwrap();
+      let mount = fs.mount("file:", mem).unwrap();
+      let transport = Arc::new(NtexHttpTransport::new());
+      (Http::register_with(&ctx, HttpConfig::default(), fs, transport).unwrap(), mount)
+    };
+    #[cfg(not(feature = "file-url"))]
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
 
     // data: base64
     let b64 = http.get("data:text/plain;base64,SGVsbG8gV29ybGQ=").send_decoded().await.unwrap().into_text().unwrap();
@@ -1263,17 +1276,20 @@ mod protocols_and_streaming {
     let err_405 = http.post("data:text/plain,hi").body(RequestBody::empty()).send_decoded().await.unwrap_err();
     assert_eq!(err_405.status(), Some(405));
 
-    // file: via cordis-fs MemoryFs
-    let file_text = http.get("file:///hello.txt").send_decoded().await.unwrap().into_text().unwrap();
-    assert_eq!(file_text, "from-memory-fs");
+    #[cfg(feature = "file-url")]
+    {
+      // file: via cordis-fs MemoryFs
+      let file_text = http.get("file:///hello.txt").send_decoded().await.unwrap().into_text().unwrap();
+      assert_eq!(file_text, "from-memory-fs");
 
-    // file: missing -> 404
-    let err_404 = http.get("file:///does-not-exist.txt").send_decoded().await.unwrap_err();
-    assert_eq!(err_404.status(), Some(404));
+      // file: missing -> 404
+      let err_404 = http.get("file:///does-not-exist.txt").send_decoded().await.unwrap_err();
+      assert_eq!(err_404.status(), Some(404));
 
-    // file: non-GET -> 405
-    let file_405 = http.post("file:///hello.txt").body(RequestBody::empty()).send_decoded().await.unwrap_err();
-    assert_eq!(file_405.status(), Some(405));
+      // file: non-GET -> 405
+      let file_405 = http.post("file:///hello.txt").body(RequestBody::empty()).send_decoded().await.unwrap_err();
+      assert_eq!(file_405.status(), Some(405));
+    }
   }
 
   #[tokio::test]
@@ -1393,6 +1409,7 @@ mod protocols_and_streaming {
     assert_eq!(*received_body.lock().unwrap(), b"first-direct-second-direct");
   }
 
+  #[cfg(feature = "file-url")]
   #[tokio::test]
   async fn file_url_streams_incrementally_without_buffering_whole_file() {
     let _tls_guard = tls_cache_read_guard().await;
@@ -1669,7 +1686,6 @@ mod transport_async_close {
   use std::time::Duration;
 
   use cordis_core::Context;
-  use cordis_fs::Fs;
   use cordis_http::{FetchInit, Http, HttpConfig, HttpError, HttpErrorCode, HttpResponse, HttpTransport, NtexHttpTransport, NtexTransportConfig};
   use futures_util::FutureExt;
   use futures_util::future::BoxFuture;
@@ -1709,7 +1725,6 @@ mod transport_async_close {
   async fn http_fiber_disposal_uses_async_disposer_without_stalling_current_thread_runtime() {
     let _tls_guard = tls_cache_read_guard().await;
     let ctx = Context::new();
-    let fs = Arc::new(Fs::new());
     let close_started = Arc::new(Notify::new());
     let allow_finish = Arc::new(Notify::new());
     let close_async_calls = Arc::new(AtomicUsize::new(0));
@@ -1722,7 +1737,7 @@ mod transport_async_close {
       sync_close_calls: Arc::clone(&sync_close_calls),
     });
 
-    let _http = Http::register_with(&ctx, HttpConfig::default(), fs, transport).unwrap();
+    let _http = Http::register_with_transport(&ctx, HttpConfig::default(), transport).unwrap();
 
     // Concurrent tasks on the same single-threaded `current_thread` runtime wait until
     // `close_async` begins, complete a deterministic oneshot roundtrip, and then unblock it.

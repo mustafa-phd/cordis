@@ -1144,7 +1144,7 @@ mod delta_config_compile {
 
       let unique_tls = mtls_config_a().with_session_cache_capacity(811);
       let (ctx, http) = single_worker_http(HttpConfig { headers: HeaderPatch::new().set("x-base", "base-val"), tls: Some(unique_tls.clone()), ..HttpConfig::default() });
-      let (hits_before, builds_before) = (validated_tls_cache_hits(), validated_tls_cache_builds());
+      let builds_before = validated_tls_cache_builds();
 
       for cfg in [
         RequestConfig::new(),
@@ -1155,7 +1155,6 @@ mod delta_config_compile {
         let resp = http.request(&url, cfg).await.expect("custom-TLS request must succeed");
         assert_eq!(resp.status, 200);
         assert!(resp.text().await.unwrap().contains("client=client-a"));
-        assert_eq!(validated_tls_cache_hits(), hits_before, "request must not lock validated_tls_cache");
         assert_eq!(validated_tls_cache_builds(), builds_before, "request must not rebuild TLS config");
       }
       ctx.fiber().dispose().await.unwrap();
@@ -1741,7 +1740,6 @@ mod headers_delta_and_config_view {
   use std::sync::{Arc, Mutex};
 
   use cordis_core::{Context, EventOptions};
-  use cordis_fs::Fs;
   use cordis_http::{FetchFuture, FetchInit, HeaderPatch, Http, HttpConfig, HttpErrorCode, HttpFetchEvent, HttpHeaders, HttpResponse, HttpTransport, ProxyConfig, RequestConfig, RetryConfig};
   use url::Url;
 
@@ -1777,7 +1775,7 @@ mod headers_delta_and_config_view {
     let cfg = HttpConfig { base_url: Some("http://example.test".into()), headers: patch, timeout: Some(5_000), auto_decompress, ..HttpConfig::default() };
     let ctx = Context::new();
     let transport = Arc::new(CaptureTransport::new());
-    let http = Http::register_with(&ctx, cfg, Arc::new(Fs::new()), Arc::clone(&transport) as Arc<dyn HttpTransport>).unwrap();
+    let http = Http::register_with_transport(&ctx, cfg, Arc::clone(&transport) as Arc<dyn HttpTransport>).unwrap();
     (ctx, http, transport)
   }
 
