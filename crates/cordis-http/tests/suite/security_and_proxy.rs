@@ -376,8 +376,15 @@ mod ssrf_and_security {
     assert_eq!(fetch_text(&transport, pinned_url.clone(), direct_fetch_init(Some(vec![addr]), true, true, Some(true))).await, "ok");
     assert_ssrf_blocked(&transport.fetch(pinned_url.clone(), direct_fetch_init(Some(vec![addr]), true, false, Some(true))).await.expect_err("strict pinned must fail closed on 127.0.0.1"));
 
-    for blocked_url in ["http://169.254.169.254/latest/meta-data/", "http://10.0.0.1/secret", "http://[::ffff:127.0.0.1]:80/secret", "http://[fec0::1]:80/secret"] {
-      assert_ssrf_blocked(&transport.fetch(Url::parse(blocked_url).unwrap(), direct_fetch_init(None, true, true, Some(true))).await.expect_err("non-native-loopback private target must fail closed"));
+    assert_ssrf_blocked(
+      &transport.fetch(Url::parse("http://[::ffff:127.0.0.1]:80/secret").unwrap(), direct_fetch_init(None, true, false, Some(true))).await.expect_err("strict must fail closed on ::ffff:127.0.0.1"),
+    );
+
+    for blocked_url in [
+      "http://169.254.169.254/latest/meta-data/", "http://10.0.0.1/secret", "http://[::ffff:10.0.0.1]:80/secret", "http://[64:ff9b::127.0.0.1]:80/secret", "http://[::127.0.0.1]:80/secret",
+      "http://[fec0::1]:80/secret",
+    ] {
+      assert_ssrf_blocked(&transport.fetch(Url::parse(blocked_url).unwrap(), direct_fetch_init(None, true, true, Some(true))).await.expect_err("non-loopback private target must fail closed"));
     }
 
     let pinned_meta: SocketAddr = "169.254.169.254:80".parse().unwrap();

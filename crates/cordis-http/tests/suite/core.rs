@@ -418,20 +418,20 @@ mod unit {
     }
 
     #[test]
-    fn is_loopback_and_is_blocked_ip_only_exempt_native_loopback() {
-      for raw in ["127.0.0.1", "127.0.1.1", "127.255.255.254", "::1"] {
+    fn is_loopback_and_is_blocked_ip_cover_native_and_ipv4_mapped_loopback() {
+      for raw in ["127.0.0.1", "127.0.1.1", "127.255.255.254", "::1", "::ffff:127.0.0.1", "::ffff:127.0.0.2", "::ffff:127.255.255.254"] {
         let ip: IpAddr = raw.parse().unwrap();
-        assert!(is_loopback_ip(ip), "expected native loopback: {ip}");
+        assert!(is_loopback_ip(ip), "expected loopback: {ip}");
         assert!(is_blocked_ip(ip, false), "loopback must be blocked when allow_loopback=false: {ip}");
-        assert!(!is_blocked_ip(ip, true), "native loopback must be allowed when allow_loopback=true: {ip}");
+        assert!(!is_blocked_ip(ip, true), "loopback must be allowed when allow_loopback=true: {ip}");
       }
 
       for raw in [
-        "::ffff:127.0.0.1", "::127.0.0.1", "::ffff:0:127.0.0.1", "64:ff9b::127.0.0.1", "2002:7f00:0001::1", "2001::1", "0.0.0.0", "10.0.0.1", "100.64.0.1", "169.254.169.254", "172.16.0.1",
-        "192.168.1.1", "::", "fc00::1", "fe80::1", "fec0::1",
+        "::ffff:10.0.0.1", "::127.0.0.1", "::ffff:0:127.0.0.1", "64:ff9b::127.0.0.1", "2002:7f00:0001::1", "2001::1", "2001:0:4136:e378:8000:63bf:80ff:fffe", "0.0.0.0", "10.0.0.1", "100.64.0.1",
+        "169.254.169.254", "172.16.0.1", "192.168.1.1", "::", "fc00::1", "fe80::1", "fec0::1",
       ] {
         let ip: IpAddr = raw.parse().unwrap();
-        assert!(!is_loopback_ip(ip), "must not be native loopback: {ip}");
+        assert!(!is_loopback_ip(ip), "must not be loopback: {ip}");
         assert!(is_blocked_ip(ip, false), "must be blocked (strict): {ip}");
         assert!(is_blocked_ip(ip, true), "must remain blocked when allow_loopback=true: {ip}");
       }
@@ -3274,5 +3274,76 @@ mod header_validator_security_tests {
     let m_id = base.clone().with_client_identity_pem(b"cert".to_vec(), b"key".to_vec());
     assert_ne!(m_id.digest(), d_base);
     assert_eq!(m_id.digest(), HttpTlsConfig::new().with_client_identity_pem(b"cert".to_vec(), b"key".to_vec()).digest());
+  }
+
+  #[tokio::test]
+  async fn send_decoded_content_type_handles_multibyte_utf8_short_and_standard_values() {
+    use std::sync::Arc;
+
+    use cordis_core::Context;
+    use cordis_http::{DecodedValue, FetchFuture, FetchInit, Http, HttpConfig, HttpResponse, HttpTransport};
+    use url::Url;
+
+    struct StaticContentTypeTransport {
+      content_type: Option<String>,
+      body: &'static [u8],
+    }
+    impl HttpTransport for StaticContentTypeTransport {
+      fn fetch(&self, url: Url, _init: FetchInit) -> FetchFuture {
+        let ct = self.content_type.clone();
+        let body = self.body;
+        Box::pin(async move {
+          let mut resp = HttpResponse::new(200, "OK", body).with_url(url.as_str());
+          if let Some(ct) = ct {
+            resp = resp.with_header("content-type", ct);
+          }
+          Ok(resp)
+        })
+      }
+    }
+
+    async fn decode_with_ct(content_type: Option<&str>, body: &'static [u8]) -> DecodedValue {
+      let ctx = Context::new();
+      let transport = Arc::new(StaticContentTypeTransport { content_type: content_type.map(ToOwned::to_owned), body });
+      let cfg = HttpConfig { base_url: Some("http://example.test".into()), ..HttpConfig::default() };
+      let http = Http::register_with_transport(&ctx, cfg, transport).unwrap();
+      let decoded = http.get("/probe").send_decoded().await.unwrap();
+      ctx.fiber().dispose().await.unwrap();
+      decoded
+    }
+
+    // Multi-byte UTF-8 headers where byte offsets 5 and/or len - 5 land mid-codepoint,
+    // plus empty and short (< 5 bytes) headers must never panic and must fall back to ArrayBuffer.
+    let fallback_cases = [
+      "abcdé",                // offset 5 lands inside 2-byte 'é' (bytes 4..6)
+      "éabcd",                // len - 5 == 1 lands inside 2-byte 'é' (bytes 0..2)
+      "ab🎉cd",               // offset 5 and len - 5 == 3 both land inside 4-byte '🎉' (bytes 2..6)
+      "🎉🎉",                 // both boundaries land inside 4-byte codepoints
+      "abcdé; charset=utf-8", // mid-codepoint before ';' parameter
+      "éabcd; param=🎉",      // mid-codepoint with UTF-8 parameter
+      "",                     // empty Content-Type
+      "a",                    // 1 byte
+      "é",                    // 2 bytes
+      "text",                 // 4 bytes (< 5)
+      "json",                 // 4 bytes (< 5)
+      "application/octet-stream",
+    ];
+    for ct in fallback_cases {
+      let val = decode_with_ct(Some(ct), b"raw-bytes").await;
+      assert_eq!(val.into_bytes().unwrap().as_ref(), b"raw-bytes", "expected ArrayBuffer fallback for Content-Type: {ct:?}");
+    }
+
+    // JSON detection: application/json, +json suffix (ASCII case-insensitive), and absent header.
+    for ct in [Some("application/json"), Some("APPLICATION/JSON; charset=utf-8"), Some("application/problem+json"), Some("application/vnd.api+JSON; charset=utf-8"), Some("application/é+json"), None]
+    {
+      let val: serde_json::Value = decode_with_ct(ct, br#"{"ok":true}"#).await.into_json().unwrap();
+      assert_eq!(val, serde_json::json!({ "ok": true }), "expected Json for Content-Type: {ct:?}");
+    }
+
+    // Text detection: text/ prefix (ASCII case-insensitive).
+    for ct in ["text/plain", "TEXT/HTML; charset=utf-8", "Text/csv"] {
+      let val = decode_with_ct(Some(ct), b"hello text").await.into_text().unwrap();
+      assert_eq!(val, "hello text", "expected Text for Content-Type: {ct:?}");
+    }
   }
 }
