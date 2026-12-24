@@ -5,6 +5,13 @@
 
 extern crate alloc;
 
+#[cfg(feature = "host")]
+macro_rules! opt_builders {
+  ($($fn:ident($arg:ident: $ty:ty) => $f:ident = $v:expr;)*) => {
+    $(pub fn $fn(mut self, $arg: $ty) -> Self { self.$f = $v; self })*
+  };
+}
+
 #[cfg(all(feature = "bridges", not(target_arch = "wasm32")))]
 pub mod bridges;
 pub mod wire;
@@ -63,9 +70,15 @@ pub mod wasm_policy {
     s.split('?').next().unwrap_or(s)
   }
 
+  #[inline]
+  fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
+    let (sb, xb) = (s.as_bytes(), suffix.as_bytes());
+    sb.len() >= xb.len() && sb[sb.len() - xb.len()..].eq_ignore_ascii_case(xb)
+  }
+
   pub fn find_forbidden_native_extension(path: &str) -> Option<&'static str> {
-    let lower = strip_query_and_fragment(path).trim().to_ascii_lowercase();
-    FORBIDDEN_NATIVE_EXTENSIONS.iter().copied().find(|ext| lower.ends_with(ext))
+    let clean = strip_query_and_fragment(path).trim();
+    FORBIDDEN_NATIVE_EXTENSIONS.iter().copied().find(|ext| ends_with_ascii_ci(clean, ext))
   }
 
   #[inline]
@@ -75,8 +88,7 @@ pub mod wasm_policy {
 
   #[inline]
   pub fn is_wasm_path(path: &str) -> bool {
-    let clean = strip_query_and_fragment(path).trim();
-    clean.len() >= 5 && clean[clean.len() - 5..].eq_ignore_ascii_case(".wasm")
+    ends_with_ascii_ci(strip_query_and_fragment(path).trim(), ".wasm")
   }
 }
 
@@ -258,17 +270,10 @@ pub mod error {
     pub fn new(plugin_name: impl Into<String>, stage: WasmLifecycleStage) -> Self {
       Self { plugin_name: plugin_name.into(), stage, event_name: None, trap: None, stderr_excerpt: None }
     }
-    pub fn with_event(mut self, e: impl Into<String>) -> Self {
-      self.event_name = Some(e.into());
-      self
-    }
-    pub fn with_trap(mut self, t: WasmTrapKind) -> Self {
-      self.trap = Some(t);
-      self
-    }
-    pub fn with_stderr_excerpt(mut self, s: impl Into<String>) -> Self {
-      self.stderr_excerpt = Some(s.into());
-      self
+    opt_builders! {
+      with_event(e: impl Into<String>) => event_name = Some(e.into());
+      with_trap(t: WasmTrapKind) => trap = Some(t);
+      with_stderr_excerpt(s: impl Into<String>) => stderr_excerpt = Some(s.into());
     }
   }
 
@@ -592,21 +597,11 @@ pub mod limits {
       pub fn with_directory(d: impl Into<PathBuf>) -> Self {
         Self { directory: Some(d.into()), ..Self::default() }
       }
-      pub fn directory(mut self, d: impl Into<PathBuf>) -> Self {
-        self.directory = Some(d.into());
-        self
-      }
-      pub fn cleanup_interval(mut self, i: Duration) -> Self {
-        self.cleanup_interval = Some(i);
-        self
-      }
-      pub fn files_total_size_soft_limit(mut self, b: u64) -> Self {
-        self.files_total_size_soft_limit = Some(b);
-        self
-      }
-      pub fn fallback_to_memory(mut self, f: bool) -> Self {
-        self.fallback_to_memory = f;
-        self
+      opt_builders! {
+        directory(d: impl Into<PathBuf>) => directory = Some(d.into());
+        cleanup_interval(i: Duration) => cleanup_interval = Some(i);
+        files_total_size_soft_limit(b: u64) => files_total_size_soft_limit = Some(b);
+        fallback_to_memory(f: bool) => fallback_to_memory = f;
       }
     }
 
@@ -833,11 +828,6 @@ pub mod manifest {
   pub const WASM_MANIFEST_SIDECAR_EXT: &str = "postcard";
   pub const DEFAULT_MAX_SIDECAR_MANIFEST_BYTES: usize = 64 * 1024;
 
-  macro_rules! opt_builders {
-    ($($fn:ident($arg:ident: $ty:ty) => $f:ident = $v:expr;)*) => {
-      $(pub fn $fn(mut self, $arg: $ty) -> Self { self.$f = $v; self })*
-    };
-  }
   macro_rules! set_builders {
     ($($fn:ident => $f:ident),+ $(,)?) => {
       $(pub fn $fn(mut self, items: impl IntoIterator<Item = impl Into<String>>) -> Self { self.$f.extend(items.into_iter().map(Into::into)); self })+
@@ -1334,7 +1324,10 @@ pub mod manifest {
         for rel_cand in std::iter::once(direct).chain(alt) {
           let display = base.join(&rel_cand);
           match read_regular_file_relative_bounded_io(&anchor, &rel_cand, &display, max_bytes) {
-            Ok(bytes) => return Ok(Some((display.clone(), decode_and_validate_sidecar(&bytes, &display)?))),
+            Ok(bytes) => {
+              let manifest = decode_and_validate_sidecar(&bytes, &display)?;
+              return Ok(Some((display, manifest)));
+            }
             Err(WasmHostError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => continue,
             Err(e @ WasmHostError::FileTooLarge { .. }) => return Err(e),
             Err(WasmHostError::Io { source, .. }) if is_symlink_io_error(&source, &anchor, &rel_cand) => {
@@ -1419,10 +1412,11 @@ pub mod manifest {
 
     pub type WasmSignedEnvelope = SignedEnvelope<WasmArtifactSignatureBody>;
 
-    fn hash_opt_str(h: &mut Blake3Hasher, s: Option<&str>) {
-      match s {
-        Some(v) => {
-          h.update(&[1]).update_len_prefixed(v.as_bytes());
+    fn hash_opt<T>(h: &mut Blake3Hasher, v: Option<T>, f: impl FnOnce(&mut Blake3Hasher, T)) {
+      match v {
+        Some(x) => {
+          h.update(&[1]);
+          f(h, x);
         }
         None => {
           h.update(&[0]);
@@ -1430,15 +1424,16 @@ pub mod manifest {
       }
     }
 
+    fn hash_opt_str(h: &mut Blake3Hasher, s: Option<&str>) {
+      hash_opt(h, s, |h, v| {
+        h.update_len_prefixed(v.as_bytes());
+      });
+    }
+
     fn hash_opt_u64(h: &mut Blake3Hasher, v: Option<u64>) {
-      match v {
-        Some(n) => {
-          h.update(&[1]).update(&n.to_le_bytes());
-        }
-        None => {
-          h.update(&[0]);
-        }
-      }
+      hash_opt(h, v, |h, n| {
+        h.update(&n.to_le_bytes());
+      });
     }
 
     fn hash_sorted_set(h: &mut Blake3Hasher, set: &HashSet<String>) {
@@ -1548,44 +1543,15 @@ pub mod manifest {
       }
       hash_opt_str(&mut h, m.fs_root.as_deref());
       hash_opt_str(&mut h, m.profile.map(|p| p.as_str()));
-      match m.limits.as_ref() {
-        Some(l) => {
-          h.update(&[1]);
-          hash_limits(&mut h, l);
+      hash_opt(&mut h, m.limits.as_ref(), hash_limits);
+      hash_opt(&mut h, m.wasi.as_ref(), hash_wasi);
+      hash_opt(&mut h, m.config_schema.as_ref(), |h, s| {
+        h.update(&[u8::from(s.strict)]).update(&(s.fields.len() as u64).to_le_bytes());
+        for (k, f) in &s.fields {
+          h.update_len_prefixed(k.as_bytes()).update_len_prefixed(f.field_type.as_str().as_bytes()).update(&[u8::from(f.required), u8::from(f.secret)]);
+          hash_opt(h, f.default.as_ref(), hash_config_value);
         }
-        None => {
-          h.update(&[0]);
-        }
-      }
-      match m.wasi.as_ref() {
-        Some(w) => {
-          h.update(&[1]);
-          hash_wasi(&mut h, w);
-        }
-        None => {
-          h.update(&[0]);
-        }
-      }
-      match m.config_schema.as_ref() {
-        Some(s) => {
-          h.update(&[1, u8::from(s.strict)]).update(&(s.fields.len() as u64).to_le_bytes());
-          for (k, f) in &s.fields {
-            h.update_len_prefixed(k.as_bytes()).update_len_prefixed(f.field_type.as_str().as_bytes()).update(&[u8::from(f.required), u8::from(f.secret)]);
-            match f.default.as_ref() {
-              Some(d) => {
-                h.update(&[1]);
-                hash_config_value(&mut h, d);
-              }
-              None => {
-                h.update(&[0]);
-              }
-            }
-          }
-        }
-        None => {
-          h.update(&[0]);
-        }
-      }
+      });
       h.finalize()
     }
 
@@ -1593,14 +1559,9 @@ pub mod manifest {
       let mut h = Blake3Hasher::new();
       h.update(SIGNING_PAYLOAD_DOMAIN).update(&v.to_le_bytes()).update(key_id.as_bytes()).update(body.artifact_digest.as_bytes());
       hash_opt_str(&mut h, body.plugin_name.as_deref());
-      match body.manifest_digest.as_ref() {
-        Some(d) => {
-          h.update(&[1]).update(d.as_bytes());
-        }
-        None => {
-          h.update(&[0]);
-        }
-      }
+      hash_opt(&mut h, body.manifest_digest.as_ref(), |h, d| {
+        h.update(d.as_bytes());
+      });
       h.finalize()
     }
 

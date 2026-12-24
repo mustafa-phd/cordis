@@ -174,11 +174,24 @@ impl Wire {
   }
 
   fn dispatch_bucket(topic_key: &Arc<str>, bucket: &TopicBucket, payload: Arc<[u8]>, hops: u8) -> (u32, Vec<WasmPluginObserver>) {
-    let shared = SharedWasmEvent { topic: Arc::clone(topic_key), payload, hops };
+    let mut shared = Some(SharedWasmEvent { topic: Arc::clone(topic_key), payload, hops });
     let mut reached = 0u32;
     let mut dropped = Vec::new();
+    let mut remaining = bucket.subscribers.len();
     for sub in bucket.subscribers.values() {
-      match sub.event_tx.try_send(shared.clone()) {
+      remaining -= 1;
+      let ev = if remaining == 0 {
+        match shared.take() {
+          Some(s) => s,
+          None => break,
+        }
+      } else {
+        match shared.as_ref() {
+          Some(s) => s.clone(),
+          None => break,
+        }
+      };
+      match sub.event_tx.try_send(ev) {
         Ok(()) => reached = reached.saturating_add(1),
         Err(TrySendError::Full(_) | TrySendError::Closed(_)) => {
           if let Some(obs) = &sub.observer {
@@ -213,10 +226,10 @@ impl Wire {
   fn subscribe(self: &Arc<Self>, root: &Context, fiber_id: u64, topic: &str, event_tx: mpsc::Sender<SharedWasmEvent>, observer: Option<WasmPluginObserver>) -> Result<(), String> {
     let needs_shared = {
       let mut topics = write(&self.topics);
-      if !topics.map.contains_key(topic) {
-        topics.map.insert(Arc::from(topic), TopicBucket::default());
-      }
-      let bucket = topics.map.get_mut(topic).expect("topic exists");
+      let bucket = match topics.map.get_mut(topic) {
+        Some(b) => b,
+        None => topics.map.entry(Arc::from(topic)).or_default(),
+      };
       match bucket.subscribers.get_mut(&fiber_id) {
         Some(entry) => entry.ref_count += 1,
         None => {
@@ -723,9 +736,7 @@ macro_rules! cap_set_accessors {
   ($($with_fn:ident, $get_fn:ident => $field:ident);+ $(;)?) => {
     $(
       pub fn $with_fn<I: IntoIterator<Item = S>, S: Into<String>>(mut self, i: I) -> Self {
-        let mut s = (*self.$field).clone();
-        s.extend(i.into_iter().map(Into::into));
-        self.$field = Arc::new(s);
+        Arc::make_mut(&mut self.$field).extend(i.into_iter().map(Into::into));
         self
       }
       pub fn $get_fn(&self) -> &HashSet<String> {
@@ -767,9 +778,7 @@ impl WasmCapabilitySet {
     if self.allowed_outbound_hosts.is_empty() {
       self.allowed_outbound_hosts = Arc::new(compiled);
     } else {
-      let mut merged = (*self.allowed_outbound_hosts).clone();
-      merged.merge(compiled);
-      self.allowed_outbound_hosts = Arc::new(merged);
+      Arc::make_mut(&mut self.allowed_outbound_hosts).merge(compiled);
     }
     Ok(self)
   }
@@ -842,17 +851,7 @@ impl WasmCapabilitySet {
   }
 
   pub fn clamp_to_policy(&self, policy: &WasmCapabilityCeilingPolicy, trust_verified: bool) -> Self {
-    match policy {
-      WasmCapabilityCeilingPolicy::Allowlist(ceiling) => self.clamp_to(ceiling),
-      WasmCapabilityCeilingPolicy::PerPlugin { default, .. } => self.clamp_to(default),
-      WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback } => {
-        if trust_verified {
-          self.clone()
-        } else {
-          self.clamp_to(fallback)
-        }
-      }
-    }
+    self.clamp_to_policy_for_plugin(policy, "", trust_verified)
   }
 
   pub fn clamp_to_policy_for_plugin(&self, policy: &WasmCapabilityCeilingPolicy, plugin_name: &str, trust_verified: bool) -> Self {
@@ -860,8 +859,7 @@ impl WasmCapabilitySet {
       WasmCapabilityCeilingPolicy::Allowlist(ceiling) => self.clamp_to(ceiling),
       WasmCapabilityCeilingPolicy::PerPlugin { ceilings, default } => {
         let key = plugin_name.trim();
-        let ceiling = if key.is_empty() { default } else { ceilings.get(key).unwrap_or(default) };
-        self.clamp_to(ceiling)
+        self.clamp_to(if key.is_empty() { default } else { ceilings.get(key).unwrap_or(default) })
       }
       WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback } => {
         if trust_verified {
@@ -1174,31 +1172,18 @@ impl WasmRpcCallerContext {
     Self { owner_id: Some(owner_id), capabilities: Some(WasmCapabilitySet { allowed_events, ..WasmCapabilitySet::deny_all() }), limits: Arc::new(limits.clone()), ..Self::host() }
   }
 
-  pub fn with_plugin_name(mut self, n: impl Into<Arc<str>>) -> Self {
-    self.plugin_name = Some(n.into());
-    self
-  }
-  pub fn with_capability_source(mut self, s: CapabilitySource) -> Self {
-    self.capability_source = s;
-    self
-  }
-  pub fn with_fs_root(mut self, r: Option<String>) -> Self {
-    self.fs_root = r;
-    self
+  opt_builders! {
+    with_plugin_name(n: impl Into<Arc<str>>) => plugin_name = Some(n.into());
+    with_capability_source(s: CapabilitySource) => capability_source = s;
+    with_fs_root(r: Option<String>) => fs_root = r;
+    with_context(v: Context) => ctx = Some(v);
+    with_plugin_handle(v: WasmPluginHandleSlot) => plugin_handle = Some(v);
   }
   fn set_active_event_hops(&self, h: u8) {
     self.active_event_hops.store(h, Ordering::Release);
   }
   fn set_secondary_apply(&self, v: bool) {
     self.secondary_apply.store(v, Ordering::Release);
-  }
-  pub fn with_context(mut self, v: Context) -> Self {
-    self.ctx = Some(v);
-    self
-  }
-  pub fn with_plugin_handle(mut self, v: WasmPluginHandleSlot) -> Self {
-    self.plugin_handle = Some(v);
-    self
   }
 
   pub fn owner_id(&self) -> Option<u64> {
@@ -1539,7 +1524,7 @@ impl Drop for WasmStoreState {
 impl WasmStoreState {
   #[allow(clippy::too_many_arguments)]
   fn new_with_capabilities(
-    plugin_name: Arc<str>, ctx: Context, inject: Inject, limits: &WasmResourceLimits, wp: &WasmWasiPolicy, fs_root: Option<String>, cap: &WasmCapabilitySet, capability_source: CapabilitySource,
+    plugin_name: Arc<str>, ctx: Context, inject: Inject, limits: Arc<WasmResourceLimits>, wp: &WasmWasiPolicy, fs_root: Option<String>, cap: &WasmCapabilitySet, capability_source: CapabilitySource,
     event_tx: mpsc::Sender<SharedWasmEvent>, observer: Option<WasmPluginObserver>, handle_slot: Option<WasmPluginHandleSlot>, resources: Arc<PluginResourceRegistry>, log_sink: Option<WasmLogSink>,
   ) -> Self {
     let slot_id = resources.alloc_slot_id();
@@ -1562,6 +1547,8 @@ impl WasmStoreState {
     if !wp.allow_monotonic_clock {
       wb.monotonic_clock(DeniedMonotonicClock);
     }
+    let store_limits = limits.build_store_limits();
+    let invocation_fuel_budget = limits.effective_init_fuel();
     let caller_context = Arc::new(WasmRpcCallerContext {
       owner_id: Some(ctx.fiber().id()),
       plugin_name: Some(plugin_name),
@@ -1570,7 +1557,7 @@ impl WasmStoreState {
       capability_source,
       fs_root,
       capabilities: Some(cap.clone()),
-      limits: Arc::new(limits.clone()),
+      limits,
       active_event_hops: Arc::new(AtomicU8::new(0)),
       secondary_apply: Arc::new(AtomicBool::new(false)),
     });
@@ -1578,7 +1565,7 @@ impl WasmStoreState {
     let wire = Wire::for_context(&root_ctx).ok();
     let service_cache_epoch = (resources.service_epoch(), wire.as_ref().map_or(0, |w| w.service_epoch()));
     Self {
-      limits: limits.build_store_limits(),
+      limits: store_limits,
       wasi_ctx: wb.build(),
       wasi_table: wasmtime_wasi::ResourceTable::new(),
       stdout_stream,
@@ -1598,7 +1585,7 @@ impl WasmStoreState {
       service_cache: HashMap::new(),
       resources,
       host_calls_used: 0,
-      invocation_fuel_budget: limits.effective_init_fuel(),
+      invocation_fuel_budget,
     }
   }
 
@@ -1696,13 +1683,6 @@ impl WasmStoreState {
     self.wire.as_deref()
   }
 
-  fn cached_wire(&mut self) -> Option<Arc<Wire>> {
-    if self.wire.is_none() {
-      self.wire = Wire::for_context(&self.root_ctx).ok();
-    }
-    self.wire.clone()
-  }
-
   fn sync_service_cache_epoch(&mut self) -> bool {
     let ctx_epoch = self.resources.service_epoch();
     if ctx_epoch == UNCACHED_SERVICE_EPOCH {
@@ -1724,16 +1704,8 @@ impl WasmStoreState {
     if cacheable && let Some(cached) = self.service_cache.get(service) {
       return Ok(Arc::clone(cached));
     }
-    if let Some(svc) = self.ctx.get_named::<WasmRpcService>(service) {
-      let arc = svc.into_inner();
-      if cacheable {
-        self.service_cache.insert(service.to_owned(), Arc::clone(&arc));
-      }
-      return Ok(arc);
-    }
-    if let Some(wire) = self.cached_wire()
-      && let Some(svc) = wire.get_service(service)
-    {
+    let resolved = self.ctx.get_named::<WasmRpcService>(service).map(|svc| svc.into_inner()).or_else(|| self.cached_wire_ref().and_then(|wire| wire.get_service(service)));
+    if let Some(svc) = resolved {
       if cacheable {
         self.service_cache.insert(service.to_owned(), Arc::clone(&svc));
       }
@@ -1781,7 +1753,10 @@ impl WasmStoreState {
   }
 
   fn host_emit_validated(&mut self, topic: &str, payload: Vec<u8>, next_hops: u8) -> Result<u32, String> {
-    let Some(wire) = self.cached_wire() else {
+    if self.wire.is_none() {
+      self.wire = Wire::for_context(&self.root_ctx).ok();
+    }
+    let Some(wire) = self.wire.as_deref() else {
       let err = "event wire is unavailable for this plugin context".to_owned();
       if let Some(sink) = &self.log_sink {
         sink(self.plugin_name(), WasmLogLevel::Warn, &err);
@@ -1811,10 +1786,10 @@ impl WasmStoreState {
     let Some(handle_slot) = self.caller_context.plugin_handle().cloned() else {
       return Err("cannot provide a service outside a running plugin fiber".into());
     };
-    let service_name = service.clone();
+    let service_name: Arc<str> = Arc::from(service.as_str());
     let rpc = Arc::new(WasmRpcService::new(service.clone(), move |method, payload| {
       let slot = handle_slot.clone();
-      let svc = service_name.clone();
+      let svc = Arc::clone(&service_name);
       let m = method.to_owned();
       Box::pin(async move {
         let Some(handle) = slot.get() else {
@@ -2188,7 +2163,10 @@ impl WasmPluginHandle {
 
   fn decode_ctx(&self, ev: Option<&str>) -> WasmErrorContext {
     let ctx = WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Decode);
-    ev.map_or(ctx.clone(), |e| ctx.with_event(e))
+    match ev {
+      Some(e) => ctx.with_event(e),
+      None => ctx,
+    }
   }
 
   async fn run_pooled_call<'a, T, L, F>(&self, stage: WasmLifecycleStage, label: L, hops: u8, affinity: Option<WasmInstanceAffinity>, f: F) -> Result<(T, WasmInstanceAffinity), WasmHostError>
@@ -2214,7 +2192,7 @@ impl WasmPluginHandle {
         .with_context(err_ctx()),
       );
     }
-    let timeout = self.pool.factory.limits.max_call_duration;
+    let timeout = self.pool.factory.spec.limits.max_call_duration;
     let mut deadline: Option<Option<tokio::time::Instant>> = None;
     let mut dispose_rx: Option<watch::Receiver<bool>> = None;
 
@@ -2291,9 +2269,10 @@ impl WasmPluginHandle {
             if s.idle.contains(target_id) {
               match self.pool.permits.try_acquire() {
                 Ok(p) => {
-                  let inst = s.idle.remove(target_id).expect("idle contains target_id");
-                  s.checked_out.insert(target_id);
-                  acquired = Some((p, inst));
+                  if let Some(inst) = s.idle.remove(target_id) {
+                    s.checked_out.insert(target_id);
+                    acquired = Some((p, inst));
+                  }
                 }
                 Err(TryAcquireError::Closed) => closed = true,
                 Err(TryAcquireError::NoPermits) => wait_needed = true,
@@ -2334,10 +2313,10 @@ impl WasmPluginHandle {
         drop(permit);
         drop(_notify_guard);
         self.pool.schedule_replenishment();
-        return Err(contextualize_wasmtime_error(&self.plugin_name, stage, Some(lbl.as_ref()), &self.pool.factory.limits, err, None));
+        return Err(contextualize_wasmtime_error(&self.plugin_name, stage, Some(lbl.as_ref()), &self.pool.factory.spec.limits, err, None));
       }
     };
-    let started = self.pool.factory.observer.as_ref().map(|_| Instant::now());
+    let started = self.pool.factory.spec.observer.as_ref().map(|_| Instant::now());
     let call_outcome =
       race_disposed_inner(&self.pool.disposing, &self.pool.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), with_active_plugin_fiber(fiber_id, f(&mut live))).await;
     let result = match call_outcome {
@@ -2347,7 +2326,7 @@ impl WasmPluginHandle {
       }
       Some(Ok(res)) => res,
       Some(Err(dur)) => {
-        if let (Some(obs), Some(started)) = (&self.pool.factory.observer, started) {
+        if let (Some(obs), Some(started)) = (&self.pool.factory.spec.observer, started) {
           let consumed = match live.store.get_fuel() {
             Ok(rem) => initial_fuel.saturating_sub(rem),
             Err(_) => live.limits.initial_fuel.unwrap_or(0),
@@ -2362,7 +2341,7 @@ impl WasmPluginHandle {
         return Err(timed_out(dur));
       }
     };
-    if let (Some(obs), Some(started)) = (&self.pool.factory.observer, started) {
+    if let (Some(obs), Some(started)) = (&self.pool.factory.spec.observer, started) {
       let rem = live.store.get_fuel().unwrap_or(initial_fuel);
       obs.record_invocation(initial_fuel.saturating_sub(rem), u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
     }
@@ -2380,13 +2359,12 @@ impl WasmPluginHandle {
       Err(err) => {
         let lbl = label();
         let ex = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
-        let limits = live.limits.clone();
         drop(live);
         drop(slot_guard);
         drop(permit);
         drop(_notify_guard);
         self.pool.schedule_replenishment();
-        Err(contextualize_wasmtime_error(&self.plugin_name, stage, Some(lbl.as_ref()), &limits, err, ex))
+        Err(contextualize_wasmtime_error(&self.plugin_name, stage, Some(lbl.as_ref()), &self.pool.factory.spec.limits, err, ex))
       }
     }
   }
@@ -2422,7 +2400,7 @@ impl WasmPluginHandle {
   }
 
   async fn call_event_with_hops(&self, topic: &str, payload: &[u8], hops: u8) -> Result<(), WasmHostError> {
-    self.check_payload_size(WasmLifecycleStage::Event, || Cow::Borrowed(topic), payload.len(), self.pool.factory.limits.max_payload_bytes)?;
+    self.check_payload_size(WasmLifecycleStage::Event, || Cow::Borrowed(topic), payload.len(), self.pool.factory.spec.limits.max_payload_bytes)?;
     self
       .run_pooled_call(WasmLifecycleStage::Event, || Cow::Borrowed(topic), hops, None, async |live| live.bindings.cordis_plugin_guest().call_on_event(&mut live.store, topic, payload).await)
       .await
@@ -2435,7 +2413,7 @@ impl WasmPluginHandle {
 
   async fn call_service_bytes_inner(&self, service: &str, method: &str, payload: &[u8], affinity: Option<WasmInstanceAffinity>) -> Result<(Vec<u8>, WasmInstanceAffinity), WasmHostError> {
     let label = || Cow::Owned(format!("{service}.{method}"));
-    let max = self.pool.factory.limits.max_payload_bytes;
+    let max = self.pool.factory.spec.limits.max_payload_bytes;
     self.check_payload_size(WasmLifecycleStage::Call, label, payload.len(), max)?;
     let (bytes, used_affinity) =
       self.run_pooled_call(WasmLifecycleStage::Call, label, 0, affinity, async |live| live.bindings.cordis_plugin_guest().call_on_call(&mut live.store, service, method, payload).await).await?;
@@ -2447,24 +2425,27 @@ impl WasmPluginHandle {
     self.call_service_bytes_inner(service, method, payload, None).await.map(|(bytes, _)| bytes)
   }
 
+  async fn call_service_typed_inner<Req: Serialize + ?Sized, Res: DeserializeOwned>(
+    &self, service: &str, method: &str, req: &Req, affinity: Option<WasmInstanceAffinity>,
+  ) -> Result<(Res, WasmInstanceAffinity), WasmHostError> {
+    let payload = encode_postcard(req)?;
+    let (bytes, used) = self.call_service_bytes_inner(service, method, &payload, affinity).await?;
+    let res = decode_postcard(&bytes).map_err(|e| e.with_context(self.decode_ctx(Some(&format!("{service}.{method}")))))?;
+    Ok((res, used))
+  }
+
   pub async fn call_service_typed<Req: Serialize + ?Sized, Res: DeserializeOwned>(&self, service: &str, method: &str, req: &Req) -> Result<Res, WasmHostError> {
-    let bytes = self.call_service(service, method, encode_postcard(req)?).await?;
-    decode_postcard(&bytes).map_err(|e| e.with_context(self.decode_ctx(Some(&format!("{service}.{method}")))))
+    self.call_service_typed_inner(service, method, req, None).await.map(|(res, _)| res)
   }
 
   pub async fn call_service_typed_with_affinity<Req: Serialize + ?Sized, Res: DeserializeOwned>(&self, service: &str, method: &str, req: &Req) -> Result<(Res, WasmInstanceAffinity), WasmHostError> {
-    let payload = encode_postcard(req)?;
-    let (bytes, affinity) = self.call_service_bytes_inner(service, method, &payload, None).await?;
-    let res = decode_postcard(&bytes).map_err(|e| e.with_context(self.decode_ctx(Some(&format!("{service}.{method}")))))?;
-    Ok((res, affinity))
+    self.call_service_typed_inner(service, method, req, None).await
   }
 
   pub async fn call_service_typed_on_instance<Req: Serialize + ?Sized, Res: DeserializeOwned>(
     &self, affinity: WasmInstanceAffinity, service: &str, method: &str, req: &Req,
   ) -> Result<Res, WasmHostError> {
-    let payload = encode_postcard(req)?;
-    let (bytes, _) = self.call_service_bytes_inner(service, method, &payload, Some(affinity)).await?;
-    decode_postcard(&bytes).map_err(|e| e.with_context(self.decode_ctx(Some(&format!("{service}.{method}")))))
+    self.call_service_typed_inner(service, method, req, Some(affinity)).await.map(|(res, _)| res)
   }
 
   pub async fn is_alive(&self) -> bool {
@@ -2719,7 +2700,10 @@ fn resolve_manifest_plugin_name(m: &WasmPluginManifest, path: Option<&Path>) -> 
 }
 
 fn has_wasm_sig_suffix(path: &Path) -> bool {
-  path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().ends_with(".wasm.sig"))
+  path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+    let b = n.as_bytes();
+    b.len() >= 9 && b[b.len() - 9..].eq_ignore_ascii_case(b".wasm.sig")
+  })
 }
 
 fn record_wasm_ledger_event(ledger: &Mutex<IntegrityLedger>, kind: &str, plugin: &str, digest: Blake3Hash, signer: Option<Blake3Hash>) {
@@ -3063,7 +3047,7 @@ struct LivePluginInstance {
   instance_id: u64,
   store: Store<WasmStoreState>,
   bindings: bindings::Plugin,
-  limits: WasmResourceLimits,
+  limits: Arc<WasmResourceLimits>,
   tick_epoch: Arc<AtomicU64>,
   deadline_tick: Arc<AtomicU64>,
   ignore_pool_abort: Arc<AtomicBool>,
@@ -3129,23 +3113,31 @@ fn configure_store(
   Ok(ConfiguredStore { store, deadline_tick, ignore_pool_abort })
 }
 
-struct InstanceFactory {
+struct ComponentSpec {
   engine: Engine,
   plugin_pre: Arc<PluginPre>,
   plugin_name: Arc<str>,
-  ctx: Context,
   inject: Inject,
-  limits: WasmResourceLimits,
+  limits: Arc<WasmResourceLimits>,
   wasi_policy: WasmWasiPolicy,
   fs_root: Option<String>,
   log_sink: Option<WasmLogSink>,
   capabilities: WasmCapabilitySet,
   capability_source: CapabilitySource,
-  event_tx: mpsc::Sender<SharedWasmEvent>,
+  manifest_schema: Option<Arc<WasmConfigSchema>>,
   observer: Option<WasmPluginObserver>,
+  tick_epoch: Arc<AtomicU64>,
+  ledger: Arc<Mutex<IntegrityLedger>>,
+  digest: Blake3Hash,
+  signer: Option<Blake3Hash>,
+}
+
+struct InstanceFactory {
+  spec: Arc<ComponentSpec>,
+  ctx: Context,
+  event_tx: mpsc::Sender<SharedWasmEvent>,
   handle_slot: WasmPluginHandleSlot,
   resources: Arc<PluginResourceRegistry>,
-  tick_epoch: Arc<AtomicU64>,
   aborted: Arc<AtomicBool>,
   config_bytes: Arc<[u8]>,
 }
@@ -3167,35 +3159,36 @@ fn validate_manifest_config_bytes(schema: &WasmConfigSchema, plugin_name: &str, 
 
 impl InstanceFactory {
   async fn instantiate_and_apply(&self, is_secondary: bool) -> Result<LivePluginInstance, WasmHostError> {
+    let spec = &self.spec;
     let state = WasmStoreState::new_with_capabilities(
-      Arc::clone(&self.plugin_name),
+      Arc::clone(&spec.plugin_name),
       self.ctx.clone(),
-      self.inject.clone(),
-      &self.limits,
-      &self.wasi_policy,
-      self.fs_root.clone(),
-      &self.capabilities,
-      self.capability_source,
+      spec.inject.clone(),
+      Arc::clone(&spec.limits),
+      &spec.wasi_policy,
+      spec.fs_root.clone(),
+      &spec.capabilities,
+      spec.capability_source,
       self.event_tx.clone(),
-      self.observer.clone(),
+      spec.observer.clone(),
       Some(self.handle_slot.clone()),
       Arc::clone(&self.resources),
-      self.log_sink.clone(),
+      spec.log_sink.clone(),
     );
-    let ConfiguredStore { mut store, deadline_tick, ignore_pool_abort } = configure_store(&self.engine, state, &self.plugin_name, &self.limits, &self.tick_epoch, Some(&self.aborted))?;
-    let init_started = self.limits.max_call_duration.map(|_| Instant::now());
-    let bindings = match run_with_timeout(self.limits.max_call_duration, self.plugin_pre.instantiate_async(&mut store)).await {
+    let ConfiguredStore { mut store, deadline_tick, ignore_pool_abort } = configure_store(&spec.engine, state, &spec.plugin_name, &spec.limits, &spec.tick_epoch, Some(&self.aborted))?;
+    let init_started = spec.limits.max_call_duration.map(|_| Instant::now());
+    let bindings = match run_with_timeout(spec.limits.max_call_duration, spec.plugin_pre.instantiate_async(&mut store)).await {
       Ok(Ok(bindings)) => bindings,
       Ok(Err(e)) => {
         let ex = store.data_mut().flush_stdio_and_take_stderr_excerpt();
-        return Err(contextualize_wasmtime_error(&self.plugin_name, WasmLifecycleStage::Instantiate, None, &self.limits, e, ex));
+        return Err(contextualize_wasmtime_error(&spec.plugin_name, WasmLifecycleStage::Instantiate, None, &spec.limits, e, ex));
       }
       Err(timeout) => {
         drop(store);
-        return Err(WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Instantiate).with_trap(WasmTrapKind::CallTimedOut { timeout })));
+        return Err(WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Instantiate).with_trap(WasmTrapKind::CallTimedOut { timeout })));
       }
     };
-    store.data_mut().reset_host_call_budget(self.limits.effective_init_fuel());
+    store.data_mut().reset_host_call_budget(spec.limits.effective_init_fuel());
     struct SecondaryApplyGuard(Arc<WasmRpcCallerContext>);
     impl Drop for SecondaryApplyGuard {
       fn drop(&mut self) {
@@ -3207,7 +3200,7 @@ impl InstanceFactory {
       caller.set_secondary_apply(true);
       SecondaryApplyGuard(caller)
     });
-    let apply_outcome = match (self.limits.max_call_duration, init_started) {
+    let apply_outcome = match (spec.limits.max_call_duration, init_started) {
       (Some(total), Some(started)) => {
         let remaining = total.saturating_sub(started.elapsed());
         if remaining.is_zero() {
@@ -3225,19 +3218,19 @@ impl InstanceFactory {
       }
       Ok(Ok(Err(msg))) => {
         store.data_mut().flush_stdio();
-        return Err(WasmHostError::GuestError(truncate_guest_error(msg)).with_context(WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Init)));
+        return Err(WasmHostError::GuestError(truncate_guest_error(msg)).with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Init)));
       }
       Ok(Err(e)) => {
         let ex = store.data_mut().flush_stdio_and_take_stderr_excerpt();
-        return Err(contextualize_wasmtime_error(&self.plugin_name, WasmLifecycleStage::Init, None, &self.limits, e, ex));
+        return Err(contextualize_wasmtime_error(&spec.plugin_name, WasmLifecycleStage::Init, None, &spec.limits, e, ex));
       }
       Err(timeout) => {
         drop(store);
-        return Err(WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Init).with_trap(WasmTrapKind::CallTimedOut { timeout })));
+        return Err(WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Init).with_trap(WasmTrapKind::CallTimedOut { timeout })));
       }
     }
     let instance_id = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
-    Ok(LivePluginInstance { instance_id, store, bindings, limits: self.limits.clone(), tick_epoch: Arc::clone(&self.tick_epoch), deadline_tick, ignore_pool_abort, disposed: false })
+    Ok(LivePluginInstance { instance_id, store, bindings, limits: Arc::clone(&spec.limits), tick_epoch: Arc::clone(&spec.tick_epoch), deadline_tick, ignore_pool_abort, disposed: false })
   }
 }
 
@@ -3510,17 +3503,10 @@ impl CompileOptions {
   pub fn new() -> Self {
     Self::default()
   }
-  pub fn with_envelope(mut self, envelope: WasmSignedEnvelope) -> Self {
-    self.envelope = Some(envelope);
-    self
-  }
-  pub fn with_manifest(mut self, manifest: WasmPluginManifest) -> Self {
-    self.manifest = Some(manifest);
-    self
-  }
-  pub fn with_skip_if_digest(mut self, digest: Option<Blake3Hash>) -> Self {
-    self.skip_if_digest = digest;
-    self
+  opt_builders! {
+    with_envelope(envelope: WasmSignedEnvelope) => envelope = Some(envelope);
+    with_manifest(manifest: WasmPluginManifest) => manifest = Some(manifest);
+    with_skip_if_digest(digest: Option<Blake3Hash>) => skip_if_digest = digest;
   }
 }
 
@@ -3536,21 +3522,11 @@ impl ComponentOptions {
   pub fn new() -> Self {
     Self::default()
   }
-  pub fn with_inject(mut self, inject: Inject) -> Self {
-    self.inject = inject;
-    self
-  }
-  pub fn with_manifest(mut self, manifest: WasmPluginManifest) -> Self {
-    self.manifest = Some(manifest);
-    self
-  }
-  pub fn with_observer(mut self, observer: WasmPluginObserver) -> Self {
-    self.observer = Some(observer);
-    self
-  }
-  pub fn with_optional_observer(mut self, observer: Option<WasmPluginObserver>) -> Self {
-    self.observer = observer;
-    self
+  opt_builders! {
+    with_inject(inject: Inject) => inject = inject;
+    with_manifest(manifest: WasmPluginManifest) => manifest = Some(manifest);
+    with_observer(observer: WasmPluginObserver) => observer = Some(observer);
+    with_optional_observer(observer: Option<WasmPluginObserver>) => observer = observer;
   }
 }
 
@@ -3710,9 +3686,7 @@ impl WasmPluginLoader {
     self
   }
   pub fn with_trusted_key(mut self, pk: MlDsa65PublicKey) -> Self {
-    let mut s = (*self.trust_store).clone();
-    let _ = s.insert(pk);
-    self.trust_store = Arc::new(s);
+    let _ = Arc::make_mut(&mut self.trust_store).insert(pk);
     self
   }
   pub fn trust_policy(&self) -> WasmTrustPolicy {
@@ -4098,11 +4072,11 @@ impl WasmPluginLoader {
         let signer = if let Some(env) = opt_env {
           self.verify_envelope_sync(&name, digest, env, if m.has_policy_overrides() { Some(m) } else { None })?.signer_key_id
         } else if self.trust_policy == WasmTrustPolicy::Strict && m.signature.is_none() {
-          if path.is_none() || m.has_policy_overrides() {
+          let Some(p) = path.as_deref().filter(|_| !m.has_policy_overrides()) else {
             self.record_ledger_event("wasm.rejected", &name, digest, None);
             return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
-          }
-          let sidecar = self.load_sidecar_envelope_sync(path.as_deref().expect("file path"), &name, &bytes, Some(digest))?;
+          };
+          let sidecar = self.load_sidecar_envelope_sync(p, &name, &bytes, Some(digest))?;
           self.verify_envelope_sync(&name, digest, &sidecar, None)?.signer_key_id
         } else {
           v.signer_key_id
@@ -4144,36 +4118,40 @@ impl WasmPluginLoader {
     }
     let ctx = || WasmErrorContext::new(&meta.name, WasmLifecycleStage::Compile);
     validate_wasm_component_header(None, &bytes).map_err(|e| e.with_context(ctx()))?;
+    enum CompileRole {
+      Waiter(watch::Receiver<InFlightCompileOutcome>),
+      Leader(InFlightCompileSender),
+    }
     loop {
-      let (mut waiter_rx, mut leader_tx) = (None, None);
-      {
+      let role = {
         let mut map = self.lock_in_flight();
         if let Some(ex) = map.get(&digest) {
-          waiter_rx = Some(ex.subscribe());
+          CompileRole::Waiter(ex.subscribe())
         } else if let Some(c) = self.lock_cache().get(&digest).cloned() {
           drop(bytes);
           return Ok(meta.into_compiled(c));
         } else {
           let (tx, _rx) = watch::channel(None);
           map.insert(digest, tx.clone());
-          leader_tx = Some(tx);
+          CompileRole::Leader(tx)
         }
-      }
-      if let Some(mut rx) = waiter_rx {
-        match rx.wait_for(|v| v.is_some()).await {
-          Ok(g) => match g.as_ref().expect("watch value present") {
-            Ok(c) => {
+      };
+      let tx = match role {
+        CompileRole::Waiter(mut rx) => match rx.wait_for(|v| v.is_some()).await {
+          Ok(g) => match g.as_ref() {
+            Some(Ok(c)) => {
               let c = c.clone();
               drop(g);
               drop(bytes);
               return Ok(meta.into_compiled(c));
             }
-            Err(m) => return Err(WasmHostError::InvalidArtifact { message: m.clone() }.with_context(ctx())),
+            Some(Err(m)) => return Err(WasmHostError::InvalidArtifact { message: m.clone() }.with_context(ctx())),
+            None => continue,
           },
           Err(_) => continue,
-        }
-      }
-      let tx = leader_tx.expect("leader");
+        },
+        CompileRole::Leader(tx) => tx,
+      };
       let guard = InFlightCompileGuard { map: Arc::clone(&self.in_flight), digest, tx: tx.clone() };
       self.compile_count.fetch_add(1, Ordering::Release);
       let (engine, linker) = (self.engine.clone(), Arc::clone(&self.linker));
@@ -4293,53 +4271,47 @@ impl WasmPluginLoader {
     &self, compiled: CompiledWasmPlugin, inject: Inject, limits: WasmResourceLimits, wasi_policy: WasmWasiPolicy, fs_root: Option<String>, capabilities: WasmCapabilitySet,
     capability_source: CapabilitySource, manifest_schema: Option<Arc<WasmConfigSchema>>, observer: Option<WasmPluginObserver>,
   ) -> Component {
-    let (engine, log_sink, tick_epoch, ledger) = (self.engine.clone(), self.log_sink.clone(), Arc::clone(&self.tick_epoch), Arc::clone(&self.ledger));
-    let plugin_name: Arc<str> = Arc::from(compiled.name.as_str());
-    let (component_name, digest, signer, plugin_pre) = (compiled.name, compiled.digest, compiled.signer_key_id, compiled.plugin_pre);
-    let inject_exec = inject.clone();
+    let component_name = compiled.name;
+    let spec = Arc::new(ComponentSpec {
+      engine: self.engine.clone(),
+      plugin_pre: compiled.plugin_pre,
+      plugin_name: Arc::from(component_name.as_str()),
+      inject: inject.clone(),
+      limits: Arc::new(limits),
+      wasi_policy,
+      fs_root,
+      log_sink: self.log_sink.clone(),
+      capabilities,
+      capability_source,
+      manifest_schema,
+      observer,
+      tick_epoch: Arc::clone(&self.tick_epoch),
+      ledger: Arc::clone(&self.ledger),
+      digest: compiled.digest,
+      signer: compiled.signer_key_id,
+    });
     Component::from_executor(Arc::new(move |ctx, raw_config| {
-      let (engine, log_sink, limits, wasi_policy, fs_root, capabilities) = (engine.clone(), log_sink.clone(), limits.clone(), wasi_policy.clone(), fs_root.clone(), capabilities.clone());
-      let (tick_epoch, ledger, plugin_name, plugin_pre) = (Arc::clone(&tick_epoch), Arc::clone(&ledger), Arc::clone(&plugin_name), Arc::clone(&plugin_pre));
-      let (manifest_schema, inject_exec, observer) = (manifest_schema.clone(), inject_exec.clone(), observer.clone());
+      let spec = Arc::clone(&spec);
       Box::pin(async move {
-        let config_bytes: Arc<[u8]> = Arc::from(extract_config_bytes(&raw_config, limits.max_payload_bytes)?);
-        if let Some(schema) = manifest_schema.as_deref() {
-          validate_manifest_config_bytes(schema, &plugin_name, &config_bytes)?;
+        let config_bytes: Arc<[u8]> = Arc::from(extract_config_bytes(&raw_config, spec.limits.max_payload_bytes)?);
+        if let Some(schema) = spec.manifest_schema.as_deref() {
+          validate_manifest_config_bytes(schema, &spec.plugin_name, &config_bytes)?;
         }
-        let (event_tx, mut event_rx) = mpsc::channel(limits.event_queue_capacity.max(1));
+        let (event_tx, mut event_rx) = mpsc::channel(spec.limits.event_queue_capacity.max(1));
         let aborted = Arc::new(AtomicBool::new(false));
-        let (ea, aa) = (engine.clone(), Arc::clone(&aborted));
+        let (ea, aa) = (spec.engine.clone(), Arc::clone(&aborted));
         ctx.fiber().signal().on_abort(move || {
           aa.store(true, Ordering::Release);
           ea.increment_epoch();
         });
         let handle_slot = WasmPluginHandleSlot::new();
-        let resources = PluginResourceRegistry::new(&ctx, limits.max_subscriptions, limits.max_provided_services);
-        let factory = InstanceFactory {
-          engine,
-          plugin_pre,
-          plugin_name: Arc::clone(&plugin_name),
-          ctx: ctx.clone(),
-          inject: inject_exec,
-          limits: limits.clone(),
-          wasi_policy,
-          fs_root,
-          log_sink,
-          capabilities,
-          capability_source,
-          event_tx,
-          observer: observer.clone(),
-          handle_slot: handle_slot.clone(),
-          resources: Arc::clone(&resources),
-          tick_epoch,
-          aborted,
-          config_bytes,
-        };
-        let max_instances = limits.max_concurrent_instances.max(1);
-        let pool_slot_cap = if limits.enable_pooling_allocator { usize::try_from(limits.pool_total_component_instances.max(1)).unwrap_or(usize::MAX) } else { usize::MAX };
+        let resources = PluginResourceRegistry::new(&ctx, spec.limits.max_subscriptions, spec.limits.max_provided_services);
+        let max_instances = spec.limits.max_concurrent_instances.max(1);
+        let pool_slot_cap = if spec.limits.enable_pooling_allocator { usize::try_from(spec.limits.pool_total_component_instances.max(1)).unwrap_or(usize::MAX) } else { usize::MAX };
         let effective_warm_cap = max_instances.min(pool_slot_cap);
-        let prewarm_target = limits.prewarm_instances.clamp(1, effective_warm_cap);
-        let min_idle_instances = limits.min_idle_instances.min(effective_warm_cap);
+        let prewarm_target = spec.limits.prewarm_instances.clamp(1, effective_warm_cap);
+        let min_idle_instances = spec.limits.min_idle_instances.min(effective_warm_cap);
+        let factory = InstanceFactory { spec: Arc::clone(&spec), ctx: ctx.clone(), event_tx, handle_slot: handle_slot.clone(), resources: Arc::clone(&resources), aborted, config_bytes };
         let mut idle = IdleRegistry::with_capacity(max_instances);
         idle.push(factory.instantiate_and_apply(false).await?);
         if prewarm_target > 1 {
@@ -4375,16 +4347,16 @@ impl WasmPluginLoader {
             pool.abort_replenishment();
           }
         });
-        let handle = WasmPluginHandle { plugin_name: Arc::clone(&plugin_name), pool: Arc::clone(&pool) };
+        let handle = WasmPluginHandle { plugin_name: Arc::clone(&spec.plugin_name), pool: Arc::clone(&pool) };
         handle_slot.set(handle.clone());
-        if let Some(obs) = &observer {
+        if let Some(obs) = &spec.observer {
           obs.record_handle(handle.clone());
         }
         if min_idle_instances > initial_count {
           pool.schedule_replenishment();
         }
-        record_wasm_ledger_event(&ledger, if signer.is_some() { "wasm.load" } else { "wasm.load.unsigned" }, &plugin_name, digest, signer);
-        let (dh, dc, dobs) = (handle.clone(), ctx.clone(), observer.clone());
+        record_wasm_ledger_event(&spec.ledger, if spec.signer.is_some() { "wasm.load" } else { "wasm.load.unsigned" }, &spec.plugin_name, spec.digest, spec.signer);
+        let (dh, dc, dobs) = (handle, ctx, spec.observer.clone());
         let delivery_stack = current_active_plugin_stack();
         let delivery_task = tokio::spawn(with_inherited_plugin_stack(delivery_stack, async move {
           if max_instances <= 1 {
@@ -4448,24 +4420,24 @@ impl WasmPluginLoader {
           }
         }));
         Ok(EffectOutput::async_disposer(move || {
-          let (name, slot, ledger, pool) = (Arc::clone(&plugin_name), handle_slot.clone(), Arc::clone(&ledger), Arc::clone(&pool));
+          let (spec, slot, pool) = (Arc::clone(&spec), handle_slot.clone(), Arc::clone(&pool));
           Box::pin(async move {
             pool.disposing.store(true, Ordering::Release);
             let _ = pool.dispose_tx.send(true);
             pool.factory.aborted.store(true, Ordering::Release);
-            pool.factory.engine.increment_epoch();
+            spec.engine.increment_epoch();
             pool.abort_replenishment();
             slot.clear();
             pool.resources.close();
             delivery_task.abort();
             let _ = delivery_task.await;
             let max_p = u32::try_from(pool.max_instances).unwrap_or(u32::MAX);
-            let drained = run_with_timeout(pool.factory.limits.max_call_duration, pool.permits.acquire_many(max_p)).await.ok().and_then(Result::ok);
+            let drained = run_with_timeout(spec.limits.max_call_duration, pool.permits.acquire_many(max_p)).await.ok().and_then(Result::ok);
             pool.permits.close();
             drop(drained);
             let instances = pool.lock_state().idle.drain();
             let futs = instances.into_iter().map(|mut live| {
-              let name = Arc::clone(&name);
+              let name = Arc::clone(&spec.plugin_name);
               async move {
                 let mut err_out = None;
                 if !live.disposed {
@@ -4495,7 +4467,7 @@ impl WasmPluginLoader {
             });
             let dispose_err = join_all(futs).await.into_iter().flatten().next();
             pool.resources.drain_all();
-            record_wasm_ledger_event(&ledger, "wasm.unload", &name, digest, signer);
+            record_wasm_ledger_event(&spec.ledger, "wasm.unload", &spec.plugin_name, spec.digest, spec.signer);
             pool.disposed.store(true, Ordering::Release);
             if let Some(err) = dispose_err {
               return Err(CoreError::from(err));
