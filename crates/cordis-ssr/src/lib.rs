@@ -1099,6 +1099,16 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
         Html::Element(tag, attrs, ch) => {
           let tag = *tag;
           flush_tmpl(&mut tmpl, out);
+          if let Some(s) = tmpl.as_deref_mut()
+            && s.raw_tag.is_none()
+            && tag.eq_ignore_ascii_case("plaintext")
+          {
+            out.extend(["&lt;", tag]);
+            write_elem_attrs(attrs, out);
+            out.push('>');
+            push_rev(st, std::mem::take(ch));
+            continue;
+          }
           out.extend(["<", tag]);
           write_elem_attrs(attrs, out);
           out.push('>');
@@ -2181,8 +2191,7 @@ impl TemplateScanState {
       TagPending::OpenForeign if !self_closing => self.foreign_depth += 1,
       TagPending::OpenForeign => {}
       TagPending::CloseForeign => self.foreign_depth = self.foreign_depth.saturating_sub(1),
-      TagPending::OpenRaw(rt) if !self_closing => (self.raw_tag, self.script_esc) = (Some(rt), ScriptEsc::NONE),
-      TagPending::OpenRaw(_) => {}
+      TagPending::OpenRaw(rt) => (self.raw_tag, self.script_esc) = (Some(rt), ScriptEsc::NONE),
       TagPending::CloseRaw => (self.raw_tag, self.script_esc) = (None, ScriptEsc::NONE),
     }
   }
