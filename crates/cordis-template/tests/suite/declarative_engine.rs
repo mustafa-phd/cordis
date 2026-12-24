@@ -3501,3 +3501,42 @@ async fn streaming_multi_slot_errors_document_drop_alloc_exhaustion_and_post_ter
     assert!(cancelled_stream.next().await.is_none(), "polling cancelled TemplateStream again must return None");
   }
 }
+
+#[tokio::test]
+async fn unified_data_cordis_and_dom_clobbering_parity_with_ssr() {
+  use cordis_ssr::{h, is_blocked_fragment_id, is_dom_id_attr, is_reserved_cordis_attr, render_to_string as ssr_render};
+  let empty = RenderContext::new();
+  let p = props([("v", TemplateValue::from("1"))]);
+
+  // Both crates enforce identical `data-cordis` prefix blocking (including `data-cordisfoo` / `DATA-CORDISX`).
+  for attr in ["data-cordis", "data-cordis-s", "data-cordis-island", "data-cordisfoo", "DATA-CORDISX"] {
+    assert!(is_reserved_cordis_attr(attr), "cordis-ssr must block {attr}");
+    let tpl_out = render(&format!("<div {attr}=\"1\" class=\"ok\">x</div>"), &p, &empty).unwrap();
+    let dyn_out = render(&format!("<div {attr}=\"{{v}}\" class=\"ok\">x</div>"), &p, &empty).unwrap();
+    let ssr_out = ssr_render(h("div").attr(attr, "1").attr("class", "ok").text("x")).await;
+    assert_eq!(tpl_out, "<div class=\"ok\">x</div>", "static template must strip {attr}");
+    assert_eq!(dyn_out, "<div class=\"ok\">x</div>", "dynamic template must strip {attr}");
+    assert_eq!(ssr_out, "<div class=\"ok\">x</div>", "cordis-ssr must strip {attr}");
+  }
+
+  // Non-reserved attributes remain allowed in both crates.
+  for attr in ["data-cordi", "data-safe"] {
+    assert!(!is_reserved_cordis_attr(attr));
+    let tpl_out = render(&format!("<div {attr}=\"1\">x</div>"), &p, &empty).unwrap();
+    let ssr_out = ssr_render(h("div").attr(attr, "1").text("x")).await;
+    assert_eq!(tpl_out, format!("<div {attr}=\"1\">x</div>"));
+    assert_eq!(ssr_out, tpl_out);
+  }
+
+  // DOM-clobbering `id`/`name` parity across both crates.
+  for id_attr in ["id", "name", "ID", "Name"] {
+    assert!(is_dom_id_attr(id_attr));
+    for bad in ["window", "document", "cordis-s-0", "$cordisRC", "__proto__"] {
+      assert!(is_blocked_fragment_id(bad));
+      let tpl_out = render(&format!("<div {id_attr}=\"{bad}\" class=\"ok\">x</div>"), &p, &empty).unwrap();
+      let ssr_out = ssr_render(h("div").attr(id_attr, bad).attr("class", "ok").text("x")).await;
+      assert_eq!(tpl_out, "<div class=\"ok\">x</div>");
+      assert_eq!(ssr_out, tpl_out);
+    }
+  }
+}
