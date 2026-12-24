@@ -416,3 +416,246 @@ fn serialize_enforces_max_schema_depth_for_config_value_object_untagged_schema_a
   }
   let _ = ConfigObject::new();
 }
+
+#[test]
+fn postcard_golden_wire_parity_for_config_value_object_field_and_schema_type() {
+  use cordis_spec::schema::Field;
+  use cordis_spec::value::ConfigObject;
+
+  // ConfigValue discriminants: Null=0, Bool=1, Int=2, Float=3, String=4, Array=5, Object=6.
+  assert_eq!(postcard::to_allocvec(&ConfigValue::Null).unwrap(), vec![0]);
+  assert_eq!(postcard::to_allocvec(&ConfigValue::Bool(true)).unwrap(), vec![1, 1]);
+  assert_eq!(postcard::to_allocvec(&ConfigValue::Int(0)).unwrap(), vec![2, 0]);
+  assert_eq!(postcard::to_allocvec(&ConfigValue::String("ab".into())).unwrap(), vec![4, 2, b'a', b'b']);
+  assert_eq!(postcard::to_allocvec(&ConfigValue::Array(vec![ConfigValue::Null])).unwrap(), vec![5, 1, 0]);
+  assert_eq!(postcard::to_allocvec(&ConfigValue::object(vec![("k".into(), ConfigValue::Null)])).unwrap(), vec![6, 1, 1, b'k', 0]);
+
+  // ConfigObject serializes identically to Vec<(String, ConfigValue)>.
+  let obj = ConfigObject::from_entries(vec![("k".into(), ConfigValue::Bool(false))]);
+  assert_eq!(postcard::to_allocvec(&obj).unwrap(), vec![1, 1, b'k', 1, 0]);
+
+  // Field in non-human-readable postcard always emits all 4 fields: schema, required, default, description.
+  let bare_field = Field::new(SchemaType::Boolean, true);
+  assert_eq!(postcard::to_allocvec(&bare_field).unwrap(), vec![0, 1, 0, 0]);
+  let mut rich_field = Field::new(SchemaType::Boolean, false).with_default(ConfigValue::Null);
+  rich_field.description = Some("d".into());
+  assert_eq!(postcard::to_allocvec(&rich_field).unwrap(), vec![0, 0, 1, 0, 1, 1, b'd']);
+  assert_eq!(decode_strict::<Field>(&[0, 0, 1, 0, 1, 1, b'd']).unwrap(), rich_field);
+
+  // SchemaType discriminants: Boolean=0, Number=1, String=2, Array=3, Object=4, Union=5, Optional=6, Map=7, Integer=8, BoundedArray=9.
+  assert_eq!(postcard::to_allocvec(&SchemaType::Boolean).unwrap(), vec![0]);
+  assert_eq!(postcard::to_allocvec(&SchemaType::Array { items: Box::new(SchemaType::Boolean), max_items: None }).unwrap(), vec![3, 0, 0]);
+  assert_eq!(postcard::to_allocvec(&SchemaType::Union { variants: vec![SchemaType::Boolean] }).unwrap(), vec![5, 1, 0]);
+  assert_eq!(postcard::to_allocvec(&SchemaType::Optional { inner: Box::new(SchemaType::Boolean) }).unwrap(), vec![6, 0]);
+  assert_eq!(postcard::to_allocvec(&SchemaType::Map { values: Box::new(SchemaType::Boolean) }).unwrap(), vec![7, 0]);
+  assert_eq!(postcard::to_allocvec(&SchemaType::Integer { min: None, max: None }).unwrap(), vec![8, 0, 0]);
+  let bounded = SchemaType::array(SchemaType::Boolean).min_items(1).max_items(4).unique_items(true).build();
+  assert_eq!(postcard::to_allocvec(&bounded).unwrap(), vec![9, 0, 1, 1, 1, 4, 1]);
+  assert_eq!(decode_strict::<SchemaType>(&[9, 0, 1, 1, 1, 4, 1]).unwrap(), bounded);
+}
+
+#[test]
+fn human_readable_field_serialization_omits_none_and_preserves_some() {
+  use cordis_spec::schema::Field;
+
+  // Minimal human-readable serializer that records struct field names emitted by Field::serialize.
+  struct FieldNameCollector(Vec<&'static str>);
+  #[derive(Debug)]
+  struct DummyErr(String);
+  impl std::fmt::Display for DummyErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str(&self.0)
+    }
+  }
+  impl std::error::Error for DummyErr {}
+  impl serde::ser::Error for DummyErr {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+      Self(msg.to_string())
+    }
+  }
+  struct Discard;
+  impl serde::ser::SerializeSeq for Discard {
+    type Ok = ();
+    type Error = DummyErr;
+    fn serialize_element<T: ?Sized + serde::Serialize>(&mut self, _: &T) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn end(self) -> Result<(), DummyErr> {
+      Ok(())
+    }
+  }
+  impl serde::ser::SerializeTuple for Discard {
+    type Ok = ();
+    type Error = DummyErr;
+    fn serialize_element<T: ?Sized + serde::Serialize>(&mut self, _: &T) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn end(self) -> Result<(), DummyErr> {
+      Ok(())
+    }
+  }
+  impl serde::ser::SerializeTupleStruct for Discard {
+    type Ok = ();
+    type Error = DummyErr;
+    fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, _: &T) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn end(self) -> Result<(), DummyErr> {
+      Ok(())
+    }
+  }
+  impl serde::ser::SerializeTupleVariant for Discard {
+    type Ok = ();
+    type Error = DummyErr;
+    fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, _: &T) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn end(self) -> Result<(), DummyErr> {
+      Ok(())
+    }
+  }
+  impl serde::ser::SerializeMap for Discard {
+    type Ok = ();
+    type Error = DummyErr;
+    fn serialize_key<T: ?Sized + serde::Serialize>(&mut self, _: &T) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_value<T: ?Sized + serde::Serialize>(&mut self, _: &T) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn end(self) -> Result<(), DummyErr> {
+      Ok(())
+    }
+  }
+  impl serde::ser::SerializeStructVariant for Discard {
+    type Ok = ();
+    type Error = DummyErr;
+    fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, _: &'static str, _: &T) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn end(self) -> Result<(), DummyErr> {
+      Ok(())
+    }
+  }
+  struct FieldRecorder<'a>(&'a mut Vec<&'static str>);
+  impl serde::ser::SerializeStruct for FieldRecorder<'_> {
+    type Ok = ();
+    type Error = DummyErr;
+    fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, key: &'static str, _: &T) -> Result<(), DummyErr> {
+      self.0.push(key);
+      Ok(())
+    }
+    fn end(self) -> Result<(), DummyErr> {
+      Ok(())
+    }
+  }
+  impl<'a> serde::Serializer for &'a mut FieldNameCollector {
+    type Ok = ();
+    type Error = DummyErr;
+    type SerializeSeq = Discard;
+    type SerializeTuple = Discard;
+    type SerializeTupleStruct = Discard;
+    type SerializeTupleVariant = Discard;
+    type SerializeMap = Discard;
+    type SerializeStruct = FieldRecorder<'a>;
+    type SerializeStructVariant = Discard;
+    fn is_human_readable(&self) -> bool {
+      true
+    }
+    fn serialize_bool(self, _: bool) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_i8(self, _: i8) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_i16(self, _: i16) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_i32(self, _: i32) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_i64(self, _: i64) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_u8(self, _: u8) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_u16(self, _: u16) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_u32(self, _: u32) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_u64(self, _: u64) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_f32(self, _: f32) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_f64(self, _: f64) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_char(self, _: char) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_str(self, _: &str) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_none(self) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_some<T: ?Sized + serde::Serialize>(self, _: &T) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_unit(self) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(self, _: &'static str, _: &T) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<(), DummyErr> {
+      Ok(())
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Discard, DummyErr> {
+      Ok(Discard)
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Discard, DummyErr> {
+      Ok(Discard)
+    }
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Discard, DummyErr> {
+      Ok(Discard)
+    }
+    fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Discard, DummyErr> {
+      Ok(Discard)
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Discard, DummyErr> {
+      Ok(Discard)
+    }
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<FieldRecorder<'a>, DummyErr> {
+      Ok(FieldRecorder(&mut self.0))
+    }
+    fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Discard, DummyErr> {
+      Ok(Discard)
+    }
+  }
+
+  let bare = Field::new(SchemaType::Boolean, true);
+  let mut c1 = FieldNameCollector(Vec::new());
+  serde::Serialize::serialize(&bare, &mut c1).expect("human-readable bare Field");
+  assert_eq!(c1.0, vec!["schema", "required"]);
+
+  let mut rich = Field::new(SchemaType::Boolean, false).with_default(ConfigValue::Bool(true));
+  rich.description = Some("desc".into());
+  let mut c2 = FieldNameCollector(Vec::new());
+  serde::Serialize::serialize(&rich, &mut c2).expect("human-readable rich Field");
+  assert_eq!(c2.0, vec!["schema", "required", "default", "description"]);
+}
