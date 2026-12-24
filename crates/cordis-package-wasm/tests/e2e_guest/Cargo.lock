@@ -36,7 +36,6 @@ name = "cordis-package-sdk"
 version = "0.1.0"
 dependencies = [
  "cordis-package-wasm",
- "postcard",
  "serde",
  "wit-bindgen",
 ]
