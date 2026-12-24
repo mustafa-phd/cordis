@@ -295,8 +295,8 @@ mod imp {
   };
   use crate::{
     ATOMIC_RENAME_RETRIES, ATOMIC_TEMP_ATTEMPTS, BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, CopyOptions, DirEntry, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode,
-    FsProvider, FsResult, MAX_LINKS, OpContext, RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, Stats, SupportedOps, TransferOptions, WatchDisposer, Watcher,
-    WriteResult, ensure, ensure_trailing_slash, fserr, next_temp_name, rename_retry_delay_ms, validate_atomic_target, validate_write_opts,
+    FsProvider, FsResult, MAX_LINKS, OpContext, RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, Stats, SupportedOps, WatchDisposer, Watcher, WriteOptions, WriteResult,
+    ensure, ensure_trailing_slash, fserr, next_temp_name, rename_retry_delay_ms, validate_atomic_target, validate_write_opts,
   };
   #[cfg(unix)]
   use cap_std::fs::MetadataExt as CapMetadataExt;
@@ -1279,7 +1279,7 @@ mod imp {
       Err(e) => Err(err_for(is_conf, e, url, Op::Mut)),
     }
   }
-  fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, opts: &TransferOptions) -> FsResult<(GuardedFile, AtomicTempTarget)> {
+  fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, opts: &WriteOptions) -> FsResult<(GuardedFile, AtomicTempTarget)> {
     let map_miss = |e: FsError| match &opts.if_match {
       Some(exp) if e.code == FsErrorCode::NotFound => mismatch(url, exp, "no entry"),
       _ => e,
@@ -1340,7 +1340,7 @@ mod imp {
     }
     Ok((gf, AtomicTempTarget { guard, leaf, is_conf }))
   }
-  fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: AtomicTempTarget, url: &Url, opts: &TransferOptions) -> FsResult<()> {
+  fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: AtomicTempTarget, url: &Url, opts: &WriteOptions) -> FsResult<()> {
     flush_file(&mut gf.file, tail, opts.sync).map_err(|e| err_for(target.is_conf, e, url, Op::Mut))?;
     drop(gf);
     let pdir = &*target.guard.parent;
@@ -1415,7 +1415,7 @@ mod imp {
     }
     Ok((file, pending))
   }
-  fn open_for_write(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, opts: &TransferOptions) -> FsResult<(std::fs::File, Option<(u64, u64)>)> {
+  fn open_for_write(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, opts: &WriteOptions) -> FsResult<(std::fs::File, Option<(u64, u64)>)> {
     let no_im = opts.if_match.is_none();
     let spec = SafeOpenOptions {
       read: false,
@@ -1561,7 +1561,7 @@ mod imp {
         Ok(ReadResult { stream: rest, version: ver })
       })
     }
-    fn write(&self, url: Url, mut body: ByteStream, opts: TransferOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
+    fn write(&self, url: Url, mut body: ByteStream, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
       let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
       Box::pin(async move {
         let (p, t) = to_path(&url)?;

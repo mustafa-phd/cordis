@@ -23,7 +23,7 @@ url = { workspace = true, features = ["serde"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cap-std = { workspace = true }
 notify = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
+tokio = { workspace = true, features = ["rt"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -33,7 +33,7 @@ postcard = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [lints]
 workspace = true

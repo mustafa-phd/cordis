@@ -10,7 +10,7 @@ use cordis_fs::local::safe_open::{
   open_file_nofollow_in, open_file_nofollow_in_dir,
 };
 use cordis_fs::local::watcher::{classify_event_kind, map_event_kind, merge_event_kind};
-use cordis_fs::{CopyOptions, EntryType, FileTimes, FsErrorCode, FsIntercept, FsPermissionSet, RemoveOptions, StatOptions, WatchEventKind, WatchFilter, WatchOptions, WriteOptions};
+use cordis_fs::{CopyOptions, EntryType, FileTimes, FsErrorCode, FsIntercept, FsPermissionSet, RemoveOptions, StatOptions, WatchEventKind, WatchFilter, WatchOptions, WriteOptions, is_temporary_file};
 use futures_util::StreamExt;
 use notify::event::{CreateKind, DataChange, EventKind, ModifyKind, RemoveKind, RenameMode};
 use std::path::Path;
@@ -69,7 +69,7 @@ async fn local_fs_crud_atomic_exclusive_conditional_and_walk() {
 
   // Ensure no leaked temp files in sub/.
   let entries = fs.readdir(dir.url("sub/")).await.unwrap();
-  assert!(!entries.iter().any(|e| e.name().contains(".cordis-tmp-")));
+  assert!(!entries.iter().any(|e| is_temporary_file(&e.name())));
 
   fs.remove_with(dir.url("sub/"), RemoveOptions { recursive: true, force: false }).await.unwrap();
   assert!(!fs.exists(dir.url("sub/")).await.unwrap());
