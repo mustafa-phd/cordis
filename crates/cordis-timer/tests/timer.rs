@@ -1405,15 +1405,18 @@ mod runtime_tests {
 
   #[tokio::test(start_paused = true)]
   async fn extreme_durations_and_multi_decade_cron_do_not_panic() {
+    const DAY: u64 = 86_400;
     let root = Context::new();
-    let hits = Arc::new(AtomicUsize::new(0));
+    let max_hits = Arc::new(AtomicUsize::new(0));
+    let after_hits = Arc::new(AtomicUsize::new(0));
+    let every_hits = Arc::new(AtomicUsize::new(0));
 
-    let h1 = Arc::clone(&hits);
+    let h1 = Arc::clone(&max_hits);
     let max_after = root.after(Duration::MAX, async move {
       h1.fetch_add(1, Ordering::SeqCst);
     });
 
-    let h2 = Arc::clone(&hits);
+    let h2 = Arc::clone(&max_hits);
     let max_every = root.every(Duration::MAX, move || {
       let h2 = Arc::clone(&h2);
       async move {
@@ -1421,9 +1424,69 @@ mod runtime_tests {
       }
     });
 
+    // 65 days exceeds the 30-day MAX_SLEEP_CHUNK and spans 3 chunked sleeps (30d + 30d + 5d).
+    let ah = Arc::clone(&after_hits);
+    let after_65d = root.after(Duration::from_secs(65 * DAY), async move {
+      ah.fetch_add(1, Ordering::SeqCst);
+    });
+
+    // 35 days exceeds MAX_SLEEP_CHUNK and exercises the slow chunked path in Timers::every.
+    let eh = Arc::clone(&every_hits);
+    let every_35d = root.every(Duration::from_secs(35 * DAY), move || {
+      let eh = Arc::clone(&eh);
+      async move {
+        eh.fetch_add(1, Ordering::SeqCst);
+      }
+    });
+
+    yield_rounds(4).await;
+
+    // Day 34: crossed first 30-day chunk; neither 35-day every nor 65-day after has fired.
+    tokio::time::advance(Duration::from_secs(34 * DAY)).await;
+    yield_rounds(8).await;
+    assert_eq!(every_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(after_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(max_hits.load(Ordering::SeqCst), 0);
+
+    // Day 35: slow-path every fires its first tick; 65-day after still pending.
+    tokio::time::advance(Duration::from_secs(DAY)).await;
+    yield_rounds(8).await;
+    assert_eq!(every_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(after_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(max_hits.load(Ordering::SeqCst), 0);
+
+    // Day 64: crossed second 30-day chunk; 65-day after must not fire prematurely.
+    tokio::time::advance(Duration::from_secs(29 * DAY)).await;
+    yield_rounds(8).await;
+    assert_eq!(after_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(every_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(max_hits.load(Ordering::SeqCst), 0);
+
+    // Day 65: 65-day after fires exactly once.
+    tokio::time::advance(Duration::from_secs(DAY)).await;
+    yield_rounds(8).await;
+    assert_eq!(after_hits.load(Ordering::SeqCst), 1);
+    assert!(!after_65d.is_cancelled());
+    assert_eq!(every_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(max_hits.load(Ordering::SeqCst), 0);
+
+    // Day 70: slow-path every fires its second tick; 65-day after must not fire again.
+    tokio::time::advance(Duration::from_secs(5 * DAY)).await;
+    yield_rounds(8).await;
+    assert_eq!(every_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(after_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(max_hits.load(Ordering::SeqCst), 0);
+
+    // Day 105: slow-path every fires its third tick across another full 35-day chunked cycle.
+    tokio::time::advance(Duration::from_secs(35 * DAY)).await;
+    yield_rounds(8).await;
+    assert_eq!(every_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(after_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(max_hits.load(Ordering::SeqCst), 0);
+
     // 5th Thursday in February jumps 28 years from 2024-02-29 to 2052-02-29.
     let multi_decade = CronSchedule::parse("0 0 ? 2 THU#5").unwrap();
-    let h3 = Arc::clone(&hits);
+    let h3 = Arc::clone(&max_hits);
     let wall = Arc::new(AtomicI64::new(utc(2024, 2, 29, 0, 0, 0) * 1_000));
     let wall_c = Arc::clone(&wall);
     let long_cron = cron_with_clock(
@@ -1438,19 +1501,29 @@ mod runtime_tests {
       },
     );
 
-    // Advance past multiple sleep chunks and cron slices without panicking or firing.
+    // Advance past multiple 30s cron slices without panicking or firing.
     tokio::time::advance(Duration::from_secs(60 * 60)).await;
     yield_rounds(8).await;
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(max_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(after_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(every_hits.load(Ordering::SeqCst), 3);
     assert!(!max_after.is_cancelled());
     assert!(!max_every.is_cancelled());
+    assert!(!every_35d.is_cancelled());
     assert!(!long_cron.is_cancelled());
 
-    // Dispose cleanly cancels all three extreme-duration timers.
+    // Dispose cleanly cancels all active extreme-duration timers and stops future firings.
     root.fiber().dispose().await.unwrap();
     assert!(max_after.is_cancelled());
     assert!(max_every.is_cancelled());
+    assert!(every_35d.is_cancelled());
     assert!(long_cron.is_cancelled());
+
+    tokio::time::advance(Duration::from_secs(40 * DAY)).await;
+    yield_rounds(8).await;
+    assert_eq!(max_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(after_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(every_hits.load(Ordering::SeqCst), 3);
   }
 
   #[tokio::test(start_paused = true)]

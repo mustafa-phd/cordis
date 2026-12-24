@@ -591,22 +591,25 @@ mod runtime {
   const CRON_MAX_SLICE_MS: u64 = 30_000;
   const MAX_SLEEP_CHUNK: Duration = Duration::from_secs(30 * 86_400);
 
-  async fn sleep_checked(start: Instant, mut remaining: Duration) {
-    if remaining <= MAX_SLEEP_CHUNK
-      && let Some(deadline) = start.checked_add(remaining)
+  async fn sleep_checked(start: Instant, delay: Duration) {
+    if delay <= MAX_SLEEP_CHUNK
+      && let Some(deadline) = start.checked_add(delay)
     {
       tokio::time::sleep_until(deadline).await;
       return;
     }
-    remaining = remaining.saturating_sub(start.elapsed());
-    while !remaining.is_zero() {
+    loop {
+      let now = Instant::now();
+      let remaining = delay.saturating_sub(now.saturating_duration_since(start));
+      if remaining.is_zero() {
+        return;
+      }
       let step = remaining.min(MAX_SLEEP_CHUNK);
-      let Some(deadline) = Instant::now().checked_add(step) else {
+      let Some(deadline) = now.checked_add(step) else {
         std::future::pending::<()>().await;
         return;
       };
       tokio::time::sleep_until(deadline).await;
-      remaining = remaining.saturating_sub(step);
     }
   }
 
