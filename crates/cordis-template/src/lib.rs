@@ -2237,6 +2237,12 @@ impl Eval<'_> {
     r?;
     Ok(tmp_segs)
   }
+  fn eval_buffered_str(&mut self, ops: &[IrOp], frame: EvalFrame<'_>, out: &OutputBuf<'_>, sp: SourceSpan) -> Result<String, TemplateError> {
+    Ok(match self.eval_buffered(ops, frame, out, sp, true, false)?.pop() {
+      Some(Seg::Ready(s)) => s,
+      _ => String::new(),
+    })
+  }
   fn eval_child(&mut self, child: &CompiledTemplate, child_path: Option<&Path>, props: Props<'_>, slots: Option<&SlotScope<'_>>, out: &mut OutputBuf<'_>) -> Result<(), TemplateError> {
     self.depth += 1;
     let res = self.eval_tpl(child, child_path, props, slots, out);
@@ -2275,18 +2281,12 @@ impl Eval<'_> {
           write_val(val.as_ref(), self.budget, *span, out.segs, WriteMode::Raw)?;
         }
         IrOp::SanitizedAttr { kind, parts, span } => {
-          let combined = match self.eval_buffered(parts, frame, out, *span, true, false)?.pop() {
-            Some(Seg::Ready(s)) => s,
-            _ => String::new(),
-          };
+          let combined = self.eval_buffered_str(parts, frame, out, *span)?;
           let ctx = if *kind == SanitizedAttrKind::Url { EscapeContext::UrlAttr } else { EscapeContext::SrcsetAttr };
           write_str_mode(&combined, self.budget, *span, out.segs, WriteMode::Escaped(ctx), 0)?;
         }
         IrOp::GuardedAttr { prefix, quote, parts, span } => {
-          let combined = match self.eval_buffered(parts, frame, out, *span, true, false)?.pop() {
-            Some(Seg::Ready(s)) => s,
-            _ => String::new(),
-          };
+          let combined = self.eval_buffered_str(parts, frame, out, *span)?;
           self.budget.charge_fuel(combined.len().div_ceil(STR_CMP_CHUNK) as u64, *span)?;
           if !is_blocked_fragment_id(&combined) {
             let min_len = prefix.len().saturating_add(combined.len()).saturating_add(2);
@@ -3072,9 +3072,9 @@ impl TemplateCache {
     self.evict_ids(&evicted);
     evicted
   }
-  fn evict_paths(&mut self, paths: &[&Path]) -> Vec<TemplateId> {
+  fn evict_paths(&mut self, paths: &[Option<&Path>]) -> Vec<TemplateId> {
     let mut seen = HashSet::new();
-    let ids = paths.iter().filter_map(|p| self.lookup_id(p)).filter(|&id| seen.insert(id)).collect();
+    let ids = paths.iter().flatten().filter_map(|p| self.lookup_id(p)).filter(|&id| seen.insert(id)).collect();
     self.evict_root_ids(ids)
   }
   #[cfg(not(target_arch = "wasm32"))]
@@ -3094,7 +3094,7 @@ impl TemplateCache {
     self.evict_root_ids(ids)
   }
   pub fn invalidate_path(&mut self, path: impl AsRef<Path>) -> Vec<TemplateId> {
-    self.evict_paths(&[path.as_ref()])
+    self.evict_paths(&[Some(path.as_ref())])
   }
   fn remove_entry(&mut self, id: TemplateId) -> Option<Entry> {
     let e = self.entries.remove(&id)?;
@@ -3313,17 +3313,19 @@ impl TemplateCache {
     let affected = self.reverse_dependents_many([parent]);
     self.invalidate_resolved(&affected);
   }
+  fn detach_evict_entry(&mut self, id: TemplateId, skip_if_hash: Option<Blake3Hash>) -> Option<Blake3Hash> {
+    let e = self.entries.get_mut(&id)?;
+    let h = (e.hash != skip_if_hash).then(|| e.hash.take()).flatten()?;
+    let idx = std::mem::replace(&mut e.queue_idx, LRU_NONE);
+    if idx != LRU_NONE {
+      self.evict_list.remove(idx);
+    }
+    Some(h)
+  }
   fn evict_ids(&mut self, evicted: &[TemplateId]) {
     let mut to_release = Vec::new();
     for &id in evicted {
-      let prev = self.entries.get_mut(&id).and_then(|e| {
-        let h = e.hash.take()?;
-        let idx = std::mem::replace(&mut e.queue_idx, LRU_NONE);
-        if idx != LRU_NONE {
-          self.evict_list.remove(idx);
-        }
-        Some(h)
-      });
+      let prev = self.detach_evict_entry(id, None);
       if let Some(h) = prev {
         self.bound_paths -= 1;
         self.parents_with_pruned_unbound.remove(&id);
@@ -3346,7 +3348,7 @@ impl TemplateCache {
     self.evict_root_ids(vec![root])
   }
   pub fn remove_path(&mut self, path: impl AsRef<Path>) -> Vec<TemplateId> {
-    self.evict_paths(&[path.as_ref()])
+    self.evict_paths(&[Some(path.as_ref())])
   }
   fn lookup_unchanged(&self, norm: &Path, hash: Blake3Hash) -> Option<CacheUpdateOutcome> {
     let id = *self.path_to_id.get(norm)?;
@@ -3365,14 +3367,7 @@ impl TemplateCache {
       None => (compiled, false),
     };
     if let Some(&existing_id) = self.path_to_id.get(norm)
-      && let Some(prev_hash) = self.entries.get_mut(&existing_id).and_then(|e| {
-        let h = (e.hash != Some(hash)).then(|| e.hash.take()).flatten()?;
-        let idx = std::mem::replace(&mut e.queue_idx, LRU_NONE);
-        if idx != LRU_NONE {
-          self.evict_list.remove(idx);
-        }
-        Some(h)
-      })
+      && let Some(prev_hash) = self.detach_evict_entry(existing_id, Some(hash))
     {
       self.bound_paths -= 1;
       self.release_ref(existing_id, prev_hash);
@@ -3747,7 +3742,7 @@ impl TemplateService {
     Ok(TemplateResponse { digest: entry.tpl.hash, html: eval_to_string(&entry.tpl, props, ctx)? })
   }
   pub fn render_context(&self) -> RenderContext {
-    let resolved = self.resolved.get_all().unwrap_or_else(|| TemplateCache::resolve_all_components_cached(&self.cache, &self.resolved));
+    let resolved = TemplateCache::resolve_all_components_cached(&self.cache, &self.resolved);
     self.build_render_context(&resolved)
   }
   pub fn render_context_for(&self, path: impl AsRef<Path>) -> RenderContext {
@@ -3866,41 +3861,30 @@ mod watcher_impl {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
           let (cell, root) = (Arc::clone(&canon_root), raw_root.clone());
           handle.spawn_blocking(move || {
-            let _ = cell.get_or_init(|| std::fs::canonicalize(&root).ok().map(|c| normalize_path(&c)).filter(|c| c != &root));
+            let _ = cell.get_or_init(|| canonicalize_distinct(&root));
           });
         }
       }
       let unsub = watcher.on_event(move |ev: WatchEvent| {
-        let canon = canon_root.get_or_init(|| std::fs::canonicalize(&raw_root).ok().map(|c| normalize_path(&c)).filter(|c| c != &raw_root)).as_deref();
+        let canon = canon_root.get_or_init(|| canonicalize_distinct(&raw_root)).as_deref();
         let path = url_to_normalized_path(ev.url.to_file_path(), ev.url.path());
         let is_root = path == raw_root || canon == Some(path.as_path());
         let rel_path = canon.and_then(|c| path.strip_prefix(c).ok()).or_else(|| path.strip_prefix(&raw_root).ok()).map(normalize_path).filter(|p| !p.as_os_str().is_empty());
         let alt_path = canon.zip(rel_path.as_deref()).map(|(c, rp)| normalize_path(&if path.starts_with(c) { raw_root.join(rp) } else { c.join(rp) }));
+        let path_keys = [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()];
         let inv = match ev.kind {
-          WatchEventKind::Any if is_root => {
-            let prefixes = [Some(raw_root.as_path()), canon, None];
-            Some(lock::write(&cache).evict_dir_prefixes(&prefixes, true))
-          }
+          WatchEventKind::Any | WatchEventKind::RemoveDir | WatchEventKind::CreateDir if is_root => Some(lock::write(&cache).evict_dir_prefixes(&[Some(raw_root.as_path()), canon, None], true)),
+          WatchEventKind::RemoveDir | WatchEventKind::CreateDir => Some(lock::write(&cache).evict_dir_prefixes(&path_keys, false)),
           WatchEventKind::Any if is_template_path(&path) => {
-            let paths: Vec<&Path> = [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()].into_iter().flatten().collect();
-            let prefixes = [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()];
             let mut c = lock::write(&cache);
-            let mut evicted = c.evict_paths(&paths);
-            evicted.extend(c.evict_dir_prefixes(&prefixes, false));
+            let mut evicted = c.evict_paths(&path_keys);
+            evicted.extend(c.evict_dir_prefixes(&path_keys, false));
             Some(evicted)
           }
-          WatchEventKind::Remove | WatchEventKind::Create | WatchEventKind::Modify if is_template_path(&path) => {
-            let paths: Vec<&Path> = [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()].into_iter().flatten().collect();
-            Some(lock::write(&cache).evict_paths(&paths))
-          }
-          WatchEventKind::RemoveDir | WatchEventKind::CreateDir => {
-            let prefixes = if is_root { [Some(raw_root.as_path()), canon, None] } else { [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()] };
-            Some(lock::write(&cache).evict_dir_prefixes(&prefixes, is_root))
-          }
+          WatchEventKind::Remove | WatchEventKind::Create | WatchEventKind::Modify if is_template_path(&path) => Some(lock::write(&cache).evict_paths(&path_keys)),
           WatchEventKind::Any => {
-            let prefixes = [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()];
-            if lock::read(&cache).has_dir_prefixes(&prefixes) {
-              let evicted = lock::write(&cache).evict_dir_prefixes(&prefixes, false);
+            if lock::read(&cache).has_dir_prefixes(&path_keys) {
+              let evicted = lock::write(&cache).evict_dir_prefixes(&path_keys, false);
               (!evicted.is_empty()).then_some(evicted)
             } else {
               None
@@ -3927,6 +3911,9 @@ mod watcher_impl {
     fn drop(&mut self) {
       self.dispose();
     }
+  }
+  fn canonicalize_distinct(root: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(root).ok().map(|c| normalize_path(&c)).filter(|c| c != root)
   }
   fn url_to_normalized_path(file_path: Result<PathBuf, ()>, raw_path: &str) -> PathBuf {
     let path = file_path.unwrap_or_else(|()| cordis_fs::decode_percent_strict(raw_path).map_or_else(|| PathBuf::from(raw_path), PathBuf::from));

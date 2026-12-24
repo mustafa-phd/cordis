@@ -108,6 +108,23 @@ pub async fn attach_ready_watcher(
   watcher
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn wait_until_notified(notify: &tokio::sync::Notify, timeout: std::time::Duration, mut pred: impl FnMut() -> bool, msg: &str) {
+  tokio::time::timeout(timeout, async {
+    loop {
+      let notified = notify.notified();
+      tokio::pin!(notified);
+      notified.as_mut().enable();
+      if pred() {
+        break;
+      }
+      notified.await;
+    }
+  })
+  .await
+  .unwrap_or_else(|_| panic!("{msg}"));
+}
+
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub async fn start_server_with_templates(cfg: Option<cordis_template::TemplateConfig>) -> (cordis_core::Context, cordis_server::Server, cordis_core::Scoped<TemplateService>) {
   use cordis_server::{Server, ServerConfig};

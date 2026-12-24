@@ -239,23 +239,16 @@ async fn template_watcher_invalidates_normalized_absolute_and_relative_paths() {
     let canonical_file = canonical_file.clone();
     let inv_notify = Arc::clone(&inv_notify);
     async move {
-      tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-          let notified = inv_notify.notified();
-          tokio::pin!(notified);
-          notified.as_mut().enable();
-          let gone = {
-            let c = cache.read().unwrap();
-            c.get_by_path("sub/page.cordis").is_none() && c.get_by_path(&canonical_file).is_none()
-          };
-          if gone {
-            break;
-          }
-          notified.await;
-        }
-      })
-      .await
-      .unwrap_or_else(|_| panic!("timed out waiting for template cache invalidation ({reason})"));
+      crate::wait_until_notified(
+        &inv_notify,
+        Duration::from_secs(5),
+        || {
+          let c = cache.read().unwrap();
+          c.get_by_path("sub/page.cordis").is_none() && c.get_by_path(&canonical_file).is_none()
+        },
+        &format!("timed out waiting for template cache invalidation ({reason})"),
+      )
+      .await;
     }
   };
 
@@ -1020,23 +1013,16 @@ async fn template_watcher_canonicalizes_symlink_root_and_scopes_overflow_evictio
   .await;
 
   std::fs::write(&canonical_file, "<p>v2</p>").unwrap();
-  tokio::time::timeout(Duration::from_secs(5), async {
-    loop {
-      let notified = inv_notify.notified();
-      tokio::pin!(notified);
-      notified.as_mut().enable();
-      let gone = {
-        let c = cache.read().unwrap();
-        c.get_by_path("sub/page.cordis").is_none() && c.get_by_path(&symlink_file).is_none() && c.get_by_path(&canonical_file).is_none()
-      };
-      if gone {
-        break;
-      }
-      notified.await;
-    }
-  })
-  .await
-  .expect("timed out waiting for symlinked watcher root invalidation");
+  crate::wait_until_notified(
+    &inv_notify,
+    Duration::from_secs(5),
+    || {
+      let c = cache.read().unwrap();
+      c.get_by_path("sub/page.cordis").is_none() && c.get_by_path(&symlink_file).is_none() && c.get_by_path(&canonical_file).is_none()
+    },
+    "timed out waiting for symlinked watcher root invalidation",
+  )
+  .await;
   assert!(cache.read().unwrap().get_by_path(&unrelated_file).is_some(), "unrelated root must survive symlinked file invalidation");
   watcher.dispose();
 
@@ -2349,47 +2335,20 @@ async fn template_watcher_percent_decodes_virtual_urls_and_prioritizes_root_over
   let n = Arc::clone(&notify);
   let watcher = TemplateWatcher::watch(&fs, "mem:///my%20site", Arc::clone(&cache), Some(10), Some(Arc::new(move |_| n.notify_waiters()))).unwrap();
 
+  let evicted = || {
+    let c = cache.read().unwrap();
+    c.get_by_path("/my site/nested dir/café.cordis").is_none() && c.get_by_path("nested dir/café.cordis").is_none()
+  };
+
   // Edit triggers percent-decoded Modify invalidation.
   fs.write_file(file_url, "<p>v2</p>").await.unwrap();
-  tokio::time::timeout(Duration::from_secs(3), async {
-    loop {
-      let notified = notify.notified();
-      tokio::pin!(notified);
-      notified.as_mut().enable();
-      let gone = {
-        let c = cache.read().unwrap();
-        c.get_by_path("/my site/nested dir/café.cordis").is_none() && c.get_by_path("nested dir/café.cordis").is_none()
-      };
-      if gone {
-        break;
-      }
-      notified.await;
-    }
-  })
-  .await
-  .expect("timed out waiting for percent-encoded MemoryFs edit invalidation");
+  crate::wait_until_notified(&notify, Duration::from_secs(3), evicted, "timed out waiting for percent-encoded MemoryFs edit invalidation").await;
   assert!(cache.read().unwrap().get_by_path("/other site/keep.cordis").is_some(), "unrelated root must survive edit");
 
   // Remove triggers percent-decoded Remove invalidation.
   seed(&cache);
   fs.remove(file_url).await.unwrap();
-  tokio::time::timeout(Duration::from_secs(3), async {
-    loop {
-      let notified = notify.notified();
-      tokio::pin!(notified);
-      notified.as_mut().enable();
-      let gone = {
-        let c = cache.read().unwrap();
-        c.get_by_path("/my site/nested dir/café.cordis").is_none() && c.get_by_path("nested dir/café.cordis").is_none()
-      };
-      if gone {
-        break;
-      }
-      notified.await;
-    }
-  })
-  .await
-  .expect("timed out waiting for percent-encoded MemoryFs remove invalidation");
+  crate::wait_until_notified(&notify, Duration::from_secs(3), evicted, "timed out waiting for percent-encoded MemoryFs remove invalidation").await;
   assert!(cache.read().unwrap().get_by_path("/other site/keep.cordis").is_some(), "unrelated root must survive remove");
   watcher.dispose();
 
@@ -2752,55 +2711,57 @@ async fn mounted_template_routes_cancel_on_disconnect_and_bound_concurrency() {
   use std::sync::{Arc, Mutex, mpsc};
   use std::time::Duration;
 
-  use cordis_server::{Server, ServerConfig};
-  use cordis_template::{mount_template_route, mount_template_stream_route, template_component_with_config};
+  use cordis_template::{mount_template_route, mount_template_stream_route};
 
-  use crate::{inject_bytes, inject_stream};
+  use crate::{inject_bytes, inject_stream, start_server_with_templates};
 
-  let ctx = cordis_core::Context::new();
-  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
-  let cfg = TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::from_secs(2), ..TemplateConfig::default() };
-  let fiber = ctx.use_component(template_component_with_config(cfg)).unwrap();
-  fiber.await_active().await.unwrap();
-  let svc = ctx.get_service::<TemplateService>().unwrap();
-
-  let ticks = Arc::new(AtomicUsize::new(0));
-  let ticks_fn = Arc::clone(&ticks);
-  let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
-  let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
-  let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
-  let release_rx = Arc::new(Mutex::new(release_rx));
-  svc.register_host_fn("slow_tick", move |_| {
-    ticks_fn.fetch_add(1, Ordering::AcqRel);
-    if let Some(tx) = entered_slot.lock().unwrap().take() {
-      let _ = tx.send(());
-      let _ = release_rx.lock().unwrap().recv();
-    }
-    Ok(TemplateValue::Int(1))
-  });
+  let (ctx, server, svc) = start_server_with_templates(Some(TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::from_secs(2), ..TemplateConfig::default() })).await;
   svc.register_template("slow.cordis", "{#each xs as x}{slow_tick(x)}{/each}").unwrap();
   svc.register_template("ok.cordis", "<p>{n}</p>").unwrap();
 
-  let _r_slow = mount_template_route(&ctx, "/slow", "slow.cordis", |_| props([("xs", TemplateValue::List((0..200).map(TemplateValue::Int).collect()))])).unwrap();
+  let slow_props = |_: &cordis_server::Request| props([("xs", TemplateValue::List((0..200).map(TemplateValue::Int).collect()))]);
+  let _r_slow = mount_template_route(&ctx, "/slow", "slow.cordis", slow_props).unwrap();
+  let _r_slow_stream = mount_template_stream_route(&ctx, "/slow-stream", "slow.cordis", slow_props).unwrap();
   let _r_ok = mount_template_route(&ctx, "/ok", "ok.cordis", |_| props([("n", TemplateValue::Int(7))])).unwrap();
   let _r_stream = mount_template_stream_route(&ctx, "/ok-stream", "ok.cordis", |_| props([("n", TemplateValue::Int(9))])).unwrap();
 
-  // Dropping an in-flight request triggers CancelOnDrop and aborts VM evaluation right after tick 1.
-  let req_task = tokio::spawn({
-    let server = server.clone();
-    async move {
-      let _ = inject_bytes(&server, "/slow").await;
-    }
-  });
-  tokio::time::timeout(Duration::from_secs(2), entered_rx).await.expect("slow_tick host function should start").expect("entered channel open");
-  req_task.abort();
-  let _ = req_task.await;
-  release_tx.send(()).expect("release blocked tick");
+  // Dropping an in-flight buffered or streaming request triggers CancelOnDrop, aborts VM evaluation
+  // right after tick 1, and releases the single render permit so `/ok` succeeds immediately.
+  for (path, is_stream) in [("/slow", false), ("/slow-stream", true)] {
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let ticks_fn = Arc::clone(&ticks);
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
+    let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    svc.register_host_fn("slow_tick", move |_| {
+      ticks_fn.fetch_add(1, Ordering::AcqRel);
+      if let Some(tx) = entered_slot.lock().unwrap().take() {
+        let _ = tx.send(());
+        let _ = release_rx.lock().unwrap().recv();
+      }
+      Ok(TemplateValue::Int(1))
+    });
 
-  // With max_concurrent_renders=1, `/ok` can only succeed after the cancelled `/slow` task stops and releases its permit.
-  let (s_buf, _, b_buf) = tokio::time::timeout(Duration::from_secs(2), inject_bytes(&server, "/ok")).await.expect("cancelled task must release permit");
-  assert_eq!((s_buf, b_buf.as_str()), (200, "<p>7</p>"));
-  assert_eq!(ticks.load(Ordering::Acquire), 1, "aborted mounted route must stop VM evaluation via CancelOnDrop after tick 1");
+    let req_task = tokio::spawn({
+      let server = server.clone();
+      async move {
+        if is_stream {
+          let _ = inject_stream(&server, path).await;
+        } else {
+          let _ = inject_bytes(&server, path).await;
+        }
+      }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered_rx).await.expect("slow_tick host function should start").expect("entered channel open");
+    req_task.abort();
+    let _ = req_task.await;
+    release_tx.send(()).expect("release blocked tick");
+
+    let (s_buf, _, b_buf) = tokio::time::timeout(Duration::from_secs(2), inject_bytes(&server, "/ok")).await.expect("cancelled task must release permit");
+    assert_eq!((s_buf, b_buf.as_str()), (200, "<p>7</p>"));
+    assert_eq!(ticks.load(Ordering::Acquire), 1, "aborted {path} must stop VM evaluation via CancelOnDrop after tick 1");
+  }
 
   let (s_st, _, b_st) = inject_stream(&server, "/ok-stream").await;
   assert_eq!((s_st, b_st.as_str()), (200, "<p>9</p>"));
