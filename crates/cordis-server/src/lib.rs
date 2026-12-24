@@ -724,7 +724,7 @@ mod native_rt {
   #[cfg(feature = "compression")]
   use bytes::Bytes;
   use std::borrow::Cow;
-  use std::collections::{BTreeMap, BTreeSet};
+  use std::collections::{BTreeMap, BTreeSet, HashMap};
   use std::sync::Arc;
 
   const M_GET: u16 = 1 << 0;
@@ -829,14 +829,14 @@ mod native_rt {
   }
   struct DynamicRadixNode<E> {
     bits: MaskCounts,
-    stat: hashbrown::HashMap<String, DynamicRadixNode<E>>,
+    stat: HashMap<String, DynamicRadixNode<E>>,
     param: Option<Box<DynamicRadixNode<E>>>,
     wc: BTreeMap<u64, CompiledRoute<E>>,
     ids: BTreeMap<u64, CompiledRoute<E>>,
   }
   impl<E> Default for DynamicRadixNode<E> {
     fn default() -> Self {
-      Self { bits: MaskCounts::default(), stat: hashbrown::HashMap::new(), param: None, wc: BTreeMap::new(), ids: BTreeMap::new() }
+      Self { bits: MaskCounts::default(), stat: HashMap::new(), param: None, wc: BTreeMap::new(), ids: BTreeMap::new() }
     }
   }
   impl<E: Clone> DynamicRadixNode<E> {
@@ -918,15 +918,15 @@ mod native_rt {
     NotFound,
   }
   pub struct RouteTable<E> {
-    exact: hashbrown::HashMap<String, ExactPathEntry<E>>,
+    exact: HashMap<String, ExactPathEntry<E>>,
     dynamic_root: DynamicRadixNode<E>,
     dynamic_count: usize,
-    index: hashbrown::HashMap<u64, RouteLocation>,
+    index: HashMap<u64, RouteLocation>,
     descriptors: BTreeMap<u64, Arc<protocol::RouteDescriptor>>,
   }
   impl<E> Default for RouteTable<E> {
     fn default() -> Self {
-      Self { exact: hashbrown::HashMap::new(), dynamic_root: DynamicRadixNode::default(), dynamic_count: 0, index: hashbrown::HashMap::new(), descriptors: BTreeMap::new() }
+      Self { exact: HashMap::new(), dynamic_root: DynamicRadixNode::default(), dynamic_count: 0, index: HashMap::new(), descriptors: BTreeMap::new() }
     }
   }
   impl<E: Clone> RouteTable<E> {
@@ -1042,8 +1042,8 @@ mod native_rt {
 
   #[derive(Default)]
   pub struct PrefixIndex {
-    by_prefix: hashbrown::HashMap<String, BTreeSet<u64>>,
-    entries: hashbrown::HashMap<u64, String>,
+    by_prefix: HashMap<String, BTreeSet<u64>>,
+    entries: HashMap<u64, String>,
   }
   impl PrefixIndex {
     pub fn insert(&mut self, id: u64, prefix: &str) {

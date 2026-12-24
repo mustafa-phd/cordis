@@ -22,7 +22,7 @@ compression = ["cordis-http/compression"]
 bytes = { workspace = true }
 cordis-core = { path = "../cordis-core" }
 cordis-http = { path = "../cordis-http", default-features = false }
-cordis-integrity = { path = "../cordis-integrity" }
+cordis-integrity = { path = "../cordis-integrity", default-features = false }
 cordis-ssr = { path = "../cordis-ssr", optional = true }
 futures-util = { workspace = true }
 httpdate = { workspace = true }
@@ -36,7 +36,6 @@ url = { workspace = true, features = ["serde"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-fs = { path = "../cordis-fs", optional = true }
-hashbrown = { workspace = true }
 ntex = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
