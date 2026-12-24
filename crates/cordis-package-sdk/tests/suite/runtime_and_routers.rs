@@ -502,6 +502,203 @@ mod rpc_contract {
   }
 
   #[test]
+  fn kv_store_real_host_handler_execution_all_helpers_and_error_paths() {
+    use cordis_package_sdk::services::kv::{
+      KvCasResult, KvCompareAndSwapRequest, KvCompareAndSwapResponse, KvDeleteManyRequest, KvDeleteManyResponse, KvGetManyRequest, KvGetManyResponse, KvGetRequest, KvGetResponse,
+      KvGetVersionedRequest, KvGetVersionedResponse, KvListKeysPageRequest, KvListKeysPageResponse, KvSetEntry, KvSetManyRequest, KvSetRequest, KvSetWithTtlRequest, KvVersionedValue,
+    };
+    use cordis_package_sdk::with_host_call_handler;
+    use std::collections::BTreeMap;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct UserRecord {
+      id: u64,
+      role: String,
+    }
+
+    let store = KvStore::open("app");
+
+    // 1. Happy-path stateful host handler exercising all 11 KvStore helpers end-to-end.
+    let mut mem: BTreeMap<String, (Vec<u8>, u64, Option<u64>)> = BTreeMap::new();
+    let mut next_ver = 0u64;
+    with_host_call_handler(
+      move |service, method, payload| {
+        assert_eq!(service, SERVICE_KV);
+        match method {
+          "set" => {
+            let req: KvSetRequest = decode(payload).map_err(|e| e.to_string())?;
+            assert_eq!(req.store, "app");
+            next_ver += 1;
+            mem.insert(req.key, (req.value, next_ver, None));
+            encode(&()).map_err(|e| e.to_string())
+          }
+          "set_with_ttl" => {
+            let req: KvSetWithTtlRequest = decode(payload).map_err(|e| e.to_string())?;
+            assert_eq!(req.store, "app");
+            next_ver += 1;
+            mem.insert(req.key, (req.value, next_ver, Some(req.ttl_ms)));
+            encode(&()).map_err(|e| e.to_string())
+          }
+          "get" => {
+            let req: KvGetRequest = decode(payload).map_err(|e| e.to_string())?;
+            assert_eq!(req.store, "app");
+            let value = mem.get(&req.key).map(|(v, _, _)| v.clone());
+            encode(&KvGetResponse { value }).map_err(|e| e.to_string())
+          }
+          "get_versioned" => {
+            let req: KvGetVersionedRequest = decode(payload).map_err(|e| e.to_string())?;
+            assert_eq!(req.store, "app");
+            let entry = mem.get(&req.key).map(|(v, ver, _)| KvVersionedValue { value: v.clone(), version: *ver });
+            encode(&KvGetVersionedResponse { entry }).map_err(|e| e.to_string())
+          }
+          "compare_and_swap" => {
+            let req: KvCompareAndSwapRequest = decode(payload).map_err(|e| e.to_string())?;
+            assert_eq!(req.store, "app");
+            let cur_ver = mem.get(&req.key).map(|(_, ver, _)| *ver);
+            let result = if cur_ver == req.expected_version {
+              next_ver += 1;
+              mem.insert(req.key, (req.value, next_ver, req.ttl_ms));
+              KvCasResult::Swapped { version: next_ver }
+            } else {
+              KvCasResult::Conflict { current_version: cur_ver }
+            };
+            encode(&KvCompareAndSwapResponse { result }).map_err(|e| e.to_string())
+          }
+          "list_keys_page" => {
+            let req: KvListKeysPageRequest = decode(payload).map_err(|e| e.to_string())?;
+            assert_eq!(req.store, "app");
+            let prefix = req.prefix.as_deref().unwrap_or("");
+            let matching: Vec<String> = mem.keys().filter(|k| k.starts_with(prefix) && req.cursor.as_deref().is_none_or(|c| k.as_str() > c)).cloned().collect();
+            let lim = req.limit.map(|l| l as usize).unwrap_or(matching.len());
+            let has_more = matching.len() > lim;
+            let keys: Vec<String> = matching.into_iter().take(lim).collect();
+            let next_cursor = if has_more { keys.last().cloned() } else { None };
+            encode(&KvListKeysPageResponse { keys, next_cursor }).map_err(|e| e.to_string())
+          }
+          "get_many" => {
+            let req: KvGetManyRequest = decode(payload).map_err(|e| e.to_string())?;
+            assert_eq!(req.store, "app");
+            let values = req.keys.iter().map(|k| mem.get(k).map(|(v, _, _)| v.clone())).collect();
+            encode(&KvGetManyResponse { values }).map_err(|e| e.to_string())
+          }
+          "set_many" => {
+            let req: KvSetManyRequest = decode(payload).map_err(|e| e.to_string())?;
+            assert_eq!(req.store, "app");
+            for entry in req.entries {
+              if entry.ttl_ms == Some(0) {
+                mem.remove(&entry.key);
+              } else {
+                next_ver += 1;
+                mem.insert(entry.key, (entry.value, next_ver, entry.ttl_ms));
+              }
+            }
+            encode(&()).map_err(|e| e.to_string())
+          }
+          "delete_many" => {
+            let req: KvDeleteManyRequest = decode(payload).map_err(|e| e.to_string())?;
+            assert_eq!(req.store, "app");
+            let mut deleted = 0u32;
+            for key in req.keys {
+              if mem.remove(&key).is_some() {
+                deleted += 1;
+              }
+            }
+            encode(&KvDeleteManyResponse { deleted }).map_err(|e| e.to_string())
+          }
+          other => Err(format!("unexpected method: {other}")),
+        }
+      },
+      || {
+        let alice = UserRecord { id: 1, role: String::from("admin") };
+        let bob = UserRecord { id: 2, role: String::from("editor") };
+        let bob_v2 = UserRecord { id: 2, role: String::from("owner") };
+
+        // set_postcard & get_postcard
+        store.set_postcard("u:1", &alice).unwrap();
+        assert_eq!(store.get_postcard::<UserRecord>("u:1").unwrap(), Some(alice.clone()));
+        assert_eq!(store.get_postcard::<UserRecord>("u:missing").unwrap(), None);
+
+        // set_postcard_with_ttl & get_versioned_postcard
+        store.set_postcard_with_ttl("u:2", &bob, 30_000).unwrap();
+        let (got_bob, ver_bob) = store.get_versioned_postcard::<UserRecord>("u:2").unwrap().expect("versioned entry");
+        assert_eq!(got_bob, bob);
+        assert_eq!(store.get_versioned_postcard::<UserRecord>("u:missing").unwrap(), None);
+
+        // compare_and_swap_postcard (conflict + swap)
+        assert_eq!(store.compare_and_swap_postcard("u:2", Some(ver_bob + 99), &bob_v2, None).unwrap(), KvCasResult::Conflict { current_version: Some(ver_bob) });
+        let swapped = store.compare_and_swap_postcard("u:2", Some(ver_bob), &bob_v2, Some(60_000)).unwrap();
+        let new_ver = match swapped {
+          KvCasResult::Swapped { version } => version,
+          other => panic!("expected Swapped, got {other:?}"),
+        };
+        assert_eq!(store.get_versioned_postcard::<UserRecord>("u:2").unwrap(), Some((bob_v2.clone(), new_ver)));
+
+        // set_str & get_str
+        store.set_str("msg:hello", "world").unwrap();
+        assert_eq!(store.get_str("msg:hello").unwrap().as_deref(), Some("world"));
+        assert_eq!(store.get_str("msg:absent").unwrap(), None);
+
+        // set_many & get_many
+        store.set_many(&[KvSetEntry { key: String::from("u:3"), value: b"v3".to_vec(), ttl_ms: None }, KvSetEntry { key: String::from("u:4"), value: b"v4".to_vec(), ttl_ms: Some(1_000) }]).unwrap();
+        let many = store.get_many(&["u:3", "u:missing", "u:4"]).unwrap();
+        assert_eq!(many, vec![Some(b"v3".to_vec()), None, Some(b"v4".to_vec())]);
+
+        // list_keys_page
+        let p1 = store.list_keys_page(Some("u:"), None, Some(2)).unwrap();
+        assert_eq!(p1.keys, vec!["u:1", "u:2"]);
+        assert_eq!(p1.next_cursor.as_deref(), Some("u:2"));
+        let p2 = store.list_keys_page(Some("u:"), p1.next_cursor.as_deref(), Some(10)).unwrap();
+        assert_eq!(p2.keys, vec!["u:3", "u:4"]);
+        assert_eq!(p2.next_cursor, None);
+
+        // delete_many
+        assert_eq!(store.delete_many(&["u:3", "u:missing", "u:4", "u:3"]).unwrap(), 2);
+        assert_eq!(store.get_many(&["u:3", "u:4"]).unwrap(), vec![None, None]);
+      },
+    );
+
+    // 2. Decode error paths (corrupt/invalid UTF-8 or corrupt postcard payloads returned by host).
+    with_host_call_handler(
+      |_service, method, _payload| match method {
+        "get" => encode(&KvGetResponse { value: Some(vec![0xff, 0xfe, 0xfd]) }).map_err(|e| e.to_string()),
+        "get_versioned" => encode(&KvGetVersionedResponse { entry: Some(KvVersionedValue { value: vec![0xff, 0xfe], version: 7 }) }).map_err(|e| e.to_string()),
+        _ => Ok(vec![0xff, 0xff, 0xff]),
+      },
+      || {
+        assert!(store.get_postcard::<UserRecord>("bad").unwrap_err().contains("postcard"));
+        assert!(store.get_versioned_postcard::<UserRecord>("bad").unwrap_err().contains("postcard"));
+        assert!(store.get_str("bad-utf8").unwrap_err().contains("utf-8"));
+        assert!(store.list_keys_page(None, None, Some(1)).unwrap_err().contains("postcard"));
+        assert!(store.get_many(&["k"]).unwrap_err().contains("postcard"));
+        assert!(store.delete_many(&["k"]).unwrap_err().contains("postcard"));
+        assert!(store.compare_and_swap_postcard("k", None, &UserRecord { id: 1, role: String::from("x") }, None).unwrap_err().contains("postcard"));
+      },
+    );
+
+    // 3. Host error propagation across all 11 helpers.
+    with_host_call_handler(
+      |_service, method, _payload| Err(format!("denied:{method}")),
+      || {
+        let rec = UserRecord { id: 9, role: String::from("guest") };
+        assert_eq!(store.get_postcard::<UserRecord>("k").unwrap_err(), "denied:get");
+        assert_eq!(store.get_versioned_postcard::<UserRecord>("k").unwrap_err(), "denied:get_versioned");
+        assert_eq!(store.set_postcard("k", &rec).unwrap_err(), "denied:set");
+        assert_eq!(store.set_postcard_with_ttl("k", &rec, 500).unwrap_err(), "denied:set_with_ttl");
+        assert_eq!(store.compare_and_swap_postcard("k", None, &rec, None).unwrap_err(), "denied:compare_and_swap");
+        assert_eq!(store.get_str("k").unwrap_err(), "denied:get");
+        assert_eq!(store.set_str("k", "v").unwrap_err(), "denied:set");
+        assert_eq!(store.list_keys_page(None, None, Some(1)).unwrap_err(), "denied:list_keys_page");
+        assert_eq!(store.get_many(&["k"]).unwrap_err(), "denied:get_many");
+        assert_eq!(store.set_many(&[KvSetEntry { key: String::from("k"), value: b"v".to_vec(), ttl_ms: None }]).unwrap_err(), "denied:set_many");
+        assert_eq!(store.delete_many(&["k"]).unwrap_err(), "denied:delete_many");
+      },
+    );
+
+    // After with_host_call_handler exits, default native stub behavior is restored.
+    assert_eq!(store.get_str("k").unwrap_err(), UNSUPPORTED_HOST_MSG);
+  }
+
+  #[test]
   fn rpc_logger_level_helpers_and_scoped_logger_handle() {
     let scoped = Logger::new("auth").with_field("service", "oauth").with_fields([("region", "us-west")]);
     let root_scoped = RootLogger::new(String::from("auth")).with_field("service", "oauth").with_field("region", "us-west");

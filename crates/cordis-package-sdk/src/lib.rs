@@ -564,6 +564,32 @@ mod host {
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod host {
   use crate::{HostLogLevel, String, Vec};
+  use alloc::boxed::Box;
+  use core::cell::RefCell;
+
+  type HostCallHandler = Box<dyn FnMut(&str, &str, &[u8]) -> Result<Vec<u8>, String>>;
+
+  std::thread_local! {
+    static HOST_CALL_HANDLER: RefCell<Option<HostCallHandler>> = RefCell::new(None);
+  }
+
+  struct RestoreHostCallHandler(Option<HostCallHandler>);
+  impl Drop for RestoreHostCallHandler {
+    fn drop(&mut self) {
+      HOST_CALL_HANDLER.with(|cell| *cell.borrow_mut() = self.0.take());
+    }
+  }
+
+  /// Installs a thread-local native host RPC call handler for the duration of `f`.
+  pub(super) fn with_call_handler<F, R>(handler: F, f: impl FnOnce() -> R) -> R
+  where
+    F: FnMut(&str, &str, &[u8]) -> Result<Vec<u8>, String> + 'static,
+  {
+    let prev = HOST_CALL_HANDLER.with(|cell| cell.borrow_mut().replace(Box::new(handler)));
+    let _guard = RestoreHostCallHandler(prev);
+    f()
+  }
+
   const UNSUPPORTED_HOST_MSG: &str = "cordis:plugin/host@1.0.0 is only available on wasm32 targets";
   fn unsupported<T>() -> Result<T, String> {
     Err(String::from(UNSUPPORTED_HOST_MSG))
@@ -578,8 +604,18 @@ mod host {
   pub(super) fn provide(_service: &str) -> Result<(), String> {
     unsupported()
   }
-  pub(super) fn call(_service: &str, _method: &str, _payload: &[u8]) -> Result<Vec<u8>, String> {
-    unsupported()
+  pub(super) fn call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+    let Some(mut handler) = HOST_CALL_HANDLER.with(|cell| cell.borrow_mut().take()) else {
+      return unsupported();
+    };
+    let res = handler(service, method, payload);
+    HOST_CALL_HANDLER.with(|cell| {
+      let mut slot = cell.borrow_mut();
+      if slot.is_none() {
+        *slot = Some(handler);
+      }
+    });
+    res
   }
 }
 
@@ -599,6 +635,8 @@ pub use config::{ConfigFieldSchema, ConfigFieldType, ConfigSchema, MAX_CONFIG_DE
 pub use rpc::http::{HttpRequestStream, HttpResponseStream};
 #[cfg(feature = "runtime")]
 pub use rpc::{kv::KvStore, logger::Logger};
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub use runtime::with_host_call_handler;
 #[cfg(feature = "runtime")]
 pub use runtime::{
   HttpNext, HttpRouteKind, HttpRouter, HttpStreamBody, HttpStreamProducer, IncomingRequest, RequestBodyReader, ServiceRouter, call, call_raw, debug, emit, emit_raw, error, info, log, on, on_dispose,
@@ -1023,6 +1061,14 @@ pub mod runtime {
   /// Calls a host or guest service with raw bytes over the byte-bus.
   pub fn call_raw(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
     host::call(service, method, payload)
+  }
+  /// Runs `f` with a thread-local native host call handler (for host-side SDK testing).
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn with_host_call_handler<F, R>(handler: F, f: impl FnOnce() -> R) -> R
+  where
+    F: FnMut(&str, &str, &[u8]) -> Result<Vec<u8>, String> + 'static,
+  {
+    host::with_call_handler(handler, f)
   }
   /// Registers a callback to execute during `guest.dispose`.
   pub fn on_dispose<F: FnOnce() + Send + 'static>(cb: F) {
