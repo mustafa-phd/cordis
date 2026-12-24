@@ -1185,22 +1185,6 @@ async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manife
   assert!(matches!(blake3_ev, ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, .. }, .. }), "strict HMR must reject expected_blake3 mismatch, got: {blake3_ev:?}");
   assert_eq!(hmr.get_component(&blake3_path).unwrap().id(), blake3_comp.id());
 
-  // 4. expected_sha256 mismatch must be rejected on strict reload.
-  let sha_path = dir.path().join("pinned_sha256.wasm");
-  let sha_sig_path = WasmSignatureEnvelope::sidecar_path_for(&sha_path);
-  let sha_sig = WasmSignatureEnvelope::sign(kp.secret_key(), &v1_bytes, Some("pinned_sha256".into())).expect("sign sha").to_postcard().expect("encode sha sig");
-  std::fs::write(&sha_path, &v1_bytes).unwrap();
-  std::fs::write(&sha_sig_path, &sha_sig).unwrap();
-
-  let wrong_sha_man = WasmPluginManifest::new("pinned_sha256").with_expected_sha256("0".repeat(64));
-  let sha_comp = load_comp(&strict_loader, &sha_path, &WasmPluginManifest::new("pinned_sha256"), None).await;
-  hmr.register(&sha_path, sha_comp.clone(), wrong_sha_man, None).unwrap();
-  mount_comp(&ctx, sha_comp.clone()).await;
-
-  let sha_ev = hmr.reload_path(&sha_path).await;
-  assert!(matches!(sha_ev, ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, .. }, .. }), "strict HMR must reject expected_sha256 mismatch, got: {sha_ev:?}");
-  assert_eq!(hmr.get_component(&sha_path).unwrap().id(), sha_comp.id());
-
   hmr.dispose();
 }
 

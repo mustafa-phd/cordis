@@ -140,16 +140,17 @@ async fn singleflight_cleans_up_in_flight_on_failure_and_cancellation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn compile_with_manifest_async_verifies_blake3_and_sha256() {
+async fn compile_with_manifest_async_verifies_blake3() {
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
   let bytes = minimal_component_bytes(99);
-  let blake3_hex = blake3_hash(&bytes).to_hex();
-  let sha256_str = sha256_hex(&bytes);
+  let blake3_digest = blake3_hash(&bytes);
+  let blake3_hex = blake3_digest.to_hex();
 
-  // Valid expected_blake3 + expected_sha256
-  let manifest_both = WasmPluginManifest::new("both-pins").with_expected_blake3(blake3_hex.clone()).with_expected_sha256(sha256_str.clone());
-  let compiled = loader.compile_bytes_with_manifest_async(&manifest_both, bytes.clone()).await.expect("valid blake3 + sha256 manifest must compile");
-  assert_eq!(compiled.name(), "both-pins");
+  // Valid expected_blake3
+  let manifest_pinned = WasmPluginManifest::new("blake3-pin").with_expected_blake3(blake3_hex.clone());
+  let compiled = loader.compile_bytes_with_manifest_async(&manifest_pinned, bytes.clone()).await.expect("valid blake3 manifest must compile");
+  assert_eq!(compiled.name(), "blake3-pin");
+  assert_eq!(compiled.digest(), blake3_digest);
 
   // Mismatched expected_blake3
   let wrong_blake3 = "0".repeat(64);
@@ -157,61 +158,49 @@ async fn compile_with_manifest_async_verifies_blake3_and_sha256() {
   let err = loader.compile_bytes_with_manifest_async(&manifest_bad_b3, bytes.clone()).await.err().expect("mismatched expected_blake3 must fail");
   assert!(matches!(err, WasmHostError::DigestMismatch { .. }));
 
-  // Mismatched expected_sha256
-  let wrong_sha256 = "f".repeat(64);
-  let manifest_bad_sha = WasmPluginManifest::new("bad-sha").with_expected_sha256(wrong_sha256);
-  let err = loader.compile_bytes_with_manifest_async(&manifest_bad_sha, bytes.clone()).await.err().expect("mismatched expected_sha256 must fail");
-  assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }));
-
   // File-based async manifest verification
   let tmp_dir = crate::common::TempDir::new("loader-async-manifest");
   let tmp_path = tmp_dir.join("plugin.wasm");
   std::fs::write(&tmp_path, &bytes).unwrap();
-  let compiled_file = loader.compile_file_with_manifest_async(&tmp_path, &manifest_both).await.expect("compile_file_with_manifest_async must succeed");
+  let compiled_file = loader.compile_file_with_manifest_async(&tmp_path, &manifest_pinned).await.expect("compile_file_with_manifest_async must succeed");
   assert_eq!(compiled_file.digest(), compiled.digest());
-  assert!(compiled.has_computed_sha256(), "expected_sha256 manifest must compute sha256 during prepare");
-  assert!(compiled_file.has_computed_sha256(), "file manifest with expected_sha256 must compute sha256 during prepare");
 }
 
 #[tokio::test]
-async fn sha256_is_computed_eagerly_without_retaining_raw_wasm() {
+async fn blake3_digest_is_computed_and_retained_without_retaining_raw_wasm() {
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
   let bytes = minimal_component_bytes(101);
-  let expected_bytes = sha256_bytes(&bytes);
-  let expected_hex = sha256_hex(&bytes);
+  let expected_digest = blake3_hash(&bytes);
+  let expected_hex = expected_digest.to_hex();
 
-  // 1. Plain bytes compile (cold + cached) computes SHA-256 eagerly during load.
+  // 1. Plain bytes compile (cold + cached) computes BLAKE3 digest during load.
   let compiled_cold = loader.compile_bytes_async("eager-cold", bytes.clone()).await.unwrap();
-  assert!(compiled_cold.has_computed_sha256(), "cold compile must compute sha256 during load");
-  assert_eq!(compiled_cold.sha256(), expected_bytes);
+  assert_eq!(compiled_cold.digest(), expected_digest);
 
   let compiled_cached = loader.compile_bytes_async("eager-cached", bytes.clone()).await.unwrap();
-  assert!(compiled_cached.has_computed_sha256(), "cached compile must retain computed sha256");
-  assert_eq!(compiled_cached.sha256(), expected_bytes);
+  assert_eq!(compiled_cached.digest(), expected_digest);
 
-  // 2. Manifest without expected_sha256 still has SHA-256 precomputed.
+  // 2. Manifest without expected_blake3 still carries the computed BLAKE3 digest.
   let plain_manifest = WasmPluginManifest::new("eager-plain");
   let compiled_manifest = loader.compile_bytes_with_manifest_async(&plain_manifest, bytes.clone()).await.unwrap();
-  assert!(compiled_manifest.has_computed_sha256());
-  assert_eq!(compiled_manifest.sha256(), expected_bytes);
+  assert_eq!(compiled_manifest.digest(), expected_digest);
   let _comp = loader.into_component_with_manifest(compiled_manifest.clone(), &plain_manifest, None).unwrap();
 
-  // 3. File compile computes SHA-256 eagerly.
-  let tmp_dir = crate::common::TempDir::new("loader-eager-sha256");
+  // 3. File compile computes BLAKE3 digest during load.
+  let tmp_dir = crate::common::TempDir::new("loader-eager-blake3");
   let tmp_path = tmp_dir.join("eager.wasm");
   std::fs::write(&tmp_path, &bytes).unwrap();
   let compiled_file = loader.compile_file_async(&tmp_path).await.unwrap();
-  assert!(compiled_file.has_computed_sha256());
-  assert_eq!(compiled_file.sha256(), expected_bytes);
+  assert_eq!(compiled_file.digest(), expected_digest);
 
   // 4. Clones share the precomputed digest.
   let cold_clone = compiled_cold.clone();
-  assert_eq!(cold_clone.sha256(), expected_bytes);
+  assert_eq!(cold_clone.digest(), expected_digest);
 
-  // 5. into_component_with_manifest with expected_sha256 verifies against the precomputed digest.
-  let pinned_manifest = WasmPluginManifest::new("eager-pinned").with_expected_sha256(expected_hex);
+  // 5. into_component_with_manifest with expected_blake3 verifies against the precomputed digest.
+  let pinned_manifest = WasmPluginManifest::new("eager-pinned").with_expected_blake3(expected_hex);
   let _comp = loader.into_component_with_manifest(compiled_cached.clone(), &pinned_manifest, None).unwrap();
-  assert_eq!(compiled_cached.sha256(), expected_bytes);
+  assert_eq!(compiled_cached.digest(), expected_digest);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -1,18 +1,14 @@
 use crate::abi::{WasmConfigEntry, WasmEventEnvelope, WasmLogLevel, WasmLogSink, WasmPluginAbiVersion, WasmPluginConfig, decode_postcard, encode_postcard, is_reserved_service_name};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 use crate::limits::{DEFAULT_FUEL_ASYNC_YIELD_INTERVAL, WasmDiskCacheConfig, WasmResourceLimits, WasmResourceProfile};
-use crate::manifest::{
-  WasmConfigSchema, WasmManifestSignature, WasmPluginManifest, WasmWasiPolicy, format_sha256_hex, parse_blake3_hex, parse_sha256_hex, read_regular_file_bounded_io,
-  read_regular_file_relative_bounded_io,
-};
+use crate::manifest::{WasmConfigSchema, WasmManifestSignature, WasmPluginManifest, WasmWasiPolicy, parse_blake3_hex, read_regular_file_bounded_io, read_regular_file_relative_bounded_io};
 use crate::safe_open::{SafeOpenOptions, create_dir_all_leaf_nofollow, open_file_nofollow_in_dir};
 use crate::signature::{VerifiedWasmArtifact, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore, manifest_signing_payload, verify_manifest_ml_dsa_65_signature_with_digest};
 use crate::wasm_policy::FORBIDDEN_NATIVE_EXTENSIONS;
 use cap_std::{ambient_authority, fs::Dir as CapDir};
 use cordis_core::lock::{lock, read, write};
 use cordis_core::{Component, Context, CoreError, Disposable, EffectOutput, ErrorEvent, EventKey, EventOptions, FiberErrorReport, Inject, LruCache, SyncMode};
-use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger, MlDsa65PublicKey, MlDsa65Signature, blake3_hash, constant_time_eq_32};
-pub use cordis_integrity::{sha256_bytes, sha256_hex};
+use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger, MlDsa65PublicKey, MlDsa65Signature, blake3_hash};
 use cordis_spec::ConfigValue;
 use futures_util::future::{BoxFuture, Either, join_all, select, try_join_all};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -1980,7 +1976,6 @@ type PluginPre = bindings::PluginPre<WasmStoreState>;
 #[derive(Clone)]
 struct CachedCompiledPlugin {
   plugin_pre: Arc<PluginPre>,
-  sha256: [u8; 32],
 }
 
 type InFlightCompileOutcome = Option<Result<CachedCompiledPlugin, String>>;
@@ -1999,7 +1994,6 @@ static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 pub struct CompiledWasmPlugin {
   name: String,
   digest: Blake3Hash,
-  sha256: [u8; 32],
   signer_key_id: Option<Blake3Hash>,
   verified_custom_manifest: Option<Blake3Hash>,
   plugin_pre: Arc<PluginPre>,
@@ -2015,13 +2009,6 @@ impl CompiledWasmPlugin {
   }
   pub fn digest(&self) -> Blake3Hash {
     self.digest
-  }
-  pub fn sha256(&self) -> [u8; 32] {
-    self.sha256
-  }
-  #[doc(hidden)]
-  pub fn has_computed_sha256(&self) -> bool {
-    true
   }
   pub fn signer_key_id(&self) -> Option<Blake3Hash> {
     self.signer_key_id
@@ -3503,21 +3490,13 @@ fn handle_pooled_delivery_result(plugin_name: &str, alive: bool, obs: &Option<Wa
 struct PreparedWasmMeta {
   name: String,
   digest: Blake3Hash,
-  sha256: Option<[u8; 32]>,
   signer: Option<Blake3Hash>,
   verified_custom_manifest: Option<Blake3Hash>,
 }
 
 impl PreparedWasmMeta {
   fn into_compiled(self, cached: CachedCompiledPlugin) -> CompiledWasmPlugin {
-    CompiledWasmPlugin {
-      name: self.name,
-      digest: self.digest,
-      sha256: self.sha256.unwrap_or(cached.sha256),
-      signer_key_id: self.signer,
-      verified_custom_manifest: self.verified_custom_manifest,
-      plugin_pre: cached.plugin_pre,
-    }
+    CompiledWasmPlugin { name: self.name, digest: self.digest, signer_key_id: self.signer, verified_custom_manifest: self.verified_custom_manifest, plugin_pre: cached.plugin_pre }
   }
 }
 
@@ -3955,9 +3934,7 @@ impl WasmPluginLoader {
     Some(verified_custom_manifest_hash(*verifier_id, digest, m, sig))
   }
 
-  fn verify_manifest_integrity(
-    &self, manifest: &WasmPluginManifest, plugin_name: &str, custom_input: CustomVerifierInput<'_>, digest: Blake3Hash, get_sha256: impl FnOnce() -> [u8; 32],
-  ) -> Result<(VerifiedWasmArtifact, Option<[u8; 32]>), WasmHostError> {
+  fn verify_manifest_integrity(&self, manifest: &WasmPluginManifest, plugin_name: &str, custom_input: CustomVerifierInput<'_>, digest: Blake3Hash) -> Result<VerifiedWasmArtifact, WasmHostError> {
     manifest.validate()?;
     let reject = || self.record_ledger_event("wasm.rejected", plugin_name, digest, None);
     if let Some(ref hex) = manifest.expected_blake3 {
@@ -3967,20 +3944,6 @@ impl WasmPluginLoader {
         return Err(WasmHostError::DigestMismatch { expected, actual: digest });
       }
     }
-    let verified_sha256 = if let Some(ref hex) = manifest.expected_sha256 {
-      let expected = parse_sha256_hex(hex)?;
-      let actual = get_sha256();
-      if !constant_time_eq_32(&actual, &expected) {
-        reject();
-        return Err(WasmHostError::IntegrityMismatch {
-          plugin_name: plugin_name.to_owned(),
-          reason: format!("sha256 mismatch: expected {}, got {}", format_sha256_hex(&expected), format_sha256_hex(&actual)),
-        });
-      }
-      Some(actual)
-    } else {
-      None
-    };
     let mut signer_key_id = match custom_input {
       CustomVerifierInput::Bytes(_) => None,
       CustomVerifierInput::PreVerified { existing_signer, .. } => existing_signer,
@@ -4023,7 +3986,7 @@ impl WasmPluginLoader {
         }
       }
     }
-    Ok((VerifiedWasmArtifact { digest, signer_key_id }, verified_sha256))
+    Ok(VerifiedWasmArtifact { digest, signer_key_id })
   }
 
   fn module_root_anchor_sync(&self) -> Result<Option<&ModuleRootAnchor>, WasmHostError> {
@@ -4141,10 +4104,9 @@ impl WasmPluginLoader {
         (bytes, digest, Some(resolved_path), default_name, None, manifest, skip_if_digest)
       }
     };
-    let (name, signer, verified_sha256, verified_custom_manifest) = match (manifest.as_ref(), env.as_ref()) {
+    let (name, signer, verified_custom_manifest) = match (manifest.as_ref(), env.as_ref()) {
       (Some(m), _) => {
-        let (v, sha) =
-          self.verify_manifest_integrity(m, &m.name, CustomVerifierInput::Bytes(&bytes), digest, || self.lock_cache().get(&digest).map(|c| c.sha256).unwrap_or_else(|| sha256_bytes(&bytes)))?;
+        let v = self.verify_manifest_integrity(m, &m.name, CustomVerifierInput::Bytes(&bytes), digest)?;
         let name = if path.is_some() { resolve_manifest_plugin_name(m, path.as_deref()) } else { fallback_name };
         let signer = if self.trust_policy == WasmTrustPolicy::Strict && m.signature.is_none() {
           if path.is_none() || m.has_policy_overrides() {
@@ -4156,9 +4118,9 @@ impl WasmPluginLoader {
         } else {
           v.signer_key_id
         };
-        (name, signer, sha, self.verified_custom_manifest(v.digest, m))
+        (name, signer, self.verified_custom_manifest(v.digest, m))
       }
-      (None, Some(e)) => (fallback_name.clone(), self.verify_envelope_sync(&fallback_name, digest, e)?.signer_key_id, None, None),
+      (None, Some(e)) => (fallback_name.clone(), self.verify_envelope_sync(&fallback_name, digest, e)?.signer_key_id, None),
       (None, None) => {
         let signer = if self.trust_policy == WasmTrustPolicy::Strict {
           match path.as_deref() {
@@ -4174,13 +4136,13 @@ impl WasmPluginLoader {
         } else {
           None
         };
-        (fallback_name, signer, None, None)
+        (fallback_name, signer, None)
       }
     };
     if skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
       return Ok(None);
     }
-    Ok(Some(PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest, sha256: verified_sha256, signer, verified_custom_manifest } }))
+    Ok(Some(PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest, signer, verified_custom_manifest } }))
   }
 
   async fn compile_verified_bytes_async_inner(&self, prepared: PreparedWasmModule) -> Result<CompiledWasmPlugin, WasmHostError> {
@@ -4226,23 +4188,18 @@ impl WasmPluginLoader {
       let guard = InFlightCompileGuard { map: Arc::clone(&self.in_flight), digest, tx: tx.clone() };
       self.compile_count.fetch_add(1, Ordering::Release);
       let (engine, linker) = (self.engine.clone(), Arc::clone(&self.linker));
-      let precomputed_sha256 = meta.sha256;
-      let res = tokio::task::spawn_blocking(move || {
-        let pre = compile_component_pre(&engine, &linker, &bytes)?;
-        let sha256 = precomputed_sha256.unwrap_or_else(|| sha256_bytes(&bytes));
-        Ok::<_, wasmtime::Error>((pre, sha256))
-      })
-      .await
-      .map_err(|e| WasmHostError::from(e).with_context(ctx()))
-      .and_then(|r| r.map_err(|e| WasmHostError::from(e).with_context(ctx())));
+      let res = tokio::task::spawn_blocking(move || compile_component_pre(&engine, &linker, &bytes))
+        .await
+        .map_err(|e| WasmHostError::from(e).with_context(ctx()))
+        .and_then(|r| r.map_err(|e| WasmHostError::from(e).with_context(ctx())));
       match res {
-        Ok((pre, sha256)) => {
+        Ok(pre) => {
           let c = {
             let mut cache = self.lock_cache();
             if let Some(existing) = cache.get(&digest) {
               existing.clone()
             } else {
-              let entry = CachedCompiledPlugin { plugin_pre: Arc::new(pre), sha256 };
+              let entry = CachedCompiledPlugin { plugin_pre: Arc::new(pre) };
               cache.insert(digest, entry.clone());
               entry
             }
@@ -4314,10 +4271,7 @@ impl WasmPluginLoader {
   pub fn into_component_with_manifest(&self, mut compiled: CompiledWasmPlugin, m: &WasmPluginManifest, obs: Option<WasmPluginObserver>) -> Result<Component, WasmHostError> {
     let digest = compiled.digest();
     let plugin_name = if !m.name.trim().is_empty() { m.name.clone() } else { compiled.name().to_owned() };
-    let (v, _) =
-      self.verify_manifest_integrity(m, &plugin_name, CustomVerifierInput::PreVerified { hash: compiled.verified_custom_manifest, existing_signer: compiled.signer_key_id }, digest, || {
-        compiled.sha256()
-      })?;
+    let v = self.verify_manifest_integrity(m, &plugin_name, CustomVerifierInput::PreVerified { hash: compiled.verified_custom_manifest, existing_signer: compiled.signer_key_id }, digest)?;
     compiled.signer_key_id = v.signer_key_id;
     if m.signature.is_none()
       && self.trust_policy == WasmTrustPolicy::Strict

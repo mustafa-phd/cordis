@@ -5,7 +5,7 @@ use cordis_package_wasm::manifest::{DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, load_was
 use cordis_package_wasm::{
   WasmConfigEntry, WasmConfigField, WasmConfigFieldType, WasmConfigSchema, WasmConfigValue, WasmHostError, WasmManifestLimits, WasmManifestSignature, WasmPluginConfig, WasmPluginLoader,
   WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcService, WasmSignatureVerifier, WasmTrapKind, WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode,
-  decode_postcard, encode_postcard, find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, manifest_signing_payload, sha256_hex,
+  decode_postcard, encode_postcard, find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, manifest_signing_payload,
 };
 use cordis_spec::ConfigValue;
 use std::collections::HashSet;
@@ -174,10 +174,10 @@ async fn sibling_plugins_have_isolated_manifest_capabilities_and_limits() {
 }
 
 #[tokio::test]
-async fn manifest_sha256_and_signature_verifier_enforce_integrity() {
+async fn manifest_blake3_and_signature_verifier_enforce_integrity() {
   let wasm_v1 = common::build_static_plugin_wasm(&encode_postcard(&RevTag { rev: 1 }).unwrap(), &[]);
   let wasm_v2 = common::build_static_plugin_wasm(&encode_postcard(&RevTag { rev: 2 }).unwrap(), &[]);
-  let hash_v1 = sha256_hex(&wasm_v1);
+  let hash_v1 = blake3_hash(&wasm_v1).to_hex();
   let wrong_hash = "0".repeat(64);
 
   let calls = Arc::new(AtomicUsize::new(0));
@@ -186,12 +186,12 @@ async fn manifest_sha256_and_signature_verifier_enforce_integrity() {
 
   let sig = WasmManifestSignature { algorithm: "ml-dsa-65".to_owned(), public_key: vec![1, 2, 3, 4], signature: vec![0xde, 0xad, 0xbe, 0xef] };
 
-  let manifest_v1 = WasmPluginManifest::new("signed-plugin").with_expected_sha256(hash_v1.to_uppercase()).with_signature(sig.clone());
+  let manifest_v1 = WasmPluginManifest::new("signed-plugin").with_expected_blake3(hash_v1.to_uppercase()).with_signature(sig.clone());
   let compiled_v1 = loader.compile_bytes_with_manifest_async(&manifest_v1, wasm_v1.clone()).await.unwrap();
   assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-  let bad_hash_manifest = WasmPluginManifest::new("signed-plugin").with_expected_sha256(wrong_hash);
-  assert!(matches!(loader.compile_bytes_with_manifest_async(&bad_hash_manifest, wasm_v1.clone()).await, Err(WasmHostError::IntegrityMismatch { .. })));
+  let bad_hash_manifest = WasmPluginManifest::new("signed-plugin").with_expected_blake3(wrong_hash);
+  assert!(matches!(loader.compile_bytes_with_manifest_async(&bad_hash_manifest, wasm_v1.clone()).await, Err(WasmHostError::DigestMismatch { .. })));
 
   let rejecting_loader = WasmPluginLoader::with_defaults().unwrap().with_signature_verifier(make_sig_verifier("ml-dsa-65", Arc::clone(&calls), false));
   assert!(matches!(rejecting_loader.compile_bytes_with_manifest_async(&manifest_v1, wasm_v1.clone()).await, Err(WasmHostError::IntegrityMismatch { .. })));
@@ -199,7 +199,7 @@ async fn manifest_sha256_and_signature_verifier_enforce_integrity() {
   let plain_loader = WasmPluginLoader::with_defaults().unwrap();
   assert!(matches!(plain_loader.compile_bytes_with_manifest_async(&manifest_v1, wasm_v1).await, Err(WasmHostError::IntegrityMismatch { .. })));
 
-  assert!(matches!(loader.compile_bytes_with_manifest_async(&manifest_v1, wasm_v2).await, Err(WasmHostError::IntegrityMismatch { .. })));
+  assert!(matches!(loader.compile_bytes_with_manifest_async(&manifest_v1, wasm_v2).await, Err(WasmHostError::DigestMismatch { .. })));
 
   let ctx = Context::new();
   let comp_v1 = loader.into_component_with_manifest(compiled_v1, &manifest_v1, None).unwrap();
@@ -216,7 +216,7 @@ fn manifest_postcard_roundtrip_and_default_events_are_empty() {
     .with_allowed_events(["app:ready"])
     .with_allowed_provides(["custom:echo"])
     .with_fs_root("data/roundtrip")
-    .with_expected_sha256("a".repeat(64))
+    .with_expected_blake3("a".repeat(64))
     .with_limits(WasmManifestLimits { max_memory_bytes: Some(8 * 1024 * 1024), ..WasmManifestLimits::default() });
 
   let encoded = encode_postcard(&manifest).expect("postcard encode manifest");

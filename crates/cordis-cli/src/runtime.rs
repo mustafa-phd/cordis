@@ -3786,7 +3786,7 @@ pub mod include {
           || SchemaType::Union { variants: vec![s(), arr()] },
         );
         let b = add_opt(b, "max_provided_services maxProvidedServices", u);
-        let b = add_opt(b, "fs_root fsRoot profile blake3 expected_blake3 sha256 expected_sha256", s);
+        let b = add_opt(b, "fs_root fsRoot profile blake3 expected_blake3", s);
         add_opt(b, "config_schema configSchema", || SchemaType::object().lenient().build()).build()
       });
       &SCHEMA
@@ -3804,7 +3804,7 @@ pub mod include {
       use cordis_package_wasm::wasm_policy::{is_wasm_path, strip_query_and_fragment};
       use cordis_package_wasm::{
         WasmConfigEntry, WasmConfigField, WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmConfigValue, WasmManifestLimits, WasmManifestSignature, WasmPluginAbiVersion,
-        WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceProfile, WasmWasiPolicy, parse_blake3_hex, parse_sha256_hex,
+        WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceProfile, WasmWasiPolicy, parse_blake3_hex,
       };
       use cordis_spec::ConfigValue;
       use url::Url;
@@ -3978,8 +3978,6 @@ pub mod include {
         signature: Option<WasmManifestSignature>,
         #[serde(default, alias = "expected_blake3")]
         blake3: Option<String>,
-        #[serde(default, alias = "expected_sha256")]
-        sha256: Option<String>,
       }
 
       pub fn parse_decl_wasm_manifest(decl: &ConfigValue) -> Result<WasmPluginManifest, CoreError> {
@@ -4064,10 +4062,6 @@ pub mod include {
         if let Some(raw) = overlay.blake3 {
           parse_blake3_hex(&raw).map_err(|e| merr(&spec, e))?;
           opt!("blake3", Some(raw.trim().to_ascii_lowercase()) => m.expected_blake3; true);
-        }
-        if let Some(raw) = overlay.sha256 {
-          parse_sha256_hex(&raw).map_err(|e| merr(&spec, e))?;
-          opt!("sha256", Some(raw.trim().to_ascii_lowercase()) => m.expected_sha256; true);
         }
         if m.name.trim().is_empty() {
           m.name = logical;

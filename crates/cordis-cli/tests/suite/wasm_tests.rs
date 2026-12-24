@@ -236,7 +236,6 @@ mod wasm_host_tests {
   #[test]
   fn parses_camel_case_aliases_inject_map_hex_signature_and_null_stripping() {
     let blake3_upper = "A".repeat(64);
-    let sha256_upper = "B".repeat(64);
     let decl = obj([
       ("id", ConfigValue::String("alias-plugin".into())),
       ("name", ConfigValue::String("./alias.wasm".into())),
@@ -262,7 +261,6 @@ mod wasm_host_tests {
       ("configSchema", obj([("strict", ConfigValue::Bool(true)), ("fields", obj([("mode", ConfigValue::String("string".into()))]))])),
       ("signature", obj([("algorithm", ConfigValue::String("ed25519".into())), ("publicKey", ConfigValue::String("0a0b0c0d".into())), ("signature", ConfigValue::String("deadbeef".into()))])),
       ("expected_blake3", ConfigValue::String(format!("  {blake3_upper}  "))),
-      ("expected_sha256", ConfigValue::String(format!("  {sha256_upper}  "))),
     ]);
 
     let m = parse_decl_wasm_manifest(&decl).expect("parse aliased manifest");
@@ -294,7 +292,6 @@ mod wasm_host_tests {
     assert_eq!(sig.public_key, vec![0x0a, 0x0b, 0x0c, 0x0d]);
     assert_eq!(sig.signature, vec![0xde, 0xad, 0xbe, 0xef]);
     assert_eq!(m.expected_blake3.as_deref(), Some(blake3_upper.to_ascii_lowercase().as_str()));
-    assert_eq!(m.expected_sha256.as_deref(), Some(sha256_upper.to_ascii_lowercase().as_str()));
   }
 
   #[test]
