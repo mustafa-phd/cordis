@@ -301,14 +301,13 @@ pub(crate) fn no_timeouts() -> FiberOptions {
 }
 
 pub(crate) fn silence_errors(root: &Context) -> Disposable {
-  root.components().on_error(|_| Ok(())).unwrap()
+  root.on_error(|_| Ok(())).unwrap()
 }
 
 pub(crate) fn record_errors(root: &Context) -> EventLog<String> {
   let errors = EventLog::new();
   let log = errors.clone();
   root
-    .components()
     .on_error(move |report| {
       log.push(report.error.to_string());
       Ok(())

@@ -2,7 +2,7 @@
 
 use std::iter::FusedIterator;
 
-use cordis_timer::{CronError, CronSchedule, CronUpcoming, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
+use cordis_timer::{CronError, CronPrevious, CronSchedule, CronUpcoming, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
 
 fn utc(year: i64, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> i64 {
   let y = year - i64::from(month <= 2);
@@ -680,6 +680,227 @@ fn pre_1970_negative_epoch_cron_schedule_calculations() {
   let expected_jst_ms = utc(1965, 6, 15, 15, 0, 0) * 1_000;
   assert_eq!(daily_jst.next_utc_millis_after(june_1965_start), Some(expected_jst_ms));
   assert!(daily_jst.matches_utc_millis(expected_jst_ms));
+}
+
+#[test]
+fn prev_same_day_jumps_month_and_year_rollbacks() {
+  // Same-day second, minute, and hour jumps including s==0, m==0, h==0 underflow boundaries.
+  let sched = CronSchedule::parse("15,45 10,30 8,14 * * *").unwrap();
+  // Exact hit at 14:30:45 -> strictly prior is 14:30:15.
+  assert_eq!(sched.prev_utc_secs_before(utc(2025, 3, 15, 14, 30, 45)), Some(utc(2025, 3, 15, 14, 30, 15)));
+  // Between 14:30:15 and 14:30:45 -> 14:30:15.
+  assert_eq!(sched.prev_utc_secs_before(utc(2025, 3, 15, 14, 30, 16)), Some(utc(2025, 3, 15, 14, 30, 15)));
+  // Before 14:30:15 -> roll back minute to 14:10:45.
+  assert_eq!(sched.prev_utc_secs_before(utc(2025, 3, 15, 14, 30, 15)), Some(utc(2025, 3, 15, 14, 10, 45)));
+  // At 14:00:00 (m==0, s==0; before-1 is 13:59:59) -> roll back hour to 08:30:45.
+  assert_eq!(sched.prev_utc_secs_before(utc(2025, 3, 15, 14, 0, 0)), Some(utc(2025, 3, 15, 8, 30, 45)));
+  // At 14:00:01 (before-1 is 14:00:00 with m==0, s==0 on matching hour 14) -> must guard m > 0 and roll back to 08:30:45.
+  assert_eq!(sched.prev_utc_secs_before(utc(2025, 3, 15, 14, 0, 1)), Some(utc(2025, 3, 15, 8, 30, 45)));
+  // At 00:00:01 (before-1 is 00:00:00 with h==0, m==0, s==0) -> must guard h > 0 and roll back to previous day 14:30:45.
+  assert_eq!(sched.prev_utc_secs_before(utc(2025, 3, 15, 0, 0, 1)), Some(utc(2025, 3, 14, 14, 30, 45)));
+  // At 08:10:15 -> roll back to previous day 14:30:45.
+  assert_eq!(sched.prev_utc_secs_before(utc(2025, 3, 15, 8, 10, 15)), Some(utc(2025, 3, 14, 14, 30, 45)));
+
+  // Month rollback across varying month lengths (31, 28, 31, 30).
+  let monthly = CronSchedule::parse("@monthly").unwrap();
+  assert_eq!(monthly.prev_utc_secs_before(utc(2025, 5, 1, 0, 0, 0)), Some(utc(2025, 4, 1, 0, 0, 0)));
+  assert_eq!(monthly.prev_utc_secs_before(utc(2025, 3, 1, 0, 0, 0)), Some(utc(2025, 2, 1, 0, 0, 0)));
+  assert_eq!(monthly.prev_utc_secs_before(utc(2025, 1, 1, 0, 0, 0)), Some(utc(2024, 12, 1, 0, 0, 0)));
+
+  // Sparse months (Mar and Nov only): Jan 2025 rolls back to Nov 2024.
+  let mar_nov = CronSchedule::parse("0 0 15 3,11 *").unwrap();
+  assert_eq!(mar_nov.prev_utc_secs_before(utc(2025, 3, 15, 0, 0, 0)), Some(utc(2024, 11, 15, 0, 0, 0)));
+  assert_eq!(mar_nov.prev_utc_secs_before(utc(2025, 1, 10, 12, 0, 0)), Some(utc(2024, 11, 15, 0, 0, 0)));
+
+  // Year rollback with @yearly.
+  let yearly = CronSchedule::parse("@yearly").unwrap();
+  assert_eq!(yearly.prev_utc_secs_before(utc(2025, 1, 1, 0, 0, 1)), Some(utc(2025, 1, 1, 0, 0, 0)));
+  assert_eq!(yearly.prev_utc_secs_before(utc(2025, 1, 1, 0, 0, 0)), Some(utc(2024, 1, 1, 0, 0, 0)));
+}
+
+#[test]
+fn prev_leap_year_and_40_year_gregorian_gap_boundaries() {
+  // Feb 29 backward across 4-year, 8-year non-leap century (2100), and 400-year leap century (2400).
+  let feb29 = CronSchedule::parse("0 0 29 2 *").unwrap();
+  assert_eq!(feb29.prev_utc_secs_before(utc(2028, 2, 29, 0, 0, 1)), Some(utc(2028, 2, 29, 0, 0, 0)));
+  assert_eq!(feb29.prev_utc_secs_before(utc(2028, 2, 29, 0, 0, 0)), Some(utc(2024, 2, 29, 0, 0, 0)));
+  assert_eq!(feb29.prev_utc_secs_before(utc(2104, 2, 29, 0, 0, 0)), Some(utc(2096, 2, 29, 0, 0, 0)));
+  assert_eq!(feb29.prev_utc_secs_before(utc(2400, 2, 29, 0, 0, 0)), Some(utc(2396, 2, 29, 0, 0, 0)));
+
+  // 40-year max Gregorian gap backward: 5th Thursday in February across non-leap century 2100 (2120 -> 2080).
+  let feb_fifth_thu = CronSchedule::parse("0 0 ? 2 THU#5").unwrap();
+  assert_eq!(feb_fifth_thu.prev_utc_secs_before(utc(2120, 2, 29, 0, 0, 0)), Some(utc(2080, 2, 29, 0, 0, 0)));
+  assert_eq!(feb_fifth_thu.prev_utc_secs_before(utc(2052, 2, 29, 0, 0, 0)), Some(utc(2024, 2, 29, 0, 0, 0)));
+}
+
+#[test]
+fn prev_with_non_zero_utc_offsets_and_dst_style_boundaries() {
+  // Daily at 00:00 UTC+09:00 = 15:00Z previous UTC day.
+  let jst = CronSchedule::parse_with_offset("0 0 * * *", 9 * 3600).unwrap();
+  assert_eq!(jst.prev_utc_secs_before(utc(2025, 1, 1, 15, 0, 1)), Some(utc(2025, 1, 1, 15, 0, 0)));
+  assert_eq!(jst.prev_utc_secs_before(utc(2025, 1, 1, 15, 0, 0)), Some(utc(2024, 12, 31, 15, 0, 0)));
+
+  // Yearly at 00:00 UTC-05:00 = 05:00Z on Jan 1.
+  let est = CronSchedule::parse_with_offset("@yearly", -5 * 3600).unwrap();
+  assert_eq!(est.prev_utc_secs_before(utc(2025, 1, 1, 5, 0, 1)), Some(utc(2025, 1, 1, 5, 0, 0)));
+  assert_eq!(est.prev_utc_secs_before(utc(2025, 1, 1, 5, 0, 0)), Some(utc(2024, 1, 1, 5, 0, 0)));
+
+  // DST-style offset boundary comparison: 02:30 local in EST (-05:00) vs EDT (-04:00) on 2025-03-09.
+  let est_230 = CronSchedule::parse_with_offset("30 2 * * *", -5 * 3600).unwrap();
+  let edt_230 = CronSchedule::parse_with_offset("30 2 * * *", -4 * 3600).unwrap();
+  // At 2025-03-09T07:00:00Z: 02:30 EDT (06:30Z) already fired, while 02:30 EST (07:30Z) has not yet fired.
+  let probe = utc(2025, 3, 9, 7, 0, 0);
+  assert_eq!(edt_230.prev_utc_secs_before(probe), Some(utc(2025, 3, 9, 6, 30, 0)));
+  assert_eq!(est_230.prev_utc_secs_before(probe), Some(utc(2025, 3, 8, 7, 30, 0)));
+
+  // Extreme valid offsets: MIN_UTC_OFFSET_SECS (-12:00) and MAX_UTC_OFFSET_SECS (+14:00).
+  let min_off = CronSchedule::parse_with_offset("@daily", MIN_UTC_OFFSET_SECS).unwrap();
+  assert_eq!(min_off.prev_utc_secs_before(utc(2025, 1, 2, 12, 0, 0)), Some(utc(2025, 1, 1, 12, 0, 0)));
+  let max_off = CronSchedule::parse_with_offset("@daily", MAX_UTC_OFFSET_SECS).unwrap();
+  // 2025-01-02T00:00:00+14:00 = 2025-01-01T10:00:00Z.
+  assert_eq!(max_off.prev_utc_secs_before(utc(2025, 1, 1, 10, 0, 0)), Some(utc(2024, 12, 31, 10, 0, 0)));
+}
+
+#[test]
+fn prev_quartz_l_w_hash_modifiers_and_vixie_or() {
+  // L across leap and non-leap February.
+  let last = CronSchedule::parse("0 0 L * ?").unwrap();
+  let runs: Vec<i64> = last.previous_utc_secs_before(utc(2024, 6, 1, 0, 0, 0)).take(5).collect();
+  assert_eq!(runs, vec![utc(2024, 5, 31, 0, 0, 0), utc(2024, 4, 30, 0, 0, 0), utc(2024, 3, 31, 0, 0, 0), utc(2024, 2, 29, 0, 0, 0), utc(2024, 1, 31, 0, 0, 0)]);
+
+  // L-28 in February only occurs in leap years (2028-02-01 -> 2024-02-01).
+  let feb_l28 = CronSchedule::parse("0 0 L-28 2 ?").unwrap();
+  assert_eq!(feb_l28.prev_utc_secs_before(utc(2028, 2, 1, 0, 0, 0)), Some(utc(2024, 2, 1, 0, 0, 0)));
+
+  // LW: 2024-08-31 is Sat -> Fri Aug 30; 2024-06-30 is Sun -> Fri Jun 28.
+  let lw = CronSchedule::parse("0 0 LW * ?").unwrap();
+  assert_eq!(lw.prev_utc_secs_before(utc(2024, 9, 1, 0, 0, 0)), Some(utc(2024, 8, 30, 0, 0, 0)));
+  assert_eq!(lw.prev_utc_secs_before(utc(2024, 7, 1, 0, 0, 0)), Some(utc(2024, 6, 28, 0, 0, 0)));
+
+  // 1W and 31W nearest-weekday rules.
+  let first_w = CronSchedule::parse("0 0 1W * ?").unwrap();
+  // 2024-06-01 is Sat -> Mon 2024-06-03.
+  assert_eq!(first_w.prev_utc_secs_before(utc(2024, 6, 4, 0, 0, 0)), Some(utc(2024, 6, 3, 0, 0, 0)));
+  let w31 = CronSchedule::parse("0 0 31W * ?").unwrap();
+  let w31_rev: Vec<i64> = w31.previous_utc_secs_before(utc(2025, 9, 1, 0, 0, 0)).take(4).collect();
+  assert_eq!(w31_rev, vec![utc(2025, 8, 29, 0, 0, 0), utc(2025, 7, 31, 0, 0, 0), utc(2025, 5, 30, 0, 0, 0), utc(2025, 3, 31, 0, 0, 0)]);
+
+  // <dow>L and <dow>#<n>.
+  let last_fri = CronSchedule::parse("0 0 ? * FRIL").unwrap();
+  assert_eq!(last_fri.prev_utc_secs_before(utc(2025, 3, 1, 0, 0, 0)), Some(utc(2025, 2, 28, 0, 0, 0)));
+  assert_eq!(last_fri.prev_utc_secs_before(utc(2025, 2, 28, 0, 0, 0)), Some(utc(2025, 1, 31, 0, 0, 0)));
+
+  let fifth_fri = CronSchedule::parse("0 0 ? * FRI#5").unwrap();
+  assert_eq!(fifth_fri.prev_utc_secs_before(utc(2025, 6, 1, 0, 0, 0)), Some(utc(2025, 5, 30, 0, 0, 0)));
+  assert_eq!(fifth_fri.prev_utc_secs_before(utc(2025, 5, 30, 0, 0, 0)), Some(utc(2025, 1, 31, 0, 0, 0)));
+
+  // Vixie OR semantics combining extended DOM and extended DOW.
+  let or_sched = CronSchedule::parse("0 0 L * MON#1").unwrap();
+  let or_rev: Vec<i64> = or_sched.previous_utc_secs_before(utc(2025, 2, 1, 0, 0, 0)).take(2).collect();
+  assert_eq!(or_rev, vec![utc(2025, 1, 31, 0, 0, 0), utc(2025, 1, 6, 0, 0, 0)]);
+}
+
+#[test]
+fn prev_sub_second_millis_and_pre_epoch_negative_timestamps() {
+  let every10 = CronSchedule::parse("*/10 * * * * *").unwrap();
+  // Sub-second millisecond boundary: 10_001 ms -> 10_000 ms, while 10_000 ms -> 0 ms.
+  assert_eq!(every10.prev_utc_millis_before(10_001), Some(10_000));
+  assert_eq!(every10.prev_utc_millis_before(10_999), Some(10_000));
+  assert_eq!(every10.prev_utc_millis_before(10_000), Some(0));
+  assert_eq!(every10.prev_utc_millis_before(1), Some(0));
+  assert_eq!(every10.prev_utc_millis_before(0), Some(-10_000));
+  assert_eq!(every10.prev_utc_millis_before(-1), Some(-10_000));
+  assert_eq!(every10.prev_utc_millis_before(-9_999), Some(-10_000));
+  assert_eq!(every10.prev_utc_millis_before(-10_000), Some(-20_000));
+
+  // Every second across epoch and negative sub-second boundaries.
+  let every_sec = CronSchedule::parse("* * * * * *").unwrap();
+  assert_eq!(every_sec.prev_utc_millis_before(1), Some(0));
+  assert_eq!(every_sec.prev_utc_millis_before(0), Some(-1_000));
+  assert_eq!(every_sec.prev_utc_millis_before(-1), Some(-1_000));
+  assert_eq!(every_sec.prev_utc_millis_before(-999), Some(-1_000));
+  assert_eq!(every_sec.prev_utc_millis_before(-1_000), Some(-2_000));
+  assert_eq!(every_sec.prev_utc_millis_before(-1_001), Some(-2_000));
+
+  let cross_epoch: Vec<i64> = every_sec.previous_utc_millis_before(2_000).take(4).collect();
+  assert_eq!(cross_epoch, vec![1_000, 0, -1_000, -2_000]);
+
+  // Pre-1970 date with non-zero UTC offset (00:00+09:00 on 1965-06-16 = 15:00Z on 1965-06-15).
+  let daily_jst = CronSchedule::parse_with_offset("0 0 * * *", 9 * 3600).unwrap();
+  let hit_ms = utc(1965, 6, 15, 15, 0, 0) * 1_000;
+  let prev_hit_ms = utc(1965, 6, 14, 15, 0, 0) * 1_000;
+  assert_eq!(daily_jst.prev_utc_millis_before(hit_ms + 1), Some(hit_ms));
+  assert_eq!(daily_jst.prev_utc_millis_before(hit_ms), Some(prev_hit_ms));
+}
+
+#[test]
+fn prev_exhaustion_and_fused_iterator_boundaries() {
+  fn assert_fused<T: FusedIterator>(_: &T) {}
+
+  let every_sec = CronSchedule::parse("* * * * * *").unwrap();
+  let yearly = CronSchedule::parse("@yearly").unwrap();
+
+  // i64::MIN underflow boundaries.
+  assert_eq!(every_sec.prev_utc_secs_before(i64::MIN), None);
+  assert_eq!(every_sec.prev_utc_millis_before(i64::MIN), None);
+  assert_eq!(every_sec.prev_utc_millis_before(i64::MIN + 1), None);
+  assert_eq!(yearly.prev_utc_secs_before(i64::MIN + 1), None);
+
+  // Millisecond multiplication underflow boundary near i64::MIN / 1_000 * 1_000.
+  let near_ms_min = (i64::MIN / 1_000) * 1_000;
+  assert_eq!(every_sec.prev_utc_millis_before(near_ms_min), None);
+  assert_eq!(every_sec.prev_utc_millis_before(near_ms_min + 1), Some(near_ms_min));
+
+  // Offset overflow/underflow near i64::MIN and i64::MAX.
+  let neg_off = CronSchedule::parse_with_offset("* * * * * *", MIN_UTC_OFFSET_SECS).unwrap();
+  assert_eq!(neg_off.prev_utc_secs_before(i64::MIN), None);
+  assert_eq!(neg_off.prev_utc_secs_before(i64::MIN - i64::from(MIN_UTC_OFFSET_SECS)), None);
+  let pos_off = CronSchedule::parse_with_offset("* * * * * *", MAX_UTC_OFFSET_SECS).unwrap();
+  assert_eq!(pos_off.prev_utc_secs_before(i64::MAX), None);
+
+  // CronPrevious is FusedIterator and stays exhausted after returning None.
+  let mut secs_it: CronPrevious<'_> = yearly.previous_utc_secs_before(i64::MIN);
+  assert_fused(&secs_it);
+  assert_eq!(secs_it.next(), None);
+  assert_eq!(secs_it.next(), None);
+
+  let mut ms_it = every_sec.previous_utc_millis_before(near_ms_min);
+  assert_fused(&ms_it);
+  assert_eq!(ms_it.next(), None);
+  assert_eq!(ms_it.next(), None);
+}
+
+#[test]
+fn forward_and_reverse_schedule_symmetry() {
+  let cases =
+    [("*/15 9-17 1,15 JAN-MAR MON-FRI", 0), ("30 */5 * * * 0,7", 9 * 3600), ("0 0 L,15W * FRIL,MON#2", -5 * 3600), ("0 0 LW * ?", 0), ("0 0 29 2 *", 0), ("15,45 0,59 0,23 * * *", 5 * 3600 + 1800)];
+  let anchor = utc(2025, 1, 1, 0, 0, 0);
+
+  for (expr, offset) in cases {
+    let sched = CronSchedule::parse_with_offset(expr, offset).unwrap();
+    let forward: Vec<i64> = sched.upcoming_utc_secs_after(anchor).take(12).collect();
+    assert_eq!(forward.len(), 12, "expected 12 forward runs for '{expr}'");
+
+    // Step backward from 1 second after the last forward run; reversing yields the exact forward list.
+    let mut backward: Vec<i64> = sched.previous_utc_secs_before(*forward.last().unwrap() + 1).take(12).collect();
+    backward.reverse();
+    assert_eq!(backward, forward, "CronUpcoming vs CronPrevious secs symmetry failed for '{expr}'");
+
+    // Pairwise next/prev symmetry and matches_utc_secs invariant.
+    for pair in forward.windows(2) {
+      let (a, b) = (pair[0], pair[1]);
+      assert!(sched.matches_utc_secs(a));
+      assert!(sched.matches_utc_secs(b));
+      assert_eq!(sched.next_utc_secs_after(a), Some(b));
+      assert_eq!(sched.prev_utc_secs_before(b), Some(a));
+    }
+
+    // Millisecond iterator symmetry with sub-second offset (+1 ms).
+    let forward_ms: Vec<i64> = sched.upcoming_utc_millis_after(anchor * 1_000).take(12).collect();
+    let mut backward_ms: Vec<i64> = sched.previous_utc_millis_before(*forward_ms.last().unwrap() + 1).take(12).collect();
+    backward_ms.reverse();
+    assert_eq!(backward_ms, forward_ms, "CronUpcoming vs CronPrevious millis symmetry failed for '{expr}'");
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

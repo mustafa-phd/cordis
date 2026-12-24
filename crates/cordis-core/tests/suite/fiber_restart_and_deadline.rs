@@ -10,7 +10,6 @@ fn count_timeout_errors(root: &Context) -> Counter {
   let count = Counter::new();
   let c = count.clone();
   root
-    .components()
     .on_error(move |report| {
       if matches!(report.error, CoreError::Timeout { .. }) {
         c.inc();
@@ -63,7 +62,7 @@ async fn overlapping_restart_update_and_replace_runtime_never_overlap_lifecycle(
 
   fiber.restart().unwrap();
   let upd_fut = fiber.update(Arc::new(42usize));
-  assert_eq!(root.components().replace(&comp_v1, comp_v2).len(), 1);
+  assert_eq!(root.replace(&comp_v1, comp_v2).len(), 1);
   fiber.restart().unwrap();
 
   let _ = upd_fut.await;
@@ -292,7 +291,7 @@ async fn dependency_reload_with_failing_disposer_reports_error_and_reaches_activ
   .await;
   assert_eq!(seen_dep.get(), 1);
 
-  root.components().replace(&prov_v1, provide_named_component("DepProvider", "dep_svc", 2u32));
+  root.replace(&prov_v1, provide_named_component("DepProvider", "dep_svc", 2u32));
   prov_fiber.await_active().await.unwrap();
   consumer_fiber.await_active().await.unwrap();
   assert_eq!((consumer_fiber.state(), seen_dep.get()), (FiberState::Active, 2));
@@ -630,7 +629,7 @@ async fn failed_use_component_with_rolls_back_runtime_fiber() {
     dispose_task.await.unwrap();
     root.flush().await;
 
-    if let Some(rt) = root.components().get(&child_comp) {
+    if let Some(rt) = root.get(&child_comp) {
       assert!(rt.fibers().is_empty(), "failed or disposed use_component_with must leave zero orphaned fibers in ComponentRuntime");
     }
   }
@@ -922,7 +921,7 @@ async fn concurrent_replace_runtime_and_service_registration_never_strands_fiber
     let rep_thread = std::thread::spawn(move || {
       let _guard = h_rep.enter();
       barrier_rep.wait();
-      root_rep.components().replace(&comp_v1, comp_v2);
+      root_rep.replace(&comp_v1, comp_v2);
     });
 
     let (root_prov, barrier_prov, h_prov) = (root.clone(), Arc::clone(&barrier), handle.clone());
@@ -962,12 +961,12 @@ async fn stale_context_set_and_set_named_after_restart_return_inactive_context()
 
   let fiber = mount(&root, comp).await;
   let stale_ctx = stale_ctx_slot.lock().unwrap().clone().expect("first apply must capture context");
-  assert_eq!((root.services().get::<RestartedTypedService>().unwrap().0, *root.service_named::<u32>("restarted_named").unwrap()), (1, 1));
+  assert_eq!((root.get_service::<RestartedTypedService>().unwrap().0, *root.service_named::<u32>("restarted_named").unwrap()), (1, 1));
 
   fiber.restart().unwrap();
   fiber.await_active().await.unwrap();
   assert!(fiber.generation() > stale_ctx.generation());
-  assert_eq!((root.services().get::<RestartedTypedService>().unwrap().0, *root.service_named::<u32>("restarted_named").unwrap()), (2, 2));
+  assert_eq!((root.get_service::<RestartedTypedService>().unwrap().0, *root.service_named::<u32>("restarted_named").unwrap()), (2, 2));
 
   let events = EventLog::<ServiceChangePayload>::new();
   let events_c = events.clone();
@@ -981,20 +980,20 @@ async fn stale_context_set_and_set_named_after_restart_return_inactive_context()
     )
     .unwrap();
 
-  assert!(matches!(stale_ctx.services().set(Arc::new(RestartedTypedService(999))).expect_err("stale context set() must fail"), CoreError::InactiveContext(_)));
-  assert_eq!(root.services().get::<RestartedTypedService>().unwrap().0, 2, "restarted typed service must remain intact");
+  assert!(matches!(stale_ctx.set_service(Arc::new(RestartedTypedService(999))).expect_err("stale context set() must fail"), CoreError::InactiveContext(_)));
+  assert_eq!(root.get_service::<RestartedTypedService>().unwrap().0, 2, "restarted typed service must remain intact");
   assert!(events.is_empty(), "stale context set() must not emit service_change");
 
-  assert!(matches!(stale_ctx.services().set_named("restarted_named", Arc::new(999u32)).expect_err("stale context set_named() must fail"), CoreError::InactiveContext(_)));
+  assert!(matches!(stale_ctx.set_named("restarted_named", Arc::new(999u32)).expect_err("stale context set_named() must fail"), CoreError::InactiveContext(_)));
   assert_eq!(*root.service_named::<u32>("restarted_named").unwrap(), 2, "restarted named service must remain intact");
   assert!(events.is_empty(), "stale context set_named() must not emit service_change");
 
-  assert!(matches!(stale_ctx.services().set_named("stale_never_provided", Arc::new(999u32)).expect_err("stale context set_named() on absent service must fail"), CoreError::InactiveContext(_)));
+  assert!(matches!(stale_ctx.set_named("stale_never_provided", Arc::new(999u32)).expect_err("stale context set_named() on absent service must fail"), CoreError::InactiveContext(_)));
   assert!(root.service_named::<u32>("stale_never_provided").is_err(), "stale context set_named() must not fall through to provide_inner");
   assert!(events.is_empty(), "stale context set_named() on absent service must not emit service_change");
 
-  root.services().set_named("root_restarted_svc", Arc::new(10u32)).unwrap();
+  root.set_named("root_restarted_svc", Arc::new(10u32)).unwrap();
   root.fiber().dispose().await.unwrap();
-  root.services().set_named("root_restarted_svc", Arc::new(20u32)).unwrap();
+  root.set_named("root_restarted_svc", Arc::new(20u32)).unwrap();
   assert_eq!(*root.service_named::<u32>("root_restarted_svc").unwrap(), 20);
 }

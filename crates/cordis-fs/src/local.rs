@@ -697,6 +697,53 @@ mod imp {
       }
       Ok(Some(Arc::clone(vd)))
     }
+    pub(super) fn symlink_meta(&self, p: &Path, url: &Url) -> Option<(bool, bool, bool)> {
+      match self {
+        Self::Dir(vd) => {
+          let entry = to_entry(p);
+          let rel = clean_rel(&vd.canon_root, &entry, url).or_else(|_| clean_rel(&vd.root, &entry, url)).ok()?;
+          let m = if rel.as_os_str().is_empty() {
+            vd.dir.dir_metadata().ok()?
+          } else {
+            match vd.dir.symlink_metadata(&rel) {
+              Ok(m) => m,
+              Err(e) if is_escape_err(&e) => {
+                let rp = vd.resolve_parent_leaf(&rel, url, false, false).ok()?;
+                vd.dir.symlink_metadata(&rp).ok()?
+              }
+              Err(_) => return None,
+            }
+          };
+          Some((m.is_file(), m.is_dir(), m.file_type().is_symlink()))
+        }
+        Self::File { root, dir, name, canon_path } => {
+          if p != root && p != canon_path {
+            return None;
+          }
+          let m = dir.symlink_metadata(name).ok()?;
+          Some((m.is_file(), m.is_dir(), m.file_type().is_symlink()))
+        }
+      }
+    }
+    pub(super) fn follow_is_dir(&self, p: &Path, url: &Url) -> bool {
+      match self {
+        Self::Dir(vd) => {
+          let entry = to_entry(p);
+          let Ok(rel) = clean_rel(&vd.canon_root, &entry, url).or_else(|_| clean_rel(&vd.root, &entry, url)) else {
+            return false;
+          };
+          let Ok((rr, _, meta)) = vd.resolve_rel(&rel, false, url, false) else {
+            return false;
+          };
+          if let Some(m) = meta {
+            return m.is_dir();
+          }
+          let m = if rr.as_os_str().is_empty() { vd.dir.dir_metadata() } else { vd.dir.metadata(&rr) };
+          m.is_ok_and(|m| m.is_dir())
+        }
+        Self::File { root, dir, name, canon_path } => (p == root || p == canon_path) && dir.metadata(name).is_ok_and(|m| m.is_dir()),
+      }
+    }
     pub(super) fn resolve_path(&mut self, p: &Path, url: &Url, deep_missing: bool) -> FsResult<Url> {
       if let Some(vd) = self.refresh_dir(url)? {
         let entry = to_entry(p);
@@ -2244,6 +2291,29 @@ pub mod watcher {
     stop: Arc<AtomicBool>,
     initial_scan_queue: VecDeque<(PathBuf, PathBuf, usize)>,
     candidates: Vec<PathBuf>,
+    rel_buf: String,
+  }
+  fn filter_allows(is_file: bool, root: &Path, filter: Option<&CompiledWatchFilter>, rel_buf: &mut String, cand: &Path, is_dir: bool) -> bool {
+    if is_file {
+      return true;
+    }
+    let Some(f) = filter else {
+      return true;
+    };
+    let Ok(r) = cand.strip_prefix(root) else {
+      return false;
+    };
+    rel_buf.clear();
+    for comp in r.components() {
+      let Some(s) = comp.as_os_str().to_str() else {
+        return false;
+      };
+      if !rel_buf.is_empty() {
+        rel_buf.push('/');
+      }
+      rel_buf.push_str(s);
+    }
+    !rel_buf.is_empty() && f.matches(rel_buf, is_dir)
   }
   impl WatchWorker {
     fn stopped(&self) -> bool {
@@ -2252,21 +2322,10 @@ pub mod watcher {
     fn alive(&self) -> Option<Arc<Watcher>> {
       self.weak.upgrade().filter(|w| !w.is_closed())
     }
-    fn filter_allows(&self, cand: &Path, is_dir: bool) -> bool {
-      self.is_file
-        || self.filter.as_ref().is_none_or(|f| {
-          cand
-            .strip_prefix(&self.root)
-            .ok()
-            .and_then(|r| r.components().map(|c| c.as_os_str().to_str()).collect::<Option<Vec<_>>>())
-            .filter(|v| !v.is_empty())
-            .is_some_and(|v| f.matches(&v.join("/"), is_dir))
-        })
-    }
     fn queue_event(&mut self, w: &Watcher, ep: PathBuf, cp_opt: Option<&Path>, k: WatchEventKind, ep_is_dir: bool, now: Instant) {
       let is_dir = ep_is_dir || k.is_dir();
       if self.is_file || self.aliases.by_target.is_empty() {
-        if (self.is_file || ep.starts_with(&self.root)) && self.filter_allows(&ep, is_dir) {
+        if (self.is_file || ep.starts_with(&self.root)) && filter_allows(self.is_file, &self.root, self.filter.as_ref(), &mut self.rel_buf, &ep, is_dir) {
           self.debouncer.push(ep, k, now).into_iter().for_each(|(ep, ek)| emit_one(w, &ep, ek));
         }
         return;
@@ -2277,7 +2336,7 @@ pub mod watcher {
       }
       self.aliases.fanout(cp_opt.unwrap_or(&ep), &ep, &mut self.candidates);
       for i in 0..self.candidates.len() {
-        if !self.filter_allows(&self.candidates[i], is_dir) {
+        if !filter_allows(self.is_file, &self.root, self.filter.as_ref(), &mut self.rel_buf, &self.candidates[i], is_dir) {
           continue;
         }
         let cand = std::mem::take(&mut self.candidates[i]);
@@ -2297,8 +2356,16 @@ pub mod watcher {
       if map_event_kind(&ev.kind).is_none() {
         return true;
       }
+      if let Some(ref mut cs) = self.conf_state {
+        let _ = cs.refresh_dir(w.url());
+      }
       let (pol, now) = (w.policy().map(Arc::as_ref), Instant::now());
-      let both_dst_is_dir = !self.is_file && matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both))) && ev.paths.get(1).is_some_and(|dst| std::fs::symlink_metadata(dst).is_ok_and(|dm| dm.is_dir()));
+      let both_dst_is_dir = !self.is_file
+        && matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both)))
+        && ev.paths.get(1).is_some_and(|dst| match &self.conf_state {
+          Some(cs) => cs.symlink_meta(dst, w.url()).is_some_and(|(_, is_dir, _)| is_dir),
+          None => std::fs::symlink_metadata(dst).is_ok_and(|dm| dm.is_dir()),
+        });
       for (idx, p) in ev.paths.into_iter().enumerate() {
         if self.stopped() {
           return false;
@@ -2306,19 +2373,27 @@ pub mod watcher {
         if self.is_file && self.target_file.as_deref() != p.file_name() || !self.is_file && p.file_name().and_then(OsStr::to_str).is_some_and(is_temporary_file) {
           continue;
         }
-        let m = std::fs::symlink_metadata(&p).ok();
-        if m.as_ref().is_some_and(|m| !m.is_file() && !m.is_dir() && !m.file_type().is_symlink()) {
+        let meta = match &self.conf_state {
+          Some(cs) => cs.symlink_meta(&p, w.url()),
+          None => std::fs::symlink_metadata(&p).ok().map(|m| (m.is_file(), m.is_dir(), m.file_type().is_symlink())),
+        };
+        if meta.is_some_and(|(is_file, is_dir, is_sym)| !is_file && !is_dir && !is_sym) {
           continue;
         }
-        let (is_sym, is_rdir) = (m.as_ref().is_some_and(|m| m.file_type().is_symlink()), m.as_ref().is_some_and(|m| m.is_dir()));
-        let is_dir = is_rdir || (is_sym && std::fs::metadata(&p).is_ok_and(|t| t.is_dir()));
+        let (is_sym, is_rdir) = meta.map_or((false, false), |(_, is_dir, is_sym)| (is_sym, is_dir));
+        let is_dir = is_rdir
+          || (is_sym
+            && match &self.conf_state {
+              Some(cs) => cs.follow_is_dir(&p, w.url()),
+              None => std::fs::metadata(&p).is_ok_and(|t| t.is_dir()),
+            });
         let is_both_src = idx == 0 && matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both)));
-        let is_rem = matches!(ev.kind, EventKind::Remove(_) | EventKind::Modify(MK::Name(RM::From))) || is_both_src || (matches!(ev.kind, EventKind::Modify(MK::Name(RM::Any))) && m.is_none());
+        let is_rem = matches!(ev.kind, EventKind::Remove(_) | EventKind::Modify(MK::Name(RM::From))) || is_both_src || (matches!(ev.kind, EventKind::Modify(MK::Name(RM::Any))) && meta.is_none());
         let was_dir = !self.is_file && is_rem && (self.known_dirs.remove(&p) || (is_both_src && both_dst_is_dir));
-        if !self.is_file && ((is_rem && (was_dir || matches!(ev.kind, EventKind::Remove(RK::Folder)))) || (!is_rem && m.is_some() && !is_rdir && self.known_dirs.remove(&p))) {
+        if !self.is_file && ((is_rem && (was_dir || matches!(ev.kind, EventKind::Remove(RK::Folder)))) || (!is_rem && meta.is_some() && !is_rdir && self.known_dirs.remove(&p))) {
           evict_dir_subtree(&mut self.known_dirs, &p);
         }
-        let classified = classify_event_kind(&if is_both_src { EventKind::Modify(MK::Name(RM::From)) } else { ev.kind }, m.is_some(), is_dir, was_dir);
+        let classified = classify_event_kind(&if is_both_src { EventKind::Modify(MK::Name(RM::From)) } else { ev.kind }, meta.is_some(), is_dir, was_dir);
         let is_rem_dir = classified == Some(WatchEventKind::RemoveDir);
         let (cp, conf_dir_scan) = if let Some(ref mut cs) = self.conf_state {
           let cp = Url::from_file_path(&p).ok().and_then(|u| cs.resolve_path(&p, &u, true).ok()).and_then(|u| u.to_file_path().ok());
@@ -2352,7 +2427,9 @@ pub mod watcher {
           if is_rem_pfx && p.starts_with(&self.root) && !self.aliases.by_target.is_empty() {
             self.aliases.remove_prefix(&self.root, &p, lock(&self.nw).as_mut());
           } else if !is_rem && p.starts_with(&self.root) && is_sym && is_dir {
-            let t = cp.clone().unwrap_or_else(|| canonicalize_event_path(&p));
+            let Some(t) = cp.clone().or_else(|| self.conf_state.is_none().then(|| canonicalize_event_path(&p))) else {
+              continue;
+            };
             let mut g = (!t.starts_with(&self.root) || self.aliases.by_link.contains_key(&p)).then(|| lock(&self.nw));
             self.aliases.register(&self.root, p.clone(), t, g.as_deref_mut().and_then(Option::as_mut));
           } else if self.aliases.by_link.contains_key(&p) {
@@ -2484,6 +2561,7 @@ pub mod watcher {
       stop: Arc::clone(&stop),
       initial_scan_queue,
       candidates: Vec::new(),
+      rel_buf: String::new(),
     };
     std::thread::Builder::new().name("cordis-fs-watcher".into()).spawn(move || worker.run(rx, overflow)).map_err(map_io)?;
     watcher.emit_ready();
@@ -2538,7 +2616,7 @@ pub mod confine {
   }
   pub fn ensure_parent(p: &Path) -> Result<(), String> {
     if let Some(d) = non_empty_parent(p) {
-      std::fs::create_dir_all(d).map_err(|e| format!("create dir: {e}"))?;
+      super::safe_open::create_dir_all_nofollow(d, None).map_err(|e| format!("create dir: {e}"))?;
     }
     Ok(())
   }
@@ -2553,6 +2631,13 @@ pub mod confine {
   }
   fn bytes_to_utf8(buf: Vec<u8>, display_path: &Path) -> io::Result<String> {
     String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", display_path.display())))
+  }
+  pub fn read_bounded_bytes_in_dir(anchor: &super::safe_open::CapDir, rel_path: &Path, display_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let file = super::safe_open::open_file_nofollow_in_dir(anchor, rel_path, super::safe_open::SafeOpenOptions::read_only())?;
+    read_bounded_file(file, display_path, max_bytes)
+  }
+  pub fn read_bounded_string_in_dir(anchor: &super::safe_open::CapDir, rel_path: &Path, display_path: &Path, max_bytes: usize) -> io::Result<String> {
+    bytes_to_utf8(read_bounded_bytes_in_dir(anchor, rel_path, display_path, max_bytes)?, display_path)
   }
   pub fn read_bounded_bytes_display(target: &Path, display_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     let file = super::safe_open::open_file_leaf_nofollow(target, super::safe_open::SafeOpenOptions::read_only())?;

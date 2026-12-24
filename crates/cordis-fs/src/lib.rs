@@ -17,7 +17,8 @@ pub use local::LocalFs;
 #[cfg(not(target_arch = "wasm32"))]
 pub use local::confine::{
   ConfineError, canonicalize_confined, canonicalize_under_canon_root, ensure_parent, has_traversal_or_abs, non_empty_parent, parent_dir_or_dot, read_bounded_bytes, read_bounded_bytes_async,
-  read_bounded_bytes_display, read_bounded_bytes_nofollow, read_bounded_string, read_bounded_string_async, read_bounded_string_display, read_bounded_string_nofollow, resolve_relative_path,
+  read_bounded_bytes_display, read_bounded_bytes_in_dir, read_bounded_bytes_nofollow, read_bounded_string, read_bounded_string_async, read_bounded_string_display, read_bounded_string_in_dir,
+  read_bounded_string_nofollow, resolve_relative_path,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use local::safe_open::{
@@ -1469,6 +1470,9 @@ pub mod glob {
   }
   impl CompiledGlob {
     fn compile(raw: &str, orig: &str, braces: bool, cost: &mut usize, cap: usize) -> Result<Self, GlobError> {
+      if braces {
+        check_brace_depth(raw, orig)?;
+      }
       let norm = normalize_leading(raw, braces);
       if let Some(lit) = as_literal(&norm, braces) {
         return Ok(Self::Lit(lit));
@@ -1529,9 +1533,12 @@ pub mod glob {
   #[derive(Debug, Clone)]
   pub struct GlobPattern(CompiledGlob);
   impl GlobPattern {
-    pub fn compile(pat: &str) -> Self {
+    pub fn try_compile(pat: &str) -> Result<Self, GlobError> {
       let p = pat.trim_end_matches('/');
-      Self(CompiledGlob::compile(p, p, false, &mut 0, usize::MAX).unwrap_or(CompiledGlob::Never))
+      Ok(Self(CompiledGlob::compile(p, p, false, &mut 0, MAX_EXPANDED)?))
+    }
+    pub fn compile(pat: &str) -> Self {
+      Self::try_compile(pat).unwrap_or(Self(CompiledGlob::Never))
     }
     pub fn matches(&self, path: &str) -> bool {
       self.0.matches(path.trim_start_matches('/'))
@@ -1698,6 +1705,36 @@ pub mod glob {
           Some(c) => i += c.len_utf8(),
           None => break,
         },
+      }
+    }
+    Ok(())
+  }
+  fn check_brace_depth(s: &str, orig: &str) -> Result<(), GlobError> {
+    let (b, mut i) = (s.as_bytes(), 0);
+    let mut stack: Vec<usize> = Vec::new();
+    while i < b.len() {
+      if let Some(next) = skip_atom(s, i) {
+        i = next;
+        continue;
+      }
+      match b[i] {
+        b'{' => {
+          stack.push(0);
+          i += 1;
+        }
+        b'}' => {
+          if let Some(child_depth) = stack.pop() {
+            let depth = child_depth + 1;
+            if depth > MAX_BRACE_DEPTH {
+              return Err(GlobError::NestedBraceTooDeep { pattern: orig.into(), max_depth: MAX_BRACE_DEPTH });
+            }
+            if let Some(parent) = stack.last_mut() {
+              *parent = (*parent).max(depth);
+            }
+          }
+          i += 1;
+        }
+        _ => i += 1,
       }
     }
     Ok(())
@@ -2043,6 +2080,66 @@ pub mod glob {
       }
       next
     }
+    fn add_eps_small(&self, start: usize, at_end: bool, visited: &mut [u64; 4], out: &mut [u64; 4]) {
+      let mut stack = [0u16; 256];
+      let mut sp = 0usize;
+      let mark = |id: usize, vis: &mut [u64; 4], stack: &mut [u16; 256], sp: &mut usize| {
+        let bit = 1u64 << (id & 63);
+        let slot = &mut vis[id >> 6];
+        if (*slot & bit) == 0 {
+          *slot |= bit;
+          stack[*sp] = id as u16;
+          *sp += 1;
+        }
+      };
+      mark(start, visited, &mut stack, &mut sp);
+      while sp > 0 {
+        sp -= 1;
+        let id = stack[sp] as usize;
+        match self.states[id] {
+          NfaState::Split(a, b) => {
+            mark(b, visited, &mut stack, &mut sp);
+            mark(a, visited, &mut stack, &mut sp);
+          }
+          NfaState::SlashOrEnd(on_end, _) if at_end => mark(on_end, visited, &mut stack, &mut sp),
+          NfaState::Dead => {}
+          _ => out[id >> 6] |= 1u64 << (id & 63),
+        }
+      }
+    }
+    fn matches_small(&self, text: &str) -> bool {
+      let (mut cur, mut visited) = ([0u64; 4], [0u64; 4]);
+      self.add_eps_small(self.start, text.is_empty(), &mut visited, &mut cur);
+      let mut chars = text.chars().peekable();
+      while let Some(ch) = chars.next() {
+        if cur == [0; 4] {
+          return false;
+        }
+        let at_end = chars.peek().is_none();
+        let (mut next, mut next_vis) = ([0u64; 4], [0u64; 4]);
+        for (wi, &word) in cur.iter().enumerate() {
+          let mut w = word;
+          while w != 0 {
+            let tz = w.trailing_zeros() as usize;
+            let id = (wi << 6) + tz;
+            w &= w - 1;
+            let dst = match &self.states[id] {
+              NfaState::Lit(c, d) if *c == ch => Some(*d),
+              NfaState::AnyNonSlash(d) if ch != '/' => Some(*d),
+              NfaState::AnyChar(d) => Some(*d),
+              NfaState::Bracket(rs, neg, d) if ch != '/' && (rs.iter().any(|&(lo, hi)| ch >= lo && ch <= hi) != *neg) => Some(*d),
+              NfaState::SlashOrEnd(_, on_slash) if ch == '/' => Some(*on_slash),
+              _ => None,
+            };
+            if let Some(d) = dst {
+              self.add_eps_small(d, at_end, &mut next_vis, &mut next);
+            }
+          }
+        }
+        cur = next;
+      }
+      (cur[0] & 1) != 0
+    }
     fn add_eps(&self, start: usize, at_end: bool, stamp: u32, seen: &mut [u32], out: &mut Vec<usize>, stack: &mut Vec<usize>) {
       stack.push(start);
       while let Some(id) = stack.pop() {
@@ -2061,24 +2158,33 @@ pub mod glob {
         }
       }
     }
-    fn matches(&self, text: &str) -> bool {
-      let (mut cur, mut next, mut stack) = (Vec::new(), Vec::new(), Vec::new());
-      let mut seen = vec![0u32; self.states.len()];
-      let mut stamp = 1u32;
-      self.add_eps(self.start, text.is_empty(), stamp, &mut seen, &mut cur, &mut stack);
+    fn matches_with_scratch(&self, text: &str, sc: &mut NfaScratch) -> bool {
+      sc.cur.clear();
+      sc.next.clear();
+      sc.stack.clear();
+      if sc.seen.len() < self.states.len() {
+        sc.seen.resize(self.states.len(), 0);
+      }
+      sc.stamp = sc.stamp.wrapping_add(1);
+      if sc.stamp == 0 {
+        sc.seen.fill(0);
+        sc.stamp = 1;
+      }
+      self.add_eps(self.start, text.is_empty(), sc.stamp, &mut sc.seen, &mut sc.cur, &mut sc.stack);
       let mut chars = text.chars().peekable();
       while let Some(ch) = chars.next() {
-        if cur.is_empty() {
+        if sc.cur.is_empty() {
           return false;
         }
-        stamp = stamp.wrapping_add(1);
-        if stamp == 0 {
-          seen.fill(0);
-          stamp = 1;
+        sc.stamp = sc.stamp.wrapping_add(1);
+        if sc.stamp == 0 {
+          sc.seen.fill(0);
+          sc.stamp = 1;
         }
         let at_end = chars.peek().is_none();
-        next.clear();
-        for &id in &cur {
+        sc.next.clear();
+        for i in 0..sc.cur.len() {
+          let id = sc.cur[i];
           let dst = match &self.states[id] {
             NfaState::Lit(c, d) if *c == ch => Some(*d),
             NfaState::AnyNonSlash(d) if ch != '/' => Some(*d),
@@ -2088,13 +2194,37 @@ pub mod glob {
             _ => None,
           };
           if let Some(d) = dst {
-            self.add_eps(d, at_end, stamp, &mut seen, &mut next, &mut stack);
+            self.add_eps(d, at_end, sc.stamp, &mut sc.seen, &mut sc.next, &mut sc.stack);
           }
         }
-        std::mem::swap(&mut cur, &mut next);
+        std::mem::swap(&mut sc.cur, &mut sc.next);
       }
-      cur.contains(&0)
+      sc.cur.contains(&0)
     }
+    fn matches(&self, text: &str) -> bool {
+      if self.states.len() <= 256 {
+        return self.matches_small(text);
+      }
+      NFA_SCRATCH.with(|cell| {
+        if let Ok(mut sc) = cell.try_borrow_mut() {
+          self.matches_with_scratch(text, &mut sc)
+        } else {
+          let mut sc = NfaScratch::default();
+          self.matches_with_scratch(text, &mut sc)
+        }
+      })
+    }
+  }
+  #[derive(Default)]
+  struct NfaScratch {
+    cur: Vec<usize>,
+    next: Vec<usize>,
+    stack: Vec<usize>,
+    seen: Vec<u32>,
+    stamp: u32,
+  }
+  thread_local! {
+    static NFA_SCRATCH: std::cell::RefCell<NfaScratch> = std::cell::RefCell::new(NfaScratch::default());
   }
 }
 
@@ -2181,7 +2311,8 @@ pub mod filter {
       } else {
         global.push(idx);
       }
-      rules.push((neg, base.join("/"), (base.len() < segs.len()).then(|| GlobPattern::compile(&segs.join("/")))));
+      let pat = if base.len() < segs.len() { Some(GlobPattern::try_compile(&segs.join("/")).map_err(|e| FsError::invalid_path(None, e.to_string()))?) } else { None };
+      rules.push((neg, base.join("/"), pat));
     }
     Ok(Arc::new(move |path: &str, is_dir: bool| {
       let first = path.split('/').next().unwrap_or("");

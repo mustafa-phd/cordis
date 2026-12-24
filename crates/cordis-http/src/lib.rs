@@ -80,7 +80,13 @@ pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn bytes_to_native(data: Bytes) -> ntex::util::Bytes {
-  if data.is_empty() { ntex::util::Bytes::new() } else { ntex::util::Bytes::copy_from_slice(&data) }
+  if data.is_empty() {
+    return ntex::util::Bytes::new();
+  }
+  match data.try_into_mut() {
+    Ok(mut_buf) => ntex::util::Bytes::from(Vec::from(mut_buf)),
+    Err(shared) => ntex::util::Bytes::copy_from_slice(&shared),
+  }
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn native_to_bytes(b: ntex::util::Bytes) -> Bytes {
@@ -1369,23 +1375,26 @@ impl MultipartPart {
     .await
     .map_err(|e| HttpError::config_error(format!("multipart file open task failed: {e}")))?
     .map_err(|e| HttpError::config_error(format!("failed to open multipart file '{}': {e}", path.display())).with_cause(e))?;
-    let file_stream = stream::unfold(Some(file), move |state| async move {
-      let mut file = state?;
+    let read_size = if len == 0 { 4096 } else { usize::try_from(len).unwrap_or(MULTIPART_FILE_CHUNK_SIZE).min(MULTIPART_FILE_CHUNK_SIZE) };
+    let file_stream = stream::unfold(Some((file, bytes::BytesMut::with_capacity(read_size))), move |state| async move {
+      let (mut file, mut buf) = state?;
       let res = tokio::task::spawn_blocking(move || {
-        let mut buf = vec![0u8; MULTIPART_FILE_CHUNK_SIZE];
+        buf.clear();
+        buf.resize(read_size, 0);
         match std::io::Read::read(&mut file, &mut buf) {
-          Ok(0) => Ok((file, None)),
+          Ok(0) => Ok((file, buf, None)),
           Ok(n) => {
             buf.truncate(n);
-            Ok((file, Some(Bytes::from(buf))))
+            let chunk = buf.split().freeze();
+            Ok((file, buf, Some(chunk)))
           }
           Err(e) => Err(e),
         }
       })
       .await;
       match res {
-        Ok(Ok((file, Some(chunk)))) => Some((Ok(chunk), Some(file))),
-        Ok(Ok((_, None))) => None,
+        Ok(Ok((file, buf, Some(chunk)))) => Some((Ok(chunk), Some((file, buf)))),
+        Ok(Ok((_, _, None))) => None,
         Ok(Err(e)) => Some((Err(HttpError::decode_error(format!("multipart file read error: {e}")).with_cause(e)), None)),
         Err(e) => Some((Err(HttpError::decode_error(format!("multipart file read task failed: {e}"))), None)),
       }
@@ -2735,8 +2744,10 @@ pub mod codec {
             None => break,
           }
         }
-        total_in = total_in.saturating_add(batch.len(&buf));
-        let res = match maybe_offload(total_in >= offload_threshold, move || {
+        let batch_len = batch.len(&buf);
+        total_in = total_in.saturating_add(batch_len);
+        let offload = batch_len >= offload_threshold || (eof && total_in >= offload_threshold);
+        let res = match maybe_offload(offload, move || {
           let pair = compress_batch(enc, enc_state, batch.as_slice(&buf), eof);
           (buf, pair)
         })
@@ -3773,7 +3784,7 @@ pub mod security {
     }
   }
 
-  #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+  #[derive(Debug, Serialize, Deserialize)]
   pub struct HttpTlsConfig {
     require_pq_kex: bool,
     custom_ca_certs_pem: Vec<Vec<u8>>,
@@ -3781,6 +3792,46 @@ pub mod security {
     use_webpki_roots: bool,
     session_cache_capacity: usize,
     client_identity: Option<ClientIdentity>,
+    #[serde(skip)]
+    cached_digest: std::sync::OnceLock<[u8; 32]>,
+  }
+  impl Clone for HttpTlsConfig {
+    fn clone(&self) -> Self {
+      let cached_digest = std::sync::OnceLock::new();
+      if let Some(&d) = self.cached_digest.get() {
+        let _ = cached_digest.set(d);
+      }
+      Self {
+        require_pq_kex: self.require_pq_kex,
+        custom_ca_certs_pem: self.custom_ca_certs_pem.clone(),
+        custom_ca_certs_der: self.custom_ca_certs_der.clone(),
+        use_webpki_roots: self.use_webpki_roots,
+        session_cache_capacity: self.session_cache_capacity,
+        client_identity: self.client_identity.clone(),
+        cached_digest,
+      }
+    }
+  }
+  impl PartialEq for HttpTlsConfig {
+    fn eq(&self, other: &Self) -> bool {
+      self.require_pq_kex == other.require_pq_kex
+        && self.custom_ca_certs_pem == other.custom_ca_certs_pem
+        && self.custom_ca_certs_der == other.custom_ca_certs_der
+        && self.use_webpki_roots == other.use_webpki_roots
+        && self.session_cache_capacity == other.session_cache_capacity
+        && self.client_identity == other.client_identity
+    }
+  }
+  impl Eq for HttpTlsConfig {}
+  impl std::hash::Hash for HttpTlsConfig {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+      self.require_pq_kex.hash(state);
+      self.custom_ca_certs_pem.hash(state);
+      self.custom_ca_certs_der.hash(state);
+      self.use_webpki_roots.hash(state);
+      self.session_cache_capacity.hash(state);
+      self.client_identity.hash(state);
+    }
   }
   impl Default for HttpTlsConfig {
     fn default() -> Self {
@@ -3791,13 +3842,14 @@ pub mod security {
         use_webpki_roots: true,
         session_cache_capacity: DEFAULT_TLS_SESSION_CACHE_CAPACITY,
         client_identity: None,
+        cached_digest: std::sync::OnceLock::new(),
       }
     }
   }
   macro_rules! tls_accessors {
     (copy: [$($cf:ident: $ct:ty => $cw:ident),*]; slice: [$($sf:ident => $sw:ident),*]) => {
-      $(pub fn $cf(&self) -> $ct { self.$cf } pub fn $cw(mut self, v: $ct) -> Self { self.$cf = v; self })*
-      $(pub fn $sf(&self) -> &[Vec<u8>] { &self.$sf } pub fn $sw(mut self, v: impl Into<Vec<u8>>) -> Self { self.$sf.push(v.into()); self })*
+      $(pub fn $cf(&self) -> $ct { self.$cf } pub fn $cw(mut self, v: $ct) -> Self { self.$cf = v; self.cached_digest = std::sync::OnceLock::new(); self })*
+      $(pub fn $sf(&self) -> &[Vec<u8>] { &self.$sf } pub fn $sw(mut self, v: impl Into<Vec<u8>>) -> Self { self.$sf.push(v.into()); self.cached_digest = std::sync::OnceLock::new(); self })*
     };
   }
   impl HttpTlsConfig {
@@ -3805,7 +3857,9 @@ pub mod security {
       Self::default()
     }
     pub fn digest(&self) -> [u8; 32] {
-      cordis_integrity::codec::encode_postcard(self).map(|b| *cordis_integrity::blake3_hash(&b).as_bytes()).unwrap_or_else(|_| *cordis_integrity::blake3_hash(&[]).as_bytes())
+      *self
+        .cached_digest
+        .get_or_init(|| cordis_integrity::codec::encode_postcard(self).map(|b| *cordis_integrity::blake3_hash(&b).as_bytes()).unwrap_or_else(|_| *cordis_integrity::blake3_hash(&[]).as_bytes()))
     }
     tls_accessors!(
       copy: [require_pq_kex: bool => with_require_pq_kex, use_webpki_roots: bool => with_webpki_roots, session_cache_capacity: usize => with_session_cache_capacity];
@@ -3816,6 +3870,7 @@ pub mod security {
     }
     pub fn with_client_identity(mut self, id: ClientIdentity) -> Self {
       self.client_identity = Some(id);
+      self.cached_digest = std::sync::OnceLock::new();
       self
     }
     pub fn with_client_identity_pem(self, c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
@@ -3833,6 +3888,7 @@ pub mod security {
   mod native {
     use std::collections::HashMap;
     use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -3875,6 +3931,7 @@ pub mod security {
     #[derive(Clone)]
     pub struct SsrfDnsCache {
       state: Arc<Mutex<DnsState>>,
+      generation: Arc<AtomicU64>,
       ttl: Duration,
       resolver: Option<DnsResolverFn>,
     }
@@ -3885,7 +3942,7 @@ pub mod security {
     }
     impl SsrfDnsCache {
       fn build(cfg: DnsCacheConfig, resolver: Option<DnsResolverFn>) -> Self {
-        Self { state: Arc::new(Mutex::new(DnsState { cache: LruCache::with_capacity(cfg.capacity), in_flight: HashMap::new() })), ttl: cfg.ttl, resolver }
+        Self { state: Arc::new(Mutex::new(DnsState { cache: LruCache::with_capacity(cfg.capacity), in_flight: HashMap::new() })), generation: Arc::new(AtomicU64::new(0)), ttl: cfg.ttl, resolver }
       }
       pub fn new() -> Self {
         Self::with_config(DnsCacheConfig::default())
@@ -3896,6 +3953,12 @@ pub mod security {
       pub fn with_config_and_resolver<F: Fn(&str, u16) -> Result<Vec<IpAddr>, String> + Send + Sync + 'static>(cfg: DnsCacheConfig, r: F) -> Self {
         Self::build(cfg, Some(Arc::new(r)))
       }
+      pub fn ttl(&self) -> Duration {
+        self.ttl
+      }
+      pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+      }
       pub fn len(&self) -> usize {
         self.state.lock().map_or(0, |g| g.cache.len())
       }
@@ -3905,6 +3968,7 @@ pub mod security {
       pub fn clear(&self) {
         if let Ok(mut g) = self.state.lock() {
           g.cache.clear();
+          self.generation.fetch_add(1, Ordering::AcqRel);
         }
       }
       pub async fn resolve_url(&self, url: &url::Url) -> Result<Vec<SocketAddr>, SsrfError> {
@@ -4170,7 +4234,7 @@ mod transport_native {
     AbortSignal, FetchFuture, FetchInit, HttpError, HttpHeaders, HttpResponse, HttpTransport, LruCache, RedirectMode, RequestBody, abort_reason_to_error, check_redirect_scheme, is_valid_http_token,
     sanitize_parsed_url,
   };
-  use crate::security::{DnsCacheConfig, HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
+  use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
   #[cfg(feature = "tls")]
   use crate::security::{cached_http_rustls_client_config, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len};
 
@@ -4288,6 +4352,7 @@ mod transport_native {
     ChunkSize,
     ChunkData(u64),
     ChunkTrailers,
+    Failed,
   }
   #[derive(Debug)]
   struct ProxyWriteState {
@@ -4321,7 +4386,7 @@ mod transport_native {
       }
       out
     }
-    fn handle_line(&self, st: &mut ProxyWriteState, line: &[u8], dst: &mut ntex::util::BytePages) {
+    fn handle_line(&self, st: &mut ProxyWriteState, line: &[u8], dst: &mut ntex::util::BytePages) -> io::Result<()> {
       match st.phase {
         ProxyWritePhase::RequestLine => {
           if let Some(sp) = memchr::memchr(b' ', line)
@@ -4360,14 +4425,25 @@ mod transport_native {
           }
         }
         ProxyWritePhase::ChunkSize => {
-          dst.extend_from_slice(line);
           let trimmed = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
           let size_part = memchr::memchr(b';', trimmed).map_or(trimmed, |i| &trimmed[..i]);
-          st.phase = match std::str::from_utf8(size_part).ok().and_then(|s| u64::from_str_radix(s.trim(), 16).ok()) {
-            Some(0) => ProxyWritePhase::ChunkTrailers,
-            Some(n) => ProxyWritePhase::ChunkData(n.saturating_add(2)),
-            None => ProxyWritePhase::FixedBody(u64::MAX),
+          let parsed = std::str::from_utf8(size_part).ok().map(str::trim).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|s| u64::from_str_radix(s, 16).ok());
+          let Some(chunk_size) = parsed else {
+            st.phase = ProxyWritePhase::Failed;
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP chunk size in proxy request"));
           };
+          let next_phase = match chunk_size {
+            0 => ProxyWritePhase::ChunkTrailers,
+            n => match n.checked_add(2) {
+              Some(rem) => ProxyWritePhase::ChunkData(rem),
+              None => {
+                st.phase = ProxyWritePhase::Failed;
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP chunk size overflow in proxy request"));
+              }
+            },
+          };
+          dst.extend_from_slice(line);
+          st.phase = next_phase;
         }
         ProxyWritePhase::ChunkTrailers => {
           dst.extend_from_slice(line);
@@ -4379,8 +4455,74 @@ mod transport_native {
         ProxyWritePhase::FixedBody(_) | ProxyWritePhase::ChunkData(_) => {
           dst.extend_from_slice(line);
         }
+        ProxyWritePhase::Failed => {
+          return Err(io::Error::new(io::ErrorKind::InvalidData, "proxy request stream closed after invalid framing"));
+        }
       }
+      Ok(())
     }
+    fn process_write_pages(&self, src: &mut ntex::util::BytePages, dst: &mut ntex::util::BytePages) -> io::Result<()> {
+      let mut st = self.state.borrow_mut();
+      while !src.is_empty() {
+        match st.phase {
+          ProxyWritePhase::Failed => {
+            src.clear();
+            st.line_buf.clear();
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "proxy request stream closed after invalid framing"));
+          }
+          ProxyWritePhase::FixedBody(ref mut rem) => {
+            let take = usize::try_from(*rem).unwrap_or(usize::MAX).min(src.len());
+            if take == src.len() {
+              src.move_to(dst);
+            } else {
+              src.split_into(take, dst);
+            }
+            *rem -= take as u64;
+            if *rem == 0 {
+              st.phase = ProxyWritePhase::RequestLine;
+            }
+          }
+          ProxyWritePhase::ChunkData(ref mut rem) => {
+            let take = usize::try_from(*rem).unwrap_or(usize::MAX).min(src.len());
+            if take == src.len() {
+              src.move_to(dst);
+            } else {
+              src.split_into(take, dst);
+            }
+            *rem -= take as u64;
+            if *rem == 0 {
+              st.phase = ProxyWritePhase::ChunkSize;
+            }
+          }
+          ProxyWritePhase::RequestLine | ProxyWritePhase::Headers { .. } | ProxyWritePhase::ChunkSize | ProxyWritePhase::ChunkTrailers => {
+            if let Some(lf) = Self::find_lf(src) {
+              let line = Self::take_line_from(src, lf, &mut st.line_buf);
+              if let Err(e) = self.handle_line(&mut st, &line, dst) {
+                src.clear();
+                st.line_buf.clear();
+                return Err(e);
+              }
+            } else {
+              for slice in src.iter() {
+                st.line_buf.extend_from_slice(slice);
+              }
+              src.clear();
+            }
+          }
+        }
+      }
+      Ok(())
+    }
+  }
+  #[doc(hidden)]
+  pub fn proxy_origin_prefix_rewrite(origin: &str, chunks: &[&[u8]]) -> io::Result<Vec<u8>> {
+    let layer = ProxyOriginPrefix::new(origin.to_owned());
+    let (mut src, mut dst) = (ntex::util::BytePages::default(), ntex::util::BytePages::default());
+    for chunk in chunks {
+      src.extend_from_slice(chunk);
+      layer.process_write_pages(&mut src, &mut dst)?;
+    }
+    Ok(ntex::util::Bytes::from(dst).to_vec())
   }
   impl FilterLayer for ProxyOriginPrefix {
     fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
@@ -4398,49 +4540,11 @@ mod transport_native {
       Ok(())
     }
     fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+      let mut res = Ok(());
       buf.with_write_buffers(|src, dst| {
-        let mut st = self.state.borrow_mut();
-        while !src.is_empty() {
-          match st.phase {
-            ProxyWritePhase::FixedBody(ref mut rem) => {
-              let take = usize::try_from(*rem).unwrap_or(usize::MAX).min(src.len());
-              if take == src.len() {
-                src.move_to(dst);
-              } else {
-                src.split_into(take, dst);
-              }
-              *rem -= take as u64;
-              if *rem == 0 {
-                st.phase = ProxyWritePhase::RequestLine;
-              }
-            }
-            ProxyWritePhase::ChunkData(ref mut rem) => {
-              let take = usize::try_from(*rem).unwrap_or(usize::MAX).min(src.len());
-              if take == src.len() {
-                src.move_to(dst);
-              } else {
-                src.split_into(take, dst);
-              }
-              *rem -= take as u64;
-              if *rem == 0 {
-                st.phase = ProxyWritePhase::ChunkSize;
-              }
-            }
-            ProxyWritePhase::RequestLine | ProxyWritePhase::Headers { .. } | ProxyWritePhase::ChunkSize | ProxyWritePhase::ChunkTrailers => {
-              if let Some(lf) = Self::find_lf(src) {
-                let line = Self::take_line_from(src, lf, &mut st.line_buf);
-                self.handle_line(&mut st, &line, dst);
-              } else {
-                for slice in src.iter() {
-                  st.line_buf.extend_from_slice(slice);
-                }
-                src.clear();
-              }
-            }
-          }
-        }
+        res = self.process_write_pages(src, dst);
       });
-      Ok(())
+      res
     }
   }
 
@@ -4556,7 +4660,7 @@ mod transport_native {
   }
   impl Default for NtexTransportConfig {
     fn default() -> Self {
-      Self { workers: 2, pool_limit: 64, tls: None, dns_cache: None, pin_ttl: Duration::from_secs(H1_KEEP_ALIVE_SECS) }
+      Self { workers: 2, pool_limit: 64, tls: None, dns_cache: None, pin_ttl: Duration::from_millis(DEFAULT_DNS_CACHE_TTL_MS) }
     }
   }
   macro_rules! ntex_cfg_setters {
@@ -4624,8 +4728,16 @@ mod transport_native {
       }
       #[cfg(feature = "tls")]
       let default_tls = Some(cached_http_rustls_client_config(&cfg.tls.unwrap_or_default())?);
-      let pin_ttl = cfg.pin_ttl;
-      let dns = cfg.dns_cache.unwrap_or_else(|| SsrfDnsCache::with_config(DnsCacheConfig { ttl: pin_ttl, ..DnsCacheConfig::default() }));
+      let (dns, pin_ttl) = match cfg.dns_cache {
+        Some(dns) => {
+          let effective_pin_ttl = cfg.pin_ttl.min(dns.ttl());
+          (dns, effective_pin_ttl)
+        }
+        None => {
+          let dns = SsrfDnsCache::with_config(DnsCacheConfig { ttl: cfg.pin_ttl, ..DnsCacheConfig::default() });
+          (dns, cfg.pin_ttl)
+        }
+      };
       let (count, max_pool) = (cfg.workers.max(1), cfg.pool_limit);
       let (mut workers, mut handles) = (Vec::with_capacity(count), Vec::with_capacity(count));
       for i in 0..count {
@@ -4744,6 +4856,7 @@ mod transport_native {
     connect_to: Option<u64>,
     bp: bool,
     lb: bool,
+    dns_gen: u64,
   }
   #[derive(Debug, Clone, PartialEq, Eq, Hash)]
   enum PoolKeyTarget {
@@ -4923,7 +5036,9 @@ mod transport_native {
       let zero_pin_ttl = init.block_private_ips && env.pin_ttl.is_zero();
       let no_ka = wants_close || zero_pin_ttl || (init.proxy.is_some() && !is_https && !init.body.is_replayable());
       let connect_timeout = init.connect_timeout.filter(|&ms| ms > 0).or_else(|| init.headers_timeout.filter(|&ms| ms > 0));
-      let base_key = PoolKeyBase { tls: if init.proxy.is_some() && !is_https { None } else { tls_digest }, no_ka, connect_to: connect_timeout, bp: init.block_private_ips, lb: init.allow_loopback };
+      let dns_gen = if init.block_private_ips { env.dns.generation() } else { 0 };
+      let base_key =
+        PoolKeyBase { tls: if init.proxy.is_some() && !is_https { None } else { tls_digest }, no_ka, connect_to: connect_timeout, bp: init.block_private_ips, lb: init.allow_loopback, dns_gen };
       let pool_key = ClientPoolKey {
         base: base_key,
         target: match &init.proxy {
@@ -5138,5 +5253,8 @@ mod transport_native {
   }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use transport_native::proxy_origin_prefix_rewrite;
 #[cfg(not(target_arch = "wasm32"))]
 pub use transport_native::{NtexHttpTransport, NtexTransportConfig};

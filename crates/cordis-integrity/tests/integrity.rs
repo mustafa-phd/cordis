@@ -2137,3 +2137,141 @@ fn trust_store_load_from_path_rejects_fifos_and_trailing_slash_file() {
   assert!(Command::new("mkfifo").arg(&dir_fifo).status().expect("run mkfifo").success());
   assert!(matches!(TrustStore::load_from_path(&fifo_dir), Err(IntegrityError::Io { ref message, .. }) if message.contains("not a regular file")));
 }
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn ledger_try_push_entry_preserves_verified_state_across_appends_eviction_and_checkpoints() {
+  let kp = MlDsa65Keypair::from_seed(&[0xf7u8; ML_DSA_65_SEED_LEN]);
+  let mut ledger = IntegrityLedger::with_max_entries(3);
+  assert!(ledger.is_verified());
+
+  ledger.append("step.0", blake3_hash(b"zero"));
+  assert!(ledger.is_verified());
+  let cp0 = ledger.sign_checkpoint_deterministic(kp.secret_key()).expect("sign after append");
+  assert!(ledger.is_verified());
+  assert!(ledger.verify_checkpoint(&cp0, kp.public_key()).is_ok());
+
+  ledger.try_append("step.1", blake3_hash(b"one")).expect("try_append");
+  assert!(ledger.is_verified());
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let cp1 = ledger.sign_checkpoint(kp.secret_key()).expect("sign_checkpoint after try_append");
+    assert!(ledger.is_verified());
+    assert!(ledger.verify_checkpoint(&cp1, kp.public_key()).is_ok());
+  }
+
+  ledger.append_postcard("step.2", &42u32).expect("append_postcard");
+  assert!(ledger.is_verified());
+
+  // Ring-buffer eviction preserves verified status.
+  ledger.append("step.3", blake3_hash(b"three"));
+  ledger.try_append("step.4", blake3_hash(b"four")).expect("evicting try_append");
+  assert_eq!(ledger.evicted_count(), 2);
+  assert!(ledger.is_verified());
+  let cp_evicted = ledger.sign_checkpoint_deterministic(kp.secret_key()).expect("sign evicted ledger");
+  assert!(ledger.is_verified());
+  assert_eq!(cp_evicted.entry_count, 5);
+  assert!(ledger.verify_checkpoint(&cp_evicted, kp.public_key()).is_ok());
+
+  // Raw-deserialized ledger starts unverified and remains unverified across appends until verify() succeeds.
+  let wire = ledger.to_postcard().expect("encode ledger");
+  let mut raw: IntegrityLedger = postcard::from_bytes(&wire).expect("raw deserialize");
+  assert!(!raw.is_verified());
+  raw.append("step.5", blake3_hash(b"five"));
+  assert!(!raw.is_verified());
+  raw.verify().expect("explicit verify latches verified state");
+  assert!(raw.is_verified());
+  raw.try_append("step.6", blake3_hash(b"six")).expect("append after verify");
+  assert!(raw.is_verified());
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_from_postcard_preserves_limit_exceeded_even_at_raw_public_key_length() {
+  // 1. Forged TrustStore header claiming DEFAULT_MAX_TRUST_STORE_KEYS + 1 keys, padded to exact ML_DSA_65_PUBLIC_KEY_LEN.
+  let over_keys = TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS + 1;
+  let mut over_keys_raw_len = encode_postcard(&over_keys).expect("encode key count varint");
+  over_keys_raw_len.resize(ML_DSA_65_PUBLIC_KEY_LEN, 0xAA);
+  assert_eq!(over_keys_raw_len.len(), ML_DSA_65_PUBLIC_KEY_LEN);
+  assert_eq!(TrustStore::from_postcard(&over_keys_raw_len), Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, actual: over_keys }));
+
+  // 2. Boundary case at exact ML_DSA_65_PUBLIC_KEY_LEN with 1950 keys claimed (still <= remaining bytes so postcard emits size_hint).
+  let max_hint_keys = ML_DSA_65_PUBLIC_KEY_LEN - 2;
+  let mut max_hint_raw_len = encode_postcard(&max_hint_keys).expect("encode boundary key count varint");
+  max_hint_raw_len.resize(ML_DSA_65_PUBLIC_KEY_LEN, 0xCC);
+  assert_eq!(max_hint_raw_len.len(), ML_DSA_65_PUBLIC_KEY_LEN);
+  assert_eq!(TrustStore::from_postcard(&max_hint_raw_len), Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, actual: max_hint_keys }));
+
+  // 3. Forged TrustStore header with 0 keys and DEFAULT_MAX_TRUST_STORE_REVOKED + 1 revocations (truncated well below full payload size).
+  let over_revoked = TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED + 1;
+  let mut over_revoked_truncated = vec![0x00]; // 0 keys
+  over_revoked_truncated.extend_from_slice(&encode_postcard(&over_revoked).expect("encode revoked count varint"));
+  over_revoked_truncated.resize(over_revoked_truncated.len() + over_revoked, 0xBB);
+  assert_eq!(
+    TrustStore::from_postcard(&over_revoked_truncated),
+    Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked })
+  );
+
+  // 4. Single postcard-encoded MlDsa65PublicKey still decodes cleanly.
+  let kp = MlDsa65Keypair::from_seed(&[0xf8u8; ML_DSA_65_SEED_LEN]);
+  let single_wire = encode_postcard(kp.public_key()).expect("encode single public key");
+  let decoded = TrustStore::from_postcard(&single_wire).expect("decode single postcard public key");
+  assert!(decoded.contains(&kp.public_key().key_id()));
+}
+
+#[cfg(all(feature = "pqc", unix))]
+#[test]
+fn trust_store_load_from_path_rejects_symlinked_ancestors_and_fifos() {
+  use std::fs;
+  use std::os::unix::fs::symlink;
+  use std::path::{Path, PathBuf};
+  use std::process::Command;
+  use std::time::{SystemTime, UNIX_EPOCH};
+
+  struct TempDirGuard(PathBuf);
+  impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+      let _ = fs::remove_dir_all(&self.0);
+    }
+  }
+
+  let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+  let root = std::env::temp_dir().join(format!("cordis-integrity-ancestor-sym-{}-{unique}", std::process::id()));
+  let real_parent = root.join("real-parent");
+  let nested_dir = real_parent.join("nested").join("keys");
+  fs::create_dir_all(&nested_dir).unwrap();
+  let _guard = TempDirGuard(root.clone());
+
+  let kp = MlDsa65Keypair::from_seed(&[0xf9u8; ML_DSA_65_SEED_LEN]);
+  let key_file = nested_dir.join("trusted.pub");
+  fs::write(&key_file, kp.public_key().to_bytes()).unwrap();
+  let bundle_file = nested_dir.join("trusted.trust.postcard");
+  fs::write(&bundle_file, TrustStore::new().with_key(kp.public_key().clone()).to_postcard().unwrap()).unwrap();
+
+  // Direct load via real path succeeds.
+  let direct = TrustStore::load_from_path(&nested_dir).expect("direct non-symlink path loads");
+  assert!(direct.contains(&kp.public_key().key_id()));
+
+  let sym_parent = root.join("sym-parent");
+  symlink(&real_parent, &sym_parent).unwrap();
+
+  let assert_symlink_rejected = |p: &Path, label: &str| {
+    let res = TrustStore::load_from_path(p);
+    assert!(matches!(res, Err(IntegrityError::Io { ref message, .. }) if message.contains("symlink")), "{label}: expected symlink Io error, got {res:?}");
+  };
+
+  // 1. Single file under symlinked ancestor directory is rejected.
+  assert_symlink_rejected(&sym_parent.join("nested").join("keys").join("trusted.pub"), "single .pub under symlinked ancestor");
+  assert_symlink_rejected(&sym_parent.join("nested").join("keys").join("trusted.trust.postcard"), "single .trust.postcard under symlinked ancestor");
+
+  // 2. Directory under symlinked ancestor directory is rejected.
+  assert_symlink_rejected(&sym_parent.join("nested").join("keys"), "directory under symlinked ancestor");
+
+  // 3. Path traversing symlinked ancestor via parent-dir (`..`) is rejected.
+  assert_symlink_rejected(&sym_parent.join("nested").join("..").join("nested").join("keys").join("trusted.pub"), "parent-dir traversal through symlinked ancestor");
+
+  // 4. FIFO under real directory fails closed without blocking.
+  let fifo_file = real_parent.join("stream.pub");
+  assert!(Command::new("mkfifo").arg(&fifo_file).status().expect("run mkfifo").success());
+  assert!(TrustStore::load_from_path(&fifo_file).is_err());
+}

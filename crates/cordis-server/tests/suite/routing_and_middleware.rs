@@ -1553,6 +1553,40 @@ mod extractors_and_handlers {
     assert_eq!(empty.status(), 200);
     assert_eq!(empty.json::<OptionalQuery>(), OptionalQuery { q: None, limit: 0 });
 
+    #[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    struct NewtypeId(u32);
+    #[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Mode {
+      Fast,
+      Safe,
+    }
+    #[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    struct RichParams {
+      id: NewtypeId,
+      flag: bool,
+      ratio: f64,
+      ch: char,
+      mode: Mode,
+      #[serde(default)]
+      opt: Option<u16>,
+    }
+    server
+      .get_async(&ctx, "/rich/:id/:flag/:ratio/:ch/:mode", |req, res| async move {
+        let p: RichParams = req.params_as()?;
+        res.json(&p)?;
+        Ok(())
+      })
+      .unwrap();
+    let rich = send(&server, TestRequest::get("/rich/7/true/1.5/x/fast")).await;
+    assert_eq!(rich.status(), 200);
+    assert_eq!(rich.json::<RichParams>(), RichParams { id: NewtypeId(7), flag: true, ratio: 1.5, ch: 'x', mode: Mode::Fast, opt: None });
+    for bad in ["/rich/7/notbool/1.5/x/fast", "/rich/7/true/1.5/ab/fast", "/rich/7/true/1.5/x/unknown"] {
+      let r = send(&server, TestRequest::get(bad)).await;
+      assert_eq!(r.status(), 400, "url={bad}");
+      assert_eq!(r.json::<Value>()["code"], "INVALID_PARAM");
+    }
+
     ctx.fiber().dispose().await.unwrap();
   }
 
@@ -2130,11 +2164,12 @@ mod extractors_and_handlers {
     let same = server.inject(Request::new("GET", "/apply/same", Headers::new(), None, BodyLimit::default())).await;
     assert_eq!((same.status, same.status_text.as_deref()), (200, Some("Kept Reason")));
 
-    // typed_wasm_middleware sanitizes out.status_text identically to Response::set_status_text.
+    // typed_wasm_middleware validates out.status_text and out.headers via validate_headers()
+    // matching HttpResponseEnvelope::from_postcard (rejecting control bytes / CRLF with 500).
     let wasm_sanitized = server.inject(Request::new("GET", "/wasm/sanitize", Headers::new(), None, BodyLimit::default())).await;
-    assert_eq!((wasm_sanitized.status, wasm_sanitized.status_text.as_deref()), (200, Some("SafeX-Injected: 1")));
+    assert_eq!(wasm_sanitized.status, 500);
     let wasm_ctrl = server.inject(Request::new("GET", "/wasm/control-only", Headers::new(), None, BodyLimit::default())).await;
-    assert_eq!((wasm_ctrl.status, wasm_ctrl.status_text), (202, None));
+    assert_eq!(wasm_ctrl.status, 500);
 
     // Live TCP vs server.inject() reason-phrase contract:
     // Known static reason phrases are forwarded on live TCP; dynamic strings are preserved in
@@ -2151,6 +2186,43 @@ mod extractors_and_handlers {
 
     ctx.fiber().dispose().await.unwrap();
   }
+
+  #[tokio::test]
+  async fn typed_wasm_middleware_rejects_invalid_response_headers() {
+    let ctx = Context::new();
+    let server = start_server(&ctx, ServerConfig { compression: cordis_server::CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+
+    let cases = [
+      ("/bad-name-space", "OK", ("Bad Header", "val")),
+      ("/bad-name-empty", "OK", ("", "val")),
+      ("/bad-val-crlf", "OK", ("x-test", "ok\r\nX-Injected: 1")),
+      ("/bad-val-nul", "OK", ("x-test", "ok\x00val")),
+      ("/bad-val-del", "OK", ("x-test", "ok\x7fval")),
+    ];
+    for (path, status_text, (hk, hv)) in cases {
+      server
+        .register_typed_wasm_route(
+          &ctx,
+          "GET",
+          path,
+          std::sync::Arc::new(move |_env| {
+            Box::pin(async move { Ok(cordis_server::HttpResponseEnvelope { status: 200, status_text: status_text.into(), headers: vec![(hk.into(), hv.into())], body: b"ok".to_vec() }) })
+          }),
+          RouteOptions::new(),
+        )
+        .unwrap();
+
+      let inj = server.inject(Request::new("GET", path, Headers::new(), None, BodyLimit::default())).await;
+      assert_eq!(inj.status, 500, "inject {path} should reject invalid response headers");
+      assert!(!inj.headers.has("x-injected"), "inject {path} leaked header");
+
+      let tcp = send(&server, TestRequest::get(path)).await;
+      assert_eq!(tcp.status, 500, "tcp {path} should reject invalid response headers");
+      assert!(!tcp.headers().has("x-injected"), "tcp {path} leaked header");
+    }
+
+    ctx.fiber().dispose().await.unwrap();
+  }
 }
 
 mod middleware_and_security {
@@ -2159,7 +2231,7 @@ mod middleware_and_security {
 
   #[cfg(feature = "tls")]
   use crate::common::run_tls_client;
-  #[cfg(feature = "cors")]
+  #[cfg(any(feature = "cors", feature = "acl"))]
   use crate::common::send_raw;
   use crate::common::{TestRequest, inject_get, inject_req, ok_route, open_raw, open_raw_get, send, start_server};
   use cordis_core::Context;
@@ -2280,6 +2352,46 @@ mod middleware_and_security {
     }
   }
 
+  #[cfg(feature = "cors")]
+  #[tokio::test]
+  async fn cors_reflect_rejects_null_and_malformed_origins_with_credentials() {
+    use cordis_server::cors::{self, CorsConfig, OriginPolicy};
+
+    let ctx = Context::new();
+    let server = start_server(&ctx, ServerConfig::default()).await;
+    cors::register(&ctx, CorsConfig { origin: OriginPolicy::Reflect, credentials: true, ..CorsConfig::default() }).unwrap();
+    ok_route(&server, &ctx, "/reflect");
+
+    for valid in ["https://app.example", "http://localhost:3000", "http://[::1]:8080"] {
+      let r = send(&server, TestRequest::get("/reflect").header("origin", valid)).await;
+      assert_eq!(
+        (r.status, r.header("access-control-allow-origin").as_deref(), r.header("access-control-allow-credentials").as_deref()),
+        (200, Some(valid), Some("true")),
+        "valid origin {valid:?} should be reflected"
+      );
+      assert!(r.headers().get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("origin")));
+    }
+
+    for invalid in [
+      "null", "NULL", "javascript:alert(1)", "file:///etc/passwd", "ftp://example.com", "https://app.example/", "https://app.example/path", "https://user@app.example", "https://app.example?q=1",
+      "https://app.example#frag", "https://app.example:99999", "https://", "https://a.example, https://b.example", "https://app.example\t", "https://app.example\\evil",
+    ] {
+      let (status, hdrs, _) = inject_req(&server, "GET", "/reflect", &[("origin", invalid)], b"").await;
+      assert_eq!((status, hdrs.get("access-control-allow-origin"), hdrs.get("access-control-allow-credentials")), (200, None, None), "origin {invalid:?} must not be reflected");
+      assert!(hdrs.get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("origin")));
+    }
+
+    // Duplicate Origin headers must not be reflected either.
+    let (dup_status, dup_hdrs, _) = inject_req(&server, "GET", "/reflect", &[("origin", "https://a.example"), ("origin", "https://b.example")], b"").await;
+    assert_eq!((dup_status, dup_hdrs.get("access-control-allow-origin"), dup_hdrs.get("access-control-allow-credentials")), (200, None, None));
+
+    // Preflight with Origin: null must not emit CORS allow headers.
+    let pre_null = send(&server, TestRequest::options("/reflect").header("origin", "null").header("access-control-request-method", "POST")).await;
+    assert_eq!((pre_null.header("access-control-allow-origin"), pre_null.header("access-control-allow-credentials")), (None, None));
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
   #[cfg(feature = "acl")]
   #[tokio::test]
   async fn acl_host_allow_and_deny() {
@@ -2314,6 +2426,45 @@ mod middleware_and_security {
 
     ctx2.fiber().dispose().await.unwrap();
     ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[cfg(feature = "acl")]
+  #[tokio::test]
+  async fn acl_rejects_duplicate_and_comma_joined_host_headers() {
+    use cordis_server::acl::{self, AclConfig, AllowedHosts};
+
+    let ctx_deny = Context::new();
+    let srv_deny = start_server(&ctx_deny, ServerConfig::default()).await;
+    acl::register(&ctx_deny, AclConfig { allowed_hosts: None, deny_hosts: vec!["admin.internal".into()] }).unwrap();
+    ok_route(&srv_deny, &ctx_deny, "/status");
+
+    // Duplicate Host headers (denied + allowed, allowed + denied, identical allowed) must be rejected.
+    for hdrs in [
+      &[("host", "admin.internal"), ("host", "public.example")][..],
+      &[("host", "public.example"), ("host", "admin.internal")][..],
+      &[("host", "public.example"), ("host", "public.example")][..],
+      &[("host", "admin.internal, public.example")][..],
+    ] {
+      let (st, _, _) = inject_req(&srv_deny, "GET", "/status", hdrs, b"").await;
+      assert_eq!(st, 404, "expected 404 for host headers {hdrs:?}");
+    }
+    assert_eq!(inject_req(&srv_deny, "GET", "/status", &[("host", "public.example")], b"").await.0, 200);
+
+    // Raw TCP duplicate Host headers must be rejected (400 by HTTP parser or 404 by ACL).
+    let raw_dup = String::from_utf8_lossy(&send_raw(&srv_deny, b"GET /status HTTP/1.1\r\nHost: admin.internal\r\nHost: public.example\r\nConnection: close\r\n\r\n").await).into_owned();
+    assert!(raw_dup.starts_with("HTTP/1.1 400") || raw_dup.starts_with("HTTP/1.1 404"), "unexpected raw response for duplicate Host: {raw_dup:?}");
+
+    let ctx_allow = Context::new();
+    let srv_allow = start_server(&ctx_allow, ServerConfig::default()).await;
+    acl::register(&ctx_allow, AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["allowed.example".into()])), deny_hosts: vec![] }).unwrap();
+    ok_route(&srv_allow, &ctx_allow, "/secret");
+
+    assert_eq!(inject_req(&srv_allow, "GET", "/secret", &[("host", "allowed.example"), ("host", "evil.example")], b"").await.0, 404);
+    assert_eq!(inject_req(&srv_allow, "GET", "/secret", &[("host", "allowed.example"), ("host", "allowed.example")], b"").await.0, 404);
+    assert_eq!(inject_req(&srv_allow, "GET", "/secret", &[("host", "allowed.example")], b"").await.0, 200);
+
+    ctx_allow.fiber().dispose().await.unwrap();
+    ctx_deny.fiber().dispose().await.unwrap();
   }
 
   #[cfg(feature = "acl")]
@@ -2794,11 +2945,13 @@ mod middleware_and_security {
     use std::time::Instant;
 
     let t0 = Instant::now();
-    let store = RateLimitStore::new(&RateLimitConfig { max: 1, window_ms: 40, max_keys: 64, ..RateLimitConfig::default() });
+    let store = RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 40, max_keys: 64, ..RateLimitConfig::default() });
     for i in 0..128 {
+      // Single request per key leaves them non-throttled (cnt=1 < max=2), so FIFO eviction applies.
       assert!(store.check_at(&format!("old-{i}"), t0).allowed);
     }
     let t1 = t0 + Duration::from_millis(25);
+    assert!(store.check_at("active-client", t1).allowed);
     assert!(store.check_at("active-client", t1).allowed);
     assert!(!store.check_at("active-client", t1).allowed);
 
@@ -2815,23 +2968,38 @@ mod middleware_and_security {
   async fn rate_limit_store_saturation_eviction_and_expiry_reset() {
     use cordis_server::rate_limit::{RateLimitConfig, RateLimitStore};
 
+    // Flooding distinct keys must NOT evict actively throttled keys; once a shard's slots
+    // are all actively throttled, new unknown keys fail closed until existing entries expire.
+    let t0 = std::time::Instant::now();
     let store = RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 60_000, max_keys: 32, ..RateLimitConfig::default() });
-    let r1 = store.check("hot-client");
+    let r1 = store.check_at("hot-client", t0);
     assert!(r1.allowed && r1.limit == 2 && r1.remaining == 1 && r1.reset_secs >= 1);
-    let r2 = store.check("hot-client");
+    let r2 = store.check_at("hot-client", t0);
     assert!(r2.allowed && r2.remaining == 0);
-    let r3 = store.check("hot-client");
+    let r3 = store.check_at("hot-client", t0);
     assert!(!r3.allowed && r3.remaining == 0);
 
+    let mut failed_closed = 0usize;
     for i in 0..512 {
       let key = format!("flood-client-{i}");
-      let (a, b, c) = (store.check(&key), store.check(&key), store.check(&key));
-      assert!(a.allowed && a.remaining == 1 && b.allowed && b.remaining == 0 && !c.allowed);
+      let a = store.check_at(&key, t0);
+      if a.allowed {
+        let b = store.check_at(&key, t0);
+        let c = store.check_at(&key, t0);
+        assert!(b.allowed && b.remaining == 0 && !c.allowed);
+      } else {
+        assert_eq!(a.remaining, 0);
+        failed_closed += 1;
+      }
     }
-    let readmitted = store.check("hot-client");
-    assert!(readmitted.allowed && readmitted.remaining == 1);
+    assert!(failed_closed > 0, "saturated shards with throttled keys should fail closed on new flood keys");
+    let still_throttled = store.check_at("hot-client", t0);
+    assert!(!still_throttled.allowed && still_throttled.remaining == 0, "actively throttled key must not be evicted by flooding");
 
-    let t0 = std::time::Instant::now();
+    // Once the window expires, the previously throttled key is admitted again.
+    let after_expiry = store.check_at("hot-client", t0 + Duration::from_millis(60_000));
+    assert!(after_expiry.allowed && after_expiry.remaining == 1);
+
     let short_store = RateLimitStore::new(&RateLimitConfig { max: 1, window_ms: 25, max_keys: 16, ..RateLimitConfig::default() });
     assert!(short_store.check_at("ephemeral", t0).allowed && !short_store.check_at("ephemeral", t0).allowed);
     let reset = short_store.check_at("ephemeral", t0 + Duration::from_millis(25));
@@ -2900,7 +3068,7 @@ mod middleware_and_security {
     }
     for key in &canaries {
       let r = evict_store.check(key);
-      assert!(r.allowed && r.remaining == 1, "canary {key} should be evicted");
+      assert!(!r.allowed && r.remaining == 0, "actively throttled canary {key} must not be evicted by flood");
     }
 
     let ctx = Context::new();

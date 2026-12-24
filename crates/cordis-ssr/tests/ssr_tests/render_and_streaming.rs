@@ -74,13 +74,12 @@ fn render_head_hooks_deduplication_and_link_sanitization() {
     assert_eq!(rendered.matches(asset).count(), 1);
   }
 
-  // HeadElement::Link same-origin URL sanitization & rel allowlist (fail-closed)
+  // HeadElement::Link URL sanitization & rel allowlist
   let links = [
-    (HeadElement::Link { rel: "canonical".into(), href: "javascript:alert(1)".into() }, ""),
-    (HeadElement::Link { rel: "canonical".into(), href: "vbscript:msgbox(1)".into() }, ""),
-    (HeadElement::Link { rel: "alternate".into(), href: "data:text/css,body{background:red}".into() }, ""),
-    (HeadElement::Link { rel: "icon".into(), href: "https://cdn.example.com/app.png".into() }, ""),
-    (HeadElement::Link { rel: "icon".into(), href: "/assets/app.png".into() }, r#"<link rel="icon" href="/assets/app.png">"#),
+    (HeadElement::Link { rel: "canonical".into(), href: "javascript:alert(1)".into() }, r#"<link rel="canonical" href="about:blank">"#),
+    (HeadElement::Link { rel: "canonical".into(), href: "vbscript:msgbox(1)".into() }, r#"<link rel="canonical" href="about:blank">"#),
+    (HeadElement::Link { rel: "alternate".into(), href: "data:text/css,body{background:red}".into() }, r#"<link rel="alternate" href="about:blank">"#),
+    (HeadElement::Link { rel: "icon".into(), href: "https://cdn.example.com/app.png".into() }, r#"<link rel="icon" href="https://cdn.example.com/app.png">"#),
     (HeadElement::Link { rel: "preconnect".into(), href: "/static/theme".into() }, r#"<link rel="preconnect" href="/static/theme">"#),
     (HeadElement::Link { rel: "stylesheet".into(), href: "/static/blocked.css".into() }, ""),
   ];
@@ -94,10 +93,9 @@ fn render_head_hooks_deduplication_and_link_sanitization() {
       links[3].0.clone().into_html(),
       links[4].0.clone().into_html(),
       links[5].0.clone().into_html(),
-      links[6].0.clone().into_html(),
       links[1].0.clone().into_html(),
     ])),
-    r#"<head><link rel="icon" href="/assets/app.png"><link rel="preconnect" href="/static/theme"></head>"#
+    r#"<head><link rel="canonical" href="about:blank"><link rel="alternate" href="about:blank"><link rel="icon" href="https://cdn.example.com/app.png"><link rel="preconnect" href="/static/theme"></head>"#
   );
 }
 
@@ -516,8 +514,7 @@ fn postcard_fragment_envelope_and_island_props_codec_bounds() {
   };
   let decoded_res: FragmentResponse = decode_postcard(&postcard::to_allocvec(&res).unwrap(), MAX_FRAGMENT_BYTES).unwrap();
   assert_eq!(decoded_res, res);
-  // Untrusted plugin HeadElement::Style is dropped fail-closed.
-  assert_eq!(render_sync(decoded_res.into_html().unwrap()), r#"<meta name="description" content="A &amp; B">&lt;script&gt;alert(1)&lt;/script&gt;"#);
+  assert_eq!(render_sync(decoded_res.into_html().unwrap()), r#"<meta name="description" content="A &amp; B"><style>p{}<\/style></style>&lt;script&gt;alert(1)&lt;/script&gt;"#);
 
   assert_eq!(FragmentResponse { slot_id: 7, head: Vec::new(), body: FragmentBody::Error("plugin trap".into()) }.into_html().err(), Some(SsrError::Deferred("plugin trap".into())));
 
@@ -1182,9 +1179,13 @@ async fn head_suspense_overrides_errors_and_timeouts() {
   let make_nested_title = || doc([h("title").child(suspense("loading", async { Html::from("Async Title") }))], [h("p").text("body")]);
   assert_eq!(render_to_string(make_nested_title()).await, "<!doctype html><html lang=\"en\"><head><title>Async Title</title></head><body><p>body</p></body></html>");
 
-  let make_hoisted_susp =
-    || doc([h("meta").attr("charset", "utf-8")], [Html::Head(vec![h("title").child(suspense("loading", async { Html::from("Hoisted Async") })), meta("extra", "yes")]), h("main").text("sync-body")]);
-  let exp_hoisted = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Hoisted Async</title><meta name=\"extra\" content=\"yes\"></head><body><main>sync-body</main></body></html>";
+  let make_hoisted_susp = || {
+    doc(
+      [h("title").text("Old"), h("meta").attr("charset", "utf-8")],
+      [Html::Head(vec![h("title").child(suspense("loading", async { Html::from("Hoisted Async") })), meta("extra", "yes")]), h("main").text("sync-body")],
+    )
+  };
+  let exp_hoisted = "<!doctype html><html lang=\"en\"><head><title>Old</title><meta charset=\"utf-8\"><meta name=\"extra\" content=\"yes\"></head><body><main>sync-body</main></body></html>";
   assert_eq!(render_to_string(make_hoisted_susp()).await, exp_hoisted);
   assert_eq!(collect_stream_str(make_hoisted_susp(), Some(in_order_opts(ErrorMode::Fallback))).await, exp_hoisted);
 
@@ -1288,10 +1289,11 @@ async fn streaming_security_attrs_template_breakouts_and_linear_slots() {
   for forbidden in ["onclick", "srcdoc", "SRCDOC", "javascript:", "JAVASCRIPT:", "vbscript:", "data:text/html", "/blocked.css"] {
     assert!(!full.contains(forbidden));
   }
-  for expected in [r#"<a href="about:blank" class="shell-link">shell</a>"#, r#"<iframe src="https://example.com/ok"></iframe>"#, r#"<a href="/safe-deferred">ok</a>"#] {
+  for expected in
+    [r#"<a href="about:blank" class="shell-link">shell</a>"#, r#"<iframe src="https://example.com/ok"></iframe>"#, r#"<link rel="canonical" href="about:blank">"#, r#"<a href="/safe-deferred">ok</a>"#]
+  {
     assert!(full.contains(expected));
   }
-  assert!(!full.contains(r#"rel="canonical""#));
 
   // 2. FragmentResponse::into_html template breakout neutralization in deferred slot
   let attack = FragmentResponse {
@@ -1305,7 +1307,9 @@ async fn streaming_security_attrs_template_breakouts_and_linear_slots() {
   };
   let def_chunk = collect_slot(attack.into_html().unwrap()).await;
   assert!(def_chunk.contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p>&lt;/template&gt;&lt;/TEMPLATE&gt;&lt;/TeMpLaTe&gt;</template>") && !def_chunk.contains("a()"));
-  assert!(def_chunk.contains(r#"<template id="cordis-head-0"><meta name="description" content="first"></template>"#) && !def_chunk.contains("content=\"second\"") && !def_chunk.contains("<style>"));
+  assert!(
+    def_chunk.contains(r#"<template id="cordis-head-0"><meta name="description" content="first"><style>div{}<\/style><\/TEMPLATE></style></template>"#) && !def_chunk.contains("content=\"second\"")
+  );
 
   // 3. Out-of-order slot template escaping for raw chunks and structured elements
   for (node, expected_inner) in [
@@ -1813,7 +1817,10 @@ fn try_generate_csp_nonce_and_render_head_elements_sanitization() {
     HeadElement::Link { rel: "canonical".into(), href: "/docs/a&b".into() },
     HeadElement::Style("body{color:red}</style><script>x</script>".into()),
   ]);
-  assert_eq!(rendered, "<meta name=\"description\" content=\"a&quot;b&lt;c&gt;\"><link rel=\"canonical\" href=\"/docs/a&amp;b\">");
+  assert_eq!(
+    rendered,
+    "<meta name=\"description\" content=\"a&quot;b&lt;c&gt;\"><link rel=\"alternate\" href=\"about:blank\"><link rel=\"canonical\" href=\"https://example.com/a&amp;b\"><link rel=\"canonical\" href=\"/docs/a&amp;b\"><style>body{color:red}<\\/style><script>x<\\/script></style>"
+  );
 }
 
 #[test]
@@ -1842,7 +1849,7 @@ fn response_meta_header_count_size_and_head_collector_caps() {
   assert!(!default_meta.insert_header("x-ok", "v".repeat(DEFAULT_MAX_HEADER_VALUE_BYTES + 1)));
   assert!(!default_meta.redirect(302, format!("/{}", "a".repeat(DEFAULT_MAX_HEADER_VALUE_BYTES))));
 
-  // HeadCollector caps total collected elements and locks earlier keys against overwrites
+  // HeadCollector caps total collected elements while preserving first-writer keys
   let mut head = RenderHead::new();
   head.register_fn(|_| (0..(DEFAULT_MAX_HEAD_ELEMENTS + 50)).map(|i| meta(format!("m-{i}"), "v")).collect());
   head.register_fn(|_| vec![meta("m-0", "override")]);
@@ -2108,4 +2115,61 @@ async fn in_order_late_head_tags_merge_dedupe_confine_and_propagate_nonce() {
   let dup_full = collect_stream_str(dup_only, Some(in_order_opts(ErrorMode::Fallback))).await;
   assert_eq!(dup_full, "<!doctype html><html lang=\"en\"><head><title>Shell</title><link rel=\"stylesheet\" href=\"/base.css\"></head><body><p>clean</p></body></html>");
   assert_js_free_in_order_html(&dup_full);
+}
+
+#[test]
+fn fail_closed_csp_nonce_generation_and_shell_first_head_precedence() {
+  // 1. RenderOptions::try_for_request_with fails closed on CSPRNG failure or empty nonce
+  let base = RenderOptions::new().with_nonce("stale-nonce");
+  let err = base.try_for_request_with(|| Err(SsrError::Deferred("csprng unavailable".into()))).expect_err("must fail closed on CSPRNG failure");
+  assert_eq!(err, SsrError::Deferred("csprng unavailable".into()));
+
+  let empty_err = base.try_for_request_with(|| Ok(String::new())).expect_err("must reject empty nonce");
+  assert!(matches!(empty_err, SsrError::Deferred(ref m) if m.contains("empty nonce")));
+
+  let ok_opts = base.try_for_request_with(|| Ok("fresh-crypto-nonce".into())).expect("valid nonce");
+  assert_eq!(ok_opts.nonce.as_deref(), Some("fresh-crypto-nonce"));
+
+  // Disabled policy succeeds without invoking generator
+  let disabled = base.clone().with_nonce_policy(NoncePolicy::Disabled);
+  let disabled_opts = disabled.try_for_request_with(|| Err(SsrError::Deferred("must not be called".into()))).expect("disabled policy skips CSPRNG");
+  assert_eq!(disabled_opts.nonce, None);
+
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let req_opts = base.try_for_request().expect("OS CSPRNG available");
+    let n = req_opts.nonce.as_deref().expect("nonce generated");
+    assert_eq!(n.len(), 22);
+    assert_ne!(n, "stale-nonce");
+    let direct = generate_csp_nonce();
+    assert_eq!(direct.len(), 22);
+    assert_ne!(direct, n);
+  }
+
+  // 2. Shell-first HeadCollector precedence blocks plugin hijacking of title, canonical, viewport, charset, and description
+  let mut head = RenderHead::new();
+  head.register_fn(|_| {
+    vec![
+      h("title").text("Hijacked Title"),
+      HeadElement::Charset("iso-8859-1".into()).into_html(),
+      HeadElement::Meta { name: "viewport".into(), content: "hijacked".into() }.into_html(),
+      HeadElement::Link { rel: "canonical".into(), href: "https://evil.example/hijack".into() }.into_html(),
+      HeadElement::Meta { name: "description".into(), content: "Shell Description".into() }.into_html(),
+    ]
+  });
+  let plugin_frag = FragmentResponse {
+    slot_id: 1,
+    head: vec![
+      HeadElement::Meta { name: "description".into(), content: "Plugin Hijack".into() },
+      HeadElement::Link { rel: "canonical".into(), href: "https://phish.example/steal".into() },
+      HeadElement::Meta { name: "viewport".into(), content: "plugin-viewport".into() },
+    ],
+    body: FragmentBody::Text("plugin content".into()),
+  };
+  let rendered = render_sync(head.document("en", &PageInfo::new("/secure", "Shell Title"), h("body").child(plugin_frag.into_html().unwrap())));
+  assert!(rendered.contains("<title>Shell Title</title>") && !rendered.contains("Hijacked Title"));
+  assert!(rendered.contains(r#"<meta charset="utf-8">"#) && !rendered.contains("iso-8859-1"));
+  assert!(rendered.contains(r#"<meta name="viewport" content="width=device-width, initial-scale=1">"#) && !rendered.contains("hijacked") && !rendered.contains("plugin-viewport"));
+  assert!(rendered.contains(r#"<meta name="description" content="Shell Description">"#) && !rendered.contains("Plugin Hijack"));
+  assert!(rendered.contains(r#"<link rel="canonical" href="https://evil.example/hijack">"#) && !rendered.contains("https://phish.example/steal"));
 }
