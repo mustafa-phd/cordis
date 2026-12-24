@@ -3261,3 +3261,279 @@ async fn idle_dispose_still_enforces_dispose_fuel_and_epoch_deadline() {
     assert!(errs.iter().any(|m| m.contains("epoch interrupted")), "expected epoch interrupted trap during dispose, got: {errs:?}");
   }
 }
+
+fn build_stateful_affinity_plugin_wasm(gate_service: &str) -> Vec<u8> {
+  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, escape_wat_bytes};
+  let wat = format!(
+    r#"(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
+      (local $p i32) (local $m i32)
+      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
+      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $p) (local.get $n)))
+      (local.get $p)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "call" (func $host_call))
+  (core func $core_host_call (canon lower (func $host_call) (memory $memory) (realloc $realloc)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32 i32)))
+    (global $state (mut i32) (i32.const 0))
+    (global $calls (mut i32) (i32.const 0))
+    (data (i32.const 64) "{gate_svc}")
+    (data (i32.const 128) "wait")
+    (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+    (func (export "on-call") (param $svc_ptr i32) (param $svc_len i32) (param $meth_ptr i32) (param $meth_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (local $m0 i32)
+      (if (i32.gt_u (local.get $meth_len) (i32.const 0)) (then
+        (local.set $m0 (i32.load8_u (local.get $meth_ptr)))
+        ;; 't' (116) = trap immediately
+        (if (i32.eq (local.get $m0) (i32.const 116)) (then (unreachable)))
+        ;; 'x' (120) = wait on host gate then trap
+        (if (i32.eq (local.get $m0) (i32.const 120)) (then
+          (call $host_call (i32.const 64) (i32.const {gate_len}) (i32.const 128) (i32.const 4) (local.get $payload_ptr) (local.get $payload_len) (i32.const 320))
+          (unreachable)
+        ))
+        ;; 'h' (104) = wait on host gate then set state
+        (if (i32.eq (local.get $m0) (i32.const 104)) (then
+          (call $host_call (i32.const 64) (i32.const {gate_len}) (i32.const 128) (i32.const 4) (local.get $payload_ptr) (local.get $payload_len) (i32.const 320))
+          (if (i32.gt_u (local.get $payload_len) (i32.const 0)) (then
+            (global.set $state (i32.load8_u (local.get $payload_ptr)))
+          ))
+        ))
+        ;; 's' (115) = set state
+        (if (i32.eq (local.get $m0) (i32.const 115)) (then
+          (if (i32.gt_u (local.get $payload_len) (i32.const 0)) (then
+            (global.set $state (i32.load8_u (local.get $payload_ptr)))
+          ))
+        ))
+      ))
+      (global.set $calls (i32.add (global.get $calls) (i32.const 1)))
+      ;; Postcard-encode (u8, u8) = (state, calls) as 2 bytes at offset 512.
+      (i32.store8 (i32.const 512) (global.get $state))
+      (i32.store8 (i32.const 513) (global.get $calls))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 512))
+      (i32.store (i32.const 264) (i32.const 2))
+      (i32.const 256)
+    )
+    (func (export "dispose"))
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      (export "host_call" (func $core_host_call))
+    ))
+  ))
+  {GUEST_LIFTS_AND_EXPORT_WAT}
+)"#,
+    gate_svc = escape_wat_bytes(gate_service.as_bytes()),
+    gate_len = gate_service.len(),
+  );
+  wat::parse_str(&wat).expect("valid stateful affinity WAT")
+}
+
+#[tokio::test]
+async fn pooled_instances_preserve_per_instance_affinity_across_concurrent_calls() {
+  use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmInstanceAffinity, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits, WasmRpcService, WasmTrustPolicy};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::time::Duration;
+  use tokio::sync::Notify;
+
+  let ctx = Context::new();
+  let gate_svc = "affinity_gate";
+  let entered = Arc::new(AtomicUsize::new(0));
+  let entered_notify = Arc::new(Notify::new());
+  let release_notify = Arc::new(Notify::new());
+
+  let e_cnt = Arc::clone(&entered);
+  let e_not = Arc::clone(&entered_notify);
+  let r_not = Arc::clone(&release_notify);
+  let _gate_disp = ctx
+    .provide_named(
+      gate_svc,
+      Arc::new(WasmRpcService::new(gate_svc, move |_m, _p| {
+        let e_cnt = Arc::clone(&e_cnt);
+        let e_not = Arc::clone(&e_not);
+        let r_not = Arc::clone(&r_not);
+        Box::pin(async move {
+          let notified = r_not.notified();
+          tokio::pin!(notified);
+          notified.as_mut().enable();
+          e_cnt.fetch_add(1, Ordering::AcqRel);
+          e_not.notify_waiters();
+          notified.await;
+          Ok(Vec::new())
+        })
+      })),
+    )
+    .unwrap();
+
+  let wasm = build_stateful_affinity_plugin_wasm(gate_svc);
+  let limits = WasmResourceLimits { max_concurrent_instances: 2, prewarm_instances: 2, min_idle_instances: 2, max_call_duration: Some(Duration::from_secs(5)), ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let compiled = loader.compile_bytes_async("affinity-pool", wasm).await.unwrap();
+  let observer = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(compiled, Inject::from_names([gate_svc]), Some(observer.clone()));
+
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = observer.latest_handle().expect("plugin handle");
+  assert_eq!(handle.pool_metrics().idle_instances, 2);
+
+  // Run two concurrent calls gated at the host service so both pooled instances are checked out simultaneously.
+  let h1 = handle.clone();
+  let h2 = handle.clone();
+  let t1 = tokio::spawn(async move { h1.call_service_typed_with_affinity::<u8, (u8, u8)>("svc", "hold_set", &101u8).await });
+  let t2 = tokio::spawn(async move { h2.call_service_typed_with_affinity::<u8, (u8, u8)>("svc", "hold_set", &202u8).await });
+
+  common::wait_until(&entered_notify, Duration::from_secs(2), "both instances must enter gate concurrently", || entered.load(Ordering::Acquire) == 2).await;
+  assert_eq!(handle.pool_metrics().active_instances, 2);
+  assert_eq!(handle.pool_metrics().idle_instances, 0);
+  release_notify.notify_waiters();
+
+  let ((state_a, calls_a), affinity_a): ((u8, u8), WasmInstanceAffinity) = t1.await.unwrap().unwrap();
+  let ((state_b, calls_b), affinity_b): ((u8, u8), WasmInstanceAffinity) = t2.await.unwrap().unwrap();
+  assert_eq!((state_a, calls_a), (101, 1));
+  assert_eq!((state_b, calls_b), (202, 1));
+  assert_ne!(affinity_a, affinity_b, "concurrent calls must run on distinct pooled instances");
+  assert!(affinity_a.instance_id() > 0 && affinity_b.instance_id() > 0);
+
+  // Interleaved pinned calls (and unpinned calls) must strictly preserve each instance's state.
+  assert_eq!(handle.call_service_typed_on_instance::<u8, (u8, u8)>(affinity_a, "svc", "get", &0u8).await.unwrap(), (101, 2));
+  assert_eq!(handle.call_service_typed_on_instance::<u8, (u8, u8)>(affinity_b, "svc", "get", &0u8).await.unwrap(), (202, 2));
+  assert_eq!(handle.call_service_typed_on_instance::<u8, (u8, u8)>(affinity_a, "svc", "get", &0u8).await.unwrap(), (101, 3));
+  assert_eq!(handle.call_service_typed_on_instance::<u8, (u8, u8)>(affinity_b, "svc", "get", &0u8).await.unwrap(), (202, 3));
+
+  // While affinity_a is checked out and busy at the gate, a second pinned call to affinity_a must wait
+  // cleanly (not spuriously fail as recycled), AND a pinned call to affinity_b must not be blocked.
+  entered.store(0, Ordering::Release);
+  let h_hold = handle.clone();
+  let hold_a = tokio::spawn(async move { h_hold.call_service_typed_on_instance::<u8, (u8, u8)>(affinity_a, "svc", "hold_set", &111u8).await });
+  common::wait_until(&entered_notify, Duration::from_secs(2), "affinity_a must enter gate", || entered.load(Ordering::Acquire) == 1).await;
+
+  let h_wait = handle.clone();
+  let wait_a = tokio::spawn(async move { h_wait.call_service_typed_on_instance::<u8, (u8, u8)>(affinity_a, "svc", "get", &0u8).await });
+  tokio::task::yield_now().await;
+
+  // affinity_b remains immediately usable while wait_a is waiting for affinity_a!
+  assert_eq!(handle.call_service_typed_on_instance::<u8, (u8, u8)>(affinity_b, "svc", "get", &0u8).await.unwrap(), (202, 4));
+  assert!(!wait_a.is_finished(), "wait_a must remain parked until affinity_a finishes");
+
+  release_notify.notify_waiters();
+  assert_eq!(hold_a.await.unwrap().unwrap(), (111, 4));
+  assert_eq!(wait_a.await.unwrap().unwrap(), (111, 5));
+
+  fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn affinity_fails_cleanly_when_instance_is_recycled_or_disposed() {
+  use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits, WasmRpcService, WasmTrustPolicy};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::time::Duration;
+  use tokio::sync::Notify;
+
+  let ctx = Context::new();
+  let gate_svc = "affinity_recycle_gate";
+  let entered = Arc::new(AtomicUsize::new(0));
+  let entered_notify = Arc::new(Notify::new());
+  let release_notify = Arc::new(Notify::new());
+
+  let e_cnt = Arc::clone(&entered);
+  let e_not = Arc::clone(&entered_notify);
+  let r_not = Arc::clone(&release_notify);
+  let _gate_disp = ctx
+    .provide_named(
+      gate_svc,
+      Arc::new(WasmRpcService::new(gate_svc, move |_m, _p| {
+        let e_cnt = Arc::clone(&e_cnt);
+        let e_not = Arc::clone(&e_not);
+        let r_not = Arc::clone(&r_not);
+        Box::pin(async move {
+          let notified = r_not.notified();
+          tokio::pin!(notified);
+          notified.as_mut().enable();
+          e_cnt.fetch_add(1, Ordering::AcqRel);
+          e_not.notify_waiters();
+          notified.await;
+          Ok(Vec::new())
+        })
+      })),
+    )
+    .unwrap();
+
+  let wasm = build_stateful_affinity_plugin_wasm(gate_svc);
+  let limits = WasmResourceLimits { max_concurrent_instances: 2, prewarm_instances: 2, min_idle_instances: 2, max_call_duration: Some(Duration::from_secs(5)), ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let compiled = loader.compile_bytes_async("affinity-recycle", wasm).await.unwrap();
+  let observer = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(compiled, Inject::from_names([gate_svc]), Some(observer.clone()));
+
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = observer.latest_handle().expect("plugin handle");
+
+  // Acquire two distinct affinities concurrently.
+  let h1 = handle.clone();
+  let h2 = handle.clone();
+  let t1 = tokio::spawn(async move { h1.call_service_typed_with_affinity::<u8, (u8, u8)>("svc", "hold_set", &11u8).await });
+  let t2 = tokio::spawn(async move { h2.call_service_typed_with_affinity::<u8, (u8, u8)>("svc", "hold_set", &22u8).await });
+  common::wait_until(&entered_notify, Duration::from_secs(2), "both instances enter gate", || entered.load(Ordering::Acquire) == 2).await;
+  release_notify.notify_waiters();
+
+  let (_, affinity_a) = t1.await.unwrap().unwrap();
+  let (_, affinity_b) = t2.await.unwrap().unwrap();
+  assert_ne!(affinity_a, affinity_b);
+
+  // 1. Trap affinity_a so it is recycled by the pool.
+  let trap_err = handle.call_service_typed_on_instance::<u8, (u8, u8)>(affinity_a, "svc", "trap", &0u8).await.unwrap_err();
+  assert!(trap_err.to_string().contains("unreachable"), "expected unreachable trap, got: {trap_err}");
+
+  // Subsequent calls pinned to recycled affinity_a must fail cleanly.
+  let stale_err = handle.call_service_typed_on_instance::<u8, (u8, u8)>(affinity_a, "svc", "get", &0u8).await.unwrap_err();
+  assert!(stale_err.to_string().contains("no longer available"), "expected recycled/unavailable error, got: {stale_err}");
+
+  // Sibling affinity_b remains completely healthy with its state intact.
+  assert_eq!(handle.call_service_typed_on_instance::<u8, (u8, u8)>(affinity_b, "svc", "get", &0u8).await.unwrap(), (22, 2));
+
+  // 2. A concurrent waiter on affinity_b wakes up immediately and fails cleanly if affinity_b traps while busy.
+  entered.store(0, Ordering::Release);
+  let h_trap = handle.clone();
+  let trap_task = tokio::spawn(async move { h_trap.call_service_typed_on_instance::<u8, (u8, u8)>(affinity_b, "svc", "x_hold_trap", &0u8).await });
+  common::wait_until(&entered_notify, Duration::from_secs(2), "affinity_b enters hold_trap gate", || entered.load(Ordering::Acquire) == 1).await;
+
+  let h_waiter = handle.clone();
+  let waiter_task = tokio::spawn(async move { h_waiter.call_service_typed_on_instance::<u8, (u8, u8)>(affinity_b, "svc", "get", &0u8).await });
+  tokio::task::yield_now().await;
+  release_notify.notify_waiters();
+
+  assert!(trap_task.await.unwrap().is_err());
+  let waiter_err = tokio::time::timeout(Duration::from_secs(1), waiter_task).await.expect("waiter must wake promptly when target instance traps").unwrap().unwrap_err();
+  assert!(waiter_err.to_string().contains("no longer available"), "expected recycled/unavailable error for waiter, got: {waiter_err}");
+
+  // A fresh unpinned call acquires a newly instantiated instance with a new monotonic affinity ID.
+  let ((fresh_state, fresh_calls), affinity_c) = handle.call_service_typed_with_affinity::<u8, (u8, u8)>("svc", "set", &33u8).await.unwrap();
+  assert_eq!((fresh_state, fresh_calls), (33, 1));
+  assert_ne!(affinity_c, affinity_a);
+  assert_ne!(affinity_c, affinity_b);
+  assert!(affinity_c.instance_id() > affinity_a.instance_id().max(affinity_b.instance_id()));
+
+  // 3. Disposing the plugin makes pinned calls fail cleanly with disposed error.
+  fiber.dispose().await.unwrap();
+  let disp_err = handle.call_service_typed_on_instance::<u8, (u8, u8)>(affinity_c, "svc", "get", &0u8).await.unwrap_err();
+  assert!(disp_err.to_string().contains("disposed"), "expected disposed error, got: {disp_err}");
+}
