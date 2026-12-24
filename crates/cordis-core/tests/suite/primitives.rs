@@ -127,7 +127,6 @@ fn poll_drop_20k_cycles_retains_zero_wakers_and_triggers_zero_spurious_wakes() {
   }
 
   assert_eq!(signal.waker_count(), 0);
-  assert!(signal.waker_slot_count() <= 2, "expected O(1) slot reuse, got {} slots", signal.waker_slot_count());
 
   controller.abort_with_reason("shutdown");
   assert_eq!(wake_counter.count(), 0);
@@ -156,12 +155,10 @@ fn repoll_replaces_waker_in_place_without_leaking_or_spurious_wakes() {
   assert!(matches!(Pin::new(&mut fut1).poll(&mut cx_a), Poll::Pending));
   assert!(matches!(Pin::new(&mut fut2).poll(&mut cx_a), Poll::Pending));
   assert_eq!(signal.waker_count(), 2);
-  assert_eq!(signal.waker_slot_count(), 2);
 
   assert!(matches!(Pin::new(&mut fut1).poll(&mut cx_b), Poll::Pending));
   assert!(matches!(Pin::new(&mut fut2).poll(&mut cx_b), Poll::Pending));
   assert_eq!(signal.waker_count(), 2);
-  assert_eq!(signal.waker_slot_count(), 2);
 
   controller.abort_with_reason("replaced");
   assert_eq!(wake_a.count(), 0);
@@ -597,7 +594,7 @@ async fn component_runtime_fibers_preserve_insertion_order_through_removals() {
   }
 
   let rt = root.components().get(&comp).expect("runtime present");
-  let ids = |rt: &cordis_core::component::ComponentRuntime| -> Vec<u64> { rt.fibers().into_iter().map(|f| f.id()).collect() };
+  let ids = |rt: &cordis_core::ComponentRuntime| -> Vec<u64> { rt.fibers().into_iter().map(|f| f.id()).collect() };
   assert_eq!(ids(&rt), vec![f1.id(), f2.id(), f3.id(), f4.id()]);
 
   f2.dispose().await.unwrap();

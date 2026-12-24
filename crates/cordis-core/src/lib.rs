@@ -15,27 +15,6 @@ macro_rules! fwd {
 
 mod runtime;
 
-pub mod component {
-  pub use crate::runtime::{Component, ComponentRegistry, ComponentRuntime, ErrorEvent, FiberErrorReport, Inject};
-}
-pub mod context {
-  pub use crate::runtime::{Context, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, RealmId};
-}
-pub mod effect {
-  pub use crate::runtime::{AbortController, AbortSignal, AbortSubscription, AbortedFuture, AbortedReasonFuture, Disposable, DisposerFn, EffectOutput, sleep_ms};
-}
-pub mod events {
-  pub use crate::runtime::{AsyncCascadeMode, EventEmitter, EventKey, EventMode, EventOptions, Scope, SyncMode};
-}
-pub mod fiber {
-  pub use crate::runtime::{
-    AbortController, AbortSignal, AbortSubscription, AbortedFuture, AbortedReasonFuture, Disposable, DisposerFn, EffectOutput, Fiber, FiberOptions, FiberSnapshot, FiberState, UpdateNext,
-  };
-}
-pub mod service {
-  pub use crate::runtime::{CallableService, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceRegistry};
-}
-
 #[doc(hidden)]
 pub mod chain {
   const NIL: u32 = u32::MAX;
@@ -140,7 +119,7 @@ pub fn now_epoch_ms() -> u64 {
   std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-pub use effect::sleep_ms;
+pub use runtime::sleep_ms;
 
 pub mod lock {
   use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -157,7 +136,7 @@ pub mod lock {
   }
 }
 
-pub mod error {
+mod error {
   use serde::{Deserialize, Serialize};
   use std::fmt;
 
@@ -312,11 +291,10 @@ mod lru {
   }
 }
 
-pub use component::{Component, ComponentRegistry, ErrorEvent, FiberErrorReport, Inject};
-pub use context::{Context, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, RealmId};
-pub use effect::{AbortController, AbortSignal, AbortSubscription, AbortedFuture, AbortedReasonFuture, Disposable, DisposerFn, EffectOutput};
 pub use error::{AggregateError, CoreError, CoreErrorKind};
-pub use events::{AsyncCascadeMode, EventEmitter, EventKey, EventMode, EventOptions, Scope, SyncMode};
-pub use fiber::{Fiber, FiberOptions, FiberSnapshot, FiberState, UpdateNext};
 pub use lru::LruCache;
-pub use service::{CallableService, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceRegistry};
+pub use runtime::{
+  AbortController, AbortSignal, AbortSubscription, AbortedFuture, AbortedReasonFuture, AsyncCascadeMode, CallableService, Component, ComponentRegistry, ComponentRuntime, Context,
+  DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, Disposable, DisposerFn, EffectOutput, ErrorEvent, EventEmitter, EventKey, EventMode, EventOptions, Fiber, FiberErrorReport, FiberOptions,
+  FiberSnapshot, FiberState, Inject, RealmId, Scope, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceRegistry, SyncMode, UpdateNext,
+};
