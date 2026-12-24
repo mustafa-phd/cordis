@@ -2046,3 +2046,83 @@ fn parser_handles_multiline_loops_and_rejects_malformed_loops_dynamic_slot_and_t
     assert!(matches!(err, TemplateError::Parse { .. }), "expected Parse error for `{bad_attr}`, got {err:?}");
   }
 }
+
+#[test]
+fn budgeted_streaming_attr_sanitization_enforces_fuel_and_alloc_limits() {
+  let mut tight = RenderContext::new();
+  tight.limits.max_allocations = 4096;
+  tight.limits.max_fuel = 100_000;
+
+  let iters = TemplateValue::List((0..50).map(TemplateValue::Int).collect());
+
+  // 1. Oversized blocked URL (`javascript:` + 2 MiB payload) in a loop and single 7 MiB blocked URL fail fast with FuelExhausted.
+  let blocked_url_2m = format!("javascript:{}", "a".repeat(2 * 1024 * 1024));
+  let url_loop_tpl = compile("{#each xs as x}<a href={u}>x</a>{/each}");
+  let err = render_to_string(&url_loop_tpl, &props([("xs", iters.clone()), ("u", TemplateValue::from(blocked_url_2m))]), &tight).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit: 100_000 }, .. }), "expected FuelExhausted for looped 2 MiB blocked URL, got {err:?}");
+
+  let blocked_url_7m = format!("javascript:{}", "a".repeat(7 * 1024 * 1024));
+  let url_single_tpl = compile("<a href={u}>x</a>");
+  let err = render_to_string(&url_single_tpl, &props([("u", TemplateValue::from(blocked_url_7m))]), &tight).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit: 100_000 }, .. }), "expected FuelExhausted for single 7 MiB blocked URL, got {err:?}");
+
+  let clean_url_2m = format!("https://example.com/{}", "a".repeat(2 * 1024 * 1024));
+  let err = render_to_string(&url_single_tpl, &props([("u", TemplateValue::from(clean_url_2m))]), &tight).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 4096 }, .. }), "expected AllocationLimitExceeded for 2 MiB clean URL, got {err:?}");
+
+  // 2. Oversized clean and dirty `srcset` props in loops fail fast under tight VmLimits.
+  let srcset_loop_tpl = compile("{#each xs as x}<img srcset={s} />{/each}");
+  let clean_srcset_2m = "https://cdn.example.com/img.png 1x, ".repeat(60_000);
+  let err = render_to_string(&srcset_loop_tpl, &props([("xs", iters.clone()), ("s", TemplateValue::from(clean_srcset_2m))]), &tight).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 4096 }, .. }), "expected AllocationLimitExceeded for 2 MiB clean srcset, got {err:?}");
+
+  let blocked_srcset_2m = format!("javascript:{} 1x", "a".repeat(2 * 1024 * 1024));
+  let err = render_to_string(&srcset_loop_tpl, &props([("xs", iters.clone()), ("s", TemplateValue::from(blocked_srcset_2m))]), &tight).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit: 100_000 }, .. }), "expected FuelExhausted for looped 2 MiB blocked srcset, got {err:?}");
+
+  let mixed_srcset_2m = "https://cdn.example.com/ok.png 1x, javascript:alert(1) 2x, ".repeat(36_000);
+  let err = render_to_string(&srcset_loop_tpl, &props([("xs", iters), ("s", TemplateValue::from(mixed_srcset_2m))]), &tight).unwrap_err();
+  assert!(
+    matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 4096 } | VmErrorKind::FuelExhausted { limit: 100_000 }, .. }),
+    "expected budget error for looped 2 MiB dirty srcset, got {err:?}",
+  );
+
+  // 3. `IrOp::SanitizedAttr` interpolation enforces both allocation and input-length fuel limits.
+  let interp_url_tpl = compile("<a href=\"{p}{u}\">x</a>");
+  assert!(interp_url_tpl.ops.iter().any(|op| matches!(op, IrOp::SanitizedAttr { .. })));
+  let interp_srcset_tpl = compile("<img srcset=\"{p} 1x, {u} 2x\" />");
+  assert!(interp_srcset_tpl.ops.iter().any(|op| matches!(op, IrOp::SanitizedAttr { .. })));
+
+  let big_payload = "a".repeat(8192);
+  let err = render_to_string(&interp_url_tpl, &props([("p", TemplateValue::from("javascript:")), ("u", TemplateValue::from(big_payload.clone()))]), &tight).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 4096 }, .. }), "expected AllocationLimitExceeded for oversized SanitizedAttr URL, got {err:?}");
+
+  let err = render_to_string(&interp_srcset_tpl, &props([("p", TemplateValue::from("https://ok.example/a.png")), ("u", TemplateValue::from(big_payload))]), &tight).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 4096 }, .. }), "expected AllocationLimitExceeded for oversized SanitizedAttr srcset, got {err:?}");
+
+  let mut low_fuel = RenderContext::new();
+  low_fuel.limits.max_allocations = 4096;
+  low_fuel.limits.max_fuel = 20;
+  let mid_payload = "a".repeat(2048);
+  let err = render_to_string(&interp_url_tpl, &props([("p", TemplateValue::from("javascript:")), ("u", TemplateValue::from(mid_payload.clone()))]), &low_fuel).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit: 20 }, .. }), "expected FuelExhausted for SanitizedAttr URL under tight fuel, got {err:?}");
+
+  let err = render_to_string(&interp_srcset_tpl, &props([("p", TemplateValue::from("javascript:bad")), ("u", TemplateValue::from(mid_payload))]), &low_fuel).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit: 20 }, .. }), "expected FuelExhausted for SanitizedAttr srcset under tight fuel, got {err:?}");
+
+  // 4. Clean & dirty streaming sanitization preserves exact HTML escaping and exact allocation boundaries.
+  let normal_ctx = RenderContext::new();
+  assert_eq!(
+    render_to_string(&interp_url_tpl, &props([("p", TemplateValue::from("https://example.com/?a=1&b=\"2\"&c=")), ("u", TemplateValue::from("ok"))]), &normal_ctx).unwrap(),
+    "<a href=\"https://example.com/?a=1&amp;b=&quot;2&quot;&amp;c=ok\">x</a>",
+  );
+  assert_eq!(
+    render_to_string(&interp_srcset_tpl, &props([("p", TemplateValue::from("https://a.test/1.png?q=1&x=2")), ("u", TemplateValue::from("javascript:evil()"))]), &normal_ctx).unwrap(),
+    "<img srcset=\"https://a.test/1.png?q=1&amp;x=2 1x, about:blank 2x\" />",
+  );
+
+  // 5. `alloc_weight_capped` free function delegates identically to `TemplateValue::alloc_weight_capped`.
+  let big_list = TemplateValue::List(vec![TemplateValue::Int(1); 10_000]);
+  assert_eq!(cordis_template::alloc_weight_capped(&big_list, 64), big_list.alloc_weight_capped(64));
+  assert!(cordis_template::alloc_weight_capped(&big_list, 64) > 64);
+}
