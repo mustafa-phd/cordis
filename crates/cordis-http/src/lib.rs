@@ -334,18 +334,23 @@ impl HttpHeaders {
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl HttpHeaders {
-  fn parse_pair(k: &str, v: &str) -> Option<(ntex::http::header::HeaderName, ntex::http::header::HeaderValue)> {
-    Some((ntex::http::header::HeaderName::from_bytes(k.as_bytes()).ok()?, ntex::http::header::HeaderValue::from_bytes(v.as_bytes()).ok()?))
+  fn mutate_pair(&mut self, k: &str, hv: Result<ntex::http::header::HeaderValue, impl std::fmt::Debug>, append: bool) {
+    if let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_bytes())
+      && let Ok(hv) = hv
+    {
+      let map = Arc::make_mut(&mut self.map);
+      if append {
+        map.append(n, hv);
+      } else {
+        map.insert(n, hv);
+      }
+    }
   }
   fn set_str(&mut self, k: &str, v: &str) {
-    if let Some((n, hv)) = Self::parse_pair(k, v) {
-      Arc::make_mut(&mut self.map).insert(n, hv);
-    }
+    self.mutate_pair(k, ntex::http::header::HeaderValue::from_bytes(v.as_bytes()), false);
   }
   fn append_str(&mut self, k: &str, v: &str) {
-    if let Some((n, hv)) = Self::parse_pair(k, v) {
-      Arc::make_mut(&mut self.map).append(n, hv);
-    }
+    self.mutate_pair(k, ntex::http::header::HeaderValue::from_bytes(v.as_bytes()), true);
   }
   fn remove_discard(&mut self, k: &str) {
     if self.map.contains_key(k) {
@@ -353,18 +358,10 @@ impl HttpHeaders {
     }
   }
   pub fn set(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
-    if let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_ref().as_bytes())
-      && let Ok(hv) = ntex::http::header::HeaderValue::from_shared(v.into())
-    {
-      Arc::make_mut(&mut self.map).insert(n, hv);
-    }
+    self.mutate_pair(k.as_ref(), ntex::http::header::HeaderValue::from_shared(v.into()), false);
   }
   pub fn append(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
-    if let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_ref().as_bytes())
-      && let Ok(hv) = ntex::http::header::HeaderValue::from_shared(v.into())
-    {
-      Arc::make_mut(&mut self.map).append(n, hv);
-    }
+    self.mutate_pair(k.as_ref(), ntex::http::header::HeaderValue::from_shared(v.into()), true);
   }
   pub fn remove(&mut self, k: &str) -> Option<Vec<String>> {
     if !self.map.contains_key(k) {
@@ -1059,6 +1056,15 @@ macro_rules! header_patch_builders {
     pub fn append_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.$($path)+.push_append(k, v); self }
     pub fn omit_header(mut self, k: impl Into<String>) -> Self { self.$($path)+.push_omit(k); self }
     pub fn headers(mut self, p: HeaderPatch) -> Self { self.$($path)+.extend_from(&p); self }
+    pub fn user_agent(self, v: impl Into<String>) -> Self { self.header("user-agent", v) }
+    pub fn bearer_auth(self, tok: impl AsRef<str>) -> Self { self.header("authorization", format!("Bearer {}", tok.as_ref())) }
+    pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(self, u: U, p: Option<P>) -> Self {
+      self.header("authorization", format!("Basic {}", BASE64_STANDARD.encode(format!("{}:{}", u.as_ref(), p.as_ref().map_or("", AsRef::as_ref)).as_bytes())))
+    }
+    pub fn timeout_duration(self, d: Duration) -> Self { self.timeout(duration_to_ms(d)) }
+    pub fn connect_timeout_duration(self, d: Duration) -> Self { self.connect_timeout(duration_to_ms(d)) }
+    pub fn headers_timeout_duration(self, d: Duration) -> Self { self.headers_timeout(duration_to_ms(d)) }
+    pub fn body_timeout_duration(self, d: Duration) -> Self { self.body_timeout(duration_to_ms(d)) }
   };
 }
 
@@ -1087,27 +1093,6 @@ impl HttpConfig {
   pub fn base_url(mut self, v: impl Into<String>) -> Self {
     self.base_url = Some(v.into());
     self
-  }
-  pub fn user_agent(self, v: impl Into<String>) -> Self {
-    self.header("user-agent", v)
-  }
-  pub fn bearer_auth(self, tok: impl AsRef<str>) -> Self {
-    self.header("authorization", format!("Bearer {}", tok.as_ref()))
-  }
-  pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(self, u: U, p: Option<P>) -> Self {
-    self.header("authorization", format!("Basic {}", BASE64_STANDARD.encode(format!("{}:{}", u.as_ref(), p.as_ref().map_or("", AsRef::as_ref)).as_bytes())))
-  }
-  pub fn timeout_duration(self, d: Duration) -> Self {
-    self.timeout(duration_to_ms(d))
-  }
-  pub fn connect_timeout_duration(self, d: Duration) -> Self {
-    self.connect_timeout(duration_to_ms(d))
-  }
-  pub fn headers_timeout_duration(self, d: Duration) -> Self {
-    self.headers_timeout(duration_to_ms(d))
-  }
-  pub fn body_timeout_duration(self, d: Duration) -> Self {
-    self.body_timeout(duration_to_ms(d))
   }
   pub fn with_tls(self, tls: HttpTlsConfig) -> Self {
     self.tls(tls)
@@ -1228,27 +1213,6 @@ impl RequestConfig {
   pub fn base_url(mut self, v: impl Into<String>) -> Self {
     self.config.base_url = Some(v.into());
     self
-  }
-  pub fn user_agent(self, v: impl Into<String>) -> Self {
-    self.header("user-agent", v)
-  }
-  pub fn bearer_auth(self, tok: impl AsRef<str>) -> Self {
-    self.header("authorization", format!("Bearer {}", tok.as_ref()))
-  }
-  pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(self, u: U, p: Option<P>) -> Self {
-    self.header("authorization", format!("Basic {}", BASE64_STANDARD.encode(format!("{}:{}", u.as_ref(), p.as_ref().map_or("", AsRef::as_ref)).as_bytes())))
-  }
-  pub fn timeout_duration(self, d: Duration) -> Self {
-    self.timeout(duration_to_ms(d))
-  }
-  pub fn connect_timeout_duration(self, d: Duration) -> Self {
-    self.connect_timeout(duration_to_ms(d))
-  }
-  pub fn headers_timeout_duration(self, d: Duration) -> Self {
-    self.headers_timeout(duration_to_ms(d))
-  }
-  pub fn body_timeout_duration(self, d: Duration) -> Self {
-    self.body_timeout(duration_to_ms(d))
   }
   pub fn method(mut self, m: impl Into<String>) -> Self {
     self.method = Some(m.into());
@@ -3186,15 +3150,16 @@ fn decode_data_url_base64(data: &str, max: Option<usize>, keep_body: bool) -> Re
 fn decode_data_url_percent(data: &str, max: Option<usize>, keep_body: bool) -> Result<Bytes, HttpError> {
   let b = data.as_bytes();
   let escapes = validate_percent_escapes(b).map_err(|e| HttpError::decode_error(format!("invalid percent-encoding: {e}")))?;
-  let decoded_len = b.len() - escapes * 2;
-  if max.is_some_and(|m| decoded_len > m) {
+  if max.is_some_and(|m| b.len() - escapes * 2 > m) {
     return Err(HttpError::decode_error("response body exceeded max_body_bytes"));
   }
-  if escapes == 0 {
-    return Ok(if keep_body { Bytes::copy_from_slice(b) } else { Bytes::new() });
+  if !keep_body {
+    return Ok(Bytes::new());
   }
-  let decoded = percent_encoding::percent_decode_str(data).decode_utf8().map_err(|_| HttpError::decode_error("invalid percent-encoding: invalid UTF-8"))?;
-  Ok(if keep_body { Bytes::from(decoded.into_owned().into_bytes()) } else { Bytes::new() })
+  if escapes == 0 {
+    return Ok(Bytes::copy_from_slice(b));
+  }
+  Ok(Bytes::from(Cow::from(percent_encoding::percent_decode(b)).into_owned()))
 }
 
 pub fn handle_data_url(url: &Url, init: &FetchInit) -> Result<Option<HttpResponse>, HttpError> {
@@ -3207,7 +3172,9 @@ pub fn handle_data_url(url: &Url, init: &FetchInit) -> Result<Option<HttpRespons
   if !matches!(init.method.as_str(), "GET" | "HEAD") {
     return Ok(Some(HttpResponse::empty(405, "Method Not Allowed").with_url(url.as_str())));
   }
-  let (meta, data) = url.as_str().strip_prefix("data:").unwrap_or("").split_once(',').ok_or_else(|| HttpError::invalid_url("invalid data: URL (missing comma)"))?;
+  let raw = url.as_str().strip_prefix("data:").unwrap_or("");
+  let without_fragment = raw.split_once('#').map_or(raw, |(before, _)| before);
+  let (meta, data) = without_fragment.split_once(',').ok_or_else(|| HttpError::invalid_url("invalid data: URL (missing comma)"))?;
   let (mut b64, mut media) = (false, Vec::new());
   for p in meta.split(';') {
     if p.eq_ignore_ascii_case("base64") {
@@ -3574,7 +3541,7 @@ impl Http {
         let attempt_body = if is_last { std::mem::take(&mut body) } else { body.try_clone_replayable().ok_or_else(|| HttpError::config_error("cannot replay non-buffered body on retry"))? };
         let mut init = if is_last { base_init.take() } else { base_init.clone() }.ok_or_else(|| HttpError::config_error("request state exhausted"))?;
         init.body = attempt_body;
-        let res = self.fetch_single_attempt(&target, init, eff_ref, &hop_ctx, active_sig).await;
+        let res = self.fetch_single_attempt(&target, init, eff_ref, &hop_ctx).await;
         let Some(p) = retry_policy.as_ref().filter(|_| !is_last) else { return res };
         let wait = match &res {
           Ok(resp) if p.allows_status(resp.status) => {
@@ -3606,45 +3573,48 @@ impl Http {
     }
     run_attempts.await
   }
-  async fn fetch_single_attempt(&self, initial_url: &Url, base_init: FetchInit, eff: &HttpConfig, hop_ctx: &Arc<HopCtx>, overall_sig: Option<&AbortSignal>) -> Result<HttpResponse, HttpError> {
+  async fn fetch_single_attempt(&self, initial_url: &Url, base_init: FetchInit, eff: &HttpConfig, hop_ctx: &Arc<HopCtx>) -> Result<HttpResponse, HttpError> {
     if !self.ctx.has_hooks_of::<HttpFetchEvent>() {
-      return self.run_fetch_hops(initial_url.clone(), base_init, Arc::clone(hop_ctx), overall_sig).await;
+      return self.run_fetch_hops(initial_url.clone(), base_init, Arc::clone(hop_ctx)).await;
     }
     let payload = Arc::new(HttpFetchPayload { url: initial_url.clone(), init: Mutex::new(base_init), config: eff.clone() });
-    let (p_in, http, ctx_c, req_sig) = (Arc::clone(&payload), self.clone(), Arc::clone(hop_ctx), overall_sig.cloned());
+    let (p_in, http, ctx_c) = (Arc::clone(&payload), self.clone(), Arc::clone(hop_ctx));
     self
       .ctx
       .events()
-      .cascade_async::<HttpFetchEvent, _>(payload, move || Box::pin(async move { Ok(http.run_fetch_hops(p_in.url.clone(), p_in.take_init(), ctx_c, req_sig.as_ref()).await) }))
+      .cascade_async::<HttpFetchEvent, _>(payload, move || Box::pin(async move { Ok(http.run_fetch_hops(p_in.url.clone(), p_in.take_init(), ctx_c).await) }))
       .await
       .map_err(|e| HttpError::simple(HttpErrorCode::NetworkError, e.to_string()))?
   }
-  async fn run_fetch_hops(&self, mut cur_url: Url, mut init: FetchInit, hop_ctx: Arc<HopCtx>, req_sig: Option<&AbortSignal>) -> Result<HttpResponse, HttpError> {
+  async fn run_fetch_hops(&self, mut cur_url: Url, mut init: FetchInit, hop_ctx: Arc<HopCtx>) -> Result<HttpResponse, HttpError> {
     let p = hop_ctx.policy;
+    let hop_sig = init.signal.take();
+    let custom_proxy = init.proxy.take();
+    let redirect_mode = init.redirect;
+    let max_redirects = init.max_redirects.unwrap_or(p.max_redirects);
+    let max_body = init.max_body_bytes;
     let mut hops = 0usize;
     loop {
-      check_abort(req_sig, &init.method, cur_url.as_str())?;
-      let follow = p.redirect_mode == RedirectMode::Follow;
-      let can_follow = follow && hops < p.max_redirects;
+      check_abort(hop_sig.as_ref(), &init.method, cur_url.as_str())?;
+      let follow = redirect_mode == RedirectMode::Follow;
+      let can_follow = follow && hops < max_redirects;
       let body_backup = if can_follow { init.body.try_clone_replayable() } else { None };
-      init.signal = None;
-      init.proxy = None;
       if init.block_private_ips && !matches!(cur_url.scheme(), "http" | "https") {
         return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme '{}'", cur_url.scheme())));
       }
       if let Some(r) = handle_data_url(&cur_url, &init)? {
-        return Ok(r.with_max_body_bytes(p.max_body));
+        return Ok(r.with_max_body_bytes(max_body));
       }
       if !matches!(cur_url.scheme(), "http" | "https") {
         return Err(HttpError::config_error(format!("unsupported URL scheme '{}'", cur_url.scheme())));
       }
       let saved_method = if can_follow { String::new() } else { init.method.clone() };
       let mut hop_init = if can_follow { FetchInit { body: std::mem::take(&mut init.body), ..init.clone() } } else { std::mem::take(&mut init) };
-      hop_init.signal = req_sig.cloned();
-      hop_init.proxy = hop_ctx.proxy.as_deref().and_then(|pr| pr.resolve_for(&cur_url));
+      hop_init.signal = hop_sig.clone();
+      hop_init.proxy = custom_proxy.clone().or_else(|| hop_ctx.proxy.as_deref().and_then(|pr| pr.resolve_for(&cur_url)));
       let resp = self.shared.transport.fetch(cur_url.clone(), hop_init).await?;
       if matches!(resp.status, 301 | 302 | 303 | 307 | 308) && resp.headers.contains("location") {
-        if p.redirect_mode == RedirectMode::Error {
+        if redirect_mode == RedirectMode::Error {
           let (st, loc) = (resp.status, sanitize_url(resp.headers.get("location").unwrap_or_default()));
           resp.cancel();
           return Err(HttpError::redirect_error(&saved_method, cur_url.as_str(), format!("redirect blocked (status {st}, location {loc})")));
@@ -3652,9 +3622,9 @@ impl Http {
         if follow {
           let method_ref = if can_follow { init.method.as_str() } else { saved_method.as_str() };
           let rerr = |m: String| HttpError::redirect_error(method_ref, cur_url.as_str(), m);
-          if hops >= p.max_redirects {
+          if hops >= max_redirects {
             resp.cancel();
-            return Err(rerr(format!("exceeded maximum redirects ({})", p.max_redirects)));
+            return Err(rerr(format!("exceeded maximum redirects ({max_redirects})")));
           }
           let raw_loc = resp.headers.get("location").unwrap_or_default();
           let next_url = cur_url.join(raw_loc).map_err(|e| {
@@ -3705,8 +3675,8 @@ impl Http {
         }
       }
       let mut resp = resp.with_meta(HttpRequestMeta { method: if can_follow { init.method } else { saved_method }, url: sanitize_parsed_url(&cur_url) });
-      resp.body.set_max_body_bytes(p.max_body);
-      return if p.auto_dec { maybe_decompress_response(resp, p.max_body, p.max_ratio) } else { Ok(resp) };
+      resp.body.set_max_body_bytes(max_body);
+      return if p.auto_dec { maybe_decompress_response(resp, max_body, p.max_ratio) } else { Ok(resp) };
     }
   }
   async fn decode_response(&self, resp: HttpResponse, rt: ResponseType) -> Result<DecodedValue, HttpError> {
@@ -4669,14 +4639,14 @@ mod transport_native {
     fn new(origin: String) -> Self {
       Self { origin, state: RefCell::new((ProxyWritePhase::RequestLine, Vec::new())) }
     }
+    fn fail(phase: &mut ProxyWritePhase, msg: &'static str) -> io::Result<()> {
+      *phase = ProxyWritePhase::Failed;
+      Err(io::Error::new(io::ErrorKind::InvalidData, msg))
+    }
     fn handle_line(&self, phase: &mut ProxyWritePhase, line: &[u8], dst: &mut ntex::util::BytePages) -> io::Result<()> {
       fn trim_crlf(l: &[u8]) -> &[u8] {
         l.strip_suffix(b"\r\n").or_else(|| l.strip_suffix(b"\n")).unwrap_or(l)
       }
-      let fail = |p: &mut ProxyWritePhase, m: &'static str| {
-        *p = ProxyWritePhase::Failed;
-        Err(io::Error::new(io::ErrorKind::InvalidData, m))
-      };
       match phase {
         ProxyWritePhase::RequestLine => {
           if let Some(sp) = memchr::memchr(b' ', line)
@@ -4719,17 +4689,17 @@ mod transport_native {
           let size_part = memchr::memchr(b';', trimmed).map_or(trimmed, |i| &trimmed[..i]);
           let Some(chunk_size) = std::str::from_utf8(size_part).ok().map(str::trim).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|s| u64::from_str_radix(s, 16).ok())
           else {
-            return fail(phase, "invalid HTTP chunk size in proxy request");
+            return Self::fail(phase, "invalid HTTP chunk size in proxy request");
           };
           if chunk_size > u64::MAX - 2 {
-            return fail(phase, "HTTP chunk size overflow in proxy request");
+            return Self::fail(phase, "HTTP chunk size overflow in proxy request");
           }
           dst.extend_from_slice(line);
           *phase = if chunk_size == 0 { ProxyWritePhase::ChunkTrailers } else { ProxyWritePhase::Body { rem: chunk_size, next_chunked: true } };
         }
         ProxyWritePhase::ChunkCrLf => {
           if line != b"\r\n" {
-            return fail(phase, "invalid HTTP chunk terminator in proxy request");
+            return Self::fail(phase, "invalid HTTP chunk terminator in proxy request");
           }
           dst.extend_from_slice(line);
           *phase = ProxyWritePhase::ChunkSize;
@@ -4741,22 +4711,20 @@ mod transport_native {
           }
         }
         ProxyWritePhase::Body { .. } => dst.extend_from_slice(line),
-        ProxyWritePhase::Failed => return Err(io::Error::new(io::ErrorKind::InvalidData, "proxy request stream closed after invalid framing")),
+        ProxyWritePhase::Failed => return Self::fail(phase, "proxy request stream closed after invalid framing"),
       }
       Ok(())
     }
     fn process_write_pages(&self, src: &mut ntex::util::BytePages, dst: &mut ntex::util::BytePages) -> io::Result<()> {
       let mut guard = self.state.borrow_mut();
       let (phase, line_buf) = &mut *guard;
-      let fail = |phase: &mut ProxyWritePhase, src: &mut ntex::util::BytePages, line_buf: &mut Vec<u8>, msg: &'static str| {
-        *phase = ProxyWritePhase::Failed;
-        src.clear();
-        line_buf.clear();
-        Err(io::Error::new(io::ErrorKind::InvalidData, msg))
-      };
       while !src.is_empty() {
         match phase {
-          ProxyWritePhase::Failed => return fail(phase, src, line_buf, "proxy request stream closed after invalid framing"),
+          ProxyWritePhase::Failed => {
+            src.clear();
+            line_buf.clear();
+            return Self::fail(phase, "proxy request stream closed after invalid framing");
+          }
           ProxyWritePhase::Body { rem, next_chunked } => {
             let take = usize::try_from(*rem).unwrap_or(usize::MAX).min(src.len());
             if take == src.len() {
@@ -4779,12 +4747,13 @@ mod transport_native {
             });
             let take = lf.map_or(src.len(), |i| i + 1);
             if line_buf.len().saturating_add(take) > max_line {
-              return fail(phase, src, line_buf, "proxy request line too large");
+              src.clear();
+              line_buf.clear();
+              return Self::fail(phase, "proxy request line too large");
             }
             if lf.is_some() {
               let res = if line_buf.is_empty() && src.iter().next().is_some_and(|first| first.len() >= take) {
-                let first = src.iter().next().unwrap_or(&[]);
-                let r = self.handle_line(phase, &first[..take], dst);
+                let r = self.handle_line(phase, &src.iter().next().unwrap_or(&[])[..take], dst);
                 if r.is_ok() {
                   let _ = src.split_to(take);
                 }

@@ -2929,14 +2929,14 @@ struct Artifact {
 struct Entry {
   path: Arc<Path>,
   hash: Option<Blake3Hash>,
-  queue_key: Option<ChainKey>,
+  queue_idx: Option<ChainKey>,
   referenced: Arc<AtomicBool>,
   deps: HashSet<TemplateId>,
   rdeps: HashSet<TemplateId>,
 }
 impl Entry {
   fn new(path: Arc<Path>) -> Self {
-    Self { path, hash: None, queue_key: None, referenced: Arc::new(AtomicBool::new(false)), deps: HashSet::new(), rdeps: HashSet::new() }
+    Self { path, hash: None, queue_idx: None, referenced: Arc::new(AtomicBool::new(false)), deps: HashSet::new(), rdeps: HashSet::new() }
   }
   #[inline]
   fn touch(&self) {
@@ -3025,10 +3025,10 @@ impl TemplateCache {
   }
   fn enqueue_unbound(&mut self, id: TemplateId) {
     if let Some(e) = self.entries.get_mut(&id) {
-      if let Some(key) = e.queue_key {
+      if let Some(key) = e.queue_idx {
         self.unbound_list.move_to_back(key);
       } else {
-        e.queue_key = Some(self.unbound_list.push_back(id));
+        e.queue_idx = Some(self.unbound_list.push_back(id));
       }
     }
   }
@@ -3075,7 +3075,7 @@ impl TemplateCache {
     while self.entries.len().saturating_sub(self.bound_paths) > target {
       let Some(tid) = self.unbound_list.pop_front() else { break };
       if let Some(e) = self.entries.get_mut(&tid) {
-        e.queue_key = None;
+        e.queue_idx = None;
       }
       self.prune_unbound_entry(tid);
     }
@@ -3187,7 +3187,7 @@ impl TemplateCache {
   }
   fn remove_entry(&mut self, id: TemplateId) -> Option<Entry> {
     let e = self.entries.remove(&id)?;
-    if let Some(key) = e.queue_key {
+    if let Some(key) = e.queue_idx {
       if e.hash.is_some() {
         self.evict_list.remove(key);
       } else {
@@ -3209,10 +3209,10 @@ impl TemplateCache {
     while self.bound_paths > target {
       let Some(tid) = self.evict_list.pop_front() else { break };
       let Some(entry) = self.entries.get_mut(&tid) else { continue };
-      entry.queue_key = None;
+      entry.queue_idx = None;
       if entry.referenced.swap(false, AtomicOrdering::AcqRel) {
         cleared_ref = true;
-        entry.queue_key = Some(self.evict_list.push_back(tid));
+        entry.queue_idx = Some(self.evict_list.push_back(tid));
         continue;
       }
       if let Some((h, path)) = entry.hash.take().map(|h| (h, Arc::clone(&entry.path))) {
@@ -3246,17 +3246,17 @@ impl TemplateCache {
     if let Some(e) = self.entries.get_mut(&id) {
       e.referenced.store(false, AtomicOrdering::Release);
       if e.hash.is_none() {
-        if let Some(key) = e.queue_key.take() {
+        if let Some(key) = e.queue_idx.take() {
           self.unbound_list.remove(key);
         }
-        e.queue_key = Some(self.evict_list.push_back(id));
+        e.queue_idx = Some(self.evict_list.push_back(id));
         self.bound_paths += 1;
         e.hash = Some(hash);
       } else {
-        if let Some(key) = e.queue_key {
+        if let Some(key) = e.queue_idx {
           self.evict_list.move_to_back(key);
         } else {
-          e.queue_key = Some(self.evict_list.push_back(id));
+          e.queue_idx = Some(self.evict_list.push_back(id));
         }
         if e.hash != Some(hash) {
           prev = e.hash.replace(hash);
@@ -3374,7 +3374,7 @@ impl TemplateCache {
   fn detach_evict_entry(&mut self, id: TemplateId, skip_if_hash: Option<Blake3Hash>) -> Option<Blake3Hash> {
     let e = self.entries.get_mut(&id)?;
     let h = (e.hash != skip_if_hash).then(|| e.hash.take()).flatten()?;
-    if let Some(key) = e.queue_key.take() {
+    if let Some(key) = e.queue_idx.take() {
       self.evict_list.remove(key);
     }
     Some(h)

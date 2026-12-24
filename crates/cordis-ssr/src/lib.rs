@@ -4146,11 +4146,17 @@ mod runtime {
         return None;
       }
       match scan_html_attr_with(s, 0, s.len(), |_, _| Ok(Some(1))) {
-        Ok(Some(a)) => return Some((a.name, a.val.map(|(_, _, rs, re)| &s[rs..re]), &s[a.next..])),
+        Ok(Some(a)) => return Some((a.name, a.val.map(|(_, _, vs, ve)| &s[vs..ve]), &s[a.next..])),
         Ok(None) => s = &s[1..],
-        Err(AttrScanError::UnclosedQuote(vs)) => return Some((s[..s.find('=').unwrap_or(0)].trim_end(), Some(&s[vs + 1..]), "")),
-        Err(AttrScanError::MissingValue(_)) => return Some((s[..s.find('=').unwrap_or(s.len())].trim_end(), Some(""), "")),
-        Err(_) => return None,
+        Err(AttrScanError::UnclosedQuote(vs)) => return Some((s[..vs].trim_end_matches(|c: char| c.is_ascii_whitespace() || c == '='), Some(&s[vs + 1..]), "")),
+        Err(AttrScanError::MissingValue(p)) => return Some((s[..p].trim_end_matches(|c: char| c.is_ascii_whitespace() || c == '='), Some(""), &s[p..])),
+        Err(AttrScanError::UnquotedQuote(_)) => {
+          let (lhs, rhs) = s.split_once('=')?;
+          let rhs = rhs.trim_start();
+          let (v, rest) = rhs.split_at(rhs.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rhs.len()));
+          return Some((lhs.trim_end(), Some(v), rest));
+        }
+        Err(AttrScanError::UnbalancedBrace(_)) => return None,
       }
     }
   }

@@ -338,29 +338,15 @@ impl Request {
     let inc = b.filter(|x| !x.is_empty()).map_or(IncomingBody::Empty, |x| IncomingBody::Buffered(x.into()));
     Self::build(canonical_method(&m.into()), u.into(), h, inc, lim, None)
   }
-  pub fn method_url(m: impl AsRef<str>, u: impl Into<String>) -> Self {
-    Self::build(canonical_method(m.as_ref()), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None)
-  }
-  pub fn get(u: impl Into<String>) -> Self {
-    Self::build(Cow::Borrowed("GET"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None)
-  }
-  pub fn post(u: impl Into<String>) -> Self {
-    Self::build(Cow::Borrowed("POST"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None)
-  }
-  pub fn put(u: impl Into<String>) -> Self {
-    Self::build(Cow::Borrowed("PUT"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None)
-  }
-  pub fn patch(u: impl Into<String>) -> Self {
-    Self::build(Cow::Borrowed("PATCH"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None)
-  }
-  pub fn delete(u: impl Into<String>) -> Self {
-    Self::build(Cow::Borrowed("DELETE"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None)
-  }
-  pub fn head(u: impl Into<String>) -> Self {
-    Self::build(Cow::Borrowed("HEAD"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None)
-  }
-  pub fn options(u: impl Into<String>) -> Self {
-    Self::build(Cow::Borrowed("OPTIONS"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None)
+  impl_delegators! {
+    pub fn method_url(m: impl AsRef<str>, u: impl Into<String>) -> Self => Self::build(canonical_method(m.as_ref()), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None);
+    pub fn get(u: impl Into<String>) -> Self => Self::build(Cow::Borrowed("GET"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None);
+    pub fn post(u: impl Into<String>) -> Self => Self::build(Cow::Borrowed("POST"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None);
+    pub fn put(u: impl Into<String>) -> Self => Self::build(Cow::Borrowed("PUT"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None);
+    pub fn patch(u: impl Into<String>) -> Self => Self::build(Cow::Borrowed("PATCH"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None);
+    pub fn delete(u: impl Into<String>) -> Self => Self::build(Cow::Borrowed("DELETE"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None);
+    pub fn head(u: impl Into<String>) -> Self => Self::build(Cow::Borrowed("HEAD"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None);
+    pub fn options(u: impl Into<String>) -> Self => Self::build(Cow::Borrowed("OPTIONS"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None);
   }
   fn inner_mut(&mut self) -> &mut RequestInner {
     if Arc::strong_count(&self.inner) > 1 {
@@ -1538,6 +1524,15 @@ pub mod http {
       params.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
       Some(MediaRange { ty: ascii_lower_cow(ty), sub: ascii_lower_cow(sub), params, q })
     }
+    fn consider_range(r: &MediaRange<'_>, c: &MediaRange<'_>, base: u8, matched: &mut Option<((u8, usize), f32)>) {
+      if matched.is_some_and(|((ms, _), _)| ms > base) || (!r.params.is_empty() && !params_subset_sorted(&r.params, &c.params)) {
+        return;
+      }
+      let spec = (base, r.params.len());
+      if matched.is_none_or(|(ms, mq)| spec > ms || (spec == ms && r.q > mq)) {
+        *matched = Some((spec, r.q));
+      }
+    }
     pub fn negotiate_media_type<'a>(header: Option<&str>, offered: &'a [&'a str]) -> Option<&'a str> {
       let first = *offered.first()?;
       let Some(raw) = header else { return Some(first) };
@@ -1556,11 +1551,33 @@ pub mod http {
       if ranges.is_empty() {
         return None;
       }
+      let indexed = (ranges.len() > 8).then(|| {
+        let (mut exact, mut type_wc, mut any_wc) = (std::collections::HashMap::<(&str, &str), Vec<usize>>::new(), std::collections::HashMap::<&str, Vec<usize>>::new(), Vec::new());
+        for (idx, r) in ranges.iter().enumerate() {
+          match (r.ty.as_ref(), r.sub.as_ref()) {
+            ("*", "*") => any_wc.push(idx),
+            (ty, "*") => type_wc.entry(ty).or_default().push(idx),
+            (ty, sub) => exact.entry((ty, sub)).or_default().push(idx),
+          }
+        }
+        (exact, type_wc, any_wc)
+      });
       let mut best: Option<(&'a str, f32, (u8, usize))> = None;
-      if ranges.len() <= 8 {
-        for &cand in offered {
-          let Some(c) = parse_media_type(cand, false) else { continue };
-          let mut matched: Option<((u8, usize), f32)> = None;
+      for &cand in offered {
+        let Some(c) = parse_media_type(cand, false) else { continue };
+        let mut matched: Option<((u8, usize), f32)> = None;
+        if let Some((exact, type_wc, any_wc)) = &indexed {
+          for (base, bucket) in
+            [(2u8, exact.get(&(c.ty.as_ref(), c.sub.as_ref())).map(Vec::as_slice)), (1u8, type_wc.get(c.ty.as_ref()).map(Vec::as_slice)), (0u8, (!any_wc.is_empty()).then_some(any_wc.as_slice()))]
+          {
+            if matched.is_some_and(|((ms, _), _)| ms > base) {
+              break;
+            }
+            for &idx in bucket.into_iter().flatten() {
+              consider_range(&ranges[idx], &c, base, &mut matched);
+            }
+          }
+        } else {
           for r in &ranges {
             let base = if r.ty == "*" {
               0u8
@@ -1573,52 +1590,7 @@ pub mod http {
             } else {
               continue;
             };
-            if matched.is_some_and(|((ms, _), _)| ms > base) {
-              continue;
-            }
-            if !r.params.is_empty() && !params_subset_sorted(&r.params, &c.params) {
-              continue;
-            }
-            let spec = (base, r.params.len());
-            if matched.is_none_or(|(ms, mq)| spec > ms || (spec == ms && r.q > mq)) {
-              matched = Some((spec, r.q));
-            }
-          }
-          if let Some((spec, q)) = matched
-            && q > 0.0
-            && best.is_none_or(|(_, bq, bs)| q > bq || (q == bq && spec > bs))
-          {
-            best = Some((cand, q, spec));
-          }
-        }
-        return best.map(|(cand, _, _)| cand);
-      }
-      let (mut exact, mut type_wc, mut any_wc) = (std::collections::HashMap::<(&str, &str), Vec<usize>>::new(), std::collections::HashMap::<&str, Vec<usize>>::new(), Vec::new());
-      for (idx, r) in ranges.iter().enumerate() {
-        match (r.ty.as_ref(), r.sub.as_ref()) {
-          ("*", "*") => any_wc.push(idx),
-          (ty, "*") => type_wc.entry(ty).or_default().push(idx),
-          (ty, sub) => exact.entry((ty, sub)).or_default().push(idx),
-        }
-      }
-      for &cand in offered {
-        let Some(c) = parse_media_type(cand, false) else { continue };
-        let mut matched: Option<((u8, usize), f32)> = None;
-        for (base, bucket) in
-          [(2u8, exact.get(&(c.ty.as_ref(), c.sub.as_ref())).map(Vec::as_slice)), (1u8, type_wc.get(c.ty.as_ref()).map(Vec::as_slice)), (0u8, (!any_wc.is_empty()).then_some(any_wc.as_slice()))]
-        {
-          if matched.is_some_and(|((ms, _), _)| ms > base) {
-            break;
-          }
-          for &idx in bucket.into_iter().flatten() {
-            let r = &ranges[idx];
-            if !r.params.is_empty() && !params_subset_sorted(&r.params, &c.params) {
-              continue;
-            }
-            let spec = (base, r.params.len());
-            if matched.is_none_or(|(ms, mq)| spec > ms || (spec == ms && r.q > mq)) {
-              matched = Some((spec, r.q));
-            }
+            consider_range(r, &c, base, &mut matched);
           }
         }
         if let Some((spec, q)) = matched
@@ -4133,6 +4105,20 @@ pub mod middleware {
       throttled: IntrusiveList,
       by_exp: IntrusiveList,
     }
+    #[derive(Clone, Copy)]
+    enum ListKind {
+      Active,
+      Throttled,
+      ByExp,
+    }
+    impl Entry {
+      fn links_mut(&mut self, kind: ListKind) -> (&mut u32, &mut u32) {
+        match kind {
+          ListKind::ByExp => (&mut self.exp_prev, &mut self.exp_next),
+          ListKind::Active | ListKind::Throttled => (&mut self.prev, &mut self.next),
+        }
+      }
+    }
     impl Shard {
       fn new(cap: usize) -> Self {
         Self {
@@ -4145,89 +4131,63 @@ pub mod middleware {
           by_exp: IntrusiveList::default(),
         }
       }
-      fn list_mut(&mut self, throttled: bool) -> &mut IntrusiveList {
-        if throttled { &mut self.throttled } else { &mut self.active }
+      fn list_mut(&mut self, kind: ListKind) -> &mut IntrusiveList {
+        match kind {
+          ListKind::Active => &mut self.active,
+          ListKind::Throttled => &mut self.throttled,
+          ListKind::ByExp => &mut self.by_exp,
+        }
       }
-      fn state_push_back(&mut self, throttled: bool, slot: u32) {
-        let prev = self.list_mut(throttled).tail;
+      fn push_back(&mut self, kind: ListKind, slot: u32) {
+        let prev = self.list_mut(kind).tail;
         if let Some(e) = self.entries[slot as usize].as_mut() {
-          e.throttled = throttled;
-          e.prev = prev;
-          e.next = NONE;
+          if !matches!(kind, ListKind::ByExp) {
+            e.throttled = matches!(kind, ListKind::Throttled);
+          }
+          let (ep, en) = e.links_mut(kind);
+          (*ep, *en) = (prev, NONE);
         }
         if prev != NONE {
           if let Some(pe) = self.entries[prev as usize].as_mut() {
-            pe.next = slot;
+            *pe.links_mut(kind).1 = slot;
           }
         } else {
-          self.list_mut(throttled).head = slot;
+          self.list_mut(kind).head = slot;
         }
-        self.list_mut(throttled).tail = slot;
+        self.list_mut(kind).tail = slot;
       }
-      fn state_unlink(&mut self, slot: u32) {
-        let Some((throttled, prev, next)) = self.entries[slot as usize].as_mut().map(|e| {
-          let out = (e.throttled, e.prev, e.next);
-          (e.prev, e.next) = (NONE, NONE);
+      fn unlink(&mut self, kind: ListKind, slot: u32) {
+        let Some((kind, prev, next)) = self.entries[slot as usize].as_mut().map(|e| {
+          let resolved = match kind {
+            ListKind::ByExp => ListKind::ByExp,
+            _ if e.throttled => ListKind::Throttled,
+            _ => ListKind::Active,
+          };
+          let (ep, en) = e.links_mut(resolved);
+          let out = (resolved, *ep, *en);
+          (*ep, *en) = (NONE, NONE);
           out
         }) else {
           return;
         };
         if prev != NONE {
           if let Some(pe) = self.entries[prev as usize].as_mut() {
-            pe.next = next;
+            *pe.links_mut(kind).1 = next;
           }
         } else {
-          self.list_mut(throttled).head = next;
+          self.list_mut(kind).head = next;
         }
         if next != NONE {
           if let Some(ne) = self.entries[next as usize].as_mut() {
-            ne.prev = prev;
+            *ne.links_mut(kind).0 = prev;
           }
         } else {
-          self.list_mut(throttled).tail = prev;
-        }
-      }
-      fn exp_push_back(&mut self, slot: u32) {
-        let prev = self.by_exp.tail;
-        if let Some(e) = self.entries[slot as usize].as_mut() {
-          e.exp_prev = prev;
-          e.exp_next = NONE;
-        }
-        if prev != NONE {
-          if let Some(pe) = self.entries[prev as usize].as_mut() {
-            pe.exp_next = slot;
-          }
-        } else {
-          self.by_exp.head = slot;
-        }
-        self.by_exp.tail = slot;
-      }
-      fn exp_unlink(&mut self, slot: u32) {
-        let Some((prev, next)) = self.entries[slot as usize].as_mut().map(|e| {
-          let out = (e.exp_prev, e.exp_next);
-          (e.exp_prev, e.exp_next) = (NONE, NONE);
-          out
-        }) else {
-          return;
-        };
-        if prev != NONE {
-          if let Some(pe) = self.entries[prev as usize].as_mut() {
-            pe.exp_next = next;
-          }
-        } else {
-          self.by_exp.head = next;
-        }
-        if next != NONE {
-          if let Some(ne) = self.entries[next as usize].as_mut() {
-            ne.exp_prev = prev;
-          }
-        } else {
-          self.by_exp.tail = prev;
+          self.list_mut(kind).tail = prev;
         }
       }
       fn remove_slot(&mut self, slot: u32) {
-        self.state_unlink(slot);
-        self.exp_unlink(slot);
+        self.unlink(ListKind::Active, slot);
+        self.unlink(ListKind::ByExp, slot);
         if let Some(entry) = self.entries[slot as usize].take() {
           self.index.remove(&entry.key);
           self.free.push(slot);
@@ -4256,8 +4216,8 @@ pub mod middleware {
         if let Some(e) = self.entries[slot as usize].as_mut() {
           (e.cnt, e.exp) = (init_cnt, exp);
         }
-        self.state_push_back(init_cnt >= max, slot);
-        self.exp_push_back(slot);
+        self.push_back(if init_cnt >= max { ListKind::Throttled } else { ListKind::Active }, slot);
+        self.push_back(ListKind::ByExp, slot);
         RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(init_cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) }
       }
       fn check(&mut self, key: &str, now: Instant, max: u64, win: Duration) -> RateLimitResult {
@@ -4271,13 +4231,13 @@ pub mod middleware {
             let moved = allowed && e.cnt == max && !e.throttled;
             let res = RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(e.cnt), reset_secs: e.exp.saturating_duration_since(now).as_secs().max(1) };
             if moved {
-              self.state_unlink(slot);
-              self.state_push_back(true, slot);
+              self.unlink(ListKind::Active, slot);
+              self.push_back(ListKind::Throttled, slot);
             }
             return res;
           }
-          self.state_unlink(slot);
-          self.exp_unlink(slot);
+          self.unlink(ListKind::Active, slot);
+          self.unlink(ListKind::ByExp, slot);
           return self.init_window(slot, now, max, win);
         }
         if self.index.len() >= self.cap && !self.evict_one(false) {
@@ -4332,6 +4292,9 @@ pub mod middleware {
         Self { max: cfg.max, window: Duration::from_millis(cfg.window_ms.max(1)), hasher: RandomState::new(), shards }
       }
       pub fn check_at(&self, key: &str, now: Instant) -> RateLimitResult {
+        if self.max == 0 {
+          return RateLimitResult { allowed: false, limit: 0, remaining: 0, reset_secs: self.window.as_secs().max(1) };
+        }
         let i = (self.hasher.hash_one(key) as usize) & (SHARDS - 1);
         lock(&self.shards[i]).check(key, now, self.max, self.window)
       }
@@ -4348,9 +4311,6 @@ pub mod middleware {
       let (h_limit, h_remaining, h_reset) = (HeaderName::from_static("x-ratelimit-limit"), HeaderName::from_static("x-ratelimit-remaining"), HeaderName::from_static("x-ratelimit-reset"));
       let st = Arc::new((RateLimitStore::new(&cfg), trust_proxy, cfg, h_limit, h_remaining, h_reset, limit_val, limit_str));
       on_request!(ctx, move |p, next| {
-        if st.2.max == 0 {
-          return next();
-        }
         let mut ip_buf = [0u8; 45];
         let key = match p.req.remote_ip() {
           Some(ip) => {

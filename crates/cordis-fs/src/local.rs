@@ -720,6 +720,12 @@ mod imp {
     fn open_confined_pair(src: (&'a Path, Option<&Path>, &Url), dst: (&'a Path, Option<&Path>, &Url), cache: Option<&RootCache>, op: Op, allow_missing_dst: bool) -> FsResult<(Self, Self)> {
       Ok((Self::open_entry(src.0, src.1, cache, src.2, op, false)?, Self::open_entry(dst.0, dst.1, cache, dst.2, op, allow_missing_dst)?))
     }
+    fn run_pair<T>(src: &mut Self, dst: &mut Self, su: &Url, du: &Url, mut f: impl FnMut(&CapDir, &Path, &CapDir, &Path) -> io::Result<T>) -> FsResult<io::Result<T>> {
+      Self::retry_pair_io(src, dst, su, du, |s, d| match (s, d) {
+        (Self::Confined { handle: sh, rel: sr, .. }, Self::Confined { handle: dh, rel: dr, .. }) => f(sh, sr, dh, dr),
+        _ => unreachable!(),
+      })
+    }
     fn is_confined(&self) -> bool {
       matches!(self, Self::Confined { .. })
     }
@@ -960,11 +966,7 @@ mod imp {
       Target::Ambient(src.0).require_dir_if(require_dir, false, src.2, Op::DirMut)?;
     }
     match pair {
-      Some((ref mut sc, ref mut dc)) => Target::retry_pair_io(sc, dc, src.2, dst.2, |s, d| match (s, d) {
-        (Target::Confined { handle: sh, rel: sr, .. }, Target::Confined { handle: dh, rel: dr, .. }) => sh.rename(sr, dh, dr),
-        _ => unreachable!(),
-      })?
-      .map_err(|e| err_for(true, e, src.2, Op::DirMut)),
+      Some((ref mut sc, ref mut dc)) => Target::run_pair(sc, dc, src.2, dst.2, |sh, sr, dh, dr| sh.rename(sr, dh, dr))?.map_err(|e| err_for(true, e, src.2, Op::DirMut)),
       None => std::fs::rename(src.0, dst.0).map_err(|e| io_err(e, src.2, Op::DirMut)),
     }
   }
@@ -1025,11 +1027,8 @@ mod imp {
     };
     if confined {
       let (mut sc, mut dc) = Target::open_confined_pair(src, dst, cache, Op::Mut, false)?;
-      return Target::retry_pair_io(&mut sc, &mut dc, src.2, dst.2, |s, d| match (s, d) {
-        (Target::Confined { handle: sh, rel: sr, .. }, Target::Confined { handle: dh, rel: dr, .. }) => sh.hard_link(sr, dh, dr),
-        _ => unreachable!(),
-      })?
-      .map_err(|e| map_hl(e, sc.stat_raw(false).is_ok_and(|s| s.entry_type == EntryType::Directory)));
+      return Target::run_pair(&mut sc, &mut dc, src.2, dst.2, |sh, sr, dh, dr| sh.hard_link(sr, dh, dr))?
+        .map_err(|e| map_hl(e, sc.stat_raw(false).is_ok_and(|s| s.entry_type == EntryType::Directory)));
     }
     std::fs::hard_link(src.0, dst.0).map_err(|e| map_hl(e, std::fs::symlink_metadata(src.0).is_ok_and(|m| m.is_dir())))
   }
@@ -1753,7 +1752,7 @@ mod imp {
       let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
       Box::pin(async move {
         spawn_fs(move || {
-          let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &url, Op::Other, false)));
+          let opened = open_confined_opt(&ctx, &roots, &url);
           resolve_and_stat_with_root(&url, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow)
         })
         .await
@@ -1767,13 +1766,17 @@ mod imp {
         }
         let (len, follow) = (urls.len(), opts.follow);
         spawn_fs(move || {
-          let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &urls[0], Op::Other, false)));
+          let opened = open_confined_opt(&ctx, &roots, &urls[0]);
           Ok(urls.iter().map(|u| resolve_and_stat_with_root(u, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow)).collect())
         })
         .await
         .unwrap_or_else(|e| vec![Err(e); len])
       })
     }
+  }
+
+  fn open_confined_opt<'a>(ctx: &'a OpContext, roots: &RootCache, url: &Url) -> Option<(&'a Path, FsResult<ConfinedRoot>)> {
+    ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(roots), url, Op::Other, false)))
   }
 
   fn resolve_and_stat_with_root(url: &Url, opened: Option<(&Path, Result<&ConfinedRoot, &FsError>)>, follow: bool) -> FsResult<ResolveAndStatResult> {
@@ -2376,32 +2379,23 @@ pub mod confine {
     }
     Ok(buf)
   }
-  fn bytes_to_utf8(buf: Vec<u8>, display_path: &Path) -> io::Result<String> {
-    String::from_utf8(buf).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("file {} is not valid UTF-8", display_path.display())))
-  }
-  pub fn read_bounded_bytes_in_dir(anchor: &super::safe_open::CapDir, rel_path: &Path, display_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    read_bounded_file(super::safe_open::open_file_nofollow_in_dir(anchor, rel_path, super::safe_open::SafeOpenOptions::read_only())?, display_path, max_bytes)
+  fn read_bounded_str(file: std::fs::File, display_path: &Path, max_bytes: usize) -> io::Result<String> {
+    String::from_utf8(read_bounded_file(file, display_path, max_bytes)?).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("file {} is not valid UTF-8", display_path.display())))
   }
   pub fn read_bounded_string_in_dir(anchor: &super::safe_open::CapDir, rel_path: &Path, display_path: &Path, max_bytes: usize) -> io::Result<String> {
-    bytes_to_utf8(read_bounded_bytes_in_dir(anchor, rel_path, display_path, max_bytes)?, display_path)
-  }
-  pub fn read_bounded_bytes_display(target: &Path, display_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    read_bounded_file(super::safe_open::open_file_leaf_nofollow(target, super::safe_open::SafeOpenOptions::read_only())?, display_path, max_bytes)
+    read_bounded_str(super::safe_open::open_file_nofollow_in_dir(anchor, rel_path, super::safe_open::SafeOpenOptions::read_only())?, display_path, max_bytes)
   }
   pub fn read_bounded_bytes(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    read_bounded_bytes_display(path, path, max_bytes)
+    read_bounded_file(super::safe_open::open_file_leaf_nofollow(path, super::safe_open::SafeOpenOptions::read_only())?, path, max_bytes)
   }
   pub fn read_bounded_string_display(target: &Path, display_path: &Path, max_bytes: usize) -> io::Result<String> {
-    bytes_to_utf8(read_bounded_bytes_display(target, display_path, max_bytes)?, display_path)
+    read_bounded_str(super::safe_open::open_file_leaf_nofollow(target, super::safe_open::SafeOpenOptions::read_only())?, display_path, max_bytes)
   }
   pub fn read_bounded_string(path: &Path, max_bytes: usize) -> io::Result<String> {
     read_bounded_string_display(path, path, max_bytes)
   }
-  pub fn read_bounded_bytes_nofollow(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    read_bounded_file(super::safe_open::open_file_nofollow(path, super::safe_open::SafeOpenOptions::read_only())?, path, max_bytes)
-  }
   pub fn read_bounded_string_nofollow(path: &Path, max_bytes: usize) -> io::Result<String> {
-    bytes_to_utf8(read_bounded_bytes_nofollow(path, max_bytes)?, path)
+    read_bounded_str(super::safe_open::open_file_nofollow(path, super::safe_open::SafeOpenOptions::read_only())?, path, max_bytes)
   }
   async fn spawn_bounded<T: Send + 'static>(path: &Path, max_bytes: usize, f: fn(&Path, usize) -> io::Result<T>) -> io::Result<T> {
     let p = path.to_path_buf();

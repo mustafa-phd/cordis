@@ -27,7 +27,7 @@ getrandom = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "time"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
 
 [lints]
 workspace = true
