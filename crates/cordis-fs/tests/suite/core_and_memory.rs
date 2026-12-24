@@ -1696,6 +1696,45 @@ mod glob_walk {
     }
   }
 
+  #[test]
+  fn glob_matcher_adversarial_sequential_and_nested_braces_no_exponential_backtracking() {
+    // 30 sequential ambiguous brace groups (~181 bytes -> 2^30 naive backtracking paths)
+    let pat30 = format!("{}b", "{a,aa}".repeat(30));
+    let m30 = GlobMatcher::try_new(std::slice::from_ref(&pat30)).unwrap();
+    let t0 = Instant::now();
+    assert!(!m30.is_match(&"a".repeat(30)));
+    assert!(!m30.is_match(&"a".repeat(60)));
+    assert!(m30.is_match(&format!("{}b", "a".repeat(45))));
+    assert!(m30.is_match(&format!("{}b", "a".repeat(30))));
+    assert!(m30.is_match(&format!("{}b", "a".repeat(60))));
+    assert!(!m30.is_match(&format!("{}b", "a".repeat(29))));
+    assert!(!m30.is_match(&format!("{}b", "a".repeat(61))));
+    assert!(t0.elapsed() < Duration::from_millis(250), "30-group brace match took {:?}", t0.elapsed());
+
+    // 20 sequential 3-way ambiguous brace groups (3^20 paths)
+    let pat3w = format!("{}z", "{a,aa,aaa}".repeat(20));
+    let m3w = GlobMatcher::try_new(std::slice::from_ref(&pat3w)).unwrap();
+    let t1 = Instant::now();
+    assert!(!m3w.is_match(&"a".repeat(40)));
+    assert!(m3w.is_match(&format!("{}z", "a".repeat(40))));
+    assert!(t1.elapsed() < Duration::from_millis(250), "3-way brace match took {:?}", t1.elapsed());
+
+    // Nested ambiguous brace groups
+    let nested = format!("{}x", "{{a,aa},{aa,aaa}}".repeat(12));
+    let mn = GlobMatcher::try_new(std::slice::from_ref(&nested)).unwrap();
+    let t2 = Instant::now();
+    assert!(!mn.is_match(&"a".repeat(25)));
+    assert!(mn.is_match(&format!("{}x", "a".repeat(25))));
+    assert!(t2.elapsed() < Duration::from_millis(250), "nested brace match took {:?}", t2.elapsed());
+
+    // UTF-8 + wildcards + globstar + trailing /** + escapes inside brace groups
+    check_matcher(
+      &["{文档,资料}/**/报告-[甲乙]?.{txt,md}", "{a/**,b/**}", r"{x\,y,z\*w}.bin"],
+      &["文档/2026/报告-甲1.txt", "资料/报告-乙🦀.md", "a", "a/sub/f.rs", "b", "b/c", "x,y.bin", "z*w.bin"],
+      &["文档/2026/报告-丙1.txt", "文档/2026/报告-甲12.txt", "ab", "zXXw.bin"],
+    );
+  }
+
   #[cfg(not(target_arch = "wasm32"))]
   mod walk_tests {
     #[cfg(feature = "memory")]

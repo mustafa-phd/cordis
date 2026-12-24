@@ -1378,7 +1378,7 @@ pub mod glob {
   enum CompiledGlob {
     Never,
     Lit(String),
-    Pattern { raw: String, fg: Option<String>, braces: bool, has_char_wild: bool, glob_suffix: bool, trailing_slash: bool },
+    Pattern { raw: String, fg: Option<String>, nfa: Option<GlobNfa>, braces: bool, has_char_wild: bool, glob_suffix: bool, trailing_slash: bool },
   }
   impl CompiledGlob {
     fn compile(raw: &str, orig: &str, braces: bool, cost: &mut usize, cap: usize) -> Result<Self, GlobError> {
@@ -1392,26 +1392,30 @@ pub mod glob {
       if dangling {
         return Ok(Self::Never);
       }
-      let fg = (!fg_bad && (braces || !norm.contains('{')))
+      let has_braces = braces && norm.contains('{');
+      let fg = (!fg_bad && !has_braces && !norm.contains('{'))
         .then(|| {
           let s = if let Some(rest) = norm.strip_prefix('!') { format!(r"\!{rest}") } else { norm.clone() };
           fast_glob::validate(&s).ok().map(|()| s)
         })
         .flatten();
+      let nfa = (fg.is_none() || wild).then(|| GlobNfa::compile(&norm, braces));
       let (glob_suffix, trailing_slash) = (norm.ends_with("/**"), norm.ends_with('/') || norm.ends_with("**") || norm.ends_with('}'));
-      Ok(Self::Pattern { raw: norm, fg, braces, has_char_wild: wild, glob_suffix, trailing_slash })
+      Ok(Self::Pattern { raw: norm, fg, nfa, braces, has_char_wild: wild, glob_suffix, trailing_slash })
     }
     fn matches(&self, path: &str) -> bool {
       match self {
         Self::Never => false,
         Self::Lit(l) => l == path,
-        Self::Pattern { raw, fg, braces, has_char_wild, glob_suffix, .. } => {
+        Self::Pattern { raw, fg, nfa, braces, has_char_wild, glob_suffix, .. } => {
           if let Some(fg) = fg
             && (!*has_char_wild || path.is_ascii())
           {
             fast_glob::glob_match(fg, path) || (*glob_suffix && fast_glob::glob_match(fg, format!("{path}/")))
+          } else if let Some(nfa) = nfa {
+            nfa.matches(path)
           } else {
-            Utf8Matcher::run(raw, path, *braces)
+            GlobNfa::compile(raw, *braces).matches(path)
           }
         }
       }
@@ -1682,9 +1686,9 @@ pub mod glob {
     let d_segs: Vec<&str> = dir_rel.split('/').collect();
     let k = d_segs.len();
     if let Some(ds) = segs.iter().take(k + 1).position(|&seg| seg == "**") {
-      return ds == 0 || Utf8Matcher::run(&segs[..ds].join("/"), &d_segs[..ds].join("/"), braces);
+      return ds == 0 || GlobNfa::compile(&segs[..ds].join("/"), braces).matches(&d_segs[..ds].join("/"));
     }
-    segs.len() > k && Utf8Matcher::run(&segs[..k].join("/"), dir_rel, braces)
+    segs.len() > k && GlobNfa::compile(&segs[..k].join("/"), braces).matches(dir_rel)
   }
   fn first_segments(raw: &str) -> Option<Vec<String>> {
     let segs = split_top_segments(raw, true);
@@ -1753,130 +1757,207 @@ pub mod glob {
     }
     None
   }
-  struct Utf8Matcher<'a> {
-    pat: &'a str,
-    text: &'a str,
-    braces: bool,
-    failed: HashSet<(usize, usize)>,
+  #[derive(Debug, Clone)]
+  enum NfaState {
+    Match,
+    Dead,
+    Lit(char, usize),
+    AnyNonSlash(usize),
+    AnyChar(usize),
+    Bracket(Vec<(char, char)>, bool, usize),
+    Split(usize, usize),
+    SlashOrEnd(usize, usize),
   }
-  impl<'a> Utf8Matcher<'a> {
-    fn run(pat: &'a str, text: &'a str, braces: bool) -> bool {
-      Self { pat, text, braces, failed: HashSet::new() }.go(0, pat.len(), &[], 0)
+  enum GlobTok<'a> {
+    Dead,
+    Lit(char),
+    AnyNonSlash,
+    Bracket(Vec<(char, char)>, bool),
+    Star,
+    GlobstarSlash,
+    GlobstarEnd,
+    SlashGlobstarEnd,
+    Brace(Vec<&'a str>),
+  }
+  #[derive(Debug, Clone)]
+  struct GlobNfa {
+    states: Vec<NfaState>,
+    start: usize,
+  }
+  impl GlobNfa {
+    fn compile(pat: &str, braces: bool) -> Self {
+      let mut states = vec![NfaState::Match];
+      let start = Self::compile_slice(&mut states, pat, braces, 0, 0);
+      Self { states, start }
     }
-    fn any_from(&mut self, pi: usize, pend: usize, cont: &[(usize, usize)], mut pos: usize, stop_slash: bool) -> bool {
-      let tb = self.text.as_bytes();
-      loop {
-        if self.go(pi, pend, cont, pos) {
-          return true;
-        }
-        if pos == tb.len() || (stop_slash && tb[pos] == b'/') {
-          return false;
-        }
-        let Some(c) = self.text[pos..].chars().next() else { return false };
-        pos += c.len_utf8();
-      }
+    fn push(states: &mut Vec<NfaState>, st: NfaState) -> usize {
+      let id = states.len();
+      states.push(st);
+      id
     }
-    fn go(&mut self, mut pi: usize, pend: usize, cont: &[(usize, usize)], mut ti: usize) -> bool {
-      let (pb, tb) = (self.pat.as_bytes(), self.text.as_bytes());
-      loop {
-        if pi == pend {
-          return match cont.split_last() {
-            Some((&(npi, npend), rest)) => self.go(npi, npend, rest, ti),
-            None => ti == tb.len(),
-          };
-        }
-        if cont.is_empty() && self.failed.contains(&(pi, ti)) {
-          return false;
-        }
-        let save = (pi, ti);
-        let ok = match pb[pi] {
-          b'\\' => match self.pat[pi + 1..pend].chars().next() {
-            Some(ch) if self.text[ti..].starts_with(ch) => {
-              (pi, ti) = (pi + 1 + ch.len_utf8(), ti + ch.len_utf8());
-              continue;
+    fn tokenize<'a>(s: &'a str, braces: bool, depth: usize) -> Vec<GlobTok<'a>> {
+      let (sb, mut i, mut toks) = (s.as_bytes(), 0, Vec::new());
+      while i < sb.len() {
+        match sb[i] {
+          b'\\' => match s[i + 1..].chars().next() {
+            Some(ch) => {
+              toks.push(GlobTok::Lit(ch));
+              i += 1 + ch.len_utf8();
             }
-            _ => false,
+            None => {
+              toks.push(GlobTok::Dead);
+              i += 1;
+            }
           },
-          b'{' if self.braces => match find_brace(&self.pat[pi..pend]) {
+          b'{' if braces && depth < MAX_BRACE_DEPTH => match find_brace(&s[i..]) {
             Some((alts, len)) => {
-              let mut next_cont = cont.to_vec();
-              next_cont.push((pi + len, pend));
-              let mut off = pi + 1;
-              alts.into_iter().any(|a| {
-                let s = off;
-                off += a.len() + 1;
-                self.go(s, s + a.len(), &next_cont, ti)
-              })
+              toks.push(GlobTok::Brace(alts));
+              i += len;
             }
-            None if self.text[ti..].starts_with('{') => {
-              (pi, ti) = (pi + 1, ti + 1);
-              continue;
+            None => {
+              toks.push(GlobTok::Lit('{'));
+              i += 1;
             }
-            None => false,
           },
-          b'/' if pi + 3 == pend && &pb[pi..pend] == b"/**" => {
-            if ti == tb.len() {
-              pi = pend;
-              continue;
-            }
-            tb[ti] == b'/' && (cont.is_empty() || self.any_from(pend, pend, cont, ti + 1, false))
+          b'/' if i + 3 == sb.len() && &sb[i..] == b"/**" => {
+            toks.push(GlobTok::SlashGlobstarEnd);
+            i = sb.len();
           }
           b'*' => {
-            let (j, is_globstar) = star_run(pb, pi, pend);
-            if is_globstar {
-              if j < pend {
-                let mut pos = ti;
-                loop {
-                  if self.go(j + 1, pend, cont, pos) {
-                    return true;
-                  }
-                  match self.text[pos..].find('/') {
-                    Some(rel) => pos += rel + 1,
-                    None => break false,
-                  }
-                }
-              } else {
-                cont.is_empty() || self.any_from(pend, pend, cont, ti, false)
-              }
+            let (j, is_globstar) = star_run(sb, i, sb.len());
+            if is_globstar && j < sb.len() {
+              toks.push(GlobTok::GlobstarSlash);
+              i = j + 1;
+            } else if is_globstar {
+              toks.push(GlobTok::GlobstarEnd);
+              i = j;
             } else {
-              self.any_from(j, pend, cont, ti, true)
+              toks.push(GlobTok::Star);
+              i = j;
             }
           }
-          b'?' => match self.text[ti..].chars().next() {
-            Some(ch) if ch != '/' => {
-              (pi, ti) = (pi + 1, ti + ch.len_utf8());
-              continue;
+          b'?' => {
+            toks.push(GlobTok::AnyNonSlash);
+            i += 1;
+          }
+          b'[' => match parse_bracket(&s[i..]) {
+            Some((rs, neg, len, _)) => {
+              toks.push(GlobTok::Bracket(rs, neg));
+              i += len;
             }
-            _ => false,
-          },
-          b'[' => match parse_bracket(&self.pat[pi..pend]) {
-            Some((rs, neg, len, _)) => match self.text[ti..].chars().next() {
-              Some(ch) if ch != '/' && (rs.iter().any(|&(lo, hi)| ch >= lo && ch <= hi) != neg) => {
-                (pi, ti) = (pi + len, ti + ch.len_utf8());
-                continue;
-              }
-              _ => false,
-            },
-            None if self.text[ti..].starts_with('[') => {
-              (pi, ti) = (pi + 1, ti + 1);
-              continue;
+            None => {
+              toks.push(GlobTok::Lit('['));
+              i += 1;
             }
-            None => false,
           },
           _ => {
-            let Some(pc) = self.pat[pi..pend].chars().next() else { return false };
-            if self.text[ti..].starts_with(pc) {
-              (pi, ti) = (pi + pc.len_utf8(), ti + pc.len_utf8());
-              continue;
+            let Some(ch) = s[i..].chars().next() else { break };
+            toks.push(GlobTok::Lit(ch));
+            i += ch.len_utf8();
+          }
+        }
+      }
+      toks
+    }
+    fn compile_slice(states: &mut Vec<NfaState>, s: &str, braces: bool, depth: usize, mut next: usize) -> usize {
+      for tok in Self::tokenize(s, braces, depth).into_iter().rev() {
+        next = match tok {
+          GlobTok::Dead => Self::push(states, NfaState::Dead),
+          GlobTok::Lit(ch) => Self::push(states, NfaState::Lit(ch, next)),
+          GlobTok::AnyNonSlash => Self::push(states, NfaState::AnyNonSlash(next)),
+          GlobTok::Bracket(rs, neg) => Self::push(states, NfaState::Bracket(rs, neg, next)),
+          GlobTok::Star => {
+            let loop_s = states.len();
+            states.push(NfaState::Split(next, loop_s + 1));
+            states.push(NfaState::AnyNonSlash(loop_s));
+            loop_s
+          }
+          GlobTok::GlobstarEnd => {
+            let loop_s = states.len();
+            states.push(NfaState::Split(next, loop_s + 1));
+            states.push(NfaState::AnyChar(loop_s));
+            loop_s
+          }
+          GlobTok::GlobstarSlash => {
+            let loop_s = states.len();
+            states.push(NfaState::Split(next, loop_s + 1));
+            states.push(NfaState::Split(loop_s + 2, loop_s + 3));
+            states.push(NfaState::Lit('/', loop_s));
+            states.push(NfaState::AnyNonSlash(loop_s + 1));
+            loop_s
+          }
+          GlobTok::SlashGlobstarEnd => {
+            let loop_s = states.len();
+            states.push(NfaState::Split(next, loop_s + 1));
+            states.push(NfaState::AnyChar(loop_s));
+            Self::push(states, NfaState::SlashOrEnd(next, loop_s))
+          }
+          GlobTok::Brace(alts) => {
+            let mut acc: Option<usize> = None;
+            for a in alts {
+              let e = Self::compile_slice(states, a, true, depth + 1, next);
+              acc = Some(match acc {
+                None => e,
+                Some(prev) => Self::push(states, NfaState::Split(prev, e)),
+              });
             }
-            false
+            acc.unwrap_or(next)
           }
         };
-        if !ok && cont.is_empty() {
-          self.failed.insert(save);
-        }
-        return ok;
       }
+      next
+    }
+    fn add_eps(&self, start: usize, at_end: bool, stamp: u32, seen: &mut [u32], out: &mut Vec<usize>, stack: &mut Vec<usize>) {
+      stack.push(start);
+      while let Some(id) = stack.pop() {
+        if seen[id] == stamp {
+          continue;
+        }
+        seen[id] = stamp;
+        match self.states[id] {
+          NfaState::Split(a, b) => {
+            stack.push(b);
+            stack.push(a);
+          }
+          NfaState::SlashOrEnd(on_end, _) if at_end => stack.push(on_end),
+          NfaState::Dead => {}
+          _ => out.push(id),
+        }
+      }
+    }
+    fn matches(&self, text: &str) -> bool {
+      let (mut cur, mut next, mut stack) = (Vec::new(), Vec::new(), Vec::new());
+      let mut seen = vec![0u32; self.states.len()];
+      let mut stamp = 1u32;
+      self.add_eps(self.start, text.is_empty(), stamp, &mut seen, &mut cur, &mut stack);
+      let mut chars = text.chars().peekable();
+      while let Some(ch) = chars.next() {
+        if cur.is_empty() {
+          return false;
+        }
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+          seen.fill(0);
+          stamp = 1;
+        }
+        let at_end = chars.peek().is_none();
+        next.clear();
+        for &id in &cur {
+          let dst = match &self.states[id] {
+            NfaState::Lit(c, d) if *c == ch => Some(*d),
+            NfaState::AnyNonSlash(d) if ch != '/' => Some(*d),
+            NfaState::AnyChar(d) => Some(*d),
+            NfaState::Bracket(rs, neg, d) if ch != '/' && (rs.iter().any(|&(lo, hi)| ch >= lo && ch <= hi) != *neg) => Some(*d),
+            NfaState::SlashOrEnd(_, on_slash) if ch == '/' => Some(*on_slash),
+            _ => None,
+          };
+          if let Some(d) = dst {
+            self.add_eps(d, at_end, stamp, &mut seen, &mut next, &mut stack);
+          }
+        }
+        std::mem::swap(&mut cur, &mut next);
+      }
+      cur.contains(&0)
     }
   }
 }

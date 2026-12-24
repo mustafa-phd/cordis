@@ -1646,3 +1646,55 @@ async fn local_fs_root_cache_o1_lru_eviction_and_invalidation() {
   assert_eq!(one.stat(u2, true, &c2).await.unwrap().size, 1);
   assert!(one.root_cache_len() == 1 && !one.root_cache_contains(&r1) && one.root_cache_contains(&r2));
 }
+
+#[tokio::test]
+async fn confined_bounded_reads_reject_symlinks_dirs_and_fifos_sync_and_async() {
+  use cordis_fs::{read_bounded_bytes, read_bounded_bytes_async, read_bounded_bytes_display, read_bounded_string_async, read_bounded_string_display};
+  use std::io::ErrorKind;
+
+  let (dir, outside) = (TempDir::new("bounded-read-sec"), TempDir::new("bounded-read-out"));
+  let reg = dir.write("hello.txt", b"hello bounded");
+  let sub = dir.mkdir("subdir");
+  let secret = outside.write("secret.txt", b"secret-content");
+  let leaf_link = dir.symlink(&secret, "leaf_link.txt");
+  let dangling = dir.symlink(outside.join("missing.txt"), "dangling.txt");
+  let fifo = dir.join("pipe.fifo");
+  assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+
+  // 1. Regular file: valid, exact limit, over limit (with display path preserved)
+  assert_eq!(read_bounded_bytes(&reg, 64).unwrap(), b"hello bounded");
+  assert_eq!(read_bounded_bytes(&reg, 13).unwrap(), b"hello bounded");
+  assert_eq!(read_bounded_bytes_async(&reg, 64).await.unwrap(), b"hello bounded");
+  assert_eq!(read_bounded_string_async(&reg, 64).await.unwrap(), "hello bounded");
+  let disp = Path::new("virtual/display.txt");
+  let over_err = read_bounded_string_display(&reg, disp, 5).unwrap_err();
+  assert_eq!(over_err.kind(), ErrorKind::InvalidData);
+  assert!(over_err.to_string().contains("virtual/display.txt") && over_err.to_string().contains("exceeds maximum allowed size"));
+  let over_async = read_bounded_bytes_async(&reg, 5).await.unwrap_err();
+  assert_eq!(over_async.kind(), ErrorKind::InvalidData);
+
+  // 2. Leaf symlinks (pointing to real file or dangling) rejected without following
+  assert!(read_bounded_bytes(&leaf_link, 64).is_err());
+  assert!(read_bounded_bytes_display(&leaf_link, disp, 64).is_err());
+  assert!(read_bounded_bytes_async(&leaf_link, 64).await.is_err());
+  assert!(read_bounded_string_async(&leaf_link, 64).await.is_err());
+  assert!(read_bounded_bytes(&dangling, 64).is_err());
+  assert!(read_bounded_bytes_async(&dangling, 64).await.is_err());
+
+  // 3. Directories rejected as non-regular files
+  for err in [read_bounded_bytes(&sub, 64).unwrap_err(), read_bounded_bytes_async(&sub, 64).await.unwrap_err()] {
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("not a regular file"), "got: {err}");
+  }
+
+  // 4. FIFOs rejected immediately without hanging (sync and async)
+  let dl = Duration::from_secs(2);
+  let fifo_sync = fifo.clone();
+  let sync_err = tokio::time::timeout(dl, tokio::task::spawn_blocking(move || read_bounded_bytes(&fifo_sync, 64))).await.expect("sync read_bounded_bytes hung on FIFO").unwrap().unwrap_err();
+  assert_eq!(sync_err.kind(), ErrorKind::InvalidInput);
+  assert!(sync_err.to_string().contains("not a regular file"), "got: {sync_err}");
+
+  let async_err = tokio::time::timeout(dl, read_bounded_bytes_async(&fifo, 64)).await.expect("async read_bounded_bytes_async hung on FIFO").unwrap_err();
+  assert_eq!(async_err.kind(), ErrorKind::InvalidInput);
+  assert!(async_err.to_string().contains("not a regular file"), "got: {async_err}");
+}
