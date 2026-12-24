@@ -1307,8 +1307,13 @@ async fn h2_rst_stream_cancellation_cleans_up_without_breaking_siblings() {
   }
 
   tokio::time::timeout(Duration::from_secs(5), async {
-    while !dropped.load(Ordering::Acquire) {
-      drop_notify.notified().await;
+    loop {
+      let mut notified = std::pin::pin!(drop_notify.notified());
+      notified.as_mut().enable();
+      if dropped.load(Ordering::Acquire) {
+        break;
+      }
+      notified.await;
     }
   })
   .await
