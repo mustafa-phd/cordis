@@ -8,28 +8,16 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 pub const CORDIS_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-macro_rules! impl_err {
-  ($t:ty, |$s:ident, $f:ident| $b:expr) => {
-    impl fmt::Display for $t { fn fmt(&$s, $f: &mut fmt::Formatter<'_>) -> fmt::Result { $b } }
-    impl std::error::Error for $t {}
-  };
-}
-
-macro_rules! pub_structs {
-  ($($(#[$m:meta])* pub struct $name:ident { $($f:ident : $t:ty),* $(,)? })*) => {
-    $($(#[$m])* pub struct $name { $(pub $f: $t),* })*
-  };
-}
 pub_structs! {
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct CliSyntaxError { command: String, message: String }
 }
-impl_err!(CliSyntaxError, |self, f| if self.command.is_empty() { f.write_str(&self.message) } else { write!(f, "{}: {}", self.command, self.message) });
+impl_err!(CliSyntaxError, |s, f| if s.command.is_empty() { f.write_str(&s.message) } else { write!(f, "{}: {}", s.command, s.message) });
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliError {
   Syntax(CliSyntaxError),
   Runtime(String),
 }
-impl_err!(CliError, |self, f| match self {
+impl_err!(CliError, |s, f| match s {
   Self::Syntax(e) => write!(f, "{e}"),
   Self::Runtime(m) => f.write_str(m),
 });
@@ -407,7 +395,7 @@ pub fn extract_global_cwd(args: &[String]) -> Result<(Option<PathBuf>, Vec<Strin
   Ok((globals.cwd, out))
 }
 
-pub fn edit_distance(a: &str, b: &str) -> usize {
+fn edit_distance(a: &str, b: &str) -> usize {
   let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
   if a.is_empty() || b.is_empty() {
     return a.len().max(b.len());
@@ -482,10 +470,6 @@ pub fn show_command_help(name: &str) -> Option<String> {
   let op = if opts.is_empty() { String::new() } else { format!("\nOptions:\n{opts}") };
   let gopts: String = SUBCMD_GLOBAL_O.iter().map(fmt_opt).collect();
   Some(format!("{}\n\nUsage:\n  {}\n{al}{subs}{op}\nGlobal options:\n{gopts}", s.desc, s.usage))
-}
-
-pub fn format_error(cmd: &str, msg: &str) -> String {
-  format_error_with_color(cmd, msg, false)
 }
 
 pub fn format_error_with_color(cmd: &str, msg: &str, use_color: bool) -> String {
@@ -1551,7 +1535,7 @@ pub mod env {
       pub fn resolve_effective_mode(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> String {
         opts.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()).or_else(|| penv.get("CORDIS_ENV").map(|m| m.trim()).filter(|m| !m.is_empty())).unwrap_or("development").to_string()
       }
-      pub fn build_env_config(opts: &EnvLoadOptions) -> EnvConfig {
+      fn build_env_config(opts: &EnvLoadOptions) -> EnvConfig {
         EnvConfig { mode: opts.mode.clone(), env_file_path: opts.env_files.clone(), ..EnvConfig::default() }
       }
       pub fn resolve_cli_env_files(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> Result<Vec<String>, EnvError> {
@@ -1593,7 +1577,7 @@ pub mod env {
           read_bounded_regular_file(&full, &full, DEFAULT_MAX_ENV_FILE_BYTES)
         }
       }
-      pub fn resolve_env_base_dir(config_path: &str) -> std::path::PathBuf {
+      fn resolve_env_base_dir(config_path: &str) -> std::path::PathBuf {
         cordis_fs::non_empty_parent(std::path::Path::new(config_path)).map_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")), std::path::Path::to_path_buf)
       }
       pub fn load_cli_env_for_config(config_path: &str, opts: &EnvLoadOptions) -> Result<CliEnvResult, EnvError> {

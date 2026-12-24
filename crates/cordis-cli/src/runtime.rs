@@ -1,29 +1,6 @@
 //! Cordis CLI runtime: configuration types, YAML/overlay/include loader,
 //! diagnostics & integrity commands, built-in service registry, debouncer, and worker/supervisor.
 
-macro_rules! pub_structs {
-  ($($(#[$m:meta])* pub struct $name:ident { $($(#[$fm:meta])* $f:ident : $t:ty),* $(,)? })*) => {
-    $($(#[$m])* pub struct $name { $($(#[$fm])* pub $f: $t),* })*
-  };
-}
-macro_rules! priv_structs {
-  ($($(#[$m:meta])* $vis:vis struct $name:ident { $($(#[$fm:meta])* $fvis:vis $f:ident : $t:ty),* $(,)? })*) => {
-    $($(#[$m])* $vis struct $name { $($(#[$fm])* $fvis $f: $t),* })*
-  };
-}
-
-macro_rules! impl_err {
-  ($ty:ty, |$s:ident, $f:ident| $body:expr) => {
-    impl std::fmt::Display for $ty {
-      fn fmt(&self, $f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let $s = self;
-        $body
-      }
-    }
-    impl std::error::Error for $ty {}
-  };
-}
-
 macro_rules! ref_getters {
   ($($(#[$m:meta])* $fn:ident -> $ty:ty : |$s:ident| $body:expr);* $(;)?) => {
     $($(#[$m])* pub fn $fn(&self) -> $ty { let $s = self; $body })*
@@ -168,7 +145,7 @@ pub mod config {
     }
   }
   impl WorkerConfig {
-    pub fn validate_plugins(&self) -> Result<(), PluginPolicyError> {
+    pub(in crate::runtime) fn validate_plugins(&self) -> Result<(), PluginPolicyError> {
       self.wasm_plugins.iter().try_for_each(|p| validate_wasm_plugin_path(p))?;
       self.plugin_builds.iter().try_for_each(PluginBuildConfig::validate)
     }
@@ -237,7 +214,7 @@ pub mod config {
   }
 
   #[cfg(not(target_arch = "wasm32"))]
-  pub fn disabled_optional_features() -> Vec<&'static str> {
+  pub(in crate::runtime) fn disabled_optional_features() -> Vec<&'static str> {
     COMPILED_FEATURES[2..].iter().filter(|&&(_, on)| !on).map(|&(name, _)| name).collect()
   }
 }
@@ -281,7 +258,7 @@ pub mod include {
       }
     }
 
-    pub fn record_leaf_origins(v: &ConfigValue, pos_path: &mut Vec<PathSegment>, source: &str, out: &mut OriginMap) {
+    pub(in crate::runtime) fn record_leaf_origins(v: &ConfigValue, pos_path: &mut Vec<PathSegment>, source: &str, out: &mut OriginMap) {
       match v {
         ConfigValue::Object(es) if !es.is_empty() => {
           for (k, val) in es {
@@ -305,7 +282,7 @@ pub mod include {
     }
 
     /// Deep-merges two `ConfigValue::Object`s, optionally recording winning file origins for overwritten/new leaves.
-    pub fn merge_objects_tracked(base: &ConfigValue, overlay: &ConfigValue, pos_path: &mut Vec<PathSegment>, ov_src: &str, mut origins: Option<&mut OriginMap>) -> ConfigValue {
+    pub(in crate::runtime) fn merge_objects_tracked(base: &ConfigValue, overlay: &ConfigValue, pos_path: &mut Vec<PathSegment>, ov_src: &str, mut origins: Option<&mut OriginMap>) -> ConfigValue {
       let (ConfigValue::Object(b), ConfigValue::Object(o)) = (base, overlay) else {
         if let Some(orig) = origins {
           record_leaf_origins(overlay, pos_path, ov_src, orig);
@@ -344,7 +321,7 @@ pub mod include {
       InterpolateEnvResponse { value, issues }
     }
 
-    pub fn interpolate_env_items<E: EnvLookup>(items: &[ConfigValue], env: &E, base: &[PathSegment]) -> (Vec<ConfigValue>, Vec<InterpolationIssue>) {
+    pub(in crate::runtime) fn interpolate_env_items<E: EnvLookup>(items: &[ConfigValue], env: &E, base: &[PathSegment]) -> (Vec<ConfigValue>, Vec<InterpolationIssue>) {
       let (mut path, mut issues) = (base.to_vec(), Vec::new());
       let mut out = Vec::with_capacity(items.len());
       for (idx, item) in items.iter().enumerate() {
@@ -360,7 +337,7 @@ pub mod include {
       issues.push(InterpolationIssue { key: key.to_owned(), path: path.to_vec(), message: msg.into(), location: None });
     }
 
-    pub fn interpolate_walk<E: EnvLookup>(
+    pub(in crate::runtime) fn interpolate_walk<E: EnvLookup>(
       v: &ConfigValue, env: &E, path: &mut Vec<PathSegment>, issues: &mut Vec<InterpolationIssue>, mut pos_vars: Option<&mut HashMap<Vec<PathSegment>, Vec<String>>>, depth: usize,
     ) -> ConfigValue {
       if depth >= MAX_INTERPOLATION_DEPTH {
@@ -487,27 +464,10 @@ pub mod include {
 
     /// Safely coerces a raw environment variable string into a `ConfigValue` scalar.
     pub fn coerce_env_scalar(raw: &str) -> ConfigValue {
-      match raw {
-        "" => ConfigValue::String(String::new()),
-        "~" | "null" | "Null" | "NULL" => ConfigValue::Null,
-        "true" | "True" | "TRUE" => ConfigValue::Bool(true),
-        "false" | "False" | "FALSE" => ConfigValue::Bool(false),
-        _ => {
-          if let Ok(n) = raw.parse::<i64>() {
-            return ConfigValue::Int(n);
-          }
-          if raw.contains(['.', 'e', 'E'])
-            && let Ok(f) = raw.parse::<f64>()
-            && f.is_finite()
-          {
-            return ConfigValue::Float(f);
-          }
-          ConfigValue::String(raw.to_owned())
-        }
-      }
+      if raw.is_empty() { ConfigValue::String(String::new()) } else { parse_scalar(raw, false) }
     }
 
-    pub fn find_decl_pos_path_mode(items: &[ConfigValue], target_id: &str, prefix: &[PathSegment], exact: bool) -> Option<Vec<PathSegment>> {
+    pub(in crate::runtime) fn find_decl_pos_path_mode(items: &[ConfigValue], target_id: &str, prefix: &[PathSegment], exact: bool) -> Option<Vec<PathSegment>> {
       for (idx, item) in items.iter().enumerate() {
         let mut cur = prefix.to_vec();
         cur.push(PathSegment::Index(idx));
@@ -571,7 +531,9 @@ pub mod include {
       }
     }
 
-    pub fn set_nested_value(root: &mut ConfigValue, segments: &[&str], value: ConfigValue, lowercase_new: bool, allow_array_index: bool, mut origins: Option<OriginTrack<'_>>) -> Option<Vec<String>> {
+    pub(in crate::runtime) fn set_nested_value(
+      root: &mut ConfigValue, segments: &[&str], value: ConfigValue, lowercase_new: bool, allow_array_index: bool, mut origins: Option<OriginTrack<'_>>,
+    ) -> Option<Vec<String>> {
       if segments.is_empty() {
         return None;
       }
@@ -678,7 +640,7 @@ pub mod include {
       applied
     }
 
-    pub fn apply_cli_overrides_to_items(
+    pub(in crate::runtime) fn apply_cli_overrides_to_items(
       items: &mut [ConfigValue], overrides: &[(String, String)], mut origins: Option<(&mut OriginMap, &mut OriginMap)>, parse_val: impl Fn(&str) -> ConfigValue,
     ) -> Vec<(String, String)> {
       if items.is_empty() || overrides.is_empty() {
@@ -772,7 +734,7 @@ pub mod include {
       pub struct DiffLeaf { path: String, positional_path: Vec<PathSegment>, value: ConfigValue }
     }
 
-    pub fn collect_diff_leaves(v: &ConfigValue, prefix: &str, pos: &mut Vec<PathSegment>, out: &mut Vec<DiffLeaf>) {
+    pub(in crate::runtime) fn collect_diff_leaves(v: &ConfigValue, prefix: &str, pos: &mut Vec<PathSegment>, out: &mut Vec<DiffLeaf>) {
       let next_p = |seg: &str| if prefix.is_empty() { seg.to_owned() } else { format!("{prefix}.{seg}") };
       match v {
         ConfigValue::Object(es) if !es.is_empty() => {
@@ -837,16 +799,21 @@ pub mod include {
       }
     }
 
-    pub fn resolve_core_scalar(s: &str) -> ConfigValue {
+    fn parse_scalar(s: &str, yaml_extras: bool) -> ConfigValue {
       match s {
         "" | "~" | "null" | "Null" | "NULL" => ConfigValue::Null,
         "true" | "True" | "TRUE" => ConfigValue::Bool(true),
         "false" | "False" | "FALSE" => ConfigValue::Bool(false),
-        ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" => ConfigValue::Float(f64::INFINITY),
-        "-.inf" | "-.Inf" | "-.INF" => ConfigValue::Float(f64::NEG_INFINITY),
-        ".nan" | ".NaN" | ".NAN" => ConfigValue::Float(f64::NAN),
+        ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" if yaml_extras => ConfigValue::Float(f64::INFINITY),
+        "-.inf" | "-.Inf" | "-.INF" if yaml_extras => ConfigValue::Float(f64::NEG_INFINITY),
+        ".nan" | ".NaN" | ".NAN" if yaml_extras => ConfigValue::Float(f64::NAN),
         _ => {
-          if let Some(v) = s.strip_prefix("0x").and_then(|h| i64::from_str_radix(h, 16).ok()).or_else(|| s.strip_prefix("0o").and_then(|o| i64::from_str_radix(o, 8).ok())).or_else(|| s.parse().ok()) {
+          let int_val = if yaml_extras {
+            s.strip_prefix("0x").and_then(|h| i64::from_str_radix(h, 16).ok()).or_else(|| s.strip_prefix("0o").and_then(|o| i64::from_str_radix(o, 8).ok())).or_else(|| s.parse().ok())
+          } else {
+            s.parse().ok()
+          };
+          if let Some(v) = int_val {
             return ConfigValue::Int(v);
           }
           if s.contains(['.', 'e', 'E'])
@@ -858,6 +825,10 @@ pub mod include {
           ConfigValue::String(s.to_owned())
         }
       }
+    }
+
+    pub fn resolve_core_scalar(s: &str) -> ConfigValue {
+      parse_scalar(s, true)
     }
 
     fn scalar_key(val: &ConfigValue) -> String {
@@ -1070,7 +1041,7 @@ pub mod include {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn format_yaml_errors(file: &str, errs: &[YamlError]) -> String {
+    pub(in crate::runtime) fn format_yaml_errors(file: &str, errs: &[YamlError]) -> String {
       errs.iter().map(|e| format!("{file}:{}:{}: {}", e.line, e.column, e.message)).collect::<Vec<_>>().join("; ")
     }
 
@@ -1275,10 +1246,10 @@ pub mod include {
       pub_structs! {
         pub struct ResolvedConfig { value: ConfigValue, mode: String, file_origins: OriginMap, env_origins: OriginMap }
       }
-      pub fn lookup_winning_file<'a>(file_origins: &'a OriginMap, pos_path: &[PathSegment]) -> &'a str {
+      pub(in crate::runtime) fn lookup_winning_file<'a>(file_origins: &'a OriginMap, pos_path: &[PathSegment]) -> &'a str {
         file_origins.get(pos_path).map_or("base", String::as_str)
       }
-      pub fn env_origins_for_path<'a>(env_origins: &'a OriginMap, pos_path: &[PathSegment]) -> Option<&'a str> {
+      pub(in crate::runtime) fn env_origins_for_path<'a>(env_origins: &'a OriginMap, pos_path: &[PathSegment]) -> Option<&'a str> {
         env_origins.get(pos_path).map(String::as_str)
       }
       fn format_path_segments(segs: &[PathSegment]) -> String {
@@ -1412,7 +1383,9 @@ pub mod include {
       }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    pub use sync_resolver::{ResolvedConfig, env_origins_for_path, lookup_winning_file, resolve_config_sync};
+    pub use sync_resolver::{ResolvedConfig, resolve_config_sync};
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::runtime) use sync_resolver::{env_origins_for_path, lookup_winning_file};
   }
   use cordis_core::{AggregateError, Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, Inject, RealmId, Service, lock::lock};
   use cordis_fs::{Fs, FsError, FsErrorCode, PathInput, WatchFilter, WatchOptions, Watcher};
@@ -1433,7 +1406,7 @@ pub mod include {
   pub fn group_members(value: &ConfigValue) -> Option<&[ConfigValue]> {
     (value.spec_name() == Some(GROUP_NAME)).then(|| value.get("config")?.as_array()).flatten()
   }
-  pub fn group_members_mut(value: &mut ConfigValue) -> Option<&mut Vec<ConfigValue>> {
+  pub(in crate::runtime) fn group_members_mut(value: &mut ConfigValue) -> Option<&mut Vec<ConfigValue>> {
     (value.spec_name() == Some(GROUP_NAME)).then(|| value.get_mut("config")?.as_array_mut()).flatten()
   }
   pub use cordis_package_wasm::wasm_policy::is_forbidden_native_extension as is_native_dynamic_library;
@@ -1445,7 +1418,9 @@ pub mod include {
     resolve_overlay_paths, validate_mode_name,
   };
   #[cfg(not(target_arch = "wasm32"))]
-  pub use parse::{DiffLeaf, ResolvedConfig, collect_diff_leaves, env_origins_for_path, format_yaml_errors, lookup_winning_file, resolve_config_sync};
+  pub use parse::{DiffLeaf, ResolvedConfig, resolve_config_sync};
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(in crate::runtime) use parse::{collect_diff_leaves, env_origins_for_path, format_yaml_errors, lookup_winning_file};
   use parse::{interpolate_env_items, parse_top_level_array};
   pub use wasm::decl_wasm_manifest_schema;
   #[cfg(not(target_arch = "wasm32"))]
@@ -1689,7 +1664,7 @@ pub mod include {
       self.apply_actions_inner(actions, None)
     }
 
-    pub fn apply_actions_with_config(&self, actions: &[GroupAction], next_config: Vec<ConfigValue>) -> Result<(), CoreError> {
+    pub(in crate::runtime) fn apply_actions_with_config(&self, actions: &[GroupAction], next_config: Vec<ConfigValue>) -> Result<(), CoreError> {
       self.apply_actions_inner(actions, Some(next_config))
     }
 
@@ -2433,8 +2408,9 @@ pub mod include {
     }
 
     async fn reconcile_items_async(&self, base_items: &[ConfigValue], overlay_layers: &[Vec<ConfigValue>], digest: Option<Blake3Hash>) -> Result<(), IncludeError> {
+      const MAX_RECONCILE_RETRIES: usize = 16;
       let st = &self.state;
-      loop {
+      for _ in 0..MAX_RECONCILE_RETRIES {
         let (revision, staged, components, wasm_ctx) = {
           let i = lock(&st.inner);
           if i.disposed {
@@ -2465,6 +2441,7 @@ pub mod include {
         }
         return Ok(());
       }
+      Err(IncludeError::InvalidConfig(format!("reconcile exceeded {MAX_RECONCILE_RETRIES} concurrent revision retries")))
     }
 
     async fn read_or_initial(&self, initial: Option<Vec<ConfigValue>>) -> Result<(), IncludeError> {
@@ -2632,9 +2609,9 @@ pub mod include {
   mod wasm {
     pub use crate::runtime::decl_support::decl::decl_wasm_manifest_schema;
     #[cfg(not(target_arch = "wasm32"))]
-    pub use crate::runtime::decl_support::decl::{
-      WasmPluginTable, WasmSpawnerState, lower_config_value_to_entries, parse_decl_wasm_manifest, prepare_wasm_decl as prepare_decl_raw, spawn_wasm_inner_fiber, validate_decl_wasm_config,
-    };
+    pub use crate::runtime::decl_support::decl::{WasmPluginTable, WasmSpawnerState, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::runtime) use crate::runtime::decl_support::decl::{prepare_wasm_decl as prepare_decl_raw, spawn_wasm_inner_fiber};
     #[cfg(not(target_arch = "wasm32"))]
     use crate::runtime::include::{ComponentMap, GROUP_NAME, GroupAction, HostError, decl_name, extract_group_items_slice, is_decl_disabled};
     #[cfg(not(target_arch = "wasm32"))]
@@ -2859,7 +2836,7 @@ pub mod diagnostics {
       self.checks.iter().any(|c| c.status == CheckStatus::Fail)
     }
 
-    pub fn counts(&self) -> (usize, usize, usize) {
+    pub(in crate::runtime) fn counts(&self) -> (usize, usize, usize) {
       self.checks.iter().fold((0, 0, 0), |(p, w, f), c| match c.status {
         CheckStatus::Pass => (p + 1, w, f),
         CheckStatus::Warn => (p, w + 1, f),
@@ -2885,7 +2862,7 @@ pub mod diagnostics {
   }
 
   #[cfg(not(target_arch = "wasm32"))]
-  pub fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue {
+  pub(in crate::runtime) fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue {
     if reveal {
       return v.clone();
     }
@@ -2979,7 +2956,7 @@ pub mod diagnostics {
   }
 
   #[cfg(not(target_arch = "wasm32"))]
-  pub fn build_env_doctor_check(result: Result<&CliEnvResult, &EnvError>) -> DoctorCheck {
+  pub(in crate::runtime) fn build_env_doctor_check(result: Result<&CliEnvResult, &EnvError>) -> DoctorCheck {
     use CheckStatus::*;
     let (st, msg) = match result {
       Err(e) => (Fail, format!("failed to load .env files: {e}")),
@@ -3660,7 +3637,7 @@ pub mod diagnostics {
         let schema: SchemaType = serde_json::from_slice(&bytes).map_err(|e| format!("invalid SchemaType JSON {schema_path}: {e}"))?;
         run_schema_for_type(&schema, path.file_stem().and_then(|s| s.to_str()), None, out_path)
       }
-      pub fn default_manifest_output_path(input: &Path) -> PathBuf {
+      pub(in crate::runtime) fn default_manifest_output_path(input: &Path) -> PathBuf {
         let s = input.to_string_lossy();
         PathBuf::from(format!("{}.manifest", s.strip_suffix(".manifest.json").or_else(|| s.strip_suffix(".json")).unwrap_or(&s)))
       }
@@ -3825,7 +3802,7 @@ pub mod worker {
       }
 
       impl WorkerExitStatus {
-        pub fn resolved_exit_code(&self, ensure_non_zero: bool) -> i32 {
+        pub(in crate::runtime) fn resolved_exit_code(&self, ensure_non_zero: bool) -> i32 {
           let c = self.code.or_else(|| self.signal.map(SignalKind::exit_code)).unwrap_or(1);
           if ensure_non_zero && c == 0 { 1 } else { c }
         }
@@ -3845,7 +3822,7 @@ pub mod worker {
         pub fn new(config: DaemonConfig) -> Self {
           Self { config, crash_timestamps: VecDeque::new() }
         }
-        pub fn set_config(&mut self, config: DaemonConfig) {
+        pub(in crate::runtime) fn set_config(&mut self, config: DaemonConfig) {
           self.config = config;
         }
         ref_getters! { crash_count -> usize : |s| s.crash_timestamps.len(); }
@@ -4327,11 +4304,11 @@ pub mod worker {
       }
 
       #[cfg(feature = "server")]
-      pub fn parse_server_config_value(v: &ConfigValue) -> Result<cordis_server::ServerConfig, String> {
+      pub(in crate::runtime) fn parse_server_config_value(v: &ConfigValue) -> Result<cordis_server::ServerConfig, String> {
         decode_cv(v)
       }
       #[cfg(feature = "http")]
-      pub fn parse_http_config_value(v: &ConfigValue) -> Result<HttpConfig, String> {
+      pub(in crate::runtime) fn parse_http_config_value(v: &ConfigValue) -> Result<HttpConfig, String> {
         decode_cv(v)
       }
       pub fn parse_env_config_value(v: &ConfigValue) -> Result<EnvConfig, String> {
@@ -4429,7 +4406,7 @@ pub mod worker {
         }))
       }
 
-      pub fn register_wasm_rpc_bridges(
+      pub(in crate::runtime) fn register_wasm_rpc_bridges(
         ctx: &Context, logger: &Logger, env_allow: &[String], initial_env: Option<Arc<BTreeMap<String, String>>>, allow_loopback_http: bool,
       ) -> Result<RegisteredWasmBridges, CoreError> {
         let allow: HashSet<String> = env_allow.iter().map(|k| k.trim()).filter(|k| !k.is_empty()).map(ToOwned::to_owned).collect();
@@ -5243,7 +5220,7 @@ pub mod decl_support {
         }
         self.deadline = Some((now + self.window).min(first + self.max_wait));
       }
-      pub fn mark_overflow(&mut self, now: Instant) {
+      pub(in crate::runtime) fn mark_overflow(&mut self, now: Instant) {
         let first = *self.first_event_at.get_or_insert(now);
         self.overflowed = true;
         self.deadline = Some((now + self.window).min(first + self.max_wait));
@@ -5371,7 +5348,7 @@ pub mod decl_support {
           }),
         )
       }
-      pub fn snapshot_unified_ledger(&self, root_cache: Option<Arc<std::sync::RwLock<cordis_template::TemplateCache>>>) -> Option<cordis_integrity::IntegrityLedger> {
+      pub(in crate::runtime) fn snapshot_unified_ledger(&self, root_cache: Option<Arc<std::sync::RwLock<cordis_template::TemplateCache>>>) -> Option<cordis_integrity::IntegrityLedger> {
         let (active, archived) = {
           let st = lock(&self.state);
           (st.entries.values().cloned().collect::<Vec<_>>(), st.archived_ledger.clone())
@@ -5420,15 +5397,15 @@ pub mod decl_support {
       }
     }
 
-    pub fn deserialize_config_value<T: serde::de::DeserializeOwned>(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Result<T, serde_json::Error> {
+    pub(in crate::runtime) fn deserialize_config_value<T: serde::de::DeserializeOwned>(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Result<T, serde_json::Error> {
       serde_json::from_value(config_value_to_json(v, normalize_keys, skip_null_fields))
     }
 
-    pub fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, serde_json::Error> {
+    pub(in crate::runtime) fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, serde_json::Error> {
       deserialize_config_value(v, true, false)
     }
 
-    pub fn normalize_key(k: &str) -> std::borrow::Cow<'_, str> {
+    pub(in crate::runtime) fn normalize_key(k: &str) -> std::borrow::Cow<'_, str> {
       if !k.bytes().any(|b| b.is_ascii_uppercase()) {
         return std::borrow::Cow::Borrowed(k);
       }
@@ -6005,7 +5982,7 @@ pub mod decl_support {
       pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
         lock(&self.inner).ledger.verify()
       }
-      pub fn ledger_snapshot(&self) -> IntegrityLedger {
+      pub(in crate::runtime) fn ledger_snapshot(&self) -> IntegrityLedger {
         lock(&self.inner).ledger.clone()
       }
       pub fn all(&self) -> Vec<ActiveWasmPlugin> {
@@ -6018,12 +5995,12 @@ pub mod decl_support {
         let canon = std::fs::canonicalize(path).ok()?;
         lock(&self.inner).by_path.get(&canon).map(|(p, _)| p.clone())
       }
-      pub fn remove_by_fiber(&self, fiber_id: u64) -> Option<ActiveWasmPlugin> {
+      pub(in crate::runtime) fn remove_by_fiber(&self, fiber_id: u64) -> Option<ActiveWasmPlugin> {
         let mut st = lock(&self.inner);
         let p = st.by_fiber.remove(&fiber_id)?;
         st.evict(&p)
       }
-      pub fn record_for_fiber(&self, fiber_id: u64, plugin: ActiveWasmPlugin) {
+      pub(in crate::runtime) fn record_for_fiber(&self, fiber_id: u64, plugin: ActiveWasmPlugin) {
         let mut st = lock(&self.inner);
         let path = plugin.path.clone();
         let rec = (path.to_string_lossy().into_owned(), plugin.digest, plugin.signer_key_id);
@@ -6055,7 +6032,7 @@ pub mod decl_support {
       })
     }
 
-    pub fn resolve_confined_wasm_path(spec: &str, base_dir: Option<&Path>) -> Result<PathBuf, String> {
+    pub(in crate::runtime) fn resolve_confined_wasm_path(spec: &str, base_dir: Option<&Path>) -> Result<PathBuf, String> {
       let clean = strip_query_and_fragment(spec).trim();
       let Some(base) = base_dir else {
         return if clean.starts_with("file://") {
@@ -6130,7 +6107,7 @@ pub mod decl_support {
       Ok(manifest)
     }
 
-    pub fn prepare_wasm_decl(
+    pub(in crate::runtime) fn prepare_wasm_decl(
       decl: &ConfigValue, name: &str, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, preloaded_manifests: &HashMap<String, WasmPluginManifest>,
     ) -> Result<(PathBuf, WasmPluginManifest), (&'static str, String)> {
       let path = resolve_confined_wasm_path(name, base_dir).map_err(|e| herr("WASM_PATH_OUTSIDE_BASE_DIR", e))?;
@@ -6328,7 +6305,9 @@ pub mod decl_support {
       Ok(TemplateInterceptMeta { namespace: Some(ns.to_owned()) })
     }
 
-    pub fn walk_config_objects<'a, E>(v: &'a ConfigValue, extra_keys: &[&str], visit: &mut impl FnMut(&'a ConfigValue, &'a cordis_spec::ConfigObject, bool) -> Result<(), E>) -> Result<(), E> {
+    pub(in crate::runtime) fn walk_config_objects<'a, E>(
+      v: &'a ConfigValue, extra_keys: &[&str], visit: &mut impl FnMut(&'a ConfigValue, &'a cordis_spec::ConfigObject, bool) -> Result<(), E>,
+    ) -> Result<(), E> {
       fn inner<'a, E>(v: &'a ConfigValue, extra_keys: &[&str], anc_disabled: bool, visit: &mut impl FnMut(&'a ConfigValue, &'a cordis_spec::ConfigObject, bool) -> Result<(), E>) -> Result<(), E> {
         match v {
           ConfigValue::Array(xs) => xs.iter().try_for_each(|i| inner(i, extra_keys, anc_disabled, visit)),
@@ -6372,7 +6351,9 @@ pub mod decl_support {
       Ok(m)
     }
 
-    pub fn load_verified_sidecar(cfg_dir: &Path, canon_cfg_dir: Option<&Path>, raw: &str, trust_store: Option<&cordis_package_wasm::TrustStore>, max_wasm_bytes: usize) -> Option<WasmPluginManifest> {
+    pub(in crate::runtime) fn load_verified_sidecar(
+      cfg_dir: &Path, canon_cfg_dir: Option<&Path>, raw: &str, trust_store: Option<&cordis_package_wasm::TrustStore>, max_wasm_bytes: usize,
+    ) -> Option<WasmPluginManifest> {
       let store = trust_store?;
       let canon_dir = canon_cfg_dir?;
       let wp = cordis_fs::resolve_relative_path(cfg_dir, raw);
@@ -6396,7 +6377,7 @@ pub mod decl_support {
       Some(sidecar)
     }
 
-    pub fn collect_verified_sidecars(
+    pub(in crate::runtime) fn collect_verified_sidecars(
       wasm_plugins: &[String], cfg_dir: &Path, effective_tree: &[ConfigValue], trust_store: Option<&cordis_package_wasm::TrustStore>, max_wasm_bytes: usize,
     ) -> Vec<(Option<String>, WasmPluginManifest)> {
       if trust_store.is_none() {
@@ -6433,7 +6414,7 @@ pub mod decl_support {
       verified
     }
 
-    pub fn resolve_worker_wasm_profile(
+    pub(in crate::runtime) fn resolve_worker_wasm_profile(
       explicit: Option<cordis_package_wasm::WasmResourceProfile>, effective_tree: &[ConfigValue], wasm_manifests: &HashMap<String, WasmPluginManifest>,
       verified_sidecars: &[(Option<String>, WasmPluginManifest)],
     ) -> cordis_package_wasm::WasmResourceProfile {
@@ -6544,7 +6525,7 @@ pub mod decl_support {
       Ok(cordis_package_wasm::WasmCapabilityCeilingPolicy::per_plugin(ceilings))
     }
 
-    pub fn build_cli_wasm_inserts(
+    pub(in crate::runtime) fn build_cli_wasm_inserts(
       wasm_plugins: &[String], wasm_manifests: &[String], wasm_inject: &[String], base_dir: &Path, cfg_dir: &Path,
     ) -> Result<(Vec<ConfigValue>, HashMap<String, WasmPluginManifest>), String> {
       let mut manifests = Vec::with_capacity(wasm_manifests.len());
@@ -6649,7 +6630,9 @@ pub mod decl_support {
       Ok((inserts, typed_manifests))
     }
 
-    pub fn spawn_wasm_inner_fiber(inner_ctx: &cordis_core::Context, decl: &ConfigValue, name: &str, decl_inject: Inject, wasm: &WasmSpawnerState) -> Result<cordis_core::Fiber, CoreError> {
+    pub(in crate::runtime) fn spawn_wasm_inner_fiber(
+      inner_ctx: &cordis_core::Context, decl: &ConfigValue, name: &str, decl_inject: Inject, wasm: &WasmSpawnerState,
+    ) -> Result<cordis_core::Fiber, CoreError> {
       use cordis_core::{EffectOutput, FiberOptions};
       use cordis_package_wasm::{CompileOptions, ComponentOptions, WasmPluginAbiVersion, WasmPluginConfig, WasmSource};
       let loader = wasm.loader()?;
@@ -6851,7 +6834,7 @@ pub mod decl_support {
       let _ = path;
       Ok(())
     }
-    pub fn decode_secret_key(b: &Zeroizing<Vec<u8>>, p: &Path) -> Result<MlDsa65SecretKey, String> {
+    pub(in crate::runtime) fn decode_secret_key(b: &Zeroizing<Vec<u8>>, p: &Path) -> Result<MlDsa65SecretKey, String> {
       if b.len() == ML_DSA_65_SECRET_KEY_LEN {
         return MlDsa65SecretKey::try_from_slice(b).map_err(|e| format!("invalid raw secret key: {e}"));
       }
@@ -6888,7 +6871,7 @@ pub mod decl_support {
       }
       Ok(())
     }
-    pub fn write_file_atomic_with_mode(p: &Path, b: &[u8], mode: u32, lbl: &str, force: bool) -> std::result::Result<(), String> {
+    pub(in crate::runtime) fn write_file_atomic_with_mode(p: &Path, b: &[u8], mode: u32, lbl: &str, force: bool) -> std::result::Result<(), String> {
       use std::io::ErrorKind;
       ensure_parent(p)?;
       match std::fs::symlink_metadata(p) {

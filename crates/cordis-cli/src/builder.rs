@@ -1,23 +1,5 @@
 //! Native WASM plugin builder, dev watch loop, and automatic WASM/CSS hot reload (HMR).
 
-macro_rules! pub_structs {
-  ($($(#[$m:meta])* pub struct $n:ident { $($(#[$fm:meta])* $f:ident : $t:ty),* $(,)? })*) => {
-    $($(#[$m])* pub struct $n { $($(#[$fm])* pub $f: $t),* })*
-  };
-}
-macro_rules! priv_structs {
-  ($($(#[$m:meta])* $vis:vis struct $n:ident { $($(#[$fm:meta])* $fvis:vis $f:ident : $t:ty),* $(,)? })*) => {
-    $($(#[$m])* $vis struct $n { $($(#[$fm])* $fvis $f: $t),* })*
-  };
-}
-macro_rules! impl_err {
-  ($ty:ty, $s:ident => { $($pat:pat => $fmt:expr),* $(,)? }) => {
-    impl std::fmt::Display for $ty {
-      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { let $s = self; match $s { $($pat => $fmt(f)),* } }
-    }
-    impl std::error::Error for $ty {}
-  };
-}
 #[cfg(feature = "hmr")]
 pub mod hmr {
   //! Automatic WASM plugin and CSS stylesheet hot reload for Cordis.
@@ -159,7 +141,7 @@ pub mod hmr {
       Template(PathBuf),
     }
 
-    type Binding = (Arc<Watcher>, Box<dyn FnOnce() + Send>);
+    type Binding = (Arc<Watcher>, Option<PathBuf>, Box<dyn FnOnce() + Send>);
     type DebounceSlot = (mpsc::Sender<Change>, Arc<AtomicBool>, JoinHandle<()>);
 
     #[cfg(feature = "template")]
@@ -184,11 +166,11 @@ pub mod hmr {
     }
 
     #[cfg(feature = "template")]
-    fn watcher_roots(watcher: &Watcher) -> (PathBuf, PathBuf) {
+    fn watcher_roots(watcher: &Watcher, cached_canon: Option<&Path>) -> (PathBuf, PathBuf) {
       match watcher.url().to_file_path() {
         Ok(p) => {
           let raw = normalize_watch_path(&p);
-          let canonical = std::fs::canonicalize(&raw).map(|c| normalize_watch_path(&c)).unwrap_or_else(|_| raw.clone());
+          let canonical = cached_canon.map(normalize_watch_path).unwrap_or_else(|| std::fs::canonicalize(&raw).map(|c| normalize_watch_path(&c)).unwrap_or_else(|_| raw.clone()));
           (raw, canonical)
         }
         Err(()) => {
@@ -236,7 +218,7 @@ pub mod hmr {
           }
         }
         let watches = std::mem::take(&mut *lock(&self.watches));
-        for (w, unsub) in watches {
+        for (w, _, unsub) in watches {
           unsub();
           w.dispose();
         }
@@ -418,6 +400,7 @@ pub mod hmr {
       fn finish_watch_dir(&self, watcher: Arc<Watcher>, root: Option<PathBuf>) -> Arc<Watcher> {
         let (tx, overflow) = self.ensure_debounce_sender();
         let weak = Arc::downgrade(&self.inner);
+        let closure_root = root.clone();
         let unsub = watcher.on_change(move |url| {
           let Some(inner) = weak.upgrade() else { return };
           if url.scheme() != "file" {
@@ -440,7 +423,7 @@ pub mod hmr {
           }
           let c = canon(&p);
           let ch = if is_css_path(&c.to_string_lossy()) {
-            let rel = root.as_deref().and_then(|r| c.strip_prefix(r).ok()).unwrap_or_else(|| c.file_name().map(Path::new).unwrap_or(&c));
+            let rel = closure_root.as_deref().and_then(|r| c.strip_prefix(r).ok()).unwrap_or_else(|| c.file_name().map(Path::new).unwrap_or(&c));
             let href = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
             Change::Css(c, href)
           } else if is_sig {
@@ -456,7 +439,7 @@ pub mod hmr {
             overflow.store(true, Ordering::Release);
           }
         });
-        lock(&self.inner.watches).push((Arc::clone(&watcher), unsub));
+        lock(&self.inner.watches).push((Arc::clone(&watcher), root, unsub));
         #[cfg(feature = "template")]
         {
           if let Some(tpl_svc) = self.inner.ctx.get_service::<cordis_template::TemplateService>() {
@@ -488,7 +471,9 @@ pub mod hmr {
       #[cfg(feature = "template")]
       fn template_invalidation_listener(&self, watcher: &Watcher) -> cordis_template::InvalidationListener {
         let (tx, overflow) = self.ensure_debounce_sender();
-        let (raw_root, canonical_root) = watcher_roots(watcher);
+        let wptr = std::ptr::from_ref(watcher) as usize;
+        let cached = lock(&self.inner.watches).iter().find(|(w, _, _)| Arc::as_ptr(w) as usize == wptr).and_then(|(_, r, _)| r.clone());
+        let (raw_root, canonical_root) = watcher_roots(watcher, cached.as_deref());
         Arc::new(move |inv| {
           let norm_path = normalize_watch_path(&inv.path);
           let rel = norm_path.strip_prefix(&canonical_root).or_else(|_| norm_path.strip_prefix(&raw_root)).unwrap_or(&norm_path);
@@ -505,24 +490,19 @@ pub mod hmr {
       }
 
       #[cfg(feature = "template")]
-      fn insert_template_watcher_into_tracked(&self, cache_key: usize, watcher: &Arc<Watcher>, cache: TemplateCacheArc, stale: &mut Vec<cordis_template::TemplateWatcher>) {
-        let watcher_key = Arc::as_ptr(watcher) as usize;
-        let tw = cordis_template::TemplateWatcher::attach(Arc::clone(watcher), cache, Some(self.template_invalidation_listener(watcher)));
-        let mut map = lock(&self.inner.template_caches);
-        if let Some(entry) = map.get_mut(&cache_key) {
-          if let Some(prev) = entry.watchers.insert(watcher_key, tw) {
-            stale.push(prev);
-          }
-        } else {
-          stale.push(tw);
-        }
-      }
-
-      #[cfg(feature = "template")]
       fn attach_template_watchers(&self, items: impl IntoIterator<Item = (usize, Arc<Watcher>, TemplateCacheArc)>) {
         let mut stale = Vec::new();
         for (cache_key, watcher, cache) in items {
-          self.insert_template_watcher_into_tracked(cache_key, &watcher, cache, &mut stale);
+          let watcher_key = Arc::as_ptr(&watcher) as usize;
+          let tw = cordis_template::TemplateWatcher::attach(Arc::clone(&watcher), cache, Some(self.template_invalidation_listener(&watcher)));
+          let mut map = lock(&self.inner.template_caches);
+          if let Some(entry) = map.get_mut(&cache_key) {
+            if let Some(prev) = entry.watchers.insert(watcher_key, tw) {
+              stale.push(prev);
+            }
+          } else {
+            stale.push(tw);
+          }
         }
         stale.iter().for_each(cordis_template::TemplateWatcher::dispose);
       }
@@ -555,7 +535,7 @@ pub mod hmr {
           return;
         }
         let existing: HashSet<usize> = lock(&self.inner.template_caches).get(&ckey).map(|e| e.watchers.keys().copied().collect()).unwrap_or_default();
-        let watchers: Vec<Arc<Watcher>> = lock(&self.inner.watches).iter().filter(|(w, _)| !existing.contains(&(Arc::as_ptr(w) as usize))).map(|(w, _)| Arc::clone(w)).collect();
+        let watchers: Vec<Arc<Watcher>> = lock(&self.inner.watches).iter().filter(|(w, _, _)| !existing.contains(&(Arc::as_ptr(w) as usize))).map(|(w, _, _)| Arc::clone(w)).collect();
         self.attach_template_watchers(watchers.into_iter().map(|w| (ckey, w, Arc::clone(&cache))));
       }
 
@@ -754,10 +734,10 @@ pub mod hmr {
           }
           Err(er) => return err(ReloadErrorPhase::Compile, er.to_string(), vec![]),
         };
-        if let Err(er) = comps.try_replace(&e.component, new_comp.clone()) {
-          return err(ReloadErrorPhase::Compile, er.to_string(), vec![]);
-        }
-        let fibers = comps.get(&new_comp).map(|r| r.fibers()).unwrap_or_default();
+        let fibers = match comps.try_replace(&e.component, new_comp.clone()) {
+          Ok(fibers) => fibers,
+          Err(er) => return err(ReloadErrorPhase::Compile, er.to_string(), vec![]),
+        };
         let snaps = join_all(fibers.iter().map(|f| f.settle())).await;
         let (mut ids, mut msgs) = (Vec::new(), Vec::new());
         for (f, s) in fibers.iter().zip(snaps) {
@@ -1390,12 +1370,14 @@ mod build_impl {
     bins
   }
 
-  pub fn matches_source_watch_path_with_filters(rel_path: &str, tc: PluginToolchain, extra_ext: &[String], extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> bool {
+  fn allowed_watch_rel(rel_path: &str, extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> Option<String> {
     let norm = rel_path.replace('\\', "/");
     let t = norm.trim_start_matches("./").trim_start_matches('/');
-    if t.is_empty() || t.split('/').any(|s| DEFAULT_IGNORED_WATCH_DIRS.contains(&s) || extra_ignore.contains(s)) || ignore_matcher.is_some_and(|m| m.is_match(t)) {
-      return false;
-    }
+    (!t.is_empty() && !t.split('/').any(|s| DEFAULT_IGNORED_WATCH_DIRS.contains(&s) || extra_ignore.contains(s)) && !ignore_matcher.is_some_and(|m| m.is_match(t))).then(|| t.to_owned())
+  }
+
+  pub fn matches_source_watch_path_with_filters(rel_path: &str, tc: PluginToolchain, extra_ext: &[String], extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> bool {
+    let Some(t) = allowed_watch_rel(rel_path, extra_ignore, ignore_matcher) else { return false };
     let (names, exts): (&[&str], &[&str]) = match tc {
       PluginToolchain::Rust => (&["Cargo.toml", "Cargo.lock"], &["rs", "toml", "wit"]),
       PluginToolchain::Auto => (
@@ -1403,7 +1385,7 @@ mod build_impl {
         &["rs", "toml", "wit", "go", "py", "c", "h", "cc", "cpp", "cxx", "hpp", "zig", "ts", "mts", "cts", "js", "mjs", "cjs", "wat", "json", "yaml", "yml"],
       ),
     };
-    let p = Path::new(t);
+    let p = Path::new(&t);
     if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| names.contains(&n)) {
       return true;
     }
@@ -1413,16 +1395,10 @@ mod build_impl {
       .is_some_and(|ext| exts.contains(&ext.as_str()) || extra_ext.iter().any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(&ext)))
   }
 
-  pub fn try_source_watch_filter(tc: PluginToolchain, extra_ext: Vec<String>, extra_ignore: HashSet<String>, watch_ignore: &[String]) -> Result<WatchFilter> {
+  fn try_source_watch_filter(tc: PluginToolchain, extra_ext: Vec<String>, extra_ignore: HashSet<String>, watch_ignore: &[String]) -> Result<WatchFilter> {
     let m = (!watch_ignore.is_empty()).then(|| GlobMatcher::try_new(watch_ignore).map_err(|e| bctx("invalid watch_ignore glob", e))).transpose()?;
     Ok(WatchFilter::Predicate(Arc::new(move |rel: &str, is_dir: bool| {
-      if is_dir {
-        let norm = rel.replace('\\', "/");
-        let t = norm.trim_start_matches("./").trim_start_matches('/');
-        !t.is_empty() && !t.split('/').any(|s| DEFAULT_IGNORED_WATCH_DIRS.contains(&s) || extra_ignore.contains(s)) && !m.as_ref().is_some_and(|g| g.is_match(t))
-      } else {
-        matches_source_watch_path_with_filters(rel, tc, &extra_ext, &extra_ignore, m.as_ref())
-      }
+      if is_dir { allowed_watch_rel(rel, &extra_ignore, m.as_ref()).is_some() } else { matches_source_watch_path_with_filters(rel, tc, &extra_ext, &extra_ignore, m.as_ref()) }
     })))
   }
 
@@ -1661,7 +1637,7 @@ mod build_impl {
     write_file_atomic(dest, bytes, "wasm artifact").map_err(bmsg)
   }
 
-  pub fn atomic_write_wasm_signature(dest: &Path, env: &WasmSignedEnvelope) -> Result<PathBuf> {
+  fn atomic_write_wasm_signature(dest: &Path, env: &WasmSignedEnvelope) -> Result<PathBuf> {
     let sp = wasm_signature_sidecar_path(dest);
     write_file_atomic(&sp, &encode_wasm_envelope(env).map_err(bmsg)?, "wasm signature").map_err(bmsg)?;
     Ok(sp)
@@ -1721,7 +1697,7 @@ mod build_impl {
     build_single_plugin_with_timeout(spec, cli_key, env_map, DEFAULT_BUILD_CMD_TIMEOUT, MAX_CMD_OUTPUT_BYTES).await
   }
 
-  pub async fn build_single_plugin_with_timeout(
+  async fn build_single_plugin_with_timeout(
     spec: &ResolvedPluginBuild, cli_key: Option<Arc<MlDsa65SecretKey>>, env_map: Option<&BTreeMap<String, String>>, cmd_timeout: Duration, max_output_bytes: usize,
   ) -> Result<PluginBuildSuccess> {
     let start = Instant::now();
@@ -1946,7 +1922,7 @@ mod build_impl {
     }
   }
 
-  pub fn format_build_summary_json(sum: &BuildSummary) -> Result<String> {
+  fn format_build_summary_json(sum: &BuildSummary) -> Result<String> {
     #[derive(serde::Serialize)]
     #[serde(tag = "status", rename_all = "lowercase")]
     enum Outcome<'a> {
@@ -1997,11 +1973,7 @@ mod build_impl {
 
   pub async fn run_build(opts: &BuildOptions, env_map: &BTreeMap<String, String>) -> Result<i32> {
     let env = load_env_async(&opts.path, &opts.env, env_map).await?;
-    run_build_with_cli_env(opts, &env, opts.env.env_prefix.as_deref(), &opts.config_overrides).await
-  }
-
-  pub async fn run_build_with_cli_env(opts: &BuildOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)]) -> Result<i32> {
-    run_build_with_cli_env_and_output(opts, env, env_prefix, config_overrides, CliOutputOptions::default()).await
+    run_build_with_cli_env_and_output(opts, &env, opts.env.env_prefix.as_deref(), &opts.config_overrides, CliOutputOptions::default()).await
   }
 
   pub async fn run_build_with_cli_env_and_output(opts: &BuildOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)], output: CliOutputOptions) -> Result<i32> {
@@ -2027,10 +1999,6 @@ mod build_impl {
       print_build_summary_with_output(&sum, output);
     }
     Ok(i32::from(!sum.all_succeeded()))
-  }
-
-  pub async fn run_dev_with_cli_env(opts: DevOptions, env: &CliEnvResult) -> Result<i32> {
-    run_dev_with_cli_env_and_output(opts, env, CliOutputOptions::default()).await
   }
 
   pub async fn run_dev_with_cli_env_and_output(opts: DevOptions, env: &CliEnvResult, output: CliOutputOptions) -> Result<i32> {
@@ -2208,7 +2176,7 @@ mod build_impl {
     run_dev_with_shutdown_and_cli_env_and_output(opts, env, CliOutputOptions::default(), shutdown).await
   }
 
-  pub async fn run_dev_with_shutdown_and_cli_env_and_output(mut opts: DevOptions, env: &CliEnvResult, output: CliOutputOptions, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
+  async fn run_dev_with_shutdown_and_cli_env_and_output(mut opts: DevOptions, env: &CliEnvResult, output: CliOutputOptions, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
     #[cfg(not(feature = "hmr"))]
     if opts.hmr_port_explicit {
       return Err(bmsg(format!("`--hmr-port {}` requires the `hmr` feature, which is not enabled in this build; rebuild with `--features hmr` or `--features full-services`", opts.hmr_port)));
