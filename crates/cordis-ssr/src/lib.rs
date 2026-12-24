@@ -25,6 +25,84 @@ pub fn is_valid_http_field_value(value: &str) -> bool {
   value.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
 }
 
+fn cmp_ascii_lower(cand: &str, input: &str) -> core::cmp::Ordering {
+  for (&a, &b) in cand.as_bytes().iter().zip(input.as_bytes()) {
+    match a.cmp(&b.to_ascii_lowercase()) {
+      core::cmp::Ordering::Equal => {}
+      ord => return ord,
+    }
+  }
+  cand.len().cmp(&input.len())
+}
+
+fn lookup_sorted(s: &str, allowed: &[&'static str]) -> Option<&'static str> {
+  allowed.binary_search_by(|cand| cmp_ascii_lower(cand, s)).ok().map(|i| allowed[i])
+}
+
+fn is_protocol_relative(t: &str) -> bool {
+  let mut b = t.bytes().filter(|c| !matches!(c, b'\t' | b'\n' | b'\r'));
+  matches!((b.next(), b.next()), (Some(b'/' | b'\\'), Some(b'/' | b'\\')))
+}
+
+fn is_same_origin_path(url: &str) -> bool {
+  url.starts_with('/') && !url.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'\\') && !is_protocol_relative(url)
+}
+
+fn allowlisted_preload_as(as_type: &str) -> Option<&'static str> {
+  const ALLOWED: &[&str] = &["audio", "fetch", "font", "image", "style", "track", "video"];
+  lookup_sorted(as_type, ALLOWED)
+}
+
+fn allowlisted_crossorigin(co: &str) -> Option<&'static str> {
+  const ALLOWED: &[&str] = &["", "anonymous", "use-credentials"];
+  lookup_sorted(co, ALLOWED)
+}
+
+fn is_valid_link_header_target(url: &str) -> bool {
+  is_same_origin_path(url) && is_valid_http_field_value(url) && !url.bytes().any(|b| matches!(b, b'<' | b'>' | b',' | b';' | b'"'))
+}
+
+/// Formats an RFC 8288 HTTP `Link` preload header value for a same-origin stylesheet, modulepreload, or preload asset.
+///
+/// Rejects unsafe, cross-origin, protocol-relative, or header-injectable target URLs and non-allowlisted parameters.
+pub fn format_link_header(href: &str, rel: &str, as_type: Option<&str>, crossorigin: Option<&str>) -> Option<String> {
+  let href = href.trim();
+  if !is_valid_link_header_target(href) {
+    return None;
+  }
+  let rel = rel.trim();
+  let (out_rel, out_as) = if rel.eq_ignore_ascii_case("stylesheet") {
+    ("preload", Some("style"))
+  } else if rel.eq_ignore_ascii_case("modulepreload") {
+    ("modulepreload", None)
+  } else if rel.eq_ignore_ascii_case("preload") {
+    ("preload", Some(allowlisted_preload_as(as_type?.trim())?))
+  } else {
+    return None;
+  };
+  let out_co = match crossorigin {
+    None => None,
+    Some(co) => Some(allowlisted_crossorigin(co.trim())?),
+  };
+  let mut out = String::with_capacity(href.len() + 32);
+  out.push('<');
+  out.push_str(href);
+  out.push_str(">; rel=");
+  out.push_str(out_rel);
+  if let Some(a) = out_as {
+    out.push_str("; as=");
+    out.push_str(a);
+  }
+  if let Some(co) = out_co {
+    out.push_str("; crossorigin");
+    if !co.is_empty() {
+      out.push('=');
+      out.push_str(co);
+    }
+  }
+  Some(out)
+}
+
 pub const DEFAULT_MAX_JSON_DEPTH: usize = 128;
 
 /// Dynamic template value with bounded binary `postcard` and optional JSON serialization.
@@ -209,6 +287,14 @@ impl HeadElement {
       Self::Preload { href, as_type, crossorigin } => href.len().saturating_add(as_type.len()).saturating_add(crossorigin.as_deref().map_or(0, str::len)),
     }
   }
+  /// Formats this head element as an RFC 8288 HTTP `Link` preload header value when applicable and safe.
+  pub fn to_link_header(&self) -> Option<String> {
+    match self {
+      Self::Link { rel, href } => format_link_header(href, rel, None, None),
+      Self::Preload { href, as_type, crossorigin } => format_link_header(href, "preload", Some(as_type), crossorigin.as_deref()),
+      _ => None,
+    }
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,7 +376,10 @@ pub use runtime::*;
 
 #[cfg(feature = "runtime")]
 mod runtime {
-  use super::{FragmentBody, FragmentResponse, HeadElement, HtmlNode};
+  use super::{
+    FragmentBody, FragmentResponse, HeadElement, HtmlNode, allowlisted_crossorigin, allowlisted_preload_as, format_link_header, is_protocol_relative, is_same_origin_path, is_valid_http_field_value,
+    is_valid_http_token, lookup_sorted,
+  };
   #[cfg(not(target_arch = "wasm32"))]
   use base64::engine::general_purpose::URL_SAFE_NO_PAD;
   use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -327,7 +416,7 @@ mod runtime {
   pub const DEFAULT_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
   const CLOSING_TAIL: &str = "</body></html>";
   const SWAP_RUNTIME_BODY: &str = "window.$cordisRC=(function(){var hk;function k(e){var n=e.tagName;if(n==='TITLE')return 't';if(n==='META'){if(e.hasAttribute('charset'))return 'mc';var a=e.getAttribute('name');if(a!==null)return 'mn:'+a.toLowerCase();a=e.getAttribute('property');if(a!==null)return 'mp:'+a.toLowerCase();a=e.getAttribute('http-equiv');if(a!==null)return 'mh:'+a.toLowerCase();}if(n==='LINK'){var r=(e.getAttribute('rel')||'').toLowerCase();if(r==='canonical')return 'lc';var u=e.getAttribute('href');if(u!==null){if(r==='stylesheet')return 'e:s:'+u;if(r==='modulepreload')return 'e:m:'+u;if(r==='preload'){var t=e.getAttribute('as');return 'e:p:'+(t===null?'0':'1'+t.toLowerCase())+'\\x00'+u;}}}return '';}function mh(h){if(!document.head)return;if(!hk){hk=Object.create(null);for(var c=document.head.firstElementChild;c;c=c.nextElementSibling){var y=k(c);if(y)hk[y]=c;}}while(h.content.firstChild){var n=h.content.firstChild;if(n.nodeType===1){var y=k(n);if(y){if(y.slice(0,2)==='e:'&&hk[y]){n.remove();continue;}var ex=hk[y];if(ex&&ex.parentNode){ex.replaceWith(n);hk[y]=n;continue;}hk[y]=n;}}document.head.appendChild(n);}h.remove();}return function(i){var h=document.getElementById('cordis-head-'+i);if(h)mh(h);var t=document.getElementById('cordis-c-'+i),s=document.getElementById('cordis-s-'+i);if(t&&s){var end='/cordis-s-'+i,a=document.activeElement,f=false,n=s.nextSibling;while(n){if(n.nodeType===8&&n.nodeValue===end){n.remove();break;}if(a&&(n===a||(n.contains&&n.contains(a))))f=true;var nx=n.nextSibling;n.remove();n=nx;}var al=!!t.content.querySelector('[role=\"alert\"]'),e=null,fb=false;if(f){e=t.content.querySelector('a[href],button:not([disabled]),input:not([disabled]):not([type=\"hidden\"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])');if(!e){e=t.content.firstElementChild;fb=true;}}s.replaceWith(t.content);t.remove();if(e){if(fb)e.setAttribute('tabindex','-1');if(e.focus)e.focus({preventScroll:true});}if(!al&&document.body){var lr=document.getElementById('cordis-live');if(!lr){lr=document.createElement('div');lr.id='cordis-live';lr.setAttribute('role','status');lr.setAttribute('aria-live','polite');lr.setAttribute('aria-atomic','true');lr.style.cssText='position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap';document.body.appendChild(lr);}lr.textContent='';setTimeout(function(){lr.textContent='Content updated';},0);}}if(document.currentScript)document.currentScript.remove();};})();if(document.currentScript)document.currentScript.remove();";
-  const ISLAND_RUNTIME_BODY: &str = "if(!customElements.get('cordis-island')){(function(){var q=Object.create(null);function enq(n,e){var s=q[n];if(!s)q[n]=s=new Set();s.add(e);e._p=n;}function deq(e){var n=e._p;if(n){var s=q[n];if(s){s.delete(e);if(!s.size)delete q[n];}e._p=null;}}function fl(n){var s=q[n];if(!s)return;delete q[n];s.forEach(function(e){e._p=null;if(e.isConnected)e._y();});}function wrap(r){return typeof Proxy==='function'?new Proxy(r,{set:function(t,k,v){t[k]=v;if(typeof v==='function')fl(k);return true;}}):r;}var b0=window.$cordisIslands;window.$cordisIslands=wrap(b0&&typeof b0==='object'?b0:Object.create(null));window.$cordisRegisterIsland=function(n,fn){var r=window.$cordisIslands;if(!r||typeof r!=='object')r=window.$cordisIslands=wrap(Object.create(null));r[n]=fn;if(typeof fn==='function')fl(n);};if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',function(){var r=window.$cordisIslands;if(!r)return;var ks=Object.keys(q);for(var i=0;i<ks.length;i++){var k=ks[i];if(Object.prototype.hasOwnProperty.call(r,k)&&typeof r[k]==='function')fl(k);}},{once:true});customElements.define('cordis-island',class extends HTMLElement{connectedCallback(){if(this._h)return;this._x();deq(this);var t=this,c=t.getAttribute('data-cordis-client')||'load';if(c==='idle'){if(window.requestIdleCallback){var i=requestIdleCallback(function(){t._y();});t._c=function(){cancelIdleCallback(i);};}else{var i=setTimeout(function(){t._y();},1);t._c=function(){clearTimeout(i);};}}else if(c==='visible'){if(window.IntersectionObserver){var mg=t.getAttribute('data-cordis-margin');var o=new IntersectionObserver(function(es){for(var i=0;i<es.length;i++)if(es[i].isIntersecting){t._y();break;}},mg?{rootMargin:mg}:undefined);o.observe(t);t._c=function(){o.disconnect();};}else t._y();}else if(c==='media'){var mq=t.getAttribute('data-cordis-media');if(mq&&window.matchMedia){var m=matchMedia(mq);if(m.matches)t._y();else{var f=function(e){if(e.matches)t._y();};m.addEventListener('change',f);t._c=function(){m.removeEventListener('change',f);};}}else t._y();}else t._y();}disconnectedCallback(){this._x();deq(this);}_x(){if(this._c){this._c();this._c=null;}}_y(){if(this._h)return;this._x();var n=this.getAttribute('data-cordis-island'),r=window.$cordisIslands,fn=n&&r&&Object.prototype.hasOwnProperty.call(r,n)&&r[n];if(typeof fn==='function'){deq(this);if(!this.isConnected)return;this._h=1;var p=this.getAttribute('data-cordis-props'),b;if(p){var s=atob(p);b=new Uint8Array(s.length);for(var i=0;i<s.length;i++)b[i]=s.charCodeAt(i);}else b=new Uint8Array(0);fn(this,b,{client:this.getAttribute('data-cordis-client'),media:this.getAttribute('data-cordis-media'),only:this.getAttribute('data-cordis-only'),margin:this.getAttribute('data-cordis-margin')});}else if(n&&this.isConnected)enq(n,this);}});})();}document.currentScript&&document.currentScript.remove();";
+  const ISLAND_RUNTIME_BODY: &str = "if(!customElements.get('cordis-island')){(function(){var q=Object.create(null);function ev(e,t,d){try{e.dispatchEvent(new CustomEvent(t,{bubbles:true,detail:d}));}catch(_){}}function enq(n,e){var s=q[n];if(!s)q[n]=s=new Set();s.add(e);e._p=n;}function deq(e){var n=e._p;if(n){var s=q[n];if(s){s.delete(e);if(!s.size)delete q[n];}e._p=null;}}function fl(n){var s=q[n];if(!s)return;delete q[n];s.forEach(function(e){e._p=null;if(e.isConnected)e._y();});}function wrap(r){return typeof Proxy==='function'?new Proxy(r,{set:function(t,k,v){t[k]=v;if(typeof v==='function')fl(k);return true;}}):r;}var b0=window.$cordisIslands;window.$cordisIslands=wrap(b0&&typeof b0==='object'?b0:Object.create(null));window.$cordisRegisterIsland=function(n,fn){var r=window.$cordisIslands;if(!r||typeof r!=='object')r=window.$cordisIslands=wrap(Object.create(null));r[n]=fn;if(typeof fn==='function')fl(n);};if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',function(){var r=window.$cordisIslands;if(!r)return;var ks=Object.keys(q);for(var i=0;i<ks.length;i++){var k=ks[i];if(Object.prototype.hasOwnProperty.call(r,k)&&typeof r[k]==='function')fl(k);}},{once:true});customElements.define('cordis-island',class extends HTMLElement{connectedCallback(){if(this._h)return;this._x();deq(this);var t=this,c=t.getAttribute('data-cordis-client')||'load';if(c==='idle'){if(window.requestIdleCallback){var i=requestIdleCallback(function(){t._y();});t._c=function(){cancelIdleCallback(i);};}else{var i=setTimeout(function(){t._y();},1);t._c=function(){clearTimeout(i);};}}else if(c==='visible'){if(window.IntersectionObserver){var mg=t.getAttribute('data-cordis-margin');var o=new IntersectionObserver(function(es){for(var i=0;i<es.length;i++)if(es[i].isIntersecting){t._y();break;}},mg?{rootMargin:mg}:undefined);o.observe(t);t._c=function(){o.disconnect();};}else t._y();}else if(c==='media'){var mq=t.getAttribute('data-cordis-media');if(mq&&window.matchMedia){var m=matchMedia(mq);if(m.matches)t._y();else{var f=function(e){if(e.matches)t._y();};m.addEventListener('change',f);t._c=function(){m.removeEventListener('change',f);};}}else t._y();}else t._y();}disconnectedCallback(){this._x();deq(this);}_x(){if(this._c){this._c();this._c=null;}}_y(){if(this._h)return;this._x();var e=this,n=e.getAttribute('data-cordis-island'),r=window.$cordisIslands,fn=n&&r&&Object.prototype.hasOwnProperty.call(r,n)&&r[n];if(typeof fn==='function'){deq(e);if(!e.isConnected)return;e._h=1;try{var p=e.getAttribute('data-cordis-props'),b;if(p){var s=atob(p);b=new Uint8Array(s.length);for(var i=0;i<s.length;i++)b[i]=s.charCodeAt(i);}else b=new Uint8Array(0);var res=fn(e,b,{client:e.getAttribute('data-cordis-client'),media:e.getAttribute('data-cordis-media'),only:e.getAttribute('data-cordis-only'),margin:e.getAttribute('data-cordis-margin')});if(res&&typeof res.then==='function')res.then(function(){ev(e,'cordis:hydrate',{name:n});},function(err){ev(e,'cordis:hydrate-error',{name:n,error:err});});else ev(e,'cordis:hydrate',{name:n});}catch(err){ev(e,'cordis:hydrate-error',{name:n,error:err});}}else if(n&&e.isConnected)enq(n,e);}});})();}document.currentScript&&document.currentScript.remove();";
 
   fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -515,6 +604,35 @@ mod runtime {
       _ => None,
     }
   }
+  fn html_node_to_link_header(node: &Html) -> Option<String> {
+    let Html::Element(tag, attrs, _) = node else { return None };
+    if !tag.eq_ignore_ascii_case("link") {
+      return None;
+    }
+    let attr = |t| attrs.iter().find_map(|(k, v)| k.eq_ignore_ascii_case(t).then_some(v.as_ref()));
+    format_link_header(attr("href")?, attr("rel")?, attr("as"), attr("crossorigin"))
+  }
+  fn collect_link_headers_from_nodes(nodes: &[Html], seen: &mut HashSet<String>, mut on_header: impl FnMut(String)) {
+    let mut stack: Vec<(usize, &Html)> = nodes.iter().rev().map(|n| (0, n)).collect();
+    while let Some((depth, node)) = stack.pop() {
+      match node {
+        Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(v.iter().rev().map(|c| (depth + 1, c))),
+        _ => {
+          if let Some(hdr) = html_node_to_link_header(node)
+            && seen.insert(hdr.clone())
+          {
+            on_header(hdr);
+          }
+        }
+      }
+    }
+  }
+  /// Collects deduplicated RFC 8288 HTTP `Link` preload header values from head HTML nodes.
+  pub fn collect_html_link_headers(nodes: &[Html]) -> Vec<String> {
+    let (mut seen, mut out) = (HashSet::new(), Vec::new());
+    collect_link_headers_from_nodes(nodes, &mut seen, |hdr| out.push(hdr));
+    out
+  }
   #[derive(Default)]
   struct HeadCollector(Vec<Html>, HashMap<HeadKey, usize>);
   impl HeadCollector {
@@ -541,6 +659,13 @@ mod runtime {
               }
             },
           }
+        }
+      }
+    }
+    fn record_emit_once(&self, em: &mut HashSet<HeadKey>) {
+      for k in self.1.keys() {
+        if k.emit_once() {
+          em.insert(k.clone());
         }
       }
     }
@@ -610,6 +735,10 @@ mod runtime {
         }
       }
       c.0
+    }
+    /// Collects deduplicated RFC 8288 HTTP `Link` preload header values from synchronous head hooks.
+    pub fn collect_link_headers(&self, info: &PageInfo) -> Vec<String> {
+      collect_html_link_headers(&self.collect(info))
     }
     pub async fn collect_async_with_options(&self, info: &PageInfo, opts: &RenderOptions) -> Result<Vec<Html>, SsrError> {
       let futs: Vec<_> = self
@@ -1016,6 +1145,7 @@ mod runtime {
     pub max_suspense_boundaries: Option<usize>,
     pub error_fallback: Option<ErrorFallback>,
     pub response: ResponseMeta,
+    pub emit_link_headers: bool,
   }
   impl fmt::Debug for RenderOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1030,6 +1160,7 @@ mod runtime {
         .field("max_suspense_boundaries", &self.max_suspense_boundaries)
         .field("error_fallback", &self.error_fallback.as_ref().map(|_| "<fn>"))
         .field("response", &self.response)
+        .field("emit_link_headers", &self.emit_link_headers)
         .finish()
     }
   }
@@ -1046,6 +1177,7 @@ mod runtime {
         max_suspense_boundaries: Some(DEFAULT_MAX_SUSPENSE_BOUNDARIES),
         error_fallback: None,
         response: ResponseMeta::new(),
+        emit_link_headers: true,
       }
     }
   }
@@ -1079,6 +1211,10 @@ mod runtime {
     }
     pub fn with_response_meta(mut self, response: ResponseMeta) -> Self {
       self.response = response;
+      self
+    }
+    pub fn with_emit_link_headers(mut self, emit: bool) -> Self {
+      self.emit_link_headers = emit;
       self
     }
     pub fn try_for_request_with<F>(&self, gen_nonce: F) -> Result<Self, SsrError>
@@ -1221,10 +1357,8 @@ mod runtime {
       Self { base_bytes, max_bytes, max_suspense, err: None }
     }
     fn check_bytes(&mut self, current_out_len: usize) -> bool {
-      if let Some(max) = self.max_bytes
-        && self.base_bytes.saturating_add(current_out_len) > max
-      {
-        self.err = Some(SsrError::Limit(format!("max output bytes ({max}) exceeded")));
+      if let Err(e) = check_max_bytes(self.base_bytes.saturating_add(current_out_len), self.max_bytes) {
+        self.err = Some(e);
         return false;
       }
       true
@@ -1303,8 +1437,7 @@ mod runtime {
     }
   }
   fn is_rawtext_or_rcdata_tag(tag: &str) -> bool {
-    const TAGS: [&str; 8] = ["title", "textarea", "script", "style", "xmp", "iframe", "noembed", "noframes"];
-    TAGS.iter().any(|&t| tag.eq_ignore_ascii_case(t))
+    RAW_TAGS.iter().any(|&t| tag.eq_ignore_ascii_case(t))
   }
   fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, mut tmpl: Option<&mut TemplateScanState>, mut mode: Mode<'_>, has_island: &mut bool, budget: &mut WalkBudget) {
     let mut rawtext_depth = 0usize;
@@ -1484,6 +1617,18 @@ mod runtime {
     }
     out.push('>');
   }
+  fn write_script(out: &mut String, nonce: Option<&str>, body: &str) {
+    write_script_open(out, nonce);
+    out.extend([body, "</script>"]);
+  }
+  fn check_max_bytes(total: usize, max_bytes: Option<usize>) -> Result<(), SsrError> {
+    if let Some(max) = max_bytes
+      && total > max
+    {
+      return Err(SsrError::Limit(format!("max output bytes ({max}) exceeded")));
+    }
+    Ok(())
+  }
   fn maybe_append_island_runtime(html: &mut String, has_island: bool, nonce: Option<&str>, policy: NoncePolicy) -> Result<(), SsrError> {
     if !has_island {
       return Ok(());
@@ -1493,8 +1638,10 @@ mod runtime {
     if tail {
       html.truncate(html.len() - CLOSING_TAIL.len());
     }
-    write_script_open(html, nonce);
-    html.extend([ISLAND_RUNTIME_BODY, "</script>", if tail { CLOSING_TAIL } else { "" }]);
+    write_script(html, nonce, ISLAND_RUNTIME_BODY);
+    if tail {
+      html.push_str(CLOSING_TAIL);
+    }
     Ok(())
   }
   fn write_template<I>(id_attr: impl fmt::Display, nodes: I, head: Option<&mut HeadState>, out: &mut String, p: Option<&mut Pend>, has_island: &mut bool, budget: &mut WalkBudget)
@@ -1517,7 +1664,14 @@ mod runtime {
     nid: u64,
     inf: InFlight,
     err_fbs: HashMap<u64, Html>,
+    em: HashSet<HeadKey>,
+    emitted_links: HashSet<String>,
     island_emitted: bool,
+    swap_emitted: bool,
+    nonce: Option<String>,
+    nonce_policy: NoncePolicy,
+    emit_link_headers: bool,
+    response: ResponseMeta,
     to: To,
     mode: ErrorMode,
     fb: Option<ErrorFallback>,
@@ -1529,6 +1683,10 @@ mod runtime {
     fn new(opts: &RenderOptions, nid: u64, island_emitted: bool) -> Self {
       Self {
         nid,
+        nonce: opts.nonce.clone(),
+        nonce_policy: opts.nonce_policy,
+        emit_link_headers: opts.emit_link_headers,
+        response: opts.response.clone(),
         to: make_to(opts),
         mode: opts.error_mode,
         fb: opts.error_fallback.clone(),
@@ -1541,14 +1699,20 @@ mod runtime {
     fn budget(&self, extra_base: usize) -> WalkBudget {
       WalkBudget::new(self.emitted_bytes.saturating_add(extra_base), self.max_output_bytes, self.max_suspense_boundaries)
     }
+    fn check_total(&self, total: usize) -> Result<(), SsrError> {
+      check_max_bytes(total, self.max_output_bytes)
+    }
     fn account_bytes(&mut self, n: usize) -> Result<(), SsrError> {
       self.emitted_bytes = self.emitted_bytes.saturating_add(n);
-      if let Some(max) = self.max_output_bytes
-        && self.emitted_bytes > max
-      {
-        return Err(SsrError::Limit(format!("max output bytes ({max}) exceeded")));
+      self.check_total(self.emitted_bytes)
+    }
+    fn synthesize_links(&mut self, nodes: &[Html]) {
+      if !self.emit_link_headers {
+        return;
       }
-      Ok(())
+      collect_link_headers_from_nodes(nodes, &mut self.emitted_links, |hdr| {
+        let _ = self.response.append_header("link", hdr);
+      });
     }
     fn spawn(&mut self, ps: Vec<PendItem>, mut act: Option<&mut BTreeSet<u64>>) {
       let to = self.to;
@@ -1572,7 +1736,6 @@ mod runtime {
     tail: Option<String>,
     open: String,
     act: BTreeSet<u64>,
-    em: HashSet<HeadKey>,
     core: StreamCore,
   }
   impl OooState {
@@ -1582,7 +1745,7 @@ mod runtime {
       if budget.err.is_some() {
         return;
       }
-      let nodes = hs.hoisted.filter_emit_once(&mut self.em);
+      let nodes = hs.hoisted.filter_emit_once(&mut self.core.em);
       if !nodes.is_empty() {
         write_template(format_args!("id=\"cordis-head-{id}\""), nodes, None, out, p, &mut has_island, budget);
         if budget.err.is_some() {
@@ -1611,7 +1774,9 @@ mod runtime {
     if let Some(e) = budget.err.take() {
       return Box::pin(iter(Some(Err(e))));
     }
-    let em: HashSet<HeadKey> = hs.hoisted.1.keys().filter(|k| k.emit_once()).cloned().collect();
+    let mut core = StreamCore::new(&opts, 0, has_island);
+    hs.hoisted.record_emit_once(&mut core.em);
+    core.synthesize_links(&hs.hoisted.0);
     let mut head_html = String::new();
     budget.base_bytes = hs.pre.as_ref().map_or(0, String::len).saturating_add(shell.len());
     walk_v(hs.hoisted.0, &mut head_html, None, None, Some(&mut pend), &mut has_island, &mut budget);
@@ -1619,15 +1784,15 @@ mod runtime {
       return Box::pin(iter(Some(Err(e))));
     }
     let (pending, nid) = pend;
+    core.nid = nid;
+    core.island_emitted = has_island;
     if pending.is_empty() {
       let mut init = assemble_head(hs.pre, head_html, shell, 0);
       if let Err(e) = maybe_append_island_runtime(&mut init, has_island, opts.nonce.as_deref(), opts.nonce_policy) {
         return Box::pin(iter(Some(Err(e))));
       }
-      if let Some(max) = opts.max_output_bytes
-        && init.len() > max
-      {
-        return Box::pin(iter(Some(Err(SsrError::Limit(format!("max output bytes ({max}) exceeded"))))));
+      if let Err(e) = check_max_bytes(init.len(), opts.max_output_bytes) {
+        return Box::pin(iter(Some(Err(e))));
       }
       return Box::pin(iter((!init.is_empty()).then_some(Ok(init))));
     }
@@ -1644,11 +1809,10 @@ mod runtime {
     if has_island {
       init.extend([open.as_str(), ISLAND_RUNTIME_BODY, "</script>"]);
     }
-    let mut core = StreamCore::new(&opts, nid, has_island);
     if let Err(e) = core.account_bytes(init.len()) {
       return Box::pin(iter(Some(Err(e))));
     }
-    let mut st = OooState { queued: (!init.is_empty()).then_some(Ok(init)), tail, open, act: BTreeSet::new(), em, core };
+    let mut st = OooState { queued: (!init.is_empty()).then_some(Ok(init)), tail, open, act: BTreeSet::new(), core };
     st.core.spawn(pending, Some(&mut st.act));
     Box::pin(unfold(st, |mut s| async move {
       if let Some(r) = s.queued.take() {
@@ -1705,23 +1869,27 @@ mod runtime {
     q: VecDeque<Seg>,
     out: String,
     hs: HeadState,
-    em: HashSet<HeadKey>,
     flushed: bool,
-    swap_emitted: bool,
     next_head_id: u64,
     has_island: bool,
-    nonce: Option<String>,
-    nonce_policy: NoncePolicy,
     core: StreamCore,
     ready: HashMap<u64, Result<Vec<Seg>, SsrError>>,
     limit_err: Option<SsrError>,
   }
   impl InOrderState {
     fn from_html(html: Html, opts: &RenderOptions) -> Self {
-      let mut state =
-        Self { out: String::with_capacity(initial_capacity(&html)), nonce: opts.nonce.clone(), nonce_policy: opts.nonce_policy, core: StreamCore::new(opts, 0, false), ..Self::default() };
+      let mut state = Self { out: String::with_capacity(initial_capacity(&html)), core: StreamCore::new(opts, 0, false), ..Self::default() };
       match state.walk(html, 0) {
-        Ok(segs) => state.q = VecDeque::from(segs),
+        Ok(segs) => {
+          if state.core.emit_link_headers {
+            for seg in &segs {
+              if let Seg::Head(v) | Seg::HeadTag(_, v) = seg {
+                state.core.synthesize_links(v);
+              }
+            }
+          }
+          state.q = VecDeque::from(segs);
+        }
         Err(e) => state.limit_err = Some(e),
       }
       state
@@ -1741,11 +1909,7 @@ mod runtime {
       Ok(segs)
     }
     fn check_output_limit(&self, out_len: usize) -> Option<SsrError> {
-      self
-        .core
-        .max_output_bytes
-        .filter(|&max| self.core.emitted_bytes.saturating_add(out_len).saturating_add(self.hs.pre.as_ref().map_or(0, String::len)) > max)
-        .map(|max| SsrError::Limit(format!("max output bytes ({max}) exceeded")))
+      self.core.check_total(self.core.emitted_bytes.saturating_add(out_len).saturating_add(self.hs.pre.as_ref().map_or(0, String::len))).err()
     }
     fn drain_queue(&mut self, q: &mut VecDeque<Seg>, out: &mut String, hoist_head: bool) -> DrainStop {
       if let Some(e) = self.limit_err.take() {
@@ -1764,9 +1928,9 @@ mod runtime {
             } else {
               let mut hc = HeadCollector::default();
               hc.extend(v);
-              let nodes = hc.filter_emit_once(&mut self.em);
+              let nodes = hc.filter_emit_once(&mut self.core.em);
               if !nodes.is_empty() {
-                let nonce = match require_script_nonce(self.nonce.as_deref(), self.nonce_policy) {
+                let nonce = match require_script_nonce(self.core.nonce.as_deref(), self.core.nonce_policy) {
                   Ok(n) => n,
                   Err(e) => return DrainStop::FatalErr(e),
                 };
@@ -1777,10 +1941,9 @@ mod runtime {
                 if let Some(le) = budget.err.take() {
                   return DrainStop::FatalErr(le);
                 }
-                if !self.swap_emitted {
-                  self.swap_emitted = true;
-                  write_script_open(out, nonce);
-                  out.extend([SWAP_RUNTIME_BODY, "</script>"]);
+                if !self.core.swap_emitted {
+                  self.core.swap_emitted = true;
+                  write_script(out, nonce, SWAP_RUNTIME_BODY);
                 }
                 write_script_open(out, nonce);
                 let _ = write!(out, "$cordisRC({hid})</script>");
@@ -1863,12 +2026,9 @@ mod runtime {
       }
     }
     async fn flush_head(&mut self, is_final: bool) -> Result<Option<String>, SsrError> {
-      for k in self.hs.hoisted.1.keys() {
-        if k.emit_once() {
-          self.em.insert(k.clone());
-        }
-      }
+      self.hs.hoisted.record_emit_once(&mut self.core.em);
       let (nodes, pre) = (std::mem::take(&mut self.hs.hoisted).0, self.hs.pre.take());
+      self.core.synthesize_links(&nodes);
       let mut head_html = String::new();
       if !nodes.is_empty() {
         let extra = pre.as_ref().map_or(0, String::len).saturating_add(self.out.len());
@@ -1878,7 +2038,7 @@ mod runtime {
       let mut chunk = (pre.is_some() || !self.out.is_empty() || !head_html.is_empty()).then(|| assemble_head(pre, head_html, std::mem::take(&mut self.out), 0));
       if is_final && self.has_island && !self.core.island_emitted {
         self.core.island_emitted = true;
-        maybe_append_island_runtime(chunk.get_or_insert_with(String::new), true, self.nonce.as_deref(), self.nonce_policy)?;
+        maybe_append_island_runtime(chunk.get_or_insert_with(String::new), true, self.core.nonce.as_deref(), self.core.nonce_policy)?;
       }
       if let Some(ref c) = chunk {
         self.core.account_bytes(c.len())?;
@@ -1960,14 +2120,6 @@ mod runtime {
     Box::pin(render_stream_with_options(html, options).map(move |r| r.map(Bytes::from).map_err(&map_err)))
   }
 
-  #[inline]
-  fn is_valid_http_token(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
-  }
-  #[inline]
-  fn is_valid_http_field_value(value: &str) -> bool {
-    value.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
-  }
   fn lower_ascii<'a>(s: &str, buf: &'a mut [u8; 16]) -> Option<&'a [u8]> {
     let b = s.as_bytes();
     (b.len() <= 16).then(|| {
@@ -1997,12 +2149,6 @@ mod runtime {
   }
   fn is_tag_boundary(s: &str, n: usize, allow_eof: bool) -> bool {
     s.as_bytes().get(n).map_or(allow_eof, |&c| is_boundary_byte(c))
-  }
-
-  fn lookup_sorted(s: &str, allowed: &[&'static str]) -> Option<&'static str> {
-    let mut buf = [0; 16];
-    let low = lower_ascii(s, &mut buf)?;
-    allowed.binary_search_by(|cand| cand.as_bytes().cmp(low)).ok().map(|i| allowed[i])
   }
   fn allowlisted_fragment_tag(tag: &str) -> Option<&'static str> {
     const ALLOWED: &[&str] = &[
@@ -2049,9 +2195,6 @@ mod runtime {
       return None;
     }
     PREFIXES.iter().any(|&p| has_ascii_prefix(t, p) && is_meta_key_suffix_valid(&t[p.len()..])).then_some(t)
-  }
-  fn is_same_origin_path(url: &str) -> bool {
-    url.starts_with('/') && !url.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'\\') && !is_protocol_relative(url)
   }
   fn is_http_or_https_url(url: &str) -> bool {
     (has_ascii_prefix(url, b"https://") || has_ascii_prefix(url, b"http://")) && !url.bytes().any(|b| b <= 0x20 || b == 0x7F)
@@ -2196,22 +2339,15 @@ mod runtime {
   }
   fn allowlisted_http_equiv(directive: &str) -> Option<&'static str> {
     const ALLOWED: &[&str] = &["content-language", "x-dns-prefetch-control", "x-ua-compatible"];
-    ALLOWED.iter().copied().find(|&cand| directive.eq_ignore_ascii_case(cand))
-  }
-  fn allowlisted_preload_as(as_type: &str) -> Option<&'static str> {
-    const ALLOWED: &[&str] = &["audio", "fetch", "font", "image", "style", "track", "video"];
-    lookup_sorted(as_type, ALLOWED)
-  }
-  fn allowlisted_crossorigin(co: &str) -> Option<&'static str> {
-    const ALLOWED: &[&str] = &["", "anonymous", "use-credentials"];
-    lookup_sorted(co, ALLOWED)
+    lookup_sorted(directive, ALLOWED)
   }
   pub fn is_blocked_fragment_id(val: &str) -> bool {
     const BLOCKED_DOM_GLOBALS: &[&str] = &[
-      "__proto__", "activeelement", "array", "body", "boolean", "caches", "constructor", "cookie", "crypto", "currentscript", "customelements", "defaultview", "document", "domain", "eval", "fetch",
-      "forms", "frames", "function", "hasownproperty", "head", "history", "images", "implementation", "indexeddb", "links", "localstorage", "location", "map", "navigator", "number", "object",
-      "opener", "parent", "promise", "prototype", "proxy", "referrer", "reflect", "screen", "scripts", "self", "sessionstorage", "set", "string", "stylesheets", "symbol", "title", "top", "tostring",
-      "url", "valueof", "window",
+      "__proto__", "activeelement", "addeventlistener", "array", "atob", "body", "boolean", "caches", "cancelidlecallback", "cleartimeout", "constructor", "cookie", "createelement", "crypto",
+      "currentscript", "customelements", "defaultview", "document", "domain", "eval", "fetch", "forms", "frames", "function", "getelementbyid", "hasownproperty", "head", "history", "images",
+      "implementation", "indexeddb", "intersectionobserver", "links", "localstorage", "location", "map", "matchmedia", "navigator", "number", "object", "opener", "parent", "promise", "prototype",
+      "proxy", "readystate", "referrer", "reflect", "requestidlecallback", "screen", "scripts", "self", "sessionstorage", "set", "settimeout", "string", "stylesheets", "symbol", "title", "top",
+      "tostring", "url", "valueof", "window",
     ];
     let t = val.trim();
     t.is_empty() || has_ascii_prefix(t, b"cordis-") || has_ascii_prefix(t, b"$cordis") || t.eq_ignore_ascii_case("cordis") || lookup_sorted(t, BLOCKED_DOM_GLOBALS).is_some()
@@ -2454,6 +2590,25 @@ mod runtime {
     } else {
       st
     }
+  }
+  enum TagStop {
+    Gt(usize, bool),
+    Quote(usize, u8),
+    Lt(usize),
+    Eof,
+  }
+  fn scan_tag_unquoted(b: &[u8], mut i: usize, st: &mut u8, stop_on_lt: bool) -> TagStop {
+    while i < b.len() {
+      match b[i] {
+        b'>' => return TagStop::Gt(i, *st == 6),
+        b'<' if stop_on_lt => return TagStop::Lt(i),
+        b'/' if *st <= 3 => *st = 6,
+        c @ (b'"' | b'\'') if *st == 4 => return TagStop::Quote(i, c),
+        c => *st = step_tag_attr_state(*st, c),
+      }
+      i += 1;
+    }
+    TagStop::Eof
   }
   fn match_tag_prefix(cand: &[u8], pre: &[u8], tag: &[u8]) -> Option<bool> {
     let total = pre.len() + tag.len();
@@ -2776,39 +2931,29 @@ mod runtime {
             let Some(n) = self.scan_lt(s, i + rel, out) else { return };
             i = n;
           }
-          ScanMode::Tag(mut st, 0, p) => {
-            let start_i = i;
-            while i < b.len() {
-              match b[i] {
-                b'>' => {
-                  out.push_str(&s[start_i..=i]);
-                  self.finish_tag(p, st == 6);
-                  i += 1;
-                  break;
-                }
-                b'<' => {
-                  out.push_str(&s[start_i..i]);
-                  self.mode = ScanMode::Tag(if st == 6 { 1 } else { st }, 0, p);
-                  let Some(n) = self.scan_lt(s, i, out) else { return };
-                  i = n;
-                  break;
-                }
-                b'/' if st <= 3 => st = 6,
-                c @ (b'"' | b'\'') if st == 4 => {
-                  out.push_str(&s[start_i..=i]);
-                  self.mode = ScanMode::Tag(1, c, p);
-                  i += 1;
-                  break;
-                }
-                c => st = step_tag_attr_state(st, c),
-              }
-              i += 1;
-              if i == b.len() {
-                out.push_str(&s[start_i..i]);
-                self.mode = ScanMode::Tag(st, 0, p);
-              }
+          ScanMode::Tag(mut st, 0, p) => match scan_tag_unquoted(b, i, &mut st, true) {
+            TagStop::Gt(pos, self_closing) => {
+              out.push_str(&s[i..=pos]);
+              self.finish_tag(p, self_closing);
+              i = pos + 1;
             }
-          }
+            TagStop::Lt(pos) => {
+              out.push_str(&s[i..pos]);
+              self.mode = ScanMode::Tag(if st == 6 { 1 } else { st }, 0, p);
+              let Some(n) = self.scan_lt(s, pos, out) else { return };
+              i = n;
+            }
+            TagStop::Quote(pos, c) => {
+              out.push_str(&s[i..=pos]);
+              self.mode = ScanMode::Tag(1, c, p);
+              i = pos + 1;
+            }
+            TagStop::Eof => {
+              out.push_str(&s[i..]);
+              self.mode = ScanMode::Tag(st, 0, p);
+              return;
+            }
+          },
           ScanMode::Tag(_, q, _) => {
             let Some(n) = self.step_delim(s, i, q, out) else { return };
             i = n;
@@ -2822,10 +2967,6 @@ mod runtime {
     }
   }
 
-  fn is_protocol_relative(t: &str) -> bool {
-    let mut b = t.bytes().filter(|c| !matches!(c, b'\t' | b'\n' | b'\r'));
-    matches!((b.next(), b.next()), (Some(b'/' | b'\\'), Some(b'/' | b'\\')))
-  }
   fn sanitize_url_slice(url: &str) -> &str {
     let t = url.trim_start_matches(|c: char| (c as u32) <= 0x20);
     if is_protocol_relative(t) || t.find([':', '/', '?', '#']).is_some_and(|i| t.as_bytes()[i] == b':' && !is_safe_url_scheme(&t[..i])) { "about:blank" } else { t }
@@ -2903,25 +3044,19 @@ mod runtime {
   /// Scans an HTML start-tag header starting immediately after `<`.
   pub fn scan_tag_open(s: &str) -> Option<(&str, &str, bool)> {
     let (b, mut p, mut st) = (s.as_bytes(), 0, 0u8);
-    while p < b.len() {
-      match b[p] {
-        b'>' => return Some((&s[..p], &s[p + 1..], false)),
-        b'/' if st <= 3 => {
-          if b.get(p + 1) == Some(&b'>') {
-            return Some((&s[..p], &s[p + 2..], true));
-          }
+    loop {
+      match scan_tag_unquoted(b, p, &mut st, false) {
+        TagStop::Gt(pos, self_closing) => {
+          let end = if self_closing { pos - 1 } else { pos };
+          return Some((&s[..end], &s[pos + 1..], self_closing));
+        }
+        TagStop::Quote(pos, c) => {
+          p = pos + memchr(c, &b[pos + 1..])? + 2;
           st = 1;
         }
-        c @ (b'"' | b'\'') if st == 4 => {
-          p += memchr(c, &b[p + 1..])? + 2;
-          st = 1;
-          continue;
-        }
-        c => st = step_tag_attr_state(st, c),
+        TagStop::Lt(_) | TagStop::Eof => return None,
       }
-      p += 1;
     }
-    None
   }
 
   fn scan_gt_state(b: &[u8], mut step_gt: impl FnMut(&[u8]) -> bool) -> Option<usize> {

@@ -3084,3 +3084,31 @@ async fn server_mount_offloads_resolve_and_render_off_async_worker() {
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[test]
+fn compact_bounded_cache_eviction_and_hmr_reverse_dependency_invalidation() {
+  let svc = TemplateService::with_config(TemplateConfig { max_artifacts: 4, ..TemplateConfig::default() });
+  svc.register_template("leaf.cordis", "<span>leaf-v1</span>").unwrap();
+  svc.register_template("mid.cordis", "---\nimport Leaf from \"./leaf.cordis\";\n---\n<section><Leaf /></section>").unwrap();
+  svc.register_template("root.cordis", "---\nimport Mid from \"./mid.cordis\";\n---\n<main><Mid /></main>").unwrap();
+
+  // Render root -> mid -> leaf, populating transitive resolved graph and marking all 3 hot.
+  let v1 = svc.render("root.cordis", &props([])).unwrap();
+  assert_eq!(v1.html, "<main><section><span>leaf-v1</span></section></main>");
+
+  // Churn cold extra templates while keeping root hot: bounded cap holds and hot graph survives.
+  for i in 0..8 {
+    let path = format!("extra_{i}.cordis");
+    svc.register_template(&path, &format!("<p>extra-{i}</p>")).unwrap();
+    assert!(svc.cache().read().unwrap().artifact_count() <= 4);
+    assert_eq!(svc.render("root.cordis", &props([])).unwrap().html, "<main><section><span>leaf-v1</span></section></main>");
+  }
+
+  // Reload leaf and verify transitive HMR reverse-dependency invalidation across mid and root.
+  let (_, affected) = svc.cache().write().unwrap().reload_source("leaf.cordis", "<span>leaf-v2</span>").unwrap();
+  assert!(affected.len() >= 3);
+  svc.register_template("mid.cordis", "---\nimport Leaf from \"./leaf.cordis\";\n---\n<section><Leaf /></section>").unwrap();
+  svc.register_template("root.cordis", "---\nimport Mid from \"./mid.cordis\";\n---\n<main><Mid /></main>").unwrap();
+  let v2 = svc.render("root.cordis", &props([])).unwrap();
+  assert_eq!(v2.html, "<main><section><span>leaf-v2</span></section></main>");
+}

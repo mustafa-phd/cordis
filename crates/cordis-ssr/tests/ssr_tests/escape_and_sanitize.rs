@@ -1272,3 +1272,54 @@ fn write_elem_attrs_blocks_dom_clobbering_id_name_and_data_cordis() {
     .text("body");
   assert_eq!(render_sync(reserved), r#"<section id="safe-section" name="safe-name" data-safe="ok">body</section>"#);
 }
+
+#[test]
+fn dom_clobbering_blocks_long_and_runtime_globals() {
+  let newly_blocked = [
+    "getElementById", "GETELEMENTBYID", "createElement", "readyState", "addEventListener", "requestIdleCallback", "REQUESTIDLECALLBACK", "  IntersectionObserver  ", "intersectionobserver",
+    "matchMedia", "atob", "setTimeout", "clearTimeout", "cancelIdleCallback", "CANCELIDLECALLBACK",
+  ];
+  for name in newly_blocked {
+    assert!(is_blocked_fragment_id(name), "{name:?} must be blocked");
+    let rendered = render_sync(h("div").attr("id", name).attr("name", name).attr("class", "ok").text("x"));
+    assert_eq!(rendered, r#"<div class="ok">x</div>"#, "{name:?} must be stripped from Html::Element");
+    let frag = HtmlNode::element("div").attr("id", name).attr("class", "ok").child("x");
+    assert_eq!(render_sync(frag.into_html()), r#"<div class="ok">x</div>"#, "{name:?} must be stripped from HtmlNode");
+  }
+  for safe in ["my-very-long-safe-section-identifier", "hero_banner_2026", "article-content"] {
+    assert!(!is_blocked_fragment_id(safe), "{safe:?} must remain allowed");
+    assert_eq!(render_sync(h("div").attr("id", safe).text("x")), format!(r#"<div id="{safe}">x</div>"#));
+  }
+}
+
+#[test]
+fn rfc8288_link_header_formatting_and_injection_rejection() {
+  assert_eq!(HeadElement::Link { rel: "stylesheet".into(), href: "/assets/app.css".into() }.to_link_header().as_deref(), Some("</assets/app.css>; rel=preload; as=style"));
+  assert_eq!(HeadElement::Link { rel: "MODULEPRELOAD".into(), href: "/assets/app.js".into() }.to_link_header().as_deref(), Some("</assets/app.js>; rel=modulepreload"));
+  assert_eq!(
+    HeadElement::Preload { href: "/fonts/inter.woff2".into(), as_type: "font".into(), crossorigin: Some("anonymous".into()) }.to_link_header().as_deref(),
+    Some("</fonts/inter.woff2>; rel=preload; as=font; crossorigin=anonymous")
+  );
+  assert_eq!(
+    HeadElement::Preload { href: "/img/hero.webp".into(), as_type: "IMAGE".into(), crossorigin: Some("".into()) }.to_link_header().as_deref(),
+    Some("</img/hero.webp>; rel=preload; as=image; crossorigin")
+  );
+  assert_eq!(
+    HeadElement::Preload { href: "/data/init.bin".into(), as_type: "fetch".into(), crossorigin: Some("use-credentials".into()) }.to_link_header().as_deref(),
+    Some("</data/init.bin>; rel=preload; as=fetch; crossorigin=use-credentials")
+  );
+  assert_eq!(HeadElement::Link { rel: "canonical".into(), href: "/home".into() }.to_link_header(), None);
+  assert_eq!(HeadElement::Meta { name: "description".into(), content: "hi".into() }.to_link_header(), None);
+
+  for bad_href in [
+    "/a.css\r\nX-Injected: 1", "/a.css\nSet-Cookie: a=b", "/a.css\x00evil", "/a.css>; rel=evil", "/a.css<tag>", "/a.css, </evil.js>; rel=preload", "/a.css; as=script", "/a\"b.css", "/a b.css",
+    "/\\evil.example/a.css", "//evil.example/a.css", "https://evil.example/a.css", "http://evil.example/a.css", "javascript:alert(1)", "data:text/css,body{}", "relative/app.css",
+  ] {
+    assert_eq!(format_link_header(bad_href, "stylesheet", None, None), None, "stylesheet must reject {bad_href:?}");
+    assert_eq!(format_link_header(bad_href, "modulepreload", None, None), None, "modulepreload must reject {bad_href:?}");
+    assert_eq!(format_link_header(bad_href, "preload", Some("font"), Some("anonymous")), None, "preload must reject {bad_href:?}");
+  }
+  assert_eq!(format_link_header("/ok.js", "preload", Some("script"), None), None);
+  assert_eq!(format_link_header("/ok.woff2", "preload", Some("font"), Some("anonymous; evil=1")), None);
+  assert_eq!(format_link_header("/ok.woff2", "preload", None, None), None);
+}

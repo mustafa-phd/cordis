@@ -3083,4 +3083,14 @@ fn data_cordis_and_dom_clobbering_attrs_are_stripped_without_fusing() {
   let mut tight_alloc = RenderContext::new();
   tight_alloc.limits.max_allocations = 1024;
   assert!(matches!(render_to_string(&guarded_tpl, &huge, &tight_alloc), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })));
+
+  // 6. >16-byte DOM clobbering globals and newly added runtime globals are stripped via cordis_ssr single source of truth.
+  for blocked in
+    ["requestIdleCallback", "IntersectionObserver", "cancelIdleCallback", "getElementById", "createElement", "readyState", "addEventListener", "matchMedia", "atob", "setTimeout", "clearTimeout"]
+  {
+    let static_tpl = format!("<div id=\"{blocked}\" name=\"{blocked}\" class=\"ok\">x</div>");
+    assert_eq!(render(&static_tpl, &safe_p, &empty).unwrap(), "<div class=\"ok\">x</div>", "static {blocked} must be stripped");
+    let dyn_p = props([("v", TemplateValue::from(blocked))]);
+    assert_eq!(render("<div id=\"{v}\" name=\"{v}\" class=\"ok\">x</div>", &dyn_p, &empty).unwrap(), "<div class=\"ok\">x</div>", "dynamic {blocked} must be stripped");
+  }
 }

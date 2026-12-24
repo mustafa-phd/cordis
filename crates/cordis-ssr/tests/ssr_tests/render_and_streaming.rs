@@ -2231,3 +2231,220 @@ async fn ooo_suspense_inside_rcdata_and_rawtext_suppresses_slot_markers() {
   assert!(in_order_out.contains("<title>Resolved Title</title>"), "in_order: {in_order_out}");
   assert!(in_order_out.contains("<textarea>Resolved Bio</textarea>"), "in_order: {in_order_out}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn ooo_suspense_inside_noscript_and_plaintext_suppresses_slot_markers() {
+  for tag in ["noscript", "NOSCRIPT", "plaintext", "PLAINTEXT"] {
+    let page = doc(Vec::<Html>::new(), [h(tag).child(suspense("fallback-content", async { Html::from("resolved-content") }))]);
+    let out = collect_stream_str(page, None).await;
+    assert!(out.contains(&format!("<{tag}>fallback-content</{tag}>")), "tag {tag}: {out}");
+    for forbidden in ["cordis-s-", "cordis-c-", "$cordisRC", "<template"] {
+      assert!(!out.contains(forbidden), "unexpected OOO marker {forbidden:?} inside <{tag}>: {out}");
+    }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn island_runtime_isolates_errors_and_dispatches_bubbling_lifecycle_events() {
+  let rendered = render_sync(doc([h("title").text("Isolation")], [make_island("Iso", Some(ClientDirective::Load))]));
+  let script_start = rendered.find("<script>").expect("script open") + "<script>".len();
+  let script_end = rendered[script_start..].find("</script>").expect("script close") + script_start;
+  let runtime_js = &rendered[script_start..script_end];
+
+  const ISOLATION_VM_JS: &str = r#"
+const vm = require('vm');
+const assert = require('assert');
+const runtimeJs = process.env.CORDIS_RUNTIME_JS;
+
+const docEvents = [];
+const docListeners = new Map();
+const doc = {
+  readyState: 'loading',
+  currentScript: { remove() {} },
+  addEventListener(type, fn) {
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  },
+  dispatchEvent(ev) {
+    docEvents.push({ type: ev.type, bubbles: ev.bubbles, detail: ev.detail });
+    for (const fn of (docListeners.get(ev.type) || [])) {
+      fn(ev);
+    }
+    return true;
+  },
+};
+
+class CustomEvent {
+  constructor(type, init = {}) {
+    this.type = type;
+    this.bubbles = !!init.bubbles;
+    this.detail = init.detail;
+  }
+}
+
+class HTMLElement {
+  constructor(attrs = {}) {
+    this._attrs = { ...attrs };
+    this.isConnected = true;
+  }
+  getAttribute(k) {
+    return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null;
+  }
+  dispatchEvent(ev) {
+    if (ev.bubbles) doc.dispatchEvent(ev);
+    return true;
+  }
+}
+
+const registry = new Map();
+const sandbox = {
+  console,
+  atob: (s) => {
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(s) || s.length % 4 !== 0) {
+      throw new Error('Invalid base64');
+    }
+    return Buffer.from(s, 'base64').toString('binary');
+  },
+  Uint8Array,
+  Set,
+  Proxy,
+  Object,
+  CustomEvent,
+  HTMLElement,
+  document: doc,
+  customElements: {
+    get: (name) => registry.get(name),
+    define: (name, ctor) => registry.set(name, ctor),
+  },
+  setTimeout,
+  clearTimeout,
+};
+sandbox.window = sandbox;
+vm.runInNewContext(runtimeJs, sandbox);
+
+// Throwing listener on document must never break sibling island hydration.
+doc.addEventListener('cordis:hydrate', () => { throw new Error('listener boom'); });
+doc.addEventListener('cordis:hydrate-error', () => { throw new Error('error listener boom'); });
+
+const IslandCtor = registry.get('cordis-island');
+assert.ok(IslandCtor, 'cordis-island custom element must be registered');
+
+const hydrated = [];
+
+// 1. Queued sibling islands under same name: first has invalid base64 props, second is valid.
+const badPropsEl = new IslandCtor({ 'data-cordis-island': 'Shared', 'data-cordis-props': '!!!invalid-base64!!!' });
+const goodSiblingEl = new IslandCtor({ 'data-cordis-island': 'Shared', 'data-cordis-props': Buffer.from('ok').toString('base64') });
+badPropsEl.connectedCallback();
+goodSiblingEl.connectedCallback();
+
+sandbox.$cordisRegisterIsland('Shared', (el, bytes) => {
+  hydrated.push('Shared:' + Buffer.from(bytes).toString('utf8'));
+});
+
+assert.deepStrictEqual(hydrated, ['Shared:ok'], 'sibling island must hydrate despite invalid base64 props in earlier island');
+
+// 2. Sync throw, rejected promise, and resolved promise islands queued before DOMContentLoaded.
+const syncThrowEl = new IslandCtor({ 'data-cordis-island': 'SyncThrow', 'data-cordis-props': '' });
+const asyncRejectEl = new IslandCtor({ 'data-cordis-island': 'AsyncReject', 'data-cordis-props': '' });
+const asyncResolveEl = new IslandCtor({ 'data-cordis-island': 'AsyncResolve', 'data-cordis-props': '' });
+const afterAllEl = new IslandCtor({ 'data-cordis-island': 'AfterAll', 'data-cordis-props': '' });
+syncThrowEl.connectedCallback();
+asyncRejectEl.connectedCallback();
+asyncResolveEl.connectedCallback();
+afterAllEl.connectedCallback();
+
+sandbox.$cordisRegisterIsland('SyncThrow', () => { throw new Error('sync fail'); });
+sandbox.$cordisRegisterIsland('AsyncReject', () => Promise.reject(new Error('async fail')));
+sandbox.$cordisRegisterIsland('AsyncResolve', () => Promise.resolve().then(() => { hydrated.push('AsyncResolve'); }));
+sandbox.$cordisRegisterIsland('AfterAll', () => { hydrated.push('AfterAll'); });
+
+setImmediate(() => {
+  assert.ok(hydrated.includes('AsyncResolve'), 'async resolved island must complete');
+  assert.ok(hydrated.includes('AfterAll'), 'sibling after failing islands must hydrate');
+
+  const okEvents = docEvents.filter((e) => e.type === 'cordis:hydrate');
+  const errEvents = docEvents.filter((e) => e.type === 'cordis:hydrate-error');
+  assert.ok(okEvents.every((e) => e.bubbles === true));
+  assert.ok(errEvents.every((e) => e.bubbles === true));
+
+  assert.deepStrictEqual(okEvents.map((e) => e.detail.name).sort(), ['AfterAll', 'AsyncResolve', 'Shared']);
+  assert.deepStrictEqual(errEvents.map((e) => e.detail.name).sort(), ['AsyncReject', 'Shared', 'SyncThrow']);
+  for (const e of errEvents) {
+    assert.ok(e.detail.error instanceof Error, 'error detail must include thrown/rejected error');
+  }
+});
+"#;
+
+  let output = std::process::Command::new("node").arg("-e").arg(ISOLATION_VM_JS).env("CORDIS_RUNTIME_JS", runtime_js).output().expect("spawn node");
+  assert!(output.status.success(), "node island isolation test failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn automatic_rfc8288_link_header_synthesis_dedup_limits_and_toggle() {
+  let make_page = || {
+    doc(
+      [
+        stylesheet("/css/app.css"),
+        stylesheet("/css/app.css"),
+        link("modulepreload", "/js/app.js"),
+        link("preload", "/fonts/inter.woff2").attr("as", "font").attr("crossorigin", "anonymous"),
+        link("preload", "https://evil.example/a.woff2").attr("as", "font"),
+        link("stylesheet", "/bad\r\nX-Inject: 1"),
+        link("canonical", "/home"),
+      ],
+      [
+        Html::Head(vec![stylesheet("/css/app.css"), stylesheet("/css/page.css"), HeadElement::Preload { href: "/img/hero.webp".into(), as_type: "image".into(), crossorigin: None }.into_html()]),
+        h("main").text("hello"),
+      ],
+    )
+  };
+  let expected_links = vec![
+    ("link".to_owned(), "</css/app.css>; rel=preload; as=style".to_owned()),
+    ("link".to_owned(), "</js/app.js>; rel=modulepreload".to_owned()),
+    ("link".to_owned(), "</fonts/inter.woff2>; rel=preload; as=font; crossorigin=anonymous".to_owned()),
+    ("link".to_owned(), "</css/page.css>; rel=preload; as=style".to_owned()),
+    ("link".to_owned(), "</img/hero.webp>; rel=preload; as=image".to_owned()),
+  ];
+
+  // 1. Buffered render_to_string_with_options populates deduplicated Link headers.
+  let buf_opts = RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled);
+  let _ = render_to_string_with_options(make_page(), &buf_opts).await.expect("buffered render");
+  assert_eq!(buf_opts.response.headers(), expected_links);
+
+  // 2. OutOfOrder streaming populates Link headers immediately during initial head assembly before polling.
+  let ooo_opts = RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled);
+  let ooo_resp = ooo_opts.response.clone();
+  let mut ooo_stream = render_stream_with_options(make_page(), ooo_opts);
+  assert_eq!(ooo_resp.headers(), expected_links);
+  while let Some(res) = ooo_stream.next().await {
+    res.expect("ooo chunk");
+  }
+
+  // 3. InOrder streaming populates Link headers immediately during initial head assembly before polling.
+  let mut io_opts = in_order_opts(ErrorMode::Fallback);
+  let io_resp = io_opts.response.clone();
+  io_opts.emit_link_headers = true;
+  let mut io_stream = render_stream_with_options(make_page(), io_opts);
+  assert_eq!(io_resp.headers(), expected_links);
+  while let Some(res) = io_stream.next().await {
+    res.expect("io chunk");
+  }
+
+  // 4. emit_link_headers = false suppresses Link header synthesis.
+  let disabled_opts = RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_emit_link_headers(false);
+  let _ = render_to_string_with_options(make_page(), &disabled_opts).await.expect("disabled render");
+  assert!(disabled_opts.response.headers().is_empty());
+
+  // 5. ResponseMeta limits are respected gracefully when Link headers exceed capacity.
+  let tight_opts = RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_response_meta(ResponseMeta::with_limits(2, 128));
+  let _ = render_to_string_with_options(make_page(), &tight_opts).await.expect("tight render");
+  assert_eq!(tight_opts.response.headers().len(), 2);
+
+  // 6. RenderHead::collect_link_headers deduplicates hook preload hints.
+  let mut rh = RenderHead::new();
+  rh.register_fn(|_| vec![stylesheet("/a.css"), link("modulepreload", "/b.js")]).register_fn(|_| vec![stylesheet("/a.css"), link("preload", "/c.woff2").attr("as", "font")]);
+  assert_eq!(rh.collect_link_headers(&PageInfo::new("/", "Home")), vec!["</a.css>; rel=preload; as=style", "</b.js>; rel=modulepreload", "</c.woff2>; rel=preload; as=font"]);
+}

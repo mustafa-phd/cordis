@@ -5,24 +5,23 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write as _};
-use std::hash::{Hash, Hasher};
 use std::path::{Component as PathComp, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use cordis_core::{CallableService, Component, Context as CordisContext, CoreError, EffectOutput, Scoped, Service, lock};
 use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard_with_limits, encode_postcard};
 use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger};
 use cordis_ssr::{
-  CloseTagScan, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, decode_entities, find_raw_tag_close, fragment, h, html_tag_name_len, is_event_handler_attr, is_raw_text_tag,
-  is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag, raw, render_stream_with_options, render_to_string_with_options, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status,
-  scan_close_tag_status, scan_html_attr, scan_markup_decl, scan_tag_open, try_suspense_with_fallback, visit_sanitized_srcset_attr, visit_sanitized_url_attr, write_escaped_attr, write_escaped_text,
+  CloseTagScan, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, decode_entities, find_raw_tag_close, fragment, h, html_tag_name_len, is_blocked_fragment_id, is_event_handler_attr,
+  is_raw_text_tag, is_reserved_cordis_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag, raw, render_stream_with_options, render_to_string_with_options, scan_close_tag,
+  scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status, scan_html_attr, scan_markup_decl, scan_tag_open, try_suspense_with_fallback, visit_sanitized_srcset_attr,
+  visit_sanitized_url_attr, write_escaped_attr, write_escaped_text,
 };
 use futures_util::{future::BoxFuture, stream::Stream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -1414,7 +1413,7 @@ impl<'a> Scanner<'a> {
       let need_space = stripped && ws_start == attr_start && !lit.ends_with(|c: char| c.is_ascii_whitespace());
       if attr.val.is_some_and(|(_, _, rs, re)| self.src[rs..re].contains(['{', '}'])) {
         stripped = self.emit_dynamic_attr(ops, lit, ws_start, need_space, &attr)?;
-      } else if is_reserved_cordis_attr(attr.name) || (is_dom_id_attr(attr.name) && attr.val.is_none_or(|(_, _, rs, re)| is_blocked_dom_id(&decode_entities(&self.src[rs..re])))) {
+      } else if is_reserved_cordis_attr(attr.name) || (is_dom_id_attr(attr.name) && attr.val.is_none_or(|(_, _, rs, re)| is_blocked_fragment_id(&decode_entities(&self.src[rs..re])))) {
         stripped = true;
       } else {
         if need_space {
@@ -1459,7 +1458,7 @@ impl<'a> Scanner<'a> {
       if parts.iter().all(|p| matches!(p, IrOp::StaticHtml(_))) {
         let mut combined = String::new();
         push_static(&mut combined, parts);
-        if is_blocked_dom_id(&combined) {
+        if is_blocked_fragment_id(&combined) {
           return Ok(true);
         }
         if need_space {
@@ -1712,37 +1711,8 @@ fn escape_dquotes(s: &mut String) {
     *s = s.replace('"', "&quot;");
   }
 }
-fn has_ascii_prefix(s: &str, prefix: &[u8]) -> bool {
-  s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix)
-}
-
-fn is_reserved_cordis_attr(name: &str) -> bool {
-  has_ascii_prefix(name, b"data-cordis-") || name.eq_ignore_ascii_case("data-cordis")
-}
-
 fn is_dom_id_attr(name: &str) -> bool {
   name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name")
-}
-
-fn is_blocked_dom_id(val: &str) -> bool {
-  const BLOCKED_DOM_GLOBALS: &[&str] = &[
-    "__proto__", "activeelement", "array", "body", "boolean", "caches", "constructor", "cookie", "crypto", "currentscript", "customelements", "defaultview", "document", "domain", "eval", "fetch",
-    "forms", "frames", "function", "hasownproperty", "head", "history", "images", "implementation", "indexeddb", "links", "localstorage", "location", "map", "navigator", "number", "object", "opener",
-    "parent", "promise", "prototype", "proxy", "referrer", "reflect", "screen", "scripts", "self", "sessionstorage", "set", "string", "stylesheets", "symbol", "title", "top", "tostring", "url",
-    "valueof", "window",
-  ];
-  let t = val.trim();
-  if t.is_empty() || has_ascii_prefix(t, b"cordis-") || has_ascii_prefix(t, b"$cordis") || t.eq_ignore_ascii_case("cordis") {
-    return true;
-  }
-  if t.len() > 16 || !t.is_ascii() {
-    return false;
-  }
-  let mut buf = [0u8; 16];
-  for (dst, &b) in buf.iter_mut().zip(t.as_bytes()) {
-    *dst = b.to_ascii_lowercase();
-  }
-  BLOCKED_DOM_GLOBALS.binary_search_by(|cand| cand.as_bytes().cmp(&buf[..t.len()])).is_ok()
 }
 
 fn collect_forbidden_exprs(parts: Vec<IrOp>, out: &mut Vec<IrOp>) {
@@ -1888,6 +1858,11 @@ enum ComponentAttrVal<'a> {
 }
 
 fn scan_tag_open_braced<'a>(s: &'a str, base_off: usize, sp: impl Fn(usize) -> SourceSpan, name: &str) -> Result<(&'a str, &'a str, bool), TemplateError> {
+  if !s.as_bytes().contains(&b'{')
+    && let Some(res) = scan_tag_open(s)
+  {
+    return Ok(res);
+  }
   let (bytes, mut p) = (s.as_bytes(), 0usize);
   while p < bytes.len() {
     match bytes[p] {
@@ -1905,54 +1880,56 @@ fn scan_tag_open_braced<'a>(s: &'a str, base_off: usize, sp: impl Fn(usize) -> S
 
 fn scan_component_attr<'a>(header: &'a str, mut p: usize, base_off: usize, sp: impl Fn(usize) -> SourceSpan) -> Result<Option<(&'a str, ComponentAttrVal<'a>, usize)>, TemplateError> {
   let (bytes, end) = (header.as_bytes(), header.len());
-  loop {
-    while p < end && (bytes[p].is_ascii_whitespace() || bytes[p] == b'/') {
-      p += 1;
-    }
-    if p >= end {
-      return Ok(None);
-    }
+  while p < end && (bytes[p].is_ascii_whitespace() || bytes[p] == b'/') {
+    p += 1;
+  }
+  if p >= end {
+    return Ok(None);
+  }
+  if let Some(after_eq) = header[p..].find('=').map(|i| header[p + i + 1..].trim_start())
+    && after_eq.starts_with('{')
+  {
     let name_start = p;
     while p < end && !bytes[p].is_ascii_whitespace() && !matches!(bytes[p], b'=' | b'/') {
       p += 1;
     }
-    if p == name_start {
-      p += 1;
-      continue;
-    }
-    let name = &header[name_start..p];
-    skip_ws(bytes, &mut p, end);
-    if p >= end || bytes[p] != b'=' {
-      return Ok(Some((name, ComponentAttrVal::Bool, p)));
-    }
-    p += 1;
-    skip_ws(bytes, &mut p, end);
-    if p >= end {
-      return Err(TemplateError::parse(format!("missing value for attribute `{name}` after `=`"), sp(base_off + p)));
-    }
-    let val = match bytes[p] {
-      q @ (b'"' | b'\'') => {
-        let start = p + 1;
-        let rel = bytes[start..].iter().position(|&b| b == q).ok_or_else(|| TemplateError::parse("unclosed attribute quote", sp(base_off + p)))?;
-        p = start + rel + 1;
-        ComponentAttrVal::Str(&header[start..start + rel])
-      }
-      b'{' => {
-        let rel = find_closing_brace(&header[p + 1..]).ok_or_else(|| TemplateError::parse("unbalanced `{` brace in prop expression", sp(base_off + p)))?;
-        let v = ComponentAttrVal::Expr { src: &header[p + 1..p + 1 + rel], offset: base_off + p + 1 };
-        p += rel + 2;
-        v
-      }
-      _ => {
-        let start = p;
-        while p < end && !bytes[p].is_ascii_whitespace() {
-          p += 1;
+    if p > name_start {
+      let name = &header[name_start..p];
+      skip_ws(bytes, &mut p, end);
+      if p < end && bytes[p] == b'=' {
+        p += 1;
+        skip_ws(bytes, &mut p, end);
+        if p < end && bytes[p] == b'{' {
+          let rel = find_closing_brace(&header[p + 1..]).ok_or_else(|| TemplateError::parse("unbalanced `{` brace in prop expression", sp(base_off + p)))?;
+          return Ok(Some((name, ComponentAttrVal::Expr { src: &header[p + 1..p + 1 + rel], offset: base_off + p + 1 }, p + rel + 2)));
         }
-        ComponentAttrVal::Str(&header[start..p])
       }
-    };
-    return Ok(Some((name, val, p)));
+    }
+    p = name_start;
   }
+  let rest = &header[p..];
+  let Some((name, val, next)) = scan_html_attr(rest) else {
+    return Ok(None);
+  };
+  let next_pos = end - next.len();
+  let val = match val {
+    None => ComponentAttrVal::Bool,
+    Some(v) => {
+      let raw_after_name = rest[name.len()..].trim_start();
+      let raw_val = raw_after_name.strip_prefix('=').map_or("", str::trim_start);
+      if raw_val.is_empty() {
+        return Err(TemplateError::parse(format!("missing value for attribute `{name}` after `=`"), sp(base_off + next_pos)));
+      }
+      if let Some(&q @ (b'"' | b'\'')) = raw_val.as_bytes().first()
+        && !raw_val.as_bytes()[1..].contains(&q)
+      {
+        let q_off = end - raw_val.len();
+        return Err(TemplateError::parse("unclosed attribute quote", sp(base_off + q_off)));
+      }
+      ComponentAttrVal::Str(v)
+    }
+  };
+  Ok(Some((name, val, next_pos)))
 }
 
 fn split_each_header(header: &str) -> Option<(&str, &str)> {
@@ -2365,7 +2342,7 @@ impl Eval<'_> {
             _ => String::new(),
           };
           self.budget.charge_fuel(combined.len().div_ceil(STR_CMP_CHUNK) as u64, *span)?;
-          if !is_blocked_dom_id(&combined) {
+          if !is_blocked_fragment_id(&combined) {
             let min_len = prefix.len().saturating_add(combined.len()).saturating_add(2);
             write_charged(min_len, 0, false, self.budget, *span, out.segs, |buf| {
               buf.push_str(prefix);
@@ -2599,25 +2576,27 @@ pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateVal
   let html = render_to_ssr_html_inner(tpl, props, ctx, true, Some(&slot_errors))?;
   Ok(TemplateStream { inner: Some(render_stream_with_options(html, ctx.options.clone())), cancel: ctx.cancel.clone(), slot_errors: Some(slot_errors) })
 }
-pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
-  let slot_errors = SlotErrorStore::default();
-  let html = render_to_ssr_html_inner(tpl, props, ctx, false, Some(&slot_errors))?;
-  let cancel = ctx.cancel.clone();
-  let mut fut = Box::pin(render_to_string_with_options(html, &ctx.options));
+async fn await_cancellable<T>(fut: impl std::future::Future<Output = Result<T, SsrError>>, cancel: Option<&Arc<AtomicBool>>, slot_errors: &SlotErrorStore) -> Result<T, TemplateError> {
+  let mut fut = std::pin::pin!(fut);
   std::future::poll_fn(|cx| {
-    if let Some(err) = take_cancel_error(cancel.as_ref(), Some(&slot_errors)) {
+    if let Some(err) = take_cancel_error(cancel, Some(slot_errors)) {
       return Poll::Ready(Err(err));
     }
     let poll = fut.as_mut().poll(cx);
-    if let Some(err) = take_cancel_error(cancel.as_ref(), Some(&slot_errors)) {
+    if let Some(err) = take_cancel_error(cancel, Some(slot_errors)) {
       return Poll::Ready(Err(err));
     }
     match poll {
-      Poll::Ready(res) => Poll::Ready(res.map_err(|e| map_ssr_err_with_slot(e, Some(&slot_errors)))),
+      Poll::Ready(res) => Poll::Ready(res.map_err(|e| map_ssr_err_with_slot(e, Some(slot_errors)))),
       Poll::Pending => Poll::Pending,
     }
   })
   .await
+}
+pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
+  let slot_errors = SlotErrorStore::default();
+  let html = render_to_ssr_html_inner(tpl, props, ctx, false, Some(&slot_errors))?;
+  await_cancellable(render_to_string_with_options(html, &ctx.options), ctx.cancel.as_ref(), &slot_errors).await
 }
 pub fn render_to_ssr_html(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<Html, TemplateError> {
   render_to_ssr_html_inner(tpl, props, ctx, true, None)
@@ -2634,30 +2613,21 @@ fn render_to_ssr_html_inner(
         let cancel = ctx.cancel.clone();
         let slot_errors = slot_errors.cloned();
         let mapped: BoxFuture<'static, Result<Html, SsrError>> = Box::pin(async move {
-          if is_cancelled(cancel.as_ref()) {
-            let err = TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default());
+          let record_err = |err: TemplateError| {
             let msg = err.to_string();
             if let Some(store) = &slot_errors {
               store.record(err);
             }
-            return Err(SsrError::Deferred(msg));
+            SsrError::Deferred(msg)
+          };
+          if is_cancelled(cancel.as_ref()) {
+            return Err(record_err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())));
           }
           let res = prod().await;
           if is_cancelled(cancel.as_ref()) {
-            let err = TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default());
-            let msg = err.to_string();
-            if let Some(store) = &slot_errors {
-              store.record(err);
-            }
-            return Err(SsrError::Deferred(msg));
+            return Err(record_err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())));
           }
-          res.map(raw).map_err(|e| {
-            let msg = e.to_string();
-            if let Some(store) = &slot_errors {
-              store.record(e);
-            }
-            SsrError::Deferred(msg)
-          })
+          res.map(raw).map_err(record_err)
         });
         let (loading, err_fb) = fb.filter(|f| !f.is_empty()).map_or((Html::Empty, None), |s| (if include_loading { raw(s.to_string()) } else { Html::Empty }, Some(raw(s.to_string()))));
         Some(try_suspense_with_fallback(loading, err_fb, mapped))
@@ -2678,23 +2648,8 @@ pub async fn render_via_ssr_document_stream_async(
   }
   let slot_errors = SlotErrorStore::default();
   let body = render_to_ssr_html_inner(t, p, c, true, Some(&slot_errors))?;
-  let cancel = c.cancel.clone();
-  let mut doc_fut = Box::pin(head.document_async_with_options(lang, page, h("body").child(body), &c.options));
-  let doc = std::future::poll_fn(|cx| {
-    if let Some(err) = take_cancel_error(cancel.as_ref(), Some(&slot_errors)) {
-      return Poll::Ready(Err(err));
-    }
-    let poll = doc_fut.as_mut().poll(cx);
-    if let Some(err) = take_cancel_error(cancel.as_ref(), Some(&slot_errors)) {
-      return Poll::Ready(Err(err));
-    }
-    match poll {
-      Poll::Ready(res) => Poll::Ready(res.map_err(|e| map_ssr_err_with_slot(e, Some(&slot_errors)))),
-      Poll::Pending => Poll::Pending,
-    }
-  })
-  .await?;
-  Ok(TemplateStream { inner: Some(render_stream_with_options(doc, c.options.clone())), cancel, slot_errors: Some(slot_errors) })
+  let doc = await_cancellable(head.document_async_with_options(lang, page, h("body").child(body), &c.options), c.cancel.as_ref(), &slot_errors).await?;
+  Ok(TemplateStream { inner: Some(render_stream_with_options(doc, c.options.clone())), cancel: c.cancel.clone(), slot_errors: Some(slot_errors) })
 }
 
 pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
@@ -2719,8 +2674,6 @@ pub struct CacheUpdateOutcome {
   pub hash: Blake3Hash,
   pub template: Arc<CompiledTemplate>,
 }
-
-const RESOLVED_SHARDS: usize = 32;
 
 #[derive(Default)]
 struct ResolvedGraph {
@@ -2748,24 +2701,28 @@ impl ResolvedGraph {
 }
 
 type ResolvedNode = (TemplateId, Arc<Path>, Arc<AtomicBool>, Arc<CompiledTemplate>);
-type AllEntriesSnapshot = (Vec<(Arc<Path>, Arc<CompiledTemplate>)>, HashMap<Arc<Path>, Arc<CompiledTemplate>>);
+type ScopedNsMap = HashMap<Arc<Path>, (u64, Arc<ResolvedEntry>)>;
 
 struct ResolvedEntry {
   tpl: Arc<CompiledTemplate>,
   graph: ResolvedGraph,
 }
 
-type ScopedNsMap = HashMap<Arc<Path>, (u64, Arc<ResolvedEntry>)>;
-
-#[derive(Default)]
-struct ResolvedShard {
+struct ResolvedState {
+  all: Option<Arc<ResolvedGraph>>,
   unscoped: HashMap<Arc<Path>, Arc<ResolvedEntry>>,
   scoped: HashMap<Arc<Path>, ScopedNsMap>,
   scoped_order: VecDeque<(Arc<Path>, Arc<Path>, u64)>,
   scoped_count: usize,
   scoped_seq: u64,
+  max_scoped: usize,
 }
-impl ResolvedShard {
+impl Default for ResolvedState {
+  fn default() -> Self {
+    Self { all: None, unscoped: HashMap::new(), scoped: HashMap::new(), scoped_order: VecDeque::new(), scoped_count: 0, scoped_seq: 0, max_scoped: DEFAULT_MAX_SCOPED_PER_SHARD }
+  }
+}
+impl ResolvedState {
   fn evict_scoped_to(&mut self, cap: usize) {
     while self.scoped_count > cap {
       let Some((old_path, old_ns, old_seq)) = self.scoped_order.pop_front() else { break };
@@ -2787,103 +2744,79 @@ impl ResolvedShard {
 }
 
 struct ResolvedCache {
-  all: ArcSwapOption<ResolvedGraph>,
   version: AtomicU64,
   eviction_epoch: AtomicU64,
-  max_scoped_per_shard: AtomicUsize,
-  shards: [RwLock<ResolvedShard>; RESOLVED_SHARDS],
+  state: RwLock<ResolvedState>,
 }
 impl Default for ResolvedCache {
   fn default() -> Self {
-    Self {
-      all: ArcSwapOption::empty(),
-      version: AtomicU64::new(0),
-      eviction_epoch: AtomicU64::new(1),
-      max_scoped_per_shard: AtomicUsize::new(DEFAULT_MAX_SCOPED_PER_SHARD),
-      shards: std::array::from_fn(|_| RwLock::new(ResolvedShard::default())),
-    }
+    Self { version: AtomicU64::new(0), eviction_epoch: AtomicU64::new(1), state: RwLock::new(ResolvedState::default()) }
   }
 }
 impl ResolvedCache {
-  fn shard_index(path: &Path) -> usize {
-    let mut h = DefaultHasher::new();
-    path.hash(&mut h);
-    (h.finish() as usize) & (RESOLVED_SHARDS - 1)
-  }
-  fn set_max_scoped_per_shard(&self, cap: usize) {
+  fn set_max_scoped(&self, cap: usize) {
     let cap = cap.max(1);
-    self.max_scoped_per_shard.store(cap, AtomicOrdering::Relaxed);
-    self.shards.iter().for_each(|s| lock::write(s).evict_scoped_to(cap));
+    let mut g = lock::write(&self.state);
+    g.max_scoped = cap;
+    g.evict_scoped_to(cap);
   }
   fn get_all(&self) -> Option<Arc<ResolvedGraph>> {
     let ver = self.version.load(AtomicOrdering::Acquire);
-    self.all.load_full().filter(|g| g.cache_version == ver)
+    lock::read(&self.state).all.as_ref().filter(|g| g.cache_version == ver).cloned()
+  }
+  fn store_all(&self, graph: Arc<ResolvedGraph>) {
+    let mut g = lock::write(&self.state);
+    if self.version.load(AtomicOrdering::Acquire) == graph.cache_version {
+      g.all = Some(graph);
+    }
   }
   fn get(&self, norm_path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
-    let shard = lock::read(&self.shards[Self::shard_index(norm_path)]);
-    let hit = match namespace {
-      None => shard.unscoped.get(norm_path),
-      Some(ns) => shard.scoped.get(norm_path).and_then(|m| m.get(ns)).map(|(_, e)| e),
+    let entry = {
+      let g = lock::read(&self.state);
+      let hit = match namespace {
+        None => g.unscoped.get(norm_path),
+        Some(ns) => g.scoped.get(norm_path).and_then(|m| m.get(ns)).map(|(_, e)| e),
+      };
+      Arc::clone(hit?)
     };
-    let entry = Arc::clone(hit?);
-    drop(shard);
     entry.graph.touch(&self.eviction_epoch);
     Some(entry)
   }
   fn insert_if_version(&self, norm_path: Arc<Path>, namespace: Option<&Path>, entry: Arc<ResolvedEntry>, expected_version: u64) {
-    let mut shard = lock::write(&self.shards[Self::shard_index(&norm_path)]);
+    let mut g = lock::write(&self.state);
     if self.version.load(AtomicOrdering::Acquire) != expected_version {
       return;
     }
     match namespace {
       None => {
-        shard.unscoped.insert(norm_path, entry);
+        g.unscoped.insert(norm_path, entry);
       }
       Some(ns) => {
-        let cap = self.max_scoped_per_shard.load(AtomicOrdering::Relaxed).max(1);
+        let cap = g.max_scoped.max(1);
         let ns_arc: Arc<Path> = Arc::from(ns);
-        shard.scoped_seq += 1;
-        let seq = shard.scoped_seq;
-        let is_new = shard.scoped.entry(Arc::clone(&norm_path)).or_default().insert(Arc::clone(&ns_arc), (seq, entry)).is_none();
-        shard.scoped_count += usize::from(is_new);
-        shard.scoped_order.push_back((norm_path, ns_arc, seq));
-        shard.evict_scoped_to(cap);
+        g.scoped_seq += 1;
+        let seq = g.scoped_seq;
+        let is_new = g.scoped.entry(Arc::clone(&norm_path)).or_default().insert(Arc::clone(&ns_arc), (seq, entry)).is_none();
+        g.scoped_count += usize::from(is_new);
+        g.scoped_order.push_back((norm_path, ns_arc, seq));
+        g.evict_scoped_to(cap);
       }
     }
   }
   fn invalidate_paths<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) {
-    let mut by_shard: [Vec<&'a Path>; RESOLVED_SHARDS] = std::array::from_fn(|_| Vec::new());
-    let mut any = false;
-    for path in paths {
-      any = true;
-      by_shard[Self::shard_index(path)].push(path);
-    }
-    if !any {
+    let mut it = paths.into_iter().peekable();
+    if it.peek().is_none() {
       return;
     }
     self.version.fetch_add(1, AtomicOrdering::AcqRel);
-    for (shard_idx, shard_paths) in by_shard.into_iter().enumerate() {
-      if shard_paths.is_empty() {
-        continue;
-      }
-      let shard = &self.shards[shard_idx];
-      let any_present = {
-        let g = lock::read(shard);
-        shard_paths.iter().any(|&path| g.unscoped.contains_key(path) || g.scoped.contains_key(path))
-      };
-      if any_present {
-        let mut g = lock::write(shard);
-        for path in shard_paths {
-          g.unscoped.remove(path);
-          if let Some(removed) = g.scoped.remove(path) {
-            g.scoped_count = g.scoped_count.saturating_sub(removed.len());
-          }
-        }
+    let mut g = lock::write(&self.state);
+    for path in it {
+      g.unscoped.remove(path);
+      if let Some(removed) = g.scoped.remove(path) {
+        g.scoped_count = g.scoped_count.saturating_sub(removed.len());
       }
     }
-    if self.all.load().is_some() {
-      self.all.store(None);
-    }
+    g.all = None;
   }
 }
 
@@ -3031,7 +2964,7 @@ impl TemplateCache {
     self.max_artifacts
   }
   pub fn scoped_resolved_max_shard_len(&self) -> usize {
-    self.resolved.shards.iter().map(|s| lock::read(s).scoped_count).max().unwrap_or(0)
+    lock::read(&self.resolved.state).scoped_count
   }
   pub fn entry_count(&self) -> usize {
     self.entries.len()
@@ -3402,140 +3335,85 @@ impl TemplateCache {
       e.referenced.store(true, AtomicOrdering::Release);
     }
   }
-  fn lookup_root_for_render(&self, norm: &Path) -> Option<ResolvedNode> {
-    let id = self.path_to_id.get(norm).copied()?;
+  fn lookup_node(&self, path: &Path, normalized: bool) -> Option<ResolvedNode> {
+    let id = if normalized { self.path_to_id.get(path).copied()? } else { self.lookup_id(path)? };
     let entry = self.entries.get(&id)?;
     let tpl = self.get_by_id(id)?;
     Some((id, Arc::clone(&entry.path), Arc::clone(&entry.referenced), tpl))
   }
-  fn lookup_dep_for_render(&self, dep_pb: &Path) -> Option<ResolvedNode> {
-    let dep_id = self.lookup_id(dep_pb)?;
-    let dep_entry = self.entries.get(&dep_id)?;
-    let dep_tpl = self.get_by_id(dep_id)?;
-    Some((dep_id, Arc::clone(&dep_entry.path), Arc::clone(&dep_entry.referenced), dep_tpl))
-  }
-  fn snapshot_all_entries(&self) -> AllEntriesSnapshot {
-    let mut ids: Vec<TemplateId> = self.entries.keys().copied().collect();
-    ids.sort_unstable_by_key(|id| id.0);
-    let mut ordered = Vec::with_capacity(ids.len());
-    let mut by_path = HashMap::with_capacity(ids.len());
-    for id in ids {
-      if let Some(e) = self.entries.get(&id)
-        && let Some(tpl) = e.hash.and_then(|h| self.artifacts.get(&h)).map(|a| Arc::clone(&a.tpl))
-      {
-        by_path.insert(Arc::clone(&e.path), Arc::clone(&tpl));
-        ordered.push((Arc::clone(&e.path), tpl));
-      }
-    }
-    (ordered, by_path)
-  }
-  fn resolve_graph(
-    cache: &RwLock<Self>, resolved: &ResolvedCache, root: Option<ResolvedNode>, namespace: Option<&Path>, expected_version: u64, abort_on_stale: bool,
-  ) -> Result<(ResolvedGraph, bool), TemplateError> {
+  fn resolve_graph(cache: &RwLock<Self>, resolved: &ResolvedCache, root: Option<ResolvedNode>, namespace: Option<&Path>, expected_version: u64) -> Result<(ResolvedGraph, bool), TemplateError> {
     let (mut by_path, mut hash_to_path, mut flat, mut flat_paths) = (ScopedByPath::new(), HashMap::new(), ComponentLibrary::new(), HashMap::new());
     let (mut touch_flags, mut seen, mut visited, mut queue) = (Vec::new(), HashSet::new(), HashSet::new(), VecDeque::new());
-    if let Some((rid, rpath, rref, rtpl)) = root {
+    let (root_path, ver, mut stale) = if let Some((rid, rpath, rref, rtpl)) = root {
       seen.insert(rid);
       touch_flags.push(rref);
       visited.insert(Arc::clone(&rpath));
       record_hash_path(&mut hash_to_path, rtpl.hash, &rpath);
       queue.push_back((Arc::clone(&rpath), rtpl));
-      let mut version_changed = false;
-      while !queue.is_empty() {
-        let level: Vec<_> = queue.drain(..).collect();
-        let mut resolved_imports = Vec::with_capacity(level.len());
-        let mut need_lookup = false;
-        for (cur_path, cur_tpl) in level {
-          let mut specs = Vec::with_capacity(cur_tpl.imports.len());
-          for imp in &cur_tpl.imports {
-            if let Some(dep_pb) = resolve_import_path(&cur_path, &imp.path, namespace)? {
-              need_lookup = true;
-              specs.push((imp.name.clone(), dep_pb));
-            }
-          }
-          resolved_imports.push((cur_path, specs));
-        }
-        let looked_up: Vec<Vec<(String, Option<ResolvedNode>)>> = if need_lookup {
-          let guard = lock::read(cache);
-          if resolved.version.load(AtomicOrdering::Acquire) != expected_version {
-            version_changed = true;
-            if abort_on_stale {
-              return Ok((ResolvedGraph::default(), true));
-            }
-          }
-          resolved_imports.iter().map(|(_, specs)| specs.iter().map(|(name, dep_pb)| (name.clone(), guard.lookup_dep_for_render(dep_pb))).collect()).collect()
-        } else {
-          Vec::new()
-        };
-        for ((cur_path, _), deps) in resolved_imports.into_iter().zip(looked_up.into_iter().chain(std::iter::repeat_with(Vec::new))) {
-          let mut local = HashMap::new();
-          for (imp_name_str, dep) in deps {
-            let Some((dep_id, dep_path, dep_ref, dep_tpl)) = dep else { continue };
-            let imp_name: Arc<str> = Arc::from(imp_name_str.as_str());
-            if rpath.as_ref() == cur_path.as_ref() {
-              flat.insert(imp_name_str, Arc::clone(&dep_tpl));
-              flat_paths.insert(Arc::clone(&imp_name), (dep_tpl.hash, Arc::clone(&dep_path)));
-            }
-            local.insert(imp_name, (Arc::clone(&dep_path), Arc::clone(&dep_tpl)));
-            if seen.insert(dep_id) {
-              touch_flags.push(dep_ref);
-            }
-            record_hash_path(&mut hash_to_path, dep_tpl.hash, &dep_path);
-            if visited.insert(Arc::clone(&dep_path)) {
-              queue.push_back((dep_path, dep_tpl));
-            }
-          }
-          if !local.is_empty() {
-            by_path.insert(cur_path, local);
-          }
-        }
-      }
-      let epoch = resolved.eviction_epoch.load(AtomicOrdering::Acquire);
-      Ok((
-        ResolvedGraph {
-          components: Arc::new(flat),
-          scoped: Arc::new(ScopedComponents { root: Some(rpath), by_path, hash_to_path, flat_paths }),
-          touch_flags: Arc::from(touch_flags),
-          touched_epoch: AtomicU64::new(epoch),
-          cache_version: expected_version,
-        },
-        version_changed,
-      ))
+      (Some(rpath), expected_version, false)
     } else {
-      let (ver, ordered, lookup) = {
-        let guard = lock::read(cache);
-        let ver = resolved.version.load(AtomicOrdering::Acquire);
-        let (ordered, lookup) = guard.snapshot_all_entries();
-        (ver, ordered, lookup)
-      };
-      for (cur_path, cur_tpl) in ordered {
-        record_hash_path(&mut hash_to_path, cur_tpl.hash, &cur_path);
-        let mut local = HashMap::new();
-        for imp in &cur_tpl.imports {
-          let Some(dep_pb) = resolve_import_path(&cur_path, &imp.path, None)? else { continue };
-          let Some((dep_path, dep_tpl)) = lookup.get_key_value(dep_pb.as_path()) else { continue };
-          let imp_name: Arc<str> = Arc::from(imp.name.as_str());
-          flat.insert(imp.name.clone(), Arc::clone(dep_tpl));
-          flat_paths.insert(Arc::clone(&imp_name), (dep_tpl.hash, Arc::clone(dep_path)));
-          local.insert(imp_name, (Arc::clone(dep_path), Arc::clone(dep_tpl)));
-        }
-        if !local.is_empty() {
-          by_path.insert(cur_path, local);
+      let guard = lock::read(cache);
+      let ver = resolved.version.load(AtomicOrdering::Acquire);
+      let mut ids: Vec<TemplateId> = guard.entries.keys().copied().collect();
+      ids.sort_unstable_by_key(|id| id.0);
+      for id in ids {
+        if let Some(e) = guard.entries.get(&id)
+          && let Some(tpl) = e.hash.and_then(|h| guard.artifacts.get(&h)).map(|a| Arc::clone(&a.tpl))
+        {
+          record_hash_path(&mut hash_to_path, tpl.hash, &e.path);
+          visited.insert(Arc::clone(&e.path));
+          queue.push_back((Arc::clone(&e.path), tpl));
         }
       }
-      let epoch = resolved.eviction_epoch.load(AtomicOrdering::Acquire);
-      let stale = resolved.version.load(AtomicOrdering::Acquire) != ver;
-      Ok((
-        ResolvedGraph {
-          components: Arc::new(flat),
-          scoped: Arc::new(ScopedComponents { root: None, by_path, hash_to_path, flat_paths }),
-          touch_flags: Arc::from(touch_flags),
-          touched_epoch: AtomicU64::new(epoch),
-          cache_version: ver,
-        },
-        stale,
-      ))
+      (None, ver, false)
+    };
+    while let Some((cur_path, cur_tpl)) = queue.pop_front() {
+      let mut specs = Vec::with_capacity(cur_tpl.imports.len());
+      for imp in &cur_tpl.imports {
+        if let Some(dep_pb) = resolve_import_path(&cur_path, &imp.path, namespace)? {
+          specs.push((imp.name.as_str(), dep_pb));
+        }
+      }
+      if specs.is_empty() {
+        continue;
+      }
+      let guard = lock::read(cache);
+      if resolved.version.load(AtomicOrdering::Acquire) != ver {
+        stale = true;
+      }
+      let mut local = HashMap::new();
+      for (imp_name_str, dep_pb) in specs {
+        let Some((dep_id, dep_path, dep_ref, dep_tpl)) = guard.lookup_node(&dep_pb, false) else { continue };
+        let imp_name: Arc<str> = Arc::from(imp_name_str);
+        if root_path.as_deref().is_none_or(|rp| rp == cur_path.as_ref()) {
+          flat.insert(imp_name_str.to_owned(), Arc::clone(&dep_tpl));
+          flat_paths.insert(Arc::clone(&imp_name), (dep_tpl.hash, Arc::clone(&dep_path)));
+        }
+        local.insert(imp_name, (Arc::clone(&dep_path), Arc::clone(&dep_tpl)));
+        if root_path.is_some() && seen.insert(dep_id) {
+          touch_flags.push(dep_ref);
+        }
+        record_hash_path(&mut hash_to_path, dep_tpl.hash, &dep_path);
+        if visited.insert(Arc::clone(&dep_path)) {
+          queue.push_back((dep_path, dep_tpl));
+        }
+      }
+      if !local.is_empty() {
+        by_path.insert(cur_path, local);
+      }
     }
+    stale |= resolved.version.load(AtomicOrdering::Acquire) != ver;
+    let epoch = resolved.eviction_epoch.load(AtomicOrdering::Acquire);
+    Ok((
+      ResolvedGraph {
+        components: Arc::new(flat),
+        scoped: Arc::new(ScopedComponents { root: root_path, by_path, hash_to_path, flat_paths }),
+        touch_flags: Arc::from(touch_flags),
+        touched_epoch: AtomicU64::new(epoch),
+        cache_version: ver,
+      },
+      stale,
+    ))
   }
   fn resolve_for_render_cached(cache: &RwLock<Self>, resolved: &ResolvedCache, path: &Path, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError> {
     const MAX_RESOLVE_RETRIES: usize = 4;
@@ -3548,13 +3426,12 @@ impl TemplateCache {
       let (ver, root) = {
         let guard = lock::read(cache);
         let ver = resolved.version.load(AtomicOrdering::Acquire);
-        let root = guard.lookup_root_for_render(norm.as_ref()).ok_or_else(not_found)?;
+        let root = guard.lookup_node(norm.as_ref(), true).ok_or_else(not_found)?;
         (ver, root)
       };
       let (id, entry_path, entry_ref, tpl) = root;
-      let abort_on_stale = attempt + 1 < MAX_RESOLVE_RETRIES;
-      let (graph, stale) = Self::resolve_graph(cache, resolved, Some((id, Arc::clone(&entry_path), entry_ref, Arc::clone(&tpl))), namespace, ver, abort_on_stale)?;
-      if stale && abort_on_stale {
+      let (graph, stale) = Self::resolve_graph(cache, resolved, Some((id, Arc::clone(&entry_path), entry_ref, Arc::clone(&tpl))), namespace, ver)?;
+      if stale && attempt + 1 < MAX_RESOLVE_RETRIES {
         continue;
       }
       let entry = Arc::new(ResolvedEntry { tpl, graph });
@@ -3569,10 +3446,10 @@ impl TemplateCache {
     if let Some(hit) = resolved.get_all() {
       return hit;
     }
-    let (graph, stale) = Self::resolve_graph(cache, resolved, None, None, 0, false).unwrap_or_else(|_| (ResolvedGraph::default(), true));
+    let (graph, stale) = Self::resolve_graph(cache, resolved, None, None, 0).unwrap_or_else(|_| (ResolvedGraph::default(), true));
     let graph = Arc::new(graph);
-    if !stale && resolved.version.load(AtomicOrdering::Acquire) == graph.cache_version {
-      resolved.all.store(Some(Arc::clone(&graph)));
+    if !stale {
+      resolved.store_all(Arc::clone(&graph));
     }
     graph
   }
@@ -3614,11 +3491,16 @@ fn resolve_rel(parent: &Path, spec: &str) -> Option<PathBuf> {
   (spec.starts_with("./") || spec.starts_with("../")).then(|| normalize_path(&parent.parent().unwrap_or(Path::new("")).join(spec))).filter(|p| !p.as_os_str().is_empty())
 }
 
+fn check_confined_rel<'a>(raw: &'a str, ns: &Path, label: &str) -> Result<&'a str, TemplateError> {
+  if raw.starts_with(['/', '\\']) || raw.contains(['\\', '\0']) {
+    return Err(TemplateError::Cache(format!("{label} `{raw}` is not allowed within namespace `{}`", ns.display())));
+  }
+  Ok(raw)
+}
+
 fn resolve_import_path(cur_path: &Path, spec: &str, namespace: Option<&Path>) -> Result<Option<PathBuf>, TemplateError> {
   let Some(ns) = namespace else { return Ok(resolve_rel(cur_path, spec)) };
-  if spec.starts_with(['/', '\\']) || spec.contains(['\\', '\0']) {
-    return Err(TemplateError::Cache(format!("template import `{spec}` is not allowed within namespace `{}`", ns.display())));
-  }
+  check_confined_rel(spec, ns, "template import")?;
   if !spec.starts_with("./") && !spec.starts_with("../") && spec != "." && spec != ".." {
     return Ok(None);
   }
@@ -3719,7 +3601,7 @@ impl TemplateService {
     let compiler = TemplateCompiler { limits: cfg.limits, max_source_bytes: cfg.max_source_bytes };
     let mut cache = TemplateCache::new();
     cache.set_max_artifacts(cfg.max_artifacts);
-    cache.resolved.set_max_scoped_per_shard(cfg.max_scoped_per_shard);
+    cache.resolved.set_max_scoped(cfg.max_scoped_per_shard);
     cache.compiler = compiler;
     let resolved = Arc::clone(&cache.resolved);
     Self { cache: Arc::new(RwLock::new(cache)), resolved, hosts: ArcSwap::from_pointee(HostRegistry::new()), compiler, limits: cfg.limits, render_options: cfg.render_options }
@@ -3822,24 +3704,15 @@ impl Service for TemplateService {
 }
 fn resolve_scoped_path(ns: &str, raw_path: &str) -> Result<(PathBuf, PathBuf), TemplateError> {
   let ns_path = PathBuf::from(normalize_namespace_str(ns).ok_or_else(|| TemplateError::Cache(format!("invalid template namespace `{ns}`")))?);
-  if raw_path.starts_with(['/', '\\']) || raw_path.contains(['\\', '\0']) {
-    return Err(TemplateError::Cache(format!("template path `{raw_path}` is not allowed within namespace `{ns}`")));
+  check_confined_rel(raw_path, &ns_path, "template path")?;
+  if Path::new(raw_path).components().any(|c| !matches!(c, PathComp::CurDir | PathComp::Normal(_))) {
+    return Err(TemplateError::Cache(format!("template path `{raw_path}` escapes namespace `{ns}`")));
   }
-  let (mut joined, mut has_normal) = (ns_path.clone(), false);
-  for comp in Path::new(raw_path).components() {
-    match comp {
-      PathComp::CurDir => {}
-      PathComp::Normal(seg) => {
-        joined.push(seg);
-        has_normal = true;
-      }
-      _ => return Err(TemplateError::Cache(format!("template path `{raw_path}` escapes namespace `{ns}`"))),
-    }
-  }
-  if !has_normal {
+  let joined = normalize_path(&ns_path.join(raw_path));
+  if joined == ns_path {
     return Err(TemplateError::Cache(format!("template path `{raw_path}` is empty within namespace `{ns}`")));
   }
-  (joined.starts_with(&ns_path) && joined != ns_path).then_some((ns_path, joined)).ok_or_else(|| TemplateError::Cache(format!("template path `{raw_path}` escapes namespace `{ns}`")))
+  joined.starts_with(&ns_path).then_some((ns_path, joined)).ok_or_else(|| TemplateError::Cache(format!("template path `{raw_path}` escapes namespace `{ns}`")))
 }
 
 fn resolve_scoped_entry(scope: &Scoped<TemplateService>, raw_path: &str) -> Result<(PathBuf, Option<PathBuf>), TemplateError> {
@@ -4051,6 +3924,20 @@ mod server_impl {
     }
   }
 
+  async fn run_blocking_render<T: Send + 'static>(cancel: &Arc<AtomicBool>, f: impl FnOnce() -> Result<T, TemplateError> + Send + 'static) -> Result<T, ServerError> {
+    let task = tokio::task::spawn_blocking(f);
+    match tokio::time::timeout(TEMPLATE_RENDER_TIMEOUT, task).await {
+      Ok(Ok(Ok(v))) => Ok(v),
+      Ok(Ok(Err(TemplateError::Cache(_)))) => Err(HttpError::new(404, Some("Not Found")).with_code("TEMPLATE_NOT_FOUND").into()),
+      Ok(Ok(Err(e))) => Err(ServerError::internal(e.redacted_message())),
+      Ok(Err(_)) => Err(ServerError::internal("template render task failed")),
+      Err(_) => {
+        cancel.store(true, AtomicOrdering::Release);
+        Err(ServerError::internal(VmErrorKind::Cancelled.redacted_label()))
+      }
+    }
+  }
+
   fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'static>(
     ctx: &CordisContext, path: impl Into<RoutePath>, template_id: impl Into<String>, props_fn: F, stream: bool,
   ) -> Result<Arc<HttpRoute>, TemplateError> {
@@ -4062,57 +3949,34 @@ mod server_impl {
     let h: HttpMiddleware = Arc::new(move |req, res, _| {
       let (t, resolved, f, permits) = (templates.clone(), Arc::clone(&resolved), Arc::clone(&pfn), Arc::clone(&render_permits));
       Box::pin(async move {
-        let map_e = |e: TemplateError| match e {
-          TemplateError::Cache(_) => HttpError::new(404, Some("Not Found")).with_code("TEMPLATE_NOT_FOUND").into(),
-          o => ServerError::internal(o.redacted_message()),
-        };
         let permit = permits.acquire_owned().await.map_err(|_| ServerError::internal("template renderer unavailable"))?;
         let props = f(&req);
         let cancel = Arc::new(AtomicBool::new(false));
         let mut guard = CancelOnDrop::new(Arc::clone(&cancel));
+        let cancel_bg = Arc::clone(&cancel);
         if stream {
           let slot_errors = SlotErrorStore::default();
           let slot_errors_bg = slot_errors.clone();
-          let cancel_bg = Arc::clone(&cancel);
-          let task = tokio::task::spawn_blocking(move || {
+          let (html, opts, permit) = run_blocking_render(&cancel, move || {
             let entry = t.resolve_for_render(&resolved.0, resolved.1.as_deref())?;
             let rc = t.build_render_context(&entry.graph).with_cancel_flag(cancel_bg);
             let html = render_to_ssr_html_inner(&entry.tpl, &props, &rc, true, Some(&slot_errors_bg))?;
-            Ok::<_, TemplateError>((html, rc.options, permit))
-          });
-          let (html, opts, permit) = match tokio::time::timeout(TEMPLATE_RENDER_TIMEOUT, task).await {
-            Ok(Ok(Ok(v))) => v,
-            Ok(Ok(Err(e))) => return Err(map_e(e)),
-            Ok(Err(_)) => return Err(ServerError::internal("template render task failed")),
-            Err(_) => {
-              cancel.store(true, AtomicOrdering::Release);
-              return Err(ServerError::internal(VmErrorKind::Cancelled.redacted_label()));
-            }
-          };
+            Ok((html, rc.options, permit))
+          })
+          .await?;
           apply_ssr_options(&res, &opts);
           let tpl_stream = TemplateStream { inner: Some(render_stream_with_options(html, opts)), cancel: Some(cancel), slot_errors: Some(slot_errors) };
           res.native_stream(Box::pin(GuardedTemplateStream { stream: tpl_stream, guard, _permit: permit }));
         } else {
-          let cancel_bg = Arc::clone(&cancel);
-          let task = tokio::task::spawn_blocking(move || {
+          let (html, opts) = run_blocking_render(&cancel, move || {
             let _permit = permit;
             let entry = t.resolve_for_render(&resolved.0, resolved.1.as_deref())?;
             let rc = t.build_render_context(&entry.graph).with_cancel_flag(cancel_bg);
             let html = render_to_string(&entry.tpl, &props, &rc)?;
-            Ok::<_, TemplateError>((html, rc.options))
-          });
-          let (html, opts) = match tokio::time::timeout(TEMPLATE_RENDER_TIMEOUT, task).await {
-            Ok(Ok(Ok(v))) => {
-              guard.disarm();
-              v
-            }
-            Ok(Ok(Err(e))) => return Err(map_e(e)),
-            Ok(Err(_)) => return Err(ServerError::internal("template render task failed")),
-            Err(_) => {
-              cancel.store(true, AtomicOrdering::Release);
-              return Err(ServerError::internal(VmErrorKind::Cancelled.redacted_label()));
-            }
-          };
+            Ok((html, rc.options))
+          })
+          .await?;
+          guard.disarm();
           res.set_html_with_options(html, &opts);
         }
         Ok(None)
