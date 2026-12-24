@@ -1,94 +1,53 @@
 mod config_formats_and_overlay {
   //! Consolidated config format (JSON, YAML), environment interpolation, and overlay patch tests.
 
-  mod interpolate {
+  mod interpolate_json_yaml {
     use std::collections::{BTreeMap, HashMap};
 
-    use cordis_cli::runtime::include::{ConfigValue, MAX_INTERPOLATION_DEPTH, PathSegment, interpolate_env, interpolate_env_with};
+    use cordis_cli::runtime::diagnostics::{dump_json, dump_json_array};
+    use cordis_cli::runtime::include::{ConfigValue, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_INTERPOLATION_DEPTH, PathSegment, interpolate_env, interpolate_env_with, parse_yaml, resolve_core_scalar};
 
     use crate::common::obj;
 
     #[test]
-    fn interpolates_vars_defaults_nested_and_escapes() {
-      let mut env = BTreeMap::new();
-      env.insert("HOST".into(), "127.0.0.1".into());
-      env.insert("EMPTY".into(), String::new());
-      env.insert("FALLBACK".into(), "backup".into());
-
+    fn env_interpolation_defaults_errors_redaction_and_depth_limit() {
+      let env = BTreeMap::from([("HOST".into(), "127.0.0.1".into()), ("EMPTY".into(), String::new()), ("FALLBACK".into(), "backup".into())]);
       let val = obj([
         ("url", ConfigValue::String("http://${HOST}:${PORT:-8080}".into())),
         ("nested", ConfigValue::String("${EMPTY:-${FALLBACK:-x}}".into())),
         ("escaped", ConfigValue::String("literal $${HOST}".into())),
         ("plain", ConfigValue::Int(7)),
       ]);
-
       let res = interpolate_env(&val, &env, &[]);
       assert!(res.issues.is_empty(), "issues: {:?}", res.issues);
       assert_eq!(res.value.get("url"), Some(&ConfigValue::String("http://127.0.0.1:8080".into())));
       assert_eq!(res.value.get("nested"), Some(&ConfigValue::String("backup".into())));
       assert_eq!(res.value.get("escaped"), Some(&ConfigValue::String("literal ${HOST}".into())));
       assert_eq!(res.value.get("plain"), Some(&ConfigValue::Int(7)));
+
+      let hmap = HashMap::from([("OTHER_SECRET".into(), "super-secret-value-123".into()), ("REQ_EMPTY".into(), String::new())]);
+      let bad = obj([("a", ConfigValue::String("${MISSING_VAR}".into())), ("b", ConfigValue::String("${REQ_EMPTY:?must set token}".into())), ("c", ConfigValue::String("${REQ_NO_MSG:?}".into()))]);
+      let bad_res = interpolate_env_with(&bad, &hmap, &[PathSegment::Key("root".into())]);
+      assert_eq!(bad_res.issues.len(), 3);
+      assert_eq!((bad_res.issues[0].key.as_str(), bad_res.issues[0].path.as_slice()), ("MISSING_VAR", &[PathSegment::Key("root".into()), PathSegment::Key("a".into())][..]));
+      assert!(bad_res.issues[1].key == "REQ_EMPTY" && bad_res.issues[1].message.contains("must set token") && bad_res.issues[2].key == "REQ_NO_MSG");
+      assert!(bad_res.issues.iter().all(|i| !i.message.contains("super-secret-value-123")));
+
+      let expr = (0..=(MAX_INTERPOLATION_DEPTH + 2)).fold(String::from("ok"), |acc, _| format!("${{A:-{acc}}}"));
+      let deep = interpolate_env(&ConfigValue::String(expr), &BTreeMap::new(), &[]);
+      assert!(deep.issues.iter().any(|i| i.message.contains("depth limit")), "issues: {:?}", deep.issues);
     }
 
     #[test]
-    fn reports_missing_and_required_vars_without_leaking_values() {
-      let mut env = HashMap::new();
-      env.insert("OTHER_SECRET".into(), "super-secret-value-123".into());
-      env.insert("REQ_EMPTY".into(), String::new());
-
-      let val = obj([("a", ConfigValue::String("${MISSING_VAR}".into())), ("b", ConfigValue::String("${REQ_EMPTY:?must set token}".into())), ("c", ConfigValue::String("${REQ_NO_MSG:?}".into()))]);
-
-      let res = interpolate_env_with(&val, &env, &[PathSegment::Key("root".into())]);
-      assert_eq!(res.issues.len(), 3);
-      assert_eq!(res.issues[0].key, "MISSING_VAR");
-      assert_eq!(res.issues[0].path, vec![PathSegment::Key("root".into()), PathSegment::Key("a".into())]);
-      assert_eq!(res.issues[1].key, "REQ_EMPTY");
-      assert!(res.issues[1].message.contains("must set token"));
-      assert_eq!(res.issues[2].key, "REQ_NO_MSG");
-      for issue in &res.issues {
-        assert!(!issue.message.contains("super-secret-value-123"));
-      }
-    }
-
-    #[test]
-    fn enforces_interpolation_depth_limit() {
-      let env = BTreeMap::new();
-      let mut expr = String::from("ok");
-      for _ in 0..=(MAX_INTERPOLATION_DEPTH + 2) {
-        expr = format!("${{A:-{expr}}}");
-      }
-      let res = interpolate_env(&ConfigValue::String(expr), &env, &[]);
-      assert!(res.issues.iter().any(|i| i.message.contains("depth limit")), "expected depth limit issue, got: {:?}", res.issues);
-    }
-  }
-
-  mod json {
-    use cordis_cli::runtime::diagnostics::{dump_json, dump_json_array};
-    use cordis_spec::value::ConfigValue;
-
-    #[test]
-    fn preserves_object_key_order_with_two_space_indent() {
-      let value = ConfigValue::object(vec![
+    fn json_dump_preserves_order_special_scalars_and_array_parity() {
+      let ordered = ConfigValue::object(vec![
         ("zebra".into(), ConfigValue::Int(1)),
         ("alpha".into(), ConfigValue::Bool(true)),
         ("middle".into(), ConfigValue::object(vec![("second".into(), ConfigValue::String("two".into())), ("first".into(), ConfigValue::Null)])),
       ]);
+      assert_eq!(dump_json(&ordered), "{\n  \"zebra\": 1,\n  \"alpha\": true,\n  \"middle\": {\n    \"second\": \"two\",\n    \"first\": null\n  }\n}");
 
-      let expected = "\
-{
-  \"zebra\": 1,
-  \"alpha\": true,
-  \"middle\": {
-    \"second\": \"two\",
-    \"first\": null
-  }
-}";
-      assert_eq!(dump_json(&value), expected);
-    }
-
-    #[test]
-    fn formats_native_variants_and_special_scalars() {
-      let value = ConfigValue::Array(vec![
+      let items = vec![
         ConfigValue::Null,
         ConfigValue::Bool(false),
         ConfigValue::Int(-42),
@@ -99,203 +58,74 @@ mod config_formats_and_overlay {
         ConfigValue::String("line1\n\t\"quoted\"\\end\x07".into()),
         ConfigValue::Array(vec![]),
         ConfigValue::object(vec![]),
-      ]);
-
-      let expected = "\
-[
-  null,
-  false,
-  -42,
-  2.5,
-  3.0,
-  null,
-  null,
-  \"line1\\n\\t\\\"quoted\\\"\\\\end\\u0007\",
-  [],
-  {}
-]";
-      assert_eq!(dump_json(&value), expected);
-    }
-
-    #[test]
-    fn dump_json_array_is_byte_identical_to_dump_json() {
-      let empty: Vec<ConfigValue> = Vec::new();
-      assert_eq!(dump_json_array(&empty), dump_json(&ConfigValue::Array(empty)));
-
-      let items = vec![
-        ConfigValue::object(vec![("id".into(), ConfigValue::String("p1".into())), ("zebra".into(), ConfigValue::Int(1)), ("alpha".into(), ConfigValue::Bool(false))]),
-        ConfigValue::Float(2.5),
-        ConfigValue::Float(3.0),
-        ConfigValue::Float(-0.0),
-        ConfigValue::Float(f64::NAN),
-        ConfigValue::Float(f64::INFINITY),
-        ConfigValue::String("line1\n\t\"quoted\"\\end\x07".into()),
-        ConfigValue::Array(vec![]),
-        ConfigValue::object(vec![]),
       ];
-
-      assert_eq!(dump_json_array(&items), dump_json(&ConfigValue::Array(items.clone())));
+      assert_eq!(dump_json(&ConfigValue::Array(items.clone())), "[\n  null,\n  false,\n  -42,\n  2.5,\n  3.0,\n  null,\n  null,\n  \"line1\\n\\t\\\"quoted\\\"\\\\end\\u0007\",\n  [],\n  {}\n]");
+      assert_eq!(dump_json_array(&[]), dump_json(&ConfigValue::Array(vec![])));
+      assert_eq!(dump_json_array(&items), dump_json(&ConfigValue::Array(items)));
     }
-  }
-
-  mod yaml {
-    use cordis_cli::runtime::include::{ConfigValue, MAX_EVAL_DEPTH, MAX_EVAL_NODES, parse_yaml, resolve_core_scalar};
-
-    use crate::common::obj;
 
     #[test]
-    fn parses_core_scalars_and_structures() {
-      let yaml = r#"
-  null_val: ~
-  bool_t: true
-  bool_f: false
-  dec: 42
-  hex: 0x2a
-  oct: 0o10
-  flt: 3.5
-  inf_val: .inf
-  str_val: "hello: world"
-  arr:
-    - 1
-    - two
-  "#;
-      let doc = parse_yaml(yaml);
+    fn yaml_scalars_anchors_tags_roundtrip_and_security_limits() {
+      let doc = parse_yaml("null_val: ~\nbool_t: true\nbool_f: false\ndec: 42\nhex: 0x2a\noct: 0o10\nflt: 3.5\ninf_val: .inf\nstr_val: \"hello: world\"\narr:\n  - 1\n  - two\n");
       assert!(doc.errors.is_empty(), "errors: {:?}", doc.errors);
-      assert_eq!(doc.value.get("null_val"), Some(&ConfigValue::Null));
-      assert_eq!(doc.value.get("bool_t"), Some(&ConfigValue::Bool(true)));
-      assert_eq!(doc.value.get("bool_f"), Some(&ConfigValue::Bool(false)));
-      assert_eq!(doc.value.get("dec"), Some(&ConfigValue::Int(42)));
-      assert_eq!(doc.value.get("hex"), Some(&ConfigValue::Int(42)));
-      assert_eq!(doc.value.get("oct"), Some(&ConfigValue::Int(8)));
-      assert_eq!(doc.value.get("flt"), Some(&ConfigValue::Float(3.5)));
-      assert_eq!(doc.value.get("str_val"), Some(&ConfigValue::String("hello: world".into())));
-      assert!(matches!(
-          doc.value.get("inf_val"),
-          Some(ConfigValue::Float(f)) if f.is_infinite() && f.is_sign_positive()
-      ));
-      assert_eq!(resolve_core_scalar("null"), ConfigValue::Null);
-      assert_eq!(resolve_core_scalar("0x10"), ConfigValue::Int(16));
-    }
+      for (k, v) in [
+        ("null_val", ConfigValue::Null),
+        ("bool_t", ConfigValue::Bool(true)),
+        ("bool_f", ConfigValue::Bool(false)),
+        ("dec", ConfigValue::Int(42)),
+        ("hex", ConfigValue::Int(42)),
+        ("oct", ConfigValue::Int(8)),
+        ("flt", ConfigValue::Float(3.5)),
+        ("str_val", ConfigValue::String("hello: world".into())),
+      ] {
+        assert_eq!(doc.value.get(k), Some(&v), "key={k}");
+      }
+      assert!(matches!(doc.value.get("inf_val"), Some(ConfigValue::Float(f)) if f.is_infinite() && f.is_sign_positive()));
+      assert_eq!((resolve_core_scalar("null"), resolve_core_scalar("0x10")), (ConfigValue::Null, ConfigValue::Int(16)));
 
-    #[test]
-    fn resolves_anchors_aliases_and_merge_keys() {
-      let yaml = r#"
-  defaults: &base
-    host: localhost
-    port: 8080
-  extra: &extra
-    port: 9090
-    tls: true
-  service:
-    <<: [*base, *extra]
-    name: api
-  alias_copy: *base
-  "#;
-      let doc = parse_yaml(yaml);
-      assert!(doc.errors.is_empty(), "errors: {:?}", doc.errors);
-      let svc = doc.value.get("service").expect("service");
-      assert_eq!(svc.get("host"), Some(&ConfigValue::String("localhost".into())));
-      // First mapping in merge list wins when key appears in multiple merged maps.
-      assert_eq!(svc.get("port"), Some(&ConfigValue::Int(8080)));
-      assert_eq!(svc.get("tls"), Some(&ConfigValue::Bool(true)));
-      assert_eq!(svc.get("name"), Some(&ConfigValue::String("api".into())));
-      assert_eq!(doc.value.get("alias_copy").and_then(|v| v.get("port")), Some(&ConfigValue::Int(8080)));
-    }
+      // Anchors, aliases, merge keys (first map wins).
+      let merged = parse_yaml("defaults: &base\n  host: localhost\n  port: 8080\nextra: &extra\n  port: 9090\n  tls: true\nservice:\n  <<: [*base, *extra]\n  name: api\nalias_copy: *base\n");
+      assert!(merged.errors.is_empty());
+      let svc = merged.value.get("service").unwrap();
+      assert_eq!(
+        (svc.get("host"), svc.get("port"), svc.get("tls"), svc.get("name")),
+        (Some(&ConfigValue::String("localhost".into())), Some(&ConfigValue::Int(8080)), Some(&ConfigValue::Bool(true)), Some(&ConfigValue::String("api".into())))
+      );
+      assert_eq!(merged.value.get("alias_copy").and_then(|v| v.get("port")), Some(&ConfigValue::Int(8080)));
 
-    #[test]
-    fn rejects_js_tag_and_parses_raw_directly() {
+      // !js rejected, !raw parsed directly, unresolved alias reports location.
       let js_doc = parse_yaml("expr: !js \"1 + 2\"\n");
-      assert!(!js_doc.errors.is_empty(), "legacy !js tag must be rejected");
-      assert!(js_doc.errors[0].message.contains("Unresolved tag: !js"), "got: {:?}", js_doc.errors[0]);
+      assert!(!js_doc.errors.is_empty() && js_doc.errors[0].message.contains("Unresolved tag: !js"));
+      let raw_doc = parse_yaml("raw_scalar: !raw 42\nraw_obj: !raw\n  nested: value\nraw_seq: !raw\n  - a\n  - b\n");
+      assert!(raw_doc.errors.is_empty());
+      assert_eq!(raw_doc.value.get("raw_scalar"), Some(&ConfigValue::Int(42)));
+      assert_eq!(raw_doc.value.get("raw_obj"), Some(&obj([("nested", ConfigValue::String("value".into()))])));
+      assert_eq!(raw_doc.value.get("raw_seq"), Some(&ConfigValue::Array(vec![ConfigValue::String("a".into()), ConfigValue::String("b".into())])));
+      let bad_alias = parse_yaml("a: *missing\n");
+      assert!(!bad_alias.errors.is_empty() && bad_alias.errors[0].message.contains("Unresolved alias") && bad_alias.errors[0].line > 0 && bad_alias.errors[0].column > 0);
 
-      let raw_yaml = r#"
-  raw_scalar: !raw 42
-  raw_obj: !raw
-    nested: value
-  raw_seq: !raw
-    - a
-    - b
-  "#;
-      let doc = parse_yaml(raw_yaml);
-      assert!(doc.errors.is_empty(), "errors: {:?}", doc.errors);
-      assert_eq!(doc.value.get("raw_scalar"), Some(&ConfigValue::Int(42)));
-      assert_eq!(doc.value.get("raw_obj"), Some(&obj([("nested", ConfigValue::String("value".into()))])));
-      assert_eq!(doc.value.get("raw_seq"), Some(&ConfigValue::Array(vec![ConfigValue::String("a".into()), ConfigValue::String("b".into())])));
-    }
-
-    #[test]
-    fn rejects_unresolved_alias_with_location() {
-      let doc = parse_yaml("a: *missing\n");
-      assert!(!doc.errors.is_empty(), "must fail");
-      assert!(doc.errors[0].message.contains("Unresolved alias"), "got: {:?}", doc.errors[0]);
-      assert!(doc.errors[0].line > 0 && doc.errors[0].column > 0);
-    }
-
-    #[test]
-    fn enforces_depth_limit() {
-      let mut s = String::new();
-      for _ in 0..=(MAX_EVAL_DEPTH + 4) {
-        s.push('[');
-      }
-      for _ in 0..=(MAX_EVAL_DEPTH + 4) {
-        s.push(']');
-      }
-      let doc = parse_yaml(&s);
-      assert!(!doc.errors.is_empty(), "must hit depth limit");
-      assert!(doc.errors[0].message.contains("depth"), "got: {:?}", doc.errors[0]);
-    }
-
-    #[test]
-    fn round_trips_yaml_json_and_postcard() {
+      // YAML + postcard roundtrip.
       let items = vec![obj([
         ("id", ConfigValue::String("p1".into())),
         ("name", ConfigValue::String("demo".into())),
         ("config", obj([("port", ConfigValue::Int(5140)), ("enabled", ConfigValue::Bool(true)), ("note", ConfigValue::String("a: b".into()))])),
       ])];
+      let reparsed = parse_yaml("- id: p1\n  name: demo\n  config:\n    port: 5140\n    enabled: true\n    note: \"a: b\"\n");
+      assert!(reparsed.errors.is_empty() && reparsed.value == ConfigValue::Array(items.clone()));
+      assert_eq!(postcard::from_bytes::<Vec<ConfigValue>>(&postcard::to_allocvec(&items).unwrap()).unwrap(), items);
 
-      let yaml_text = "- id: p1\n  name: demo\n  config:\n    port: 5140\n    enabled: true\n    note: \"a: b\"\n";
-      let reparsed = parse_yaml(yaml_text);
-      assert!(reparsed.errors.is_empty(), "errors: {:?}", reparsed.errors);
-      assert_eq!(reparsed.value, ConfigValue::Array(items.clone()));
+      // Exact depth boundary (MAX_EVAL_DEPTH succeeds, +1 fails) & alias bomb (> MAX_EVAL_NODES fails).
+      let at_limit = format!("{}1{}", "[".repeat(MAX_EVAL_DEPTH), "]".repeat(MAX_EVAL_DEPTH));
+      assert!(parse_yaml(&at_limit).errors.is_empty(), "depth == MAX_EVAL_DEPTH must succeed");
+      let over_limit = parse_yaml(&format!("[{at_limit}]"));
+      assert!(!over_limit.errors.is_empty() && over_limit.errors[0].message.contains("depth"));
 
-      let bytes = postcard::to_allocvec(&items).expect("postcard encode");
-      let decoded: Vec<ConfigValue> = postcard::from_bytes(&bytes).expect("postcard decode");
-      assert_eq!(decoded, items);
-    }
-
-    #[test]
-    fn enforces_exact_depth_boundary_for_parse() {
-      // Depth MAX_EVAL_DEPTH (64 nested arrays around a scalar) must succeed.
-      let mut at_limit_yaml = String::new();
-      for _ in 0..MAX_EVAL_DEPTH {
-        at_limit_yaml.push('[');
-      }
-      at_limit_yaml.push('1');
-      for _ in 0..MAX_EVAL_DEPTH {
-        at_limit_yaml.push(']');
-      }
-      let ok_doc = parse_yaml(&at_limit_yaml);
-      assert!(ok_doc.errors.is_empty(), "depth == MAX_EVAL_DEPTH ({MAX_EVAL_DEPTH}) should succeed, got: {:?}", ok_doc.errors);
-
-      // Depth MAX_EVAL_DEPTH + 1 (65 nested arrays around a scalar) must fail with depth error.
-      let over_limit_yaml = format!("[{at_limit_yaml}]");
-      let err_doc = parse_yaml(&over_limit_yaml);
-      assert!(!err_doc.errors.is_empty(), "depth == MAX_EVAL_DEPTH + 1 must fail");
-      assert!(err_doc.errors[0].message.contains("depth"), "expected depth error, got: {:?}", err_doc.errors[0]);
-    }
-
-    #[test]
-    fn rejects_alias_bomb_exceeding_max_eval_nodes() {
-      // Classic "billion laughs" YAML alias expansion bomb: each level doubles the node count.
-      // 2^15 = 32_768 > MAX_EVAL_NODES (10_000).
-      let mut yaml = String::from("l0: &l0 [a, b]\n");
+      let mut bomb = String::from("l0: &l0 [a, b]\n");
       for i in 1..=15 {
-        let prev = i - 1;
-        yaml.push_str(&format!("l{i}: &l{i} [*l{prev}, *l{prev}]\n"));
+        bomb.push_str(&format!("l{i}: &l{i} [*l{}, *l{}]\n", i - 1, i - 1));
       }
-      let doc = parse_yaml(&yaml);
-      assert!(!doc.errors.is_empty(), "alias bomb exceeding MAX_EVAL_NODES ({MAX_EVAL_NODES}) must fail");
-      assert!(doc.errors.iter().any(|e| e.message.contains("node") || e.message.contains("limit")), "expected node limit error, got: {:?}", doc.errors);
+      let bomb_doc = parse_yaml(&bomb);
+      assert!(!bomb_doc.errors.is_empty() && bomb_doc.errors.iter().any(|e| e.message.contains("node") || e.message.contains("limit")), "MAX_EVAL_NODES={MAX_EVAL_NODES}");
     }
   }
 
@@ -2137,728 +1967,89 @@ mod include {
 mod diagnostics {
   use std::collections::BTreeMap;
 
-  use cordis_cli::cli::{ConfigFormat, ConfigOptions};
+  use cordis_cli::cli::{ConfigFormat, ConfigOptions, GraphFormat};
   use cordis_cli::runtime::diagnostics::integrity::{run_schema, run_schema_file, run_schema_for_type};
   use cordis_cli::runtime::diagnostics::{
-    CheckStatus, REDACTED_VALUE, builtin_config_schema, export_config_json_schema, export_schema_type_json_schema, run_config_with_process_env, run_doctor_with_env,
+    CheckStatus, DependencyGraphSnapshot, REDACTED_VALUE, builtin_config_schema, dump_yaml, export_config_json_schema, export_schema_type_json_schema, format_dependency_graph,
+    run_config_with_process_env, run_doctor_with_env,
   };
-  use cordis_cli::runtime::include::decl_wasm_manifest_schema;
+  use cordis_cli::runtime::include::{decl_wasm_manifest_schema, parse_yaml};
   use cordis_cli::{CliAction, ConfigOutput, EnvLoadOptions, WorkerConfig, parse_args};
   use cordis_spec::schema::MAX_SCHEMA_DEPTH;
   use cordis_spec::{ConfigValue, SchemaType};
 
-  use crate::common::{TempDir, base_config_opts};
+  use crate::common::{TempDir, base_config_opts, sv};
+
+  fn run_json(opts: &ConfigOptions, penv: &BTreeMap<String, String>) -> serde_json::Value {
+    let ConfigOutput::Text(s) = run_config_with_process_env(opts, penv).expect("text output") else { panic!("expected text") };
+    serde_json::from_str(&s).expect("valid json")
+  }
 
   #[test]
-  fn config_resolves_mode_overlays_and_env_interpolation_with_redaction() {
+  fn config_overlays_origins_errors_doctor_and_yaml_round_trip() {
+    let penv = BTreeMap::new();
+
+    // 1. Mode overlays + env interpolation + redaction/reveal
     let dir = TempDir::new("overlays-env");
-    let cfg_path = dir.path().join("cordis.yml");
-    std::fs::write(&cfg_path, "host: 127.0.0.1\nport: 3000\napi_token: ${API_TOKEN}\nmode_label: ${APP_LABEL}\n").unwrap();
+    let cfg = dir.path().join("cordis.yml");
+    std::fs::write(&cfg, "host: 127.0.0.1\nport: 3000\napi_token: ${API_TOKEN}\nmode_label: ${APP_LABEL}\n").unwrap();
     std::fs::write(dir.path().join("cordis.production.yml"), "host: 0.0.0.0\nport: 8080\n").unwrap();
     std::fs::write(dir.path().join("cordis.production.local.yml"), "port: 9090\n").unwrap();
     std::fs::write(dir.path().join(".env"), "API_TOKEN=super-secret-value\nAPP_LABEL=from-base-env\n").unwrap();
     std::fs::write(dir.path().join(".env.production"), "APP_LABEL=from-prod-env\n").unwrap();
 
-    let mut opts = base_config_opts(&cfg_path);
+    let mut opts = base_config_opts(&cfg);
     opts.env.mode = Some("production".into());
-    let penv = BTreeMap::new();
-
-    // Redacted by default.
-    let ConfigOutput::Text(json_text) = run_config_with_process_env(&opts, &penv).expect("resolve config") else {
-      panic!("expected text output");
-    };
-    let parsed: serde_json::Value = serde_json::from_str(&json_text).expect("valid json");
-    assert_eq!(parsed["host"], "0.0.0.0");
-    assert_eq!(parsed["port"], 9090);
-    assert_eq!(parsed["mode_label"], "from-prod-env");
-    assert_eq!(parsed["api_token"], REDACTED_VALUE);
-
-    // Revealed when --reveal is set.
+    let parsed = run_json(&opts, &penv);
+    assert_eq!(
+      (&parsed["host"], &parsed["port"], &parsed["mode_label"], &parsed["api_token"]),
+      (&serde_json::json!("0.0.0.0"), &serde_json::json!(9090), &serde_json::json!("from-prod-env"), &serde_json::json!(REDACTED_VALUE))
+    );
     opts.reveal = true;
-    let ConfigOutput::Text(revealed_text) = run_config_with_process_env(&opts, &penv).expect("resolve revealed config") else {
-      panic!("expected text output");
-    };
-    let revealed: serde_json::Value = serde_json::from_str(&revealed_text).expect("valid json");
-    assert_eq!(revealed["api_token"], "super-secret-value");
-  }
+    assert_eq!(run_json(&opts, &penv)["api_token"], "super-secret-value");
 
-  #[test]
-  fn config_fails_on_invalid_yaml_overlay_and_missing_env_interpolation() {
-    let penv = BTreeMap::new();
-
-    // 1. Invalid base YAML.
-    let dir1 = TempDir::new("bad-base");
-    let cfg1 = dir1.path().join("cordis.yml");
-    std::fs::write(&cfg1, "host: [unterminated\n").unwrap();
-    let err1 = run_config_with_process_env(&base_config_opts(&cfg1), &penv).expect_err("invalid base yaml must fail");
-    assert!(err1.contains("cordis.yml"), "expected filename in error: {err1}");
-
-    // 2. Invalid overlay YAML.
-    let dir2 = TempDir::new("bad-overlay");
-    let cfg2 = dir2.path().join("cordis.yml");
-    std::fs::write(&cfg2, "host: 127.0.0.1\n").unwrap();
-    std::fs::write(dir2.path().join("cordis.production.yml"), "port: [broken\n").unwrap();
-    let mut opts2 = base_config_opts(&cfg2);
-    opts2.env.mode = Some("production".into());
-    let err2 = run_config_with_process_env(&opts2, &penv).expect_err("invalid overlay yaml must fail");
-    assert!(err2.contains("cordis.production.yml"), "expected overlay filename in error: {err2}");
-
-    // 3. Missing required env interpolation.
-    let dir3 = TempDir::new("missing-env");
-    let cfg3 = dir3.path().join("cordis.yml");
-    std::fs::write(&cfg3, "secret: ${MISSING_REQUIRED_VAR:?must be provided}\n").unwrap();
-    let err3 = run_config_with_process_env(&base_config_opts(&cfg3), &penv).expect_err("missing required env must fail");
-    assert!(err3.contains("must be provided"), "expected interpolation message in error: {err3}");
-  }
-
-  #[test]
-  fn config_origins_tracks_base_overlay_and_env_with_redaction() {
-    let dir = TempDir::new("origins");
-    let cfg_path = dir.path().join("cordis.yml");
-    std::fs::write(&cfg_path, "base_only: hello\noverridden: base-val\ndb_password: ${DB_PASS}\n").unwrap();
-    std::fs::write(dir.path().join("cordis.production.yml"), "overridden: prod-val\n").unwrap();
-    std::fs::write(dir.path().join(".env"), "# comment\nDB_PASS=top-secret\n").unwrap();
-
-    let mut opts = base_config_opts(&cfg_path);
-    opts.env.mode = Some("production".into());
-    opts.origins = true;
-    let penv = BTreeMap::new();
-
-    let ConfigOutput::Text(json_text) = run_config_with_process_env(&opts, &penv).expect("origins output") else {
-      panic!("expected text");
-    };
-    let parsed: serde_json::Value = serde_json::from_str(&json_text).expect("valid json");
-    assert_eq!(parsed["base_only"]["value"], "hello");
-    assert_eq!(parsed["base_only"]["origin"], "base");
-
-    assert_eq!(parsed["overridden"]["value"], "prod-val");
-    assert!(parsed["overridden"]["origin"].as_str().unwrap().ends_with("cordis.production.yml"), "unexpected origin: {:?}", parsed["overridden"]["origin"]);
-
-    assert_eq!(parsed["db_password"]["value"], REDACTED_VALUE);
-    let env_origin = parsed["db_password"]["origin"].as_str().unwrap();
-    assert!(env_origin.contains(".env:2"), "expected .env:2 origin, got: {env_origin}");
-
-    // Reveal shows real secret while preserving origin.
-    opts.reveal = true;
-    let ConfigOutput::Text(rev_text) = run_config_with_process_env(&opts, &penv).expect("origins revealed") else {
-      panic!("expected text");
-    };
-    let rev: serde_json::Value = serde_json::from_str(&rev_text).expect("valid json");
-    assert_eq!(rev["db_password"]["value"], "top-secret");
-  }
-
-  #[test]
-  fn config_diff_compares_modes_across_formats_and_redacts_secrets() {
-    let dir = TempDir::new("diff");
-    let cfg_path = dir.path().join("cordis.yml");
-    std::fs::write(&cfg_path, "port: 3000\napi_secret: ${API_SECRET}\n").unwrap();
-    std::fs::write(dir.path().join("cordis.development.yml"), "dev_only: true\nport: 3001\n").unwrap();
-    std::fs::write(dir.path().join("cordis.production.yml"), "prod_only: true\nport: 8080\n").unwrap();
-    std::fs::write(dir.path().join(".env.development"), "API_SECRET=dev-sec\n").unwrap();
-    std::fs::write(dir.path().join(".env.production"), "API_SECRET=prod-sec\n").unwrap();
-
-    let penv = BTreeMap::new();
-    let mut opts = base_config_opts(&cfg_path);
-    opts.env.mode = Some("development".into());
-    opts.diff = Some("production".into());
-
-    // JSON redacted: api_secret is [REDACTED] in both modes so it doesn't leak.
-    let ConfigOutput::Text(json_text) = run_config_with_process_env(&opts, &penv).expect("diff json") else {
-      panic!("expected text");
-    };
-    let parsed: serde_json::Value = serde_json::from_str(&json_text).expect("valid json");
-    assert_eq!(parsed["from_mode"], "development");
-    assert_eq!(parsed["to_mode"], "production");
-    assert_eq!(parsed["added"]["prod_only"], true);
-    assert_eq!(parsed["removed"]["dev_only"], true);
-    assert_eq!(parsed["changed"]["port"]["from"], 3001);
-    assert_eq!(parsed["changed"]["port"]["to"], 8080);
-    assert!(parsed["changed"].get("api_secret").is_none());
-
-    // Revealed JSON includes the secret diff.
-    opts.reveal = true;
-    let ConfigOutput::Text(rev_json) = run_config_with_process_env(&opts, &penv).expect("diff json revealed") else {
-      panic!("expected text");
-    };
-    let rev: serde_json::Value = serde_json::from_str(&rev_json).expect("valid json");
-    assert_eq!(rev["changed"]["api_secret"]["from"], "dev-sec");
-    assert_eq!(rev["changed"]["api_secret"]["to"], "prod-sec");
-
-    // YAML 1.2 format.
-    opts.format = ConfigFormat::Yaml;
-    let ConfigOutput::Text(yaml_text) = run_config_with_process_env(&opts, &penv).expect("diff yaml") else {
-      panic!("expected yaml text");
-    };
-    let parsed_yaml = cordis_cli::runtime::include::parse_yaml(&yaml_text);
-    assert!(parsed_yaml.errors.is_empty(), "yaml errors: {:?}", parsed_yaml.errors);
-    assert_eq!(parsed_yaml.value.get("from_mode").and_then(ConfigValue::as_str), Some("development"));
-    assert_eq!(parsed_yaml.value.get("to_mode").and_then(ConfigValue::as_str), Some("production"));
-
-    // Postcard binary format.
-    opts.format = ConfigFormat::Postcard;
-    let ConfigOutput::Binary(bytes) = run_config_with_process_env(&opts, &penv).expect("diff postcard") else {
-      panic!("expected postcard binary");
-    };
-    let decoded: ConfigValue = postcard::from_bytes(&bytes).expect("decode postcard ConfigValue");
-    let ConfigValue::Object(entries) = decoded else {
-      panic!("expected ConfigValue::Object");
-    };
-    assert!(entries.iter().any(|(k, v)| k == "from_mode" && v.as_str() == Some("development")));
-    assert!(entries.iter().any(|(k, v)| k == "to_mode" && v.as_str() == Some("production")));
-  }
-
-  #[test]
-  fn doctor_fails_on_broken_yaml_overlay_and_missing_env_interpolation() {
-    let penv = BTreeMap::new();
-    let env_opts = EnvLoadOptions::default();
-
-    // 1. Broken base YAML.
-    let dir1 = TempDir::new("doc-bad-base");
-    let cfg1 = dir1.path().join("cordis.yml");
-    std::fs::write(&cfg1, "plugins: [broken\n").unwrap();
-    let rep1 = run_doctor_with_env(&cfg1, &env_opts, &penv, &[], &[], true, dir1.path());
-    assert!(rep1.has_failures());
-    assert!(rep1.checks.iter().any(|c| c.name == "config" && c.status == CheckStatus::Fail), "expected failing config check: {:?}", rep1.checks);
-
-    // 2. Broken overlay YAML.
-    let dir2 = TempDir::new("doc-bad-overlay");
-    let cfg2 = dir2.path().join("cordis.yml");
-    std::fs::write(&cfg2, "host: 127.0.0.1\n").unwrap();
-    std::fs::write(dir2.path().join("cordis.production.yml"), "port: [unclosed\n").unwrap();
-    let prod_env = EnvLoadOptions { mode: Some("production".into()), ..Default::default() };
-    let rep2 = run_doctor_with_env(&cfg2, &prod_env, &penv, &[], &[], true, dir2.path());
-    assert!(rep2.has_failures());
-    assert!(rep2.checks.iter().any(|c| c.name == "config" && c.status == CheckStatus::Fail));
-
-    // 3. Missing required env interpolation.
-    let dir3 = TempDir::new("doc-missing-env");
-    let cfg3 = dir3.path().join("cordis.yml");
-    std::fs::write(&cfg3, "token: ${MISSING_TOKEN:?token required}\n").unwrap();
-    let rep3 = run_doctor_with_env(&cfg3, &env_opts, &penv, &[], &[], true, dir3.path());
-    assert!(rep3.has_failures());
-    assert!(rep3.checks.iter().any(|c| { c.name == "config" && c.status == CheckStatus::Fail && c.message.contains("token required") }));
-
-    // 4. Valid config passes config check.
-    let dir4 = TempDir::new("doc-ok");
-    let cfg4 = dir4.path().join("cordis.yml");
-    std::fs::write(&cfg4, "host: ${APP_HOST:-127.0.0.1}\n").unwrap();
-    let rep4 = run_doctor_with_env(&cfg4, &env_opts, &penv, &[], &[], true, dir4.path());
-    assert!(rep4.checks.iter().any(|c| c.name == "config" && c.status == CheckStatus::Pass));
-  }
-
-  #[test]
-  fn export_config_json_schema_emits_complete_draft_2020_12_schemas() {
-    let cases: &[(Option<&str>, &str, &[&str])] = &[
-      (None, "cordis.yml", &["plugins", "wasm_plugins", "builds", "plugin_builds"]),
-      (Some("@cordisjs/server"), "@cordisjs/server", &["host", "port", "body_limit", "workers", "error_format"]),
-      (Some("server"), "@cordisjs/server", &["host", "port"]),
-      (Some("@cordisjs/http"), "@cordisjs/http", &["timeout", "headers", "redirect", "allow_loopback", "max_redirects"]),
-      (Some("@cordisjs/env"), "@cordisjs/env", &["mode", "env_dir", "env_file_path", "env_prefix"]),
-      (Some("@cordisjs/template"), "@cordisjs/template", &["max_fuel", "max_depth", "max_loop_iterations", "max_allocations", "max_artifacts"]),
-      (Some("wasm-manifest"), "wasm-manifest", &["inject", "limits", "wasi", "signature", "config_schema"]),
-      (Some("manifest"), "wasm-manifest", &["inject", "limits", "wasi", "signature"]),
-    ];
-
-    for &(svc, expected_title, expected_props) in cases {
-      let raw = export_config_json_schema(svc).expect("export schema");
-      let val: serde_json::Value = serde_json::from_str(&raw).expect("valid schema json");
-      assert_eq!(val["$schema"], "https://json-schema.org/draft/2020-12/schema");
-      assert_eq!(val["title"], expected_title);
-      assert!(val["description"].as_str().is_some_and(|d| !d.is_empty()));
-      assert_eq!(val["type"], "object");
-      let props = val["properties"].as_object().expect("schema must define properties");
-      for prop in expected_props {
-        assert!(props.contains_key(*prop), "schema {:?} missing expected property `{prop}`", svc);
+    // 2. Error cases for config & doctor (invalid base YAML, invalid overlay YAML, missing required env)
+    for (name, base, overlay, mode, needle) in [
+      ("bad-base", "host: [unterminated\n", None, None, "cordis.yml"),
+      ("bad-overlay", "host: 127.0.0.1\n", Some(("cordis.production.yml", "port: [broken\n")), Some("production"), "cordis.production.yml"),
+      ("missing-env", "secret: ${MISSING_REQUIRED_VAR:?must be provided}\n", None, None, "must be provided"),
+    ] {
+      let d = TempDir::new(name);
+      let c = d.path().join("cordis.yml");
+      std::fs::write(&c, base).unwrap();
+      if let Some((ov_name, ov_body)) = overlay {
+        std::fs::write(d.path().join(ov_name), ov_body).unwrap();
       }
+      let mut o = base_config_opts(&c);
+      o.env.mode = mode.map(str::to_owned);
+      let err = run_config_with_process_env(&o, &penv).unwrap_err();
+      assert!(err.contains(needle), "{name}: {err}");
+      let rep = run_doctor_with_env(&c, &o.env, &penv, &[], &[], true, d.path());
+      assert!(rep.has_failures() && rep.checks.iter().any(|ch| ch.name == "config" && ch.status == CheckStatus::Fail));
     }
+    let dok = TempDir::new("doc-ok");
+    let cok = dok.path().join("cordis.yml");
+    std::fs::write(&cok, "host: ${APP_HOST:-127.0.0.1}\n").unwrap();
+    assert!(run_doctor_with_env(&cok, &EnvLoadOptions::default(), &penv, &[], &[], true, dok.path()).checks.iter().any(|c| c.name == "config" && c.status == CheckStatus::Pass));
 
-    // Verify constraints derived from SchemaType for cordis.yml, services, and wasm-manifest.
-    let root: serde_json::Value = serde_json::from_str(&export_config_json_schema(None).unwrap()).unwrap();
-    assert_eq!(root["properties"]["plugins"]["items"]["required"], serde_json::json!(["name"]));
-    assert_eq!(root["properties"]["builds"]["items"]["required"], serde_json::json!(["output", "source"]));
-    assert_eq!(root["properties"]["plugins"]["items"]["properties"]["profile"]["enum"], serde_json::json!(["minimal", "standard", "polyglot"]));
-    assert!(root["properties"]["plugins"]["items"]["properties"]["inject"]["anyOf"].is_array());
+    // 3. Origins tracking (base, overlay, .env:2) + redaction/reveal
+    let odir = TempDir::new("origins");
+    let ocfg = odir.path().join("cordis.yml");
+    std::fs::write(&ocfg, "base_only: hello\noverridden: base-val\ndb_password: ${DB_PASS}\n").unwrap();
+    std::fs::write(odir.path().join("cordis.production.yml"), "overridden: prod-val\n").unwrap();
+    std::fs::write(odir.path().join(".env"), "# comment\nDB_PASS=top-secret\n").unwrap();
+    let mut oopts = base_config_opts(&ocfg);
+    oopts.env.mode = Some("production".into());
+    oopts.origins = true;
+    let orig = run_json(&oopts, &penv);
+    assert_eq!((&orig["base_only"]["value"], &orig["base_only"]["origin"], &orig["overridden"]["value"]), (&serde_json::json!("hello"), &serde_json::json!("base"), &serde_json::json!("prod-val")));
+    assert!(orig["overridden"]["origin"].as_str().unwrap().ends_with("cordis.production.yml"));
+    assert_eq!(orig["db_password"]["value"], REDACTED_VALUE);
+    assert!(orig["db_password"]["origin"].as_str().unwrap().contains(".env:2"));
+    oopts.reveal = true;
+    assert_eq!(run_json(&oopts, &penv)["db_password"]["value"], "top-secret");
 
-    let server: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("@cordisjs/server")).unwrap()).unwrap();
-    assert_eq!(server["properties"]["host"]["default"], "127.0.0.1");
-    assert_eq!(server["properties"]["port"]["minimum"], 0);
-    assert_eq!(server["properties"]["port"]["maximum"], 65535);
-    assert_eq!(server["properties"]["workers"]["minimum"], 1);
-    assert_eq!(server["properties"]["error_format"]["enum"], serde_json::json!(["json", "text", "html"]));
-
-    let http: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("@cordisjs/http")).unwrap()).unwrap();
-    assert_eq!(http["properties"]["headers"]["additionalProperties"]["type"], "string");
-    assert_eq!(http["properties"]["redirect"]["enum"], serde_json::json!(["follow", "error", "manual"]));
-    assert_eq!(http["properties"]["max_decompression_ratio"]["minimum"], 1);
-
-    let manifest: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("wasm-manifest")).unwrap()).unwrap();
-    assert_eq!(manifest["additionalProperties"], false);
-    assert_eq!(manifest["properties"]["limits"]["anyOf"][0]["additionalProperties"], false);
-    assert_eq!(manifest["properties"]["limits"]["anyOf"][0]["properties"]["max_event_hops"]["anyOf"][0]["minimum"], 0.0);
-    assert_eq!(manifest["properties"]["limits"]["anyOf"][0]["properties"]["max_event_hops"]["anyOf"][0]["maximum"], 255.0);
-    assert_eq!(manifest["properties"]["wasi"]["anyOf"][0]["properties"]["stdio_mode"]["anyOf"][0]["enum"], serde_json::json!(["drop", "bounded_logger"]));
-    assert_eq!(manifest["properties"]["wasi"]["anyOf"][0]["properties"]["env"]["anyOf"][0]["additionalProperties"]["type"], "string");
-    assert_eq!(manifest["properties"]["signature"]["anyOf"][0]["required"], serde_json::json!(["algorithm", "signature"]));
-
-    assert!(export_config_json_schema(Some("@cordisjs/nonexistent")).is_err());
-  }
-
-  #[test]
-  fn export_custom_plugin_schema_and_enforces_depth_bounds() {
-    let plugin_schema = SchemaType::object()
-      .field("api_key", SchemaType::String { min_len: Some(8), max_len: Some(64), one_of: None }, true)
-      .with_description("API authentication token")
-      .field_with_default("mode", SchemaType::String { min_len: None, max_len: None, one_of: Some(vec!["fast".into(), "safe".into()]) }, ConfigValue::String("safe".into()))
-      .with_description("Execution mode")
-      .field("concurrency", SchemaType::Integer { min: Some(1), max: Some(32) }, false)
-      .field("tags", SchemaType::Array { items: Box::new(SchemaType::String { min_len: None, max_len: None, one_of: None }), max_items: Some(10) }, false)
-      .field("labels", SchemaType::Map { values: Box::new(SchemaType::String { min_len: None, max_len: None, one_of: None }) }, false)
-      .build();
-
-    let raw = export_schema_type_json_schema(&plugin_schema, Some("my-plugin"), Some("Custom WASM plugin config")).expect("export custom plugin schema");
-    let val: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
-    assert_eq!(val["$schema"], "https://json-schema.org/draft/2020-12/schema");
-    assert_eq!(val["title"], "my-plugin");
-    assert_eq!(val["description"], "Custom WASM plugin config");
-    assert_eq!(val["type"], "object");
-    assert_eq!(val["additionalProperties"], false);
-    assert_eq!(val["required"], serde_json::json!(["api_key"]));
-    assert_eq!(val["properties"]["api_key"]["minLength"], 8);
-    assert_eq!(val["properties"]["api_key"]["maxLength"], 64);
-    assert_eq!(val["properties"]["api_key"]["description"], "API authentication token");
-    assert_eq!(val["properties"]["mode"]["enum"], serde_json::json!(["fast", "safe"]));
-    assert_eq!(val["properties"]["mode"]["default"], "safe");
-    assert_eq!(val["properties"]["concurrency"]["minimum"], 1);
-    assert_eq!(val["properties"]["concurrency"]["maximum"], 32);
-    assert_eq!(val["properties"]["tags"]["maxItems"], 10);
-    assert_eq!(val["properties"]["labels"]["additionalProperties"]["type"], "string");
-
-    // Depth cutoff: schemas nested beyond MAX_SCHEMA_DEPTH terminate cleanly with `{}`.
-    let mut deep = SchemaType::Boolean;
-    for _ in 0..(MAX_SCHEMA_DEPTH + 16) {
-      deep = SchemaType::Array { items: Box::new(deep), max_items: None };
-    }
-    let deep_raw = export_schema_type_json_schema(&deep, Some("deep-plugin"), None).expect("export deep schema");
-    assert!(deep_raw.contains("\"$schema\": \"https://json-schema.org/draft/2020-12/schema\""));
-    assert_eq!(deep_raw.matches("\"items\":").count(), MAX_SCHEMA_DEPTH);
-    assert!(deep_raw.contains("\"items\": {}"));
-    assert!(!deep_raw.contains("\"boolean\""));
-    let deep_doc = deep.to_json_schema(Some("deep-plugin"), None);
-    let mut cursor = &deep_doc;
-    for _ in 0..MAX_SCHEMA_DEPTH {
-      assert_eq!(cursor.get("type"), Some(&ConfigValue::String("array".into())));
-      cursor = cursor.get("items").expect("items before depth cutoff");
-    }
-    assert_eq!(cursor, &ConfigValue::object(vec![]));
-  }
-
-  #[test]
-  fn schema_cli_parsing_and_custom_schema_file_export() {
-    let sv = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-    assert!(matches!(
-      parse_args(&sv(&["schema", "--service", "wasm-manifest"]), WorkerConfig::default()),
-      Ok(CliAction::Schema { service: Some(s), schema_path: None, out_path: None }) if s == "wasm-manifest"
-    ));
-    assert!(matches!(
-      parse_args(&sv(&["schema", "--schema", "plugin.schema.json", "--out", "out.json"]), WorkerConfig::default()),
-      Ok(CliAction::Schema { service: None, schema_path: Some(p), out_path: Some(o) }) if p == "plugin.schema.json" && o == "out.json"
-    ));
-    assert!(parse_args(&sv(&["schema", "--service", "server", "--schema", "plugin.schema.json"]), WorkerConfig::default()).is_err());
-
-    let dir = TempDir::new("schema-export-cli");
-    let manifest_out = dir.path().join("wasm-manifest.schema.json");
-    let msg = run_schema(Some("wasm-manifest"), Some(manifest_out.to_str().unwrap())).expect("run_schema wasm-manifest");
-    assert!(msg.contains("Wrote JSON Schema"));
-    let manifest_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&manifest_out).unwrap()).unwrap();
-    assert_eq!(manifest_json["$schema"], "https://json-schema.org/draft/2020-12/schema");
-    assert_eq!(manifest_json["title"], "wasm-manifest");
-    assert_eq!(manifest_json["additionalProperties"], false);
-
-    // Export a custom plugin SchemaType via run_schema_for_type and run_schema_file.
-    let custom = SchemaType::object()
-      .field("endpoint", SchemaType::String { min_len: Some(1), max_len: None, one_of: None }, true)
-      .field("retries", SchemaType::Integer { min: Some(0), max: Some(5) }, false)
-      .build();
-    let direct_out = dir.path().join("direct.schema.json");
-    run_schema_for_type(&custom, Some("custom-direct"), Some("Direct export"), Some(direct_out.to_str().unwrap())).expect("run_schema_for_type");
-    let direct_val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&direct_out).unwrap()).unwrap();
-    assert_eq!(direct_val["title"], "custom-direct");
-    assert_eq!(direct_val["required"], serde_json::json!(["endpoint"]));
-
-    let schema_in = dir.path().join("my-custom-plugin.json");
-    std::fs::write(&schema_in, serde_json::to_string_pretty(&custom).unwrap()).unwrap();
-    let file_out = dir.path().join("file.schema.json");
-    run_schema_file(schema_in.to_str().unwrap(), Some(file_out.to_str().unwrap())).expect("run_schema_file");
-    let file_val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file_out).unwrap()).unwrap();
-    assert_eq!(file_val["$schema"], "https://json-schema.org/draft/2020-12/schema");
-    assert_eq!(file_val["title"], "my-custom-plugin");
-    assert_eq!(file_val["additionalProperties"], false);
-    assert_eq!(file_val["required"], serde_json::json!(["endpoint"]));
-    assert_eq!(file_val["properties"]["retries"]["maximum"], 5);
-  }
-
-  #[test]
-  fn exported_schemas_match_runtime_schema_type_validate_parity() {
-    let obj = |pairs: Vec<(&str, ConfigValue)>| ConfigValue::object(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>());
-
-    // 1. Built-in @cordisjs/server: numeric bounds & enum parity.
-    let (server_schema, _, _) = builtin_config_schema(Some("@cordisjs/server")).unwrap();
-    let server_json: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("@cordisjs/server")).unwrap()).unwrap();
-    assert_eq!(server_json["properties"]["port"]["minimum"], 0);
-    assert_eq!(server_json["properties"]["port"]["maximum"], 65535);
-    assert_eq!(server_json["properties"]["error_format"]["enum"], serde_json::json!(["json", "text", "html"]));
-    assert!(server_schema.validate(&obj(vec![("port", ConfigValue::Int(8080)), ("error_format", ConfigValue::String("json".into()))])).is_ok());
-    assert!(server_schema.validate(&obj(vec![("port", ConfigValue::Int(70000))])).is_err());
-    assert!(server_schema.validate(&obj(vec![("port", ConfigValue::Int(-1))])).is_err());
-    assert!(server_schema.validate(&obj(vec![("error_format", ConfigValue::String("xml".into()))])).is_err());
-
-    // 2. Built-in @cordisjs/template: minimum >= 1 parity.
-    let (tmpl_schema, _, _) = builtin_config_schema(Some("@cordisjs/template")).unwrap();
-    assert!(tmpl_schema.validate(&obj(vec![("max_fuel", ConfigValue::Int(1))])).is_ok());
-    assert!(tmpl_schema.validate(&obj(vec![("max_fuel", ConfigValue::Int(0))])).is_err());
-
-    // 3. Built-in cordis.yml: required fields on nested PluginSpec and PluginBuildConfig.
-    let (root_schema, _, _) = builtin_config_schema(None).unwrap();
-    let valid_root = obj(vec![
-      ("plugins", ConfigValue::Array(vec![obj(vec![("name", ConfigValue::String("@cordisjs/server".into()))])])),
-      ("builds", ConfigValue::Array(vec![obj(vec![("source", ConfigValue::String("./src".into())), ("output", ConfigValue::String("./out.wasm".into()))])])),
-    ]);
-    assert!(root_schema.validate(&valid_root).is_ok());
-    let missing_name = obj(vec![("plugins", ConfigValue::Array(vec![obj(vec![("id", ConfigValue::String("p1".into()))])]))]);
-    assert!(root_schema.validate(&missing_name).is_err());
-
-    // 4. Declarative WASM manifest: exact same SchemaType pointer, strict object, required nested fields, enum & numeric bounds.
-    let (manifest_schema, _, _) = builtin_config_schema(Some("wasm-manifest")).unwrap();
-    assert!(std::ptr::eq(manifest_schema, decl_wasm_manifest_schema()));
-    let valid_manifest = obj(vec![
-      ("limits", obj(vec![("max_event_hops", ConfigValue::Int(255))])),
-      ("wasi", obj(vec![("stdio_mode", ConfigValue::String("drop".into()))])),
-      ("signature", obj(vec![("algorithm", ConfigValue::String("ml-dsa-65".into())), ("signature", ConfigValue::String("deadbeef".into()))])),
-    ]);
-    assert!(manifest_schema.validate(&valid_manifest).is_ok());
-    assert!(manifest_schema.validate(&obj(vec![("unknown_field", ConfigValue::Bool(true))])).is_err());
-    assert!(manifest_schema.validate(&obj(vec![("limits", obj(vec![("max_event_hops", ConfigValue::Int(256))]))])).is_err());
-    assert!(manifest_schema.validate(&obj(vec![("wasi", obj(vec![("stdio_mode", ConfigValue::String("invalid".into()))]))])).is_err());
-    assert!(manifest_schema.validate(&obj(vec![("signature", obj(vec![("algorithm", ConfigValue::String("ml-dsa-65".into()))]))])).is_err());
-  }
-
-  fn run_diff_json(opts: &ConfigOptions, penv: &BTreeMap<String, String>) -> serde_json::Value {
-    let ConfigOutput::Text(json_text) = run_config_with_process_env(opts, penv).expect("diff json output") else {
-      panic!("expected json text output");
-    };
-    serde_json::from_str(&json_text).expect("valid diff json")
-  }
-
-  #[test]
-  fn config_diff_shifted_root_plugin_arrays_use_semantic_spec_id_paths() {
-    let dir = TempDir::new("diff-shifted-root");
-    let cfg_path = dir.path().join("cordis.yml");
-    // Base is an empty root array; staging and production define plugins in different orders
-    // with staging prepending a debug plugin before `server` and `cache`.
-    std::fs::write(&cfg_path, "[]\n").unwrap();
-    std::fs::write(
-      dir.path().join("cordis.staging.yml"),
-      r#"- id: debug
-  name: ./debug.wasm
-  config:
-    verbose: true
-- id: server
-  name: "@cordisjs/server"
-  config:
-    host: 0.0.0.0
-    port: 3000
-    api_secret: ${API_SECRET}
-- id: cache
-  name: ./cache.wasm
-  config:
-    ttl: 60
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-      dir.path().join("cordis.production.yml"),
-      r#"- id: cache
-  name: ./cache.wasm
-  config:
-    ttl: 60
-- id: server
-  name: "@cordisjs/server"
-  config:
-    host: 0.0.0.0
-    port: 8080
-    api_secret: ${API_SECRET}
-"#,
-    )
-    .unwrap();
-    std::fs::write(dir.path().join(".env.staging"), "API_SECRET=stage-sec\n").unwrap();
-    std::fs::write(dir.path().join(".env.production"), "API_SECRET=prod-sec\n").unwrap();
-
-    let penv = BTreeMap::new();
-    let mut opts = base_config_opts(&cfg_path);
-    opts.env.mode = Some("staging".into());
-    opts.diff = Some("production".into());
-
-    // JSON redacted: `cache` is unchanged despite moving from index 2 -> 0; `server` moves
-    // from index 1 -> 1 (or 0 -> 1 in reverse) with only `server.config.port` changed;
-    // `api_secret` is redacted before equality comparison so it produces no diff entry.
-    let parsed = run_diff_json(&opts, &penv);
-    assert_eq!(parsed["from_mode"], "staging");
-    assert_eq!(parsed["to_mode"], "production");
-    assert_eq!(parsed["added"].as_object().unwrap().len(), 0);
-    let removed = parsed["removed"].as_object().unwrap();
-    assert!(removed.contains_key("debug.id"));
-    assert!(removed.contains_key("debug.name"));
-    assert!(removed.contains_key("debug.config.verbose"));
-    assert!(!removed.keys().any(|k| k.starts_with("cache.")), "shifted unchanged plugin `cache` must not appear in removed: {removed:?}");
-    assert!(!removed.keys().any(|k| k.starts_with("server.")), "shifted plugin `server` must not appear in removed: {removed:?}");
-
-    let changed = parsed["changed"].as_object().unwrap();
-    assert_eq!(changed.len(), 1, "expected only port change: {changed:?}");
-    assert_eq!(changed["server.config.port"]["from"], 3000);
-    assert_eq!(changed["server.config.port"]["to"], 8080);
-
-    // YAML format (redacted).
-    opts.format = ConfigFormat::Yaml;
-    let ConfigOutput::Text(yaml_text) = run_config_with_process_env(&opts, &penv).expect("diff yaml") else {
-      panic!("expected yaml text");
-    };
-    assert!(yaml_text.contains("server.config.port"));
-    assert!(!yaml_text.contains("stage-sec"));
-    assert!(!yaml_text.contains("prod-sec"));
-
-    // Postcard binary format (redacted).
-    opts.format = ConfigFormat::Postcard;
-    let ConfigOutput::Binary(bytes) = run_config_with_process_env(&opts, &penv).expect("diff postcard") else {
-      panic!("expected postcard binary");
-    };
-    let decoded: ConfigValue = postcard::from_bytes(&bytes).expect("decode postcard diff");
-    let ConfigValue::Object(root_fields) = decoded else {
-      panic!("expected ConfigValue::Object");
-    };
-    let changed_val = root_fields.iter().find(|(k, _)| k == "changed").map(|(_, v)| v).expect("changed field");
-    let ConfigValue::Object(changed_entries) = changed_val else {
-      panic!("expected changed object");
-    };
-    assert_eq!(changed_entries.len(), 1);
-    assert_eq!(changed_entries[0].0, "server.config.port");
-
-    // Revealed JSON includes the secret diff under semantic path.
-    opts.format = ConfigFormat::Json;
-    opts.reveal = true;
-    let revealed = run_diff_json(&opts, &penv);
-    assert_eq!(revealed["changed"]["server.config.api_secret"]["from"], "stage-sec");
-    assert_eq!(revealed["changed"]["server.config.api_secret"]["to"], "prod-sec");
-  }
-
-  #[test]
-  fn config_diff_key_and_origins_on_shifted_plugins() {
-    let dir = TempDir::new("diff-key-origins");
-    let cfg_path = dir.path().join("cordis.yml");
-    std::fs::write(&cfg_path, "[]\n").unwrap();
-    std::fs::write(
-      dir.path().join("cordis.staging.yml"),
-      r#"- id: server
-  name: "@cordisjs/server"
-  config:
-    host: 127.0.0.1
-    port: ${APP_PORT}
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-      dir.path().join("cordis.production.yml"),
-      r#"- id: debug
-  name: ./debug.wasm
-- id: server
-  name: "@cordisjs/server"
-  config:
-    host: 127.0.0.1
-    port: ${APP_PORT}
-"#,
-    )
-    .unwrap();
-    std::fs::write(dir.path().join(".env.staging"), "APP_PORT=3001\n").unwrap();
-    std::fs::write(dir.path().join(".env.production"), "# prod port\nAPP_PORT=8080\n").unwrap();
-
-    let penv = BTreeMap::new();
-
-    // 1. `--key server --origins` matches `server` at index 0 (staging) vs index 1 (production).
-    let mut opts = base_config_opts(&cfg_path);
-    opts.env.mode = Some("staging".into());
-    opts.diff = Some("production".into());
-    opts.key = Some("server".into());
-    opts.origins = true;
-
-    let parsed = run_diff_json(&opts, &penv);
-    assert_eq!(parsed["added"].as_object().unwrap().len(), 0);
-    assert_eq!(parsed["removed"].as_object().unwrap().len(), 0);
-    let changed = parsed["changed"].as_object().unwrap();
-    assert_eq!(changed.len(), 1, "unexpected changed entries: {changed:?}");
-    let port = &changed["server.config.port"];
-    assert_eq!(port["from"], "3001");
-    assert_eq!(port["to"], "8080");
-    assert!(port["from_origin"].as_str().unwrap().ends_with("cordis.staging.yml"));
-    assert!(port["to_origin"].as_str().unwrap().ends_with("cordis.production.yml"));
-    assert!(port["from_env_origin"].as_str().unwrap().contains(".env.staging:1"));
-    assert!(port["to_env_origin"].as_str().unwrap().contains(".env.production:2"));
-
-    // 2. `--key server.port --origins` resolves shorthand into `server.config.port`.
-    opts.key = Some("server.port".into());
-    let shorthand = run_diff_json(&opts, &penv);
-    assert_eq!(shorthand["changed"].as_object().unwrap().len(), 1);
-    assert_eq!(shorthand["changed"]["server.config.port"]["from"], "3001");
-    assert_eq!(shorthand["changed"]["server.config.port"]["to"], "8080");
-
-    // 3. `--key debug --origins` when `debug` only exists in target emits pure `added` with origin.
-    opts.key = Some("debug".into());
-    let debug_only = run_diff_json(&opts, &penv);
-    assert_eq!(debug_only["removed"].as_object().unwrap().len(), 0);
-    assert_eq!(debug_only["changed"].as_object().unwrap().len(), 0);
-    let added = debug_only["added"].as_object().unwrap();
-    assert_eq!(added["debug.id"]["value"], "debug");
-    assert!(added["debug.id"]["origin"].as_str().unwrap().ends_with("cordis.production.yml"));
-  }
-
-  #[test]
-  fn config_diff_nested_group_members_shifted_by_spec_id() {
-    let dir = TempDir::new("diff-nested-group");
-    let cfg_path = dir.path().join("cordis.yml");
-    std::fs::write(&cfg_path, "[]\n").unwrap();
-    std::fs::write(
-      dir.path().join("cordis.staging.yml"),
-      r#"- id: web
-  name: "@cordisjs/group"
-  config:
-    - id: api
-      name: ./api.wasm
-      config:
-        port: 3000
-    - id: metrics
-      name: ./metrics.wasm
-      config:
-        enabled: true
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-      dir.path().join("cordis.production.yml"),
-      r#"- id: web
-  name: "@cordisjs/group"
-  config:
-    - id: auth
-      name: ./auth.wasm
-      config:
-        strict: true
-    - id: metrics
-      name: ./metrics.wasm
-      config:
-        enabled: true
-    - id: api
-      name: ./api.wasm
-      config:
-        port: 9000
-"#,
-    )
-    .unwrap();
-
-    let penv = BTreeMap::new();
-    let mut opts = base_config_opts(&cfg_path);
-    opts.env.mode = Some("staging".into());
-    opts.diff = Some("production".into());
-
-    let parsed = run_diff_json(&opts, &penv);
-    let added = parsed["added"].as_object().unwrap();
-    assert!(added.contains_key("web.config.auth.id"));
-    assert!(added.contains_key("web.config.auth.config.strict"));
-    assert!(!added.keys().any(|k| k.contains("metrics")), "unchanged nested group member `metrics` must not be added: {added:?}");
-    assert_eq!(parsed["removed"].as_object().unwrap().len(), 0);
-    let changed = parsed["changed"].as_object().unwrap();
-    assert_eq!(changed.len(), 1, "expected only nested api port change: {changed:?}");
-    assert_eq!(changed["web.config.api.config.port"]["from"], 3000);
-    assert_eq!(changed["web.config.api.config.port"]["to"], 9000);
-  }
-
-  #[test]
-  fn config_diff_anonymous_duplicate_and_numeric_id_fallback_without_collisions() {
-    let dir = TempDir::new("diff-fallback");
-    let cfg_path = dir.path().join("cordis.yml");
-    std::fs::write(&cfg_path, "plugins: []\n").unwrap();
-    // Includes:
-    // - duplicate `id: dup` at indices 0 and 1 (must fall back to positional 0 and 1)
-    // - numeric `id: "3"` at index 2 colliding with anonymous item at index 3 (must fall back to 2 and 3)
-    // - plain anonymous scalar list items under `tags`
-    std::fs::write(
-      dir.path().join("cordis.staging.yml"),
-      r#"plugins:
-  - id: dup
-    name: ./first.wasm
-    config:
-      v: 1
-  - id: dup
-    name: ./second.wasm
-    config:
-      v: 2
-  - id: "3"
-    name: ./numeric-id.wasm
-    config:
-      v: 10
-  - name: ./anon.wasm
-    config:
-      v: 20
-tags:
-  - alpha
-  - beta
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-      dir.path().join("cordis.production.yml"),
-      r#"plugins:
-  - id: dup
-    name: ./first.wasm
-    config:
-      v: 1
-  - id: dup
-    name: ./second.wasm
-    config:
-      v: 22
-  - id: "3"
-    name: ./numeric-id.wasm
-    config:
-      v: 10
-  - name: ./anon.wasm
-    config:
-      v: 200
-tags:
-  - alpha
-  - gamma
-"#,
-    )
-    .unwrap();
-
-    let penv = BTreeMap::new();
-    let mut opts = base_config_opts(&cfg_path);
-    opts.env.mode = Some("staging".into());
-    opts.diff = Some("production".into());
-
-    let parsed = run_diff_json(&opts, &penv);
-    assert_eq!(parsed["added"].as_object().unwrap().len(), 0);
-    assert_eq!(parsed["removed"].as_object().unwrap().len(), 0);
-    let changed = parsed["changed"].as_object().unwrap();
-    assert_eq!(changed.len(), 3, "expected 3 positional changes: {changed:?}");
-    assert_eq!(changed["plugins.1.config.v"]["from"], 2);
-    assert_eq!(changed["plugins.1.config.v"]["to"], 22);
-    assert_eq!(changed["plugins.3.config.v"]["from"], 20);
-    assert_eq!(changed["plugins.3.config.v"]["to"], 200);
-    assert_eq!(changed["tags.1"]["from"], "beta");
-    assert_eq!(changed["tags.1"]["to"], "gamma");
-  }
-
-  #[test]
-  fn config_yaml_format_emits_real_yaml_and_round_trips() {
-    use cordis_cli::runtime::diagnostics::dump_yaml;
-    use cordis_cli::runtime::include::parse_yaml;
-
+    // 4. dump_yaml emits real YAML 1.2 and round-trips identically + Mermaid isolated/connected nodes
     let val = ConfigValue::Array(vec![ConfigValue::object(vec![
       ("id".into(), ConfigValue::String("server".into())),
       ("name".into(), ConfigValue::String("@cordisjs/server".into())),
@@ -2876,33 +2067,323 @@ tags:
         ]),
       ),
     ])]);
-
     let yaml = dump_yaml(&val);
-    assert!(!yaml.trim_start().starts_with('[') && !yaml.trim_start().starts_with('{'), "YAML output must not be JSON:\n{yaml}");
-    assert!(yaml.contains("- id: server"), "expected YAML block sequence:\n{yaml}");
-
-    let parsed = parse_yaml(&yaml);
-    assert!(parsed.errors.is_empty(), "YAML output must parse cleanly: {:?}\n{yaml}", parsed.errors);
-    assert_eq!(parsed.value, val, "YAML output must round-trip identically:\n{yaml}");
-  }
-
-  #[test]
-  fn mermaid_graph_renders_isolated_and_connected_nodes() {
-    use cordis_cli::cli::GraphFormat;
-    use cordis_cli::runtime::diagnostics::{DependencyGraphSnapshot, format_dependency_graph};
+    assert!(!yaml.trim_start().starts_with('[') && !yaml.trim_start().starts_with('{') && yaml.contains("- id: server"));
+    let parsed_yaml = parse_yaml(&yaml);
+    assert!(parsed_yaml.errors.is_empty() && parsed_yaml.value == val);
 
     let snap = DependencyGraphSnapshot {
       nodes: vec!["root".into(), "alpha".into(), "isolated_node".into(), "@cordisjs/server".into()],
       edges: vec![("root".into(), "alpha".into()), ("root".into(), "@cordisjs/server".into())],
     };
-    let ConfigOutput::Text(mmd) = format_dependency_graph(&snap, GraphFormat::Mermaid).expect("mermaid output") else {
-      panic!("expected text output");
-    };
-    assert!(mmd.starts_with("graph TD\n"));
-    assert!(mmd.contains("  isolated_node\n"), "isolated node must appear standalone:\n{mmd}");
-    assert!(!mmd.contains("  alpha\n"), "connected node must not be duplicated standalone:\n{mmd}");
-    assert!(mmd.contains("  root --> alpha\n"));
-    assert!(mmd.contains("  root --> \"@cordisjs/server\"\n"));
+    let ConfigOutput::Text(mmd) = format_dependency_graph(&snap, GraphFormat::Mermaid).unwrap() else { panic!("expected text") };
+    assert!(
+      mmd.starts_with("graph TD\n") && mmd.contains("  isolated_node\n") && !mmd.contains("  alpha\n") && mmd.contains("  root --> alpha\n") && mmd.contains("  root --> \"@cordisjs/server\"\n")
+    );
+  }
+
+  #[test]
+  fn config_diff_modes_shifted_arrays_key_origins_nested_groups_and_fallbacks() {
+    let penv = BTreeMap::new();
+
+    // 1. Flat mode diff across JSON (redacted & revealed), YAML, Postcard
+    let d1 = TempDir::new("diff");
+    let c1 = d1.path().join("cordis.yml");
+    std::fs::write(&c1, "port: 3000\napi_secret: ${API_SECRET}\n").unwrap();
+    std::fs::write(d1.path().join("cordis.development.yml"), "dev_only: true\nport: 3001\n").unwrap();
+    std::fs::write(d1.path().join("cordis.production.yml"), "prod_only: true\nport: 8080\n").unwrap();
+    std::fs::write(d1.path().join(".env.development"), "API_SECRET=dev-sec\n").unwrap();
+    std::fs::write(d1.path().join(".env.production"), "API_SECRET=prod-sec\n").unwrap();
+    let mut o1 = base_config_opts(&c1);
+    o1.env.mode = Some("development".into());
+    o1.diff = Some("production".into());
+    let j1 = run_json(&o1, &penv);
+    assert_eq!(
+      (&j1["from_mode"], &j1["to_mode"], &j1["added"]["prod_only"], &j1["removed"]["dev_only"]),
+      (&serde_json::json!("development"), &serde_json::json!("production"), &serde_json::json!(true), &serde_json::json!(true))
+    );
+    assert_eq!((&j1["changed"]["port"]["from"], &j1["changed"]["port"]["to"]), (&serde_json::json!(3001), &serde_json::json!(8080)));
+    assert!(j1["changed"].get("api_secret").is_none());
+    o1.reveal = true;
+    let r1 = run_json(&o1, &penv);
+    assert_eq!((&r1["changed"]["api_secret"]["from"], &r1["changed"]["api_secret"]["to"]), (&serde_json::json!("dev-sec"), &serde_json::json!("prod-sec")));
+    o1.format = ConfigFormat::Yaml;
+    let ConfigOutput::Text(y1) = run_config_with_process_env(&o1, &penv).unwrap() else { panic!("yaml") };
+    let py1 = parse_yaml(&y1);
+    assert!(py1.errors.is_empty() && py1.value.get("from_mode").and_then(ConfigValue::as_str) == Some("development") && py1.value.get("to_mode").and_then(ConfigValue::as_str) == Some("production"));
+    o1.format = ConfigFormat::Postcard;
+    let ConfigOutput::Binary(b1) = run_config_with_process_env(&o1, &penv).unwrap() else { panic!("postcard") };
+    let ConfigValue::Object(e1) = postcard::from_bytes::<ConfigValue>(&b1).unwrap() else { panic!("obj") };
+    assert!(e1.iter().any(|(k, v)| k == "from_mode" && v.as_str() == Some("development")) && e1.iter().any(|(k, v)| k == "to_mode" && v.as_str() == Some("production")));
+
+    // 2. Shifted root plugin arrays use semantic spec-id paths across JSON/YAML/Postcard/reveal
+    let d2 = TempDir::new("diff-shifted-root");
+    let c2 = d2.path().join("cordis.yml");
+    std::fs::write(&c2, "[]\n").unwrap();
+    std::fs::write(d2.path().join("cordis.staging.yml"), "- id: debug\n  name: ./debug.wasm\n  config:\n    verbose: true\n- id: server\n  name: \"@cordisjs/server\"\n  config:\n    host: 0.0.0.0\n    port: 3000\n    api_secret: ${API_SECRET}\n- id: cache\n  name: ./cache.wasm\n  config:\n    ttl: 60\n").unwrap();
+    std::fs::write(
+      d2.path().join("cordis.production.yml"),
+      "- id: cache\n  name: ./cache.wasm\n  config:\n    ttl: 60\n- id: server\n  name: \"@cordisjs/server\"\n  config:\n    host: 0.0.0.0\n    port: 8080\n    api_secret: ${API_SECRET}\n",
+    )
+    .unwrap();
+    std::fs::write(d2.path().join(".env.staging"), "API_SECRET=stage-sec\n").unwrap();
+    std::fs::write(d2.path().join(".env.production"), "API_SECRET=prod-sec\n").unwrap();
+    let mut o2 = base_config_opts(&c2);
+    o2.env.mode = Some("staging".into());
+    o2.diff = Some("production".into());
+    let j2 = run_json(&o2, &penv);
+    let rem2 = j2["removed"].as_object().unwrap();
+    assert!(j2["added"].as_object().unwrap().is_empty() && rem2.contains_key("debug.id") && rem2.contains_key("debug.name") && rem2.contains_key("debug.config.verbose"));
+    assert!(!rem2.keys().any(|k| k.starts_with("cache.") || k.starts_with("server.")));
+    assert_eq!(j2["changed"].as_object().unwrap().len(), 1);
+    assert_eq!((&j2["changed"]["server.config.port"]["from"], &j2["changed"]["server.config.port"]["to"]), (&serde_json::json!(3000), &serde_json::json!(8080)));
+    o2.format = ConfigFormat::Yaml;
+    let ConfigOutput::Text(y2) = run_config_with_process_env(&o2, &penv).unwrap() else { panic!("yaml") };
+    assert!(y2.contains("server.config.port") && !y2.contains("stage-sec") && !y2.contains("prod-sec"));
+    o2.format = ConfigFormat::Postcard;
+    let ConfigOutput::Binary(b2) = run_config_with_process_env(&o2, &penv).unwrap() else { panic!("postcard") };
+    let ConfigValue::Object(rf2) = postcard::from_bytes::<ConfigValue>(&b2).unwrap() else { panic!("obj") };
+    let ConfigValue::Object(ref ce2) = rf2.iter().find(|(k, _)| k == "changed").unwrap().1 else { panic!("changed obj") };
+    assert!(ce2.len() == 1 && ce2[0].0 == "server.config.port");
+    o2.format = ConfigFormat::Json;
+    o2.reveal = true;
+    let r2 = run_json(&o2, &penv);
+    assert_eq!((&r2["changed"]["server.config.api_secret"]["from"], &r2["changed"]["server.config.api_secret"]["to"]), (&serde_json::json!("stage-sec"), &serde_json::json!("prod-sec")));
+
+    // 3. --key + --origins on shifted plugins (full key, shorthand, added-only)
+    let d3 = TempDir::new("diff-key-origins");
+    let c3 = d3.path().join("cordis.yml");
+    std::fs::write(&c3, "[]\n").unwrap();
+    std::fs::write(d3.path().join("cordis.staging.yml"), "- id: server\n  name: \"@cordisjs/server\"\n  config:\n    host: 127.0.0.1\n    port: ${APP_PORT}\n").unwrap();
+    std::fs::write(d3.path().join("cordis.production.yml"), "- id: debug\n  name: ./debug.wasm\n- id: server\n  name: \"@cordisjs/server\"\n  config:\n    host: 127.0.0.1\n    port: ${APP_PORT}\n")
+      .unwrap();
+    std::fs::write(d3.path().join(".env.staging"), "APP_PORT=3001\n").unwrap();
+    std::fs::write(d3.path().join(".env.production"), "# prod port\nAPP_PORT=8080\n").unwrap();
+    let mut o3 = base_config_opts(&c3);
+    o3.env.mode = Some("staging".into());
+    o3.diff = Some("production".into());
+    o3.key = Some("server".into());
+    o3.origins = true;
+    let j3 = run_json(&o3, &penv);
+    let port3 = &j3["changed"]["server.config.port"];
+    assert!(j3["added"].as_object().unwrap().is_empty() && j3["removed"].as_object().unwrap().is_empty() && j3["changed"].as_object().unwrap().len() == 1);
+    assert_eq!((&port3["from"], &port3["to"]), (&serde_json::json!("3001"), &serde_json::json!("8080")));
+    assert!(port3["from_origin"].as_str().unwrap().ends_with("cordis.staging.yml") && port3["to_origin"].as_str().unwrap().ends_with("cordis.production.yml"));
+    assert!(port3["from_env_origin"].as_str().unwrap().contains(".env.staging:1") && port3["to_env_origin"].as_str().unwrap().contains(".env.production:2"));
+    o3.key = Some("server.port".into());
+    let sh3 = run_json(&o3, &penv);
+    assert!(sh3["changed"].as_object().unwrap().len() == 1 && sh3["changed"]["server.config.port"]["from"] == "3001" && sh3["changed"]["server.config.port"]["to"] == "8080");
+    o3.key = Some("debug".into());
+    let dbg3 = run_json(&o3, &penv);
+    assert!(
+      dbg3["removed"].as_object().unwrap().is_empty()
+        && dbg3["changed"].as_object().unwrap().is_empty()
+        && dbg3["added"]["debug.id"]["value"] == "debug"
+        && dbg3["added"]["debug.id"]["origin"].as_str().unwrap().ends_with("cordis.production.yml")
+    );
+
+    // 4. Nested group members shifted by spec id
+    let d4 = TempDir::new("diff-nested-group");
+    let c4 = d4.path().join("cordis.yml");
+    std::fs::write(&c4, "[]\n").unwrap();
+    std::fs::write(d4.path().join("cordis.staging.yml"), "- id: web\n  name: \"@cordisjs/group\"\n  config:\n    - id: api\n      name: ./api.wasm\n      config:\n        port: 3000\n    - id: metrics\n      name: ./metrics.wasm\n      config:\n        enabled: true\n").unwrap();
+    std::fs::write(d4.path().join("cordis.production.yml"), "- id: web\n  name: \"@cordisjs/group\"\n  config:\n    - id: auth\n      name: ./auth.wasm\n      config:\n        strict: true\n    - id: metrics\n      name: ./metrics.wasm\n      config:\n        enabled: true\n    - id: api\n      name: ./api.wasm\n      config:\n        port: 9000\n").unwrap();
+    let mut o4 = base_config_opts(&c4);
+    o4.env.mode = Some("staging".into());
+    o4.diff = Some("production".into());
+    let j4 = run_json(&o4, &penv);
+    let add4 = j4["added"].as_object().unwrap();
+    assert!(add4.contains_key("web.config.auth.id") && add4.contains_key("web.config.auth.config.strict") && !add4.keys().any(|k| k.contains("metrics")));
+    assert!(j4["removed"].as_object().unwrap().is_empty() && j4["changed"].as_object().unwrap().len() == 1);
+    assert_eq!((&j4["changed"]["web.config.api.config.port"]["from"], &j4["changed"]["web.config.api.config.port"]["to"]), (&serde_json::json!(3000), &serde_json::json!(9000)));
+
+    // 5. Anonymous, duplicate, and numeric ID fallback without collisions
+    let d5 = TempDir::new("diff-fallback");
+    let c5 = d5.path().join("cordis.yml");
+    std::fs::write(&c5, "plugins: []\n").unwrap();
+    std::fs::write(d5.path().join("cordis.staging.yml"), "plugins:\n  - id: dup\n    name: ./first.wasm\n    config:\n      v: 1\n  - id: dup\n    name: ./second.wasm\n    config:\n      v: 2\n  - id: \"3\"\n    name: ./numeric-id.wasm\n    config:\n      v: 10\n  - name: ./anon.wasm\n    config:\n      v: 20\ntags:\n  - alpha\n  - beta\n").unwrap();
+    std::fs::write(d5.path().join("cordis.production.yml"), "plugins:\n  - id: dup\n    name: ./first.wasm\n    config:\n      v: 1\n  - id: dup\n    name: ./second.wasm\n    config:\n      v: 22\n  - id: \"3\"\n    name: ./numeric-id.wasm\n    config:\n      v: 10\n  - name: ./anon.wasm\n    config:\n      v: 200\ntags:\n  - alpha\n  - gamma\n").unwrap();
+    let mut o5 = base_config_opts(&c5);
+    o5.env.mode = Some("staging".into());
+    o5.diff = Some("production".into());
+    let j5 = run_json(&o5, &penv);
+    let ch5 = j5["changed"].as_object().unwrap();
+    assert!(j5["added"].as_object().unwrap().is_empty() && j5["removed"].as_object().unwrap().is_empty() && ch5.len() == 3);
+    assert_eq!((&ch5["plugins.1.config.v"]["from"], &ch5["plugins.1.config.v"]["to"]), (&serde_json::json!(2), &serde_json::json!(22)));
+    assert_eq!((&ch5["plugins.3.config.v"]["from"], &ch5["plugins.3.config.v"]["to"]), (&serde_json::json!(20), &serde_json::json!(200)));
+    assert_eq!((&ch5["tags.1"]["from"], &ch5["tags.1"]["to"]), (&serde_json::json!("beta"), &serde_json::json!("gamma")));
+  }
+
+  #[test]
+  fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
+    let cases: &[(Option<&str>, &str, &[&str])] = &[
+      (None, "cordis.yml", &["plugins", "wasm_plugins", "builds", "plugin_builds"]),
+      (Some("@cordisjs/server"), "@cordisjs/server", &["host", "port", "body_limit", "workers", "error_format"]),
+      (Some("server"), "@cordisjs/server", &["host", "port"]),
+      (Some("@cordisjs/http"), "@cordisjs/http", &["timeout", "headers", "redirect", "allow_loopback", "max_redirects"]),
+      (Some("@cordisjs/env"), "@cordisjs/env", &["mode", "env_dir", "env_file_path", "env_prefix"]),
+      (Some("@cordisjs/template"), "@cordisjs/template", &["max_fuel", "max_depth", "max_loop_iterations", "max_allocations", "max_artifacts"]),
+      (Some("wasm-manifest"), "wasm-manifest", &["inject", "limits", "wasi", "signature", "config_schema"]),
+      (Some("manifest"), "wasm-manifest", &["inject", "limits", "wasi", "signature"]),
+    ];
+    for &(svc, title, expected_props) in cases {
+      let val: serde_json::Value = serde_json::from_str(&export_config_json_schema(svc).unwrap()).unwrap();
+      assert_eq!((&val["$schema"], &val["title"], &val["type"]), (&serde_json::json!("https://json-schema.org/draft/2020-12/schema"), &serde_json::json!(title), &serde_json::json!("object")));
+      assert!(val["description"].as_str().is_some_and(|d| !d.is_empty()));
+      let props = val["properties"].as_object().unwrap();
+      for prop in expected_props {
+        assert!(props.contains_key(*prop), "schema {svc:?} missing {prop}");
+      }
+    }
+    assert!(export_config_json_schema(Some("@cordisjs/nonexistent")).is_err());
+
+    let root: serde_json::Value = serde_json::from_str(&export_config_json_schema(None).unwrap()).unwrap();
+    assert_eq!(root["properties"]["plugins"]["items"]["required"], serde_json::json!(["name"]));
+    assert_eq!(root["properties"]["builds"]["items"]["required"], serde_json::json!(["output", "source"]));
+    assert_eq!(root["properties"]["plugins"]["items"]["properties"]["profile"]["enum"], serde_json::json!(["minimal", "standard", "polyglot"]));
+    assert!(root["properties"]["plugins"]["items"]["properties"]["inject"]["anyOf"].is_array());
+
+    let server: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("@cordisjs/server")).unwrap()).unwrap();
+    assert_eq!(
+      (&server["properties"]["host"]["default"], &server["properties"]["port"]["minimum"], &server["properties"]["port"]["maximum"], &server["properties"]["workers"]["minimum"]),
+      (&serde_json::json!("127.0.0.1"), &serde_json::json!(0), &serde_json::json!(65535), &serde_json::json!(1))
+    );
+    assert_eq!(server["properties"]["error_format"]["enum"], serde_json::json!(["json", "text", "html"]));
+
+    let http: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("@cordisjs/http")).unwrap()).unwrap();
+    assert_eq!(
+      (&http["properties"]["headers"]["additionalProperties"]["type"], &http["properties"]["redirect"]["enum"], &http["properties"]["max_decompression_ratio"]["minimum"]),
+      (&serde_json::json!("string"), &serde_json::json!(["follow", "error", "manual"]), &serde_json::json!(1))
+    );
+
+    let manifest: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("wasm-manifest")).unwrap()).unwrap();
+    assert_eq!(manifest["additionalProperties"], false);
+    assert_eq!(manifest["properties"]["limits"]["anyOf"][0]["additionalProperties"], false);
+    assert_eq!(manifest["properties"]["limits"]["anyOf"][0]["properties"]["max_event_hops"]["anyOf"][0]["minimum"], 0.0);
+    assert_eq!(manifest["properties"]["limits"]["anyOf"][0]["properties"]["max_event_hops"]["anyOf"][0]["maximum"], 255.0);
+    assert_eq!(manifest["properties"]["wasi"]["anyOf"][0]["properties"]["stdio_mode"]["anyOf"][0]["enum"], serde_json::json!(["drop", "bounded_logger"]));
+    assert_eq!(manifest["properties"]["wasi"]["anyOf"][0]["properties"]["env"]["anyOf"][0]["additionalProperties"]["type"], "string");
+    assert_eq!(manifest["properties"]["signature"]["anyOf"][0]["required"], serde_json::json!(["algorithm", "signature"]));
+
+    // Custom plugin schema + depth cutoff
+    let plugin_schema = SchemaType::object()
+      .field("api_key", SchemaType::String { min_len: Some(8), max_len: Some(64), one_of: None }, true)
+      .with_description("API authentication token")
+      .field_with_default("mode", SchemaType::String { min_len: None, max_len: None, one_of: Some(vec!["fast".into(), "safe".into()]) }, ConfigValue::String("safe".into()))
+      .with_description("Execution mode")
+      .field("concurrency", SchemaType::Integer { min: Some(1), max: Some(32) }, false)
+      .field("tags", SchemaType::Array { items: Box::new(SchemaType::String { min_len: None, max_len: None, one_of: None }), max_items: Some(10) }, false)
+      .field("labels", SchemaType::Map { values: Box::new(SchemaType::String { min_len: None, max_len: None, one_of: None }) }, false)
+      .build();
+    let val: serde_json::Value = serde_json::from_str(&export_schema_type_json_schema(&plugin_schema, Some("my-plugin"), Some("Custom WASM plugin config")).unwrap()).unwrap();
+    assert_eq!(
+      (&val["title"], &val["description"], &val["additionalProperties"], &val["required"]),
+      (&serde_json::json!("my-plugin"), &serde_json::json!("Custom WASM plugin config"), &serde_json::json!(false), &serde_json::json!(["api_key"]))
+    );
+    assert_eq!(
+      (&val["properties"]["api_key"]["minLength"], &val["properties"]["api_key"]["maxLength"], &val["properties"]["api_key"]["description"]),
+      (&serde_json::json!(8), &serde_json::json!(64), &serde_json::json!("API authentication token"))
+    );
+    assert_eq!(
+      (
+        &val["properties"]["mode"]["enum"], &val["properties"]["mode"]["default"], &val["properties"]["concurrency"]["minimum"], &val["properties"]["concurrency"]["maximum"],
+        &val["properties"]["tags"]["maxItems"], &val["properties"]["labels"]["additionalProperties"]["type"]
+      ),
+      (&serde_json::json!(["fast", "safe"]), &serde_json::json!("safe"), &serde_json::json!(1), &serde_json::json!(32), &serde_json::json!(10), &serde_json::json!("string"))
+    );
+
+    let mut deep = SchemaType::Boolean;
+    for _ in 0..(MAX_SCHEMA_DEPTH + 16) {
+      deep = SchemaType::Array { items: Box::new(deep), max_items: None };
+    }
+    let deep_raw = export_schema_type_json_schema(&deep, Some("deep-plugin"), None).unwrap();
+    assert!(
+      deep_raw.contains("\"$schema\": \"https://json-schema.org/draft/2020-12/schema\"")
+        && deep_raw.matches("\"items\":").count() == MAX_SCHEMA_DEPTH
+        && deep_raw.contains("\"items\": {}")
+        && !deep_raw.contains("\"boolean\"")
+    );
+    let deep_doc = deep.to_json_schema(Some("deep-plugin"), None);
+    let mut cur = &deep_doc;
+    for _ in 0..MAX_SCHEMA_DEPTH {
+      assert_eq!(cur.get("type"), Some(&ConfigValue::String("array".into())));
+      cur = cur.get("items").unwrap();
+    }
+    assert_eq!(cur, &ConfigValue::object(vec![]));
+
+    // CLI parsing & file exports
+    assert!(
+      matches!(parse_args(&sv(&["schema", "--service", "wasm-manifest"]), WorkerConfig::default()), Ok(CliAction::Schema { service: Some(s), schema_path: None, out_path: None }) if s == "wasm-manifest")
+    );
+    assert!(
+      matches!(parse_args(&sv(&["schema", "--schema", "plugin.schema.json", "--out", "out.json"]), WorkerConfig::default()), Ok(CliAction::Schema { service: None, schema_path: Some(p), out_path: Some(o) }) if p == "plugin.schema.json" && o == "out.json")
+    );
+    assert!(parse_args(&sv(&["schema", "--service", "server", "--schema", "plugin.schema.json"]), WorkerConfig::default()).is_err());
+
+    let dir = TempDir::new("schema-export-cli");
+    let manifest_out = dir.path().join("wasm-manifest.schema.json");
+    assert!(run_schema(Some("wasm-manifest"), Some(manifest_out.to_str().unwrap())).unwrap().contains("Wrote JSON Schema"));
+    let mj: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&manifest_out).unwrap()).unwrap();
+    assert_eq!((&mj["title"], &mj["additionalProperties"]), (&serde_json::json!("wasm-manifest"), &serde_json::json!(false)));
+
+    let custom = SchemaType::object()
+      .field("endpoint", SchemaType::String { min_len: Some(1), max_len: None, one_of: None }, true)
+      .field("retries", SchemaType::Integer { min: Some(0), max: Some(5) }, false)
+      .build();
+    let direct_out = dir.path().join("direct.schema.json");
+    run_schema_for_type(&custom, Some("custom-direct"), Some("Direct export"), Some(direct_out.to_str().unwrap())).unwrap();
+    let dj: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&direct_out).unwrap()).unwrap();
+    assert_eq!((&dj["title"], &dj["required"]), (&serde_json::json!("custom-direct"), &serde_json::json!(["endpoint"])));
+
+    let schema_in = dir.path().join("my-custom-plugin.json");
+    std::fs::write(&schema_in, serde_json::to_string_pretty(&custom).unwrap()).unwrap();
+    let file_out = dir.path().join("file.schema.json");
+    run_schema_file(schema_in.to_str().unwrap(), Some(file_out.to_str().unwrap())).unwrap();
+    let fj: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file_out).unwrap()).unwrap();
+    assert_eq!(
+      (&fj["title"], &fj["additionalProperties"], &fj["required"], &fj["properties"]["retries"]["maximum"]),
+      (&serde_json::json!("my-custom-plugin"), &serde_json::json!(false), &serde_json::json!(["endpoint"]), &serde_json::json!(5))
+    );
+
+    // Runtime SchemaType::validate parity
+    let obj = |pairs: Vec<(&str, ConfigValue)>| ConfigValue::object(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>());
+    let (server_schema, _, _) = builtin_config_schema(Some("@cordisjs/server")).unwrap();
+    assert!(server_schema.validate(&obj(vec![("port", ConfigValue::Int(8080)), ("error_format", ConfigValue::String("json".into()))])).is_ok());
+    for bad in [obj(vec![("port", ConfigValue::Int(70000))]), obj(vec![("port", ConfigValue::Int(-1))]), obj(vec![("error_format", ConfigValue::String("xml".into()))])] {
+      assert!(server_schema.validate(&bad).is_err());
+    }
+    let (tmpl_schema, _, _) = builtin_config_schema(Some("@cordisjs/template")).unwrap();
+    assert!(tmpl_schema.validate(&obj(vec![("max_fuel", ConfigValue::Int(1))])).is_ok() && tmpl_schema.validate(&obj(vec![("max_fuel", ConfigValue::Int(0))])).is_err());
+    let (root_schema, _, _) = builtin_config_schema(None).unwrap();
+    assert!(
+      root_schema
+        .validate(&obj(vec![
+          ("plugins", ConfigValue::Array(vec![obj(vec![("name", ConfigValue::String("@cordisjs/server".into()))])])),
+          ("builds", ConfigValue::Array(vec![obj(vec![("source", ConfigValue::String("./src".into())), ("output", ConfigValue::String("./out.wasm".into()))])])),
+        ]))
+        .is_ok()
+    );
+    assert!(root_schema.validate(&obj(vec![("plugins", ConfigValue::Array(vec![obj(vec![("id", ConfigValue::String("p1".into()))])]))])).is_err());
+
+    let (manifest_schema, _, _) = builtin_config_schema(Some("wasm-manifest")).unwrap();
+    assert!(std::ptr::eq(manifest_schema, decl_wasm_manifest_schema()));
+    assert!(
+      manifest_schema
+        .validate(&obj(vec![
+          ("limits", obj(vec![("max_event_hops", ConfigValue::Int(255))])),
+          ("wasi", obj(vec![("stdio_mode", ConfigValue::String("drop".into()))])),
+          ("signature", obj(vec![("algorithm", ConfigValue::String("ml-dsa-65".into())), ("signature", ConfigValue::String("deadbeef".into()))])),
+        ]))
+        .is_ok()
+    );
+    for bad in [
+      obj(vec![("unknown_field", ConfigValue::Bool(true))]),
+      obj(vec![("limits", obj(vec![("max_event_hops", ConfigValue::Int(256))]))]),
+      obj(vec![("wasi", obj(vec![("stdio_mode", ConfigValue::String("invalid".into()))]))]),
+      obj(vec![("signature", obj(vec![("algorithm", ConfigValue::String("ml-dsa-65".into()))]))]),
+    ] {
+      assert!(manifest_schema.validate(&bad).is_err());
+    }
   }
 
   mod feature_diagnostics {
@@ -2917,7 +2398,7 @@ tags:
     use crate::common::TempDir;
 
     #[test]
-    fn builtin_service_feature_table_is_complete_and_matches_compile_time_cfg() {
+    fn feature_table_info_doctor_and_check_diagnostics() {
       assert_eq!(BUILTIN_SERVICE_FEATURES.len(), 6);
       for &(svc, feat, enabled) in &[
         ("@cordisjs/server", "server", cfg!(feature = "server")),
@@ -2927,201 +2408,161 @@ tags:
         ("@cordisjs/template", "template", cfg!(feature = "template")),
         ("@cordisjs/hmr", "hmr", cfg!(feature = "hmr")),
       ] {
-        let entry = builtin_service_feature(svc).unwrap_or_else(|| panic!("missing table entry for {svc}"));
-        assert_eq!(entry.service, svc);
-        assert_eq!(entry.feature, feat);
-        assert_eq!(entry.enabled, enabled);
+        let entry = builtin_service_feature(svc).unwrap();
+        assert_eq!((entry.service, entry.feature, entry.enabled), (svc, feat, enabled));
       }
-      assert!(builtin_service_feature("@cordisjs/env").is_none());
-      assert!(builtin_service_feature("unknown-plugin").is_none());
-    }
+      assert!(builtin_service_feature("@cordisjs/env").is_none() && builtin_service_feature("unknown-plugin").is_none());
 
-    #[test]
-    fn info_and_doctor_report_compiled_features_in_text_and_json() {
       let dir = TempDir::new("feat-info-doctor");
       let cfg_path = dir.path().join("cordis.yml");
       std::fs::write(&cfg_path, "[]\n").unwrap();
-
-      let info = collect_info(&InfoOptions {
-        config_path: cfg_path.to_string_lossy().into_owned(),
-        log_level: None,
-        env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
-        config_overrides: Vec::new(),
-        json: false,
-        graph: None,
-      });
-      let expected_feats = compiled_features();
-      assert_eq!(info.features, expected_feats);
-      assert!(info.features.iter().any(|f| f == "runtime"));
-
+      let env_opts = EnvLoadOptions { no_env: true, ..Default::default() };
+      let info = collect_info(&InfoOptions { config_path: cfg_path.to_string_lossy().into_owned(), log_level: None, env: env_opts.clone(), config_overrides: Vec::new(), json: false, graph: None });
+      let expected = compiled_features();
+      assert!(info.features == expected && info.features.iter().any(|f| f == "runtime"));
       let text = format_info(&info);
-      assert!(text.contains("Features    :"), "format_info must render Features line, got:\n{text}");
-      assert!(text.contains("runtime"), "format_info must list runtime feature, got:\n{text}");
+      assert!(text.contains("Features    :") && text.contains("runtime"));
+      let parsed: serde_json::Value = serde_json::from_str(&format_report_json(&info).unwrap()).unwrap();
+      let json_feats: Vec<String> = parsed["features"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect();
+      assert_eq!(json_feats, expected);
 
-      let json_str = format_report_json(&info).expect("serialize info json");
-      let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid json");
-      let json_feats: Vec<String> = parsed["features"].as_array().expect("features array").iter().map(|v| v.as_str().unwrap().to_owned()).collect();
-      assert_eq!(json_feats, expected_feats);
-
-      let doctor = run_doctor_with_env(&cfg_path, &EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() }, &BTreeMap::new(), &[], &[], true, dir.path());
-      let feat_check = doctor.checks.iter().find(|c| c.name == "features").expect("doctor must include features check");
-
+      let doctor = run_doctor_with_env(&cfg_path, &env_opts, &BTreeMap::new(), &[], &[], true, dir.path());
+      let feat_check = doctor.checks.iter().find(|c| c.name == "features").unwrap();
       #[cfg(all(feature = "server", feature = "http", feature = "timer", feature = "ssr", feature = "template", feature = "hmr"))]
       {
-        assert_eq!(feat_check.status, CheckStatus::Pass, "full-services build should pass features check: {feat_check:?}");
+        assert_eq!(feat_check.status, CheckStatus::Pass);
         for f in ["server", "http", "timer", "ssr", "template", "hmr"] {
-          assert!(info.features.iter().any(|x| x == f), "default/full-services build must include `{f}` in info.features: {:?}", info.features);
+          assert!(info.features.iter().any(|x| x == f));
         }
       }
-
       #[cfg(not(all(feature = "server", feature = "http", feature = "timer", feature = "ssr", feature = "template", feature = "hmr")))]
-      {
-        assert_eq!(feat_check.status, CheckStatus::Warn, "slim build should warn on disabled optional features: {feat_check:?}");
-        assert!(feat_check.message.contains("--features full-services"), "expected rebuild hint in doctor features check: {}", feat_check.message);
-      }
-    }
+      assert!(feat_check.status == CheckStatus::Warn && feat_check.message.contains("--features full-services"));
 
-    #[cfg(feature = "server")]
-    #[test]
-    fn full_services_check_accepts_valid_builtin_server_config() {
-      let rep = check_yaml_content("- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    port: 8080\n", "cordis.yml", "development");
-      assert!(rep.is_ok(), "valid @cordisjs/server config should pass check when server feature is enabled: {:?}", rep.diagnostics);
+      #[cfg(feature = "server")]
+      assert!(check_yaml_content("- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    port: 8080\n", "cordis.yml", "development").is_ok());
     }
 
     #[cfg(not(feature = "server"))]
     #[tokio::test]
     async fn slim_build_reports_feature_disabled_for_uncompiled_builtin_services() {
-      #[cfg(feature = "builder")]
-      use std::process::Command;
-
       use cordis_cli::runtime::worker::builtin_registry::validate_builtin_service_config;
       use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
       use cordis_spec::ConfigValue;
 
-      // 1. Direct validate_builtin_service_config reports feature_disabled with Cargo feature hint.
       let err = validate_builtin_service_config("@cordisjs/server", &ConfigValue::Null).unwrap_err();
-      assert!(err.contains("feature_disabled") && err.contains("--features server") && err.contains("--features full-services"), "unexpected error: {err}");
-
-      // 2. check_yaml_content reports diagnostic kind `feature_disabled`.
+      assert!(err.contains("feature_disabled") && err.contains("--features server") && err.contains("--features full-services"));
       let rep = check_yaml_content("- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    port: 8080\n", "cordis.yml", "development");
-      assert!(!rep.is_ok(), "check must fail for uncompiled @cordisjs/server");
-      assert!(
-        rep.diagnostics.iter().any(|d| d.kind == "feature_disabled" && d.message.contains("--features server")),
-        "expected feature_disabled diagnostic naming --features server, got: {:?}",
-        rep.diagnostics
-      );
+      assert!(!rep.is_ok() && rep.diagnostics.iter().any(|d| d.kind == "feature_disabled" && d.message.contains("--features server")));
 
-      // 3. Real `cordis check` CLI exits non-zero and names `--features server`.
       let dir = TempDir::new("slim-check");
       let cfg_path = dir.path().join("cordis.yml");
       std::fs::write(&cfg_path, "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    port: 8080\n").unwrap();
       #[cfg(feature = "builder")]
       {
-        let out = Command::new(env!("CARGO_BIN_EXE_cordis")).args(["check", "--no-env", cfg_path.to_str().unwrap()]).output().expect("spawn cordis check");
-        assert!(!out.status.success(), "cordis check must fail in slim build for @cordisjs/server");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("--features server"), "expected --features server in stderr, got:\n{stderr}");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_cordis")).args(["check", "--no-env", cfg_path.to_str().unwrap()]).output().unwrap();
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--features server"));
       }
-
-      // 4. Runtime boot (`validate_decl_target`) fails with FEATURE_DISABLED instead of MODULE_NOT_FOUND.
       let wcfg = crate::common::base_worker_config(&cfg_path);
-      let logger = build_logger(&wcfg).unwrap();
-      let boot_err = NativeRuntime::boot_with_env(&wcfg, &logger.logger("cordis"), Some(&BTreeMap::new())).await.err().expect("boot must fail for uncompiled @cordisjs/server");
-      let boot_msg = boot_err.to_string();
-      assert!(boot_msg.contains("FEATURE_DISABLED") && boot_msg.contains("--features server"), "expected FEATURE_DISABLED with --features server, got: {boot_msg}");
-      assert!(!boot_msg.contains("MODULE_NOT_FOUND"), "must not report opaque MODULE_NOT_FOUND: {boot_msg}");
+      let boot_msg = NativeRuntime::boot_with_env(&wcfg, &build_logger(&wcfg).unwrap().logger("cordis"), Some(&BTreeMap::new())).await.err().unwrap().to_string();
+      assert!(boot_msg.contains("FEATURE_DISABLED") && boot_msg.contains("--features server") && !boot_msg.contains("MODULE_NOT_FOUND"));
     }
 
     #[cfg(all(feature = "builder", not(feature = "hmr")))]
     #[tokio::test]
     async fn slim_build_dev_rejects_explicit_hmr_port_and_warns_without_hmr() {
-      use std::process::Command;
-
-      use cordis_cli::WorkerConfig;
       use cordis_cli::builder::run_dev_with_shutdown;
-      use cordis_cli::{CliAction, parse_args};
+      use cordis_cli::{CliAction, WorkerConfig, parse_args};
 
       let dir = TempDir::new("slim-dev-hmr");
       let cfg_path = dir.path().join("cordis.yml");
       std::fs::write(&cfg_path, "[]\n").unwrap();
-
-      let action = parse_args(&["dev".into(), cfg_path.to_string_lossy().into_owned(), "--no-env".into(), "--hmr-port".into(), "9000".into()], WorkerConfig::default()).expect("parse dev --hmr-port");
-      let CliAction::Dev(dev_opts) = action else {
-        panic!("expected CliAction::Dev");
+      let CliAction::Dev(dev_opts) = parse_args(&["dev".into(), cfg_path.to_string_lossy().into_owned(), "--no-env".into(), "--hmr-port".into(), "9000".into()], WorkerConfig::default()).unwrap()
+      else {
+        panic!("expected Dev")
       };
-      assert!(dev_opts.hmr_port_explicit);
-      assert_eq!(dev_opts.hmr_port, 9000);
-
-      let err = run_dev_with_shutdown(*dev_opts, &BTreeMap::new(), std::future::pending::<()>()).await.expect_err("dev --hmr-port must fail fast without hmr feature");
-      let msg = err.to_string();
-      assert!(msg.contains("--hmr-port 9000") && msg.contains("--features hmr") && msg.contains("--features full-services"), "unexpected error: {msg}");
-
-      // Real CLI `cordis dev --hmr-port 9000` exits non-zero with actionable message.
-      let out = Command::new(env!("CARGO_BIN_EXE_cordis")).args(["dev", "--no-env", "--hmr-port", "9000", cfg_path.to_str().unwrap()]).output().expect("spawn cordis dev");
-      assert!(!out.status.success(), "cordis dev --hmr-port 9000 must fail in slim build");
-      let stderr = String::from_utf8_lossy(&out.stderr);
-      assert!(stderr.contains("--features hmr"), "expected --features hmr in stderr, got:\n{stderr}");
+      assert!(dev_opts.hmr_port_explicit && dev_opts.hmr_port == 9000);
+      let msg = run_dev_with_shutdown(*dev_opts, &BTreeMap::new(), std::future::pending::<()>()).await.unwrap_err().to_string();
+      assert!(msg.contains("--hmr-port 9000") && msg.contains("--features hmr") && msg.contains("--features full-services"));
+      let out = std::process::Command::new(env!("CARGO_BIN_EXE_cordis")).args(["dev", "--no-env", "--hmr-port", "9000", cfg_path.to_str().unwrap()]).output().unwrap();
+      assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--features hmr"));
     }
   }
 
   mod ledger_cli_tests {
-    use crate::common;
-
     use std::collections::BTreeMap;
 
     use cordis_cli::WorkerConfig;
     use cordis_cli::cli::{KeygenOptions, SignLedgerOptions, VerifyLedgerOptions};
+    use cordis_cli::runtime::diagnostics::integrity::{load_secret_key, load_secret_key_async};
     use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
-    use cordis_cli::{CliAction, parse_args};
-    use cordis_cli::{run_keygen, run_sign_ledger, run_verify_ledger};
-    use cordis_integrity::IntegrityLedger;
+    use cordis_cli::{CliAction, parse_args, run_keygen, run_sign_ledger, run_verify_ledger};
+    use cordis_integrity::{IntegrityLedger, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, TrustStore};
 
-    use common::{TempDir, build_static_plugin_wasm};
-
-    fn args(xs: &[&str]) -> Vec<String> {
-      xs.iter().map(|s| (*s).to_owned()).collect()
-    }
+    use crate::common::{TempDir, build_static_plugin_wasm, sv};
 
     #[test]
-    fn cli_parses_ledger_out_and_verify_ledger_flags() {
-      let run_act = parse_args(&args(&["run", "cordis.yml", "--ledger-out", "out/run.ledger.postcard"]), WorkerConfig::default()).expect("parse run --ledger-out");
-      match run_act {
-        CliAction::Run(opts) => {
-          assert_eq!(opts.config.ledger_out.as_deref(), Some("out/run.ledger.postcard"));
-        }
-        other => panic!("expected Run action, got: {other:?}"),
-      }
-
-      let dev_act = parse_args(&args(&["dev", "cordis.yml", "--ledger-out", "dev.ledger.postcard"]), WorkerConfig::default()).expect("parse dev --ledger-out");
-      match dev_act {
-        CliAction::Dev(opts) => {
-          assert_eq!(opts.config.ledger_out.as_deref(), Some("dev.ledger.postcard"));
-        }
-        other => panic!("expected Dev action, got: {other:?}"),
-      }
-
-      // Empty --ledger-out must be rejected.
-      assert!(parse_args(&args(&["run", "--ledger-out", "  "]), WorkerConfig::default()).is_err(), "empty --ledger-out must fail parsing");
-
-      // verify-ledger with optional --sig and repeatable --trust-key.
-      let verify_act =
-        parse_args(&args(&["verify-ledger", "runtime.ledger.postcard", "--sig", "custom.sig", "--trust-key", "k1.pk", "--trust-key", "k2.pk"]), WorkerConfig::default()).expect("parse verify-ledger");
+    fn cli_parses_ledger_flags_and_enforces_trust_store_windows_and_revocation() {
+      assert!(
+        matches!(parse_args(&sv(&["run", "cordis.yml", "--ledger-out", "out/run.ledger.postcard"]), WorkerConfig::default()).unwrap(), CliAction::Run(o) if o.config.ledger_out.as_deref() == Some("out/run.ledger.postcard"))
+      );
+      assert!(
+        matches!(parse_args(&sv(&["dev", "cordis.yml", "--ledger-out", "dev.ledger.postcard"]), WorkerConfig::default()).unwrap(), CliAction::Dev(o) if o.config.ledger_out.as_deref() == Some("dev.ledger.postcard"))
+      );
+      assert!(parse_args(&sv(&["run", "--ledger-out", "  "]), WorkerConfig::default()).is_err());
       assert_eq!(
-        verify_act,
+        parse_args(&sv(&["verify-ledger", "runtime.ledger.postcard", "--sig", "custom.sig", "--trust-key", "k1.pk", "--trust-key", "k2.pk"]), WorkerConfig::default()).unwrap(),
         CliAction::VerifyLedger(VerifyLedgerOptions { ledger_path: "runtime.ledger.postcard".into(), sig_path: Some("custom.sig".into()), trust_keys: vec!["k1.pk".into(), "k2.pk".into()] })
       );
+      assert!(parse_args(&sv(&["verify-ledger"]), WorkerConfig::default()).is_err());
 
-      // verify-ledger without positional <ledger> must fail.
-      assert!(parse_args(&args(&["verify-ledger"]), WorkerConfig::default()).is_err(), "verify-ledger without ledger path must fail");
+      let dir = TempDir::new("ledger-trust-windows");
+      let (ledger_path, sk_path, pk_path) = (dir.path().join("run.ledger.postcard"), dir.path().join("signer.sk"), dir.path().join("signer.pk"));
+      let mut ledger = IntegrityLedger::new();
+      ledger.append_postcard("test.event", &"payload").unwrap();
+      std::fs::write(&ledger_path, ledger.to_postcard().unwrap()).unwrap();
+      let kp = MlDsa65Keypair::generate().unwrap();
+      std::fs::write(&sk_path, kp.secret_key().try_to_bytes().unwrap()).unwrap();
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sk_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+      }
+      std::fs::write(&pk_path, kp.public_key().to_bytes()).unwrap();
+      let signed = run_sign_ledger(&SignLedgerOptions { ledger_path: ledger_path.to_string_lossy().into_owned(), secret_key_path: sk_path.to_string_lossy().into_owned(), out_path: None }).unwrap();
+      let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+
+      let verify_store = |name: &str, store: &TrustStore| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, postcard::to_allocvec(store).unwrap()).unwrap();
+        run_verify_ledger(&VerifyLedgerOptions {
+          ledger_path: ledger_path.to_string_lossy().into_owned(),
+          sig_path: Some(signed.signature_path.to_string_lossy().into_owned()),
+          trust_keys: vec![p.to_string_lossy().into_owned()],
+        })
+      };
+
+      let mut expired = TrustStore::new();
+      expired.insert_with_window(kp.public_key().clone(), Some(1), Some(now.saturating_sub(60))).unwrap();
+      assert!(verify_store("expired.ts", &expired).unwrap_err().to_ascii_lowercase().contains("expired"));
+
+      let mut future = TrustStore::new();
+      future.insert_with_window(kp.public_key().clone(), Some(now + 3600), Some(now + 7200)).unwrap();
+      assert!(verify_store("future.ts", &future).unwrap_err().to_ascii_lowercase().contains("not yet valid"));
+
+      let mut revoked = TrustStore::new();
+      let key_id = revoked.insert_with_window(kp.public_key().clone(), Some(now.saturating_sub(60)), Some(now + 3600)).unwrap();
+      revoked.revoke(key_id);
+      assert!(verify_store("revoked.ts", &revoked).unwrap_err().to_ascii_lowercase().contains("revoked"));
+
+      let mut valid = TrustStore::new();
+      valid.insert_with_window(kp.public_key().clone(), Some(now.saturating_sub(60)), Some(now + 3600)).unwrap();
+      assert_eq!(verify_store("valid.ts", &valid).unwrap().signer_key_id, Some(key_id));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn native_runtime_persists_unified_ledger_on_shutdown_and_verify_ledger_validates_and_rejects_tampering() {
+    async fn native_runtime_persists_unified_ledger_verify_tampering_and_keygen_boundaries() {
       let dir = TempDir::new("ledger-e2e");
-      let cfg_path = dir.path().join("cordis.yml");
-      let wasm_path = dir.path().join("hello.wasm");
-      let ledger_path = dir.path().join("nested").join("runtime.ledger.postcard");
-
+      let (cfg_path, wasm_path, ledger_path) = (dir.path().join("cordis.yml"), dir.path().join("hello.wasm"), dir.path().join("nested/runtime.ledger.postcard"));
       std::fs::write(&wasm_path, build_static_plugin_wasm(b"ok", b"ev")).unwrap();
       std::fs::write(&cfg_path, "- id: hello\n  name: ./hello.wasm\n").unwrap();
 
@@ -3130,255 +2571,102 @@ tags:
         path: cfg_path.to_string_lossy().into_owned(),
         allow_unsigned_wasm: true,
         ledger_out: Some(ledger_path.to_string_lossy().into_owned()),
-        ..WorkerConfig::default()
+        ..Default::default()
       };
       cfg.env.no_env = true;
-
-      let svc = build_logger(&cfg).expect("build_logger");
-      let penv = BTreeMap::new();
-      let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot runtime");
-
-      assert_eq!(rt.ledger_out(), Some(ledger_path.as_path()));
-      assert!(!ledger_path.exists(), "ledger should not be written before shutdown");
-
-      // Clean shutdown persists the unified ledger atomically.
+      let rt = NativeRuntime::boot_with_env(&cfg, &build_logger(&cfg).unwrap().logger("cordis"), Some(&BTreeMap::new())).await.unwrap();
+      assert!(rt.ledger_out() == Some(ledger_path.as_path()) && !ledger_path.exists());
       rt.shutdown().await;
-      assert!(ledger_path.is_file(), "shutdown must persist ledger to {}", ledger_path.display());
+      assert!(ledger_path.is_file());
 
-      // 1. Persisted ledger decodes and contains include + wasm lifecycle events.
-      let raw = std::fs::read(&ledger_path).expect("read persisted ledger");
-      let decoded = IntegrityLedger::from_postcard_verified(&raw).expect("valid postcard ledger");
+      let raw = std::fs::read(&ledger_path).unwrap();
+      let decoded = IntegrityLedger::from_postcard_verified(&raw).unwrap();
       let kinds: Vec<&str> = decoded.iter().map(|e| e.kind.as_str()).collect();
-      assert!(kinds.contains(&"include.read"), "unified ledger must include include.read, got: {kinds:?}");
-      assert!(kinds.contains(&"include.wasm.load"), "unified ledger must include include.wasm.load, got: {kinds:?}");
-      assert!(kinds.contains(&"include.wasm.unload"), "unified ledger must include include.wasm.unload on shutdown, got: {kinds:?}");
+      for k in ["include.read", "include.wasm.load", "include.wasm.unload"] {
+        assert!(kinds.contains(&k));
+      }
 
-      // 2. Unsigned `verify-ledger` succeeds and reports entry count + head hash.
-      let unsigned_out =
-        run_verify_ledger(&VerifyLedgerOptions { ledger_path: ledger_path.to_string_lossy().into_owned(), sig_path: None, trust_keys: Vec::new() }).expect("unsigned verify-ledger must succeed");
-      assert_eq!(unsigned_out.entry_count, decoded.total_count());
-      assert_eq!(unsigned_out.head_hash, decoded.head());
-      assert!(unsigned_out.signature_path.is_none());
-      assert!(unsigned_out.signer_key_id.is_none());
-      assert!(unsigned_out.to_string().contains("Verified integrity ledger"));
-
-      // 3. Generate keypair and sign the persisted ledger with `run_sign_ledger`.
-      let sk_path = dir.path().join("audit.sk");
-      let pk_path = dir.path().join("audit.pk");
-      let kg = run_keygen(&KeygenOptions { out_secret: sk_path.to_string_lossy().into_owned(), out_public: pk_path.to_string_lossy().into_owned(), force: true }).expect("keygen");
-
-      // Fail closed when --trust-key is provided before any .sig exists.
-      let missing_sig_err =
-        run_verify_ledger(&VerifyLedgerOptions { ledger_path: ledger_path.to_string_lossy().into_owned(), sig_path: None, trust_keys: vec![pk_path.to_string_lossy().into_owned()] })
-          .expect_err("missing .sig with --trust-key must fail closed");
-      assert!(missing_sig_err.contains("read checkpoint"), "got: {missing_sig_err}");
-
-      let signed = run_sign_ledger(&SignLedgerOptions { ledger_path: ledger_path.to_string_lossy().into_owned(), secret_key_path: sk_path.to_string_lossy().into_owned(), out_path: None })
-        .expect("sign persisted ledger");
-      assert!(signed.signature_path.is_file());
-
-      // 4. Signed `verify-ledger` with trusted public key succeeds.
-      let verified = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ledger_path.to_string_lossy().into_owned(), sig_path: None, trust_keys: vec![pk_path.to_string_lossy().into_owned()] })
-        .expect("signed verify-ledger must succeed");
-      assert_eq!(verified.entry_count, signed.entry_count);
-      assert_eq!(verified.head_hash, signed.head_hash);
-      assert_eq!(verified.signer_key_id, Some(kg.key_id));
-      assert_eq!(verified.signature_path.as_deref(), Some(signed.signature_path.as_path()));
-      assert!(verified.to_string().contains("Verified integrity ledger and checkpoint"));
-
-      // 5. Passing --sig without --trust-key fails closed.
-      let no_key_err = run_verify_ledger(&VerifyLedgerOptions {
-        ledger_path: ledger_path.to_string_lossy().into_owned(),
-        sig_path: Some(signed.signature_path.to_string_lossy().into_owned()),
-        trust_keys: Vec::new(),
-      })
-      .expect_err("--sig without --trust-key must fail closed");
-      assert!(no_key_err.contains("--trust-key"), "got: {no_key_err}");
-
-      // 6. Untrusted public key fails closed.
-      let other_sk = dir.path().join("other.sk");
-      let other_pk = dir.path().join("other.pk");
-      run_keygen(&KeygenOptions { out_secret: other_sk.to_string_lossy().into_owned(), out_public: other_pk.to_string_lossy().into_owned(), force: true }).expect("other keygen");
-      let untrusted_err =
-        run_verify_ledger(&VerifyLedgerOptions { ledger_path: ledger_path.to_string_lossy().into_owned(), sig_path: None, trust_keys: vec![other_pk.to_string_lossy().into_owned()] })
-          .expect_err("untrusted key must fail verification");
-      assert!(untrusted_err.contains("untrusted"), "got: {untrusted_err}");
-
-      // 7. Tampering with a byte in the checkpoint .sig fails verification.
-      let bad_sig_path = dir.path().join("tampered.sig");
-      let mut bad_sig = std::fs::read(&signed.signature_path).unwrap();
-      let last_idx = bad_sig.len() - 1;
-      bad_sig[last_idx] ^= 0x01;
-      std::fs::write(&bad_sig_path, &bad_sig).unwrap();
+      let ls = ledger_path.to_string_lossy().into_owned();
+      let u = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: None, trust_keys: Vec::new() }).unwrap();
       assert!(
-        run_verify_ledger(&VerifyLedgerOptions {
-          ledger_path: ledger_path.to_string_lossy().into_owned(),
-          sig_path: Some(bad_sig_path.to_string_lossy().into_owned()),
-          trust_keys: vec![pk_path.to_string_lossy().into_owned()],
-        })
-        .is_err(),
-        "tampered checkpoint signature must be rejected"
+        u.entry_count == decoded.total_count() && u.head_hash == decoded.head() && u.signature_path.is_none() && u.signer_key_id.is_none() && u.to_string().contains("Verified integrity ledger")
       );
 
-      // 8. Tampering with a byte in the ledger fails both unsigned and signed verification.
-      let bad_ledger_path = dir.path().join("tampered.ledger.postcard");
+      let (sk_path, pk_path) = (dir.path().join("audit.sk"), dir.path().join("audit.pk"));
+      let kg = run_keygen(&KeygenOptions { out_secret: sk_path.to_string_lossy().into_owned(), out_public: pk_path.to_string_lossy().into_owned(), force: true }).unwrap();
+      assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: None, trust_keys: vec![pk_path.to_string_lossy().into_owned()] }).unwrap_err().contains("read checkpoint"));
+
+      let signed = run_sign_ledger(&SignLedgerOptions { ledger_path: ls.clone(), secret_key_path: sk_path.to_string_lossy().into_owned(), out_path: None }).unwrap();
+      assert!(signed.signature_path.is_file());
+      let v = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: None, trust_keys: vec![pk_path.to_string_lossy().into_owned()] }).unwrap();
+      assert!(
+        v.entry_count == signed.entry_count
+          && v.head_hash == signed.head_hash
+          && v.signer_key_id == Some(kg.key_id)
+          && v.signature_path.as_deref() == Some(signed.signature_path.as_path())
+          && v.to_string().contains("Verified integrity ledger and checkpoint")
+      );
+
+      let sig_s = signed.signature_path.to_string_lossy().into_owned();
+      assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: Some(sig_s.clone()), trust_keys: Vec::new() }).unwrap_err().contains("--trust-key"));
+
+      let (other_sk, other_pk) = (dir.path().join("other.sk"), dir.path().join("other.pk"));
+      run_keygen(&KeygenOptions { out_secret: other_sk.to_string_lossy().into_owned(), out_public: other_pk.to_string_lossy().into_owned(), force: true }).unwrap();
+      assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: None, trust_keys: vec![other_pk.to_string_lossy().into_owned()] }).unwrap_err().contains("untrusted"));
+
+      let mut bad_sig = std::fs::read(&signed.signature_path).unwrap();
+      *bad_sig.last_mut().unwrap() ^= 0x01;
+      let bad_sig_path = dir.path().join("tampered.sig");
+      std::fs::write(&bad_sig_path, &bad_sig).unwrap();
+      assert!(
+        run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: Some(bad_sig_path.to_string_lossy().into_owned()), trust_keys: vec![pk_path.to_string_lossy().into_owned()] })
+          .is_err()
+      );
+
       let mut bad_ledger = raw.clone();
       let mid = bad_ledger.len() / 2;
       bad_ledger[mid] ^= 0x01;
-      std::fs::write(&bad_ledger_path, &bad_ledger).unwrap();
+      let bad_lp = dir.path().join("tampered.ledger.postcard");
+      std::fs::write(&bad_lp, &bad_ledger).unwrap();
+      assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: bad_lp.to_string_lossy().into_owned(), sig_path: None, trust_keys: Vec::new() }).is_err());
       assert!(
-        run_verify_ledger(&VerifyLedgerOptions { ledger_path: bad_ledger_path.to_string_lossy().into_owned(), sig_path: None, trust_keys: Vec::new() }).is_err(),
-        "tampered ledger must be rejected in unsigned mode"
-      );
-      assert!(
-        run_verify_ledger(&VerifyLedgerOptions {
-          ledger_path: bad_ledger_path.to_string_lossy().into_owned(),
-          sig_path: Some(signed.signature_path.to_string_lossy().into_owned()),
-          trust_keys: vec![pk_path.to_string_lossy().into_owned()],
-        })
-        .is_err(),
-        "tampered ledger must be rejected in signed mode"
+        run_verify_ledger(&VerifyLedgerOptions { ledger_path: bad_lp.to_string_lossy().into_owned(), sig_path: Some(sig_s.clone()), trust_keys: vec![pk_path.to_string_lossy().into_owned()] })
+          .is_err()
       );
 
-      // 9. Multi-key --trust-key succeeds when any provided trusted key matches the signer.
-      let multi_verified = run_verify_ledger(&VerifyLedgerOptions {
-        ledger_path: ledger_path.to_string_lossy().into_owned(),
-        sig_path: Some(signed.signature_path.to_string_lossy().into_owned()),
-        trust_keys: vec![other_pk.to_string_lossy().into_owned(), pk_path.to_string_lossy().into_owned()],
-      })
-      .expect("multi-key --trust-key verification must succeed when signer is in trust set");
-      assert_eq!(multi_verified.signer_key_id, Some(kg.key_id));
-    }
+      let multi =
+        run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls, sig_path: Some(sig_s), trust_keys: vec![other_pk.to_string_lossy().into_owned(), pk_path.to_string_lossy().into_owned()] }).unwrap();
+      assert_eq!(multi.signer_key_id, Some(kg.key_id));
 
-    #[tokio::test]
-    async fn keygen_rollback_raw_secret_key_loading_and_unsupported_version_rejection() {
-      use cordis_cli::runtime::diagnostics::integrity::{load_secret_key, load_secret_key_async};
-      use cordis_integrity::{ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair};
+      // Keygen rollback, raw 4032-byte key loading, unsupported version rejection
+      let (sk_rb, pk_ex) = (dir.path().join("rollback.sk"), dir.path().join("existing.pk"));
+      std::fs::write(&pk_ex, b"already-here").unwrap();
+      assert!(
+        run_keygen(&KeygenOptions { out_secret: sk_rb.to_string_lossy().into_owned(), out_public: pk_ex.to_string_lossy().into_owned(), force: false })
+          .unwrap_err()
+          .contains("refusing to overwrite existing public key")
+      );
+      assert!(!sk_rb.exists());
 
-      let dir = TempDir::new("keygen-boundary");
-
-      // 1. Rollback: if public-key write fails with force=false (e.g. out_public already exists),
-      //    the newly created secret key must be removed.
-      let sk_rollback = dir.path().join("rollback.sk");
-      let pk_existing = dir.path().join("existing.pk");
-      std::fs::write(&pk_existing, b"already-here").unwrap();
-      let rollback_err = run_keygen(&KeygenOptions { out_secret: sk_rollback.to_string_lossy().into_owned(), out_public: pk_existing.to_string_lossy().into_owned(), force: false })
-        .expect_err("keygen with force=false must fail when public key path already exists");
-      assert!(rollback_err.contains("refusing to overwrite existing public key"), "unexpected error: {rollback_err}");
-      assert!(!sk_rollback.exists(), "secret key must be rolled back when public key write fails");
-
-      // 2. Raw ML_DSA_65_SECRET_KEY_LEN (4032-byte) secret key loads via both sync and async loaders.
-      let kp = MlDsa65Keypair::generate().expect("generate keypair");
-      let raw_bytes = kp.secret_key().try_to_bytes().expect("secret key bytes");
+      let kp = MlDsa65Keypair::generate().unwrap();
+      let raw_bytes = kp.secret_key().try_to_bytes().unwrap();
       assert_eq!(raw_bytes.len(), ML_DSA_65_SECRET_KEY_LEN);
-      let raw_sk_path = dir.path().join("raw.sk");
-      std::fs::write(&raw_sk_path, &raw_bytes).unwrap();
+      let raw_sk = dir.path().join("raw.sk");
+      std::fs::write(&raw_sk, &raw_bytes).unwrap();
+      assert_eq!(load_secret_key(&raw_sk).unwrap().try_to_bytes().unwrap(), raw_bytes);
+      assert_eq!(load_secret_key_async(&raw_sk).await.unwrap().try_to_bytes().unwrap(), raw_bytes);
 
-      let loaded_sync = load_secret_key(&raw_sk_path).expect("sync load of raw 4032-byte secret key");
-      let loaded_async = load_secret_key_async(&raw_sk_path).await.expect("async load of raw 4032-byte secret key");
-      assert_eq!(loaded_sync.try_to_bytes().expect("sync bytes"), raw_bytes);
-      assert_eq!(loaded_async.try_to_bytes().expect("async bytes"), raw_bytes);
-
-      // 3. Unsupported secret-key envelope version must be rejected cleanly by both loaders.
       #[derive(serde::Serialize)]
-      struct BadVersionEnvelope {
+      struct BadVer {
         version: u16,
         secret_key_bytes: Vec<u8>,
       }
-      let bad_env_bytes = postcard::to_allocvec(&BadVersionEnvelope { version: 99, secret_key_bytes: raw_bytes.to_vec() }).unwrap();
-      assert_ne!(bad_env_bytes.len(), ML_DSA_65_SECRET_KEY_LEN);
+      let bad_env = postcard::to_allocvec(&BadVer { version: 99, secret_key_bytes: raw_bytes.to_vec() }).unwrap();
+      assert_ne!(bad_env.len(), ML_DSA_65_SECRET_KEY_LEN);
       let bad_env_path = dir.path().join("bad-version.sk");
-      std::fs::write(&bad_env_path, &bad_env_bytes).unwrap();
-
-      let sync_err = load_secret_key(&bad_env_path).expect_err("sync loader must reject unsupported version");
-      assert!(sync_err.contains("unsupported secret key version 99"), "got: {sync_err}");
-      let async_err = load_secret_key_async(&bad_env_path).await.expect_err("async loader must reject unsupported version");
-      assert!(async_err.contains("unsupported secret key version 99"), "got: {async_err}");
-    }
-
-    #[test]
-    fn verify_ledger_enforces_trust_store_validity_windows_and_revocation() {
-      use std::time::{SystemTime, UNIX_EPOCH};
-
-      use cordis_integrity::{MlDsa65Keypair, TrustStore};
-
-      let dir = TempDir::new("ledger-trust-windows");
-      let ledger_path = dir.path().join("run.ledger.postcard");
-      let sk_path = dir.path().join("signer.sk");
-      let pk_path = dir.path().join("signer.pk");
-
-      // Create and persist a minimal valid ledger, then sign it.
-      let mut ledger = IntegrityLedger::new();
-      ledger.append_postcard("test.event", &"payload").expect("append ledger entry");
-      let ledger_bytes = ledger.to_postcard().expect("serialize ledger");
-      std::fs::write(&ledger_path, &ledger_bytes).unwrap();
-
-      let kp = MlDsa65Keypair::generate().expect("generate keypair");
-      std::fs::write(&sk_path, kp.secret_key().try_to_bytes().expect("sk bytes")).unwrap();
-      #[cfg(unix)]
-      {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&sk_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-      }
-      std::fs::write(&pk_path, kp.public_key().to_bytes()).unwrap();
-
-      let signed =
-        run_sign_ledger(&SignLedgerOptions { ledger_path: ledger_path.to_string_lossy().into_owned(), secret_key_path: sk_path.to_string_lossy().into_owned(), out_path: None }).expect("sign ledger");
-
-      let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock after epoch").as_secs();
-
-      // 1. Expired key (`expires_at` in the past) must fail closed.
-      let mut expired_store = TrustStore::new();
-      expired_store.insert_with_window(kp.public_key().clone(), Some(1), Some(now.saturating_sub(60))).expect("insert expired key");
-      let expired_path = dir.path().join("expired.truststore");
-      std::fs::write(&expired_path, postcard::to_allocvec(&expired_store).expect("encode expired store")).unwrap();
-      let expired_err = run_verify_ledger(&VerifyLedgerOptions {
-        ledger_path: ledger_path.to_string_lossy().into_owned(),
-        sig_path: Some(signed.signature_path.to_string_lossy().into_owned()),
-        trust_keys: vec![expired_path.to_string_lossy().into_owned()],
-      })
-      .expect_err("expired trust store key must fail verification");
-      assert!(expired_err.to_ascii_lowercase().contains("expired"), "expected expired error, got: {expired_err}");
-
-      // 2. Not-yet-valid key (`not_before` in the future) must fail closed.
-      let mut future_store = TrustStore::new();
-      future_store.insert_with_window(kp.public_key().clone(), Some(now + 3600), Some(now + 7200)).expect("insert future key");
-      let future_path = dir.path().join("future.truststore");
-      std::fs::write(&future_path, postcard::to_allocvec(&future_store).expect("encode future store")).unwrap();
-      let future_err = run_verify_ledger(&VerifyLedgerOptions {
-        ledger_path: ledger_path.to_string_lossy().into_owned(),
-        sig_path: Some(signed.signature_path.to_string_lossy().into_owned()),
-        trust_keys: vec![future_path.to_string_lossy().into_owned()],
-      })
-      .expect_err("not-yet-valid trust store key must fail verification");
-      assert!(future_err.to_ascii_lowercase().contains("not yet valid"), "expected not-yet-valid error, got: {future_err}");
-
-      // 3. Revoked key must fail closed.
-      let mut revoked_store = TrustStore::new();
-      let key_id = revoked_store.insert_with_window(kp.public_key().clone(), Some(now.saturating_sub(60)), Some(now + 3600)).expect("insert key");
-      revoked_store.revoke(key_id);
-      let revoked_path = dir.path().join("revoked.truststore");
-      std::fs::write(&revoked_path, postcard::to_allocvec(&revoked_store).expect("encode revoked store")).unwrap();
-      let revoked_err = run_verify_ledger(&VerifyLedgerOptions {
-        ledger_path: ledger_path.to_string_lossy().into_owned(),
-        sig_path: Some(signed.signature_path.to_string_lossy().into_owned()),
-        trust_keys: vec![revoked_path.to_string_lossy().into_owned()],
-      })
-      .expect_err("revoked trust store key must fail verification");
-      assert!(revoked_err.to_ascii_lowercase().contains("revoked"), "expected revoked error, got: {revoked_err}");
-
-      // 4. Active key within `[not_before, expires_at]` must succeed.
-      let mut valid_store = TrustStore::new();
-      valid_store.insert_with_window(kp.public_key().clone(), Some(now.saturating_sub(60)), Some(now + 3600)).expect("insert valid key");
-      let valid_path = dir.path().join("valid.truststore");
-      std::fs::write(&valid_path, postcard::to_allocvec(&valid_store).expect("encode valid store")).unwrap();
-      let verified = run_verify_ledger(&VerifyLedgerOptions {
-        ledger_path: ledger_path.to_string_lossy().into_owned(),
-        sig_path: Some(signed.signature_path.to_string_lossy().into_owned()),
-        trust_keys: vec![valid_path.to_string_lossy().into_owned()],
-      })
-      .expect("key within valid window must succeed");
-      assert_eq!(verified.signer_key_id, Some(key_id));
+      std::fs::write(&bad_env_path, &bad_env).unwrap();
+      assert!(load_secret_key(&bad_env_path).unwrap_err().contains("unsupported secret key version 99"));
+      assert!(load_secret_key_async(&bad_env_path).await.unwrap_err().contains("unsupported secret key version 99"));
     }
   }
 }

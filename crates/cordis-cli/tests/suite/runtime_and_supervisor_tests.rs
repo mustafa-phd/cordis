@@ -1725,222 +1725,161 @@ mod supervisor_heartbeat_signal {
     }
   }
 
-  #[tokio::test]
-  async fn supervisor_heartbeat_keepalive_prevents_timeout_and_allows_clean_exit() {
-    let dir = TempDir::new("keepalive");
+  #[derive(Debug)]
+  struct SupOut {
+    exit_code: i32,
+    restarts: usize,
+    stop_reason: String,
+  }
+
+  async fn run_sup(tag: &str, mode: &str, daemon: DaemonConfig, timeout_secs: u64) -> SupOut {
+    let dir = TempDir::new(tag);
+    let config = WorkerConfig { daemon, ..WorkerConfig::default() };
+    let o = tokio::time::timeout(Duration::from_secs(timeout_secs), Supervisor::new(config, worker_launch_spec(dir.path(), mode)).run())
+      .await
+      .unwrap_or_else(|_| panic!("{tag}: supervisor timed out"))
+      .unwrap_or_else(|e| panic!("{tag}: supervisor run failed: {e}"));
+    SupOut { exit_code: o.exit_code, restarts: o.restarts, stop_reason: o.stop_reason }
+  }
+
+  async fn spawn_bootstrapped_worker(
+    tag: &str, daemon: DaemonConfig, ledger_out: Option<PathBuf>,
+  ) -> (TempDir, UnixStream, tokio::task::JoinHandle<Result<i32, cordis_cli::runtime::worker::supervisor::ipc::IpcError>>) {
+    let dir = TempDir::new(tag);
+    std::fs::write(dir.path().join("cordis.yml"), "[]\n").expect("write cordis.yml");
+    let sock_path = dir.path().join("worker.sock");
+    let listener = bind_unix_listener(&sock_path).expect("bind socket");
     let config = WorkerConfig {
-      daemon: DaemonConfig { enabled: true, auto_restart: true, heartbeat_timeout_ms: Some(320), restart_delay_ms: 10, max_restarts: 2, ..DaemonConfig::default() },
+      base_url: Some(dir.path().to_string_lossy().into_owned()),
+      path: "cordis.yml".into(),
+      ledger_out: ledger_out.map(|p| p.to_string_lossy().into_owned()),
+      daemon,
       ..WorkerConfig::default()
     };
-
-    let outcome = tokio::time::timeout(Duration::from_secs(10), Supervisor::new(config, worker_launch_spec(dir.path(), "heartbeat_keepalive")).run())
+    let sock_for_worker = sock_path.clone();
+    let worker_task = tokio::spawn(async move { run_supervised_worker(&sock_for_worker).await });
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.expect("accept timeout").expect("accept failed");
+    write_frame(&mut stream, &IpcMessage::ConfigBootstrap(ConfigBootstrap { config, shared: SharedState { start_time_ms: 1, entries: Default::default() } }), DEFAULT_MAX_FRAME_SIZE)
       .await
-      .expect("supervisor timed out")
-      .expect("supervisor run failed");
-
-    assert_eq!(outcome.exit_code, 0, "outcome: {outcome:?}");
-    assert_eq!(outcome.restarts, 0, "outcome: {outcome:?}");
-    assert!(outcome.stop_reason.contains("graceful shutdown") || outcome.stop_reason.contains("cleanly"), "unexpected stop_reason: {}", outcome.stop_reason);
+      .expect("send bootstrap");
+    let start = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE)).await.expect("start timeout").expect("read start");
+    assert!(matches!(start, Some(IpcMessage::Start(_))), "expected Start frame, got: {start:?}");
+    (dir, stream, worker_task)
   }
 
   #[tokio::test]
-  async fn supervisor_heartbeat_timeout_restarts_and_hits_max_restarts_preserving_crash_history() {
-    let dir = TempDir::new("timeout-restart");
-    let config = WorkerConfig {
-      daemon: DaemonConfig {
-        enabled: true,
-        auto_restart: true,
-        heartbeat_timeout_ms: Some(120),
-        restart_delay_ms: 10,
-        max_restart_delay_ms: 20,
-        max_restarts: 2,
-        crash_window_ms: 60_000,
-        stability_threshold_ms: 60_000,
-        ..DaemonConfig::default()
-      },
-      ..WorkerConfig::default()
-    };
+  async fn supervisor_heartbeat_signals_exit_timeout_and_ipc_error_policies() {
+    let base_restart =
+      DaemonConfig { enabled: true, auto_restart: true, restart_delay_ms: 10, max_restart_delay_ms: 20, crash_window_ms: 60_000, stability_threshold_ms: 60_000, ..DaemonConfig::default() };
 
-    let outcome = tokio::time::timeout(Duration::from_secs(15), Supervisor::new(config, worker_launch_spec(dir.path(), "heartbeat_stall")).run())
-      .await
-      .expect("supervisor timed out")
-      .expect("supervisor run failed");
+    // 1. Heartbeat keepalive prevents timeout and allows clean exit.
+    let o = run_sup(
+      "keepalive",
+      "heartbeat_keepalive",
+      DaemonConfig { enabled: true, auto_restart: true, heartbeat_timeout_ms: Some(320), restart_delay_ms: 10, max_restarts: 2, ..DaemonConfig::default() },
+      10,
+    )
+    .await;
+    assert_eq!((o.exit_code, o.restarts), (0, 0), "outcome: {o:?}");
+    assert!(o.stop_reason.contains("graceful shutdown") || o.stop_reason.contains("cleanly"), "unexpected stop_reason: {}", o.stop_reason);
 
-    assert_eq!(outcome.restarts, 2, "outcome: {outcome:?}");
-    assert_ne!(outcome.exit_code, 0, "outcome: {outcome:?}");
-    assert!(
-      outcome.stop_reason.contains("crashed 3 times") && outcome.stop_reason.contains("limit: 2"),
-      "expected crash-limit stop reason proving crash history was preserved across Start, got: {}",
-      outcome.stop_reason
-    );
+    // 2. Heartbeat timeout restarts and hits max_restarts preserving crash history.
+    let o = run_sup("timeout-restart", "heartbeat_stall", DaemonConfig { heartbeat_timeout_ms: Some(120), max_restarts: 2, ..base_restart.clone() }, 15).await;
+    assert_eq!(o.restarts, 2, "outcome: {o:?}");
+    assert_ne!(o.exit_code, 0, "outcome: {o:?}");
+    assert!(o.stop_reason.contains("crashed 3 times") && o.stop_reason.contains("limit: 2"), "got: {}", o.stop_reason);
+
+    // 3. Heartbeat timeout with auto_restart=false stops on SIGKILL.
+    let o =
+      run_sup("timeout-no-restart", "heartbeat_stall", DaemonConfig { enabled: true, auto_restart: false, heartbeat_timeout_ms: Some(120), max_restarts: 5, ..DaemonConfig::default() }, 10).await;
+    assert_eq!((o.restarts, o.exit_code), (0, 137), "outcome: {o:?}");
+    assert!(o.stop_reason.contains("SIGKILL"), "got: {}", o.stop_reason);
+
+    // 4. External SIGTERM and fatal SIGABRT stop cleanly without restarting.
+    let o = run_sup("sigterm", "self_sigterm", DaemonConfig { enabled: true, auto_restart: true, heartbeat_timeout_ms: None, max_restarts: 5, ..DaemonConfig::default() }, 10).await;
+    assert_eq!((o.restarts, o.exit_code), (0, 143), "outcome: {o:?}");
+    assert!(o.stop_reason.contains("SIGTERM"), "got: {}", o.stop_reason);
+
+    let o = run_sup("sigabrt", "self_sigabrt", DaemonConfig { enabled: true, auto_restart: true, heartbeat_timeout_ms: None, max_restarts: 5, ..DaemonConfig::default() }, 10).await;
+    assert_eq!((o.restarts, o.exit_code), (0, 134), "outcome: {o:?}");
+    assert!(o.stop_reason.contains("SIGABRT"), "got: {}", o.stop_reason);
+
+    // 5. exit_timeout_ms force-kills unresponsive worker without heartbeat timeout.
+    let o =
+      run_sup("exit-timeout", "exit_stall", DaemonConfig { enabled: true, auto_restart: true, heartbeat_timeout_ms: None, exit_timeout_ms: 150, max_restarts: 5, ..DaemonConfig::default() }, 5).await;
+    assert_eq!((o.restarts, o.exit_code), (0, 137), "outcome: {o:?}");
+    assert!(o.stop_reason.contains("graceful shutdown"), "got: {}", o.stop_reason);
+
+    // 6. Mid-frame disconnect preserves exit code 42; oversized frame applies restart policy; corrupt frame kills/restarts stalled worker.
+    let o = run_sup("ipc-truncated", "ipc_truncated_crash", DaemonConfig { enabled: true, auto_restart: false, max_restarts: 3, ..DaemonConfig::default() }, 10).await;
+    assert_eq!((o.restarts, o.exit_code), (0, 42), "outcome: {o:?}");
+
+    let o = run_sup("ipc-oversized", "ipc_oversized_frame", DaemonConfig { max_restarts: 2, ..base_restart.clone() }, 15).await;
+    assert_eq!(o.restarts, 2, "outcome: {o:?}");
+    assert_ne!(o.exit_code, 0, "outcome: {o:?}");
+    assert!(o.stop_reason.contains("crashed 3 times") && o.stop_reason.contains("limit: 2"), "got: {}", o.stop_reason);
+
+    let o = run_sup("ipc-corrupt-stall", "ipc_corrupt_stall", DaemonConfig { max_restarts: 1, ..base_restart }, 15).await;
+    assert_eq!((o.restarts, o.exit_code), (1, 137), "outcome: {o:?}");
+    assert!(o.stop_reason.contains("crashed 2 times") && o.stop_reason.contains("limit: 1"), "got: {}", o.stop_reason);
+
+    // 7. Shared state persists across EXIT_CODE_RELOAD restart; EXIT_CODE_FATAL stops with 0 restarts.
+    let o = run_sup("shared-reload", "shared_reload", DaemonConfig { enabled: true, auto_restart: false, max_restarts: 0, ..DaemonConfig::default() }, 10).await;
+    assert_eq!((o.exit_code, o.restarts), (0, 1), "outcome: {o:?}");
+
+    let o = run_sup("fatal-exit", "fatal_exit", DaemonConfig { enabled: true, auto_restart: true, max_restarts: 5, restart_delay_ms: 10, ..DaemonConfig::default() }, 10).await;
+    assert_eq!((o.restarts, o.exit_code), (0, EXIT_CODE_FATAL), "outcome: {o:?}");
+    assert!(o.stop_reason.contains("fatal"), "got: {}", o.stop_reason);
   }
 
   #[tokio::test]
-  async fn supervisor_heartbeat_timeout_with_auto_restart_disabled_stops_on_sigkill() {
-    let dir = TempDir::new("timeout-no-restart");
-    let config = WorkerConfig { daemon: DaemonConfig { enabled: true, auto_restart: false, heartbeat_timeout_ms: Some(120), max_restarts: 5, ..DaemonConfig::default() }, ..WorkerConfig::default() };
-
-    let outcome = tokio::time::timeout(Duration::from_secs(10), Supervisor::new(config, worker_launch_spec(dir.path(), "heartbeat_stall")).run())
-      .await
-      .expect("supervisor timed out")
-      .expect("supervisor run failed");
-
-    assert_eq!(outcome.restarts, 0, "outcome: {outcome:?}");
-    assert_eq!(outcome.exit_code, 137, "expected 128+9, got: {outcome:?}");
-    assert!(outcome.stop_reason.contains("SIGKILL"), "expected SIGKILL stop reason, got: {}", outcome.stop_reason);
-  }
-
-  #[tokio::test]
-  async fn supervisor_external_sigterm_stops_cleanly_without_restarting() {
-    let dir = TempDir::new("sigterm");
-    let config = WorkerConfig { daemon: DaemonConfig { enabled: true, auto_restart: true, heartbeat_timeout_ms: None, max_restarts: 5, ..DaemonConfig::default() }, ..WorkerConfig::default() };
-
-    let outcome =
-      tokio::time::timeout(Duration::from_secs(10), Supervisor::new(config, worker_launch_spec(dir.path(), "self_sigterm")).run()).await.expect("supervisor timed out").expect("supervisor run failed");
-
-    assert_eq!(outcome.restarts, 0, "outcome: {outcome:?}");
-    assert_eq!(outcome.exit_code, 143, "expected 128+15, got: {outcome:?}");
-    assert!(outcome.stop_reason.contains("SIGTERM"), "expected SIGTERM stop reason, got: {}", outcome.stop_reason);
-  }
-
-  #[tokio::test]
-  async fn supervisor_exit_timeout_force_kills_unresponsive_worker_without_heartbeat_timeout() {
-    let dir = TempDir::new("exit-timeout");
-    let config = WorkerConfig {
-      daemon: DaemonConfig { enabled: true, auto_restart: true, heartbeat_timeout_ms: None, exit_timeout_ms: 150, max_restarts: 5, ..DaemonConfig::default() },
-      ..WorkerConfig::default()
-    };
-
-    let outcome = tokio::time::timeout(Duration::from_secs(5), Supervisor::new(config, worker_launch_spec(dir.path(), "exit_stall")).run())
-      .await
-      .expect("supervisor must force-kill unresponsive child after exit_timeout_ms")
-      .expect("supervisor run failed");
-
-    assert_eq!(outcome.restarts, 0, "outcome: {outcome:?}");
-    assert_eq!(outcome.exit_code, 137, "expected SIGKILL (128+9), got: {outcome:?}");
-    assert!(outcome.stop_reason.contains("graceful shutdown"), "unexpected stop_reason: {}", outcome.stop_reason);
-  }
-
-  #[tokio::test]
-  async fn supervised_worker_emits_heartbeats_for_explicit_and_derived_intervals_and_none_when_disabled() {
-    async fn run_case(tag: &str, heartbeat_interval_ms: Option<u64>, heartbeat_timeout_ms: Option<u64>, expect_heartbeats: usize) {
-      let dir = TempDir::new(tag);
-      std::fs::write(dir.path().join("cordis.yml"), "[]\n").expect("write cordis.yml");
-      let sock_path = dir.path().join("worker.sock");
-      let listener = bind_unix_listener(&sock_path).expect("bind socket");
-
-      let base_url = dir.path().to_string_lossy().into_owned();
-      let config = WorkerConfig {
-        base_url: Some(base_url),
-        path: "cordis.yml".into(),
-        daemon: DaemonConfig { enabled: true, auto_restart: false, heartbeat_interval_ms, heartbeat_timeout_ms, ..DaemonConfig::default() },
-        ..WorkerConfig::default()
-      };
-
-      let sock_for_worker = sock_path.clone();
-      let worker_task = tokio::spawn(async move { run_supervised_worker(&sock_for_worker).await });
-
-      let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.expect("accept timeout").expect("accept failed");
-
-      write_frame(&mut stream, &IpcMessage::ConfigBootstrap(ConfigBootstrap { config, shared: SharedState { start_time_ms: 1, entries: Default::default() } }), DEFAULT_MAX_FRAME_SIZE)
-        .await
-        .expect("send bootstrap");
-
-      let start = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE)).await.expect("start timeout").expect("read start");
-      assert!(matches!(start, Some(IpcMessage::Start(_))), "expected Start frame, got: {start:?}");
-
-      if expect_heartbeats > 0 {
-        let timeout = Duration::from_millis(heartbeat_timeout_ms.unwrap_or(240));
-        let mut seen = 0usize;
-        while seen < expect_heartbeats {
-          let frame =
-            tokio::time::timeout(timeout, read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE)).await.expect("worker must emit heartbeat before heartbeat_timeout_ms expires").expect("read heartbeat");
-          match frame {
-            Some(IpcMessage::Heartbeat(hb)) => {
-              assert!(hb.timestamp_ms > 0, "heartbeat timestamp must be set");
-              seen += 1;
-            }
+  async fn supervised_worker_heartbeats_split_frames_and_ipc_error_shutdown() {
+    // 1. Derived interval, explicit interval, and disabled heartbeat timer.
+    for (tag, interval_ms, timeout_ms, expect_hbs) in [("worker-hb-derived", None, Some(180), 4), ("worker-hb-explicit", Some(40), Some(240), 3), ("worker-hb-disabled", Some(0), Some(0), 0)] {
+      let (_dir, mut stream, worker_task) =
+        spawn_bootstrapped_worker(tag, DaemonConfig { enabled: true, auto_restart: false, heartbeat_interval_ms: interval_ms, heartbeat_timeout_ms: timeout_ms, ..DaemonConfig::default() }, None)
+          .await;
+      if expect_hbs > 0 {
+        let timeout = Duration::from_millis(timeout_ms.unwrap_or(240));
+        for _ in 0..expect_hbs {
+          match tokio::time::timeout(timeout, read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE)).await.expect("heartbeat before timeout").expect("read heartbeat") {
+            Some(IpcMessage::Heartbeat(hb)) => assert!(hb.timestamp_ms > 0),
             other => panic!("expected Heartbeat frame, got: {other:?}"),
           }
         }
       } else {
         let maybe = tokio::time::timeout(Duration::from_millis(120), read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE)).await;
-        assert!(maybe.is_err(), "expected no heartbeat frames when interval and timeout are unset/0, got: {maybe:?}");
+        assert!(maybe.is_err(), "expected no heartbeat frames when disabled, got: {maybe:?}");
       }
-
       write_frame(&mut stream, &IpcMessage::Exit(ExitPayload { signal: None, reason: Some("test complete".into()) }), DEFAULT_MAX_FRAME_SIZE).await.expect("send exit");
-
-      let code = tokio::time::timeout(Duration::from_secs(5), worker_task).await.expect("worker shutdown timeout").expect("worker join").expect("worker ok");
-      assert_eq!(code, 0);
+      assert_eq!(tokio::time::timeout(Duration::from_secs(5), worker_task).await.expect("worker shutdown timeout").expect("worker join").expect("worker ok"), 0);
     }
 
-    // 1. Derived interval (timeout / 3) keeps worker alive past heartbeat_timeout_ms (4 ticks > 1 timeout window).
-    run_case("worker-hb-derived", None, Some(180), 4).await;
-    // 2. Explicit heartbeat_interval_ms emits periodic heartbeats.
-    run_case("worker-hb-explicit", Some(40), Some(240), 3).await;
-    // 3. Both unset / zero disables the heartbeat timer.
-    run_case("worker-hb-disabled", Some(0), Some(0), 0).await;
-  }
-
-  #[tokio::test]
-  async fn supervised_worker_preserves_split_ipc_frames_across_heartbeat_ticks() {
-    let dir = TempDir::new("split-frame");
-    std::fs::write(dir.path().join("cordis.yml"), "[]\n").expect("write cordis.yml");
-    let sock_path = dir.path().join("worker.sock");
-    let listener = bind_unix_listener(&sock_path).expect("bind socket");
-
-    let config = WorkerConfig {
-      base_url: Some(dir.path().to_string_lossy().into_owned()),
-      path: "cordis.yml".into(),
-      daemon: DaemonConfig { enabled: true, auto_restart: false, heartbeat_interval_ms: Some(30), heartbeat_timeout_ms: Some(300), ..DaemonConfig::default() },
-      ..WorkerConfig::default()
-    };
-
-    let sock_for_worker = sock_path.clone();
-    let worker_task = tokio::spawn(async move { run_supervised_worker(&sock_for_worker).await });
-
-    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.expect("accept timeout").expect("accept failed");
-    write_frame(&mut stream, &IpcMessage::ConfigBootstrap(ConfigBootstrap { config, shared: SharedState { start_time_ms: 1, entries: Default::default() } }), DEFAULT_MAX_FRAME_SIZE)
-      .await
-      .expect("send bootstrap");
-
-    let start = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE)).await.expect("start timeout").expect("read start");
-    assert!(matches!(start, Some(IpcMessage::Start(_))));
-
+    // 2. Split IPC frames preserved across heartbeat ticks.
+    let (_dir, mut stream, worker_task) =
+      spawn_bootstrapped_worker("split-frame", DaemonConfig { enabled: true, auto_restart: false, heartbeat_interval_ms: Some(30), heartbeat_timeout_ms: Some(300), ..DaemonConfig::default() }, None)
+        .await;
     let exit_bytes = encode_frame(&IpcMessage::Exit(ExitPayload { signal: Some(SignalKind::SigTerm), reason: Some("split-frame-test".into()) }), DEFAULT_MAX_FRAME_SIZE).expect("encode exit");
-    assert!(exit_bytes.len() > 6, "exit frame should be large enough to split header and payload");
+    assert!(exit_bytes.len() > 6);
+    for (chunk, msg) in [(&exit_bytes[..2], "while header is split"), (&exit_bytes[2..6], "while payload is split")] {
+      stream.write_all(chunk).await.unwrap();
+      stream.flush().await.unwrap();
+      let hb = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE)).await.expect("hb timeout").expect("read hb");
+      assert!(matches!(hb, Some(IpcMessage::Heartbeat(_))), "expected Heartbeat {msg}, got: {hb:?}");
+    }
+    stream.write_all(&exit_bytes[6..]).await.unwrap();
+    stream.flush().await.unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), worker_task).await.expect("worker exit timeout").expect("worker join").expect("worker ok"), 0);
 
-    // Chunk 1: first 2 bytes of the 4-byte length header.
-    stream.write_all(&exit_bytes[..2]).await.expect("write hdr part 1");
-    stream.flush().await.expect("flush hdr part 1");
-    let hb1 = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE)).await.expect("hb1 timeout").expect("read hb1");
-    assert!(matches!(hb1, Some(IpcMessage::Heartbeat(_))), "expected Heartbeat while header is split, got: {hb1:?}");
-
-    // Chunk 2: remaining 2 bytes of header + first 2 bytes of payload.
-    stream.write_all(&exit_bytes[2..6]).await.expect("write hdr part 2 + payload part 1");
-    stream.flush().await.expect("flush part 2");
-    let hb2 = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE)).await.expect("hb2 timeout").expect("read hb2");
-    assert!(matches!(hb2, Some(IpcMessage::Heartbeat(_))), "expected Heartbeat while payload is split, got: {hb2:?}");
-
-    // Chunk 3: remainder of payload.
-    stream.write_all(&exit_bytes[6..]).await.expect("write payload rest");
-    stream.flush().await.expect("flush payload rest");
-
-    let code = tokio::time::timeout(Duration::from_secs(5), worker_task).await.expect("worker exit timeout").expect("worker join").expect("worker ok");
-    assert_eq!(code, 0, "worker must decode split Exit frame cleanly across heartbeat ticks");
-  }
-
-  #[tokio::test]
-  async fn supervisor_fatal_sigabrt_stops_immediately_with_zero_restarts() {
-    let dir = TempDir::new("sigabrt");
-    let config = WorkerConfig { daemon: DaemonConfig { enabled: true, auto_restart: true, heartbeat_timeout_ms: None, max_restarts: 5, ..DaemonConfig::default() }, ..WorkerConfig::default() };
-
-    let outcome =
-      tokio::time::timeout(Duration::from_secs(10), Supervisor::new(config, worker_launch_spec(dir.path(), "self_sigabrt")).run()).await.expect("supervisor timed out").expect("supervisor run failed");
-
-    assert_eq!(outcome.restarts, 0, "fatal SIGABRT must not restart, outcome: {outcome:?}");
-    assert_eq!(outcome.exit_code, 134, "expected 128+6 (SIGABRT), got: {outcome:?}");
-    assert!(outcome.stop_reason.contains("SIGABRT"), "expected SIGABRT stop reason, got: {}", outcome.stop_reason);
+    // 3. Oversized frame triggers clean runtime shutdown and flushes integrity ledger.
+    let dir = TempDir::new("worker-ipc-err-ledger");
+    let ledger_path = dir.path().join("integrity.ledger");
+    let (_wdir, mut stream, worker_task) = spawn_bootstrapped_worker("worker-ipc-err", DaemonConfig { enabled: true, auto_restart: false, ..DaemonConfig::default() }, Some(ledger_path.clone())).await;
+    stream.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let code = tokio::time::timeout(Duration::from_secs(5), worker_task).await.expect("worker must exit promptly").expect("worker join").expect("worker must return Ok(1)");
+    assert_eq!(code, 1);
+    assert!(ledger_path.is_file(), "rt.shutdown(None) must flush integrity ledger to {}", ledger_path.display());
   }
 
   #[cfg(feature = "builder")]
@@ -1969,16 +1908,10 @@ mod supervisor_heartbeat_signal {
     assert!(matches!(start, Some(IpcMessage::Start(_))));
 
     let wpid = worker_child.id().expect("worker pid").to_string();
-    let status = std::process::Command::new("kill").args(["-TERM", &wpid]).status().expect("send SIGTERM to worker");
-    assert!(status.success());
-
+    assert!(std::process::Command::new("kill").args(["-TERM", &wpid]).status().expect("send SIGTERM to worker").success());
     let exit_frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE)).await.expect("read worker exit").expect("exit ok");
-    assert!(
-      matches!(exit_frame, Some(IpcMessage::Exit(ExitPayload { signal: Some(SignalKind::SigTerm), .. }))),
-      "supervised worker must send IpcMessage::Exit(SigTerm) on SIGTERM, got: {exit_frame:?}"
-    );
-    let wstatus = tokio::time::timeout(Duration::from_secs(5), worker_child.wait()).await.expect("worker exit wait").expect("wait ok");
-    assert!(wstatus.success(), "worker should exit 0 cleanly on SIGTERM, got: {wstatus:?}");
+    assert!(matches!(exit_frame, Some(IpcMessage::Exit(ExitPayload { signal: Some(SignalKind::SigTerm), .. }))), "got: {exit_frame:?}");
+    assert!(tokio::time::timeout(Duration::from_secs(5), worker_child.wait()).await.expect("worker exit wait").expect("wait ok").success());
 
     // 2. Spawn supervised `cordis run` in a private TMPDIR, send SIGTERM, verify clean exit & sock_dir cleanup.
     let tmp_dir = dir.path().join("tmp");
@@ -1986,7 +1919,6 @@ mod supervisor_heartbeat_signal {
     let mut sup_child =
       tokio::process::Command::new(env!("CARGO_BIN_EXE_cordis")).env("TMPDIR", &tmp_dir).args(["run", "--no-env", cfg_path.to_str().unwrap()]).spawn().expect("spawn supervised cordis run");
 
-    // Wait until the supervisor child process creates its cordis-ipc-* directory in tmp_dir.
     let created = tokio::time::timeout(Duration::from_secs(5), async {
       let mut tick = tokio::time::interval(Duration::from_millis(10));
       tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2002,147 +1934,11 @@ mod supervisor_heartbeat_signal {
     assert!(created, "supervisor must create cordis-ipc-* socket dir in TMPDIR");
 
     let spid = sup_child.id().expect("supervisor pid").to_string();
-    let kstatus = std::process::Command::new("kill").args(["-TERM", &spid]).status().expect("send SIGTERM to supervisor");
-    assert!(kstatus.success());
-
+    assert!(std::process::Command::new("kill").args(["-TERM", &spid]).status().expect("send SIGTERM to supervisor").success());
     let sup_status = tokio::time::timeout(Duration::from_secs(5), sup_child.wait()).await.expect("supervisor must exit on SIGTERM").expect("wait supervisor");
-    assert!(sup_status.code().is_some(), "supervisor should exit cleanly instead of dying to unhandled SIGTERM: {sup_status:?}");
-
+    assert!(sup_status.code().is_some(), "supervisor should exit cleanly: {sup_status:?}");
     let leftovers: Vec<_> = std::fs::read_dir(&tmp_dir).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().starts_with("cordis-ipc-")).collect();
     assert!(leftovers.is_empty(), "supervisor RAII guard must remove sock_dir on SIGTERM, leftovers: {leftovers:?}");
-  }
-
-  #[tokio::test]
-  async fn supervisor_reaps_and_preserves_exit_code_on_mid_frame_disconnect() {
-    let dir = TempDir::new("ipc-truncated");
-    let config = WorkerConfig { daemon: DaemonConfig { enabled: true, auto_restart: false, max_restarts: 3, ..DaemonConfig::default() }, ..WorkerConfig::default() };
-
-    let outcome = tokio::time::timeout(Duration::from_secs(10), Supervisor::new(config, worker_launch_spec(dir.path(), "ipc_truncated_crash")).run())
-      .await
-      .expect("supervisor timed out")
-      .expect("supervisor must handle TruncatedFrame without returning Err");
-
-    assert_eq!(outcome.restarts, 0, "outcome: {outcome:?}");
-    assert_eq!(outcome.exit_code, 42, "must preserve worker real exit code 42, got: {outcome:?}");
-  }
-
-  #[tokio::test]
-  async fn supervisor_reaps_and_applies_restart_policy_on_oversized_ipc_frame() {
-    let dir = TempDir::new("ipc-oversized");
-    let config = WorkerConfig {
-      daemon: DaemonConfig {
-        enabled: true,
-        auto_restart: true,
-        restart_delay_ms: 10,
-        max_restart_delay_ms: 20,
-        max_restarts: 2,
-        crash_window_ms: 60_000,
-        stability_threshold_ms: 60_000,
-        ..DaemonConfig::default()
-      },
-      ..WorkerConfig::default()
-    };
-
-    let outcome = tokio::time::timeout(Duration::from_secs(15), Supervisor::new(config, worker_launch_spec(dir.path(), "ipc_oversized_frame")).run())
-      .await
-      .expect("supervisor timed out")
-      .expect("supervisor must handle FrameTooLarge without returning Err");
-
-    assert_eq!(outcome.restarts, 2, "must apply restart policy up to max_restarts, outcome: {outcome:?}");
-    assert_ne!(outcome.exit_code, 0, "outcome: {outcome:?}");
-    assert!(outcome.stop_reason.contains("crashed 3 times") && outcome.stop_reason.contains("limit: 2"), "unexpected stop_reason: {}", outcome.stop_reason);
-  }
-
-  #[tokio::test]
-  async fn supervisor_kills_reaps_and_restarts_stalled_worker_after_corrupt_ipc_frame() {
-    let dir = TempDir::new("ipc-corrupt-stall");
-    let config = WorkerConfig {
-      daemon: DaemonConfig {
-        enabled: true,
-        auto_restart: true,
-        restart_delay_ms: 10,
-        max_restart_delay_ms: 20,
-        max_restarts: 1,
-        crash_window_ms: 60_000,
-        stability_threshold_ms: 60_000,
-        ..DaemonConfig::default()
-      },
-      ..WorkerConfig::default()
-    };
-
-    let outcome = tokio::time::timeout(Duration::from_secs(15), Supervisor::new(config, worker_launch_spec(dir.path(), "ipc_corrupt_stall")).run())
-      .await
-      .expect("supervisor must bound-wait, kill, and reap stalled worker")
-      .expect("supervisor must handle Decode error without returning Err");
-
-    assert_eq!(outcome.restarts, 1, "must restart stalled worker once before hitting max_restarts=1, outcome: {outcome:?}");
-    assert_eq!(outcome.exit_code, 137, "expected SIGKILL exit code 137 after forced kill, outcome: {outcome:?}");
-    assert!(outcome.stop_reason.contains("crashed 2 times") && outcome.stop_reason.contains("limit: 1"), "unexpected stop_reason: {}", outcome.stop_reason);
-  }
-
-  #[tokio::test]
-  async fn supervised_worker_shuts_down_runtime_cleanly_on_ipc_error() {
-    let dir = TempDir::new("worker-ipc-err");
-    let cfg_path = dir.path().join("cordis.yml");
-    let ledger_path = dir.path().join("integrity.ledger");
-    std::fs::write(&cfg_path, "[]\n").expect("write cordis.yml");
-    let sock_path = dir.path().join("worker.sock");
-    let listener = bind_unix_listener(&sock_path).expect("bind socket");
-
-    let config = WorkerConfig {
-      base_url: Some(dir.path().to_string_lossy().into_owned()),
-      path: "cordis.yml".into(),
-      ledger_out: Some(ledger_path.to_string_lossy().into_owned()),
-      daemon: DaemonConfig { enabled: true, auto_restart: false, ..DaemonConfig::default() },
-      ..WorkerConfig::default()
-    };
-
-    let sock_for_worker = sock_path.clone();
-    let worker_task = tokio::spawn(async move { run_supervised_worker(&sock_for_worker).await });
-
-    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.expect("accept timeout").expect("accept failed");
-    write_frame(&mut stream, &IpcMessage::ConfigBootstrap(ConfigBootstrap { config, shared: SharedState { start_time_ms: 1, entries: Default::default() } }), DEFAULT_MAX_FRAME_SIZE)
-      .await
-      .expect("send bootstrap");
-
-    let start = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE)).await.expect("start timeout").expect("read start");
-    assert!(matches!(start, Some(IpcMessage::Start(_))));
-
-    // Send an oversized frame length header to trigger FrameTooLarge inside run_supervised_worker.
-    stream.write_all(&u32::MAX.to_be_bytes()).await.expect("write oversized hdr");
-    stream.flush().await.expect("flush oversized hdr");
-
-    let code = tokio::time::timeout(Duration::from_secs(5), worker_task)
-      .await
-      .expect("worker must exit promptly on IPC error")
-      .expect("worker join")
-      .expect("worker must return Ok(1) after clean shutdown instead of Err(IpcError)");
-    assert_eq!(code, 1, "worker must return non-zero exit code 1 on IPC error");
-    assert!(ledger_path.is_file(), "rt.shutdown(None) must flush the integrity ledger to {} before exiting", ledger_path.display());
-  }
-
-  #[tokio::test]
-  async fn supervisor_persists_shared_state_across_reload_restarts_and_stops_on_fatal() {
-    let dir = TempDir::new("shared-reload-fatal");
-
-    // 1. IpcMessage::Shared persists across EXIT_CODE_RELOAD restart.
-    let reload_cfg = WorkerConfig { daemon: DaemonConfig { enabled: true, auto_restart: false, max_restarts: 0, ..DaemonConfig::default() }, ..WorkerConfig::default() };
-    let reload_outcome = tokio::time::timeout(Duration::from_secs(10), Supervisor::new(reload_cfg, worker_launch_spec(dir.path(), "shared_reload")).run())
-      .await
-      .expect("shared_reload supervisor timed out")
-      .expect("shared_reload supervisor failed");
-    assert_eq!(reload_outcome.exit_code, 0, "outcome: {reload_outcome:?}");
-    assert_eq!(reload_outcome.restarts, 1, "expected 1 reload restart: {reload_outcome:?}");
-
-    // 2. EXIT_CODE_FATAL stops immediately with 0 restarts even when auto_restart=true.
-    let fatal_cfg = WorkerConfig { daemon: DaemonConfig { enabled: true, auto_restart: true, max_restarts: 5, restart_delay_ms: 10, ..DaemonConfig::default() }, ..WorkerConfig::default() };
-    let fatal_outcome = tokio::time::timeout(Duration::from_secs(10), Supervisor::new(fatal_cfg, worker_launch_spec(dir.path(), "fatal_exit")).run())
-      .await
-      .expect("fatal_exit supervisor timed out")
-      .expect("fatal_exit supervisor failed");
-    assert_eq!(fatal_outcome.restarts, 0, "EXIT_CODE_FATAL must not restart: {fatal_outcome:?}");
-    assert_eq!(fatal_outcome.exit_code, EXIT_CODE_FATAL, "outcome: {fatal_outcome:?}");
-    assert!(fatal_outcome.stop_reason.contains("fatal"), "unexpected stop_reason: {}", fatal_outcome.stop_reason);
   }
 
   #[tokio::test]

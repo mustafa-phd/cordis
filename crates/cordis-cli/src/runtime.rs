@@ -467,25 +467,41 @@ pub mod include {
       if raw.is_empty() { ConfigValue::String(String::new()) } else { parse_scalar(raw, false) }
     }
 
-    pub(in crate::runtime) fn find_decl_pos_path_mode(items: &[ConfigValue], target_id: &str, prefix: &[PathSegment], exact: bool) -> Option<Vec<PathSegment>> {
-      for (idx, item) in items.iter().enumerate() {
-        let mut cur = prefix.to_vec();
-        cur.push(PathSegment::Index(idx));
-        if item.spec_id().is_some_and(|id| if exact { id == target_id } else { id.eq_ignore_ascii_case(target_id) }) {
-          return Some(cur);
-        }
-        if let Some(members) = super::group_members(item) {
-          cur.push(PathSegment::Key("config".to_owned()));
-          if let Some(found) = find_decl_pos_path_mode(members, target_id, &cur, exact) {
-            return Some(found);
+    pub(in crate::runtime) struct DeclPosIndex {
+      exact: HashMap<String, Vec<PathSegment>>,
+      lower: HashMap<String, Vec<PathSegment>>,
+    }
+
+    impl DeclPosIndex {
+      pub(in crate::runtime) fn build(items: &[ConfigValue], prefix: &[PathSegment]) -> Self {
+        let mut idx = Self { exact: HashMap::with_capacity(items.len()), lower: HashMap::with_capacity(items.len()) };
+        idx.visit(items, prefix);
+        idx
+      }
+
+      fn visit(&mut self, items: &[ConfigValue], prefix: &[PathSegment]) {
+        for (i, item) in items.iter().enumerate() {
+          let mut cur = Vec::with_capacity(prefix.len() + 2);
+          cur.extend_from_slice(prefix);
+          cur.push(PathSegment::Index(i));
+          if let Some(id) = item.spec_id() {
+            self.exact.entry(id.to_owned()).or_insert_with(|| cur.clone());
+            self.lower.entry(id.to_ascii_lowercase()).or_insert_with(|| cur.clone());
+          }
+          if let Some(members) = super::group_members(item) {
+            cur.push(PathSegment::Key("config".to_owned()));
+            self.visit(members, &cur);
           }
         }
       }
-      None
-    }
 
-    fn find_decl_pos_path_ci(items: &[ConfigValue], target_id: &str, prefix: &[PathSegment]) -> Option<Vec<PathSegment>> {
-      find_decl_pos_path_mode(items, target_id, prefix, true).or_else(|| find_decl_pos_path_mode(items, target_id, prefix, false))
+      pub(in crate::runtime) fn get_exact(&self, id: &str) -> Option<&[PathSegment]> {
+        self.exact.get(id).map(Vec::as_slice)
+      }
+
+      fn get_ci(&self, id: &str) -> Option<&[PathSegment]> {
+        self.exact.get(id).or_else(|| self.lower.get(&id.to_ascii_lowercase())).map(Vec::as_slice)
+      }
     }
 
     fn resolve_pos_path_mut<'a>(mut cur: &'a mut ConfigValue, pos_path: &[PathSegment]) -> Option<&'a mut ConfigValue> {
@@ -623,14 +639,18 @@ pub mod include {
         })
         .collect();
       matches.sort_unstable_by_key(|(k, _, _)| *k);
+      if matches.is_empty() {
+        return Vec::new();
+      }
+      let index = DeclPosIndex::build(items, &[]);
       let mut applied = Vec::with_capacity(matches.len());
       for (env_var, rest, raw_val) in matches {
         let segs: Vec<&str> = rest.split(sep).collect();
         if segs.len() < 2 || segs.iter().any(|s| s.is_empty()) || segs[1].eq_ignore_ascii_case("id") {
           continue;
         }
-        let Some(pos) = find_decl_pos_path_ci(items, segs[0], &[]) else { continue };
-        let Some(decl) = resolve_items_pos_path_mut(items, &pos) else { continue };
+        let Some(pos) = index.get_ci(segs[0]) else { continue };
+        let Some(decl) = resolve_items_pos_path_mut(items, pos) else { continue };
         let Some(decl_id) = decl.spec_id().map(str::to_owned) else { continue };
         let into_cfg = !is_reserved_or_existing_field(decl, segs[1]) && decl.get("config").and_then(ConfigValue::as_object_ref).is_some();
         if let Some(keys) = set_decl_field(decl, &segs[1..], coerce_env_scalar(raw_val), into_cfg, true, false, None) {
@@ -646,17 +666,25 @@ pub mod include {
       if items.is_empty() || overrides.is_empty() {
         return Vec::new();
       }
+      let index = DeclPosIndex::build(items, &[]);
       let mut applied = Vec::with_capacity(overrides.len());
       for (raw_key, raw_val) in overrides {
         let segs: Vec<&str> = raw_key.split('.').map(str::trim).filter(|s| !s.is_empty()).collect();
         if segs.len() < 2 || segs[1].eq_ignore_ascii_case("id") {
           continue;
         }
-        let pos = segs[0].parse::<usize>().ok().filter(|&i| i < items.len()).map(|i| vec![PathSegment::Index(i)]).or_else(|| find_decl_pos_path_ci(items, segs[0], &[]));
-        let Some(pos) = pos else { continue };
-        let Some(target) = resolve_items_pos_path_mut(items, &pos) else { continue };
+        let idx_pos;
+        let pos: &[PathSegment] = if let Some(i) = segs[0].parse::<usize>().ok().filter(|&i| i < items.len()) {
+          idx_pos = [PathSegment::Index(i)];
+          &idx_pos
+        } else if let Some(p) = index.get_ci(segs[0]) {
+          p
+        } else {
+          continue;
+        };
+        let Some(target) = resolve_items_pos_path_mut(items, pos) else { continue };
         let decl_id = target.spec_id().unwrap_or(segs[0]).to_owned();
-        let track = origins.as_mut().map(|(fo, eo)| OriginTrack { base_pos: &pos, source: "cli", file_origins: fo, env_origins: eo });
+        let track = origins.as_mut().map(|(fo, eo)| OriginTrack { base_pos: pos, source: "cli", file_origins: fo, env_origins: eo });
         let into_cfg = !is_reserved_or_existing_field(target, segs[1]);
         if let Some(keys) = set_decl_field(target, &segs[1..], parse_val(raw_val), into_cfg, false, true, track) {
           applied.push((format_canonical_path(&decl_id, &keys), raw_key.clone()));
@@ -1276,10 +1304,14 @@ pub mod include {
       fn apply_prefixed_env_to_items(
         items: &mut [ConfigValue], env_map: &HashMap<String, String>, prefix: &str, sources: &BTreeMap<String, EnvValueSource>, root_prefix: &[PathSegment], env_origins: &mut OriginMap,
       ) {
-        for (canonical, var_name) in bind_prefixed_env(items, env_map, prefix, DEFAULT_ENV_SEPARATOR) {
+        let bound = bind_prefixed_env(items, env_map, prefix, DEFAULT_ENV_SEPARATOR);
+        if bound.is_empty() {
+          return;
+        }
+        let index = DeclPosIndex::build(items, root_prefix);
+        for (canonical, var_name) in bound {
           let src = sources.get(&var_name).map_or_else(|| "process.env".to_owned(), format_env_source);
-          let (mut pos_path, rest) =
-            canonical.split_once('.').and_then(|(id, r)| find_decl_pos_path_mode(items, id, root_prefix, true).map(|p| (p, r))).unwrap_or_else(|| (root_prefix.to_vec(), canonical.as_str()));
+          let (mut pos_path, rest) = canonical.split_once('.').and_then(|(id, r)| index.get_exact(id).map(|p| (p.to_vec(), r))).unwrap_or_else(|| (root_prefix.to_vec(), canonical.as_str()));
           pos_path.extend(rest.split('.').filter(|s| !s.is_empty()).map(|s| PathSegment::Key(s.to_owned())));
           env_origins.insert(pos_path, format!("EnvPrefixed({var_name} via {src})"));
         }
@@ -2705,11 +2737,33 @@ pub mod diagnostics {
   }
 
   fn yaml_str(s: &str) -> String {
-    const RESERVED: &[&str] =
-      &["null", "Null", "NULL", "~", "true", "True", "TRUE", "false", "False", "FALSE", ".nan", ".NaN", ".NAN", ".inf", ".Inf", ".INF", "+.inf", "+.Inf", "+.INF", "-.inf", "-.Inf", "-.INF"];
     let plain = !s.is_empty()
       && s.trim() == s
-      && !RESERVED.contains(&s)
+      && !matches!(
+        s,
+        "null"
+          | "Null"
+          | "NULL"
+          | "~"
+          | "true"
+          | "True"
+          | "TRUE"
+          | "false"
+          | "False"
+          | "FALSE"
+          | ".nan"
+          | ".NaN"
+          | ".NAN"
+          | ".inf"
+          | ".Inf"
+          | ".INF"
+          | "+.inf"
+          | "+.Inf"
+          | "+.INF"
+          | "-.inf"
+          | "-.Inf"
+          | "-.INF"
+      )
       && !s.starts_with(['-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`'])
       && !s.starts_with("0x")
       && !s.starts_with("0o")
@@ -3654,12 +3708,14 @@ pub mod diagnostics {
             if *json { serde_json::to_string_pretty(&m).map_err(|e| e.to_string()) } else { Ok(format!("Manifest: {path}\nName    : {}\nInject  : {:?}", m.name, m.inject)) }
           }
           ManifestAction::Validate { path, json } => {
-            let m = load_wasm_manifest_file(Path::new(path))?;
-            if *json {
-              serde_json::to_string(&serde_json::json!({ "path": path, "name": m.name, "valid": true })).map_err(|e| e.to_string())
-            } else {
-              Ok(format!("OK: valid WASM manifest {path} ({})", m.name))
+            #[derive(serde::Serialize)]
+            struct ValidManifest<'a> {
+              path: &'a str,
+              name: &'a str,
+              valid: bool,
             }
+            let m = load_wasm_manifest_file(Path::new(path))?;
+            if *json { serde_json::to_string(&ValidManifest { path, name: &m.name, valid: true }).map_err(|e| e.to_string()) } else { Ok(format!("OK: valid WASM manifest {path} ({})", m.name)) }
           }
         }
       }
@@ -3990,11 +4046,25 @@ pub mod worker {
         {
           use SignalKind::*;
           use std::os::unix::process::ExitStatusExt;
-          #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
-          const MAP: &[(i32, SignalKind)] = &[(1, SigHup), (2, SigInt), (4, SigIll), (6, SigAbrt), (10, SigBus), (8, SigFpe), (9, SigKill), (11, SigSegv), (15, SigTerm), (17, SigStop)];
-          #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
-          const MAP: &[(i32, SignalKind)] = &[(1, SigHup), (2, SigInt), (4, SigIll), (6, SigAbrt), (7, SigBus), (8, SigFpe), (9, SigKill), (11, SigSegv), (15, SigTerm), (19, SigStop)];
-          status.signal().and_then(|n| MAP.iter().find(|&&(k, _)| k == n).map(|&(_, s)| s))
+          status.signal().and_then(|n| match n {
+            1 => Some(SigHup),
+            2 => Some(SigInt),
+            4 => Some(SigIll),
+            6 => Some(SigAbrt),
+            8 => Some(SigFpe),
+            9 => Some(SigKill),
+            11 => Some(SigSegv),
+            15 => Some(SigTerm),
+            #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+            10 => Some(SigBus),
+            #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
+            7 => Some(SigBus),
+            #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+            17 => Some(SigStop),
+            #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
+            19 => Some(SigStop),
+            _ => None,
+          })
         }
         #[cfg(not(unix))]
         {
@@ -5351,9 +5421,9 @@ pub mod decl_support {
           let st = lock(&self.state);
           (st.entries.values().cloned().collect::<Vec<_>>(), st.archived_ledger.clone())
         };
-        let mut deduped: Vec<Arc<std::sync::RwLock<cordis_template::TemplateCache>>> = Vec::new();
+        let (mut seen, mut deduped) = (std::collections::HashSet::with_capacity(active.len() + 1), Vec::with_capacity(active.len() + 1));
         for c in root_cache.into_iter().chain(active.into_iter().map(|s| s.cache())) {
-          if !deduped.iter().any(|x| Arc::ptr_eq(x, &c)) {
+          if seen.insert(Arc::as_ptr(&c) as usize) {
             deduped.push(c);
           }
         }
@@ -5376,30 +5446,136 @@ pub mod decl_support {
 
   pub mod decl {
     use cordis_spec::ConfigValue;
-    fn config_value_to_json(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> serde_json::Value {
-      match v {
-        ConfigValue::Null => serde_json::Value::Null,
-        ConfigValue::Bool(b) => serde_json::Value::Bool(*b),
-        ConfigValue::Int(i) => serde_json::Value::from(*i),
-        ConfigValue::Float(f) if f.is_finite() => serde_json::Number::from_f64(*f).map_or(serde_json::Value::Null, serde_json::Value::Number),
-        ConfigValue::Float(_) => serde_json::Value::Null,
-        ConfigValue::String(s) => serde_json::Value::String(s.clone()),
-        ConfigValue::Array(xs) => serde_json::Value::Array(xs.iter().map(|x| config_value_to_json(x, normalize_keys, skip_null_fields)).collect()),
-        ConfigValue::Object(obj) => serde_json::Value::Object(
-          obj
-            .iter()
-            .filter(|(_, val)| !skip_null_fields || !matches!(val, ConfigValue::Null))
-            .map(|(k, val)| (if normalize_keys { normalize_key(k).into_owned() } else { k.clone() }, config_value_to_json(val, normalize_keys, skip_null_fields)))
-            .collect(),
-        ),
+    struct ConfigDe<'a> {
+      val: &'a ConfigValue,
+      normalize_keys: bool,
+      skip_null_fields: bool,
+    }
+
+    impl<'de> serde::Deserializer<'de> for ConfigDe<'_> {
+      type Error = serde::de::value::Error;
+
+      fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.val {
+          ConfigValue::Null => visitor.visit_unit(),
+          ConfigValue::Bool(b) => visitor.visit_bool(*b),
+          ConfigValue::Int(i) => visitor.visit_i64(*i),
+          ConfigValue::Float(f) if f.is_finite() => visitor.visit_f64(*f),
+          ConfigValue::Float(_) => visitor.visit_unit(),
+          ConfigValue::String(s) => visitor.visit_str(s),
+          ConfigValue::Array(xs) => visitor.visit_seq(ConfigSeqDe { iter: xs.iter(), normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields }),
+          ConfigValue::Object(obj) => visitor.visit_map(ConfigMapDe { iter: obj.iter(), pending: None, normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields }),
+        }
+      }
+
+      fn deserialize_option<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.val {
+          ConfigValue::Null => visitor.visit_none(),
+          ConfigValue::Float(f) if !f.is_finite() => visitor.visit_none(),
+          _ => visitor.visit_some(self),
+        }
+      }
+
+      fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+      }
+
+      fn deserialize_enum<V: serde::de::Visitor<'de>>(self, _name: &'static str, _variants: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
+        use serde::de::IntoDeserializer;
+        match self.val {
+          ConfigValue::String(s) => visitor.visit_enum(s.as_str().into_deserializer()),
+          ConfigValue::Object(obj) => visitor.visit_enum(ConfigMapDe { iter: obj.iter(), pending: None, normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields }),
+          _ => Err(serde::de::Error::custom("expected string or object for enum")),
+        }
+      }
+
+      serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct seq tuple tuple_struct map struct identifier ignored_any
       }
     }
 
-    pub(in crate::runtime) fn deserialize_config_value<T: serde::de::DeserializeOwned>(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Result<T, serde_json::Error> {
-      serde_json::from_value(config_value_to_json(v, normalize_keys, skip_null_fields))
+    struct ConfigSeqDe<'a> {
+      iter: std::slice::Iter<'a, ConfigValue>,
+      normalize_keys: bool,
+      skip_null_fields: bool,
     }
 
-    pub(in crate::runtime) fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, serde_json::Error> {
+    impl<'de> serde::de::SeqAccess<'de> for ConfigSeqDe<'_> {
+      type Error = serde::de::value::Error;
+
+      fn next_element_seed<T: serde::de::DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
+        self.iter.next().map(|v| seed.deserialize(ConfigDe { val: v, normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields })).transpose()
+      }
+    }
+
+    struct ConfigMapDe<'a> {
+      iter: std::slice::Iter<'a, (String, ConfigValue)>,
+      pending: Option<&'a ConfigValue>,
+      normalize_keys: bool,
+      skip_null_fields: bool,
+    }
+
+    impl<'de> serde::de::MapAccess<'de> for ConfigMapDe<'_> {
+      type Error = serde::de::value::Error;
+
+      fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
+        use serde::de::IntoDeserializer;
+        for (k, v) in self.iter.by_ref() {
+          if self.skip_null_fields && matches!(v, ConfigValue::Null) {
+            continue;
+          }
+          self.pending = Some(v);
+          return if self.normalize_keys { seed.deserialize(normalize_key(k).into_deserializer()).map(Some) } else { seed.deserialize(k.as_str().into_deserializer()).map(Some) };
+        }
+        Ok(None)
+      }
+
+      fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
+        let v = self.pending.take().ok_or_else(|| serde::de::Error::custom("missing map value"))?;
+        seed.deserialize(ConfigDe { val: v, normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields })
+      }
+    }
+
+    impl<'de> serde::de::EnumAccess<'de> for ConfigMapDe<'_> {
+      type Error = serde::de::value::Error;
+      type Variant = Self;
+
+      fn variant_seed<V: serde::de::DeserializeSeed<'de>>(mut self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error> {
+        let val = serde::de::MapAccess::next_key_seed(&mut self, seed)?.ok_or_else(|| serde::de::Error::custom("empty enum map"))?;
+        Ok((val, self))
+      }
+    }
+
+    impl<'de> serde::de::VariantAccess<'de> for ConfigMapDe<'_> {
+      type Error = serde::de::value::Error;
+
+      fn unit_variant(mut self) -> Result<(), Self::Error> {
+        let v = self.pending.take().ok_or_else(|| serde::de::Error::custom("missing variant value"))?;
+        if matches!(v, ConfigValue::Null) { Ok(()) } else { Err(serde::de::Error::custom("expected null for unit variant")) }
+      }
+
+      fn newtype_variant_seed<T: serde::de::DeserializeSeed<'de>>(mut self, seed: T) -> Result<T::Value, Self::Error> {
+        let v = self.pending.take().ok_or_else(|| serde::de::Error::custom("missing variant value"))?;
+        seed.deserialize(ConfigDe { val: v, normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields })
+      }
+
+      fn tuple_variant<V: serde::de::Visitor<'de>>(mut self, _len: usize, visitor: V) -> Result<V::Value, Self::Error> {
+        let v = self.pending.take().ok_or_else(|| serde::de::Error::custom("missing variant value"))?;
+        serde::Deserializer::deserialize_seq(ConfigDe { val: v, normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields }, visitor)
+      }
+
+      fn struct_variant<V: serde::de::Visitor<'de>>(mut self, _fields: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
+        let v = self.pending.take().ok_or_else(|| serde::de::Error::custom("missing variant value"))?;
+        serde::Deserializer::deserialize_map(ConfigDe { val: v, normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields }, visitor)
+      }
+    }
+
+    pub(in crate::runtime) fn deserialize_config_value<T: serde::de::DeserializeOwned>(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Result<T, serde::de::value::Error> {
+      T::deserialize(ConfigDe { val: v, normalize_keys, skip_null_fields })
+    }
+
+    pub(in crate::runtime) fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, serde::de::value::Error> {
       deserialize_config_value(v, true, false)
     }
 
@@ -6599,8 +6775,9 @@ pub mod decl_support {
         let mut fields: Vec<(String, ConfigValue)> = vec![("id".into(), ConfigValue::String(plugin_id.clone())), ("name".into(), ConfigValue::String(specifier))];
         let trimmed_inject = || wasm_inject.iter().map(|s| s.trim()).filter(|s| !s.is_empty());
         let push_inject = |fields: &mut Vec<(String, ConfigValue)>, mut base: Vec<String>| {
+          let mut seen: HashSet<String> = base.iter().cloned().collect();
           for svc in trimmed_inject() {
-            if !base.iter().any(|x| x == svc) {
+            if seen.insert(svc.to_owned()) {
               base.push(svc.to_owned());
             }
           }

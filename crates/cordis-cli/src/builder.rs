@@ -22,6 +22,11 @@ pub mod hmr {
 
   pub use cordis_package_wasm::{decode_postcard, encode_postcard, is_forbidden_native_extension, is_wasm_path};
 
+  fn is_default_ignored_watch_dir(seg: &str) -> bool {
+    static SET: std::sync::LazyLock<std::collections::HashSet<&'static str>> = std::sync::LazyLock::new(|| DEFAULT_IGNORED_WATCH_DIRS.iter().copied().collect());
+    SET.contains(seg)
+  }
+
   pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(50);
   pub const DEFAULT_MAX_WAIT: Duration = Duration::from_millis(250);
   pub const DEFAULT_MAX_PENDING: usize = 256;
@@ -114,7 +119,7 @@ pub mod hmr {
     use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
     use tokio::task::JoinHandle;
 
-    use super::{DEFAULT_IGNORED_WATCH_DIRS, HmrConfig, HmrError, HmrEventEnvelope, ReloadError, ReloadErrorPhase, ReloadEvent, is_css_path, is_forbidden_native_extension, is_wasm_path};
+    use super::{HmrConfig, HmrError, HmrEventEnvelope, ReloadError, ReloadErrorPhase, ReloadEvent, is_css_path, is_forbidden_native_extension, is_wasm_path};
     use crate::cli::env::io::{MAX_MANIFEST_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES};
     use crate::runtime::worker::debouncer::{WatchDebouncer, run_debounced_channel_loop};
     use cordis_core::now_epoch_ms;
@@ -379,7 +384,7 @@ pub mod hmr {
         let filter = WatchFilter::Predicate(Arc::new(|rel: &str, is_dir: bool| {
           let norm = rel.replace('\\', "/");
           let t = norm.trim_start_matches("./").trim_start_matches('/');
-          if t.split('/').any(|seg| DEFAULT_IGNORED_WATCH_DIRS.contains(&seg)) {
+          if t.split('/').any(super::is_default_ignored_watch_dir) {
             return false;
           }
           if is_dir {
@@ -482,7 +487,7 @@ pub mod hmr {
         Arc::new(move |inv| {
           let norm_path = normalize_watch_path(&inv.path);
           let rel = norm_path.strip_prefix(&canonical_root).or_else(|_| norm_path.strip_prefix(&raw_root)).unwrap_or(&norm_path);
-          if rel.components().any(|c| c.as_os_str().to_str().is_some_and(|s| DEFAULT_IGNORED_WATCH_DIRS.contains(&s))) {
+          if rel.components().any(|c| c.as_os_str().to_str().is_some_and(super::is_default_ignored_watch_dir)) {
             return;
           }
           if inv.invalidated.is_empty() && !cordis_template::is_template_path(&inv.path) {
@@ -606,18 +611,19 @@ pub mod hmr {
 
       #[cfg(feature = "template")]
       pub fn attach_child_template_watchers<I: IntoIterator<Item = cordis_core::Fiber>>(&self, watcher: &Arc<Watcher>, children: I) -> usize {
-        let (root_cache, wkey, mut caches) = (self.inner.ctx.get_service::<cordis_template::TemplateService>().map(|svc| svc.cache()), Arc::as_ptr(watcher) as usize, Vec::<TemplateCacheArc>::new());
+        let root_key = self.inner.ctx.get_service::<cordis_template::TemplateService>().map(|svc| Arc::as_ptr(&svc.cache()) as usize);
+        let (wkey, mut seen) = (Arc::as_ptr(watcher) as usize, HashSet::<usize>::new());
         for fiber in children {
           if let Some(svc) = fiber.ctx().get_service::<cordis_template::TemplateService>() {
             let cache = svc.cache();
-            let attached = lock(&self.inner.template_caches).get(&(Arc::as_ptr(&cache) as usize)).is_some_and(|e| e.watchers.contains_key(&wkey));
-            if !attached && !root_cache.as_ref().is_some_and(|rc| Arc::ptr_eq(rc, &cache)) && !caches.iter().any(|c| Arc::ptr_eq(c, &cache)) {
-              self.attach_template_watcher(Arc::clone(watcher), Arc::clone(&cache));
-              caches.push(cache);
+            let ckey = Arc::as_ptr(&cache) as usize;
+            let attached = lock(&self.inner.template_caches).get(&ckey).is_some_and(|e| e.watchers.contains_key(&wkey));
+            if !attached && root_key != Some(ckey) && seen.insert(ckey) {
+              self.attach_template_watcher(Arc::clone(watcher), cache);
             }
           }
         }
-        caches.len()
+        seen.len()
       }
 
       pub async fn reload_path(&self, path: impl AsRef<Path>) -> ReloadEvent {
@@ -1108,12 +1114,35 @@ pub mod hmr {
     }
 
     fn encode_sse(env: &HmrEventEnvelope) -> Result<SseEvent, ServerError> {
-      let event_val = match serde_json::to_value(&env.event) {
-        Ok(serde_json::Value::Object(m)) if m.len() == 1 => m.into_iter().next().map_or(serde_json::Value::Null, |(_, v)| v),
-        Ok(v) => v,
-        Err(_) => serde_json::Value::Null,
+      #[derive(serde::Serialize)]
+      #[serde(untagged)]
+      enum EventFields<'a> {
+        Connected { latest_seq: u64 },
+        FullReload { reason: &'a str },
+        Reloaded { path: &'a str, plugin_name: &'a str, replaced_fibers: usize },
+        Failed { path: &'a str, error: &'a super::ReloadError },
+        Skipped { path: &'a str, reason: &'a str },
+        Custom { event: &'a str, payload: &'a str },
+        CssUpdated { path: &'a str, href: &'a str, timestamp_ms: u64 },
+      }
+      #[derive(serde::Serialize)]
+      struct SsePayload<'a> {
+        seq: u64,
+        timestamp_ms: u64,
+        #[serde(rename = "type")]
+        kind: &'static str,
+        event: EventFields<'a>,
+      }
+      let event = match &env.event {
+        ReloadEvent::Connected { latest_seq } => EventFields::Connected { latest_seq: *latest_seq },
+        ReloadEvent::FullReload { reason } => EventFields::FullReload { reason },
+        ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => EventFields::Reloaded { path, plugin_name, replaced_fibers: *replaced_fibers },
+        ReloadEvent::Failed { path, error } => EventFields::Failed { path, error },
+        ReloadEvent::Skipped { path, reason } => EventFields::Skipped { path, reason },
+        ReloadEvent::Custom { event, payload } => EventFields::Custom { event, payload },
+        ReloadEvent::CssUpdated { path, href, timestamp_ms } => EventFields::CssUpdated { path, href, timestamp_ms: *timestamp_ms },
       };
-      let data = serde_json::to_string(&serde_json::json!({ "seq": env.seq, "timestamp_ms": env.timestamp_ms, "type": env.event.event_type(), "event": event_val })).unwrap_or_default();
+      let data = serde_json::to_string(&SsePayload { seq: env.seq, timestamp_ms: env.timestamp_ms, kind: env.event.event_type(), event }).unwrap_or_default();
       Ok(SseEvent::new().id(env.seq.to_string())?.event(env.event.event_type())?.data(data))
     }
 
@@ -1377,28 +1406,41 @@ mod build_impl {
   }
 
   fn allowed_watch_rel(rel_path: &str, extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> Option<String> {
+    static DEFAULT_IGNORED_SET: std::sync::LazyLock<HashSet<&'static str>> = std::sync::LazyLock::new(|| DEFAULT_IGNORED_WATCH_DIRS.iter().copied().collect());
     let norm = rel_path.replace('\\', "/");
     let t = norm.trim_start_matches("./").trim_start_matches('/');
-    (!t.is_empty() && !t.split('/').any(|s| DEFAULT_IGNORED_WATCH_DIRS.contains(&s) || extra_ignore.contains(s)) && !ignore_matcher.is_some_and(|m| m.is_match(t))).then(|| t.to_owned())
+    (!t.is_empty() && !t.split('/').any(|s| DEFAULT_IGNORED_SET.contains(s) || extra_ignore.contains(s)) && !ignore_matcher.is_some_and(|m| m.is_match(t))).then(|| t.to_owned())
   }
 
   pub fn matches_source_watch_path_with_filters(rel_path: &str, tc: PluginToolchain, extra_ext: &[String], extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> bool {
+    static RUST_NAMES: std::sync::LazyLock<HashSet<&'static str>> = std::sync::LazyLock::new(|| ["Cargo.toml", "Cargo.lock"].into_iter().collect());
+    static RUST_EXTS: std::sync::LazyLock<HashSet<&'static str>> = std::sync::LazyLock::new(|| ["rs", "toml", "wit"].into_iter().collect());
+    static AUTO_NAMES: std::sync::LazyLock<HashSet<&'static str>> = std::sync::LazyLock::new(|| {
+      ["Cargo.toml", "Cargo.lock", "Makefile", "CMakeLists.txt", "go.mod", "go.sum", "pyproject.toml", "package.json", "tsconfig.json", "build.zig", "build.zig.zon"].into_iter().collect()
+    });
+    static AUTO_EXTS: std::sync::LazyLock<HashSet<&'static str>> = std::sync::LazyLock::new(|| {
+      ["rs", "toml", "wit", "go", "py", "c", "h", "cc", "cpp", "cxx", "hpp", "zig", "ts", "mts", "cts", "js", "mjs", "cjs", "wat", "json", "yaml", "yml"].into_iter().collect()
+    });
     let Some(t) = allowed_watch_rel(rel_path, extra_ignore, ignore_matcher) else { return false };
-    let (names, exts): (&[&str], &[&str]) = match tc {
-      PluginToolchain::Rust => (&["Cargo.toml", "Cargo.lock"], &["rs", "toml", "wit"]),
-      PluginToolchain::Auto => (
-        &["Cargo.toml", "Cargo.lock", "Makefile", "CMakeLists.txt", "go.mod", "go.sum", "pyproject.toml", "package.json", "tsconfig.json", "build.zig", "build.zig.zon"],
-        &["rs", "toml", "wit", "go", "py", "c", "h", "cc", "cpp", "cxx", "hpp", "zig", "ts", "mts", "cts", "js", "mjs", "cjs", "wat", "json", "yaml", "yml"],
-      ),
+    let (names, exts) = match tc {
+      PluginToolchain::Rust => (&*RUST_NAMES, &*RUST_EXTS),
+      PluginToolchain::Auto => (&*AUTO_NAMES, &*AUTO_EXTS),
     };
     let p = Path::new(&t);
-    if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| names.contains(&n)) {
+    if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| names.contains(n)) {
       return true;
     }
-    p.extension()
-      .and_then(|e| e.to_str())
-      .map(str::to_ascii_lowercase)
-      .is_some_and(|ext| exts.contains(&ext.as_str()) || extra_ext.iter().any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(&ext)))
+    let Some(ext) = p.extension().and_then(|e| e.to_str()) else { return false };
+    if ext.len() <= 16 && ext.is_ascii() {
+      let mut buf = [0u8; 16];
+      for (dst, &src) in buf.iter_mut().zip(ext.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+      }
+      if std::str::from_utf8(&buf[..ext.len()]).is_ok_and(|lower| exts.contains(lower)) {
+        return true;
+      }
+    }
+    extra_ext.iter().any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(ext))
   }
 
   fn try_source_watch_filter(tc: PluginToolchain, extra_ext: Vec<String>, extra_ignore: HashSet<String>, watch_ignore: &[String]) -> Result<WatchFilter> {
@@ -2069,7 +2111,11 @@ mod build_impl {
 
   #[doc(hidden)]
   pub fn diff_plugin_specs(prev: &[ResolvedPluginBuild], next: &[ResolvedPluginBuild]) -> (bool, Vec<ResolvedPluginBuild>) {
-    let changed: Vec<ResolvedPluginBuild> = next.iter().filter(|ns| !prev.iter().any(|ps| plugin_build_eq(ps, ns))).cloned().collect();
+    let mut prev_by_id: HashMap<&str, Vec<&ResolvedPluginBuild>> = HashMap::with_capacity(prev.len());
+    for ps in prev {
+      prev_by_id.entry(ps.id.as_str()).or_default().push(ps);
+    }
+    let changed: Vec<ResolvedPluginBuild> = next.iter().filter(|ns| !prev_by_id.get(ns.id.as_str()).is_some_and(|group| group.iter().any(|ps| plugin_build_eq(ps, ns)))).cloned().collect();
     (prev.len() != next.len() || !changed.is_empty(), changed)
   }
 
