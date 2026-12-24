@@ -11,15 +11,13 @@ use cordis_cli::builder::hmr::{
 };
 use cordis_core::{Component, Context, FiberOptions, FiberSnapshot};
 use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmTrustPolicy};
-use ntex::http::body::{Body, ResponseBody};
 use ntex::util::Bytes;
 use ntex::web::test::TestRequest;
 
-use common::{PluginVersion, TempDir, build_static_plugin_wasm, build_trapping_init_plugin_wasm, extract_body_bytes, setup_local_fs, wait_watcher_ready};
-
-fn test_loader() -> WasmPluginLoader {
-  WasmPluginLoader::with_defaults().expect("create WasmPluginLoader").with_trust_policy(WasmTrustPolicy::AllowUnsigned)
-}
+use common::{
+  PluginVersion, SseBodyStream, TempDir, allow_unsigned_wasm_loader as test_loader, build_static_plugin_wasm, build_trapping_init_plugin_wasm, extract_body_bytes, next_sse_chunk, setup_local_fs,
+  wait_watcher_ready,
+};
 
 fn write_wasm_atomic(path: &Path, bytes: &[u8]) {
   #[cfg(feature = "builder")]
@@ -209,14 +207,7 @@ async fn watch_dir_debounces_wasm_digest_skip_and_css_updates() {
   let mut rx = hmr.subscribe();
   let dir_url = url::Url::from_directory_path(dir.path()).expect("dir file:// URL");
   let watcher = hmr.watch_dir(&fs, dir_url).expect("watch_dir");
-  let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
-  let ready_tx = std::sync::Mutex::new(Some(ready_tx));
-  let _ready_unsub = watcher.on_ready(move || {
-    if let Some(tx) = ready_tx.lock().unwrap().take() {
-      let _ = tx.send(());
-    }
-  });
-  tokio::time::timeout(Duration::from_secs(4), ready_rx).await.expect("watcher ready timeout").expect("watcher ready signal");
+  wait_watcher_ready(&watcher).await;
 
   // Modify wasm -> debounced Reloaded event.
   write_wasm_atomic(&wasm_path, &wasm_v2);
@@ -285,23 +276,6 @@ async fn watch_dir_debounces_wasm_digest_skip_and_css_updates() {
   ));
 
   hmr.dispose();
-}
-
-async fn next_sse_chunk(resp: &mut ntex::web::HttpResponse) -> String {
-  let body = resp.take_body();
-  let mut stream = match body {
-    ResponseBody::Body(Body::Message(b)) | ResponseBody::Other(Body::Message(b)) => b,
-    other => panic!("expected streaming SSE body, got {other:?}"),
-  };
-  let chunk = tokio::time::timeout(Duration::from_secs(2), async {
-    let mut pinned = std::pin::Pin::new(&mut stream);
-    std::future::poll_fn(|cx| pinned.as_mut().poll_next_chunk(cx)).await
-  })
-  .await
-  .expect("SSE chunk timeout")
-  .expect("SSE stream ended")
-  .expect("SSE chunk ok");
-  String::from_utf8(chunk.to_vec()).expect("UTF-8 SSE")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -509,21 +483,15 @@ async fn http_control_security_auth_client_js_reload_and_sse() {
   // Also verify a live broadcast event (Failed with snake_case phase) serializes cleanly over SSE.
   let sse_req2 = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("authorization", format!("Bearer {token}")).to_http_request();
   let mut sse_resp2 = ctrl.handle_ntex_request(&sse_req2, Bytes::new()).await;
-  let body = sse_resp2.take_body();
-  let mut stream = match body {
-    ResponseBody::Body(Body::Message(b)) | ResponseBody::Other(Body::Message(b)) => b,
-    other => panic!("expected streaming SSE body, got {other:?}"),
-  };
-  let mut pinned = std::pin::Pin::new(&mut stream);
+  let mut sse = SseBodyStream::from_response(&mut sse_resp2);
   // Drain initial connected frame.
-  let _ = std::future::poll_fn(|cx| pinned.as_mut().poll_next_chunk(cx)).await;
+  let _ = sse.next_chunk().await;
   // Publish a compile failure event and verify SSE JSON wire format.
   hmr.publish_event(ReloadEvent::Failed {
     path: "/svc.wasm".into(),
     error: ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: "svc".into(), path: "/svc.wasm".into(), message: "bad bytecode".into(), fiber_ids: vec![] },
   });
-  let chunk = tokio::time::timeout(Duration::from_secs(2), std::future::poll_fn(|cx| pinned.as_mut().poll_next_chunk(cx))).await.expect("failed SSE frame").expect("stream item").expect("chunk ok");
-  let frame = String::from_utf8(chunk.to_vec()).unwrap();
+  let frame = sse.next_chunk().await;
   assert!(frame.contains("event: failed\n"));
   let data = frame.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
   let v: serde_json::Value = serde_json::from_str(data).unwrap();
@@ -809,28 +777,18 @@ async fn sse_backpressure_lagged_and_closed() {
   let mut resp = ctrl.handle_ntex_request(&sse_req, Bytes::new()).await;
   assert_eq!(resp.status(), 200);
 
-  let body = resp.take_body();
-  let mut stream = match body {
-    ResponseBody::Body(Body::Message(b)) | ResponseBody::Other(Body::Message(b)) => b,
-    other => panic!("expected streaming SSE body, got {other:?}"),
-  };
-  let mut pinned = std::pin::Pin::new(&mut stream);
+  let mut sse = SseBodyStream::from_response(&mut resp);
 
   // 1. Drain initial Connected frame.
-  let first = std::future::poll_fn(|cx| pinned.as_mut().poll_next_chunk(cx)).await.expect("connected frame").expect("ok");
-  assert!(String::from_utf8(first.to_vec()).unwrap().contains("event: connected\n"));
+  let first = sse.next_chunk().await;
+  assert!(first.contains("event: connected\n"));
 
   // 2. Overflow the configured broadcast channel -> RecvError::Lagged emits FullReload.
   let burst_count = HmrConfig::default().channel_capacity + 16;
   for i in 0..burst_count {
     hmr.publish_event(ReloadEvent::Custom { event: "burst".into(), payload: i.to_string() });
   }
-  let lagged_chunk = tokio::time::timeout(Duration::from_secs(2), std::future::poll_fn(|cx| pinned.as_mut().poll_next_chunk(cx)))
-    .await
-    .expect("lagged chunk timeout")
-    .expect("lagged chunk present")
-    .expect("lagged chunk ok");
-  let lagged_str = String::from_utf8(lagged_chunk.to_vec()).unwrap();
+  let lagged_str = sse.next_chunk().await;
   assert!(lagged_str.contains("event: full-reload\n"), "expected full-reload on lag, got: {lagged_str}");
 
   // 3. Drop WasmHmr & HmrHttpControl -> RecvError::Closed ends the stream.
@@ -838,7 +796,7 @@ async fn sse_backpressure_lagged_and_closed() {
   drop(hmr);
   let ended = tokio::time::timeout(Duration::from_secs(2), async {
     loop {
-      match std::future::poll_fn(|cx| pinned.as_mut().poll_next_chunk(cx)).await {
+      match sse.next_chunk_raw().await {
         None => return true,
         Some(Ok(_)) => continue,
         Some(Err(_)) => return false,

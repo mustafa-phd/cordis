@@ -359,7 +359,6 @@ async fn include_accepts_typed_wasm_manifests_and_enforces_signed_sidecar_immuta
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hmr_sse_stream_encodes_reload_events_with_wire_envelope() {
   use cordis_cli::builder::hmr::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, WasmHmr};
-  use ntex::http::body::{Body, ResponseBody};
   use ntex::util::Bytes;
   use ntex::web::test::TestRequest;
 
@@ -381,23 +380,10 @@ async fn hmr_sse_stream_encodes_reload_events_with_wire_envelope() {
 
   let _ = hmr.publish_custom_event("ui:refresh", "v2").expect("publish custom event");
 
-  let body = resp.take_body();
-  let mut stream = match body {
-    ResponseBody::Body(Body::Message(b)) | ResponseBody::Other(Body::Message(b)) => b,
-    other => panic!("expected streaming SSE body, got {other:?}"),
-  };
-
+  let mut sse = crate::common::SseBodyStream::from_response(&mut resp);
   let mut collected = String::new();
   for _ in 0..2 {
-    let chunk = tokio::time::timeout(Duration::from_secs(2), async {
-      let mut pinned = std::pin::Pin::new(&mut stream);
-      std::future::poll_fn(|cx| pinned.as_mut().poll_next_chunk(cx)).await
-    })
-    .await
-    .expect("SSE chunk timeout")
-    .expect("SSE stream ended")
-    .expect("SSE chunk ok");
-    collected.push_str(std::str::from_utf8(&chunk).expect("utf-8 SSE"));
+    collected.push_str(&sse.next_chunk().await);
   }
 
   assert!(collected.contains("event: connected\n"), "missing connected event: {collected}");

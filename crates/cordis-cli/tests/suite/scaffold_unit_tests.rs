@@ -6,19 +6,15 @@ use cordis_cli::{ScaffoldOptions, run_scaffold_with_args};
 
 use crate::common::TempDir;
 
-fn temp_test_dir(tag: &str) -> TempDir {
-  TempDir::new(tag)
-}
-
 #[test]
 fn stdin_eof_exits_nonzero_and_leaves_no_partial_dir() {
-  let cwd = temp_test_dir("eof-project-name");
+  let cwd = TempDir::new("eof-project-name");
   let mut empty = Cursor::new(Vec::<u8>::new());
   let code = run_scaffold_with_args_reader(ScaffoldOptions::default(), CreateArgs::default(), &cwd, &mut empty);
   assert_eq!(code, 1);
   assert!(std::fs::read_dir(&cwd).unwrap().next().is_none());
 
-  let cwd2 = temp_test_dir("eof-template-picker");
+  let cwd2 = TempDir::new("eof-template-picker");
   let mut empty2 = Cursor::new(Vec::<u8>::new());
   let code2 = run_scaffold_with_args_reader(ScaffoldOptions::default(), CreateArgs { project: Some("demo".to_string()), ..Default::default() }, &cwd2, &mut empty2);
   assert_eq!(code2, 1);
@@ -30,7 +26,7 @@ fn stdin_eof_exits_nonzero_and_leaves_no_partial_dir() {
 fn refuses_preexisting_symlinked_parent_directory() {
   use std::os::unix::fs::symlink;
 
-  let base = temp_test_dir("symlink-parent");
+  let base = TempDir::new("symlink-parent");
   let outside = base.join("outside");
   let target = base.join("app");
   std::fs::create_dir_all(&outside).unwrap();
@@ -45,7 +41,7 @@ fn refuses_preexisting_symlinked_parent_directory() {
 
 #[test]
 fn ensure_safe_overwrite_target_blocks_cwd_and_ancestors_and_allows_siblings() {
-  let base = temp_test_dir("overwrite-ancestry");
+  let base = TempDir::new("overwrite-ancestry");
   let app = base.join("app");
   let app2 = base.join("app2");
   let nested = app.join("nested");
@@ -87,7 +83,7 @@ fn ensure_safe_overwrite_target_blocks_cwd_and_ancestors_and_allows_siblings() {
 fn ensure_safe_overwrite_target_resolves_symlinked_cwd_and_parent() {
   use std::os::unix::fs::symlink;
 
-  let base = temp_test_dir("overwrite-symlink-ancestry");
+  let base = TempDir::new("overwrite-symlink-ancestry");
   let real_parent = base.join("real");
   let real_sub = real_parent.join("sub");
   let linked_parent = base.join("linked");
@@ -101,7 +97,7 @@ fn ensure_safe_overwrite_target_resolves_symlinked_cwd_and_parent() {
 
 #[test]
 fn ignore_existing_scaffolds_into_non_empty_cwd_preserving_existing_files() {
-  let cwd = temp_test_dir("ignore-existing-dot");
+  let cwd = TempDir::new("ignore-existing-dot");
   std::fs::create_dir_all(cwd.join(".git")).unwrap();
   std::fs::write(cwd.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
   std::fs::write(cwd.join("keep.txt"), "user-file").unwrap();
@@ -122,7 +118,7 @@ fn ignore_existing_scaffolds_into_non_empty_cwd_preserving_existing_files() {
 #[test]
 fn interactive_non_empty_prompt_supports_ignore_retry_and_cancel() {
   // 0a. Interactive Cancel (`1`) on non-empty `.` (`root == cwd`) exits cleanly without writing files.
-  let dot_cancel = temp_test_dir("interactive-dot-cancel");
+  let dot_cancel = TempDir::new("interactive-dot-cancel");
   std::fs::write(dot_cancel.join("Cargo.toml"), "# keep me\n").unwrap();
   let mut dot_cancel_input = Cursor::new(b"1\n".to_vec());
   let dot_cancel_code = run_scaffold_with_args_reader(
@@ -137,7 +133,7 @@ fn interactive_non_empty_prompt_supports_ignore_retry_and_cancel() {
   assert!(!dot_cancel.join("src/main.rs").exists());
 
   // 0b. Interactive Ignore (`3`) on non-empty `.` (`root == cwd`) scaffolds non-destructively.
-  let dot_ignore = temp_test_dir("interactive-dot-ignore");
+  let dot_ignore = TempDir::new("interactive-dot-ignore");
   std::fs::write(dot_ignore.join("Cargo.toml"), "# keep me\n").unwrap();
   let mut dot_ignore_input = Cursor::new(b"3\n".to_vec());
   let dot_ignore_code = run_scaffold_with_args_reader(
@@ -152,7 +148,7 @@ fn interactive_non_empty_prompt_supports_ignore_retry_and_cancel() {
   assert!(dot_ignore.join("cordis.yml").is_file());
 
   // 0c. Interactive Remove (`2`) on non-empty `.` (`root == cwd`) is refused and preserves existing files.
-  let dot_remove = temp_test_dir("interactive-dot-remove");
+  let dot_remove = TempDir::new("interactive-dot-remove");
   std::fs::write(dot_remove.join("Cargo.toml"), "# keep me\n").unwrap();
   let mut dot_remove_input = Cursor::new(b"2\n".to_vec());
   let dot_remove_code = run_scaffold_with_args_reader(
@@ -167,7 +163,7 @@ fn interactive_non_empty_prompt_supports_ignore_retry_and_cancel() {
   assert!(!dot_remove.join("src/main.rs").exists());
 
   // 1. Selecting option 3 ("Ignore files and continue") on a non-empty sibling succeeds non-destructively.
-  let cwd = temp_test_dir("interactive-ignore-sibling");
+  let cwd = TempDir::new("interactive-ignore-sibling");
   let target = cwd.join("existing-app");
   std::fs::create_dir_all(&target).unwrap();
   std::fs::write(target.join("Cargo.toml"), "# keep me\n").unwrap();
@@ -183,7 +179,7 @@ fn interactive_non_empty_prompt_supports_ignore_retry_and_cancel() {
   assert!(target.join("cordis.yml").is_file());
 
   // 2. Invalid choice retries and keyword "ignore" succeeds.
-  let cwd_retry = temp_test_dir("interactive-ignore-retry");
+  let cwd_retry = TempDir::new("interactive-ignore-retry");
   std::fs::create_dir_all(cwd_retry.join("demo")).unwrap();
   std::fs::write(cwd_retry.join("demo/existing.txt"), "safe").unwrap();
   let mut input_retry = Cursor::new(b"9\nignore\n".to_vec());
@@ -198,7 +194,7 @@ fn interactive_non_empty_prompt_supports_ignore_retry_and_cancel() {
   assert!(cwd_retry.join("demo/Cargo.toml").is_file());
 
   // 3. Selecting option 1 (or empty Enter) cancels cleanly without writing files.
-  let cwd_cancel = temp_test_dir("interactive-cancel");
+  let cwd_cancel = TempDir::new("interactive-cancel");
   let cancel_target = cwd_cancel.join("cancel-app");
   std::fs::create_dir_all(&cancel_target).unwrap();
   std::fs::write(cancel_target.join("keep.txt"), "still-here").unwrap();
@@ -216,7 +212,7 @@ fn interactive_non_empty_prompt_supports_ignore_retry_and_cancel() {
 
 #[test]
 fn dry_run_and_yes_errors_reflect_ignore_existing_mode() {
-  let cwd = temp_test_dir("dry-run-ignore-existing");
+  let cwd = TempDir::new("dry-run-ignore-existing");
   std::fs::write(cwd.join("existing.txt"), "keep").unwrap();
 
   // 1. dry_run + ignore_existing on non-empty `.` succeeds and leaves disk untouched.
@@ -238,7 +234,7 @@ fn dry_run_and_yes_errors_reflect_ignore_existing_mode() {
 
 #[test]
 fn rejects_forced_and_ignore_existing_conflict_and_file_target_with_ignore_existing() {
-  let cwd = temp_test_dir("conflict-and-file");
+  let cwd = TempDir::new("conflict-and-file");
 
   // 1. forced + ignore_existing rejected.
   let api_code = run_scaffold_with_args(
@@ -265,7 +261,7 @@ fn rejects_forced_and_ignore_existing_conflict_and_file_target_with_ignore_exist
 
 #[test]
 fn ignore_existing_partial_write_cleanup_preserves_preexisting_files_and_dirs() {
-  let cwd = temp_test_dir("partial-cleanup-preserve");
+  let cwd = TempDir::new("partial-cleanup-preserve");
   std::fs::create_dir_all(cwd.join("src")).unwrap();
   std::fs::write(cwd.join("Cargo.toml"), "# preexisting cargo\n").unwrap();
   std::fs::write(cwd.join("keep.txt"), "preexisting user file").unwrap();
@@ -299,7 +295,7 @@ fn ignore_existing_refuses_symlink_targets_and_preserves_preexisting_files() {
   use std::os::unix::fs::symlink;
 
   // 1. Symlinked template file target (`cordis.yml -> outside.yml`) must be refused and rolled back safely.
-  let base = temp_test_dir("ignore-symlink-file");
+  let base = TempDir::new("ignore-symlink-file");
   let outside = base.join("outside.yml");
   let cwd = base.join("workspace");
   std::fs::create_dir_all(&cwd).unwrap();
@@ -317,7 +313,7 @@ fn ignore_existing_refuses_symlink_targets_and_preserves_preexisting_files() {
   assert!(!cwd.join("src").exists());
 
   // 2. Symlinked parent directory (`src -> outside_dir`) must also be refused under ignore_existing.
-  let base2 = temp_test_dir("ignore-symlink-parent");
+  let base2 = TempDir::new("ignore-symlink-parent");
   let outside_dir = base2.join("outside_dir");
   let cwd2 = base2.join("workspace");
   std::fs::create_dir_all(&outside_dir).unwrap();
@@ -335,7 +331,7 @@ fn ignore_existing_refuses_symlink_targets_and_preserves_preexisting_files() {
 
 #[test]
 fn wasm_plugin_scaffold_renders_clean_tests_without_test_harness() {
-  let cwd = temp_test_dir("wasm-plugin-no-harness");
+  let cwd = TempDir::new("wasm-plugin-no-harness");
   let code = run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some("my-wasm-plugin".to_string()), template: Some("wasm-plugin".to_string()), ..Default::default() }, &cwd);
   assert_eq!(code, 0);
 
