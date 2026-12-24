@@ -186,17 +186,17 @@ async fn build_single_plugin_prepends_local_node_modules_bin_for_jco_and_tsc() {
   };
 
   let canon_local_bin = std::fs::canonicalize(&local_bin).unwrap();
-  let expected_prefix = format!("{}:", canon_local_bin.display());
+  let local_bin_str = canon_local_bin.display().to_string();
 
-  // 1. Preset build without env_map: prepends node_modules/.bin to process PATH
-  let ok1 = build_single_plugin_with_signing(&spec, None).await.expect("build with local node_modules/.bin must succeed");
+  // 1. Preset build without host jco/tsc: falls back to canonicalized node_modules/.bin/<prog> without mutating PATH.
+  let ok1 = build_single_plugin_with_signing(&spec, None).await.expect("build with local node_modules/.bin fallback must succeed");
   assert_eq!(ok1.output_path, out_wasm);
   let tsc_p1 = std::fs::read_to_string(&tsc_path_log).unwrap();
   let jco_p1 = std::fs::read_to_string(&jco_path_log).unwrap();
-  assert!(tsc_p1.starts_with(&expected_prefix), "tsc PATH must start with local bin, got: {tsc_p1}");
-  assert!(jco_p1.starts_with(&expected_prefix), "jco PATH must start with local bin, got: {jco_p1}");
+  assert!(!tsc_p1.contains(&local_bin_str), "tsc PATH must not be mutated with local node_modules/.bin, got: {tsc_p1}");
+  assert!(!jco_p1.contains(&local_bin_str), "jco PATH must not be mutated with local node_modules/.bin, got: {jco_p1}");
 
-  // 2. With explicit PATH in env_map (via run_build): prepends node_modules/.bin before env_map PATH
+  // 2. With explicit PATH in env_map (via run_build): falls back to local binary without mutating PATH.
   let cfg_path = dir.path().join("cordis.yml");
   std::fs::write(
     &cfg_path,
@@ -210,12 +210,43 @@ async fn build_single_plugin_prepends_local_node_modules_bin_for_jco_and_tsc() {
   .unwrap();
   let mut env_map = BTreeMap::new();
   env_map.insert("PATH".into(), "/custom/env/bin:/usr/bin:/bin".into());
-  let opts =
-    BuildOptions { path: cfg_path.to_string_lossy().into_owned(), build: BuildRunOptions::default(), env: EnvLoadOptions { no_env: true, ..Default::default() }, plugins: vec![], json: false };
+  let opts = BuildOptions {
+    path: cfg_path.to_string_lossy().into_owned(),
+    build: BuildRunOptions::default(),
+    env: EnvLoadOptions { no_env: true, ..Default::default() },
+    config_overrides: Vec::new(),
+    plugins: vec![],
+    json: false,
+  };
   let code = run_build(&opts, &env_map).await.expect("run_build with explicit env_map PATH must succeed");
   assert_eq!(code, 0);
   let jco_p2 = std::fs::read_to_string(&jco_path_log).unwrap();
-  assert_eq!(jco_p2, format!("{}:/custom/env/bin:/usr/bin:/bin", canon_local_bin.display()));
+  assert_eq!(jco_p2, "/custom/env/bin:/usr/bin:/bin");
+
+  // 3. When host PATH has jco, host PATH takes precedence over <source_dir>/node_modules/.bin/jco.
+  let host_bin = dir.path().join("host-bin");
+  let host_jco_log = dir.path().join("host-jco.log");
+  write_exec(
+    &host_bin.join("jco"),
+    &format!(
+      "#!/bin/sh\n\
+       printf 'host-jco' > '{}'\n\
+       out=\"\"\n\
+       while [ \"$#\" -gt 0 ]; do\n\
+         if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi\n\
+         shift\n\
+       done\n\
+       cp '{}' \"$out\"\n\
+       exit 0\n",
+      host_jco_log.display(),
+      stub_wasm.display()
+    ),
+  );
+  let mut host_env = BTreeMap::new();
+  host_env.insert("PATH".into(), format!("{}:/usr/bin:/bin", host_bin.display()));
+  let code_host = run_build(&opts, &host_env).await.expect("run_build with host jco must succeed");
+  assert_eq!(code_host, 0);
+  assert_eq!(std::fs::read_to_string(&host_jco_log).unwrap(), "host-jco");
 }
 
 #[cfg(unix)]

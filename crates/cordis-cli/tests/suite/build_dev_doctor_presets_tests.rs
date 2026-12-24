@@ -166,6 +166,7 @@ async fn run_build_resolves_mode_overlays_and_rejects_malformed_yaml() {
     path: cfg_path.to_string_lossy().into_owned(),
     build: BuildRunOptions::default(),
     env: EnvLoadOptions { mode: Some("production".into()), ..Default::default() },
+    config_overrides: Vec::new(),
     plugins: Vec::new(),
     json: false,
   };
@@ -176,7 +177,8 @@ async fn run_build_resolves_mode_overlays_and_rejects_malformed_yaml() {
   // Malformed YAML must fail fast instead of returning Ok(0).
   let bad_cfg = dir.path().join("broken.yml");
   std::fs::write(&bad_cfg, "plugins: [unclosed\n").unwrap();
-  let bad_opts = BuildOptions { path: bad_cfg.to_string_lossy().into_owned(), build: BuildRunOptions::default(), env: EnvLoadOptions::default(), plugins: Vec::new(), json: false };
+  let bad_opts =
+    BuildOptions { path: bad_cfg.to_string_lossy().into_owned(), build: BuildRunOptions::default(), env: EnvLoadOptions::default(), config_overrides: Vec::new(), plugins: Vec::new(), json: false };
   let err = run_build(&bad_opts, &BTreeMap::new()).await.expect_err("malformed YAML must return Err");
   assert!(!err.to_string().is_empty());
 }
@@ -475,4 +477,57 @@ async fn build_all_plugins_with_signing_and_env_enforces_jobs_aggregates_failure
   assert_eq!(partial.outcomes.len(), 2);
   assert!(partial.outcomes.iter().any(|o| matches!(o, PluginBuildOutcome::Success(s) if s.id == "ok-plug" && !s.signed)));
   assert!(partial.outcomes.iter().any(|o| matches!(o, PluginBuildOutcome::Failed { id, error } if id == "fail-plug" && error.to_string().contains("boom"))));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn build_cli_accepts_env_prefix_no_env_prefix_and_config_overrides() {
+  use cordis_cli::cli::{CliAction, parse_args};
+  use cordis_cli::runtime::config::WorkerConfig;
+
+  let sv = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+  let parsed = parse_args(&sv(&["build", "cordis.yml", "--env-prefix", "MYAPP", "--config", "builds.0.output=./override.wasm"]), WorkerConfig::default()).expect("parse build flags");
+  let CliAction::Build(opts) = parsed else {
+    panic!("expected CliAction::Build");
+  };
+  assert_eq!(opts.env.env_prefix.as_deref(), Some("MYAPP"));
+  assert_eq!(opts.config_overrides, vec![("builds.0.output".to_owned(), "./override.wasm".to_owned())]);
+
+  let no_pref = parse_args(&sv(&["build", "--no-env-prefix"]), WorkerConfig::default()).expect("parse --no-env-prefix");
+  let CliAction::Build(no_pref_opts) = no_pref else {
+    panic!("expected CliAction::Build");
+  };
+  assert_eq!(no_pref_opts.env.env_prefix, None);
+  assert!(parse_args(&sv(&["build", "--env-prefix", "A", "--no-env-prefix"]), WorkerConfig::default()).is_err());
+
+  // Verify run_build applies config_overrides to the build output path.
+  let dir = TempDir::new("build-config-override");
+  let src_dir = dir.path().join("plug");
+  std::fs::create_dir_all(&src_dir).unwrap();
+  let stub_wasm = dir.path().join("stub.wasm");
+  std::fs::write(&stub_wasm, crate::common::build_static_plugin_wasm(b"v1", b"ev")).unwrap();
+  let overridden_out = dir.path().join("overridden.wasm");
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(
+    &cfg_path,
+    format!(
+      "builds:\n  - id: over-plug\n    source: \"{}\"\n    output: \"./initial.wasm\"\n    build:\n      - \"sh\"\n      - \"-c\"\n      - \"cp '{}' '{}'\"\n",
+      src_dir.display(),
+      stub_wasm.display(),
+      overridden_out.display()
+    ),
+  )
+  .unwrap();
+
+  let run_opts = BuildOptions {
+    path: cfg_path.to_string_lossy().into_owned(),
+    build: BuildRunOptions::default(),
+    env: EnvLoadOptions { no_env: true, ..Default::default() },
+    config_overrides: vec![("builds.0.output".to_owned(), "./overridden.wasm".to_owned())],
+    plugins: Vec::new(),
+    json: false,
+  };
+  let code = run_build(&run_opts, &BTreeMap::new()).await.expect("run_build with config_overrides must succeed");
+  assert_eq!(code, 0);
+  assert!(overridden_out.is_file(), "overridden output artifact must exist");
 }

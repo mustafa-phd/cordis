@@ -775,3 +775,70 @@ async fn dev_no_hmr_skips_hmr_server_and_rebuilds_cleanly() {
   let code = dev_task.await.unwrap().expect("dev should exit cleanly");
   assert_eq!(code, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_wasm_manifest_applies_to_cordis_yml_plugins_and_rejects_unnamed() {
+  let dir = TempDir::new("cli-wasm-manifest-yml");
+  let wasm_a = dir.path().join("alpha.wasm");
+  std::fs::write(&wasm_a, build_static_plugin_wasm(b"ok", b"ev")).unwrap();
+
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(&cfg_path, "- id: alpha\n  name: \"./alpha.wasm\"\n").unwrap();
+
+  let man_a = dir.path().join("alpha.manifest.json");
+  std::fs::write(&man_a, r#"{"name":"alpha","allowed_events":["ev:from-cli-manifest"]}"#).unwrap();
+
+  let cfg = WorkerConfig {
+    base_url: Some(dir.path().to_string_lossy().into_owned()),
+    path: cfg_path.to_string_lossy().into_owned(),
+    env: EnvLoadOptions { no_env: true, ..Default::default() },
+    allow_unsigned_wasm: true,
+    wasm_plugins: Vec::new(),
+    wasm_manifests: vec![man_a.to_string_lossy().into_owned()],
+    ..Default::default()
+  };
+  let penv = BTreeMap::new();
+  let svc = build_logger(&cfg).unwrap();
+  let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot with cordis.yml plugin and --wasm-manifest");
+  let loaded = rt.include().wasm_plugins().all();
+  assert_eq!(loaded.len(), 1);
+  assert!(loaded[0].manifest.allowed_events.contains("ev:from-cli-manifest"), "manifest capabilities must apply to cordis.yml plugin by spec_id()");
+  rt.shutdown().await;
+
+  // Unnamed manifest must be rejected when config.wasm_plugins is empty.
+  let unnamed = dir.path().join("unnamed.manifest.json");
+  std::fs::write(&unnamed, r#"{"name":"","allowed_events":["ev:anon"]}"#).unwrap();
+  let bad_cfg = WorkerConfig { wasm_manifests: vec![unnamed.to_string_lossy().into_owned()], ..cfg };
+  let err = match NativeRuntime::boot_with_env(&bad_cfg, &svc.logger("cordis"), Some(&penv)).await {
+    Ok(_) => panic!("unnamed --wasm-manifest without --wasm must fail closed"),
+    Err(e) => e,
+  };
+  assert!(err.to_string().contains("unnamed"), "unexpected error: {err}");
+}
+
+#[cfg(feature = "hmr")]
+#[tokio::test]
+async fn wasm_hmr_respects_configured_channel_capacity_and_clamps_zero() {
+  use cordis_cli::builder::hmr::{HmrConfig, ReloadEvent, WasmHmr};
+  use cordis_core::Context;
+  use cordis_package_wasm::{WasmPluginLoader, WasmResourceLimits};
+
+  let ctx = Context::new();
+  let loader = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap();
+
+  // channel_capacity == 0 clamps to 1 without panicking.
+  let hmr_zero = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { channel_capacity: 0, ..Default::default() });
+  let mut rx_zero = hmr_zero.subscribe();
+  hmr_zero.publish_event(ReloadEvent::FullReload { reason: "one".into() });
+  hmr_zero.publish_event(ReloadEvent::FullReload { reason: "two".into() });
+  assert!(matches!(rx_zero.recv().await, Err(tokio::sync::broadcast::error::RecvError::Lagged(1))));
+
+  // channel_capacity == 2 retains 2 events and lags on the 3rd (proving it is not hardcoded to 64).
+  let hmr_two = WasmHmr::new(ctx.clone(), loader, HmrConfig { channel_capacity: 2, ..Default::default() });
+  let mut rx_two = hmr_two.subscribe();
+  hmr_two.publish_event(ReloadEvent::FullReload { reason: "e1".into() });
+  hmr_two.publish_event(ReloadEvent::FullReload { reason: "e2".into() });
+  hmr_two.publish_event(ReloadEvent::FullReload { reason: "e3".into() });
+  assert!(matches!(rx_two.recv().await, Err(tokio::sync::broadcast::error::RecvError::Lagged(1))));
+  ctx.fiber().dispose().await.unwrap();
+}

@@ -464,7 +464,7 @@ mod runtime {
   };
   use std::time::Duration;
 
-  use cordis_core::{AbortSignal, Context, Service};
+  use cordis_core::{AbortSignal, Context, Scoped, Service};
   use tokio::sync::Notify;
   use tokio::time::{Instant, MissedTickBehavior};
 
@@ -609,27 +609,38 @@ mod runtime {
     }
   }
 
-  /// Lean `"std:timer"` service delegating to fiber-scoped Tokio timers.
-  #[derive(Clone)]
-  pub struct TimerService {
-    ctx: Context,
-  }
+  /// Stateless `"std:timer"` service delegating to fiber-scoped Tokio timers.
+  #[derive(Debug, Default, Clone, Copy)]
+  pub struct TimerService;
 
   impl TimerService {
-    pub fn for_context(ctx: &Context) -> Self {
-      Self { ctx: ctx.clone() }
+    /// Runs `task` once after `delay` scoped to `ctx`, cancelling automatically if `ctx`'s fiber disposes first.
+    pub fn after_in<Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, delay: Duration, task: Fut) -> TimerHandle {
+      ctx.after(delay, task)
     }
 
-    pub fn after<Fut: Future<Output = ()> + Send + 'static>(&self, delay: Duration, task: Fut) -> TimerHandle {
-      self.ctx.after(delay, task)
+    /// Runs `task` repeatedly every `period` scoped to `ctx` with non-overlapping `MissedTickBehavior::Delay`.
+    pub fn every_in<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, period: Duration, task: F) -> TimerHandle {
+      ctx.every(period, task)
     }
 
-    pub fn every<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, period: Duration, task: F) -> TimerHandle {
-      self.ctx.every(period, task)
+    /// Runs `task` on every firing instant matching `schedule` scoped to `ctx`, cancelling on fiber disposal.
+    pub fn cron_in<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, schedule: CronSchedule, task: F) -> TimerHandle {
+      ctx.cron(schedule, task)
+    }
+  }
+
+  impl Timers for Scoped<TimerService> {
+    fn after<Fut: Future<Output = ()> + Send + 'static>(&self, delay: Duration, task: Fut) -> TimerHandle {
+      self.caller().after(delay, task)
     }
 
-    pub fn cron<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, schedule: CronSchedule, task: F) -> TimerHandle {
-      self.ctx.cron(schedule, task)
+    fn every<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, period: Duration, task: F) -> TimerHandle {
+      self.caller().every(period, task)
+    }
+
+    fn cron<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, schedule: CronSchedule, task: F) -> TimerHandle {
+      self.caller().cron(schedule, task)
     }
   }
 

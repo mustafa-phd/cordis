@@ -169,7 +169,7 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
         opt!(b "skip-build", None, "Skip initial plugin builds"),
         PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H
     ];
-    "build" [] "cordis build [config] [options]" => "Build configured WASM plugins" : [PL, TG, WD, RL, JB, SK, MD, EF, NE, JS, H];
+    "build" [] "cordis build [config] [options]" => "Build configured WASM plugins" : [PL, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, JS, H];
     "info" [] "cordis info [config] [options]" => "Show runtime and config summary" : [LL, MD, EF, NE, CF, JS, GR, H];
     "check" ["validate"] "cordis check [config] [options]" => "Validate config & policies" : [WS, MD, EF, NE, EP, NEP, CF, JS, GR, H];
     "config" [] "cordis config [config] [options]" => "Inspect resolved configuration" : [
@@ -634,7 +634,7 @@ mod runtime_actions {
       config: WorkerConfig, build: BuildRunOptions, plugins: Vec<String>, skip_build: bool, debounce_ms: u64,
       hmr_port: u16, hmr_port_explicit: bool, no_hmr: bool, env: EnvLoadOptions
     }
-    #[derive(Eq)] pub struct BuildOptions { path: String, build: BuildRunOptions, env: EnvLoadOptions, plugins: Vec<String>, json: bool }
+    #[derive(Eq)] pub struct BuildOptions { path: String, build: BuildRunOptions, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, plugins: Vec<String>, json: bool }
     #[derive(Eq)] pub struct InfoOptions { config_path: String, log_level: Option<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
     #[derive(Eq)] pub struct CheckOptions { path: String, extra_plugins: Vec<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
     #[derive(Eq)] pub struct ConfigOptions {
@@ -821,7 +821,9 @@ mod runtime_actions {
           env,
         })))
       }
-      "build" => Ok(CliAction::Build(BuildOptions { path, build: p.build_opts(c)?, env, plugins: p.list("plugin"), json: p.fl("json") })),
+      "build" => {
+        Ok(CliAction::Build(BuildOptions { path, build: p.build_opts(c)?, env, config_overrides: merge_overrides(base.config_overrides, &p, c)?, plugins: p.list("plugin"), json: p.fl("json") }))
+      }
       "info" => Ok(CliAction::Info(InfoOptions {
         config_path: path,
         log_level: p.sopt("log-level").or(base.log_level),

@@ -1395,3 +1395,116 @@ async fn env_reload_replaces_std_env_atomically_without_empty_lookup_gap() {
 
   rt.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_dev_guards_ephemeral_keygen_and_rejects_unsigned_unselected_plugins() {
+  use cordis_integrity::MlDsa65Keypair;
+  use cordis_package_wasm::WasmSignatureEnvelope;
+
+  let dir = TempDir::new("dev-signing-guard");
+  let cfg_path = dir.path().join("cordis.yml");
+  let src_a = dir.path().join("plug-a");
+  let src_b = dir.path().join("plug-b");
+  let stub_wasm = dir.path().join("stub.wasm");
+  let out_a = dir.path().join("a.wasm");
+  let out_b = dir.path().join("b.wasm");
+  std::fs::create_dir_all(&src_a).unwrap();
+  std::fs::create_dir_all(&src_b).unwrap();
+  let wasm_bytes = build_static_plugin_wasm(b"v1", b"ev");
+  std::fs::write(&stub_wasm, &wasm_bytes).unwrap();
+  std::fs::write(&out_b, &wasm_bytes).unwrap();
+
+  let cp_a = format!("cp '{}' '{}'", stub_wasm.display(), out_a.display());
+  let cp_b = format!("cp '{}' '{}'", stub_wasm.display(), out_b.display());
+  std::fs::write(
+    &cfg_path,
+    format!(
+      "- id: alpha\n  name: \"./a.wasm\"\n  source: \"{}\"\n  build:\n    - \"sh\"\n    - \"-c\"\n    - \"{}\"\n- id: beta\n  name: \"./b.wasm\"\n  source: \"{}\"\n  build:\n    - \"sh\"\n    - \"-c\"\n    - \"{}\"\n",
+      src_a.display(),
+      cp_a,
+      src_b.display(),
+      cp_b
+    ),
+  )
+  .unwrap();
+
+  let penv = BTreeMap::new();
+
+  // 1. --plugin alpha when beta.wasm is unsigned and allow_unsigned_wasm is false returns an actionable error.
+  let mut unsigned_cfg = base_worker_config(cfg_path.clone());
+  unsigned_cfg.base_url = Some(dir.path().to_string_lossy().into_owned());
+  unsigned_cfg.allow_unsigned_wasm = false;
+  let unsigned_opts = DevOptions {
+    config: unsigned_cfg,
+    build: BuildRunOptions::default(),
+    plugins: vec!["alpha".into()],
+    skip_build: false,
+    env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
+    debounce_ms: 40,
+    hmr_port: 0,
+    hmr_port_explicit: false,
+    no_hmr: true,
+  };
+  let err = run_dev_with_shutdown(unsigned_opts, &penv, std::future::pending::<()>()).await.expect_err("unsigned unselected plugin must fail with actionable error");
+  let msg = err.to_string();
+  assert!(msg.contains("beta"), "error must name unselected plugin: {msg}");
+  assert!(msg.contains("--allow-unsigned-wasm") && msg.contains("--trust-key"), "error must be actionable: {msg}");
+
+  // 2. Signing beta.wasm and providing --trust-key keeps existing trust keys intact and boots cleanly.
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let pk_path = dir.path().join("beta.ml-dsa-65.pk");
+  std::fs::write(&pk_path, kp.public_key().to_bytes()).unwrap();
+  let env_b = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("beta".into())).unwrap();
+  std::fs::write(WasmSignatureEnvelope::sidecar_path_for(&out_b), env_b.to_postcard().unwrap()).unwrap();
+
+  let mut trusted_cfg = base_worker_config(cfg_path.clone());
+  trusted_cfg.base_url = Some(dir.path().to_string_lossy().into_owned());
+  trusted_cfg.allow_unsigned_wasm = false;
+  trusted_cfg.trust_keys = vec![pk_path.to_string_lossy().into_owned()];
+  let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+  let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+  let trusted_opts = DevOptions {
+    config: trusted_cfg,
+    build: BuildRunOptions::default(),
+    plugins: vec!["alpha".into()],
+    skip_build: false,
+    env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
+    debounce_ms: 40,
+    hmr_port: 0,
+    hmr_port_explicit: false,
+    no_hmr: true,
+  };
+  let penv_c = penv.clone();
+  let handle = tokio::spawn(async move {
+    run_dev_with_shutdown(trusted_opts, &penv_c, async move {
+      let _ = ready_tx.send(());
+      let _ = shutdown_rx.await;
+    })
+    .await
+  });
+  tokio::time::timeout(Duration::from_secs(5), ready_rx).await.expect("trusted filtered dev timed out").expect("trusted filtered dev exited early");
+  let _ = shutdown_tx.send(());
+  assert_eq!(handle.await.unwrap().expect("clean shutdown"), 0);
+
+  // 3. --skip-build with allow_unsigned_wasm=false does not generate an ephemeral signing key or sign a.wasm.
+  let sig_a = WasmSignatureEnvelope::sidecar_path_for(&out_a);
+  let _ = std::fs::remove_file(&sig_a);
+  let mut skip_cfg = base_worker_config(cfg_path);
+  skip_cfg.base_url = Some(dir.path().to_string_lossy().into_owned());
+  skip_cfg.allow_unsigned_wasm = false;
+  skip_cfg.trust_keys = vec![pk_path.to_string_lossy().into_owned()];
+  let skip_opts = DevOptions {
+    config: skip_cfg,
+    build: BuildRunOptions::default(),
+    plugins: Vec::new(),
+    skip_build: true,
+    env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
+    debounce_ms: 40,
+    hmr_port: 0,
+    hmr_port_explicit: false,
+    no_hmr: true,
+  };
+  let skip_err = run_dev_with_shutdown(skip_opts, &penv, std::future::pending::<()>()).await.expect_err("skip-build without signature for a.wasm must fail strict boot");
+  assert!(!sig_a.exists(), "skip-build must not sign a.wasm: {skip_err}");
+}

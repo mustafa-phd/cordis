@@ -123,7 +123,7 @@ mod app {
       Ok(CliAction::Completions(sh)) => print!("{}", generate_completions(sh)),
       Ok(CliAction::Build(o)) => {
         let env = load_env(&o.path, &o.env);
-        exit_if(run_async(run_build_with_cli_env(&o, &env, o.env.env_prefix.as_deref(), &[])).unwrap_or_else(|e| die("build", e)));
+        exit_if(run_async(run_build_with_cli_env(&o, &env, o.env.env_prefix.as_deref(), &o.config_overrides)).unwrap_or_else(|e| die("build", e)));
       }
       Ok(CliAction::Dev(mut o)) => {
         let env = load_env(&o.config.path, &o.env);
