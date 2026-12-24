@@ -1540,3 +1540,113 @@ fn config_object_threshold_12_promotion_swap_remove_and_duplicate_overwrites() {
   exp_12.push(("u12".into(), ConfigValue::Int(12)));
   assert_object_matches(&obj_12, &exp_12);
 }
+
+#[test]
+fn config_value_scalar_accessors_and_numeric_coercion() {
+  let null = ConfigValue::Null;
+  let b_true = ConfigValue::Bool(true);
+  let b_false = ConfigValue::Bool(false);
+  let int_v = ConfigValue::Int(-42);
+  let int_max = ConfigValue::Int(i64::MAX);
+  let float_v = ConfigValue::Float(3.25);
+  let float_whole = ConfigValue::Float(42.0);
+  let float_nan = ConfigValue::Float(f64::NAN);
+  let float_inf = ConfigValue::Float(f64::INFINITY);
+  let str_v = ConfigValue::String("hello".into());
+  let arr_v = ConfigValue::Array(vec![ConfigValue::Int(1)]);
+  let obj_v = ConfigValue::object(vec![("a".into(), ConfigValue::Int(1))]);
+
+  // is_null
+  assert!(null.is_null());
+  for v in [&b_true, &b_false, &int_v, &float_v, &str_v, &arr_v, &obj_v] {
+    assert!(!v.is_null(), "expected !is_null() for {v:?}");
+  }
+
+  // as_bool
+  assert_eq!(b_true.as_bool(), Some(true));
+  assert_eq!(b_false.as_bool(), Some(false));
+  for v in [&null, &int_v, &float_v, &str_v, &arr_v, &obj_v] {
+    assert_eq!(v.as_bool(), None);
+  }
+
+  // as_i64 (strict: floats never coerce or truncate)
+  assert_eq!(int_v.as_i64(), Some(-42));
+  assert_eq!(int_max.as_i64(), Some(i64::MAX));
+  for v in [&null, &b_true, &float_v, &float_whole, &float_nan, &float_inf, &str_v, &arr_v, &obj_v] {
+    assert_eq!(v.as_i64(), None, "as_i64 must be strict for {v:?}");
+  }
+
+  // as_f64 (coerces Int -> f64, preserves NaN and Infinity)
+  assert_eq!(float_v.as_f64(), Some(3.25));
+  assert_eq!(float_whole.as_f64(), Some(42.0));
+  assert_eq!(int_v.as_f64(), Some(-42.0));
+  assert_eq!(int_max.as_f64(), Some(i64::MAX as f64));
+  assert!(float_nan.as_f64().is_some_and(f64::is_nan));
+  assert_eq!(float_inf.as_f64(), Some(f64::INFINITY));
+  for v in [&null, &b_true, &str_v, &arr_v, &obj_v] {
+    assert_eq!(v.as_f64(), None);
+  }
+}
+
+#[test]
+fn config_value_get_path_and_get_path_mut() {
+  use cordis_spec::value::PathSegment;
+
+  // Empty path returns Some(self) for scalars and containers.
+  let mut scalar = ConfigValue::Int(7);
+  assert_eq!(scalar.get_path(&[]), Some(&ConfigValue::Int(7)));
+  *scalar.get_path_mut(&[]).expect("empty path mut") = ConfigValue::Int(9);
+  assert_eq!(scalar, ConfigValue::Int(9));
+
+  // Nested object + array traversal (including an indexed >12-key ConfigObject).
+  let mut wide_entries: Vec<(String, ConfigValue)> = (0..16_i64).map(|i| (format!("k{i:02}"), ConfigValue::Int(i))).collect();
+  wide_entries.push((
+    "routes".into(),
+    ConfigValue::Array(vec![
+      ConfigValue::object(vec![("path".into(), ConfigValue::String("/a".into())), ("ports".into(), ConfigValue::Array(vec![ConfigValue::Int(80), ConfigValue::Int(443)]))]),
+      ConfigValue::object(vec![("path".into(), ConfigValue::String("/b".into()))]),
+    ]),
+  ));
+  let mut root = ConfigValue::object(wide_entries);
+
+  assert_eq!(root.get_path(&[]), Some(&root));
+  assert_eq!(root.get_path(&[PathSegment::Key("k15".into())]), Some(&ConfigValue::Int(15)));
+
+  let deep_path = [PathSegment::Key("routes".into()), PathSegment::Index(0), PathSegment::Key("ports".into()), PathSegment::Index(1)];
+  assert_eq!(root.get_path(&deep_path), Some(&ConfigValue::Int(443)));
+
+  *root.get_path_mut(&deep_path).expect("nested path mut") = ConfigValue::Int(8443);
+  assert_eq!(root.get_path(&deep_path), Some(&ConfigValue::Int(8443)));
+
+  // Missing keys, out-of-bounds indices, and container mismatches return None.
+  let invalid_paths: &[&[PathSegment]] = &[
+    &[PathSegment::Key("missing".into())],
+    &[PathSegment::Index(0)],
+    &[PathSegment::Key("routes".into()), PathSegment::Index(2)],
+    &[PathSegment::Key("routes".into()), PathSegment::Key("not_an_object".into())],
+    &[PathSegment::Key("routes".into()), PathSegment::Index(0), PathSegment::Index(0)],
+    &[PathSegment::Key("routes".into()), PathSegment::Index(0), PathSegment::Key("path".into()), PathSegment::Key("deeper".into())],
+    &[PathSegment::Key("routes".into()), PathSegment::Index(0), PathSegment::Key("ports".into()), PathSegment::Index(99)],
+  ];
+  for path in invalid_paths {
+    assert_eq!(root.get_path(path), None, "expected None for get_path({path:?})");
+    assert_eq!(root.get_path_mut(path), None, "expected None for get_path_mut({path:?})");
+  }
+}
+
+#[test]
+fn config_value_from_impls() {
+  assert_eq!(ConfigValue::from(true), ConfigValue::Bool(true));
+  assert_eq!(ConfigValue::from(false), ConfigValue::Bool(false));
+  assert_eq!(ConfigValue::from(-123_i64), ConfigValue::Int(-123));
+  assert_eq!(ConfigValue::from(2.5_f64), ConfigValue::Float(2.5));
+  assert!(ConfigValue::from(f64::NAN).as_f64().is_some_and(f64::is_nan));
+  assert_eq!(ConfigValue::from(String::from("owned")), ConfigValue::String("owned".into()));
+  assert_eq!(ConfigValue::from("borrowed"), ConfigValue::String("borrowed".into()));
+  assert_eq!(ConfigValue::from(vec![ConfigValue::from(1_i64), ConfigValue::from("two")]), ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::String("two".into())]));
+
+  let mut obj = ConfigObject::new();
+  obj.insert("flag", true.into());
+  let cv_obj: ConfigValue = obj.clone().into();
+  assert_eq!(cv_obj, ConfigValue::Object(obj));
+}

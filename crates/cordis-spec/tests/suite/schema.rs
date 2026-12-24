@@ -2281,20 +2281,21 @@ fn validate_all_and_resolve_all_collect_array_length_item_and_duplicate_errors()
   );
   assert_eq!(small_schema.resolve_all(&small_input).unwrap_err(), errs);
 
-  // Large array (> 16, hashed bucket path): max_items + invalid items + multiple duplicates.
-  let large_schema = SchemaType::array(u16::schema()).max_items(18).unique_items(true).build();
+  // Large array (> 16, hashed bucket path): max_items + invalid items + multiple duplicates within the max_items prefix.
+  let large_schema = SchemaType::array(u16::schema()).max_items(21).unique_items(true).build();
   let mut large_items: Vec<ConfigValue> = (0..18).map(ConfigValue::Int).collect();
   large_items[3] = ConfigValue::String("bad_a".into());
   large_items[10] = ConfigValue::Int(-5);
   large_items.push(ConfigValue::Int(0)); // index 18 -> dup of 0
   large_items.push(ConfigValue::Float(5.0)); // index 19 -> dup of 5
   large_items.push(ConfigValue::Int(0)); // index 20 -> dup of 0
+  large_items.push(ConfigValue::String("ignored_past_cap".into())); // index 21 -> past max_items(21), not inspected
   let large_errs = large_schema.validate_all(&ConfigValue::Array(large_items)).unwrap_err();
   let large_pairs: Vec<(&str, &str)> = large_errs.iter().map(|e| (e.path.as_str(), e.message.as_str())).collect();
   assert_eq!(
     large_pairs,
     vec![
-      ("$", "more than 18 items"),
+      ("$", "more than 21 items"),
       ("$[3]", "expected number, got string"),
       ("$[10]", "-5 is below the minimum 0"),
       ("$", "duplicate item at index 18 (matches index 0)"),
@@ -2312,6 +2313,41 @@ fn validate_all_and_resolve_all_collect_array_length_item_and_duplicate_errors()
   assert_eq!(dup_errs.len(), 1);
   assert_eq!(dup_errs[0].path, "$");
   assert_eq!(dup_errs[0].message, "duplicate item at index 1 (matches index 0)");
+}
+
+#[test]
+fn validate_all_and_resolve_all_bound_oversized_unique_array_to_max_items() {
+  use std::time::Instant;
+
+  let schema = SchemaType::array(u32::schema()).max_items(8).unique_items(true).build();
+
+  // 100,000-element valid array: must complete quickly and only report max_items.
+  let valid_100k = ConfigValue::Array((0..100_000_i64).map(ConfigValue::Int).collect());
+  let start = Instant::now();
+  let val_errs = schema.validate_all(&valid_100k).unwrap_err();
+  let res_errs = schema.resolve_all(&valid_100k).unwrap_err();
+  let elapsed = start.elapsed();
+  assert!(elapsed.as_secs() < 2, "oversized unique array took too long: {elapsed:?}");
+  assert_eq!(val_errs, vec![SchemaError { path: "$".into(), message: "more than 8 items".into() }]);
+  assert_eq!(res_errs, val_errs);
+
+  // Poison elements at indices >= 8 with invalid types and duplicates to prove at most 8 elements are inspected.
+  let mut poisoned: Vec<ConfigValue> = (0..8_i64).map(ConfigValue::Int).collect();
+  poisoned.push(ConfigValue::String("must_not_be_inspected".into())); // index 8
+  poisoned.push(ConfigValue::Int(0)); // index 9 (duplicate of index 0, must not be hashed/inspected)
+  poisoned.resize(100_000, ConfigValue::Bool(false));
+  let poisoned_val = ConfigValue::Array(poisoned);
+  assert_eq!(schema.validate_all(&poisoned_val).unwrap_err(), val_errs);
+  assert_eq!(schema.resolve_all(&poisoned_val).unwrap_err(), val_errs);
+
+  // Errors within the first 8 elements are still collected alongside max_items.
+  let mut prefix_bad: Vec<ConfigValue> = (0..20_i64).map(ConfigValue::Int).collect();
+  prefix_bad[2] = ConfigValue::String("bad_in_prefix".into());
+  prefix_bad[5] = ConfigValue::Int(0); // dup of index 0 inside prefix
+  prefix_bad[10] = ConfigValue::String("past_cap".into());
+  let prefix_errs = schema.validate_all(&ConfigValue::Array(prefix_bad)).unwrap_err();
+  let pairs: Vec<(&str, &str)> = prefix_errs.iter().map(|e| (e.path.as_str(), e.message.as_str())).collect();
+  assert_eq!(pairs, vec![("$", "more than 8 items"), ("$[2]", "expected number, got string"), ("$", "duplicate item at index 5 (matches index 0)")]);
 }
 
 #[test]
