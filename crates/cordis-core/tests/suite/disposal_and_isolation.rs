@@ -1333,3 +1333,141 @@ async fn cancel_dispose_during_async_disposer_completes_cleanup_and_wakes_conten
   contender.await_active().await.unwrap();
   assert_eq!(*root.service_named::<&'static str>("cancel_async_disp_svc").unwrap(), "backup");
 }
+
+#[tokio::test]
+async fn dropping_context_reclaims_root_state_and_failed_component_mount_reclaims_config() {
+  // 1. Dropping all Context handles after dispose().await reclaims RootState, services, and child configs.
+  let (svc_weak, cfg_weak) = {
+    let root = Context::new();
+    let svc_res = Arc::new(42u64);
+    let svc_weak = Arc::downgrade(&svc_res);
+    let _svc_disp = root.provide_named("reclaim_svc", svc_res).unwrap();
+
+    let cfg = Arc::new("child-config".to_owned());
+    let cfg_weak = Arc::downgrade(&cfg);
+    let child = root.use_component_with(Component::with_config::<String, _>(|_ctx, _cfg| Ok(EffectOutput::None)).with_name("reclaim-child"), cfg, FiberOptions::default()).unwrap();
+    child.await_active().await.unwrap();
+    let child_ctx = child.ctx();
+
+    // Dropping the original root Context while a child Context survives keeps root() valid.
+    drop(root);
+    drop(child);
+    let recovered_root = child_ctx.root();
+    assert!(recovered_root.fiber().is_root());
+    recovered_root.fiber().dispose().await.unwrap();
+    (svc_weak, cfg_weak)
+  };
+  assert!(svc_weak.upgrade().is_none(), "service resource must be reclaimed after dispose and dropping Context");
+  assert!(cfg_weak.upgrade().is_none(), "child config must be reclaimed after dispose and dropping Context");
+
+  // 2. Dropping Context without calling dispose() also breaks the RootState <-> root_fiber cycle.
+  let (meta_weak, effect_weak) = {
+    let res = Arc::new(99u64);
+    let meta_weak = Arc::downgrade(&res);
+    let root = Context::new().extend_with("resource", res);
+    let eff_res = Arc::new(123u64);
+    let effect_weak = Arc::downgrade(&eff_res);
+    let _disp = root
+      .effect(
+        move || {
+          let held = Arc::clone(&eff_res);
+          Ok(EffectOutput::sync(move || {
+            let _ = &held;
+            Ok(())
+          }))
+        },
+        Some("held-resource"),
+      )
+      .unwrap();
+    (meta_weak, effect_weak)
+  };
+  assert!(meta_weak.upgrade().is_none(), "context metadata must be reclaimed without calling dispose()");
+  assert!(effect_weak.upgrade().is_none(), "root fiber effect disposer must be reclaimed without calling dispose()");
+
+  // 3. Failed use_component_with (disposed parent and stale generation) reclaims Fiber and config.
+  let root = Context::new();
+  let parent = root.use_component(noop_component("parent-for-fail-mount")).unwrap();
+  parent.await_active().await.unwrap();
+  let stale_parent_ctx = parent.ctx();
+  parent.restart().unwrap();
+  parent.await_active().await.unwrap();
+
+  let stale_cfg = Arc::new("stale-cfg".to_owned());
+  let stale_cfg_weak = Arc::downgrade(&stale_cfg);
+  let Err(err) = stale_parent_ctx.use_component_with(noop_component("stale-child"), stale_cfg, FiberOptions::default()) else {
+    panic!("stale parent context must fail use_component_with");
+  };
+  assert!(matches!(err, CoreError::StaleContext { .. }), "expected StaleContext, got {err:?}");
+  assert!(stale_cfg_weak.upgrade().is_none(), "config must be reclaimed after StaleContext mount failure");
+
+  let disposed_parent_ctx = parent.ctx();
+  parent.dispose().await.unwrap();
+  let disposed_cfg = Arc::new("disposed-cfg".to_owned());
+  let disposed_cfg_weak = Arc::downgrade(&disposed_cfg);
+  let Err(err) = disposed_parent_ctx.use_component_with(noop_component("disposed-child"), disposed_cfg, FiberOptions::default()) else {
+    panic!("disposed parent context must fail use_component_with");
+  };
+  assert_eq!(err, CoreError::Disposed);
+  assert!(disposed_cfg_weak.upgrade().is_none(), "config must be reclaimed after Disposed mount failure");
+}
+
+#[tokio::test]
+async fn try_replace_during_unloading_async_disposer_does_not_leak_provider_or_watcher_buckets() {
+  let root = Context::new();
+  let _dep = root.provide_named("orig_dep", Arc::new(1u32)).unwrap();
+
+  let disposer_started = Arc::new(tokio::sync::Notify::new());
+  let release_disposer = Arc::new(tokio::sync::Notify::new());
+  let (ds, rd) = (Arc::clone(&disposer_started), Arc::clone(&release_disposer));
+
+  let old_comp = Component::new(move |ctx| {
+    ctx.provide_named("orig_prov", Arc::new("v1"))?;
+    let (ds_c, rd_c) = (Arc::clone(&ds), Arc::clone(&rd));
+    ctx.effect(
+      move || {
+        Ok(EffectOutput::async_disposer(move || {
+          Box::pin(async move {
+            ds_c.notify_one();
+            rd_c.notified().await;
+            Ok(())
+          })
+        }))
+      },
+      Some("gated-replace-disposer"),
+    )?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("ReplaceDuringUnload")
+  .with_inject(["orig_dep"])
+  .with_provide(["orig_prov"]);
+
+  let fiber = root.use_component(old_comp.clone()).unwrap();
+  fiber.await_active().await.unwrap();
+  assert_eq!(root.components().provider_bucket_count(), 1);
+  assert_eq!(root.components().subscriber_bucket_count(), 1);
+
+  let mut dispose_fut = fiber.dispose();
+  tokio::select! {
+    _ = &mut dispose_fut => panic!("dispose should suspend on gated async disposer"),
+    _ = disposer_started.notified() => {}
+  }
+  assert_eq!(fiber.state(), FiberState::Unloading);
+
+  let new_comp = Component::new(|ctx| {
+    ctx.provide_named("replacement_prov", Arc::new("v2"))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("ReplaceDuringUnloadV2")
+  .with_inject(["replacement_dep"])
+  .with_provide(["replacement_prov"]);
+
+  root.components().try_replace(&old_comp, new_comp).unwrap();
+
+  release_disposer.notify_waiters();
+  dispose_fut.await.unwrap();
+  root.flush().await;
+
+  assert_eq!(fiber.state(), FiberState::Disposed);
+  assert_eq!(root.components().provider_bucket_count(), 0, "provider buckets must be empty after unloading fiber finishes");
+  assert_eq!(root.components().subscriber_bucket_count(), 0, "watcher buckets must be empty after unloading fiber finishes");
+}
