@@ -520,10 +520,66 @@ impl<'a> ExprParser<'a> {
   }
 }
 
+const INLINE_BINDINGS_CAP: usize = 8;
+
+#[allow(clippy::large_enum_variant)]
+enum InlineMap<'a> {
+  Inline { entries: [Option<(&'a str, Cow<'a, TemplateValue>)>; INLINE_BINDINGS_CAP], len: usize },
+  Heap(HashMap<&'a str, Cow<'a, TemplateValue>>),
+}
+impl<'a> InlineMap<'a> {
+  const fn new() -> Self {
+    Self::Inline { entries: [const { None }; INLINE_BINDINGS_CAP], len: 0 }
+  }
+  fn get(&self, key: &str) -> Option<&Cow<'a, TemplateValue>> {
+    match self {
+      Self::Inline { entries, len } => entries[..*len].iter().flatten().find_map(|(k, v)| (*k == key).then_some(v)),
+      Self::Heap(m) => m.get(key),
+    }
+  }
+  fn insert(&mut self, key: &'a str, val: Cow<'a, TemplateValue>) {
+    match self {
+      Self::Inline { entries, len } => {
+        for slot in &mut entries[..*len] {
+          if let Some((k, v)) = slot
+            && *k == key
+          {
+            *v = val;
+            return;
+          }
+        }
+        if *len < INLINE_BINDINGS_CAP {
+          entries[*len] = Some((key, val));
+          *len += 1;
+          return;
+        }
+        let mut map = HashMap::with_capacity(INLINE_BINDINGS_CAP * 2);
+        for slot in entries.iter_mut() {
+          if let Some((k, v)) = slot.take() {
+            map.insert(k, v);
+          }
+        }
+        map.insert(key, val);
+        *self = Self::Heap(map);
+      }
+      Self::Heap(m) => {
+        m.insert(key, val);
+      }
+    }
+  }
+  fn as_props(&self) -> Props<'_> {
+    match self {
+      Self::Inline { entries, len } => Props::Inline(&entries[..*len]),
+      Self::Heap(m) => Props::Map(m),
+    }
+  }
+}
+
 #[derive(Clone, Copy)]
 enum Props<'a> {
   Root(&'a HashMap<String, TemplateValue>),
   Empty,
+  Inline(&'a [Option<(&'a str, Cow<'a, TemplateValue>)>]),
   Map(&'a HashMap<&'a str, Cow<'a, TemplateValue>>),
 }
 impl<'a> Props<'a> {
@@ -531,12 +587,14 @@ impl<'a> Props<'a> {
     match self {
       Self::Root(m) => m.get(name),
       Self::Empty => None,
+      Self::Inline(entries) => entries.iter().flatten().find_map(|(k, v)| (*k == name).then_some(v.as_ref())),
       Self::Map(m) => m.get(name).map(Cow::as_ref),
     }
   }
   fn for_each_merged(&self, schema: Option<&'a PropSchema>, mut f: impl FnMut(&str, &TemplateValue) -> bool) {
     match self {
       Self::Root(m) if m.iter().any(|(k, v)| f(k, v)) => return,
+      Self::Inline(entries) if entries.iter().flatten().any(|(k, v)| f(k, v.as_ref())) => return,
       Self::Map(m) if m.iter().any(|(k, v)| f(k, v.as_ref())) => return,
       _ => {}
     }
@@ -601,7 +659,7 @@ impl<'a, 'e> EvalVal<'a, 'e> {
 struct EvalEnv<'a, 'b> {
   props: Props<'a>,
   prop_schema: Option<&'a PropSchema>,
-  locals: Option<&'b HashMap<&'a str, Cow<'a, TemplateValue>>>,
+  locals: Option<&'b InlineMap<'a>>,
 }
 impl<'a, 'b> EvalEnv<'a, 'b> {
   fn get_prop(&self, name: &str) -> Option<&'a TemplateValue> {
@@ -641,10 +699,8 @@ struct LoopFrame<'a> {
   parent: Option<&'a LoopFrame<'a>>,
 }
 
-fn run_frontmatter<'a>(
-  fm: &'a Frontmatter, props: Props<'a>, prop_schema: Option<&'a PropSchema>, hosts: &HostRegistry, budget: &mut VmBudget,
-) -> Result<HashMap<&'a str, Cow<'a, TemplateValue>>, TemplateError> {
-  let mut map = HashMap::with_capacity(fm.bindings.len());
+fn run_frontmatter<'a>(fm: &'a Frontmatter, props: Props<'a>, prop_schema: Option<&'a PropSchema>, hosts: &HostRegistry, budget: &mut VmBudget) -> Result<InlineMap<'a>, TemplateError> {
+  let mut map = InlineMap::new();
   for (name, expr, sp) in &fm.bindings {
     let val = eval_expr_val(expr, &EvalEnv { props, prop_schema, locals: Some(&map) }, None, hosts, budget, *sp)?.into_long_cow(budget, *sp)?;
     map.insert(name.as_str(), val);
@@ -2208,13 +2264,49 @@ struct EvalFrame<'a> {
   slots: Option<&'a SlotScope<'a>>,
 }
 
+const INLINE_SLOTS_CAP: usize = 4;
+type SlotEntry<'a> = (&'a str, &'a [IrOp], RefCell<SlotState>);
+
+#[allow(clippy::large_enum_variant)]
+enum SlotStates<'a> {
+  Single(SlotEntry<'a>),
+  Inline { entries: [Option<SlotEntry<'a>>; INLINE_SLOTS_CAP], len: usize },
+  Map(HashMap<&'a str, (&'a [IrOp], RefCell<SlotState>)>),
+}
+
 struct SlotScope<'a> {
-  states: HashMap<&'a str, (&'a [IrOp], RefCell<SlotState>)>,
+  states: SlotStates<'a>,
   parent: EvalFrame<'a>,
 }
 impl<'a> SlotScope<'a> {
   fn new(slots: &'a BTreeMap<String, Vec<IrOp>>, parent: EvalFrame<'a>) -> Self {
-    Self { states: slots.iter().map(|(k, ops)| (k.as_str(), (ops.as_slice(), RefCell::new(SlotState::Unrendered)))).collect(), parent }
+    let states = match slots.len() {
+      1 => {
+        if let Some((k, ops)) = slots.iter().next() {
+          SlotStates::Single((k.as_str(), ops.as_slice(), RefCell::new(SlotState::Unrendered)))
+        } else {
+          SlotStates::Inline { entries: [const { None }; INLINE_SLOTS_CAP], len: 0 }
+        }
+      }
+      n if n <= INLINE_SLOTS_CAP => {
+        let mut entries: [Option<SlotEntry<'a>>; INLINE_SLOTS_CAP] = [const { None }; INLINE_SLOTS_CAP];
+        let mut len = 0;
+        for (k, ops) in slots {
+          entries[len] = Some((k.as_str(), ops.as_slice(), RefCell::new(SlotState::Unrendered)));
+          len += 1;
+        }
+        SlotStates::Inline { entries, len }
+      }
+      _ => SlotStates::Map(slots.iter().map(|(k, ops)| (k.as_str(), (ops.as_slice(), RefCell::new(SlotState::Unrendered)))).collect()),
+    };
+    Self { states, parent }
+  }
+  fn get(&self, key: &str) -> Option<(&'a [IrOp], &RefCell<SlotState>)> {
+    match &self.states {
+      SlotStates::Single((k, ops, cell)) => (*k == key).then_some((*ops, cell)),
+      SlotStates::Inline { entries, len } => entries[..*len].iter().flatten().find_map(|(k, ops, cell)| (*k == key).then_some((*ops, cell))),
+      SlotStates::Map(m) => m.get(key).map(|(ops, cell)| (*ops, cell)),
+    }
   }
 }
 
@@ -2365,7 +2457,7 @@ impl Eval<'_> {
           let key = name.as_deref().unwrap_or(DEFAULT_SLOT);
           let mut handled = false;
           if let Some(slot_scope) = slots
-            && let Some((sops, state_cell)) = slot_scope.states.get(key)
+            && let Some((sops, state_cell)) = slot_scope.get(key)
           {
             let slot_parent = slot_scope.parent;
             let state = state_cell.borrow();
@@ -2431,7 +2523,7 @@ impl Eval<'_> {
           if props.is_empty() {
             self.eval_child(child, child_path, Props::Empty, slot_scope.as_ref(), out)?;
           } else {
-            let mut cp = HashMap::with_capacity(props.len());
+            let mut cp = InlineMap::new();
             for (k, v) in props {
               let val = match v {
                 PropArg::Static(s) => Cow::Borrowed(s),
@@ -2439,7 +2531,7 @@ impl Eval<'_> {
               };
               cp.insert(k.as_str(), val);
             }
-            self.eval_child(child, child_path, Props::Map(&cp), slot_scope.as_ref(), out)?;
+            self.eval_child(child, child_path, cp.as_props(), slot_scope.as_ref(), out)?;
           }
         }
       }

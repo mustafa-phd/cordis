@@ -3184,3 +3184,320 @@ fn raw_text_start_tags_filter_reserved_and_dom_clobbering_attrs() {
     ),
   );
 }
+
+#[tokio::test]
+async fn inline_containers_threshold_spill_duplicates_shadowing_and_500_item_parity() {
+  use std::fmt::Write as _;
+
+  // 1. Props: inline (<8), exact threshold (8), and transparent spill (>8) across sync/async/stream.
+  for prop_count in [1usize, 8, 9, 12] {
+    let mut comp_body = String::from("<p>");
+    let mut call_attrs = String::new();
+    let mut expected = String::from("<p>");
+    for i in 0..prop_count {
+      let _ = write!(comp_body, "{{p{i}}}:");
+      let _ = write!(call_attrs, " p{i}=\"v{i}\"");
+      let _ = write!(expected, "v{i}:");
+    }
+    comp_body.push_str("</p>");
+    expected.push_str("</p>");
+
+    let ctx = ctx_with_components([("Row", comp_body.as_str())]);
+    let tpl = compile(&format!("<Row{call_attrs} />"));
+    assert_eq!(render_all_modes(&tpl, &HashMap::new(), &ctx).await, expected, "prop_count={prop_count}");
+  }
+
+  // 2. Duplicate prop override order (last-write-wins) and PropSchema default merging in both inline (<=8) and spilled (>8) modes.
+  for unique_count in [8usize, 9] {
+    let mut schema = PropSchema::new();
+    schema.insert("p0".into(), Some(TemplateValue::from("def0")));
+    schema.insert("def_only".into(), Some(TemplateValue::from("schema-default")));
+    schema.insert("null_override".into(), Some(TemplateValue::from("should-not-win")));
+
+    let mut comp_body = String::from("<div data-all=\"{props}\">");
+    let mut call_attrs = String::new();
+    for i in 0..unique_count {
+      let _ = write!(comp_body, "{{p{i}}}|");
+      let _ = write!(call_attrs, " p{i}=\"first-{i}\"");
+    }
+    // Duplicate prop keys after the initial set (tests in-place update at 8 and HashMap update at 9), plus explicit Null override.
+    call_attrs.push_str(" p0=\"win-0\" p1={override_p1} null_override={nil}");
+    comp_body.push_str("{props[\"def_only\"]}|{def_only}|{null_override}</div>");
+
+    let child = TemplateCompiler::new().compile_with_props(&comp_body, schema).unwrap();
+    let mut comps = ComponentLibrary::new();
+    comps.insert("Box".into(), Arc::new(child));
+    let mut ctx = RenderContext::new();
+    ctx.components = Arc::new(comps);
+
+    let data = props([("override_p1", TemplateValue::from("win-1")), ("nil", TemplateValue::Null)]);
+    let tpl = compile(&format!("<Box{call_attrs} />"));
+    let html = render_all_modes(&tpl, &data, &ctx).await;
+    assert!(html.contains(">win-0|win-1|first-2|"), "last-write-wins failed for unique_count={unique_count}: {html}");
+    assert!(html.ends_with("schema-default|schema-default|</div>"), "PropSchema default / Null override failed for unique_count={unique_count}: {html}");
+    // Verify `props` JSON map has no duplicate keys and merges `def_only` once.
+    assert_eq!(html.matches("&quot;p0&quot;:").count(), 1, "duplicate p0 key in merged props: {html}");
+    assert_eq!(html.matches("&quot;def_only&quot;:").count(), 1, "def_only missing or duplicated in merged props: {html}");
+    assert!(html.contains("&quot;p0&quot;:&quot;win-0&quot;"), "merged props missing last-write-wins p0: {html}");
+    assert!(html.contains("&quot;null_override&quot;:null"), "merged props lost explicit Null override: {html}");
+  }
+
+  // 3. Frontmatter locals: inline (<8), exact threshold (8), transparent spill (>8), and variable shadowing in both modes.
+  for (unique_locals, shadow_after) in [(3usize, true), (8, true), (9, true), (11, true)] {
+    let mut fm = String::from("---\n");
+    let mut body = String::from("<span>");
+    let mut expected = String::from("<span>");
+    for i in 0..unique_locals {
+      let _ = writeln!(fm, "const v{i} = {i};");
+    }
+    if shadow_after {
+      fm.push_str("const v0 = v0 + 100;\n");
+      fm.push_str("const v1 = v0 + v1;\n");
+    }
+    fm.push_str("---\n");
+    for i in 0..unique_locals {
+      let _ = write!(body, "{{v{i}}},");
+      let val = match i {
+        0 if shadow_after => 100,
+        1 if shadow_after => 101,
+        n => n,
+      };
+      let _ = write!(expected, "{val},");
+    }
+    body.push_str("</span>");
+    expected.push_str("</span>");
+
+    let comp_src = format!("{fm}{body}");
+    let ctx = ctx_with_components([("FmComp", comp_src.as_str())]);
+    let tpl = compile("<FmComp />");
+    assert_eq!(render_all_modes(&tpl, &HashMap::new(), &ctx).await, expected, "unique_locals={unique_locals}");
+  }
+
+  // 4. Slots: single-slot fast path (1), inline multi-slot (2, 4), spilled multi-slot (5, 7), fallbacks, replay, and nested component calls.
+  for slot_count in [1usize, 2, 4, 5, 7] {
+    let mut comp_body = String::from("<section>");
+    let mut call_children = String::new();
+    let mut expected = String::from("<section>");
+    for i in 0..slot_count {
+      if i == 0 {
+        comp_body.push_str("<slot>fb-def</slot>|<slot>fb-def</slot>|");
+        call_children.push_str("<b>{tick()}</b>");
+        expected.push_str("<b>hit-1</b>|<b>hit-1</b>|");
+      } else {
+        let _ = write!(comp_body, "<slot name=\"s{i}\">fb-{i}</slot>|");
+        let _ = write!(call_children, "<i slot=\"s{i}\">v{i}</i>");
+        let _ = write!(expected, "<i>v{i}</i>|");
+      }
+    }
+    comp_body.push_str("<slot name=\"absent\">fb-absent</slot></section>");
+    expected.push_str("fb-absent</section>");
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_cb = Arc::clone(&hits);
+    let mut hosts = HostRegistry::new();
+    hosts.insert(
+      "tick".into(),
+      Arc::new(move |_| {
+        let n = hits_cb.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(TemplateValue::from(format!("hit-{n}")))
+      }),
+    );
+
+    let mut ctx = ctx_with_components([("Outer", "<div class=\"o\"><Inner><slot slot=\"default\" /><slot name=\"s1\" slot=\"s1\" /></Inner></div>"), ("Inner", comp_body.as_str())]);
+    ctx.hosts = Arc::new(hosts);
+
+    let tpl = compile(&format!("<Inner>{call_children}</Inner>"));
+    assert_eq!(render_to_string(&tpl, &HashMap::new(), &ctx).unwrap(), expected, "sync slot_count={slot_count}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "replayed slot must evaluate once for slot_count={slot_count}");
+
+    hits.store(0, Ordering::SeqCst);
+    assert_eq!(render_to_string_async(&tpl, &HashMap::new(), &ctx).await.unwrap(), expected, "async slot_count={slot_count}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    hits.store(0, Ordering::SeqCst);
+    assert_eq!(collect_stream(render_stream(&tpl, &HashMap::new(), &ctx).unwrap()).await, expected, "stream slot_count={slot_count}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+  }
+
+  // Nested component calls with inline props, frontmatter, and forwarded default + named slots.
+  let nested_ctx = ctx_with_components([
+    ("Badge", "---\nconst prefix = \"[\";\nconst suffix = \"]\";\n---\n<span>{prefix}{label}{suffix}</span>"),
+    ("Card", "---\nconst cls = \"card-\" + kind;\n---\n<article class=\"{cls}\"><header><slot name=\"hdr\">default-hdr</slot></header><Badge label={tag} /><main><slot>empty</slot></main></article>"),
+  ]);
+  let nested_tpl = compile("<Card kind=\"info\" tag=\"new\"><h2 slot=\"hdr\">Title</h2><p>Body</p></Card>");
+  assert_eq!(render_all_modes(&nested_tpl, &HashMap::new(), &nested_ctx).await, "<article class=\"card-info\"><header><h2>Title</h2></header><span>[new]</span><main><p>Body</p></main></article>");
+
+  // 5. 500-item component list (3 props, default slot, 2 frontmatter locals) matches inline loop byte-for-byte in sync and async modes.
+  let card_src = "---\nconst heading = title + \" #\" + id;\nconst cls = active ? \"on\" : \"off\";\n---\n<li class=\"{cls}\"><h3>{heading}</h3><div><slot /></div></li>";
+  let comp_ctx = ctx_with_components([("ItemCard", card_src)]);
+  let comp_page = compile("<ul>{#each items as item}<ItemCard id={item.id} title={item.title} active={item.active}><p>{item.body}</p></ItemCard>{/each}</ul>");
+  let inline_page = compile("<ul>{#each items as item}<li class=\"{item.active ? \"on\" : \"off\"}\"><h3>{item.title + \" #\" + item.id}</h3><div><p>{item.body}</p></div></li>{/each}</ul>");
+
+  let items: Vec<TemplateValue> = (0..500)
+    .map(|i| {
+      TemplateValue::Map(map([
+        ("id", TemplateValue::Int(i)),
+        ("title", TemplateValue::from(format!("Card {i}"))),
+        ("active", TemplateValue::Bool(i % 2 == 0)),
+        ("body", TemplateValue::from(format!("Body for item {i}"))),
+      ]))
+    })
+    .collect();
+  let list_props = props([("items", TemplateValue::List(items))]);
+
+  let expected_inline = render_to_string(&inline_page, &list_props, &RenderContext::new()).unwrap();
+  let comp_sync = render_to_string(&comp_page, &list_props, &comp_ctx).unwrap();
+  let comp_async = render_to_string_async(&comp_page, &list_props, &comp_ctx).await.unwrap();
+  assert_eq!(comp_sync, expected_inline);
+  assert_eq!(comp_async, expected_inline);
+}
+
+#[tokio::test]
+async fn streaming_multi_slot_errors_document_drop_alloc_exhaustion_and_post_terminal_poll() {
+  use std::sync::atomic::AtomicBool;
+  use std::time::Duration;
+
+  use cordis_ssr::{ErrorMode, PageInfo, RenderHead, RenderOptions, StreamingMode};
+  use cordis_template::render_via_ssr_document_stream_async;
+  use futures_util::StreamExt;
+
+  struct DropSignal(Arc<AtomicBool>);
+  impl Drop for DropSignal {
+    fn drop(&mut self) {
+      self.0.store(true, Ordering::Release);
+    }
+  }
+
+  let multi_tpl = compile("<main><slot name=\"s1\"><p>fb-1</p></slot><slot name=\"s2\"><p>fb-2</p></slot><slot name=\"s3\"><p>fb-3</p></slot></main>");
+
+  // 1. Multi-slot ErrorMode::Strict in InOrder streaming: s1 emits live HTML, s2 propagates structured AllocationLimitExceeded, s3 does not emit.
+  {
+    let strict_in_order = RenderOptions { error_mode: ErrorMode::Strict, streaming_mode: StreamingMode::InOrder, ..RenderOptions::default() };
+    let ctx = RenderContext::new()
+      .with_options(strict_in_order)
+      .with_async_slot("s1", || async { Ok("<p>live-1</p>".to_owned()) })
+      .with_async_slot("s2", || async { Err(TemplateError::vm(VmErrorKind::AllocationLimitExceeded { limit: 128 }, SourceSpan::new(1, 5, 4))) })
+      .with_async_slot("s3", || async { Ok("<p>live-3</p>".to_owned()) });
+
+    let mut stream = render_stream(&multi_tpl, &HashMap::new(), &ctx).unwrap();
+    let mut emitted = String::new();
+    let mut got_err = None;
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(2), stream.next()).await.expect("strict InOrder stream timed out") {
+      match item {
+        Ok(chunk) => emitted.push_str(&chunk),
+        Err(err) => {
+          got_err = Some(err);
+          break;
+        }
+      }
+    }
+    assert!(emitted.contains("<p>live-1</p>"), "expected s1 live chunk before s2 failure, got `{emitted}`");
+    assert!(!emitted.contains("<p>live-3</p>"), "s3 must not emit after s2 strict failure: `{emitted}`");
+    let err = got_err.expect("expected structured error from s2");
+    assert!(
+      matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 128 }, span } if span == SourceSpan::new(1, 5, 4)),
+      "expected preserved AllocationLimitExceeded(128), got {err:?}",
+    );
+  }
+
+  // 2. Multi-slot ErrorMode::Fallback in OutOfOrder streaming: s2 fails with HostCallFailed and degrades to fallback while s1 and s3 stream live HTML.
+  {
+    let fallback_ooo = RenderOptions { error_mode: ErrorMode::Fallback, ..RenderOptions::default().for_request() };
+    let ctx = RenderContext::new()
+      .with_options(fallback_ooo)
+      .with_async_slot("s1", || async { Ok("<p>live-1</p>".to_owned()) })
+      .with_async_slot("s2", || async { Err(TemplateError::vm(VmErrorKind::HostCallFailed("secret-db-err".into()), SourceSpan::default())) })
+      .with_async_slot("s3", || async { Ok("<p>live-3</p>".to_owned()) });
+
+    let html = collect_stream(render_stream(&multi_tpl, &HashMap::new(), &ctx).unwrap()).await;
+    assert!(html.contains("<p>live-1</p>"), "s1 live HTML missing: {html}");
+    assert!(html.contains("<p>fb-2</p>"), "s2 fallback HTML missing: {html}");
+    assert!(html.contains("<p>live-3</p>"), "s3 live HTML missing: {html}");
+    assert!(!html.contains("secret-db-err"), "raw host error must not leak into fallback stream: {html}");
+  }
+
+  // 3. Dropping render_via_ssr_document_stream_async mid-stream cancels/drops pending async slot future deterministically.
+  {
+    let slot_dropped = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    let rx_cell = Arc::new(std::sync::Mutex::new(Some(rx)));
+    let drop_flag = Arc::clone(&slot_dropped);
+    let ctx = RenderContext::new().with_options(RenderOptions::default().for_request()).with_async_slot("feed", move || {
+      let rx = rx_cell.lock().unwrap().take();
+      let guard = DropSignal(Arc::clone(&drop_flag));
+      async move {
+        let _guard = guard;
+        match rx {
+          Some(r) => r.await.map_err(|_| TemplateError::Render("channel closed".into())),
+          None => Ok(String::new()),
+        }
+      }
+    });
+    let tpl = compile("<main><slot name=\"feed\"><p>loading-doc</p></slot></main>");
+    let page = PageInfo::new("/", "DocDrop");
+    let head = RenderHead::new();
+    let mut doc_stream = render_via_ssr_document_stream_async(&tpl, &HashMap::new(), &ctx, "en", &page, &head).await.unwrap();
+    let head_chunk = tokio::time::timeout(Duration::from_secs(2), doc_stream.next()).await.expect("doc head chunk timed out").expect("expected doc head chunk").unwrap();
+    assert!(head_chunk.to_ascii_lowercase().contains("<!doctype html>") && head_chunk.contains("loading-doc"), "unexpected doc head chunk: `{head_chunk}`");
+    assert!(futures_util::poll!(doc_stream.next()).is_pending(), "second poll must start deferred slot and pend");
+    drop(doc_stream);
+    tokio::time::timeout(Duration::from_secs(2), async {
+      while !slot_dropped.load(Ordering::Acquire) {
+        tokio::task::yield_now().await;
+      }
+    })
+    .await
+    .expect("dropping document stream mid-stream must drop pending async slot future");
+    drop(tx);
+  }
+
+  // 4. Allocation budget exhaustion during render_via_ssr_document_stream_async initial eval and inside a deferred strict async slot.
+  {
+    let alloc_tpl = compile("<ul>{#each xs as x}<li>0123456789</li>{/each}</ul>");
+    let alloc_props = props([("xs", TemplateValue::List(vec![TemplateValue::Int(1); 10]))]);
+    let mut tight_ctx = RenderContext::new();
+    tight_ctx.limits.max_allocations = 40;
+    let page = PageInfo::new("/", "Alloc");
+    let head = RenderHead::new();
+    let doc_err = render_via_ssr_document_stream_async(&alloc_tpl, &alloc_props, &tight_ctx, "en", &page, &head).await.err().expect("expected AllocationLimitExceeded");
+    assert!(matches!(doc_err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 40 }, .. }), "got {doc_err:?}");
+
+    let deferred_tpl = Arc::new(alloc_tpl);
+    let inner = Arc::clone(&deferred_tpl);
+    let strict_ctx = RenderContext::new().with_options(RenderOptions { error_mode: ErrorMode::Strict, ..RenderOptions::default().for_request() }).with_async_slot("feed", move || {
+      let inner = Arc::clone(&inner);
+      async move {
+        let p = props([("xs", TemplateValue::List(vec![TemplateValue::Int(1); 10]))]);
+        let mut rc = RenderContext::new();
+        rc.limits.max_allocations = 40;
+        render_to_string(&inner, &p, &rc)
+      }
+    });
+    let mut stream = render_stream(&compile("<main><slot name=\"feed\"><p>load</p></slot></main>"), &HashMap::new(), &strict_ctx).unwrap();
+    let mut got_err = None;
+    while let Some(item) = stream.next().await {
+      if let Err(e) = item {
+        got_err = Some(e);
+        break;
+      }
+    }
+    let err = got_err.expect("expected AllocationLimitExceeded from deferred slot");
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 40 }, .. }), "got {err:?}");
+  }
+
+  // 5. Post-terminal polling of TemplateStream after normal completion and after cancellation returns None cleanly.
+  {
+    let mut done_stream = render_stream(&compile("<p>done</p>"), &HashMap::new(), &RenderContext::new()).unwrap();
+    assert_eq!(done_stream.next().await.unwrap().unwrap(), "<p>done</p>");
+    assert!(done_stream.next().await.is_none());
+    assert!(done_stream.next().await.is_none(), "polling completed TemplateStream again must return None");
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let ctx = RenderContext::new().with_options(RenderOptions::default().for_request()).with_cancel_flag(Arc::clone(&cancel)).with_async_slot("feed", || async { Ok("<p>ok</p>".to_owned()) });
+    let mut cancelled_stream = render_stream(&compile("<slot name=\"feed\">fb</slot>"), &HashMap::new(), &ctx).unwrap();
+    cancel.store(true, Ordering::Release);
+    assert!(matches!(cancelled_stream.next().await, Some(Err(TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }))));
+    assert!(cancelled_stream.next().await.is_none());
+    assert!(cancelled_stream.next().await.is_none(), "polling cancelled TemplateStream again must return None");
+  }
+}
