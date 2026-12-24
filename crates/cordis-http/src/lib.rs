@@ -24,6 +24,7 @@ use std::time::{Duration, SystemTime};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 pub use cordis_core::{AbortController, AbortSignal, AbortSubscription};
 use cordis_core::{AsyncCascadeMode, Context, CoreError, Disposable, EffectOutput, EventKey};
+#[cfg(feature = "file-url")]
 use cordis_fs::Fs;
 use futures_util::stream::{self, Stream, StreamExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -72,7 +73,31 @@ pub fn mime_type_for_path(path: &str) -> &'static str {
   }
 }
 pub fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
-  cordis_fs::decode_percent_strict_result(input)
+  let bytes = input.as_bytes();
+  let mut out = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    if bytes[i] == b'%' {
+      let (Some(&h1), Some(&h2)) = (bytes.get(i + 1), bytes.get(i + 2)) else {
+        return Err("malformed percent-encoding");
+      };
+      let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+      };
+      let (Some(hi), Some(lo)) = (hex(h1), hex(h2)) else {
+        return Err("malformed percent-encoding");
+      };
+      out.push((hi << 4) | lo);
+      i += 3;
+    } else {
+      out.push(bytes[i]);
+      i += 1;
+    }
+  }
+  String::from_utf8(out).map_err(|_| "invalid UTF-8")
 }
 pub fn sanitize_url(raw: &str) -> String {
   Url::parse(raw).map_or_else(
@@ -724,27 +749,80 @@ impl fmt::Debug for HttpConfig {
     f.debug_struct("HttpConfig").field("base_url", &self.base_url).field("timeout", &self.timeout).field("tls", &self.tls).field("proxy", &self.proxy).finish()
   }
 }
-macro_rules! http_cfg_methods {
-  (copy: [$($cf:ident),*]; clone: [$($lf:ident),*]) => {
-    pub fn is_empty(&self) -> bool { self.headers.is_empty() $(&& self.$cf.is_none())* $(&& self.$lf.is_none())* }
-    pub fn merge(&self, ov: &Self) -> Self {
-      let mut headers = self.headers.clone(); headers.extend_from(&ov.headers);
-      Self { headers, $($cf: ov.$cf.or(self.$cf),)* $($lf: ov.$lf.clone().or_else(|| self.$lf.clone()),)* }
-    }
-    pub fn merge_all<'a>(configs: impl IntoIterator<Item = &'a Self>) -> Self { configs.into_iter().fold(Self::default(), |a, c| a.merge(c)) }
-    pub fn with_tls(mut self, tls: HttpTlsConfig) -> Self { self.tls = Some(tls); self }
-    pub fn with_proxy(mut self, proxy: ProxyConfig) -> Self { self.proxy = Some(proxy); self }
-    pub fn effective_keep_alive(&self) -> bool { self.keep_alive.unwrap_or(true) }
-    pub fn effective_auto_decompress(&self) -> bool { self.auto_decompress.unwrap_or(true) }
-    pub fn effective_max_body_bytes(&self) -> Option<usize> { match self.max_body_bytes { Some(0) => None, Some(n) => Some(n), None => Some(DEFAULT_MAX_BODY_BYTES) } }
-    pub fn effective_max_decompression_ratio(&self) -> Option<usize> { match self.max_decompression_ratio { Some(0) => None, Some(n) => Some(n), None => Some(DEFAULT_MAX_DECOMPRESSION_RATIO) } }
-  };
-}
 impl HttpConfig {
-  http_cfg_methods!(
-    copy: [timeout, connect_timeout, headers_timeout, body_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, block_private_ips, allow_loopback];
-    clone: [base_url, retry, tls, proxy]
-  );
+  pub fn is_empty(&self) -> bool {
+    self.headers.is_empty()
+      && self.base_url.is_none()
+      && self.timeout.is_none()
+      && self.connect_timeout.is_none()
+      && self.headers_timeout.is_none()
+      && self.body_timeout.is_none()
+      && self.redirect.is_none()
+      && self.max_redirects.is_none()
+      && self.max_body_bytes.is_none()
+      && self.auto_decompress.is_none()
+      && self.max_decompression_ratio.is_none()
+      && self.keep_alive.is_none()
+      && self.retry.is_none()
+      && self.tls.is_none()
+      && self.proxy.is_none()
+      && self.block_private_ips.is_none()
+      && self.allow_loopback.is_none()
+  }
+  pub fn merge(&self, ov: &Self) -> Self {
+    let mut headers = self.headers.clone();
+    headers.extend_from(&ov.headers);
+    Self {
+      base_url: ov.base_url.clone().or_else(|| self.base_url.clone()),
+      headers,
+      timeout: ov.timeout.or(self.timeout),
+      connect_timeout: ov.connect_timeout.or(self.connect_timeout),
+      headers_timeout: ov.headers_timeout.or(self.headers_timeout),
+      body_timeout: ov.body_timeout.or(self.body_timeout),
+      redirect: ov.redirect.or(self.redirect),
+      max_redirects: ov.max_redirects.or(self.max_redirects),
+      max_body_bytes: ov.max_body_bytes.or(self.max_body_bytes),
+      auto_decompress: ov.auto_decompress.or(self.auto_decompress),
+      max_decompression_ratio: ov.max_decompression_ratio.or(self.max_decompression_ratio),
+      keep_alive: ov.keep_alive.or(self.keep_alive),
+      retry: ov.retry.clone().or_else(|| self.retry.clone()),
+      tls: ov.tls.clone().or_else(|| self.tls.clone()),
+      proxy: ov.proxy.clone().or_else(|| self.proxy.clone()),
+      block_private_ips: ov.block_private_ips.or(self.block_private_ips),
+      allow_loopback: ov.allow_loopback.or(self.allow_loopback),
+    }
+  }
+  pub fn merge_all<'a>(configs: impl IntoIterator<Item = &'a Self>) -> Self {
+    configs.into_iter().fold(Self::default(), |a, c| a.merge(c))
+  }
+  pub fn with_tls(mut self, tls: HttpTlsConfig) -> Self {
+    self.tls = Some(tls);
+    self
+  }
+  pub fn with_proxy(mut self, proxy: ProxyConfig) -> Self {
+    self.proxy = Some(proxy);
+    self
+  }
+  pub fn effective_keep_alive(&self) -> bool {
+    self.keep_alive.unwrap_or(true)
+  }
+  pub fn effective_auto_decompress(&self) -> bool {
+    self.auto_decompress.unwrap_or(true)
+  }
+  pub fn effective_max_body_bytes(&self) -> Option<usize> {
+    match self.max_body_bytes {
+      Some(0) => None,
+      Some(n) => Some(n),
+      None => Some(DEFAULT_MAX_BODY_BYTES),
+    }
+  }
+  pub fn effective_max_decompression_ratio(&self) -> Option<usize> {
+    match self.max_decompression_ratio {
+      Some(0) => None,
+      Some(n) => Some(n),
+      None => Some(DEFAULT_MAX_DECOMPRESSION_RATIO),
+    }
+  }
 }
 
 #[derive(Default)]
@@ -762,46 +840,158 @@ pub struct RequestConfig {
   pub validate_status: Option<StatusValidator>,
   pub on_redirect: Option<RedirectHook>,
 }
-macro_rules! req_cfg_methods {
-  (cfg: [$($f:ident : $t:ty),*]; top: [$($tf:ident : $tt:ty),*]; both: [$($bf:ident : $bt:ty),*]) => {
-    pub fn new() -> Self { Self::default() }
-    pub fn try_clone(&self) -> Option<Self> {
-      Some(Self {
-        method: self.method.clone(), body: self.body.try_clone_replayable()?, redirect: self.redirect, block_private_ips: self.block_private_ips, allow_loopback: self.allow_loopback,
-        config: self.config.clone(), params: self.params.clone(), signal: self.signal.clone(), pinned_addrs: self.pinned_addrs.clone(), response_type: self.response_type.clone(),
-        validate_status: self.validate_status.clone(), on_redirect: self.on_redirect.clone(),
-      })
-    }
-    $(pub fn $f(mut self, v: $t) -> Self { self.config.$f = Some(v); self })*
-    $(pub fn $tf(mut self, v: $tt) -> Self { self.$tf = Some(v); self })*
-    $(pub fn $bf(mut self, v: $bt) -> Self { self.$bf = v; self.config.$bf = Some(v); self })*
-    pub fn base_url(mut self, v: impl Into<String>) -> Self { self.config.base_url = Some(v.into()); self }
-    pub fn method(mut self, m: impl Into<String>) -> Self { self.method = Some(m.into()); self }
-    pub fn header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.config.headers.push_set(k, v); self }
-    pub fn append_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.config.headers.push_append(k, v); self }
-    pub fn omit_header(mut self, k: impl Into<String>) -> Self { self.config.headers.push_omit(k); self }
-    pub fn headers(mut self, p: HeaderPatch) -> Self { self.config.headers.extend_from(&p); self }
-    pub fn param(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.params.push((k.into(), v.into())); self }
-    pub fn body(mut self, b: impl Into<RequestBody>) -> Self { self.body = b.into(); self }
-    pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, ps: I) -> Self { self.params.extend(ps.into_iter().map(|(k, v)| (k.into(), v.into()))); self }
-    pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> {
-      let qs = serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("query encode: {e}")))?;
-      self.params.extend(url::form_urlencoded::parse(qs.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())));
-      Ok(self)
-    }
-    pub fn json<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> { self.body = RequestBody::json(v)?; Ok(self) }
-    pub fn form<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> { self.body = RequestBody::form(v)?; Ok(self) }
-    pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self { self.body = RequestBody::form_pairs(p); self }
-    pub fn multipart(mut self, form: MultipartForm) -> Result<Self, HttpError> { self.body = RequestBody::multipart(form)?; Ok(self) }
-    pub fn validate_status<F: Fn(u16) -> bool + Send + Sync + 'static>(mut self, f: F) -> Self { self.validate_status = Some(Arc::new(f)); self }
-  };
-}
 impl RequestConfig {
-  req_cfg_methods!(
-    cfg: [timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig];
-    top: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, response_type: ResponseType, on_redirect: RedirectHook];
-    both: [redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool]
-  );
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn try_clone(&self) -> Option<Self> {
+    Some(Self {
+      method: self.method.clone(),
+      body: self.body.try_clone_replayable()?,
+      redirect: self.redirect,
+      block_private_ips: self.block_private_ips,
+      allow_loopback: self.allow_loopback,
+      config: self.config.clone(),
+      params: self.params.clone(),
+      signal: self.signal.clone(),
+      pinned_addrs: self.pinned_addrs.clone(),
+      response_type: self.response_type.clone(),
+      validate_status: self.validate_status.clone(),
+      on_redirect: self.on_redirect.clone(),
+    })
+  }
+  pub fn timeout(mut self, v: u64) -> Self {
+    self.config.timeout = Some(v);
+    self
+  }
+  pub fn connect_timeout(mut self, v: u64) -> Self {
+    self.config.connect_timeout = Some(v);
+    self
+  }
+  pub fn headers_timeout(mut self, v: u64) -> Self {
+    self.config.headers_timeout = Some(v);
+    self
+  }
+  pub fn body_timeout(mut self, v: u64) -> Self {
+    self.config.body_timeout = Some(v);
+    self
+  }
+  pub fn max_redirects(mut self, v: usize) -> Self {
+    self.config.max_redirects = Some(v);
+    self
+  }
+  pub fn max_body_bytes(mut self, v: usize) -> Self {
+    self.config.max_body_bytes = Some(v);
+    self
+  }
+  pub fn auto_decompress(mut self, v: bool) -> Self {
+    self.config.auto_decompress = Some(v);
+    self
+  }
+  pub fn max_decompression_ratio(mut self, v: usize) -> Self {
+    self.config.max_decompression_ratio = Some(v);
+    self
+  }
+  pub fn retry(mut self, v: RetryConfig) -> Self {
+    self.config.retry = Some(v);
+    self
+  }
+  pub fn proxy(mut self, v: ProxyConfig) -> Self {
+    self.config.proxy = Some(v);
+    self
+  }
+  pub fn signal(mut self, v: AbortSignal) -> Self {
+    self.signal = Some(v);
+    self
+  }
+  pub fn pinned_addrs(mut self, v: Vec<SocketAddr>) -> Self {
+    self.pinned_addrs = Some(v);
+    self
+  }
+  pub fn response_type(mut self, v: ResponseType) -> Self {
+    self.response_type = Some(v);
+    self
+  }
+  pub fn on_redirect(mut self, v: RedirectHook) -> Self {
+    self.on_redirect = Some(v);
+    self
+  }
+  pub fn redirect(mut self, v: RedirectMode) -> Self {
+    self.redirect = v;
+    self.config.redirect = Some(v);
+    self
+  }
+  pub fn block_private_ips(mut self, v: bool) -> Self {
+    self.block_private_ips = v;
+    self.config.block_private_ips = Some(v);
+    self
+  }
+  pub fn allow_loopback(mut self, v: bool) -> Self {
+    self.allow_loopback = v;
+    self.config.allow_loopback = Some(v);
+    self
+  }
+  pub fn base_url(mut self, v: impl Into<String>) -> Self {
+    self.config.base_url = Some(v.into());
+    self
+  }
+  pub fn method(mut self, m: impl Into<String>) -> Self {
+    self.method = Some(m.into());
+    self
+  }
+  pub fn header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+    self.config.headers.push_set(k, v);
+    self
+  }
+  pub fn append_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+    self.config.headers.push_append(k, v);
+    self
+  }
+  pub fn omit_header(mut self, k: impl Into<String>) -> Self {
+    self.config.headers.push_omit(k);
+    self
+  }
+  pub fn headers(mut self, p: HeaderPatch) -> Self {
+    self.config.headers.extend_from(&p);
+    self
+  }
+  pub fn param(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+    self.params.push((k.into(), v.into()));
+    self
+  }
+  pub fn body(mut self, b: impl Into<RequestBody>) -> Self {
+    self.body = b.into();
+    self
+  }
+  pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, ps: I) -> Self {
+    self.params.extend(ps.into_iter().map(|(k, v)| (k.into(), v.into())));
+    self
+  }
+  pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> {
+    let qs = serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("query encode: {e}")))?;
+    self.params.extend(url::form_urlencoded::parse(qs.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())));
+    Ok(self)
+  }
+  pub fn json<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> {
+    self.body = RequestBody::json(v)?;
+    Ok(self)
+  }
+  pub fn form<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> {
+    self.body = RequestBody::form(v)?;
+    Ok(self)
+  }
+  pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self {
+    self.body = RequestBody::form_pairs(p);
+    self
+  }
+  pub fn multipart(mut self, form: MultipartForm) -> Result<Self, HttpError> {
+    self.body = RequestBody::multipart(form)?;
+    Ok(self)
+  }
+  pub fn validate_status<F: Fn(u16) -> bool + Send + Sync + 'static>(mut self, f: F) -> Self {
+    self.validate_status = Some(Arc::new(f));
+    self
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1946,8 +2136,6 @@ pub struct FetchInit {
   pub allow_loopback: bool,
   pub tls: Option<Arc<HttpTlsConfig>>,
   pub proxy: Option<ResolvedProxy>,
-  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-  resolved_tls: Option<([u8; 32], Arc<rustls::ClientConfig>)>,
 }
 pub struct HttpFetchPayload {
   pub url: Url,
@@ -2004,6 +2192,7 @@ pub fn handle_data_url(url: &Url, init: &FetchInit) -> Result<Option<HttpRespons
   Ok(Some(HttpResponse::new(200, "OK", body).with_url(url.as_str()).with_header("content-type", ct)))
 }
 
+#[cfg(feature = "file-url")]
 pub async fn handle_file_url(url: &Url, init: &FetchInit, fs: &Fs) -> Result<Option<HttpResponse>, HttpError> {
   if url.scheme() != "file" {
     return Ok(None);
@@ -2048,150 +2237,35 @@ pub fn default_transport() -> Arc<dyn HttpTransport> {
   return Arc::new(WasmStubTransport);
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-type ResolvedTls = Option<([u8; 32], Arc<rustls::ClientConfig>)>;
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-fn resolve_tls_config(tls: Option<&HttpTlsConfig>, base: Option<&CachedConfig>) -> Result<ResolvedTls, ConfigValidationError> {
-  let Some(t) = tls else { return Ok(None) };
-  let dig = t.digest();
-  if let Some((bd, bc)) = base.and_then(|b| b.resolved_tls.as_ref())
-    && *bd == dig
-  {
-    return Ok(Some((dig, Arc::clone(bc))));
-  }
-  validate_tls(t)?;
-  Ok(Some((dig, cached_http_rustls_client_config(t).map_err(|e| ConfigValidationError { path: "tls".into(), message: e.message().to_owned() })?)))
-}
-
 fn check_redirect_scheme(method: &str, from_url: &str, next_url: &Url) -> Result<(), HttpError> {
   if matches!(next_url.scheme(), "http" | "https") { Ok(()) } else { Err(HttpError::redirect_error(method, from_url, format!("disallowed redirect scheme: {}", next_url.scheme()))) }
 }
 
-struct CachedConfig {
-  config: HttpConfig,
+struct EffectiveRequest<'a> {
+  config: Cow<'a, HttpConfig>,
   headers: HttpHeaders,
-  headers_auto_dec: Option<HttpHeaders>,
-  retry: Option<Arc<ResolvedRetryPolicy>>,
   no_proxy: Option<Arc<[NoProxyRule]>>,
-  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-  resolved_tls: ResolvedTls,
-}
-impl CachedConfig {
-  fn compile(config: HttpConfig, base: Option<&Self>) -> Result<Arc<Self>, ConfigValidationError> {
-    let no_proxy = validate_http_config_non_tls(&config)?;
-    #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-    let resolved_tls = resolve_tls_config(config.tls.as_ref(), base)?;
-    #[cfg(not(all(not(target_arch = "wasm32"), feature = "tls")))]
-    {
-      let _ = base;
-      if let Some(t) = config.tls.as_ref() {
-        validate_tls(t)?;
-      }
-    }
-    let headers = merge_headers([&config.headers]);
-    let headers_auto_dec = (config.effective_auto_decompress() && !headers.contains("accept-encoding") && !headers.contains("range")).then(|| {
-      let mut entries = (*headers.entries).clone();
-      entries.insert("accept-encoding".to_owned(), vec![AUTO_ACCEPT_ENCODING.to_owned()]);
-      HttpHeaders { entries: Arc::new(entries), delta: None }
-    });
-    let retry = config.retry.as_ref().map(|r| Arc::new(resolve_retry_policy(r)));
-    Ok(Arc::new(Self {
-      config,
-      headers,
-      headers_auto_dec,
-      retry,
-      no_proxy,
-      #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-      resolved_tls,
-    }))
-  }
 }
 
-struct ResolvedRequestConfig<'a> {
-  base: &'a CachedConfig,
-  ov: Option<&'a HttpConfig>,
-  retry_override: Option<Arc<ResolvedRetryPolicy>>,
-  no_proxy_override: Option<Arc<[NoProxyRule]>>,
-  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-  tls_override: ResolvedTls,
+struct CompiledConfig {
+  config: HttpConfig,
+  headers: HttpHeaders,
+  no_proxy: Option<Arc<[NoProxyRule]>>,
 }
-macro_rules! resolve_getters {
-  (copy $($n:ident: $ty:ty),*) => { $(fn $n(&self) -> Option<$ty> { self.ov.and_then(|o| o.$n).or(self.base.config.$n) })* };
-  (default $($n:ident => $f:ident: $ty:ty = $d:expr),*) => { $(fn $n(&self) -> $ty { self.ov.and_then(|o| o.$f).or(self.base.config.$f).unwrap_or($d) })* };
-  (limit $($n:ident => $f:ident = $d:expr),*) => { $(fn $n(&self) -> Option<usize> { match self.ov.and_then(|o| o.$f).or(self.base.config.$f) { Some(0) => None, Some(n) => Some(n), None => Some($d) } })* };
-  (ref $($n:ident: $ty:ty),*) => { $(fn $n(&self) -> Option<&$ty> { self.ov.and_then(|o| o.$n.as_ref()).or(self.base.config.$n.as_ref()) })* };
-}
-impl<'a> ResolvedRequestConfig<'a> {
-  fn resolve(base: &'a CachedConfig, ov: Option<&'a HttpConfig>) -> Result<Self, ConfigValidationError> {
-    let no_proxy_override = ov.map(validate_http_config_non_tls).transpose()?.flatten();
-    let retry_override = ov.and_then(|o| o.retry.as_ref()).map(|r| Arc::new(resolve_retry_policy(r)));
-    #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-    let tls_override = resolve_tls_config(ov.and_then(|o| o.tls.as_ref()), Some(base))?;
-    #[cfg(not(all(not(target_arch = "wasm32"), feature = "tls")))]
-    if let Some(t) = ov.and_then(|o| o.tls.as_ref()) {
+impl CompiledConfig {
+  fn compile(config: HttpConfig) -> Result<Arc<Self>, ConfigValidationError> {
+    let no_proxy = validate_http_config_non_tls(&config)?;
+    if let Some(t) = config.tls.as_ref() {
       validate_tls(t)?;
     }
-    Ok(Self {
-      base,
-      ov,
-      retry_override,
-      no_proxy_override,
-      #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-      tls_override,
-    })
-  }
-  fn base_url(&self) -> Option<&str> {
-    self.ov.and_then(|o| o.base_url.as_deref()).or(self.base.config.base_url.as_deref())
-  }
-  resolve_getters!(copy timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64);
-  resolve_getters!(default redirect => redirect: RedirectMode = RedirectMode::Follow, max_redirects => max_redirects: usize = DEFAULT_MAX_REDIRECTS, effective_keep_alive => keep_alive: bool = true, effective_auto_decompress => auto_decompress: bool = true, block_private_ips => block_private_ips: bool = false, allow_loopback => allow_loopback: bool = false);
-  resolve_getters!(limit effective_max_body_bytes => max_body_bytes = DEFAULT_MAX_BODY_BYTES, effective_max_decompression_ratio => max_decompression_ratio = DEFAULT_MAX_DECOMPRESSION_RATIO);
-  resolve_getters!(ref tls: HttpTlsConfig, proxy: ProxyConfig);
-  fn retry(&self) -> Option<&ResolvedRetryPolicy> {
-    self.retry_override.as_deref().or(self.base.retry.as_deref())
-  }
-  fn no_proxy(&self) -> Option<&Arc<[NoProxyRule]>> {
-    if self.ov.and_then(|o| o.proxy.as_ref()).is_some() { self.no_proxy_override.as_ref() } else { self.base.no_proxy.as_ref() }
-  }
-  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-  fn resolved_tls(&self) -> Option<([u8; 32], Arc<rustls::ClientConfig>)> {
-    self.tls_override.as_ref().or(self.base.resolved_tls.as_ref()).cloned()
-  }
-  fn build_headers(&self, default_ct: Option<&str>) -> (HttpHeaders, bool) {
-    let eff_auto_dec = self.effective_auto_decompress();
-    let ov_headers = self.ov.map(|o| &o.headers).filter(|h| !h.is_empty());
-    let (mut cur_headers, auto_dec) = match (ov_headers, eff_auto_dec, &self.base.headers_auto_dec) {
-      (None, true, Some(h)) => (h.clone(), true),
-      (patch, _, _) => {
-        let mut h = self.base.headers.clone();
-        if let Some(p) = patch {
-          p.apply_to(&mut h);
-        }
-        let auto_dec = eff_auto_dec && !h.contains("accept-encoding") && !h.contains("range");
-        if auto_dec {
-          h.set_lower("accept-encoding".to_owned(), AUTO_ACCEPT_ENCODING.to_owned());
-        }
-        (h, auto_dec)
-      }
-    };
-    if let Some(ct) = default_ct
-      && !cur_headers.contains("content-type")
-    {
-      cur_headers.set_lower("content-type".to_owned(), ct.to_owned());
-    }
-    (cur_headers, auto_dec)
-  }
-  fn materialize_config(&self) -> HttpConfig {
-    match self.ov {
-      Some(o) => self.base.config.merge(o),
-      None => self.base.config.clone(),
-    }
+    let headers = merge_headers([&config.headers]);
+    Ok(Arc::new(Self { config, headers, no_proxy }))
   }
 }
 
 struct HttpShared {
   transport: Arc<dyn HttpTransport>,
+  #[cfg(feature = "file-url")]
   fs: Option<Fs>,
   decoders: RwLock<HashMap<String, DecoderFn>>,
 }
@@ -2199,7 +2273,7 @@ struct HttpShared {
 pub struct Http {
   ctx: Context,
   config: HttpConfig,
-  cached: Result<Arc<CachedConfig>, ConfigValidationError>,
+  compiled: Result<Arc<CompiledConfig>, ConfigValidationError>,
   shared: Arc<HttpShared>,
 }
 impl fmt::Debug for Http {
@@ -2224,29 +2298,43 @@ struct HopPolicy {
   auto_dec: bool,
 }
 
-macro_rules! http_methods { ($($f:ident => $m:literal),*) => { $(pub fn $f(&self, url: impl Into<String>) -> RequestBuilder<'_> { self.request_builder($m, url) })* }; }
 impl Http {
   pub fn register(ctx: &Context, config: HttpConfig) -> Result<Self, CoreError> {
-    Self::register_inner(ctx, config, ctx.get_named::<Fs>(<Fs as cordis_core::Service>::NAME).map(|s| (*s).clone()), default_transport())
+    #[cfg(feature = "file-url")]
+    return Self::register_inner(ctx, config, ctx.get_named::<Fs>(<Fs as cordis_core::Service>::NAME).map(|s| (*s).clone()), default_transport());
+    #[cfg(not(feature = "file-url"))]
+    return Self::register_inner(ctx, config, default_transport());
   }
+  #[cfg(feature = "file-url")]
   pub fn register_with(ctx: &Context, config: HttpConfig, fs: Arc<Fs>, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
     Self::register_inner(ctx, config, Some((*fs).clone()), transport)
+  }
+  pub fn register_with_transport(ctx: &Context, config: HttpConfig, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
+    #[cfg(feature = "file-url")]
+    return Self::register_inner(ctx, config, ctx.get_named::<Fs>(<Fs as cordis_core::Service>::NAME).map(|s| (*s).clone()), transport);
+    #[cfg(not(feature = "file-url"))]
+    return Self::register_inner(ctx, config, transport);
   }
   pub fn config(&self) -> &HttpConfig {
     &self.config
   }
   fn compile_with(ctx: Context, config: HttpConfig, shared: Arc<HttpShared>) -> Self {
-    let mut out = Self { ctx, config, cached: Err(ConfigValidationError { path: String::new(), message: String::new() }), shared };
-    out.cached = CachedConfig::compile(cordis_core::Service::resolve_intercept(&out, &out.ctx), None);
+    let mut out = Self { ctx, config, compiled: Err(ConfigValidationError { path: String::new(), message: String::new() }), shared };
+    out.compiled = CompiledConfig::compile(cordis_core::Service::resolve_intercept(&out, &out.ctx));
     out
   }
   pub fn for_context(&self, ctx: &Context) -> Self {
     Self::compile_with(ctx.use_site(), self.config.clone(), Arc::clone(&self.shared))
   }
-  fn register_inner(ctx: &Context, config: HttpConfig, fs: Option<Fs>, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
-    let shared = Arc::new(HttpShared { transport: Arc::clone(&transport), fs, decoders: RwLock::new(HashMap::new()) });
+  fn register_inner(ctx: &Context, config: HttpConfig, #[cfg(feature = "file-url")] fs: Option<Fs>, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
+    let shared = Arc::new(HttpShared {
+      transport: Arc::clone(&transport),
+      #[cfg(feature = "file-url")]
+      fs,
+      decoders: RwLock::new(HashMap::new()),
+    });
     let svc = Self::compile_with(ctx.use_site(), config, shared);
-    if let Err(e) = &svc.cached {
+    if let Err(e) = &svc.compiled {
       return Err(CoreError::custom(e.to_string()));
     }
     ctx.provide_named(<Self as cordis_core::Service>::NAME, Arc::new(svc.clone()))?;
@@ -2295,6 +2383,28 @@ impl Http {
       Some("ctx.std.http.decoder()"),
     )
   }
+  fn resolve_request_effective<'a>(&'a self, ov: &HttpConfig) -> Result<EffectiveRequest<'a>, HttpError> {
+    match &self.compiled {
+      Ok(base) if ov.is_empty() => Ok(EffectiveRequest { config: Cow::Borrowed(&base.config), headers: base.headers.clone(), no_proxy: base.no_proxy.clone() }),
+      Ok(base) => {
+        let ov_no_proxy = validate_http_config_non_tls(ov).map_err(|e| HttpError::config_error(e.to_string()))?;
+        if let Some(t) = ov.tls.as_ref() {
+          validate_tls(t).map_err(|e| HttpError::config_error(e.to_string()))?;
+        }
+        let mut headers = base.headers.clone();
+        if !ov.headers.is_empty() {
+          ov.headers.apply_to(&mut headers);
+        }
+        let no_proxy = if ov.proxy.is_some() { ov_no_proxy } else { base.no_proxy.clone() };
+        Ok(EffectiveRequest { config: Cow::Owned(base.config.merge(ov)), headers, no_proxy })
+      }
+      Err(err) if ov.is_empty() => Err(HttpError::config_error(err.to_string())),
+      Err(_) => {
+        let compiled = CompiledConfig::compile(cordis_core::Service::resolve_intercept(self, &self.ctx).merge(ov)).map_err(|e| HttpError::config_error(e.to_string()))?;
+        Ok(EffectiveRequest { config: Cow::Owned(compiled.config.clone()), headers: compiled.headers.clone(), no_proxy: compiled.no_proxy.clone() })
+      }
+    }
+  }
   pub async fn request(&self, url: &str, mut req_cfg: RequestConfig) -> Result<HttpResponse, HttpError> {
     let method = req_cfg.method.as_deref().unwrap_or("GET").trim().to_ascii_uppercase();
     let body = std::mem::take(&mut req_cfg.body);
@@ -2307,21 +2417,12 @@ impl Http {
     if req_cfg.allow_loopback && req_cfg.config.allow_loopback.is_none() {
       req_cfg.config.allow_loopback = Some(true);
     }
-    let fallback_compiled;
-    let resolved = match &self.cached {
-      Ok(cached) if req_cfg.config.is_empty() => ResolvedRequestConfig::resolve(cached, None).map_err(|e| HttpError::config_error(e.to_string()))?,
-      Ok(cached) => ResolvedRequestConfig::resolve(cached, Some(&req_cfg.config)).map_err(|e| HttpError::config_error(e.to_string()))?,
-      Err(err) if req_cfg.config.is_empty() => return Err(HttpError::config_error(err.to_string())),
-      Err(_) => {
-        fallback_compiled = CachedConfig::compile(cordis_core::Service::resolve_intercept(self, &self.ctx).merge(&req_cfg.config), None).map_err(|e| HttpError::config_error(e.to_string()))?;
-        ResolvedRequestConfig::resolve(&fallback_compiled, None).map_err(|e| HttpError::config_error(e.to_string()))?
-      }
-    };
-    let target = resolve_url(url, resolved.base_url(), &req_cfg.params)?;
+    let EffectiveRequest { config: eff, headers: base_headers, no_proxy } = self.resolve_request_effective(&req_cfg.config)?;
+    let target = resolve_url(url, eff.base_url.as_deref(), &req_cfg.params)?;
     check_abort(req_cfg.signal.as_ref(), &method, target.as_str())?;
-    let (overall_sig, mut overall_guard) = compose_signal(resolved.timeout(), req_cfg.signal.as_ref());
-    let policy = resolved.retry();
-    let max_retries = policy.filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
+    let (overall_sig, mut overall_guard) = compose_signal(eff.timeout, req_cfg.signal.as_ref());
+    let policy = eff.retry.as_ref().map(resolve_retry_policy);
+    let max_retries = policy.as_ref().filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
     let mut attempt = 0u32;
     loop {
       check_abort(overall_sig.as_ref(), &method, target.as_str())?;
@@ -2330,8 +2431,8 @@ impl Http {
       } else {
         body.try_clone_replayable().ok_or_else(|| HttpError::config_error("cannot replay non-buffered body on retry"))?
       };
-      let res = self.fetch_single_attempt(&method, &target, attempt_body, &resolved, &req_cfg, overall_sig.as_ref()).await;
-      let Some(p) = policy.filter(|_| attempt < max_retries) else {
+      let res = self.fetch_single_attempt(&method, &target, attempt_body, &eff, &base_headers, no_proxy.as_ref(), &req_cfg, overall_sig.as_ref()).await;
+      let Some(p) = policy.as_ref().filter(|_| attempt < max_retries) else {
         return attach_guard(res, overall_guard.take());
       };
       let wait = match &res {
@@ -2348,40 +2449,47 @@ impl Http {
       attempt += 1;
     }
   }
+  #[allow(clippy::too_many_arguments)]
   async fn fetch_single_attempt(
-    &self, method: &str, initial_url: &Url, initial_body: RequestBody, resolved: &ResolvedRequestConfig<'_>, req_cfg: &RequestConfig, overall_sig: Option<&AbortSignal>,
+    &self, method: &str, initial_url: &Url, initial_body: RequestBody, eff: &HttpConfig, base_headers: &HttpHeaders, no_proxy: Option<&Arc<[NoProxyRule]>>, req_cfg: &RequestConfig,
+    overall_sig: Option<&AbortSignal>,
   ) -> Result<HttpResponse, HttpError> {
-    let (cur_headers, auto_dec) = resolved.build_headers(initial_body.default_content_type());
-    let (redirect_mode, max_redirects) = (resolved.redirect(), resolved.max_redirects());
-    let (max_body, max_ratio) = (resolved.effective_max_body_bytes(), resolved.effective_max_decompression_ratio());
-    let timeout = resolved.timeout();
+    let mut cur_headers = base_headers.clone();
+    let auto_dec = eff.effective_auto_decompress() && !cur_headers.contains("accept-encoding") && !cur_headers.contains("range");
+    if auto_dec {
+      cur_headers.set_lower("accept-encoding".to_owned(), AUTO_ACCEPT_ENCODING.to_owned());
+    }
+    if let Some(ct) = initial_body.default_content_type()
+      && !cur_headers.contains("content-type")
+    {
+      cur_headers.set_lower("content-type".to_owned(), ct.to_owned());
+    }
+    let (redirect_mode, max_redirects) = (eff.redirect.unwrap_or(RedirectMode::Follow), eff.max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS));
+    let (max_body, max_ratio) = (eff.effective_max_body_bytes(), eff.effective_max_decompression_ratio());
     let base_init = FetchInit {
       method: method.to_owned(),
       headers: cur_headers,
       body: initial_body,
-      keep_alive: Some(resolved.effective_keep_alive()),
+      keep_alive: Some(eff.effective_keep_alive()),
       redirect: redirect_mode,
       max_redirects: Some(max_redirects),
-      connect_timeout: resolved.connect_timeout().or(timeout),
-      headers_timeout: resolved.headers_timeout().or(timeout),
-      body_timeout: resolved.body_timeout().or(timeout),
+      connect_timeout: eff.connect_timeout.or(eff.timeout),
+      headers_timeout: eff.headers_timeout.or(eff.timeout),
+      body_timeout: eff.body_timeout.or(eff.timeout),
       max_body_bytes: max_body,
       signal: overall_sig.cloned(),
       pinned_addrs: req_cfg.pinned_addrs.clone(),
-      block_private_ips: resolved.block_private_ips(),
-      allow_loopback: resolved.allow_loopback(),
-      tls: resolved.tls().cloned().map(Arc::new),
+      block_private_ips: eff.block_private_ips.unwrap_or(false),
+      allow_loopback: eff.allow_loopback.unwrap_or(false),
+      tls: eff.tls.clone().map(Arc::new),
       proxy: None,
-      #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-      resolved_tls: resolved.resolved_tls(),
     };
     let policy = HopPolicy { redirect_mode, max_redirects, max_body, max_ratio, auto_dec };
     if !self.ctx.has_hooks_of::<HttpFetchEvent>() {
-      return self.run_fetch_hops(initial_url.clone(), base_init, resolved.proxy(), resolved.no_proxy().map(Arc::as_ref), overall_sig, req_cfg.on_redirect.as_ref(), policy).await;
+      return self.run_fetch_hops(initial_url.clone(), base_init, eff.proxy.as_ref(), no_proxy.map(Arc::as_ref), overall_sig, req_cfg.on_redirect.as_ref(), policy).await;
     }
-    let payload = Arc::new(HttpFetchPayload { url: initial_url.clone(), init: Mutex::new(base_init), config: resolved.materialize_config() });
-    let (p_in, http, proxy_c, no_proxy_c, req_sig, on_redirect) =
-      (Arc::clone(&payload), self.clone(), resolved.proxy().cloned(), resolved.no_proxy().cloned(), overall_sig.cloned(), req_cfg.on_redirect.clone());
+    let payload = Arc::new(HttpFetchPayload { url: initial_url.clone(), init: Mutex::new(base_init), config: eff.clone() });
+    let (p_in, http, proxy_c, no_proxy_c, req_sig, on_redirect) = (Arc::clone(&payload), self.clone(), eff.proxy.clone(), no_proxy.cloned(), overall_sig.cloned(), req_cfg.on_redirect.clone());
     self
       .ctx
       .events()
@@ -2414,15 +2522,20 @@ impl Http {
         return Ok(r.with_max_body_bytes(p.max_body));
       }
       if cur_url.scheme() == "file" {
-        let fs = self
-          .shared
-          .fs
-          .clone()
-          .or_else(|| self.ctx.get_named::<Fs>(<Fs as cordis_core::Service>::NAME).map(|s| (*s).clone()))
-          .ok_or_else(|| HttpError::config_error("file: URL requires std:fs service"))?;
-        if let Some(r) = handle_file_url(&cur_url, &init, &fs).await? {
-          return Ok(r.with_max_body_bytes(p.max_body));
+        #[cfg(feature = "file-url")]
+        {
+          let fs = self
+            .shared
+            .fs
+            .clone()
+            .or_else(|| self.ctx.get_named::<Fs>(<Fs as cordis_core::Service>::NAME).map(|s| (*s).clone()))
+            .ok_or_else(|| HttpError::config_error("file: URL requires std:fs service"))?;
+          if let Some(r) = handle_file_url(&cur_url, &init, &fs).await? {
+            return Ok(r.with_max_body_bytes(p.max_body));
+          }
         }
+        #[cfg(not(feature = "file-url"))]
+        return Err(HttpError::config_error("file: URLs require the `file-url` feature"));
       }
       let hop_init = if follow { FetchInit { body: std::mem::take(&mut init.body), ..init.clone() } } else { std::mem::take(&mut init) };
       let method = if follow { init.method.clone() } else { hop_init.method.clone() };
@@ -2508,7 +2621,24 @@ impl Http {
       }
     }
   }
-  http_methods!(get => "GET", delete => "DELETE", post => "POST", put => "PUT", patch => "PATCH", head => "HEAD");
+  pub fn get(&self, url: impl Into<String>) -> RequestBuilder<'_> {
+    self.request_builder("GET", url)
+  }
+  pub fn delete(&self, url: impl Into<String>) -> RequestBuilder<'_> {
+    self.request_builder("DELETE", url)
+  }
+  pub fn post(&self, url: impl Into<String>) -> RequestBuilder<'_> {
+    self.request_builder("POST", url)
+  }
+  pub fn put(&self, url: impl Into<String>) -> RequestBuilder<'_> {
+    self.request_builder("PUT", url)
+  }
+  pub fn patch(&self, url: impl Into<String>) -> RequestBuilder<'_> {
+    self.request_builder("PATCH", url)
+  }
+  pub fn head(&self, url: impl Into<String>) -> RequestBuilder<'_> {
+    self.request_builder("HEAD", url)
+  }
 }
 
 struct ComposedSignalGuard {
@@ -2594,35 +2724,99 @@ pub struct RequestBuilder<'a> {
   req: RequestConfig,
   build_err: Option<HttpError>,
 }
-macro_rules! delegate_builder {
-  ($($f:ident ($($a:ident : $t:ty),*)),* $(,)?) => { $(pub fn $f(mut self, $($a: $t),*) -> Self { self.req = self.req.$f($($a),*); self })* };
-}
 impl<'a> RequestBuilder<'a> {
-  delegate_builder!(
-    header(k: impl Into<String>, v: impl Into<String>),
-    append_header(k: impl Into<String>, v: impl Into<String>),
-    omit_header(k: impl Into<String>),
-    headers(patch: HeaderPatch),
-    param(k: impl Into<String>, v: impl Into<String>),
-    body(b: impl Into<RequestBody>),
-    timeout(v: u64),
-    connect_timeout(v: u64),
-    headers_timeout(v: u64),
-    body_timeout(v: u64),
-    redirect(v: RedirectMode),
-    max_redirects(v: usize),
-    max_body_bytes(v: usize),
-    auto_decompress(v: bool),
-    max_decompression_ratio(v: usize),
-    retry(v: RetryConfig),
-    proxy(v: ProxyConfig),
-    block_private_ips(v: bool),
-    allow_loopback(v: bool),
-    signal(v: AbortSignal),
-    pinned_addrs(v: Vec<SocketAddr>),
-    response_type(v: ResponseType),
-    on_redirect(v: RedirectHook),
-  );
+  pub fn header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+    self.req = self.req.header(k, v);
+    self
+  }
+  pub fn append_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+    self.req = self.req.append_header(k, v);
+    self
+  }
+  pub fn omit_header(mut self, k: impl Into<String>) -> Self {
+    self.req = self.req.omit_header(k);
+    self
+  }
+  pub fn headers(mut self, patch: HeaderPatch) -> Self {
+    self.req = self.req.headers(patch);
+    self
+  }
+  pub fn param(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+    self.req = self.req.param(k, v);
+    self
+  }
+  pub fn body(mut self, b: impl Into<RequestBody>) -> Self {
+    self.req = self.req.body(b);
+    self
+  }
+  pub fn timeout(mut self, v: u64) -> Self {
+    self.req = self.req.timeout(v);
+    self
+  }
+  pub fn connect_timeout(mut self, v: u64) -> Self {
+    self.req = self.req.connect_timeout(v);
+    self
+  }
+  pub fn headers_timeout(mut self, v: u64) -> Self {
+    self.req = self.req.headers_timeout(v);
+    self
+  }
+  pub fn body_timeout(mut self, v: u64) -> Self {
+    self.req = self.req.body_timeout(v);
+    self
+  }
+  pub fn redirect(mut self, v: RedirectMode) -> Self {
+    self.req = self.req.redirect(v);
+    self
+  }
+  pub fn max_redirects(mut self, v: usize) -> Self {
+    self.req = self.req.max_redirects(v);
+    self
+  }
+  pub fn max_body_bytes(mut self, v: usize) -> Self {
+    self.req = self.req.max_body_bytes(v);
+    self
+  }
+  pub fn auto_decompress(mut self, v: bool) -> Self {
+    self.req = self.req.auto_decompress(v);
+    self
+  }
+  pub fn max_decompression_ratio(mut self, v: usize) -> Self {
+    self.req = self.req.max_decompression_ratio(v);
+    self
+  }
+  pub fn retry(mut self, v: RetryConfig) -> Self {
+    self.req = self.req.retry(v);
+    self
+  }
+  pub fn proxy(mut self, v: ProxyConfig) -> Self {
+    self.req = self.req.proxy(v);
+    self
+  }
+  pub fn block_private_ips(mut self, v: bool) -> Self {
+    self.req = self.req.block_private_ips(v);
+    self
+  }
+  pub fn allow_loopback(mut self, v: bool) -> Self {
+    self.req = self.req.allow_loopback(v);
+    self
+  }
+  pub fn signal(mut self, v: AbortSignal) -> Self {
+    self.req = self.req.signal(v);
+    self
+  }
+  pub fn pinned_addrs(mut self, v: Vec<SocketAddr>) -> Self {
+    self.req = self.req.pinned_addrs(v);
+    self
+  }
+  pub fn response_type(mut self, v: ResponseType) -> Self {
+    self.req = self.req.response_type(v);
+    self
+  }
+  pub fn on_redirect(mut self, v: RedirectHook) -> Self {
+    self.req = self.req.on_redirect(v);
+    self
+  }
 
   pub fn try_clone(&self) -> Option<Self> {
     Some(Self { http: self.http, method: self.method.clone(), url: self.url.clone(), req: self.req.try_clone()?, build_err: self.build_err.clone() })
@@ -2718,7 +2912,6 @@ pub mod security {
   use std::borrow::Cow;
   use std::fmt;
   use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-  use std::sync::{Arc, OnceLock};
 
   use serde::{Deserialize, Serialize};
 
@@ -2889,7 +3082,7 @@ pub mod security {
     is_blocked_hostname_norm(&normalize_hostname_cow(domain), false)
   }
 
-  #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+  #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
   pub enum ClientIdentity {
     Pem { cert_chain_pem: Vec<u8>, private_key_pem: Vec<u8> },
     PemBundle(Vec<u8>),
@@ -2916,7 +3109,7 @@ pub mod security {
     }
   }
 
-  #[derive(Clone, Serialize, Deserialize)]
+  #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
   pub struct HttpTlsConfig {
     require_pq_kex: bool,
     custom_ca_certs_pem: Vec<Vec<u8>>,
@@ -2924,27 +3117,6 @@ pub mod security {
     use_webpki_roots: bool,
     session_cache_capacity: usize,
     client_identity: Option<ClientIdentity>,
-    #[serde(skip)]
-    digest_cache: Arc<OnceLock<[u8; 32]>>,
-  }
-  impl PartialEq for HttpTlsConfig {
-    fn eq(&self, o: &Self) -> bool {
-      (self.require_pq_kex, &self.custom_ca_certs_pem, &self.custom_ca_certs_der, self.use_webpki_roots, self.session_cache_capacity, &self.client_identity)
-        == (o.require_pq_kex, &o.custom_ca_certs_pem, &o.custom_ca_certs_der, o.use_webpki_roots, o.session_cache_capacity, &o.client_identity)
-    }
-  }
-  impl Eq for HttpTlsConfig {}
-  impl fmt::Debug for HttpTlsConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      f.debug_struct("HttpTlsConfig")
-        .field("require_pq_kex", &self.require_pq_kex)
-        .field("custom_ca_certs_pem", &self.custom_ca_certs_pem)
-        .field("custom_ca_certs_der", &self.custom_ca_certs_der)
-        .field("use_webpki_roots", &self.use_webpki_roots)
-        .field("session_cache_capacity", &self.session_cache_capacity)
-        .field("client_identity", &self.client_identity)
-        .finish()
-    }
   }
   impl Default for HttpTlsConfig {
     fn default() -> Self {
@@ -2955,48 +3127,57 @@ pub mod security {
         use_webpki_roots: true,
         session_cache_capacity: DEFAULT_TLS_SESSION_CACHE_CAPACITY,
         client_identity: None,
-        digest_cache: Arc::new(OnceLock::new()),
       }
     }
-  }
-  macro_rules! tls_cfg_accessors {
-    (copy: [$($gc:ident -> $gct:ty),*]; slice: [$($gs:ident -> $gst:ty),*]; set: [$($s:ident => $sf:ident : $st:ty),*]; push: [$($p:ident => $pf:ident),*]) => {
-      $(pub fn $gc(&self) -> $gct { self.$gc })*
-      $(pub fn $gs(&self) -> &[$gst] { &self.$gs })*
-      $(pub fn $s(mut self, v: $st) -> Self { self.$sf = v; self.reset_digest() })*
-      $(pub fn $p(mut self, v: impl Into<Vec<u8>>) -> Self { self.$pf.push(v.into()); self.reset_digest() })*
-    };
   }
   impl HttpTlsConfig {
     pub fn new() -> Self {
       Self::default()
     }
     pub fn digest(&self) -> [u8; 32] {
-      *self.digest_cache.get_or_init(|| cordis_integrity::codec::encode_postcard(self).map(|b| *blake3::hash(&b).as_bytes()).unwrap_or_else(|_| *blake3::hash(&[]).as_bytes()))
+      cordis_integrity::codec::encode_postcard(self).map(|b| *blake3::hash(&b).as_bytes()).unwrap_or_else(|_| *blake3::hash(&[]).as_bytes())
     }
-    fn reset_digest(mut self) -> Self {
-      self.digest_cache = Arc::new(OnceLock::new());
-      self
+    pub fn require_pq_kex(&self) -> bool {
+      self.require_pq_kex
     }
-    tls_cfg_accessors!(
-      copy: [require_pq_kex -> bool, use_webpki_roots -> bool, session_cache_capacity -> usize];
-      slice: [custom_ca_certs_pem -> Vec<u8>, custom_ca_certs_der -> Vec<u8>];
-      set: [
-        with_require_pq_kex => require_pq_kex : bool,
-        with_webpki_roots => use_webpki_roots : bool,
-        with_session_cache_capacity => session_cache_capacity : usize
-      ];
-      push: [
-        with_custom_ca_pem => custom_ca_certs_pem,
-        with_custom_ca_der => custom_ca_certs_der
-      ]
-    );
+    pub fn use_webpki_roots(&self) -> bool {
+      self.use_webpki_roots
+    }
+    pub fn session_cache_capacity(&self) -> usize {
+      self.session_cache_capacity
+    }
+    pub fn custom_ca_certs_pem(&self) -> &[Vec<u8>] {
+      &self.custom_ca_certs_pem
+    }
+    pub fn custom_ca_certs_der(&self) -> &[Vec<u8>] {
+      &self.custom_ca_certs_der
+    }
     pub fn client_identity(&self) -> Option<&ClientIdentity> {
       self.client_identity.as_ref()
     }
+    pub fn with_require_pq_kex(mut self, v: bool) -> Self {
+      self.require_pq_kex = v;
+      self
+    }
+    pub fn with_webpki_roots(mut self, v: bool) -> Self {
+      self.use_webpki_roots = v;
+      self
+    }
+    pub fn with_session_cache_capacity(mut self, v: usize) -> Self {
+      self.session_cache_capacity = v;
+      self
+    }
+    pub fn with_custom_ca_pem(mut self, v: impl Into<Vec<u8>>) -> Self {
+      self.custom_ca_certs_pem.push(v.into());
+      self
+    }
+    pub fn with_custom_ca_der(mut self, v: impl Into<Vec<u8>>) -> Self {
+      self.custom_ca_certs_der.push(v.into());
+      self
+    }
     pub fn with_client_identity(mut self, id: ClientIdentity) -> Self {
       self.client_identity = Some(id);
-      self.reset_digest()
+      self
     }
     pub fn with_client_identity_pem(self, c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
       self.with_client_identity(ClientIdentity::from_pem(c, k))
@@ -3315,10 +3496,11 @@ impl HttpTransport for WasmStubTransport {
 #[cfg(not(target_arch = "wasm32"))]
 mod transport_native {
   use std::cell::{Cell, RefCell};
-  use std::collections::HashMap;
+  use std::collections::hash_map::DefaultHasher;
   use std::future::Future;
+  use std::hash::{Hash, Hasher};
   use std::io;
-  use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+  use std::net::SocketAddr;
   use std::pin::Pin;
   use std::rc::Rc;
   #[cfg(feature = "tls")]
@@ -3332,7 +3514,7 @@ mod transport_native {
   use futures_util::{StreamExt, future};
   use ntex::client::{Client, ClientConfig, error::ClientError};
   use ntex::codec::Decoder;
-  use ntex::connect::{Connect, ConnectError};
+  use ntex::connect::{Connect, ConnectError, Connector as TcpConnector};
   use ntex::http::header::{HeaderName, HeaderValue, TRANSFER_ENCODING};
   use ntex::http::{Method, StatusCode};
   use ntex::io::{Base, FilterBuf, FilterLayer, Io, IoConfig, Layer};
@@ -3348,8 +3530,8 @@ mod transport_native {
   use url::Url;
 
   use super::{
-    AbortSignal, FetchFuture, FetchInit, HttpError, HttpHeaders, HttpResponse, HttpTransport, LruCache, RedirectMode, RequestBody, abort_reason_to_error, check_redirect_scheme,
-    is_valid_http_field_value, is_valid_http_token, normalize_hostname, sanitize_parsed_url,
+    AbortSignal, FetchFuture, FetchInit, HttpError, HttpHeaders, HttpResponse, HttpTransport, LruCache, RedirectMode, RequestBody, abort_reason_to_error, check_redirect_scheme, is_valid_http_token,
+    sanitize_parsed_url,
   };
   use crate::security::{HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
   #[cfg(feature = "tls")]
@@ -3359,6 +3541,8 @@ mod transport_native {
   type TlsArg = Arc<RustlsClientConfig>;
   #[cfg(not(feature = "tls"))]
   type TlsArg = ();
+
+  const H1_KEEP_ALIVE_SECS: u64 = 60;
 
   fn net_err(m: &str, u: &str, r: impl Into<String>) -> HttpError {
     HttpError::network(m, u, r, None)
@@ -3380,129 +3564,14 @@ mod transport_native {
       let _ = h.join();
     }
   }
-
-  struct ActiveGuard<K: Eq + std::hash::Hash, V>(Rc<RefCell<HashMap<K, (V, usize)>>>, K);
-  impl<K: Eq + std::hash::Hash, V> Drop for ActiveGuard<K, V> {
-    fn drop(&mut self) {
-      let mut m = self.0.borrow_mut();
-      if let Some(e) = m.get_mut(&self.1) {
-        e.1 = e.1.saturating_sub(1);
-        if e.1 == 0 {
-          m.remove(&self.1);
-        }
-      }
-    }
+  fn fmt_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_owned() }
   }
-  struct ActiveTable<K, V>(Rc<RefCell<HashMap<K, (V, usize)>>>);
-  impl<K, V> Clone for ActiveTable<K, V> {
-    fn clone(&self) -> Self {
-      Self(Rc::clone(&self.0))
-    }
-  }
-  impl<K: Eq + std::hash::Hash + Clone, V> ActiveTable<K, V> {
-    fn new() -> Self {
-      Self(Rc::new(RefCell::new(HashMap::new())))
-    }
-    fn acquire(&self, key: K, val: V, eq: impl FnOnce(&V, &V) -> bool) -> Option<ActiveGuard<K, V>> {
-      let mut m = self.0.borrow_mut();
-      if let Some((cur, active)) = m.get_mut(&key) {
-        if !eq(cur, &val) {
-          return None;
-        }
-        *active += 1;
-      } else {
-        m.insert(key.clone(), (val, 1));
-      }
-      Some(ActiveGuard(Rc::clone(&self.0), key))
-    }
-    fn get_map<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Option<R> {
-      self.0.borrow().get(key).map(|(v, _)| f(v))
-    }
-    fn clear(&self) {
-      self.0.borrow_mut().clear();
-    }
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-  struct PinKey(String, u16, bool, bool, bool);
-  impl PinKey {
-    fn new(host: &str, port: u16, bp: bool, lb: bool, is_proxy: bool) -> Self {
-      Self(normalize_hostname(host), port, bp, bp && lb, is_proxy)
-    }
-  }
-  #[derive(Clone, PartialEq, Eq)]
-  enum PinBinding {
-    Unpinned,
-    Pinned(Vec<SocketAddr>),
-  }
-  const H1_KEEP_ALIVE_SECS: u64 = 60;
-
-  type PinGuard = ActiveGuard<PinKey, (Option<Vec<SocketAddr>>, PinBinding)>;
-  #[derive(Clone)]
-  struct WorkerPinTable {
-    active: ActiveTable<PinKey, (Option<Vec<SocketAddr>>, PinBinding)>,
-    bound: Rc<RefCell<LruCache<PinKey, (PinBinding, Instant)>>>,
-    ttl: Duration,
-  }
-  impl WorkerPinTable {
-    fn new(ttl: Duration) -> Self {
-      Self { active: ActiveTable::new(), bound: Rc::new(RefCell::new(LruCache::with_capacity(4096))), ttl }
-    }
-    fn acquire_binding(&self, key: PinKey, binding: PinBinding, addrs: Option<Vec<SocketAddr>>, track_ka: bool) -> Option<PinGuard> {
-      if self.active.get_map(&key, |(_, b)| *b != binding).unwrap_or(false) {
-        return None;
-      }
-      if track_ka {
-        let now = Instant::now();
-        let can_bind = matches!(&binding, PinBinding::Unpinned) || matches!(&binding, PinBinding::Pinned(norm) if !norm.is_empty());
-        let mut b = self.bound.borrow_mut();
-        if let Some((prev, last_used)) = b.get_mut(&key) {
-          if *prev == binding {
-            *last_used = now;
-          } else if now.saturating_duration_since(*last_used) >= self.ttl && can_bind {
-            *prev = binding.clone();
-            *last_used = now;
-          } else {
-            return None;
-          }
-        } else if can_bind {
-          b.insert(key.clone(), (binding.clone(), now));
-        }
-      }
-      self.active.acquire(key, (addrs, binding), |a, b| a.1 == b.1)
-    }
-    fn acquire(&self, key: PinKey, addrs: Vec<SocketAddr>, track_ka: bool) -> Option<PinGuard> {
-      let mut norm = addrs.clone();
-      norm.sort_unstable();
-      norm.dedup();
-      self.acquire_binding(key, PinBinding::Pinned(norm), Some(addrs), track_ka)
-    }
-    fn acquire_unpinned(&self, key: PinKey, track_ka: bool) -> Option<PinGuard> {
-      self.acquire_binding(key, PinBinding::Unpinned, None, track_ka)
-    }
-    fn lookup(&self, host: &str, port: u16, bp: bool, lb: bool, is_proxy: bool) -> Option<Vec<SocketAddr>> {
-      self.active.get_map(&PinKey::new(host, port, bp, lb, is_proxy), |(a, _)| a.clone()).flatten()
-    }
-    fn clear(&self) {
-      self.active.clear();
-      self.bound.borrow_mut().drain_all();
-    }
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-  struct TimeoutKey(String, u16);
-  impl TimeoutKey {
-    fn new(host: &str, port: u16) -> Self {
-      Self(normalize_hostname(host), port)
-    }
-  }
-  type WorkerTimeoutTable = ActiveTable<TimeoutKey, Option<u64>>;
 
   #[derive(Clone)]
   struct TimeoutConnector<S> {
     inner: S,
-    fixed_ms: Option<u64>,
-    timeouts: Option<WorkerTimeoutTable>,
+    timeout_ms: Option<u64>,
   }
   impl<S> Service<SharedCfg, Connect<ntex::url::Url>> for TimeoutConnector<S>
   where
@@ -3512,64 +3581,14 @@ mod transport_native {
     type Error = NtexError<ConnectError>;
 
     async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
-      let to_ms = self.fixed_ms.or_else(|| self.timeouts.as_ref().and_then(|t| t.get_map(&TimeoutKey::new(req.host(), req.port()), |&ms| ms).flatten()));
       let fut = ctx.call(&self.inner, req);
-      match to_ms {
+      match self.timeout_ms {
         Some(ms) if ms > 0 => timeout(Duration::from_millis(ms), fut).await.map_err(|_| conn_err(io::ErrorKind::TimedOut, format!("connect timeout after {ms}ms")))?,
         _ => fut.await,
       }
     }
   }
 
-  #[derive(Clone)]
-  struct PinCtx {
-    pins: Option<WorkerPinTable>,
-    pinned: Option<Vec<SocketAddr>>,
-    proxy_pinned: Option<Vec<SocketAddr>>,
-    bp: bool,
-    lb: bool,
-  }
-  impl PinCtx {
-    fn first_addr(&self, host: &str, port: u16, ctx_msg: &str) -> Result<SocketAddr, NtexError<ConnectError>> {
-      self
-        .pinned
-        .as_deref()
-        .and_then(|a| a.first().copied())
-        .or_else(|| self.pins.as_ref().and_then(|t| t.lookup(host, port, self.bp, self.lb, false)).and_then(|a| a.into_iter().next()))
-        .ok_or_else(|| conn_err(io::ErrorKind::PermissionDenied, format!("{SSRF_BLOCKED_PREFIX} {ctx_msg}")))
-    }
-    async fn resolve_target(&self, host: &str, port: u16, is_proxy: bool, missing_msg: &str) -> Result<Vec<SocketAddr>, NtexError<ConnectError>> {
-      let pinned = if is_proxy { &self.proxy_pinned } else { &self.pinned };
-      if let Some(p) = pinned {
-        return Ok(p.clone());
-      }
-      if let Some(p) = self.pins.as_ref().and_then(|t| t.lookup(host, port, self.bp, self.lb, is_proxy)) {
-        return Ok(p);
-      }
-      if self.bp {
-        return Err(conn_err(io::ErrorKind::PermissionDenied, format!("{SSRF_BLOCKED_PREFIX} {missing_msg}")));
-      }
-      resolve_addrs(host, port).await.map_err(io_err)
-    }
-  }
-
-  async fn resolve_addrs(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
-    let host = normalize_hostname(host);
-    if let Ok(ip) = host.parse::<IpAddr>() {
-      return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-    ntex::rt::spawn_blocking(move || (host.as_str(), port).to_socket_addrs().map(Iterator::collect)).await.map_err(|e| io::Error::other(e.to_string()))?
-  }
-  async fn connect_any(addrs: Vec<SocketAddr>, cfg: SharedCfg) -> io::Result<Io<Base>> {
-    let mut last = None;
-    for addr in addrs {
-      match ntex::rt::tcp_connect(addr, cfg.clone()).await {
-        Ok(io) => return Ok(io),
-        Err(e) => last = Some(e),
-      }
-    }
-    Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses")))
-  }
   fn client_shared_cfg(tag: &'static str, no_ka: bool) -> SharedCfg {
     SharedCfg::new(tag)
       .add(ClientConfig::new().set_response_timeout(Millis::ZERO).set_h1_keepalive(if no_ka { Seconds::ZERO } else { Seconds(H1_KEEP_ALIVE_SECS as u16) }))
@@ -3577,29 +3596,16 @@ mod transport_native {
       .build()
   }
   fn build_ntex_client<C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<Base>, Error = NtexError<ConnectError>> + Clone + 'static>(
-    conn: C, tls: &TlsArg, tag: &'static str, no_ka: bool, fixed_to: Option<u64>, timeouts: Option<WorkerTimeoutTable>,
+    conn: C, tls: &TlsArg, tag: &'static str, no_ka: bool, timeout_ms: Option<u64>,
   ) -> Client {
-    let b = Client::builder().connector(TimeoutConnector { inner: conn.clone(), fixed_ms: fixed_to, timeouts: timeouts.clone() });
+    let b = Client::builder().connector(TimeoutConnector { inner: conn.clone(), timeout_ms });
     #[cfg(feature = "tls")]
-    let b = b.tls_connector(TimeoutConnector { inner: TlsConnector::from(Arc::clone(tls)).connector(conn), fixed_ms: fixed_to, timeouts });
+    let b = b.tls_connector(TimeoutConnector { inner: TlsConnector::from(Arc::clone(tls)).connector(conn), timeout_ms });
     #[cfg(not(feature = "tls"))]
-    let _ = (tls, fixed_to, timeouts);
+    let _ = tls;
     b.build(client_shared_cfg(tag, no_ka))
   }
 
-  #[derive(Clone)]
-  struct DirectConnector(PinCtx);
-  impl Service<SharedCfg, Connect<ntex::url::Url>> for DirectConnector {
-    type Res = Io<Base>;
-    type Error = NtexError<ConnectError>;
-    async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
-      let addrs = self.0.resolve_target(req.host(), req.port(), false, "missing validated address for direct request").await?;
-      connect_any(addrs, ctx.st().clone()).await.map_err(io_err)
-    }
-  }
-
-  /// Minimal forward-proxy filter that prefixes `origin` onto ntex's origin-form request line
-  /// once per request-response cycle without parsing HTTP headers or bodies.
   #[derive(Debug)]
   struct ProxyOriginPrefix {
     origin: String,
@@ -3671,42 +3677,54 @@ mod transport_native {
     }
   }
 
-  fn fmt_host(host: &str) -> String {
-    if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_owned() }
-  }
-
   #[derive(Clone)]
-  struct HttpProxyConnector(String, u16, PinCtx);
+  struct HttpProxyConnector {
+    host: String,
+    port: u16,
+    proxy_addr: Option<SocketAddr>,
+    bp: bool,
+    tcp: TcpConnector<String>,
+  }
   impl Service<SharedCfg, Connect<ntex::url::Url>> for HttpProxyConnector {
     type Res = Io<Layer<ProxyOriginPrefix, Base>>;
     type Error = NtexError<ConnectError>;
     async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
-      let (h, p) = if self.2.bp {
-        let a = self.2.first_addr(req.host(), req.port(), "missing pinned address for proxied request")?;
+      let (h, p) = if self.bp {
+        let a = req.addrs().next().ok_or_else(|| conn_err(io::ErrorKind::PermissionDenied, format!("{SSRF_BLOCKED_PREFIX} missing pinned address for proxied request")))?;
         (a.ip().to_string(), a.port())
       } else {
         (req.host().to_owned(), req.port())
       };
       let origin = if p == 80 { format!("http://{}", fmt_host(&h)) } else { format!("http://{}:{p}", fmt_host(&h)) };
-      let io = connect_any(self.2.resolve_target(&self.0, self.1, true, "missing validated address for proxy").await?, ctx.st().clone()).await.map_err(io_err)?;
+      let target = Connect::new(format!("{}:{}", fmt_host(&self.host), self.port)).set_addr(self.proxy_addr);
+      let io = ctx.call(&self.tcp, target).await?;
       Ok(io.add_filter(ProxyOriginPrefix { origin, at_req_line: Cell::new(true) }))
     }
   }
 
   #[derive(Clone)]
-  struct ProxyConnectConnector(String, u16, Option<String>, String, PinCtx);
+  struct ProxyConnectConnector {
+    host: String,
+    port: u16,
+    proxy_addr: Option<SocketAddr>,
+    auth: Option<String>,
+    sanitized: String,
+    bp: bool,
+    tcp: TcpConnector<String>,
+  }
   impl Service<SharedCfg, Connect<ntex::url::Url>> for ProxyConnectConnector {
     type Res = Io<Base>;
     type Error = NtexError<ConnectError>;
     async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
-      let authority = if self.4.bp {
-        let a = self.4.first_addr(req.host(), req.port(), "missing pinned address for proxied CONNECT")?;
+      let authority = if self.bp {
+        let a = req.addrs().next().ok_or_else(|| conn_err(io::ErrorKind::PermissionDenied, format!("{SSRF_BLOCKED_PREFIX} missing pinned address for proxied CONNECT")))?;
         format!("{}:{}", fmt_host(&a.ip().to_string()), a.port())
       } else {
         format!("{}:{}", fmt_host(req.host()), req.port())
       };
-      let io = connect_any(self.4.resolve_target(&self.0, self.1, true, "missing validated address for proxy").await?, ctx.st().clone()).await.map_err(io_err)?;
-      let auth_hdr = self.2.as_deref().map_or(String::new(), |a| format!("Proxy-Authorization: {a}\r\n"));
+      let target = Connect::new(format!("{}:{}", fmt_host(&self.host), self.port)).set_addr(self.proxy_addr);
+      let io = ctx.call(&self.tcp, target).await?;
+      let auth_hdr = self.auth.as_deref().map_or(String::new(), |a| format!("Proxy-Authorization: {a}\r\n"));
       let wire = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth_hdr}\r\n");
       io.encode_slice(wire.as_bytes()).map_err(io_err)?;
       io.flush(true).await.map_err(io_err)?;
@@ -3716,19 +3734,9 @@ mod transport_native {
         .map_err(|e| conn_err(io::ErrorKind::InvalidData, e.to_string()))?
         .ok_or_else(|| conn_err(io::ErrorKind::UnexpectedEof, "unexpected EOF reading proxy CONNECT response"))?;
       if status != 200 {
-        return Err(io_err(io::Error::other(format!("proxy CONNECT to {authority} via {} failed with HTTP {status} {reason}", self.3))));
+        return Err(io_err(io::Error::other(format!("proxy CONNECT to {authority} via {} failed with HTTP {status} {reason}", self.sanitized))));
       }
       Ok(io)
-    }
-  }
-
-  fn hash_lower(h: &mut blake3::Hasher, s: &str) {
-    let mut buf = [0u8; 64];
-    for c in s.as_bytes().chunks(buf.len()) {
-      for (d, &b) in buf.iter_mut().zip(c) {
-        *d = b.to_ascii_lowercase();
-      }
-      h.update(&buf[..c.len()]);
     }
   }
 
@@ -3783,18 +3791,11 @@ mod transport_native {
     closed: AtomicBool,
     #[cfg(feature = "tls")]
     default_tls: Arc<RustlsClientConfig>,
-    #[cfg(feature = "tls")]
-    default_tls_digest: [u8; 32],
   }
   impl Default for NtexHttpTransport {
     fn default() -> Self {
       Self::new()
     }
-  }
-  macro_rules! tls_cache_stat {
-    ($($m:ident -> $r:ty = $f:ident),* $(,)?) => {
-      $(pub fn $m(&self) -> $r { #[cfg(feature = "tls")] return $f(); #[cfg(not(feature = "tls"))] 0 })*
-    };
   }
   impl NtexHttpTransport {
     pub fn new() -> Self {
@@ -3809,7 +3810,24 @@ mod transport_native {
     pub fn next_worker_slot(&self) -> usize {
       self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len()
     }
-    tls_cache_stat!(tls_cache_len -> usize = validated_tls_cache_len, tls_cache_builds -> u64 = validated_tls_cache_builds, tls_cache_hits -> u64 = validated_tls_cache_hits);
+    pub fn tls_cache_len(&self) -> usize {
+      #[cfg(feature = "tls")]
+      return validated_tls_cache_len();
+      #[cfg(not(feature = "tls"))]
+      0
+    }
+    pub fn tls_cache_builds(&self) -> u64 {
+      #[cfg(feature = "tls")]
+      return validated_tls_cache_builds();
+      #[cfg(not(feature = "tls"))]
+      0
+    }
+    pub fn tls_cache_hits(&self) -> u64 {
+      #[cfg(feature = "tls")]
+      return validated_tls_cache_hits();
+      #[cfg(not(feature = "tls"))]
+      0
+    }
 
     pub fn with_config(cfg: NtexTransportConfig) -> Result<Self, HttpError> {
       #[cfg(not(feature = "tls"))]
@@ -3817,25 +3835,13 @@ mod transport_native {
         return Err(HttpError::config_error("TLS support is disabled; enable the `tls` feature"));
       }
       #[cfg(feature = "tls")]
-      let (default_tls, default_tls_digest) = {
-        let tc = cfg.tls.unwrap_or_default();
-        (cached_http_rustls_client_config(&tc)?, tc.digest())
-      };
-      let (dns, count, max_pool, pin_ttl) = (cfg.dns_cache.unwrap_or_default(), cfg.workers.max(1), cfg.pool_limit, cfg.pin_ttl);
+      let default_tls = cached_http_rustls_client_config(&cfg.tls.unwrap_or_default())?;
+      let (dns, count, max_pool) = (cfg.dns_cache.unwrap_or_default(), cfg.workers.max(1), cfg.pool_limit);
       let (mut workers, mut handles) = (Vec::with_capacity(count), Vec::with_capacity(count));
       for i in 0..count {
         let (tx, rx) = mpsc::unbounded_channel();
         let wdns = dns.clone();
-        #[cfg(feature = "tls")]
-        let wtls: TlsArg = Arc::clone(&default_tls);
-        #[cfg(not(feature = "tls"))]
-        let wtls: TlsArg = ();
-        handles.push(
-          std::thread::Builder::new()
-            .name(format!("cordis-http-{i}"))
-            .spawn(move || run_worker(rx, max_pool, wtls, wdns, pin_ttl))
-            .map_err(|e| HttpError::config_error(format!("spawn worker: {e}")))?,
-        );
+        handles.push(std::thread::Builder::new().name(format!("cordis-http-{i}")).spawn(move || run_worker(rx, max_pool, wdns)).map_err(|e| HttpError::config_error(format!("spawn worker: {e}")))?);
         workers.push(tx);
       }
       Ok(Self {
@@ -3845,8 +3851,6 @@ mod transport_native {
         closed: AtomicBool::new(false),
         #[cfg(feature = "tls")]
         default_tls,
-        #[cfg(feature = "tls")]
-        default_tls_digest,
       })
     }
     fn worker_slot_for(&self, url: &Url, init: &FetchInit) -> usize {
@@ -3854,21 +3858,20 @@ mod transport_native {
       if n <= 1 {
         return 0;
       }
-      let mut h = blake3::Hasher::new();
-      if let Some(p) = &init.proxy {
-        h.update(b"proxy\xff");
-        hash_lower(&mut h, &p.host);
-        h.update(&p.port.to_le_bytes());
-      } else if url.host_str().is_none() {
+      if init.proxy.is_none() && url.host_str().is_none() {
         return self.next_worker_slot();
       }
-      hash_lower(&mut h, url.scheme());
-      h.update(&[0xff]);
-      if let Some(host) = url.host_str() {
-        hash_lower(&mut h, host);
+      let mut h = DefaultHasher::new();
+      if let Some(p) = &init.proxy {
+        p.host.to_ascii_lowercase().hash(&mut h);
+        p.port.hash(&mut h);
       }
-      h.update(&url.port_or_known_default().unwrap_or(0).to_le_bytes());
-      (u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap_or([0; 8])) as usize) % n
+      url.scheme().to_ascii_lowercase().hash(&mut h);
+      if let Some(host) = url.host_str() {
+        host.to_ascii_lowercase().hash(&mut h);
+      }
+      url.port_or_known_default().unwrap_or(0).hash(&mut h);
+      (h.finish() as usize) % n
     }
     fn initiate_shutdown(&self) -> Vec<JoinHandle<()>> {
       if !self.closed.swap(true, Ordering::AcqRel) {
@@ -3877,22 +3880,6 @@ mod transport_native {
         }
       }
       self.handles.lock().map_or_default(|mut g| std::mem::take(&mut *g))
-    }
-    #[cfg(feature = "tls")]
-    fn resolve_tls(&self, cfg: Option<&HttpTlsConfig>, pre: Option<&([u8; 32], Arc<RustlsClientConfig>)>) -> Result<(Arc<RustlsClientConfig>, Option<[u8; 32]>), HttpError> {
-      let Some(cfg) = cfg else {
-        return Ok((Arc::clone(&self.default_tls), None));
-      };
-      let dig = cfg.digest();
-      if dig == self.default_tls_digest {
-        return Ok((Arc::clone(&self.default_tls), None));
-      }
-      if let Some((pd, pc)) = pre
-        && *pd == dig
-      {
-        return Ok((Arc::clone(pc), Some(dig)));
-      }
-      Ok((cached_http_rustls_client_config(cfg)?, Some(dig)))
     }
   }
   impl Drop for NtexHttpTransport {
@@ -3920,9 +3907,12 @@ mod transport_native {
         return Box::pin(async move { Err(err) });
       }
       #[cfg(feature = "tls")]
-      let (tls, tls_digest): (TlsArg, Option<[u8; 32]>) = match self.resolve_tls(init.tls.as_deref(), init.resolved_tls.as_ref()) {
-        Ok(v) => v,
-        Err(e) => return Box::pin(async move { Err(e) }),
+      let (tls, tls_digest): (TlsArg, Option<[u8; 32]>) = match init.tls.as_deref() {
+        None => (Arc::clone(&self.default_tls), None),
+        Some(cfg) => match cached_http_rustls_client_config(cfg) {
+          Ok(built) => (built, Some(cfg.digest())),
+          Err(e) => return Box::pin(async move { Err(e) }),
+        },
       };
       #[cfg(not(feature = "tls"))]
       let (tls, tls_digest): (TlsArg, Option<[u8; 32]>) = {
@@ -3956,39 +3946,19 @@ mod transport_native {
 
   #[derive(Debug, Clone, PartialEq, Eq, Hash)]
   enum ClientPoolKey {
-    DirectTls([u8; 32], bool, bool, bool),
-    Proxy(bool, String, u16, Option<[u8; 32]>, bool, bool, bool, Option<[u8; 32]>),
+    Direct { tls: Option<[u8; 32]>, no_ka: bool, connect_to: Option<u64> },
+    Proxy { is_https: bool, host: String, port: u16, proxy_addr: Option<SocketAddr>, auth: Option<[u8; 32]>, bp: bool, no_ka: bool, connect_to: Option<u64>, tls: Option<[u8; 32]> },
   }
 
   #[derive(Clone)]
   struct WorkerEnv {
-    direct: [Client; 6],
     pool: Rc<RefCell<LruCache<ClientPoolKey, Client>>>,
-    pins: WorkerPinTable,
-    timeouts: WorkerTimeoutTable,
     dns: SsrfDnsCache,
   }
 
-  fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, default_tls: TlsArg, dns: SsrfDnsCache, pin_ttl: Duration) {
+  fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, dns: SsrfDnsCache) {
     ntex::rt::System::new("cordis-http", ntex::rt::DefaultRuntime).block_on(async move {
-      let pins = WorkerPinTable::new(pin_ttl);
-      let timeouts = WorkerTimeoutTable::new();
-      let mk =
-        |bp, lb, no_ka, tag| build_ntex_client(DirectConnector(PinCtx { pins: Some(pins.clone()), pinned: None, proxy_pinned: None, bp, lb }), &default_tls, tag, no_ka, None, Some(timeouts.clone()));
-      let env = WorkerEnv {
-        direct: [
-          mk(false, false, false, "cordis-http-direct"),
-          mk(false, false, true, "cordis-http-direct-noka"),
-          mk(true, false, false, "cordis-http-direct-ssrf"),
-          mk(true, false, true, "cordis-http-direct-ssrf-noka"),
-          mk(true, true, false, "cordis-http-direct-ssrf-lb"),
-          mk(true, true, true, "cordis-http-direct-ssrf-lb-noka"),
-        ],
-        pool: Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1)))),
-        pins,
-        timeouts,
-        dns,
-      };
+      let env = WorkerEnv { pool: Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1)))), dns };
       while let Some(cmd) = rx.recv().await {
         match cmd {
           WorkerCmd::Fetch { url, init, tls, tls_digest, reply } => {
@@ -3997,8 +3967,6 @@ mod transport_native {
           }
           WorkerCmd::Shutdown => {
             env.pool.borrow_mut().drain_all();
-            env.pins.clear();
-            env.timeouts.clear();
             break;
           }
         }
@@ -4009,7 +3977,7 @@ mod transport_native {
   fn validate_request_headers(headers: &HttpHeaders) -> Result<(), HttpError> {
     let (mut saw_te, mut saw_cl) = (false, false);
     for (k, v) in headers.iter() {
-      if !is_valid_http_token(k) || !is_valid_http_field_value(v) || (k == "host" && (v.is_empty() || v.bytes().any(|b| b <= 0x20 || b"/?#@".contains(&b)))) {
+      if !is_valid_http_token(k) || !super::is_valid_http_field_value(v) || (k == "host" && (v.is_empty() || v.bytes().any(|b| b <= 0x20 || b"/?#@".contains(&b)))) {
         return Err(HttpError::config_error(format!("invalid HTTP header '{k}'")));
       }
       if k == "transfer-encoding" {
@@ -4082,17 +4050,39 @@ mod transport_native {
     }
   }
 
-  struct ClientSelect<'a> {
-    url: &'a Url,
-    init: &'a FetchInit,
-    no_ka: bool,
-    pin_conflict: bool,
-    timeout_conflict: bool,
-    connect_timeout: Option<u64>,
-    resolved_pinned: Option<&'a [SocketAddr]>,
-    resolved_proxy_pinned: Option<&'a [SocketAddr]>,
-    tls: &'a TlsArg,
-    tls_digest: Option<[u8; 32]>,
+  fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKey, tls: &TlsArg) -> Client {
+    let mut pool = env.pool.borrow_mut();
+    if let Some(c) = pool.get(key) {
+      return c.clone();
+    }
+    let client = match (key, &init.proxy) {
+      (ClientPoolKey::Proxy { is_https: true, proxy_addr, no_ka, connect_to, .. }, Some(proxy)) => build_ntex_client(
+        ProxyConnectConnector {
+          host: proxy.host.clone(),
+          port: proxy.port,
+          proxy_addr: *proxy_addr,
+          auth: proxy.authorization.clone(),
+          sanitized: proxy.sanitized_url.clone(),
+          bp: init.block_private_ips,
+          tcp: TcpConnector::new(),
+        },
+        tls,
+        if *no_ka { "cordis-http-proxy-connect-noka" } else { "cordis-http-proxy-connect" },
+        *no_ka,
+        *connect_to,
+      ),
+      (ClientPoolKey::Proxy { is_https: false, proxy_addr, no_ka, connect_to, .. }, Some(proxy)) => Client::builder()
+        .connector(TimeoutConnector {
+          inner: HttpProxyConnector { host: proxy.host.clone(), port: proxy.port, proxy_addr: *proxy_addr, bp: init.block_private_ips, tcp: TcpConnector::new() },
+          timeout_ms: *connect_to,
+        })
+        .build(client_shared_cfg(if *no_ka { "cordis-http-proxy-http-noka" } else { "cordis-http-proxy-http" }, *no_ka)),
+      (ClientPoolKey::Direct { no_ka, connect_to, .. }, _) | (ClientPoolKey::Proxy { no_ka, connect_to, .. }, None) => {
+        build_ntex_client(TcpConnector::new(), tls, if *no_ka { "cordis-http-direct-noka" } else { "cordis-http-direct" }, *no_ka, *connect_to)
+      }
+    };
+    pool.insert(key.clone(), client.clone());
+    client
   }
 
   async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsArg, tls_digest: Option<[u8; 32]>, reply: oneshot::Sender<Result<HttpResponse, HttpError>>) {
@@ -4104,16 +4094,18 @@ mod transport_native {
         return Err(abort_reason_to_error(sig.reason().unwrap_or_else(|| "request aborted".into()), &init.method, &url_str));
       }
       let resolved_pinned = validate_ssrf_target(&env.dns, &url, init.pinned_addrs.as_deref(), init.block_private_ips, init.allow_loopback).await?;
-      let resolved_proxy_pinned = if init.block_private_ips
+      if resolved_pinned.as_ref().is_some_and(Vec::is_empty) {
+        return Err(net_err(&init.method, &url_str, "no addresses"));
+      }
+      let resolved_proxy_addr = if init.block_private_ips
         && let Some(proxy) = &init.proxy
       {
-        Some(
-          env
-            .dns
-            .resolve_host_port_with_loopback(&proxy.host, proxy.port, init.allow_loopback)
-            .await
-            .map_err(|e| HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} proxy {}", e.sanitized_reason())))?,
-        )
+        let addrs = env
+          .dns
+          .resolve_host_port_with_loopback(&proxy.host, proxy.port, init.allow_loopback)
+          .await
+          .map_err(|e| HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} proxy {}", e.sanitized_reason())))?;
+        addrs.into_iter().next()
       } else {
         None
       };
@@ -4122,52 +4114,32 @@ mod transport_native {
       let wants_close = init.keep_alive == Some(false) || init.headers.get_all("connection").iter().any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
       let is_https = url.scheme().eq_ignore_ascii_case("https");
       let no_ka = wants_close || (init.proxy.is_some() && !is_https && !init.body.is_replayable());
-      let target_port = url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 });
-      let (_pin_guard, pin_conflict) = if (init.proxy.is_none() || init.block_private_ips)
-        && let Some(host) = url.host_str()
-      {
-        let key = PinKey::new(host, target_port, init.block_private_ips, init.allow_loopback, false);
-        match resolved_pinned.as_ref() {
-          Some(addrs) => env.pins.acquire(key, addrs.clone(), !no_ka).map_or((None, true), |g| (Some(g), false)),
-          None => env.pins.acquire_unpinned(key, !no_ka).map_or((None, true), |g| (Some(g), false)),
-        }
-      } else {
-        (None, false)
-      };
-      let (_proxy_pin_guard, proxy_pin_conflict) = if let (Some(proxy), Some(addrs)) = (init.proxy.as_ref(), resolved_proxy_pinned.as_ref()) {
-        let key = PinKey::new(&proxy.host, proxy.port, init.block_private_ips, init.allow_loopback, true);
-        env.pins.acquire(key, addrs.clone(), !no_ka).map_or((None, true), |g| (Some(g), false))
-      } else {
-        (None, false)
-      };
       let connect_timeout = init.connect_timeout.filter(|&ms| ms > 0).or_else(|| init.headers_timeout.filter(|&ms| ms > 0));
-      let (timeout_guard, timeout_conflict) = if let Some(host) = url.host_str() {
-        env.timeouts.acquire(TimeoutKey::new(host, target_port), connect_timeout, PartialEq::eq).map_or((None, true), |g| (Some(g), false))
-      } else {
-        (None, false)
-      };
-      let (client, pool_key) = select_client(
-        &env,
-        &ClientSelect {
-          url: &url,
-          init: &init,
+      let pool_key = match &init.proxy {
+        Some(proxy) => ClientPoolKey::Proxy {
+          is_https,
+          host: proxy.host.to_ascii_lowercase(),
+          port: proxy.port,
+          proxy_addr: resolved_proxy_addr,
+          auth: proxy.auth_digest(),
+          bp: init.block_private_ips,
           no_ka,
-          pin_conflict: pin_conflict || proxy_pin_conflict,
-          timeout_conflict,
-          connect_timeout,
-          resolved_pinned: resolved_pinned.as_deref(),
-          resolved_proxy_pinned: resolved_proxy_pinned.as_deref(),
-          tls: &tls,
-          tls_digest,
+          connect_to: connect_timeout,
+          tls: is_https.then_some(tls_digest).flatten(),
         },
-      );
+        None => ClientPoolKey::Direct { tls: tls_digest, no_ka, connect_to: connect_timeout },
+      };
+      let client = get_or_build_client(&env, &init, &pool_key, &tls);
       let proxy_auth = init.proxy.as_ref().filter(|_| !is_https && !init.headers.contains("proxy-authorization")).and_then(|p| p.authorization.clone());
       let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
       let can_retry_stale = matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE) && init.body.is_replayable() && !wants_close && !is_https;
       let add_close = init.keep_alive == Some(false) && !init.headers.contains("connection");
 
-      let send_once = |body: RequestBody| {
+      let send_once = |body: RequestBody, addr: Option<SocketAddr>| {
         let mut req = client.request(method.clone(), url.as_str());
+        if let Some(a) = addr {
+          req = req.address(a);
+        }
         for (k, v) in init.headers.iter() {
           req = req.header(k, v);
         }
@@ -4189,14 +4161,29 @@ mod transport_native {
         }
       };
 
-      let first_body = if can_retry_stale { init.body.clone() } else { std::mem::take(&mut init.body) };
-      let to_spec = req_timeout.map(|ms| (Duration::from_millis(ms), ms));
-      let send_res = match run_with_timeout_and_abort(send_once(first_body), to_spec, init.signal.as_ref(), &init.method, &url_str).await {
-        Ok(Err(e)) if can_retry_stale && is_stale_disconnect(&e) => run_with_timeout_and_abort(send_once(std::mem::take(&mut init.body)), to_spec, init.signal.as_ref(), &init.method, &url_str).await,
-        other => other,
+      let target_addrs: Vec<Option<SocketAddr>> = match resolved_pinned {
+        Some(addrs) => addrs.into_iter().map(Some).collect(),
+        None => vec![None],
       };
-      let resp = send_res?.map_err(|e| map_client_err(&e, &init, &url_str, req_timeout, connect_timeout))?;
-      drop(timeout_guard);
+      let to_spec = req_timeout.map(|ms| (Duration::from_millis(ms), ms));
+      let mut last_res = None;
+      for (idx, addr) in target_addrs.iter().copied().enumerate() {
+        let is_last = idx + 1 == target_addrs.len();
+        let attempt_body = if !is_last || can_retry_stale { init.body.try_clone_replayable().unwrap_or_else(|| std::mem::take(&mut init.body)) } else { std::mem::take(&mut init.body) };
+        let res = match run_with_timeout_and_abort(send_once(attempt_body, addr), to_spec, init.signal.as_ref(), &init.method, &url_str).await {
+          Ok(Err(e)) if can_retry_stale && is_stale_disconnect(&e) => {
+            let retry_body = init.body.try_clone_replayable().unwrap_or_else(|| std::mem::take(&mut init.body));
+            run_with_timeout_and_abort(send_once(retry_body, addr), to_spec, init.signal.as_ref(), &init.method, &url_str).await
+          }
+          other => other,
+        };
+        let try_next = !is_last && init.body.is_replayable() && matches!(&res, Ok(Err(e)) if matches!(&**e, ClientError::Connect(_)));
+        last_res = Some(res);
+        if !try_next {
+          break;
+        }
+      }
+      let resp = last_res.expect("at least one attempt")?.map_err(|e| map_client_err(&e, &init, &url_str, req_timeout, connect_timeout))?;
 
       if resp.headers().get_all(TRANSFER_ENCODING).any(|v| !v.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("chunked"))) {
         return Err(net_err(&init.method, &url_str, "unsupported Transfer-Encoding header"));
@@ -4208,10 +4195,8 @@ mod transport_native {
         }
       }
       let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or("").to_owned());
-      if (status == 101 || resp_headers.get_all("connection").iter().any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))))
-        && let Some(key) = pool_key
-      {
-        env.pool.borrow_mut().remove(&key);
+      if status == 101 || resp_headers.get_all("connection").iter().any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))) {
+        env.pool.borrow_mut().remove(&pool_key);
       }
       if init.redirect == RedirectMode::Follow
         && matches!(status, 301 | 302 | 303 | 307 | 308)
@@ -4283,64 +4268,6 @@ mod transport_native {
         _ => break,
       }
     }
-  }
-
-  fn select_client(env: &WorkerEnv, s: &ClientSelect<'_>) -> (Client, Option<ClientPoolKey>) {
-    let (bp, lb) = (s.init.block_private_ips, s.init.block_private_ips && s.init.allow_loopback);
-    let pool_get = |key: ClientPoolKey, build: &mut dyn FnMut() -> Client| -> (Client, Option<ClientPoolKey>) {
-      let mut p = env.pool.borrow_mut();
-      if let Some(c) = p.get(&key) {
-        return (c.clone(), Some(key));
-      }
-      let c = build();
-      p.insert(key.clone(), c.clone());
-      (c, Some(key))
-    };
-    if let Some(proxy) = &s.init.proxy {
-      let is_https = s.url.scheme().eq_ignore_ascii_case("https");
-      let mk = |table, pinned, proxy_pinned, tag, fixed_to, to_table: Option<WorkerTimeoutTable>| {
-        let pctx = PinCtx { pins: table, pinned, proxy_pinned, bp, lb };
-        if is_https {
-          build_ntex_client(ProxyConnectConnector(proxy.host.clone(), proxy.port, proxy.authorization.clone(), proxy.sanitized_url.clone(), pctx), s.tls, tag, s.no_ka, fixed_to, to_table)
-        } else {
-          Client::builder()
-            .connector(TimeoutConnector { inner: HttpProxyConnector(proxy.host.clone(), proxy.port, pctx), fixed_ms: fixed_to, timeouts: to_table })
-            .build(client_shared_cfg(tag, s.no_ka))
-        }
-      };
-      if (s.pin_conflict && bp) || s.timeout_conflict {
-        return (mk(None, s.resolved_pinned.map(<[SocketAddr]>::to_vec), s.resolved_proxy_pinned.map(<[SocketAddr]>::to_vec), "cordis-http-proxy-conflict", s.connect_timeout, None), None);
-      }
-      let key = ClientPoolKey::Proxy(is_https, proxy.host.to_ascii_lowercase(), proxy.port, proxy.auth_digest(), bp, lb, s.no_ka, is_https.then_some(s.tls_digest).flatten());
-      let tag = match (is_https, s.no_ka) {
-        (true, false) => "cordis-http-proxy-connect",
-        (true, true) => "cordis-http-proxy-connect-noka",
-        (false, false) => "cordis-http-proxy-http",
-        (false, true) => "cordis-http-proxy-http-noka",
-      };
-      return pool_get(key, &mut || mk(Some(env.pins.clone()), None, None, tag, None, Some(env.timeouts.clone())));
-    }
-    if s.pin_conflict || s.timeout_conflict {
-      return (
-        build_ntex_client(
-          DirectConnector(PinCtx { pins: None, pinned: s.resolved_pinned.map(<[SocketAddr]>::to_vec), proxy_pinned: None, bp, lb }),
-          s.tls,
-          "cordis-http-direct-conflict",
-          s.no_ka,
-          s.connect_timeout,
-          None,
-        ),
-        None,
-      );
-    }
-    let Some(digest) = s.tls_digest else {
-      let idx = if !bp { s.no_ka as usize } else { 2 + (lb as usize) * 2 + s.no_ka as usize };
-      return (env.direct[idx].clone(), None);
-    };
-    let tag = if s.no_ka { "cordis-http-direct-tls-noka" } else { "cordis-http-direct-tls" };
-    pool_get(ClientPoolKey::DirectTls(digest, bp, lb, s.no_ka), &mut || {
-      build_ntex_client(DirectConnector(PinCtx { pins: Some(env.pins.clone()), pinned: None, proxy_pinned: None, bp, lb }), s.tls, tag, s.no_ka, None, Some(env.timeouts.clone()))
-    })
   }
 
   async fn run_with_timeout_and_abort<F: Future<Output = T>, T>(fut: F, to_spec: Option<(Duration, u64)>, sig: Option<&AbortSignal>, m: &str, u: &str) -> Result<T, HttpError> {

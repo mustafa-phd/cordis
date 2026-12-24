@@ -7,12 +7,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cordis_core::Context;
-use cordis_fs::{BoxFuture as FsBoxFuture, Capabilities, Fs, FsProvider, FsResult, OpContext, ReadOptions, ReadResult, SupportedOps};
+#[cfg(feature = "file-url")]
+use cordis_fs::{BoxFuture as FsBoxFuture, Capabilities, FsProvider, FsResult, OpContext, ReadOptions, ReadResult, SupportedOps};
 use cordis_http::{FetchInit, Http, HttpConfig, HttpError, HttpErrorCode, NtexHttpTransport, NtexTransportConfig, ProxyConfig, SSRF_BLOCKED_PREFIX};
+#[cfg(feature = "file-url")]
 use futures_util::stream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Notify, oneshot};
+use tokio::sync::Notify;
+#[cfg(feature = "file-url")]
+use tokio::sync::{Mutex, oneshot};
 
 static TEMP_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -51,7 +55,7 @@ pub fn http_with_base(base_url: String) -> (Context, Http) {
 pub fn single_worker_http(cfg: HttpConfig) -> (Context, Http) {
   let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
   let ctx = Context::new();
-  let http = Http::register_with(&ctx, cfg, Arc::new(Fs::new()), transport).unwrap();
+  let http = Http::register_with_transport(&ctx, cfg, transport).unwrap();
   (ctx, http)
 }
 
@@ -70,16 +74,19 @@ pub fn assert_ssrf_blocked(err: &HttpError) {
   assert!(err.message().contains(SSRF_BLOCKED_PREFIX), "expected SSRF blocked message, got: {}", err.message());
 }
 
+#[cfg(feature = "file-url")]
 pub struct GatedReadFs {
   first: Vec<u8>,
   second: Vec<u8>,
   release_second: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
 }
+#[cfg(feature = "file-url")]
 impl GatedReadFs {
   pub fn new(first: impl Into<Vec<u8>>, second: impl Into<Vec<u8>>, release_second: oneshot::Receiver<()>) -> Self {
     Self { first: first.into(), second: second.into(), release_second: Arc::new(Mutex::new(Some(release_second))) }
   }
 }
+#[cfg(feature = "file-url")]
 impl FsProvider for GatedReadFs {
   fn capabilities(&self) -> Capabilities {
     Capabilities::default()

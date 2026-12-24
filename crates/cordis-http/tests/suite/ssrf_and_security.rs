@@ -4,10 +4,13 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use cordis_core::Context;
+#[cfg(feature = "file-url")]
 use cordis_fs::{Fs, FsProvider, LocalFs};
+#[cfg(feature = "file-url")]
+use cordis_http::handle_file_url;
 use cordis_http::{
   DnsCacheConfig, FetchInit, Http, HttpConfig, HttpErrorCode, HttpTransport, NtexHttpTransport, NtexTransportConfig, RedirectMode, RequestConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, SsrfError,
-  handle_data_url, handle_file_url,
+  handle_data_url,
 };
 use url::Url;
 
@@ -98,7 +101,8 @@ async fn pinned_direct_isolates_same_hostname_across_ip_sets_and_fails_closed() 
   assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(Some(vec![srv_a.addr()]), false, false, None)).await, "server-a");
 
   assert_eq!((srv_a.accepted_conns(), srv_a.total_reqs.load(Ordering::SeqCst)), (1, 4));
-  assert_eq!((srv_b.accepted_conns(), srv_b.total_reqs.load(Ordering::SeqCst)), (3, 3));
+  // Native ntex (authority, SocketAddr) pooling isolates srv_b from srv_a while still pooling srv_b's keep-alive socket.
+  assert_eq!((srv_b.accepted_conns(), srv_b.total_reqs.load(Ordering::SeqCst)), (1, 3));
 
   let empty_err = transport.fetch(url.clone(), direct_fetch_init(Some(Vec::new()), false, false, None)).await.expect_err("empty pinned_addrs must fail closed");
   assert_eq!(empty_err.code(), Some(HttpErrorCode::NetworkError));
@@ -312,12 +316,17 @@ async fn direct_allow_loopback_permits_loopback_blocks_private_and_isolates_pool
 #[tokio::test]
 async fn block_private_ips_rejects_file_data_and_non_http_schemes() {
   let _tls_guard = tls_cache_read_guard().await;
-  let (_tmp_dir, canary_path, canary_secret) = write_canary_file("canary.txt");
+  let (_tmp_dir, canary_path, _canary_secret) = write_canary_file("canary.txt");
   let (file_url, upper_file_url) = (format!("file://{}", canary_path.display()), format!("FILE://{}", canary_path.display()));
 
-  let (ctx, fs) = (Context::new(), Fs::new());
-  let _mount = fs.mount("file://", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
-  ctx.provide(Arc::new(fs.clone())).unwrap();
+  let ctx = Context::new();
+  #[cfg(feature = "file-url")]
+  let (fs, _mount) = {
+    let fs = Fs::new();
+    let mount = fs.mount("file://", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
+    ctx.provide(Arc::new(fs.clone())).unwrap();
+    (fs, mount)
+  };
 
   let http_default = Http::register(&ctx, HttpConfig::default()).unwrap();
   for url in [file_url.as_str(), upper_file_url.as_str(), "data:text/plain,hello", "ftp://example.com/resource.txt"] {
@@ -333,10 +342,12 @@ async fn block_private_ips_rejects_file_data_and_non_http_schemes() {
     i.method = "GET".to_owned();
     i.block_private_ips = true;
   });
+  #[cfg(feature = "file-url")]
   assert_ssrf_blocked(&handle_file_url(&Url::parse(&file_url).unwrap(), &blocked_init, &fs).await.expect_err("direct handle_file_url must reject when block_private_ips=true"));
   assert_ssrf_blocked(&handle_data_url(&Url::parse("data:text/plain,secret").unwrap(), &blocked_init).expect_err("direct handle_data_url must reject when block_private_ips=true"));
 
-  assert_eq!(http_default.get(&file_url).send().await.expect("file:// must succeed when block_private_ips=false").text().await.unwrap(), canary_secret);
+  #[cfg(feature = "file-url")]
+  assert_eq!(http_default.get(&file_url).send().await.expect("file:// must succeed when block_private_ips=false").text().await.unwrap(), _canary_secret);
   assert_eq!(http_default.get("data:text/plain,allowed").send().await.expect("data: must succeed when block_private_ips=false").text().await.unwrap(), "allowed");
 }
 
@@ -346,9 +357,14 @@ async fn block_private_ips_rejects_redirects_to_file_and_data_schemes() {
   let (_tmp_dir, canary_path, _) = write_canary_file("redirect-canary.txt");
   let file_url = format!("file://{}", canary_path.display());
 
-  let (ctx, fs) = (Context::new(), Fs::new());
-  let _mount = fs.mount("file://", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
-  ctx.provide(Arc::new(fs)).unwrap();
+  let ctx = Context::new();
+  #[cfg(feature = "file-url")]
+  let _mount = {
+    let fs = Fs::new();
+    let mount = fs.mount("file://", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
+    ctx.provide(Arc::new(fs)).unwrap();
+    mount
+  };
   let http = Http::register(&ctx, HttpConfig { block_private_ips: Some(true), allow_loopback: Some(true), ..HttpConfig::default() }).unwrap();
 
   for target in [file_url.as_str(), "data:text/plain,redirected"] {
@@ -633,7 +649,7 @@ async fn end_to_end_http_fetch_rejects_two_phase_dns_rebinding_to_local_listener
   let tcfg = tcfg.tls(cordis_http::HttpTlsConfig::default());
   let transport = Arc::new(NtexHttpTransport::with_config(tcfg).expect("build transport with custom SsrfDnsCache"));
   let ctx = Context::new();
-  let http = Http::register_with(&ctx, HttpConfig::default(), Arc::new(Fs::new()), transport).unwrap();
+  let http = Http::register_with_transport(&ctx, HttpConfig::default(), transport).unwrap();
 
   phase.store(1, Ordering::SeqCst);
 
@@ -651,7 +667,6 @@ mod tls_downgrade {
   use std::sync::{Arc, Mutex};
 
   use cordis_core::Context;
-  use cordis_fs::Fs;
   use cordis_http::{Http, HttpConfig, HttpTlsConfig, NtexHttpTransport, NtexTransportConfig, RedirectMode};
 
   use crate::common::spawn_http_server;
@@ -722,7 +737,7 @@ mod tls_downgrade {
     let tls = HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes());
     let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().tls(tls)).expect("build transport"));
     let ctx = Context::new();
-    let http = Http::register_with(&ctx, HttpConfig::default(), Arc::new(Fs::new()), transport).unwrap();
+    let http = Http::register_with_transport(&ctx, HttpConfig::default(), transport).unwrap();
 
     let resp = http
       .get(format!("https://127.0.0.1:{tls_port}/downgrade"))
@@ -786,7 +801,7 @@ async fn direct_ssrf_pins_validated_socket_addr_without_second_dns_lookup() {
   let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).dns_cache(dns_cache)).unwrap());
   let ctx = Context::new();
   let http_cfg = HttpConfig { block_private_ips: Some(true), allow_loopback: Some(true), ..HttpConfig::default() };
-  let http = Http::register_with(&ctx, http_cfg, Arc::new(Fs::new()), transport).unwrap();
+  let http = Http::register_with_transport(&ctx, http_cfg, transport).unwrap();
 
   let url = format!("http://pinned-direct.nonexistent.invalid:{}/ok", srv.port());
   let body = http.get(url).send().await.unwrap().text().await.unwrap();
@@ -946,23 +961,23 @@ async fn worker_pin_table_expires_stale_binding_after_ttl_and_respects_active_re
   }
   assert_eq!((srv_a.accepted_conns(), srv_a_reqs.load(Ordering::SeqCst)), (1, 2));
 
-  // 2. While TTL is fresh, rotated IP (server B) conflicts and uses unpooled dedicated connections
-  //    without refreshing the stale binding's last_used timestamp.
+  // 2. With native ntex (authority, SocketAddr) pooling, rotated IP (server B) immediately
+  //    pools on its own isolated keep-alive connection without conflicting with server A.
   for _ in 0..2 {
     assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await, "server-b");
   }
-  assert_eq!((srv_b.accepted_conns(), srv_b.total_reqs.load(Ordering::SeqCst)), (2, 2));
+  assert_eq!((srv_b.accepted_conns(), srv_b.total_reqs.load(Ordering::SeqCst)), (1, 2));
 
-  // 3. After TTL elapses with no active requests on server A, server B takes over the pooled binding.
+  // 3. After TTL elapses, server B continues reusing its pooled keep-alive connection.
   tokio::time::sleep(pin_ttl + Duration::from_millis(40)).await;
   for _ in 0..3 {
     assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await, "server-b");
   }
   assert_eq!(srv_b.total_reqs.load(Ordering::SeqCst), 5);
-  assert_eq!(srv_b.accepted_conns(), 3, "rotated IP must resume shared keep-alive pooling once stale binding expires");
+  assert_eq!(srv_b.accepted_conns(), 1, "rotated IP must reuse shared keep-alive pooling");
   transport.close();
 
-  // 4. Active in-flight request on old IP blocks binding replacement even after TTL elapses.
+  // 4. Active in-flight request on old IP stays isolated while new IP (srv_c) pools independently.
   let entered = Arc::new(Notify::new());
   let release = Arc::new(Notify::new());
   let (entered_srv, release_srv) = (Arc::clone(&entered), Arc::clone(&release));
@@ -992,21 +1007,21 @@ async fn worker_pin_table_expires_stale_binding_after_ttl_and_respects_active_re
   tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.expect("in-flight request must reach old server");
   tokio::time::sleep(short_ttl + Duration::from_millis(30)).await;
 
-  // Even though short_ttl elapsed, active request on srv_slow must keep srv_c unpooled.
+  // srv_c routes to its own (authority, addr) pool entry concurrently with srv_slow.
   for _ in 0..2 {
     assert_eq!(fetch_text(&transport_active, active_url.clone(), direct_fetch_init(Some(vec![srv_c.addr()]), false, false, Some(true))).await, "server-c");
   }
-  assert_eq!((srv_c.accepted_conns(), srv_c.total_reqs.load(Ordering::SeqCst)), (2, 2));
+  assert_eq!((srv_c.accepted_conns(), srv_c.total_reqs.load(Ordering::SeqCst)), (1, 2));
 
   release.notify_one();
   assert_eq!(in_flight.await.unwrap(), "slow-old");
 
-  // Once the active request finishes and TTL has elapsed, srv_c resumes shared keep-alive pooling.
+  // Subsequent requests to srv_c continue reusing its pooled keep-alive connection.
   for _ in 0..2 {
     assert_eq!(fetch_text(&transport_active, active_url.clone(), direct_fetch_init(Some(vec![srv_c.addr()]), false, false, Some(true))).await, "server-c");
   }
   assert_eq!(srv_c.total_reqs.load(Ordering::SeqCst), 4);
-  assert_eq!(srv_c.accepted_conns(), 3, "shared pooling must resume once active request completes and TTL elapsed");
+  assert_eq!(srv_c.accepted_conns(), 1, "shared pooling must keep reusing srv_c connection");
   transport_active.close();
 }
 

@@ -518,7 +518,6 @@ mod mtls {
   use std::time::Duration;
 
   use cordis_core::Context;
-  use cordis_fs::Fs;
   use cordis_http::{
     ClientIdentity, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, NtexHttpTransport, NtexTransportConfig, RequestConfig, build_rustls_client_config, from_postcard_bytes, pq_crypto_provider,
     to_postcard_bytes, validate_http_config,
@@ -639,7 +638,7 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
 
   fn make_http_with_tls(ctx: &Context, tls: HttpTlsConfig) -> Http {
     let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().tls(tls)).expect("build transport"));
-    Http::register_with(ctx, HttpConfig::default(), Arc::new(Fs::new()), transport).unwrap()
+    Http::register_with_transport(ctx, HttpConfig::default(), transport).unwrap()
   }
 
   #[tokio::test]
@@ -793,7 +792,6 @@ mod tls_propagation {
   use std::sync::atomic::Ordering;
 
   use cordis_core::Context;
-  use cordis_fs::Fs;
   use cordis_http::{
     ClientIdentity, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, NtexHttpTransport, NtexTransportConfig, RedirectMode, RequestConfig, RetryConfig, cached_http_rustls_client_config,
     validate_http_config, validated_tls_cache_builds,
@@ -808,7 +806,7 @@ mod tls_propagation {
   fn register_with_workers(workers: usize) -> (Context, Arc<NtexHttpTransport>, Http) {
     let ctx = Context::new();
     let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(workers)).unwrap());
-    let root = Http::register_with(&ctx, HttpConfig::default(), Arc::new(Fs::new()), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>).unwrap();
+    let root = Http::register_with_transport(&ctx, HttpConfig::default(), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>).unwrap();
     (ctx, transport, root)
   }
 
@@ -1061,7 +1059,6 @@ mod h2_client {
   use std::time::Duration;
 
   use cordis_core::Context;
-  use cordis_fs::Fs;
   use cordis_http::{AbortController, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, NtexHttpTransport, NtexTransportConfig, build_rustls_client_config, pq_crypto_provider};
   use ntex::SharedCfg;
   use ntex::http::{HttpServiceConfig, StatusCode, Version};
@@ -1205,7 +1202,7 @@ mod h2_client {
 
   fn make_http(ctx: &Context, workers: usize, tls: HttpTlsConfig) -> Http {
     let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(workers).pool_limit(16).tls(tls)).expect("build NtexHttpTransport"));
-    Http::register_with(ctx, HttpConfig::default(), Arc::new(Fs::new()), transport).expect("register Http")
+    Http::register_with_transport(ctx, HttpConfig::default(), transport).expect("register Http")
   }
 
   #[tokio::test]
