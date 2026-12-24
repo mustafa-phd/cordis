@@ -764,6 +764,7 @@ async fn direct_ssrf_pins_validated_socket_addr_without_second_dns_lookup() {
   use std::sync::atomic::{AtomicUsize, Ordering};
   use tokio::io::AsyncWriteExt;
 
+  let _tls_guard = tls_cache_read_guard().await;
   let srv = spawn_raw_server(|mut sock| async move {
     let mut leftover = Vec::new();
     if let Some((_req_line, headers, _body)) = read_http_request(&mut sock, &mut leftover).await {
@@ -1007,4 +1008,39 @@ async fn worker_pin_table_expires_stale_binding_after_ttl_and_respects_active_re
   assert_eq!(srv_c.total_reqs.load(Ordering::SeqCst), 4);
   assert_eq!(srv_c.accepted_conns(), 3, "shared pooling must resume once active request completes and TTL elapsed");
   transport_active.close();
+}
+
+#[test]
+fn ip_range_ipv4_mapped_v6_and_network_parse_negative_boundaries() {
+  use cordis_http::{IpRange, split_host_port};
+
+  // IPv4-mapped IPv6 CIDR with prefix < 96 stays in IPv6 space and must match IPv4-mapped IPv6 inputs.
+  let mapped_v6_80 = IpRange::parse("::ffff:10.0.0.0/80").expect("valid /80 IPv4-mapped IPv6 CIDR");
+  assert!(mapped_v6_80.contains("::ffff:10.0.0.1".parse().unwrap()));
+  assert!(!mapped_v6_80.contains("2001:db8::1".parse().unwrap()));
+  assert!(!mapped_v6_80.contains("0:0:0:0:1::1".parse().unwrap()));
+  assert!(!mapped_v6_80.contains("10.0.0.1".parse().unwrap()));
+
+  // IPv4-mapped IPv6 CIDRs with prefix 96..=128 normalize to IPv4 and match both IPv4 and IPv4-mapped IPv6 inputs.
+  let mapped_v6_96 = IpRange::parse("::ffff:10.0.0.0/96").expect("valid /96 IPv4-mapped IPv6 CIDR");
+  assert!(mapped_v6_96.contains("10.0.0.1".parse().unwrap()));
+  assert!(mapped_v6_96.contains("::ffff:10.0.0.1".parse().unwrap()));
+  assert!(!mapped_v6_96.contains("::1".parse().unwrap()));
+
+  let mapped_v6_104 = IpRange::parse("::ffff:10.0.0.0/104").expect("valid /104 IPv4-mapped IPv6 CIDR");
+  assert!(mapped_v6_104.contains("10.0.0.1".parse().unwrap()));
+  assert!(mapped_v6_104.contains("::ffff:10.0.0.1".parse().unwrap()));
+  assert!(!mapped_v6_104.contains("11.0.0.1".parse().unwrap()));
+  assert!(!mapped_v6_104.contains("::ffff:11.0.0.1".parse().unwrap()));
+
+  let mapped_v6_128 = IpRange::parse("::ffff:10.0.0.1/128").expect("valid /128 IPv4-mapped IPv6 CIDR");
+  assert!(mapped_v6_128.contains("10.0.0.1".parse().unwrap()));
+  assert!(mapped_v6_128.contains("::ffff:10.0.0.1".parse().unwrap()));
+  assert!(!mapped_v6_128.contains("10.0.0.2".parse().unwrap()));
+  assert!(!mapped_v6_128.contains("::ffff:10.0.0.2".parse().unwrap()));
+
+  // Invalid CIDR prefixes and out-of-range port boundaries return None.
+  assert!(IpRange::parse("10.0.0.0/33").is_none());
+  assert!(IpRange::parse("::1/129").is_none());
+  assert!(split_host_port("host:65536").is_none());
 }
