@@ -3571,8 +3571,17 @@ pub mod memory {
             if target.starts_with('/') {
               cur.clear();
             }
-            let q = queue.get_or_insert_with(|| segs[idx..].iter().cloned().collect());
-            target.split('/').filter(|s| !s.is_empty() && *s != ".").rev().for_each(|p| q.push_front(p.to_owned()));
+            let pending = queue.get_or_insert_with(|| segs[idx..].iter().cloned().collect());
+            let max_queue = q.max_depth.saturating_mul(4);
+            let mut added = 0usize;
+            for p in target.split('/').filter(|s| !s.is_empty() && *s != ".") {
+              ensure(p == ".." || p.len() <= q.max_seg, || inv(url, "segment too long"))?;
+              added += 1;
+              ensure(pending.len().saturating_add(added) <= max_queue, || inv(url, "path too deep"))?;
+            }
+            for p in target.split('/').filter(|s| !s.is_empty() && *s != ".").rev() {
+              pending.push_front(p.to_owned());
+            }
           }
           Some(n) if !is_last && !n.is_dir() => return Err(not_dir(url)),
           Some(_) => {}
@@ -3762,6 +3771,7 @@ pub mod memory {
     pub const DEFAULT_MAX_ENTRIES: usize = 65_536;
     pub const DEFAULT_MAX_SEGMENT_BYTES: usize = 255;
     pub const DEFAULT_MAX_PATH_DEPTH: usize = 64;
+    pub const MAX_SYMLINK_TARGET_BYTES: usize = 4096;
     pub const FULL_CAPABILITIES: Capabilities = Capabilities {
       range: Some(RangeCapability::Signed),
       atomic: true,
@@ -4043,6 +4053,7 @@ pub mod memory {
       self.write_op(link, |loc, st| {
         check_file_loc(&loc, false)?;
         ensure(!target.is_empty(), || inv(&loc.url, "empty symlink target"))?;
+        ensure(target.len() <= Self::MAX_SYMLINK_TARGET_BYTES, || inv(&loc.url, "symlink target too long"))?;
         let now = now_millis();
         st.root_mut(&loc.root, now);
         let segs = st.resolve_segs(&loc, NO_FOLLOW_MISS, self.quotas)?;

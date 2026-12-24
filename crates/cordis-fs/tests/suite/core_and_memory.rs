@@ -3305,4 +3305,59 @@ mod memory {
     assert!(globbed.contains(&"src/a/keep.rs".to_owned()) && globbed.contains(&"lib/b/mod.rs".to_owned()) && globbed.contains(&"src/日本語/テスト.rs".to_owned()));
     assert_eq!(globbed.iter().filter(|p| p.starts_with("pkg")).count(), 5);
   }
+
+  #[tokio::test]
+  async fn memory_fs_symlink_target_length_and_segment_queue_expansion_caps() {
+    let fs = Fs::with_base_url("memory:///").unwrap();
+    let mem = Arc::new(MemoryFs::new().with_max_total_bytes(64 * 1024));
+    fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>).unwrap().detach();
+    fs.mkdir("sub/nested", MkdirOptions { recursive: true }).await.unwrap();
+    fs.write_file("target.txt", "ok", WriteOptions::default()).await.unwrap();
+
+    // 1. Oversized symlink targets (> MAX_SYMLINK_TARGET_BYTES) are rejected without mutating state
+    let just_over = "a".repeat(MemoryFs::MAX_SYMLINK_TARGET_BYTES + 1);
+    let err = assert_err(fs.symlink(just_over, "too_long").await, FsErrorCode::InvalidPath);
+    assert!(err.message.contains("symlink target too long"), "unexpected error: {err}");
+    assert!(!fs.exists("too_long").await.unwrap());
+
+    let huge_target = "a/".repeat(512 * 1024); // 1 MiB
+    let err = assert_err(fs.symlink(huge_target, "huge_link").await, FsErrorCode::InvalidPath);
+    assert!(err.message.contains("symlink target too long"), "unexpected error: {err}");
+    assert!(!fs.exists("huge_link").await.unwrap());
+
+    // 2. Exact boundary target length (MAX_SYMLINK_TARGET_BYTES) is accepted by symlink/read_link
+    let exact_boundary = "b/".repeat(MemoryFs::MAX_SYMLINK_TARGET_BYTES / 2);
+    assert_eq!(exact_boundary.len(), MemoryFs::MAX_SYMLINK_TARGET_BYTES);
+    fs.symlink(exact_boundary.clone(), "exact_link").await.unwrap();
+    assert_eq!(fs.read_link("exact_link").await.unwrap(), exact_boundary);
+    // Resolving a separator-flooded 2048-segment symlink fails cleanly before unbounded queue expansion
+    let err = assert_err(fs.stat("exact_link", StatOptions::default()).await, FsErrorCode::InvalidPath);
+    assert!(err.message.contains("path too deep"), "unexpected error: {err}");
+    assert_err(fs.realpath("exact_link").await, FsErrorCode::InvalidPath);
+
+    // 3. Parent-traversal flood ("../" * 1300) never increases cur.len() but is bounded before queue push
+    let parent_flood = "../".repeat(1300);
+    assert!(parent_flood.len() <= MemoryFs::MAX_SYMLINK_TARGET_BYTES);
+    fs.symlink(parent_flood, "parent_flood").await.unwrap();
+    let err = assert_err(fs.stat("parent_flood", StatOptions::default()).await, FsErrorCode::InvalidPath);
+    assert!(err.message.contains("path too deep"), "unexpected error: {err}");
+
+    // 4. Oversized single segment inside a short symlink target is rejected before queue push
+    let long_seg = "x".repeat(MemoryFs::DEFAULT_MAX_SEGMENT_BYTES + 1);
+    fs.symlink(long_seg, "long_seg_link").await.unwrap();
+    let err = assert_err(fs.stat("long_seg_link", StatOptions::default()).await, FsErrorCode::InvalidPath);
+    assert!(err.message.contains("segment too long"), "unexpected error: {err}");
+
+    // 5. Chained symlinks whose cumulative expanded queue exceeds max_queue (4 * max_depth = 256) fail cleanly
+    let tail_100 = "/a".repeat(100);
+    fs.symlink(format!("l2{tail_100}"), "l1").await.unwrap();
+    fs.symlink(format!("l3{tail_100}"), "l2").await.unwrap();
+    fs.symlink(format!("target.txt{tail_100}"), "l3").await.unwrap();
+    let err = assert_err(fs.stat("l1", StatOptions::default()).await, FsErrorCode::InvalidPath);
+    assert!(err.message.contains("path too deep"), "unexpected error: {err}");
+
+    // 6. Valid relative symlink resolution remains unaffected
+    fs.symlink("../../target.txt", "sub/nested/valid_link").await.unwrap();
+    assert_eq!(fs.read_text("sub/nested/valid_link", None).await.unwrap(), "ok");
+  }
 }
