@@ -15,6 +15,33 @@ pub use wire::services::logger::HostLogLevel;
 pub use cordis_fs::safe_open;
 
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+fn is_symlink_io_error(err: &std::io::Error) -> bool {
+  #[cfg(unix)]
+  if err.raw_os_error() == Some(libc::ELOOP) {
+    return true;
+  }
+  err.kind() == std::io::ErrorKind::InvalidInput && err.to_string().contains("symlink")
+}
+
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+fn normalize_confined_rel(raw_rel: &std::path::Path, path: &std::path::Path, root: &std::path::Path, kind: &str, root_label: &str) -> Result<std::path::PathBuf, WasmHostError> {
+  let mut rel = std::path::PathBuf::new();
+  for comp in raw_rel.components() {
+    match comp {
+      std::path::Component::Normal(s) => rel.push(s),
+      std::path::Component::CurDir => {}
+      std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+        return Err(WasmHostError::CapabilityDenied(format!("wasm {kind} path {} escapes {root_label} {}", path.display(), root.display())));
+      }
+    }
+  }
+  if rel.as_os_str().is_empty() {
+    return Err(WasmHostError::CapabilityDenied(format!("wasm {kind} path {} resolves to {root_label} {}", path.display(), root.display())));
+  }
+  Ok(rel)
+}
+
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 mod runtime;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub mod host {
@@ -117,16 +144,10 @@ pub mod abi {
   use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
   pub fn encode_postcard<T: Serialize + ?Sized>(v: &T) -> Result<Vec<u8>, WasmHostError> {
-    cordis_integrity::codec::encode_postcard(v).map_err(WasmHostError::from)
+    crate::wire::codec::encode(v).map_err(WasmHostError::from)
   }
   pub fn decode_postcard<T: DeserializeOwned>(b: &[u8]) -> Result<T, WasmHostError> {
-    cordis_integrity::codec::decode_postcard_bounded(b).map_err(|err| match err {
-      cordis_integrity::codec::PostcardDecodeError::PayloadTooLarge { actual, max } => WasmHostError::PayloadTooLarge { actual_bytes: actual, max_bytes: max },
-      cordis_integrity::codec::PostcardDecodeError::DepthExceeded { .. } | cordis_integrity::codec::PostcardDecodeError::TrailingBytes { .. } => {
-        WasmHostError::Postcard(postcard::Error::DeserializeBadEncoding)
-      }
-      cordis_integrity::codec::PostcardDecodeError::Postcard(e) => WasmHostError::Postcard(e),
-    })
+    crate::wire::codec::decode(b).map_err(WasmHostError::from)
   }
 
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -458,6 +479,12 @@ pub mod error {
   }
   impl_host_err_from! {
     postcard::Error => |e| Self::Postcard(e);
+    crate::wire::codec::GuestError => |e| match e {
+      crate::wire::codec::GuestError::PayloadTooLarge { size, limit } => Self::PayloadTooLarge { actual_bytes: size, max_bytes: limit },
+      crate::wire::codec::GuestError::DepthExceeded { .. } | crate::wire::codec::GuestError::TrailingBytes { .. } => Self::Postcard(postcard::Error::DeserializeBadEncoding),
+      crate::wire::codec::GuestError::Postcard(err) => Self::Postcard(err),
+      other => Self::GuestError(other.to_string()),
+    };
     #[cfg(not(target_arch = "wasm32"))]
     wasmtime::Error => |e| Self::Wasmtime(e);
     #[cfg(not(target_arch = "wasm32"))]
@@ -1329,7 +1356,7 @@ pub mod manifest {
     use crate::safe_open::{SafeOpenOptions, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow_in_dir};
     use cap_std::fs::Dir as CapDir;
     use std::io::{self, Read as _};
-    use std::path::{Component, Path, PathBuf};
+    use std::path::{Path, PathBuf};
 
     fn sidecar_candidates(p: &Path) -> (PathBuf, Option<PathBuf>) {
       let mut os = p.as_os_str().to_os_string();
@@ -1368,7 +1395,7 @@ pub mod manifest {
       let file = open_file_leaf_nofollow(path, SafeOpenOptions::read_only()).map_err(|source| WasmHostError::Io { path: path.to_path_buf(), source })?;
       read_open_regular_file_bounded(file, path, max_bytes)
     }
-    pub(crate) fn open_dir_leaf_nofollow(path: &Path) -> io::Result<CapDir> {
+    pub(super) fn open_dir_leaf_nofollow(path: &Path) -> io::Result<CapDir> {
       if path.as_os_str().is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "directory path cannot be empty"));
       }
@@ -1415,29 +1442,6 @@ pub mod manifest {
         Err(io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open unsupported"))
       }
     }
-    pub(crate) fn is_symlink_io_error(err: &io::Error) -> bool {
-      #[cfg(unix)]
-      if err.raw_os_error() == Some(libc::ELOOP) {
-        return true;
-      }
-      err.kind() == io::ErrorKind::InvalidInput && err.to_string().contains("symlink")
-    }
-    fn normalize_confined_rel(raw_rel: &Path, wasm_path: &Path, base_dir: &Path) -> Result<PathBuf, WasmHostError> {
-      let mut rel = PathBuf::new();
-      for comp in raw_rel.components() {
-        match comp {
-          Component::Normal(s) => rel.push(s),
-          Component::CurDir => {}
-          Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-            return Err(WasmHostError::CapabilityDenied(format!("wasm sidecar path {} escapes base directory {}", wasm_path.display(), base_dir.display())));
-          }
-        }
-      }
-      if rel.as_os_str().is_empty() {
-        return Err(WasmHostError::CapabilityDenied(format!("wasm sidecar path {} resolves to base directory {}", wasm_path.display(), base_dir.display())));
-      }
-      Ok(rel)
-    }
     fn decode_and_validate_sidecar(bytes: &[u8], path: &Path) -> Result<WasmPluginManifest, WasmHostError> {
       let manifest: WasmPluginManifest = decode_postcard(bytes).map_err(|e| inv(format!("failed to decode postcard wasm sidecar manifest {}: {e}", path.display())))?;
       manifest.validate().map_err(|e| inv(format!("invalid wasm sidecar manifest {}: {e}", path.display())))?;
@@ -1451,7 +1455,7 @@ pub mod manifest {
         } else {
           wasm_path.strip_prefix(base).map_err(|_| WasmHostError::CapabilityDenied(format!("wasm sidecar path {} escapes base directory {}", wasm_path.display(), base.display())))?
         };
-        let rel_wasm = normalize_confined_rel(raw_rel, wasm_path, base)?;
+        let rel_wasm = crate::normalize_confined_rel(raw_rel, wasm_path, base, "sidecar", "base directory")?;
         let (direct, alt) = sidecar_candidates(&rel_wasm);
         for rel_cand in std::iter::once(direct).chain(alt) {
           let display = base.join(&rel_cand);
@@ -1459,7 +1463,7 @@ pub mod manifest {
             Ok(bytes) => return Ok(Some((display.clone(), decode_and_validate_sidecar(&bytes, &display)?))),
             Err(WasmHostError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => continue,
             Err(e @ WasmHostError::FileTooLarge { .. }) => return Err(e),
-            Err(WasmHostError::Io { source, .. }) if is_symlink_io_error(&source) => {
+            Err(WasmHostError::Io { source, .. }) if crate::is_symlink_io_error(&source) => {
               return Err(WasmHostError::CapabilityDenied(format!("symlink rejected for wasm sidecar manifest {} within base directory {}: {source}", display.display(), base.display())));
             }
             Err(WasmHostError::Io { source, .. }) => return Err(inv(format!("failed to read wasm sidecar manifest {}: {source}", display.display()))),
@@ -1494,9 +1498,9 @@ pub mod manifest {
     }
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub use sidecar_io::{find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, load_wasm_sidecar_manifest_confined, read_regular_file_bounded_io, read_regular_file_relative_bounded_io};
+  use sidecar_io::open_dir_leaf_nofollow;
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) use sidecar_io::{is_symlink_io_error, open_dir_leaf_nofollow};
+  pub use sidecar_io::{find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, load_wasm_sidecar_manifest_confined, read_regular_file_bounded_io, read_regular_file_relative_bounded_io};
 
   pub mod signature {
     use super::{WasmManifestSignature, WasmPluginManifest};

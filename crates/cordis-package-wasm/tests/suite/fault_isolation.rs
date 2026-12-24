@@ -429,8 +429,14 @@ async fn enforces_event_hop_limit_and_prevents_infinite_bounce() {
   ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:bounce".to_owned(), payload: Arc::from([1u8, 2, 3]), hops: 0 }).unwrap();
 
   tokio::time::timeout(Duration::from_secs(2), async {
-    while bounces.load(Ordering::SeqCst) < 4 {
-      bounce_notify.notified().await;
+    loop {
+      let notified = bounce_notify.notified();
+      tokio::pin!(notified);
+      notified.as_mut().enable();
+      if bounces.load(Ordering::SeqCst) >= 4 {
+        break;
+      }
+      notified.await;
     }
   })
   .await

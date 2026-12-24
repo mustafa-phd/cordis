@@ -2751,12 +2751,18 @@ async fn prewarm_runs_primary_apply_before_secondary_and_failed_primary_does_not
   let observed_order = Arc::new(Mutex::new(Vec::<bool>::new()));
   let fail_first_primary = Arc::new(AtomicBool::new(true));
   let primary_attempts = Arc::new(AtomicUsize::new(0));
+  let (primary_entered_tx, primary_entered_rx) = tokio::sync::oneshot::channel::<()>();
+  let (primary_release_tx, primary_release_rx) = tokio::sync::oneshot::channel::<()>();
+  let primary_entered_tx = Arc::new(Mutex::new(Some(primary_entered_tx)));
+  let primary_release_rx = Arc::new(Mutex::new(Some(primary_release_rx)));
 
   let pf = Arc::clone(&primary_finished);
   let su = Arc::clone(&secondary_saw_unfinished_primary);
   let oo = Arc::clone(&observed_order);
   let ffp = Arc::clone(&fail_first_primary);
   let pa = Arc::clone(&primary_attempts);
+  let pe_tx = Arc::clone(&primary_entered_tx);
+  let pr_rx = Arc::clone(&primary_release_rx);
   ctx
     .provide_named(
       "order-probe",
@@ -2767,6 +2773,8 @@ async fn prewarm_runs_primary_apply_before_secondary_and_failed_primary_does_not
         let oo = Arc::clone(&oo);
         let ffp = Arc::clone(&ffp);
         let pa = Arc::clone(&pa);
+        let pe_tx = Arc::clone(&pe_tx);
+        let pr_rx = Arc::clone(&pr_rx);
         Box::pin(async move {
           oo.lock().unwrap().push(is_sec);
           if !is_sec {
@@ -2774,7 +2782,13 @@ async fn prewarm_runs_primary_apply_before_secondary_and_failed_primary_does_not
             if ffp.swap(false, Ordering::SeqCst) {
               return Err("simulated primary apply failure".to_owned());
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            if let Some(tx) = pe_tx.lock().unwrap().take() {
+              let _ = tx.send(());
+            }
+            let rx = pr_rx.lock().unwrap().take();
+            if let Some(rx) = rx {
+              let _ = rx.await;
+            }
             pf.store(true, Ordering::Release);
           } else if !pf.load(Ordering::Acquire) {
             su.store(true, Ordering::Release);
@@ -2803,7 +2817,17 @@ async fn prewarm_runs_primary_apply_before_secondary_and_failed_primary_does_not
   let observer = WasmPluginObserver::new();
   let comp2 = loader.into_component_with_observer(compiled, Inject::from_names(["order-probe", "order-work"]), Some(observer.clone()));
   let fiber2 = ctx.components().use_component_with(comp2, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
-  assert_eq!(fiber2.settle().await, FiberSnapshot::Active);
+  let settle_task = tokio::spawn({
+    let f = fiber2.clone();
+    async move { f.settle().await }
+  });
+  tokio::time::timeout(Duration::from_secs(2), primary_entered_rx).await.expect("primary entered gate").unwrap();
+  for _ in 0..8 {
+    tokio::task::yield_now().await;
+  }
+  assert_eq!(*observed_order.lock().unwrap(), vec![false], "secondary instances must not start while primary apply is in flight");
+  let _ = primary_release_tx.send(());
+  assert_eq!(settle_task.await.unwrap(), FiberSnapshot::Active);
 
   let flags = observed_order.lock().unwrap().clone();
   assert_eq!(flags, vec![false, true, true, true], "primary must finish before secondary prewarm instances");
@@ -3096,6 +3120,18 @@ async fn partial_drain_disposal_runs_idle_dispose_while_hung_call_stays_aborted(
   let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
   let dispose_finished = Arc::new(AtomicUsize::new(0));
 
+  let limits = WasmResourceLimits {
+    max_concurrent_instances: 3,
+    prewarm_instances: 3,
+    min_idle_instances: 3,
+    epoch_tick_interval: Some(Duration::from_millis(5)),
+    epoch_deadline: Some(100),
+    max_call_duration: Some(Duration::from_millis(80)),
+    ..WasmResourceLimits::default()
+  };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let loader_cb = loader.clone();
+
   let ctx = Context::new();
   ctx
     .provide_named(
@@ -3115,12 +3151,16 @@ async fn partial_drain_disposal_runs_idle_dispose_while_hung_call_stays_aborted(
       tracker_svc,
       Arc::new(WasmRpcService::new(tracker_svc, move |method, _p| {
         let df = Arc::clone(&df);
+        let loader_cb = loader_cb.clone();
         let is_start = method == "start";
         let is_finish = method == "finish";
         Box::pin(async move {
           if is_start {
-            // Let multiple 5ms epoch ticks fire while pool.factory.aborted is true.
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            // Deterministically fire multiple epoch ticks while pool.factory.aborted is true.
+            for _ in 0..4 {
+              loader_cb.increment_epoch();
+              tokio::task::yield_now().await;
+            }
           } else if is_finish {
             df.fetch_add(1, Ordering::AcqRel);
           }
@@ -3130,16 +3170,6 @@ async fn partial_drain_disposal_runs_idle_dispose_while_hung_call_stays_aborted(
     )
     .unwrap();
 
-  let limits = WasmResourceLimits {
-    max_concurrent_instances: 3,
-    prewarm_instances: 3,
-    min_idle_instances: 3,
-    epoch_tick_interval: Some(Duration::from_millis(5)),
-    epoch_deadline: Some(100),
-    max_call_duration: Some(Duration::from_millis(80)),
-    ..WasmResourceLimits::default()
-  };
-  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
   let compiled = loader.compile_bytes_async("partial-drain-plugin", wasm).await.unwrap();
   let observer = WasmPluginObserver::new();
   let comp = loader.into_component_with_observer(compiled, Inject::from_names([gate_svc, tracker_svc]), Some(observer.clone()));
