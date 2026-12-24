@@ -1299,9 +1299,11 @@ fn resolve_object_hash_index_updates_and_appends_at_and_above_threshold() {
 
 #[test]
 fn validates_and_resolves_number_with_nan_bounds() {
-  let check_all = |schema: &SchemaType, val: &ConfigValue, expect_ok: bool| {
-    assert_eq!(schema.validate(val).is_ok(), expect_ok, "validate mismatch for {schema:?} on {val:?}");
-    assert_eq!(schema.resolve(val).is_ok(), expect_ok, "resolve mismatch for {schema:?} on {val:?}");
+  let assert_err_contains = |schema: &SchemaType, val: &ConfigValue, needle: &str| {
+    let v_err = schema.validate(val).unwrap_err();
+    let r_err = schema.resolve(val).unwrap_err();
+    assert!(v_err.message.contains(needle), "expected {needle:?} in validate error {v_err:?} for {schema:?} on {val:?}");
+    assert_eq!(r_err, v_err);
   };
 
   let nan_min = SchemaType::Number { min: Some(f64::NAN), max: None, integer: false };
@@ -1309,45 +1311,165 @@ fn validates_and_resolves_number_with_nan_bounds() {
   let nan_both = SchemaType::Number { min: Some(f64::NAN), max: Some(f64::NAN), integer: false };
   let nan_both_int = SchemaType::Number { min: Some(f64::NAN), max: Some(f64::NAN), integer: true };
 
-  // Pure NaN bounds accept finite ints and floats without panicking, while still rejecting non-finite values.
-  for schema in [&nan_min, &nan_max, &nan_both] {
+  // NaN bounds fail closed on all finite ints and floats while still rejecting non-finite values first.
+  for (schema, bound_msg) in [(&nan_min, "invalid minimum bound NaN"), (&nan_max, "invalid maximum bound NaN"), (&nan_both, "invalid minimum bound NaN")] {
     for finite in [ConfigValue::Int(i64::MIN), ConfigValue::Int(0), ConfigValue::Int(i64::MAX), ConfigValue::Float(-1.5), ConfigValue::Float(0.0), ConfigValue::Float(42.25)] {
-      check_all(schema, &finite, true);
+      assert_err_contains(schema, &finite, bound_msg);
     }
     for non_finite in [ConfigValue::Float(f64::NAN), ConfigValue::Float(f64::INFINITY), ConfigValue::Float(f64::NEG_INFINITY)] {
-      check_all(schema, &non_finite, false);
-      assert!(schema.validate(&non_finite).unwrap_err().message.contains("expected finite number"));
+      assert_err_contains(schema, &non_finite, "expected finite number");
     }
     let json = schema.to_json_schema(None, None);
     assert_eq!(json.get("minimum"), None);
     assert_eq!(json.get("maximum"), None);
   }
 
-  // Integer mode with NaN bounds still enforces integrality on floats and rejects non-finite floats.
-  check_all(&nan_both_int, &ConfigValue::Int(42), true);
-  check_all(&nan_both_int, &ConfigValue::Float(42.0), true);
-  check_all(&nan_both_int, &ConfigValue::Float(1.5), false);
-  assert!(nan_both_int.validate(&ConfigValue::Float(1.5)).unwrap_err().message.contains("expected integer"));
-  check_all(&nan_both_int, &ConfigValue::Float(f64::NAN), false);
+  // Integer mode with NaN bounds still enforces integrality and finite checks first, then fails closed on NaN bounds.
+  assert_err_contains(&nan_both_int, &ConfigValue::Int(42), "invalid minimum bound NaN");
+  assert_err_contains(&nan_both_int, &ConfigValue::Float(42.0), "invalid minimum bound NaN");
+  assert_err_contains(&nan_both_int, &ConfigValue::Float(1.5), "expected integer, got 1.5");
+  assert_err_contains(&nan_both_int, &ConfigValue::Float(f64::NAN), "expected finite number");
 
-  // Mixed NaN + finite bounds still enforce the finite bound on both Int (check_int) and Float (check_float).
+  // Mixed NaN + finite bounds fail closed on all inputs while preserving finite bounds in JSON Schema output.
   let nan_min_finite_max = SchemaType::Number { min: Some(f64::NAN), max: Some(10.0), integer: false };
-  check_all(&nan_min_finite_max, &ConfigValue::Int(-100), true);
-  check_all(&nan_min_finite_max, &ConfigValue::Int(10), true);
-  check_all(&nan_min_finite_max, &ConfigValue::Int(11), false);
-  check_all(&nan_min_finite_max, &ConfigValue::Float(10.0), true);
-  check_all(&nan_min_finite_max, &ConfigValue::Float(10.5), false);
-  check_all(&nan_min_finite_max, &ConfigValue::Float(f64::NAN), false);
+  for finite in [ConfigValue::Int(-100), ConfigValue::Int(10), ConfigValue::Int(11), ConfigValue::Float(10.0), ConfigValue::Float(10.5)] {
+    assert_err_contains(&nan_min_finite_max, &finite, "invalid minimum bound NaN");
+  }
+  assert_err_contains(&nan_min_finite_max, &ConfigValue::Float(f64::NAN), "expected finite number");
   assert_eq!(nan_min_finite_max.to_json_schema(None, None).get("minimum"), None);
   assert_eq!(nan_min_finite_max.to_json_schema(None, None).get("maximum"), Some(&ConfigValue::Float(10.0)));
 
   let finite_min_nan_max = SchemaType::Number { min: Some(0.0), max: Some(f64::NAN), integer: false };
-  check_all(&finite_min_nan_max, &ConfigValue::Int(-1), false);
-  check_all(&finite_min_nan_max, &ConfigValue::Int(0), true);
-  check_all(&finite_min_nan_max, &ConfigValue::Int(100), true);
-  check_all(&finite_min_nan_max, &ConfigValue::Float(-0.5), false);
-  check_all(&finite_min_nan_max, &ConfigValue::Float(0.0), true);
-  check_all(&finite_min_nan_max, &ConfigValue::Float(f64::NAN), false);
+  assert_err_contains(&finite_min_nan_max, &ConfigValue::Int(-1), "below the minimum 0");
+  assert_err_contains(&finite_min_nan_max, &ConfigValue::Float(-0.5), "below the minimum 0");
+  for in_min in [ConfigValue::Int(0), ConfigValue::Int(100), ConfigValue::Float(0.0), ConfigValue::Float(5.5)] {
+    assert_err_contains(&finite_min_nan_max, &in_min, "invalid maximum bound NaN");
+  }
+  assert_err_contains(&finite_min_nan_max, &ConfigValue::Float(f64::NAN), "expected finite number");
   assert_eq!(finite_min_nan_max.to_json_schema(None, None).get("minimum"), Some(&ConfigValue::Float(0.0)));
   assert_eq!(finite_min_nan_max.to_json_schema(None, None).get("maximum"), None);
+
+  // deep_equal continues returning false for Int vs Float(NaN).
+  assert!(!cordis_spec::value::deep_equal(&ConfigValue::Int(0), &ConfigValue::Float(f64::NAN)));
+}
+
+#[test]
+fn enforces_i64_range_for_unbounded_and_half_bounded_integer_floats() {
+  let pow63_f: f64 = 9_223_372_036_854_775_808.0; // 2^63 (strictly > i64::MAX)
+  let max_f64_in_i64: f64 = 9_223_372_036_854_774_784.0; // 2^63 - 1024
+  let min_i64_f: f64 = -9_223_372_036_854_775_808.0; // -2^63 == i64::MIN
+  let below_min_i64_f: f64 = -9_223_372_036_854_777_856.0; // -2^63 - 2048
+
+  let check = |schema: &SchemaType, val: &ConfigValue, expect_ok: bool| {
+    let v = schema.validate(val);
+    assert_eq!(v.is_ok(), expect_ok, "validate mismatch for {schema:?} on {val:?}: {v:?}");
+    let r = schema.resolve(val);
+    assert_eq!(r.is_ok(), expect_ok, "resolve mismatch for {schema:?} on {val:?}: {r:?}");
+  };
+
+  // Unbounded integer schemas (both SchemaType::Integer and SchemaType::Number { integer: true }).
+  for schema in [SchemaType::Integer { min: None, max: None }, SchemaType::Number { min: None, max: None, integer: true }] {
+    check(&schema, &ConfigValue::Int(i64::MIN), true);
+    check(&schema, &ConfigValue::Int(i64::MAX), true);
+    check(&schema, &ConfigValue::Float(-0.0), true);
+    check(&schema, &ConfigValue::Float(min_i64_f), true);
+    check(&schema, &ConfigValue::Float(max_f64_in_i64), true);
+
+    for oob in [1e30, pow63_f, below_min_i64_f] {
+      let val = ConfigValue::Float(oob);
+      check(&schema, &val, false);
+      let err = schema.validate(&val).unwrap_err();
+      assert!(err.message.contains("outside 64-bit signed integer range"), "unexpected err: {err:?}");
+    }
+
+    for frac in [1.5, -0.5] {
+      let val = ConfigValue::Float(frac);
+      check(&schema, &val, false);
+      assert_eq!(schema.validate(&val).unwrap_err().message, format!("expected integer, got {frac}"));
+    }
+  }
+
+  // Half-bounded lower-only integer schemas still reject >= 2^63 and 1e30.
+  for schema in [SchemaType::Integer { min: Some(0), max: None }, SchemaType::Number { min: Some(0.0), max: None, integer: true }] {
+    check(&schema, &ConfigValue::Float(-0.0), true);
+    check(&schema, &ConfigValue::Float(max_f64_in_i64), true);
+    check(&schema, &ConfigValue::Float(pow63_f), false);
+    check(&schema, &ConfigValue::Float(1e30), false);
+    check(&schema, &ConfigValue::Float(min_i64_f), false);
+    check(&schema, &ConfigValue::Float(below_min_i64_f), false);
+    assert_eq!(schema.validate(&ConfigValue::Float(2.5)).unwrap_err().message, "expected integer, got 2.5");
+  }
+
+  // Half-bounded upper-only integer schemas still accept -2^63 and reject -2^63 - 2048.
+  for schema in [SchemaType::Integer { min: None, max: Some(0) }, SchemaType::Number { min: None, max: Some(0.0), integer: true }] {
+    check(&schema, &ConfigValue::Float(-0.0), true);
+    check(&schema, &ConfigValue::Float(min_i64_f), true);
+    check(&schema, &ConfigValue::Float(below_min_i64_f), false);
+    check(&schema, &ConfigValue::Float(max_f64_in_i64), false);
+    check(&schema, &ConfigValue::Float(pow63_f), false);
+    check(&schema, &ConfigValue::Float(1e30), false);
+    assert_eq!(schema.validate(&ConfigValue::Float(-2.5)).unwrap_err().message, "expected integer, got -2.5");
+  }
+
+  // Non-integer Number schema continues to accept large finite floats outside i64 range.
+  let float_schema = SchemaType::Number { min: None, max: None, integer: false };
+  for v in [1e30, pow63_f, below_min_i64_f, max_f64_in_i64, min_i64_f, -0.0, 1.5] {
+    check(&float_schema, &ConfigValue::Float(v), true);
+  }
+}
+
+#[test]
+fn evaluates_sparse_objects_and_union_happy_and_error_paths() {
+  // Large object with many optional fields: empty & sparse inputs skip unnecessary lookups while preserving strictness and defaults.
+  let mut builder = SchemaType::object().field_with_default("a_def", u16::schema(), ConfigValue::Int(80));
+  for i in 0..64 {
+    builder = builder.field(&format!("opt_{i:02}"), String::schema(), false);
+  }
+  builder = builder.field_with_default("z_def", bool::schema(), ConfigValue::Bool(true));
+  let strict = builder.clone().build();
+  let lenient = builder.lenient().build();
+
+  let empty = ConfigValue::object(vec![]);
+  assert!(strict.validate(&empty).is_ok());
+  let resolved_empty = strict.resolve(&empty).expect("resolve empty sparse object");
+  assert_eq!(resolved_empty.get("a_def"), Some(&ConfigValue::Int(80)));
+  assert_eq!(resolved_empty.get("z_def"), Some(&ConfigValue::Bool(true)));
+  assert_eq!(resolved_empty.as_object().unwrap().len(), 2);
+
+  let sparse = ConfigValue::object(vec![("opt_00".into(), ConfigValue::String("first".into()))]);
+  assert!(strict.validate(&sparse).is_ok());
+  let resolved_sparse = strict.resolve(&sparse).expect("resolve single-field sparse object");
+  assert_eq!(resolved_sparse.get("opt_00"), Some(&ConfigValue::String("first".into())));
+  assert_eq!(resolved_sparse.get("a_def"), Some(&ConfigValue::Int(80)));
+  assert_eq!(resolved_sparse.get("z_def"), Some(&ConfigValue::Bool(true)));
+
+  let sparse_unknown = ConfigValue::object(vec![("opt_00".into(), ConfigValue::String("ok".into())), ("rogue".into(), ConfigValue::Int(1))]);
+  let err = strict.validate(&sparse_unknown).unwrap_err();
+  assert_eq!(err.message, "unknown field \"rogue\"");
+  assert!(lenient.validate(&sparse_unknown).is_ok());
+
+  // Nested union: first-variant match and multi-variant failure with nested path prefixing.
+  let nested_union = SchemaType::object()
+    .field(
+      "item",
+      SchemaType::Union {
+        variants: vec![
+          SchemaType::object().field("id", u32::schema(), true).build(),
+          SchemaType::object().field("name", String::schema(), true).field_with_default("active", bool::schema(), ConfigValue::Bool(true)).build(),
+        ],
+      },
+      true,
+    )
+    .build();
+  let v1 = ConfigValue::object(vec![("item".into(), ConfigValue::object(vec![("id".into(), ConfigValue::Int(7))]))]);
+  assert_eq!(nested_union.resolve(&v1), Ok(v1));
+
+  let v2 = ConfigValue::object(vec![("item".into(), ConfigValue::object(vec![("name".into(), ConfigValue::String("svc".into()))]))]);
+  assert_eq!(nested_union.resolve(&v2).unwrap().get("item").unwrap().get("active"), Some(&ConfigValue::Bool(true)));
+
+  let bad = ConfigValue::object(vec![("item".into(), ConfigValue::object(vec![("id".into(), ConfigValue::String("x".into())), ("name".into(), ConfigValue::Int(3))]))]);
+  let u_err = nested_union.validate(&bad).unwrap_err();
+  assert_eq!(u_err.path, "$.item");
+  assert!(u_err.message.contains("$.item.id: expected number, got string"), "unexpected: {u_err}");
+  assert!(u_err.message.contains("$.item.name: expected string, got number"), "unexpected: {u_err}");
 }
