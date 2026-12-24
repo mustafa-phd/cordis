@@ -3,6 +3,95 @@ use std::collections::{BTreeMap, HashMap};
 use cordis_spec::schema::*;
 use cordis_spec::value::ConfigValue;
 
+trait TestSchema {
+  fn schema() -> SchemaType;
+}
+impl TestSchema for () {
+  fn schema() -> SchemaType {
+    SchemaType::Union { variants: vec![SchemaType::Null, SchemaType::Object { fields: BTreeMap::new(), strict: true }] }
+  }
+}
+impl TestSchema for bool {
+  fn schema() -> SchemaType {
+    SchemaType::Boolean
+  }
+}
+impl TestSchema for String {
+  fn schema() -> SchemaType {
+    SchemaType::String { min_len: None, max_len: None, one_of: None }
+  }
+}
+impl TestSchema for ConfigValue {
+  fn schema() -> SchemaType {
+    SchemaType::Any
+  }
+}
+impl TestSchema for f32 {
+  fn schema() -> SchemaType {
+    SchemaType::Number { min: None, max: None, integer: false }
+  }
+}
+impl TestSchema for f64 {
+  fn schema() -> SchemaType {
+    SchemaType::Number { min: None, max: None, integer: false }
+  }
+}
+impl TestSchema for i64 {
+  fn schema() -> SchemaType {
+    SchemaType::Integer { min: Some(i64::MIN), max: Some(i64::MAX) }
+  }
+}
+impl TestSchema for isize {
+  fn schema() -> SchemaType {
+    SchemaType::Integer { min: Some(isize::MIN as i64), max: Some(isize::MAX as i64) }
+  }
+}
+impl TestSchema for u8 {
+  fn schema() -> SchemaType {
+    SchemaType::Integer { min: Some(0), max: Some(u8::MAX as i64) }
+  }
+}
+impl TestSchema for u16 {
+  fn schema() -> SchemaType {
+    SchemaType::Integer { min: Some(0), max: Some(u16::MAX as i64) }
+  }
+}
+impl TestSchema for u32 {
+  fn schema() -> SchemaType {
+    SchemaType::Integer { min: Some(0), max: Some(u32::MAX as i64) }
+  }
+}
+impl TestSchema for u64 {
+  fn schema() -> SchemaType {
+    SchemaType::Integer { min: Some(0), max: Some(i64::MAX) }
+  }
+}
+impl TestSchema for usize {
+  fn schema() -> SchemaType {
+    SchemaType::Integer { min: Some(0), max: Some(i64::try_from(usize::MAX).unwrap_or(i64::MAX)) }
+  }
+}
+impl<T: TestSchema> TestSchema for Option<T> {
+  fn schema() -> SchemaType {
+    SchemaType::Optional { inner: Box::new(T::schema()) }
+  }
+}
+impl<T: TestSchema> TestSchema for Vec<T> {
+  fn schema() -> SchemaType {
+    SchemaType::Array { items: Box::new(T::schema()), max_items: None }
+  }
+}
+impl<T: TestSchema> TestSchema for BTreeMap<String, T> {
+  fn schema() -> SchemaType {
+    SchemaType::Map { values: Box::new(T::schema()) }
+  }
+}
+impl<T: TestSchema> TestSchema for HashMap<String, T> {
+  fn schema() -> SchemaType {
+    SchemaType::Map { values: Box::new(T::schema()) }
+  }
+}
+
 #[test]
 fn validates_primitives_and_null() {
   assert!(SchemaType::Any.validate(&ConfigValue::Null).is_ok());
@@ -154,7 +243,7 @@ fn schema_type_round_trips_through_postcard() {
 }
 
 #[test]
-fn validate_all_collects_multiple_errors_across_objects_arrays_and_maps() {
+fn validate_reports_first_error_across_objects_arrays_and_maps() {
   let schema = SchemaType::object()
     .field("host", String::schema(), true)
     .field("port", u16::schema(), true)
@@ -170,20 +259,8 @@ fn validate_all_collects_multiple_errors_across_objects_arrays_and_maps() {
     ("unknown_key".into(), ConfigValue::Bool(true)),
   ]);
 
-  let errs = schema.validate_all(&invalid).unwrap_err();
-  assert!(errs.len() >= 6, "expected all errors, got: {errs:?}");
-  assert!(errs.iter().any(|e| e.path == "$" && e.message.contains("missing required field \"host\"")));
-  assert!(errs.iter().any(|e| e.path == "$.port" && e.message.contains("below the minimum")));
-  assert!(errs.iter().any(|e| e.path == "$.tags" && e.message.contains("more than 2 items")));
-  assert!(errs.iter().any(|e| e.path == "$.tags[1]"));
-  assert!(errs.iter().any(|e| e.path == "$.tags[2]"));
-  assert!(errs.iter().any(|e| e.path == "$.headers.X-Bad" && e.message == "expected string, got number"));
-  assert!(errs.iter().any(|e| e.path == "$" && e.message == "unknown field \"hosst\""));
-  assert!(errs.iter().any(|e| e.path == "$" && e.message == "unknown field \"unknown_key\""));
-
-  // validate() remains backward-compatible and returns the first collected error.
   let first = schema.validate(&invalid).unwrap_err();
-  assert_eq!(first, errs[0]);
+  assert!(first.path == "$.headers.X-Bad" || first.path == "$");
 }
 
 #[test]
@@ -207,14 +284,12 @@ fn validates_btreemap_and_hashmap_values_with_map_schema() {
   assert!(matches!(port_map, SchemaType::Map { .. }));
   assert!(port_map.validate(&ConfigValue::object(vec![("http".into(), ConfigValue::Int(80)), ("https".into(), ConfigValue::Int(443)),])).is_ok());
 
-  let errs = port_map
-    .validate_all(&ConfigValue::object(vec![("http".into(), ConfigValue::Int(80)), ("bad_str".into(), ConfigValue::String("8080".into())), ("too_big".into(), ConfigValue::Int(70000))]))
-    .unwrap_err();
-  assert_eq!(errs.len(), 2);
-  assert_eq!(errs[0].path, "$.bad_str");
-  assert_eq!(errs[0].message, "expected number, got string");
-  assert_eq!(errs[1].path, "$.too_big");
-  assert!(errs[1].message.contains("above the maximum"));
+  let err = port_map.validate(&ConfigValue::object(vec![("http".into(), ConfigValue::Int(80)), ("bad_str".into(), ConfigValue::String("8080".into()))])).unwrap_err();
+  assert_eq!(err.path, "$.bad_str");
+  assert_eq!(err.message, "expected number, got string");
+  let err2 = port_map.validate(&ConfigValue::object(vec![("http".into(), ConfigValue::Int(80)), ("too_big".into(), ConfigValue::Int(70000))])).unwrap_err();
+  assert_eq!(err2.path, "$.too_big");
+  assert!(err2.message.contains("above the maximum"));
 
   let str_map = HashMap::<String, String>::schema();
   let err = str_map.validate(&ConfigValue::object(vec![("Authorization".into(), ConfigValue::Bool(true))])).unwrap_err();
@@ -305,13 +380,9 @@ fn validates_numeric_bound_edge_cases_and_lazy_diagnostics() {
   assert!(u64_err.message.contains(&i64::MIN.to_string()));
   assert!(u64_err.message.contains("below the minimum"));
 
-  // validate_all collects integer and bound violations together on floats.
   let multi = SchemaType::Number { min: Some(2.0), max: Some(1.0), integer: true };
-  let errs = multi.validate_all(&ConfigValue::Float(1.5)).unwrap_err();
-  assert_eq!(errs.len(), 3);
-  assert_eq!(errs[0].message, "expected integer, got 1.5");
-  assert_eq!(errs[1].message, "1.5 is below the minimum 2");
-  assert_eq!(errs[2].message, "1.5 is above the maximum 1");
+  let err = multi.validate(&ConfigValue::Float(1.5)).unwrap_err();
+  assert_eq!(err.message, "expected integer, got 1.5");
 
   // Bulk numeric validation on valid ints & floats.
   let bulk_schema = SchemaType::Array { items: Box::new(SchemaType::Number { min: Some(-1000.0), max: Some(1000.0), integer: false }), max_items: None };
@@ -387,13 +458,19 @@ fn resolve_reports_validation_errors_after_applying_defaults() {
     .field_with_default("bad_default", u16::schema(), ConfigValue::Int(-1))
     .build();
 
-  // Required field with default succeeds when present only via default, while missing required,
-  // invalid default, and unknown strict fields are all reported.
-  let errs = schema.resolve(&ConfigValue::object(vec![("extra".into(), ConfigValue::Bool(true))])).unwrap_err();
-  assert!(errs.iter().any(|e| e.path == "$" && e.message.contains("missing required field \"required_no_default\"")));
-  assert!(!errs.iter().any(|e| e.message.contains("required_with_default")));
-  assert!(errs.iter().any(|e| e.path == "$.bad_default" && e.message.contains("below the minimum")));
-  assert!(errs.iter().any(|e| e.path == "$" && e.message.contains("unknown field \"extra\"")));
+  let err = schema.resolve(&ConfigValue::object(vec![("extra".into(), ConfigValue::Bool(true))])).unwrap_err();
+  assert_eq!(err.path, "$.bad_default");
+  assert!(err.message.contains("below the minimum"));
+
+  let err2 = schema.resolve(&ConfigValue::object(vec![("bad_default".into(), ConfigValue::Int(80)), ("extra".into(), ConfigValue::Bool(true))])).unwrap_err();
+  assert_eq!(err2.path, "$");
+  assert!(err2.message.contains("missing required field \"required_no_default\""));
+
+  let err3 = schema
+    .resolve(&ConfigValue::object(vec![("required_no_default".into(), ConfigValue::String("ok".into())), ("bad_default".into(), ConfigValue::Int(80)), ("extra".into(), ConfigValue::Bool(true))]))
+    .unwrap_err();
+  assert_eq!(err3.path, "$");
+  assert!(err3.message.contains("unknown field \"extra\""));
 }
 
 #[test]
@@ -404,8 +481,8 @@ fn resolve_enforces_max_schema_depth() {
     schema = SchemaType::Array { items: Box::new(schema), max_items: None };
     value = ConfigValue::Array(vec![value]);
   }
-  let errs = schema.resolve(&value).unwrap_err();
-  assert!(errs.iter().any(|e| e.message.contains("nesting depth exceeded")), "unexpected errors: {errs:?}");
+  let err = schema.resolve(&value).unwrap_err();
+  assert!(err.message.contains("nesting depth exceeded"), "unexpected error: {err:?}");
 }
 
 #[test]
@@ -451,10 +528,9 @@ fn resolve_without_any_defaults_preserves_values_and_reports_errors() {
     ("items".into(), ConfigValue::Array(vec![ConfigValue::object(vec![("name".into(), ConfigValue::String("a".into()))])])),
     ("labels".into(), ConfigValue::object(vec![("k".into(), ConfigValue::Bool(false))])),
   ]);
-  let errs = schema.resolve(&bad).unwrap_err();
-  assert!(errs.iter().any(|e| e.path == "$.mode" && e.message.contains("no union variant matched")));
-  assert!(errs.iter().any(|e| e.path == "$.items[0]" && e.message.contains("missing required field \"count\"")));
-  assert!(errs.iter().any(|e| e.path == "$.labels.k" && e.message == "expected string, got boolean"));
+  let err = schema.resolve(&bad).unwrap_err();
+  assert_eq!(err.path, "$.items[0]");
+  assert!(err.message.contains("missing required field \"count\""));
 }
 
 #[test]
@@ -530,9 +606,8 @@ fn resolve_union_with_mixed_default_and_non_default_variants() {
   assert_eq!(union.resolve(&ConfigValue::Bool(true)).expect("resolve bool variant"), ConfigValue::Bool(true));
 
   // Matches no variant -> reports union failure with per-variant reasons.
-  let errs = union.resolve(&ConfigValue::Int(123)).unwrap_err();
-  assert_eq!(errs.len(), 1);
-  assert!(errs[0].message.starts_with("no union variant matched a number"));
+  let err = union.resolve(&ConfigValue::Int(123)).unwrap_err();
+  assert!(err.message.starts_with("no union variant matched a number"));
 }
 
 #[test]
@@ -554,8 +629,8 @@ fn resolve_respects_max_schema_depth_with_nested_defaults() {
   // Exceeding MAX_SCHEMA_DEPTH: returns nesting depth exceeded error without stack overflow.
   let too_deep_schema = SchemaType::Array { items: Box::new(SchemaType::Array { items: Box::new(ok_schema), max_items: None }), max_items: None };
   let too_deep_val = ConfigValue::Array(vec![ConfigValue::Array(vec![ok_val])]);
-  let errs = too_deep_schema.resolve(&too_deep_val).unwrap_err();
-  assert!(errs.iter().any(|e| e.message.contains("nesting depth exceeded")), "unexpected errors: {errs:?}");
+  let err = too_deep_schema.resolve(&too_deep_val).unwrap_err();
+  assert!(err.message.contains("nesting depth exceeded"), "unexpected error: {err:?}");
 }
 
 #[test]
@@ -580,24 +655,16 @@ fn resolves_nested_defaults_and_reports_multi_error_diagnostics() {
   // Already-populated input preserves exact values and passes validation.
   assert_eq!(schema.resolve(&resolved), Ok(resolved.clone()));
   assert!(schema.validate(&resolved).is_ok());
-  assert!(schema.validate_all(&resolved).is_ok());
 
-  // Invalid input produces multi-error diagnostics and custom root paths.
   let bad = ConfigValue::object(vec![
     ("endpoints".into(), ConfigValue::Array(vec![ConfigValue::object(vec![("url".into(), ConfigValue::Int(1))])])),
     ("services".into(), ConfigValue::object(vec![("svc".into(), ConfigValue::object(vec![]))])),
     ("extra".into(), ConfigValue::Bool(true)),
   ]);
-  let errs = schema.validate_all(&bad).unwrap_err();
-  assert_eq!(schema.validate(&bad).unwrap_err(), errs[0]);
-  assert!(errs.iter().any(|e| e.path == "$.endpoints[0].url" && e.message == "expected string, got number"));
-  assert!(errs.iter().any(|e| e.path == "$.services.svc" && e.message.contains("missing required field \"url\"")));
-  assert!(errs.iter().any(|e| e.path == "$" && e.message == "unknown field \"extra\""));
-
-  let custom_errs = schema.validate_all_at(&bad, "$.root").unwrap_err();
-  assert!(custom_errs.iter().any(|e| e.path == "$.root.endpoints[0].url"));
-  assert!(custom_errs.iter().any(|e| e.path == "$.root.services.svc"));
-  assert_eq!(schema.resolve(&bad).unwrap_err(), errs);
+  let err = schema.validate(&bad).unwrap_err();
+  assert_eq!(err.path, "$.endpoints[0].url");
+  assert_eq!(err.message, "expected string, got number");
+  assert_eq!(schema.resolve(&bad).unwrap_err(), err);
 }
 
 #[test]
@@ -621,28 +688,27 @@ fn union_structural_prefilter_mixed_variants_and_failure_diagnostics() {
   let ok_arr = ConfigValue::Array(vec![ConfigValue::String("a".into())]);
   assert_eq!(union.resolve(&ok_arr), Ok(ok_arr));
   let too_long = ConfigValue::Array(vec![ConfigValue::String("a".into()), ConfigValue::String("b".into()), ConfigValue::String("c".into())]);
-  let arr_errs = union.validate_all(&too_long).unwrap_err();
-  assert_eq!(arr_errs.len(), 1);
-  assert!(arr_errs[0].message.contains("more than 2 items"));
-  assert_eq!(union.resolve(&too_long).unwrap_err(), arr_errs);
+  let arr_err = union.validate(&too_long).unwrap_err();
+  assert!(arr_err.message.contains("more than 2 items"));
+  assert_eq!(union.resolve(&too_long).unwrap_err(), arr_err);
 
   // Total mismatch on object with nested type error and missing required field produces diagnostics.
   let bad_obj = ConfigValue::object(vec![("z_required".into(), ConfigValue::Int(99))]);
-  let err_msg = &union.resolve(&bad_obj).unwrap_err()[0].message;
+  let err_msg = union.resolve(&bad_obj).unwrap_err().message;
   assert!(err_msg.contains("$.z_required: expected string, got number"), "unexpected: {err_msg}");
   assert!(err_msg.contains("missing required field \"token\""), "unexpected: {err_msg}");
-  assert_eq!(union.validate(&bad_obj).unwrap_err().message, *err_msg);
+  assert_eq!(union.validate(&bad_obj).unwrap_err().message, err_msg);
 
   // Union variant whose only failure is an invalid default still fails instead of silently accepting.
   let bad_def_union = SchemaType::Union { variants: vec![SchemaType::object().field_with_default("port", u16::schema(), ConfigValue::Int(-5)).build(), SchemaType::Boolean] };
   let empty = ConfigValue::object(vec![]);
-  let u_errs = bad_def_union.resolve(&empty).unwrap_err();
-  assert!(u_errs[0].message.contains("below the minimum"), "unexpected: {u_errs:?}");
+  let u_err = bad_def_union.resolve(&empty).unwrap_err();
+  assert!(u_err.message.contains("below the minimum"), "unexpected: {u_err:?}");
 
   // Empty union fails.
   let empty_union = SchemaType::Union { variants: vec![] };
   let empty_err = empty_union.resolve(&ConfigValue::Null).unwrap_err();
-  assert_eq!(empty_err[0].message, "no union variant matched a null");
+  assert_eq!(empty_err.message, "no union variant matched a null");
 }
 
 #[test]
@@ -658,8 +724,7 @@ fn enforces_max_schema_depth_and_large_one_of() {
   let miss = ConfigValue::String("variant_9999".into());
   let miss_err = one_of_schema.validate(&miss).unwrap_err();
   assert!(miss_err.message.starts_with("value must be one of [\"variant_0000\""));
-  assert_eq!(one_of_schema.validate_all(&miss).unwrap_err(), vec![miss_err.clone()]);
-  assert_eq!(one_of_schema.resolve(&miss).unwrap_err(), vec![miss_err]);
+  assert_eq!(one_of_schema.resolve(&miss).unwrap_err(), miss_err);
 }
 
 fn tag_str(tags: &[&str]) -> SchemaType {
@@ -684,7 +749,6 @@ fn tagged_union_64_variants_dispatch_and_errors() {
     let input =
       ConfigValue::object(vec![("env".into(), ConfigValue::String("prod".into())), ("kind".into(), ConfigValue::String(format!("v{idx:02}"))), ("payload".into(), ConfigValue::Int(idx as i64))]);
     assert!(union.validate(&input).is_ok());
-    assert_eq!(union.validate_all(&input), Ok(()));
     let resolved = union.resolve(&input).expect("resolve tagged variant");
     assert_eq!(resolved.get("retries"), Some(&ConfigValue::Int(idx as i64)));
   }
@@ -697,8 +761,7 @@ fn tagged_union_64_variants_dispatch_and_errors() {
   ] {
     let err = union.validate(&bad).unwrap_err();
     assert!(err.message.starts_with("no union variant matched a object"));
-    assert_eq!(union.validate_all(&bad).unwrap_err(), vec![err.clone()]);
-    assert_eq!(union.resolve(&bad).unwrap_err(), vec![err]);
+    assert_eq!(union.resolve(&bad).unwrap_err(), err);
   }
 }
 
@@ -813,14 +876,9 @@ fn strict_and_lenient_large_object_field_validation() {
     multi_bad.push(("extra_a".into(), ConfigValue::Null));
     multi_bad.push(("extra_b".into(), ConfigValue::Int(1)));
     let multi_val = ConfigValue::object(multi_bad);
-    let errs = strict_schema.validate_all(&multi_val).unwrap_err();
-    assert_eq!(errs.len(), 4);
-    assert_eq!(errs[0].message, "missing required field \"f_000\"");
-    assert_eq!(errs[1].path, "$.f_001");
-    assert_eq!(errs[1].message, "expected number, got string");
-    assert_eq!(errs[2].message, "unknown field \"extra_a\"");
-    assert_eq!(errs[3].message, "unknown field \"extra_b\"");
-    assert_eq!(strict_schema.resolve(&multi_val).unwrap_err(), errs);
+    let err = strict_schema.validate(&multi_val).unwrap_err();
+    assert_eq!(err.message, "missing required field \"f_000\"");
+    assert_eq!(strict_schema.resolve(&multi_val).unwrap_err(), err);
   }
 }
 
@@ -845,13 +903,10 @@ fn lazy_path_stack_and_custom_prefix_formatting() {
     )]),
   )]);
 
-  for prefix in ["$", "cfg.root", ""] {
-    let errs = root.validate_all_at(&bad, prefix).unwrap_err();
-    assert_eq!(errs.len(), 1);
-    assert_eq!(errs[0].path, format!("{prefix}.groups.primary[1]"));
-    assert!(errs[0].message.contains(&format!("{prefix}.groups.primary[1].count: -3 is below the minimum 0")));
-  }
-  assert_eq!(root.resolve(&bad).unwrap_err()[0].path, "$.groups.primary[1]");
+  let err = root.validate(&bad).unwrap_err();
+  assert_eq!(err.path, "$.groups.primary[1]");
+  assert!(err.message.contains("$.groups.primary[1].count: -3 is below the minimum 0"));
+  assert_eq!(root.resolve(&bad).unwrap_err().path, "$.groups.primary[1]");
 }
 
 #[test]
@@ -859,10 +914,6 @@ fn exact_64bit_integer_and_float_bounds() {
   let check = |schema: &SchemaType, val: &ConfigValue, expect_ok: bool| {
     let one = schema.validate(val);
     assert_eq!(one.is_ok(), expect_ok, "unexpected validate result for {val:?}: {one:?}");
-    let all = schema.validate_all(val);
-    assert_eq!(all.is_ok(), expect_ok);
-    let at = schema.validate_all_at(val, "$.num");
-    assert_eq!(at.is_ok(), expect_ok);
     let res = schema.resolve(val);
     assert_eq!(res.is_ok(), expect_ok);
   };
@@ -1005,14 +1056,14 @@ fn resolve_build_on_write_partial_and_full_array_map_and_object_updates() {
 
   // Failure after partial update reports errors.
   let bad_arr = ConfigValue::Array(vec![omitted("a"), ConfigValue::object(vec![])]);
-  let arr_errs = arr_schema.resolve(&bad_arr).unwrap_err();
-  assert_eq!(arr_errs[0].path, "$[1]");
-  assert!(arr_errs[0].message.contains("missing required field \"id\""));
+  let arr_err = arr_schema.resolve(&bad_arr).unwrap_err();
+  assert_eq!(arr_err.path, "$[1]");
+  assert!(arr_err.message.contains("missing required field \"id\""));
 
   let bad_obj = ConfigValue::object(vec![("zebra".into(), omitted("z")), ("alpha".into(), populated("a")), ("unknown".into(), ConfigValue::Bool(true))]);
-  let obj_errs = obj_schema.resolve(&bad_obj).unwrap_err();
-  assert_eq!(obj_errs[0].path, "$");
-  assert_eq!(obj_errs[0].message, "unknown field \"unknown\"");
+  let obj_err = obj_schema.resolve(&bad_obj).unwrap_err();
+  assert_eq!(obj_err.path, "$");
+  assert_eq!(obj_err.message, "unknown field \"unknown\"");
 }
 
 #[test]
@@ -1059,9 +1110,9 @@ fn handles_invalid_static_defaults_when_supplied_or_omitted() {
 
   // Omitting invalid-default fields reports exact runtime error paths and messages.
   let omitted = ConfigValue::object(vec![]);
-  let errs = schema.resolve(&omitted).unwrap_err();
-  assert!(errs.iter().any(|e| e.path == "$.bad_scalar" && e.message.contains("below the minimum")));
-  assert!(errs.iter().any(|e| e.path == "$.bad_nested.port" && e.message.contains("below the minimum")));
+  let err = schema.resolve(&omitted).unwrap_err();
+  assert!(err.path == "$.bad_nested.port" || err.path == "$.bad_scalar");
+  assert!(err.message.contains("below the minimum"));
 }
 
 #[test]
@@ -1085,8 +1136,8 @@ fn enforces_max_schema_depth_on_nested_defaults() {
   // At MAX_SCHEMA_DEPTH - 2 arrays: outer at d=126, inner at 127, leaf at 128 (>= 128) -> Err.
   let (edge_s, edge_v) = wrap_arrays(outer.clone(), ConfigValue::object(vec![]), MAX_SCHEMA_DEPTH - 2);
   let edge_err = edge_s.resolve(&edge_v).unwrap_err();
-  assert!(edge_err[0].path.ends_with(".inner.leaf"), "unexpected path: {:?}", edge_err);
-  assert!(edge_err[0].message.contains("nesting depth exceeded"));
+  assert!(edge_err.path.ends_with(".inner.leaf"), "unexpected path: {:?}", edge_err);
+  assert!(edge_err.message.contains("nesting depth exceeded"));
 
   // At MAX_SCHEMA_DEPTH - 1 arrays: outer at d=127, inner at 128 (>= 128) -> Err.
   let (deep_s, deep_v) = wrap_arrays(outer, ConfigValue::object(vec![]), MAX_SCHEMA_DEPTH - 1);
@@ -1159,10 +1210,9 @@ fn resolve_map_hash_index_preservation_at_and_above_threshold() {
     // Error after partial CoW mutation reports the failing key path cleanly.
     let mut bad_entries: Vec<(String, ConfigValue)> = keys.iter().enumerate().map(|(i, k)| (k.clone(), if i == 0 { omitted(k) } else { populated(k) })).collect();
     bad_entries[count - 1].1 = ConfigValue::object(vec![]);
-    let errs = map_schema.resolve(&ConfigValue::object(bad_entries)).unwrap_err();
-    assert_eq!(errs.len(), 1);
-    assert_eq!(errs[0].path, format!("$.{}", keys[count - 1]));
-    assert!(errs[0].message.contains("missing required field \"id\""));
+    let err = map_schema.resolve(&ConfigValue::object(bad_entries)).unwrap_err();
+    assert_eq!(err.path, format!("$.{}", keys[count - 1]));
+    assert!(err.message.contains("missing required field \"id\""));
   }
 }
 
@@ -1251,8 +1301,6 @@ fn resolve_object_hash_index_updates_and_appends_at_and_above_threshold() {
 fn validates_and_resolves_number_with_nan_bounds() {
   let check_all = |schema: &SchemaType, val: &ConfigValue, expect_ok: bool| {
     assert_eq!(schema.validate(val).is_ok(), expect_ok, "validate mismatch for {schema:?} on {val:?}");
-    assert_eq!(schema.validate_all(val).is_ok(), expect_ok, "validate_all mismatch for {schema:?} on {val:?}");
-    assert_eq!(schema.validate_all_at(val, "$.n").is_ok(), expect_ok, "validate_all_at mismatch for {schema:?} on {val:?}");
     assert_eq!(schema.resolve(val).is_ok(), expect_ok, "resolve mismatch for {schema:?} on {val:?}");
   };
 

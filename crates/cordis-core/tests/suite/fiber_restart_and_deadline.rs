@@ -1,5 +1,5 @@
-use crate::common::{assert_fiber_error, noop_component};
-use cordis_core::{AccessErrorKind, Component, Context, CoreError, CoreErrorKind, Disposable, EffectOutput, FiberErrorCode, FiberOptions, FiberState, Inject};
+use crate::common::noop_component;
+use cordis_core::{Component, Context, CoreError, Disposable, EffectOutput, FiberOptions, FiberState, Inject};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,9 +12,7 @@ fn count_timeout_errors(root: &Context) -> Arc<AtomicUsize> {
   root
     .components()
     .on_error(move |report| {
-      if let CoreErrorKind::Fiber(fe) = report.error.kind()
-        && fe.code == FiberErrorCode::Timeout
-      {
+      if matches!(report.error, CoreError::Timeout { .. }) {
         c.fetch_add(1, Ordering::SeqCst);
       }
       Ok(())
@@ -165,7 +163,7 @@ async fn hung_fiber_task_times_out_within_dispose_timeout_on_restart_and_dispose
   f1.restart().unwrap();
   assert_eq!(f1.settle().await.state(), FiberState::Failed);
   assert!(start.elapsed() < Duration::from_millis(500), "restart hung for {:?}", start.elapsed());
-  assert_fiber_error(&f1.await_active().await.unwrap_err(), FiberErrorCode::Timeout);
+  assert!(matches!(f1.await_active().await.unwrap_err(), CoreError::Timeout { .. }));
   assert!(timeout_reports.load(Ordering::SeqCst) >= 1);
 
   let before_dispose_reports = timeout_reports.load(Ordering::SeqCst);
@@ -218,7 +216,7 @@ async fn blocked_dependent_times_out_provider_disposal_detaches_upstream_and_wak
     )
     .unwrap();
   match contender_fiber.await_active().await.unwrap_err().kind() {
-    CoreErrorKind::Access(ae) => assert_eq!(ae.kind, AccessErrorKind::AlreadyRegistered),
+    CoreError::AlreadyRegistered { .. } => {}
     other => panic!("expected AlreadyRegistered, got {other:?}"),
   }
   assert_eq!(contender_fiber.state(), FiberState::Failed);
@@ -411,7 +409,7 @@ async fn mixed_disposer_error_and_timeout_reports_error_and_fails_with_timeout()
 
   fiber.restart().unwrap();
   assert_eq!(fiber.settle().await.state(), FiberState::Failed);
-  assert_fiber_error(&fiber.await_active().await.unwrap_err(), FiberErrorCode::Timeout);
+  assert!(matches!(fiber.await_active().await.unwrap_err(), CoreError::Timeout { .. }));
 
   let errors = reported.lock().unwrap();
   assert!(errors.iter().any(|e| e.contains("early-non-timeout-dispose-err")), "expected non-timeout disposer error to be reported, got: {errors:?}");
@@ -711,7 +709,7 @@ async fn stale_context_effect_with_async_disposer_schedules_async_cleanup() {
   proceed_tx.send(()).unwrap();
 
   let err = effect_handle.await.unwrap().expect_err("stale context must reject effect");
-  assert_fiber_error(&err, FiberErrorCode::StaleContext);
+  assert!(matches!(err, CoreError::StaleContext { .. }));
 
   root.flush().await;
   assert!(async_disposer_ran.load(Ordering::SeqCst), "async disposer from stale-context effect must execute on scheduler flush");
@@ -1124,24 +1122,18 @@ async fn stale_context_set_and_set_named_after_restart_return_inactive_context()
     .unwrap();
 
   let typed_err = stale_ctx.services().set(Arc::new(RestartedTypedService(999))).expect_err("stale context set() must fail");
-  assert_eq!(typed_err.kind, AccessErrorKind::InactiveContext);
+  assert!(matches!(typed_err, CoreError::InactiveContext(_)));
   assert_eq!(root.services().get::<RestartedTypedService>().unwrap().0, 2, "restarted typed service must remain intact");
   assert!(events.lock().unwrap().is_empty(), "stale context set() must not emit service_change");
 
   let named_err = stale_ctx.services().set_named("restarted_named", Arc::new(999u32)).expect_err("stale context set_named() must fail");
-  match named_err.kind() {
-    CoreErrorKind::Access(ae) => assert_eq!(ae.kind, AccessErrorKind::InactiveContext),
-    other => panic!("expected InactiveContext, got {other:?}"),
-  }
+  assert!(matches!(named_err, CoreError::InactiveContext(_)));
   assert_eq!(*root.service_named::<u32>("restarted_named").unwrap(), 2, "restarted named service must remain intact");
   assert!(events.lock().unwrap().is_empty(), "stale context set_named() must not emit service_change");
 
   // Absent service must also return InactiveContext and never fall through to provide_inner.
   let absent_err = stale_ctx.services().set_named("stale_never_provided", Arc::new(999u32)).expect_err("stale context set_named() on absent service must fail");
-  match absent_err.kind() {
-    CoreErrorKind::Access(ae) => assert_eq!(ae.kind, AccessErrorKind::InactiveContext),
-    other => panic!("expected InactiveContext, got {other:?}"),
-  }
+  assert!(matches!(absent_err, CoreError::InactiveContext(_)));
   assert!(root.service_named::<u32>("stale_never_provided").is_err(), "stale context set_named() must not fall through to provide_inner");
   assert!(events.lock().unwrap().is_empty(), "stale context set_named() on absent service must not emit service_change");
 

@@ -1,8 +1,6 @@
-use crate::common::{assert_fiber_error, noop_component};
+use crate::common::noop_component;
 use crate::{define_event, define_service};
-use cordis_core::{
-  AccessErrorKind, Component, Context, CoreError, CoreErrorKind, Disposable, EffectOutput, EventKey, EventOptions, FiberErrorCode, FiberOptions, FiberSnapshot, FiberState, Inject, Service, SyncMode,
-};
+use cordis_core::{Component, Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, FiberOptions, FiberSnapshot, FiberState, Inject, Service, SyncMode};
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -151,10 +149,7 @@ async fn failed_contender_restarts_automatically_when_active_holder_disposes() {
 
   let backup_fiber = root.use_component(named_provider("BackupDb", "db", "backup")).unwrap();
   let err = backup_fiber.await_active().await.unwrap_err();
-  match err.kind() {
-    CoreErrorKind::Access(ae) => assert_eq!(ae.kind, AccessErrorKind::AlreadyRegistered),
-    other => panic!("expected AlreadyRegistered, got {other:?}"),
-  }
+  assert!(matches!(err, CoreError::AlreadyRegistered { .. }));
   assert_eq!(backup_fiber.state(), FiberState::Failed);
 
   primary_fiber.dispose().await.unwrap();
@@ -215,10 +210,7 @@ async fn duplicate_provide_by_same_fiber_does_not_register_self_as_contender() {
     )
     .unwrap();
   let err = fiber.await_active().await.unwrap_err();
-  match err.kind() {
-    CoreErrorKind::Access(ae) => assert_eq!(ae.kind, AccessErrorKind::AlreadyRegistered),
-    other => panic!("expected AlreadyRegistered, got {other:?}"),
-  }
+  assert!(matches!(err, CoreError::AlreadyRegistered { .. }));
   assert_eq!(fiber.state(), FiberState::Failed);
 
   root.flush().await;
@@ -629,10 +621,9 @@ async fn fiber_lifecycle_states_and_transitions() {
   assert!(!fiber.is_ready());
 
   let err = fiber.await_active().await.unwrap_err();
-  let fe = assert_fiber_error(&err, FiberErrorCode::Pending);
-  assert_eq!(fe.missing, Some(vec!["foo".to_owned()]));
+  assert_eq!(err, CoreError::Pending(vec!["foo".to_owned()]));
 
-  assert_eq!(fiber.ctx().service::<FooService>().unwrap_err().kind, AccessErrorKind::InactiveContext);
+  assert!(matches!(fiber.ctx().service::<FooService>().unwrap_err(), CoreError::InactiveContext(_)));
 
   let _provide_dispose = root.provide(Arc::new(FooService(42))).unwrap();
   fiber.await_active().await.unwrap();
@@ -650,8 +641,8 @@ async fn fiber_lifecycle_states_and_transitions() {
   assert_eq!(fiber.state(), FiberState::Disposed);
   assert_eq!(disposed.load(Ordering::SeqCst), 2);
 
-  assert_eq!(fiber.restart().unwrap_err().code, FiberErrorCode::Disposed);
-  assert_fiber_error(&fiber.await_active().await.unwrap_err(), FiberErrorCode::Disposed);
+  assert_eq!(fiber.restart().unwrap_err(), CoreError::Disposed);
+  assert_eq!(fiber.await_active().await.unwrap_err(), CoreError::Disposed);
 }
 
 #[tokio::test]
@@ -1041,7 +1032,6 @@ async fn disposed_contenders_drop_handles_and_prune_buckets_while_incumbent_stay
 
   let incumbent = root.use_component(named_provider("IncumbentSvc", "contended_svc", 1u32)).unwrap();
   incumbent.await_active().await.unwrap();
-  assert_eq!(root.components().contender_bucket_count(), 0);
 
   let mut weak_cfgs: Vec<Weak<PayloadConfig>> = Vec::new();
   let mut weak_parent_probes: Vec<Weak<DropProbe>> = Vec::new();
@@ -1065,11 +1055,9 @@ async fn disposed_contenders_drop_handles_and_prune_buckets_while_incumbent_stay
 
     assert!(contender.await_active().await.is_err());
     assert_eq!(contender.state(), FiberState::Failed);
-    assert_eq!(root.components().contender_bucket_count(), 1);
 
     contender.dispose().await.unwrap();
     assert_eq!(contender.state(), FiberState::Disposed);
-    assert_eq!(root.components().contender_bucket_count(), 0, "disposed contender bucket must be pruned immediately while incumbent is active");
     assert!(weak_cfgs.last().unwrap().upgrade().is_none(), "disposed contender config must drop immediately");
 
     drop(contender);
@@ -1084,11 +1072,9 @@ async fn disposed_contenders_drop_handles_and_prune_buckets_while_incumbent_stay
   let backup = root.use_component(named_provider("LiveBackupSvc", "contended_svc", 99u32)).unwrap();
   assert!(backup.await_active().await.is_err());
   assert_eq!(backup.state(), FiberState::Failed);
-  assert_eq!(root.components().contender_bucket_count(), 1);
 
   incumbent.dispose().await.unwrap();
   backup.await_active().await.unwrap();
   assert_eq!(backup.state(), FiberState::Active);
   assert_eq!(*root.service_named::<u32>("contended_svc").unwrap(), 99);
-  assert_eq!(root.components().contender_bucket_count(), 0);
 }

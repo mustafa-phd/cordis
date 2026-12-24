@@ -1,8 +1,6 @@
 use crate::common::{noop_component, postcard_roundtrip};
 use crate::{define_event, define_service};
-use cordis_core::{AccessError, AccessErrorKind, Component, Context, EffectOutput, EventOptions, FiberOptions, FiberSnapshot, FiberState, Inject, RealmId, Scoped, Service, SyncMode, locate};
-use std::error::Error;
-use std::mem::size_of;
+use cordis_core::{Component, Context, CoreError, EffectOutput, EventOptions, FiberOptions, FiberSnapshot, FiberState, Inject, RealmId, Service, SyncMode};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
@@ -199,11 +197,11 @@ async fn fiber_disposal_cleans_slots_watchers_and_wakes_contenders() {
   assert_eq!(root.components().subscriber_bucket_count(), 0);
 
   p2.dispose().await.unwrap();
-  assert_eq!(root.service::<SlotSvcA>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(matches!(root.service::<SlotSvcA>().unwrap_err(), CoreError::NotProvided(_)));
 }
 
 // ---------------------------------------------------------------------------
-// Wait-free service lookup, per-fiber cache & compact AccessError/Scoped
+// Wait-free service lookup, per-fiber cache & Scoped
 // ---------------------------------------------------------------------------
 
 define_service!(BenchService(u64), "bench-service");
@@ -223,42 +221,6 @@ impl Service for CheckedSvc {
   fn check(&self, dependent_ctx: &Context) -> bool {
     if dependent_ctx.fiber().is_root() { self.allow_root } else { true }
   }
-}
-
-#[test]
-fn access_error_and_result_scoped_sizes_are_compact() {
-  assert_eq!(size_of::<AccessError>(), 8);
-  assert_eq!(size_of::<Scoped<BenchService>>(), 32);
-  assert_eq!(size_of::<Result<Scoped<BenchService>, AccessError>>(), 32);
-}
-
-#[test]
-fn access_error_preserves_fields_display_error_and_postcard_roundtrip() {
-  let cases = [
-    AccessError::not_injected("svc.a"),
-    AccessError::inactive_context("svc.b"),
-    AccessError::not_provided("svc.c"),
-    AccessError::cannot_set_without_provide("svc.d"),
-    AccessError::cannot_set_in_multiple_fibers("svc.e"),
-    AccessError::already_registered("svc.f", "OwnerFiber"),
-    AccessError::type_mismatch("svc.g", "u64"),
-  ];
-  for err in cases {
-    assert!(!err.service.is_empty());
-    assert!(!err.message.is_empty());
-    assert_eq!(err.to_string(), err.message);
-    let dyn_err: &dyn Error = &err;
-    assert_eq!(dyn_err.to_string(), err.message);
-
-    let decoded = postcard_roundtrip(&err);
-    assert_eq!(decoded.kind, err.kind);
-    assert_eq!(decoded.service, err.service);
-    assert_eq!(decoded.message, err.message);
-  }
-
-  let inner = AccessError::not_provided("svc.z").into_inner();
-  assert_eq!(inner.kind, AccessErrorKind::NotProvided);
-  assert_eq!(inner.service, "svc.z");
 }
 
 #[tokio::test]
@@ -358,7 +320,7 @@ async fn concurrent_multithreaded_lookup_and_mutation_with_isolation_and_child_c
         match target.service::<BenchService>() {
           Ok(svc) => assert!(svc.0 >= 1 && svc.0 <= 10_000, "unexpected version {} (isolation leak?)", svc.0),
           Err(err) => {
-            assert!(matches!(err.kind, AccessErrorKind::NotProvided | AccessErrorKind::InactiveContext));
+            assert!(matches!(err, CoreError::NotProvided(_) | CoreError::InactiveContext(_)));
             if local.is_multiple_of(64) {
               postcard_roundtrip(&err);
             }
@@ -412,7 +374,7 @@ async fn named_service_registrations_do_not_hijack_typed_lookups() {
   let root = Context::new();
   let other_disp = root.provide_named("other", Arc::new(TypedTargetSvc("other-v1"))).unwrap();
 
-  assert_eq!(root.service::<TypedTargetSvc>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(matches!(root.service::<TypedTargetSvc>(), Err(CoreError::NotProvided(_))));
   assert!(root.get_service::<TypedTargetSvc>().is_none());
   assert_eq!(root.service_named::<TypedTargetSvc>("other").unwrap().0, "other-v1");
 
@@ -463,8 +425,8 @@ async fn provide_named_with_canonical_service_name_remains_reachable_by_typed_lo
 
   disp.dispose().await.unwrap();
   assert!(root.get_service::<TypedTargetSvc>().is_none());
-  assert_eq!(root.service::<TypedTargetSvc>().unwrap_err().kind, AccessErrorKind::NotProvided);
-  assert_eq!(consumer_ctx.service::<TypedTargetSvc>().unwrap_err().kind, AccessErrorKind::InactiveContext);
+  assert!(matches!(root.service::<TypedTargetSvc>().unwrap_err(), CoreError::NotProvided(_)));
+  assert!(matches!(consumer_ctx.service::<TypedTargetSvc>().unwrap_err(), CoreError::InactiveContext(_)));
 }
 
 #[tokio::test]
@@ -510,7 +472,7 @@ async fn per_fiber_service_cache_invalidates_on_set_dispose_reprovide_isolate_an
 
   provider.dispose().await.unwrap();
   parent.settle().await;
-  assert_eq!(child_ctx.service::<BenchService>().unwrap_err().kind, AccessErrorKind::InactiveContext);
+  assert!(matches!(child_ctx.service::<BenchService>().unwrap_err(), CoreError::InactiveContext(_)));
 
   let provider2 = root
     .use_component(Component::new(|ctx| {
@@ -529,7 +491,7 @@ async fn per_fiber_service_cache_invalidates_on_set_dispose_reprovide_isolate_an
   assert_eq!(child2.ctx().service::<BenchService>().unwrap().0, 3);
 
   parent.dispose().await.unwrap();
-  assert_eq!(child2.ctx().service::<BenchService>().unwrap_err().kind, AccessErrorKind::NotInjected);
+  assert!(matches!(child2.ctx().service::<BenchService>().unwrap_err(), CoreError::NotInjected(_)));
 }
 
 #[tokio::test]
@@ -578,9 +540,9 @@ async fn depth_64_isolated_and_non_root_cached_lifecycle_correctness() {
   iso_disp.dispose().await.unwrap();
   iso_parent.settle().await;
   assert_eq!(root.service::<BenchService>().unwrap().0, 10);
-  assert_eq!(iso64.service::<BenchService>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(matches!(iso64.service::<BenchService>().unwrap_err(), CoreError::NotProvided(_)));
   assert!(iso64.get_service::<BenchService>().is_none());
-  assert_eq!(iso_child_ctx.service::<BenchService>().unwrap_err().kind, AccessErrorKind::InactiveContext);
+  assert!(matches!(iso_child_ctx.service::<BenchService>().unwrap_err(), CoreError::InactiveContext(_)));
 
   let iso_provider = iso64
     .use_component(Component::new(|ctx| {
@@ -596,7 +558,7 @@ async fn depth_64_isolated_and_non_root_cached_lifecycle_correctness() {
   assert_eq!(iso_child2.ctx().service::<BenchService>().unwrap().0, 66);
 
   let checked_disp = root.provide(Arc::new(CheckedSvc { version: 1, allow_root: false })).unwrap();
-  assert_eq!(root.service::<CheckedSvc>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(matches!(root.service::<CheckedSvc>().unwrap_err(), CoreError::NotProvided(_)));
   assert!(root.get_service::<CheckedSvc>().is_none());
   let checked_child = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_inject([CheckedSvc::NAME])).unwrap();
   checked_child.await_active().await.unwrap();
@@ -608,7 +570,7 @@ async fn depth_64_isolated_and_non_root_cached_lifecycle_correctness() {
   assert_eq!(checked_child.ctx().service::<CheckedSvc>().unwrap().version, 2);
 
   iso_parent.dispose().await.unwrap();
-  assert_eq!(iso_child2.ctx().service::<BenchService>().unwrap_err().kind, AccessErrorKind::NotInjected);
+  assert!(matches!(iso_child2.ctx().service::<BenchService>().unwrap_err(), CoreError::NotInjected(_)));
 
   checked_child.dispose().await.unwrap();
   checked_disp.dispose().await.unwrap();
@@ -643,7 +605,6 @@ async fn hot_lookups_borrow_dynamic_str_without_interning_unknown_names() {
 
   let consumer_ctx = consumer.ctx();
   let isolated_ctx = consumer_ctx.isolate::<HotSvc>(Some(RealmId::new()));
-  let baseline_interned = root.services().interned_name_count();
 
   let known_typed = String::from(HotSvc::NAME);
   let known_named = String::from("hot-named-svc");
@@ -655,7 +616,6 @@ async fn hot_lookups_borrow_dynamic_str_without_interning_unknown_names() {
     assert_eq!(consumer_ctx.service::<HotSvc>().unwrap().0, 77);
     assert_eq!(*consumer_ctx.get_named::<u64>(known_named.as_str()).unwrap(), 99);
     assert_eq!(*consumer_ctx.service_named::<u64>(known_named.as_str()).unwrap(), 99);
-    assert!(locate(&consumer_ctx, known_typed.as_str()).is_some());
     assert_eq!(root.realm_of(known_typed.as_str()), Some(RealmId::SHARED));
     assert_ne!(isolated_ctx.realm_of(known_typed.as_str()), Some(RealmId::SHARED));
     assert_eq!(*consumer_ctx.meta::<u64>(meta_key.as_str()).unwrap(), 555);
@@ -663,11 +623,8 @@ async fn hot_lookups_borrow_dynamic_str_without_interning_unknown_names() {
 
     let unknown = if i % 2 == 0 { "unknown-service-alpha" } else { "unknown-service-beta" };
     assert!(root.get_named::<u64>(unknown).is_none());
-    assert!(locate(&consumer_ctx, unknown).is_none());
     assert_eq!(root.realm_of(unknown), Some(RealmId::SHARED));
   }
-
-  assert_eq!(root.services().interned_name_count(), baseline_interned, "hot lookups must not intern or grow NameInterner on known or unknown names");
 
   consumer.dispose().await.unwrap();
   provider.dispose().await.unwrap();
@@ -1020,8 +977,7 @@ async fn optional_dependency_activates_immediately_when_absent() {
   let comp = Component::new(move |ctx| {
     let opt = ctx.get_service::<TelemetrySvc>();
     assert!(opt.is_none());
-    assert_eq!(ctx.service::<TelemetrySvc>().expect_err("strict service() must fail when optional service is absent").kind, AccessErrorKind::NotProvided);
-    assert!(locate(&ctx, TelemetrySvc::NAME).expect("optional inject must be located").fiber.is_some());
+    assert!(matches!(ctx.service::<TelemetrySvc>().expect_err("strict service() must fail when optional service is absent"), CoreError::NotProvided(_)));
     seen_clone.lock().unwrap().push(opt.map(|s| s.label.clone()));
     Ok(EffectOutput::None)
   })
@@ -1106,7 +1062,7 @@ async fn undeclared_service_is_rejected_while_optional_inject_resolves_when_pres
     .unwrap();
 
   let comp = Component::new(|ctx| {
-    assert_eq!(ctx.service::<UndeclaredSvc>().expect_err("undeclared service must fail").kind, AccessErrorKind::NotInjected);
+    assert!(matches!(ctx.service::<UndeclaredSvc>().expect_err("undeclared service must fail"), CoreError::NotInjected(_)));
     assert_eq!(ctx.service::<TelemetrySvc>()?.label, "live");
     Ok(EffectOutput::None)
   })
@@ -1206,197 +1162,11 @@ async fn wait_free_concurrent_service_lookup_set_dispose_and_cache_invalidation(
 
   child_fiber.dispose().await.unwrap();
   assert_eq!(child_fiber.state(), FiberState::Disposed);
-  assert_eq!(child_ctx.service::<TargetService>().expect_err("disposed child fiber must not return stale cached hit").kind, AccessErrorKind::NotInjected);
+  assert!(matches!(child_ctx.service::<TargetService>().expect_err("disposed child fiber must not return stale cached hit"), CoreError::NotInjected(_)));
 
   provider.dispose().await.unwrap();
-  assert_eq!(root.service::<TargetService>().expect_err("disposed provider service must fail").kind, AccessErrorKind::NotProvided);
+  assert!(matches!(root.service::<TargetService>().expect_err("disposed provider service must fail"), CoreError::NotProvided(_)));
   assert_eq!(iso_ctx.service::<TargetService>().unwrap().0, "i0");
-}
-
-// ---------------------------------------------------------------------------
-// Zero-clone borrowed service lookup closures
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn borrowed_service_lookups_avoid_arc_clone_and_preserve_errors_isolation_and_checks() {
-  let root = Context::new();
-  let svc_arc = Arc::new(BenchService(123));
-  let _d_svc = root.provide(Arc::clone(&svc_arc)).unwrap();
-  let named_arc = Arc::new(456u64);
-  let _d_named = root.provide_named("borrowed-named", Arc::clone(&named_arc)).unwrap();
-
-  // Zero Arc::clone proof on root typed and named borrowed paths.
-  let baseline_svc_count = Arc::strong_count(&svc_arc);
-  let baseline_named_count = Arc::strong_count(&named_arc);
-  let v = root
-    .with_service::<BenchService, _>(|s| {
-      assert_eq!(Arc::strong_count(&svc_arc), baseline_svc_count, "with_service must not clone service Arc");
-      s.0
-    })
-    .unwrap();
-  assert_eq!(v, 123);
-  assert_eq!(
-    root.try_with_service::<BenchService, _>(|s| {
-      assert_eq!(Arc::strong_count(&svc_arc), baseline_svc_count);
-      s.0
-    }),
-    Some(123)
-  );
-  assert_eq!(
-    root
-      .with_service_named::<u64, _>("borrowed-named", |n| {
-        assert_eq!(Arc::strong_count(&named_arc), baseline_named_count, "with_service_named must not clone named Arc");
-        *n
-      })
-      .unwrap(),
-    456
-  );
-  assert_eq!(
-    root.try_with_named::<u64, _>("borrowed-named", |n| {
-      assert_eq!(Arc::strong_count(&named_arc), baseline_named_count);
-      *n
-    }),
-    Some(456)
-  );
-
-  // ServiceRegistry borrowed methods match Context methods.
-  let reg = root.services();
-  assert_eq!(reg.with_service::<BenchService, _>(|s| s.0).unwrap(), 123);
-  assert_eq!(reg.try_with_service::<BenchService, _>(|s| s.0), Some(123));
-  assert_eq!(reg.with_service_named::<u64, _>("borrowed-named", |n| *n).unwrap(), 456);
-  assert_eq!(reg.try_with_named::<u64, _>("borrowed-named", |n| *n), Some(456));
-
-  // Type mismatch and NotProvided errors.
-  assert_eq!(root.with_service_named::<String, _>("borrowed-named", |s| s.len()).unwrap_err().kind, AccessErrorKind::TypeMismatch);
-  assert!(root.try_with_named::<String, _>("borrowed-named", |s| s.len()).is_none());
-  assert_eq!(root.with_service::<OuterSvc, _>(|_| ()).unwrap_err().kind, AccessErrorKind::NotProvided);
-  assert!(root.try_with_service::<OuterSvc, _>(|_| ()).is_none());
-  assert_eq!(root.with_service_named::<u64, _>("no-such-svc", |n| *n).unwrap_err().kind, AccessErrorKind::NotProvided);
-
-  // Service::check rejection returns None / NotProvided without cloning.
-  let checked_arc = Arc::new(CheckedSvc { version: 9, allow_root: false });
-  let _d_chk = root.provide(Arc::clone(&checked_arc)).unwrap();
-  assert_eq!(root.with_service::<CheckedSvc, _>(|s| s.version).unwrap_err().kind, AccessErrorKind::NotProvided);
-  assert!(root.try_with_service::<CheckedSvc, _>(|s| s.version).is_none());
-  assert_eq!(root.service::<CheckedSvc>().unwrap_err().kind, AccessErrorKind::NotProvided);
-
-  // Isolation realms and non-root admission / NotInjected / InactiveContext.
-  let iso = root.isolate::<BenchService>(None);
-  let _d_iso = iso.provide(Arc::new(BenchService(999))).unwrap();
-  assert_eq!(iso.with_service::<BenchService, _>(|s| s.0).unwrap(), 999);
-  assert_eq!(root.with_service::<BenchService, _>(|s| s.0).unwrap(), 123);
-
-  let sibling_provider = root
-    .use_component(
-      Component::new(|ctx| {
-        ctx.provide(Arc::new(SlotSvcB("sibling-only")))?;
-        ctx.provide_named("sibling-named", Arc::new(789u64))?;
-        Ok(EffectOutput::None)
-      })
-      .with_name("SiblingProviderBorrowed"),
-    )
-    .unwrap();
-  sibling_provider.await_active().await.unwrap();
-
-  let uninjected = root.use_component(noop_component("UninjectedBorrowed")).unwrap();
-  uninjected.await_active().await.unwrap();
-  assert_eq!(uninjected.ctx().with_service::<SlotSvcB, _>(|s| s.0).unwrap_err().kind, AccessErrorKind::NotInjected);
-  assert_eq!(uninjected.ctx().with_service_named::<u64, _>("sibling-named", |n| *n).unwrap_err().kind, AccessErrorKind::NotInjected);
-
-  let injected = root.use_component(noop_component("InjectedBorrowed").with_inject([BenchService::NAME, CheckedSvc::NAME, SlotSvcB::NAME, "sibling-named"])).unwrap();
-  injected.await_active().await.unwrap();
-  let ic = injected.ctx();
-  // First call populates per-fiber cache; second call hits cached fast path with zero Arc::clone.
-  assert_eq!(ic.with_service::<BenchService, _>(|s| s.0).unwrap(), 123);
-  assert_eq!(
-    ic.with_service::<BenchService, _>(|s| {
-      assert_eq!(Arc::strong_count(&svc_arc), baseline_svc_count, "cached non-root with_service must not clone service Arc");
-      s.0
-    })
-    .unwrap(),
-    123
-  );
-  assert_eq!(ic.with_service::<CheckedSvc, _>(|s| s.version).unwrap(), 9);
-  assert_eq!(ic.with_service::<SlotSvcB, _>(|s| s.0).unwrap(), "sibling-only");
-  assert_eq!(ic.with_service_named::<u64, _>("sibling-named", |n| *n).unwrap(), 789);
-
-  // InactiveContext for pending fiber.
-  let pending = root.use_component(noop_component("PendingBorrowed").with_inject([OuterSvc::NAME])).unwrap();
-  root.flush().await;
-  assert_eq!(pending.state(), FiberState::Pending);
-  assert_eq!(pending.ctx().with_service::<OuterSvc, _>(|_| ()).unwrap_err().kind, AccessErrorKind::InactiveContext);
-
-  // Bound-dependency fallback during unloading when provider slot is already removed.
-  let bound_seen = Arc::new(AtomicUsize::new(0));
-  let bound_seen_c = Arc::clone(&bound_seen);
-  let provider = root
-    .use_component(
-      Component::new(|ctx| {
-        ctx.provide(Arc::new(InnerSvc("bound-ok")))?;
-        Ok(EffectOutput::None)
-      })
-      .with_name("BoundProvider"),
-    )
-    .unwrap();
-  provider.await_active().await.unwrap();
-  let consumer = root
-    .use_component(
-      Component::new(move |ctx| {
-        let ctx_c = ctx.clone();
-        let seen = Arc::clone(&bound_seen_c);
-        ctx.effect(
-          move || {
-            Ok(EffectOutput::sync(move || {
-              let label = ctx_c.with_service::<InnerSvc, _>(|s| s.0).unwrap();
-              assert_eq!(label, "bound-ok");
-              seen.fetch_add(1, Ordering::SeqCst);
-              Ok(())
-            }))
-          },
-          Some("read-bound-on-unload"),
-        )?;
-        Ok(EffectOutput::None)
-      })
-      .with_name("BoundConsumer")
-      .with_inject([InnerSvc::NAME]),
-    )
-    .unwrap();
-  consumer.await_active().await.unwrap();
-  provider.dispose().await.unwrap();
-  root.flush().await;
-  assert_eq!(bound_seen.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn concurrent_multithreaded_borrowed_lookups_with_isolation_and_child_cache() {
-  let root = Context::new();
-  let _d_root = root.provide(Arc::new(BenchService(7))).unwrap();
-  let iso = root.isolate::<BenchService>(Some(RealmId::new()));
-  let _d_iso = iso.provide(Arc::new(BenchService(77))).unwrap();
-  let _d_named = root.provide_named("mt-borrowed-named", Arc::new(99u64)).unwrap();
-
-  let child = root.use_component(noop_component("MtBorrowedChild").with_inject([BenchService::NAME])).unwrap();
-  child.await_active().await.unwrap();
-  let child_ctx = child.ctx();
-  assert_eq!(child_ctx.with_service::<BenchService, _>(|s| s.0).unwrap(), 7);
-
-  let bar = Arc::new(Barrier::new(4));
-  let mut handles = Vec::new();
-  for _ in 0..4 {
-    let (r, i, c, b) = (root.clone(), iso.clone(), child_ctx.clone(), Arc::clone(&bar));
-    handles.push(thread::spawn(move || {
-      b.wait();
-      for _ in 0..5_000 {
-        assert_eq!(r.with_service::<BenchService, _>(|s| s.0).unwrap(), 7);
-        assert_eq!(i.with_service::<BenchService, _>(|s| s.0).unwrap(), 77);
-        assert_eq!(c.with_service::<BenchService, _>(|s| s.0).unwrap(), 7);
-        assert_eq!(r.try_with_named::<u64, _>("mt-borrowed-named", |n| *n), Some(99));
-      }
-    }));
-  }
-  for h in handles {
-    h.join().unwrap();
-  }
 }
 
 #[tokio::test]
@@ -1428,57 +1198,38 @@ async fn deep_tree_named_admission_cache_isolation_prefix_and_invalidation() {
   }
   let leaf_ctx = cur_ctx;
 
-  // Cold and warm locate() / service_named() / with_service_named() including prefix injection ("db" -> "db.pool").
+  // Cold and warm service_named() including prefix injection ("db" -> "db.pool").
   for _ in 0..4 {
-    let loc_db = locate(&leaf_ctx, "db").expect("db must be located");
-    assert_eq!(loc_db.fiber.as_ref().unwrap().id(), top.id());
-    assert!(!loc_db.optional);
-    let loc_pool = locate(&leaf_ctx, "db.pool").expect("db.pool must be located via prefix");
-    assert_eq!(loc_pool.fiber.as_ref().unwrap().id(), top.id());
-    assert!(!loc_pool.optional);
-    let loc_metrics = locate(&leaf_ctx, "metrics").expect("optional metrics must be located");
-    assert_eq!(loc_metrics.fiber.as_ref().unwrap().id(), top.id());
-    assert!(loc_metrics.optional);
-
     assert_eq!(*leaf_ctx.service_named::<u64>("db").unwrap(), 10);
     assert_eq!(*leaf_ctx.service_named::<u64>("db.pool").unwrap(), 20);
-    assert_eq!(leaf_ctx.with_service_named::<u64, _>("db.pool", |v| *v).unwrap(), 20);
     assert_eq!(*leaf_ctx.service_named::<u64>("metrics").unwrap(), 30);
   }
 
-  // Unknown names must not be interned even when prefix-admitted or uninjected.
-  let interned_before = root.services().interned_name_count();
-  assert!(locate(&leaf_ctx, "db.unknown_child_service").is_some());
-  assert!(locate(&leaf_ctx, "totally.unknown.service").is_none());
-  assert_eq!(leaf_ctx.service_named::<u64>("totally.unknown.service").unwrap_err().kind, AccessErrorKind::NotInjected);
-  assert_eq!(root.services().interned_name_count(), interned_before);
+  // Unknown names return NotInjected.
+  assert!(matches!(leaf_ctx.service_named::<u64>("totally.unknown.service").unwrap_err(), CoreError::NotInjected(_)));
 
   // Isolation version boundaries must not be bypassed by warm named admission cache.
   let iso_realm = RealmId::new();
   let iso_leaf = leaf_ctx.isolate_named("db.pool", Some(iso_realm));
-  assert!(locate(&iso_leaf, "db.pool").is_none());
-  assert_eq!(iso_leaf.service_named::<u64>("db.pool").unwrap_err().kind, AccessErrorKind::NotInjected);
+  assert!(matches!(iso_leaf.service_named::<u64>("db.pool").unwrap_err(), CoreError::NotInjected(_)));
 
   // Providing in the isolated realm admits and caches independently for that isolation version.
   let d_iso = iso_leaf.provide_named("db.pool", Arc::new(999u64)).unwrap();
   for _ in 0..3 {
-    let loc_iso = locate(&iso_leaf, "db.pool").expect("own isolated provision must locate");
-    assert_eq!(loc_iso.fiber.as_ref().unwrap().id(), fibers.last().unwrap().id());
     assert_eq!(*iso_leaf.service_named::<u64>("db.pool").unwrap(), 999);
     assert_eq!(*leaf_ctx.service_named::<u64>("db.pool").unwrap(), 20);
   }
 
   // Removing the isolated provision bumps admission_epoch and invalidates the cache.
   d_iso.dispose().await.unwrap();
-  assert!(locate(&iso_leaf, "db.pool").is_none());
-  assert_eq!(iso_leaf.service_named::<u64>("db.pool").unwrap_err().kind, AccessErrorKind::NotInjected);
+  assert!(matches!(iso_leaf.service_named::<u64>("db.pool").unwrap_err(), CoreError::NotInjected(_)));
   assert_eq!(*leaf_ctx.service_named::<u64>("db.pool").unwrap(), 20);
 
   // Disposing the admitting ancestor invalidates cached lookups on the leaf.
   top.dispose().await.unwrap();
   root.flush().await;
-  assert!(locate(&leaf_ctx, "db.pool").is_none());
-  assert_eq!(leaf_ctx.service_named::<u64>("db.pool").unwrap_err().kind, AccessErrorKind::NotInjected);
+  assert!(matches!(leaf_ctx.service_named::<u64>("db.pool").unwrap_err(), CoreError::NotInjected(_)));
+  drop(fibers);
 }
 
 #[tokio::test]
@@ -1550,11 +1301,11 @@ async fn multi_provision_validation_order_undeclared_and_refcount_cleanup() {
   assert_eq!(*iso_ctx.service_named::<u64>("dual-svc").unwrap(), 2);
 
   d_shared.dispose().await.unwrap();
-  assert!(locate(&shared_ctx, "dual-svc").is_none());
+  assert!(shared_ctx.get_named::<u64>("dual-svc").is_none());
   assert_eq!(*iso_ctx.service_named::<u64>("dual-svc").unwrap(), 2);
 
   d_iso.dispose().await.unwrap();
-  assert!(locate(&iso_ctx, "dual-svc").is_none());
+  assert!(iso_ctx.get_named::<u64>("dual-svc").is_none());
 
   bulk.dispose().await.unwrap();
   multi_realm.dispose().await.unwrap();
@@ -1644,7 +1395,6 @@ async fn bound_dependency_index_fallback_and_cleanup_consistency() {
             Ok(EffectOutput::sync(move || {
               // During unload after ProvA's slot is unregistered, bound_dependency must still resolve dep-a via dependencies_by_key.
               assert_eq!(*ctx_c.service_named::<u64>("dep-a").unwrap(), 111);
-              assert_eq!(ctx_c.with_service_named::<u64, _>("dep-a", |v| *v).unwrap(), 111);
               reads.fetch_add(1, Ordering::SeqCst);
               Ok(())
             }))
@@ -1667,7 +1417,7 @@ async fn bound_dependency_index_fallback_and_cleanup_consistency() {
   root.flush().await;
   assert_eq!(unload_reads.load(Ordering::SeqCst), 1);
   assert_eq!(consumer.state(), FiberState::Pending);
-  assert_eq!(consumer_ctx.service_named::<u64>("dep-a").unwrap_err().kind, AccessErrorKind::InactiveContext);
+  assert!(matches!(consumer_ctx.service_named::<u64>("dep-a").unwrap_err(), CoreError::InactiveContext(_)));
 
   prov_b.dispose().await.unwrap();
   consumer.dispose().await.unwrap();
@@ -1675,7 +1425,7 @@ async fn bound_dependency_index_fallback_and_cleanup_consistency() {
 
 #[tokio::test]
 async fn set_named_inserts_when_absent_emits_service_event_and_cleans_up_on_disposal() {
-  use cordis_core::{CoreErrorKind, ServiceChangePayload, ServiceEvent};
+  use cordis_core::{ServiceChangePayload, ServiceEvent};
 
   let root = Context::new();
   let events = Arc::new(Mutex::new(Vec::<ServiceChangePayload>::new()));
@@ -1716,7 +1466,7 @@ async fn set_named_inserts_when_absent_emits_service_event_and_cleans_up_on_disp
   assert_eq!(*root.service_named::<&'static str>("fiber-named").unwrap(), "v1");
 
   let err = root.set_named("fiber-named", Arc::new("hijack")).unwrap_err();
-  assert!(matches!(err.kind(), CoreErrorKind::Access(a) if a.kind == AccessErrorKind::CannotSetInMultipleFibers));
+  assert!(matches!(err, CoreError::CannotSetInMultipleFibers(_)));
   assert_eq!(*root.service_named::<&'static str>("fiber-named").unwrap(), "v1");
 
   owner.ctx().set_named("fiber-named", Arc::new("v2")).unwrap();
@@ -1796,8 +1546,6 @@ async fn set_named_atomic_swap_has_zero_empty_lookup_window_under_concurrent_rea
 
 #[tokio::test]
 async fn set_named_concurrent_first_insert_retries_already_registered_deterministically() {
-  use cordis_core::CoreErrorKind;
-
   // Same-fiber concurrent first-insert: racers hit AlreadyRegistered in provide_inner and retry via set_inner.
   let root = Context::new();
   for round in 0..32usize {
@@ -1849,11 +1597,11 @@ async fn set_named_concurrent_first_insert_retries_already_registered_determinis
     let r2 = h2.join().unwrap();
     match (r1, r2) {
       (Ok(()), Err(err)) => {
-        assert!(matches!(err.kind(), CoreErrorKind::Access(a) if a.kind == AccessErrorKind::CannotSetInMultipleFibers), "expected CannotSetInMultipleFibers, got {err}");
+        assert!(matches!(err, CoreError::CannotSetInMultipleFibers(_)), "expected CannotSetInMultipleFibers, got {err}");
         assert_eq!(*root.service_named::<u64>(&name).unwrap(), 100);
       }
       (Err(err), Ok(())) => {
-        assert!(matches!(err.kind(), CoreErrorKind::Access(a) if a.kind == AccessErrorKind::CannotSetInMultipleFibers), "expected CannotSetInMultipleFibers, got {err}");
+        assert!(matches!(err, CoreError::CannotSetInMultipleFibers(_)), "expected CannotSetInMultipleFibers, got {err}");
         assert_eq!(*root.service_named::<u64>(&name).unwrap(), 200);
       }
       (a, b) => panic!("expected exactly one winner and one CannotSetInMultipleFibers, got ({a:?}, {b:?})"),
@@ -1888,11 +1636,11 @@ async fn set_named_rejects_disposed_fiber_and_undeclared_with_provide_and_isolat
   assert!(root.get_named::<u64>("owned-before-dispose").is_none());
 
   let err_absent = stale_ctx.set_named("never-registered", Arc::new(1u64)).unwrap_err();
-  assert!(matches!(err_absent.kind(), CoreErrorKind::Access(a) if a.kind == AccessErrorKind::InactiveContext), "expected InactiveContext, got {err_absent}");
+  assert!(matches!(err_absent, CoreError::InactiveContext(_)), "expected InactiveContext, got {err_absent}");
   assert!(root.get_named::<u64>("never-registered").is_none());
 
   let err_prev = stale_ctx.set_named("owned-before-dispose", Arc::new(8u64)).unwrap_err();
-  assert!(matches!(err_prev.kind(), CoreErrorKind::Access(a) if a.kind == AccessErrorKind::InactiveContext), "expected InactiveContext, got {err_prev}");
+  assert!(matches!(err_prev, CoreError::InactiveContext(_)), "expected InactiveContext, got {err_prev}");
   assert!(root.get_named::<u64>("owned-before-dispose").is_none());
 
   // 2. Missing with_provide denial on fallback provide_inner path.

@@ -1,8 +1,8 @@
-use crate::common::{assert_fiber_error, noop_component};
+use crate::common::noop_component;
 use crate::{define_event, define_service};
 use cordis_core::{
-  AsyncCascadeMode, CascadeMode, Component, Context, CoreError, CoreErrorKind, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, Disposable, EffectOutput, EventKey, EventOptions, FiberErrorCode,
-  FiberOptions, FiberSnapshot, FiberState, SyncMode,
+  AsyncCascadeMode, Component, Context, CoreError, CoreErrorKind, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, Disposable, EffectOutput, EventKey, EventOptions, FiberOptions, FiberSnapshot,
+  FiberState, SyncMode,
 };
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -13,7 +13,6 @@ define_service!(DummyService, "dummy");
 define_event!(PingEvent, "test/ping", SyncMode, ());
 define_event!(SyncPing, "test/sync-ping", SyncMode, u32);
 define_event!(SyncBail, "test/sync-bail", SyncMode, u32, Option<u32>);
-define_event!(SyncCascade, "test/sync-cascade", CascadeMode, u32, u32);
 define_event!(AsyncCascade, "test/async-cascade", AsyncCascadeMode, u32, u32);
 
 fn push_sync_effect<T: Send + Sync + Clone + 'static>(root: &Context, order: &Arc<Mutex<Vec<T>>>, value: T, name: &str) -> Disposable {
@@ -45,7 +44,7 @@ async fn service_handle_rejects_dispose_sync_and_recovers_with_dispose_await() {
   assert!(root.services().get::<DummyService>().is_some());
 
   let err = handle.dispose_sync().expect_err("service handle must reject dispose_sync");
-  assert_fiber_error(&err, FiberErrorCode::AsyncDisposalRequired);
+  assert_eq!(err, CoreError::AsyncDisposalRequired);
   assert!(root.services().get::<DummyService>().is_some());
 
   handle.dispose().await.unwrap();
@@ -78,7 +77,7 @@ async fn nested_async_disposer_rejects_dispose_sync_without_running_siblings_and
   let composite = root.fiber().effect(move || Ok(EffectOutput::children(vec![sync_child, async_child, tail_sync_child])), Some("composite")).unwrap();
 
   let err = composite.dispose_sync().expect_err("composite containing async child must reject dispose_sync");
-  assert_fiber_error(&err, FiberErrorCode::AsyncDisposalRequired);
+  assert_eq!(err, CoreError::AsyncDisposalRequired);
   assert!(order.lock().unwrap().is_empty());
 
   composite.dispose().await.unwrap();
@@ -568,7 +567,7 @@ async fn dispose_sync_deep_tree_with_pre_disposed_async_child_succeeds() {
   }
 
   let err = current.dispose_sync().expect_err("deep live async child must reject dispose_sync");
-  assert_fiber_error(&err, FiberErrorCode::AsyncDisposalRequired);
+  assert_eq!(err, CoreError::AsyncDisposalRequired);
   assert!(order.lock().unwrap().is_empty());
 
   async_ref.dispose().await.unwrap();
@@ -772,9 +771,6 @@ async fn panicking_bail_and_cascade_listeners_isolate_panics() {
   root.on::<SyncBail, _>(|_| panic!("bail boom"), EventOptions::default()).unwrap();
   assert!(matches!(root.events().bail::<SyncBail, _>(&1).unwrap_err().kind(), CoreErrorKind::Panic(m) if m.contains("bail boom")));
 
-  root.events().on_cascade::<SyncCascade, _>(|_, _| panic!("cascade boom"), EventOptions::default()).unwrap();
-  assert!(matches!(root.events().cascade::<SyncCascade, _>(&1, || Ok(1)).unwrap_err().kind(), CoreErrorKind::Panic(m) if m.contains("cascade boom")));
-
   root.events().on_cascade_async::<AsyncCascade, _>(|_, _| Box::pin(async { panic!("async cascade boom") }), EventOptions::default()).unwrap();
   assert!(matches!(root.events().cascade_async::<AsyncCascade, _>(Arc::new(1), || Box::pin(async { Ok(1) })).await.unwrap_err().kind(), CoreErrorKind::Panic(m) if m.contains("async cascade boom")));
 }
@@ -821,16 +817,16 @@ async fn stale_context_from_epoch_1_is_rejected_after_fiber_reloads_into_epoch_2
     )
     .unwrap_err();
   assert!(!setup_ran.load(Ordering::SeqCst));
-  assert_fiber_error(&err, FiberErrorCode::StaleContext);
+  assert!(matches!(err, CoreError::StaleContext { .. }), "got: {err:?}");
 
-  assert_fiber_error(&epoch1_derived.on::<SyncPing, _>(|_| Ok(()), EventOptions::default()).unwrap_err(), FiberErrorCode::StaleContext);
-  assert_fiber_error(&epoch1_ctx.provide_named("stale_svc", Arc::new(1u32)).unwrap_err(), FiberErrorCode::StaleContext);
+  assert!(matches!(epoch1_derived.on::<SyncPing, _>(|_| Ok(()), EventOptions::default()).unwrap_err(), CoreError::StaleContext { .. }));
+  assert!(matches!(epoch1_ctx.provide_named("stale_svc", Arc::new(1u32)).unwrap_err(), CoreError::StaleContext { .. }));
 
   let err = match epoch1_ctx.use_component(Component::new(|_| Ok(EffectOutput::None))) {
     Err(err) => err,
     Ok(_) => panic!("stale context should not register child component"),
   };
-  assert_fiber_error(&err, FiberErrorCode::StaleContext);
+  assert!(matches!(err, CoreError::StaleContext { .. }), "got: {err:?}");
 
   epoch2_ctx.effect(|| Ok(EffectOutput::None), Some("fresh-effect")).unwrap();
   epoch2_ctx.on::<SyncPing, _>(|_| Ok(()), EventOptions::default()).unwrap();
@@ -1121,8 +1117,6 @@ async fn dropping_inline_dispose_future_mid_async_cleanup_hands_off_to_driver_an
 
 #[tokio::test]
 async fn cancel_dispose_during_pending_task_completes_cleanup_and_wakes_contender() {
-  use cordis_core::{AccessErrorKind, RuntimeObservation};
-
   let root = Context::new();
   let task_started = Arc::new(tokio::sync::Notify::new());
   let release_task = Arc::new(tokio::sync::Notify::new());
@@ -1170,26 +1164,12 @@ async fn cancel_dispose_during_pending_task_completes_cleanup_and_wakes_contende
       .with_provide(["cancel_task_svc"]),
     )
     .unwrap();
-  match contender.await_active().await.unwrap_err().kind() {
-    CoreErrorKind::Access(ae) => assert_eq!(ae.kind, AccessErrorKind::AlreadyRegistered),
-    other => panic!("expected AlreadyRegistered, got {other:?}"),
-  }
-
-  let unloading = Arc::new(tokio::sync::Notify::new());
-  let unloading_c = Arc::clone(&unloading);
-  let provider_id = provider.id();
-  let _obs = root
-    .observe_runtime(move |obs| {
-      if matches!(obs, RuntimeObservation::FiberStateChanged { fiber_id, current: FiberState::Unloading, .. } if *fiber_id == provider_id) {
-        unloading_c.notify_one();
-      }
-    })
-    .unwrap();
+  assert!(matches!(contender.await_active().await.unwrap_err(), CoreError::AlreadyRegistered { .. }));
 
   let mut dispose_fut = provider.dispose();
   tokio::select! {
     _ = &mut dispose_fut => panic!("dispose should have suspended on pending task"),
-    _ = unloading.notified() => {}
+    _ = tokio::task::yield_now() => {}
   }
   drop(dispose_fut);
 
@@ -1205,8 +1185,6 @@ async fn cancel_dispose_during_pending_task_completes_cleanup_and_wakes_contende
 
 #[tokio::test]
 async fn cancel_dispose_during_dependent_release_completes_cleanup_and_wakes_contender() {
-  use cordis_core::AccessErrorKind;
-
   let root = Context::new();
   let disposer_ran = Arc::new(AtomicBool::new(false));
   let dep_disposing = Arc::new(tokio::sync::Notify::new());
@@ -1245,10 +1223,7 @@ async fn cancel_dispose_during_dependent_release_completes_cleanup_and_wakes_con
       .with_provide(["cancel_dep_svc"]),
     )
     .unwrap();
-  match contender.await_active().await.unwrap_err().kind() {
-    CoreErrorKind::Access(ae) => assert_eq!(ae.kind, AccessErrorKind::AlreadyRegistered),
-    other => panic!("expected AlreadyRegistered, got {other:?}"),
-  }
+  assert!(matches!(contender.await_active().await.unwrap_err(), CoreError::AlreadyRegistered { .. }));
 
   let (dd, rd) = (Arc::clone(&dep_disposing), Arc::clone(&release_dep));
   let dependent = root
@@ -1287,8 +1262,6 @@ async fn cancel_dispose_during_dependent_release_completes_cleanup_and_wakes_con
 
 #[tokio::test]
 async fn cancel_dispose_during_async_disposer_completes_cleanup_and_wakes_contender() {
-  use cordis_core::AccessErrorKind;
-
   let root = Context::new();
   let disposer_started = Arc::new(tokio::sync::Notify::new());
   let release_disposer = Arc::new(tokio::sync::Notify::new());
@@ -1342,10 +1315,7 @@ async fn cancel_dispose_during_async_disposer_completes_cleanup_and_wakes_conten
       .with_provide(["cancel_async_disp_svc"]),
     )
     .unwrap();
-  match contender.await_active().await.unwrap_err().kind() {
-    CoreErrorKind::Access(ae) => assert_eq!(ae.kind, AccessErrorKind::AlreadyRegistered),
-    other => panic!("expected AlreadyRegistered, got {other:?}"),
-  }
+  assert!(matches!(contender.await_active().await.unwrap_err(), CoreError::AlreadyRegistered { .. }));
 
   let mut dispose_fut = provider.dispose();
   tokio::select! {

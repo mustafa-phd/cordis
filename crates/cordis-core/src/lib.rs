@@ -1,13 +1,22 @@
+#![forbid(unsafe_code)]
 //! Native Rust core runtime for Cordis.
 
 macro_rules! impl_default_new {
   ($($ty:ty),+ $(,)?) => { $(impl Default for $ty { fn default() -> Self { Self::new() } })+ };
 }
+macro_rules! impl_from {
+  ($($src:ty => $dst:ty: |$v:ident| $body:expr;)+) => { $(impl From<$src> for $dst { fn from($v: $src) -> Self { $body } })+ };
+}
+macro_rules! fwd {
+  ($($(#[$m:meta])* $vis:vis fn $name:ident $([$($g:tt)*])? ($($args:tt)*) $(-> $r:ty)? $(where [$($w:tt)*])? => $body:expr;)+) => {
+    $($(#[$m])* $vis fn $name $(<$($g)*>)? ($($args)*) $(-> $r)? $(where $($w)*)? { $body })+
+  };
+}
 
 mod runtime;
 
 pub mod component {
-  pub use crate::runtime::{Component, ComponentRegistry, ComponentRuntime, ErrorEvent, FiberErrorReport, Inject, ReplaceEvent};
+  pub use crate::runtime::{Component, ComponentRegistry, ComponentRuntime, ErrorEvent, FiberErrorReport, Inject};
 }
 pub mod context {
   pub use crate::runtime::{Context, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, RealmId};
@@ -16,19 +25,15 @@ pub mod effect {
   pub use crate::runtime::{AbortController, AbortSignal, AbortSubscription, AbortedFuture, AbortedReasonFuture, Disposable, DisposerFn, EffectOutput, sleep_ms};
 }
 pub mod events {
-  pub use crate::runtime::{AsyncCascadeMode, AsyncMode, CascadeMode, EventEmitter, EventKey, EventMode, EventOptions, Scope, SyncMode};
+  pub use crate::runtime::{AsyncCascadeMode, EventEmitter, EventKey, EventMode, EventOptions, Scope, SyncMode};
 }
 pub mod fiber {
   pub use crate::runtime::{
-    AbortController, AbortSignal, AbortSubscription, AbortedFuture, AbortedReasonFuture, Disposable, DisposerFn, EffectOutput, Fiber, FiberOptions, FiberSnapshot, FiberState, FiberUpdateEvent,
-    RuntimeObservation, UpdateNext,
+    AbortController, AbortSignal, AbortSubscription, AbortedFuture, AbortedReasonFuture, Disposable, DisposerFn, EffectOutput, Fiber, FiberOptions, FiberSnapshot, FiberState, UpdateNext,
   };
 }
-pub mod plugin {
-  pub use crate::runtime::{Plugin, PluginError, PluginFiber};
-}
 pub mod service {
-  pub use crate::runtime::{CallableService, Located, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceImpl, ServiceRegistry, locate};
+  pub use crate::runtime::{CallableService, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceRegistry};
 }
 
 #[doc(hidden)]
@@ -67,17 +72,21 @@ pub mod chain {
     pub const fn new() -> Self {
       Self { nodes: Vec::new(), free: NIL, head: NIL, tail: NIL, len: 0 }
     }
-    #[inline]
-    pub fn len(&self) -> usize {
-      self.len
-    }
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-      self.len == 0
-    }
-    #[inline]
-    pub fn slot_count(&self) -> usize {
-      self.nodes.len()
+    fwd! {
+      #[inline] pub fn len(&self) -> usize => self.len;
+      #[inline] pub fn is_empty(&self) -> bool => self.len == 0;
+      #[inline] pub fn slot_count(&self) -> usize => self.nodes.len();
+      #[inline] pub fn get(&self, key: Key) -> Option<&T> => self.nodes.get(key.index as usize).filter(|n| n.version == key.version).and_then(|n| n.value.as_ref());
+      #[inline] pub fn get_mut(&mut self, key: Key) -> Option<&mut T> => self.nodes.get_mut(key.index as usize).filter(|n| n.version == key.version).and_then(|n| n.value.as_mut());
+      pub fn pop_front(&mut self) -> Option<T> => (self.head != NIL).then(|| Key { index: self.head, version: self.nodes[self.head as usize].version }).and_then(|k| self.remove(k));
+      pub fn pop_back(&mut self) -> Option<T> => (self.tail != NIL).then(|| Key { index: self.tail, version: self.nodes[self.tail as usize].version }).and_then(|k| self.remove(k));
+      pub fn iter(&self) -> Iter<'_, T> => Iter { chain: self, next: self.head };
+      fn link_back(&mut self, idx: u32) => { let t = self.tail; (self.nodes[idx as usize].prev, self.nodes[idx as usize].next, self.tail) = (t, NIL, idx); if t == NIL { self.head = idx } else { self.nodes[t as usize].next = idx } };
+      fn unlink(&mut self, idx: u32) => { let (p, n) = (self.nodes[idx as usize].prev, self.nodes[idx as usize].next); if p == NIL { self.head = n } else { self.nodes[p as usize].next = n }; if n == NIL { self.tail = p } else { self.nodes[n as usize].prev = p } };
+      pub fn push_back(&mut self, value: T) -> Key => { let idx = self.allocate(value); self.link_back(idx); Key { index: idx, version: self.nodes[idx as usize].version } };
+      pub fn push_front(&mut self, value: T) -> Key => { let (idx, h) = (self.allocate(value), self.head); (self.nodes[idx as usize].prev, self.nodes[idx as usize].next, self.head) = (NIL, h, idx); if h == NIL { self.tail = idx } else { self.nodes[h as usize].prev = idx }; Key { index: idx, version: self.nodes[idx as usize].version } };
+      pub fn move_to_back(&mut self, key: Key) => if self.tail != key.index && self.nodes.get(key.index as usize).is_some_and(|n| n.version == key.version && n.value.is_some()) { self.unlink(key.index); self.link_back(key.index); };
+      pub fn drain_values(&mut self) -> Vec<T> => { (self.free, self.head, self.tail, self.len) = (NIL, NIL, NIL, 0); self.nodes.drain(..).filter_map(|n| n.value).collect() };
     }
     fn allocate(&mut self, value: T) -> u32 {
       self.len += 1;
@@ -93,60 +102,6 @@ pub mod chain {
       self.nodes.push(Node { version: 0, prev: NIL, next: NIL, value: Some(value) });
       idx
     }
-    fn link_back(&mut self, idx: u32) {
-      let tail = self.tail;
-      (self.nodes[idx as usize].prev, self.nodes[idx as usize].next) = (tail, NIL);
-      if tail == NIL {
-        self.head = idx;
-      } else {
-        self.nodes[tail as usize].next = idx;
-      }
-      self.tail = idx;
-    }
-    fn unlink(&mut self, idx: u32) {
-      let (p, n) = (self.nodes[idx as usize].prev, self.nodes[idx as usize].next);
-      if p == NIL {
-        self.head = n;
-      } else {
-        self.nodes[p as usize].next = n;
-      }
-      if n == NIL {
-        self.tail = p;
-      } else {
-        self.nodes[n as usize].prev = p;
-      }
-    }
-    pub fn push_back(&mut self, value: T) -> Key {
-      let idx = self.allocate(value);
-      self.link_back(idx);
-      Key { index: idx, version: self.nodes[idx as usize].version }
-    }
-    pub fn push_front(&mut self, value: T) -> Key {
-      let (idx, head) = (self.allocate(value), self.head);
-      (self.nodes[idx as usize].prev, self.nodes[idx as usize].next) = (NIL, head);
-      if head == NIL {
-        self.tail = idx;
-      } else {
-        self.nodes[head as usize].prev = idx;
-      }
-      self.head = idx;
-      Key { index: idx, version: self.nodes[idx as usize].version }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn move_to_back(&mut self, key: Key) {
-      if self.tail != key.index && self.nodes.get(key.index as usize).is_some_and(|n| n.version == key.version && n.value.is_some()) {
-        self.unlink(key.index);
-        self.link_back(key.index);
-      }
-    }
-    #[inline]
-    pub fn get(&self, key: Key) -> Option<&T> {
-      self.nodes.get(key.index as usize).filter(|n| n.version == key.version).and_then(|n| n.value.as_ref())
-    }
-    #[inline]
-    pub fn get_mut(&mut self, key: Key) -> Option<&mut T> {
-      self.nodes.get_mut(key.index as usize).filter(|n| n.version == key.version).and_then(|n| n.value.as_mut())
-    }
     pub fn remove(&mut self, key: Key) -> Option<T> {
       let value = self.nodes.get_mut(key.index as usize).filter(|n| n.version == key.version)?.value.take()?;
       self.unlink(key.index);
@@ -154,21 +109,6 @@ pub mod chain {
       (n.version, n.prev, n.next, self.free) = (n.version.wrapping_add(1), NIL, self.free, key.index);
       self.len -= 1;
       Some(value)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn pop_front(&mut self) -> Option<T> {
-      (self.head != NIL).then(|| Key { index: self.head, version: self.nodes[self.head as usize].version }).and_then(|k| self.remove(k))
-    }
-    pub fn pop_back(&mut self) -> Option<T> {
-      (self.tail != NIL).then(|| Key { index: self.tail, version: self.nodes[self.tail as usize].version }).and_then(|k| self.remove(k))
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn drain_values(&mut self) -> Vec<T> {
-      (self.free, self.head, self.tail, self.len) = (NIL, NIL, NIL, 0);
-      self.nodes.drain(..).filter_map(|n| n.value).collect()
-    }
-    pub fn iter(&self) -> Iter<'_, T> {
-      Iter { chain: self, next: self.head }
     }
   }
   pub struct Iter<'a, T> {
@@ -178,13 +118,12 @@ pub mod chain {
   impl<'a, T> Iterator for Iter<'a, T> {
     type Item = (Key, &'a T);
     fn next(&mut self) -> Option<Self::Item> {
-      if self.next == NIL {
-        return None;
-      }
-      let idx = self.next;
-      let n = &self.chain.nodes[idx as usize];
-      self.next = n.next;
-      n.value.as_ref().map(|v| (Key { index: idx, version: n.version }, v))
+      (self.next != NIL).then(|| {
+        let idx = self.next;
+        let n = &self.chain.nodes[idx as usize];
+        self.next = n.next;
+        n.value.as_ref().map(|v| (Key { index: idx, version: n.version }, v))
+      })?
     }
   }
   impl<'a, T> IntoIterator for &'a Chain<T> {
@@ -205,24 +144,15 @@ pub fn hex_nibble(b: u8) -> Option<u8> {
     _ => None,
   }
 }
-
 #[inline]
 pub fn now_epoch_ms() -> u64 {
-  #[cfg(target_arch = "wasm32")]
-  {
-    0
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-  }
+  std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
-
 #[inline]
 fn advance_char(s: &str) -> &str {
-  let mut chars = s.chars();
-  chars.next();
-  chars.as_str()
+  let mut c = s.chars();
+  c.next();
+  c.as_str()
 }
 
 #[inline]
@@ -278,126 +208,7 @@ pub mod lock {
 pub mod error {
   use serde::{Deserialize, Serialize};
   use std::fmt;
-  macro_rules! impl_err_traits {
-    (msg: $($mty:ty),+; deref: $($dty:ty => $dtgt:ty),+; core_from: $($fty:ty => $fvar:ident),+) => {
-      $(impl fmt::Display for $mty { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.message) } } impl std::error::Error for $mty {})+
-      $(impl std::ops::Deref for $dty { type Target = $dtgt; #[inline] fn deref(&self) -> &$dtgt { &self.0 } })+
-      $(impl From<$fty> for CoreError { fn from(v: $fty) -> Self { Self::new(CoreErrorKind::$fvar(v)) } })+
-    };
-  }
-  macro_rules! access_err_ctor {
-    ($($f:ident $(($a:ident : $t:ty))? => $k:ident, $fmt:literal);+ $(;)?) => {
-      $(pub fn $f(service: impl Into<String> $(, $a: $t)?) -> Self {
-        let s = service.into();
-        Self(Box::new(AccessErrorInner { kind: AccessErrorKind::$k, message: format!($fmt, s $(, $a)?), service: s }))
-      })+
-    };
-  }
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-  #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-  pub enum FiberErrorCode {
-    NotRunning,
-    Disposed,
-    Pending,
-    AsyncDisposalRequired,
-    StaleContext,
-    Timeout,
-    CircularDependency,
-  }
-  impl FiberErrorCode {
-    pub fn default_message(self) -> &'static str {
-      match self {
-        Self::NotRunning => "fiber is not running",
-        Self::Disposed => "fiber has been disposed",
-        Self::Pending => "fiber is pending",
-        Self::AsyncDisposalRequired => "async disposal required: call dispose().await instead of dispose_sync()",
-        Self::StaleContext => "stale context: fiber has moved to a newer generation",
-        Self::Timeout => "fiber lifecycle operation timed out",
-        Self::CircularDependency => "circular dependency detected",
-      }
-    }
-  }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct FiberError {
-    pub code: FiberErrorCode,
-    pub message: String,
-    pub missing: Option<Vec<String>>,
-    pub component: Option<String>,
-    pub cycle: Option<Vec<String>>,
-    #[serde(default)]
-    timeout: Option<Box<(String, Option<u64>)>>,
-  }
-  impl FiberError {
-    fn base(code: FiberErrorCode, message: String) -> Self {
-      Self { code, message, missing: None, component: None, cycle: None, timeout: None }
-    }
-    pub fn new(code: FiberErrorCode) -> Self {
-      Self::base(code, code.default_message().to_owned())
-    }
-    pub fn stale_context(expected: u64, actual: u64) -> Self {
-      Self::base(FiberErrorCode::StaleContext, format!("stale context: fiber is at generation {expected}, but context has generation {actual}"))
-    }
-    pub fn timeout(phase: &str) -> Self {
-      Self { timeout: Some(Box::new((phase.to_owned(), None))), ..Self::base(FiberErrorCode::Timeout, format!("fiber {phase} timed out")) }
-    }
-    pub fn phase(&self) -> Option<&str> {
-      self.timeout.as_ref().map(|t| t.0.as_str())
-    }
-    pub fn timeout_ms(&self) -> Option<u64> {
-      self.timeout.as_ref().and_then(|t| t.1)
-    }
-    pub fn pending(missing: Vec<String>) -> Self {
-      let msg = if missing.is_empty() { FiberErrorCode::Pending.default_message().to_owned() } else { format!("{}: missing {}", FiberErrorCode::Pending.default_message(), missing.join(", ")) };
-      Self { missing: Some(missing), ..Self::base(FiberErrorCode::Pending, msg) }
-    }
-    pub fn timeout_with_details(component: Option<String>, phase: &str, timeout_ms: u64, missing: Option<Vec<String>>) -> Self {
-      let missing = missing.filter(|d| !d.is_empty());
-      let base =
-        component.as_deref().filter(|n| !n.is_empty()).map_or_else(|| format!("fiber {phase} timed out after {timeout_ms}ms"), |n| format!("fiber <{n}> {phase} timed out after {timeout_ms}ms"));
-      let message = if let Some(d) = missing.as_deref() { format!("{base}: missing {}", d.join(", ")) } else { base };
-      Self { missing, component, timeout: Some(Box::new((phase.to_owned(), Some(timeout_ms)))), ..Self::base(FiberErrorCode::Timeout, message) }
-    }
-    pub fn circular_dependency(component: Option<String>, cycle: Vec<String>) -> Self {
-      let prefix =
-        component.as_deref().filter(|n| !n.is_empty()).map_or_else(|| FiberErrorCode::CircularDependency.default_message().to_owned(), |n| format!("circular dependency detected for fiber <{n}>"));
-      let message = if cycle.is_empty() { prefix } else { format!("{prefix}: {}", cycle.join(" -> ")) };
-      Self { component, cycle: Some(cycle), ..Self::base(FiberErrorCode::CircularDependency, message) }
-    }
-  }
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-  pub enum AccessErrorKind {
-    NotInjected,
-    InactiveContext,
-    NotProvided,
-    CannotSetWithoutProvide,
-    CannotSetInMultipleFibers,
-    AlreadyRegistered,
-    TypeMismatch,
-  }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct AccessErrorInner {
-    pub kind: AccessErrorKind,
-    pub service: String,
-    pub message: String,
-  }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  #[serde(transparent)]
-  pub struct AccessError(Box<AccessErrorInner>);
-  impl AccessError {
-    #[inline]
-    pub fn into_inner(self) -> AccessErrorInner {
-      *self.0
-    }
-    access_err_ctor! {
-      not_injected => NotInjected, "cannot get property \"{}\" without inject";
-      inactive_context => InactiveContext, "cannot get required service \"{}\" in inactive context";
-      not_provided => NotProvided, "service \"{}\" is not provided";
-      cannot_set_without_provide => CannotSetWithoutProvide, "cannot set property \"{}\" without provide";
-      cannot_set_in_multiple_fibers => CannotSetInMultipleFibers, "cannot set property \"{}\" in multiple fibers";
-      already_registered(owner: &str) => AlreadyRegistered, "service \"{}\" has been registered at <{}>";
-      type_mismatch(expected: &'static str) => TypeMismatch, "service \"{}\" does not match expected type `{}`";
-    }
-  }
+
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub struct AggregateError {
     pub event: String,
@@ -423,77 +234,88 @@ pub mod error {
     }
   }
   impl std::error::Error for AggregateError {}
+
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub enum CoreErrorKind {
-    Fiber(FiberError),
-    Access(AccessError),
+  pub enum CoreError {
+    NotRunning,
+    Disposed,
+    Pending(Vec<String>),
+    AsyncDisposalRequired,
+    StaleContext { expected: u64, actual: u64 },
+    Timeout { component: Option<String>, phase: String, timeout_ms: Option<u64> },
+    CircularDependency { component: Option<String>, cycle: Vec<String> },
+    NotInjected(String),
+    InactiveContext(String),
+    NotProvided(String),
+    CannotSetWithoutProvide(String),
+    CannotSetInMultipleFibers(String),
+    AlreadyRegistered { service: String, owner: String },
+    TypeMismatch { service: String, expected: String },
     Aggregate(AggregateError),
     Aborted,
     Panic(String),
     Custom(String),
   }
-  impl fmt::Display for CoreErrorKind {
+  pub type CoreErrorKind = CoreError;
+
+  impl CoreError {
+    fwd! {
+      #[inline] pub fn kind(&self) -> &Self => self;
+      #[inline] pub fn into_kind(self) -> Self => self;
+      pub fn aborted() -> Self => Self::Aborted;
+      pub fn custom(msg: impl Into<String>) -> Self => Self::Custom(msg.into());
+    }
+    pub fn from_panic(payload: Box<dyn std::any::Any + Send>, ctx: &str) -> Self {
+      let d = payload.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_else(|| "non-string panic payload".to_owned());
+      Self::Panic(format!("{ctx} panicked: {d}"))
+    }
+  }
+  impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
       match self {
-        Self::Fiber(e) => e.fmt(f),
-        Self::Access(e) => e.fmt(f),
+        Self::NotRunning => f.write_str("fiber is not running"),
+        Self::Disposed => f.write_str("fiber has been disposed"),
+        Self::Pending(missing) if missing.is_empty() => f.write_str("fiber is pending"),
+        Self::Pending(missing) => write!(f, "fiber is pending: missing {}", missing.join(", ")),
+        Self::AsyncDisposalRequired => f.write_str("async disposal required: call dispose().await instead of dispose_sync()"),
+        Self::StaleContext { expected, actual } => write!(f, "stale context: fiber is at generation {expected}, but context has generation {actual}"),
+        Self::Timeout { component, phase, timeout_ms } => match (component.as_deref().filter(|n| !n.is_empty()), timeout_ms) {
+          (Some(n), Some(ms)) => write!(f, "fiber <{n}> {phase} timed out after {ms}ms"),
+          (None, Some(ms)) => write!(f, "fiber {phase} timed out after {ms}ms"),
+          (Some(n), None) => write!(f, "fiber <{n}> {phase} timed out"),
+          (None, None) => write!(f, "fiber {phase} timed out"),
+        },
+        Self::CircularDependency { component, cycle } => {
+          match component.as_deref().filter(|n| !n.is_empty()) {
+            Some(n) => write!(f, "circular dependency detected for fiber <{n}>")?,
+            None => f.write_str("circular dependency detected")?,
+          }
+          if !cycle.is_empty() {
+            write!(f, ": {}", cycle.join(" -> "))?;
+          }
+          Ok(())
+        }
+        Self::NotInjected(s) => write!(f, "cannot get property \"{s}\" without inject"),
+        Self::InactiveContext(s) => write!(f, "cannot get required service \"{s}\" in inactive context"),
+        Self::NotProvided(s) => write!(f, "service \"{s}\" is not provided"),
+        Self::CannotSetWithoutProvide(s) => write!(f, "cannot set property \"{s}\" without provide"),
+        Self::CannotSetInMultipleFibers(s) => write!(f, "cannot set property \"{s}\" in multiple fibers"),
+        Self::AlreadyRegistered { service, owner } => write!(f, "service \"{service}\" has been registered at <{owner}>"),
+        Self::TypeMismatch { service, expected } => write!(f, "service \"{service}\" does not match expected type `{expected}`"),
         Self::Aggregate(e) => e.fmt(f),
         Self::Aborted => f.write_str("operation aborted"),
         Self::Panic(m) | Self::Custom(m) => f.write_str(m),
       }
     }
   }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  #[serde(transparent)]
-  pub struct CoreError(Box<CoreErrorKind>);
-  impl CoreError {
-    #[inline]
-    pub fn new(kind: CoreErrorKind) -> Self {
-      Self(Box::new(kind))
-    }
-    #[inline]
-    pub fn kind(&self) -> &CoreErrorKind {
-      &self.0
-    }
-    #[inline]
-    pub fn into_kind(self) -> CoreErrorKind {
-      *self.0
-    }
-    pub fn aborted() -> Self {
-      Self::new(CoreErrorKind::Aborted)
-    }
-    pub fn custom(msg: impl Into<String>) -> Self {
-      Self::new(CoreErrorKind::Custom(msg.into()))
-    }
-    pub fn from_panic(payload: Box<dyn std::any::Any + Send>, ctx: &str) -> Self {
-      let d = payload.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_else(|| "non-string panic payload".to_owned());
-      Self::new(CoreErrorKind::Panic(format!("{ctx} panicked: {d}")))
-    }
-  }
-  impl From<CoreErrorKind> for CoreError {
-    fn from(kind: CoreErrorKind) -> Self {
-      Self::new(kind)
-    }
-  }
-  impl From<&str> for CoreError {
-    fn from(v: &str) -> Self {
-      Self::custom(v)
-    }
-  }
-  impl fmt::Display for CoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      self.0.fmt(f)
-    }
-  }
   impl std::error::Error for CoreError {}
-  impl_err_traits!(
-    msg: FiberError, AccessError;
-    deref: AccessError => AccessErrorInner, CoreError => CoreErrorKind;
-    core_from: FiberError => Fiber, AccessError => Access, AggregateError => Aggregate, String => Custom
-  );
+  impl_from! {
+    AggregateError => CoreError: |v| Self::Aggregate(v);
+    String => CoreError: |v| Self::Custom(v);
+    &str => CoreError: |v| Self::Custom(v.to_owned());
+  }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 mod lru {
   use crate::chain::{Chain, Key};
   use std::borrow::Borrow;
@@ -505,47 +327,16 @@ mod lru {
     order: Chain<(K, V)>,
   }
   impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
-    pub fn with_capacity(cap: usize) -> Self {
-      Self { cap, map: HashMap::with_capacity(cap.min(64)), order: Chain::new() }
-    }
-    pub fn len(&self) -> usize {
-      self.map.len()
-    }
-    pub fn is_empty(&self) -> bool {
-      self.map.is_empty()
-    }
-    #[doc(hidden)]
-    pub fn slab_len(&self) -> usize {
-      self.order.slot_count()
-    }
-    pub fn get<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&V>
-    where
-      K: Borrow<Q>,
-    {
-      let key = *self.map.get(k)?;
-      self.order.move_to_back(key);
-      self.order.get(key).map(|(_, v)| v)
-    }
-    pub fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&mut V>
-    where
-      K: Borrow<Q>,
-    {
-      let key = *self.map.get(k)?;
-      self.order.move_to_back(key);
-      self.order.get_mut(key).map(|(_, v)| v)
-    }
-    pub fn drain_all(&mut self) -> Vec<V> {
-      self.map.clear();
-      self.order.drain_values().into_iter().map(|(_, v)| v).collect()
-    }
-    pub fn clear(&mut self) {
-      let _ = self.drain_all();
-    }
-    pub fn remove<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<V>
-    where
-      K: Borrow<Q>,
-    {
-      self.map.remove(k).and_then(|key| self.order.remove(key)).map(|(_, v)| v)
+    fwd! {
+      pub fn with_capacity(cap: usize) -> Self => Self { cap, map: HashMap::with_capacity(cap.min(64)), order: Chain::new() };
+      pub fn len(&self) -> usize => self.map.len();
+      pub fn is_empty(&self) -> bool => self.map.is_empty();
+      #[doc(hidden)] pub fn slab_len(&self) -> usize => self.order.slot_count();
+      pub fn clear(&mut self) => { let _ = self.drain_all(); };
+      pub fn drain_all(&mut self) -> Vec<V> => { self.map.clear(); self.order.drain_values().into_iter().map(|(_, v)| v).collect() };
+      pub fn get[Q: ?Sized + Eq + Hash](&mut self, k: &Q) -> Option<&V> where [K: Borrow<Q>] => { let key = *self.map.get(k)?; self.order.move_to_back(key); self.order.get(key).map(|(_, v)| v) };
+      pub fn get_mut[Q: ?Sized + Eq + Hash](&mut self, k: &Q) -> Option<&mut V> where [K: Borrow<Q>] => { let key = *self.map.get(k)?; self.order.move_to_back(key); self.order.get_mut(key).map(|(_, v)| v) };
+      pub fn remove[Q: ?Sized + Eq + Hash](&mut self, k: &Q) -> Option<V> where [K: Borrow<Q>] => self.map.remove(k).and_then(|key| self.order.remove(key)).map(|(_, v)| v);
     }
     pub fn insert(&mut self, k: K, v: V) -> Option<V> {
       if self.cap == 0 {
@@ -569,13 +360,11 @@ mod lru {
   }
 }
 
-pub use component::{Component, ComponentRegistry, ErrorEvent, FiberErrorReport, Inject, ReplaceEvent};
+pub use component::{Component, ComponentRegistry, ErrorEvent, FiberErrorReport, Inject};
 pub use context::{Context, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, RealmId};
 pub use effect::{AbortController, AbortSignal, AbortSubscription, AbortedFuture, AbortedReasonFuture, Disposable, DisposerFn, EffectOutput};
-pub use error::{AccessError, AccessErrorInner, AccessErrorKind, AggregateError, CoreError, CoreErrorKind, FiberError, FiberErrorCode};
-pub use events::{AsyncCascadeMode, AsyncMode, CascadeMode, EventEmitter, EventKey, EventMode, EventOptions, Scope, SyncMode};
-pub use fiber::{Fiber, FiberOptions, FiberSnapshot, FiberState, FiberUpdateEvent, RuntimeObservation, UpdateNext};
-#[cfg(not(target_arch = "wasm32"))]
+pub use error::{AggregateError, CoreError, CoreErrorKind};
+pub use events::{AsyncCascadeMode, EventEmitter, EventKey, EventMode, EventOptions, Scope, SyncMode};
+pub use fiber::{Fiber, FiberOptions, FiberSnapshot, FiberState, UpdateNext};
 pub use lru::LruCache;
-pub use plugin::{Plugin, PluginError, PluginFiber};
-pub use service::{CallableService, Located, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceImpl, ServiceRegistry, locate};
+pub use service::{CallableService, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceRegistry};

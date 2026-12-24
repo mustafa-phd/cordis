@@ -1,5 +1,5 @@
-use crate::common::{assert_fiber_error, noop_component, postcard_roundtrip, strings};
-use cordis_core::{Component, Context, CoreError, EffectOutput, FiberError, FiberErrorCode, FiberState};
+use crate::common::{noop_component, postcard_roundtrip, strings};
+use cordis_core::{Component, Context, CoreError, EffectOutput, FiberState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -38,8 +38,7 @@ async fn rejects_direct_two_node_cycle_eagerly_without_orphaned_fiber() {
   assert_eq!(root.components().len(), 1);
 
   let err = root.use_component(comp_b.clone()).expect_err("expected circular dependency error");
-  let fe = assert_fiber_error(&err, FiberErrorCode::CircularDependency);
-  assert_eq!(fe.cycle, Some(strings(&["PluginB", "PluginA", "PluginB"])));
+  assert!(matches!(err, CoreError::CircularDependency { ref cycle, .. } if *cycle == strings(&["PluginB", "PluginA", "PluginB"])), "got: {err:?}");
 
   assert_eq!(root.components().len(), 1);
   assert!(!root.components().has(&comp_b));
@@ -52,7 +51,7 @@ async fn rejects_n_node_transitive_cycle_and_self_cycle() {
 
   let self_comp = noop_component("SelfLoop").with_provide(["loop_svc"]).with_inject(["loop_svc"]);
   let self_err = root.use_component(self_comp).expect_err("expected self-cycle error");
-  assert_eq!(assert_fiber_error(&self_err, FiberErrorCode::CircularDependency).cycle, Some(strings(&["SelfLoop", "SelfLoop"])));
+  assert!(matches!(self_err, CoreError::CircularDependency { ref cycle, .. } if *cycle == strings(&["SelfLoop", "SelfLoop"])), "got: {self_err:?}");
   assert!(root.components().is_empty());
 
   let n1 = noop_component("N1").with_provide(["s1"]).with_inject(["s2"]);
@@ -65,7 +64,7 @@ async fn rejects_n_node_transitive_cycle_and_self_cycle() {
   root.use_component(n3).unwrap();
 
   let err = root.use_component(n4.clone()).expect_err("expected 4-node cycle error");
-  assert_eq!(assert_fiber_error(&err, FiberErrorCode::CircularDependency).cycle, Some(strings(&["N4", "N1", "N2", "N3", "N4"])));
+  assert!(matches!(err, CoreError::CircularDependency { ref cycle, .. } if *cycle == strings(&["N4", "N1", "N2", "N3", "N4"])), "got: {err:?}");
   assert!(!root.components().has(&n4));
 }
 
@@ -78,7 +77,7 @@ async fn rejects_dynamic_provide_and_set_inject_cycles() {
   let dyn_self = provide_named_component("DynSelf", "base", 2u32).with_inject(["base"]);
   let dyn_self_fiber = root.use_component(dyn_self).unwrap();
   let err = dyn_self_fiber.await_active().await.unwrap_err();
-  assert_eq!(assert_fiber_error(&err, FiberErrorCode::CircularDependency).cycle, Some(strings(&["DynSelf", "DynSelf"])));
+  assert!(matches!(err, CoreError::CircularDependency { ref cycle, .. } if *cycle == strings(&["DynSelf", "DynSelf"])), "got: {err:?}");
   assert_eq!(*root.service_named::<u32>("base").unwrap(), 1);
 }
 
@@ -97,7 +96,7 @@ async fn realm_isolation_prevents_false_positive_cycles() {
   assert_eq!(fb.state(), FiberState::Pending);
 
   let err = realm1.use_component(comp_b).expect_err("expected same-realm cycle error");
-  assert_fiber_error(&err, FiberErrorCode::CircularDependency);
+  assert!(matches!(err, CoreError::CircularDependency { .. }), "got: {err:?}");
 }
 
 #[tokio::test]
@@ -147,41 +146,23 @@ async fn try_replace_and_try_replace_batch_reject_cycles_without_unloading_live_
 
   let comp_a_bad = provide_named_component("CompA", "svc_a", "a_bad").with_provide(["svc_a"]).with_inject(["svc_b"]);
   let err = root.components().try_replace(&comp_a_v1, comp_a_bad.clone()).expect_err("expected try_replace circular dependency error");
-  assert_eq!(assert_fiber_error(&err, FiberErrorCode::CircularDependency).cycle, Some(strings(&["CompA", "CompB", "CompA"])));
+  assert!(matches!(err, CoreError::CircularDependency { ref cycle, .. } if *cycle == strings(&["CompA", "CompB", "CompA"])), "got: {err:?}");
   assert_eq!(a_unloads.load(Ordering::SeqCst), 0);
   assert_eq!(b_unloads.load(Ordering::SeqCst), 0);
   assert_eq!(fiber_a.state(), FiberState::Active);
   assert_eq!(fiber_b.state(), FiberState::Active);
   assert_eq!(*root.service_named::<&'static str>("svc_a").unwrap(), "a_v1");
-
-  let comp_b_bad = provide_named_component("CompB", "svc_b", "b_bad").with_provide(["svc_b"]).with_inject(["svc_a"]);
-  let batch_err = root.components().try_replace_batch([(comp_a_v1.clone(), comp_a_bad), (comp_b_v1.clone(), comp_b_bad)]).expect_err("expected try_replace_batch circular dependency error");
-  assert_fiber_error(&batch_err, FiberErrorCode::CircularDependency);
-  assert_eq!(a_unloads.load(Ordering::SeqCst), 0);
-  assert_eq!(b_unloads.load(Ordering::SeqCst), 0);
-  assert_eq!(fiber_a.state(), FiberState::Active);
-  assert_eq!(fiber_b.state(), FiberState::Active);
-
-  let comp_a_v2 = provide_named_component("CompA", "svc_a", "a_v2").with_provide(["svc_a"]).with_inject(["svc_b"]);
-  let comp_b_v2 = provide_named_component("CompB", "svc_b", "b_v2").with_provide(["svc_b"]);
-  let replaced = root.components().try_replace_batch([(comp_a_v1, comp_a_v2), (comp_b_v1, comp_b_v2)]).unwrap();
-  assert_eq!(replaced.len(), 2);
-
-  fiber_b.await_active().await.unwrap();
-  fiber_a.await_active().await.unwrap();
-  assert_eq!(*root.service_named::<&'static str>("svc_a").unwrap(), "a_v2");
-  assert_eq!(*root.service_named::<&'static str>("svc_b").unwrap(), "b_v2");
 }
 
 #[test]
 fn circular_dependency_and_aborted_errors_round_trip_through_postcard() {
-  let circ = CoreError::from(FiberError::circular_dependency(Some("Alpha".to_owned()), strings(&["Alpha", "Beta", "Alpha"])));
+  let circ = CoreError::CircularDependency { component: Some("Alpha".to_owned()), cycle: strings(&["Alpha", "Beta", "Alpha"]) };
   postcard_roundtrip(&circ);
   postcard_roundtrip(&CoreError::aborted());
 }
 
 #[tokio::test]
-async fn try_replace_and_batch_preserve_live_provisions_for_dynamic_providers() {
+async fn try_replace_preserves_live_provisions_for_dynamic_providers() {
   let root = Context::new();
   let a_unloads = Arc::new(AtomicUsize::new(0));
   let b_unloads = Arc::new(AtomicUsize::new(0));
@@ -196,31 +177,12 @@ async fn try_replace_and_batch_preserve_live_provisions_for_dynamic_providers() 
 
   let comp_a_bad = provide_named_component("DynA", "dyn_a", "a_bad").with_inject(["dyn_b"]);
   let err = root.components().try_replace(&comp_a_v1, comp_a_bad.clone()).expect_err("expected try_replace circular dependency error for dynamic provider");
-  assert_eq!(assert_fiber_error(&err, FiberErrorCode::CircularDependency).cycle, Some(strings(&["DynA", "DynB", "DynA"])));
+  assert!(matches!(err, CoreError::CircularDependency { ref cycle, .. } if *cycle == strings(&["DynA", "DynB", "DynA"])), "got: {err:?}");
   assert_eq!(a_unloads.load(Ordering::SeqCst), 0);
   assert_eq!(b_unloads.load(Ordering::SeqCst), 0);
   assert_eq!(fiber_a.state(), FiberState::Active);
   assert_eq!(fiber_b.state(), FiberState::Active);
   assert_eq!(*root.service_named::<&'static str>("dyn_a").unwrap(), "a_v1");
-
-  let comp_b_bad = provide_named_component("DynB", "dyn_b", "b_bad").with_inject(["dyn_a"]);
-  let batch_err =
-    root.components().try_replace_batch([(comp_a_v1.clone(), comp_a_bad), (comp_b_v1.clone(), comp_b_bad)]).expect_err("expected try_replace_batch circular dependency error for dynamic providers");
-  assert_fiber_error(&batch_err, FiberErrorCode::CircularDependency);
-  assert_eq!(a_unloads.load(Ordering::SeqCst), 0);
-  assert_eq!(b_unloads.load(Ordering::SeqCst), 0);
-  assert_eq!(fiber_a.state(), FiberState::Active);
-  assert_eq!(fiber_b.state(), FiberState::Active);
-
-  let comp_a_v2 = provide_named_component("DynA", "dyn_a", "a_v2").with_inject(["dyn_b"]);
-  let comp_b_v2 = provide_named_component("DynB", "dyn_b", "b_v2");
-  let replaced = root.components().try_replace_batch([(comp_a_v1, comp_a_v2), (comp_b_v1, comp_b_v2)]).unwrap();
-  assert_eq!(replaced.len(), 2);
-
-  fiber_b.await_active().await.unwrap();
-  fiber_a.await_active().await.unwrap();
-  assert_eq!(*root.service_named::<&'static str>("dyn_a").unwrap(), "a_v2");
-  assert_eq!(*root.service_named::<&'static str>("dyn_b").unwrap(), "b_v2");
 }
 
 #[tokio::test]
@@ -264,17 +226,11 @@ async fn try_replace_dynamic_providers_in_isolated_realms_do_not_false_positive(
 // ---------------------------------------------------------------------------
 
 #[test]
-fn fiber_error_pending_remains_backward_compatible() {
-  let err = FiberError::pending(strings(&["alpha", "beta"]));
-  assert_eq!(err.code, FiberErrorCode::Pending);
-  assert_eq!(err.message, "fiber is pending: missing alpha, beta");
-  assert_eq!(err.missing, Some(strings(&["alpha", "beta"])));
-  assert_eq!(err.component, None);
-  assert_eq!(err.cycle, None);
-
-  let empty = FiberError::pending(Vec::new());
-  assert_eq!(empty.message, "fiber is pending");
-  assert_eq!(empty.missing, Some(Vec::new()));
+fn core_error_pending_formats_missing_deps() {
+  let err = CoreError::Pending(strings(&["alpha", "beta"]));
+  assert_eq!(err.to_string(), "fiber is pending: missing alpha, beta");
+  let empty = CoreError::Pending(Vec::new());
+  assert_eq!(empty.to_string(), "fiber is pending");
 }
 
 #[tokio::test]
@@ -285,12 +241,11 @@ async fn await_active_reports_pending_fiber_error_with_missing_deps() {
 
   let fiber = root.use_component(noop_component("UserService").with_inject(["databse", "loggr", "unrelated"])).unwrap();
   let err = fiber.await_active().await.unwrap_err();
-  let fe = assert_fiber_error(&err, FiberErrorCode::Pending);
-  assert_eq!(fe.missing, Some(strings(&["databse", "loggr", "unrelated"])));
-  assert_eq!(fe.cycle, None);
-  assert!(fe.message.contains("databse"));
-  assert!(fe.message.contains("loggr"));
-  assert!(fe.message.contains("unrelated"));
+  assert_eq!(err, CoreError::Pending(strings(&["databse", "loggr", "unrelated"])));
+  let msg = err.to_string();
+  assert!(msg.contains("databse"));
+  assert!(msg.contains("loggr"));
+  assert!(msg.contains("unrelated"));
 }
 
 #[tokio::test]
@@ -305,9 +260,8 @@ async fn detects_three_node_cycle_with_explicit_provide_metadata() {
   let err = root.use_component(gamma).expect_err("expected circular dependency error");
 
   assert_eq!(fiber_alpha.state(), FiberState::Pending);
-  let fe = assert_fiber_error(&err, FiberErrorCode::CircularDependency);
-  assert_eq!(fe.cycle, Some(strings(&["GammaPlugin", "AlphaPlugin", "BetaPlugin", "GammaPlugin"])));
-  assert!(fe.message.contains("GammaPlugin -> AlphaPlugin -> BetaPlugin -> GammaPlugin"));
+  assert!(matches!(err, CoreError::CircularDependency { ref cycle, .. } if *cycle == strings(&["GammaPlugin", "AlphaPlugin", "BetaPlugin", "GammaPlugin"])), "got: {err:?}");
+  assert!(err.to_string().contains("GammaPlugin -> AlphaPlugin -> BetaPlugin -> GammaPlugin"));
 }
 
 #[tokio::test]
@@ -322,11 +276,11 @@ async fn avoids_false_positive_cycles_across_isolated_realms() {
   let fiber_a = realm1.use_component(service_a).unwrap();
   let fiber_b = realm2.use_component(service_b.clone()).unwrap();
 
-  assert_eq!(assert_fiber_error(&fiber_a.await_active().await.unwrap_err(), FiberErrorCode::Pending).cycle, None);
-  assert_eq!(assert_fiber_error(&fiber_b.await_active().await.unwrap_err(), FiberErrorCode::Pending).cycle, None);
+  assert!(matches!(fiber_a.await_active().await.unwrap_err(), CoreError::Pending(_)));
+  assert!(matches!(fiber_b.await_active().await.unwrap_err(), CoreError::Pending(_)));
 
   let err = realm1.use_component(service_b).expect_err("expected circular dependency error");
-  assert_eq!(assert_fiber_error(&err, FiberErrorCode::CircularDependency).cycle, Some(strings(&["ServiceB", "ServiceA", "ServiceB"])));
+  assert!(matches!(err, CoreError::CircularDependency { ref cycle, .. } if *cycle == strings(&["ServiceB", "ServiceA", "ServiceB"])), "got: {err:?}");
   assert_eq!(fiber_a.state(), FiberState::Pending);
 }
 
@@ -355,6 +309,6 @@ async fn preserves_late_loading_activation() {
 }
 
 #[test]
-fn fiber_error_round_trips_through_postcard() {
-  postcard_roundtrip(&FiberError::pending(strings(&["databse"])));
+fn core_error_pending_round_trips_through_postcard() {
+  postcard_roundtrip(&CoreError::Pending(strings(&["databse"])));
 }

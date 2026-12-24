@@ -11,17 +11,12 @@ repository.workspace = true
 default = []
 
 [dependencies]
-arc-swap = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
 cordis-integrity = { path = "../cordis-integrity" }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
 
 [[bench]]

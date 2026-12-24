@@ -1,5 +1,5 @@
 use crate::define_service;
-use cordis_core::{AccessErrorKind, CallableService, Component, Context, EffectOutput, Inject, RealmId, Scoped, Service};
+use cordis_core::{CallableService, Component, Context, CoreError, EffectOutput, Inject, RealmId, Scoped, Service};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,7 +27,7 @@ async fn does_not_expose_own_provisions_across_isolation_boundaries() {
         isolated.provide(Arc::new(IsoFoo { value: "iso".to_owned() })).unwrap();
 
         assert_eq!(isolated.service::<IsoFoo>().unwrap().value, "iso");
-        assert_eq!(ctx.service::<IsoFoo>().unwrap_err().kind, AccessErrorKind::NotInjected);
+        assert!(matches!(ctx.service::<IsoFoo>().unwrap_err(), CoreError::NotInjected(_)));
 
         let child1 = isolated
           .use_component(Component::new(|c| {
@@ -39,7 +39,7 @@ async fn does_not_expose_own_provisions_across_isolation_boundaries() {
 
         let child2 = ctx
           .use_component(Component::new(|c| {
-            assert_eq!(c.service::<IsoFoo>().unwrap_err().kind, AccessErrorKind::NotInjected);
+            assert!(matches!(c.service::<IsoFoo>().unwrap_err(), CoreError::NotInjected(_)));
             Ok(EffectOutput::None)
           }))
           .unwrap();
@@ -69,7 +69,7 @@ async fn does_not_inherit_injected_view_across_isolation_boundaries() {
         Box::pin(async move {
           let record = |c: &Context| match c.service::<IsoFoo>() {
             Ok(svc) => svc.value.clone(),
-            Err(err) => err.message.clone(),
+            Err(err) => err.to_string(),
           };
 
           let r1 = Arc::clone(&results);
@@ -558,8 +558,8 @@ async fn applies_service_inject_when_entered_from_root_and_allows_root_provided_
 
   let scoped = root.service::<UninjectedOuter>().unwrap();
   let err = scoped.shadow_ctx().service::<Inner>().unwrap_err();
-  assert_eq!(err.kind, AccessErrorKind::NotInjected);
-  assert_eq!(err.message, "cannot get property \"inner\" without inject");
+  assert!(matches!(err, CoreError::NotInjected(_)));
+  assert_eq!(err.to_string(), "cannot get property \"inner\" without inject");
 
   root.provide(Arc::new(Rooted)).unwrap();
   let rooted = root.service::<Rooted>().unwrap();

@@ -1,13 +1,11 @@
 use crate::common::noop_component;
 use crate::define_event;
-use cordis_core::{
-  AsyncCascadeMode, AsyncMode, CascadeMode, Component, Context, CoreError, CoreErrorKind, EffectOutput, EventKey, EventOptions, FiberErrorCode, FiberOptions, FiberState, Inject, Scope, SyncMode,
-};
+use cordis_core::{AsyncCascadeMode, Component, Context, CoreError, EffectOutput, EventKey, EventOptions, FiberOptions, FiberState, Inject, Scope, SyncMode};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier as StdBarrier, Mutex};
 use std::thread;
 use std::time::Duration;
-use tokio::sync::{Barrier, Notify};
+use tokio::sync::Notify;
 
 // ---------------------------------------------------------------------------
 // Scoped & async event dispatch
@@ -15,10 +13,7 @@ use tokio::sync::{Barrier, Notify};
 
 define_event!(SyncPing, "scoped/sync-ping", SyncMode, String);
 define_event!(SyncBail, "scoped/sync-bail", SyncMode, i32, Option<String>);
-define_event!(SyncCascade, "scoped/sync-cascade", CascadeMode, (), Vec<String>);
 define_event!(AsyncCascade, "scoped/async-cascade", AsyncCascadeMode, (), Vec<String>);
-define_event!(AsyncPing, "scoped/async-ping", AsyncMode, String);
-define_event!(AsyncBail, "scoped/async-bail", AsyncMode, i32, Option<String>);
 
 #[test]
 fn scope_hears_hierarchy_and_context_propagation() {
@@ -182,32 +177,6 @@ async fn scoped_bail_and_cascade_sync_and_async() {
   assert_eq!(child_a.events().bail::<SyncBail, _>(&1).unwrap().as_deref(), Some("a"));
   assert_eq!(root.listener_count_of::<SyncBail>(), 1);
 
-  let _c_a = child_a
-    .events()
-    .on_cascade::<SyncCascade, _>(
-      |_, next| {
-        let mut v = vec!["a".into()];
-        v.extend(next()?);
-        Ok(v)
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-  let _c_g = child_a
-    .events()
-    .on_cascade::<SyncCascade, _>(
-      |_, next| {
-        let mut v = vec!["global".into()];
-        v.extend(next()?);
-        Ok(v)
-      },
-      EventOptions::global(),
-    )
-    .unwrap();
-
-  assert_eq!(child_b.events().cascade::<SyncCascade, _>(&(), || Ok(vec!["inner".into()])).unwrap(), vec!["global", "inner"]);
-  assert_eq!(child_a.events().cascade::<SyncCascade, _>(&(), || Ok(vec!["inner".into()])).unwrap(), vec!["a", "global", "inner"]);
-
   let _ca_a = child_a
     .events()
     .on_cascade_async::<AsyncCascade, _>(
@@ -239,179 +208,15 @@ async fn scoped_bail_and_cascade_sync_and_async() {
   assert_eq!(child_a.events().cascade_async::<AsyncCascade, _>(Arc::new(()), || Box::pin(async { Ok(vec!["inner".into()]) })).await.unwrap(), vec!["async-a", "async-global", "inner"]);
 }
 
-#[tokio::test]
-async fn async_emit_serial_parallel_bail_once_panics_and_disposal() {
-  assert_ne!(AsyncMode::Serial, AsyncMode::Parallel);
-  assert_eq!(AsyncMode::default(), AsyncMode::Serial);
-
-  let root = Context::new();
-  let child_a = root.with_child_scope();
-  let child_b = root.with_child_scope();
-
-  let order = Arc::new(Mutex::new(Vec::<String>::new()));
-  let reg_async = |ctx: &Context, tag: &'static str, opts: EventOptions, once: bool| {
-    let o = Arc::clone(&order);
-    let cb = move |msg: Arc<String>| {
-      let o = Arc::clone(&o);
-      async move {
-        o.lock().unwrap().push(format!("{tag}:{msg}"));
-        Ok(())
-      }
-    };
-    if once { ctx.once_async::<AsyncPing, _, _>(cb, opts).unwrap() } else { ctx.on_async::<AsyncPing, _, _>(cb, opts).unwrap() }
-  };
-
-  let d1 = reg_async(&child_a, "a-append", EventOptions::default(), false);
-  let d2 = reg_async(&child_a, "a-prepend", EventOptions::prepend(), false);
-  let _d_once = reg_async(&child_a, "a-once", EventOptions::default(), true);
-  let d_global = reg_async(&child_b, "b-global", EventOptions::global(), false);
-
-  child_b.emit_async::<AsyncPing>(Arc::new("from-b".into())).await.unwrap();
-  assert_eq!(*order.lock().unwrap(), vec!["b-global:from-b"]);
-  assert_eq!(root.listener_count_of::<AsyncPing>(), 4);
-
-  order.lock().unwrap().clear();
-  child_a.emit_async::<AsyncPing>(Arc::new("from-a".into())).await.unwrap();
-  assert_eq!(*order.lock().unwrap(), vec!["a-prepend:from-a", "a-append:from-a", "a-once:from-a", "b-global:from-a"]);
-  assert_eq!(root.listener_count_of::<AsyncPing>(), 3);
-
-  d1.dispose().await.unwrap();
-  d2.dispose().await.unwrap();
-  d_global.dispose().await.unwrap();
-  assert!(!root.has_hooks_of::<AsyncPing>());
-  assert_eq!(root.listener_count_of::<AsyncPing>(), 0);
-
-  let barrier = Arc::new(Barrier::new(2));
-  let make_barrier_listener = || {
-    let b = Arc::clone(&barrier);
-    root
-      .on_async::<AsyncPing, _, _>(
-        move |_| {
-          let b = Arc::clone(&b);
-          async move {
-            b.wait().await;
-            Ok(())
-          }
-        },
-        EventOptions::default(),
-      )
-      .unwrap()
-  };
-  let dp1 = make_barrier_listener();
-  let dp2 = make_barrier_listener();
-  root.emit_parallel::<AsyncPing>(Arc::new("go".into())).await.unwrap();
-  dp1.dispose().await.unwrap();
-  dp2.dispose().await.unwrap();
-
-  let ok_hits = Arc::new(AtomicUsize::new(0));
-  let d_create_panic = root.on_async::<AsyncPing, _, _>(|_| -> std::future::Ready<Result<(), CoreError>> { panic!("create-panic") }, EventOptions::default()).unwrap();
-  let d_poll_panic = root.on_async::<AsyncPing, _, _>(|_| async { panic!("poll-panic") }, EventOptions::default()).unwrap();
-  let oh = Arc::clone(&ok_hits);
-  let d_ok = root
-    .on_async::<AsyncPing, _, _>(
-      move |_| {
-        let oh = Arc::clone(&oh);
-        async move {
-          oh.fetch_add(1, Ordering::SeqCst);
-          Ok(())
-        }
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-
-  let agg_serial = root.emit_async::<AsyncPing>(Arc::new("p1".into())).await.unwrap_err();
-  assert_eq!(agg_serial.errors.len(), 2);
-  assert!(agg_serial.errors[0].contains("create-panic"), "got: {:?}", agg_serial.errors);
-  assert!(agg_serial.errors[1].contains("poll-panic"), "got: {:?}", agg_serial.errors);
-  assert_eq!(ok_hits.load(Ordering::SeqCst), 1);
-
-  let agg_par = root.emit_parallel::<AsyncPing>(Arc::new("p2".into())).await.unwrap_err();
-  assert_eq!(agg_par.errors.len(), 2);
-  assert_eq!(ok_hits.load(Ordering::SeqCst), 2);
-
-  d_create_panic.dispose().await.unwrap();
-  d_poll_panic.dispose().await.unwrap();
-  d_ok.dispose().await.unwrap();
-
-  let bail_calls = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-  let bc1 = Arc::clone(&bail_calls);
-  let _db1 = root
-    .on_async::<AsyncBail, _, _>(
-      move |v| {
-        let bc1 = Arc::clone(&bc1);
-        async move {
-          bc1.lock().unwrap().push("first");
-          Ok((*v == 1).then(|| "hit-1".into()))
-        }
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-  let bc2 = Arc::clone(&bail_calls);
-  let _db2 = root
-    .once_async::<AsyncBail, _, _>(
-      move |v| {
-        let bc2 = Arc::clone(&bc2);
-        async move {
-          bc2.lock().unwrap().push("second-once");
-          Ok((*v == 2).then(|| "hit-2".into()))
-        }
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-
-  assert_eq!(root.bail_async::<AsyncBail, _>(Arc::new(1)).await.unwrap().as_deref(), Some("hit-1"));
-  assert_eq!(*bail_calls.lock().unwrap(), vec!["first"]);
-  assert_eq!(root.listener_count_of::<AsyncBail>(), 2);
-
-  bail_calls.lock().unwrap().clear();
-  assert_eq!(root.bail_async::<AsyncBail, _>(Arc::new(2)).await.unwrap().as_deref(), Some("hit-2"));
-  assert_eq!(*bail_calls.lock().unwrap(), vec!["first", "second-once"]);
-  assert_eq!(root.listener_count_of::<AsyncBail>(), 1);
-
-  let fiber_hits = Arc::new(AtomicUsize::new(0));
-  let fh = Arc::clone(&fiber_hits);
-  let fiber = root
-    .use_component(Component::new(move |c| {
-      let fh = Arc::clone(&fh);
-      c.on_async::<AsyncPing, _, _>(
-        move |_| {
-          let fh = Arc::clone(&fh);
-          async move {
-            fh.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-          }
-        },
-        EventOptions::default(),
-      )?;
-      Ok(EffectOutput::None)
-    }))
-    .unwrap();
-  fiber.await_active().await.unwrap();
-  assert!(root.has_hooks_of::<AsyncPing>());
-  assert_eq!(root.events().listener_count_of::<AsyncPing>(), 1);
-  root.emit_async::<AsyncPing>(Arc::new("alive".into())).await.unwrap();
-  assert_eq!(fiber_hits.load(Ordering::SeqCst), 1);
-
-  fiber.dispose().await.unwrap();
-  assert!(!root.has_hooks_of::<AsyncPing>());
-  assert_eq!(root.events().listener_count_of::<AsyncPing>(), 0);
-  root.emit_async::<AsyncPing>(Arc::new("dead".into())).await.unwrap();
-  assert_eq!(fiber_hits.load(Ordering::SeqCst), 1);
-}
-
 // ---------------------------------------------------------------------------
 // EventBus multithreaded concurrency under disposable churn
 // ---------------------------------------------------------------------------
 
 define_event!(ConcurrentSyncEvent, "concurrency/sync", SyncMode, u64);
 define_event!(ConcurrentBailEvent, "concurrency/bail", SyncMode, u64, Option<u64>);
-define_event!(ConcurrentCascadeEvent, "concurrency/cascade", CascadeMode, u64, u64);
 
 #[test]
-fn multithreaded_emit_bail_cascade_once_and_listener_count_under_disposable_churn() {
+fn multithreaded_emit_bail_once_and_listener_count_under_disposable_churn() {
   let root = Context::new();
   let sync_hits = Arc::new(AtomicUsize::new(0));
   let once_hits = Arc::new(AtomicUsize::new(0));
@@ -428,7 +233,6 @@ fn multithreaded_emit_bail_cascade_once_and_listener_count_under_disposable_chur
     )
     .unwrap();
   let _base_bail = root.on::<ConcurrentBailEvent, _>(|v| Ok(Some(*v + 1)), EventOptions::default()).unwrap();
-  let _base_cascade = root.events().on_cascade::<ConcurrentCascadeEvent, _>(|_p, next| Ok(next()? + 1), EventOptions::default()).unwrap();
 
   let stop = Arc::new(AtomicBool::new(false));
   let barrier = Arc::new(StdBarrier::new(6));
@@ -445,8 +249,6 @@ fn multithreaded_emit_bail_cascade_once_and_listener_count_under_disposable_chur
         ctx.emit::<ConcurrentSyncEvent>(&iters).unwrap();
         let bailed = ctx.events().bail::<ConcurrentBailEvent, _>(&iters).unwrap();
         assert!(bailed.is_some(), "baseline bail listener must always respond");
-        let cascaded = ctx.events().cascade::<ConcurrentCascadeEvent, _>(&iters, || Ok(iters)).unwrap();
-        assert!(cascaded > iters, "baseline cascade layer must run");
         assert!(ctx.listener_count_of::<ConcurrentSyncEvent>() >= 1);
         assert!(ctx.events().listener_count(ConcurrentSyncEvent::NAME) >= 1);
         if tid == 0 {
@@ -476,7 +278,6 @@ fn multithreaded_emit_bail_cascade_once_and_listener_count_under_disposable_chur
         let opts = if (i + tid) % 2 == 0 { EventOptions::prepend() } else { EventOptions::default() };
         let d_sync = ctx.on::<ConcurrentSyncEvent, _>(|_| Ok(()), opts).unwrap();
         let d_bail = ctx.on::<ConcurrentBailEvent, _>(|_| Ok(None), opts).unwrap();
-        let d_casc = ctx.events().on_cascade::<ConcurrentCascadeEvent, _>(|_p, next| Ok(next()? + 10), opts).unwrap();
 
         let fired = Arc::new(AtomicUsize::new(0));
         let fired_cb = Arc::clone(&fired);
@@ -498,7 +299,6 @@ fn multithreaded_emit_bail_cascade_once_and_listener_count_under_disposable_chur
 
         d_sync.dispose_sync().unwrap();
         d_bail.dispose_sync().unwrap();
-        d_casc.dispose_sync().unwrap();
         let _ = d_once.dispose_sync();
       }
     }));
@@ -518,7 +318,6 @@ fn multithreaded_emit_bail_cascade_once_and_listener_count_under_disposable_chur
   assert!(once_hits.load(Ordering::Relaxed) <= once_registered.load(Ordering::Relaxed));
   assert_eq!(root.listener_count_of::<ConcurrentSyncEvent>(), 1);
   assert_eq!(root.listener_count_of::<ConcurrentBailEvent>(), 1);
-  assert_eq!(root.listener_count_of::<ConcurrentCascadeEvent>(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -526,7 +325,6 @@ fn multithreaded_emit_bail_cascade_once_and_listener_count_under_disposable_chur
 // ---------------------------------------------------------------------------
 
 define_event!(BatchSyncEvent, "perf/batch-sync", SyncMode, u64);
-define_event!(BatchAsyncEvent, "perf/batch-async", AsyncMode, u64);
 
 #[test]
 fn lazy_event_snapshots_1000_listeners_counts_prepend_and_once() {
@@ -606,52 +404,6 @@ fn lazy_event_snapshots_1000_listeners_counts_prepend_and_once() {
   d1.dispose_sync().unwrap();
   d3.dispose_sync().unwrap();
   assert_eq!(root.listener_count_of::<BatchSyncEvent>(), 0);
-}
-
-#[tokio::test]
-async fn lazy_event_snapshots_once_async_self_removal() {
-  let root = Context::new();
-  let hits = Arc::new(AtomicUsize::new(0));
-
-  let h1 = Arc::clone(&hits);
-  let _once_disp = root
-    .events()
-    .once_async::<BatchAsyncEvent, _, _>(
-      move |_| {
-        let h1 = Arc::clone(&h1);
-        async move {
-          h1.fetch_add(1, Ordering::SeqCst);
-          Ok(())
-        }
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-  let h2 = Arc::clone(&hits);
-  let persist_disp = root
-    .events()
-    .on_async::<BatchAsyncEvent, _, _>(
-      move |_| {
-        let h2 = Arc::clone(&h2);
-        async move {
-          h2.fetch_add(10, Ordering::SeqCst);
-          Ok(())
-        }
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-
-  assert_eq!(root.listener_count_of::<BatchAsyncEvent>(), 2);
-  root.events().emit_async::<BatchAsyncEvent>(Arc::new(1)).await.unwrap();
-  assert_eq!(hits.load(Ordering::SeqCst), 11);
-  assert_eq!(root.listener_count_of::<BatchAsyncEvent>(), 1);
-
-  root.events().emit_async::<BatchAsyncEvent>(Arc::new(2)).await.unwrap();
-  assert_eq!(hits.load(Ordering::SeqCst), 21);
-
-  persist_disp.dispose_sync().unwrap();
-  assert_eq!(root.listener_count_of::<BatchAsyncEvent>(), 0);
 }
 
 #[tokio::test]
@@ -777,7 +529,7 @@ async fn sync_disposers_bypass_timeout_while_async_disposers_and_tasks_enforce_i
   sync_fiber.dispose().await.unwrap();
   assert_eq!(*sync_order.lock().unwrap(), vec![3, 2, 1]);
   assert!(reported.lock().unwrap().iter().any(|e| e.to_string().contains("sync-disposer-err")));
-  assert!(!reported.lock().unwrap().iter().any(|e| matches!(e.kind(), CoreErrorKind::Fiber(fe) if fe.code == FiberErrorCode::Timeout)), "sync-only disposal must not emit timeout errors");
+  assert!(!reported.lock().unwrap().iter().any(|e| matches!(e, CoreError::Timeout { .. })), "sync-only disposal must not emit timeout errors");
 
   reported.lock().unwrap().clear();
   let async_fiber = root
@@ -798,7 +550,7 @@ async fn sync_disposers_bypass_timeout_while_async_disposers_and_tasks_enforce_i
   async_fiber.await_active().await.unwrap();
   async_fiber.dispose().await.unwrap();
   assert_eq!(async_fiber.state(), FiberState::Disposed);
-  assert!(reported.lock().unwrap().iter().any(|e| matches!(e.kind(), CoreErrorKind::Fiber(fe) if fe.code == FiberErrorCode::Timeout)), "hung async disposer must enforce dispose_timeout");
+  assert!(reported.lock().unwrap().iter().any(|e| matches!(e, CoreError::Timeout { .. })), "hung async disposer must enforce dispose_timeout");
 
   reported.lock().unwrap().clear();
   let task_fiber = root
@@ -816,7 +568,7 @@ async fn sync_disposers_bypass_timeout_while_async_disposers_and_tasks_enforce_i
   task_fiber.await_active().await.unwrap();
   task_fiber.dispose().await.unwrap();
   assert_eq!(task_fiber.state(), FiberState::Disposed);
-  assert!(reported.lock().unwrap().iter().any(|e| matches!(e.kind(), CoreErrorKind::Fiber(fe) if fe.code == FiberErrorCode::Timeout)), "active Fiber::task must enforce dispose_timeout");
+  assert!(reported.lock().unwrap().iter().any(|e| matches!(e, CoreError::Timeout { .. })), "active Fiber::task must enforce dispose_timeout");
 
   reported.lock().unwrap().clear();
   let entered = Arc::new(Notify::new());
@@ -948,50 +700,4 @@ async fn direct_context_sync_and_async_dispatch_with_concurrent_mutations() {
     h.join().unwrap();
   }
   assert_eq!(sync_hits.load(Ordering::Relaxed), 4 * 400);
-
-  let async_hits = Arc::new(AtomicUsize::new(0));
-  let a1 = Arc::clone(&async_hits);
-  let _d_async1 = child_a
-    .on_async::<AsyncPing, _, _>(
-      move |_| {
-        let a1 = Arc::clone(&a1);
-        async move {
-          tokio::task::yield_now().await;
-          a1.fetch_add(1, Ordering::Relaxed);
-          Ok(())
-        }
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-  let a2 = Arc::clone(&async_hits);
-  let _d_async2 = root
-    .on_async::<AsyncPing, _, _>(
-      move |_| {
-        let a2 = Arc::clone(&a2);
-        async move {
-          a2.fetch_add(1, Ordering::Relaxed);
-          Ok(())
-        }
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-
-  let _d_bail = child_a.on_async::<AsyncBail, _, _>(|v| async move { Ok((*v > 10).then(|| format!("hit:{v}"))) }, EventOptions::default()).unwrap();
-
-  let mut tasks = Vec::new();
-  for i in 0..8usize {
-    let ca = child_a.clone();
-    tasks.push(tokio::spawn(async move {
-      ca.emit_async::<AsyncPing>(Arc::new(format!("s-{i}"))).await.unwrap();
-      ca.emit_parallel::<AsyncPing>(Arc::new(format!("p-{i}"))).await.unwrap();
-      assert_eq!(ca.bail_async::<AsyncBail, _>(Arc::new(5)).await.unwrap(), None);
-      assert_eq!(ca.bail_async::<AsyncBail, _>(Arc::new(15)).await.unwrap().as_deref(), Some("hit:15"));
-    }));
-  }
-  for t in tasks {
-    t.await.unwrap();
-  }
-  assert_eq!(async_hits.load(Ordering::Relaxed), 8 * 2 * 2);
 }
