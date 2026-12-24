@@ -393,11 +393,128 @@ mod pqc_tests {
     let env_wire = env.to_postcard().unwrap();
     let env_rt = SignedEnvelope::<String>::from_postcard(&env_wire, 1, "test").unwrap();
     assert!(env_rt.verify_signature(1, kp1.public_key(), digest_fn, b"env", "test").is_ok());
-    assert!(env_rt.verify_with_trust_store(1, &store, digest_fn, b"env", "test").is_ok());
-    assert!(env_rt.verify_with_trust_store_at(1, &store, 150, digest_fn, b"env", "test").is_ok());
-    assert!(matches!(env_rt.verify_with_trust_store_at(1, &store, 50, digest_fn, b"env", "test"), Err(IntegrityError::NotYetValid { .. })));
+    // Boundary and interior timestamps via deterministic _at helper: window is [120, 180].
+    assert!(matches!(env_rt.verify_with_trust_store_at(1, &store, 119, digest_fn, b"env", "test"), Err(IntegrityError::NotYetValid { not_before: 120, now: 119, .. })));
+    for valid_ts in [120, 150, 180] {
+      assert_eq!(env_rt.verify_with_trust_store_at(1, &store, valid_ts, digest_fn, b"env", "test").unwrap(), id1);
+    }
+    assert!(matches!(env_rt.verify_with_trust_store_at(1, &store, 181, digest_fn, b"env", "test"), Err(IntegrityError::Expired { expires_at: 180, now: 181, .. })));
+    // Non-_at verify_with_trust_store enforces real-clock expiration on native and fails closed on wasm32.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      assert!(matches!(env_rt.verify_with_trust_store(1, &store, digest_fn, b"env", "test"), Err(IntegrityError::Expired { expires_at: 180, .. })));
+      let mut future_store = TrustStore::new();
+      future_store.insert_with_window(kp1.public_key().clone(), Some(u64::MAX - 1), Some(u64::MAX)).unwrap();
+      assert!(matches!(env_rt.verify_with_trust_store(1, &future_store, digest_fn, b"env", "test"), Err(IntegrityError::NotYetValid { .. })));
+      let unbounded = TrustStore::new().with_key(kp1.public_key().clone());
+      assert_eq!(env_rt.verify_with_trust_store(1, &unbounded, digest_fn, b"env", "test").unwrap(), id1);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      assert!(matches!(env_rt.verify_with_trust_store(1, &store, digest_fn, b"env", "test"), Err(IntegrityError::ClockUnavailable(_))));
+    }
     assert!(SignedEnvelope::<String>::from_postcard(&env_wire, 2, "test").is_err());
     assert!(matches!(SignedEnvelope::<String>::from_postcard_with_max_bytes(&env_wire, 16, 1, "test"), Err(IntegrityError::LimitExceeded { .. })));
+  }
+
+  #[test]
+  fn trust_store_signed_monotonic_updates_prevent_rollback_and_freeze() {
+    use cordis_integrity::{TRUST_STORE_UPDATE_VERSION, TrustStoreUpdate};
+
+    let root_kp = MlDsa65Keypair::from_seed(&[41; 32]);
+    let old_kp = MlDsa65Keypair::from_seed(&[42; 32]);
+    let new_kp = MlDsa65Keypair::from_seed(&[43; 32]);
+    let revoked_kp = MlDsa65Keypair::from_seed(&[44; 32]);
+    let rogue_kp = MlDsa65Keypair::from_seed(&[45; 32]);
+
+    let root_id = root_kp.public_key().key_id();
+    let old_id = old_kp.public_key().key_id();
+    let new_id = new_kp.public_key().key_id();
+    let revoked_id = revoked_kp.public_key().key_id();
+
+    let mut store = TrustStore::new();
+    assert_eq!(store.version(), 0);
+    store.insert_with_window(root_kp.public_key().clone(), Some(100), Some(1000)).unwrap();
+    store.insert(old_kp.public_key().clone()).unwrap();
+    store.revoke(revoked_id);
+
+    // Build v1 target store: rotate in new_kp, revoke old_kp, and attempt to resurrect revoked_kp.
+    let mut v1_target = TrustStore::new();
+    v1_target.insert_with_window(root_kp.public_key().clone(), Some(100), Some(1000)).unwrap();
+    v1_target.insert_with_window(new_kp.public_key().clone(), Some(200), Some(800)).unwrap();
+    v1_target.insert(revoked_kp.public_key().clone()).unwrap();
+    v1_target.revoke(old_id);
+
+    let v1_update = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), 1, 500, v1_target).unwrap();
+    assert_eq!(v1_update.version, TRUST_STORE_UPDATE_VERSION);
+    let wire = v1_update.to_postcard().unwrap();
+    let v1_rt = TrustStoreUpdate::from_postcard(&wire).unwrap();
+    assert_eq!(v1_rt, v1_update);
+
+    // Freeze attack: expired update rejected at now = 501 without mutating store.
+    assert!(matches!(store.verify_signed_update_at(&v1_rt, 501), Err(IntegrityError::TrustStoreExpired { version: 1, expires_at: 500, now: 501 })));
+    assert!(matches!(store.apply_signed_update_at(&v1_rt, 501), Err(IntegrityError::TrustStoreExpired { version: 1, expires_at: 500, now: 501 })));
+    assert_eq!(store.version(), 0);
+
+    // Signer validity window enforced (root_kp not valid before 100).
+    assert!(matches!(store.apply_signed_update_at(&v1_rt, 99), Err(IntegrityError::NotYetValid { not_before: 100, now: 99, .. })));
+
+    // Untrusted signer rejected.
+    let rogue_update = TrustStoreUpdate::sign_deterministic(rogue_kp.secret_key(), 1, 500, TrustStore::new()).unwrap();
+    assert!(matches!(store.apply_signed_update_at(&rogue_update, 250), Err(IntegrityError::UntrustedKey(_))));
+
+    // Tampering with version, expires_at, store contents, or signature fails verification.
+    let mut bad_ver = v1_rt.clone();
+    bad_ver.body.version = 2;
+    assert!(matches!(store.apply_signed_update_at(&bad_ver, 250), Err(IntegrityError::VerificationFailed)));
+
+    let mut bad_exp = v1_rt.clone();
+    bad_exp.body.expires_at = 9999;
+    assert!(matches!(store.apply_signed_update_at(&bad_exp, 250), Err(IntegrityError::VerificationFailed)));
+
+    let mut bad_store = v1_rt.clone();
+    bad_store.body.store.insert(rogue_kp.public_key().clone()).unwrap();
+    assert!(matches!(store.apply_signed_update_at(&bad_store, 250), Err(IntegrityError::VerificationFailed)));
+
+    let mut bad_sig = v1_rt.clone();
+    let mut sig_bytes = *bad_sig.signature.as_bytes();
+    sig_bytes[0] ^= 0xFF;
+    bad_sig.signature = MlDsa65Signature::from_bytes(sig_bytes);
+    assert!(matches!(store.apply_signed_update_at(&bad_sig, 250), Err(IntegrityError::VerificationFailed)));
+
+    // Version 0 rejected against initial version 0 (must be strictly monotonic).
+    let v0_update = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), 0, 500, TrustStore::new()).unwrap();
+    assert!(matches!(store.apply_signed_update_at(&v0_update, 250), Err(IntegrityError::TrustStoreRollback { current_version: 0, update_version: 0 })));
+
+    // Valid apply at inclusive expiry boundary (now = 500): succeeds, advances version, preserves permanent revocations.
+    assert_eq!(store.apply_signed_update_at(&v1_rt, 500).unwrap(), root_id);
+    assert_eq!(store.version(), 1);
+    assert!(store.contains(&new_id));
+    assert_eq!(store.validity_window(&new_id), Some((Some(200), Some(800))));
+    assert!(store.is_revoked(&old_id) && !store.contains(&old_id));
+    assert!(store.is_revoked(&revoked_id) && !store.contains(&revoked_id), "permanent revocation must not be resurrected");
+
+    // Replay of v1 and rollback to v0 both rejected.
+    assert!(matches!(store.apply_signed_update_at(&v1_rt, 500), Err(IntegrityError::TrustStoreRollback { current_version: 1, update_version: 1 })));
+    assert!(matches!(store.apply_signed_update_at(&v0_update, 500), Err(IntegrityError::TrustStoreRollback { current_version: 1, update_version: 0 })));
+
+    // Revoked old_kp cannot sign v2; rotated new_kp can sign v2.
+    let v2_revoked = TrustStoreUpdate::sign_deterministic(old_kp.secret_key(), 2, 900, TrustStore::new()).unwrap();
+    assert!(matches!(store.apply_signed_update_at(&v2_revoked, 600), Err(IntegrityError::RevokedKey(id)) if id == old_id));
+
+    let v2_target = TrustStore::new().with_key(new_kp.public_key().clone());
+    let v2_update = TrustStoreUpdate::sign_deterministic(new_kp.secret_key(), 2, 900, v2_target).unwrap();
+    assert_eq!(store.apply_signed_update_at(&v2_update, 600).unwrap(), new_id);
+    assert_eq!(store.version(), 2);
+    assert!(!store.contains(&root_id));
+    assert!(store.is_revoked(&old_id) && store.is_revoked(&revoked_id));
+
+    // Real-clock helper rejects expired metadata on native and fails closed on wasm32.
+    let v3_expired = TrustStoreUpdate::sign_deterministic(new_kp.secret_key(), 3, 100, TrustStore::new()).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(matches!(store.apply_signed_update(&v3_expired), Err(IntegrityError::TrustStoreExpired { version: 3, expires_at: 100, .. })));
+    #[cfg(target_arch = "wasm32")]
+    assert!(matches!(store.apply_signed_update(&v3_expired), Err(IntegrityError::ClockUnavailable(_))));
   }
 
   #[test]
@@ -594,9 +711,92 @@ fn ledger_checkpoint_sign_verify_trust_store_and_tamper() {
   assert!(matches!(ledger.verify_checkpoint(&rt, kp.public_key()), Err(IntegrityError::SequenceMismatch { .. })));
 
   // Verify fixed-buffer signing_payload matches streaming Blake3Hasher byte-for-byte.
+  assert_eq!(cp.origin, cordis_integrity::DEFAULT_LEDGER_ORIGIN);
   let mut h = cordis_integrity::Blake3Hasher::new();
-  h.update(b"cordis:integrity:ledger-checkpoint:v1\0").update(&cp.version.to_le_bytes()).update(&cp.entry_count.to_le_bytes()).update(cp.head_hash.as_bytes()).update(cp.key_id.as_bytes());
+  h.update(b"cordis:integrity:ledger-checkpoint:v1\0")
+    .update(&cp.version.to_le_bytes())
+    .update(&cp.entry_count.to_le_bytes())
+    .update(cp.head_hash.as_bytes())
+    .update(cp.key_id.as_bytes())
+    .update_len_prefixed(cp.origin.as_bytes());
   assert_eq!(LedgerCheckpoint::signing_payload(cp.version, cp.entry_count, &cp.head_hash, &cp.key_id), h.finalize());
+}
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn ledger_checkpoint_explicit_origin_prevents_cross_log_replay() {
+  use cordis_integrity::{DEFAULT_LEDGER_ORIGIN, IntegrityError, IntegrityLedger, LedgerCheckpoint, MAX_LEDGER_ORIGIN_BYTES, MlDsa65Keypair, TrustStore, blake3_hash};
+
+  let kp = MlDsa65Keypair::from_seed(&[51; 32]);
+  let mut store = TrustStore::new();
+  store.insert_with_window(kp.public_key().clone(), Some(100), Some(200)).unwrap();
+
+  // Two independent logs with identical entries and identical signing key, distinguished only by origin.
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("boot", blake3_hash(b"v1"));
+  let cp_a1 = ledger.sign_checkpoint_for_origin_deterministic(kp.secret_key(), "prod/audit-log-a").unwrap();
+  let cp_b1 = ledger.sign_checkpoint_for_origin_deterministic(kp.secret_key(), "prod/audit-log-b").unwrap();
+  assert_eq!(cp_a1.origin, "prod/audit-log-a");
+  assert_ne!(cp_a1.signature, cp_b1.signature);
+
+  // Postcard and JSON round-trips preserve origin.
+  let rt_a1 = LedgerCheckpoint::from_postcard(&cp_a1.to_postcard().unwrap()).unwrap();
+  assert_eq!(rt_a1, cp_a1);
+  let json_rt: LedgerCheckpoint = serde_json::from_str(&serde_json::to_string(&cp_a1).unwrap()).unwrap();
+  assert_eq!(json_rt, cp_a1);
+
+  // Valid verification against matching origin succeeds.
+  assert!(rt_a1.verify_signature_for_origin("prod/audit-log-a", kp.public_key()).is_ok());
+  assert!(rt_a1.verify_signature_for_origin_with_trust_store_at("prod/audit-log-a", &store, 150).is_ok());
+  assert!(ledger.verify_checkpoint_for_origin(&rt_a1, "prod/audit-log-a", kp.public_key()).is_ok());
+  assert!(ledger.verify_checkpoint_for_origin_with_trust_store_at(&rt_a1, "prod/audit-log-a", &store, 150).is_ok());
+
+  // Cross-origin replay rejected across all verification entry points (including default origin).
+  assert!(matches!(rt_a1.verify_signature_for_origin("prod/audit-log-b", kp.public_key()), Err(IntegrityError::OriginMismatch { .. })));
+  assert!(matches!(rt_a1.verify_signature_for_origin_with_trust_store_at("prod/audit-log-b", &store, 150), Err(IntegrityError::OriginMismatch { .. })));
+  assert!(matches!(ledger.verify_checkpoint_for_origin(&rt_a1, "prod/audit-log-b", kp.public_key()), Err(IntegrityError::OriginMismatch { .. })));
+  assert!(matches!(ledger.verify_checkpoint_for_origin_with_trust_store_at(&rt_a1, "prod/audit-log-b", &store, 150), Err(IntegrityError::OriginMismatch { .. })));
+  assert!(matches!(ledger.verify_checkpoint(&rt_a1, kp.public_key()), Err(IntegrityError::OriginMismatch { expected, actual }) if expected == DEFAULT_LEDGER_ORIGIN && actual == "prod/audit-log-a"));
+
+  // Mutating origin in-memory invalidates the ML-DSA-65 signature (proving cryptographic binding).
+  let mut forged_origin = rt_a1.clone();
+  forged_origin.origin = "prod/audit-log-b".into();
+  assert!(matches!(forged_origin.verify_signature_for_origin("prod/audit-log-b", kp.public_key()), Err(IntegrityError::VerificationFailed)));
+  assert!(matches!(ledger.verify_checkpoint_for_origin(&forged_origin, "prod/audit-log-b", kp.public_key()), Err(IntegrityError::VerificationFailed)));
+
+  // Extension and continuity checks enforce matching origin and reject mixed-origin pairs.
+  ledger.append("step", blake3_hash(b"v2"));
+  let cp_a2 = ledger.sign_checkpoint_for_origin_deterministic(kp.secret_key(), "prod/audit-log-a").unwrap();
+  let cp_b2 = ledger.sign_checkpoint_for_origin_deterministic(kp.secret_key(), "prod/audit-log-b").unwrap();
+  assert!(ledger.verify_extends_checkpoint_for_origin(&cp_a1, "prod/audit-log-a", kp.public_key()).is_ok());
+  assert!(ledger.verify_extends_checkpoint_for_origin_with_trust_store_at(&cp_a1, "prod/audit-log-a", &store, 150).is_ok());
+  assert!(matches!(ledger.verify_extends_checkpoint_for_origin(&cp_a1, "prod/audit-log-b", kp.public_key()), Err(IntegrityError::OriginMismatch { .. })));
+  assert!(ledger.verify_checkpoint_continuity_for_origin(&cp_a1, &cp_a2, "prod/audit-log-a", kp.public_key()).is_ok());
+  assert!(ledger.verify_checkpoint_continuity_for_origin_with_trust_store_at(&cp_a1, &cp_a2, "prod/audit-log-a", &store, 150).is_ok());
+  assert!(matches!(ledger.verify_checkpoint_continuity_for_origin(&cp_a1, &cp_b2, "prod/audit-log-a", kp.public_key()), Err(IntegrityError::OriginMismatch { .. })));
+  assert!(matches!(ledger.verify_checkpoint_continuity_for_origin_with_trust_store_at(&cp_b1, &cp_a2, "prod/audit-log-a", &store, 150), Err(IntegrityError::OriginMismatch { .. })));
+
+  // Empty and oversized origins rejected fail-closed on sign and postcard decode.
+  assert!(matches!(ledger.sign_checkpoint_for_origin_deterministic(kp.secret_key(), ""), Err(IntegrityError::Serialization(_))));
+  let too_long = "o".repeat(MAX_LEDGER_ORIGIN_BYTES + 1);
+  assert!(matches!(
+    ledger.sign_checkpoint_for_origin_deterministic(kp.secret_key(), &too_long),
+    Err(IntegrityError::LimitExceeded { kind: "ledger checkpoint origin bytes", limit: MAX_LEDGER_ORIGIN_BYTES, .. })
+  ));
+  let oversized_wire = encode_postcard(&(cp_a1.version, cp_a1.key_id, (too_long.as_str(), cp_a1.entry_count, cp_a1.head_hash), &cp_a1.signature)).unwrap();
+  assert!(matches!(LedgerCheckpoint::from_postcard(&oversized_wire), Err(IntegrityError::LimitExceeded { kind: "ledger checkpoint origin bytes", limit: MAX_LEDGER_ORIGIN_BYTES, .. })));
+  let empty_wire = encode_postcard(&(cp_a1.version, cp_a1.key_id, ("", cp_a1.entry_count, cp_a1.head_hash), &cp_a1.signature)).unwrap();
+  assert!(matches!(LedgerCheckpoint::from_postcard(&empty_wire), Err(IntegrityError::Serialization(_))));
+
+  // Verify streaming fallback (> MAX_LEDGER_ORIGIN_BYTES) in signing_payload_for_origin matches Blake3Hasher.
+  let mut h = cordis_integrity::Blake3Hasher::new();
+  h.update(b"cordis:integrity:ledger-checkpoint:v1\0")
+    .update(&cp_a1.version.to_le_bytes())
+    .update(&cp_a1.entry_count.to_le_bytes())
+    .update(cp_a1.head_hash.as_bytes())
+    .update(cp_a1.key_id.as_bytes())
+    .update_len_prefixed(too_long.as_bytes());
+  assert_eq!(LedgerCheckpoint::signing_payload_for_origin(cp_a1.version, &too_long, cp_a1.entry_count, &cp_a1.head_hash, &cp_a1.key_id), h.finalize());
 }
 
 #[cfg(all(feature = "ledger", feature = "pqc"))]
