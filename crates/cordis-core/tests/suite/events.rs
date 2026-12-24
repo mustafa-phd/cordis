@@ -1042,3 +1042,451 @@ fn multithreaded_event_bus_subscribe_unsubscribe_and_emit_races() {
   assert_eq!(root.listener_count_of::<Ping>(), 0);
   assert!(root.event_names().is_empty());
 }
+
+#[tokio::test]
+async fn introspection_ids_priority_has_any_hooks_once_count_and_emit_async_with() {
+  let root = Context::new();
+  assert!(!root.has_any_hooks());
+
+  let d1 = root.on::<Ping, _>(|_| Ok(()), EventOptions::priority(10).with_label("p10")).unwrap();
+  let d2 = root.on::<Ping, _>(|_| Ok(()), EventOptions::priority(-5).with_label("p-5")).unwrap();
+  assert!(root.has_any_hooks());
+  assert_eq!(root.listener_priority_of::<Ping>(&d1), Some(10));
+  assert_eq!(root.listener_priority(Ping::NAME, &d2), Some(-5));
+
+  // Monotonic listener IDs in ListenerInfo.
+  let infos = root.listeners_of::<Ping>();
+  assert_eq!(infos.len(), 2);
+  assert_eq!(infos[0].priority, -5);
+  assert_eq!(infos[1].priority, 10);
+  assert!(infos[0].id > infos[1].id, "d2 registered after d1 must have strictly larger monotonic id");
+
+  // Once-listener count must not overcount fired once-listeners even mid-emit.
+  let mid_emit_count = Arc::new(AtomicUsize::new(usize::MAX));
+  let mc = Arc::clone(&mid_emit_count);
+  let r_mid = root.clone();
+  let d_once = root
+    .once::<Ping, _>(
+      move |_| {
+        mc.store(r_mid.listener_count_of::<Ping>(), Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::priority(-20),
+    )
+    .unwrap();
+  assert_eq!(root.listener_count_of::<Ping>(), 3);
+  assert_eq!(root.listener_priority_of::<Ping>(&d_once), Some(-20));
+  root.emit::<Ping>(&1).unwrap();
+  assert_eq!(mid_emit_count.load(Ordering::SeqCst), 2, "fired once-listener must not be overcounted mid-emit");
+  assert_eq!(root.listener_count_of::<Ping>(), 2);
+  assert_eq!(root.listener_priority_of::<Ping>(&d_once), None);
+
+  // Disposing removes priority lookup and eventually clears has_any_hooks.
+  d1.dispose_sync().unwrap();
+  assert_eq!(root.listener_priority_of::<Ping>(&d1), None);
+  d2.dispose_sync().unwrap();
+  assert!(!root.has_any_hooks());
+
+  // emit_async_with skips payload builder when no exact or wildcard listeners exist.
+  let built = Arc::new(AtomicUsize::new(0));
+  let b1 = Arc::clone(&built);
+  root
+    .emit_async_with::<AsyncEv>(move || {
+      b1.fetch_add(1, Ordering::SeqCst);
+      42
+    })
+    .await
+    .unwrap();
+  assert_eq!(built.load(Ordering::SeqCst), 0);
+
+  let seen = Arc::new(AtomicUsize::new(0));
+  let s1 = Arc::clone(&seen);
+  let d_async = root
+    .on_async_default::<AsyncEv, _, _>(move |p| {
+      let s = Arc::clone(&s1);
+      async move {
+        s.fetch_add(*p as usize, Ordering::SeqCst);
+        Ok(())
+      }
+    })
+    .unwrap();
+  let b2 = Arc::clone(&built);
+  root
+    .emit_async_with::<AsyncEv>(move || {
+      b2.fetch_add(1, Ordering::SeqCst);
+      42
+    })
+    .await
+    .unwrap();
+  assert_eq!(built.load(Ordering::SeqCst), 1);
+  assert_eq!(seen.load(Ordering::SeqCst), 42);
+  d_async.dispose_sync().unwrap();
+
+  // emit_async_with also invokes builder when a matching wildcard exists.
+  let wild_seen = Arc::new(AtomicUsize::new(0));
+  let ws = Arc::clone(&wild_seen);
+  let d_wild = root
+    .on_pattern_default("test/*", move |ev| {
+      if let Some(v) = ev.downcast_payload::<i32>() {
+        ws.fetch_add(*v as usize, Ordering::SeqCst);
+      }
+      Ok(())
+    })
+    .unwrap();
+  assert!(root.has_any_hooks());
+  let b3 = Arc::clone(&built);
+  root
+    .emit_async_with::<AsyncEv>(move || {
+      b3.fetch_add(1, Ordering::SeqCst);
+      7
+    })
+    .await
+    .unwrap();
+  assert_eq!(built.load(Ordering::SeqCst), 2);
+  assert_eq!(wild_seen.load(Ordering::SeqCst), 7);
+  d_wild.dispose_sync().unwrap();
+  assert!(!root.has_any_hooks());
+}
+
+#[tokio::test]
+async fn traced_dispatch_sync_mut_async_mut_async_reports_and_serde() {
+  use cordis_core::prelude::{DispatchReport, EventListenerKind, ListenerTrace, SkipReason, SkippedListener};
+
+  let root = Context::new();
+  let child = root.with_child_scope();
+
+  // Sync traced dispatch: scope skip, error capture, wildcard merge.
+  let _s1 = root.on::<Ping, _>(|_| Ok(()), EventOptions::priority(-10).with_label("first")).unwrap();
+  let _s_child = child.on::<Ping, _>(|_| Ok(()), EventOptions::priority(0).with_label("child")).unwrap();
+  let _s_err = root.on::<Ping, _>(|_| Err(CoreError::custom("trace-err")), EventOptions::priority(10).with_label("err")).unwrap();
+  let _s_wild = root.on_pattern("test/*", |_| Ok(()), EventOptions::priority(-5).with_label("wild")).unwrap();
+
+  let rep = root.emit_traced::<Ping>(&1);
+  assert_eq!(rep.event, Ping::NAME);
+  assert_eq!(rep.called.len(), 3);
+  assert_eq!(rep.called.iter().map(|c| c.label.as_deref()).collect::<Vec<_>>(), vec![Some("first"), Some("wild"), Some("err")]);
+  assert!(!rep.called[0].wildcard);
+  assert!(rep.called[1].wildcard);
+  assert_eq!(rep.called[1].kind, EventListenerKind::Wildcard);
+  assert!(rep.called[2].error.as_deref().is_some_and(|e| e.contains("trace-err")));
+  assert!(rep.has_errors());
+  assert!(!rep.is_propagation_stopped());
+  assert_eq!(rep.skipped.len(), 1);
+  assert_eq!(rep.skipped[0].label.as_deref(), Some("child"));
+  assert_eq!(rep.skipped[0].reason, SkipReason::OutOfScope);
+  let agg = rep.into_result().unwrap_err();
+  assert_eq!(agg.errors.len(), 1);
+
+  // MutSync traced dispatch: propagation stop records stopped_by and PropagationStopped skips.
+  let _m1 = root
+    .on_mut::<MutSyncEv, _>(
+      |p, ctrl| {
+        p.push("m1".into());
+        ctrl.stop_propagation();
+        Ok(())
+      },
+      EventOptions::priority(-10).with_label("stopper"),
+    )
+    .unwrap();
+  let _m2 = root
+    .on_mut::<MutSyncEv, _>(
+      |p, _| {
+        p.push("m2".into());
+        Ok(())
+      },
+      EventOptions::priority(10).with_label("after-stop"),
+    )
+    .unwrap();
+  let mut mv = Vec::new();
+  let mrep = root.emit_mut_traced::<MutSyncEv>(&mut mv);
+  assert_eq!(mv, vec!["m1"]);
+  assert!(mrep.is_propagation_stopped());
+  assert_eq!(mrep.called.len(), 1);
+  assert!(mrep.called[0].stopped_propagation);
+  assert_eq!(mrep.stopped_by, Some(mrep.called[0].id));
+  assert_eq!(mrep.skipped.len(), 2); // wildcard (-5) + m2 (10) both stopped by -10
+  assert!(mrep.skipped.iter().all(|s| s.reason == SkipReason::PropagationStopped));
+
+  // Async traced dispatch.
+  let _a1 = root.on_async::<AsyncEv, _, _>(|_| async { Ok(()) }, EventOptions::priority(-10).with_label("a1")).unwrap();
+  let _a2 = root.on_async::<AsyncEv, _, _>(|_| async { Err(CoreError::custom("a-err")) }, EventOptions::priority(5).with_label("a2")).unwrap();
+  let arep = root.emit_async_traced::<AsyncEv>(Arc::new(5)).await;
+  assert_eq!(arep.called.iter().map(|c| c.label.as_deref()).collect::<Vec<_>>(), vec![Some("a1"), Some("wild"), Some("a2")]);
+  assert!(arep.has_errors());
+
+  // MutAsync traced dispatch.
+  let _ma1 = root
+    .on_mut_async::<MutAsyncEv, _, _>(
+      |mut p, mut c| async move {
+        p.push("ma1".into());
+        c.stop_propagation();
+        Ok((p, c))
+      },
+      EventOptions::priority(-10).with_label("ma-stop"),
+    )
+    .unwrap();
+  let _ma2 = root
+    .on_mut_async::<MutAsyncEv, _, _>(
+      |mut p, c| async move {
+        p.push("ma2".into());
+        Ok((p, c))
+      },
+      EventOptions::priority(10).with_label("ma-after"),
+    )
+    .unwrap();
+  let (out, marep) = root.emit_mut_async_traced::<MutAsyncEv>(Vec::new()).await.unwrap();
+  assert_eq!(out, vec!["ma1"]);
+  assert!(marep.is_propagation_stopped());
+  assert_eq!(marep.stopped_by, Some(marep.called[0].id));
+  assert!(marep.skipped.iter().any(|s| s.label.as_deref() == Some("ma-after") && s.reason == SkipReason::PropagationStopped));
+
+  fn assert_serde<T: serde::Serialize + for<'de> serde::Deserialize<'de>>() {}
+  assert_serde::<DispatchReport>();
+  assert_serde::<ListenerTrace>();
+  assert_serde::<SkippedListener>();
+  assert_serde::<SkipReason>();
+}
+
+#[tokio::test]
+async fn fast_mut_sync_and_typed_async_mut_hot_paths_and_mid_emit_disposal() {
+  let root = Context::new();
+  let target_disp: Arc<Mutex<Option<cordis_core::Disposable>>> = Arc::new(Mutex::new(None));
+  let td = Arc::clone(&target_disp);
+
+  // All root-scoped, non-once, homogeneous MutSync listeners hit FastMutSyncSlice<P>.
+  let _d1 = root
+    .on_mut::<MutSyncEv, _>(
+      move |p, _| {
+        p.push("first".into());
+        if let Some(d) = td.lock().unwrap().take() {
+          d.dispose_sync().unwrap();
+        }
+        Ok(())
+      },
+      EventOptions::priority(-10),
+    )
+    .unwrap();
+  let d2 = root
+    .on_mut::<MutSyncEv, _>(
+      |p, _| {
+        p.push("disposed-mid-emit".into());
+        Ok(())
+      },
+      EventOptions::priority(0),
+    )
+    .unwrap();
+  *target_disp.lock().unwrap() = Some(d2);
+  let _d3 = root.on_mut::<MutSyncEv, _>(|_, _| panic!("fast-path-panic"), EventOptions::priority(5)).unwrap();
+  let _d4 = root
+    .on_mut::<MutSyncEv, _>(
+      |p, _| {
+        p.push("after-panic".into());
+        Ok(())
+      },
+      EventOptions::priority(10),
+    )
+    .unwrap();
+
+  let mut payload = Vec::new();
+  let agg = root.emit_mut::<MutSyncEv>(&mut payload).unwrap_err();
+  assert_eq!(payload, vec!["first", "after-panic"]);
+  assert_eq!(agg.errors.len(), 1);
+  assert!(agg.errors[0].contains("fast-path-panic"));
+
+  // TypedAsyncMut threads non-Copy payload without boxing and respects priority order.
+  let _a1 = root
+    .on_mut_async::<MutAsyncEv, _, _>(
+      |mut p, c| async move {
+        p.push("p10".into());
+        Ok((p, c))
+      },
+      EventOptions::priority(10),
+    )
+    .unwrap();
+  let _a2 = root
+    .on_mut_async::<MutAsyncEv, _, _>(
+      |mut p, c| async move {
+        p.push("p-10".into());
+        Ok((p, c))
+      },
+      EventOptions::priority(-10),
+    )
+    .unwrap();
+  let (res, stopped) = root.emit_mut_async::<MutAsyncEv>(Vec::new()).await.unwrap();
+  assert!(!stopped);
+  assert_eq!(res, vec!["p-10", "p10"]);
+}
+
+cordis_core::event_key!(UserCreated => "user.created", i32);
+cordis_core::event_key!(UserProfileUpdated => "user.profile.updated", i32);
+cordis_core::event_key!(UserExtra => "user_extra.created", i32);
+cordis_core::event_key!(HttpReq => "http/v1/request", i32);
+cordis_core::event_key!(AuthLogin => "auth:session:login", i32);
+
+#[tokio::test]
+async fn wildcard_dispatch_delimiters_priority_merge_scopes_once_and_subscriber() {
+  let root = Context::new();
+  let child = root.with_child_scope();
+  let log = Arc::new(Mutex::new(Vec::<String>::new()));
+
+  // Invalid patterns are rejected.
+  assert!(root.on_pattern_default("", |_| Ok(())).is_err());
+  assert!(root.on_pattern_default("user", |_| Ok(())).is_err());
+  assert!(root.on_pattern_default("user*", |_| Ok(())).is_err());
+  assert!(root.on_pattern_default("user.*.created", |_| Ok(())).is_err());
+
+  let push = |tag: &'static str, log: &Arc<Mutex<Vec<String>>>| {
+    let l = Arc::clone(log);
+    move |ev: &cordis_core::WildcardEvent<'_>| {
+      let val = ev.downcast_payload::<i32>().copied().unwrap_or(-1);
+      l.lock().unwrap().push(format!("{tag}:{}:{val}", ev.name));
+      Ok(())
+    }
+  };
+
+  let d_any = root.on_any(push("any", &log), EventOptions::priority(100)).unwrap();
+  let d_dot = root.on_pattern("user.*", push("dot", &log), EventOptions::priority(-20)).unwrap();
+  let d_slash = root.on_pattern("http/*", push("slash", &log), EventOptions::priority(-10)).unwrap();
+  let d_colon = root.on_pattern("auth:*", push("colon", &log), EventOptions::priority(-10)).unwrap();
+  let _d_child_wild = child.on_pattern("user.*", push("child-dot", &log), EventOptions::priority(-30)).unwrap();
+  let _d_once_any = root.once_any(push("once-any", &log), EventOptions::priority(-5)).unwrap();
+
+  assert_eq!(root.listener_priority("*", &d_any), Some(100));
+  assert_eq!(root.listener_priority("user.*", &d_dot), Some(-20));
+
+  let l_exact = Arc::clone(&log);
+  let _d_exact = root
+    .on::<UserCreated, _>(
+      move |v| {
+        l_exact.lock().unwrap().push(format!("exact:user.created:{v}"));
+        Ok(())
+      },
+      EventOptions::priority(0),
+    )
+    .unwrap();
+
+  // Lower-number-first merge across prefix (-20), once-any (-5), exact (0), any (100); child-dot (-30) skipped on root.
+  root.emit::<UserCreated>(&1).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["dot:user.created:1", "once-any:user.created:1", "exact:user.created:1", "any:user.created:1"]);
+
+  // Child emit includes child-dot (-30), while once-any is already consumed.
+  log.lock().unwrap().clear();
+  child.emit::<UserProfileUpdated>(&2).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["child-dot:user.profile.updated:2", "dot:user.profile.updated:2", "any:user.profile.updated:2"]);
+
+  // Prefix delimiter boundary: "user.*" does NOT match "user_extra.created".
+  log.lock().unwrap().clear();
+  root.emit::<UserExtra>(&3).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["any:user_extra.created:3"]);
+
+  // '/' and ':' delimiters.
+  log.lock().unwrap().clear();
+  root.emit::<HttpReq>(&4).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["slash:http/v1/request:4", "any:http/v1/request:4"]);
+
+  log.lock().unwrap().clear();
+  root.emit::<AuthLogin>(&5).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["colon:auth:session:login:5", "any:auth:session:login:5"]);
+
+  for d in [d_any, d_dot, d_slash, d_colon] {
+    d.dispose_sync().unwrap();
+  }
+
+  // EventSubscriber supports wildcard registration and atomic disposal.
+  struct WildSub(Arc<AtomicUsize>);
+  impl cordis_core::EventSubscriber for WildSub {
+    fn subscribe(self, reg: &mut cordis_core::EventSubscriptions<'_>) -> Result<(), CoreError> {
+      let c = Arc::clone(&self.0);
+      reg.on_pattern_default("user.*", move |_| {
+        c.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      })?;
+      Ok(())
+    }
+  }
+  let sub_hits = Arc::new(AtomicUsize::new(0));
+  let sh = root.subscribe(WildSub(Arc::clone(&sub_hits))).unwrap();
+  root.emit::<UserCreated>(&9).unwrap();
+  assert_eq!(sub_hits.load(Ordering::SeqCst), 1);
+  sh.dispose_sync().unwrap();
+  root.emit::<UserCreated>(&10).unwrap();
+  assert_eq!(sub_hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn lazy_snapshots_batched_once_cleanup_and_concurrent_wildcard_churn() {
+  let root = Context::new();
+  let persistent_hits = Arc::new(AtomicUsize::new(0));
+  let once_hits = Arc::new(AtomicUsize::new(0));
+
+  // Amortize 200 mutations before first emit (lazy snapshot builds once).
+  let mut disps = Vec::with_capacity(100);
+  for i in 0..100i32 {
+    let ph = Arc::clone(&persistent_hits);
+    disps.push(
+      root
+        .on::<Ping, _>(
+          move |_| {
+            ph.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+          },
+          EventOptions::priority(i % 7 - 3),
+        )
+        .unwrap(),
+    );
+    let oh = Arc::clone(&once_hits);
+    let _ = root
+      .once::<Ping, _>(
+        move |_| {
+          oh.fetch_add(1, Ordering::Relaxed);
+          Ok(())
+        },
+        EventOptions::priority(i % 5 - 2),
+      )
+      .unwrap();
+  }
+  assert_eq!(root.listener_count_of::<Ping>(), 200);
+
+  // First emit fires all 100 once-listeners and batches cleanup_once per shard.
+  root.emit::<Ping>(&1).unwrap();
+  assert_eq!(persistent_hits.load(Ordering::Relaxed), 100);
+  assert_eq!(once_hits.load(Ordering::Relaxed), 100);
+  assert_eq!(root.listener_count_of::<Ping>(), 100);
+
+  // Second emit only fires the 100 persistent listeners.
+  root.emit::<Ping>(&2).unwrap();
+  assert_eq!(persistent_hits.load(Ordering::Relaxed), 200);
+  assert_eq!(once_hits.load(Ordering::Relaxed), 100);
+
+  for d in disps {
+    d.dispose_sync().unwrap();
+  }
+  assert_eq!(root.listener_count_of::<Ping>(), 0);
+  assert!(!root.has_any_hooks());
+
+  // Concurrent register/dispose/emit with wildcard churn converges cleanly to zero hooks.
+  let barrier = Arc::new(std::sync::Barrier::new(4));
+  std::thread::scope(|s| {
+    for tid in 0..4usize {
+      let ctx = root.clone();
+      let b = Arc::clone(&barrier);
+      s.spawn(move || {
+        b.wait();
+        for iter in 0..100usize {
+          if tid == 0 {
+            let d = ctx.on_pattern("test/*", |_| Ok(()), EventOptions::priority((iter % 3) as i32)).unwrap();
+            let _o = ctx.once_any_default(|_| Ok(())).unwrap();
+            ctx.emit::<Ping>(&(iter as i32)).unwrap();
+            d.dispose_sync().unwrap();
+          } else {
+            let d = ctx.on::<Ping, _>(|_| Ok(()), EventOptions::priority((iter % 5) as i32 - 2)).unwrap();
+            ctx.emit::<Ping>(&(iter as i32)).unwrap();
+            d.dispose_sync().unwrap();
+          }
+        }
+      });
+    }
+  });
+  assert_eq!(root.listener_count_of::<Ping>(), 0);
+  assert!(!root.has_any_hooks());
+}
