@@ -533,26 +533,32 @@ async fn memory_fs_hard_link_shared_inode_unlink_quotas_and_policy() {
 #[tokio::test]
 async fn encoded_dot_segments_rejected_and_dot_names_allowed() {
   // Opaque `memory:...` URLs bypass WHATWG hierarchical dot-segment collapsing in `url::Url::parse`,
-  // preserving `%2e`, `%2e%2e`, `.%2e`, `%2e.`, and `%2E%2E` verbatim in `url.path()`.
-  let bad_urls = ["memory:a/%2e", "memory:a/%2e/b", "memory:a/%2e%2e", "memory:a/%2e%2e/b", "memory:a/.%2e/b", "memory:a/%2e./b", "memory:a/%2E%2E/b", "memory:%2E"];
-  for raw in bad_urls {
+  // preserving `%2e`, `%2e%2e`, `.%2e`, `%2e.`, `%2E%2E`, and raw `.`/`..` verbatim in `url.path()`.
+  let bad_encoded =
+    ["memory:a/%2e", "memory:a/%2e/b", "memory:a/%2E/b", "memory:a/%2e%2e", "memory:a/%2e%2e/b", "memory:a/.%2e/b", "memory:a/%2e./b", "memory:a/%2E%2E/b", "memory:a/%2e%2E", "memory:%2E"];
+  for raw in bad_encoded {
     let url = Url::parse(raw).unwrap();
     assert!(url.path().contains('%'), "expected percent-encoded segment to be preserved in {raw} -> {}", url.path());
   }
+  let bad_urls: Vec<&str> = bad_encoded.iter().copied().chain(["memory:a/../b", "memory:a/./b", "memory:.", "memory:.."]).collect();
+  for &raw in &bad_urls {
+    let url = Url::parse(raw).unwrap();
+    assert_eq!(assert_location(&url).unwrap_err().code, FsErrorCode::InvalidPath, "assert_location should reject {raw}");
+  }
 
-  let ok_urls = ["memory:///.env", "memory:///..foo", "memory:///dir/file%2etxt", "memory:///dir/%2eenv", "memory:///dir/..bar/file%2etxt"];
+  let ok_urls = ["memory:///.env", "memory:///..foo", "memory:///dir/file%2etxt", "memory:///dir/%2eenv", "memory:///dir/..bar/file%2etxt", "memory:a/.env", "memory:a/..foo", "memory:a/file%2etxt"];
   for raw in ok_urls {
     let url = Url::parse(raw).unwrap();
     assert!(assert_location(&url).is_ok(), "assert_location should allow {raw}");
   }
 
-  // Direct MemoryFs calls and Fs::mkdir_all must reject encoded dot segments without mutating
+  // Direct MemoryFs calls and Fs::mkdir_all must reject encoded/raw dot segments without mutating
   // directory trees or leaking entry quotas.
   let mem = Arc::new(MemoryFs::new().with_max_entries(2));
   let ctx = OpContext::unconfined();
   let fs_quota = Fs::new();
   let _qguard = fs_quota.mount("memory:", Arc::clone(&mem) as _).unwrap();
-  for raw in bad_urls {
+  for &raw in &bad_urls {
     let url = Url::parse(raw).unwrap();
     assert_eq!(fs_quota.mkdir_all(raw).await.unwrap_err().code, FsErrorCode::InvalidPath, "Fs::mkdir_all should reject {raw}");
     assert_eq!(mem.mkdir(url.clone(), true, &ctx).await.unwrap_err().code, FsErrorCode::InvalidPath, "direct mkdir(recursive=true) should reject {raw}");
@@ -567,6 +573,9 @@ async fn encoded_dot_segments_rejected_and_dot_names_allowed() {
     tree.insert(raw.to_string(), MemoryTree::text("bad"));
     assert_eq!(mem.populate("memory:///", &tree).unwrap_err().code, FsErrorCode::InvalidPath, "populate should reject {raw}");
   }
+  // Direct MemoryFs calls also reject percent-encoded '/' in segments.
+  let slash_url = Url::parse("memory:a/b%2fc").unwrap();
+  assert_eq!(mem.mkdir(slash_url, true, &ctx).await.unwrap_err().code, FsErrorCode::InvalidPath);
 
   // Both quota slots (max_entries = 2) must still be available after all rejected calls.
   mem.mkdir(Url::parse("memory:///.env").unwrap(), false, &ctx).await.unwrap();
