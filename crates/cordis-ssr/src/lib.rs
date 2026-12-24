@@ -388,8 +388,8 @@ pub use runtime::*;
 #[cfg(feature = "runtime")]
 mod runtime {
   use super::{
-    FragmentBody, FragmentResponse, HeadElement, HtmlNode, allowlisted_crossorigin, allowlisted_preload_as, format_link_header, is_protocol_relative, is_same_origin_path, is_valid_http_field_value,
-    is_valid_http_token, lookup_sorted,
+    FragmentBody, FragmentResponse, HeadElement, HtmlNode, allowlisted_crossorigin, allowlisted_preload_as, encode_postcard, format_link_header, is_protocol_relative, is_same_origin_path,
+    is_valid_http_field_value, is_valid_http_token, lookup_sorted,
   };
   #[cfg(not(target_arch = "wasm32"))]
   use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -557,12 +557,124 @@ mod runtime {
   pub fn document(lang: &'static str, head: Html, body: Html) -> Html {
     fragment([raw("<!doctype html>"), h("html").attr("lang", lang).child(head).child(body)])
   }
+  pub fn head(items: impl IntoIterator<Item = impl Into<Html>>) -> Html {
+    Html::Head(items.into_iter().map(Into::into).collect())
+  }
+  pub fn title(text: impl Into<Cow<'static, str>>) -> Html {
+    h("title").text(text)
+  }
+  pub fn charset(enc: impl Into<Cow<'static, str>>) -> Html {
+    h("meta").attr("charset", enc)
+  }
+  pub fn meta(name: impl Into<Cow<'static, str>>, content: impl Into<Cow<'static, str>>) -> Html {
+    h("meta").attr("name", name).attr("content", content)
+  }
+  pub fn meta_property(property: impl Into<Cow<'static, str>>, content: impl Into<Cow<'static, str>>) -> Html {
+    h("meta").attr("property", property).attr("content", content)
+  }
+  pub fn link(rel: impl Into<Cow<'static, str>>, href: impl Into<Cow<'static, str>>) -> Html {
+    h("link").attr("rel", rel).attr("href", href)
+  }
+  pub fn stylesheet(href: impl Into<Cow<'static, str>>) -> Html {
+    link("stylesheet", href)
+  }
+  pub fn script(src: impl Into<Cow<'static, str>>) -> Html {
+    h("script").attr("src", src)
+  }
+  pub fn script_module(src: impl Into<Cow<'static, str>>) -> Html {
+    h("script").attr("type", "module").attr("src", src)
+  }
+  pub fn script_json(id: impl Into<Cow<'static, str>>, json: impl Into<Cow<'static, str>>) -> Html {
+    let json = json.into();
+    let esc = match escape_script_json(&json) {
+      Cow::Borrowed(_) => json,
+      Cow::Owned(s) => Cow::Owned(s),
+    };
+    h("script").attr("id", id).attr("type", "application/json").child(Html::Raw(esc))
+  }
+  pub struct IslandBuilder {
+    name: Cow<'static, str>,
+    props: Vec<u8>,
+    directive: Option<ClientDirective>,
+    fallback: Html,
+  }
+  impl IslandBuilder {
+    pub fn props_bytes(mut self, props: impl Into<Vec<u8>>) -> Self {
+      self.props = props.into();
+      self
+    }
+    pub fn try_props<T: Serialize>(mut self, props: &T) -> Result<Self, SsrError> {
+      self.props = encode_postcard(props).map_err(|e| SsrError::Codec(e.to_string()))?;
+      Ok(self)
+    }
+    pub fn directive(mut self, dir: ClientDirective) -> Self {
+      self.directive = Some(dir);
+      self
+    }
+    pub fn client_load(self) -> Self {
+      self.directive(ClientDirective::Load)
+    }
+    pub fn client_idle(self) -> Self {
+      self.directive(ClientDirective::Idle)
+    }
+    pub fn client_visible(self) -> Self {
+      self.directive(ClientDirective::Visible(None))
+    }
+    pub fn client_visible_margin(self, margin: impl Into<Cow<'static, str>>) -> Self {
+      self.directive(ClientDirective::Visible(Some(margin.into())))
+    }
+    pub fn client_media(self, query: impl Into<Cow<'static, str>>) -> Self {
+      self.directive(ClientDirective::Media(query.into()))
+    }
+    pub fn client_only(self) -> Self {
+      self.directive(ClientDirective::Only(None))
+    }
+    pub fn client_only_hint(self, hint: impl Into<Cow<'static, str>>) -> Self {
+      self.directive(ClientDirective::Only(Some(hint.into())))
+    }
+    pub fn fallback(mut self, child: impl Into<Html>) -> Self {
+      self.fallback = child.into();
+      self
+    }
+    pub fn child(self, child: impl Into<Html>) -> Self {
+      self.fallback(child)
+    }
+    pub fn build(self) -> Html {
+      Html::Island(self.name, self.props, self.directive, Box::new(self.fallback))
+    }
+  }
+  impl From<IslandBuilder> for Html {
+    fn from(b: IslandBuilder) -> Self {
+      b.build()
+    }
+  }
+  pub fn island(name: impl Into<Cow<'static, str>>) -> IslandBuilder {
+    IslandBuilder { name: name.into(), props: Vec::new(), directive: None, fallback: Html::Empty }
+  }
+  pub fn try_island<T: Serialize>(name: impl Into<Cow<'static, str>>, props: &T) -> Result<IslandBuilder, SsrError> {
+    island(name).try_props(props)
+  }
   impl Html {
+    pub fn island(name: impl Into<Cow<'static, str>>) -> IslandBuilder {
+      island(name)
+    }
+    pub fn try_island<T: Serialize>(name: impl Into<Cow<'static, str>>, props: &T) -> Result<IslandBuilder, SsrError> {
+      try_island(name, props)
+    }
     pub fn attr(mut self, k: impl Into<Cow<'static, str>>, v: impl Into<Cow<'static, str>>) -> Self {
       if let Html::Element(_, a, _) = &mut self {
         a.push((k.into(), v.into()));
       }
       self
+    }
+    pub fn bool_attr(self, k: impl Into<Cow<'static, str>>, present: bool) -> Self {
+      if present { self.attr(k, Cow::Borrowed("")) } else { self }
+    }
+    pub fn attr_opt(self, k: impl Into<Cow<'static, str>>, v: Option<impl Into<Cow<'static, str>>>) -> Self {
+      match v {
+        Some(val) => self.attr(k, val),
+        None => self,
+      }
     }
     pub fn child(self, c: impl Into<Html>) -> Self {
       self.children([c])
@@ -1162,6 +1274,10 @@ mod runtime {
   pub fn generate_csp_nonce() -> String {
     try_generate_csp_nonce().expect("OS CSPRNG failed while generating CSP nonce")
   }
+  #[inline]
+  fn is_valid_csp_nonce(nonce: &str) -> bool {
+    !nonce.is_empty() && nonce.bytes().all(|b| !b.is_ascii_control() && !b.is_ascii_whitespace() && b != b'\'' && b != b';')
+  }
   fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> Result<Option<&str>, SsrError> {
     match (nonce, policy) {
       (Some(n), _) => Ok(Some(n)),
@@ -1231,6 +1347,9 @@ mod runtime {
       with_nonce(nonce: impl Into<String> => Some(nonce.into())),
       with_nonce_policy(nonce_policy: NoncePolicy => nonce_policy),
       with_error_mode(error_mode: ErrorMode => error_mode),
+      with_streaming_mode(streaming_mode: StreamingMode => streaming_mode),
+      with_boundary_timeout(boundary_timeout: Option<Duration> => boundary_timeout),
+      with_render_timeout(render_timeout: Option<Duration> => render_timeout),
       with_max_output_bytes(max_output_bytes: Option<usize> => max_output_bytes),
       with_max_suspense_boundaries(max_suspense_boundaries: Option<usize> => max_suspense_boundaries),
       with_response_meta(response: ResponseMeta => response),
@@ -1239,6 +1358,28 @@ mod runtime {
     pub fn with_error_fallback(mut self, f: impl Fn(&SsrError) -> String + Send + Sync + 'static) -> Self {
       self.error_fallback = Some(Arc::new(f));
       self
+    }
+    /// Applies response status, recorded headers (sealing `ResponseMeta`), CSP nonce header, and security defaults.
+    pub fn apply_response_headers(&self, mut set_status: impl FnMut(u16), mut has_header: impl FnMut(&str) -> bool, mut set_header: impl FnMut(&str, &str), mut append_header: impl FnMut(&str, &str)) {
+      if let Some(status) = self.response.status() {
+        set_status(status);
+      }
+      self.response.apply_headers(&mut set_header, &mut append_header);
+      self.response.seal();
+      if let Some(nonce) = self.nonce.as_deref().filter(|n| is_valid_csp_nonce(n))
+        && !has_header("content-security-policy")
+      {
+        let mut csp = String::with_capacity(20 + nonce.len());
+        csp.push_str("script-src 'nonce-");
+        csp.push_str(nonce);
+        csp.push('\'');
+        set_header("content-security-policy", &csp);
+      }
+      for (k, v) in [("content-type", "text/html; charset=utf-8"), ("x-content-type-options", "nosniff"), ("cache-control", "no-store")] {
+        if !has_header(k) {
+          set_header(k, v);
+        }
+      }
     }
     pub fn try_for_request_with<F>(&self, gen_nonce: F) -> Result<Self, SsrError>
     where
@@ -1250,6 +1391,9 @@ mod runtime {
         let nonce = gen_nonce()?;
         if nonce.is_empty() {
           return Err(SsrError::Deferred("CSP nonce generator returned empty nonce".into()));
+        }
+        if !is_valid_csp_nonce(&nonce) {
+          return Err(SsrError::Deferred("CSP nonce generator returned invalid nonce".into()));
         }
         Some(nonce)
       } else {
@@ -1447,15 +1591,15 @@ mod runtime {
       if !valid || (nb.len() > 2 && low[0] == b'o' && low[1] == b'n') || (nb.len() >= 11 && &low[..11] == b"data-cordis") {
         continue;
       }
-      if nb.len() <= 10 {
+      if nb.len() <= 11 {
         match &low[..nb.len()] {
           b"srcdoc" => continue,
           b"id" | b"name" if is_blocked_fragment_id(v) => continue,
-          b"src" | b"href" | b"cite" | b"data" | b"action" | b"poster" | b"formaction" | b"xlink:href" => {
+          b"src" | b"href" | b"cite" | b"data" | b"action" | b"poster" | b"formaction" | b"xlink:href" | b"background" => {
             write_attr(out, n, sanitize_url_slice(v));
             continue;
           }
-          b"srcset" => {
+          b"srcset" | b"imagesrcset" => {
             out.push(' ');
             out.push_str(n);
             out.push_str("=\"");
@@ -2514,12 +2658,12 @@ mod runtime {
     pub fn is_void_tag(t) = is_ascii_lower!(t, b"area" | b"base" | b"br" | b"col" | b"embed" | b"hr" | b"img" | b"input" | b"link" | b"meta" | b"source" | b"track" | b"wbr");
     pub fn is_raw_text_tag(t) = is_ascii_lower!(t, b"style" | b"script" | b"textarea" | b"title" | b"xmp" | b"noembed" | b"noframes" | b"plaintext");
     fn is_rawtext_or_rcdata_tag(t) = is_ascii_lower!(t, b"textarea" | b"style" | b"script" | b"title" | b"xmp" | b"iframe" | b"noembed" | b"noframes" | b"noscript" | b"plaintext");
-    pub fn is_url_attr(n) = is_ascii_lower!(n, b"src" | b"href" | b"cite" | b"data" | b"action" | b"poster" | b"formaction" | b"xlink:href");
+    pub fn is_url_attr(n) = is_ascii_lower!(n, b"src" | b"href" | b"cite" | b"data" | b"action" | b"poster" | b"formaction" | b"xlink:href" | b"background");
     fn valid_name(n) = !n.is_empty() && name_len(n) == n.len();
     pub fn is_event_handler_attr(n) = n.len() > 2 && n.as_bytes()[..2].eq_ignore_ascii_case(b"on");
     pub fn is_dom_id_attr(n) = n.eq_ignore_ascii_case("id") || n.eq_ignore_ascii_case("name");
     pub fn is_srcdoc_attr(n) = n.eq_ignore_ascii_case("srcdoc");
-    pub fn is_srcset_attr(n) = n.eq_ignore_ascii_case("srcset");
+    pub fn is_srcset_attr(n) = n.eq_ignore_ascii_case("srcset") || n.eq_ignore_ascii_case("imagesrcset");
   );
 
   /// SIMD-accelerated single-byte search (delegates to `memchr`).
@@ -2561,31 +2705,62 @@ mod runtime {
     });
     1
   }
-  #[inline]
-  fn find_attr_escape(s: &str, i: usize) -> Option<usize> {
-    let bytes = &s.as_bytes()[i..];
-    let a = memchr3(b'&', b'<', b'>', bytes);
-    let b = memchr2(b'"', b'\'', &bytes[..a.unwrap_or(bytes.len())]);
-    b.or(a).map(|r| i + r)
+  fn write_escaped_attr_from(s: &str, mut next_a: Option<usize>, mut next_b: Option<usize>, o: &mut String) {
+    let b = s.as_bytes();
+    o.reserve(s.len().saturating_add(8));
+    let mut last = 0;
+    loop {
+      let (pos, hit_b) = match (next_b, next_a) {
+        (Some(pb), _) => (pb, true),
+        (None, Some(pa)) => (pa, false),
+        (None, None) => break,
+      };
+      o.push_str(&s[last..pos]);
+      last = pos + esc_byte(s, pos, o);
+      if hit_b {
+        next_b = memchr2(b'"', b'\'', &b[last..next_a.unwrap_or(b.len())]).map(|r| last + r);
+      } else {
+        next_a = memchr3(b'&', b'<', b'>', &b[last..]).map(|r| last + r);
+        next_b = memchr2(b'"', b'\'', &b[last..next_a.unwrap_or(b.len())]).map(|r| last + r);
+      }
+    }
+    o.push_str(&s[last..]);
+  }
+  pub fn write_escaped_attr(s: &str, o: &mut String) {
+    let b = s.as_bytes();
+    let next_a = memchr3(b'&', b'<', b'>', b);
+    let next_b = memchr2(b'"', b'\'', &b[..next_a.unwrap_or(b.len())]);
+    if next_a.is_none() && next_b.is_none() {
+      o.push_str(s);
+    } else {
+      write_escaped_attr_from(s, next_a, next_b, o);
+    }
+  }
+  pub fn escape_attr(s: &str) -> Cow<'_, str> {
+    let b = s.as_bytes();
+    let next_a = memchr3(b'&', b'<', b'>', b);
+    let next_b = memchr2(b'"', b'\'', &b[..next_a.unwrap_or(b.len())]);
+    if next_a.is_none() && next_b.is_none() {
+      Cow::Borrowed(s)
+    } else {
+      let mut o = String::with_capacity(s.len().saturating_add(8));
+      write_escaped_attr_from(s, next_a, next_b, &mut o);
+      Cow::Owned(o)
+    }
   }
   #[inline]
   fn find_script_json_escape(s: &str, mut i: usize) -> Option<usize> {
     let b = s.as_bytes();
-    while i < b.len() {
-      let slice = &b[i..];
-      let a = memchr3(b'<', b'>', b'&', slice);
-      let limit = a.unwrap_or(slice.len());
-      if let Some(e2) = memchr(0xE2, &slice[..limit]) {
-        let pos = i + e2;
-        if b.get(pos + 1) == Some(&0x80) && matches!(b.get(pos + 2), Some(0xA8 | 0xA9)) {
-          return Some(pos);
-        }
-        i = pos + 1;
-        continue;
+    let a = memchr3(b'<', b'>', b'&', &b[i..]).map(|r| i + r);
+    let limit = a.unwrap_or(b.len());
+    while let Some(e2) = memchr(0xE2, &b[i..limit]) {
+      let pos = i + e2;
+      if b.get(pos + 1) == Some(&0x80) && matches!(b.get(pos + 2), Some(0xA8 | 0xA9)) {
+        return Some(pos);
       }
-      return a.map(|r| i + r);
+      i = pos + 1;
     }
-    None
+    a
   }
   fn is_tag_match(s: &str, pre: &str, tag: &[u8], allow_eof: bool) -> bool {
     s.strip_prefix(pre).is_some_and(|a| has_ascii_prefix(a, tag) && is_tag_boundary(a, tag.len(), allow_eof))
@@ -2621,7 +2796,6 @@ mod runtime {
 }
   def_esc!(
     escape_text, write_escaped_text, |s: &str, i: usize| memchr3(b'&', b'<', b'>', &s.as_bytes()[i..]).map(|r| i + r), esc_byte;
-    escape_attr, write_escaped_attr, find_attr_escape, esc_byte;
     escape_style, write_escaped_style, |s: &str, mut i: usize| { let b = s.as_bytes(); while let Some(r) = memchr(b'<', &b[i..]) { if b.get(i + r + 1) == Some(&b'/') { return Some(i + r); } i += r + 1; } None }, |_, _, o| { o.push_str("<\\/"); 2 };
     escape_template, write_escaped_template, find_template_close, |_, _, o| { o.push_str("&lt;"); 1 };
     escape_script_json, write_escaped_script_json, find_script_json_escape, esc_script_json_char;
