@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-macro_rules! fns { ($($i:item)+) => { $($i)+ }; }
-
 mod eval;
 pub mod schema;
 pub mod value;
