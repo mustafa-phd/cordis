@@ -1894,6 +1894,41 @@ mod streaming_and_lifecycle {
     }
 
     #[tokio::test]
+    async fn streaming_raw_deflate_with_one_byte_first_chunk_falls_back_cleanly() {
+      let plain = b"streaming raw-deflate payload with 1-byte first chunk fallback verification".repeat(8);
+      let raw = raw_deflate_bytes(&plain);
+      assert!(raw.len() > 2);
+
+      // Real chunked HTTP server delivering 1 byte first (flushed), then remaining bytes.
+      let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let addr = listener.local_addr().unwrap();
+      let raw_srv = raw.clone();
+      let srv_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 1024];
+        let _ = sock.read(&mut req_buf).await;
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await.unwrap();
+        sock.write_all(b"1\r\n").await.unwrap();
+        sock.write_all(&raw_srv[..1]).await.unwrap();
+        sock.write_all(b"\r\n").await.unwrap();
+        sock.flush().await.unwrap();
+        let rem = &raw_srv[1..];
+        let hdr = format!("{:x}\r\n", rem.len());
+        sock.write_all(hdr.as_bytes()).await.unwrap();
+        sock.write_all(rem).await.unwrap();
+        sock.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        sock.flush().await.unwrap();
+      });
+
+      let (_ctx, http) = http_default();
+      let resp = http.get(format!("http://{addr}/raw-1b")).send().await.unwrap();
+      assert!(!resp.headers.contains("content-encoding"));
+      assert_eq!(resp.bytes().await.unwrap().as_ref(), plain.as_slice());
+      srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn opt_out_range_head_204_304_empty_and_identity_bypass_decompression() {
       let _tls_guard = tls_cache_read_guard().await;
       let raw_gz = gzip_bytes(b"raw-compressed-payload");

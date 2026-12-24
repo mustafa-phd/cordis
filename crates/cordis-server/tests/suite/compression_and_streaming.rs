@@ -1771,6 +1771,38 @@ async fn encode_ntex_response_reconciles_content_length_and_transfers_buffers() 
   let r_head = send(&server, TestRequest::head("/head-declared")).await;
   assert_eq!((r_head.status(), r_head.header("content-length").as_deref(), r_head.body()), (200, Some("1234"), &b""[..]));
 
+  // HEAD response with duplicate or malformed Content-Length headers strips invalid duplicates.
+  server
+    .get_async(&ctx, "/head-dup-empty", |_, res| async move {
+      res.append_header("content-length", "10").append_header("content-length", "20").status(200).bytes(Bytes::new());
+      Ok(())
+    })
+    .unwrap();
+  server
+    .get_async(&ctx, "/head-bad-empty", |_, res| async move {
+      res.set_header("content-length", "not-a-number").status(200).bytes(Bytes::new());
+      Ok(())
+    })
+    .unwrap();
+  server
+    .get_async(&ctx, "/head-dup-body", |_, res| async move {
+      res.append_header("content-length", "100").append_header("content-length", "200").text("hello");
+      Ok(())
+    })
+    .unwrap();
+
+  let r_head_dup_empty = send(&server, TestRequest::head("/head-dup-empty")).await;
+  assert_eq!((r_head_dup_empty.status(), r_head_dup_empty.body()), (200, &b""[..]));
+  assert!(r_head_dup_empty.headers().get_all("content-length").is_empty());
+
+  let r_head_bad_empty = send(&server, TestRequest::head("/head-bad-empty")).await;
+  assert_eq!((r_head_bad_empty.status(), r_head_bad_empty.body()), (200, &b""[..]));
+  assert!(r_head_bad_empty.headers().get_all("content-length").is_empty());
+
+  let r_head_dup_body = send(&server, TestRequest::head("/head-dup-body")).await;
+  assert_eq!((r_head_dup_body.status(), r_head_dup_body.body()), (200, &b""[..]));
+  assert_eq!(r_head_dup_body.headers().get_all("content-length"), vec!["5"]);
+
   ctx.fiber().dispose().await.unwrap();
 }
 
@@ -1939,6 +1971,25 @@ mod static_files {
     let g200 = send(&app.server, TestRequest::get("/hello.txt")).await;
     assert_eq!((g200.status, g200.body.as_slice()), (200, &b"0123456789"[..]));
     assert!(hooked.read_calls() > 0);
+
+    app.dispose().await;
+  }
+
+  #[tokio::test]
+  async fn static_files_ignores_if_modified_since_when_last_modified_disabled() {
+    let app = StaticApp::with_opts("cordis-static-no-lm", &[("hello.txt", b"hello-static")], Arc::new(LocalFs::new()), no_comp(), |c| {
+      c.etag = false;
+      c.last_modified = false;
+    })
+    .await;
+
+    let first = send(&app.server, TestRequest::get("/hello.txt")).await;
+    assert_eq!((first.status, first.body.as_slice()), (200, &b"hello-static"[..]));
+    assert!(first.header("last-modified").is_none());
+
+    // Even with a far-future If-Modified-Since header, last_modified=false must NOT return 304.
+    let ims = send(&app.server, TestRequest::get("/hello.txt").header("if-modified-since", "Fri, 31 Dec 2099 23:59:59 GMT")).await;
+    assert_eq!((ims.status, ims.body.as_slice()), (200, &b"hello-static"[..]));
 
     app.dispose().await;
   }
