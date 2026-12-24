@@ -768,9 +768,7 @@ impl LoggerService {
       let m = msg.get_or_insert_with(&mut make_msg);
       match e.exp.export_with_config(m, &e.cfg) {
         Ok(()) if !is_report => {
-          if e.state.err.load(Ordering::Acquire) != 0 {
-            e.state.ok.fetch_max(m.sn, Ordering::AcqRel);
-          }
+          e.state.ok.fetch_max(m.sn, Ordering::AcqRel);
         }
         Err(err) if !is_report => {
           let reported = e
