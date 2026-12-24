@@ -29,11 +29,25 @@ cargo clippy --manifest-path examples/wasm-plugin/Cargo.toml --all-targets -- -D
 cargo clippy --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 -- -D warnings
 ```
 
-Validate or run with the Cordis CLI using `examples/wasm-plugin/cordis.yml`:
+Develop, validate, sign, or run with the Cordis CLI using `examples/wasm-plugin/cordis.yml`:
 
 ```bash
 cd examples/wasm-plugin
+
+# Develop with live reload (uses an ephemeral in-memory ML-DSA-65 dev key)
+cordis dev
+
+# Or generate a persistent ML-DSA-65 keypair, build + sign, and run under strict trust verification
+cordis keygen
+cordis build --release --sign-key ./cordis.ml-dsa-65.sk
 cordis check
-cordis doctor
-cordis run
+cordis doctor --trust-key ./cordis.ml-dsa-65.pk
+cordis run --trust-key ./cordis.ml-dsa-65.pk
+```
+
+For quick local runs with an unsigned `.wasm` artifact (for example after a manual `cargo build`), pass `--allow-unsigned-wasm`:
+
+```bash
+cordis doctor --allow-unsigned-wasm
+cordis run --allow-unsigned-wasm
 ```
