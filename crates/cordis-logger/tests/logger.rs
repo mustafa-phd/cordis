@@ -436,26 +436,43 @@ mod native {
     assert!(exp.last_error().as_deref().unwrap_or("").contains("flush failed"));
 
     fail_flush.store(false, Ordering::Release);
-    // Oversized >64 KiB payload exercises EncodeScratch::maybe_shrink(WORKER_BUF_MAX_RETAIN) without corruption.
+    // Buffer shrinking boundary transitions (threshold = 64 KiB): below, exact, +1, oversized, then small.
+    const SHRINK_THRESHOLD: usize = 64 * 1024;
+    let prefix_len = render_pretty(&make_msg(3, 2, "c", LoggerType::Info, "")).len() - 2 + 1; // minus `""`, plus `\n`
+    let below = "A".repeat(32 * 1024);
+    let exact = "B".repeat(SHRINK_THRESHOLD - prefix_len);
+    let above_one = "C".repeat(SHRINK_THRESHOLD - prefix_len + 1);
     let big = "X".repeat(96 * 1024);
-    exp.export(&make_msg(3, 2, "c", LoggerType::Info, &big)).unwrap();
-    exp.export(&make_msg(4, 3, "c", LoggerType::Info, "after-shrink")).unwrap();
+    assert_eq!(render_pretty(&make_msg(4, 3, "c", LoggerType::Info, &exact)).len() + 1, SHRINK_THRESHOLD);
+    assert_eq!(render_pretty(&make_msg(5, 4, "c", LoggerType::Info, &above_one)).len() + 1, SHRINK_THRESHOLD + 1);
+    for (sn, payload) in [(3, below.as_str()), (4, exact.as_str()), (5, above_one.as_str()), (6, big.as_str()), (7, "after-shrink")] {
+      exp.export(&make_msg(sn, sn, "c", LoggerType::Info, payload)).unwrap();
+    }
     exp.flush();
     assert_eq!(exp.last_error(), None);
     let text = SharedBuf::utf8(&out);
-    assert!(text.contains(&big) && text.contains("after-shrink"));
+    assert!(text.contains(&below) && text.contains(&exact) && text.contains(&above_one) && text.contains(&big) && text.contains("after-shrink"));
 
-    // 2. Postcard framing on ConsoleExporter.
+    // 2. Postcard framing on ConsoleExporter, including >64 KiB shrink boundary.
     let (pw, pbuf) = SharedBuf::pair();
     let pexp = ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Postcard), pw);
     let m1 = make_msg(1, 100, "pc", LoggerType::Info, "frame-1");
-    let m2 = make_msg(2, 200, "pc", LoggerType::Error, "frame-2");
+    let m2 = make_msg(2, 200, "pc", LoggerType::Error, &"P".repeat(SHRINK_THRESHOLD + 1024));
+    let m3 = make_msg(3, 300, "pc", LoggerType::Info, "frame-after-shrink");
     pexp.export(&m1).unwrap();
     pexp.export(&m2).unwrap();
+    pexp.export(&m3).unwrap();
     pexp.flush();
-    assert_eq!(decode_postcard_frames(&pbuf.lock().unwrap()), vec![m1, m2]);
+    assert_eq!(decode_postcard_frames(&pbuf.lock().unwrap()), vec![m1, m2, m3]);
 
-    // 3. JSON format: flat primitives, bidi sanitization, non-finite float rejection (including shadowed NaN).
+    // 3. ExporterConfig timestamps=false + ansi=true end-to-end.
+    let (aw, abuf) = SharedBuf::pair();
+    let aexp = ConsoleExporter::with_writer(ExporterConfig::new().with_timestamps(false).with_ansi(true), aw);
+    aexp.export(&make_msg(1, 0, "ansi", LoggerType::Warn, "styled")).unwrap();
+    aexp.flush();
+    assert!(SharedBuf::utf8(&abuf).starts_with("\x1b[33m[W]\x1b[0m ansi styled\n"));
+
+    // 4. JSON format: flat primitives, bidi sanitization, non-finite float rejection, and >64 KiB bidi scratch shrinking.
     #[cfg(feature = "json")]
     {
       let (jw, jbuf) = SharedBuf::pair();
@@ -471,12 +488,29 @@ mod native {
       log.info_fields(vec!["hi\u{2066}x".into(), LogValue::Int(-3), LogValue::Uint(7), LogValue::Null], [("bad", LogValue::Int(42))]);
       let snap = r.snapshot();
       jexp.export(&snap[0]).expect("shadowed Infinity must pass JSON validation");
+      let big_bidi = format!("{}Z\u{202E}end", "J".repeat(SHRINK_THRESHOLD + 512));
+      jexp.export(&make_msg(2, 1, "j", LoggerType::Info, &big_bidi)).unwrap();
+      jexp.export(&make_msg(3, 2, "j", LoggerType::Info, "ok\u{2066}after")).unwrap();
       jexp.flush();
       let raw = SharedBuf::utf8(&jbuf);
       assert!(!raw.contains('\u{202E}') && !raw.contains('\u{2066}'));
-      let v: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+      let lines: Vec<&str> = raw.lines().collect();
+      assert_eq!(lines.len(), 3);
+      let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
       assert_eq!(v["args"], serde_json::json!(["hi\\u{2066}x", -3, 7, null]));
       assert_eq!(v["bindings"], serde_json::json!({"bad": 42, "k": true}));
+      let v2: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+      assert!(v2["args"][0].as_str().unwrap().ends_with("Z\\u{202e}end"));
+      let v3: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+      assert_eq!(v3["args"], serde_json::json!(["ok\\u{2066}after"]));
+    }
+    #[cfg(not(feature = "json"))]
+    {
+      let (jw, _) = SharedBuf::pair();
+      let jexp = ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), jw);
+      let err = jexp.export(&make_msg(1, 0, "j", LoggerType::Info, "no-json")).unwrap_err();
+      assert!(err.contains("requires the `json` feature"));
+      assert_eq!(jexp.last_error().as_deref(), Some(err.as_str()));
     }
   }
 
@@ -524,20 +558,73 @@ mod native {
     assert_eq!(overflow, extra);
     assert!(exp.last_error().as_deref().unwrap_or("").contains("queue full"));
 
+    // Flush while queue is saturated must block until space opens and drain all queued records.
+    let exp = Arc::new(exp);
+    let exp_flush = Arc::clone(&exp);
+    let (flush_started_tx, flush_started_rx) = mpsc::sync_channel(1);
+    let flush_thread = std::thread::spawn(move || {
+      flush_started_tx.send(()).unwrap();
+      exp_flush.flush();
+    });
+    flush_started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     release_tx.take().unwrap().send(()).unwrap();
-    exp.flush();
+    flush_thread.join().unwrap();
     assert_eq!(lines.load(Ordering::Relaxed), 1 + DEFAULT_QUEUE_CAPACITY);
 
     exp.export(&make_msg(999_999, 999_999, "q", LoggerType::Info, "recovered")).unwrap();
     drop(exp);
     assert_eq!(lines.load(Ordering::Relaxed), 2 + DEFAULT_QUEUE_CAPACITY);
+
+    // Shutdown (Drop) while queue is saturated must block until space opens and drain all queued records.
+    let (e2_tx, e2_rx) = mpsc::channel();
+    let (r2_tx, r2_rx) = mpsc::channel();
+    let lines2 = Arc::new(AtomicUsize::new(0));
+    let exp2 = ConsoleExporter::with_writer(ExporterConfig::new(), GatedWriter { entered: Some(e2_tx), release: Some(r2_rx), lines: Arc::clone(&lines2) });
+    let mut release2_tx = Some(r2_tx);
+    exp2.export(&make_msg(1, 1, "q2", LoggerType::Info, "gate")).unwrap();
+    e2_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    for i in 0..DEFAULT_QUEUE_CAPACITY {
+      exp2.export(&make_msg((i + 2) as u64, i as u64, "q2", LoggerType::Info, "fill")).unwrap();
+    }
+    let (drop_started_tx, drop_started_rx) = mpsc::sync_channel(1);
+    let drop_thread = std::thread::spawn(move || {
+      drop_started_tx.send(()).unwrap();
+      drop(exp2);
+    });
+    drop_started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    release2_tx.take().unwrap().send(()).unwrap();
+    drop_thread.join().unwrap();
+    assert_eq!(lines2.load(Ordering::Relaxed), 1 + DEFAULT_QUEUE_CAPACITY);
+
+    // Deterministic idle-drain flush without calling flush() or drop() (channel-synchronized, no polling).
+    struct NotifyFlushWriter {
+      buf: Arc<Mutex<Vec<u8>>>,
+      flushed: mpsc::SyncSender<()>,
+    }
+    impl Write for NotifyFlushWriter {
+      fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
+      }
+      fn flush(&mut self) -> std::io::Result<()> {
+        let _ = self.flushed.try_send(());
+        Ok(())
+      }
+    }
+    let (flushed_tx, flushed_rx) = mpsc::sync_channel(1);
+    let idle_buf = Arc::new(Mutex::new(Vec::new()));
+    let idle_exp = ConsoleExporter::with_writer(ExporterConfig::new(), NotifyFlushWriter { buf: Arc::clone(&idle_buf), flushed: flushed_tx });
+    idle_exp.export(&make_msg(1, 1_700_000_000_000, "idle", LoggerType::Info, "persisted-on-idle")).unwrap();
+    flushed_rx.recv_timeout(Duration::from_secs(2)).expect("worker must flush on idle drain without explicit flush()");
+    assert!(SharedBuf::utf8(&idle_buf).contains("persisted-on-idle"));
   }
 
   #[test]
-  fn file_exporter_formats_rotation_pruning_restart_and_idle_drain() {
+  fn file_exporter_formats_rotation_pruning_and_restart() {
     let dir = TempDir::new("file-rot");
     // Invalid configs rejected.
     assert!(FileExporter::new(FileExporterConfig::new(dir.path().join("z.log")).with_rotation(RotationPolicy::Size(0))).is_err());
+    assert!(FileExporter::new(FileExporterConfig::new(dir.path().join("z.log")).with_rotation(RotationPolicy::DailyOrSize(0))).is_err());
     assert!(FileExporter::new(FileExporterConfig::new(dir.path().join("z.log")).with_max_files(Some(0))).is_err());
     assert!(FileExporter::new(FileExporterConfig::new("")).is_err());
     assert!(FileExporter::new(FileExporterConfig::new(format!("{}/", dir.path().display()))).is_err());
@@ -598,18 +685,56 @@ mod native {
     assert_eq!(decode_postcard_frames(&std::fs::read(pc_dir.path().join(&pc_archives[0])).unwrap()).len(), 1);
     assert_eq!(decode_postcard_frames(&std::fs::read(&pc_path).unwrap()).len(), 1);
 
-    // Idle-drain flush persists without calling flush() or drop(), using yield_now() (zero sleep).
-    let idle_dir = TempDir::new("file-idle");
-    let idle_path = idle_dir.path().join("idle.log");
-    let idle_exp = FileExporter::new(FileExporterConfig::new(&idle_path)).unwrap();
-    idle_exp.export(&make_msg(1, 1_700_000_000_000, "idle", LoggerType::Info, "persisted-on-idle")).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-      if std::fs::read_to_string(&idle_path).unwrap().contains("persisted-on-idle") {
-        break;
-      }
-      assert!(Instant::now() < deadline, "timed out waiting for idle-drain flush");
-      std::thread::yield_now();
+    // Pure RotationPolicy::Daily rotates only on day change, and max_files=Some(1) keeps the newest archive.
+    let pure_daily_dir = TempDir::new("file-pure-daily");
+    let pure_daily_path = pure_daily_dir.path().join("pd.log");
+    {
+      let exp = FileExporter::new(FileExporterConfig::new(&pure_daily_path).with_rotation(RotationPolicy::Daily).with_max_files(Some(1))).unwrap();
+      exp.export(&make_msg(1, DAY_MS + 1, "pd", LoggerType::Info, &"A".repeat(256))).unwrap();
+      exp.export(&make_msg(2, DAY_MS + 2, "pd", LoggerType::Info, &"B".repeat(256))).unwrap();
+      exp.flush();
+      assert!(list_rotated(pure_daily_dir.path(), "pd.log.").is_empty(), "same-day writes must not rotate under Daily");
+      exp.export(&make_msg(3, 2 * DAY_MS + 1, "pd", LoggerType::Info, "day2")).unwrap();
+      exp.export(&make_msg(4, 3 * DAY_MS + 1, "pd", LoggerType::Info, "day3")).unwrap();
+      exp.flush();
+    }
+    assert_eq!(list_rotated(pure_daily_dir.path(), "pd.log."), vec!["pd.log.1970-01-03.000001".to_owned()]);
+    assert!(std::fs::read_to_string(&pure_daily_path).unwrap().contains("day3"));
+
+    // RotationPolicy::None never rotates across day boundaries or large writes.
+    let none_dir = TempDir::new("file-none");
+    let none_path = none_dir.path().join("n.log");
+    {
+      let exp = FileExporter::new(FileExporterConfig::new(&none_path).with_rotation(RotationPolicy::None)).unwrap();
+      exp.export(&make_msg(1, DAY_MS + 1, "n", LoggerType::Info, "day1")).unwrap();
+      exp.export(&make_msg(2, 5 * DAY_MS + 1, "n", LoggerType::Info, "day5")).unwrap();
+      exp.flush();
+    }
+    assert!(list_rotated(none_dir.path(), "n.log.").is_empty());
+    let none_text = std::fs::read_to_string(&none_path).unwrap();
+    assert!(none_text.contains("day1") && none_text.contains("day5"));
+
+    // FileExporter JSON validation/error-path (both with and without `json` feature).
+    let json_dir = TempDir::new("file-json");
+    let json_path = json_dir.path().join("j.ndjson");
+    let jexp = FileExporter::new(FileExporterConfig::new(&json_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json))).unwrap();
+    #[cfg(feature = "json")]
+    {
+      let mut bad = make_msg(1, 0, "fj", LoggerType::Info, "bad");
+      bad.args.push(LogValue::Float(f64::NEG_INFINITY));
+      let err = jexp.export(&bad).unwrap_err();
+      assert!(err.contains("non-finite"));
+      assert_eq!(jexp.last_error().as_deref(), Some(err.as_str()));
+      jexp.export(&make_msg(2, 10, "fj", LoggerType::Info, "good-json")).unwrap();
+      jexp.flush();
+      let v: serde_json::Value = serde_json::from_str(std::fs::read_to_string(&json_path).unwrap().trim()).unwrap();
+      assert_eq!(v["args"], serde_json::json!(["good-json"]));
+    }
+    #[cfg(not(feature = "json"))]
+    {
+      let err = jexp.export(&make_msg(1, 0, "fj", LoggerType::Info, "no-json")).unwrap_err();
+      assert!(err.contains("requires the `json` feature"));
+      assert_eq!(jexp.last_error().as_deref(), Some(err.as_str()));
     }
   }
 
