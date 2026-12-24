@@ -11,7 +11,7 @@ mod hmr_integration {
     HmrTestClient, PluginVersion, SseBodyStream, TempDir, allow_unsigned_wasm_loader as test_loader, build_static_plugin_wasm, build_trapping_init_plugin_wasm, extract_body_bytes, next_hmr_event,
     next_sse_chunk, setup_local_fs, strict_wasm_loader, wait_watcher_ready, write_signed_wasm,
   };
-  use cordis_cli::builder::hmr::{
+  use cordis_cli::{
     HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, HmrConfig, HmrError, HmrHttpControl, HmrReloadRequest, HmrReloadResponse, JS_CONTENT_TYPE, POSTCARD_CONTENT_TYPE,
     ReloadError, ReloadErrorPhase, ReloadEvent, SSE_CONTENT_TYPE, WasmHmr, decode_postcard, encode_postcard, is_css_path, is_forbidden_native_extension, is_wasm_path, loopback_bind_addr,
   };
@@ -21,7 +21,7 @@ mod hmr_integration {
   fn write_wasm_atomic(path: &Path, bytes: &[u8]) {
     #[cfg(feature = "builder")]
     {
-      cordis_cli::builder::atomic_write_wasm(path, bytes).expect("atomic_write_wasm");
+      cordis_cli::atomic_write_wasm(path, bytes).expect("atomic_write_wasm");
     }
     #[cfg(not(feature = "builder"))]
     {
@@ -1200,7 +1200,7 @@ mod hmr_integration {
   #[cfg(feature = "template")]
   #[tokio::test]
   async fn template_hmr_tracks_isolated_grouped_and_reloaded_services_via_registry() {
-    use cordis_cli::runtime::config::WorkerConfig;
+    use cordis_cli::WorkerConfig;
 
     let dir = TempDir::new("template-registry-hmr");
     let page = dir.path().join("page.cordis");
@@ -1302,7 +1302,7 @@ mod hmr_integration {
   #[cfg(feature = "template")]
   #[tokio::test]
   async fn template_hmr_allows_ancestor_build_and_out_dirs_while_ignoring_inner_dist() {
-    use cordis_cli::runtime::config::WorkerConfig;
+    use cordis_cli::WorkerConfig;
 
     let base = TempDir::new("ancestor-ignored");
     let project_dir = base.path().join("build/out/my-site");
@@ -1367,7 +1367,7 @@ mod hmr_integration {
   #[cfg(feature = "template")]
   #[tokio::test]
   async fn native_runtime_ledger_out_collects_root_isolated_grouped_and_reloaded_template_ledgers() {
-    use cordis_cli::runtime::config::WorkerConfig;
+    use cordis_cli::WorkerConfig;
     use cordis_integrity::IntegrityLedger;
     use cordis_template::{TemplateConfig, TemplateService};
 
@@ -1463,7 +1463,7 @@ mod hmr_integration {
   async fn wasm_hmr_declarative_reload_preserves_overrides_inject_and_enforces_policies_with_rollback() {
     use std::collections::{BTreeMap, HashMap};
 
-    use cordis_cli::runtime::include::{ComponentMap, Include, IncludeConfig};
+    use cordis_cli::{ComponentMap, Include, IncludeConfig};
     use cordis_fs::{Fs, LocalFs};
     use cordis_integrity::MlDsa65Keypair;
     use cordis_package_wasm::{WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmWasiPolicy, sign_wasm_artifact};
@@ -1583,8 +1583,8 @@ mod hmr_integration {
   #[cfg(feature = "template")]
   #[tokio::test]
   async fn declarative_hmr_binds_template_registry_and_deduplicates_registry_refs_ownership() {
-    use cordis_cli::runtime::worker::builtin_registry::{TemplateServiceRegistry, register_builtin_components_with_wasm_loader};
     use cordis_cli::wasm_bridges::ServerRouteRegistry;
+    use cordis_cli::{TemplateServiceRegistry, register_builtin_components_with_wasm_loader};
     use cordis_fs::{Fs, LocalFs};
     use cordis_logger::LoggerService;
     use cordis_template::{TemplateConfig, TemplateService};
@@ -1600,7 +1600,7 @@ mod hmr_integration {
     let logger_svc = LoggerService::new();
     let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
     let tpl_reg = TemplateServiceRegistry::new();
-    let comps = cordis_cli::runtime::include::ComponentMap::new();
+    let comps = cordis_cli::ComponentMap::new();
     register_builtin_components_with_wasm_loader(
       &comps,
       fs.clone(),
@@ -1665,8 +1665,8 @@ mod hmr_integration {
   #[cfg(feature = "builder")]
   #[tokio::test]
   async fn dev_rebuild_sync_hmr_preserves_reload_context_overrides_confinement_and_injections() {
-    use cordis_cli::builder::sync_hmr_wasm_plugins;
-    use cordis_cli::runtime::include::{ComponentMap, Include, IncludeConfig};
+    use cordis_cli::sync_hmr_wasm_plugins;
+    use cordis_cli::{ComponentMap, Include, IncludeConfig};
     use cordis_fs::{Fs, LocalFs};
     use cordis_integrity::MlDsa65Keypair;
     use cordis_package_wasm::{WasmPluginManifest, WasmTrustPolicy, encode_postcard, sign_wasm_artifact};
@@ -1753,8 +1753,8 @@ mod cli_diagnostics_bridges_hmr {
   use std::time::Duration;
 
   use cordis_cli::WorkerConfig;
-  use cordis_cli::runtime::diagnostics::{CheckStatus, build_dependency_graph_from_value, run_check_with_env, run_doctor_with_env};
-  use cordis_cli::runtime::include::parse_yaml;
+  use cordis_cli::parse_yaml;
+  use cordis_cli::{CheckStatus, build_dependency_graph_from_value, run_check, run_doctor};
   use cordis_package_wasm::{WasmPluginManifest, WasmResourceLimits, WasmRpcCallerContext, encode_postcard};
 
   use crate::common::{TempDir, build_static_plugin_wasm};
@@ -1787,7 +1787,7 @@ mod cli_diagnostics_bridges_hmr {
   #[cfg(feature = "builder")]
   #[test]
   fn doctor_toolchain_probes_pass_fail_custom_auto_and_no_builds() {
-    use cordis_cli::runtime::diagnostics::run_doctor_with_env_overrides_and_target;
+    use cordis_cli::run_doctor;
 
     let dir = TempDir::new("doctor-toolchains");
     let env_opts = crate::common::no_env_opts();
@@ -1795,7 +1795,20 @@ mod cli_diagnostics_bridges_hmr {
     // 1. No builds configured -> zero toolchain:* checks, no failures.
     let cfg_empty = dir.path().join("empty.yml");
     std::fs::write(&cfg_empty, "plugins: []\n").unwrap();
-    let empty_report = run_doctor_with_env(&cfg_empty, &env_opts, &BTreeMap::new(), &[], &[], true, dir.path());
+    let empty_report = run_doctor(
+      &cordis_cli::DoctorOptions {
+        path: cfg_empty.to_string_lossy().into_owned(),
+        target: None,
+        extra_plugins: [].to_vec(),
+        trust_keys: [].to_vec(),
+        allow_unsigned_wasm: true,
+        env: env_opts.clone(),
+        config_overrides: Vec::new(),
+        json: false,
+      },
+      Some(&BTreeMap::new()),
+      Some(dir.path()),
+    );
     assert!(!empty_report.has_failures(), "unexpected failures: {:?}", empty_report.checks);
     assert!(!empty_report.checks.iter().any(|c| c.name.starts_with("toolchain:")), "no toolchain checks expected: {:?}", empty_report.checks);
 
@@ -1829,11 +1842,23 @@ mod cli_diagnostics_bridges_hmr {
     .unwrap();
 
     let empty_path_env = BTreeMap::from([("PATH".to_owned(), dir.path().join("empty_bin").to_string_lossy().into_owned())]);
-    let fail_report = run_doctor_with_env(&cfg_builds, &env_opts, &empty_path_env, &[], &[], true, dir.path());
+    let fail_report = run_doctor(
+      &cordis_cli::DoctorOptions {
+        path: cfg_builds.to_string_lossy().into_owned(),
+        target: None,
+        extra_plugins: [].to_vec(),
+        trust_keys: [].to_vec(),
+        allow_unsigned_wasm: true,
+        env: env_opts.clone(),
+        config_overrides: Vec::new(),
+        json: false,
+      },
+      Some(&empty_path_env),
+      Some(dir.path()),
+    );
     assert!(fail_report.has_failures());
 
-    let find_check =
-      |rep: &cordis_cli::runtime::diagnostics::DoctorReport, name: &str| rep.checks.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("missing check {name} in {:?}", rep.checks)).clone();
+    let find_check = |rep: &cordis_cli::DoctorReport, name: &str| rep.checks.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("missing check {name} in {:?}", rep.checks)).clone();
 
     let rust_fail = find_check(&fail_report, "toolchain:auto-rust");
     assert_eq!(rust_fail.status, CheckStatus::Fail);
@@ -1857,7 +1882,20 @@ mod cli_diagnostics_bridges_hmr {
     write_dummy_rustc(&bin_dir, &sysroot_dir);
     let pass_env = BTreeMap::from([("PATH".to_owned(), bin_dir.to_string_lossy().into_owned())]);
 
-    let missing_target_report = run_doctor_with_env(&cfg_builds, &env_opts, &pass_env, &[], &[], true, dir.path());
+    let missing_target_report = run_doctor(
+      &cordis_cli::DoctorOptions {
+        path: cfg_builds.to_string_lossy().into_owned(),
+        target: None,
+        extra_plugins: [].to_vec(),
+        trust_keys: [].to_vec(),
+        allow_unsigned_wasm: true,
+        env: env_opts.clone(),
+        config_overrides: Vec::new(),
+        json: false,
+      },
+      Some(&pass_env),
+      Some(dir.path()),
+    );
     assert!(missing_target_report.has_failures());
     let missing_rust = find_check(&missing_target_report, "toolchain:auto-rust");
     assert_eq!(missing_rust.status, CheckStatus::Fail);
@@ -1866,18 +1904,57 @@ mod cli_diagnostics_bridges_hmr {
 
     // 4. Add wasm32-wasip2 to synthetic sysroot -> all configured toolchains pass!
     std::fs::create_dir_all(sysroot_dir.join("lib/rustlib/wasm32-wasip2")).unwrap();
-    let pass_report = run_doctor_with_env(&cfg_builds, &env_opts, &pass_env, &[], &[], true, dir.path());
+    let pass_report = run_doctor(
+      &cordis_cli::DoctorOptions {
+        path: cfg_builds.to_string_lossy().into_owned(),
+        target: None,
+        extra_plugins: [].to_vec(),
+        trust_keys: [].to_vec(),
+        allow_unsigned_wasm: true,
+        env: env_opts.clone(),
+        config_overrides: Vec::new(),
+        json: false,
+      },
+      Some(&pass_env),
+      Some(dir.path()),
+    );
     assert!(!pass_report.has_failures(), "expected all checks to pass: {:?}", pass_report.checks);
     for id in ["toolchain:auto-rust", "toolchain:explicit-rust", "toolchain:custom-mod"] {
       assert_eq!(find_check(&pass_report, id).status, CheckStatus::Pass, "{id} should pass");
     }
 
     // 5. Custom --target fails when absent and passes when installed in sysroot.
-    let custom_missing = run_doctor_with_env_overrides_and_target(&cfg_builds, &env_opts, &pass_env, &[], &[], true, dir.path(), &[], Some("wasm32-wasip1"));
+    let custom_missing = run_doctor(
+      &cordis_cli::DoctorOptions {
+        path: cfg_builds.to_string_lossy().into_owned(),
+        target: Some(str::to_owned("wasm32-wasip1")),
+        extra_plugins: [].to_vec(),
+        trust_keys: [].to_vec(),
+        allow_unsigned_wasm: true,
+        env: env_opts.clone(),
+        config_overrides: [].to_vec(),
+        json: false,
+      },
+      Some(&pass_env),
+      Some(dir.path()),
+    );
     assert!(custom_missing.has_failures());
     assert!(find_check(&custom_missing, "toolchain:auto-rust").message.contains("rustup target add wasm32-wasip1"));
     std::fs::create_dir_all(sysroot_dir.join("lib/rustlib/wasm32-wasip1")).unwrap();
-    let custom_present = run_doctor_with_env_overrides_and_target(&cfg_builds, &env_opts, &pass_env, &[], &[], true, dir.path(), &[], Some("wasm32-wasip1"));
+    let custom_present = run_doctor(
+      &cordis_cli::DoctorOptions {
+        path: cfg_builds.to_string_lossy().into_owned(),
+        target: Some(str::to_owned("wasm32-wasip1")),
+        extra_plugins: [].to_vec(),
+        trust_keys: [].to_vec(),
+        allow_unsigned_wasm: true,
+        env: env_opts.clone(),
+        config_overrides: [].to_vec(),
+        json: false,
+      },
+      Some(&pass_env),
+      Some(dir.path()),
+    );
     assert!(!custom_present.has_failures(), "expected custom target to pass: {:?}", custom_present.checks);
   }
 
@@ -1894,10 +1971,30 @@ mod cli_diagnostics_bridges_hmr {
 
     let env_opts = crate::common::no_env_opts();
     let penv = BTreeMap::new();
-    let ok_rep = run_check_with_env(&cfg_path, &["dist/plug.wasm".to_owned()], &env_opts, &penv);
+    let ok_rep = run_check(
+      &cordis_cli::CheckOptions {
+        path: cfg_path.to_string_lossy().into_owned(),
+        extra_plugins: ["dist/plug.wasm".to_owned()].to_vec(),
+        env: env_opts.clone(),
+        config_overrides: Vec::new(),
+        json: false,
+        graph: None,
+      },
+      Some(&penv),
+    );
     assert!(ok_rep.is_ok(), "relative --wasm should resolve against config dir: {:?}", ok_rep.diagnostics);
 
-    let missing_rep = run_check_with_env(&cfg_path, &["dist/missing.wasm".to_owned()], &env_opts, &penv);
+    let missing_rep = run_check(
+      &cordis_cli::CheckOptions {
+        path: cfg_path.to_string_lossy().into_owned(),
+        extra_plugins: ["dist/missing.wasm".to_owned()].to_vec(),
+        env: env_opts.clone(),
+        config_overrides: Vec::new(),
+        json: false,
+        graph: None,
+      },
+      Some(&penv),
+    );
     assert!(!missing_rep.is_ok());
     assert!(missing_rep.diagnostics.iter().any(|d| d.kind == "missing_file" && d.message.contains("missing.wasm")));
   }
@@ -1941,11 +2038,27 @@ mod cli_diagnostics_bridges_hmr {
     .unwrap();
 
     // `cordis check` skips disabled entries and disabled groups.
-    let check_rep = run_check_with_env(&cfg_ok, &[], &env_opts, &penv);
+    let check_rep = run_check(
+      &cordis_cli::CheckOptions { path: cfg_ok.to_string_lossy().into_owned(), extra_plugins: [].to_vec(), env: env_opts.clone(), config_overrides: Vec::new(), json: false, graph: None },
+      Some(&penv),
+    );
     assert!(check_rep.is_ok(), "disabled entries should not fail check: {:?}", check_rep.diagnostics);
 
     // `cordis doctor` skips disabled missing/unsigned `.wasm` plugins even under strict policy when active plugin is unsigned-allowed.
-    let doc_rep = run_doctor_with_env(&cfg_ok, &env_opts, &penv, &[], &[], true, dir.path());
+    let doc_rep = run_doctor(
+      &cordis_cli::DoctorOptions {
+        path: cfg_ok.to_string_lossy().into_owned(),
+        target: None,
+        extra_plugins: [].to_vec(),
+        trust_keys: [].to_vec(),
+        allow_unsigned_wasm: true,
+        env: env_opts.clone(),
+        config_overrides: Vec::new(),
+        json: false,
+      },
+      Some(&penv),
+      Some(dir.path()),
+    );
     assert!(!doc_rep.has_failures(), "disabled wasm plugins should not fail doctor: {:?}", doc_rep.checks);
     assert!(doc_rep.checks.iter().any(|c| c.name == "plugin:active.wasm" && c.status == CheckStatus::Pass));
     assert!(!doc_rep.checks.iter().any(|c| c.name.contains("does_not_exist.wasm") || c.name.contains("missing_in_group.wasm") || c.name.contains("deep_missing.wasm")));
@@ -1973,7 +2086,10 @@ mod cli_diagnostics_bridges_hmr {
   "#,
     )
     .unwrap();
-    let native_rep = run_check_with_env(&cfg_native, &[], &env_opts, &penv);
+    let native_rep = run_check(
+      &cordis_cli::CheckOptions { path: cfg_native.to_string_lossy().into_owned(), extra_plugins: [].to_vec(), env: env_opts.clone(), config_overrides: Vec::new(), json: false, graph: None },
+      Some(&penv),
+    );
     assert!(!native_rep.is_ok(), "forbidden native extensions must fail even when disabled");
     assert!(native_rep.diagnostics.iter().any(|d| d.kind == "plugin_policy" && d.path.as_deref() == Some("evil.so")));
     assert!(native_rep.diagnostics.iter().any(|d| d.kind == "plugin_policy" && d.path.as_deref() == Some("addon.node")));
@@ -2401,7 +2517,7 @@ mod cli_diagnostics_bridges_hmr {
 
   #[cfg(all(feature = "hmr", feature = "builder"))]
   crate::common::mt_test!(hmr_watches_and_atomically_reloads_sidecar_manifest_with_rollback, async {
-    use cordis_cli::builder::hmr::{HmrConfig, ReloadErrorPhase, ReloadEvent, WasmHmr};
+    use cordis_cli::{HmrConfig, ReloadErrorPhase, ReloadEvent, WasmHmr};
     use cordis_core::{Context, FiberOptions, FiberSnapshot};
     use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy};
 
@@ -2480,9 +2596,9 @@ mod cli_diagnostics_bridges_hmr {
 
   #[cfg(all(feature = "hmr", feature = "builder"))]
   crate::common::mt_test!(dev_no_hmr_skips_hmr_server_and_rebuilds_cleanly, async {
-    use cordis_cli::builder::run_dev_with_shutdown_and_cli_env;
-    use cordis_cli::cli::DevOptions;
-    use cordis_cli::runtime::config::BuildRunOptions;
+    use cordis_cli::BuildRunOptions;
+    use cordis_cli::DevOptions;
+    use cordis_cli::run_dev;
 
     let dir = TempDir::new("dev-no-hmr");
     let src_dir = dir.path().join("src_plug");
@@ -2525,12 +2641,12 @@ mod cli_diagnostics_bridges_hmr {
       hmr_port_explicit: true,
       no_hmr: true,
     };
-    let env_res = cordis_cli::cli::env::loader::load_cli_env_for_config_with_process_env(&dev_opts.config.path, &dev_opts.config.env, &BTreeMap::new()).unwrap();
+    let env_res = cordis_cli::load_cli_env_for_config(&dev_opts.config.path, &dev_opts.config.env, Some(&BTreeMap::new())).unwrap();
 
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let dev_task = tokio::spawn(async move {
-      run_dev_with_shutdown_and_cli_env(dev_opts, &env_res, async move {
+      run_dev(dev_opts, cordis_cli::DevExec { cli_env: Some(&env_res), ..Default::default() }, async move {
         let _ = ready_tx.send(());
         let _ = rx.await;
       })
@@ -2617,7 +2733,7 @@ mod cli_diagnostics_bridges_hmr {
   #[cfg(feature = "hmr")]
   #[tokio::test]
   async fn wasm_hmr_respects_configured_channel_capacity_and_clamps_zero() {
-    use cordis_cli::builder::hmr::{HmrConfig, ReloadEvent, WasmHmr};
+    use cordis_cli::{HmrConfig, ReloadEvent, WasmHmr};
     use cordis_core::Context;
     use cordis_package_wasm::{WasmPluginLoader, WasmResourceLimits};
 
@@ -2643,7 +2759,7 @@ mod cli_diagnostics_bridges_hmr {
 
   #[tokio::test]
   async fn template_config_schema_and_parser_validate_all_seven_limits_and_reject_unknown_keys() {
-    let schema_str = cordis_cli::runtime::diagnostics::export_config_json_schema(Some("@cordisjs/template")).expect("export @cordisjs/template schema");
+    let schema_str = cordis_cli::export_config_json_schema(Some("@cordisjs/template")).expect("export @cordisjs/template schema");
     let schema: serde_json::Value = serde_json::from_str(&schema_str).expect("valid JSON schema");
     let props = schema["properties"].as_object().expect("template schema properties");
     for key in ["max_fuel", "max_depth", "max_loop_iterations", "max_allocations", "max_artifacts", "max_source_bytes", "max_scoped_per_shard"] {
@@ -2688,7 +2804,7 @@ mod cli_diagnostics_bridges_hmr {
 
   #[test]
   fn parse_fs_intercept_standalone_restrictions_fail_closed() {
-    use cordis_cli::runtime::include::parse_fs_intercept;
+    use cordis_cli::parse_fs_intercept;
     use cordis_fs::FsPermissionSet;
     use cordis_spec::ConfigValue;
 

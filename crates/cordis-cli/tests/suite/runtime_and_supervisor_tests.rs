@@ -7,13 +7,13 @@ mod runtime_and_dev {
   use std::sync::Arc;
   use std::time::Duration;
 
+  use cordis_cli::BuildRunOptions;
+  use cordis_cli::DevOptions;
   use cordis_cli::EnvLoadOptions;
+  use cordis_cli::run_dev;
   #[cfg(feature = "hmr")]
-  use cordis_cli::builder::hmr::{HMR_CLIENT_ROUTE, WasmHmr};
-  use cordis_cli::builder::run_dev_with_shutdown;
-  use cordis_cli::cli::DevOptions;
-  use cordis_cli::runtime::config::BuildRunOptions;
-  use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
+  use cordis_cli::{HMR_CLIENT_ROUTE, WasmHmr};
+  use cordis_cli::{NativeRuntime, build_logger};
   #[cfg(feature = "hmr")]
   use cordis_integrity::MlDsa65Keypair;
   use cordis_logger::{LogValue, OutputFormat};
@@ -192,7 +192,7 @@ mod runtime_and_dev {
     strict_cfg.trust_keys = vec![pk_path.to_string_lossy().into_owned()];
     let svc = build_logger(&strict_cfg).unwrap();
     let penv = BTreeMap::new();
-    let rt = NativeRuntime::boot_with_env(&strict_cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot strict runtime");
+    let rt = NativeRuntime::boot(&strict_cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() }).await.expect("boot strict runtime");
 
     assert_eq!(rt.wasm_loader().trust_policy(), WasmTrustPolicy::Strict);
     // Unsigned .wasm must be rejected by the runtime loader.
@@ -225,7 +225,7 @@ mod runtime_and_dev {
     // Remove the signature -> @cordisjs/hmr reload_path must reject unsigned reload under strict policy!
     std::fs::remove_file(&sig_path).unwrap();
     let ev = hmr.reload_path(&wasm_path).await;
-    assert!(matches!(ev, cordis_cli::builder::hmr::ReloadEvent::Failed { .. }), "@cordisjs/hmr must reject unsigned reload under strict policy, got: {ev:?}");
+    assert!(matches!(ev, cordis_cli::ReloadEvent::Failed { .. }), "@cordisjs/hmr must reject unsigned reload under strict policy, got: {ev:?}");
     rt.shutdown().await;
 
     // 2. --allow-unsigned-wasm permits unsigned .wasm via runtime loader.
@@ -255,7 +255,9 @@ mod runtime_and_dev {
 
     let svc = build_logger(&cfg).unwrap();
     let penv = BTreeMap::new();
-    let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot with CLI --wasm, --wasm-manifest, --wasm-inject");
+    let rt = NativeRuntime::boot(&cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() })
+      .await
+      .expect("boot with CLI --wasm, --wasm-manifest, --wasm-inject");
 
     let loaded = rt.include().wasm_plugins().all();
     assert_eq!(loaded.len(), 1, "expected 1 CLI WASM plugin loaded");
@@ -268,7 +270,7 @@ mod runtime_and_dev {
     let mut bad = base_worker_config(cfg_path);
     bad.allow_unsigned_wasm = true;
     bad.wasm_plugins = vec![dir.path().join("bad.so").to_string_lossy().into_owned()];
-    assert!(NativeRuntime::boot_with_env(&bad, &svc.logger("cordis"), Some(&penv)).await.is_err());
+    assert!(NativeRuntime::boot(&bad, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() }).await.is_err());
   });
 
   crate::common::mt_test!(native_runtime_watch_reloads_config_and_env_files, async {
@@ -283,9 +285,9 @@ mod runtime_and_dev {
     cfg.watch = true;
     let svc = build_logger(&cfg).unwrap();
     let penv = BTreeMap::new();
-    let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot watch runtime");
+    let rt = NativeRuntime::boot(&cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() }).await.expect("boot watch runtime");
 
-    let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::runtime::diagnostics::dump_json).collect::<Vec<_>>().join("\n");
+    let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::dump_json).collect::<Vec<_>>().join("\n");
     assert!(tree_json(&rt).contains("initial-mode"), "expected initial env value in effective tree: {}", tree_json(&rt));
 
     // OS watches are registered synchronously before boot_with_env returns;
@@ -361,7 +363,7 @@ mod runtime_and_dev {
     let (fail_tx, fail_rx) = tokio::sync::oneshot::channel::<()>();
     let fail_penv = penv.clone();
     let fail_handle = tokio::spawn(async move {
-      run_dev_with_shutdown(fail_opts, &fail_penv, async move {
+      run_dev(fail_opts, cordis_cli::DevExec { process_env: Some(&fail_penv), ..Default::default() }, async move {
         let _ = fail_rx.await;
       })
       .await
@@ -391,7 +393,7 @@ mod runtime_and_dev {
     };
     let penv_clone = penv.clone();
     let handle = tokio::spawn(async move {
-      run_dev_with_shutdown(dev_opts, &penv_clone, async move {
+      run_dev(dev_opts, cordis_cli::DevExec { process_env: Some(&penv_clone), ..Default::default() }, async move {
         // Polled only after runtime boot, HMR server bind, and fs watches are ready.
         let _ = ready_tx.send(());
         let _ = rx.await;
@@ -429,7 +431,7 @@ mod runtime_and_dev {
     };
     let penv_clone2 = penv.clone();
     let handle2 = tokio::spawn(async move {
-      run_dev_with_shutdown(no_hmr_opts, &penv_clone2, async move {
+      run_dev(no_hmr_opts, cordis_cli::DevExec { process_env: Some(&penv_clone2), ..Default::default() }, async move {
         let _ = ready_tx2.send(());
         let _ = rx2.await;
       })
@@ -457,11 +459,10 @@ mod runtime_and_dev {
     let mut penv = BTreeMap::new();
     penv.insert("PROC_OVERRIDE".into(), "from-process".into());
 
-    let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot watch runtime");
+    let rt = NativeRuntime::boot(&cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() }).await.expect("boot watch runtime");
 
-    let try_get_std_env = |r: &NativeRuntime| {
-      r.ctx().get_named::<cordis_cli::cli::env::LoadedEnv>("std:env").or_else(|| r.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<cordis_cli::cli::env::LoadedEnv>("std:env")))
-    };
+    let try_get_std_env =
+      |r: &NativeRuntime| r.ctx().get_named::<cordis_cli::LoadedEnv>("std:env").or_else(|| r.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<cordis_cli::LoadedEnv>("std:env")));
     let get_std_env = |r: &NativeRuntime| try_get_std_env(r).expect("@cordisjs/env should provide std:env");
 
     let initial = get_std_env(&rt);
@@ -538,7 +539,7 @@ mod runtime_and_dev {
     // NUL bytes in env_files must be rejected at boot and produce no watched paths.
     let nul_opts = EnvLoadOptions { mode: None, env_files: vec!["bad\0.env".to_string(), "secrets/custom.env".to_string()], no_env: false, ..EnvLoadOptions::default() };
     let expected_nested = std::fs::canonicalize(&nested_dir).unwrap().join("custom.env");
-    assert!(cordis_cli::runtime::worker::resolve_watched_env_paths(&cfg_path, &nul_opts, &BTreeMap::new()).is_empty());
+    assert!(cordis_cli::resolve_watched_env_paths(&cfg_path, &nul_opts, &BTreeMap::new()).is_empty());
 
     let log_path = parent.path().join("confinement.log");
     let mut cfg = base_worker_config(cfg_path);
@@ -547,10 +548,14 @@ mod runtime_and_dev {
     cfg.env = nul_opts;
     let svc = build_logger(&cfg).unwrap();
     let penv = BTreeMap::new();
-    assert!(NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.is_err(), "boot_with_env must reject NUL bytes in env_files");
+    assert!(
+      NativeRuntime::boot(&cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() }).await.is_err(),
+      "boot_with_env must reject NUL bytes in env_files"
+    );
 
     cfg.env = EnvLoadOptions { mode: None, env_files, no_env: false, ..EnvLoadOptions::default() };
-    let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot watch runtime with mixed env candidates");
+    let rt =
+      NativeRuntime::boot(&cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() }).await.expect("boot watch runtime with mixed env candidates");
 
     assert_eq!(rt.watched_env_paths(), std::slice::from_ref(&expected_nested), "only confined relative .env paths inside config_dir may be watched");
     assert_eq!(rt.env_watch_count(), 1, "only one OS watcher (for config_dir/secrets) should be registered");
@@ -566,7 +571,7 @@ mod runtime_and_dev {
   fn watch_debouncer_enforces_max_wait_and_max_pending_overflow() {
     use std::time::Instant;
 
-    use cordis_cli::runtime::worker::debouncer::WatchDebouncer;
+    use cordis_cli::WatchDebouncer;
 
     let t0 = Instant::now();
     let mut deb = WatchDebouncer::with_limits(Duration::from_millis(50), Duration::from_millis(150), 2);
@@ -621,9 +626,9 @@ mod runtime_and_dev {
     cfg.watch = true;
     let svc = build_logger(&cfg).unwrap();
     let penv = BTreeMap::new();
-    let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot watch runtime");
+    let rt = NativeRuntime::boot(&cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() }).await.expect("boot watch runtime");
 
-    let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::runtime::diagnostics::dump_json).collect::<Vec<_>>().join("\n");
+    let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::dump_json).collect::<Vec<_>>().join("\n");
     assert!(tree_json(&rt).contains("v0"));
 
     let (svc_notify, _svc_sub) = subscribe_service_notify(&rt);
@@ -701,7 +706,7 @@ mod runtime_and_dev {
     };
     let penv = BTreeMap::new();
     let dev_handle = tokio::spawn(async move {
-      run_dev_with_shutdown(dev_opts, &penv, async move {
+      run_dev(dev_opts, cordis_cli::DevExec { process_env: Some(&penv), ..Default::default() }, async move {
         // Polled only after initial build, runtime boot, HMR server bind, and fs.watch setup.
         let _ = ready_tx.send(());
         let _ = shutdown_rx.await;
@@ -766,7 +771,7 @@ mod runtime_and_dev {
 
   #[cfg(feature = "hmr")]
   crate::common::mt_test!(run_dev_wires_css_prebuilt_wasm_template_reload_and_broadcasts_compile_errors, async {
-    use cordis_cli::builder::hmr::HMR_EVENTS_ROUTE;
+    use cordis_cli::HMR_EVENTS_ROUTE;
 
     let wasm_v1 = build_static_plugin_wasm(b"v1", &[]);
     let wasm_v2 = build_static_plugin_wasm(b"v2", &[]);
@@ -830,7 +835,7 @@ mod runtime_and_dev {
       no_hmr: false,
     };
     let dev_handle = tokio::spawn(async move {
-      run_dev_with_shutdown(dev_opts, &BTreeMap::new(), async move {
+      run_dev(dev_opts, cordis_cli::DevExec { process_env: Some(&BTreeMap::new()), ..Default::default() }, async move {
         let _ = ready_tx.send(());
         let _ = shutdown_rx.await;
       })
@@ -1025,7 +1030,7 @@ mod runtime_and_dev {
     let mut penv = BTreeMap::new();
     penv.insert("SHADOWED_KEY".into(), "from-os".into());
 
-    let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot watch runtime");
+    let rt = NativeRuntime::boot(&cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() }).await.expect("boot watch runtime");
     let live_env = rt.live_env();
 
     let snap1 = live_env.snapshot();
@@ -1033,9 +1038,8 @@ mod runtime_and_dev {
     assert_eq!(snap1.get("REMOVABLE_KEY").map(String::as_str), Some("present"));
     assert_eq!(snap1.get("SHADOWED_KEY").map(String::as_str), Some("from-os"));
 
-    let try_get_std_env = |r: &NativeRuntime| {
-      r.ctx().get_named::<cordis_cli::cli::env::LoadedEnv>("std:env").or_else(|| r.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<cordis_cli::cli::env::LoadedEnv>("std:env")))
-    };
+    let try_get_std_env =
+      |r: &NativeRuntime| r.ctx().get_named::<cordis_cli::LoadedEnv>("std:env").or_else(|| r.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<cordis_cli::LoadedEnv>("std:env")));
     let (svc_notify, _svc_sub) = subscribe_service_notify(&rt);
 
     std::fs::write(&env_path, "DYNAMIC_KEY=v2\nSHADOWED_KEY=from-dotenv-v2\n").unwrap();
@@ -1188,7 +1192,7 @@ mod runtime_and_dev {
 
     // 1. Unknown --plugin ID fails fast before NativeRuntime boots with cordis build diagnostics.
     let unknown_opts = crate::common::dev_opts(base_worker_config(cfg_path.clone()), vec!["missing-plug".into()]);
-    let err = run_dev_with_shutdown(unknown_opts, &penv, std::future::pending::<()>()).await.expect_err("unknown --plugin must fail fast");
+    let err = run_dev(unknown_opts, cordis_cli::DevExec { process_env: Some(&penv), ..Default::default() }, std::future::pending::<()>()).await.expect_err("unknown --plugin must fail fast");
     let err_msg = err.to_string();
     assert!(err_msg.contains("unknown plugin `missing-plug`"), "unexpected error: {err_msg}");
     assert!(err_msg.contains("alpha") && err_msg.contains("beta"), "error must list configured plugins: {err_msg}");
@@ -1196,7 +1200,7 @@ mod runtime_and_dev {
 
     // 2. Empty --plugin ID fails fast before NativeRuntime boots.
     let empty_opts = crate::common::dev_opts(base_worker_config(cfg_path.clone()), vec!["  ".into()]);
-    let empty_err = run_dev_with_shutdown(empty_opts, &penv, std::future::pending::<()>()).await.expect_err("empty --plugin must fail fast");
+    let empty_err = run_dev(empty_opts, cordis_cli::DevExec { process_env: Some(&penv), ..Default::default() }, std::future::pending::<()>()).await.expect_err("empty --plugin must fail fast");
     assert!(empty_err.to_string().contains("cannot be empty"), "unexpected error: {empty_err}");
 
     // 3. --plugin alpha builds only alpha and leaves beta unbuilt.
@@ -1207,7 +1211,7 @@ mod runtime_and_dev {
     let filtered_opts = crate::common::dev_opts(filtered_cfg, vec!["alpha".into()]);
     let penv_c = penv.clone();
     let handle = tokio::spawn(async move {
-      run_dev_with_shutdown(filtered_opts, &penv_c, async move {
+      run_dev(filtered_opts, cordis_cli::DevExec { process_env: Some(&penv_c), ..Default::default() }, async move {
         let _ = ready_tx.send(());
         let _ = shutdown_rx.await;
       })
@@ -1244,7 +1248,7 @@ mod runtime_and_dev {
       no_hmr: true,
     };
     let handle2 = tokio::spawn(async move {
-      run_dev_with_shutdown(skip_opts, &penv, async move {
+      run_dev(skip_opts, cordis_cli::DevExec { process_env: Some(&penv), ..Default::default() }, async move {
         let _ = ready_tx2.send(());
         let _ = shutdown_rx2.await;
       })
@@ -1275,10 +1279,10 @@ mod runtime_and_dev {
     let cfg = base_worker_config(cfg_path);
     let svc = build_logger(&cfg).unwrap();
     let penv = BTreeMap::new();
-    let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot runtime");
+    let rt = NativeRuntime::boot(&cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() }).await.expect("boot runtime");
 
-    let env_ctx = rt.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<cordis_cli::cli::env::LoadedEnv>("std:env").map(|_| f.ctx().clone())).unwrap_or_else(|| rt.ctx().clone());
-    assert_eq!(env_ctx.get_named::<cordis_cli::cli::env::LoadedEnv>("std:env").expect("initial std:env").env.get("SEQ"), Some("0"));
+    let env_ctx = rt.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<cordis_cli::LoadedEnv>("std:env").map(|_| f.ctx().clone())).unwrap_or_else(|| rt.ctx().clone());
+    assert_eq!(env_ctx.get_named::<cordis_cli::LoadedEnv>("std:env").expect("initial std:env").env.get("SEQ"), Some("0"));
 
     let done = Arc::new(AtomicBool::new(false));
     let empty_gaps = Arc::new(AtomicUsize::new(0));
@@ -1292,7 +1296,7 @@ mod runtime_and_dev {
       let reads_c = Arc::clone(&total_reads);
       readers.push(tokio::spawn(async move {
         while !done_c.load(Ordering::Acquire) {
-          if ctx_c.get_named::<cordis_cli::cli::env::LoadedEnv>("std:env").is_none() {
+          if ctx_c.get_named::<cordis_cli::LoadedEnv>("std:env").is_none() {
             gaps_c.fetch_add(1, Ordering::Relaxed);
           }
           reads_c.fetch_add(1, Ordering::Relaxed);
@@ -1304,7 +1308,7 @@ mod runtime_and_dev {
     for seq in 1..=30 {
       std::fs::write(&env_path, format!("SEQ={seq}\n")).unwrap();
       rt.env_reload().reload_all().await;
-      let cur = env_ctx.get_named::<cordis_cli::cli::env::LoadedEnv>("std:env").expect("std:env present immediately after reload");
+      let cur = env_ctx.get_named::<cordis_cli::LoadedEnv>("std:env").expect("std:env present immediately after reload");
       assert_eq!(cur.env.get("SEQ"), Some(seq.to_string().as_str()));
     }
 
@@ -1358,7 +1362,9 @@ mod runtime_and_dev {
     unsigned_cfg.base_url = Some(dir.path().to_string_lossy().into_owned());
     unsigned_cfg.allow_unsigned_wasm = false;
     let unsigned_opts = crate::common::dev_opts(unsigned_cfg, vec!["alpha".into()]);
-    let err = run_dev_with_shutdown(unsigned_opts, &penv, std::future::pending::<()>()).await.expect_err("unsigned unselected plugin must fail with actionable error");
+    let err = run_dev(unsigned_opts, cordis_cli::DevExec { process_env: Some(&penv), ..Default::default() }, std::future::pending::<()>())
+      .await
+      .expect_err("unsigned unselected plugin must fail with actionable error");
     let msg = err.to_string();
     assert!(msg.contains("beta"), "error must name unselected plugin: {msg}");
     assert!(msg.contains("--allow-unsigned-wasm") && msg.contains("--trust-key"), "error must be actionable: {msg}");
@@ -1379,7 +1385,7 @@ mod runtime_and_dev {
     let trusted_opts = crate::common::dev_opts(trusted_cfg, vec!["alpha".into()]);
     let penv_c = penv.clone();
     let handle = tokio::spawn(async move {
-      run_dev_with_shutdown(trusted_opts, &penv_c, async move {
+      run_dev(trusted_opts, cordis_cli::DevExec { process_env: Some(&penv_c), ..Default::default() }, async move {
         let _ = ready_tx.send(());
         let _ = shutdown_rx.await;
       })
@@ -1407,7 +1413,9 @@ mod runtime_and_dev {
       hmr_port_explicit: false,
       no_hmr: true,
     };
-    let skip_err = run_dev_with_shutdown(skip_opts, &penv, std::future::pending::<()>()).await.expect_err("skip-build without signature for a.wasm must fail strict boot");
+    let skip_err = run_dev(skip_opts, cordis_cli::DevExec { process_env: Some(&penv), ..Default::default() }, std::future::pending::<()>())
+      .await
+      .expect_err("skip-build without signature for a.wasm must fail strict boot");
     assert!(!sig_a.exists(), "skip-build must not sign a.wasm: {skip_err}");
   });
 
@@ -1451,7 +1459,9 @@ mod runtime_and_dev {
     cfg.allow_unsigned_wasm = false;
     cfg.trust_keys = vec![pk_path.to_string_lossy().into_owned()];
     let opts = proj.dev_opts(cfg, vec!["alpha".into()]);
-    let err = run_dev_with_shutdown(opts, &BTreeMap::new(), std::future::pending::<()>()).await.expect_err("oversized unselected .wasm.sig (> MAX_SIGNATURE_FILE_BYTES) must be rejected fail-closed");
+    let err = run_dev(opts, cordis_cli::DevExec { process_env: Some(&BTreeMap::new()), ..Default::default() }, std::future::pending::<()>())
+      .await
+      .expect_err("oversized unselected .wasm.sig (> MAX_SIGNATURE_FILE_BYTES) must be rejected fail-closed");
     let msg = err.to_string();
     assert!(msg.contains("beta"), "error must name unselected plugin: {msg}");
   });
@@ -1500,7 +1510,7 @@ mod runtime_and_dev {
     };
     let penv = BTreeMap::new();
     let handle = tokio::spawn(async move {
-      run_dev_with_shutdown(opts, &penv, async move {
+      run_dev(opts, cordis_cli::DevExec { process_env: Some(&penv), ..Default::default() }, async move {
         let _ = shutdown_rx.await;
       })
       .await
@@ -1581,12 +1591,12 @@ mod supervisor_heartbeat_signal {
   use std::time::Duration;
 
   use cordis_cli::WorkerConfig;
+  use cordis_cli::bind_unix_listener;
   use cordis_cli::run_supervised_worker;
-  use cordis_cli::runtime::config::{DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, SignalKind};
-  use cordis_cli::runtime::worker::supervisor::bind_unix_listener;
-  use cordis_cli::runtime::worker::supervisor::ipc::async_io::{read_frame, write_frame};
-  use cordis_cli::runtime::worker::supervisor::ipc::{ConfigBootstrap, DEFAULT_MAX_FRAME_SIZE, ExitPayload, HeartbeatPayload, IpcMessage, SharedState, StartPayload, encode_frame};
+  use cordis_cli::{ConfigBootstrap, DEFAULT_MAX_FRAME_SIZE, ExitPayload, HeartbeatPayload, IpcMessage, SharedState, StartPayload, encode_frame};
+  use cordis_cli::{DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, SignalKind};
   use cordis_cli::{Supervisor, WorkerLaunchSpec};
+  use cordis_cli::{read_frame, write_frame};
   use tokio::io::AsyncWriteExt;
   use tokio::net::UnixStream;
 
@@ -1721,9 +1731,7 @@ mod supervisor_heartbeat_signal {
     SupOut { exit_code: o.exit_code, restarts: o.restarts, stop_reason: o.stop_reason }
   }
 
-  async fn spawn_bootstrapped_worker(
-    tag: &str, daemon: DaemonConfig, ledger_out: Option<PathBuf>,
-  ) -> (TempDir, UnixStream, tokio::task::JoinHandle<Result<i32, cordis_cli::runtime::worker::supervisor::ipc::IpcError>>) {
+  async fn spawn_bootstrapped_worker(tag: &str, daemon: DaemonConfig, ledger_out: Option<PathBuf>) -> (TempDir, UnixStream, tokio::task::JoinHandle<Result<i32, cordis_cli::IpcError>>) {
     let dir = TempDir::new(tag);
     dir.write_file("cordis.yml", "[]\n");
     let sock_path = dir.path().join("worker.sock");
@@ -2036,11 +2044,11 @@ mod consolidation {
   use std::time::Duration;
 
   use cordis_cli::EnvLoadOptions;
-  use cordis_cli::cli::env::loader::load_cli_env_for_config_with_process_env;
-  use cordis_cli::runtime::config::validate_log_rotate_spec;
-  use cordis_cli::runtime::diagnostics::export_config_json_schema;
-  use cordis_cli::runtime::include::{ComponentMap, Include, IncludeConfig, lookup_config_key, resolve_config_sync};
-  use cordis_cli::runtime::worker::debouncer::{WatchBatch, WatchDebouncer, run_debounced_channel_loop};
+  use cordis_cli::export_config_json_schema;
+  use cordis_cli::load_cli_env_for_config;
+  use cordis_cli::validate_log_rotate_spec;
+  use cordis_cli::{ComponentMap, Include, IncludeConfig, lookup_config_key, resolve_config_sync};
+  use cordis_cli::{WatchBatch, WatchDebouncer, run_debounced_channel_loop};
   use cordis_core::{Component, Context, EffectOutput};
   use cordis_fs::{Fs, LocalFs};
   use cordis_spec::ConfigValue;
@@ -2098,15 +2106,15 @@ mod consolidation {
 
   #[test]
   fn canonical_module_paths_remain_accessible() {
-    assert!(!cordis_cli::runtime::diagnostics::integrity::DEFAULT_WIT_VERSION.is_empty());
-    assert!(std::any::type_name::<cordis_cli::runtime::worker::supervisor::ipc::IpcMessage>().ends_with("IpcMessage"));
-    const { assert!(cordis_cli::cli::env::parser::MAX_EXPANSION_DEPTH > 0) };
+    assert!(!cordis_cli::DEFAULT_WIT_VERSION.is_empty());
+    assert!(std::any::type_name::<cordis_cli::IpcMessage>().ends_with("IpcMessage"));
+    const { assert!(cordis_cli::MAX_EXPANSION_DEPTH > 0) };
     assert!(std::any::type_name::<cordis_cli::CliEnvResult>().ends_with("CliEnvResult"));
-    assert!(std::any::type_name::<cordis_cli::runtime::worker::debouncer::WatchDebouncer<String>>().contains("WatchDebouncer"));
+    assert!(std::any::type_name::<cordis_cli::WatchDebouncer<String>>().contains("WatchDebouncer"));
 
     let map = ComponentMap::new();
     let logger_svc = cordis_logger::LoggerService::new();
-    cordis_cli::runtime::worker::builtin_registry::register_builtin_components_with_wasm_loader(
+    cordis_cli::register_builtin_components_with_wasm_loader(
       &map,
       Fs::new(),
       logger_svc.logger("test"),
@@ -2188,7 +2196,7 @@ mod consolidation {
     let env_hm: HashMap<String, String> = env_bt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
 
     let env_opts = EnvLoadOptions { mode: Some("production".to_owned()), ..Default::default() };
-    let cli_env = load_cli_env_for_config_with_process_env(&base_path.to_string_lossy(), &env_opts, &env_bt).expect("load env");
+    let cli_env = load_cli_env_for_config(&base_path.to_string_lossy(), &env_opts, Some(&env_bt)).expect("load env");
     let overrides = vec![("srv.port".to_owned(), "9090".to_owned())];
 
     let sync_res = resolve_config_sync(&base_path, &cli_env, Some("APP"), &overrides).expect("sync resolve");
@@ -2225,7 +2233,7 @@ mod consolidation {
 
   #[cfg(feature = "hmr")]
   crate::common::mt_test!(hmr_cookie_auth_enforces_4096_byte_and_64_pair_dos_bounds, async {
-    use cordis_cli::builder::hmr::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, WasmHmr};
+    use cordis_cli::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, WasmHmr};
     use cordis_package_wasm::{WasmPluginLoader, WasmResourceProfile};
 
     let ctx = Context::new();
@@ -2266,7 +2274,7 @@ mod consolidation {
 
   #[cfg(feature = "hmr")]
   crate::common::mt_test!(hmr_reload_enforces_path_count_and_path_length_caps, async {
-    use cordis_cli::builder::hmr::{HMR_RELOAD_ROUTE, HmrHttpControl, HmrReloadRequest, MAX_HMR_RELOAD_PATH_LEN, MAX_HMR_RELOAD_PATHS, WasmHmr};
+    use cordis_cli::{HMR_RELOAD_ROUTE, HmrHttpControl, HmrReloadRequest, MAX_HMR_RELOAD_PATH_LEN, MAX_HMR_RELOAD_PATHS, WasmHmr};
     use cordis_package_wasm::{WasmPluginLoader, WasmResourceProfile};
 
     let ctx = Context::new();
@@ -2290,7 +2298,7 @@ mod consolidation {
 
   #[cfg(feature = "hmr")]
   crate::common::mt_test!(hmr_server_handle_serves_client_js_and_events_over_loopback, async {
-    use cordis_cli::builder::hmr::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, HmrServerHandle, WasmHmr};
+    use cordis_cli::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, HmrServerHandle, WasmHmr};
     use cordis_package_wasm::{WasmPluginLoader, WasmResourceProfile};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -2329,7 +2337,7 @@ mod consolidation {
   #[cfg(feature = "runtime")]
   #[test]
   fn resolve_worker_wasm_capabilities_registers_signed_sidecar_under_both_decl_key_and_sidecar_name() {
-    use cordis_cli::runtime::decl_support::decl::resolve_worker_wasm_capabilities;
+    use cordis_cli::resolve_worker_wasm_capabilities;
     use cordis_integrity::MlDsa65Keypair;
     use cordis_package_wasm::{WasmPluginManifest, sign_wasm_artifact};
 
@@ -2351,7 +2359,7 @@ mod consolidation {
   #[cfg(unix)]
   #[tokio::test]
   async fn run_command_bounded_kills_hung_child_on_timeout_and_caps_output() {
-    use cordis_cli::builder::run_command_bounded;
+    use cordis_cli::run_command_bounded;
 
     let mut sleep_cmd = tokio::process::Command::new("sh");
     sleep_cmd.args(["-c", "sleep 30"]);
@@ -2373,7 +2381,7 @@ mod consolidation {
   async fn supervisor_startup_timeout_kills_stalled_worker_before_start_frame() {
     use std::os::unix::fs::PermissionsExt;
 
-    use cordis_cli::runtime::config::DaemonConfig;
+    use cordis_cli::DaemonConfig;
     use cordis_cli::{Supervisor, WorkerConfig, WorkerLaunchSpec};
 
     let dir = TempDir::new("sup-startup-timeout");
@@ -2396,7 +2404,7 @@ mod consolidation {
   async fn supervisor_ipc_rejects_mismatched_pid_and_drops_listener_after_accept() {
     use std::os::unix::fs::PermissionsExt;
 
-    use cordis_cli::runtime::config::DaemonConfig;
+    use cordis_cli::DaemonConfig;
     use cordis_cli::{Supervisor, WorkerConfig, WorkerLaunchSpec};
 
     let dir = TempDir::new("sup-pid-single-accept");
@@ -2453,19 +2461,17 @@ mod consolidation {
     use std::fs::File;
     use std::path::Path;
 
-    use cordis_cli::builder::validate_rust_plugin_source;
-    use cordis_cli::cli::env::io::{
-      MAX_CONFIG_FILE_BYTES, MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_MANIFEST_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, read_bounded_string_async,
-    };
-    use cordis_cli::cli::env::loader::load_cli_env_for_config_with_process_env;
-    use cordis_cli::cli::{KeygenOptions, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions, find_command};
-    use cordis_cli::runtime::config::load_wasm_manifest_file;
-    use cordis_cli::runtime::diagnostics::integrity::{load_secret_key, load_secret_key_async};
-    use cordis_cli::runtime::diagnostics::{CheckStatus, build_dependency_graph_from_value, run_check_with_env, run_doctor_with_env};
-    use cordis_cli::runtime::include::{lookup_config_key, lookup_config_key_with_paths, resolve_config_sync};
-    use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
+    use cordis_cli::load_cli_env_for_config;
+    use cordis_cli::load_wasm_manifest_file;
+    use cordis_cli::validate_rust_plugin_source;
+    use cordis_cli::{CheckStatus, build_dependency_graph_from_value, run_check, run_doctor};
     use cordis_cli::{CliAction, parse_args};
     use cordis_cli::{EnvLoadOptions, WorkerConfig};
+    use cordis_cli::{KeygenOptions, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions, find_command};
+    use cordis_cli::{MAX_CONFIG_FILE_BYTES, MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_MANIFEST_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, read_bounded_string_async};
+    use cordis_cli::{NativeRuntime, build_logger};
+    use cordis_cli::{load_secret_key, load_secret_key_async};
+    use cordis_cli::{lookup_config_key, lookup_config_key_with_paths, resolve_config_sync};
     use cordis_cli::{run_keygen, run_sign_ledger, run_sign_wasm, run_verify_ledger, run_verify_wasm};
     use cordis_integrity::IntegrityLedger;
     use cordis_package_wasm::WasmPluginManifest;
@@ -2501,14 +2507,20 @@ mod consolidation {
       // 1. Directory as config file
       let cfg_dir = dir.path().join("cfg_dir.yml");
       std::fs::create_dir(&cfg_dir).unwrap();
-      let rep_dir = run_check_with_env(&cfg_dir, &[], &env_opts, &penv);
+      let rep_dir = run_check(
+        &cordis_cli::CheckOptions { path: cfg_dir.to_string_lossy().into_owned(), extra_plugins: [].to_vec(), env: env_opts.clone(), config_overrides: Vec::new(), json: false, graph: None },
+        Some(&penv),
+      );
       assert!(!rep_dir.is_ok(), "directory config must fail check");
       assert!(rep_dir.diagnostics.iter().any(|d| d.message.contains("not a regular file")), "got: {:?}", rep_dir.diagnostics);
 
       // 2. Oversized config file
       let big_cfg = dir.path().join("big.yml");
       create_sparse_file(&big_cfg, (MAX_CONFIG_FILE_BYTES + 1) as u64);
-      let rep_big = run_check_with_env(&big_cfg, &[], &env_opts, &penv);
+      let rep_big = run_check(
+        &cordis_cli::CheckOptions { path: big_cfg.to_string_lossy().into_owned(), extra_plugins: [].to_vec(), env: env_opts.clone(), config_overrides: Vec::new(), json: false, graph: None },
+        Some(&penv),
+      );
       assert!(!rep_big.is_ok(), "oversized config must fail check");
       assert!(rep_big.diagnostics.iter().any(|d| d.message.contains("exceeds maximum allowed size")), "got: {:?}", rep_big.diagnostics);
 
@@ -2520,7 +2532,20 @@ mod consolidation {
       let wasm_dir = dir.path().join("dir.wasm");
       std::fs::create_dir(&wasm_dir).unwrap();
 
-      let doc = run_doctor_with_env(&ok_cfg, &env_opts, &penv, &[big_wasm.to_string_lossy().into_owned(), wasm_dir.to_string_lossy().into_owned()], &[], true, dir.path());
+      let doc = run_doctor(
+        &cordis_cli::DoctorOptions {
+          path: ok_cfg.to_string_lossy().into_owned(),
+          target: None,
+          extra_plugins: [big_wasm.to_string_lossy().into_owned(), wasm_dir.to_string_lossy().into_owned()].to_vec(),
+          trust_keys: [].to_vec(),
+          allow_unsigned_wasm: true,
+          env: env_opts.clone(),
+          config_overrides: Vec::new(),
+          json: false,
+        },
+        Some(&penv),
+        Some(dir.path()),
+      );
       assert!(doc.has_failures(), "doctor must fail on oversized and directory wasm");
       assert!(doc.checks.iter().any(|c| c.status == CheckStatus::Fail && c.message.contains("exceeds maximum allowed size")), "got: {:?}", doc.checks);
       assert!(doc.checks.iter().any(|c| c.status == CheckStatus::Fail && c.message.contains("not a regular file")), "got: {:?}", doc.checks);
@@ -2534,7 +2559,20 @@ mod consolidation {
       let sidecar = cordis_package_wasm::wasm_signature_sidecar_path(&valid_wasm);
       create_sparse_file(&sidecar, (MAX_SIGNATURE_FILE_BYTES + 1) as u64);
 
-      let doc_sig = run_doctor_with_env(&ok_cfg, &env_opts, &penv, &[valid_wasm.to_string_lossy().into_owned()], &[pk.to_string_lossy().into_owned()], false, dir.path());
+      let doc_sig = run_doctor(
+        &cordis_cli::DoctorOptions {
+          path: ok_cfg.to_string_lossy().into_owned(),
+          target: None,
+          extra_plugins: [valid_wasm.to_string_lossy().into_owned()].to_vec(),
+          trust_keys: [pk.to_string_lossy().into_owned()].to_vec(),
+          allow_unsigned_wasm: false,
+          env: env_opts.clone(),
+          config_overrides: Vec::new(),
+          json: false,
+        },
+        Some(&penv),
+        Some(dir.path()),
+      );
       assert!(doc_sig.has_failures());
       assert!(doc_sig.checks.iter().any(|c| c.status == CheckStatus::Fail && c.message.contains("exceeds maximum allowed size")), "got: {:?}", doc_sig.checks);
     }
@@ -2614,7 +2652,7 @@ mod consolidation {
       // 1. Provenance: oversized base config and oversized overlay
       let base_cfg = dir.path().join("cordis.yml");
       create_sparse_file(&base_cfg, (MAX_CONFIG_FILE_BYTES + 1) as u64);
-      let env_res = load_cli_env_for_config_with_process_env(&base_cfg.to_string_lossy(), &env_opts, &penv).unwrap();
+      let env_res = load_cli_env_for_config(&base_cfg.to_string_lossy(), &env_opts, Some(&penv)).unwrap();
       let err_base = resolve_config_sync(&base_cfg, &env_res, None, &[]).err().expect("oversized base config must fail");
       assert!(err_base.contains("exceeds maximum allowed size"), "got: {err_base}");
 
@@ -2671,11 +2709,14 @@ mod consolidation {
       create_fifo(&crate_fifo.join("Cargo.toml"));
 
       // None of these may block waiting for a FIFO writer!
-      let rep = run_check_with_env(&fifo_cfg, &[], &env_opts, &penv);
+      let rep = run_check(
+        &cordis_cli::CheckOptions { path: fifo_cfg.to_string_lossy().into_owned(), extra_plugins: [].to_vec(), env: env_opts.clone(), config_overrides: Vec::new(), json: false, graph: None },
+        Some(&penv),
+      );
       assert!(!rep.is_ok());
       assert!(rep.diagnostics.iter().any(|d| d.message.contains("not a regular file")));
 
-      let env_res = load_cli_env_for_config_with_process_env(&fifo_cfg.to_string_lossy(), &env_opts, &penv).unwrap();
+      let env_res = load_cli_env_for_config(&fifo_cfg.to_string_lossy(), &env_opts, Some(&penv)).unwrap();
       assert!(resolve_config_sync(&fifo_cfg, &env_res, None, &[]).err().expect("fifo config must fail").contains("not a regular file"));
       assert!(load_secret_key(&fifo_key).unwrap_err().contains("not a regular file"));
       assert!(load_secret_key_async(&fifo_key).await.unwrap_err().contains("not a regular file"));
@@ -2760,24 +2801,22 @@ mod consolidation {
       wcfg.env.no_env = true;
       let svc = build_logger(&wcfg).unwrap();
       let penv = BTreeMap::new();
-      let rt = NativeRuntime::boot_with_env(&wcfg, &svc.logger("test"), Some(&penv)).await.expect("boot runtime with manifest");
+      let rt = NativeRuntime::boot(&wcfg, &svc.logger("test"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() }).await.expect("boot runtime with manifest");
       rt.shutdown().await;
     });
   }
 
   mod atomic_keys_ipc_template {
-    use cordis_cli::cli::KeygenOptions;
-    use cordis_cli::cli::scaffold::{BuiltinTemplate, CreateArgs};
+    use cordis_cli::KeygenOptions;
+    use cordis_cli::load_secret_key;
     use cordis_cli::run_keygen;
-    use cordis_cli::runtime::config::{DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, SignalKind};
-    use cordis_cli::runtime::diagnostics::integrity::load_secret_key;
-    use cordis_cli::runtime::worker::supervisor::ipc::async_io::{read_frame, write_frame};
-    use cordis_cli::runtime::worker::supervisor::ipc::{
-      DEFAULT_MAX_FRAME_SIZE, ExitDecision, FRAME_HEADER_LEN, HeartbeatPayload, IpcError, IpcMessage, SupervisorPolicy, WorkerExitStatus, decode_frame, encode_frame,
-    };
-    #[cfg(unix)]
-    use cordis_cli::runtime::worker::supervisor::{bind_unix_listener, create_private_socket_dir};
+    use cordis_cli::{BuiltinTemplate, CreateArgs};
+    use cordis_cli::{DEFAULT_MAX_FRAME_SIZE, ExitDecision, FRAME_HEADER_LEN, HeartbeatPayload, IpcError, IpcMessage, SupervisorPolicy, WorkerExitStatus, decode_frame, encode_frame};
+    use cordis_cli::{DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, SignalKind};
     use cordis_cli::{ScaffoldOptions, run_scaffold_with_args};
+    #[cfg(unix)]
+    use cordis_cli::{bind_unix_listener, create_private_socket_dir};
+    use cordis_cli::{read_frame, write_frame};
 
     use crate::common::TempDir;
 
@@ -3046,7 +3085,7 @@ mod consolidation {
     #[cfg(feature = "builder")]
     #[test]
     fn atomic_write_wasm_writes_valid_components_cleans_temp_files_and_preserves_existing_on_invalid_header() {
-      use cordis_cli::builder::atomic_write_wasm;
+      use cordis_cli::atomic_write_wasm;
 
       let dir = TempDir::new("atomic-wasm");
       let dest = dir.path().join("plugin.wasm");

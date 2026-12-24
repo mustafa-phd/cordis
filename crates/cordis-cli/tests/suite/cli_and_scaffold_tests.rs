@@ -6,8 +6,8 @@ mod cli_and_cwd {
 
   use crate::common::{TempDir, sv};
 
-  use cordis_cli::cli::scaffold::BuiltinTemplate;
-  use cordis_cli::cli::{CMD_SPECS, ConfigFormat, GraphFormat, Shell, find_closest_match, find_command, show_command_help, show_command_list};
+  use cordis_cli::BuiltinTemplate;
+  use cordis_cli::{CMD_SPECS, ConfigFormat, GraphFormat, Shell, find_closest_match, find_command, show_command_help, show_command_list};
   use cordis_cli::{CliAction, CliError, ColorChoice, WorkerConfig, extract_global_options, format_error_with_color, generate_completions, parse_args};
 
   #[cfg(feature = "builder")]
@@ -345,7 +345,7 @@ mod cli_and_cwd {
     assert!(c_auto.status.success() && !String::from_utf8_lossy(&c_auto.stdout).contains("\x1b["));
 
     // Build summary quiet/color formatting helper
-    use cordis_cli::builder::{BuildError, BuildSummary, PluginBuildOutcome, PluginBuildSuccess, format_build_summary_lines};
+    use cordis_cli::{BuildError, BuildSummary, PluginBuildOutcome, PluginBuildSuccess, format_build_summary_lines};
     let sum = BuildSummary {
       outcomes: vec![
         PluginBuildOutcome::Success(PluginBuildSuccess { id: "alpha".into(), output_path: PathBuf::from("dist/alpha.wasm"), bytes: 128, duration_ms: 12, signed: false }),
@@ -483,10 +483,10 @@ mod cli_and_cwd {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use cordis_cli::builder::{BuildRunOptions, DevWatchEvent, diff_plugin_specs, reload_dev_specs_on_watch_batch, run_dev_with_shutdown_and_cli_env_and_output};
+    use cordis_cli::WatchDebouncer;
     use cordis_cli::load_cli_env_for_config;
-    use cordis_cli::runtime::worker::WatchDebouncer;
-    use cordis_cli::runtime::worker::debouncer::next_debounced_batch;
+    use cordis_cli::next_debounced_batch;
+    use cordis_cli::{BuildRunOptions, DevWatchEvent, diff_plugin_specs, reload_dev_specs_on_watch_batch, run_dev};
     use tokio::sync::mpsc;
 
     // 1. Watch channel overflow triggers config reload & spec diffing
@@ -547,8 +547,8 @@ mod cli_and_cwd {
         dev_opts.config.watch = true;
         dev_opts.config.env.env_files = vec!["../escape.env".into()];
         dev_opts.config.env.no_env = false;
-        let env = load_cli_env_for_config(&dev_opts.config.path, &crate::common::no_env_opts()).unwrap();
-        assert_eq!(run_dev_with_shutdown_and_cli_env_and_output(*dev_opts, &env, globals.output_options(), std::future::ready(())).await.unwrap(), 0);
+        let env = load_cli_env_for_config(&dev_opts.config.path, &crate::common::no_env_opts(), None).unwrap();
+        assert_eq!(run_dev(*dev_opts, cordis_cli::DevExec { cli_env: Some(&env), output: globals.output_options(), ..Default::default() }, std::future::ready(())).await.unwrap(), 0);
         std::fs::read_to_string(&log_path).unwrap_or_default()
       }
     };
@@ -561,9 +561,9 @@ mod cli_and_cwd {
   mod bugfix_integration {
     use std::collections::BTreeMap;
 
-    use cordis_cli::cli::{InfoOptions, ManifestAction};
-    use cordis_cli::runtime::diagnostics::{DependencyGraphSnapshot, collect_info, export_config_json_schema, run_check_with_env_and_overrides};
     use cordis_cli::{ConfigOutput, GraphFormat, format_dependency_graph, run_manifest};
+    use cordis_cli::{DependencyGraphSnapshot, export_config_json_schema, run_check, try_collect_info};
+    use cordis_cli::{InfoOptions, ManifestAction};
 
     use crate::common::TempDir;
 
@@ -576,28 +576,41 @@ mod cli_and_cwd {
       std::fs::write(&cfg, "plugins:\n  - id: srv\n    name: \"@cordisjs/server\"\n    config:\n      port: 3000\n").unwrap();
       std::fs::write(&overlay, "plugins:\n  - id: srv\n    config:\n      host: \"${REQUIRED_HOST:?missing host}\"\n").unwrap();
 
-      let r_missing = run_check_with_env_and_overrides(&cfg, &[], &env_opts, &BTreeMap::new(), &[]);
+      let r_missing = run_check(
+        &cordis_cli::CheckOptions { path: cfg.to_string_lossy().into_owned(), extra_plugins: [].to_vec(), env: env_opts.clone(), config_overrides: [].to_vec(), json: false, graph: None },
+        Some(&BTreeMap::new()),
+      );
       assert!(!r_missing.is_ok() && r_missing.diagnostics.iter().any(|d| d.message.contains("missing host") || d.message.contains("REQUIRED_HOST")));
 
       let env = BTreeMap::from([("REQUIRED_HOST".into(), "127.0.0.1".into())]);
-      assert!(run_check_with_env_and_overrides(&cfg, &[], &env_opts, &env, &[]).is_ok());
+      assert!(
+        run_check(
+          &cordis_cli::CheckOptions { path: cfg.to_string_lossy().into_owned(), extra_plugins: [].to_vec(), env: env_opts.clone(), config_overrides: [].to_vec(), json: false, graph: None },
+          Some(&env)
+        )
+        .is_ok()
+      );
 
       std::fs::write(&overlay, "plugins: [unterminated\n").unwrap();
-      let r_bad = run_check_with_env_and_overrides(&cfg, &[], &env_opts, &env, &[]);
+      let r_bad = run_check(
+        &cordis_cli::CheckOptions { path: cfg.to_string_lossy().into_owned(), extra_plugins: [].to_vec(), env: env_opts.clone(), config_overrides: [].to_vec(), json: false, graph: None },
+        Some(&env),
+      );
       assert!(!r_bad.is_ok() && r_bad.diagnostics.iter().any(|d| d.kind == "config_error"));
 
-      // 2. collect_info & `cordis info --config` apply overrides
+      // 2. try_collect_info & `cordis info --config` apply overrides
       let idir = TempDir::new("info-overrides");
       let icfg = idir.path().join("cordis.yml");
       std::fs::write(&icfg, "log_level: info\nmode: development\nplugins: []\n").unwrap();
-      let info = collect_info(&InfoOptions {
+      let info = try_collect_info(&InfoOptions {
         config_path: icfg.to_string_lossy().into_owned(),
         log_level: None,
         env: env_opts,
         config_overrides: vec![("log_level".into(), "debug".into()), ("mode".into(), "staging".into())],
         json: false,
         graph: None,
-      });
+      })
+      .unwrap();
       assert_eq!((info.log_level.as_str(), info.mode.as_str()), ("debug", "staging"));
       let out = super::run_bin(&["info", "--no-env", "--json", "--config", "log_level=warn", "--config", "mode=production", icfg.to_str().unwrap()], &[]);
       assert!(out.status.success());
@@ -670,7 +683,7 @@ mod scaffold {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
-    use cordis_cli::cli::scaffold::{CreateArgs, to_valid_cargo_name, validate_template_rel_path};
+    use cordis_cli::{CreateArgs, to_valid_cargo_name, validate_template_rel_path};
     use cordis_cli::{ScaffoldOptions, run_scaffold_with_args};
 
     use crate::common::TempDir;
@@ -985,9 +998,7 @@ mod scaffold {
   mod templates {
     use std::path::PathBuf;
 
-    use cordis_cli::cli::scaffold::{
-      BUILTIN_TEMPLATES, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT, SUPPORTED_TEMPLATE_NAMES, format_unknown_template_error, to_valid_cargo_name, validate_template_rel_path,
-    };
+    use cordis_cli::{BUILTIN_TEMPLATES, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT, SUPPORTED_TEMPLATE_NAMES, format_unknown_template_error, to_valid_cargo_name, validate_template_rel_path};
 
     #[test]
     fn template_lookup_sanitization_path_safety_postcard_and_typo_suggestions() {
@@ -1088,7 +1099,7 @@ mod scaffold {
     use std::io::Cursor;
     use std::path::Path;
 
-    use cordis_cli::cli::scaffold::{BuiltinTemplate, CreateArgs, TargetState, ensure_safe_overwrite_target, prepare_dir, run_scaffold_with_args_reader, write_template_files};
+    use cordis_cli::{BuiltinTemplate, CreateArgs, TargetState, ensure_safe_overwrite_target, prepare_dir, run_scaffold_with_args_reader, write_template_files};
     use cordis_cli::{ScaffoldOptions, run_scaffold_with_args};
 
     use crate::common::TempDir;
@@ -1297,7 +1308,7 @@ mod scaffold {
     #[test]
     fn cli_bind_flags_on_run_dev_and_build_watch_run_flags() {
       use crate::common::sv;
-      use cordis_cli::runtime::include::bind_cli_overrides;
+      use cordis_cli::bind_cli_overrides;
       use cordis_cli::{CliAction, CliError, WorkerConfig, parse_args};
       use cordis_spec::ConfigValue;
 

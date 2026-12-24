@@ -21,7 +21,6 @@ runtime = [
   "cordis-package-wasm/bridges",
   "dep:futures-util",
   "dep:getrandom",
-  "dep:postcard",
   "dep:saphyr-parser",
   "dep:serde_json",
   "dep:tokio",
@@ -57,7 +56,6 @@ cordis-template = { path = "../cordis-template", optional = true }
 cordis-timer = { path = "../cordis-timer", optional = true }
 futures-util = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
-postcard = { workspace = true, optional = true }
 saphyr-parser = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, features = [

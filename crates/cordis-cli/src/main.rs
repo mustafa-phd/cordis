@@ -7,9 +7,9 @@ mod app {
   fn die(cmd: &str, err: impl std::fmt::Display, use_color: bool) -> ! {
     let p = if cmd.is_empty() { String::new() } else { format!(" {cmd}") };
     if use_color {
-      eprintln!("\x1b[1;31mcordis{p} error:\x1b[0m {err}");
+      eprintln!("\x1b[1;31mcordis{p} error:\x1b[0m {err}")
     } else {
-      eprintln!("cordis{p} error: {err}");
+      eprintln!("cordis{p} error: {err}")
     }
     std::process::exit(1);
   }
@@ -49,34 +49,46 @@ mod app {
     if !use_color {
       return s;
     }
-    s.replacen("OK:", "\x1b[32mOK:\x1b[0m", 1)
-      .replace("[PASS]", "\x1b[32m[PASS]\x1b[0m")
-      .replace("[WARN]", "\x1b[33m[WARN]\x1b[0m")
-      .replace("[FAIL]", "\x1b[1;31m[FAIL]\x1b[0m")
-      .replace("  ERROR", "  \x1b[1;31mERROR\x1b[0m")
-      .replace("  WARN", "  \x1b[33mWARN\x1b[0m")
+    [("[PASS]", "\x1b[32m[PASS]\x1b[0m"), ("[WARN]", "\x1b[33m[WARN]\x1b[0m"), ("[FAIL]", "\x1b[1;31m[FAIL]\x1b[0m"), ("  ERROR", "  \x1b[1;31mERROR\x1b[0m"), ("  WARN", "  \x1b[33mWARN\x1b[0m")]
+      .into_iter()
+      .fold(s.replacen("OK:", "\x1b[32mOK:\x1b[0m", 1), |acc, (k, v)| acc.replace(k, v))
   }
   fn emit_report<T: serde::Serialize>(cmd: &str, json: bool, v: &T, fmt: impl FnOnce(&T) -> String, to_err: bool, color_out: bool, color_err: bool) {
-    if json {
-      let s = format_report_json(v).unwrap_or_else(|e| die(cmd, e, color_err));
-      println!("{s}");
-    } else if to_err {
-      eprintln!("{}", colorize_report(fmt(v), color_err));
-    } else {
-      println!("{}", colorize_report(fmt(v), color_out));
-    }
+    let text = if json { format_report_json(v).unwrap_or_else(|e| die(cmd, e, color_err)) } else { colorize_report(fmt(v), if to_err { color_err } else { color_out }) };
+    if to_err && !json { eprintln!("{text}") } else { println!("{text}") }
   }
   fn emit_graph(cmd: &str, path: &str, env_opts: &EnvLoadOptions, overrides: &[(String, String)], gf: GraphFormat, use_color: bool) {
-    let penv = std::env::vars().collect();
-    let snap = build_dependency_graph_with_env_and_overrides(Path::new(path), env_opts, &penv, overrides).unwrap_or_else(|e| die(cmd, e, use_color));
+    let snap = build_dependency_graph(Path::new(path), env_opts, None, overrides).unwrap_or_else(|e| die(cmd, e, use_color));
     emit_out(cmd, format_dependency_graph(&snap, gf).unwrap_or_else(|e| die(cmd, e, use_color)), use_color);
   }
   fn load_env(path: &str, opts: &EnvLoadOptions, quiet: bool, use_color: bool) -> CliEnvResult {
-    let r = load_cli_env_for_config(path, opts).unwrap_or_else(|e| die("", format!("failed to load .env files: {e}"), use_color));
+    let r = load_cli_env_for_config(path, opts, None).unwrap_or_else(|e| die("", format!("failed to load .env files: {e}"), use_color));
     if !quiet {
       report_env_parse_warnings(&r.loaded.diagnostics);
     }
     r
+  }
+  fn launch_dev(cmd: &str, dev: DevOptions, env: &CliEnvResult, output: CliOutputOptions, c_err: bool) {
+    exit_if(
+      run_async(
+        async move {
+          let mut signals = ShutdownSignals::new().unwrap_or_else(|e| die(cmd, format!("register shutdown signals: {e}"), c_err));
+          run_dev(dev, DevExec { cli_env: Some(env), output, enable_tty_shortcuts: true, ..Default::default() }, async move {
+            let _ = signals.recv().await;
+          })
+          .await
+        },
+        c_err,
+      )
+      .unwrap_or_else(|e| die(cmd, e, c_err)),
+    );
+  }
+  fn run_worker_in_process(cmd: &str, mut cfg: WorkerConfig, quiet: bool, c_err: bool) {
+    let cp = cfg.path.clone();
+    if quiet && cfg.log_level.is_none() {
+      cfg.log_level = Some("error".to_owned());
+    }
+    exit_if(run_async(run_in_process_with_env(cfg, None), c_err).unwrap_or_else(|e| die(cmd, format_startup_error("cordis error", &e, Some(&cp)), c_err)));
   }
 
   pub fn run() {
@@ -101,16 +113,13 @@ mod app {
     match parse_args(&args, base_config).unwrap_or_else(|e| fail_cli(e, c_err)) {
       CliAction::Output(t) => emit_text(&t),
       CliAction::None => {}
-      CliAction::Init(o) | CliAction::New(o) => {
-        let sc = ScaffoldOptions { name: "cordis".into(), version: CORDIS_VERSION.into(), ..Default::default() };
-        exit_if(run_scaffold_with_args(sc, o, &cwd));
-      }
+      CliAction::Init(o) | CliAction::New(o) => exit_if(run_scaffold_with_args(ScaffoldOptions { name: "cordis".into(), version: CORDIS_VERSION.into(), ..Default::default() }, o, &cwd)),
       CliAction::Info(o) => match o.graph {
         Some(gf) => emit_graph("info", &o.config_path, &o.env, &o.config_overrides, gf, c_err),
         None => emit_report("info", o.json, &try_collect_info(&o).unwrap_or_else(|e| die("info", e, c_err)), format_info, false, c_out, c_err),
       },
       CliAction::Check(o) => {
-        let r = run_check(&o);
+        let r = run_check(&o, None);
         if !r.is_ok() {
           emit_report("check", o.json, &r, format_check_report, true, c_out, c_err);
           std::process::exit(1);
@@ -121,9 +130,9 @@ mod app {
           None => {}
         }
       }
-      CliAction::Config(o) => emit_out("config", run_config(&o).unwrap_or_else(|e| die("config", e, c_err)), c_err),
+      CliAction::Config(o) => emit_out("config", run_config(&o, None).unwrap_or_else(|e| die("config", e, c_err)), c_err),
       CliAction::Doctor(o) => {
-        let r = run_doctor(&o);
+        let r = run_doctor(&o, None, None);
         if !quiet || o.json || r.has_failures() {
           emit_report("doctor", o.json, &r, format_doctor_report, false, c_out, c_err);
         }
@@ -135,64 +144,73 @@ mod app {
       CliAction::VerifyLedger(o) => emit_res("verify-ledger", run_verify_ledger(&o), quiet, c_err),
       CliAction::VerifyWasm(o) => emit_res("verify-wasm", run_verify_wasm(&o), quiet, c_err),
       CliAction::Wit { version, out_path } => emit_res("wit", run_wit(&version, out_path.as_deref()), false, c_err),
-      CliAction::Schema { service, schema_path, out_path } => emit_res(
-        "schema",
-        match schema_path.as_deref() {
-          Some(p) => run_schema_file(p, out_path.as_deref()),
-          None => run_schema(service.as_deref(), out_path.as_deref()),
-        },
-        false,
-        c_err,
-      ),
+      CliAction::Schema { service, schema_path, out_path } => {
+        emit_res("schema", schema_path.as_deref().map_or_else(|| run_schema(service.as_deref(), out_path.as_deref()), |p| run_schema_file(p, out_path.as_deref())), false, c_err)
+      }
       CliAction::Manifest(a) => emit_res("manifest", run_manifest(&a), false, c_err),
       CliAction::Completions(sh) => print!("{}", generate_completions(sh)),
       CliAction::Build(o) => {
         let env = load_env(&o.path, &o.env, quiet, c_err);
         if o.watch && o.run {
-          let mut cfg = WorkerConfig { path: o.path, mode: Some(env.mode.clone()), watch: true, env: o.env.clone(), config_overrides: o.config_overrides, ..WorkerConfig::default() };
-          if quiet && cfg.log_level.is_none() {
-            cfg.log_level = Some("error".to_owned());
+          let mut config = WorkerConfig { path: o.path, mode: Some(env.mode.clone()), watch: true, env: o.env.clone(), config_overrides: o.config_overrides, ..WorkerConfig::default() };
+          if quiet && config.log_level.is_none() {
+            config.log_level = Some("error".to_owned());
           }
-          let dev = cli::DevOptions {
-            config: cfg,
-            build: o.build,
-            plugins: o.plugins,
-            skip_build: false,
-            debounce_ms: runtime::config::DEFAULT_DEV_DEBOUNCE_MS,
-            hmr_port: runtime::config::DEFAULT_DEV_HMR_PORT,
-            hmr_port_explicit: false,
-            no_hmr: false,
-            env: o.env,
-          };
-          exit_if(run_async(run_dev_with_cli_env_and_output(dev, &env, out_opts), c_err).unwrap_or_else(|e| die("build", e, c_err)));
+          launch_dev(
+            "build",
+            DevOptions {
+              config,
+              build: o.build,
+              plugins: o.plugins,
+              skip_build: false,
+              debounce_ms: DEFAULT_DEV_DEBOUNCE_MS,
+              hmr_port: DEFAULT_DEV_HMR_PORT,
+              hmr_port_explicit: false,
+              no_hmr: false,
+              env: o.env,
+            },
+            &env,
+            out_opts,
+            c_err,
+          );
         } else {
-          let code = run_async(run_build_with_cli_env_and_output(&o, &env, o.env.env_prefix.as_deref(), &o.config_overrides, out_opts), c_err).unwrap_or_else(|e| die("build", e, c_err));
+          let exec = BuildExec { cli_env: Some(&env), output: out_opts, ..Default::default() };
+          let code = if o.watch {
+            run_async(
+              async {
+                let mut signals = ShutdownSignals::new().unwrap_or_else(|e| die("build", format!("register shutdown signals: {e}"), c_err));
+                run_build(&o, exec, async move {
+                  let _ = signals.recv().await;
+                })
+                .await
+              },
+              c_err,
+            )
+          } else {
+            run_async(run_build(&o, exec, std::future::ready(())), c_err)
+          }
+          .unwrap_or_else(|e| die("build", e, c_err));
           exit_if(code);
           if o.run {
-            let cp = o.path.clone();
-            let mut cfg = WorkerConfig { path: o.path, mode: Some(env.mode), env: o.env, config_overrides: o.config_overrides, ..WorkerConfig::default() };
-            if quiet && cfg.log_level.is_none() {
-              cfg.log_level = Some("error".to_owned());
-            }
-            exit_if(run_async(run_in_process_with_env(cfg, None), c_err).unwrap_or_else(|e| die("build", format_startup_error("cordis error", &e, Some(&cp)), c_err)));
+            run_worker_in_process("build", WorkerConfig { path: o.path, mode: Some(env.mode), env: o.env, config_overrides: o.config_overrides, ..WorkerConfig::default() }, quiet, c_err);
           }
         }
       }
       CliAction::Dev(mut o) => {
         let env = load_env(&o.config.path, &o.env, quiet, c_err);
         (o.config.mode, o.config.env) = (Some(env.mode.clone()), o.env.clone());
-        exit_if(run_async(run_dev_with_cli_env_and_output(*o, &env, out_opts), c_err).unwrap_or_else(|e| die("dev", e, c_err)));
+        launch_dev("dev", *o, &env, out_opts, c_err);
       }
       CliAction::Run(mut r) => {
         let cp = r.config.path.clone();
         let env = load_env(&cp, &r.env, quiet, c_err);
         (r.config.mode, r.config.env) = (Some(env.mode), r.env);
-        if quiet && r.config.log_level.is_none() {
-          r.config.log_level = Some("error".to_owned());
-        }
         if r.in_process {
-          exit_if(run_async(run_in_process_with_env(r.config, None), c_err).unwrap_or_else(|e| die("", format_startup_error("cordis error", &e, Some(&cp)), c_err)));
+          run_worker_in_process("", r.config, quiet, c_err);
         } else {
+          if quiet && r.config.log_level.is_none() {
+            r.config.log_level = Some("error".to_owned());
+          }
           let mut sp = WorkerLaunchSpec::current_exe().unwrap_or_else(|e| die("", e, c_err));
           if !env.disabled && !r.config.watch {
             sp.extra_env.extend(extra_env_pairs(&env.loaded));

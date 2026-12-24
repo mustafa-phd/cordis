@@ -4,11 +4,11 @@ mod build_dev_doctor_presets {
   #[cfg(all(unix, feature = "hmr"))]
   use std::time::Duration;
 
-  use cordis_cli::builder::{resolve_plugin_builds, resolve_plugin_toolchain, run_build, validate_rust_plugin_source};
-  use cordis_cli::cli::{BuildOptions, KeygenOptions, SignLedgerOptions, SignWasmOptions, VerifyWasmOptions};
-  use cordis_cli::runtime::config::{BuildRunOptions, PluginBuildConfig, PluginToolchain, load_confined_sidecar_manifest};
-  use cordis_cli::runtime::diagnostics::{CheckStatus, build_dependency_graph_for_config, run_doctor_with_env_and_overrides};
-  use cordis_cli::{CliAction, EnvLoadOptions, WorkerConfig, build_dependency_graph_with_env_and_overrides, parse_args, run_keygen, run_sign_ledger, run_sign_wasm, run_verify_wasm};
+  use cordis_cli::{BuildOptions, KeygenOptions, SignLedgerOptions, SignWasmOptions, VerifyWasmOptions};
+  use cordis_cli::{BuildRunOptions, PluginBuildConfig, PluginToolchain, load_confined_sidecar_manifest};
+  use cordis_cli::{CheckStatus, run_doctor};
+  use cordis_cli::{CliAction, EnvLoadOptions, WorkerConfig, build_dependency_graph, parse_args, run_keygen, run_sign_ledger, run_sign_wasm, run_verify_wasm};
+  use cordis_cli::{resolve_plugin_builds, resolve_plugin_toolchain, run_build, validate_rust_plugin_source};
   use cordis_integrity::{IntegrityLedger, blake3_hash};
 
   use crate::common::{TempDir, sv};
@@ -38,8 +38,8 @@ mod build_dev_doctor_presets {
 
   #[cfg(all(unix, feature = "hmr"))]
   crate::common::mt_test!(run_dev_ephemeral_signing_boots_strict_without_flags, async {
-    use cordis_cli::builder::run_dev_with_shutdown;
-    use cordis_cli::cli::DevOptions;
+    use cordis_cli::DevOptions;
+    use cordis_cli::run_dev;
 
     let dir = TempDir::new("ephemeral-dev-sign");
     let (cfg_path, src_dir, stub_wasm, out_wasm) = (dir.path().join("cordis.yml"), dir.path().join("plug-src"), dir.path().join("stub.wasm"), dir.path().join("plug.wasm"));
@@ -64,7 +64,7 @@ mod build_dev_doctor_presets {
       no_hmr: true,
     };
     let handle = tokio::spawn(async move {
-      run_dev_with_shutdown(dev_opts, &BTreeMap::new(), async move {
+      run_dev(dev_opts, cordis_cli::DevExec { process_env: Some(&BTreeMap::new()), ..Default::default() }, async move {
         let _ = ready_tx.send(());
         let _ = shutdown_rx.await;
       })
@@ -84,18 +84,47 @@ mod build_dev_doctor_presets {
     std::fs::write(&wasm_path, VALID_COMPONENT_WASM).unwrap();
     std::fs::write(&cfg_path, "plugins:\n  - id: p-unsigned\n    name: ./unsigned.wasm\n").unwrap();
 
-    let strict = run_doctor_with_env_and_overrides(&cfg_path, &EnvLoadOptions::default(), &BTreeMap::new(), &[], &[], false, dir.path(), &[]);
+    let strict = run_doctor(
+      &cordis_cli::DoctorOptions {
+        path: cfg_path.to_string_lossy().into_owned(),
+        target: None,
+        extra_plugins: [].to_vec(),
+        trust_keys: [].to_vec(),
+        allow_unsigned_wasm: false,
+        env: EnvLoadOptions::default().clone(),
+        config_overrides: [].to_vec(),
+        json: false,
+      },
+      Some(&BTreeMap::new()),
+      Some(dir.path()),
+    );
     let pcheck = strict.checks.iter().find(|c| c.name == "plugin:./unsigned.wasm").unwrap();
     assert!(strict.has_failures() && pcheck.status == CheckStatus::Fail && pcheck.message.contains("--trust-key") && pcheck.message.contains("--allow-unsigned-wasm"));
-    assert!(!run_doctor_with_env_and_overrides(&cfg_path, &EnvLoadOptions::default(), &BTreeMap::new(), &[], &[], true, dir.path(), &[]).has_failures());
+    assert!(
+      !run_doctor(
+        &cordis_cli::DoctorOptions {
+          path: cfg_path.to_string_lossy().into_owned(),
+          target: None,
+          extra_plugins: [].to_vec(),
+          trust_keys: [].to_vec(),
+          allow_unsigned_wasm: true,
+          env: EnvLoadOptions::default().clone(),
+          config_overrides: [].to_vec(),
+          json: false
+        },
+        Some(&BTreeMap::new()),
+        Some(dir.path())
+      )
+      .has_failures()
+    );
 
     dir.write_file("cordis.production.yml", "plugins:\n  - id: p-unsigned\n    name: ./unsigned.wasm\n  - id: p-prod\n    name: ./unsigned.wasm\n");
-    let graph = build_dependency_graph_with_env_and_overrides(&cfg_path, &EnvLoadOptions { mode: Some("production".into()), ..Default::default() }, &BTreeMap::new(), &[]).unwrap();
+    let graph = build_dependency_graph(&cfg_path, &EnvLoadOptions { mode: Some("production".into()), ..Default::default() }, Some(&BTreeMap::new()), &[]).unwrap();
     assert!(graph.nodes.contains(&"p-prod".to_string()) && graph.nodes.iter().filter(|n| n.as_str() == "p-unsigned").count() == 1);
 
     let broken = dir.path().join("broken_graph.yml");
     std::fs::write(&broken, "plugins: [broken\n").unwrap();
-    assert!(build_dependency_graph_for_config(&broken).is_err());
+    assert!(build_dependency_graph(&broken, &cordis_cli::EnvLoadOptions::default(), None, &[]).is_err());
     assert!(run_verify_wasm(&VerifyWasmOptions { wasm_path: wasm_path.to_string_lossy().into(), sig_path: None, trust_keys: vec![], plugin_name: None }).unwrap_err().contains("--trust-key <path>"));
 
     // 2. Unknown toolchain fails without custom build and succeeds with custom build
@@ -123,20 +152,20 @@ mod build_dev_doctor_presets {
     assert!(
       matches!(parse_args(&sv(&["dev", "cordis.yml", "-p", "alpha", "--plugin", "beta", "--skip-build"]), WorkerConfig::default()).unwrap(), CliAction::Dev(o) if o.plugins == vec!["alpha", "beta"] && o.skip_build)
     );
-    let dev_help = cordis_cli::cli::show_command_help("dev").unwrap();
+    let dev_help = cordis_cli::show_command_help("dev").unwrap();
     assert!(dev_help.contains("--plugin") && dev_help.contains("--skip-build"));
 
-    let with_hmr = cordis_cli::builder::format_dev_readiness_banner("development", "cordis.yml", "http://127.0.0.1:24678", 2);
+    let with_hmr = cordis_cli::format_dev_readiness_banner("development", "cordis.yml", "http://127.0.0.1:24678", 2);
     for tok in ["mode=development", "config=cordis.yml", "hmr=http://127.0.0.1:24678", "watched_plugins=2"] {
       assert!(with_hmr.contains(tok));
     }
-    let no_hmr = cordis_cli::builder::format_dev_readiness_banner("development", "app.yml", "disabled", 0);
+    let no_hmr = cordis_cli::format_dev_readiness_banner("development", "app.yml", "disabled", 0);
     assert!(no_hmr.contains("hmr=disabled") && no_hmr.contains("watched_plugins=0"));
 
     #[cfg(feature = "hmr")]
     {
-      use cordis_cli::builder::format_hmr_reload_event;
-      use cordis_cli::builder::hmr::{ReloadError, ReloadErrorPhase, ReloadEvent};
+      use cordis_cli::format_hmr_reload_event;
+      use cordis_cli::{ReloadError, ReloadErrorPhase, ReloadEvent};
       let (is_err, line) = format_hmr_reload_event(&ReloadEvent::Failed {
         path: "/tmp/p.wasm".into(),
         error: ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: "demo".into(), path: "/tmp/p.wasm".into(), message: "signature mismatch".into(), fiber_ids: vec![] },
@@ -251,7 +280,7 @@ mod build_dev_doctor_presets {
     use std::process::Command;
     use std::sync::Arc;
 
-    use cordis_cli::builder::{PluginBuildOutcome, build_all_plugins_with_signing_and_env, build_single_plugin_with_signing_and_env};
+    use cordis_cli::{PluginBuildOutcome, build_all_plugins_with_signing_and_env, build_single_plugin_with_signing_and_env};
     use cordis_integrity::{MlDsa65Keypair, TrustStore};
     use cordis_package_wasm::verify_wasm_envelope;
 
@@ -282,7 +311,7 @@ mod build_dev_doctor_presets {
       watch: false,
       run: false,
     };
-    assert_eq!(run_build(&opts, &BTreeMap::new()).await.unwrap(), 0);
+    assert_eq!(run_build(&opts, cordis_cli::BuildExec { process_env: Some(&BTreeMap::new()), ..Default::default() }, std::future::pending::<()>()).await.unwrap(), 0);
     assert!(dir.path().join("prod_out.wasm").is_file());
 
     let bad_cfg = dir.path().join("broken.yml");
@@ -299,7 +328,8 @@ mod build_dev_doctor_presets {
           watch: false,
           run: false,
         },
-        &BTreeMap::new()
+        cordis_cli::BuildExec { process_env: Some(&BTreeMap::new()), ..Default::default() },
+        std::future::pending::<()>()
       )
       .await
       .is_err()
@@ -331,7 +361,8 @@ mod build_dev_doctor_presets {
           watch: false,
           run: false,
         },
-        &BTreeMap::new()
+        cordis_cli::BuildExec { process_env: Some(&BTreeMap::new()), ..Default::default() },
+        std::future::pending::<()>()
       )
       .await
       .unwrap(),
@@ -432,8 +463,8 @@ mod build_dev_doctor_presets {
   crate::common::mt_test!(build_signing_identity_resolution_omitted_id_sidecar_precedence_and_rename_rejection, async {
     use std::sync::Arc;
 
-    use cordis_cli::builder::build_single_plugin_with_signing;
-    use cordis_cli::runtime::include::{ComponentMap, Include, IncludeConfig};
+    use cordis_cli::build_single_plugin_with_signing_and_env;
+    use cordis_cli::{ComponentMap, Include, IncludeConfig};
     use cordis_core::Context;
     use cordis_integrity::{MlDsa65Keypair, TrustStore};
     use cordis_package_wasm::{WasmHostError, WasmPluginLoader, WasmPluginManifest, WasmTrustPolicy};
@@ -451,7 +482,7 @@ mod build_dev_doctor_presets {
     let cfg = mk_build_cfg(None, &src_dir, &out_wasm, sh_cmd(format!("cp '{}' '{}'", stub_wasm.display(), out_wasm.display())));
     let spec = resolve_plugin_builds(dir.path(), &[cfg], &BuildRunOptions::default()).unwrap().pop().unwrap();
     assert!(spec.id == "plugin-0" && spec.explicit_id.is_none());
-    assert!(build_single_plugin_with_signing(&spec, Some(Arc::new(kp.secret_key().clone()))).await.unwrap().signed);
+    assert!(build_single_plugin_with_signing_and_env(&spec, Some(Arc::new(kp.secret_key().clone())), None).await.unwrap().signed);
     let sig_path = cordis_package_wasm::wasm_signature_sidecar_path(&out_wasm);
     assert_eq!(cordis_package_wasm::decode_wasm_envelope(&std::fs::read(&sig_path).unwrap()).unwrap().body.plugin_name.as_deref(), Some("my_plug"));
 
@@ -476,7 +507,7 @@ mod build_dev_doctor_presets {
     for id_opt in [Some("custom-build-label"), None] {
       let c = mk_build_cfg(id_opt, &src_dir, &art_wasm, sh_cmd(format!("cp '{}' '{}'", stub_wasm.display(), art_wasm.display())));
       let s = resolve_plugin_builds(dir.path(), &[c], &BuildRunOptions::default()).unwrap().pop().unwrap();
-      assert!(build_single_plugin_with_signing(&s, Some(Arc::new(kp.secret_key().clone()))).await.unwrap().signed);
+      assert!(build_single_plugin_with_signing_and_env(&s, Some(Arc::new(kp.secret_key().clone())), None).await.unwrap().signed);
       let sp = cordis_package_wasm::wasm_signature_sidecar_path(&art_wasm);
       assert_eq!(cordis_package_wasm::decode_wasm_envelope(&std::fs::read(&sp).unwrap()).unwrap().body.plugin_name.as_deref(), Some("canonical-sidecar-name"));
       strict_loader
@@ -489,8 +520,8 @@ mod build_dev_doctor_presets {
 
   #[cfg(unix)]
   crate::common::mt_test!(dev_reloads_cordis_yml_build_specs_without_restart, async {
-    use cordis_cli::builder::run_dev_with_ready_and_shutdown_and_cli_env_and_output;
-    use cordis_cli::cli::{CliOutputOptions, DevOptions};
+    use cordis_cli::run_dev;
+    use cordis_cli::{CliOutputOptions, DevOptions};
     use std::time::Duration;
 
     let dir = TempDir::new("dev-reload-specs");
@@ -502,7 +533,7 @@ mod build_dev_doctor_presets {
     std::fs::write(&cfg_path, format!("- id: dyn-a\n  name: ./dist/a.wasm\n  source: plug-a\n  build: [sh, -c, \"mkdir -p dist && cp '{}' '{}'\"]\n", stub.display(), out_a.display())).unwrap();
 
     let env_opts = crate::common::no_env_opts();
-    let env_res = cordis_cli::cli::env::loader::load_cli_env_for_config_with_process_env(&cfg_path.to_string_lossy(), &env_opts, &BTreeMap::new()).unwrap();
+    let env_res = cordis_cli::load_cli_env_for_config(&cfg_path.to_string_lossy(), &env_opts, Some(&BTreeMap::new())).unwrap();
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let opts = DevOptions {
@@ -517,7 +548,7 @@ mod build_dev_doctor_presets {
       env: env_opts,
     };
     let dev_task = tokio::spawn(async move {
-      run_dev_with_ready_and_shutdown_and_cli_env_and_output(opts, &env_res, CliOutputOptions::default(), Some(ready_tx), async move {
+      run_dev(opts, cordis_cli::DevExec { cli_env: Some(&env_res), output: CliOutputOptions::default(), ready: Some(ready_tx), ..Default::default() }, async move {
         let _ = rx.await;
       })
       .await
@@ -555,7 +586,7 @@ mod build_dev_doctor_presets {
 
   #[test]
   fn dev_shortcuts_parsing_formatting_and_tty_gating() {
-    use cordis_cli::builder::{DevShortcut, browser_open_command, format_dev_shortcut_help, format_dev_urls, parse_dev_shortcut, should_enable_dev_shortcuts};
+    use cordis_cli::{DevShortcut, browser_open_command, format_dev_shortcut_help, format_dev_urls, parse_dev_shortcut, should_enable_dev_shortcuts};
 
     assert_eq!(parse_dev_shortcut("h\n"), Some(DevShortcut::Help));
     assert_eq!(parse_dev_shortcut("H"), Some(DevShortcut::Help));
@@ -592,8 +623,8 @@ mod build_dev_doctor_presets {
 
   #[cfg(unix)]
   crate::common::mt_test!(dev_shortcut_dispatch_rebuilds_and_quits_and_non_tty_falls_back_to_shutdown, async {
-    use cordis_cli::builder::{DevShortcut, run_dev_with_shortcuts_and_output, run_dev_with_shutdown_and_cli_env_and_output};
-    use cordis_cli::cli::{CliOutputOptions, DevOptions};
+    use cordis_cli::{CliOutputOptions, DevOptions};
+    use cordis_cli::{DevShortcut, run_dev};
     use std::time::Duration;
 
     let dir = TempDir::new("dev-shortcuts-dispatch");
@@ -604,7 +635,7 @@ mod build_dev_doctor_presets {
     std::fs::write(&cfg_path, format!("- id: sc-a\n  name: ./dist/a.wasm\n  source: plug-a\n  build: [sh, -c, \"mkdir -p dist && cp '{}' '{}'\"]\n", stub.display(), out_a.display())).unwrap();
 
     let env_opts = crate::common::no_env_opts();
-    let env_res = cordis_cli::cli::env::loader::load_cli_env_for_config_with_process_env(&cfg_path.to_string_lossy(), &env_opts, &BTreeMap::new()).unwrap();
+    let env_res = cordis_cli::load_cli_env_for_config(&cfg_path.to_string_lossy(), &env_opts, Some(&BTreeMap::new())).unwrap();
     let make_opts = || DevOptions {
       config: WorkerConfig { path: cfg_path.to_string_lossy().into_owned(), base_url: Some(dir.path().to_string_lossy().into_owned()), allow_unsigned_wasm: true, watch: true, ..Default::default() },
       build: BuildRunOptions::default(),
@@ -636,7 +667,9 @@ mod build_dev_doctor_presets {
     let (sc_tx, sc_rx) = tokio::sync::mpsc::channel(1);
     let opts1 = make_opts();
     let env1 = env_res.clone();
-    let dev_task = tokio::spawn(async move { run_dev_with_shortcuts_and_output(opts1, &env1, CliOutputOptions::default(), std::future::pending::<()>(), Some(sc_rx)).await });
+    let dev_task = tokio::spawn(async move {
+      run_dev(opts1, cordis_cli::DevExec { cli_env: Some(&env1), output: CliOutputOptions::default(), shortcut_rx: Some(sc_rx), ..Default::default() }, std::future::pending::<()>()).await
+    });
 
     sc_tx.send(DevShortcut::Help).await.unwrap();
     sc_tx.send(DevShortcut::ShowUrls).await.unwrap();
@@ -657,7 +690,7 @@ mod build_dev_doctor_presets {
     let opts2 = make_opts();
     let env2 = env_res.clone();
     let non_tty_task = tokio::spawn(async move {
-      run_dev_with_shutdown_and_cli_env_and_output(opts2, &env2, CliOutputOptions::default(), async move {
+      run_dev(opts2, cordis_cli::DevExec { cli_env: Some(&env2), output: CliOutputOptions::default(), ..Default::default() }, async move {
         let _ = sh_rx.await;
       })
       .await
@@ -1208,9 +1241,9 @@ print("OK")
   mod wit_templates {
     use std::path::{Path, PathBuf};
 
-    use cordis_cli::builder::{detect_plugin_toolchain, matches_source_watch_path_with_filters, preset_build_steps};
-    use cordis_cli::cli::scaffold::{BUILTIN_TEMPLATES, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT};
-    use cordis_cli::runtime::config::{PluginToolchain, SUPPORTED_WIT_WORLDS, validate_wit_world};
+    use cordis_cli::{BUILTIN_TEMPLATES, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT};
+    use cordis_cli::{PluginToolchain, SUPPORTED_WIT_WORLDS, validate_wit_world};
+    use cordis_cli::{detect_plugin_toolchain, matches_source_watch_path_with_filters, preset_build_steps};
 
     use crate::common::TempDir;
 
@@ -1449,8 +1482,8 @@ print("OK")
   #[cfg(unix)]
   #[tokio::test]
   async fn custom_build_filters_dangerous_env_keys_and_preserves_safe_vars() {
-    use cordis_cli::builder::{build_single_plugin_with_signing_and_env, resolve_plugin_builds};
-    use cordis_cli::runtime::decl_support::build_types::{BuildRunOptions, PluginBuildConfig};
+    use cordis_cli::{BuildRunOptions, PluginBuildConfig};
+    use cordis_cli::{build_single_plugin_with_signing_and_env, resolve_plugin_builds};
     use std::collections::BTreeMap;
 
     let dir = TempDir::new("custom-build-env-filter");
@@ -1550,10 +1583,10 @@ print("OK")
   #[cfg(unix)]
   #[tokio::test]
   async fn build_watch_builds_initially_and_exits_cleanly_on_shutdown() {
-    use cordis_cli::builder::run_build_with_shutdown_and_cli_env_and_output;
-    use cordis_cli::cli::env::loader::load_cli_env_for_config;
-    use cordis_cli::cli::{BuildOptions, CliOutputOptions};
-    use cordis_cli::runtime::decl_support::build_types::BuildRunOptions;
+    use cordis_cli::BuildRunOptions;
+    use cordis_cli::load_cli_env_for_config;
+    use cordis_cli::run_build;
+    use cordis_cli::{BuildOptions, CliOutputOptions};
 
     let dir = TempDir::new("build-watch-shutdown");
     let src_dir = dir.path().join("src");
@@ -1584,8 +1617,10 @@ print("OK")
       watch: true,
       run: false,
     };
-    let env = load_cli_env_for_config(&opts.path, &opts.env).unwrap();
-    let code = run_build_with_shutdown_and_cli_env_and_output(&opts, &env, None, &[], CliOutputOptions::default(), std::future::ready(())).await.expect("build --watch must exit cleanly on shutdown");
+    let env = load_cli_env_for_config(&opts.path, &opts.env, None).unwrap();
+    let code = run_build(&opts, cordis_cli::BuildExec { cli_env: Some(&env), output: CliOutputOptions::default(), ..Default::default() }, std::future::ready(()))
+      .await
+      .expect("build --watch must exit cleanly on shutdown");
     assert_eq!(code, 0);
     assert!(out_wasm.is_file());
   }
