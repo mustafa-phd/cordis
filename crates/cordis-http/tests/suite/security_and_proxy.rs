@@ -8,7 +8,6 @@ mod ssrf_and_security {
   use cordis_core::Context;
   use cordis_http::{
     DnsCacheConfig, FetchInit, Http, HttpConfig, HttpErrorCode, HttpTransport, NtexHttpTransport, NtexTransportConfig, RedirectMode, RequestConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, SsrfError,
-    handle_data_url,
   };
   use url::Url;
 
@@ -274,15 +273,11 @@ mod ssrf_and_security {
     for url in [file_url.as_str(), "data:text/plain;base64,SGVsbG8="] {
       assert_ssrf_blocked(&http_strict.request(url, RequestConfig::new()).await.expect_err(&format!("expected config-level SSRF rejection for {url}")));
     }
-    let blocked_init = make_fetch_init(|i| {
-      i.method = "GET".to_owned();
-      i.block_private_ips = true;
-    });
-    assert_ssrf_blocked(&handle_data_url(&Url::parse("data:text/plain,secret").unwrap(), &blocked_init).expect_err("direct handle_data_url must reject when block_private_ips=true"));
-    let file_err = http_default.get(&file_url).send().await.expect_err("file:// must be rejected even when block_private_ips=false");
-    assert_err_code(&file_err, HttpErrorCode::ConfigError);
-    assert!(file_err.message().contains("unsupported URL scheme"), "expected unsupported scheme error, got: {}", file_err.message());
-    assert_eq!(http_default.get("data:text/plain,allowed").send().await.expect("data: must succeed when block_private_ips=false").text().await.unwrap(), "allowed");
+    for url in [file_url.as_str(), "data:text/plain,allowed"] {
+      let err = http_default.get(url).send().await.expect_err(&format!("{url} must be rejected even when block_private_ips=false"));
+      assert_err_code(&err, HttpErrorCode::ConfigError);
+      assert!(err.message().contains("unsupported URL scheme"), "expected unsupported scheme error, got: {}", err.message());
+    }
   });
 
   http_test!(block_private_ips_rejects_redirects_to_file_and_data_schemes, {
@@ -963,7 +958,12 @@ mod proxy {
     let broken = base.extend(HttpConfig { base_url: Some("ftp://invalid.example".into()), ..HttpConfig::default() });
     let err = expect_err_code(broken.request("/path", RequestConfig::new()).await, HttpErrorCode::ConfigError);
     assert!(err.message().contains("base_url"));
-    let ok_resp = broken.request("data:text/plain,ok", RequestConfig::new().base_url("http://valid.example")).await.unwrap();
+    let srv = spawn_raw_server(|mut sock| async move {
+      let _ = read_http_request_head(&mut sock).await;
+      let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+    })
+    .await;
+    let ok_resp = broken.request("/ok", RequestConfig::new().base_url(srv.url())).await.unwrap();
     assert_eq!(ok_resp.text().await.unwrap(), "ok");
     assert!(HttpConfig::default().is_empty());
     assert!(!HttpConfig { timeout: Some(100), ..HttpConfig::default() }.is_empty());

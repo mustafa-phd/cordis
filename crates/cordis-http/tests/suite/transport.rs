@@ -215,9 +215,7 @@ mod streaming_and_lifecycle {
       expect_err_code(http.request("/redir", RequestConfig::new().redirect(RedirectMode::Follow).max_redirects(0)).await, HttpErrorCode::RedirectError);
       // 3. Without external listeners: RedirectMode::Follow succeeds when hops allowed
       assert_eq!(get_text(&http, "/redir").await, "default=true,hook=false");
-      // 4. Built-in data: URL handler still works when no external listeners are registered
-      assert_eq!(get_text(&http, "data:text/plain,fast-path-data").await, "fast-path-data");
-      // 5. Attaching an external http/fetch listener engages full cascade semantics
+      // 4. Attaching an external http/fetch listener engages full cascade semantics
       let hook_calls = Arc::new(AtomicUsize::new(0));
       let hook_calls_inner = Arc::clone(&hook_calls);
       let guard = ctx
@@ -536,7 +534,7 @@ mod streaming_and_lifecycle {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use cordis_http::{HttpConfig, HttpErrorCode, HttpFetchEvent, RedirectMode, RequestConfig, ResponseType, RetryConfig};
+    use cordis_http::{HttpConfig, HttpErrorCode, HttpFetchEvent, RedirectMode, RequestConfig, RetryConfig};
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
     use tokio::sync::Notify;
@@ -602,14 +600,13 @@ mod streaming_and_lifecycle {
           assert!(msg.contains(req_sub), "expected {req_sub} in {msg}");
         }
       }
-      // 4-5: decode-level deterministic errors (invalid JSON, unknown custom responseType)
-      for (rt, expected_code) in [(ResponseType::Json, HttpErrorCode::DecodeError), (ResponseType::Custom("unknown_decoder".into()), HttpErrorCode::ConfigError)] {
-        fetch_attempts.store(0, Ordering::SeqCst);
-        server_hits.store(0, Ordering::SeqCst);
-        let err = http.get(server.url_for("/bad-json")).response_type(rt).retry(retry_cfg.clone()).send_decoded().await.unwrap_err();
-        assert_eq!((err.code(), fetch_attempts.load(Ordering::SeqCst), server_hits.load(Ordering::SeqCst)), (Some(expected_code), 1, 1));
-        assert!(!err.to_string().is_empty());
-      }
+      // 4: decode-level deterministic error (invalid JSON) performs zero retries
+      fetch_attempts.store(0, Ordering::SeqCst);
+      server_hits.store(0, Ordering::SeqCst);
+      let resp = http.get(server.url_for("/bad-json")).retry(retry_cfg.clone()).send().await.unwrap();
+      let err = resp.json::<serde_json::Value>().await.unwrap_err();
+      assert_eq!((err.code(), fetch_attempts.load(Ordering::SeqCst), server_hits.load(Ordering::SeqCst)), (Some(HttpErrorCode::DecodeError), 1, 1));
+      assert!(!err.to_string().is_empty());
     });
 
     http_test!(credential_redaction_in_response_urls, {
@@ -910,32 +907,18 @@ mod streaming_and_lifecycle {
     use bytes::Bytes;
     use cordis_core::EventOptions;
     use cordis_http::{
-      DecodedValue, HeaderPatch, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent, HttpResponse, IpClass, RedirectAction, RedirectMode, RequestBody, ResolvedProxy, ResponseType,
-      RetryConfig, classify_ip, decode_percent_strict, from_postcard_bytes, handle_data_url, to_postcard_bytes, validate_http_config,
+      HeaderPatch, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent, HttpResponse, IpClass, RedirectAction, RedirectMode, RequestBody, ResolvedProxy, RetryConfig, classify_ip,
+      decode_percent_strict, from_postcard_bytes, to_postcard_bytes, validate_http_config,
     };
     use futures_util::stream;
     use tokio::io::AsyncWriteExt;
-    use url::Url;
 
-    http_test!(data_url_protocol_and_file_url_rejected, {
-      let (_ctx, http) = http_client(HttpConfig::default());
-      // data: base64
-      let b64 = http.get("data:text/plain;base64,SGVsbG8gV29ybGQ=").send_decoded().await.unwrap().into_text().unwrap();
-      assert_eq!(b64, "Hello World");
-      // data: percent-encoded
-      let pct = http.get("data:text/plain,hello%20cordis%21").send_decoded().await.unwrap().into_text().unwrap();
-      assert_eq!(pct, "hello cordis!");
-      // data: non-GET returns 405
-      let err_405 = http.post("data:text/plain,hi").body(RequestBody::empty()).send_decoded().await.unwrap_err();
-      assert_eq!(err_405.status(), Some(405));
-      // file: is rejected as an unsupported scheme
-      let file_err = expect_err_code(http.get("file:///hello.txt").send_decoded().await, HttpErrorCode::ConfigError);
-      assert!(file_err.message().contains("unsupported URL scheme"), "expected unsupported scheme error, got: {}", file_err.message());
-    });
-
-    http_test!(custom_decoder_and_http_fetch_interceptor, {
+    http_test!(non_http_schemes_rejected_and_http_fetch_interceptor, {
       let (ctx, http) = http_default();
-      // Register custom http/fetch handler
+      for raw in ["file:///hello.txt", "data:text/plain,hello"] {
+        let err = expect_err_code(http.get(raw).send().await, HttpErrorCode::ConfigError);
+        assert!(err.message().contains("unsupported URL scheme"), "expected unsupported scheme error for {raw}, got: {}", err.message());
+      }
       let _fetch_guard = ctx
         .events()
         .on_cascade_async::<HttpFetchEvent, _>(
@@ -943,22 +926,8 @@ mod streaming_and_lifecycle {
           EventOptions::prepend(),
         )
         .unwrap();
-      // Register custom decoder
-      let decoder_guard = http
-        .decoder("double", |resp| {
-          Box::pin(async move {
-            let text = resp.text().await?;
-            let n: i64 = text.trim().parse().unwrap_or(0);
-            DecodedValue::from_json(&(n * 2))
-          })
-        })
-        .unwrap();
-      let val: i64 = http.get("http://intercepted.local/num").response_type(ResponseType::Custom("double".into())).send_decoded().await.unwrap().into_json().unwrap();
-      assert_eq!(val, 42);
-      // Disposing decoder removes it
-      decoder_guard.dispose().await.unwrap();
-      let missing_err = http.get("http://intercepted.local/num").response_type(ResponseType::Custom("double".into())).send_decoded().await.unwrap_err();
-      assert!(missing_err.to_string().contains("Unknown responseType"));
+      let text = http.get("http://intercepted.local/num").send().await.unwrap().text().await.unwrap();
+      assert_eq!(text, "21");
     });
 
     #[test]
@@ -1069,68 +1038,8 @@ mod streaming_and_lifecycle {
       }
     }
 
-    http_test!(data_url_percent_encoding_fragments_and_limits, {
-      let (ctx, http) = http_default();
-      let get_init = make_fetch_init(|i| i.method = "GET".into());
-      for (raw, expected_msg) in [("data:text/plain,bad%2", "invalid percent-encoding: malformed percent-encoding"), ("data:text/plain,bad%ZZ", "invalid percent-encoding: malformed percent-encoding")]
-      {
-        let direct_err = handle_data_url(&Url::parse(raw).unwrap(), &get_init).expect_err(raw);
-        assert_eq!(direct_err.code(), Some(HttpErrorCode::DecodeError), "direct error code for {raw}");
-        assert_eq!(direct_err.message(), expected_msg, "direct error message for {raw}");
-        let http_err = http.get(raw).send().await.expect_err(raw);
-        assert_eq!(http_err.code(), Some(HttpErrorCode::DecodeError), "http error code for {raw}");
-        assert_eq!(http_err.message(), expected_msg, "http error message for {raw}");
-      }
-      // RFC 2397: percent-encoded data: URLs allow arbitrary non-UTF-8 octets on both GET and HEAD.
-      for (raw, expected) in [("data:text/plain,%FF", b"\xFF".as_slice()), ("data:application/octet-stream,%80%00%FE%FF", b"\x80\x00\xFE\xFF".as_slice())] {
-        let direct = handle_data_url(&Url::parse(raw).unwrap(), &get_init).unwrap().unwrap();
-        assert_eq!(direct.bytes().await.unwrap().as_ref(), expected, "direct raw bytes for {raw}");
-        let got = http.get(raw).send().await.unwrap();
-        assert_eq!(got.status, 200);
-        assert_eq!(got.bytes().await.unwrap().as_ref(), expected, "GET raw bytes for {raw}");
-        let head = http.request(raw, cordis_http::RequestConfig::new().method("HEAD")).await.unwrap();
-        assert_eq!(head.status, 200);
-        assert!(head.bytes().await.unwrap().is_empty(), "HEAD raw bytes must be empty for {raw}");
-      }
-      // RFC 3986: strip #fragment before splitting on ','.
-      assert_eq!(http.get("data:text/plain,hello#world").send().await.unwrap().text().await.unwrap(), "hello");
-      assert_eq!(http.get("data:text/plain;base64,SGVsbG8=#frag").send().await.unwrap().text().await.unwrap(), "Hello");
-      assert_eq!(http.get("data:text/plain,%23hash#frag").send().await.unwrap().text().await.unwrap(), "#hash");
-      let frag_comma_err = http.get("data:text/plain#a,b").send().await.expect_err("comma inside fragment must not satisfy missing comma");
-      assert_err_code(&frag_comma_err, HttpErrorCode::ConfigError);
-      assert!(frag_comma_err.message().contains("missing comma"), "unexpected message: {}", frag_comma_err.message());
-      assert_eq!(get_text(&http, "data:text/plain,caf%C3%A9%21").await, "café!");
-      // Enforce max_body_bytes for both base64 and percent-encoded data: URLs (GET and HEAD).
-      let b64_10 = "data:text/plain;base64,MDEyMzQ1Njc4OQ=="; // "0123456789" (10 bytes)
-      let pct_10 = "data:text/plain,0123456789";
-      let pct_esc_10 = "data:text/plain,%30%31%32%33%34%35%36%37%38%39";
-      for raw in [b64_10, pct_10, pct_esc_10] {
-        // Exactly at limit succeeds for GET and HEAD.
-        let ok_get = http.get(raw).max_body_bytes(10).send().await.unwrap();
-        assert_eq!(ok_get.text().await.unwrap(), "0123456789");
-        let ok_head = http.request(raw, cordis_http::RequestConfig::new().method("HEAD").max_body_bytes(10)).await.unwrap();
-        assert_eq!(ok_head.status, 200);
-        assert!(ok_head.bytes().await.unwrap().is_empty(), "HEAD on data: URL must not retain decoded body");
-        // Exceeding limit fails eagerly in send() and handle_data_url() for both GET and HEAD.
-        let err_get = http.get(raw).max_body_bytes(9).send().await.expect_err("oversized GET data: URL must fail");
-        assert_eq!(err_get.code(), Some(HttpErrorCode::DecodeError), "GET DecodeError for {raw}");
-        let err_head = http.request(raw, cordis_http::RequestConfig::new().method("HEAD").max_body_bytes(9)).await.expect_err("oversized HEAD data: URL must fail");
-        assert_eq!(err_head.code(), Some(HttpErrorCode::DecodeError), "HEAD DecodeError for {raw}");
-        let direct_head = handle_data_url(
-          &Url::parse(raw).unwrap(),
-          &make_fetch_init(|i| {
-            i.method = "HEAD".into();
-            i.max_body_bytes = Some(9);
-          }),
-        )
-        .expect_err("direct HEAD handle_data_url must enforce max_body_bytes");
-        assert_err_code(&direct_head, HttpErrorCode::DecodeError);
-      }
-      // HEAD still validates malformed base64 and malformed percent-encoding.
-      for bad in ["data:text/plain;base64,not!valid", "data:text/plain,bad%2"] {
-        let err = http.request(bad, cordis_http::RequestConfig::new().method("HEAD").max_body_bytes(100)).await.expect_err(bad);
-        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError), "HEAD malformed validation for {bad}");
-      }
+    #[test]
+    fn proxy_url_percent_encoding_validation() {
       for (raw, expected_msg) in [
         ("http://user%2:pass@127.0.0.1:8080", "invalid proxy username encoding: malformed percent-encoding"),
         ("http://user:pass%ZZ@127.0.0.1:8080", "invalid proxy password encoding: malformed percent-encoding"),
@@ -1141,8 +1050,7 @@ mod streaming_and_lifecycle {
         assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "proxy error code for {raw}");
         assert_eq!(err.message(), expected_msg, "proxy error message for {raw}");
       }
-      ctx.fiber().dispose().await.unwrap();
-    });
+    }
 
     http_test!(http_fetch_event_init_mutations_apply_end_to_end, {
       let origin = spawn_http_sync(|req| match req.path.as_str() {
@@ -1231,8 +1139,6 @@ mod streaming_and_lifecycle {
         Err(e) => e,
       };
       assert_err_code(&tight_http_err, HttpErrorCode::DecodeError);
-      let tight_data_err = http.get("data:text/plain,0123456789").send().await.expect_err("hook max_body_bytes=4 must reject 10-byte data: URL");
-      assert_err_code(&tight_data_err, HttpErrorCode::DecodeError);
       g_tight.dispose().await.unwrap();
       let g_loose = ctx
         .events()
@@ -1326,120 +1232,7 @@ mod streaming_and_lifecycle {
     });
   }
 
-  mod sse {
-    use crate::common::*;
-    use std::sync::Arc;
-
-    use cordis_http::SseEvent;
-    use futures_util::StreamExt;
-    use tokio::io::AsyncWriteExt;
-    use tokio::sync::Notify;
-
-    async fn write_sse_chunks(socket: &mut tokio::net::TcpStream, chunks: &[&[u8]]) {
-      for chunk in chunks {
-        if chunk.is_empty() {
-          continue;
-        }
-        let header = format!("{:x}\r\n", chunk.len());
-        let _ = socket.write_all(header.as_bytes()).await;
-        let _ = socket.write_all(chunk).await;
-        let _ = socket.write_all(b"\r\n").await;
-        let _ = socket.flush().await;
-        tokio::task::yield_now().await;
-      }
-    }
-
-    async fn send_chunked_sse(socket: &mut tokio::net::TcpStream, chunks: &[&[u8]]) {
-      let _ = socket.set_nodelay(true);
-      let _ = read_http_request_head(socket).await;
-      let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-      let _ = socket.write_all(head.as_bytes()).await;
-      write_sse_chunks(socket, chunks).await;
-      let _ = socket.write_all(b"0\r\n\r\n").await;
-      let _ = socket.shutdown().await;
-    }
-
-    http_test!(sse_stream_parses_bom_split_chunks_multiline_comments_ids_retry_and_mixed_line_endings, {
-      let advance = Arc::new(Notify::new());
-      let advance_srv = Arc::clone(&advance);
-      let srv = spawn_raw_server(move |mut socket| {
-        let advance = Arc::clone(&advance_srv);
-        async move {
-          let _ = socket.set_nodelay(true);
-          let _ = read_http_request_head(&mut socket).await;
-          let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-          let _ = socket.write_all(head.as_bytes()).await;
-          // Stage 1: BOM + comment + ignored empty-data event + Event 1
-          write_sse_chunks(
-            &mut socket,
-            &[
-              &[0xEF, 0xBB],
-              &[0xBF],
-              b": keep-alive comment\r\nevent: ignored_without_data\n\n",
-              b"event: update\r",
-              b"\nid: 42\r",
-              b"retry: 2500\ndata: first line\r\ndata:  leading-space-preserved\rdata:caf",
-              &[0xC3],
-              &[0xA9],
-              b"\r",
-              b"\n\r\n",
-            ],
-          )
-          .await;
-          advance.notified().await;
-          // Stage 2: Event 2 (invalid retry ignored, NUL id ignored)
-          write_sse_chunks(&mut socket, &[b"retry: 12ms\nretry: -5\nretry: \nid: bad\0id\ndata: {\"ok\":true}\n\n"]).await;
-          advance.notified().await;
-          // Stage 3: Event 3 (empty `data:`, empty `id:` clears last_event_id), Event 4, and dangling tail
-          write_sse_chunks(&mut socket, &[b"id:\ndata:\n\n", b"data\n\n", b"event: dangling\nid: 999\ndata: never-dispatched"]).await;
-          let _ = socket.write_all(b"0\r\n\r\n").await;
-          let _ = socket.shutdown().await;
-        }
-      })
-      .await;
-      let (_ctx, http) = http_with_base(srv.url());
-      let resp = http.get("/events").send().await.unwrap();
-      let mut stream = resp.sse();
-      let ev1 = stream.next().await.unwrap().unwrap();
-      assert_eq!(ev1, SseEvent { event: "update".into(), data: "first line\n leading-space-preserved\ncafé".into(), id: Some("42".into()), retry: Some(2500) });
-      assert_eq!(stream.last_event_id(), "42");
-      assert_eq!(stream.retry_ms(), Some(2500));
-      advance.notify_one();
-      let ev2 = stream.next().await.unwrap().unwrap();
-      assert_eq!(ev2.event, "message");
-      assert_eq!(ev2.data, "{\"ok\":true}");
-      assert_eq!(ev2.id.as_deref(), Some("42"), "id containing NUL must be ignored");
-      assert_eq!(ev2.retry, None, "invalid retry values must be ignored");
-      let parsed: serde_json::Value = ev2.json().unwrap();
-      assert_eq!(parsed["ok"], serde_json::json!(true));
-      assert_eq!(stream.last_event_id(), "42");
-      assert_eq!(stream.retry_ms(), Some(2500));
-      advance.notify_one();
-      let ev3 = stream.next().await.unwrap().unwrap();
-      assert_eq!(ev3, SseEvent { event: "message".into(), data: String::new(), id: None, retry: None });
-      assert_eq!(stream.last_event_id(), "");
-      let ev4 = stream.next().await.unwrap().unwrap();
-      assert_eq!(ev4, SseEvent { event: "message".into(), data: String::new(), id: None, retry: None });
-      assert!(stream.next().await.is_none(), "incomplete trailing event at EOF must be discarded");
-      assert_eq!(stream.last_event_id(), "", "uncommitted id at EOF must not update last_event_id");
-    });
-
-    http_test!(sse_stream_handles_single_byte_chunks_over_real_http, {
-      let srv = spawn_raw_server(|mut socket| async move {
-        let payload = b"\xEF\xBB\xBF:comment\r\nid: 1\r\ndata: hello\r\ndata: world\r\n\r\n";
-        let byte_slices: Vec<&[u8]> = payload.chunks(1).collect();
-        send_chunked_sse(&mut socket, &byte_slices).await;
-      })
-      .await;
-      let (_ctx, http) = http_with_base(srv.url());
-      let resp = http.get("/byte-by-byte").send().await.unwrap();
-      let mut stream = resp.sse_stream();
-      let ev = stream.next().await.unwrap().unwrap();
-      assert_eq!(ev, SseEvent { event: "message".into(), data: "hello\nworld".into(), id: Some("1".into()), retry: None });
-      assert_eq!(stream.last_event_id(), "1");
-      assert!(stream.next().await.is_none());
-    });
-  }
+  mod sse {}
 
   mod transport_async_close {
     use crate::common::*;
@@ -2016,18 +1809,12 @@ mod streaming_and_lifecycle {
         }
       }
       assert_eq!(lim_err.expect("must exceed max_body_bytes").code(), Some(HttpErrorCode::DecodeError));
-      // Streaming paths (HttpResponse::stream(), HttpResponse::sse_stream(), ResponseType::Stream) enforce declared Content-Length and drop abort guards on overflow.
+      // Streaming path (HttpResponse::stream()) enforces declared Content-Length and drops abort guards on overflow.
       use futures_util::StreamExt;
       let mut fixed_stream = http.request("/fixed", RequestConfig::new().max_body_bytes(5).signal(sig.clone()).timeout(5_000)).await.unwrap().stream();
       assert_eq!(fixed_stream.next().await.unwrap().unwrap_err().code(), Some(HttpErrorCode::DecodeError));
       assert!(fixed_stream.next().await.is_none());
       assert_eq!(sig.listener_count(), 0, "abort guard must be released when declared Content-Length fails in stream()");
-      let mut fixed_sse = http.request("/fixed", RequestConfig::new().max_body_bytes(5)).await.unwrap().sse_stream();
-      assert_eq!(fixed_sse.next().await.unwrap().unwrap_err().code(), Some(HttpErrorCode::DecodeError));
-      assert!(fixed_sse.next().await.is_none());
-      let mut rt_stream = http.get("/fixed").max_body_bytes(5).response_type(cordis_http::ResponseType::Stream).send_decoded().await.unwrap().into_stream().unwrap();
-      assert_eq!(rt_stream.next().await.unwrap().unwrap_err().code(), Some(HttpErrorCode::DecodeError));
-      assert!(rt_stream.next().await.is_none());
       let mut chunked_stream = http.request("/chunked", RequestConfig::new().max_body_bytes(6).signal(sig.clone()).timeout(5_000)).await.unwrap().stream();
       assert_eq!(sig.listener_count(), 0);
       let mut stream_lim_err = None;
@@ -3172,56 +2959,11 @@ mod hardening_and_perf {
   use std::time::Duration;
 
   use crate::common::*;
-  use cordis_http::{HttpErrorCode, SseLimits};
+  use cordis_http::HttpErrorCode;
+  #[cfg(feature = "compression")]
   use futures_util::StreamExt;
+  #[cfg(feature = "compression")]
   use tokio::io::AsyncWriteExt;
-
-  http_test!(sse_enforces_line_data_field_and_pending_buffer_caps, {
-    let server = spawn_raw_server(|mut sock| async move {
-      let mut leftover = Vec::new();
-      let Some((req_line, _, _)) = read_http_request(&mut sock, &mut leftover).await else {
-        return;
-      };
-      let path = req_line.split_whitespace().nth(1).unwrap_or("/");
-      let body = match path {
-        "/long-line" => format!("data: {}\n\n", "a".repeat(128)),
-        "/long-line-unterminated" => format!("data: {}", "b".repeat(128)),
-        "/long-data" => "data: 1234567890\ndata: 1234567890\ndata: 1234567890\n\n".to_owned(),
-        "/long-event" => format!("event: {}\ndata: ok\n\n", "e".repeat(24)),
-        "/long-id" => format!("id: {}\ndata: ok\n\n", "i".repeat(24)),
-        "/many-events" => "data: 1\n\ndata: 2\n\ndata: 3\n\ndata: 4\n\n".to_owned(),
-        _ => "data: ok\n\n".to_owned(),
-      };
-      let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-      let _ = sock.write_all(resp.as_bytes()).await;
-      let _ = sock.flush().await;
-    })
-    .await;
-    let (ctx, http) = http_default();
-    let limits = SseLimits { max_line_bytes: 64, max_event_bytes: 24, max_field_bytes: 16, max_pending_events: 2 };
-    for (path, expected_substr) in [
-      ("/long-line", "max_line_bytes"),
-      ("/long-line-unterminated", "max_line_bytes"),
-      ("/long-data", "max_event_bytes"),
-      ("/long-event", "max_field_bytes"),
-      ("/long-id", "max_field_bytes"),
-      ("/many-events", "max_pending_events"),
-    ] {
-      let mut sse = http.get(server.url_for(path)).send().await.unwrap().sse_with_limits(limits);
-      let mut saw_err = None;
-      while let Some(item) = sse.next().await {
-        if let Err(err) = item {
-          saw_err = Some(err);
-          break;
-        }
-      }
-      let err = saw_err.unwrap_or_else(|| panic!("expected DecodeError for {path}"));
-      assert_eq!(err.code(), Some(HttpErrorCode::DecodeError), "path={path}, err={err}");
-      assert!(err.message().contains(expected_substr), "path={path}, expected {expected_substr:?} in {err}");
-      assert!(sse.next().await.is_none(), "SSE stream for {path} must clear buffers and terminate after limit error");
-    }
-    ctx.fiber().dispose().await.unwrap();
-  });
 
   http_test!(#[cfg(feature = "compression")] current_thread compressed_response_streaming_does_not_block_concurrent_tokio_tasks, {
     let payload = prng_bytes(0x9e37_79b9_7f4a_7c15, 2 * 1024 * 1024, 0x3f);
