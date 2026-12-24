@@ -56,11 +56,7 @@ impl Drop for Html {
             push_non_empty(e, stack);
           }
         }
-        Html::Blocking(efb, _) => {
-          if let Some(e) = efb.as_mut() {
-            push_non_empty(e, stack);
-          }
-        }
+        Html::Blocking(Some(e), _) => push_non_empty(e, stack),
         _ => {}
       }
     }
@@ -99,11 +95,10 @@ pub fn raw(s: impl Into<Cow<'static, str>>) -> Html {
 
 pub fn style(css: impl Into<Cow<'static, str>>) -> Html {
   let css = css.into();
-  let esc = match escape_style(&css) {
+  h("style").child(Html::Raw(match escape_style(&css) {
     Cow::Borrowed(_) => css,
     Cow::Owned(s) => Cow::Owned(s),
-  };
-  h("style").child(Html::Raw(esc))
+  }))
 }
 
 pub fn fragment(items: impl IntoIterator<Item = impl Into<Html>>) -> Html {

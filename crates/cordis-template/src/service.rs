@@ -15,7 +15,7 @@ use crate::cache::{
 };
 use crate::compiler::TemplateCompiler;
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::ir::{CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostFn, HostRegistry, PropSchema, VmLimits, compute_template_hash};
+use crate::ir::{CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostFn, HostRegistry, VmLimits};
 use crate::render::{EvalCtx, RenderContext, ScopedComponents, TemplateStream, eval_to_string, render_stream};
 
 pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
@@ -170,21 +170,14 @@ impl TemplateService {
     lock::read(&self.cache).get_by_path(p)
   }
   pub fn register_template(&self, path: impl AsRef<Path>, source: &str) -> Result<CacheUpdateOutcome, TemplateError> {
-    self.compiler.check_source_size(source)?;
-    let norm = normalize_path(path.as_ref());
-    let hash = compute_template_hash(source, &PropSchema::new());
-    let existing = {
-      let cache = lock::read(&self.cache);
-      if let Some(outcome) = cache.lookup_unchanged(&norm, hash) {
-        return Ok(outcome);
-      }
-      cache.artifact_tpl(&hash)
-    };
-    let compiled = match existing {
-      Some(tpl) => tpl,
-      None => Arc::new(self.compiler.compile(source)?),
-    };
-    Ok(lock::write(&self.cache).commit_compiled(&norm, hash, compiled))
+    TemplateCache::compile_and_commit_with(
+      &mut (),
+      &self.compiler,
+      path.as_ref(),
+      source,
+      |_, norm, hash| lock::read(&self.cache).lookup_for_compile(norm, hash),
+      |_, norm, hash, tpl| lock::write(&self.cache).commit_compiled(norm, hash, tpl),
+    )
   }
   pub fn register_host_fn<F: Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static>(&self, name: impl Into<String>, f: F) {
     let (name, func): (String, HostFn) = (name.into(), Arc::new(f));

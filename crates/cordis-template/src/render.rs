@@ -18,10 +18,10 @@ use cordis_ssr::{
 use futures_util::{future::BoxFuture, stream::Stream};
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::eval::{EvalEnv, InlineMap, LoopFrame, Props, STR_CMP_CHUNK, VmBudget, charge_extra, eval_expr, push_i64, run_frontmatter};
+use crate::eval::{EvalEnv, InlineMap, LoopFrame, Props, STR_CMP_CHUNK, VmBudget, charge_extra, eval_expr, run_frontmatter};
 use crate::ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_SLOT, EscapeContext, HostRegistry, IrOp, PropArg, SanitizedAttrKind, VmLimits};
 
-pub(crate) type ScopeMap = HashMap<Arc<str>, (Arc<Path>, Arc<CompiledTemplate>)>;
+type ScopeMap = HashMap<Arc<str>, (Arc<Path>, Arc<CompiledTemplate>)>;
 pub(crate) type ScopedByPath = HashMap<Arc<Path>, ScopeMap>;
 
 #[derive(Clone, Default)]
@@ -155,25 +155,28 @@ pub(crate) fn classify_html_attr(name: &str) -> AttrPolicy {
   }
 }
 
-pub(crate) fn write_sanitized_attr_value(val: &str, kind: SanitizedAttrKind, out: &mut String) {
-  let mut emit = |seg: &str| -> Result<(), std::convert::Infallible> {
-    write_escaped_attr(seg, out);
-    Ok(())
-  };
-  let _ = match kind {
-    SanitizedAttrKind::Url => visit_sanitized_url_attr(val, &mut emit),
-    SanitizedAttrKind::Srcset => visit_sanitized_srcset_attr(val, &mut emit),
-  };
+fn visit_sanitized<E>(kind: SanitizedAttrKind, val: &str, emit: &mut impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
+  match kind {
+    SanitizedAttrKind::Url => visit_sanitized_url_attr(val, emit),
+    SanitizedAttrKind::Srcset => visit_sanitized_srcset_attr(val, emit),
+  }
 }
 
-fn write_sanitized_charged(s: &str, srcset: bool, precharged: usize, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec<Seg>) -> Result<(), TemplateError> {
+pub(crate) fn write_sanitized_attr_value(val: &str, kind: SanitizedAttrKind, out: &mut String) {
+  let _ = visit_sanitized::<std::convert::Infallible>(kind, val, &mut |seg| {
+    write_escaped_attr(seg, out);
+    Ok(())
+  });
+}
+
+fn write_sanitized_charged(s: &str, kind: SanitizedAttrKind, precharged: usize, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec<Seg>) -> Result<(), TemplateError> {
   if s.is_empty() {
     return Ok(());
   }
   budget.charge_fuel(s.len().div_ceil(STR_CMP_CHUNK) as u64, sp)?;
   let buf = out_buf(segs);
   let (before, mut credit) = (buf.len(), precharged);
-  let mut emit = |seg: &str| -> Result<(), TemplateError> {
+  let res = visit_sanitized(kind, s, &mut |seg| {
     if seg.len() > credit && seg.len() - credit > budget.remaining_alloc() {
       return budget.charge_alloc(seg.len() - credit, sp);
     }
@@ -187,8 +190,7 @@ fn write_sanitized_charged(s: &str, srcset: bool, precharged: usize, budget: &mu
       credit -= written;
     }
     Ok(())
-  };
-  let res = if srcset { visit_sanitized_srcset_attr(s, &mut emit) } else { visit_sanitized_url_attr(s, &mut emit) };
+  });
   if res.is_err() {
     buf.truncate(before);
   }
@@ -211,7 +213,9 @@ fn write_str_mode(s: &str, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec
         }
       })
     }
-    WriteMode::Escaped(ctx @ (EscapeContext::UrlAttr | EscapeContext::SrcsetAttr)) => write_sanitized_charged(s, ctx == EscapeContext::SrcsetAttr, precharged, budget, sp, segs),
+    WriteMode::Escaped(ctx @ (EscapeContext::UrlAttr | EscapeContext::SrcsetAttr)) => {
+      write_sanitized_charged(s, if ctx == EscapeContext::SrcsetAttr { SanitizedAttrKind::Srcset } else { SanitizedAttrKind::Url }, precharged, budget, sp, segs)
+    }
     WriteMode::Raw => Ok(()),
   }
 }
@@ -226,8 +230,7 @@ fn write_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, segs: &mu
     }
     TemplateValue::Null => Ok(()),
     TemplateValue::Bool(b) => write_str_mode(if *b { "true" } else { "false" }, budget, sp, segs, mode, 0),
-    TemplateValue::Int(n) => write_charged(if quote { 3 } else { 1 }, 0, quote, budget, sp, segs, |buf| push_i64(buf, *n)),
-    TemplateValue::Float(_) => write_charged(if quote { 3 } else { 1 }, 0, quote, budget, sp, segs, |buf| {
+    TemplateValue::Int(_) | TemplateValue::Float(_) => write_charged(if quote { 3 } else { 1 }, 0, quote, budget, sp, segs, |buf| {
       let _ = write!(buf, "{v}");
     }),
     TemplateValue::String(s) => write_str_mode(s, budget, sp, segs, mode, 0),
@@ -300,45 +303,20 @@ struct EvalFrame<'a> {
   slots: Option<&'a SlotScope<'a>>,
 }
 
-const INLINE_SLOTS_CAP: usize = 4;
-type SlotEntry<'a> = (&'a str, &'a [IrOp], RefCell<SlotState>);
-
-#[allow(clippy::large_enum_variant)]
-enum SlotStates<'a> {
-  Single(SlotEntry<'a>),
-  Inline { entries: [Option<SlotEntry<'a>>; INLINE_SLOTS_CAP], len: usize },
-  Map(HashMap<&'a str, (&'a [IrOp], RefCell<SlotState>)>),
-}
-
 struct SlotScope<'a> {
-  states: SlotStates<'a>,
+  states: InlineMap<'a, (&'a [IrOp], RefCell<SlotState>), 4>,
   parent: EvalFrame<'a>,
 }
 impl<'a> SlotScope<'a> {
   fn new(slots: &'a BTreeMap<String, Vec<IrOp>>, parent: EvalFrame<'a>) -> Self {
-    let states = if slots.len() == 1
-      && let Some((k, ops)) = slots.iter().next()
-    {
-      SlotStates::Single((k.as_str(), ops.as_slice(), RefCell::new(SlotState::Unrendered)))
-    } else if slots.len() <= INLINE_SLOTS_CAP {
-      let mut entries: [Option<SlotEntry<'a>>; INLINE_SLOTS_CAP] = [const { None }; INLINE_SLOTS_CAP];
-      let mut len = 0;
-      for (k, ops) in slots {
-        entries[len] = Some((k.as_str(), ops.as_slice(), RefCell::new(SlotState::Unrendered)));
-        len += 1;
-      }
-      SlotStates::Inline { entries, len }
-    } else {
-      SlotStates::Map(slots.iter().map(|(k, ops)| (k.as_str(), (ops.as_slice(), RefCell::new(SlotState::Unrendered)))).collect())
-    };
+    let mut states = InlineMap::new();
+    for (k, ops) in slots {
+      states.insert(k.as_str(), (ops.as_slice(), RefCell::new(SlotState::Unrendered)));
+    }
     Self { states, parent }
   }
   fn get(&self, key: &str) -> Option<(&'a [IrOp], &RefCell<SlotState>)> {
-    match &self.states {
-      SlotStates::Single((k, ops, cell)) => (*k == key).then_some((*ops, cell)),
-      SlotStates::Inline { entries, len } => entries[..*len].iter().flatten().find_map(|(k, ops, cell)| (*k == key).then_some((*ops, cell))),
-      SlotStates::Map(m) => m.get(key).map(|(ops, cell)| (*ops, cell)),
-    }
+    self.states.get(key).map(|(ops, cell)| (*ops, cell))
   }
 }
 
@@ -442,14 +420,13 @@ impl Eval<'_> {
           out_buf(out.segs).push_str(h);
         }
         IrOp::StaticHtml(_) => {}
-        IrOp::TextExpr { expr, span, context } => {
-          let mode = if self.raw_attr_mode { WriteMode::Raw } else { WriteMode::Escaped(*context) };
+        IrOp::TextExpr { expr, span, .. } | IrOp::RawExpr { expr, span } => {
           let val = eval_expr(expr, env, frames, self.ctx.hosts, self.budget, *span)?;
+          let mode = match op {
+            IrOp::TextExpr { context, .. } if !self.raw_attr_mode => WriteMode::Escaped(*context),
+            _ => WriteMode::Raw,
+          };
           write_val(val.as_ref(), self.budget, *span, out.segs, mode)?;
-        }
-        IrOp::RawExpr { expr, span } => {
-          let val = eval_expr(expr, env, frames, self.ctx.hosts, self.budget, *span)?;
-          write_val(val.as_ref(), self.budget, *span, out.segs, WriteMode::Raw)?;
         }
         IrOp::SanitizedAttr { kind, parts, span } => {
           let ctx = if *kind == SanitizedAttrKind::Url { EscapeContext::UrlAttr } else { EscapeContext::SrcsetAttr };
@@ -565,19 +542,15 @@ impl Eval<'_> {
             .or_else(|| allow_flat.then(|| self.ctx.components.get(name).map(|dt| (self.ctx.scoped_components.and_then(|s| s.resolve_fallback_path(name, &dt.hash)), dt.as_ref()))).flatten())
             .ok_or_else(|| TemplateError::Render(format!("component `<{name}>` is not registered")))?;
           let slot_scope = (!cs.is_empty()).then(|| SlotScope::new(cs, frame));
-          if props.is_empty() {
-            self.eval_child(child, child_path, Props::Empty, slot_scope.as_ref(), out)?;
-          } else {
-            let mut cp = InlineMap::new();
-            for (k, v) in props {
-              let val = match v {
-                PropArg::Static(s) => Cow::Borrowed(s),
-                PropArg::Expr { expr, span } => eval_expr(expr, env, frames, self.ctx.hosts, self.budget, *span)?,
-              };
-              cp.insert(k.as_str(), val);
-            }
-            self.eval_child(child, child_path, cp.as_props(), slot_scope.as_ref(), out)?;
+          let mut cp = InlineMap::new();
+          for (k, v) in props {
+            let val = match v {
+              PropArg::Static(s) => Cow::Borrowed(s),
+              PropArg::Expr { expr, span } => eval_expr(expr, env, frames, self.ctx.hosts, self.budget, *span)?,
+            };
+            cp.insert(k.as_str(), val);
           }
+          self.eval_child(child, child_path, if props.is_empty() { Props::Empty } else { cp.as_props() }, slot_scope.as_ref(), out)?;
         }
       }
     }
@@ -608,40 +581,29 @@ impl SlotErrorStore {
       g.push(err);
     }
   }
-  fn take_matching(&self, msg: &str) -> Option<TemplateError> {
+  fn take_first(&self, pred: impl Fn(&TemplateError) -> bool) -> Option<TemplateError> {
     let mut g = lock::lock(&self.errors);
-    let idx = g.iter().position(|e| e.to_string() == msg)?;
-    Some(g.remove(idx))
+    g.iter().position(pred).map(|i| g.remove(i))
+  }
+  fn take_matching(&self, msg: &str) -> Option<TemplateError> {
+    self.take_first(|e| e.to_string() == msg)
   }
   fn take_cancelled(&self) -> Option<TemplateError> {
-    if !self.cancelled.load(AtomicOrdering::Acquire) {
-      return None;
-    }
-    let mut g = lock::lock(&self.errors);
-    if let Some(idx) = g.iter().position(|e| matches!(e, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })) {
-      Some(g.remove(idx))
-    } else {
-      Some(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()))
-    }
+    self
+      .cancelled
+      .load(AtomicOrdering::Acquire)
+      .then(|| self.take_first(|e| matches!(e, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })).unwrap_or_else(|| TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())))
   }
 }
 
 fn take_cancel_error(cancel: Option<&Arc<AtomicBool>>, slot_errors: Option<&SlotErrorStore>) -> Option<TemplateError> {
-  if let Some(err) = slot_errors.and_then(SlotErrorStore::take_cancelled) {
-    return Some(err);
-  }
-  is_cancelled(cancel).then(|| TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()))
+  slot_errors.and_then(SlotErrorStore::take_cancelled).or_else(|| is_cancelled(cancel).then(|| TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())))
 }
 
 fn poll_cancellable<T>(cancel: Option<&Arc<AtomicBool>>, slot_errors: Option<&SlotErrorStore>, poll_inner: impl FnOnce() -> Poll<T>) -> Result<Poll<T>, TemplateError> {
-  if let Some(err) = take_cancel_error(cancel, slot_errors) {
-    return Err(err);
-  }
+  take_cancel_error(cancel, slot_errors).map_or(Ok(()), Err)?;
   let poll = poll_inner();
-  if let Some(err) = take_cancel_error(cancel, slot_errors) {
-    return Err(err);
-  }
-  Ok(poll)
+  take_cancel_error(cancel, slot_errors).map_or(Ok(poll), Err)
 }
 
 pub struct TemplateStream {
@@ -666,7 +628,8 @@ impl TemplateStream {
     self.permit = Some(permit);
     self
   }
-  fn clear_permit(&mut self) {
+  fn finish(&mut self) {
+    self.inner = None;
     #[cfg(not(target_arch = "wasm32"))]
     {
       self.permit = None;
@@ -678,19 +641,17 @@ impl Stream for TemplateStream {
   fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
     let this = self.get_mut();
     let Some(inner) = this.inner.as_mut() else {
-      this.clear_permit();
+      this.finish();
       return Poll::Ready(None);
     };
     match poll_cancellable(this.cancel.as_ref(), this.slot_errors.as_ref(), || Pin::new(inner).poll_next(cx)) {
       Err(err) => {
-        this.inner = None;
-        this.clear_permit();
+        this.finish();
         Poll::Ready(Some(Err(err)))
       }
       Ok(Poll::Ready(Some(r))) => Poll::Ready(Some(r.map_err(|e| map_ssr_err_with_slot(e, this.slot_errors.as_ref())))),
       Ok(Poll::Ready(None)) => {
-        this.inner = None;
-        this.clear_permit();
+        this.finish();
         Poll::Ready(None)
       }
       Ok(Poll::Pending) => Poll::Pending,
@@ -767,13 +728,10 @@ pub(crate) fn render_to_ssr_html_inner(
             }
             SsrError::Deferred(msg)
           };
-          if is_cancelled(cancel.as_ref()) {
-            return Err(record_err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())));
-          }
+          let check_cancel = || (!is_cancelled(cancel.as_ref())).then_some(()).ok_or_else(|| record_err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())));
+          check_cancel()?;
           let res = prod().await;
-          if is_cancelled(cancel.as_ref()) {
-            return Err(record_err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())));
-          }
+          check_cancel()?;
           res.map(raw).map_err(record_err)
         });
         let (loading, err_fb) = fb.filter(|f| !f.is_empty()).map_or((Html::Empty, None), |s| (if include_loading { raw(s.to_string()) } else { Html::Empty }, Some(raw(s.to_string()))));

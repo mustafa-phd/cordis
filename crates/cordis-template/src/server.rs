@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use cordis_core::{Context as CordisContext, Scoped};
 use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, RouteOptions, RoutePath, Server, ServerError};
-use cordis_ssr::{RenderOptions, TemplateValue, render_stream_with_options};
+use cordis_ssr::{RenderOptions, TemplateValue, prepare_stream_with_options};
 use futures_util::stream::Stream;
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -106,7 +106,8 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
         let slot_errors = SlotErrorStore::default();
         let slot_errors_bg = slot_errors.clone();
         let (html, opts, permit) = render_mounted(t, resolved, permit, &cancel, move |tpl, rc| render_to_ssr_html_inner(tpl, &props, rc, true, Some(&slot_errors_bg))).await?;
-        opts.apply_response_headers(
+        let prepared = prepare_stream_with_options(html, opts).await.map_err(|err| ServerError::internal(err.to_string()))?;
+        prepared.apply_response_headers(
           |s| {
             res.status(s);
           },
@@ -118,7 +119,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
             res.append_header(k, v);
           },
         );
-        let tpl_stream = TemplateStream::new(render_stream_with_options(html, opts), Some(cancel), slot_errors);
+        let tpl_stream = TemplateStream::new(prepared.into_stream(), Some(cancel), slot_errors);
         res.native_stream(Box::pin(GuardedTemplateStream { stream: tpl_stream, guard, permit: Some(permit) }));
       } else {
         let (html, opts, _permit) = render_mounted(t, resolved, permit, &cancel, move |tpl, rc| render_to_string(tpl, &props, rc)).await?;

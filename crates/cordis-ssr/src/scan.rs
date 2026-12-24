@@ -212,20 +212,16 @@ fn scan_gt_state(b: &[u8], mut step_gt: impl FnMut(&[u8]) -> bool) -> Option<usi
   None
 }
 
-fn scan_html_comment(src: &str) -> Option<usize> {
-  let mut st = CommentState::default();
-  scan_gt_state(src.strip_prefix("<!--")?.as_bytes(), |seg| {
-    st.step(seg);
-    st.on_gt()
-  })
-  .map(|n| 4 + n)
-}
-
 /// Scans an HTML markup declaration (`<!...>` or `<?...>`, including comments and CDATA) starting at `<`.
 pub fn scan_markup_decl(src: &str) -> Option<usize> {
   let r = src.strip_prefix('<')?;
-  if r.starts_with("!--") {
-    scan_html_comment(src)
+  if let Some(after) = r.strip_prefix("!--") {
+    let mut st = CommentState::default();
+    scan_gt_state(after.as_bytes(), |seg| {
+      st.step(seg);
+      st.on_gt()
+    })
+    .map(|n| 4 + n)
   } else if let Some(after) = r.strip_prefix("![CDATA[") {
     let mut st = CdataState(0);
     scan_gt_state(after.as_bytes(), |seg| {
@@ -392,16 +388,12 @@ pub fn scan_html_attr_with<'a>(src: &'a str, start: usize, end: usize, mut on_br
     return Ok(None);
   }
   let (name, after_name) = (&src[start..p], p);
-  while p < end && bytes[p].is_ascii_whitespace() {
-    p += 1;
-  }
+  let skip_ws = |i: usize| i + bytes[i..end].iter().take_while(|b| b.is_ascii_whitespace()).count();
+  p = skip_ws(p);
   if p >= end || bytes[p] != b'=' {
     return Ok(Some(HtmlAttr { name, after_name, val: None, next: after_name }));
   }
-  p += 1;
-  while p < end && bytes[p].is_ascii_whitespace() {
-    p += 1;
-  }
+  p = skip_ws(p + 1);
   if p >= end {
     return Err(AttrScanError::MissingValue(p));
   }

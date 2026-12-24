@@ -149,7 +149,6 @@ struct JsonTemplateValue<'a>(&'a TemplateValue, usize);
 #[cfg(feature = "json")]
 impl Serialize for JsonTemplateValue<'_> {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    use serde::ser::{SerializeMap as _, SerializeSeq as _};
     match self.0 {
       TemplateValue::Null => s.serialize_unit(),
       TemplateValue::Bool(b) => s.serialize_bool(*b),
@@ -158,20 +157,8 @@ impl Serialize for JsonTemplateValue<'_> {
       TemplateValue::Float(_) => s.serialize_unit(),
       TemplateValue::String(v) => s.serialize_str(v),
       TemplateValue::List(_) | TemplateValue::Map(_) if self.1 >= DEFAULT_MAX_JSON_DEPTH => s.serialize_unit(),
-      TemplateValue::List(xs) => {
-        let mut seq = s.serialize_seq(Some(xs.len()))?;
-        for x in xs {
-          seq.serialize_element(&JsonTemplateValue(x, self.1 + 1))?;
-        }
-        seq.end()
-      }
-      TemplateValue::Map(m) => {
-        let mut map = s.serialize_map(Some(m.len()))?;
-        for (k, v) in m {
-          map.serialize_entry(k, &JsonTemplateValue(v, self.1 + 1))?;
-        }
-        map.end()
-      }
+      TemplateValue::List(xs) => s.collect_seq(xs.iter().map(|x| JsonTemplateValue(x, self.1 + 1))),
+      TemplateValue::Map(m) => s.collect_map(m.iter().map(|(k, v)| (k, JsonTemplateValue(v, self.1 + 1)))),
     }
   }
 }

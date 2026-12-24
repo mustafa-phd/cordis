@@ -750,8 +750,8 @@ fn island_props_round_trip_and_attr_escaping() {
 async fn island_runtime_streaming_dedupe_and_escaped_csp_nonce() {
   let make_page = || doc([h("title").text("Nonce")], [make_island("First", Some(ClientDirective::Load)), make_island("Second", Some(ClientDirective::Visible(None)))]);
   let make_async = || doc([h("title").text("Async")], [make_island("First", Some(ClientDirective::Load)), suspense("loading", async { make_island("Second", Some(ClientDirective::Idle)) })]);
-  let nonce = "n\"1<2>&'3";
-  let expected_open = "<script nonce=\"n&quot;1&lt;2&gt;&amp;&#39;3\">if(!customElements.get('cordis-island'))";
+  let nonce = "n\"1<2>&3";
+  let expected_open = "<script nonce=\"n&quot;1&lt;2&gt;&amp;3\">if(!customElements.get('cordis-island'))";
 
   let sync_html = render_to_string_with_options(make_page(), &RenderOptions::new().with_nonce(nonce)).await.unwrap();
   assert_eq!(sync_html.matches(ISLAND_RUNTIME_MARKER).count(), 1);
@@ -1607,8 +1607,8 @@ async fn streaming_template_scan_blocks_empty_comment_script_esc_split_prefix_an
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn in_order_streaming_defers_island_runtime_until_final_chunk() {
-  let nonce = "io\"n<1>&'2";
-  let expected_open = "<script nonce=\"io&quot;n&lt;1&gt;&amp;&#39;2\">if(!customElements.get('cordis-island'))";
+  let nonce = "io\"n<1>&2";
+  let expected_open = "<script nonce=\"io&quot;n&lt;1&gt;&amp;2\">if(!customElements.get('cordis-island'))";
 
   // Multi-chunk InOrder: chunk 1 has an island, chunk 2 resolves another island with children.
   // Runtime must NOT appear in chunk 1; it must appear once in the final chunk before </body></html>.
@@ -3204,4 +3204,47 @@ async fn nested_ooo_suspense_foreign_content_placeholders() {
   let child_chunk = next_ok(&mut stream).await;
   assert!(child_chunk.contains("<template id=\"cordis-c-1\" data-cordis-c=\"1\"><ellipse></ellipse></template><script>$cordisRC(1)</script>"));
   assert!(stream.next().await.is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn malformed_csp_nonces_rejected_under_both_policies_across_render_paths() {
+  let bad_nonces = ["", " ", "bad nonce", "bad'nonce", "bad;nonce", "bad\tnonce", "bad\nnonce", "bad\x00nonce", "bad\x7fnonce"];
+  for policy in [NoncePolicy::PerRequest, NoncePolicy::Disabled] {
+    for bad in bad_nonces {
+      let opts = RenderOptions::new().with_nonce_policy(policy).with_nonce(bad);
+      let buffered = render_to_string_with_options(doc([h("title").text("Bad")], [make_island("App", Some(ClientDirective::Load))]), &opts).await;
+      assert!(matches!(buffered, Err(SsrError::Deferred(_))), "buffered island must reject {bad:?} under {policy:?}, got {buffered:?}");
+
+      let mut ooo = render_stream_with_options(doc([h("title").text("Bad")], [suspense("loading", async { h("p").text("done") })]), opts.clone());
+      let first = ooo.next().await.expect("error chunk");
+      assert!(matches!(first, Err(SsrError::Deferred(_))), "ooo stream must reject {bad:?} under {policy:?}, got {first:?}");
+
+      let prep = prepare_stream_with_options(doc([h("title").text("Bad")], [suspense("loading", async { h("p").text("done") })]), opts.clone()).await;
+      assert!(matches!(prep, Err(SsrError::Deferred(_))), "prepare_stream must reject {bad:?} under {policy:?}, got {:?}", prep.err());
+
+      let mut in_order = render_stream_with_options(doc([h("title").text("Bad")], [make_island("App", Some(ClientDirective::Load))]), opts.with_streaming_mode(StreamingMode::InOrder));
+      let first_io = in_order.next().await.expect("error chunk");
+      assert!(matches!(first_io, Err(SsrError::Deferred(_))), "in-order stream must reject {bad:?} under {policy:?}, got {first_io:?}");
+    }
+  }
+
+  let valid = "valid_Nonce-123";
+  for policy in [NoncePolicy::PerRequest, NoncePolicy::Disabled] {
+    let opts = RenderOptions::new().with_nonce_policy(policy).with_nonce(valid);
+    let mut csp = None;
+    opts.apply_response_headers(
+      |_| {},
+      |_| false,
+      |k, v| {
+        if k == "content-security-policy" {
+          csp = Some(v.to_owned());
+        }
+      },
+      |_, _| {},
+    );
+    assert_eq!(csp.as_deref(), Some("script-src 'nonce-valid_Nonce-123'"));
+    let html = render_to_string_with_options(doc([h("title").text("Ok")], [make_island("App", Some(ClientDirective::Load))]), &opts).await.unwrap();
+    assert!(html.contains("<script nonce=\"valid_Nonce-123\">"));
+  }
 }

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::{ArcSwap, Guard};
@@ -25,33 +25,14 @@ fn classify_levels(cfg: &ExporterConfig) -> LevelRule {
 type Entry = (u64, Arc<dyn Exporter>, ExporterConfig, LevelRule, Arc<(AtomicU64, AtomicU64)>);
 type RegistryMeta = (u64, Option<u64>);
 
-const FAST_EXACT_BIT: u32 = 1 << 16;
-const FAST_CAN_OVERRIDE_BIT: u32 = 1 << 17;
-
 const fn max_non_off(a: u8, b: u8) -> u8 {
-  match (a == u8::MAX, b == u8::MAX) {
-    (true, true) => u8::MAX,
-    (true, false) => b,
-    (false, true) => a,
-    (false, false) => {
-      if a >= b {
-        a
-      } else {
-        b
-      }
-    }
+  if a == u8::MAX {
+    b
+  } else if b == u8::MAX || a >= b {
+    a
+  } else {
+    b
   }
-}
-
-const fn pack_fast(max_level: u8, exact_level: Option<u8>, can_override: bool) -> u32 {
-  let mut bits = max_level as u32;
-  if let Some(exact) = exact_level {
-    bits |= ((exact as u32) << 8) | FAST_EXACT_BIT;
-  }
-  if can_override {
-    bits |= FAST_CAN_OVERRIDE_BIT;
-  }
-  bits
 }
 
 #[derive(Clone)]
@@ -75,55 +56,24 @@ impl DispatchSnapshot {
     level_allows(limit, level)
   }
 }
-fn compute_fast_level(snap: &DispatchSnapshot) -> u32 {
+fn compute_max_level(snap: &DispatchSnapshot) -> u8 {
   if snap.exporters.is_empty() {
-    return pack_fast(u8::MAX, Some(u8::MAX), false);
+    return u8::MAX;
   }
   let info = LoggerLevel::Info.as_u8();
-  let (env_uniform, env_max, env_can_override) = match snap.env_filter.as_ref() {
-    None => (Some(info), info, true),
-    Some(f) => {
-      let mut m = f.default_level().unwrap_or(info);
-      for (_, lvl) in f.targets() {
-        m = max_non_off(m, lvl);
-      }
-      let uniform = (f.targets_len() == 0).then_some(f.default_level().unwrap_or(info));
-      (uniform, m, f.default_level().is_none())
-    }
-  };
-  let mut max_lvl = u8::MAX;
-  let mut exact: Option<u8> = Some(u8::MAX);
-  let mut can_override = false;
-  for (_, _, cfg, rule, _) in &snap.exporters {
-    match *rule {
-      LevelRule::Static(l) => {
-        max_lvl = max_non_off(max_lvl, l);
-        exact = exact.map(|e| max_non_off(e, l));
-      }
-      LevelRule::Fallback => {
-        max_lvl = max_non_off(max_lvl, env_max);
-        exact = exact.zip(env_uniform).map(|(e, u)| max_non_off(e, u));
-        can_override |= env_can_override;
-      }
-      LevelRule::Dynamic => {
-        exact = None;
-        if let Some(map) = cfg.levels.as_ref() {
-          for &lvl in map.values() {
-            max_lvl = max_non_off(max_lvl, lvl);
-          }
-          if !map.contains_key("default") {
-            max_lvl = max_non_off(max_lvl, env_max);
-            can_override |= env_can_override;
-          }
-        }
-      }
-    }
-  }
-  pack_fast(max_lvl, exact, can_override)
+  let env_max = snap.env_filter.as_ref().map_or(info, |f| f.targets().fold(f.default_level().unwrap_or(info), |m, (_, l)| max_non_off(m, l)));
+  snap.exporters.iter().fold(u8::MAX, |max_lvl, (_, _, cfg, rule, _)| match *rule {
+    LevelRule::Static(l) => max_non_off(max_lvl, l),
+    LevelRule::Fallback => max_non_off(max_lvl, env_max),
+    LevelRule::Dynamic => cfg.levels.as_ref().map_or(max_lvl, |map| {
+      let m = map.values().fold(max_lvl, |acc, &l| max_non_off(acc, l));
+      if map.contains_key("default") { m } else { max_non_off(m, env_max) }
+    }),
+  })
 }
 
 struct ServiceInner {
-  fast_level: AtomicU32,
+  max_level: AtomicU8,
   snapshot: ArcSwap<DispatchSnapshot>,
   reg: Mutex<RegistryMeta>,
   empty_bindings: BindingsArc,
@@ -147,9 +97,9 @@ impl LoggerService {
     #[cfg(target_arch = "wasm32")]
     let env_filter = None;
     let snap = Arc::new(DispatchSnapshot { exporters: vec![(1, Arc::new(ConsoleExporter::new()), ExporterConfig::default(), LevelRule::Fallback, Arc::default())], env_filter });
-    let fast = compute_fast_level(&snap);
+    let max_lvl = compute_max_level(&snap);
     let inner = ServiceInner {
-      fast_level: AtomicU32::new(fast),
+      max_level: AtomicU8::new(max_lvl),
       snapshot: ArcSwap::new(snap),
       reg: Mutex::new((1, Some(1))),
       empty_bindings: Arc::default(),
@@ -165,25 +115,14 @@ impl LoggerService {
     let mut reg = lock(&self.inner.reg);
     let mut next = (**self.inner.snapshot.load()).clone();
     let out = f(&mut reg, &mut next)?;
-    let fast = compute_fast_level(&next);
+    let max_lvl = compute_max_level(&next);
     self.inner.snapshot.store(Arc::new(next));
-    self.inner.fast_level.store(fast, Ordering::Release);
+    self.inner.max_level.store(max_lvl, Ordering::Release);
     Some(out)
   }
-  fn fast_check(&self, level: u8, level_override: Option<u8>) -> Option<bool> {
-    if level == u8::MAX {
-      return Some(false);
-    }
-    let packed = self.inner.fast_level.load(Ordering::Acquire);
-    let max_level = (packed & 0xFF) as u8;
-    if let Some(ov) = level_override {
-      let bound = if (packed & FAST_CAN_OVERRIDE_BIT) != 0 { max_non_off(max_level, ov) } else { max_level };
-      return (!level_allows(bound, level)).then_some(false);
-    }
-    if (packed & FAST_EXACT_BIT) != 0 {
-      return Some(level_allows(((packed >> 8) & 0xFF) as u8, level));
-    }
-    (!level_allows(max_level, level)).then_some(false)
+  fn maybe_enabled(&self, level: u8, level_override: Option<u8>) -> bool {
+    let ceiling = self.inner.max_level.load(Ordering::Acquire);
+    ceiling != u8::MAX && level_allows(level_override.map_or(ceiling, |ov| max_non_off(ceiling, ov)), level)
   }
   pub fn console_exporter_id(&self) -> Option<u64> {
     lock(&self.inner.reg).1
@@ -231,8 +170,8 @@ impl LoggerService {
     Logger { name, level: None, bindings: Arc::clone(&self.inner.empty_bindings), shared_name, service: self.clone() }
   }
   pub fn is_enabled(&self, level: u8, name: &str, level_override: Option<u8>) -> bool {
-    if let Some(enabled) = self.fast_check(level, level_override) {
-      return enabled;
+    if !self.maybe_enabled(level, level_override) {
+      return false;
     }
     let snap = self.snapshot();
     let mut fb_cache = None;
@@ -240,7 +179,7 @@ impl LoggerService {
   }
   fn dispatch(&self, meta: (LoggerType, u8, bool), name: &str, shared_name: &Arc<str>, level_override: Option<u8>, args: Vec<LogValue>, make_bindings: &mut dyn FnMut() -> Bindings) {
     let (kind, level, is_report) = meta;
-    if self.fast_check(level, level_override) == Some(false) {
+    if !self.maybe_enabled(level, level_override) {
       return;
     }
     let snap = self.snapshot();

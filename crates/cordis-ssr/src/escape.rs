@@ -52,58 +52,37 @@ fn esc_byte(s: &str, p: usize, o: &mut String) -> usize {
 }
 
 #[inline]
-fn find_two_cursor(b: &[u8], find_b: impl Fn(&[u8], usize, usize) -> Option<usize>) -> Option<(Option<usize>, Option<usize>)> {
-  let next_a = memchr3(b'&', b'<', b'>', b);
-  let next_b = find_b(b, 0, next_a.unwrap_or(b.len()));
-  (next_a.is_some() || next_b.is_some()).then_some((next_a, next_b))
-}
-
-#[inline]
-fn write_two_cursor(
-  s: &str, mut next_a: Option<usize>, mut next_b: Option<usize>, o: &mut String, find_b: impl Fn(&[u8], usize, usize) -> Option<usize>, emit: impl Fn(&str, usize, &mut String) -> usize,
-) {
+fn find_html_or(s: &str, i: usize, find_b: impl Fn(&[u8], usize, usize) -> Option<usize>) -> Option<usize> {
   let b = s.as_bytes();
-  o.reserve(s.len().saturating_add(8));
-  let mut last = 0;
-  loop {
-    let (pos, hit_b) = match (next_b, next_a) {
-      (Some(pb), _) => (pb, true),
-      (None, Some(pa)) => (pa, false),
-      (None, None) => break,
-    };
-    o.push_str(&s[last..pos]);
-    last = pos + emit(s, pos, o);
-    if !hit_b {
-      next_a = memchr3(b'&', b'<', b'>', &b[last..]).map(|r| last + r);
-    }
-    next_b = find_b(b, last, next_a.unwrap_or(b.len()));
-  }
-  o.push_str(&s[last..]);
+  let a = memchr3(b'&', b'<', b'>', &b[i..]).map(|r| i + r);
+  find_b(b, i, a.unwrap_or(b.len())).or(a)
 }
 
 #[inline]
-fn find_attr_quotes(b: &[u8], i: usize, limit: usize) -> Option<usize> {
-  memchr2(b'"', b'\'', &b[i..limit]).map(|r| i + r)
+fn find_attr_char(s: &str, i: usize) -> Option<usize> {
+  find_html_or(s, i, |b, start, limit| memchr2(b'"', b'\'', &b[start..limit]).map(|r| start + r))
 }
 
 pub fn write_escaped_attr(s: &str, o: &mut String) {
-  if let Some((a, b)) = find_two_cursor(s.as_bytes(), find_attr_quotes) {
-    write_two_cursor(s, a, b, o, find_attr_quotes, esc_byte);
+  if let Some(p) = find_attr_char(s, 0) {
+    write_rep(s, p, o, find_attr_char, esc_byte);
   } else {
     o.push_str(s);
   }
 }
 
 #[inline]
-fn find_line_sep(b: &[u8], mut i: usize, limit: usize) -> Option<usize> {
-  while let Some(e2) = memchr(0xE2, &b[i..limit]) {
-    let pos = i + e2;
-    if b.get(pos + 1) == Some(&0x80) && matches!(b.get(pos + 2), Some(0xA8 | 0xA9)) {
-      return Some(pos);
+fn find_script_json_char(s: &str, i: usize) -> Option<usize> {
+  find_html_or(s, i, |b, mut start, limit| {
+    while let Some(e2) = memchr(0xE2, &b[start..limit]) {
+      let pos = start + e2;
+      if b.get(pos + 1) == Some(&0x80) && matches!(b.get(pos + 2), Some(0xA8 | 0xA9)) {
+        return Some(pos);
+      }
+      start = pos + 1;
     }
-    i = pos + 1;
-  }
-  None
+    None
+  })
 }
 
 #[inline]
@@ -120,9 +99,9 @@ fn esc_script_json_char(s: &str, p: usize, o: &mut String) -> usize {
 }
 
 pub fn escape_script_json(s: &str) -> Cow<'_, str> {
-  find_two_cursor(s.as_bytes(), find_line_sep).map_or(Cow::Borrowed(s), |(a, ls)| {
+  find_script_json_char(s, 0).map_or(Cow::Borrowed(s), |p| {
     let mut o = String::with_capacity(s.len().saturating_add(8));
-    write_two_cursor(s, a, ls, &mut o, find_line_sep, esc_script_json_char);
+    write_rep(s, p, &mut o, find_script_json_char, esc_script_json_char);
     Cow::Owned(o)
   })
 }

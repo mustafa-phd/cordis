@@ -84,8 +84,8 @@ impl ErrorSlot {
     self.0.load(Ordering::Acquire).then(|| lock(&self.1).clone()).flatten()
   }
   pub(crate) fn set(&self, err: Option<String>) {
-    if err.is_some() || self.0.load(Ordering::Acquire) {
-      let has = err.is_some();
+    let has = err.is_some();
+    if has || self.0.load(Ordering::Acquire) {
       *lock(&self.1) = err;
       self.0.store(has, Ordering::Release);
     }
@@ -139,11 +139,8 @@ mod backend {
       let res = validate_record_format(opts.format, msg).and_then(|()| {
         let mut scratch = lock(&self.scratch);
         encode_validated_record_into(opts, msg, &mut scratch)?;
-        if matches!(msg.kind, LoggerType::Error | LoggerType::Warn) {
-          io::stderr().write_all(&scratch.buf).map_err(|e| e.to_string())
-        } else {
-          io::stdout().write_all(&scratch.buf).map_err(|e| e.to_string())
-        }
+        let wr = if matches!(msg.kind, LoggerType::Error | LoggerType::Warn) { io::stderr().write_all(&scratch.buf) } else { io::stdout().write_all(&scratch.buf) };
+        wr.map_err(|e| e.to_string())
       });
       last_error.set(res.as_ref().err().cloned());
       res
@@ -193,28 +190,28 @@ mod backend {
         .spawn(move || {
           let mut scratch = EncodeScratch::new(WORKER_BUF_INIT_CAP);
           let mut dirty_since: Option<Instant> = None;
+          let mut flush_now = |state: &mut S, dirty: &mut Option<Instant>, explicit: bool| {
+            on_flush(state, explicit);
+            *dirty = None;
+          };
           'worker: loop {
             let first = if let Some(since) = dirty_since {
               let rem = WORKER_FLUSH_INTERVAL.saturating_sub(since.elapsed());
               if rem.is_zero() {
-                on_flush(&mut state, false);
-                dirty_since = None;
+                flush_now(&mut state, &mut dirty_since, false);
                 continue;
               }
               match rx.recv_timeout(rem) {
                 Ok(cmd) => cmd,
                 Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                  on_flush(&mut state, false);
-                  dirty_since = None;
+                  flush_now(&mut state, &mut dirty_since, false);
                   continue;
                 }
                 Err(std_mpsc::RecvTimeoutError::Disconnected) => break 'worker,
               }
             } else {
-              match rx.recv() {
-                Ok(cmd) => cmd,
-                Err(_) => break 'worker,
-              }
+              let Ok(cmd) = rx.recv() else { break 'worker };
+              cmd
             };
             for cmd in std::iter::once(first).chain(rx.try_iter()) {
               match cmd {
@@ -224,17 +221,12 @@ mod backend {
                   dirty_since.get_or_insert_with(Instant::now);
                 }
                 WorkerCmd::Flush(ack) => {
-                  on_flush(&mut state, true);
-                  dirty_since = None;
+                  flush_now(&mut state, &mut dirty_since, true);
                   let _ = ack.send(());
                 }
-                WorkerCmd::FlushAsync => {
-                  on_flush(&mut state, false);
-                  dirty_since = None;
-                }
+                WorkerCmd::FlushAsync => flush_now(&mut state, &mut dirty_since, false),
                 WorkerCmd::Shutdown => {
-                  on_flush(&mut state, true);
-                  dirty_since = None;
+                  flush_now(&mut state, &mut dirty_since, true);
                   break 'worker;
                 }
               }
@@ -248,19 +240,15 @@ mod backend {
       Ok(Self { tx, join: Mutex::new(Some(handle)) })
     }
     fn try_send(&self, cmd: WorkerCmd<P>, last_error: &ErrorSlot, label: &str) -> Result<(), String> {
-      match self.tx.try_send(cmd) {
-        Ok(()) => Ok(()),
-        Err(std_mpsc::TrySendError::Full(_)) => {
-          let err = format!("{label} queue full; record dropped");
-          last_error.set(Some(err.clone()));
-          Err(err)
-        }
-        Err(std_mpsc::TrySendError::Disconnected(_)) => {
-          let err = format!("{label} worker disconnected");
-          last_error.set(Some(err.clone()));
-          Err(err)
-        }
-      }
+      self.tx.try_send(cmd).map_err(|e| {
+        let suffix = match e {
+          std_mpsc::TrySendError::Full(_) => "queue full; record dropped",
+          std_mpsc::TrySendError::Disconnected(_) => "worker disconnected",
+        };
+        let err = format!("{label} {suffix}");
+        last_error.set(Some(err.clone()));
+        err
+      })
     }
     fn flush_blocking(&self) {
       let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
@@ -279,18 +267,17 @@ mod backend {
     }
   }
 
-  fn send_record<P: Send + 'static>(worker: &Result<WorkerHandle<P>, String>, msg: &Arc<Message>, opts: FormatOptions, extra: P, last_error: &ErrorSlot, label: &str) -> Result<(), String> {
-    match worker {
+  fn enqueue_record<'a, P: Send + 'static>(
+    init: impl FnOnce() -> &'a Result<WorkerHandle<P>, String>, msg: &Arc<Message>, opts: FormatOptions, extra: P, last_error: &ErrorSlot, label: &str,
+  ) -> Result<(), String> {
+    validate_record_format(opts.format, msg).inspect_err(|err| last_error.set(Some(err.clone())))?;
+    match init() {
       Ok(w) => w.try_send(WorkerCmd::Write { msg: Arc::clone(msg), opts, extra }, last_error, label),
       Err(err) => {
         last_error.set(Some(err.clone()));
         Err(err.clone())
       }
     }
-  }
-
-  fn validate_for_slot(format: OutputFormat, msg: &Message, last_error: &ErrorSlot) -> Result<(), String> {
-    validate_record_format(format, msg).inspect_err(|err| last_error.set(Some(err.clone())))
   }
 
   struct ConsoleSink {
@@ -362,39 +349,47 @@ mod backend {
       W: FnMut(&mut S, &mut bool, &Arc<Message>, &[u8]) -> Result<(), String> + Send + 'static,
       F: FnMut(&mut S) -> io::Result<()> + Send + 'static,
     {
-      validate_for_slot(opts.format, msg, last_error)?;
-      let worker = self.worker.get_or_init(|| {
-        let state = lock(&self.init).take().ok_or_else(|| format!("{} state unavailable", self.label))?;
-        let (w_slot, f_slot) = (Arc::clone(last_error), Arc::clone(last_error));
-        WorkerHandle::spawn_sink(
-          self.thread_name,
-          DEFAULT_QUEUE_CAPACITY,
-          (state, false),
-          move |(state, dirty), msg, opts, (), scratch| {
-            let res = encode_validated_record_into(opts, &msg, scratch).and_then(|()| on_write(state, dirty, &msg, &scratch.buf));
-            w_slot.set(res.err());
-          },
-          move |(state, dirty), explicit| {
-            if explicit || *dirty {
-              *dirty = false;
-              if let Err(e) = on_flush(state) {
-                f_slot.set(Some(e.to_string()));
-              }
-            }
-          },
-        )
-      });
-      send_record(worker, msg, opts, (), last_error, self.label)
+      enqueue_record(
+        || {
+          self.worker.get_or_init(|| {
+            let state = lock(&self.init).take().ok_or_else(|| format!("{} state unavailable", self.label))?;
+            let (w_slot, f_slot) = (Arc::clone(last_error), Arc::clone(last_error));
+            WorkerHandle::spawn_sink(
+              self.thread_name,
+              DEFAULT_QUEUE_CAPACITY,
+              (state, false),
+              move |(state, dirty), msg, opts, (), scratch| {
+                let res = encode_validated_record_into(opts, &msg, scratch).and_then(|()| on_write(state, dirty, &msg, &scratch.buf));
+                w_slot.set(res.err());
+              },
+              move |(state, dirty), explicit| {
+                if explicit || *dirty {
+                  *dirty = false;
+                  if let Err(e) = on_flush(state) {
+                    f_slot.set(Some(e.to_string()));
+                  }
+                }
+              },
+            )
+          })
+        },
+        msg,
+        opts,
+        (),
+        last_error,
+        self.label,
+      )
+    }
+    fn with_worker(&self, f: impl FnOnce(&WorkerHandle<()>)) {
+      if let Some(Ok(w)) = self.worker.get() {
+        f(w);
+      }
     }
     pub(crate) fn flush(&self) {
-      if let Some(Ok(w)) = self.worker.get() {
-        w.flush_blocking();
-      }
+      self.with_worker(WorkerHandle::flush_blocking);
     }
     pub(crate) fn shutdown(&self) {
-      if let Some(Ok(w)) = self.worker.get() {
-        w.shutdown_blocking();
-      }
+      self.with_worker(WorkerHandle::shutdown_blocking);
     }
   }
 
@@ -406,25 +401,30 @@ mod backend {
       Self { wrote: AtomicBool::new(false) }
     }
     pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
-      validate_for_slot(opts.format, msg, last_error)?;
-      if !self.wrote.load(Ordering::Relaxed) {
-        self.wrote.store(true, Ordering::Release);
+      enqueue_record(
+        || {
+          self.wrote.store(true, Ordering::Release);
+          stdio_worker()
+        },
+        msg,
+        opts,
+        Arc::clone(last_error),
+        last_error,
+        "console exporter",
+      )
+    }
+    fn with_stdio_worker(&self, f: impl FnOnce(&WorkerHandle<Arc<ErrorSlot>>)) {
+      if self.wrote.load(Ordering::Acquire)
+        && let Some(Ok(w)) = STDIO_WORKER.get()
+      {
+        f(w);
       }
-      send_record(stdio_worker(), msg, opts, Arc::clone(last_error), last_error, "console exporter")
     }
     pub(super) fn flush(&self) {
-      if self.wrote.load(Ordering::Acquire)
-        && let Some(Ok(w)) = STDIO_WORKER.get()
-      {
-        w.flush_blocking();
-      }
+      self.with_stdio_worker(WorkerHandle::flush_blocking);
     }
     pub(super) fn shutdown(&self) {
-      if self.wrote.load(Ordering::Acquire)
-        && let Some(Ok(w)) = STDIO_WORKER.get()
-      {
-        w.flush_nonblocking();
-      }
+      self.with_stdio_worker(WorkerHandle::flush_nonblocking);
     }
   }
 }

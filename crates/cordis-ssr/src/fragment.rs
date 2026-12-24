@@ -16,12 +16,10 @@ pub enum HeadElement {
 impl HeadElement {
   pub fn byte_len(&self) -> usize {
     match self {
-      Self::Meta { name, content } => name.len().saturating_add(content.len()),
-      Self::Link { rel, href } => rel.len().saturating_add(href.len()),
-      Self::Style(css) => css.len(),
-      Self::PropertyMeta { property, content } => property.len().saturating_add(content.len()),
-      Self::Charset(charset) => charset.len(),
-      Self::HttpEquiv { http_equiv, content } => http_equiv.len().saturating_add(content.len()),
+      Self::Meta { name: a, content: b } | Self::Link { rel: a, href: b } | Self::PropertyMeta { property: a, content: b } | Self::HttpEquiv { http_equiv: a, content: b } => {
+        a.len().saturating_add(b.len())
+      }
+      Self::Style(s) | Self::Charset(s) => s.len(),
       Self::Preload { href, as_type, crossorigin } => href.len().saturating_add(as_type.len()).saturating_add(crossorigin.as_deref().map_or(0, str::len)),
     }
   }
@@ -144,52 +142,50 @@ mod runtime_ext {
     fn visit<T>(&self, out: &mut T, on_void: impl FnOnce(&mut T, &'static str, &[(&'static str, &str)]), on_style: impl FnOnce(&mut T, &str)) {
       match self {
         Self::Meta { name, content } => {
-          if let Some(valid_name) = allowlisted_meta_name(name) {
-            on_void(out, "meta", &[("name", valid_name), ("content", content)]);
-          }
-        }
-        Self::Link { rel, href } => {
-          if let Some(canonical_rel) = allowlisted_link_rel(rel.trim())
-            && let Some(clean_href) = sanitize_head_link_url(canonical_rel, href)
-          {
-            on_void(out, "link", &[("rel", canonical_rel), ("href", clean_href)]);
-          }
-        }
-        Self::Style(css) => {
-          if is_safe_head_style(css) {
-            on_style(out, css);
+          if let Some(n) = allowlisted_meta_name(name) {
+            on_void(out, "meta", &[("name", n), ("content", content)]);
           }
         }
         Self::PropertyMeta { property, content } => {
-          if let Some(valid_prop) = allowlisted_meta_property(property) {
-            on_void(out, "meta", &[("property", valid_prop), ("content", content)]);
+          if let Some(p) = allowlisted_meta_property(property) {
+            on_void(out, "meta", &[("property", p), ("content", content)]);
           }
         }
         Self::Charset(charset) => {
-          if let Some(canonical) = allowlisted_charset(charset.trim()) {
-            on_void(out, "meta", &[("charset", canonical)]);
+          if let Some(c) = allowlisted_charset(charset.trim()) {
+            on_void(out, "meta", &[("charset", c)]);
           }
         }
         Self::HttpEquiv { http_equiv, content } => {
-          if let Some(canonical) = allowlisted_http_equiv(http_equiv.trim()) {
-            on_void(out, "meta", &[("http-equiv", canonical), ("content", content)]);
+          if let Some(c) = allowlisted_http_equiv(http_equiv.trim()) {
+            on_void(out, "meta", &[("http-equiv", c), ("content", content)]);
           }
         }
+        Self::Link { rel, href } => {
+          if let Some(r) = allowlisted_link_rel(rel.trim())
+            && let Some(h) = sanitize_head_link_url(r, href)
+          {
+            on_void(out, "link", &[("rel", r), ("href", h)]);
+          }
+        }
+        Self::Style(css) if is_safe_head_style(css) => on_style(out, css),
         Self::Preload { href, as_type, crossorigin } => {
-          let Some(canonical_as) = allowlisted_preload_as(as_type.trim()) else { return };
-          let trimmed_href = href.trim();
-          if !is_same_origin_path(trimmed_href) {
-            return;
-          }
-          match crossorigin.as_deref() {
-            None => on_void(out, "link", &[("rel", "preload"), ("href", trimmed_href), ("as", canonical_as)]),
-            Some(co) => {
-              if let Some(canonical_co) = allowlisted_crossorigin(co.trim()) {
-                on_void(out, "link", &[("rel", "preload"), ("href", trimmed_href), ("as", canonical_as), ("crossorigin", canonical_co)]);
+          let trimmed = href.trim();
+          let Some(as_val) = allowlisted_preload_as(as_type.trim()).filter(|_| is_same_origin_path(trimmed)) else { return };
+          let mut attrs = [("rel", "preload"), ("href", trimmed), ("as", as_val), ("crossorigin", "")];
+          let len = match crossorigin.as_deref() {
+            None => 3,
+            Some(co) => match allowlisted_crossorigin(co.trim()) {
+              Some(c) => {
+                attrs[3].1 = c;
+                4
               }
-            }
-          }
+              None => return,
+            },
+          };
+          on_void(out, "link", &attrs[..len]);
         }
+        Self::Style(_) => {}
       }
     }
   }

@@ -30,14 +30,18 @@ pub(crate) enum HeadKey {
 }
 
 impl HeadKey {
-  pub(crate) const fn emit_once(&self) -> bool {
+  const fn emit_once(&self) -> bool {
     matches!(self, Self::Stylesheet(_) | Self::ModulePreload(_) | Self::Preload(_, _))
   }
 }
 
+fn find_attr<'a>(attrs: &'a [(std::borrow::Cow<'static, str>, std::borrow::Cow<'static, str>)], name: &str) -> Option<&'a str> {
+  attrs.iter().find_map(|(k, v)| k.eq_ignore_ascii_case(name).then_some(v.as_ref()))
+}
+
 fn head_key(node: &Html) -> Option<HeadKey> {
   let Html::Element(tag, attrs, _) = node else { return None };
-  let attr = |t| attrs.iter().find_map(|(k, v)| k.eq_ignore_ascii_case(t).then_some(v.as_ref()));
+  let attr = |t| find_attr(attrs, t);
   match lower_ascii(tag, &mut [0; 16])? {
     b"title" => Some(HeadKey::Title),
     b"meta" if attr("charset").is_some() => Some(HeadKey::Charset),
@@ -58,11 +62,7 @@ fn head_key(node: &Html) -> Option<HeadKey> {
 
 fn html_node_to_link_header(node: &Html) -> Option<String> {
   let Html::Element(tag, attrs, _) = node else { return None };
-  if !tag.eq_ignore_ascii_case("link") {
-    return None;
-  }
-  let attr = |t| attrs.iter().find_map(|(k, v)| k.eq_ignore_ascii_case(t).then_some(v.as_ref()));
-  format_link_header(attr("href")?, attr("rel")?, attr("as"), attr("crossorigin"))
+  tag.eq_ignore_ascii_case("link").then(|| format_link_header(find_attr(attrs, "href")?, find_attr(attrs, "rel")?, find_attr(attrs, "as"), find_attr(attrs, "crossorigin"))).flatten()
 }
 
 pub(crate) fn collect_link_headers_from_nodes(nodes: &[Html], seen: &mut HashSet<String>, mut on_header: impl FnMut(String)) {
@@ -86,12 +86,6 @@ pub(crate) struct HeadCollector(pub(crate) Vec<Html>, HashMap<HeadKey, usize>);
 
 impl HeadCollector {
   pub(crate) fn extend(&mut self, items: impl IntoIterator<Item = Html>) {
-    self.extend_inner(items, None, 0);
-  }
-  pub(crate) fn extend_excluding(&mut self, items: impl IntoIterator<Item = Html>, existing: &HashSet<HeadKey>, base_count: usize) {
-    self.extend_inner(items, Some(existing), base_count);
-  }
-  fn extend_inner(&mut self, items: impl IntoIterator<Item = Html>, existing: Option<&HashSet<HeadKey>>, base_count: usize) {
     let mut stack = Vec::new();
     for root in items {
       stack.push((0usize, root));
@@ -100,47 +94,32 @@ impl HeadCollector {
           Html::Empty => {}
           Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(std::mem::take(v).into_iter().rev().map(|c| (depth + 1, c))),
           Html::Fragment(_) | Html::Head(_) => {}
-          _ => {
-            let total = base_count.saturating_add(self.0.len());
-            match head_key(&n) {
-              None => {
-                if total < DEFAULT_MAX_HEAD_ELEMENTS {
-                  self.0.push(n);
-                }
-              }
-              Some(k) => {
-                let dup = existing.is_some_and(|e| e.contains(&k)) || self.1.contains_key(&k);
-                if !dup && total < DEFAULT_MAX_HEAD_ELEMENTS {
-                  self.1.insert(k, self.0.len());
-                  self.0.push(n);
-                }
-              }
+          _ if self.0.len() >= DEFAULT_MAX_HEAD_ELEMENTS => {}
+          _ => match head_key(&n) {
+            None => self.0.push(n),
+            Some(k) if !self.1.contains_key(&k) => {
+              self.1.insert(k, self.0.len());
+              self.0.push(n);
             }
-          }
+            Some(_) => {}
+          },
         }
       }
     }
   }
-  pub(crate) fn drain_keys(self, em: &mut HashSet<HeadKey>, keys: &mut HashSet<HeadKey>) -> Vec<Html> {
-    if keys.is_empty() {
-      for (k, _) in self.1 {
-        if k.emit_once() {
-          em.insert(k.clone());
-        }
-        keys.insert(k);
+  fn retain_new(self, seen: &mut HashSet<HeadKey>, em: &mut HashSet<HeadKey>) -> Vec<Html> {
+    self.retain_by(|k| {
+      if !seen.insert(k.clone()) {
+        return false;
       }
-      self.0
-    } else {
-      self.retain_by(|k| {
-        if !keys.insert(k.clone()) {
-          return false;
-        }
-        if k.emit_once() {
-          em.insert(k);
-        }
-        true
-      })
-    }
+      if k.emit_once() {
+        em.insert(k);
+      }
+      true
+    })
+  }
+  pub(crate) fn drain_keys(self, em: &mut HashSet<HeadKey>, keys: &mut HashSet<HeadKey>) -> Vec<Html> {
+    self.retain_new(keys, em)
   }
   fn retain_by(mut self, mut keep: impl FnMut(HeadKey) -> bool) -> Vec<Html> {
     let mut drop_idx: Option<Vec<bool>> = None;
@@ -161,15 +140,7 @@ impl HeadCollector {
   pub(crate) fn filter_resolved(node: Html, seen: &mut HashSet<HeadKey>, em: &mut HashSet<HeadKey>) -> Html {
     let mut hc = Self::default();
     hc.extend([node]);
-    let mut kept = hc.retain_by(|k| {
-      if !seen.insert(k.clone()) {
-        return false;
-      }
-      if k.emit_once() {
-        em.insert(k);
-      }
-      true
-    });
+    let mut kept = hc.retain_new(seen, em);
     match kept.len() {
       0 => Html::Empty,
       1 => kept.pop().unwrap_or(Html::Empty),

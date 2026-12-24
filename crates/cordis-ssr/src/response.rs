@@ -116,15 +116,8 @@ impl PartialEq for ResponseMeta {
     if Arc::ptr_eq(&self.0, &other.0) {
       return true;
     }
-    if (Arc::as_ptr(&self.0) as usize) < (Arc::as_ptr(&other.0) as usize) {
-      let a = lock(&self.0);
-      let b = lock(&other.0);
-      *a == *b
-    } else {
-      let b = lock(&other.0);
-      let a = lock(&self.0);
-      *a == *b
-    }
+    let (first, second) = if (Arc::as_ptr(&self.0) as usize) < (Arc::as_ptr(&other.0) as usize) { (&self.0, &other.0) } else { (&other.0, &self.0) };
+    *lock(first) == *lock(second)
   }
 }
 
@@ -255,9 +248,8 @@ fn is_valid_csp_nonce(nonce: &str) -> bool {
 
 pub(crate) fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> Result<Option<&str>, SsrError> {
   match (nonce, policy) {
-    (Some(n), NoncePolicy::PerRequest) if !n.trim().is_empty() => Ok(Some(n)),
-    (Some(_), NoncePolicy::PerRequest) => Err(SsrError::Deferred("empty CSP nonce for NoncePolicy::PerRequest".into())),
-    (Some(n), NoncePolicy::Disabled) => Ok(Some(n)),
+    (Some(n), _) if is_valid_csp_nonce(n) => Ok(Some(n)),
+    (Some(_), _) => Err(SsrError::Deferred("invalid CSP nonce".into())),
     (None, NoncePolicy::Disabled) => Ok(None),
     (None, NoncePolicy::PerRequest) => Err(SsrError::Deferred("missing CSP nonce for NoncePolicy::PerRequest".into())),
   }
@@ -351,11 +343,7 @@ impl RenderOptions {
     self.response.seal();
     if !has_header("content-security-policy") {
       if let Some(nonce) = self.nonce.as_deref().filter(|n| is_valid_csp_nonce(n)) {
-        let mut csp = String::with_capacity(20 + nonce.len());
-        csp.push_str("script-src 'nonce-");
-        csp.push_str(nonce);
-        csp.push('\'');
-        set_header("content-security-policy", &csp);
+        set_header("content-security-policy", &format!("script-src 'nonce-{nonce}'"));
       } else if self.nonce_policy == NoncePolicy::PerRequest {
         set_header("content-security-policy", "script-src 'none'");
       }
@@ -374,11 +362,8 @@ impl RenderOptions {
     copy.response = ResponseMeta::new();
     copy.nonce = if self.nonce_policy == NoncePolicy::PerRequest {
       let nonce = gen_nonce()?;
-      if nonce.is_empty() {
-        return Err(SsrError::Deferred("CSP nonce generator returned empty nonce".into()));
-      }
       if !is_valid_csp_nonce(&nonce) {
-        return Err(SsrError::Deferred("CSP nonce generator returned invalid nonce".into()));
+        return Err(SsrError::Deferred(if nonce.is_empty() { "CSP nonce generator returned empty nonce" } else { "CSP nonce generator returned invalid nonce" }.into()));
       }
       Some(nonce)
     } else {
