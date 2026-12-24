@@ -422,13 +422,24 @@ mod imp {
   fn to_path(url: &Url) -> FsResult<(PathBuf, bool)> {
     ensure(url.scheme() == "file", || inv(url, "expected file URL"))?;
     let p = url.to_file_path().map_err(|()| inv(url, "invalid file URL"))?;
-    let trail = has_trailing_sep(&p.as_os_str().to_string_lossy()) && p.parent().is_some();
+    let b = p.as_os_str().as_encoded_bytes();
+    let trail = (b.ends_with(b"/") || (cfg!(windows) && b.ends_with(b"\\"))) && p.parent().is_some();
     Ok((p, trail))
   }
-  fn to_entry(p: &Path) -> PathBuf {
+  fn to_entry(p: &Path) -> std::borrow::Cow<'_, Path> {
+    let b = p.as_os_str().as_encoded_bytes();
+    if !(b.ends_with(b"/") || (cfg!(windows) && b.ends_with(b"\\"))) {
+      return std::borrow::Cow::Borrowed(p);
+    }
     let s = p.as_os_str().to_string_lossy();
     let t = if cfg!(windows) { s.trim_end_matches(['/', '\\']) } else { s.trim_end_matches('/') };
-    if t.is_empty() || t.len() == s.len() || (cfg!(windows) && t.ends_with(':')) { p.to_path_buf() } else { PathBuf::from(t) }
+    if t.is_empty() || t.len() == s.len() || (cfg!(windows) && t.ends_with(':')) { std::borrow::Cow::Borrowed(p) } else { std::borrow::Cow::Owned(PathBuf::from(t)) }
+  }
+  fn to_entry_owned(p: PathBuf) -> PathBuf {
+    match to_entry(&p) {
+      std::borrow::Cow::Borrowed(_) => p,
+      std::borrow::Cow::Owned(owned) => owned,
+    }
   }
   fn assert_file(trail: bool, u: &Url) -> FsResult<()> {
     if trail { Err(is_dir_err(u)) } else { Ok(()) }
@@ -1201,7 +1212,7 @@ mod imp {
       ensure(!trailing || std::fs::metadata(&c).map_err(me)?.is_dir(), || not_dir(url))?;
       return path_to_url(&c, false, url);
     }
-    let (mut entry, mut dir, mut suffix, mut links) = (to_entry(path), trailing, Vec::<OsString>::new(), 0usize);
+    let (mut entry, mut dir, mut suffix, mut links) = (to_entry(path).into_owned(), trailing, Vec::<OsString>::new(), 0usize);
     loop {
       match std::fs::symlink_metadata(&entry) {
         Ok(m) if m.file_type().is_symlink() => {
@@ -1210,7 +1221,7 @@ mod imp {
           let t = decode_os(std::fs::read_link(&entry).map_err(me)?.as_os_str(), url)?;
           dir |= suffix.is_empty() && has_trailing_sep(&t);
           let tp = Path::new(&t);
-          entry = to_entry(&if tp.is_absolute() { tp.to_path_buf() } else { entry.parent().map_or_else(|| tp.to_path_buf(), |p| p.join(tp)) });
+          entry = to_entry_owned(if tp.is_absolute() { tp.to_path_buf() } else { entry.parent().map_or_else(|| tp.to_path_buf(), |p| p.join(tp)) });
           suffix.drain(..).rev().for_each(|s| entry.push(s));
         }
         Ok(m) => {
@@ -1473,7 +1484,7 @@ mod imp {
         if file_only {
           assert_file(t, &url)?;
         }
-        spawn_fs(move || f(to_entry(&p), t, ctx, roots, url)).await
+        spawn_fs(move || f(to_entry_owned(p), t, ctx, roots, url)).await
       })
     }
   }
@@ -1493,7 +1504,7 @@ mod imp {
       SupportedOps::ALL
     }
     fn watch(&self, watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
-      let path = to_entry(&to_path(watcher.url())?.0);
+      let path = to_entry_owned(to_path(watcher.url())?.0);
       watch_path(watcher, path)
     }
     fn resolve_watch_url_with_policy(&self, url: &Url, policy: Option<&crate::FsPolicy>) -> Option<FsResult<Url>> {
@@ -1663,7 +1674,7 @@ mod imp {
       let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
       Box::pin(async move {
         let ((fp, ft), (tp, tt)) = (to_path(&src)?, to_path(&dest)?);
-        let (s, d) = (to_entry(&fp), to_entry(&tp));
+        let (s, d) = (to_entry_owned(fp), to_entry_owned(tp));
         spawn_fs(move || rename_sync((&s, ctx.primary_root(), &src), (&d, ctx.secondary_root(), &dest), Some(&roots), ft || tt)).await
       })
     }
@@ -1782,7 +1793,8 @@ pub mod watcher {
     event::{ModifyKind as MK, RemoveKind as RK, RenameMode as RM},
   };
   use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     sync::{
@@ -1802,7 +1814,7 @@ pub mod watcher {
   #[derive(Default)]
   struct Aliases {
     by_target: HashMap<PathBuf, HashSet<PathBuf>>,
-    by_link: HashMap<PathBuf, PathBuf>,
+    by_link: BTreeMap<PathBuf, PathBuf>,
     watched: HashSet<PathBuf>,
   }
   impl Aliases {
@@ -1838,7 +1850,7 @@ pub mod watcher {
       }
     }
     fn remove_prefix(&mut self, dir: &Path, mut nw: Option<&mut RecommendedWatcher>) {
-      let rem: Vec<_> = self.by_link.keys().filter(|l| l.starts_with(dir)).cloned().collect();
+      let rem: Vec<_> = self.by_link.range(dir.to_path_buf()..).take_while(|(l, _)| l.starts_with(dir)).map(|(l, _)| l.clone()).collect();
       rem.iter().for_each(|l| self.remove_link(l, nw.as_deref_mut()));
     }
     fn fanout(&self, cp: &Path, orig: &Path, out: &mut Vec<PathBuf>) {
@@ -1862,7 +1874,7 @@ pub mod watcher {
     pol.is_none_or(|p| path_url(path, is_dir).is_ok_and(|u| p.permits(&u, FsPermissionSet::WATCH)))
   }
   fn scan_subdirs(
-    root: &Path, start: &Path, pol: Option<&FsPolicy>, cap: Option<&ConfinedDir>, known: &mut HashSet<PathBuf>, mut files: Option<&mut Vec<PathBuf>>, stop: Option<&AtomicBool>,
+    root: &Path, start: &Path, pol: Option<&FsPolicy>, cap: Option<&ConfinedDir>, known: &mut BTreeSet<PathBuf>, mut files: Option<&mut Vec<PathBuf>>, stop: Option<&AtomicBool>,
   ) -> (Vec<(PathBuf, PathBuf)>, bool) {
     let start_rel = match cap {
       Some(vd) => match Url::from_directory_path(&vd.root).ok().and_then(|u| clean_rel(&vd.canon_root, start, &u).or_else(|_| clean_rel(&vd.root, start, &u)).ok()) {
@@ -1994,9 +2006,11 @@ pub mod watcher {
     filter: Option<CompiledWatchFilter>,
     conf: Option<ConfinedRoot>,
     aliases: Aliases,
-    known_dirs: HashSet<PathBuf>,
+    known_dirs: BTreeSet<PathBuf>,
     debounce: Duration,
-    pending: HashMap<PathBuf, (WatchEventKind, Instant)>,
+    seq: u64,
+    pending: HashMap<PathBuf, (WatchEventKind, u64)>,
+    due_queue: VecDeque<(Instant, u64, PathBuf)>,
     nw: Arc<Mutex<Option<RecommendedWatcher>>>,
     weak: Weak<Watcher>,
     stop: Arc<AtomicBool>,
@@ -2009,31 +2023,60 @@ pub mod watcher {
       self.is_file
         || self.filter.as_ref().is_none_or(|f| {
           cand.strip_prefix(&self.root).ok().and_then(|r| r.to_str()).is_some_and(|s| {
-            let rel = if cfg!(windows) { s.replace('\\', "/") } else { s.to_owned() };
+            let rel: Cow<'_, str> = if cfg!(windows) && s.contains('\\') { Cow::Owned(s.replace('\\', "/")) } else { Cow::Borrowed(s) };
             !rel.is_empty() && f.matches(&rel, is_dir)
           })
         })
+    }
+    fn next_due(&mut self) -> Option<Instant> {
+      while let Some(&(due, seq, ref p)) = self.due_queue.front() {
+        if self.pending.get(p).is_some_and(|&(_, s)| s == seq) {
+          return Some(due);
+        }
+        self.due_queue.pop_front();
+      }
+      None
     }
     fn push(&mut self, w: &Watcher, path: PathBuf, kind: WatchEventKind, now: Instant) {
       if self.debounce.is_zero() || (self.pending.len() >= MAX_DEBOUNCE_PENDING && !self.pending.contains_key(&path)) {
         emit_one(w, &path, kind);
       } else {
-        let due = now + self.debounce;
-        self.pending.entry(path).and_modify(|(pk, d)| (*pk, *d) = (merge_event_kind(*pk, kind), due)).or_insert((kind, due));
+        self.seq = self.seq.wrapping_add(1);
+        let (seq, due) = (self.seq, now + self.debounce);
+        if let Some((pk, ps)) = self.pending.get_mut(&path) {
+          (*pk, *ps) = (merge_event_kind(*pk, kind), seq);
+        } else {
+          self.pending.insert(path.clone(), (kind, seq));
+        }
+        self.due_queue.push_back((due, seq, path));
+        if self.due_queue.len() > MAX_DEBOUNCE_PENDING * 2 {
+          self.due_queue.retain(|(_, s, p)| self.pending.get(p).is_some_and(|&(_, cur)| cur == *s));
+        }
       }
     }
     fn queue(&mut self, w: &Watcher, ep: PathBuf, cp: Option<&Path>, k: WatchEventKind, is_dir: bool, now: Instant) {
+      let dir_flag = is_dir || k.is_dir();
+      if self.is_file || self.aliases.by_target.is_empty() {
+        if (self.is_file || ep.starts_with(&self.root)) && self.filter_ok(&ep, dir_flag) {
+          self.push(w, ep, k, now);
+        }
+        return;
+      }
       let mut cands = Vec::new();
-      if self.is_file || ep.starts_with(&self.root) {
+      if ep.starts_with(&self.root) {
         cands.push(ep.clone());
       }
-      if !self.is_file && !self.aliases.by_target.is_empty() {
-        self.aliases.fanout(cp.unwrap_or(&ep), &ep, &mut cands);
-      }
+      self.aliases.fanout(cp.unwrap_or(&ep), &ep, &mut cands);
       for c in cands {
-        if self.filter_ok(&c, is_dir || k.is_dir()) {
+        if self.filter_ok(&c, dir_flag) {
           self.push(w, c, k, now);
         }
+      }
+    }
+    fn remove_known_prefix(&mut self, p: &Path) {
+      let rem: Vec<_> = self.known_dirs.range(p.to_path_buf()..).take_while(|d| d.starts_with(p)).cloned().collect();
+      for d in rem {
+        self.known_dirs.remove(&d);
       }
     }
     fn handle(&mut self, res: notify::Result<Event>) -> bool {
@@ -2070,7 +2113,7 @@ pub mod watcher {
         let is_rem = matches!(ev.kind, EventKind::Remove(_) | EventKind::Modify(MK::Name(RM::From))) || is_both_src || (matches!(ev.kind, EventKind::Modify(MK::Name(RM::Any))) && meta.is_none());
         let was_dir = !self.is_file && is_rem && (self.known_dirs.remove(&p) || (is_both_src && both_dst_dir));
         if !self.is_file && ((is_rem && (was_dir || matches!(ev.kind, EventKind::Remove(RK::Folder)))) || (!is_rem && meta.is_some() && !is_rdir && self.known_dirs.remove(&p))) {
-          self.known_dirs.retain(|d| !d.starts_with(&p));
+          self.remove_known_prefix(&p);
         }
         let classified = classify_event_kind(&if is_both_src { EventKind::Modify(MK::Name(RM::From)) } else { ev.kind }, meta.is_some(), is_dir, was_dir);
         let cp = match &self.conf {
@@ -2127,8 +2170,7 @@ pub mod watcher {
         if let Some(w) = overflow.swap(false, Ordering::AcqRel).then(|| self.alive()).flatten() {
           w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
         }
-        let next_due = self.pending.values().map(|&(_, d)| d).min();
-        let timeout = next_due.map_or(Duration::from_millis(50), |t| t.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
+        let timeout = self.next_due().map_or(Duration::from_millis(50), |t| t.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
         let mut first = match rx.recv_timeout(timeout) {
           Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
           Ok(Msg::Ev(res)) => Some(res),
@@ -2147,12 +2189,19 @@ pub mod watcher {
           }
         }
         let now = Instant::now();
-        if !self.stop.load(Ordering::Acquire) && self.pending.values().any(|&(_, d)| now >= d) {
+        if !self.stop.load(Ordering::Acquire) && self.next_due().is_some_and(|d| now >= d) {
           let Some(w) = self.alive() else { break };
-          let due: Vec<_> = self.pending.iter().filter(|&(_, &(_, d))| now >= d).map(|(p, &(k, _))| (p.clone(), k)).collect();
-          for (p, k) in due {
-            self.pending.remove(&p);
-            emit_one(&w, &p, k);
+          while let Some(&(due, _, _)) = self.due_queue.front() {
+            if due > now {
+              break;
+            }
+            let Some((_, seq, p)) = self.due_queue.pop_front() else { break };
+            if let Some(&(k, s)) = self.pending.get(&p)
+              && s == seq
+            {
+              self.pending.remove(&p);
+              emit_one(&w, &p, k);
+            }
           }
         }
       }
@@ -2187,15 +2236,29 @@ pub mod watcher {
     )
     .map_err(map_n)?;
     nw.watch(&root, if is_file { RecursiveMode::NonRecursive } else { RecursiveMode::Recursive }).map_err(map_n)?;
-    let (mut aliases, mut known_dirs) = (Aliases::default(), HashSet::new());
+    let (mut aliases, mut known_dirs) = (Aliases::default(), BTreeSet::new());
     if !is_file {
       let conf_dir = conf.as_mut().and_then(|cs| cs.refresh_dir(u).ok().flatten());
       let (links, _) = scan_subdirs(&root, &root, watcher.policy().map(Arc::as_ref), conf_dir.as_deref(), &mut known_dirs, None, None);
       links.into_iter().for_each(|(p, c)| aliases.register(&root, p, c, Some(&mut nw)));
     }
     let nw_slot = Arc::new(Mutex::new(Some(nw)));
-    let worker =
-      Worker { root, is_file, target_file, filter, conf, aliases, known_dirs, debounce, pending: HashMap::new(), nw: Arc::clone(&nw_slot), weak: Arc::downgrade(&watcher), stop: Arc::clone(&stop) };
+    let worker = Worker {
+      root,
+      is_file,
+      target_file,
+      filter,
+      conf,
+      aliases,
+      known_dirs,
+      debounce,
+      seq: 0,
+      pending: HashMap::new(),
+      due_queue: VecDeque::new(),
+      nw: Arc::clone(&nw_slot),
+      weak: Arc::downgrade(&watcher),
+      stop: Arc::clone(&stop),
+    };
     std::thread::Builder::new().name("cordis-fs-watcher".into()).spawn(move || worker.run(rx, overflow)).map_err(map_io)?;
     watcher.emit_ready();
     Ok(Box::new(move || {
@@ -2266,7 +2329,8 @@ pub mod confine {
   }
   fn read_bounded_file(file: std::fs::File, display_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     let cap = max_bytes.saturating_add(1);
-    let mut buf = Vec::new();
+    let hint = file.metadata().ok().map_or(0, |m| (m.len().min(cap as u64)) as usize);
+    let mut buf = Vec::with_capacity(hint);
     file.take(cap as u64).read_to_end(&mut buf)?;
     if buf.len() > max_bytes {
       return Err(io::Error::new(io::ErrorKind::InvalidData, format!("file {} exceeds maximum allowed size ({max_bytes} bytes)", display_path.display())));
