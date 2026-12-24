@@ -10,7 +10,7 @@ Native Rust HTTP server for Cordis built on `ntex`, `tokio`, `serde`, and `futur
 
 ## Related
 
-- TypeScript runnable example: [`examples/http-api`](../../examples/http-api)
+- Rust runnable example: [`examples/rust-server`](../../examples/rust-server)
 - Guide: [HTTP Server](../../docs/guide/essentials/http-server.md)
 
 ## Verification

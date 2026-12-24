@@ -3627,7 +3627,7 @@ pub mod security {
     #[cfg(feature = "tls")]
     pub mod tls {
       use std::sync::atomic::{AtomicU64, Ordering};
-      use std::sync::{Arc, Mutex, OnceLock};
+      use std::sync::{Arc, LazyLock, Mutex};
 
       use rustls::client::{ClientConfig as RustlsClientConfig, ClientSessionMemoryCache};
       use rustls::crypto::CryptoProvider;
@@ -3642,8 +3642,8 @@ pub mod security {
       static HITS: AtomicU64 = AtomicU64::new(0);
 
       fn cache() -> &'static Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>> {
-        static C: OnceLock<Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>>> = OnceLock::new();
-        C.get_or_init(|| Mutex::new(LruCache::with_capacity(DEFAULT_VALIDATED_TLS_CACHE_CAPACITY)))
+        static C: LazyLock<Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>>> = LazyLock::new(|| Mutex::new(LruCache::with_capacity(DEFAULT_VALIDATED_TLS_CACHE_CAPACITY)));
+        &C
       }
       pub fn validated_tls_cache_builds() -> u64 {
         BUILDS.load(Ordering::Relaxed)
@@ -3655,29 +3655,25 @@ pub mod security {
         cache().lock().map_or(0, |g| g.len())
       }
       fn webpki_roots() -> &'static Arc<RootCertStore> {
-        static R: OnceLock<Arc<RootCertStore>> = OnceLock::new();
-        R.get_or_init(|| {
+        static R: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| {
           let mut r = RootCertStore::empty();
           r.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
           Arc::new(r)
-        })
+        });
+        &R
       }
       pub fn pq_crypto_provider(require_pq_kex: bool) -> Arc<CryptoProvider> {
-        static DEF: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
-        static PQ: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
-        if require_pq_kex {
-          Arc::clone(PQ.get_or_init(|| {
-            let mut p = rustls::crypto::aws_lc_rs::default_provider();
-            p.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
-            Arc::new(p)
-          }))
-        } else {
-          Arc::clone(DEF.get_or_init(|| {
-            let mut p = rustls::crypto::aws_lc_rs::default_provider();
-            p.kx_groups.sort_by_key(|g| g.name() != NamedGroup::X25519MLKEM768);
-            Arc::new(p)
-          }))
-        }
+        static DEF: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
+          let mut p = rustls::crypto::aws_lc_rs::default_provider();
+          p.kx_groups.sort_by_key(|g| g.name() != NamedGroup::X25519MLKEM768);
+          Arc::new(p)
+        });
+        static PQ: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
+          let mut p = rustls::crypto::aws_lc_rs::default_provider();
+          p.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+          Arc::new(p)
+        });
+        Arc::clone(if require_pq_kex { &PQ } else { &DEF })
       }
       pub fn cached_http_rustls_client_config(tls: &HttpTlsConfig) -> Result<Arc<RustlsClientConfig>, HttpError> {
         let dig = tls.digest();

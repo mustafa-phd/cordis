@@ -355,6 +355,19 @@ pub async fn start_server(ctx: &Context, mut cfg: ServerConfig) -> Server {
   Server::start(ctx, cfg).await.expect("start loopback test server")
 }
 
+pub fn text_route(server: &Server, ctx: &Context, method: &str, path: &str, body: &'static str) {
+  server
+    .on(ctx, method, path, move |_, res| async move {
+      res.text(body);
+      Ok(())
+    })
+    .unwrap();
+}
+
+pub fn ok_route(server: &Server, ctx: &Context, path: &str) {
+  text_route(server, ctx, "GET", path, "ok");
+}
+
 pub async fn connect_loopback(port: u16) -> TcpStream {
   TcpStream::connect(("127.0.0.1", port)).await.expect("connect to loopback server")
 }
