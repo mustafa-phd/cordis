@@ -793,19 +793,19 @@ where
         BinOp::Eq | BinOp::Ne => TemplateValue::Bool(eval_value_eq(la, ra, budget, sp)? ^ (*op == BinOp::Ne)),
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
           let ord = match (la, ra) {
-            (TemplateValue::Int(x), TemplateValue::Int(y)) => x.cmp(y),
-            (TemplateValue::String(x), TemplateValue::String(y)) => eval_str_cmp(x, y, budget, sp)?,
-            _ => as_f64(la)
-              .zip(as_f64(ra))
-              .and_then(|(a, b)| a.partial_cmp(&b))
-              .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot compare {} and {}", la.type_name(), ra.type_name())), sp))?,
+            (TemplateValue::Int(x), TemplateValue::Int(y)) => Some(x.cmp(y)),
+            (TemplateValue::Int(x), TemplateValue::Float(y)) => cmp_i64_f64(*x, *y),
+            (TemplateValue::Float(x), TemplateValue::Int(y)) => cmp_i64_f64(*y, *x).map(Ordering::reverse),
+            (TemplateValue::Float(x), TemplateValue::Float(y)) => x.partial_cmp(y),
+            (TemplateValue::String(x), TemplateValue::String(y)) => Some(eval_str_cmp(x, y, budget, sp)?),
+            _ => return Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot compare {} and {}", la.type_name(), ra.type_name())), sp)),
           };
-          TemplateValue::Bool(match op {
+          TemplateValue::Bool(ord.is_some_and(|ord| match op {
             BinOp::Lt => ord == Ordering::Less,
             BinOp::Le => ord != Ordering::Greater,
             BinOp::Gt => ord == Ordering::Greater,
             _ => ord != Ordering::Less,
-          })
+          }))
         }
         BinOp::Add if matches!(la, TemplateValue::String(_)) || matches!(ra, TemplateValue::String(_)) => {
           let rem = budget.remaining_alloc();
@@ -867,7 +867,7 @@ fn eval_value_eq(left: &TemplateValue, right: &TemplateValue, budget: &mut VmBud
       (TemplateValue::Bool(a), TemplateValue::Bool(b)) if a == b => {}
       (TemplateValue::Int(a), TemplateValue::Int(b)) if a == b => {}
       (TemplateValue::Float(a), TemplateValue::Float(b)) if a == b => {}
-      (TemplateValue::Int(a), TemplateValue::Float(b)) | (TemplateValue::Float(b), TemplateValue::Int(a)) if (*a as f64) == *b => {}
+      (TemplateValue::Int(a), TemplateValue::Float(b)) | (TemplateValue::Float(b), TemplateValue::Int(a)) if cmp_i64_f64(*a, *b) == Some(Ordering::Equal) => {}
       (TemplateValue::String(a), TemplateValue::String(b)) if a.len() == b.len() && eval_str_cmp(a, b, budget, sp)? == Ordering::Equal => {}
       (TemplateValue::List(a), TemplateValue::List(b)) if a.len() == b.len() => {
         if !a.is_empty() {
@@ -891,6 +891,25 @@ fn eval_value_eq(left: &TemplateValue, right: &TemplateValue, budget: &mut VmBud
     }
   }
   Ok(true)
+}
+
+fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
+  const MIN_I64_F64: f64 = -9_223_372_036_854_775_808.0;
+  const MAX_I64_PLUS_1_F64: f64 = 9_223_372_036_854_775_808.0;
+  if f.is_nan() {
+    return None;
+  }
+  if f < MIN_I64_F64 {
+    return Some(Ordering::Greater);
+  }
+  if f >= MAX_I64_PLUS_1_F64 {
+    return Some(Ordering::Less);
+  }
+  let fi = f.trunc() as i64;
+  Some(match i.cmp(&fi) {
+    Ordering::Equal => 0.0_f64.partial_cmp(&f.fract()).unwrap_or(Ordering::Equal),
+    ord => ord,
+  })
 }
 
 fn as_f64(v: &TemplateValue) -> Option<f64> {
@@ -1561,11 +1580,21 @@ impl<'a> Scanner<'a> {
     Err(TemplateError::parse("unclosed `{#if}` block", self.sp(open)))
   }
   fn scan_each(&mut self, header: &str, sp: SourceSpan, open: usize, mode: BlockMode) -> Result<IrOp, TemplateError> {
-    let (iter_src, binding) = header.rsplit_once(" as ").ok_or_else(|| TemplateError::parse("expected `{#each iterable as item[, index]}`", sp))?;
-    let (item, index) = binding.split_once(',').map_or_else(|| (binding.trim().to_owned(), None), |(a, b)| (a.trim().to_owned(), Some(b.trim().to_owned())));
-    if item.is_empty() {
-      return Err(TemplateError::parse("missing loop item variable name", sp));
+    let (iter_src, binding) = split_each_header(header).ok_or_else(|| TemplateError::parse("expected `{#each iterable as item[, index]}`", sp))?;
+    let (item_str, index_str) = match binding.split_once(',') {
+      None => (binding.trim(), None),
+      Some((a, b)) => {
+        let idx = b.trim();
+        if !is_valid_loop_ident(idx) {
+          return Err(TemplateError::parse(if idx.is_empty() { "missing loop index variable name".into() } else { format!("invalid loop index variable `{idx}`") }, sp));
+        }
+        (a.trim(), Some(idx))
+      }
+    };
+    if !is_valid_loop_ident(item_str) {
+      return Err(TemplateError::parse(if item_str.is_empty() { "missing loop item variable name".into() } else { format!("invalid loop item variable `{item_str}`") }, sp));
     }
+    let (item, index) = (item_str.to_owned(), index_str.map(str::to_owned));
     let (iter_trimmed, iter_lead) = trim_with_lead(iter_src);
     let iter_sp = self.sp(sp.offset + iter_lead);
     let iterable = compile_expression(iter_trimmed, iter_sp, self.limits)?;
@@ -1622,7 +1651,12 @@ impl<'a> Scanner<'a> {
         if k == "name" {
           slot_name = match v {
             ComponentAttrVal::Str(s) => Some(s.to_owned()),
-            _ => None,
+            ComponentAttrVal::Expr { offset, .. } => {
+              return Err(TemplateError::parse("dynamic `<slot name={...}>` expression is not supported; slot names must be static strings", self.sp(offset)));
+            }
+            ComponentAttrVal::Bool => {
+              return Err(TemplateError::parse("`<slot name>` requires a static string value", self.sp(open)));
+            }
           };
         }
       } else {
@@ -1941,7 +1975,7 @@ fn scan_component_attr<'a>(header: &'a str, mut p: usize, base_off: usize, sp: i
       p += 1;
     }
     if p >= bytes.len() {
-      return Ok(Some((name, ComponentAttrVal::Str(""), p)));
+      return Err(TemplateError::parse(format!("missing value for attribute `{name}` after `=`"), sp(base_off + p)));
     }
     let val = match bytes[p] {
       q @ (b'"' | b'\'') => {
@@ -1966,6 +2000,42 @@ fn scan_component_attr<'a>(header: &'a str, mut p: usize, base_off: usize, sp: i
     };
     return Ok(Some((name, val, p)));
   }
+}
+
+fn split_each_header(header: &str) -> Option<(&str, &str)> {
+  let bytes = header.as_bytes();
+  let (mut i, mut depth, mut quote, mut split_at) = (0usize, 0usize, None::<u8>, None::<usize>);
+  while i < bytes.len() {
+    let b = bytes[i];
+    if let Some(q) = quote {
+      if b == b'\\' && i + 1 < bytes.len() {
+        i += 2;
+        continue;
+      }
+      if b == q {
+        quote = None;
+      }
+      i += 1;
+      continue;
+    }
+    match b {
+      b'"' | b'\'' => quote = Some(b),
+      b'(' | b'[' => depth += 1,
+      b')' | b']' => depth = depth.saturating_sub(1),
+      b'a' if depth == 0 && i > 0 && i + 2 < bytes.len() && bytes[i + 1] == b's' && bytes[i - 1].is_ascii_whitespace() && bytes[i + 2].is_ascii_whitespace() => {
+        split_at = Some(i);
+      }
+      _ => {}
+    }
+    i += 1;
+  }
+  let pos = split_at?;
+  Some((&header[..pos], &header[pos + 2..]))
+}
+
+fn is_valid_loop_ident(s: &str) -> bool {
+  let bytes = s.as_bytes();
+  bytes.first().is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') && bytes[1..].iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_') && !matches!(s, "true" | "false" | "null")
 }
 
 fn has_kw(s: &str, kw: &str) -> bool {
@@ -2580,13 +2650,14 @@ impl ResolvedGraph {
     if self.touch_flags.is_empty() {
       return;
     }
-    let epoch = eviction_epoch.load(AtomicOrdering::Relaxed);
-    if self.touched_epoch.load(AtomicOrdering::Relaxed) != epoch && self.touched_epoch.swap(epoch, AtomicOrdering::Relaxed) != epoch {
+    let epoch = eviction_epoch.load(AtomicOrdering::Acquire);
+    if self.touched_epoch.load(AtomicOrdering::Acquire) < epoch {
       for flag in self.touch_flags.iter() {
-        if !flag.load(AtomicOrdering::Relaxed) {
-          flag.store(true, AtomicOrdering::Relaxed);
+        if !flag.load(AtomicOrdering::Acquire) {
+          flag.store(true, AtomicOrdering::Release);
         }
       }
+      self.touched_epoch.fetch_max(epoch, AtomicOrdering::Release);
     }
   }
 }
@@ -2707,7 +2778,7 @@ impl ResolvedCache {
     }
   }
   fn bump_eviction_epoch(&self) {
-    self.eviction_epoch.fetch_add(1, AtomicOrdering::Relaxed);
+    self.eviction_epoch.fetch_add(1, AtomicOrdering::Release);
   }
 }
 
@@ -2730,6 +2801,7 @@ struct Entry {
 pub struct TemplateCache {
   artifacts: HashMap<Blake3Hash, Artifact>,
   evict_queue: VecDeque<(TemplateId, u64)>,
+  unbound_queue: VecDeque<TemplateId>,
   bound_paths: usize,
   max_artifacts: usize,
   path_to_id: HashMap<PathBuf, TemplateId>,
@@ -2755,6 +2827,7 @@ impl TemplateCache {
     Self {
       artifacts: HashMap::new(),
       evict_queue: VecDeque::new(),
+      unbound_queue: VecDeque::new(),
       bound_paths: 0,
       max_artifacts: DEFAULT_MAX_ARTIFACTS,
       path_to_id: HashMap::new(),
@@ -2798,6 +2871,22 @@ impl TemplateCache {
   pub fn set_max_artifacts(&mut self, cap: usize) {
     self.max_artifacts = cap.max(1);
     self.evict_paths_to(self.max_artifacts);
+    self.prune_unbound_to(self.max_unbound());
+  }
+  fn max_unbound(&self) -> usize {
+    self.max_artifacts.saturating_mul(2)
+  }
+  fn prune_unbound_to(&mut self, target: usize) {
+    while self.entries.len().saturating_sub(self.bound_paths) > target {
+      let Some(tid) = self.unbound_queue.pop_front() else { break };
+      if self.entries.get(&tid).is_some_and(|e| e.hash.is_none() && e.rdeps.is_empty()) {
+        self.set_dependencies_inner(tid, HashSet::new());
+        self.prune_if_orphan(tid);
+      }
+    }
+    if self.unbound_queue.len() > target.saturating_mul(2).saturating_add(64) {
+      self.unbound_queue.retain(|tid| self.entries.get(tid).is_some_and(|e| e.hash.is_none() && e.rdeps.is_empty()));
+    }
   }
   pub fn max_artifacts(&self) -> usize {
     self.max_artifacts
@@ -2909,12 +2998,12 @@ impl TemplateCache {
     }
   }
   fn evict_paths_to(&mut self, target: usize) {
-    let (mut detached, mut detached_paths, mut swept) = (Vec::new(), Vec::new(), false);
+    let (mut detached, mut detached_paths) = (Vec::new(), Vec::new());
     while self.bound_paths > target {
       let Some((tid, g)) = self.evict_queue.pop_front() else { break };
       let Some(entry) = self.entries.get(&tid).filter(|e| e.hash.is_some() && e.path_gen == g) else { continue };
-      if entry.referenced.swap(false, AtomicOrdering::Relaxed) {
-        swept = true;
+      if entry.referenced.swap(false, AtomicOrdering::AcqRel) {
+        self.resolved.bump_eviction_epoch();
         self.evict_queue.push_back((tid, g));
         continue;
       }
@@ -2926,9 +3015,6 @@ impl TemplateCache {
         detached.push(tid);
         detached_paths.push(path);
       }
-    }
-    if swept {
-      self.resolved.bump_eviction_epoch();
     }
     if !detached.is_empty() {
       let affected = self.reverse_dependents_many(detached);
@@ -2947,7 +3033,7 @@ impl TemplateCache {
     if let Some(e) = self.entries.get_mut(&id) {
       e.props = props;
       e.path_gen = g;
-      e.referenced.store(false, AtomicOrdering::Relaxed);
+      e.referenced.store(false, AtomicOrdering::Release);
       if e.hash.is_none() {
         self.bound_paths += 1;
       }
@@ -2963,7 +3049,7 @@ impl TemplateCache {
       self.release_ref(id, p);
     }
     self.artifacts.entry(hash).or_insert_with(|| Artifact { tpl: Arc::clone(tpl), ids: HashSet::new() }).ids.insert(id);
-    let deps = tpl.imports.iter().filter_map(|i| resolve_rel(path, &i.path)).map(|p| self.intern_path(p)).filter(|&d| d != id).collect();
+    let deps = tpl.imports.iter().filter_map(|i| resolve_rel(path, &i.path)).map(|p| self.intern_path_raw(p)).filter(|&d| d != id).collect();
     self.set_dependencies_inner(id, deps);
     let affected = self.reverse_dependents_many([id]);
     self.invalidate_resolved(&affected);
@@ -2985,8 +3071,7 @@ impl TemplateCache {
     }
     out
   }
-  pub fn intern_path(&mut self, path: impl AsRef<Path>) -> TemplateId {
-    let pb = normalize_path(path.as_ref());
+  fn intern_path_raw(&mut self, pb: PathBuf) -> TemplateId {
     if let Some(&id) = self.path_to_id.get(&pb) {
       return id;
     }
@@ -2995,6 +3080,16 @@ impl TemplateCache {
     self.index_path(id, &pb);
     self.path_to_id.insert(pb.clone(), id);
     self.entries.insert(id, Entry { path: pb, ..Default::default() });
+    id
+  }
+  pub fn intern_path(&mut self, path: impl AsRef<Path>) -> TemplateId {
+    let pb = normalize_path(path.as_ref());
+    if let Some(&id) = self.path_to_id.get(&pb) {
+      return id;
+    }
+    self.prune_unbound_to(self.max_unbound().saturating_sub(1));
+    let id = self.intern_path_raw(pb);
+    self.unbound_queue.push_back(id);
     id
   }
   fn set_dependencies_inner(&mut self, parent: TemplateId, deps: HashSet<TemplateId>) {
@@ -3048,7 +3143,7 @@ impl TemplateCache {
     let id = *self.path_to_id.get(norm)?;
     let entry = self.entries.get(&id).filter(|e| e.hash == Some(hash))?;
     let a = self.artifacts.get(&hash)?;
-    entry.referenced.store(true, AtomicOrdering::Relaxed);
+    entry.referenced.store(true, AtomicOrdering::Release);
     self.skip_count.fetch_add(1, AtomicOrdering::Relaxed);
     Some(CacheUpdateOutcome { status: CacheStatus::Unchanged, id, hash, template: Arc::clone(&a.tpl) })
   }
@@ -3073,7 +3168,7 @@ impl TemplateCache {
       self.compile_count += 1;
     }
     self.evict_paths_to(self.max_artifacts.saturating_sub(1));
-    let id = self.intern_path(norm);
+    let id = self.intern_path_raw(norm.to_path_buf());
     self.bind(id, norm, hash, props, &template);
     self.ledger.append(if dedup { "template.deduplicate" } else { "template.compile" }, hash);
     CacheUpdateOutcome { status: if dedup { CacheStatus::Deduplicated } else { CacheStatus::Compiled }, id, hash, template }
@@ -3108,9 +3203,9 @@ impl TemplateCache {
   }
   fn touch_entry(&self, id: TemplateId) {
     if let Some(e) = self.entries.get(&id)
-      && !e.referenced.load(AtomicOrdering::Relaxed)
+      && !e.referenced.load(AtomicOrdering::Acquire)
     {
-      e.referenced.store(true, AtomicOrdering::Relaxed);
+      e.referenced.store(true, AtomicOrdering::Release);
     }
   }
   fn resolve_graph(&self, root: Option<(TemplateId, PathBuf, Arc<CompiledTemplate>)>, namespace: Option<&Path>) -> Result<ResolvedGraph, TemplateError> {
@@ -3166,7 +3261,7 @@ impl TemplateCache {
         by_path.insert(cur_path, local);
       }
     }
-    let epoch = self.resolved.eviction_epoch.load(AtomicOrdering::Relaxed);
+    let epoch = self.resolved.eviction_epoch.load(AtomicOrdering::Acquire);
     Ok(ResolvedGraph {
       components: Arc::new(flat),
       scoped: Arc::new(ScopedComponents::new(root_path, by_path, hash_to_path, flat_paths)),
@@ -3281,6 +3376,53 @@ impl Default for TemplateConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateInterceptMeta {
   pub namespace: Option<String>,
+}
+impl TemplateInterceptMeta {
+  fn denied() -> Self {
+    Self { namespace: Some(String::new()) }
+  }
+  pub fn intersect(&self, other: &Self) -> Self {
+    match (self.namespace.as_deref(), other.namespace.as_deref()) {
+      (None, None) => Self { namespace: None },
+      (Some(a), None) => normalize_namespace_str(a).map_or_else(Self::denied, |ns| Self { namespace: Some(ns) }),
+      (None, Some(b)) => normalize_namespace_str(b).map_or_else(Self::denied, |ns| Self { namespace: Some(ns) }),
+      (Some(a), Some(b)) => match (normalize_namespace_str(a), normalize_namespace_str(b)) {
+        (Some(na), Some(nb)) => {
+          let (pa, pb) = (Path::new(&na), Path::new(&nb));
+          if pb.starts_with(pa) {
+            Self { namespace: Some(nb) }
+          } else if pa.starts_with(pb) {
+            Self { namespace: Some(na) }
+          } else {
+            Self::denied()
+          }
+        }
+        _ => Self::denied(),
+      },
+    }
+  }
+}
+
+fn normalize_namespace_str(raw: &str) -> Option<String> {
+  let ns = raw.trim();
+  if ns.is_empty() || ns.contains('\0') || ns.contains('\\') || ns.starts_with('/') || Path::new(ns).is_absolute() || ns.split('/').any(|seg| seg == "..") {
+    return None;
+  }
+  let mut out = String::with_capacity(ns.len());
+  for comp in Path::new(ns).components() {
+    match comp {
+      PathComp::CurDir => {}
+      PathComp::Normal(seg) => {
+        let s = seg.to_str()?;
+        if !out.is_empty() {
+          out.push('/');
+        }
+        out.push_str(s);
+      }
+      PathComp::ParentDir | PathComp::RootDir | PathComp::Prefix(_) => return None,
+    }
+  }
+  (!out.is_empty()).then_some(out)
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TemplateRequest {
@@ -3397,12 +3539,13 @@ impl TemplateService {
 impl Service for TemplateService {
   const NAME: &'static str = TEMPLATE_SERVICE_NAME;
   type Metadata = TemplateInterceptMeta;
+  fn merge_intercept(&self, values: &[Self::Metadata]) -> Self::Metadata {
+    values.iter().fold(TemplateInterceptMeta::default(), |acc, layer| acc.intersect(layer))
+  }
 }
 fn resolve_scoped_path(ns: &str, raw_path: &str) -> Result<(PathBuf, PathBuf), TemplateError> {
-  let ns_path = normalize_path(Path::new(ns));
-  if ns_path.as_os_str().is_empty() || ns_path.components().any(|c| matches!(c, PathComp::ParentDir)) {
-    return Err(TemplateError::Cache(format!("invalid template namespace `{ns}`")));
-  }
+  let norm_ns = normalize_namespace_str(ns).ok_or_else(|| TemplateError::Cache(format!("invalid template namespace `{ns}`")))?;
+  let ns_path = PathBuf::from(&norm_ns);
   if raw_path.starts_with(['/', '\\']) || raw_path.contains(['\\', '\0']) {
     return Err(TemplateError::Cache(format!("template path `{raw_path}` is not allowed within namespace `{ns}`")));
   }
@@ -3430,11 +3573,11 @@ fn resolve_scoped_path(ns: &str, raw_path: &str) -> Result<(PathBuf, PathBuf), T
 
 fn resolve_scoped_entry(scope: &Scoped<TemplateService>, raw_path: &str) -> Result<(PathBuf, Option<PathBuf>), TemplateError> {
   match scope.resolve_intercept().namespace {
-    Some(ref ns) if !ns.is_empty() => {
+    Some(ref ns) => {
       let (ns_path, joined) = resolve_scoped_path(ns, raw_path)?;
       Ok((joined, Some(ns_path)))
     }
-    _ => Ok((normalize_path(Path::new(raw_path)), None)),
+    None => Ok((normalize_path(Path::new(raw_path)), None)),
   }
 }
 
@@ -3506,11 +3649,14 @@ mod watcher_impl {
         let alt_path =
           (raw_root != canonical_root).then(|| rel_path.as_deref().map(|rp| normalize_path(&if path.starts_with(&canonical_root) { raw_root.join(rp) } else { canonical_root.join(rp) }))).flatten();
         let inv = match ev.kind {
-          WatchEventKind::RemoveDir => {
+          WatchEventKind::RemoveDir | WatchEventKind::CreateDir => {
             let prefixes = if is_root { [Some(raw_root.as_path()), Some(canonical_root.as_path()), None] } else { [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()] };
             Some(lock::write(&cache).evict_dir_prefixes(&prefixes, is_root))
           }
-          WatchEventKind::Any if !is_template_path(&path) && is_root => Some(lock::write(&cache).evict_dir_prefixes(&[Some(raw_root.as_path()), Some(canonical_root.as_path())], true)),
+          WatchEventKind::Any if !is_template_path(&path) => {
+            let prefixes = if is_root { [Some(raw_root.as_path()), Some(canonical_root.as_path()), None] } else { [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()] };
+            Some(lock::write(&cache).evict_dir_prefixes(&prefixes, is_root))
+          }
           WatchEventKind::Remove | WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any if is_template_path(&path) => {
             let paths: Vec<&Path> = [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()].into_iter().flatten().collect();
             Some(lock::write(&cache).evict_paths(&paths))

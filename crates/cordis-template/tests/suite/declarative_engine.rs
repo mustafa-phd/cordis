@@ -1957,3 +1957,92 @@ async fn single_pass_start_tag_slot_detection_matches_unslotted_and_slotted_ir()
   let dyn_html = render_all_modes(&dyn_slot, &props([("name", TemplateValue::from("hdr"))]), &ctx).await;
   assert_eq!(dyn_html, "<article><header>no-hdr</header><main><div slot=\"hdr\">Dyn</div><div slot=\"\">Empty</div></main><footer>no-ftr</footer></article>");
 }
+
+#[test]
+fn vm_exact_large_integer_and_ieee754_nan_comparisons() {
+  let ctx = RenderContext::new();
+  let eval = |expr: &str, p: &HashMap<String, TemplateValue>| render(&format!("{{{expr}}}"), p, &ctx).unwrap();
+
+  // > 2^53 mixed i64 / f64 comparisons must not lose precision via `i64 as f64`.
+  let big_p = props([
+    ("i_odd", TemplateValue::Int(9_007_199_254_740_993)),
+    ("i_even", TemplateValue::Int(9_007_199_254_740_992)),
+    ("f_even", TemplateValue::Float(9_007_199_254_740_992.0)),
+    ("i_max", TemplateValue::Int(i64::MAX)),
+    ("i_max_m1", TemplateValue::Int(i64::MAX - 1)),
+    ("f_2p63", TemplateValue::Float(9_223_372_036_854_775_808.0)),
+    ("f_below_max", TemplateValue::Float(9_223_372_036_854_774_784.0)),
+    ("i_min", TemplateValue::Int(i64::MIN)),
+    ("f_neg_2p63", TemplateValue::Float(-9_223_372_036_854_775_808.0)),
+    ("f_inf", TemplateValue::Float(f64::INFINITY)),
+    ("f_ninf", TemplateValue::Float(f64::NEG_INFINITY)),
+    ("f_nzero", TemplateValue::Float(-0.0)),
+    ("f_nhalf", TemplateValue::Float(-0.5)),
+  ]);
+  assert_eq!(eval("i_odd == f_even", &big_p), "false");
+  assert_eq!(eval("i_odd != f_even", &big_p), "true");
+  assert_eq!(eval("i_odd > f_even", &big_p), "true");
+  assert_eq!(eval("i_odd >= f_even", &big_p), "true");
+  assert_eq!(eval("i_odd < f_even", &big_p), "false");
+  assert_eq!(eval("i_odd <= f_even", &big_p), "false");
+  assert_eq!(eval("f_even < i_odd", &big_p), "true");
+  assert_eq!(eval("f_even > i_odd", &big_p), "false");
+  assert_eq!(eval("i_even == f_even", &big_p), "true");
+  assert_eq!(eval("i_even <= f_even", &big_p), "true");
+  assert_eq!(eval("i_even >= f_even", &big_p), "true");
+  assert_eq!(eval("i_max == f_2p63", &big_p), "false");
+  assert_eq!(eval("i_max < f_2p63", &big_p), "true");
+  assert_eq!(eval("i_max > f_below_max", &big_p), "true");
+  assert_eq!(eval("i_max > i_max_m1", &big_p), "true");
+  assert_eq!(eval("i_min == f_neg_2p63", &big_p), "true");
+  assert_eq!(eval("i_min > f_ninf", &big_p), "true");
+  assert_eq!(eval("i_max < f_inf", &big_p), "true");
+  assert_eq!(eval("0 == f_nzero", &big_p), "true");
+  assert_eq!(eval("0 > f_nhalf", &big_p), "true");
+  assert_eq!(eval("-1 < f_nhalf", &big_p), "true");
+
+  // IEEE 754 NaN comparisons never abort with TypeMismatch.
+  let nan_p = props([("nan", TemplateValue::Float(f64::NAN)), ("n", TemplateValue::Int(1)), ("f", TemplateValue::Float(1.5))]);
+  for expr in ["nan < n", "nan <= n", "nan > n", "nan >= n", "nan == n", "n < nan", "n <= nan", "n > nan", "n >= nan", "nan < f", "nan <= f", "nan > f", "nan >= f", "nan == nan", "nan < nan"] {
+    assert_eq!(eval(expr, &nan_p), "false", "expected `{expr}` to evaluate to false");
+  }
+  for expr in ["nan != n", "n != nan", "nan != f", "nan != nan"] {
+    assert_eq!(eval(expr, &nan_p), "true", "expected `{expr}` to evaluate to true");
+  }
+
+  // Incompatible types still produce a TypeMismatch VM error.
+  let err = render("{1 < 'a'}", &HashMap::new(), &ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::TypeMismatch(_), .. }), "expected TypeMismatch, got {err:?}");
+}
+
+#[test]
+fn parser_handles_multiline_loops_and_rejects_malformed_loops_dynamic_slot_and_trailing_equals() {
+  let ctx = RenderContext::new();
+  let items = props([("items", TemplateValue::List(vec![TemplateValue::from("a"), TemplateValue::from("b")]))]);
+
+  // 1. Multiline `{#each}` headers and string literals containing ` as ` compile and render cleanly.
+  assert_eq!(render("{#each items\n  as item}{item}{/each}", &items, &ctx).unwrap(), "ab");
+  assert_eq!(render("{#each items\n  as\n  item,\n  idx}{idx}:{item};{/each}", &items, &ctx).unwrap(), "0:a;1:b;");
+  assert_eq!(render("{#each ['x as y', 'z']\n  as item, i}{i}={item};{/each}", &HashMap::new(), &ctx).unwrap(), "0=x as y;1=z;");
+
+  // 2. Malformed loop bindings return a parse error instead of miscompiling.
+  for bad_loop in [
+    "{#each items as item,}{item}{/each}", "{#each items as item, idx, extra}{item}{/each}", "{#each items as 123}{/each}", "{#each items as a b}{/each}", "{#each items as item, 456}{item}{/each}",
+    "{#each items as true}{/each}", "{#each items as}{/each}", "{#each as item}{item}{/each}",
+  ] {
+    let err = TemplateCompiler::new().compile(bad_loop).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }), "expected Parse error for `{bad_loop}`, got {err:?}");
+  }
+
+  // 3. Dynamic `<slot name={...}>` and boolean `<slot name>` return a parse error instead of becoming default slots.
+  for bad_slot in ["<slot name={slotName} />", "<slot name={slotName}>fallback</slot>", "<slot name />"] {
+    let err = TemplateCompiler::new().compile(bad_slot).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }), "expected Parse error for `{bad_slot}`, got {err:?}");
+  }
+
+  // 4. Trailing `=` with missing attribute value in component/slot tags returns a parse error.
+  for bad_attr in ["<Card title= />", "<Card title= >body</Card>", "<Card a=\"ok\" b= />", "<slot name= />"] {
+    let err = TemplateCompiler::new().compile(bad_attr).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }), "expected Parse error for `{bad_attr}`, got {err:?}");
+  }
+}

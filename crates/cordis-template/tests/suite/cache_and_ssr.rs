@@ -1930,3 +1930,245 @@ fn concurrent_reads_proceed_while_register_template_compiles_large_template() {
   assert_eq!(unchanged.status, CacheStatus::Unchanged);
   assert_eq!(svc.cache().read().unwrap().skip_count(), 1);
 }
+
+#[tokio::test]
+async fn nested_template_intercept_enforces_monotonic_fail_closed_confinement() {
+  let none = TemplateInterceptMeta::default();
+  let ta = TemplateInterceptMeta { namespace: Some("tenant_a".into()) };
+  let ta_sub = TemplateInterceptMeta { namespace: Some("tenant_a/widgets".into()) };
+  let tb = TemplateInterceptMeta { namespace: Some("tenant_b".into()) };
+  let ta2 = TemplateInterceptMeta { namespace: Some("tenant_a2".into()) };
+  let denied = TemplateInterceptMeta { namespace: Some(String::new()) };
+
+  // 1. Direct monotonic intersection laws.
+  assert_eq!(none.intersect(&none), none);
+  assert_eq!(ta.intersect(&none), ta);
+  assert_eq!(none.intersect(&TemplateInterceptMeta { namespace: Some("./tenant_a/".into()) }), ta);
+  assert_eq!(ta.intersect(&ta_sub), ta_sub);
+  assert_eq!(ta_sub.intersect(&ta), ta_sub);
+  assert_eq!(ta.intersect(&tb), denied);
+  assert_eq!(ta.intersect(&ta2), denied);
+  for bad in ["", "   ", ".", "./.", "../other", "tenant_a/../tenant_b", "/tenant_a", "tenant_a\\widgets", "tenant_a\0widgets"] {
+    let invalid = TemplateInterceptMeta { namespace: Some(bad.into()) };
+    assert_eq!(none.intersect(&invalid), denied, "single invalid `{bad:?}` must fail closed");
+    assert_eq!(ta.intersect(&invalid), denied, "nested invalid `{bad:?}` must fail closed");
+    assert_eq!(denied.intersect(&ta), denied, "denied state must remain sticky");
+    assert_eq!(denied.intersect(&none), denied, "denied state intersected with None must remain sticky");
+  }
+
+  // 2. Runtime CallableService::invoke enforcement across nested contexts.
+  let (app, root_svc) = start_template_service().await;
+  root_svc.register_template("tenant_a/home.cordis", "<p>a-home</p>").unwrap();
+  root_svc.register_template("tenant_a/widgets/card.cordis", "<p>a-card</p>").unwrap();
+  root_svc.register_template("tenant_b/secret.cordis", "<p>b-secret</p>").unwrap();
+
+  let call_path = |ctx: &cordis_core::Context, path: &str| {
+    let svc = ctx.get_service::<TemplateService>().unwrap();
+    svc.call(TemplateRequest { path: path.into(), props: HashMap::new() })
+  };
+
+  // Narrowing: tenant_a -> tenant_a/widgets allows card.cordis, blocks home.cordis.
+  let outer_a = app.intercept::<TemplateService>(ta.clone());
+  let narrowed = outer_a.intercept::<TemplateService>(ta_sub.clone());
+  assert_eq!(call_path(&narrowed, "card.cordis").unwrap().html, "<p>a-card</p>");
+  assert!(matches!(call_path(&narrowed, "home.cordis"), Err(TemplateError::Cache(_))));
+
+  // Inner None retains outer tenant_a confinement.
+  let inner_none = outer_a.intercept::<TemplateService>(none.clone());
+  assert_eq!(call_path(&inner_none, "home.cordis").unwrap().html, "<p>a-home</p>");
+  assert!(matches!(call_path(&inner_none, "tenant_b/secret.cordis"), Err(TemplateError::Cache(_))));
+  assert!(matches!(call_path(&inner_none, "../tenant_b/secret.cordis"), Err(TemplateError::Cache(_))));
+
+  // Inner wider ancestor (tenant_a/widgets -> tenant_a) retains narrower tenant_a/widgets.
+  let outer_sub = app.intercept::<TemplateService>(ta_sub.clone());
+  let widen_attempt = outer_sub.intercept::<TemplateService>(ta.clone());
+  assert_eq!(call_path(&widen_attempt, "card.cordis").unwrap().html, "<p>a-card</p>");
+  assert!(matches!(call_path(&widen_attempt, "home.cordis"), Err(TemplateError::Cache(_))));
+
+  // Single Some("") fails closed instead of granting unrestricted access.
+  let single_empty = app.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some(String::new()) });
+  assert!(matches!(call_path(&single_empty, "tenant_a/home.cordis"), Err(TemplateError::Cache(_))));
+
+  // Nested empty, disjoint, or traversal namespaces fail closed.
+  for bad_ns in ["", "tenant_b", "../other", "/tenant_a", "tenant_a\\widgets", "tenant_a\0"] {
+    let escaped = outer_a.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some(bad_ns.into()) });
+    assert!(matches!(call_path(&escaped, "home.cordis"), Err(TemplateError::Cache(_))), "expected fail-closed Cache error for nested `{bad_ns:?}`");
+    assert!(matches!(call_path(&escaped, "tenant_a/home.cordis"), Err(TemplateError::Cache(_))), "expected fail-closed Cache error for nested `{bad_ns:?}`");
+  }
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn mount_template_route_respects_nested_monotonic_intercepts() {
+  use cordis_template::mount_template_route;
+
+  use crate::{inject_bytes, start_server_with_templates};
+
+  let (ctx, server, svc) = start_server_with_templates(None).await;
+  svc.register_template("tenant_a/home.cordis", "<p>a-home</p>").unwrap();
+  svc.register_template("tenant_a/widgets/card.cordis", "<p>a-card</p>").unwrap();
+  svc.register_template("tenant_b/secret.cordis", "<p>b-secret</p>").unwrap();
+
+  let outer_a = ctx.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("tenant_a".into()) });
+  let inner_none = outer_a.intercept::<TemplateService>(TemplateInterceptMeta { namespace: None });
+  let _route = mount_template_route(&inner_none, "/a", "home.cordis", |_| HashMap::new()).unwrap();
+  let (status, _, body) = inject_bytes(&server, "/a").await;
+  assert_eq!(status, 200);
+  assert_eq!(body, "<p>a-home</p>");
+
+  // Disjoint or empty nested intercept fails closed at mount time.
+  let disjoint = outer_a.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("tenant_b".into()) });
+  assert!(matches!(mount_template_route(&disjoint, "/bad1", "secret.cordis", |_| HashMap::new()), Err(TemplateError::Cache(_))));
+  let empty = outer_a.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some(String::new()) });
+  assert!(matches!(mount_template_route(&empty, "/bad2", "tenant_a/home.cordis", |_| HashMap::new()), Err(TemplateError::Cache(_))));
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn watcher_handles_create_dir_and_non_root_wildcard_events_in_o1() {
+  use std::sync::{Arc, Mutex, RwLock};
+
+  use cordis_fs::{WatchEvent, WatchEventKind, WatchOptions, Watcher};
+  use cordis_template::TemplateWatcher;
+
+  let root_url = url::Url::parse("mem:///site/templates").unwrap();
+  let watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
+  let mut cache = TemplateCache::new();
+  let a = cache.compile_and_insert("/site/templates/blog/a.cordis", "<p>a</p>").unwrap().id;
+  let rel = cache.compile_and_insert("blog/rel.cordis", "<p>rel</p>").unwrap().id;
+  let page = cache.compile_and_insert("/site/templates/pages/home.cordis", "---\nimport A from \"../blog/a.cordis\";\n---\n<main><A /></main>").unwrap().id;
+  let sibling = cache.compile_and_insert("/site/templates/blog2/keep.cordis", "<p>keep</p>").unwrap().id;
+  let fresh_user = cache.compile_and_insert("/site/templates/pages/use_fresh.cordis", "---\nimport F from \"../fresh/Comp.cordis\";\n---\n<div><F /></div>").unwrap().id;
+  assert!(sibling.0 > 0);
+
+  let cache = Arc::new(RwLock::new(cache));
+  let events = Arc::new(Mutex::new(Vec::new()));
+  let events_cb = Arc::clone(&events);
+  let tpl_watcher = TemplateWatcher::attach(
+    Arc::clone(&watcher),
+    Arc::clone(&cache),
+    Some(Arc::new(move |inv| {
+      events_cb.lock().unwrap().push(inv);
+    })),
+  );
+
+  // 1. CreateDir on a directory with an unresolved import stub invalidates the dependent page.
+  watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///site/templates/fresh").unwrap(), kind: WatchEventKind::CreateDir });
+  {
+    let c = cache.read().unwrap();
+    assert!(c.get_by_path("/site/templates/pages/use_fresh.cordis").is_none());
+    assert!(c.get_by_path("/site/templates/blog2/keep.cordis").is_some());
+  }
+  assert!(events.lock().unwrap().last().unwrap().invalidated.contains(&fresh_user));
+
+  // 2. CreateDir on an existing directory invalidates entries under it + transitive dependents while keeping siblings.
+  watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///site/templates/blog").unwrap(), kind: WatchEventKind::CreateDir });
+  {
+    let c = cache.read().unwrap();
+    assert!(c.get_by_path("/site/templates/blog/a.cordis").is_none());
+    assert!(c.get_by_path("blog/rel.cordis").is_none());
+    assert!(c.get_by_path("/site/templates/pages/home.cordis").is_none());
+    assert!(c.get_by_path("/site/templates/blog2/keep.cordis").is_some());
+  }
+  {
+    let evs = events.lock().unwrap();
+    let last = evs.last().unwrap();
+    assert!(last.invalidated.contains(&a) && last.invalidated.contains(&rel) && last.invalidated.contains(&page));
+  }
+
+  // 3. Re-insert and emit non-root WatchEventKind::Any on `/site/templates/blog`.
+  let (a2, page2) = {
+    let mut c = cache.write().unwrap();
+    let a2 = c.compile_and_insert("/site/templates/blog/a.cordis", "<p>a2</p>").unwrap().id;
+    let page2 = c.compile_and_insert("/site/templates/pages/home.cordis", "---\nimport A from \"../blog/a.cordis\";\n---\n<main><A /></main>").unwrap().id;
+    (a2, page2)
+  };
+  watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///site/templates/blog").unwrap(), kind: WatchEventKind::Any });
+  {
+    let c = cache.read().unwrap();
+    assert!(c.get_by_path("/site/templates/blog/a.cordis").is_none());
+    assert!(c.get_by_path("/site/templates/pages/home.cordis").is_none());
+    assert!(c.get_by_path("/site/templates/blog2/keep.cordis").is_some());
+  }
+  {
+    let evs = events.lock().unwrap();
+    let last = evs.last().unwrap();
+    assert!(last.invalidated.contains(&a2) && last.invalidated.contains(&page2));
+  }
+
+  tpl_watcher.dispose();
+  watcher.dispose();
+}
+
+#[test]
+fn cache_caps_intern_path_unbound_records_and_prunes_on_shrink_and_invalidation() {
+  let mut cache = TemplateCache::new();
+  cache.set_max_artifacts(4);
+
+  for i in 0..500 {
+    cache.intern_path(format!("ghost/p{i}.cordis"));
+  }
+  assert!(cache.entry_count() <= 8, "unbound interned paths must be capped, got {}", cache.entry_count());
+
+  // Shrinking max_artifacts prunes excess unbound records immediately.
+  cache.set_max_artifacts(2);
+  assert!(cache.entry_count() <= 4, "shrinking cap must prune unbound records, got {}", cache.entry_count());
+
+  // Explicitly invalidating an unbound interned path prunes it cleanly.
+  let before = cache.entry_count();
+  cache.intern_path("ghost/explicit.cordis");
+  assert!(!cache.invalidate_path("ghost/explicit.cordis").is_empty());
+  assert!(cache.entry_count() <= before);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn clock_eviction_retains_hot_hits_under_concurrent_rendering_and_shrinking() {
+  use std::sync::atomic::{AtomicBool, Ordering};
+  use std::sync::{Arc, Barrier};
+
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig { max_artifacts: 4, ..TemplateConfig::default() }));
+  svc.register_template("hot/Leaf.cordis", "<b>hot</b>").unwrap();
+  svc.register_template("hot/Page.cordis", "---\nimport Leaf from \"./Leaf.cordis\";\n---\n<main><Leaf /></main>").unwrap();
+  svc.register_template("cold/Init0.cordis", "<p>0</p>").unwrap();
+  svc.register_template("cold/Init1.cordis", "<p>1</p>").unwrap();
+
+  // Warm ResolvedCache for hot/Page.cordis.
+  assert_eq!(svc.render("hot/Page.cordis", &HashMap::new()).unwrap().html, "<main><b>hot</b></main>");
+
+  let start = Arc::new(Barrier::new(3));
+  let stop = Arc::new(AtomicBool::new(false));
+  let mut readers = Vec::new();
+  for _ in 0..2 {
+    let s = Arc::clone(&svc);
+    let b = Arc::clone(&start);
+    let st = Arc::clone(&stop);
+    readers.push(std::thread::spawn(move || {
+      b.wait();
+      while !st.load(Ordering::Relaxed) {
+        let html = s.render("hot/Page.cordis", &HashMap::new()).unwrap().html;
+        assert_eq!(html, "<main><b>hot</b></main>");
+      }
+    }));
+  }
+
+  start.wait();
+  for i in 0..64 {
+    // Let concurrent readers refresh hot bits between eviction sweeps.
+    assert_eq!(svc.render("hot/Page.cordis", &HashMap::new()).unwrap().html, "<main><b>hot</b></main>");
+    svc.register_template(format!("cold/Churn{i}.cordis"), &format!("<p>c{i}</p>")).unwrap();
+    if i % 8 == 0 {
+      svc.cache().write().unwrap().set_max_artifacts(3);
+      svc.cache().write().unwrap().set_max_artifacts(4);
+    }
+  }
+  stop.store(true, Ordering::Relaxed);
+  for r in readers {
+    r.join().unwrap();
+  }
+
+  assert!(svc.get_by_path("hot/Page.cordis").is_some(), "hot page should survive CLOCK eviction");
+  assert!(svc.get_by_path("hot/Leaf.cordis").is_some(), "hot leaf component should survive CLOCK eviction");
+}
