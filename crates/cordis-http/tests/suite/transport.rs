@@ -1311,28 +1311,35 @@ mod streaming_and_lifecycle {
 
     #[test]
     fn classify_ip_covers_public_loopback_and_private_ranges() {
-      assert_eq!(classify_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))), IpClass::Public);
-      assert_eq!(classify_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)), IpClass::Loopback);
-      assert_eq!(classify_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))), IpClass::Private);
-      assert_eq!(classify_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))), IpClass::LinkLocal);
-      assert_eq!(classify_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))), IpClass::CarrierGradeNat);
-      assert_eq!(classify_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)), IpClass::Loopback);
-      assert_eq!(classify_ip(IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1))), IpClass::Private);
-      assert_eq!(classify_ip(IpAddr::V6(Ipv6Addr::new(0x2606, 0x2800, 0x220, 1, 0, 0, 0, 1))), IpClass::Public);
-      // IPv4-mapped IPv6 loopback -> Loopback, private -> Private
-      assert_eq!(classify_ip(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped())), IpClass::Loopback);
-      assert_eq!(classify_ip(IpAddr::V6(Ipv4Addr::new(192, 168, 1, 1).to_ipv6_mapped())), IpClass::Private);
+      for (ip, expected) in [
+        (IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), IpClass::Public),
+        (IpAddr::V4(Ipv4Addr::LOCALHOST), IpClass::Loopback),
+        (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), IpClass::Private),
+        (IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), IpClass::LinkLocal),
+        (IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)), IpClass::CarrierGradeNat),
+        (IpAddr::V6(Ipv6Addr::LOCALHOST), IpClass::Loopback),
+        (IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1)), IpClass::Private),
+        (IpAddr::V6(Ipv6Addr::new(0x2606, 0x2800, 0x220, 1, 0, 0, 0, 1)), IpClass::Public),
+        (IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), IpClass::Loopback),
+        (IpAddr::V6(Ipv4Addr::new(192, 168, 1, 1).to_ipv6_mapped()), IpClass::Private),
+      ] {
+        assert_eq!(classify_ip(ip), expected, "ip={ip}");
+      }
     }
 
     #[test]
     fn zero_dep_percent_decoder_handles_valid_and_invalid_inputs() {
-      assert_eq!(decode_percent_strict("hello%20world%21").unwrap(), "hello world!");
-      assert_eq!(decode_percent_strict("caf%C3%A9").unwrap(), "café");
-      assert_eq!(decode_percent_strict("plain+text").unwrap(), "plain+text");
-      assert_eq!(decode_percent_strict("bad%2"), Err("malformed percent-encoding"));
-      assert_eq!(decode_percent_strict("bad%ZZ"), Err("malformed percent-encoding"));
-      assert_eq!(decode_percent_strict("%FF%FE"), Err("invalid UTF-8"));
-      assert_eq!(decode_percent_strict("%FF%2"), Err("malformed percent-encoding"));
+      for (input, expected) in [
+        ("hello%20world%21", Ok("hello world!")),
+        ("caf%C3%A9", Ok("café")),
+        ("plain+text", Ok("plain+text")),
+        ("bad%2", Err("malformed percent-encoding")),
+        ("bad%ZZ", Err("malformed percent-encoding")),
+        ("%FF%FE", Err("invalid UTF-8")),
+        ("%FF%2", Err("malformed percent-encoding")),
+      ] {
+        assert_eq!(decode_percent_strict(input).as_deref(), expected.as_deref(), "input={input}");
+      }
     }
 
     #[tokio::test]
@@ -2005,37 +2012,6 @@ mod streaming_and_lifecycle {
     }
 
     #[tokio::test]
-    async fn compressed_zip_bomb_aborts_read_all_and_stream_with_decode_error() {
-      let _tls_guard = tls_cache_read_guard().await;
-      // 512 KiB of zeros compresses to ~600 bytes in gzip (>800x expansion ratio).
-      let bomb = gzip_bytes(&vec![0u8; 512 * 1024]);
-      let server = spawn_http_server(move |_| {
-        let bomb = bomb.clone();
-        async move { (200, vec![("Content-Encoding".to_owned(), "gzip".to_owned())], bomb) }
-      })
-      .await;
-
-      let (_ctx, http) = http_default();
-
-      // 1. max_body_bytes cap fails fast in read_all()
-      let resp = http.request(&server.url_for("/bomb"), RequestConfig::new().max_body_bytes(32 * 1024).max_decompression_ratio(0)).await.unwrap();
-      let err = resp.bytes().await.unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
-
-      // 2. max_decompression_ratio cap fails fast in stream()
-      let resp = http.request(&server.url_for("/bomb"), RequestConfig::new().max_body_bytes(10 * 1024 * 1024).max_decompression_ratio(50)).await.unwrap();
-      let mut s = resp.stream();
-      let mut got_err = None;
-      while let Some(item) = s.next().await {
-        if let Err(e) = item {
-          got_err = Some(e);
-          break;
-        }
-      }
-      assert_eq!(got_err.expect("expected ratio decode error").code(), Some(HttpErrorCode::DecodeError));
-    }
-
-    #[tokio::test]
     async fn compressed_sse_delivers_events_incrementally_before_stream_closes() {
       let _tls_guard = tls_cache_read_guard().await;
       let release_second = Arc::new(Notify::new());
@@ -2139,6 +2115,17 @@ mod streaming_and_lifecycle {
         assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
         assert!(err.message().contains("safety ratio"), "expected safety ratio reason for {path}, got: {}", err.message());
       }
+
+      // 2b. Streaming consumption also aborts with DecodeError under max_decompression_ratio.
+      let mut s = http.request(&server.url_for("/gz"), RequestConfig::new().max_body_bytes(64 * 1024 * 1024).max_decompression_ratio(50)).await.unwrap().stream();
+      let mut stream_err = None;
+      while let Some(item) = s.next().await {
+        if let Err(e) = item {
+          stream_err = Some(e);
+          break;
+        }
+      }
+      assert_eq!(stream_err.expect("expected ratio decode error in stream()").code(), Some(HttpErrorCode::DecodeError));
 
       // 3. Exact 64 KiB payload succeeds (and stays within the 64 KiB ratio floor even with ratio=2);
       //    64 KiB + 1 byte fails max_body_bytes.
@@ -2324,7 +2311,7 @@ mod streaming_and_lifecycle {
 }
 
 #[cfg(feature = "tls")]
-pub(crate) mod tls_and_h2 {
+pub mod tls_and_h2 {
   pub mod propagation_server {
     use std::io::{Read, Write};
     use std::sync::Arc;
@@ -2542,9 +2529,7 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgob+nsfuGik50Essh
   mod unit_tls {
     use std::sync::Arc;
 
-    use cordis_http::{
-      ClientIdentity, HttpConfig, HttpTlsConfig, build_rustls_client_config, cached_http_rustls_client_config, from_postcard_bytes, pq_crypto_provider, to_postcard_bytes, validate_http_config,
-    };
+    use cordis_http::{HttpConfig, HttpTlsConfig, build_rustls_client_config, cached_http_rustls_client_config, from_postcard_bytes, pq_crypto_provider, to_postcard_bytes, validate_http_config};
     use rustls::NamedGroup;
 
     #[test]
@@ -2575,89 +2560,33 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgob+nsfuGik50Essh
     }
 
     #[test]
-    fn client_identity_variants_roundtrip_via_postcard_and_redact_debug() {
-      let pem_secret = "SUPER-SECRET-PEM-PRIVATE-KEY-MARKER";
-      let bundle_secret = "SUPER-SECRET-BUNDLE-PRIVATE-KEY-MARKER";
-      let der_secret = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42, 0x99];
-
-      let configs = [
-        HttpTlsConfig::new().with_client_identity_pem(b"CERT-PEM".to_vec(), pem_secret.as_bytes()),
-        HttpTlsConfig::new().with_client_identity_pem_bundle(bundle_secret.as_bytes()),
-        HttpTlsConfig::new().with_client_identity_der(vec![vec![1, 2, 3]], der_secret.clone()),
-      ];
-
-      for cfg in &configs {
-        let bytes = to_postcard_bytes(cfg).unwrap();
-        let decoded: HttpTlsConfig = from_postcard_bytes(&bytes).unwrap();
-        assert_eq!(&decoded, cfg);
-
-        let tls_dbg = format!("{cfg:?}");
-        assert!(tls_dbg.contains("[REDACTED]"), "expected [REDACTED] in HttpTlsConfig debug output: {tls_dbg}");
-        assert!(!tls_dbg.contains(pem_secret), "PEM key leaked in HttpTlsConfig debug: {tls_dbg}");
-        assert!(!tls_dbg.contains(bundle_secret), "PEM bundle leaked in HttpTlsConfig debug: {tls_dbg}");
-        assert!(!tls_dbg.contains("222, 173, 190, 239"), "DER key bytes leaked in HttpTlsConfig debug: {tls_dbg}");
-
-        let http_cfg = HttpConfig::default().with_tls(cfg.clone());
-        let http_dbg = format!("{http_cfg:?}");
-        assert!(http_dbg.contains("[REDACTED]"));
-        assert!(!http_dbg.contains(pem_secret));
-        assert!(!http_dbg.contains(bundle_secret));
-        assert!(!http_dbg.contains("222, 173, 190, 239"));
-      }
-    }
-
-    #[test]
-    fn validate_http_config_rejects_empty_client_identity_buffers() {
-      let invalid_identities = [
-        ClientIdentity::from_pem(Vec::<u8>::new(), b"key".to_vec()),
-        ClientIdentity::from_pem(b"cert".to_vec(), Vec::<u8>::new()),
-        ClientIdentity::from_pem_bundle(Vec::<u8>::new()),
-        ClientIdentity::from_der(Vec::new(), b"key".to_vec()),
-        ClientIdentity::from_der(vec![Vec::new()], b"key".to_vec()),
-        ClientIdentity::from_der(vec![vec![0x30]], Vec::<u8>::new()),
-      ];
-
-      for identity in invalid_identities {
-        let cfg = HttpConfig::default().with_tls(HttpTlsConfig::new().with_client_identity(identity));
-        let err = validate_http_config(&cfg).expect_err("empty identity buffer must fail");
-        assert_eq!(err.path, "tls.clientIdentity");
-      }
-    }
-
-    #[test]
     fn digest_memoizes_across_clones_and_merges_and_invalidates_on_mutation() {
       let base = HttpTlsConfig::new().with_session_cache_capacity(111);
       let expected = base.digest();
-
       let cloned = base.clone();
-      assert_eq!(cloned, base);
-      assert_eq!(cloned.digest(), expected);
-
       let merged = HttpConfig::default().with_tls(base.clone()).merge(&HttpConfig::default());
-      assert_eq!(merged.tls.as_ref().unwrap().digest(), expected);
-
       let fresh = HttpTlsConfig::new().with_session_cache_capacity(111);
-      assert_eq!(fresh, base);
-      assert_eq!(fresh.digest(), expected);
+      for cfg in [&cloned, merged.tls.as_ref().unwrap(), &fresh] {
+        assert_eq!(cfg, &base);
+        assert_eq!(cfg.digest(), expected);
+      }
 
       let mutated_pq = cloned.clone().with_require_pq_kex(true);
-      let mutated_roots = cloned.clone().with_webpki_roots(false);
-      let mutated_cap = cloned.clone().with_session_cache_capacity(222);
-      let mutated_pem = cloned.clone().with_custom_ca_pem(b"dummy-pem".to_vec());
-      let mutated_der = cloned.clone().with_custom_ca_der(vec![0x30, 0x82]);
-      let mutated_id = cloned.clone().with_client_identity_pem(b"cert".to_vec(), b"key".to_vec());
-
-      assert_eq!(base.digest(), expected);
-      assert_eq!(cloned.digest(), expected);
-      for mutated in [&mutated_pq, &mutated_roots, &mutated_cap, &mutated_pem, &mutated_der, &mutated_id] {
+      for mutated in [
+        &mutated_pq,
+        &cloned.clone().with_webpki_roots(false),
+        &cloned.clone().with_session_cache_capacity(222),
+        &cloned.clone().with_custom_ca_pem(b"dummy-pem".to_vec()),
+        &cloned.clone().with_custom_ca_der(vec![0x30, 0x82]),
+        &cloned.clone().with_client_identity_pem(b"cert".to_vec(), b"key".to_vec()),
+      ] {
         assert_ne!(mutated.digest(), expected);
         assert_ne!(mutated, &base);
       }
+      assert_eq!((base.digest(), cloned.digest()), (expected, expected));
 
-      let bytes = to_postcard_bytes(&mutated_pq).unwrap();
-      let decoded: HttpTlsConfig = from_postcard_bytes(&bytes).unwrap();
-      assert_eq!(decoded, mutated_pq);
-      assert_eq!(decoded.digest(), mutated_pq.digest());
+      let decoded: HttpTlsConfig = from_postcard_bytes(&to_postcard_bytes(&mutated_pq).unwrap()).unwrap();
+      assert_eq!((decoded.clone(), decoded.digest()), (mutated_pq.clone(), mutated_pq.digest()));
     }
 
     #[test]
@@ -2854,7 +2783,7 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgob+nsfuGik50Essh
     use rustls::{ClientConnection, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig};
 
     use crate::common::TestServer;
-    use crate::common::tls_pki::{TEST_CA_CERT_PEM, TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM, pem_certs, pem_key, spawn_tls_raw_server};
+    use crate::common::tls_pki::{TEST_CA_CERT_PEM, TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM, pem_certs, pem_key, spawn_tls_raw_server, test_tls_config};
 
     const TEST_CLIENT_CERT_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
@@ -2950,9 +2879,6 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
       (server, authed_count)
     }
 
-    fn base_tls() -> HttpTlsConfig {
-      HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes())
-    }
     fn client_cert_der_bytes() -> Vec<u8> {
       pem_certs(TEST_CLIENT_CERT_PEM)[0].as_ref().to_vec()
     }
@@ -2976,10 +2902,10 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
       let combined_pem = [TEST_CLIENT_CERT_PEM.as_bytes(), TEST_CLIENT_KEY_PEM.as_bytes()].concat();
 
       let cases = [
-        ("separate-pem", base_tls().with_client_identity_pem(TEST_CLIENT_CERT_PEM.as_bytes(), TEST_CLIENT_KEY_PEM.as_bytes())),
-        ("pem-bundle", base_tls().with_client_identity_pem_bundle(combined_pem)),
-        ("der-pkcs8", base_tls().with_client_identity_der(vec![client_cert_der_bytes()], client_pkcs8_key_der_bytes())),
-        ("der-sec1", base_tls().with_client_identity_der(vec![client_cert_der_bytes()], client_sec1_key_der_bytes())),
+        ("separate-pem", test_tls_config().with_client_identity_pem(TEST_CLIENT_CERT_PEM.as_bytes(), TEST_CLIENT_KEY_PEM.as_bytes())),
+        ("pem-bundle", test_tls_config().with_client_identity_pem_bundle(combined_pem)),
+        ("der-pkcs8", test_tls_config().with_client_identity_der(vec![client_cert_der_bytes()], client_pkcs8_key_der_bytes())),
+        ("der-sec1", test_tls_config().with_client_identity_der(vec![client_cert_der_bytes()], client_sec1_key_der_bytes())),
       ];
 
       for (label, tls_cfg) in cases {
@@ -2999,7 +2925,9 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
       let (srv, authed_count) = spawn_mtls_server(false).await;
       let port = srv.port();
 
-      for (path, tls) in [("/no-id", base_tls()), ("/untrusted", base_tls().with_client_identity_pem(TEST_UNTRUSTED_CLIENT_CERT_PEM.as_bytes(), TEST_UNTRUSTED_CLIENT_KEY_PEM.as_bytes()))] {
+      for (path, tls) in
+        [("/no-id", test_tls_config()), ("/untrusted", test_tls_config().with_client_identity_pem(TEST_UNTRUSTED_CLIENT_CERT_PEM.as_bytes(), TEST_UNTRUSTED_CLIENT_KEY_PEM.as_bytes()))]
+      {
         let ctx = Context::new();
         let http = make_http_with_tls(&ctx, tls);
         let err = http.request(&format!("https://localhost:{port}{path}"), RequestConfig::new().timeout(3_000)).await.expect_err("invalid client cert must be rejected");
@@ -3069,10 +2997,13 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
       ];
 
       for (label, identity) in invalid_cases {
-        let tls_cfg = HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes()).with_client_identity(identity);
+        let tls_cfg = test_tls_config().with_client_identity(identity);
 
         let http_cfg = HttpConfig::default().with_tls(tls_cfg.clone());
-        assert!(validate_http_config(&http_cfg).is_err(), "validate_http_config must reject {label}");
+        let val_err = validate_http_config(&http_cfg).expect_err(&format!("validate_http_config must reject {label}"));
+        if label.starts_with("empty-") {
+          assert_eq!(val_err.path, "tls.clientIdentity");
+        }
 
         let err = build_rustls_client_config(&tls_cfg, vec![b"http/1.1".to_vec()]).expect_err(&format!("build_rustls_client_config must reject {label}"));
         assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError for {label}, got: {err}");
@@ -3089,27 +3020,21 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
     #[test]
     fn mtls_debug_redacts_real_private_keys_and_postcard_roundtrips() {
       let key_marker = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgC1wXYhbn7id+Xwvo";
-      let mut bundle = Vec::new();
-      bundle.extend_from_slice(TEST_CLIENT_CERT_PEM.as_bytes());
-      bundle.extend_from_slice(TEST_CLIENT_KEY_PEM.as_bytes());
-
+      let bundle = [TEST_CLIENT_CERT_PEM.as_bytes(), TEST_CLIENT_KEY_PEM.as_bytes()].concat();
       let der_key = client_pkcs8_key_der_bytes();
+      let der_prefix = format!("{}, {}, {}, {}", der_key[0], der_key[1], der_key[2], der_key[3]);
 
-      let configs = [
+      for cfg in [
         HttpTlsConfig::new().with_client_identity_pem(TEST_CLIENT_CERT_PEM.as_bytes(), TEST_CLIENT_KEY_PEM.as_bytes()),
         HttpTlsConfig::new().with_client_identity_pem_bundle(bundle),
         HttpTlsConfig::new().with_client_identity_der(vec![client_cert_der_bytes()], der_key),
-      ];
-
-      for cfg in &configs {
-        let dbg = format!("{cfg:?}");
-        assert!(dbg.contains("[REDACTED]"), "missing [REDACTED]: {dbg}");
-        assert!(!dbg.contains(key_marker), "private key material leaked in Debug output: {dbg}");
-        assert!(!dbg.contains("BEGIN PRIVATE KEY"), "PEM private key header leaked in Debug output: {dbg}");
-
-        let encoded = to_postcard_bytes(cfg).unwrap();
-        let decoded: HttpTlsConfig = from_postcard_bytes(&encoded).unwrap();
-        assert_eq!(&decoded, cfg);
+      ] {
+        for dbg in [format!("{cfg:?}"), format!("{:?}", HttpConfig::default().with_tls(cfg.clone()))] {
+          assert!(dbg.contains("[REDACTED]"), "missing [REDACTED]: {dbg}");
+          assert!(!dbg.contains(key_marker) && !dbg.contains("BEGIN PRIVATE KEY") && !dbg.contains(&der_prefix), "private key material leaked in Debug output: {dbg}");
+        }
+        let decoded: HttpTlsConfig = from_postcard_bytes(&to_postcard_bytes(&cfg).unwrap()).unwrap();
+        assert_eq!(decoded, cfg);
       }
     }
   }
@@ -3399,7 +3324,7 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
     use tokio::sync::{Barrier, Notify};
 
     use crate::common::bind_std_loopback;
-    use crate::common::tls_pki::{TEST_CA_CERT_PEM, TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM};
+    use crate::common::tls_pki::{TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM, test_tls_config};
 
     fn version_label(v: Version) -> &'static str {
       match v {
@@ -3531,20 +3456,26 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
       }
     }
 
-    fn test_client_tls() -> HttpTlsConfig {
-      HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes())
-    }
-
     fn make_http(ctx: &Context, workers: usize, tls: HttpTlsConfig) -> Http {
       let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(workers).pool_limit(16).tls(tls)).expect("build NtexHttpTransport"));
       Http::register_with_transport(ctx, HttpConfig::default(), transport).expect("register Http")
+    }
+
+    async fn assert_version_and_echo(http: &Http, port: u16, proto: &str, hdr: &str, body: &str) {
+      let get_resp = http.get(format!("https://127.0.0.1:{port}/version")).send().await.expect("GET /version");
+      assert_eq!((get_resp.status, get_resp.headers.get("x-proto")), (200, Some(proto)));
+      assert_eq!(get_resp.text().await.unwrap(), proto);
+
+      let post_resp = http.post(format!("https://127.0.0.1:{port}/echo")).header("x-client-header", hdr).body(body.to_owned()).send().await.expect("POST /echo");
+      assert_eq!((post_resp.status, post_resp.headers.get("x-proto")), (200, Some(proto)));
+      assert_eq!(post_resp.text().await.unwrap(), format!("proto={proto};hdr={hdr};body={body}"));
     }
 
     #[tokio::test]
     async fn h2_alpn_negotiation_and_request_response_roundtrip() {
       let _tls_guard = crate::common::tls_cache_read_guard().await;
       let srv = TestTlsServer::spawn(vec![b"h2".to_vec(), b"http/1.1".to_vec()], 1);
-      let tls = test_client_tls();
+      let tls = test_tls_config();
 
       let rustls_cfg = build_rustls_client_config(&tls, vec![b"h2".to_vec(), b"http/1.1".to_vec()]).unwrap();
       let port = srv.port;
@@ -3563,17 +3494,7 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
 
       let ctx = Context::new();
       let http = make_http(&ctx, 1, tls);
-
-      let get_resp = http.get(format!("https://127.0.0.1:{}/version", srv.port)).send().await.expect("H2 GET /version");
-      assert_eq!(get_resp.status, 200);
-      assert_eq!(get_resp.headers.get("x-proto"), Some("HTTP/2.0"));
-      assert_eq!(get_resp.text().await.unwrap(), "HTTP/2.0");
-
-      let post_resp = http.post(format!("https://127.0.0.1:{}/echo", srv.port)).header("x-client-header", "cordis-h2").body("hello-http2-payload").send().await.expect("H2 POST /echo");
-      assert_eq!(post_resp.status, 200);
-      assert_eq!(post_resp.headers.get("x-proto"), Some("HTTP/2.0"));
-      assert_eq!(post_resp.text().await.unwrap(), "proto=HTTP/2.0;hdr=cordis-h2;body=hello-http2-payload");
-
+      assert_version_and_echo(&http, srv.port, "HTTP/2.0", "cordis-h2", "hello-http2-payload").await;
       ctx.fiber().dispose().await.unwrap();
       srv.shutdown().await;
     }
@@ -3584,22 +3505,19 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
       const CONCURRENCY: usize = 4;
       let srv = TestTlsServer::spawn(vec![b"h2".to_vec()], CONCURRENCY);
       let ctx = Context::new();
-      let http = make_http(&ctx, 1, test_client_tls());
+      let http = make_http(&ctx, 1, test_tls_config());
 
       let futs = (0..CONCURRENCY).map(|i| {
         let http = http.clone();
         let url = format!("https://127.0.0.1:{}/barrier?id={i}", srv.port);
         async move {
           let resp = http.get(url).timeout(5_000).send().await.unwrap_or_else(|e| panic!("H2 multiplexed request {i} failed: {e}"));
-          assert_eq!(resp.status, 200);
-          assert_eq!(resp.headers.get("x-proto"), Some("HTTP/2.0"));
-          let text = resp.text().await.unwrap();
-          (i, text)
+          assert_eq!((resp.status, resp.headers.get("x-proto")), (200, Some("HTTP/2.0")));
+          (i, resp.text().await.unwrap())
         }
       });
 
-      let results = futures_util::future::join_all(futs).await;
-      for (i, text) in results {
+      for (i, text) in futures_util::future::join_all(futs).await {
         assert!(text.starts_with(&format!("proto=HTTP/2.0;query=id={i};")), "unexpected H2 barrier response for {i}: {text}");
       }
       assert!(srv.state.peak_in_flight.load(Ordering::SeqCst) >= CONCURRENCY, "expected at least {CONCURRENCY} concurrent in-flight H2 streams");
@@ -3613,15 +3531,12 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
       let _tls_guard = crate::common::tls_cache_read_guard().await;
       let srv = TestTlsServer::spawn(vec![b"h2".to_vec()], 1);
       let ctx = Context::new();
-      let http = make_http(&ctx, 1, test_client_tls());
+      let http = make_http(&ctx, 1, test_tls_config());
 
-      let err404 = http.get(format!("https://127.0.0.1:{}/status/404", srv.port)).send().await.expect("H2 404 response").error_for_status().expect_err("404 must produce StatusError");
-      assert_eq!(err404.code(), Some(HttpErrorCode::StatusError));
-      assert_eq!(err404.status(), Some(404));
-
-      let err500 = http.get(format!("https://127.0.0.1:{}/status/500", srv.port)).send().await.expect("H2 500 response").error_for_status().expect_err("500 must produce StatusError");
-      assert_eq!(err500.code(), Some(HttpErrorCode::StatusError));
-      assert_eq!(err500.status(), Some(500));
+      for (path, status) in [("/status/404", 404), ("/status/500", 500)] {
+        let err = http.get(format!("https://127.0.0.1:{}{path}", srv.port)).send().await.unwrap().error_for_status().expect_err("must produce StatusError");
+        assert_eq!((err.code(), err.status()), (Some(HttpErrorCode::StatusError), Some(status)));
+      }
 
       let ctrl = AbortController::new();
       let sig = ctrl.signal();
@@ -3637,8 +3552,7 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
       assert!(cancel_err.message().contains("cancel-h2-stream"));
 
       let after_cancel = http.get(format!("https://127.0.0.1:{}/version", srv.port)).send().await.expect("H2 client must recover after cancelled stream");
-      assert_eq!(after_cancel.status, 200);
-      assert_eq!(after_cancel.headers.get("x-proto"), Some("HTTP/2.0"));
+      assert_eq!((after_cancel.status, after_cancel.headers.get("x-proto")), (200, Some("HTTP/2.0")));
       assert_eq!(after_cancel.text().await.unwrap(), "HTTP/2.0");
 
       let timeout_err = http.get(format!("https://127.0.0.1:{}/slow", srv.port)).timeout(150).send().await.expect_err("slow H2 request must time out");
@@ -3653,18 +3567,8 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
       let _tls_guard = crate::common::tls_cache_read_guard().await;
       let srv = TestTlsServer::spawn(vec![b"http/1.1".to_vec()], 1);
       let ctx = Context::new();
-      let http = make_http(&ctx, 1, test_client_tls());
-
-      let get_resp = http.get(format!("https://127.0.0.1:{}/version", srv.port)).send().await.expect("HTTP/1.1 fallback GET");
-      assert_eq!(get_resp.status, 200);
-      assert_eq!(get_resp.headers.get("x-proto"), Some("HTTP/1.1"));
-      assert_eq!(get_resp.text().await.unwrap(), "HTTP/1.1");
-
-      let post_resp = http.post(format!("https://127.0.0.1:{}/echo", srv.port)).header("x-client-header", "fallback-h1").body("fallback-body").send().await.expect("HTTP/1.1 fallback POST");
-      assert_eq!(post_resp.status, 200);
-      assert_eq!(post_resp.headers.get("x-proto"), Some("HTTP/1.1"));
-      assert_eq!(post_resp.text().await.unwrap(), "proto=HTTP/1.1;hdr=fallback-h1;body=fallback-body");
-
+      let http = make_http(&ctx, 1, test_tls_config());
+      assert_version_and_echo(&http, srv.port, "HTTP/1.1", "fallback-h1", "fallback-body").await;
       ctx.fiber().dispose().await.unwrap();
       srv.shutdown().await;
     }
@@ -3672,8 +3576,11 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
 }
 
 mod hardening_and_perf {
+  #[cfg(feature = "compression")]
   use std::sync::Arc;
+  #[cfg(feature = "compression")]
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  #[cfg(feature = "compression")]
   use std::time::Duration;
 
   use cordis_http::{HttpErrorCode, SseLimits};
@@ -3735,22 +3642,26 @@ mod hardening_and_perf {
   }
 
   #[cfg(feature = "compression")]
-  #[tokio::test(flavor = "current_thread")]
-  async fn compressed_response_streaming_does_not_block_concurrent_tokio_tasks() {
-    let _tls_guard = tls_cache_read_guard().await;
-    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
-    let payload: Vec<u8> = (0..2 * 1024 * 1024)
+  fn prng_bytes(mut state: u64, len: usize, mask: u8) -> Vec<u8> {
+    (0..len)
       .map(|i| {
         if i % 4 == 0 {
           state ^= state << 13;
           state ^= state >> 7;
           state ^= state << 17;
         }
-        ((state >> ((i % 4) * 8)) as u8) & 0x3f
+        ((state >> ((i % 4) * 8)) as u8) & mask
       })
-      .collect();
-    let gz = Arc::new(cordis_http::codec::compress_bytes(cordis_http::CompressionEncoding::Gzip, &payload).unwrap());
-    let br = Arc::new(cordis_http::codec::compress_bytes(cordis_http::CompressionEncoding::Br, &payload).unwrap());
+      .collect()
+  }
+
+  #[cfg(feature = "compression")]
+  #[tokio::test(flavor = "current_thread")]
+  async fn compressed_response_streaming_does_not_block_concurrent_tokio_tasks() {
+    let _tls_guard = tls_cache_read_guard().await;
+    let payload = prng_bytes(0x9e37_79b9_7f4a_7c15, 2 * 1024 * 1024, 0x3f);
+    let gz = Arc::new(crate::common::compression::gzip_bytes(&payload));
+    let br = Arc::new(crate::common::compression::brotli_bytes(&payload));
 
     let (gz_srv, br_srv) = (Arc::clone(&gz), Arc::clone(&br));
     let server = spawn_raw_server(move |mut sock| {
@@ -3779,8 +3690,7 @@ mod hardening_and_perf {
 
     let (ctx, http) = http_default();
     for path in ["/gzip", "/br"] {
-      let stop = Arc::new(AtomicBool::new(false));
-      let ticks = Arc::new(AtomicUsize::new(0));
+      let (stop, ticks) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
       let (stop_t, ticks_t) = (Arc::clone(&stop), Arc::clone(&ticks));
       let ticker = tokio::spawn(async move {
         while !stop_t.load(Ordering::Relaxed) {
@@ -3789,12 +3699,10 @@ mod hardening_and_perf {
         }
       });
 
-      let resp = http.get(server.url_for(path)).send().await.unwrap();
-      let decoded = resp.bytes().await.unwrap();
+      let decoded = http.get(server.url_for(path)).send().await.unwrap().bytes().await.unwrap();
       stop.store(true, Ordering::Relaxed);
       ticker.await.unwrap();
 
-      assert_eq!(decoded.len(), payload.len(), "decompressed length mismatch for {path}");
       assert_eq!(&decoded[..], &payload[..], "decompressed payload mismatch for {path}");
       assert!(ticks.load(Ordering::Relaxed) > 0, "concurrent Tokio task must make progress during {path} decompression");
     }
@@ -3806,28 +3714,23 @@ mod hardening_and_perf {
   #[tokio::test]
   async fn compressed_stream_drops_upstream_and_abort_guard_on_limit_error() {
     let _tls_guard = tls_cache_read_guard().await;
-    let payload = vec![b'A'; 4096];
-    let gz = Arc::new(cordis_http::codec::compress_bytes(cordis_http::CompressionEncoding::Gzip, &payload).unwrap());
+    let gz = Arc::new(crate::common::compression::gzip_bytes(&vec![b'A'; 4096]));
     let gz_srv = Arc::clone(&gz);
     let server_closed = Arc::new(tokio::sync::Notify::new());
     let server_closed_srv = Arc::clone(&server_closed);
 
     let server = spawn_raw_server(move |mut sock| {
-      let gz = Arc::clone(&gz_srv);
-      let closed = Arc::clone(&server_closed_srv);
+      let (gz, closed) = (Arc::clone(&gz_srv), Arc::clone(&server_closed_srv));
       async move {
         let mut leftover = Vec::new();
         if read_http_request(&mut sock, &mut leftover).await.is_none() {
           return;
         }
-        let head = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-        let _ = sock.write_all(head).await;
-        let frame_head = format!("{:x}\r\n", gz.len());
-        let _ = sock.write_all(frame_head.as_bytes()).await;
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
+        let _ = sock.write_all(format!("{:x}\r\n", gz.len()).as_bytes()).await;
         let _ = sock.write_all(&gz).await;
         let _ = sock.write_all(b"\r\n").await;
         let _ = sock.flush().await;
-        // Wait for peer to close socket after rejecting the oversized decompressed chunk.
         let mut buf = [0u8; 16];
         let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
         closed.notify_one();
@@ -3857,61 +3760,31 @@ mod hardening_and_perf {
   #[cfg(feature = "compression")]
   #[tokio::test(flavor = "current_thread")]
   async fn coalesced_streaming_decompression_handles_many_small_chunks_across_codecs_and_limits() {
-    use flate2::Compression;
-    use flate2::write::{DeflateEncoder, ZlibEncoder};
-    use std::io::Write;
+    use crate::common::compression::{brotli_bytes, gzip_bytes, raw_deflate_bytes, zlib_bytes};
 
     let _tls_guard = tls_cache_read_guard().await;
-    let mut state: u64 = 0xd1b5_4a32_d192_ed03;
-    let payload: Vec<u8> = (0..256 * 1024)
-      .map(|i| {
-        if i % 4 == 0 {
-          state ^= state << 13;
-          state ^= state >> 7;
-          state ^= state << 17;
-        }
-        ((state >> ((i % 4) * 8)) as u8) & 0x7f
-      })
-      .collect();
-    let gz = Arc::new(cordis_http::codec::compress_bytes(cordis_http::CompressionEncoding::Gzip, &payload).unwrap());
-    let br = Arc::new(cordis_http::codec::compress_bytes(cordis_http::CompressionEncoding::Br, &payload).unwrap());
-    let zl = Arc::new({
-      let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-      enc.write_all(&payload).unwrap();
-      enc.finish().unwrap()
-    });
-    let raw = Arc::new({
-      let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
-      enc.write_all(&payload).unwrap();
-      enc.finish().unwrap()
-    });
-    let stacked = Arc::new(cordis_http::codec::compress_bytes(cordis_http::CompressionEncoding::Br, &gz).unwrap());
-    let bomb = Arc::new(cordis_http::codec::compress_bytes(cordis_http::CompressionEncoding::Gzip, &vec![b'0'; 2 * 1024 * 1024]).unwrap());
+    let payload = prng_bytes(0xd1b5_4a32_d192_ed03, 256 * 1024, 0x7f);
+    let gz = gzip_bytes(&payload);
+    let fixtures: Arc<[(&'static str, &'static str, Vec<u8>)]> = Arc::from([
+      ("/br", "br", brotli_bytes(&payload)),
+      ("/zl", "deflate", zlib_bytes(&payload)),
+      ("/raw", "deflate", raw_deflate_bytes(&payload)),
+      ("/stacked", "gzip, br", brotli_bytes(&gz)),
+      ("/bomb", "gzip", gzip_bytes(&vec![b'0'; 2 * 1024 * 1024])),
+      ("/gzip", "gzip", gz),
+    ]);
 
-    let (gz_s, br_s, zl_s, raw_s, stacked_s, bomb_s) = (Arc::clone(&gz), Arc::clone(&br), Arc::clone(&zl), Arc::clone(&raw), Arc::clone(&stacked), Arc::clone(&bomb));
+    let fixtures_srv = Arc::clone(&fixtures);
     let server = spawn_raw_server(move |mut sock| {
-      let (gz_c, br_c, zl_c, raw_c, stacked_c, bomb_c) = (Arc::clone(&gz_s), Arc::clone(&br_s), Arc::clone(&zl_s), Arc::clone(&raw_s), Arc::clone(&stacked_s), Arc::clone(&bomb_s));
+      let fixtures = Arc::clone(&fixtures_srv);
       async move {
         let mut leftover = Vec::new();
         let Some((req_line, _, _)) = read_http_request(&mut sock, &mut leftover).await else {
           return;
         };
-        let (enc, data): (&str, Arc<Vec<u8>>) = if req_line.contains("/br") {
-          ("br", br_c)
-        } else if req_line.contains("/zl") {
-          ("deflate", zl_c)
-        } else if req_line.contains("/raw") {
-          ("deflate", raw_c)
-        } else if req_line.contains("/stacked") {
-          ("gzip, br", stacked_c)
-        } else if req_line.contains("/bomb") {
-          ("gzip", bomb_c)
-        } else {
-          ("gzip", gz_c)
-        };
+        let (_, enc, data) = fixtures.iter().find(|(p, _, _)| req_line.contains(p)).unwrap_or(&fixtures[5]);
         let head = format!("HTTP/1.1 200 OK\r\nContent-Encoding: {enc}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
         let _ = sock.write_all(head.as_bytes()).await;
-        // Write many small 512-byte HTTP chunks so the decompressor coalesces ready input.
         for chunk in data.chunks(512) {
           let frame_head = format!("{:x}\r\n", chunk.len());
           if sock.write_all(frame_head.as_bytes()).await.is_err() || sock.write_all(chunk).await.is_err() || sock.write_all(b"\r\n").await.is_err() {
@@ -3926,15 +3799,11 @@ mod hardening_and_perf {
 
     let (ctx, http) = http_default();
     for path in ["/gzip", "/br", "/zl", "/raw", "/stacked"] {
-      let resp = http.get(server.url_for(path)).send().await.unwrap();
-      let decoded = resp.bytes().await.unwrap();
-      assert_eq!(decoded.len(), payload.len(), "decompressed length mismatch for {path}");
+      let decoded = http.get(server.url_for(path)).send().await.unwrap().bytes().await.unwrap();
       assert_eq!(decoded.as_ref(), payload.as_slice(), "decompressed payload mismatch for {path}");
     }
 
-    // Decompression bomb ratio limit must still trigger cleanly across small coalesced chunks.
-    let bomb_resp = http.request(&server.url_for("/bomb"), cordis_http::RequestConfig::new().max_decompression_ratio(10)).await.unwrap();
-    let bomb_err = bomb_resp.bytes().await.unwrap_err();
+    let bomb_err = http.request(&server.url_for("/bomb"), cordis_http::RequestConfig::new().max_decompression_ratio(10)).await.unwrap().bytes().await.unwrap_err();
     assert_eq!(bomb_err.code(), Some(HttpErrorCode::DecodeError));
 
     ctx.fiber().dispose().await.unwrap();

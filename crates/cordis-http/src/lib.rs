@@ -265,6 +265,17 @@ impl<'de> Deserialize<'de> for HttpHeaders {
     Ok(out)
   }
 }
+fn join_header_vals<'a>(mut it: impl Iterator<Item = &'a str>) -> Option<Cow<'a, str>> {
+  let first = it.next()?;
+  let Some(second) = it.next() else { return Some(Cow::Borrowed(first)) };
+  let mut joined = String::with_capacity(first.len() + 2 + second.len());
+  joined.push_str(first);
+  for v in std::iter::once(second).chain(it) {
+    joined.push_str(", ");
+    joined.push_str(v);
+  }
+  Some(Cow::Owned(joined))
+}
 #[cfg(target_arch = "wasm32")]
 fn lower_key(k: &str) -> Cow<'_, str> {
   if k.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(k.to_ascii_lowercase()) } else { Cow::Borrowed(k) }
@@ -293,79 +304,59 @@ impl HttpHeaders {
       self.append(k, sanitize_header_value(v).into_owned());
     }
   }
-  #[cfg(not(target_arch = "wasm32"))]
-  fn parse_pair(k: &str, v: &str) -> Option<(ntex::http::header::HeaderName, ntex::http::header::HeaderValue)> {
-    let name = ntex::http::header::HeaderName::from_bytes(k.as_bytes()).ok()?;
-    let val = ntex::http::header::HeaderValue::from_bytes(v.as_bytes()).ok()?;
-    Some((name, val))
+  pub fn get_all(&self, k: &str) -> Vec<&str> {
+    self.get_all_iter(k).collect()
   }
-  #[cfg(not(target_arch = "wasm32"))]
+  pub fn get_joined(&self, k: &str) -> Option<Cow<'_, str>> {
+    join_header_vals(self.get_all_iter(k))
+  }
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl HttpHeaders {
+  fn parse_pair(k: &str, v: &str) -> Option<(ntex::http::header::HeaderName, ntex::http::header::HeaderValue)> {
+    Some((ntex::http::header::HeaderName::from_bytes(k.as_bytes()).ok()?, ntex::http::header::HeaderValue::from_bytes(v.as_bytes()).ok()?))
+  }
   pub fn set(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
-    let v = v.into();
-    if let Some((n, hv)) = Self::parse_pair(k.as_ref(), &v) {
+    if let Some((n, hv)) = Self::parse_pair(k.as_ref(), &v.into()) {
       Arc::make_mut(&mut self.map).insert(n, hv);
     }
   }
-  #[cfg(not(target_arch = "wasm32"))]
   pub fn append(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
-    let v = v.into();
-    if let Some((n, hv)) = Self::parse_pair(k.as_ref(), &v) {
+    if let Some((n, hv)) = Self::parse_pair(k.as_ref(), &v.into()) {
       Arc::make_mut(&mut self.map).append(n, hv);
     }
   }
-  #[cfg(not(target_arch = "wasm32"))]
   pub fn remove(&mut self, k: &str) -> Option<Vec<String>> {
     if !self.map.contains_key(k) {
       return None;
     }
-    let prev: Vec<String> = self.map.get_all(k).filter_map(|v| v.to_str().ok().map(str::to_owned)).collect();
+    let prev = self.map.get_all(k).filter_map(|v| v.to_str().ok().map(str::to_owned)).collect();
     Arc::make_mut(&mut self.map).remove(k);
     Some(prev)
   }
-  #[cfg(not(target_arch = "wasm32"))]
   pub fn contains(&self, k: &str) -> bool {
     self.map.contains_key(k)
   }
-  #[cfg(not(target_arch = "wasm32"))]
   pub fn get(&self, k: &str) -> Option<&str> {
     self.map.get(k).and_then(|v| v.to_str().ok())
   }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn get_all(&self, k: &str) -> Vec<&str> {
-    self.get_all_iter(k).collect()
-  }
-  #[cfg(not(target_arch = "wasm32"))]
   pub fn get_all_iter<'a>(&'a self, k: &str) -> impl Iterator<Item = &'a str> {
     self.map.get_all(k).filter_map(|v| v.to_str().ok())
   }
-  #[cfg(not(target_arch = "wasm32"))]
   pub fn set_ntex_header(&mut self, name: ntex::http::header::HeaderName, value: ntex::http::header::HeaderValue) {
     Arc::make_mut(&mut self.map).insert(name, value);
   }
-  #[cfg(not(target_arch = "wasm32"))]
   pub fn set_ntex_if_absent(&mut self, name: &ntex::http::header::HeaderName, value: &ntex::http::header::HeaderValue) {
     if !self.map.contains_key(name) {
       Arc::make_mut(&mut self.map).insert(name.clone(), value.clone());
     }
   }
-  #[cfg(not(target_arch = "wasm32"))]
   pub fn get_ntex_joined(&self, name: &ntex::http::header::HeaderName) -> Option<Cow<'_, str>> {
-    let mut it = self.map.get_all(name).filter_map(|v| v.to_str().ok());
-    let first = it.next()?;
-    let Some(second) = it.next() else { return Some(Cow::Borrowed(first)) };
-    let mut joined = String::with_capacity(first.len() + 2 + second.len());
-    joined.push_str(first);
-    for v in std::iter::once(second).chain(it) {
-      joined.push_str(", ");
-      joined.push_str(v);
-    }
-    Some(Cow::Owned(joined))
+    join_header_vals(self.map.get_all(name).filter_map(|v| v.to_str().ok()))
   }
-  #[cfg(not(target_arch = "wasm32"))]
   pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
     self.map.iter().filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s)))
   }
-  #[cfg(not(target_arch = "wasm32"))]
   pub fn extend_from(&mut self, other: &Self) {
     if other.is_empty() {
       return;
@@ -375,102 +366,69 @@ impl HttpHeaders {
       return;
     }
     let map = Arc::make_mut(&mut self.map);
-    for (k, v) in other.map.iter() {
+    other.map.iter().for_each(|(k, v)| {
       map.append(k.clone(), v.clone());
-    }
+    });
   }
-  #[cfg(not(target_arch = "wasm32"))]
   pub fn retain_keys(&mut self, mut keep: impl FnMut(&str) -> bool) {
     let drop_keys: Vec<_> = self.map.keys().filter(|k| !keep(k.as_str())).cloned().collect();
-    if drop_keys.is_empty() {
-      return;
-    }
-    let map = Arc::make_mut(&mut self.map);
-    for k in drop_keys {
-      map.remove(k);
+    if !drop_keys.is_empty() {
+      let map = Arc::make_mut(&mut self.map);
+      drop_keys.into_iter().for_each(|k| {
+        map.remove(k);
+      });
     }
   }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn get_joined(&self, k: &str) -> Option<Cow<'_, str>> {
-    let mut it = self.map.get_all(k).filter_map(|v| v.to_str().ok());
-    let first = it.next()?;
-    let Some(second) = it.next() else { return Some(Cow::Borrowed(first)) };
-    let mut joined = String::with_capacity(first.len() + 2 + second.len());
-    joined.push_str(first);
-    for v in std::iter::once(second).chain(it) {
-      joined.push_str(", ");
-      joined.push_str(v);
-    }
-    Some(Cow::Owned(joined))
-  }
-  #[cfg(not(target_arch = "wasm32"))]
   pub fn from_ntex(map: &ntex::http::HeaderMap) -> Self {
     if map.is_empty() {
       return Self::new();
     }
     let mut out = ntex::http::HeaderMap::with_capacity(map.len());
-    for (k, v) in map.iter() {
+    map.iter().for_each(|(k, v)| {
       out.append(k.clone(), v.clone());
-    }
+    });
     Self { map: Arc::new(out) }
   }
-  #[cfg(not(target_arch = "wasm32"))]
   pub fn from_ntex_owned(map: ntex::http::HeaderMap) -> Self {
     if map.is_empty() { Self::new() } else { Self { map: Arc::new(map) } }
   }
-  #[cfg(not(target_arch = "wasm32"))]
   pub fn into_ntex(self) -> ntex::http::HeaderMap {
     Arc::unwrap_or_clone(self.map)
   }
-  #[cfg(not(target_arch = "wasm32"))]
   pub fn write_to_ntex(&self, out: &mut ntex::http::HeaderMap) {
-    for (k, v) in self.map.iter() {
+    self.map.iter().for_each(|(k, v)| {
       out.append(k.clone(), v.clone());
-    }
+    });
   }
-  #[cfg(target_arch = "wasm32")]
+}
+#[cfg(target_arch = "wasm32")]
+impl HttpHeaders {
   pub fn set(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
-    let k = k.as_ref();
-    if is_valid_http_token(k) {
-      Arc::make_mut(&mut self.map).insert(k.to_ascii_lowercase(), vec![v.into()]);
+    if is_valid_http_token(k.as_ref()) {
+      Arc::make_mut(&mut self.map).insert(k.as_ref().to_ascii_lowercase(), vec![v.into()]);
     }
   }
-  #[cfg(target_arch = "wasm32")]
   pub fn append(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
-    let k = k.as_ref();
-    if is_valid_http_token(k) {
-      Arc::make_mut(&mut self.map).entry(k.to_ascii_lowercase()).or_default().push(v.into());
+    if is_valid_http_token(k.as_ref()) {
+      Arc::make_mut(&mut self.map).entry(k.as_ref().to_ascii_lowercase()).or_default().push(v.into());
     }
   }
-  #[cfg(target_arch = "wasm32")]
   pub fn remove(&mut self, k: &str) -> Option<Vec<String>> {
     let lk = lower_key(k);
-    if !self.map.contains_key(lk.as_ref()) {
-      return None;
-    }
-    Arc::make_mut(&mut self.map).remove(lk.as_ref())
+    self.map.contains_key(lk.as_ref()).then(|| Arc::make_mut(&mut self.map).remove(lk.as_ref())).flatten()
   }
-  #[cfg(target_arch = "wasm32")]
   pub fn contains(&self, k: &str) -> bool {
     self.map.contains_key(lower_key(k).as_ref())
   }
-  #[cfg(target_arch = "wasm32")]
   pub fn get(&self, k: &str) -> Option<&str> {
     self.map.get(lower_key(k).as_ref()).and_then(|v| v.first()).map(String::as_str)
   }
-  #[cfg(target_arch = "wasm32")]
-  pub fn get_all(&self, k: &str) -> Vec<&str> {
-    self.get_all_iter(k).collect()
-  }
-  #[cfg(target_arch = "wasm32")]
   pub fn get_all_iter<'a>(&'a self, k: &str) -> impl Iterator<Item = &'a str> {
     self.map.get(lower_key(k).as_ref()).into_iter().flat_map(|v| v.iter().map(String::as_str))
   }
-  #[cfg(target_arch = "wasm32")]
   pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
     self.map.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k.as_str(), v.as_str())))
   }
-  #[cfg(target_arch = "wasm32")]
   pub fn extend_from(&mut self, other: &Self) {
     if other.is_empty() {
       return;
@@ -480,23 +438,11 @@ impl HttpHeaders {
       return;
     }
     let map = Arc::make_mut(&mut self.map);
-    for (k, vs) in other.map.iter() {
-      map.entry(k.clone()).or_default().extend(vs.iter().cloned());
-    }
+    other.map.iter().for_each(|(k, vs)| map.entry(k.clone()).or_default().extend(vs.iter().cloned()));
   }
-  #[cfg(target_arch = "wasm32")]
   pub fn retain_keys(&mut self, mut keep: impl FnMut(&str) -> bool) {
-    if self.map.keys().all(|k| keep(k.as_str())) {
-      return;
-    }
-    Arc::make_mut(&mut self.map).retain(|k, _| keep(k.as_str()));
-  }
-  #[cfg(target_arch = "wasm32")]
-  pub fn get_joined(&self, k: &str) -> Option<Cow<'_, str>> {
-    match self.map.get(lower_key(k).as_ref()).map(Vec::as_slice) {
-      None | Some([]) => None,
-      Some([only]) => Some(Cow::Borrowed(only.as_str())),
-      Some(many) => Some(Cow::Owned(many.join(", "))),
+    if !self.map.keys().all(|k| keep(k.as_str())) {
+      Arc::make_mut(&mut self.map).retain(|k, _| keep(k.as_str()));
     }
   }
 }
@@ -876,35 +822,38 @@ impl NoProxyMatcher {
   }
 }
 
+fn insert_port_match<K: Eq + std::hash::Hash>(map: &mut HashMap<K, PortMatch>, key: K, port: Option<u16>) {
+  map.entry(key).and_modify(|pm| pm.merge(port)).or_insert_with(|| PortMatch::from_port(port));
+}
+
 fn parse_no_proxy_entry_into(entry: &str, wildcard: &mut bool, ips: &mut HashMap<IpAddr, PortMatch>, domains: &mut HashMap<String, PortMatch>, cidrs: &mut Vec<IpRange>) -> Result<(), String> {
   if entry == "*" {
     *wildcard = true;
     return Ok(());
   }
   if entry.contains('/') {
-    let range = IpRange::parse(entry).ok_or_else(|| format!("invalid CIDR in no_proxy entry '{entry}'"))?;
-    cidrs.push(range);
+    cidrs.push(IpRange::parse(entry).ok_or_else(|| format!("invalid CIDR in no_proxy entry '{entry}'"))?);
     return Ok(());
   }
   if entry.starts_with('[') {
     let (ip, port) = parse_bracketed_ipv6(entry).filter(|(_, p)| p.is_none_or(|n| n > 0)).ok_or_else(|| format!("invalid IPv6 in no_proxy entry '{entry}'"))?;
-    ips.entry(normalize_ip(IpAddr::V6(ip))).and_modify(|pm| pm.merge(port)).or_insert_with(|| PortMatch::from_port(port));
+    insert_port_match(ips, normalize_ip(IpAddr::V6(ip)), port);
     return Ok(());
   }
   if let Ok(ip) = entry.parse::<Ipv6Addr>() {
-    ips.entry(normalize_ip(IpAddr::V6(ip))).and_modify(|pm| pm.merge(None)).or_insert(PortMatch::Any);
+    insert_port_match(ips, normalize_ip(IpAddr::V6(ip)), None);
     return Ok(());
   }
   let (host_part, port) = split_host_port(entry).filter(|(_, p)| p.is_none_or(|n| n > 0)).ok_or_else(|| format!("invalid host or port in no_proxy entry '{entry}'"))?;
   if let Ok(ip) = host_part.parse::<Ipv4Addr>() {
-    ips.entry(IpAddr::V4(ip)).and_modify(|pm| pm.merge(port)).or_insert_with(|| PortMatch::from_port(port));
+    insert_port_match(ips, IpAddr::V4(ip), port);
     return Ok(());
   }
   let domain = host_part.strip_prefix("*.").unwrap_or(host_part).trim_start_matches('.').trim_end_matches('.');
   if domain.is_empty() || domain.contains('*') || domain.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
     return Err(format!("invalid host in no_proxy entry '{entry}'"));
   }
-  domains.entry(domain.to_ascii_lowercase()).and_modify(|pm| pm.merge(port)).or_insert_with(|| PortMatch::from_port(port));
+  insert_port_match(domains, domain.to_ascii_lowercase(), port);
   Ok(())
 }
 
@@ -1033,6 +982,15 @@ impl fmt::Debug for HttpConfig {
     f.debug_struct("HttpConfig").field("base_url", &self.base_url).field("timeout", &self.timeout).field("tls", &self.tls).field("proxy", &self.proxy).finish()
   }
 }
+macro_rules! header_patch_builders {
+  ($($path:tt)+) => {
+    pub fn header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.$($path)+.push_set(k, v); self }
+    pub fn append_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.$($path)+.push_append(k, v); self }
+    pub fn omit_header(mut self, k: impl Into<String>) -> Self { self.$($path)+.push_omit(k); self }
+    pub fn headers(mut self, p: HeaderPatch) -> Self { self.$($path)+.extend_from(&p); self }
+  };
+}
+
 impl HttpConfig {
   pub fn new() -> Self {
     Self::default()
@@ -1054,24 +1012,9 @@ impl HttpConfig {
     block_private_ips: bool,
     allow_loopback: bool,
   );
+  header_patch_builders!(headers);
   pub fn base_url(mut self, v: impl Into<String>) -> Self {
     self.base_url = Some(v.into());
-    self
-  }
-  pub fn header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-    self.headers.push_set(k, v);
-    self
-  }
-  pub fn append_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-    self.headers.push_append(k, v);
-    self
-  }
-  pub fn omit_header(mut self, k: impl Into<String>) -> Self {
-    self.headers.push_omit(k);
-    self
-  }
-  pub fn headers(mut self, p: HeaderPatch) -> Self {
-    self.headers.extend_from(&p);
     self
   }
   pub fn user_agent(self, v: impl Into<String>) -> Self {
@@ -1087,23 +1030,7 @@ impl HttpConfig {
     self.proxy(proxy)
   }
   pub fn is_empty(&self) -> bool {
-    self.headers.is_empty()
-      && self.base_url.is_none()
-      && self.timeout.is_none()
-      && self.connect_timeout.is_none()
-      && self.headers_timeout.is_none()
-      && self.body_timeout.is_none()
-      && self.redirect.is_none()
-      && self.max_redirects.is_none()
-      && self.max_body_bytes.is_none()
-      && self.auto_decompress.is_none()
-      && self.max_decompression_ratio.is_none()
-      && self.keep_alive.is_none()
-      && self.retry.is_none()
-      && self.tls.is_none()
-      && self.proxy.is_none()
-      && self.block_private_ips.is_none()
-      && self.allow_loopback.is_none()
+    *self == Self::default()
   }
   pub fn merge(&self, ov: &Self) -> Self {
     let mut headers = self.headers.clone();
@@ -1195,28 +1122,13 @@ impl RequestConfig {
     own: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, response_type: ResponseType, on_redirect: RedirectHook];
     dual: [redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool]
   );
+  header_patch_builders!(config.headers);
   pub fn base_url(mut self, v: impl Into<String>) -> Self {
     self.config.base_url = Some(v.into());
     self
   }
   pub fn method(mut self, m: impl Into<String>) -> Self {
     self.method = Some(m.into());
-    self
-  }
-  pub fn header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-    self.config.headers.push_set(k, v);
-    self
-  }
-  pub fn append_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-    self.config.headers.push_append(k, v);
-    self
-  }
-  pub fn omit_header(mut self, k: impl Into<String>) -> Self {
-    self.config.headers.push_omit(k);
-    self
-  }
-  pub fn headers(mut self, p: HeaderPatch) -> Self {
-    self.config.headers.extend_from(&p);
     self
   }
   pub fn param(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
@@ -1719,92 +1631,50 @@ impl MultipartForm {
     if !is_valid_multipart_boundary(&self.boundary) {
       return Err(HttpError::config_error("invalid multipart boundary"));
     }
-    enum ReadyBody {
+    let boundary = self.boundary.as_bytes();
+    enum Chunk {
       Bytes(Bytes),
       Stream(BoxByteStream),
     }
-    let boundary = self.boundary.as_bytes();
-    let mut total_len = Some(0u64);
-    let mut prepared: VecDeque<(Bytes, ReadyBody)> = VecDeque::with_capacity(self.parts.len());
+    let (mut total_len, mut queue) = (Some(0u64), VecDeque::with_capacity(self.parts.len() * 3 + 1));
     for (name, part) in self.parts {
       let header = Bytes::from(format_multipart_part_header(boundary, &name, &part)?);
       total_len = total_len.and_then(|acc| acc.checked_add(header.len() as u64)).and_then(|acc| acc.checked_add(part.body.known_len()?)).and_then(|acc| acc.checked_add(2));
-      let body = match part.body {
-        MultipartPartBody::Bytes(b) => ReadyBody::Bytes(b),
+      queue.push_back(Chunk::Bytes(header));
+      match part.body {
+        MultipartPartBody::Bytes(b) if !b.is_empty() => queue.push_back(Chunk::Bytes(b)),
+        MultipartPartBody::Bytes(_) => {}
         MultipartPartBody::Stream { stream, .. } => {
           let s = stream.lock().ok().and_then(|mut g| g.take()).ok_or_else(|| HttpError::config_error("multipart stream part already consumed"))?;
-          ReadyBody::Stream(s)
-        }
-      };
-      prepared.push_back((header, body));
-    }
-    let mut closing = Vec::with_capacity(boundary.len() + 6);
-    closing.extend_from_slice(b"--");
-    closing.extend_from_slice(boundary);
-    closing.extend_from_slice(b"--\r\n");
-    let closing = Bytes::from(closing);
-    total_len = total_len.and_then(|acc| acc.checked_add(closing.len() as u64));
-    let ct = format!("multipart/form-data; boundary={}", self.boundary);
-
-    enum Phase {
-      NextPart,
-      BodyBytes(Bytes),
-      BodyStream(BoxByteStream),
-      PartCrlf,
-      Done,
-    }
-    struct StreamState {
-      parts: VecDeque<(Bytes, ReadyBody)>,
-      closing: Option<Bytes>,
-      phase: Phase,
-    }
-    let byte_stream: BoxByteStream = Box::pin(stream::unfold(StreamState { parts: prepared, closing: Some(closing), phase: Phase::NextPart }, |mut st| async move {
-      loop {
-        match std::mem::replace(&mut st.phase, Phase::Done) {
-          Phase::NextPart => match st.parts.pop_front() {
-            Some((header, ReadyBody::Bytes(b))) => {
-              st.phase = if b.is_empty() { Phase::PartCrlf } else { Phase::BodyBytes(b) };
-              return Some((Ok(header), st));
-            }
-            Some((header, ReadyBody::Stream(s))) => {
-              st.phase = Phase::BodyStream(s);
-              return Some((Ok(header), st));
-            }
-            None => {
-              let end = st.closing.take()?;
-              st.phase = Phase::Done;
-              return Some((Ok(end), st));
-            }
-          },
-          Phase::BodyBytes(b) => {
-            st.phase = Phase::PartCrlf;
-            return Some((Ok(b), st));
-          }
-          Phase::BodyStream(mut s) => match s.next().await {
-            Some(Ok(chunk)) if chunk.is_empty() => {
-              st.phase = Phase::BodyStream(s);
-            }
-            Some(Ok(chunk)) => {
-              st.phase = Phase::BodyStream(s);
-              return Some((Ok(chunk), st));
-            }
-            Some(Err(e)) => {
-              st.phase = Phase::Done;
-              return Some((Err(e), st));
-            }
-            None => {
-              st.phase = Phase::PartCrlf;
-            }
-          },
-          Phase::PartCrlf => {
-            st.phase = Phase::NextPart;
-            return Some((Ok(Bytes::from_static(b"\r\n")), st));
-          }
-          Phase::Done => return None,
+          queue.push_back(Chunk::Stream(s));
         }
       }
+      queue.push_back(Chunk::Bytes(Bytes::from_static(b"\r\n")));
+    }
+    let closing = Bytes::from([b"--", boundary, b"--\r\n"].concat());
+    total_len = total_len.and_then(|acc| acc.checked_add(closing.len() as u64));
+    queue.push_back(Chunk::Bytes(closing));
+    let byte_stream: BoxByteStream = Box::pin(stream::unfold(queue, |mut q| async move {
+      while let Some(item) = q.pop_front() {
+        match item {
+          Chunk::Bytes(b) => return Some((Ok(b), q)),
+          Chunk::Stream(mut s) => match s.next().await {
+            Some(Ok(c)) if c.is_empty() => q.push_front(Chunk::Stream(s)),
+            Some(Ok(c)) => {
+              q.push_front(Chunk::Stream(s));
+              return Some((Ok(c), q));
+            }
+            Some(Err(e)) => {
+              q.clear();
+              return Some((Err(e), q));
+            }
+            None => {}
+          },
+        }
+      }
+      None
     }));
-    Ok((ct, total_len, byte_stream))
+    Ok((format!("multipart/form-data; boundary={}", self.boundary), total_len, byte_stream))
   }
 }
 
@@ -2375,6 +2245,10 @@ impl SseStream {
     self.buf.clear();
     self.st.clear_on_error();
   }
+  fn fail(&mut self, msg: &'static str) -> Result<(), HttpError> {
+    self.clear_on_error();
+    Err(HttpError::decode_error(msg))
+  }
   fn push_bytes(&mut self, chunk: &[u8]) -> Result<(), HttpError> {
     if chunk.is_empty() {
       return Ok(());
@@ -2382,8 +2256,7 @@ impl SseStream {
     let prefix_len = memchr::memchr2(b'\n', b'\r', chunk).unwrap_or(chunk.len());
     let pending_lf = usize::from(self.st.pending_cr && self.buf.is_empty() && chunk.first() == Some(&b'\n'));
     if self.buf.len().saturating_add(prefix_len).saturating_sub(pending_lf) > self.st.limits.max_line_bytes {
-      self.clear_on_error();
-      return Err(HttpError::decode_error("SSE line exceeded max_line_bytes"));
+      return self.fail("SSE line exceeded max_line_bytes");
     }
     self.buf.extend_from_slice(chunk);
     if !self.st.bom_checked {
@@ -2401,13 +2274,10 @@ impl SseStream {
     let mut start = usize::from(std::mem::take(&mut self.st.pending_cr) && self.buf.first() == Some(&b'\n'));
     while let Some(rel) = memchr::memchr2(b'\n', b'\r', &self.buf[start..]) {
       if rel > self.st.limits.max_line_bytes {
-        self.clear_on_error();
-        return Err(HttpError::decode_error("SSE line exceeded max_line_bytes"));
+        return self.fail("SSE line exceeded max_line_bytes");
       }
       let end = start + rel;
-      let line = String::from_utf8_lossy(&self.buf[start..end]);
-      let res = self.st.process_line(&line);
-      drop(line);
+      let res = self.st.process_line(&String::from_utf8_lossy(&self.buf[start..end]));
       start = if self.buf[end] == b'\r' {
         if end + 1 < self.buf.len() {
           end + 1 + usize::from(self.buf[end + 1] == b'\n')
@@ -2427,8 +2297,7 @@ impl SseStream {
       self.buf.drain(..start);
     }
     if self.buf.len() > self.st.limits.max_line_bytes {
-      self.clear_on_error();
-      return Err(HttpError::decode_error("SSE line exceeded max_line_bytes"));
+      return self.fail("SSE line exceeded max_line_bytes");
     }
     Ok(())
   }
@@ -2854,6 +2723,15 @@ pub mod codec {
     }
   }
 
+  macro_rules! try_unfold {
+    ($expr:expr) => {
+      match $expr {
+        Ok(v) => v,
+        Err(e) => return Some((Err(e), None)),
+      }
+    };
+  }
+
   pub(super) fn wrap_response(mut resp: HttpResponse, encs: &[CompressionEncoding], max_body: Option<usize>, max_ratio: Option<usize>) -> Result<HttpResponse, HttpError> {
     if encs.len() > 4 {
       return Err(HttpError::decode_error("too many stacked content-encoding layers"));
@@ -2864,22 +2742,13 @@ pub mod codec {
       let (mut raw, mut layers, mut buf, mut comp_in, mut dec_out) = state?;
       loop {
         let CoalescedBatch { batch, eof, stalled } =
-          match coalesce_batch(&mut raw, &mut buf, DECOMPRESS_COALESCE_CAP, max_body, &mut comp_in, || HttpError::decode_error("compressed body exceeded max_body_bytes")).await {
-            Ok(cb) => cb,
-            Err(e) => return Some((Err(e), None)),
-          };
+          try_unfold!(coalesce_batch(&mut raw, &mut buf, DECOMPRESS_COALESCE_CAP, max_body, &mut comp_in, || HttpError::decode_error("compressed body exceeded max_body_bytes")).await);
         if eof && comp_in == 0 {
           return None;
         }
-        let b = match Budget::compute(max_body, max_ratio, comp_in, dec_out) {
-          Ok(b) => b,
-          Err(e) => return Some((Err(e), None)),
-        };
+        let b = try_unfold!(Budget::compute(max_body, max_ratio, comp_in, dec_out));
         let offload = batch.len(&buf) >= DECOMPRESS_OFFLOAD_THRESHOLD || (eof && comp_in >= DECOMPRESS_OFFLOAD_THRESHOLD);
-        let (next_ls, returned_buf, cur) = match run_layers(layers, batch, buf, b, eof, stalled && !eof, offload).await {
-          Ok(triple) => triple,
-          Err(e) => return Some((Err(e), None)),
-        };
+        let (next_ls, returned_buf, cur) = try_unfold!(run_layers(layers, batch, buf, b, eof, stalled && !eof, offload).await);
         (layers, buf) = (next_ls, returned_buf);
         trim_buf(&mut buf, eof, DECOMPRESS_COALESCE_CAP);
         if cur.is_empty() {
@@ -2889,9 +2758,7 @@ pub mod codec {
           continue;
         }
         dec_out = dec_out.saturating_add(cur.len());
-        if let Err(e) = Budget::compute(max_body, max_ratio, comp_in, dec_out) {
-          return Some((Err(e), None));
-        }
+        try_unfold!(Budget::compute(max_body, max_ratio, comp_in, dec_out));
         return Some((Ok(Bytes::from(cur)), (!eof).then_some((raw, layers, buf, comp_in, dec_out))));
       }
     });
@@ -2984,23 +2851,17 @@ pub mod codec {
     Box::pin(stream::unfold(Some((inp, None::<StreamEncoder>, Vec::<u8>::new(), 0usize)), move |st| async move {
       let (mut inp, mut enc_state, mut buf, mut total_in) = st?;
       loop {
-        let CoalescedBatch { batch, eof, .. } = match coalesce_batch(&mut inp, &mut buf, offload_threshold, None, &mut total_in, || unreachable!()).await {
-          Ok(cb) => cb,
-          Err(err) => return Some((Err(err), None)),
-        };
+        let CoalescedBatch { batch, eof, .. } = try_unfold!(coalesce_batch(&mut inp, &mut buf, offload_threshold, None, &mut total_in, || unreachable!()).await);
         let offload = batch.len(&buf) >= offload_threshold || (eof && total_in >= offload_threshold);
-        let res = match maybe_offload(offload, move || {
-          let pair = compress_batch(enc, enc_state, batch.as_slice(&buf), eof);
-          (buf, pair)
-        })
-        .await
-        {
-          Ok((returned_buf, (next_state, r))) => {
-            (buf, enc_state) = (returned_buf, next_state);
-            r
-          }
-          Err(err) => return Some((Err(map_err(err)), None)),
-        };
+        let (returned_buf, (next_state, res)) = try_unfold!(
+          maybe_offload(offload, move || {
+            let pair = compress_batch(enc, enc_state, batch.as_slice(&buf), eof);
+            (buf, pair)
+          })
+          .await
+          .map_err(map_err)
+        );
+        (buf, enc_state) = (returned_buf, next_state);
         trim_buf(&mut buf, eof, offload_threshold);
         match res {
           Ok(v) if eof => return (!v.is_empty()).then(|| (Ok(Bytes::from(v)), None)),
@@ -4079,7 +3940,28 @@ pub mod security {
     }
   }
 
-  #[derive(Debug, Serialize, Deserialize)]
+  #[derive(Debug, Default)]
+  struct DigestCache(std::sync::OnceLock<[u8; 32]>);
+  impl Clone for DigestCache {
+    fn clone(&self) -> Self {
+      let out = std::sync::OnceLock::new();
+      if let Some(&d) = self.0.get() {
+        let _ = out.set(d);
+      }
+      Self(out)
+    }
+  }
+  impl PartialEq for DigestCache {
+    fn eq(&self, _: &Self) -> bool {
+      true
+    }
+  }
+  impl Eq for DigestCache {}
+  impl std::hash::Hash for DigestCache {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
   pub struct HttpTlsConfig {
     require_pq_kex: bool,
     custom_ca_certs_pem: Vec<Vec<u8>>,
@@ -4088,45 +3970,7 @@ pub mod security {
     session_cache_capacity: usize,
     client_identity: Option<ClientIdentity>,
     #[serde(skip)]
-    cached_digest: std::sync::OnceLock<[u8; 32]>,
-  }
-  impl Clone for HttpTlsConfig {
-    fn clone(&self) -> Self {
-      let cached_digest = std::sync::OnceLock::new();
-      if let Some(&d) = self.cached_digest.get() {
-        let _ = cached_digest.set(d);
-      }
-      Self {
-        require_pq_kex: self.require_pq_kex,
-        custom_ca_certs_pem: self.custom_ca_certs_pem.clone(),
-        custom_ca_certs_der: self.custom_ca_certs_der.clone(),
-        use_webpki_roots: self.use_webpki_roots,
-        session_cache_capacity: self.session_cache_capacity,
-        client_identity: self.client_identity.clone(),
-        cached_digest,
-      }
-    }
-  }
-  impl PartialEq for HttpTlsConfig {
-    fn eq(&self, other: &Self) -> bool {
-      self.require_pq_kex == other.require_pq_kex
-        && self.custom_ca_certs_pem == other.custom_ca_certs_pem
-        && self.custom_ca_certs_der == other.custom_ca_certs_der
-        && self.use_webpki_roots == other.use_webpki_roots
-        && self.session_cache_capacity == other.session_cache_capacity
-        && self.client_identity == other.client_identity
-    }
-  }
-  impl Eq for HttpTlsConfig {}
-  impl std::hash::Hash for HttpTlsConfig {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-      self.require_pq_kex.hash(state);
-      self.custom_ca_certs_pem.hash(state);
-      self.custom_ca_certs_der.hash(state);
-      self.use_webpki_roots.hash(state);
-      self.session_cache_capacity.hash(state);
-      self.client_identity.hash(state);
-    }
+    cached_digest: DigestCache,
   }
   impl Default for HttpTlsConfig {
     fn default() -> Self {
@@ -4137,14 +3981,14 @@ pub mod security {
         use_webpki_roots: true,
         session_cache_capacity: DEFAULT_TLS_SESSION_CACHE_CAPACITY,
         client_identity: None,
-        cached_digest: std::sync::OnceLock::new(),
+        cached_digest: DigestCache::default(),
       }
     }
   }
   macro_rules! tls_accessors {
     (copy: [$($cf:ident: $ct:ty => $cw:ident),*]; slice: [$($sf:ident => $sw:ident),*]) => {
-      $(pub fn $cf(&self) -> $ct { self.$cf } pub fn $cw(mut self, v: $ct) -> Self { self.$cf = v; self.cached_digest = std::sync::OnceLock::new(); self })*
-      $(pub fn $sf(&self) -> &[Vec<u8>] { &self.$sf } pub fn $sw(mut self, v: impl Into<Vec<u8>>) -> Self { self.$sf.push(v.into()); self.cached_digest = std::sync::OnceLock::new(); self })*
+      $(pub fn $cf(&self) -> $ct { self.$cf } pub fn $cw(mut self, v: $ct) -> Self { self.$cf = v; self.cached_digest = DigestCache::default(); self })*
+      $(pub fn $sf(&self) -> &[Vec<u8>] { &self.$sf } pub fn $sw(mut self, v: impl Into<Vec<u8>>) -> Self { self.$sf.push(v.into()); self.cached_digest = DigestCache::default(); self })*
     };
   }
   impl HttpTlsConfig {
@@ -4154,6 +3998,7 @@ pub mod security {
     pub fn digest(&self) -> [u8; 32] {
       *self
         .cached_digest
+        .0
         .get_or_init(|| cordis_integrity::codec::encode_postcard(self).map(|b| *cordis_integrity::blake3_hash(&b).as_bytes()).unwrap_or_else(|_| *cordis_integrity::blake3_hash(&[]).as_bytes()))
     }
     tls_accessors!(
@@ -4165,7 +4010,7 @@ pub mod security {
     }
     pub fn with_client_identity(mut self, id: ClientIdentity) -> Self {
       self.client_identity = Some(id);
-      self.cached_digest = std::sync::OnceLock::new();
+      self.cached_digest = DigestCache::default();
       self
     }
     pub fn with_client_identity_pem(self, c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
@@ -4680,6 +4525,10 @@ mod transport_native {
       fn trim_crlf(l: &[u8]) -> &[u8] {
         l.strip_suffix(b"\r\n").or_else(|| l.strip_suffix(b"\n")).unwrap_or(l)
       }
+      let fail = |p: &mut ProxyWritePhase, m: &'static str| {
+        *p = ProxyWritePhase::Failed;
+        Err(io::Error::new(io::ErrorKind::InvalidData, m))
+      };
       match phase {
         ProxyWritePhase::RequestLine => {
           if let Some(sp) = memchr::memchr(b' ', line)
@@ -4722,20 +4571,17 @@ mod transport_native {
           let size_part = memchr::memchr(b';', trimmed).map_or(trimmed, |i| &trimmed[..i]);
           let Some(chunk_size) = std::str::from_utf8(size_part).ok().map(str::trim).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|s| u64::from_str_radix(s, 16).ok())
           else {
-            *phase = ProxyWritePhase::Failed;
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP chunk size in proxy request"));
+            return fail(phase, "invalid HTTP chunk size in proxy request");
           };
           if chunk_size > u64::MAX - 2 {
-            *phase = ProxyWritePhase::Failed;
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP chunk size overflow in proxy request"));
+            return fail(phase, "HTTP chunk size overflow in proxy request");
           }
           dst.extend_from_slice(line);
           *phase = if chunk_size == 0 { ProxyWritePhase::ChunkTrailers } else { ProxyWritePhase::Body { rem: chunk_size, next_chunked: true } };
         }
         ProxyWritePhase::ChunkCrLf => {
           if line != b"\r\n" {
-            *phase = ProxyWritePhase::Failed;
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP chunk terminator in proxy request"));
+            return fail(phase, "invalid HTTP chunk terminator in proxy request");
           }
           dst.extend_from_slice(line);
           *phase = ProxyWritePhase::ChunkSize;
@@ -4754,19 +4600,15 @@ mod transport_native {
     fn process_write_pages(&self, src: &mut ntex::util::BytePages, dst: &mut ntex::util::BytePages) -> io::Result<()> {
       let mut guard = self.state.borrow_mut();
       let (phase, line_buf) = &mut *guard;
-      let fail_line_too_large = |phase: &mut ProxyWritePhase, src: &mut ntex::util::BytePages, line_buf: &mut Vec<u8>| {
+      let fail = |phase: &mut ProxyWritePhase, src: &mut ntex::util::BytePages, line_buf: &mut Vec<u8>, msg: &'static str| {
         *phase = ProxyWritePhase::Failed;
         src.clear();
         line_buf.clear();
-        Err(io::Error::new(io::ErrorKind::InvalidData, "proxy request line too large"))
+        Err(io::Error::new(io::ErrorKind::InvalidData, msg))
       };
       while !src.is_empty() {
         match phase {
-          ProxyWritePhase::Failed => {
-            src.clear();
-            line_buf.clear();
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "proxy request stream closed after invalid framing"));
-          }
+          ProxyWritePhase::Failed => return fail(phase, src, line_buf, "proxy request stream closed after invalid framing"),
           ProxyWritePhase::Body { rem, next_chunked } => {
             let take = usize::try_from(*rem).unwrap_or(usize::MAX).min(src.len());
             if take == src.len() {
@@ -4781,22 +4623,6 @@ mod transport_native {
           }
           _ => {
             let max_line = if matches!(phase, ProxyWritePhase::ChunkCrLf) { 2 } else { MAX_PROXY_LINE_BYTES };
-            let single_len = if line_buf.is_empty() { src.iter().next().and_then(|first| memchr::memchr(b'\n', first).map(|r| r + 1)) } else { None };
-            if let Some(line_len) = single_len {
-              if line_len > max_line {
-                return fail_line_too_large(phase, src, line_buf);
-              }
-              let res = {
-                let first = src.iter().next().unwrap_or(&[]);
-                self.handle_line(phase, &first[..line_len], dst)
-              };
-              if res.is_err() {
-                src.clear();
-                return res;
-              }
-              let _ = src.split_to(line_len);
-              continue;
-            }
             let mut offset = 0usize;
             let lf = src.iter().find_map(|s| {
               let found = memchr::memchr(b'\n', s).map(|r| offset + r);
@@ -4805,22 +4631,28 @@ mod transport_native {
             });
             let take = lf.map_or(src.len(), |i| i + 1);
             if line_buf.len().saturating_add(take) > max_line {
-              return fail_line_too_large(phase, src, line_buf);
+              return fail(phase, src, line_buf, "proxy request line too large");
             }
             if lf.is_some() {
-              for slice in src.split_to(take).iter() {
-                line_buf.extend_from_slice(slice);
-              }
-              let res = self.handle_line(phase, line_buf, dst);
-              line_buf.clear();
+              let res = if line_buf.is_empty() && src.iter().next().is_some_and(|first| first.len() >= take) {
+                let first = src.iter().next().unwrap_or(&[]);
+                let r = self.handle_line(phase, &first[..take], dst);
+                if r.is_ok() {
+                  let _ = src.split_to(take);
+                }
+                r
+              } else {
+                src.split_to(take).iter().for_each(|s| line_buf.extend_from_slice(s));
+                let r = self.handle_line(phase, line_buf, dst);
+                line_buf.clear();
+                r
+              };
               if res.is_err() {
                 src.clear();
                 return res;
               }
             } else {
-              for slice in src.iter() {
-                line_buf.extend_from_slice(slice);
-              }
+              src.iter().for_each(|s| line_buf.extend_from_slice(s));
               src.clear();
             }
           }
