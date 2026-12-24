@@ -81,8 +81,42 @@ mod ssrf_and_security {
     assert_eq!(fetch_text(&transport, url_b, direct_fetch_init(Some(vec![srv_b.addr()]), false, false, None)).await, "srv-b");
     assert_eq!(srv_b.accepted_conns(), 1);
     assert_eq!(fetch_text(&transport, url_a, direct_fetch_init(Some(vec![srv_a.addr()]), false, false, None)).await, "srv-a");
-    assert_eq!(srv_a.accepted_conns(), 1, "distinct pinned target addresses share the worker client pool and reuse keep-alive beyond pool_limit while remaining isolated");
+    assert_eq!(srv_a.accepted_conns(), 2, "distinct pinned (ip, port) targets enforce pool_limit LRU eviction");
     transport.close();
+  });
+
+  http_test!(colocated_backends_same_ip_different_ports_never_cross_route_or_leak, {
+    type SeenLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    let seen_a: SeenLog = Arc::new(Mutex::new(Vec::new()));
+    let seen_b: SeenLog = Arc::new(Mutex::new(Vec::new()));
+    let make_backend = |tag: &'static str, log: SeenLog| async move {
+      spawn_raw_loop_server(move |req_line, headers, _| {
+        let tenant = headers.iter().find(|(k, _)| k == "x-tenant").map(|(_, v)| v.clone());
+        let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+        log.lock().unwrap().push((path.clone(), tenant.clone()));
+        let body = format!("{tag}:{path}:{}", tenant.as_deref().unwrap_or("none"));
+        Some((http_ok_response(body.as_bytes(), true), true))
+      })
+      .await
+    };
+    let srv_a = make_backend("backend-a", Arc::clone(&seen_a)).await;
+    let srv_b = make_backend("backend-b", Arc::clone(&seen_b)).await;
+    assert_eq!(srv_a.addr().ip(), srv_b.addr().ip());
+    assert_ne!(srv_a.addr().port(), srv_b.addr().port());
+    let (ctx, http) = single_worker_http(HttpConfig::default());
+    // Both requests use the exact same URL/Host/port but pin to different ports on 127.0.0.1.
+    let shared_url = format!("http://colocated.cordis.invalid:{}/api", srv_a.addr().port());
+    for i in 0..4 {
+      let resp_a = http.get(&shared_url).header("x-tenant", format!("tenant-a-{i}")).pinned_addrs(vec![srv_a.addr()]).send().await.unwrap().text().await.unwrap();
+      let resp_b = http.get(&shared_url).header("x-tenant", format!("tenant-b-{i}")).pinned_addrs(vec![srv_b.addr()]).send().await.unwrap().text().await.unwrap();
+      assert_eq!(resp_a, format!("backend-a:/api:tenant-a-{i}"));
+      assert_eq!(resp_b, format!("backend-b:/api:tenant-b-{i}"));
+    }
+    assert_eq!(srv_a.accepted_conns(), 1, "backend A must reuse its own keep-alive socket");
+    assert_eq!(srv_b.accepted_conns(), 1, "backend B must reuse its own keep-alive socket");
+    assert!(seen_a.lock().unwrap().iter().all(|(_, t)| t.as_deref().is_some_and(|v| v.starts_with("tenant-a-"))));
+    assert!(seen_b.lock().unwrap().iter().all(|(_, t)| t.as_deref().is_some_and(|v| v.starts_with("tenant-b-"))));
+    ctx.fiber().dispose().await.unwrap();
   });
 
   http_test!(pinned_direct_and_proxy_keep_alive_never_alias_distinct_target_ips, {
@@ -2207,7 +2241,7 @@ mod proxy {
     let dns_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 256, ttl: Duration::from_secs(60) }, |host, _| {
       if host.ends_with(".cordis.test") { Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]) } else { Err(format!("unexpected host: {host}")) }
     });
-    let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pool_limit(4).dns_cache(dns_cache)).unwrap();
+    let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pool_limit(ENDPOINT_COUNT).dns_cache(dns_cache)).unwrap();
     for round in 1..=2 {
       for (i, srv) in servers.iter().enumerate() {
         let url = Url::parse(&format!("http://ep-{i}.cordis.test:{}/ping", srv.addr().port())).unwrap();
@@ -2220,7 +2254,7 @@ mod proxy {
       }
     }
     for (i, srv) in servers.iter().enumerate() {
-      assert_eq!(srv.accepted_conns(), 1, "endpoint {i} must reuse its keep-alive connection across >64 distinct SSRF SocketAddrs without LRU eviction");
+      assert_eq!(srv.accepted_conns(), 1, "endpoint {i} must reuse its keep-alive connection within pool_limit");
     }
     // Strict SSRF (allow_loopback=false) must still fail closed without touching any server.
     let blocked_url = Url::parse(&format!("http://ep-0.cordis.test:{}/blocked", servers[0].addr().port())).unwrap();
@@ -2437,4 +2471,243 @@ mod proxy {
     assert_eq!(r1.unwrap(), vec!["93.184.216.10:443".parse().unwrap()]);
     assert_eq!(r2.unwrap(), vec!["93.184.216.11:443".parse().unwrap()]);
   }
+
+  #[test]
+  fn proxy_framing_rejects_duplicate_content_length_and_bare_lf() {
+    for bad in [
+      b"POST /up HTTP/1.1\r\nHost: example.test\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello".as_slice(),
+      b"POST /up HTTP/1.1\r\nHost: example.test\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello".as_slice(),
+      b"POST /up HTTP/1.1\r\nHost: example.test\r\nContent-Length: abc\r\n\r\n".as_slice(),
+      b"POST /up HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n".as_slice(),
+      b"GET / HTTP/1.1\nHost: example.test\r\n\r\n".as_slice(),
+      b"GET / HTTP/1.1\r\nHost: example.test\n\r\n".as_slice(),
+      b"POST /up HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n".as_slice(),
+    ] {
+      let err = cordis_http::proxy_origin_prefix_rewrite("http://example.test", &[bad]).expect_err("malformed proxy framing must fail closed");
+      assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+  }
+
+  #[cfg(feature = "tls")]
+  http_test!(proxy_connect_response_rejects_duplicate_content_length_and_bare_lf, {
+    use tokio::io::AsyncWriteExt;
+    for raw_resp in [
+      b"HTTP/1.1 200 Connection Established\n\n".as_slice(),
+      b"HTTP/1.1 200 Connection Established\r\nX-Foo: bar\n\r\n".as_slice(),
+      b"HTTP/1.1 200 Connection Established\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n".as_slice(),
+    ] {
+      let wire = raw_resp.to_vec();
+      let bad_proxy = spawn_raw_server(move |mut sock| {
+        let wire = wire.clone();
+        async move {
+          let mut leftover = Vec::new();
+          if read_http_request(&mut sock, &mut leftover).await.is_some() {
+            let _ = sock.write_all(&wire).await;
+            let _ = sock.flush().await;
+            std::future::pending::<()>().await;
+          }
+        }
+      })
+      .await;
+      let (ctx, http) = single_worker_http(HttpConfig::default().with_proxy(ProxyConfig::https(bad_proxy.url())));
+      let err = timed(http.get("https://localhost:443/probe").connect_timeout(2_000).send(), "malformed CONNECT response must fail promptly").await.expect_err("malformed CONNECT response must fail");
+      assert_err_code(&err, HttpErrorCode::NetworkError);
+      ctx.fiber().dispose().await.unwrap();
+    }
+  });
+
+  #[tokio::test]
+  async fn ssrf_dns_cache_bounds_timeout_and_concurrency() {
+    use cordis_http::SsrfError;
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let timeout_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::from_secs(60) }, move |_, _| {
+      let _ = release_rx.lock().unwrap().recv();
+      Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+    })
+    .with_lookup_timeout(Duration::from_millis(40));
+    let err = timed(timeout_cache.resolve_host_port_with_loopback("slow.cordis.test", 443, false), "DNS timeout must fire promptly").await.expect_err("slow DNS lookup must time out");
+    assert!(matches!(err, SsrfError::DnsResolutionFailed { ref reason, .. } if reason.contains("timed out")), "unexpected err: {err:?}");
+    let _ = release_tx.send(());
+
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (rel_a_tx, rel_a_rx) = std::sync::mpsc::channel::<()>();
+    let (rel_b_tx, rel_b_rx) = std::sync::mpsc::channel::<()>();
+    let (rel_a_rx, rel_b_rx) = (Arc::new(std::sync::Mutex::new(rel_a_rx)), Arc::new(std::sync::Mutex::new(rel_b_rx)));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_r = Arc::clone(&calls);
+    let bounded_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::from_secs(60) }, move |host, _| {
+      calls_r.fetch_add(1, Ordering::SeqCst);
+      let _ = started_tx.send(host.to_owned());
+      match host {
+        "slot1.cordis.test" => {
+          let _ = rel_a_rx.lock().unwrap().recv();
+          Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 1))])
+        }
+        "slot2.cordis.test" => {
+          let _ = rel_b_rx.lock().unwrap().recv();
+          Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 2))])
+        }
+        _ => Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 3))]),
+      }
+    })
+    .with_max_concurrent_lookups(2)
+    .with_lookup_timeout(Duration::from_millis(80));
+    let (c1, c2) = (bounded_cache.clone(), bounded_cache.clone());
+    let h1 = tokio::spawn(async move { c1.resolve_host_port_with_loopback("slot1.cordis.test", 443, false).await });
+    let h2 = tokio::spawn(async move { c2.resolve_host_port_with_loopback("slot2.cordis.test", 443, false).await });
+    for _ in 0..2 {
+      timed(started_rx.recv(), "blocked DNS slot must start").await.unwrap();
+    }
+    let third_err = timed(bounded_cache.resolve_host_port_with_loopback("slot3.cordis.test", 443, false), "3rd lookup must fail on concurrency cap")
+      .await
+      .expect_err("3rd concurrent DNS lookup must fail while 2 slots are occupied");
+    assert!(matches!(third_err, SsrfError::DnsResolutionFailed { ref reason, .. } if reason.contains("timed out")), "unexpected err: {third_err:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "concurrency semaphore must cap simultaneous blocking lookups to 2");
+    let _ = rel_a_tx.send(());
+    let _ = rel_b_tx.send(());
+    let _ = (h1.await, h2.await);
+  }
+
+  #[test]
+  fn https_proxy_url_parsing_and_default_ports() {
+    let https_def = cordis_http::ResolvedProxy::from_url("https://proxy.example").unwrap();
+    assert!((https_def.is_https, https_def.host.as_str(), https_def.port) == (true, "proxy.example", 443));
+    let https_auth = cordis_http::ResolvedProxy::from_url("https://alice:secret@proxy.example:8443").unwrap();
+    assert!((https_auth.is_https, https_auth.host.as_str(), https_auth.port) == (true, "proxy.example", 8443));
+    assert!(https_auth.authorization.is_some());
+    assert!(!https_auth.sanitized_url.contains("secret"));
+    assert!(!format!("{https_auth:?}").contains("secret"));
+    let http_def = cordis_http::ResolvedProxy::from_url("http://proxy.example").unwrap();
+    assert!((http_def.is_https, http_def.port) == (false, 80));
+    let bad = cordis_http::ResolvedProxy::from_url("socks5://proxy.example:1080").unwrap_err();
+    assert_err_code(&bad, HttpErrorCode::ConfigError);
+  }
+
+  #[cfg(feature = "tls")]
+  http_test!(https_egress_proxy_and_request_builder_tls_override, {
+    use crate::common::tls_pki::{build_default_tls_server_config, spawn_tls_keep_alive_server, spawn_tls_raw_server, test_tls_config};
+    use std::io::{Read, Write};
+
+    // 1. Per-request RequestBuilder::tls(...) override against custom-CA TLS origin.
+    let tls_origin = spawn_tls_keep_alive_server("per-req-tls-ok").await;
+    let (ctx, http) = single_worker_http(HttpConfig::default());
+    let tls_url = format!("https://localhost:{}/hello", tls_origin.port());
+    let untrusted_err = http.get(&tls_url).send().await.expect_err("default webpki roots must reject test CA");
+    assert_err_code(&untrusted_err, HttpErrorCode::NetworkError);
+    let ok_body = http.get(&tls_url).tls(test_tls_config()).send().await.expect("RequestBuilder::tls must trust custom CA").text().await.unwrap();
+    assert_eq!(ok_body, "per-req-tls-ok");
+
+    // 2. HTTPS forward proxy for http:// target (encrypts request + Proxy-Authorization to proxy).
+    let plain_origin = spawn_ok_server(b"via-https-forward-proxy").await;
+    let seen_fwd_auth = Arc::new(std::sync::Mutex::new(None::<String>));
+    let seen_fwd_auth_srv = Arc::clone(&seen_fwd_auth);
+    let tls_fwd_proxy = spawn_tls_raw_server(build_default_tls_server_config(), move |stream| {
+      let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
+      while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut tmp) {
+          Ok(0) | Err(_) => return,
+          Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+      }
+      let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+      let (req_line, headers) = parse_header_map(&String::from_utf8_lossy(&buf[..head_end]));
+      *seen_fwd_auth_srv.lock().unwrap() = headers.get("proxy-authorization").cloned();
+      let target = req_line.split_whitespace().nth(1).unwrap_or("");
+      let url = Url::parse(target).unwrap();
+      let mut up = std::net::TcpStream::connect((url.host_str().unwrap(), url.port_or_known_default().unwrap())).unwrap();
+      let req = format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", url.path());
+      up.write_all(req.as_bytes()).unwrap();
+      let mut raw = Vec::new();
+      up.read_to_end(&mut raw).unwrap();
+      let _ = (stream.write_all(&raw), stream.flush());
+    })
+    .await;
+    let fwd_proxy_url = format!("https://alice:secret@localhost:{}", tls_fwd_proxy.port());
+    let fwd_body =
+      http.get(plain_origin.url_for("/items")).proxy(ProxyConfig::http(&fwd_proxy_url)).tls(test_tls_config()).send().await.expect("HTTPS forward proxy request must succeed").text().await.unwrap();
+    assert_eq!(fwd_body, "via-https-forward-proxy");
+    assert!(seen_fwd_auth.lock().unwrap().as_deref().is_some_and(|v| v.starts_with("Basic ")));
+    // Without trusting the proxy CA, HTTPS proxy must fail closed.
+    let bad_proxy_tls = http.get(plain_origin.url_for("/items")).proxy(ProxyConfig::http(&fwd_proxy_url)).send().await.expect_err("untrusted HTTPS proxy CA must fail");
+    assert_err_code(&bad_proxy_tls, HttpErrorCode::NetworkError);
+
+    // 3. HTTPS CONNECT tunnel proxy for https:// target (TLS-in-TLS).
+    let seen_connect = Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
+    let seen_connect_srv = Arc::clone(&seen_connect);
+    let tls_connect_proxy = spawn_raw_server(move |tcp| {
+      let seen = Arc::clone(&seen_connect_srv);
+      async move {
+        let _ = tokio::task::spawn_blocking(move || {
+          let Ok(std_tcp) = tcp.into_std() else { return };
+          let _ = (std_tcp.set_nonblocking(false), std_tcp.set_read_timeout(Some(Duration::from_secs(5))), std_tcp.set_write_timeout(Some(Duration::from_secs(5))));
+          let Ok(mut conn) = rustls::ServerConnection::new(build_default_tls_server_config()) else { return };
+          let mut tcp_ref = &std_tcp;
+          let mut stream = rustls::Stream::new(&mut conn, &mut tcp_ref);
+          let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
+          while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut tmp) {
+              Ok(0) | Err(_) => return,
+              Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+          }
+          let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+          let (req_line, headers) = parse_header_map(&String::from_utf8_lossy(&buf[..head_end]));
+          let authority = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+          seen.lock().unwrap().push((req_line, headers.get("proxy-authorization").cloned()));
+          let Ok(mut up) = std::net::TcpStream::connect(&authority) else { return };
+          let _ = (up.set_read_timeout(Some(Duration::from_millis(50))), up.set_write_timeout(Some(Duration::from_secs(5))));
+          let _ = (stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n"), stream.flush());
+          let _ = std_tcp.set_read_timeout(Some(Duration::from_millis(50)));
+          let leftover = &buf[head_end + 4..];
+          if !leftover.is_empty() {
+            let _ = up.write_all(leftover);
+          }
+          let mut c2u = [0u8; 4096];
+          let mut u2c = [0u8; 4096];
+          loop {
+            let mut progressed = false;
+            match stream.read(&mut c2u) {
+              Ok(0) => break,
+              Ok(n) => {
+                if up.write_all(&c2u[..n]).is_err() {
+                  break;
+                }
+                progressed = true;
+              }
+              Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+              Err(_) => break,
+            }
+            match up.read(&mut u2c) {
+              Ok(0) => break,
+              Ok(n) => {
+                if stream.write_all(&u2c[..n]).is_err() || stream.flush().is_err() {
+                  break;
+                }
+                progressed = true;
+              }
+              Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+              Err(_) => break,
+            }
+            if !progressed {
+              std::thread::yield_now();
+            }
+          }
+        })
+        .await;
+      }
+    })
+    .await;
+    let connect_proxy_url = format!("https://bob:topsecret@localhost:{}", tls_connect_proxy.port());
+    let tunnel_body =
+      http.get(&tls_url).proxy(ProxyConfig::https(&connect_proxy_url)).tls(test_tls_config()).send().await.expect("HTTPS CONNECT tunnel through HTTPS proxy must succeed").text().await.unwrap();
+    assert_eq!(tunnel_body, "per-req-tls-ok");
+    {
+      let captured = seen_connect.lock().unwrap();
+      assert_eq!(captured.len(), 1);
+      assert!(captured[0].0.starts_with(&format!("CONNECT localhost:{} HTTP/1.1", tls_origin.port())));
+      assert!(captured[0].1.as_deref().is_some_and(|v| v.starts_with("Basic ")));
+    }
+    ctx.fiber().dispose().await.unwrap();
+  });
 }

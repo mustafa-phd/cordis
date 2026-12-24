@@ -14,6 +14,7 @@ use crate::url::{decode_percent_strict, sanitize_parsed_url, sanitize_url};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedProxy {
+  pub is_https: bool,
   pub host: String,
   pub port: u16,
   pub authorization: Option<String>,
@@ -22,6 +23,7 @@ pub struct ResolvedProxy {
 impl fmt::Debug for ResolvedProxy {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("ResolvedProxy")
+      .field("is_https", &self.is_https)
       .field("host", &self.host)
       .field("port", &self.port)
       .field("authorization", &self.authorization.as_ref().map(|_| "[REDACTED]"))
@@ -32,9 +34,13 @@ impl fmt::Debug for ResolvedProxy {
 impl ResolvedProxy {
   pub fn from_url(raw: &str) -> Result<Self, HttpError> {
     let parsed = Url::parse(raw.trim()).map_err(|_| HttpError::config_error(format!("invalid proxy URL '{}'", sanitize_url(raw))))?;
-    if !parsed.scheme().eq_ignore_ascii_case("http") {
-      return Err(HttpError::config_error(format!("unsupported proxy scheme '{}' (only http is supported)", parsed.scheme())));
-    }
+    let is_https = if parsed.scheme().eq_ignore_ascii_case("http") {
+      false
+    } else if parsed.scheme().eq_ignore_ascii_case("https") {
+      true
+    } else {
+      return Err(HttpError::config_error(format!("unsupported proxy scheme '{}' (only http and https are supported)", parsed.scheme())));
+    };
     let raw_host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| HttpError::config_error("proxy URL missing host"))?;
     let authorization = if !parsed.username().is_empty() || parsed.password().is_some() {
       let user = decode_percent_strict(parsed.username()).map_err(|e| HttpError::config_error(format!("invalid proxy username encoding: {e}")))?;
@@ -43,7 +49,13 @@ impl ResolvedProxy {
     } else {
       None
     };
-    Ok(Self { host: normalize_hostname(raw_host), port: parsed.port_or_known_default().unwrap_or(80), authorization, sanitized_url: sanitize_parsed_url(&parsed) })
+    Ok(Self {
+      is_https,
+      host: normalize_hostname(raw_host),
+      port: parsed.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }),
+      authorization,
+      sanitized_url: sanitize_parsed_url(&parsed),
+    })
   }
   pub fn auth_digest(&self) -> Option<[u8; 32]> {
     self.authorization.as_deref().map(|a| *cordis_integrity::blake3_hash(a.as_bytes()).as_bytes())
