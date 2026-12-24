@@ -1351,3 +1351,134 @@ fn rfc8288_link_header_formatting_and_injection_rejection() {
   assert_eq!(format_link_header("/ok.woff2", "preload", Some("font"), Some("anonymous; evil=1")), None);
   assert_eq!(format_link_header("/ok.woff2", "preload", None, None), None);
 }
+
+#[test]
+fn rfc9110_http_token_and_field_value_byte_boundaries() {
+  assert!(!is_valid_http_token(""));
+  assert!(is_valid_http_field_value(""));
+
+  // Exhaustively verify every ASCII byte 0x00..=0x7F for both validators.
+  for b in 0u8..=0x7F {
+    let ch = [b];
+    let s = std::str::from_utf8(&ch).expect("valid ASCII");
+    let expected_token = b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~');
+    assert_eq!(is_valid_http_token(s), expected_token, "is_valid_http_token failed for byte 0x{b:02X}");
+
+    let expected_field = b == b'\t' || (0x20..=0x7E).contains(&b);
+    assert_eq!(is_valid_http_field_value(s), expected_field, "is_valid_http_field_value failed for byte 0x{b:02X}");
+    assert_eq!(is_valid_http_field_value(&format!("a{s}b")), expected_field, "embedded field value failed for byte 0x{b:02X}");
+  }
+
+  for valid_token in ["content-type", "X-Custom_1", "!#$%&'*+-.^_`|~09azAZ"] {
+    assert!(is_valid_http_token(valid_token), "expected valid token: {valid_token:?}");
+  }
+  for invalid_token in [" ", "a b", "a\tb", "a\r\nb", "a\0b", "a\x7Fb", "a:b", "a/b", "a(b)", "a;b", "a=b", "a\"b", "a\\b", "é", "x-héader", "\u{0080}", "x-🚀"] {
+    assert!(!is_valid_http_token(invalid_token), "expected invalid token: {invalid_token:?}");
+  }
+
+  for valid_val in ["text/html; charset=utf-8", "a b", "a\tb", "\u{0080}", "\u{00A0}", "café", "日本語", "🚀"] {
+    assert!(is_valid_http_field_value(valid_val), "expected valid field value: {valid_val:?}");
+  }
+  for invalid_val in ["a\0b", "a\x08b", "a\nb", "a\rb", "a\r\nX-Injected: 1", "a\x1Fb", "a\x7Fb"] {
+    assert!(!is_valid_http_field_value(invalid_val), "expected invalid field value: {invalid_val:?}");
+  }
+}
+
+#[test]
+fn template_value_postcard_alloc_weight_and_json_depth_boundaries() {
+  use std::collections::{BTreeMap, HashMap};
+
+  // Postcard round-trip across all TemplateValue variants and bounded decode rejections.
+  let mut nested_map = BTreeMap::new();
+  nested_map.insert("null".into(), TemplateValue::Null);
+  nested_map.insert("bool_t".into(), TemplateValue::Bool(true));
+  nested_map.insert("bool_f".into(), TemplateValue::Bool(false));
+  nested_map.insert("int_min".into(), TemplateValue::Int(i64::MIN));
+  nested_map.insert("int_max".into(), TemplateValue::Int(i64::MAX));
+  nested_map.insert("float".into(), TemplateValue::Float(-12.5));
+  nested_map.insert("empty_str".into(), TemplateValue::String(String::new()));
+  nested_map.insert("utf8".into(), TemplateValue::from("café 🚀"));
+  nested_map.insert("list".into(), TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::from("two")]));
+  let root = TemplateValue::Map(nested_map);
+
+  let encoded = root.to_postcard().expect("encode TemplateValue");
+  assert_eq!(TemplateValue::from_postcard(&encoded).expect("decode TemplateValue"), root);
+
+  // Empty, truncated, malformed, trailing-byte, and oversized payloads must fail closed.
+  assert!(TemplateValue::from_postcard(&[]).is_err());
+  assert!(TemplateValue::from_postcard(&encoded[..1]).is_err());
+  assert!(TemplateValue::from_postcard(&encoded[..encoded.len() - 1]).is_err());
+  assert!(TemplateValue::from_postcard(&[0xFF, 0xFF, 0xFF]).is_err());
+  let mut with_trailing = encoded.clone();
+  with_trailing.push(0x00);
+  assert!(TemplateValue::from_postcard(&with_trailing).is_err());
+  let oversized = vec![0u8; 2 * 1024 * 1024];
+  assert!(TemplateValue::from_postcard(&oversized).is_err());
+
+  let mut hm = HashMap::new();
+  hm.insert("alpha".to_owned(), TemplateValue::Int(7));
+  let hm_bytes = postcard::to_allocvec(&hm).expect("encode map");
+  assert_eq!(TemplateValue::from_postcard_map(&hm_bytes).expect("decode map"), hm);
+  assert!(TemplateValue::from_postcard_map(&hm_bytes[..hm_bytes.len() - 1]).is_err());
+  assert!(TemplateValue::from_postcard_map(&oversized).is_err());
+
+  // alloc_weight_capped: exact weights, limit boundaries, and early cutoff.
+  assert_eq!(TemplateValue::Null.alloc_weight_capped(10), 1);
+  assert_eq!(TemplateValue::Bool(true).alloc_weight_capped(10), 1);
+  assert_eq!(TemplateValue::Int(42).alloc_weight_capped(10), 1);
+  assert_eq!(TemplateValue::Float(1.5).alloc_weight_capped(10), 1);
+  assert_eq!(TemplateValue::String(String::new()).alloc_weight_capped(10), 1);
+  assert_eq!(TemplateValue::from("abcde").alloc_weight_capped(10), 5);
+  assert_eq!(TemplateValue::List(Vec::new()).alloc_weight_capped(10), 1);
+  assert_eq!(TemplateValue::Map(BTreeMap::new()).alloc_weight_capped(10), 1);
+
+  let sample_list = TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::from("hi"), TemplateValue::String(String::new())]);
+  assert_eq!(sample_list.alloc_weight_capped(5), 5);
+  assert!(sample_list.alloc_weight_capped(4) > 4);
+  assert!(sample_list.alloc_weight_capped(3) > 3);
+
+  let mut sample_map = BTreeMap::new();
+  sample_map.insert("k".into(), TemplateValue::Int(1));
+  sample_map.insert(String::new(), TemplateValue::from("abc"));
+  let sample_map_val = TemplateValue::Map(sample_map);
+  assert_eq!(sample_map_val.alloc_weight_capped(7), 7);
+  assert!(sample_map_val.alloc_weight_capped(6) > 6);
+  assert!(sample_map_val.alloc_weight_capped(4) > 4);
+
+  let wide_list = TemplateValue::List((0..2_000).map(TemplateValue::Int).collect());
+  assert!(wide_list.alloc_weight_capped(16) > 16);
+  let wide_map = TemplateValue::Map((0..500).map(|i| (format!("k{i}"), TemplateValue::Int(i))).collect());
+  assert!(wide_map.alloc_weight_capped(16) > 16);
+  let big_key_map = TemplateValue::Map(BTreeMap::from([("x".repeat(512), TemplateValue::Null)]));
+  assert!(big_key_map.alloc_weight_capped(16) > 16);
+
+  // DEFAULT_MAX_JSON_DEPTH (128 preserved vs 129 truncated to null) & non-finite f64 -> null.
+  assert_eq!(DEFAULT_MAX_JSON_DEPTH, 128);
+  assert_eq!(TemplateValue::Float(f64::NAN).to_json_string(), "null");
+  assert_eq!(TemplateValue::Float(f64::INFINITY).to_json_string(), "null");
+  assert_eq!(TemplateValue::Float(f64::NEG_INFINITY).to_json_string(), "null");
+  assert_eq!(TemplateValue::Float(1.5).to_json_string(), "1.5");
+  let nested_floats = TemplateValue::List(vec![TemplateValue::Float(f64::NAN), TemplateValue::Float(f64::INFINITY), TemplateValue::Float(f64::NEG_INFINITY), TemplateValue::Float(-0.5)]);
+  assert_eq!(nested_floats.to_json_string(), "[null,null,null,-0.5]");
+
+  let mut list_128 = TemplateValue::Int(42);
+  let mut map_128 = TemplateValue::Int(42);
+  let mut mixed_128 = TemplateValue::Int(42);
+  for i in 0..DEFAULT_MAX_JSON_DEPTH {
+    list_128 = TemplateValue::List(vec![list_128]);
+    map_128 = TemplateValue::Map(BTreeMap::from([("a".into(), map_128)]));
+    mixed_128 = if i % 2 == 0 { TemplateValue::List(vec![mixed_128]) } else { TemplateValue::Map(BTreeMap::from([("m".into(), mixed_128)])) };
+  }
+  for (label, val) in [("list", &list_128), ("map", &map_128), ("mixed", &mixed_128)] {
+    let json = val.to_json_string();
+    assert!(json.contains("42") && !json.contains("null"), "{label} depth 128 must preserve leaf: {json}");
+  }
+
+  let list_129 = TemplateValue::List(vec![list_128]);
+  let map_129 = TemplateValue::Map(BTreeMap::from([("a".into(), map_128)]));
+  let mixed_129 = TemplateValue::List(vec![mixed_128]);
+  for (label, val) in [("list", &list_129), ("map", &map_129), ("mixed", &mixed_129)] {
+    let json = val.to_json_string();
+    assert!(json.contains("null") && !json.contains("42"), "{label} depth 129 must truncate inner container to null: {json}");
+  }
+}

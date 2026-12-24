@@ -2763,3 +2763,77 @@ async fn direct_head_suspense_deduplicates_across_buffered_in_order_and_out_of_o
     assert!(html.contains(r#"<meta name="fb-only" content="yes">"#), "{label}: {html}");
   }
 }
+
+#[test]
+fn try_for_request_fail_closed_nonce_policy_and_response_meta_isolation() {
+  let base = RenderOptions::default().with_nonce("stale-nonce");
+  assert!(base.response.set_status(418) && base.response.insert_header("x-base", "1"));
+  base.response.seal();
+
+  // PerRequest fails closed on generator error (matching wasm32 no-OS-CSPRNG path).
+  let gen_err = base
+    .try_for_request_with(|| Err(SsrError::Deferred("wasm32 has no OS CSPRNG; supply a nonce generator via try_for_request_with or set NoncePolicy::Disabled".into())))
+    .expect_err("PerRequest must fail closed when nonce generator returns Err");
+  assert!(matches!(gen_err, SsrError::Deferred(ref m) if m.contains("CSPRNG")));
+  assert_eq!(base.nonce.as_deref(), Some("stale-nonce"));
+  assert!(base.response.is_sealed());
+
+  // PerRequest rejects empty nonce from generator.
+  let empty_err = base.try_for_request_with(|| Ok(String::new())).expect_err("PerRequest must reject empty nonce");
+  assert!(matches!(empty_err, SsrError::Deferred(ref m) if m.contains("empty nonce")));
+
+  // PerRequest produces fresh per-request nonces and isolated unsealed ResponseMeta.
+  let mut seq = 0u32;
+  let mut next_nonce = || {
+    seq += 1;
+    Ok(format!("fresh-nonce-{seq}"))
+  };
+  let req_a = base.try_for_request_with(&mut next_nonce).expect("first request ok");
+  let req_b = base.try_for_request_with(&mut next_nonce).expect("second request ok");
+  assert_eq!(req_a.nonce.as_deref(), Some("fresh-nonce-1"));
+  assert_eq!(req_b.nonce.as_deref(), Some("fresh-nonce-2"));
+  assert_ne!(req_a.nonce, req_b.nonce);
+  assert!(!req_a.response.is_sealed() && req_a.response.status().is_none() && req_a.response.headers().is_empty());
+  assert!(!req_b.response.is_sealed() && req_b.response.status().is_none() && req_b.response.headers().is_empty());
+  assert!(req_a.response.set_status(201));
+  assert_eq!(req_b.response.status(), None);
+
+  // Disabled succeeds without invoking generator, returning fresh ResponseMeta and nonce: None.
+  let disabled_base = base.clone().with_nonce_policy(NoncePolicy::Disabled);
+  let mut invoked = false;
+  let disabled_req = disabled_base
+    .try_for_request_with(|| {
+      invoked = true;
+      Err(SsrError::Deferred("generator must not run under NoncePolicy::Disabled".into()))
+    })
+    .expect("Disabled must succeed without generator");
+  assert!(!invoked);
+  assert_eq!(disabled_req.nonce, None);
+  assert!(!disabled_req.response.is_sealed() && disabled_req.response.status().is_none() && disabled_req.response.headers().is_empty());
+
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let n1 = base.try_for_request().expect("native PerRequest ok");
+    let n2 = base.try_for_request().expect("native PerRequest ok");
+    let (s1, s2) = (n1.nonce.as_deref().expect("n1"), n2.nonce.as_deref().expect("n2"));
+    assert_ne!(s1, "stale-nonce");
+    assert_ne!(s1, s2);
+    assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s1).expect("b64").len(), 16);
+    assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s2).expect("b64").len(), 16);
+    assert!(!n1.response.is_sealed() && n1.response.status().is_none());
+
+    let d = disabled_base.try_for_request().expect("native Disabled ok");
+    assert_eq!(d.nonce, None);
+    assert!(!d.response.is_sealed() && d.response.status().is_none());
+  }
+
+  #[cfg(target_arch = "wasm32")]
+  {
+    let wasm_err = RenderOptions::default().try_for_request().expect_err("wasm32 PerRequest must fail closed");
+    assert!(matches!(wasm_err, SsrError::Deferred(_)));
+
+    let wasm_disabled = disabled_base.try_for_request().expect("wasm32 Disabled must succeed");
+    assert_eq!(wasm_disabled.nonce, None);
+    assert!(!wasm_disabled.response.is_sealed() && wasm_disabled.response.status().is_none() && wasm_disabled.response.headers().is_empty());
+  }
+}
