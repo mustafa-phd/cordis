@@ -1793,3 +1793,277 @@ async fn guest_error_strings_are_truncated_and_oversized_guest_returns_trap_pre_
   );
   fiber_big.dispose().await.unwrap();
 }
+
+#[test]
+fn outbound_host_matcher_clamp_and_merge_are_exact_and_commutative() {
+  use cordis_package_wasm::{OutboundHostMatcher, WasmCapabilitySet};
+  use url::Url;
+
+  let probe_urls: Vec<Url> = [
+    "http://api.example.com/", "https://api.example.com/", "https://api.example.com:8443/", "http://api.example.com:443/", "https://sub.example.com/", "https://deep.sub.example.com/",
+    "https://deep.sub.example.com:8443/", "http://deep.sub.example.com:443/", "https://example.com/", "https://denied.example.com/", "https://extra.trusted.org/", "http://extra.trusted.org/",
+    "https://other.net/",
+  ]
+  .into_iter()
+  .map(|u| Url::parse(u).unwrap())
+  .collect();
+
+  let assert_same_set = |a: &OutboundHostMatcher, b: &OutboundHostMatcher, label: &str| {
+    for u in &probe_urls {
+      assert_eq!(a.is_allowed(u), b.is_allowed(u), "{label}: mismatch for {u}");
+    }
+  };
+
+  // 1. unclamped.merge(clamped) == clamped.merge(unclamped) and never re-enables denied hosts or over-restricts allowed hosts.
+  let wide = WasmCapabilitySet::deny_all().with_allowed_outbound_hosts(["api.example.com", "denied.example.com"]).unwrap();
+  let ceiling = WasmCapabilitySet::deny_all().with_allowed_outbound_hosts(["api.example.com"]).unwrap();
+  let clamped = wide.clamp_to(&ceiling);
+  let unclamped = WasmCapabilitySet::deny_all().with_allowed_outbound_hosts(["extra.trusted.org"]).unwrap();
+
+  let m_uc = unclamped.merge(&clamped);
+  let m_cu = clamped.merge(&unclamped);
+  assert_same_set(m_uc.allowed_outbound_hosts(), m_cu.allowed_outbound_hosts(), "unclamped vs clamped merge");
+  assert!(m_uc.allowed_outbound_hosts().is_allowed(&Url::parse("https://api.example.com/").unwrap()));
+  assert!(m_uc.allowed_outbound_hosts().is_allowed(&Url::parse("https://extra.trusted.org/").unwrap()));
+  assert!(!m_uc.allowed_outbound_hosts().is_allowed(&Url::parse("https://denied.example.com/").unwrap()));
+
+  // 2. clamped_a.merge(clamped_b) == clamped_b.merge(clamped_a).
+  let clamped_b = WasmCapabilitySet::deny_all()
+    .with_allowed_outbound_hosts(["*.sub.example.com", "denied.example.com"])
+    .unwrap()
+    .clamp_to(&WasmCapabilitySet::deny_all().with_allowed_outbound_hosts(["https://*.sub.example.com"]).unwrap());
+  let m_ab = clamped.merge(&clamped_b);
+  let m_ba = clamped_b.merge(&clamped);
+  assert_same_set(m_ab.allowed_outbound_hosts(), m_ba.allowed_outbound_hosts(), "clamped_a vs clamped_b merge");
+  assert!(m_ab.allowed_outbound_hosts().is_allowed(&Url::parse("https://api.example.com/").unwrap()));
+  assert!(m_ab.allowed_outbound_hosts().is_allowed(&Url::parse("https://deep.sub.example.com/").unwrap()));
+  assert!(!m_ab.allowed_outbound_hosts().is_allowed(&Url::parse("http://deep.sub.example.com:443/").unwrap()));
+  assert!(!m_ab.allowed_outbound_hosts().is_allowed(&Url::parse("https://denied.example.com/").unwrap()));
+
+  // 3. Asymmetric wildcard-vs-exact clamping in both directions.
+  let wild = OutboundHostMatcher::compile(["*.example.com"]).unwrap();
+  let exact = OutboundHostMatcher::compile(["api.example.com"]).unwrap();
+  let w_clamped_e = wild.clamp_to(&exact);
+  let e_clamped_w = exact.clamp_to(&wild);
+  assert_same_set(&w_clamped_e, &e_clamped_w, "wildcard vs exact clamp");
+  assert!(w_clamped_e.is_allowed(&Url::parse("https://api.example.com/").unwrap()));
+  assert!(!w_clamped_e.is_allowed(&Url::parse("https://sub.example.com/").unwrap()));
+  assert!(!w_clamped_e.is_allowed(&Url::parse("https://example.com/").unwrap()));
+
+  // Apex exact host does not match leading wildcard -> empty intersection immediately.
+  let apex = OutboundHostMatcher::compile(["example.com"]).unwrap();
+  assert!(wild.clamp_to(&apex).is_empty());
+  assert!(apex.clamp_to(&wild).is_empty());
+
+  // 4. Wildcard-vs-wildcard clamping in both directions.
+  let sub_wild = OutboundHostMatcher::compile(["*.sub.example.com"]).unwrap();
+  let w_sub = wild.clamp_to(&sub_wild);
+  let sub_w = sub_wild.clamp_to(&wild);
+  assert_same_set(&w_sub, &sub_w, "wildcard vs wildcard clamp");
+  assert!(w_sub.is_allowed(&Url::parse("https://deep.sub.example.com/").unwrap()));
+  assert!(!w_sub.is_allowed(&Url::parse("https://sub.example.com/").unwrap()));
+  assert!(!w_sub.is_allowed(&Url::parse("https://api.example.com/").unwrap()));
+
+  // 5. Scheme/port narrowing in both directions.
+  let https_wild = OutboundHostMatcher::compile(["https://*.example.com"]).unwrap();
+  let port443_wild = OutboundHostMatcher::compile(["*.example.com:443"]).unwrap();
+  let narrowed_a = https_wild.clamp_to(&port443_wild);
+  let narrowed_b = port443_wild.clamp_to(&https_wild);
+  assert_same_set(&narrowed_a, &narrowed_b, "scheme/port narrowing");
+  assert!(narrowed_a.is_allowed(&Url::parse("https://api.example.com/").unwrap()));
+  assert!(!narrowed_a.is_allowed(&Url::parse("http://api.example.com:443/").unwrap()));
+  assert!(!narrowed_a.is_allowed(&Url::parse("https://api.example.com:8443/").unwrap()));
+
+  // 6. Empty intersections report is_empty() == true immediately.
+  let http_api = OutboundHostMatcher::compile(["http://api.example.com"]).unwrap();
+  let https_api = OutboundHostMatcher::compile(["https://api.example.com"]).unwrap();
+  assert!(http_api.clamp_to(&https_api).is_empty());
+  let port8443_wild = OutboundHostMatcher::compile(["*.example.com:8443"]).unwrap();
+  assert!(https_wild.clamp_to(&port8443_wild).is_empty());
+  let other = OutboundHostMatcher::compile(["other.net"]).unwrap();
+  assert!(wild.clamp_to(&other).is_empty());
+
+  // 7. with_allowed_outbound_hosts after clamp_to adds new hosts cleanly without applying prior ceiling.
+  let extended = clamped.with_allowed_outbound_hosts(["extra.trusted.org"]).unwrap();
+  assert!(extended.allowed_outbound_hosts().is_allowed(&Url::parse("https://api.example.com/").unwrap()));
+  assert!(extended.allowed_outbound_hosts().is_allowed(&Url::parse("https://extra.trusted.org/").unwrap()));
+  assert!(!extended.allowed_outbound_hosts().is_allowed(&Url::parse("https://denied.example.com/").unwrap()));
+}
+
+#[test]
+fn wire_template_value_json_alloc_weight_and_bounded_abi_codec() {
+  use cordis_package_wasm::abi::{decode_postcard, encode_postcard};
+  use cordis_package_wasm::wire::services::ssr::{DEFAULT_MAX_JSON_DEPTH, TemplateValue};
+  use std::collections::BTreeMap;
+
+  assert_eq!(TemplateValue::Null.to_json_string(), "null");
+  assert_eq!(TemplateValue::Bool(true).to_json_string(), "true");
+  assert_eq!(TemplateValue::Int(-42).to_json_string(), "-42");
+  assert_eq!(TemplateValue::Float(f64::NAN).to_json_string(), "null");
+  assert_eq!(TemplateValue::Float(f64::INFINITY).to_json_string(), "null");
+  assert_eq!(TemplateValue::Float(f64::NEG_INFINITY).to_json_string(), "null");
+  assert_eq!(TemplateValue::String("a\"b\\c\n\x00".into()).to_json_string(), r#""a\"b\\c\n\u0000""#);
+
+  let mut deep = TemplateValue::Int(7);
+  for _ in 0..=DEFAULT_MAX_JSON_DEPTH {
+    deep = TemplateValue::List(vec![deep]);
+  }
+  assert_eq!(deep.to_json_string(), format!("{}null{}", "[".repeat(DEFAULT_MAX_JSON_DEPTH), "]".repeat(DEFAULT_MAX_JSON_DEPTH)));
+
+  // O(1) early exit on huge containers when cap is small.
+  let huge_list = TemplateValue::List(vec![TemplateValue::Int(1); 100_000]);
+  assert!(huge_list.alloc_weight_capped(10) > 10);
+  assert_eq!(huge_list.alloc_weight_capped(100_001), 100_001);
+
+  let mut huge_map = BTreeMap::new();
+  for i in 0..10_000usize {
+    huge_map.insert(format!("k{i:05}"), TemplateValue::Int(i as i64));
+  }
+  let huge_map_val = TemplateValue::Map(huge_map);
+  assert!(huge_map_val.alloc_weight_capped(10) > 10);
+  assert_eq!(huge_map_val.alloc_weight_capped(usize::MAX), 1 + 10_000 * (6 + 1));
+
+  // Unified bounded abi postcard encode/decode enforces 1 MiB limit and rejects trailing bytes.
+  let oversized = vec![0xABu8; 1024 * 1024 + 64];
+  assert!(matches!(encode_postcard(&oversized), Err(WasmHostError::PayloadTooLarge { .. })));
+  let ok = encode_postcard(&123u32).unwrap();
+  assert_eq!(decode_postcard::<u32>(&ok).unwrap(), 123);
+  let mut trailing = ok;
+  trailing.push(0xFF);
+  assert!(matches!(decode_postcard::<u32>(&trailing), Err(WasmHostError::Postcard(postcard::Error::DeserializeBadEncoding))));
+}
+
+#[tokio::test]
+async fn capability_ceiling_covers_all_seven_dimensions_resolve_inject_and_forged_signatures() {
+  use cordis_package_wasm::{WasmCapabilityCeilingPolicy, WasmCapabilitySet};
+  use url::Url;
+
+  let wasm = common::build_static_plugin_wasm(b"ok", b"pong");
+  let trusted_kp = MlDsa65Keypair::generate().unwrap();
+  let untrusted_kp = MlDsa65Keypair::generate().unwrap();
+  let revoked_kp = MlDsa65Keypair::generate().unwrap();
+
+  let full_manifest = WasmPluginManifest::new("all-seven")
+    .with_inject(["svc_ok", "svc_denied"])
+    .with_allowed_events(["evt:ok", "evt:denied"])
+    .with_allowed_outbound_hosts(["https://ok.example.com", "https://denied.example.com"])
+    .with_allowed_env(["ENV_OK", "ENV_DENIED"])
+    .with_allowed_kv_stores(["kv_ok", "kv_denied"])
+    .with_allowed_variables(["VAR_OK", "VAR_DENIED"])
+    .with_allowed_provides(["prov_ok", "prov_denied"]);
+
+  let ceiling = WasmCapabilitySet::deny_all()
+    .with_allowed_inject(["svc_ok"])
+    .with_allowed_events(["evt:ok"])
+    .with_allowed_outbound_hosts(["https://ok.example.com"])
+    .unwrap()
+    .with_allowed_env(["ENV_OK"])
+    .with_allowed_kv_stores(["kv_ok"])
+    .with_allowed_variables(["VAR_OK"])
+    .with_allowed_provides(["prov_ok"]);
+
+  // 1. All 7 dimensions clamped under Allowlist and untrusted TrustGatedPassthrough; passed through when trust_verified == true.
+  let from_m = WasmCapabilitySet::from_manifest(&full_manifest).unwrap();
+  let allow_clamped = from_m.clamp_to_policy(&WasmCapabilityCeilingPolicy::allowlist(ceiling.clone()), true);
+  let fallback_clamped = from_m.clamp_to_policy(&WasmCapabilityCeilingPolicy::trust_gated_passthrough_with_fallback(ceiling.clone()), false);
+  for clamped in [&allow_clamped, &fallback_clamped] {
+    assert_eq!(clamped.allowed_inject().len(), 1);
+    assert!(clamped.allowed_inject().contains("svc_ok"));
+    assert_eq!(clamped.allowed_events().len(), 1);
+    assert!(clamped.allowed_events().contains("evt:ok"));
+    assert!(clamped.allowed_outbound_hosts().is_allowed(&Url::parse("https://ok.example.com/").unwrap()));
+    assert!(!clamped.allowed_outbound_hosts().is_allowed(&Url::parse("https://denied.example.com/").unwrap()));
+    assert_eq!(clamped.allowed_env().len(), 1);
+    assert!(clamped.allowed_env().contains("ENV_OK"));
+    assert_eq!(clamped.allowed_kv_stores().len(), 1);
+    assert!(clamped.allowed_kv_stores().contains("kv_ok"));
+    assert_eq!(clamped.allowed_variables().len(), 1);
+    assert!(clamped.allowed_variables().contains("VAR_OK"));
+    assert_eq!(clamped.allowed_provides().len(), 1);
+    assert!(clamped.allowed_provides().contains("prov_ok"));
+  }
+  let trusted_passed = from_m.clamp_to_policy(&WasmCapabilityCeilingPolicy::trust_gated_passthrough(), true);
+  assert!(trusted_passed.allowed_inject().contains("svc_denied"));
+  assert!(trusted_passed.allowed_events().contains("evt:denied"));
+  assert!(trusted_passed.allowed_outbound_hosts().is_allowed(&Url::parse("https://denied.example.com/").unwrap()));
+  assert!(trusted_passed.allowed_env().contains("ENV_DENIED"));
+  assert!(trusted_passed.allowed_kv_stores().contains("kv_denied"));
+  assert!(trusted_passed.allowed_variables().contains("VAR_DENIED"));
+  assert!(trusted_passed.allowed_provides().contains("prov_denied"));
+
+  // 2. resolve_manifest_inject evaluates TrustGatedPassthrough consistently with into_component_with_manifest.
+  let mut trust_store = WasmTrustStore::new().with_key(trusted_kp.public_key().clone()).with_key(revoked_kp.public_key().clone());
+  trust_store.revoke(revoked_kp.public_key().key_id());
+
+  let pass_loader = WasmPluginLoader::with_defaults()
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_trust_store(trust_store)
+    .with_capability_ceiling(WasmCapabilityCeilingPolicy::trust_gated_passthrough_with_fallback(WasmCapabilitySet::deny_all().with_allowed_inject(["svc_ok"])));
+
+  // Unsigned manifest -> clamped to fallback (svc_ok only).
+  let resolved_unsigned = pass_loader.resolve_manifest_inject(&full_manifest);
+  assert!(resolved_unsigned.contains("svc_ok"));
+  assert!(!resolved_unsigned.contains("svc_denied"));
+
+  // Trusted signed manifest -> passes through all manifest inject entries (svc_ok + svc_denied).
+  let trusted_sig = sign_manifest_ml_dsa_65_signature(trusted_kp.secret_key(), &wasm, &full_manifest).unwrap();
+  let trusted_manifest = full_manifest.clone().with_signature(trusted_sig);
+  let resolved_trusted = pass_loader.resolve_manifest_inject(&trusted_manifest);
+  assert!(resolved_trusted.contains("svc_ok"));
+  assert!(resolved_trusted.contains("svc_denied"));
+
+  // Trusted signed manifest with expected_blake3 -> verified and passes through; forged signature -> clamped to fallback.
+  let digest_hex = blake3_hash(&wasm).to_hex();
+  let pinned_base = full_manifest.clone().with_expected_blake3(digest_hex);
+  let pinned_sig = sign_manifest_ml_dsa_65_signature(trusted_kp.secret_key(), &wasm, &pinned_base).unwrap();
+  let pinned_valid = pinned_base.clone().with_signature(pinned_sig.clone());
+  assert!(pass_loader.resolve_manifest_inject(&pinned_valid).contains("svc_denied"));
+
+  let mut forged_sig = pinned_sig;
+  forged_sig.signature[0] ^= 0xFF;
+  let pinned_forged = pinned_base.with_signature(forged_sig.clone());
+  let resolved_forged = pass_loader.resolve_manifest_inject(&pinned_forged);
+  assert!(resolved_forged.contains("svc_ok"));
+  assert!(!resolved_forged.contains("svc_denied"));
+
+  // Untrusted key and revoked key -> clamped to fallback in resolve_manifest_inject.
+  let untrusted_sig = sign_manifest_ml_dsa_65_signature(untrusted_kp.secret_key(), &wasm, &full_manifest).unwrap();
+  let untrusted_manifest = full_manifest.clone().with_signature(untrusted_sig);
+  assert!(!pass_loader.resolve_manifest_inject(&untrusted_manifest).contains("svc_denied"));
+
+  let revoked_sig = sign_manifest_ml_dsa_65_signature(revoked_kp.secret_key(), &wasm, &full_manifest).unwrap();
+  let revoked_manifest = full_manifest.clone().with_signature(revoked_sig);
+  assert!(!pass_loader.resolve_manifest_inject(&revoked_manifest).contains("svc_denied"));
+
+  // 3. Under AllowUnsigned + TrustGatedPassthrough, forged/untrusted/revoked manifest signatures are strictly rejected.
+  let compiled_unsigned = pass_loader.compile_bytes_async("all-seven", wasm.clone()).await.unwrap();
+  assert!(
+    matches!(pass_loader.compile_bytes_with_manifest_async(&untrusted_manifest, wasm.clone()).await, Err(WasmHostError::IntegrityMismatch { .. })),
+    "untrusted key signature must be rejected even under AllowUnsigned + TrustGatedPassthrough"
+  );
+  assert!(
+    matches!(pass_loader.into_component_with_manifest(compiled_unsigned.clone(), &untrusted_manifest, None), Err(WasmHostError::IntegrityMismatch { .. })),
+    "untrusted key signature must be rejected in into_component_with_manifest"
+  );
+  assert!(
+    matches!(pass_loader.compile_bytes_with_manifest_async(&pinned_forged, wasm.clone()).await, Err(WasmHostError::IntegrityMismatch { .. })),
+    "forged signature must be rejected even under AllowUnsigned + TrustGatedPassthrough"
+  );
+  assert!(
+    matches!(pass_loader.into_component_with_manifest(compiled_unsigned.clone(), &pinned_forged, None), Err(WasmHostError::IntegrityMismatch { .. })),
+    "forged signature must be rejected in into_component_with_manifest"
+  );
+  assert!(
+    matches!(pass_loader.compile_bytes_with_manifest_async(&revoked_manifest, wasm.clone()).await, Err(WasmHostError::RevokedKey { .. })),
+    "revoked key signature must be rejected even under AllowUnsigned + TrustGatedPassthrough"
+  );
+  assert!(
+    matches!(pass_loader.into_component_with_manifest(compiled_unsigned, &revoked_manifest, None), Err(WasmHostError::RevokedKey { .. })),
+    "revoked key signature must be rejected in into_component_with_manifest"
+  );
+
+  // Valid trusted signed manifest succeeds under AllowUnsigned + TrustGatedPassthrough.
+  let compiled_trusted = pass_loader.compile_bytes_with_manifest_async(&trusted_manifest, wasm).await.unwrap();
+  assert!(pass_loader.into_component_with_manifest(compiled_trusted, &trusted_manifest, None).is_ok());
+}

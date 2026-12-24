@@ -174,6 +174,32 @@ pub mod codec {
   pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError> {
     decode_bounded(bytes, DEFAULT_MAX_WIRE_PAYLOAD_BYTES)
   }
+
+  pub(super) fn map_encode_err(err: GuestError) -> postcard::Error {
+    match err {
+      GuestError::Postcard(e) => e,
+      GuestError::PayloadTooLarge { .. } => postcard::Error::SerializeBufferFull,
+      _ => postcard::Error::SerdeSerCustom,
+    }
+  }
+
+  pub(super) fn map_decode_err(err: GuestError) -> postcard::Error {
+    match err {
+      GuestError::Postcard(e) => e,
+      _ => postcard::Error::DeserializeBadEncoding,
+    }
+  }
+
+  pub(super) fn encode_validated<T: Serialize + ?Sized>(value: &T, valid: Result<(), &'static str>) -> Result<Vec<u8>, GuestError> {
+    valid.map_err(|_| GuestError::Postcard(postcard::Error::SerdeSerCustom))?;
+    encode(value)
+  }
+
+  pub(super) fn decode_validated<T: DeserializeOwned>(bytes: &[u8], validate: impl FnOnce(&T) -> Result<(), &'static str>) -> Result<T, GuestError> {
+    let value: T = decode(bytes)?;
+    validate(&value).map_err(|_| GuestError::Postcard(postcard::Error::DeserializeBadEncoding))?;
+    Ok(value)
+  }
 }
 
 pub mod config {
@@ -965,51 +991,21 @@ pub mod services {
 
     pub type UnregisterRouteRequest = RegisterRouteResponse;
 
-    fn map_encode_guest_error(err: GuestError) -> postcard::Error {
-      match err {
-        GuestError::Postcard(e) => e,
-        GuestError::PayloadTooLarge { .. } => postcard::Error::SerializeBufferFull,
-        _ => postcard::Error::SerdeSerCustom,
-      }
-    }
-
-    fn encode_validated_postcard<T: Serialize>(v: &T, valid: Result<(), &'static str>) -> Result<Vec<u8>, postcard::Error> {
-      encode_validated_postcard_bounded(v, valid).map_err(map_encode_guest_error)
-    }
-
-    fn encode_validated_postcard_bounded<T: Serialize>(v: &T, valid: Result<(), &'static str>) -> Result<Vec<u8>, GuestError> {
-      valid.map_err(|_| GuestError::Postcard(postcard::Error::SerdeSerCustom))?;
-      crate::wire::codec::encode(v)
-    }
-
-    fn decode_validated_postcard_bounded<T: DeserializeOwned>(bytes: &[u8], validate: impl FnOnce(&T) -> Result<(), &'static str>) -> Result<T, GuestError> {
-      let value: T = crate::wire::codec::decode(bytes)?;
-      validate(&value).map_err(|_| GuestError::Postcard(postcard::Error::DeserializeBadEncoding))?;
-      Ok(value)
-    }
-
-    fn decode_validated_postcard<T: DeserializeOwned>(bytes: &[u8], validate: impl FnOnce(&T) -> Result<(), &'static str>) -> Result<T, postcard::Error> {
-      decode_validated_postcard_bounded(bytes, validate).map_err(|err| match err {
-        GuestError::Postcard(e) => e,
-        _ => postcard::Error::DeserializeBadEncoding,
-      })
-    }
-
     macro_rules! impl_validated_envelope_codec {
       ($($ty:ty),+ $(,)?) => {
         $(
           impl $ty {
             pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-              encode_validated_postcard(self, self.validate_headers())
+              self.to_postcard_bounded().map_err(crate::wire::codec::map_encode_err)
             }
             pub fn to_postcard_bounded(&self) -> Result<Vec<u8>, GuestError> {
-              encode_validated_postcard_bounded(self, self.validate_headers())
+              crate::wire::codec::encode_validated(self, self.validate_headers())
             }
             pub fn from_postcard_bounded(bytes: &[u8]) -> Result<Self, GuestError> {
-              decode_validated_postcard_bounded(bytes, Self::validate_headers)
+              crate::wire::codec::decode_validated(bytes, Self::validate_headers)
             }
             pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-              decode_validated_postcard(bytes, Self::validate_headers)
+              Self::from_postcard_bounded(bytes).map_err(crate::wire::codec::map_decode_err)
             }
           }
         )+
@@ -1102,7 +1098,7 @@ pub mod services {
       }
 
       pub fn ok_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Self, postcard::Error> {
-        Ok(Self::new(200, crate::wire::codec::encode(value).map_err(map_encode_guest_error)?))
+        Ok(Self::new(200, crate::wire::codec::encode(value).map_err(crate::wire::codec::map_encode_err)?))
       }
 
       pub fn text(body: impl Into<String>) -> Self {
@@ -1181,12 +1177,12 @@ pub mod services {
   pub mod ssr {
     use alloc::borrow::ToOwned;
     use alloc::collections::BTreeMap;
-    use alloc::format;
     use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
-    use core::fmt::{self, Write as _};
-    use serde::{Deserialize, Serialize};
+    use core::fmt;
+    use serde::ser::{SerializeMap as _, SerializeSeq as _};
+    use serde::{Deserialize, Serialize, Serializer};
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub enum HeadElement {
@@ -1339,26 +1335,39 @@ pub mod services {
       }
 
       pub fn to_json_string(&self) -> String {
-        let mut out = String::new();
-        write_template_value_json(self, 0, &mut out);
-        out
+        serde_json::to_string(&JsonTemplateValue(self, 0)).unwrap_or_else(|_| String::from("null"))
       }
 
       pub fn alloc_weight_capped(&self, limit: usize) -> usize {
         let (mut total, mut st) = (0usize, vec![self]);
         while let Some(node) = st.pop() {
-          total = total.saturating_add(match node {
-            Self::String(s) => s.len().max(1),
+          match node {
+            Self::String(s) => total = total.saturating_add(s.len().max(1)),
             Self::List(v) => {
+              total = total.saturating_add(1);
+              let lower = total.saturating_add(st.len()).saturating_add(v.len());
+              if lower > limit {
+                return lower;
+              }
               st.extend(v);
-              1
             }
-            Self::Map(m) => m.iter().fold(1usize, |w, (k, v)| {
-              st.push(v);
-              w.saturating_add(k.len().max(1))
-            }),
-            _ => 1,
-          });
+            Self::Map(m) => {
+              total = total.saturating_add(1);
+              let lower = total.saturating_add(st.len()).saturating_add(m.len().saturating_mul(2));
+              if lower > limit {
+                return lower;
+              }
+              for (k, v) in m {
+                total = total.saturating_add(k.len().max(1));
+                let bound = total.saturating_add(st.len()).saturating_add(1);
+                if bound > limit {
+                  return bound;
+                }
+                st.push(v);
+              }
+            }
+            _ => total = total.saturating_add(1),
+          }
           if total > limit {
             return total;
           }
@@ -1392,88 +1401,32 @@ pub mod services {
       }
     }
 
-    fn write_json_str(s: &str, out: &mut String) {
-      out.push('"');
-      for ch in s.chars() {
-        match ch {
-          '"' => out.push_str("\\\""),
-          '\\' => out.push_str("\\\\"),
-          '\x08' => out.push_str("\\b"),
-          '\x0c' => out.push_str("\\f"),
-          '\n' => out.push_str("\\n"),
-          '\r' => out.push_str("\\r"),
-          '\t' => out.push_str("\\t"),
-          c if (c as u32) < 0x20 => {
-            let _ = write!(out, "\\u{:04x}", c as u32);
-          }
-          c => out.push(c),
-        }
-      }
-      out.push('"');
-    }
+    struct JsonTemplateValue<'a>(&'a TemplateValue, usize);
 
-    fn write_json_f64(f: f64, out: &mut String) {
-      if !f.is_finite() {
-        out.push_str("null");
-        return;
-      }
-      if f == 0.0 {
-        out.push_str(if f.is_sign_negative() { "-0.0" } else { "0.0" });
-        return;
-      }
-      let abs = f.abs();
-      if !(1e-4..1e16).contains(&abs) {
-        let raw = format!("{f:e}");
-        if let Some((mantissa, exp)) = raw.split_once('e') {
-          out.push_str(mantissa);
-          out.push('e');
-          if !exp.starts_with('-') && !exp.starts_with('+') {
-            out.push('+');
-          }
-          out.push_str(exp);
-        } else {
-          out.push_str(&raw);
-        }
-      } else {
-        let start = out.len();
-        let _ = write!(out, "{f}");
-        if !out[start..].contains(['.', 'e', 'E']) {
-          out.push_str(".0");
-        }
-      }
-    }
-
-    fn write_template_value_json(value: &TemplateValue, depth: usize, out: &mut String) {
-      match value {
-        TemplateValue::Null => out.push_str("null"),
-        TemplateValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        TemplateValue::Int(n) => {
-          let _ = write!(out, "{n}");
-        }
-        TemplateValue::Float(f) => write_json_f64(*f, out),
-        TemplateValue::String(s) => write_json_str(s, out),
-        TemplateValue::List(_) | TemplateValue::Map(_) if depth >= DEFAULT_MAX_JSON_DEPTH => out.push_str("null"),
-        TemplateValue::List(xs) => {
-          out.push('[');
-          for (idx, x) in xs.iter().enumerate() {
-            if idx > 0 {
-              out.push(',');
+    impl Serialize for JsonTemplateValue<'_> {
+      fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+          TemplateValue::Null => serializer.serialize_unit(),
+          TemplateValue::Bool(b) => serializer.serialize_bool(*b),
+          TemplateValue::Int(n) => serializer.serialize_i64(*n),
+          TemplateValue::Float(f) if f.is_finite() => serializer.serialize_f64(*f),
+          TemplateValue::Float(_) => serializer.serialize_unit(),
+          TemplateValue::String(s) => serializer.serialize_str(s),
+          TemplateValue::List(_) | TemplateValue::Map(_) if self.1 >= DEFAULT_MAX_JSON_DEPTH => serializer.serialize_unit(),
+          TemplateValue::List(xs) => {
+            let mut seq = serializer.serialize_seq(Some(xs.len()))?;
+            for x in xs {
+              seq.serialize_element(&JsonTemplateValue(x, self.1 + 1))?;
             }
-            write_template_value_json(x, depth + 1, out);
+            seq.end()
           }
-          out.push(']');
-        }
-        TemplateValue::Map(m) => {
-          out.push('{');
-          for (idx, (k, v)) in m.iter().enumerate() {
-            if idx > 0 {
-              out.push(',');
+          TemplateValue::Map(m) => {
+            let mut map = serializer.serialize_map(Some(m.len()))?;
+            for (k, v) in m {
+              map.serialize_entry(k, &JsonTemplateValue(v, self.1 + 1))?;
             }
-            write_json_str(k, out);
-            out.push(':');
-            write_template_value_json(v, depth + 1, out);
+            map.end()
           }
-          out.push('}');
         }
       }
     }

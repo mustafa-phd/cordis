@@ -2,7 +2,7 @@ use crate::abi::{WasmConfigEntry, WasmEventEnvelope, WasmLogLevel, WasmLogSink, 
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 use crate::limits::{DEFAULT_FUEL_ASYNC_YIELD_INTERVAL, WasmDiskCacheConfig, WasmResourceLimits, WasmResourceProfile};
 use crate::manifest::{
-  WasmConfigSchema, WasmManifestSignature, WasmPluginManifest, WasmWasiPolicy, format_sha256_hex, is_symlink_io_error, parse_blake3_hex, parse_sha256_hex, read_regular_file_bounded_io,
+  WasmConfigSchema, WasmManifestSignature, WasmPluginManifest, WasmWasiPolicy, format_sha256_hex, parse_blake3_hex, parse_sha256_hex, read_regular_file_bounded_io,
   read_regular_file_relative_bounded_io,
 };
 use crate::safe_open::create_dir_all_leaf_nofollow;
@@ -11,7 +11,7 @@ use crate::wasm_policy::FORBIDDEN_NATIVE_EXTENSIONS;
 use cap_std::{ambient_authority, fs::Dir as CapDir};
 use cordis_core::lock::{lock, read, write};
 use cordis_core::{Component, Context, CoreError, Disposable, EffectOutput, ErrorEvent, EventKey, EventOptions, FiberErrorReport, Inject, LruCache, SyncMode};
-use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash, constant_time_eq_32};
+use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger, MlDsa65PublicKey, MlDsa65Signature, blake3_hash, constant_time_eq_32};
 pub use cordis_integrity::{sha256_bytes, sha256_hex};
 use cordis_spec::ConfigValue;
 use futures_util::future::{BoxFuture, Either, join_all, select, try_join_all};
@@ -399,6 +399,41 @@ pub fn format_capability_denial_with_source(plugin: Option<&str>, kind: &str, ta
 
 type SchemePortRule = (Option<String>, Option<u16>);
 
+fn push_unique_rule(dst: &mut Vec<SchemePortRule>, rule: SchemePortRule) -> usize {
+  if dst.contains(&rule) {
+    0
+  } else {
+    dst.push(rule);
+    1
+  }
+}
+
+fn intersect_rule(a: &SchemePortRule, b: &SchemePortRule) -> Option<SchemePortRule> {
+  let scheme = match (&a.0, &b.0) {
+    (Some(sa), Some(sb)) if sa != sb => return None,
+    (Some(s), _) | (_, Some(s)) => Some(s.clone()),
+    (None, None) => None,
+  };
+  let port = match (a.1, b.1) {
+    (Some(pa), Some(pb)) if pa != pb => return None,
+    (Some(p), _) | (_, Some(p)) => Some(p),
+    (None, None) => None,
+  };
+  Some((scheme, port))
+}
+
+fn intersect_rule_sets(a: &[SchemePortRule], b: &[SchemePortRule], dst: &mut Vec<SchemePortRule>) -> usize {
+  let mut added = 0;
+  for ra in a {
+    for rb in b {
+      if let Some(r) = intersect_rule(ra, rb) {
+        added += push_unique_rule(dst, r);
+      }
+    }
+  }
+  added
+}
+
 #[derive(Debug, Default, Clone)]
 struct SuffixTrieNode {
   children: HashMap<String, SuffixTrieNode>,
@@ -406,11 +441,78 @@ struct SuffixTrieNode {
 }
 
 impl SuffixTrieNode {
-  fn merge(&mut self, other: Self) {
-    self.rules.extend(other.rules);
-    for (label, child) in other.children {
-      self.children.entry(label).and_modify(|e| e.merge(child.clone())).or_insert(child);
+  fn is_empty(&self) -> bool {
+    self.rules.is_empty() && self.children.is_empty()
+  }
+
+  fn merge(&mut self, other: Self) -> usize {
+    let mut added = 0;
+    for rule in other.rules {
+      added += push_unique_rule(&mut self.rules, rule);
     }
+    for (label, child) in other.children {
+      match self.children.entry(label) {
+        Entry::Occupied(mut e) => added += e.get_mut().merge(child),
+        Entry::Vacant(e) => {
+          added += child.count_rules();
+          e.insert(child);
+        }
+      }
+    }
+    added
+  }
+
+  fn count_rules(&self) -> usize {
+    self.rules.len() + self.children.values().map(Self::count_rules).sum::<usize>()
+  }
+
+  fn intersect_with(&self, other: &Self, self_anc: &[SchemePortRule], other_anc: &[SchemePortRule]) -> (Self, usize) {
+    let mut out = Self::default();
+    let mut count = 0;
+    count += intersect_rule_sets(&self.rules, &other.rules, &mut out.rules);
+    count += intersect_rule_sets(&self.rules, other_anc, &mut out.rules);
+    count += intersect_rule_sets(self_anc, &other.rules, &mut out.rules);
+
+    let mut next_self_anc: Cow<'_, [SchemePortRule]> = Cow::Borrowed(self_anc);
+    if !self.rules.is_empty() {
+      let mut merged = self_anc.to_vec();
+      merged.extend(self.rules.iter().cloned());
+      next_self_anc = Cow::Owned(merged);
+    }
+    let mut next_other_anc: Cow<'_, [SchemePortRule]> = Cow::Borrowed(other_anc);
+    if !other.rules.is_empty() {
+      let mut merged = other_anc.to_vec();
+      merged.extend(other.rules.iter().cloned());
+      next_other_anc = Cow::Owned(merged);
+    }
+
+    let empty = Self::default();
+    for (label, a_child) in &self.children {
+      let (child_out, child_count) = if let Some(b_child) = other.children.get(label) {
+        a_child.intersect_with(b_child, &next_self_anc, &next_other_anc)
+      } else if !next_other_anc.is_empty() {
+        a_child.intersect_with(&empty, &next_self_anc, &next_other_anc)
+      } else {
+        continue;
+      };
+      if !child_out.is_empty() {
+        out.children.insert(label.clone(), child_out);
+        count += child_count;
+      }
+    }
+    if !next_self_anc.is_empty() {
+      for (label, b_child) in &other.children {
+        if self.children.contains_key(label) {
+          continue;
+        }
+        let (child_out, child_count) = empty.intersect_with(b_child, &next_self_anc, &next_other_anc);
+        if !child_out.is_empty() {
+          out.children.insert(label.clone(), child_out);
+          count += child_count;
+        }
+      }
+    }
+    (out, count)
   }
 }
 
@@ -419,7 +521,6 @@ pub struct OutboundHostMatcher {
   exact: HashMap<String, Vec<SchemePortRule>>,
   wildcard_root: SuffixTrieNode,
   rule_count: usize,
-  ceiling: Option<Arc<OutboundHostMatcher>>,
 }
 
 fn bad_host_pattern(raw: &str, detail: &str) -> WasmHostError {
@@ -487,30 +588,71 @@ impl OutboundHostMatcher {
       for label in labels.into_iter().rev() {
         node = node.children.entry(label.to_owned()).or_default();
       }
-      node.rules.push((scheme, port));
+      self.rule_count += push_unique_rule(&mut node.rules, (scheme, port));
     } else {
       if host_lower.contains('*') {
         return Err(bad_host_pattern(raw, "wildcard only allowed as leading '*.'"));
       }
-      self.exact.entry(host_lower).or_default().push((scheme, port));
+      self.rule_count += push_unique_rule(self.exact.entry(host_lower).or_default(), (scheme, port));
     }
-    self.rule_count += 1;
     Ok(())
   }
 
   pub fn is_empty(&self) -> bool {
-    self.rule_count == 0 || self.ceiling.as_ref().is_some_and(|c| c.is_empty())
+    self.rule_count == 0
+  }
+
+  fn intersect_exact_with_wildcards(exact: &HashMap<String, Vec<SchemePortRule>>, wildcard_root: &SuffixTrieNode, out: &mut Self) {
+    if exact.is_empty() || wildcard_root.children.is_empty() {
+      return;
+    }
+    for (host, exact_rules) in exact {
+      let (mut node, mut labels) = (wildcard_root, host.rsplit('.').peekable());
+      while let Some(label) = labels.next() {
+        if labels.peek().is_none() {
+          break;
+        }
+        let Some(next) = node.children.get(label) else {
+          break;
+        };
+        node = next;
+        if !node.rules.is_empty() {
+          let mut matched = Vec::new();
+          let added = intersect_rule_sets(exact_rules, &node.rules, &mut matched);
+          if added > 0 {
+            let entry = out.exact.entry(host.clone()).or_default();
+            for r in matched {
+              out.rule_count += push_unique_rule(entry, r);
+            }
+          }
+        }
+      }
+    }
   }
 
   pub fn clamp_to(&self, ceiling: &Self) -> Self {
     if self.is_empty() || ceiling.is_empty() {
       return Self::empty();
     }
-    let mut out = self.clone();
-    out.ceiling = Some(Arc::new(match &self.ceiling {
-      Some(prev) => prev.clamp_to(ceiling),
-      None => ceiling.clone(),
-    }));
+    let mut out = Self::empty();
+    let (small, large) = if self.exact.len() <= ceiling.exact.len() { (&self.exact, &ceiling.exact) } else { (&ceiling.exact, &self.exact) };
+    for (host, s_rules) in small {
+      if let Some(l_rules) = large.get(host) {
+        let mut matched = Vec::new();
+        let added = intersect_rule_sets(s_rules, l_rules, &mut matched);
+        if added > 0 {
+          out.exact.insert(host.clone(), matched);
+          out.rule_count += added;
+        }
+      }
+    }
+    Self::intersect_exact_with_wildcards(&self.exact, &ceiling.wildcard_root, &mut out);
+    Self::intersect_exact_with_wildcards(&ceiling.exact, &self.wildcard_root, &mut out);
+    if !self.wildcard_root.children.is_empty() && !ceiling.wildcard_root.children.is_empty() {
+      let (wild, wild_count) = self.wildcard_root.intersect_with(&ceiling.wildcard_root, &[], &[]);
+      out.wildcard_root = wild;
+      out.rule_count += wild_count;
+    }
     out
   }
 
@@ -519,10 +661,12 @@ impl OutboundHostMatcher {
       return;
     }
     for (host, rules) in other.exact {
-      self.exact.entry(host).or_default().extend(rules);
+      let entry = self.exact.entry(host).or_default();
+      for rule in rules {
+        self.rule_count += push_unique_rule(entry, rule);
+      }
     }
-    self.wildcard_root.merge(other.wildcard_root);
-    self.rule_count = self.rule_count.saturating_add(other.rule_count);
+    self.rule_count += self.wildcard_root.merge(other.wildcard_root);
   }
 
   fn matches_local(&self, scheme: &str, host: &str, port: Option<u16>) -> bool {
@@ -550,7 +694,7 @@ impl OutboundHostMatcher {
   }
 
   fn is_allowed_parts(&self, scheme: &str, host: &str, port: Option<u16>) -> bool {
-    self.rule_count > 0 && self.matches_local(scheme, host, port) && self.ceiling.as_ref().is_none_or(|c| c.is_allowed_parts(scheme, host, port))
+    self.rule_count > 0 && self.matches_local(scheme, host, port)
   }
 
   pub fn is_allowed(&self, url: &Url) -> bool {
@@ -751,7 +895,7 @@ impl WasmCapabilityCeilingPolicy {
     }
   }
 
-  pub(crate) fn as_allowlist_mut(&mut self) -> &mut WasmCapabilitySet {
+  fn as_allowlist_mut(&mut self) -> &mut WasmCapabilitySet {
     match self {
       Self::Allowlist(caps) | Self::TrustGatedPassthrough { fallback: caps } => caps,
     }
@@ -2547,24 +2691,6 @@ fn has_wasm_sig_suffix(path: &Path) -> bool {
   path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().ends_with(".wasm.sig"))
 }
 
-fn normalize_confined_rel(rel: &Path, path: &Path, root: &Path, is_sig: bool) -> Result<PathBuf, WasmHostError> {
-  let kind = if is_sig { "signature" } else { "module" };
-  let mut out = PathBuf::new();
-  for comp in rel.components() {
-    match comp {
-      std::path::Component::CurDir => {}
-      std::path::Component::Normal(s) => out.push(s),
-      std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => {
-        return Err(WasmHostError::CapabilityDenied(format!("wasm {kind} path {} escapes configured module root {}", path.display(), root.display())));
-      }
-    }
-  }
-  if out.as_os_str().is_empty() {
-    return Err(WasmHostError::CapabilityDenied(format!("wasm {kind} path {} resolves to configured module root {}", path.display(), root.display())));
-  }
-  Ok(out)
-}
-
 fn record_wasm_ledger_event(ledger: &Mutex<IntegrityLedger>, kind: &str, plugin: &str, digest: Blake3Hash, signer: Option<Blake3Hash>) {
   let mut h = Blake3Hasher::new();
   h.update(WASM_LEDGER_PAYLOAD_DOMAIN).update_len_prefixed(kind.as_bytes()).update_len_prefixed(plugin.as_bytes()).update(digest.as_bytes());
@@ -3645,9 +3771,48 @@ macro_rules! loader_cap_builders {
 loader_cap_builders!(with_allowed_inject, with_allowed_events, with_allowed_env, with_allowed_kv_stores, with_allowed_variables, with_allowed_provides);
 
 impl WasmPluginLoader {
+  fn manifest_signature_eligible_for_passthrough(&self, m: &WasmPluginManifest) -> bool {
+    let Some(ref sig) = m.signature else {
+      return false;
+    };
+    if self.signature_verifier.is_some() {
+      return !sig.algorithm.trim().is_empty() && !sig.signature.is_empty();
+    }
+    if !sig.algorithm.eq_ignore_ascii_case("ml-dsa-65") {
+      return false;
+    }
+    let Ok(pk) = MlDsa65PublicKey::try_from_slice(&sig.public_key) else {
+      return false;
+    };
+    if self.trust_store.resolve_key(&pk.key_id()).is_err() {
+      return false;
+    }
+    if MlDsa65Signature::try_from_slice(&sig.signature).is_err() {
+      return false;
+    }
+    if let Some(ref hex) = m.expected_blake3 {
+      let Ok(digest) = parse_blake3_hex(hex) else {
+        return false;
+      };
+      return verify_manifest_ml_dsa_65_signature_with_digest(digest, m, sig, Some(self.trust_store.as_ref())).is_ok();
+    }
+    true
+  }
+
   pub fn resolve_manifest_inject(&self, m: &WasmPluginManifest) -> Inject {
-    let allowed = self.capabilities().allowed_inject();
-    if m.inject.is_empty() || allowed.is_empty() {
+    if m.inject.is_empty() {
+      return Inject::default();
+    }
+    let allowed = match &self.capability_ceiling {
+      WasmCapabilityCeilingPolicy::Allowlist(ceiling) => ceiling.allowed_inject(),
+      WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback } => {
+        if self.manifest_signature_eligible_for_passthrough(m) {
+          return Inject::from_names(m.inject.iter().cloned());
+        }
+        fallback.allowed_inject()
+      }
+    };
+    if allowed.is_empty() {
       return Inject::default();
     }
     let (small, large) = if m.inject.len() <= allowed.len() { (&m.inject, allowed) } else { (allowed, &m.inject) };
@@ -3852,7 +4017,7 @@ impl WasmPluginLoader {
       };
       r
     };
-    let rel = normalize_confined_rel(raw_rel, path, &anchor.canonical_root, is_sig)?;
+    let rel = crate::normalize_confined_rel(raw_rel, path, &anchor.canonical_root, if is_sig { "signature" } else { "module" }, "configured module root")?;
     let display = anchor.canonical_root.join(&rel);
     Ok(ResolvedModuleTarget::Confined { anchor, rel, display })
   }
@@ -3871,7 +4036,7 @@ impl WasmPluginLoader {
             WasmHostError::CapabilityDenied(format!("failed to open wasm module path {} within module root {}: {source}", path.display(), anchor.canonical_root.display()))
           }
         }
-        WasmHostError::Io { path, source } if is_symlink_io_error(&source) => {
+        WasmHostError::Io { path, source } if crate::is_symlink_io_error(&source) => {
           if !is_sig
             && let Ok(link_target) = anchor.dir.read_link_contents(rel)
             && let Err(e @ WasmHostError::NativeAddonForbidden { .. }) = validate_wasm_file_path(&link_target)
