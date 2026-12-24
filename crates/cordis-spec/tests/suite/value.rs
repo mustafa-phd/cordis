@@ -942,3 +942,162 @@ fn config_object_remove_preserves_swapped_key_index_integrity() {
   assert_eq!(obj.remove("gamma"), Some(ConfigValue::Int(3)));
   assert!(obj.is_empty());
 }
+
+#[derive(Clone)]
+enum RawInput {
+  Unit,
+  None,
+  Bool(bool),
+  I64(i64),
+  U64(u64),
+  F64(f64),
+  Str(&'static str),
+  String(String),
+  Seq(Vec<RawInput>),
+  Map(Vec<(String, RawInput)>),
+}
+
+impl<'de> serde::de::IntoDeserializer<'de, serde::de::value::Error> for RawInput {
+  type Deserializer = Self;
+  fn into_deserializer(self) -> Self {
+    self
+  }
+}
+
+impl<'de> serde::Deserializer<'de> for RawInput {
+  type Error = serde::de::value::Error;
+
+  fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    match self {
+      Self::Unit => visitor.visit_unit(),
+      Self::None => visitor.visit_none(),
+      Self::Bool(v) => visitor.visit_bool(v),
+      Self::I64(v) => visitor.visit_i64(v),
+      Self::U64(v) => visitor.visit_u64(v),
+      Self::F64(v) => visitor.visit_f64(v),
+      Self::Str(v) => visitor.visit_str(v),
+      Self::String(v) => visitor.visit_string(v),
+      Self::Seq(v) => visitor.visit_seq(serde::de::value::SeqDeserializer::new(v.into_iter())),
+      Self::Map(v) => visitor.visit_map(serde::de::value::MapDeserializer::new(v.into_iter())),
+    }
+  }
+
+  serde::forward_to_deserialize_any! {
+    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+    bytes byte_buf option unit unit_struct newtype_struct seq tuple
+    tuple_struct map struct enum identifier ignored_any
+  }
+}
+
+fn decode_lenient(input: RawInput) -> Result<ConfigValue, serde::de::value::Error> {
+  let v: cordis_spec::UntaggedConfigValue = serde::Deserialize::deserialize(input)?;
+  Ok(v.0)
+}
+
+fn decode_strict(input: RawInput) -> Result<ConfigValue, serde::de::value::Error> {
+  let v: cordis_spec::value::UntaggedConfigValue<true> = serde::Deserialize::deserialize(input)?;
+  Ok(v.0)
+}
+
+#[test]
+fn untagged_config_value_decodes_all_scalar_variants_in_lenient_and_strict_modes() {
+  let cases = [
+    (RawInput::Unit, ConfigValue::Null),
+    (RawInput::None, ConfigValue::Null),
+    (RawInput::Bool(true), ConfigValue::Bool(true)),
+    (RawInput::Bool(false), ConfigValue::Bool(false)),
+    (RawInput::I64(i64::MIN), ConfigValue::Int(i64::MIN)),
+    (RawInput::I64(-42), ConfigValue::Int(-42)),
+    (RawInput::I64(0), ConfigValue::Int(0)),
+    (RawInput::I64(42), ConfigValue::Int(42)),
+    (RawInput::I64(i64::MAX), ConfigValue::Int(i64::MAX)),
+    (RawInput::U64(0), ConfigValue::Int(0)),
+    (RawInput::U64(99), ConfigValue::Int(99)),
+    (RawInput::U64(i64::MAX as u64), ConfigValue::Int(i64::MAX)),
+    (RawInput::U64((i64::MAX as u64) + 1), ConfigValue::Int(i64::MAX)),
+    (RawInput::U64(u64::MAX), ConfigValue::Int(i64::MAX)),
+    (RawInput::F64(-3.25), ConfigValue::Float(-3.25)),
+    (RawInput::F64(1.5), ConfigValue::Float(1.5)),
+    (RawInput::Str("borrowed"), ConfigValue::String("borrowed".into())),
+    (RawInput::String("owned".into()), ConfigValue::String("owned".into())),
+  ];
+  for (input, expected) in cases {
+    assert_eq!(decode_lenient(input.clone()).expect("lenient decode"), expected);
+    assert_eq!(decode_strict(input).expect("strict decode"), expected);
+  }
+}
+
+#[test]
+fn untagged_config_value_decodes_nested_arrays_and_objects() {
+  let input = RawInput::Map(vec![
+    ("empty_arr".into(), RawInput::Seq(vec![])),
+    ("empty_obj".into(), RawInput::Map(vec![])),
+    (
+      "items".into(),
+      RawInput::Seq(vec![
+        RawInput::None,
+        RawInput::U64(u64::MAX),
+        RawInput::Map(vec![("nested_str".into(), RawInput::String("ok".into())), ("nested_arr".into(), RawInput::Seq(vec![RawInput::Bool(true), RawInput::F64(2.5)]))]),
+      ]),
+    ),
+  ]);
+  let expected = ConfigValue::object(vec![
+    ("empty_arr".into(), ConfigValue::Array(vec![])),
+    ("empty_obj".into(), ConfigValue::object(vec![])),
+    (
+      "items".into(),
+      ConfigValue::Array(vec![
+        ConfigValue::Null,
+        ConfigValue::Int(i64::MAX),
+        ConfigValue::object(vec![("nested_str".into(), ConfigValue::String("ok".into())), ("nested_arr".into(), ConfigValue::Array(vec![ConfigValue::Bool(true), ConfigValue::Float(2.5)]))]),
+      ]),
+    ),
+  ]);
+
+  assert_eq!(decode_lenient(input.clone()).expect("lenient nested"), expected);
+  assert_eq!(decode_strict(input).expect("strict nested"), expected);
+}
+
+#[test]
+fn untagged_config_value_empty_keys_strict_vs_lenient() {
+  let root_empty = RawInput::Map(vec![(String::new(), RawInput::Str("val")), ("ok".into(), RawInput::I64(1))]);
+  assert_eq!(
+    decode_lenient(root_empty.clone()).expect("lenient accepts root empty key"),
+    ConfigValue::object(vec![(String::new(), ConfigValue::String("val".into())), ("ok".into(), ConfigValue::Int(1))])
+  );
+  assert_eq!(decode_strict(root_empty).unwrap_err().to_string(), "empty config field key");
+
+  let nested_empty = RawInput::Map(vec![("outer".into(), RawInput::Map(vec![("a".into(), RawInput::I64(1)), (String::new(), RawInput::Bool(false))]))]);
+  assert_eq!(
+    decode_lenient(nested_empty.clone()).expect("lenient accepts nested empty key"),
+    ConfigValue::object(vec![("outer".into(), ConfigValue::object(vec![("a".into(), ConfigValue::Int(1)), (String::new(), ConfigValue::Bool(false))]))])
+  );
+  assert_eq!(decode_strict(nested_empty).unwrap_err().to_string(), "empty config field key");
+
+  let array_nested_empty = RawInput::Seq(vec![RawInput::Map(vec![(String::new(), RawInput::Unit)])]);
+  assert_eq!(decode_lenient(array_nested_empty.clone()).expect("lenient accepts empty key inside array"), ConfigValue::Array(vec![ConfigValue::object(vec![(String::new(), ConfigValue::Null)])]));
+  assert_eq!(decode_strict(array_nested_empty).unwrap_err().to_string(), "empty config field key");
+}
+
+#[test]
+fn untagged_config_value_duplicate_keys_strict_vs_lenient() {
+  let root_dup = RawInput::Map(vec![("name".into(), RawInput::Str("first")), ("other".into(), RawInput::I64(1)), ("name".into(), RawInput::Str("second"))]);
+  let lenient_root = decode_lenient(root_dup.clone()).expect("lenient overwrites duplicate root key");
+  assert_eq!(lenient_root, ConfigValue::object(vec![("name".into(), ConfigValue::String("second".into())), ("other".into(), ConfigValue::Int(1))]));
+  assert_eq!(lenient_root.as_object().expect("object"), &[("name".into(), ConfigValue::String("second".into())), ("other".into(), ConfigValue::Int(1))]);
+  assert_eq!(decode_strict(root_dup).unwrap_err().to_string(), "duplicate config field `name`");
+
+  let nested_dup = RawInput::Map(vec![("nested".into(), RawInput::Map(vec![("k".into(), RawInput::I64(1)), ("k".into(), RawInput::I64(2))]))]);
+  assert_eq!(
+    decode_lenient(nested_dup.clone()).expect("lenient overwrites duplicate nested key"),
+    ConfigValue::object(vec![("nested".into(), ConfigValue::object(vec![("k".into(), ConfigValue::Int(2))]))])
+  );
+  assert_eq!(decode_strict(nested_dup).unwrap_err().to_string(), "duplicate config field `k`");
+
+  let array_nested_dup = RawInput::Seq(vec![RawInput::Map(vec![("dup".into(), RawInput::Bool(true)), ("dup".into(), RawInput::Bool(false))])]);
+  assert_eq!(
+    decode_lenient(array_nested_dup.clone()).expect("lenient overwrites duplicate key inside array"),
+    ConfigValue::Array(vec![ConfigValue::object(vec![("dup".into(), ConfigValue::Bool(false))])])
+  );
+  assert_eq!(decode_strict(array_nested_dup).unwrap_err().to_string(), "duplicate config field `dup`");
+}
