@@ -365,11 +365,83 @@ async fn http_control_security_auth_client_js_reload_and_sse() {
   assert_ne!(events_cookie_token, token, "Set-Cookie on GET /hmr/client.js must never equal reload Bearer auth_token");
   assert!(!set_cookie.contains(&token), "Set-Cookie header must not contain reload Bearer auth_token");
   let js_body = String::from_utf8(extract_body_bytes(resp_js).to_vec()).unwrap();
-  assert!(js_body.contains("cordis-error-overlay"));
-  assert!(js_body.contains("attachShadow"));
-  assert!(js_body.contains("cordisHmrPending"));
-  assert!(js_body.contains("reportError"));
-  for forbidden in ["RegExp", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "console."] {
+  // Verify JS lexical/structural syntax: strict-mode IIFE wrapper, no unterminated strings/comments, and balanced (), {}, [].
+  let trimmed_js = js_body.trim();
+  assert!(trimmed_js.starts_with(";(function () {") && trimmed_js.ends_with("})()"), "client JS must be wrapped in an IIFE");
+  assert!(trimmed_js.contains("'use strict'"), "client JS must enable strict mode");
+  {
+    let bytes = js_body.as_bytes();
+    let mut stack: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+      match bytes[i] {
+        b'\'' | b'"' | b'`' => {
+          let quote = bytes[i];
+          i += 1;
+          let mut closed = false;
+          while i < bytes.len() {
+            if bytes[i] == b'\\' {
+              i += 2;
+              continue;
+            }
+            if bytes[i] == quote {
+              closed = true;
+              i += 1;
+              break;
+            }
+            i += 1;
+          }
+          assert!(closed, "unterminated JS string literal starting with {}", quote as char);
+        }
+        b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+          i += 2;
+          while i < bytes.len() && bytes[i] != b'\n' {
+            i += 1;
+          }
+        }
+        b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+          i += 2;
+          let mut closed = false;
+          while i + 1 < bytes.len() {
+            if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+              closed = true;
+              i += 2;
+              break;
+            }
+            i += 1;
+          }
+          assert!(closed, "unterminated JS block comment");
+        }
+        b'(' | b'{' | b'[' => {
+          stack.push(bytes[i] as char);
+          i += 1;
+        }
+        b')' | b'}' | b']' => {
+          let expected = match bytes[i] {
+            b')' => '(',
+            b'}' => '{',
+            _ => '[',
+          };
+          assert_eq!(stack.pop(), Some(expected), "unbalanced JS delimiter `{}` at byte {i}", bytes[i] as char);
+          i += 1;
+        }
+        _ => i += 1,
+      }
+    }
+    assert!(stack.is_empty(), "unclosed JS delimiters remaining: {stack:?}");
+  }
+  // Verify public client API, custom elements, EventSource transport, reconnect backoff, SSE event handlers, full reload, and CSS swap.
+  for required in [
+    "window.__CORDIS_HMR_CLIENT__ = Object.freeze({ on, off, once })", "cordis-error-overlay", "cordis-hmr-status", "attachShadow({ mode: 'open' })", "customElements.define(OT, E)",
+    "customElements.define(ST, S)", "reportError", "rr('/hmr/events')", "rr('/hmr/client.js')", "new EventSource(EU, { withCredentials: true })",
+    "fetch(CU, { method: 'HEAD', credentials: 'include', cache: 'no-store' })", "HMR reconnecting...", "Math.min(rd * 2, 5000)", "src.onerror = function ()", "src.addEventListener('connected'",
+    "src.addEventListener('failed'", "src.addEventListener('reloaded'", "src.addEventListener('skipped'", "src.addEventListener('full-reload'", "src.addEventListener('custom'",
+    "src.addEventListener('css-update'", "window.location.reload()", "function swapCss(href, ts)", "link[rel=\"stylesheet\"]", "cloneNode(false)", "cordisHmrPending", "searchParams.set('t'",
+    "insertBefore(nx, l.nextSibling)", "n.onload = function ()", "n.onerror = function ()",
+  ] {
+    assert!(js_body.contains(required), "client JS must contain `{required}`");
+  }
+  for forbidden in ["RegExp", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "console.", "eval(", "Function("] {
     assert!(!js_body.contains(forbidden), "client JS must not contain {forbidden}");
   }
 

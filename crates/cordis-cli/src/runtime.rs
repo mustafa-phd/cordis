@@ -49,9 +49,8 @@ pub mod config {
   pub(super) use cordis_package_wasm::bridges::decl::{extract_config, normalize_key, walk_config_objects};
   #[cfg(not(target_arch = "wasm32"))]
   pub use cordis_package_wasm::{
-    bridges::build_types::{resolve_wasm_signing_plugin_name, validate_secret_key_permissions},
+    bridges::build_types::validate_secret_key_permissions,
     bridges::decl::{load_confined_sidecar_manifest, load_wasm_manifest_file},
-    find_wasm_sidecar_manifest,
   };
 
   pub fn normalize_config_keys(v: &ConfigValue) -> ConfigValue {
@@ -921,10 +920,7 @@ pub mod include {
   pub use parse::{DiffLeaf, ResolvedConfig, collect_diff_leaves, env_origins_for_path, format_yaml_errors, lookup_winning_file, resolve_config_sync};
   pub use wasm::decl_wasm_manifest_schema;
   #[cfg(not(target_arch = "wasm32"))]
-  #[doc(hidden)]
-  pub use wasm::resolve_wasm_manifest_for_path;
-  #[cfg(not(target_arch = "wasm32"))]
-  pub use wasm::{WasmDeclReloadContext, WasmPluginTable, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
+  pub use wasm::{WasmPluginTable, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
 
   use cordis_package_wasm::wasm_policy::is_wasm_path;
   use parse::{interpolate_env_items, parse_top_level_array};
@@ -2168,8 +2164,7 @@ pub mod include {
     pub use cordis_package_wasm::bridges::decl::decl_wasm_manifest_schema;
     #[cfg(not(target_arch = "wasm32"))]
     pub use cordis_package_wasm::bridges::decl::{
-      WasmDeclReloadContext, WasmPluginTable, WasmSpawnerState, lower_config_value_to_entries, parse_decl_wasm_manifest, prepare_wasm_decl as prepare_decl_raw,
-      resolve_wasm_manifest_for_path as resolve_manifest_raw, spawn_wasm_inner_fiber, validate_decl_wasm_config,
+      WasmPluginTable, WasmSpawnerState, lower_config_value_to_entries, parse_decl_wasm_manifest, prepare_wasm_decl as prepare_decl_raw, spawn_wasm_inner_fiber, validate_decl_wasm_config,
     };
     #[cfg(not(target_arch = "wasm32"))]
     use std::{
@@ -2187,14 +2182,6 @@ pub mod include {
     #[cfg(not(target_arch = "wasm32"))]
     fn herr(c: &str, m: impl std::fmt::Display) -> HostError {
       HostError::new(c, m.to_string())
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[doc(hidden)]
-    pub fn resolve_wasm_manifest_for_path(
-      path: &Path, name: &str, decl: &ConfigValue, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, preloaded: Option<&WasmPluginManifest>,
-    ) -> Result<WasmPluginManifest, HostError> {
-      resolve_manifest_raw(path, name, decl, base_dir, loader, preloaded).map_err(|(c, m)| herr(c, m))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -3773,8 +3760,6 @@ pub mod worker {
       use std::collections::{BTreeMap, HashMap, HashSet};
       #[cfg(feature = "server")]
       use std::future::Future;
-      #[cfg(feature = "server")]
-      use std::path::Path;
       use std::path::PathBuf;
       use std::sync::atomic::{AtomicU64, Ordering};
       use std::sync::{Arc, Mutex, RwLock};
@@ -3867,7 +3852,7 @@ pub mod worker {
       }
 
       #[cfg(feature = "server")]
-      pub fn parse_server_config_value(v: &ConfigValue, _: Option<&Path>) -> Result<cordis_server::ServerConfig, String> {
+      pub fn parse_server_config_value(v: &ConfigValue) -> Result<cordis_server::ServerConfig, String> {
         decode_cv(v)
       }
       #[cfg(feature = "http")]
@@ -3908,7 +3893,7 @@ pub mod worker {
         match name {
           "@cordisjs/env" => parse_env_config_value(cfg).map(|_| ()),
           #[cfg(feature = "server")]
-          "@cordisjs/server" => parse_server_config_value(cfg, None).map(|_| ()),
+          "@cordisjs/server" => parse_server_config_value(cfg).map(|_| ()),
           #[cfg(feature = "http")]
           "@cordisjs/http" => parse_http_config_value(cfg).map(|_| ()),
           #[cfg(feature = "template")]
@@ -4071,11 +4056,11 @@ pub mod worker {
 
         #[cfg(feature = "server")]
         {
-          let (bd, rr) = (base_dir.clone(), route_registry);
+          let rr = route_registry;
           reg_async(map, "@cordisjs/server", move |ctx, decl| {
-            let (bd, rr) = (bd.clone(), rr.clone());
+            let rr = rr.clone();
             async move {
-              let cfg = parse_server_config_value(&decl, bd.as_deref()).map_err(|e| ce("@cordisjs/server config", e))?;
+              let cfg = parse_server_config_value(&decl).map_err(|e| ce("@cordisjs/server config", e))?;
               let srv = cordis_server::Server::start(&ctx, cfg).await.map_err(|e| ce("@cordisjs/server", e))?;
               let br = Arc::new(wasm_bridges::WasmHttpBridge::new(srv));
               ctx.provide_named(WASM_HTTP_BRIDGE_SERVICE, Arc::clone(&br))?;
