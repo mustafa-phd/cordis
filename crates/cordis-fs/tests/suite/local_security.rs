@@ -1698,3 +1698,132 @@ async fn confined_bounded_reads_reject_symlinks_dirs_and_fifos_sync_and_async() 
   assert_eq!(async_err.kind(), ErrorKind::InvalidInput);
   assert!(async_err.to_string().contains("not a regular file"), "got: {async_err}");
 }
+
+#[tokio::test]
+async fn env_fs_file_reader_and_confine_negative_security_tests() {
+  use cordis_fs::{
+    ConfineError, canonicalize_confined, canonicalize_under_canon_root,
+    env::{DEFAULT_MAX_ENV_FILE_BYTES, EnvError, FileReader, FsFileReader, read_bounded_regular_file},
+    read_bounded_bytes_nofollow, read_bounded_string_nofollow,
+  };
+  use std::io::ErrorKind;
+
+  let (base, outside) = (TempDir::new("env-confine-sec"), TempDir::new("env-confine-out"));
+  let ok_env = base.write(".env", b"CORDIS_OK=1\n");
+  let sub = base.mkdir("sub");
+  let secret = outside.write("secret.env", b"SECRET=leaked\n");
+  base.symlink(&secret, "escape_file.env");
+  base.symlink(outside.path(), "escape_dir");
+  base.symlink(&sub, "in_dir_link");
+  base.write("sub/inner.env", b"INNER=ok\n");
+  let fifo = base.join("pipe.env");
+  assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+
+  let reader = FsFileReader::new(base.path());
+  assert_eq!(reader.read_to_string(".env").unwrap(), "CORDIS_OK=1\n");
+  assert_eq!(reader.read_to_string("sub/inner.env").unwrap(), "INNER=ok\n");
+
+  // 1. NUL bytes, traversal, absolute paths, and symlink escapes rejected with PermissionDenied
+  for bad in ["a\0b", "../outside/secret.env", "/etc/passwd", "escape_file.env", "escape_dir/secret.env"] {
+    assert!(matches!(reader.read_to_string(bad), Err(EnvError::PermissionDenied(_))), "expected PermissionDenied for {bad:?}");
+  }
+  assert!(matches!(reader.read_to_string("missing.env"), Err(EnvError::NotFound(_))));
+
+  // 2. Non-regular files (directory & FIFO) rejected immediately without hanging
+  assert!(matches!(reader.read_to_string("sub"), Err(EnvError::Io(_))));
+  let r_fifo = reader.clone();
+  let fifo_res = tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(move || r_fifo.read_to_string("pipe.env"))).await.expect("FsFileReader hung on FIFO").unwrap();
+  assert!(matches!(fifo_res, Err(EnvError::Io(_))));
+
+  // 3. Oversized file rejected by read_bounded_regular_file and FsFileReader
+  assert!(matches!(read_bounded_regular_file(&ok_env, Path::new(".env"), 4), Err(EnvError::Io(_))));
+  base.write("huge.env", vec![b'A'; DEFAULT_MAX_ENV_FILE_BYTES + 1]);
+  assert!(matches!(reader.read_to_string("huge.env"), Err(EnvError::Io(_))));
+
+  // 4. canonicalize_confined & canonicalize_under_canon_root boundary enforcement
+  let canon_base = std::fs::canonicalize(base.path()).unwrap();
+  assert!(matches!(canonicalize_confined(base.path(), base.path(), false), Err(ConfineError::Escapes)));
+  assert!(canonicalize_confined(base.path(), base.path(), true).is_ok());
+  assert!(matches!(canonicalize_under_canon_root(&canon_base, &base.join("escape_file.env"), true), Err(ConfineError::Escapes)));
+  assert!(matches!(canonicalize_under_canon_root(&canon_base, &base.join("escape_dir/secret.env"), true), Err(ConfineError::Escapes)));
+  assert!(matches!(canonicalize_confined(&base.join("no_such_base"), &ok_env, true), Err(ConfineError::BaseIo(_))));
+  assert!(matches!(canonicalize_confined(base.path(), &base.join("no_such_target"), true), Err(ConfineError::TargetIo(_))));
+
+  // 5. read_bounded_*_nofollow rejects leaf and intermediate symlinks and oversized files
+  assert_eq!(read_bounded_string_nofollow(&ok_env, 64).unwrap(), "CORDIS_OK=1\n");
+  assert_eq!(read_bounded_bytes_nofollow(&ok_env, 4).unwrap_err().kind(), ErrorKind::InvalidData);
+  assert!(read_bounded_bytes_nofollow(&base.join("escape_file.env"), 64).is_err());
+  assert!(read_bounded_bytes_nofollow(&base.join("in_dir_link/inner.env"), 64).is_err());
+}
+
+#[tokio::test]
+async fn local_fs_resolve_and_stat_batch_parent_cache_eviction_symlinks_and_ordering() {
+  let (_base, inside, outside, fs, _g) = make_confined_pair("batch-par-cache");
+  let canon_inside = std::fs::canonicalize(&inside).unwrap();
+  let outside_file = outside.join("secret.txt");
+  std::fs::write(&outside_file, b"top-secret").unwrap();
+
+  // Create 80 distinct nested directories (> 64-entry batch parent cache cap) with 2 files each
+  for d in 0..80usize {
+    let dir = inside.join(format!("g{}/d{d:03}", d % 4));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("f0.txt"), format!("p0-{d}")).unwrap();
+    std::fs::write(dir.join("f1.txt"), format!("p1-{d}")).unwrap();
+  }
+  // In-root symlinked parent dir, escaping symlinked parent dir, and escaping leaf symlink
+  symlink(inside.join("g0/d000"), inside.join("sym_in_parent")).unwrap();
+  symlink(&outside, inside.join("sym_out_parent")).unwrap();
+  symlink(&outside_file, inside.join("g0/d000/escape_leaf.txt")).unwrap();
+
+  // Interleave f0 across all 80 dirs, then f1 across all 80 dirs (forces LRU evictions + re-opens),
+  // plus symlinked parents, escaping leaf, missing file in cached parent, and missing parent dir.
+  let mut urls = Vec::new();
+  for d in 0..80usize {
+    urls.push(file_url(&inside.join(format!("g{}/d{d:03}/f0.txt", d % 4))));
+  }
+  urls.push(file_url(&inside.join("sym_in_parent/f0.txt"))); // idx 80
+  urls.push(file_url(&inside.join("sym_out_parent/secret.txt"))); // idx 81
+  urls.push(file_url(&inside.join("g0/d000/escape_leaf.txt"))); // idx 82
+  urls.push(file_url(&inside.join("g0/d000/missing_in_cached.txt"))); // idx 83
+  urls.push(file_url(&inside.join("no_such_dir/missing.txt"))); // idx 84
+  for d in 0..80usize {
+    urls.push(file_url(&inside.join(format!("g{}/d{d:03}/f1.txt", d % 4))));
+  }
+
+  // Pass 1: follow = true
+  let res_follow = fs.resolve_and_stat_batch(&urls, StatOptions { follow: true }).await.unwrap();
+  assert_eq!(res_follow.len(), urls.len());
+  for d in 0..80usize {
+    let r0 = res_follow[d].as_ref().unwrap();
+    assert_eq!(r0.url, file_url(&canon_inside.join(format!("g{}/d{d:03}/f0.txt", d % 4))));
+    assert_eq!(r0.stats.entry_type, EntryType::File);
+    assert_eq!(r0.stats.size, format!("p0-{d}").len() as u64);
+
+    let r1 = res_follow[85 + d].as_ref().unwrap();
+    assert_eq!(r1.url, file_url(&canon_inside.join(format!("g{}/d{d:03}/f1.txt", d % 4))));
+    assert_eq!(r1.stats.entry_type, EntryType::File);
+    assert_eq!(r1.stats.size, format!("p1-{d}").len() as u64);
+  }
+  // In-root symlinked parent resolves to canonical g0/d000/f0.txt
+  let sym_in = res_follow[80].as_ref().unwrap();
+  assert_eq!(sym_in.url, file_url(&canon_inside.join("g0/d000/f0.txt")));
+  assert_eq!(sym_in.stats.entry_type, EntryType::File);
+
+  // Escaping parent & escaping leaf denied with redacted error (no outside path leak)
+  for &idx in &[81usize, 82usize] {
+    let err = res_follow[idx].as_ref().unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    assert!(!err.to_string().contains("outside") && !err.to_string().contains("top-secret"), "leaked: {err}");
+  }
+  assert_eq!(res_follow[83].as_ref().unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(res_follow[84].as_ref().unwrap_err().code, FsErrorCode::NotFound);
+
+  // Pass 2: follow = false (escaping leaf symlink reports Symlink with canonical parent URL)
+  let res_nofollow = fs.resolve_and_stat_batch(&urls, StatOptions { follow: false }).await.unwrap();
+  assert_eq!(res_nofollow.len(), urls.len());
+  assert_eq!(res_nofollow[81].as_ref().unwrap_err().code, FsErrorCode::InterceptDenied);
+  let leaf_sym = res_nofollow[82].as_ref().unwrap();
+  assert_eq!(leaf_sym.url, file_url(&canon_inside.join("g0/d000/escape_leaf.txt")));
+  assert_eq!(leaf_sym.stats.entry_type, EntryType::Symlink);
+  assert_eq!(res_nofollow[83].as_ref().unwrap_err().code, FsErrorCode::NotFound);
+}
