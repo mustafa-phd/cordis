@@ -9,6 +9,9 @@ mod common;
 #[path = "suite/abi_and_signatures.rs"]
 mod abi_and_signatures;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+#[path = "suite/bridges_and_aot.rs"]
+mod bridges_and_aot;
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/byte_bus_e2e.rs"]
 mod byte_bus_e2e;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]

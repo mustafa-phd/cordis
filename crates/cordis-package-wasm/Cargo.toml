@@ -18,7 +18,7 @@ bridge-timer = ["bridges", "dep:cordis-timer"]
 bridge-ssr = ["bridges", "dep:cordis-ssr"]
 bridge-template = ["bridge-ssr", "dep:cordis-template"]
 bridge-builder = ["bridges", "dep:toml"]
-bridge-hmr-http = ["bridge-server", "dep:ntex", "dep:serde_json"]
+bridge-hmr-http = ["bridge-server", "dep:ntex", "serde_json/std"]
 all-bridges = ["bridges", "bridge-server", "bridge-http", "bridge-timer", "bridge-ssr", "bridge-template", "bridge-builder", "bridge-hmr-http"]
 host = [
   "std",
@@ -43,6 +43,7 @@ cordis-integrity = { path = "../cordis-integrity", default-features = false }
 cordis-spec = { path = "../cordis-spec", optional = true }
 postcard = { workspace = true }
 serde = { workspace = true }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-fs = { path = "../cordis-fs", default-features = false, optional = true }
@@ -54,7 +55,6 @@ cordis-timer = { path = "../cordis-timer", optional = true }
 futures-util = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 ntex = { workspace = true, features = ["tokio"], optional = true }
-serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"], optional = true }
 toml = { workspace = true, optional = true }
 url = { workspace = true, features = ["serde"], optional = true }
@@ -66,5 +66,8 @@ cordis-package-sdk = { path = "../cordis-package-sdk", default-features = false 
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 wat = { workspace = true }
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

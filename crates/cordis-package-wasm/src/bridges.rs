@@ -13,7 +13,7 @@ mod net {
       HttpRequestEnvelope, HttpResponseEnvelope, HttpStreamChunkRequest, HttpStreamChunkResponse, HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse, HttpStreamRouteResponse,
       RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse,
     };
-    use crate::{WasmPluginHandle, WasmPluginHandleSlot, WasmRpcService};
+    use crate::{WasmInstanceAffinity, WasmPluginHandle, WasmPluginHandleSlot, WasmRpcService};
     use cordis_core::lock::lock;
     use cordis_core::{Context, FiberState};
     use cordis_server::{BodyLimit, BoxByteStream, HttpError, HttpMiddleware, HttpRoute, RouteOptions, Server, ServerError};
@@ -26,25 +26,43 @@ mod net {
     const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 8;
     const DEFAULT_RESERVED_ROUTE_PREFIXES: &[&str] = &["/hmr"];
 
-    fn path_matches_prefix(path: &str, prefix: &str, case_insensitive: bool) -> bool {
-      let p = if prefix == "/" { "/" } else { prefix.trim_end_matches('/') };
-      if p.is_empty() {
+    fn normalize_route_segments(raw: &str) -> Vec<&str> {
+      raw.trim().trim_matches('/').split('/').filter(|s| !s.is_empty()).collect()
+    }
+
+    fn segments_match_prefix(path_segs: &[&str], prefix_segs: &[&str], case_insensitive: bool) -> bool {
+      if prefix_segs.is_empty() {
+        return true;
+      }
+      if path_segs.len() < prefix_segs.len() {
         return false;
       }
-      if p == "/" {
-        return path.starts_with('/');
+      path_segs.iter().zip(prefix_segs).all(|(a, b)| if case_insensitive { a.eq_ignore_ascii_case(b) } else { a == b })
+    }
+
+    fn route_can_shadow_reserved_prefix(path_segs: &[&str], reserved_segs: &[&str]) -> bool {
+      if reserved_segs.is_empty() {
+        return true;
       }
-      let pb = path.as_bytes();
-      let rb = p.as_bytes();
-      if pb.len() < rb.len() {
-        return false;
+      for (i, &res) in reserved_segs.iter().enumerate() {
+        let Some(&seg) = path_segs.get(i) else {
+          return false;
+        };
+        if seg.starts_with('*') {
+          return true;
+        }
+        if seg.starts_with(':') {
+          continue;
+        }
+        if !seg.eq_ignore_ascii_case(res) {
+          return false;
+        }
       }
-      let head_matches = if case_insensitive { pb[..rb.len()].eq_ignore_ascii_case(rb) } else { &pb[..rb.len()] == rb };
-      head_matches && (pb.len() == rb.len() || pb[rb.len()] == b'/')
+      true
     }
 
     fn validate_plugin_route_path(path: &str, reserved_prefixes: &[String], allowed_prefixes: &[String]) -> Result<(), String> {
-      if !path.starts_with('/') || path.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n' | b'\\' | b'?' | b'#')) {
+      if !path.starts_with('/') || path.bytes().any(|b| b.is_ascii_whitespace() || matches!(b, b'\0' | b'\r' | b'\n' | b'\\' | b'?' | b'#')) {
         return Err(format!("access denied: invalid plugin route path {path:?}"));
       }
       if path
@@ -54,15 +72,27 @@ mod net {
       {
         return Err(format!("access denied: route path {path:?} cannot contain percent-encoded traversal or control bytes"));
       }
+      let mut norm_segs = Vec::new();
       for seg in path.split('/') {
         if seg == "." || seg == ".." {
           return Err(format!("access denied: route path {path:?} cannot contain path traversal segments"));
         }
+        if !seg.is_empty() {
+          norm_segs.push(seg);
+        }
       }
-      if reserved_prefixes.iter().any(|pfx| path_matches_prefix(path, pfx, true)) {
-        return Err(format!("access denied: route path {path:?} targets a reserved host prefix"));
+      if reserved_prefixes.iter().any(|pfx| {
+        let trimmed = pfx.trim();
+        !trimmed.is_empty() && route_can_shadow_reserved_prefix(&norm_segs, &normalize_route_segments(trimmed))
+      }) {
+        return Err(format!("access denied: route path {path:?} targets or shadows a reserved host prefix"));
       }
-      if !allowed_prefixes.is_empty() && !allowed_prefixes.iter().any(|pfx| path_matches_prefix(path, pfx, false)) {
+      if !allowed_prefixes.is_empty()
+        && !allowed_prefixes.iter().any(|pfx| {
+          let trimmed = pfx.trim();
+          !trimmed.is_empty() && segments_match_prefix(&norm_segs, &normalize_route_segments(trimmed), false)
+        })
+      {
         return Err(format!("access denied: route path {path:?} is outside allowed route prefixes"));
       }
       Ok(())
@@ -104,6 +134,7 @@ mod net {
 
     struct InboundStreamState {
       handle: WasmPluginHandle,
+      affinity: WasmInstanceAffinity,
       stream_id: u64,
       pending_initial: Option<Vec<u8>>,
       max_payload_bytes: usize,
@@ -117,16 +148,19 @@ mod net {
           && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
           let handle = self.handle.clone();
+          let affinity = self.affinity;
           let stream_id = self.stream_id;
           rt.spawn(async move {
-            let _ = handle.call_service_typed::<HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse>(SERVICE_SERVER, "stream_close", &HttpStreamRouteCloseRequest { stream_id }).await;
+            let _ = handle
+              .call_service_typed_on_instance::<HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse>(affinity, SERVICE_SERVER, "stream_close", &HttpStreamRouteCloseRequest { stream_id })
+              .await;
           });
         }
       }
     }
 
-    fn build_streaming_body(handle: WasmPluginHandle, stream_id: u64, initial_chunk: Vec<u8>, max_payload_bytes: usize) -> BoxByteStream {
-      let state = InboundStreamState { handle, stream_id, pending_initial: (!initial_chunk.is_empty()).then_some(initial_chunk), max_payload_bytes, terminated: false, guest_eof: false };
+    fn build_streaming_body(handle: WasmPluginHandle, affinity: WasmInstanceAffinity, stream_id: u64, initial_chunk: Vec<u8>, max_payload_bytes: usize) -> BoxByteStream {
+      let state = InboundStreamState { handle, affinity, stream_id, pending_initial: (!initial_chunk.is_empty()).then_some(initial_chunk), max_payload_bytes, terminated: false, guest_eof: false };
       Box::pin(stream::unfold(state, |mut st| async move {
         if let Some(init) = st.pending_initial.take() {
           return Some((Ok(init.into()), st));
@@ -139,7 +173,8 @@ mod net {
         loop {
           match st
             .handle
-            .call_service_typed::<HttpStreamChunkRequest, HttpStreamChunkResponse>(
+            .call_service_typed_on_instance::<HttpStreamChunkRequest, HttpStreamChunkResponse>(
+              st.affinity,
               SERVICE_SERVER,
               "stream_chunk",
               &HttpStreamChunkRequest { stream_id: st.stream_id, max_bytes: Some(u32::try_from(chunk_budget).unwrap_or(u32::MAX)) },
@@ -296,7 +331,8 @@ mod net {
               },
             };
             if streaming {
-              let resp = handle.call_service_typed::<HttpRequestEnvelope, HttpStreamRouteResponse>(SERVICE_SERVER, &ev, &envelope).await.map_err(|e| ServerError::internal(e.to_string()))?;
+              let (resp, affinity) =
+                handle.call_service_typed_with_affinity::<HttpRequestEnvelope, HttpStreamRouteResponse>(SERVICE_SERVER, &ev, &envelope).await.map_err(|e| ServerError::internal(e.to_string()))?;
               if resp.initial_chunk.len() > max_payload_bytes {
                 return Err(ServerError::internal(format!("streaming response initial chunk ({} bytes) exceeds maximum allowed ({max_payload_bytes} bytes)", resp.initial_chunk.len())));
               }
@@ -304,7 +340,7 @@ mod net {
               if resp.eof {
                 res.bytes(resp.initial_chunk);
               } else {
-                res.stream(build_streaming_body(handle, resp.stream_id, resp.initial_chunk, max_payload_bytes));
+                res.stream(build_streaming_body(handle, affinity, resp.stream_id, resp.initial_chunk, max_payload_bytes));
               }
             } else {
               let resp = handle.call_service_typed::<HttpRequestEnvelope, HttpResponseEnvelope>(SERVICE_SERVER, &ev, &envelope).await.map_err(|e| ServerError::internal(e.to_string()))?;
@@ -476,7 +512,7 @@ mod net {
     use crate::wire::services::SERVICE_HTTP;
     use crate::wire::services::http::{
       HttpRequest as HttpRpcRequest, HttpResponse as HttpRpcResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse,
-      HttpStreamReadRequest, HttpStreamReadResponse, HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
+      HttpStreamReadRequest, HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
     };
     use crate::{WasmRpcCallerContext, WasmRpcService};
     use cordis_core::Context;
@@ -493,7 +529,15 @@ mod net {
     const STREAM_READ_ENVELOPE_OVERHEAD: usize = 16;
     const UPLOAD_CHANNEL_CAPACITY: usize = 4;
     pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+    pub const DEFAULT_MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
     const MAX_UPLOAD_PAYLOAD_MULTIPLIER: usize = 64;
+    const MAX_DOWNLOAD_PAYLOAD_MULTIPLIER: usize = 64;
+
+    #[derive(serde::Serialize)]
+    struct BorrowedHttpStreamReadResponse<'a> {
+      chunk: &'a [u8],
+      eof: bool,
+    }
 
     #[derive(Debug, Clone)]
     pub struct WasmHttpPolicy {
@@ -587,6 +631,8 @@ mod net {
       Download {
         stream: BoxByteStream,
         pending: Bytes,
+        bytes_read: usize,
+        max_download_bytes: usize,
       },
       Upload {
         tx: Option<mpsc::Sender<Result<Bytes, HttpError>>>,
@@ -711,10 +757,14 @@ mod net {
     }
 
     pub fn http_client_rpc_service_with_policy(http: Arc<Http>, policy: WasmHttpPolicy) -> WasmRpcService {
-      http_client_rpc_service_with_upload_limit(http, policy, DEFAULT_MAX_UPLOAD_BYTES)
+      http_client_rpc_service_with_limits(http, policy, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_MAX_DOWNLOAD_BYTES)
     }
 
     pub fn http_client_rpc_service_with_upload_limit(http: Arc<Http>, policy: WasmHttpPolicy, max_upload_bytes_cap: usize) -> WasmRpcService {
+      http_client_rpc_service_with_limits(http, policy, max_upload_bytes_cap, DEFAULT_MAX_DOWNLOAD_BYTES)
+    }
+
+    pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPolicy, max_upload_bytes_cap: usize, max_download_bytes_cap: usize) -> WasmRpcService {
       let registry: Arc<Mutex<HttpStreamRegistry>> = Arc::new(Mutex::new(HttpStreamRegistry::default()));
       let next_id = Arc::new(AtomicU64::new(1));
 
@@ -762,7 +812,15 @@ mod net {
               let headers = extract_response_headers(&resp);
               let cancel_body = resp.body.clone();
               let stream = resp.stream();
-              let stream_id = reservation.commit_handle(&next_id, &caller, timeout_ms, deadline, CancelHandle::Download(cancel_body), StreamState::Download { stream, pending: Bytes::new() })?;
+              let max_download_bytes = caller.max_payload_bytes().saturating_mul(MAX_DOWNLOAD_PAYLOAD_MULTIPLIER).min(max_download_bytes_cap);
+              let stream_id = reservation.commit_handle(
+                &next_id,
+                &caller,
+                timeout_ms,
+                deadline,
+                CancelHandle::Download(cancel_body),
+                StreamState::Download { stream, pending: Bytes::new(), bytes_read: 0, max_download_bytes },
+              )?;
               encode_rpc(&HttpStreamOpenResponse { stream_id, status, headers })
             }
             "stream_read" => {
@@ -772,14 +830,19 @@ mod net {
               let limit = req.max_bytes.map(|b| usize::try_from(b).unwrap_or(usize::MAX)).unwrap_or(max_chunk).clamp(1, max_chunk);
 
               let mut state = handle.state.lock().await;
-              let StreamState::Download { stream, pending } = &mut *state else {
+              let StreamState::Download { stream, pending, bytes_read, max_download_bytes } = &mut *state else {
                 return Err(format!("HTTP stream {} is not in readable download state", req.stream_id));
               };
 
               if !pending.is_empty() {
                 let take = pending.len().min(limit);
-                let chunk = pending.split_to(take).to_vec();
-                return encode_rpc(&HttpStreamReadResponse { chunk, eof: false });
+                let dl_limit = *max_download_bytes;
+                let Some(next_total) = bytes_read.checked_add(take).filter(|&t| t <= dl_limit) else {
+                  return fail_stream(state, &registry, req.stream_id, format!("HTTP download stream {} exceeds maximum cumulative download size ({dl_limit} bytes)", req.stream_id));
+                };
+                *bytes_read = next_total;
+                let head = pending.split_to(take);
+                return encode_rpc(&BorrowedHttpStreamReadResponse { chunk: head.as_ref(), eof: false });
               }
 
               loop {
@@ -787,18 +850,24 @@ mod net {
                   Err(_) => return fail_stream(state, &registry, req.stream_id, format!("HTTP stream {} timed out after {}ms", req.stream_id, handle.timeout_ms)),
                   Ok(None) => {
                     close_stream_state(state, &registry, req.stream_id);
-                    return encode_rpc(&HttpStreamReadResponse { chunk: Vec::new(), eof: true });
+                    return encode_rpc(&BorrowedHttpStreamReadResponse { chunk: &[], eof: true });
                   }
                   Ok(Some(Err(err))) => return fail_stream(state, &registry, req.stream_id, err.to_string()),
                   Ok(Some(Ok(mut bytes))) if !bytes.is_empty() => {
-                    let chunk = if bytes.len() > limit {
-                      let head = bytes.split_to(limit);
-                      *pending = bytes;
-                      head.to_vec()
-                    } else {
-                      bytes.to_vec()
+                    let take = bytes.len().min(limit);
+                    let dl_limit = *max_download_bytes;
+                    let Some(next_total) = bytes_read.checked_add(take).filter(|&t| t <= dl_limit) else {
+                      return fail_stream(state, &registry, req.stream_id, format!("HTTP download stream {} exceeds maximum cumulative download size ({dl_limit} bytes)", req.stream_id));
                     };
-                    return encode_rpc(&HttpStreamReadResponse { chunk, eof: false });
+                    *bytes_read = next_total;
+                    let head = if bytes.len() > limit {
+                      let h = bytes.split_to(limit);
+                      *pending = bytes;
+                      h
+                    } else {
+                      bytes
+                    };
+                    return encode_rpc(&BorrowedHttpStreamReadResponse { chunk: head.as_ref(), eof: false });
                   }
                   Ok(Some(Ok(_))) => {}
                 }
@@ -885,8 +954,9 @@ mod net {
               let headers = extract_response_headers(&resp);
               let cancel_body = resp.body.clone();
               let stream = resp.stream();
+              let max_download_bytes = caller.max_payload_bytes().saturating_mul(MAX_DOWNLOAD_PAYLOAD_MULTIPLIER).min(max_download_bytes_cap);
               *lock(&handle.cancel) = Some(CancelHandle::Download(cancel_body));
-              *state = StreamState::Download { stream, pending: Bytes::new() };
+              *state = StreamState::Download { stream, pending: Bytes::new(), bytes_read: 0, max_download_bytes };
               encode_rpc(&HttpStreamOpenResponse { stream_id: req.stream_id, status, headers })
             }
             other => Err(format!("unknown http method \"{other}\"")),
@@ -898,7 +968,9 @@ mod net {
 }
 
 #[cfg(feature = "bridge-http")]
-pub use net::http::{WasmHttpPolicy, http_client_rpc_service_with_policy, http_client_rpc_service_with_upload_limit};
+pub use net::http::{
+  DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_UPLOAD_BYTES, WasmHttpPolicy, http_client_rpc_service_with_limits, http_client_rpc_service_with_policy, http_client_rpc_service_with_upload_limit,
+};
 #[cfg(feature = "bridge-server")]
 pub use net::server::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
 #[cfg(not(feature = "bridge-server"))]
@@ -1243,8 +1315,8 @@ pub mod kv {
   use crate::bridges::{decode_rpc, encode_rpc};
   use crate::wire::services::SERVICE_KV;
   use crate::wire::services::kv::{
-    KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest,
-    KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest,
+    KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse,
+    KvSetRequest, KvSetWithTtlRequest,
   };
   use cordis_core::lock::{read, write};
   use std::cmp::Reverse;
@@ -1262,8 +1334,13 @@ pub mod kv {
   pub const DEFAULT_MAX_BYTES_PER_STORE: usize = 16 * 1024 * 1024;
   pub const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
+  #[derive(serde::Serialize)]
+  struct BorrowedKvGetResponse<'a> {
+    value: Option<&'a [u8]>,
+  }
+
   struct KvEntry {
-    value: Vec<u8>,
+    value: Arc<[u8]>,
     expires_at: Option<Instant>,
     version: u64,
   }
@@ -1286,7 +1363,7 @@ pub mod kv {
       }
     }
 
-    fn remove_entry(&mut self, key: &str, compact_heap: bool) -> Option<usize> {
+    fn remove_entry(&mut self, key: &str, compact_heap: bool) -> Option<(usize, KvEntry)> {
       let removed = self.entries.remove(key)?;
       self.sorted_keys.remove(key);
       let entry_bytes = key.len().saturating_add(removed.value.len());
@@ -1297,7 +1374,7 @@ pub mod kv {
           self.maybe_compact_expiry_heap();
         }
       }
-      Some(entry_bytes)
+      Some((entry_bytes, removed))
     }
 
     fn purge_expired(&mut self, now: Instant) -> (usize, usize) {
@@ -1309,7 +1386,7 @@ pub mod kv {
         let ver = *ver;
         let Some(Reverse((_, _, key))) = self.expiry_heap.pop() else { break };
         if self.entries.get(&key).is_some_and(|e| e.version == ver)
-          && let Some(entry_bytes) = self.remove_entry(&key, false)
+          && let Some((entry_bytes, _)) = self.remove_entry(&key, false)
         {
           removed_keys = removed_keys.saturating_add(1);
           removed_bytes = removed_bytes.saturating_add(entry_bytes);
@@ -1351,6 +1428,8 @@ pub mod kv {
     BytesOverflow,
     BytesLimit { next_total: usize, max: usize },
   }
+
+  type PutBucketResult = Result<Option<KvEntry>, Result<(GlobalReserveErr, Arc<[u8]>), String>>;
 
   impl KvInner {
     fn now(&self) -> Instant {
@@ -1447,7 +1526,7 @@ pub mod kv {
       }
     }
 
-    fn put_into_bucket(&self, store: &str, bucket: &mut StoreBucket, key: &str, value: Vec<u8>, expires_at: Option<Instant>) -> Result<(), Result<(GlobalReserveErr, Vec<u8>), String>> {
+    fn put_into_bucket(&self, store: &str, bucket: &mut StoreBucket, key: &str, value: Arc<[u8]>, expires_at: Option<Instant>) -> PutBucketResult {
       let new_bytes = key.len().checked_add(value.len()).ok_or_else(|| Err("kv entry byte size overflow".to_owned()))?;
       let (old_bytes, is_new_key, old_had_ttl) = match bucket.entries.get(key) {
         Some(e) => (key.len().saturating_add(e.value.len()), false, e.expires_at.is_some()),
@@ -1480,7 +1559,7 @@ pub mod kv {
       if let Some(exp) = expires_at {
         bucket.expiry_heap.push(Reverse((exp, version, Arc::clone(&shared_key))));
       }
-      bucket.entries.insert(shared_key, KvEntry { value, expires_at, version });
+      let displaced = bucket.entries.insert(shared_key, KvEntry { value, expires_at, version });
       bucket.bytes = next_store_bytes;
       if old_had_ttl {
         bucket.live_ttl_entries = bucket.live_ttl_entries.saturating_sub(1);
@@ -1491,7 +1570,7 @@ pub mod kv {
       if old_had_ttl || expires_at.is_some() {
         bucket.maybe_compact_expiry_heap();
       }
-      Ok(())
+      Ok(displaced)
     }
   }
 
@@ -1554,11 +1633,15 @@ pub mod kv {
       self.inner.snapshot_buckets().iter().map(|b| read(b).expiry_heap.len()).sum()
     }
 
-    pub fn get(&self, store: &str, key: &str) -> Option<Vec<u8>> {
+    pub fn get_shared(&self, store: &str, key: &str) -> Option<Arc<[u8]>> {
       let now = self.inner.now();
       let bucket = self.inner.get_bucket(store)?;
       let g = read(&bucket);
-      g.entries.get(key).filter(|e| e.expires_at.is_none_or(|t| t > now)).map(|e| e.value.clone())
+      g.entries.get(key).filter(|e| e.expires_at.is_none_or(|t| t > now)).map(|e| Arc::clone(&e.value))
+    }
+
+    pub fn get(&self, store: &str, key: &str) -> Option<Vec<u8>> {
+      self.get_shared(store, key).map(|v| v.to_vec())
     }
 
     pub fn exists(&self, store: &str, key: &str) -> bool {
@@ -1581,33 +1664,38 @@ pub mod kv {
       }
     }
 
-    pub fn set(&self, store: String, key: String, mut value: Vec<u8>, ttl_ms: Option<u64>) -> Result<(), String> {
+    pub fn set(&self, store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<(), String> {
       if ttl_ms == Some(0) {
         self.delete(&store, &key);
         return Ok(());
       }
+      let mut value: Arc<[u8]> = Arc::from(value);
       let now = self.inner.now();
       let expires_at = ttl_ms.and_then(|ms| now.checked_add(Duration::from_millis(ms)));
       let bucket = self.inner.get_or_create_bucket(&store);
       let mut retried = false;
       loop {
-        {
+        let put_result = {
           let mut g = write(&bucket);
           let (rk, rb) = g.purge_expired(now);
           self.inner.apply_purged(rk, rb);
-          match self.inner.put_into_bucket(&store, &mut g, &key, value, expires_at) {
-            Ok(()) => return Ok(()),
-            Err(Err(fatal)) => return Err(fatal),
-            Err(Ok((global_err, returned_val))) => {
-              if retried {
-                return Err(KvInner::format_reserve_err(global_err));
-              }
-              value = returned_val;
+          self.inner.put_into_bucket(&store, &mut g, &key, value, expires_at)
+        };
+        let old = match put_result {
+          Ok(old) => old,
+          Err(Err(fatal)) => return Err(fatal),
+          Err(Ok((global_err, returned_val))) => {
+            if retried {
+              return Err(KvInner::format_reserve_err(global_err));
             }
+            value = returned_val;
+            self.inner.purge_all_expired(now);
+            retried = true;
+            continue;
           }
-        }
-        self.inner.purge_all_expired(now);
-        retried = true;
+        };
+        drop(old);
+        return Ok(());
       }
     }
 
@@ -1621,10 +1709,11 @@ pub mod kv {
         let (rk, rb) = g.purge_expired(now);
         let (current, _) = Self::parse_i64_entry(g.entries.get(key.as_str()).filter(|e| e.expires_at.is_none_or(|t| t > now)))?;
         let next = current.checked_add(delta).ok_or_else(|| "kv increment overflow".to_owned())?;
-        let removed_bytes = g.remove_entry(key.as_str(), true);
+        let removed = g.remove_entry(key.as_str(), true);
         drop(g);
         self.inner.apply_purged(rk, rb);
-        if let Some(entry_bytes) = removed_bytes {
+        if let Some((entry_bytes, old)) = removed {
+          drop(old);
           self.inner.apply_purged(1, entry_bytes);
         }
         return Ok(next);
@@ -1632,7 +1721,7 @@ pub mod kv {
       let bucket = self.inner.get_or_create_bucket(&store);
       let mut retried = false;
       loop {
-        {
+        let outcome = {
           let mut g = write(&bucket);
           let (rk, rb) = g.purge_expired(now);
           self.inner.apply_purged(rk, rb);
@@ -1642,15 +1731,20 @@ pub mod kv {
             Some(ms) => now.checked_add(Duration::from_millis(ms)),
             None => existing_exp,
           };
-          match self.inner.put_into_bucket(&store, &mut g, &key, next.to_string().into_bytes(), expires_at) {
-            Ok(()) => return Ok(next),
+          match self.inner.put_into_bucket(&store, &mut g, &key, Arc::from(next.to_string().into_bytes()), expires_at) {
+            Ok(old) => Ok((next, old)),
             Err(Err(fatal)) => return Err(fatal),
             Err(Ok((global_err, _))) => {
               if retried {
                 return Err(KvInner::format_reserve_err(global_err));
               }
+              Err(())
             }
           }
+        };
+        if let Ok((next, old)) = outcome {
+          drop(old);
+          return Ok(next);
         }
         self.inner.purge_all_expired(now);
         retried = true;
@@ -1664,10 +1758,11 @@ pub mod kv {
       };
       let mut g = write(&bucket);
       let (rk, rb) = g.purge_expired(now);
-      let removed_bytes = g.remove_entry(key, true);
+      let removed = g.remove_entry(key, true);
       drop(g);
       self.inner.apply_purged(rk, rb);
-      if let Some(entry_bytes) = removed_bytes {
+      if let Some((entry_bytes, old)) = removed {
+        drop(old);
         self.inner.apply_purged(1, entry_bytes);
         true
       } else {
@@ -1759,7 +1854,8 @@ pub mod kv {
       "get" => {
         let req: KvGetRequest = decode_rpc(&payload)?;
         caller.check_kv_store(&req.store)?;
-        encode_rpc(&KvGetResponse { value: store.get(&req.store, &req.key) })
+        let value = store.get_shared(&req.store, &req.key);
+        encode_rpc(&BorrowedKvGetResponse { value: value.as_deref() })
       }
       "exists" => {
         let req: KvExistsRequest = decode_rpc(&payload)?;
@@ -2857,16 +2953,11 @@ pub mod ssr {
     }
 
     pub fn to_ssr_head_element(el: &SsrHeadElement) -> cordis_ssr::HeadElement {
-      match el {
-        SsrHeadElement::Meta { name, content } => cordis_ssr::HeadElement::Meta { name: name.clone(), content: content.clone() },
-        SsrHeadElement::Link { rel, href } => cordis_ssr::HeadElement::Link { rel: rel.clone(), href: href.clone() },
-        SsrHeadElement::Style(s) => cordis_ssr::HeadElement::Style(s.clone()),
-      }
+      el.clone()
     }
 
     pub fn render_head_elements(elements: &[SsrHeadElement]) -> String {
-      let converted: Vec<cordis_ssr::HeadElement> = elements.iter().map(Self::to_ssr_head_element).collect();
-      cordis_ssr::render_head_elements(&converted)
+      cordis_ssr::render_head_elements(elements)
     }
 
     pub async fn collect_head_elements(&self, path: &str, title: &str) -> Vec<SsrHeadElement> {
@@ -5730,37 +5821,58 @@ pub mod hmr {
         };
         let pstr = key.to_string_lossy().into_owned();
         let (loader, comps) = (&self.inner.loader, self.inner.ctx.components());
-        let cur_sig_digest = hash_sidecar(&key);
-        let cur_manifest_digest = hash_manifest_sidecar(&key);
-        let sig_unchanged = cur_sig_digest == e.sig_digest;
-        let manifest_unchanged = cur_manifest_digest == e.manifest_digest;
         let fallback_name = {
           let n = e.manifest.name.trim();
           if n.is_empty() { "wasm-plugin" } else { n }.to_owned()
         };
-        let sidecar_base = non_empty_parent(&key);
+        let prep_key = key.clone();
+        let prep_loader = loader.clone();
+        let prep_fallback = fallback_name.clone();
+        let prep_rc = e.reload_context.clone();
+        let prep_manifest = Arc::clone(&e.manifest);
+        let prep_res = tokio::task::spawn_blocking(move || {
+          let cur_sig_digest = hash_sidecar(&prep_key);
+          let cur_manifest_digest = hash_manifest_sidecar(&prep_key);
+          let sidecar_base = non_empty_parent(&prep_key);
+          let resolved = if let Some(ref rc) = prep_rc {
+            crate::bridges::decl::resolve_wasm_manifest_for_path(&prep_key, &prep_fallback, &rc.decl, rc.base_dir.as_deref().or(sidecar_base), Some(&prep_loader), rc.preloaded_manifest.as_ref())
+              .map(Arc::new)
+              .map_err(|er| format!("{}: {}", er.0, er.1))
+          } else {
+            match crate::bridges::decl::load_confined_sidecar_manifest(&prep_key, sidecar_base) {
+              Ok(Some((_, loaded))) => prep_loader
+                .resolve_manifest_limits(&loaded)
+                .and_then(|_| prep_loader.resolve_manifest_wasi_policy(&loaded))
+                .and_then(|_| prep_loader.resolve_manifest_fs_root(&loaded))
+                .map(|_| Arc::new(loaded))
+                .map_err(|er| er.to_string()),
+              Ok(None) => Ok(prep_manifest),
+              Err(er) => Err(er),
+            }
+          };
+          (cur_sig_digest, cur_manifest_digest, resolved)
+        })
+        .await;
+        let (cur_sig_digest, cur_manifest_digest, resolved_manifest) = match prep_res {
+          Ok(tuple) => tuple,
+          Err(join_err) => {
+            return ReloadEvent::Failed {
+              path: pstr.clone(),
+              error: ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: fallback_name, path: pstr, message: format!("reload preparation task failed: {join_err}"), fiber_ids: vec![] },
+            };
+          }
+        };
+        let sig_unchanged = cur_sig_digest == e.sig_digest;
+        let manifest_unchanged = cur_manifest_digest == e.manifest_digest;
         let manifest_err = |message: String| -> ReloadEvent {
           if !manifest_unchanged && let Some(slot) = lock(&self.inner.plugins).get_mut(&key) {
             slot.manifest_digest = Some(Blake3Hash::ZERO);
           }
           ReloadEvent::Failed { path: pstr.clone(), error: ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: fallback_name.clone(), path: pstr.clone(), message, fiber_ids: vec![] } }
         };
-        let effective_manifest = if let Some(ref rc) = e.reload_context {
-          match crate::bridges::decl::resolve_wasm_manifest_for_path(&key, &fallback_name, &rc.decl, rc.base_dir.as_deref().or(sidecar_base), Some(loader), rc.preloaded_manifest.as_ref()) {
-            Ok(resolved) => Arc::new(resolved),
-            Err(er) => return manifest_err(format!("{}: {}", er.0, er.1)),
-          }
-        } else {
-          match crate::bridges::decl::load_confined_sidecar_manifest(&key, sidecar_base) {
-            Ok(Some((_, loaded))) => {
-              if let Err(er) = loader.resolve_manifest_limits(&loaded).and_then(|_| loader.resolve_manifest_wasi_policy(&loaded)).and_then(|_| loader.resolve_manifest_fs_root(&loaded)) {
-                return manifest_err(er.to_string());
-              }
-              Arc::new(loaded)
-            }
-            Ok(None) => Arc::clone(&e.manifest),
-            Err(er) => return manifest_err(er),
-          }
+        let effective_manifest = match resolved_manifest {
+          Ok(m) => m,
+          Err(er) => return manifest_err(er),
         };
         let n = effective_manifest.name.trim();
         let name = if n.is_empty() { fallback_name } else { n.to_owned() };
@@ -7478,27 +7590,42 @@ pub mod builder {
     PathBuf::from(prog)
   }
 
+  type ResolvedBuildStep = (PathBuf, String, Vec<String>);
+  type PreparedBuildPlan = (Option<PathBuf>, Vec<ResolvedBuildStep>);
+
   pub async fn build_single_plugin_with_signing_and_env(spec: &ResolvedPluginBuild, cli_key: Option<Arc<MlDsa65SecretKey>>, env_map: Option<&BTreeMap<String, String>>) -> Result<PluginBuildSuccess> {
     let start = Instant::now();
-    if spec.uses_preset_build {
-      validate_polyglot_plugin_source(spec, spec.command_steps())?;
-    }
-    if spec.uses_default_cargo {
-      validate_rust_plugin_source(&spec.source_dir, &spec.id)?;
-    }
-    if let Some(dir) = non_empty_parent(&spec.output_path) {
-      std::fs::create_dir_all(dir).map_err(|e| bctx("create output dir", e))?;
-    }
-    let cargo_target_root = spec.uses_default_cargo.then(|| resolve_cargo_target_root(spec, env_map));
-    for step in spec.command_steps() {
-      let Some((prog, args)) = step.split_first() else {
-        continue;
-      };
-      let resolved_prog = if matches!(prog.as_str(), "jco" | "tsc") { resolve_js_tool_program(prog, spec, env_map) } else { PathBuf::from(prog) };
+    let prep_spec = spec.clone();
+    let prep_env = env_map.cloned();
+    let (cargo_target_root, resolved_steps) = tokio::task::spawn_blocking(move || -> Result<PreparedBuildPlan> {
+      if prep_spec.uses_preset_build {
+        validate_polyglot_plugin_source(&prep_spec, prep_spec.command_steps())?;
+      }
+      if prep_spec.uses_default_cargo {
+        validate_rust_plugin_source(&prep_spec.source_dir, &prep_spec.id)?;
+      }
+      if let Some(dir) = non_empty_parent(&prep_spec.output_path) {
+        std::fs::create_dir_all(dir).map_err(|e| bctx("create output dir", e))?;
+      }
+      let cargo_target_root = prep_spec.uses_default_cargo.then(|| resolve_cargo_target_root(&prep_spec, prep_env.as_ref()));
+      let mut steps = Vec::with_capacity(prep_spec.command_steps().len());
+      for step in prep_spec.command_steps() {
+        let Some((prog, args)) = step.split_first() else {
+          continue;
+        };
+        let resolved_prog = if matches!(prog.as_str(), "jco" | "tsc") { resolve_js_tool_program(prog, &prep_spec, prep_env.as_ref()) } else { PathBuf::from(prog) };
+        steps.push((resolved_prog, prog.clone(), args.to_vec()));
+      }
+      Ok((cargo_target_root, steps))
+    })
+    .await
+    .map_err(|e| bmsg(format!("build preparation task failed: {e}")))??;
+
+    for (resolved_prog, prog, args) in resolved_steps {
       let mut cmd = Command::new(&resolved_prog);
-      cmd.args(args).current_dir(&spec.source_dir);
+      cmd.args(&args).current_dir(&spec.source_dir);
       if spec.uses_preset_build {
-        apply_preset_build_env(&mut cmd, prog);
+        apply_preset_build_env(&mut cmd, &prog);
       } else if let Some(env) = env_map {
         for (k, v) in env {
           cmd.env(k, v);
@@ -7523,61 +7650,68 @@ pub mod builder {
         return Err(bmsg(format!("plugin {:?} failed (`{prog}`): {detail}", spec.id)));
       }
     }
-    let src = if let Some(ref art) = spec.artifact_path {
-      Some(art.clone())
-    } else if spec.uses_default_cargo {
-      let Some(target_root) = cargo_target_root.as_deref() else {
-        return Err(bmsg("cargo target root missing for default cargo build"));
-      };
-      let dir = target_root.join(&spec.target).join(if spec.release { "release" } else { "debug" });
-      let artifact = if let Some(expected_name) = resolve_cargo_wasm_filename(&spec.source_dir) {
-        let expected = dir.join(&expected_name);
-        if expected.is_file() {
-          expected
+
+    let post_spec = spec.clone();
+    let (byte_len, signed) = tokio::task::spawn_blocking(move || -> Result<(usize, bool)> {
+      let src = if let Some(ref art) = post_spec.artifact_path {
+        Some(art.clone())
+      } else if post_spec.uses_default_cargo {
+        let Some(target_root) = cargo_target_root.as_deref() else {
+          return Err(bmsg("cargo target root missing for default cargo build"));
+        };
+        let dir = target_root.join(&post_spec.target).join(if post_spec.release { "release" } else { "debug" });
+        let artifact = if let Some(expected_name) = resolve_cargo_wasm_filename(&post_spec.source_dir) {
+          let expected = dir.join(&expected_name);
+          if expected.is_file() {
+            expected
+          } else {
+            return Err(bmsg(format!("expected .wasm artifact `{expected_name}` for {:?} not found in {}", post_spec.id, dir.display())));
+          }
         } else {
-          return Err(bmsg(format!("expected .wasm artifact `{expected_name}` for {:?} not found in {}", spec.id, dir.display())));
-        }
+          std::fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("wasm"))
+            .ok_or_else(|| bmsg(format!("no .wasm artifact for {:?} in {}", post_spec.id, dir.display())))?
+        };
+        Some(artifact)
       } else {
-        std::fs::read_dir(&dir)
-          .ok()
-          .into_iter()
-          .flatten()
-          .flatten()
-          .map(|e| e.path())
-          .find(|p| p.extension().and_then(|e| e.to_str()) == Some("wasm"))
-          .ok_or_else(|| bmsg(format!("no .wasm artifact for {:?} in {}", spec.id, dir.display())))?
+        None
       };
-      Some(artifact)
-    } else {
-      None
-    };
-    let bytes = match src {
-      Some(p) => {
-        let b = cordis_fs::read_bounded_bytes(&p, MAX_WASM_FILE_BYTES).map_err(|e| bctx("read artifact", e))?;
-        atomic_write_wasm(&spec.output_path, &b)?;
-        b
-      }
-      None => {
-        let b = cordis_fs::read_bounded_bytes(&spec.output_path, MAX_WASM_FILE_BYTES).map_err(|e| bctx("read output", e))?;
-        validate_wasm_component_header(Some(&spec.output_path), &b).map_err(bmsg)?;
-        b
-      }
-    };
-    let sk = match (&spec.sign_key_path, cli_key) {
-      (Some(p), _) => {
-        validate_secret_key_permissions(p).map_err(bmsg)?;
-        Some(Arc::new(load_secret_key(p).map_err(bmsg)?))
-      }
-      (None, k) => k,
-    };
-    let signed = if let Some(key) = sk {
-      let plugin_name = resolve_wasm_signing_plugin_name(&spec.output_path, None, spec.explicit_id.as_deref());
-      atomic_write_wasm_signature(&spec.output_path, &sign_wasm_artifact(&key, &bytes, plugin_name, None).map_err(bmsg)?)?;
-      true
-    } else {
-      false
-    };
-    Ok(PluginBuildSuccess { id: spec.id.clone(), output_path: spec.output_path.clone(), bytes: bytes.len(), duration_ms: start.elapsed().as_millis() as u64, signed })
+      let bytes = match src {
+        Some(p) => {
+          let b = cordis_fs::read_bounded_bytes(&p, MAX_WASM_FILE_BYTES).map_err(|e| bctx("read artifact", e))?;
+          atomic_write_wasm(&post_spec.output_path, &b)?;
+          b
+        }
+        None => {
+          let b = cordis_fs::read_bounded_bytes(&post_spec.output_path, MAX_WASM_FILE_BYTES).map_err(|e| bctx("read output", e))?;
+          validate_wasm_component_header(Some(&post_spec.output_path), &b).map_err(bmsg)?;
+          b
+        }
+      };
+      let sk = match (&post_spec.sign_key_path, cli_key) {
+        (Some(p), _) => {
+          validate_secret_key_permissions(p).map_err(bmsg)?;
+          Some(Arc::new(load_secret_key(p).map_err(bmsg)?))
+        }
+        (None, k) => k,
+      };
+      let signed = if let Some(key) = sk {
+        let plugin_name = resolve_wasm_signing_plugin_name(&post_spec.output_path, None, post_spec.explicit_id.as_deref());
+        atomic_write_wasm_signature(&post_spec.output_path, &sign_wasm_artifact(&key, &bytes, plugin_name, None).map_err(bmsg)?)?;
+        true
+      } else {
+        false
+      };
+      Ok((bytes.len(), signed))
+    })
+    .await
+    .map_err(|e| bmsg(format!("build finalization task failed: {e}")))??;
+    Ok(PluginBuildSuccess { id: spec.id.clone(), output_path: spec.output_path.clone(), bytes: byte_len, duration_ms: start.elapsed().as_millis() as u64, signed })
   }
 
   pub async fn build_all_plugins_with_signing_and_env(
