@@ -220,6 +220,10 @@ Supporting enums and structs:
   - `0 = Meta { name: String, content: String }`
   - `1 = Link { rel: String, href: String }`
   - `2 = Style(String)`
+  - `3 = PropertyMeta { property: String, content: String }`
+  - `4 = Charset(String)`
+  - `5 = HttpEquiv { http_equiv: String, content: String }`
+  - `6 = Preload { href: String, as_type: String, crossorigin: Option<String> }`
 - `HtmlNode` (enum):
   - `0 = Text(String)`
   - `1 = Element { tag: String, attrs: Vec<(String, String)>, children: Vec<HtmlNode> }`

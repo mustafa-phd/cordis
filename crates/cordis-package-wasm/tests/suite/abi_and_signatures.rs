@@ -1567,4 +1567,81 @@ mod host_abi_and_ledger {
       assert_eq!(&decoded, entry);
     }
   }
+
+  #[tokio::test]
+  async fn wasm_signature_validity_windows_enforce_active_boundary_expired_not_yet_valid_inverted_tampered_and_ledger() {
+    use cordis_integrity::{ML_DSA_65_SEED_LEN, MlDsa65Keypair, TrustStore};
+    use cordis_package_wasm::{
+      CompileOptions, WasmHostError, WasmPluginLoader, WasmSource, WasmTrustPolicy, decode_wasm_envelope, encode_wasm_envelope, sign_wasm_artifact_deterministic_with_window, verify_wasm_envelope_at,
+    };
+
+    let kp = MlDsa65Keypair::from_seed(&[0x77u8; ML_DSA_65_SEED_LEN]);
+    let wasm = crate::common::build_static_plugin_wasm(b"win-plugin", b"ok");
+
+    // 1. Inverted window is rejected at signing time.
+    let inv_err = sign_wasm_artifact_deterministic_with_window(kp.secret_key(), &wasm, Some("win-plugin".into()), None, Some(2_000), Some(1_000)).unwrap_err();
+    assert!(matches!(inv_err, WasmHostError::InvalidSignatureEnvelope { .. }), "expected InvalidSignatureEnvelope for inverted window, got {inv_err:?}");
+
+    // 2. Sign with [not_before = 1_000, expires_at = 2_000] and verify active, boundary, not-yet-valid, and expired.
+    let env = sign_wasm_artifact_deterministic_with_window(kp.secret_key(), &wasm, Some("win-plugin".into()), None, Some(1_000), Some(2_000)).expect("sign windowed artifact");
+    let encoded = encode_wasm_envelope(&env).expect("encode envelope");
+    let decoded = decode_wasm_envelope(&encoded).expect("decode envelope");
+    assert_eq!(decoded, env);
+
+    let store = TrustStore::new().with_key(kp.public_key().clone());
+    // Exact lower boundary, midpoint, exact upper boundary all succeed.
+    assert!(verify_wasm_envelope_at(&store, &wasm, &env, Some("win-plugin"), None, 1_000).is_ok());
+    assert!(verify_wasm_envelope_at(&store, &wasm, &env, Some("win-plugin"), None, 1_500).is_ok());
+    assert!(verify_wasm_envelope_at(&store, &wasm, &env, Some("win-plugin"), None, 2_000).is_ok());
+
+    // Before not_before -> SignatureNotYetValid.
+    assert!(matches!(verify_wasm_envelope_at(&store, &wasm, &env, Some("win-plugin"), None, 999), Err(WasmHostError::SignatureNotYetValid { not_before: 1_000, now: 999, .. })));
+
+    // After expires_at -> SignatureExpired.
+    assert!(matches!(verify_wasm_envelope_at(&store, &wasm, &env, Some("win-plugin"), None, 2_001), Err(WasmHostError::SignatureExpired { expires_at: 2_000, now: 2_001, .. })));
+
+    // 3. Key-level validity window in TrustStore is also enforced via verify_wasm_envelope_at.
+    let mut windowed_store = TrustStore::new();
+    windowed_store.insert_with_window(kp.public_key().clone(), Some(1_200), Some(1_800)).unwrap();
+    assert!(verify_wasm_envelope_at(&windowed_store, &wasm, &env, Some("win-plugin"), None, 1_500).is_ok());
+    assert!(matches!(verify_wasm_envelope_at(&windowed_store, &wasm, &env, Some("win-plugin"), None, 1_199), Err(WasmHostError::SignatureNotYetValid { not_before: 1_200, now: 1_199, .. })));
+    assert!(matches!(verify_wasm_envelope_at(&windowed_store, &wasm, &env, Some("win-plugin"), None, 1_801), Err(WasmHostError::SignatureExpired { expires_at: 1_800, now: 1_801, .. })));
+
+    // 4. Tampering with not_before or expires_at invalidates the ML-DSA-65 signature.
+    let mut tampered_exp = env.clone();
+    tampered_exp.body.expires_at = Some(9_999);
+    assert!(matches!(verify_wasm_envelope_at(&store, &wasm, &tampered_exp, Some("win-plugin"), None, 1_500), Err(WasmHostError::InvalidSignature { .. })));
+
+    let mut tampered_nb = env.clone();
+    tampered_nb.body.not_before = Some(500);
+    assert!(matches!(verify_wasm_envelope_at(&store, &wasm, &tampered_nb, Some("win-plugin"), None, 1_500), Err(WasmHostError::InvalidSignature { .. })));
+
+    // 5. Inverted window in a deserialized/tampered envelope is rejected.
+    let mut tampered_inv = env.clone();
+    tampered_inv.body.not_before = Some(3_000);
+    tampered_inv.body.expires_at = Some(2_000);
+    assert!(matches!(verify_wasm_envelope_at(&store, &wasm, &tampered_inv, Some("win-plugin"), None, 2_500), Err(WasmHostError::InvalidSignatureEnvelope { .. })));
+
+    // 6. WasmPluginLoader rejects expired and not-yet-valid artifacts and records `wasm.rejected` in the ledger.
+    let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store).with_trust_policy(WasmTrustPolicy::Strict);
+
+    let expired_env = sign_wasm_artifact_deterministic_with_window(kp.secret_key(), &wasm, Some("expired-plugin".into()), None, Some(1), Some(2)).unwrap();
+    let expired_err = loader
+      .compile(WasmSource::Bytes { name: "expired-plugin".into(), bytes: wasm.clone() }, CompileOptions { envelope: Some(expired_env), ..CompileOptions::default() })
+      .await
+      .err()
+      .expect("expired artifact must fail");
+    assert!(matches!(expired_err, WasmHostError::SignatureExpired { expires_at: 2, .. }), "expected SignatureExpired, got {expired_err:?}");
+
+    let future_ts = u64::MAX - 10;
+    let future_env = sign_wasm_artifact_deterministic_with_window(kp.secret_key(), &wasm, Some("future-plugin".into()), None, Some(future_ts), None).unwrap();
+    let future_err = loader
+      .compile(WasmSource::Bytes { name: "future-plugin".into(), bytes: wasm }, CompileOptions { envelope: Some(future_env), ..CompileOptions::default() })
+      .await
+      .err()
+      .expect("not-yet-valid artifact must fail");
+    assert!(matches!(future_err, WasmHostError::SignatureNotYetValid { not_before, .. } if not_before == future_ts), "expected SignatureNotYetValid, got {future_err:?}");
+
+    assert!(loader.ledger_len() >= 2, "expected at least 2 wasm.rejected ledger entries, got {}", loader.ledger_len());
+  }
 }
