@@ -1,0 +1,295 @@
+use std::collections::HashMap;
+use std::path::{Component as PathComp, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use cordis_core::{CallableService, Component, Context as CordisContext, CoreError, EffectOutput, Scoped, Service, lock};
+use cordis_integrity::Blake3Hash;
+use cordis_ssr::{RenderOptions, TemplateValue};
+use serde::{Deserialize, Serialize};
+
+use crate::cache::{
+  CacheUpdateOutcome, DEFAULT_MAX_ARTIFACTS, DEFAULT_MAX_SCOPED_PER_SHARD, ResolvedCache, ResolvedEntry, ResolvedGraph, TemplateCache, check_confined_rel, normalize_path, normalize_path_cow,
+};
+use crate::compiler::TemplateCompiler;
+use crate::error::{SourceSpan, TemplateError, VmErrorKind};
+use crate::ir::{CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostFn, HostRegistry, PropSchema, VmLimits, compute_template_hash};
+use crate::render::{EvalCtx, RenderContext, ScopedComponents, TemplateStream, eval_to_string, render_stream};
+
+pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
+pub const DEFAULT_MAX_CONCURRENT_RENDERS: usize = 32;
+pub const DEFAULT_RENDER_PERMIT_TIMEOUT: Duration = Duration::from_millis(250);
+
+#[derive(Clone)]
+pub struct TemplateConfig {
+  pub limits: VmLimits,
+  pub render_options: RenderOptions,
+  pub max_artifacts: usize,
+  pub max_source_bytes: usize,
+  pub max_scoped_per_shard: usize,
+  pub max_concurrent_renders: usize,
+  pub render_permit_timeout: Duration,
+}
+impl Default for TemplateConfig {
+  fn default() -> Self {
+    Self {
+      limits: VmLimits::default(),
+      render_options: RenderOptions::default(),
+      max_artifacts: DEFAULT_MAX_ARTIFACTS,
+      max_source_bytes: DEFAULT_MAX_SOURCE_BYTES,
+      max_scoped_per_shard: DEFAULT_MAX_SCOPED_PER_SHARD,
+      max_concurrent_renders: DEFAULT_MAX_CONCURRENT_RENDERS,
+      render_permit_timeout: DEFAULT_RENDER_PERMIT_TIMEOUT,
+    }
+  }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateInterceptMeta {
+  pub namespace: Option<String>,
+}
+impl TemplateInterceptMeta {
+  fn denied() -> Self {
+    Self { namespace: Some(String::new()) }
+  }
+  pub fn intersect(&self, other: &Self) -> Self {
+    match (self.namespace.as_deref(), other.namespace.as_deref()) {
+      (None, None) => Self { namespace: None },
+      (Some(a), None) | (None, Some(a)) => normalize_namespace_str(a).map_or_else(Self::denied, |ns| Self { namespace: Some(ns) }),
+      (Some(a), Some(b)) => match (normalize_namespace_str(a), normalize_namespace_str(b)) {
+        (Some(na), Some(nb)) if Path::new(&nb).starts_with(Path::new(&na)) => Self { namespace: Some(nb) },
+        (Some(na), Some(nb)) if Path::new(&na).starts_with(Path::new(&nb)) => Self { namespace: Some(na) },
+        _ => Self::denied(),
+      },
+    }
+  }
+}
+
+fn normalize_namespace_str(raw: &str) -> Option<String> {
+  let ns = raw.trim();
+  if ns.is_empty() || ns.contains(['\0', '\\']) || ns.starts_with('/') || Path::new(ns).is_absolute() || ns.split('/').any(|seg| seg == "..") {
+    return None;
+  }
+  let mut out = String::with_capacity(ns.len());
+  for comp in Path::new(ns).components() {
+    match comp {
+      PathComp::CurDir => {}
+      PathComp::Normal(seg) => {
+        if !out.is_empty() {
+          out.push('/');
+        }
+        out.push_str(seg.to_str()?);
+      }
+      _ => return None,
+    }
+  }
+  (!out.is_empty()).then_some(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TemplateRequest {
+  pub path: String,
+  pub props: HashMap<String, TemplateValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateResponse {
+  pub digest: Blake3Hash,
+  pub html: String,
+}
+
+pub struct TemplateService {
+  cache: Arc<RwLock<TemplateCache>>,
+  resolved: Arc<ResolvedCache>,
+  hosts: ArcSwap<HostRegistry>,
+  compiler: TemplateCompiler,
+  limits: VmLimits,
+  render_options: RenderOptions,
+  max_concurrent_renders: usize,
+  render_permit_timeout: Duration,
+  #[cfg(not(target_arch = "wasm32"))]
+  render_permits: Arc<tokio::sync::Semaphore>,
+}
+impl Default for TemplateService {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+impl TemplateService {
+  pub fn new() -> Self {
+    Self::with_config(TemplateConfig::default())
+  }
+  pub fn with_config(cfg: TemplateConfig) -> Self {
+    let compiler = TemplateCompiler { limits: cfg.limits, max_source_bytes: cfg.max_source_bytes };
+    let mut cache = TemplateCache::new();
+    cache.set_max_artifacts(cfg.max_artifacts);
+    cache.resolved.set_max_scoped(cfg.max_scoped_per_shard);
+    cache.compiler = compiler;
+    let resolved = Arc::clone(&cache.resolved);
+    let max_concurrent_renders = cfg.max_concurrent_renders.max(1);
+    Self {
+      cache: Arc::new(RwLock::new(cache)),
+      resolved,
+      hosts: ArcSwap::from_pointee(HostRegistry::new()),
+      compiler,
+      limits: cfg.limits,
+      render_options: cfg.render_options,
+      max_concurrent_renders,
+      render_permit_timeout: cfg.render_permit_timeout,
+      #[cfg(not(target_arch = "wasm32"))]
+      render_permits: Arc::new(tokio::sync::Semaphore::new(max_concurrent_renders)),
+    }
+  }
+  pub fn max_concurrent_renders(&self) -> usize {
+    self.max_concurrent_renders
+  }
+  pub fn render_permit_timeout(&self) -> Duration {
+    self.render_permit_timeout
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub async fn acquire_render_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, TemplateError> {
+    if self.render_permit_timeout.is_zero() {
+      Arc::clone(&self.render_permits).try_acquire_owned().map_err(|_| TemplateError::Overloaded)
+    } else {
+      tokio::time::timeout(self.render_permit_timeout, Arc::clone(&self.render_permits).acquire_owned()).await.ok().and_then(Result::ok).ok_or(TemplateError::Overloaded)
+    }
+  }
+  pub fn cache(&self) -> Arc<RwLock<TemplateCache>> {
+    Arc::clone(&self.cache)
+  }
+  pub fn get_by_path(&self, p: impl AsRef<Path>) -> Option<Arc<CompiledTemplate>> {
+    lock::read(&self.cache).get_by_path(p)
+  }
+  pub fn register_template(&self, path: impl AsRef<Path>, source: &str) -> Result<CacheUpdateOutcome, TemplateError> {
+    self.compiler.check_source_size(source)?;
+    let norm = normalize_path(path.as_ref());
+    let hash = compute_template_hash(source, &PropSchema::new());
+    let existing = {
+      let cache = lock::read(&self.cache);
+      if let Some(outcome) = cache.lookup_unchanged(&norm, hash) {
+        return Ok(outcome);
+      }
+      cache.artifact_tpl(&hash)
+    };
+    let compiled = match existing {
+      Some(tpl) => tpl,
+      None => Arc::new(self.compiler.compile(source)?),
+    };
+    Ok(lock::write(&self.cache).commit_compiled(&norm, hash, compiled))
+  }
+  pub fn register_host_fn<F: Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static>(&self, name: impl Into<String>, f: F) {
+    let (name, func): (String, HostFn) = (name.into(), Arc::new(f));
+    self.hosts.rcu(|cur| {
+      let mut next = (**cur).clone();
+      next.insert(name.clone(), Arc::clone(&func));
+      next
+    });
+  }
+  pub(crate) fn build_render_context(&self, resolved: &ResolvedGraph) -> Result<RenderContext, TemplateError> {
+    let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
+    Ok(RenderContext::from_parts(Arc::clone(&resolved.components), self.hosts.load_full(), self.limits, opts, Some(Arc::clone(&resolved.scoped))))
+  }
+  pub(crate) fn resolve_for_render(&self, path: &Path, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError> {
+    TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, path, namespace)
+  }
+  fn render_buffered(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>) -> Result<TemplateResponse, TemplateError> {
+    if cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
+      return Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()));
+    }
+    let entry = self.resolve_for_render(path, namespace)?;
+    let hosts = self.hosts.load();
+    let ctx = EvalCtx {
+      components: &entry.graph.components,
+      hosts: &hosts,
+      limits: self.limits,
+      max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
+      async_slots: None,
+      scoped_components: Some(&entry.graph.scoped),
+      cancel,
+    };
+    Ok(TemplateResponse { digest: entry.tpl.hash, html: eval_to_string(&entry.tpl, props, ctx)? })
+  }
+  pub fn render_context(&self) -> Result<RenderContext, TemplateError> {
+    let resolved = TemplateCache::resolve_all_components_cached(&self.cache, &self.resolved);
+    self.build_render_context(&resolved)
+  }
+  pub fn render_context_for(&self, path: impl AsRef<Path>) -> Result<RenderContext, TemplateError> {
+    let norm = normalize_path_cow(path.as_ref());
+    if let Ok(entry) = self.resolve_for_render(&norm, None) {
+      return self.build_render_context(&entry.graph);
+    }
+    let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
+    Ok(RenderContext::from_parts(
+      Arc::new(ComponentLibrary::new()),
+      self.hosts.load_full(),
+      self.limits,
+      opts,
+      Some(Arc::new(ScopedComponents { root: Some(Arc::from(norm.into_owned())), ..Default::default() })),
+    ))
+  }
+  pub fn render(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> {
+    self.render_buffered(path.as_ref(), None, props, None)
+  }
+  pub fn render_with_cancel(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>, cancel: impl Into<Option<Arc<AtomicBool>>>) -> Result<TemplateResponse, TemplateError> {
+    let cancel = cancel.into();
+    self.render_buffered(path.as_ref(), None, props, cancel.as_ref())
+  }
+  pub fn call_with_cancel(scope: &Scoped<Self>, input: TemplateRequest, cancel: impl Into<Option<Arc<AtomicBool>>>) -> Result<TemplateResponse, TemplateError> {
+    let (path, ns) = resolve_scoped_entry(scope, &input.path)?;
+    let cancel = cancel.into();
+    scope.render_buffered(&path, ns.as_deref(), &input.props, cancel.as_ref())
+  }
+  pub fn render_stream(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateStream, TemplateError> {
+    let entry = self.resolve_for_render(path.as_ref(), None)?;
+    let rc = self.build_render_context(&entry.graph)?;
+    render_stream(&entry.tpl, props, &rc)
+  }
+}
+
+impl Service for TemplateService {
+  const NAME: &'static str = TEMPLATE_SERVICE_NAME;
+  type Metadata = TemplateInterceptMeta;
+  fn merge_intercept(&self, values: &[Self::Metadata]) -> Self::Metadata {
+    values.iter().fold(TemplateInterceptMeta::default(), |acc, layer| acc.intersect(layer))
+  }
+}
+
+fn resolve_scoped_path(ns: &str, raw_path: &str) -> Result<(PathBuf, PathBuf), TemplateError> {
+  let ns_path = PathBuf::from(normalize_namespace_str(ns).ok_or_else(|| TemplateError::Cache(format!("invalid template namespace `{ns}`")))?);
+  check_confined_rel(raw_path, &ns_path, "template path")?;
+  if Path::new(raw_path).components().any(|c| !matches!(c, PathComp::CurDir | PathComp::Normal(_))) {
+    return Err(TemplateError::Cache(format!("template path `{raw_path}` escapes namespace `{ns}`")));
+  }
+  let joined = normalize_path(&ns_path.join(raw_path));
+  if joined == ns_path {
+    return Err(TemplateError::Cache(format!("template path `{raw_path}` is empty within namespace `{ns}`")));
+  }
+  joined.starts_with(&ns_path).then_some((ns_path, joined)).ok_or_else(|| TemplateError::Cache(format!("template path `{raw_path}` escapes namespace `{ns}`")))
+}
+
+pub(crate) fn resolve_scoped_entry(scope: &Scoped<TemplateService>, raw_path: &str) -> Result<(PathBuf, Option<PathBuf>), TemplateError> {
+  match scope.resolve_intercept().namespace {
+    Some(ref ns) => resolve_scoped_path(ns, raw_path).map(|(ns_path, joined)| (joined, Some(ns_path))),
+    None => Ok((normalize_path(Path::new(raw_path)), None)),
+  }
+}
+
+impl CallableService for TemplateService {
+  type Input = TemplateRequest;
+  type Output = Result<TemplateResponse, TemplateError>;
+  fn invoke(&self, scope: &Scoped<Self>, input: Self::Input) -> Self::Output {
+    Self::call_with_cancel(scope, input, None)
+  }
+}
+
+pub fn template_component() -> Component {
+  template_component_with_config(TemplateConfig::default())
+}
+
+pub fn template_component_with_config(config: TemplateConfig) -> Component {
+  Component::new(move |ctx: CordisContext| -> Result<EffectOutput, CoreError> { Ok(EffectOutput::children(vec![ctx.provide(Arc::new(TemplateService::with_config(config.clone())))?])) })
+    .with_name(TEMPLATE_SERVICE_NAME)
+    .with_provide([TEMPLATE_SERVICE_NAME])
+}
