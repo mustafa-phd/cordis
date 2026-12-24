@@ -2703,3 +2703,191 @@ async fn streaming_mid_stream_cancellation_and_fuel_exhaustion_boundaries() {
   assert!(!fuel_rest.contains("<span>0</span>"), "fuel-exhausted deferred template must not emit live payload");
   assert!(fuel_saw_err || fuel_rest.contains("loading"), "expected deterministic error or fallback termination");
 }
+
+#[tokio::test]
+async fn mid_stream_cancel_flag_aborts_render_stream_and_render_to_string_async() {
+  use std::sync::atomic::AtomicBool;
+  use std::time::Duration;
+
+  use cordis_ssr::{RenderOptions, StreamingMode};
+  use futures_util::StreamExt;
+
+  struct DropSignal(Arc<AtomicBool>);
+  impl Drop for DropSignal {
+    fn drop(&mut self) {
+      self.0.store(true, Ordering::Release);
+    }
+  }
+
+  let tpl = compile("<main><slot name=\"first\"><p>loading-1</p></slot><slot name=\"second\"><p>loading-2</p></slot></main>");
+
+  // 1. `render_stream` (OutOfOrder): receive initial shell chunk, flip cancel flag mid-stream,
+  //    and verify prompt `VmErrorKind::Cancelled` termination without emitting remaining chunks.
+  {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let slot1_dropped = Arc::new(AtomicBool::new(false));
+    let slot2_dropped = Arc::new(AtomicBool::new(false));
+    let (tx1, rx1) = tokio::sync::oneshot::channel::<String>();
+    let (tx2, rx2) = tokio::sync::oneshot::channel::<String>();
+    let rx1_cell = Arc::new(std::sync::Mutex::new(Some(rx1)));
+    let rx2_cell = Arc::new(std::sync::Mutex::new(Some(rx2)));
+    let d1 = Arc::clone(&slot1_dropped);
+    let d2 = Arc::clone(&slot2_dropped);
+
+    let ctx = RenderContext::new()
+      .with_cancel_flag(Arc::clone(&cancel))
+      .with_async_slot("first", move || {
+        let rx = rx1_cell.lock().unwrap().take();
+        let guard = DropSignal(Arc::clone(&d1));
+        async move {
+          let _guard = guard;
+          match rx {
+            Some(r) => r.await.map_err(|_| TemplateError::Render("channel closed".into())),
+            None => Ok(String::new()),
+          }
+        }
+      })
+      .with_async_slot("second", move || {
+        let rx = rx2_cell.lock().unwrap().take();
+        let guard = DropSignal(Arc::clone(&d2));
+        async move {
+          let _guard = guard;
+          match rx {
+            Some(r) => r.await.map_err(|_| TemplateError::Render("channel closed".into())),
+            None => Ok(String::new()),
+          }
+        }
+      });
+
+    let mut stream = render_stream(&tpl, &HashMap::new(), &ctx).unwrap();
+    let first_chunk = tokio::time::timeout(Duration::from_secs(2), stream.next()).await.expect("initial shell chunk timed out").expect("expected initial shell chunk").unwrap();
+    assert!(first_chunk.contains("<main>") && first_chunk.contains("loading-1") && first_chunk.contains("loading-2"), "expected initial shell chunk with fallbacks, got `{first_chunk}`");
+
+    // Flip cancel flag mid-stream, then resolve both slots; neither live chunk may be emitted.
+    cancel.store(true, Ordering::Release);
+    let _ = tx1.send("<p>live-1</p>".into());
+    let _ = tx2.send("<p>live-2</p>".into());
+
+    let next_item = tokio::time::timeout(Duration::from_secs(2), stream.next()).await.expect("cancelled stream poll timed out").expect("expected cancellation error item");
+    let err = next_item.expect_err("expected Cancelled error after mid-stream cancel");
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }), "expected Cancelled error, got {err:?}");
+
+    // Stream must terminate cleanly with no remaining chunks after emitting Cancelled.
+    let trailing = tokio::time::timeout(Duration::from_secs(2), stream.next()).await.expect("post-cancel stream poll timed out");
+    assert!(trailing.is_none(), "expected stream to end after cancellation, got {trailing:?}");
+    assert!(slot1_dropped.load(Ordering::Acquire) && slot2_dropped.load(Ordering::Acquire), "mid-stream cancel must drop underlying pending async slot futures");
+  }
+
+  // 2. `render_stream` (InOrder): emit live chunk 1, flip cancel flag before chunk 2 resolves,
+  //    and verify prompt `VmErrorKind::Cancelled` without emitting chunk 2.
+  {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx2, rx2) = tokio::sync::oneshot::channel::<String>();
+    let rx2_cell = Arc::new(std::sync::Mutex::new(Some(rx2)));
+    let ctx = RenderContext::new()
+      .with_options(RenderOptions { streaming_mode: StreamingMode::InOrder, ..RenderOptions::default() })
+      .with_cancel_flag(Arc::clone(&cancel))
+      .with_async_slot("first", || async { Ok("<p>chunk-1</p>".to_owned()) })
+      .with_async_slot("second", move || {
+        let rx = rx2_cell.lock().unwrap().take();
+        async move {
+          match rx {
+            Some(r) => r.await.map_err(|_| TemplateError::Render("channel closed".into())),
+            None => Ok(String::new()),
+          }
+        }
+      });
+
+    let mut stream = render_stream(&tpl, &HashMap::new(), &ctx).unwrap();
+    let mut emitted = String::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+      while !emitted.contains("<p>chunk-1</p>") {
+        let chunk = stream.next().await.expect("expected chunk before cancel").unwrap();
+        emitted.push_str(&chunk);
+      }
+    })
+    .await
+    .expect("timed out waiting for chunk-1 in InOrder stream");
+    assert!(!emitted.contains("<p>chunk-2</p>"));
+
+    cancel.store(true, Ordering::Release);
+    let _ = tx2.send("<p>chunk-2</p>".into());
+
+    let next_item = tokio::time::timeout(Duration::from_secs(2), stream.next()).await.expect("cancelled InOrder stream poll timed out").expect("expected cancellation error item");
+    let err = next_item.expect_err("expected Cancelled error in InOrder stream");
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }), "expected Cancelled error, got {err:?}");
+    let trailing = tokio::time::timeout(Duration::from_secs(2), stream.next()).await.expect("post-cancel InOrder stream poll timed out");
+    assert!(trailing.is_none(), "expected InOrder stream to end after cancellation, got {trailing:?}");
+  }
+
+  // 3. `render_to_string_async`: concurrent task flips cancel flag once slot `first` starts rendering
+  //    (deterministic oneshot handshake, zero sleeps); verify Cancelled error, neither slot completes
+  //    past its await point, and pending slot futures are dropped.
+  {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let first_completed = Arc::new(AtomicUsize::new(0));
+    let second_completed = Arc::new(AtomicUsize::new(0));
+    let first_dropped = Arc::new(AtomicBool::new(false));
+    let second_dropped = Arc::new(AtomicBool::new(false));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel::<()>();
+    let (_never_tx, never_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_cell = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+    let proceed_cell = Arc::new(std::sync::Mutex::new(Some(proceed_rx)));
+    let never_cell = Arc::new(std::sync::Mutex::new(Some(never_rx)));
+    let fc = Arc::clone(&first_completed);
+    let sc = Arc::clone(&second_completed);
+    let fd = Arc::clone(&first_dropped);
+    let sd = Arc::clone(&second_dropped);
+
+    let ctx = RenderContext::new()
+      .with_cancel_flag(Arc::clone(&cancel))
+      .with_async_slot("first", move || {
+        let stx = started_cell.lock().unwrap().take();
+        let prx = proceed_cell.lock().unwrap().take();
+        let done = Arc::clone(&fc);
+        let guard = DropSignal(Arc::clone(&fd));
+        async move {
+          let _guard = guard;
+          if let Some(tx) = stx {
+            let _ = tx.send(());
+          }
+          if let Some(rx) = prx {
+            let _ = rx.await;
+          }
+          done.fetch_add(1, Ordering::Relaxed);
+          Ok("<p>first-live</p>".to_owned())
+        }
+      })
+      .with_async_slot("second", move || {
+        let nrx = never_cell.lock().unwrap().take();
+        let done = Arc::clone(&sc);
+        let guard = DropSignal(Arc::clone(&sd));
+        async move {
+          let _guard = guard;
+          if let Some(rx) = nrx {
+            let _ = rx.await;
+          }
+          done.fetch_add(1, Ordering::Relaxed);
+          Ok("<p>second-live</p>".to_owned())
+        }
+      });
+
+    let cancel_for_task = Arc::clone(&cancel);
+    let canceller = tokio::spawn(async move {
+      started_rx.await.expect("first slot must signal start");
+      cancel_for_task.store(true, Ordering::Release);
+      let _ = proceed_tx.send(());
+    });
+
+    let err = tokio::time::timeout(Duration::from_secs(2), render_to_string_async(&tpl, &HashMap::new(), &ctx))
+      .await
+      .expect("render_to_string_async must not hang when cancelled mid-render")
+      .expect_err("expected Cancelled error from render_to_string_async");
+    canceller.await.expect("canceller task panicked");
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }), "expected Cancelled error, got {err:?}");
+    assert_eq!(first_completed.load(Ordering::Relaxed), 0, "cancelled slot `first` must not resume past await boundary");
+    assert_eq!(second_completed.load(Ordering::Relaxed), 0, "cancelled slot `second` must not complete");
+    assert!(first_dropped.load(Ordering::Acquire) && second_dropped.load(Ordering::Acquire), "mid-render cancel must drop all pending async slot futures");
+  }
+}
