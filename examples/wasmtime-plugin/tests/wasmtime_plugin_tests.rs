@@ -4,10 +4,13 @@ use std::sync::Arc;
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
 use cordis_example_wasmtime_plugin::{
-  PluginRequest, PluginResponse, build_demo_config, create_demo_loader, parse_profile_args, resolve_compiled_plugin_wasm, resolve_guest_target_dir, run_plugin_demo, sign_plugin_with_ephemeral_key,
+  DemoCliArgs, DemoConfigMode, PluginRequest, PluginResponse, build_demo_config, build_demo_wire_config, create_demo_loader, parse_demo_args, parse_profile_args, resolve_compiled_plugin_wasm,
+  resolve_guest_target_dir, run_plugin_demo, run_plugin_demo_with_config, sign_plugin_with_ephemeral_key,
 };
+use cordis_package_wasm::wire::config::{MAX_CONFIG_DECODE_DEPTH, WireConfigValue};
 use cordis_package_wasm::{
-  CompileOptions, ComponentOptions, WasmHostError, WasmPluginLoader, WasmPluginObserver, WasmResourceProfile, WasmRpcService, WasmSource, WasmTrustPolicy, encode_postcard, wasm_signature_sidecar_path,
+  CompileOptions, ComponentOptions, WasmHostError, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceProfile, WasmRpcService, WasmSource, WasmTrustPolicy, encode_postcard,
+  wasm_signature_sidecar_path,
 };
 
 #[test]
@@ -20,6 +23,42 @@ fn parses_profile_cli_flags_and_rejects_invalid_values() {
   assert!(parse_profile_args(["--profile"]).is_err());
   assert!(parse_profile_args(["--profile", "unlimited"]).is_err());
   assert!(parse_profile_args(["--unknown"]).is_err());
+}
+
+#[test]
+fn parses_demo_cli_flags_for_profile_and_config_mode() {
+  assert_eq!(parse_demo_args::<[&str; 0], &str>([]).unwrap(), DemoCliArgs { profile: WasmResourceProfile::Standard, config_mode: DemoConfigMode::Raw });
+  assert_eq!(parse_demo_args(["--profile", "polyglot", "--config-mode", "wire"]).unwrap(), DemoCliArgs { profile: WasmResourceProfile::Polyglot, config_mode: DemoConfigMode::Wire });
+  assert_eq!(parse_demo_args(["--config-mode=empty"]).unwrap(), DemoCliArgs { profile: WasmResourceProfile::Standard, config_mode: DemoConfigMode::Empty });
+  assert!(parse_demo_args(["--config-mode"]).is_err());
+  assert!(parse_demo_args(["--config-mode", "json"]).is_err());
+  assert!(parse_demo_args(["--unknown"]).is_err());
+}
+
+#[tokio::test]
+async fn runs_compiled_wasm32_wasip2_guest_with_wire_config_value_and_empty_config() {
+  let (wire_reply, wire_rpc) = run_plugin_demo_with_config(WasmResourceProfile::Standard, build_demo_wire_config("Hola")).await.expect("wire config demo should succeed");
+  assert_eq!(wire_reply, PluginResponse { greeting: "Hola, Cordis!".to_owned(), count: 42, plugin: "cordis-example-wasm-plugin".to_owned() });
+  assert_eq!(wire_rpc, PluginResponse { greeting: "Hello from Wasmtime host, Wasmtime!".to_owned(), count: 10, plugin: "host-greeter-rpc".to_owned() });
+
+  let (empty_reply, empty_rpc) = run_plugin_demo_with_config(WasmResourceProfile::Standard, WasmPluginConfig::empty()).await.expect("empty config demo should succeed");
+  assert_eq!(empty_reply, PluginResponse { greeting: "Hello, Cordis!".to_owned(), count: 42, plugin: "cordis-example-wasm-plugin".to_owned() });
+  assert_eq!(empty_rpc, PluginResponse { greeting: "Hello from Wasmtime host, Wasmtime!".to_owned(), count: 10, plugin: "host-greeter-rpc".to_owned() });
+
+  // Trailing bytes after a valid WireConfigValue::Object must be rejected.
+  let mut trailing = build_demo_wire_config("Hola").into_bytes();
+  trailing.push(0x00);
+  let trailing_err = run_plugin_demo_with_config(WasmResourceProfile::Standard, WasmPluginConfig::from_raw(trailing)).await.expect_err("trailing bytes must be rejected");
+  assert!(trailing_err.to_string().contains("failed to activate"), "unexpected error: {trailing_err}");
+
+  // Nesting deeper than MAX_CONFIG_DECODE_DEPTH must be rejected.
+  let mut deep = WireConfigValue::Null;
+  for _ in 0..=MAX_CONFIG_DECODE_DEPTH {
+    deep = WireConfigValue::Array(vec![deep]);
+  }
+  let deep_cfg = WasmPluginConfig::from_value(&WireConfigValue::Object(vec![("deep".to_owned(), deep), ("greeting".to_owned(), WireConfigValue::String("Hola".to_owned()))])).unwrap();
+  let deep_err = run_plugin_demo_with_config(WasmResourceProfile::Standard, deep_cfg).await.expect_err("over-deep WireConfigValue must be rejected");
+  assert!(deep_err.to_string().contains("failed to activate"), "unexpected error: {deep_err}");
 }
 
 #[tokio::test]

@@ -13,6 +13,7 @@ from plugin.imports import host
 
 PLUGIN_NAME = "cordis-example-wasm-plugin-python"
 MAX_U32 = 0xFFFF_FFFF
+MAX_CONFIG_DECODE_DEPTH = 32
 
 
 @dataclass
@@ -104,7 +105,9 @@ def skip_varint_u64(data: bytes, offset: int) -> int:
     raise ValueError("malformed postcard i64 varint")
 
 
-def skip_wasm_config_value(data: bytes, offset: int) -> tuple[str | None, int]:
+def skip_wire_config_value(data: bytes, offset: int, depth: int) -> tuple[str | None, int]:
+    if depth > MAX_CONFIG_DECODE_DEPTH:
+        raise ValueError("postcard WireConfigValue exceeds max depth")
     tag, offset = decode_varint(data, offset)
     if tag == 0:
         return None, offset
@@ -126,7 +129,7 @@ def skip_wasm_config_value(data: bytes, offset: int) -> tuple[str | None, int]:
         if count > len(data) - offset:
             raise ValueError("invalid postcard config array")
         for _ in range(count):
-            _, offset = decode_varint(data, offset)
+            _, offset = skip_wire_config_value(data, offset, depth + 1)
         return None, offset
     if tag == 6:
         count, offset = decode_varint(data, offset)
@@ -134,28 +137,26 @@ def skip_wasm_config_value(data: bytes, offset: int) -> tuple[str | None, int]:
             raise ValueError("invalid postcard config object")
         for _ in range(count):
             _, offset = decode_postcard_str(data, offset)
-            _, offset = decode_varint(data, offset)
+            _, offset = skip_wire_config_value(data, offset, depth + 1)
         return None, offset
-    raise ValueError("unknown postcard WasmConfigValue tag")
+    raise ValueError("unknown postcard WireConfigValue tag")
 
 
-def decode_config_entries_greeting(data: bytes) -> str | None:
-    count, offset = decode_varint(data, 0)
-    if count > len(data) - offset:
-        raise ValueError("invalid postcard WasmConfigEntry count")
+def decode_wire_config_greeting(data: bytes) -> str | None:
+    tag, offset = decode_varint(data, 0)
+    if tag != 6:
+        raise ValueError("expected postcard WireConfigValue::Object")
+    count, offset = decode_varint(data, offset)
+    if count > (len(data) - offset) // 2:
+        raise ValueError("invalid postcard WireConfigValue::Object count")
     greeting: str | None = None
     for _ in range(count):
         key, offset = decode_postcard_str(data, offset)
-        val_str, offset = skip_wasm_config_value(data, offset)
-        node_count, offset = decode_varint(data, offset)
-        if node_count > len(data) - offset:
-            raise ValueError("invalid postcard WasmConfigEntry nodes")
-        for _ in range(node_count):
-            _, offset = skip_wasm_config_value(data, offset)
+        val_str, offset = skip_wire_config_value(data, offset, 1)
         if greeting is None and val_str is not None and key == "greeting":
             greeting = val_str
     if offset != len(data):
-        raise ValueError("trailing bytes in postcard WasmConfigEntry list")
+        raise ValueError("trailing bytes in postcard WireConfigValue")
     return greeting
 
 
@@ -168,7 +169,7 @@ class Guest(plugin.exports.Guest):
         if config:
             raw_greeting: str | None = None
             try:
-                raw_greeting = decode_config_entries_greeting(config)
+                raw_greeting = decode_wire_config_greeting(config)
             except (ValueError, UnicodeDecodeError):
                 try:
                     fallback, end = decode_postcard_str(config, 0)

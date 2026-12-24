@@ -16,7 +16,10 @@ import (
 	"cordis-example-wasm-plugin-go/internal/gen/cordis/plugin/host"
 )
 
-const pluginName = "cordis-example-wasm-plugin-go"
+const (
+	pluginName           = "cordis-example-wasm-plugin-go"
+	maxConfigDecodeDepth = 32
+)
 
 var configuredGreeting = "Hello"
 
@@ -79,7 +82,10 @@ func readPostcardU32(src []byte) (uint32, []byte, error) {
 	return uint32(v), src[read:], nil
 }
 
-func skipWasmConfigValue(src []byte) (string, bool, []byte, error) {
+func skipWireConfigValue(src []byte, depth int) (string, bool, []byte, error) {
+	if depth > maxConfigDecodeDepth {
+		return "", false, nil, errors.New("postcard WireConfigValue exceeds max depth")
+	}
 	tag, rest, err := readPostcardU32(src)
 	if err != nil {
 		return "", false, nil, err
@@ -115,7 +121,7 @@ func skipWasmConfigValue(src []byte) (string, bool, []byte, error) {
 			return "", false, nil, errors.New("invalid postcard config array")
 		}
 		for i := uint32(0); i < count; i++ {
-			_, next, err = readPostcardU32(next)
+			_, _, next, err = skipWireConfigValue(next, depth+1)
 			if err != nil {
 				return "", false, nil, err
 			}
@@ -131,21 +137,25 @@ func skipWasmConfigValue(src []byte) (string, bool, []byte, error) {
 			if err != nil {
 				return "", false, nil, err
 			}
-			_, next, err = readPostcardU32(next)
+			_, _, next, err = skipWireConfigValue(next, depth+1)
 			if err != nil {
 				return "", false, nil, err
 			}
 		}
 		return "", false, next, nil
 	default:
-		return "", false, nil, errors.New("unknown postcard WasmConfigValue tag")
+		return "", false, nil, errors.New("unknown postcard WireConfigValue tag")
 	}
 }
 
-func decodeConfigEntriesGreeting(src []byte) (string, bool, error) {
-	count, rest, err := readPostcardU32(src)
-	if err != nil || uint64(count) > uint64(len(rest)) {
-		return "", false, errors.New("invalid postcard WasmConfigEntry count")
+func decodeWireConfigGreeting(src []byte) (string, bool, error) {
+	tag, rest, err := readPostcardU32(src)
+	if err != nil || tag != 6 {
+		return "", false, errors.New("expected postcard WireConfigValue::Object")
+	}
+	count, rest, err := readPostcardU32(rest)
+	if err != nil || uint64(count) > uint64(len(rest))/2 {
+		return "", false, errors.New("invalid postcard WireConfigValue::Object count")
 	}
 	greeting := ""
 	found := false
@@ -157,20 +167,9 @@ func decodeConfigEntriesGreeting(src []byte) (string, bool, error) {
 		}
 		var valStr string
 		var isStr bool
-		valStr, isStr, rest, err = skipWasmConfigValue(rest)
+		valStr, isStr, rest, err = skipWireConfigValue(rest, 1)
 		if err != nil {
 			return "", false, err
-		}
-		var nodeCount uint32
-		nodeCount, rest, err = readPostcardU32(rest)
-		if err != nil || uint64(nodeCount) > uint64(len(rest)) {
-			return "", false, errors.New("invalid postcard WasmConfigEntry nodes")
-		}
-		for j := uint32(0); j < nodeCount; j++ {
-			_, _, rest, err = skipWasmConfigValue(rest)
-			if err != nil {
-				return "", false, err
-			}
 		}
 		if !found && isStr && key == "greeting" {
 			greeting = valStr
@@ -178,7 +177,7 @@ func decodeConfigEntriesGreeting(src []byte) (string, bool, error) {
 		}
 	}
 	if len(rest) != 0 {
-		return "", false, errors.New("trailing bytes in postcard WasmConfigEntry list")
+		return "", false, errors.New("trailing bytes in postcard WireConfigValue")
 	}
 	return greeting, found, nil
 }
@@ -188,7 +187,7 @@ func init() {
 		configuredGreeting = "Hello"
 		raw := config.Slice()
 		if len(raw) > 0 {
-			if greeting, found, err := decodeConfigEntriesGreeting(raw); err == nil {
+			if greeting, found, err := decodeWireConfigGreeting(raw); err == nil {
 				if found {
 					if trimmed := strings.TrimSpace(greeting); trimmed != "" {
 						configuredGreeting = trimmed
