@@ -94,7 +94,7 @@ mod hash_core {
   items! {
     pub(crate) fn to_arr<const N: usize>(slice: &[u8], kind: &'static str) -> Result<[u8; N], IntegrityError> { slice.try_into().map_err(|_| IntegrityError::InvalidLength { kind, expected: N, actual: slice.len() }) }
     #[cfg(any(feature = "ledger", feature = "pqc"))] pub(crate) fn ser_err(e: impl fmt::Display) -> IntegrityError { IntegrityError::Serialization(e.to_string()) }
-    #[cfg(any(feature = "ledger", feature = "pqc"))] pub(crate) fn check_version(actual: u16, expected: u16, label: &str) -> Result<(), IntegrityError> {
+    #[cfg(feature = "pqc")] pub(crate) fn check_version(actual: u16, expected: u16, label: &str) -> Result<(), IntegrityError> {
       (actual == expected).then_some(()).ok_or_else(|| IntegrityError::Serialization(alloc::format!("unsupported {label} version {actual} (expected {expected})")))
     }
     #[inline] pub fn blake3_hash(d: &[u8]) -> Blake3Hash { Blake3Hash(*blake3::hash(d).as_bytes()) }
@@ -355,17 +355,40 @@ pub mod ledger {
   use serde::{Deserialize, Serialize};
 
   pub const DEFAULT_LEDGER_MAX_ENTRIES: usize = 65_536;
-  const DEFAULT_LEDGER_MAX_BYTES: usize = 16 * 1024 * 1024;
-  const DEFAULT_LEDGER_MAX_KIND_BYTES: usize = 1024;
+  pub const DEFAULT_LEDGER_MAX_BYTES: usize = 16 * 1024 * 1024;
+  pub const DEFAULT_LEDGER_MAX_KIND_BYTES: usize = 1024;
   const LEDGER_DOMAIN: &[u8] = b"cordis:integrity:ledger:v1\0";
 
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub struct LedgerLimits {
+    pub max_entries: usize,
+    pub max_bytes: usize,
+    pub max_kind_bytes: usize,
+  }
+  impl Default for LedgerLimits {
+    fn default() -> Self {
+      Self { max_entries: DEFAULT_LEDGER_MAX_ENTRIES, max_bytes: DEFAULT_LEDGER_MAX_BYTES, max_kind_bytes: DEFAULT_LEDGER_MAX_KIND_BYTES }
+    }
+  }
+  impl LedgerLimits {
+    fn normalized(self) -> Self {
+      Self { max_entries: self.max_entries.max(1), ..self }
+    }
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
   pub struct LedgerEntry {
     pub seq: u64,
     pub prev_hash: Blake3Hash,
     pub payload_hash: Blake3Hash,
     pub kind: String,
     pub entry_hash: Blake3Hash,
+  }
+  impl<'de> Deserialize<'de> for LedgerEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+      let err = Cell::new(None);
+      EntrySeed(LedgerDecodeCtx { limits: LedgerLimits::default(), err: &err }).deserialize(d)
+    }
   }
   impl LedgerEntry {
     fn compute_entry_hash(seq: u64, prev: &Blake3Hash, payload: &Blake3Hash, kind: &str) -> Blake3Hash {
@@ -376,12 +399,11 @@ pub mod ledger {
   }
 
   #[derive(Clone, Copy)]
-  struct LedgerLimits<'a> {
-    max_entries: usize,
-    max_kind_bytes: usize,
+  struct LedgerDecodeCtx<'a> {
+    limits: LedgerLimits,
     err: &'a Cell<Option<IntegrityError>>,
   }
-  impl LedgerLimits<'_> {
+  impl LedgerDecodeCtx<'_> {
     fn fail<E: de::Error>(&self, kind: &'static str, limit: usize, actual: usize) -> E {
       let err = IntegrityError::LimitExceeded { kind, limit, actual };
       let msg = err.to_string();
@@ -392,7 +414,7 @@ pub mod ledger {
 
   macro_rules! ledger_seed {
     ($name:ident => $val:ty, |$s:ident, $d:ident| $de:expr, |$sf:ident, $f:ident| $exp:expr, { $($body:tt)* }) => {
-      struct $name<'a>(LedgerLimits<'a>);
+      struct $name<'a>(LedgerDecodeCtx<'a>);
       impl<'de> DeserializeSeed<'de> for $name<'_> {
         type Value = $val;
         fn deserialize<D: serde::Deserializer<'de>>(self, $d: D) -> Result<Self::Value, D::Error> { let $s = self; $de }
@@ -405,9 +427,9 @@ pub mod ledger {
     };
   }
 
-  ledger_seed!(KindSeed => String, |s, d| d.deserialize_str(s), |s, f| write!(f, "ledger entry kind string (max {} bytes)", s.0.max_kind_bytes), {
+  ledger_seed!(KindSeed => String, |s, d| d.deserialize_str(s), |s, f| write!(f, "ledger entry kind string (max {} bytes)", s.0.limits.max_kind_bytes), {
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-      if v.len() > self.0.max_kind_bytes { return Err(self.0.fail("ledger entry kind bytes", self.0.max_kind_bytes, v.len())); }
+      if v.len() > self.0.limits.max_kind_bytes { return Err(self.0.fail("ledger entry kind bytes", self.0.limits.max_kind_bytes, v.len())); }
       Ok(v.to_owned())
     }
   });
@@ -444,13 +466,13 @@ pub mod ledger {
     }
   });
 
-  ledger_seed!(EntriesSeed => VecDeque<LedgerEntry>, |s, d| d.deserialize_seq(s), |s, f| write!(f, "a sequence of at most {} ledger entries", s.0.max_entries), {
+  ledger_seed!(EntriesSeed => VecDeque<LedgerEntry>, |s, d| d.deserialize_seq(s), |s, f| write!(f, "a sequence of at most {} ledger entries", s.0.limits.max_entries), {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
       let mut entries = VecDeque::new();
       while let Some(entry) = seq.next_element_seed(EntrySeed(self.0))? {
-        if entries.len() >= self.0.max_entries {
+        if entries.len() >= self.0.limits.max_entries {
           let actual = entries.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0));
-          return Err(self.0.fail("ledger entries", self.0.max_entries, actual));
+          return Err(self.0.fail("ledger entries", self.0.limits.max_entries, actual));
         }
         entries.push_back(entry);
       }
@@ -470,30 +492,31 @@ pub mod ledger {
 
   pub struct IntegrityLedger {
     entries: VecDeque<LedgerEntry>,
-    max_entries: usize,
+    limits: LedgerLimits,
     evicted_count: u64,
     anchor_prev_hash: Blake3Hash,
     verified: AtomicBool,
   }
 
   items! {
-    impl Default for IntegrityLedger { fn default() -> Self { Self::with_max_entries(DEFAULT_LEDGER_MAX_ENTRIES) } }
+    impl Default for IntegrityLedger { fn default() -> Self { Self::with_limits(LedgerLimits::default()) } }
     impl Clone for IntegrityLedger {
-      fn clone(&self) -> Self { Self { entries: self.entries.clone(), max_entries: self.max_entries, evicted_count: self.evicted_count, anchor_prev_hash: self.anchor_prev_hash, verified: AtomicBool::new(self.verified.load(Ordering::Acquire)) } }
+      fn clone(&self) -> Self { Self { entries: self.entries.clone(), limits: self.limits, evicted_count: self.evicted_count, anchor_prev_hash: self.anchor_prev_hash, verified: AtomicBool::new(self.verified.load(Ordering::Acquire)) } }
     }
     impl PartialEq for IntegrityLedger { fn eq(&self, o: &Self) -> bool { self.evicted_count == o.evicted_count && self.anchor_prev_hash == o.anchor_prev_hash && self.entries == o.entries } }
     impl Eq for IntegrityLedger {}
     impl fmt::Debug for IntegrityLedger {
       fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IntegrityLedger").field("entries", &self.entries).field("max_entries", &self.max_entries).field("evicted_count", &self.evicted_count).field("anchor_prev_hash", &self.anchor_prev_hash).finish()
+        f.debug_struct("IntegrityLedger").field("entries", &self.entries).field("limits", &self.limits).field("evicted_count", &self.evicted_count).field("anchor_prev_hash", &self.anchor_prev_hash).finish()
       }
     }
     impl Serialize for IntegrityLedger { fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { (&self.evicted_count, &self.anchor_prev_hash, &self.entries).serialize(s) } }
     impl<'de> Deserialize<'de> for IntegrityLedger {
       fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let err = Cell::new(None);
-        let (evicted, anchor, entries) = WireSeed(LedgerLimits { max_entries: DEFAULT_LEDGER_MAX_ENTRIES, max_kind_bytes: DEFAULT_LEDGER_MAX_KIND_BYTES, err: &err }).deserialize(d)?;
-        Ok(Self::from_wire(evicted, anchor, entries, DEFAULT_LEDGER_MAX_ENTRIES))
+        let limits = LedgerLimits::default();
+        let (evicted, anchor, entries) = WireSeed(LedgerDecodeCtx { limits, err: &err }).deserialize(d)?;
+        Ok(Self::from_wire(evicted, anchor, entries, limits))
       }
     }
   }
@@ -501,9 +524,17 @@ pub mod ledger {
   impl IntegrityLedger {
     items! {
       pub fn new() -> Self { Self::default() }
-      pub fn with_max_entries(max_entries: usize) -> Self { Self { entries: VecDeque::new(), max_entries: max_entries.max(1), evicted_count: 0, anchor_prev_hash: Blake3Hash::ZERO, verified: AtomicBool::new(true) } }
-      fn from_wire(evicted_count: u64, anchor_prev_hash: Blake3Hash, entries: VecDeque<LedgerEntry>, max_entries: usize) -> Self { Self { entries, max_entries: max_entries.max(1), evicted_count, anchor_prev_hash, verified: AtomicBool::new(false) } }
-      pub fn max_entries(&self) -> usize { self.max_entries }
+      pub fn with_max_entries(max_entries: usize) -> Self {
+        Self::with_limits(LedgerLimits { max_entries: max_entries.clamp(1, DEFAULT_LEDGER_MAX_ENTRIES), ..LedgerLimits::default() })
+      }
+      pub fn with_limits(limits: LedgerLimits) -> Self {
+        Self { entries: VecDeque::new(), limits: limits.normalized(), evicted_count: 0, anchor_prev_hash: Blake3Hash::ZERO, verified: AtomicBool::new(true) }
+      }
+      fn from_wire(evicted_count: u64, anchor_prev_hash: Blake3Hash, entries: VecDeque<LedgerEntry>, limits: LedgerLimits) -> Self {
+        Self { entries, limits: limits.normalized(), evicted_count, anchor_prev_hash, verified: AtomicBool::new(false) }
+      }
+      pub fn limits(&self) -> LedgerLimits { self.limits }
+      pub fn max_entries(&self) -> usize { self.limits.max_entries }
       pub fn evicted_count(&self) -> u64 { self.evicted_count }
       pub fn anchor_prev_hash(&self) -> Blake3Hash { self.anchor_prev_hash }
       pub fn total_count(&self) -> u64 { self.evicted_count.saturating_add(self.entries.len() as u64) }
@@ -513,24 +544,68 @@ pub mod ledger {
       pub fn as_slices(&self) -> (&[LedgerEntry], &[LedgerEntry]) { self.entries.as_slices() }
       pub fn len(&self) -> usize { self.entries.len() }
       pub fn is_empty(&self) -> bool { self.entries.is_empty() }
-      pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> { encode_postcard(self).map_err(ser_err) }
-      pub fn append_postcard<T: Serialize>(&mut self, kind: impl Into<String>, payload: &T) -> Result<&LedgerEntry, IntegrityError> { Ok(self.append(kind, blake3_hash(&encode_postcard(payload).map_err(ser_err)?))) }
+    }
+
+    pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
+      if self.entries.len() > self.limits.max_entries {
+        return Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: self.limits.max_entries, actual: self.entries.len() });
+      }
+      for entry in &self.entries {
+        if entry.kind.len() > self.limits.max_kind_bytes {
+          return Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: self.limits.max_kind_bytes, actual: entry.kind.len() });
+        }
+      }
+      let bytes = encode_postcard(self).map_err(ser_err)?;
+      if bytes.len() > self.limits.max_bytes {
+        return Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit: self.limits.max_bytes, actual: bytes.len() });
+      }
+      Ok(bytes)
+    }
+
+    pub fn append_postcard<T: Serialize>(&mut self, kind: impl Into<String>, payload: &T) -> Result<&LedgerEntry, IntegrityError> {
+      let kind = kind.into();
+      if kind.len() > self.limits.max_kind_bytes {
+        return Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: self.limits.max_kind_bytes, actual: kind.len() });
+      }
+      let payload_hash = blake3_hash(&encode_postcard(payload).map_err(ser_err)?);
+      Ok(self.push_entry(kind, payload_hash))
     }
 
     pub fn from_postcard_verified(bytes: &[u8]) -> Result<Self, IntegrityError> {
+      Self::from_postcard_verified_with_limits(bytes, LedgerLimits::default())
+    }
+
+    pub fn from_postcard_verified_with_limits(bytes: &[u8], limits: LedgerLimits) -> Result<Self, IntegrityError> {
+      let limits = limits.normalized();
       let err = Cell::new(None);
-      let seed = WireSeed(LedgerLimits { max_entries: DEFAULT_LEDGER_MAX_ENTRIES, max_kind_bytes: DEFAULT_LEDGER_MAX_KIND_BYTES, err: &err });
+      let seed = WireSeed(LedgerDecodeCtx { limits, err: &err });
       let (evicted, anchor, entries) =
-        decode_postcard_seed_with_limits(bytes, DEFAULT_LEDGER_MAX_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, seed).map_err(|e| err.take().unwrap_or_else(|| map_decode_err(e, "ledger bytes", "ledger")))?;
-      let ledger = Self::from_wire(evicted, anchor, entries, DEFAULT_LEDGER_MAX_ENTRIES);
+        decode_postcard_seed_with_limits(bytes, limits.max_bytes, DEFAULT_MAX_POSTCARD_DEPTH, seed).map_err(|e| err.take().unwrap_or_else(|| map_decode_err(e, "ledger bytes", "ledger")))?;
+      let ledger = Self::from_wire(evicted, anchor, entries, limits);
       ledger.verify()?;
       Ok(ledger)
     }
 
+    pub fn try_append(&mut self, kind: impl Into<String>, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {
+      let kind = kind.into();
+      if kind.len() > self.limits.max_kind_bytes {
+        return Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: self.limits.max_kind_bytes, actual: kind.len() });
+      }
+      Ok(self.push_entry(kind, payload_hash))
+    }
+
     pub fn append(&mut self, kind: impl Into<String>, payload_hash: Blake3Hash) -> &LedgerEntry {
-      let (seq, prev_hash, kind) = (self.total_count(), self.head(), kind.into());
+      let mut kind = kind.into();
+      if kind.len() > self.limits.max_kind_bytes {
+        kind.truncate(kind.floor_char_boundary(self.limits.max_kind_bytes));
+      }
+      self.push_entry(kind, payload_hash)
+    }
+
+    fn push_entry(&mut self, kind: String, payload_hash: Blake3Hash) -> &LedgerEntry {
+      let (seq, prev_hash) = (self.total_count(), self.head());
       let entry_hash = LedgerEntry::compute_entry_hash(seq, &prev_hash, &payload_hash, &kind);
-      if self.entries.len() >= self.max_entries
+      if self.entries.len() >= self.limits.max_entries
         && let Some(evicted) = self.entries.pop_front()
       {
         self.evicted_count = self.evicted_count.saturating_add(1);
@@ -827,36 +902,111 @@ pub mod pqc {
   impl TrustStore {
     pub const DEFAULT_MAX_TRUST_STORE_FILE_BYTES: usize = 64 * 1024;
     pub const DEFAULT_MAX_TRUST_STORE_DIR_FILES: usize = 256;
+    pub const DEFAULT_MAX_TRUST_STORE_KEYS: usize = 1024;
+    pub const DEFAULT_MAX_TRUST_STORE_REVOKED: usize = 4096;
 
     items! {
       pub fn new() -> Self { Self::default() }
       pub fn with_key(mut self, pk: MlDsa65PublicKey) -> Self { let _ = self.insert(pk); self }
       pub fn remove(&mut self, id: &Blake3Hash) -> Option<MlDsa65PublicKey> { self.keys.remove(id) }
-      pub fn revoke(&mut self, id: Blake3Hash) -> bool { self.keys.remove(&id); self.revoked.insert(id) }
+      pub fn revoke(&mut self, id: Blake3Hash) -> bool { self.try_revoke(id).unwrap_or(false) }
       pub fn get(&self, id: &Blake3Hash) -> Option<&MlDsa65PublicKey> { (!self.revoked.contains(id)).then(|| self.keys.get(id)).flatten() }
       pub fn resolve_key(&self, id: &Blake3Hash) -> Result<&MlDsa65PublicKey, IntegrityError> { if self.is_revoked(id) { Err(IntegrityError::RevokedKey(*id)) } else { self.get(id).ok_or(IntegrityError::UntrustedKey(*id)) } }
       pub fn contains(&self, id: &Blake3Hash) -> bool { !self.revoked.contains(id) && self.keys.contains_key(id) }
       pub fn is_revoked(&self, id: &Blake3Hash) -> bool { self.revoked.contains(id) }
       pub fn len(&self) -> usize { self.keys.len() }
       pub fn is_empty(&self) -> bool { self.keys.is_empty() }
-      pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> { encode_postcard(self).map_err(ser_err) }
-      pub fn insert(&mut self, pk: MlDsa65PublicKey) -> Result<Blake3Hash, IntegrityError> {
-        let id = pk.key_id();
-        if self.revoked.contains(&id) { return Err(IntegrityError::InvalidKey(format!("cannot insert revoked ML-DSA-65 key {id}"))); }
-        self.keys.insert(id, pk);
-        Ok(id)
+    }
+
+    pub fn try_revoke(&mut self, id: Blake3Hash) -> Result<bool, IntegrityError> {
+      self.keys.remove(&id);
+      if self.revoked.contains(&id) {
+        return Ok(false);
       }
-      pub fn extend_from(&mut self, other: Self) {
-        for id in other.revoked { self.revoke(id); }
-        for (id, pk) in other.keys { if !self.revoked.contains(&id) { self.keys.insert(id, pk); } }
+      if self.revoked.len() >= Self::DEFAULT_MAX_TRUST_STORE_REVOKED {
+        return Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: Self::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: self.revoked.len().saturating_add(1) });
       }
-      /// Decodes a full `TrustStore` bundle (with revocations), a single postcard-encoded `MlDsa65PublicKey`, or raw `ML_DSA_65_PUBLIC_KEY_LEN` bytes.
-      pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
-        decode_postcard::<Self>(bytes).or_else(|_| {
-          let pk = decode_postcard::<MlDsa65PublicKey>(bytes).ok().or_else(|| MlDsa65PublicKey::try_from_slice(bytes).ok())
-            .ok_or_else(|| IntegrityError::Serialization("failed to decode ML-DSA-65 public key or trust bundle".into()))?;
-          Ok(Self::new().with_key(pk))
-        })
+      Ok(self.revoked.insert(id))
+    }
+
+    pub fn insert(&mut self, pk: MlDsa65PublicKey) -> Result<Blake3Hash, IntegrityError> {
+      let id = pk.key_id();
+      if self.revoked.contains(&id) {
+        return Err(IntegrityError::InvalidKey(format!("cannot insert revoked ML-DSA-65 key {id}")));
+      }
+      if !self.keys.contains_key(&id) && self.keys.len() >= Self::DEFAULT_MAX_TRUST_STORE_KEYS {
+        return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: Self::DEFAULT_MAX_TRUST_STORE_KEYS, actual: self.keys.len().saturating_add(1) });
+      }
+      self.keys.insert(id, pk);
+      Ok(id)
+    }
+
+    pub fn try_extend_from(&mut self, other: Self) -> Result<(), IntegrityError> {
+      let new_revoked = other.revoked.iter().filter(|id| !self.revoked.contains(*id)).count();
+      let total_revoked = self.revoked.len().saturating_add(new_revoked);
+      if total_revoked > Self::DEFAULT_MAX_TRUST_STORE_REVOKED {
+        return Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: Self::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: total_revoked });
+      }
+      let remaining_keys = self.keys.keys().filter(|id| !other.revoked.contains(*id)).count();
+      let new_keys = other.keys.keys().filter(|id| !self.revoked.contains(*id) && !other.revoked.contains(*id) && !self.keys.contains_key(*id)).count();
+      let total_keys = remaining_keys.saturating_add(new_keys);
+      if total_keys > Self::DEFAULT_MAX_TRUST_STORE_KEYS {
+        return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: Self::DEFAULT_MAX_TRUST_STORE_KEYS, actual: total_keys });
+      }
+      for id in other.revoked {
+        self.keys.remove(&id);
+        self.revoked.insert(id);
+      }
+      for (id, pk) in other.keys {
+        if !self.revoked.contains(&id) {
+          self.keys.insert(id, pk);
+        }
+      }
+      Ok(())
+    }
+
+    pub fn extend_from(&mut self, other: Self) {
+      for id in other.revoked {
+        self.revoke(id);
+      }
+      for (id, pk) in other.keys {
+        if !self.revoked.contains(&id) {
+          let _ = self.insert(pk);
+        }
+      }
+    }
+
+    pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
+      if self.keys.len() > Self::DEFAULT_MAX_TRUST_STORE_KEYS {
+        return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: Self::DEFAULT_MAX_TRUST_STORE_KEYS, actual: self.keys.len() });
+      }
+      if self.revoked.len() > Self::DEFAULT_MAX_TRUST_STORE_REVOKED {
+        return Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: Self::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: self.revoked.len() });
+      }
+      let bytes = encode_postcard(self).map_err(ser_err)?;
+      if bytes.len() > DEFAULT_MAX_POSTCARD_BYTES {
+        return Err(IntegrityError::LimitExceeded { kind: "trust store bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: bytes.len() });
+      }
+      Ok(bytes)
+    }
+
+    /// Decodes a full `TrustStore` bundle (with revocations), a single postcard-encoded `MlDsa65PublicKey`, or raw `ML_DSA_65_PUBLIC_KEY_LEN` bytes.
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
+      if bytes.len() > DEFAULT_MAX_POSTCARD_BYTES {
+        return Err(IntegrityError::LimitExceeded { kind: "trust store bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: bytes.len() });
+      }
+      let err = Cell::new(None);
+      match decode_postcard_seed_with_limits(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, TrustStoreWireSeed(&err)) {
+        Ok(store) => Ok(store),
+        Err(_) => {
+          if let Some(pk) = decode_postcard::<MlDsa65PublicKey>(bytes).ok().or_else(|| MlDsa65PublicKey::try_from_slice(bytes).ok()) {
+            return Ok(Self::new().with_key(pk));
+          }
+          if let Some(limit_err) = err.take() {
+            return Err(limit_err);
+          }
+          Err(IntegrityError::Serialization("failed to decode ML-DSA-65 public key or trust bundle".into()))
+        }
       }
     }
 
@@ -940,28 +1090,92 @@ pub mod pqc {
       for name in names {
         let p = path.join(&name);
         let file = open_file_nofollow_in_dir(&cap_dir, std::path::Path::new(&name), SafeOpenOptions::read_only()).map_err(|e| io_err(&p, &e))?;
-        store.extend_from(Self::from_postcard(&read_bounded(file, &p)?)?);
+        store.try_extend_from(Self::from_postcard(&read_bounded(file, &p)?)?)?;
       }
       Ok(store)
     }
   }
 
-  items! {
-    impl Serialize for TrustStore {
-      fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut pairs: Vec<_> = self.keys.iter().collect(); pairs.sort_unstable_by_key(|(id, _)| **id);
-        let keys: Vec<&MlDsa65PublicKey> = pairs.into_iter().map(|(_, pk)| pk).collect();
-        let mut revoked: Vec<Blake3Hash> = self.revoked.iter().copied().collect(); revoked.sort_unstable();
-        (&keys, &revoked).serialize(s)
-      }
+  struct BoundedSeqSeed<'a, T> {
+    max: usize,
+    kind: &'static str,
+    err: &'a Cell<Option<IntegrityError>>,
+    _m: PhantomData<T>,
+  }
+  impl<T> BoundedSeqSeed<'_, T> {
+    fn fail<E: de::Error>(&self, actual: usize) -> E {
+      let err = IntegrityError::LimitExceeded { kind: self.kind, limit: self.max, actual };
+      let msg = err.to_string();
+      self.err.set(Some(err));
+      E::custom(msg)
     }
-    impl<'de> Deserialize<'de> for TrustStore {
-      fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let (wire_keys, wire_revoked) = <(Vec<MlDsa65PublicKey>, Vec<Blake3Hash>)>::deserialize(d)?;
-        let revoked: HashSet<_> = wire_revoked.into_iter().collect();
-        let keys = wire_keys.into_iter().filter_map(|pk| (!revoked.contains(&pk.key_id())).then(|| (pk.key_id(), pk))).collect();
-        Ok(Self { keys, revoked })
+  }
+  impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for BoundedSeqSeed<'_, T> {
+    type Value = Vec<T>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+      d.deserialize_seq(self)
+    }
+  }
+  impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedSeqSeed<'_, T> {
+    type Value = Vec<T>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      write!(f, "a sequence of at most {} {}", self.max, self.kind)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+      if let Some(hint) = seq.size_hint()
+        && hint > self.max
+      {
+        return Err(self.fail(hint));
       }
+      let mut out = Vec::new();
+      while let Some(item) = seq.next_element()? {
+        if out.len() >= self.max {
+          let actual = out.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0));
+          return Err(self.fail(actual));
+        }
+        out.push(item);
+      }
+      Ok(out)
+    }
+  }
+
+  struct TrustStoreWireSeed<'a>(&'a Cell<Option<IntegrityError>>);
+  impl<'de> DeserializeSeed<'de> for TrustStoreWireSeed<'_> {
+    type Value = TrustStore;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+      d.deserialize_tuple(2, self)
+    }
+  }
+  impl<'de> Visitor<'de> for TrustStoreWireSeed<'_> {
+    type Value = TrustStore;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str("TrustStore wire tuple (keys, revoked)")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+      let keys_seed = BoundedSeqSeed::<MlDsa65PublicKey> { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: self.0, _m: PhantomData };
+      let revoked_seed = BoundedSeqSeed::<Blake3Hash> { max: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, kind: "trust store revocations", err: self.0, _m: PhantomData };
+      let wire_keys = seq.next_element_seed(keys_seed)?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
+      let wire_revoked = seq.next_element_seed(revoked_seed)?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
+      let revoked: HashSet<_> = wire_revoked.into_iter().collect();
+      let keys = wire_keys.into_iter().filter_map(|pk| (!revoked.contains(&pk.key_id())).then(|| (pk.key_id(), pk))).collect();
+      Ok(TrustStore { keys, revoked })
+    }
+  }
+
+  impl Serialize for TrustStore {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+      let mut pairs: Vec<_> = self.keys.iter().collect();
+      pairs.sort_unstable_by_key(|(id, _)| **id);
+      let keys: Vec<&MlDsa65PublicKey> = pairs.into_iter().map(|(_, pk)| pk).collect();
+      let mut revoked: Vec<Blake3Hash> = self.revoked.iter().copied().collect();
+      revoked.sort_unstable();
+      (&keys, &revoked).serialize(s)
+    }
+  }
+  impl<'de> Deserialize<'de> for TrustStore {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+      let err = Cell::new(None);
+      TrustStoreWireSeed(&err).deserialize(d)
     }
   }
 
