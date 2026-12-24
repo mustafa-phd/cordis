@@ -241,6 +241,9 @@ async fn template_watcher_invalidates_normalized_absolute_and_relative_paths() {
     async move {
       tokio::time::timeout(Duration::from_secs(5), async {
         loop {
+          let notified = inv_notify.notified();
+          tokio::pin!(notified);
+          notified.as_mut().enable();
           let gone = {
             let c = cache.read().unwrap();
             c.get_by_path("sub/page.cordis").is_none() && c.get_by_path(&canonical_file).is_none()
@@ -248,7 +251,7 @@ async fn template_watcher_invalidates_normalized_absolute_and_relative_paths() {
           if gone {
             break;
           }
-          inv_notify.notified().await;
+          notified.await;
         }
       })
       .await
@@ -1019,6 +1022,9 @@ async fn template_watcher_canonicalizes_symlink_root_and_scopes_overflow_evictio
   std::fs::write(&canonical_file, "<p>v2</p>").unwrap();
   tokio::time::timeout(Duration::from_secs(5), async {
     loop {
+      let notified = inv_notify.notified();
+      tokio::pin!(notified);
+      notified.as_mut().enable();
       let gone = {
         let c = cache.read().unwrap();
         c.get_by_path("sub/page.cordis").is_none() && c.get_by_path(&symlink_file).is_none() && c.get_by_path(&canonical_file).is_none()
@@ -1026,7 +1032,7 @@ async fn template_watcher_canonicalizes_symlink_root_and_scopes_overflow_evictio
       if gone {
         break;
       }
-      inv_notify.notified().await;
+      notified.await;
     }
   })
   .await
@@ -2347,6 +2353,9 @@ async fn template_watcher_percent_decodes_virtual_urls_and_prioritizes_root_over
   fs.write_file(file_url, "<p>v2</p>").await.unwrap();
   tokio::time::timeout(Duration::from_secs(3), async {
     loop {
+      let notified = notify.notified();
+      tokio::pin!(notified);
+      notified.as_mut().enable();
       let gone = {
         let c = cache.read().unwrap();
         c.get_by_path("/my site/nested dir/café.cordis").is_none() && c.get_by_path("nested dir/café.cordis").is_none()
@@ -2354,7 +2363,7 @@ async fn template_watcher_percent_decodes_virtual_urls_and_prioritizes_root_over
       if gone {
         break;
       }
-      notify.notified().await;
+      notified.await;
     }
   })
   .await
@@ -2366,6 +2375,9 @@ async fn template_watcher_percent_decodes_virtual_urls_and_prioritizes_root_over
   fs.remove(file_url).await.unwrap();
   tokio::time::timeout(Duration::from_secs(3), async {
     loop {
+      let notified = notify.notified();
+      tokio::pin!(notified);
+      notified.as_mut().enable();
       let gone = {
         let c = cache.read().unwrap();
         c.get_by_path("/my site/nested dir/café.cordis").is_none() && c.get_by_path("nested dir/café.cordis").is_none()
@@ -2373,7 +2385,7 @@ async fn template_watcher_percent_decodes_virtual_urls_and_prioritizes_root_over
       if gone {
         break;
       }
-      notify.notified().await;
+      notified.await;
     }
   })
   .await
@@ -2736,29 +2748,34 @@ fn unbound_placeholder_pruning_invalidates_resolved_and_reattaches_on_compile() 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn mounted_template_routes_cancel_on_disconnect_and_bound_concurrency() {
-  use std::sync::Arc;
-  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::sync::{Arc, Mutex, mpsc};
   use std::time::Duration;
 
   use cordis_server::{Server, ServerConfig};
-  use cordis_template::{mount_template_route, mount_template_stream_route, template_component};
+  use cordis_template::{mount_template_route, mount_template_stream_route, template_component_with_config};
 
   use crate::{inject_bytes, inject_stream};
 
   let ctx = cordis_core::Context::new();
   let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
-  let fiber = ctx.use_component(template_component()).unwrap();
+  let cfg = TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::from_secs(2), ..TemplateConfig::default() };
+  let fiber = ctx.use_component(template_component_with_config(cfg)).unwrap();
   fiber.await_active().await.unwrap();
   let svc = ctx.get_service::<TemplateService>().unwrap();
 
-  let started = Arc::new(AtomicBool::new(false));
   let ticks = Arc::new(AtomicUsize::new(0));
-  let started_fn = Arc::clone(&started);
   let ticks_fn = Arc::clone(&ticks);
+  let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+  let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
+  let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+  let release_rx = Arc::new(Mutex::new(release_rx));
   svc.register_host_fn("slow_tick", move |_| {
-    started_fn.store(true, Ordering::Release);
-    ticks_fn.fetch_add(1, Ordering::Relaxed);
-    std::thread::sleep(Duration::from_millis(15));
+    ticks_fn.fetch_add(1, Ordering::AcqRel);
+    if let Some(tx) = entered_slot.lock().unwrap().take() {
+      let _ = tx.send(());
+      let _ = release_rx.lock().unwrap().recv();
+    }
     Ok(TemplateValue::Int(1))
   });
   svc.register_template("slow.cordis", "{#each xs as x}{slow_tick(x)}{/each}").unwrap();
@@ -2768,32 +2785,23 @@ async fn mounted_template_routes_cancel_on_disconnect_and_bound_concurrency() {
   let _r_ok = mount_template_route(&ctx, "/ok", "ok.cordis", |_| props([("n", TemplateValue::Int(7))])).unwrap();
   let _r_stream = mount_template_stream_route(&ctx, "/ok-stream", "ok.cordis", |_| props([("n", TemplateValue::Int(9))])).unwrap();
 
-  // Dropping an in-flight request triggers CancelOnDrop and aborts VM evaluation well before 200 iterations.
+  // Dropping an in-flight request triggers CancelOnDrop and aborts VM evaluation right after tick 1.
   let req_task = tokio::spawn({
     let server = server.clone();
     async move {
       let _ = inject_bytes(&server, "/slow").await;
     }
   });
-  tokio::time::timeout(Duration::from_secs(2), async {
-    while !started.load(Ordering::Acquire) {
-      tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-  })
-  .await
-  .expect("slow_tick host function should start");
+  tokio::time::timeout(Duration::from_secs(2), entered_rx).await.expect("slow_tick host function should start").expect("entered channel open");
   req_task.abort();
   let _ = req_task.await;
-  tokio::time::sleep(Duration::from_millis(80)).await;
-  let after_abort = ticks.load(Ordering::Relaxed);
-  tokio::time::sleep(Duration::from_millis(80)).await;
-  let later = ticks.load(Ordering::Relaxed);
-  assert_eq!(after_abort, later, "aborted mounted route must stop VM evaluation via CancelOnDrop");
-  assert!(later < 100, "VM evaluation should have aborted early, got {later} ticks");
+  release_tx.send(()).expect("release blocked tick");
 
-  // Normal concurrent buffered and streaming requests succeed cleanly.
-  let (s_buf, _, b_buf) = inject_bytes(&server, "/ok").await;
+  // With max_concurrent_renders=1, `/ok` can only succeed after the cancelled `/slow` task stops and releases its permit.
+  let (s_buf, _, b_buf) = tokio::time::timeout(Duration::from_secs(2), inject_bytes(&server, "/ok")).await.expect("cancelled task must release permit");
   assert_eq!((s_buf, b_buf.as_str()), (200, "<p>7</p>"));
+  assert_eq!(ticks.load(Ordering::Acquire), 1, "aborted mounted route must stop VM evaluation via CancelOnDrop after tick 1");
+
   let (s_st, _, b_st) = inject_stream(&server, "/ok-stream").await;
   assert_eq!((s_st, b_st.as_str()), (200, "<p>9</p>"));
 
@@ -3111,4 +3119,216 @@ fn compact_bounded_cache_eviction_and_hmr_reverse_dependency_invalidation() {
   svc.register_template("root.cordis", "---\nimport Mid from \"./mid.cordis\";\n---\n<main><Mid /></main>").unwrap();
   let v2 = svc.render("root.cordis", &props([])).unwrap();
   assert_eq!(v2.html, "<main><section><span>leaf-v2</span></section></main>");
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn mounted_stream_route_404_before_stream_and_semaphore_hardening() {
+  use std::sync::{Arc, Mutex, mpsc};
+  use std::time::Duration;
+
+  use cordis_server::{BodyLimit, FinalizedBody, Headers, Request};
+  use cordis_template::{mount_template_route, mount_template_stream_route};
+  use futures_util::StreamExt;
+
+  use crate::{inject_bytes, start_server_with_templates};
+
+  // 1. Streaming route `resolve_for_render` failure inside `spawn_blocking` returns 404 before stream starts,
+  //    and permit is released on error + before streaming drain (slow reader does not hold a permit).
+  let (ctx, server, svc) = start_server_with_templates(Some(TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::ZERO, ..TemplateConfig::default() })).await;
+  svc.register_template("ok.cordis", "<p>{n}</p>").unwrap();
+  svc.register_template("boom.cordis", "<p>{fail_fn()}</p>").unwrap();
+  svc.register_host_fn("fail_fn", |_| Err("boom".into()));
+
+  let _r_missing = mount_template_stream_route(&ctx, "/missing-stream", "does-not-exist.cordis", |_| HashMap::new()).unwrap();
+  let _r_boom = mount_template_route(&ctx, "/boom", "boom.cordis", |_| HashMap::new()).unwrap();
+  let _r_ok = mount_template_route(&ctx, "/ok", "ok.cordis", |_| props([("n", TemplateValue::Int(1))])).unwrap();
+  let _r_st_a = mount_template_stream_route(&ctx, "/stream-a", "ok.cordis", |_| props([("n", TemplateValue::Int(2))])).unwrap();
+  let _r_st_b = mount_template_stream_route(&ctx, "/stream-b", "ok.cordis", |_| props([("n", TemplateValue::Int(3))])).unwrap();
+
+  // Missing template on streaming route returns buffered 404 before any stream begins.
+  let (s404, _, b404) = inject_bytes(&server, "/missing-stream").await;
+  assert_eq!(s404, 404);
+  assert!(b404.contains("TEMPLATE_NOT_FOUND"), "expected TEMPLATE_NOT_FOUND in `{b404}`");
+
+  // Error on buffered route releases permit cleanly.
+  let (s500, _, _) = inject_bytes(&server, "/boom").await;
+  assert_eq!(s500, 500);
+  let (s_ok, _, b_ok) = inject_bytes(&server, "/ok").await;
+  assert_eq!((s_ok, b_ok.as_str()), (200, "<p>1</p>"));
+
+  // Slow streaming reader holding `/stream-a` open without polling does NOT occupy the single render permit.
+  let resp_a = server.inject(Request::new("GET", "/stream-a", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(resp_a.status, 200);
+  let FinalizedBody::Stream { stream: stream_a, .. } = resp_a.body else {
+    panic!("expected streaming body for /stream-a");
+  };
+  let (s_ok2, _, b_ok2) = inject_bytes(&server, "/ok").await;
+  assert_eq!((s_ok2, b_ok2.as_str()), (200, "<p>1</p>"));
+  let resp_b = server.inject(Request::new("GET", "/stream-b", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(resp_b.status, 200);
+  let FinalizedBody::Stream { stream: stream_b, .. } = resp_b.body else {
+    panic!("expected streaming body for /stream-b");
+  };
+  let mut sa = stream_a.into_inner().unwrap();
+  let mut sb = stream_b.into_inner().unwrap();
+  let mut body_a = Vec::new();
+  while let Some(chunk) = sa.next().await {
+    body_a.extend_from_slice(&chunk.unwrap());
+  }
+  let mut body_b = Vec::new();
+  while let Some(chunk) = sb.next().await {
+    body_b.extend_from_slice(&chunk.unwrap());
+  }
+  assert_eq!(String::from_utf8(body_a).unwrap(), "<p>2</p>");
+  assert_eq!(String::from_utf8(body_b).unwrap(), "<p>3</p>");
+  ctx.fiber().dispose().await.unwrap();
+
+  // 2. Shared semaphore cap across multiple mounted routes returns 503 TEMPLATE_OVERLOADED with retry-after: 1.
+  let (ctx2, server2, svc2) = start_server_with_templates(Some(TemplateConfig { max_concurrent_renders: 2, render_permit_timeout: Duration::ZERO, ..TemplateConfig::default() })).await;
+  let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+  let (release_tx, release_rx) = mpsc::channel::<()>();
+  let release_rx = Arc::new(Mutex::new(release_rx));
+  svc2.register_host_fn("gate", move |_| {
+    let _ = entered_tx.send(());
+    let _ = release_rx.lock().unwrap().recv();
+    Ok(TemplateValue::from("done"))
+  });
+  svc2.register_template("gated.cordis", "<p>{gate()}</p>").unwrap();
+  let _ra = mount_template_route(&ctx2, "/gate-buf", "gated.cordis", |_| HashMap::new()).unwrap();
+  let _rb = mount_template_stream_route(&ctx2, "/gate-stream", "gated.cordis", |_| HashMap::new()).unwrap();
+
+  let t1 = tokio::spawn({
+    let s = server2.clone();
+    async move { inject_bytes(&s, "/gate-buf").await }
+  });
+  let t2 = tokio::spawn({
+    let s = server2.clone();
+    async move { crate::inject_stream(&s, "/gate-stream").await }
+  });
+  for _ in 0..2 {
+    tokio::time::timeout(Duration::from_secs(2), entered_rx.recv()).await.expect("gated render should enter").expect("entered channel open");
+  }
+
+  // Both permits are held across the two distinct routes; a 3rd request on either route fast-fails with 503.
+  for path in ["/gate-buf", "/gate-stream"] {
+    let (status, headers, body) = inject_bytes(&server2, path).await;
+    assert_eq!(status, 503, "expected 503 on saturated {path}, got {status}: {body}");
+    assert!(body.contains("TEMPLATE_OVERLOADED"), "expected TEMPLATE_OVERLOADED in `{body}`");
+    assert_eq!(headers.get("retry-after").as_deref(), Some("1"), "expected retry-after: 1 on {path}");
+  }
+
+  release_tx.send(()).unwrap();
+  release_tx.send(()).unwrap();
+  let (s1, _, b1) = t1.await.unwrap();
+  let (s2, _, b2) = t2.await.unwrap();
+  assert_eq!((s1, b1.as_str()), (200, "<p>done</p>"));
+  assert_eq!((s2, b2.as_str()), (200, "<p>done</p>"));
+  ctx2.fiber().dispose().await.unwrap();
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn mounted_template_route_real_tcp_disconnect_triggers_cancel_on_drop() {
+  use std::time::Duration;
+
+  use cordis_server::{Server, ServerConfig};
+  use cordis_template::{mount_template_route, mount_template_stream_route, template_component_with_config};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpStream;
+
+  use crate::inject_bytes;
+
+  let ctx = cordis_core::Context::new();
+  let server = Server::start(&ctx, ServerConfig { host: "127.0.0.1".into(), port: 0, max_port: None, ..ServerConfig::default() }).await.expect("start loopback server");
+  let cfg = TemplateConfig {
+    limits: cordis_template::VmLimits { max_allocations: 2 * 1024 * 1024, ..Default::default() },
+    max_concurrent_renders: 1,
+    render_permit_timeout: Duration::from_secs(2),
+    ..TemplateConfig::default()
+  };
+  let fiber = ctx.use_component(template_component_with_config(cfg)).unwrap();
+  fiber.await_active().await.unwrap();
+  let svc = ctx.get_service::<TemplateService>().unwrap();
+
+  // Large multi-chunk streaming template (~1MB) so TCP backpressure pauses the stream until the client reads.
+  let chunk_payload = "x".repeat(2048);
+  svc.register_template("tcp_stream.cordis", "{#each xs as x}<p>{pad}</p>{/each}").unwrap();
+  svc.register_template("ok.cordis", "<p>ok</p>").unwrap();
+
+  let _r_stream = mount_template_stream_route(&ctx, "/tcp-stream", "tcp_stream.cordis", move |_| {
+    props([("xs", TemplateValue::List((0..512).map(TemplateValue::Int).collect())), ("pad", TemplateValue::from(chunk_payload.as_str()))])
+  })
+  .unwrap();
+  let _r_ok = mount_template_route(&ctx, "/ok", "ok.cordis", |_| HashMap::new()).unwrap();
+
+  let port = server.port();
+  let mut stream = TcpStream::connect(("127.0.0.1", port)).await.expect("connect to loopback server");
+  let req = format!("GET /tcp-stream HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+  stream.write_all(req.as_bytes()).await.expect("write HTTP request");
+  stream.flush().await.expect("flush HTTP request");
+
+  // Read only the initial response bytes (HTTP 200 headers + start of chunked stream), then disconnect mid-stream.
+  let mut head_buf = [0u8; 64];
+  let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut head_buf)).await.expect("initial stream bytes timed out").expect("read initial stream bytes");
+  assert!(n > 0 && std::str::from_utf8(&head_buf[..n]).unwrap_or("").starts_with("HTTP/1.1 200"), "expected HTTP 200 streaming response");
+  // Real TCP disconnect mid-stream drops GuardedTemplateStream -> CancelOnDrop arms cancellation.
+  drop(stream);
+
+  // Server remains healthy, render permit is available, and graceful close drains without hanging.
+  let (status, _, body) = tokio::time::timeout(Duration::from_secs(2), inject_bytes(&server, "/ok")).await.expect("server must serve /ok after TCP disconnect");
+  assert_eq!((status, body.as_str()), (200, "<p>ok</p>"));
+
+  tokio::time::timeout(Duration::from_secs(5), server.close()).await.expect("server close must drain cleanly after mid-stream TCP disconnect");
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[test]
+fn resolve_for_render_cached_retry_exhaustion_and_stale_insert_rejection() {
+  use std::sync::atomic::{AtomicBool, Ordering};
+  use std::sync::{Arc, Barrier};
+
+  let svc = Arc::new(TemplateService::new());
+  svc.register_template("dep.cordis", "<span>v0</span>").unwrap();
+  svc.register_template("page.cordis", "---\nimport Dep from \"./dep.cordis\";\n---\n<div><Dep /></div>").unwrap();
+
+  let stop = Arc::new(AtomicBool::new(false));
+  let start = Arc::new(Barrier::new(4));
+
+  let writer = {
+    let svc = Arc::clone(&svc);
+    let stop = Arc::clone(&stop);
+    let start = Arc::clone(&start);
+    std::thread::spawn(move || {
+      start.wait();
+      for i in 1..=200 {
+        svc.register_template("dep.cordis", &format!("<span>v{i}</span>")).unwrap();
+      }
+      svc.register_template("dep.cordis", "<span>final</span>").unwrap();
+      stop.store(true, Ordering::Release);
+    })
+  };
+
+  let mut readers = Vec::new();
+  for _ in 0..3 {
+    let svc = Arc::clone(&svc);
+    let stop = Arc::clone(&stop);
+    let start = Arc::clone(&start);
+    readers.push(std::thread::spawn(move || {
+      start.wait();
+      while !stop.load(Ordering::Acquire) {
+        let html = svc.render("page.cordis", &HashMap::new()).unwrap().html;
+        assert!(html.starts_with("<div><span>") && html.ends_with("</span></div>"), "unexpected html: {html}");
+        let _ = svc.render_context_for("page.cordis");
+      }
+    }));
+  }
+
+  writer.join().unwrap();
+  for r in readers {
+    r.join().unwrap();
+  }
+
+  // Once mutations stop, no stale resolved entry may be cached: render must see `final`.
+  assert_eq!(svc.render("page.cordis", &HashMap::new()).unwrap().html, "<div><span>final</span></div>");
 }

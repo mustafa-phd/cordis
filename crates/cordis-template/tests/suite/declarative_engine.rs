@@ -7,8 +7,7 @@ use std::sync::{
 
 use cordis_template::{
   BinOp, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_JSON_DEPTH, EscapeContext, Expr, HostRegistry, IrOp, PropSchema, RenderContext, SourceSpan, TEMPLATE_HASH_DOMAIN, TemplateCompiler,
-  TemplateError, TemplateValue, VmBudget, VmErrorKind, VmLimits, eval_expression, render_stream, render_to_string, render_to_string_async, split_frontmatter, template_value_from_postcard,
-  template_value_from_postcard_map, template_value_to_postcard,
+  TemplateError, TemplateValue, VmBudget, VmErrorKind, VmLimits, eval_expression, render_stream, render_to_string, render_to_string_async, split_frontmatter,
 };
 
 use crate::{collect_stream, compile, ctx_with_components, map, props, render, render_all_modes};
@@ -111,8 +110,7 @@ fn roundtrips_compiled_template_and_value_via_bounded_postcard() {
 
   let val = TemplateValue::Map(map([("k", TemplateValue::List(vec![TemplateValue::Int(7), TemplateValue::Bool(true)]))]));
   assert_eq!(TemplateValue::from_postcard(&val.to_postcard().unwrap()).unwrap(), val);
-  assert_eq!(template_value_from_postcard(&template_value_to_postcard(&val).unwrap()).unwrap(), val);
-  assert!(template_value_from_postcard_map(&[0xFF; 64]).is_err());
+  assert!(TemplateValue::from_postcard_map(&[0xFF; 64]).is_err());
 }
 
 #[tokio::test]
@@ -1686,7 +1684,7 @@ async fn routes_slotted_raw_text_elements_to_named_slots_and_preserves_body_verb
   // strip only `slot`, preserve other attributes, preserve raw text verbatim, and do not leak into default slot.
   let page = concat!(
     "<Layout>", "<title slot=\"head\">A &amp; B < 2 \"quoted\"</title>", "<style type=\"text/css\" slot=\"head\" media=\"screen\">.card > p { content: \"<x>\"; }</style>",
-    "<script defer slot='head' data-cfg='{\"k\":1}'>if (a < b && c > d) { const s = \"{not_expr}\"; }</script>",
+    "<script defer slot='head' data-cfg='{{\"k\":1}}'>if (a < b && c > d) { const s = \"{not_expr}\"; }</script>",
     "<textarea slot=editor rows=\"4\" cols=\"40\"><div class=\"raw\">\"hello\" & {not_expr}</div></textarea>", "<p>Body content</p>", "</Layout>",
   );
   let rendered = render_all_modes(&compile(page), &HashMap::new(), &ctx).await;
@@ -1870,17 +1868,17 @@ fn many_named_slots_o1_lookup_replay_fallback_and_bounded_alloc_weight() {
   let ctx = ctx_with_components([("Many", comp.as_str())]);
   assert_eq!(render(&call, &HashMap::new(), &ctx).unwrap(), expected);
 
-  // 2. `alloc_weight_capped` exact parity and O(1) oversized collection rejection.
-  assert_eq!(cordis_template::alloc_weight_capped(&TemplateValue::List(vec![]), 0), 1);
-  assert_eq!(cordis_template::alloc_weight_capped(&TemplateValue::List(vec![]), 10), 1);
-  assert_eq!(cordis_template::alloc_weight_capped(&TemplateValue::Map(BTreeMap::new()), 0), 1);
-  assert_eq!(cordis_template::alloc_weight_capped(&TemplateValue::Map(BTreeMap::new()), 10), 1);
+  // 2. `TemplateValue::alloc_weight_capped` exact parity and O(1) oversized collection rejection.
+  assert_eq!(TemplateValue::List(vec![]).alloc_weight_capped(0), 1);
+  assert_eq!(TemplateValue::List(vec![]).alloc_weight_capped(10), 1);
+  assert_eq!(TemplateValue::Map(BTreeMap::new()).alloc_weight_capped(0), 1);
+  assert_eq!(TemplateValue::Map(BTreeMap::new()).alloc_weight_capped(10), 1);
 
   let big_list = TemplateValue::List(vec![TemplateValue::Int(1); 100_000]);
-  assert!(cordis_template::alloc_weight_capped(&big_list, 0) > 0);
-  assert!(cordis_template::alloc_weight_capped(&big_list, 10) > 10);
-  assert_eq!(cordis_template::alloc_weight_capped(&big_list, 100_001), 100_001);
-  assert_eq!(cordis_template::alloc_weight_capped(&big_list, usize::MAX), 100_001);
+  assert!(big_list.alloc_weight_capped(0) > 0);
+  assert!(big_list.alloc_weight_capped(10) > 10);
+  assert_eq!(big_list.alloc_weight_capped(100_001), 100_001);
+  assert_eq!(big_list.alloc_weight_capped(usize::MAX), 100_001);
 
   let mut big_map = BTreeMap::new();
   for i in 0..50_000 {
@@ -1888,11 +1886,11 @@ fn many_named_slots_o1_lookup_replay_fallback_and_bounded_alloc_weight() {
   }
   let big_map_val = TemplateValue::Map(big_map);
   let expected_map_weight = 1 + 50_000 * (6 + 1);
-  assert!(cordis_template::alloc_weight_capped(&big_map_val, 0) > 0);
-  assert!(cordis_template::alloc_weight_capped(&big_map_val, 10) > 10);
-  assert!(cordis_template::alloc_weight_capped(&big_map_val, expected_map_weight - 1) > expected_map_weight - 1);
-  assert_eq!(cordis_template::alloc_weight_capped(&big_map_val, expected_map_weight), expected_map_weight);
-  assert_eq!(cordis_template::alloc_weight_capped(&big_map_val, usize::MAX), expected_map_weight);
+  assert!(big_map_val.alloc_weight_capped(0) > 0);
+  assert!(big_map_val.alloc_weight_capped(10) > 10);
+  assert!(big_map_val.alloc_weight_capped(expected_map_weight - 1) > expected_map_weight - 1);
+  assert_eq!(big_map_val.alloc_weight_capped(expected_map_weight), expected_map_weight);
+  assert_eq!(big_map_val.alloc_weight_capped(usize::MAX), expected_map_weight);
 }
 
 #[test]
@@ -2271,10 +2269,9 @@ fn budgeted_streaming_attr_sanitization_enforces_fuel_and_alloc_limits() {
     "<img srcset=\"https://a.test/1.png?q=1&amp;x=2 1x, about:blank 2x\" />",
   );
 
-  // 5. `alloc_weight_capped` free function delegates identically to `TemplateValue::alloc_weight_capped`.
+  // 5. `TemplateValue::alloc_weight_capped` short-circuits past the cap.
   let big_list = TemplateValue::List(vec![TemplateValue::Int(1); 10_000]);
-  assert_eq!(cordis_template::alloc_weight_capped(&big_list, 64), big_list.alloc_weight_capped(64));
-  assert!(cordis_template::alloc_weight_capped(&big_list, 64) > 64);
+  assert!(big_list.alloc_weight_capped(64) > 64);
 }
 
 #[tokio::test]
@@ -2430,7 +2427,7 @@ fn error_redaction_returns_static_labels_without_payload_leakage_while_preservin
   assert!(!unknown_fn_err.redacted_message().contains("internal_admin_fn"));
   assert!(unknown_fn_err.to_string().contains("internal_admin_fn"));
 
-  let codec_err = template_value_from_postcard(&[0xFF; 32]).unwrap_err();
+  let codec_err = CompiledTemplate::from_postcard(&[0xFF; 32]).unwrap_err();
   assert_eq!(codec_err.redacted_message(), "template codec error");
   assert!(codec_err.to_string().starts_with("template codec error: "));
 
@@ -3093,4 +3090,97 @@ fn data_cordis_and_dom_clobbering_attrs_are_stripped_without_fusing() {
     let dyn_p = props([("v", TemplateValue::from(blocked))]);
     assert_eq!(render("<div id=\"{v}\" name=\"{v}\" class=\"ok\">x</div>", &dyn_p, &empty).unwrap(), "<div class=\"ok\">x</div>", "dynamic {blocked} must be stripped");
   }
+
+  // 7. Stripped attributes immediately before start-tag `{#if}`, `{:else if}`, `{:else}`, nested `{#if}`, `{#each}`, and `{{` never fuse.
+  let ctl_p = props([
+    ("a", TemplateValue::from(true)),
+    ("b", TemplateValue::from(false)),
+    ("bad", TemplateValue::from("cordis-s-0")),
+    ("safe", TemplateValue::from("ok-id")),
+    ("cb", TemplateValue::from("alert(1)")),
+    ("items", TemplateValue::List(vec![TemplateValue::from("x")])),
+    ("none", TemplateValue::List(vec![])),
+  ]);
+  assert_eq!(render("<div data-cordis-s=\"0\"{#if a}class=\"a\"{:else if b}class=\"b\"{:else}class=\"c\"{/if}>x</div>", &ctl_p, &empty).unwrap(), "<div class=\"a\">x</div>");
+  assert_eq!(render("<div data-cordis-s=\"0\"{#if b}class=\"a\"{:else if a}class=\"b\"{:else}class=\"c\"{/if}>x</div>", &ctl_p, &empty).unwrap(), "<div class=\"b\">x</div>");
+  assert_eq!(render("<div data-cordis-s=\"0\"{#if b}class=\"a\"{:else if b}class=\"b\"{:else}class=\"c\"{/if}>x</div>", &ctl_p, &empty).unwrap(), "<div class=\"c\">x</div>");
+  assert_eq!(render("<div data-cordis-s=\"0\"{#if b}class=\"a\"{/if}>x</div>", &ctl_p, &empty).unwrap(), "<div>x</div>");
+  assert_eq!(render("<div data-cordis-s=\"0\"{#if a} class=\"a\"{/if}>x</div>", &ctl_p, &empty).unwrap(), "<div class=\"a\">x</div>");
+  assert_eq!(render("<div id=\"cordis-s-0\"{#if a}{#if a}class=\"nested\"{/if}{/if}>x</div>", &ctl_p, &empty).unwrap(), "<div class=\"nested\">x</div>");
+  assert_eq!(render("<div id=\"{bad}\"{#if a}class=\"ok\"{/if}>x</div>", &ctl_p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"{safe}\"{#if a}class=\"ok\"{/if}>x</div>", &ctl_p, &empty).unwrap(), "<div id=\"ok-id\" class=\"ok\">x</div>");
+  assert_eq!(render("<div onclick=\"{cb}\"{#if a}class=\"ok\"{/if}>x</div>", &ctl_p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div data-cordis-s=\"0\"{#each items as item}data-i=\"{item}\" {/each}>x</div>", &ctl_p, &empty).unwrap(), "<div data-i=\"x\" >x</div>");
+  assert_eq!(render("<div name=\"window\"{#each none as item}data-i=\"{item}\"{:else}class=\"empty\"{/each}>x</div>", &ctl_p, &empty).unwrap(), "<div class=\"empty\">x</div>");
+  assert_eq!(render("<div data-cordis-s=\"0\"{#each none as item}data-i=\"{item}\"{/each}>x</div>", &ctl_p, &empty).unwrap(), "<div>x</div>");
+  assert_eq!(render("<div data-cordis-s=\"0\"{{x>x</div>", &ctl_p, &empty).unwrap(), "<div {x>x</div>");
+  let slot_ctx = ctx_with_components([("Box", "<section><slot name=\"hdr\"/></section>")]);
+  assert_eq!(render("<Box><div slot=\"hdr\"{#if a}class=\"slotted\"{/if}>x</div></Box>", &ctl_p, &slot_ctx).unwrap(), "<section><div class=\"slotted\">x</div></section>");
+}
+
+#[test]
+fn rejects_dynamic_tag_names_and_unclosed_html_start_tags_at_compile_time() {
+  // 1. Dynamic start and end tag names fail at compile time with span at the `{` brace.
+  for (src, expected_col) in [("<{x}>", 2), ("<h{level}>", 3), ("<a{extra} href=\"{url}\">", 3), ("<Card{x}>", 6), ("</{x}>", 3), ("</div{x}>", 6), ("<script{x}>", 8)] {
+    let err = TemplateCompiler::new().compile(src).unwrap_err();
+    assert!(
+      matches!(err, TemplateError::Parse { ref message, span } if message.contains("tag name") && span.column == expected_col),
+      "expected tag-name Parse error at col {expected_col} for `{src}`, got {err:?}",
+    );
+  }
+
+  // 2. Unclosed HTML start tags and bare EOF tags fail at compile time anchored at `<`.
+  for (src, expected_col) in [("<div class=\"x\"", 1), (" <div  ", 2), ("<div", 1), ("<script", 1), ("<slot", 1), ("<Card", 1)] {
+    let err = TemplateCompiler::new().compile(src).unwrap_err();
+    assert!(
+      matches!(err, TemplateError::Parse { ref message, span } if message.contains("unclosed") && span.column == expected_col),
+      "expected unclosed Parse error at col {expected_col} for `{src}`, got {err:?}",
+    );
+  }
+
+  // 3. Child component ending with an unclosed start tag fails at compile time before composition.
+  let comp_err = TemplateCompiler::new().compile("<div class=\"card\"").unwrap_err();
+  assert!(matches!(comp_err, TemplateError::Parse { ref message, span } if message.contains("unclosed") && span.offset == 0));
+
+  // 4. Valid `<` text comparisons and `<PLAINTEXT>` continue to compile and render.
+  let p = props([("y", TemplateValue::Int(5))]);
+  let empty = RenderContext::new();
+  assert_eq!(render("<p>a < b</p>", &p, &empty).unwrap(), "<p>a < b</p>");
+  assert_eq!(render("<p>x < {y}</p>", &p, &empty).unwrap(), "<p>x < 5</p>");
+  assert_eq!(render("<PLAINTEXT><div>", &p, &empty).unwrap(), "<PLAINTEXT><div>");
+}
+
+#[test]
+fn raw_text_start_tags_filter_reserved_and_dom_clobbering_attrs() {
+  let p = props([("bad", TemplateValue::from("cordis-s-1")), ("cls", TemplateValue::from("ed")), ("url", TemplateValue::from("https://example.com/app.js"))]);
+  let empty = RenderContext::new();
+
+  // 1. Static and dynamic raw-text opening tags strip `data-cordis-*` and blocked `id`/`name` while keeping raw bodies unparsed.
+  assert_eq!(render("<textarea data-cordis-s=\"0\" id=\"cordis-s-0\" name=\"window\" rows=\"3\">{not_expr}</textarea>", &p, &empty).unwrap(), "<textarea rows=\"3\">{not_expr}</textarea>");
+  assert_eq!(render("<style data-cordis-c=\"1\" id=\"&#36;cordisRC\" media=\"screen\">body { color: red; }</style>", &p, &empty).unwrap(), "<style media=\"screen\">body { color: red; }</style>");
+  assert_eq!(
+    render("<script data-cordis-island=\"X\" id=\"{bad}\" src=\"{url}\">const x = { a: 1 };</script>", &p, &empty).unwrap(),
+    "<script src=\"https://example.com/app.js\">const x = { a: 1 };</script>",
+  );
+  assert_eq!(render("<title data-cordis-s=\"{bad}\" id=\"document\" class=\"{cls}\">{not_expr}</title>", &p, &empty).unwrap(), "<title class=\"ed\">{not_expr}</title>");
+
+  // 2. Slotted raw-text elements also route through `scan_html_start_tag` and enforce identical attribute filtering.
+  let ctx = ctx_with_components([("Layout", "<head><slot name=\"head\"/></head><main><slot/></main>")]);
+  let html = render(
+    concat!(
+      "<Layout>", "<style slot=\"head\" data-cordis-s=\"0\" id=\"cordis-s-0\" media=\"all\">.a { color: blue; }</style>",
+      "<title slot=\"head\" data-cordis-c=\"1\" name=\"location\">{raw_title}</title>", "<script slot=\"head\" id=\"$cordisRC\" src=\"{url}\">const y = { b: 2 };</script>",
+      "<textarea slot=\"default\" data-cordis-s=\"0\" id=\"window\" rows=\"2\">{raw_body}</textarea>", "</Layout>",
+    ),
+    &p,
+    &ctx,
+  )
+  .unwrap();
+  assert_eq!(
+    html,
+    concat!(
+      "<head><style media=\"all\">.a { color: blue; }</style>", "<title>{raw_title}</title>", "<script src=\"https://example.com/app.js\">const y = { b: 2 };</script></head>",
+      "<main><textarea rows=\"2\">{raw_body}</textarea></main>",
+    ),
+  );
 }
