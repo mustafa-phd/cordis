@@ -5,16 +5,16 @@
 //! (`log`, `subscribe`, `emit`, `provide`, `call`).
 
 #![cfg_attr(not(feature = "std"), no_std)]
-#![cfg_attr(not(target_arch = "wasm32"), forbid(unsafe_code))]
-#![cfg_attr(target_arch = "wasm32", deny(unsafe_code))]
+#![cfg_attr(not(all(target_arch = "wasm32", feature = "runtime")), forbid(unsafe_code))]
+#![cfg_attr(all(target_arch = "wasm32", feature = "runtime"), deny(unsafe_code))]
 
 extern crate alloc;
 
 pub use cordis_package_wasm::wire::{codec, config, fs, services};
-#[cfg(all(feature = "runtime", feature = "std"))]
+#[cfg(feature = "runtime")]
 pub mod rpc;
 
-#[cfg(all(feature = "runtime", feature = "std", target_arch = "wasm32"))]
+#[cfg(all(feature = "runtime", target_arch = "wasm32"))]
 #[doc(hidden)]
 #[allow(unsafe_code)]
 pub mod wit {
@@ -35,11 +35,11 @@ pub use codec::{DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestErr
 pub use config::{
   ConfigFieldSchema, ConfigFieldType, ConfigSchema, MAX_CONFIG_DECODE_DEPTH, WasmConfigEntry, WasmConfigField, WasmConfigValue, WireConfigValue, config_entry_str, decode_config_entries,
 };
-#[cfg(all(feature = "runtime", feature = "std"))]
+#[cfg(feature = "runtime")]
 pub use rpc::http::{HttpRequestStream, HttpResponseStream};
-#[cfg(all(feature = "runtime", feature = "std"))]
+#[cfg(feature = "runtime")]
 pub use rpc::kv::KvStore;
-#[cfg(all(feature = "runtime", feature = "std"))]
+#[cfg(feature = "runtime")]
 pub use runtime::{
   HttpNext, HttpRouteKind, HttpRouter, HttpStreamBody, HttpStreamProducer, ServiceRouter, call, call_raw, emit, emit_raw, log, on, on_dispose, on_raw, provide, register_callback,
   register_callback_raw, unregister_callback,
@@ -52,16 +52,18 @@ pub use services::{
 };
 
 /// Guest byte-bus runtime, local callback dispatch, and declarative RPC/HTTP routers.
-#[cfg(all(feature = "runtime", feature = "std"))]
+#[cfg(feature = "runtime")]
 pub mod runtime {
   use alloc::boxed::Box;
+  #[cfg(not(feature = "std"))]
+  use alloc::collections::BTreeMap as Map;
   use alloc::format;
   use alloc::string::{String, ToString};
   use alloc::sync::Arc;
   use alloc::vec::Vec;
-  use core::cell::RefCell;
   use serde::{Serialize, de::DeserializeOwned};
-  use std::collections::HashMap;
+  #[cfg(feature = "std")]
+  use std::collections::HashMap as Map;
 
   use crate::HostLogLevel;
   use crate::codec::{GuestError, decode, encode};
@@ -110,6 +112,33 @@ pub mod runtime {
 
     const UNSUPPORTED_HOST_MSG: &str = "cordis:plugin/host@1.0.0 is only available on wasm32 targets";
 
+    #[cfg(feature = "std")]
+    type HostCallHandler = Box<dyn FnMut(&str, &str, &[u8]) -> Result<Vec<u8>, String>>;
+
+    #[cfg(feature = "std")]
+    std::thread_local! {
+      static HOST_CALL_HANDLER: core::cell::RefCell<Option<HostCallHandler>> = core::cell::RefCell::new(None);
+    }
+
+    #[cfg(feature = "std")]
+    struct HostCallGuard(Option<HostCallHandler>);
+
+    #[cfg(feature = "std")]
+    impl Drop for HostCallGuard {
+      fn drop(&mut self) {
+        HOST_CALL_HANDLER.with(|cell| {
+          *cell.borrow_mut() = self.0.take();
+        });
+      }
+    }
+
+    #[cfg(feature = "std")]
+    pub(super) fn with_call_handler<R>(handler: impl FnMut(&str, &str, &[u8]) -> Result<Vec<u8>, String> + 'static, f: impl FnOnce() -> R) -> R {
+      let prev = HOST_CALL_HANDLER.with(|cell| cell.borrow_mut().replace(Box::new(handler)));
+      let _guard = HostCallGuard(prev);
+      f()
+    }
+
     pub(super) fn log(_level: HostLogLevel, _message: &str) {}
 
     pub(super) fn subscribe(_topic: &str) -> Result<(), String> {
@@ -124,9 +153,32 @@ pub mod runtime {
       Err(String::from(UNSUPPORTED_HOST_MSG))
     }
 
-    pub(super) fn call(_service: &str, _method: &str, _payload: &[u8]) -> Result<Vec<u8>, String> {
+    pub(super) fn call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+      #[cfg(feature = "std")]
+      {
+        let handler = HOST_CALL_HANDLER.with(|cell| cell.borrow_mut().take());
+        if let Some(mut handler) = handler {
+          let res = handler(service, method, payload);
+          HOST_CALL_HANDLER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+              *slot = Some(handler);
+            }
+          });
+          return res;
+        }
+      }
+      #[cfg(not(feature = "std"))]
+      let _ = (service, method, payload);
       Err(String::from(UNSUPPORTED_HOST_MSG))
     }
+  }
+
+  /// Installs a thread-local host-call handler for native tests and restores the previous handler on exit.
+  #[cfg(all(not(target_arch = "wasm32"), feature = "std"))]
+  #[doc(hidden)]
+  pub fn with_host_call_handler<R>(handler: impl FnMut(&str, &str, &[u8]) -> Result<Vec<u8>, String> + 'static, f: impl FnOnce() -> R) -> R {
+    host::with_call_handler(handler, f)
   }
 
   /// Next-handler callback passed to [`HttpRouter::wrap`] middleware layers.
@@ -255,11 +307,11 @@ pub mod runtime {
   type DisposeCallback = Box<dyn FnOnce() + Send>;
 
   struct RuntimeState {
-    event_handlers: HashMap<String, Vec<EventHandler>>,
-    callback_handlers: HashMap<String, HashMap<String, Option<CallbackHandler>>>,
-    service_handlers: HashMap<String, RpcHandler>,
-    http_route_handlers: HashMap<String, Option<CallbackHandler>>,
-    active_streams: HashMap<u64, ActiveStream>,
+    event_handlers: Map<String, Vec<EventHandler>>,
+    callback_handlers: Map<String, Map<String, Option<CallbackHandler>>>,
+    service_handlers: Map<String, RpcHandler>,
+    http_route_handlers: Map<String, Option<CallbackHandler>>,
+    active_streams: Map<u64, ActiveStream>,
     has_managed_streams: bool,
     next_http_route_key: u64,
     next_stream_id: u64,
@@ -269,11 +321,11 @@ pub mod runtime {
   impl RuntimeState {
     fn new() -> Self {
       Self {
-        event_handlers: HashMap::new(),
-        callback_handlers: HashMap::new(),
-        service_handlers: HashMap::new(),
-        http_route_handlers: HashMap::new(),
-        active_streams: HashMap::new(),
+        event_handlers: Map::new(),
+        callback_handlers: Map::new(),
+        service_handlers: Map::new(),
+        http_route_handlers: Map::new(),
+        active_streams: Map::new(),
         has_managed_streams: false,
         next_http_route_key: 0,
         next_stream_id: 1,
@@ -282,12 +334,46 @@ pub mod runtime {
     }
   }
 
-  std::thread_local! {
-    static RUNTIME: RefCell<RuntimeState> = RefCell::new(RuntimeState::new());
+  #[cfg(feature = "std")]
+  mod state_cell {
+    use super::RuntimeState;
+    use core::cell::RefCell;
+
+    std::thread_local! {
+      static RUNTIME: RefCell<RuntimeState> = RefCell::new(RuntimeState::new());
+    }
+
+    pub(super) fn with_state<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> R {
+      RUNTIME.with(|cell| f(&mut cell.borrow_mut()))
+    }
   }
 
+  #[cfg(all(not(feature = "std"), target_arch = "wasm32", not(target_feature = "atomics")))]
+  #[allow(unsafe_code)]
+  mod state_cell {
+    use super::RuntimeState;
+    use core::cell::RefCell;
+
+    struct WasmSingleThreadCell(RefCell<Option<RuntimeState>>);
+
+    // SAFETY: Compiled exclusively for single-threaded wasm32 targets without the `atomics`
+    // target feature, so no concurrent thread can access this static.
+    unsafe impl Sync for WasmSingleThreadCell {}
+
+    static RUNTIME: WasmSingleThreadCell = WasmSingleThreadCell(RefCell::new(None));
+
+    pub(super) fn with_state<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> R {
+      let mut guard = RUNTIME.0.borrow_mut();
+      let state = guard.get_or_insert_with(RuntimeState::new);
+      f(state)
+    }
+  }
+
+  #[cfg(all(not(feature = "std"), not(all(target_arch = "wasm32", not(target_feature = "atomics")))))]
+  compile_error!("cordis-package-sdk `runtime` feature without `std` is only supported on single-threaded wasm32 targets without `atomics`; enable the `std` feature on other targets");
+
   fn with_state<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> R {
-    RUNTIME.with(|cell| f(&mut cell.borrow_mut()))
+    state_cell::with_state(f)
   }
 
   /// Logs a message to the host log sink.
@@ -373,7 +459,7 @@ pub mod runtime {
       if let Some(methods) = state.callback_handlers.get_mut(service) {
         methods.insert(method.to_string(), Some(cb));
       } else {
-        state.callback_handlers.insert(service.to_string(), HashMap::from([(method.to_string(), Some(cb))]));
+        state.callback_handlers.insert(service.to_string(), Map::from([(method.to_string(), Some(cb))]));
       }
     });
   }
@@ -382,7 +468,7 @@ pub mod runtime {
   pub fn unregister_callback(service: &str, method: &str) -> bool {
     with_state(|state| {
       let removed = state.callback_handlers.get_mut(service).and_then(|m| m.remove(method)).is_some();
-      if removed && state.callback_handlers.get(service).is_some_and(HashMap::is_empty) {
+      if removed && state.callback_handlers.get(service).is_some_and(Map::is_empty) {
         state.callback_handlers.remove(service);
       }
       removed
@@ -504,7 +590,7 @@ pub mod runtime {
       state.has_managed_streams = false;
       state.next_http_route_key = 0;
       state.next_stream_id = 1;
-      let stream_closers: Vec<DisposeCallback> = state.active_streams.drain().filter_map(|(_, s)| s.on_close).collect();
+      let stream_closers: Vec<DisposeCallback> = core::mem::take(&mut state.active_streams).into_values().filter_map(|s| s.on_close).collect();
       (core::mem::take(&mut state.disposers), stream_closers)
     });
     for cb in stream_closers {
@@ -518,7 +604,7 @@ pub mod runtime {
   /// O(1) method dispatcher for a guest-provided RPC service.
   #[derive(Default)]
   pub struct ServiceRouter {
-    handlers: HashMap<String, CallbackHandler>,
+    handlers: Map<String, CallbackHandler>,
   }
 
   impl ServiceRouter {
@@ -882,7 +968,7 @@ pub mod runtime {
 }
 
 /// Trait implemented by `cordis:plugin@1.0.0` guest plugins.
-#[cfg(all(feature = "runtime", feature = "std"))]
+#[cfg(feature = "runtime")]
 pub trait CordisPlugin {
   /// Typed configuration decoded from `postcard` bytes passed to `guest.apply`.
   type Config: serde::de::DeserializeOwned;
@@ -917,7 +1003,7 @@ pub trait CordisPlugin {
 ///   - When the decoded entry list is non-empty, [`decode_config_entries`] is tried first, falling
 ///     back to positional `decode::<P::Config>` on error.
 /// - If `Vec<WasmConfigEntry>` decoding fails, positional `decode::<P::Config>` is used directly.
-#[cfg(all(feature = "runtime", feature = "std"))]
+#[cfg(feature = "runtime")]
 #[doc(hidden)]
 pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), String> {
   let cfg: P::Config = if config_bytes.is_empty() {
@@ -935,7 +1021,7 @@ pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), 
 }
 
 /// Convenient prelude re-exporting commonly used SDK items.
-#[cfg(all(feature = "runtime", feature = "std"))]
+#[cfg(feature = "runtime")]
 pub mod prelude {
   pub use crate::{
     ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpNext, HttpRequestEnvelope,
@@ -948,7 +1034,7 @@ pub mod prelude {
 }
 
 /// Exports a [`CordisPlugin`] trait implementation for `cordis:plugin@1.0.0`.
-#[cfg(all(feature = "runtime", feature = "std"))]
+#[cfg(feature = "runtime")]
 #[macro_export]
 macro_rules! export_plugin {
   ($plugin:ty) => {
@@ -982,7 +1068,7 @@ macro_rules! export_plugin {
 }
 
 /// Exports a function-based Cordis WASM plugin for `cordis:plugin@1.0.0`.
-#[cfg(all(feature = "runtime", feature = "std"))]
+#[cfg(feature = "runtime")]
 #[macro_export]
 macro_rules! plugin {
   ($config:ty, $apply:expr) => {
