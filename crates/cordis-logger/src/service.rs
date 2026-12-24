@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::{ArcSwap, Guard};
@@ -24,7 +24,35 @@ fn classify_levels(cfg: &ExporterConfig) -> LevelRule {
 
 type Entry = (u64, Arc<dyn Exporter>, ExporterConfig, LevelRule, Arc<(AtomicU64, AtomicU64)>);
 type RegistryMeta = (u64, Option<u64>);
-const FAST_DYNAMIC: u16 = u16::MAX;
+
+const FAST_EXACT_BIT: u32 = 1 << 16;
+const FAST_CAN_OVERRIDE_BIT: u32 = 1 << 17;
+
+const fn max_non_off(a: u8, b: u8) -> u8 {
+  match (a == u8::MAX, b == u8::MAX) {
+    (true, true) => u8::MAX,
+    (true, false) => b,
+    (false, true) => a,
+    (false, false) => {
+      if a >= b {
+        a
+      } else {
+        b
+      }
+    }
+  }
+}
+
+const fn pack_fast(max_level: u8, exact_level: Option<u8>, can_override: bool) -> u32 {
+  let mut bits = max_level as u32;
+  if let Some(exact) = exact_level {
+    bits |= ((exact as u32) << 8) | FAST_EXACT_BIT;
+  }
+  if can_override {
+    bits |= FAST_CAN_OVERRIDE_BIT;
+  }
+  bits
+}
 
 #[derive(Clone)]
 struct DispatchSnapshot {
@@ -47,25 +75,55 @@ impl DispatchSnapshot {
     level_allows(limit, level)
   }
 }
-fn compute_fast_level(snap: &DispatchSnapshot) -> u16 {
-  let info = LoggerLevel::Info.as_u8();
-  let env_u = snap.env_filter.as_ref().map_or(Some(info), |f| (f.targets_len() == 0).then_some(f.default_level().unwrap_or(info)));
+fn compute_fast_level(snap: &DispatchSnapshot) -> u32 {
   if snap.exporters.is_empty() {
-    return u16::from(u8::MAX);
+    return pack_fast(u8::MAX, Some(u8::MAX), false);
   }
-  let res = snap.exporters.iter().try_fold(None::<u8>, |acc, (_, _, _, rule, _)| {
-    let t = match *rule {
-      LevelRule::Fallback => env_u?,
-      LevelRule::Static(l) => l,
-      LevelRule::Dynamic => return None,
-    };
-    Some(if t == u8::MAX { acc } else { Some(acc.map_or(t, |c| c.max(t))) })
-  });
-  res.map_or(FAST_DYNAMIC, |m| u16::from(m.unwrap_or(u8::MAX)))
+  let info = LoggerLevel::Info.as_u8();
+  let (env_uniform, env_max, env_can_override) = match snap.env_filter.as_ref() {
+    None => (Some(info), info, true),
+    Some(f) => {
+      let mut m = f.default_level().unwrap_or(info);
+      for (_, lvl) in f.targets() {
+        m = max_non_off(m, lvl);
+      }
+      let uniform = (f.targets_len() == 0).then_some(f.default_level().unwrap_or(info));
+      (uniform, m, f.default_level().is_none())
+    }
+  };
+  let mut max_lvl = u8::MAX;
+  let mut exact: Option<u8> = Some(u8::MAX);
+  let mut can_override = false;
+  for (_, _, cfg, rule, _) in &snap.exporters {
+    match *rule {
+      LevelRule::Static(l) => {
+        max_lvl = max_non_off(max_lvl, l);
+        exact = exact.map(|e| max_non_off(e, l));
+      }
+      LevelRule::Fallback => {
+        max_lvl = max_non_off(max_lvl, env_max);
+        exact = exact.zip(env_uniform).map(|(e, u)| max_non_off(e, u));
+        can_override |= env_can_override;
+      }
+      LevelRule::Dynamic => {
+        exact = None;
+        if let Some(map) = cfg.levels.as_ref() {
+          for &lvl in map.values() {
+            max_lvl = max_non_off(max_lvl, lvl);
+          }
+          if !map.contains_key("default") {
+            max_lvl = max_non_off(max_lvl, env_max);
+            can_override |= env_can_override;
+          }
+        }
+      }
+    }
+  }
+  pack_fast(max_lvl, exact, can_override)
 }
 
 struct ServiceInner {
-  fast_level: AtomicU16,
+  fast_level: AtomicU32,
   snapshot: ArcSwap<DispatchSnapshot>,
   reg: Mutex<RegistryMeta>,
   empty_bindings: BindingsArc,
@@ -91,7 +149,7 @@ impl LoggerService {
     let snap = Arc::new(DispatchSnapshot { exporters: vec![(1, Arc::new(ConsoleExporter::new()), ExporterConfig::default(), LevelRule::Fallback, Arc::default())], env_filter });
     let fast = compute_fast_level(&snap);
     let inner = ServiceInner {
-      fast_level: AtomicU16::new(fast),
+      fast_level: AtomicU32::new(fast),
       snapshot: ArcSwap::new(snap),
       reg: Mutex::new((1, Some(1))),
       empty_bindings: Arc::default(),
@@ -116,7 +174,16 @@ impl LoggerService {
     if level == u8::MAX {
       return Some(false);
     }
-    level_override.is_none().then(|| self.inner.fast_level.load(Ordering::Acquire)).filter(|&f| f != FAST_DYNAMIC).map(|f| level_allows(f as u8, level))
+    let packed = self.inner.fast_level.load(Ordering::Acquire);
+    let max_level = (packed & 0xFF) as u8;
+    if let Some(ov) = level_override {
+      let bound = if (packed & FAST_CAN_OVERRIDE_BIT) != 0 { max_non_off(max_level, ov) } else { max_level };
+      return (!level_allows(bound, level)).then_some(false);
+    }
+    if (packed & FAST_EXACT_BIT) != 0 {
+      return Some(level_allows(((packed >> 8) & 0xFF) as u8, level));
+    }
+    (!level_allows(max_level, level)).then_some(false)
   }
   pub fn console_exporter_id(&self) -> Option<u64> {
     lock(&self.inner.reg).1

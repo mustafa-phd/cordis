@@ -52,6 +52,7 @@ impl fmt::Display for RotationPolicy {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod file {
+  use std::collections::VecDeque;
   use std::ffi::OsString;
   use std::fs::File;
   use std::io::{self, BufWriter, Write};
@@ -86,6 +87,7 @@ mod file {
   }
 
   type ArchiveEntry = ([u8; 10], u64, OsString, bool);
+  type CachedArchive = ([u8; 10], u64, OsString);
 
   fn scan_archives(dir: &CapDir, base: &str) -> io::Result<Vec<ArchiveEntry>> {
     let mut out = Vec::new();
@@ -100,23 +102,17 @@ mod file {
     Ok(out)
   }
 
-  fn prune_archives(dir: &CapDir, base: &str, max_files: usize) -> io::Result<()> {
-    let mut archives: Vec<_> = scan_archives(dir, base)?.into_iter().filter(|(_, _, _, is_regular)| *is_regular).collect();
-    if archives.len() > max_files {
-      archives.sort_unstable_by_key(|a| (a.0, a.1));
-      for (_, _, old, _) in archives.drain(..archives.len() - max_files) {
-        match dir.symlink_metadata(&old) {
-          Ok(m) if !m.is_file() => continue,
-          Ok(_) => {}
-          Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-          Err(e) => return Err(e),
-        }
-        if let Err(e) = dir.remove_file(&old)
-          && e.kind() != io::ErrorKind::NotFound
-        {
-          return Err(e);
-        }
-      }
+  fn remove_regular_archive(dir: &CapDir, name: &OsString) -> io::Result<()> {
+    match dir.symlink_metadata(name) {
+      Ok(m) if !m.is_file() => return Ok(()),
+      Ok(_) => {}
+      Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+      Err(e) => return Err(e),
+    }
+    if let Err(e) = dir.remove_file(name)
+      && e.kind() != io::ErrorKind::NotFound
+    {
+      return Err(e);
     }
     Ok(())
   }
@@ -155,6 +151,7 @@ mod file {
     day: Option<u64>,
     last_archive_day: Option<u64>,
     seq: u64,
+    archives: Option<VecDeque<CachedArchive>>,
   }
   impl FileState {
     fn open_new(path: &Path) -> io::Result<Self> {
@@ -165,7 +162,7 @@ mod file {
       let file_name_str = file_name.to_str().ok_or_else(|| invalid("invalid log file name"))?.to_owned();
       let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
       let dir = create_dir_all_nofollow(parent, true)?;
-      let mut state = Self { dir, file_name: file_name.to_os_string(), file_name_str, file: None, size: 0, day: None, last_archive_day: None, seq: 0 };
+      let mut state = Self { dir, file_name: file_name.to_os_string(), file_name_str, file: None, size: 0, day: None, last_archive_day: None, seq: 0, archives: None };
       state.open_in_dir(None)?;
       Ok(state)
     }
@@ -184,8 +181,9 @@ mod file {
       }
       crossed
     }
-    fn next_archive_name(&mut self, archive_day: u64) -> io::Result<String> {
+    fn next_archive_name(&mut self, archive_day: u64) -> io::Result<(String, [u8; 10], u64)> {
       let date = utc_date(archive_day);
+      let date_bytes: [u8; 10] = date.as_bytes().try_into().map_err(|_| invalid("invalid archive date"))?;
       let next_seq = |s: u64| s.checked_add(1).ok_or_else(|| invalid("archive sequence overflow"));
       let (mut seq, mut scanned) = (if self.last_archive_day == Some(archive_day) { next_seq(self.seq)? } else { 1 }, false);
       loop {
@@ -193,17 +191,44 @@ mod file {
         match self.dir.symlink_metadata(&cand) {
           Err(e) if e.kind() == io::ErrorKind::NotFound => {
             (self.last_archive_day, self.seq) = (Some(archive_day), seq);
-            return Ok(cand);
+            return Ok((cand, date_bytes, seq));
           }
           Ok(_) if !scanned => {
             scanned = true;
-            let max_seq = scan_archives(&self.dir, &self.file_name_str)?.into_iter().filter(|(d, _, _, _)| d.as_slice() == date.as_bytes()).map(|(_, s, _, _)| s).max().unwrap_or(seq);
+            let max_seq = scan_archives(&self.dir, &self.file_name_str)?.into_iter().filter(|(d, _, _, _)| d == &date_bytes).map(|(_, s, _, _)| s).max().unwrap_or(seq);
             seq = next_seq(max_seq.max(seq))?;
           }
           Ok(_) => seq = next_seq(seq)?,
           Err(e) => return Err(e),
         }
       }
+    }
+    fn record_archive(&mut self, entry: CachedArchive) {
+      let Some(archives) = self.archives.as_mut() else {
+        return;
+      };
+      if archives.back().is_none_or(|last| (last.0, last.1) <= (entry.0, entry.1)) {
+        archives.push_back(entry);
+      } else {
+        let pos = archives.iter().position(|cur| (cur.0, cur.1) > (entry.0, entry.1)).unwrap_or(archives.len());
+        archives.insert(pos, entry);
+      }
+    }
+    fn prune_cached(&mut self, max_files: usize) -> io::Result<()> {
+      let archives = match self.archives.as_mut() {
+        Some(cached) => cached,
+        None => {
+          let mut found: Vec<CachedArchive> = scan_archives(&self.dir, &self.file_name_str)?.into_iter().filter_map(|(d, s, n, reg)| reg.then_some((d, s, n))).collect();
+          found.sort_unstable_by_key(|a| (a.0, a.1));
+          self.archives.insert(VecDeque::from(found))
+        }
+      };
+      while archives.len() > max_files {
+        if let Some((_, _, old)) = archives.pop_front() {
+          remove_regular_archive(&self.dir, &old)?;
+        }
+      }
+      Ok(())
     }
     fn rotate(&mut self, archive_day: u64, next_day: u64) -> io::Result<()> {
       if let Some(mut f) = self.file.take() {
@@ -213,11 +238,12 @@ mod file {
         Ok(m) if m.file_type().is_symlink() => return Err(invalid("symlinked log file")),
         Ok(m) if !m.is_file() => return Err(invalid("log path is not a regular file")),
         Ok(_) => {
-          let target = self.next_archive_name(archive_day)?;
+          let (target, date_bytes, seq) = self.next_archive_name(archive_day)?;
           if self.dir.symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(invalid("symlinked archive target"));
           }
           self.dir.rename(&self.file_name, &self.dir, &target)?;
+          self.record_archive((date_bytes, seq, OsString::from(target)));
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
@@ -244,6 +270,9 @@ mod file {
     }
     pub fn last_error(&self) -> Option<String> {
       self.last_error.get()
+    }
+    pub fn shutdown(&self) {
+      self.worker.shutdown();
     }
     fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
       let (rotation, max_files) = (self.rotation, self.max_files);
@@ -288,7 +317,7 @@ mod file {
             *dirty = true;
           }
           if let Some(limit) = prune_limit {
-            prune_archives(&state.dir, &state.file_name_str, limit).map_err(|e| e.to_string())?;
+            state.prune_cached(limit).map_err(|e| e.to_string())?;
           }
           Ok(())
         },
@@ -298,9 +327,7 @@ mod file {
     fn flush_sink(&self) {
       self.worker.flush();
     }
-    fn shutdown_sink(&self) {
-      self.worker.shutdown();
-    }
+    fn shutdown_sink(&self) {}
   }
   impl_sink_exporter!(FileExporter);
 }
