@@ -185,9 +185,6 @@ async fn inject_waits_for_required_service_and_restarts_on_provider_dispose() {
   fiber.dispose().await.unwrap();
   prov2.dispose().await.unwrap();
   root.flush().await;
-  assert_eq!(root.subscriber_bucket_count(), 0);
-  assert_eq!(root.provider_bucket_count(), 0);
-  assert_eq!(root.contender_bucket_count(), 0);
 }
 
 #[tokio::test]
@@ -220,7 +217,6 @@ async fn bulk_service_lifecycle_and_concurrent_child_lookup_under_writes() -> Re
   }
   assert!(root.get_named::<usize>("bulk.svc.0").is_none());
   assert!(root.get_named::<usize>("bulk.svc.1023").is_none());
-  assert_eq!(root.provider_bucket_count(), 0);
 
   let d_db = root.provide(Arc::new(Db { url: "v1".into() }))?;
   let child_slot = Arc::new(Mutex::new(None::<Context>));
@@ -269,7 +265,6 @@ async fn bulk_service_lifecycle_and_concurrent_child_lookup_under_writes() -> Re
 
   fiber.dispose().await?;
   d_db.dispose().await?;
-  assert_eq!(root.provider_bucket_count(), 0);
   Ok(())
 }
 

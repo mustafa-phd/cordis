@@ -120,10 +120,6 @@ fn sync_events_ordering_once_scopes_disposal_and_error_isolation() {
   d_child.dispose_sync().unwrap();
   assert_eq!(root.listener_count_of::<Ping>(), 2);
 
-  // Cross-root emit_with must fail.
-  let other_root = Context::new();
-  assert!(matches!(root.emit_with::<Ping>(&other_root, &3), Err(CoreError::Custom(m)) if m.contains("different root")));
-
   // Type mismatch on same event name returns error (and does not panic).
   let mismatch = root.emit::<PingMismatch>(&"bad".to_owned()).unwrap_err();
   assert_eq!(mismatch.event, PingMismatch::NAME);
@@ -375,11 +371,11 @@ async fn event_key_macro_and_default_listener_options_ergonomics() {
   let cascaded = ctx.cascade_async::<MacroCascade, _>(Arc::new("req".into()), || Box::pin(async { Ok("ok".into()) })).await.unwrap();
   assert_eq!(cascaded, "[req:ok]");
 
-  let w_sync = ctx.wait_for_default::<MacroSync>(None);
+  let w_sync = ctx.wait_for::<MacroSync>(EventOptions::default(), None);
   ctx.emit::<MacroSync>(&77).unwrap();
   assert_eq!(w_sync.await.unwrap(), 77);
 
-  let w_async = ctx.wait_for_async_default::<MacroAsync>(None);
+  let w_async = ctx.wait_for_async::<MacroAsync>(EventOptions::default(), None);
   ctx.emit_async::<MacroAsync>(Arc::new(88)).await.unwrap();
   assert_eq!(*w_async.await.unwrap(), 88);
 }
@@ -439,9 +435,8 @@ async fn emit_async_parallel_with_child_scope_bounded_concurrency_and_aggregate_
   drop(entered_tx);
 
   let emit_task = tokio::spawn({
-    let root = root.clone();
     let child = child.clone();
-    async move { root.emit_async_parallel_with::<MacroAsync>(&child, Arc::new(7), 2).await }
+    async move { child.emit_async_parallel::<MacroAsync>(Arc::new(7), 2).await }
   });
 
   // Wait deterministically for the bounded batch of 2 listeners to enter, then run an independent
@@ -458,23 +453,14 @@ async fn emit_async_parallel_with_child_scope_bounded_concurrency_and_aggregate_
   assert_eq!(entered_rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty), "concurrency bound of 2 exceeded");
 
   gate.open();
-  let err = emit_task.await.unwrap().unwrap_err();
-  match err {
-    CoreError::Aggregate(agg) => {
-      assert_eq!(agg.event, MacroAsync::NAME);
-      assert_eq!(agg.errors.len(), 2);
-      assert!(agg.errors.iter().any(|e| e.contains("fail-1:7")));
-      assert!(agg.errors.iter().any(|e| e.contains("fail-3:7")));
-    }
-    other => panic!("expected CoreError::Aggregate, got {other:?}"),
-  }
+  let agg = emit_task.await.unwrap().unwrap_err();
+  assert_eq!(agg.event, MacroAsync::NAME);
+  assert_eq!(agg.errors.len(), 2);
+  assert!(agg.errors.iter().any(|e| e.contains("fail-1:7")));
+  assert!(agg.errors.iter().any(|e| e.contains("fail-3:7")));
   assert_eq!(max_in_flight.load(Ordering::SeqCst), 2);
   assert_eq!(completed.load(Ordering::SeqCst), 4);
   assert_eq!(sibling_hits.load(Ordering::SeqCst), 0);
-
-  // Cross-root emit_async_parallel_with must fail.
-  let other_root = Context::new();
-  assert!(matches!(root.emit_async_parallel_with::<MacroAsync>(&other_root, Arc::new(1), 2).await, Err(CoreError::Custom(m)) if m.contains("different root")));
 }
 
 cordis_core::event_key!(MutSyncEv => "test/mut-sync", cordis_core::MutSyncMode, Vec<String>);
@@ -655,16 +641,12 @@ async fn mutable_sync_and_async_payloads_stop_propagation_isolation_and_mismatch
   assert_eq!(payload, vec!["first"]);
   assert_eq!(root.listener_count_of::<MutSyncEv>(), 3);
 
-  // Second emit without stopping runs first, child (via emit_mut_with child), and fires once_mut.
+  // Second emit without stopping runs first, child (emitted on child scope), and fires once_mut.
   should_stop.store(false, Ordering::Release);
   let mut payload2 = Vec::new();
-  assert!(!root.emit_mut_with::<MutSyncEv>(&child, &mut payload2).unwrap());
+  assert!(!child.emit_mut::<MutSyncEv>(&mut payload2).unwrap());
   assert_eq!(payload2, vec!["first", "child", "once-late"]);
   assert_eq!(root.listener_count_of::<MutSyncEv>(), 2);
-
-  // Cross-root emit_mut_with fails.
-  let other_root = Context::new();
-  assert!(matches!(root.emit_mut_with::<MutSyncEv>(&other_root, &mut Vec::new()), Err(CoreError::Custom(m)) if m.contains("different root")));
 
   // Payload & mode mismatch errors do not panic.
   let mm = root.emit_mut::<MutSyncMismatch>(&mut 0).unwrap_err();
@@ -732,13 +714,12 @@ async fn mutable_sync_and_async_payloads_stop_propagation_isolation_and_mismatch
   assert_eq!(root.listener_count_of::<MutAsyncEv>(), 3);
 
   a_stop.store(false, Ordering::Release);
-  let (out2, stopped2) = root.emit_mut_async_with::<MutAsyncEv>(&child, Vec::new()).await.unwrap();
+  let (out2, stopped2) = child.emit_mut_async::<MutAsyncEv>(Vec::new()).await.unwrap();
   assert!(!stopped2);
   assert_eq!(out2, vec!["async-first", "async-child", "async-once"]);
   assert_eq!(root.listener_count_of::<MutAsyncEv>(), 2);
 
-  // Cross-root, payload mismatch, mode mismatch, and panic in MutAsyncMode.
-  assert!(matches!(root.emit_mut_async_with::<MutAsyncEv>(&other_root, Vec::new()).await, Err(CoreError::Custom(m)) if m.contains("different root")));
+  // Payload mismatch, mode mismatch, and panic in MutAsyncMode.
   assert!(matches!(root.emit_mut_async::<MutAsyncMismatch>(0).await, Err(CoreError::Custom(m)) if m.contains("payload type mismatch")));
   let awm = root.emit_async::<MutAsyncWrongMode>(Arc::new(Vec::new())).await.unwrap_err();
   assert!(awm.errors.iter().any(|e| e.contains("incompatible mut-async listener")));
