@@ -149,7 +149,18 @@ impl TemplateValue {
     serde_json::to_string(&JsonTemplateValue(self, 0)).unwrap_or_else(|_| String::from("null"))
   }
 
+  #[inline]
   pub fn alloc_weight_capped(&self, limit: usize) -> usize {
+    match self {
+      Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) => 1,
+      Self::String(s) => s.len().max(1),
+      Self::List(v) if v.is_empty() => 1,
+      Self::Map(m) if m.is_empty() => 1,
+      _ => self.alloc_weight_capped_nested(limit),
+    }
+  }
+
+  fn alloc_weight_capped_nested(&self, limit: usize) -> usize {
     let (mut total, mut st) = (0usize, vec![self]);
     while let Some(node) = st.pop() {
       match node {
@@ -662,12 +673,14 @@ mod runtime {
         }
       }
     }
-    fn record_emit_once(&self, em: &mut HashSet<HeadKey>) {
-      for k in self.1.keys() {
+    fn drain_keys(self, em: &mut HashSet<HeadKey>, keys: &mut HashSet<HeadKey>) -> Vec<Html> {
+      for (k, _) in self.1 {
         if k.emit_once() {
           em.insert(k.clone());
         }
+        keys.insert(k);
       }
+      self.0
     }
     fn retain_by(mut self, mut keep: impl FnMut(HeadKey) -> bool) -> Vec<Html> {
       let mut drop_idx: Option<Vec<bool>> = None;
@@ -989,10 +1002,13 @@ mod runtime {
     }
   }
   impl ResponseMetaState {
-    fn ordered_headers(&self) -> Vec<(bool, &str, &str)> {
-      let mut flat: Vec<_> = self.headers.values().flat_map(|(_, v)| v.iter()).collect();
+    fn sorted_entries(&self) -> Vec<&HeaderEntry> {
+      let mut flat = Vec::with_capacity(self.count);
+      for (_, v) in self.headers.values() {
+        flat.extend(v.iter());
+      }
       flat.sort_unstable_by_key(|e| e.0);
-      flat.into_iter().map(|&(_, r, ref k, ref v)| (r, k.as_str(), v.as_str())).collect()
+      flat
     }
   }
   impl PartialEq for ResponseMetaState {
@@ -1003,7 +1019,7 @@ mod runtime {
         && self.max_header_bytes == other.max_header_bytes
         && self.count == other.count
         && self.bytes == other.bytes
-        && self.ordered_headers() == other.ordered_headers()
+        && self.sorted_entries().into_iter().map(|&(_, r, ref k, ref v)| (r, k.as_str(), v.as_str())).eq(other.sorted_entries().into_iter().map(|&(_, r, ref k, ref v)| (r, k.as_str(), v.as_str())))
     }
   }
   impl Eq for ResponseMetaState {}
@@ -1110,7 +1126,7 @@ mod runtime {
       lock(&self.0).status
     }
     pub fn headers(&self) -> Vec<(String, String)> {
-      lock(&self.0).ordered_headers().into_iter().map(|(_, k, v)| (k.to_owned(), v.to_owned())).collect()
+      lock(&self.0).sorted_entries().into_iter().map(|(_, _, k, v)| (k.clone(), v.clone())).collect()
     }
     pub fn apply_headers(&self, mut set: impl FnMut(&str, &str), mut append: impl FnMut(&str, &str)) {
       let ops: Vec<_> = {
@@ -1118,7 +1134,7 @@ mod runtime {
         if g.count == 0 {
           return;
         }
-        g.ordered_headers().into_iter().map(|(r, k, v)| (r, k.to_owned(), v.to_owned())).collect()
+        g.sorted_entries().into_iter().map(|&(_, r, ref k, ref v)| (r, k.clone(), v.clone())).collect()
       };
       for (replace, k, v) in ops {
         if replace { set(&k, &v) } else { append(&k, &v) }
@@ -1202,40 +1218,26 @@ mod runtime {
       }
     }
   }
+  macro_rules! opt_setters {
+    ($($f:ident($field:ident: $t:ty => $e:expr)),* $(,)?) => {
+      $(pub fn $f(mut self, $field: $t) -> Self { self.$field = $e; self })*
+    };
+  }
   impl RenderOptions {
     pub fn new() -> Self {
       Self::default()
     }
-    pub fn with_nonce(mut self, n: impl Into<String>) -> Self {
-      self.nonce = Some(n.into());
-      self
-    }
-    pub fn with_nonce_policy(mut self, policy: NoncePolicy) -> Self {
-      self.nonce_policy = policy;
-      self
-    }
-    pub fn with_error_mode(mut self, m: ErrorMode) -> Self {
-      self.error_mode = m;
-      self
-    }
+    opt_setters!(
+      with_nonce(nonce: impl Into<String> => Some(nonce.into())),
+      with_nonce_policy(nonce_policy: NoncePolicy => nonce_policy),
+      with_error_mode(error_mode: ErrorMode => error_mode),
+      with_max_output_bytes(max_output_bytes: Option<usize> => max_output_bytes),
+      with_max_suspense_boundaries(max_suspense_boundaries: Option<usize> => max_suspense_boundaries),
+      with_response_meta(response: ResponseMeta => response),
+      with_emit_link_headers(emit_link_headers: bool => emit_link_headers),
+    );
     pub fn with_error_fallback(mut self, f: impl Fn(&SsrError) -> String + Send + Sync + 'static) -> Self {
       self.error_fallback = Some(Arc::new(f));
-      self
-    }
-    pub fn with_max_output_bytes(mut self, max: Option<usize>) -> Self {
-      self.max_output_bytes = max;
-      self
-    }
-    pub fn with_max_suspense_boundaries(mut self, max: Option<usize>) -> Self {
-      self.max_suspense_boundaries = max;
-      self
-    }
-    pub fn with_response_meta(mut self, response: ResponseMeta) -> Self {
-      self.response = response;
-      self
-    }
-    pub fn with_emit_link_headers(mut self, emit: bool) -> Self {
-      self.emit_link_headers = emit;
       self
     }
     pub fn try_for_request_with<F>(&self, gen_nonce: F) -> Result<Self, SsrError>
@@ -1426,26 +1428,49 @@ mod runtime {
     walk(&mut st, o, h, t, Mode::Ooo(p), has_island, budget);
   }
   fn write_elem_attrs(attrs: &Attrs, out: &mut String) {
+    let mut low = [0u8; 16];
     for (n, v) in attrs {
-      if !valid_name(n) || is_event_handler_attr(n) || is_srcdoc_attr(n) || is_reserved_cordis_attr(n) || (is_dom_id_attr(n) && is_blocked_fragment_id(v)) {
+      let nb = n.as_bytes();
+      if nb.is_empty() {
         continue;
       }
-      if is_url_attr(n) {
-        write_attr(out, n, sanitize_url_slice(v));
-      } else if is_srcset_attr(n) {
-        out.extend([" ", n.as_ref(), "=\""]);
-        let Ok(()) = visit_sanitized_srcset_attr::<std::convert::Infallible>(v, |seg| {
-          write_escaped_attr(seg, out);
-          Ok(())
-        });
-        out.push('"');
-      } else {
-        write_attr(out, n, v);
+      let mut valid = true;
+      for (i, &b) in nb.iter().enumerate() {
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':')) {
+          valid = false;
+          break;
+        }
+        if i < 16 {
+          low[i] = b.to_ascii_lowercase();
+        }
       }
+      if !valid || (nb.len() > 2 && low[0] == b'o' && low[1] == b'n') || (nb.len() >= 11 && &low[..11] == b"data-cordis") {
+        continue;
+      }
+      if nb.len() <= 10 {
+        match &low[..nb.len()] {
+          b"srcdoc" => continue,
+          b"id" | b"name" if is_blocked_fragment_id(v) => continue,
+          b"src" | b"href" | b"cite" | b"data" | b"action" | b"poster" | b"formaction" | b"xlink:href" => {
+            write_attr(out, n, sanitize_url_slice(v));
+            continue;
+          }
+          b"srcset" => {
+            out.push(' ');
+            out.push_str(n);
+            out.push_str("=\"");
+            let Ok(()) = visit_sanitized_srcset_attr::<std::convert::Infallible>(v, |seg| {
+              write_escaped_attr(seg, out);
+              Ok(())
+            });
+            out.push('"');
+            continue;
+          }
+          _ => {}
+        }
+      }
+      write_attr(out, n, v);
     }
-  }
-  fn is_rawtext_or_rcdata_tag(tag: &str) -> bool {
-    RAW_TAGS.iter().any(|&t| tag.eq_ignore_ascii_case(t))
   }
   #[inline]
   fn emit_tpl(tmpl: &mut Option<&mut TemplateScanState>, out: &mut String, scratch: &mut String, write_fn: impl FnOnce(&mut String)) {
@@ -1493,6 +1518,8 @@ mod runtime {
               Mode::Ooo(_) => {
                 if let Some(hs) = head.as_deref_mut() {
                   hs.hoisted.extend(v);
+                } else if v.len() <= 1 && v.first().is_none_or(|n| !matches!(n, Html::Fragment(_) | Html::Head(_))) {
+                  push_rev(st, v);
                 } else {
                   let mut hc = HeadCollector::default();
                   hc.extend(v);
@@ -1801,13 +1828,12 @@ mod runtime {
         return fail(e);
       }
       let mut core = StreamCore::new(opts, 0, has_island);
-      hs.hoisted.record_emit_once(&mut core.em);
-      core.head_keys.extend(hs.hoisted.1.keys().cloned());
-      core.synthesize_links(&hs.hoisted.0);
+      let hoisted_nodes = hs.hoisted.drain_keys(&mut core.em, &mut core.head_keys);
+      core.synthesize_links(&hoisted_nodes);
       let mut head_html = String::new();
       budget.base_bytes = hs.pre.as_ref().map_or(0, String::len).saturating_add(shell.len());
       let head_pend_start = pend.0.len();
-      walk_v(hs.hoisted.0, &mut head_html, None, None, Some(&mut pend), &mut has_island, &mut budget);
+      walk_v(hoisted_nodes, &mut head_html, None, None, Some(&mut pend), &mut has_island, &mut budget);
       if let Some(e) = budget.err.take() {
         return fail(e);
       }
@@ -1846,8 +1872,9 @@ mod runtime {
     }
 
     fn init_in_order(html: Html, opts: &RenderOptions) -> Self {
-      let mut engine = Self { core: StreamCore::new(opts, 0, false), mode: EngineMode::InOrder(InOrderMode { out: String::with_capacity(initial_capacity(&html)), ..Default::default() }) };
-      match engine.walk_in_order(html, 0, false) {
+      let cap = initial_capacity(&html);
+      let mut engine = Self { core: StreamCore::new(opts, 0, false), mode: EngineMode::InOrder(InOrderMode::default()) };
+      match engine.walk_in_order(html, 0, false, cap) {
         Ok(segs) => {
           if engine.core.emit_link_headers {
             for seg in &segs {
@@ -1898,8 +1925,8 @@ mod runtime {
       Some((Err(e), self))
     }
 
-    fn walk_in_order(&mut self, html: Html, extra_base: usize, is_head: bool) -> Result<Vec<Seg>, SsrError> {
-      let (mut st, mut segs, mut pend, mut tail) = (vec![Frame::Node(html)], Vec::new(), (Vec::new(), self.core.nid), String::new());
+    fn walk_in_order(&mut self, html: Html, extra_base: usize, is_head: bool, cap: usize) -> Result<Vec<Seg>, SsrError> {
+      let (mut st, mut segs, mut pend, mut tail) = (vec![Frame::Node(html)], Vec::new(), (Vec::new(), self.core.nid), String::with_capacity(cap));
       let mut budget = self.core.budget(extra_base);
       walk(&mut st, &mut tail, None, None, Mode::InOrder(&mut segs, &mut pend), &mut self.io_mut().has_island, &mut budget);
       if let Some(e) = budget.err.take() {
@@ -1965,7 +1992,7 @@ mod runtime {
           Seg::Head(v) => {
             let mut hc = HeadCollector::default();
             hc.extend(v);
-            match self.walk_in_order(Html::Fragment(hc.0), out.len(), false) {
+            match self.walk_in_order(Html::Fragment(hc.0), out.len(), false, 0) {
               Ok(segs) => prepend(q, segs),
               Err(e) => return DrainStop::FatalErr(e),
             }
@@ -1978,7 +2005,7 @@ mod runtime {
             }
             out.extend(["</", tag, ">"]);
           }
-          Seg::HeadTag(tag, ch) => match self.walk_in_order(Html::Fragment(ch), out.len(), false) {
+          Seg::HeadTag(tag, ch) => match self.walk_in_order(Html::Fragment(ch), out.len(), false, 0) {
             Ok(mut segs) => {
               segs.push(Seg::Html(format!("</{tag}>")));
               prepend(q, segs);
@@ -2021,7 +2048,7 @@ mod runtime {
       let entry = match res {
         Ok(node) => {
           let (node, is_head_slot) = self.core.filter_head_slot(id, node);
-          match self.walk_in_order(node, out_len, is_head_slot) {
+          match self.walk_in_order(node, out_len, is_head_slot, 0) {
             Ok(segs) => Ok(segs),
             Err(e @ SsrError::Limit(_)) => return Err(e),
             Err(e) => Err(e),
@@ -2047,15 +2074,13 @@ mod runtime {
     async fn flush_head(&mut self, is_final: bool) -> Result<Option<String>, SsrError> {
       let (nodes, pre, out_len) = {
         let EngineMode::InOrder(io) = &mut self.mode else { unreachable!() };
-        io.hs.hoisted.record_emit_once(&mut self.core.em);
-        self.core.head_keys.extend(io.hs.hoisted.1.keys().cloned());
-        (std::mem::take(&mut io.hs.hoisted).0, io.hs.pre.take(), io.out.len())
+        (std::mem::take(&mut io.hs.hoisted).drain_keys(&mut self.core.em, &mut self.core.head_keys), io.hs.pre.take(), io.out.len())
       };
       self.core.synthesize_links(&nodes);
       let mut head_html = String::new();
       if !nodes.is_empty() {
         let extra = pre.as_ref().map_or(0, String::len).saturating_add(out_len);
-        let mut hq = VecDeque::from(self.walk_in_order(Html::Fragment(nodes), extra, true)?);
+        let mut hq = VecDeque::from(self.walk_in_order(Html::Fragment(nodes), extra, true, 0)?);
         self.drain_to_completion(&mut hq, &mut head_html, false).await?;
       }
       let io = self.io_mut();
@@ -2115,7 +2140,7 @@ mod runtime {
               r.unwrap_or_else(|e| slot_fb.unwrap_or_else(|| raw(self.core.fallback_html(&e))))
             }
           };
-          let (mut chunk, mut pend, mut budget) = (String::new(), (Vec::new(), self.core.nid), self.core.budget(0));
+          let (mut chunk, mut pend, mut budget) = (String::with_capacity(256), (Vec::new(), self.core.nid), self.core.budget(0));
           Self::write_ooo_slot(&mut self.core, &ooo.open, id, node, &mut chunk, Some(&mut pend), &mut budget);
           if let Some(e) = budget.err.take() {
             return self.abort(e);
@@ -2343,11 +2368,13 @@ mod runtime {
     while i < b.len() {
       match state {
         CssState::Comment => {
-          if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
-            i += 2;
-            state = CssState::Normal;
-          } else {
+          let Some(rel) = memchr(b'*', &b[i..]) else {
+            return false;
+          };
+          i += rel + 1;
+          if b.get(i) == Some(&b'/') {
             i += 1;
+            state = CssState::Normal;
           }
         }
         CssState::Normal => {
@@ -2486,6 +2513,7 @@ mod runtime {
     fn is_safe_url_scheme(s) = is_ascii_lower!(s, b"http" | b"https" | b"mailto" | b"tel");
     pub fn is_void_tag(t) = is_ascii_lower!(t, b"area" | b"base" | b"br" | b"col" | b"embed" | b"hr" | b"img" | b"input" | b"link" | b"meta" | b"source" | b"track" | b"wbr");
     pub fn is_raw_text_tag(t) = is_ascii_lower!(t, b"style" | b"script" | b"textarea" | b"title" | b"xmp" | b"noembed" | b"noframes" | b"plaintext");
+    fn is_rawtext_or_rcdata_tag(t) = is_ascii_lower!(t, b"textarea" | b"style" | b"script" | b"title" | b"xmp" | b"iframe" | b"noembed" | b"noframes" | b"noscript" | b"plaintext");
     pub fn is_url_attr(n) = is_ascii_lower!(n, b"src" | b"href" | b"cite" | b"data" | b"action" | b"poster" | b"formaction" | b"xlink:href");
     fn valid_name(n) = !n.is_empty() && name_len(n) == n.len();
     pub fn is_event_handler_attr(n) = n.len() > 2 && n.as_bytes()[..2].eq_ignore_ascii_case(b"on");
@@ -2494,7 +2522,25 @@ mod runtime {
     pub fn is_srcset_attr(n) = n.eq_ignore_ascii_case("srcset");
   );
 
-  fn write_rep(s: &str, mut p: usize, o: &mut String, find: fn(&str, usize) -> Option<usize>, emit: fn(&str, usize, &mut String) -> usize) {
+  /// SIMD-accelerated single-byte search (delegates to `memchr`).
+  #[inline]
+  pub fn find_byte(needle: u8, hay: &[u8]) -> Option<usize> {
+    memchr(needle, hay)
+  }
+  /// SIMD-accelerated 2-byte search (delegates to `memchr2`).
+  #[inline]
+  pub fn find_byte2(a: u8, b: u8, hay: &[u8]) -> Option<usize> {
+    memchr2(a, b, hay)
+  }
+  /// SIMD-accelerated 3-byte search (delegates to `memchr3`).
+  #[inline]
+  pub fn find_byte3(a: u8, b: u8, c: u8, hay: &[u8]) -> Option<usize> {
+    memchr3(a, b, c, hay)
+  }
+
+  #[inline]
+  fn write_rep<F: Fn(&str, usize) -> Option<usize>, E: Fn(&str, usize, &mut String) -> usize>(s: &str, mut p: usize, o: &mut String, find: F, emit: E) {
+    o.reserve(s.len().saturating_add(8));
     let mut last = 0;
     loop {
       o.push_str(&s[last..p]);
@@ -2504,6 +2550,7 @@ mod runtime {
     }
     o.push_str(&s[last..]);
   }
+  #[inline]
   fn esc_byte(s: &str, p: usize, o: &mut String) -> usize {
     o.push_str(match s.as_bytes()[p] {
       b'&' => "&amp;",
@@ -2514,8 +2561,31 @@ mod runtime {
     });
     1
   }
+  #[inline]
   fn find_attr_escape(s: &str, i: usize) -> Option<usize> {
-    s.as_bytes()[i..].iter().position(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\'')).map(|r| i + r)
+    let bytes = &s.as_bytes()[i..];
+    let a = memchr3(b'&', b'<', b'>', bytes);
+    let b = memchr2(b'"', b'\'', &bytes[..a.unwrap_or(bytes.len())]);
+    b.or(a).map(|r| i + r)
+  }
+  #[inline]
+  fn find_script_json_escape(s: &str, mut i: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    while i < b.len() {
+      let slice = &b[i..];
+      let a = memchr3(b'<', b'>', b'&', slice);
+      let limit = a.unwrap_or(slice.len());
+      if let Some(e2) = memchr(0xE2, &slice[..limit]) {
+        let pos = i + e2;
+        if b.get(pos + 1) == Some(&0x80) && matches!(b.get(pos + 2), Some(0xA8 | 0xA9)) {
+          return Some(pos);
+        }
+        i = pos + 1;
+        continue;
+      }
+      return a.map(|r| i + r);
+    }
+    None
   }
   fn is_tag_match(s: &str, pre: &str, tag: &[u8], allow_eof: bool) -> bool {
     s.strip_prefix(pre).is_some_and(|a| has_ascii_prefix(a, tag) && is_tag_boundary(a, tag.len(), allow_eof))
@@ -2531,16 +2601,17 @@ mod runtime {
     }
     None
   }
+  #[inline]
   fn esc_script_json_char(s: &str, p: usize, o: &mut String) -> usize {
-    let Some(c) = s[p..].chars().next() else { return 0 };
-    o.push_str(match c {
-      '<' => r"\u003c",
-      '>' => r"\u003e",
-      '&' => r"\u0026",
-      '\u{2028}' => r"\u2028",
-      _ => r"\u2029",
-    });
-    c.len_utf8()
+    let b = s.as_bytes();
+    let (rep, len) = match b[p] {
+      b'<' => (r"\u003c", 1),
+      b'>' => (r"\u003e", 1),
+      b'&' => (r"\u0026", 1),
+      _ => (if b.get(p + 2) == Some(&0xA8) { r"\u2028" } else { r"\u2029" }, 3),
+    };
+    o.push_str(rep);
+    len
   }
   macro_rules! def_esc {
   ($($cow:ident, $write:ident, $find:expr, $emit:expr);* $(;)?) => {$(
@@ -2553,10 +2624,8 @@ mod runtime {
     escape_attr, write_escaped_attr, find_attr_escape, esc_byte;
     escape_style, write_escaped_style, |s: &str, mut i: usize| { let b = s.as_bytes(); while let Some(r) = memchr(b'<', &b[i..]) { if b.get(i + r + 1) == Some(&b'/') { return Some(i + r); } i += r + 1; } None }, |_, _, o| { o.push_str("<\\/"); 2 };
     escape_template, write_escaped_template, find_template_close, |_, _, o| { o.push_str("&lt;"); 1 };
-    escape_script_json, write_escaped_script_json, |s: &str, i: usize| s[i..].find(['<', '>', '&', '\u{2028}', '\u{2029}']).map(|r| i + r), esc_script_json_char;
+    escape_script_json, write_escaped_script_json, find_script_json_escape, esc_script_json_char;
   );
-
-  const RAW_TAGS: &[&str] = &["textarea", "style", "script", "title", "xmp", "iframe", "noembed", "noframes", "noscript", "plaintext"];
 
   #[derive(Default, Clone, Copy, PartialEq, Eq)]
   struct ScriptEsc(u8);
@@ -2857,9 +2926,10 @@ mod runtime {
       if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc.is_active() {
         self.script_esc.step(slice);
       }
-      let text = String::from_utf8_lossy(slice);
+      let text = std::str::from_utf8(slice).map_or_else(|_| String::from_utf8_lossy(slice), Cow::Borrowed);
       if let Some(rest) = text.strip_prefix('<') {
-        out.extend(["&lt;", rest]);
+        out.push_str("&lt;");
+        out.push_str(rest);
       } else {
         out.push_str(&text);
       }
@@ -2973,9 +3043,20 @@ mod runtime {
         {
           return m;
         }
-        for &rt in RAW_TAGS {
-          if let Some(m) = check(b"<", rt.as_bytes(), false, TokKind::Tag(TagPending::OpenRaw(rt))) {
-            return m;
+        if let Some(&b1) = cand.get(1) {
+          let raw_cands: &[&'static str] = match b1.to_ascii_lowercase() {
+            b't' => &["textarea", "title"],
+            b's' => &["style", "script"],
+            b'x' => &["xmp"],
+            b'i' => &["iframe"],
+            b'n' => &["noembed", "noframes", "noscript"],
+            b'p' => &["plaintext"],
+            _ => &[],
+          };
+          for &rt in raw_cands {
+            if let Some(m) = check(b"<", rt.as_bytes(), false, TokKind::Tag(TagPending::OpenRaw(rt))) {
+              return m;
+            }
           }
         }
       }
@@ -3357,7 +3438,6 @@ mod runtime {
 
   /// Decodes HTML numeric character references and common named entities.
   pub fn decode_entities(s: &str) -> Cow<'_, str> {
-    const NAMED: [(&str, char); 10] = [("amp", '&'), ("lt", '<'), ("gt", '>'), ("quot", '"'), ("apos", '\''), ("colon", ':'), ("tab", '\t'), ("newline", '\n'), ("sol", '/'), ("bsol", '\\')];
     if memchr(b'&', s.as_bytes()).is_none() {
       return Cow::Borrowed(s);
     }
@@ -3374,7 +3454,19 @@ mod runtime {
           continue;
         }
       } else if let Some(e) = memchr(b';', &r.as_bytes()[..r.len().min(8)])
-        && let Some(c) = NAMED.iter().find_map(|&(k, v)| r[..e].eq_ignore_ascii_case(k).then_some(v))
+        && let Some(c) = lower_ascii(&r[..e], &mut [0; 16]).and_then(|l| match l {
+          b"amp" => Some('&'),
+          b"lt" => Some('<'),
+          b"gt" => Some('>'),
+          b"quot" => Some('"'),
+          b"apos" => Some('\''),
+          b"colon" => Some(':'),
+          b"tab" => Some('\t'),
+          b"newline" => Some('\n'),
+          b"sol" => Some('/'),
+          b"bsol" => Some('\\'),
+          _ => None,
+        })
       {
         out.push(c);
         r = &r[e + 1..];

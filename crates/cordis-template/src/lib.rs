@@ -18,10 +18,11 @@ use cordis_core::{CallableService, Component, Context as CordisContext, CoreErro
 use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard_with_limits, encode_postcard};
 use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger};
 use cordis_ssr::{
-  AttrScanError, CloseTagScan, Html, HtmlAttr, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TagOpenError, decode_entities, find_closing_brace, find_raw_tag_close, fragment, h,
-  html_tag_name_len, is_blocked_fragment_id, is_dom_id_attr, is_event_handler_attr, is_raw_text_tag, is_reserved_cordis_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag, raw,
-  render_stream_with_options, render_to_string_with_options, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status, scan_html_attr_with, scan_markup_decl,
-  scan_tag_open_with, scan_unquoted_bytes, try_suspense_with_fallback, visit_sanitized_srcset_attr, visit_sanitized_url_attr, write_escaped_attr, write_escaped_text,
+  AttrScanError, CloseTagScan, Html, HtmlAttr, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TagOpenError, decode_entities, find_byte, find_byte2, find_byte3, find_closing_brace,
+  find_raw_tag_close, fragment, h, html_tag_name_len, is_blocked_fragment_id, is_dom_id_attr, is_event_handler_attr, is_raw_text_tag, is_reserved_cordis_attr, is_srcdoc_attr, is_srcset_attr,
+  is_url_attr, is_void_tag, raw, render_stream_with_options, render_to_string_with_options, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status,
+  scan_html_attr_with, scan_markup_decl, scan_tag_open_with, scan_unquoted_bytes, try_suspense_with_fallback, visit_sanitized_srcset_attr, visit_sanitized_url_attr, write_escaped_attr,
+  write_escaped_text,
 };
 use futures_util::{future::BoxFuture, stream::Stream};
 use serde::{Deserialize, Serialize};
@@ -39,10 +40,16 @@ impl SourceSpan {
     Self { line, column, offset }
   }
   fn advance(self, src: &str, off: usize) -> Self {
-    let end = off.min(src.len());
-    let (nl, last) = src.as_bytes()[..end].iter().enumerate().fold((0usize, None), |(n, l), (i, &b)| if b == b'\n' { (n + 1, Some(i)) } else { (n, l) });
-    let (line, col) = last.map_or((self.line, self.column + end), |i| (self.line + nl, end - i));
-    Self { line, column: col, offset: self.offset + end }
+    let bytes = &src.as_bytes()[..off.min(src.len())];
+    let (mut nl, mut last, mut pos) = (0usize, None, 0usize);
+    while let Some(rel) = find_byte(b'\n', &bytes[pos..]) {
+      let idx = pos + rel;
+      nl += 1;
+      last = Some(idx);
+      pos = idx + 1;
+    }
+    let (line, col) = last.map_or((self.line, self.column + bytes.len()), |i| (self.line + nl, bytes.len() - i));
+    Self { line, column: col, offset: self.offset + bytes.len() }
   }
   pub fn from_offset(src: &str, off: usize) -> Self {
     Self::new(1, 1, 0).advance(src, off)
@@ -203,22 +210,27 @@ impl VmBudget {
   fn check_cancelled(&self, sp: SourceSpan) -> Result<(), TemplateError> {
     (!self.cancel.as_deref().is_some_and(|f| f.load(AtomicOrdering::Relaxed))).then_some(()).ok_or_else(|| TemplateError::vm(VmErrorKind::Cancelled, sp))
   }
+  #[inline]
   const fn remaining_alloc(&self) -> usize {
     self.limits.max_allocations.saturating_sub(self.allocations)
   }
+  #[inline]
   fn enter_depth(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
     (self.depth < self.limits.max_depth).then(|| self.depth += 1).ok_or_else(|| TemplateError::vm(VmErrorKind::DepthExceeded { limit: self.limits.max_depth }, sp))
   }
+  #[inline]
   pub fn charge_fuel(&mut self, units: u64, sp: SourceSpan) -> Result<(), TemplateError> {
     self.check_cancelled(sp)?;
     self.fuel_remaining = self.fuel_remaining.checked_sub(units).ok_or_else(|| TemplateError::vm(VmErrorKind::FuelExhausted { limit: self.limits.max_fuel }, sp))?;
     Ok(())
   }
+  #[inline]
   pub fn charge_loop_iteration(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
     self.check_cancelled(sp)?;
     self.loop_iterations = self.loop_iterations.saturating_add(1);
     (self.loop_iterations <= self.limits.max_loop_iterations).then_some(()).ok_or_else(|| TemplateError::vm(VmErrorKind::LoopLimitExceeded { limit: self.limits.max_loop_iterations }, sp))
   }
+  #[inline]
   fn charge_alloc(&mut self, units: usize, sp: SourceSpan) -> Result<(), TemplateError> {
     self.allocations = self.allocations.saturating_add(units);
     (self.allocations <= self.limits.max_allocations).then_some(()).ok_or_else(|| TemplateError::vm(VmErrorKind::AllocationLimitExceeded { limit: self.limits.max_allocations }, sp))
@@ -312,23 +324,35 @@ fn compile_frontmatter_with_base(src: &str, base: SourceSpan, limits: &VmLimits)
   Ok(fm)
 }
 
-const BIN_OPS: &[(&str, BinOp, u8)] = &[
-  ("||", BinOp::Or, 1),
-  ("&&", BinOp::And, 2),
-  ("===", BinOp::Eq, 3),
-  ("==", BinOp::Eq, 3),
-  ("!==", BinOp::Ne, 3),
-  ("!=", BinOp::Ne, 3),
-  ("<=", BinOp::Le, 4),
-  (">=", BinOp::Ge, 4),
-  ("<", BinOp::Lt, 4),
-  (">", BinOp::Gt, 4),
-  ("+", BinOp::Add, 5),
-  ("-", BinOp::Sub, 5),
-  ("*", BinOp::Mul, 6),
-  ("/", BinOp::Div, 6),
-  ("%", BinOp::Mod, 6),
-];
+fn peek_bin_op(bytes: &[u8], min_prec: u8) -> Option<(usize, BinOp, u8)> {
+  let (len, op, prec) = match *bytes.first()? {
+    b'|' if bytes.get(1) == Some(&b'|') => (2, BinOp::Or, 1),
+    b'&' if bytes.get(1) == Some(&b'&') => (2, BinOp::And, 2),
+    b'=' if bytes.get(1) == Some(&b'=') => (if bytes.get(2) == Some(&b'=') { 3 } else { 2 }, BinOp::Eq, 3),
+    b'!' if bytes.get(1) == Some(&b'=') => (if bytes.get(2) == Some(&b'=') { 3 } else { 2 }, BinOp::Ne, 3),
+    b'<' => {
+      if bytes.get(1) == Some(&b'=') {
+        (2, BinOp::Le, 4)
+      } else {
+        (1, BinOp::Lt, 4)
+      }
+    }
+    b'>' => {
+      if bytes.get(1) == Some(&b'=') {
+        (2, BinOp::Ge, 4)
+      } else {
+        (1, BinOp::Gt, 4)
+      }
+    }
+    b'+' => (1, BinOp::Add, 5),
+    b'-' => (1, BinOp::Sub, 5),
+    b'*' => (1, BinOp::Mul, 6),
+    b'/' => (1, BinOp::Div, 6),
+    b'%' => (1, BinOp::Mod, 6),
+    _ => return None,
+  };
+  (prec >= min_prec).then_some((len, op, prec))
+}
 
 struct ExprParser<'a> {
   s: &'a str,
@@ -384,12 +408,12 @@ impl<'a> ExprParser<'a> {
   fn parse_bin(&mut self, min_prec: u8) -> Result<Expr, TemplateError> {
     let mut left = self.parse_unary()?;
     self.scoped_depth(false, |p| {
-      while let Some(&(tok, op, prec)) = {
+      while let Some((tok_len, op, prec)) = {
         p.ws();
-        BIN_OPS.iter().find(|&&(t, _, pr)| pr >= min_prec && p.s[p.i..].starts_with(t))
+        peek_bin_op(&p.s.as_bytes()[p.i..], min_prec)
       } {
         p.bump_depth()?;
-        p.i += tok.len();
+        p.i += tok_len;
         left = Expr::Binary { op, left: Box::new(left), right: Box::new(p.parse_bin(prec + 1)?) };
       }
       Ok(left)
@@ -479,28 +503,40 @@ impl<'a> ExprParser<'a> {
   fn parse_string(&mut self) -> Result<String, TemplateError> {
     let (start, s, base) = (self.i, self.s, self.base);
     let sp0 = || base.advance(s, start);
-    let q = self.s.as_bytes().get(start).copied().filter(|&c| matches!(c, b'"' | b'\'')).ok_or_else(|| TemplateError::parse("expected quoted string", sp0()))?;
+    let bytes = s.as_bytes();
+    let q = bytes.get(start).copied().filter(|&c| matches!(c, b'"' | b'\'')).ok_or_else(|| TemplateError::parse("expected quoted string", sp0()))?;
     self.i += 1;
-    let mut out = String::new();
-    while let Some(ch) = self.s[self.i..].chars().next() {
-      self.i += ch.len_utf8();
-      if ch as u32 == u32::from(q) {
+    let body_start = self.i;
+    let Some(first) = find_byte2(q, b'\\', &bytes[body_start..]) else {
+      return Err(TemplateError::parse("unterminated string literal", sp0()));
+    };
+    if bytes[body_start + first] == q {
+      self.i = body_start + first + 1;
+      return Ok(s[body_start..body_start + first].to_owned());
+    }
+    let mut out = String::with_capacity(first + 16);
+    let mut cur = body_start;
+    let mut rel = first;
+    loop {
+      let pos = cur + rel;
+      out.push_str(&s[cur..pos]);
+      if bytes[pos] == q {
+        self.i = pos + 1;
         return Ok(out);
       }
-      out.push(if ch == '\\' {
-        let e = self.s[self.i..].chars().next().ok_or_else(|| TemplateError::parse("unterminated escape", sp0()))?;
-        self.i += e.len_utf8();
-        match e {
-          'n' => '\n',
-          'r' => '\r',
-          't' => '\t',
-          o => o,
-        }
-      } else {
-        ch
+      let e = s[pos + 1..].chars().next().ok_or_else(|| TemplateError::parse("unterminated escape", sp0()))?;
+      out.push(match e {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        o => o,
       });
+      cur = pos + 1 + e.len_utf8();
+      let Some(next) = find_byte2(q, b'\\', &bytes[cur..]) else {
+        return Err(TemplateError::parse("unterminated string literal", sp0()));
+      };
+      rel = next;
     }
-    Err(TemplateError::parse("unterminated string literal", sp0()))
   }
 }
 
@@ -646,9 +682,11 @@ struct EvalEnv<'a, 'b> {
   locals: Option<&'b InlineMap<'a>>,
 }
 impl<'a, 'b> EvalEnv<'a, 'b> {
+  #[inline]
   fn get_prop(&self, name: &str) -> Option<&'a TemplateValue> {
     self.props.get(name).or_else(|| self.prop_schema.and_then(|s| s.get(name)?.as_ref()))
   }
+  #[inline]
   fn lookup<'e>(&'e self, mut frames: Option<&'e LoopFrame<'e>>, name: &str) -> Option<EvalVal<'a, 'e>>
   where
     'b: 'e,
@@ -719,21 +757,27 @@ where
   budget.charge_fuel(1, sp)?;
   match expr {
     Expr::Literal(v) => Ok(EvalVal::Borrowed(v)),
-    Expr::Var(name) if name == "props" && env.lookup(frames, name).is_none() => {
-      let (mut total, limit) = (1usize, budget.remaining_alloc());
-      env.props.for_each_merged(env.prop_schema, |k, v| {
-        total = total.saturating_add(k.len().max(1)).saturating_add(v.alloc_weight_capped(limit.saturating_sub(total)));
-        total > limit
-      });
-      budget.charge_alloc(total, sp)?;
-      let mut merged = BTreeMap::new();
-      env.props.for_each_merged(env.prop_schema, |k, v| {
-        merged.insert(k.to_owned(), v.clone());
-        false
-      });
-      Ok(EvalVal::Owned(TemplateValue::Map(merged)))
+    Expr::Var(name) => {
+      if let Some(v) = env.lookup(frames, name) {
+        return Ok(v);
+      }
+      if name == "props" {
+        let (mut total, limit) = (1usize, budget.remaining_alloc());
+        env.props.for_each_merged(env.prop_schema, |k, v| {
+          total = total.saturating_add(k.len().max(1)).saturating_add(v.alloc_weight_capped(limit.saturating_sub(total)));
+          total > limit
+        });
+        budget.charge_alloc(total, sp)?;
+        let mut merged = BTreeMap::new();
+        env.props.for_each_merged(env.prop_schema, |k, v| {
+          merged.insert(k.to_owned(), v.clone());
+          false
+        });
+        Ok(EvalVal::Owned(TemplateValue::Map(merged)))
+      } else {
+        Ok(EvalVal::Owned(TemplateValue::Null))
+      }
     }
-    Expr::Var(name) => Ok(env.lookup(frames, name).unwrap_or(EvalVal::Owned(TemplateValue::Null))),
     Expr::Field(base, field) if env.is_unshadowed_props(base, frames) => Ok(env.get_prop(field).map_or(EvalVal::Owned(TemplateValue::Null), EvalVal::Borrowed)),
     Expr::Field(base, field) => {
       let v = eval_expr_val(base, env, frames, hosts, budget, sp)?;
@@ -793,14 +837,30 @@ where
           let rem = budget.remaining_alloc();
           let pre = la.alloc_weight_capped(rem).saturating_add(ra.alloc_weight_capped(rem));
           budget.charge_alloc(pre, sp)?;
-          let s = match (la, ra) {
-            (TemplateValue::String(a), TemplateValue::String(b)) => {
-              let mut out = String::with_capacity(a.len() + b.len());
-              out.push_str(a);
-              out.push_str(b);
-              out
-            }
-            _ => format!("{la}{ra}"),
+          let s = match (l, r) {
+            (EvalVal::Owned(TemplateValue::String(mut a)), r) => match r.as_ref() {
+              TemplateValue::String(b) => {
+                a.push_str(b);
+                a
+              }
+              TemplateValue::Int(n) => {
+                push_i64(&mut a, *n);
+                a
+              }
+              rv => {
+                let _ = write!(a, "{rv}");
+                a
+              }
+            },
+            (l, r) => match (l.as_ref(), r.as_ref()) {
+              (TemplateValue::String(a), TemplateValue::String(b)) => {
+                let mut out = String::with_capacity(a.len() + b.len());
+                out.push_str(a);
+                out.push_str(b);
+                out
+              }
+              (lv, rv) => format!("{lv}{rv}"),
+            },
           };
           charge_extra(budget, s.len(), pre, sp)?;
           TemplateValue::String(s)
@@ -841,30 +901,63 @@ fn eval_str_cmp(a: &str, b: &str, budget: &mut VmBudget, sp: SourceSpan) -> Resu
   Ok(ab.len().cmp(&bb.len()))
 }
 
+#[inline]
+fn eval_scalar_eq(left: &TemplateValue, right: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan) -> Result<Option<bool>, TemplateError> {
+  Ok(Some(match (left, right) {
+    (TemplateValue::Null, TemplateValue::Null) => true,
+    (TemplateValue::Bool(a), TemplateValue::Bool(b)) => a == b,
+    (TemplateValue::Int(a), TemplateValue::Int(b)) => a == b,
+    (TemplateValue::Float(a), TemplateValue::Float(b)) => a == b,
+    (TemplateValue::Int(a), TemplateValue::Float(b)) | (TemplateValue::Float(b), TemplateValue::Int(a)) => cordis_spec::cmp_i64_f64(*a, *b) == Some(Ordering::Equal),
+    (TemplateValue::String(a), TemplateValue::String(b)) => a.len() == b.len() && eval_str_cmp(a, b, budget, sp)? == Ordering::Equal,
+    (TemplateValue::List(a), TemplateValue::List(b)) => {
+      if a.len() != b.len() {
+        false
+      } else if a.is_empty() {
+        true
+      } else {
+        return Ok(None);
+      }
+    }
+    (TemplateValue::Map(a), TemplateValue::Map(b)) => {
+      if a.len() != b.len() {
+        false
+      } else if a.is_empty() {
+        true
+      } else {
+        return Ok(None);
+      }
+    }
+    _ => false,
+  }))
+}
+
+#[inline]
 fn eval_value_eq(left: &TemplateValue, right: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan) -> Result<bool, TemplateError> {
+  if let Some(eq) = eval_scalar_eq(left, right, budget, sp)? {
+    return Ok(eq);
+  }
+  eval_value_eq_nested(left, right, budget, sp)
+}
+
+fn eval_value_eq_nested(left: &TemplateValue, right: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan) -> Result<bool, TemplateError> {
   let mut stack = vec![(left, right, budget.depth)];
   while let Some((l, r, depth)) = stack.pop() {
-    let step = |len: usize, budget: &mut VmBudget| -> Result<usize, TemplateError> {
-      let next = depth.saturating_add(1);
-      (next <= budget.limits.max_depth).then_some(()).ok_or_else(|| TemplateError::vm(VmErrorKind::DepthExceeded { limit: budget.limits.max_depth }, sp))?;
-      budget.charge_fuel(len as u64, sp)?;
-      Ok(next)
-    };
+    if let Some(eq) = eval_scalar_eq(l, r, budget, sp)? {
+      if !eq {
+        return Ok(false);
+      }
+      continue;
+    }
+    let next = depth.saturating_add(1);
+    (next <= budget.limits.max_depth).then_some(()).ok_or_else(|| TemplateError::vm(VmErrorKind::DepthExceeded { limit: budget.limits.max_depth }, sp))?;
     match (l, r) {
-      (TemplateValue::Null, TemplateValue::Null) => {}
-      (TemplateValue::Bool(a), TemplateValue::Bool(b)) if a == b => {}
-      (TemplateValue::Int(a), TemplateValue::Int(b)) if a == b => {}
-      (TemplateValue::Float(a), TemplateValue::Float(b)) if a == b => {}
-      (TemplateValue::Int(a), TemplateValue::Float(b)) | (TemplateValue::Float(b), TemplateValue::Int(a)) if cordis_spec::cmp_i64_f64(*a, *b) == Some(Ordering::Equal) => {}
-      (TemplateValue::String(a), TemplateValue::String(b)) if a.len() == b.len() && eval_str_cmp(a, b, budget, sp)? == Ordering::Equal => {}
-      (TemplateValue::List(a), TemplateValue::List(b)) if a.len() == b.len() && a.is_empty() => {}
-      (TemplateValue::List(a), TemplateValue::List(b)) if a.len() == b.len() => {
-        let next = step(a.len(), budget)?;
+      (TemplateValue::List(a), TemplateValue::List(b)) => {
+        budget.charge_fuel(a.len() as u64, sp)?;
         stack.extend(a.iter().zip(b.iter()).rev().map(|(x, y)| (x, y, next)));
       }
-      (TemplateValue::Map(a), TemplateValue::Map(b)) if a.len() == b.len() && a.is_empty() => {}
-      (TemplateValue::Map(a), TemplateValue::Map(b)) if a.len() == b.len() => {
-        let next = step(a.len(), budget)?;
+      (TemplateValue::Map(a), TemplateValue::Map(b)) => {
+        budget.charge_fuel(a.len() as u64, sp)?;
         for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
           if ka.len() != kb.len() || eval_str_cmp(ka, kb, budget, sp)? != Ordering::Equal {
             return Ok(false);
@@ -872,7 +965,7 @@ fn eval_value_eq(left: &TemplateValue, right: &TemplateValue, budget: &mut VmBud
           stack.push((va, vb, next));
         }
       }
-      _ => return Ok(false),
+      _ => unreachable!(),
     }
   }
   Ok(true)
@@ -1064,7 +1157,13 @@ impl TemplateCompiler {
   pub fn compile_with_props(&self, source: &str, prop_schema: PropSchema) -> Result<CompiledTemplate, TemplateError> {
     self.check_source_size(source)?;
     let (hash, (fm_src, _, body_offset)) = (compute_template_hash(source, &prop_schema), split_frontmatter_with_offset(source)?);
-    let line_starts: Vec<usize> = std::iter::once(0).chain(source.as_bytes().iter().enumerate().filter_map(|(i, &b)| (b == b'\n').then_some(i + 1))).collect();
+    let mut line_starts = vec![0usize];
+    let src_bytes = source.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = find_byte(b'\n', &src_bytes[pos..]) {
+      pos += rel + 1;
+      line_starts.push(pos);
+    }
     let frontmatter = fm_src.filter(|(fm, _)| !fm.trim().is_empty()).map(|(fm, fm_off)| compile_frontmatter_with_base(fm, span_at(&line_starts, source.len(), fm_off), &self.limits)).transpose()?;
     let imports = frontmatter.as_ref().map_or_else(Vec::new, |fm| fm.imports.clone());
     let mut sc = Scanner { src: source, line_starts: &line_starts, i: body_offset, end: source.len(), depth: 0, max_depth: self.limits.max_depth, limits: &self.limits, eof_no_gt: false };
@@ -1177,7 +1276,7 @@ impl<'a> Scanner<'a> {
     let check_lt = text_ctx == EscapeContext::Text || close_tag.is_some();
     while self.i < self.end {
       let bytes = &self.src.as_bytes()[self.i..self.end];
-      let plain = bytes.iter().position(|&b| matches!(b, b'{' | b'}') || (check_lt && b == b'<')).unwrap_or(bytes.len());
+      let plain = if check_lt { find_byte3(b'{', b'}', b'<', bytes) } else { find_byte2(b'{', b'}', bytes) }.unwrap_or(bytes.len());
       if plain > 0 {
         lit.push_str(&self.src[self.i..self.i + plain]);
         self.i += plain;
@@ -1937,6 +2036,7 @@ enum Seg {
   Ready(String),
   Pending(Option<Arc<str>>, AsyncSlotProducer),
 }
+#[inline]
 fn out_buf(segs: &mut Vec<Seg>) -> &mut String {
   if !matches!(segs.last(), Some(Seg::Ready(_))) {
     segs.push(Seg::Ready(String::new()));
@@ -1961,6 +2061,30 @@ enum WriteMode {
   Escaped(EscapeContext),
 }
 
+#[inline]
+fn push_i64(buf: &mut String, n: i64) {
+  let mut tmp = [0u8; 20];
+  let neg = n < 0;
+  let mut u = n.unsigned_abs();
+  let mut i = tmp.len();
+  loop {
+    i -= 1;
+    tmp[i] = b'0' + (u % 10) as u8;
+    u /= 10;
+    if u == 0 {
+      break;
+    }
+  }
+  if neg {
+    i -= 1;
+    tmp[i] = b'-';
+  }
+  if let Ok(s) = std::str::from_utf8(&tmp[i..]) {
+    buf.push_str(s);
+  }
+}
+
+#[inline]
 fn charge_extra(budget: &mut VmBudget, need: usize, precharged: usize, sp: SourceSpan) -> Result<(), TemplateError> {
   if need > precharged {
     budget.charge_alloc(need - precharged, sp)?;
@@ -2054,7 +2178,8 @@ fn write_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, segs: &mu
     }
     TemplateValue::Null => Ok(()),
     TemplateValue::Bool(b) => write_str_mode(if *b { "true" } else { "false" }, budget, sp, segs, mode, 0),
-    TemplateValue::Int(_) | TemplateValue::Float(_) => write_charged(if quote { 3 } else { 1 }, 0, quote, budget, sp, segs, |buf| {
+    TemplateValue::Int(n) => write_charged(if quote { 3 } else { 1 }, 0, quote, budget, sp, segs, |buf| push_i64(buf, *n)),
+    TemplateValue::Float(_) => write_charged(if quote { 3 } else { 1 }, 0, quote, budget, sp, segs, |buf| {
       let _ = write!(buf, "{v}");
     }),
     TemplateValue::String(s) => write_str_mode(s, budget, sp, segs, mode, 0),
@@ -2068,6 +2193,7 @@ fn write_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, segs: &mu
 
 type SegPos = (usize, usize);
 
+#[inline]
 fn seg_pos(segs: &[Seg]) -> SegPos {
   match segs.last() {
     Some(Seg::Ready(s)) => (segs.len() - 1, s.len()),
@@ -2200,6 +2326,7 @@ struct Eval<'a> {
   op_depth: usize,
   allow_async: bool,
   raw_attr_mode: bool,
+  scratch: Vec<Seg>,
 }
 impl Eval<'_> {
   fn with_op_depth<T>(&mut self, sp: SourceSpan, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
@@ -2212,7 +2339,13 @@ impl Eval<'_> {
     r
   }
   fn eval_buffered(&mut self, ops: &[IrOp], frame: EvalFrame<'_>, out: &OutputBuf<'_>, sp: SourceSpan, raw_attr: bool, bump_depth: bool) -> Result<Vec<Seg>, TemplateError> {
-    let mut tmp_segs = Vec::new();
+    let mut tmp_segs = std::mem::take(&mut self.scratch);
+    if let Some(Seg::Ready(s)) = tmp_segs.first_mut() {
+      s.clear();
+      tmp_segs.truncate(1);
+    } else {
+      tmp_segs.clear();
+    }
     let mut tmp_out = OutputBuf { segs: &mut tmp_segs, main_ref: out.main_ref.or(Some(out.segs.as_slice())) };
     let (prev_async, prev_raw) = (std::mem::replace(&mut self.allow_async, false), std::mem::replace(&mut self.raw_attr_mode, raw_attr));
     self.depth += usize::from(bump_depth);
@@ -2222,11 +2355,18 @@ impl Eval<'_> {
     r?;
     Ok(tmp_segs)
   }
-  fn eval_buffered_str(&mut self, ops: &[IrOp], frame: EvalFrame<'_>, out: &OutputBuf<'_>, sp: SourceSpan) -> Result<String, TemplateError> {
-    Ok(match self.eval_buffered(ops, frame, out, sp, true, false)?.pop() {
-      Some(Seg::Ready(s)) => s,
-      _ => String::new(),
-    })
+  fn with_buffered_str<T>(
+    &mut self, ops: &[IrOp], frame: EvalFrame<'_>, out: &mut OutputBuf<'_>, sp: SourceSpan, f: impl FnOnce(&mut Self, &str, &mut Vec<Seg>) -> Result<T, TemplateError>,
+  ) -> Result<T, TemplateError> {
+    let segs = self.eval_buffered(ops, frame, out, sp, true, false)?;
+    let res = match segs.last() {
+      Some(Seg::Ready(s)) => f(self, s, out.segs),
+      _ => f(self, "", out.segs),
+    };
+    if self.scratch.is_empty() {
+      self.scratch = segs;
+    }
+    res
   }
   fn eval_child(&mut self, child: &CompiledTemplate, child_path: Option<&Path>, props: Props<'_>, slots: Option<&SlotScope<'_>>, out: &mut OutputBuf<'_>) -> Result<(), TemplateError> {
     self.depth += 1;
@@ -2266,22 +2406,23 @@ impl Eval<'_> {
           write_val(val.as_ref(), self.budget, *span, out.segs, WriteMode::Raw)?;
         }
         IrOp::SanitizedAttr { kind, parts, span } => {
-          let combined = self.eval_buffered_str(parts, frame, out, *span)?;
           let ctx = if *kind == SanitizedAttrKind::Url { EscapeContext::UrlAttr } else { EscapeContext::SrcsetAttr };
-          write_str_mode(&combined, self.budget, *span, out.segs, WriteMode::Escaped(ctx), 0)?;
+          self.with_buffered_str(parts, frame, out, *span, |e, combined, dst| write_str_mode(combined, e.budget, *span, dst, WriteMode::Escaped(ctx), 0))?;
         }
         IrOp::GuardedAttr { prefix, quote, parts, span } => {
-          let combined = self.eval_buffered_str(parts, frame, out, *span)?;
-          self.budget.charge_fuel(combined.len().div_ceil(STR_CMP_CHUNK) as u64, *span)?;
-          if !is_blocked_fragment_id(&combined) {
-            let min_len = prefix.len().saturating_add(combined.len()).saturating_add(2);
-            write_charged(min_len, 0, false, self.budget, *span, out.segs, |buf| {
-              buf.push_str(prefix);
-              buf.push(*quote);
-              write_escaped_attr(&combined, buf);
-              buf.push(*quote);
-            })?;
-          }
+          self.with_buffered_str(parts, frame, out, *span, |e, combined, dst| {
+            e.budget.charge_fuel(combined.len().div_ceil(STR_CMP_CHUNK) as u64, *span)?;
+            if !is_blocked_fragment_id(combined) {
+              let min_len = prefix.len().saturating_add(combined.len()).saturating_add(2);
+              write_charged(min_len, 0, false, e.budget, *span, dst, |buf| {
+                buf.push_str(prefix);
+                buf.push(*quote);
+                write_escaped_attr(combined, buf);
+                buf.push(*quote);
+              })?;
+            }
+            Ok(())
+          })?;
         }
         IrOp::Conditional { branches, else_ops } => {
           let mut target = (branches.first().map_or_else(SourceSpan::default, |(_, s, _)| *s), else_ops.as_slice());
@@ -2496,7 +2637,7 @@ fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx
   let (mut segs, mut budget) = (vec![Seg::Ready(String::with_capacity(cap))], VmBudget::new(ctx.limits).with_cancel_flag(ctx.cancel.map(Arc::clone)));
   let root_path = ctx.scoped_components.and_then(|sc| sc.root.as_deref().or_else(|| sc.hash_to_path.get(&tpl.hash).and_then(Option::as_deref)));
   let mut out = OutputBuf { segs: &mut segs, main_ref: None };
-  Eval { budget: &mut budget, ctx, root_path, depth: 0, op_depth: 0, allow_async, raw_attr_mode: false }.eval_tpl(tpl, root_path, Props::Root(props), None, &mut out)?;
+  Eval { budget: &mut budget, ctx, root_path, depth: 0, op_depth: 0, allow_async, raw_attr_mode: false, scratch: Vec::new() }.eval_tpl(tpl, root_path, Props::Root(props), None, &mut out)?;
   Ok(segs)
 }
 fn eval_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: EvalCtx<'_>) -> Result<String, TemplateError> {
@@ -2859,6 +3000,12 @@ impl Entry {
   fn new(path: Arc<Path>) -> Self {
     Self { path, hash: None, queue_idx: LRU_NONE, referenced: Arc::new(AtomicBool::new(false)), deps: HashSet::new(), rdeps: HashSet::new() }
   }
+  #[inline]
+  fn touch(&self) {
+    if !self.referenced.load(AtomicOrdering::Acquire) {
+      self.referenced.store(true, AtomicOrdering::Release);
+    }
+  }
 }
 
 pub struct TemplateCache {
@@ -2995,8 +3142,9 @@ impl TemplateCache {
     Some(Arc::clone(&a.tpl))
   }
   pub fn get_by_id(&self, id: TemplateId) -> Option<Arc<CompiledTemplate>> {
-    let a = self.artifacts.get(&self.entries.get(&id)?.hash?)?;
-    self.touch_entry(id);
+    let entry = self.entries.get(&id)?;
+    let a = self.artifacts.get(&entry.hash?)?;
+    entry.touch();
     Some(Arc::clone(&a.tpl))
   }
   fn lookup_id(&self, path: &Path) -> Option<TemplateId> {
@@ -3371,30 +3519,29 @@ impl TemplateCache {
     Ok((outcome, affected))
   }
   fn touch_entry(&self, id: TemplateId) {
-    if let Some(e) = self.entries.get(&id)
-      && !e.referenced.load(AtomicOrdering::Acquire)
-    {
-      e.referenced.store(true, AtomicOrdering::Release);
+    if let Some(e) = self.entries.get(&id) {
+      e.touch();
     }
   }
   fn lookup_node(&self, path: &Path, normalized: bool) -> Option<ResolvedNode> {
     let id = if normalized { self.path_to_id.get(path).copied()? } else { self.lookup_id(path)? };
     let entry = self.entries.get(&id)?;
-    let tpl = self.get_by_id(id)?;
-    Some((id, Arc::clone(&entry.path), Arc::clone(&entry.referenced), tpl))
+    let a = self.artifacts.get(&entry.hash?)?;
+    entry.touch();
+    Some((id, Arc::clone(&entry.path), Arc::clone(&entry.referenced), Arc::clone(&a.tpl)))
   }
   fn resolve_graph(cache: &RwLock<Self>, resolved: &ResolvedCache, root: Option<ResolvedNode>, namespace: Option<&Path>, expected_version: u64) -> Result<(ResolvedGraph, bool), TemplateError> {
     let (mut by_path, mut hash_to_path, mut flat, mut flat_paths) = (ScopedByPath::new(), HashMap::new(), ComponentLibrary::new(), HashMap::new());
     let (mut touch_flags, mut seen, mut visited, mut queue) = (Vec::new(), HashSet::new(), HashSet::new(), VecDeque::new());
-    let (root_path, ver, mut stale) = if let Some((rid, rpath, rref, rtpl)) = root {
+    let guard = lock::read(cache);
+    let (root_path, ver) = if let Some((rid, rpath, rref, rtpl)) = root {
       seen.insert(rid);
       touch_flags.push(rref);
       visited.insert(Arc::clone(&rpath));
       record_hash_path(&mut hash_to_path, rtpl.hash, &rpath);
       queue.push_back((Arc::clone(&rpath), rtpl));
-      (Some(rpath), expected_version, false)
+      (Some(rpath), expected_version)
     } else {
-      let guard = lock::read(cache);
       let ver = resolved.version.load(AtomicOrdering::Acquire);
       for &id in guard.evict_list.iter() {
         if let Some(e) = guard.entries.get(&id)
@@ -3405,28 +3552,20 @@ impl TemplateCache {
           queue.push_back((Arc::clone(&e.path), tpl));
         }
       }
-      (None, ver, false)
+      (None, ver)
     };
+    let mut stale = resolved.version.load(AtomicOrdering::Acquire) != ver;
     while let Some((cur_path, cur_tpl)) = queue.pop_front() {
-      let mut specs = Vec::with_capacity(cur_tpl.imports.len());
-      for imp in &cur_tpl.imports {
-        if let Some(dep_pb) = resolve_import_path(&cur_path, &imp.path, namespace)? {
-          specs.push((imp.name.as_str(), dep_pb));
-        }
-      }
-      if specs.is_empty() {
+      if cur_tpl.imports.is_empty() {
         continue;
       }
-      let guard = lock::read(cache);
-      if resolved.version.load(AtomicOrdering::Acquire) != ver {
-        stale = true;
-      }
       let mut local = HashMap::new();
-      for (imp_name_str, dep_pb) in specs {
-        let Some((dep_id, dep_path, dep_ref, dep_tpl)) = guard.lookup_node(&dep_pb, false) else { continue };
-        let imp_name: Arc<str> = Arc::from(imp_name_str);
+      for imp in &cur_tpl.imports {
+        let Some(dep_pb) = resolve_import_path(&cur_path, &imp.path, namespace)? else { continue };
+        let Some((dep_id, dep_path, dep_ref, dep_tpl)) = guard.lookup_node(&dep_pb, true) else { continue };
+        let imp_name: Arc<str> = Arc::from(imp.name.as_str());
         if root_path.as_deref().is_none_or(|rp| rp == cur_path.as_ref()) {
-          flat.insert(imp_name_str.to_owned(), Arc::clone(&dep_tpl));
+          flat.insert(imp.name.clone(), Arc::clone(&dep_tpl));
           flat_paths.insert(Arc::clone(&imp_name), (dep_tpl.hash, Arc::clone(&dep_path)));
         }
         local.insert(imp_name, (Arc::clone(&dep_path), Arc::clone(&dep_tpl)));
@@ -3444,6 +3583,7 @@ impl TemplateCache {
     }
     stale |= resolved.version.load(AtomicOrdering::Acquire) != ver;
     let epoch = resolved.eviction_epoch.load(AtomicOrdering::Acquire);
+    drop(guard);
     Ok((
       ResolvedGraph {
         components: Arc::new(flat),
