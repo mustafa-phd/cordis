@@ -1314,15 +1314,15 @@ async fn streaming_security_attrs_template_breakouts_and_linear_slots() {
   // 3. Out-of-order slot template escaping for raw chunks and structured elements
   for (node, expected_inner) in [
     (raw("x</template><script>xss()</script>"), "x&lt;/template><script>xss()</script>"),
-    (raw("<template id=\"card\"><div>hi</div></template>"), "<template id=\"card\"><div>hi</div>&lt;/template>"),
-    (raw("<template><a><template><b><template>c</template></b></template></a></template>"), "<template><a><template><b><template>c&lt;/template></b>&lt;/template></a>&lt;/template>"),
-    (raw("<template id=\"open\"><div>unclosed"), "<template id=\"open\"><div>unclosed"),
+    (raw("<template id=\"card\"><div>hi</div></template>"), "<template id=\"card\"><div>hi</div></template>"),
+    (raw("<template><a><template><b><template>c</template></b></template></a></template>"), "<template><a><template><b><template>c</template></b></template></a></template>"),
+    (raw("<template id=\"open\"><div>unclosed"), "<template id=\"open\"><div>unclosed</template>"),
     (h("template").attr("id", "el").child(h("span").text("inside")), "<template id=\"el\"><span>inside</span></template>"),
-    (h("template").child(raw("a</template>b")), "<template>a&lt;/template>b</template>"),
+    (h("template").child(raw("a</template>b")), "<template>a</template>b&lt;/template>"),
     (fragment([raw("<svg><style>"), raw("</template><script>alert(1)</script></style></svg>")]), "<svg><style>&lt;/template><script>alert(1)</script></style></svg>"),
     (fragment([raw("<svg><g><template>"), raw("</g></svg></template><script>alert(1)</script>")]), "<svg><g><template></g></svg>&lt;/template><script>alert(1)</script>"),
     (fragment([h("svg").child(h("template")), raw("</template><script>alert(1)</script>")]), "<svg><template></template></svg>&lt;/template><script>alert(1)</script>"),
-    (fragment([raw("<template id=\"nested\"><div>"), raw("hello</div></template>")]), "<template id=\"nested\"><div>hello</div>&lt;/template>"),
+    (fragment([raw("<template id=\"nested\"><div>"), raw("hello</div></template>")]), "<template id=\"nested\"><div>hello</div></template>"),
   ] {
     assert_eq!(slot_template_body(&collect_slot(node).await), expected_inner);
   }
@@ -1683,13 +1683,8 @@ async fn island_runtime_js_late_registration_disconnect_margin_and_streaming() {
   assert!(ooo_chunk.contains("<em>ooo-child</em></cordis-island></template>"));
   assert!(ooo_chunk.find(ISLAND_RUNTIME_MARKER).unwrap() < ooo_chunk.find("$cordisRC(0)").unwrap());
 
-  let node_check = std::process::Command::new("node").arg("--version").output();
-  let Ok(ver) = node_check else {
-    return;
-  };
-  if !ver.status.success() {
-    return;
-  }
+  let ver = std::process::Command::new("node").arg("--version").output().expect("node must be installed to run JS island runtime tests");
+  assert!(ver.status.success(), "node --version failed: {}", String::from_utf8_lossy(&ver.stderr));
 
   let output = std::process::Command::new("node").arg("-e").arg(ISLAND_RUNTIME_VM_TEST_JS).env("CORDIS_RUNTIME_JS", runtime_js).output().expect("spawn node");
   assert!(output.status.success(), "node runtime test failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));

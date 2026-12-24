@@ -371,7 +371,7 @@ impl IntoHtml for FragmentResponse {
 
 pub fn render_head_elements(elements: &[HeadElement]) -> String {
   let (mut out, mut has_island) = (String::new(), false);
-  walk_v(elements.iter().cloned().map(HeadElement::into_html).collect(), &mut out, None, false, None, &mut has_island);
+  walk_v(elements.iter().cloned().map(HeadElement::into_html).collect(), &mut out, None, None, None, &mut has_island);
   out
 }
 
@@ -685,23 +685,38 @@ fn prepend(q: &mut VecDeque<Seg>, segs: Vec<Seg>) {
 fn push_rev(st: &mut Vec<Frame>, v: Vec<Html>) {
   st.extend(v.into_iter().rev().map(Frame::Node));
 }
-fn walk_v(v: Vec<Html>, o: &mut String, h: Option<&mut HeadState>, in_template: bool, p: Option<&mut Pend>, has_island: &mut bool) {
+fn walk_v(v: Vec<Html>, o: &mut String, h: Option<&mut HeadState>, t: Option<&mut TemplateScanState>, p: Option<&mut Pend>, has_island: &mut bool) {
   let mut st = Vec::with_capacity(v.len());
   push_rev(&mut st, v);
-  walk(&mut st, o, h, in_template, Mode::Ooo(p), has_island);
+  walk(&mut st, o, h, t, Mode::Ooo(p), has_island);
 }
-fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, in_template: bool, mut mode: Mode<'_>, has_island: &mut bool) {
+fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, mut tmpl: Option<&mut TemplateScanState>, mut mode: Mode<'_>, has_island: &mut bool) {
   while let Some(f) = st.pop() {
     match f {
-      Frame::Close(t) => out.extend(["</", t, ">"]),
+      Frame::Close(t) => {
+        if let Some(state) = tmpl.as_deref_mut() {
+          state.flush(out);
+          state.on_element_close(t, out);
+        } else {
+          out.extend(["</", t, ">"]);
+        }
+      }
       Frame::EndSlot(id) => {
+        if let Some(state) = tmpl.as_deref_mut() {
+          state.flush(out);
+        }
         let _ = write!(out, "<!--/cordis-s-{id}-->");
       }
       Frame::Node(Html::Empty) => {}
-      Frame::Node(Html::Text(t)) => write_escaped_text(&t, out),
+      Frame::Node(Html::Text(t)) => {
+        if let Some(state) = tmpl.as_deref_mut() {
+          state.flush(out);
+        }
+        write_escaped_text(&t, out);
+      }
       Frame::Node(Html::Raw(r)) => {
-        if in_template {
-          write_escaped_template(&r, out);
+        if let Some(state) = tmpl.as_deref_mut() {
+          state.push_raw(&r, out);
         } else {
           out.push_str(&r);
         }
@@ -721,6 +736,9 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
       },
       Frame::Node(Html::Element(tag, _, ch)) if !valid_name(tag) => push_rev(st, ch),
       Frame::Node(Html::Element(tag, attrs, ch)) => {
+        if let Some(state) = tmpl.as_deref_mut() {
+          state.flush(out);
+        }
         out.push('<');
         out.push_str(tag);
         for (n, v) in &attrs {
@@ -730,7 +748,7 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
         }
         out.push('>');
         if !is_void_tag(tag) {
-          if tag.eq_ignore_ascii_case("head") && !in_template {
+          if tag.eq_ignore_ascii_case("head") && tmpl.is_none() {
             if let Mode::InOrder(segs, _) = &mut mode {
               push_seg(segs, out, Seg::HeadTag(tag, ch));
             } else if let Some(hs) = head.as_deref_mut() {
@@ -744,12 +762,18 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
               push_rev(st, ch);
             }
           } else {
+            if let Some(state) = tmpl.as_deref_mut() {
+              state.on_element_open(tag);
+            }
             st.push(Frame::Close(tag));
             push_rev(st, ch);
           }
         }
       }
       Frame::Node(Html::Island(name, props, dir, ch)) => {
+        if let Some(state) = tmpl.as_deref_mut() {
+          state.flush(out);
+        }
         *has_island = true;
         let mut b64 = String::new();
         STANDARD.encode_string(&props, &mut b64);
@@ -765,6 +789,9 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
         }
         Mode::Ooo(pend) => {
           if let Some((v, nid)) = pend.as_deref_mut() {
+            if let Some(state) = tmpl.as_deref_mut() {
+              state.flush(out);
+            }
             let id = *nid;
             *nid += 1;
             let _ = write!(out, "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"></template>");
@@ -818,7 +845,9 @@ fn maybe_append_island_runtime(html: &mut String, has_island: bool, nonce: Optio
 }
 fn write_template(id_attr: impl fmt::Display, nodes: Vec<Html>, head: Option<&mut HeadState>, out: &mut String, p: Option<&mut Pend>, has_island: &mut bool) {
   let _ = write!(out, "<template {id_attr}>");
-  walk_v(nodes, out, head, true, p, has_island);
+  let mut state = TemplateScanState::default();
+  walk_v(nodes, out, head, Some(&mut state), p, has_island);
+  state.finish(out);
   out.push_str("</template>");
 }
 fn write_slot(id: u64, body: Html, open: &str, em: &mut HashSet<HeadKey>, out: &mut String, mut p: Option<&mut Pend>, island_emitted: &mut bool) {
@@ -869,10 +898,10 @@ struct OooState {
 }
 fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
   let (mut shell, mut hs, mut pend, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), (Vec::new(), 0u64), false);
-  walk_v(vec![html], &mut shell, Some(&mut hs), false, Some(&mut pend), &mut has_island);
+  walk_v(vec![html], &mut shell, Some(&mut hs), None, Some(&mut pend), &mut has_island);
   let em: HashSet<HeadKey> = hs.hoisted.1.keys().filter(|k| k.0).cloned().collect();
   let mut head_html = String::new();
-  walk_v(hs.hoisted.0, &mut head_html, None, false, Some(&mut pend), &mut has_island);
+  walk_v(hs.hoisted.0, &mut head_html, None, None, Some(&mut pend), &mut has_island);
   let (pending, nid) = pend;
   if pending.is_empty() {
     let mut init = assemble_head(hs.pre, head_html, shell, 0);
@@ -961,7 +990,7 @@ impl InOrderState {
   }
   fn walk(&mut self, html: Html) -> Vec<Seg> {
     let (mut st, mut segs, mut pend, mut tail) = (vec![Frame::Node(html)], Vec::new(), (Vec::new(), self.nid), String::new());
-    walk(&mut st, &mut tail, None, false, Mode::InOrder(&mut segs, &mut pend), &mut self.has_island);
+    walk(&mut st, &mut tail, None, None, Mode::InOrder(&mut segs, &mut pend), &mut self.has_island);
     if !tail.is_empty() {
       segs.push(Seg::Html(tail));
     }
@@ -1001,7 +1030,7 @@ impl InOrderState {
           Some(Err(e)) if self.mode == ErrorMode::Strict => return DrainStop::StrictErr(id, e),
           Some(Err(e)) => {
             if let Some(node) = self.err_fbs.remove(&id) {
-              walk_v(vec![node], out, None, false, None, &mut self.has_island);
+              walk_v(vec![node], out, None, None, None, &mut self.has_island);
             } else {
               out.push_str(&fallback_html(self.fb.as_ref(), &e));
             }
@@ -1140,8 +1169,11 @@ fn name_len(s: &str) -> usize {
 pub fn html_tag_name_len(s: &str) -> usize {
   if s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) { 1 + name_len(&s[1..]) } else { 0 }
 }
-fn is_tag_boundary(s: &str, n: usize, allow_gt: bool) -> bool {
-  s.as_bytes().get(n).is_none_or(|&c| c.is_ascii_whitespace() || c == b'/' || (allow_gt && c == b'>'))
+fn is_tag_boundary(s: &str, n: usize, allow_eof: bool) -> bool {
+  match s.as_bytes().get(n) {
+    Some(&c) => c.is_ascii_whitespace() || matches!(c, b'/' | b'>'),
+    None => allow_eof,
+  }
 }
 
 fn allowlisted_fragment_tag(tag: &str) -> Option<&'static str> {
@@ -1219,6 +1251,640 @@ def_esc!(
     escape_template, write_escaped_template, find_template_close, |_, _, o| { o.push_str("&lt;"); 1 };
     escape_script_json, write_escaped_script_json, |s: &str, i: usize| s[i..].find(['<', '>', '&', '\u{2028}', '\u{2029}']).map(|r| i + r), |s: &str, p: usize, o: &mut String| { let c = s[p..].chars().next().expect("valid"); o.push_str(match c { '<' => r"\u003c", '>' => r"\u003e", '&' => r"\u0026", '\u{2028}' => r"\u2028", _ => r"\u2029" }); c.len_utf8() };
 );
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TagPending {
+  None,
+  OpenTemplate,
+  OpenForeign,
+  CloseForeign,
+  OpenRaw(&'static str),
+  CloseRaw,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum ScanMode {
+  #[default]
+  Data,
+  Tag {
+    state: u8,
+    quote: u8,
+    pending: TagPending,
+  },
+  Comment {
+    start: u8,
+    dashes: u8,
+  },
+  BogusDecl,
+  Cdata {
+    brackets: u8,
+  },
+}
+
+#[derive(Clone, Copy)]
+enum TokKind {
+  CloseTemplate,
+  OpenTemplate,
+  OpenForeign,
+  CloseForeign,
+  OpenRaw(&'static str),
+  CloseRaw,
+  ScriptOpen,
+  ScriptClose,
+  Comment,
+  Cdata,
+  BogusDecl,
+  GenericTag,
+}
+
+#[derive(Clone, Copy)]
+enum Classify {
+  None,
+  Partial,
+  Match(TokKind, usize),
+}
+
+fn raw_text_tag_name(tag: &str) -> Option<&'static str> {
+  match lower_ascii(tag, &mut [0; 16])? {
+    b"textarea" => Some("textarea"),
+    b"style" => Some("style"),
+    b"script" => Some("script"),
+    b"title" => Some("title"),
+    b"xmp" => Some("xmp"),
+    b"iframe" => Some("iframe"),
+    b"noembed" => Some("noembed"),
+    b"noframes" => Some("noframes"),
+    b"noscript" => Some("noscript"),
+    b"plaintext" => Some("plaintext"),
+    _ => None,
+  }
+}
+
+fn is_boundary_byte(c: u8) -> bool {
+  c.is_ascii_whitespace() || matches!(c, b'/' | b'>')
+}
+
+fn match_tag_tok(cand: &[u8], target: &[u8]) -> Option<bool> {
+  let n = cand.len().min(target.len());
+  if !cand[..n].eq_ignore_ascii_case(&target[..n]) {
+    return None;
+  }
+  if cand.len() <= target.len() {
+    return Some(false);
+  }
+  is_boundary_byte(cand[target.len()]).then_some(true)
+}
+
+fn match_exact_tok(cand: &[u8], target: &[u8]) -> Option<bool> {
+  let n = cand.len().min(target.len());
+  if cand[..n] != target[..n] {
+    return None;
+  }
+  Some(cand.len() >= target.len())
+}
+
+#[derive(Default)]
+struct TemplateScanState {
+  depth: usize,
+  foreign_depth: usize,
+  raw_tag: Option<&'static str>,
+  script_esc: u8,
+  mode: ScanMode,
+  buf: [u8; 10],
+  buf_len: u8,
+}
+
+impl TemplateScanState {
+  fn is_plain_html(&self) -> bool {
+    self.mode == ScanMode::Data && self.raw_tag.is_none() && self.foreign_depth == 0
+  }
+
+  fn on_element_open(&mut self, tag: &str) {
+    if self.raw_tag.is_some() {
+      return;
+    }
+    if self.foreign_depth == 0 && tag.eq_ignore_ascii_case("template") {
+      self.depth += 1;
+    } else if tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math") {
+      self.foreign_depth += 1;
+    } else if let Some(rt) = raw_text_tag_name(tag) {
+      self.raw_tag = Some(rt);
+      self.script_esc = 0;
+    }
+  }
+
+  fn on_element_close(&mut self, tag: &str, out: &mut String) {
+    if tag.eq_ignore_ascii_case("template") && self.raw_tag.is_none() && self.foreign_depth == 0 {
+      if self.depth > 0 {
+        self.depth -= 1;
+        out.extend(["</", tag, ">"]);
+      } else {
+        out.extend(["&lt;/", tag, ">"]);
+      }
+      return;
+    }
+    if self.raw_tag == Some("script") && tag.eq_ignore_ascii_case("script") {
+      if self.script_esc >= 6 {
+        self.script_esc = 3;
+      } else {
+        self.raw_tag = None;
+        self.script_esc = 0;
+      }
+    } else if self.raw_tag.is_some_and(|rt| rt != "plaintext" && tag.eq_ignore_ascii_case(rt)) {
+      self.raw_tag = None;
+    } else if self.raw_tag.is_none() && (tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math")) {
+      self.foreign_depth = self.foreign_depth.saturating_sub(1);
+    }
+    out.extend(["</", tag, ">"]);
+  }
+
+  fn flush(&mut self, out: &mut String) {
+    let n = self.buf_len as usize;
+    if n == 0 {
+      return;
+    }
+    let slice = &self.buf[..n];
+    let text = std::str::from_utf8(slice).expect("ascii prefix");
+    if slice.eq_ignore_ascii_case(b"</template") {
+      out.push_str("&lt;");
+      out.push_str(&text[1..]);
+    } else {
+      out.push_str(text);
+    }
+    self.buf_len = 0;
+  }
+
+  fn finish(&mut self, out: &mut String) {
+    self.flush(out);
+    while self.depth > 0 {
+      out.push_str("</template>");
+      self.depth -= 1;
+    }
+  }
+
+  fn classify(&self, cand: &[u8]) -> Classify {
+    let mut partial = false;
+    macro_rules! check_tag {
+      ($target:expr, $kind:expr) => {
+        match match_tag_tok(cand, $target) {
+          Some(true) => return Classify::Match($kind, $target.len()),
+          Some(false) => partial = true,
+          None => {}
+        }
+      };
+    }
+    macro_rules! check_exact {
+      ($target:expr, $kind:expr) => {
+        match match_exact_tok(cand, $target) {
+          Some(true) => return Classify::Match($kind, $target.len()),
+          Some(false) => partial = true,
+          None => {}
+        }
+      };
+    }
+
+    // Always detect </template in every mode.
+    check_tag!(b"</template", TokKind::CloseTemplate);
+
+    if self.mode != ScanMode::Data {
+      return if partial { Classify::Partial } else { Classify::None };
+    }
+
+    if let Some(rt) = self.raw_tag {
+      if rt == "script" {
+        if self.script_esc == 0 {
+          check_exact!(b"<!--", TokKind::Comment);
+          check_tag!(b"</script", TokKind::CloseRaw);
+        } else if self.script_esc < 6 {
+          check_tag!(b"</script", TokKind::CloseRaw);
+          check_tag!(b"<script", TokKind::ScriptOpen);
+        } else {
+          check_tag!(b"</script", TokKind::ScriptClose);
+        }
+      } else if rt != "plaintext" {
+        let mut close_buf = [0u8; 11];
+        close_buf[0] = b'<';
+        close_buf[1] = b'/';
+        close_buf[2..2 + rt.len()].copy_from_slice(rt.as_bytes());
+        check_tag!(&close_buf[..2 + rt.len()], TokKind::CloseRaw);
+      }
+      return if partial { Classify::Partial } else { Classify::None };
+    }
+
+    // Data mode outside raw-text elements:
+    check_exact!(b"<!--", TokKind::Comment);
+    if self.foreign_depth > 0 {
+      check_exact!(b"<![CDATA[", TokKind::Cdata);
+    }
+    if self.foreign_depth == 0 {
+      check_tag!(b"<template", TokKind::OpenTemplate);
+    }
+    check_tag!(b"<svg", TokKind::OpenForeign);
+    check_tag!(b"<math", TokKind::OpenForeign);
+    if self.foreign_depth > 0 {
+      check_tag!(b"</svg", TokKind::CloseForeign);
+      check_tag!(b"</math", TokKind::CloseForeign);
+    }
+    for (pat, name) in [
+      (&b"<textarea"[..], "textarea"),
+      (b"<style", "style"),
+      (b"<script", "script"),
+      (b"<title", "title"),
+      (b"<xmp", "xmp"),
+      (b"<iframe", "iframe"),
+      (b"<noembed", "noembed"),
+      (b"<noframes", "noframes"),
+      (b"<noscript", "noscript"),
+      (b"<plaintext", "plaintext"),
+    ] {
+      check_tag!(pat, TokKind::OpenRaw(name));
+    }
+    if partial {
+      return Classify::Partial;
+    }
+    if cand.len() >= 2 {
+      match cand[1] {
+        b'!' | b'?' => return Classify::Match(TokKind::BogusDecl, 2),
+        b if b.is_ascii_alphabetic() => return Classify::Match(TokKind::GenericTag, 2),
+        _ => {}
+      }
+    }
+    Classify::None
+  }
+
+  fn apply_match(&mut self, kind: TokKind, tok: &str, out: &mut String) {
+    match kind {
+      TokKind::CloseTemplate => {
+        if self.is_plain_html() && self.depth > 0 {
+          self.depth -= 1;
+          out.push_str(tok);
+          self.mode = ScanMode::Tag { state: 1, quote: 0, pending: TagPending::None };
+        } else {
+          out.push_str("&lt;");
+          out.push_str(&tok[1..]);
+        }
+      }
+      TokKind::OpenTemplate => {
+        out.push_str(tok);
+        self.mode = ScanMode::Tag { state: 1, quote: 0, pending: TagPending::OpenTemplate };
+      }
+      TokKind::OpenForeign => {
+        out.push_str(tok);
+        self.mode = ScanMode::Tag { state: 1, quote: 0, pending: TagPending::OpenForeign };
+      }
+      TokKind::CloseForeign => {
+        out.push_str(tok);
+        self.mode = ScanMode::Tag { state: 1, quote: 0, pending: TagPending::CloseForeign };
+      }
+      TokKind::OpenRaw(rt) => {
+        out.push_str(tok);
+        self.mode = ScanMode::Tag { state: 1, quote: 0, pending: TagPending::OpenRaw(rt) };
+      }
+      TokKind::CloseRaw => {
+        out.push_str(tok);
+        self.mode = ScanMode::Tag { state: 1, quote: 0, pending: TagPending::CloseRaw };
+      }
+      TokKind::ScriptOpen => {
+        out.push_str(tok);
+        self.script_esc = 6;
+      }
+      TokKind::ScriptClose => {
+        out.push_str(tok);
+        self.script_esc = 3;
+      }
+      TokKind::Comment => {
+        out.push_str(tok);
+        if self.raw_tag == Some("script") {
+          self.script_esc = 1;
+        } else {
+          self.mode = ScanMode::Comment { start: 0, dashes: 0 };
+        }
+      }
+      TokKind::Cdata => {
+        out.push_str(tok);
+        self.mode = ScanMode::Cdata { brackets: 0 };
+      }
+      TokKind::BogusDecl => {
+        out.push_str(tok);
+        self.mode = ScanMode::BogusDecl;
+      }
+      TokKind::GenericTag => {
+        out.push_str(tok);
+        self.mode = ScanMode::Tag { state: 0, quote: 0, pending: TagPending::None };
+      }
+    }
+  }
+
+  fn finish_tag(&mut self, pending: TagPending, self_closing: bool) {
+    self.mode = ScanMode::Data;
+    match pending {
+      TagPending::None => {}
+      TagPending::OpenTemplate => self.depth += 1,
+      TagPending::OpenForeign => {
+        if !self_closing {
+          self.foreign_depth += 1;
+        }
+      }
+      TagPending::CloseForeign => self.foreign_depth = self.foreign_depth.saturating_sub(1),
+      TagPending::OpenRaw(rt) => {
+        self.raw_tag = Some(rt);
+        self.script_esc = 0;
+      }
+      TagPending::CloseRaw => {
+        self.raw_tag = None;
+        self.script_esc = 0;
+      }
+    }
+  }
+
+  fn step_script_esc(&mut self, bytes: &[u8]) {
+    for &c in bytes {
+      self.script_esc = match (self.script_esc, c) {
+        (1, b'-') => 2,
+        (1, _) => 3,
+        (2, b'-') => 5,
+        (2, _) => 3,
+        (3, b'-') => 4,
+        (4 | 5, b'-') => 5,
+        (3..=5, _) => 3,
+        (6, b'-') => 7,
+        (7 | 8, b'-') => 8,
+        (6..=8, _) => 6,
+        (other, _) => other,
+      };
+    }
+  }
+
+  fn step_comment(start: &mut u8, dashes: &mut u8, bytes: &[u8]) {
+    let tail = if bytes.len() > 3 {
+      *start = 2;
+      *dashes = 0;
+      &bytes[bytes.len() - 3..]
+    } else {
+      bytes
+    };
+    for &c in tail {
+      if *start == 0 && c == b'-' {
+        *start = 1;
+      } else {
+        *start = 2;
+        *dashes = match (*dashes, c) {
+          (_, b'-') => (*dashes + 1).min(2),
+          (2, b'!') => 3,
+          _ => 0,
+        };
+      }
+    }
+  }
+
+  fn step_cdata(brackets: &mut u8, bytes: &[u8]) {
+    let tail = if bytes.len() > 2 {
+      *brackets = 0;
+      &bytes[bytes.len() - 2..]
+    } else {
+      bytes
+    };
+    for &c in tail {
+      *brackets = if c == b']' { (*brackets + 1).min(2) } else { 0 };
+    }
+  }
+
+  fn scan_lt(&mut self, s: &str, pos: usize, out: &mut String) -> Option<usize> {
+    let rem = &s.as_bytes()[pos..];
+    let cand = &rem[..rem.len().min(11)];
+    match self.classify(cand) {
+      Classify::Partial => {
+        self.buf[..cand.len()].copy_from_slice(cand);
+        self.buf_len = cand.len() as u8;
+        None
+      }
+      Classify::Match(kind, tok_len) => {
+        self.apply_match(kind, &s[pos..pos + tok_len], out);
+        Some(pos + tok_len)
+      }
+      Classify::None => {
+        out.push('<');
+        if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc > 0 {
+          self.step_script_esc(b"<");
+        }
+        Some(pos + 1)
+      }
+    }
+  }
+
+  fn push_raw(&mut self, s: &str, out: &mut String) {
+    let b = s.as_bytes();
+    if b.is_empty() {
+      return;
+    }
+    let mut i = 0usize;
+
+    // Resolve any buffered prefix from the previous Html::Raw chunk.
+    if self.buf_len > 0 {
+      let old = self.buf_len as usize;
+      let take = (11 - old).min(b.len());
+      let mut tmp = [0u8; 11];
+      tmp[..old].copy_from_slice(&self.buf[..old]);
+      tmp[old..old + take].copy_from_slice(&b[..take]);
+      let total = old + take;
+      match self.classify(&tmp[..total]) {
+        Classify::Partial => {
+          self.buf[..total].copy_from_slice(&tmp[..total]);
+          self.buf_len = total as u8;
+          return;
+        }
+        Classify::Match(kind, tok_len) => {
+          self.buf_len = 0;
+          if tok_len >= old {
+            let tok = std::str::from_utf8(&tmp[..tok_len]).expect("ascii token");
+            self.apply_match(kind, tok, out);
+            i = tok_len - old;
+          } else {
+            let tok = std::str::from_utf8(&tmp[..old]).expect("ascii prefix");
+            self.apply_match(kind, tok, out);
+          }
+        }
+        Classify::None => {
+          let lit = std::str::from_utf8(&self.buf[..old]).expect("ascii prefix");
+          out.push_str(lit);
+          self.buf_len = 0;
+        }
+      }
+    }
+
+    while i < b.len() {
+      match self.mode {
+        ScanMode::Data => {
+          if self.raw_tag == Some("script") && self.script_esc > 0 {
+            let Some(rel) = memchr2(b'<', b'>', &b[i..]) else {
+              self.step_script_esc(&b[i..]);
+              out.push_str(&s[i..]);
+              return;
+            };
+            let pos = i + rel;
+            if pos > i {
+              let tail_start = pos.saturating_sub(3).max(i);
+              if tail_start > i {
+                self.script_esc = if self.script_esc >= 6 { 6 } else { 3 };
+              }
+              self.step_script_esc(&b[tail_start..pos]);
+              out.push_str(&s[i..pos]);
+            }
+            if b[pos] == b'>' {
+              out.push('>');
+              self.script_esc = if matches!(self.script_esc, 1 | 2 | 5 | 8) {
+                0
+              } else if self.script_esc >= 6 {
+                6
+              } else {
+                3
+              };
+              i = pos + 1;
+              continue;
+            }
+            i = pos;
+          } else {
+            let Some(rel) = memchr(b'<', &b[i..]) else {
+              out.push_str(&s[i..]);
+              return;
+            };
+            let pos = i + rel;
+            if pos > i {
+              out.push_str(&s[i..pos]);
+            }
+            i = pos;
+          }
+          let Some(next) = self.scan_lt(s, i, out) else { return };
+          i = next;
+        }
+        ScanMode::Tag { mut state, mut quote, pending } => {
+          if quote != 0 {
+            let Some(rel) = memchr2(b'<', quote, &b[i..]) else {
+              out.push_str(&s[i..]);
+              return;
+            };
+            let pos = i + rel;
+            out.push_str(&s[i..pos]);
+            if b[pos] == quote {
+              out.push(quote as char);
+              self.mode = ScanMode::Tag { state: 1, quote: 0, pending };
+              i = pos + 1;
+            } else {
+              let Some(next) = self.scan_lt(s, pos, out) else { return };
+              i = next;
+            }
+            continue;
+          }
+          let start_i = i;
+          while i < b.len() {
+            let c = b[i];
+            if c == b'>' {
+              out.push_str(&s[start_i..=i]);
+              self.finish_tag(pending, state == 6);
+              i += 1;
+              break;
+            }
+            if c == b'<' {
+              out.push_str(&s[start_i..i]);
+              self.mode = ScanMode::Tag { state: if state == 6 { 1 } else { state }, quote: 0, pending };
+              let Some(next) = self.scan_lt(s, i, out) else { return };
+              i = next;
+              break;
+            }
+            if state <= 3 && c == b'/' {
+              state = 6;
+            } else if state == 4 && matches!(c, b'"' | b'\'') {
+              quote = c;
+              out.push_str(&s[start_i..=i]);
+              self.mode = ScanMode::Tag { state: 1, quote, pending };
+              i += 1;
+              break;
+            } else if c.is_ascii_whitespace() {
+              state = if state == 2 {
+                3
+              } else if matches!(state, 0 | 5 | 6) {
+                1
+              } else {
+                state
+              };
+            } else if matches!(state, 2 | 3) && c == b'=' {
+              state = 4;
+            } else if matches!(state, 1 | 3 | 6) {
+              state = 2;
+            } else if state == 4 {
+              state = 5;
+            }
+            i += 1;
+            if i == b.len() {
+              out.push_str(&s[start_i..i]);
+              self.mode = ScanMode::Tag { state, quote: 0, pending };
+            }
+          }
+        }
+        ScanMode::Comment { mut start, mut dashes } => {
+          let Some(rel) = memchr2(b'<', b'>', &b[i..]) else {
+            Self::step_comment(&mut start, &mut dashes, &b[i..]);
+            out.push_str(&s[i..]);
+            self.mode = ScanMode::Comment { start, dashes };
+            return;
+          };
+          let pos = i + rel;
+          if pos > i {
+            Self::step_comment(&mut start, &mut dashes, &b[i..pos]);
+            out.push_str(&s[i..pos]);
+          }
+          if b[pos] == b'>' {
+            out.push('>');
+            self.mode = if start < 2 || dashes >= 2 { ScanMode::Data } else { ScanMode::Comment { start: 2, dashes: 0 } };
+            i = pos + 1;
+          } else {
+            self.mode = ScanMode::Comment { start: 2, dashes: 0 };
+            let Some(next) = self.scan_lt(s, pos, out) else { return };
+            i = next;
+          }
+        }
+        ScanMode::BogusDecl => {
+          let Some(rel) = memchr2(b'<', b'>', &b[i..]) else {
+            out.push_str(&s[i..]);
+            return;
+          };
+          let pos = i + rel;
+          out.push_str(&s[i..pos]);
+          if b[pos] == b'>' {
+            out.push('>');
+            self.mode = ScanMode::Data;
+            i = pos + 1;
+          } else {
+            let Some(next) = self.scan_lt(s, pos, out) else { return };
+            i = next;
+          }
+        }
+        ScanMode::Cdata { mut brackets } => {
+          let Some(rel) = memchr2(b'<', b'>', &b[i..]) else {
+            Self::step_cdata(&mut brackets, &b[i..]);
+            out.push_str(&s[i..]);
+            self.mode = ScanMode::Cdata { brackets };
+            return;
+          };
+          let pos = i + rel;
+          if pos > i {
+            Self::step_cdata(&mut brackets, &b[i..pos]);
+            out.push_str(&s[i..pos]);
+          }
+          if b[pos] == b'>' {
+            out.push('>');
+            self.mode = if brackets >= 2 { ScanMode::Data } else { ScanMode::Cdata { brackets: 0 } };
+            i = pos + 1;
+          } else {
+            self.mode = ScanMode::Cdata { brackets: 0 };
+            let Some(next) = self.scan_lt(s, pos, out) else { return };
+            i = next;
+          }
+        }
+      }
+    }
+  }
+}
 
 fn is_protocol_relative(t: &str) -> bool {
   let mut b = t.bytes().filter(|c| !matches!(c, b'\t' | b'\n' | b'\r'));
@@ -1443,7 +2109,7 @@ pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
         (esc, esc_start, i) = (1, pos + 4, pos + 4);
       }
     } else if esc == 2 {
-      if src[pos..].strip_prefix("</").is_some_and(|a| has_ascii_prefix(a, b"script") && is_tag_boundary(a, 6, true)) {
+      if src[pos..].strip_prefix("</").is_some_and(|a| has_ascii_prefix(a, b"script") && is_tag_boundary(a, 6, false)) {
         (esc, esc_start, i) = (1, pos + 9, pos + 9);
       } else {
         i = pos + 1;
@@ -1452,7 +2118,7 @@ pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
       match scan_close_tag_inner(&src[pos..], tag, false) {
         CloseTagScan::Matched(len) => return Some((pos, pos + len)),
         CloseTagScan::NoGt => return None,
-        CloseTagScan::NoMatch if is_script && esc == 1 && has_ascii_prefix(&src[pos + 1..], b"script") && is_tag_boundary(&src[pos + 1..], 6, true) => {
+        CloseTagScan::NoMatch if is_script && esc == 1 && has_ascii_prefix(&src[pos + 1..], b"script") && is_tag_boundary(&src[pos + 1..], 6, false) => {
           (esc, esc_start, i) = (2, pos + 8, pos + 8);
         }
         CloseTagScan::NoMatch => i = pos + 1,
