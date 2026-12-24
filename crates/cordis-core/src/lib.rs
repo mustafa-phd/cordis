@@ -16,7 +16,7 @@ use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Deref;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 use tokio::sync::{Notify, oneshot, watch};
 
@@ -472,17 +472,13 @@ async fn run_before<F: Future>(deadline: Deadline, fut: F) -> Result<F::Output, 
 
 // --- Fast per-process seeded hasher & flat maps ---
 
-static FAST_SEED: OnceLock<(u64, u64)> = OnceLock::new();
+static FAST_SEED: LazyLock<(u64, u64)> = LazyLock::new(|| {
+  let rs = RandomState::new();
+  (rs.hash_one(HASH_K2), rs.hash_one(0xbf58_476d_1ce4_e5b9u64))
+});
 const HASH_K1: u64 = 0x517c_c1b7_2722_0a95;
 const HASH_K2: u64 = 0x9e37_79b9_7f4a_7c15;
 
-#[inline]
-fn fast_seed() -> (u64, u64) {
-  *FAST_SEED.get_or_init(|| {
-    let rs = RandomState::new();
-    (rs.hash_one(HASH_K2), rs.hash_one(0xbf58_476d_1ce4_e5b9u64))
-  })
-}
 #[inline]
 fn hash_word(state: u64, word: u64) -> u64 {
   (state.rotate_left(5) ^ word).wrapping_mul(HASH_K1)
@@ -493,7 +489,7 @@ struct FastRandomState(u64, u64);
 impl Default for FastRandomState {
   #[inline]
   fn default() -> Self {
-    let (s0, s1) = fast_seed();
+    let (s0, s1) = *FAST_SEED;
     Self(s0, s1)
   }
 }
@@ -865,6 +861,7 @@ pub struct EventSubscriptions<'a> {
   ctx: &'a Context,
   handles: Vec<Disposable>,
 }
+
 impl<'a> EventSubscriptions<'a> {
   fn new(ctx: &'a Context) -> Self {
     Self { ctx, handles: Vec::new() }
@@ -1817,11 +1814,12 @@ impl RuntimeTracker {
       });
     }
   }
-  fn spawn_driver(&self, fut: BoxFuture<'static, ()>) {
+  fn spawn_driver(&self, fut: BoxFuture<'static, ()>) -> bool {
     if let Ok(h) = tokio::runtime::Handle::try_current() {
       h.spawn(fut);
+      true
     } else {
-      self.exit_work();
+      false
     }
   }
   async fn wait_until(&self, notify: &Notify, mut pred: impl FnMut() -> bool) {
@@ -4177,7 +4175,9 @@ impl Fiber {
     };
     if spawn {
       let fiber = self.clone();
-      self.inner.root.runtime.spawn_driver(Box::pin(async move { fiber.drive().await }));
+      if !self.inner.root.runtime.spawn_driver(Box::pin(async move { fiber.drive().await })) && std::mem::replace(&mut write(&self.inner.data).driver_active, false) {
+        self.inner.root.runtime.exit_work();
+      }
     }
   }
   fn register_update_hook(&self, handler: UpdateHookFn) -> Result<Disposable, CoreError> {

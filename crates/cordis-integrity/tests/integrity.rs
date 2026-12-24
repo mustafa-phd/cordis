@@ -418,6 +418,122 @@ mod pqc_tests {
   }
 
   #[test]
+  fn signed_envelope_negative_security_cases() {
+    let kp_valid = MlDsa65Keypair::from_seed(&[61; 32]);
+    let kp_other = MlDsa65Keypair::from_seed(&[62; 32]);
+    let kp_revoked = MlDsa65Keypair::from_seed(&[63; 32]);
+    let kp_untrusted = MlDsa65Keypair::from_seed(&[64; 32]);
+
+    let id_valid = kp_valid.public_key().key_id();
+    let id_other = kp_other.public_key().key_id();
+    let id_revoked = kp_revoked.public_key().key_id();
+    let id_untrusted = kp_untrusted.public_key().key_id();
+
+    let digest_fn = |v: u16, k: &Blake3Hash, body: &String| {
+      let mut h = cordis_integrity::Blake3Hasher::new();
+      h.update(b"cordis:test:envelope:v1\0").update(&v.to_le_bytes()).update(k.as_bytes()).update(body.as_bytes());
+      h.finalize()
+    };
+
+    let mut store = TrustStore::new();
+    store.insert_with_window(kp_valid.public_key().clone(), Some(1_000), Some(2_000)).unwrap();
+    store.insert(kp_other.public_key().clone()).unwrap();
+    store.insert(kp_revoked.public_key().clone()).unwrap();
+    assert!(store.revoke(id_revoked));
+
+    let env = SignedEnvelope::sign_deterministic(kp_valid.secret_key(), 1, "authentic-body".to_owned(), digest_fn, b"ctx-v1").unwrap();
+    // Sanity check: valid within [1000, 2000].
+    assert_eq!(env.verify_with_trust_store_at(1, &store, 1_000, digest_fn, b"ctx-v1", "test").unwrap(), id_valid);
+    assert_eq!(env.verify_with_trust_store_at(1, &store, 2_000, digest_fn, b"ctx-v1", "test").unwrap(), id_valid);
+
+    // 1. Not-yet-valid key (not_before > now) and expired key (expires_at < now).
+    assert!(matches!(
+      env.verify_with_trust_store_at(1, &store, 999, digest_fn, b"ctx-v1", "test"),
+      Err(IntegrityError::NotYetValid { key_id, not_before: 1_000, now: 999 }) if key_id == id_valid
+    ));
+    assert!(matches!(
+      env.verify_with_trust_store_at(1, &store, 2_001, digest_fn, b"ctx-v1", "test"),
+      Err(IntegrityError::Expired { key_id, expires_at: 2_000, now: 2_001 }) if key_id == id_valid
+    ));
+
+    // 2. Revoked key.
+    let revoked_env = SignedEnvelope::sign_deterministic(kp_revoked.secret_key(), 1, "revoked-body".to_owned(), digest_fn, b"ctx-v1").unwrap();
+    assert!(matches!(
+      revoked_env.verify_with_trust_store_at(1, &store, 1_500, digest_fn, b"ctx-v1", "test"),
+      Err(IntegrityError::RevokedKey(id)) if id == id_revoked
+    ));
+
+    // 3. Untrusted / unknown key.
+    let untrusted_env = SignedEnvelope::sign_deterministic(kp_untrusted.secret_key(), 1, "rogue-body".to_owned(), digest_fn, b"ctx-v1").unwrap();
+    assert!(matches!(
+      untrusted_env.verify_with_trust_store_at(1, &store, 1_500, digest_fn, b"ctx-v1", "test"),
+      Err(IntegrityError::UntrustedKey(id)) if id == id_untrusted
+    ));
+
+    // 4. Wrong ML-DSA-65 context string & oversized context.
+    assert!(matches!(env.verify_with_trust_store_at(1, &store, 1_500, digest_fn, b"wrong-ctx", "test"), Err(IntegrityError::VerificationFailed)));
+    assert!(matches!(env.verify_signature(1, kp_valid.public_key(), digest_fn, b"wrong-ctx", "test"), Err(IntegrityError::VerificationFailed)));
+    let long_ctx = vec![b'x'; ML_DSA_65_MAX_CONTEXT_LEN + 1];
+    assert!(matches!(env.verify_with_trust_store_at(1, &store, 1_500, digest_fn, &long_ctx, "test"), Err(IntegrityError::ContextTooLong { .. })));
+
+    // 5. Tampered envelope body.
+    let mut bad_body = env.clone();
+    bad_body.body = "tampered-body".to_owned();
+    assert!(matches!(bad_body.verify_with_trust_store_at(1, &store, 1_500, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::VerificationFailed)));
+    assert!(matches!(bad_body.verify_signature(1, kp_valid.public_key(), digest_fn, b"ctx-v1", "test"), Err(IntegrityError::VerificationFailed)));
+
+    // 6. Tampered signature.
+    let mut bad_sig = env.clone();
+    let mut sig_bytes = *bad_sig.signature.as_bytes();
+    sig_bytes[0] ^= 0xFF;
+    bad_sig.signature = MlDsa65Signature::from_bytes(sig_bytes);
+    assert!(matches!(bad_sig.verify_with_trust_store_at(1, &store, 1_500, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::VerificationFailed)));
+    assert!(matches!(bad_sig.verify_signature(1, kp_valid.public_key(), digest_fn, b"ctx-v1", "test"), Err(IntegrityError::VerificationFailed)));
+
+    // 7. Tampered version (both against expected_version=1 and cryptographically against expected_version=2).
+    let mut bad_ver = env.clone();
+    bad_ver.version = 2;
+    assert!(matches!(bad_ver.verify_with_trust_store_at(1, &store, 1_500, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::Serialization(_))));
+    assert!(matches!(bad_ver.verify_with_trust_store_at(2, &store, 1_500, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::VerificationFailed)));
+    assert!(matches!(bad_ver.verify_signature(1, kp_valid.public_key(), digest_fn, b"ctx-v1", "test"), Err(IntegrityError::Serialization(_))));
+    assert!(matches!(bad_ver.verify_signature(2, kp_valid.public_key(), digest_fn, b"ctx-v1", "test"), Err(IntegrityError::VerificationFailed)));
+
+    // 8. Tampered key_id (swapped to another trusted key vs. unknown key).
+    let mut swapped_trusted_key = env.clone();
+    swapped_trusted_key.key_id = id_other;
+    assert!(matches!(swapped_trusted_key.verify_with_trust_store_at(1, &store, 1_500, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::VerificationFailed)));
+    assert!(matches!(swapped_trusted_key.verify_signature(1, kp_valid.public_key(), digest_fn, b"ctx-v1", "test"), Err(IntegrityError::VerificationFailed)));
+    let mut swapped_unknown_key = env.clone();
+    swapped_unknown_key.key_id = id_untrusted;
+    assert!(matches!(
+      swapped_unknown_key.verify_with_trust_store_at(1, &store, 1_500, digest_fn, b"ctx-v1", "test"),
+      Err(IntegrityError::UntrustedKey(id)) if id == id_untrusted
+    ));
+
+    // 9. Wall-clock verify_with_trust_store enforces validity windows, revocation, untrusted keys,
+    // context, and tampering on native targets, and fails closed with ClockUnavailable on wasm32.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      let unbounded_store = TrustStore::new().with_key(kp_valid.public_key().clone());
+      assert_eq!(env.verify_with_trust_store(1, &unbounded_store, digest_fn, b"ctx-v1", "test").unwrap(), id_valid);
+      assert!(matches!(env.verify_with_trust_store(1, &store, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::Expired { key_id, expires_at: 2_000, .. }) if key_id == id_valid));
+      let mut future_store = TrustStore::new();
+      future_store.insert_with_window(kp_valid.public_key().clone(), Some(u64::MAX - 1), Some(u64::MAX)).unwrap();
+      assert!(matches!(env.verify_with_trust_store(1, &future_store, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::NotYetValid { key_id, .. }) if key_id == id_valid));
+      assert!(matches!(revoked_env.verify_with_trust_store(1, &store, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::RevokedKey(id)) if id == id_revoked));
+      assert!(matches!(untrusted_env.verify_with_trust_store(1, &store, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::UntrustedKey(id)) if id == id_untrusted));
+      assert!(matches!(env.verify_with_trust_store(1, &unbounded_store, digest_fn, b"wrong-ctx", "test"), Err(IntegrityError::VerificationFailed)));
+      assert!(matches!(bad_body.verify_with_trust_store(1, &unbounded_store, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::VerificationFailed)));
+      assert!(matches!(bad_sig.verify_with_trust_store(1, &unbounded_store, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::VerificationFailed)));
+      assert!(matches!(bad_ver.verify_with_trust_store(1, &unbounded_store, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::Serialization(_))));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      assert!(matches!(env.verify_with_trust_store(1, &store, digest_fn, b"ctx-v1", "test"), Err(IntegrityError::ClockUnavailable(_))));
+    }
+  }
+
+  #[test]
   fn trust_store_signed_monotonic_updates_prevent_rollback_and_freeze() {
     use cordis_integrity::{TRUST_STORE_UPDATE_VERSION, TrustStoreUpdate};
 

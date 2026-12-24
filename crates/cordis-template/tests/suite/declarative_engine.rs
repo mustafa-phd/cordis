@@ -240,11 +240,21 @@ async fn expressions_arithmetic_comparisons_frontmatter_and_numeric_formatting()
   assert_eq!(render_all_modes(&fm_tpl, &HashMap::new(), &ctx).await, "5:6:12");
   assert_eq!(render_all_modes(&fm_tpl, &props([("x", TemplateValue::Int(10))]), &ctx).await, "10:11:22");
 
-  // Direct numeric formatting & budget rollback on tight allocation limit
+  // Direct numeric formatting & budget rollback on tight allocation limit (including i64::MIN / i64::MAX / 0)
   let mut tight = RenderContext::new();
   tight.limits.max_allocations = 4;
   assert_eq!(render_to_string(&compile("{n}"), &props([("n", TemplateValue::Int(1234))]), &tight).unwrap(), "1234");
   assert!(matches!(render_to_string(&compile("{n}"), &props([("n", TemplateValue::Int(12345))]), &tight), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })));
+  for (n, expected) in [(i64::MIN, "-9223372036854775808"), (i64::MIN + 1, "-9223372036854775807"), (-1, "-1"), (0, "0"), (1, "1"), (i64::MAX, "9223372036854775807")] {
+    assert_eq!(render_all_modes(&compile("{n}"), &props([("n", TemplateValue::Int(n))]), &ctx).await, expected);
+    assert_eq!(render_all_modes(&compile("<i data-n={n}></i>"), &props([("n", TemplateValue::Int(n))]), &ctx).await, format!("<i data-n=\"{expected}\"></i>"));
+    assert_eq!(TemplateValue::Int(n).to_json_string(), expected);
+  }
+  let mut tight_min = RenderContext::new();
+  tight_min.limits.max_allocations = 20;
+  assert_eq!(render_to_string(&compile("{n}"), &props([("n", TemplateValue::Int(i64::MIN))]), &tight_min).unwrap(), "-9223372036854775808");
+  tight_min.limits.max_allocations = 19;
+  assert!(matches!(render_to_string(&compile("{n}"), &props([("n", TemplateValue::Int(i64::MIN))]), &tight_min), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })));
 }
 
 #[test]

@@ -359,14 +359,14 @@ mod runtime_tests {
   use cordis_core::{Context, EffectOutput, ErrorEvent, Service as _};
   use cordis_timer::{TimerHandle, TimerService, cron_in_tz_with_clock, cron_with_clock};
 
-  async fn yield_rounds(n: usize) {
-    for _ in 0..n {
-      tokio::task::yield_now().await;
-    }
-  }
+  use tokio::sync::{mpsc, oneshot};
 
   fn virtual_clock(base_ms: i64) -> impl Fn() -> i64 + Send + 'static {
     move || base_ms
+  }
+
+  async fn recv_tick<T>(rx: &mut mpsc::UnboundedReceiver<T>, what: &str) -> T {
+    tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap_or_else(|_| panic!("timed out waiting for {what}")).unwrap_or_else(|| panic!("{what} channel closed"))
   }
 
   #[tokio::test(start_paused = true)]
@@ -376,26 +376,33 @@ mod runtime_tests {
     let timer = TimerService;
 
     // 1. Normal firing + completed handle stays uncancelled after fiber disposal.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let tx1 = tx.clone();
     let fired = Arc::new(AtomicUsize::new(0));
     let f1 = Arc::clone(&fired);
     let h_done = timer.after_in(&root, Duration::from_millis(50), async move {
       f1.fetch_add(1, Ordering::SeqCst);
+      let _ = tx1.send(());
     });
     assert!(h_done.is_active());
     tokio::time::advance(Duration::from_millis(49)).await;
-    yield_rounds(3).await;
+    assert!(rx.try_recv().is_err());
     assert_eq!(fired.load(Ordering::SeqCst), 0);
     tokio::time::advance(Duration::from_millis(1)).await;
-    yield_rounds(4).await;
+    recv_tick(&mut rx, "after_in 50ms tick").await;
+    assert!(rx.try_recv().is_err());
     assert_eq!(fired.load(Ordering::SeqCst), 1);
     assert!(!h_done.is_active() && !h_done.is_cancelled());
 
     // 2. Zero duration fires promptly.
+    let tx2 = tx.clone();
     let f2 = Arc::clone(&fired);
     let h_zero = timer.after_in(&root, Duration::ZERO, async move {
       f2.fetch_add(1, Ordering::SeqCst);
+      let _ = tx2.send(());
     });
-    yield_rounds(4).await;
+    recv_tick(&mut rx, "after_in zero-delay tick").await;
+    assert!(rx.try_recv().is_err());
     assert_eq!(fired.load(Ordering::SeqCst), 2);
     assert!(!h_zero.is_active() && !h_zero.is_cancelled());
 
@@ -404,11 +411,12 @@ mod runtime_tests {
     let cf = Arc::clone(&cancelled_fired);
     let h_cancel = timer.after_in(&root, Duration::from_millis(100), async move {
       cf.fetch_add(1, Ordering::SeqCst);
+      let _ = tx.send(());
     });
     h_cancel.dispose();
     assert!(h_cancel.is_cancelled() && !h_cancel.is_active());
     tokio::time::advance(Duration::from_millis(200)).await;
-    yield_rounds(4).await;
+    assert!(rx.try_recv().is_err());
     assert_eq!(cancelled_fired.load(Ordering::SeqCst), 0);
 
     // 4. Sleeping timer becomes cancelled on fiber disposal while completed timer stays uncancelled.
@@ -425,44 +433,52 @@ mod runtime_tests {
     let timer = TimerService;
 
     // Non-overlapping delay: callback takes 30ms on a 20ms period -> next tick is 20ms AFTER completion.
+    let (tick_tx, mut tick_rx) = mpsc::unbounded_channel();
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel();
     let ticks = Arc::new(AtomicUsize::new(0));
     let t = Arc::clone(&ticks);
     let h = timer.every_in(&root, Duration::from_millis(20), move || {
-      let t = Arc::clone(&t);
+      let (t, tick_tx, done_tx) = (Arc::clone(&t), tick_tx.clone(), done_tx.clone());
       async move {
         t.fetch_add(1, Ordering::SeqCst);
+        let _ = tick_tx.send(());
         tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = done_tx.send(());
       }
     });
     tokio::time::advance(Duration::from_millis(20)).await;
-    yield_rounds(4).await;
+    recv_tick(&mut tick_rx, "every_in first tick").await;
     assert_eq!(ticks.load(Ordering::SeqCst), 1);
     tokio::time::advance(Duration::from_millis(30)).await; // callback finishes at t=50ms, schedules next at t=70ms
-    yield_rounds(4).await;
+    recv_tick(&mut done_rx, "every_in first callback completion").await;
     assert_eq!(ticks.load(Ordering::SeqCst), 1);
     tokio::time::advance(Duration::from_millis(19)).await;
-    yield_rounds(4).await;
+    assert!(tick_rx.try_recv().is_err());
     assert_eq!(ticks.load(Ordering::SeqCst), 1);
     tokio::time::advance(Duration::from_millis(1)).await;
-    yield_rounds(4).await;
+    recv_tick(&mut tick_rx, "every_in second tick").await;
+    assert!(tick_rx.try_recv().is_err());
     assert_eq!(ticks.load(Ordering::SeqCst), 2);
     h.cancel();
-    yield_rounds(4).await;
     assert!(h.is_cancelled() && !h.is_active());
 
     // Zero duration clamps to 1ms deterministically under paused clock.
+    let (ztick_tx, mut ztick_rx) = mpsc::unbounded_channel();
     let zticks = Arc::new(AtomicUsize::new(0));
     let zt = Arc::clone(&zticks);
     let hz = timer.every_in(&root, Duration::ZERO, move || {
-      let zt = Arc::clone(&zt);
+      let (zt, ztick_tx) = (Arc::clone(&zt), ztick_tx.clone());
       async move {
         zt.fetch_add(1, Ordering::SeqCst);
+        let _ = ztick_tx.send(());
       }
     });
-    tokio::time::advance(Duration::from_millis(5)).await;
-    yield_rounds(6).await;
-    let c = zticks.load(Ordering::SeqCst);
-    assert!((1..=6).contains(&c), "expected 1ms clamped ticks, got {c}");
+    for expected in 1..=5usize {
+      tokio::time::advance(Duration::from_millis(1)).await;
+      recv_tick(&mut ztick_rx, "every_in 1ms clamped tick").await;
+      assert!(ztick_rx.try_recv().is_err());
+      assert_eq!(zticks.load(Ordering::SeqCst), expected);
+    }
     hz.cancel();
     root.fiber().dispose().await.unwrap();
   }
@@ -474,31 +490,36 @@ mod runtime_tests {
     // 1. Accurate firing + skips missed ticks (no backlog burst) + stops on cancel.
     let base_ms = utc(2026, 6, 1, 0, 0, 0) * 1000;
     let sched = CronSchedule::parse("* * * * * *").unwrap();
+    let (tick_tx, mut tick_rx) = mpsc::unbounded_channel();
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel();
     let count = Arc::new(AtomicUsize::new(0));
     let c = Arc::clone(&count);
     let h = cron_with_clock(&root, sched, virtual_clock(base_ms), move || {
-      let c = Arc::clone(&c);
+      let (c, tick_tx, done_tx) = (Arc::clone(&c), tick_tx.clone(), done_tx.clone());
       async move {
         c.fetch_add(1, Ordering::SeqCst);
+        let _ = tick_tx.send(());
         tokio::time::sleep(Duration::from_millis(2500)).await;
+        let _ = done_tx.send(());
       }
     });
     tokio::time::advance(Duration::from_secs(1)).await;
-    yield_rounds(4).await;
+    recv_tick(&mut tick_rx, "cron first tick").await;
     assert_eq!(count.load(Ordering::SeqCst), 1);
     tokio::time::advance(Duration::from_millis(2500)).await; // callback finishes at t=3.5s, schedules next at t=4.0s
-    yield_rounds(4).await;
+    recv_tick(&mut done_rx, "cron first callback completion").await;
     assert_eq!(count.load(Ordering::SeqCst), 1);
     tokio::time::advance(Duration::from_millis(500)).await;
-    yield_rounds(4).await;
+    recv_tick(&mut tick_rx, "cron second tick").await;
+    assert!(tick_rx.try_recv().is_err());
     assert_eq!(count.load(Ordering::SeqCst), 2, "must skip missed ticks without burst");
     h.cancel();
-    yield_rounds(4).await;
     assert!(h.is_cancelled());
 
     // 2. Forward & backward wall-clock jumps.
     let clock = Arc::new(AtomicI64::new(utc(2026, 6, 1, 0, 0, 0) * 1000));
     let c_read = Arc::clone(&clock);
+    let (jtx, mut jrx) = mpsc::unbounded_channel();
     let jcount = Arc::new(AtomicUsize::new(0));
     let jc = Arc::clone(&jcount);
     let hj = cron_with_clock(
@@ -506,45 +527,61 @@ mod runtime_tests {
       CronSchedule::parse("0 * * * * *").unwrap(),
       move || c_read.load(Ordering::SeqCst),
       move || {
-        let jc = Arc::clone(&jc);
+        let (jc, jtx) = (Arc::clone(&jc), jtx.clone());
         async move {
           jc.fetch_add(1, Ordering::SeqCst);
+          let _ = jtx.send(());
         }
       },
     );
-    yield_rounds(3).await;
     // Jump forward 5 minutes -> fires once (no 5-tick burst).
     clock.fetch_add(300_000, Ordering::SeqCst);
     tokio::time::advance(Duration::from_secs(31)).await;
-    yield_rounds(4).await;
+    recv_tick(&mut jrx, "cron forward-jump tick").await;
+    assert!(jrx.try_recv().is_err());
     assert_eq!(jcount.load(Ordering::SeqCst), 1);
     // Jump backward 2 minutes -> does NOT fire early.
     clock.fetch_sub(120_000, Ordering::SeqCst);
     tokio::time::advance(Duration::from_secs(31)).await;
-    yield_rounds(4).await;
+    assert!(jrx.try_recv().is_err());
     assert_eq!(jcount.load(Ordering::SeqCst), 1);
     hj.cancel();
 
     // 3. Pre-1970 negative epoch fires deterministically.
+    let (ptx, mut prx) = mpsc::unbounded_channel();
     let pre = Arc::new(AtomicUsize::new(0));
     let pc = Arc::clone(&pre);
     let hp = cron_with_clock(&root, CronSchedule::parse("* * * * * *").unwrap(), virtual_clock(utc(1969, 12, 31, 23, 59, 58) * 1000), move || {
-      let pc = Arc::clone(&pc);
+      let (pc, ptx) = (Arc::clone(&pc), ptx.clone());
       async move {
         pc.fetch_add(1, Ordering::SeqCst);
+        let _ = ptx.send(());
       }
     });
-    tokio::time::advance(Duration::from_secs(2)).await;
-    yield_rounds(4).await;
-    assert!(pre.load(Ordering::SeqCst) >= 1);
+    for expected in 1..=2usize {
+      tokio::time::advance(Duration::from_secs(1)).await;
+      recv_tick(&mut prx, "pre-1970 cron tick").await;
+      assert!(prx.try_recv().is_err());
+      assert_eq!(pre.load(Ordering::SeqCst), expected);
+    }
     hp.cancel();
 
     // 4. Exhausted schedule & extreme Duration::MAX do not panic and exit cleanly.
-    let he = cron_with_clock(&root, CronSchedule::parse("0 0 29 2 *").unwrap(), || i64::MAX - 1000, || async {});
-    yield_rounds(4).await;
+    let (exhaust_tx, exhaust_rx) = oneshot::channel::<()>();
+    let he = cron_with_clock(
+      &root,
+      CronSchedule::parse("0 0 29 2 *").unwrap(),
+      move || {
+        let _keep = &exhaust_tx;
+        i64::MAX - 1000
+      },
+      || async {},
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(5), exhaust_rx).await.expect("exhausted cron must exit");
     assert!(!he.is_active() && !he.is_cancelled());
     let hmax = TimerService.after_in(&root, Duration::MAX, async {});
-    yield_rounds(3).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(hmax.is_active());
     hmax.cancel();
 
     root.fiber().dispose().await.unwrap();
@@ -555,28 +592,35 @@ mod runtime_tests {
     let root = Context::new();
     let timer = TimerService;
     let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (err_tx, mut err_rx) = mpsc::unbounded_channel();
     let ec = Arc::clone(&errors);
     let _sub = root.events().on::<ErrorEvent, _>(
       move |rep| {
-        ec.lock().unwrap().push(rep.error.to_string());
+        let msg = rep.error.to_string();
+        ec.lock().unwrap().push(msg.clone());
+        let _ = err_tx.send(msg);
         Ok(())
       },
       cordis_core::EventOptions::default(),
     );
 
     // 1. after_in panic reports to ErrorEvent without affecting concurrent timer.
+    let (ok_tx, mut ok_rx) = mpsc::unbounded_channel();
     let ok_ran = Arc::new(AtomicBool::new(false));
     let okc = Arc::clone(&ok_ran);
     let hp = timer.after_in(&root, Duration::from_millis(10), async { panic!("after boom") });
     let _hok = timer.after_in(&root, Duration::from_millis(10), async move {
       okc.store(true, Ordering::SeqCst);
+      let _ = ok_tx.send(());
     });
     tokio::time::advance(Duration::from_millis(10)).await;
-    yield_rounds(6).await;
+    recv_tick(&mut err_rx, "after_in panic report").await;
+    recv_tick(&mut ok_rx, "concurrent after_in tick").await;
     assert!(ok_ran.load(Ordering::SeqCst));
     assert!(hp.is_cancelled() && !hp.is_active());
 
     // 2. every_in survives sync and async panics and continues firing.
+    let (succ_tx, mut succ_rx) = mpsc::unbounded_channel();
     let calls = Arc::new(AtomicUsize::new(0));
     let successes = Arc::new(AtomicUsize::new(0));
     let (cc, sc) = (Arc::clone(&calls), Arc::clone(&successes));
@@ -585,23 +629,29 @@ mod runtime_tests {
       if n == 0 {
         panic!("every sync boom");
       }
-      let sc = Arc::clone(&sc);
+      let (sc, succ_tx) = (Arc::clone(&sc), succ_tx.clone());
       async move {
         if n == 1 {
           panic!("every async boom");
         }
         sc.fetch_add(1, Ordering::SeqCst);
+        let _ = succ_tx.send(());
       }
     });
-    for _ in 0..4 {
+    for i in 0..4usize {
       tokio::time::advance(Duration::from_millis(10)).await;
-      yield_rounds(4).await;
+      if i < 2 {
+        recv_tick(&mut err_rx, "every_in panic report").await;
+      } else {
+        recv_tick(&mut succ_rx, "every_in success tick").await;
+      }
     }
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     assert_eq!(successes.load(Ordering::SeqCst), 2);
     he.cancel();
 
     // 3. cron_with_clock survives sync and async panics.
+    let (csucc_tx, mut csucc_rx) = mpsc::unbounded_channel();
     let ccalls = Arc::new(AtomicUsize::new(0));
     let csucc = Arc::new(AtomicUsize::new(0));
     let (ccc, csc) = (Arc::clone(&ccalls), Arc::clone(&csucc));
@@ -610,17 +660,22 @@ mod runtime_tests {
       if n == 0 {
         panic!("cron sync boom");
       }
-      let csc = Arc::clone(&csc);
+      let (csc, csucc_tx) = (Arc::clone(&csc), csucc_tx.clone());
       async move {
         if n == 1 {
           panic!("cron async boom");
         }
         csc.fetch_add(1, Ordering::SeqCst);
+        let _ = csucc_tx.send(());
       }
     });
-    for _ in 0..3 {
+    for i in 0..3usize {
       tokio::time::advance(Duration::from_secs(1)).await;
-      yield_rounds(4).await;
+      if i < 2 {
+        recv_tick(&mut err_rx, "cron panic report").await;
+      } else {
+        recv_tick(&mut csucc_rx, "cron success tick").await;
+      }
     }
     assert_eq!(ccalls.load(Ordering::SeqCst), 3);
     assert_eq!(csucc.load(Ordering::SeqCst), 1);
@@ -640,11 +695,13 @@ mod runtime_tests {
 
     let errors_a = Arc::new(Mutex::new(Vec::<String>::new()));
     let errors_b = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (err_a_tx, mut err_a_rx) = mpsc::unbounded_channel();
     let ea = Arc::clone(&errors_a);
     let eb = Arc::clone(&errors_b);
     let _sub_a = scope_a
       .on_error(move |rep| {
         ea.lock().unwrap().push(rep.error.to_string());
+        let _ = err_a_tx.send(());
         Ok(())
       })
       .unwrap();
@@ -659,7 +716,7 @@ mod runtime_tests {
       panic!("scoped-a-boom");
     });
     tokio::time::advance(Duration::from_millis(10)).await;
-    yield_rounds(6).await;
+    recv_tick(&mut err_a_rx, "scope_a panic delivery").await;
 
     assert!(hp.is_cancelled() && !hp.is_active());
     let got_a = errors_a.lock().unwrap().clone();
@@ -695,11 +752,13 @@ mod runtime_tests {
       // even though timer_scope itself has zero matching listeners.
       assert!(timer_scope.has_hooks_of::<ErrorEvent>());
 
-      let hp = timer.after_in(&timer_scope, Duration::from_millis(10), async {
+      let (done_tx, done_rx) = oneshot::channel::<()>();
+      let hp = timer.after_in(&timer_scope, Duration::from_millis(10), async move {
+        let _drop_on_unwind = done_tx;
         panic!("{PANIC_MSG}");
       });
       tokio::time::advance(Duration::from_millis(10)).await;
-      yield_rounds(6).await;
+      let _ = tokio::time::timeout(Duration::from_secs(5), done_rx).await.expect("panicking timer must unwind");
 
       assert!(hp.is_cancelled() && !hp.is_active());
       assert!(sibling_errors.lock().unwrap().is_empty(), "sibling scope listener must not receive timer_scope panic");
@@ -761,19 +820,25 @@ mod runtime_tests {
 
     // 3. Self-disposal from inside a timer callback completes without deadlock.
     let dropped = Arc::new(AtomicBool::new(false));
+    let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
+    let dropped_tx = Arc::new(Mutex::new(Some(dropped_tx)));
     let dc = Arc::clone(&dropped);
     let self_child = root
       .inject(cordis_core::Inject::default(), move |ctx| {
         let dc = Arc::clone(&dc);
+        let dtx = Arc::clone(&dropped_tx);
         let c = ctx.clone();
         let _: TimerHandle = TimerService.after_in(&ctx, Duration::from_millis(10), async move {
-          struct DropFlag(Arc<AtomicBool>);
+          struct DropFlag(Arc<AtomicBool>, Option<oneshot::Sender<()>>);
           impl Drop for DropFlag {
             fn drop(&mut self) {
               self.0.store(true, Ordering::SeqCst);
+              if let Some(tx) = self.1.take() {
+                let _ = tx.send(());
+              }
             }
           }
-          let _flag = DropFlag(dc);
+          let _flag = DropFlag(dc, dtx.lock().unwrap().take());
           let _ = c.fiber().dispose().await;
         });
         Ok(EffectOutput::None)
@@ -781,7 +846,8 @@ mod runtime_tests {
       .unwrap();
     self_child.await_active().await.unwrap();
     tokio::time::advance(Duration::from_millis(10)).await;
-    yield_rounds(8).await;
+    tokio::time::timeout(Duration::from_secs(5), dropped_rx).await.expect("self-disposing timer must unwind").expect("drop signal");
+    self_child.dispose().await.unwrap();
     assert!(dropped.load(Ordering::SeqCst), "self-disposing timer callback must unwind/drop without deadlock");
     assert_eq!(self_child.state(), cordis_core::FiberState::Disposed);
 
@@ -802,8 +868,7 @@ mod runtime_tests {
     let spring_clock = Arc::new(AtomicI64::new(utc(2026, 3, 7, 7, 29, 59) * 1000));
     let sc_read = Arc::clone(&spring_clock);
     let sc_rec = Arc::clone(&spring_clock);
-    let spring_fires = Arc::new(Mutex::new(Vec::<i64>::new()));
-    let sf = Arc::clone(&spring_fires);
+    let (spring_tx, mut spring_rx) = mpsc::unbounded_channel();
     let hs = cron_in_tz_with_clock(
       &root,
       CronSchedule::parse("0 30 2 * * *").unwrap(),
@@ -811,20 +876,20 @@ mod runtime_tests {
       DstPolicy::ShiftEarlier,
       move || sc_read.load(Ordering::SeqCst),
       move || {
-        let sf = Arc::clone(&sf);
+        let spring_tx = spring_tx.clone();
         let now = sc_rec.load(Ordering::SeqCst);
         async move {
-          sf.lock().unwrap().push(now);
+          let _ = spring_tx.send(now);
         }
       },
     );
-    yield_rounds(3).await;
     for target in [utc(2026, 3, 7, 7, 30, 0), utc(2026, 3, 8, 7, 0, 0), utc(2026, 3, 9, 6, 30, 0)] {
       spring_clock.store(target * 1000, Ordering::SeqCst);
       tokio::time::advance(Duration::from_secs(31)).await;
-      yield_rounds(4).await;
+      let got = recv_tick(&mut spring_rx, "spring-forward cron_in_tz tick").await;
+      assert_eq!(got, target * 1000);
+      assert!(spring_rx.try_recv().is_err());
     }
-    assert_eq!(*spring_fires.lock().unwrap(), vec![utc(2026, 3, 7, 7, 30, 0) * 1000, utc(2026, 3, 8, 7, 0, 0) * 1000, utc(2026, 3, 9, 6, 30, 0) * 1000]);
     hs.cancel();
 
     // 2. Fall-back transition: daily 01:30 in SimulatedNewYork2026 under ShiftBoth.
@@ -833,8 +898,7 @@ mod runtime_tests {
     let fall_clock = Arc::new(AtomicI64::new(utc(2026, 11, 1, 5, 29, 59) * 1000));
     let fc_read = Arc::clone(&fall_clock);
     let fc_rec = Arc::clone(&fall_clock);
-    let fall_fires = Arc::new(Mutex::new(Vec::<i64>::new()));
-    let ff = Arc::clone(&fall_fires);
+    let (fall_tx, mut fall_rx) = mpsc::unbounded_channel();
     let hf = cron_in_tz_with_clock(
       &root,
       CronSchedule::parse("0 30 1 * * *").unwrap(),
@@ -842,20 +906,20 @@ mod runtime_tests {
       DstPolicy::ShiftBoth,
       move || fc_read.load(Ordering::SeqCst),
       move || {
-        let ff = Arc::clone(&ff);
+        let fall_tx = fall_tx.clone();
         let now = fc_rec.load(Ordering::SeqCst);
         async move {
-          ff.lock().unwrap().push(now);
+          let _ = fall_tx.send(now);
         }
       },
     );
-    yield_rounds(3).await;
     for target in [utc(2026, 11, 1, 5, 30, 0), utc(2026, 11, 1, 6, 30, 0), utc(2026, 11, 2, 6, 30, 0)] {
       fall_clock.store(target * 1000, Ordering::SeqCst);
       tokio::time::advance(Duration::from_secs(31)).await;
-      yield_rounds(4).await;
+      let got = recv_tick(&mut fall_rx, "fall-back cron_in_tz tick").await;
+      assert_eq!(got, target * 1000);
+      assert!(fall_rx.try_recv().is_err());
     }
-    assert_eq!(*fall_fires.lock().unwrap(), vec![utc(2026, 11, 1, 5, 30, 0) * 1000, utc(2026, 11, 1, 6, 30, 0) * 1000, utc(2026, 11, 2, 6, 30, 0) * 1000]);
     hf.cancel();
 
     // 3. Smoke-check TimerService::cron_in_tz API and cancellation on fiber disposal.
@@ -863,5 +927,30 @@ mod runtime_tests {
     assert!(h_api.is_active());
     root.fiber().dispose().await.unwrap();
     assert!(h_api.is_cancelled());
+  }
+
+  #[tokio::test]
+  async fn cancel_state_concurrent_cancel_and_finish_races() {
+    let root = Context::new();
+    let timer = TimerService;
+    for _ in 0..64 {
+      let gate = Arc::new(std::sync::Barrier::new(2));
+      let (done_tx, done_rx) = oneshot::channel::<()>();
+      let g_task = Arc::clone(&gate);
+      let handle = timer.after_in(&root, Duration::ZERO, async move {
+        let _drop_done = done_tx;
+        g_task.wait();
+      });
+      let h_cancel = handle.clone();
+      let canceler = std::thread::spawn(move || {
+        gate.wait();
+        h_cancel.cancel();
+      });
+      let _ = tokio::time::timeout(Duration::from_secs(5), done_rx).await.expect("raced timer must settle");
+      canceler.join().unwrap();
+      assert!(!handle.is_active(), "settled handle must never remain active");
+      assert!(handle.is_cancelled(), "explicitly cancelled handle must report cancelled");
+    }
+    root.fiber().dispose().await.unwrap();
   }
 }

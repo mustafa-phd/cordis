@@ -444,10 +444,16 @@ async fn emit_async_parallel_with_child_scope_bounded_concurrency_and_aggregate_
     async move { root.emit_async_parallel_with::<MacroAsync>(&child, Arc::new(7), 2).await }
   });
 
-  // Wait deterministically for the bounded batch of 2 listeners to enter.
-  assert!(entered_rx.recv().await.is_some());
-  assert!(entered_rx.recv().await.is_some());
-  tokio::task::yield_now().await;
+  // Wait deterministically for the bounded batch of 2 listeners to enter, then run an independent
+  // spawned probe task to prove the runtime can schedule other work while concurrency stays capped at 2.
+  let safety = std::time::Duration::from_secs(5);
+  assert!(tokio::time::timeout(safety, entered_rx.recv()).await.expect("first listener timed out").is_some());
+  assert!(tokio::time::timeout(safety, entered_rx.recv()).await.expect("second listener timed out").is_some());
+  let (probe_tx, probe_rx) = tokio::sync::oneshot::channel();
+  tokio::spawn(async move {
+    let _ = probe_tx.send(());
+  });
+  tokio::time::timeout(safety, probe_rx).await.expect("scheduler probe timed out").unwrap();
   assert_eq!(in_flight.load(Ordering::SeqCst), 2);
   assert_eq!(entered_rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty), "concurrency bound of 2 exceeded");
 
@@ -1009,6 +1015,49 @@ fn per_topic_snapshot_isolation_and_concurrent_churn() {
   assert_eq!(root.event_names(), vec![Ping::NAME]);
 
   d_ping.dispose_sync().unwrap();
+  assert_eq!(root.listener_count_of::<Ping>(), 0);
+  assert!(root.event_names().is_empty());
+}
+
+#[test]
+fn multithreaded_event_bus_subscribe_unsubscribe_and_emit_races() {
+  let root = Context::new();
+  let hits = Arc::new(AtomicUsize::new(0));
+  let barrier = Arc::new(std::sync::Barrier::new(4));
+
+  let mut threads = Vec::with_capacity(4);
+  for tid in 0..4usize {
+    let ctx = root.clone();
+    let hits = Arc::clone(&hits);
+    let barrier = Arc::clone(&barrier);
+    threads.push(std::thread::spawn(move || {
+      barrier.wait();
+      for iter in 0..128usize {
+        if tid % 2 == 0 {
+          let h = Arc::clone(&hits);
+          let disp = ctx
+            .on::<Ping, _>(
+              move |n| {
+                h.fetch_add(*n as usize, Ordering::Relaxed);
+                Ok(())
+              },
+              EventOptions::priority((iter % 5) as i32 - 2),
+            )
+            .unwrap();
+          ctx.emit::<Ping>(&1).unwrap();
+          disp.dispose_sync().unwrap();
+        } else {
+          ctx.emit::<Ping>(&1).unwrap();
+          let _ = ctx.listener_count_of::<Ping>();
+        }
+      }
+    }));
+  }
+
+  for t in threads {
+    t.join().expect("worker thread panicked during EventBus concurrency test");
+  }
+  assert!(hits.load(Ordering::Relaxed) >= 256);
   assert_eq!(root.listener_count_of::<Ping>(), 0);
   assert!(root.event_names().is_empty());
 }

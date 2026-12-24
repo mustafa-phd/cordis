@@ -10,7 +10,9 @@ use alloc::string::{String, ToString};
 use alloc::{boxed::Box, collections::BTreeMap, format, vec, vec::Vec};
 use core::fmt::{self, Write as _};
 use core::hash::{BuildHasher as _, Hash, Hasher};
-use core::{cmp::Ordering, num::NonZeroUsize, ops::Deref, ptr, slice};
+#[cfg(not(feature = "std"))]
+use core::ptr;
+use core::{cmp::Ordering, ops::Deref, slice};
 use serde::{Deserialize, Serialize};
 
 static HASH_SEED_COUNTER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
@@ -85,12 +87,14 @@ impl Hasher for ValueHasher {
 }
 
 #[cfg(feature = "std")]
+static SHARED_HASHER: std::sync::LazyLock<KeyHasher> = std::sync::LazyLock::new(|| {
+  let rs = std::hash::RandomState::new();
+  KeyHasher(rs.hash_one(0x9e37_79b9_7f4a_7c15u64), rs.hash_one(0xbf58_476d_1ce4_e5b9u64) | 1)
+});
+#[cfg(feature = "std")]
+#[inline]
 fn shared_hasher() -> &'static KeyHasher {
-  static HASH_STATE: std::sync::OnceLock<KeyHasher> = std::sync::OnceLock::new();
-  HASH_STATE.get_or_init(|| {
-    let rs = std::hash::RandomState::new();
-    KeyHasher(rs.hash_one(0x9e37_79b9_7f4a_7c15u64), rs.hash_one(0xbf58_476d_1ce4_e5b9u64) | 1)
-  })
+  &SHARED_HASHER
 }
 #[cfg(feature = "std")]
 #[derive(Default, Clone, Copy)]
@@ -104,13 +108,13 @@ impl core::hash::BuildHasher for SharedFastBuildHasher {
   }
 }
 #[cfg(feature = "std")]
-type StrSet<'a> = std::collections::HashSet<&'a str, SharedFastBuildHasher>;
+type KeyIndex = std::collections::HashMap<String, usize, SharedFastBuildHasher>;
+#[cfg(not(feature = "std"))]
+type KeyIndex = BTreeMap<String, usize>;
 #[cfg(feature = "std")]
-type KindMaskCache = std::collections::HashMap<usize, (u8, u8), SharedFastBuildHasher>;
+type HashBuckets = std::collections::HashMap<u64, Vec<usize>, SharedFastBuildHasher>;
 #[cfg(not(feature = "std"))]
-type StrSet<'a> = alloc::collections::BTreeSet<&'a str>;
-#[cfg(not(feature = "std"))]
-type KindMaskCache = BTreeMap<usize, (u8, u8)>;
+type HashBuckets = BTreeMap<u64, Vec<usize>>;
 
 #[doc(hidden)]
 pub fn hash_key_once(key: &str) -> u64 {
@@ -129,7 +133,6 @@ pub mod schema {
 
 const OBJECT_INDEX_THRESHOLD: usize = 12;
 const VARIANT_INDEX_THRESHOLD: usize = 4;
-const ONE_OF_INDEX_THRESHOLD: usize = 8;
 const MAX_PREALLOC_CAPACITY: usize = 256;
 const MAX_UNION_REASONS: usize = 8;
 const I64_MIN_F64: f64 = i64::MIN as f64;
@@ -206,175 +209,134 @@ guarded_mod!(guarded_schema_box, "schema", SchemaType, Box<SchemaType>, de_guard
 guarded_mod!(guarded_schema_seq, "schema", [SchemaType], Vec<SchemaType>, de_guarded_seq);
 guarded_mod!(guarded_schema_map, "schema", BTreeMap<String, Field>, BTreeMap<String, Field>, de_guarded);
 
-#[derive(Debug, Clone)]
-struct KeyIndex {
-  slots: Box<[Option<NonZeroUsize>]>,
-  #[cfg(not(feature = "std"))]
-  hasher: KeyHasher,
+fn build_key_index<V>(entries: &[(String, V)]) -> KeyIndex {
+  entries.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect()
 }
-impl KeyIndex {
-  fn slot_cap(len: usize) -> usize {
-    len.saturating_mul(2).next_power_of_two().max(32)
+fn new_key_index(cap: usize) -> KeyIndex {
+  #[cfg(feature = "std")]
+  {
+    KeyIndex::with_capacity_and_hasher(cap, SharedFastBuildHasher)
   }
+  #[cfg(not(feature = "std"))]
+  {
+    let _ = cap;
+    KeyIndex::new()
+  }
+}
+
+#[derive(Debug, Clone)]
+struct IndexedEntries<V, const THRESHOLD: usize> {
+  entries: Vec<(String, V)>,
+  index: Option<KeyIndex>,
+}
+impl<V, const THRESHOLD: usize> Default for IndexedEntries<V, THRESHOLD> {
+  fn default() -> Self {
+    Self { entries: Vec::new(), index: None }
+  }
+}
+impl<V, const THRESHOLD: usize> IndexedEntries<V, THRESHOLD> {
   fn with_capacity(cap: usize) -> Self {
-    Self {
-      slots: vec![None; Self::slot_cap(cap)].into_boxed_slice(),
-      #[cfg(not(feature = "std"))]
-      hasher: KeyHasher::default(),
+    Self { entries: Vec::with_capacity(cap), index: (cap > THRESHOLD).then(|| new_key_index(cap)) }
+  }
+  fn from_unique(entries: Vec<(String, V)>) -> Self {
+    Self { index: (entries.len() > THRESHOLD).then(|| build_key_index(&entries)), entries }
+  }
+  fn pos(&self, key: &str) -> Option<usize> {
+    match &self.index {
+      None => self.entries.iter().position(|(k, _)| k == key),
+      Some(ix) => ix.get(key).copied(),
     }
   }
-  fn build<T>(entries: &[(String, T)]) -> Self {
-    let mut ix = Self::with_capacity(entries.len());
-    entries.iter().enumerate().for_each(|(i, (k, _))| ix.insert_slot(k, i));
-    ix
-  }
-  #[inline]
-  fn hash(&self, key: &str) -> usize {
-    #[cfg(feature = "std")]
-    let mut h = shared_hasher().build_hasher();
-    #[cfg(not(feature = "std"))]
-    let mut h = self.hasher.build_hasher();
-    h.write(key.as_bytes());
-    h.finish() as usize
-  }
-  fn find_or_empty<T>(&self, entries: &[(String, T)], key: &str) -> Result<(usize, usize), usize> {
-    let mask = self.slots.len() - 1;
-    let mut slot = self.hash(key) & mask;
-    while let Some(nz) = self.slots[slot] {
-      let i = nz.get() - 1;
-      if entries[i].0 == key {
-        return Ok((i, slot));
-      }
-      slot = (slot + 1) & mask;
+  fn shrink_index_if_small(&mut self) {
+    if self.entries.len() <= THRESHOLD {
+      self.index = None;
     }
-    Err(slot)
   }
-  fn insert_slot(&mut self, key: &str, idx: usize) {
-    let mask = self.slots.len() - 1;
-    let mut slot = self.hash(key) & mask;
-    while self.slots[slot].is_some() {
-      slot = (slot + 1) & mask;
+  fn push_new(&mut self, key: String, value: V) {
+    let idx = self.entries.len();
+    if let Some(ix) = &mut self.index {
+      ix.insert(key.clone(), idx);
     }
-    self.slots[slot] = Some(NonZeroUsize::MIN.saturating_add(idx));
+    self.entries.push((key, value));
+    if self.index.is_none() && self.entries.len() > THRESHOLD {
+      self.index = Some(build_key_index(&self.entries));
+    }
   }
-  fn rebuild<T>(&mut self, entries: &[(String, T)]) {
-    self.slots = vec![None; Self::slot_cap(entries.len())].into_boxed_slice();
-    entries.iter().enumerate().for_each(|(i, (k, _))| self.insert_slot(k, i));
+  fn insert(&mut self, key: String, value: V) {
+    if let Some(pos) = self.pos(&key) {
+      self.entries[pos].1 = value;
+    } else {
+      self.push_new(key, value);
+    }
   }
-  fn remove_swap<T>(&mut self, entries: &[(String, T)], idx: usize, del_slot: usize) {
-    let mask = self.slots.len() - 1;
-    if idx < entries.len() {
-      let old_nz = NonZeroUsize::MIN.saturating_add(entries.len());
-      let mut slot = self.hash(&entries[idx].0) & mask;
-      while let Some(nz) = self.slots[slot] {
-        if nz == old_nz {
-          self.slots[slot] = Some(NonZeroUsize::MIN.saturating_add(idx));
-          break;
-        }
-        slot = (slot + 1) & mask;
+  fn from_entries(entries: Vec<(String, V)>) -> Self {
+    let mut m = Self::with_capacity(entries.len());
+    entries.into_iter().for_each(|(k, v)| m.insert(k, v));
+    m.shrink_index_if_small();
+    m
+  }
+  fn remove(&mut self, key: &str) -> Option<V> {
+    let idx = self.pos(key)?;
+    let removed = self.entries.swap_remove(idx).1;
+    if self.entries.len() <= THRESHOLD {
+      self.index = None;
+    } else if let Some(ix) = &mut self.index {
+      ix.remove(key);
+      if idx < self.entries.len() {
+        ix.insert(self.entries[idx].0.clone(), idx);
       }
     }
-    let (mut hole, mut cur) = (del_slot, (del_slot + 1) & mask);
-    while let Some(nz) = self.slots[cur] {
-      let ideal = self.hash(&entries[nz.get() - 1].0) & mask;
-      if cur.wrapping_sub(ideal) & mask >= cur.wrapping_sub(hole) & mask {
-        self.slots[hole] = Some(nz);
-        hole = cur;
-      }
-      cur = (cur + 1) & mask;
-    }
-    self.slots[hole] = None;
+    Some(removed)
   }
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct ConfigObject {
-  entries: Vec<(String, ConfigValue)>,
-  index: Option<KeyIndex>,
-}
+pub struct ConfigObject(IndexedEntries<ConfigValue, OBJECT_INDEX_THRESHOLD>);
 impl ConfigObject {
   pub fn new() -> Self {
     Self::default()
   }
   pub fn with_capacity(cap: usize) -> Self {
-    Self { entries: Vec::with_capacity(cap), index: (cap > OBJECT_INDEX_THRESHOLD).then(|| KeyIndex::with_capacity(cap)) }
+    Self(IndexedEntries::with_capacity(cap))
   }
   pub fn as_slice(&self) -> &[(String, ConfigValue)] {
-    &self.entries
-  }
-  fn lookup_slot(&self, key: &str) -> Result<usize, Option<usize>> {
-    match &self.index {
-      None => self.entries.iter().position(|(k, _)| k == key).ok_or(None),
-      Some(ix) => ix.find_or_empty(&self.entries, key).map(|(i, _)| i).map_err(Some),
-    }
+    &self.0.entries
   }
   fn pos(&self, key: &str) -> Option<usize> {
-    self.lookup_slot(key).ok()
+    self.0.pos(key)
   }
   pub fn get(&self, key: &str) -> Option<&ConfigValue> {
-    self.pos(key).map(|i| &self.entries[i].1)
+    self.pos(key).map(|i| &self.0.entries[i].1)
   }
   pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> {
-    self.pos(key).map(|i| &mut self.entries[i].1)
+    self.pos(key).map(|i| &mut self.0.entries[i].1)
   }
   pub fn contains_key(&self, key: &str) -> bool {
     self.pos(key).is_some()
   }
   fn from_unique_entries(entries: Vec<(String, ConfigValue)>) -> Self {
-    Self { index: (entries.len() > OBJECT_INDEX_THRESHOLD).then(|| KeyIndex::build(&entries)), entries }
-  }
-  fn shrink_index_if_small(&mut self) {
-    if self.entries.len() <= OBJECT_INDEX_THRESHOLD {
-      self.index = None;
-    }
+    Self(IndexedEntries::from_unique(entries))
   }
   pub fn from_entries(entries: Vec<(String, ConfigValue)>) -> Self {
-    let mut o = Self::with_capacity(entries.len());
-    entries.into_iter().for_each(|(k, v)| o.insert(k, v));
-    o.shrink_index_if_small();
-    o
-  }
-  fn push_new_at(&mut self, key: String, value: ConfigValue, empty_slot: Option<usize>) {
-    let idx = self.entries.len();
-    self.entries.push((key, value));
-    match (&mut self.index, empty_slot) {
-      (Some(ix), Some(slot)) if self.entries.len() * 2 <= ix.slots.len() => ix.slots[slot] = Some(NonZeroUsize::MIN.saturating_add(idx)),
-      (Some(ix), _) => ix.rebuild(&self.entries),
-      (None, _) if self.entries.len() > OBJECT_INDEX_THRESHOLD => self.index = Some(KeyIndex::build(&self.entries)),
-      (None, _) => {}
-    }
+    Self(IndexedEntries::from_entries(entries))
   }
   pub fn insert(&mut self, key: impl Into<String>, value: ConfigValue) {
-    let key = key.into();
-    match self.lookup_slot(&key) {
-      Ok(pos) => self.entries[pos].1 = value,
-      Err(empty_slot) => self.push_new_at(key, value, empty_slot),
-    }
+    self.0.insert(key.into(), value);
   }
   pub fn remove(&mut self, key: &str) -> Option<ConfigValue> {
-    let (idx, del_slot) = match &self.index {
-      None => (self.entries.iter().position(|(k, _)| k == key)?, 0),
-      Some(ix) => ix.find_or_empty(&self.entries, key).ok()?,
-    };
-    let removed = self.entries.swap_remove(idx).1;
-    if self.entries.len() <= OBJECT_INDEX_THRESHOLD {
-      self.index = None;
-    } else if let Some(ix) = &mut self.index {
-      ix.remove_swap(&self.entries, idx, del_slot);
-    }
-    Some(removed)
+    self.0.remove(key)
   }
 }
 impl PartialEq for ConfigObject {
   fn eq(&self, other: &Self) -> bool {
     let mut st = Vec::new();
-    self.len() == other.len() && self.entries.iter().all(|(k, v)| other.get(k).is_some_and(|ov| eq_step(v, ov, &mut st))) && eq_stack(st)
+    self.len() == other.len() && self.0.entries.iter().all(|(k, v)| other.get(k).is_some_and(|ov| eq_step(v, ov, &mut st))) && eq_stack(st)
   }
 }
 impl Deref for ConfigObject {
   type Target = [(String, ConfigValue)];
   fn deref(&self) -> &Self::Target {
-    &self.entries
+    &self.0.entries
   }
 }
 impl From<Vec<(String, ConfigValue)>> for ConfigObject {
@@ -386,18 +348,18 @@ impl<'a> IntoIterator for &'a ConfigObject {
   type Item = &'a (String, ConfigValue);
   type IntoIter = slice::Iter<'a, (String, ConfigValue)>;
   fn into_iter(self) -> Self::IntoIter {
-    self.entries.iter()
+    self.0.entries.iter()
   }
 }
 impl Serialize for ConfigObject {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    ser_guarded("config value", &self.entries, s)
+    ser_guarded("config value", &self.0.entries, s)
   }
 }
 impl<'de> Deserialize<'de> for ConfigObject {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
     let mut obj = de_seq_with("config value", Self::with_capacity, |o, (k, v): (String, ConfigValue)| o.insert(k, v), d)?;
-    obj.shrink_index_if_small();
+    obj.0.shrink_index_if_small();
     Ok(obj)
   }
 }
@@ -423,6 +385,14 @@ impl PartialEq for ConfigValue {
     deep_equal(self, other)
   }
 }
+macro_rules! cv_accessors {
+  ($($m:ident(&self) -> Option<$t:ty> => $p:pat => $e:expr;)+) => {
+    $(pub fn $m(&self) -> Option<$t> { match self { $p => Some($e), _ => None } })+
+  };
+  (mut $($m:ident(&mut self) -> Option<$t:ty> => $p:pat => $e:expr;)+) => {
+    $(pub fn $m(&mut self) -> Option<$t> { match self { $p => Some($e), _ => None } })+
+  };
+}
 impl ConfigValue {
   pub fn object(entries: impl Into<ConfigObject>) -> Self {
     Self::Object(entries.into())
@@ -440,12 +410,6 @@ impl ConfigValue {
   pub fn is_null(&self) -> bool {
     matches!(self, Self::Null)
   }
-  pub fn as_bool(&self) -> Option<bool> {
-    if let Self::Bool(v) = *self { Some(v) } else { None }
-  }
-  pub fn as_i64(&self) -> Option<i64> {
-    if let Self::Int(v) = *self { Some(v) } else { None }
-  }
   pub fn as_f64(&self) -> Option<f64> {
     match *self {
       Self::Float(v) => Some(v),
@@ -453,23 +417,18 @@ impl ConfigValue {
       _ => None,
     }
   }
-  pub fn as_object_ref(&self) -> Option<&ConfigObject> {
-    if let Self::Object(v) = self { Some(v) } else { None }
+  cv_accessors! {
+    as_bool(&self) -> Option<bool> => Self::Bool(v) => *v;
+    as_i64(&self) -> Option<i64> => Self::Int(v) => *v;
+    as_object_ref(&self) -> Option<&ConfigObject> => Self::Object(v) => v;
+    as_object(&self) -> Option<&[(String, ConfigValue)]> => Self::Object(v) => &**v;
+    as_array(&self) -> Option<&[ConfigValue]> => Self::Array(v) => v;
+    as_str(&self) -> Option<&str> => Self::String(v) => v;
   }
-  pub fn as_object_mut(&mut self) -> Option<&mut ConfigObject> {
-    if let Self::Object(v) = self { Some(v) } else { None }
-  }
-  pub fn as_object(&self) -> Option<&[(String, ConfigValue)]> {
-    self.as_object_ref().map(|o| &**o)
-  }
-  pub fn as_array(&self) -> Option<&[ConfigValue]> {
-    if let Self::Array(v) = self { Some(v) } else { None }
-  }
-  pub fn as_array_mut(&mut self) -> Option<&mut Vec<ConfigValue>> {
-    if let Self::Array(v) = self { Some(v) } else { None }
-  }
-  pub fn as_str(&self) -> Option<&str> {
-    if let Self::String(v) = self { Some(v) } else { None }
+  cv_accessors! {
+    mut
+    as_object_mut(&mut self) -> Option<&mut ConfigObject> => Self::Object(v) => v;
+    as_array_mut(&mut self) -> Option<&mut Vec<ConfigValue>> => Self::Array(v) => v;
   }
   pub fn get(&self, key: &str) -> Option<&ConfigValue> {
     self.as_object_ref()?.get(key)
@@ -598,18 +557,16 @@ impl<'de, const STRICT_KEYS: bool> Deserialize<'de> for UntaggedConfigValue<STRI
             if k.is_empty() {
               return Err(serde::de::Error::custom("empty config field key"));
             }
-            match obj.lookup_slot(&k) {
-              Ok(_) => return Err(serde::de::Error::custom(format!("duplicate config field `{k}`"))),
-              Err(empty_slot) => {
-                let v = map.next_value::<UntaggedConfigValue<STRICT_KEYS>>()?.0;
-                obj.push_new_at(k, v, empty_slot);
-              }
+            if obj.contains_key(&k) {
+              return Err(serde::de::Error::custom(format!("duplicate config field `{k}`")));
             }
+            let v = map.next_value::<UntaggedConfigValue<STRICT_KEYS>>()?.0;
+            obj.0.push_new(k, v);
           } else {
             obj.insert(k, map.next_value::<UntaggedConfigValue<STRICT_KEYS>>()?.0);
           }
         }
-        obj.shrink_index_if_small();
+        obj.0.shrink_index_if_small();
         Ok(UntaggedConfigValue(ConfigValue::Object(obj)))
       }
     }
@@ -642,7 +599,7 @@ pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool {
   let mut st = Vec::new();
   let ok = match (a, b) {
     (ConfigValue::Array(x), ConfigValue::Array(y)) => x.iter().zip(y).all(|(a, b)| eq_step(a, b, &mut st)),
-    (ConfigValue::Object(x), ConfigValue::Object(y)) => x.entries.iter().all(|(k, v)| y.get(k).is_some_and(|ov| eq_step(v, ov, &mut st))),
+    (ConfigValue::Object(x), ConfigValue::Object(y)) => x.0.entries.iter().all(|(k, v)| y.get(k).is_some_and(|ov| eq_step(v, ov, &mut st))),
     _ => false,
   };
   ok && (st.is_empty() || eq_stack(st))
@@ -657,9 +614,9 @@ fn val_bit(v: &ConfigValue) -> u8 {
     ConfigValue::Object(_) => 32,
   }
 }
-fn format_path(segs: &SegStack<'_>, from: usize) -> String {
+fn format_path(segs: &[Seg<'_>], from: usize) -> String {
   let mut out = String::from("$");
-  for s in segs.iter_from(from) {
+  for s in &segs[from.min(segs.len())..] {
     let _ = match s {
       Seg::Field(k) => write!(out, ".{k}"),
       Seg::Index(i) => write!(out, "[{i}]"),
@@ -667,7 +624,7 @@ fn format_path(segs: &SegStack<'_>, from: usize) -> String {
   }
   out
 }
-fn err(segs: &SegStack<'_>, from: usize, message: String) -> SchemaError {
+fn err(segs: &[Seg<'_>], from: usize, message: String) -> SchemaError {
   SchemaError { path: format_path(segs, from), message }
 }
 fn num_str(v: &ConfigValue) -> String {
@@ -705,47 +662,19 @@ fn eq_step<'a>(a: &'a ConfigValue, b: &'a ConfigValue, st: &mut Vec<(&'a ConfigV
   })
 }
 
-fn compute_kind_mask(s: &SchemaType, d: usize, cache: &mut KindMaskCache) -> (u8, u8, bool) {
+fn compute_kind_mask(s: &SchemaType, d: usize) -> u8 {
   if d >= schema::MAX_SCHEMA_DEPTH {
-    return (63, 0, false);
+    return 63;
   }
   match s {
-    SchemaType::Boolean => (2, 0, true),
-    SchemaType::Number { .. } | SchemaType::Integer { .. } => (4, 0, true),
-    SchemaType::String { .. } => (8, 0, true),
-    SchemaType::Array { .. } | SchemaType::BoundedArray { .. } => (16, 0, true),
-    SchemaType::Object { .. } | SchemaType::Map { .. } | SchemaType::DiscriminatedUnion { .. } => (32, 0, true),
-    SchemaType::Const { value } => (val_bit(value), 0, true),
-    SchemaType::Optional { .. } | SchemaType::Union { .. } => {
-      let key = ptr::from_ref(s) as usize;
-      if let Some(&(mask, rel_depth)) = cache.get(&key) {
-        return if d + usize::from(rel_depth) < schema::MAX_SCHEMA_DEPTH { (mask, rel_depth, true) } else { (63, rel_depth, false) };
-      }
-      let (mask, rel_depth, exact) = match s {
-        SchemaType::Optional { inner } => {
-          let (im, id, ex) = compute_kind_mask(inner, d + 1, cache);
-          (1 | im, id.saturating_add(1), ex)
-        }
-        SchemaType::Union { variants } => {
-          let (mut mask, mut max_rel, mut exact) = (0u8, 0u8, true);
-          for v in variants {
-            let (vm, vd, vex) = compute_kind_mask(v, d + 1, cache);
-            mask |= vm;
-            max_rel = max_rel.max(vd.saturating_add(1));
-            if !vex {
-              exact = false;
-              break;
-            }
-          }
-          (mask, max_rel, exact)
-        }
-        _ => unreachable!(),
-      };
-      if exact {
-        cache.insert(key, (mask, rel_depth));
-      }
-      (mask, rel_depth, exact)
-    }
+    SchemaType::Boolean => 2,
+    SchemaType::Number { .. } | SchemaType::Integer { .. } => 4,
+    SchemaType::String { .. } => 8,
+    SchemaType::Array { .. } | SchemaType::BoundedArray { .. } => 16,
+    SchemaType::Object { .. } | SchemaType::Map { .. } | SchemaType::DiscriminatedUnion { .. } => 32,
+    SchemaType::Const { value } => val_bit(value),
+    SchemaType::Optional { inner } => 1 | compute_kind_mask(inner, d + 1),
+    SchemaType::Union { variants } => variants.iter().fold(0u8, |acc, v| acc | compute_kind_mask(v, d + 1)),
   }
 }
 
@@ -767,7 +696,7 @@ fn eq_stack<'a>(mut stack: Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
   while let Some((a, b)) = stack.pop() {
     if !match (a, b) {
       (ConfigValue::Array(x), ConfigValue::Array(y)) => x.iter().zip(y).all(|(a, b)| eq_step(a, b, &mut stack)),
-      (ConfigValue::Object(x), ConfigValue::Object(y)) => x.entries.iter().all(|(k, v)| y.get(k).is_some_and(|ov| eq_step(v, ov, &mut stack))),
+      (ConfigValue::Object(x), ConfigValue::Object(y)) => x.0.entries.iter().all(|(k, v)| y.get(k).is_some_and(|ov| eq_step(v, ov, &mut stack))),
       _ => false,
     } {
       return false;
@@ -832,69 +761,39 @@ pub enum SchemaType {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct VariantMap {
-  entries: Vec<(String, SchemaType)>,
-  index: Option<KeyIndex>,
-}
+pub struct VariantMap(IndexedEntries<SchemaType, VARIANT_INDEX_THRESHOLD>);
 impl VariantMap {
   pub fn new() -> Self {
     Self::default()
   }
   pub fn with_capacity(cap: usize) -> Self {
-    Self { entries: Vec::with_capacity(cap), index: (cap > VARIANT_INDEX_THRESHOLD).then(|| KeyIndex::with_capacity(cap)) }
+    Self(IndexedEntries::with_capacity(cap))
   }
   pub fn as_slice(&self) -> &[(String, SchemaType)] {
-    &self.entries
-  }
-  fn lookup_slot(&self, key: &str) -> Result<usize, Option<usize>> {
-    match &self.index {
-      None => self.entries.iter().position(|(k, _)| k == key).ok_or(None),
-      Some(ix) => ix.find_or_empty(&self.entries, key).map(|(i, _)| i).map_err(Some),
-    }
+    &self.0.entries
   }
   pub fn get(&self, key: &str) -> Option<&SchemaType> {
-    self.lookup_slot(key).ok().map(|i| &self.entries[i].1)
+    self.0.pos(key).map(|i| &self.0.entries[i].1)
   }
   pub fn contains_key(&self, key: &str) -> bool {
-    self.lookup_slot(key).is_ok()
-  }
-  fn shrink_index_if_small(&mut self) {
-    if self.entries.len() <= VARIANT_INDEX_THRESHOLD {
-      self.index = None;
-    }
+    self.0.pos(key).is_some()
   }
   pub fn from_entries(entries: Vec<(String, SchemaType)>) -> Self {
-    let mut map = Self::with_capacity(entries.len());
-    entries.into_iter().for_each(|(k, v)| map.insert(k, v));
-    map.shrink_index_if_small();
-    map
+    Self(IndexedEntries::from_entries(entries))
   }
   pub fn insert(&mut self, key: impl Into<String>, schema: SchemaType) {
-    let key = key.into();
-    match self.lookup_slot(&key) {
-      Ok(pos) => self.entries[pos].1 = schema,
-      Err(empty_slot) => {
-        let idx = self.entries.len();
-        self.entries.push((key, schema));
-        match (&mut self.index, empty_slot) {
-          (Some(ix), Some(slot)) if self.entries.len() * 2 <= ix.slots.len() => ix.slots[slot] = Some(NonZeroUsize::MIN.saturating_add(idx)),
-          (Some(ix), _) => ix.rebuild(&self.entries),
-          (None, _) if self.entries.len() > VARIANT_INDEX_THRESHOLD => self.index = Some(KeyIndex::build(&self.entries)),
-          (None, _) => {}
-        }
-      }
-    }
+    self.0.insert(key.into(), schema);
   }
 }
 impl PartialEq for VariantMap {
   fn eq(&self, other: &Self) -> bool {
-    self.len() == other.len() && self.entries.iter().all(|(k, v)| other.get(k).is_some_and(|ov| v == ov))
+    self.len() == other.len() && self.0.entries.iter().all(|(k, v)| other.get(k).is_some_and(|ov| v == ov))
   }
 }
 impl Deref for VariantMap {
   type Target = [(String, SchemaType)];
   fn deref(&self) -> &Self::Target {
-    &self.entries
+    &self.0.entries
   }
 }
 impl From<Vec<(String, SchemaType)>> for VariantMap {
@@ -906,18 +805,18 @@ impl<'a> IntoIterator for &'a VariantMap {
   type Item = &'a (String, SchemaType);
   type IntoIter = slice::Iter<'a, (String, SchemaType)>;
   fn into_iter(self) -> Self::IntoIter {
-    self.entries.iter()
+    self.0.entries.iter()
   }
 }
 impl Serialize for VariantMap {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    ser_guarded("schema", &self.entries, s)
+    ser_guarded("schema", &self.0.entries, s)
   }
 }
 impl<'de> Deserialize<'de> for VariantMap {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
     let mut map = de_seq_with("schema", Self::with_capacity, |m, (k, v): (String, SchemaType)| m.insert(k, v), d)?;
-    map.shrink_index_if_small();
+    map.0.shrink_index_if_small();
     Ok(map)
   }
 }
@@ -1079,59 +978,7 @@ enum Seg<'a> {
   Index(usize),
 }
 
-const INLINE_SEGS: usize = 16;
-struct SegStack<'a> {
-  inline: [Seg<'a>; INLINE_SEGS],
-  len: usize,
-  extra: Vec<Seg<'a>>,
-}
-impl Default for SegStack<'_> {
-  #[inline]
-  fn default() -> Self {
-    Self { inline: [Seg::Index(0); INLINE_SEGS], len: 0, extra: Vec::new() }
-  }
-}
-impl<'a> SegStack<'a> {
-  #[inline]
-  fn len(&self) -> usize {
-    self.len
-  }
-  #[inline]
-  fn push(&mut self, seg: Seg<'a>) {
-    if self.len < INLINE_SEGS {
-      self.inline[self.len] = seg;
-    } else {
-      self.extra.push(seg);
-    }
-    self.len += 1;
-  }
-  #[inline]
-  fn pop(&mut self) {
-    if self.len > INLINE_SEGS {
-      self.extra.pop();
-    }
-    self.len = self.len.saturating_sub(1);
-  }
-  #[inline]
-  fn truncate(&mut self, n: usize) {
-    if n < self.len {
-      if self.len > INLINE_SEGS {
-        self.extra.truncate(n.saturating_sub(INLINE_SEGS));
-      }
-      self.len = n;
-    }
-  }
-  fn iter_from(&self, from: usize) -> impl Iterator<Item = Seg<'a>> + '_ {
-    let in_start = from.min(INLINE_SEGS).min(self.len);
-    let in_end = self.len.min(INLINE_SEGS);
-    let ex_start = from.saturating_sub(INLINE_SEGS);
-    self.inline[in_start..in_end].iter().copied().chain(self.extra.get(ex_start..).unwrap_or(&[]).iter().copied())
-  }
-}
-
-fn check_number<T: fmt::Display>(
-  val: &ConfigValue, min: Option<(Option<Ordering>, T)>, max: Option<(Option<Ordering>, T)>, integer: bool, segs: &SegStack<'_>, base: usize,
-) -> Result<(), SchemaError> {
+fn check_number<T: fmt::Display>(val: &ConfigValue, min: Option<(Option<Ordering>, T)>, max: Option<(Option<Ordering>, T)>, integer: bool, segs: &[Seg<'_>], base: usize) -> Result<(), SchemaError> {
   if let ConfigValue::Float(f) = *val {
     if !f.is_finite() {
       return Err(err(segs, base, format!("expected finite number, got {f}")));
@@ -1153,14 +1000,10 @@ fn check_number<T: fmt::Display>(
   Ok(())
 }
 
-type FieldSetCache<'a> = Vec<(&'a BTreeMap<String, Field>, Option<StrSet<'a>>)>;
 #[derive(Default)]
 struct EvalCtx<'a> {
-  segs: SegStack<'a>,
+  segs: Vec<Seg<'a>>,
   base_len: usize,
-  one_of: Vec<(&'a [String], Option<StrSet<'a>>)>,
-  field_sets: FieldSetCache<'a>,
-  kind_masks: KindMaskCache,
   errors: Vec<SchemaError>,
   max_errors: usize,
 }
@@ -1187,56 +1030,16 @@ fn record<const COLLECT: bool>(ctx: &mut EvalCtx<'_>, e: SchemaError) -> Result<
 fn fail<'a, const COLLECT: bool>(ctx: &mut EvalCtx<'a>, val: &'a ConfigValue, e: SchemaError) -> Result<Cow<'a, ConfigValue>, SchemaError> {
   record::<COLLECT>(ctx, e).map(|()| Cow::Borrowed(val))
 }
-fn check_one_of<'a>(cache: &mut Vec<(&'a [String], Option<StrSet<'a>>)>, a: &'a [String], s: &str) -> bool {
-  if a.len() <= ONE_OF_INDEX_THRESHOLD {
-    return a.iter().any(|x| x == s);
-  }
-  if let Some((_, slot)) = cache.iter_mut().find(|(k, _)| ptr::eq(*k, a)) {
-    return slot.get_or_insert_with(|| a.iter().map(String::as_str).collect()).contains(s);
-  }
-  if cache.len() < 16 {
-    cache.push((a, None));
-  }
-  a.iter().any(|x| x == s)
-}
-fn emit_unknown<const COLLECT: bool>(
-  entries: &ConfigObject, segs: &SegStack<'_>, base: usize, errors: &mut Vec<SchemaError>, max_errors: usize, is_known: impl Fn(&str) -> bool,
-) -> Result<(), SchemaError> {
+fn check_unknown_fields<const COLLECT: bool>(ctx: &mut EvalCtx<'_>, fields: &BTreeMap<String, Field>, entries: &ConfigObject) -> Result<(), SchemaError> {
   for (u, _) in entries {
-    if COLLECT && errors.len() >= max_errors {
+    if COLLECT && ctx.is_full() {
       break;
     }
-    if !is_known(u) {
-      let e = err(segs, base, format!("unknown field \"{u}\""));
-      if !COLLECT {
-        return Err(e);
-      }
-      errors.push(e);
+    if !fields.contains_key(u) {
+      record::<COLLECT>(ctx, err(&ctx.segs, ctx.base_len, format!("unknown field \"{u}\"")))?;
     }
   }
   Ok(())
-}
-fn check_unknown_fields<'a, const COLLECT: bool>(ctx: &mut EvalCtx<'a>, fields: &'a BTreeMap<String, Field>, entries: &'a ConfigObject) -> Result<(), SchemaError> {
-  let EvalCtx { segs, base_len, field_sets, errors, max_errors, .. } = ctx;
-  let base = *base_len;
-  if fields.len() > OBJECT_INDEX_THRESHOLD {
-    if let Some((_, slot)) = field_sets.iter_mut().find(|(k, _)| ptr::eq(*k, fields)) {
-      let set = slot.get_or_insert_with(|| fields.keys().map(String::as_str).collect());
-      return emit_unknown::<COLLECT>(entries, segs, base, errors, *max_errors, |u| set.contains(u));
-    }
-    if entries.len() > OBJECT_INDEX_THRESHOLD {
-      let set: StrSet<'a> = fields.keys().map(String::as_str).collect();
-      let res = emit_unknown::<COLLECT>(entries, segs, base, errors, *max_errors, |u| set.contains(u));
-      if field_sets.len() < 16 {
-        field_sets.push((fields, Some(set)));
-      }
-      return res;
-    }
-    if field_sets.len() < 16 {
-      field_sets.push((fields, None));
-    }
-  }
-  emit_unknown::<COLLECT>(entries, segs, base, errors, *max_errors, |u| fields.contains_key(u))
 }
 
 fn hash_config_value(v: &ConfigValue, state: &KeyHasher, h: &mut ValueHasher, d: usize) {
@@ -1296,32 +1099,18 @@ fn check_unique_items<const COLLECT: bool>(items: &[ConfigValue], ctx: &mut Eval
   let state = shared_hasher();
   #[cfg(not(feature = "std"))]
   let state = &KeyHasher::default();
-  let cap = (items.len() * 2).next_power_of_two().max(32);
-  let mask = cap - 1;
-  let mut table: Vec<(u64, Option<NonZeroUsize>)> = vec![(0, None); cap];
+  let mut buckets = HashBuckets::default();
   for (i, item) in items.iter().enumerate() {
     if COLLECT && ctx.is_full() {
       return Ok(());
     }
     let mut h = state.build_hasher();
     hash_config_value(item, state, &mut h, 0);
-    let hash = h.finish();
-    let mut slot = (hash as usize) & mask;
-    loop {
-      match table[slot] {
-        (stored_hash, Some(nz)) => {
-          let first = nz.get() - 1;
-          if stored_hash == hash && deep_equal(&items[first], item) {
-            record::<COLLECT>(ctx, err(&ctx.segs, ctx.base_len, format!("duplicate item at index {i} (matches index {first})")))?;
-            break;
-          }
-          slot = (slot + 1) & mask;
-        }
-        (_, None) => {
-          table[slot] = (hash, Some(NonZeroUsize::MIN.saturating_add(i)));
-          break;
-        }
-      }
+    let list = buckets.entry(h.finish()).or_default();
+    if let Some(&first) = list.iter().find(|&&j| deep_equal(&items[j], item)) {
+      record::<COLLECT>(ctx, err(&ctx.segs, ctx.base_len, format!("duplicate item at index {i} (matches index {first})")))?;
+    } else {
+      list.push(i);
     }
   }
   Ok(())
@@ -1397,7 +1186,7 @@ fn eval_object<'a, const RESOLVE: bool, const COLLECT: bool>(
     match if matched < entries.len() { entries.pos(k) } else { None } {
       Some(i) => {
         matched += 1;
-        let res = eval_at::<RESOLVE, COLLECT>(Seg::Field(k), &f.schema, &entries.entries[i].1, ctx, d + 1)?;
+        let res = eval_at::<RESOLVE, COLLECT>(Seg::Field(k), &f.schema, &entries.0.entries[i].1, ctx, d + 1)?;
         if RESOLVE
           && (!COLLECT || ctx.errors.is_empty())
           && let Cow::Owned(u) = res
@@ -1423,11 +1212,11 @@ fn eval_object<'a, const RESOLVE: bool, const COLLECT: bool>(
   }
   let mut out = Vec::with_capacity(entries.len() + appends.len());
   if updates.is_empty() {
-    out.extend_from_slice(&entries.entries);
+    out.extend_from_slice(&entries.0.entries);
   } else {
     updates.sort_unstable_by_key(|(i, _)| *i);
     let mut upd = updates.into_iter().peekable();
-    for (i, (k, v)) in entries.entries.iter().enumerate() {
+    for (i, (k, v)) in entries.0.entries.iter().enumerate() {
       let val = upd.next_if(|(idx, _)| *idx == i).map_or_else(|| v.clone(), |(_, u)| u);
       out.push((k.clone(), val));
     }
@@ -1446,7 +1235,7 @@ fn eval_union<'a, const RESOLVE: bool, const COLLECT: bool>(variants: &'a [Schem
   let mut fails: [Option<UnionFail<'a>>; MAX_UNION_REASONS] = [const { None }; MAX_UNION_REASONS];
   let mut fail_len = 0usize;
   for var in variants {
-    if (compute_kind_mask(var, d + 1, &mut ctx.kind_masks).0 & vbit) == 0 {
+    if (compute_kind_mask(var, d + 1) & vbit) == 0 {
       if fail_len < MAX_UNION_REASONS {
         fails[fail_len] = Some(UnionFail::Skipped(var));
         fail_len += 1;
@@ -1600,7 +1389,7 @@ fn eval<'a, const RESOLVE: bool, const COLLECT: bool>(schema: &'a SchemaType, va
         }
       }
       if let Some(a) = one_of
-        && !check_one_of(&mut ctx.one_of, a, s)
+        && !a.iter().any(|x| x == s)
       {
         return fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, format!("value must be one of {a:?}")));
       }

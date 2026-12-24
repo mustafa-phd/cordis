@@ -554,6 +554,121 @@ mod build_dev_doctor_presets {
     assert_eq!(dev_task.await.unwrap().expect("dev run ok"), 0);
     assert!(built, "expected reloaded build {}", out_b.display());
   }
+
+  #[test]
+  fn dev_shortcuts_parsing_formatting_and_tty_gating() {
+    use cordis_cli::builder::{DevShortcut, browser_open_command, format_dev_shortcut_help, format_dev_urls, parse_dev_shortcut, should_enable_dev_shortcuts};
+
+    assert_eq!(parse_dev_shortcut("h\n"), Some(DevShortcut::Help));
+    assert_eq!(parse_dev_shortcut("H"), Some(DevShortcut::Help));
+    assert_eq!(parse_dev_shortcut("?"), Some(DevShortcut::Help));
+    assert_eq!(parse_dev_shortcut(" r \r\n"), Some(DevShortcut::Rebuild));
+    assert_eq!(parse_dev_shortcut("u"), Some(DevShortcut::ShowUrls));
+    assert_eq!(parse_dev_shortcut("O\n"), Some(DevShortcut::OpenBrowser));
+    assert_eq!(parse_dev_shortcut("c"), Some(DevShortcut::ClearScreen));
+    assert_eq!(parse_dev_shortcut("q"), Some(DevShortcut::Quit));
+    assert_eq!(parse_dev_shortcut("Q\n"), Some(DevShortcut::Quit));
+    assert_eq!(parse_dev_shortcut(""), None);
+    assert_eq!(parse_dev_shortcut("help"), None);
+    assert_eq!(parse_dev_shortcut("x"), None);
+
+    assert!(should_enable_dev_shortcuts(true, false));
+    assert!(!should_enable_dev_shortcuts(false, false));
+    assert!(!should_enable_dev_shortcuts(true, true));
+    assert!(!should_enable_dev_shortcuts(false, true));
+
+    let help = format_dev_shortcut_help();
+    for key in ["h ", "r ", "u ", "o ", "c ", "q "] {
+      assert!(help.contains(key), "help output missing `{key}`: {help}");
+    }
+
+    let urls = format_dev_urls(Some("http://127.0.0.1:8080"), Some("http://127.0.0.1:24678"));
+    assert!(urls.contains("http://127.0.0.1:8080") && urls.contains("http://127.0.0.1:24678"), "unexpected urls: {urls}");
+    let fallback_urls = format_dev_urls(None, None);
+    assert!(fallback_urls.contains("not running") && fallback_urls.contains("disabled"), "unexpected fallback urls: {fallback_urls}");
+
+    let (prog, args) = browser_open_command("http://127.0.0.1:8080");
+    assert!(!prog.is_empty());
+    assert!(args.iter().any(|a| a == "http://127.0.0.1:8080"));
+  }
+
+  #[cfg(unix)]
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn dev_shortcut_dispatch_rebuilds_and_quits_and_non_tty_falls_back_to_shutdown() {
+    use cordis_cli::builder::{DevShortcut, run_dev_with_shortcuts_and_output, run_dev_with_shutdown_and_cli_env_and_output};
+    use cordis_cli::cli::{CliOutputOptions, DevOptions};
+    use std::time::Duration;
+
+    let dir = TempDir::new("dev-shortcuts-dispatch");
+    let stub = dir.path().join("stub.wasm");
+    std::fs::write(&stub, crate::common::build_static_plugin_wasm(b"ok", b"ev")).unwrap();
+    std::fs::create_dir_all(dir.path().join("plug-a")).unwrap();
+    let (out_a, cfg_path) = (dir.path().join("dist/a.wasm"), dir.path().join("cordis.yml"));
+    std::fs::write(&cfg_path, format!("- id: sc-a\n  name: ./dist/a.wasm\n  source: plug-a\n  build: [sh, -c, \"mkdir -p dist && cp '{}' '{}'\"]\n", stub.display(), out_a.display())).unwrap();
+
+    let env_opts = EnvLoadOptions { no_env: true, ..Default::default() };
+    let env_res = cordis_cli::cli::env::loader::load_cli_env_for_config_with_process_env(&cfg_path.to_string_lossy(), &env_opts, &BTreeMap::new()).unwrap();
+    let make_opts = || DevOptions {
+      config: WorkerConfig { path: cfg_path.to_string_lossy().into_owned(), base_url: Some(dir.path().to_string_lossy().into_owned()), allow_unsigned_wasm: true, watch: true, ..Default::default() },
+      build: BuildRunOptions::default(),
+      plugins: vec![],
+      skip_build: false,
+      debounce_ms: 25,
+      hmr_port: 0,
+      hmr_port_explicit: false,
+      no_hmr: true,
+      env: EnvLoadOptions { no_env: true, ..Default::default() },
+    };
+
+    let wait_file = |p: std::path::PathBuf| async move {
+      tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        loop {
+          tick.tick().await;
+          if p.is_file() {
+            return true;
+          }
+        }
+      })
+      .await
+      .unwrap_or(false)
+    };
+
+    // 1. Interactive shortcut dispatch: Help, ShowUrls, ClearScreen, Rebuild (recreates deleted output), and Quit.
+    // Capacity-1 channel deterministically synchronizes on `run_dev` entering its shortcut loop after boot.
+    let (sc_tx, sc_rx) = tokio::sync::mpsc::channel(1);
+    let opts1 = make_opts();
+    let env1 = env_res.clone();
+    let dev_task = tokio::spawn(async move { run_dev_with_shortcuts_and_output(opts1, &env1, CliOutputOptions::default(), std::future::pending::<()>(), Some(sc_rx)).await });
+
+    sc_tx.send(DevShortcut::Help).await.unwrap();
+    sc_tx.send(DevShortcut::ShowUrls).await.unwrap();
+    sc_tx.send(DevShortcut::ClearScreen).await.unwrap();
+    assert!(out_a.is_file(), "expected initial build {}", out_a.display());
+
+    std::fs::remove_file(&out_a).unwrap();
+    assert!(!out_a.exists());
+    sc_tx.send(DevShortcut::Rebuild).await.unwrap();
+    assert!(wait_file(out_a.clone()).await, "expected `r` shortcut to trigger full rebuild of {}", out_a.display());
+
+    sc_tx.send(DevShortcut::Quit).await.unwrap();
+    let code = tokio::time::timeout(Duration::from_secs(5), dev_task).await.expect("quit shortcut must terminate dev cleanly").unwrap().expect("dev run ok");
+    assert_eq!(code, 0);
+
+    // 2. Non-TTY fallback: waits cleanly on shutdown without blocking on stdin.
+    let (sh_tx, sh_rx) = tokio::sync::oneshot::channel::<()>();
+    let opts2 = make_opts();
+    let env2 = env_res.clone();
+    let non_tty_task = tokio::spawn(async move {
+      run_dev_with_shutdown_and_cli_env_and_output(opts2, &env2, CliOutputOptions::default(), async move {
+        let _ = sh_rx.await;
+      })
+      .await
+    });
+    let _ = sh_tx.send(());
+    let code2 = tokio::time::timeout(Duration::from_secs(5), non_tty_task).await.expect("non-TTY dev must exit on shutdown").unwrap().expect("non-TTY dev run ok");
+    assert_eq!(code2, 0);
+  }
 }
 
 mod preset_and_guest_decoder {

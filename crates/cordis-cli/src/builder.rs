@@ -1,8 +1,14 @@
 //! Native WASM plugin builder, dev watch loop, and automatic WASM/CSS hot reload (HMR).
 
+fn is_default_ignored_watch_dir(seg: &str) -> bool {
+  static SET: std::sync::LazyLock<std::collections::HashSet<&'static str>> = std::sync::LazyLock::new(|| crate::runtime::config::DEFAULT_IGNORED_WATCH_DIRS.iter().copied().collect());
+  SET.contains(seg)
+}
+
 #[cfg(feature = "hmr")]
 pub mod hmr {
   //! Automatic WASM plugin and CSS stylesheet hot reload for Cordis.
+  use super::is_default_ignored_watch_dir;
   pub use crate::runtime::config::DEFAULT_IGNORED_WATCH_DIRS;
   pub use cordis_package_wasm::wire::services::server::POSTCARD_CONTENT_TYPE;
   pub use cordis_server::sse::SSE_CONTENT_TYPE;
@@ -21,11 +27,6 @@ pub mod hmr {
   use serde::{Deserialize, Serialize};
 
   pub use cordis_package_wasm::{decode_postcard, encode_postcard, is_forbidden_native_extension, is_wasm_path};
-
-  fn is_default_ignored_watch_dir(seg: &str) -> bool {
-    static SET: std::sync::LazyLock<std::collections::HashSet<&'static str>> = std::sync::LazyLock::new(|| DEFAULT_IGNORED_WATCH_DIRS.iter().copied().collect());
-    SET.contains(seg)
-  }
 
   pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(50);
   pub const DEFAULT_MAX_WAIT: Duration = Duration::from_millis(250);
@@ -1420,10 +1421,9 @@ mod build_impl {
   }
 
   fn allowed_watch_rel(rel_path: &str, extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> Option<String> {
-    static DEFAULT_IGNORED_SET: std::sync::LazyLock<HashSet<&'static str>> = std::sync::LazyLock::new(|| DEFAULT_IGNORED_WATCH_DIRS.iter().copied().collect());
     let norm = rel_path.replace('\\', "/");
     let t = norm.trim_start_matches("./").trim_start_matches('/');
-    (!t.is_empty() && !t.split('/').any(|s| DEFAULT_IGNORED_SET.contains(s) || extra_ignore.contains(s)) && !ignore_matcher.is_some_and(|m| m.is_match(t))).then(|| t.to_owned())
+    (!t.is_empty() && !t.split('/').any(|s| super::is_default_ignored_watch_dir(s) || extra_ignore.contains(s)) && !ignore_matcher.is_some_and(|m| m.is_match(t))).then(|| t.to_owned())
   }
 
   pub fn matches_source_watch_path_with_filters(rel_path: &str, tc: PluginToolchain, extra_ext: &[String], extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> bool {
@@ -2066,12 +2066,17 @@ mod build_impl {
     }
   }
 
+  async fn prepare_builds_async(
+    path: &str, build_opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)],
+  ) -> Result<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>)> {
+    let (path, build_opts, env_owned, prefix_owned, overrides_owned) = (path.to_owned(), build_opts.clone(), env.clone(), env_prefix.map(str::to_owned), config_overrides.to_vec());
+    tokio::task::spawn_blocking(move || prepare_builds(&path, &build_opts, &env_owned, prefix_owned.as_deref(), &overrides_owned)).await.map_err(|e| bctx("prepare builds task failed", e))?
+  }
+
   pub async fn run_build_with_shutdown_and_cli_env_and_output(
     opts: &BuildOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)], output: CliOutputOptions, shutdown: impl std::future::Future<Output = ()>,
   ) -> Result<i32> {
-    let (path, build_opts, env_owned, prefix_owned, overrides_owned) = (opts.path.clone(), opts.build.clone(), env.clone(), env_prefix.map(str::to_owned), config_overrides.to_vec());
-    let (mut specs, key) =
-      tokio::task::spawn_blocking(move || prepare_builds(&path, &build_opts, &env_owned, prefix_owned.as_deref(), &overrides_owned)).await.map_err(|e| bctx("prepare builds task failed", e))??;
+    let (mut specs, key) = prepare_builds_async(&opts.path, &opts.build, env, env_prefix, config_overrides).await?;
     if !opts.plugins.is_empty() {
       let selected = select_plugin_ids(&specs, &opts.plugins, &opts.path)?;
       specs.retain(|s| selected.contains(s.id.as_str()));
@@ -2097,58 +2102,36 @@ mod build_impl {
     if !opts.watch {
       return Ok(i32::from(!sum.all_succeeded()));
     }
-    let (fs, win) = (Fs::new(), Duration::from_millis(crate::runtime::config::DEFAULT_DEV_DEBOUNCE_MS.max(10)));
-    let _fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(bmsg)?;
-    let (tx, mut rx) = mpsc::channel::<DevWatchEvent>(specs.len().saturating_mul(4).clamp(64, 1024));
-    let overflow = Arc::new(AtomicBool::new(false));
-    let fs_debounce_ms = (crate::runtime::config::DEFAULT_DEV_DEBOUNCE_MS / 4).clamp(10, 40);
-    let mut plugin_ws = spawn_plugin_watchers(&fs, &specs, fs_debounce_ms, &tx, &overflow).await?;
-    let config_ws = spawn_config_watcher(&fs, &opts.path, fs_debounce_ms, &tx, &overflow).await;
+    let win = Duration::from_millis(crate::runtime::config::DEFAULT_DEV_DEBOUNCE_MS.max(10));
+    let mut wctx = start_watch_context(&specs, &opts.path, crate::runtime::config::DEFAULT_DEV_DEBOUNCE_MS).await?;
     let mut deb = WatchDebouncer::with_limits(win, win.saturating_mul(4), specs.len().max(1));
     tokio::pin!(shutdown);
     loop {
       let batch = tokio::select! {
         () = &mut shutdown => break,
-        b = next_debounced_batch(&mut rx, &overflow, &mut deb) => match b { Some(b) => b, None => break }
+        b = next_debounced_batch(&mut wctx.rx, &wctx.overflow, &mut deb) => match b { Some(b) => b, None => break }
       };
-      let overflowed = batch.overflowed || overflow.swap(false, Ordering::AcqRel);
+      let overflowed = batch.overflowed || wctx.overflow.swap(false, Ordering::AcqRel);
       let mut dirty: Vec<ResolvedPluginBuild> = Vec::new();
       if let Some(res) = reload_dev_specs_on_watch_batch(&batch.items, overflowed, &opts.path, &opts.build, &opts.env, env.loaded.env.as_map(), config_overrides, &opts.plugins).await {
         match res {
           Ok(new_specs) => {
             let (changed_any, changed) = diff_plugin_specs(&specs, &new_specs);
-            if changed_any && let Ok(new_ws) = spawn_plugin_watchers(&fs, &new_specs, fs_debounce_ms, &tx, &overflow).await {
-              (specs, plugin_ws) = (new_specs, new_ws);
+            if changed_any && let Ok(new_ws) = spawn_plugin_watchers(&wctx.fs, &new_specs, wctx.fs_debounce_ms, &wctx.tx, &wctx.overflow).await {
+              (specs, wctx.plugin_ws) = (new_specs, new_ws);
               dirty.extend(changed);
             }
           }
           Err(e) => eprintln!("cordis build --watch: failed to reload specs from {}: {e}", opts.path),
         }
       }
-      let mut seen: HashSet<String> = dirty.iter().map(|s| s.id.clone()).collect();
-      if overflowed {
-        for sp in &specs {
-          if seen.insert(sp.id.clone()) {
-            dirty.push(sp.clone());
-          }
-        }
-      } else {
-        for ev in batch.items {
-          if let DevWatchEvent::Plugin(ref id) = ev
-            && let Some(sp) = specs.iter().find(|s| s.id == *id)
-            && seen.insert(sp.id.clone())
-          {
-            dirty.push(sp.clone());
-          }
-        }
-      }
+      collect_dirty_specs(&specs, &batch.items, overflowed, &mut dirty);
       if !dirty.is_empty() {
         let rsum = build_all_plugins_with_signing_and_env(&dirty, opts.build.jobs, key.clone(), Some(env.loaded.env.as_map())).await;
         emit(&rsum)?;
       }
     }
-    drop(plugin_ws);
-    drop(config_ws);
+    drop(wctx);
     Ok(0)
   }
 
@@ -2199,6 +2182,149 @@ mod build_impl {
   pub enum DevWatchEvent {
     Plugin(String),
     ConfigReload,
+    RebuildAll,
+  }
+
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub enum DevShortcut {
+    Help,
+    Rebuild,
+    ShowUrls,
+    OpenBrowser,
+    ClearScreen,
+    Quit,
+  }
+
+  pub fn should_enable_dev_shortcuts(stdin_is_tty: bool, quiet: bool) -> bool {
+    stdin_is_tty && !quiet
+  }
+
+  pub fn parse_dev_shortcut(line: &str) -> Option<DevShortcut> {
+    let [b] = line.trim().as_bytes() else { return None };
+    match b.to_ascii_lowercase() {
+      b'h' | b'?' => Some(DevShortcut::Help),
+      b'r' => Some(DevShortcut::Rebuild),
+      b'u' => Some(DevShortcut::ShowUrls),
+      b'o' => Some(DevShortcut::OpenBrowser),
+      b'c' => Some(DevShortcut::ClearScreen),
+      b'q' => Some(DevShortcut::Quit),
+      _ => None,
+    }
+  }
+
+  pub fn format_dev_shortcut_help() -> &'static str {
+    "Shortcuts (press key + Enter):\n  h  show shortcut help\n  r  trigger full rebuild and HMR reload\n  u  show active server and HMR URLs\n  o  open in browser\n  c  clear screen\n  q  quit"
+  }
+
+  pub fn format_dev_urls(server_url: Option<&str>, hmr_url: Option<&str>) -> String {
+    format!("Server: {}\nHMR:    {}", server_url.unwrap_or("not running"), hmr_url.unwrap_or("disabled"))
+  }
+
+  pub fn browser_open_command(url: &str) -> (&'static str, Vec<String>) {
+    #[cfg(target_os = "macos")]
+    return ("open", vec![url.to_owned()]);
+    #[cfg(target_os = "windows")]
+    return ("cmd", vec!["/C".into(), "start".into(), String::new(), url.to_owned()]);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    ("xdg-open", vec![url.to_owned()])
+  }
+
+  fn active_dev_server_url(rt: &NativeRuntime) -> Option<String> {
+    #[cfg(feature = "server")]
+    {
+      let srv = rt.ctx().get_named::<cordis_server::Server>("std:server")?;
+      let (mut host, mut scheme) = ("127.0.0.1".to_owned(), "http");
+      for decl in rt.include().effective_tree() {
+        if decl.spec_name() == Some("@cordisjs/server")
+          && let Some(cfg) = decl.get("config")
+        {
+          if let Some(h) = cfg.get("host").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            host = h.to_owned();
+          }
+          if cfg.get("tls").is_some_and(|v| !matches!(v, crate::runtime::include::ConfigValue::Null)) {
+            scheme = "https";
+          }
+          break;
+        }
+      }
+      let display_host = match host.as_str() {
+        "0.0.0.0" => "127.0.0.1".to_owned(),
+        "::" | "[::]" => "[::1]".to_owned(),
+        h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
+        h => h.to_owned(),
+      };
+      Some(format!("{scheme}://{display_host}:{}", srv.port()))
+    }
+    #[cfg(not(feature = "server"))]
+    {
+      let _ = rt;
+      None
+    }
+  }
+
+  fn spawn_tty_shortcut_reader() -> mpsc::Receiver<DevShortcut> {
+    let (tx, rx) = mpsc::channel(16);
+    let _ = std::thread::Builder::new().name("cordis-dev-tty".into()).spawn(move || {
+      use std::io::BufRead;
+      let stdin = std::io::stdin();
+      let mut locked = stdin.lock();
+      let mut line = String::new();
+      while let Ok(n) = locked.read_line(&mut line) {
+        if n == 0 {
+          break;
+        }
+        if let Some(sc) = parse_dev_shortcut(&line)
+          && tx.blocking_send(sc).is_err()
+        {
+          break;
+        }
+        line.clear();
+      }
+    });
+    rx
+  }
+
+  struct DevWatchContext {
+    fs: Fs,
+    _fs_mount: cordis_fs::MountGuard,
+    tx: mpsc::Sender<DevWatchEvent>,
+    rx: mpsc::Receiver<DevWatchEvent>,
+    overflow: Arc<AtomicBool>,
+    fs_debounce_ms: u64,
+    plugin_ws: WatchHandles,
+    config_ws: WatchHandles,
+  }
+
+  async fn start_watch_context(specs: &[ResolvedPluginBuild], config_path: &str, debounce_ms: u64) -> Result<DevWatchContext> {
+    let fs = Fs::new();
+    let _fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(bmsg)?;
+    let (tx, rx) = mpsc::channel::<DevWatchEvent>(specs.len().saturating_mul(4).clamp(64, 1024));
+    let overflow = Arc::new(AtomicBool::new(false));
+    let fs_debounce_ms = (debounce_ms / 4).clamp(10, 40);
+    let plugin_ws = spawn_plugin_watchers(&fs, specs, fs_debounce_ms, &tx, &overflow).await?;
+    let config_ws = spawn_config_watcher(&fs, config_path, fs_debounce_ms, &tx, &overflow).await;
+    Ok(DevWatchContext { fs, _fs_mount, tx, rx, overflow, fs_debounce_ms, plugin_ws, config_ws })
+  }
+
+  fn collect_dirty_specs(specs: &[ResolvedPluginBuild], items: &[DevWatchEvent], overflowed: bool, dirty: &mut Vec<ResolvedPluginBuild>) {
+    let mut seen: HashSet<String> = dirty.iter().map(|d| d.id.clone()).collect();
+    let mut push_unique = |sp: &ResolvedPluginBuild| {
+      if seen.insert(sp.id.clone()) {
+        dirty.push(sp.clone());
+      }
+    };
+    if overflowed || items.contains(&DevWatchEvent::RebuildAll) {
+      specs.iter().for_each(&mut push_unique);
+    } else {
+      let by_id: HashMap<&str, &ResolvedPluginBuild> = specs.iter().map(|sp| (sp.id.as_str(), sp)).collect();
+      for ev in items {
+        if let DevWatchEvent::Plugin(id) = ev
+          && let Some(&sp) = by_id.get(id.as_str())
+        {
+          push_unique(sp);
+        }
+      }
+    }
   }
 
   fn plugin_build_eq(a: &ResolvedPluginBuild, b: &ResolvedPluginBuild) -> bool {
@@ -2241,31 +2367,29 @@ mod build_impl {
     }
   }
 
+  async fn push_dir_watcher(ws: &mut WatchHandles, fs: &Fs, dir: &Path, fs_debounce_ms: u64, filter: WatchFilter, sink: (&mpsc::Sender<DevWatchEvent>, &Arc<AtomicBool>), event: DevWatchEvent) {
+    if let Ok(url) = Url::from_directory_path(dir)
+      && let Ok(w) = fs.watch_async_with(url, WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter) }).await
+    {
+      let (tx_i, ov_i) = (sink.0.clone(), Arc::clone(sink.1));
+      let unsub = w.on_change(move |_| {
+        if let Err(mpsc::error::TrySendError::Full(_)) = tx_i.try_send(event.clone()) {
+          ov_i.store(true, Ordering::Release);
+        }
+      });
+      ws.0.push((w, unsub));
+    }
+  }
+
   async fn spawn_plugin_watchers(fs: &Fs, specs: &[ResolvedPluginBuild], fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>) -> Result<WatchHandles> {
     let dirs: Vec<PathBuf> = specs.iter().map(|sp| sp.source_dir.clone()).collect();
     let canonicals =
       tokio::task::spawn_blocking(move || dirs.into_iter().map(|d| std::fs::canonicalize(&d).ok()).collect::<Vec<_>>()).await.map_err(|e| bctx("canonicalize plugin watch dirs task failed", e))?;
     let mut ws = WatchHandles(Vec::new());
     for (sp, canon) in specs.iter().zip(canonicals) {
-      if let Some(canon) = canon
-        && let Ok(url) = Url::from_directory_path(&canon)
-        && let Ok(w) = fs
-          .watch_async_with(
-            url,
-            WatchOptions {
-              debounce_ms: Some(fs_debounce_ms),
-              filter: Some(try_source_watch_filter(sp.toolchain, sp.watch_extensions.clone(), sp.ignore_dirs.iter().cloned().collect(), &sp.watch_ignore)?),
-            },
-          )
-          .await
-      {
-        let (tx_i, ov_i, plugin_id) = (tx.clone(), Arc::clone(overflow), sp.id.clone());
-        let unsub = w.on_change(move |_| {
-          if let Err(mpsc::error::TrySendError::Full(_)) = tx_i.try_send(DevWatchEvent::Plugin(plugin_id.clone())) {
-            ov_i.store(true, Ordering::Release);
-          }
-        });
-        ws.0.push((w, unsub));
+      if let Some(canon) = canon {
+        let filter = try_source_watch_filter(sp.toolchain, sp.watch_extensions.clone(), sp.ignore_dirs.iter().cloned().collect(), &sp.watch_ignore)?;
+        push_dir_watcher(&mut ws, fs, &canon, fs_debounce_ms, filter, (tx, overflow), DevWatchEvent::Plugin(sp.id.clone())).await;
       }
     }
     Ok(ws)
@@ -2276,13 +2400,7 @@ mod build_impl {
     if base == file_name {
       return true;
     }
-    if !stem.is_empty()
-      && let Some(rest) = base.strip_prefix(stem)
-      && rest.starts_with('.')
-    {
-      return rest.ends_with(".yml") || rest.ends_with(".yaml") || rest.ends_with(".json");
-    }
-    false
+    !stem.is_empty() && base.strip_prefix(stem).is_some_and(|rest| rest.starts_with('.') && (rest.ends_with(".yml") || rest.ends_with(".yaml") || rest.ends_with(".json")))
   }
 
   async fn spawn_config_watcher(fs: &Fs, config_path: &str, fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>) -> WatchHandles {
@@ -2291,26 +2409,9 @@ mod build_impl {
     let file_name = cfg.file_name().and_then(|s| s.to_str()).unwrap_or("cordis.yml").to_owned();
     let stem = cfg.file_stem().and_then(|s| s.to_str()).unwrap_or("cordis").to_owned();
     let parent = parent_dir_or_dot(cfg).to_path_buf();
-    let canon_dir = tokio::task::spawn_blocking(move || std::fs::canonicalize(&parent).ok()).await.ok().flatten();
-    if let Some(canon_dir) = canon_dir
-      && let Ok(url) = Url::from_directory_path(&canon_dir)
-      && let Ok(w) = fs
-        .watch_async_with(
-          url,
-          WatchOptions {
-            debounce_ms: Some(fs_debounce_ms),
-            filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, is_dir: bool| !is_dir && is_matching_config_file(rel, &file_name, &stem)))),
-          },
-        )
-        .await
-    {
-      let (tx_c, ov_c) = (tx.clone(), Arc::clone(overflow));
-      let unsub = w.on_change(move |_| {
-        if let Err(mpsc::error::TrySendError::Full(_)) = tx_c.try_send(DevWatchEvent::ConfigReload) {
-          ov_c.store(true, Ordering::Release);
-        }
-      });
-      ws.0.push((w, unsub));
+    if let Some(canon_dir) = tokio::task::spawn_blocking(move || std::fs::canonicalize(&parent).ok()).await.ok().flatten() {
+      let filter = WatchFilter::Predicate(Arc::new(move |rel: &str, is_dir: bool| !is_dir && is_matching_config_file(rel, &file_name, &stem)));
+      push_dir_watcher(&mut ws, fs, &canon_dir, fs_debounce_ms, filter, (tx, overflow), DevWatchEvent::ConfigReload).await;
     }
     ws
   }
@@ -2333,7 +2434,15 @@ mod build_impl {
   }
 
   #[doc(hidden)]
-  pub async fn run_dev_with_shutdown_and_cli_env_and_output(mut opts: DevOptions, env: &CliEnvResult, output: CliOutputOptions, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
+  pub async fn run_dev_with_shutdown_and_cli_env_and_output(opts: DevOptions, env: &CliEnvResult, output: CliOutputOptions, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
+    let shortcut_rx = should_enable_dev_shortcuts(std::io::IsTerminal::is_terminal(&std::io::stdin()), output.quiet).then(spawn_tty_shortcut_reader);
+    run_dev_with_shortcuts_and_output(opts, env, output, shutdown, shortcut_rx).await
+  }
+
+  #[doc(hidden)]
+  pub async fn run_dev_with_shortcuts_and_output(
+    mut opts: DevOptions, env: &CliEnvResult, output: CliOutputOptions, shutdown: impl std::future::Future<Output = ()>, shortcut_rx: Option<mpsc::Receiver<DevShortcut>>,
+  ) -> Result<i32> {
     #[cfg(not(feature = "hmr"))]
     if opts.hmr_port_explicit {
       return Err(bmsg(format!("`--hmr-port {}` requires the `hmr` feature, which is not enabled in this build; rebuild with `--features hmr` or `--features full-services`", opts.hmr_port)));
@@ -2342,11 +2451,7 @@ mod build_impl {
       opts.config.log_level = Some("error".to_owned());
     }
     opts.config.mode = opts.config.mode.or_else(|| Some(env.mode.clone()));
-    let (mut specs, mut key) = {
-      let (path, build_opts, env_owned, prefix_owned, overrides_owned) =
-        (opts.config.path.clone(), opts.build.clone(), env.clone(), opts.config.env.env_prefix.clone(), opts.config.config_overrides.clone());
-      tokio::task::spawn_blocking(move || prepare_builds(&path, &build_opts, &env_owned, prefix_owned.as_deref(), &overrides_owned)).await.map_err(|e| bctx("prepare builds task failed", e))??
-    };
+    let (mut specs, mut key) = prepare_builds_async(&opts.config.path, &opts.build, env, opts.config.env.env_prefix.as_deref(), &opts.config.config_overrides).await?;
     if !opts.plugins.is_empty() {
       let selected = select_plugin_ids(&specs, &opts.plugins, &opts.config.path)?;
       if !opts.config.allow_unsigned_wasm {
@@ -2373,13 +2478,7 @@ mod build_impl {
     }
     let (env_map, win) = (env.loaded.env.as_map(), Duration::from_millis(opts.debounce_ms.max(10)));
     let max_wait = win.saturating_mul(4);
-    let fs = Fs::new();
-    let _fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(bmsg)?;
-    let (tx, mut rx) = mpsc::channel::<DevWatchEvent>(specs.len().saturating_mul(4).clamp(64, 1024));
-    let overflow = Arc::new(AtomicBool::new(false));
-    let fs_debounce_ms = (opts.debounce_ms / 4).clamp(10, 40);
-    let mut plugin_ws = spawn_plugin_watchers(&fs, &specs, fs_debounce_ms, &tx, &overflow).await?;
-    let config_ws = spawn_config_watcher(&fs, &opts.config.path, fs_debounce_ms, &tx, &overflow).await;
+    let DevWatchContext { fs, _fs_mount, tx, mut rx, overflow, fs_debounce_ms, mut plugin_ws, config_ws } = start_watch_context(&specs, &opts.config.path, opts.debounce_ms).await?;
     tokio::pin!(shutdown);
     if !opts.skip_build && !specs.is_empty() {
       let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key.clone(), Some(env_map)).await;
@@ -2491,25 +2590,40 @@ mod build_impl {
     if !opts.no_hmr {
       eprintln!("cordis dev warning: HMR is unavailable in this build (missing `hmr` feature); rebuild with `--features hmr` or `--features full-services` to enable hot reload");
     }
-    let hmr_status = {
+    let hmr_url: Option<String> = {
       #[cfg(feature = "hmr")]
       {
-        if let Some(ref srv) = hmr_server { format!("http://{}", srv.addr()) } else { "disabled".to_owned() }
+        hmr_server.as_ref().map(|srv| format!("http://{}", srv.addr()))
+      }
+      #[cfg(not(feature = "hmr"))]
+      {
+        None
+      }
+    };
+    let hmr_status = hmr_url.clone().unwrap_or_else(|| {
+      #[cfg(feature = "hmr")]
+      {
+        "disabled".to_owned()
       }
       #[cfg(not(feature = "hmr"))]
       {
         if opts.no_hmr { "disabled".to_owned() } else { "unavailable".to_owned() }
       }
-    };
+    });
     let active_mode = opts.config.mode.as_deref().unwrap_or(&env.mode);
     if !output.quiet {
       println!("{}", format_dev_readiness_banner_with_color(active_mode, &opts.config.path, &hmr_status, specs.len(), output.color.should_color_stdout()));
+      if shortcut_rx.is_some() {
+        println!("press h + enter to show help");
+      }
     }
     let initial_len = specs.len().max(1);
     let bg_state = Arc::new(std::sync::Mutex::new((specs, plugin_ws)));
+    let bg_state_main = Arc::clone(&bg_state);
     let (kc, jobs, live_env) = (key, opts.build.jobs, rt.live_env());
     let (cfg_path_bg, build_opts_bg, env_opts_bg, overrides_bg, plugins_bg) =
       (opts.config.path.clone(), opts.build.clone(), opts.config.env.clone(), opts.config.config_overrides.clone(), opts.plugins.clone());
+    let (tx_shortcut, overflow_shortcut) = (tx.clone(), Arc::clone(&overflow));
     let (fs_bg, tx_bg, ov_bg) = (fs.clone(), tx, Arc::clone(&overflow));
     #[cfg(feature = "hmr")]
     let (hmr_bg, include_bg) = (hmr.clone(), rt.include().clone());
@@ -2544,27 +2658,7 @@ mod build_impl {
               Err(e) => eprintln!("cordis dev: failed to reload build specs from {cfg_path_bg}: {e}"),
             }
           }
-          {
-            let guard = bg_state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut seen_ids: HashSet<String> = dirty.iter().map(|d| d.id.clone()).collect();
-            let mut push_unique = |sp: &ResolvedPluginBuild| {
-              if seen_ids.insert(sp.id.clone()) {
-                dirty.push(sp.clone());
-              }
-            };
-            if overflowed {
-              guard.0.iter().for_each(&mut push_unique);
-            } else {
-              let by_id: HashMap<&str, &ResolvedPluginBuild> = guard.0.iter().map(|sp| (sp.id.as_str(), sp)).collect();
-              for ev in batch.items {
-                if let DevWatchEvent::Plugin(ref id) = ev
-                  && let Some(&sp) = by_id.get(id.as_str())
-                {
-                  push_unique(sp);
-                }
-              }
-            }
-          }
+          collect_dirty_specs(&bg_state.lock().unwrap_or_else(|e| e.into_inner()).0, &batch.items, overflowed, &mut dirty);
           if !dirty.is_empty() {
             let sum = build_all_plugins_with_signing_and_env(&dirty, jobs, kc, Some(live_env.snapshot().as_ref())).await;
             print_build_summary_with_output(&sum, output);
@@ -2605,7 +2699,58 @@ mod build_impl {
       })
       .await;
     });
-    shutdown.await;
+    if let Some(mut sc_rx) = shortcut_rx {
+      loop {
+        tokio::select! {
+          () = &mut shutdown => break,
+          ev = sc_rx.recv() => match ev {
+            Some(DevShortcut::Help) => println!("{}", format_dev_shortcut_help()),
+            Some(DevShortcut::ShowUrls) => println!("{}", format_dev_urls(active_dev_server_url(&rt).as_deref(), hmr_url.as_deref())),
+            Some(DevShortcut::ClearScreen) => {
+              let _ = std::io::Write::write_all(&mut std::io::stdout(), b"\x1b[2J\x1b[H");
+              let _ = std::io::Write::flush(&mut std::io::stdout());
+            }
+            Some(DevShortcut::OpenBrowser) => {
+              if let Some(url) = active_dev_server_url(&rt).or_else(|| hmr_url.clone()) {
+                let (prog, args) = browser_open_command(&url);
+                if let Err(e) = Command::new(prog).args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+                  eprintln!("cordis dev: failed to open `{url}` with `{prog}`: {e}");
+                }
+              } else {
+                println!("cordis dev: no active server or HMR URL to open");
+              }
+            }
+            Some(DevShortcut::Rebuild) => {
+              if !output.quiet {
+                println!("cordis dev: triggering full rebuild and HMR reload...");
+              }
+              let has_specs = !bg_state_main.lock().unwrap_or_else(|e| e.into_inner()).0.is_empty();
+              if has_specs {
+                if let Err(mpsc::error::TrySendError::Full(_)) = tx_shortcut.try_send(DevWatchEvent::RebuildAll) {
+                  overflow_shortcut.store(true, Ordering::Release);
+                }
+              } else {
+                #[cfg(feature = "hmr")]
+                if let Some(ref hmr) = hmr {
+                  let paths: Vec<String> = rt.include().wasm_plugins().all().into_iter().map(|p| p.path.to_string_lossy().into_owned()).collect();
+                  if !paths.is_empty() {
+                    sync_hmr_wasm_plugins_async(hmr, &rt.include().wasm_plugins()).await;
+                    log_hmr_reload_events(&hmr.reload_paths(&paths).await, output);
+                  }
+                }
+              }
+            }
+            Some(DevShortcut::Quit) => break,
+            None => {
+              shutdown.await;
+              break;
+            }
+          }
+        }
+      }
+    } else {
+      shutdown.await;
+    }
     task.abort();
     drop(config_ws);
     #[cfg(feature = "hmr")]

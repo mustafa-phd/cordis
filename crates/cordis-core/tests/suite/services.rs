@@ -62,8 +62,8 @@ async fn provide_lookup_scoped_callable_and_intercept_resolution() {
   assert!(root.get_named::<u32>("custom.num").is_none());
 }
 
-#[test]
-fn realm_isolation_service_filter_and_contender_lifecycle() {
+#[tokio::test]
+async fn realm_isolation_service_filter_and_contender_lifecycle() {
   let root = Context::new();
   let r1 = RealmId::new();
   let r2 = RealmId::new();
@@ -77,7 +77,7 @@ fn realm_isolation_service_filter_and_contender_lifecycle() {
   assert_eq!(c2.realm_of("db"), Some(r2));
 
   let _d_shared = root.provide(Arc::new(Db { url: "shared".into() })).unwrap();
-  let _d_r1 = c1.provide(Arc::new(Db { url: "r1".into() })).unwrap();
+  let d_r1 = c1.provide(Arc::new(Db { url: "r1".into() })).unwrap();
   let _d_r2 = c2.provide(Arc::new(Db { url: "r2".into() })).unwrap();
 
   assert_eq!(root.service::<Db>().unwrap().url, "shared");
@@ -89,12 +89,12 @@ fn realm_isolation_service_filter_and_contender_lifecycle() {
   assert!(db_inst.filter(&root, &root));
   assert!(!db_inst.filter(&c1, &c2));
 
-  // Contender queueing: second provider on same realm fails initially, then succeeds after first disposes.
-  let changes = Arc::new(Mutex::new(Vec::<String>::new()));
+  // Contender lifecycle: second provider on same realm fails initially, then succeeds after first disposes.
+  let changes = Arc::new(Mutex::new(Vec::<(String, RealmId)>::new()));
   let ch = changes.clone();
   let _d_watch = root
     .on_service(move |p| {
-      ch.lock().unwrap().push(p.name.clone());
+      ch.lock().unwrap().push((p.name.clone(), p.realm));
       Ok(())
     })
     .unwrap();
@@ -105,7 +105,17 @@ fn realm_isolation_service_filter_and_contender_lifecycle() {
   // set_service replaces existing provider in place.
   c1.set_service(Arc::new(Db { url: "r1-updated".into() })).unwrap();
   assert_eq!(c1.service::<Db>().unwrap().url, "r1-updated");
-  assert!(changes.lock().unwrap().iter().any(|n| n == "db"));
+  assert_eq!(changes.lock().unwrap().as_slice(), &[("db".to_owned(), r1)]);
+
+  // Disposing first provider on r1 releases the slot so the second provider succeeds and transitions are recorded.
+  d_r1.dispose().await.unwrap();
+  assert!(c1.get_service::<Db>().is_none());
+  assert_eq!(changes.lock().unwrap().len(), 2);
+
+  let d_r1_second = c1.provide(Arc::new(Db { url: "r1-second".into() })).unwrap();
+  assert_eq!(c1.service::<Db>().unwrap().url, "r1-second");
+  assert_eq!(changes.lock().unwrap().as_slice(), &[("db".to_owned(), r1), ("db".to_owned(), r1), ("db".to_owned(), r1)]);
+  d_r1_second.dispose().await.unwrap();
 }
 
 #[test]
@@ -260,5 +270,35 @@ async fn bulk_service_lifecycle_and_concurrent_child_lookup_under_writes() -> Re
   fiber.dispose().await?;
   d_db.dispose().await?;
   assert_eq!(root.provider_bucket_count(), 0);
+  Ok(())
+}
+
+#[tokio::test]
+async fn fiber_adm_cache_inline_to_map_transition_and_512_eviction() -> Result<(), CoreError> {
+  let root = Context::new();
+  let fiber = root.use_component(cordis_core::Component::new(|_| Ok(cordis_core::EffectOutput::None)))?;
+  fiber.await_active().await?;
+  let fctx = fiber.ctx();
+
+  // Provide 520 isolated realms on the child fiber so all lookups share one cache epoch on the same fiber:
+  // 1..=8 populate Inline, 9 promotes Inline -> Map, 513 triggers 512-entry cap eviction and repopulation.
+  let mut contexts = Vec::with_capacity(520);
+  let mut disposables = Vec::with_capacity(520);
+  for i in 0..520usize {
+    let c = fctx.isolate::<Db>(Some(RealmId::new()));
+    disposables.push(c.provide(Arc::new(Db { url: format!("db-{i}") }))?);
+    contexts.push(c);
+  }
+
+  for (i, c) in contexts.iter().enumerate() {
+    assert_eq!(c.service::<Db>()?.url, format!("db-{i}"));
+  }
+  // Second pass verifies cached hits and post-eviction repopulation across all 520 entries.
+  for (i, c) in contexts.iter().enumerate() {
+    assert_eq!(c.with_service::<Db, _>(|db| db.url.clone())?, format!("db-{i}"));
+  }
+
+  drop(disposables);
+  fiber.dispose().await?;
   Ok(())
 }

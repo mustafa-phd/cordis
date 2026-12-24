@@ -403,20 +403,19 @@ impl ExporterConfig {
     self.levels.get_or_insert_default().insert("default".into(), level);
     self
   }
-  pub fn with_level_filter(mut self, filter: &LogLevelFilter) -> Self {
-    let map = self.levels.get_or_insert_default();
+  fn apply_filter(map: &mut HashMap<String, u8>, filter: &LogLevelFilter) {
     if let Some(d) = filter.default_level {
       map.insert("default".into(), d);
     }
     map.extend(filter.targets().map(|(t, l)| (t.to_owned(), l)));
+  }
+  pub fn with_level_filter(mut self, filter: &LogLevelFilter) -> Self {
+    Self::apply_filter(self.levels.get_or_insert_default(), filter);
     self
   }
   pub fn set_level_filter(&mut self, filter: &LogLevelFilter) {
     let mut map = HashMap::with_capacity(filter.targets.len() + usize::from(filter.default_level.is_some()));
-    if let Some(d) = filter.default_level {
-      map.insert("default".into(), d);
-    }
-    map.extend(filter.targets().map(|(t, l)| (t.to_owned(), l)));
+    Self::apply_filter(&mut map, filter);
     self.levels = (!map.is_empty()).then_some(map);
   }
   pub fn with_format(mut self, format: OutputFormat) -> Self {
@@ -726,23 +725,6 @@ impl Logger {
   impl_logger_levels!(error, error_fields => Error, 0; warn, warn_fields => Warn, 1; info, info_fields => Info, 2; debug, debug_fields => Debug, 3; trace, trace_fields => Trace, 4);
 }
 
-const ASCII_CLASS: [u8; 256] = {
-  let mut t = [0u8; 256];
-  let mut i = 0usize;
-  while i < 256 {
-    t[i] = if i >= 0x80 {
-      3
-    } else if i == b'"' as usize || i == b'\\' as usize || i == 0x7F || (i < 0x20 && i != b'\t' as usize) {
-      2
-    } else if i == b' ' as usize || i == b'\t' as usize || i == b'=' as usize {
-      1
-    } else {
-      0
-    };
-    i += 1;
-  }
-  t
-};
 fn is_bidi_char(c: char) -> bool {
   matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
@@ -762,222 +744,106 @@ fn write_escaped_char(out: &mut impl fmt::Write, ch: char) {
     c => write!(out, "\\u{{{:04x}}}", c as u32),
   };
 }
-fn find_quote_trigger(input: &str) -> Option<usize> {
-  let bytes = input.as_bytes();
-  let mut i = 0;
-  while i < bytes.len() {
-    match ASCII_CLASS[bytes[i] as usize] {
-      0 => i += 1,
-      1 | 2 => return Some(i),
-      _ => {
-        let ch = input[i..].chars().next()?;
-        if is_pretty_quote_trigger(ch) {
-          return Some(i);
-        }
-        i += ch.len_utf8();
-      }
-    }
-  }
-  None
-}
 fn push_sanitized(out: &mut impl fmt::Write, input: &str) {
-  if input.is_empty() {
-    let _ = out.write_str("\"\"");
-    return;
-  }
-  let Some(first) = find_quote_trigger(input) else {
-    let _ = out.write_str(input);
+  let Some(first) = input.find(is_pretty_quote_trigger) else {
+    let _ = out.write_str(if input.is_empty() { "\"\"" } else { input });
     return;
   };
   let _ = out.write_char('"');
-  if first > 0 {
-    let _ = out.write_str(&input[..first]);
-  }
+  let _ = out.write_str(&input[..first]);
   let tail = &input[first..];
-  let tbytes = tail.as_bytes();
-  let (mut start, mut i) = (0, 0);
-  while i < tbytes.len() {
-    match ASCII_CLASS[tbytes[i] as usize] {
-      0 | 1 => i += 1,
-      2 => {
-        if i > start {
-          let _ = out.write_str(&tail[start..i]);
-        }
-        write_escaped_char(out, tbytes[i] as char);
-        i += 1;
-        start = i;
-      }
-      _ => {
-        let ch = tail[i..].chars().next().unwrap_or('\u{FFFD}');
-        let next = i + ch.len_utf8();
-        if is_pretty_unsafe_char(ch) {
-          if i > start {
-            let _ = out.write_str(&tail[start..i]);
-          }
-          write_escaped_char(out, ch);
-          start = next;
-        }
-        i = next;
-      }
+  let mut start = 0;
+  for (i, ch) in tail.char_indices() {
+    if matches!(ch, '"' | '\\') || is_pretty_unsafe_char(ch) {
+      let _ = out.write_str(&tail[start..i]);
+      write_escaped_char(out, ch);
+      start = i + ch.len_utf8();
     }
   }
-  if start < tail.len() {
-    let _ = out.write_str(&tail[start..]);
-  }
+  let _ = out.write_str(&tail[start..]);
   let _ = out.write_char('"');
 }
 #[cfg(feature = "json")]
-mod json_wire {
-  use super::*;
-  use serde::Serializer;
-  use serde::ser::{SerializeMap, SerializeSeq};
-  use std::cell::RefCell;
-  use std::fmt::Write;
-
-  struct JsonStr<'a>(&'a str, &'a RefCell<String>);
-  impl Serialize for JsonStr<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-      if self.0.is_ascii() {
-        return serializer.serialize_str(self.0);
-      }
-      let mut iter = self.0.char_indices();
-      let Some((first_idx, first_ch)) = iter.find(|&(_, c)| is_bidi_char(c)) else {
-        return serializer.serialize_str(self.0);
-      };
-      let mut cleaned = self.1.borrow_mut();
-      cleaned.clear();
-      cleaned.push_str(&self.0[..first_idx]);
-      let _ = write!(cleaned, "\\u{{{:04x}}}", first_ch as u32);
-      let mut start = first_idx + first_ch.len_utf8();
-      for (idx, ch) in iter.filter(|&(_, c)| is_bidi_char(c)) {
-        if idx > start {
-          cleaned.push_str(&self.0[start..idx]);
-        }
-        let _ = write!(cleaned, "\\u{{{:04x}}}", ch as u32);
-        start = idx + ch.len_utf8();
-      }
-      if start < self.0.len() {
-        cleaned.push_str(&self.0[start..]);
-      }
-      serializer.serialize_str(&cleaned)
-    }
+fn escape_bidi(s: &str) -> std::borrow::Cow<'_, str> {
+  if s.is_ascii() || !s.chars().any(is_bidi_char) {
+    return std::borrow::Cow::Borrowed(s);
   }
-  struct JsonValue<'a>(&'a LogValue, &'a RefCell<String>);
-  impl Serialize for JsonValue<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-      match self.0 {
-        LogValue::String(s) => JsonStr(s, self.1).serialize(serializer),
-        LogValue::Int(v) => serializer.serialize_i64(*v),
-        LogValue::Uint(v) => serializer.serialize_u64(*v),
-        LogValue::Float(v) => serializer.serialize_f64(*v),
-        LogValue::Bool(v) => serializer.serialize_bool(*v),
-        LogValue::Null => serializer.serialize_unit(),
-      }
-    }
+  let mut out = String::with_capacity(s.len() + 8);
+  let mut start = 0;
+  for (i, ch) in s.char_indices().filter(|&(_, c)| is_bidi_char(c)) {
+    out.push_str(&s[start..i]);
+    let _ = fmt::Write::write_fmt(&mut out, format_args!("\\u{{{:04x}}}", ch as u32));
+    start = i + ch.len_utf8();
   }
-  struct JsonArgs<'a>(&'a [LogValue], &'a RefCell<String>);
-  impl Serialize for JsonArgs<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-      let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-      for v in self.0 {
-        seq.serialize_element(&JsonValue(v, self.1))?;
-      }
-      seq.end()
-    }
-  }
-  struct JsonBindings<'a>(&'a Bindings, &'a RefCell<String>);
-  impl Serialize for JsonBindings<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-      let mut map = serializer.serialize_map(Some(self.0.len()))?;
-      for (k, v) in self.0.iter() {
-        map.serialize_entry(&JsonStr(k, self.1), &JsonValue(v, self.1))?;
-      }
-      map.end()
-    }
-  }
-  #[derive(Serialize)]
-  pub(super) struct JsonMessage<'a> {
-    sn: u64,
-    ts: u64,
-    name: JsonStr<'a>,
-    #[serde(rename = "type")]
-    kind: LoggerType,
-    level: u8,
-    args: JsonArgs<'a>,
-    bindings: JsonBindings<'a>,
-  }
-  impl<'a> JsonMessage<'a> {
-    pub(super) fn new(msg: &'a Message, scratch: &'a RefCell<String>) -> Self {
-      Self { sn: msg.sn, ts: msg.ts, name: JsonStr(&msg.name, scratch), kind: msg.kind, level: msg.level, args: JsonArgs(&msg.args, scratch), bindings: JsonBindings(&msg.bindings, scratch) }
+  out.push_str(&s[start..]);
+  std::borrow::Cow::Owned(out)
+}
+#[cfg(feature = "json")]
+fn ser_bidi_str<S: serde::Serializer>(s: &str, ser: S) -> Result<S::Ok, S::Error> {
+  ser.serialize_str(&escape_bidi(s))
+}
+#[cfg(feature = "json")]
+struct BidiVal<'a>(&'a LogValue);
+#[cfg(feature = "json")]
+impl Serialize for BidiVal<'_> {
+  fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+    match self.0 {
+      LogValue::String(s) => ser_bidi_str(s, ser),
+      LogValue::Int(v) => ser.serialize_i64(*v),
+      LogValue::Uint(v) => ser.serialize_u64(*v),
+      LogValue::Float(v) => ser.serialize_f64(*v),
+      LogValue::Bool(v) => ser.serialize_bool(*v),
+      LogValue::Null => ser.serialize_unit(),
     }
   }
 }
-fn write_u64(out: &mut impl fmt::Write, mut n: u64) {
-  let mut buf = [0u8; 20];
-  let mut i = 20;
-  loop {
-    i -= 1;
-    buf[i] = b'0' + (n % 10) as u8;
-    n /= 10;
-    if n == 0 {
-      break;
-    }
+#[cfg(feature = "json")]
+fn ser_bidi_args<S: serde::Serializer>(args: &[LogValue], ser: S) -> Result<S::Ok, S::Error> {
+  use serde::ser::SerializeSeq as _;
+  let mut seq = ser.serialize_seq(Some(args.len()))?;
+  for v in args {
+    seq.serialize_element(&BidiVal(v))?;
   }
-  let _ = out.write_str(std::str::from_utf8(&buf[i..]).unwrap_or_default());
+  seq.end()
+}
+#[cfg(feature = "json")]
+fn ser_bidi_bindings<S: serde::Serializer>(bindings: &Bindings, ser: S) -> Result<S::Ok, S::Error> {
+  use serde::ser::SerializeMap as _;
+  let mut map = ser.serialize_map(Some(bindings.len()))?;
+  for (k, v) in bindings.iter() {
+    map.serialize_entry(&escape_bidi(k), &BidiVal(v))?;
+  }
+  map.end()
+}
+#[cfg(feature = "json")]
+#[derive(Serialize)]
+struct JsonMessage<'a> {
+  sn: u64,
+  ts: u64,
+  #[serde(serialize_with = "ser_bidi_str")]
+  name: &'a str,
+  #[serde(rename = "type")]
+  kind: LoggerType,
+  level: u8,
+  #[serde(serialize_with = "ser_bidi_args")]
+  args: &'a [LogValue],
+  #[serde(serialize_with = "ser_bidi_bindings")]
+  bindings: &'a Bindings,
 }
 fn write_val(out: &mut impl fmt::Write, v: &LogValue) {
   match v {
     LogValue::String(s) => push_sanitized(out, s),
-    LogValue::Int(n) => {
-      if *n < 0 {
-        let _ = out.write_char('-');
-      }
-      write_u64(out, n.unsigned_abs());
-    }
-    LogValue::Uint(n) => write_u64(out, *n),
-    LogValue::Float(n) => {
-      let _ = write!(out, "{n}");
-    }
-    LogValue::Bool(b) => {
-      let _ = out.write_str(if *b { "true" } else { "false" });
-    }
-    LogValue::Null => {
-      let _ = out.write_str("null");
+    other => {
+      let _ = write!(out, "{other}");
     }
   }
 }
 fn write_pretty(out: &mut impl fmt::Write, msg: &Message, timestamps: bool, ansi: bool) {
   if timestamps {
     let day_ms = (msg.ts % 86_400_000) as u32;
-    let secs = day_ms / 1_000;
-    let ms = day_ms % 1_000;
-    let h = secs / 3_600;
-    let rem = secs % 3_600;
-    let m = rem / 60;
-    let s = rem % 60;
-    let ts_buf = [
-      b'0' + (h / 10) as u8,
-      b'0' + (h % 10) as u8,
-      b':',
-      b'0' + (m / 10) as u8,
-      b'0' + (m % 10) as u8,
-      b':',
-      b'0' + (s / 10) as u8,
-      b'0' + (s % 10) as u8,
-      b'.',
-      b'0' + (ms / 100) as u8,
-      b'0' + ((ms / 10) % 10) as u8,
-      b'0' + (ms % 10) as u8,
-      b' ',
-    ];
-    let ts = std::str::from_utf8(&ts_buf).unwrap_or_default();
-    if ansi {
-      let _ = out.write_str("\x1b[2m");
-      let _ = out.write_str(&ts[..12]);
-      let _ = out.write_str("\x1b[0m ");
-    } else {
-      let _ = out.write_str(ts);
-    }
+    let (secs, ms) = (day_ms / 1_000, day_ms % 1_000);
+    let (h, m, s) = (secs / 3_600, (secs % 3_600) / 60, secs % 60);
+    let _ = if ansi { write!(out, "\x1b[2m{h:02}:{m:02}:{s:02}.{ms:03}\x1b[0m ") } else { write!(out, "{h:02}:{m:02}:{s:02}.{ms:03} ") };
   }
   let _ = out.write_str(msg.kind.pretty_badge(ansi));
   push_sanitized(out, &msg.name);
@@ -1023,30 +889,16 @@ impl fmt::Write for Utf8Buf<'_> {
 }
 struct EncodeScratch {
   buf: Vec<u8>,
-  #[cfg(feature = "json")]
-  json: std::cell::RefCell<String>,
 }
 impl EncodeScratch {
   fn new(cap: usize) -> Self {
-    Self {
-      buf: Vec::with_capacity(cap),
-      #[cfg(feature = "json")]
-      json: std::cell::RefCell::new(String::new()),
-    }
+    Self { buf: Vec::with_capacity(cap) }
   }
   #[cfg(not(target_arch = "wasm32"))]
   fn maybe_shrink(&mut self, max_retain: usize) {
     if self.buf.capacity() > max_retain {
       self.buf.clear();
       self.buf.shrink_to(4096);
-    }
-    #[cfg(feature = "json")]
-    {
-      let json = self.json.get_mut();
-      if json.capacity() > max_retain {
-        json.clear();
-        json.shrink_to(4096);
-      }
     }
   }
 }
@@ -1076,7 +928,8 @@ fn encode_validated_record_into(opts: FormatOptions, msg: &Message, scratch: &mu
     }
     #[cfg(feature = "json")]
     OutputFormat::Json => {
-      serde_json::to_writer(&mut scratch.buf, &json_wire::JsonMessage::new(msg, &scratch.json)).map_err(|e| {
+      let wire = JsonMessage { sn: msg.sn, ts: msg.ts, name: &msg.name, kind: msg.kind, level: msg.level, args: &msg.args, bindings: &msg.bindings };
+      serde_json::to_writer(&mut scratch.buf, &wire).map_err(|e| {
         scratch.buf.clear();
         e.to_string()
       })?;
@@ -1290,9 +1143,62 @@ mod native {
       )
     })
   }
+  fn validate_for_slot(format: OutputFormat, msg: &Message, last_error: &ErrorSlot) -> Result<(), String> {
+    validate_record_format(format, msg).inspect_err(|err| last_error.set(Some(err.clone())))
+  }
+  struct LazyWorker<S> {
+    thread_name: &'static str,
+    label: &'static str,
+    init: Mutex<Option<S>>,
+    worker: OnceLock<Result<WorkerHandle<()>, String>>,
+  }
+  impl<S: Send + 'static> LazyWorker<S> {
+    fn new(thread_name: &'static str, label: &'static str, state: S) -> Self {
+      Self { thread_name, label, init: Mutex::new(Some(state)), worker: OnceLock::new() }
+    }
+    fn write_record<W, F>(&self, msg: &Arc<Message>, opts: FormatOptions, last_error: &Arc<ErrorSlot>, mut on_write: W, mut on_flush: F) -> Result<(), String>
+    where
+      W: FnMut(&mut S, &mut bool, &Arc<Message>, &[u8]) -> Result<(), String> + Send + 'static,
+      F: FnMut(&mut S) -> io::Result<()> + Send + 'static,
+    {
+      validate_for_slot(opts.format, msg, last_error)?;
+      let worker = self.worker.get_or_init(|| {
+        let state = lock(&self.init).take().ok_or_else(|| format!("{} state unavailable", self.label))?;
+        let (w_slot, f_slot) = (Arc::clone(last_error), Arc::clone(last_error));
+        WorkerHandle::spawn_sink(
+          self.thread_name,
+          DEFAULT_QUEUE_CAPACITY,
+          (state, false),
+          move |(state, dirty), msg, opts, (), scratch| {
+            let res = encode_validated_record_into(opts, &msg, scratch).and_then(|()| on_write(state, dirty, &msg, &scratch.buf));
+            w_slot.set(res.err());
+          },
+          move |(state, dirty), explicit| {
+            if explicit || *dirty {
+              *dirty = false;
+              if let Err(e) = on_flush(state) {
+                f_slot.set(Some(e.to_string()));
+              }
+            }
+          },
+        )
+      });
+      send_record(worker, msg, opts, (), last_error, self.label)
+    }
+    fn flush(&self) {
+      if let Some(Ok(w)) = self.worker.get() {
+        w.flush_blocking();
+      }
+    }
+    fn shutdown(&self) {
+      if let Some(Ok(w)) = self.worker.get() {
+        w.shutdown_blocking();
+      }
+    }
+  }
   enum ConsoleBackendInner {
     Stdio { wrote: AtomicBool },
-    Custom { state: OnceLock<Result<WorkerHandle<()>, String>>, init: Mutex<Option<Box<dyn Write + Send>>> },
+    Custom(LazyWorker<Box<dyn Write + Send>>),
   }
   pub(super) struct ConsoleBackend(ConsoleBackendInner);
   impl ConsoleBackend {
@@ -1300,45 +1206,28 @@ mod native {
       Self(ConsoleBackendInner::Stdio { wrote: AtomicBool::new(false) })
     }
     pub(super) fn custom(writer: Box<dyn Write + Send>) -> Self {
-      Self(ConsoleBackendInner::Custom { state: OnceLock::new(), init: Mutex::new(Some(writer)) })
+      Self(ConsoleBackendInner::Custom(LazyWorker::new("cordis-writer", "console exporter", writer)))
     }
     pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
-      if let Err(err) = validate_record_format(opts.format, msg) {
-        last_error.set(Some(err.clone()));
-        return Err(err);
-      }
       match &self.0 {
         ConsoleBackendInner::Stdio { wrote } => {
+          validate_for_slot(opts.format, msg, last_error)?;
           if !wrote.load(Ordering::Relaxed) {
             wrote.store(true, Ordering::Release);
           }
           send_record(stdio_worker(), msg, opts, Arc::clone(last_error), last_error, "console exporter")
         }
-        ConsoleBackendInner::Custom { state, init } => {
-          let worker = state.get_or_init(|| {
-            let writer = lock(init).take().ok_or_else(|| "console writer unavailable".to_owned())?;
-            let (w_slot, f_slot) = (Arc::clone(last_error), Arc::clone(last_error));
-            WorkerHandle::spawn_sink(
-              "cordis-writer",
-              DEFAULT_QUEUE_CAPACITY,
-              (writer, false),
-              move |(writer, dirty), msg, opts, (), scratch| {
-                let res = encode_validated_record_into(opts, &msg, scratch).and_then(|()| writer.write_all(&scratch.buf).map_err(|e| e.to_string()));
-                *dirty = res.is_ok();
-                w_slot.set(res.err());
-              },
-              move |(writer, dirty), explicit| {
-                if explicit || *dirty {
-                  *dirty = false;
-                  if let Err(e) = writer.flush() {
-                    f_slot.set(Some(e.to_string()));
-                  }
-                }
-              },
-            )
-          });
-          send_record(worker, msg, opts, (), last_error, "console exporter")
-        }
+        ConsoleBackendInner::Custom(worker) => worker.write_record(
+          msg,
+          opts,
+          last_error,
+          |writer, dirty, _, buf| {
+            let res = writer.write_all(buf).map_err(|e| e.to_string());
+            *dirty = res.is_ok();
+            res
+          },
+          |writer| writer.flush(),
+        ),
       }
     }
     pub(super) fn flush(&self) {
@@ -1350,21 +1239,13 @@ mod native {
             w.flush_blocking();
           }
         }
-        ConsoleBackendInner::Custom { state, .. } => {
-          if let Some(Ok(w)) = state.get() {
-            w.flush_blocking();
-          }
-        }
+        ConsoleBackendInner::Custom(worker) => worker.flush(),
       }
     }
     pub(super) fn shutdown(&self) {
       match &self.0 {
         ConsoleBackendInner::Stdio { .. } => self.flush(),
-        ConsoleBackendInner::Custom { state, .. } => {
-          if let Some(Ok(w)) = state.get() {
-            w.shutdown_blocking();
-          }
-        }
+        ConsoleBackendInner::Custom(worker) => worker.shutdown(),
       }
     }
   }
@@ -1519,8 +1400,7 @@ mod native {
     config: ExporterConfig,
     rotation: RotationPolicy,
     max_files: Option<usize>,
-    init_state: Mutex<Option<FileState>>,
-    worker: OnceLock<Result<WorkerHandle<()>, String>>,
+    worker: LazyWorker<FileState>,
     last_error: Arc<ErrorSlot>,
   }
   impl FileExporter {
@@ -1529,93 +1409,66 @@ mod native {
         return Err(invalid("rotation size and max_files must be greater than 0"));
       }
       let state = FileState::open_new(&config.path)?;
-      Ok(Self { config: config.exporter, rotation: config.rotation, max_files: config.max_files, init_state: Mutex::new(Some(state)), worker: OnceLock::new(), last_error: Arc::default() })
+      Ok(Self { config: config.exporter, rotation: config.rotation, max_files: config.max_files, worker: LazyWorker::new("cordis-file", "file exporter", state), last_error: Arc::default() })
     }
     pub fn last_error(&self) -> Option<String> {
       self.last_error.get()
     }
-    fn worker(&self) -> &Result<WorkerHandle<()>, String> {
-      self.worker.get_or_init(|| {
-        let state = lock(&self.init_state).take().ok_or_else(|| "file state unavailable".to_owned())?;
-        let (rotation, max_files, w_slot, f_slot) = (self.rotation, self.max_files, Arc::clone(&self.last_error), Arc::clone(&self.last_error));
-        WorkerHandle::spawn_sink(
-          "cordis-file",
-          DEFAULT_QUEUE_CAPACITY,
-          (state, false),
-          move |(state, dirty), msg, opts, (), scratch| {
-            let res = encode_validated_record_into(opts, &msg, scratch).and_then(|()| {
-              let bytes = &scratch.buf;
-              let rec_len = bytes.len() as u64;
-              let (rotate, msg_day) = match rotation {
-                RotationPolicy::None => (false, 0),
-                RotationPolicy::Daily => {
-                  let d = msg.ts / DAY_MS;
-                  (state.day_crossed(d), d)
-                }
-                RotationPolicy::Size(l) => {
-                  let r = state.size > 0 && state.size.saturating_add(rec_len) > l;
-                  (r, if r { msg.ts / DAY_MS } else { 0 })
-                }
-                RotationPolicy::DailyOrSize(l) => {
-                  let d = msg.ts / DAY_MS;
-                  (state.day_crossed(d) || (state.size > 0 && state.size.saturating_add(rec_len) > l), d)
-                }
-              };
-              let prune_limit = if rotate {
-                let archive_day = state.day.unwrap_or(msg_day);
-                state.rotate(archive_day, msg_day).map_err(|e| e.to_string())?;
-                *dirty = false;
-                max_files
-              } else {
-                None
-              };
-              if state.file.is_none() {
-                state.open_in_dir(None).map_err(|e| e.to_string())?;
-              }
-              if let Some(file) = state.file.as_mut() {
-                file.write_all(bytes).map_err(|e| {
-                  let _ = file.flush();
-                  e.to_string()
-                })?;
-                state.size = state.size.saturating_add(rec_len);
-                *dirty = true;
-              }
-              if let Some(limit) = prune_limit {
-                prune_archives(&state.dir, &state.file_name_str, limit).map_err(|e| e.to_string())?;
-              }
-              Ok(())
-            });
-            w_slot.set(res.err());
-          },
-          move |(state, dirty), explicit| {
-            if explicit || *dirty {
-              *dirty = false;
-              if let Some(f) = state.file.as_mut()
-                && let Err(e) = f.flush()
-              {
-                f_slot.set(Some(e.to_string()));
-              }
-            }
-          },
-        )
-      })
-    }
     fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
-      if let Err(err) = validate_record_format(opts.format, msg) {
-        self.last_error.set(Some(err.clone()));
-        return Err(err);
-      }
-      send_record(self.worker(), msg, opts, (), &self.last_error, "file exporter")
+      let (rotation, max_files) = (self.rotation, self.max_files);
+      self.worker.write_record(
+        msg,
+        opts,
+        &self.last_error,
+        move |state, dirty, msg, bytes| {
+          let rec_len = bytes.len() as u64;
+          let (rotate, msg_day) = match rotation {
+            RotationPolicy::None => (false, 0),
+            RotationPolicy::Daily => {
+              let d = msg.ts / DAY_MS;
+              (state.day_crossed(d), d)
+            }
+            RotationPolicy::Size(l) => {
+              let r = state.size > 0 && state.size.saturating_add(rec_len) > l;
+              (r, if r { msg.ts / DAY_MS } else { 0 })
+            }
+            RotationPolicy::DailyOrSize(l) => {
+              let d = msg.ts / DAY_MS;
+              (state.day_crossed(d) || (state.size > 0 && state.size.saturating_add(rec_len) > l), d)
+            }
+          };
+          let prune_limit = if rotate {
+            let archive_day = state.day.unwrap_or(msg_day);
+            state.rotate(archive_day, msg_day).map_err(|e| e.to_string())?;
+            *dirty = false;
+            max_files
+          } else {
+            None
+          };
+          if state.file.is_none() {
+            state.open_in_dir(None).map_err(|e| e.to_string())?;
+          }
+          if let Some(file) = state.file.as_mut() {
+            file.write_all(bytes).map_err(|e| {
+              let _ = file.flush();
+              e.to_string()
+            })?;
+            state.size = state.size.saturating_add(rec_len);
+            *dirty = true;
+          }
+          if let Some(limit) = prune_limit {
+            prune_archives(&state.dir, &state.file_name_str, limit).map_err(|e| e.to_string())?;
+          }
+          Ok(())
+        },
+        |state| state.file.as_mut().map_or(Ok(()), BufWriter::flush),
+      )
     }
     fn flush_sink(&self) {
-      if let Some(Ok(w)) = self.worker.get() {
-        w.flush_blocking();
-      }
+      self.worker.flush();
     }
     fn shutdown_sink(&self) {
-      if let Some(Ok(w)) = self.worker.get() {
-        w.shutdown_blocking();
-      }
+      self.worker.shutdown();
     }
   }
   impl_sink_exporter!(FileExporter);

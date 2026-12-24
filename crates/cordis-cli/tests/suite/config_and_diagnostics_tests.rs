@@ -2668,5 +2668,81 @@ mod diagnostics {
       assert!(load_secret_key(&bad_env_path).unwrap_err().contains("unsupported secret key version 99"));
       assert!(load_secret_key_async(&bad_env_path).await.unwrap_err().contains("unsupported secret key version 99"));
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn env_watcher_ignores_nested_env_files_and_directory_events() {
+      use cordis_cli::runtime::worker::matches_env_watch_path;
+      use std::collections::HashSet;
+      use std::sync::Arc;
+      use std::sync::atomic::{AtomicUsize, Ordering};
+      use std::time::Duration;
+
+      let watched: HashSet<String> = [".env".to_owned(), ".env.local".to_owned()].into_iter().collect();
+      assert!(matches_env_watch_path(&watched, ".env", false));
+      assert!(matches_env_watch_path(&watched, ".env.local", false));
+      assert!(!matches_env_watch_path(&watched, ".env", true), "directory events must never trigger env reload");
+      assert!(!matches_env_watch_path(&watched, "sub/.env", false), "nested sub/.env must not trigger env reload");
+      assert!(!matches_env_watch_path(&watched, "a/b/.env.local", false), "deeply nested env file must not trigger env reload");
+      assert!(!matches_env_watch_path(&watched, "sub\\.env", false), "backslash nested env path must not trigger env reload");
+      assert!(!matches_env_watch_path(&watched, ".env.other", false));
+
+      let dir = TempDir::new("env-watch-nested-regression");
+      let cfg_path = dir.path().join("cordis.yml");
+      let root_env = dir.path().join(".env");
+      let nested_dir = dir.path().join("sub");
+      std::fs::create_dir_all(&nested_dir).unwrap();
+      let nested_env = nested_dir.join(".env");
+
+      std::fs::write(&root_env, "CORDIS__ENV_SVC__MODE=initial-mode\n").unwrap();
+      std::fs::write(&nested_env, "CORDIS__ENV_SVC__MODE=nested-initial\n").unwrap();
+      std::fs::write(&cfg_path, "- id: env_svc\n  name: \"@cordisjs/env\"\n  config:\n    mode: fallback-mode\n").unwrap();
+
+      let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into_owned(), watch: true, ..WorkerConfig::default() };
+      let svc = build_logger(&cfg).unwrap();
+      let penv = BTreeMap::new();
+      let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot runtime");
+
+      let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::runtime::diagnostics::dump_json).collect::<Vec<_>>().join("\n");
+      assert!(tree_json(&rt).contains("initial-mode"));
+
+      let reload_notify = Arc::new(tokio::sync::Notify::new());
+      let reload_hits = Arc::new(AtomicUsize::new(0));
+      let (notify_c, hits_c) = (Arc::clone(&reload_notify), Arc::clone(&reload_hits));
+      let _sub = rt
+        .ctx()
+        .events()
+        .on::<cordis_core::ServiceEvent, _>(
+          move |_| {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            notify_c.notify_one();
+            Ok(())
+          },
+          cordis_core::EventOptions::default(),
+        )
+        .expect("subscribe to service events");
+
+      // Writing a nested sub/.env file must not trigger a reload.
+      std::fs::write(&nested_env, "CORDIS__ENV_SVC__MODE=nested-updated\n").unwrap();
+      assert!(tree_json(&rt).contains("initial-mode"), "nested sub/.env write must not change effective config");
+
+      // Editing the watched direct-child .env file must still trigger a reload.
+      std::fs::write(&root_env, "CORDIS__ENV_SVC__MODE=direct-reloaded\n").unwrap();
+      let reloaded = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+          let notified = reload_notify.notified();
+          tokio::pin!(notified);
+          notified.as_mut().enable();
+          if tree_json(&rt).contains("direct-reloaded") {
+            return true;
+          }
+          notified.await;
+        }
+      })
+      .await
+      .unwrap_or(false);
+      assert!(reloaded, "expected direct-child .env edit to trigger reload, got: {}", tree_json(&rt));
+      assert!(reload_hits.load(Ordering::SeqCst) >= 1);
+      rt.shutdown().await;
+    }
   }
 }

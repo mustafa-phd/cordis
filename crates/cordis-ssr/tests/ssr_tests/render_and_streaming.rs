@@ -278,7 +278,7 @@ fn head_collector_depth_bounds_and_deep_nesting() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn render_head_async_order_and_timeout_isolation() {
   let mut head = RenderHead::new();
   head
@@ -1092,7 +1092,7 @@ async fn in_order_streaming_nested_and_concurrent_siblings() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn error_boundaries_and_timeouts_across_modes() {
   // Default fallback & Debug formatting
   let default_opts = RenderOptions::default();
@@ -1131,10 +1131,18 @@ async fn error_boundaries_and_timeouts_across_modes() {
   assert_eq!(next_err(&mut es).await, SsrError::Deferred("first-error".into()));
   assert!(es.next().await.is_none());
 
-  // Timeouts: boundary & cumulative render_timeout in buffered, OOO, InOrder
+  // Timeouts: boundary & cumulative render_timeout in buffered, OOO, InOrder (driven by paused virtual clock)
   let make_stalled = || doc(Vec::<Html>::new(), [suspense("loading", async { std::future::pending::<Html>().await })]);
   let bto = opts(StreamingMode::OutOfOrder, ErrorMode::Fallback, Some(Duration::from_millis(25)), Some(Duration::from_secs(5)));
-  assert!(render_to_string_with_options(make_stalled(), &bto).await.unwrap().contains(FALLBACK));
+  let bto_handle = tokio::spawn({
+    let bto = bto.clone();
+    async move { render_to_string_with_options(make_stalled(), &bto).await }
+  });
+  tokio::task::yield_now().await;
+  tokio::time::advance(Duration::from_millis(24)).await;
+  assert!(!bto_handle.is_finished(), "boundary timeout must not fire before 25ms virtual time");
+  tokio::time::advance(Duration::from_millis(1)).await;
+  assert!(bto_handle.await.unwrap().unwrap().contains(FALLBACK));
   assert!(matches!(render_to_string_with_options(make_stalled(), &bto.clone().with_error_mode(ErrorMode::Strict)).await, Err(SsrError::Timeout(_))));
   let rto_fb = collect_stream_str(make_stalled(), Some(opts(StreamingMode::OutOfOrder, ErrorMode::Fallback, Some(Duration::from_secs(10)), Some(Duration::from_millis(30))))).await;
   assert!(rto_fb.contains(FALLBACK) && rto_fb.ends_with("</body></html>"));
@@ -1163,7 +1171,7 @@ async fn error_boundaries_and_timeouts_across_modes() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn custom_error_fallbacks_and_strict_bypass_across_modes() {
   // Custom global + per-boundary error_fallback across all modes, XSS escaping, and Strict bypass
   let make_pb_page = || {
@@ -1262,7 +1270,7 @@ async fn deferred_head_waves_dedupe_and_chunk_ordering() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn head_suspense_overrides_errors_and_timeouts() {
   // Suspense inside <head> + body Html::Head override, nested in <title>, errors & timeouts
   let make_head_susp = || {
@@ -2797,4 +2805,72 @@ async fn late_hoisted_head_suspense_in_order_and_ooo_dedup() {
   assert!(!ooo_out.contains("Duplicate OOO Title"), "nested OOO head slot must dedupe title: {ooo_out}");
   assert!(!ooo_out.contains("duplicate-ooo-desc"), "nested OOO head slot must dedupe meta description: {ooo_out}");
   assert!(ooo_out.contains("name=\"keywords\" content=\"unique-ooo\""), "unique nested OOO head tag must be preserved: {ooo_out}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn in_order_and_ooo_head_assembly_large_body_suspense_and_limits() {
+  let large = "x".repeat(64 * 1024);
+
+  // 1. Identical HTML across buffered, InOrder, and OutOfOrder with <head>, hoisted head tags, islands, and large body
+  let make_static_doc = || {
+    doc(
+      [title("Perf Head"), stylesheet("/app.css")],
+      [
+        Html::Head(vec![meta("description", "desc"), stylesheet("/app.css"), stylesheet("/extra.css")]),
+        h("main").child(h("p").text(large.clone())).child(make_island("Widget", Some(ClientDirective::Load))),
+      ],
+    )
+  };
+  let base_opts = RenderOptions::new().with_nonce("n1");
+  let buffered = render_to_string_with_options(make_static_doc(), &base_opts).await.unwrap();
+  let io_streamed = collect_stream_str(make_static_doc(), Some(base_opts.clone().with_streaming_mode(StreamingMode::InOrder))).await;
+  let ooo_streamed = collect_stream_str(make_static_doc(), Some(base_opts.clone().with_streaming_mode(StreamingMode::OutOfOrder))).await;
+  assert_eq!(buffered, io_streamed);
+  assert_eq!(buffered, ooo_streamed);
+  assert!(buffered.starts_with("<!doctype html><html lang=\"en\"><head><title>Perf Head</title><link rel=\"stylesheet\" href=\"/app.css\"><meta name=\"description\" content=\"desc\"><link rel=\"stylesheet\" href=\"/extra.css\"></head><body>"));
+  assert!(buffered.contains(&large));
+  assert!(buffered.contains(ISLAND_RUNTIME_MARKER));
+
+  // 2. Suspense immediately after <head> (empty body before flush) + large resolved body
+  let make_suspense_doc = || {
+    let payload = large.clone();
+    doc([title("Susp")], [suspense("loading", async move { fragment([Html::Head(vec![meta("late", "1")]), h("section").text(payload)]) })])
+  };
+  let susp_buf = render_to_string_with_options(make_suspense_doc(), &base_opts).await.unwrap();
+  assert!(susp_buf.contains("<head><title>Susp</title><meta name=\"late\" content=\"1\"></head><body><section>"));
+  assert!(susp_buf.contains(&large));
+
+  let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+  let gated_payload = large.clone();
+  let gated_doc = doc(
+    [title("SuspStream")],
+    [suspense("loading", async move {
+      let _ = rx.await;
+      h("section").text(gated_payload)
+    })],
+  );
+  let mut io_s = render_stream_with_options(gated_doc, base_opts.clone().with_streaming_mode(StreamingMode::InOrder));
+  let head_chunk = io_s.next().await.expect("head chunk").unwrap();
+  assert_eq!(head_chunk, "<!doctype html><html lang=\"en\"><head><title>SuspStream</title></head><body>");
+  tx.send(()).unwrap();
+  let mut rest = String::new();
+  while let Some(c) = io_s.next().await {
+    rest.push_str(&c.unwrap());
+  }
+  assert_eq!(format!("{head_chunk}{rest}"), format!("<!doctype html><html lang=\"en\"><head><title>SuspStream</title></head><body><section>{large}</section></body></html>"));
+
+  // 3. Multiple <head> tags before flush preserve exact closing tag order across buffered, InOrder, and OutOfOrder
+  let make_multi_head = || fragment([raw("<!doctype html><html>"), h("head").child(title("T1")), h("head").child(meta("k", "v")), h("body").child(h("p").text("ok")), raw("</html>")]);
+  let mh_buf = render_to_string_with_options(make_multi_head(), &base_opts).await.unwrap();
+  let mh_io = collect_stream_str(make_multi_head(), Some(base_opts.clone().with_streaming_mode(StreamingMode::InOrder))).await;
+  let mh_ooo = collect_stream_str(make_multi_head(), Some(base_opts.clone().with_streaming_mode(StreamingMode::OutOfOrder))).await;
+  assert_eq!(mh_buf, mh_io);
+  assert_eq!(mh_buf, mh_ooo);
+
+  // 4. max_output_bytes accounts for deferred </head> closing tag in InOrder
+  let small_doc = || doc([title("A")], [h("p").text("body")]);
+  let exact = render_to_string_with_options(small_doc(), &base_opts).await.unwrap();
+  assert!(render_to_string_with_options(small_doc(), &base_opts.clone().with_max_output_bytes(Some(exact.len()))).await.is_ok());
+  assert!(matches!(render_to_string_with_options(small_doc(), &base_opts.clone().with_max_output_bytes(Some(exact.len() - 1))).await, Err(SsrError::Limit(_))));
 }

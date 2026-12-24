@@ -111,17 +111,22 @@ Outbound HTTP client with SSRF protection, redirect validation, and bounded stre
 
 ### 3.4 `fs` (`SERVICE_FS = "fs"`)
 
-Path-confined virtual filesystem (subject to per-plugin `fs_root` capability; file reads and writes are bounded by `max_payload_bytes`).
+Path-confined virtual filesystem (subject to per-plugin `fs_root` capability; single-call file reads and writes are bounded by `max_payload_bytes`, while `read_file_range` and `write_stream_*` support bounded chunked transfers above `max_payload_bytes`).
 
-| Method       | Request Struct                                                 | Response Struct                                                                                                                             |
-| ------------ | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `read_file`  | `ReadFileRequest { path: String }`                             | `ReadFileResponse { data: Vec<u8> }`                                                                                                        |
-| `write_file` | `WriteFileRequest { path: String, data: Vec<u8> }`             | `()` (0 bytes)                                                                                                                              |
-| `stat`       | `StatRequest { path: String }`                                 | `Stats { entry_type: EntryType, size: u64, mtime_ms: i64, mode: Option<u32>, ino: Option<u64>, dev: Option<u64>, version: Option<String> }` |
-| `read_dir`   | `ReadDirRequest { path: String }`                              | `ReadDirResponse { entries: Vec<DirEntry> }`                                                                                                |
-| `mkdir`      | `MkdirRequest { path: String, recursive: bool }`               | `()` (0 bytes)                                                                                                                              |
-| `remove`     | `RemoveRequest { path: String, recursive: bool, force: bool }` | `()` (0 bytes)                                                                                                                              |
-| `rename`     | `RenameRequest { from: String, to: String }`                   | `()` (0 bytes)                                                                                                                              |
+| Method               | Request Struct                                                       | Response Struct                                                                                                                             |
+| -------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read_file`          | `ReadFileRequest { path: String }`                                   | `ReadFileResponse { data: Vec<u8> }`                                                                                                        |
+| `read_file_range`    | `ReadFileRangeRequest { path: String, offset: u64, length: u32 }`    | `ReadFileRangeResponse { data: Vec<u8>, eof: bool }`                                                                                        |
+| `write_file`         | `WriteFileRequest { path: String, data: Vec<u8> }`                   | `()` (0 bytes)                                                                                                                              |
+| `write_stream_open`  | `WriteStreamOpenRequest { path: String }`                            | `WriteStreamOpenResponse { stream_id: u64 }`                                                                                                |
+| `write_stream_chunk` | `WriteStreamChunkRequest { stream_id: u64, chunk: Vec<u8> }`         | `WriteStreamChunkResponse { written: u32 }`                                                                                                 |
+| `write_stream_finish`| `WriteStreamFinishRequest { stream_id: u64 }`                        | `()` (0 bytes)                                                                                                                              |
+| `write_stream_abort` | `WriteStreamAbortRequest { stream_id: u64 }`                         | `WriteStreamAbortResponse { aborted: bool }`                                                                                                |
+| `stat`               | `StatRequest { path: String }`                                       | `Stats { entry_type: EntryType, size: u64, mtime_ms: i64, mode: Option<u32>, ino: Option<u64>, dev: Option<u64>, version: Option<String> }` |
+| `read_dir`           | `ReadDirRequest { path: String }`                                    | `ReadDirResponse { entries: Vec<DirEntry> }`                                                                                                |
+| `mkdir`              | `MkdirRequest { path: String, recursive: bool }`                     | `()` (0 bytes)                                                                                                                              |
+| `remove`             | `RemoveRequest { path: String, recursive: bool, force: bool }`       | `()` (0 bytes)                                                                                                                              |
+| `rename`             | `RenameRequest { from: String, to: String }`                         | `()` (0 bytes)                                                                                                                              |
 
 Supporting types and watch events (`guest.on-event`):
 
@@ -178,22 +183,32 @@ Supporting enums and structs:
 
 ### 3.8 `server` (`SERVICE_SERVER = "server"`)
 
-HTTP server route registration (subject to `max_routes_per_plugin`, default `64`, and `max_payload_bytes`).
+HTTP server route registration and inbound request-body streaming (subject to `max_routes_per_plugin`, default `64`, `max_open_http_streams`, default `16`, `max_inbound_stream_bytes`, default `64 MiB`, and `max_payload_bytes`).
 
-| Method                     | Request Struct                                                              | Response Struct                             |
-| -------------------------- | --------------------------------------------------------------------------- | ------------------------------------------- |
-| `register_route`           | `RegisterRouteRequest { method: String, path: String, event_name: String }` | `RegisterRouteResponse { route_id: u64 }`   |
-| `register_streaming_route` | `RegisterRouteRequest { method: String, path: String, event_name: String }` | `RegisterRouteResponse { route_id: u64 }`   |
-| `unregister_route`         | `UnregisterRouteRequest { route_id: u64 }`                                  | `UnregisterRouteResponse { removed: bool }` |
+| Method                             | Request Struct                                                              | Response Struct                                            |
+| ---------------------------------- | --------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `register_route`                   | `RegisterRouteRequest { method: String, path: String, event_name: String }` | `RegisterRouteResponse { route_id: u64 }`                  |
+| `register_streaming_route`         | `RegisterRouteRequest { method: String, path: String, event_name: String }` | `RegisterRouteResponse { route_id: u64 }`                  |
+| `register_inbound_streaming_route` | `RegisterRouteRequest { method: String, path: String, event_name: String }` | `RegisterRouteResponse { route_id: u64 }`                  |
+| `register_duplex_streaming_route`  | `RegisterRouteRequest { method: String, path: String, event_name: String }` | `RegisterRouteResponse { route_id: u64 }`                  |
+| `unregister_route`                 | `UnregisterRouteRequest { route_id: u64 }`                                  | `UnregisterRouteResponse { removed: bool }`                |
+| `request_body_read`                | `HttpRequestBodyReadRequest { stream_id: u64, max_bytes: Option<u32> }`     | `HttpRequestBodyReadResponse { chunk: Vec<u8>, eof: bool }` |
+| `request_body_close`               | `HttpRequestBodyCloseRequest { stream_id: u64 }`                            | `HttpRequestBodyCloseResponse { closed: bool }`            |
 
 Host-to-guest callbacks (`guest.on-call("server", method, payload)`):
 
 - **Buffered route (`method = event_name`)**:
   - Request: `HttpRequestEnvelope { method: String, url: String, path: String, query: Vec<(String, String)>, headers: Vec<(String, String)>, params: BTreeMap<String, String>, body: Vec<u8> }`
   - Response: `HttpResponseEnvelope { status: u16, status_text: String, headers: Vec<(String, String)>, body: Vec<u8> }`
-- **Streaming route (`method = event_name`)**:
+- **Outbound streaming route (`method = event_name`)**:
   - Request: `HttpRequestEnvelope`
   - Response: `HttpStreamRouteResponse { status: u16, status_text: String, headers: Vec<(String, String)>, stream_id: u64, initial_chunk: Vec<u8>, eof: bool }`
+- **Inbound streaming route (`method = event_name`)**:
+  - Request: `HttpStreamingRequestEnvelope { method: String, url: String, path: String, query: Vec<(String, String)>, headers: Vec<(String, String)>, params: BTreeMap<String, String>, body_stream_id: u64 }` (guest pulls body chunks via `host.call("server", "request_body_read", ...)` and closes early via `host.call("server", "request_body_close", ...)`)
+  - Response: `HttpResponseEnvelope`
+- **Duplex streaming route (`method = event_name`)**:
+  - Request: `HttpStreamingRequestEnvelope`
+  - Response: `HttpStreamRouteResponse`
 - **Streaming chunk pull (`method = "stream_chunk"`)**:
   - Request: `HttpStreamChunkRequest { stream_id: u64, max_bytes: Option<u32> }`
   - Response: `HttpStreamChunkResponse { chunk: Vec<u8>, eof: bool }`

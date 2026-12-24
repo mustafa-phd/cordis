@@ -1138,3 +1138,128 @@ fn dx_helpers_plugin_macros_responses_timers_kv_and_http() {
   .unwrap();
   assert_eq!(http_out, ("hello-text".into(), 123, b"deleted".to_vec(), b"zero-alloc-slice".to_vec()));
 }
+
+#[test]
+fn http_router_wrap_enforces_middleware_on_inbound_and_duplex_streams() {
+  use cordis_package_sdk::services::server::{HttpRequestBodyCloseRequest, HttpRequestBodyCloseResponse, HttpRequestBodyReadRequest, HttpRequestBodyReadResponse};
+
+  let _guard = ResetGuard::new();
+
+  let calls = Arc::new(Mutex::new(Vec::<(String, u64)>::new()));
+  let calls_c = Arc::clone(&calls);
+  let handler_hits = Arc::new(AtomicUsize::new(0));
+  let h_in = Arc::clone(&handler_hits);
+  let h_dup = Arc::clone(&handler_hits);
+  let h_merged = Arc::clone(&handler_hits);
+
+  let child = HttpRouter::new()
+    .inbound_stream_route("POST", "/in", move |mut req| {
+      h_in.fetch_add(1, Ordering::SeqCst);
+      let outer = req.header("x-outer").unwrap_or("").to_string();
+      let child = req.header("x-child").unwrap_or("").to_string();
+      let sid = req.body().stream_id();
+      Ok(HttpResponseEnvelope::text(format!("in:{outer}:{child}:{sid}")))
+    })
+    .duplex_stream_route("POST", "/dup", move |mut req| {
+      h_dup.fetch_add(1, Ordering::SeqCst);
+      let outer = req.header("x-outer").unwrap_or("").to_string();
+      let child = req.header("x-child").unwrap_or("").to_string();
+      let sid = req.body().stream_id();
+      Ok(HttpStreamBody::ok().initial_chunk(format!("dup:{outer}:{child}:{sid}").into_bytes()).from_chunks(vec![b"tail".to_vec()]))
+    })
+    .wrap(|mut req, next| {
+      if req.header("x-deny") == Some("child") {
+        return Ok(HttpResponseEnvelope::text("child-denied").status(403));
+      }
+      req.headers.push(("x-child".into(), "1".into()));
+      let mut res = next(req)?;
+      res.headers.push(("x-res-child".into(), "1".into()));
+      Ok(res)
+    });
+
+  let merged = HttpRouter::new()
+    .inbound_stream_route("POST", "/merged", move |mut req| {
+      h_merged.fetch_add(1, Ordering::SeqCst);
+      let outer = req.header("x-outer").unwrap_or("").to_string();
+      let merged_hdr = req.header("x-merged").unwrap_or("").to_string();
+      let sid = req.body().stream_id();
+      Ok(HttpResponseEnvelope::text(format!("merged:{outer}:{merged_hdr}:{sid}")))
+    })
+    .wrap(|mut req, next| {
+      req.headers.push(("x-merged".into(), "yes".into()));
+      let mut res = next(req)?;
+      res.headers.push(("x-res-merged".into(), "yes".into()));
+      Ok(res)
+    });
+
+  let (_, reg) = register_recording(HttpRouter::new().nest("/v1", child).merge(merged).wrap(|mut req, next| {
+    if req.header("x-deny") == Some("outer") {
+      return Ok(HttpResponseEnvelope::text("outer-denied").status(401));
+    }
+    req.headers.push(("x-outer".into(), "ok".into()));
+    let mut res = next(req)?;
+    res.headers.push(("x-res-outer".into(), "ok".into()));
+    Ok(res)
+  }));
+
+  assert_eq!((reg[0].0, reg[1].0, reg[2].0), (HttpRouteKind::InboundStreaming, HttpRouteKind::DuplexStreaming, HttpRouteKind::InboundStreaming));
+
+  let mk_env = |path: &str, sid: u64, deny: Option<&str>| HttpStreamingRequestEnvelope {
+    method: "POST".into(),
+    url: path.into(),
+    path: path.into(),
+    headers: deny.map(|d| vec![("X-Deny".into(), d.into())]).unwrap_or_default(),
+    query: Vec::new(),
+    params: BTreeMap::new(),
+    body_stream_id: sid,
+  };
+
+  with_host_call_handler(
+    move |svc, method, payload| {
+      assert_eq!(svc, SERVICE_SERVER);
+      match method {
+        "request_body_close" => {
+          let req: HttpRequestBodyCloseRequest = decode(payload).map_err(|e| e.to_string())?;
+          calls_c.lock().unwrap().push((method.into(), req.stream_id));
+          encode(&HttpRequestBodyCloseResponse { closed: true }).map_err(|e| e.to_string())
+        }
+        "request_body_read" => {
+          let req: HttpRequestBodyReadRequest = decode(payload).map_err(|e| e.to_string())?;
+          calls_c.lock().unwrap().push((method.into(), req.stream_id));
+          encode(&HttpRequestBodyReadResponse { chunk: Vec::new(), eof: true }).map_err(|e| e.to_string())
+        }
+        other => Err(format!("unexpected server method {other}")),
+      }
+    },
+    || {
+      // 1. Short-circuiting middleware rejects before handler runs and auto-closes the inbound body stream.
+      let denied_in: HttpResponseEnvelope = dispatch_typed(SERVICE_SERVER, &reg[0].3, &mk_env("/v1/in", 101, Some("outer"))).unwrap();
+      assert_eq!((denied_in.status, denied_in.body.as_slice()), (401, b"outer-denied".as_slice()));
+      let denied_dup: HttpStreamRouteResponse = dispatch_typed(SERVICE_SERVER, &reg[1].3, &mk_env("/v1/dup", 102, Some("child"))).unwrap();
+      assert_eq!((denied_dup.status, denied_dup.initial_chunk.as_slice(), denied_dup.eof), (403, b"child-denied".as_slice(), true));
+      assert_eq!(handler_hits.load(Ordering::SeqCst), 0);
+      assert_eq!(*calls.lock().unwrap(), vec![("request_body_close".to_string(), 101), ("request_body_close".to_string(), 102)]);
+      calls.lock().unwrap().clear();
+
+      // 2. Allowed requests forward mutated headers into IncomingRequest and wrap response headers.
+      let ok_in: HttpResponseEnvelope = dispatch_typed(SERVICE_SERVER, &reg[0].3, &mk_env("/v1/in", 201, None)).unwrap();
+      assert_eq!((ok_in.status, ok_in.body.as_slice()), (200, b"in:ok:1:201".as_slice()));
+      assert!(ok_in.headers.iter().any(|(k, v)| k == "x-res-child" && v == "1"));
+      assert!(ok_in.headers.iter().any(|(k, v)| k == "x-res-outer" && v == "ok"));
+
+      let ok_dup: HttpStreamRouteResponse = dispatch_typed(SERVICE_SERVER, &reg[1].3, &mk_env("/v1/dup", 202, None)).unwrap();
+      assert_eq!((ok_dup.status, ok_dup.initial_chunk.as_slice(), ok_dup.eof), (200, b"dup:ok:1:202".as_slice(), false));
+      assert!(ok_dup.headers.iter().any(|(k, v)| k == "x-res-child" && v == "1"));
+      assert!(ok_dup.headers.iter().any(|(k, v)| k == "x-res-outer" && v == "ok"));
+      let chunk = pull_chunk(ok_dup.stream_id, Some(64)).unwrap();
+      assert_eq!((chunk.chunk.as_slice(), chunk.eof), (b"tail".as_slice(), true));
+
+      // 3. Merged router enforces both its own middleware and outer wrapper middleware.
+      let ok_merged: HttpResponseEnvelope = dispatch_typed(SERVICE_SERVER, &reg[2].3, &mk_env("/merged", 203, None)).unwrap();
+      assert_eq!((ok_merged.status, ok_merged.body.as_slice()), (200, b"merged:ok:yes:203".as_slice()));
+      assert!(ok_merged.headers.iter().any(|(k, v)| k == "x-res-merged" && v == "yes"));
+      assert!(ok_merged.headers.iter().any(|(k, v)| k == "x-res-outer" && v == "ok"));
+      assert_eq!(handler_hits.load(Ordering::SeqCst), 3);
+    },
+  );
+}
