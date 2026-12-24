@@ -542,6 +542,7 @@ pub mod ledger {
         entry_hash: seq.next_element()?.ok_or_else(|| de::Error::invalid_length(4, &self))?,
       })
     }
+
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
       #[derive(Deserialize)]
       #[serde(field_identifier, rename_all = "snake_case")]
@@ -558,26 +559,38 @@ pub mod ledger {
       while let Some(field) = map.next_key::<Field>()? {
         match field {
           Field::Seq => {
-            if seq.is_some() { return Err(de::Error::duplicate_field("seq")); }
+            if seq.is_some() {
+              return Err(de::Error::duplicate_field("seq"));
+            }
             seq = Some(map.next_value()?);
           }
           Field::PrevHash => {
-            if prev_hash.is_some() { return Err(de::Error::duplicate_field("prev_hash")); }
+            if prev_hash.is_some() {
+              return Err(de::Error::duplicate_field("prev_hash"));
+            }
             prev_hash = Some(map.next_value()?);
           }
           Field::PayloadHash => {
-            if payload_hash.is_some() { return Err(de::Error::duplicate_field("payload_hash")); }
+            if payload_hash.is_some() {
+              return Err(de::Error::duplicate_field("payload_hash"));
+            }
             payload_hash = Some(map.next_value()?);
           }
           Field::Kind => {
-            if kind.is_some() { return Err(de::Error::duplicate_field("kind")); }
+            if kind.is_some() {
+              return Err(de::Error::duplicate_field("kind"));
+            }
             kind = Some(map.next_value_seed(KindSeed(self.0))?);
           }
           Field::EntryHash => {
-            if entry_hash.is_some() { return Err(de::Error::duplicate_field("entry_hash")); }
+            if entry_hash.is_some() {
+              return Err(de::Error::duplicate_field("entry_hash"));
+            }
             entry_hash = Some(map.next_value()?);
           }
-          Field::Ignore => { let _ = map.next_value::<de::IgnoredAny>()?; }
+          Field::Ignore => {
+            let _: de::IgnoredAny = map.next_value()?;
+          }
         }
       }
       Ok(LedgerEntry {

@@ -455,6 +455,7 @@ dependencies = [
 name = "cordis-core"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "cordis-integrity",
  "futures-util",
  "serde",
@@ -514,6 +515,7 @@ dependencies = [
  "fips204",
  "postcard",
  "serde",
+ "serde_json",
  "zeroize",
 ]
 

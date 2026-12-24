@@ -24,5 +24,8 @@ zeroize = { version = "1.9", default-features = false, features = ["alloc", "ser
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 fips204 = { workspace = true, features = ["default-rng"], optional = true }
 
+[dev-dependencies]
+serde_json = { workspace = true }
+
 [lints]
 workspace = true

@@ -3316,4 +3316,103 @@ mod proxy {
     assert_eq!(srv.accepted_conns(), 0, "all rejected header cases must fail before dialing upstream");
     ctx.fiber().dispose().await.unwrap();
   }
+
+  #[tokio::test]
+  async fn pinned_ip_pool_isolates_distinct_targets_and_dns_clear_invalidates_direct_pool() {
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _tls_guard = tls_cache_read_guard().await;
+
+    let spawn_tagged = |tag: &'static [u8]| async move {
+      crate::common::spawn_raw_server(move |mut sock| async move {
+        let mut leftover = Vec::new();
+        while read_http_request(&mut sock, &mut leftover).await.is_some() {
+          if crate::common::write_http_ok(&mut sock, tag, true).await.is_err() || sock.flush().await.is_err() {
+            break;
+          }
+        }
+      })
+      .await
+    };
+
+    let srv_a = spawn_tagged(b"from-a").await;
+    let srv_b = spawn_tagged(b"from-b").await;
+    let addr_a = SocketAddr::from(([127, 0, 0, 1], srv_a.port()));
+    let addr_b = SocketAddr::from(([127, 0, 0, 1], srv_b.port()));
+
+    // 1. Pinned-IP pool isolation: identical hostname+port with different pinned_addrs must not share a pooled socket.
+    let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pin_ttl(Duration::from_secs(60))).unwrap());
+    let ctx = Context::new();
+    let http = Http::register_with_transport(&ctx, HttpConfig::default(), transport).unwrap();
+    let shared_url = "http://pin-iso.cordis.test:8080/check";
+
+    assert_eq!(http.get(shared_url).pinned_addrs(vec![addr_a]).send().await.unwrap().text().await.unwrap(), "from-a");
+    assert_eq!((srv_a.accepted_conns(), srv_b.accepted_conns()), (1, 0));
+
+    assert_eq!(http.get(shared_url).pinned_addrs(vec![addr_b]).send().await.unwrap().text().await.unwrap(), "from-b");
+    assert_eq!((srv_a.accepted_conns(), srv_b.accepted_conns()), (1, 1), "distinct pinned_addrs must dial separate pooled sockets");
+
+    // Re-requesting addr_a reuses srv_a's pooled socket rather than srv_b's.
+    assert_eq!(http.get(shared_url).pinned_addrs(vec![addr_a]).send().await.unwrap().text().await.unwrap(), "from-a");
+    assert_eq!((srv_a.accepted_conns(), srv_b.accepted_conns()), (1, 1));
+    ctx.fiber().dispose().await.unwrap();
+
+    // 2. SsrfDnsCache::clear() immediately invalidates pooled SSRF direct connections.
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let lookups_dns = Arc::clone(&lookups);
+    let dns_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::from_secs(60) }, move |_host, _| {
+      lookups_dns.fetch_add(1, Ordering::SeqCst);
+      Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+    });
+    assert_eq!(dns_cache.generation(), 0);
+    let transport_dns = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pin_ttl(Duration::from_secs(60)).dns_cache(dns_cache.clone())).unwrap());
+    let ctx_dns = Context::new();
+    let http_dns = Http::register_with_transport(&ctx_dns, HttpConfig::default(), transport_dns).unwrap();
+    let dns_url = format!("http://clear-inval.cordis.test:{}/item", srv_a.port());
+
+    let conns_before = srv_a.accepted_conns();
+    assert_eq!(http_dns.get(&dns_url).block_private_ips(true).allow_loopback(true).send().await.unwrap().text().await.unwrap(), "from-a");
+    assert_eq!(srv_a.accepted_conns(), conns_before + 1);
+    assert_eq!(http_dns.get(&dns_url).block_private_ips(true).allow_loopback(true).send().await.unwrap().text().await.unwrap(), "from-a");
+    assert_eq!(srv_a.accepted_conns(), conns_before + 1, "second request within DNS TTL reuses pooled SSRF socket");
+
+    dns_cache.clear();
+    assert_eq!(dns_cache.generation(), 1);
+    assert_eq!(http_dns.get(&dns_url).block_private_ips(true).allow_loopback(true).send().await.unwrap().text().await.unwrap(), "from-a");
+    assert_eq!(srv_a.accepted_conns(), conns_before + 2, "SsrfDnsCache::clear() must immediately invalidate pooled direct connections");
+    assert_eq!(lookups.load(Ordering::SeqCst), 2);
+    ctx_dns.fiber().dispose().await.unwrap();
+
+    // 3. Default pin_ttl aligns with DEFAULT_DNS_CACHE_TTL_MS and is capped by custom SsrfDnsCache TTL.
+    assert_eq!(NtexTransportConfig::default().pin_ttl, Duration::from_millis(cordis_http::DEFAULT_DNS_CACHE_TTL_MS));
+    let zero_ttl_dns = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::ZERO }, |_host, _| Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]));
+    let transport_cap = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pin_ttl(Duration::from_secs(60)).dns_cache(zero_ttl_dns)).unwrap());
+    let ctx_cap = Context::new();
+    let http_cap = Http::register_with_transport(&ctx_cap, HttpConfig::default(), transport_cap).unwrap();
+    let cap_before = srv_a.accepted_conns();
+    assert_eq!(http_cap.get(&dns_url).block_private_ips(true).allow_loopback(true).send().await.unwrap().text().await.unwrap(), "from-a");
+    assert_eq!(http_cap.get(&dns_url).block_private_ips(true).allow_loopback(true).send().await.unwrap().text().await.unwrap(), "from-a");
+    assert_eq!(srv_a.accepted_conns(), cap_before + 2, "pin_ttl must be capped to SsrfDnsCache TTL=0 so keep-alive sockets are not reused");
+    ctx_cap.fiber().dispose().await.unwrap();
+  }
+
+  #[test]
+  fn proxy_http_malformed_chunk_size_fails_closed_without_desync() {
+    let valid = cordis_http::proxy_origin_prefix_rewrite(
+      "http://example.test",
+      &[b"POST /upload HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nGET /next HTTP/1.1\r\nHost: example.test\r\n\r\n"],
+    )
+    .expect("valid chunked request and follow-up keep-alive request must succeed");
+    let valid_str = String::from_utf8(valid).unwrap();
+    assert!(valid_str.starts_with("POST http://example.test/upload HTTP/1.1\r\n"));
+    assert!(valid_str.contains("\r\n0\r\n\r\nGET http://example.test/next HTTP/1.1\r\n"));
+
+    for bad_chunk_size in [b"ZZZ\r\nhello\r\n0\r\n\r\n".as_slice(), b"+5\r\nhello\r\n0\r\n\r\n".as_slice(), b"\r\nhello\r\n0\r\n\r\n".as_slice(), b"ffffffffffffffff\r\nhello\r\n0\r\n\r\n".as_slice()]
+    {
+      let err = cordis_http::proxy_origin_prefix_rewrite("http://example.test", &[b"POST /bad HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n", bad_chunk_size])
+        .expect_err("malformed proxy chunk-size must fail closed");
+      assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+  }
 }

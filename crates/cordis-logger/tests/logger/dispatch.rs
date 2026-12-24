@@ -804,3 +804,112 @@ fn lazy_log_macros_short_circuit_and_emit_structured_fields() {
   assert_eq!((msgs[4].kind, msgs[4].args[0].as_str()), (LoggerType::Trace, Some("plain literal")));
   assert_eq!((msgs[5].kind, msgs[5].args[0].as_str(), msgs[5].bindings.get("via")), (LoggerType::Info, Some("custom 7"), Some(&LogValue::from("event"))));
 }
+
+#[test]
+fn shorthand_log_macro_fields_and_generic_child_keys() {
+  use cordis_logger::{log_debug, log_error, log_event, log_info, log_trace, log_warn};
+  use std::fmt;
+
+  struct TrackedFmt<'a>(&'a AtomicUsize, &'static str);
+  impl fmt::Display for TrackedFmt<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      self.0.fetch_add(1, Ordering::Relaxed);
+      f.write_str(self.1)
+    }
+  }
+  impl fmt::Debug for TrackedFmt<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      self.0.fetch_add(1, Ordering::Relaxed);
+      write!(f, "Tracked({})", self.1)
+    }
+  }
+
+  let svc = service_clean();
+  let rec = rec_exporter(LoggerLevel::Info);
+  svc.register_exporter(rec.clone());
+
+  // Logger::child accepts both &str and String keys, and preserves Arc sharing on empty iterators.
+  let root = svc.logger("shorthand:svc");
+  let c_str = root.child([("env", LogValue::from("prod")), ("region", LogValue::from("us-east"))]);
+  let c_owned = c_str.child([("req_id".to_owned(), LogValue::from("r-42")), ("region".to_owned(), LogValue::from("eu-west"))]);
+  let c_empty = c_owned.child(std::iter::empty::<(&str, LogValue)>());
+  assert!(Arc::ptr_eq(&c_owned.bindings, &c_empty.bindings));
+
+  let fmt_calls = AtomicUsize::new(0);
+  let evals = AtomicUsize::new(0);
+  let bump = |v: u64| -> u64 {
+    evals.fetch_add(1, Ordering::Relaxed);
+    v
+  };
+
+  let user_id = 42u64;
+  let err = TrackedFmt(&fmt_calls, "timeout");
+  let req = TrackedFmt(&fmt_calls, "GET /items");
+
+  // Disabled levels must short-circuit BEFORE formatting %ident/?ident or evaluating args.
+  let sn0 = svc.sequence_number();
+  log_debug!(c_owned, user_id);
+  log_debug!(c_owned, user_id,);
+  log_debug!(c_owned, %err, ?req, user_id; "never {}", bump(1));
+  log_trace!(c_owned, ?req, %err, extra = bump(2); "never {}", bump(3));
+  log_event!(c_owned, Debug, user_id; "never {}", bump(4));
+  log_debug!(c_owned, concat!("skip ", "{}"), bump(5));
+  assert_eq!((fmt_calls.load(Ordering::Relaxed), evals.load(Ordering::Relaxed), svc.sequence_number(), rec.len()), (0, 0, sn0, 0));
+
+  // Enabled levels capture bare ident, %ident, ?ident, mixed explicit+shorthand, trailing commas, and concat! format strings.
+  let trace_rec = rec_exporter(LoggerLevel::Trace);
+  svc.register_exporter(trace_rec.clone());
+
+  log_info!(c_owned, user_id);
+  log_warn!(c_owned, %err);
+  log_error!(c_owned, ?req,);
+  log_debug!(c_owned, user_id, %err, ?req, code = 503u16, "http.method" = "POST",; "mixed {}", bump(7));
+  log_trace!(c_owned, code = 200u16, user_id, %err, ?req; "explicit first");
+  log_event!(c_owned, Info, %err, user_id,);
+  log_info!(c_owned, user_id; "bare with msg");
+  log_info!(c_owned, concat!("a", "{}"), bump(9));
+  log_info!(c_owned, concat!("plain", " literal"));
+
+  assert_eq!((fmt_calls.load(Ordering::Relaxed), evals.load(Ordering::Relaxed)), (7, 2));
+  let msgs = trace_rec.snapshot();
+  assert_eq!(msgs.len(), 9);
+
+  // Child bindings (&str + String override) are present on emitted events.
+  assert_eq!(
+    (msgs[0].kind, msgs[0].args.is_empty(), msgs[0].bindings.get("env"), msgs[0].bindings.get("region"), msgs[0].bindings.get("req_id"), msgs[0].bindings.get("user_id")),
+    (LoggerType::Info, true, Some(&LogValue::from("prod")), Some(&LogValue::from("eu-west")), Some(&LogValue::from("r-42")), Some(&LogValue::Uint(42)))
+  );
+  assert_eq!((msgs[1].kind, msgs[1].args.is_empty(), msgs[1].bindings.get("err")), (LoggerType::Warn, true, Some(&LogValue::from("timeout"))));
+  assert_eq!((msgs[2].kind, msgs[2].args.is_empty(), msgs[2].bindings.get("req")), (LoggerType::Error, true, Some(&LogValue::from("Tracked(GET /items)"))));
+  assert_eq!(
+    (
+      msgs[3].kind,
+      msgs[3].args[0].as_str(),
+      msgs[3].bindings.get("user_id"),
+      msgs[3].bindings.get("err"),
+      msgs[3].bindings.get("req"),
+      msgs[3].bindings.get("code"),
+      msgs[3].bindings.get("http.method")
+    ),
+    (
+      LoggerType::Debug,
+      Some("mixed 7"),
+      Some(&LogValue::Uint(42)),
+      Some(&LogValue::from("timeout")),
+      Some(&LogValue::from("Tracked(GET /items)")),
+      Some(&LogValue::Uint(503)),
+      Some(&LogValue::from("POST"))
+    )
+  );
+  assert_eq!(
+    (msgs[4].kind, msgs[4].args[0].as_str(), msgs[4].bindings.get("code"), msgs[4].bindings.get("user_id"), msgs[4].bindings.get("err"), msgs[4].bindings.get("req")),
+    (LoggerType::Trace, Some("explicit first"), Some(&LogValue::Uint(200)), Some(&LogValue::Uint(42)), Some(&LogValue::from("timeout")), Some(&LogValue::from("Tracked(GET /items)")))
+  );
+  assert_eq!(
+    (msgs[5].kind, msgs[5].args.is_empty(), msgs[5].bindings.get("err"), msgs[5].bindings.get("user_id")),
+    (LoggerType::Info, true, Some(&LogValue::from("timeout")), Some(&LogValue::Uint(42)))
+  );
+  assert_eq!((msgs[6].kind, msgs[6].args[0].as_str(), msgs[6].bindings.get("user_id")), (LoggerType::Info, Some("bare with msg"), Some(&LogValue::Uint(42))));
+  assert_eq!((msgs[7].kind, msgs[7].args[0].as_str()), (LoggerType::Info, Some("a9")));
+  assert_eq!((msgs[8].kind, msgs[8].args[0].as_str()), (LoggerType::Info, Some("plain literal")));
+}
