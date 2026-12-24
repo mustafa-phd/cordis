@@ -26,12 +26,12 @@ async fn rejects_direct_two_node_cycle_eagerly_without_orphaned_fiber() {
   let comp_b = provide_named_component("PluginB", "svc_b", 2u32).with_provide(["svc_b"]).with_inject(["svc_a"]);
 
   let fiber_a = root.use_component(comp_a).unwrap();
-  assert_eq!(root.components().len(), 1);
+  assert_eq!(root.component_count(), 1);
 
   assert_cycle_err(root.use_component(comp_b.clone()).expect_err("expected circular dependency error"), &["PluginB", "PluginA", "PluginB"]);
 
-  assert_eq!(root.components().len(), 1);
-  assert!(!root.components().has(&comp_b));
+  assert_eq!(root.component_count(), 1);
+  assert!(!root.has_component(&comp_b));
   assert_eq!(fiber_a.state(), FiberState::Pending);
 }
 
@@ -41,14 +41,14 @@ async fn rejects_n_node_transitive_cycle_and_self_cycle() {
 
   let self_comp = noop_component("SelfLoop").with_provide(["loop_svc"]).with_inject(["loop_svc"]);
   assert_cycle_err(root.use_component(self_comp).expect_err("expected self-cycle error"), &["SelfLoop", "SelfLoop"]);
-  assert!(root.components().is_empty());
+  assert!(root.component_count() == 0);
 
   for (name, prov, inj) in [("N1", "s1", "s2"), ("N2", "s2", "s3"), ("N3", "s3", "s4")] {
     root.use_component(noop_component(name).with_provide([prov]).with_inject([inj])).unwrap();
   }
   let n4 = noop_component("N4").with_provide(["s4"]).with_inject(["s1"]);
   assert_cycle_err(root.use_component(n4.clone()).expect_err("expected 4-node cycle error"), &["N4", "N1", "N2", "N3", "N4"]);
-  assert!(!root.components().has(&n4));
+  assert!(!root.has_component(&n4));
 }
 
 #[tokio::test]
@@ -97,14 +97,14 @@ async fn enforces_with_provide_declarations_while_preserving_dynamic_provisions(
   let err = f_undeclared.await_active().await.unwrap_err();
   assert!(err.to_string().contains("undeclared"), "expected undeclared provide error, got: {err}");
   assert_eq!(f_undeclared.state(), FiberState::Failed);
-  assert!(root.services().get_named::<u32>("sneaky_svc").is_none());
+  assert!(root.get_named::<u32>("sneaky_svc").is_none());
 
   let missing_provide = provide_named_component("IncompleteProvider", "first_svc", 1u32).with_provide(["first_svc", "second_svc"]);
   let f_missing = root.use_component(missing_provide).unwrap();
   let err = f_missing.await_active().await.unwrap_err();
   assert!(err.to_string().contains("second_svc"), "expected missing declared service error, got: {err}");
   assert_eq!(f_missing.state(), FiberState::Failed);
-  assert!(root.services().get_named::<u32>("first_svc").is_none());
+  assert!(root.get_named::<u32>("first_svc").is_none());
 
   let _f_dyn = mount(&root, provide_named_component("DynamicProvider", "dynamic_svc", 99u32)).await;
   assert_eq!(*root.service_named::<u32>("dynamic_svc").unwrap(), 99);
@@ -122,7 +122,7 @@ async fn try_replace_and_try_replace_batch_reject_cycles_without_unloading_live_
   let fiber_b = mount(&root, comp_b_v1).await;
 
   let comp_a_bad = provide_named_component("CompA", "svc_a", "a_bad").with_provide(["svc_a"]).with_inject(["svc_b"]);
-  assert_cycle_err(root.components().try_replace(&comp_a_v1, comp_a_bad).expect_err("expected try_replace circular dependency error"), &["CompA", "CompB", "CompA"]);
+  assert_cycle_err(root.try_replace(&comp_a_v1, comp_a_bad).expect_err("expected try_replace circular dependency error"), &["CompA", "CompB", "CompA"]);
   assert_eq!(a_unloads.get(), 0);
   assert_eq!(b_unloads.get(), 0);
   assert_eq!(fiber_a.state(), FiberState::Active);
@@ -149,7 +149,7 @@ async fn try_replace_preserves_live_provisions_for_dynamic_providers() {
   let fiber_b = mount(&root, comp_b_v1).await;
 
   let comp_a_bad = provide_named_component("DynA", "dyn_a", "a_bad").with_inject(["dyn_b"]);
-  assert_cycle_err(root.components().try_replace(&comp_a_v1, comp_a_bad).expect_err("expected try_replace circular dependency error for dynamic provider"), &["DynA", "DynB", "DynA"]);
+  assert_cycle_err(root.try_replace(&comp_a_v1, comp_a_bad).expect_err("expected try_replace circular dependency error for dynamic provider"), &["DynA", "DynB", "DynA"]);
   assert_eq!(a_unloads.get(), 0);
   assert_eq!(b_unloads.get(), 0);
   assert_eq!(fiber_a.state(), FiberState::Active);
@@ -167,7 +167,7 @@ async fn try_replace_static_provider_clearing_provide_does_not_inherit_stale_liv
   let _fiber_b = mount(&root, comp_b).await;
 
   let comp_a_v2 = noop_component("StaticA").with_inject(["svc_b"]);
-  let replaced = root.components().try_replace(&comp_a_v1, comp_a_v2).expect("clearing static with_provide must not inherit stale live provisions");
+  let replaced = root.try_replace(&comp_a_v1, comp_a_v2).expect("clearing static with_provide must not inherit stale live provisions");
   assert_eq!(replaced.len(), 1);
 }
 
@@ -185,7 +185,7 @@ async fn try_replace_dynamic_providers_in_isolated_realms_do_not_false_positive(
   let _fb = mount(&realm2, comp_b).await;
 
   let comp_a_v2 = provide_named_component("IsoDynA", "iso_a", 3u32).with_inject(["iso_b"]);
-  let replaced = root.components().try_replace(&comp_a_v1, comp_a_v2).expect("isolated realms must not trigger false-positive dynamic cycles");
+  let replaced = root.try_replace(&comp_a_v1, comp_a_v2).expect("isolated realms must not trigger false-positive dynamic cycles");
   assert_eq!(replaced.len(), 1);
 }
 

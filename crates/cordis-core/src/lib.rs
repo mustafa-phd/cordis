@@ -290,7 +290,6 @@ mod lru {
 pub use error::{AggregateError, CoreError};
 pub use lru::LruCache;
 pub use runtime::{
-  AbortController, AbortSignal, AbortSubscription, AbortedFuture, AbortedReasonFuture, AsyncCascadeMode, CallableService, Component, ComponentRegistry, ComponentRuntime, Context,
-  DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, Disposable, DisposerFn, EffectOutput, ErrorEvent, EventEmitter, EventKey, EventMode, EventOptions, Fiber, FiberErrorReport, FiberOptions,
-  FiberSnapshot, FiberState, Inject, RealmId, Scope, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceRegistry, SyncMode,
+  AbortController, AbortSignal, AbortSubscription, AsyncCascadeMode, CallableService, Component, Context, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, Disposable, DisposerFn, EffectOutput,
+  ErrorEvent, EventKey, EventMode, EventOptions, Fiber, FiberErrorReport, FiberOptions, FiberSnapshot, FiberState, Inject, RealmId, Scoped, Service, ServiceChangePayload, ServiceEvent, SyncMode,
 };

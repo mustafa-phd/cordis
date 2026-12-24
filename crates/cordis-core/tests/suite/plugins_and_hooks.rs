@@ -236,7 +236,7 @@ async fn component_registry_replace_and_namespaces() {
   let fiber = mount_with(&root, old.clone(), 7i32, FiberOptions::default()).await;
   let orig_id = fiber.id();
 
-  let replaced = root.components().replace(&old, next);
+  let replaced = root.replace(&old, next);
   assert_eq!((replaced.len(), replaced[0].id()), (1, orig_id));
   fiber.await_active().await.unwrap();
   assert_eq!(log.snapshot(), vec!["old:7", "old:dispose", "new:7"]);

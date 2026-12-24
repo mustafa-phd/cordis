@@ -245,7 +245,7 @@ fn concurrent_service_registry_and_event_bus_sharded_updates() {
       b.wait();
       while !stop_r.get() {
         assert!(ctx.service::<ConcurrentSvc>().unwrap().0 <= 150);
-        let _ = (ctx.listener_count_of::<TopicA>(), ctx.listener_count_of::<TopicB>(), ctx.events().has_hooks(TopicC::NAME));
+        let _ = (ctx.listener_count_of::<TopicA>(), ctx.listener_count_of::<TopicB>(), ctx.has_hooks(TopicC::NAME));
       }
     }));
   }
