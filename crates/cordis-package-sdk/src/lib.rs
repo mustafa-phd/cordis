@@ -15,7 +15,7 @@ pub mod config {
   };
 
   use crate::codec::GuestError;
-  use alloc::{format, string::String};
+  use alloc::{format, string::String, vec, vec::Vec};
   use serde::de::{self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 
   fn cfg_err(msg: &str) -> GuestError {
@@ -24,8 +24,33 @@ pub mod config {
   fn str_de(s: &str) -> de::value::StrDeserializer<'_, GuestError> {
     de::value::StrDeserializer::new(s)
   }
-  fn resolve_node(nodes: &[WasmConfigValue], idx: u32) -> Result<&WasmConfigValue, GuestError> {
-    usize::try_from(idx).ok().and_then(|i| nodes.get(i)).ok_or_else(|| GuestError::ConfigDecode(format!("config node index {idx} out of bounds (len {})", nodes.len())))
+
+  struct NodeBitset(Vec<u64>);
+
+  impl NodeBitset {
+    fn new(len: usize) -> Self {
+      Self(vec![0u64; len.div_ceil(64)])
+    }
+    fn mark(&mut self, index: usize) -> bool {
+      let Some(word) = self.0.get_mut(index >> 6) else {
+        return false;
+      };
+      let mask = 1u64 << (index & 63);
+      if (*word & mask) != 0 {
+        return false;
+      }
+      *word |= mask;
+      true
+    }
+  }
+
+  fn visit_node<'a>(nodes: &'a [WasmConfigValue], visited: &mut NodeBitset, idx: u32) -> Result<&'a WasmConfigValue, GuestError> {
+    let (index, node) =
+      usize::try_from(idx).ok().and_then(|i| nodes.get(i).map(|n| (i, n))).ok_or_else(|| GuestError::ConfigDecode(format!("config node index {idx} out of bounds (len {})", nodes.len())))?;
+    if !visited.mark(index) {
+      return Err(GuestError::ConfigDecode(format!("config node index {idx} already visited (shared DAG alias or cycle)")));
+    }
+    Ok(node)
   }
 
   /// Deserializes a typed plugin configuration `T` from a slice of [`WasmConfigEntry`] items.
@@ -33,33 +58,33 @@ pub mod config {
     T::deserialize(ConfigDe::Entries(entries))
   }
 
-  enum ConfigDe<'a> {
+  enum ConfigDe<'a, 'v> {
     Entries(&'a [WasmConfigEntry]),
-    Value { value: &'a WasmConfigValue, nodes: &'a [WasmConfigValue], depth: usize },
+    Value { value: &'a WasmConfigValue, nodes: &'a [WasmConfigValue], visited: &'v mut NodeBitset, depth: usize },
   }
 
-  impl<'a> ConfigDe<'a> {
-    fn value(value: &'a WasmConfigValue, nodes: &'a [WasmConfigValue], depth: usize) -> Result<Self, GuestError> {
+  impl<'a, 'v> ConfigDe<'a, 'v> {
+    fn value(value: &'a WasmConfigValue, nodes: &'a [WasmConfigValue], visited: &'v mut NodeBitset, depth: usize) -> Result<Self, GuestError> {
       if depth > MAX_CONFIG_DECODE_DEPTH {
         return Err(GuestError::ConfigDecode(format!("config nesting depth exceeds maximum ({MAX_CONFIG_DECODE_DEPTH})")));
       }
-      Ok(Self::Value { value, nodes, depth })
+      Ok(Self::Value { value, nodes, visited, depth })
     }
   }
 
-  impl<'de> Deserializer<'de> for ConfigDe<'_> {
+  impl<'de> Deserializer<'de> for ConfigDe<'_, '_> {
     type Error = GuestError;
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
       match self {
-        Self::Entries(entries) => visitor.visit_map(ConfigMapAccess { source: MapSource::Entries(entries), pending: None }),
-        Self::Value { value, nodes, depth } => match value {
+        Self::Entries(entries) => visitor.visit_map(EntriesMapAccess { entries, pending: None }),
+        Self::Value { value, nodes, visited, depth } => match value {
           WasmConfigValue::Null => visitor.visit_unit(),
           WasmConfigValue::Bool(b) => visitor.visit_bool(*b),
           WasmConfigValue::Int(i) => visitor.visit_i64(*i),
           WasmConfigValue::Float(f) => visitor.visit_f64(*f),
           WasmConfigValue::String(s) => visitor.visit_str(s),
-          WasmConfigValue::Array(indices) => visitor.visit_seq(ArraySeqAccess { indices, nodes, depth: depth + 1 }),
-          WasmConfigValue::Object(fields) => visitor.visit_map(ConfigMapAccess { source: MapSource::Fields { fields, nodes, depth: depth + 1 }, pending: None }),
+          WasmConfigValue::Array(indices) => visitor.visit_seq(ArraySeqAccess { indices, nodes, visited, depth: depth + 1 }),
+          WasmConfigValue::Object(fields) => visitor.visit_map(ObjectMapAccess { fields, nodes, visited, depth: depth + 1, pending: None }),
         },
       }
     }
@@ -86,8 +111,9 @@ pub mod config {
       match self {
         Self::Entries(_) => self.deserialize_any(visitor),
         Self::Value { value: WasmConfigValue::String(s), .. } => visitor.visit_enum(str_de(s)),
-        Self::Value { value: WasmConfigValue::Object(fields), nodes, depth } if fields.len() == 1 => {
-          visitor.visit_enum(SingleFieldEnumAccess(&fields[0].key, ConfigDe::value(resolve_node(nodes, fields[0].node)?, nodes, depth + 1)?))
+        Self::Value { value: WasmConfigValue::Object(fields), nodes, visited, depth } if fields.len() == 1 => {
+          let node = visit_node(nodes, visited, fields[0].node)?;
+          visitor.visit_enum(SingleFieldEnumAccess(&fields[0].key, ConfigDe::value(node, nodes, visited, depth + 1)?))
         }
         Self::Value { .. } => Err(cfg_err("expected string or single-entry object for enum")),
       }
@@ -98,74 +124,85 @@ pub mod config {
     }
   }
 
-  enum MapSource<'a> {
-    Entries(&'a [WasmConfigEntry]),
-    Fields { fields: &'a [WasmConfigField], nodes: &'a [WasmConfigValue], depth: usize },
+  struct EntriesMapAccess<'a> {
+    entries: &'a [WasmConfigEntry],
+    pending: Option<&'a WasmConfigEntry>,
   }
 
-  struct ConfigMapAccess<'a> {
-    source: MapSource<'a>,
-    pending: Option<Result<ConfigDe<'a>, GuestError>>,
-  }
-
-  impl<'de> MapAccess<'de> for ConfigMapAccess<'_> {
+  impl<'de> MapAccess<'de> for EntriesMapAccess<'_> {
     type Error = GuestError;
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
-      let key = match &mut self.source {
-        MapSource::Entries(entries) => {
-          let Some((e, rest)) = entries.split_first() else { return Ok(None) };
-          *entries = rest;
-          self.pending = Some(ConfigDe::value(&e.value, &e.nodes, 0));
-          e.key.as_str()
-        }
-        MapSource::Fields { fields, nodes, depth } => {
-          let Some((f, rest)) = fields.split_first() else { return Ok(None) };
-          *fields = rest;
-          self.pending = Some(resolve_node(nodes, f.node).and_then(|n| ConfigDe::value(n, nodes, *depth)));
-          f.key.as_str()
-        }
-      };
-      seed.deserialize(str_de(key)).map(Some)
+      let Some((entry, rest)) = self.entries.split_first() else { return Ok(None) };
+      self.entries = rest;
+      self.pending = Some(entry);
+      seed.deserialize(str_de(&entry.key)).map(Some)
     }
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
-      seed.deserialize(self.pending.take().ok_or_else(|| cfg_err("config value requested without key"))??)
+      let entry = self.pending.take().ok_or_else(|| cfg_err("config value requested without key"))?;
+      let mut visited = NodeBitset::new(entry.nodes.len());
+      seed.deserialize(ConfigDe::value(&entry.value, &entry.nodes, &mut visited, 0)?)
     }
     fn size_hint(&self) -> Option<usize> {
-      Some(match &self.source {
-        MapSource::Entries(e) => e.len(),
-        MapSource::Fields { fields, .. } => fields.len(),
-      })
+      Some(self.entries.len())
     }
   }
 
-  struct ArraySeqAccess<'a> {
+  struct ObjectMapAccess<'a, 'v> {
+    fields: &'a [WasmConfigField],
+    nodes: &'a [WasmConfigValue],
+    visited: &'v mut NodeBitset,
+    depth: usize,
+    pending: Option<u32>,
+  }
+
+  impl<'de> MapAccess<'de> for ObjectMapAccess<'_, '_> {
+    type Error = GuestError;
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
+      let Some((field, rest)) = self.fields.split_first() else { return Ok(None) };
+      self.fields = rest;
+      self.pending = Some(field.node);
+      seed.deserialize(str_de(&field.key)).map(Some)
+    }
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
+      let node_idx = self.pending.take().ok_or_else(|| cfg_err("config value requested without key"))?;
+      let node = visit_node(self.nodes, self.visited, node_idx)?;
+      seed.deserialize(ConfigDe::value(node, self.nodes, self.visited, self.depth)?)
+    }
+    fn size_hint(&self) -> Option<usize> {
+      Some(self.fields.len())
+    }
+  }
+
+  struct ArraySeqAccess<'a, 'v> {
     indices: &'a [u32],
     nodes: &'a [WasmConfigValue],
+    visited: &'v mut NodeBitset,
     depth: usize,
   }
 
-  impl<'de> SeqAccess<'de> for ArraySeqAccess<'_> {
+  impl<'de> SeqAccess<'de> for ArraySeqAccess<'_, '_> {
     type Error = GuestError;
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
       let Some((&idx, rest)) = self.indices.split_first() else { return Ok(None) };
       self.indices = rest;
-      seed.deserialize(ConfigDe::value(resolve_node(self.nodes, idx)?, self.nodes, self.depth)?).map(Some)
+      let node = visit_node(self.nodes, self.visited, idx)?;
+      seed.deserialize(ConfigDe::value(node, self.nodes, self.visited, self.depth)?).map(Some)
     }
     fn size_hint(&self) -> Option<usize> {
       Some(self.indices.len())
     }
   }
 
-  struct SingleFieldEnumAccess<'a>(&'a str, ConfigDe<'a>);
-  impl<'a, 'de> EnumAccess<'de> for SingleFieldEnumAccess<'a> {
+  struct SingleFieldEnumAccess<'a, 'v>(&'a str, ConfigDe<'a, 'v>);
+  impl<'a, 'v, 'de> EnumAccess<'de> for SingleFieldEnumAccess<'a, 'v> {
     type Error = GuestError;
-    type Variant = ConfigDe<'a>;
+    type Variant = ConfigDe<'a, 'v>;
     fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error> {
       Ok((seed.deserialize(str_de(self.0))?, self.1))
     }
   }
 
-  impl<'de> VariantAccess<'de> for ConfigDe<'_> {
+  impl<'de> VariantAccess<'de> for ConfigDe<'_, '_> {
     type Error = GuestError;
     fn unit_variant(self) -> Result<(), Self::Error> {
       if matches!(self, Self::Value { value: WasmConfigValue::Null, .. }) { Ok(()) } else { Err(cfg_err("expected null for unit enum variant")) }
@@ -213,11 +250,8 @@ mod host {
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod host {
   use crate::{HostLogLevel, String, Vec};
-  #[cfg(feature = "std")]
   use alloc::rc::Rc;
-  #[cfg(feature = "std")]
   use core::cell::RefCell;
-  #[cfg(feature = "std")]
   use std::thread::LocalKey;
 
   const UNSUPPORTED_HOST_MSG: &str = "cordis:plugin/host@1.0.0 is only available on wasm32 targets";
@@ -225,20 +259,13 @@ mod host {
     Err(String::from(UNSUPPORTED_HOST_MSG))
   }
 
-  #[cfg(feature = "std")]
   type Slot<T> = RefCell<Option<T>>;
-  #[cfg(feature = "std")]
   pub(super) type CallHandler = Rc<dyn Fn(&str, &str, &[u8]) -> Result<Vec<u8>, String>>;
-  #[cfg(feature = "std")]
   pub(super) type LogHandler = Rc<dyn Fn(HostLogLevel, &str)>;
-  #[cfg(feature = "std")]
   pub(super) type SubscribeHandler = Rc<dyn Fn(&str) -> Result<(), String>>;
-  #[cfg(feature = "std")]
   pub(super) type EmitHandler = Rc<dyn Fn(&str, &[u8]) -> Result<u32, String>>;
-  #[cfg(feature = "std")]
   pub(super) type ProvideHandler = Rc<dyn Fn(&str) -> Result<(), String>>;
 
-  #[cfg(feature = "std")]
   std::thread_local! {
     pub(super) static CALL: Slot<CallHandler> = RefCell::new(None);
     pub(super) static LOG: Slot<LogHandler> = RefCell::new(None);
@@ -247,72 +274,52 @@ mod host {
     pub(super) static PROVIDE: Slot<ProvideHandler> = RefCell::new(None);
   }
 
-  #[cfg(feature = "std")]
   pub(super) struct SlotGuard<T: 'static>(&'static LocalKey<Slot<T>>, Option<T>);
-  #[cfg(feature = "std")]
   impl<T: 'static> Drop for SlotGuard<T> {
     fn drop(&mut self) {
       self.0.with(|c| *c.borrow_mut() = self.1.take());
     }
   }
 
-  #[cfg(feature = "std")]
   pub(super) fn install_slot<T: 'static>(key: &'static LocalKey<Slot<T>>, val: T) -> SlotGuard<T> {
     SlotGuard(key, key.with(|c| c.borrow_mut().replace(val)))
   }
 
-  #[cfg(feature = "std")]
   pub(super) fn with_slot<T: 'static, R>(key: &'static LocalKey<Slot<T>>, val: T, f: impl FnOnce() -> R) -> R {
     let _guard = install_slot(key, val);
     f()
   }
 
-  #[cfg(feature = "std")]
   fn run_slot<T: ?Sized + 'static, R>(key: &'static LocalKey<Slot<Rc<T>>>, f: impl FnOnce(&T) -> R) -> Option<R> {
     let h = key.with(|c| c.borrow().as_ref().map(Rc::clone))?;
     Some(f(&h))
   }
 
   pub(super) fn log(level: HostLogLevel, message: &str) {
-    #[cfg(feature = "std")]
     let _ = run_slot(&LOG, |h| h(level, message));
-    #[cfg(not(feature = "std"))]
-    let _ = (level, message);
   }
   pub(super) fn subscribe(topic: &str) -> Result<(), String> {
-    #[cfg(feature = "std")]
     if let Some(res) = run_slot(&SUBSCRIBE, |h| h(topic)) {
       return res;
     }
-    #[cfg(not(feature = "std"))]
-    let _ = topic;
     unsupported()
   }
   pub(super) fn emit(topic: &str, payload: &[u8]) -> Result<u32, String> {
-    #[cfg(feature = "std")]
     if let Some(res) = run_slot(&EMIT, |h| h(topic, payload)) {
       return res;
     }
-    #[cfg(not(feature = "std"))]
-    let _ = (topic, payload);
     unsupported()
   }
   pub(super) fn provide(service: &str) -> Result<(), String> {
-    #[cfg(feature = "std")]
     if let Some(res) = run_slot(&PROVIDE, |h| h(service)) {
       return res;
     }
-    #[cfg(not(feature = "std"))]
-    let _ = service;
     unsupported()
   }
   pub(super) fn call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-    #[cfg(feature = "std")]
     if let Some(res) = run_slot(&CALL, |h| h(service, method, payload)) {
       return res;
     }
-    #[cfg(not(feature = "std"))]
-    let _ = (service, method, payload);
     unsupported()
   }
 }
@@ -356,15 +363,12 @@ pub mod runtime {
     HttpRequestEnvelope, HttpResponseEnvelope, HttpStreamChunkRequest, HttpStreamChunkResponse, HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse, HttpStreamRouteResponse,
   };
   use crate::{HostLogLevel, String, ToString, Vec, decode_str, encode_str, format, host, rpc, vec};
-  #[cfg(not(feature = "std"))]
-  use alloc::collections::{BTreeMap as Map, btree_map::Entry as MapEntry};
   use alloc::{boxed::Box, sync::Arc};
   use serde::{Serialize, de::DeserializeOwned};
-  #[cfg(feature = "std")]
   use std::collections::{HashMap as Map, hash_map::Entry as MapEntry};
 
   /// Installs a thread-local host-call handler for native tests and restores the previous handler on exit.
-  #[cfg(all(not(target_arch = "wasm32"), feature = "std"))]
+  #[cfg(not(target_arch = "wasm32"))]
   #[doc(hidden)]
   pub fn with_host_call_handler<R>(handler: impl FnMut(&str, &str, &[u8]) -> Result<Vec<u8>, String> + 'static, f: impl FnOnce() -> R) -> R {
     let cell = core::cell::RefCell::new(handler);
@@ -372,7 +376,7 @@ pub mod runtime {
   }
 
   /// Installs a thread-local host-log handler for native tests and restores the previous handler on exit.
-  #[cfg(all(not(target_arch = "wasm32"), feature = "std"))]
+  #[cfg(not(target_arch = "wasm32"))]
   #[doc(hidden)]
   pub fn with_host_log_handler<R>(handler: impl FnMut(HostLogLevel, &str) + 'static, f: impl FnOnce() -> R) -> R {
     let cell = core::cell::RefCell::new(handler);
@@ -522,7 +526,6 @@ pub mod runtime {
     encode_buf: Vec<u8>,
   }
 
-  #[cfg(feature = "std")]
   mod state_cell {
     use super::RuntimeState;
     use core::cell::RefCell;
@@ -532,38 +535,21 @@ pub mod runtime {
     }
   }
 
-  #[cfg(all(not(feature = "std"), target_arch = "wasm32", not(target_feature = "atomics")))]
-  #[allow(unsafe_code)]
-  mod state_cell {
-    use super::RuntimeState;
-    use core::cell::RefCell;
-    struct WasmSingleThreadCell(RefCell<Option<RuntimeState>>);
-    // SAFETY: Compiled exclusively for single-threaded wasm32 targets without `atomics`.
-    unsafe impl Sync for WasmSingleThreadCell {}
-    static RUNTIME: WasmSingleThreadCell = WasmSingleThreadCell(RefCell::new(None));
-    pub(super) fn with_state<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> R {
-      f(RUNTIME.0.borrow_mut().get_or_insert_with(RuntimeState::default))
-    }
-  }
-
-  #[cfg(all(not(feature = "std"), not(all(target_arch = "wasm32", not(target_feature = "atomics")))))]
-  compile_error!("cordis-package-sdk `runtime` feature without `std` is only supported on single-threaded wasm32 targets without `atomics`; enable the `std` feature on other targets");
-
   fn with_state<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> R {
     state_cell::with_state(f)
   }
 
-  #[cfg(all(not(target_arch = "wasm32"), feature = "std"))]
+  #[cfg(not(target_arch = "wasm32"))]
   pub(super) struct RuntimeStateGuard(Option<RuntimeState>);
 
-  #[cfg(all(not(target_arch = "wasm32"), feature = "std"))]
+  #[cfg(not(target_arch = "wasm32"))]
   impl RuntimeStateGuard {
     pub(super) fn enter_fresh() -> Self {
       Self(Some(with_state(core::mem::take)))
     }
   }
 
-  #[cfg(all(not(target_arch = "wasm32"), feature = "std"))]
+  #[cfg(not(target_arch = "wasm32"))]
   impl Drop for RuntimeStateGuard {
     fn drop(&mut self) {
       run_disposers();
@@ -982,14 +968,6 @@ pub mod rpc {
       unregister_callback(service, event_name);
     }
     Ok(removed)
-  }
-
-  /// Zero-copy borrowed equivalent of [`crate::services::ssr::SlotProviderSource`] for `postcard` serialization.
-  #[doc(hidden)]
-  #[derive(Serialize)]
-  pub enum BorrowedSlotProviderSource<'a> {
-    Text(&'a str),
-    Event(&'a str),
   }
 
   macro_rules! rpc_fns {
@@ -1439,19 +1417,10 @@ pub mod rpc {
     rpc_fns! { SERVICE_SSR;
       register_head_hook(event_name: impl AsRef<str>, priority: i32) => "register_head_hook", &(event_name.as_ref(), priority) => RegisterHeadHookResponse : hook_id -> u64;
       unregister_head_hook(hook_id: u64) => "unregister_head_hook", &UnregisterHeadHookRequest { hook_id } => UnregisterHeadHookResponse : removed -> bool;
+      register_slot_provider(slot_name: impl AsRef<str>, source: SlotProviderSource, priority: i32) => "register_slot_provider", &RegisterSlotProviderRequest { slot_name: slot_name.as_ref().to_string(), source, priority } => RegisterSlotProviderResponse : slot_id -> u64;
       unregister_slot_provider(slot_id: u64) => "unregister_slot_provider", &UnregisterSlotProviderRequest { slot_id } => UnregisterSlotProviderResponse : removed -> bool;
       render_fragment(req: &RenderFragmentRequest) => "render_fragment", req => RenderFragmentResponse;
       render_template(req: &RenderTemplateRequest) => "render_template", req => RenderTemplateResponse;
-    }
-    fn register_slot_provider_borrowed(slot_name: &str, source: BorrowedSlotProviderSource<'_>, priority: i32) -> Result<u64, String> {
-      rpc::<_, RegisterSlotProviderResponse>(SERVICE_SSR, "register_slot_provider", &(slot_name, source, priority)).map(|r| r.slot_id)
-    }
-    pub fn register_slot_provider(slot_name: impl AsRef<str>, source: SlotProviderSource, priority: i32) -> Result<u64, String> {
-      let src = match &source {
-        SlotProviderSource::Text(t) => BorrowedSlotProviderSource::Text(t),
-        SlotProviderSource::Event(e) => BorrowedSlotProviderSource::Event(e),
-      };
-      register_slot_provider_borrowed(slot_name.as_ref(), src, priority)
     }
     callback_wrappers! { SERVICE_SSR;
       on on_head_hook(String, String) -> Vec<HeadElement>;
@@ -1460,7 +1429,7 @@ pub mod rpc {
       off off_slot_provider;
       bind register_head_hook_handler(; event_name: impl AsRef<str>, priority: i32): (String, String) -> Vec<HeadElement> => register_head_hook(event_name, priority), on_head_hook;
       unbind unregister_head_hook_handler(hook_id) => unregister_head_hook;
-      bind register_slot_provider_handler(slot_name: impl AsRef<str>; event_name: impl AsRef<str>, priority: i32): (String, Vec<u8>) -> String => register_slot_provider_borrowed(slot_name.as_ref(), BorrowedSlotProviderSource::Event(event_name), priority), on_slot_provider;
+      bind register_slot_provider_handler(slot_name: impl AsRef<str>; event_name: impl AsRef<str>, priority: i32): (String, Vec<u8>) -> String => register_slot_provider(slot_name, SlotProviderSource::Event(event_name.to_string()), priority), on_slot_provider;
       unbind unregister_slot_provider_handler(slot_id) => unregister_slot_provider;
     }
   }
@@ -1506,7 +1475,7 @@ pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), 
 /// (`subscribe`, `emit`, `provide`, `call`, and `log`) on the current thread, isolates the guest
 /// [`runtime`] state for the lifetime of the guard, and restores previous handlers and state on
 /// drop (including during panics).
-#[cfg(all(not(target_arch = "wasm32"), feature = "runtime", feature = "std"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "runtime"))]
 pub mod testing {
   use std::cell::RefCell;
   use std::collections::HashMap;

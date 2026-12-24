@@ -284,3 +284,53 @@ fn decode_config_entries_covers_enum_option_newtype_and_exact_depth_limit() {
   let over_limit = [make_nested_entry(MAX_CONFIG_DECODE_DEPTH + 1)];
   assert!(matches!(decode_config_entries::<BTreeMap<String, Nest>>(&over_limit), Err(GuestError::ConfigDecode(_))));
 }
+
+#[test]
+fn decode_config_entries_rejects_exponential_diamond_dag_and_cycles_in_linear_time() {
+  use serde::Deserialize;
+
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  #[serde(untagged)]
+  enum TreeVal {
+    Leaf(i64),
+    Arr(Vec<TreeVal>),
+    Obj(BTreeMap<String, TreeVal>),
+  }
+
+  // 32-level binary diamond DAG: would expand to 2^32 (~4.29B) nodes without a visited-node bitset.
+  const DAG_LEVELS: usize = 32;
+  let mut dag_nodes = Vec::with_capacity(DAG_LEVELS);
+  for i in 0..(DAG_LEVELS - 1) {
+    let next = (i + 1) as u32;
+    dag_nodes.push(WasmConfigValue::Array(vec![next, next]));
+  }
+  dag_nodes.push(WasmConfigValue::Int(1));
+  let diamond_dag = [WasmConfigEntry { key: "bomb".to_owned(), value: WasmConfigValue::Array(vec![0, 0]), nodes: dag_nodes }];
+  let err = decode_config_entries::<BTreeMap<String, TreeVal>>(&diamond_dag).unwrap_err();
+  assert!(matches!(err, GuestError::ConfigDecode(ref msg) if msg.contains("already visited")), "expected visited-node rejection for diamond DAG, got {err:?}");
+
+  // Object diamond DAG (two fields aliasing the same child node index >= 64 to exercise multi-word bitset).
+  let mut wide_nodes: Vec<WasmConfigValue> = (0..69).map(WasmConfigValue::Int).collect();
+  wide_nodes.push(WasmConfigValue::Object(vec![WasmConfigField { key: "a".to_owned(), node: 68 }, WasmConfigField { key: "b".to_owned(), node: 68 }]));
+  let obj_dag = [WasmConfigEntry { key: "wide".to_owned(), value: WasmConfigValue::Array(vec![69]), nodes: wide_nodes }];
+  let err = decode_config_entries::<BTreeMap<String, TreeVal>>(&obj_dag).unwrap_err();
+  assert!(matches!(err, GuestError::ConfigDecode(ref msg) if msg.contains("already visited")), "expected visited-node rejection for aliased object field, got {err:?}");
+
+  // Cyclic object reference (node 0 -> node 1 -> node 0).
+  let cyclic_obj = [WasmConfigEntry {
+    key: "cycle".to_owned(),
+    value: WasmConfigValue::Object(vec![WasmConfigField { key: "start".to_owned(), node: 0 }]),
+    nodes: vec![WasmConfigValue::Object(vec![WasmConfigField { key: "next".to_owned(), node: 1 }]), WasmConfigValue::Object(vec![WasmConfigField { key: "back".to_owned(), node: 0 }])],
+  }];
+  let err = decode_config_entries::<BTreeMap<String, TreeVal>>(&cyclic_obj).unwrap_err();
+  assert!(matches!(err, GuestError::ConfigDecode(ref msg) if msg.contains("already visited")), "expected visited-node rejection for cyclic object, got {err:?}");
+
+  // Separate entries each have their own node pool and visited bitset, so both may use node index 0.
+  let two_entries = [
+    WasmConfigEntry { key: "first".to_owned(), value: WasmConfigValue::Array(vec![0]), nodes: vec![WasmConfigValue::Int(10)] },
+    WasmConfigEntry { key: "second".to_owned(), value: WasmConfigValue::Array(vec![0]), nodes: vec![WasmConfigValue::Int(20)] },
+  ];
+  let decoded: BTreeMap<String, Vec<i64>> = decode_config_entries(&two_entries).expect("independent entries must not share visited bitsets");
+  assert_eq!(decoded["first"], vec![10]);
+  assert_eq!(decoded["second"], vec![20]);
+}
