@@ -2031,14 +2031,7 @@ pub mod watcher {
       target.ancestors().any(|a| self.watched.contains(a))
     }
     fn watch_if_needed(&mut self, root: &Path, target: &Path, nw: Option<&mut RecommendedWatcher>) -> bool {
-      target.starts_with(root)
-        || self.is_covered(target)
-        || nw.is_some_and(|w| {
-          w.watch(target, RecursiveMode::Recursive).is_ok() && {
-            self.watched.insert(target.to_path_buf());
-            true
-          }
-        })
+      target.starts_with(root) || self.is_covered(target) || nw.is_some_and(|w| w.watch(target, RecursiveMode::Recursive).is_ok() && self.watched.insert(target.to_path_buf()))
     }
     fn register(&mut self, root: &Path, link: PathBuf, target: PathBuf, mut nw: Option<&mut RecommendedWatcher>) {
       if !link.starts_with(root) {
@@ -2083,7 +2076,7 @@ pub mod watcher {
       }
     }
     fn remove_prefix(&mut self, root: &Path, dir: &Path, mut nw: Option<&mut RecommendedWatcher>) {
-      let rem: Vec<PathBuf> = self.by_link.range::<Path, _>((Bound::Included(dir), Bound::Unbounded)).take_while(|(l, _)| l.starts_with(dir)).map(|(l, _)| l.clone()).collect();
+      let rem: Vec<_> = self.by_link.range::<Path, _>((Bound::Included(dir), Bound::Unbounded)).take_while(|(l, _)| l.starts_with(dir)).map(|(l, _)| l.clone()).collect();
       rem.iter().for_each(|link| self.remove_link(root, link, nw.as_deref_mut()));
     }
     fn prune_watched_target(&mut self, p: &Path, cp: Option<&Path>, nw: Option<&mut RecommendedWatcher>) {
