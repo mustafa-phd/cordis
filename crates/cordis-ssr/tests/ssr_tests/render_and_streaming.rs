@@ -474,6 +474,34 @@ async fn page_info_response_meta_works_in_async_head_hooks() {
   assert_eq!(meta_obj.headers(), vec![("location".into(), "/signin".into()), ("set-cookie".into(), "flash=login; Path=/".into())]);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn response_meta_eq_concurrent_opposite_order_does_not_deadlock() {
+  let a = ResponseMeta::new();
+  let b = ResponseMeta::new();
+  a.set_status(200);
+  b.set_status(200);
+  a.insert_header("x-test", "1");
+  b.insert_header("x-test", "1");
+
+  let barrier = Arc::new(std::sync::Barrier::new(2));
+  let (a1, b1, bar1) = (a.clone(), b.clone(), barrier.clone());
+  let t1 = std::thread::spawn(move || {
+    bar1.wait();
+    for _ in 0..10_000 {
+      assert_eq!(a1, b1);
+    }
+  });
+  let t2 = std::thread::spawn(move || {
+    barrier.wait();
+    for _ in 0..10_000 {
+      assert_eq!(b, a);
+    }
+  });
+  t1.join().expect("thread 1 panicked");
+  t2.join().expect("thread 2 panicked");
+}
+
 #[test]
 fn postcard_fragment_envelope_and_island_props_codec_bounds() {
   let req = FragmentRequest { slot_id: 42, plugin: "dashboard".into(), fragment: "stats".into(), path: "/dashboard".into(), props: vec![1, 2, 3, 4] };
