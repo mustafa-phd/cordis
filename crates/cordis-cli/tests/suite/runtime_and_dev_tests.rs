@@ -335,7 +335,7 @@ async fn run_dev_reports_initial_build_failures_and_manages_hmr_server_lifecycle
   let cfg_path = dir.path().join("cordis.yml");
   let penv = BTreeMap::new();
 
-  // 1. Failing initial plugin build returns exit code 1.
+  // 1. Failing initial plugin build defers runtime boot into pre-boot watch loop and exits 1 on shutdown.
   let src_dir = dir.path().join("bad-plugin");
   std::fs::create_dir_all(&src_dir).unwrap();
   std::fs::write(
@@ -354,7 +354,16 @@ async fn run_dev_reports_initial_build_failures_and_manages_hmr_server_lifecycle
     hmr_port_explicit: false,
     no_hmr: true,
   };
-  let code = run_dev_with_shutdown(fail_opts, &penv, std::future::pending::<()>()).await.expect("run_dev should return Ok(1) on build failure");
+  let (fail_tx, fail_rx) = tokio::sync::oneshot::channel::<()>();
+  let fail_penv = penv.clone();
+  let fail_handle = tokio::spawn(async move {
+    run_dev_with_shutdown(fail_opts, &fail_penv, async move {
+      let _ = fail_rx.await;
+    })
+    .await
+  });
+  let _ = fail_tx.send(());
+  let code = tokio::time::timeout(Duration::from_secs(5), fail_handle).await.expect("deferred dev shutdown timed out").unwrap().expect("run_dev should return Ok(1) on shutdown before build succeeds");
   assert_eq!(code, 1);
 
   // 2. Valid config with HMR enabled binds loopback server on requested port and serves /hmr/client.js.
@@ -1507,4 +1516,107 @@ async fn run_dev_guards_ephemeral_keygen_and_rejects_unsigned_unselected_plugins
   };
   let skip_err = run_dev_with_shutdown(skip_opts, &penv, std::future::pending::<()>()).await.expect_err("skip-build without signature for a.wasm must fail strict boot");
   assert!(!sig_a.exists(), "skip-build must not sign a.wasm: {skip_err}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_dev_defers_runtime_boot_until_failing_initial_build_recovers() {
+  let dir = TempDir::new("dev-defer-boot");
+  let src_dir = dir.path().join("plug");
+  std::fs::create_dir_all(&src_dir).unwrap();
+  let trigger = src_dir.join("src.txt");
+  std::fs::write(&trigger, "broken").unwrap();
+  let stub_wasm = dir.path().join("stub.wasm");
+  std::fs::write(&stub_wasm, crate::common::build_static_plugin_wasm(b"ok", b"ev")).unwrap();
+  let out_wasm = dir.path().join("plug.wasm");
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(
+    &cfg_path,
+    format!(
+      "- id: plug\n  name: ./plug.wasm\n  source: \"{}\"\n  watch_extensions: [\"txt\"]\n  build:\n    - \"sh\"\n    - \"-c\"\n    - \"grep -q fixed '{}' && cp '{}' '{}'\"\n",
+      src_dir.display(),
+      trigger.display(),
+      stub_wasm.display(),
+      out_wasm.display(),
+    ),
+  )
+  .unwrap();
+
+  let port = crate::common::free_loopback_port();
+  let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+  let mut cfg = base_worker_config(cfg_path);
+  cfg.base_url = Some(dir.path().to_string_lossy().into_owned());
+  cfg.allow_unsigned_wasm = true;
+  let opts = DevOptions {
+    config: cfg,
+    build: BuildRunOptions::default(),
+    plugins: Vec::new(),
+    skip_build: false,
+    env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
+    debounce_ms: 30,
+    hmr_port: port,
+    hmr_port_explicit: false,
+    no_hmr: false,
+  };
+  let penv = BTreeMap::new();
+  let handle = tokio::spawn(async move {
+    run_dev_with_shutdown(opts, &penv, async move {
+      let _ = shutdown_rx.await;
+    })
+    .await
+  });
+
+  // Give dev time to fail the initial build and enter the pre-boot watch loop; HMR must not bind yet.
+  tokio::time::sleep(Duration::from_millis(120)).await;
+  assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(), "HMR port must not bind before initial build succeeds");
+
+  // Fix the source file -> pre-boot watch loop rebuilds and boots NativeRuntime + HMR.
+  std::fs::write(&trigger, "fixed").unwrap();
+  tokio::time::timeout(Duration::from_secs(5), async {
+    let mut tick = tokio::time::interval(Duration::from_millis(25));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+      tick.tick().await;
+      if out_wasm.is_file() && tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+        break;
+      }
+      if !out_wasm.is_file() {
+        // Re-touch in case watch arming raced with the first write.
+        let _ = std::fs::write(&trigger, "fixed\n");
+      }
+    }
+  })
+  .await
+  .expect("pre-boot watch loop should rebuild and boot HMR once source is fixed");
+
+  let _ = shutdown_tx.send(());
+  assert_eq!(handle.await.unwrap().expect("clean shutdown"), 0);
+}
+
+#[tokio::test]
+async fn native_runtime_derives_cli_capability_ceiling_and_clamps_allowed_env() {
+  let dir = TempDir::new("cli-cap-ceiling");
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(
+    &cfg_path,
+    "- id: my-plug\n  name: ./nonexistent-disabled.wasm\n  disabled: true\n  allowed_provides: [disabled_svc]\n- id: act\n  name: \"@cordisjs/timer\"\n  allowed_provides: [my_svc]\n  allowed_events: [lifecycle:disposed]\n  allowed_env: [ALLOWED_KEY, DENIED_KEY]\n  allowed_kv_stores: [main_kv]\n  allowed_variables: [VAR_A]\n  allowed_outbound_hosts: [\"api.example.com\"]\n  inject: [std:fs]\n",
+  )
+  .unwrap();
+
+  let mut cfg = base_worker_config(cfg_path);
+  cfg.base_url = Some(dir.path().to_string_lossy().into_owned());
+  cfg.env_allow = vec!["ALLOWED_KEY".into()];
+  let svc = build_logger(&cfg).expect("logger");
+  let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&BTreeMap::new())).await.expect("boot runtime");
+  let caps = rt.wasm_loader().capabilities();
+  assert!(caps.allowed_provides().contains("my_svc"));
+  assert!(!caps.allowed_provides().contains("disabled_svc"));
+  assert!(caps.allowed_events().contains("lifecycle:disposed"));
+  assert!(caps.allowed_env().contains("ALLOWED_KEY"));
+  assert!(!caps.allowed_env().contains("DENIED_KEY"), "allowed_env must be clamped against config.env_allow");
+  assert!(caps.allowed_kv_stores().contains("main_kv"));
+  assert!(caps.allowed_variables().contains("VAR_A"));
+  assert!(caps.allowed_inject().contains("std:fs"));
+  assert!(!caps.allowed_outbound_hosts().is_empty());
+  rt.shutdown().await;
 }

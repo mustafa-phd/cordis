@@ -74,7 +74,9 @@ mod app {
       }
       Err(CliError::Runtime(m)) => die("", m),
     };
-    match parse_args(&args, WorkerConfig::default()) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let base_config = WorkerConfig { path: discover_config_path(&cwd), ..WorkerConfig::default() };
+    match parse_args(&args, base_config) {
       Ok(CliAction::Output(t)) => emit_text(&t),
       Ok(CliAction::None) => {}
       Ok(CliAction::Init(o) | CliAction::New(o)) => {

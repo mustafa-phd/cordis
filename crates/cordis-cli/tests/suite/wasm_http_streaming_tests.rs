@@ -675,3 +675,211 @@ async fn server_bridge_unregister_detaches_disposer_and_reattach_prunes_stale_ro
   registry.detach_http_bridge();
   let _ = server.close().await;
 }
+
+#[tokio::test]
+async fn server_bridge_calls_stream_close_on_host_abort_but_not_guest_eof() {
+  use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
+  use cordis_package_wasm::{
+    HttpStreamChunkResponse, HttpStreamRouteCloseResponse, HttpStreamRouteResponse, RegisterRouteRequest, SERVICE_SERVER, WasmPluginConfig, WasmPluginLoader, WasmRpcService, WasmTrustPolicy,
+  };
+  use cordis_server::{Server, ServerConfig};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use tokio::sync::Notify;
+
+  use crate::common::wasm_helpers::escape_wat_bytes as wat_bytes;
+
+  async fn run_mode(mode: &str) -> usize {
+    let reg_payload = encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/s".into(), event_name: "open".into() }).unwrap();
+    let open_resp_bytes = encode_postcard(&HttpStreamRouteResponse {
+      status: 200,
+      status_text: String::new(),
+      headers: vec![("content-type".into(), "application/octet-stream".into())],
+      stream_id: 9,
+      initial_chunk: b"hi".to_vec(),
+      eof: false,
+    })
+    .unwrap();
+    let chunk_resp_bytes = match mode {
+      "empty_exhaust" => encode_postcard(&HttpStreamChunkResponse { chunk: Vec::new(), eof: false }).unwrap(),
+      "guest_eof" => encode_postcard(&HttpStreamChunkResponse { chunk: b"done".to_vec(), eof: true }).unwrap(),
+      _ => Vec::new(),
+    };
+    let close_resp_bytes = encode_postcard(&HttpStreamRouteCloseResponse { closed: true }).unwrap();
+    let chunk_is_err = i32::from(mode == "rpc_err");
+
+    let reg_off = 1024usize;
+    let open_off = 2048usize;
+    let chunk_off = open_off + open_resp_bytes.len() + 64;
+    let close_off = chunk_off + chunk_resp_bytes.len() + 64;
+    let err_off = close_off + close_resp_bytes.len() + 64;
+    let heap_start = (err_off + 64) & !15;
+    let init_pages = (heap_start + 65536).div_ceil(65536);
+
+    let wat = format!(
+      r#"
+(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "call" (func $call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") {init_pages})
+    (global $bump (mut i32) (i32.const {heap_start}))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get 2) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "call" (func $host_call))
+  (core func $host_call_lower (canon lower (func $host_call) (memory $mem) (realloc $realloc)))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 1))
+    (import "host" "call" (func $call (param i32 i32 i32 i32 i32 i32 i32)))
+
+    (data (i32.const 512) "server")
+    (data (i32.const 520) "register_streaming_route")
+    (data (i32.const 560) "probe")
+    (data (i32.const 570) "closed")
+    (data (i32.const {reg_off}) "{reg_hex}")
+    (data (i32.const {open_off}) "{open_hex}")
+    (data (i32.const {chunk_off}) "{chunk_hex}")
+    (data (i32.const {close_off}) "{close_hex}")
+    (data (i32.const {err_off}) "boom")
+
+    (func (export "apply") (param i32 i32) (result i32)
+      (call $call (i32.const 512) (i32.const 6) (i32.const 520) (i32.const 24) (i32.const {reg_off}) (i32.const {reg_len}) (i32.const 128))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (if (i32.eq (local.get 3) (i32.const 4))
+        (then
+          (i32.store8 (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const {open_off}))
+          (i32.store (i32.const 264) (i32.const {open_len}))
+          (return (i32.const 256))
+        )
+      )
+      ;; stream_close has 'l' (108) at method[8]
+      (if (i32.eq (i32.load8_u (i32.add (local.get 2) (i32.const 8))) (i32.const 108))
+        (then
+          (call $call (i32.const 560) (i32.const 5) (i32.const 570) (i32.const 6) (i32.const 0) (i32.const 0) (i32.const 128))
+          (i32.store8 (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const {close_off}))
+          (i32.store (i32.const 264) (i32.const {close_len}))
+          (return (i32.const 256))
+        )
+      )
+      ;; stream_chunk
+      (if (i32.eq (i32.const {chunk_is_err}) (i32.const 1))
+        (then
+          (i32.store8 (i32.const 256) (i32.const 1))
+          (i32.store (i32.const 260) (i32.const {err_off}))
+          (i32.store (i32.const 264) (i32.const 4))
+          (return (i32.const 256))
+        )
+      )
+      (i32.store8 (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const {chunk_off}))
+      (i32.store (i32.const 264) (i32.const {chunk_len}))
+      (i32.const 256)
+    )
+    (func (export "dispose"))
+  )
+
+  (core instance $impl (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $mem))))
+    (with "host" (instance (export "call" (func $host_call_lower))))
+  ))
+  (func $apply_l (param "config" (list u8)) (result (result (error string))) (canon lift (core func $impl "apply") (memory $mem) (realloc $realloc)))
+  (func $on_event_l (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $impl "on-event") (memory $mem) (realloc $realloc)))
+  (func $on_call_l (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $impl "on-call") (memory $mem) (realloc $realloc)))
+  (func $dispose_l (canon lift (core func $impl "dispose")))
+  (instance $guest
+    (export "apply" (func $apply_l))
+    (export "on-event" (func $on_event_l))
+    (export "on-call" (func $on_call_l))
+    (export "dispose" (func $dispose_l))
+  )
+  (export "cordis:plugin/guest@1.0.0" (instance $guest))
+)
+"#,
+      init_pages = init_pages,
+      heap_start = heap_start,
+      reg_off = reg_off,
+      open_off = open_off,
+      chunk_off = chunk_off,
+      close_off = close_off,
+      err_off = err_off,
+      reg_hex = wat_bytes(&reg_payload),
+      reg_len = reg_payload.len(),
+      open_hex = wat_bytes(&open_resp_bytes),
+      open_len = open_resp_bytes.len(),
+      chunk_hex = wat_bytes(&chunk_resp_bytes),
+      chunk_len = chunk_resp_bytes.len(),
+      close_hex = wat_bytes(&close_resp_bytes),
+      close_len = close_resp_bytes.len(),
+      chunk_is_err = chunk_is_err,
+    );
+
+    let wasm_bytes = wat::parse_str(&wat).expect("parse streaming abort WAT");
+    let ctx = Context::new();
+    let server = Server::start(&ctx, ServerConfig { host: "127.0.0.1".into(), port: 0, ..ServerConfig::default() }).await.expect("start server");
+    let port = server.port();
+
+    let close_count = Arc::new(AtomicUsize::new(0));
+    let closed_notify = Arc::new(Notify::new());
+    let cc = Arc::clone(&close_count);
+    let cn = Arc::clone(&closed_notify);
+    let probe = Arc::new(WasmRpcService::new_sync("probe", move |_, _| {
+      cc.fetch_add(1, Ordering::SeqCst);
+      cn.notify_one();
+      Ok(Vec::new())
+    }));
+    ctx.provide_named("probe", probe).unwrap();
+
+    let registry = ServerRouteRegistry::new();
+    registry.attach_http_bridge(WasmHttpBridge::new(server.clone())).unwrap();
+    ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(registry.clone()))).unwrap();
+
+    let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_inject([SERVICE_SERVER, "probe"]);
+    let compiled = loader.compile_bytes_async("streaming-abort-test", wasm_bytes).await.unwrap();
+    let component = loader.into_component(compiled, cordis_core::Inject::from([SERVICE_SERVER, "probe"]));
+    let fiber = ctx.components().use_component_with(component, Arc::new(WasmPluginConfig::default()), cordis_core::FiberOptions::default()).unwrap();
+    fiber.settle().await;
+
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    stream.write_all(format!("GET /s HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw).await;
+
+    if mode != "guest_eof" {
+      let _ = tokio::time::timeout(Duration::from_secs(2), closed_notify.notified()).await;
+    } else {
+      tokio::task::yield_now().await;
+      tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let count = close_count.load(Ordering::SeqCst);
+    let _ = fiber.dispose().await;
+    registry.detach_http_bridge();
+    let _ = server.close().await;
+    count
+  }
+
+  assert_eq!(run_mode("empty_exhaust").await, 1, "empty-chunk exhaustion must trigger stream_close on drop");
+  assert_eq!(run_mode("rpc_err").await, 1, "RPC error during stream_chunk must trigger stream_close on drop");
+  assert_eq!(run_mode("guest_eof").await, 0, "clean guest EOF must not trigger redundant stream_close");
+}

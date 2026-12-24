@@ -531,3 +531,66 @@ async fn build_cli_accepts_env_prefix_no_env_prefix_and_config_overrides() {
   assert_eq!(code, 0);
   assert!(overridden_out.is_file(), "overridden output artifact must exist");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn build_single_plugin_captures_stderr_stdout_and_exit_status_on_failure() {
+  use cordis_cli::builder::build_single_plugin_with_signing_and_env;
+
+  let dir = TempDir::new("build-err-capture");
+  let src_dir = dir.path().join("plug");
+  std::fs::create_dir_all(&src_dir).unwrap();
+
+  let mk_spec = |id: &str, script: &str| {
+    let cfg = PluginBuildConfig {
+      id: Some(id.into()),
+      source: src_dir.to_string_lossy().into_owned(),
+      output: dir.path().join(format!("{id}.wasm")).to_string_lossy().into_owned(),
+      toolchain: Some(PluginToolchain::Auto),
+      world: None,
+      sign_key: None,
+      watch: Vec::new(),
+      watch_ignore: Vec::new(),
+      ignore_dirs: Vec::new(),
+      watch_extensions: Vec::new(),
+      build: vec!["sh".into(), "-c".into(), script.into()],
+      artifact: None,
+    };
+    resolve_plugin_builds(dir.path(), &[cfg], &BuildRunOptions::default()).unwrap().pop().unwrap()
+  };
+
+  let err_stderr = build_single_plugin_with_signing_and_env(&mk_spec("stderr-only", "echo 'only-err' >&2; exit 2"), None, None).await.unwrap_err().to_string();
+  assert!(err_stderr.contains("only-err"), "expected stderr text, got: {err_stderr}");
+
+  let err_stdout = build_single_plugin_with_signing_and_env(&mk_spec("stdout-only", "echo 'only-out'; exit 3"), None, None).await.unwrap_err().to_string();
+  assert!(err_stdout.contains("only-out"), "expected stdout text, got: {err_stdout}");
+
+  let err_both = build_single_plugin_with_signing_and_env(&mk_spec("both", "echo 'out-msg'; echo 'err-msg' >&2; exit 4"), None, None).await.unwrap_err().to_string();
+  assert!(err_both.contains("err-msg") && err_both.contains("out-msg"), "expected both stderr and stdout, got: {err_both}");
+
+  let err_silent = build_single_plugin_with_signing_and_env(&mk_spec("silent", "exit 7"), None, None).await.unwrap_err().to_string();
+  assert!(err_silent.contains("7"), "expected exit status fallback, got: {err_silent}");
+}
+
+#[test]
+fn validate_rust_plugin_source_allows_verified_cordis_sdk_and_rejects_other_escaping_deps() {
+  use cordis_cli::builder::validate_rust_plugin_source;
+
+  let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(|p| p.parent()).expect("repo root");
+  let example_dir = repo_root.join("examples/wasm-plugin");
+  validate_rust_plugin_source(&example_dir, "cordis-example-wasm-plugin").expect("examples/wasm-plugin local cordis-package-sdk path dep must be allowed");
+
+  // Standalone [workspace] crate inside an enclosing workspace cannot escape to a non-SDK sibling crate.
+  let ws = TempDir::new("standalone-sdk-gate");
+  std::fs::write(ws.path().join("Cargo.toml"), "[workspace]\nmembers = [\"crates/cordis-package-sdk\", \"crates/other\"]\n").unwrap();
+  let sdk = ws.path().join("crates/cordis-package-sdk");
+  let other = ws.path().join("crates/other");
+  let plug = ws.path().join("examples/my-plug");
+  for (d, name, deps) in [(&sdk, "cordis-package-sdk", ""), (&other, "other-crate", ""), (&plug, "my-plug", "other-crate = { path = \"../../crates/other\" }\n")] {
+    std::fs::create_dir_all(d.join("src")).unwrap();
+    std::fs::write(d.join("src/lib.rs"), "").unwrap();
+    let ws_hdr = if d == &plug { "[workspace]\n\n" } else { "" };
+    std::fs::write(d.join("Cargo.toml"), format!("{ws_hdr}[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{deps}")).unwrap();
+  }
+  assert!(validate_rust_plugin_source(&plug, "my-plug").is_err(), "escaping dep to non-SDK crate must be rejected");
+}

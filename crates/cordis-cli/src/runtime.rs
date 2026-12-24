@@ -3642,7 +3642,7 @@ pub mod include {
   }
 
   mod wasm {
-    use std::sync::OnceLock;
+    use std::sync::LazyLock;
 
     use cordis_spec::{ObjectBuilder, SchemaType};
 
@@ -3655,8 +3655,7 @@ pub mod include {
 
     /// Static, target-independent [`SchemaType`] for declarative `.wasm` manifest fields.
     pub fn decl_wasm_manifest_schema() -> &'static SchemaType {
-      static SCHEMA: OnceLock<SchemaType> = OnceLock::new();
-      SCHEMA.get_or_init(|| {
+      static SCHEMA: LazyLock<SchemaType> = LazyLock::new(|| {
         let s = || SchemaType::String { min_len: None, max_len: None, one_of: None };
         let u = || SchemaType::Number { min: Some(0.0), max: None, integer: true };
         let opt = |t| SchemaType::Optional { inner: Box::new(t) };
@@ -3700,7 +3699,8 @@ pub mod include {
         let b = add_opt(b, "max_provided_services maxProvidedServices", u);
         let b = add_opt(b, "fs_root fsRoot profile blake3 expected_blake3 sha256 expected_sha256", s);
         add_opt(b, "config_schema configSchema", || SchemaType::object().lenient().build()).build()
-      })
+      });
+      &SCHEMA
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -4290,7 +4290,7 @@ pub mod diagnostics {
   //! diagnostics (`doctor`), runtime summary (`info`), dependency graphs, and JSON Schema export.
 
   use std::fmt::Write as _;
-  use std::sync::OnceLock;
+  use std::sync::LazyLock;
 
   #[cfg(not(target_arch = "wasm32"))]
   use crate::cli::env::{EnvError, is_sensitive_key};
@@ -4638,8 +4638,7 @@ pub mod diagnostics {
   }
 
   fn cordis_yml_schema() -> &'static SchemaType {
-    static SCHEMA: OnceLock<SchemaType> = OnceLock::new();
-    SCHEMA.get_or_init(|| {
+    static SCHEMA: LazyLock<SchemaType> = LazyLock::new(|| {
       let str_or_arr = || SchemaType::Union { variants: vec![schema_str(), schema_str_arr()] };
       let plugin_spec = SchemaType::object()
         .lenient()
@@ -4691,12 +4690,12 @@ pub mod diagnostics {
         .field("plugin_builds", arr_of(plugin_build), false)
         .with_description("WASM plugin build targets")
         .build()
-    })
+    });
+    &SCHEMA
   }
 
   fn server_config_schema() -> &'static SchemaType {
-    static SCHEMA: OnceLock<SchemaType> = OnceLock::new();
-    SCHEMA.get_or_init(|| {
+    static SCHEMA: LazyLock<SchemaType> = LazyLock::new(|| {
       let port = || SchemaType::Integer { min: Some(0), max: Some(65535) };
       add_fields(
         SchemaType::object()
@@ -4733,12 +4732,12 @@ pub mod diagnostics {
         schema_u0,
       )
       .build()
-    })
+    });
+    &SCHEMA
   }
 
   fn http_config_schema() -> &'static SchemaType {
-    static SCHEMA: OnceLock<SchemaType> = OnceLock::new();
-    SCHEMA.get_or_init(|| {
+    static SCHEMA: LazyLock<SchemaType> = LazyLock::new(|| {
       add_fields(
         SchemaType::object()
           .lenient()
@@ -4768,12 +4767,12 @@ pub mod diagnostics {
         schema_u0,
       )
       .build()
-    })
+    });
+    &SCHEMA
   }
 
   fn env_config_schema() -> &'static SchemaType {
-    static SCHEMA: OnceLock<SchemaType> = OnceLock::new();
-    SCHEMA.get_or_init(|| {
+    static SCHEMA: LazyLock<SchemaType> = LazyLock::new(|| {
       SchemaType::object()
         .lenient()
         .field("mode", schema_str(), false)
@@ -4785,12 +4784,12 @@ pub mod diagnostics {
         .field("env_prefix", schema_str_arr(), false)
         .with_description("Allowed environment variable prefixes")
         .build()
-    })
+    });
+    &SCHEMA
   }
 
   fn template_config_schema() -> &'static SchemaType {
-    static SCHEMA: OnceLock<SchemaType> = OnceLock::new();
-    SCHEMA.get_or_init(|| {
+    static SCHEMA: LazyLock<SchemaType> = LazyLock::new(|| {
       let mut b = SchemaType::object().lenient();
       for (k, d) in [
         ("max_fuel", "Maximum VM execution fuel per render"),
@@ -4802,7 +4801,8 @@ pub mod diagnostics {
         b = b.field(k, schema_u1(), false).with_description(d);
       }
       b.build()
-    })
+    });
+    &SCHEMA
   }
 
   /// Resolves the runtime [`SchemaType`], title, and description for `cordis.yml`,
@@ -6897,10 +6897,7 @@ pub mod worker {
         {
           let hmr_loader = wasm_loader;
           reg_sync(map, "@cordisjs/hmr", move |ctx, _| {
-            let loader = match &hmr_loader {
-              Some(l) => l.clone(),
-              None => wasm::WasmPluginLoader::new(wasm::WasmResourceLimits::default()).map_err(|e| ce("@cordisjs/hmr", e))?,
-            };
+            let loader = hmr_loader.clone().ok_or_else(|| ce("@cordisjs/hmr", "WasmPluginLoader is required for @cordisjs/hmr"))?;
             let hmr = crate::builder::hmr::WasmHmr::new(ctx.clone(), loader, crate::builder::hmr::HmrConfig::default());
             let h = hmr.clone();
             pn(&ctx, "std:hmr", hmr)?;
@@ -6928,7 +6925,9 @@ pub mod worker {
       use cordis_fs::{Fs, LocalFs, MountGuard, WatchFilter, WatchOptions, Watcher};
       use cordis_integrity::{IntegrityLedger, MlDsa65PublicKey};
       use cordis_logger::{ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, Logger, LoggerService, RotationPolicy};
-      use cordis_package_wasm::{WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmResourceProfile, WasmTrustPolicy, WasmTrustStore};
+      use cordis_package_wasm::{
+        WasmCapabilitySet, WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmResourceProfile, WasmTrustPolicy, WasmTrustStore, is_wasm_path, load_wasm_sidecar_manifest,
+      };
       use cordis_spec::ConfigValue;
       use tokio::net::UnixStream;
       use tokio::sync::mpsc;
@@ -6944,7 +6943,7 @@ pub mod worker {
       use crate::cli::internal::{ConfineError, canonicalize_under_canon_root, has_traversal_or_abs};
       use crate::runtime::config::{EnvLoadOptions, WorkerConfig, load_wasm_manifest_file, walk_config_objects};
       use crate::runtime::diagnostics::load_trust_store_from_paths;
-      use crate::runtime::include::{ComponentMap, Include, IncludeConfig, PatchOptions, resolve_config_sync};
+      use crate::runtime::include::{ComponentMap, Include, IncludeConfig, PatchOptions, parse_decl_wasm_manifest, resolve_config_sync};
       use crate::runtime::worker::supervisor::ShutdownSignals;
       use crate::runtime::worker::supervisor::ipc::{
         DEFAULT_MAX_FRAME_SIZE, ExitPayload, HeartbeatPayload, IpcError, IpcMessage, StartPayload,
@@ -7032,9 +7031,7 @@ pub mod worker {
         }
       }
 
-      fn resolve_worker_wasm_profile(
-        config: &WorkerConfig, cfg_path: &Path, env_res: &crate::cli::env::loader::CliEnvResult, wasm_manifests: &HashMap<String, WasmPluginManifest>,
-      ) -> WasmResourceProfile {
+      fn resolve_worker_wasm_profile(config: &WorkerConfig, resolved_cfg: Option<&ConfigValue>, wasm_manifests: &HashMap<String, WasmPluginManifest>) -> WasmResourceProfile {
         if let Some(explicit) = config.wasm_profile {
           return explicit;
         }
@@ -7046,8 +7043,8 @@ pub mod worker {
             highest = p;
           }
         }
-        if let Ok(resolved) = resolve_config_sync(cfg_path, env_res, config.env.env_prefix.as_deref(), &config.config_overrides) {
-          let _ = walk_config_objects(&resolved.value, &["plugins", "wasm_plugins", "wasmPlugins"], &mut |_, es, disabled| -> Result<(), ()> {
+        if let Some(val) = resolved_cfg {
+          let _ = walk_config_objects(val, &["plugins", "wasm_plugins", "wasmPlugins"], &mut |_, es, disabled| -> Result<(), ()> {
             if !disabled
               && let Some(raw) = es.get("profile").and_then(ConfigValue::as_str)
               && let Some(p) = WasmResourceProfile::parse(raw)
@@ -7059,6 +7056,83 @@ pub mod worker {
           });
         }
         highest
+      }
+
+      fn resolve_worker_wasm_capabilities(
+        config: &WorkerConfig, cfg_dir: &Path, resolved_cfg: Option<&ConfigValue>, wasm_manifests: &HashMap<String, WasmPluginManifest>,
+      ) -> Result<WasmCapabilitySet, StartupError> {
+        let mut inject = HashSet::new();
+        for svc in &config.wasm_inject {
+          let t = svc.trim();
+          if !t.is_empty() {
+            inject.insert(t.to_owned());
+          }
+        }
+        let mut events = HashSet::new();
+        let mut outbound_hosts = HashSet::new();
+        let mut env = HashSet::new();
+        let mut kv_stores = HashSet::new();
+        let mut variables = HashSet::new();
+        let mut provides = HashSet::new();
+
+        let mut merge = |m: &WasmPluginManifest| {
+          inject.extend(m.inject.iter().cloned());
+          events.extend(m.allowed_events.iter().cloned());
+          outbound_hosts.extend(m.allowed_outbound_hosts.iter().cloned());
+          env.extend(m.allowed_env.iter().cloned());
+          kv_stores.extend(m.allowed_kv_stores.iter().cloned());
+          variables.extend(m.allowed_variables.iter().cloned());
+          provides.extend(m.allowed_provides.iter().cloned());
+        };
+
+        for m in wasm_manifests.values() {
+          merge(m);
+        }
+        let canon_cfg_dir = std::fs::canonicalize(cfg_dir).ok();
+        let try_sidecar = |raw: &str| -> Option<WasmPluginManifest> {
+          let wp = crate::cli::internal::resolve_relative_path(cfg_dir, raw);
+          if let Some(ref cdir) = canon_cfg_dir
+            && canonicalize_under_canon_root(cdir, &wp, false).is_err()
+          {
+            return None;
+          }
+          load_wasm_sidecar_manifest(&wp).ok().flatten().map(|(_, m)| m)
+        };
+        for raw in &config.wasm_plugins {
+          if let Some(sidecar) = try_sidecar(raw) {
+            merge(&sidecar);
+          }
+        }
+        if let Some(val) = resolved_cfg {
+          let _ = walk_config_objects(val, &["plugins", "wasm_plugins", "wasmPlugins"], &mut |decl, es, disabled| -> Result<(), ()> {
+            if !disabled {
+              if let Ok(m) = parse_decl_wasm_manifest(decl) {
+                merge(&m);
+              }
+              if let Some(name) = es.get("name").and_then(ConfigValue::as_str)
+                && is_wasm_path(name)
+                && let Some(sidecar) = try_sidecar(name)
+              {
+                merge(&sidecar);
+              }
+            }
+            Ok(())
+          });
+        }
+        let env_allow: HashSet<&str> = config.env_allow.iter().map(String::as_str).map(str::trim).filter(|s| !s.is_empty()).collect();
+        env.retain(|k| env_allow.contains(k.as_str()));
+
+        let mut caps = WasmCapabilitySet::deny_all()
+          .with_allowed_inject(inject)
+          .with_allowed_events(events)
+          .with_allowed_env(env)
+          .with_allowed_kv_stores(kv_stores)
+          .with_allowed_variables(variables)
+          .with_allowed_provides(provides);
+        if !outbound_hosts.is_empty() {
+          caps = caps.with_allowed_outbound_hosts(outbound_hosts).map_err(StartupError::boot)?;
+        }
+        Ok(caps)
       }
 
       fn build_cli_wasm_patches(config: &WorkerConfig, base_dir: &Path, cfg_dir: &Path) -> Result<(Vec<PatchOptions>, HashMap<String, WasmPluginManifest>), StartupError> {
@@ -7272,7 +7346,9 @@ pub mod worker {
           let env_res = load_cli_env_for_config_with_process_env(&cfg_str, &config.env, &penv).map_err(StartupError::boot)?;
           let env_map = Arc::new(env_res.loaded.env.as_map().clone());
           let (patches, wasm_manifests) = build_cli_wasm_patches(config, &base_dir, cfg_dir)?;
-          let effective_profile = resolve_worker_wasm_profile(config, &cfg_path, &env_res, &wasm_manifests);
+          let resolved_cfg = resolve_config_sync(&cfg_path, &env_res, config.env.env_prefix.as_deref(), &config.config_overrides).ok();
+          let effective_profile = resolve_worker_wasm_profile(config, resolved_cfg.as_ref().map(|r| &r.value), &wasm_manifests);
+          let capabilities = resolve_worker_wasm_capabilities(config, cfg_dir, resolved_cfg.as_ref().map(|r| &r.value), &wasm_manifests)?;
           let base_dir_canon = std::fs::canonicalize(&base_dir).unwrap_or_else(|_| base_dir.clone());
           let base_url = Url::from_directory_path(&base_dir_canon).map_err(|()| StartupError::boot(format!("invalid base directory: {}", base_dir_canon.display())))?;
           let (ctx, fs) = (Context::new(), Fs::with_base_url(base_url.clone()).map_err(StartupError::boot)?);
@@ -7299,7 +7375,7 @@ pub mod worker {
               cordis_package_wasm::WasmLogLevel::Debug | cordis_package_wasm::WasmLogLevel::Trace => ch.debug(args),
             }
           });
-          let mut loader = WasmPluginLoader::new(limits).map_err(StartupError::boot)?.with_log_sink(log_sink);
+          let mut loader = WasmPluginLoader::new(limits).map_err(StartupError::boot)?.with_log_sink(log_sink).with_capabilities(capabilities);
           if !config.trust_keys.is_empty() || !extra_trust_keys.is_empty() {
             let mut store = if config.trust_keys.is_empty() { WasmTrustStore::new() } else { load_trust_store_from_paths(&config.trust_keys, Some(&base_dir)).map_err(StartupError::boot)? };
             for pk in extra_trust_keys {

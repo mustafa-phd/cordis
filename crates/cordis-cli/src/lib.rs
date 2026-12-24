@@ -18,6 +18,8 @@ pub mod wasm_bridges;
 // ── Minimal CLI & Runtime Public Surface (used by `main.rs`) ────────────────
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 pub use builder::{run_build_with_cli_env, run_dev_with_cli_env};
+#[cfg(not(target_arch = "wasm32"))]
+pub use cli::discover_config_path;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use cli::env::loader::load_cli_env_for_config;
 #[cfg(feature = "runtime")]

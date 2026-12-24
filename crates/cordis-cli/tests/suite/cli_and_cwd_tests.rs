@@ -213,3 +213,144 @@ fn parse_args_validates_log_rotation_and_max_files_flags() {
     assert!(err.to_string().contains("--log-file"), "error should mention --log-file for {args:?}, got: {err}");
   }
 }
+
+#[test]
+fn discover_config_path_walks_ancestors_prefers_yml_over_yaml_and_skips_dirs() {
+  use cordis_cli::discover_config_path;
+
+  let root = TempDir::new("discover-cfg");
+  let nested = root.path().join("a/b/c");
+  std::fs::create_dir_all(&nested).unwrap();
+
+  // No config anywhere under temp dir (unless an outer ancestor has one; check fallback with isolated root if none).
+  std::fs::write(root.path().join("cordis.yaml"), "[]\n").unwrap();
+  assert_eq!(discover_config_path(&nested), root.path().join("cordis.yaml").to_string_lossy());
+
+  // Directory named cordis.yml in intermediate dir must be ignored (regular files only).
+  std::fs::create_dir_all(root.path().join("a/cordis.yml")).unwrap();
+  assert_eq!(discover_config_path(&nested), root.path().join("cordis.yaml").to_string_lossy());
+
+  // Regular cordis.yml at same directory takes precedence over cordis.yaml.
+  std::fs::write(root.path().join("cordis.yml"), "[]\n").unwrap();
+  assert_eq!(discover_config_path(&nested), root.path().join("cordis.yml").to_string_lossy());
+
+  // Closer ancestor cordis.yaml beats farther ancestor cordis.yml.
+  std::fs::write(root.path().join("a/b/cordis.yaml"), "[]\n").unwrap();
+  assert_eq!(discover_config_path(&nested), root.path().join("a/b/cordis.yaml").to_string_lossy());
+
+  // CLI binary honors ancestor discovery after -C/--cwd.
+  let bin = env!("CARGO_BIN_EXE_cordis");
+  let out = Command::new(bin).args(["-C", nested.to_str().unwrap(), "info", "--json"]).output().unwrap();
+  assert!(out.status.success(), "cordis info from nested subdir failed: {}", String::from_utf8_lossy(&out.stderr));
+  let stdout = String::from_utf8_lossy(&out.stdout);
+  assert!(stdout.contains("cordis.yaml"), "expected discovered ancestor cordis.yaml in info output: {stdout}");
+}
+
+#[test]
+fn multi_shell_completions_cover_aliases_short_flags_subcommands_enums_and_powershell_desc() {
+  let bash = generate_completions(Shell::Bash);
+  let zsh = generate_completions(Shell::Zsh);
+  let fish = generate_completions(Shell::Fish);
+  let ps = generate_completions(Shell::PowerShell);
+
+  // Bash: aliases, prev-token enum values, subcommands.
+  assert!(bash.contains("run|start)"), "bash missing run|start alias");
+  assert!(bash.contains("compile inspect validate"), "bash missing manifest subcommands");
+  assert!(bash.contains("minimal standard polyglot"), "bash missing wasm-profile enum values");
+  assert!(bash.contains("yaml json postcard"), "bash missing config format enum values");
+
+  // Zsh: aliases, short flags, subcommands, enum values.
+  assert!(zsh.contains("'start:"), "zsh missing start alias in commands");
+  assert!(zsh.contains("run|start)"), "zsh missing run|start alias in case");
+  assert!(zsh.contains("(-w --watch){-w,--watch}"), "zsh missing short flag -w on run");
+  assert!(zsh.contains("(compile inspect validate)"), "zsh missing manifest subcommands");
+  assert!(zsh.contains("(minimal standard polyglot)"), "zsh missing wasm-profile enum values");
+
+  // Fish: aliases, short flags, subcommands, enum values.
+  assert!(fish.contains("__fish_seen_subcommand_from run start"), "fish missing run start alias");
+  assert!(fish.contains("-a 'compile'"), "fish missing manifest compile subcommand");
+  assert!(fish.contains("-x -a 'minimal standard polyglot'"), "fish missing wasm-profile enum values");
+
+  // PowerShell: $_.Desc tooltip, -C/--cwd token skipping, subcommands, aliases, short flags, enum values.
+  assert!(ps.contains("$_.Desc"), "powershell must use $_.Desc for tooltips");
+  assert!(ps.contains("-C") && ps.contains("--cwd"), "powershell must skip -C/--cwd tokens");
+  assert!(ps.contains("'start' ="), "powershell missing start alias options");
+  assert!(ps.contains("'manifest' ="), "powershell missing manifest subcommands/options");
+  assert!(ps.contains("'compile'") && ps.contains("'validate'"), "powershell missing manifest subcommand values");
+  assert!(ps.contains("'minimal', 'standard', 'polyglot'"), "powershell missing wasm-profile enum values");
+  assert!(ps.contains("'-w'"), "powershell missing short flag -w");
+}
+
+#[test]
+fn cli_docs_match_cmd_specs_and_relative_links_exist() {
+  let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+  let repo_root = manifest_dir.parent().and_then(|p| p.parent()).expect("repo root");
+  let cli_md_path = repo_root.join("docs/guide/essentials/cli.md");
+  let cli_md = std::fs::read_to_string(&cli_md_path).expect("read docs/guide/essentials/cli.md");
+
+  for spec in CMD_SPECS.iter().skip(1) {
+    let cmd_pat = format!("`{}`", spec.name);
+    assert!(cli_md.contains(&cmd_pat), "docs/guide/essentials/cli.md missing command `{}`", spec.name);
+    for opt in spec.options {
+      if opt.long == "help" {
+        continue;
+      }
+      let opt_pat = format!("--{}", opt.long);
+      assert!(cli_md.contains(&opt_pat), "docs/guide/essentials/cli.md missing option `--{}` (from `{}`)", opt.long, spec.name);
+    }
+  }
+
+  // Verify relative markdown links across docs/, examples/, and crates/cordis-cli/README.md.
+  let mut md_files = vec![manifest_dir.join("README.md")];
+  fn collect_md(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+      let p = entry.path();
+      let name = entry.file_name();
+      if name == "node_modules" || name == "target" || name == "dist" || name == "build" {
+        continue;
+      }
+      if p.is_dir() {
+        collect_md(&p, out);
+      } else if p.extension().and_then(|e| e.to_str()) == Some("md") {
+        out.push(p);
+      }
+    }
+  }
+  collect_md(&repo_root.join("docs"), &mut md_files);
+  collect_md(&repo_root.join("examples"), &mut md_files);
+
+  for md_path in md_files {
+    let content = std::fs::read_to_string(&md_path).expect("read markdown file");
+    let parent = md_path.parent().expect("md parent");
+    let mut in_fence = false;
+    for line in content.lines() {
+      if line.trim_start().starts_with("```") {
+        in_fence = !in_fence;
+        continue;
+      }
+      if in_fence {
+        continue;
+      }
+      let bytes = line.as_bytes();
+      let mut i = 0;
+      while i + 2 < bytes.len() {
+        if bytes[i] == b']' && bytes[i + 1] == b'(' {
+          let start = i + 2;
+          if let Some(rel_end) = line[start..].find(')') {
+            let raw_target = line[start..start + rel_end].trim();
+            let target = raw_target.split_whitespace().next().unwrap_or("");
+            let path_part = target.split('#').next().unwrap_or("").split('?').next().unwrap_or("");
+            if !path_part.is_empty() && !path_part.starts_with("http://") && !path_part.starts_with("https://") && !path_part.starts_with("mailto:") && !path_part.starts_with('/') {
+              let resolved = parent.join(path_part);
+              assert!(resolved.exists(), "broken relative link `{raw_target}` in {}", md_path.display());
+            }
+            i = start + rel_end + 1;
+            continue;
+          }
+        }
+        i += 1;
+      }
+    }
+  }
+}
