@@ -980,12 +980,11 @@ fn eval_value_eq(left: &TemplateValue, right: &TemplateValue, budget: &mut VmBud
       (TemplateValue::Map(a), TemplateValue::Map(b)) if a.len() == b.len() && a.is_empty() => {}
       (TemplateValue::Map(a), TemplateValue::Map(b)) if a.len() == b.len() => {
         let next = step(a.len(), budget)?;
-        for (k, v) in a {
-          if k.len() > STR_CMP_CHUNK {
-            budget.charge_fuel((k.len() / STR_CMP_CHUNK) as u64, sp)?;
+        for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
+          if ka.len() != kb.len() || eval_str_cmp(ka, kb, budget, sp)? != Ordering::Equal {
+            return Ok(false);
           }
-          let Some(rv) = b.get(k) else { return Ok(false) };
-          stack.push((v, rv, next));
+          stack.push((va, vb, next));
         }
       }
       _ => return Ok(false),
@@ -2931,6 +2930,9 @@ impl TemplateCache {
     self.resolved.invalidate_paths(ids.iter().filter_map(|id| self.entries.get(id).map(|e| e.path.as_ref())));
   }
   pub fn add_dependency(&mut self, parent: TemplateId, dep: TemplateId) {
+    if parent == dep || !self.entries.contains_key(&parent) || !self.entries.contains_key(&dep) {
+      return;
+    }
     if let Some(p) = self.entries.get_mut(&parent) {
       p.deps.insert(dep);
     }
@@ -3085,7 +3087,11 @@ impl TemplateCache {
   pub fn intern_path(&mut self, path: impl AsRef<Path>) -> TemplateId {
     self.intern_path_bounded(normalize_path(path.as_ref()))
   }
-  fn set_dependencies_inner(&mut self, parent: TemplateId, deps: HashSet<TemplateId>) {
+  fn set_dependencies_inner(&mut self, parent: TemplateId, mut deps: HashSet<TemplateId>) {
+    if !self.entries.contains_key(&parent) {
+      return;
+    }
+    deps.retain(|&d| d != parent && self.entries.contains_key(&d));
     let old_deps = self.entries.get_mut(&parent).map(|e| std::mem::take(&mut e.deps)).unwrap_or_default();
     for &d in &deps {
       if let Some(e) = self.entries.get_mut(&d) {
@@ -3105,6 +3111,9 @@ impl TemplateCache {
     }
   }
   pub fn set_dependencies(&mut self, parent: TemplateId, deps: HashSet<TemplateId>) {
+    if !self.entries.contains_key(&parent) {
+      return;
+    }
     self.set_dependencies_inner(parent, deps);
     let affected = self.reverse_dependents_many([parent]);
     self.invalidate_resolved(&affected);
@@ -3574,15 +3583,27 @@ mod watcher_impl {
       Self::attach_inner(watcher, cache, on_inv, false)
     }
     fn attach_inner(watcher: Arc<Watcher>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>, owns_watcher: bool) -> Self {
-      let raw_root = normalize_path(&watcher.url().to_file_path().unwrap_or_else(|()| PathBuf::from(watcher.url().path())));
+      let raw_root = url_to_normalized_path(watcher.url().to_file_path(), watcher.url().path());
       let canon_root = std::fs::canonicalize(&raw_root).ok().map(|c| normalize_path(&c)).filter(|c| c != &raw_root);
       let unsub = watcher.on_event(move |ev: WatchEvent| {
-        let path = normalize_path(&ev.url.to_file_path().unwrap_or_else(|()| PathBuf::from(ev.url.path())));
+        let path = url_to_normalized_path(ev.url.to_file_path(), ev.url.path());
         let is_root = path == raw_root || canon_root.as_deref() == Some(path.as_path());
         let rel_path = canon_root.as_deref().and_then(|c| path.strip_prefix(c).ok()).or_else(|| path.strip_prefix(&raw_root).ok()).map(normalize_path).filter(|p| !p.as_os_str().is_empty());
         let alt_path = canon_root.as_deref().zip(rel_path.as_deref()).map(|(c, rp)| normalize_path(&if path.starts_with(c) { raw_root.join(rp) } else { c.join(rp) }));
         let inv = match ev.kind {
-          WatchEventKind::Remove | WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any if is_template_path(&path) => {
+          WatchEventKind::Any if is_root => {
+            let prefixes = [Some(raw_root.as_path()), canon_root.as_deref(), None];
+            Some(lock::write(&cache).evict_dir_prefixes(&prefixes, true))
+          }
+          WatchEventKind::Any if is_template_path(&path) => {
+            let paths: Vec<&Path> = [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()].into_iter().flatten().collect();
+            let prefixes = [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()];
+            let mut c = lock::write(&cache);
+            let mut evicted = c.evict_paths(&paths);
+            evicted.extend(c.evict_dir_prefixes(&prefixes, false));
+            Some(evicted)
+          }
+          WatchEventKind::Remove | WatchEventKind::Create | WatchEventKind::Modify if is_template_path(&path) => {
             let paths: Vec<&Path> = [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()].into_iter().flatten().collect();
             Some(lock::write(&cache).evict_paths(&paths))
           }
@@ -3611,6 +3632,10 @@ mod watcher_impl {
     fn drop(&mut self) {
       self.dispose();
     }
+  }
+  fn url_to_normalized_path(file_path: Result<PathBuf, ()>, raw_path: &str) -> PathBuf {
+    let path = file_path.unwrap_or_else(|()| cordis_fs::decode_percent_strict(raw_path).map_or_else(|| PathBuf::from(raw_path), PathBuf::from));
+    normalize_path(&path)
   }
   pub fn is_template_path(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cordis") || e.eq_ignore_ascii_case("astro"))

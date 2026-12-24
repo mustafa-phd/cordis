@@ -1426,7 +1426,7 @@ pub mod glob {
     fn collect(raw: &str, braces: bool, depth: usize, out: &mut Vec<SegmentPlan>) -> bool {
       let segs = split_top_segments(raw, braces);
       if braces
-        && let Some(pos) = segs.iter().position(|seg| seg.contains('{') && seg.contains('/'))
+        && let Some(pos) = segs.iter().position(|seg| seg.contains('{') && (seg.contains('/') || seg.contains("**")))
         && let Some(bi) = segs[pos].find('{')
         && let Some((alts, blen)) = find_brace(&segs[pos][bi..])
       {
@@ -1899,7 +1899,7 @@ pub mod glob {
     GlobstarSlash,
     GlobstarEnd,
     SlashGlobstarEnd,
-    Brace(Vec<&'a str>),
+    Brace(Vec<&'a str>, bool),
   }
   #[derive(Debug, Clone)]
   struct GlobNfa {
@@ -1909,7 +1909,7 @@ pub mod glob {
   impl GlobNfa {
     fn compile(pat: &str, braces: bool) -> Self {
       let mut states = vec![NfaState::Match];
-      let start = Self::compile_slice(&mut states, pat, braces, 0, 0);
+      let start = Self::compile_slice(&mut states, pat, braces, 0, true, 0);
       Self { states, start }
     }
     fn push(states: &mut Vec<NfaState>, st: NfaState) -> usize {
@@ -1917,7 +1917,7 @@ pub mod glob {
       states.push(st);
       id
     }
-    fn tokenize<'a>(s: &'a str, braces: bool, depth: usize) -> Vec<GlobTok<'a>> {
+    fn tokenize<'a>(s: &'a str, braces: bool, depth: usize, at_seg_start: bool) -> Vec<GlobTok<'a>> {
       let (sb, mut i, mut toks) = (s.as_bytes(), 0, Vec::new());
       while i < sb.len() {
         match sb[i] {
@@ -1933,7 +1933,8 @@ pub mod glob {
           },
           b'{' if braces && depth < MAX_BRACE_DEPTH => match find_brace(&s[i..]) {
             Some((alts, len)) => {
-              toks.push(GlobTok::Brace(alts));
+              let brace_seg_start = (i == 0 && at_seg_start) || (i > 0 && sb[i - 1] == b'/');
+              toks.push(GlobTok::Brace(alts, brace_seg_start));
               i += len;
             }
             None => {
@@ -1946,7 +1947,10 @@ pub mod glob {
             i = sb.len();
           }
           b'*' => {
-            let (j, is_globstar) = star_run(sb, i, sb.len());
+            let (j, mut is_globstar) = star_run(sb, i, sb.len());
+            if i == 0 && !at_seg_start {
+              is_globstar = false;
+            }
             if is_globstar && j < sb.len() {
               toks.push(GlobTok::GlobstarSlash);
               i = j + 1;
@@ -1981,8 +1985,8 @@ pub mod glob {
       }
       toks
     }
-    fn compile_slice(states: &mut Vec<NfaState>, s: &str, braces: bool, depth: usize, mut next: usize) -> usize {
-      for tok in Self::tokenize(s, braces, depth).into_iter().rev() {
+    fn compile_slice(states: &mut Vec<NfaState>, s: &str, braces: bool, depth: usize, at_seg_start: bool, mut next: usize) -> usize {
+      for tok in Self::tokenize(s, braces, depth, at_seg_start).into_iter().rev() {
         next = match tok {
           GlobTok::Dead => Self::push(states, NfaState::Dead),
           GlobTok::Lit(ch) => Self::push(states, NfaState::Lit(ch, next)),
@@ -2014,10 +2018,10 @@ pub mod glob {
             states.push(NfaState::AnyChar(loop_s));
             Self::push(states, NfaState::SlashOrEnd(next, loop_s))
           }
-          GlobTok::Brace(alts) => {
+          GlobTok::Brace(alts, brace_seg_start) => {
             let mut acc: Option<usize> = None;
             for a in alts {
-              let e = Self::compile_slice(states, a, true, depth + 1, next);
+              let e = Self::compile_slice(states, a, true, depth + 1, brace_seg_start, next);
               acc = Some(match acc {
                 None => e,
                 Some(prev) => Self::push(states, NfaState::Split(prev, e)),
@@ -3595,16 +3599,32 @@ pub mod memory {
     }
     Ok(u)
   }
+  fn reserve_budget(budget: &AtomicUsize, amount: usize, max_total: usize, url: &Url) -> FsResult<()> {
+    if amount == 0 {
+      return Ok(());
+    }
+    budget.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(amount).filter(|&n| n <= max_total)).map_err(|_| quota_err(url, "max_total_bytes")).map(|_| ())
+  }
+  fn reconcile_budget(budget: &AtomicUsize, max_total: usize, bd: isize, guard: Option<&mut BudgetGuard>, url: &Url) -> FsResult<()> {
+    let reserved = guard.as_ref().map_or(0, |g| g.1);
+    let (add, sub) = if bd >= 0 { (bd as usize, reserved) } else { (0, reserved.saturating_add(bd.unsigned_abs())) };
+    if add > sub {
+      reserve_budget(budget, add - sub, max_total, url)?;
+    } else if sub > add {
+      budget.fetch_sub(sub - add, Ordering::AcqRel);
+    }
+    if let Some(g) = guard {
+      g.disarm();
+    }
+    Ok(())
+  }
   struct BudgetGuard(Arc<AtomicUsize>, usize);
   impl BudgetGuard {
     fn new(b: &Arc<AtomicUsize>) -> Self {
       Self(Arc::clone(b), 0)
     }
     fn reserve_more(&mut self, amount: usize, max_total: usize, url: &Url) -> FsResult<()> {
-      if amount == 0 {
-        return Ok(());
-      }
-      self.0.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(amount).filter(|&n| n <= max_total)).map_err(|_| quota_err(url, "max_total_bytes"))?;
+      reserve_budget(&self.0, amount, max_total, url)?;
       self.1 += amount;
       Ok(())
     }
@@ -3672,14 +3692,8 @@ pub mod memory {
     ensure(!(bd > 0 && st.total_bytes.saturating_add(bd as usize) > q.max_total), || quota_err(url, "max_total_bytes"))?;
     ensure(!(ed > 0 && st.total_entries.saturating_add(ed as usize) > q.max_entries), || quota_err(url, "max_entries"))
   }
-  fn reserve_budget(budget: &AtomicUsize, bd: isize, max_total: usize, url: &Url) -> FsResult<()> {
-    if bd > 0 {
-      let delta = bd as usize;
-      budget.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(delta).filter(|&n| n <= max_total)).map_err(|_| quota_err(url, "max_total_bytes"))?;
-    }
-    Ok(())
-  }
-  fn finish_delta(st: &mut State, budget: &AtomicUsize, bd: isize, ed: isize) {
+  fn release_delta(st: &mut State, budget: &AtomicUsize, bd: isize, ed: isize) {
+    debug_assert!(bd <= 0, "positive byte deltas must reserve via atomic CAS budget helper");
     (st.total_bytes, st.total_entries) = (st.total_bytes.saturating_add_signed(bd), st.total_entries.saturating_add_signed(ed));
     if bd < 0 {
       budget.fetch_sub(bd.unsigned_abs(), Ordering::AcqRel);
@@ -3840,9 +3854,12 @@ pub mod memory {
       let (now, mut st, mut acc) = (now_millis(), write(&self.state), Stage::default());
       visit(self.quotas, &st, &mut acc, tree, &base)?;
       let (stage, first_url, bd, ed) = acc;
-      let quota_url = first_url.as_ref().unwrap_or(&base);
-      check_quotas(&st, self.quotas, bd, ed, None, quota_url)?;
-      reserve_budget(&self.budget, bd, self.quotas.max_total, quota_url)?;
+      let err_url = first_url.as_ref().unwrap_or(&base);
+      check_quotas(&st, self.quotas, bd, ed, None, err_url)?;
+      let mut guard = BudgetGuard::new(&self.budget);
+      if bd > 0 {
+        guard.reserve_more(bd as usize, self.quotas.max_total, err_url)?;
+      }
       for ((root, segs), data) in stage {
         match data {
           Some(bytes) => {
@@ -3854,7 +3871,8 @@ pub mod memory {
           }
         }
       }
-      finish_delta(&mut st, &self.budget, bd, ed);
+      reconcile_budget(&self.budget, self.quotas.max_total, bd, Some(&mut guard), err_url)?;
+      (st.total_bytes, st.total_entries) = (st.total_bytes.saturating_add_signed(bd), st.total_entries.saturating_add_signed(ed));
       Ok(())
     }
     fn with_write<T>(&self, f: impl FnOnce(&mut State) -> FsResult<(T, Notes)>) -> FsResult<T> {
@@ -3891,17 +3909,7 @@ pub mod memory {
       let new_len = if append && !created { pb.saturating_add(data.len()) } else { data.len() };
       let (bd, ed) = (new_len as isize - pb as isize, isize::from(created));
       check_quotas(st, self.quotas, bd, ed, Some(new_len), u)?;
-      let reserved = guard.as_ref().map_or(0, |g| g.1);
-      let (add, sub) = if bd >= 0 { (bd as usize, reserved) } else { (0, reserved.saturating_add(bd.unsigned_abs())) };
-      if add > sub {
-        let delta = add - sub;
-        self.budget.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(delta).filter(|&n| n <= self.quotas.max_total)).map_err(|_| quota_err(u, "max_total_bytes"))?;
-      } else if sub > add {
-        self.budget.fetch_sub(sub - add, Ordering::AcqRel);
-      }
-      if let Some(g) = guard {
-        g.disarm();
-      }
+      reconcile_budget(&self.budget, self.quotas.max_total, bd, guard, u)?;
       let ver = st.next_version();
       let tree = st.root_mut(root, now);
       if created {
@@ -4042,11 +4050,13 @@ pub mod memory {
         ensure(st.get(&loc.root, &segs).is_none(), || exists(&loc.url))?;
         let bd = target.len() as isize;
         check_quotas(st, self.quotas, bd, 1, Some(target.len()), &loc.url)?;
-        reserve_budget(&self.budget, bd, self.quotas.max_total, &loc.url)?;
+        let mut guard = BudgetGuard::new(&self.budget);
+        guard.reserve_more(target.len(), self.quotas.max_total, &loc.url)?;
         let tree = st.root_mut(&loc.root, now);
         touch_parent(tree, &segs, now);
         tree.insert(segs.clone(), Node { kind: NodeKind::Symlink(target), mtime: now, mode: 0o777, version: String::new() });
-        finish_delta(st, &self.budget, bd, 1);
+        reconcile_budget(&self.budget, self.quotas.max_total, bd, Some(&mut guard), &loc.url)?;
+        (st.total_bytes, st.total_entries) = (st.total_bytes.saturating_add_signed(bd), st.total_entries.saturating_add_signed(1));
         Ok(((), notify(st, &loc.root, &segs, &loc.url, WatchEventKind::Create)))
       })
     }
@@ -4072,14 +4082,18 @@ pub mod memory {
         let NodeKind::File(ref d) = st.get(&loc.root, &segs).ok_or_else(|| nf(&loc.url))?.kind else { return Err(is_dir(&loc.url)) };
         let bd = new_len as isize - d.len() as isize;
         check_quotas(st, self.quotas, bd, 0, Some(new_len), &loc.url)?;
-        reserve_budget(&self.budget, bd, self.quotas.max_total, &loc.url)?;
+        let mut guard = BudgetGuard::new(&self.budget);
+        if bd > 0 {
+          guard.reserve_more(bd as usize, self.quotas.max_total, &loc.url)?;
+        }
         let (now, ver) = (now_millis(), st.next_version());
         let node = st.roots.get_mut(&loc.root).and_then(|t| t.get_mut(&segs)).ok_or_else(|| nf(&loc.url))?;
         if let NodeKind::File(ref mut buf) = node.kind {
           buf.resize(new_len, 0);
         }
         (node.mtime, node.version) = (now, ver);
-        finish_delta(st, &self.budget, bd, 0);
+        reconcile_budget(&self.budget, self.quotas.max_total, bd, Some(&mut guard), &loc.url)?;
+        st.total_bytes = st.total_bytes.saturating_add_signed(bd);
         let ev_url = loc.ev_url(&segs);
         Ok(((), notify(st, &loc.root, &segs, &ev_url, WatchEventKind::Modify)))
       })
@@ -4123,7 +4137,7 @@ pub mod memory {
         }
         touch_parent(tree, &s_segs, now);
         touch_parent(tree, &d_segs, now);
-        finish_delta(st, &self.budget, bd, ed);
+        release_delta(st, &self.budget, bd, ed);
         let mut notes = if src_dir {
           notify_subtree(st, &sl.root, moved.iter().map(|(o, _, d)| (o.as_slice(), *d)), &s_segs, &sl.url, WatchEventKind::Remove, WatchEventKind::RemoveDir)
         } else {
@@ -4156,7 +4170,7 @@ pub mod memory {
           }
         }
         touch_parent(tree, &segs, now);
-        finish_delta(st, &self.budget, bd, ed);
+        release_delta(st, &self.budget, bd, ed);
         let notes = if dir && recursive {
           notify_subtree(st, &loc.root, removed.iter().rev().map(|(k, d)| (k.as_slice(), *d)), &segs, &loc.url, WatchEventKind::Remove, WatchEventKind::RemoveDir)
         } else {
@@ -4251,7 +4265,7 @@ pub mod memory {
           touch_parent(tree, first, now);
         }
         to_add.into_iter().for_each(|p| _ = tree.insert(p, Node::dir(now)));
-        finish_delta(st, &self.budget, 0, ed);
+        release_delta(st, &self.budget, 0, ed);
         Ok(((), notify(st, &loc.root, &segs, &loc.url, WatchEventKind::CreateDir)))
       })
     }

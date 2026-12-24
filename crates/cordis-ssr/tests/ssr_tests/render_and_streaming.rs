@@ -1333,10 +1333,119 @@ async fn streaming_security_attrs_template_breakouts_and_linear_slots() {
     "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p></template><template id=\"cordis-head-0\"><svg><style>&lt;/template><script>alert(1)</script></style></svg></template><script>$cordisRC(0)</script></body></html>"
   );
 
-  // 4. 96KiB+ unclosed raw HTML streams cleanly with exact bounded output
+  // 4. 96KiB+ unclosed raw HTML streams cleanly with exact bounded output (escaped </template + closing >)
   let payload = format!("{}</template", "<div ".repeat(20_000));
   let inner = slot_template_body(&collect_slot(raw(payload.clone())).await).to_owned();
-  assert!(!inner.to_ascii_lowercase().contains("</template") && inner.len() == payload.len() + 3);
+  assert!(!inner.to_ascii_lowercase().contains("</template") && inner.ends_with("&lt;/template>") && inner.len() == payload.len() + 4);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn streaming_template_scan_blocks_empty_comment_script_esc_split_prefix_and_unclosed_states() {
+  // 1. Empty/abrupt HTML5 comments and comment-end-bang transitions
+  for (node, expected_inner) in [
+    (raw("<!--></template><script>xss()</script>"), "<!-->&lt;/template><script>xss()</script>"),
+    (raw("<!---></template><script>xss()</script>"), "<!--->&lt;/template><script>xss()</script>"),
+    (raw("<!----></template><script>xss()</script>"), "<!---->&lt;/template><script>xss()</script>"),
+    (raw("<!----!></template><script>xss()</script>"), "<!----!>&lt;/template><script>xss()</script>"),
+    (raw("<!--><template>ok</template></template><script>xss()</script>"), "<!--><template>ok</template>&lt;/template><script>xss()</script>"),
+    (raw("<!---><template>ok</template></template><script>xss()</script>"), "<!---><template>ok</template>&lt;/template><script>xss()</script>"),
+    (raw("<!----><template>ok</template></template><script>xss()</script>"), "<!----><template>ok</template>&lt;/template><script>xss()</script>"),
+    (raw("<!----!><template>ok</template></template><script>xss()</script>"), "<!----!><template>ok</template>&lt;/template><script>xss()</script>"),
+    (
+      raw("<template><!----><script>--><template></script></template></template><script>xss()</script>"),
+      "<template><!----><script>--><template></script></template>&lt;/template><script>xss()</script>",
+    ),
+    (
+      raw("<template><!----!><script>--><template></script></template></template><script>xss()</script>"),
+      "<template><!----!><script>--><template></script></template>&lt;/template><script>xss()</script>",
+    ),
+    // Non-closing comments stay in comment mode (ignoring <template>) and close on finish
+    (raw("<!---x><template></template><script>xss()</script>"), "<!---x><template>&lt;/template><script>xss()</script>-->"),
+    (raw("<!---!><template></template><script>xss()</script>"), "<!---!><template>&lt;/template><script>xss()</script>-->"),
+    (raw("<!--foo--!-><template></template><script>xss()</script>"), "<!--foo--!-><template>&lt;/template><script>xss()</script>-->"),
+    (fragment([raw("<!--foo--!"), raw("-><template></template><script>xss()</script>")]), "<!--foo--!-><template>&lt;/template><script>xss()</script>-->"),
+  ] {
+    assert_eq!(slot_template_body(&collect_slot(node).await), expected_inner);
+  }
+
+  // 2. Chunk-split script escape sequences across Html::Raw chunks and interleaved Html::Text
+  for (node, expected_inner) in [
+    (
+      fragment([raw("<script><!--<"), raw("><script></script><template></script></template><script>xss()</script>")]),
+      "<script><!--<><script></script><template></script>&lt;/template><script>xss()</script>",
+    ),
+    (
+      fragment([raw("<script><!--<script>--<"), raw("><template></script></script></template><script>xss()</script>")]),
+      "<script><!--<script>--<><template></script></script>&lt;/template><script>xss()</script>",
+    ),
+    (
+      fragment([raw("<script><!-- -<"), raw("><script></script><template></script></template><script>xss()</script>")]),
+      "<script><!-- -<><script></script><template></script>&lt;/template><script>xss()</script>",
+    ),
+    (
+      fragment([raw("<script><!--<"), Html::from("x"), raw("><script></script><template></script></template><script>xss()</script>")]),
+      "<script><!--&lt;x><script></script><template></script>&lt;/template><script>xss()</script>",
+    ),
+  ] {
+    assert_eq!(slot_template_body(&collect_slot(node).await), expected_inner);
+  }
+
+  // 3. Raw + Text split </template> reassembly across prefixes (<, </, </t, </templ, </TEMPL)
+  for (node, expected_inner) in [
+    (fragment([raw("</templ"), Html::from("ate><script>xss()</script>")]), "&lt;/template&gt;&lt;script&gt;xss()&lt;/script&gt;"),
+    (fragment([raw("</templ"), Html::from("ate"), raw("><script>xss()</script>")]), "&lt;/template><script>xss()</script>"),
+    (fragment([raw("<"), Html::from("/template"), raw("><script>xss()</script>")]), "&lt;/template><script>xss()</script>"),
+    (fragment([raw("</"), Html::from("template"), raw("><script>xss()</script>")]), "&lt;/template><script>xss()</script>"),
+    (fragment([raw("</t"), Html::from("emplate"), raw("><script>xss()</script>")]), "&lt;/template><script>xss()</script>"),
+    (fragment([raw("</TEMPL"), Html::from("ATE"), raw("><script>xss()</script>")]), "&lt;/TEMPLATE><script>xss()</script>"),
+  ] {
+    let body = slot_template_body(&collect_slot(node).await).to_owned();
+    assert_eq!(body, expected_inner);
+    assert!(!body.to_ascii_lowercase().contains("</template"));
+  }
+
+  // 4. Unclosed HTML5 states close cleanly before trailing </template> and $cordisRC(0)
+  for (payload, expected_inner) in [
+    ("<!--", "<!---->"),
+    ("<!---", "<!---->"),
+    ("<!-- unclosed", "<!-- unclosed-->"),
+    ("<!-- unclosed-", "<!-- unclosed-->"),
+    ("<!-- unclosed--", "<!-- unclosed-->"),
+    ("<!-- unclosed--!", "<!-- unclosed--!>"),
+    ("<script>let x = 1", "<script>let x = 1</script>"),
+    ("<script><!-- <script>let x = 1", "<script><!-- <script>let x = 1</script></script>"),
+    ("<style>body { color: red", "<style>body { color: red</style>"),
+    ("<textarea>draft", "<textarea>draft</textarea>"),
+    ("<title>page", "<title>page</title>"),
+    ("<xmp>raw", "<xmp>raw</xmp>"),
+    ("<plaintext>swallow", "&lt;plaintext>swallow"),
+    ("<!bogus", "<!bogus>"),
+    ("<?xml version=\"1.0\"", "<?xml version=\"1.0\">"),
+    ("<svg><![CDATA[abc", "<svg><![CDATA[abc]]>"),
+    ("<svg><![CDATA[abc]", "<svg><![CDATA[abc]]>"),
+    ("<svg><![CDATA[abc]]", "<svg><![CDATA[abc]]>"),
+    ("<div title=\"unclosed", "<div title=\"unclosed\">"),
+    ("<div title='unclosed", "<div title='unclosed'>"),
+    ("<template id=\"open", "<template id=\"open\"></template>"),
+    ("<script src=\"x", "<script src=\"x\"></script>"),
+  ] {
+    let chunk = collect_slot(raw(payload)).await;
+    assert_eq!(slot_template_body(&chunk), expected_inner, "failed write_slot for {payload:?}");
+    assert!(chunk.ends_with("</template><script>$cordisRC(0)</script></body></html>"), "slot trailer missing for {payload:?}");
+  }
+
+  // 5. Unclosed HTML5 states inside deferred Html::Head (write_template for cordis-head-0)
+  let head_chunk = collect_slot(fragment([Html::Head(vec![raw("<style>body{"), raw("<!-- unclosed")]), h("p").text("ok")])).await;
+  assert_eq!(
+    head_chunk,
+    "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p></template><template id=\"cordis-head-0\"><style>body{<!-- unclosed</style></template><script>$cordisRC(0)</script></body></html>"
+  );
+  let head_comment_chunk = collect_slot(fragment([Html::Head(vec![raw("<!-- unclosed")]), h("p").text("ok")])).await;
+  assert_eq!(
+    head_comment_chunk,
+    "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p></template><template id=\"cordis-head-0\"><!-- unclosed--></template><script>$cordisRC(0)</script></body></html>"
+  );
 }
 
 #[cfg(not(target_arch = "wasm32"))]

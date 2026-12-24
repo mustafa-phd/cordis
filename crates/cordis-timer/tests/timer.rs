@@ -601,6 +601,53 @@ fn rejects_oversized_cron_expressions_and_excessive_segments_in_parse_and_postca
 }
 
 #[test]
+fn cron_schedule_leap_year_rollover_and_exhaustion_boundaries() {
+  // Year rollover in UTC and across positive/negative UTC offsets.
+  let yearly = CronSchedule::parse("@yearly").unwrap();
+  assert_eq!(yearly.next_utc_secs_after(utc(2024, 12, 31, 23, 59, 59)), Some(utc(2025, 1, 1, 0, 0, 0)));
+  assert_eq!(yearly.next_utc_secs_after(utc(2025, 1, 1, 0, 0, 0)), Some(utc(2026, 1, 1, 0, 0, 0)));
+
+  let yearly_plus9 = CronSchedule::parse_with_offset("@yearly", 9 * 3600).unwrap();
+  assert_eq!(yearly_plus9.next_utc_secs_after(utc(2024, 12, 31, 14, 59, 59)), Some(utc(2024, 12, 31, 15, 0, 0)));
+  let yearly_minus5 = CronSchedule::parse_with_offset("@yearly", -5 * 3600).unwrap();
+  assert_eq!(yearly_minus5.next_utc_secs_after(utc(2025, 1, 1, 4, 59, 59)), Some(utc(2025, 1, 1, 5, 0, 0)));
+
+  // Feb 29 leap year boundaries: 4-year, 8-year non-leap century (2100), 400-year leap century (2400).
+  let feb29 = CronSchedule::parse("0 0 29 2 *").unwrap();
+  assert_eq!(feb29.next_utc_secs_after(utc(2024, 2, 29, 0, 0, 0)), Some(utc(2028, 2, 29, 0, 0, 0)));
+  assert_eq!(feb29.next_utc_secs_after(utc(2096, 2, 29, 0, 0, 0)), Some(utc(2104, 2, 29, 0, 0, 0)));
+  assert_eq!(feb29.next_utc_secs_after(utc(2396, 2, 29, 0, 0, 0)), Some(utc(2400, 2, 29, 0, 0, 0)));
+
+  // 40-year max Gregorian gap for 5th Thursday in February across non-leap century 2100 (2080 -> 2120).
+  let feb_fifth_thu = CronSchedule::parse("0 0 ? 2 THU#5").unwrap();
+  assert_eq!(feb_fifth_thu.next_utc_secs_after(utc(2080, 2, 29, 0, 0, 0)), Some(utc(2120, 2, 29, 0, 0, 0)));
+
+  // Exhaustion / overflow boundaries return None cleanly without spinning or overflowing.
+  let every_sec = CronSchedule::parse("* * * * * *").unwrap();
+  assert_eq!(every_sec.next_utc_secs_after(i64::MAX), None);
+  assert_eq!(yearly.next_utc_secs_after(i64::MAX - 1), None);
+  assert_eq!(feb29.next_utc_secs_after(i64::MAX - 86_400), None);
+
+  // Millisecond multiplication overflow when next_utc_secs_after succeeds beyond i64::MAX / 1000.
+  let near_ms_max = (i64::MAX / 1_000) * 1_000;
+  assert_eq!(every_sec.next_utc_millis_after(near_ms_max), None);
+
+  // Offset overflow near i64::MAX and i64::MIN.
+  let max_off = CronSchedule::parse_with_offset("* * * * * *", MAX_UTC_OFFSET_SECS).unwrap();
+  assert_eq!(max_off.next_utc_secs_after(i64::MAX - i64::from(MAX_UTC_OFFSET_SECS)), None);
+  let min_off = CronSchedule::parse_with_offset("@yearly", MIN_UTC_OFFSET_SECS).unwrap();
+  assert_eq!(min_off.next_utc_secs_after(i64::MAX), None);
+
+  // Upcoming iterators remain fused after hitting exhaustion.
+  let mut secs_it = yearly.upcoming_utc_secs_after(i64::MAX - 1);
+  assert_eq!(secs_it.next(), None);
+  assert_eq!(secs_it.next(), None);
+  let mut ms_it = every_sec.upcoming_utc_millis_after(near_ms_max);
+  assert_eq!(ms_it.next(), None);
+  assert_eq!(ms_it.next(), None);
+}
+
+#[test]
 fn pre_1970_negative_epoch_cron_schedule_calculations() {
   let every_sec = CronSchedule::parse("* * * * * *").unwrap();
 
@@ -651,6 +698,11 @@ mod runtime_tests {
     for _ in 0..n {
       tokio::task::yield_now().await;
     }
+  }
+
+  fn virtual_clock(base_ms: i64) -> impl Fn() -> i64 + Send + 'static {
+    let os_start = std::time::Instant::now();
+    move || base_ms.saturating_add(i64::try_from(os_start.elapsed().as_millis()).unwrap_or(i64::MAX))
   }
 
   #[tokio::test(start_paused = true)]
@@ -883,20 +935,15 @@ mod runtime_tests {
         });
 
         let (cs_n, cd, cc) = (Arc::clone(&cs_n), Arc::clone(&cd), Arc::clone(&cc));
-        let h_cron = cron_with_clock(
-          &ctx,
-          CronSchedule::parse("* * * * * *").unwrap(),
-          || utc(2025, 1, 1, 0, 0, 0) * 1_000 + 500,
-          move || {
-            let (cs_n, cd, cc) = (Arc::clone(&cs_n), Arc::clone(&cd), Arc::clone(&cc));
-            async move {
-              let _drop = DropMarker(cd);
-              cs_n.notify_one();
-              std::future::pending::<()>().await;
-              cc.store(true, Ordering::SeqCst);
-            }
-          },
-        );
+        let h_cron = cron_with_clock(&ctx, CronSchedule::parse("* * * * * *").unwrap(), virtual_clock(utc(2025, 1, 1, 0, 0, 0) * 1_000), move || {
+          let (cs_n, cd, cc) = (Arc::clone(&cs_n), Arc::clone(&cd), Arc::clone(&cc));
+          async move {
+            let _drop = DropMarker(cd);
+            cs_n.notify_one();
+            std::future::pending::<()>().await;
+            cc.store(true, Ordering::SeqCst);
+          }
+        });
 
         *handles_slot.lock().unwrap() = Some((h_after, h_every, h_cron));
         Ok(EffectOutput::None)
@@ -988,7 +1035,7 @@ mod runtime_tests {
 
     let sleeping_after = root.after(Duration::from_secs(60), async {});
     let sleeping_every = root.every(Duration::from_secs(60), || async {});
-    let sleeping_cron = cron_with_clock(&root, CronSchedule::parse("0 0 1 1 *").unwrap(), || utc(2025, 1, 1, 0, 0, 0) * 1_000, || async {});
+    let sleeping_cron = cron_with_clock(&root, CronSchedule::parse("0 0 1 1 *").unwrap(), virtual_clock(utc(2025, 6, 1, 0, 0, 0) * 1_000), || async {});
 
     tokio::time::sleep(Duration::from_millis(20)).await;
     yield_rounds(4).await;
@@ -1031,20 +1078,15 @@ mod runtime_tests {
     assert_eq!(TimerService::NAME, "std:timer");
     root.provide(Arc::new(svc)).expect("provide TimerService");
 
-    let base_ms = utc(2025, 1, 1, 0, 0, 0) * 1_000 + 500;
+    let base_ms = utc(2025, 1, 1, 0, 0, 0) * 1_000;
     let sec_hits = Arc::new(AtomicUsize::new(0));
     let sh = Arc::clone(&sec_hits);
-    let h_sec = cron_with_clock(
-      &root,
-      CronSchedule::parse("* * * * * *").unwrap(),
-      move || base_ms,
-      move || {
-        let sh = Arc::clone(&sh);
-        async move {
-          sh.fetch_add(1, Ordering::SeqCst);
-        }
-      },
-    );
+    let h_sec = cron_with_clock(&root, CronSchedule::parse("* * * * * *").unwrap(), virtual_clock(base_ms), move || {
+      let sh = Arc::clone(&sh);
+      async move {
+        sh.fetch_add(1, Ordering::SeqCst);
+      }
+    });
 
     for expected in 1..=5 {
       tokio::time::advance(Duration::from_secs(1)).await;
@@ -1059,31 +1101,21 @@ mod runtime_tests {
 
     let five_sec_hits = Arc::new(AtomicUsize::new(0));
     let fsh = Arc::clone(&five_sec_hits);
-    let _h_5s = cron_with_clock(
-      &root,
-      CronSchedule::parse("*/5 * * * * *").unwrap(),
-      move || base_ms,
-      move || {
-        let fsh = Arc::clone(&fsh);
-        async move {
-          fsh.fetch_add(1, Ordering::SeqCst);
-        }
-      },
-    );
+    let _h_5s = cron_with_clock(&root, CronSchedule::parse("*/5 * * * * *").unwrap(), virtual_clock(base_ms), move || {
+      let fsh = Arc::clone(&fsh);
+      async move {
+        fsh.fetch_add(1, Ordering::SeqCst);
+      }
+    });
 
     let two_min_hits = Arc::new(AtomicUsize::new(0));
     let tmh = Arc::clone(&two_min_hits);
-    let _h_2m = cron_with_clock(
-      &root,
-      CronSchedule::parse("*/2 * * * *").unwrap(),
-      move || base_ms,
-      move || {
-        let tmh = Arc::clone(&tmh);
-        async move {
-          tmh.fetch_add(1, Ordering::SeqCst);
-        }
-      },
-    );
+    let _h_2m = cron_with_clock(&root, CronSchedule::parse("*/2 * * * *").unwrap(), virtual_clock(base_ms), move || {
+      let tmh = Arc::clone(&tmh);
+      async move {
+        tmh.fetch_add(1, Ordering::SeqCst);
+      }
+    });
 
     for expected in 1..=3 {
       tokio::time::advance(Duration::from_secs(5)).await;
@@ -1127,34 +1159,30 @@ mod runtime_tests {
     });
 
     let (ct, mw2, sig2) = (Arc::clone(&cron_ticks), Arc::clone(&max_wakers), signal.clone());
-    let _h_cron = cron_with_clock(
-      &root,
-      CronSchedule::parse("* * * * * *").unwrap(),
-      || utc(2025, 1, 1, 0, 0, 0) * 1_000 + 500,
-      move || {
-        let (ct, mw2, sig2) = (Arc::clone(&ct), Arc::clone(&mw2), sig2.clone());
-        async move {
-          mw2.fetch_max(sig2.waker_count(), Ordering::SeqCst);
-          ct.fetch_add(1, Ordering::SeqCst);
-        }
-      },
-    );
+    let _h_cron = cron_with_clock(&root, CronSchedule::parse("* * * * * *").unwrap(), virtual_clock(utc(2025, 1, 1, 0, 0, 0) * 1_000), move || {
+      let (ct, mw2, sig2) = (Arc::clone(&ct), Arc::clone(&mw2), sig2.clone());
+      async move {
+        mw2.fetch_max(sig2.waker_count(), Ordering::SeqCst);
+        ct.fetch_add(1, Ordering::SeqCst);
+      }
+    });
 
     yield_rounds(4).await;
-    assert_eq!(signal.waker_count(), 0, "timers must not register entries in AbortInner.wakers");
-    assert_eq!(signal.waker_slot_count(), 0, "AbortInner.wakers must stay empty");
-    assert_eq!(signal.listener_count(), 2, "each active timer should hold one scoped abort listener");
+    assert_eq!(signal.listener_count(), 0, "timers must not register AbortInner listeners via on_abort_scoped");
+    assert_eq!(signal.waker_count(), 2, "each active timer should hold one bounded abort waiter");
+    assert_eq!(signal.waker_slot_count(), 2, "bounded abort waiter slots must match active timers");
 
     for _ in 0..3 {
       tokio::time::advance(Duration::from_secs(1)).await;
       yield_rounds(4).await;
-      assert_eq!(signal.waker_count(), 0, "AbortInner.wakers must stay empty across ticks");
-      assert_eq!(signal.waker_slot_count(), 0);
+      assert_eq!(signal.listener_count(), 0, "AbortInner.listeners must stay empty across ticks");
+      assert_eq!(signal.waker_count(), 2, "abort waiter count must stay bounded across ticks");
+      assert_eq!(signal.waker_slot_count(), 2);
     }
 
     assert!(every_ticks.load(Ordering::SeqCst) >= 3);
     assert!(cron_ticks.load(Ordering::SeqCst) >= 3);
-    assert_eq!(max_wakers.load(Ordering::SeqCst), 0, "waker_count must be 0 during active timer callbacks");
+    assert_eq!(max_wakers.load(Ordering::SeqCst), 2, "waker_count must stay bounded at 2 during active timer callbacks");
 
     root.fiber().dispose().await.unwrap();
     assert_eq!(signal.waker_count(), 0);
@@ -1166,23 +1194,25 @@ mod runtime_tests {
     let root = Context::new();
     let signal = root.fiber().signal();
     assert_eq!(signal.listener_count(), 0);
+    assert_eq!(signal.waker_count(), 0);
 
     let h_every = root.every(Duration::from_secs(10), || async {});
     let h_cron = cron_with_clock(&root, CronSchedule::parse("* * * * * *").unwrap(), || utc(2025, 1, 1, 0, 0, 0) * 1_000, || async {});
     yield_rounds(4).await;
-    assert_eq!(signal.listener_count(), 2);
-    assert_eq!(signal.waker_count(), 0);
+    assert_eq!(signal.listener_count(), 0);
+    assert_eq!(signal.waker_count(), 2);
 
     h_every.cancel();
     yield_rounds(4).await;
-    assert_eq!(signal.listener_count(), 1, "cancelling every timer must drop its AbortSubscription");
+    assert_eq!(signal.listener_count(), 0);
+    assert_eq!(signal.waker_count(), 1, "cancelling every timer must drop its abort waiter");
 
     h_cron.cancel();
     yield_rounds(4).await;
-    assert_eq!(signal.listener_count(), 0, "cancelling cron timer must drop its AbortSubscription");
-    assert_eq!(signal.waker_count(), 0);
+    assert_eq!(signal.listener_count(), 0);
+    assert_eq!(signal.waker_count(), 0, "cancelling cron timer must drop its abort waiter");
 
-    // Cancelling before the spawned task runs its first poll must also leave zero listeners.
+    // Cancelling before the spawned task runs its first poll must also leave zero listeners and waiters.
     let h_imm_every = root.every(Duration::from_secs(10), || async {});
     let h_imm_cron = cron_with_clock(&root, CronSchedule::parse("* * * * * *").unwrap(), || utc(2025, 1, 1, 0, 0, 0) * 1_000, || async {});
     h_imm_every.cancel();
@@ -1222,24 +1252,19 @@ mod runtime_tests {
       }
     });
     let ach = Arc::clone(&active_cron_hits);
-    let h_cron = cron_with_clock(
-      &active_ctx,
-      CronSchedule::parse("* * * * * *").unwrap(),
-      || utc(2025, 1, 1, 0, 0, 0) * 1_000 + 500,
-      move || {
-        let ach = Arc::clone(&ach);
-        async move {
-          ach.fetch_add(1, Ordering::SeqCst);
-        }
-      },
-    );
+    let h_cron = cron_with_clock(&active_ctx, CronSchedule::parse("* * * * * *").unwrap(), virtual_clock(utc(2025, 1, 1, 0, 0, 0) * 1_000), move || {
+      let ach = Arc::clone(&ach);
+      async move {
+        ach.fetch_add(1, Ordering::SeqCst);
+      }
+    });
 
     tokio::time::advance(Duration::from_secs(1)).await;
     yield_rounds(4).await;
     assert!(active_every_hits.load(Ordering::SeqCst) >= 1);
     assert!(active_cron_hits.load(Ordering::SeqCst) >= 1);
-    assert_eq!(active_signal.waker_count(), 0);
-    assert_eq!(active_signal.listener_count(), 2);
+    assert_eq!(active_signal.listener_count(), 0);
+    assert_eq!(active_signal.waker_count(), 2);
 
     let every_before = active_every_hits.load(Ordering::SeqCst);
     let cron_before = active_cron_hits.load(Ordering::SeqCst);
@@ -1366,20 +1391,15 @@ mod runtime_tests {
     let release_first = Arc::new(Notify::new());
 
     let (h, started, release) = (Arc::clone(&hits), Arc::clone(&first_started), Arc::clone(&release_first));
-    let handle = cron_with_clock(
-      &root,
-      CronSchedule::parse("* * * * * *").unwrap(),
-      || utc(2025, 1, 1, 0, 0, 0) * 1_000 + 500,
-      move || {
-        let (h, started, release) = (Arc::clone(&h), Arc::clone(&started), Arc::clone(&release));
-        async move {
-          if h.fetch_add(1, Ordering::SeqCst) == 0 {
-            started.notify_one();
-            release.notified().await;
-          }
+    let handle = cron_with_clock(&root, CronSchedule::parse("* * * * * *").unwrap(), virtual_clock(utc(2025, 1, 1, 0, 0, 0) * 1_000), move || {
+      let (h, started, release) = (Arc::clone(&h), Arc::clone(&started), Arc::clone(&release));
+      async move {
+        if h.fetch_add(1, Ordering::SeqCst) == 0 {
+          started.notify_one();
+          release.notified().await;
         }
-      },
-    );
+      }
+    });
 
     let wait_started = first_started.notified();
     tokio::pin!(wait_started);
@@ -1423,6 +1443,11 @@ mod runtime_tests {
     });
     h_cancelled.cancel();
     assert!(h_cancelled.is_cancelled());
+
+    let h_cron_in = svc.cron_in(&root, CronSchedule::parse("0 0 1 1 *").unwrap(), || async {});
+    assert!(h_cron_in.is_active());
+    h_cron_in.cancel();
+    assert!(h_cron_in.is_cancelled());
 
     let every_hits = Arc::new(AtomicUsize::new(0));
     let eh = Arc::clone(&every_hits);
@@ -2017,6 +2042,54 @@ mod runtime_tests {
   }
 
   #[tokio::test(start_paused = true)]
+  async fn cron_with_clock_exits_cleanly_when_schedule_exhausts() {
+    let root = Context::new();
+    let signal = root.fiber().signal();
+    let hits = Arc::new(AtomicUsize::new(0));
+
+    let h1 = Arc::clone(&hits);
+    let max_handle = cron_with_clock(
+      &root,
+      CronSchedule::parse("* * * * * *").unwrap(),
+      || i64::MAX,
+      move || {
+        let h1 = Arc::clone(&h1);
+        async move {
+          h1.fetch_add(1, Ordering::SeqCst);
+        }
+      },
+    );
+
+    let near_ms_max = (i64::MAX / 1_000) * 1_000;
+    let h2 = Arc::clone(&hits);
+    let overflow_handle = cron_with_clock(
+      &root,
+      CronSchedule::parse("* * * * * *").unwrap(),
+      move || near_ms_max,
+      move || {
+        let h2 = Arc::clone(&h2);
+        async move {
+          h2.fetch_add(1, Ordering::SeqCst);
+        }
+      },
+    );
+
+    yield_rounds(6).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "exhausted cron schedules must not fire");
+    assert!(!max_handle.is_active(), "exhausted cron handle must become inactive");
+    assert!(!max_handle.is_cancelled(), "exhausted cron handle must complete naturally without cancellation");
+    assert!(!overflow_handle.is_active(), "overflow-exhausted cron handle must become inactive");
+    assert!(!overflow_handle.is_cancelled(), "overflow-exhausted cron handle must complete naturally without cancellation");
+    assert_eq!(signal.listener_count(), 0, "exhausted cron tasks must drop abort subscriptions");
+
+    tokio::time::advance(Duration::from_secs(60)).await;
+    yield_rounds(4).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
   async fn cron_with_clock_exhaustion_completes_cleanly_with_zero_listeners() {
     let root = Context::new();
     let signal = root.fiber().signal();
@@ -2067,14 +2140,16 @@ mod runtime_tests {
 
     yield_rounds(4).await;
     assert!(final_handle.is_active());
-    assert_eq!(signal.listener_count(), 1);
+    assert_eq!(signal.listener_count(), 0);
+    assert_eq!(signal.waker_count(), 1);
 
     tokio::time::advance(Duration::from_secs(1)).await;
     yield_rounds(6).await;
     assert_eq!(final_hits.load(Ordering::SeqCst), 1, "cron must fire its final representable occurrence");
     assert!(!final_handle.is_active(), "cron handle must complete after schedule exhaustion");
     assert!(!final_handle.is_cancelled(), "naturally exhausted cron handle must remain uncancelled");
-    assert_eq!(signal.listener_count(), 0, "exhausted cron task must drop its abort listener after final firing");
+    assert_eq!(signal.listener_count(), 0, "exhausted cron task must leave zero abort listeners after final firing");
+    assert_eq!(signal.waker_count(), 0, "exhausted cron task must drop its abort waiter after final firing");
 
     root.fiber().dispose().await.unwrap();
   }
@@ -2175,6 +2250,171 @@ mod runtime_tests {
       assert_eq!(earlier_hits.load(Ordering::SeqCst), expected);
     }
     h_earlier.cancel();
+
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn immediate_fiber_disposal_marks_unpolled_timers_cancelled_and_inactive_with_zero_listeners() {
+    let root = Context::new();
+    let child_ctx_slot = Arc::new(std::sync::Mutex::new(None::<Context>));
+    let slot_c = Arc::clone(&child_ctx_slot);
+    let child_fiber = root
+      .inject(cordis_core::Inject::default(), move |ctx| {
+        *slot_c.lock().unwrap() = Some(ctx.clone());
+        Ok(EffectOutput::None)
+      })
+      .expect("mount child fiber");
+    yield_rounds(4).await;
+
+    let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
+    let child_signal = child_ctx.fiber().signal();
+
+    // First, complete one timer naturally before disposal to ensure it stays uncancelled after disposal.
+    let completed = child_ctx.after(Duration::ZERO, async {});
+    yield_rounds(4).await;
+    assert!(!completed.is_active());
+    assert!(!completed.is_cancelled());
+    assert_eq!(child_signal.listener_count(), 0);
+    assert_eq!(child_signal.waker_count(), 0);
+
+    // Schedule after/every/cron timers WITHOUT yielding so none of their spawned tasks have polled yet.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (h1, h2, h3) = (Arc::clone(&hits), Arc::clone(&hits), Arc::clone(&hits));
+    let unpolled_after = child_ctx.after(Duration::from_secs(10), async move {
+      h1.fetch_add(1, Ordering::SeqCst);
+    });
+    let unpolled_every = child_ctx.every(Duration::from_secs(10), move || {
+      let h2 = Arc::clone(&h2);
+      async move {
+        h2.fetch_add(1, Ordering::SeqCst);
+      }
+    });
+    let unpolled_cron = cron_with_clock(
+      &child_ctx,
+      CronSchedule::parse("* * * * * *").unwrap(),
+      || utc(2025, 1, 1, 0, 0, 0) * 1_000 + 500,
+      move || {
+        let h3 = Arc::clone(&h3);
+        async move {
+          h3.fetch_add(1, Ordering::SeqCst);
+        }
+      },
+    );
+
+    assert!(unpolled_after.is_active() && !unpolled_after.is_cancelled());
+    assert!(unpolled_every.is_active() && !unpolled_every.is_cancelled());
+    assert!(unpolled_cron.is_active() && !unpolled_cron.is_cancelled());
+    assert_eq!(child_signal.listener_count(), 0, "unpolled timers must not register abort listeners");
+    assert_eq!(child_signal.waker_count(), 0, "unpolled timers have not polled abort waiter yet");
+
+    // Observe handle state synchronously inside an abort hook, before any spawned timer task has polled.
+    let observed_in_hook = Arc::new(AtomicBool::new(false));
+    let obs = Arc::clone(&observed_in_hook);
+    let (c_chk, a_chk, e_chk, cr_chk) = (completed.clone(), unpolled_after.clone(), unpolled_every.clone(), unpolled_cron.clone());
+    let _hook = child_signal.on_abort_scoped(move || {
+      assert!(!c_chk.is_cancelled() && !c_chk.is_active(), "completed timer must stay uncancelled when abort fires");
+      assert!(a_chk.is_cancelled() && !a_chk.is_active(), "unpolled after timer must report cancelled immediately on abort");
+      assert!(e_chk.is_cancelled() && !e_chk.is_active(), "unpolled every timer must report cancelled immediately on abort");
+      assert!(cr_chk.is_cancelled() && !cr_chk.is_active(), "unpolled cron timer must report cancelled immediately on abort");
+      obs.store(true, Ordering::SeqCst);
+    });
+
+    child_fiber.dispose().await.expect("dispose child fiber");
+
+    assert!(observed_in_hook.load(Ordering::SeqCst), "synchronous abort hook must have verified unpolled handle state");
+    assert!(!completed.is_cancelled() && !completed.is_active());
+    assert!(unpolled_after.is_cancelled() && !unpolled_after.is_active());
+    assert!(unpolled_every.is_cancelled() && !unpolled_every.is_active());
+    assert!(unpolled_cron.is_cancelled() && !unpolled_cron.is_active());
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(child_signal.listener_count(), 0);
+    assert_eq!(child_signal.waker_count(), 0);
+
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn biased_cancellation_wins_over_ready_callbacks_with_zero_lingering_listeners() {
+    let root = Context::new();
+    let root_signal = root.fiber().signal();
+
+    // 1. Handle cancellation wins over a simultaneously ready in-flight callback.
+    let entered = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let resumed_after_cancel = Arc::new(AtomicBool::new(false));
+
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    entered_wait.as_mut().enable();
+
+    let (e1, g1, r1) = (Arc::clone(&entered), Arc::clone(&gate), Arc::clone(&resumed_after_cancel));
+    let handle = root.after(Duration::ZERO, async move {
+      let w = g1.notified();
+      tokio::pin!(w);
+      w.as_mut().enable();
+      e1.notify_one();
+      w.await;
+      r1.store(true, Ordering::SeqCst);
+    });
+
+    entered_wait.await;
+    assert_eq!(root_signal.listener_count(), 0);
+    assert_eq!(root_signal.waker_count(), 1);
+
+    // Make both the callback future and handle cancellation ready before yielding.
+    gate.notify_one();
+    handle.cancel();
+    yield_rounds(6).await;
+
+    assert!(!resumed_after_cancel.load(Ordering::SeqCst), "biased handle cancellation must win over simultaneously ready callback");
+    assert!(handle.is_cancelled() && !handle.is_active());
+    assert_eq!(root_signal.listener_count(), 0);
+    assert_eq!(root_signal.waker_count(), 0);
+
+    // 2. Fiber disposal (signal.aborted()) wins over a simultaneously ready in-flight callback.
+    let child_ctx_slot = Arc::new(std::sync::Mutex::new(None::<Context>));
+    let slot_c = Arc::clone(&child_ctx_slot);
+    let child_fiber = root
+      .inject(cordis_core::Inject::default(), move |ctx| {
+        *slot_c.lock().unwrap() = Some(ctx.clone());
+        Ok(EffectOutput::None)
+      })
+      .expect("mount child fiber");
+    yield_rounds(4).await;
+
+    let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
+    let child_signal = child_ctx.fiber().signal();
+    let child_entered = Arc::new(Notify::new());
+    let child_gate = Arc::new(Notify::new());
+    let resumed_after_dispose = Arc::new(AtomicBool::new(false));
+
+    let child_entered_wait = child_entered.notified();
+    tokio::pin!(child_entered_wait);
+    child_entered_wait.as_mut().enable();
+
+    let (e2, g2, r2) = (Arc::clone(&child_entered), Arc::clone(&child_gate), Arc::clone(&resumed_after_dispose));
+    let child_handle = child_ctx.after(Duration::ZERO, async move {
+      let w = g2.notified();
+      tokio::pin!(w);
+      w.as_mut().enable();
+      e2.notify_one();
+      w.await;
+      r2.store(true, Ordering::SeqCst);
+    });
+
+    child_entered_wait.await;
+    assert_eq!(child_signal.listener_count(), 0);
+    assert_eq!(child_signal.waker_count(), 1);
+
+    // Make both the callback future and fiber abort signal ready before yielding.
+    child_gate.notify_one();
+    child_fiber.dispose().await.expect("dispose child fiber");
+
+    assert!(!resumed_after_dispose.load(Ordering::SeqCst), "biased fiber disposal must win over simultaneously ready callback");
+    assert!(child_handle.is_cancelled() && !child_handle.is_active());
+    assert_eq!(child_signal.listener_count(), 0);
+    assert_eq!(child_signal.waker_count(), 0);
 
     root.fiber().dispose().await.unwrap();
   }

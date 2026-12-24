@@ -147,8 +147,8 @@ cargo clippy --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets -
 ```rust
 use std::path::Path;
 use std::sync::Arc;
-use cordis_integrity::MlDsa65Keypair;
 use cordis_core::{Context, FiberOptions, Inject};
+use cordis_integrity::MlDsa65Keypair;
 use cordis_package_wasm::{
     CompileOptions, ComponentOptions, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver,
     WasmRpcService, WasmSource, decode_postcard, encode_postcard, encode_wasm_envelope,

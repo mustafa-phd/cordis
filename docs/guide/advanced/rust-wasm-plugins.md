@@ -10,7 +10,7 @@ Any language that compiles to the WebAssembly Component Model (WASI Preview 2 / 
 
 ## Runnable Examples & Offline Scaffolder
 
-Scaffold a self-contained offline Rust plugin starter (`wasm-plugin`) using `cordis new` (alias `create`) or `cordis init` from the native Rust `cordis-cli` crate (no Node.js required for scaffolding):
+Scaffold a self-contained offline Rust WASM plugin starter (`wasm-plugin`) using `cordis new` (alias `create`) or `cordis init` from the native Rust `cordis-cli` crate (no Node.js required for scaffolding):
 
 ```bash
 cargo run -p cordis-cli -- new my-rust-plugin --template wasm-plugin --yes
@@ -20,7 +20,7 @@ The built-in `wasm-plugin` template embeds `wit/cordis-plugin.wit` directly from
 
 Complete standalone examples in this repository:
 
-- [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin) — Rust (`cordis-package-sdk` `CordisPlugin`, `wasm32-wasip2`)
+- [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin) — Rust (`cordis-package-sdk` `CordisPlugin`, `wasm32-wasip2`, built-in `toolchain: rust` preset)
 - [`examples/wasm-plugin-c`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-c) — C (`wit-bindgen c`, `wasi-sdk`)
 - [`examples/wasm-plugin-cpp`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-cpp) — C++20 (`wit-bindgen c`, `wasi-sdk` `clang++`)
 - [`examples/wasm-plugin-go`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-go) — Go (TinyGo `-target=wasip2`, `wit-bindgen-go`)
@@ -89,7 +89,7 @@ By default, `WasmPluginLoader` attaches a capability-scoped WASI Preview 2 conte
 - All external capabilities (KV, virtual filesystem, HTTP routes, host services, events, SSR) are mediated exclusively through the capability-scoped `cordis:plugin@1.0.0` `host` WIT interface.
 - Host integrators can pass `WasmWasiPolicy::new()` to drop `stdout`/`stderr` completely, or explicitly configure env vars, CLI args, and clock access via `WasmWasiPolicy` builders when required by polyglot runtimes.
 
-## Polyglot `cordis dev` & `cordis build` Workflow
+## `cordis dev` & `cordis build` Workflow
 
 A scaffolded Rust WASM plugin includes a `cordis.yml` with `source: .`, the built-in `toolchain: rust` preset (aliases: `rs`, `cargo`, or `auto` to auto-detect `Cargo.toml`), and a matching `profile:` (`standard` or `polyglot`):
 
@@ -103,7 +103,7 @@ A scaffolded Rust WASM plugin includes a `cordis.yml` with `source: .`, the buil
     greeting: Hello from Cordis
 ```
 
-For non-Rust Component Model languages (C, C++, Go, Python, JavaScript, TypeScript, Zig, etc.) — or when overriding Rust's default build steps — configure an explicit `build` command plus `watch_extensions`:
+For non-Rust Component Model languages (C, C++, Go, Python, JavaScript, TypeScript, Zig, etc.) — or when overriding Rust's default build steps — configure an explicit `build: [...]` command plus `watch_extensions`:
 
 ```yaml
 - id: my-custom-plugin
@@ -263,9 +263,9 @@ See [`examples/wasm-plugin-python`](https://github.com/cordiverse/cordis/tree/ma
 
 ### JavaScript (`jco componentize`)
 
-Prerequisites: Node.js `>=20` and `jco` (`@bytecodealliance/jco` / `@bytecodealliance/componentize-js`, installed via `npm install` or available on `PATH`).
+Prerequisites: Node.js `>=20` and `jco` (`@bytecodealliance/jco` / `@bytecodealliance/componentize-js`, installed in the plugin directory or available on `PATH`).
 
-Start from [`examples/wasm-plugin-js`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-js) and configure a custom `build` command and `watch_extensions` in `cordis.yml`:
+Start from [`examples/wasm-plugin-js`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-js) and configure a custom `build` command and `watch_extensions` in `cordis.yml` with `profile: polyglot`:
 
 ```yaml
 - id: my-js-plugin
@@ -289,9 +289,9 @@ See [`examples/wasm-plugin-js`](https://github.com/cordiverse/cordis/tree/main/e
 
 ### TypeScript (`tsc` + `jco componentize`)
 
-Prerequisites: Node.js `>=20`, `typescript` (`tsc`), and `jco` (`npm install`).
+Prerequisites: Node.js `>=20`, `typescript` (`tsc`), and `jco` (`@bytecodealliance/jco` / `@bytecodealliance/componentize-js`).
 
-Start from [`examples/wasm-plugin-ts`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-ts) and configure a custom `build` command and `watch_extensions` in `cordis.yml`:
+Start from [`examples/wasm-plugin-ts`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-ts) and configure a custom `build` command and `watch_extensions` in `cordis.yml` with `profile: polyglot`:
 
 ```yaml
 - id: my-ts-plugin
@@ -355,4 +355,4 @@ CORDIS_WASM_PLUGIN_PATH=examples/wasm-plugin-python/build/cordis_example_wasm_pl
 
 - [`crates/cordis-package-wasm`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-wasm) — Wasmtime Component Model host runtime with `cordis:plugin@1.0.0` WIT interfaces, `WasmWasiPolicy`, `WasmResourceProfile`, `postcard` framing, ML-DSA-65 + BLAKE3 verification, and in-process `.wasm` hot reload.
 - [`crates/cordis-package-sdk`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-sdk) — Ergonomic Rust guest SDK (`CordisPlugin` / `export_plugin!`) targeting `wasm32-wasip2`, supporting native Rust unit tests with `encode` and `decode` helpers alongside end-to-end testing with `examples/wasmtime-plugin`.
-- [`crates/cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli) — Native Rust `cordis` CLI (`init`, `new`/`create`, `run`, `dev`, `build`, `info`, `check`, `config`, `doctor`, `keygen`, `sign-wasm`, `sign-ledger`, `verify-ledger`, `verify-wasm`, `wit`, `schema`, `manifest`, `completions`), including offline scaffolding for `rust-app` and `wasm-plugin` (Rust), built-in `toolchain: rust` / `auto` builds, plus custom `build` steps for other Component Model languages.
+- [`crates/cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli) — Native Rust `cordis` CLI (`init`, `new`/`create`, `run`, `dev`, `build`, `info`, `check`, `config`, `doctor`, `keygen`, `sign-wasm`, `sign-ledger`, `verify-ledger`, `verify-wasm`, `wit`, `schema`, `manifest`, `completions`), including offline scaffolding for `rust-app` and `wasm-plugin` (Rust), built-in `toolchain: rust` / `auto` builds, plus custom `build: [...]` steps for other Component Model languages.
