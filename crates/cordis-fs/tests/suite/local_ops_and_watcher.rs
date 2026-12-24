@@ -2011,4 +2011,86 @@ mod watcher {
     w.dispose();
     dispose();
   }
+
+  #[tokio::test]
+  async fn watch_path_emits_any_on_scan_truncation_and_not_on_bounded_scans() {
+    use cordis_fs::local::watcher::{MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES};
+
+    async fn wait_root_any(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WatchEvent>, root_url: &Url, timeout: Duration) -> WatchEvent {
+      let expected = root_url.as_str().trim_end_matches('/');
+      tokio::time::timeout(timeout, async {
+        loop {
+          let ev = rx.recv().await.expect("watch channel closed");
+          if ev.kind == WatchEventKind::Any && ev.url.as_str().trim_end_matches('/') == expected {
+            return ev;
+          }
+        }
+      })
+      .await
+      .unwrap_or_else(|_| panic!("timed out waiting for WatchEventKind::Any on {expected}"))
+    }
+
+    // 1. Normal bounded directory move-in emits exact Create events and zero spurious Any
+    let (r_ok, stage_ok) = (TempDir::new("watch-bounded-root"), TempDir::new("watch-bounded-stage"));
+    stage_ok.write("bounded/sub/a.txt", b"alpha");
+    stage_ok.write("bounded/sub/b.txt", b"beta");
+    stage_ok.write("bounded/sub/.cordis-0123456789ab.tmp", b"temp");
+    let (w_ok, mut rx_ok, _u_ok, d_ok) = start_watch(r_ok.path(), WatchOptions { filter: None, debounce_ms: Some(15) });
+    wait_for_ready(&w_ok).await;
+    std::fs::rename(stage_ok.join("bounded"), r_ok.join("bounded")).unwrap();
+    r_ok.write("sentinel.txt", b"done");
+    let mut ok_evs = wait_for_suffixes(&mut rx_ok, &["/bounded/sub/a.txt", "/bounded/sub/b.txt", "/sentinel.txt"], Duration::from_secs(5)).await;
+    while let Ok(ev) = rx_ok.try_recv() {
+      ok_evs.push(ev);
+    }
+    assert!(ok_evs.iter().any(|e| e.url.as_str().ends_with("/bounded/sub/a.txt") && e.kind == WatchEventKind::Create), "expected Create on a.txt: {ok_evs:?}");
+    assert!(ok_evs.iter().any(|e| e.url.as_str().ends_with("/bounded/sub/b.txt") && e.kind == WatchEventKind::Create), "expected Create on b.txt: {ok_evs:?}");
+    assert!(!ok_evs.iter().any(|e| e.kind == WatchEventKind::Any), "normal bounded scan must not emit Any: {ok_evs:?}");
+    w_ok.dispose();
+    d_ok();
+
+    // 2. Moving in a directory deeper than MAX_SCAN_DEPTH emits Any for root (even with a WatchFilter)
+    let (r_depth, stage_depth) = (TempDir::new("watch-trunc-depth-root"), TempDir::new("watch-trunc-depth-stage"));
+    let mut deep_rel = String::from("deep_in");
+    for i in 0..=(MAX_SCAN_DEPTH + 1) {
+      deep_rel.push_str(&format!("/d{i}"));
+    }
+    stage_depth.mkdir(&deep_rel);
+    stage_depth.write("deep_in/d0/top.txt", b"ok");
+    let (w_depth, mut rx_depth, _u_depth, d_depth) = start_watch(r_depth.path(), WatchOptions { filter: Some(WatchFilter::Patterns(vec!["**".into(), "!ignored".into()])), debounce_ms: Some(15) });
+    wait_for_ready(&w_depth).await;
+    std::fs::rename(stage_depth.join("deep_in"), r_depth.join("deep_in")).unwrap();
+    wait_root_any(&mut rx_depth, &r_depth.url(""), Duration::from_secs(5)).await;
+    w_depth.dispose();
+    d_depth();
+
+    // 3. Moving in a directory exceeding MAX_SCAN_ENTRIES emits Any for root
+    let (r_wide, stage_wide) = (TempDir::new("watch-trunc-entries-root"), TempDir::new("watch-trunc-entries-stage"));
+    let wide_dir = stage_wide.mkdir("wide_in");
+    for i in 0..=(MAX_SCAN_ENTRIES + 1) {
+      std::fs::File::create(wide_dir.join(format!("f_{i:05}"))).unwrap();
+    }
+    let (w_wide, mut rx_wide, _u_wide, d_wide) = start_watch(r_wide.path(), WatchOptions { filter: None, debounce_ms: Some(15) });
+    wait_for_ready(&w_wide).await;
+    std::fs::rename(&wide_dir, r_wide.join("wide_in")).unwrap();
+    wait_root_any(&mut rx_wide, &r_wide.url(""), Duration::from_secs(10)).await;
+    w_wide.dispose();
+    d_wide();
+
+    // 4. Initial scan on a pre-existing directory deeper than MAX_SCAN_DEPTH emits Any for root
+    let r_init = TempDir::new("watch-trunc-init-root");
+    let mut init_deep = String::new();
+    for i in 0..=(MAX_SCAN_DEPTH + 1) {
+      if i > 0 {
+        init_deep.push('/');
+      }
+      init_deep.push_str(&format!("d{i}"));
+    }
+    r_init.mkdir(&init_deep);
+    let (w_init, mut rx_init, _u_init, d_init) = start_watch(r_init.path(), WatchOptions { filter: None, debounce_ms: Some(15) });
+    wait_for_ready(&w_init).await;
+    wait_root_any(&mut rx_init, &r_init.url(""), Duration::from_secs(5)).await;
+    w_init.dispose();
+    d_init();
+  }
 }

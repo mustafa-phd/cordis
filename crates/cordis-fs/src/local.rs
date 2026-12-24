@@ -2166,16 +2166,25 @@ pub mod watcher {
   }
   fn scan_subdirs_bounded(
     ctx: &ScanCtx<'_>, queue: &mut VecDeque<(PathBuf, PathBuf, usize)>, known_dirs: &mut BTreeSet<PathBuf>, mut files: Option<(&mut Vec<PathBuf>, usize)>,
-  ) -> Vec<(PathBuf, PathBuf)> {
+  ) -> (Vec<(PathBuf, PathBuf)>, bool) {
     let mut links = Vec::new();
     let mut visited = 0usize;
+    let mut truncated = false;
     'scan: while let Some((dir, rel, depth)) = queue.pop_front() {
-      if ctx.stop.is_some_and(|s| s.load(Ordering::Acquire)) || depth >= MAX_SCAN_DEPTH {
+      if ctx.stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        break;
+      }
+      if depth >= MAX_SCAN_DEPTH {
+        if permits_path(ctx.pol, &dir, true) {
+          truncated = true;
+        }
         continue;
       }
       if visited >= ctx.max_entries {
         if ctx.handoff_on_cap {
           queue.push_front((dir, rel, depth));
+        } else {
+          truncated = true;
         }
         break;
       }
@@ -2185,7 +2194,13 @@ pub mod watcher {
         break;
       }
       for (name, is_file, is_dir, is_sym) in items {
-        if ctx.stop.is_some_and(|s| s.load(Ordering::Acquire)) || visited >= ctx.max_entries {
+        if ctx.stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+          break 'scan;
+        }
+        if visited >= ctx.max_entries {
+          if !ctx.handoff_on_cap {
+            truncated = true;
+          }
           break 'scan;
         }
         visited += 1;
@@ -2194,25 +2209,30 @@ pub mod watcher {
           insert_known_dir(known_dirs, path.clone(), MAX_KNOWN_DIRS);
           if depth + 1 < MAX_SCAN_DEPTH {
             queue.push_back((path, if ctx.conf_dir.is_some() { rel.join(&name) } else { PathBuf::new() }, depth + 1));
+          } else {
+            truncated = true;
           }
         } else if is_sym && path.starts_with(ctx.root) {
           links.extend(resolve_symlink_dir(&path, &rel, &name, ctx.pol, ctx.conf_dir).map(|c| (path, c)));
         } else if is_file
           && let Some((out, limit)) = files.as_mut()
-          && out.len() < *limit
           && !name.to_str().is_some_and(is_temporary_file)
           && if let Some(vd) = ctx.conf_dir { permits_path(ctx.pol, &vd.canon_root.join(&rel).join(&name), false) } else { permits_path(ctx.pol, &path, false) }
         {
-          out.push(path);
+          if out.len() < *limit {
+            out.push(path);
+          } else {
+            truncated = true;
+          }
         }
       }
     }
-    links
+    (links, truncated)
   }
   fn scan_subdirs(
     root: &Path, start: &Path, pol: Option<&FsPolicy>, conf_dir: Option<&ConfinedDir>, known_dirs: &mut BTreeSet<PathBuf>, files: Option<(&mut Vec<PathBuf>, usize)>, stop: Option<&AtomicBool>,
-  ) -> Vec<(PathBuf, PathBuf)> {
-    let Some(start_rel) = scan_start_rel(start, conf_dir) else { return Vec::new() };
+  ) -> (Vec<(PathBuf, PathBuf)>, bool) {
+    let Some(start_rel) = scan_start_rel(start, conf_dir) else { return (Vec::new(), false) };
     let mut queue = VecDeque::from([(start.to_path_buf(), start_rel, 0)]);
     let ctx = ScanCtx { root, pol, conf_dir, stop, max_entries: MAX_SCAN_ENTRIES, handoff_on_cap: false };
     scan_subdirs_bounded(&ctx, &mut queue, known_dirs, files)
@@ -2290,6 +2310,7 @@ pub mod watcher {
     weak: Weak<Watcher>,
     stop: Arc<AtomicBool>,
     initial_scan_queue: VecDeque<(PathBuf, PathBuf, usize)>,
+    initial_scan_truncated: bool,
     candidates: Vec<PathBuf>,
     rel_buf: String,
   }
@@ -2321,6 +2342,9 @@ pub mod watcher {
     }
     fn alive(&self) -> Option<Arc<Watcher>> {
       self.weak.upgrade().filter(|w| !w.is_closed())
+    }
+    fn queue_root_any(&mut self, w: &Watcher, now: Instant) {
+      self.debouncer.push(self.root.clone(), WatchEventKind::Any, now).into_iter().for_each(|(ep, ek)| emit_one(w, &ep, ek));
     }
     fn queue_event(&mut self, w: &Watcher, ep: PathBuf, cp_opt: Option<&Path>, k: WatchEventKind, ep_is_dir: bool, now: Instant) {
       let is_dir = ep_is_dir || k.is_dir();
@@ -2409,11 +2433,13 @@ pub mod watcher {
           continue;
         }
         let mut scanned_files = Vec::new();
+        let mut scan_truncated = false;
         if !self.is_file {
           if !is_rem && is_rdir {
             insert_known_dir(&mut self.known_dirs, p.clone(), MAX_KNOWN_DIRS);
             if matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(MK::Name(RM::To | RM::Any | RM::Both))) {
-              let links = scan_subdirs(&self.root, &p, pol, conf_dir_scan.as_deref(), &mut self.known_dirs, Some((&mut scanned_files, MAX_DEBOUNCE_PENDING)), Some(&self.stop));
+              let (links, truncated) = scan_subdirs(&self.root, &p, pol, conf_dir_scan.as_deref(), &mut self.known_dirs, Some((&mut scanned_files, MAX_DEBOUNCE_PENDING)), Some(&self.stop));
+              scan_truncated = truncated;
               if !links.is_empty() {
                 let mut g = lock(&self.nw);
                 links.into_iter().for_each(|(l, c)| self.aliases.register(&self.root, l, c, g.as_mut()));
@@ -2437,7 +2463,7 @@ pub mod watcher {
           }
         }
         if let Some(k) = classified {
-          if scanned_files.is_empty() {
+          if scanned_files.is_empty() && !scan_truncated {
             self.queue_event(&w, p, cp.as_deref(), k, is_dir, now);
             continue;
           }
@@ -2450,21 +2476,32 @@ pub mod watcher {
           let fcp = cp.as_deref().and_then(|c| fp.strip_prefix(&p).ok().map(|r| c.join(r)));
           self.queue_event(&w, fp, fcp.as_deref(), WatchEventKind::Create, false, now);
         }
+        if scan_truncated {
+          self.queue_root_any(&w, now);
+        }
       }
       true
     }
     fn run(mut self, rx: mpsc::Receiver<Msg>, overflow: Arc<AtomicBool>) {
+      let mut initial_truncated = self.initial_scan_truncated;
       if !self.initial_scan_queue.is_empty() && !self.stopped() {
         let mut queue = std::mem::take(&mut self.initial_scan_queue);
         if let Some(w) = self.alive() {
           let conf_dir = self.conf_state.as_mut().and_then(|cs| cs.refresh_dir(w.url()).ok().flatten());
           let ctx = ScanCtx { root: &self.root, pol: w.policy().map(Arc::as_ref), conf_dir: conf_dir.as_deref(), stop: Some(&self.stop), max_entries: MAX_SCAN_ENTRIES, handoff_on_cap: false };
-          let links = scan_subdirs_bounded(&ctx, &mut queue, &mut self.known_dirs, None);
+          let (links, truncated) = scan_subdirs_bounded(&ctx, &mut queue, &mut self.known_dirs, None);
+          initial_truncated |= truncated;
           if !links.is_empty() && !self.stopped() {
             let mut g = lock(&self.nw);
             links.into_iter().for_each(|(l, c)| self.aliases.register(&self.root, l, c, g.as_mut()));
           }
         }
+      }
+      if initial_truncated
+        && !self.stopped()
+        && let Some(w) = self.alive()
+      {
+        self.queue_root_any(&w, Instant::now());
       }
       let mut ready = Vec::new();
       'outer: while !self.stopped() {
@@ -2534,13 +2571,14 @@ pub mod watcher {
     )
     .map_err(map_n)?;
     nw.watch(&root, if is_file { RecursiveMode::NonRecursive } else { RecursiveMode::Recursive }).map_err(map_n)?;
-    let (mut aliases, mut known_dirs, mut initial_scan_queue) = (SymlinkAliases::default(), BTreeSet::new(), VecDeque::new());
+    let (mut aliases, mut known_dirs, mut initial_scan_queue, mut initial_scan_truncated) = (SymlinkAliases::default(), BTreeSet::new(), VecDeque::new(), false);
     if !is_file {
       let conf_dir = conf_state.as_mut().and_then(|cs| cs.refresh_dir(u).ok().flatten());
       if let Some(start_rel) = scan_start_rel(&root, conf_dir.as_deref()) {
         initial_scan_queue.push_back((root.clone(), start_rel, 0));
         let ctx = ScanCtx { root: &root, pol: watcher.policy().map(Arc::as_ref), conf_dir: conf_dir.as_deref(), stop: None, max_entries: INITIAL_SYNC_SCAN_CAP, handoff_on_cap: true };
-        let links = scan_subdirs_bounded(&ctx, &mut initial_scan_queue, &mut known_dirs, None);
+        let (links, truncated) = scan_subdirs_bounded(&ctx, &mut initial_scan_queue, &mut known_dirs, None);
+        initial_scan_truncated = truncated;
         for (path, canon) in links {
           aliases.register(&root, path, canon, Some(&mut nw));
         }
@@ -2560,6 +2598,7 @@ pub mod watcher {
       weak: Arc::downgrade(&watcher),
       stop: Arc::clone(&stop),
       initial_scan_queue,
+      initial_scan_truncated,
       candidates: Vec::new(),
       rel_buf: String::new(),
     };
