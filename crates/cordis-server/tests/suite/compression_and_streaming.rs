@@ -1418,7 +1418,7 @@ mod ssr {
   use crate::common::{TestRequest, collect_stream, send, start_server};
   use cordis_core::Context;
   use cordis_server::{BodyLimit, CompressionConfig, FinalizedBody, Headers, Request, Server, ServerConfig};
-  use cordis_ssr::{ErrorMode, PageInfo, RenderHead, RenderOptions, ResponseMeta, SsrError, document, h, suspense, try_suspense};
+  use cordis_ssr::{ErrorMode, NoncePolicy, PageInfo, RenderHead, RenderOptions, ResponseMeta, SsrError, document, h, suspense, try_suspense};
   use futures_util::StreamExt;
 
   #[tokio::test]
@@ -1433,15 +1433,47 @@ mod ssr {
         Ok(())
       })
       .unwrap();
+    server
+      .get_async(&ctx, "/stream-no-nonce", |_, res| async move {
+        let page = document("en", h("head").child(h("title").text("No Nonce")), h("body").child(h("main").child(suspense(h("p").text("loading"), async { h("p").text("no-nonce-chunk") }))));
+        res.set_html_stream_with_options(page, RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled));
+        Ok(())
+      })
+      .unwrap();
+    server
+      .get_async(&ctx, "/stream-explicit-nonce", |_, res| async move {
+        let page = document("en", h("head").child(h("title").text("Explicit")), h("body").child(h("main").child(suspense(h("p").text("loading"), async { h("p").text("explicit-chunk") }))));
+        res.set_html_stream_with_options(page, RenderOptions::default().with_nonce("caller-explicit-nonce"));
+        Ok(())
+      })
+      .unwrap();
 
     let resp = send(&server, TestRequest::get("/stream")).await;
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.header("content-type").as_deref(), Some("text/html; charset=utf-8"));
     assert_eq!(resp.header("x-content-type-options").as_deref(), Some("nosniff"));
     assert_eq!(resp.header("cache-control").as_deref(), Some("no-store"));
+    let csp = resp.header("content-security-policy").expect("default PerRequest policy must emit CSP header");
+    let nonce = csp.strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix('\'')).expect("CSP nonce directive");
+    assert_eq!(nonce.len(), 22, "expected 128-bit base64url nonce: {nonce}");
 
     let html = resp.text();
     assert!(html.contains("<!doctype html>") && html.contains("loading") && html.contains("loaded-chunk"), "html: {html}");
+    let expected_tag = format!("<script nonce=\"{nonce}\">");
+    let script_count = html.matches("<script").count();
+    assert!(script_count >= 2 && html.matches(&expected_tag).count() == script_count, "all inline scripts must match CSP nonce: {html}");
+
+    let no_nonce = send(&server, TestRequest::get("/stream-no-nonce")).await;
+    assert_eq!(no_nonce.status(), 200);
+    assert!(no_nonce.header("content-security-policy").is_none(), "NoncePolicy::Disabled must not emit CSP nonce header");
+    let no_nonce_html = no_nonce.text();
+    assert!(no_nonce_html.contains("no-nonce-chunk") && no_nonce_html.contains("<script>") && !no_nonce_html.contains("nonce="), "html: {no_nonce_html}");
+
+    let explicit = send(&server, TestRequest::get("/stream-explicit-nonce")).await;
+    assert_eq!(explicit.status(), 200);
+    assert_eq!(explicit.header("content-security-policy").as_deref(), Some("script-src 'nonce-caller-explicit-nonce'"));
+    let explicit_html = explicit.text();
+    assert!(explicit_html.contains("explicit-chunk") && explicit_html.contains("<script nonce=\"caller-explicit-nonce\">"), "html: {explicit_html}");
 
     ctx.fiber().dispose().await.unwrap();
   }

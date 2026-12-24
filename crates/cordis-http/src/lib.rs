@@ -2616,20 +2616,9 @@ pub mod codec {
     fn map_fin(e: io::Error, b: Budget) -> HttpError {
       if e.kind() == io::ErrorKind::Other && !b.1.is_empty() && e.to_string() == b.1 { HttpError::decode_error(b.1) } else { HttpError::decode_error(format!("decompress: {e}")) }
     }
-    fn wf<W: Write>(w: &mut W, input: &[u8], b: Budget, inner: fn(&mut W) -> &mut LimWriter, flush: bool) -> Result<Vec<u8>, HttpError> {
-      inner(w).set(b);
-      let res = if flush { w.write_all(input).and_then(|()| w.flush()) } else { w.write_all(input) };
-      if let Err(e) = res {
-        return Err(inner(w).map_err(e));
-      }
-      Ok(std::mem::take(&mut inner(w).buf))
-    }
     fn wf_pair<W: Write>(w: &mut W, first: Option<u8>, input: &[u8], b: Budget, inner: fn(&mut W) -> &mut LimWriter, flush: bool) -> Result<Vec<u8>, HttpError> {
       inner(w).set(b);
-      let mut res = Ok(());
-      if let Some(byte) = first {
-        res = w.write_all(&[byte]);
-      }
+      let mut res = first.map_or(Ok(()), |byte| w.write_all(&[byte]));
       if res.is_ok() {
         res = if flush { w.write_all(input).and_then(|()| w.flush()) } else { w.write_all(input) };
       }
@@ -2683,9 +2672,9 @@ pub mod codec {
           *self = Self::Raw(r);
           Ok(out)
         }
-        Self::Zlib(d) => Self::wf(d, input, b, flate2::write::ZlibDecoder::get_mut, flush),
-        Self::Raw(d) => Self::wf(d, input, b, flate2::write::DeflateDecoder::get_mut, flush),
-        Self::Br(d) => Self::wf(d.as_mut(), input, b, brotli::DecompressorWriter::get_mut, flush),
+        Self::Zlib(d) => Self::wf_pair(d, None, input, b, flate2::write::ZlibDecoder::get_mut, flush),
+        Self::Raw(d) => Self::wf_pair(d, None, input, b, flate2::write::DeflateDecoder::get_mut, flush),
+        Self::Br(d) => Self::wf_pair(d.as_mut(), None, input, b, brotli::DecompressorWriter::get_mut, flush),
       }
     }
     fn finish(self, b: Budget) -> Result<Vec<u8>, HttpError> {
@@ -4766,6 +4755,12 @@ mod transport_native {
     fn process_write_pages(&self, src: &mut ntex::util::BytePages, dst: &mut ntex::util::BytePages) -> io::Result<()> {
       let mut guard = self.state.borrow_mut();
       let (phase, line_buf) = &mut *guard;
+      let fail_line_too_large = |phase: &mut ProxyWritePhase, src: &mut ntex::util::BytePages, line_buf: &mut Vec<u8>| {
+        *phase = ProxyWritePhase::Failed;
+        src.clear();
+        line_buf.clear();
+        Err(io::Error::new(io::ErrorKind::InvalidData, "proxy request line too large"))
+      };
       while !src.is_empty() {
         match phase {
           ProxyWritePhase::Failed => {
@@ -4786,32 +4781,21 @@ mod transport_native {
             }
           }
           _ => {
-            let single_page_res = if line_buf.is_empty() {
-              src.iter().next().and_then(|first| {
-                memchr::memchr(b'\n', first).map(|r| {
-                  let line_len = r + 1;
-                  if line_len > MAX_PROXY_LINE_BYTES {
-                    *phase = ProxyWritePhase::Failed;
-                    Err(io::Error::new(io::ErrorKind::InvalidData, "proxy request line too large"))
-                  } else {
-                    self.handle_line(phase, &first[..line_len], dst).map(|()| line_len)
-                  }
-                })
-              })
-            } else {
-              None
-            };
-            if let Some(res) = single_page_res {
-              match res {
-                Ok(line_len) => {
-                  let _ = src.split_to(line_len);
-                  continue;
-                }
-                Err(e) => {
-                  src.clear();
-                  return Err(e);
-                }
+            let single_len = if line_buf.is_empty() { src.iter().next().and_then(|first| memchr::memchr(b'\n', first).map(|r| r + 1)) } else { None };
+            if let Some(line_len) = single_len {
+              if line_len > MAX_PROXY_LINE_BYTES {
+                return fail_line_too_large(phase, src, line_buf);
               }
+              let res = {
+                let first = src.iter().next().unwrap_or(&[]);
+                self.handle_line(phase, &first[..line_len], dst)
+              };
+              if res.is_err() {
+                src.clear();
+                return res;
+              }
+              let _ = src.split_to(line_len);
+              continue;
             }
             let mut offset = 0usize;
             let lf = src.iter().find_map(|s| {
@@ -4819,30 +4803,21 @@ mod transport_native {
               offset += s.len();
               found
             });
-            if let Some(lf) = lf {
-              let take = lf + 1;
-              if line_buf.len().saturating_add(take) > MAX_PROXY_LINE_BYTES {
-                *phase = ProxyWritePhase::Failed;
-                src.clear();
-                line_buf.clear();
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "proxy request line too large"));
-              }
+            let take = lf.map_or(src.len(), |i| i + 1);
+            if line_buf.len().saturating_add(take) > MAX_PROXY_LINE_BYTES {
+              return fail_line_too_large(phase, src, line_buf);
+            }
+            if lf.is_some() {
               for slice in src.split_to(take).iter() {
                 line_buf.extend_from_slice(slice);
               }
               let res = self.handle_line(phase, line_buf, dst);
               line_buf.clear();
-              if let Err(e) = res {
+              if res.is_err() {
                 src.clear();
-                return Err(e);
+                return res;
               }
             } else {
-              if line_buf.len().saturating_add(src.len()) > MAX_PROXY_LINE_BYTES {
-                *phase = ProxyWritePhase::Failed;
-                src.clear();
-                line_buf.clear();
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "proxy request line too large"));
-              }
               for slice in src.iter() {
                 line_buf.extend_from_slice(slice);
               }
