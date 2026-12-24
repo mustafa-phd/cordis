@@ -3163,8 +3163,8 @@ mod middleware_and_security {
   async fn rate_limit_store_saturation_eviction_and_expiry_reset() {
     use cordis_server::rate_limit::{RateLimitConfig, RateLimitStore};
 
-    // Flooding distinct keys must NOT evict actively throttled keys; once a shard's slots
-    // are all actively throttled, new unknown keys fail closed until existing entries expire.
+    // Flooding distinct non-throttled keys evicts non-throttled entries first in O(1),
+    // keeping actively throttled keys enforced while never failing closed on new clients.
     let t0 = std::time::Instant::now();
     let store = RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 60_000, max_keys: 32, ..RateLimitConfig::default() });
     let r1 = store.check_at("hot-client", t0);
@@ -3174,25 +3174,27 @@ mod middleware_and_security {
     let r3 = store.check_at("hot-client", t0);
     assert!(!r3.allowed && r3.remaining == 0);
 
-    let mut failed_closed = 0usize;
+    // Non-throttled flood keys (1 request each) must be admitted AND must not evict hot-client.
+    for i in 0..256 {
+      let a = store.check_at(&format!("active-flood-{i}"), t0);
+      assert!(a.allowed && a.remaining == 1, "new clients must be admitted via O(1) bounded eviction");
+    }
+    let still_throttled = store.check_at("hot-client", t0);
+    assert!(!still_throttled.allowed && still_throttled.remaining == 0, "non-throttled flood must evict active keys before throttled keys");
+
+    // Even when flooding with throttled keys beyond shard capacity, new unknown keys must NOT
+    // fail closed with HTTP 429 DoS — O(1) bounded eviction admits them cleanly.
     for i in 0..512 {
       let key = format!("flood-client-{i}");
       let a = store.check_at(&key, t0);
-      if a.allowed {
-        let b = store.check_at(&key, t0);
-        let c = store.check_at(&key, t0);
-        assert!(b.allowed && b.remaining == 0 && !c.allowed);
-      } else {
-        assert_eq!(a.remaining, 0);
-        failed_closed += 1;
-      }
+      assert!(a.allowed && a.remaining == 1, "new client {key} must not be permanently blocked with 429 at shard capacity");
+      let b = store.check_at(&key, t0);
+      let c = store.check_at(&key, t0);
+      assert!(b.allowed && b.remaining == 0 && !c.allowed && c.remaining == 0);
     }
-    assert!(failed_closed > 0, "saturated shards with throttled keys should fail closed on new flood keys");
-    let still_throttled = store.check_at("hot-client", t0);
-    assert!(!still_throttled.allowed && still_throttled.remaining == 0, "actively throttled key must not be evicted by flooding");
 
-    // Once the window expires, the previously throttled key is admitted again.
-    let after_expiry = store.check_at("hot-client", t0 + Duration::from_millis(60_000));
+    // Once the window expires, a previously throttled key is admitted again.
+    let after_expiry = store.check_at("flood-client-511", t0 + Duration::from_millis(60_000));
     assert!(after_expiry.allowed && after_expiry.remaining == 1);
 
     let short_store = RateLimitStore::new(&RateLimitConfig { max: 1, window_ms: 25, max_keys: 16, ..RateLimitConfig::default() });
@@ -3237,7 +3239,9 @@ mod middleware_and_security {
     }
     assert_eq!((allowed_count, rejected_count, allowed_remaining), (BURST, THREADS as u64 - BURST, (0..BURST).collect::<BTreeSet<u64>>()));
 
-    let evict_store = Arc::new(RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 60_000, max_keys: 32, ..RateLimitConfig::default() }));
+    // Under concurrent non-throttled key flooding, actively throttled canaries remain protected
+    // while every new client is admitted in O(1) without fail-closed 429 DoS.
+    let evict_store = Arc::new(RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 60_000, max_keys: 128, ..RateLimitConfig::default() }));
     let canaries: Vec<String> = (0..8).map(|i| format!("canary-{i}")).collect();
     for key in &canaries {
       assert!(evict_store.check(key).allowed && evict_store.check(key).allowed && !evict_store.check(key).allowed);
@@ -3250,10 +3254,8 @@ mod middleware_and_security {
           barrier.wait();
           for k in 0..64 {
             let key = format!("flood-{tid}-{k}");
-            for _ in 0..3 {
-              let r = store.check(&key);
-              assert!(r.limit == 2 && r.remaining <= 2 && r.reset_secs >= 1 && (r.allowed || r.remaining == 0));
-            }
+            let r = store.check(&key);
+            assert!(r.allowed && r.limit == 2 && r.remaining == 1 && r.reset_secs >= 1);
           }
         })
       })
@@ -3263,7 +3265,7 @@ mod middleware_and_security {
     }
     for key in &canaries {
       let r = evict_store.check(key);
-      assert!(!r.allowed && r.remaining == 0, "actively throttled canary {key} must not be evicted by flood");
+      assert!(!r.allowed && r.remaining == 0, "actively throttled canary {key} must not be evicted by non-throttled flood");
     }
 
     let ctx = Context::new();
@@ -4382,6 +4384,143 @@ mod middleware_and_security {
     assert_eq!(send_err.status, 500);
     assert_eq!(*trace.lock().unwrap(), vec!["group:pre", "route:pre", "handler", "group:on_send"]);
     assert_eq!(handler_hits.load(Ordering::SeqCst), 2);
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn server_error_named_constructors_with_code_with_header_and_internal_redaction() {
+    use cordis_server::ServerError;
+
+    let cases: &[(ServerError, u16, &str)] = &[
+      (ServerError::http(418, "teapot"), 418, "teapot"),
+      (ServerError::bad_request("bad"), 400, "bad"),
+      (ServerError::unauthorized("unauth"), 401, "unauth"),
+      (ServerError::forbidden("forbid"), 403, "forbid"),
+      (ServerError::not_found("missing"), 404, "missing"),
+      (ServerError::method_not_allowed("no-method"), 405, "no-method"),
+      (ServerError::request_timeout("slow"), 408, "slow"),
+      (ServerError::conflict("dup"), 409, "dup"),
+      (ServerError::payload_too_large("big"), 413, "big"),
+      (ServerError::unsupported_media_type("bad-ct"), 415, "bad-ct"),
+      (ServerError::unprocessable_entity("invalid"), 422, "invalid"),
+      (ServerError::too_many_requests("slow-down"), 429, "slow-down"),
+      (ServerError::bad_gateway("upstream"), 502, "upstream"),
+      (ServerError::service_unavailable("down"), 503, "down"),
+      (ServerError::gateway_timeout("gw-slow"), 504, "gw-slow"),
+    ];
+    for (err, status, msg) in cases {
+      let ServerError::Http(h) = err else { panic!("expected ServerError::Http for status {status}") };
+      assert_eq!((h.status, h.message.as_str()), (*status, *msg));
+    }
+
+    let ctx = Context::new();
+    let server = start_server(&ctx, ServerConfig::default()).await;
+    server.get_async(&ctx, "/teapot", |_, _| async { Err(ServerError::http(418, "short and stout").with_code("TEAPOT").with_header("x-tea", "oolong")) }).unwrap();
+    server.get_async(&ctx, "/internal-secret", |_, _| async { Err(ServerError::internal("db-password-leak").with_code("DB_FAIL").with_header("x-leak", "nope")) }).unwrap();
+
+    let teapot = send(&server, TestRequest::get("/teapot")).await;
+    assert_eq!(teapot.status, 418);
+    assert_eq!(teapot.header("x-tea").as_deref(), Some("oolong"));
+    let body = teapot.text();
+    assert!(body.contains("short and stout") && body.contains("TEAPOT"), "body: {body}");
+
+    let internal = send(&server, TestRequest::get("/internal-secret")).await;
+    assert_eq!(internal.status, 500);
+    assert!(internal.header("x-leak").is_none(), "internal error headers must not leak when expose_internal_errors is false");
+    let ibody = internal.text();
+    assert!(!ibody.contains("db-password-leak") && !ibody.contains("DB_FAIL"), "internal error must be redacted: {ibody}");
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn response_html_zero_copy_request_getters_and_params_as_serde_urlencoded() {
+    use std::borrow::Cow;
+
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    struct ItemParams {
+      id: u64,
+      flag: bool,
+      tag: String,
+    }
+
+    let ctx = Context::new();
+    let server = start_server(&ctx, ServerConfig::default()).await;
+    server
+      .get_async(&ctx, "/html-default", |_, res| async move {
+        res.html("<h1>Hello</h1>");
+        Ok(())
+      })
+      .unwrap();
+    server
+      .get_async(&ctx, "/html-custom", |_, res| async move {
+        res.set_header("content-type", "text/html; charset=iso-8859-1").html("<p>Custom</p>");
+        Ok(())
+      })
+      .unwrap();
+    server
+      .get_async(&ctx, "/items/:id/:flag/:tag", |req, res| async move {
+        let p_id: Option<&str> = req.param("id");
+        assert!(p_id.is_some());
+        let single = req.header("x-single");
+        assert!(matches!(single, Some(Cow::Borrowed("one"))), "single-value header must borrow without allocation, got: {single:?}");
+        let multi = req.header("x-multi");
+        assert!(matches!(multi, Some(Cow::Owned(ref s)) if s == "a, b"), "multi-value header must join with ', ', got: {multi:?}");
+        assert_eq!(req.header_first("x-multi"), Some("a"));
+        assert_eq!(req.header("x-absent"), None);
+        assert_eq!(req.header_first("x-absent"), None);
+
+        let parsed: ItemParams = req.params_as()?;
+        assert_eq!(p_id, Some("42"));
+        res.text(format!("{}:{}:{}", parsed.id, parsed.flag, parsed.tag));
+        Ok(())
+      })
+      .unwrap();
+
+    let r1 = send(&server, TestRequest::get("/html-default")).await;
+    assert_eq!((r1.status, r1.header("content-type").as_deref(), r1.text().as_str()), (200, Some("text/html; charset=utf-8"), "<h1>Hello</h1>"));
+
+    let r2 = send(&server, TestRequest::get("/html-custom")).await;
+    assert_eq!((r2.status, r2.header("content-type").as_deref(), r2.text().as_str()), (200, Some("text/html; charset=iso-8859-1"), "<p>Custom</p>"));
+
+    let r3 = send(&server, TestRequest::get("/items/42/true/a+b%26c%3Dd").header("x-single", "one").header("x-multi", "a").header("x-multi", "b")).await;
+    assert_eq!((r3.status, r3.text().as_str()), (200, "42:true:a+b&c=d"));
+
+    let bad = send(&server, TestRequest::get("/items/not-a-num/true/ok").header("x-single", "one").header("x-multi", "a").header("x-multi", "b")).await;
+    assert_eq!(bad.status, 400);
+    assert!(bad.text().contains("INVALID_PARAM"));
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn head_response_strips_malformed_or_duplicate_content_length_on_live_wire() {
+    use crate::common::send_raw;
+
+    let ctx = Context::new();
+    let server = start_server(&ctx, ServerConfig::default()).await;
+    server
+      .head_async(&ctx, "/dup-cl", |_, res| async move {
+        res.append_header("content-length", "10").append_header("content-length", "20").stream(Box::pin(futures_util::stream::empty()));
+        Ok(())
+      })
+      .unwrap();
+    server
+      .head_async(&ctx, "/bad-cl", |_, res| async move {
+        res.set_header("content-length", "not-a-number").stream(Box::pin(futures_util::stream::empty()));
+        Ok(())
+      })
+      .unwrap();
+
+    for path in ["/dup-cl", "/bad-cl"] {
+      let raw = send_raw(&server, format!("HEAD {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).await;
+      let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len());
+      let head_str = std::str::from_utf8(&raw[..head_end]).unwrap();
+      assert!(head_str.starts_with("HTTP/1.1 200"), "unexpected status line for {path}: {head_str}");
+      let cl_lines: Vec<&str> = head_str.lines().filter(|l| l.to_ascii_lowercase().starts_with("content-length:")).collect();
+      assert!(cl_lines.is_empty(), "HEAD response with invalid/duplicate Content-Length must strip Content-Length on {path}, got: {cl_lines:?}");
+    }
 
     ctx.fiber().dispose().await.unwrap();
   }
