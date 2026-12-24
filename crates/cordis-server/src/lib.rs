@@ -1047,12 +1047,12 @@ mod native_rt {
   }
 
   #[derive(Default)]
-  pub struct PrefixIndex {
+  pub(super) struct PrefixIndex {
     by_prefix: HashMap<String, BTreeSet<u64>>,
     entries: HashMap<u64, String>,
   }
   impl PrefixIndex {
-    pub fn insert(&mut self, id: u64, prefix: &str) {
+    pub(super) fn insert(&mut self, id: u64, prefix: &str) {
       let key = path_segs(&RoutePath::new(prefix).0).join("/");
       if let Some(set) = self.by_prefix.get_mut(&key) {
         set.insert(id);
@@ -1061,7 +1061,7 @@ mod native_rt {
       }
       self.entries.insert(id, key);
     }
-    pub fn remove(&mut self, id: u64) {
+    pub(super) fn remove(&mut self, id: u64) {
       if let Some(key) = self.entries.remove(&id)
         && let Some(ids) = self.by_prefix.get_mut(&key)
       {
@@ -1071,7 +1071,7 @@ mod native_rt {
         }
       }
     }
-    pub fn match_longest_first(&self, path: &str) -> Vec<u64> {
+    pub(super) fn match_longest_first(&self, path: &str) -> Vec<u64> {
       let norm = normalize_rel_path(path);
       let (mut out, mut cur) = (Vec::new(), norm.as_ref());
       loop {
@@ -1110,9 +1110,11 @@ fn parse_qvalue(s: &str) -> Option<f32> {
     _ => None,
   }
 }
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "compression", feature = "static-files")))]
 fn norm_enc(e: &str) -> &str {
   if e.eq_ignore_ascii_case("x-gzip") { "gzip" } else { e }
 }
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "compression", feature = "static-files")))]
 fn parse_encoding_items(header: &str, mut on_item: impl FnMut(&str, f32)) {
   for item in header.split(',') {
     let (k, r) = item.split_once(';').unwrap_or((item, ""));
@@ -1187,7 +1189,9 @@ pub mod http {
   }
 
   pub mod accept {
-    use crate::{norm_enc, parse_encoding_items, parse_qvalue};
+    use crate::parse_qvalue;
+    #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+    use crate::{norm_enc, parse_encoding_items};
     use std::borrow::Cow;
 
     fn split_unquoted(s: &str, delim: u8) -> impl Iterator<Item = &str> {
@@ -1357,7 +1361,8 @@ pub mod http {
       }
       best.map(|(cand, _, _)| cand)
     }
-    pub fn negotiate_encodings<'a>(header: Option<&str>, encodings: &'a [&'a str]) -> Option<&'a str> {
+    #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+    pub(super) fn negotiate_encodings<'a>(header: Option<&str>, encodings: &'a [&'a str]) -> Option<&'a str> {
       let raw = header?;
       if encodings.is_empty() {
         return None;
@@ -2199,6 +2204,24 @@ pub mod server {
       (ctx.0.handler)(ctx.1.clone(), ctx.2.clone(), Arc::clone(&ctx.3))
     }
   }
+  async fn run_pre_handlers(pre_handlers: &[PreHook], req: &Request, res: &Response) -> Res {
+    for h in pre_handlers {
+      if let Some(data) = h(req.clone(), res.clone()).await? {
+        res.apply_data(data);
+        break;
+      }
+      if res.is_finalized() {
+        break;
+      }
+    }
+    Ok(())
+  }
+  async fn run_on_send_hooks(on_send: &[OnSendHook], req: &Request, res: &Response) -> Res {
+    for h in on_send {
+      h(req.clone(), res.clone()).await?;
+    }
+    Ok(())
+  }
   fn wrap_with_hooks(cb: HttpMiddleware, hooks: RouteHooks) -> HttpMiddleware {
     if hooks.pre_handlers.is_empty() && hooks.middlewares.is_empty() && hooks.on_send.is_empty() {
       return cb;
@@ -2210,15 +2233,7 @@ pub mod server {
     Arc::new(move |req, res, outer_next| {
       let chain = Arc::clone(&chain);
       Box::pin(async move {
-        for h in &*chain.pre_handlers {
-          if let Some(r) = h(req.clone(), res.clone()).await? {
-            res.apply_data(r);
-            break;
-          }
-          if res.is_finalized() {
-            break;
-          }
-        }
+        run_pre_handlers(&chain.pre_handlers, &req, &res).await?;
         if !res.is_finalized()
           && let Some(d) = if chain.middlewares.is_empty() {
             (chain.handler)(req.clone(), res.clone(), outer_next).await?
@@ -2228,9 +2243,7 @@ pub mod server {
         {
           res.apply_data(d);
         }
-        for h in &*chain.on_send {
-          h(req.clone(), res.clone()).await?;
-        }
+        run_on_send_hooks(&chain.on_send, &req, &res).await?;
         Ok(None)
       })
     })
@@ -2253,8 +2266,10 @@ pub mod server {
       pub fn middleware(mut self, mw: HttpMiddleware) -> Self => { self.hooks = self.hooks.middleware(mw); self };
       pub fn wrap[F, Fut](mut self, f: F) -> Self where [F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static] => { self.hooks = self.hooks.wrap(f); self };
       pub fn on_send[F, Fut](mut self, h: F) -> Self where [F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<()>> + Send + 'static] => { self.hooks = self.hooks.on_send(h); self };
-      pub fn register_http(&self, m: &str, p: impl Into<RoutePath>, cb: HttpMiddleware, o: RouteOptions) -> RouteRes => self.register_http_with_hooks(m, p, cb, o, RouteHooks::new());
       pub fn fallback(&self, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> => self.server.prefix_fallback(&self.ctx, self.prefix.as_str(), wrap_with_hooks(h, self.hooks.clone()), self.options.clone());
+    }
+    fn register_http(&self, m: &str, p: impl Into<RoutePath>, cb: HttpMiddleware, o: RouteOptions) -> RouteRes {
+      self.register_http_with_hooks(m, p, cb, o, RouteHooks::new())
     }
     pub fn register_http_with_hooks(&self, m: &str, p: impl Into<RoutePath>, cb: HttpMiddleware, o: RouteOptions, rh: RouteHooks) -> RouteRes {
       let (mut opts, mut hooks) = (self.options.clone(), self.hooks.clone());
@@ -2381,10 +2396,7 @@ pub mod server {
         let comp = &state.config.compression;
         match native.take() {
           Some(NativeBody::Bytes(nb)) => {
-            if let Some(e) = select_compression(comp, data.status, ae.as_deref(), &data.headers, Some(nb.len() as u64))
-              && let Ok(c) = compress_bytes_inner(e, Bytes::from_owner(nb.clone())).await
-            {
-              apply_compression_headers(&mut data.headers, e);
+            if let Some(c) = try_compress_bytes(comp, data.status, &mut data.headers, ae.as_deref(), Bytes::from_owner(nb.clone())).await {
               data.body = FinalizedBody::Bytes(c);
             } else {
               native = Some(NativeBody::Bytes(nb));
@@ -2401,16 +2413,7 @@ pub mod server {
           }
           None => {
             data.body = match data.body {
-              FinalizedBody::Bytes(b) => {
-                if let Some(e) = select_compression(comp, data.status, ae.as_deref(), &data.headers, Some(b.len() as u64))
-                  && let Ok(c) = compress_bytes_inner(e, Bytes::clone(&b)).await
-                {
-                  apply_compression_headers(&mut data.headers, e);
-                  FinalizedBody::Bytes(c)
-                } else {
-                  FinalizedBody::Bytes(b)
-                }
-              }
+              FinalizedBody::Bytes(b) => FinalizedBody::Bytes(try_compress_bytes(comp, data.status, &mut data.headers, ae.as_deref(), Bytes::clone(&b)).await.unwrap_or(b)),
               FinalizedBody::Stream { stream, content_length } => {
                 let len = content_length.or_else(|| single_content_length(&data.headers));
                 match select_compression(comp, data.status, ae.as_deref(), &data.headers, len) {
@@ -2435,6 +2438,14 @@ pub mod server {
       }
     }
     (data, native)
+  }
+
+  #[cfg(feature = "compression")]
+  async fn try_compress_bytes(comp: &CompressionConfig, status: u16, headers: &mut Headers, ae: Option<&str>, bytes: Bytes) -> Option<Bytes> {
+    let e = select_compression(comp, status, ae, headers, Some(bytes.len() as u64))?;
+    let c = compress_bytes_inner(e, bytes).await.ok()?;
+    apply_compression_headers(headers, e);
+    Some(c)
   }
 
   async fn with_timeout<T>(ms: u64, fut: impl Future<Output = Res<T>>) -> Res<T> {
@@ -2559,9 +2570,7 @@ pub mod server {
         if state.has_global_hooks.load(Ordering::Acquire) {
           let on_send: Vec<OnSendHook> = read(&state.global_hooks).on_send.iter().map(|(_, h)| Arc::clone(h)).collect();
           *on_send_ran = true;
-          for h in on_send {
-            h(req.clone(), res.clone()).await?;
-          }
+          run_on_send_hooks(&on_send, req, res).await?;
         }
         return Ok(());
       }
@@ -2579,15 +2588,7 @@ pub mod server {
       let send: Vec<OnSendHook> = hooks.on_send.iter().map(|(_, h)| Arc::clone(h)).collect();
       (pre, mws, send)
     };
-    for h in pre_handlers {
-      if let Some(data) = h(req.clone(), res.clone()).await? {
-        res.apply_data(data);
-        break;
-      }
-      if res.is_finalized() {
-        break;
-      }
-    }
+    run_pre_handlers(&pre_handlers, req, res).await?;
     if !res.is_finalized() {
       let out = if middlewares.is_empty() {
         dispatch_route_and_fallbacks(state, req, res).await?
@@ -2599,9 +2600,7 @@ pub mod server {
       }
     }
     *on_send_ran = true;
-    for h in on_send {
-      h(req.clone(), res.clone()).await?;
-    }
+    run_on_send_hooks(&on_send, req, res).await?;
     Ok(())
   }
 
