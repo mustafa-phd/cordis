@@ -1262,10 +1262,7 @@ mod runtime {
       }
       #[cfg(target_arch = "wasm32")]
       {
-        let mut copy = self.clone();
-        copy.response = ResponseMeta::new();
-        copy.nonce = None;
-        Ok(copy)
+        self.try_for_request_with(|| Err(SsrError::Deferred("wasm32 has no OS CSPRNG; supply a nonce generator via try_for_request_with or set NoncePolicy::Disabled".into())))
       }
     }
     pub fn for_request(&self) -> Self {
