@@ -172,7 +172,7 @@ mod unit {
 
   #[cfg(not(target_arch = "wasm32"))]
   mod lru {
-    use cordis_http::LruCache;
+    use cordis_core::LruCache;
 
     #[test]
     fn lru_eviction_order_and_touch_promotion() {

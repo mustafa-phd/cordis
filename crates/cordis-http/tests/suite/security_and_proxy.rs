@@ -460,6 +460,95 @@ mod ssrf_and_security {
     }
   }
 
+  #[tokio::test]
+  async fn allow_loopback_permits_ipv4_mapped_loopback_and_blocks_when_disabled() {
+    let _tls_guard = tls_cache_read_guard().await;
+    let srv = spawn_keep_alive_server("ok").await;
+    let port = srv.addr().port();
+    let transport = single_worker_transport();
+    let mapped_url = Url::parse(&format!("http://[::ffff:127.0.0.1]:{port}/probe")).unwrap();
+
+    let blocked = transport.fetch(mapped_url.clone(), direct_fetch_init(None, true, false, Some(true))).await.expect_err("allow_loopback=false must fail closed on [::ffff:127.0.0.1]");
+    assert_ssrf_blocked(&blocked);
+    assert_eq!(srv.accepted_conns(), 0, "blocked [::ffff:127.0.0.1] request must not connect");
+    assert_eq!(srv.total_reqs.load(Ordering::SeqCst), 0);
+
+    match transport.fetch(mapped_url, direct_fetch_init(None, true, true, Some(true))).await {
+      Ok(resp) => {
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        assert!(srv.total_reqs.load(Ordering::SeqCst) >= 1, "allowed [::ffff:127.0.0.1] request must reach local loopback listener");
+      }
+      Err(err) => {
+        assert_ne!(err.code(), Some(HttpErrorCode::ConfigError), "allow_loopback=true must not reject [::ffff:127.0.0.1] via SSRF guard: {err}");
+        assert!(!err.message().contains(SSRF_BLOCKED_PREFIX), "allow_loopback=true must not trigger SSRF block: {err}");
+      }
+    }
+    transport.close();
+  }
+
+  #[tokio::test]
+  async fn allow_loopback_false_blocks_redirects_to_ipv4_mapped_loopback_and_private_targets() {
+    struct RedirectThenRealTransport {
+      location: Mutex<String>,
+      inner: NtexHttpTransport,
+      real_hops: AtomicUsize,
+    }
+    impl HttpTransport for RedirectThenRealTransport {
+      fn fetch(&self, url: Url, init: FetchInit) -> cordis_http::FetchFuture {
+        if url.host_str() == Some("public.cordis.test") {
+          let loc = self.location.lock().unwrap().clone();
+          let mut headers = cordis_http::HttpHeaders::new();
+          headers.set("location", loc);
+          return Box::pin(async move {
+            let mut resp = cordis_http::HttpResponse::new(302, "Found", Vec::new());
+            resp.url = url.to_string();
+            resp.headers = headers;
+            Ok(resp)
+          });
+        }
+        self.real_hops.fetch_add(1, Ordering::SeqCst);
+        self.inner.fetch(url, init)
+      }
+      fn close(&self) {
+        self.inner.close();
+      }
+    }
+
+    let _tls_guard = tls_cache_read_guard().await;
+    let secret_srv = spawn_keep_alive_server("top-secret").await;
+    let secret_port = secret_srv.addr().port();
+
+    let transport = Arc::new(RedirectThenRealTransport { location: Mutex::new(String::new()), inner: single_worker_transport(), real_hops: AtomicUsize::new(0) });
+    let ctx = Context::new();
+    let http = Http::register_with_transport(&ctx, HttpConfig { block_private_ips: Some(true), allow_loopback: Some(false), ..HttpConfig::default() }, transport.clone()).unwrap();
+
+    let mapped_loopback = format!("http://[::ffff:127.0.0.1]:{secret_port}/secret");
+    for (idx, target) in [mapped_loopback.as_str(), "http://[::ffff:169.254.169.254]/latest/meta-data/", "http://[::ffff:10.0.0.1]/secret"].into_iter().enumerate() {
+      *transport.location.lock().unwrap() = target.to_owned();
+      let err = http.get("http://public.cordis.test/jump").redirect(RedirectMode::Follow).send().await.expect_err(&format!("redirect to {target} must fail closed when allow_loopback=false"));
+      assert_ssrf_blocked(&err);
+      assert_eq!(transport.real_hops.load(Ordering::SeqCst), idx + 1, "redirect hop to {target} must reach real NtexHttpTransport SSRF guard");
+    }
+    assert_eq!(secret_srv.accepted_conns(), 0, "SSRF guard must reject [::ffff:127.0.0.1] redirect hop before connecting");
+    assert_eq!(secret_srv.total_reqs.load(Ordering::SeqCst), 0);
+    transport.close();
+
+    // Also verify end-to-end from a real loopback redirector with allow_loopback=true that
+    // private/link-local IPv4-mapped IPv6 redirect hops are still rejected before connecting.
+    let ctx_lb = Context::new();
+    let http_lb = Http::register(&ctx_lb, HttpConfig { block_private_ips: Some(true), allow_loopback: Some(true), ..HttpConfig::default() }).unwrap();
+    for target in ["http://[::ffff:169.254.169.254]/latest/meta-data/", "http://[::ffff:10.0.0.1]/secret"] {
+      let loc = target.to_owned();
+      let redirector = spawn_http_server(move |_req| {
+        let loc = loc.clone();
+        async move { (302, vec![("Location".into(), loc)], Vec::new()) }
+      })
+      .await;
+      let err = http_lb.get(redirector.url_for("/jump")).redirect(RedirectMode::Follow).send().await.expect_err(&format!("redirect to {target} must fail closed even with allow_loopback=true"));
+      assert_ssrf_blocked(&err);
+    }
+  }
+
   // ============================================================================
   // SSRF unpinned pooling, multi-worker sharding & DNS singleflight
   // ============================================================================

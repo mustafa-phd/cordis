@@ -3,8 +3,6 @@
 
 pub use self as config;
 pub use bytes::Bytes;
-#[cfg(not(target_arch = "wasm32"))]
-pub use cordis_core::LruCache;
 pub use security as ssrf;
 pub use security::*;
 
@@ -581,7 +579,6 @@ pub enum ResponseType {
   Json,
   Text,
   ArrayBuffer,
-  Blob,
   Stream,
   Headers,
   Custom(String),
@@ -3714,7 +3711,7 @@ impl Http {
     match rt {
       ResponseType::Json => Ok(DecodedValue::JsonBytes(resp.json_bytes().await?)),
       ResponseType::Text => Ok(DecodedValue::Text(resp.text().await?)),
-      ResponseType::ArrayBuffer | ResponseType::Blob => Ok(DecodedValue::Bytes(resp.bytes().await?)),
+      ResponseType::ArrayBuffer => Ok(DecodedValue::Bytes(resp.bytes().await?)),
       ResponseType::Stream => Ok(DecodedValue::Stream(resp.stream())),
       ResponseType::Headers => {
         resp.cancel();
@@ -4194,7 +4191,7 @@ pub mod security {
     use tokio::sync::watch;
 
     use super::{SsrfError, is_blocked_hostname_norm, is_blocked_ip, normalize_hostname_cow};
-    use crate::LruCache;
+    use cordis_core::LruCache;
 
     pub const DEFAULT_DNS_CACHE_CAPACITY: usize = 512;
     pub const DEFAULT_DNS_CACHE_TTL_MS: u64 = 30_000;
@@ -4365,7 +4362,8 @@ pub mod security {
       use rustls::{ClientConfig, NamedGroup, RootCertStore};
 
       use super::super::{ClientIdentity, HttpTlsConfig};
-      use crate::{HttpError, LruCache};
+      use crate::HttpError;
+      use cordis_core::LruCache;
 
       pub const DEFAULT_VALIDATED_TLS_CACHE_CAPACITY: usize = 64;
       static BUILDS: AtomicU64 = AtomicU64::new(0);
@@ -4543,12 +4541,13 @@ mod transport_native {
   use url::Url;
 
   use super::{
-    AbortSignal, FetchFuture, FetchInit, HttpError, HttpHeaders, HttpResponse, HttpTransport, LruCache, RedirectMode, RequestBody, abort_reason_to_error, check_redirect_scheme, is_valid_http_token,
+    AbortSignal, FetchFuture, FetchInit, HttpError, HttpHeaders, HttpResponse, HttpTransport, RedirectMode, RequestBody, abort_reason_to_error, check_redirect_scheme, is_valid_http_token,
     sanitize_parsed_url,
   };
   use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
   #[cfg(feature = "tls")]
   use crate::security::{cached_http_rustls_client_config, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len};
+  use cordis_core::LruCache;
 
   #[cfg(feature = "tls")]
   type TlsArg = Arc<RustlsClientConfig>;
@@ -5064,7 +5063,7 @@ mod transport_native {
     pub fn is_closed(&self) -> bool {
       self.closed.load(Ordering::Acquire)
     }
-    pub fn next_worker_slot(&self) -> usize {
+    fn next_worker_slot(&self) -> usize {
       if self.workers.is_empty() { 0 } else { self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len() }
     }
     tls_stat!(tls_cache_len => validated_tls_cache_len: usize, tls_cache_builds => validated_tls_cache_builds: u64, tls_cache_hits => validated_tls_cache_hits: u64);
@@ -5187,11 +5186,11 @@ mod transport_native {
       if ntex::rt::System::try_current().is_some() {
         let env = local_worker_env(self.id, self.pool_limit, self.dns.clone(), self.pin_ttl);
         ntex::rt::spawn(async move { execute_fetch(env, url, init, tls, tls_digest, tx).await });
-        return Box::pin(async move { rx.await.unwrap_or_else(|_| Err(net_err("GET", "", "worker dropped reply"))) });
-      }
-      let slot = self.worker_slot_for(&url, &init);
-      if let Err(mpsc::error::SendError(WorkerCmd::Fetch { url, init, .. })) = self.workers[slot].send(WorkerCmd::Fetch { url, init: Box::new(init), tls, tls_digest, reply: tx }) {
-        return Box::pin(async move { Err(net_err(&init.method, url.as_str(), "worker unavailable")) });
+      } else {
+        let slot = self.worker_slot_for(&url, &init);
+        if let Err(mpsc::error::SendError(WorkerCmd::Fetch { url, init, .. })) = self.workers[slot].send(WorkerCmd::Fetch { url, init: Box::new(init), tls, tls_digest, reply: tx }) {
+          return Box::pin(async move { Err(net_err(&init.method, url.as_str(), "worker unavailable")) });
+        }
       }
       Box::pin(async move { rx.await.unwrap_or_else(|_| Err(net_err("GET", "", "worker dropped reply"))) })
     }
