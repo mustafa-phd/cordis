@@ -5,7 +5,7 @@ use crate::manifest::{
   WasmConfigSchema, WasmManifestSignature, WasmPluginManifest, WasmWasiPolicy, format_sha256_hex, parse_blake3_hex, parse_sha256_hex, read_regular_file_bounded_io,
   read_regular_file_relative_bounded_io,
 };
-use crate::safe_open::create_dir_all_leaf_nofollow;
+use crate::safe_open::{SafeOpenOptions, create_dir_all_leaf_nofollow, open_file_nofollow_in_dir};
 use crate::signature::{VerifiedWasmArtifact, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore, manifest_signing_payload, verify_manifest_ml_dsa_65_signature_with_digest};
 use crate::wasm_policy::FORBIDDEN_NATIVE_EXTENSIONS;
 use cap_std::{ambient_authority, fs::Dir as CapDir};
@@ -1145,9 +1145,6 @@ impl Drop for PluginResourceRegistry {
   }
 }
 
-pub type WasmRpcHandler = Arc<dyn Fn(&str, Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>> + Send + Sync + 'static>;
-pub type WasmRpcContextHandler = Arc<dyn Fn(&WasmRpcCallerContext, &str, Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>> + Send + Sync + 'static>;
-
 #[derive(Clone)]
 pub struct WasmRpcCallerContext {
   owner_id: Option<u64>,
@@ -1964,8 +1961,8 @@ fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<(
   Ok(())
 }
 
-pub type WasmEventDropHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
-pub type WasmPluginErrorHook = Arc<dyn Fn(&WasmHostError) + Send + Sync + 'static>;
+type WasmEventDropHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
+type WasmPluginErrorHook = Arc<dyn Fn(&WasmHostError) + Send + Sync + 'static>;
 pub type WasmSignatureVerifier = Arc<dyn Fn(&[u8], &WasmPluginManifest, &WasmManifestSignature) -> Result<(), String> + Send + Sync + 'static>;
 
 const MAX_GUEST_ERROR_BYTES: usize = 4 * 1024;
@@ -2982,17 +2979,12 @@ fn prepare_disk_cache_dir(dir: &Path) -> wasmtime::Result<()> {
     }
   }
   let probe_name = format!(".cordis-wasm-cache-probe-{}-{}", std::process::id(), NEXT_DISK_CACHE_PROBE_ID.fetch_add(1, Ordering::Relaxed));
-  let mut opts = cap_std::fs::OpenOptions::new();
-  opts.write(true).create_new(true);
-  #[cfg(unix)]
-  {
-    use cap_std::fs::OpenOptionsExt;
-    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-  }
-  let file = cap_dir.open_with(&probe_name, &opts).map_err(|e| wasmtime::Error::msg(format!("Wasmtime disk cache directory {} is not writable: {e}", dir.display())))?;
+  let file = open_file_nofollow_in_dir(&cap_dir, Path::new(&probe_name), SafeOpenOptions::write_create_new().with_mode(0o600))
+    .map_err(|e| wasmtime::Error::msg(format!("Wasmtime disk cache directory {} is not writable: {e}", dir.display())))?;
   #[cfg(unix)]
   let own = {
-    use cap_std::fs::MetadataExt;
+    use cap_std::fs::MetadataExt as _;
+    use std::os::unix::fs::MetadataExt as _;
     match file.metadata() {
       Ok(pm) if pm.uid() == meta.uid() => Ok(()),
       Ok(pm) => Err(wasmtime::Error::msg(format!("refusing to use Wasmtime disk cache directory {} owned by uid {} (expected uid {})", dir.display(), meta.uid(), pm.uid()))),
@@ -4092,7 +4084,7 @@ impl WasmPluginLoader {
             WasmHostError::CapabilityDenied(format!("failed to open wasm module path {} within module root {}: {source}", path.display(), anchor.canonical_root.display()))
           }
         }
-        WasmHostError::Io { path, source } if crate::is_symlink_io_error(&source) => {
+        WasmHostError::Io { path, source } if crate::is_symlink_io_error(&source, &anchor.dir, rel) => {
           if !is_sig
             && let Ok(link_target) = anchor.dir.read_link_contents(rel)
             && let Err(e @ WasmHostError::NativeAddonForbidden { .. }) = validate_wasm_file_path(&link_target)
