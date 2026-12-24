@@ -84,6 +84,15 @@ mod build_impl {
   }
 
   #[cfg(feature = "hmr")]
+  pub fn sync_hmr_wasm_plugins(hmr: &WasmHmr, plugins: &crate::runtime::include::WasmPluginTable) {
+    for p in plugins.all() {
+      if hmr.get_component(&p.path).is_none() {
+        let _ = hmr.register_with_reload_context(&p.path, p.component, (*p.manifest).clone(), Some(p.observer), p.reload_context);
+      }
+    }
+  }
+
+  #[cfg(feature = "hmr")]
   pub fn format_hmr_reload_event(event: &ReloadEvent) -> Option<(bool, String)> {
     match event {
       ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => Some((false, format!("HMR reloaded {plugin_name} ({path}, {replaced_fibers} fiber(s))"))),
@@ -314,9 +323,7 @@ mod build_impl {
       let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: win, max_wait, ..Default::default() });
       #[cfg(feature = "template")]
       hmr.bind_template_registry(rt.template_services());
-      for p in rt.include().wasm_plugins().all() {
-        let _ = hmr.register_with_reload_context(&p.path, p.component, (*p.manifest).clone(), Some(p.observer), p.reload_context);
-      }
+      sync_hmr_wasm_plugins(&hmr, &rt.include().wasm_plugins());
       hmr
     });
     #[cfg(feature = "hmr")]
@@ -388,11 +395,7 @@ mod build_impl {
                 }
               }
               if !rebuilt.is_empty() {
-                for p in include_bg.wasm_plugins().all() {
-                  if hmr_bg.get_component(&p.path).is_none() {
-                    let _ = hmr_bg.register(&p.path, p.component, (*p.manifest).clone(), Some(p.observer));
-                  }
-                }
+                sync_hmr_wasm_plugins(hmr_bg, &include_bg.wasm_plugins());
                 log_hmr_reload_events(&hmr_bg.reload_paths(&rebuilt).await);
               }
             }
