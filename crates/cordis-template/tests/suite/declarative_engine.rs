@@ -96,8 +96,10 @@ async fn sanitizes_urls_srcset_unquoted_forbidden_cordis_and_dom_clobbering_acro
 
   let cases = [
     ("<a href={js}>x</a>", "<a href=\"about:blank\">x</a>"),
+    ("<body background={js}>x</body>", "<body background=\"about:blank\">x</body>"),
     ("<a href={ok_url}>x</a>", "<a href=\"https://example.com/a?x=1&amp;y=2\">x</a>"),
     ("<img srcset={srcset_mix} />", "<img srcset=\"about:blank 1x, https://cdn.test/img.png 2x, about:blank 3x\" />"),
+    ("<link rel=\"preload\" as=\"image\" imagesrcset={srcset_mix} />", "<link rel=\"preload\" as=\"image\" imagesrcset=\"about:blank 1x, https://cdn.test/img.png 2x, about:blank 3x\" />"),
     ("<div title={unq}></div>", "<div title=\"a&quot; onclick=x\"></div>"),
     ("<button onclick={ev}>x</button>", "<button>x</button>"),
     ("<iframe srcdoc={ev}></iframe>", "<iframe></iframe>"),

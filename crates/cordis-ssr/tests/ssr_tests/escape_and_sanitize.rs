@@ -1227,3 +1227,39 @@ fn brace_aware_scanner_and_dom_id_helpers() {
   assert_eq!(scan_html_attr_with("a=\"unclosed", 0, 11, |_, _| Ok(Some(1))), Err(AttrScanError::UnclosedQuote(2)));
   assert_eq!(scan_html_attr_with("a={bad", 0, 6, |_, _| Err(())), Err(AttrScanError::UnbalancedBrace(2)));
 }
+
+#[test]
+fn background_imagesrcset_csp_nonce_and_linear_escape_regressions() {
+  assert!(is_url_attr("background") && is_url_attr("BACKGROUND"));
+  assert!(is_srcset_attr("imagesrcset") && is_srcset_attr("ImageSrcSet"));
+
+  let tree = fragment([
+    h("body").attr("background", "javascript:alert(1)"),
+    h("td").attr("BACKGROUND", "https://cdn.example/bg.png"),
+    h("link").attr("rel", "preload").attr("as", "image").attr("imagesrcset", "javascript:evil 1x, https://cdn.example/hero.webp 2x"),
+  ]);
+  assert_eq!(
+    render_sync(tree),
+    r#"<body background="about:blank"></body><td BACKGROUND="https://cdn.example/bg.png"></td><link rel="preload" as="image" imagesrcset="about:blank 1x, https://cdn.example/hero.webp 2x">"#
+  );
+
+  // Invalid CSP nonces (empty, control, whitespace, quotes, semicolons) must be rejected by try_for_request_with
+  let base = RenderOptions::new().with_nonce_policy(NoncePolicy::PerRequest);
+  for bad in ["", "a b", "a\tb", "a\r\nb", "abc'def", "abc;script-src 'unsafe-inline'", "abc\x7f"] {
+    assert!(base.try_for_request_with(|| Ok(bad.to_owned())).is_err(), "invalid nonce must fail: {bad:?}");
+  }
+  let ok_opts = base.try_for_request_with(|| Ok("validNonce_123-abc".to_owned())).expect("valid nonce");
+  assert_eq!(ok_opts.nonce.as_deref(), Some("validNonce_123-abc"));
+
+  // O(N) escaping on quote-heavy attributes & UTF-8 0xE2-heavy prose JSON (em-dash, curly quotes, euro, bullet)
+  let prose = format!("{}\u{2028}{}", "“Cordis” — €10 • ".repeat(2048), "ok");
+  let esc_json = escape_script_json(&prose);
+  assert!(esc_json.contains(r"\u2028") && !esc_json.contains('\u{2028}'));
+  let mut buf = String::new();
+  write_escaped_script_json(&prose, &mut buf);
+  assert_eq!(buf, esc_json.as_ref());
+
+  let mixed_attr = format!("{}&{}", r#"a="1" b='2' "#.repeat(2048), r#"c="3""#.repeat(512));
+  let expected_attr = mixed_attr.replace('&', "&amp;").replace('"', "&quot;").replace('\'', "&#39;");
+  assert_esc(escape_attr, write_escaped_attr, &mixed_attr, &expected_attr);
+}

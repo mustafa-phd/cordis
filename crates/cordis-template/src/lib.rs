@@ -1543,14 +1543,14 @@ impl<'a> Scanner<'a> {
         && attr.name.eq_ignore_ascii_case("slot")
         && let Some((_, _, rs, re)) = attr.val
         && !self.src[rs..re].is_empty()
-        && !self.src[rs..re].contains(['{', '}'])
+        && find_byte2(b'{', b'}', &bytes[rs..re]).is_none()
       {
         slot_target.get_or_insert_with(|| self.src[rs..re].to_owned());
         stripped = true;
         continue;
       }
       let need_space = stripped && ws_start == attr_start && !lit.ends_with(|c: char| c.is_ascii_whitespace());
-      if attr.val.is_some_and(|(_, _, rs, re)| self.src[rs..re].contains(['{', '}'])) {
+      if attr.val.is_some_and(|(_, _, rs, re)| find_byte2(b'{', b'}', &bytes[rs..re]).is_some()) {
         stripped = self.emit_dynamic_attr(ops, lit, ws_start, need_space, &attr)?;
       } else if is_reserved_cordis_attr(attr.name) || (is_dom_id_attr(attr.name) && attr.val.is_none_or(|(_, _, rs, re)| is_blocked_fragment_id(&decode_entities(&self.src[rs..re])))) {
         stripped = true;
@@ -3839,8 +3839,9 @@ impl TemplateService {
       next
     });
   }
-  fn build_render_context(&self, resolved: &ResolvedGraph) -> RenderContext {
-    RenderContext::from_parts(Arc::clone(&resolved.components), self.hosts.load_full(), self.limits, self.render_options.for_request(), Some(Arc::clone(&resolved.scoped)))
+  fn build_render_context(&self, resolved: &ResolvedGraph) -> Result<RenderContext, TemplateError> {
+    let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
+    Ok(RenderContext::from_parts(Arc::clone(&resolved.components), self.hosts.load_full(), self.limits, opts, Some(Arc::clone(&resolved.scoped))))
   }
   fn resolve_for_render(&self, path: &Path, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError> {
     TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, path, namespace)
@@ -3862,22 +3863,23 @@ impl TemplateService {
     };
     Ok(TemplateResponse { digest: entry.tpl.hash, html: eval_to_string(&entry.tpl, props, ctx)? })
   }
-  pub fn render_context(&self) -> RenderContext {
+  pub fn render_context(&self) -> Result<RenderContext, TemplateError> {
     let resolved = TemplateCache::resolve_all_components_cached(&self.cache, &self.resolved);
     self.build_render_context(&resolved)
   }
-  pub fn render_context_for(&self, path: impl AsRef<Path>) -> RenderContext {
+  pub fn render_context_for(&self, path: impl AsRef<Path>) -> Result<RenderContext, TemplateError> {
     let norm = normalize_path_cow(path.as_ref());
     if let Ok(entry) = self.resolve_for_render(&norm, None) {
       return self.build_render_context(&entry.graph);
     }
-    RenderContext::from_parts(
+    let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;
+    Ok(RenderContext::from_parts(
       Arc::new(ComponentLibrary::new()),
       self.hosts.load_full(),
       self.limits,
-      self.render_options.for_request(),
+      opts,
       Some(Arc::new(ScopedComponents { root: Some(Arc::from(norm.into_owned())), ..Default::default() })),
-    )
+    ))
   }
   pub fn render(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> {
     self.render_buffered(path.as_ref(), None, props, None)
@@ -3893,7 +3895,8 @@ impl TemplateService {
   }
   pub fn render_stream(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateStream, TemplateError> {
     let entry = self.resolve_for_render(path.as_ref(), None)?;
-    render_stream(&entry.tpl, props, &self.build_render_context(&entry.graph))
+    let rc = self.build_render_context(&entry.graph)?;
+    render_stream(&entry.tpl, props, &rc)
   }
 }
 
@@ -4046,7 +4049,7 @@ mod server_impl {
     CompiledTemplate, RenderContext, SlotErrorStore, TemplateError, TemplateService, TemplateStream, TemplateValue, VmErrorKind, render_to_ssr_html_inner, render_to_string, resolve_scoped_entry,
   };
   use cordis_core::{Context as CordisContext, Scoped};
-  use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, Response, RouteOptions, RoutePath, Server, ServerError};
+  use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, RouteOptions, RoutePath, Server, ServerError};
   use cordis_ssr::{RenderOptions, render_stream_with_options};
   use futures_util::stream::Stream;
   use std::collections::HashMap;
@@ -4100,31 +4103,6 @@ mod server_impl {
     }
   }
 
-  fn apply_ssr_options(res: &Response, opts: &RenderOptions) {
-    if let Some(status) = opts.response.status() {
-      res.status(status);
-    }
-    opts.response.apply_headers(
-      |k, v| {
-        res.set_header(k, v);
-      },
-      |k, v| {
-        res.append_header(k, v);
-      },
-    );
-    opts.response.seal();
-    if let Some(nonce) = opts.nonce.as_deref().filter(|n| !n.is_empty() && n.bytes().all(|b| !b.is_ascii_control() && !b.is_ascii_whitespace() && b != b'\'' && b != b';'))
-      && !res.has_header("content-security-policy")
-    {
-      res.set_header("content-security-policy", format!("script-src 'nonce-{nonce}'"));
-    }
-    for (k, v) in [("content-type", "text/html; charset=utf-8"), ("x-content-type-options", "nosniff"), ("cache-control", "no-store")] {
-      if !res.has_header(k) {
-        res.set_header(k, v);
-      }
-    }
-  }
-
   async fn acquire_render_permit(permits: &Arc<Semaphore>, timeout: Duration) -> Result<OwnedSemaphorePermit, ServerError> {
     let overloaded = || HttpError::new(503, Some("Service Unavailable")).with_code("TEMPLATE_OVERLOADED").with_header("retry-after", "1").into();
     if timeout.is_zero() {
@@ -4142,7 +4120,7 @@ mod server_impl {
     let task = tokio::task::spawn_blocking(move || {
       let _permit = permit;
       let entry = t.resolve_for_render(&resolved.0, resolved.1.as_deref())?;
-      let rc = t.build_render_context(&entry.graph).with_cancel_flag(cancel_bg);
+      let rc = t.build_render_context(&entry.graph)?.with_cancel_flag(cancel_bg);
       let out = render(&entry.tpl, &rc)?;
       Ok((out, rc.options))
     });
@@ -4176,7 +4154,18 @@ mod server_impl {
           let slot_errors = SlotErrorStore::default();
           let slot_errors_bg = slot_errors.clone();
           let (html, opts) = render_mounted(t, resolved, permit, &cancel, move |tpl, rc| render_to_ssr_html_inner(tpl, &props, rc, true, Some(&slot_errors_bg))).await?;
-          apply_ssr_options(&res, &opts);
+          opts.apply_response_headers(
+            |s| {
+              res.status(s);
+            },
+            |k| res.has_header(k),
+            |k, v| {
+              res.set_header(k, v);
+            },
+            |k, v| {
+              res.append_header(k, v);
+            },
+          );
           let tpl_stream = TemplateStream { inner: Some(render_stream_with_options(html, opts)), cancel: Some(cancel), slot_errors: Some(slot_errors) };
           res.native_stream(Box::pin(GuardedTemplateStream { stream: tpl_stream, guard }));
         } else {

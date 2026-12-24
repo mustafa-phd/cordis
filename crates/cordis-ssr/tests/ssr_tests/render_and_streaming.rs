@@ -2525,3 +2525,133 @@ async fn direct_head_suspense_deduplicates_across_buffered_in_order_and_out_of_o
     assert!(html.contains("<title>Static Title</title>") && !html.contains("Fallback Dup") && html.contains(r#"<meta name="fb-only" content="yes">"#));
   }
 }
+
+#[test]
+fn ergonomic_island_head_attr_and_render_options_builders_and_response_headers() {
+  #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+  struct CounterProps {
+    initial: u32,
+    label: String,
+  }
+  struct FailSerialize;
+  impl serde::Serialize for FailSerialize {
+    fn serialize<S: serde::Serializer>(&self, _s: S) -> Result<S::Ok, S::Error> {
+      Err(serde::ser::Error::custom("boom"))
+    }
+  }
+
+  let props = CounterProps { initial: 7, label: "clicks".into() };
+  let counter = Html::try_island("Counter", &props)
+    .expect("encode props")
+    .client_visible_margin("100px")
+    .fallback(h("button").bool_attr("disabled", true).attr_opt("data-k", Some("v")).attr_opt("data-skip", None::<&str>).text("7"));
+  let idle_island = island("Clock").props_bytes([1u8, 2]).client_idle().child("now");
+  let media_island = island("Chart").client_media("(min-width: 600px)");
+  let only_island = island("Editor").client_only_hint("preact");
+  let load_island = island("Nav").client_load();
+  let only_plain = island("Modal").client_only();
+
+  assert!(matches!(Html::try_island("Bad", &FailSerialize), Err(SsrError::Codec(_))));
+
+  let page = document(
+    "en",
+    h("head").children([
+      cordis_ssr::charset("utf-8"),
+      cordis_ssr::title("Builders"),
+      cordis_ssr::meta("description", "desc"),
+      cordis_ssr::meta_property("og:title", "OG"),
+      cordis_ssr::link("canonical", "/home"),
+      cordis_ssr::stylesheet("/app.css"),
+      cordis_ssr::script("/legacy.js"),
+      cordis_ssr::script_module("/app.mjs"),
+      cordis_ssr::script_json("state", r#"{"x":"</script>&"}"#),
+    ]),
+    h("body").children([
+      cordis_ssr::head([cordis_ssr::meta("robots", "index")]),
+      Html::from(counter),
+      Html::from(idle_island),
+      Html::from(media_island),
+      Html::from(only_island),
+      Html::from(load_island),
+      Html::from(only_plain),
+      h("input").bool_attr("checked", false).bool_attr("required", true),
+    ]),
+  );
+  let html = render_sync(page);
+  assert!(html.contains(r#"<meta charset="utf-8"><title>Builders</title><meta name="description" content="desc"><meta property="og:title" content="OG">"#));
+  assert!(html.contains(r#"<link rel="canonical" href="/home"><link rel="stylesheet" href="/app.css">"#));
+  assert!(html.contains(r#"<script src="/legacy.js"></script><script type="module" src="/app.mjs"></script>"#));
+  assert!(html.contains(r#"<script id="state" type="application/json">{"x":"\u003c/script\u003e\u0026"}</script>"#));
+  assert!(html.contains(r#"<meta name="robots" content="index"></head>"#));
+  assert!(html.contains(r#"data-cordis-island="Counter" data-cordis-client="visible" data-cordis-margin="100px""#));
+  assert!(html.contains(r#"<button disabled="" data-k="v">7</button></cordis-island>"#));
+  assert!(html.contains(r#"data-cordis-island="Clock" data-cordis-client="idle""#));
+  assert!(html.contains(r#"data-cordis-island="Chart" data-cordis-client="media" data-cordis-media="(min-width: 600px)""#));
+  assert!(html.contains(r#"data-cordis-island="Editor" data-cordis-client="only" data-cordis-only="preact""#));
+  assert!(html.contains(r#"data-cordis-island="Nav" data-cordis-client="load""#));
+  assert!(html.contains(r#"data-cordis-island="Modal" data-cordis-client="only""#));
+  assert!(html.contains(r#"<input required="">"#) && !html.contains("checked="));
+
+  // Verify postcard props round-trip from rendered data-cordis-props attribute
+  let marker = "data-cordis-island=\"Counter\" data-cordis-client=\"visible\" data-cordis-margin=\"100px\" data-cordis-props=\"";
+  let start = html.find(marker).expect("counter island") + marker.len();
+  let end = start + html[start..].find('"').expect("closing quote");
+  let raw_bytes = base64::engine::general_purpose::STANDARD.decode(&html[start..end]).expect("base64");
+  assert_eq!(decode_postcard::<CounterProps>(&raw_bytes, 1024).expect("postcard"), props);
+
+  // RenderOptions fluent setters + shared apply_response_headers
+  let meta_resp = ResponseMeta::new();
+  assert!(meta_resp.set_status(201));
+  assert!(meta_resp.insert_header("x-custom", "yes"));
+  assert!(meta_resp.append_header("set-cookie", "a=1"));
+  assert!(meta_resp.append_header("set-cookie", "b=2"));
+  let ropts = RenderOptions::new()
+    .with_streaming_mode(StreamingMode::InOrder)
+    .with_boundary_timeout(Some(Duration::from_secs(3)))
+    .with_render_timeout(Some(Duration::from_secs(10)))
+    .with_nonce("nonceABC_123")
+    .with_response_meta(meta_resp);
+  assert_eq!(ropts.streaming_mode, StreamingMode::InOrder);
+  assert_eq!(ropts.boundary_timeout, Some(Duration::from_secs(3)));
+  assert_eq!(ropts.render_timeout, Some(Duration::from_secs(10)));
+
+  let mut status = 200u16;
+  let hdrs: std::cell::RefCell<Vec<(String, String)>> = std::cell::RefCell::new(Vec::new());
+  ropts.apply_response_headers(
+    |s| status = s,
+    |k| hdrs.borrow().iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k)),
+    |k, v| {
+      let mut h = hdrs.borrow_mut();
+      h.retain(|(hk, _)| !hk.eq_ignore_ascii_case(k));
+      h.push((k.to_ascii_lowercase(), v.to_owned()));
+    },
+    |k, v| hdrs.borrow_mut().push((k.to_ascii_lowercase(), v.to_owned())),
+  );
+  let hdrs = hdrs.into_inner();
+  assert_eq!(status, 201);
+  assert!(ropts.response.is_sealed());
+  assert!(hdrs.contains(&("x-custom".into(), "yes".into())));
+  assert!(hdrs.contains(&("set-cookie".into(), "a=1".into())));
+  assert!(hdrs.contains(&("set-cookie".into(), "b=2".into())));
+  assert!(hdrs.contains(&("content-security-policy".into(), "script-src 'nonce-nonceABC_123'".into())));
+  assert!(hdrs.contains(&("content-type".into(), "text/html; charset=utf-8".into())));
+  assert!(hdrs.contains(&("x-content-type-options".into(), "nosniff".into())));
+  assert!(hdrs.contains(&("cache-control".into(), "no-store".into())));
+
+  // Custom CSP header is preserved and not overwritten by nonce default
+  let meta_custom_csp = ResponseMeta::new();
+  assert!(meta_custom_csp.insert_header("Content-Security-Policy", "default-src 'self'"));
+  let ropts_csp = RenderOptions::new().with_nonce("nonceXYZ").with_response_meta(meta_custom_csp);
+  let hdrs2: std::cell::RefCell<Vec<(String, String)>> = std::cell::RefCell::new(Vec::new());
+  ropts_csp.apply_response_headers(
+    |_| {},
+    |k| hdrs2.borrow().iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k)),
+    |k, v| {
+      let mut h = hdrs2.borrow_mut();
+      h.retain(|(hk, _)| !hk.eq_ignore_ascii_case(k));
+      h.push((k.to_ascii_lowercase(), v.to_owned()));
+    },
+    |k, v| hdrs2.borrow_mut().push((k.to_ascii_lowercase(), v.to_owned())),
+  );
+  assert!(hdrs2.into_inner().contains(&("content-security-policy".into(), "default-src 'self'".into())));
+}

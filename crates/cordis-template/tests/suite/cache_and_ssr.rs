@@ -158,7 +158,7 @@ async fn template_service_nested_components_scoping_monotonic_intercepts_and_cac
   );
 
   // Unscoped render + nested components + global component in root slot
-  let mut ctx = svc.render_context_for("tenant_a/page.cordis");
+  let mut ctx = svc.render_context_for("tenant_a/page.cordis").unwrap();
   let mut comps = (*ctx.components).clone();
   comps.insert("GlobalTag".into(), Arc::new(compile("<b>G</b>")));
   ctx.components = Arc::new(comps);
@@ -166,8 +166,8 @@ async fn template_service_nested_components_scoping_monotonic_intercepts_and_cac
   assert_eq!(cordis_template::render_to_string(&page_tpl, &HashMap::new(), &ctx).unwrap(), "<article><em>ok</em><b>G</b></article>");
 
   // Steady-state Arc reuse & unnormalized path fast-path
-  let c1 = svc.render_context_for("tenant_a/card.cordis");
-  let c2 = svc.render_context_for("./tenant_a//card.cordis");
+  let c1 = svc.render_context_for("tenant_a/card.cordis").unwrap();
+  let c2 = svc.render_context_for("./tenant_a//card.cordis").unwrap();
   assert!(Arc::ptr_eq(&c1.components, &c2.components));
   assert_eq!(svc.render("./tenant_a//card.cordis", &HashMap::new()).unwrap().html, "<article><em>ok</em></article>");
 
@@ -382,6 +382,9 @@ async fn server_routes_buffered_streaming_redaction_csp_scoping_semaphore_and_tc
   assert_eq!(sts, 200);
   assert_eq!(bs, "<div><b>stream</b></div>");
   let _ = extract_csp_nonce(&hs.get("content-security-policy").unwrap());
+  assert_eq!(hs.get("content-type").as_deref(), Some("text/html; charset=utf-8"));
+  assert_eq!(hs.get("x-content-type-options").as_deref(), Some("nosniff"));
+  assert_eq!(hs.get("cache-control").as_deref(), Some("no-store"));
 
   // Error redaction: secret must not appear in response body or ServerErrorEvent
   let (ste, _, be) = inject_bytes(&server, "/err").await;
@@ -447,4 +450,23 @@ async fn server_routes_buffered_streaming_redaction_csp_scoping_semaphore_and_tc
   // Keep Request/Headers/BodyLimit import used cleanly
   let _ = Request::new("GET", "/", Headers::new(), None, BodyLimit::default());
   tcp_ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn template_service_fallible_render_context_nonce_policies() {
+  let svc_per_req = TemplateService::with_config(TemplateConfig::default());
+  svc_per_req.register_template("p.cordis", "<p>ok</p>").unwrap();
+  let rc1 = svc_per_req.render_context().unwrap();
+  let rc2 = svc_per_req.render_context_for("p.cordis").unwrap();
+  let rc_missing = svc_per_req.render_context_for("missing.cordis").unwrap();
+  assert!(rc1.options.nonce.is_some() && rc2.options.nonce.is_some() && rc_missing.options.nonce.is_some());
+  assert_ne!(rc1.options.nonce, rc2.options.nonce);
+
+  let disabled_cfg = TemplateConfig { render_options: RenderOptions::new().with_nonce_policy(cordis_ssr::NoncePolicy::Disabled), ..Default::default() };
+  let svc_disabled = TemplateService::with_config(disabled_cfg);
+  svc_disabled.register_template("p.cordis", "<p>no-nonce</p>").unwrap();
+  assert_eq!(svc_disabled.render_context().unwrap().options.nonce, None);
+  assert_eq!(svc_disabled.render_context_for("p.cordis").unwrap().options.nonce, None);
+  assert_eq!(svc_disabled.render_context_for("missing.cordis").unwrap().options.nonce, None);
+  assert_eq!(collect_stream(svc_disabled.render_stream("p.cordis", &HashMap::new()).unwrap()).await, "<p>no-nonce</p>");
 }
