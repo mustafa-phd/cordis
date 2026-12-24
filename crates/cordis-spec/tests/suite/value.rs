@@ -1702,3 +1702,223 @@ fn keyed_hasher_produces_distinct_hashes_across_instances_and_resists_fnv1a_coll
   }
   assert!(start.elapsed().as_secs() < 2, "ConfigObject FNV-1a collision workload took too long: {:?}", start.elapsed());
 }
+
+#[test]
+fn config_object_with_capacity_and_from_entries_presizing_and_index_drop() {
+  // 1. with_capacity across below-threshold, exact-threshold, and above-threshold capacities.
+  for cap in [0usize, 12, 13, 64, 256] {
+    let mut obj = ConfigObject::with_capacity(cap);
+    assert!(obj.is_empty());
+    assert_eq!(obj.len(), 0);
+
+    // Fill past initial capacity to exercise both pre-sized slots and rebuild growth.
+    let target = (cap + 16).min(128);
+    let mut expected = Vec::with_capacity(target);
+    for i in 0..target {
+      let k = format!("k_{i:03}");
+      let v = ConfigValue::Int(i as i64);
+      obj.insert(k.clone(), v.clone());
+      expected.push((k, v));
+    }
+    assert_object_matches(&obj, &expected);
+
+    // Overwrite first, middle, and last keys.
+    for idx in [0, target / 2, target - 1] {
+      let key = expected[idx].0.clone();
+      let new_val = ConfigValue::Int(10_000 + idx as i64);
+      obj.insert(key, new_val.clone());
+      expected[idx].1 = new_val;
+    }
+    assert_object_matches(&obj, &expected);
+
+    // Shrink below threshold (12) and verify lookups/mutations still work.
+    while expected.len() > 5 {
+      let (k, v) = expected.swap_remove(0);
+      assert_eq!(obj.remove(&k), Some(v));
+    }
+    assert_object_matches(&obj, &expected);
+  }
+
+  // 2. Under-filled with_capacity(64) with only 5 entries: remove drops index cleanly and regrows above 12.
+  let mut under = ConfigObject::with_capacity(64);
+  let mut under_exp = Vec::new();
+  for i in 0..5_i64 {
+    let k = format!("u_{i}");
+    under.insert(k.clone(), ConfigValue::Int(i));
+    under_exp.push((k, ConfigValue::Int(i)));
+  }
+  assert_object_matches(&under, &under_exp);
+  let (rk, rv) = under_exp.swap_remove(2);
+  assert_eq!(under.remove(&rk), Some(rv));
+  assert_object_matches(&under, &under_exp);
+  for i in 0..16_i64 {
+    let k = format!("g_{i:02}");
+    under.insert(k.clone(), ConfigValue::Int(100 + i));
+    under_exp.push((k, ConfigValue::Int(100 + i)));
+  }
+  assert_object_matches(&under, &under_exp);
+
+  // 3. from_entries with > 12 raw entries collapsing to <= 12 unique entries (6 and 12) and > 12 (20).
+  for unique_count in [6usize, 12, 20] {
+    let raw: Vec<(String, ConfigValue)> = (0..40_usize).map(|i| (format!("d_{:02}", i % unique_count), ConfigValue::Int(i as i64))).collect();
+    let mut expected: Vec<(String, ConfigValue)> = Vec::new();
+    for (k, v) in &raw {
+      if let Some((_, existing)) = expected.iter_mut().find(|(ek, _)| ek == k) {
+        *existing = v.clone();
+      } else {
+        expected.push((k.clone(), v.clone()));
+      }
+    }
+
+    let mut obj = ConfigObject::from_entries(raw.clone());
+    assert_object_matches(&obj, &expected);
+
+    // Postcard sequence deserialization must match from_entries identically.
+    let encoded = postcard::to_allocvec(&raw).expect("encode raw entries");
+    let decoded: ConfigObject = postcard::from_bytes(&encoded).expect("decode ConfigObject");
+    assert_object_matches(&decoded, &expected);
+
+    // Mutate, remove, and regrow across threshold 12.
+    let (rk, rv) = expected.swap_remove(0);
+    assert_eq!(obj.remove(&rk), Some(rv));
+    assert_object_matches(&obj, &expected);
+    for i in 0..15_i64 {
+      let k = format!("extra_{i:02}");
+      obj.insert(k.clone(), ConfigValue::Int(500 + i));
+      expected.push((k, ConfigValue::Int(500 + i)));
+    }
+    assert_object_matches(&obj, &expected);
+  }
+}
+
+#[test]
+fn untagged_strict_map_rejects_empty_and_duplicate_keys_before_deserializing_values() {
+  use std::cell::Cell;
+
+  struct CountingMapDeserializer<'a> {
+    size_hint: Option<usize>,
+    entries: Vec<(String, i64)>,
+    values_parsed: &'a Cell<usize>,
+  }
+
+  struct CountingMapAccess<'a> {
+    size_hint: Option<usize>,
+    iter: std::vec::IntoIter<(String, i64)>,
+    pending_val: Option<i64>,
+    values_parsed: &'a Cell<usize>,
+  }
+
+  impl<'de> serde::de::MapAccess<'de> for CountingMapAccess<'_> {
+    type Error = serde::de::value::Error;
+
+    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
+      match self.iter.next() {
+        Some((k, v)) => {
+          self.pending_val = Some(v);
+          seed.deserialize(serde::de::value::StringDeserializer::new(k)).map(Some)
+        }
+        None => Ok(None),
+      }
+    }
+
+    fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
+      self.values_parsed.set(self.values_parsed.get() + 1);
+      let v = self.pending_val.take().expect("value paired with key");
+      seed.deserialize(serde::de::value::I64Deserializer::new(v))
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+      self.size_hint
+    }
+  }
+
+  impl<'de> serde::Deserializer<'de> for CountingMapDeserializer<'_> {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      visitor.visit_map(CountingMapAccess { size_hint: self.size_hint, iter: self.entries.into_iter(), pending_val: None, values_parsed: self.values_parsed })
+    }
+
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+      bytes byte_buf option unit unit_struct newtype_struct seq tuple
+      tuple_struct map struct enum identifier ignored_any
+    }
+  }
+
+  // 1. Empty key at index 0 rejected before parsing value (with and without pre-sized index).
+  for hint in [None, Some(0), Some(32)] {
+    let parsed = Cell::new(0);
+    let de = CountingMapDeserializer { size_hint: hint, entries: vec![("".into(), 1)], values_parsed: &parsed };
+    let err = <cordis_spec::value::UntaggedConfigValue<true> as serde::Deserialize>::deserialize(de).unwrap_err();
+    assert_eq!(err.to_string(), "empty config field key");
+    assert_eq!(parsed.get(), 0, "value must not be parsed for empty key");
+  }
+
+  // 2. Empty key after 15 valid keys (above OBJECT_INDEX_THRESHOLD) rejected before parsing value.
+  for hint in [None, Some(16), Some(64)] {
+    let mut entries: Vec<(String, i64)> = (0..15_i64).map(|i| (format!("k_{i:02}"), i)).collect();
+    entries.push(("".into(), 999));
+    let parsed = Cell::new(0);
+    let de = CountingMapDeserializer { size_hint: hint, entries, values_parsed: &parsed };
+    let err = <cordis_spec::value::UntaggedConfigValue<true> as serde::Deserialize>::deserialize(de).unwrap_err();
+    assert_eq!(err.to_string(), "empty config field key");
+    assert_eq!(parsed.get(), 15, "value must not be parsed for empty key after indexed entries");
+  }
+
+  // 3. Duplicate key below threshold (5 unique keys, then duplicate of k_02) rejected before parsing duplicate value.
+  {
+    let mut entries: Vec<(String, i64)> = (0..5_i64).map(|i| (format!("k_{i:02}"), i)).collect();
+    entries.push(("k_02".into(), 999));
+    let parsed = Cell::new(0);
+    let de = CountingMapDeserializer { size_hint: Some(6), entries, values_parsed: &parsed };
+    let err = <cordis_spec::value::UntaggedConfigValue<true> as serde::Deserialize>::deserialize(de).unwrap_err();
+    assert_eq!(err.to_string(), "duplicate config field `k_02`");
+    assert_eq!(parsed.get(), 5, "duplicate value must not be parsed below threshold");
+  }
+
+  // 4. Duplicate key above threshold (24 unique keys, then duplicate of first/middle/last) across various size_hints.
+  for dup_key in ["k_00", "k_12", "k_23"] {
+    for hint in [None, Some(10), Some(25), Some(100)] {
+      let mut entries: Vec<(String, i64)> = (0..24_i64).map(|i| (format!("k_{i:02}"), i)).collect();
+      entries.push((dup_key.into(), 999));
+      let parsed = Cell::new(0);
+      let de = CountingMapDeserializer { size_hint: hint, entries, values_parsed: &parsed };
+      let err = <cordis_spec::value::UntaggedConfigValue<true> as serde::Deserialize>::deserialize(de).unwrap_err();
+      assert_eq!(err.to_string(), format!("duplicate config field `{dup_key}`"));
+      assert_eq!(parsed.get(), 24, "duplicate value must not be parsed for {dup_key} with hint {hint:?}");
+    }
+  }
+
+  // 5. Overestimated size_hint (Some(64)) with <= 12 actual entries drops index cleanly on both strict and lenient maps.
+  let small_entries: Vec<(String, i64)> = (0..5_i64).map(|i| (format!("s_{i}"), i)).collect();
+  let parsed_strict = Cell::new(0);
+  let strict_val =
+    <cordis_spec::value::UntaggedConfigValue<true> as serde::Deserialize>::deserialize(CountingMapDeserializer { size_hint: Some(64), entries: small_entries.clone(), values_parsed: &parsed_strict })
+      .expect("strict map with overestimated hint")
+      .0;
+  assert_eq!(parsed_strict.get(), 5);
+  let mut strict_obj = match strict_val {
+    ConfigValue::Object(o) => o,
+    other => panic!("expected object, got {other:?}"),
+  };
+  assert_eq!(strict_obj.remove("s_2"), Some(ConfigValue::Int(2)));
+  assert_eq!(strict_obj.len(), 4);
+
+  // 6. Lenient map with > 12 raw entries collapsing to <= 12 unique entries drops index cleanly.
+  let dup_entries: Vec<(String, i64)> = (0..32_i64).map(|i| (format!("m_{}", i % 6), i)).collect();
+  let parsed_lenient = Cell::new(0);
+  let lenient_val = <cordis_spec::UntaggedConfigValue as serde::Deserialize>::deserialize(CountingMapDeserializer { size_hint: Some(32), entries: dup_entries, values_parsed: &parsed_lenient })
+    .expect("lenient map collapsing below threshold")
+    .0;
+  assert_eq!(parsed_lenient.get(), 32);
+  let mut lenient_obj = match lenient_val {
+    ConfigValue::Object(o) => o,
+    other => panic!("expected object, got {other:?}"),
+  };
+  assert_eq!(lenient_obj.len(), 6);
+  assert_eq!(lenient_obj.get("m_0"), Some(&ConfigValue::Int(30)));
+  assert_eq!(lenient_obj.get("m_1"), Some(&ConfigValue::Int(31)));
+  assert_eq!(lenient_obj.remove("m_3"), Some(ConfigValue::Int(27)));
+  assert_eq!(lenient_obj.len(), 5);
+}

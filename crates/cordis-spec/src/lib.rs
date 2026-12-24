@@ -14,17 +14,15 @@ use core::{cmp::Ordering, mem, num::NonZeroUsize, ops::Deref, ptr, slice};
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "std")]
-use std::{
-  collections::HashMap as BucketMap,
-  hash::{DefaultHasher as ValueHasher, RandomState as KeyHasher},
-};
+use std::hash::{DefaultHasher as ValueHasher, RandomState as KeyHasher};
 #[cfg(feature = "std")]
 type StrSet<'a> = std::collections::HashSet<&'a str>;
 #[cfg(feature = "std")]
 type KindMaskCache = std::collections::HashMap<usize, (u8, u8)>;
 #[cfg(feature = "std")]
-fn new_bucket_map(cap: usize) -> BucketMap<u64, Vec<usize>> {
-  BucketMap::with_capacity(cap)
+fn shared_hasher() -> &'static KeyHasher {
+  static HASH_STATE: std::sync::OnceLock<KeyHasher> = std::sync::OnceLock::new();
+  HASH_STATE.get_or_init(KeyHasher::new)
 }
 
 #[cfg(not(feature = "std"))]
@@ -139,10 +137,6 @@ impl Hasher for ValueHasher {
 type StrSet<'a> = alloc::collections::BTreeSet<&'a str>;
 #[cfg(not(feature = "std"))]
 type KindMaskCache = BTreeMap<usize, (u8, u8)>;
-#[cfg(not(feature = "std"))]
-fn new_bucket_map(_: usize) -> BTreeMap<u64, Vec<usize>> {
-  BTreeMap::new()
-}
 
 #[doc(hidden)]
 pub fn hash_key_once(key: &str) -> u64 {
@@ -249,45 +243,65 @@ guarded_mod!(guarded_schema_map, "schema", BTreeMap<String, Field>, BTreeMap<Str
 
 #[derive(Debug, Clone)]
 struct KeyIndex {
-  slots: Vec<Option<NonZeroUsize>>,
+  slots: Box<[Option<NonZeroUsize>]>,
+  #[cfg(not(feature = "std"))]
   hasher: KeyHasher,
 }
 impl KeyIndex {
-  fn build(entries: &[(String, ConfigValue)]) -> Box<Self> {
-    let mut ix = Box::new(Self { slots: Vec::new(), hasher: KeyHasher::default() });
-    ix.rebuild(entries);
+  fn slot_cap(len: usize) -> usize {
+    len.saturating_mul(2).next_power_of_two().max(32)
+  }
+  fn with_capacity(cap: usize) -> Self {
+    Self {
+      slots: vec![None; Self::slot_cap(cap)].into_boxed_slice(),
+      #[cfg(not(feature = "std"))]
+      hasher: KeyHasher::default(),
+    }
+  }
+  fn build(entries: &[(String, ConfigValue)]) -> Self {
+    let mut ix = Self::with_capacity(entries.len());
+    entries.iter().enumerate().for_each(|(i, (k, _))| ix.insert_slot(k, i));
     ix
   }
-  fn find_slot(&self, entries: &[(String, ConfigValue)], key: &str) -> Option<(usize, usize)> {
+  fn hash(&self, key: &str) -> usize {
+    #[cfg(feature = "std")]
+    {
+      shared_hasher().hash_one(key) as usize
+    }
+    #[cfg(not(feature = "std"))]
+    {
+      self.hasher.hash_one(key) as usize
+    }
+  }
+  fn find_or_empty(&self, entries: &[(String, ConfigValue)], key: &str) -> Result<(usize, usize), usize> {
     let mask = self.slots.len() - 1;
-    let mut slot = (self.hasher.hash_one(key) as usize) & mask;
+    let mut slot = self.hash(key) & mask;
     while let Some(nz) = self.slots[slot] {
       let i = nz.get() - 1;
       if entries[i].0 == key {
-        return Some((i, slot));
+        return Ok((i, slot));
       }
       slot = (slot + 1) & mask;
     }
-    None
+    Err(slot)
   }
   fn insert_slot(&mut self, key: &str, idx: usize) {
     let mask = self.slots.len() - 1;
-    let mut slot = (self.hasher.hash_one(key) as usize) & mask;
+    let mut slot = self.hash(key) & mask;
     while self.slots[slot].is_some() {
       slot = (slot + 1) & mask;
     }
     self.slots[slot] = Some(NonZeroUsize::MIN.saturating_add(idx));
   }
   fn rebuild(&mut self, entries: &[(String, ConfigValue)]) {
-    self.slots.clear();
-    self.slots.resize((entries.len() * 2).next_power_of_two().max(32), None);
+    self.slots = vec![None; Self::slot_cap(entries.len())].into_boxed_slice();
     entries.iter().enumerate().for_each(|(i, (k, _))| self.insert_slot(k, i));
   }
   fn remove_swap(&mut self, entries: &[(String, ConfigValue)], idx: usize, del_slot: usize) {
     let mask = self.slots.len() - 1;
     if idx < entries.len() {
       let old_nz = NonZeroUsize::MIN.saturating_add(entries.len());
-      let mut slot = (self.hasher.hash_one(&entries[idx].0) as usize) & mask;
+      let mut slot = self.hash(&entries[idx].0) & mask;
       while let Some(nz) = self.slots[slot] {
         if nz == old_nz {
           self.slots[slot] = Some(NonZeroUsize::MIN.saturating_add(idx));
@@ -298,7 +312,7 @@ impl KeyIndex {
     }
     let (mut hole, mut cur) = (del_slot, (del_slot + 1) & mask);
     while let Some(nz) = self.slots[cur] {
-      let ideal = (self.hasher.hash_one(&entries[nz.get() - 1].0) as usize) & mask;
+      let ideal = self.hash(&entries[nz.get() - 1].0) & mask;
       if cur.wrapping_sub(ideal) & mask >= cur.wrapping_sub(hole) & mask {
         self.slots[hole] = Some(nz);
         hole = cur;
@@ -312,40 +326,44 @@ impl KeyIndex {
 #[derive(Debug, Clone, Default)]
 pub struct ConfigObject {
   entries: Vec<(String, ConfigValue)>,
-  index: Option<Box<KeyIndex>>,
+  index: Option<KeyIndex>,
 }
 impl ConfigObject {
   fwd! {
     pub fn new() -> Self => Self::default();
+    pub fn with_capacity(cap: usize) -> Self => Self { entries: Vec::with_capacity(cap), index: (cap > OBJECT_INDEX_THRESHOLD).then(|| KeyIndex::with_capacity(cap)) };
     pub fn into_entries(self) -> Vec<(String, ConfigValue)> => self.entries;
     pub fn as_slice(&self) -> &[(String, ConfigValue)] => &self.entries;
-    fn pos(&self, key: &str) -> Option<usize> => match &self.index { None => self.entries.iter().position(|(k, _)| k == key), Some(ix) => ix.find_slot(&self.entries, key).map(|(i, _)| i) };
+    fn lookup_slot(&self, key: &str) -> Result<usize, Option<usize>> => match &self.index { None => self.entries.iter().position(|(k, _)| k == key).ok_or(None), Some(ix) => ix.find_or_empty(&self.entries, key).map(|(i, _)| i).map_err(Some) };
+    fn pos(&self, key: &str) -> Option<usize> => self.lookup_slot(key).ok();
     pub fn get(&self, key: &str) -> Option<&ConfigValue> => self.pos(key).map(|i| &self.entries[i].1);
     pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> => self.pos(key).map(|i| &mut self.entries[i].1);
     pub fn contains_key(&self, key: &str) -> bool => self.pos(key).is_some();
     fn from_unique_entries(entries: Vec<(String, ConfigValue)>) -> Self => Self { index: (entries.len() > OBJECT_INDEX_THRESHOLD).then(|| KeyIndex::build(&entries)), entries };
-    pub fn from_entries(entries: Vec<(String, ConfigValue)>) -> Self => { let mut o = Self { entries: Vec::with_capacity(entries.len()), index: None }; entries.into_iter().for_each(|(k, v)| o.insert(k, v)); o };
+    fn shrink_index_if_small(&mut self) => if self.entries.len() <= OBJECT_INDEX_THRESHOLD { self.index = None; };
+    pub fn from_entries(entries: Vec<(String, ConfigValue)>) -> Self => { let mut o = Self::with_capacity(entries.len()); entries.into_iter().for_each(|(k, v)| o.insert(k, v)); o.shrink_index_if_small(); o };
+  }
+  fn push_new_at(&mut self, key: String, value: ConfigValue, empty_slot: Option<usize>) {
+    let idx = self.entries.len();
+    self.entries.push((key, value));
+    match (&mut self.index, empty_slot) {
+      (Some(ix), Some(slot)) if self.entries.len() * 2 <= ix.slots.len() => ix.slots[slot] = Some(NonZeroUsize::MIN.saturating_add(idx)),
+      (Some(ix), _) => ix.rebuild(&self.entries),
+      (None, _) if self.entries.len() > OBJECT_INDEX_THRESHOLD => self.index = Some(KeyIndex::build(&self.entries)),
+      (None, _) => {}
+    }
   }
   pub fn insert(&mut self, key: impl Into<String>, value: ConfigValue) {
     let key = key.into();
-    if let Some(pos) = self.pos(&key) {
-      self.entries[pos].1 = value;
-      return;
-    }
-    let idx = self.entries.len();
-    self.entries.push((key, value));
-    if self.entries.len() > OBJECT_INDEX_THRESHOLD {
-      match &mut self.index {
-        Some(ix) if self.entries.len() * 2 <= ix.slots.len() => ix.insert_slot(&self.entries[idx].0, idx),
-        Some(ix) => ix.rebuild(&self.entries),
-        None => self.index = Some(KeyIndex::build(&self.entries)),
-      }
+    match self.lookup_slot(&key) {
+      Ok(pos) => self.entries[pos].1 = value,
+      Err(empty_slot) => self.push_new_at(key, value, empty_slot),
     }
   }
   pub fn remove(&mut self, key: &str) -> Option<ConfigValue> {
     let (idx, del_slot) = match &self.index {
       None => (self.entries.iter().position(|(k, _)| k == key)?, 0),
-      Some(ix) => ix.find_slot(&self.entries, key)?,
+      Some(ix) => ix.find_or_empty(&self.entries, key).ok()?,
     };
     let removed = self.entries.swap_remove(idx).1;
     if self.entries.len() <= OBJECT_INDEX_THRESHOLD {
@@ -386,7 +404,9 @@ impl Serialize for ConfigObject {
 }
 impl<'de> Deserialize<'de> for ConfigObject {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    de_seq_with("config value", |c| ConfigObject { entries: Vec::with_capacity(c), index: None }, |o, (k, v): (String, ConfigValue)| o.insert(k, v), d)
+    let mut obj = de_seq_with("config value", Self::with_capacity, |o, (k, v): (String, ConfigValue)| o.insert(k, v), d)?;
+    obj.shrink_index_if_small();
+    Ok(obj)
   }
 }
 
@@ -516,13 +536,24 @@ impl<'de, const STRICT_KEYS: bool> Deserialize<'de> for UntaggedConfigValue<STRI
       }
       fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let _g = DepthGuard::enter("config value", serde::de::Error::custom)?;
-        let mut obj = ConfigObject { entries: Vec::with_capacity(map.size_hint().unwrap_or(0).min(MAX_PREALLOC_CAPACITY)), index: None };
+        let mut obj = ConfigObject::with_capacity(map.size_hint().unwrap_or(0).min(MAX_PREALLOC_CAPACITY));
         while let Some(k) = map.next_key::<String>()? {
-          if STRICT_KEYS && (k.is_empty() || obj.contains_key(&k)) {
-            return Err(serde::de::Error::custom(if k.is_empty() { "empty config field key".into() } else { format!("duplicate config field `{k}`") }));
+          if STRICT_KEYS {
+            if k.is_empty() {
+              return Err(serde::de::Error::custom("empty config field key"));
+            }
+            match obj.lookup_slot(&k) {
+              Ok(_) => return Err(serde::de::Error::custom(format!("duplicate config field `{k}`"))),
+              Err(empty_slot) => {
+                let v = map.next_value::<UntaggedConfigValue<STRICT_KEYS>>()?.0;
+                obj.push_new_at(k, v, empty_slot);
+              }
+            }
+          } else {
+            obj.insert(k, map.next_value::<UntaggedConfigValue<STRICT_KEYS>>()?.0);
           }
-          obj.insert(k, map.next_value::<UntaggedConfigValue<STRICT_KEYS>>()?.0);
         }
+        obj.shrink_index_if_small();
         Ok(UntaggedConfigValue(ConfigValue::Object(obj)))
       }
     }
@@ -902,19 +933,36 @@ fn check_unique_items<const COLLECT: bool>(items: &[ConfigValue], ctx: &mut Eval
     }
     return Ok(());
   }
-  let state = KeyHasher::default();
-  let mut buckets = new_bucket_map(items.len());
+  #[cfg(feature = "std")]
+  let state = shared_hasher();
+  #[cfg(not(feature = "std"))]
+  let state = &KeyHasher::default();
+  let cap = (items.len() * 2).next_power_of_two().max(32);
+  let mask = cap - 1;
+  let mut table: Vec<(u64, Option<NonZeroUsize>)> = vec![(0, None); cap];
   for (i, item) in items.iter().enumerate() {
     if COLLECT && ctx.is_full() {
       return Ok(());
     }
     let mut h = state.build_hasher();
-    hash_config_value(item, &state, &mut h, 0);
-    let bucket = buckets.entry(h.finish()).or_default();
-    if let Some(&first) = bucket.iter().find(|&&j| deep_equal(&items[j], item)) {
-      record::<COLLECT>(ctx, err(&ctx.segs, format!("duplicate item at index {i} (matches index {first})")))?;
-    } else {
-      bucket.push(i);
+    hash_config_value(item, state, &mut h, 0);
+    let hash = h.finish();
+    let mut slot = (hash as usize) & mask;
+    loop {
+      match table[slot] {
+        (stored_hash, Some(nz)) => {
+          let first = nz.get() - 1;
+          if stored_hash == hash && deep_equal(&items[first], item) {
+            record::<COLLECT>(ctx, err(&ctx.segs, format!("duplicate item at index {i} (matches index {first})")))?;
+            break;
+          }
+          slot = (slot + 1) & mask;
+        }
+        (_, None) => {
+          table[slot] = (hash, Some(NonZeroUsize::MIN.saturating_add(i)));
+          break;
+        }
+      }
     }
   }
   Ok(())
