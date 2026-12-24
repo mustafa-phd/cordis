@@ -795,6 +795,68 @@ mod native {
   }
 
   #[test]
+  fn file_exporter_restart_daily_rotation_seeds_day_from_mtime() {
+    let day0 = 1_700_000_000_000u64; // 2023-11-14 UTC
+    let (day1, day2) = (day0 + DAY_MS, day0 + 2 * DAY_MS);
+    let set_mtime = |path: &std::path::Path, ts_ms: u64| {
+      let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+      f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ts_ms)).unwrap();
+    };
+
+    let dir = TempDirGuard::new("restart-daily-mtime");
+
+    // 1. Daily policy on existing non-empty file with previous-day mtime rotates on first next-day write.
+    let daily_path = dir.join("daily.log");
+    std::fs::write(&daily_path, "yesterday-daily\n").unwrap();
+    set_mtime(&daily_path, day0);
+    let daily = FileExporter::new(FileExporterConfig::new(&daily_path).with_rotation(RotationPolicy::Daily)).unwrap();
+    daily.export(&make_message(1, day1, "svc", LoggerType::Info, "after-restart-day1")).unwrap();
+    daily.flush();
+    assert_eq!(list_rotated(dir.path(), "daily.log."), vec!["daily.log.2023-11-14.000001"]);
+    assert_eq!(std::fs::read_to_string(dir.join("daily.log.2023-11-14.000001")).unwrap(), "yesterday-daily\n");
+    let daily_active = std::fs::read_to_string(&daily_path).unwrap();
+    assert!(daily_active.contains("after-restart-day1") && !daily_active.contains("yesterday-daily"));
+
+    // 2. DailyOrSize policy on existing non-empty file with previous-day mtime rotates by day even below size limit.
+    let combo_path = dir.join("combo.log");
+    std::fs::write(&combo_path, "yesterday-combo\n").unwrap();
+    set_mtime(&combo_path, day0);
+    let combo = FileExporter::new(FileExporterConfig::new(&combo_path).with_rotation(RotationPolicy::DailyOrSize(1024))).unwrap();
+    combo.export(&make_message(1, day1, "svc", LoggerType::Info, "combo-day1")).unwrap();
+    combo.flush();
+    assert_eq!(list_rotated(dir.path(), "combo.log."), vec!["combo.log.2023-11-14.000001"]);
+    assert_eq!(std::fs::read_to_string(dir.join("combo.log.2023-11-14.000001")).unwrap(), "yesterday-combo\n");
+    let combo_active = std::fs::read_to_string(&combo_path).unwrap();
+    assert!(combo_active.contains("combo-day1") && !combo_active.contains("yesterday-combo"));
+
+    // 3. Same-day mtime appends without rotating.
+    let same_path = dir.join("same.log");
+    std::fs::write(&same_path, "same-day-before\n").unwrap();
+    set_mtime(&same_path, day0);
+    let same = FileExporter::new(FileExporterConfig::new(&same_path).with_rotation(RotationPolicy::Daily)).unwrap();
+    same.export(&make_message(1, day0 + 5_000, "svc", LoggerType::Info, "same-day-after")).unwrap();
+    same.flush();
+    assert!(list_rotated(dir.path(), "same.log.").is_empty());
+    let same_content = std::fs::read_to_string(&same_path).unwrap();
+    assert!(same_content.contains("same-day-before") && same_content.contains("same-day-after"));
+
+    // 4. Empty file with previous-day mtime appends without rotating, then rotates normally on next day boundary.
+    let empty_path = dir.join("empty.log");
+    std::fs::write(&empty_path, "").unwrap();
+    set_mtime(&empty_path, day0);
+    let empty = FileExporter::new(FileExporterConfig::new(&empty_path).with_rotation(RotationPolicy::Daily)).unwrap();
+    empty.export(&make_message(1, day1, "svc", LoggerType::Info, "first-write-day1")).unwrap();
+    empty.flush();
+    assert!(list_rotated(dir.path(), "empty.log.").is_empty());
+    assert!(std::fs::read_to_string(&empty_path).unwrap().contains("first-write-day1"));
+    empty.export(&make_message(2, day2, "svc", LoggerType::Info, "second-write-day2")).unwrap();
+    empty.flush();
+    assert_eq!(list_rotated(dir.path(), "empty.log."), vec!["empty.log.2023-11-15.000001"]);
+    assert!(std::fs::read_to_string(dir.join("empty.log.2023-11-15.000001")).unwrap().contains("first-write-day1"));
+    assert!(std::fs::read_to_string(&empty_path).unwrap().contains("second-write-day2"));
+  }
+
+  #[test]
   fn e2e_control_character_sanitization_prevents_log_injection() {
     let dir = TempDirGuard::new("sanitize-e2e");
     let pretty_file = dir.join("pretty.log");

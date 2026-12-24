@@ -838,7 +838,8 @@ mod native_exporters {
 
   use crate::{ErrorSlot, Exporter, ExporterConfig, Message, OutputFormat, RotationPolicy, lock, with_encoded_record};
 
-  const DAY_MS: u64 = 86_400_000;
+  const DAY_SECS: u64 = 86_400;
+  const DAY_MS: u64 = DAY_SECS * 1_000;
 
   #[cfg(unix)]
   const O_NOFOLLOW: i32 = if cfg!(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")) {
@@ -927,7 +928,7 @@ mod native_exporters {
     Ok(cur.join(file_name))
   }
 
-  fn open_resolved_log_file_nofollow(resolved: &Path) -> io::Result<(BufWriter<File>, u64)> {
+  fn open_resolved_log_file_nofollow(resolved: &Path) -> io::Result<(BufWriter<File>, u64, Option<u64>)> {
     if matches!(fs::symlink_metadata(resolved), Ok(m) if m.file_type().is_symlink()) {
       return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlinked log file {}", resolved.display())));
     }
@@ -950,10 +951,12 @@ mod native_exporters {
     if !meta.is_file() {
       return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("log path {} is not a regular file", resolved.display())));
     }
-    Ok((BufWriter::new(file), meta.len()))
+    let size = meta.len();
+    let mtime_day = if size > 0 { meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() / DAY_SECS) } else { None };
+    Ok((BufWriter::new(file), size, mtime_day))
   }
 
-  fn open_log_file_nofollow(path: &Path) -> io::Result<(BufWriter<File>, u64)> {
+  fn open_log_file_nofollow(path: &Path) -> io::Result<(BufWriter<File>, u64, Option<u64>)> {
     let resolved = ensure_parent_nofollow(path)?;
     open_resolved_log_file_nofollow(&resolved)
   }
@@ -1092,7 +1095,7 @@ mod native_exporters {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
       }
-      let (file, size) = open_resolved_log_file_nofollow(&resolved)?;
+      let (file, size, _) = open_resolved_log_file_nofollow(&resolved)?;
       self.file = Some(file);
       self.size = size;
       self.day = Some(next_day);
@@ -1117,13 +1120,13 @@ mod native_exporters {
       if config.max_files == Some(0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "max_files must be greater than 0"));
       }
-      let (file, size) = open_log_file_nofollow(&config.path)?;
+      let (file, size, mtime_day) = open_log_file_nofollow(&config.path)?;
       Ok(Self {
         path: config.path,
         config: config.exporter,
         rotation: config.rotation,
         max_files: config.max_files,
-        state: Mutex::new(FileState { file: Some(file), size, day: None, last_archive_day: None, seq: 0 }),
+        state: Mutex::new(FileState { file: Some(file), size, day: mtime_day, last_archive_day: None, seq: 0 }),
         prune_lock: Mutex::new(()),
         last_error: ErrorSlot::default(),
       })
@@ -1156,8 +1159,11 @@ mod native_exporters {
         let file = match state.file.as_mut() {
           Some(f) => f,
           None => {
-            let (f, size) = open_log_file_nofollow(&self.path).map_err(|e| e.to_string())?;
+            let (f, size, mtime_day) = open_log_file_nofollow(&self.path).map_err(|e| e.to_string())?;
             state.size = size;
+            if state.day.is_none() {
+              state.day = mtime_day;
+            }
             state.file.insert(f)
           }
         };
