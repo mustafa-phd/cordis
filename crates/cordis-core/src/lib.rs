@@ -2,7 +2,8 @@
 //! Native Rust core runtime for Cordis.
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use futures_util::future::{BoxFuture, Either, ready};
+pub use futures_util::future::BoxFuture;
+use futures_util::future::{Either, ready};
 use futures_util::{FutureExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId, type_name};
@@ -397,12 +398,21 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
   }
 }
 
+pub mod prelude {
+  //! Commonly used traits, types, and macros for authoring Cordis plugins and services.
+  pub use crate::{
+    AbortController, AbortSignal, AbortSubscription, AggregateError, AsyncCascadeMode, AsyncMode, AsyncNext, BoxFuture, CallableService, Component, Context, CoreError, Disposable, EffectOutput,
+    ErrorEvent, EventKey, EventOptions, Fiber, FiberErrorReport, FiberOptions, FiberSnapshot, FiberState, Inject, Plugin, RealmId, Scoped, Service, ServiceChangePayload, ServiceEvent, SyncMode,
+    event_key, impl_service,
+  };
+}
+
 // --- Runtime types & helpers ---
 
 type AnyArc = Arc<dyn Any + Send + Sync>;
 type AbortListener = Box<dyn FnOnce(&str) + Send>;
 type Deadline = Option<(Duration, tokio::time::Instant)>;
-type AsyncNext<O> = Arc<dyn Fn() -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
+pub type AsyncNext<O> = Arc<dyn Fn() -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
 type TypedSync<P, O> = Arc<dyn Fn(&P) -> Result<O, CoreError> + Send + Sync>;
 type TypedAsync<P, O> = Arc<dyn Fn(Arc<P>) -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
 type TypedAsyncCascade<P, O> = Arc<dyn Fn(Arc<P>, AsyncNext<O>) -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
@@ -751,6 +761,9 @@ pub trait EventKey: 'static {
 
 #[macro_export]
 macro_rules! event_key {
+  ($(#[$meta:meta])* $vis:vis $name:ident => $str_name:literal $(,)?) => {
+    $crate::event_key!($(#[$meta])* $vis $name => $str_name, $crate::SyncMode, (), ());
+  };
   ($(#[$meta:meta])* $vis:vis $name:ident => $str_name:literal, $payload:ty $(,)?) => {
     $crate::event_key!($(#[$meta])* $vis $name => $str_name, $crate::SyncMode, $payload, ());
   };
@@ -769,6 +782,22 @@ macro_rules! event_key {
   };
 }
 
+#[macro_export]
+macro_rules! impl_service {
+  ($ty:ty => $name:expr $(,)?) => {
+    impl $crate::Service for $ty {
+      const NAME: &'static str = $name;
+      type Metadata = ();
+    }
+  };
+  ($ty:ty => $name:expr, $meta:ty $(,)?) => {
+    impl $crate::Service for $ty {
+      const NAME: &'static str = $name;
+      type Metadata = $meta;
+    }
+  };
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EventOptions {
   pub prepend: bool,
@@ -780,6 +809,14 @@ impl EventOptions {
   }
   pub fn global() -> Self {
     Self { prepend: false, global: true }
+  }
+  pub fn with_prepend(mut self, prepend: bool) -> Self {
+    self.prepend = prepend;
+    self
+  }
+  pub fn with_global(mut self, global: bool) -> Self {
+    self.global = global;
+    self
   }
 }
 
@@ -1809,6 +1846,9 @@ impl Context {
   pub fn spawn(&self, fut: BoxFuture<'static, ()>) {
     self.inner.fiber.spawn(fut);
   }
+  pub fn spawn_task<Fut: Future<Output = ()> + Send + 'static>(&self, fut: Fut) {
+    self.spawn(Box::pin(fut));
+  }
   pub fn extend(&self) -> Context {
     self.map_inner(|_| {})
   }
@@ -1853,6 +1893,9 @@ impl Context {
   pub fn provide<S: Service>(&self, service: Arc<S>) -> Result<Disposable, CoreError> {
     self.provide_inner(Arc::from(S::NAME), Some(TypeId::of::<S>()), service, Some(typed_check::<S>), true)
   }
+  pub fn provide_value<S: Service>(&self, service: S) -> Result<Disposable, CoreError> {
+    self.provide(Arc::new(service))
+  }
   pub fn provide_named<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>) -> Result<Disposable, CoreError> {
     self.provide_inner(Arc::from(name.into()), None, value, None, true)
   }
@@ -1883,6 +1926,18 @@ impl Context {
   pub fn use_component_config_with<C: Any + Send + Sync + 'static>(&self, component: Component, config: C, options: FiberOptions) -> Result<Fiber, CoreError> {
     self.use_component_with(component, into_any_arc(config), options)
   }
+  pub fn plugin<P: Plugin>(&self, plugin: P) -> Result<Fiber, CoreError>
+  where
+    P::Config: Default,
+  {
+    self.plugin_with(plugin, P::Config::default())
+  }
+  pub fn plugin_with<P: Plugin>(&self, plugin: P, config: P::Config) -> Result<Fiber, CoreError> {
+    self.plugin_with_options(plugin, config, FiberOptions::default())
+  }
+  pub fn plugin_with_options<P: Plugin>(&self, plugin: P, config: P::Config, options: FiberOptions) -> Result<Fiber, CoreError> {
+    self.use_component_config_with(Component::from_plugin(plugin), config, options)
+  }
   pub fn inject<F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(&self, deps: impl Into<Inject>, cb: F) -> Result<Fiber, CoreError> {
     self.use_component(Component::new(cb).with_inject(deps))
   }
@@ -1910,6 +1965,17 @@ impl Context {
   }
   pub fn effect<F: FnOnce() -> Result<EffectOutput, CoreError>>(&self, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> {
     self.fiber().effect_in_context(self, setup, label)
+  }
+  pub fn on_dispose<F: FnOnce() -> Result<(), CoreError> + Send + 'static>(&self, f: F) -> Result<Disposable, CoreError> {
+    self.effect(|| Ok(EffectOutput::sync(f)), Some("dispose"))
+  }
+  pub fn on_dispose_async<F: FnOnce() -> Fut + Send + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(&self, f: F) -> Result<Disposable, CoreError> {
+    self.effect(|| Ok(EffectOutput::async_fn(f)), Some("dispose"))
+  }
+  pub fn on_update_config<C: Any + Send + Sync + 'static, F: Fn(Arc<C>, AsyncNext<()>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(
+    &self, l: F,
+  ) -> Result<Disposable, CoreError> {
+    self.fiber().on_update_config(l)
   }
   pub fn meta<T: Any + Send + Sync + 'static>(&self, key: &str) -> Option<Arc<T>> {
     self.inner.meta.as_ref()?.get(key).and_then(|v| Arc::clone(v).downcast::<T>().ok())
@@ -3052,6 +3118,9 @@ impl Inject {
   pub fn empty() -> Self {
     Self::default()
   }
+  pub fn of<S: Service>() -> Self {
+    Self::empty().require::<S>()
+  }
   pub fn from_names<I: IntoIterator<Item = S>, S: Into<String>>(names: I) -> Self {
     let mut inj = Self { entries: names.into_iter().map(|n| (n.into(), InjectEntry { required: true, metadata: None })).collect(), required: Arc::from([]), optional: Arc::from([]) };
     inj.rebuild_slices();
@@ -3065,6 +3134,9 @@ impl Inject {
   pub fn require<S: Service>(self) -> Self {
     self.insert(S::NAME.to_owned(), true, None)
   }
+  pub fn require_meta<S: Service>(self, metadata: S::Metadata) -> Self {
+    self.with_named_meta(S::NAME, metadata)
+  }
   pub fn with_name(self, name: impl Into<String>) -> Self {
     self.insert(name.into(), true, None)
   }
@@ -3073,6 +3145,9 @@ impl Inject {
   }
   pub fn optional<S: Service>(self) -> Self {
     self.insert(S::NAME.to_owned(), false, None)
+  }
+  pub fn optional_meta<S: Service>(self, metadata: S::Metadata) -> Self {
+    self.optional_named_meta(S::NAME, metadata)
   }
   pub fn optional_name(self, name: impl Into<String>) -> Self {
     self.insert(name.into(), false, None)
@@ -3115,6 +3190,8 @@ impl Inject {
   }
 }
 impl_from! {
+  &str => Inject: |n| Self::empty().with_name(n);
+  String => Inject: |n| Self::empty().with_name(n);
   Vec<String> => Inject: |n| Self::from_names(n);
   Vec<&str> => Inject: |n| Self::from_names(n);
   &[&str] => Inject: |n| Self::from_names(n.iter().copied());
@@ -3159,6 +3236,13 @@ impl ProviderIndex {
 
 fn downcast_cfg<C: Any + Send + Sync + 'static>(name: &str, cfg: AnyArc) -> Result<Arc<C>, CoreError> {
   cfg.downcast::<C>().map_err(|_| CoreError::custom(format!("component `{name}` config type mismatch, expected `{}`", type_name::<C>())))
+}
+fn downcast_cfg_or_default<C: Default + Any + Send + Sync + 'static>(name: &str, cfg: AnyArc) -> Result<Arc<C>, CoreError> {
+  match cfg.downcast::<C>() {
+    Ok(typed) => Ok(typed),
+    Err(raw) if raw.is::<()>() => Ok(Arc::new(C::default())),
+    Err(_) => Err(CoreError::custom(format!("component `{name}` config type mismatch, expected `{}`", type_name::<C>()))),
+  }
 }
 fn declared_provisions(ctx: &Context, provide: &[String]) -> Vec<(String, RealmId)> {
   provide.iter().map(|n| (n.clone(), ctx.realm_id(n))).collect()
@@ -3208,6 +3292,24 @@ fn cycle_dfs(
   None
 }
 
+pub trait Plugin: Send + Sync + 'static {
+  const NAME: &'static str;
+  type Config: Any + Send + Sync + 'static;
+
+  fn inject(&self) -> Inject {
+    Inject::empty()
+  }
+  fn provide(&self) -> Vec<String> {
+    Vec::new()
+  }
+  fn apply(&self, _ctx: Context, _config: Arc<Self::Config>) -> Result<EffectOutput, CoreError> {
+    Ok(EffectOutput::None)
+  }
+  fn apply_async(&self, ctx: Context, config: Arc<Self::Config>) -> BoxFuture<'static, Result<EffectOutput, CoreError>> {
+    Box::pin(ready(self.apply(ctx, config)))
+  }
+}
+
 #[derive(Clone)]
 pub struct Component {
   id: u64,
@@ -3219,6 +3321,16 @@ pub struct Component {
 impl Component {
   pub fn from_executor(executor: ExecutorFn) -> Self {
     Self { id: NEXT_COMPONENT_ID.fetch_add(1, Ordering::Relaxed), name: None, inject: Inject::empty(), provide: Vec::new(), executor }
+  }
+  pub fn from_plugin<P: Plugin>(plugin: P) -> Self {
+    let (inject, provide, plugin) = (plugin.inject(), plugin.provide(), Arc::new(plugin));
+    Self::from_executor(Arc::new(move |ctx, cfg| {
+      let plugin = Arc::clone(&plugin);
+      Box::pin(async move { plugin.apply_async(ctx.clone(), downcast_cfg::<P::Config>(&ctx.fiber().name(), cfg)?).await })
+    }))
+    .with_name(P::NAME)
+    .with_inject(inject)
+    .with_provide(provide)
   }
   pub fn new<F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(f: F) -> Self {
     Self::from_executor(Arc::new(move |ctx, _| Box::pin(ready(f(ctx)))))
@@ -3237,6 +3349,22 @@ impl Component {
       Box::pin(async move { f(ctx.clone(), downcast_cfg::<C>(&ctx.fiber().name(), cfg)?).await })
     }))
   }
+  pub fn with_default_config<C: Default + Any + Send + Sync + 'static, F: Fn(Context, Arc<C>) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(f: F) -> Self {
+    Self::with_default_config_async(move |ctx, cfg| ready(f(ctx, cfg)))
+  }
+  pub fn with_default_config_async<
+    C: Default + Any + Send + Sync + 'static,
+    F: Fn(Context, Arc<C>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<EffectOutput, CoreError>> + Send + 'static,
+  >(
+    f: F,
+  ) -> Self {
+    let f = Arc::new(f);
+    Self::from_executor(Arc::new(move |ctx, cfg| {
+      let f = Arc::clone(&f);
+      Box::pin(async move { f(ctx.clone(), downcast_cfg_or_default::<C>(&ctx.fiber().name(), cfg)?).await })
+    }))
+  }
   pub fn inject_deps(&self) -> &Inject {
     &self.inject
   }
@@ -3246,6 +3374,30 @@ impl Component {
   }
   pub fn with_inject(mut self, inject: impl Into<Inject>) -> Self {
     self.inject = inject.into();
+    self
+  }
+  pub fn require<S: Service>(mut self) -> Self {
+    self.inject = self.inject.require::<S>();
+    self
+  }
+  pub fn require_meta<S: Service>(mut self, metadata: S::Metadata) -> Self {
+    self.inject = self.inject.require_meta::<S>(metadata);
+    self
+  }
+  pub fn optional<S: Service>(mut self) -> Self {
+    self.inject = self.inject.optional::<S>();
+    self
+  }
+  pub fn optional_meta<S: Service>(mut self, metadata: S::Metadata) -> Self {
+    self.inject = self.inject.optional_meta::<S>(metadata);
+    self
+  }
+  pub fn require_name(mut self, name: impl Into<String>) -> Self {
+    self.inject = self.inject.with_name(name);
+    self
+  }
+  pub fn optional_name(mut self, name: impl Into<String>) -> Self {
+    self.inject = self.inject.optional_name(name);
     self
   }
   pub fn with_provide<I: IntoIterator<Item = S>, S: Into<String>>(mut self, provide: I) -> Self {
@@ -3632,6 +3784,15 @@ impl Fiber {
   }
   pub fn on_update<F: Fn(AnyArc, AsyncNext<()>) -> BoxFuture<'static, Result<(), CoreError>> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
     self.register_update_hook(Arc::new(l))
+  }
+  pub fn on_update_config<C: Any + Send + Sync + 'static, F: Fn(Arc<C>, AsyncNext<()>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(
+    &self, l: F,
+  ) -> Result<Disposable, CoreError> {
+    let (l, name) = (Arc::new(l), self.name());
+    self.on_update(move |raw, next| {
+      let (l, name) = (Arc::clone(&l), name.clone());
+      Box::pin(async move { l(downcast_cfg::<C>(&name, raw)?, next).await })
+    })
   }
   fn make_ctx(&self, g: u64) -> Context {
     self.inner.parent.as_ref().map_or_else(|| Context::root_with_fiber(Arc::clone(&self.inner.root), self.clone()), |p| p.map_inner(|i| (i.fiber, i.generation) = (self.clone(), g)))
