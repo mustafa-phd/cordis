@@ -1473,3 +1473,272 @@ fn evaluates_sparse_objects_and_union_happy_and_error_paths() {
   assert!(u_err.message.contains("$.item.id: expected number, got string"), "unexpected: {u_err}");
   assert!(u_err.message.contains("$.item.name: expected string, got number"), "unexpected: {u_err}");
 }
+
+#[test]
+fn sparse_object_256_declared_fields_validate_resolve_strict_lenient_and_defaults() {
+  let nested_def = SchemaType::object().field_with_default("retries", u16::schema(), ConfigValue::Int(3)).field_with_default("enabled", bool::schema(), ConfigValue::Bool(true)).build();
+  let mut builder = SchemaType::object()
+    .field("req_a", String::schema(), true)
+    .field("req_z", u32::schema(), true)
+    .field_with_default("def_a", String::schema(), ConfigValue::String("alpha".into()))
+    .field_with_default("def_m", nested_def, ConfigValue::object(vec![]))
+    .field_with_default("def_z", u16::schema(), ConfigValue::Int(8080));
+  for i in 0..251 {
+    builder = builder.field(&format!("opt_{i:03}"), String::schema(), false);
+  }
+  let strict = builder.clone().build();
+  let lenient = builder.lenient().build();
+
+  let sparse = ConfigValue::object(vec![("req_z".into(), ConfigValue::Int(42)), ("opt_199".into(), ConfigValue::String("hit".into())), ("req_a".into(), ConfigValue::String("ok".into()))]);
+
+  // Repeated validate & resolve calls exercise the lazily built ObjectIndex on sparse inputs.
+  for _ in 0..100 {
+    assert!(strict.validate(&sparse).is_ok());
+    assert!(lenient.validate(&sparse).is_ok());
+    let resolved = strict.resolve(&sparse).expect("resolve sparse 256-field object");
+    assert_eq!(resolved.get("req_a"), Some(&ConfigValue::String("ok".into())));
+    assert_eq!(resolved.get("req_z"), Some(&ConfigValue::Int(42)));
+    assert_eq!(resolved.get("opt_199"), Some(&ConfigValue::String("hit".into())));
+    assert_eq!(resolved.get("def_a"), Some(&ConfigValue::String("alpha".into())));
+    assert_eq!(resolved.get("def_z"), Some(&ConfigValue::Int(8080)));
+    assert_eq!(resolved.get("def_m").unwrap().get("retries"), Some(&ConfigValue::Int(3)));
+    assert_eq!(resolved.get("def_m").unwrap().get("enabled"), Some(&ConfigValue::Bool(true)));
+    let keys: Vec<&str> = resolved.as_object().unwrap().iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(keys, vec!["req_z", "opt_199", "req_a", "def_a", "def_m", "def_z"]);
+  }
+
+  // Missing required field detected without scanning optional fields.
+  let missing_req = ConfigValue::object(vec![("req_a".into(), ConfigValue::String("ok".into()))]);
+  let miss_err = strict.validate(&missing_req).unwrap_err();
+  assert_eq!(miss_err.path, "$");
+  assert_eq!(miss_err.message, "missing required field \"req_z\"");
+  assert_eq!(strict.resolve(&missing_req).unwrap_err(), miss_err);
+
+  // Unknown field rejected in strict mode, accepted in lenient mode.
+  let with_unknown = ConfigValue::object(vec![("req_a".into(), ConfigValue::String("ok".into())), ("req_z".into(), ConfigValue::Int(1)), ("rogue_key".into(), ConfigValue::Bool(true))]);
+  let unk_err = strict.validate(&with_unknown).unwrap_err();
+  assert_eq!(unk_err.path, "$");
+  assert_eq!(unk_err.message, "unknown field \"rogue_key\"");
+  assert_eq!(strict.resolve(&with_unknown).unwrap_err(), unk_err);
+  assert!(lenient.validate(&with_unknown).is_ok());
+  assert_eq!(lenient.resolve(&with_unknown).unwrap().get("rogue_key"), Some(&ConfigValue::Bool(true)));
+
+  // Postcard round-trip preserves sparse validation and resolution semantics.
+  let bytes = postcard::to_allocvec(&strict).expect("encode 256-field schema");
+  let (decoded, trailing): (SchemaType, _) = postcard::take_from_bytes(&bytes).expect("decode 256-field schema");
+  assert!(trailing.is_empty());
+  assert_eq!(decoded, strict);
+  assert!(decoded.validate(&sparse).is_ok());
+  assert_eq!(decoded.resolve(&sparse), strict.resolve(&sparse));
+}
+
+#[test]
+fn complex_multi_variant_union_discriminator_single_pass_and_error_reporting() {
+  let nested_cfg = SchemaType::object().field("target", String::schema(), true).field_with_default("timeout", u32::schema(), ConfigValue::Int(1000)).build();
+  let mut variants: Vec<SchemaType> = (0..32)
+    .map(|i| {
+      SchemaType::object()
+        .field("env", tag_str(&["dev", "prod"]), true)
+        .field("kind", tag_str(&[&format!("svc_{i:02}")]), true)
+        .field("cfg", nested_cfg.clone(), true)
+        .field_with_default("weight", u16::schema(), ConfigValue::Int((i + 1) as i64))
+        .build()
+    })
+    .collect();
+  // Add an overlapping tag variant, a lenient fallback object, and a primitive variant.
+  variants.push(
+    SchemaType::object()
+      .field("env", tag_str(&["dev", "prod"]), true)
+      .field("kind", tag_str(&["svc_31"]), true)
+      .field("alt_flag", bool::schema(), true)
+      .field_with_default("weight", u16::schema(), ConfigValue::Int(999))
+      .build(),
+  );
+  variants.push(SchemaType::object().field("legacy", String::schema(), true).field_with_default("weight", u16::schema(), ConfigValue::Int(500)).lenient().build());
+  variants.push(SchemaType::Boolean);
+
+  let union = SchemaType::Union { variants };
+
+  // High-cardinality `kind` discriminator dispatches directly to matching variant and materializes defaults.
+  for idx in [0usize, 15, 31] {
+    let input = ConfigValue::object(vec![
+      ("env".into(), ConfigValue::String("prod".into())),
+      ("kind".into(), ConfigValue::String(format!("svc_{idx:02}"))),
+      ("cfg".into(), ConfigValue::object(vec![("target".into(), ConfigValue::String("https://svc.local".into()))])),
+    ]);
+    assert!(union.validate(&input).is_ok());
+    let resolved = union.resolve(&input).expect("resolve discriminated variant");
+    assert_eq!(resolved.get("weight"), Some(&ConfigValue::Int((idx + 1) as i64)));
+    assert_eq!(resolved.get("cfg").unwrap().get("timeout"), Some(&ConfigValue::Int(1000)));
+  }
+
+  // Overlapping tag falls through to the second `svc_31` variant when `alt_flag` is present.
+  let overlap = ConfigValue::object(vec![("env".into(), ConfigValue::String("dev".into())), ("kind".into(), ConfigValue::String("svc_31".into())), ("alt_flag".into(), ConfigValue::Bool(true))]);
+  let resolved_overlap = union.resolve(&overlap).expect("resolve overlapping tag variant");
+  assert_eq!(resolved_overlap.get("weight"), Some(&ConfigValue::Int(999)));
+
+  // Lenient fallback and primitive variants still match.
+  let fallback_in = ConfigValue::object(vec![("legacy".into(), ConfigValue::String("v1".into()))]);
+  assert_eq!(union.resolve(&fallback_in).unwrap().get("weight"), Some(&ConfigValue::Int(500)));
+  assert_eq!(union.resolve(&ConfigValue::Bool(false)), Ok(ConfigValue::Bool(false)));
+
+  // Non-matching input reports exact per-variant errors including nested path.
+  let bad = ConfigValue::object(vec![
+    ("env".into(), ConfigValue::String("prod".into())),
+    ("kind".into(), ConfigValue::String("svc_31".into())),
+    ("cfg".into(), ConfigValue::object(vec![("target".into(), ConfigValue::Int(7))])),
+  ]);
+  let err = union.validate(&bad).unwrap_err();
+  assert_eq!(err.path, "$");
+  assert!(err.message.starts_with("no union variant matched a object"));
+  assert!(err.message.contains("$.cfg.target: expected string, got number"), "unexpected: {err}");
+  assert_eq!(union.resolve(&bad).unwrap_err(), err);
+
+  // Postcard round-trip preserves union dispatch behavior.
+  let bytes = postcard::to_allocvec(&union).expect("encode complex union");
+  let (decoded, trailing): (SchemaType, _) = postcard::take_from_bytes(&bytes).expect("decode complex union");
+  assert!(trailing.is_empty());
+  assert_eq!(decoded, union);
+  assert_eq!(decoded.resolve(&overlap).unwrap().get("weight"), Some(&ConfigValue::Int(999)));
+}
+
+#[test]
+fn large_one_of_enum_hits_misses_aba_safety_and_serde_roundtrip() {
+  let values: Vec<String> = (0..256).map(|i| format!("region_{i:03}")).collect();
+  let standalone = SchemaType::String { min_len: Some(1), max_len: Some(32), one_of: Some(values.clone()) };
+  let obj_schema = SchemaType::object().field("region", standalone.clone(), true).field("backup_region", SchemaType::Optional { inner: Box::new(standalone.clone()) }, false).build();
+
+  // Standalone & field-level hits and misses across repeated calls.
+  for probe in ["region_000", "region_127", "region_255"] {
+    let s_val = ConfigValue::String(probe.into());
+    assert!(standalone.validate(&s_val).is_ok());
+    assert_eq!(standalone.resolve(&s_val), Ok(s_val.clone()));
+
+    let o_val = ConfigValue::object(vec![("region".into(), s_val.clone()), ("backup_region".into(), s_val)]);
+    assert!(obj_schema.validate(&o_val).is_ok());
+    assert_eq!(obj_schema.resolve(&o_val), Ok(o_val));
+  }
+
+  let miss = ConfigValue::String("region_999".into());
+  let miss_err = standalone.validate(&miss).unwrap_err();
+  assert!(miss_err.message.starts_with("value must be one of [\"region_000\""));
+  assert_eq!(standalone.resolve(&miss).unwrap_err(), miss_err);
+
+  let obj_miss = ConfigValue::object(vec![("region".into(), ConfigValue::String("region_000".into())), ("backup_region".into(), miss)]);
+  let obj_miss_err = obj_schema.validate(&obj_miss).unwrap_err();
+  assert_eq!(obj_miss_err.path, "$.backup_region");
+  assert!(obj_miss_err.message.starts_with("value must be one of [\"region_000\""));
+
+  // ABA safety: recreating modified 256-entry standalone one_of enums in a loop must never return stale results.
+  for iter in 0..4 {
+    let mut mutated = values.clone();
+    mutated[128] = format!("custom_{iter}");
+    let s = SchemaType::String { min_len: None, max_len: None, one_of: Some(mutated) };
+    assert!(s.validate(&ConfigValue::String(format!("custom_{iter}"))).is_ok());
+    assert!(s.validate(&ConfigValue::String("region_128".into())).is_err());
+    if iter > 0 {
+      assert!(s.validate(&ConfigValue::String(format!("custom_{}", iter - 1))).is_err());
+    }
+  }
+
+  // Postcard round-trip preserves O(1) index behavior on deserialized schemas.
+  let bytes = postcard::to_allocvec(&obj_schema).expect("encode one_of object schema");
+  let (decoded, trailing): (SchemaType, _) = postcard::take_from_bytes(&bytes).expect("decode one_of object schema");
+  assert!(trailing.is_empty());
+  assert_eq!(decoded, obj_schema);
+  let valid_obj = ConfigValue::object(vec![("region".into(), ConfigValue::String("region_200".into()))]);
+  assert!(decoded.validate(&valid_obj).is_ok());
+  assert_eq!(decoded.resolve(&valid_obj), Ok(valid_obj));
+  assert!(decoded.validate(&obj_miss).is_err());
+}
+
+#[test]
+fn default_heavy_nested_schema_cached_resolution_clone_isolation_and_invalid_defaults() {
+  let leaf = SchemaType::object()
+    .field_with_default("a", u16::schema(), ConfigValue::Int(10))
+    .field_with_default("b", String::schema(), ConfigValue::String("leaf".into()))
+    .field_with_default("c", bool::schema(), ConfigValue::Bool(true))
+    .build();
+  let mid = SchemaType::object()
+    .field_with_default("first", leaf.clone(), ConfigValue::object(vec![]))
+    .field_with_default("second", leaf.clone(), ConfigValue::object(vec![("a".into(), ConfigValue::Int(20))]))
+    .build();
+  let mut root_b = SchemaType::object().field("id", String::schema(), true);
+  for i in 0..12 {
+    root_b = root_b.field_with_default(&format!("group_{i:02}"), mid.clone(), ConfigValue::object(vec![]));
+  }
+  let root = root_b.build();
+
+  let input = ConfigValue::object(vec![("id".into(), ConfigValue::String("svc".into()))]);
+  let first_resolved = root.resolve(&input).expect("first resolve default-heavy schema");
+  for _ in 0..20 {
+    let repeated = root.resolve(&input).expect("repeated resolve default-heavy schema");
+    assert_eq!(repeated, first_resolved);
+  }
+  assert_eq!(first_resolved.get("group_11").unwrap().get("first").unwrap().get("a"), Some(&ConfigValue::Int(10)));
+  assert_eq!(first_resolved.get("group_11").unwrap().get("second").unwrap().get("a"), Some(&ConfigValue::Int(20)));
+
+  // Clone isolation: mutating a cloned schema's default must not observe the original's cached default.
+  let mut cloned = leaf.clone();
+  let _ = leaf.resolve(&ConfigValue::object(vec![])).unwrap();
+  if let SchemaType::Object { fields, .. } = &mut cloned {
+    fields.get_mut("a").unwrap().default = Some(ConfigValue::Int(99));
+  }
+  assert_eq!(leaf.resolve(&ConfigValue::object(vec![])).unwrap().get("a"), Some(&ConfigValue::Int(10)));
+  assert_eq!(cloned.resolve(&ConfigValue::object(vec![])).unwrap().get("a"), Some(&ConfigValue::Int(99)));
+
+  // Invalid static defaults fail consistently on repeated calls with exact paths, but pass when overridden.
+  let bad_nested = SchemaType::object().field_with_default("port", u16::schema(), ConfigValue::Int(70000)).build();
+  let bad_root = SchemaType::object().field_with_default("net", bad_nested, ConfigValue::object(vec![])).build();
+  for _ in 0..5 {
+    let err = bad_root.resolve(&ConfigValue::object(vec![])).unwrap_err();
+    assert_eq!(err.path, "$.net.port");
+    assert!(err.message.contains("above the maximum 65535"), "unexpected: {err}");
+  }
+  let override_ok = ConfigValue::object(vec![("net".into(), ConfigValue::object(vec![("port".into(), ConfigValue::Int(443))]))]);
+  assert_eq!(bad_root.resolve(&override_ok), Ok(override_ok));
+}
+
+#[test]
+fn schema_type_clone_partial_eq_debug_and_serde_roundtrip_after_warming_caches() {
+  let one_of_vals: Vec<String> = (0..32).map(|i| format!("mode_{i:02}")).collect();
+  let mut b =
+    SchemaType::object().field("mode", SchemaType::String { min_len: None, max_len: None, one_of: Some(one_of_vals) }, true).field_with_default("port", u16::schema(), ConfigValue::Int(8080)).field(
+      "choice",
+      SchemaType::Union {
+        variants: vec![
+          SchemaType::object().field("kind", tag_str(&["a"]), true).field("v", u32::schema(), true).build(),
+          SchemaType::object().field("kind", tag_str(&["b"]), true).field("s", String::schema(), true).build(),
+        ],
+      },
+      false,
+    );
+  for i in 0..16 {
+    b = b.field(&format!("extra_{i:02}"), String::schema(), false);
+  }
+  let schema = b.build();
+  let cold_clone = schema.clone();
+
+  // Warm ObjectIndex, UnionIndex, FieldCache::one_of, and FieldCache::default_res on `schema`.
+  let sample = ConfigValue::object(vec![
+    ("mode".into(), ConfigValue::String("mode_31".into())),
+    ("choice".into(), ConfigValue::object(vec![("kind".into(), ConfigValue::String("b".into())), ("s".into(), ConfigValue::String("hi".into()))])),
+  ]);
+  assert!(schema.validate(&sample).is_ok());
+  let expected_resolved = schema.resolve(&sample).expect("warm resolve");
+
+  let warm_clone = schema.clone();
+  let bytes = postcard::to_allocvec(&schema).expect("encode warmed schema");
+  let (decoded, trailing): (SchemaType, _) = postcard::take_from_bytes(&bytes).expect("decode warmed schema");
+  assert!(trailing.is_empty());
+
+  assert_eq!(cold_clone, schema);
+  assert_eq!(warm_clone, schema);
+  assert_eq!(decoded, schema);
+  assert_eq!(format!("{cold_clone:?}"), format!("{schema:?}"));
+  assert_eq!(format!("{warm_clone:?}"), format!("{schema:?}"));
+  assert_eq!(format!("{decoded:?}"), format!("{schema:?}"));
+  assert_eq!(cold_clone.resolve(&sample), Ok(expected_resolved.clone()));
+  assert_eq!(warm_clone.resolve(&sample), Ok(expected_resolved.clone()));
+  assert_eq!(decoded.resolve(&sample), Ok(expected_resolved));
+}
