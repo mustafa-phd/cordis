@@ -405,6 +405,71 @@ mod ledger_tests {
     bad_utf8.extend_from_slice(Blake3Hash::ZERO.as_bytes());
     assert!(matches!(IntegrityLedger::from_postcard_verified(&bad_utf8), Err(IntegrityError::Serialization(_))));
   }
+
+  #[test]
+  fn ledger_zero_bound_and_normalized_limits() {
+    use cordis_integrity::DEFAULT_LEDGER_MAX_ENTRIES;
+
+    // 1. max_entries == 0 normalizes to 1 across with_limits, with_max_entries, and verified decode.
+    assert_eq!(IntegrityLedger::with_max_entries(0).max_entries(), 1);
+    assert_eq!(IntegrityLedger::with_max_entries(usize::MAX).max_entries(), DEFAULT_LEDGER_MAX_ENTRIES);
+
+    let zero_entries = LedgerLimits { max_entries: 0, ..LedgerLimits::default() };
+    let mut one = IntegrityLedger::with_limits(zero_entries);
+    assert_eq!(one.limits().max_entries, 1);
+    assert_eq!(one.max_entries(), 1);
+    let e0_hash = one.append("first", blake3_hash(b"0")).unwrap().entry_hash;
+    let one_entry_wire = one.to_postcard().unwrap();
+    let e1_hash = one.append("second", blake3_hash(b"1")).unwrap().entry_hash;
+    assert_eq!(one.len(), 1);
+    assert_eq!(one.evicted_count(), 1);
+    assert_eq!(one.anchor_prev_hash(), e0_hash);
+    assert_eq!(one.head(), e1_hash);
+    assert!(one.verify().is_ok());
+
+    let rt_one = IntegrityLedger::from_postcard_verified_with_limits(&one_entry_wire, zero_entries).unwrap();
+    assert_eq!(rt_one.limits().max_entries, 1);
+    assert_eq!(rt_one.len(), 1);
+
+    let mut two = IntegrityLedger::new();
+    two.append("a", blake3_hash(b"a")).unwrap();
+    two.append("b", blake3_hash(b"b")).unwrap();
+    let two_wire = two.to_postcard().unwrap();
+    assert_eq!(IntegrityLedger::from_postcard_verified_with_limits(&two_wire, zero_entries), Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: 1, actual: 2 }));
+
+    // 2. max_bytes == 0 stays 0 and rejects serialization and non-empty wire decoding fail-closed.
+    let zero_bytes = LedgerLimits { max_bytes: 0, ..LedgerLimits::default() };
+    let empty_zero_bytes = IntegrityLedger::with_limits(zero_bytes);
+    assert_eq!(empty_zero_bytes.limits().max_bytes, 0);
+    let empty_wire = IntegrityLedger::new().to_postcard().unwrap();
+    assert_eq!(empty_zero_bytes.to_postcard(), Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit: 0, actual: empty_wire.len() }));
+    assert_eq!(IntegrityLedger::from_postcard_verified_with_limits(&empty_wire, zero_bytes), Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit: 0, actual: empty_wire.len() }));
+    assert!(matches!(IntegrityLedger::from_postcard_verified_with_limits(&[], zero_bytes), Err(IntegrityError::Serialization(_))));
+
+    // 3. max_kind_bytes == 0 stays 0: allows empty kind "" and rejects any non-empty kind without mutating.
+    let zero_kind = LedgerLimits { max_kind_bytes: 0, ..LedgerLimits::default() };
+    let mut zk = IntegrityLedger::with_limits(zero_kind);
+    assert_eq!(zk.limits().max_kind_bytes, 0);
+    assert_eq!(zk.append("a", blake3_hash(b"1")), Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: 0, actual: 1 }));
+    assert_eq!(zk.try_append("a", blake3_hash(b"1")), Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: 0, actual: 1 }));
+    assert_eq!(zk.append_postcard("a", &1u8), Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: 0, actual: 1 }));
+    assert!(zk.is_empty());
+    assert!(zk.append("", blake3_hash(b"empty")).is_ok());
+    assert!(zk.append_postcard("", &7u32).is_ok());
+    let zk_wire = zk.to_postcard().unwrap();
+    assert_eq!(IntegrityLedger::from_postcard_verified_with_limits(&zk_wire, zero_kind).unwrap(), zk);
+    assert_eq!(IntegrityLedger::from_postcard_verified_with_limits(&one_entry_wire, zero_kind), Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: 0, actual: 5 }));
+
+    // 4. All-zero LedgerLimits normalizes only max_entries to 1 and enforces all three bounds.
+    let mut all_zero = IntegrityLedger::with_limits(LedgerLimits { max_entries: 0, max_bytes: 0, max_kind_bytes: 0 });
+    assert_eq!(all_zero.limits(), LedgerLimits { max_entries: 1, max_bytes: 0, max_kind_bytes: 0 });
+    assert!(matches!(all_zero.append("x", blake3_hash(b"x")), Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: 0, actual: 1 })));
+    assert!(all_zero.append("", blake3_hash(b"0")).is_ok());
+    assert!(all_zero.append("", blake3_hash(b"1")).is_ok());
+    assert_eq!(all_zero.len(), 1);
+    assert_eq!(all_zero.evicted_count(), 1);
+    assert!(matches!(all_zero.to_postcard(), Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit: 0, .. })));
+  }
 }
 
 #[cfg(feature = "pqc")]
@@ -1054,6 +1119,208 @@ mod pqc_tests {
       assert!(TrustStore::load_from_path(&fifo).is_err());
     }
     let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn trust_store_remove_and_window_merge_conflicts() {
+    let kp1 = MlDsa65Keypair::from_seed(&[91; 32]);
+    let kp2 = MlDsa65Keypair::from_seed(&[92; 32]);
+    let kp3 = MlDsa65Keypair::from_seed(&[93; 32]);
+    let id1 = kp1.public_key().key_id();
+    let id2 = kp2.public_key().key_id();
+    let id3 = kp3.public_key().key_id();
+
+    // 1. TrustStore::remove removes an active key without revoking it and allows clean re-insertion.
+    let mut store = TrustStore::new();
+    assert_eq!(store.remove(&id1), None);
+    store.insert_with_window(kp1.public_key().clone(), Some(100), Some(200)).unwrap();
+    assert_eq!(store.remove(&id1), Some(kp1.public_key().clone()));
+    assert_eq!(store.remove(&id1), None);
+    assert!(store.is_empty());
+    assert!(!store.contains(&id1) && !store.is_revoked(&id1));
+    assert_eq!(store.validity_window(&id1), None);
+    assert_eq!(store.resolve_key(&id1), Err(IntegrityError::UntrustedKey(id1)));
+
+    // Re-inserting a removed key succeeds with a completely new validity window.
+    store.insert_with_window(kp1.public_key().clone(), Some(200), Some(300)).unwrap();
+    assert_eq!(store.validity_window(&id1), Some((Some(200), Some(300))));
+
+    // Removing a revoked key returns None and preserves permanent revocation.
+    assert!(store.revoke(id3));
+    assert_eq!(store.remove(&id3), None);
+    assert!(store.is_revoked(&id3));
+    assert_eq!(store.resolve_key(&id3), Err(IntegrityError::RevokedKey(id3)));
+
+    // 2. Reverse disjoint window conflict (existing [200, 300] vs incoming [50, 199]) rolls back atomically.
+    let mut rev_conflict = TrustStore::new();
+    rev_conflict.insert_with_window(kp1.public_key().clone(), Some(50), Some(199)).unwrap();
+    rev_conflict.insert(kp2.public_key().clone()).unwrap();
+    rev_conflict.revoke(cordis_integrity::blake3_hash(b"extra-rev"));
+    assert!(matches!(store.try_extend_from(rev_conflict), Err(IntegrityError::InvalidKey(_))));
+    assert_eq!(store.validity_window(&id1), Some((Some(200), Some(300))));
+    assert!(!store.contains(&id2));
+    assert_eq!(store.revoked_len(), 1);
+
+    // 3. Open-ended disjoint window conflict ((Some(200), None) vs (None, Some(199))) rolls back atomically.
+    let mut open_base = TrustStore::new();
+    open_base.insert_with_window(kp1.public_key().clone(), Some(200), None).unwrap();
+    let mut open_incoming = TrustStore::new();
+    open_incoming.insert_with_window(kp1.public_key().clone(), None, Some(199)).unwrap();
+    open_incoming.insert(kp2.public_key().clone()).unwrap();
+    assert!(matches!(open_base.extend_from(open_incoming), Err(IntegrityError::InvalidKey(_))));
+    assert_eq!(open_base.validity_window(&id1), Some((Some(200), None)));
+    assert!(!open_base.contains(&id2));
+
+    // 4. Touching boundary ([100, 200] ∩ [200, 300]) narrows to single instant [200, 200].
+    let mut touch = TrustStore::new();
+    touch.insert_with_window(kp1.public_key().clone(), Some(100), Some(200)).unwrap();
+    store.extend_from(touch).unwrap();
+    assert_eq!(store.validity_window(&id1), Some((Some(200), Some(200))));
+    assert!(matches!(store.resolve_key_at(&id1, 199), Err(IntegrityError::NotYetValid { .. })));
+    assert!(store.resolve_key_at(&id1, 200).is_ok());
+    assert!(matches!(store.resolve_key_at(&id1, 201), Err(IntegrityError::Expired { .. })));
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  #[test]
+  fn trust_store_load_from_path_caps_and_merge_conflicts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let root = std::env::temp_dir().join(format!("cordis-integrity-trust-caps-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let kp = MlDsa65Keypair::from_seed(&[94; 32]);
+    let id = kp.public_key().key_id();
+
+    // 1. File-size cap enforced on both single-file and directory loads.
+    let oversized_len = TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES + 1;
+    let oversized_dir = root.join("oversized");
+    std::fs::create_dir_all(&oversized_dir).unwrap();
+    let oversized_file = oversized_dir.join("too-big.trust.postcard");
+    std::fs::File::create(&oversized_file).unwrap().set_len(oversized_len as u64).unwrap();
+    let expected_size_err = Err(IntegrityError::LimitExceeded { kind: "trust store file bytes", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES, actual: oversized_len });
+    assert_eq!(TrustStore::load_from_path(&oversized_file), expected_size_err);
+    assert_eq!(TrustStore::load_from_path(&oversized_dir), expected_size_err);
+
+    // 2. Directory file-count cap: exact DEFAULT_MAX_TRUST_STORE_DIR_FILES succeeds, +1 fails with LimitExceeded.
+    let count_dir = root.join("dir-cap");
+    std::fs::create_dir_all(&count_dir).unwrap();
+    std::fs::write(count_dir.join("valid.pk"), kp.public_key().as_bytes()).unwrap();
+    for i in 1..TrustStore::DEFAULT_MAX_TRUST_STORE_DIR_FILES {
+      std::fs::write(count_dir.join(format!("ignored-{i:03}.txt")), b"").unwrap();
+    }
+    let at_cap = TrustStore::load_from_path(&count_dir).unwrap();
+    assert!(at_cap.contains(&id));
+
+    std::fs::write(count_dir.join("overflow.txt"), b"").unwrap();
+    assert_eq!(
+      TrustStore::load_from_path(&count_dir),
+      Err(IntegrityError::LimitExceeded { kind: "trust key directory entries", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_DIR_FILES, actual: TrustStore::DEFAULT_MAX_TRUST_STORE_DIR_FILES + 1 })
+    );
+
+    // 3. Directory load intersects overlapping windows and rejects conflicting windows across bundle files.
+    let merge_dir = root.join("merge-windows");
+    std::fs::create_dir_all(&merge_dir).unwrap();
+    let mut w1 = TrustStore::new();
+    w1.insert_with_window(kp.public_key().clone(), Some(100), Some(200)).unwrap();
+    let mut w2 = TrustStore::new();
+    w2.insert_with_window(kp.public_key().clone(), Some(150), Some(250)).unwrap();
+    std::fs::write(merge_dir.join("a.trust.postcard"), w1.to_postcard().unwrap()).unwrap();
+    std::fs::write(merge_dir.join("b.trust.postcard"), w2.to_postcard().unwrap()).unwrap();
+    let merged = TrustStore::load_from_path(&merge_dir).unwrap();
+    assert_eq!(merged.validity_window(&id), Some((Some(150), Some(200))));
+
+    let mut w3 = TrustStore::new();
+    w3.insert_with_window(kp.public_key().clone(), Some(201), Some(300)).unwrap();
+    std::fs::write(merge_dir.join("c.trust.postcard"), w3.to_postcard().unwrap()).unwrap();
+    assert!(matches!(TrustStore::load_from_path(&merge_dir), Err(IntegrityError::InvalidKey(_))));
+
+    let _ = std::fs::remove_dir_all(&root);
+  }
+}
+
+#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
+mod safe_open_tests {
+  use std::ffi::OsStr;
+  use std::io::{self, Read as _, Write as _};
+  use std::path::Path;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  use cordis_integrity::safe_open::{PathTarget, create_dir_all_nofollow, open_path_nofollow, open_regular_file_in_dir};
+
+  #[test]
+  fn safe_open_primitives_reject_traversal_symlinks_and_fifos() {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let root = std::env::temp_dir().join(format!("cordis-integrity-safe-open-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // 1. Empty paths rejected.
+    assert_eq!(create_dir_all_nofollow(Path::new(""), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(open_path_nofollow(Path::new("")).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+
+    // 2. Happy path: nested directory creation, regular file append/read, and open_path_nofollow targets.
+    let nested = root.join("sub").join("deep");
+    let cap_dir = create_dir_all_nofollow(&nested, true).unwrap();
+    {
+      let mut f = open_regular_file_in_dir(&cap_dir, OsStr::new("data.bin"), true).unwrap();
+      f.write_all(b"hello-safe-open").unwrap();
+    }
+    {
+      let mut f = open_regular_file_in_dir(&cap_dir, OsStr::new("data.bin"), false).unwrap();
+      let mut buf = Vec::new();
+      f.read_to_end(&mut buf).unwrap();
+      assert_eq!(buf, b"hello-safe-open");
+    }
+    let data_path = nested.join("data.bin");
+    assert!(matches!(open_path_nofollow(&data_path), Ok(PathTarget::File(_))));
+    assert!(matches!(open_path_nofollow(&nested), Ok(PathTarget::Dir(_))));
+    assert!(matches!(open_path_nofollow(Path::new(&format!("{}/", nested.display()))), Ok(PathTarget::Dir(_))));
+    assert!(open_path_nofollow(Path::new(&format!("{}/", data_path.display()))).is_err());
+
+    // Opening a subdirectory via open_regular_file_in_dir fails closed.
+    let _ = create_dir_all_nofollow(&nested.join("child"), true).unwrap();
+    assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("child"), false).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+    // 3. Parent traversal ('..') rejected across all three primitives.
+    assert_eq!(create_dir_all_nofollow(&nested.join("..").join("escape"), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(open_path_nofollow(&nested.join("..").join("deep").join("data.bin")).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(open_path_nofollow(&nested.join("..")).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+    assert!(open_regular_file_in_dir(&cap_dir, OsStr::new(".."), false).is_err());
+    assert!(open_regular_file_in_dir(&cap_dir, OsStr::new("../data.bin"), false).is_err());
+
+    // 4. Symlinks (leaf and intermediate) and FIFOs rejected without following or blocking on Unix.
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::symlink;
+      use std::process::Command;
+
+      let leaf_sym_file = nested.join("leaf-file.lnk");
+      symlink(&data_path, &leaf_sym_file).unwrap();
+      assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("leaf-file.lnk"), false).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+      assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("leaf-file.lnk"), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+      assert_eq!(open_path_nofollow(&leaf_sym_file).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+
+      let leaf_sym_dir = root.join("sym-dir");
+      symlink(&nested, &leaf_sym_dir).unwrap();
+      assert_eq!(create_dir_all_nofollow(&leaf_sym_dir, true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+      assert_eq!(open_path_nofollow(&leaf_sym_dir).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+      assert_eq!(open_path_nofollow(Path::new(&format!("{}/", leaf_sym_dir.display()))).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+
+      // Intermediate symlink component rejected.
+      assert_eq!(create_dir_all_nofollow(&leaf_sym_dir.join("next"), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+      assert_eq!(open_path_nofollow(&leaf_sym_dir.join("data.bin")).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+
+      // FIFO rejected without blocking.
+      let fifo = nested.join("pipe.fifo");
+      assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+      assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("pipe.fifo"), false).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+      assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("pipe.fifo"), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+      assert_eq!(open_path_nofollow(&fifo).err().unwrap().kind(), io::ErrorKind::InvalidData);
+      assert!(create_dir_all_nofollow(&fifo, true).is_err());
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
   }
 }
 
