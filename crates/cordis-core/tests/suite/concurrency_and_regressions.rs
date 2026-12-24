@@ -2194,3 +2194,370 @@ async fn set_named_contention_does_not_register_contender_or_swallow_unrelated_f
   genuine_contender.await_active().await.unwrap();
   assert_eq!(*root.service_named::<u32>("contend_key").unwrap(), 4);
 }
+
+#[tokio::test]
+async fn same_id_try_replace_swaps_runtime_updates_providers_and_cleans_drained_runtimes() {
+  let root = Context::new();
+  let _dep_a = root.provide_named("rep_dep_a", Arc::new(1u32)).unwrap();
+  let _dep_b = root.provide_named("rep_dep_b", Arc::new(2u32)).unwrap();
+
+  let comp_v1 = Component::new(|ctx| {
+    if ctx.fiber().name() == "RepV2" {
+      ctx.provide_named("rep_out_b", Arc::new(20u32))?;
+    } else {
+      ctx.provide_named("rep_out_a", Arc::new(10u32))?;
+    }
+    Ok(EffectOutput::None)
+  })
+  .with_name("RepV1")
+  .with_inject(["rep_dep_a"])
+  .with_provide(["rep_out_a"]);
+
+  let fiber = root.use_component(comp_v1.clone()).unwrap();
+  fiber.await_active().await.unwrap();
+  assert_eq!(fiber.name(), "RepV1");
+  assert_eq!(*root.service_named::<u32>("rep_out_a").unwrap(), 10);
+  assert_eq!(root.components().len(), 1);
+  assert_eq!(root.components().provider_bucket_count(), 1);
+
+  // Same-ID replacement with cloned variant: must swap runtime in place without self-alias.
+  let comp_v1_same_id = comp_v1.clone().with_name("RepV2").with_inject(["rep_dep_b"]).with_provide(["rep_out_b"]);
+  assert_eq!(comp_v1.id(), comp_v1_same_id.id());
+  let replaced = root.components().try_replace(&comp_v1, comp_v1_same_id.clone()).unwrap();
+  assert_eq!(replaced.len(), 1);
+  fiber.await_active().await.unwrap();
+  assert_eq!(fiber.name(), "RepV2");
+  assert!(root.get_named::<u32>("rep_out_a").is_none());
+  assert_eq!(*root.service_named::<u32>("rep_out_b").unwrap(), 20);
+  assert_eq!(root.components().len(), 1);
+  assert_eq!(root.components().provider_bucket_count(), 1);
+
+  // Different-ID replacement must remove the drained old runtime from the registry map.
+  let comp_v3 = Component::new(|ctx| {
+    ctx.provide_named("rep_out_c", Arc::new(30u32))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("RepV3")
+  .with_provide(["rep_out_c"]);
+  let replaced2 = root.components().try_replace(&comp_v1_same_id, comp_v3.clone()).unwrap();
+  assert_eq!(replaced2.len(), 1);
+  fiber.await_active().await.unwrap();
+  assert_eq!(fiber.name(), "RepV3");
+  assert_eq!(*root.service_named::<u32>("rep_out_c").unwrap(), 30);
+  assert!(!root.components().has(&comp_v1_same_id), "drained old runtime must be removed from registry");
+  assert!(root.components().has(&comp_v3));
+  assert_eq!(root.components().len(), 1);
+
+  // Rollback (A -> B followed by B -> A) must break alias cycle cleanly.
+  let comp_rollback = comp_v1.clone().with_name("RepV1").with_inject(["rep_dep_a"]).with_provide(["rep_out_a"]);
+  root.components().try_replace(&comp_v3, comp_rollback.clone()).unwrap();
+  fiber.await_active().await.unwrap();
+  assert_eq!(fiber.name(), "RepV1");
+  assert!(!root.components().has(&comp_v3));
+  assert_eq!(root.components().len(), 1);
+
+  fiber.dispose().await.unwrap();
+  assert_eq!(root.components().len(), 0);
+}
+
+#[test]
+fn event_bus_negative_cache_and_concurrent_epoch_mutations_never_serve_stale_hooks() {
+  let root = Context::new();
+  let alpha_hits = Arc::new(AtomicUsize::new(0));
+  let ah = Arc::clone(&alpha_hits);
+  let _keep_nonzero = root
+    .on::<TopicAlpha, _>(
+      move |_| {
+        ah.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  // Warm negative cache for TopicBeta and TopicGamma while total_hooks > 0.
+  for i in 0..32u32 {
+    root.emit::<TopicBeta>(&i).unwrap();
+    root.emit::<TopicGamma>(&i).unwrap();
+  }
+  assert!(!root.has_hooks_of::<TopicBeta>());
+
+  // Registering a listener on TopicBeta must immediately invalidate the negative cache.
+  let beta_hits = Arc::new(AtomicUsize::new(0));
+  let bh = Arc::clone(&beta_hits);
+  let d_beta = root
+    .on::<TopicBeta, _>(
+      move |_| {
+        bh.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  root.emit::<TopicBeta>(&1).unwrap();
+  assert_eq!(beta_hits.load(Ordering::SeqCst), 1);
+  d_beta.dispose_sync().unwrap();
+
+  // Multi-threaded stress: concurrent emit of missing & live topics vs register/dispose.
+  let stop = Arc::new(AtomicBool::new(false));
+  let barrier = Arc::new(Barrier::new(4));
+  let mut threads = Vec::new();
+  for _ in 0..2 {
+    let (r, b, st) = (root.clone(), Arc::clone(&barrier), Arc::clone(&stop));
+    threads.push(thread::spawn(move || {
+      b.wait();
+      let mut i = 0u32;
+      while !st.load(Ordering::Relaxed) {
+        r.emit::<TopicBeta>(&i).unwrap();
+        r.emit::<TopicGamma>(&i).unwrap();
+        r.emit::<TopicAlpha>(&i).unwrap();
+        i = i.wrapping_add(1);
+      }
+    }));
+  }
+  {
+    let (r, b, st) = (root.clone(), Arc::clone(&barrier), Arc::clone(&stop));
+    threads.push(thread::spawn(move || {
+      b.wait();
+      for _ in 0..400 {
+        let live = Arc::new(AtomicBool::new(true));
+        let live_c = Arc::clone(&live);
+        let d = r
+          .on::<TopicBeta, _>(
+            move |_| {
+              let _ = live_c.load(Ordering::Acquire);
+              Ok(())
+            },
+            EventOptions::default(),
+          )
+          .unwrap();
+        r.emit::<TopicBeta>(&0).unwrap();
+        d.dispose_sync().unwrap();
+        live.store(false, Ordering::Release);
+      }
+      st.store(true, Ordering::Relaxed);
+    }));
+  }
+  barrier.wait();
+  for t in threads {
+    t.join().unwrap();
+  }
+  assert!(!root.has_hooks_of::<TopicBeta>());
+  assert!(!root.has_hooks_of::<TopicGamma>());
+  assert!(alpha_hits.load(Ordering::Relaxed) > 0);
+}
+
+#[test]
+fn once_listener_concurrent_register_and_emit_always_disposes_disposable() {
+  let root = Context::new();
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  let child = rt.block_on(async {
+    let f = root.use_component(noop_component("OnceOwner")).unwrap();
+    f.await_active().await.unwrap();
+    f
+  });
+  let child_ctx = child.ctx();
+  let stop = Arc::new(AtomicBool::new(false));
+  let fired = Arc::new(AtomicUsize::new(0));
+  let barrier = Arc::new(Barrier::new(2));
+
+  let emitter = {
+    let (r, b, st) = (root.clone(), Arc::clone(&barrier), Arc::clone(&stop));
+    thread::spawn(move || {
+      b.wait();
+      while !st.load(Ordering::Relaxed) {
+        r.emit::<TopicAlpha>(&1).unwrap();
+      }
+    })
+  };
+
+  barrier.wait();
+  let mut registered = 0usize;
+  for _ in 0..500 {
+    let f_cnt = Arc::clone(&fired);
+    let _disp = child_ctx
+      .once::<TopicAlpha, _>(
+        move |_| {
+          f_cnt.fetch_add(1, Ordering::Relaxed);
+          Ok(())
+        },
+        EventOptions::default(),
+      )
+      .unwrap();
+    registered += 1;
+  }
+  stop.store(true, Ordering::Relaxed);
+  emitter.join().unwrap();
+
+  // Final emit drains any once listeners that were registered after the emitter thread stopped.
+  root.emit::<TopicAlpha>(&1).unwrap();
+  assert_eq!(fired.load(Ordering::SeqCst), registered);
+  assert_eq!(root.listener_count_of::<TopicAlpha>(), 0);
+
+  rt.block_on(async {
+    child.dispose().await.unwrap();
+  });
+}
+
+#[test]
+fn repeated_named_isolations_and_concurrent_adm_invalidation_stay_consistent() {
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  let (root, child) = rt.block_on(async {
+    let root = Context::new();
+    let _d = root.provide_named("adm_shared", Arc::new(77u32)).unwrap();
+    let f = root.use_component(noop_component("AdmChild").with_inject(["adm_shared"])).unwrap();
+    f.await_active().await.unwrap();
+    (root, f)
+  });
+
+  // Exercise > 256 distinct named isolation versions to verify outer adm_named stays bounded.
+  let base = child.ctx();
+  let stop = Arc::new(AtomicBool::new(false));
+  let barrier = Arc::new(Barrier::new(2));
+  let mutator = {
+    let (r, b, st) = (root.clone(), Arc::clone(&barrier), Arc::clone(&stop));
+    thread::spawn(move || {
+      let rt2 = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+      b.wait();
+      for i in 0..100u32 {
+        let d = r.provide_named("adm_churn", Arc::new(i)).unwrap();
+        rt2.block_on(async {
+          d.dispose().await.unwrap();
+        });
+      }
+      st.store(true, Ordering::Relaxed);
+    })
+  };
+
+  barrier.wait();
+  for i in 0..400u32 {
+    let iso = base.isolate_named(format!("iso_other_{i}"), Some(RealmId::new()));
+    let val = iso.with_service_named::<u32, _>("adm_shared", |v| *v).unwrap();
+    assert_eq!(val, 77);
+  }
+  while !stop.load(Ordering::Relaxed) {
+    let val = base.with_service_named::<u32, _>("adm_shared", |v| *v).unwrap();
+    assert_eq!(val, 77);
+  }
+  mutator.join().unwrap();
+
+  rt.block_on(async {
+    child.dispose().await.unwrap();
+  });
+}
+
+#[tokio::test]
+async fn component_startup_vs_concurrent_service_disposal_never_leaves_active_against_dead_service() {
+  for iter in 0..40usize {
+    let root = Context::new();
+    let provider_alive = Arc::new(AtomicBool::new(false));
+    let pa1 = Arc::clone(&provider_alive);
+    let provider = root
+      .use_component(
+        Component::new(move |ctx| {
+          pa1.store(true, Ordering::SeqCst);
+          let pa2 = Arc::clone(&pa1);
+          let disp = ctx.provide(Arc::new(SharedSvc(iter)))?;
+          Ok(EffectOutput::children(vec![
+            disp,
+            ctx.effect(
+              move || {
+                Ok(EffectOutput::sync(move || {
+                  pa2.store(false, Ordering::SeqCst);
+                  Ok(())
+                }))
+              },
+              Some("provider-alive-flag"),
+            )?,
+          ]))
+        })
+        .with_name("RaceProvider")
+        .provide_service::<SharedSvc>(),
+      )
+      .unwrap();
+    provider.await_active().await.unwrap();
+
+    let consumer = root
+      .use_component(
+        Component::new(|ctx| {
+          let _ = ctx.service::<SharedSvc>()?;
+          Ok(EffectOutput::None)
+        })
+        .with_name("RaceConsumer")
+        .with_inject([SharedSvc::NAME]),
+      )
+      .unwrap();
+
+    // Race provider disposal against consumer startup.
+    let dispose_fut = provider.dispose();
+    let settle_fut = consumer.settle();
+    let (disp_res, _) = tokio::join!(dispose_fut, settle_fut);
+    disp_res.unwrap();
+    root.flush().await;
+
+    assert_eq!(provider.state(), FiberState::Disposed);
+    assert!(!provider_alive.load(Ordering::SeqCst));
+    assert_eq!(consumer.state(), FiberState::Pending, "consumer must not stay Active against a disposed provider on iter {iter}");
+    consumer.dispose().await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn typed_provide_service_and_unboxed_async_ergonomics() {
+  let root = Context::new();
+  let disposed_flag = Arc::new(AtomicBool::new(false));
+  let df = Arc::clone(&disposed_flag);
+
+  // Component::new_async + provide_service::<AlphaService>() + EffectOutput::async_fn
+  let prov = root
+    .use_component(
+      Component::new_async(move |ctx| {
+        let df = Arc::clone(&df);
+        async move {
+          tokio::task::yield_now().await;
+          let d = ctx.provide(Arc::new(AlphaService(99)))?;
+          let async_d = ctx.effect(
+            move || {
+              Ok(EffectOutput::async_fn(move || async move {
+                tokio::task::yield_now().await;
+                df.store(true, Ordering::SeqCst);
+                Ok(())
+              }))
+            },
+            Some("async-fn-disposer"),
+          )?;
+          Ok(EffectOutput::children(vec![d, async_d]))
+        }
+      })
+      .with_name("AsyncTypedProvider")
+      .provide_service::<AlphaService>(),
+    )
+    .unwrap();
+  prov.await_active().await.unwrap();
+  assert_eq!(root.with_service::<AlphaService, _>(|s| s.0).unwrap(), 99);
+
+  // Context::inject_async + Context::spawn_async
+  let spawned_done = Arc::new(AtomicBool::new(false));
+  let sd = Arc::clone(&spawned_done);
+  let consumer = root
+    .inject_async(Inject::empty().require::<AlphaService>(), move |ctx| {
+      let sd = Arc::clone(&sd);
+      async move {
+        let v = ctx.with_service::<AlphaService, _>(|s| s.0)?;
+        assert_eq!(v, 99);
+        ctx.spawn_async(async move {
+          tokio::task::yield_now().await;
+          sd.store(true, Ordering::SeqCst);
+        });
+        Ok(EffectOutput::None)
+      }
+    })
+    .unwrap();
+  consumer.await_active().await.unwrap();
+  root.flush().await;
+  assert!(spawned_done.load(Ordering::SeqCst));
+
+  consumer.dispose().await.unwrap();
+  prov.dispose().await.unwrap();
+  assert!(disposed_flag.load(Ordering::SeqCst));
+}
