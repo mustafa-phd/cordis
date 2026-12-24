@@ -985,6 +985,17 @@ mod imp {
     let (s_t, d_t) = (LocalTarget::open(src, s_root, cache, su, Op::Read, false, false)?, LocalTarget::open(dst, d_root, cache, du, Op::Mut, false, true)?);
     let st = s_t.stat_raw(true).map_err(|e| s_t.map_err(e, su, Op::Read))?;
     check_preopen_type(st.entry_type == EntryType::File, st.entry_type == EntryType::Directory, su, None)?;
+    if let Ok(dt) = d_t.stat_raw(true)
+      && dt.entry_type == EntryType::File
+    {
+      let same = match (st.dev, st.ino, dt.dev, dt.ino) {
+        (Some(sd), Some(si), Some(dd), Some(di)) => sd == dd && si == di,
+        _ => std::fs::canonicalize(src).ok().zip(std::fs::canonicalize(dst).ok()).is_some_and(|(sc, dc)| sc == dc),
+      };
+      if same {
+        return Ok(st.size);
+      }
+    }
     match (&s_t, &d_t) {
       (LocalTarget::Confined { handle: sh, rel: sr, .. }, LocalTarget::Confined { handle: dh, rel: dr, .. }) => sh.copy(sr, dh, dr).map_err(|e| map_conf_err(e, su, Op::Mut)),
       (LocalTarget::Ambient(sp), LocalTarget::Ambient(dp)) => std::fs::copy(sp, dp).map_err(|e| io_err(e, su, Op::Mut)),

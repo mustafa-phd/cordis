@@ -2146,15 +2146,16 @@ fn decode_utf8_strip_bom(bytes: Vec<u8>) -> String {
     Err(e) => String::from_utf8_lossy(e.as_bytes()).trim_start_matches('\u{FEFF}').to_owned(),
   }
 }
-#[cfg(not(target_arch = "wasm32"))]
-fn conf_root(policy: Option<&FsPolicy>, url: &Url, req: FsPermissionSet, op: &str) -> FsResult<Option<PathBuf>> {
-  let Some(pol) = policy.filter(|p| p.requires_local_confinement(url, req)) else {
+fn conf_root(policy: Option<&FsPolicy>, url: &Url, report_url: &Url, req: FsPermissionSet, op: &str) -> FsResult<Option<PathBuf>> {
+  let Some(pol) = policy else {
     return Ok(None);
   };
-  Ok(Some(pol.confinement_root(url, req).and_then(|u| u.to_file_path().ok()).ok_or_else(|| denied(url, format!("policy denied {op}() for {url}")))?))
-}
-#[cfg(target_arch = "wasm32")]
-fn conf_root(_: Option<&FsPolicy>, _: &Url, _: FsPermissionSet, _: &str) -> FsResult<Option<PathBuf>> {
+  let deny = || denied(report_url, format!("policy denied {op}() for {report_url}"));
+  ensure(pol.permits(url, req), deny)?;
+  #[cfg(not(target_arch = "wasm32"))]
+  if pol.requires_local_confinement(url, req) {
+    return Ok(Some(pol.confinement_root(url, req).and_then(|u| u.to_file_path().ok()).ok_or_else(deny)?));
+  }
   Ok(None)
 }
 async fn canonicalize_for_policy(p: &dyn FsProvider, url: &Url, pol: &FsPolicy, req: FsPermissionSet, ctx: &OpContext) -> FsResult<Url> {
@@ -2226,10 +2227,10 @@ async fn resolve_policy_url_with(policy: Option<&FsPolicy>, m: &Mount, url: &Url
     && let Some((par, leaf, tr)) = split_parent_leaf(url)
     && pol.permits(&par, req)
   {
-    let ctx = op_ctx(conf_root(Some(pol), &par, req, op)?);
+    let ctx = op_ctx(conf_root(Some(pol), &par, url, req, op)?);
     append_encoded_segments(&canonicalize_for_policy(p, &par, pol, req, &ctx).await.map_err(map_err)?, &[leaf], tr)
   } else {
-    let ctx = op_ctx(conf_root(Some(pol), url, req, op)?);
+    let ctx = op_ctx(conf_root(Some(pol), url, url, req, op)?);
     canonicalize_for_policy(p, url, pol, req, &ctx).await.map_err(map_err)?
   };
   ensure(pol.permits(&c, req), || denied(url, format!("policy denied {op}() for {url}")))?;
@@ -2237,12 +2238,12 @@ async fn resolve_policy_url_with(policy: Option<&FsPolicy>, m: &Mount, url: &Url
 }
 async fn resolve_target_with(policy: Option<&FsPolicy>, m: &Mount, url: &Url, req: FsPermissionSet, op: &str, fl: bool) -> FsResult<(Url, OpContext)> {
   if m.provider.capabilities().local_confinement
-    && let Some(root) = conf_root(policy, url, req, op)?
+    && let Some(root) = conf_root(policy, url, url, req, op)?
   {
     return Ok((url.clone(), OpContext::confined(root)));
   }
   let c = resolve_policy_url_with(policy, m, url, req, op, fl).await?;
-  let root = conf_root(policy, &c, req, op)?;
+  let root = conf_root(policy, &c, url, req, op)?;
   Ok((c, op_ctx(root)))
 }
 async fn check_ver(prov: &dyn FsProvider, pref: &str, dest: &Url, exp: Option<&str>, follow: bool, ctx: &OpContext) -> FsResult<()> {
@@ -2575,17 +2576,14 @@ impl Fs {
     self.check_policy(&parent, FsPermissionSet::WRITE, "mkdtemp")?;
     let m = self.route(&parent)?;
     m.require_op(|o| o.mkdir, "mkdtemp", &parent)?;
-    let (mut resolved_parent, mut ctx) = resolve_target_with(self.policy.as_deref(), &m, &parent, FsPermissionSet::WRITE, "mkdtemp", true).await?;
+    let (mut resolved_parent, _) = resolve_target_with(self.policy.as_deref(), &m, &parent, FsPermissionSet::WRITE, "mkdtemp", true).await?;
     ensure_trailing_slash(&mut resolved_parent);
     for attempt in 0..ATOMIC_TEMP_ATTEMPTS {
       let seg = format!("{leaf}{:012x}", next_temp_id());
       let cand_req = append_encoded_segments(&parent, std::slice::from_ref(&seg), true);
       self.check_policy(&cand_req, FsPermissionSet::WRITE, "mkdtemp")?;
       let cand = append_encoded_segments(&resolved_parent, std::slice::from_ref(&seg), true);
-      if let Some(pol) = self.policy.as_deref() {
-        ensure(pol.permits(&cand, FsPermissionSet::WRITE), || denied(&cand_req, format!("policy denied mkdtemp() for {cand_req}")))?;
-        ctx = op_ctx(conf_root(Some(pol), &cand, FsPermissionSet::WRITE, "mkdtemp")?);
-      }
+      let ctx = op_ctx(conf_root(self.policy.as_deref(), &cand, &cand_req, FsPermissionSet::WRITE, "mkdtemp")?);
       match m.provider.mkdir(cand.clone(), false, &ctx).await {
         Ok(()) => return Ok(cand),
         Err(e) if e.code == FsErrorCode::AlreadyExists && attempt + 1 < ATOMIC_TEMP_ATTEMPTS => {}
@@ -2604,15 +2602,30 @@ impl Fs {
     let (Ok(canon), true) = (self.resolve_policy_url(m, url, FsPermissionSet::WRITE, op, false).await, m.provider.supported_ops().stat) else {
       return false;
     };
-    let Ok(root) = conf_root(self.policy.as_deref(), &canon, FsPermissionSet::WRITE, op) else {
+    let Ok(root) = conf_root(self.policy.as_deref(), &canon, url, FsPermissionSet::WRITE, op) else {
       return false;
     };
     matches!(m.provider.stat(canon, false, &op_ctx(root)).await, Err(e) if e.code == FsErrorCode::NotFound)
   }
-  async fn copy_stream(&self, from: &Url, to: &Url) -> FsResult<u64> {
+  async fn copy_stream(&self, from: &Url, to: &Url, sm: &Mount, dm: &Mount) -> FsResult<u64> {
+    let (sops, dops) = (sm.provider.supported_ops(), dm.provider.supported_ops());
+    if sops.read
+      && dops.write
+      && sops.stat
+      && dops.stat
+      && let Ok((sf, sctx)) = resolve_target_with(self.policy.as_deref(), sm, from, FsPermissionSet::READ, "copy", true).await
+      && let Ok((dt, dctx)) = resolve_target_with(self.policy.as_deref(), dm, to, FsPermissionSet::WRITE, "copy", true).await
+      && let Ok(sr) = sm.provider.resolve_and_stat(sf, true, &sctx).await
+      && let Ok(dr) = dm.provider.resolve_and_stat(dt, true, &dctx).await
+      && self.policy.as_deref().is_none_or(|pol| pol.permits(&sr.url, FsPermissionSet::READ) && pol.permits(&dr.url, FsPermissionSet::WRITE))
+      && sr.stats.entry_type == EntryType::File
+      && dr.stats.entry_type == EntryType::File
+      && (sr.url == dr.url || matches!((sr.stats.dev, sr.stats.ino, dr.stats.dev, dr.stats.ino), (Some(sd), Some(si), Some(dd), Some(di)) if sd == dd && si == di))
+    {
+      return Ok(sr.stats.size);
+    }
     let rd = self.open_read(from, None, None)?.await?;
-    let dm = self.route(to)?;
-    let cleanup_target = self.target_is_absent(&dm, to, "copy").await;
+    let cleanup_target = self.target_is_absent(dm, to, "copy").await;
     let total = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&total);
     let counted: ByteStream = Box::pin(rd.stream.map(move |item| {
@@ -2632,7 +2645,7 @@ impl Fs {
   async fn prep_pair(&self, src: (&Mount, &Url, FsPermissionSet), dst: (&Mount, &Url, FsPermissionSet), op: &str, fl: bool) -> FsResult<(Url, Url, OpContext)> {
     let cf = self.resolve_policy_url(src.0, src.1, src.2, op, fl).await?;
     let ct = self.resolve_policy_url(dst.0, dst.1, dst.2, op, fl).await?;
-    let ctx = OpContext::confined_pair(conf_root(self.policy.as_deref(), &cf, src.2, op)?, conf_root(self.policy.as_deref(), &ct, dst.2, op)?);
+    let ctx = OpContext::confined_pair(conf_root(self.policy.as_deref(), &cf, src.1, src.2, op)?, conf_root(self.policy.as_deref(), &ct, dst.1, dst.2, op)?);
     Ok((cf, ct, ctx))
   }
   pub async fn copy(&self, src: impl Into<PathInput>, dest: impl Into<PathInput>) -> FsResult<u64> {
@@ -2644,7 +2657,7 @@ impl Fs {
       let (cf, ct, ctx) = self.prep_pair((&sm, &from, FsPermissionSet::READ), (&dm, &to, FsPermissionSet::WRITE), "copy", true).await?;
       return sm.provider.copy(cf, ct, &ctx).await.map_err(|e| self.redact_policy_pair_err(e, (&from, FsPermissionSet::READ), (&to, FsPermissionSet::WRITE), "copy"));
     }
-    self.copy_stream(&from, &to).await
+    self.copy_stream(&from, &to, &sm, &dm).await
   }
   pub async fn symlink(&self, target: impl Into<String>, link: impl Into<PathInput>) -> FsResult<()> {
     let (target, u) = (target.into(), self.resolve(link)?);
@@ -2653,7 +2666,7 @@ impl Fs {
     let m = self.route(&u)?;
     m.require_op(|o| o.symlink, "symlink", &u)?;
     let c = self.resolve_policy_url(&m, &u, FsPermissionSet::WRITE, "symlink", false).await?;
-    let ctx = op_ctx(conf_root(self.policy.as_deref(), &c, FsPermissionSet::WRITE, "symlink")?);
+    let ctx = op_ctx(conf_root(self.policy.as_deref(), &c, &u, FsPermissionSet::WRITE, "symlink")?);
     if self.policy.is_some() {
       let parent = split_parent_leaf(&c).map_or_else(|| c.clone(), |(p, _, _)| p);
       self.check_policy(&resolve_path(target.as_str(), Some(&parent))?, FsPermissionSet::READ, "symlink")?;
@@ -2679,7 +2692,7 @@ impl Fs {
           Ok(())
         }
         EntryType::Symlink if sm.provider.supported_ops().read_link && dm.provider.supported_ops().symlink => self.symlink(self.read_link(&from).await?, &to).await,
-        _ => self.copy_stream(&from, &to).await.map(|_| ()),
+        _ => self.copy_stream(&from, &to, &sm, &dm).await.map(|_| ()),
       }
     })
   }
@@ -2834,10 +2847,10 @@ impl Fs {
     let mut routed = Vec::with_capacity(urls.len());
     for u in urls {
       assert_location(u)?;
-      self.check_policy(u, FsPermissionSet::READ, "resolve_and_stat_batch")?;
+      let root = conf_root(self.policy.as_deref(), u, u, FsPermissionSet::READ, "resolve_and_stat_batch")?;
       let m = self.route(u)?;
       m.require_op(|o| o.stat, "resolve_and_stat_batch", u)?;
-      routed.push((m, conf_root(self.policy.as_deref(), u, FsPermissionSet::READ, "resolve_and_stat_batch")?));
+      routed.push((m, root));
     }
     let check_item = |item: Option<FsResult<ResolveAndStatResult>>, u: &Url| match item {
       Some(Ok(r)) => self.check_policy(&r.url, FsPermissionSet::READ, "resolve_and_stat_batch").map(|()| r),
@@ -2925,18 +2938,16 @@ impl Fs {
     {
       let target = if opts.atomic {
         ensure(!is_dir_url(url), || fserr(FsErrorCode::IsADirectory, url, "expected file"))?;
-        let cand = temporary_url(url, None)?;
-        ensure(pol.permits(&cand, FsPermissionSet::WRITE), || denied(url, format!("policy denied write() for {url}")))?;
-        cand
+        temporary_url(url, None)?
       } else {
         url.clone()
       };
-      if let Some(root) = conf_root(Some(pol), &target, FsPermissionSet::WRITE, "write")? {
+      if let Some(root) = conf_root(Some(pol), &target, url, FsPermissionSet::WRITE, "write")? {
         return p.write(url.clone(), body.take(), fwd, &OpContext::confined(root)).await.map_err(|e| self.redact_policy_err(e, url, FsPermissionSet::WRITE, "write"));
       }
     }
     let canon = self.resolve_policy_url(&mount, url, FsPermissionSet::WRITE, "write", !opts.exclusive).await?;
-    let canon_ctx = op_ctx(conf_root(self.policy.as_deref(), &canon, FsPermissionSet::WRITE, "write")?);
+    let canon_ctx = op_ctx(conf_root(self.policy.as_deref(), &canon, url, FsPermissionSet::WRITE, "write")?);
     if !staged && !(opts.exclusive && ops.realpath) {
       if opts.if_match.is_some() && !native {
         check_ver(p, &mount.prefix, &canon, opts.if_match.as_deref(), true, &canon_ctx).await.map_err(|e| self.redact_policy_err(e, url, FsPermissionSet::WRITE, "write"))?;
@@ -2954,13 +2965,12 @@ impl Fs {
         self.redact_policy_err(err, url, FsPermissionSet::WRITE, "write")
       }
     })?;
-    ensure(self.policy.as_deref().is_none_or(|pol| pol.permits(&dest, FsPermissionSet::WRITE)), || denied(url, format!("policy denied write() for {url}")))?;
+    let dest_root = conf_root(self.policy.as_deref(), &dest, url, FsPermissionSet::WRITE, "write")?;
     if let Some(ref exp) = opts.if_match {
       match_version(&dest, stats.as_ref(), exp, &mount.prefix)?;
     }
     ensure(!is_dir_url(&dest) && stats.as_ref().map(|s| s.entry_type) != Some(EntryType::Directory), || fserr(FsErrorCode::IsADirectory, url, "expected file"))?;
     ensure(!(opts.exclusive && stats.is_some()), || fserr(FsErrorCode::AlreadyExists, &dest, "file exists"))?;
-    let dest_root = conf_root(self.policy.as_deref(), &dest, FsPermissionSet::WRITE, "write")?;
     let dest_ctx = op_ctx(dest_root.clone());
     if !staged {
       return p.write(dest, body.take(), fwd, &dest_ctx).await.map_err(|e| self.redact_policy_err(e, url, FsPermissionSet::WRITE, "write"));
@@ -2971,7 +2981,7 @@ impl Fs {
     for attempt in 0..ATOMIC_TEMP_ATTEMPTS {
       let cand = temporary_url(&dest, None)?;
       ensure(owns(&cand), || not_sup(url, "cannot stage in mount"))?;
-      let tr = conf_root(self.policy.as_deref(), &cand, FsPermissionSet::WRITE, "write")?;
+      let tr = conf_root(self.policy.as_deref(), &cand, url, FsPermissionSet::WRITE, "write")?;
       let tr_ctx = op_ctx(tr.clone());
       match p.write(cand.clone(), body.take(), fwd.clone(), &tr_ctx).await {
         Ok(_) => {

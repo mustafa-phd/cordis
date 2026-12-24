@@ -2674,4 +2674,119 @@ mod memory {
     assert_err(ro.truncate("memory:///dir/a.txt", 0).await, FsErrorCode::InterceptDenied);
     assert_err(ro.set_times("memory:///dir/a.txt", FileTimes { accessed_ms: None, modified_ms: Some(1000) }).await, FsErrorCode::InterceptDenied);
   }
+
+  #[tokio::test]
+  async fn copy_stream_same_file_short_circuits_non_native_provider() {
+    use cordis_fs::{Capabilities, FsResult, ReadResult, RealpathResult, SupportedOps, WriteResult};
+
+    struct NoCopyMem(Arc<MemoryFs>);
+    impl FsProvider for NoCopyMem {
+      fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+      }
+      fn supported_ops(&self) -> SupportedOps {
+        SupportedOps { copy: false, ..self.0.supported_ops() }
+      }
+      fn read(&self, u: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
+        self.0.read(u, opts, ctx)
+      }
+      fn write(&self, u: Url, body: ByteStream, opts: TransferOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
+        self.0.write(u, body, opts, ctx)
+      }
+      fn stat(&self, u: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<cordis_fs::Stats>> {
+        self.0.stat(u, follow, ctx)
+      }
+      fn realpath(&self, u: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
+        self.0.realpath(u, ctx)
+      }
+      fn symlink(&self, target: String, link: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+        self.0.symlink(target, link, ctx)
+      }
+      fn remove(&self, u: Url, rec: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+        self.0.remove(u, rec, ctx)
+      }
+    }
+
+    let fs = Fs::new();
+    fs.mount("mem:", Arc::new(NoCopyMem(Arc::new(MemoryFs::new())))).unwrap().detach();
+
+    let payload = b"non-native copy_stream payload";
+    fs.write_file("mem:///a.txt", payload.as_slice(), WriteOptions::default()).await.unwrap();
+    fs.symlink("a.txt", "mem:///alias.txt").await.unwrap();
+    let len = payload.len() as u64;
+
+    assert_eq!(fs.copy("mem:///a.txt", "mem:///a.txt").await.unwrap(), len);
+    assert_eq!(fs.copy("mem:///a.txt", "mem:///alias.txt").await.unwrap(), len);
+    assert_eq!(fs.copy("mem:///alias.txt", "mem:///a.txt").await.unwrap(), len);
+    assert_eq!(fs.read_bytes("mem:///a.txt", None).await.unwrap(), payload);
+  }
+
+  #[tokio::test]
+  async fn staged_atomic_write_enforces_policy_on_non_file_provider() {
+    use std::sync::atomic::Ordering;
+
+    use crate::common::TestProvider;
+    use cordis_fs::{Capabilities, RealpathResult, SupportedOps, is_temporary_file};
+
+    let ops = SupportedOps { write: true, stat: true, rename: true, remove: true, realpath: true, ..SupportedOps::default() };
+    let caps = Capabilities { atomic: false, exclusive: true, ..Capabilities::default() };
+    let prov = Arc::new(TestProvider::new(ops).with_caps(caps).with_store([("/dir/target.txt".to_owned(), b"initial".to_vec())]).with_realpath(|url| {
+      let resolved = if url.path() == "/dir/alias.txt" { u("mem:///dir/target.txt") } else { url };
+      Ok(RealpathResult { url: resolved })
+    }));
+    let fs = Fs::new();
+    fs.mount("mem:", Arc::clone(&prov) as Arc<dyn FsProvider>).unwrap().detach();
+
+    let reset_counts = || {
+      prov.write_calls.store(0, Ordering::SeqCst);
+      prov.rename_calls.store(0, Ordering::SeqCst);
+      prov.remove_calls.store(0, Ordering::SeqCst);
+    };
+    let assert_no_mutations = || {
+      assert_eq!(prov.write_calls.load(Ordering::SeqCst), 0);
+      assert_eq!(prov.rename_calls.load(Ordering::SeqCst), 0);
+      assert_eq!(prov.remove_calls.load(Ordering::SeqCst), 0);
+    };
+    let atomic_opts = || WriteOptions { atomic: true, ..Default::default() };
+
+    // 1. Single-file WRITE policy denies staged atomic bytes and stream writes with caller URL and zero mutations
+    let single = fs.with_intercept(FsIntercept::allow("mem:///dir/target.txt", FsPermissionSet::WRITE)).unwrap();
+    reset_counts();
+    let err_bytes = single.write_file("mem:///dir/target.txt", b"blocked".as_slice(), atomic_opts()).await.unwrap_err();
+    assert_eq!(err_bytes.code, FsErrorCode::InterceptDenied);
+    assert_eq!(err_bytes.url.as_deref(), Some(&u("mem:///dir/target.txt")));
+    assert!(!err_bytes.message.contains(".cordis-"));
+    let err_stream = single.write_file("mem:///dir/target.txt", bytes_stream(b"blocked".to_vec()), atomic_opts()).await.unwrap_err();
+    assert_eq!(err_stream.code, FsErrorCode::InterceptDenied);
+    assert_eq!(err_stream.url.as_deref(), Some(&u("mem:///dir/target.txt")));
+    assert!(!err_stream.message.contains(".cordis-"));
+    assert_no_mutations();
+    assert_eq!(lock(&prov.files).get("/dir/target.txt").map(Vec::as_slice), Some(b"initial".as_slice()));
+
+    // 2. Directory READ + single-file WRITE policy still denies staged atomic writes with zero mutations
+    let dir_read_file_write = fs.with_intercept(FsIntercept::deny_all().with_rule("mem:///dir/", FsPermissionSet::READ).with_rule("mem:///dir/target.txt", FsPermissionSet::WRITE)).unwrap();
+    reset_counts();
+    let err = dir_read_file_write.write_file("mem:///dir/target.txt", b"blocked".as_slice(), atomic_opts()).await.unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    assert_eq!(err.url.as_deref(), Some(&u("mem:///dir/target.txt")));
+    assert!(!err.message.contains(".cordis-"));
+    assert_no_mutations();
+
+    // 3. Symlink caller URL is preserved on denial (does not leak canonical target or .cordis-*.tmp)
+    let sym_single = fs.with_intercept(FsIntercept::deny_all().with_rule("mem:///dir/alias.txt", FsPermissionSet::WRITE).with_rule("mem:///dir/target.txt", FsPermissionSet::WRITE)).unwrap();
+    reset_counts();
+    let err_sym = sym_single.write_file("mem:///dir/alias.txt", b"blocked".as_slice(), atomic_opts()).await.unwrap_err();
+    assert_eq!(err_sym.code, FsErrorCode::InterceptDenied);
+    assert_eq!(err_sym.url.as_deref(), Some(&u("mem:///dir/alias.txt")));
+    assert!(!err_sym.message.contains("target.txt") && !err_sym.message.contains(".cordis-"));
+    assert_no_mutations();
+
+    // 4. Directory WRITE policy succeeds with zero leftover temporary files
+    let dir_write = fs.with_intercept(FsIntercept::allow("mem:///dir/", FsPermissionSet::READ | FsPermissionSet::WRITE)).unwrap();
+    dir_write.write_file("mem:///dir/target.txt", b"updated-bytes".as_slice(), atomic_opts()).await.unwrap();
+    assert_eq!(lock(&prov.files).get("/dir/target.txt").map(Vec::as_slice), Some(b"updated-bytes".as_slice()));
+    dir_write.write_file("mem:///dir/target.txt", bytes_stream(b"updated-stream".to_vec()), atomic_opts()).await.unwrap();
+    assert_eq!(lock(&prov.files).get("/dir/target.txt").map(Vec::as_slice), Some(b"updated-stream".as_slice()));
+    assert!(lock(&prov.files).keys().all(|k| !is_temporary_file(k.rsplit('/').next().unwrap_or(k))));
+  }
 }
