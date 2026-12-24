@@ -2530,13 +2530,39 @@ impl Eval<'_> {
   }
 }
 
+#[inline]
+fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
+  cancel.is_some_and(|f| f.load(AtomicOrdering::Acquire))
+}
+
 pub struct TemplateStream {
-  inner: HtmlStream,
+  inner: Option<HtmlStream>,
+  cancel: Option<Arc<AtomicBool>>,
 }
 impl Stream for TemplateStream {
   type Item = Result<String, TemplateError>;
-  fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-    Pin::new(&mut self.inner).poll_next(cx).map(|o| o.map(|r| r.map_err(map_ssr_err)))
+  fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    let this = self.get_mut();
+    let Some(inner) = this.inner.as_mut() else {
+      return Poll::Ready(None);
+    };
+    if is_cancelled(this.cancel.as_ref()) {
+      this.inner = None;
+      return Poll::Ready(Some(Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()))));
+    }
+    let poll = Pin::new(inner).poll_next(cx);
+    if is_cancelled(this.cancel.as_ref()) {
+      this.inner = None;
+      return Poll::Ready(Some(Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()))));
+    }
+    match poll {
+      Poll::Ready(Some(r)) => Poll::Ready(Some(r.map_err(map_ssr_err))),
+      Poll::Ready(None) => {
+        this.inner = None;
+        Poll::Ready(None)
+      }
+      Poll::Pending => Poll::Pending,
+    }
   }
 }
 
@@ -2564,10 +2590,26 @@ pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, Template
   eval_to_string(tpl, props, EvalCtx::from_render_context(ctx))
 }
 pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<TemplateStream, TemplateError> {
-  Ok(TemplateStream { inner: render_stream_with_options(render_to_ssr_html(tpl, props, ctx)?, ctx.options.clone()) })
+  Ok(TemplateStream { inner: Some(render_stream_with_options(render_to_ssr_html(tpl, props, ctx)?, ctx.options.clone())), cancel: ctx.cancel.clone() })
 }
 pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
-  render_to_string_with_options(render_to_ssr_html_inner(tpl, props, ctx, false)?, &ctx.options).await.map_err(map_ssr_err)
+  let html = render_to_ssr_html_inner(tpl, props, ctx, false)?;
+  let cancel = ctx.cancel.clone();
+  let mut fut = Box::pin(render_to_string_with_options(html, &ctx.options));
+  std::future::poll_fn(|cx| {
+    if is_cancelled(cancel.as_ref()) {
+      return Poll::Ready(Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())));
+    }
+    let poll = fut.as_mut().poll(cx);
+    if is_cancelled(cancel.as_ref()) {
+      return Poll::Ready(Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())));
+    }
+    match poll {
+      Poll::Ready(res) => Poll::Ready(res.map_err(map_ssr_err)),
+      Poll::Pending => Poll::Pending,
+    }
+  })
+  .await
 }
 pub fn render_to_ssr_html(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<Html, TemplateError> {
   render_to_ssr_html_inner(tpl, props, ctx, true)
@@ -2580,7 +2622,17 @@ fn render_to_ssr_html_inner(tpl: &CompiledTemplate, props: &HashMap<String, Temp
       Seg::Ready(s) => Some(raw(s)),
       Seg::Pending(fb, prod) => {
         let fut = prod();
-        let mapped: BoxFuture<'static, Result<Html, SsrError>> = Box::pin(async move { fut.await.map(raw).map_err(|e| SsrError::Deferred(e.to_string())) });
+        let cancel = ctx.cancel.clone();
+        let mapped: BoxFuture<'static, Result<Html, SsrError>> = Box::pin(async move {
+          if is_cancelled(cancel.as_ref()) {
+            return Err(SsrError::Deferred("evaluation cancelled".into()));
+          }
+          let res = fut.await;
+          if is_cancelled(cancel.as_ref()) {
+            return Err(SsrError::Deferred("evaluation cancelled".into()));
+          }
+          res.map(raw).map_err(|e| SsrError::Deferred(e.to_string()))
+        });
         let (loading, err_fb) = fb.filter(|f| !f.is_empty()).map_or((Html::Empty, None), |s| (if include_loading { raw(s.to_string()) } else { Html::Empty }, Some(raw(s.to_string()))));
         Some(try_suspense_with_fallback(loading, err_fb, mapped))
       }
