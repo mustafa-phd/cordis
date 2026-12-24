@@ -95,17 +95,11 @@ impl Headers {
   pub fn from_ntex(map: ntex::http::HeaderMap) -> Self {
     Self(map)
   }
-  pub fn as_ntex(&self) -> &ntex::http::HeaderMap {
-    &self.0
-  }
   pub fn into_ntex(self) -> ntex::http::HeaderMap {
     self.0
   }
   fn to_http(&self) -> HttpHeaders {
     HttpHeaders::from_ntex(&self.0)
-  }
-  pub fn into_http(self) -> HttpHeaders {
-    self.to_http()
   }
   fn parse_pair(k: &str, v: &str) -> Option<(ntex::http::header::HeaderName, ntex::http::header::HeaderValue)> {
     if !is_valid_http_token(k) {
@@ -190,12 +184,6 @@ impl Headers {
 impl Headers {
   pub fn new() -> Self {
     Self::default()
-  }
-  pub fn as_http(&self) -> &HttpHeaders {
-    &self.0
-  }
-  pub fn into_http(self) -> HttpHeaders {
-    self.0
   }
   fn set_str(&mut self, k: &str, v: &str) {
     self.0.set_sanitized(k, v);
@@ -785,6 +773,7 @@ impl Response {
   pub fn stream(&self, s: BoxByteStream) -> &Self {
     self.finish(FinalizedBody::Stream { stream: Mutex::new(s), content_length: None })
   }
+  #[cfg(feature = "ssr")]
   fn set_default_headers(headers: &mut Headers, pairs: &[(&str, &str)]) {
     for &(k, v) in pairs {
       if !headers.has(k) {
@@ -792,15 +781,9 @@ impl Response {
       }
     }
   }
+  #[cfg(feature = "ssr")]
   fn apply_html_defaults(headers: &mut Headers) {
     Self::set_default_headers(headers, &[("content-type", "text/html; charset=utf-8"), ("x-content-type-options", "nosniff"), ("cache-control", "no-store")]);
-  }
-  pub fn set_html(&self, html: impl Into<String>) -> &Self {
-    let b = Bytes::from(html.into().into_bytes());
-    self.with_data(|d, fin| {
-      Self::apply_html_defaults(&mut d.headers);
-      (d.body, *fin) = (FinalizedBody::from_bytes(b), true);
-    })
   }
   #[cfg(feature = "ssr")]
   fn apply_ssr_options_inner(d: &mut HttpResponseData, opts: &cordis_ssr::RenderOptions) {
@@ -1285,11 +1268,6 @@ mod native_rt {
       }
       out
     }
-  }
-
-  #[cfg(feature = "static-files")]
-  pub fn negotiate_precompressed(header: &str) -> &'static [(&'static str, &'static str)] {
-    http::accept::negotiate_precompressed(header)
   }
 
   pub fn prefix_from_path(raw: impl AsRef<str>) -> String {
@@ -2026,9 +2004,6 @@ pub mod server {
       }
       pub fn fallback_typed_wasm(&self, $($ca: $ct,)? h: WasmHttpHandler) -> Res<Arc<FallbackHandle>> {
         self.$fb($($cp,)? typed_wasm_middleware(h))
-      }
-      pub fn fallback_wasm(&self, $($ca: $ct,)? h: WasmPluginHandler) -> Res<Arc<FallbackHandle>> {
-        self.fallback_typed_wasm($($cp,)? wasm_plugin_to_http(h))
       }
     };
     (@verbs $ca:tt $cp:tt $reg:ident: $($f:ident/$fa:ident=>$m:literal),*) => {
@@ -2994,7 +2969,6 @@ pub mod protocol {
     #[default]
     Idle,
     Force,
-    Wait,
   }
 
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3966,8 +3940,8 @@ pub mod middleware {
     #[cfg(not(target_arch = "wasm32"))]
     mod native {
       use super::{DotfilesPolicy, StaticConfig, mime_type_for_path, parse_single_byte_range};
-      use crate::http::{format_http_date, if_range_matches, is_fresh};
-      use crate::native_rt::{negotiate_precompressed, prefix_from_path};
+      use crate::http::{accept::negotiate_precompressed, format_http_date, if_range_matches, is_fresh};
+      use crate::native_rt::prefix_from_path;
       use crate::{HttpResponseData, HttpRoute, Request, Response, RouteNext, RouteOptions, Server, ServerError};
       use bytes::Bytes;
       use cordis_core::Context;
