@@ -5,15 +5,17 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write as _};
+use std::hash::{Hash, Hasher};
 use std::path::{Component as PathComp, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use cordis_core::{CallableService, Component, Context as CordisContext, CoreError, EffectOutput, Scoped, Service, lock};
 use cordis_integrity::codec::{PostcardDecodeError, decode_postcard_with_limits, encode_postcard};
 use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger};
@@ -2715,19 +2717,98 @@ pub struct CacheUpdateOutcome {
   pub template: Arc<CompiledTemplate>,
 }
 
+const RESOLVED_SHARDS: usize = 32;
+
 struct ResolvedGraph {
   components: Arc<ComponentLibrary>,
   scoped: Arc<ScopedComponents>,
-  dep_ids: Arc<[TemplateId]>,
+  touch_flags: Arc<[Arc<AtomicBool>]>,
+  touched_epoch: AtomicU64,
+}
+impl ResolvedGraph {
+  fn touch(&self, eviction_epoch: &AtomicU64) {
+    if self.touch_flags.is_empty() {
+      return;
+    }
+    let epoch = eviction_epoch.load(AtomicOrdering::Relaxed);
+    if self.touched_epoch.load(AtomicOrdering::Relaxed) != epoch && self.touched_epoch.swap(epoch, AtomicOrdering::Relaxed) != epoch {
+      for flag in self.touch_flags.iter() {
+        if !flag.load(AtomicOrdering::Relaxed) {
+          flag.store(true, AtomicOrdering::Relaxed);
+        }
+      }
+    }
+  }
 }
 
 type ResolvedEntry = (Arc<CompiledTemplate>, Arc<ResolvedGraph>);
 
-#[derive(Default, Clone)]
+#[derive(Default)]
+struct ResolvedShard {
+  unscoped: HashMap<PathBuf, ResolvedEntry>,
+  scoped: HashMap<PathBuf, HashMap<PathBuf, ResolvedEntry>>,
+}
+
 struct ResolvedCache {
-  all: Option<Arc<ResolvedGraph>>,
-  unscoped: HashMap<TemplateId, ResolvedEntry>,
-  scoped: HashMap<TemplateId, HashMap<PathBuf, ResolvedEntry>>,
+  all: ArcSwapOption<ResolvedGraph>,
+  eviction_epoch: AtomicU64,
+  shards: [RwLock<ResolvedShard>; RESOLVED_SHARDS],
+}
+impl Default for ResolvedCache {
+  fn default() -> Self {
+    Self { all: ArcSwapOption::empty(), eviction_epoch: AtomicU64::new(1), shards: std::array::from_fn(|_| RwLock::new(ResolvedShard::default())) }
+  }
+}
+impl ResolvedCache {
+  fn shard_index(path: &Path) -> usize {
+    let mut h = DefaultHasher::new();
+    path.hash(&mut h);
+    (h.finish() as usize) & (RESOLVED_SHARDS - 1)
+  }
+  fn get(&self, norm_path: &Path, namespace: Option<&Path>) -> Option<ResolvedEntry> {
+    let shard = lock::read(&self.shards[Self::shard_index(norm_path)]);
+    let hit = match namespace {
+      None => shard.unscoped.get(norm_path),
+      Some(ns) => shard.scoped.get(norm_path).and_then(|m| m.get(ns)),
+    };
+    let entry = hit.cloned()?;
+    drop(shard);
+    entry.1.touch(&self.eviction_epoch);
+    Some(entry)
+  }
+  fn insert(&self, norm_path: PathBuf, namespace: Option<&Path>, entry: ResolvedEntry) {
+    let mut shard = lock::write(&self.shards[Self::shard_index(&norm_path)]);
+    match namespace {
+      None => {
+        shard.unscoped.insert(norm_path, entry);
+      }
+      Some(ns) => {
+        shard.scoped.entry(norm_path).or_default().insert(ns.to_path_buf(), entry);
+      }
+    }
+  }
+  fn invalidate_paths<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) {
+    let mut any = false;
+    for path in paths {
+      any = true;
+      let shard = &self.shards[Self::shard_index(path)];
+      let present = {
+        let guard = lock::read(shard);
+        guard.unscoped.contains_key(path) || guard.scoped.contains_key(path)
+      };
+      if present {
+        let mut guard = lock::write(shard);
+        guard.unscoped.remove(path);
+        guard.scoped.remove(path);
+      }
+    }
+    if any && self.all.load().is_some() {
+      self.all.store(None);
+    }
+  }
+  fn bump_eviction_epoch(&self) {
+    self.eviction_epoch.fetch_add(1, AtomicOrdering::Relaxed);
+  }
 }
 
 struct Artifact {
@@ -2740,7 +2821,7 @@ struct Entry {
   path: PathBuf,
   hash: Option<Blake3Hash>,
   path_gen: u64,
-  referenced: AtomicBool,
+  referenced: Arc<AtomicBool>,
   props: PropSchema,
   deps: HashSet<TemplateId>,
   rdeps: HashSet<TemplateId>,
@@ -2753,7 +2834,7 @@ pub struct TemplateCache {
   max_artifacts: usize,
   path_to_id: HashMap<PathBuf, TemplateId>,
   entries: HashMap<TemplateId, Entry>,
-  resolved: Arc<ArcSwap<ResolvedCache>>,
+  resolved: Arc<ResolvedCache>,
   ledger: IntegrityLedger,
   compiler: TemplateCompiler,
   next_seq: u64,
@@ -2774,7 +2855,7 @@ impl TemplateCache {
       max_artifacts: DEFAULT_MAX_ARTIFACTS,
       path_to_id: HashMap::new(),
       entries: HashMap::new(),
-      resolved: Arc::new(ArcSwap::from_pointee(ResolvedCache::default())),
+      resolved: Arc::new(ResolvedCache::default()),
       ledger: IntegrityLedger::new(),
       compiler: TemplateCompiler::new(),
       next_seq: 1,
@@ -2803,7 +2884,7 @@ impl TemplateCache {
     Some(Arc::clone(&a.tpl))
   }
   fn lookup_id(&self, path: &Path) -> Option<TemplateId> {
-    self.path_to_id.get(path).copied().or_else(|| self.path_to_id.get(&normalize_path(path)).copied())
+    self.path_to_id.get(normalize_path_cow(path).as_ref()).copied()
   }
   pub fn get_by_path(&self, p: impl AsRef<Path>) -> Option<Arc<CompiledTemplate>> {
     self.get_by_id(self.lookup_id(p.as_ref())?)
@@ -2824,19 +2905,7 @@ impl TemplateCache {
     self.compile_and_insert_with_props(path, source, PropSchema::new())
   }
   fn invalidate_resolved(&self, ids: &[TemplateId]) {
-    let cur = self.resolved.load();
-    if cur.all.is_none() && ids.iter().all(|id| !cur.unscoped.contains_key(id) && !cur.scoped.contains_key(id)) {
-      return;
-    }
-    self.resolved.rcu(|cur| {
-      let mut next = (**cur).clone();
-      next.all = None;
-      for id in ids {
-        next.unscoped.remove(id);
-        next.scoped.remove(id);
-      }
-      next
-    });
+    self.resolved.invalidate_paths(ids.iter().filter_map(|id| self.entries.get(id).map(|e| e.path.as_path())));
   }
   pub fn add_dependency(&mut self, parent: TemplateId, dep: TemplateId) {
     if let Some(p) = self.entries.get_mut(&parent) {
@@ -2868,7 +2937,7 @@ impl TemplateCache {
     }
   }
   fn evict_paths_to(&mut self, target: usize) {
-    let mut detached = Vec::new();
+    let (mut detached, mut detached_paths, mut swept) = (Vec::new(), Vec::new(), false);
     while self.bound_paths > target {
       let Some((tid, g)) = self.evict_queue.pop_front() else {
         break;
@@ -2877,20 +2946,25 @@ impl TemplateCache {
         continue;
       };
       if entry.referenced.swap(false, AtomicOrdering::Relaxed) {
+        swept = true;
         self.evict_queue.push_back((tid, g));
         continue;
       }
-      if let Some(h) = self.entries.get_mut(&tid).and_then(|e| e.hash.take()) {
+      if let Some((h, path)) = self.entries.get_mut(&tid).and_then(|e| e.hash.take().map(|h| (h, e.path.clone()))) {
         self.bound_paths -= 1;
         self.release_ref(tid, h);
         self.set_dependencies_inner(tid, HashSet::new());
         self.prune_if_orphan(tid);
         detached.push(tid);
+        detached_paths.push(path);
       }
+    }
+    if swept {
+      self.resolved.bump_eviction_epoch();
     }
     if !detached.is_empty() {
       let affected = self.reverse_dependents_many(detached);
-      self.invalidate_resolved(&affected);
+      self.resolved.invalidate_paths(detached_paths.iter().map(PathBuf::as_path).chain(affected.iter().filter_map(|id| self.entries.get(id).map(|e| e.path.as_path()))));
     }
   }
   fn release_ref(&mut self, id: TemplateId, hash: Blake3Hash) {
@@ -3071,18 +3145,15 @@ impl TemplateCache {
       e.referenced.store(true, AtomicOrdering::Relaxed);
     }
   }
-  fn touch_resolved(&self, id: TemplateId, graph: &ResolvedGraph) {
-    self.touch_entry(id);
-    for &dep_id in graph.dep_ids.iter() {
-      self.touch_entry(dep_id);
-    }
-  }
   fn resolve_graph(&self, root: Option<(TemplateId, PathBuf, Arc<CompiledTemplate>)>, namespace: Option<&Path>) -> Result<ResolvedGraph, TemplateError> {
     let (mut by_path, mut hash_to_path, mut flat, mut flat_paths) = (ScopedByPath::new(), HashMap::new(), ComponentLibrary::new(), HashMap::new());
-    let (mut dep_ids, mut seen) = (Vec::new(), HashSet::new());
+    let (mut touch_flags, mut seen) = (Vec::new(), HashSet::new());
     let (mut visited, mut queue) = (HashSet::new(), VecDeque::new());
     let root_path = if let Some((rid, rpath, rtpl)) = root {
       seen.insert(rid);
+      if let Some(entry) = self.entries.get(&rid) {
+        touch_flags.push(Arc::clone(&entry.referenced));
+      }
       visited.insert(rpath.clone());
       record_hash_path(&mut hash_to_path, rtpl.hash, &rpath);
       queue.push_back((rpath.clone(), rtpl));
@@ -3113,8 +3184,10 @@ impl TemplateCache {
         }
         local.insert(imp.name.clone(), (dep_path.clone(), Arc::clone(&dep_tpl)));
         if root_path.is_some() {
-          if seen.insert(dep_id) {
-            dep_ids.push(dep_id);
+          if seen.insert(dep_id)
+            && let Some(dep_entry) = self.entries.get(&dep_id)
+          {
+            touch_flags.push(Arc::clone(&dep_entry.referenced));
           }
           record_hash_path(&mut hash_to_path, dep_tpl.hash, &dep_path);
           if visited.insert(dep_path.clone()) {
@@ -3126,52 +3199,38 @@ impl TemplateCache {
         by_path.insert(cur_path, local);
       }
     }
-    Ok(ResolvedGraph { components: Arc::new(flat), scoped: Arc::new(ScopedComponents::new(root_path, by_path, hash_to_path, flat_paths)), dep_ids: Arc::from(dep_ids) })
+    let epoch = self.resolved.eviction_epoch.load(AtomicOrdering::Relaxed);
+    Ok(ResolvedGraph {
+      components: Arc::new(flat),
+      scoped: Arc::new(ScopedComponents::new(root_path, by_path, hash_to_path, flat_paths)),
+      touch_flags: Arc::from(touch_flags),
+      touched_epoch: AtomicU64::new(epoch),
+    })
   }
   fn resolve_for_render_cached(&self, path: &Path, namespace: Option<&Path>) -> Result<ResolvedEntry, TemplateError> {
-    let not_found = || TemplateError::Cache(format!("template `{}` not found in cache", path.display()));
-    let id = self.lookup_id(path).ok_or_else(not_found)?;
-    let entry = self.entries.get(&id).ok_or_else(not_found)?;
-    let cache = self.resolved.load();
-    let hit = match namespace {
-      None => cache.unscoped.get(&id),
-      Some(ns) => cache.scoped.get(&id).and_then(|m| m.get(ns)),
-    };
-    if let Some(hit) = hit {
-      self.touch_resolved(id, &hit.1);
-      return Ok(hit.clone());
+    let norm = normalize_path_cow(path);
+    if let Some(hit) = self.resolved.get(&norm, namespace) {
+      return Ok(hit);
     }
+    let not_found = || TemplateError::Cache(format!("template `{}` not found in cache", path.display()));
+    let id = self.path_to_id.get(norm.as_ref()).copied().ok_or_else(not_found)?;
+    let entry = self.entries.get(&id).ok_or_else(not_found)?;
     let tpl = self.get_by_id(id).ok_or_else(not_found)?;
     let resolved: ResolvedEntry = (Arc::clone(&tpl), Arc::new(self.resolve_graph(Some((id, entry.path.clone(), tpl)), namespace)?));
-    let ns_buf = namespace.map(Path::to_path_buf);
-    self.resolved.rcu(|cur| {
-      let mut next = (**cur).clone();
-      match &ns_buf {
-        None => {
-          next.unscoped.insert(id, resolved.clone());
-        }
-        Some(ns) => {
-          next.scoped.entry(id).or_default().insert(ns.clone(), resolved.clone());
-        }
-      }
-      next
-    });
+    self.resolved.insert(entry.path.clone(), namespace, resolved.clone());
     Ok(resolved)
   }
   fn resolve_all_components_cached(&self) -> Arc<ResolvedGraph> {
-    if let Some(hit) = self.resolved.load().all.as_ref() {
-      return Arc::clone(hit);
+    if let Some(hit) = self.resolved.all.load_full() {
+      return hit;
     }
     let graph = Arc::new(self.resolve_graph(None, None).unwrap_or_else(|_| ResolvedGraph {
       components: Arc::new(ComponentLibrary::new()),
       scoped: Arc::new(ScopedComponents::default()),
-      dep_ids: Arc::from([]),
+      touch_flags: Arc::from([]),
+      touched_epoch: AtomicU64::new(0),
     }));
-    self.resolved.rcu(|cur| {
-      let mut next = (**cur).clone();
-      next.all = Some(Arc::clone(&graph));
-      next
-    });
+    self.resolved.all.store(Some(Arc::clone(&graph)));
     graph
   }
 }
@@ -3185,6 +3244,13 @@ fn record_hash_path(map: &mut HashMap<Blake3Hash, Option<PathBuf>>, hash: Blake3
       }
     })
     .or_insert_with(|| Some(path.to_path_buf()));
+}
+
+fn normalize_path_cow(path: &Path) -> Cow<'_, Path> {
+  let bytes = path.as_os_str().as_encoded_bytes();
+  let needs_norm =
+    bytes == b"." || bytes.starts_with(b"./") || (bytes.len() > 1 && bytes.ends_with(b"/")) || bytes.windows(2).any(|w| w == b"//" || w == b"/.") || (cfg!(windows) && bytes.contains(&b'\\'));
+  if needs_norm { Cow::Owned(normalize_path(path)) } else { Cow::Borrowed(path) }
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -3256,7 +3322,7 @@ pub struct TemplateResponse {
 
 pub struct TemplateService {
   cache: Arc<RwLock<TemplateCache>>,
-  resolved: Arc<ArcSwap<ResolvedCache>>,
+  resolved: Arc<ResolvedCache>,
   hosts: ArcSwap<HostRegistry>,
   limits: VmLimits,
   render_options: RenderOptions,
@@ -3297,8 +3363,15 @@ impl TemplateService {
   fn build_render_context(&self, resolved: &ResolvedGraph) -> RenderContext {
     RenderContext::from_parts(Arc::clone(&resolved.components), self.hosts.load_full(), self.limits, self.render_options.for_request(), Some(Arc::clone(&resolved.scoped)))
   }
+  fn resolve_for_render(&self, path: &Path, namespace: Option<&Path>) -> Result<ResolvedEntry, TemplateError> {
+    let norm = normalize_path_cow(path);
+    if let Some(hit) = self.resolved.get(&norm, namespace) {
+      return Ok(hit);
+    }
+    lock::read(&self.cache).resolve_for_render_cached(&norm, namespace)
+  }
   fn render_buffered(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> {
-    let (tpl, graph) = lock::read(&self.cache).resolve_for_render_cached(path, namespace)?;
+    let (tpl, graph) = self.resolve_for_render(path, namespace)?;
     let hosts = self.hosts.load();
     let ctx =
       EvalCtx { components: &graph.components, hosts: &hosts, limits: self.limits, max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH, async_slots: None, scoped_components: Some(&graph.scoped) };
@@ -3309,14 +3382,15 @@ impl TemplateService {
     Ok(TemplateResponse { digest: tpl.hash, html })
   }
   pub fn render_context(&self) -> RenderContext {
-    if let Some(resolved) = self.resolved.load().all.as_ref() {
-      return self.build_render_context(resolved);
+    if let Some(resolved) = self.resolved.all.load_full() {
+      return self.build_render_context(&resolved);
     }
     let resolved = lock::read(&self.cache).resolve_all_components_cached();
     self.build_render_context(&resolved)
   }
   pub fn render_context_for(&self, path: impl AsRef<Path>) -> RenderContext {
-    if let Ok((_, resolved)) = lock::read(&self.cache).resolve_for_render_cached(path.as_ref(), None) {
+    let norm = normalize_path_cow(path.as_ref());
+    if let Ok((_, resolved)) = self.resolve_for_render(&norm, None) {
       return self.build_render_context(&resolved);
     }
     RenderContext::from_parts(
@@ -3324,14 +3398,14 @@ impl TemplateService {
       self.hosts.load_full(),
       self.limits,
       self.render_options.for_request(),
-      Some(Arc::new(ScopedComponents::new(Some(normalize_path(path.as_ref())), HashMap::new(), HashMap::new(), HashMap::new()))),
+      Some(Arc::new(ScopedComponents::new(Some(norm.into_owned()), HashMap::new(), HashMap::new(), HashMap::new()))),
     )
   }
   pub fn render(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> {
     self.render_buffered(path.as_ref(), None, props)
   }
   pub fn render_stream(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateStream, TemplateError> {
-    let (tpl, resolved) = lock::read(&self.cache).resolve_for_render_cached(path.as_ref(), None)?;
+    let (tpl, resolved) = self.resolve_for_render(path.as_ref(), None)?;
     render_stream(&tpl, props, &self.build_render_context(&resolved))
   }
 }
@@ -3502,7 +3576,6 @@ mod server_impl {
   use std::sync::Arc;
 
   use cordis_core::Context as CordisContext;
-  use cordis_core::lock;
   use cordis_server::{HttpError, HttpMiddleware, HttpRoute, Request, RouteOptions, RoutePath, Server, ServerError};
 
   use super::{TemplateError, TemplateService, TemplateValue, render_to_ssr_html, render_to_string, resolve_scoped_entry};
@@ -3521,7 +3594,7 @@ mod server_impl {
           TemplateError::Cache(_) => HttpError::new(404, Some("Not Found")).with_code("TEMPLATE_NOT_FOUND").into(),
           o => ServerError::internal(o.to_string()),
         };
-        let (tpl, graph) = lock::read(&t.cache).resolve_for_render_cached(&resolved.0, resolved.1.as_deref()).map_err(map_e)?;
+        let (tpl, graph) = t.resolve_for_render(&resolved.0, resolved.1.as_deref()).map_err(map_e)?;
         let rc = t.build_render_context(&graph);
         if stream {
           res.set_html_stream_with_options(render_to_ssr_html(&tpl, &f(&req), &rc).map_err(map_e)?, rc.options);
