@@ -6,7 +6,7 @@ pub mod cron {
 
   use std::{fmt, iter::FusedIterator, str::FromStr};
 
-  use serde::{Deserialize, Serialize};
+  use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
   const SECS_PER_DAY: i64 = 86_400;
   pub const MIN_UTC_OFFSET_SECS: i32 = -43_200;
@@ -25,7 +25,7 @@ pub mod cron {
   }
   impl std::error::Error for CronError {}
 
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  #[derive(Debug, Clone, PartialEq, Eq)]
   pub struct CronSchedule {
     expression: String,
     second: u64,
@@ -201,6 +201,9 @@ pub mod cron {
 
     fn day_mask(&self, y: i64, m: u8) -> u32 {
       let dim = days_in_month(y, m);
+      if dim == 0 {
+        return 0;
+      }
       let valid = ((1u64 << (u32::from(dim) + 1)) - 2) as u32;
       if self.dom_wildcard && self.dow_wildcard {
         return valid;
@@ -263,6 +266,31 @@ pub mod cron {
   impl fmt::Display for CronSchedule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
       f.write_str(&self.expression)
+    }
+  }
+
+  #[derive(Serialize)]
+  struct CronScheduleWireRef<'a> {
+    expression: &'a str,
+    utc_offset_secs: i32,
+  }
+
+  #[derive(Deserialize)]
+  struct CronScheduleWire {
+    expression: String,
+    utc_offset_secs: i32,
+  }
+
+  impl Serialize for CronSchedule {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      CronScheduleWireRef { expression: &self.expression, utc_offset_secs: self.utc_offset_secs }.serialize(serializer)
+    }
+  }
+
+  impl<'de> Deserialize<'de> for CronSchedule {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+      let wire = CronScheduleWire::deserialize(deserializer)?;
+      Self::parse_with_offset(&wire.expression, wire.utc_offset_secs).map_err(serde::de::Error::custom)
     }
   }
 
