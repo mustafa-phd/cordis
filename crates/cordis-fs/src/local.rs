@@ -309,12 +309,12 @@ mod imp {
     ambient_authority,
     fs::{Dir as CapDir, Metadata as CapMetadata, Permissions as CapPermissions},
   };
-  use cordis_core::lock::lock;
+  use cordis_core::{LruCache, lock::lock};
   use futures_util::{StreamExt, stream};
   #[cfg(unix)]
   use std::os::unix::fs::{MetadataExt, PermissionsExt};
   use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashSet, VecDeque},
     ffi::{OsStr, OsString},
     fs::Metadata,
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
@@ -564,89 +564,39 @@ mod imp {
     }
   }
 
-  const LRU_NONE: usize = usize::MAX;
-  #[derive(Debug)]
-  struct LruNode {
-    key: PathBuf,
-    val: Arc<ConfinedDir>,
-    prev: usize,
-    next: usize,
-  }
-  #[derive(Debug)]
-  struct RootLru {
+  struct RootCacheState {
     cap: usize,
-    head: usize,
-    tail: usize,
-    nodes: Vec<Option<LruNode>>,
-    free: Vec<usize>,
-    index: HashMap<PathBuf, usize>,
+    lru: LruCache<PathBuf, Arc<ConfinedDir>>,
+    keys: HashSet<PathBuf>,
   }
-  impl RootLru {
+  impl RootCacheState {
     fn new(cap: usize) -> Self {
-      Self { cap, head: LRU_NONE, tail: LRU_NONE, nodes: Vec::new(), free: Vec::new(), index: HashMap::new() }
+      Self { cap, lru: LruCache::with_capacity(cap), keys: HashSet::with_capacity(cap.min(64)) }
     }
-    fn unlink(&mut self, i: usize) {
-      let n = self.nodes[i].as_mut().unwrap();
-      let (p, nx) = (std::mem::replace(&mut n.prev, LRU_NONE), std::mem::replace(&mut n.next, LRU_NONE));
-      if p != LRU_NONE {
-        self.nodes[p].as_mut().unwrap().next = nx
-      } else {
-        self.head = nx
-      }
-      if nx != LRU_NONE { self.nodes[nx].as_mut().unwrap().prev = p } else { self.tail = p }
-    }
-    fn push_front(&mut self, i: usize) {
-      let old = std::mem::replace(&mut self.head, i);
-      let n = self.nodes[i].as_mut().unwrap();
-      (n.prev, n.next) = (LRU_NONE, old);
-      if old != LRU_NONE { self.nodes[old].as_mut().unwrap().prev = i } else { self.tail = i }
-    }
-    fn promote(&mut self, i: usize) {
-      if i != self.head {
-        self.unlink(i);
-        self.push_front(i);
-      }
-    }
-    fn get(&mut self, key: &Path) -> Option<Arc<ConfinedDir>> {
-      let &i = self.index.get(key)?;
-      self.promote(i);
-      Some(Arc::clone(&self.nodes[i].as_ref().unwrap().val))
-    }
-    fn insert(&mut self, key: PathBuf, val: Arc<ConfinedDir>) {
+    fn insert(&mut self, root: PathBuf, dir: Arc<ConfinedDir>) {
       if self.cap == 0 {
         return;
       }
-      if let Some(&i) = self.index.get(&key) {
-        self.nodes[i].as_mut().unwrap().val = val;
-        return self.promote(i);
+      if let Some(evicted) = self.lru.insert(root.clone(), dir)
+        && evicted.root != root
+      {
+        self.keys.remove(&evicted.root);
       }
-      let i = if self.index.len() >= self.cap {
-        let evict = self.tail;
-        self.unlink(evict);
-        if let Some(old) = self.nodes[evict].take() {
-          self.index.remove(&old.key);
-        }
-        evict
-      } else {
-        self.free.pop().unwrap_or_else(|| {
-          self.nodes.push(None);
-          self.nodes.len() - 1
-        })
-      };
-      self.nodes[i] = Some(LruNode { key: key.clone(), val, prev: LRU_NONE, next: LRU_NONE });
-      self.index.insert(key, i);
-      self.push_front(i);
+      self.keys.insert(root);
     }
-    fn remove(&mut self, key: &Path) {
-      if let Some(i) = self.index.remove(key) {
-        self.unlink(i);
-        self.nodes[i] = None;
-        self.free.push(i);
+    fn remove(&mut self, root: &Path) {
+      if self.lru.remove(root).is_some() {
+        self.keys.remove(root);
       }
     }
   }
-  #[derive(Debug)]
-  pub(super) struct RootCache(Mutex<RootLru>);
+  pub(super) struct RootCache(Mutex<RootCacheState>);
+  impl std::fmt::Debug for RootCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      let g = lock(&self.0);
+      f.debug_struct("RootCache").field("len", &g.lru.len()).field("cap", &g.cap).finish()
+    }
+  }
   impl Default for RootCache {
     fn default() -> Self {
       Self::with_capacity(ROOT_CACHE_MAX)
@@ -654,16 +604,17 @@ mod imp {
   }
   impl RootCache {
     fn with_capacity(cap: usize) -> Self {
-      Self(Mutex::new(RootLru::new(cap)))
+      Self(Mutex::new(RootCacheState::new(cap)))
     }
     fn len(&self) -> usize {
-      lock(&self.0).index.len()
+      lock(&self.0).lru.len()
     }
     fn contains(&self, root: &Path) -> bool {
-      lock(&self.0).index.contains_key(root)
+      lock(&self.0).keys.contains(root)
     }
     fn get_or_open(&self, root: &Path, url: &Url, op: Op) -> FsResult<Arc<ConfinedDir>> {
-      if let Some(vd) = lock(&self.0).get(root)
+      let cached = lock(&self.0).lru.get(root).cloned();
+      if let Some(vd) = cached
         && vd.is_still_valid()
       {
         return Ok(vd);
