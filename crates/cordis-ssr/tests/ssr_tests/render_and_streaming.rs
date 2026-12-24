@@ -63,22 +63,24 @@ fn render_head_hooks_deduplication_and_link_sanitization() {
   };
   let rendered = render_sync(dedupe_head.document("en", &PageInfo::new("/home", "Default"), h("body").child(frag.into_html().expect("frag"))));
   assert_eq!(rendered.matches("<title>").count(), 1);
-  assert!(rendered.contains("<title>Hook 2</title>") && rendered.matches("charset=\"utf-8\"").count() == 1);
+  // Shell-owned Title and Charset are locked; earlier hook keys (description, og:title, canonical) cannot be overwritten by later hooks or plugin fragments.
+  assert!(rendered.contains("<title>Default</title>") && rendered.matches("charset=\"utf-8\"").count() == 1);
   assert_eq!(rendered.matches("description").count() + rendered.matches("DESCRIPTION").count(), 1);
-  assert!(rendered.contains("<meta name=\"description\" content=\"from-wasm\">") && rendered.contains("<meta property=\"OG:TITLE\" content=\"OG 2\">"));
+  assert!(rendered.contains("<meta name=\"description\" content=\"first\">") && rendered.contains("<meta property=\"og:title\" content=\"OG 1\">"));
   assert_eq!(rendered.matches("rel=\"canonical\"").count(), 1);
-  assert!(rendered.contains("<link rel=\"canonical\" href=\"/v2\">"));
+  assert!(rendered.contains("<link rel=\"canonical\" href=\"/v1\">"));
   assert!(!rendered.contains("/blocked.css"));
   for asset in ["/base.css", "/theme.css", "/wasm.woff2"] {
     assert_eq!(rendered.matches(asset).count(), 1);
   }
 
-  // HeadElement::Link URL sanitization & rel allowlist
+  // HeadElement::Link same-origin URL sanitization & rel allowlist (fail-closed)
   let links = [
-    (HeadElement::Link { rel: "canonical".into(), href: "javascript:alert(1)".into() }, r#"<link rel="canonical" href="about:blank">"#),
-    (HeadElement::Link { rel: "canonical".into(), href: "vbscript:msgbox(1)".into() }, r#"<link rel="canonical" href="about:blank">"#),
-    (HeadElement::Link { rel: "alternate".into(), href: "data:text/css,body{background:red}".into() }, r#"<link rel="alternate" href="about:blank">"#),
-    (HeadElement::Link { rel: "icon".into(), href: "https://cdn.example.com/app.png".into() }, r#"<link rel="icon" href="https://cdn.example.com/app.png">"#),
+    (HeadElement::Link { rel: "canonical".into(), href: "javascript:alert(1)".into() }, ""),
+    (HeadElement::Link { rel: "canonical".into(), href: "vbscript:msgbox(1)".into() }, ""),
+    (HeadElement::Link { rel: "alternate".into(), href: "data:text/css,body{background:red}".into() }, ""),
+    (HeadElement::Link { rel: "icon".into(), href: "https://cdn.example.com/app.png".into() }, ""),
+    (HeadElement::Link { rel: "icon".into(), href: "/assets/app.png".into() }, r#"<link rel="icon" href="/assets/app.png">"#),
     (HeadElement::Link { rel: "preconnect".into(), href: "/static/theme".into() }, r#"<link rel="preconnect" href="/static/theme">"#),
     (HeadElement::Link { rel: "stylesheet".into(), href: "/static/blocked.css".into() }, ""),
   ];
@@ -92,9 +94,10 @@ fn render_head_hooks_deduplication_and_link_sanitization() {
       links[3].0.clone().into_html(),
       links[4].0.clone().into_html(),
       links[5].0.clone().into_html(),
+      links[6].0.clone().into_html(),
       links[1].0.clone().into_html(),
     ])),
-    r#"<head><link rel="canonical" href="about:blank"><link rel="alternate" href="about:blank"><link rel="icon" href="https://cdn.example.com/app.png"><link rel="preconnect" href="/static/theme"></head>"#
+    r#"<head><link rel="icon" href="/assets/app.png"><link rel="preconnect" href="/static/theme"></head>"#
   );
 }
 
@@ -138,8 +141,8 @@ fn in_place_head_dedupe_and_body_hoisting() {
   assert_eq!(
     render_sync(page),
     concat!(
-      "<!doctype html><html lang=\"en\"><head>", "<title>Title 2</title><meta charset=\"utf-8\"><meta NAME=\"DESCRIPTION\" content=\"desc-2\">",
-      "<meta PROPERTY=\"OG:TYPE\" content=\"article\"><LINK REL=\"CANONICAL\" href=\"/v2\"><link rel=\"stylesheet\" href=\"/main.css\"><link rel=\"modulepreload\" href=\"/app.js\">",
+      "<!doctype html><html lang=\"en\"><head>", "<TITLE>Title 1</TITLE><META CHARSET=\"latin1\"><meta name=\"description\" content=\"desc-1\">",
+      "<meta property=\"og:type\" content=\"website\"><link rel=\"canonical\" href=\"/v1\"><link rel=\"stylesheet\" href=\"/main.css\"><link rel=\"modulepreload\" href=\"/app.js\">",
       "<link rel=\"preload\" href=\"/f.woff2\" as=\"font\"><link rel=\"preload\" href=\"/f.woff2\"><style>a{color:red}</style><script src=\"/s1.js\"></script><!-- raw-1 -->",
       "<link rel=\"preload\" href=\"/f.woff2\" as=\"script\"><style>b{color:blue}</style><script src=\"/s2.js\"></script><!-- raw-2 --></head><body><p>body</p></body></html>",
     )
@@ -163,11 +166,11 @@ fn head_hoisting_raw_splicing_and_emit_once_variants() {
           Html::Head(vec![h("title").text("Final"), meta("DESCRIPTION", "v2"), stylesheet("/extra.css"), meta("robots", "noindex")]),
         ],
       ),
-      "<!doctype html><html lang=\"en\"><head><title>Final</title><meta name=\"DESCRIPTION\" content=\"v2\"><link rel=\"stylesheet\" href=\"/base.css\"><link rel=\"stylesheet\" href=\"/extra.css\"><meta name=\"robots\" content=\"noindex\"></head><body><p>c</p></body></html>",
+      "<!doctype html><html lang=\"en\"><head><title>Init</title><meta name=\"description\" content=\"v1\"><link rel=\"stylesheet\" href=\"/base.css\"><link rel=\"stylesheet\" href=\"/extra.css\"><meta name=\"robots\" content=\"noindex\"></head><body><p>c</p></body></html>",
     ),
     (
       fragment([Html::Head(vec![h("title").text("Early"), stylesheet("/x.css")]), h("p").text("mid"), h("head").children([h("title").text("Late"), stylesheet("/x.css"), stylesheet("/y.css")])]),
-      "<p>mid</p><head><title>Late</title><link rel=\"stylesheet\" href=\"/x.css\"><link rel=\"stylesheet\" href=\"/y.css\"></head>",
+      "<p>mid</p><head><title>Early</title><link rel=\"stylesheet\" href=\"/x.css\"><link rel=\"stylesheet\" href=\"/y.css\"></head>",
     ),
     (
       document("en", h("HEAD").child(h("title").text("Upper")), h("body").child(Html::Head(vec![meta("x", "1")]))),
@@ -180,7 +183,7 @@ fn head_hoisting_raw_splicing_and_emit_once_variants() {
         h("p").text("ok"),
         raw("</body></html>"),
       ]),
-      "<html><header>not-head</header><head><title>Raw</title><meta NAME=\"K\" content=\"v2\"><link rel=\"stylesheet\" href=\"/r.css\"></HeAd ><body><p>ok</p></body></html>",
+      "<html><header>not-head</header><head><title>Raw</title><meta name=\"k\" content=\"v1\"><link rel=\"stylesheet\" href=\"/r.css\"></HeAd ><body><p>ok</p></body></html>",
     ),
     (fragment([Html::Head(vec![]), h("p").text("plain")]), "<p>plain</p>"),
   ] {
@@ -252,7 +255,7 @@ async fn render_head_async_order_and_timeout_isolation() {
   assert!(sync_out.contains("sync-initial") && sync_out.contains("x-step-1") && sync_out.contains("x-step-3") && !sync_out.contains("x-step-2") && !sync_out.contains("x-step-4"));
 
   let async_out = render_sync(fragment(head.collect_async(&info).await));
-  assert!(async_out.contains("async-hook:/orders") && !async_out.contains("sync-initial") && async_out.contains("/async-canonical") && !async_out.contains("/sync-canonical"));
+  assert!(async_out.contains("sync-initial") && !async_out.contains("async-hook:/orders") && async_out.contains("/sync-canonical") && !async_out.contains("/async-canonical"));
   assert_eq!(async_out.matches("/app.css").count(), 1);
   assert_eq!(async_out.matches("/entry.js").count(), 1);
   let pos: Vec<usize> = ["x-step-1", "x-step-2", "x-step-3", "x-step-4"].iter().map(|k| async_out.find(k).expect(k)).collect();
@@ -260,10 +263,7 @@ async fn render_head_async_order_and_timeout_isolation() {
 
   let doc_out = render_to_string(head.document_async("en", &info, h("body").child(h("main").text("body"))).await).await;
   assert!(
-    doc_out.starts_with("<!doctype html><html lang=\"en\"><head>")
-      && doc_out.matches("<title>").count() == 1
-      && doc_out.contains("<title>Async Orders</title>")
-      && doc_out.contains("<main>body</main>")
+    doc_out.starts_with("<!doctype html><html lang=\"en\"><head>") && doc_out.matches("<title>").count() == 1 && doc_out.contains("<title>Orders</title>") && doc_out.contains("<main>body</main>")
   );
 
   // Timeout isolation in Fallback vs Strict
@@ -311,7 +311,7 @@ async fn render_head_async_concurrent_execution_preserves_order() {
     });
   let conc_opts = opts(StreamingMode::OutOfOrder, ErrorMode::Fallback, Some(Duration::from_secs(2)), Some(Duration::from_secs(2)));
   let conc_html = render_sync(fragment(conc.collect_async_with_options(&PageInfo::new("/c", "C"), &conc_opts).await.expect("concurrent ok")));
-  assert!(conc_html.contains("from-async-2") && !conc_html.contains("from-async-1") && !conc_html.contains("from-sync"));
+  assert!(conc_html.contains("from-sync") && !conc_html.contains("from-async-1") && !conc_html.contains("from-async-2"));
   let ord: Vec<usize> = ["x-order-0", "x-order-1", "x-order-2", "x-order-3"].iter().map(|k| conc_html.find(k).expect(k)).collect();
   assert!(ord.windows(2).all(|w| w[0] < w[1]));
 }
@@ -516,7 +516,8 @@ fn postcard_fragment_envelope_and_island_props_codec_bounds() {
   };
   let decoded_res: FragmentResponse = decode_postcard(&postcard::to_allocvec(&res).unwrap(), MAX_FRAGMENT_BYTES).unwrap();
   assert_eq!(decoded_res, res);
-  assert_eq!(render_sync(decoded_res.into_html().unwrap()), r#"<meta name="description" content="A &amp; B"><style>p{}<\/style></style>&lt;script&gt;alert(1)&lt;/script&gt;"#);
+  // Untrusted plugin HeadElement::Style is dropped fail-closed.
+  assert_eq!(render_sync(decoded_res.into_html().unwrap()), r#"<meta name="description" content="A &amp; B">&lt;script&gt;alert(1)&lt;/script&gt;"#);
 
   assert_eq!(FragmentResponse { slot_id: 7, head: Vec::new(), body: FragmentBody::Error("plugin trap".into()) }.into_html().err(), Some(SsrError::Deferred("plugin trap".into())));
 
@@ -712,7 +713,7 @@ async fn island_runtime_streaming_dedupe_and_escaped_csp_nonce() {
 
   // Static suspense pages omit island runtime completely
   let make_static = || doc([h("title").text("No Islands")], [h("p").text("Header"), suspense("loading", async { h("section").text("Loaded") })]);
-  assert!(!collect_stream_str(make_static(), Some(RenderOptions::new())).await.contains(ISLAND_RUNTIME_MARKER));
+  assert!(!collect_stream_str(make_static(), Some(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled))).await.contains(ISLAND_RUNTIME_MARKER));
   let io_static = collect_stream_str(make_static(), Some(in_order_opts(ErrorMode::Fallback))).await;
   assert!(!io_static.contains("<script") && !io_static.contains(ISLAND_RUNTIME_MARKER));
 }
@@ -817,7 +818,7 @@ async fn csp_nonce_html5_markers_byte_stream_and_64_wave_stress() {
   let nonce_chunks = collect_stream(h("div").child(suspense("wait", async { h("p").text("done") })), Some(RenderOptions::new().with_nonce("abc\"123"))).await;
   assert_eq!(nonce_chunks.len(), 2);
   assert!(nonce_chunks[0].contains("<script nonce=\"abc&quot;123\">window.$cordisRC=") && nonce_chunks[1].contains("<script nonce=\"abc&quot;123\">$cordisRC(0)</script>"));
-  let byte_html = collect_bytes(h("div").child(suspense("wait", async { h("em").text("hi") })), RenderOptions::new()).await;
+  let byte_html = collect_bytes(h("div").child(suspense("wait", async { h("em").text("hi") })), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled)).await;
   assert!(byte_html.contains("<template id=\"cordis-s-0\" data-cordis-s=\"0\"></template>wait<!--/cordis-s-0-->") && byte_html.contains("<em>hi</em>"));
   assert_eq!(collect_stream(h("p").text("static only"), None).await, vec!["<p>static only</p>"]);
 
@@ -919,15 +920,16 @@ async fn in_order_streaming_prefix_reverse_order_and_deferred_head() {
   assert_eq!(full3, "<div><p>one</p>-<p>two</p>-<p>three</p></div>");
   assert_js_free_in_order_html(&full3);
 
-  // Deferred head after head flushed in InOrder produces no scripts
+  // Deferred head after head flushed in InOrder emits template + $cordisRC merge runtime
   let dh = doc(
     [h("title").text("Shell Title")],
     [Html::Head(vec![meta("description", "sync-hoisted")]), suspense("loading", async { fragment([Html::Head(vec![h("title").text("Late Title")]), h("article").text("Deferred")]) })],
   );
   let dh_full = collect_stream_str(dh, Some(in_order_opts(ErrorMode::Fallback))).await;
   assert!(dh_full.starts_with("<!doctype html><html lang=\"en\"><head><title>Shell Title</title><meta name=\"description\" content=\"sync-hoisted\"></head><body>"));
-  assert!(dh_full.ends_with("<article>Deferred</article></body></html>") && !dh_full.contains("Late Title"));
-  assert_js_free_in_order_html(&dh_full);
+  assert!(dh_full.contains("<template id=\"cordis-head-0\"><title>Late Title</title></template>"));
+  assert!(dh_full.contains("window.$cordisRC=") && dh_full.contains("<script>$cordisRC(0)</script>"));
+  assert!(dh_full.ends_with("<article>Deferred</article></body></html>"));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1004,13 +1006,13 @@ async fn error_boundaries_and_timeouts_across_modes() {
 
   // Fallback vs Strict in buffered, OutOfOrder, InOrder (including document-order error)
   let make_failing = || h("div").child(try_suspense("loading...", async { Err::<Html, _>("db timeout") })).child(suspense("ok...", async { h("span").text("OK") }));
-  assert!(collect_stream_str(make_failing(), Some(RenderOptions::new())).await.contains(FALLBACK));
+  assert!(collect_stream_str(make_failing(), Some(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled))).await.contains(FALLBACK));
   assert_eq!(render_to_string(make_failing()).await, format!("<div>{FALLBACK}<span>OK</span></div>"));
   assert_eq!(collect_stream_str(make_failing(), Some(in_order_opts(ErrorMode::Fallback))).await, format!("<div>{FALLBACK}<span>OK</span></div>"));
   assert_eq!(render_to_string_with_options(make_failing(), &RenderOptions::new().with_error_mode(ErrorMode::Strict)).await, Err(SsrError::Deferred("db timeout".into())));
 
   let strict_doc = doc(Vec::<Html>::new(), [try_suspense("w1", async { Err::<Html, _>("boom") }), suspense("w2", async { std::future::pending::<Html>().await })]);
-  let mut ss = render_stream_with_options(strict_doc, RenderOptions::new().with_error_mode(ErrorMode::Strict));
+  let mut ss = render_stream_with_options(strict_doc, RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_error_mode(ErrorMode::Strict));
   assert!(!next_ok(&mut ss).await.ends_with("</body></html>"));
   let term = next_ok(&mut ss).await;
   assert!(term.contains("cordis-c-0") && term.contains("cordis-c-1") && term.contains(FALLBACK) && term.ends_with("</body></html>"));
@@ -1148,7 +1150,7 @@ async fn deferred_head_waves_dedupe_and_chunk_ordering() {
   );
   let mut ws = render_stream(ooo_doc);
   let c0 = next_ok(&mut ws).await;
-  assert!(c0.starts_with("<!doctype html><html lang=\"en\"><head><title>Shell Hoisted</title><link rel=\"stylesheet\" href=\"/head.css\"><link rel=\"modulepreload\" href=\"/head.js\"><link rel=\"preload\" href=\"/font.woff2\" as=\"font\"><link rel=\"stylesheet\" href=\"/shell-hoisted.css\"></head><body>"));
+  assert!(c0.starts_with("<!doctype html><html lang=\"en\"><head><title>Init</title><link rel=\"stylesheet\" href=\"/head.css\"><link rel=\"modulepreload\" href=\"/head.js\"><link rel=\"preload\" href=\"/font.woff2\" as=\"font\"><link rel=\"stylesheet\" href=\"/shell-hoisted.css\"></head><body>"));
   let c1 = next_ok(&mut ws).await;
   let pos_body = c1.find("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>w0</p></template>").expect("body");
   let pos_head = c1.find("<template id=\"cordis-head-0\"><title>Wave 0</title><link rel=\"stylesheet\" href=\"/wave0.css\"><style>p{color:green}</style><!-- slot0 --></template>").expect("head");
@@ -1173,20 +1175,16 @@ async fn head_suspense_overrides_errors_and_timeouts() {
       [Html::Head(vec![h("title").text("Overridden"), meta("extra", "2")]), h("main").text("ok")],
     )
   };
-  let exp_hs = "<!doctype html><html lang=\"en\"><head><title>Overridden</title><meta charset=\"utf-8\"><meta name=\"s\" content=\"ready\"><meta name=\"after\" content=\"1\"><meta name=\"extra\" content=\"2\"></head><body><main>ok</main></body></html>";
+  let exp_hs = "<!doctype html><html lang=\"en\"><head><title>Init</title><meta charset=\"utf-8\"><meta name=\"s\" content=\"ready\"><meta name=\"after\" content=\"1\"><meta name=\"extra\" content=\"2\"></head><body><main>ok</main></body></html>";
   assert_eq!(render_to_string(make_head_susp()).await, exp_hs);
   assert_eq!(collect_stream_str(make_head_susp(), Some(in_order_opts(ErrorMode::Fallback))).await, exp_hs);
 
   let make_nested_title = || doc([h("title").child(suspense("loading", async { Html::from("Async Title") }))], [h("p").text("body")]);
   assert_eq!(render_to_string(make_nested_title()).await, "<!doctype html><html lang=\"en\"><head><title>Async Title</title></head><body><p>body</p></body></html>");
 
-  let make_hoisted_susp = || {
-    doc(
-      [h("title").text("Old"), h("meta").attr("charset", "utf-8")],
-      [Html::Head(vec![h("title").child(suspense("loading", async { Html::from("Hoisted Async") })), meta("extra", "yes")]), h("main").text("sync-body")],
-    )
-  };
-  let exp_hoisted = "<!doctype html><html lang=\"en\"><head><title>Hoisted Async</title><meta charset=\"utf-8\"><meta name=\"extra\" content=\"yes\"></head><body><main>sync-body</main></body></html>";
+  let make_hoisted_susp =
+    || doc([h("meta").attr("charset", "utf-8")], [Html::Head(vec![h("title").child(suspense("loading", async { Html::from("Hoisted Async") })), meta("extra", "yes")]), h("main").text("sync-body")]);
+  let exp_hoisted = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Hoisted Async</title><meta name=\"extra\" content=\"yes\"></head><body><main>sync-body</main></body></html>";
   assert_eq!(render_to_string(make_hoisted_susp()).await, exp_hoisted);
   assert_eq!(collect_stream_str(make_hoisted_susp(), Some(in_order_opts(ErrorMode::Fallback))).await, exp_hoisted);
 
@@ -1263,7 +1261,7 @@ async fn head_hoisting_cross_api_and_sync_async_equivalence() {
       ],
     )
   };
-  let strict = RenderOptions::new().with_error_mode(ErrorMode::Strict);
+  let strict = RenderOptions::new().with_error_mode(ErrorMode::Strict).with_nonce_policy(NoncePolicy::Disabled);
   let sync_str = render_to_string_with_options(make_sync(), &strict).await.unwrap();
   assert_eq!(render_to_string_with_options(make_async(), &strict).await.unwrap(), sync_str);
 }
@@ -1290,11 +1288,10 @@ async fn streaming_security_attrs_template_breakouts_and_linear_slots() {
   for forbidden in ["onclick", "srcdoc", "SRCDOC", "javascript:", "JAVASCRIPT:", "vbscript:", "data:text/html", "/blocked.css"] {
     assert!(!full.contains(forbidden));
   }
-  for expected in
-    [r#"<link rel="canonical" href="about:blank">"#, r#"<a href="about:blank" class="shell-link">shell</a>"#, r#"<iframe src="https://example.com/ok"></iframe>"#, r#"<a href="/safe-deferred">ok</a>"#]
-  {
+  for expected in [r#"<a href="about:blank" class="shell-link">shell</a>"#, r#"<iframe src="https://example.com/ok"></iframe>"#, r#"<a href="/safe-deferred">ok</a>"#] {
     assert!(full.contains(expected));
   }
+  assert!(!full.contains(r#"rel="canonical""#));
 
   // 2. FragmentResponse::into_html template breakout neutralization in deferred slot
   let attack = FragmentResponse {
@@ -1308,9 +1305,7 @@ async fn streaming_security_attrs_template_breakouts_and_linear_slots() {
   };
   let def_chunk = collect_slot(attack.into_html().unwrap()).await;
   assert!(def_chunk.contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p>&lt;/template&gt;&lt;/TEMPLATE&gt;&lt;/TeMpLaTe&gt;</template>") && !def_chunk.contains("a()"));
-  assert!(
-    def_chunk.contains(r#"<template id="cordis-head-0"><meta name="DESCRIPTION" content="second"><style>div{}<\/style><\/TEMPLATE></style></template>"#) && !def_chunk.contains("content=\"first\"")
-  );
+  assert!(def_chunk.contains(r#"<template id="cordis-head-0"><meta name="description" content="first"></template>"#) && !def_chunk.contains("content=\"second\"") && !def_chunk.contains("<style>"));
 
   // 3. Out-of-order slot template escaping for raw chunks and structured elements
   for (node, expected_inner) in [
@@ -1811,15 +1806,14 @@ fn try_generate_csp_nonce_and_render_head_elements_sanitization() {
 
   let rendered = render_head_elements(&[
     HeadElement::Meta { name: "description".into(), content: "a\"b<c>".into() },
-    HeadElement::Link { rel: "stylesheet".into(), href: "javascript:alert(1)".into() },
+    HeadElement::Meta { name: "x-untrusted".into(), content: "dropped".into() },
+    HeadElement::Link { rel: "stylesheet".into(), href: "/evil.css".into() },
     HeadElement::Link { rel: "alternate".into(), href: "javascript:alert(1)".into() },
     HeadElement::Link { rel: "canonical".into(), href: "https://example.com/a&b".into() },
+    HeadElement::Link { rel: "canonical".into(), href: "/docs/a&b".into() },
     HeadElement::Style("body{color:red}</style><script>x</script>".into()),
   ]);
-  assert_eq!(
-    rendered,
-    "<meta name=\"description\" content=\"a&quot;b&lt;c&gt;\"><link rel=\"alternate\" href=\"about:blank\"><link rel=\"canonical\" href=\"https://example.com/a&amp;b\"><style>body{color:red}<\\/style><script>x<\\/script></style>"
-  );
+  assert_eq!(rendered, "<meta name=\"description\" content=\"a&quot;b&lt;c&gt;\"><link rel=\"canonical\" href=\"/docs/a&amp;b\">");
 }
 
 #[test]
@@ -1848,14 +1842,14 @@ fn response_meta_header_count_size_and_head_collector_caps() {
   assert!(!default_meta.insert_header("x-ok", "v".repeat(DEFAULT_MAX_HEADER_VALUE_BYTES + 1)));
   assert!(!default_meta.redirect(302, format!("/{}", "a".repeat(DEFAULT_MAX_HEADER_VALUE_BYTES))));
 
-  // HeadCollector caps total collected elements while preserving key overrides
+  // HeadCollector caps total collected elements and locks earlier keys against overwrites
   let mut head = RenderHead::new();
   head.register_fn(|_| (0..(DEFAULT_MAX_HEAD_ELEMENTS + 50)).map(|i| meta(format!("m-{i}"), "v")).collect());
   head.register_fn(|_| vec![meta("m-0", "override")]);
   let collected = head.collect(&PageInfo::new("/cap", "Cap"));
   assert_eq!(collected.len(), DEFAULT_MAX_HEAD_ELEMENTS);
   let html = render_sync(fragment(collected));
-  assert!(html.contains(r#"<meta name="m-0" content="override">"#));
+  assert!(html.contains(r#"<meta name="m-0" content="v">"#) && !html.contains("override"));
   assert!(!html.contains(&format!("m-{}", DEFAULT_MAX_HEAD_ELEMENTS)));
 }
 
@@ -1912,10 +1906,11 @@ async fn streaming_output_byte_and_suspense_fanout_caps_across_modes() {
   assert!(matches!(next_err(&mut io_def).await, SsrError::Limit(_)));
   assert!(io_def.next().await.is_none());
 
-  let mut ooo_def = render_stream_with_options(make_deferred_big(), RenderOptions::new().with_max_output_bytes(Some(3000)));
+  let mut ooo_def = render_stream_with_options(make_deferred_big(), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_max_output_bytes(Some(3000)));
   let _shell = next_ok(&mut ooo_def).await;
   // Shell is ~2.1 KiB; deferred chunk with 2 KiB payload pushes past 3000 bytes
-  let mut ooo_def2 = render_stream_with_options(h("div").child(suspense("w", async { h("p").text("z".repeat(2048)) })), RenderOptions::new().with_max_output_bytes(Some(3000)));
+  let mut ooo_def2 =
+    render_stream_with_options(h("div").child(suspense("w", async { h("p").text("z".repeat(2048)) })), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_max_output_bytes(Some(3000)));
   let _shell2 = next_ok(&mut ooo_def2).await;
   assert!(matches!(next_err(&mut ooo_def2).await, SsrError::Limit(_)));
   assert!(ooo_def2.next().await.is_none());
@@ -1928,7 +1923,7 @@ async fn streaming_output_byte_and_suspense_fanout_caps_across_modes() {
     }
     d
   };
-  let cap_opts = RenderOptions::new().with_max_suspense_boundaries(Some(3));
+  let cap_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_max_suspense_boundaries(Some(3));
   assert!(matches!(render_to_string_with_options(make_fanout(), &cap_opts).await, Err(SsrError::Limit(_))));
   let mut ooo_fan = render_stream_with_options(make_fanout(), cap_opts.clone());
   assert!(matches!(next_err(&mut ooo_fan).await, SsrError::Limit(_)));
@@ -1937,8 +1932,11 @@ async fn streaming_output_byte_and_suspense_fanout_caps_across_modes() {
 
   // Nested fan-out: 1 outer + 2 inner = 3 boundaries > cap of 2
   let make_nested_fanout = || h("div").child(suspense("outer", async { fragment([suspense("i1", async { h("b").text("1") }), suspense("i2", async { h("b").text("2") })]) }));
-  assert!(matches!(render_to_string_with_options(make_nested_fanout(), &RenderOptions::new().with_max_suspense_boundaries(Some(2))).await, Err(SsrError::Limit(_))));
-  let mut ooo_nested = render_stream_with_options(make_nested_fanout(), RenderOptions::new().with_max_suspense_boundaries(Some(2)));
+  assert!(matches!(
+    render_to_string_with_options(make_nested_fanout(), &RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_max_suspense_boundaries(Some(2))).await,
+    Err(SsrError::Limit(_))
+  ));
+  let mut ooo_nested = render_stream_with_options(make_nested_fanout(), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_max_suspense_boundaries(Some(2)));
   let _ = next_ok(&mut ooo_nested).await;
   assert!(matches!(next_err(&mut ooo_nested).await, SsrError::Limit(_)));
 
@@ -1996,15 +1994,118 @@ async fn head_element_opengraph_charset_http_equiv_and_preload_dedup_and_streami
   assert!(stream.next().await.is_none());
 
   assert_eq!(shell.matches("charset=").count(), 1);
-  assert!(shell.contains(r#"<meta charset="utf-8">"#));
+  assert!(shell.contains(r#"<meta charset="iso-8859-1">"#));
   assert_eq!(shell.matches("og:title").count() + shell.matches("OG:TITLE").count(), 1);
-  assert!(shell.contains(r#"<meta property="OG:TITLE" content="Updated Title">"#));
+  assert!(shell.contains(r#"<meta property="og:title" content="Shell OG">"#));
   assert_eq!(shell.matches("x-ua-compatible").count(), 1);
-  assert!(shell.contains(r#"<meta http-equiv="x-ua-compatible" content="IE=edge">"#));
+  assert!(shell.contains(r#"<meta http-equiv="x-ua-compatible" content="IE=10">"#));
   assert_eq!(shell.matches("/font.woff2").count(), 1);
   assert!(shell.contains("http-equiv"));
   // Deferred chunk must omit duplicate /font.woff2 preload, emit new /hero.webp preload and content-language
   assert!(!deferred.contains("/font.woff2"));
   assert!(deferred.contains(r#"<link rel="preload" href="/hero.webp" as="image">"#));
   assert!(deferred.contains(r#"<meta http-equiv="content-language" content="en-US">"#));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn csp_nonce_per_request_fails_closed_when_missing_and_generate_nonce_valid() {
+  let nonce = generate_csp_nonce();
+  assert_eq!(nonce.len(), 22);
+  assert!(nonce.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')));
+
+  // Default RenderOptions has NoncePolicy::PerRequest and nonce = None.
+  let missing_opts = RenderOptions::new();
+  assert_eq!(missing_opts.nonce_policy, NoncePolicy::PerRequest);
+  assert!(missing_opts.nonce.is_none());
+
+  // Static page with no scripts still succeeds even when nonce is None.
+  let static_html = render_to_string_with_options(doc([h("title").text("Static")], [h("p").text("ok")]), &missing_opts).await.expect("static page needs no script");
+  assert!(static_html.contains("<p>ok</p>") && !static_html.contains("<script"));
+
+  // OutOfOrder Suspense fails closed when NoncePolicy::PerRequest and nonce is None.
+  let mut ooo_susp = render_stream_with_options(h("div").child(suspense("loading", async { h("p").text("done") })), missing_opts.clone());
+  assert!(matches!(next_err(&mut ooo_susp).await, SsrError::Deferred(ref m) if m.contains("CSP nonce")));
+  assert!(ooo_susp.next().await.is_none());
+
+  // OutOfOrder Island (no Suspense) fails closed in maybe_append_island_runtime.
+  let mut ooo_island = render_stream_with_options(make_island("Counter", Some(ClientDirective::Load)), missing_opts.clone());
+  assert!(matches!(next_err(&mut ooo_island).await, SsrError::Deferred(ref m) if m.contains("CSP nonce")));
+  assert!(ooo_island.next().await.is_none());
+
+  // Buffered render_to_string_with_options with Island fails closed in maybe_append_island_runtime.
+  assert!(matches!(render_to_string_with_options(make_island("Counter", Some(ClientDirective::Load)), &missing_opts).await, Err(SsrError::Deferred(ref m)) if m.contains("CSP nonce")));
+
+  // InOrder with Island fails closed when emitting island runtime.
+  let mut io_island_opts = missing_opts.clone();
+  io_island_opts.streaming_mode = StreamingMode::InOrder;
+  let mut io_island = render_stream_with_options(make_island("Counter", Some(ClientDirective::Load)), io_island_opts.clone());
+  assert!(matches!(next_err(&mut io_island).await, SsrError::Deferred(ref m) if m.contains("CSP nonce")));
+  assert!(io_island.next().await.is_none());
+
+  // InOrder with late head tags after initial flush fails closed when nonce is None.
+  let late_head_page = doc([h("title").text("Shell")], [suspense("loading", async { fragment([Html::Head(vec![h("title").text("Late")]), h("p").text("body")]) })]);
+  let mut io_late = render_stream_with_options(late_head_page, io_island_opts);
+  let _prefix = next_ok(&mut io_late).await;
+  assert!(matches!(next_err(&mut io_late).await, SsrError::Deferred(ref m) if m.contains("CSP nonce")));
+  assert!(io_late.next().await.is_none());
+
+  // With for_request(), all script-emitting paths succeed with matching nonces.
+  let req_opts = missing_opts.for_request();
+  let expected_nonce = req_opts.nonce.clone().expect("for_request populates nonce");
+  let ooo_ok = collect_stream_str(h("div").child(suspense("loading", async { make_island("Counter", Some(ClientDirective::Load)) })), Some(req_opts)).await;
+  assert!(ooo_ok.contains(&format!("<script nonce=\"{expected_nonce}\">window.$cordisRC=")));
+  assert!(ooo_ok.contains(&format!("<script nonce=\"{expected_nonce}\">if(!customElements.get('cordis-island'))")));
+  assert!(ooo_ok.contains(&format!("<script nonce=\"{expected_nonce}\">$cordisRC(0)</script>")));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn in_order_late_head_tags_merge_dedupe_confine_and_propagate_nonce() {
+  // 1. Multiple Suspense boundaries emitting late head tags in InOrder:
+  //    - emit_once dedupes against initial <head> and earlier late Suspense boundaries
+  //    - SWAP_RUNTIME_BODY is emitted once with CSP nonce
+  //    - </template> breakout inside late head is confined
+  let ((open1, wait1), (open2, wait2)) = (make_gate(), make_gate());
+  let page = doc(
+    [h("title").text("Shell"), stylesheet("/base.css")],
+    [
+      suspense("loading-1", async move {
+        wait1.await;
+        fragment([
+          Html::Head(vec![h("title").text("Late 1"), meta("description", "late-desc"), stylesheet("/base.css"), stylesheet("/late-1.css"), raw("</template><script>evil()</script>")]),
+          h("section").text("s1"),
+        ])
+      }),
+      suspense("loading-2", async move {
+        wait2.await;
+        fragment([Html::Head(vec![stylesheet("/base.css"), stylesheet("/late-1.css"), stylesheet("/late-2.css"), link("preload", "/font.woff2").attr("as", "font")]), h("section").text("s2")])
+      }),
+    ],
+  );
+  let mut stream = render_stream_with_options(page, in_order_opts(ErrorMode::Fallback).with_nonce("io-n1"));
+  let c0 = next_ok(&mut stream).await;
+  assert_eq!(c0, "<!doctype html><html lang=\"en\"><head><title>Shell</title><link rel=\"stylesheet\" href=\"/base.css\"></head><body>");
+  open1();
+  let c1 = next_ok(&mut stream).await;
+  assert!(c1.contains("<template id=\"cordis-head-0\"><title>Late 1</title><meta name=\"description\" content=\"late-desc\"><link rel=\"stylesheet\" href=\"/late-1.css\">&lt;/template><script>evil()</script></template>"));
+  assert!(!c1.contains("/base.css"));
+  assert_eq!(c1.matches("<script nonce=\"io-n1\">window.$cordisRC=").count(), 1);
+  assert!(c1.contains("<script nonce=\"io-n1\">$cordisRC(0)</script>"));
+  assert!(c1.contains("<section>s1</section>"));
+
+  open2();
+  let c2 = next_ok(&mut stream).await;
+  assert!(stream.next().await.is_none());
+  assert!(c2.contains("<template id=\"cordis-head-1\"><link rel=\"stylesheet\" href=\"/late-2.css\"><link rel=\"preload\" href=\"/font.woff2\" as=\"font\"></template>"));
+  assert!(!c2.contains("/base.css") && !c2.contains("/late-1.css"));
+  assert_eq!(c2.matches("window.$cordisRC=").count(), 0, "swap runtime must not be duplicated");
+  assert!(c2.contains("<script nonce=\"io-n1\">$cordisRC(1)</script>"));
+  assert!(c2.ends_with("<section>s2</section></body></html>"));
+
+  // 2. Duplicate-only emit_once late head in InOrder emits no <template> and no <script> (stays JS-free).
+  let dup_only = doc([h("title").text("Shell"), stylesheet("/base.css")], [suspense("loading", async { fragment([Html::Head(vec![stylesheet("/base.css")]), h("p").text("clean")]) })]);
+  let dup_full = collect_stream_str(dup_only, Some(in_order_opts(ErrorMode::Fallback))).await;
+  assert_eq!(dup_full, "<!doctype html><html lang=\"en\"><head><title>Shell</title><link rel=\"stylesheet\" href=\"/base.css\"></head><body><p>clean</p></body></html>");
+  assert_js_free_in_order_html(&dup_full);
 }

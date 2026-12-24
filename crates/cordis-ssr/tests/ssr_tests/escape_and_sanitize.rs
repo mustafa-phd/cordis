@@ -60,10 +60,9 @@ fn escape_text_attr_style_and_script_json_zero_alloc_and_breakout_protection() {
     assert!(!escaped_json.contains(forbidden));
   }
 
-  let rendered = render_sync(
-    h("script").attr("id", "cordis-state").attr("type", "application/json").child(raw(escape_script_json("{\"user\":\"alice\",\"bio\":\"</script><!-- & >\u{2028}\u{2029}\"}").into_owned())),
-  );
-  assert!(rendered.starts_with("<script id=\"cordis-state\" type=\"application/json\">") && rendered.ends_with("</script>") && !rendered.contains("<@/script>"));
+  let rendered =
+    render_sync(h("script").attr("id", "app-state").attr("type", "application/json").child(raw(escape_script_json("{\"user\":\"alice\",\"bio\":\"</script><!-- & >\u{2028}\u{2029}\"}").into_owned())));
+  assert!(rendered.starts_with("<script id=\"app-state\" type=\"application/json\">") && rendered.ends_with("</script>") && !rendered.contains("<@/script>"));
   assert!(rendered.contains(r"\u003c/script\u003e\u003c!-- \u0026 \u003e\u2028\u2029"));
   assert_eq!(
     render_sync(h("script").attr("id", "raw-state").attr("type", "application/json").child(raw(escape_script_json("{\"a\":\"<b>&</b>\"}").into_owned()))),
@@ -715,7 +714,7 @@ fn html_node_allowlist_drops_forbidden_tags_and_neutralizes_urls() {
     )
   );
   assert_eq!(render_sync(HeadElement::Link { rel: "stylesheet".to_owned(), href: "//evil.com/style.css".to_owned() }.into_html()), "");
-  assert_eq!(render_sync(HeadElement::Link { rel: "canonical".to_owned(), href: "//evil.com/page".to_owned() }.into_html()), r#"<link rel="canonical" href="about:blank">"#);
+  assert_eq!(render_sync(HeadElement::Link { rel: "canonical".to_owned(), href: "//evil.com/page".to_owned() }.into_html()), "");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -966,9 +965,18 @@ fn html_node_blocks_dom_clobbering_ids_and_data_cordis_attrs() {
     "cordis-s-0", "cordis-c-1", "cordis-head-2", "cordis-live", "CORDIS-S-99", "  cordis-live  ", "$cordisRC", "$cordisIslands", "cordis", "window", "DOCUMENT", "location", "currentScript",
     "__proto__", "constructor", "prototype", "toString", "", "   ",
   ] {
+    assert!(is_blocked_fragment_id(blocked_id), "helper must block {blocked_id:?}");
     let node = HtmlNode::element("div").attr("id", blocked_id).attr("class", "kept").child("hi");
-    assert_eq!(render_sync(node.into_html()), r#"<div class="kept">hi</div>"#, "id {blocked_id:?} must be blocked");
+    assert_eq!(render_sync(node.into_html()), r#"<div class="kept">hi</div>"#, "HtmlNode id {blocked_id:?} must be blocked");
+    let elem = h("div").attr("id", blocked_id).attr("ID", blocked_id).attr("class", "kept").text("hi");
+    assert_eq!(render_sync(elem), r#"<div class="kept">hi</div>"#, "Html::Element id {blocked_id:?} must be blocked");
   }
+  assert!(!is_blocked_fragment_id("safe-section"));
+
+  for reserved in ["data-cordis", "data-cordis-s", "DATA-CORDIS-ISLAND", "data-cordis-client", "data-cordis-props", "data-cordisx"] {
+    assert!(is_reserved_cordis_attr(reserved), "helper must block {reserved:?}");
+  }
+  assert!(!is_reserved_cordis_attr("data-safe"));
 
   let reserved_data = HtmlNode::element("section")
     .attr("id", "safe-section")
@@ -977,16 +985,27 @@ fn html_node_blocks_dom_clobbering_ids_and_data_cordis_attrs() {
     .attr("data-cordis-client", "load")
     .attr("data-cordis-props", "AAAA")
     .attr("data-cordis", "1")
+    .attr("data-cordisx", "1")
     .attr("data-safe", "ok")
     .attr("aria-label", "Region")
     .child("body");
   assert_eq!(render_sync(reserved_data.into_html()), r#"<section id="safe-section" data-safe="ok" aria-label="Region">body</section>"#);
+
+  let elem_reserved = h("section")
+    .attr("id", "safe-section")
+    .attr("data-cordis-s", "0")
+    .attr("DATA-CORDIS-ISLAND", "Evil")
+    .attr("data-cordis-props", "AAAA")
+    .attr("data-cordis", "1")
+    .attr("data-safe", "ok")
+    .text("body");
+  assert_eq!(render_sync(elem_reserved), r#"<section id="safe-section" data-safe="ok">body</section>"#);
 }
 
 #[test]
 fn head_element_link_rel_allowlist_and_new_metadata_variants() {
   for disallowed_rel in ["stylesheet", "STYLESHEET", "import", "modulepreload", "preload", "prefetch", "manifest", "canonical stylesheet", "evil", ""] {
-    let el = HeadElement::Link { rel: disallowed_rel.into(), href: "https://example.com/a".into() };
+    let el = HeadElement::Link { rel: disallowed_rel.into(), href: "/assets/a".into() };
     assert_eq!(render_sync(el.clone().into_html()), "", "rel {disallowed_rel:?} must be blocked in IntoHtml");
     assert_eq!(render_head_elements(&[el]), "", "rel {disallowed_rel:?} must be blocked in render_head_elements");
   }
@@ -1005,38 +1024,57 @@ fn head_element_link_rel_allowlist_and_new_metadata_variants() {
     ("dns-prefetch", "dns-prefetch"),
     ("preconnect", "preconnect"),
   ] {
-    let el = HeadElement::Link { rel: rel.into(), href: "https://example.com/x".into() };
-    let expected = format!(r#"<link rel="{canonical}" href="https://example.com/x">"#);
+    let el = HeadElement::Link { rel: rel.into(), href: "/docs/x".into() };
+    let expected = format!(r#"<link rel="{canonical}" href="/docs/x">"#);
     assert_eq!(render_sync(el.clone().into_html()), expected);
     assert_eq!(render_head_elements(&[el]), expected);
   }
 
-  // OpenGraph PropertyMeta, Charset, HttpEquiv, and Preload validation & rendering
+  // OpenGraph PropertyMeta, safe SEO Meta, Charset, HttpEquiv, and same-origin Preload validation & rendering
   let valid_els = vec![
-    HeadElement::PropertyMeta { property: "og:title".into(), content: "Cordis <SSR>".into() },
+    HeadElement::Meta { name: "DESCRIPTION".into(), content: "Safe <desc>".into() },
+    HeadElement::Meta { name: "twitter:card".into(), content: "summary".into() },
+    HeadElement::PropertyMeta { property: "OG:TITLE".into(), content: "Cordis <SSR>".into() },
     HeadElement::Charset("UTF-8".into()),
     HeadElement::HttpEquiv { http_equiv: "X-UA-Compatible".into(), content: "IE=edge".into() },
     HeadElement::HttpEquiv { http_equiv: "content-language".into(), content: "en".into() },
     HeadElement::Preload { href: "/fonts/inter.woff2".into(), as_type: "FONT".into(), crossorigin: Some("ANONYMOUS".into()) },
     HeadElement::Preload { href: "/hero.webp".into(), as_type: "image".into(), crossorigin: None },
-    HeadElement::Preload { href: "javascript:alert(1)".into(), as_type: "style".into(), crossorigin: Some("".into()) },
+    HeadElement::Preload { href: "/app.css".into(), as_type: "style".into(), crossorigin: Some("".into()) },
   ];
   let expected_valid = concat!(
-    r#"<meta property="og:title" content="Cordis &lt;SSR&gt;">"#, r#"<meta charset="utf-8">"#, r#"<meta http-equiv="x-ua-compatible" content="IE=edge">"#,
-    r#"<meta http-equiv="content-language" content="en">"#, r#"<link rel="preload" href="/fonts/inter.woff2" as="font" crossorigin="anonymous">"#,
-    r#"<link rel="preload" href="/hero.webp" as="image">"#, r#"<link rel="preload" href="about:blank" as="style" crossorigin="">"#,
+    r#"<meta name="description" content="Safe &lt;desc&gt;">"#, r#"<meta name="twitter:card" content="summary">"#, r#"<meta property="og:title" content="Cordis &lt;SSR&gt;">"#,
+    r#"<meta charset="utf-8">"#, r#"<meta http-equiv="x-ua-compatible" content="IE=edge">"#, r#"<meta http-equiv="content-language" content="en">"#,
+    r#"<link rel="preload" href="/fonts/inter.woff2" as="font" crossorigin="anonymous">"#, r#"<link rel="preload" href="/hero.webp" as="image">"#,
+    r#"<link rel="preload" href="/app.css" as="style" crossorigin="">"#,
   );
   assert_eq!(render_head_elements(&valid_els), expected_valid);
   assert_eq!(render_sync(fragment(valid_els.into_iter().map(IntoHtml::into_html))), expected_valid);
 
+  // Fail-closed: Style, non-allowlisted Meta/PropertyMeta, cross-origin/protocol-relative/unsafe Link & Preload URLs are dropped
   let blocked_els = vec![
+    HeadElement::Style("body{color:red}".into()),
+    HeadElement::Meta { name: "viewport".into(), content: "width=1".into() },
+    HeadElement::Meta { name: "referrer".into(), content: "unsafe-url".into() },
+    HeadElement::Meta { name: "x-custom".into(), content: "blocked".into() },
     HeadElement::PropertyMeta { property: "   ".into(), content: "x".into() },
+    HeadElement::PropertyMeta { property: "fb:app_id".into(), content: "123".into() },
+    HeadElement::Link { rel: "canonical".into(), href: "https://example.com/x".into() },
+    HeadElement::Link { rel: "canonical".into(), href: "http://example.com/x".into() },
+    HeadElement::Link { rel: "canonical".into(), href: "//evil.com/x".into() },
+    HeadElement::Link { rel: "canonical".into(), href: "/\\evil.com/x".into() },
+    HeadElement::Link { rel: "canonical".into(), href: "javascript:alert(1)".into() },
+    HeadElement::Link { rel: "canonical".into(), href: "relative/no-slash".into() },
+    HeadElement::Link { rel: "canonical".into(), href: "/bad path".into() },
     HeadElement::Charset("utf-7".into()),
     HeadElement::Charset("utf-16".into()),
     HeadElement::HttpEquiv { http_equiv: "refresh".into(), content: "0;url=https://evil.test".into() },
     HeadElement::HttpEquiv { http_equiv: "Set-Cookie".into(), content: "a=1".into() },
     HeadElement::HttpEquiv { http_equiv: "Content-Security-Policy".into(), content: "default-src *".into() },
     HeadElement::HttpEquiv { http_equiv: "content-type".into(), content: "text/html; charset=utf-7".into() },
+    HeadElement::Preload { href: "https://cdn.example.com/f.woff2".into(), as_type: "font".into(), crossorigin: None },
+    HeadElement::Preload { href: "//evil.com/f.woff2".into(), as_type: "font".into(), crossorigin: None },
+    HeadElement::Preload { href: "javascript:alert(1)".into(), as_type: "style".into(), crossorigin: Some("".into()) },
     HeadElement::Preload { href: "/evil.js".into(), as_type: "script".into(), crossorigin: None },
     HeadElement::Preload { href: "/doc.html".into(), as_type: "document".into(), crossorigin: None },
     HeadElement::Preload { href: "/f.woff2".into(), as_type: "font".into(), crossorigin: Some("evil".into()) },
