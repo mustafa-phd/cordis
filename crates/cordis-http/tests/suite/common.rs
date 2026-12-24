@@ -8,8 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use bytes::Bytes;
 use cordis_core::Context;
-use cordis_http::{FetchInit, Http, HttpConfig, HttpError, HttpErrorCode, HttpTransport, NtexHttpTransport, NtexTransportConfig, ProxyConfig, RedirectMode, SSRF_BLOCKED_PREFIX};
+use cordis_http::{
+  FetchInit, Http, HttpConfig, HttpError, HttpErrorCode, HttpTransport, NtexHttpTransport, NtexTransportConfig, ProxyConfig, RedirectMode, RequestConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -71,6 +74,25 @@ pub fn single_worker_proxy_http(proxy_port: u16) -> (Context, Http) {
   single_worker_http(HttpConfig::default().with_proxy(ProxyConfig::http(format!("http://127.0.0.1:{proxy_port}"))))
 }
 
+pub fn proxy_http(proxy_url: String) -> (Context, Http) {
+  http_client(HttpConfig::default().with_proxy(ProxyConfig::http(proxy_url)))
+}
+
+pub fn single_worker_dns_http(cfg: HttpConfig, dns_cache: SsrfDnsCache) -> (Context, Http) {
+  http_with_ntex(cfg, NtexTransportConfig::new().workers(1).dns_cache(dns_cache))
+}
+
+pub fn http_with_workers(workers: usize) -> (Context, Arc<NtexHttpTransport>, Http) {
+  let ctx = Context::new();
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(workers)).unwrap());
+  let http = Http::register_with_transport(&ctx, HttpConfig::default(), Arc::clone(&transport) as Arc<dyn HttpTransport>).unwrap();
+  (ctx, transport, http)
+}
+
+pub fn req_with_config(cfg: HttpConfig) -> RequestConfig {
+  RequestConfig { config: cfg, ..RequestConfig::new() }
+}
+
 pub fn direct_fetch_init(pinned_addrs: Option<Vec<SocketAddr>>, block_private_ips: bool, allow_loopback: bool, keep_alive: Option<bool>) -> FetchInit {
   make_fetch_init(|init| {
     init.method = "GET".to_owned();
@@ -86,6 +108,14 @@ pub fn direct_fetch_init(pinned_addrs: Option<Vec<SocketAddr>>, block_private_ip
 
 pub async fn get_text(http: &Http, url: &str) -> String {
   http.get(url).send().await.unwrap().text().await.unwrap()
+}
+
+pub async fn get_bytes(http: &Http, url: &str) -> Bytes {
+  http.get(url).send().await.unwrap().bytes().await.unwrap()
+}
+
+pub async fn req_text(http: &Http, url: &str, cfg: RequestConfig) -> String {
+  http.request(url, cfg).await.unwrap().text().await.unwrap()
 }
 
 pub async fn fetch_text(transport: &NtexHttpTransport, url: Url, init: FetchInit) -> String {
@@ -291,10 +321,53 @@ pub async fn write_http_ok_plain(sock: &mut TcpStream, body: &[u8]) -> io::Resul
 }
 
 pub async fn spawn_ok_server(body: &'static [u8]) -> TestServer {
-  spawn_raw_server(move |mut sock| async move {
-    let mut leftover = Vec::new();
-    if read_http_request(&mut sock, &mut leftover).await.is_some() {
-      let _ = write_http_ok(&mut sock, body, false).await;
+  spawn_one_req_server(move |mut sock, _, _, _| async move {
+    let _ = write_http_ok(&mut sock, body, false).await;
+  })
+  .await
+}
+
+pub async fn spawn_one_req_server<F, Fut>(handler: F) -> TestServer
+where
+  F: Fn(TcpStream, String, Vec<(String, String)>, Vec<u8>) -> Fut + Send + Sync + 'static,
+  Fut: Future<Output = ()> + Send + 'static,
+{
+  let handler = Arc::new(handler);
+  spawn_raw_server(move |mut sock| {
+    let handler = Arc::clone(&handler);
+    async move {
+      let mut leftover = Vec::new();
+      if let Some((req_line, headers, body)) = read_http_request(&mut sock, &mut leftover).await {
+        handler(sock, req_line, headers, body).await;
+      }
+    }
+  })
+  .await
+}
+
+pub async fn spawn_raw_wire_server(wire: &'static [u8]) -> TestServer {
+  spawn_one_req_server(move |mut sock, _, _, _| async move {
+    let _ = sock.write_all(wire).await;
+    let _ = sock.flush().await;
+  })
+  .await
+}
+
+pub async fn spawn_wire_router<F>(route: F) -> TestServer
+where
+  F: Fn(&str) -> &'static [u8] + Send + Sync + 'static,
+{
+  let route = Arc::new(route);
+  spawn_raw_server(move |mut sock| {
+    let route = Arc::clone(&route);
+    async move {
+      let mut leftover = Vec::new();
+      while let Some((req_line, _)) = read_http_head(&mut sock, &mut leftover).await {
+        if sock.write_all(route(&req_line)).await.is_err() {
+          break;
+        }
+        let _ = sock.flush().await;
+      }
     }
   })
   .await
@@ -666,15 +739,38 @@ ZGGyWlGPqq3huRao+GLp4V8oGQncCdXzTaDM7qwFOTwIHfjRm4KtKD+3
     PrivateKeyDer::from_pem_reader(&mut Cursor::new(pem.as_bytes())).unwrap()
   }
 
-  pub fn build_default_tls_server_config() -> Arc<ServerConfig> {
-    let mut cfg = ServerConfig::builder_with_provider(pq_crypto_provider(false))
-      .with_safe_default_protocol_versions()
-      .unwrap()
-      .with_no_client_auth()
-      .with_single_cert(pem_certs(TEST_SERVER_CERT_PEM), pem_key(TEST_SERVER_KEY_PEM))
-      .unwrap();
+  pub fn build_tls_server_config(
+    provider: Arc<rustls::crypto::CryptoProvider>, versions: &[&'static rustls::SupportedProtocolVersion], server_cert_pem: &str, server_key_pem: &str, client_ca_pem: Option<&str>,
+  ) -> Arc<ServerConfig> {
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider)).with_protocol_versions(versions).unwrap();
+    let (certs, key) = (pem_certs(server_cert_pem), pem_key(server_key_pem));
+    let mut cfg = if let Some(ca_pem) = client_ca_pem {
+      let mut client_roots = rustls::RootCertStore::empty();
+      for cert in pem_certs(ca_pem) {
+        client_roots.add(cert).unwrap();
+      }
+      let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider).build().expect("build mTLS client verifier");
+      builder.with_client_cert_verifier(verifier).with_single_cert(certs, key).unwrap()
+    } else {
+      builder.with_no_client_auth().with_single_cert(certs, key).unwrap()
+    };
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(cfg)
+  }
+
+  pub fn build_default_tls_server_config() -> Arc<ServerConfig> {
+    build_tls_server_config(pq_crypto_provider(false), rustls::DEFAULT_VERSIONS, TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM, None)
+  }
+
+  pub fn read_tls_request_head(stream: &mut impl std::io::Read) -> Option<Vec<u8>> {
+    let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+      match stream.read(&mut tmp) {
+        Ok(0) | Err(_) => return None,
+        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+      }
+    }
+    Some(buf)
   }
 
   pub fn test_tls_config() -> cordis_http::HttpTlsConfig {
@@ -759,4 +855,37 @@ pub async fn tls_cache_read_guard() -> TlsCacheGuard {
 #[cfg(not(feature = "tls"))]
 pub fn tls_cache_read_guard_blocking() -> TlsCacheGuard {
   TlsCacheGuard
+}
+
+macro_rules! tls_test {
+  ($( $( #[$meta:meta] )* async fn $name:ident() $body:block )+) => {
+    $(
+      $( #[$meta] )*
+      #[tokio::test]
+      async fn $name() {
+        let _tls_guard = crate::common::tls_cache_read_guard().await;
+        $body
+      }
+    )+
+  };
+  (current_thread; $( $( #[$meta:meta] )* async fn $name:ident() $body:block )+) => {
+    $(
+      $( #[$meta] )*
+      #[tokio::test(flavor = "current_thread")]
+      async fn $name() {
+        let _tls_guard = crate::common::tls_cache_read_guard().await;
+        $body
+      }
+    )+
+  };
+  (write; $( $( #[$meta:meta] )* async fn $name:ident() $body:block )+) => {
+    $(
+      $( #[$meta] )*
+      #[tokio::test]
+      async fn $name() {
+        let _tls_guard = crate::common::tls_cache_write_guard().await;
+        $body
+      }
+    )+
+  };
 }
