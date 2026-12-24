@@ -4191,6 +4191,117 @@ mod middleware_and_security {
     assert_eq!((direct.status, direct.into_text().await.unwrap().as_str()), (202, "standalone"));
   }
 
+  #[tokio::test]
+  async fn typed_handler_unit_and_unit_tuples_finalize_empty_without_404_fallback() {
+    use cordis_server::{HttpError, IntoResponse, Response, StatusCode, typed_handler};
+
+    let (ctx, srv) = in_mem(ServerConfig::default());
+    srv.get(&ctx, "/unit", typed_handler(|_| async {}), RouteOptions::new()).unwrap();
+    srv.get(&ctx, "/status-u16-unit", typed_handler(|_| async { (204u16, ()) }), RouteOptions::new()).unwrap();
+    srv.get(&ctx, "/status-code-unit", typed_handler(|_| async { (StatusCode::ACCEPTED, ()) }), RouteOptions::new()).unwrap();
+    srv.get(&ctx, "/headers-unit", typed_handler(|_| async { (crate::common::hdrs(&[("x-unit", "kept"), ("x-trace", "abc")]), ()) }), RouteOptions::new()).unwrap();
+    srv.get(&ctx, "/headers-status-unit", typed_handler(|_| async { (crate::common::hdrs(&[("x-combo", "yes")]), (204u16, ())) }), RouteOptions::new()).unwrap();
+    srv.get(&ctx, "/result-ok-unit", typed_handler(|_| async { Ok::<(), ServerError>(()) }), RouteOptions::new()).unwrap();
+    srv.get(&ctx, "/result-err-unit", typed_handler(|_| async { Err::<(), ServerError>(HttpError::new(409, Some("conflict")).into()) }), RouteOptions::new()).unwrap();
+
+    let r_unit = srv.inject(Request::get("/unit")).await;
+    assert_eq!((r_unit.status, r_unit.bytes().await.unwrap().is_empty()), (200, true));
+
+    let r_u16 = srv.inject(Request::get("/status-u16-unit")).await;
+    assert_eq!((r_u16.status, r_u16.bytes().await.unwrap().is_empty()), (204, true));
+
+    let r_sc = srv.inject(Request::get("/status-code-unit")).await;
+    assert_eq!((r_sc.status, r_sc.bytes().await.unwrap().is_empty()), (202, true));
+
+    let r_hdr = srv.inject(Request::get("/headers-unit")).await;
+    assert_eq!((r_hdr.status, r_hdr.headers.get("x-unit"), r_hdr.headers.get("x-trace")), (200, Some("kept"), Some("abc")));
+    assert!(r_hdr.bytes().await.unwrap().is_empty());
+
+    let r_combo = srv.inject(Request::get("/headers-status-unit")).await;
+    assert_eq!((r_combo.status, r_combo.headers.get("x-combo")), (204, Some("yes")));
+    assert!(r_combo.bytes().await.unwrap().is_empty());
+
+    let r_ok = srv.inject(Request::get("/result-ok-unit")).await;
+    assert_eq!((r_ok.status, r_ok.bytes().await.unwrap().is_empty()), (200, true));
+
+    let r_err = srv.inject(Request::get("/result-err-unit")).await;
+    assert_eq!(r_err.status, 409);
+
+    // Direct Response::send(()) preserves status, custom status_text, and headers when unfinalized,
+    // and does not overwrite an already-finalized body.
+    let res = Response::new();
+    res.status(202).set_status_text("Custom Accepted").set_header("x-keep", "1");
+    res.send(()).unwrap();
+    assert!(res.is_finalized());
+    let data = res.finalize();
+    assert_eq!((data.status, data.status_text.as_deref(), data.headers.get("x-keep")), (202, Some("Custom Accepted"), Some("1")));
+    assert!(data.bytes().await.unwrap().is_empty());
+
+    let already = Response::new();
+    already.status(201).text("preserved");
+    ().into_response(&already).unwrap();
+    let already_data = already.finalize();
+    assert_eq!((already_data.status, already_data.into_text().await.unwrap().as_str()), (201, "preserved"));
+  }
+
+  #[tokio::test]
+  async fn status_tuple_into_response_overrides_inner_status_and_propagates_errors() {
+    use cordis_server::{HttpError, HttpResponseData, IntoResponse, Json, Response, StatusCode, typed_handler};
+
+    struct FailingSerialize;
+    impl serde::Serialize for FailingSerialize {
+      fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("forced serialization failure"))
+      }
+    }
+
+    let (ctx, srv) = in_mem(ServerConfig::default());
+    srv
+      .get(
+        &ctx,
+        "/u16-over-data",
+        typed_handler(|_| async {
+          let mut inner = HttpResponseData::text(200, "ok").with_header("x-inner", "1");
+          inner.status_text = Some("Stale OK".into());
+          (201u16, inner)
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+    srv.get(&ctx, "/sc-over-data", typed_handler(|_| async { (StatusCode::ACCEPTED, HttpResponseData::new(200, "ok").with_header("x-inner", "2")) }), RouteOptions::new()).unwrap();
+    srv.get(&ctx, "/nested-u16", typed_handler(|_| async { (201u16, (202u16, HttpResponseData::text(200, "nested"))) }), RouteOptions::new()).unwrap();
+    srv.get(&ctx, "/nested-sc", typed_handler(|_| async { (StatusCode::CREATED, (202u16, "nested-text")) }), RouteOptions::new()).unwrap();
+    srv.get(&ctx, "/u16-inner-err", typed_handler(|_| async { (201u16, Err::<HttpResponseData, ServerError>(HttpError::new(422, Some("unprocessable")).into())) }), RouteOptions::new()).unwrap();
+
+    let r1 = srv.inject(Request::get("/u16-over-data")).await;
+    assert_eq!((r1.status, r1.status_text.as_deref(), r1.headers.get("x-inner"), r1.headers.get("content-type")), (201, None, Some("1"), Some("text/plain; charset=utf-8")));
+    assert_eq!(r1.into_text().await.unwrap(), "ok");
+
+    let r2 = srv.inject(Request::get("/sc-over-data")).await;
+    assert_eq!((r2.status, r2.headers.get("x-inner")), (202, Some("2")));
+    assert_eq!(r2.into_text().await.unwrap(), "ok");
+
+    let r3 = srv.inject(Request::get("/nested-u16")).await;
+    assert_eq!((r3.status, r3.into_text().await.unwrap().as_str()), (201, "nested"));
+
+    let r4 = srv.inject(Request::get("/nested-sc")).await;
+    assert_eq!((r4.status, r4.into_text().await.unwrap().as_str()), (201, "nested-text"));
+
+    let r5 = srv.inject(Request::get("/u16-inner-err")).await;
+    assert_eq!(r5.status, 422);
+
+    // When inner IntoResponse fails, outer status tuple must short-circuit without mutating Response status.
+    let res_u16 = Response::new();
+    res_u16.status(418);
+    assert!((201u16, Json(FailingSerialize)).into_response(&res_u16).is_err());
+    assert_eq!((res_u16.status_code(), res_u16.is_finalized()), (418, false));
+
+    let res_sc = Response::new();
+    res_sc.status(418);
+    assert!((StatusCode::ACCEPTED, Json(FailingSerialize)).into_response(&res_sc).is_err());
+    assert_eq!((res_sc.status_code(), res_sc.is_finalized()), (418, false));
+  }
+
   async fn read_keep_alive_response(stream: &mut tokio::net::TcpStream) -> (u16, Vec<u8>) {
     let mut raw = Vec::new();
     let mut buf = [0u8; 1024];
