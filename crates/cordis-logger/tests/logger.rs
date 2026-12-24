@@ -241,6 +241,46 @@ fn formatting_sanitization_typed_values_and_postcard_bounds() {
   let mut trailing = encoded.clone();
   trailing.push(0xAA);
   assert_eq!(Message::from_postcard(&trailing), Err(PostcardDecodeError::TrailingBytes { count: 1 }));
+
+  // Timestamp boundaries, integer extremes, ANSI timestamps/badges, and ASCII/Unicode sanitization edge cases.
+  let edge_msg = Message {
+    sn: 1,
+    ts: 86_399_999,
+    name: Arc::from("café"),
+    kind: LoggerType::Trace,
+    level: LoggerLevel::Trace.as_u8(),
+    args: vec![
+      LogValue::Int(i64::MIN),
+      LogValue::Int(i64::MAX),
+      LogValue::Int(0),
+      LogValue::Uint(0),
+      LogValue::Uint(u64::MAX),
+      LogValue::Bool(false),
+      LogValue::Null,
+      LogValue::from("日本語"),
+      LogValue::from("a\tb"),
+      LogValue::from("a\"b\\c\x00\x0b\x0c\x7f"),
+      LogValue::from("a\u{00A0}b"),
+      LogValue::from("日本語\u{202E}x"),
+    ],
+    bindings: Bindings::default(),
+  };
+  let edge_rendered = render_pretty(&edge_msg);
+  assert_eq!(
+    edge_rendered,
+    "23:59:59.999 [T] café -9223372036854775808 9223372036854775807 0 0 18446744073709551615 false null 日本語 \"a\tb\" \"a\\\"b\\\\c\\u{0000}\\u{000b}\\u{000c}\\u{007f}\" \"a\u{00A0}b\" \"日本語\\u{202e}x\""
+  );
+  let ansi_edge = render_pretty_with(&edge_msg, true, true);
+  assert!(ansi_edge.starts_with("\x1b[2m23:59:59.999\x1b[0m \x1b[90m[T]\x1b[0m café "));
+  let zero_ts = make_msg(1, 0, "z", LoggerType::Error, "ok");
+  assert_eq!(render_pretty(&zero_ts), "00:00:00.000 [E] z ok");
+
+  // Single non-default target in ExporterConfig must fall back for unmatched names, and empty-target LogLevelFilter must resolve directly.
+  let simple_filter = LogLevelFilter::parse("warn").unwrap();
+  assert_eq!(simple_filter.effective_level("a:b:c:d"), Some(LoggerLevel::Warn.as_u8()));
+  let single_target_cfg = ExporterConfig { levels: Some(HashMap::from([("app".into(), LoggerLevel::Trace.as_u8())])), ..ExporterConfig::default() };
+  assert_eq!(single_target_cfg.effective_level("app:http", Some(LoggerLevel::Error.as_u8())), LoggerLevel::Trace.as_u8());
+  assert_eq!(single_target_cfg.effective_level("other", Some(LoggerLevel::Error.as_u8())), LoggerLevel::Error.as_u8());
 }
 
 #[test]
@@ -465,12 +505,13 @@ mod native {
     pexp.flush();
     assert_eq!(decode_postcard_frames(&pbuf.lock().unwrap()), vec![m1, m2, m3]);
 
-    // 3. ExporterConfig timestamps=false + ansi=true end-to-end.
+    // 3. ExporterConfig timestamps=false + ansi=true end-to-end (including export_shared).
     let (aw, abuf) = SharedBuf::pair();
     let aexp = ConsoleExporter::with_writer(ExporterConfig::new().with_timestamps(false).with_ansi(true), aw);
     aexp.export(&make_msg(1, 0, "ansi", LoggerType::Warn, "styled")).unwrap();
+    aexp.export_shared(&Arc::new(make_msg(2, 0, "ansi", LoggerType::Debug, "shared"))).unwrap();
     aexp.flush();
-    assert!(SharedBuf::utf8(&abuf).starts_with("\x1b[33m[W]\x1b[0m ansi styled\n"));
+    assert_eq!(SharedBuf::utf8(&abuf), "\x1b[33m[W]\x1b[0m ansi styled\n\x1b[36m[D]\x1b[0m ansi shared\n");
 
     // 4. JSON format: flat primitives, bidi sanitization, non-finite float rejection, and >64 KiB bidi scratch shrinking.
     #[cfg(feature = "json")]
