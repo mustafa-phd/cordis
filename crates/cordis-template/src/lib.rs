@@ -1362,10 +1362,11 @@ impl<'a> Scanner<'a> {
       self.dive(open, |s| s.scan_each(e, esp, open, mode))
     } else if let Some((e, rel)) = strip_kw_rel(t, "@html") {
       match mode {
-        BlockMode::Content(_) => {
+        BlockMode::Content(EscapeContext::Text) => {
           let esp = self.sp(t_off + rel);
           Ok(IrOp::RawExpr { expr: compile_expression(e, esp, self.limits)?, span: esp })
         }
+        BlockMode::Content(_) => Err(TemplateError::parse("raw `{@html ...}` expression is not allowed inside HTML attribute values; use `{expr}` instead", sp)),
         BlockMode::HtmlAttrs => Err(TemplateError::parse("raw `{@html ...}` expression is not allowed in HTML start-tag attribute position", sp)),
       }
     } else if matches!(t, ":else" | "/if" | "/each") || has_kw(t, ":else") {
@@ -1810,7 +1811,7 @@ fn is_whitespace_only(ops: &[IrOp]) -> bool {
 fn collect_forbidden_exprs(parts: Vec<IrOp>, out: &mut Vec<IrOp>) {
   for op in parts {
     match op {
-      IrOp::TextExpr { expr, span, .. } | IrOp::RawExpr { expr, span } => {
+      IrOp::TextExpr { expr, span, .. } => {
         out.push(IrOp::TextExpr { expr, span, context: EscapeContext::ForbiddenAttr });
       }
       IrOp::Conditional { branches, else_ops } => {
