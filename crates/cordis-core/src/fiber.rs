@@ -11,6 +11,7 @@ use crate::{
     run_before, start_deadline,
   },
 };
+use arc_swap::ArcSwapOption;
 use futures_util::future::{BoxFuture, ready};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -362,7 +363,7 @@ pub(super) struct FiberData {
   contender_retry: bool,
   has_provider_entry: bool,
   config: Option<AnyArc>,
-  pub(super) inject: Inject,
+  pub(super) inject: Arc<Inject>,
   pub(super) runtime: Option<Arc<ComponentRuntime>>,
   pub(super) parent_disposer: Option<Disposable>,
   pub(super) ctx: Option<Context>,
@@ -405,11 +406,12 @@ pub(super) struct FiberInner {
   ancestor_ids: Arc<[u64]>,
   options: FiberOptions,
   state_bits: AtomicU8,
+  generation: AtomicU64,
   active_tasks: AtomicUsize,
   tasks_notify: Notify,
   settle_notify: Notify,
   pub(super) data: RwLock<FiberData>,
-  pub(super) adm_cache: RwLock<FiberAdmCache>,
+  pub(super) adm_cache: ArcSwapOption<FiberAdmCache>,
 }
 impl FiberInner {
   fn remove_disposable(&self, key: Key, id: u64) {
@@ -439,6 +441,7 @@ impl Fiber {
   fn build(id: u64, is_root: bool, root: Arc<RootState>, parent: Option<Context>, options: FiberOptions, data: FiberData) -> Self {
     let ancestor_ids = parent.as_ref().map_or_else(|| Arc::from([id]), |p| append_u64(&p.fiber().inner.ancestor_ids, id));
     let state_bits = AtomicU8::new(data.state.encode(data.disposed));
+    let generation = AtomicU64::new(data.generation);
     Self {
       inner: Arc::new(FiberInner {
         id,
@@ -448,18 +451,19 @@ impl Fiber {
         ancestor_ids,
         options,
         state_bits,
+        generation,
         active_tasks: AtomicUsize::new(0),
         tasks_notify: Notify::new(),
         settle_notify: Notify::new(),
         data: RwLock::new(data),
-        adm_cache: RwLock::new(FiberAdmCache::default()),
+        adm_cache: ArcSwapOption::empty(),
       }),
     }
   }
   pub(super) fn new_root(root: Arc<RootState>) -> Self {
     Self::build(0, true, root, None, FiberOptions::default(), FiberData { state: FiberState::Active, generation: 1, config: Some(Arc::new(())), ..FiberData::default() })
   }
-  pub(super) fn new_child(root: Arc<RootState>, parent: Context, options: FiberOptions, config: AnyArc, inject: Inject, runtime: Arc<ComponentRuntime>) -> Self {
+  pub(super) fn new_child(root: Arc<RootState>, parent: Context, options: FiberOptions, config: AnyArc, inject: Arc<Inject>, runtime: Arc<ComponentRuntime>) -> Self {
     Self::build(
       NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed),
       false,
@@ -475,9 +479,9 @@ impl Fiber {
     pub fn name(&self) -> String => if s.inner.is_root { "root".to_owned() } else { read(&s.inner.data).runtime.as_deref().and_then(|r| r.name.clone()).unwrap_or_else(|| format!("fiber#{}", s.inner.id)) };
     pub fn parent(&self) -> Option<Context> => s.inner.parent.clone();
     pub fn config(&self) -> AnyArc => read(&s.inner.data).config.clone().unwrap_or_else(|| Arc::new(()));
-    pub fn inject(&self) -> Inject => read(&s.inner.data).inject.clone();
+    pub fn inject(&self) -> Inject => (*read(&s.inner.data).inject).clone();
     pub fn state(&self) -> FiberState => FiberState::from_u8(s.inner.state_bits.load(Ordering::Acquire));
-    pub fn generation(&self) -> u64 => read(&s.inner.data).generation;
+    pub fn generation(&self) -> u64 => s.inner.generation.load(Ordering::Acquire);
     pub fn is_ready(&self) -> bool => (s.inner.state_bits.load(Ordering::Acquire) & 0x0b) == 2;
     pub fn ctx(&self) -> Context => { let d = read(&s.inner.data); d.ctx.clone().unwrap_or_else(|| s.make_ctx(d.generation)) };
     pub(super) fn is_ancestor_of(&self, other: &Fiber) -> bool => { let d = s.inner.ancestor_ids.len(); Arc::ptr_eq(&s.inner.root, &other.inner.root) && d <= other.inner.ancestor_ids.len() && other.inner.ancestor_ids[d - 1] == s.inner.id };
@@ -533,6 +537,15 @@ impl Fiber {
     let d = read(&self.inner.data);
     if d.disposed { Err(CoreError::Disposed) } else { d.failure.clone().map_or(Ok(()), Err) }
   }
+  pub(super) fn finish_mount(&self, parent_disposer: Disposable) {
+    self.poke_and_notify(|d| {
+      !d.disposed && {
+        d.parent_disposer = Some(parent_disposer);
+        d.needs_reeval = true;
+        true
+      }
+    });
+  }
   pub(super) fn trigger_reevaluate(&self) {
     if !self.inner.is_root {
       self.poke_and_notify(|d| {
@@ -569,17 +582,22 @@ impl Fiber {
       Some("update"),
     )
   }
+  #[inline]
   pub(super) fn assert_running_generation(&self, g: u64) -> Result<(), CoreError> {
-    let d = read(&self.inner.data);
-    if d.disposed {
-      Err(CoreError::Disposed)
-    } else if !d.is_running() {
-      Err(CoreError::NotRunning)
-    } else if !self.is_root() && d.generation != g {
-      Err(CoreError::StaleContext { expected: d.generation, actual: g })
-    } else {
-      Ok(())
+    let bits = self.inner.state_bits.load(Ordering::Acquire);
+    if (bits & 0x10) != 0 {
+      return Err(CoreError::Disposed);
     }
+    if !matches!(bits & 0x0f, 1 | 2 | 6) {
+      return Err(CoreError::NotRunning);
+    }
+    if !self.is_root() {
+      let cur = self.inner.generation.load(Ordering::Acquire);
+      if cur != g {
+        return Err(CoreError::StaleContext { expected: cur, actual: g });
+      }
+    }
+    Ok(())
   }
   pub(super) fn retry_contender(&self) {
     if !self.inner.is_root {
@@ -610,7 +628,7 @@ impl Fiber {
       drop(d);
     }
     if inserted {
-      self.inner.root.bump_adm_epoch();
+      self.inner.root.bump_adm_service(&n);
     }
   }
   pub(super) fn remove_provision(&self, b: &ServiceBinding) {
@@ -619,7 +637,7 @@ impl Fiber {
       d.provisions.get(&b.name, b.realm).is_some_and(|c| c.id == b.id) && d.provisions.remove(&b.name, b.realm).is_some()
     };
     if removed {
-      self.inner.root.bump_adm_epoch();
+      self.inner.root.bump_adm_service(&b.name);
       if !self.is_root() {
         write(&self.inner.root.components.providers).remove(self.id(), &b.name);
       }
@@ -855,7 +873,9 @@ impl Fiber {
       };
       (base, declared, rt_id, old_inject, pu, has_prov, contender_keys)
     };
-    self.inner.root.bump_adm_epoch();
+    if old_inject.is_some() || has_prov {
+      self.inner.root.bump_adm_structural();
+    }
     self.inner.settle_notify.notify_waiters();
     drop(pending_update);
     if !contender_keys.is_empty() {
@@ -864,7 +884,7 @@ impl Fiber {
     if let Some(id) = rt_id {
       self.inner.root.components.prune_runtime_if_empty(id, None);
     }
-    self.unregister_providers_and_watchers(&declared, has_prov, base.as_ref(), old_inject.as_ref());
+    self.unregister_providers_and_watchers(&declared, has_prov, base.as_ref(), old_inject.as_deref());
   }
   fn try_dispose_sync(&self, detach_parent: bool) -> bool {
     let (parent_disp, signal, tasks_cancel, mut disposables) = {
@@ -890,8 +910,8 @@ impl Fiber {
     self.complete_disposed(true);
     true
   }
-  pub(super) fn replace_runtime(&self, runtime: Arc<ComponentRuntime>, inject: Inject) {
-    let (base, new_inject) = (self.ctx(), inject.clone());
+  pub(super) fn replace_runtime(&self, runtime: Arc<ComponentRuntime>, inject: Arc<Inject>) {
+    let (base, new_inject) = (self.ctx(), Arc::clone(&inject));
     let (old_rt, old_inject) = {
       let mut d = write(&self.inner.data);
       if d.disposed {
@@ -900,7 +920,7 @@ impl Fiber {
       d.has_provider_entry |= !runtime.provide.is_empty();
       (d.runtime.replace(Arc::clone(&runtime)), std::mem::replace(&mut d.inject, inject))
     };
-    self.inner.root.bump_adm_epoch();
+    self.inner.root.bump_adm_structural();
     if let Some(old) = old_rt.as_ref().filter(|old| !Arc::ptr_eq(old, &runtime)) {
       old.remove_fiber(self.id());
       runtime.add_fiber(self.clone());
@@ -963,7 +983,7 @@ impl Fiber {
       (d.signal.take(), d.tasks_cancel.take(), std::mem::take(&mut d.disposables), std::mem::take(&mut d.provisions))
     };
     if !provisions.is_empty() {
-      self.inner.root.bump_adm_epoch();
+      provisions.values().for_each(|b| self.inner.root.bump_adm_service(&b.name));
       if !self.is_root() {
         let mut idx = write(&self.inner.root.components.providers);
         provisions.values().for_each(|b| idx.remove(self.id(), &b.name));
@@ -1077,7 +1097,9 @@ impl Fiber {
     if self.is_root() {
       write(&self.inner.data).needs_restart = false;
       self.report_if_err(self.cleanup_effects_and_deps(true).await);
-      write(&self.inner.data).generation += 1;
+      let mut d = write(&self.inner.data);
+      d.generation += 1;
+      self.inner.generation.store(d.generation, Ordering::Release);
       return;
     }
     let (disposed, was_restart, was_ready) = {
@@ -1177,6 +1199,7 @@ impl Fiber {
       let mut d = write(&self.inner.data);
       (!d.disposed).then(|| {
         (d.generation, d.live) = (d.generation + 1, true);
+        self.inner.generation.store(d.generation, Ordering::Release);
         let run_ctx = self.make_ctx(d.generation);
         (d.ctx, d.signal, d.failure, d.optional_ids) = (Some(run_ctx.clone()), None, None, opt_ids);
         self.set_state_locked(&mut d, FiberState::Loading);

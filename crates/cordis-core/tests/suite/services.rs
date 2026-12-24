@@ -297,3 +297,111 @@ async fn fiber_adm_cache_inline_to_map_transition_and_512_eviction() -> Result<(
   fiber.dispose().await?;
   Ok(())
 }
+
+#[tokio::test]
+async fn sharded_isolated_lookups_contended_conflicts_and_striped_invalidation() -> Result<(), CoreError> {
+  let root = Context::new();
+  let d_db = root.provide(Arc::new(Db { url: "shared".into() }))?;
+
+  // Depth-64 isolated context resolves typed service in its own shard without colliding with shared realm.
+  let mut iso64 = root.clone();
+  for i in 0..63u32 {
+    iso64 = iso64.isolate_named(format!("iso-shard-{i}"), Some(RealmId::new()));
+  }
+  iso64 = iso64.isolate::<Db>(Some(RealmId::new()));
+  let d_iso = iso64.provide(Arc::new(Db { url: "iso-64".into() }))?;
+  assert_eq!(root.service::<Db>()?.url, "shared");
+  assert_eq!(iso64.service::<Db>()?.url, "iso-64");
+  assert_eq!(iso64.with_service::<Db, _>(|db| db.url.clone())?, "iso-64");
+  d_iso.dispose().await?;
+  assert!(matches!(iso64.service::<Db>(), Err(CoreError::NotProvided(_))));
+
+  // Targeted contender pruning: many contended services across shards; disposing one wakes only its contender.
+  let d_err = root.on_error(|_| Ok(()))?;
+  let mut owner_disps = Vec::new();
+  let mut contender_fibers = Vec::new();
+  for i in 0..64usize {
+    let key = format!("contend.svc.{i}");
+    owner_disps.push(root.provide_named(key.clone(), Arc::new(i))?);
+    let k = key.clone();
+    let f = root.use_component(cordis_core::Component::new(move |ctx| {
+      ctx.provide_named(k.clone(), Arc::new(i + 100))?;
+      Ok(cordis_core::EffectOutput::None)
+    }))?;
+    assert!(matches!(f.await_active().await, Err(CoreError::AlreadyRegistered { .. })));
+    contender_fibers.push(f);
+  }
+  owner_disps.remove(17).dispose().await?;
+  contender_fibers[17].await_active().await?;
+  assert_eq!(*root.service_named::<usize>("contend.svc.17")?, 117);
+  for f in contender_fibers {
+    f.dispose().await?;
+  }
+  for d in owner_disps {
+    d.dispose().await?;
+  }
+  d_err.dispose_sync()?;
+
+  // Striped + structural admission invalidation: sibling fiber provides Db so child_fiber relies on inject.
+  d_db.dispose().await?;
+  let provider_fiber = root.use_component(cordis_core::Component::new(|ctx| {
+    ctx.provide(Arc::new(Db { url: "sibling".into() }))?;
+    Ok(cordis_core::EffectOutput::None)
+  }))?;
+  provider_fiber.await_active().await?;
+
+  let comp_v1 = cordis_core::Component::new(|_| Ok(cordis_core::EffectOutput::None)).with_inject(Inject::of::<Db>());
+  let child_fiber = root.use_component(comp_v1.clone())?;
+  child_fiber.await_active().await?;
+  let stale_ctx = child_fiber.ctx();
+  assert_eq!(stale_ctx.with_service::<Db, _>(|db| db.url.clone())?, "sibling");
+
+  // Unrelated service churn must not break child's cached Db lookup.
+  let d_other = root.provide_named("unrelated.stripe.svc", Arc::new(1u32))?;
+  assert_eq!(stale_ctx.with_service::<Db, _>(|db| db.url.clone())?, "sibling");
+  d_other.dispose().await?;
+  assert_eq!(stale_ctx.with_service::<Db, _>(|db| db.url.clone())?, "sibling");
+
+  // Structural replace removing Db from inject invalidates admission cache immediately.
+  let comp_v2 = cordis_core::Component::new(|_| Ok(cordis_core::EffectOutput::None));
+  let replaced = root.try_replace(&comp_v1, comp_v2)?;
+  assert_eq!(replaced.len(), 1);
+  child_fiber.await_active().await?;
+  assert!(matches!(child_fiber.ctx().service::<Db>(), Err(CoreError::NotInjected(_))));
+  // Stale context from prior generation is rejected by atomic generation fast path.
+  assert!(matches!(stale_ctx.on_dispose(|| Ok(())), Err(CoreError::StaleContext { .. })));
+  child_fiber.dispose().await?;
+
+  // Concurrent shared-component mounts across 8 threads exercise read-lock runtime lookup & batched mount.
+  let shared_comp = cordis_core::Component::new(|_| Ok(cordis_core::EffectOutput::None)).with_inject(Inject::of::<Db>());
+  let rt_handle = tokio::runtime::Handle::current();
+  let barrier = Arc::new(std::sync::Barrier::new(8));
+  let mounted: Vec<cordis_core::Fiber> = std::thread::scope(|s| {
+    let mut handles = Vec::with_capacity(8);
+    for _ in 0..8 {
+      let r = root.clone();
+      let c = shared_comp.clone();
+      let b = Arc::clone(&barrier);
+      let h = rt_handle.clone();
+      handles.push(s.spawn(move || {
+        let _enter = h.enter();
+        b.wait();
+        let mut local = Vec::with_capacity(16);
+        for _ in 0..16 {
+          local.push(r.use_component(c.clone()).unwrap());
+        }
+        local
+      }));
+    }
+    handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+  });
+  assert_eq!(mounted.len(), 128);
+  for f in mounted {
+    f.await_active().await?;
+    assert_eq!(f.ctx().with_service::<Db, _>(|db| db.url.clone())?, "sibling");
+    f.dispose().await?;
+  }
+
+  provider_fiber.dispose().await?;
+  Ok(())
+}

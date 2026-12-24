@@ -4,7 +4,7 @@ use crate::{
   fiber::{Disposable, EffectOutput, Fiber, FiberInner, RuntimeTracker},
   reflect::{InterceptLink, IsolateMap, NEXT_ISOLATE_VER, RealmId},
   service::{Service, ServiceRegistryInner},
-  utils::{AnyArc, CoreError},
+  utils::{AnyArc, CoreError, FastMap, fast_hash},
 };
 use futures_util::future::BoxFuture;
 use std::{
@@ -18,19 +18,47 @@ use std::{
   },
 };
 
-#[derive(Default)]
+const ADM_EPOCH_STRIPES: usize = 64;
+
 pub(super) struct RootState {
   pub(super) runtime: Arc<RuntimeTracker>,
   pub(super) services: Arc<ServiceRegistryInner>,
   pub(super) components: Arc<ComponentRegistryInner>,
   pub(super) events: Arc<EventBus>,
-  pub(super) adm_epoch: AtomicU64,
+  adm_stripes: [AtomicU64; ADM_EPOCH_STRIPES],
+  adm_struct_epoch: AtomicU64,
   root_fiber: OnceLock<Weak<FiberInner>>,
+}
+impl Default for RootState {
+  fn default() -> Self {
+    Self {
+      runtime: Arc::default(),
+      services: Arc::default(),
+      components: Arc::default(),
+      events: Arc::default(),
+      adm_stripes: std::array::from_fn(|_| AtomicU64::new(0)),
+      adm_struct_epoch: AtomicU64::new(0),
+      root_fiber: OnceLock::new(),
+    }
+  }
 }
 impl RootState {
   #[inline]
-  pub(super) fn bump_adm_epoch(&self) {
-    self.adm_epoch.fetch_add(1, Ordering::Release);
+  fn adm_stripe_idx(name: &str) -> usize {
+    let h = fast_hash(name);
+    ((h ^ (h >> 32)) as usize) & (ADM_EPOCH_STRIPES - 1)
+  }
+  #[inline]
+  pub(super) fn adm_epoch(&self, name: &str) -> (u64, u64) {
+    (self.adm_struct_epoch.load(Ordering::Acquire), self.adm_stripes[Self::adm_stripe_idx(name)].load(Ordering::Acquire))
+  }
+  #[inline]
+  pub(super) fn bump_adm_service(&self, name: &str) {
+    self.adm_stripes[Self::adm_stripe_idx(name)].fetch_add(1, Ordering::Release);
+  }
+  #[inline]
+  pub(super) fn bump_adm_structural(&self) {
+    self.adm_struct_epoch.fetch_add(1, Ordering::Release);
   }
 }
 
@@ -69,7 +97,8 @@ impl Context {
     Self { inner: Arc::new(i) }
   }
   fn isolate_cow(&self, name: Cow<'static, str>, realm: Option<RealmId>) -> Context {
-    self.map_inner(|i| _ = Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(HashMap::new()))).insert(name, (realm.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed))))
+    self
+      .map_inner(|i| _ = Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(FastMap::default()))).insert(name, (realm.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed))))
   }
   getters! { |s|
     pub(super) fn realm_and_version(&self, name: &str) -> (RealmId, u64) => s.inner.isolate_named.as_ref().and_then(|m| m.get(name).copied()).unwrap_or((RealmId::SHARED, 0));
@@ -132,7 +161,7 @@ impl Context {
       return self.clone();
     }
     self.map_inner(|i| {
-      let m = Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(HashMap::new())));
+      let m = Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(FastMap::default())));
       it.for_each(|(n, r)| _ = m.insert(Cow::Owned(n.into()), (r.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed))));
     })
   }

@@ -7,13 +7,13 @@ use serde::{Deserialize, Serialize};
 use std::{
   any::Any,
   borrow::Borrow,
-  collections::HashMap,
+  collections::{HashMap, HashSet, hash_map::RandomState},
   fmt,
   future::Future,
-  hash::Hash,
+  hash::{BuildHasher, Hash, Hasher},
   panic::AssertUnwindSafe,
   sync::{
-    Arc, Mutex, Weak,
+    Arc, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
   },
   time::Duration,
@@ -430,11 +430,75 @@ pub(super) fn into_any_arc<C: Any + Send + Sync + 'static>(config: C) -> AnyArc 
   Arc::new(opt.expect("config present"))
 }
 
+static HASH_SEED: OnceLock<u64> = OnceLock::new();
+#[inline]
+pub(super) fn hash_seed() -> u64 {
+  *HASH_SEED.get_or_init(|| RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15_u64))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FastBuildHasher(pub(super) u64);
+impl Default for FastBuildHasher {
+  #[inline]
+  fn default() -> Self {
+    Self(hash_seed())
+  }
+}
+pub(super) struct FastHasher(u64);
+impl Hasher for FastHasher {
+  #[inline]
+  fn finish(&self) -> u64 {
+    self.0
+  }
+  #[inline]
+  fn write(&mut self, bytes: &[u8]) {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let (mut h, (chunks, rem)) = (self.0, bytes.as_chunks::<8>());
+    for &c in chunks {
+      h = (h.rotate_left(5) ^ u64::from_ne_bytes(c)).wrapping_mul(K);
+    }
+    for &b in rem {
+      h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+    }
+    self.0 = h;
+  }
+  #[inline]
+  fn write_u8(&mut self, i: u8) {
+    self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+  }
+  #[inline]
+  fn write_u64(&mut self, i: u64) {
+    self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+  }
+  #[inline]
+  fn write_u128(&mut self, i: u128) {
+    self.write_u64(i as u64);
+    self.write_u64((i >> 64) as u64);
+  }
+  #[inline]
+  fn write_usize(&mut self, i: usize) {
+    self.write_u64(i as u64);
+  }
+}
+impl BuildHasher for FastBuildHasher {
+  type Hasher = FastHasher;
+  #[inline]
+  fn build_hasher(&self) -> FastHasher {
+    FastHasher(self.0)
+  }
+}
+pub(super) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+pub(super) type FastSet<K> = HashSet<K, FastBuildHasher>;
+#[inline]
+pub(super) fn fast_hash<T: Hash + ?Sized>(val: &T) -> u64 {
+  FastBuildHasher::default().hash_one(val)
+}
+
 #[derive(Clone)]
-pub(super) struct RealmMap<V>(HashMap<Arc<str>, HashMap<RealmId, V>>);
+pub(super) struct RealmMap<V>(FastMap<Arc<str>, FastMap<RealmId, V>>);
 impl<V> Default for RealmMap<V> {
   fn default() -> Self {
-    Self(HashMap::new())
+    Self(FastMap::default())
   }
 }
 impl<V> RealmMap<V> {
