@@ -120,7 +120,7 @@ fn main() {
 
   let t_b_root = Instant::now();
   for _ in 0..ST_ITERS {
-    let v = root.service::<BenchService>().unwrap().version;
+    let v = root.with_service::<BenchService, _>(|s| s.version).unwrap();
     black_box(v);
   }
   let st_b_root_ns = t_b_root.elapsed().as_nanos() as f64 / ST_ITERS as f64;
@@ -128,7 +128,7 @@ fn main() {
 
   let t_b_iso64 = Instant::now();
   for _ in 0..ST_ITERS {
-    let v = iso64.service::<BenchService>().unwrap().version;
+    let v = iso64.with_service::<BenchService, _>(|s| s.version).unwrap();
     black_box(v);
   }
   let st_b_iso64_ns = t_b_iso64.elapsed().as_nanos() as f64 / ST_ITERS as f64;
@@ -136,7 +136,7 @@ fn main() {
 
   let t_b_child = Instant::now();
   for _ in 0..ST_ITERS {
-    let v = leaf.service::<BenchService>().unwrap().version;
+    let v = leaf.with_service::<BenchService, _>(|s| s.version).unwrap();
     black_box(v);
   }
   let st_b_child_ns = t_b_child.elapsed().as_nanos() as f64 / ST_ITERS as f64;
@@ -144,7 +144,7 @@ fn main() {
 
   let t_b_iso_child = Instant::now();
   for _ in 0..ST_ITERS {
-    let v = iso_leaf.service::<BenchService>().unwrap().version;
+    let v = iso_leaf.with_service::<BenchService, _>(|s| s.version).unwrap();
     black_box(v);
   }
   let st_b_iso_child_ns = t_b_iso_child.elapsed().as_nanos() as f64 / ST_ITERS as f64;
@@ -201,7 +201,7 @@ fn main() {
     handles_b_root.push(thread::spawn(move || {
       b.wait();
       for _ in 0..MT_ITERS_PER_THREAD {
-        let v = r.service::<BenchService>().unwrap().version;
+        let v = r.with_service::<BenchService, _>(|s| s.version).unwrap();
         black_box(v);
       }
     }));
@@ -222,7 +222,7 @@ fn main() {
     handles_b_iso64.push(thread::spawn(move || {
       b.wait();
       for _ in 0..MT_ITERS_PER_THREAD {
-        let v = iso.service::<BenchService>().unwrap().version;
+        let v = iso.with_service::<BenchService, _>(|s| s.version).unwrap();
         black_box(v);
       }
     }));
@@ -243,7 +243,7 @@ fn main() {
     handles_b_child.push(thread::spawn(move || {
       b.wait();
       for _ in 0..MT_ITERS_PER_THREAD {
-        let v = l.service::<BenchService>().unwrap().version;
+        let v = l.with_service::<BenchService, _>(|s| s.version).unwrap();
         black_box(v);
       }
     }));

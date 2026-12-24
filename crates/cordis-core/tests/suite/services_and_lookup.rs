@@ -1689,3 +1689,98 @@ async fn set_named_rejects_disposed_fiber_and_undeclared_with_provide_and_isolat
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn borrowed_with_service_and_with_service_named_cover_realms_injection_and_errors() {
+  struct CheckedBorrowedSvc(u64);
+  impl Service for CheckedBorrowedSvc {
+    const NAME: &'static str = "checked-borrowed-svc";
+    type Metadata = ();
+    fn check(&self, ctx: &Context) -> bool {
+      ctx.meta::<bool>("allow-borrowed").map(|v| *v).unwrap_or(true)
+    }
+  }
+
+  let root = Context::new();
+  assert!(matches!(root.with_service::<SlotSvcA, _>(|s| s.0), Err(CoreError::NotProvided(_))));
+  assert!(matches!(root.with_service_named::<u64, _>("missing-named", |v| *v), Err(CoreError::NotProvided(_))));
+
+  let typed_arc = Arc::new(SlotSvcA(100));
+  let named_arc = Arc::new(200u64);
+  let _d1 = root.provide(Arc::clone(&typed_arc)).unwrap();
+  let _d2 = root.provide_named("borrowed-named", Arc::clone(&named_arc)).unwrap();
+  let _d3 = root.provide(Arc::new(CheckedBorrowedSvc(300))).unwrap();
+
+  // Verify zero-clone borrow: Arc::strong_count is unchanged inside the closure.
+  let typed_count_before = Arc::strong_count(&typed_arc);
+  let got_typed = root
+    .with_service::<SlotSvcA, _>(|s| {
+      assert_eq!(Arc::strong_count(&typed_arc), typed_count_before);
+      s.0
+    })
+    .unwrap();
+  assert_eq!(got_typed, 100);
+  assert_eq!(root.services().with_service::<SlotSvcA, _>(|s| s.0).unwrap(), 100);
+
+  let named_count_before = Arc::strong_count(&named_arc);
+  let got_named = root
+    .with_service_named::<u64, _>("borrowed-named", |v| {
+      assert_eq!(Arc::strong_count(&named_arc), named_count_before);
+      *v
+    })
+    .unwrap();
+  assert_eq!(got_named, 200);
+  assert_eq!(root.services().with_service_named::<u64, _>("borrowed-named", |v| *v).unwrap(), 200);
+
+  // TypeMismatch on wrong downcast type.
+  assert!(matches!(root.with_service_named::<String, _>("borrowed-named", |s| s.len()), Err(CoreError::TypeMismatch { .. })));
+
+  // Custom Service::check denial on derived context.
+  let denied = root.extend_with("allow-borrowed", false);
+  assert_eq!(root.with_service::<CheckedBorrowedSvc, _>(|s| s.0).unwrap(), 300);
+  assert!(matches!(denied.with_service::<CheckedBorrowedSvc, _>(|s| s.0), Err(CoreError::NotProvided(_))));
+
+  // Isolation boundaries.
+  let iso = root.isolate::<SlotSvcA>(None).isolate_named("borrowed-named", None);
+  let _d_iso1 = iso.provide(Arc::new(SlotSvcA(101))).unwrap();
+  let _d_iso2 = iso.provide_named("borrowed-named", Arc::new(201u64)).unwrap();
+  assert_eq!(iso.with_service::<SlotSvcA, _>(|s| s.0).unwrap(), 101);
+  assert_eq!(iso.with_service_named::<u64, _>("borrowed-named", |v| *v).unwrap(), 201);
+  assert_eq!(root.with_service::<SlotSvcA, _>(|s| s.0).unwrap(), 100);
+
+  // Non-root fiber injection enforcement + post-disposal parity with Context::service.
+  let provider = root
+    .use_component(Component::new(|ctx| {
+      ctx.provide(Arc::new(SlotSvcB("from-provider")))?;
+      ctx.provide_named("provider-only-named", Arc::new(999u64))?;
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  provider.await_active().await.unwrap();
+
+  let child_ctx_slot: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+  let child_ctx_cap = Arc::clone(&child_ctx_slot);
+  let child = root
+    .use_component(
+      Component::new(move |ctx| {
+        assert_eq!(ctx.with_service::<SlotSvcA, _>(|s| s.0)?, 100);
+        assert_eq!(ctx.with_service::<SlotSvcB, _>(|s| s.0)?, "from-provider");
+        assert!(matches!(ctx.with_service_named::<u64, _>("provider-only-named", |v| *v), Err(CoreError::NotInjected(_))));
+        *child_ctx_cap.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .with_inject(Inject::empty().require::<SlotSvcA>().require::<SlotSvcB>()),
+    )
+    .unwrap();
+  child.await_active().await.unwrap();
+
+  let stale_child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
+  assert_eq!(stale_child_ctx.with_service::<SlotSvcB, _>(|s| s.0).unwrap(), "from-provider");
+  child.dispose().await.unwrap();
+  assert!(matches!(stale_child_ctx.service::<SlotSvcB>(), Err(CoreError::NotInjected(_))));
+  assert!(matches!(stale_child_ctx.with_service::<SlotSvcB, _>(|s| s.0), Err(CoreError::NotInjected(_))));
+  assert!(matches!(stale_child_ctx.with_service_named::<u64, _>("provider-only-named", |v| *v), Err(CoreError::NotInjected(_))));
+  provider.dispose().await.unwrap();
+
+  root.fiber().dispose().await.unwrap();
+}
