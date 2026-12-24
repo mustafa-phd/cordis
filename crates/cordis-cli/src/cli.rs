@@ -1362,7 +1362,7 @@ pub mod scaffold {
         Err(e) => return Err(e.into()),
         Ok(m) if m.is_symlink() => return Err("refusing symlink target".into()),
         Ok(m) if m.is_dir() => {
-          if fs::read_dir(&root)?.any(|e| e.map_or(true, |e| !e.file_name().eq_ignore_ascii_case(".git"))) {
+          if fs::read_dir(&root)?.any(|e| !e.is_ok_and(|e| e.file_name().eq_ignore_ascii_case(".git"))) {
             NonEmptyDir
           } else {
             EmptyDir

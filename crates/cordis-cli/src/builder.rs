@@ -2169,7 +2169,7 @@ mod build_impl {
       .filter(|u| {
         !store.as_ref().is_some_and(|st| {
           let wb = crate::cli::env::io::read_bounded_bytes(&u.output_path, crate::cli::env::io::MAX_WASM_FILE_BYTES).ok();
-          let sb = crate::cli::env::io::read_bounded_bytes(&wasm_signature_sidecar_path(&u.output_path), crate::cli::env::io::MAX_MANIFEST_FILE_BYTES).ok();
+          let sb = crate::cli::env::io::read_bounded_bytes(&wasm_signature_sidecar_path(&u.output_path), crate::cli::env::io::MAX_SIGNATURE_FILE_BYTES).ok();
           wb.zip(sb).and_then(|(w, s)| decode_wasm_envelope(&s).ok().and_then(|e| verify_wasm_envelope(st, &w, &e, None, None).ok())).is_some()
         })
       })
