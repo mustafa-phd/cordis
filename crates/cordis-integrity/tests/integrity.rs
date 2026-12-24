@@ -1447,3 +1447,19 @@ fn ledger_verify_rejects_evicted_count_u64_max_single_entry_and_total_count_over
   let pair_wire = near_max.to_postcard().expect("encode pair overflow ledger");
   assert_eq!(IntegrityLedger::from_postcard_verified(&pair_wire), Err(expected_pair));
 }
+
+#[cfg(feature = "pqc")]
+#[test]
+fn zeroizing_vec_u8_supports_alloc_and_transparent_serde() {
+  use cordis_integrity::pqc::Zeroizing as PqcZeroizing;
+
+  let raw = vec![0x11u8, 0x22, 0x33, 0x44, 0x55];
+  let secret: PqcZeroizing<Vec<u8>> = PqcZeroizing::new(raw.clone());
+
+  let wire_zeroizing = encode_postcard(&secret).expect("encode Zeroizing<Vec<u8>>");
+  let wire_plain = encode_postcard(&raw).expect("encode Vec<u8>");
+  assert_eq!(wire_zeroizing, wire_plain, "Zeroizing<Vec<u8>> must serialize transparently");
+
+  let decoded: PqcZeroizing<Vec<u8>> = decode_postcard(&wire_zeroizing).expect("decode Zeroizing<Vec<u8>>");
+  assert_eq!(&*decoded, &raw);
+}
