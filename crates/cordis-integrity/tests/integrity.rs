@@ -1,5 +1,7 @@
+#[cfg(feature = "hash")]
 use cordis_integrity::*;
 
+#[cfg(feature = "hash")]
 #[test]
 fn blake3_hash_and_hex_round_trip() {
   let digest = blake3_hash(b"cordis-integrity");
@@ -16,6 +18,7 @@ fn blake3_hash_and_hex_round_trip() {
   assert!(matches!(Blake3Hash::try_from_slice(&[1, 2, 3]), Err(IntegrityError::InvalidLength { .. })));
 }
 
+#[cfg(feature = "pqc")]
 #[test]
 #[allow(deprecated)]
 fn ml_dsa_65_deterministic_keygen_sign_verify_and_postcard() {
@@ -66,7 +69,7 @@ fn ml_dsa_65_deterministic_keygen_sign_verify_and_postcard() {
   assert!(matches!(kp.secret_key().sign_deterministic(msg, &long_ctx), Err(IntegrityError::ContextTooLong { actual: 256 })));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "pqc", not(target_arch = "wasm32")))]
 #[test]
 fn ml_dsa_65_os_rng_keygen_and_sign() {
   let kp = MlDsa65Keypair::generate().unwrap();
@@ -75,6 +78,7 @@ fn ml_dsa_65_os_rng_keygen_and_sign() {
   assert!(kp.public_key().verify(msg, &sig, b"cordis"));
 }
 
+#[cfg(feature = "ledger")]
 #[test]
 fn ledger_append_head_verify_and_postcard_round_trip() {
   let mut chain = IntegrityLedger::new();
@@ -105,6 +109,7 @@ fn ledger_append_head_verify_and_postcard_round_trip() {
   assert_eq!(restored.head(), e2.entry_hash);
 }
 
+#[cfg(feature = "ledger")]
 #[test]
 fn ledger_detects_tampering() {
   let mut chain = IntegrityLedger::new();
@@ -131,6 +136,7 @@ fn ledger_detects_tampering() {
   assert!(matches!(IntegrityLedger::from_postcard_verified(&wire), Err(IntegrityError::SequenceMismatch { index: 2, expected: 2, actual: 99 })));
 }
 
+#[cfg(feature = "hash")]
 #[test]
 fn sha256_fips_180_4_vectors_and_padding_boundaries() {
   assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
@@ -149,6 +155,7 @@ fn sha256_fips_180_4_vectors_and_padding_boundaries() {
   assert_eq!(bytes[31], 0xad);
 }
 
+#[cfg(all(feature = "ledger", feature = "pqc"))]
 #[test]
 fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
   let kp = MlDsa65Keypair::from_seed(&[0x33u8; ML_DSA_65_SEED_LEN]);
@@ -238,7 +245,7 @@ fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
   assert_eq!(sidecar, std::path::PathBuf::from("/tmp/cordis.ledger.postcard.sig"));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "ledger", feature = "pqc", not(target_arch = "wasm32")))]
 #[test]
 fn ledger_checkpoint_os_rng_sign_and_verify() {
   let kp = MlDsa65Keypair::generate().unwrap();
@@ -248,6 +255,7 @@ fn ledger_checkpoint_os_rng_sign_and_verify() {
   assert!(ledger.verify_checkpoint(&cp, kp.public_key()).is_ok());
 }
 
+#[cfg(feature = "hash")]
 #[test]
 fn blake3_hash_equality_and_constant_time_eq_32_edge_cases() {
   let base = blake3_hash(b"cordis-constant-time-eq");
@@ -281,6 +289,7 @@ fn blake3_hash_equality_and_constant_time_eq_32_edge_cases() {
   assert_ne!(Blake3Hash::ZERO, Blake3Hash::from_bytes(ones));
 }
 
+#[cfg(feature = "hash")]
 #[test]
 fn blake3_hash_ord_consistency_with_eq_and_hash_map() {
   use std::cmp::Ordering;
@@ -313,6 +322,7 @@ fn blake3_hash_ord_consistency_with_eq_and_hash_map() {
   }
 }
 
+#[cfg(feature = "hash")]
 #[test]
 fn blake3_hash_postcard_round_trip_unchanged() {
   let original = blake3_hash(b"cordis-postcard-wire-format");
@@ -324,6 +334,7 @@ fn blake3_hash_postcard_round_trip_unchanged() {
   assert_eq!(decoded, original);
 }
 
+#[cfg(feature = "ledger")]
 #[test]
 fn ledger_ring_buffer_bounds_growth_evicts_oldest_and_verifies() {
   let mut ledger = IntegrityLedger::with_max_entries(4);
@@ -373,11 +384,14 @@ fn ledger_ring_buffer_bounds_growth_evicts_oldest_and_verifies() {
   assert!(ledger.verify().is_ok());
 
   // Checkpoint signing & verification accounts for total monotonic count.
-  let kp = MlDsa65Keypair::from_seed(&[0x55u8; ML_DSA_65_SEED_LEN]);
-  let cp = ledger.sign_checkpoint_deterministic(kp.secret_key()).expect("checkpoint on evicted ledger");
-  assert_eq!(cp.entry_count, 21);
-  assert_eq!(cp.head_hash, ledger.head());
-  assert!(ledger.verify_checkpoint(&cp, kp.public_key()).is_ok());
+  #[cfg(feature = "pqc")]
+  {
+    let kp = MlDsa65Keypair::from_seed(&[0x55u8; ML_DSA_65_SEED_LEN]);
+    let cp = ledger.sign_checkpoint_deterministic(kp.secret_key()).expect("checkpoint on evicted ledger");
+    assert_eq!(cp.entry_count, 21);
+    assert_eq!(cp.head_hash, ledger.head());
+    assert!(ledger.verify_checkpoint(&cp, kp.public_key()).is_ok());
+  }
 
   // Zero capacity clamps safely to 1 so append never panics.
   let mut single = IntegrityLedger::with_max_entries(0);
@@ -390,6 +404,7 @@ fn ledger_ring_buffer_bounds_growth_evicts_oldest_and_verifies() {
   assert!(single.verify().is_ok());
 }
 
+#[cfg(feature = "ledger")]
 #[test]
 fn ledger_decode_bounds_rejects_oversized_and_malicious_payloads() {
   let mut ledger = IntegrityLedger::new();
@@ -437,6 +452,7 @@ fn ledger_decode_bounds_rejects_oversized_and_malicious_payloads() {
   assert!(matches!(IntegrityLedger::from_postcard_verified(&with_trailing), Err(IntegrityError::Serialization(_))));
 }
 
+#[cfg(feature = "ledger")]
 #[test]
 fn evicted_ledger_postcard_round_trip_checkpoint_and_tamper() {
   let mut ledger = IntegrityLedger::with_max_entries(4);
@@ -466,11 +482,14 @@ fn evicted_ledger_postcard_round_trip_checkpoint_and_tamper() {
   assert_eq!(restored.get(9), ledger.get(9));
 
   // 2. ML-DSA-65 LedgerCheckpoint verifies on the deserialized evicted ledger.
-  let kp = MlDsa65Keypair::from_seed(&[0x5au8; ML_DSA_65_SEED_LEN]);
-  let cp = ledger.sign_checkpoint_deterministic(kp.secret_key()).expect("sign evicted ledger checkpoint");
-  assert_eq!(cp.entry_count, 10);
-  assert_eq!(cp.head_hash, hashes[9]);
-  assert!(restored.verify_checkpoint(&cp, kp.public_key()).is_ok());
+  #[cfg(feature = "pqc")]
+  {
+    let kp = MlDsa65Keypair::from_seed(&[0x5au8; ML_DSA_65_SEED_LEN]);
+    let cp = ledger.sign_checkpoint_deterministic(kp.secret_key()).expect("sign evicted ledger checkpoint");
+    assert_eq!(cp.entry_count, 10);
+    assert_eq!(cp.head_hash, hashes[9]);
+    assert!(restored.verify_checkpoint(&cp, kp.public_key()).is_ok());
+  }
 
   let retained: Vec<LedgerEntry> = ledger.iter().cloned().collect();
 
@@ -522,6 +541,7 @@ fn evicted_ledger_postcard_round_trip_checkpoint_and_tamper() {
   assert!(matches!(IntegrityLedger::from_postcard_verified(&trailing), Err(IntegrityError::Serialization(_))));
 }
 
+#[cfg(feature = "pqc")]
 #[test]
 #[allow(deprecated)]
 fn ml_dsa_65_secret_key_debug_redacts_key_bytes() {
@@ -550,6 +570,7 @@ fn ml_dsa_65_secret_key_debug_redacts_key_bytes() {
   }
 }
 
+#[cfg(feature = "pqc")]
 #[test]
 fn ml_dsa_65_malformed_keys_and_corrupted_postcard_deserialization_fail() {
   // Wrong-length slices rejected for secret key, public key, and signature.
@@ -575,8 +596,11 @@ fn ml_dsa_65_malformed_keys_and_corrupted_postcard_deserialization_fail() {
   let truncated = &[0x80, 0x10, 0xde, 0xad];
   assert!(cordis_integrity::codec::decode_postcard::<MlDsa65PublicKey>(truncated).is_err());
   assert!(cordis_integrity::codec::decode_postcard::<MlDsa65Signature>(truncated).is_err());
-  assert!(matches!(LedgerCheckpoint::from_postcard(truncated), Err(IntegrityError::Serialization(_))));
-  assert!(matches!(IntegrityLedger::from_postcard_verified(truncated), Err(IntegrityError::Serialization(_))));
+  #[cfg(feature = "ledger")]
+  {
+    assert!(matches!(LedgerCheckpoint::from_postcard(truncated), Err(IntegrityError::Serialization(_))));
+    assert!(matches!(IntegrityLedger::from_postcard_verified(truncated), Err(IntegrityError::Serialization(_))));
+  }
 }
 
 #[cfg(feature = "pqc")]
@@ -679,6 +703,7 @@ fn ledger_checkpoint_verify_with_trust_store_rotation_revocation_and_tamper() {
   assert!(matches!(ledger.verify_checkpoint_with_trust_store(&bad_head, &store), Err(IntegrityError::DigestMismatch { .. })));
 }
 
+#[cfg(feature = "pqc")]
 #[test]
 #[allow(deprecated)]
 fn ml_dsa_65_cached_key_accessors_equality_and_try_from_slice_parity() {
@@ -718,6 +743,7 @@ fn ml_dsa_65_cached_key_accessors_equality_and_try_from_slice_parity() {
   assert!(sk_rt.public_key_ref().verify_strict(msg, &sig_seed, ctx).is_ok());
 }
 
+#[cfg(all(feature = "ledger", feature = "pqc"))]
 #[test]
 fn ledger_unverified_deserialize_rejects_tampered_checkpoints_and_o1_mismatches() {
   let kp = MlDsa65Keypair::from_seed(&[0x81u8; ML_DSA_65_SEED_LEN]);
