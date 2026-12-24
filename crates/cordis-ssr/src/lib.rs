@@ -194,25 +194,20 @@ pub enum Html {
 }
 impl Drop for Html {
   fn drop(&mut self) {
+    fn push_non_empty(slot: &mut Html, stack: &mut Vec<Html>) {
+      let child = std::mem::replace(slot, Html::Empty);
+      if !matches!(child, Html::Empty) {
+        stack.push(child);
+      }
+    }
     fn take_children(node: &mut Html, stack: &mut Vec<Html>) {
       match node {
         Html::Element(_, _, v) | Html::Fragment(v) | Html::Head(v) if !v.is_empty() => stack.extend(std::mem::take(v)),
-        Html::Island(_, _, _, c) => {
-          let child = std::mem::replace(c.as_mut(), Html::Empty);
-          if !matches!(child, Html::Empty) {
-            stack.push(child);
-          }
-        }
+        Html::Island(_, _, _, c) => push_non_empty(c, stack),
         Html::Suspense(fb, efb, _) => {
-          let f = std::mem::replace(fb.as_mut(), Html::Empty);
-          if !matches!(f, Html::Empty) {
-            stack.push(f);
-          }
+          push_non_empty(fb, stack);
           if let Some(e) = efb.as_mut() {
-            let ef = std::mem::replace(e.as_mut(), Html::Empty);
-            if !matches!(ef, Html::Empty) {
-              stack.push(ef);
-            }
+            push_non_empty(e, stack);
           }
         }
         _ => {}
@@ -463,46 +458,53 @@ pub trait IntoHtml {
   type Output;
   fn into_html(self) -> Self::Output;
 }
+impl HeadElement {
+  fn visit<T>(&self, out: &mut T, on_void: impl FnOnce(&mut T, &'static str, &[(&'static str, &str)]), on_style: impl FnOnce(&mut T, &str)) {
+    match self {
+      Self::Meta { name, content } => on_void(out, "meta", &[("name", name), ("content", content)]),
+      Self::Link { rel, href } => {
+        if let Some(canonical_rel) = allowlisted_link_rel(rel.trim()) {
+          on_void(out, "link", &[("rel", canonical_rel), ("href", sanitize_url_slice(href))]);
+        }
+      }
+      Self::Style(css) => on_style(out, css),
+      Self::PropertyMeta { property, content } if !property.trim().is_empty() => on_void(out, "meta", &[("property", property), ("content", content)]),
+      Self::PropertyMeta { .. } => {}
+      Self::Charset(charset) => {
+        if let Some(canonical) = allowlisted_charset(charset.trim()) {
+          on_void(out, "meta", &[("charset", canonical)]);
+        }
+      }
+      Self::HttpEquiv { http_equiv, content } => {
+        if let Some(canonical) = allowlisted_http_equiv(http_equiv.trim()) {
+          on_void(out, "meta", &[("http-equiv", canonical), ("content", content)]);
+        }
+      }
+      Self::Preload { href, as_type, crossorigin } => {
+        let Some(canonical_as) = allowlisted_preload_as(as_type.trim()) else { return };
+        let href = sanitize_url_slice(href);
+        match crossorigin.as_deref() {
+          None => on_void(out, "link", &[("rel", "preload"), ("href", href), ("as", canonical_as)]),
+          Some(co) => {
+            if let Some(canonical_co) = allowlisted_crossorigin(co.trim()) {
+              on_void(out, "link", &[("rel", "preload"), ("href", href), ("as", canonical_as), ("crossorigin", canonical_co)]);
+            }
+          }
+        }
+      }
+    }
+  }
+}
 impl IntoHtml for HeadElement {
   type Output = Html;
   fn into_html(self) -> Html {
-    match self {
-      Self::Meta { name, content } => h("meta").attr("name", name).attr("content", content),
-      Self::Link { rel, href } => {
-        let Some(canonical_rel) = allowlisted_link_rel(rel.trim()) else { return Html::Empty };
-        h("link").attr("rel", canonical_rel).attr("href", sanitize_url_slice(&href).to_owned())
-      }
-      Self::Style(css) => style(css),
-      Self::PropertyMeta { property, content } => {
-        if property.trim().is_empty() {
-          return Html::Empty;
-        }
-        h("meta").attr("property", property).attr("content", content)
-      }
-      Self::Charset(charset) => {
-        let Some(canonical) = allowlisted_charset(charset.trim()) else { return Html::Empty };
-        h("meta").attr("charset", canonical)
-      }
-      Self::HttpEquiv { http_equiv, content } => {
-        let Some(canonical) = allowlisted_http_equiv(http_equiv.trim()) else { return Html::Empty };
-        h("meta").attr("http-equiv", canonical).attr("content", content)
-      }
-      Self::Preload { href, as_type, crossorigin } => {
-        let Some(canonical_as) = allowlisted_preload_as(as_type.trim()) else { return Html::Empty };
-        let canonical_co = match crossorigin.as_deref() {
-          Some(co) => match allowlisted_crossorigin(co.trim()) {
-            Some(c) => Some(c),
-            None => return Html::Empty,
-          },
-          None => None,
-        };
-        let mut el = h("link").attr("rel", "preload").attr("href", sanitize_url_slice(&href).to_owned()).attr("as", canonical_as);
-        if let Some(co) = canonical_co {
-          el = el.attr("crossorigin", co);
-        }
-        el
-      }
-    }
+    let mut out = Html::Empty;
+    self.visit(
+      &mut out,
+      |dst, tag, attrs| *dst = Html::Element(tag, attrs.iter().map(|&(k, v)| (Cow::Borrowed(k), Cow::Owned(v.to_owned()))).collect(), Vec::new()),
+      |dst, css| *dst = style(css.to_owned()),
+    );
+    out
   }
 }
 impl IntoHtml for HtmlNode {
@@ -568,46 +570,11 @@ fn write_void_elem(out: &mut String, tag: &str, attrs: &[(&str, &str)]) {
 pub fn render_head_elements(elements: &[HeadElement]) -> String {
   let mut out = String::new();
   for el in elements {
-    match el {
-      HeadElement::Meta { name, content } => write_void_elem(&mut out, "meta", &[("name", name), ("content", content)]),
-      HeadElement::Link { rel, href } => {
-        if let Some(canonical_rel) = allowlisted_link_rel(rel.trim()) {
-          write_void_elem(&mut out, "link", &[("rel", canonical_rel), ("href", sanitize_url_slice(href))]);
-        }
-      }
-      HeadElement::Style(css) => {
-        out.push_str("<style>");
-        write_escaped_style(css, &mut out);
-        out.push_str("</style>");
-      }
-      HeadElement::PropertyMeta { property, content } => {
-        if !property.trim().is_empty() {
-          write_void_elem(&mut out, "meta", &[("property", property), ("content", content)]);
-        }
-      }
-      HeadElement::Charset(charset) => {
-        if let Some(canonical) = allowlisted_charset(charset.trim()) {
-          write_void_elem(&mut out, "meta", &[("charset", canonical)]);
-        }
-      }
-      HeadElement::HttpEquiv { http_equiv, content } => {
-        if let Some(canonical) = allowlisted_http_equiv(http_equiv.trim()) {
-          write_void_elem(&mut out, "meta", &[("http-equiv", canonical), ("content", content)]);
-        }
-      }
-      HeadElement::Preload { href, as_type, crossorigin } => {
-        let Some(canonical_as) = allowlisted_preload_as(as_type.trim()) else { continue };
-        let href = sanitize_url_slice(href);
-        match crossorigin.as_deref() {
-          None => write_void_elem(&mut out, "link", &[("rel", "preload"), ("href", href), ("as", canonical_as)]),
-          Some(co) => {
-            if let Some(canonical_co) = allowlisted_crossorigin(co.trim()) {
-              write_void_elem(&mut out, "link", &[("rel", "preload"), ("href", href), ("as", canonical_as), ("crossorigin", canonical_co)]);
-            }
-          }
-        }
-      }
-    }
+    el.visit(&mut out, write_void_elem, |dst, css| {
+      dst.push_str("<style>");
+      write_escaped_style(css, dst);
+      dst.push_str("</style>");
+    });
   }
   out
 }
@@ -626,25 +593,48 @@ pub enum StreamingMode {
 }
 pub type ErrorFallback = Arc<dyn Fn(&SsrError) -> String + Send + Sync>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+type HeaderEntry = (u64, bool, String, String);
+#[derive(Clone)]
 struct ResponseMetaState {
   status: Option<u16>,
-  headers: Vec<(bool, String, String)>,
+  headers: HashMap<String, (usize, Vec<HeaderEntry>)>,
+  next_seq: u64,
+  count: usize,
+  bytes: usize,
   sealed: bool,
   max_headers: usize,
   max_header_bytes: usize,
 }
 impl Default for ResponseMetaState {
   fn default() -> Self {
-    Self { status: None, headers: Vec::new(), sealed: false, max_headers: DEFAULT_MAX_RESPONSE_HEADERS, max_header_bytes: DEFAULT_MAX_RESPONSE_HEADER_BYTES }
+    Self { status: None, headers: HashMap::new(), next_seq: 0, count: 0, bytes: 0, sealed: false, max_headers: DEFAULT_MAX_RESPONSE_HEADERS, max_header_bytes: DEFAULT_MAX_RESPONSE_HEADER_BYTES }
   }
 }
+impl ResponseMetaState {
+  fn ordered_headers(&self) -> Vec<(bool, &str, &str)> {
+    let mut flat: Vec<_> = self.headers.values().flat_map(|(_, v)| v.iter()).collect();
+    flat.sort_unstable_by_key(|e| e.0);
+    flat.into_iter().map(|&(_, r, ref k, ref v)| (r, k.as_str(), v.as_str())).collect()
+  }
+}
+impl PartialEq for ResponseMetaState {
+  fn eq(&self, other: &Self) -> bool {
+    self.status == other.status
+      && self.sealed == other.sealed
+      && self.max_headers == other.max_headers
+      && self.max_header_bytes == other.max_header_bytes
+      && self.count == other.count
+      && self.bytes == other.bytes
+      && self.ordered_headers() == other.ordered_headers()
+  }
+}
+impl Eq for ResponseMetaState {}
 #[derive(Clone, Default)]
 pub struct ResponseMeta(Arc<Mutex<ResponseMetaState>>);
 impl fmt::Debug for ResponseMeta {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let g = lock(&self.0);
-    f.debug_struct("ResponseMeta").field("status", &g.status).field("headers", &g.headers.len()).field("sealed", &g.sealed).finish()
+    f.debug_struct("ResponseMeta").field("status", &g.status).field("headers", &g.count).field("sealed", &g.sealed).finish()
   }
 }
 impl PartialEq for ResponseMeta {
@@ -665,10 +655,7 @@ impl ResponseMeta {
   }
   fn try_mutate(&self, f: impl FnOnce(&mut ResponseMetaState) -> bool) -> bool {
     let mut g = lock(&self.0);
-    if g.sealed {
-      return false;
-    }
-    f(&mut g)
+    !g.sealed && f(&mut g)
   }
   pub fn set_status(&self, status: u16) -> bool {
     (100..=599).contains(&status)
@@ -678,22 +665,35 @@ impl ResponseMeta {
       })
   }
   fn try_set_header_locked(g: &mut ResponseMetaState, name: String, value: String, replace: bool) -> bool {
-    let entry_bytes = name.len().saturating_add(value.len());
-    let (mut kept_count, mut kept_bytes) = (0usize, 0usize);
-    for (_, k, v) in &g.headers {
-      if replace && k.eq_ignore_ascii_case(&name) {
-        continue;
-      }
-      kept_count += 1;
-      kept_bytes = kept_bytes.saturating_add(k.len().saturating_add(v.len()));
-    }
-    if kept_count.saturating_add(1) > g.max_headers || kept_bytes.saturating_add(entry_bytes) > g.max_header_bytes {
+    if name.len() > DEFAULT_MAX_HEADER_NAME_BYTES {
       return false;
     }
-    if replace {
-      g.headers.retain(|(_, k, _)| !k.eq_ignore_ascii_case(&name));
+    let mut low_buf = [0u8; DEFAULT_MAX_HEADER_NAME_BYTES];
+    for (dst, &b) in low_buf.iter_mut().zip(name.as_bytes()) {
+      *dst = b.to_ascii_lowercase();
     }
-    g.headers.push((replace, name, value));
+    let Ok(low_key) = std::str::from_utf8(&low_buf[..name.len()]) else { return false };
+    let entry_bytes = name.len().saturating_add(value.len());
+    let (drop_count, drop_bytes) = if replace { g.headers.get(low_key).map_or((0, 0), |(b, v)| (v.len(), *b)) } else { (0, 0) };
+    let new_count = g.count.saturating_sub(drop_count).saturating_add(1);
+    let new_bytes = g.bytes.saturating_sub(drop_bytes).saturating_add(entry_bytes);
+    if new_count > g.max_headers || new_bytes > g.max_header_bytes {
+      return false;
+    }
+    let seq = g.next_seq;
+    g.next_seq = g.next_seq.wrapping_add(1);
+    if let Some((bts, vec)) = g.headers.get_mut(low_key) {
+      if replace {
+        vec.clear();
+        *bts = entry_bytes;
+      } else {
+        *bts = bts.saturating_add(entry_bytes);
+      }
+      vec.push((seq, replace, name, value));
+    } else {
+      g.headers.insert(low_key.to_owned(), (entry_bytes, vec![(seq, replace, name, value)]));
+    }
+    (g.count, g.bytes) = (new_count, new_bytes);
     true
   }
   fn push_header(&self, name: String, value: String, replace: bool) -> bool {
@@ -732,15 +732,15 @@ impl ResponseMeta {
     lock(&self.0).status
   }
   pub fn headers(&self) -> Vec<(String, String)> {
-    lock(&self.0).headers.iter().map(|(_, k, v)| (k.clone(), v.clone())).collect()
+    lock(&self.0).ordered_headers().into_iter().map(|(_, k, v)| (k.to_owned(), v.to_owned())).collect()
   }
   pub fn apply_headers(&self, mut set: impl FnMut(&str, &str), mut append: impl FnMut(&str, &str)) {
-    let ops = {
+    let ops: Vec<_> = {
       let g = lock(&self.0);
-      if g.headers.is_empty() {
+      if g.count == 0 {
         return;
       }
-      g.headers.clone()
+      g.ordered_headers().into_iter().map(|(r, k, v)| (r, k.to_owned(), v.to_owned())).collect()
     };
     for (replace, k, v) in ops {
       if replace { set(&k, &v) } else { append(&k, &v) }
@@ -1316,13 +1316,13 @@ impl OooState {
     }
     let _ = write!(out, "{}$cordisRC({id})</script>", self.open);
   }
-  fn abort(&mut self, e: SsrError) -> Result<String, SsrError> {
+  fn abort(mut self, e: SsrError) -> Option<(Result<String, SsrError>, Self)> {
     self.core.inf = InFlight::new();
     self.core.err_fbs.clear();
     self.act.clear();
     self.tail = None;
     self.queued = None;
-    Err(e)
+    Some((Err(e), self))
   }
 }
 fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
@@ -1383,14 +1383,12 @@ fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
         for rid in std::mem::take(&mut s.act) {
           s.write_slot(rid, raw(FALLBACK), &mut c, None, &mut budget);
           if let Some(le) = budget.err.take() {
-            let err = s.abort(le);
-            return Some((err, s));
+            return s.abort(le);
           }
         }
         c.push_str(s.tail.take().as_deref().unwrap_or(""));
         if let Err(le) = s.core.account_bytes(c.len()) {
-          let err = s.abort(le);
-          return Some((err, s));
+          return s.abort(le);
         }
         return Some((Ok(c), s));
       }
@@ -1403,8 +1401,7 @@ fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
     let mut budget = s.core.budget(0);
     s.write_slot(id, node, &mut chunk, Some(&mut pend), &mut budget);
     if let Some(e) = budget.err.take() {
-      let err = s.abort(e);
-      return Some((err, s));
+      return s.abort(e);
     }
     s.core.nid = pend.1;
     s.core.spawn(pend.0, Some(&mut s.act));
@@ -1412,8 +1409,7 @@ fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
       chunk.push_str(s.tail.take().as_deref().unwrap_or(""));
     }
     if let Err(e) = s.core.account_bytes(chunk.len()) {
-      let err = s.abort(e);
-      return Some((err, s));
+      return s.abort(e);
     }
     Some((Ok(chunk), s))
   }))
@@ -1454,15 +1450,20 @@ impl InOrderState {
     self.core.spawn(pend.0, None);
     Ok(segs)
   }
+  fn check_output_limit(&self, out_len: usize) -> Option<SsrError> {
+    self
+      .core
+      .max_output_bytes
+      .filter(|&max| self.core.emitted_bytes.saturating_add(out_len).saturating_add(self.hs.pre.as_ref().map_or(0, String::len)) > max)
+      .map(|max| SsrError::Limit(format!("max output bytes ({max}) exceeded")))
+  }
   fn drain_queue(&mut self, q: &mut VecDeque<Seg>, out: &mut String, hoist_head: bool) -> DrainStop {
     if let Some(e) = self.limit_err.take() {
       return DrainStop::StrictErr(0, e);
     }
     while let Some(seg) = q.pop_front() {
-      if let Some(max) = self.core.max_output_bytes
-        && self.core.emitted_bytes.saturating_add(out.len()).saturating_add(self.hs.pre.as_ref().map_or(0, String::len)) > max
-      {
-        return DrainStop::StrictErr(0, SsrError::Limit(format!("max output bytes ({max}) exceeded")));
+      if let Some(e) = self.check_output_limit(out.len()) {
+        return DrainStop::StrictErr(0, e);
       }
       match seg {
         Seg::Html(h) if out.is_empty() => *out = h,
@@ -1519,10 +1520,8 @@ impl InOrderState {
         },
       }
     }
-    if let Some(max) = self.core.max_output_bytes
-      && self.core.emitted_bytes.saturating_add(out.len()).saturating_add(self.hs.pre.as_ref().map_or(0, String::len)) > max
-    {
-      return DrainStop::StrictErr(0, SsrError::Limit(format!("max output bytes ({max}) exceeded")));
+    if let Some(e) = self.check_output_limit(out.len()) {
+      return DrainStop::StrictErr(0, e);
     }
     DrainStop::Done
   }
@@ -1606,24 +1605,17 @@ fn in_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
       match stop {
         DrainStop::StrictErr(_, e) => return Some((Err(e), InOrderState::default())),
         DrainStop::Blocked => match s.poll_next().await {
-          Ok(true) => {}
-          Ok(false) => {
-            return match s.flush_head(true).await {
-              Ok(Some(b)) => Some((Ok(b), s)),
-              Ok(None) => None,
-              Err(e) => Some((Err(e), InOrderState::default())),
-            };
-          }
+          Ok(true) => continue,
+          Ok(false) => {}
           Err(e) => return Some((Err(e), InOrderState::default())),
         },
-        DrainStop::Done => {
-          return match s.flush_head(true).await {
-            Ok(Some(b)) => Some((Ok(b), s)),
-            Ok(None) => None,
-            Err(e) => Some((Err(e), InOrderState::default())),
-          };
-        }
+        DrainStop::Done => {}
       }
+      return match s.flush_head(true).await {
+        Ok(Some(b)) => Some((Ok(b), s)),
+        Ok(None) => None,
+        Err(e) => Some((Err(e), InOrderState::default())),
+      };
     }
   }))
 }
@@ -1688,27 +1680,26 @@ fn is_tag_boundary(s: &str, n: usize, allow_eof: bool) -> bool {
   s.as_bytes().get(n).map_or(allow_eof, |&c| is_boundary_byte(c))
 }
 
+fn lookup_sorted(s: &str, allowed: &[&'static str]) -> Option<&'static str> {
+  let mut buf = [0; 16];
+  let low = lower_ascii(s, &mut buf)?;
+  allowed.binary_search_by(|cand| cand.as_bytes().cmp(low)).ok().map(|i| allowed[i])
+}
 fn allowlisted_fragment_tag(tag: &str) -> Option<&'static str> {
   const ALLOWED: &[&str] = &[
     "a", "abbr", "address", "article", "aside", "b", "bdi", "bdo", "blockquote", "br", "caption", "cite", "code", "col", "colgroup", "data", "dd", "del", "details", "dfn", "div", "dl", "dt", "em",
     "figcaption", "figure", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "i", "img", "ins", "kbd", "li", "main", "mark", "nav", "ol", "p", "picture", "pre", "q", "rp",
     "rt", "ruby", "s", "samp", "search", "section", "small", "span", "strong", "sub", "summary", "sup", "table", "tbody", "td", "tfoot", "th", "thead", "time", "tr", "u", "ul", "var", "wbr",
   ];
-  let mut buf = [0; 16];
-  let low = lower_ascii(tag, &mut buf)?;
-  ALLOWED.binary_search_by(|cand| cand.as_bytes().cmp(low)).ok().map(|i| ALLOWED[i])
+  lookup_sorted(tag, ALLOWED)
 }
 fn allowlisted_link_rel(rel: &str) -> Option<&'static str> {
   const ALLOWED: &[&str] = &["alternate", "author", "canonical", "dns-prefetch", "help", "icon", "license", "next", "nofollow", "noopener", "noreferrer", "preconnect", "prev"];
-  let mut buf = [0; 16];
-  let low = lower_ascii(rel, &mut buf)?;
-  ALLOWED.binary_search_by(|cand| cand.as_bytes().cmp(low)).ok().map(|i| ALLOWED[i])
+  lookup_sorted(rel, ALLOWED)
 }
 fn allowlisted_charset(charset: &str) -> Option<&'static str> {
   const ALLOWED: &[&str] = &["iso-8859-1", "us-ascii", "utf-8", "windows-1252"];
-  let mut buf = [0; 16];
-  let low = lower_ascii(charset, &mut buf)?;
-  ALLOWED.binary_search_by(|cand| cand.as_bytes().cmp(low)).ok().map(|i| ALLOWED[i])
+  lookup_sorted(charset, ALLOWED)
 }
 fn allowlisted_http_equiv(directive: &str) -> Option<&'static str> {
   const ALLOWED: &[&str] = &["content-language", "x-dns-prefetch-control", "x-ua-compatible"];
@@ -1716,15 +1707,11 @@ fn allowlisted_http_equiv(directive: &str) -> Option<&'static str> {
 }
 fn allowlisted_preload_as(as_type: &str) -> Option<&'static str> {
   const ALLOWED: &[&str] = &["audio", "fetch", "font", "image", "style", "track", "video"];
-  let mut buf = [0; 16];
-  let low = lower_ascii(as_type, &mut buf)?;
-  ALLOWED.binary_search_by(|cand| cand.as_bytes().cmp(low)).ok().map(|i| ALLOWED[i])
+  lookup_sorted(as_type, ALLOWED)
 }
 fn allowlisted_crossorigin(co: &str) -> Option<&'static str> {
   const ALLOWED: &[&str] = &["", "anonymous", "use-credentials"];
-  let mut buf = [0; 16];
-  let low = lower_ascii(co, &mut buf)?;
-  ALLOWED.binary_search_by(|cand| cand.as_bytes().cmp(low)).ok().map(|i| ALLOWED[i])
+  lookup_sorted(co, ALLOWED)
 }
 fn is_blocked_fragment_id(val: &str) -> bool {
   const BLOCKED_DOM_GLOBALS: &[&str] = &[
@@ -1734,11 +1721,7 @@ fn is_blocked_fragment_id(val: &str) -> bool {
     "valueof", "window",
   ];
   let t = val.trim();
-  if t.is_empty() || has_ascii_prefix(t, b"cordis-") || has_ascii_prefix(t, b"$cordis") || t.eq_ignore_ascii_case("cordis") {
-    return true;
-  }
-  let mut buf = [0; 16];
-  lower_ascii(t, &mut buf).is_some_and(|low| BLOCKED_DOM_GLOBALS.binary_search_by(|cand| cand.as_bytes().cmp(low)).is_ok())
+  t.is_empty() || has_ascii_prefix(t, b"cordis-") || has_ascii_prefix(t, b"$cordis") || t.eq_ignore_ascii_case("cordis") || lookup_sorted(t, BLOCKED_DOM_GLOBALS).is_some()
 }
 fn is_allowed_fragment_attr_pair(k: &str, v: &str) -> bool {
   if !valid_name(k) {
@@ -1789,11 +1772,14 @@ fn esc_byte(s: &str, p: usize, o: &mut String) -> usize {
 fn find_attr_escape(s: &str, i: usize) -> Option<usize> {
   s.as_bytes()[i..].iter().position(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\'')).map(|r| i + r)
 }
+fn is_tag_match(s: &str, pre: &str, tag: &[u8], allow_eof: bool) -> bool {
+  s.strip_prefix(pre).is_some_and(|a| has_ascii_prefix(a, tag) && is_tag_boundary(a, tag.len(), allow_eof))
+}
 fn find_template_close(s: &str, mut i: usize) -> Option<usize> {
   let b = s.as_bytes();
   while let Some(rel) = memchr(b'<', &b[i..]) {
     let pos = i + rel;
-    if s[pos..].strip_prefix("</").is_some_and(|a| has_ascii_prefix(a, b"template") && is_tag_boundary(a, 8, true)) {
+    if is_tag_match(&s[pos..], "</", b"template", true) {
       return Some(pos);
     }
     i = pos + 1;
@@ -1827,6 +1813,102 @@ def_esc!(
 
 const RAW_TAGS: &[&str] = &["textarea", "style", "script", "title", "xmp", "iframe", "noembed", "noframes", "noscript", "plaintext"];
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct ScriptEsc(u8);
+impl ScriptEsc {
+  const NONE: Self = Self(0);
+  const COMMENT_START: Self = Self(1);
+  const ESCAPED: Self = Self(3);
+  const DOUBLE: Self = Self(6);
+  const fn is_active(self) -> bool {
+    self.0 > 0
+  }
+  const fn is_double(self) -> bool {
+    self.0 >= 6
+  }
+  fn step(&mut self, bytes: &[u8]) {
+    if bytes.len() > 3 {
+      self.0 = if self.0 >= 6 { 6 } else { 3 };
+    }
+    for &c in bytes.get(bytes.len().saturating_sub(3)..).unwrap_or(bytes) {
+      self.0 = match (self.0, c) {
+        (1, b'-') => 2,
+        (2 | 4 | 5, b'-') => 5,
+        (3, b'-') => 4,
+        (1..=5, _) => 3,
+        (6, b'-') => 7,
+        (7 | 8, b'-') => 8,
+        (6..=8, _) => 6,
+        (other, _) => other,
+      };
+    }
+  }
+  fn on_gt(&mut self) {
+    self.0 = match self.0 {
+      1 | 2 | 5 | 8 => 0,
+      6.. => 6,
+      _ => 3,
+    };
+  }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct CommentState(u8, u8);
+impl CommentState {
+  fn reset_body(&mut self) {
+    (self.0, self.1) = (2, 0);
+  }
+  fn step(&mut self, bytes: &[u8]) {
+    if bytes.len() > 3 {
+      self.reset_body();
+    }
+    for &c in bytes.get(bytes.len().saturating_sub(3)..).unwrap_or(bytes) {
+      if self.0 == 0 && c == b'-' {
+        (self.0, self.1) = (1, 1);
+      } else {
+        self.0 = 2;
+        self.1 = match (self.1, c) {
+          (3, b'-') => 1,
+          (_, b'-') => (self.1 + 1).min(2),
+          (2, b'!') => 3,
+          _ => 0,
+        };
+      }
+    }
+  }
+  fn on_gt(&mut self) -> bool {
+    self.0 < 2 || self.1 >= 2 || {
+      self.reset_body();
+      false
+    }
+  }
+  const fn close_suffix(self) -> &'static str {
+    ["-->", "->", ">"][if self.1 >= 2 { 2 } else { self.1 as usize }]
+  }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct CdataState(u8);
+impl CdataState {
+  fn step(&mut self, bytes: &[u8]) {
+    if bytes.len() > 2 {
+      self.0 = 0;
+    }
+    for &c in bytes.get(bytes.len().saturating_sub(2)..).unwrap_or(bytes) {
+      self.0 = if c == b']' { (self.0 + 1).min(2) } else { 0 };
+    }
+  }
+  fn on_gt(&mut self) -> bool {
+    self.0 >= 2 || {
+      self.0 = 0;
+      false
+    }
+  }
+  const fn close_suffix(self) -> &'static str {
+    ["]]>", "]>", ">"][if self.0 >= 2 { 2 } else { self.0 as usize }]
+  }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TagPending {
   None,
@@ -1841,15 +1923,15 @@ enum ScanMode {
   #[default]
   Data,
   Tag(u8, u8, TagPending),
-  Comment(u8, u8),
+  Comment(CommentState),
   BogusDecl,
-  Cdata(u8),
+  Cdata(CdataState),
 }
 #[derive(Clone, Copy)]
 enum TokKind {
   CloseTemplate,
   Tag(TagPending),
-  ScriptEsc(u8),
+  ScriptEsc(ScriptEsc),
   Comment,
   Cdata,
   BogusDecl,
@@ -1906,45 +1988,13 @@ fn advance(s: &str, i: usize, delim: u8, out: &mut String) -> Option<(usize, boo
   out.push_str(&s[i..pos]);
   Some((pos, b[pos] == delim))
 }
-fn step_comment(start: &mut u8, dashes: &mut u8, bytes: &[u8]) {
-  let tail = if bytes.len() > 3 {
-    (*start, *dashes) = (2, 0);
-    &bytes[bytes.len() - 3..]
-  } else {
-    bytes
-  };
-  for &c in tail {
-    if *start == 0 && c == b'-' {
-      (*start, *dashes) = (1, 1);
-    } else {
-      *start = 2;
-      *dashes = match (*dashes, c) {
-        (3, b'-') => 1,
-        (_, b'-') => (*dashes + 1).min(2),
-        (2, b'!') => 3,
-        _ => 0,
-      };
-    }
-  }
-}
-fn step_cdata(brackets: &mut u8, bytes: &[u8]) {
-  let tail = if bytes.len() > 2 {
-    *brackets = 0;
-    &bytes[bytes.len() - 2..]
-  } else {
-    bytes
-  };
-  for &c in tail {
-    *brackets = if c == b']' { (*brackets + 1).min(2) } else { 0 };
-  }
-}
 
 #[derive(Default)]
 struct TemplateScanState {
   depth: usize,
   foreign_depth: usize,
   raw_tag: Option<&'static str>,
-  script_esc: u8,
+  script_esc: ScriptEsc,
   mode: ScanMode,
   buf: [u8; 10],
   buf_len: u8,
@@ -1978,10 +2028,10 @@ impl TemplateScanState {
       return;
     }
     if self.raw_tag == Some("script") && tag.eq_ignore_ascii_case("script") {
-      if self.script_esc >= 6 {
-        self.script_esc = 3;
+      if self.script_esc.is_double() {
+        self.script_esc = ScriptEsc::ESCAPED;
       } else {
-        (self.raw_tag, self.script_esc) = (None, 0);
+        (self.raw_tag, self.script_esc) = (None, ScriptEsc::NONE);
       }
     } else if self.raw_tag.is_some_and(|rt| rt != "plaintext" && tag.eq_ignore_ascii_case(rt)) {
       self.raw_tag = None;
@@ -1998,8 +2048,8 @@ impl TemplateScanState {
     let buf = self.buf;
     let slice = &buf[..n];
     self.buf_len = 0;
-    if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc > 0 {
-      self.step_script_esc(slice);
+    if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc.is_active() {
+      self.script_esc.step(slice);
     }
     let text = String::from_utf8_lossy(slice);
     if let Some(rest) = text.strip_prefix('<') {
@@ -2019,34 +2069,18 @@ impl TemplateScanState {
         out.push('>');
         self.finish_tag(p, st == 6 && q == 0);
       }
-      ScanMode::Comment(_, da) => {
-        out.push_str(match da {
-          0 => "-->",
-          1 => "->",
-          _ => ">",
-        });
-        self.mode = ScanMode::Data;
-      }
-      ScanMode::BogusDecl => {
-        out.push('>');
-        self.mode = ScanMode::Data;
-      }
-      ScanMode::Cdata(br) => {
-        out.push_str(match br {
-          0 => "]]>",
-          1 => "]>",
-          _ => ">",
-        });
-        self.mode = ScanMode::Data;
-      }
+      ScanMode::Comment(c) => out.push_str(c.close_suffix()),
+      ScanMode::BogusDecl => out.push('>'),
+      ScanMode::Cdata(cd) => out.push_str(cd.close_suffix()),
     }
+    self.mode = ScanMode::Data;
     if let Some(rt) = self.raw_tag.take() {
       if rt == "script" {
-        if self.script_esc >= 6 {
+        if self.script_esc.is_double() {
           out.push_str("</script>");
         }
         out.push_str("</script>");
-        self.script_esc = 0;
+        self.script_esc = ScriptEsc::NONE;
       } else if rt != "plaintext" {
         out.extend(["</", rt, ">"]);
       }
@@ -2076,11 +2110,11 @@ impl TemplateScanState {
       return if partial { Classify::Partial } else { Classify::None };
     }
     if let Some(rt) = self.raw_tag {
-      let m = match (rt, self.script_esc) {
-        ("script", 0) => check(b"<!--", b"", true, TokKind::Comment).or_else(|| check(b"</", b"script", false, TokKind::Tag(TagPending::CloseRaw))),
-        ("script", 1..=5) => check(b"</", b"script", false, TokKind::Tag(TagPending::CloseRaw)).or_else(|| check(b"<", b"script", false, TokKind::ScriptEsc(6))),
-        ("script", _) => check(b"</", b"script", false, TokKind::ScriptEsc(3)),
-        ("plaintext", _) => None,
+      let m = match rt {
+        "script" if !self.script_esc.is_active() => check(b"<!--", b"", true, TokKind::Comment).or_else(|| check(b"</", b"script", false, TokKind::Tag(TagPending::CloseRaw))),
+        "script" if !self.script_esc.is_double() => check(b"</", b"script", false, TokKind::Tag(TagPending::CloseRaw)).or_else(|| check(b"<", b"script", false, TokKind::ScriptEsc(ScriptEsc::DOUBLE))),
+        "script" => check(b"</", b"script", false, TokKind::ScriptEsc(ScriptEsc::ESCAPED)),
+        "plaintext" => None,
         _ => check(b"</", rt.as_bytes(), false, TokKind::Tag(TagPending::CloseRaw)),
       };
       return m.unwrap_or(if partial { Classify::Partial } else { Classify::None });
@@ -2132,9 +2166,9 @@ impl TemplateScanState {
       TokKind::CloseTemplate => {}
       TokKind::Tag(p) => self.mode = ScanMode::Tag(1, 0, p),
       TokKind::ScriptEsc(v) => self.script_esc = v,
-      TokKind::Comment if self.raw_tag == Some("script") => self.script_esc = 1,
-      TokKind::Comment => self.mode = ScanMode::Comment(0, 0),
-      TokKind::Cdata => self.mode = ScanMode::Cdata(0),
+      TokKind::Comment if self.raw_tag == Some("script") => self.script_esc = ScriptEsc::COMMENT_START,
+      TokKind::Comment => self.mode = ScanMode::Comment(CommentState::default()),
+      TokKind::Cdata => self.mode = ScanMode::Cdata(CdataState(0)),
       TokKind::BogusDecl => self.mode = ScanMode::BogusDecl,
       TokKind::GenericTag => self.mode = ScanMode::Tag(0, 0, TagPending::None),
     }
@@ -2147,29 +2181,9 @@ impl TemplateScanState {
       TagPending::OpenForeign if !self_closing => self.foreign_depth += 1,
       TagPending::OpenForeign => {}
       TagPending::CloseForeign => self.foreign_depth = self.foreign_depth.saturating_sub(1),
-      TagPending::OpenRaw(rt) if !self_closing => (self.raw_tag, self.script_esc) = (Some(rt), 0),
+      TagPending::OpenRaw(rt) if !self_closing => (self.raw_tag, self.script_esc) = (Some(rt), ScriptEsc::NONE),
       TagPending::OpenRaw(_) => {}
-      TagPending::CloseRaw => (self.raw_tag, self.script_esc) = (None, 0),
-    }
-  }
-  fn step_script_esc(&mut self, bytes: &[u8]) {
-    let tail = if bytes.len() > 3 {
-      self.script_esc = if self.script_esc >= 6 { 6 } else { 3 };
-      &bytes[bytes.len() - 3..]
-    } else {
-      bytes
-    };
-    for &c in tail {
-      self.script_esc = match (self.script_esc, c) {
-        (1, b'-') => 2,
-        (2 | 4 | 5, b'-') => 5,
-        (3, b'-') => 4,
-        (1..=5, _) => 3,
-        (6, b'-') => 7,
-        (7 | 8, b'-') => 8,
-        (6..=8, _) => 6,
-        (other, _) => other,
-      };
+      TagPending::CloseRaw => (self.raw_tag, self.script_esc) = (None, ScriptEsc::NONE),
     }
   }
   fn scan_lt(&mut self, s: &str, pos: usize, out: &mut String) -> Option<usize> {
@@ -2186,8 +2200,8 @@ impl TemplateScanState {
       }
       Classify::None => {
         out.push('<');
-        if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc > 0 {
-          self.step_script_esc(b"<");
+        if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc.is_active() {
+          self.script_esc.step(b"<");
         }
         Some(pos + 1)
       }
@@ -2198,34 +2212,26 @@ impl TemplateScanState {
     let res = advance(s, i, delim, out);
     let seg = &b[i..res.map_or(b.len(), |(pos, _)| pos)];
     match &mut self.mode {
-      ScanMode::Data => self.step_script_esc(seg),
-      ScanMode::Comment(st, da) => step_comment(st, da, seg),
-      ScanMode::Cdata(br) => step_cdata(br, seg),
+      ScanMode::Data => self.script_esc.step(seg),
+      ScanMode::Comment(c) => c.step(seg),
+      ScanMode::Cdata(cd) => cd.step(seg),
       ScanMode::Tag(..) | ScanMode::BogusDecl => {}
     }
     let (pos, hit) = res?;
     if hit {
       out.push(delim as char);
       match self.mode {
-        ScanMode::Data => {
-          self.script_esc = if matches!(self.script_esc, 1 | 2 | 5 | 8) {
-            0
-          } else if self.script_esc >= 6 {
-            6
-          } else {
-            3
-          };
-        }
+        ScanMode::Data => self.script_esc.on_gt(),
         ScanMode::Tag(_, _, p) => self.mode = ScanMode::Tag(1, 0, p),
-        ScanMode::Comment(st, da) => self.mode = if st < 2 || da >= 2 { ScanMode::Data } else { ScanMode::Comment(2, 0) },
+        ScanMode::Comment(mut c) => self.mode = if c.on_gt() { ScanMode::Data } else { ScanMode::Comment(c) },
         ScanMode::BogusDecl => self.mode = ScanMode::Data,
-        ScanMode::Cdata(br) => self.mode = if br >= 2 { ScanMode::Data } else { ScanMode::Cdata(0) },
+        ScanMode::Cdata(mut cd) => self.mode = if cd.on_gt() { ScanMode::Data } else { ScanMode::Cdata(cd) },
       }
       Some(pos + 1)
     } else {
-      match self.mode {
-        ScanMode::Comment(..) => self.mode = ScanMode::Comment(2, 0),
-        ScanMode::Cdata(..) => self.mode = ScanMode::Cdata(0),
+      match &mut self.mode {
+        ScanMode::Comment(c) => c.reset_body(),
+        ScanMode::Cdata(cd) => cd.0 = 0,
         _ => {}
       }
       self.scan_lt(s, pos, out)
@@ -2257,15 +2263,15 @@ impl TemplateScanState {
         Classify::None => {
           out.push_str(&String::from_utf8_lossy(&self.buf[..old]));
           self.buf_len = 0;
-          if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc > 0 {
-            self.step_script_esc(&tmp[..old]);
+          if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc.is_active() {
+            self.script_esc.step(&tmp[..old]);
           }
         }
       }
     }
     while i < b.len() {
       match self.mode {
-        ScanMode::Data if self.raw_tag != Some("script") || self.script_esc == 0 => {
+        ScanMode::Data if self.raw_tag != Some("script") || !self.script_esc.is_active() => {
           let Some(rel) = memchr(b'<', &b[i..]) else {
             out.push_str(&s[i..]);
             return;
@@ -2422,11 +2428,11 @@ pub fn scan_tag_open(s: &str) -> Option<(&str, &str, bool)> {
   None
 }
 
-fn scan_gt_ending_with(src: &str, pred: impl Fn(&[u8]) -> bool) -> Option<usize> {
-  let (b, mut i) = (src.as_bytes(), 0);
+fn scan_gt_state(b: &[u8], mut step_gt: impl FnMut(&[u8]) -> bool) -> Option<usize> {
+  let mut i = 0;
   while let Some(rel) = memchr(b'>', &b[i..]) {
     let gt = i + rel;
-    if pred(&b[..gt]) {
+    if step_gt(&b[i..gt]) {
       return Some(gt + 1);
     }
     i = gt + 1;
@@ -2436,14 +2442,12 @@ fn scan_gt_ending_with(src: &str, pred: impl Fn(&[u8]) -> bool) -> Option<usize>
 
 /// Scans an HTML comment starting at `<!--`, returning its byte length per HTML5.
 pub fn scan_html_comment(src: &str) -> Option<usize> {
-  let c = src.strip_prefix("<!--")?;
-  if c.starts_with('>') {
-    return Some(5);
-  }
-  if c.starts_with("->") {
-    return Some(6);
-  }
-  scan_gt_ending_with(c, |p| p.ends_with(b"--") || p.ends_with(b"--!")).map(|n| 4 + n)
+  let mut st = CommentState::default();
+  scan_gt_state(src.strip_prefix("<!--")?.as_bytes(), |seg| {
+    st.step(seg);
+    st.on_gt()
+  })
+  .map(|n| 4 + n)
 }
 
 /// Scans an HTML markup declaration (`<!...>` or `<?...>`, including comments and CDATA) starting at `<`.
@@ -2452,7 +2456,12 @@ pub fn scan_markup_decl(src: &str) -> Option<usize> {
   if r.starts_with("!--") {
     scan_html_comment(src)
   } else if let Some(after) = r.strip_prefix("![CDATA[") {
-    scan_gt_ending_with(after, |p| p.ends_with(b"]]")).map(|n| 9 + n)
+    let mut st = CdataState(0);
+    scan_gt_state(after.as_bytes(), |seg| {
+      st.step(seg);
+      st.on_gt()
+    })
+    .map(|n| 9 + n)
   } else if r.starts_with(['!', '?']) {
     memchr(b'>', r.as_bytes()).map(|i| i + 2)
   } else {
@@ -2529,35 +2538,35 @@ pub fn scan_close_tag_exact(src: &str, tag: &str) -> Option<usize> {
 
 /// Finds the first `</tag([ \t\r\n\f/][^>]*)?>` closing tag in `src`, returning `(start_offset, end_offset)`.
 pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
-  let (b, is_script, mut i, mut esc, mut esc_start) = (src.as_bytes(), tag.eq_ignore_ascii_case("script"), 0, 0u8, 0usize);
-  while let Some(rel) = if esc == 0 { memchr(b'<', &b[i..]) } else { memchr2(b'<', b'>', &b[i..]) } {
+  let (b, is_script, mut i, mut esc) = (src.as_bytes(), tag.eq_ignore_ascii_case("script"), 0, ScriptEsc::NONE);
+  while let Some(rel) = if esc.is_active() { memchr2(b'<', b'>', &b[i..]) } else { memchr(b'<', &b[i..]) } {
     let pos = i + rel;
-    if esc > 0 && b[pos] == b'>' {
-      if pos >= esc_start + 2 && b[..pos].ends_with(b"--") {
-        esc = 0;
-      }
+    if esc.is_active() {
+      esc.step(&b[i..pos]);
+    }
+    if esc.is_active() && b[pos] == b'>' {
+      esc.on_gt();
       i = pos + 1;
-    } else if is_script && esc == 0 && src[pos..].starts_with("<!--") {
-      let after = &src[pos + 4..];
-      if after.starts_with('>') {
-        i = pos + 5;
-      } else if after.starts_with("->") {
-        i = pos + 6;
+    } else if is_script && !esc.is_active() && src[pos..].starts_with("<!--") {
+      (esc, i) = (ScriptEsc::COMMENT_START, pos + 4);
+    } else if esc.is_double() {
+      if is_tag_match(&src[pos..], "</", b"script", false) {
+        (esc, i) = (ScriptEsc::ESCAPED, pos + 8);
       } else {
-        (esc, esc_start, i) = (1, pos + 4, pos + 4);
-      }
-    } else if esc == 2 {
-      if src[pos..].strip_prefix("</").is_some_and(|a| has_ascii_prefix(a, b"script") && is_tag_boundary(a, 6, false)) {
-        (esc, esc_start, i) = (1, pos + 9, pos + 9);
-      } else {
+        esc.step(b"<");
         i = pos + 1;
       }
     } else {
       match scan_close_tag_inner(&src[pos..], tag, false) {
         CloseTagScan::Matched(len) => return Some((pos, pos + len)),
         CloseTagScan::NoGt => return None,
-        CloseTagScan::NoMatch if is_script && esc == 1 && has_ascii_prefix(&src[pos + 1..], b"script") && is_tag_boundary(&src[pos + 1..], 6, false) => (esc, esc_start, i) = (2, pos + 8, pos + 8),
-        CloseTagScan::NoMatch => i = pos + 1,
+        CloseTagScan::NoMatch if is_script && esc.is_active() && is_tag_match(&src[pos..], "<", b"script", false) => (esc, i) = (ScriptEsc::DOUBLE, pos + 7),
+        CloseTagScan::NoMatch => {
+          if esc.is_active() {
+            esc.step(b"<");
+          }
+          i = pos + 1;
+        }
       }
     }
   }

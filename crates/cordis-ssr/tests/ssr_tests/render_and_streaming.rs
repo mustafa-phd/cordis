@@ -1859,6 +1859,37 @@ fn response_meta_header_count_size_and_head_collector_caps() {
   assert!(!html.contains(&format!("m-{}", DEFAULT_MAX_HEAD_ELEMENTS)));
 }
 
+#[test]
+fn response_meta_indexed_replace_multi_append_and_equality() {
+  // Replacing multiple appended headers frees all their slots & bytes atomically and moves the replacement to the end.
+  let meta = ResponseMeta::with_limits(3, 64);
+  assert!(meta.append_header("Set-Cookie", "a=1"));
+  assert!(meta.insert_header("X-Keep", "ok"));
+  assert!(meta.append_header("set-cookie", "b=2"));
+  assert!(!meta.append_header("X-Extra", "nope")); // at cap (3)
+  assert!(meta.insert_header("SET-COOKIE", "c=3")); // drops 2 entries, adds 1 -> count = 2
+  assert!(meta.append_header("X-Extra", "yes")); // now count = 3 <= cap
+  assert_eq!(meta.headers(), vec![("X-Keep".into(), "ok".into()), ("SET-COOKIE".into(), "c=3".into()), ("X-Extra".into(), "yes".into())]);
+
+  let ops = std::cell::RefCell::new(Vec::new());
+  meta.apply_headers(|k, v| ops.borrow_mut().push(("set", k.to_owned(), v.to_owned())), |k, v| ops.borrow_mut().push(("append", k.to_owned(), v.to_owned())));
+  assert_eq!(ops.into_inner(), vec![("set", "X-Keep".into(), "ok".into()), ("set", "SET-COOKIE".into(), "c=3".into()), ("append", "X-Extra".into(), "yes".into())]);
+
+  // Equality ignores internal sequence numbers and prior replacement history.
+  let fresh = ResponseMeta::with_limits(3, 64);
+  assert!(fresh.insert_header("X-Keep", "ok"));
+  assert!(fresh.insert_header("SET-COOKIE", "c=3"));
+  assert!(fresh.append_header("X-Extra", "yes"));
+  assert_eq!(meta, fresh);
+
+  // Repeated replacements at cap succeed without leaking count or bytes.
+  let cap1 = ResponseMeta::with_limits(1, 16);
+  for i in 0..200 {
+    assert!(cap1.insert_header("X-Iter", format!("{i}")));
+  }
+  assert_eq!(cap1.headers(), vec![("X-Iter".into(), "199".into())]);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn streaming_output_byte_and_suspense_fanout_caps_across_modes() {
