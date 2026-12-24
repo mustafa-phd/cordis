@@ -61,6 +61,7 @@ fn python_preset_excludes_plugin_py_and_adds_p_src_when_under_src() {
 fn typescript_preset_reads_custom_outdir_and_rejects_traversal_or_absolute() {
   let make_spec = |dir: &Path| ResolvedPluginBuild {
     id: "ts-test".into(),
+    explicit_id: Some("ts-test".into()),
     source_dir: dir.to_path_buf(),
     toolchain: PluginToolchain::TypeScript,
     sign_key_path: None,
@@ -169,6 +170,7 @@ async fn build_single_plugin_prepends_local_node_modules_bin_for_jco_and_tsc() {
   let steps = preset_build_steps(PluginToolchain::TypeScript, &src_dir, "wasm32-wasip2", "plugin", false, &out_wasm);
   let spec = ResolvedPluginBuild {
     id: "ts-local-bin".into(),
+    explicit_id: Some("ts-local-bin".into()),
     source_dir: src_dir.clone(),
     toolchain: PluginToolchain::TypeScript,
     sign_key_path: None,

@@ -850,6 +850,8 @@ pub mod hmr {
       hmr: WasmHmr,
       auth_token: Arc<str>,
       auth_digest: Blake3Hash,
+      events_cookie_token: Arc<str>,
+      events_cookie_digest: Blake3Hash,
     }
 
     impl HmrHttpControl {
@@ -862,7 +864,15 @@ pub mod hmr {
       pub fn with_token(hmr: WasmHmr, token: impl Into<String>) -> Self {
         let token = token.into();
         let auth_digest = blake3_hash(token.as_bytes());
-        Self { hmr, auth_token: Arc::from(token), auth_digest }
+        let events_cookie_token = if token.is_empty() {
+          String::new()
+        } else {
+          let mut bytes = [0u8; 32];
+          getrandom::fill(&mut bytes).expect("OS CSPRNG failed");
+          encode_hex_lower(&bytes)
+        };
+        let events_cookie_digest = blake3_hash(events_cookie_token.as_bytes());
+        Self { hmr, auth_token: Arc::from(token), auth_digest, events_cookie_token: Arc::from(events_cookie_token), events_cookie_digest }
       }
 
       pub fn auth_token(&self) -> &str {
@@ -882,14 +892,14 @@ pub mod hmr {
         }
       }
 
-      fn verify(&self, tok: &str) -> bool {
-        !self.auth_token.is_empty() && !tok.is_empty() && self.auth_digest == blake3_hash(tok.as_bytes())
+      fn verify_digest(expected_non_empty: bool, expected_digest: Blake3Hash, tok: &str) -> bool {
+        expected_non_empty && !tok.is_empty() && expected_digest == blake3_hash(tok.as_bytes())
       }
 
       fn has_bearer(&self, req: &web::HttpRequest) -> bool {
         single_hdr(req, "authorization", 4096).is_some_and(|raw| {
           let s = raw.trim();
-          s.len() >= 7 && s.is_char_boundary(7) && s[..7].eq_ignore_ascii_case("bearer ") && self.verify(s[7..].trim_start())
+          s.len() >= 7 && s.is_char_boundary(7) && s[..7].eq_ignore_ascii_case("bearer ") && Self::verify_digest(!self.auth_token.is_empty(), self.auth_digest, s[7..].trim_start())
         })
       }
 
@@ -907,15 +917,15 @@ pub mod hmr {
           }
           parse_cookie_header_into(raw, &mut cookies);
         }
-        cookies.get(HMR_SESSION_COOKIE_NAME).is_some_and(|tok| self.verify(tok))
+        cookies.get(HMR_SESSION_COOKIE_NAME).is_some_and(|tok| Self::verify_digest(!self.events_cookie_token.is_empty(), self.events_cookie_digest, tok))
       }
 
       fn handle_client_js(&self, req: &web::HttpRequest, head: bool) -> web::HttpResponse {
-        if self.auth_token.is_empty() {
+        if self.auth_token.is_empty() || self.events_cookie_token.is_empty() {
           return web::HttpResponse::Unauthorized().body("unauthorized");
         }
         let opts = CookieOptions::new().with_path(HMR_EVENTS_ROUTE).with_same_site(SameSite::Strict);
-        let Ok(cookie) = format_set_cookie(HMR_SESSION_COOKIE_NAME, &self.auth_token, &opts) else {
+        let Ok(cookie) = format_set_cookie(HMR_SESSION_COOKIE_NAME, &self.events_cookie_token, &opts) else {
           return web::HttpResponse::InternalServerError().body("invalid cookie");
         };
         let mut r = if head { web::HttpResponse::NoContent() } else { web::HttpResponse::Ok() };
@@ -1096,7 +1106,9 @@ mod build_impl {
   use crate::cli::internal::{ConfineError, canonicalize_under_canon_root, has_traversal_or_abs, non_empty_parent, parent_dir_or_dot, resolve_relative_path, write_file_atomic};
   use crate::cli::{BuildOptions, DevOptions};
   pub use crate::runtime::config::{BuildRunOptions, DEFAULT_IGNORED_WATCH_DIRS};
-  use crate::runtime::config::{DEFAULT_WIT_WORLD, PluginBuildConfig, PluginPolicyError, PluginToolchain, extract_plugin_builds, validate_secret_key_permissions, validate_wit_world};
+  use crate::runtime::config::{
+    DEFAULT_WIT_WORLD, PluginBuildConfig, PluginPolicyError, PluginToolchain, extract_plugin_builds, resolve_wasm_signing_plugin_name, validate_secret_key_permissions, validate_wit_world,
+  };
   use crate::runtime::diagnostics::integrity::{load_secret_key, load_trust_store_from_paths};
   use crate::runtime::worker::debouncer::run_debounced_channel_loop;
   use crate::runtime::worker::{NativeRuntime, WatchDebouncer, build_logger};
@@ -1169,6 +1181,7 @@ mod build_impl {
   #[derive(Debug, Clone)]
   pub struct ResolvedPluginBuild {
     pub id: String,
+    pub explicit_id: Option<String>,
     pub source_dir: PathBuf,
     pub toolchain: PluginToolchain,
     pub sign_key_path: Option<PathBuf>,
@@ -1815,8 +1828,11 @@ mod build_impl {
           };
           (tc, vec![c.build.clone()], false, false)
         };
+        let explicit_id = c.id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        let id = explicit_id.clone().unwrap_or_else(|| format!("plugin-{i}"));
         Ok(ResolvedPluginBuild {
-          id: c.id.clone().unwrap_or_else(|| format!("plugin-{i}")),
+          id,
+          explicit_id,
           source_dir,
           toolchain: tc,
           sign_key_path: c.sign_key.as_deref().or(opts.sign_key.as_deref()).map(join),
@@ -1990,7 +2006,8 @@ mod build_impl {
       (None, k) => k,
     };
     let signed = if let Some(key) = sk {
-      atomic_write_wasm_signature(&spec.output_path, &WasmSignatureEnvelope::sign(&key, &bytes, Some(spec.id.clone())).map_err(bmsg)?)?;
+      let plugin_name = resolve_wasm_signing_plugin_name(&spec.output_path, None, spec.explicit_id.as_deref());
+      atomic_write_wasm_signature(&spec.output_path, &WasmSignatureEnvelope::sign(&key, &bytes, plugin_name).map_err(bmsg)?)?;
       true
     } else {
       false

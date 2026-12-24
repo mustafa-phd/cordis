@@ -345,7 +345,7 @@ async fn include_accepts_typed_wasm_manifests_and_enforces_signed_sidecar_immuta
 #[cfg(feature = "hmr")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hmr_sse_stream_encodes_reload_events_with_wire_envelope() {
-  use cordis_cli::builder::hmr::{HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, WasmHmr};
+  use cordis_cli::builder::hmr::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, WasmHmr};
   use ntex::http::body::{Body, ResponseBody};
   use ntex::util::Bytes;
   use ntex::web::test::TestRequest;
@@ -356,7 +356,13 @@ async fn hmr_sse_stream_encodes_reload_events_with_wire_envelope() {
   let ctrl = HmrHttpControl::new(hmr.clone());
   let token = ctrl.auth_token().to_owned();
 
-  let req = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", format!("{HMR_SESSION_COOKIE_NAME}={token}")).to_http_request();
+  let req_js = TestRequest::get().uri(HMR_CLIENT_ROUTE).header("host", "127.0.0.1:3000").to_http_request();
+  let resp_js = ctrl.handle_ntex_request(&req_js, Bytes::new()).await;
+  assert_eq!(resp_js.status(), 200);
+  let cookie_token = resp_js.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().trim().strip_prefix(&format!("{HMR_SESSION_COOKIE_NAME}=")).unwrap().to_owned();
+  assert_ne!(cookie_token, token);
+
+  let req = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", format!("{HMR_SESSION_COOKIE_NAME}={cookie_token}")).to_http_request();
   let mut resp = ctrl.handle_ntex_request(&req, Bytes::new()).await;
   assert_eq!(resp.status(), 200);
 
