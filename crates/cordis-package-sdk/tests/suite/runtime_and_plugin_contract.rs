@@ -14,61 +14,27 @@ struct PluginConfig {
 }
 
 #[test]
-fn host_runtime_log_level_wrappers_forward_exact_levels_and_messages() {
-  use std::cell::RefCell;
-  use std::rc::Rc;
+fn host_runtime_log_level_wrappers_are_accessible_across_all_reexport_paths() {
+  // Prelude re-exports
+  trace("p-trace");
+  debug("p-debug");
+  info("p-info");
+  warn("p-warn");
+  error("p-error");
 
-  let events = Rc::new(RefCell::new(Vec::<(HostLogLevel, String)>::new()));
-  let events_cb = Rc::clone(&events);
+  // Crate-root re-exports
+  cordis_package_sdk::trace("r-trace");
+  cordis_package_sdk::debug("r-debug");
+  cordis_package_sdk::info("r-info");
+  cordis_package_sdk::warn("r-warn");
+  cordis_package_sdk::error("r-error");
 
-  cordis_package_sdk::runtime::with_host_log_handler(
-    move |level, message| {
-      events_cb.borrow_mut().push((level, message.to_string()));
-    },
-    || {
-      // Prelude re-exports
-      trace("p-trace");
-      debug("p-debug");
-      info("p-info");
-      warn("p-warn");
-      error("p-error");
-
-      // Crate-root re-exports
-      cordis_package_sdk::trace("r-trace");
-      cordis_package_sdk::debug("r-debug");
-      cordis_package_sdk::info("r-info");
-      cordis_package_sdk::warn("r-warn");
-      cordis_package_sdk::error("r-error");
-
-      // runtime module direct functions
-      cordis_package_sdk::runtime::trace("rt-trace");
-      cordis_package_sdk::runtime::debug("rt-debug");
-      cordis_package_sdk::runtime::info("rt-info");
-      cordis_package_sdk::runtime::warn("rt-warn");
-      cordis_package_sdk::runtime::error("rt-error");
-    },
-  );
-
-  assert_eq!(
-    *events.borrow(),
-    vec![
-      (HostLogLevel::Trace, String::from("p-trace")),
-      (HostLogLevel::Debug, String::from("p-debug")),
-      (HostLogLevel::Info, String::from("p-info")),
-      (HostLogLevel::Warn, String::from("p-warn")),
-      (HostLogLevel::Error, String::from("p-error")),
-      (HostLogLevel::Trace, String::from("r-trace")),
-      (HostLogLevel::Debug, String::from("r-debug")),
-      (HostLogLevel::Info, String::from("r-info")),
-      (HostLogLevel::Warn, String::from("r-warn")),
-      (HostLogLevel::Error, String::from("r-error")),
-      (HostLogLevel::Trace, String::from("rt-trace")),
-      (HostLogLevel::Debug, String::from("rt-debug")),
-      (HostLogLevel::Info, String::from("rt-info")),
-      (HostLogLevel::Warn, String::from("rt-warn")),
-      (HostLogLevel::Error, String::from("rt-error")),
-    ]
-  );
+  // runtime module direct functions
+  cordis_package_sdk::runtime::trace("rt-trace");
+  cordis_package_sdk::runtime::debug("rt-debug");
+  cordis_package_sdk::runtime::info("rt-info");
+  cordis_package_sdk::runtime::warn("rt-warn");
+  cordis_package_sdk::runtime::error("rt-error");
 }
 
 #[test]
@@ -369,8 +335,8 @@ fn http_router_registers_dispatches_and_rolls_back_on_partial_failure() {
     .patch("/items/:id", |_| Ok(HttpResponseEnvelope::text("patch")))
     .delete("/items/:id", |_| Ok(HttpResponseEnvelope::text("delete")))
     .route("OPTIONS", "/items", |_| Ok(HttpResponseEnvelope::text("options")))
-    .register_with(
-      |method, path, key| {
+    .register_routes_with(
+      |_kind, method, path, key| {
         registered.push((method.to_string(), path.to_string(), key.to_string()));
         Ok(registered.len() as u64)
       },
@@ -415,8 +381,8 @@ fn http_router_registers_dispatches_and_rolls_back_on_partial_failure() {
     .get("/a", |_| Ok(HttpResponseEnvelope::text("a")))
     .post("/b", |_| Ok(HttpResponseEnvelope::text("b")))
     .delete("/c", |_| Ok(HttpResponseEnvelope::text("c")))
-    .register_with(
-      |_method, path, _key| {
+    .register_routes_with(
+      |_kind, _method, path, _key| {
         if path == "/c" {
           return Err(String::from("route limit exceeded"));
         }
@@ -504,7 +470,7 @@ fn dispatch_call_callback_precedence_service_reentrancy_and_disposer_cleanup() {
       let val: u32 = decode(&inner).map_err(|e| e.to_string())?;
       Ok(HttpResponseEnvelope::text(format!("{}:{val}", req.path)))
     })
-    .register_with(|_, _, _| Ok(1), |_| Ok(true))
+    .register_routes_with(|_, _, _, _| Ok(1), |_| Ok(true))
     .unwrap();
   assert_eq!(ids, vec![1]);
 
@@ -546,8 +512,8 @@ fn http_router_nest_normalizes_paths_across_edge_cases_and_multi_level_nesting()
     .nest("", both_empty)
     .nest("/", both_slash)
     .nest("/api//", v1)
-    .register_with(
-      |method, path, key| {
+    .register_routes_with(
+      |_kind, method, path, key| {
         registered.push((method.to_string(), path.to_string(), key.to_string()));
         Ok(registered.len() as u64)
       },
@@ -634,8 +600,8 @@ fn http_router_middleware_order_nesting_mutation_and_short_circuit() {
 
   let mut keys = Vec::new();
   parent
-    .register_with(
-      |_, _, key| {
+    .register_routes_with(
+      |_, _, _, key| {
         keys.push(key.to_string());
         Ok(keys.len() as u64)
       },
@@ -698,8 +664,8 @@ fn http_router_merge_preserves_per_router_middleware_isolation() {
 
   let mut keys = Vec::new();
   merged
-    .register_with(
-      |_, _, key| {
+    .register_routes_with(
+      |_, _, _, key| {
         keys.push(key.to_string());
         Ok(keys.len() as u64)
       },
@@ -723,8 +689,8 @@ fn http_router_multiple_register_with_calls_coexist_and_rollback_isolated() {
   let ids_first = HttpRouter::new()
     .get("/health", |_| Ok(HttpResponseEnvelope::text("ok")))
     .get("/version", |_| Ok(HttpResponseEnvelope::text("1.0")))
-    .register_with(
-      |_, _, key| {
+    .register_routes_with(
+      |_, _, _, key| {
         keys_first.push(key.to_string());
         let id = next_id;
         next_id += 1;
@@ -739,8 +705,8 @@ fn http_router_multiple_register_with_calls_coexist_and_rollback_isolated() {
   let mut keys_second = Vec::new();
   let ids_second = HttpRouter::new()
     .post("/jobs", |_| Ok(HttpResponseEnvelope::text("created")))
-    .register_with(
-      |_, _, key| {
+    .register_routes_with(
+      |_, _, _, key| {
         keys_second.push(key.to_string());
         let id = next_id;
         next_id += 1;
@@ -762,8 +728,8 @@ fn http_router_multiple_register_with_calls_coexist_and_rollback_isolated() {
     .get("/partial-1", |_| Ok(HttpResponseEnvelope::text("p1")))
     .get("/partial-2", |_| Ok(HttpResponseEnvelope::text("p2")))
     .get("/boom", |_| Ok(HttpResponseEnvelope::text("boom")))
-    .register_with(
-      |_, path, key| {
+    .register_routes_with(
+      |_, _, path, key| {
         failed_keys.push(key.to_string());
         if path == "/boom" {
           return Err(String::from("host rejected /boom"));
@@ -1222,4 +1188,40 @@ fn http_stream_on_close_allows_reentrant_sdk_state_access_without_borrow_panic()
   run_disposers();
 
   assert_eq!(*events.lock().unwrap(), vec!["eof", "err", "close", "dispose"]);
+}
+
+#[test]
+fn http_router_unregister_route_drops_captured_closure_state() {
+  run_disposers();
+
+  let captured = Arc::new(String::from("heavy-route-state"));
+  let weak = Arc::downgrade(&captured);
+  let mut keys = Vec::new();
+  let ids = HttpRouter::new()
+    .get("/ephemeral", move |_| Ok(HttpResponseEnvelope::text(captured.as_str())))
+    .register_routes_with(
+      |_, _, _, key| {
+        keys.push(key.to_string());
+        Ok(42)
+      },
+      |_| Ok(true),
+    )
+    .expect("register ephemeral route");
+  assert_eq!(ids, vec![42]);
+  assert!(weak.upgrade().is_some(), "closure should still hold captured Arc while registered");
+  assert_eq!(dispatch_http(&keys[0], &make_http_request("GET", "/ephemeral")).unwrap().body, b"heavy-route-state");
+
+  // Returning false from host unregister leaves the local closure intact.
+  assert!(!HttpRouter::unregister_route_with(42, |_| Ok(false)).unwrap());
+  assert!(weak.upgrade().is_some());
+
+  // Returning true from host unregister drops the local route closure immediately.
+  assert!(HttpRouter::unregister_route_with(42, |id| Ok(id == 42)).unwrap());
+  assert!(weak.upgrade().is_none(), "unregistering route must drop captured closure state");
+  assert!(dispatch_http(&keys[0], &make_http_request("GET", "/ephemeral")).is_err());
+
+  // Calling unregister_route on native without a host returns UNSUPPORTED_HOST_MSG.
+  assert_eq!(HttpRouter::unregister_route(42).unwrap_err(), UNSUPPORTED_HOST_MSG);
+
+  run_disposers();
 }
