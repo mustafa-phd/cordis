@@ -527,7 +527,7 @@ fn render_options_for_request_and_csp_nonce_isolation() {
       assert!(n.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')));
       assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(n).unwrap().len(), 16);
     };
-    let (a, b, c) = (try_generate_csp_nonce().expect("csprng"), try_generate_csp_nonce().expect("csprng"), generate_csp_nonce());
+    let (a, b, c) = (try_generate_csp_nonce().expect("csprng"), try_generate_csp_nonce().expect("csprng"), try_generate_csp_nonce().expect("csprng"));
     for n in [&a, &b, &c] {
       check_nonce(n);
     }
@@ -722,40 +722,26 @@ fn island_props_round_trip_and_attr_escaping() {
     assert!(script.contains(ISLAND_RUNTIME_MARKER) && script.ends_with("</script>") && !out.contains("\"initial\""));
   }
 
-  for (name, raw_props, dir, expected) in [
-    (
-      "Widget", "\" onclick=\"alert(1)\" data-x='a&b'><script>alert(1)</script>", None,
-      "<cordis-island data-cordis-island=\"Widget\" data-cordis-props=\"&quot; onclick=&quot;alert(1)&quot; data-x=&#39;a&amp;b&#39;&gt;&lt;script&gt;alert(1)&lt;/script&gt;\">",
-    ),
-    (
-      "Panel",
-      "x'&\"<script>evil()</script>",
-      Some(ClientDirective::Visible(None)),
-      "<cordis-island data-cordis-island=\"Panel\" data-cordis-client=\"visible\" data-cordis-props=\"x&#39;&amp;&quot;&lt;script&gt;evil()&lt;/script&gt;\">",
-    ),
+  for (name, dir, expected_open) in [
     (
       "BelowFold",
-      "AQID",
       Some(ClientDirective::Visible(Some("200px & \"10%\" <'0'>".into()))),
       "<cordis-island data-cordis-island=\"BelowFold\" data-cordis-client=\"visible\" data-cordis-margin=\"200px &amp; &quot;10%&quot; &lt;&#39;0&#39;&gt;\" data-cordis-props=\"AQID\">",
     ),
-    ("Counter", "AQID+/==", Some(ClientDirective::Load), "<cordis-island data-cordis-island=\"Counter\" data-cordis-client=\"load\" data-cordis-props=\"AQID+/==\">"),
+    ("Counter", Some(ClientDirective::Load), "<cordis-island data-cordis-island=\"Counter\" data-cordis-client=\"load\" data-cordis-props=\"AQID\">"),
     (
       "Nav<\"&'>",
-      "props<\"&'>",
       Some(ClientDirective::Media("(min-width: 1px) & 'a'<\"b\">".into())),
-      "<cordis-island data-cordis-island=\"Nav&lt;&quot;&amp;&#39;&gt;\" data-cordis-client=\"media\" data-cordis-media=\"(min-width: 1px) &amp; &#39;a&#39;&lt;&quot;b&quot;&gt;\" data-cordis-props=\"props&lt;&quot;&amp;&#39;&gt;\">",
+      "<cordis-island data-cordis-island=\"Nav&lt;&quot;&amp;&#39;&gt;\" data-cordis-client=\"media\" data-cordis-media=\"(min-width: 1px) &amp; &#39;a&#39;&lt;&quot;b&quot;&gt;\" data-cordis-props=\"AQID\">",
     ),
     (
       "Chart",
-      "AQID",
       Some(ClientDirective::Only(Some("wasm'&\"<>".into()))),
       "<cordis-island data-cordis-island=\"Chart\" data-cordis-client=\"only\" data-cordis-only=\"wasm&#39;&amp;&quot;&lt;&gt;\" data-cordis-props=\"AQID\">",
     ),
   ] {
-    let mut out = String::new();
-    write_island_open_with_encoded_props(name, raw_props, dir.as_ref(), &mut out);
-    assert_eq!(out, expected);
+    let rendered = render_sync(Html::Island(Cow::Borrowed(name), vec![1, 2, 3], dir, Box::new(Html::Empty)));
+    assert!(rendered.starts_with(expected_open), "got: {rendered}");
   }
 }
 
@@ -2100,7 +2086,7 @@ async fn head_element_opengraph_charset_http_equiv_and_preload_dedup_and_streami
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn csp_nonce_per_request_fails_closed_when_missing_and_generate_nonce_valid() {
-  let nonce = generate_csp_nonce();
+  let nonce = try_generate_csp_nonce().expect("csprng");
   assert_eq!(nonce.len(), 22);
   assert!(nonce.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')));
 
@@ -2542,25 +2528,15 @@ fn ergonomic_island_head_attr_and_render_options_builders_and_response_headers()
     initial: u32,
     label: String,
   }
-  struct FailSerialize;
-  impl serde::Serialize for FailSerialize {
-    fn serialize<S: serde::Serializer>(&self, _s: S) -> Result<S::Ok, S::Error> {
-      Err(serde::ser::Error::custom("boom"))
-    }
-  }
-
   let props = CounterProps { initial: 7, label: "clicks".into() };
-  let counter = Html::try_island("Counter", &props)
-    .expect("encode props")
-    .client_visible_margin("100px")
-    .fallback(h("button").bool_attr("disabled", true).attr_opt("data-k", Some("v")).attr_opt("data-skip", None::<&str>).text("7"));
-  let idle_island = island("Clock").props_bytes([1u8, 2]).client_idle().child("now");
-  let media_island = island("Chart").client_media("(min-width: 600px)");
-  let only_island = island("Editor").client_only_hint("preact");
-  let load_island = island("Nav").client_load();
-  let only_plain = island("Modal").client_only();
-
-  assert!(matches!(Html::try_island("Bad", &FailSerialize), Err(SsrError::Codec(_))));
+  let props_bytes = cordis_integrity::codec::encode_postcard(&props).expect("encode props");
+  let counter =
+    Html::Island(Cow::Borrowed("Counter"), props_bytes, Some(ClientDirective::Visible(Some(Cow::Borrowed("100px")))), Box::new(h("button").attr("disabled", "").attr("data-k", "v").text("7")));
+  let idle_island = Html::Island(Cow::Borrowed("Clock"), vec![1u8, 2], Some(ClientDirective::Idle), Box::new(Html::from("now")));
+  let media_island = Html::Island(Cow::Borrowed("Chart"), Vec::new(), Some(ClientDirective::Media(Cow::Borrowed("(min-width: 600px)"))), Box::new(Html::Empty));
+  let only_island = Html::Island(Cow::Borrowed("Editor"), Vec::new(), Some(ClientDirective::Only(Some(Cow::Borrowed("preact")))), Box::new(Html::Empty));
+  let load_island = Html::Island(Cow::Borrowed("Nav"), Vec::new(), Some(ClientDirective::Load), Box::new(Html::Empty));
+  let only_plain = Html::Island(Cow::Borrowed("Modal"), Vec::new(), Some(ClientDirective::Only(None)), Box::new(Html::Empty));
 
   let page = document(
     "en",
@@ -2568,23 +2544,14 @@ fn ergonomic_island_head_attr_and_render_options_builders_and_response_headers()
       cordis_ssr::charset("utf-8"),
       cordis_ssr::title("Builders"),
       cordis_ssr::meta("description", "desc"),
-      cordis_ssr::meta_property("og:title", "OG"),
-      cordis_ssr::link("canonical", "/home"),
-      cordis_ssr::stylesheet("/app.css"),
-      cordis_ssr::script("/legacy.js"),
-      cordis_ssr::script_module("/app.mjs"),
-      cordis_ssr::script_json("state", r#"{"x":"</script>&"}"#),
+      h("meta").attr("property", "og:title").attr("content", "OG"),
+      link("canonical", "/home"),
+      stylesheet("/app.css"),
+      h("script").attr("src", "/legacy.js"),
+      h("script").attr("type", "module").attr("src", "/app.mjs"),
+      h("script").attr("id", "state").attr("type", "application/json").child(raw(escape_script_json(r#"{"x":"</script>&"}"#).into_owned())),
     ]),
-    h("body").children([
-      cordis_ssr::head([cordis_ssr::meta("robots", "index")]),
-      Html::from(counter),
-      Html::from(idle_island),
-      Html::from(media_island),
-      Html::from(only_island),
-      Html::from(load_island),
-      Html::from(only_plain),
-      h("input").bool_attr("checked", false).bool_attr("required", true),
-    ]),
+    h("body").children([cordis_ssr::head([cordis_ssr::meta("robots", "index")]), counter, idle_island, media_island, only_island, load_island, only_plain, h("input").attr("required", "")]),
   );
   let html = render_sync(page);
   assert!(html.contains(r#"<meta charset="utf-8"><title>Builders</title><meta name="description" content="desc"><meta property="og:title" content="OG">"#));

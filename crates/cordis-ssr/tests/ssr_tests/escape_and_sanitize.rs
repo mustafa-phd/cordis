@@ -32,13 +32,23 @@ fn assert_template_escaped(payload: &str) -> String {
   esc.into_owned()
 }
 
+fn esc_attr(input: &str) -> String {
+  let mut buf = String::new();
+  write_escaped_attr(input, &mut buf);
+  buf
+}
+
+fn assert_attr_esc(input: &str, expected: &str) {
+  assert_eq!(esc_attr(input), expected, "attr mismatch for {input:?}");
+}
+
 #[test]
 fn escape_text_attr_style_and_script_json_zero_alloc_and_breakout_protection() {
   assert_borrowed_eq(escape_text("Hello, Cordis 123!"), "Hello, Cordis 123!", "text");
   assert_esc(escape_text, write_escaped_text, "<script>alert('xss' & \"1\")</script>", "&lt;script&gt;alert('xss' &amp; \"1\")&lt;/script&gt;");
 
-  assert_borrowed_eq(escape_attr("/dashboard/items?page=1"), "/dashboard/items?page=1", "attr");
-  assert_esc(escape_attr, write_escaped_attr, "\" onmouseover='alert(1)' & <tag>", "&quot; onmouseover=&#39;alert(1)&#39; &amp; &lt;tag&gt;");
+  assert_attr_esc("/dashboard/items?page=1", "/dashboard/items?page=1");
+  assert_attr_esc("\" onmouseover='alert(1)' & <tag>", "&quot; onmouseover=&#39;alert(1)&#39; &amp; &lt;tag&gt;");
 
   let clean_style = "body { color: #111; background: linear-gradient(90deg, red, blue); }";
   assert_borrowed_eq(escape_style(clean_style), clean_style, "style");
@@ -72,14 +82,12 @@ fn escape_text_attr_style_and_script_json_zero_alloc_and_breakout_protection() {
   // Boundary: non-LS/PS 0xE2 UTF-8 sequences (em-dash E2 80 94, ellipsis E2 80 A6, euro E2 82 AC, arrow E2 86 92)
   let clean_e2 = r#"{"dash":"a—b","ellipsis":"wait…","price":"€10","dir":"x→y"}"#;
   assert_borrowed_eq(escape_script_json(clean_e2), clean_e2, "script_json non-LS/PS 0xE2");
-  let mut buf_e2 = String::new();
-  write_escaped_script_json(clean_e2, &mut buf_e2);
-  assert_eq!(buf_e2, clean_e2);
 
   let mixed_e2 = "{\"lead\":\"—…€→\",\"ls\":\"—\u{2028}—\",\"tag\":\"—</script>&—\",\"ps\":\"…\u{2029}→\"}";
   let want_mixed_e2 = r#"{"lead":"—…€→","ls":"—\u2028—","tag":"—\u003c/script\u003e\u0026—","ps":"…\u2029→"}"#;
-  assert!(matches!(escape_script_json(mixed_e2), Cow::Owned(_)));
-  assert_esc(escape_script_json, write_escaped_script_json, mixed_e2, want_mixed_e2);
+  let got_mixed_e2 = escape_script_json(mixed_e2);
+  assert!(matches!(got_mixed_e2, Cow::Owned(_)));
+  assert_eq!(got_mixed_e2.as_ref(), want_mixed_e2);
 }
 
 #[test]
@@ -135,36 +143,45 @@ fn write_escaped_helpers_swar_word_offsets_simd_boundaries_and_large_json() {
     "", "plain text 12345", "café 🚀 日本語", "a & b < c > d \"e\" 'f'", "<script>alert('xss')</script>", "body { color: red; } </style></STYLE><script>",
     "<div></template><span></TeMpLaTe ></span></template", "{\"html\":\"</script>&<>\",\"sep\":\"\u{2028}\u{2029}\",\"utf8\":\"é<\u{2028}>\"}",
   ] {
-    for (writer, expected) in [
-      (write_escaped_text as fn(&str, &mut String), escape_text(s)),
-      (write_escaped_attr, escape_attr(s)),
-      (write_escaped_style, escape_style(s)),
-      (write_escaped_template, escape_template(s)),
-      (write_escaped_script_json, escape_script_json(s)),
-    ] {
+    for (writer, expected) in [(write_escaped_text as fn(&str, &mut String), escape_text(s)), (write_escaped_style, escape_style(s)), (write_escaped_template, escape_template(s))] {
       let mut buf = String::from("prefix:");
       writer(s, &mut buf);
       assert_eq!(buf, format!("prefix:{expected}"));
     }
+    let mut attr_buf = String::from("prefix:");
+    write_escaped_attr(s, &mut attr_buf);
+    assert_eq!(attr_buf, format!("prefix:{}", esc_attr(s)));
   }
 
   for len in (0..=24).chain([31, 32, 33, 63, 64, 65, 256, 1024]) {
     let clean = "a".repeat(len);
     assert_borrowed_eq(escape_text(&clean), &clean, "clean text");
-    assert_borrowed_eq(escape_attr(&clean), &clean, "clean attr");
+    assert_attr_esc(&clean, &clean);
   }
 
   let quotes_only = format!("{}\"'{}", "x".repeat(40), "y".repeat(40));
   assert!(matches!(escape_text(&quotes_only), Cow::Borrowed(_)));
-  assert_esc(escape_attr, write_escaped_attr, &quotes_only, &format!("{}&quot;&#39;{}", "x".repeat(40), "y".repeat(40)));
+  assert_attr_esc(&quotes_only, &format!("{}&quot;&#39;{}", "x".repeat(40), "y".repeat(40)));
 
   // Exhaustive SWAR 8-byte word offsets (1..=24) + SIMD lane boundaries at total=96
   for total in 1..=24 {
-    assert_single_char_escapes(total, 0..total, "x", &ATTR_TARGETS, escape_attr, write_escaped_attr, true);
+    for pos in 0..total {
+      for &(ch, expected) in &ATTR_TARGETS {
+        let mut input = "x".repeat(total);
+        input.replace_range(pos..pos + 1, &ch.to_string());
+        assert_attr_esc(&input, &format!("{}{}{}", "x".repeat(pos), expected, "x".repeat(total - pos - 1)));
+      }
+    }
   }
   let simd_pos = [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 95];
   assert_single_char_escapes(96, simd_pos, "z", &TEXT_TARGETS, escape_text, write_escaped_text, false);
-  assert_single_char_escapes(96, simd_pos, "z", &ATTR_TARGETS, escape_attr, write_escaped_attr, false);
+  for pos in simd_pos {
+    for &(ch, expected) in &ATTR_TARGETS {
+      let mut input = "z".repeat(96);
+      input.replace_range(pos..pos + 1, &ch.to_string());
+      assert_attr_esc(&input, &format!("{}{}{}", "z".repeat(pos), expected, "z".repeat(96 - pos - 1)));
+    }
+  }
 
   // Adjacent escapables & SWAR borrow-propagation edge cases
   assert_esc(escape_text, write_escaped_text, "&&<<>>", "&amp;&amp;&lt;&lt;&gt;&gt;");
@@ -176,24 +193,24 @@ fn write_escaped_helpers_swar_word_offsets_simd_boundaries_and_large_json() {
     ("0123456\"'0123456", "0123456&quot;&#39;0123456"),
     ("\"&'<>\"&'<>", "&quot;&amp;&#39;&lt;&gt;&quot;&amp;&#39;&lt;&gt;"),
   ] {
-    assert_esc(escape_attr, write_escaped_attr, input, expected);
+    assert_attr_esc(input, expected);
   }
   let (a35, b35, c35) = ("a".repeat(35), "b".repeat(35), "c".repeat(35));
-  assert_esc(escape_attr, write_escaped_attr, &format!("{a35}\"{b35}<{c35}"), &format!("{a35}&quot;{b35}&lt;{c35}"));
-  assert_esc(escape_attr, write_escaped_attr, &format!("{a35}<{b35}'{c35}"), &format!("{a35}&lt;{b35}&#39;{c35}"));
+  assert_attr_esc(&format!("{a35}\"{b35}<{c35}"), &format!("{a35}&quot;{b35}&lt;{c35}"));
+  assert_attr_esc(&format!("{a35}<{b35}'{c35}"), &format!("{a35}&lt;{b35}&#39;{c35}"));
 
   // Multi-byte UTF-8 across 8-byte word boundaries
   for clean_utf8 in ["éééééééé", "日本語日本語日本語", "🚀🎉🔥✨🚀🎉🔥✨", "aé日本🚀b"] {
-    assert_borrowed_eq(escape_attr(clean_utf8), clean_utf8, "clean utf8");
+    assert_attr_esc(clean_utf8, clean_utf8);
   }
   for pad in 0..=9 {
     let prefix = "a".repeat(pad);
     let input = format!("{prefix}é日本🚀\"'&<>🚀日本é{prefix}");
-    assert_esc(escape_attr, write_escaped_attr, &input, &format!("{prefix}é日本🚀&quot;&#39;&amp;&lt;&gt;🚀日本é{prefix}"));
+    assert_attr_esc(&input, &format!("{prefix}é日本🚀&quot;&#39;&amp;&lt;&gt;🚀日本é{prefix}"));
   }
   let utf8 = format!("{}日本語<&>🚀\"'é{}", "α".repeat(30), "Ω".repeat(30));
   assert_esc(escape_text, write_escaped_text, &utf8, &format!("{}日本語&lt;&amp;&gt;🚀\"'é{}", "α".repeat(30), "Ω".repeat(30)));
-  assert_esc(escape_attr, write_escaped_attr, &utf8, &format!("{}日本語&lt;&amp;&gt;🚀&quot;&#39;é{}", "α".repeat(30), "Ω".repeat(30)));
+  assert_attr_esc(&utf8, &format!("{}日本語&lt;&amp;&gt;🚀&quot;&#39;é{}", "α".repeat(30), "Ω".repeat(30)));
 
   // Large (~64 KiB) quote-heavy JSON attribute without &, <, or > (regression for O(N^2) rescanning)
   let entry = r#"{"id":12345,"name":"cordis-island-prop","active":true,"tags":["ssr","wasm","perf"]},"#;
@@ -202,8 +219,7 @@ fn write_escaped_helpers_swar_word_offsets_simd_boundaries_and_large_json() {
   json.remove(json.len() - 2);
   assert!(json.len() >= 64 * 1024);
   let expected_json = json.replace('"', "&quot;");
-  assert!(matches!(escape_attr(&json), Cow::Owned(_)));
-  assert_esc(escape_attr, write_escaped_attr, &json, &expected_json);
+  assert_attr_esc(&json, &expected_json);
 }
 
 #[test]
@@ -218,13 +234,21 @@ fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_decls() {
     ("div=\"></template>\">", Some(("div=\"", "</template>\">", false))),
     ("div a = \"x>y\" b = 'p>q'>rest", Some(("div a = \"x>y\" b = 'p>q'", "rest", false))),
   ] {
-    assert_eq!(scan_tag_open(input), expected, "scan_tag_open({input:?})");
+    assert_eq!(scan_tag_open_with(input, None).ok(), expected, "scan_tag_open_with({input:?})");
   }
 
-  for (input, expected) in [("<!-- hello -->after", Some(14)), ("<!-- unclosed", None), ("<!-- x --!>after", Some(11)), ("<!-->after", Some(5)), ("<!--->after", Some(6))] {
-    assert_eq!(scan_html_comment(input), expected);
-  }
-  for (input, expected) in [("<!DOCTYPE html>rest", Some(15)), ("<![CDATA[a>b]]>rest", Some(15)), ("<![cdata[a>b]]>rest", Some(11)), ("<![CData[a>b]]>rest", Some(11)), ("<!unclosed", None)] {
+  for (input, expected) in [
+    ("<!-- hello -->after", Some(14)),
+    ("<!-- unclosed", None),
+    ("<!-- x --!>after", Some(11)),
+    ("<!-->after", Some(5)),
+    ("<!--->after", Some(6)),
+    ("<!DOCTYPE html>rest", Some(15)),
+    ("<![CDATA[a>b]]>rest", Some(15)),
+    ("<![cdata[a>b]]>rest", Some(11)),
+    ("<![CData[a>b]]>rest", Some(11)),
+    ("<!unclosed", None),
+  ] {
     assert_eq!(scan_markup_decl(input), expected);
   }
 
@@ -303,10 +327,15 @@ fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_decls() {
     assert_eq!(scan_close_tag_exact_status(src, tag), expected, "scan_close_tag_exact_status({src:?}, {tag:?})");
   }
 
-  let (mut attrs, mut s) = (Vec::new(), " class=\"a b\" disabled data-id='42' is:global");
-  while let Some((k, v, rest)) = scan_html_attr(s) {
-    attrs.push((k, v));
-    s = rest;
+  let src = " class=\"a b\" disabled data-id='42' is:global";
+  let (mut attrs, mut pos) = (Vec::new(), 0usize);
+  while pos < src.len() {
+    while pos < src.len() && src.as_bytes()[pos].is_ascii_whitespace() {
+      pos += 1;
+    }
+    let Some(a) = scan_html_attr_with(src, pos, src.len(), |_, _| Ok(Some(1))).unwrap() else { break };
+    attrs.push((a.name, a.val.map(|(_, _, vs, ve)| &src[vs..ve])));
+    pos = a.next;
   }
   assert_eq!(attrs, vec![("class", Some("a b")), ("disabled", None), ("data-id", Some("42")), ("is:global", None)]);
 
@@ -549,23 +578,6 @@ fn attr_classifiers_and_url_srcset_sanitizers() {
   }
   assert!(!is_srcset_attr("src") && !is_srcset_attr("srcdoc"));
 
-  for safe in [
-    "", "/", "/relative/path", "/path/with:colon", "/path/to/page", "./this:that", "?query=http://example.com", "?next=//evil.com", "#section:1", "#//section", "page.html", "http://example.com",
-    "HTTP://example.com/a?b=1", "https://example.com/path", "HtTpS://example.com", "mailto:user@example.com", "MAILTO:USER@EXAMPLE.COM", "tel:+15551234567", "TeL:911",
-  ] {
-    assert_borrowed_eq(sanitize_url_attr(safe), safe, "safe url");
-  }
-  assert_borrowed_eq(sanitize_url_attr(" \t\n\r\x00\x1fhttps://example.com/ok"), "https://example.com/ok", "padded https");
-  assert_borrowed_eq(sanitize_url_attr("  \x01/dashboard"), "/dashboard", "padded rel");
-
-  for unsafe_url in [
-    "javascript:alert(1)", "JAVASCRIPT:alert(1)", "JaVaScRiPt:alert(1)", "  \t\n\x00javascript:alert(1)", "java\tscript:alert(1)", "java\nscript:alert(1)", "java\rscript:alert(1)",
-    "vbscript:msgbox(1)", "VBSCRIPT:msgbox(1)", "data:text/html,<script>alert(1)</script>", "DATA:text/html;base64,PHNjcmlwdD4=", "file:///etc/passwd", "blob:https://example.com/123", ":alert(1)",
-    "//evil.com/x", "///evil.com/x", "//", "  \t\n\x00//evil.com/x", r"\\evil.com/x", r"/\evil.com/x", r"\/evil.com/x", "/\t/evil.com/x", "/\n/evil.com/x", "/\r/evil.com/x",
-  ] {
-    assert_borrowed_eq(sanitize_url_attr(unsafe_url), "about:blank", "unsafe url");
-  }
-
   fn collect_url(input: &str) -> String {
     let mut out = String::new();
     let Ok(()) = visit_sanitized_url_attr::<std::convert::Infallible>(input, |seg| {
@@ -586,13 +598,28 @@ fn attr_classifiers_and_url_srcset_sanitizers() {
   }
 
   for safe in [
+    "", "/", "/relative/path", "/path/with:colon", "/path/to/page", "./this:that", "?query=http://example.com", "?next=//evil.com", "#section:1", "#//section", "page.html", "http://example.com",
+    "HTTP://example.com/a?b=1", "https://example.com/path", "HtTpS://example.com", "mailto:user@example.com", "MAILTO:USER@EXAMPLE.COM", "tel:+15551234567", "TeL:911",
+  ] {
+    assert_eq!(collect_url(safe), safe, "safe url");
+  }
+  assert_eq!(collect_url(" \t\n\r\x00\x1fhttps://example.com/ok"), "https://example.com/ok", "padded https");
+  assert_eq!(collect_url("  \x01/dashboard"), "/dashboard", "padded rel");
+
+  for unsafe_url in [
+    "javascript:alert(1)", "JAVASCRIPT:alert(1)", "JaVaScRiPt:alert(1)", "  \t\n\x00javascript:alert(1)", "java\tscript:alert(1)", "java\nscript:alert(1)", "java\rscript:alert(1)",
+    "vbscript:msgbox(1)", "VBSCRIPT:msgbox(1)", "data:text/html,<script>alert(1)</script>", "DATA:text/html;base64,PHNjcmlwdD4=", "file:///etc/passwd", "blob:https://example.com/123", ":alert(1)",
+    "//evil.com/x", "///evil.com/x", "//", "  \t\n\x00//evil.com/x", r"\\evil.com/x", r"/\evil.com/x", r"\/evil.com/x", "/\t/evil.com/x", "/\n/evil.com/x", "/\r/evil.com/x",
+  ] {
+    assert_eq!(collect_url(unsafe_url), "about:blank", "unsafe url");
+  }
+
+  for safe in [
     "", "   ", ",,,", "  ,,,  ", "https://example.com/img.png", "https://example.com/a.jpg 1x, https://example.com/b.jpg 2x",
     "http://cdn.example.com/small.jpg 480w, https://cdn.example.com/large.jpg 1024w", "/images/logo.png 1x, ./images/logo@2x.png 2x, logo@3x.png 3x",
     "https://res.cloudinary.com/demo/image/upload/w_300,c_scale/a.jpg 300w, https://res.cloudinary.com/demo/image/upload/w_600,c_scale/b.jpg 600w", "/a.png, /b.png", "/a.png (1,2/3), /b.png 2x",
     "/a.png (1,2) (3,4), https://cdn.example.com/b.png 2x", "/a.png (1,2, javascript:alert(1)", "/a.png ((1,2/3), /b.png 2x", "/a.png,,, /b.png,,",
   ] {
-    let Cow::Borrowed(borrowed) = sanitize_srcset_attr(safe) else { panic!("expected Cow::Borrowed for {safe:?}") };
-    assert_eq!((borrowed.as_ptr(), borrowed.len()), (safe.as_ptr(), safe.len()));
     assert_eq!(collect_srcset(safe), safe);
   }
 
@@ -625,17 +652,7 @@ fn attr_classifiers_and_url_srcset_sanitizers() {
     ("  \x00", "  "),
     ("/a.png 1x, \x00 2x", "/a.png 1x,  2x"),
   ] {
-    let sanitized = sanitize_srcset_attr(input);
-    assert!(matches!(sanitized, Cow::Owned(_)), "expected Cow::Owned for {input:?}");
-    assert_eq!(sanitized.as_ref(), expected);
     assert_eq!(collect_srcset(input), expected);
-  }
-
-  for input in [
-    "", "   \t\x00", "/", "  \x01/dashboard", "https://example.com/path?a=1&b=2#frag", "javascript:alert(1)", "  \t\n\x00javascript:alert(1)", "//evil.com/x", r"/\evil.com/x",
-    "data:text/html,<script>alert(1)</script>",
-  ] {
-    assert_eq!(collect_url(input), sanitize_url_attr(input).as_ref());
   }
 
   // Short-circuit error propagation in URL & srcset visitors
@@ -1267,13 +1284,10 @@ fn background_imagesrcset_csp_nonce_and_linear_escape_regressions() {
   let prose = format!("{}\u{2028}{}", "“Cordis” — €10 • ".repeat(2048), "ok");
   let esc_json = escape_script_json(&prose);
   assert!(esc_json.contains(r"\u2028") && !esc_json.contains('\u{2028}'));
-  let mut buf = String::new();
-  write_escaped_script_json(&prose, &mut buf);
-  assert_eq!(buf, esc_json.as_ref());
 
   let mixed_attr = format!("{}&{}", r#"a="1" b='2' "#.repeat(2048), r#"c="3""#.repeat(512));
   let expected_attr = mixed_attr.replace('&', "&amp;").replace('"', "&quot;").replace('\'', "&#39;");
-  assert_esc(escape_attr, write_escaped_attr, &mixed_attr, &expected_attr);
+  assert_attr_esc(&mixed_attr, &expected_attr);
 
   // CSS comment token-boundary preservation: comments between identifiers and forbidden functions must be rejected
   for bad_css in [

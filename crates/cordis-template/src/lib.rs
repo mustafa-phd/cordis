@@ -1029,18 +1029,6 @@ fn eval_expr_owned(expr: &Expr, env: &EvalEnv<'_, '_>, frames: Option<&LoopFrame
   }
 }
 
-pub fn eval_expression(src: &str, env: &HashMap<String, TemplateValue>, hosts: &HostRegistry, budget: &mut VmBudget) -> Result<TemplateValue, TemplateError> {
-  let sp = SourceSpan::new(1, 1, 0);
-  let expr = compile_expression(src, sp, &budget.limits)?;
-  eval_expr_owned(&expr, &EvalEnv { props: Props::Root(env), prop_schema: None, locals: None }, None, hosts, budget, sp)
-}
-
-/// Splits optional `---` frontmatter from the template body, returning `(frontmatter, body, body_offset)`.
-pub fn split_frontmatter(src: &str) -> Result<(Option<&str>, &str, usize), TemplateError> {
-  let (fm, body, body_offset) = split_frontmatter_with_offset(src)?;
-  Ok((fm.map(|(s, _)| s), body, body_offset))
-}
-
 type FrontmatterSplit<'a> = (Option<(&'a str, usize)>, &'a str, usize);
 
 fn split_frontmatter_with_offset(src: &str) -> Result<FrontmatterSplit<'_>, TemplateError> {
@@ -1145,10 +1133,6 @@ impl Default for TemplateCompiler {
 impl TemplateCompiler {
   pub fn new() -> Self {
     Self::default()
-  }
-  pub fn with_max_source_bytes(mut self, max_source_bytes: usize) -> Self {
-    self.max_source_bytes = max_source_bytes;
-    self
   }
   fn check_source_size(&self, source: &str) -> Result<(), TemplateError> {
     (source.len() <= self.max_source_bytes)
@@ -2682,9 +2666,6 @@ pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<Stri
   let html = render_to_ssr_html_inner(tpl, props, ctx, false, Some(&slot_errors))?;
   await_cancellable(render_to_string_with_options(html, &ctx.options), ctx.cancel.as_ref(), &slot_errors).await
 }
-pub fn render_to_ssr_html(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<Html, TemplateError> {
-  render_to_ssr_html_inner(tpl, props, ctx, true, None)
-}
 fn render_to_ssr_html_inner(
   tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, include_loading: bool, slot_errors: Option<&SlotErrorStore>,
 ) -> Result<Html, TemplateError> {
@@ -2798,6 +2779,29 @@ struct ResolvedSnapshot {
   scoped: HashMap<Arc<Path>, HashMap<Arc<Path>, Arc<ResolvedEntry>>>,
 }
 
+fn map_remove_nested<K1: Eq + std::hash::Hash, K2: Eq + std::hash::Hash, V>(map: &mut HashMap<K1, HashMap<K2, V>>, k1: &K1, k2: &K2) {
+  if map.get_mut(k1).is_some_and(|m| {
+    m.remove(k2);
+    m.is_empty()
+  }) {
+    map.remove(k1);
+  }
+}
+
+fn set_map_remove<K: Eq + std::hash::Hash + std::borrow::Borrow<Q>, V: Eq + std::hash::Hash, Q: Eq + std::hash::Hash + ?Sized>(map: &mut HashMap<K, HashSet<V>>, k: &Q, v: &V) {
+  if map.get_mut(k).is_some_and(|s| s.remove(v) && s.is_empty()) {
+    map.remove(k);
+  }
+}
+
+fn chain_touch<T>(chain: &mut Chain<T>, slot: &mut Option<ChainKey>, val: T) {
+  if let Some(key) = *slot {
+    chain.move_to_back(key);
+  } else {
+    *slot = Some(chain.push_back(val));
+  }
+}
+
 struct ResolvedWriter {
   snap: ResolvedSnapshot,
   scoped_keys: HashMap<Arc<Path>, HashMap<Arc<Path>, ChainKey>>,
@@ -2815,18 +2819,8 @@ impl ResolvedWriter {
     while self.scoped_order.len() > cap {
       let Some((old_path, old_ns)) = self.scoped_order.pop_front() else { break };
       evicted = true;
-      if let Some(inner) = self.scoped_keys.get_mut(&old_path) {
-        inner.remove(&old_ns);
-        if inner.is_empty() {
-          self.scoped_keys.remove(&old_path);
-        }
-      }
-      if let Some(inner) = self.snap.scoped.get_mut(&old_path) {
-        inner.remove(&old_ns);
-        if inner.is_empty() {
-          self.snap.scoped.remove(&old_path);
-        }
-      }
+      map_remove_nested(&mut self.scoped_keys, &old_path, &old_ns);
+      map_remove_nested(&mut self.snap.scoped, &old_path, &old_ns);
     }
     evicted
   }
@@ -2844,12 +2838,15 @@ impl Default for ResolvedCache {
   }
 }
 impl ResolvedCache {
+  fn publish(&self, snap: &ResolvedSnapshot) {
+    self.snapshot.store(Arc::new(snap.clone()));
+  }
   fn set_max_scoped(&self, cap: usize) {
     let cap = cap.max(1);
     let mut g = lock::lock(&self.writer);
     g.max_scoped = cap;
     if g.evict_scoped_to(cap) {
-      self.snapshot.store(Arc::new(g.snap.clone()));
+      self.publish(&g.snap);
     }
   }
   fn get_all(&self) -> Option<Arc<ResolvedGraph>> {
@@ -2860,7 +2857,7 @@ impl ResolvedCache {
     let mut g = lock::lock(&self.writer);
     if self.version.load(AtomicOrdering::Acquire) == graph.cache_version {
       g.snap.all = Some(graph);
-      self.snapshot.store(Arc::new(g.snap.clone()));
+      self.publish(&g.snap);
     }
   }
   fn get(&self, norm_path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
@@ -2898,7 +2895,7 @@ impl ResolvedCache {
         }
       }
     }
-    self.snapshot.store(Arc::new(g.snap.clone()));
+    self.publish(&g.snap);
   }
   fn invalidate_paths<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) {
     let mut it = paths.into_iter().peekable();
@@ -2919,7 +2916,7 @@ impl ResolvedCache {
       }
     }
     if changed {
-      self.snapshot.store(Arc::new(g.snap.clone()));
+      self.publish(&g.snap);
     }
   }
 }
@@ -3011,8 +3008,8 @@ impl TemplateCache {
     for anc in path.ancestors().filter(|a| !a.as_os_str().is_empty()) {
       if add {
         self.dir_index.entry(anc.to_path_buf()).or_default().insert(id);
-      } else if self.dir_index.get_mut(anc).is_some_and(|set| set.remove(&id) && set.is_empty()) {
-        self.dir_index.remove(anc);
+      } else {
+        set_map_remove(&mut self.dir_index, anc, &id);
       }
     }
   }
@@ -3028,11 +3025,7 @@ impl TemplateCache {
   }
   fn enqueue_unbound(&mut self, id: TemplateId) {
     if let Some(e) = self.entries.get_mut(&id) {
-      if let Some(key) = e.queue_idx {
-        self.unbound_list.move_to_back(key);
-      } else {
-        e.queue_idx = Some(self.unbound_list.push_back(id));
-      }
+      chain_touch(&mut self.unbound_list, &mut e.queue_idx, id);
     }
   }
   fn finish_unbound(&mut self, id: TemplateId) -> bool {
@@ -3043,6 +3036,15 @@ impl TemplateCache {
     self.enqueue_unbound(id);
     true
   }
+  fn finish_unbound_many(&mut self, ids: impl IntoIterator<Item = TemplateId>) {
+    let mut queued = false;
+    for id in ids {
+      queued |= self.finish_unbound(id);
+    }
+    if queued {
+      self.prune_unbound_to(self.max_unbound());
+    }
+  }
   fn add_waiting_dep(&mut self, parent: TemplateId, dep_path: Arc<Path>) {
     self.waiting_deps_by_parent.entry(parent).or_default().insert(Arc::clone(&dep_path));
     self.waiting_parents_by_dep.entry(dep_path).or_default().insert(parent);
@@ -3050,9 +3052,7 @@ impl TemplateCache {
   fn clear_waiting_deps(&mut self, parent: TemplateId) {
     if let Some(dep_paths) = self.waiting_deps_by_parent.remove(&parent) {
       for dep_path in dep_paths {
-        if self.waiting_parents_by_dep.get_mut(&dep_path).is_some_and(|set| set.remove(&parent) && set.is_empty()) {
-          self.waiting_parents_by_dep.remove(&dep_path);
-        }
+        set_map_remove(&mut self.waiting_parents_by_dep, &dep_path, &parent);
       }
     }
   }
@@ -3091,11 +3091,6 @@ impl TemplateCache {
   }
   pub fn entry_count(&self) -> usize {
     self.entries.len()
-  }
-  pub fn get_by_hash(&self, h: &Blake3Hash) -> Option<Arc<CompiledTemplate>> {
-    let a = self.artifacts.get(h)?;
-    a.ids.iter().for_each(|&id| self.touch_entry(id));
-    Some(Arc::clone(&a.tpl))
   }
   pub fn get_by_id(&self, id: TemplateId) -> Option<Arc<CompiledTemplate>> {
     let entry = self.entries.get(&id)?;
@@ -3185,9 +3180,6 @@ impl TemplateCache {
       .collect();
     self.evict_root_ids(ids)
   }
-  pub fn invalidate_path(&mut self, path: impl AsRef<Path>) -> Vec<TemplateId> {
-    self.evict_paths(&[Some(path.as_ref())])
-  }
   fn remove_entry(&mut self, id: TemplateId) -> Option<Entry> {
     let e = self.entries.remove(&id)?;
     if let Some(key) = e.queue_idx {
@@ -3208,7 +3200,7 @@ impl TemplateCache {
     }
   }
   fn evict_paths_to(&mut self, target: usize) {
-    let (mut detached, mut detached_paths, mut cleared_ref, mut queued_unbound) = (Vec::new(), Vec::new(), false, false);
+    let (mut detached, mut detached_paths, mut cleared_ref) = (Vec::new(), Vec::new(), false);
     while self.bound_paths > target {
       let Some(tid) = self.evict_list.pop_front() else { break };
       let Some(entry) = self.entries.get_mut(&tid) else { continue };
@@ -3218,12 +3210,10 @@ impl TemplateCache {
         entry.queue_idx = Some(self.evict_list.push_back(tid));
         continue;
       }
-      if let Some((h, path)) = entry.hash.take().map(|h| (h, Arc::clone(&entry.path))) {
-        self.bound_paths -= 1;
-        self.clear_waiting_deps(tid);
+      let path = Arc::clone(&entry.path);
+      if let Some(h) = self.detach_bound(tid, None, true) {
         self.release_ref(tid, h);
         self.set_dependencies_inner(tid, HashSet::new());
-        queued_unbound |= self.finish_unbound(tid);
         detached.push(tid);
         detached_paths.push(path);
       }
@@ -3232,11 +3222,9 @@ impl TemplateCache {
       self.resolved.eviction_epoch.fetch_add(1, AtomicOrdering::Release);
     }
     if !detached.is_empty() {
-      let affected = self.reverse_dependents_many(detached);
+      let affected = self.reverse_dependents_many(detached.iter().copied());
       self.resolved.invalidate_paths(detached_paths.iter().map(Arc::as_ref).chain(affected.iter().filter_map(|id| self.entries.get(id).map(|e| e.path.as_ref()))));
-    }
-    if queued_unbound {
-      self.prune_unbound_to(self.max_unbound());
+      self.finish_unbound_many(detached);
     }
   }
   fn release_ref(&mut self, id: TemplateId, hash: Blake3Hash) {
@@ -3256,11 +3244,7 @@ impl TemplateCache {
         self.bound_paths += 1;
         e.hash = Some(hash);
       } else {
-        if let Some(key) = e.queue_idx {
-          self.evict_list.move_to_back(key);
-        } else {
-          e.queue_idx = Some(self.evict_list.push_back(id));
-        }
+        chain_touch(&mut self.evict_list, &mut e.queue_idx, id);
         if e.hash != Some(hash) {
           prev = e.hash.replace(hash);
         }
@@ -3290,12 +3274,7 @@ impl TemplateCache {
     self.set_dependencies_inner(id, deps);
     if let Some(waiters) = self.waiting_parents_by_dep.remove(path) {
       for parent_id in waiters {
-        if let Some(paths) = self.waiting_deps_by_parent.get_mut(&parent_id) {
-          paths.remove(path);
-          if paths.is_empty() {
-            self.waiting_deps_by_parent.remove(&parent_id);
-          }
-        }
+        set_map_remove(&mut self.waiting_deps_by_parent, &parent_id, &Arc::from(path));
         if parent_id != id && self.entries.get(&parent_id).is_some_and(|e| e.hash.is_some()) {
           self.link_dep(parent_id, id);
         }
@@ -3374,35 +3353,29 @@ impl TemplateCache {
     self.set_dependencies_inner(parent, deps);
     self.invalidate_reverse([parent]);
   }
-  fn detach_evict_entry(&mut self, id: TemplateId, skip_if_hash: Option<Blake3Hash>) -> Option<Blake3Hash> {
+  fn detach_bound(&mut self, id: TemplateId, skip_if_hash: Option<Blake3Hash>, clear_waiters: bool) -> Option<Blake3Hash> {
     let e = self.entries.get_mut(&id)?;
     let h = (e.hash != skip_if_hash).then(|| e.hash.take()).flatten()?;
     if let Some(key) = e.queue_idx.take() {
       self.evict_list.remove(key);
     }
+    self.bound_paths -= 1;
+    if clear_waiters {
+      self.clear_waiting_deps(id);
+    }
     Some(h)
   }
   fn evict_ids(&mut self, evicted: &[TemplateId]) {
-    let mut to_release = Vec::new();
     for &id in evicted {
-      let prev = self.detach_evict_entry(id, None);
+      let prev = self.detach_bound(id, None, true);
       if let Some(h) = prev {
-        self.bound_paths -= 1;
-        self.clear_waiting_deps(id);
-        to_release.push((id, h));
+        self.release_ref(id, h);
       }
       self.ledger.append("template.invalidate", prev.unwrap_or(Blake3Hash::ZERO));
     }
-    to_release.into_iter().for_each(|(id, h)| self.release_ref(id, h));
     self.invalidate_resolved(evicted);
     evicted.iter().for_each(|&id| self.set_dependencies_inner(id, HashSet::new()));
-    let mut queued_unbound = false;
-    for &id in evicted {
-      queued_unbound |= self.finish_unbound(id);
-    }
-    if queued_unbound {
-      self.prune_unbound_to(self.max_unbound());
-    }
+    self.finish_unbound_many(evicted.iter().copied());
   }
   pub fn invalidate(&mut self, root: TemplateId) -> Vec<TemplateId> {
     self.evict_root_ids(vec![root])
@@ -3427,9 +3400,8 @@ impl TemplateCache {
       None => (compiled, false),
     };
     if let Some(&existing_id) = self.path_to_id.get(norm)
-      && let Some(prev_hash) = self.detach_evict_entry(existing_id, Some(hash))
+      && let Some(prev_hash) = self.detach_bound(existing_id, Some(hash), false)
     {
-      self.bound_paths -= 1;
       self.release_ref(existing_id, prev_hash);
     }
     self.compile_count += u64::from(!dedup);
@@ -3448,11 +3420,6 @@ impl TemplateCache {
     self.evict_ids(&affected[1..]);
     self.ledger.append("template.reload", outcome.hash);
     Ok((outcome, affected))
-  }
-  fn touch_entry(&self, id: TemplateId) {
-    if let Some(e) = self.entries.get(&id) {
-      e.touch();
-    }
   }
   fn lookup_node(&self, path: &Path, normalized: bool) -> Option<ResolvedNode> {
     let id = if normalized { self.path_to_id.get(path).copied()? } else { self.lookup_id(path)? };
