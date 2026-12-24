@@ -1,14 +1,15 @@
 use crate::context::Context;
-use crate::fiber::Fiber;
+use crate::fiber::{Fiber, FiberInner};
 use crate::service::Service;
-use crate::utils::lock::read;
+use crate::utils::lock::{read, write};
 use crate::utils::{AnyArc, CoreError};
 use serde::{Deserialize, Serialize};
 use std::any::{Any, type_name};
-use std::borrow::Cow;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::borrow::{Borrow, Cow};
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 static NEXT_REALM_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_ISOLATE_VER: AtomicU64 = AtomicU64::new(1);
@@ -76,22 +77,104 @@ impl Inject {
 }
 impl_from! { &str => Inject: |n| Self::empty().with_name(n); String => Inject: |n| Self::empty().with_name(n); Vec<String> => Inject: |n| Self::from_names(n); Vec<&str> => Inject: |n| Self::from_names(n); &[&str] => Inject: |n| Self::from_names(n.iter().copied()); }
 
+const ADM_CACHE_CAP: usize = 512;
+
+trait AdmLookup {
+  fn as_parts(&self) -> (&str, RealmId, u64);
+}
+impl PartialEq for dyn AdmLookup + '_ {
+  fn eq(&self, other: &Self) -> bool {
+    self.as_parts() == other.as_parts()
+  }
+}
+impl Eq for dyn AdmLookup + '_ {}
+impl Hash for dyn AdmLookup + '_ {
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    self.as_parts().hash(state);
+  }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct AdmKey(Arc<str>, RealmId, u64);
+impl AdmLookup for AdmKey {
+  fn as_parts(&self) -> (&str, RealmId, u64) {
+    (&self.0, self.1, self.2)
+  }
+}
+impl<'a> Borrow<dyn AdmLookup + 'a> for AdmKey {
+  fn borrow(&self) -> &(dyn AdmLookup + 'a) {
+    self
+  }
+}
+struct AdmKeyRef<'a>(&'a str, RealmId, u64);
+impl AdmLookup for AdmKeyRef<'_> {
+  fn as_parts(&self) -> (&str, RealmId, u64) {
+    (self.0, self.1, self.2)
+  }
+}
+
+type AdmVal = Option<(Option<Weak<FiberInner>>, bool)>;
+
+#[derive(Default)]
+pub(super) struct FiberAdmCache {
+  epoch: u64,
+  map: HashMap<AdmKey, AdmVal>,
+  order: VecDeque<AdmKey>,
+}
+impl FiberAdmCache {
+  fn get(&self, epoch: u64, name: &str, realm: RealmId, iso_ver: u64) -> Option<Option<(Option<Fiber>, bool)>> {
+    if self.epoch != epoch {
+      return None;
+    }
+    let q = AdmKeyRef(name, realm, iso_ver);
+    match self.map.get(&q as &dyn AdmLookup)? {
+      None => Some(None),
+      Some((None, opt)) => Some(Some((None, *opt))),
+      Some((Some(w), opt)) => Some(Some((Some(Fiber { inner: w.upgrade()? }), *opt))),
+    }
+  }
+  fn insert(&mut self, epoch: u64, name: &str, realm: RealmId, iso_ver: u64, val: &Option<(Option<Fiber>, bool)>) {
+    if self.epoch != epoch {
+      self.map.clear();
+      self.order.clear();
+      self.epoch = epoch;
+    }
+    let key = AdmKey(Arc::from(name), realm, iso_ver);
+    let stored = val.as_ref().map(|(f, opt)| (f.as_ref().map(|f| Arc::downgrade(&f.inner)), *opt));
+    if let std::collections::hash_map::Entry::Occupied(mut e) = self.map.entry(key.clone()) {
+      e.insert(stored);
+      return;
+    }
+    if self.map.len() >= ADM_CACHE_CAP
+      && let Some(old) = self.order.pop_front()
+    {
+      self.map.remove(&old);
+    }
+    self.order.push_back(key.clone());
+    self.map.insert(key, stored);
+  }
+}
+
 fns! {
   pub(super) fn downcast_cfg<C: Any + Send + Sync + 'static>(name: &str, cfg: AnyArc) -> Result<Arc<C>, CoreError> { cfg.downcast::<C>().map_err(|_| CoreError::custom(format!("component `{name}` config type mismatch, expected `{}`", type_name::<C>()))) }
   pub(super) fn declared_provisions(ctx: &Context, provide: &[String]) -> Vec<(String, RealmId)> { provide.iter().map(|n| (n.clone(), ctx.realm_id(n))).collect() }
   pub(super) fn check_admission(ctx: &Context, name: &str) -> Option<(Option<Fiber>, bool)> {
-    if ctx.fiber().is_root() { return Some((None, false)); }
-    let ((realm, iso_ver), prefix, mut cur) = (ctx.realm_and_version(name), name.split_once('.').map(|(p, _)| p), Some(ctx));
+    let fiber = ctx.fiber();
+    if fiber.is_root() { return Some((None, false)); }
+    let ((realm, iso_ver), epoch) = (ctx.realm_and_version(name), ctx.inner.root.adm_epoch.load(Ordering::Acquire));
+    if let Some(hit) = read(&fiber.inner.adm_cache).get(epoch, name, realm, iso_ver) { return hit; }
+    let (prefix, mut cur, mut res) = (name.split_once('.').map(|(p, _)| p), Some(ctx), None);
     while let Some(cur_ctx) = cur {
       if cur_ctx.realm_and_version(name).1 != iso_ver { break; }
       let f = cur_ctx.fiber();
       let check_inject = !f.is_root() && f.inner.parent.as_ref().map_or(0, |p| p.realm_and_version(name).1) == iso_ver;
       let d = read(&f.inner.data);
-      if d.provisions.contains(name, realm) { return Some((Some(f.clone()), false)); }
-      if check_inject && let Some(req) = d.inject.requirement(name).or_else(|| prefix.and_then(|p| d.inject.requirement(p))) { return Some((Some(f.clone()), !req)); }
+      if d.provisions.contains(name, realm) { res = Some((Some(f.clone()), false)); break; }
+      if check_inject && let Some(req) = d.inject.requirement(name).or_else(|| prefix.and_then(|p| d.inject.requirement(p))) { res = Some((Some(f.clone()), !req)); break; }
       drop(d);
       cur = (!f.is_root() && check_inject).then(|| f.inner.parent.as_ref()).flatten();
     }
-    None
+    write(&fiber.inner.adm_cache).insert(epoch, name, realm, iso_ver, &res);
+    res
   }
 }

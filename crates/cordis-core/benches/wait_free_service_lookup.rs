@@ -3,12 +3,28 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Instant;
 
-use cordis_core::{Component, Context, EffectOutput, EventKey, EventOptions, RealmId, Service, SyncMode};
+use cordis_core::{Component, Context, EffectOutput, EventKey, EventOptions, MutAsyncMode, MutSyncMode, RealmId, Service, SyncMode};
 
 struct BenchEvent;
 impl EventKey for BenchEvent {
   const NAME: &'static str = "bench/hot-topic";
   type Mode = SyncMode;
+  type Payload = u64;
+  type Output = ();
+}
+
+struct BenchMutSyncEvent;
+impl EventKey for BenchMutSyncEvent {
+  const NAME: &'static str = "bench/mut-sync";
+  type Mode = MutSyncMode;
+  type Payload = u64;
+  type Output = ();
+}
+
+struct BenchMutAsyncEvent;
+impl EventKey for BenchMutAsyncEvent {
+  const NAME: &'static str = "bench/mut-async";
+  type Mode = MutAsyncMode;
   type Payload = u64;
   type Output = ();
 }
@@ -419,8 +435,47 @@ fn main() {
   let mt_sw_total = (MT_THREADS as u64 * 250_000) as f64;
   let mt_sw_mops = mt_sw_total / mt_sw.as_secs_f64() / 1e6;
 
+  // emit_mut (FastMutSyncSlice) and emit_mut_async (TypedAsyncMut) benchmarks
+  const MUT_SYNC_ITERS: u64 = 1_000_000;
+  const MUT_ASYNC_ITERS: u64 = 100_000;
+  let mut_root = Context::new();
+  let _dm1 = mut_root
+    .on_mut_default::<BenchMutSyncEvent, _>(|v, _| {
+      *v = v.wrapping_add(1);
+      Ok(())
+    })
+    .unwrap();
+  let _dm2 = mut_root
+    .on_mut_default::<BenchMutSyncEvent, _>(|v, _| {
+      *v = v.wrapping_add(2);
+      Ok(())
+    })
+    .unwrap();
+  let t_mut_sync = Instant::now();
+  let mut acc = 0u64;
+  for _ in 0..MUT_SYNC_ITERS {
+    mut_root.emit_mut::<BenchMutSyncEvent>(&mut acc).unwrap();
+  }
+  black_box(acc);
+  let emit_mut_ns = t_mut_sync.elapsed().as_nanos() as f64 / MUT_SYNC_ITERS as f64;
+  let emit_mut_mops = 1e3 / emit_mut_ns;
+
+  let _dma1 = mut_root.on_mut_async_default::<BenchMutAsyncEvent, _, _>(|v, c| async move { Ok((v.wrapping_add(1), c)) }).unwrap();
+  let _dma2 = mut_root.on_mut_async_default::<BenchMutAsyncEvent, _, _>(|v, c| async move { Ok((v.wrapping_add(2), c)) }).unwrap();
+  let emit_mut_async_ns = rt.block_on(async {
+    let t = Instant::now();
+    let mut v = 0u64;
+    for _ in 0..MUT_ASYNC_ITERS {
+      let (next, _) = mut_root.emit_mut_async::<BenchMutAsyncEvent>(v).await.unwrap();
+      v = next;
+    }
+    black_box(v);
+    t.elapsed().as_nanos() as f64 / MUT_ASYNC_ITERS as f64
+  });
+  let emit_mut_async_mops = 1e3 / emit_mut_async_ns;
+
   eprintln!(
-    "wait-free lookup benchmark:\n  1T root (owned):         {st_root_ns:.2} ns/call ({:.2} Mops/s)\n  1T depth-64 iso (owned): {st_iso64_ns:.2} ns/call ({:.2} Mops/s) [100k: {st_iso64_100k_ms:.3} ms]\n  1T child (owned):        {st_child_ns:.2} ns/call ({:.2} Mops/s)\n  1T iso child (owned):    {st_iso_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root (owned):         {mt_root_ns:.2} ns/call ({mt_root_mops:.2} Mops/s)\n  8T child (owned):        {mt_child_ns:.2} ns/call ({mt_child_mops:.2} Mops/s)\n  1T root (borrowed):      {st_b_root_ns:.2} ns/call ({st_b_root_mops:.2} Mops/s)\n  1T depth-64 iso (borr):  {st_b_iso64_ns:.2} ns/call ({st_b_iso64_mops:.2} Mops/s)\n  1T child (borrowed):     {st_b_child_ns:.2} ns/call ({st_b_child_mops:.2} Mops/s)\n  1T iso child (borrowed): {st_b_iso_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root (borrowed):      {mt_b_root_ns:.2} ns/call ({mt_b_root_mops:.2} Mops/s) [{:.2}x]\n  8T depth-64 iso (borr):  {mt_b_iso64_ns:.2} ns/call ({mt_b_iso64_mops:.2} Mops/s) [{:.2}x]\n  8T child (borrowed):     {mt_b_child_ns:.2} ns/call ({mt_b_child_mops:.2} Mops/s) [{:.2}x]\n  1T emit (1-listener):    {st_emit_ns:.2} ns/call ({st_emit_mops:.2} Mops/s) [100k: {:.3} ms]\n  8T emit (1-listener):    {mt_emit_ns:.2} ns/call ({mt_emit_mops:.2} Mops/s) [{:.2}x]\n  1T emit (50-listener):   {emit_50_10k_ms:.3} ms / 10k emits\n  4T emit w/ topic churn:  {churn_emit_ms:.3} ms / 1M emits\n  1024-svc bulk lifecycle: {bulk_ms:.3} ms\n  8T child w/ svc writes:  {mt_sw_mops:.2} Mops/s",
+    "wait-free lookup benchmark:\n  1T root (owned):         {st_root_ns:.2} ns/call ({:.2} Mops/s)\n  1T depth-64 iso (owned): {st_iso64_ns:.2} ns/call ({:.2} Mops/s) [100k: {st_iso64_100k_ms:.3} ms]\n  1T child (owned):        {st_child_ns:.2} ns/call ({:.2} Mops/s)\n  1T iso child (owned):    {st_iso_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root (owned):         {mt_root_ns:.2} ns/call ({mt_root_mops:.2} Mops/s)\n  8T child (owned):        {mt_child_ns:.2} ns/call ({mt_child_mops:.2} Mops/s)\n  1T root (borrowed):      {st_b_root_ns:.2} ns/call ({st_b_root_mops:.2} Mops/s)\n  1T depth-64 iso (borr):  {st_b_iso64_ns:.2} ns/call ({st_b_iso64_mops:.2} Mops/s)\n  1T child (borrowed):     {st_b_child_ns:.2} ns/call ({st_b_child_mops:.2} Mops/s)\n  1T iso child (borrowed): {st_b_iso_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root (borrowed):      {mt_b_root_ns:.2} ns/call ({mt_b_root_mops:.2} Mops/s) [{:.2}x]\n  8T depth-64 iso (borr):  {mt_b_iso64_ns:.2} ns/call ({mt_b_iso64_mops:.2} Mops/s) [{:.2}x]\n  8T child (borrowed):     {mt_b_child_ns:.2} ns/call ({mt_b_child_mops:.2} Mops/s) [{:.2}x]\n  1T emit (1-listener):    {st_emit_ns:.2} ns/call ({st_emit_mops:.2} Mops/s) [100k: {:.3} ms]\n  8T emit (1-listener):    {mt_emit_ns:.2} ns/call ({mt_emit_mops:.2} Mops/s) [{:.2}x]\n  1T emit (50-listener):   {emit_50_10k_ms:.3} ms / 10k emits\n  1T emit_mut (2-list):    {emit_mut_ns:.2} ns/call ({emit_mut_mops:.2} Mops/s)\n  1T emit_mut_async (2-l): {emit_mut_async_ns:.2} ns/call ({emit_mut_async_mops:.2} Mops/s)\n  4T emit w/ topic churn:  {churn_emit_ms:.3} ms / 1M emits\n  1024-svc bulk lifecycle: {bulk_ms:.3} ms\n  8T child w/ svc writes:  {mt_sw_mops:.2} Mops/s",
     1e3 / st_root_ns,
     1e3 / st_iso64_ns,
     1e3 / st_child_ns,

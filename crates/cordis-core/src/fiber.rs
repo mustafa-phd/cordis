@@ -1,7 +1,7 @@
 use crate::component::ComponentRuntime;
 use crate::context::{Context, RootState};
 use crate::events::{AsyncNext, build_cascade};
-use crate::reflect::{Inject, RealmId};
+use crate::reflect::{FiberAdmCache, Inject, RealmId};
 use crate::service::{ServiceBinding, ServiceRegistryInner};
 use crate::utils::chain::{Chain, Key};
 use crate::utils::lock::{lock, read, write};
@@ -288,6 +288,7 @@ pub(super) struct FiberInner {
   tasks_notify: Notify,
   settle_notify: Notify,
   pub(super) data: RwLock<FiberData>,
+  pub(super) adm_cache: RwLock<FiberAdmCache>,
 }
 impl FiberInner {
   fns! {
@@ -311,7 +312,7 @@ impl Fiber {
     fn build(id: u64, is_root: bool, root: Arc<RootState>, parent: Option<Context>, options: FiberOptions, data: FiberData) -> Self {
       let ancestor_ids = parent.as_ref().map_or_else(|| Arc::from([id]), |p| append_u64(&p.fiber().inner.ancestor_ids, id));
       let state_bits = AtomicU8::new(data.state.encode(data.disposed));
-      Self { inner: Arc::new(FiberInner { id, is_root, root, parent, ancestor_ids, options, state_bits, active_tasks: AtomicUsize::new(0), tasks_notify: Notify::new(), settle_notify: Notify::new(), data: RwLock::new(data) }) }
+      Self { inner: Arc::new(FiberInner { id, is_root, root, parent, ancestor_ids, options, state_bits, active_tasks: AtomicUsize::new(0), tasks_notify: Notify::new(), settle_notify: Notify::new(), data: RwLock::new(data), adm_cache: RwLock::new(FiberAdmCache::default()) }) }
     }
     pub(super) fn new_root(root: Arc<RootState>) -> Self {
       Self::build(0, true, root, None, FiberOptions::default(), FiberData { state: FiberState::Active, generation: 1, config: Some(Arc::new(())), ..FiberData::default() })
@@ -369,11 +370,16 @@ impl Fiber {
     pub(super) fn add_provision(&self, b: Arc<ServiceBinding>) {
       let (n, r) = (Arc::clone(&b.name), b.realm);
       let mut d = write(&self.inner.data);
-      if d.provisions.insert(Arc::clone(&n), r, b).is_none() && !self.is_root() { d.has_provider_entry = true; drop(d); write(&self.inner.root.components.providers).add(self, &n); }
+      let inserted = d.provisions.insert(Arc::clone(&n), r, b).is_none();
+      if inserted && !self.is_root() { d.has_provider_entry = true; drop(d); write(&self.inner.root.components.providers).add(self, &n); } else { drop(d); }
+      if inserted { self.inner.root.bump_adm_epoch(); }
     }
     pub(super) fn remove_provision(&self, b: &ServiceBinding) {
       let removed = { let mut d = write(&self.inner.data); d.provisions.get(&b.name, b.realm).is_some_and(|c| c.id == b.id) && d.provisions.remove(&b.name, b.realm).is_some() };
-      if removed && !self.is_root() { write(&self.inner.root.components.providers).remove(self.id(), &b.name); }
+      if removed {
+        self.inner.root.bump_adm_epoch();
+        if !self.is_root() { write(&self.inner.root.components.providers).remove(self.id(), &b.name); }
+      }
     }
     fn unregister_providers_and_watchers(&self, declared: &[String], remove_fiber_entry: bool, base: Option<&Context>, old_inject: Option<&Inject>) {
       if self.is_root() { return; }
@@ -508,6 +514,7 @@ impl Fiber {
         };
         (base, declared, rt_id, old_inject, pu, has_prov, contender_keys)
       };
+      self.inner.root.bump_adm_epoch();
       self.inner.settle_notify.notify_waiters();
       drop(pending_update);
       if !contender_keys.is_empty() { self.inner.root.services.remove_contender(self.id(), &contender_keys); }
@@ -540,6 +547,7 @@ impl Fiber {
         d.has_provider_entry |= !runtime.provide.is_empty();
         (d.runtime.replace(Arc::clone(&runtime)), std::mem::replace(&mut d.inject, inject))
       };
+      self.inner.root.bump_adm_epoch();
       if let Some(old) = old_rt.as_ref().filter(|old| !Arc::ptr_eq(old, &runtime)) { old.remove_fiber(self.id()); runtime.add_fiber(self.clone()); }
       if !self.is_root() {
         let old_provs = old_rt.as_ref().map_or(&[][..], |r| r.provide.as_slice());
@@ -570,7 +578,10 @@ impl Fiber {
     }
     async fn cleanup_effects_and_deps(&self, notify: bool) -> Result<(), CoreError> {
       let (signal, tasks_cancel, mut disposables, provisions) = { let mut d = write(&self.inner.data); (d.signal.take(), d.tasks_cancel.take(), std::mem::take(&mut d.disposables), std::mem::take(&mut d.provisions)) };
-      if !provisions.is_empty() && !self.is_root() { let mut idx = write(&self.inner.root.components.providers); provisions.values().for_each(|b| idx.remove(self.id(), &b.name)); }
+      if !provisions.is_empty() {
+        self.inner.root.bump_adm_epoch();
+        if !self.is_root() { let mut idx = write(&self.inner.root.components.providers); provisions.values().for_each(|b| idx.remove(self.id(), &b.name)); }
+      }
       signal.into_iter().for_each(|s| s.trigger(None));
       let (mut deadline, mut timeout_err): (Option<Deadline>, Option<CoreError>) = (None, None);
       let mut get_deadline = || *deadline.get_or_insert_with(|| self.deadline(false));

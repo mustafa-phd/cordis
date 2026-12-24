@@ -13,8 +13,8 @@ mod service;
 pub use component::{Component, Plugin};
 pub use context::Context;
 pub use events::{
-  AsyncCascadeMode, AsyncMode, AsyncNext, ErrorEvent, EventControl, EventKey, EventListenerKind, EventMode, EventOptions, EventSubscriber, EventSubscriptions, FiberErrorReport, ListenerInfo,
-  MutAsyncMode, MutSyncMode, SyncMode,
+  AsyncCascadeMode, AsyncMode, AsyncNext, DispatchReport, ErrorEvent, EventControl, EventKey, EventListenerKind, EventMode, EventOptions, EventSubscriber, EventSubscriptions, FiberErrorReport,
+  ListenerInfo, ListenerTrace, MutAsyncMode, MutSyncMode, SkipReason, SkippedListener, SyncMode, WildcardEvent,
 };
 pub use fiber::{Disposable, DisposerFn, EffectOutput, Fiber, FiberOptions, FiberSnapshot, FiberState};
 pub use futures_util::future::BoxFuture;
@@ -24,8 +24,9 @@ pub use utils::{AbortController, AbortSignal, AbortSubscription, AggregateError,
 
 pub mod prelude {
   pub use crate::{
-    AbortController, AbortSignal, AbortSubscription, AggregateError, AsyncCascadeMode, AsyncMode, AsyncNext, BoxFuture, CallableService, Component, Context, CoreError, Disposable, EffectOutput,
-    ErrorEvent, EventControl, EventKey, EventListenerKind, EventOptions, EventSubscriber, EventSubscriptions, Fiber, FiberErrorReport, FiberOptions, FiberSnapshot, FiberState, Inject, ListenerInfo,
-    MutAsyncMode, MutSyncMode, Plugin, RealmId, Scoped, Service, ServiceChangePayload, ServiceEvent, SyncMode, event_key, impl_service,
+    AbortController, AbortSignal, AbortSubscription, AggregateError, AsyncCascadeMode, AsyncMode, AsyncNext, BoxFuture, CallableService, Component, Context, CoreError, DispatchReport, Disposable,
+    EffectOutput, ErrorEvent, EventControl, EventKey, EventListenerKind, EventOptions, EventSubscriber, EventSubscriptions, Fiber, FiberErrorReport, FiberOptions, FiberSnapshot, FiberState, Inject,
+    ListenerInfo, ListenerTrace, MutAsyncMode, MutSyncMode, Plugin, RealmId, Scoped, Service, ServiceChangePayload, ServiceEvent, SkipReason, SkippedListener, SyncMode, WildcardEvent, event_key,
+    impl_service,
   };
 }

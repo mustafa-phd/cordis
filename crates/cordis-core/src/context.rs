@@ -9,7 +9,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 #[derive(Default)]
@@ -18,8 +18,10 @@ pub(super) struct RootState {
   pub(super) services: Arc<ServiceRegistryInner>,
   pub(super) components: Arc<ComponentRegistryInner>,
   pub(super) events: Arc<EventBus>,
+  pub(super) adm_epoch: AtomicU64,
   root_fiber: OnceLock<Weak<FiberInner>>,
 }
+fns! { impl RootState { #[inline] pub(super) fn bump_adm_epoch(&self) { self.adm_epoch.fetch_add(1, Ordering::Release); } } }
 
 #[derive(Clone)]
 pub(super) struct ContextInner {
