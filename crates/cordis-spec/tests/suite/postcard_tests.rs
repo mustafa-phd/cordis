@@ -1,4 +1,4 @@
-use cordis_spec::schema::{Schema, SchemaType};
+use cordis_spec::schema::SchemaType;
 use cordis_spec::value::{ConfigValue, PathSegment};
 use serde::de::DeserializeOwned;
 
@@ -88,7 +88,8 @@ fn postcard_strict_decode_rejects_truncated_frames() {
     assert!(decode_strict::<Vec<PathSegment>>(&path_bytes[..len]).is_err(), "expected truncated PathSegment prefix of len {len}/{} to fail", path_bytes.len());
   }
 
-  let schema = SchemaType::object().field("host", String::schema(), true).field("port", u16::schema(), false).build();
+  let str_schema = || SchemaType::String { min_len: None, max_len: None, one_of: None };
+  let schema = SchemaType::object().field("host", str_schema(), true).field("port", SchemaType::Integer { min: Some(0), max: Some(65535) }, false).build();
   let schema_bytes = postcard::to_allocvec(&schema).expect("encode SchemaType");
   assert_eq!(decode_strict::<SchemaType>(&schema_bytes), Ok(schema));
   for len in 0..schema_bytes.len() {
@@ -123,10 +124,10 @@ fn postcard_strict_decode_rejects_corrupted_and_malformed_bytes() {
 fn postcard_roundtrip_exact_numeric_bounds() {
   let pow53_plus_1: i64 = (1_i64 << 53) + 1;
   let schema = SchemaType::object()
-    .field("id", i64::schema(), true)
-    .field("offset", isize::schema(), false)
-    .field("count", u64::schema(), true)
-    .field("size", usize::schema(), false)
+    .field("id", SchemaType::Integer { min: Some(i64::MIN), max: Some(i64::MAX) }, true)
+    .field("offset", SchemaType::Integer { min: Some(isize::MIN as i64), max: Some(isize::MAX as i64) }, false)
+    .field("count", SchemaType::Integer { min: Some(0), max: Some(i64::MAX) }, true)
+    .field("size", SchemaType::Integer { min: Some(0), max: Some(i64::MAX) }, false)
     .field("exact_odd", SchemaType::Integer { min: Some(pow53_plus_1), max: Some(pow53_plus_1) }, true)
     .field("ratio", SchemaType::Number { min: Some(0.5), max: Some(9_007_199_254_740_992.0), integer: false }, false)
     .build();
@@ -143,12 +144,12 @@ fn postcard_roundtrip_exact_numeric_bounds() {
   ]);
   assert!(decoded.validate(&valid).is_ok());
 
-  let invalid = ConfigValue::object(vec![
-    ("id".into(), ConfigValue::Float(9_223_372_036_854_775_808.0)),
-    ("count".into(), ConfigValue::Int(-1)),
-    ("exact_odd".into(), ConfigValue::Int(1_i64 << 53)),
-    ("ratio".into(), ConfigValue::Int(pow53_plus_1)),
-  ]);
-  let errs = decoded.validate_all(&invalid).unwrap_err();
-  assert_eq!(errs.len(), 4, "expected 4 bound errors, got: {errs:?}");
+  for (field, bad_val) in
+    [("id", ConfigValue::Float(9_223_372_036_854_775_808.0)), ("count", ConfigValue::Int(-1)), ("exact_odd", ConfigValue::Int(1_i64 << 53)), ("ratio", ConfigValue::Int(pow53_plus_1))]
+  {
+    let mut obj = valid.clone();
+    obj.set_field(field, bad_val);
+    let err = decoded.validate(&obj).unwrap_err();
+    assert_eq!(err.path, format!("$.{field}"));
+  }
 }

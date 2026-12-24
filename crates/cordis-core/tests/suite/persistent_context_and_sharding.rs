@@ -309,7 +309,7 @@ fn concurrent_service_registry_and_event_bus_sharded_updates() {
     handles.push(std::thread::spawn(move || {
       b.wait();
       while !stop_r.load(Ordering::Acquire) {
-        let val = ctx.with_service::<ConcurrentSvc, _>(|s| s.0).unwrap();
+        let val = ctx.service::<ConcurrentSvc>().unwrap().0;
         assert!(val <= 150);
         let _ = ctx.listener_count_of::<TopicA>();
         let _ = ctx.listener_count_of::<TopicB>();

@@ -1,7 +1,17 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use cordis_spec::schema::*;
 use cordis_spec::value::ConfigValue;
+
+fn s_str() -> SchemaType {
+  SchemaType::String { min_len: None, max_len: None, one_of: None }
+}
+fn s_u16() -> SchemaType {
+  SchemaType::Integer { min: Some(0), max: Some(65535) }
+}
+fn s_u8() -> SchemaType {
+  SchemaType::Integer { min: Some(0), max: Some(255) }
+}
 
 const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
 
@@ -67,7 +77,7 @@ fn emits_number_and_integer_variants_with_bounds() {
   assert!(matches!(int_exact.get("minimum"), Some(ConfigValue::Int(i64::MIN))));
   assert!(matches!(int_exact.get("maximum"), Some(ConfigValue::Int(i64::MAX))));
 
-  let port = u16::schema().to_json_schema(None, None);
+  let port = s_u16().to_json_schema(None, None);
   assert_eq!(port.get("type"), Some(&ConfigValue::String("integer".into())));
   assert_eq!(port.get("minimum"), Some(&ConfigValue::Int(0)));
   assert_eq!(port.get("maximum"), Some(&ConfigValue::Int(65535)));
@@ -81,7 +91,7 @@ fn emits_string_array_map_union_and_optional_variants() {
   assert_eq!(str_schema.get("maxLength"), Some(&ConfigValue::Int(16)));
   assert_eq!(str_schema.get("enum"), Some(&ConfigValue::Array(vec![ConfigValue::String("dev".into()), ConfigValue::String("prod".into())])));
 
-  let str_plain = String::schema().to_json_schema(None, None);
+  let str_plain = s_str().to_json_schema(None, None);
   assert_eq!(str_plain.get("type"), Some(&ConfigValue::String("string".into())));
   assert_eq!(str_plain.get("minLength"), None);
   assert_eq!(str_plain.get("maxLength"), None);
@@ -92,18 +102,18 @@ fn emits_string_array_map_union_and_optional_variants() {
   assert_eq!(arr_bounded.get("items"), Some(&ConfigValue::object(vec![("type".into(), ConfigValue::String("boolean".into()))])));
   assert_eq!(arr_bounded.get("maxItems"), Some(&ConfigValue::Int(5)));
 
-  let arr_unbounded = Vec::<String>::schema().to_json_schema(None, None);
+  let arr_unbounded = SchemaType::Array { items: Box::new(s_str()), max_items: None }.to_json_schema(None, None);
   assert_eq!(arr_unbounded.get("maxItems"), None);
   assert_eq!(arr_unbounded.get("items"), Some(&ConfigValue::object(vec![("type".into(), ConfigValue::String("string".into()))])));
 
-  let map_schema = BTreeMap::<String, u16>::schema().to_json_schema(None, None);
+  let map_schema = SchemaType::Map { values: Box::new(s_u16()) }.to_json_schema(None, None);
   assert_eq!(map_schema.get("type"), Some(&ConfigValue::String("object".into())));
   assert_eq!(
     map_schema.get("additionalProperties"),
     Some(&ConfigValue::object(vec![("type".into(), ConfigValue::String("integer".into())), ("minimum".into(), ConfigValue::Int(0)), ("maximum".into(), ConfigValue::Int(65535)),]))
   );
 
-  let union_schema = SchemaType::Union { variants: vec![SchemaType::Boolean, String::schema()] }.to_json_schema(None, None);
+  let union_schema = SchemaType::Union { variants: vec![SchemaType::Boolean, s_str()] }.to_json_schema(None, None);
   assert_eq!(
     union_schema.get("anyOf"),
     Some(&ConfigValue::Array(vec![
@@ -112,7 +122,7 @@ fn emits_string_array_map_union_and_optional_variants() {
     ]))
   );
 
-  let opt_schema = Option::<String>::schema().to_json_schema(None, None);
+  let opt_schema = SchemaType::Optional { inner: Box::new(s_str()) }.to_json_schema(None, None);
   assert_eq!(
     opt_schema.get("anyOf"),
     Some(&ConfigValue::Array(vec![ConfigValue::object(vec![("type".into(), ConfigValue::String("string".into()))]), ConfigValue::object(vec![("type".into(), ConfigValue::String("null".into()))]),]))
@@ -122,9 +132,9 @@ fn emits_string_array_map_union_and_optional_variants() {
 #[test]
 fn emits_object_strict_lenient_required_defaults_and_descriptions() {
   let strict_obj = SchemaType::object()
-    .field("host", String::schema(), true)
+    .field("host", s_str(), true)
     .with_description("Bind hostname")
-    .field_with_default("port", u16::schema(), ConfigValue::Int(8080))
+    .field_with_default("port", s_u16(), ConfigValue::Int(8080))
     .with_description("TCP listening port")
     .field("extra", SchemaType::Any, false)
     .with_default(ConfigValue::object(vec![("enabled".into(), ConfigValue::Bool(true))]))
@@ -171,7 +181,7 @@ fn emits_object_strict_lenient_required_defaults_and_descriptions() {
 #[test]
 fn emits_complex_nested_schema_and_round_trips_postcard() {
   let retry = SchemaType::object()
-    .field_with_default("attempts", u8::schema(), ConfigValue::Int(3))
+    .field_with_default("attempts", s_u8(), ConfigValue::Int(3))
     .with_description("Max retry attempts")
     .field("backoff", SchemaType::Number { min: Some(1.0), max: Some(60.0), integer: false }, false)
     .lenient()
@@ -181,8 +191,15 @@ fn emits_complex_nested_schema_and_round_trips_postcard() {
     .field("mode", SchemaType::String { min_len: Some(1), max_len: Some(12), one_of: Some(vec!["dev".into(), "prod".into()]) }, true)
     .field("retry", SchemaType::Optional { inner: Box::new(retry) }, false)
     .with_description("Optional retry policy")
-    .field("headers", HashMap::<String, String>::schema(), false)
-    .field("targets", SchemaType::Array { items: Box::new(SchemaType::Union { variants: vec![String::schema(), <()>::schema()] }), max_items: Some(10) }, true)
+    .field("headers", SchemaType::Map { values: Box::new(s_str()) }, false)
+    .field(
+      "targets",
+      SchemaType::Array {
+        items: Box::new(SchemaType::Union { variants: vec![s_str(), SchemaType::Union { variants: vec![SchemaType::Null, SchemaType::Object { fields: BTreeMap::new(), strict: true }] }] }),
+        max_items: Some(10),
+      },
+      true,
+    )
     .build();
 
   let emitted = root.to_json_schema(Some("PluginConfig"), None);

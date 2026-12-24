@@ -1,6 +1,6 @@
 use crate::common::{noop_component, postcard_roundtrip, strings};
 use crate::define_event;
-use cordis_core::{AggregateError, AsyncCascadeMode, CascadeMode, Component, Context, CoreError, EffectOutput, EventKey, EventOptions, Inject, Service, SyncMode};
+use cordis_core::{AggregateError, AsyncCascadeMode, Component, Context, CoreError, EffectOutput, EventKey, EventOptions, Inject, Service, SyncMode};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -9,18 +9,6 @@ use std::sync::{Arc, Mutex};
 // ---------------------------------------------------------------------------
 
 define_event!(NumEvent, "test/num", SyncMode, i32);
-define_event!(CascadeEvent, "test/cascade", CascadeMode, i32, i32);
-
-const _: () = assert!(std::mem::size_of::<CoreError>() <= 16);
-const _: () = assert!(std::mem::size_of::<Result<(), CoreError>>() <= 16);
-
-#[test]
-fn core_error_is_boxed_and_niche_optimized() {
-  assert!(std::mem::size_of::<CoreError>() <= 16);
-  assert!(std::mem::size_of::<Result<(), CoreError>>() <= 16);
-  assert_eq!(std::mem::size_of::<CoreError>(), std::mem::size_of::<usize>(), "CoreError should be a single boxed pointer");
-  assert_eq!(std::mem::size_of::<Result<(), CoreError>>(), std::mem::size_of::<usize>(), "Result<(), CoreError> should use Box niche optimization");
-}
 
 #[tokio::test]
 async fn on_prepend_once_and_bucket_cleanup() {
@@ -145,25 +133,8 @@ async fn emit_collects_aggregate_error_and_skips_removed_listeners() {
 }
 
 #[tokio::test]
-async fn bail_cascade_async_and_fiber_auto_cleanup() {
+async fn fiber_event_auto_cleanup() {
   let root = Context::new();
-  root.events().on_cascade::<CascadeEvent, _>(|v, next| Ok(v + next()? * 2), EventOptions::default()).unwrap();
-  assert_eq!(root.events().cascade::<CascadeEvent, _>(&3, || Ok(5)).unwrap(), 13);
-
-  let bad_root = Context::new();
-  bad_root
-    .events()
-    .on_cascade::<CascadeEvent, _>(
-      |_v, next| {
-        let _ = next()?;
-        next()
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-  let err = bad_root.events().cascade::<CascadeEvent, _>(&1, || Ok(1)).unwrap_err();
-  assert!(err.to_string().contains("next() called multiple times"), "unexpected error: {err}");
-
   let hits = Arc::new(AtomicUsize::new(0));
   let hits_cb = Arc::clone(&hits);
   let child = root
@@ -192,18 +163,12 @@ async fn bail_cascade_async_and_fiber_auto_cleanup() {
 #[tokio::test]
 async fn name_collision_with_incompatible_modes_returns_error() {
   define_event!(SyncShared, "collision/shared", SyncMode, ());
-  define_event!(CascadeShared, "collision/shared", CascadeMode, ());
   define_event!(AsyncCascadeShared, "collision/shared", AsyncCascadeMode, ());
 
   let ctx = Context::new();
   ctx.on::<SyncShared, _>(|_| Ok(()), EventOptions::default()).unwrap();
-  let err = ctx.events().cascade::<CascadeShared, _>(&(), || Ok(())).unwrap_err();
-  assert!(err.to_string().contains("incompatible sync listener"));
-
-  let ctx = Context::new();
-  ctx.events().on_cascade::<CascadeShared, _>(|_, next| next(), EventOptions::default()).unwrap();
   let err = ctx.events().cascade_async::<AsyncCascadeShared, _>(Arc::new(()), || Box::pin(async { Ok(()) })).await.unwrap_err();
-  assert!(err.to_string().contains("incompatible cascade listener"));
+  assert!(err.to_string().contains("incompatible"));
 }
 
 #[tokio::test]
@@ -233,10 +198,6 @@ async fn event_downcast_failures_include_event_name_role_and_expected_type() {
   define_event!(SyncStrPayload, "mismatch/sync-payload", SyncMode, String);
   define_event!(SyncBailIntOut, "mismatch/bail-sync", SyncMode, (), Option<i32>);
   define_event!(SyncBailStrOut, "mismatch/bail-sync", SyncMode, (), Option<String>);
-  define_event!(CascadeIntPayload, "mismatch/cascade-payload", CascadeMode, i32);
-  define_event!(CascadeStrPayload, "mismatch/cascade-payload", CascadeMode, String);
-  define_event!(CascadeIntOut, "mismatch/cascade-output", CascadeMode, (), i32);
-  define_event!(CascadeStrOut, "mismatch/cascade-output", CascadeMode, (), String);
   define_event!(AsyncCascadeIntPayload, "mismatch/cascade-async-payload", AsyncCascadeMode, i32);
   define_event!(AsyncCascadeStrPayload, "mismatch/cascade-async-payload", AsyncCascadeMode, String);
   define_event!(AsyncCascadeIntOut, "mismatch/cascade-async-output", AsyncCascadeMode, (), i32);
@@ -251,14 +212,6 @@ async fn event_downcast_failures_include_event_name_role_and_expected_type() {
   let ctx = Context::new();
   ctx.on::<SyncIntPayload, _>(|_| Ok(()), EventOptions::default()).unwrap();
   assert_diag(&ctx.emit::<SyncStrPayload>(&"bad".into()).unwrap_err().to_string(), SyncIntPayload::NAME, "payload", std::any::type_name::<i32>());
-
-  let ctx = Context::new();
-  ctx.events().on_cascade::<CascadeIntPayload, _>(|_, next| next(), EventOptions::default()).unwrap();
-  assert_diag(&ctx.events().cascade::<CascadeStrPayload, _>(&"bad".into(), || Ok(())).unwrap_err().to_string(), CascadeIntPayload::NAME, "payload", std::any::type_name::<i32>());
-
-  let ctx = Context::new();
-  ctx.events().on_cascade::<CascadeIntOut, _>(|_, next| next(), EventOptions::default()).unwrap();
-  assert_diag(&ctx.events().cascade::<CascadeStrOut, _>(&(), || Ok("wrong".into())).unwrap_err().to_string(), CascadeIntOut::NAME, "cascade output", std::any::type_name::<i32>());
 
   let ctx = Context::new();
   ctx.events().on_cascade_async::<AsyncCascadeIntPayload, _>(|_, next| next(), EventOptions::default()).unwrap();
@@ -283,10 +236,6 @@ async fn event_downcast_failures_include_event_name_role_and_expected_type() {
   assert_diag(&ctx.events().bail::<SyncBailStrOut, String>(&()).unwrap_err().to_string(), SyncBailStrOut::NAME, "bail output", std::any::type_name::<Option<String>>());
 
   let ctx = Context::new();
-  ctx.events().on_cascade::<CascadeIntOut, _>(|_, _next| Ok(42), EventOptions::default()).unwrap();
-  assert_diag(&ctx.events().cascade::<CascadeStrOut, _>(&(), || Ok("unused".into())).unwrap_err().to_string(), CascadeStrOut::NAME, "cascade output", std::any::type_name::<String>());
-
-  let ctx = Context::new();
   ctx.events().on_cascade_async::<AsyncCascadeIntOut, _>(|_, _next| Box::pin(async { Ok(42) }), EventOptions::default()).unwrap();
   assert_diag(
     &ctx.events().cascade_async::<AsyncCascadeStrOut, _>(Arc::new(()), || Box::pin(async { Ok("unused".into()) })).await.unwrap_err().to_string(),
@@ -302,7 +251,6 @@ async fn event_downcast_failures_include_event_name_role_and_expected_type() {
 
 define_event!(FastEmitEvent, "fast-path/emit", SyncMode, u64);
 define_event!(FastBailEvent, "fast-path/bail", SyncMode, u32, Option<String>);
-define_event!(FastCascadeEvent, "fast-path/cascade", CascadeMode, i32, Vec<String>);
 define_event!(FastAsyncCascadeEvent, "fast-path/cascade-async", AsyncCascadeMode, i32, Vec<String>);
 
 #[test]
@@ -404,43 +352,11 @@ fn typed_bail_and_non_void_emit_fast_path_with_prepend_and_once() {
 }
 
 #[tokio::test]
-async fn typed_cascade_and_cascade_async_waterfall_prepend_disposal_and_errors() {
+async fn typed_cascade_async_waterfall_prepend_disposal_and_errors() {
   let ctx = Context::new();
   let emitter = ctx.events();
 
-  assert_eq!(emitter.cascade::<FastCascadeEvent, _>(&1, || Ok(vec!["inner".into()])).unwrap(), vec!["inner"]);
   assert_eq!(emitter.cascade_async::<FastAsyncCascadeEvent, _>(Arc::new(1), || Box::pin(async { Ok(vec!["inner".into()]) })).await.unwrap(), vec!["inner"]);
-
-  let d_append = emitter
-    .on_cascade::<FastCascadeEvent, _>(
-      |v, next| {
-        let mut out = vec![format!("append-in:{v}")];
-        out.extend(next()?);
-        out.push("append-out".into());
-        Ok(out)
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-  let d_prepend = emitter
-    .on_cascade::<FastCascadeEvent, _>(
-      |v, next| {
-        let mut out = vec![format!("prepend-in:{v}")];
-        out.extend(next()?);
-        out.push("prepend-out".into());
-        Ok(out)
-      },
-      EventOptions::prepend(),
-    )
-    .unwrap();
-
-  assert_eq!(emitter.cascade::<FastCascadeEvent, _>(&7, || Ok(vec!["core".into()])).unwrap(), vec!["prepend-in:7", "append-in:7", "core", "append-out", "prepend-out"]);
-  assert_eq!(emitter.cascade::<FastCascadeEvent, _>(&8, || Ok(vec!["core".into()])).unwrap(), vec!["prepend-in:8", "append-in:8", "core", "append-out", "prepend-out"]);
-
-  d_prepend.dispose_sync().unwrap();
-  assert_eq!(emitter.cascade::<FastCascadeEvent, _>(&9, || Ok(vec!["core".into()])).unwrap(), vec!["append-in:9", "core", "append-out"]);
-  d_append.dispose_sync().unwrap();
-  assert!(!emitter.has_hooks(FastCascadeEvent::NAME));
 
   let d_async_a = emitter
     .on_cascade_async::<FastAsyncCascadeEvent, _>(
@@ -524,7 +440,6 @@ async fn typed_cascade_and_cascade_async_waterfall_prepend_disposal_and_errors()
 define_event!(OrderEvent, "o1/order", SyncMode, u32);
 define_event!(SharedNamePrimary, "o1/shared-topic", SyncMode, String);
 define_event!(SharedNameAlias, "o1/shared-topic", SyncMode, String);
-define_event!(TypedCascadeEvent, "o1/cascade", CascadeMode, (), Vec<&'static str>);
 define_event!(TypedCascadeAsyncEvent, "o1/cascade-async", AsyncCascadeMode, (), Vec<&'static str>);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -668,24 +583,9 @@ async fn type_id_and_name_bucket_parity_with_shared_event_names() {
 }
 
 #[tokio::test]
-async fn type_id_routing_covers_cascade_modes() {
+async fn type_id_routing_covers_cascade_async_mode() {
   let root = Context::new();
   let emitter = root.events();
-
-  let d_c1 = emitter
-    .on_cascade::<TypedCascadeEvent, _>(
-      |_, next| {
-        let mut v = vec!["outer-before"];
-        v.extend(next()?);
-        v.push("outer-after");
-        Ok(v)
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-  assert_eq!(emitter.cascade::<TypedCascadeEvent, _>(&(), || Ok(vec!["inner"])).unwrap(), vec!["outer-before", "inner", "outer-after"]);
-  d_c1.dispose().await.unwrap();
-  assert!(!emitter.has_hooks(TypedCascadeEvent::NAME));
 
   let d_ca1 = emitter
     .on_cascade_async::<TypedCascadeAsyncEvent, _>(
@@ -780,10 +680,9 @@ async fn intercept_merge_preserves_declaring_fiber_and_nested_layer_precedence()
 }
 
 define_event!(WaitSyncEvent, "test/wait-sync", SyncMode, String);
-define_event!(WaitAsyncEvent, "test/wait-async", cordis_core::AsyncMode, String);
 
 #[tokio::test]
-async fn wait_for_and_wait_for_async_resolve_on_emitter_and_context() {
+async fn wait_for_resolves_on_emitter_and_context() {
   let root = Context::new();
 
   // Context::wait_for (SyncMode)
@@ -800,20 +699,6 @@ async fn wait_for_and_wait_for_async_resolve_on_emitter_and_context() {
   emitter.emit::<WaitSyncEvent>(&"hello-emitter".to_owned()).unwrap();
   assert_eq!(emitter_sync_fut.await.unwrap(), "hello-emitter");
   assert_eq!(emitter.listener_count_of::<WaitSyncEvent>(), 0);
-
-  // Context::wait_for_async (AsyncMode)
-  let async_fut = root.wait_for_async::<WaitAsyncEvent>(EventOptions::default(), None);
-  assert_eq!(root.listener_count_of::<WaitAsyncEvent>(), 1);
-  root.events().emit_async::<WaitAsyncEvent>(Arc::new("async-ctx".to_owned())).await.unwrap();
-  assert_eq!(*async_fut.await.unwrap(), "async-ctx");
-  assert_eq!(root.listener_count_of::<WaitAsyncEvent>(), 0);
-
-  // EventEmitter::wait_for_async (AsyncMode)
-  let emitter_async_fut = emitter.wait_for_async::<WaitAsyncEvent>(EventOptions::default(), None);
-  assert_eq!(emitter.listener_count_of::<WaitAsyncEvent>(), 1);
-  emitter.emit_async::<WaitAsyncEvent>(Arc::new("async-emitter".to_owned())).await.unwrap();
-  assert_eq!(*emitter_async_fut.await.unwrap(), "async-emitter");
-  assert_eq!(emitter.listener_count_of::<WaitAsyncEvent>(), 0);
 
   // Scope filtering vs EventOptions::global()
   let scope_a = root.with_child_scope();
@@ -839,13 +724,6 @@ async fn wait_for_abort_signal_pre_aborted_and_mid_wait() {
   assert_eq!(err.kind(), &cordis_core::CoreErrorKind::Aborted);
   assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
 
-  // Pre-aborted with reason (async mode) -> no listener registered
-  let pre_reason = cordis_core::AbortController::new();
-  pre_reason.abort_with_reason("already cancelled");
-  let err = root.wait_for_async::<WaitAsyncEvent>(EventOptions::default(), Some(pre_reason.signal())).await.unwrap_err();
-  assert!(err.to_string().contains("already cancelled"), "unexpected error: {err}");
-  assert_eq!(root.listener_count_of::<WaitAsyncEvent>(), 0);
-
   // Mid-wait abort (SyncMode, no reason)
   let mid_ctrl = cordis_core::AbortController::new();
   let mid_sig = mid_ctrl.signal();
@@ -857,18 +735,6 @@ async fn wait_for_abort_signal_pre_aborted_and_mid_wait() {
   assert_eq!(err.kind(), &cordis_core::CoreErrorKind::Aborted);
   assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
   assert_eq!(mid_sig.waker_count(), 0);
-
-  // Mid-wait abort (AsyncMode, with reason)
-  let mid_async_ctrl = cordis_core::AbortController::new();
-  let mid_async_sig = mid_async_ctrl.signal();
-  let handle = tokio::spawn(root.wait_for_async::<WaitAsyncEvent>(EventOptions::default(), Some(mid_async_sig.clone())));
-  tokio::task::yield_now().await;
-  assert_eq!(root.listener_count_of::<WaitAsyncEvent>(), 1);
-  mid_async_ctrl.abort_with_reason("deadline exceeded");
-  let err = handle.await.unwrap().unwrap_err();
-  assert!(err.to_string().contains("deadline exceeded"), "unexpected error: {err}");
-  assert_eq!(root.listener_count_of::<WaitAsyncEvent>(), 0);
-  assert_eq!(mid_async_sig.waker_count(), 0);
 }
 
 #[tokio::test]
@@ -877,13 +743,9 @@ async fn wait_for_early_drop_and_fiber_disposal_cleanup() {
 
   // Unpolled early drop cleans up in O(1) without leaking listeners
   let sync_fut = root.wait_for::<WaitSyncEvent>(EventOptions::default(), None);
-  let async_fut = root.wait_for_async::<WaitAsyncEvent>(EventOptions::default(), None);
   assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 1);
-  assert_eq!(root.listener_count_of::<WaitAsyncEvent>(), 1);
   drop(sync_fut);
-  drop(async_fut);
   assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
-  assert_eq!(root.listener_count_of::<WaitAsyncEvent>(), 0);
 
   // Polled early drop with AbortSignal cleans up both listener and abort waker
   let ctrl = cordis_core::AbortController::new();
@@ -899,22 +761,17 @@ async fn wait_for_early_drop_and_fiber_disposal_cleanup() {
   assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
   assert_eq!(sig.waker_count(), 0);
 
-  // Owning fiber disposal resolves pending wait_for / wait_for_async with FiberErrorCode::Disposed
+  // Owning fiber disposal resolves pending wait_for with CoreError::Disposed
   let fiber = root.use_component(noop_component("wait-for-owner")).unwrap();
   fiber.await_active().await.unwrap();
   let child_ctx = fiber.ctx();
 
   let sync_wait = tokio::spawn(child_ctx.wait_for::<WaitSyncEvent>(EventOptions::default(), None));
-  let async_wait = tokio::spawn(child_ctx.wait_for_async::<WaitAsyncEvent>(EventOptions::default(), None));
   tokio::task::yield_now().await;
   assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 1);
-  assert_eq!(root.listener_count_of::<WaitAsyncEvent>(), 1);
 
   fiber.dispose().await.unwrap();
   let sync_err = tokio::time::timeout(std::time::Duration::from_secs(2), sync_wait).await.expect("wait_for should resolve on disposal").unwrap().unwrap_err();
-  let async_err = tokio::time::timeout(std::time::Duration::from_secs(2), async_wait).await.expect("wait_for_async should resolve on disposal").unwrap().unwrap_err();
-  crate::common::assert_fiber_error(&sync_err, cordis_core::FiberErrorCode::Disposed);
-  crate::common::assert_fiber_error(&async_err, cordis_core::FiberErrorCode::Disposed);
+  assert_eq!(sync_err, CoreError::Disposed);
   assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
-  assert_eq!(root.listener_count_of::<WaitAsyncEvent>(), 0);
 }

@@ -1,12 +1,10 @@
 #![forbid(unsafe_code)]
 
-use hashbrown::{DefaultHashBuilder, HashTable};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as _};
-use std::hash::BuildHasher;
 use std::ops::Deref;
 
 pub mod value {
@@ -15,103 +13,54 @@ pub mod value {
 pub mod schema {
   #[doc(hidden)]
   pub const MAX_SCHEMA_DEPTH: usize = 128;
-  pub use crate::{Field, ObjectBuilder, Schema, SchemaError, SchemaType};
+  pub use crate::{Field, ObjectBuilder, SchemaError, SchemaType};
+}
+
+macro_rules! fwd {
+  ($($vis:vis fn $name:ident $(<$($g:tt)*>)? ($($args:tt)*) $(-> $r:ty)? => $body:expr;)+) => {
+    $($vis fn $name $(<$($g)*>)? ($($args)*) $(-> $r)? { $body })+
+  };
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ConfigObject {
   entries: Vec<(String, ConfigValue)>,
-  index: HashTable<usize>,
-  hasher: DefaultHashBuilder,
+  index: HashMap<String, usize>,
 }
+
 impl ConfigObject {
-  pub fn new() -> Self {
-    Self::default()
+  fwd! {
+    pub fn new() -> Self => Self::default();
+    pub fn into_entries(self) -> Vec<(String, ConfigValue)> => self.entries;
+    pub fn as_slice(&self) -> &[(String, ConfigValue)] => &self.entries;
+    pub fn get(&self, key: &str) -> Option<&ConfigValue> => self.index.get(key).map(|&i| &self.entries[i].1);
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> => self.index.get(key).copied().map(|i| &mut self.entries[i].1);
+    pub fn contains_key(&self, key: &str) -> bool => self.index.contains_key(key);
   }
-  pub fn as_slice(&self) -> &[(String, ConfigValue)] {
-    &self.entries
-  }
-  pub fn into_entries(self) -> Vec<(String, ConfigValue)> {
-    self.entries
-  }
-  #[inline]
-  fn pos(&self, key: &str) -> Option<usize> {
-    let hash = self.hasher.hash_one(key);
-    self.index.find(hash, |&idx| self.entries[idx].0 == key).copied()
-  }
-  fn with_updates_and_appends(&self, updates: Option<Vec<Option<ConfigValue>>>, appends: Vec<(String, ConfigValue)>) -> Self {
-    let mut entries = Vec::with_capacity(self.entries.len() + appends.len());
-    match updates {
-      Some(slots) => entries.extend(self.entries.iter().zip(slots).map(|((k, v), upd)| (k.clone(), upd.unwrap_or_else(|| v.clone())))),
-      None => entries.extend_from_slice(&self.entries),
-    }
-    let hasher = self.hasher.clone();
-    let mut index = self.index.clone();
-    if !appends.is_empty() {
-      index.reserve(appends.len(), |&idx| hasher.hash_one(&entries[idx].0));
-      for (k, v) in appends {
-        let hash = hasher.hash_one(&k);
-        let pos = entries.len();
-        entries.push((k, v));
-        index.insert_unique(hash, pos, |&idx| hasher.hash_one(&entries[idx].0));
-      }
-    }
-    Self { entries, index, hasher }
-  }
-  pub fn get(&self, key: &str) -> Option<&ConfigValue> {
-    self.pos(key).map(|p| &self.entries[p].1)
-  }
-  pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> {
-    self.pos(key).map(|p| &mut self.entries[p].1)
-  }
-  pub fn contains_key(&self, key: &str) -> bool {
-    self.pos(key).is_some()
-  }
-  pub fn from_entries(mut entries: Vec<(String, ConfigValue)>) -> Self {
-    let hasher = DefaultHashBuilder::default();
-    let mut index: HashTable<usize> = HashTable::with_capacity(entries.len());
-    let mut len = 0;
-    for i in 0..entries.len() {
-      let hash = hasher.hash_one(&entries[i].0);
-      if let Some(&pos) = index.find(hash, |&idx| entries[idx].0 == entries[i].0) {
-        entries.swap(pos, i);
-      } else {
-        if len != i {
-          entries.swap(len, i);
-        }
-        index.insert_unique(hash, len, |&idx| hasher.hash_one(&entries[idx].0));
-        len += 1;
-      }
-    }
-    entries.truncate(len);
-    Self { entries, index, hasher }
+  pub fn from_entries(entries: Vec<(String, ConfigValue)>) -> Self {
+    let mut obj = Self { entries: Vec::with_capacity(entries.len()), index: HashMap::with_capacity(entries.len()) };
+    entries.into_iter().for_each(|(k, v)| obj.insert(k, v));
+    obj
   }
   pub fn insert(&mut self, key: impl Into<String>, value: ConfigValue) {
     let key = key.into();
-    let hash = self.hasher.hash_one(&key);
-    if let Some(&pos) = self.index.find(hash, |&idx| self.entries[idx].0 == key) {
+    if let Some(&pos) = self.index.get(&key) {
       self.entries[pos].1 = value;
       return;
     }
-    let pos = self.entries.len();
+    self.index.insert(key.clone(), self.entries.len());
     self.entries.push((key, value));
-    self.index.insert_unique(hash, pos, |&idx| self.hasher.hash_one(&self.entries[idx].0));
   }
   pub fn remove(&mut self, key: &str) -> Option<ConfigValue> {
-    let hash = self.hasher.hash_one(key);
-    let entry = self.index.find_entry(hash, |&idx| self.entries[idx].0 == key).ok()?;
-    let (idx, _) = entry.remove();
+    let idx = self.index.remove(key)?;
     let removed = self.entries.swap_remove(idx).1;
     if let Some((moved_key, _)) = self.entries.get(idx) {
-      let moved_hash = self.hasher.hash_one(moved_key);
-      let old_pos = self.entries.len();
-      if let Some(slot) = self.index.find_mut(moved_hash, |&i| i == old_pos) {
-        *slot = idx;
-      }
+      self.index.insert(moved_key.clone(), idx);
     }
     Some(removed)
   }
 }
+
 impl PartialEq for ConfigObject {
   fn eq(&self, other: &Self) -> bool {
     self.len() == other.len() && self.entries.iter().all(|(k, v)| other.get(k).is_some_and(|ov| deep_equal(v, ov)))
@@ -168,41 +117,24 @@ impl PartialEq for ConfigValue {
   }
 }
 
-macro_rules! variant_access {
-  (ref: $($fn:ident => $var:ident : $ret:ty),*; mut: $($mfn:ident => $mvar:ident : $mret:ty),*; fwd: $($f:ident($($p:tt)*) -> $r:ty { $b:expr })*) => {
-    $(pub fn $fn(&self) -> Option<$ret> { match self { Self::$var(v) => Some(v), _ => None } })*
-    $(pub fn $mfn(&mut self) -> Option<$mret> { match self { Self::$mvar(v) => Some(v), _ => None } })*
-    $(pub fn $f($($p)*) -> $r { $b })*
-  };
-}
-
 impl ConfigValue {
-  pub fn kind(&self) -> &'static str {
-    match self {
-      Self::Null => "null",
-      Self::Bool(_) => "boolean",
-      Self::Int(_) | Self::Float(_) => "number",
-      Self::String(_) => "string",
-      Self::Array(_) => "array",
-      Self::Object(_) => "object",
-    }
+  fwd! {
+    pub fn object(entries: impl Into<ConfigObject>) -> Self => Self::Object(entries.into());
+    pub fn kind(&self) -> &'static str => match self { Self::Null => "null", Self::Bool(_) => "boolean", Self::Int(_) | Self::Float(_) => "number", Self::String(_) => "string", Self::Array(_) => "array", Self::Object(_) => "object" };
+    pub fn as_object_ref(&self) -> Option<&ConfigObject> => match self { Self::Object(v) => Some(v), _ => None };
+    pub fn as_object_mut(&mut self) -> Option<&mut ConfigObject> => match self { Self::Object(v) => Some(v), _ => None };
+    pub fn as_object(&self) -> Option<&[(String, ConfigValue)]> => self.as_object_ref().map(|o| &**o);
+    pub fn as_array(&self) -> Option<&[ConfigValue]> => match self { Self::Array(v) => Some(v), _ => None };
+    pub fn as_array_mut(&mut self) -> Option<&mut Vec<ConfigValue>> => match self { Self::Array(v) => Some(v), _ => None };
+    pub fn as_str(&self) -> Option<&str> => match self { Self::String(v) => Some(v), _ => None };
+    pub fn get(&self, key: &str) -> Option<&ConfigValue> => self.as_object_ref()?.get(key);
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> => self.as_object_mut()?.get_mut(key);
+    pub fn remove_field(&mut self, key: &str) -> Option<ConfigValue> => self.as_object_mut()?.remove(key);
+    pub fn has_field(&self, key: &str) -> bool => self.as_object_ref().is_some_and(|e| e.contains_key(key));
+    pub fn spec_id(&self) -> Option<&str> => self.get("id").and_then(Self::as_str).filter(|s| !s.is_empty());
+    pub fn spec_name(&self) -> Option<&str> => self.get("name").and_then(Self::as_str);
+    pub fn set_field(&mut self, key: impl Into<String>, value: ConfigValue) => if let Some(e) = self.as_object_mut() { e.insert(key, value); };
   }
-  pub fn object(entries: impl Into<ConfigObject>) -> Self {
-    Self::Object(entries.into())
-  }
-  variant_access!(
-    ref: as_object_ref => Object: &ConfigObject, as_array => Array: &[ConfigValue], as_str => String: &str;
-    mut: as_object_mut => Object: &mut ConfigObject, as_array_mut => Array: &mut Vec<ConfigValue>;
-    fwd:
-      as_object(&self) -> Option<&[(String, ConfigValue)]> { self.as_object_ref().map(|o| &**o) }
-      get(&self, key: &str) -> Option<&ConfigValue> { self.as_object_ref()?.get(key) }
-      get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> { self.as_object_mut()?.get_mut(key) }
-      remove_field(&mut self, key: &str) -> Option<ConfigValue> { self.as_object_mut()?.remove(key) }
-      has_field(&self, key: &str) -> bool { self.as_object_ref().is_some_and(|e| e.contains_key(key)) }
-      spec_id(&self) -> Option<&str> { self.get("id").and_then(Self::as_str).filter(|s| !s.is_empty()) }
-      spec_name(&self) -> Option<&str> { self.get("name").and_then(Self::as_str) }
-      set_field(&mut self, key: impl Into<String>, value: ConfigValue) -> () { if let Some(e) = self.as_object_mut() { e.insert(key, value); } }
-  );
 }
 
 const I64_MIN_F64: f64 = i64::MIN as f64;
@@ -266,16 +198,10 @@ pub struct Field {
   pub description: Option<String>,
 }
 impl Field {
-  pub fn new(schema: SchemaType, required: bool) -> Self {
-    Self { schema, required, default: None, description: None }
-  }
-  pub fn with_default(mut self, default: ConfigValue) -> Self {
-    self.default = Some(default);
-    self
-  }
-  pub fn with_description(mut self, description: impl Into<String>) -> Self {
-    self.description = Some(description.into());
-    self
+  fwd! {
+    pub fn new(schema: SchemaType, required: bool) -> Self => Self { schema, required, default: None, description: None };
+    pub fn with_default(mut self, default: ConfigValue) -> Self => { self.default = Some(default); self };
+    pub fn with_description(mut self, description: impl Into<String>) -> Self => { self.description = Some(description.into()); self };
   }
 }
 impl Serialize for Field {
@@ -315,137 +241,45 @@ pub struct ObjectBuilder {
   last: Option<String>,
 }
 impl ObjectBuilder {
-  fn last_field(&mut self) -> Option<&mut Field> {
-    self.last.as_deref().and_then(|k| self.fields.get_mut(k))
+  fwd! {
+    fn last_field(&mut self) -> Option<&mut Field> => self.last.as_deref().and_then(|k| self.fields.get_mut(k));
+    pub fn field(mut self, name: &str, schema: SchemaType, required: bool) -> Self => { self.fields.insert(name.into(), Field::new(schema, required)); self.last = Some(name.into()); self };
+    pub fn field_with_default(self, name: &str, schema: SchemaType, default: ConfigValue) -> Self => self.field(name, schema, false).with_default(default);
+    pub fn with_default(mut self, default: ConfigValue) -> Self => { if let Some(f) = self.last_field() { f.default = Some(default); } self };
+    pub fn with_description(mut self, description: impl Into<String>) -> Self => { if let Some(f) = self.last_field() { f.description = Some(description.into()); } self };
+    pub fn lenient(mut self) -> Self => { self.strict = false; self };
+    pub fn build(self) -> SchemaType => SchemaType::Object { fields: self.fields, strict: self.strict };
   }
-  pub fn field(mut self, name: &str, schema: SchemaType, required: bool) -> Self {
-    self.fields.insert(name.into(), Field::new(schema, required));
-    self.last = Some(name.into());
-    self
-  }
-  pub fn field_with_default(self, name: &str, schema: SchemaType, default: ConfigValue) -> Self {
-    self.field(name, schema, false).with_default(default)
-  }
-  pub fn with_default(mut self, default: ConfigValue) -> Self {
-    if let Some(f) = self.last_field() {
-      f.default = Some(default);
-    }
-    self
-  }
-  pub fn with_description(mut self, description: impl Into<String>) -> Self {
-    if let Some(f) = self.last_field() {
-      f.description = Some(description.into());
-    }
-    self
-  }
-  pub fn lenient(mut self) -> Self {
-    self.strict = false;
-    self
-  }
-  pub fn build(self) -> SchemaType {
-    SchemaType::Object { fields: self.fields, strict: self.strict }
-  }
-}
-
-pub trait Schema {
-  fn schema() -> SchemaType;
-}
-macro_rules! impl_schemas {
-  (prim: { $($t:ty => $e:expr;)* } maps: $($m:ident),*; sints: $($s:ty),*; uints: $($u:ty),*) => {
-    $(impl Schema for $t { fn schema() -> SchemaType { $e } })*
-    $(impl<T: Schema> Schema for $m<String, T> { fn schema() -> SchemaType { SchemaType::Map { values: Box::new(T::schema()) } } })*
-    $(impl Schema for $s { fn schema() -> SchemaType { SchemaType::Integer { min: Some(<$s>::MIN as i64), max: Some(<$s>::MAX as i64) } } })*
-    $(impl Schema for $u { fn schema() -> SchemaType { SchemaType::Integer { min: Some(0), max: Some(<$u>::MAX as i64) } } })*
-    impl<T: Schema> Schema for Option<T> { fn schema() -> SchemaType { SchemaType::Optional { inner: Box::new(T::schema()) } } }
-    impl<T: Schema> Schema for Vec<T> { fn schema() -> SchemaType { SchemaType::Array { items: Box::new(T::schema()), max_items: None } } }
-  };
-}
-impl_schemas! {
-  prim: {
-    () => SchemaType::Union { variants: vec![SchemaType::Null, SchemaType::Object { fields: BTreeMap::new(), strict: true }] };
-    bool => SchemaType::Boolean;
-    String => SchemaType::String { min_len: None, max_len: None, one_of: None };
-    ConfigValue => SchemaType::Any;
-    f32 => SchemaType::Number { min: None, max: None, integer: false };
-    f64 => SchemaType::Number { min: None, max: None, integer: false };
-    u64 => SchemaType::Integer { min: Some(0), max: Some(i64::MAX) };
-    usize => SchemaType::Integer { min: Some(0), max: Some(i64::try_from(usize::MAX).unwrap_or(i64::MAX)) };
-  }
-  maps: BTreeMap, HashMap;
-  sints: i8, i16, i32, i64, isize;
-  uints: u8, u16, u32
 }
 
 #[derive(Clone, Copy)]
-enum PathSeg<'a> {
+enum Seg<'a> {
   Field(&'a str),
   Index(usize),
 }
 
-struct Ctx<'a> {
-  root: &'a str,
-  segs: Vec<PathSeg<'a>>,
-  errs: Vec<SchemaError>,
-  stop: bool,
-  probe: bool,
-  failed: bool,
-}
-impl<'a> Ctx<'a> {
-  fn new(root: &'a str, stop: bool) -> Self {
-    Self { root, segs: Vec::new(), errs: Vec::new(), stop, probe: false, failed: false }
-  }
-  fn probe() -> Self {
-    Self { root: "", segs: Vec::new(), errs: Vec::new(), stop: true, probe: true, failed: false }
-  }
-  fn done(&self) -> bool {
-    self.stop && self.failed
-  }
-  fn format_path(&self) -> String {
-    let cap = self.segs.iter().fold(self.root.len(), |n, s| {
-      n + match s {
-        PathSeg::Field(k) => 1 + k.len(),
-        PathSeg::Index(_) => 8,
+fn format_path(segs: &[Seg<'_>]) -> String {
+  let mut out = String::from("$");
+  for &seg in segs {
+    match seg {
+      Seg::Field(k) => {
+        out.push('.');
+        out.push_str(k);
       }
-    });
-    let mut out = String::with_capacity(cap);
-    out.push_str(self.root);
-    for &seg in &self.segs {
-      match seg {
-        PathSeg::Field(k) => {
-          out.push('.');
-          out.push_str(k);
-        }
-        PathSeg::Index(i) => {
-          let _ = write!(out, "[{i}]");
-        }
-      }
+      Seg::Index(i) => _ = write!(out, "[{i}]"),
     }
-    out
   }
-  fn fail(&mut self, message: impl FnOnce() -> String) -> bool {
-    self.failed = true;
-    if !self.probe {
-      self.errs.push(SchemaError { path: self.format_path(), message: message() });
-    }
-    self.stop
-  }
-  fn at<R>(&mut self, seg: PathSeg<'a>, f: impl FnOnce(&mut Self) -> R) -> R {
-    if self.probe {
-      return f(self);
-    }
-    self.segs.push(seg);
-    let r = f(self);
-    self.segs.pop();
-    r
-  }
+  out
 }
-
-#[derive(Debug, Clone, Copy)]
-enum NumericBound {
+fn err(segs: &[Seg<'_>], message: String) -> SchemaError {
+  SchemaError { path: format_path(segs), message }
+}
+#[derive(Clone, Copy)]
+enum Bound {
   Int(i64),
   Float(f64),
 }
-impl fmt::Display for NumericBound {
+impl fmt::Display for Bound {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Int(i) => write!(f, "{i}"),
@@ -453,199 +287,161 @@ impl fmt::Display for NumericBound {
     }
   }
 }
-impl NumericBound {
-  #[inline]
-  fn cmp_int(self, i: i64) -> Option<Ordering> {
-    match self {
-      Self::Int(b) => Some(i.cmp(&b)),
-      Self::Float(b) => cmp_i64_f64(i, b),
+impl Bound {
+  fn cmp_val(self, val: &ConfigValue) -> Option<Ordering> {
+    match (self, val) {
+      (Self::Int(b), ConfigValue::Int(i)) => Some(i.cmp(&b)),
+      (Self::Float(b), ConfigValue::Int(i)) => cmp_i64_f64(*i, b),
+      (Self::Int(b), ConfigValue::Float(f)) => cmp_i64_f64(b, *f).map(Ordering::reverse),
+      (Self::Float(b), ConfigValue::Float(f)) => f.partial_cmp(&b),
+      _ => None,
     }
   }
-  #[inline]
-  fn cmp_float(self, f: f64) -> Option<Ordering> {
-    match self {
-      Self::Int(b) => cmp_i64_f64(b, f).map(Ordering::reverse),
-      Self::Float(b) => f.partial_cmp(&b),
-    }
+}
+fn check_number(val: &ConfigValue, min: Option<Bound>, max: Option<Bound>, integer: bool, segs: &[Seg<'_>]) -> Result<(), SchemaError> {
+  let num_str = match val {
+    ConfigValue::Int(i) => i.to_string(),
+    ConfigValue::Float(f) if !f.is_finite() => return Err(err(segs, format!("expected finite number, got {f}"))),
+    ConfigValue::Float(f) if integer && f.fract() != 0.0 => return Err(err(segs, format!("expected integer, got {f}"))),
+    ConfigValue::Float(f) => f.to_string(),
+    _ => String::new(),
+  };
+  if let Some(m) = min.filter(|m| m.cmp_val(val) == Some(Ordering::Less)) {
+    return Err(err(segs, format!("{num_str} is below the minimum {m}")));
   }
+  if let Some(m) = max.filter(|m| m.cmp_val(val) == Some(Ordering::Greater)) {
+    return Err(err(segs, format!("{num_str} is above the maximum {m}")));
+  }
+  Ok(())
 }
 
-macro_rules! reject_if {
-  ($c:expr, $cond:expr, $($arg:tt)+) => { if $cond && $c.fail(|| format!($($arg)+)) { return; } };
-  ($c:expr, $opt:expr => |$m:ident| $cond:expr, $($arg:tt)+) => { if let Some($m) = $opt { reject_if!($c, $cond, $($arg)+); } };
-}
-fn check_int(i: i64, min: Option<NumericBound>, max: Option<NumericBound>, c: &mut Ctx<'_>) {
-  reject_if!(c, min => |m| m.cmp_int(i) == Some(Ordering::Less), "{i} is below the minimum {m}");
-  reject_if!(c, max => |m| m.cmp_int(i) == Some(Ordering::Greater), "{i} is above the maximum {m}");
-}
-fn check_float(f: f64, min: Option<NumericBound>, max: Option<NumericBound>, integer: bool, c: &mut Ctx<'_>) {
-  if !f.is_finite() {
-    c.fail(|| format!("expected finite number, got {f}"));
-    return;
-  }
-  reject_if!(c, integer && f.fract() != 0.0, "expected integer, got {f}");
-  reject_if!(c, min => |m| m.cmp_float(f) == Some(Ordering::Less), "{f} is below the minimum {m}");
-  reject_if!(c, max => |m| m.cmp_float(f) == Some(Ordering::Greater), "{f} is above the maximum {m}");
-}
-fn check_str_len(s: &str, min_len: Option<usize>, max_len: Option<usize>, c: &mut Ctx<'_>) {
-  if min_len.is_none() && max_len.is_none() {
-    return;
-  }
-  let len = if s.is_ascii() { s.len() } else { s.chars().count() };
-  reject_if!(c, min_len => |m| len < m, "string shorter than {m} chars");
-  reject_if!(c, max_len => |m| len > m, "string longer than {m} chars");
-}
-fn eval_owned<'a, const RESOLVE: bool>(schema: &'a SchemaType, v: &'a ConfigValue, c: &mut Ctx<'a>, d: usize) -> Option<ConfigValue> {
-  match eval::<RESOLVE>(schema, v, c, d + 1) {
-    Cow::Owned(u) if RESOLVE && !c.failed => Some(u),
-    _ => None,
-  }
-}
-
-fn eval_cow_slice<'a, T: Clone, const RESOLVE: bool>(
-  slice: &'a [T], item_schema: &'a SchemaType, c: &mut Ctx<'a>, d: usize, seg: impl Fn(usize, &'a T) -> PathSeg<'a>, value: impl Fn(&'a T) -> &'a ConfigValue, replace: impl Fn(&T, ConfigValue) -> T,
-) -> Option<Vec<T>> {
-  let mut out: Option<Vec<T>> = None;
-  for (i, entry) in slice.iter().enumerate() {
-    let updated = c.at(seg(i, entry), |c| eval_owned::<RESOLVE>(item_schema, value(entry), c, d));
-    if c.done() {
-      return None;
-    }
-    if RESOLVE && !c.failed {
-      if let Some(vec) = &mut out {
-        vec.push(updated.map_or_else(|| entry.clone(), |u| replace(entry, u)));
-      } else if let Some(u) = updated {
-        let mut vec = Vec::with_capacity(slice.len());
-        vec.extend_from_slice(&slice[..i]);
-        vec.push(replace(entry, u));
-        out = Some(vec);
-      }
-    }
-  }
-  (RESOLVE && !c.failed).then_some(out).flatten()
-}
-
-fn eval<'a, const RESOLVE: bool>(schema: &'a SchemaType, val: &'a ConfigValue, c: &mut Ctx<'a>, d: usize) -> Cow<'a, ConfigValue> {
+fn eval<'a, const RESOLVE: bool>(schema: &'a SchemaType, val: &'a ConfigValue, segs: &mut Vec<Seg<'a>>, d: usize) -> Result<Cow<'a, ConfigValue>, SchemaError> {
   use ConfigValue as V;
-  if c.done() {
-    return Cow::Borrowed(val);
-  }
   if d >= schema::MAX_SCHEMA_DEPTH {
-    c.fail(|| format!("schema validation nesting depth exceeded (limit: {})", schema::MAX_SCHEMA_DEPTH));
-    return Cow::Borrowed(val);
+    return Err(err(segs, format!("schema validation nesting depth exceeded (limit: {})", schema::MAX_SCHEMA_DEPTH)));
   }
   match (schema, val) {
-    (SchemaType::Any, _) | (SchemaType::Null, V::Null) | (SchemaType::Boolean, V::Bool(_)) | (SchemaType::Optional { .. }, V::Null) => {}
-    (SchemaType::Number { min, max, .. }, V::Int(i)) => check_int(*i, min.map(NumericBound::Float), max.map(NumericBound::Float), c),
-    (SchemaType::Number { min, max, integer }, V::Float(f)) => check_float(*f, min.map(NumericBound::Float), max.map(NumericBound::Float), *integer, c),
-    (SchemaType::Integer { min, max }, V::Int(i)) => check_int(*i, min.map(NumericBound::Int), max.map(NumericBound::Int), c),
-    (SchemaType::Integer { min, max }, V::Float(f)) => check_float(*f, min.map(NumericBound::Int), max.map(NumericBound::Int), true, c),
+    (SchemaType::Any, _) | (SchemaType::Null, V::Null) | (SchemaType::Boolean, V::Bool(_)) | (SchemaType::Optional { .. }, V::Null) => Ok(Cow::Borrowed(val)),
+    (SchemaType::Number { min, max, integer }, V::Int(_) | V::Float(_)) => {
+      check_number(val, min.map(Bound::Float), max.map(Bound::Float), *integer, segs)?;
+      Ok(Cow::Borrowed(val))
+    }
+    (SchemaType::Integer { min, max }, V::Int(_) | V::Float(_)) => {
+      check_number(val, min.map(Bound::Int), max.map(Bound::Int), true, segs)?;
+      Ok(Cow::Borrowed(val))
+    }
     (SchemaType::String { min_len, max_len, one_of }, V::String(s)) => {
-      check_str_len(s, *min_len, *max_len, c);
-      if !c.done()
-        && let Some(a) = one_of
+      if min_len.is_some() || max_len.is_some() {
+        let len = if s.is_ascii() { s.len() } else { s.chars().count() };
+        if let Some(m) = min_len
+          && len < *m
+        {
+          return Err(err(segs, format!("string shorter than {m} chars")));
+        }
+        if let Some(m) = max_len
+          && len > *m
+        {
+          return Err(err(segs, format!("string longer than {m} chars")));
+        }
+      }
+      if let Some(a) = one_of
         && !a.iter().any(|x| x == s)
       {
-        c.fail(|| format!("value must be one of {a:?}"));
+        return Err(err(segs, format!("value must be one of {a:?}")));
       }
+      Ok(Cow::Borrowed(val))
     }
     (SchemaType::Array { items, max_items }, V::Array(arr)) => {
       if let Some(m) = max_items
         && arr.len() > *m
-        && c.fail(|| format!("more than {m} items"))
       {
-        return Cow::Borrowed(val);
+        return Err(err(segs, format!("more than {m} items")));
       }
-      if let Some(a) = eval_cow_slice::<_, RESOLVE>(arr, items, c, d, |i, _| PathSeg::Index(i), |v| v, |_, u| u) {
-        return Cow::Owned(V::Array(a));
+      let mut out: Option<Vec<ConfigValue>> = None;
+      for (i, item) in arr.iter().enumerate() {
+        segs.push(Seg::Index(i));
+        let res = eval::<RESOLVE>(items, item, segs, d + 1);
+        segs.pop();
+        let res = res?;
+        if RESOLVE {
+          if let Some(vec) = &mut out {
+            vec.push(res.into_owned());
+          } else if let Cow::Owned(u) = res {
+            let mut vec = Vec::with_capacity(arr.len());
+            vec.extend_from_slice(&arr[..i]);
+            vec.push(u);
+            out = Some(vec);
+          }
+        }
       }
+      Ok(out.map_or(Cow::Borrowed(val), |a| Cow::Owned(V::Array(a))))
     }
     (SchemaType::Object { fields, strict }, V::Object(entries)) => {
+      let mut out: Option<ConfigObject> = None;
       let mut matched = 0usize;
-      let mut updates: Option<Vec<Option<ConfigValue>>> = None;
-      let mut appends: Vec<(String, ConfigValue)> = Vec::new();
       for (k, f) in fields {
-        match entries.pos(k) {
-          Some(pos) => {
+        match entries.get(k) {
+          Some(v) => {
             matched += 1;
-            let updated = c.at(PathSeg::Field(k), |c| eval_owned::<RESOLVE>(&f.schema, &entries[pos].1, c, d));
-            if c.done() {
-              return Cow::Borrowed(val);
-            }
-            if let Some(u) = updated {
-              updates.get_or_insert_with(|| vec![None; entries.len()])[pos] = Some(u);
-            }
-          }
-          None => {
-            if RESOLVE && let Some(def) = &f.default {
-              let inserted = c.at(PathSeg::Field(k), |c| {
-                let res = eval::<true>(&f.schema, def, c, d + 1);
-                (!c.failed).then(|| res.into_owned())
-              });
-              if c.done() {
-                return Cow::Borrowed(val);
-              }
-              if let Some(u) = inserted {
-                appends.push((k.clone(), u));
-              }
-            } else if f.required && c.fail(|| format!("missing required field \"{k}\"")) {
-              return Cow::Borrowed(val);
+            segs.push(Seg::Field(k));
+            let res = eval::<RESOLVE>(&f.schema, v, segs, d + 1);
+            segs.pop();
+            if let Cow::Owned(u) = res?
+              && RESOLVE
+            {
+              out.get_or_insert_with(|| entries.clone()).insert(k.clone(), u);
             }
           }
+          None if RESOLVE && f.default.is_some() => {
+            let def = f.default.as_ref().expect("checked");
+            segs.push(Seg::Field(k));
+            let res = eval::<true>(&f.schema, def, segs, d + 1);
+            segs.pop();
+            out.get_or_insert_with(|| entries.clone()).insert(k.clone(), res?.into_owned());
+          }
+          None if f.required => return Err(err(segs, format!("missing required field \"{k}\""))),
+          None => {}
         }
       }
       if *strict && matched != entries.len() {
         for (u, _) in entries {
-          if !fields.contains_key(u) && c.fail(|| format!("unknown field \"{u}\"")) {
-            return Cow::Borrowed(val);
+          if !fields.contains_key(u) {
+            return Err(err(segs, format!("unknown field \"{u}\"")));
           }
         }
       }
-      if RESOLVE && !c.failed && (updates.is_some() || !appends.is_empty()) {
-        return Cow::Owned(V::Object(entries.with_updates_and_appends(updates, appends)));
-      }
+      Ok(out.map_or(Cow::Borrowed(val), |o| Cow::Owned(V::Object(o))))
     }
     (SchemaType::Map { values }, V::Object(entries)) => {
-      if let Some(e) = eval_cow_slice::<_, RESOLVE>(entries.as_slice(), values, c, d, |_, (k, _)| PathSeg::Field(k.as_str()), |(_, v)| v, |(k, _), u| (k.clone(), u)) {
-        return Cow::Owned(V::Object(ConfigObject { entries: e, index: entries.index.clone(), hasher: entries.hasher.clone() }));
+      let mut out: Option<ConfigObject> = None;
+      for (k, v) in entries {
+        segs.push(Seg::Field(k));
+        let res = eval::<RESOLVE>(values, v, segs, d + 1);
+        segs.pop();
+        if let Cow::Owned(u) = res?
+          && RESOLVE
+        {
+          out.get_or_insert_with(|| entries.clone()).insert(k.clone(), u);
+        }
       }
+      Ok(out.map_or(Cow::Borrowed(val), |o| Cow::Owned(V::Object(o))))
     }
-    (SchemaType::Optional { inner }, v) => return eval::<RESOLVE>(inner, v, c, d + 1),
+    (SchemaType::Optional { inner }, v) => eval::<RESOLVE>(inner, v, segs, d + 1),
     (SchemaType::Union { variants }, v) => {
-      for var in variants {
-        if !var.may_match(v, d + 1) {
-          continue;
-        }
-        let mut vc = Ctx::probe();
-        let cand = eval::<RESOLVE>(var, v, &mut vc, d + 1);
-        if !vc.failed {
-          return cand;
-        }
-      }
-      if c.probe {
-        c.failed = true;
-        return Cow::Borrowed(val);
-      }
-      let base = c.format_path();
+      let base = format_path(segs);
       let mut reasons = Vec::with_capacity(variants.len());
       for var in variants {
-        let mut vc = Ctx::new(&base, true);
-        eval::<false>(var, v, &mut vc, d + 1);
-        if RESOLVE && !vc.failed {
-          eval::<true>(var, v, &mut vc, d + 1);
-        }
-        if let Some(e0) = vc.errs.pop() {
-          reasons.push(if e0.path == base { e0.message } else { format!("{}: {}", e0.path, e0.message) });
+        let mut sub = Vec::new();
+        match eval::<RESOLVE>(var, v, &mut sub, d + 1) {
+          Ok(ok) => return Ok(ok),
+          Err(e) => reasons.push(if e.path == "$" { e.message } else { format!("{base}{}: {}", &e.path[1..], e.message) }),
         }
       }
       let s = if reasons.is_empty() { String::new() } else { format!(" ({})", reasons.join("; ")) };
-      c.fail(|| format!("no union variant matched a {}{s}", v.kind()));
+      Err(err(segs, format!("no union variant matched a {}{s}", v.kind())))
     }
-    (_, got) => {
-      c.fail(|| format!("expected {}, got {}", schema.name(), got.kind()));
-    }
+    (_, got) => Err(err(segs, format!("expected {}, got {}", schema.name(), got.kind()))),
   }
-  Cow::Borrowed(val)
 }
 
 const JSON_SCHEMA_DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -654,64 +450,11 @@ impl SchemaType {
   pub fn object() -> ObjectBuilder {
     ObjectBuilder { fields: BTreeMap::new(), strict: true, last: None }
   }
-  pub fn name(&self) -> &'static str {
-    match self {
-      Self::Any => "any",
-      Self::Null => "null",
-      Self::Boolean => "boolean",
-      Self::Number { .. } | Self::Integer { .. } => "number",
-      Self::String { .. } => "string",
-      Self::Array { .. } => "array",
-      Self::Object { .. } => "object",
-      Self::Union { .. } => "union",
-      Self::Optional { .. } => "optional",
-      Self::Map { .. } => "map",
-    }
-  }
-  fn may_match(&self, val: &ConfigValue, d: usize) -> bool {
-    use ConfigValue as V;
-    if d >= schema::MAX_SCHEMA_DEPTH {
-      return false;
-    }
-    match self {
-      Self::Any => true,
-      Self::Null => matches!(val, V::Null),
-      Self::Boolean => matches!(val, V::Bool(_)),
-      Self::Number { .. } | Self::Integer { .. } => matches!(val, V::Int(_) | V::Float(_)),
-      Self::String { .. } => matches!(val, V::String(_)),
-      Self::Array { max_items, .. } => matches!(val, V::Array(a) if max_items.is_none_or(|m| a.len() <= m)),
-      Self::Map { .. } => matches!(val, V::Object(_)),
-      Self::Optional { inner } => matches!(val, V::Null) || inner.may_match(val, d + 1),
-      Self::Union { variants } => variants.iter().any(|v| v.may_match(val, d + 1)),
-      Self::Object { fields, strict } => {
-        let V::Object(entries) = val else { return false };
-        if *strict && entries.len() > fields.len() {
-          return false;
-        }
-        if fields.iter().any(|(k, f)| f.required && f.default.is_none() && !entries.contains_key(k.as_str())) {
-          return false;
-        }
-        !*strict || entries.iter().all(|(u, _)| fields.contains_key(u))
-      }
-    }
-  }
-  pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> {
-    let mut c = Ctx::new("$", true);
-    eval::<false>(self, value, &mut c, 0);
-    c.errs.into_iter().next().map_or(Ok(()), Err)
-  }
-  pub fn validate_all(&self, value: &ConfigValue) -> Result<(), Vec<SchemaError>> {
-    self.validate_all_at(value, "$")
-  }
-  pub fn validate_all_at(&self, value: &ConfigValue, path: &str) -> Result<(), Vec<SchemaError>> {
-    let mut c = Ctx::new(path, false);
-    eval::<false>(self, value, &mut c, 0);
-    (!c.failed).then_some(()).ok_or(c.errs)
-  }
-  pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, Vec<SchemaError>> {
-    let mut c = Ctx::new("$", false);
-    let resolved = eval::<true>(self, value, &mut c, 0);
-    (!c.failed).then(|| resolved.into_owned()).ok_or(c.errs)
+  fwd! {
+    pub fn name(&self) -> &'static str => match self { Self::Any => "any", Self::Null => "null", Self::Boolean => "boolean", Self::Number { .. } | Self::Integer { .. } => "number", Self::String { .. } => "string", Self::Array { .. } => "array", Self::Object { .. } => "object", Self::Union { .. } => "union", Self::Optional { .. } => "optional", Self::Map { .. } => "map" };
+    pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> => eval::<false>(self, value, &mut Vec::new(), 0).map(|_| ());
+    pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, SchemaError> => eval::<true>(self, value, &mut Vec::new(), 0).map(Cow::into_owned);
+    fn to_json_schema_node(&self, depth: usize) -> ConfigValue => { let mut e = Vec::new(); self.write_json_schema(depth, &mut e); ConfigValue::object(e) };
   }
   pub fn to_json_schema(&self, title: Option<&str>, description: Option<&str>) -> ConfigValue {
     let mut entries = Vec::with_capacity(6);
@@ -719,11 +462,6 @@ impl SchemaType {
     push_opt(&mut entries, "title", title.map(|s| ConfigValue::String(s.into())));
     push_opt(&mut entries, "description", description.map(|s| ConfigValue::String(s.into())));
     self.write_json_schema(0, &mut entries);
-    ConfigValue::object(entries)
-  }
-  fn to_json_schema_node(&self, depth: usize) -> ConfigValue {
-    let mut entries = Vec::new();
-    self.write_json_schema(depth, &mut entries);
     ConfigValue::object(entries)
   }
   fn write_json_schema(&self, depth: usize, out: &mut Vec<(String, ConfigValue)>) {

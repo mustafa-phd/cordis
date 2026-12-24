@@ -1,9 +1,6 @@
-use crate::common::{assert_fiber_error, noop_component};
+use crate::common::noop_component;
 use crate::{define_event, define_service};
-use cordis_core::{
-  AccessErrorKind, CascadeMode, Component, Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, Fiber, FiberErrorCode, FiberOptions, FiberSnapshot, FiberState, Inject, RealmId,
-  Service, SyncMode,
-};
+use cordis_core::{Component, Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, Fiber, FiberOptions, FiberSnapshot, FiberState, Inject, RealmId, Service, SyncMode};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
@@ -11,7 +8,6 @@ use std::time::Duration;
 
 define_event!(OrderEvent, "regression/order", SyncMode, usize);
 define_event!(BailOrderEvent, "regression/bail_order", SyncMode, usize, Option<usize>);
-define_event!(CascadeOrderEvent, "regression/cascade_order", CascadeMode, (), Vec<String>);
 
 define_event!(SharedTopicVoid, "regression/shared-typed-topic", SyncMode, u32);
 define_event!(SharedTopicOpt, "regression/shared-typed-topic", SyncMode, u32, Option<u32>);
@@ -144,30 +140,6 @@ fn strict_prepend_and_append_order_across_interleaved_updates() {
     .unwrap();
   assert_eq!(root.events().bail::<BailOrderEvent, _>(&0).unwrap(), Some(2));
   assert_eq!(*bail_hits.lock().unwrap(), vec!["prepend"]);
-
-  let _c1 = root
-    .events()
-    .on_cascade::<CascadeOrderEvent, _>(
-      |_, next| {
-        let mut v = next()?;
-        v.push("append".to_owned());
-        Ok(v)
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-  let _c2 = root
-    .events()
-    .on_cascade::<CascadeOrderEvent, _>(
-      |_, next| {
-        let mut v = next()?;
-        v.push("prepend".to_owned());
-        Ok(v)
-      },
-      EventOptions::prepend(),
-    )
-    .unwrap();
-  assert_eq!(root.events().cascade::<CascadeOrderEvent, _>(&(), || Ok(vec!["inner".to_owned()])).unwrap(), vec!["inner", "append", "prepend"]);
 
   for (_, d) in disposables {
     d.dispose_sync().unwrap();
@@ -380,20 +352,20 @@ async fn admission_snapshot_invalidates_across_provide_dispose_isolate_replace_a
 
   let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
   assert_eq!(child_ctx.service::<Alpha>().unwrap().0, "a1");
-  assert_eq!(child_ctx.service::<Beta>().unwrap_err().kind, AccessErrorKind::NotInjected);
+  assert!(matches!(child_ctx.service::<Beta>().unwrap_err(), CoreError::NotInjected(_)));
 
   parent_fiber.update(Arc::new(2usize)).await.unwrap();
   parent_fiber.await_active().await.unwrap();
   assert_eq!(child_ctx.service::<Alpha>().unwrap().0, "a1");
 
   let isolated_child = child_ctx.isolate::<Alpha>(None);
-  assert_eq!(isolated_child.service::<Alpha>().unwrap_err().kind, AccessErrorKind::NotInjected);
+  assert!(matches!(isolated_child.service::<Alpha>().unwrap_err(), CoreError::NotInjected(_)));
 
   let iso_disp = isolated_child.provide(Arc::new(Alpha("iso"))).unwrap();
   assert_eq!(isolated_child.service::<Alpha>().unwrap().0, "iso");
   assert_eq!(child_ctx.service::<Alpha>().unwrap().0, "a1");
   iso_disp.dispose().await.unwrap();
-  assert_eq!(isolated_child.service::<Alpha>().unwrap_err().kind, AccessErrorKind::NotInjected);
+  assert!(matches!(isolated_child.service::<Alpha>().unwrap_err(), CoreError::NotInjected(_)));
 
   let child_ctx_slot_v2: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
   let child_ctx_slot_v2_cb = Arc::clone(&child_ctx_slot_v2);
@@ -414,11 +386,11 @@ async fn admission_snapshot_invalidates_across_provide_dispose_isolate_replace_a
 
   let child_ctx_v2 = child_ctx_slot_v2.lock().unwrap().clone().unwrap();
   assert_eq!(child_ctx_v2.service::<Beta>().unwrap().0, "b1");
-  assert_eq!(child_ctx_v2.service::<Alpha>().unwrap_err().kind, AccessErrorKind::NotInjected);
+  assert!(matches!(child_ctx_v2.service::<Alpha>().unwrap_err(), CoreError::NotInjected(_)));
 
   beta_provider.dispose().await.unwrap();
   root.flush().await;
-  assert_eq!(parent_fiber.ctx().service::<Beta>().unwrap_err().kind, AccessErrorKind::InactiveContext);
+  assert!(matches!(parent_fiber.ctx().service::<Beta>().unwrap_err(), CoreError::InactiveContext(_)));
 
   let beta_provider_2 = root
     .use_component(Component::new(|c| {
@@ -434,7 +406,7 @@ async fn admission_snapshot_invalidates_across_provide_dispose_isolate_replace_a
   let wrong_disp = root.provide_named("wrong_type", Arc::new(42u32)).unwrap();
   let mismatch_fiber = root
     .inject(["wrong_type"], |ctx| {
-      assert_eq!(ctx.service_named::<String>("wrong_type").unwrap_err().kind, AccessErrorKind::TypeMismatch);
+      assert!(matches!(ctx.service_named::<String>("wrong_type").unwrap_err(), CoreError::TypeMismatch { .. }));
       Ok(EffectOutput::None)
     })
     .unwrap();
@@ -532,7 +504,7 @@ async fn lazy_admission_scales_with_hundreds_of_child_fibers_and_preserves_isola
   let iso_empty_children: Vec<_> = (0..25).map(|i| iso_empty.use_component(noop_component(&format!("iso-b-{i}"))).unwrap().ctx()).collect();
 
   root.flush().await;
-  assert_eq!(root.service::<SharedSvc>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(matches!(root.service::<SharedSvc>().unwrap_err(), CoreError::NotProvided(_)));
   assert!(non_isolated_contexts[0].service::<SharedSvc>().is_err());
   assert!(iso_with_provider_children[0].service::<SharedSvc>().is_err());
 
@@ -548,12 +520,12 @@ async fn lazy_admission_scales_with_hundreds_of_child_fibers_and_preserves_isola
     assert_eq!(ctx.service_named::<SharedSvc>(SharedSvc::NAME).unwrap().0, 99);
   }
   for ctx in &iso_empty_children {
-    assert_eq!(ctx.service::<SharedSvc>().unwrap_err().kind, AccessErrorKind::NotInjected);
-    assert_eq!(ctx.service_named::<SharedSvc>(SharedSvc::NAME).unwrap_err().kind, AccessErrorKind::NotInjected);
+    assert!(matches!(ctx.service::<SharedSvc>().unwrap_err(), CoreError::NotInjected(_)));
+    assert!(matches!(ctx.service_named::<SharedSvc>(SharedSvc::NAME).unwrap_err(), CoreError::NotInjected(_)));
   }
 
   root_disp.dispose().await.unwrap();
-  assert_eq!(root.service::<SharedSvc>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(matches!(root.service::<SharedSvc>().unwrap_err(), CoreError::NotProvided(_)));
   for ctx in &non_isolated_contexts {
     assert!(ctx.service::<SharedSvc>().is_err());
     assert!(ctx.service_named::<SharedSvc>(SharedSvc::NAME).is_err());
@@ -611,21 +583,23 @@ async fn deep_linear_chain_mount_cycle_detection_replace_and_live_provide() {
 
   let closer = noop_component("PClose").with_inject(vec![format!("p_{}", depth - 1)]).with_provide(["loop_end"]);
   let err = root.use_component(closer).expect_err("expected deep cycle rejection");
-  let fe = assert_fiber_error(&err, FiberErrorCode::CircularDependency);
   let mut expected = vec!["PClose".to_owned()];
   for i in (0..depth).rev() {
     expected.push(format!("P{i}"));
   }
   expected.push("PClose".to_owned());
-  assert_eq!(fe.cycle, Some(expected));
+  assert!(matches!(err, CoreError::CircularDependency { ref cycle, .. } if *cycle == expected), "got: {err:?}");
 
   let bad_last = noop_component("P79Bad").with_inject(vec![format!("p_{}", depth - 2)]).with_provide(["loop_end"]);
-  let rep_err = root.components().try_replace_batch([(pending_comps[depth - 1].clone(), bad_last)]).expect_err("expected try_replace_batch cycle rejection");
-  let fe = assert_fiber_error(&rep_err, FiberErrorCode::CircularDependency);
-  let cycle = fe.cycle.as_ref().expect("cycle path");
-  assert_eq!(cycle.first().map(String::as_str), Some("P79Bad"));
-  assert_eq!(cycle.last().map(String::as_str), Some("P79Bad"));
-  assert_eq!(cycle.len(), depth + 1);
+  let rep_err = root.components().try_replace(&pending_comps[depth - 1], bad_last).expect_err("expected try_replace cycle rejection");
+  match rep_err {
+    CoreError::CircularDependency { ref cycle, .. } => {
+      assert_eq!(cycle.first().map(String::as_str), Some("P79Bad"));
+      assert_eq!(cycle.last().map(String::as_str), Some("P79Bad"));
+      assert_eq!(cycle.len(), depth + 1);
+    }
+    other => panic!("expected CircularDependency, got {other:?}"),
+  }
 
   let fb = root
     .use_component(
@@ -649,8 +623,7 @@ async fn deep_linear_chain_mount_cycle_detection_replace_and_live_provide() {
     )
     .unwrap();
   let live_err = f_live_self.await_active().await.unwrap_err();
-  let fe = assert_fiber_error(&live_err, FiberErrorCode::CircularDependency);
-  assert_eq!(fe.cycle, Some(vec!["LiveSelf".to_owned(), "LiveSelf".to_owned()]));
+  assert!(matches!(live_err, CoreError::CircularDependency { ref cycle, .. } if *cycle == vec!["LiveSelf".to_owned(), "LiveSelf".to_owned()]), "got: {live_err:?}");
 
   f_live_self.dispose().await.unwrap();
   fb.dispose().await.unwrap();
@@ -717,7 +690,7 @@ async fn isolated_root_service_get_and_optional_fast_paths() {
   assert_eq!(iso.service::<AlphaService>().unwrap().0, 1);
   assert_eq!(iso.get_service::<AlphaService>().unwrap().0, 1);
 
-  assert_eq!(iso.service::<BetaService>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(matches!(iso.service::<BetaService>().unwrap_err(), CoreError::NotProvided(_)));
   assert!(iso.get_service::<BetaService>().is_none());
 
   let _d_beta_iso = iso.provide(Arc::new(BetaService(20))).unwrap();
@@ -727,7 +700,7 @@ async fn isolated_root_service_get_and_optional_fast_paths() {
 
   let _d_guarded_root = root.provide(Arc::new(GuardedService(100))).unwrap();
   let iso_g = root.isolate::<BetaService>(None);
-  assert_eq!(iso_g.service::<GuardedService>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(matches!(iso_g.service::<GuardedService>().unwrap_err(), CoreError::NotProvided(_)));
   assert!(iso_g.get_service::<GuardedService>().is_none());
 
   let iso_g_allowed = iso_g.extend_with("allow", true);
@@ -736,19 +709,19 @@ async fn isolated_root_service_get_and_optional_fast_paths() {
 
   let iso_self_g = root.isolate::<GuardedService>(None);
   let _d_guarded_iso = iso_self_g.provide(Arc::new(GuardedService(200))).unwrap();
-  assert_eq!(iso_self_g.service::<GuardedService>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(matches!(iso_self_g.service::<GuardedService>().unwrap_err(), CoreError::NotProvided(_)));
   assert!(iso_self_g.get_service::<GuardedService>().is_none());
   let iso_self_g_allowed = iso_self_g.extend_with("allow", true);
   assert_eq!(iso_self_g_allowed.service::<GuardedService>().unwrap().0, 200);
   assert_eq!(iso_self_g_allowed.get_service::<GuardedService>().unwrap().0, 200);
 
   let _d_mm_root = root.provide_named(MismatchService::NAME, Arc::new(42u32)).unwrap();
-  assert_eq!(iso.service::<MismatchService>().unwrap_err().kind, AccessErrorKind::TypeMismatch);
+  assert!(matches!(iso.service::<MismatchService>().unwrap_err(), CoreError::TypeMismatch { .. }));
   assert!(iso.get_service::<MismatchService>().is_none());
 
   let iso_mm = root.isolate::<MismatchService>(None);
   let _d_mm_iso = iso_mm.provide_named(MismatchService::NAME, Arc::new(99u32)).unwrap();
-  assert_eq!(iso_mm.service::<MismatchService>().unwrap_err().kind, AccessErrorKind::TypeMismatch);
+  assert!(matches!(iso_mm.service::<MismatchService>().unwrap_err(), CoreError::TypeMismatch { .. }));
   assert!(iso_mm.get_service::<MismatchService>().is_none());
 
   let handles: Vec<_> = (0..4)
@@ -824,7 +797,7 @@ async fn deferred_provision_realm_filtering_replace_and_cleanup() {
   })
   .with_name("DeferredF1V2")
   .with_inject(["new_dep"]);
-  root.components().try_replace_batch([(comp1, comp1_v2)]).unwrap();
+  root.components().try_replace(&comp1, comp1_v2).unwrap();
   root.flush().await;
   assert_eq!(f1.state(), FiberState::Pending);
   assert_eq!(root.components().subscriber_bucket_count(), 2);
@@ -962,8 +935,8 @@ async fn child_and_grandchild_fibers_see_non_root_parent_services_added_after_mo
   let iso_child = isolated_child_slot.lock().unwrap().clone().expect("isolated child mounted");
   iso_child.await_active().await.unwrap();
 
-  assert_eq!(child.ctx().service::<LateParentSvc>().unwrap_err().kind, AccessErrorKind::NotInjected);
-  assert_eq!(grandchild.ctx().service::<LateParentSvc>().unwrap_err().kind, AccessErrorKind::NotInjected);
+  assert!(matches!(child.ctx().service::<LateParentSvc>().unwrap_err(), CoreError::NotInjected(_)));
+  assert!(matches!(grandchild.ctx().service::<LateParentSvc>().unwrap_err(), CoreError::NotInjected(_)));
 
   let typed_disp = parent.ctx().provide(Arc::new(LateParentSvc("late-v1"))).unwrap();
   let named_disp = parent.ctx().provide_named("late-named-svc", Arc::new(42u32)).unwrap();
@@ -972,12 +945,12 @@ async fn child_and_grandchild_fibers_see_non_root_parent_services_added_after_mo
   assert_eq!(grandchild.ctx().service::<LateParentSvc>().unwrap().0, "late-v1");
   assert_eq!(*child.ctx().service_named::<u32>("late-named-svc").unwrap(), 42);
   assert_eq!(*grandchild.ctx().service_named::<u32>("late-named-svc").unwrap(), 42);
-  assert_eq!(iso_child.ctx().service::<LateParentSvc>().unwrap_err().kind, AccessErrorKind::NotInjected);
+  assert!(matches!(iso_child.ctx().service::<LateParentSvc>().unwrap_err(), CoreError::NotInjected(_)));
 
   typed_disp.dispose().await.unwrap();
   named_disp.dispose().await.unwrap();
-  assert_eq!(child.ctx().service::<LateParentSvc>().unwrap_err().kind, AccessErrorKind::NotInjected);
-  assert_eq!(grandchild.ctx().service::<LateParentSvc>().unwrap_err().kind, AccessErrorKind::NotInjected);
+  assert!(matches!(child.ctx().service::<LateParentSvc>().unwrap_err(), CoreError::NotInjected(_)));
+  assert!(matches!(grandchild.ctx().service::<LateParentSvc>().unwrap_err(), CoreError::NotInjected(_)));
 }
 
 #[tokio::test]
@@ -1329,33 +1302,30 @@ async fn unrelated_set_and_notify_preserve_cached_admission_and_semantics() {
   // Live check() predicate runs on cache hit: flipping GateSvc.allow to false rejects root lookup
   // immediately and transitions dependent fiber to Pending after settle.
   root.set_service(Arc::new(GateSvc { allow: false, tag: "closed" })).unwrap();
-  assert_eq!(root.service::<GateSvc>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(matches!(root.service::<GateSvc>().unwrap_err(), CoreError::NotProvided(_)));
   assert_eq!(f_alpha.settle().await, FiberSnapshot::Pending { missing: vec![GateSvc::NAME.to_owned()] });
-  assert_eq!(alpha_ctx.service::<GateSvc>().unwrap_err().kind, AccessErrorKind::InactiveContext);
+  assert!(matches!(alpha_ctx.service::<GateSvc>().unwrap_err(), CoreError::InactiveContext(_)));
   root.set_service(Arc::new(GateSvc { allow: true, tag: "reopened" })).unwrap();
   f_alpha.await_active().await.unwrap();
   assert_eq!(f_alpha.ctx().service::<GateSvc>().unwrap().tag, "reopened");
 
   // Unregistering AlphaService reflects immediately and re-providing restores access.
   d_alpha.dispose().await.unwrap();
-  assert_eq!(root.service::<AlphaService>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(matches!(root.service::<AlphaService>().unwrap_err(), CoreError::NotProvided(_)));
   let _d_alpha2 = root.provide(Arc::new(AlphaService(3))).unwrap();
   f_alpha.await_active().await.unwrap();
   assert_eq!(f_alpha.ctx().service::<AlphaService>().unwrap().0, 3);
   assert_eq!(iso_ctx.service::<AlphaService>().unwrap().0, 100);
 
-  // Many named services exercise sharded NameInterner and preserve exact interned_name_count.
-  let before_names = root.services().interned_name_count();
+  // Many named services can be provided, looked up, and disposed cleanly.
   let mut disps = Vec::with_capacity(256);
   for i in 0..256u32 {
     disps.push(root.provide_named(format!("sharded-svc-{i}"), Arc::new(i)).unwrap());
   }
-  assert_eq!(root.services().interned_name_count(), before_names + 256);
   for (i, d) in disps.into_iter().enumerate() {
     assert_eq!(*root.get_named::<u32>(&format!("sharded-svc-{i}")).unwrap(), i as u32);
     d.dispose().await.unwrap();
   }
-  assert_eq!(root.services().interned_name_count(), before_names + 256);
 }
 
 #[test]
@@ -1649,7 +1619,7 @@ async fn optional_service_lookup_never_returns_ok_after_concurrent_fiber_disposa
 
     for _ in 0..8 {
       let err = ctx.service::<AlphaService>().unwrap_err();
-      assert_eq!(err.kind, AccessErrorKind::NotInjected, "disposed fiber must never serve cached optional service (iter {iter})");
+      assert!(matches!(err, CoreError::NotInjected(_)), "disposed fiber must never serve cached optional service (iter {iter})");
     }
   }
 }
@@ -1667,7 +1637,7 @@ async fn fiber_task_dropped_unpolled_does_not_hang_disposal() {
   assert_eq!(fiber.state(), FiberState::Disposed);
 
   let err = fiber.task(async { 1usize }).err().expect("expected Disposed error");
-  assert_eq!(err.code, FiberErrorCode::Disposed);
+  assert_eq!(err, CoreError::Disposed);
 }
 
 #[tokio::test]
@@ -1699,7 +1669,7 @@ async fn fiber_task_rejects_work_during_active_disposal() {
   entered.notified().await;
 
   let err = fiber.task(async { 99usize }).err().expect("expected Disposed error");
-  assert_eq!(err.code, FiberErrorCode::Disposed);
+  assert_eq!(err, CoreError::Disposed);
 
   release.notify_one();
   dispose_handle.await.unwrap().unwrap();

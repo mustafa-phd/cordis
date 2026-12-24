@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use cordis_core::{Component, CoreError, CoreErrorKind, EffectOutput, FiberError, FiberErrorCode};
+use cordis_core::{Component, EffectOutput};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fmt::Debug;
@@ -55,16 +55,6 @@ macro_rules! define_service {
 
 pub(crate) fn noop_component(name: &str) -> Component {
   Component::new(|_ctx| Ok(EffectOutput::None)).with_name(name)
-}
-
-pub(crate) fn assert_fiber_error(err: &CoreError, expected_code: FiberErrorCode) -> &FiberError {
-  match err.kind() {
-    CoreErrorKind::Fiber(fe) => {
-      assert_eq!(fe.code, expected_code, "expected FiberError({expected_code:?}), got {fe:?}");
-      fe
-    }
-    other => panic!("expected CoreErrorKind::Fiber({expected_code:?}), got {other:?}"),
-  }
 }
 
 pub(crate) fn postcard_roundtrip<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: &T) -> T {
