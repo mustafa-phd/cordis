@@ -2450,3 +2450,121 @@ fn validate_all_and_resolve_all_cap_errors_and_enforce_max_depth() {
   assert_eq!(depth_errs[1].message, "expected number, got string");
   assert_eq!(wrapper.resolve_all(&wrapped_val).unwrap_err(), depth_errs);
 }
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+  let mut h = 0xcbf2_9ce4_8422_2325_u64;
+  for &b in bytes {
+    h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+  }
+  h
+}
+
+#[test]
+fn unique_items_resists_fnv1a_collision_workload_for_strings_and_objects() {
+  use std::time::Instant;
+
+  let mut colliding = Vec::with_capacity(1024);
+  let mut n = 0_u64;
+  while colliding.len() < 1024 {
+    let candidate = format!("item_{n}");
+    if (fnv1a_64(candidate.as_bytes()) & 0x7ff) == 0 {
+      colliding.push(candidate);
+    }
+    n += 1;
+  }
+
+  let start = Instant::now();
+  let str_unique = SchemaType::array(String::schema()).unique_items(true).build();
+  let mut str_items: Vec<ConfigValue> = colliding.iter().cloned().map(ConfigValue::String).collect();
+  assert!(str_unique.validate(&ConfigValue::Array(str_items.clone())).is_ok());
+
+  str_items.push(ConfigValue::String(colliding[512].clone()));
+  let err = str_unique.validate(&ConfigValue::Array(str_items)).unwrap_err();
+  assert!(err.message.contains("duplicate item at index 1024 (matches index 512)"), "unexpected: {err:?}");
+
+  let obj_unique = SchemaType::array(SchemaType::object().field("k", String::schema(), true).build()).unique_items(true).build();
+  let mut obj_items: Vec<ConfigValue> = colliding.iter().cloned().map(|s| ConfigValue::object(vec![("k".into(), ConfigValue::String(s))])).collect();
+  assert!(obj_unique.validate(&ConfigValue::Array(obj_items.clone())).is_ok());
+
+  obj_items.push(ConfigValue::object(vec![("k".into(), ConfigValue::String(colliding[77].clone()))]));
+  let err = obj_unique.validate(&ConfigValue::Array(obj_items)).unwrap_err();
+  assert!(err.message.contains("duplicate item at index 1024 (matches index 77)"), "unexpected: {err:?}");
+  assert!(start.elapsed().as_secs() < 2, "unique_items collision workload took too long: {:?}", start.elapsed());
+}
+
+#[test]
+fn eval_union_cached_kind_mask_nested_mixed_kinds_depth_boundary_and_fallbacks() {
+  use std::time::Instant;
+
+  // Build a nested union covering all schema kinds: Optional(Boolean), Integer, Number, String,
+  // BoundedArray, Object (with default), Map, and an empty Union.
+  let obj_variant = SchemaType::object()
+    .field("kind", SchemaType::String { min_len: Some(1), max_len: None, one_of: Some(vec!["svc".into()]) }, true)
+    .field_with_default("retries", SchemaType::Integer { min: Some(0), max: Some(5) }, ConfigValue::Int(2))
+    .build();
+  let arr_variant = SchemaType::array(SchemaType::Integer { min: Some(1), max: Some(100) }).min_items(1).unique_items(true).build();
+  let map_variant = SchemaType::Map { values: Box::new(SchemaType::Boolean) };
+
+  let mut nested_leaf = SchemaType::Union {
+    variants: vec![SchemaType::Union { variants: vec![] }, SchemaType::Optional { inner: Box::new(SchemaType::Boolean) }, SchemaType::String { min_len: Some(3), max_len: Some(16), one_of: None }],
+  };
+  for _ in 0..40 {
+    nested_leaf = SchemaType::Union { variants: vec![nested_leaf] };
+  }
+  let mixed_union = SchemaType::Union { variants: vec![nested_leaf, SchemaType::Integer { min: Some(10), max: Some(20) }, arr_variant, obj_variant, map_variant] };
+
+  // Validate and resolve a 1,024-element array of mixed valid values exercising cached kind masks.
+  let batch_schema = SchemaType::Array { items: Box::new(mixed_union.clone()), max_items: None };
+  let batch_items: Vec<ConfigValue> = (0..1024_i64)
+    .map(|i| match i % 6 {
+      0 => ConfigValue::Null,
+      1 => ConfigValue::Bool(i % 2 == 0),
+      2 => ConfigValue::String(format!("val_{i:04}")),
+      3 => ConfigValue::Int(10 + (i % 11)),
+      4 => ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::Int(2)]),
+      _ => ConfigValue::object(vec![("kind".into(), ConfigValue::String("svc".into()))]),
+    })
+    .collect();
+  let batch = ConfigValue::Array(batch_items);
+
+  let start = Instant::now();
+  assert!(batch_schema.validate(&batch).is_ok());
+  let resolved = batch_schema.resolve(&batch).expect("resolve mixed union batch");
+  assert!(start.elapsed().as_secs() < 2, "cached union mask batch took too long: {:?}", start.elapsed());
+
+  // Verify object default was applied on resolved object elements.
+  let resolved_items = resolved.as_array().expect("resolved array");
+  assert_eq!(resolved_items[5].get("retries"), Some(&ConfigValue::Int(2)));
+
+  // Non-matching / constraint-failing values produce accurate per-variant error reasons.
+  let err_short = mixed_union.validate(&ConfigValue::String("ab".into())).unwrap_err();
+  assert!(err_short.message.starts_with("no union variant matched a string"), "unexpected: {err_short:?}");
+  assert!(err_short.message.contains("shorter than 3 chars"), "unexpected: {err_short:?}");
+
+  let err_num = mixed_union.validate(&ConfigValue::Int(99)).unwrap_err();
+  assert!(err_num.message.starts_with("no union variant matched a number"), "unexpected: {err_num:?}");
+  assert!(err_num.message.contains("99 is above the maximum 20"), "unexpected: {err_num:?}");
+
+  // Fallback to map variant when object variant rejects an unknown field.
+  let map_val = ConfigValue::object(vec![("flag".into(), ConfigValue::Bool(true))]);
+  assert!(mixed_union.validate(&map_val).is_ok());
+
+  // Depth boundary: Optional chain inside Union right at MAX_SCHEMA_DEPTH - 2 (valid) vs MAX_SCHEMA_DEPTH (rejected).
+  let mut opt_at_limit = SchemaType::Boolean;
+  for _ in 0..(MAX_SCHEMA_DEPTH - 2) {
+    opt_at_limit = SchemaType::Optional { inner: Box::new(opt_at_limit) };
+  }
+  let boundary_union = SchemaType::Union { variants: vec![opt_at_limit, SchemaType::String { min_len: None, max_len: None, one_of: None }] };
+  assert!(boundary_union.validate(&ConfigValue::Bool(true)).is_ok());
+  assert!(boundary_union.validate(&ConfigValue::Null).is_ok());
+  assert!(boundary_union.validate(&ConfigValue::String("ok".into())).is_ok());
+  assert!(boundary_union.validate(&ConfigValue::Int(1)).is_err());
+
+  let mut opt_over_limit = SchemaType::Boolean;
+  for _ in 0..MAX_SCHEMA_DEPTH {
+    opt_over_limit = SchemaType::Optional { inner: Box::new(opt_over_limit) };
+  }
+  let over_limit_union = SchemaType::Union { variants: vec![opt_over_limit] };
+  let depth_err = over_limit_union.validate(&ConfigValue::Bool(true)).unwrap_err();
+  assert!(depth_err.message.contains("nesting depth exceeded"), "unexpected: {depth_err:?}");
+}

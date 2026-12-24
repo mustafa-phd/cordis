@@ -1650,3 +1650,55 @@ fn config_value_from_impls() {
   let cv_obj: ConfigValue = obj.clone().into();
   assert_eq!(cv_obj, ConfigValue::Object(obj));
 }
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+  let mut h = 0xcbf2_9ce4_8422_2325_u64;
+  for &b in bytes {
+    h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+  }
+  h
+}
+
+#[test]
+fn keyed_hasher_produces_distinct_hashes_across_instances_and_resists_fnv1a_collisions() {
+  use std::collections::BTreeSet;
+  use std::time::Instant;
+
+  // Independent KeyHasher instances must produce distinct hashes for the same key
+  // across varying lengths (exercising empty, partial-block, exact-block, and multi-block paths).
+  for key in ["", "a", "1234567", "12345678", "123456789", "collision-probe-payload-16b"] {
+    let hashes: BTreeSet<u64> = (0..32).map(|_| cordis_spec::hash_key_once(key)).collect();
+    assert_eq!(hashes.len(), 32, "expected 32 distinct keyed hashes across instances for {key:?}");
+  }
+
+  // Generate 1,024 distinct keys that all collide in the low 11 bits of unseeded FNV-1a (slot 0 of a 2048-slot table).
+  let mut colliding_keys = Vec::with_capacity(1024);
+  let mut n = 0_u64;
+  while colliding_keys.len() < 1024 {
+    let candidate = format!("k_{n}");
+    if (fnv1a_64(candidate.as_bytes()) & 0x7ff) == 0 {
+      colliding_keys.push(candidate);
+    }
+    n += 1;
+  }
+
+  let start = Instant::now();
+  let mut obj = ConfigObject::new();
+  for (i, k) in colliding_keys.iter().enumerate() {
+    obj.insert(k.clone(), ConfigValue::Int(i as i64));
+  }
+  assert_eq!(obj.len(), 1024);
+  for (i, k) in colliding_keys.iter().enumerate() {
+    assert_eq!(obj.get(k), Some(&ConfigValue::Int(i as i64)));
+  }
+  // Overwrite and remove half the colliding keys to exercise probing and swap_remove repair.
+  for (i, k) in colliding_keys.iter().enumerate().step_by(2) {
+    obj.insert(k.clone(), ConfigValue::Int((i as i64) * 10));
+    assert_eq!(obj.remove(k), Some(ConfigValue::Int((i as i64) * 10)));
+    assert_eq!(obj.get(k), None);
+  }
+  for (i, k) in colliding_keys.iter().enumerate().skip(1).step_by(2) {
+    assert_eq!(obj.get(k), Some(&ConfigValue::Int(i as i64)));
+  }
+  assert!(start.elapsed().as_secs() < 2, "ConfigObject FNV-1a collision workload took too long: {:?}", start.elapsed());
+}
