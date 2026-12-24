@@ -990,12 +990,23 @@ mod ssrf_and_security {
   fn ip_range_ipv4_mapped_v6_and_network_parse_negative_boundaries() {
     use cordis_http::{IpRange, split_host_port};
 
-    // IPv4-mapped IPv6 CIDR with prefix < 96 stays in IPv6 space and must match IPv4-mapped IPv6 inputs.
+    // IPv4-mapped IPv6 CIDR with prefix < 96 masks into native IPv6 space (::/80) and excludes IPv4 / IPv4-mapped inputs.
     let mapped_v6_80 = IpRange::parse("::ffff:10.0.0.0/80").expect("valid /80 IPv4-mapped IPv6 CIDR");
-    assert!(mapped_v6_80.contains("::ffff:10.0.0.1".parse().unwrap()));
+    assert_eq!(mapped_v6_80, IpRange::parse("::/80").expect("valid /80 native IPv6 CIDR"));
+    assert!(mapped_v6_80.contains("::1".parse().unwrap()));
+    assert!(mapped_v6_80.contains("0:0:0:0:0:1::1".parse().unwrap()));
+    assert!(!mapped_v6_80.contains("::ffff:10.0.0.1".parse().unwrap()));
     assert!(!mapped_v6_80.contains("2001:db8::1".parse().unwrap()));
     assert!(!mapped_v6_80.contains("0:0:0:0:1::1".parse().unwrap()));
     assert!(!mapped_v6_80.contains("10.0.0.1".parse().unwrap()));
+
+    // Canonical CIDR masking strips host bits across IPv4, IPv6, and IPv4-mapped IPv6 branches.
+    assert_eq!(IpRange::parse("10.0.0.1/8"), IpRange::parse("10.0.0.0/8"));
+    assert_eq!(IpRange::parse("10.0.0.1/0"), IpRange::parse("0.0.0.0/0"));
+    assert_eq!(IpRange::parse("::ffff:10.0.0.1/104"), IpRange::parse("10.0.0.0/8"));
+    assert_eq!(IpRange::parse("::ffff:10.0.0.1/96"), IpRange::parse("0.0.0.0/0"));
+    assert_eq!(IpRange::parse("2001:db8::1/32"), IpRange::parse("2001:db8::/32"));
+    assert_eq!(IpRange::parse("::ffff:10.0.0.0/8"), IpRange::parse("::/8"));
 
     // IPv4-mapped IPv6 CIDRs with prefix 96..=128 normalize to IPv4 and match both IPv4 and IPv4-mapped IPv6 inputs.
     let mapped_v6_96 = IpRange::parse("::ffff:10.0.0.0/96").expect("valid /96 IPv4-mapped IPv6 CIDR");
@@ -2594,7 +2605,22 @@ mod proxy {
       &["http://10.0.0.2/", "http://[2001:db8::2]/"],
     );
     assert_no_proxy(&base.clone().with_no_proxy("0.0.0.0/0"), &["http://[::ffff:93.184.216.34]/"], &["http://[::1]/"]);
-    assert_no_proxy(&base.clone().with_no_proxy("::/0"), &["http://[::1]/"], &["http://10.0.0.1/"]);
+    assert_no_proxy(&base.clone().with_no_proxy("::/0"), &["http://[::1]/"], &["http://10.0.0.1/", "http://[::ffff:10.0.0.1]/"]);
+
+    // Verify exact parity between IpRange::contains and no_proxy CIDR evaluation across dual-stack inputs.
+    let cidrs = ["0.0.0.0/0", "::/0", "10.0.0.1/8", "::ffff:10.0.0.1/104", "::ffff:10.0.0.1/96", "::ffff:10.0.0.0/80", "::ffff:10.0.0.0/8", "::/8", "2001:db8::1/32", "::ffff:127.0.0.1/128"];
+    let ips = ["10.0.0.1", "11.0.0.1", "127.0.0.1", "::ffff:10.0.0.1", "::ffff:11.0.0.1", "::ffff:127.0.0.1", "::1", "00ff::1", "0100::1", "2001:db8::42"];
+    for cidr in cidrs {
+      let range = cordis_http::IpRange::parse(cidr).expect("valid CIDR");
+      let cfg = base.clone().with_no_proxy(cidr);
+      for ip_str in ips {
+        let addr: IpAddr = ip_str.parse().unwrap();
+        let url_str = if addr.is_ipv6() { format!("http://[{ip_str}]/") } else { format!("http://{ip_str}/") };
+        let url = Url::parse(&url_str).unwrap();
+        let bypassed = cfg.resolve_for(&url).unwrap().is_none();
+        assert_eq!(range.contains(addr), bypassed, "parity mismatch between IpRange::contains and no_proxy for cidr={cidr} ip={ip_str}");
+      }
+    }
   }
 
   #[tokio::test]

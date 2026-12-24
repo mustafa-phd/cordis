@@ -3170,7 +3170,7 @@ pub mod protocol {
     fn from(v: CoreError) -> Self {
       match v.into_kind() {
         cordis_core::CoreErrorKind::Panic(m) => Self::Internal(m),
-        o => Self::Core(o.into()),
+        o => Self::Core(o),
       }
     }
   }
