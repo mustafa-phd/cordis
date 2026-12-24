@@ -1614,8 +1614,6 @@ async fn set_named_concurrent_first_insert_retries_already_registered_determinis
 
 #[tokio::test]
 async fn set_named_rejects_disposed_fiber_and_undeclared_with_provide_and_isolates_realms() {
-  use cordis_core::CoreErrorKind;
-
   let root = Context::new();
 
   // 1. Disposed fiber rejection (both absent and previously owned service names).
@@ -1648,7 +1646,7 @@ async fn set_named_rejects_disposed_fiber_and_undeclared_with_provide_and_isolat
     .use_component(
       Component::new(|ctx| {
         let err_in_setup = ctx.set_named("undeclared-named", Arc::new(9u64)).unwrap_err();
-        assert!(matches!(err_in_setup.kind(), CoreErrorKind::Custom(msg) if msg.contains("undeclared-named")), "expected undeclared provide denial, got {err_in_setup}");
+        assert!(matches!(err_in_setup, CoreError::Custom(ref msg) if msg.contains("undeclared-named")), "expected undeclared provide denial, got {err_in_setup}");
         ctx.set_named("declared-named", Arc::new(11u64))?;
         Ok(EffectOutput::None)
       })
@@ -1659,7 +1657,7 @@ async fn set_named_rejects_disposed_fiber_and_undeclared_with_provide_and_isolat
   restricted.await_active().await.unwrap();
 
   let err_undeclared = restricted.ctx().set_named("undeclared-named", Arc::new(10u64)).unwrap_err();
-  assert!(matches!(err_undeclared.kind(), CoreErrorKind::Custom(msg) if msg.contains("undeclared-named")), "expected undeclared provide denial, got {err_undeclared}");
+  assert!(matches!(err_undeclared, CoreError::Custom(ref msg) if msg.contains("undeclared-named")), "expected undeclared provide denial, got {err_undeclared}");
   assert!(root.get_named::<u64>("undeclared-named").is_none());
 
   assert_eq!(*root.service_named::<u64>("declared-named").unwrap(), 11);

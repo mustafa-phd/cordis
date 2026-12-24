@@ -215,7 +215,7 @@ async fn blocked_dependent_times_out_provider_disposal_detaches_upstream_and_wak
       .with_name("MidContender"),
     )
     .unwrap();
-  match contender_fiber.await_active().await.unwrap_err().kind() {
+  match contender_fiber.await_active().await.unwrap_err() {
     CoreError::AlreadyRegistered { .. } => {}
     other => panic!("expected AlreadyRegistered, got {other:?}"),
   }

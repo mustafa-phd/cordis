@@ -721,7 +721,7 @@ async fn wait_for_abort_signal_pre_aborted_and_mid_wait() {
   let pre_ctrl = cordis_core::AbortController::new();
   pre_ctrl.abort();
   let err = root.wait_for::<WaitSyncEvent>(EventOptions::default(), Some(pre_ctrl.signal())).await.unwrap_err();
-  assert_eq!(err.kind(), &cordis_core::CoreErrorKind::Aborted);
+  assert_eq!(err, cordis_core::CoreError::Aborted);
   assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
 
   // Mid-wait abort (SyncMode, no reason)
@@ -732,7 +732,7 @@ async fn wait_for_abort_signal_pre_aborted_and_mid_wait() {
   assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 1);
   mid_ctrl.abort();
   let err = handle.await.unwrap().unwrap_err();
-  assert_eq!(err.kind(), &cordis_core::CoreErrorKind::Aborted);
+  assert_eq!(err, cordis_core::CoreError::Aborted);
   assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
   assert_eq!(mid_sig.waker_count(), 0);
 }

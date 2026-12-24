@@ -439,8 +439,11 @@ impl EventBus {
         }
         if g.map.len() >= 512 && !g.map.contains_key(&key_arc) {
           g.map.retain(|_, v| v.is_some());
+          if snap.is_some() && g.map.len() >= 512 {
+            old.extend(g.map.drain().filter_map(|(_, v)| v));
+          }
         }
-        if snap.is_some() || g.map.len() < 512 {
+        if g.map.len() < 512 || g.map.contains_key(&key_arc) {
           old.extend(g.map.insert(key_arc, snap.clone()).flatten());
           self.has_cached.store(true, Ordering::Release);
         }
@@ -464,6 +467,7 @@ impl EventEmitter {
     pub fn listener_count(&self, name: &str) -> usize => self.bus.count(name);
     pub fn has_hooks_of[E: EventKey](&self) -> bool => self.bus.count(E::NAME) > 0;
     pub fn listener_count_of[E: EventKey](&self) -> usize => self.bus.count(E::NAME);
+    #[doc(hidden)] pub fn max_stripe_cache_len(&self) -> usize => self.bus.stripes.iter().map(|s| read(&s.0).map.len()).max().unwrap_or(0);
     pub fn on[E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static](&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> => self.reg_sync::<E, F>(l, o, false);
     pub fn once[E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static](&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> => self.reg_sync::<E, F>(l, o, true);
     pub fn on_cascade_async[E: EventKey<Mode = AsyncCascadeMode>, F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync + 'static](&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> => self.register::<E>(HookHandler::Cascade(Box::new(Arc::new(move |p, next| catch_async_call(E::NAME, || l(p, next))) as TypedAsyncCascade<E::Payload, E::Output>)), o, false);
