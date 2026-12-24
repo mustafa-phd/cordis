@@ -50,25 +50,26 @@ pub fn push_str_capped(out: &mut String, s: &str, max_bytes: Option<usize>) -> b
   }
 }
 
-fn match_braces(bytes: &[u8], respect_backslash: bool) -> HashMap<usize, usize> {
-  let (mut braces, mut stack, mut i) = (HashMap::new(), Vec::new(), 0);
+fn find_matching_brace(bytes: &[u8], open: usize, respect_backslash: bool) -> Option<usize> {
+  let (mut depth, mut i) = (1usize, open + 2);
   while i < bytes.len() {
     match bytes[i] {
       b'\\' if respect_backslash && i + 1 < bytes.len() => i += 2,
       b'$' if bytes.get(i + 1) == Some(&b'{') => {
-        stack.push(i);
+        depth += 1;
         i += 2;
       }
       b'}' => {
-        if let Some(open) = stack.pop() {
-          braces.insert(open, i);
+        depth -= 1;
+        if depth == 0 {
+          return Some(i);
         }
         i += 1;
       }
       _ => i += 1,
     }
   }
-  braces
+  None
 }
 
 pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut impl ExpandHooks) -> bool {
@@ -78,7 +79,7 @@ pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut 
   }
   let (bytes, len, cap) = (input.as_bytes(), input.len(), hooks.max_bytes());
   let (esc_bs, esc_dd, unbraced) = (hooks.escape_backslash_dollar(), hooks.escape_double_dollar_brace(), hooks.expand_unbraced());
-  let braces = (bytes.contains(&b'$') && bytes.contains(&b'{') && bytes.contains(&b'}')).then(|| match_braces(bytes, esc_bs));
+  let has_close = bytes.contains(&b'}');
   let (mut i, mut lit_start) = (0, 0);
   let flush = |out: &mut String, from: usize, to: usize| from < to && push_str_capped(out, &input[from..to], cap);
 
@@ -95,8 +96,9 @@ pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut 
         return true;
       }
       (i, lit_start) = (i + 3, i + 3);
-    } else if bytes.get(i + 1) == Some(&b'{')
-      && let Some(&close) = braces.as_ref().and_then(|m| m.get(&i))
+    } else if has_close
+      && bytes.get(i + 1) == Some(&b'{')
+      && let Some(close) = find_matching_brace(bytes, i, esc_bs)
     {
       if flush(out, lit_start, i) {
         return true;
@@ -355,11 +357,15 @@ pub fn load_env_from_files(reader: &dyn FileReader, process_env: &BTreeMap<Strin
     sources.insert(k.clone(), EnvValueSource::ProcessEnv);
   }
   let mut expanded = expand_env(&merged, process_env);
-  let mut file_keys: Vec<String> = merged.into_iter().map(|(k, _)| k).collect();
+  let file_keys: Vec<String> = merged.into_iter().map(|(k, _)| k).filter(|k| keep(k)).collect();
   if prefixes.is_some() {
-    expanded.retain(|k, _| keep(k));
-    file_keys.retain(|k| keep(k));
-    sources.retain(|k, _| keep(k));
+    expanded.retain(|k, _| {
+      let ok = keep(k);
+      if !ok {
+        sources.remove(k);
+      }
+      ok
+    });
   }
   Ok(LoadedEnv { env: EnvMap::new(expanded), file_keys, diagnostics, sources })
 }

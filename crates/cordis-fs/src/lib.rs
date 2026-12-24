@@ -1358,6 +1358,7 @@ pub mod glob {
   };
   const MAX_BRACE_DEPTH: usize = 16;
   const MAX_EXPANDED: usize = 4096;
+  const MAX_DESCENT_PLANS: usize = 32;
   type Bracket = (Vec<(char, char)>, bool, usize, bool);
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub enum GlobError {
@@ -1375,10 +1376,99 @@ pub mod glob {
   impl std::error::Error for GlobError {}
 
   #[derive(Debug, Clone)]
+  enum DescentSeg {
+    Lit(String),
+    Glob(GlobNfa),
+  }
+  impl DescentSeg {
+    fn matches(&self, seg: &str) -> bool {
+      match self {
+        Self::Lit(l) => l == seg,
+        Self::Glob(nfa) => nfa.matches(seg),
+      }
+    }
+  }
+  #[derive(Debug, Clone)]
+  struct SegmentPlan {
+    segs: Vec<DescentSeg>,
+    has_globstar: bool,
+  }
+  impl SegmentPlan {
+    fn matches_under(&self, dir_rel: &str) -> bool {
+      if self.has_globstar && self.segs.is_empty() {
+        return true;
+      }
+      let mut d_it = dir_rel.split('/');
+      for pseg in &self.segs {
+        let Some(dseg) = d_it.next() else {
+          return true;
+        };
+        if !pseg.matches(dseg) {
+          return false;
+        }
+      }
+      self.has_globstar
+    }
+  }
+  #[derive(Debug, Clone)]
+  enum DescentPlan {
+    Always,
+    Plans(Vec<SegmentPlan>),
+  }
+  impl DescentPlan {
+    fn compile(raw: &str, braces: bool) -> Self {
+      let mut plans = Vec::new();
+      if !Self::collect(raw, braces, 0, &mut plans) {
+        return Self::Always;
+      }
+      Self::Plans(plans)
+    }
+    fn collect(raw: &str, braces: bool, depth: usize, out: &mut Vec<SegmentPlan>) -> bool {
+      let segs = split_top_segments(raw, braces);
+      if braces
+        && let Some(pos) = segs.iter().position(|seg| seg.contains('{') && (seg.contains('/') || seg.contains("**")))
+        && let Some(bi) = segs[pos].find('{')
+        && let Some((alts, blen)) = find_brace(&segs[pos][bi..])
+      {
+        if depth >= 4 || out.len().saturating_add(alts.len()) > MAX_DESCENT_PLANS {
+          return false;
+        }
+        let (pre, suf) = (&segs[pos][..bi], &segs[pos][bi + blen..]);
+        for a in alts {
+          let mut replaced = segs.clone();
+          let expanded = format!("{pre}{a}{suf}");
+          replaced[pos] = &expanded;
+          if !Self::collect(&replaced.join("/"), braces, depth + 1, out) {
+            return false;
+          }
+        }
+        return true;
+      }
+      if out.len() >= MAX_DESCENT_PLANS {
+        return false;
+      }
+      let (prefix, has_globstar) = match segs.iter().position(|&s| s == "**") {
+        Some(0) => return false,
+        Some(ds) => (&segs[..ds], true),
+        None => (segs.as_slice(), false),
+      };
+      let compiled = prefix.iter().map(|&s| as_literal(s, braces).map_or_else(|| DescentSeg::Glob(GlobNfa::compile(s, braces)), DescentSeg::Lit)).collect();
+      out.push(SegmentPlan { segs: compiled, has_globstar });
+      true
+    }
+    fn can_match_under(&self, dir_rel: &str) -> bool {
+      match self {
+        Self::Always => true,
+        Self::Plans(plans) => plans.iter().any(|p| p.matches_under(dir_rel)),
+      }
+    }
+  }
+
+  #[derive(Debug, Clone)]
   enum CompiledGlob {
     Never,
     Lit(String),
-    Pattern { raw: String, fg: Option<String>, nfa: Option<GlobNfa>, braces: bool, has_char_wild: bool, glob_suffix: bool, trailing_slash: bool },
+    Pattern { raw: String, fg: Option<String>, nfa: Option<GlobNfa>, descent: DescentPlan, has_char_wild: bool, glob_suffix: bool, trailing_slash: bool },
   }
   impl CompiledGlob {
     fn compile(raw: &str, orig: &str, braces: bool, cost: &mut usize, cap: usize) -> Result<Self, GlobError> {
@@ -1400,22 +1490,34 @@ pub mod glob {
         })
         .flatten();
       let nfa = (fg.is_none() || wild).then(|| GlobNfa::compile(&norm, braces));
-      let (glob_suffix, trailing_slash) = (norm.ends_with("/**"), norm.ends_with('/') || norm.ends_with("**") || norm.ends_with('}'));
-      Ok(Self::Pattern { raw: norm, fg, nfa, braces, has_char_wild: wild, glob_suffix, trailing_slash })
+      let descent = DescentPlan::compile(&norm, braces);
+      let glob_suffix = norm.strip_suffix("/**").is_some_and(|pre| pre.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0);
+      let trailing_slash = pattern_ends_with_slash(&norm, braces);
+      Ok(Self::Pattern { raw: norm, fg, nfa, descent, has_char_wild: wild, glob_suffix, trailing_slash })
+    }
+    fn has_trailing_slash(&self) -> bool {
+      matches!(self, Self::Pattern { trailing_slash: true, .. })
     }
     fn matches(&self, path: &str) -> bool {
       match self {
         Self::Never => false,
         Self::Lit(l) => l == path,
-        Self::Pattern { raw, fg, nfa, braces, has_char_wild, glob_suffix, .. } => {
+        Self::Pattern { fg, nfa, has_char_wild, glob_suffix, .. } => {
           if let Some(fg) = fg
             && (!*has_char_wild || path.is_ascii())
           {
-            fast_glob::glob_match(fg, path) || (*glob_suffix && fast_glob::glob_match(fg, format!("{path}/")))
+            fast_glob::glob_match(fg, path)
+              || (*glob_suffix && {
+                let mut pre = &fg[..fg.len() - 3];
+                while let Some(next) = pre.strip_suffix("/**") {
+                  pre = next;
+                }
+                fast_glob::glob_match(pre, path)
+              })
           } else if let Some(nfa) = nfa {
             nfa.matches(path)
           } else {
-            GlobNfa::compile(raw, *braces).matches(path)
+            false
           }
         }
       }
@@ -1424,7 +1526,7 @@ pub mod glob {
       match self {
         Self::Never => false,
         Self::Lit(l) => l.len() > dir_rel.len() && l.starts_with(dir_rel) && l.as_bytes()[dir_rel.len()] == b'/',
-        Self::Pattern { raw, braces, .. } => raw_can_match_under(raw, dir_rel, *braces, 0),
+        Self::Pattern { descent, .. } => descent.can_match_under(dir_rel),
       }
     }
   }
@@ -1444,6 +1546,7 @@ pub mod glob {
   #[derive(Debug, Clone, Default)]
   pub struct GlobMatcher {
     literals: HashSet<String>,
+    dir_literals: HashSet<String>,
     literal_ancestors: HashSet<String>,
     patterns: Vec<CompiledGlob>,
     seg_buckets: HashMap<String, Vec<usize>>,
@@ -1462,9 +1565,25 @@ pub mod glob {
       raw.iter().for_each(|r| _ = m.push_raw(r));
       m
     }
+    fn any_in_buckets(&self, first: &str, f: impl Fn(&CompiledGlob) -> bool) -> bool {
+      let any = |v: &[usize]| v.iter().any(|&i| f(&self.patterns[i]));
+      self.seg_buckets.get(first).is_some_and(|v| any(v)) || any(&self.fallback)
+    }
     fn match_buckets(&self, s: &str) -> bool {
-      let any = |v: &[usize]| v.iter().any(|&i| self.patterns[i].matches(s));
-      self.seg_buckets.get(s.split('/').next().unwrap_or(s)).is_some_and(|v| any(v)) || any(&self.fallback)
+      self.any_in_buckets(s.split('/').next().unwrap_or(s), |p| p.matches(s))
+    }
+    fn match_dir_trailing(&self, n: &str) -> bool {
+      let first = n.split('/').next().unwrap_or(n);
+      if n.len() < 256 {
+        let mut buf = [0u8; 256];
+        buf[..n.len()].copy_from_slice(n.as_bytes());
+        buf[n.len()] = b'/';
+        if let Ok(ws) = std::str::from_utf8(&buf[..n.len() + 1]) {
+          return self.any_in_buckets(first, |p| p.has_trailing_slash() && p.matches(ws));
+        }
+      }
+      let ws = format!("{n}/");
+      self.any_in_buckets(first, |p| p.has_trailing_slash() && p.matches(&ws))
     }
     pub fn is_match(&self, path: &str) -> bool {
       let n = path.trim_start_matches('/');
@@ -1472,13 +1591,7 @@ pub mod glob {
     }
     pub(super) fn is_match_dir(&self, path: &str) -> bool {
       let n = path.trim_start_matches('/');
-      !n.is_empty()
-        && (self.literals.contains(n)
-          || self.match_buckets(n)
-          || (self.has_trailing_slash && {
-            let ws = format!("{n}/");
-            self.literals.contains(&ws) || self.patterns.iter().any(|p| p.matches(&ws))
-          }))
+      !n.is_empty() && (self.literals.contains(n) || self.dir_literals.contains(n) || self.match_buckets(n) || (self.has_trailing_slash && self.match_dir_trailing(n)))
     }
     pub fn static_prefix_dirs(&self) -> Vec<String> {
       common_prefix(self.literals.iter().map(|l| split_prefix_dirs(l.rsplit_once('/').map_or("", |(d, _)| d))).chain(self.patterns.iter().map(|p| match p {
@@ -1500,7 +1613,10 @@ pub mod glob {
     }
     pub fn can_match_under(&self, dir_rel: &str) -> bool {
       let d = dir_rel.trim_matches('/');
-      if d.is_empty() { !self.literals.is_empty() || !self.patterns.is_empty() } else { self.literal_ancestors.contains(d) || self.patterns.iter().any(|p| p.can_match_under(d)) }
+      if d.is_empty() {
+        return !self.literals.is_empty() || !self.patterns.is_empty();
+      }
+      self.literal_ancestors.contains(d) || self.any_in_buckets(d.split('/').next().unwrap_or(d), |p| p.can_match_under(d))
     }
     fn push_raw(&mut self, raw: &str) -> Result<(), GlobError> {
       let t = raw.trim_start_matches('/');
@@ -1508,7 +1624,11 @@ pub mod glob {
         return Ok(());
       }
       if let Some(lit) = as_literal(t, true) {
-        self.has_trailing_slash |= lit.ends_with('/') && lit.len() > 1;
+        if let Some(dir_lit) = lit.strip_suffix('/')
+          && !dir_lit.is_empty()
+        {
+          self.dir_literals.insert(dir_lit.to_owned());
+        }
         let mut end = lit.len();
         while let Some(pos) = lit[..end].rfind('/') {
           if pos > 0 {
@@ -1667,28 +1787,30 @@ pub mod glob {
     out.push(&s[start..]);
     out
   }
-  fn raw_can_match_under(raw: &str, dir_rel: &str, braces: bool, depth: usize) -> bool {
-    let segs = split_top_segments(raw, braces);
-    if braces
-      && depth < 4
-      && let Some(pos) = segs.iter().position(|seg| seg.contains('{') && (seg.contains('/') || seg.contains("**")))
-      && let Some(bi) = segs[pos].find('{')
-      && let Some((alts, blen)) = find_brace(&segs[pos][bi..])
-    {
-      let (pre, suf) = (&segs[pos][..bi], &segs[pos][bi + blen..]);
-      return alts.into_iter().any(|a| {
-        let mut replaced = segs.clone();
-        let expanded = format!("{pre}{a}{suf}");
-        replaced[pos] = &expanded;
-        raw_can_match_under(&replaced.join("/"), dir_rel, braces, depth + 1)
-      });
+  fn pattern_ends_with_slash(s: &str, braces: bool) -> bool {
+    if s.ends_with('/') {
+      return true;
     }
-    let d_segs: Vec<&str> = dir_rel.split('/').collect();
-    let k = d_segs.len();
-    if let Some(ds) = segs.iter().take(k + 1).position(|&seg| seg == "**") {
-      return ds == 0 || GlobNfa::compile(&segs[..ds].join("/"), braces).matches(&d_segs[..ds].join("/"));
+    if !braces || !s.ends_with('}') {
+      return false;
     }
-    segs.len() > k && GlobNfa::compile(&segs[..k].join("/"), braces).matches(dir_rel)
+    let (b, mut i) = (s.as_bytes(), 0);
+    while i < b.len() {
+      match b[i] {
+        b'\\' => i = (i + esc_len(s, i)).min(b.len()),
+        b'[' => i += parse_bracket(&s[i..]).map_or(1, |(_, _, len, _)| len),
+        b'{' => match find_brace(&s[i..]) {
+          Some((alts, len)) if i + len == b.len() => {
+            let prev_slash = i > 0 && b[i - 1] == b'/';
+            return alts.into_iter().any(|a| (prev_slash && a.is_empty()) || pattern_ends_with_slash(a, true));
+          }
+          Some((_, len)) => i += len,
+          None => i += 1,
+        },
+        _ => i += 1,
+      }
+    }
+    false
   }
   fn first_segments(raw: &str) -> Option<Vec<String>> {
     let segs = split_top_segments(raw, true);

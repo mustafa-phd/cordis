@@ -1773,3 +1773,75 @@ async fn env_fs_reader_and_confine_reject_traversal_symlinks_oversized_and_inval
   let sym_opts = EnvLoadOptions { env_files: vec!["escape_leaf.env".into()], ..Default::default() };
   assert!(loader::load_cli_env_for_config_with_process_env(&cfg_str, &sym_opts, &empty_penv).is_err());
 }
+
+#[tokio::test]
+async fn local_fs_resolve_and_stat_batch_parent_cache_eviction_symlinks_and_ordering() {
+  let (_base, inside, outside, fs, _g) = make_confined_pair("batch-par-cache");
+  let canon_inside = std::fs::canonicalize(&inside).unwrap();
+  let outside_file = outside.join("secret.txt");
+  std::fs::write(&outside_file, b"top-secret").unwrap();
+
+  // Create 80 distinct nested directories (> 64-entry batch parent cache cap) with 2 files each
+  for d in 0..80usize {
+    let dir = inside.join(format!("g{}/d{d:03}", d % 4));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("f0.txt"), format!("p0-{d}")).unwrap();
+    std::fs::write(dir.join("f1.txt"), format!("p1-{d}")).unwrap();
+  }
+  // In-root symlinked parent dir, escaping symlinked parent dir, and escaping leaf symlink
+  symlink(inside.join("g0/d000"), inside.join("sym_in_parent")).unwrap();
+  symlink(&outside, inside.join("sym_out_parent")).unwrap();
+  symlink(&outside_file, inside.join("g0/d000/escape_leaf.txt")).unwrap();
+
+  // Interleave f0 across all 80 dirs, then f1 across all 80 dirs (forces LRU evictions + re-opens),
+  // plus symlinked parents, escaping leaf, missing file in cached parent, and missing parent dir.
+  let mut urls = Vec::new();
+  for d in 0..80usize {
+    urls.push(file_url(&inside.join(format!("g{}/d{d:03}/f0.txt", d % 4))));
+  }
+  urls.push(file_url(&inside.join("sym_in_parent/f0.txt"))); // idx 80
+  urls.push(file_url(&inside.join("sym_out_parent/secret.txt"))); // idx 81
+  urls.push(file_url(&inside.join("g0/d000/escape_leaf.txt"))); // idx 82
+  urls.push(file_url(&inside.join("g0/d000/missing_in_cached.txt"))); // idx 83
+  urls.push(file_url(&inside.join("no_such_dir/missing.txt"))); // idx 84
+  for d in 0..80usize {
+    urls.push(file_url(&inside.join(format!("g{}/d{d:03}/f1.txt", d % 4))));
+  }
+
+  // Pass 1: follow = true
+  let res_follow = fs.resolve_and_stat_batch(&urls, StatOptions { follow: true }).await.unwrap();
+  assert_eq!(res_follow.len(), urls.len());
+  for d in 0..80usize {
+    let r0 = res_follow[d].as_ref().unwrap();
+    assert_eq!(r0.url, file_url(&canon_inside.join(format!("g{}/d{d:03}/f0.txt", d % 4))));
+    assert_eq!(r0.stats.entry_type, EntryType::File);
+    assert_eq!(r0.stats.size, format!("p0-{d}").len() as u64);
+
+    let r1 = res_follow[85 + d].as_ref().unwrap();
+    assert_eq!(r1.url, file_url(&canon_inside.join(format!("g{}/d{d:03}/f1.txt", d % 4))));
+    assert_eq!(r1.stats.entry_type, EntryType::File);
+    assert_eq!(r1.stats.size, format!("p1-{d}").len() as u64);
+  }
+  // In-root symlinked parent resolves to canonical g0/d000/f0.txt
+  let sym_in = res_follow[80].as_ref().unwrap();
+  assert_eq!(sym_in.url, file_url(&canon_inside.join("g0/d000/f0.txt")));
+  assert_eq!(sym_in.stats.entry_type, EntryType::File);
+
+  // Escaping parent & escaping leaf denied with redacted error (no outside path leak)
+  for &idx in &[81usize, 82usize] {
+    let err = res_follow[idx].as_ref().unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    assert!(!err.to_string().contains("outside") && !err.to_string().contains("top-secret"), "leaked: {err}");
+  }
+  assert_eq!(res_follow[83].as_ref().unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(res_follow[84].as_ref().unwrap_err().code, FsErrorCode::NotFound);
+
+  // Pass 2: follow = false (escaping leaf symlink reports Symlink with canonical parent URL)
+  let res_nofollow = fs.resolve_and_stat_batch(&urls, StatOptions { follow: false }).await.unwrap();
+  assert_eq!(res_nofollow.len(), urls.len());
+  assert_eq!(res_nofollow[81].as_ref().unwrap_err().code, FsErrorCode::InterceptDenied);
+  let leaf_sym = res_nofollow[82].as_ref().unwrap();
+  assert_eq!(leaf_sym.url, file_url(&canon_inside.join("g0/d000/escape_leaf.txt")));
+  assert_eq!(leaf_sym.stats.entry_type, EntryType::Symlink);
+  assert_eq!(res_nofollow[83].as_ref().unwrap_err().code, FsErrorCode::NotFound);
+}

@@ -1736,6 +1736,51 @@ mod glob_walk {
   }
 
   #[test]
+  fn glob_matcher_bucketed_descent_trailing_slash_utf8_and_200_pattern_workload() {
+    // 1. Anchored /** matching self and descendants without allocating on misses
+    let m_anc = GlobMatcher::try_new(&sv(&["src/**", "packages/core/**", "データ/**"])).unwrap();
+    assert!(m_anc.is_match("src") && m_anc.is_match("src/lib.rs") && m_anc.is_match("packages/core") && m_anc.is_match("packages/core/a/b.rs"));
+    assert!(m_anc.is_match("データ") && m_anc.is_match("データ/日本語.txt"));
+    assert!(!m_anc.is_match("src2") && !m_anc.is_match("src2/lib.rs") && !m_anc.is_match("packages/other/a.rs"));
+    assert!(m_anc.can_match_under("src") && m_anc.can_match_under("src/deep/sub"));
+    assert!(m_anc.can_match_under("packages") && m_anc.can_match_under("packages/core") && m_anc.can_match_under("packages/core/sub"));
+    assert!(m_anc.can_match_under("データ") && m_anc.can_match_under("データ/nested"));
+    assert!(!m_anc.can_match_under("src2") && !m_anc.can_match_under("packages/other") && !m_anc.can_match_under("other"));
+
+    // 2. Brace-with-slash descent plans & adversarial brace-with-slash anti-DoS
+    let m_bs = GlobMatcher::try_new(&sv(&["{src/a,lib/b}/**/*.rs", "pkg/{x/y,z}/file.txt"])).unwrap();
+    assert!(m_bs.can_match_under("src") && m_bs.can_match_under("src/a") && m_bs.can_match_under("src/a/deep"));
+    assert!(m_bs.can_match_under("lib") && m_bs.can_match_under("lib/b") && !m_bs.can_match_under("lib/a"));
+    assert!(m_bs.can_match_under("pkg") && m_bs.can_match_under("pkg/x") && m_bs.can_match_under("pkg/x/y") && m_bs.can_match_under("pkg/z"));
+    assert!(!m_bs.can_match_under("pkg/x/y/sub") && !m_bs.can_match_under("pkg/z/sub") && !m_bs.can_match_under("other"));
+
+    let adv_slash = format!("{}end.rs", "{a/b,c/d}".repeat(10));
+    let t0 = Instant::now();
+    let m_adv = GlobMatcher::try_new(std::slice::from_ref(&adv_slash)).unwrap();
+    assert!(m_adv.can_match_under("a"));
+    assert!(!m_adv.is_match("a/b/c/d"));
+    assert!(t0.elapsed() < Duration::from_millis(250), "brace-with-slash compile+match took {:?}", t0.elapsed());
+
+    // 3. UTF-8 anchored patterns
+    let m_utf8 = GlobMatcher::try_new(&sv(&["src/日本語/*.rs"])).unwrap();
+    assert!(m_utf8.is_match("src/日本語/テスト.rs") && !m_utf8.is_match("src/日本語/sub/テスト.rs"));
+    assert!(m_utf8.can_match_under("src") && m_utf8.can_match_under("src/日本語") && !m_utf8.can_match_under("src/英語"));
+
+    // 4. 200-pattern bucketed workload
+    let pats200: Vec<String> = (0..200).map(|i| format!("pkg{i:03}/**/*.rs")).collect();
+    let m200 = GlobMatcher::try_new(&pats200).unwrap();
+    let t1 = Instant::now();
+    for i in 0..200 {
+      let dir = format!("pkg{i:03}/src");
+      assert!(m200.can_match_under(&dir));
+      assert!(m200.is_match(&format!("{dir}/lib.rs")));
+      assert!(!m200.can_match_under(&format!("miss{i:03}/src")));
+      assert!(!m200.is_match(&format!("miss{i:03}/src/lib.rs")));
+    }
+    assert!(t1.elapsed() < Duration::from_millis(250), "200-pattern bucketed check took {:?}", t1.elapsed());
+  }
+
+  #[test]
   fn glob_matcher_globstar_at_start_of_brace_alternatives() {
     check_matcher(&["{**/foo.rs,bar.rs}"], &["foo.rs", "a/foo.rs", "a/b/foo.rs", "/a/b/foo.rs", "bar.rs"], &["a/bar.rs", "xfoo.rs", "a/xfoo.rs", "foo.rs/extra"]);
     check_matcher(&["src/{**/a.rs,b.rs}"], &["src/a.rs", "src/x/a.rs", "src/x/y/a.rs", "src/b.rs"], &["a.rs", "src/x/b.rs", "other/a.rs", "src/xa.rs"]);
@@ -1769,7 +1814,8 @@ mod glob_walk {
   fn env_parser_loader_and_security_invariants() {
     use cordis_fs::env::{
       EnvConfig, EnvError, EnvMap, EnvParseDiagnosticKind, FileReader, expand_env, is_sensitive_key, load_env_from_files, load_env_with_config, loader, parse_dotenv_with_diagnostics,
-      parser::MAX_EXPANDED_VALUE_BYTES, try_resolve_env_files,
+      parser::{MAX_EXPANDED_VALUE_BYTES, MAX_EXPANSION_DEPTH},
+      try_resolve_env_files,
     };
     use std::collections::BTreeMap;
 
@@ -1835,15 +1881,40 @@ mod glob_walk {
     assert!(!pref_loaded.sources.contains_key("UNRELATED"));
     assert!(!pref_loaded.file_keys.iter().any(|k| !k.starts_with("CORDIS_")));
 
-    // 5. Expansion DoS bounds: cycles, deep chains, and exponential blowup stay capped
+    // 5. Expansion DoS bounds & inline brace matching: cycles, deep chains, exponential blowup, malformed/nested braces
     let cycle = vec![("A".into(), "$B".into()), ("B".into(), "$A".into())];
     assert_eq!(expand_env(&cycle, &BTreeMap::new()).get("A").map(String::as_str), Some(""));
+    let mut chain = Vec::new();
+    for i in 0..=(MAX_EXPANSION_DEPTH + 10) {
+      chain.push((format!("V{i}"), format!("${{V{}}}", i + 1)));
+    }
+    chain.push((format!("V{}", MAX_EXPANSION_DEPTH + 11), "leaf".into()));
+    assert_eq!(expand_env(&chain, &BTreeMap::new()).get("V0").map(String::as_str), Some(""));
     let mut bomb = vec![("V0".into(), "x".repeat(1024))];
     for i in 1..=25 {
       bomb.push((format!("V{i}"), format!("${{V{p}}}${{V{p}}}", p = i - 1)));
     }
     let expanded_bomb = expand_env(&bomb, &BTreeMap::new());
     assert!(expanded_bomb["V25"].len() <= MAX_EXPANDED_VALUE_BYTES);
+    let braces = vec![
+      ("SET".into(), "val".into()),
+      ("EMPTY".into(), "".into()),
+      ("UNCLOSED".into(), "${SET".into()),
+      ("NESTED_UNCLOSED".into(), "${outer${SET}".into()),
+      ("NESTED_DEFAULT".into(), "${UNSET:-${EMPTY:-fallback}}".into()),
+      ("PLUS_SET".into(), "${SET:+alt}".into()),
+      ("PLUS_EMPTY".into(), "${EMPTY:+alt}".into()),
+      ("DASH_EMPTY".into(), "${EMPTY-def}".into()),
+      ("ESC".into(), r"\${SET} $SET".into()),
+    ];
+    let braced_out = expand_env(&braces, &BTreeMap::new());
+    assert_eq!(braced_out.get("UNCLOSED").map(String::as_str), Some("${SET"));
+    assert_eq!(braced_out.get("NESTED_UNCLOSED").map(String::as_str), Some("${outerval"));
+    assert_eq!(braced_out.get("NESTED_DEFAULT").map(String::as_str), Some("fallback"));
+    assert_eq!(braced_out.get("PLUS_SET").map(String::as_str), Some("alt"));
+    assert_eq!(braced_out.get("PLUS_EMPTY").map(String::as_str), Some(""));
+    assert_eq!(braced_out.get("DASH_EMPTY").map(String::as_str), Some(""));
+    assert_eq!(braced_out.get("ESC").map(String::as_str), Some("${SET} val"));
     // Empty parsed short-circuit preserves process_env
     assert_eq!(expand_env(&[], &penv), penv);
   }
@@ -3195,5 +3266,43 @@ mod memory {
     assert_eq!(fs.read_bytes("stream.bin", None).await.unwrap().len(), 85);
     // Total committed is now 8 (base) + 4 (ok.bin) + 3 (ok_link) + 85 (stream.bin) = 100
     assert_err(fs.write_file("extra.txt", vec![b'x'; 1], WriteOptions::default()).await, FsErrorCode::Unknown);
+  }
+
+  #[tokio::test]
+  async fn memory_fs_walk_and_glob_bucketed_exclusions_long_paths_and_200_patterns() {
+    use cordis_fs::WalkOptions;
+    use futures_util::StreamExt as _;
+    let (fs, mem) = mem_fs();
+    let long_seg = "d".repeat(140);
+    let long_dir = format!("{long_seg}/{long_seg}"); // 281 bytes (> 255-byte stack buffer)
+    let mut root = BTreeMap::new();
+    root.insert("dist/bundle.js".to_owned(), MemoryTree::text("js"));
+    root.insert("build/rel/app.bin".to_owned(), MemoryTree::text("bin"));
+    root.insert("out/gen.txt".to_owned(), MemoryTree::text("gen"));
+    root.insert("tmp/cache.txt".to_owned(), MemoryTree::text("tmp"));
+    root.insert("src/a/keep.rs".to_owned(), MemoryTree::text("rs"));
+    root.insert("lib/b/mod.rs".to_owned(), MemoryTree::text("rs"));
+    root.insert("src/日本語/テスト.rs".to_owned(), MemoryTree::text("utf8"));
+    root.insert(format!("{long_dir}/skip.txt"), MemoryTree::text("skip"));
+    for i in 0..200 {
+      root.insert(format!("pkg{i:03}/src/lib.rs"), MemoryTree::text("ok"));
+    }
+    mem.populate("memory:///", &root).unwrap();
+
+    // 1. Walk with trailing-slash literal, wildcard, brace, and >255-byte trailing-slash exclusions
+    let mut excludes: Vec<String> = (10..200).map(|i| format!("pkg{i:03}/")).collect();
+    excludes.extend(["dist/".to_owned(), "build/*/".to_owned(), "{out/,tmp/}".to_owned(), format!("{long_seg}/*/")]);
+    let walked: Vec<String> = fs.walk("memory:///", WalkOptions { include_dirs: false, exclude: excludes, ..Default::default() }).map(|r| r.unwrap().relative_path).collect().await;
+    assert!(!walked.iter().any(|p| p.starts_with("dist/") || p.starts_with("build/") || p.starts_with("out/") || p.starts_with("tmp/") || p.starts_with(&long_dir)));
+    assert!(walked.contains(&"src/a/keep.rs".to_owned()) && walked.contains(&"lib/b/mod.rs".to_owned()) && walked.contains(&"src/日本語/テスト.rs".to_owned()));
+    assert_eq!(walked.iter().filter(|p| p.starts_with("pkg")).count(), 10);
+
+    // 2. Glob with brace-with-slash, UTF-8, and 200-pattern anchored /** list
+    let mut pats: Vec<String> = (0..5).map(|i| format!("pkg{i:03}/**")).collect();
+    pats.extend(["{src/a,lib/b}/**/*.rs".to_owned(), "src/日本語/*.rs".to_owned()]);
+    let globbed: Vec<String> = fs.glob("memory:///", &pats, WalkOptions { include_dirs: false, ..Default::default() }).map(|r| r.unwrap().relative_path).collect().await;
+    assert_eq!(globbed.len(), 8);
+    assert!(globbed.contains(&"src/a/keep.rs".to_owned()) && globbed.contains(&"lib/b/mod.rs".to_owned()) && globbed.contains(&"src/日本語/テスト.rs".to_owned()));
+    assert_eq!(globbed.iter().filter(|p| p.starts_with("pkg")).count(), 5);
   }
 }

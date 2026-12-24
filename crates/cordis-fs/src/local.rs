@@ -344,6 +344,7 @@ mod imp {
   const READ_BATCH_CHUNKS: usize = 4;
   const MAX_LINKS: usize = 40;
   const ROOT_CACHE_MAX: usize = 256;
+  const BATCH_PAR_CACHE_MAX: usize = 64;
   const READDIR_BATCH: usize = 256;
 
   #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1770,7 +1771,7 @@ mod imp {
       Box::pin(async move {
         spawn_fs(move || {
           let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &url, Op::Other, false)));
-          resolve_and_stat_with_root(&url, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow)
+          resolve_and_stat_with_root(&url, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, None)
         })
         .await
       })
@@ -1784,7 +1785,8 @@ mod imp {
         let (len, follow) = (urls.len(), opts.follow);
         spawn_fs(move || {
           let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &urls[0], Op::Other, false)));
-          Ok(urls.iter().map(|u| resolve_and_stat_with_root(u, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow)).collect())
+          let mut par_cache = (cfg!(target_os = "linux") && matches!(opened, Some((_, Ok(ConfinedRoot::Dir(_)))))).then(|| LruCache::with_capacity(BATCH_PAR_CACHE_MAX));
+          Ok(urls.iter().map(|u| resolve_and_stat_with_root(u, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, par_cache.as_mut())).collect())
         })
         .await
         .unwrap_or_else(|e| vec![Err(e); len])
@@ -1792,7 +1794,9 @@ mod imp {
     }
   }
 
-  fn resolve_and_stat_with_root(url: &Url, opened: Option<(&Path, Result<&ConfinedRoot, &FsError>)>, follow: bool) -> FsResult<ResolveAndStatResult> {
+  fn resolve_and_stat_with_root(
+    url: &Url, opened: Option<(&Path, Result<&ConfinedRoot, &FsError>)>, follow: bool, par_cache: Option<&mut LruCache<PathBuf, CapDir>>,
+  ) -> FsResult<ResolveAndStatResult> {
     let (p, t) = to_path(url)?;
     let (e, fl) = (to_entry(&p), follow || t);
     let Some((rp, res)) = opened else {
@@ -1815,7 +1819,7 @@ mod imp {
         Ok(ResolveAndStatResult { stats: cap_to_stats(&m), url: canonical })
       }
       Ok(ConfinedRoot::Dir(vd)) => {
-        if let Some(fast) = try_fast_resolve_and_stat(vd, &rel, fl, t, url)? {
+        if let Some(fast) = try_fast_resolve_and_stat(vd, &rel, fl, t, url, par_cache)? {
           return Ok(fast);
         }
         let (target_rel, canonical, leaf_meta) = if !fl && !rel.as_os_str().is_empty() {
@@ -1837,7 +1841,7 @@ mod imp {
       }
     }
   }
-  fn try_fast_resolve_and_stat(vd: &ConfinedDir, rel: &Path, fl: bool, t: bool, url: &Url) -> FsResult<Option<ResolveAndStatResult>> {
+  fn try_fast_resolve_and_stat(vd: &ConfinedDir, rel: &Path, fl: bool, t: bool, url: &Url, mut par_cache: Option<&mut LruCache<PathBuf, CapDir>>) -> FsResult<Option<ResolveAndStatResult>> {
     if rel.as_os_str().is_empty() {
       let canonical = path_to_url(&vd.canon_root, false, url)?;
       let stats = cap_to_stats(&vd.dir.dir_metadata().map_err(|err| map_conf_err(err, &canonical, Op::Other))?);
@@ -1853,15 +1857,26 @@ mod imp {
       Some(par) => {
         use std::os::fd::{AsFd as _, AsRawFd as _};
         let Some(leaf) = rel.file_name() else { return Ok(None) };
-        let Ok(par_dir) = vd.dir.open_dir(par) else { return Ok(None) };
-        let expected_par = vd.canon_root.join(par);
-        if std::fs::read_link(format!("/proc/self/fd/{}", par_dir.as_fd().as_raw_fd())).ok().as_deref() != Some(expected_par.as_path()) {
-          return Ok(None);
+        if let Some(par_dir) = par_cache.as_deref_mut().and_then(|c| c.get(par)) {
+          par_dir.symlink_metadata(leaf).ok()
+        } else {
+          let Ok(par_dir) = vd.dir.open_dir(par) else { return Ok(None) };
+          let expected_par = vd.canon_root.join(par);
+          if std::fs::read_link(format!("/proc/self/fd/{}", par_dir.as_fd().as_raw_fd())).ok().as_deref() != Some(expected_par.as_path()) {
+            return Ok(None);
+          }
+          let meta = par_dir.symlink_metadata(leaf).ok();
+          if let Some(cache) = par_cache {
+            cache.insert(par.to_path_buf(), par_dir);
+          }
+          meta
         }
-        par_dir.symlink_metadata(leaf).ok()
       }
       #[cfg(not(target_os = "linux"))]
-      Some(_) => return Ok(None),
+      Some(_) => {
+        let _ = par_cache;
+        return Ok(None);
+      }
     };
     let Some(m) = meta else { return Ok(None) };
     if m.file_type().is_symlink() && fl {
