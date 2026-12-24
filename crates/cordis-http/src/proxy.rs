@@ -20,6 +20,7 @@ pub struct ResolvedProxy {
   pub port: u16,
   pub authorization: Option<String>,
   pub sanitized_url: String,
+  auth_digest: Option<[u8; 32]>,
 }
 impl fmt::Debug for ResolvedProxy {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -50,16 +51,18 @@ impl ResolvedProxy {
     } else {
       None
     };
+    let auth_digest = authorization.as_deref().map(|a| *cordis_integrity::blake3_hash(a.as_bytes()).as_bytes());
     Ok(Self {
       is_https,
       host: normalize_hostname(raw_host),
       port: parsed.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }),
       authorization,
       sanitized_url: sanitize_parsed_url(&parsed),
+      auth_digest,
     })
   }
   pub fn auth_digest(&self) -> Option<[u8; 32]> {
-    self.authorization.as_deref().map(|a| *cordis_integrity::blake3_hash(a.as_bytes()).as_bytes())
+    self.auth_digest
   }
 }
 

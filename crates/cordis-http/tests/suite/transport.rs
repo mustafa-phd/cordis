@@ -3380,4 +3380,94 @@ mod hardening_and_perf {
     assert_eq!(out, "builder-ua|Basic YWxpY2U6c2VjcmV0");
     ctx.fiber().dispose().await.unwrap();
   });
+
+  http_test!(varying_connect_timeouts_across_128_values_reuse_single_keep_alive_connection, {
+    use cordis_http::{FetchInit, HttpTransport, NtexHttpTransport, NtexTransportConfig};
+    use url::Url;
+    let srv = spawn_keep_alive_server("ka-timeout-ok").await;
+    let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+    let url = Url::parse(&srv.url_for("/reuse")).unwrap();
+    for i in 0..128u64 {
+      let init = FetchInit { method: "GET".into(), keep_alive: Some(true), connect_timeout: Some(1_000 + i), headers_timeout: Some(5_000), ..FetchInit::default() };
+      let body = fetch_text(&transport, url.clone(), init).await;
+      assert_eq!(body, "ka-timeout-ok");
+    }
+    assert_eq!(srv.total_reqs.load(Ordering::SeqCst), 128);
+    assert_eq!(srv.accepted_conns(), 1, "128 distinct connect_timeout values against one host must reuse 1 TCP connection");
+    transport.close();
+  });
+
+  http_test!(dynamic_connect_timeout_enforces_exact_cold_timeout_preserves_warm_slow_headers_and_cleans_up_on_abort, {
+    use cordis_http::{AbortController, HttpConfig, HttpErrorCode, RequestConfig};
+    use std::time::Instant;
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::Notify;
+
+    let slow_received = Arc::new(Notify::new());
+    let slow_release = Arc::new(Notify::new());
+    let (slow_rx_s, slow_rel_s) = (Arc::clone(&slow_received), Arc::clone(&slow_release));
+    let server = spawn_raw_server(move |mut sock| {
+      let (slow_rx, slow_rel) = (Arc::clone(&slow_rx_s), Arc::clone(&slow_rel_s));
+      async move {
+        let mut leftover = Vec::new();
+        while let Some((req_line, _headers, _body)) = read_http_request(&mut sock, &mut leftover).await {
+          if req_line.contains("/warm") {
+            let _ = write_http_ok(&mut sock, b"warm", true).await;
+          } else if req_line.contains("/slow") {
+            slow_rx.notify_one();
+            slow_rel.notified().await;
+            let _ = write_http_ok(&mut sock, b"slow-ok", true).await;
+          } else if req_line.contains("/stall") {
+            std::future::pending::<()>().await;
+          } else {
+            let _ = write_http_ok(&mut sock, b"ok", true).await;
+          }
+          let _ = sock.flush().await;
+        }
+      }
+    })
+    .await;
+    let (ctx, http) = single_worker_http(HttpConfig::default());
+    // 1. Warm the keep-alive connection.
+    assert_eq!(http.get(server.url_for("/warm")).connect_timeout(500).headers_timeout(5_000).send().await.unwrap().text().await.unwrap(), "warm");
+    assert_eq!(server.accepted_conns(), 1);
+    // 2. Warm keep-alive request with short connect_timeout (40ms) < headers_timeout (5000ms)
+    //    must succeed even when headers arrive well after 40ms.
+    let slow_fut = http.get(server.url_for("/slow")).connect_timeout(40).headers_timeout(5_000).send();
+    tokio::pin!(slow_fut);
+    tokio::select! {
+      res = &mut slow_fut => panic!("slow request completed before server received it: {res:?}"),
+      () = slow_received.notified() => {}
+    }
+    let canary_err = tokio::select! {
+      res = &mut slow_fut => panic!("connect_timeout prematurely aborted warm slow headers: {res:?}"),
+      res = timed(http.get(server.url_for("/stall")).connect_timeout(1_000).headers_timeout(80).send(), "canary headers_timeout must fire") => res.unwrap_err(),
+    };
+    assert_timeout(&canary_err, 80);
+    slow_release.notify_one();
+    assert_eq!(slow_fut.await.unwrap().text().await.unwrap(), "slow-ok");
+    // 3. Cold connect timeout enforces exact per-request connect_timeout across distinct values
+    //    and cleans up worker-local deadlines when a request is aborted.
+    #[cfg(feature = "tls")]
+    {
+      let stalled_tls = spawn_raw_server(|sock| async move {
+        let _keep = sock;
+        std::future::pending::<()>().await;
+      })
+      .await;
+      let https_url = format!("https://127.0.0.1:{}/stall-tls", stalled_tls.port());
+      let ctrl = AbortController::new();
+      let aborted_fut = http.request(&https_url, RequestConfig::new().connect_timeout(30).headers_timeout(5_000).signal(ctrl.signal()));
+      ctrl.abort_with_reason("cancel-before-connect-timeout");
+      let abort_err = aborted_fut.await.expect_err("aborted connect must fail with Aborted");
+      assert_err_code(&abort_err, HttpErrorCode::Aborted);
+      for ms in [60u64, 110u64] {
+        let start = Instant::now();
+        let err = timed(http.request(&https_url, RequestConfig::new().connect_timeout(ms).headers_timeout(5_000)), "cold connect_timeout must fire").await.unwrap_err();
+        assert_timeout(&err, ms);
+        assert!(start.elapsed() < Duration::from_secs(2), "cold connect_timeout={ms}ms took too long: {:?}", start.elapsed());
+      }
+    }
+    ctx.fiber().dispose().await.unwrap();
+  });
 }

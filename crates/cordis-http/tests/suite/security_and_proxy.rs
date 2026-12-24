@@ -81,8 +81,80 @@ mod ssrf_and_security {
     assert_eq!(fetch_text(&transport, url_b, direct_fetch_init(Some(vec![srv_b.addr()]), false, false, None)).await, "srv-b");
     assert_eq!(srv_b.accepted_conns(), 1);
     assert_eq!(fetch_text(&transport, url_a, direct_fetch_init(Some(vec![srv_a.addr()]), false, false, None)).await, "srv-a");
-    assert_eq!(srv_a.accepted_conns(), 2, "distinct pinned (ip, port) targets enforce pool_limit LRU eviction");
+    assert_eq!(srv_a.accepted_conns(), 1, "distinct pinned (ip, port) targets share one pooled Client and reuse keep-alive connections without LRU thrashing");
     transport.close();
+  });
+
+  http_test!(high_fd ssrf_pinned_128_distinct_listeners_reuse_keep_alive_with_default_pool_limit, {
+    const HOST_COUNT: usize = 128;
+    let mut servers = Vec::with_capacity(HOST_COUNT);
+    for i in 0..HOST_COUNT {
+      let body: &'static str = Box::leak(format!("ssrf128-{i}").into_boxed_str());
+      servers.push(spawn_keep_alive_server(body).await);
+    }
+    let dns_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 256, ttl: Duration::from_secs(60) }, |host, _| {
+      if host.ends_with(".ssrf128.cordis.test") { Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]) } else { Err(format!("unexpected host: {host}")) }
+    });
+    // Default pool_limit is 64 (< 128 listeners); all 128 SSRF-pinned hosts must share one pooled Client.
+    let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).dns_cache(dns_cache)).unwrap();
+    for round in 1..=2 {
+      for (i, srv) in servers.iter().enumerate() {
+        let url = Url::parse(&format!("http://host-{i}.ssrf128.cordis.test:{}/ping", srv.addr().port())).unwrap();
+        let body = fetch_text(&transport, url, direct_fetch_init(None, true, true, Some(true))).await;
+        assert_eq!(body, format!("ssrf128-{i}"));
+        assert_eq!(srv.total_reqs.load(Ordering::SeqCst), round);
+      }
+    }
+    let total_accepts: usize = servers.iter().map(KeepAliveServer::accepted_conns).sum();
+    assert_eq!(total_accepts, HOST_COUNT, "128 SSRF-pinned listeners with default pool_limit=64 must reuse connections across rounds without pool thrashing");
+    transport.close();
+  });
+
+  http_test!(upgrade_101_and_connection_upgrade_do_not_evict_other_hosts_in_shared_pool, {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let healthy_srv = spawn_keep_alive_server("healthy-ok").await;
+    let upgrade_srv = spawn_raw_server(|mut sock| async move {
+      let mut leftover = Vec::new();
+      while let Some((req_line, _headers, _body)) = read_http_request(&mut sock, &mut leftover).await {
+        if req_line.contains("/ws") {
+          let _ = sock.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await;
+          let _ = sock.flush().await;
+          let mut drain = [0u8; 64];
+          let _ = sock.read(&mut drain).await;
+          break;
+        } else if req_line.contains("/upgrade-200") {
+          let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nConnection: keep-alive, upgrade\r\nUpgrade: h2c\r\nContent-Length: 2\r\n\r\nok").await;
+          let _ = sock.flush().await;
+        } else {
+          let _ = write_http_ok(&mut sock, b"after-upgrade", true).await;
+          let _ = sock.flush().await;
+        }
+      }
+    })
+    .await;
+    let (ctx, http) = single_worker_http(HttpConfig::default());
+    // 1. Warm a keep-alive connection to healthy_srv.
+    assert_eq!(get_text(&http, &healthy_srv.url_for("/warm")).await, "healthy-ok");
+    assert_eq!(healthy_srv.accepted_conns(), 1);
+    // 2. Receive 101 Switching Protocols on upgrade_srv; its socket must not be reused,
+    //    and healthy_srv's warm socket in the shared Client must NOT be evicted.
+    let r101 = http.get(upgrade_srv.url_for("/ws")).send().await.unwrap();
+    assert_eq!(r101.status, 101);
+    drop(r101);
+    assert_eq!(upgrade_srv.accepted_conns(), 1);
+    assert_eq!(get_text(&http, &upgrade_srv.url_for("/after")).await, "after-upgrade");
+    assert_eq!(upgrade_srv.accepted_conns(), 2, "101 Switching Protocols socket must never be pooled");
+    assert_eq!(get_text(&http, &healthy_srv.url_for("/still-warm-1")).await, "healthy-ok");
+    assert_eq!(healthy_srv.accepted_conns(), 1, "101 upgrade on one host must not evict healthy pooled connections for other hosts");
+    // 3. Receive 200 OK with Connection: keep-alive, upgrade on upgrade_srv; its socket must not be reused,
+    //    and healthy_srv's warm socket must STILL remain intact.
+    assert_eq!(get_text(&http, &upgrade_srv.url_for("/upgrade-200")).await, "ok");
+    assert_eq!(upgrade_srv.accepted_conns(), 2);
+    assert_eq!(get_text(&http, &upgrade_srv.url_for("/after")).await, "after-upgrade");
+    assert_eq!(upgrade_srv.accepted_conns(), 3, "Connection: upgrade socket must never be pooled");
+    assert_eq!(get_text(&http, &healthy_srv.url_for("/still-warm-2")).await, "healthy-ok");
+    assert_eq!(healthy_srv.accepted_conns(), 1, "Connection: upgrade on one host must not evict healthy pooled connections for other hosts");
+    ctx.fiber().dispose().await.unwrap();
   });
 
   http_test!(colocated_backends_same_ip_different_ports_never_cross_route_or_leak, {
@@ -2646,6 +2718,67 @@ mod proxy {
       assert_eq!(captured.len(), 1);
       assert!(captured[0].0.starts_with(&format!("CONNECT localhost:{} HTTP/1.1", tls_origin.port())));
       assert!(captured[0].1.as_deref().is_some_and(|v| v.starts_with("Basic ")));
+    }
+    ctx.fiber().dispose().await.unwrap();
+  });
+
+  #[test]
+  fn resolved_proxy_precomputes_auth_digest_consistently() {
+    let no_auth = cordis_http::ResolvedProxy::from_url("http://proxy.example:8080").unwrap();
+    assert_eq!(no_auth.auth_digest(), None);
+    let auth_a1 = cordis_http::ResolvedProxy::from_url("https://alice:secret@proxy.example:8443").unwrap();
+    let auth_a2 = cordis_http::ResolvedProxy::from_url("https://alice:secret@proxy.example:8443").unwrap();
+    let auth_b = cordis_http::ResolvedProxy::from_url("https://bob:secret@proxy.example:8443").unwrap();
+    let d_a1 = auth_a1.auth_digest().expect("authenticated proxy must have precomputed auth_digest");
+    assert_eq!(Some(d_a1), auth_a1.auth_digest(), "repeated auth_digest() calls must return identical precomputed digest");
+    assert_eq!(Some(d_a1), auth_a2.auth_digest(), "identical credentials must produce identical auth_digest");
+    assert_ne!(Some(d_a1), auth_b.auth_digest(), "distinct credentials must produce distinct auth_digest");
+  }
+
+  #[cfg(feature = "tls")]
+  http_test!(https_proxy_reuses_prebuilt_http11_tls_config_across_repeated_connects, {
+    use crate::common::tls_pki::{build_default_tls_server_config, spawn_tls_raw_server, test_tls_config};
+    use std::io::{Read, Write};
+
+    let plain_origin = spawn_keep_alive_server("via-prebuilt-tls").await;
+    let alpn_seen = Arc::new(std::sync::Mutex::new(Vec::<Option<Vec<u8>>>::new()));
+    let alpn_seen_srv = Arc::clone(&alpn_seen);
+    let mut srv_cfg = (*build_default_tls_server_config()).clone();
+    srv_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let tls_fwd_proxy = spawn_tls_raw_server(Arc::new(srv_cfg), move |stream| {
+      let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
+      while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut tmp) {
+          Ok(0) | Err(_) => return,
+          Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+      }
+      alpn_seen_srv.lock().unwrap().push(stream.conn.alpn_protocol().map(<[u8]>::to_vec));
+      let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+      let (req_line, headers) = parse_header_map(&String::from_utf8_lossy(&buf[..head_end]));
+      assert!(headers.get("proxy-authorization").is_some_and(|v| v.starts_with("Basic ")));
+      let target = req_line.split_whitespace().nth(1).unwrap_or("");
+      let url = Url::parse(target).unwrap();
+      let mut up = std::net::TcpStream::connect((url.host_str().unwrap(), url.port_or_known_default().unwrap())).unwrap();
+      let req = format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", url.path());
+      up.write_all(req.as_bytes()).unwrap();
+      let mut raw = Vec::new();
+      up.read_to_end(&mut raw).unwrap();
+      let _ = (stream.write_all(&raw), stream.flush());
+    })
+    .await;
+    let proxy_url = format!("https://alice:secret@localhost:{}", tls_fwd_proxy.port());
+    let (ctx, http) = single_worker_http(HttpConfig { keep_alive: Some(false), ..HttpConfig::default() }.with_proxy(ProxyConfig::http(&proxy_url)));
+    // Issue multiple keep_alive=false requests so ProxyBase::wrap_io executes multiple fresh TLS handshakes
+    // against the shared prebuilt HTTP/1.1 TLS config.
+    for i in 0..4 {
+      let body = http.get(plain_origin.url_for(&format!("/req/{i}"))).tls(test_tls_config()).send().await.expect("HTTPS proxy request must succeed").text().await.unwrap();
+      assert_eq!(body, "via-prebuilt-tls");
+    }
+    {
+      let negotiated = alpn_seen.lock().unwrap();
+      assert_eq!(negotiated.len(), 4);
+      assert!(negotiated.iter().all(|p| p.as_deref() == Some(b"http/1.1".as_slice())), "HTTPS proxy must negotiate http/1.1 ALPN on every connect: {negotiated:?}");
     }
     ctx.fiber().dispose().await.unwrap();
   });
