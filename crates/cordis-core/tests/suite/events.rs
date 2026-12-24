@@ -1,0 +1,1340 @@
+use crate::common::{Counter, EventLog, Flag, Gate, async_disposer, dispose_timeout_opts, mount, mount_with, noop_component, postcard_roundtrip, provide_typed_component, strings, sync_component};
+use crate::define_event;
+use cordis_core::{
+  AbortController, AggregateError, AsyncCascadeMode, Component, Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, FiberOptions, FiberState, Inject, Scope, Service, SyncMode,
+};
+use std::sync::{Arc, Barrier as StdBarrier, Mutex};
+use std::thread;
+
+// ---------------------------------------------------------------------------
+// Core dispatch, modes, and errors
+// ---------------------------------------------------------------------------
+
+define_event!(NumEvent, "test/num", SyncMode, i32);
+
+#[tokio::test]
+async fn on_prepend_once_and_bucket_cleanup() {
+  let root = Context::new();
+  let order = EventLog::new();
+
+  let listen = |name: &'static str, prepend: bool| {
+    let o = order.clone();
+    root
+      .on::<NumEvent, _>(
+        move |_| {
+          o.push(name);
+          Ok(())
+        },
+        EventOptions { prepend, global: false },
+      )
+      .unwrap()
+  };
+
+  let (d_a, d_b, d_c, d_d) = (listen("a", false), listen("b", true), listen("c", false), listen("d", true));
+
+  root.emit::<NumEvent>(&0).unwrap();
+  assert_eq!(order.take(), vec!["d", "b", "a", "c"]);
+
+  d_b.dispose_sync().unwrap();
+  root.emit::<NumEvent>(&0).unwrap();
+  assert_eq!(order.take(), vec!["d", "a", "c"]);
+
+  d_a.dispose_sync().unwrap();
+  d_c.dispose_sync().unwrap();
+  assert!(root.events().has_hooks(NumEvent::NAME));
+  d_d.dispose_sync().unwrap();
+  assert!(!root.events().has_hooks(NumEvent::NAME));
+}
+
+#[tokio::test]
+async fn once_runs_once_under_recursion_and_concurrent_bail_async() {
+  let root = Context::new();
+  let nested = Flag::new();
+  let root_clone = root.clone();
+  root
+    .on::<NumEvent, _>(
+      move |v| {
+        if !nested.swap(true) {
+          root_clone.emit::<NumEvent>(v).unwrap();
+        }
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let count = Counter::new();
+  let c = count.clone();
+  root
+    .once::<NumEvent, _>(
+      move |_| {
+        c.inc();
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  root.emit::<NumEvent>(&1).unwrap();
+  assert_eq!(count.get(), 1);
+}
+
+#[tokio::test]
+async fn emit_collects_aggregate_error_and_skips_removed_listeners() {
+  let root = Context::new();
+  let calls = Counter::new();
+  let disp_holder: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
+
+  let dh = Arc::clone(&disp_holder);
+  root
+    .on::<NumEvent, _>(
+      move |_| {
+        if let Some(d) = dh.lock().unwrap().take() {
+          d.dispose_sync().unwrap();
+        }
+        Err(CoreError::custom("first failed"))
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let removed_called = Flag::new();
+  let rc = removed_called.clone();
+  let d_removed = root
+    .on::<NumEvent, _>(
+      move |_| {
+        rc.set();
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  *disp_holder.lock().unwrap() = Some(d_removed);
+
+  let c = calls.clone();
+  root
+    .on::<NumEvent, _>(
+      move |_| {
+        c.inc();
+        Err(CoreError::custom("third failed"))
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let agg = root.emit::<NumEvent>(&0).unwrap_err();
+  assert!(!removed_called.get());
+  assert_eq!(calls.get(), 1);
+  assert_eq!(agg.errors, vec!["first failed", "third failed"]);
+}
+
+#[tokio::test]
+async fn fiber_event_auto_cleanup() {
+  let root = Context::new();
+  let hits = Counter::new();
+  let h = hits.clone();
+  let child = mount(
+    &root,
+    sync_component("auto-cleanup", move |ctx| {
+      let h = h.clone();
+      ctx.on::<NumEvent, _>(
+        move |_| {
+          h.inc();
+          Ok(())
+        },
+        EventOptions::default(),
+      )?;
+      Ok(())
+    }),
+  )
+  .await;
+
+  root.emit::<NumEvent>(&1).unwrap();
+  assert_eq!(hits.get(), 1);
+
+  child.dispose().await.unwrap();
+  root.emit::<NumEvent>(&2).unwrap();
+  assert_eq!(hits.get(), 1);
+}
+
+#[tokio::test]
+async fn name_collision_with_incompatible_modes_returns_error() {
+  define_event!(SyncShared, "collision/shared", SyncMode, ());
+  define_event!(AsyncCascadeShared, "collision/shared", AsyncCascadeMode, ());
+
+  let ctx = Context::new();
+  ctx.on::<SyncShared, _>(|_| Ok(()), EventOptions::default()).unwrap();
+  let err = ctx.events().cascade_async::<AsyncCascadeShared, _>(Arc::new(()), || Box::pin(async { Ok(()) })).await.unwrap_err();
+  assert!(err.to_string().contains("incompatible"));
+}
+
+#[tokio::test]
+async fn aggregate_error_display_lists_all_listener_causes_and_preserves_serde() {
+  let agg = AggregateError::new("demo", vec!["a failed".into(), "b failed".into()]);
+  assert_eq!(agg.to_string(), "one or more listeners of event \"demo\" failed:\n  - a failed\n  - b failed");
+  assert_eq!(CoreError::from(agg.clone()).to_string(), agg.to_string());
+  assert_eq!(AggregateError::new("demo", vec![]).to_string(), "one or more listeners of event \"demo\" failed");
+
+  postcard_roundtrip(&agg);
+  postcard_roundtrip(&CoreError::from(agg));
+
+  let ctx = Context::new();
+  ctx.on::<NumEvent, _>(|_| Err(CoreError::custom("sync cause 1")), EventOptions::default()).unwrap();
+  ctx.on::<NumEvent, _>(|_| Err(CoreError::custom("sync cause 2")), EventOptions::default()).unwrap();
+  let sync_msg = ctx.emit::<NumEvent>(&1).unwrap_err().to_string();
+  for expected in [NumEvent::NAME, "sync cause 1", "sync cause 2"] {
+    assert!(sync_msg.contains(expected), "got: {sync_msg}");
+  }
+}
+
+#[tokio::test]
+async fn event_downcast_failures_include_event_name_role_and_expected_type() {
+  define_event!(SyncIntPayload, "mismatch/sync-payload", SyncMode, i32);
+  define_event!(SyncStrPayload, "mismatch/sync-payload", SyncMode, String);
+  define_event!(SyncBailIntOut, "mismatch/bail-sync", SyncMode, (), Option<i32>);
+  define_event!(SyncBailStrOut, "mismatch/bail-sync", SyncMode, (), Option<String>);
+  define_event!(AsyncCascadeIntPayload, "mismatch/cascade-async-payload", AsyncCascadeMode, i32);
+  define_event!(AsyncCascadeStrPayload, "mismatch/cascade-async-payload", AsyncCascadeMode, String);
+  define_event!(AsyncCascadeIntOut, "mismatch/cascade-async-output", AsyncCascadeMode, (), i32);
+  define_event!(AsyncCascadeStrOut, "mismatch/cascade-async-output", AsyncCascadeMode, (), String);
+
+  let assert_diag = |msg: &str, name: &str, role: &str, expected_type: &str| {
+    assert!(msg.contains(name), "missing event name {name:?} in: {msg}");
+    assert!(msg.contains(role), "missing role {role:?} in: {msg}");
+    assert!(msg.contains(expected_type), "missing type {expected_type:?} in: {msg}");
+  };
+
+  let ctx = Context::new();
+  ctx.on::<SyncIntPayload, _>(|_| Ok(()), EventOptions::default()).unwrap();
+  assert_diag(&ctx.emit::<SyncStrPayload>(&"bad".into()).unwrap_err().to_string(), SyncIntPayload::NAME, "payload", std::any::type_name::<i32>());
+
+  let ctx = Context::new();
+  ctx.events().on_cascade_async::<AsyncCascadeIntPayload, _>(|_, next| next(), EventOptions::default()).unwrap();
+  assert_diag(
+    &ctx.events().cascade_async::<AsyncCascadeStrPayload, _>(Arc::new("bad".into()), || Box::pin(async { Ok(()) })).await.unwrap_err().to_string(),
+    AsyncCascadeIntPayload::NAME,
+    "payload",
+    std::any::type_name::<i32>(),
+  );
+
+  let ctx = Context::new();
+  ctx.events().on_cascade_async::<AsyncCascadeIntOut, _>(|_, next| next(), EventOptions::default()).unwrap();
+  assert_diag(
+    &ctx.events().cascade_async::<AsyncCascadeStrOut, _>(Arc::new(()), || Box::pin(async { Ok("wrong".into()) })).await.unwrap_err().to_string(),
+    AsyncCascadeIntOut::NAME,
+    "cascade output",
+    std::any::type_name::<i32>(),
+  );
+
+  let ctx = Context::new();
+  ctx.on::<SyncBailIntOut, _>(|_| Ok(Some(7)), EventOptions::default()).unwrap();
+  assert_diag(&ctx.events().bail::<SyncBailStrOut, String>(&()).unwrap_err().to_string(), SyncBailStrOut::NAME, "bail output", std::any::type_name::<Option<String>>());
+
+  let ctx = Context::new();
+  ctx.events().on_cascade_async::<AsyncCascadeIntOut, _>(|_, _next| Box::pin(async { Ok(42) }), EventOptions::default()).unwrap();
+  assert_diag(
+    &ctx.events().cascade_async::<AsyncCascadeStrOut, _>(Arc::new(()), || Box::pin(async { Ok("unused".into()) })).await.unwrap_err().to_string(),
+    AsyncCascadeStrOut::NAME,
+    "cascade output",
+    std::any::type_name::<String>(),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// TypeId fast path
+// ---------------------------------------------------------------------------
+
+define_event!(FastEmitEvent, "fast-path/emit", SyncMode, u64);
+define_event!(FastBailEvent, "fast-path/bail", SyncMode, u32, Option<String>);
+define_event!(FastAsyncCascadeEvent, "fast-path/cascade-async", AsyncCascadeMode, i32, Vec<String>);
+
+#[test]
+fn typed_emit_prepend_once_disposal_and_panic_capture() {
+  let ctx = Context::new();
+  let emitter = ctx.events();
+
+  emitter.emit::<FastEmitEvent>(&0).unwrap();
+  assert!(!emitter.has_hooks(FastEmitEvent::NAME));
+  assert_eq!(emitter.listener_count(FastEmitEvent::NAME), 0);
+
+  let log = EventLog::new();
+  let reg = |prefix: &'static str, opts: EventOptions, once: bool| {
+    let l = log.clone();
+    let cb = move |v: &u64| {
+      l.push(format!("{prefix}:{v}"));
+      Ok(())
+    };
+    if once { emitter.once::<FastEmitEvent, _>(cb, opts).unwrap() } else { emitter.on::<FastEmitEvent, _>(cb, opts).unwrap() }
+  };
+
+  let d_append = reg("append", EventOptions::default(), false);
+  let d_prepend = reg("prepend", EventOptions::prepend(), false);
+  let _d_once = reg("once", EventOptions::default(), true);
+  assert_eq!(emitter.listener_count(FastEmitEvent::NAME), 3);
+
+  emitter.emit::<FastEmitEvent>(&1).unwrap();
+  assert_eq!(log.take(), vec!["prepend:1", "append:1", "once:1"]);
+  assert_eq!(emitter.listener_count(FastEmitEvent::NAME), 2);
+
+  emitter.emit::<FastEmitEvent>(&2).unwrap();
+  assert_eq!(log.take(), vec!["prepend:2", "append:2"]);
+
+  let d_panic = emitter.on::<FastEmitEvent, _>(|_| panic!("boom-typed"), EventOptions::default()).unwrap();
+  let agg = emitter.emit::<FastEmitEvent>(&3).unwrap_err();
+  assert_eq!(log.take(), vec!["prepend:3", "append:3"]);
+  assert_eq!(agg.errors.len(), 1);
+  assert!(agg.errors[0].contains("boom-typed"), "got: {}", agg.errors[0]);
+
+  for d in [d_panic, d_prepend, d_append] {
+    d.dispose_sync().unwrap();
+  }
+  assert!(!emitter.has_hooks(FastEmitEvent::NAME));
+  assert_eq!(emitter.listener_count(FastEmitEvent::NAME), 0);
+
+  let d_fresh = reg("fresh", EventOptions::default(), false);
+  emitter.emit::<FastEmitEvent>(&4).unwrap();
+  assert_eq!(log.take(), vec!["fresh:4"]);
+  d_fresh.dispose_sync().unwrap();
+  assert!(!emitter.has_hooks(FastEmitEvent::NAME));
+}
+
+#[test]
+fn typed_bail_and_non_void_emit_fast_path_with_prepend_and_once() {
+  let ctx = Context::new();
+  let emitter = ctx.events();
+  assert_eq!(emitter.bail::<FastBailEvent, _>(&1).unwrap(), None);
+
+  let calls = EventLog::new();
+  let reg = |tag: &'static str, trigger: u32, ret: &'static str, opts: EventOptions, once: bool| {
+    let c = calls.clone();
+    let cb = move |v: &u32| {
+      c.push(tag);
+      Ok((*v == trigger).then(|| ret.to_owned()))
+    };
+    if once { emitter.once::<FastBailEvent, _>(cb, opts).unwrap() } else { emitter.on::<FastBailEvent, _>(cb, opts).unwrap() }
+  };
+
+  let d1 = reg("append", 10, "from-append", EventOptions::default(), false);
+  let d2 = reg("prepend", 20, "from-prepend", EventOptions::prepend(), false);
+  let _d3 = reg("once", 30, "from-once", EventOptions::default(), true);
+
+  assert_eq!(emitter.bail::<FastBailEvent, _>(&20).unwrap().as_deref(), Some("from-prepend"));
+  assert_eq!(calls.take(), vec!["prepend"]);
+
+  assert_eq!(emitter.bail::<FastBailEvent, _>(&10).unwrap().as_deref(), Some("from-append"));
+  assert_eq!(calls.take(), vec!["prepend", "append"]);
+
+  assert_eq!(emitter.bail::<FastBailEvent, _>(&30).unwrap().as_deref(), Some("from-once"));
+  assert_eq!(calls.take(), vec!["prepend", "append", "once"]);
+
+  emitter.emit::<FastBailEvent>(&99).unwrap();
+  assert_eq!(calls.take(), vec!["prepend", "append"]);
+
+  let d_err = emitter.on::<FastBailEvent, _>(|_| Err(CoreError::custom("bail-fail")), EventOptions::prepend()).unwrap();
+  assert!(emitter.bail::<FastBailEvent, _>(&20).unwrap_err().to_string().contains("bail-fail"));
+
+  for d in [d_err, d1, d2] {
+    d.dispose_sync().unwrap();
+  }
+  assert!(!emitter.has_hooks(FastBailEvent::NAME));
+}
+
+#[tokio::test]
+async fn typed_cascade_async_waterfall_prepend_disposal_and_errors() {
+  let ctx = Context::new();
+  let emitter = ctx.events();
+
+  assert_eq!(emitter.cascade_async::<FastAsyncCascadeEvent, _>(Arc::new(1), || Box::pin(async { Ok(vec!["inner".into()]) })).await.unwrap(), vec!["inner"]);
+
+  let make_layer = |name: &'static str, opts: EventOptions| {
+    emitter
+      .on_cascade_async::<FastAsyncCascadeEvent, _>(
+        move |v, next| {
+          Box::pin(async move {
+            let mut out = vec![format!("{name}-in:{v}")];
+            out.extend(next().await?);
+            out.push(format!("{name}-out"));
+            Ok(out)
+          })
+        },
+        opts,
+      )
+      .unwrap()
+  };
+
+  let d_async_a = make_layer("async-a", EventOptions::default());
+  let d_async_p = make_layer("async-p", EventOptions::prepend());
+
+  assert_eq!(
+    emitter.cascade_async::<FastAsyncCascadeEvent, _>(Arc::new(5), || Box::pin(async { Ok(vec!["core".into()]) })).await.unwrap(),
+    vec!["async-p-in:5", "async-a-in:5", "core", "async-a-out", "async-p-out"]
+  );
+
+  d_async_a.dispose().await.unwrap();
+  d_async_p.dispose().await.unwrap();
+  assert!(!emitter.has_hooks(FastAsyncCascadeEvent::NAME));
+
+  let d_bad = emitter
+    .on_cascade_async::<FastAsyncCascadeEvent, _>(
+      |_, next| {
+        Box::pin(async move {
+          let _ = next().await?;
+          next().await
+        })
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let err = emitter.cascade_async::<FastAsyncCascadeEvent, _>(Arc::new(1), || Box::pin(async { Ok(vec![]) })).await.unwrap_err();
+  assert!(err.to_string().contains("next() called multiple times"), "got: {err}");
+  d_bad.dispose().await.unwrap();
+
+  let hits = Counter::new();
+  let h = hits.clone();
+  let fiber = mount(
+    &ctx,
+    sync_component("fast-emit-owner", move |c| {
+      let h = h.clone();
+      c.on::<FastEmitEvent, _>(
+        move |_| {
+          h.inc();
+          Ok(())
+        },
+        EventOptions::default(),
+      )?;
+      Ok(())
+    }),
+  )
+  .await;
+  emitter.emit::<FastEmitEvent>(&1).unwrap();
+  assert_eq!(hits.get(), 1);
+  fiber.dispose().await.unwrap();
+  assert!(!emitter.has_hooks(FastEmitEvent::NAME));
+  emitter.emit::<FastEmitEvent>(&2).unwrap();
+  assert_eq!(hits.get(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// O(1) arenas, TypeId/name parity & shift-free intercept
+// ---------------------------------------------------------------------------
+
+define_event!(OrderEvent, "o1/order", SyncMode, u32);
+define_event!(SharedNamePrimary, "o1/shared-topic", SyncMode, String);
+define_event!(SharedNameAlias, "o1/shared-topic", SyncMode, String);
+define_event!(TypedCascadeAsyncEvent, "o1/cascade-async", AsyncCascadeMode, (), Vec<&'static str>);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TraceMeta {
+  layers: Vec<String>,
+}
+
+#[derive(Clone)]
+struct TraceService;
+impl Service for TraceService {
+  const NAME: &'static str = "o1-trace-service";
+  type Metadata = TraceMeta;
+
+  fn merge_intercept(&self, values: &[Self::Metadata]) -> Self::Metadata {
+    TraceMeta { layers: values.iter().flat_map(|v| v.layers.iter().cloned()).collect() }
+  }
+}
+
+#[tokio::test]
+async fn hook_bucket_prepend_append_remove_order_and_aba_safe_disposal() {
+  let root = Context::new();
+  let emitter = root.events();
+  let log = EventLog::new();
+
+  let reg = |tag: &'static str, prepend: bool| {
+    let log = log.clone();
+    emitter
+      .on::<OrderEvent, _>(
+        move |_| {
+          log.push(tag);
+          Ok(())
+        },
+        EventOptions { prepend, global: false },
+      )
+      .unwrap()
+  };
+
+  let (d_a1, d_a2, d_p1, d_a3, d_p2) = (reg("a1", false), reg("a2", false), reg("p1", true), reg("a3", false), reg("p2", true));
+
+  assert!(emitter.has_hooks(OrderEvent::NAME));
+  assert_eq!(emitter.listener_count(OrderEvent::NAME), 5);
+
+  emitter.emit::<OrderEvent>(&1).unwrap();
+  assert_eq!(log.take(), vec!["p2", "p1", "a1", "a2", "a3"]);
+
+  for d in [&d_p2, &d_a1, &d_a3] {
+    d.dispose().await.unwrap();
+  }
+  assert_eq!(emitter.listener_count(OrderEvent::NAME), 2);
+
+  let (d_p3, d_a4) = (reg("p3", true), reg("a4", false));
+  assert_eq!(emitter.listener_count(OrderEvent::NAME), 4);
+
+  for d in [d_p2, d_a1, d_a3] {
+    d.dispose().await.unwrap();
+  }
+  assert_eq!(emitter.listener_count(OrderEvent::NAME), 4);
+
+  emitter.emit::<OrderEvent>(&2).unwrap();
+  assert_eq!(log.take(), vec!["p3", "p1", "a2", "a4"]);
+
+  for d in [&d_p3, &d_p1, &d_a2, &d_a4] {
+    d.dispose().await.unwrap();
+  }
+  assert!(!emitter.has_hooks(OrderEvent::NAME));
+  assert_eq!(emitter.listener_count(OrderEvent::NAME), 0);
+
+  let d_fresh = reg("fresh", false);
+  d_p3.dispose().await.unwrap();
+  d_a4.dispose().await.unwrap();
+  assert_eq!(emitter.listener_count(OrderEvent::NAME), 1);
+
+  emitter.emit::<OrderEvent>(&3).unwrap();
+  assert_eq!(log.take(), vec!["fresh"]);
+
+  d_fresh.dispose().await.unwrap();
+  assert!(!emitter.has_hooks(OrderEvent::NAME));
+}
+
+#[tokio::test]
+async fn type_id_and_name_bucket_parity_with_shared_event_names() {
+  let root = Context::new();
+  let emitter = root.events();
+  let seen = EventLog::new();
+
+  let s1 = seen.clone();
+  let d1 = emitter
+    .on::<SharedNamePrimary, _>(
+      move |msg| {
+        s1.push(format!("primary:{msg}"));
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  emitter.emit::<SharedNameAlias>(&"hello".to_owned()).unwrap();
+  assert_eq!(seen.take(), vec!["primary:hello"]);
+
+  let s2 = seen.clone();
+  let d2 = emitter
+    .on::<SharedNameAlias, _>(
+      move |msg| {
+        s2.push(format!("alias:{msg}"));
+        Ok(())
+      },
+      EventOptions::prepend(),
+    )
+    .unwrap();
+
+  assert!(emitter.has_hooks(SharedNamePrimary::NAME));
+  assert_eq!(emitter.listener_count(SharedNamePrimary::NAME), 2);
+
+  emitter.emit::<SharedNamePrimary>(&"both".to_owned()).unwrap();
+  assert_eq!(seen.take(), vec!["alias:both", "primary:both"]);
+
+  d1.dispose().await.unwrap();
+  assert!(emitter.has_hooks(SharedNamePrimary::NAME));
+  assert_eq!(emitter.listener_count(SharedNamePrimary::NAME), 1);
+
+  emitter.emit::<SharedNamePrimary>(&"after-d1".to_owned()).unwrap();
+  assert_eq!(seen.take(), vec!["alias:after-d1"]);
+
+  d2.dispose().await.unwrap();
+  assert!(!emitter.has_hooks(SharedNamePrimary::NAME));
+  assert_eq!(emitter.listener_count(SharedNamePrimary::NAME), 0);
+
+  emitter.emit::<SharedNamePrimary>(&"none".to_owned()).unwrap();
+  emitter.emit::<SharedNameAlias>(&"none".to_owned()).unwrap();
+  assert!(seen.is_empty());
+}
+
+#[tokio::test]
+async fn type_id_routing_covers_cascade_async_mode() {
+  let root = Context::new();
+  let emitter = root.events();
+
+  let d_ca1 = emitter
+    .on_cascade_async::<TypedCascadeAsyncEvent, _>(
+      |_, next| {
+        Box::pin(async move {
+          let mut v = vec!["async-before"];
+          v.extend(next().await?);
+          v.push("async-after");
+          Ok(v)
+        })
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  assert_eq!(emitter.cascade_async::<TypedCascadeAsyncEvent, _>(Arc::new(()), || Box::pin(async { Ok(vec!["inner"]) })).await.unwrap(), vec!["async-before", "inner", "async-after"]);
+  d_ca1.dispose().await.unwrap();
+  assert!(!emitter.has_hooks(TypedCascadeAsyncEvent::NAME));
+}
+
+#[test]
+fn concurrent_event_register_dispose_and_emit_keeps_buckets_consistent() {
+  let root = Context::new();
+  let emitter = root.events();
+  let hits = Counter::new();
+
+  let handles: Vec<_> = (0..8usize)
+    .map(|worker| {
+      let (emitter, hits) = (emitter.clone(), hits.clone());
+      thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for iter in 0..60u32 {
+          let h = hits.clone();
+          let d = emitter
+            .on::<OrderEvent, _>(
+              move |_| {
+                h.inc();
+                Ok(())
+              },
+              EventOptions { prepend: (worker + iter as usize).is_multiple_of(2), global: false },
+            )
+            .unwrap();
+          emitter.emit::<OrderEvent>(&iter).unwrap();
+          rt.block_on(d.dispose()).unwrap();
+        }
+      })
+    })
+    .collect();
+
+  for handle in handles {
+    handle.join().unwrap();
+  }
+
+  assert!(hits.get() >= 8 * 60);
+  assert!(!emitter.has_hooks(OrderEvent::NAME));
+  assert_eq!(emitter.listener_count(OrderEvent::NAME), 0);
+}
+
+#[tokio::test]
+async fn intercept_merge_preserves_declaring_fiber_and_nested_layer_precedence() {
+  let root = Context::new();
+  let _prov = mount(&root, provide_typed_component("TraceProvider", TraceService)).await;
+
+  let consumer_fiber = mount(&root, noop_component("TraceConsumer").with_inject(Inject::empty().with::<TraceService>(TraceMeta { layers: strings(&["inject-meta"]) }))).await;
+  let consumer_ctx = consumer_fiber.ctx();
+
+  let svc = consumer_ctx.service::<TraceService>().unwrap();
+  assert_eq!(svc.resolve_intercept(), TraceMeta { layers: strings(&["inject-meta"]) });
+  assert_eq!(Service::resolve_intercept(&*svc, &consumer_ctx), TraceMeta { layers: strings(&["inject-meta"]) });
+
+  let layered = consumer_ctx
+    .intercept::<TraceService>(TraceMeta { layers: strings(&["outer"]) })
+    .intercept::<TraceService>(TraceMeta { layers: strings(&["mid"]) })
+    .intercept::<TraceService>(TraceMeta { layers: strings(&["inner"]) });
+  assert_eq!(Service::resolve_intercept(&*svc, &layered), TraceMeta { layers: strings(&["inject-meta", "outer", "mid", "inner"]) });
+
+  let use_site_only = root.intercept::<TraceService>(TraceMeta { layers: strings(&["site-outer"]) }).intercept::<TraceService>(TraceMeta { layers: strings(&["site-inner"]) });
+  assert_eq!(svc.resolve_intercept_with_caller(&use_site_only, Some(&consumer_ctx)), TraceMeta { layers: strings(&["inject-meta", "site-outer", "site-inner"]) });
+  assert_eq!(Service::resolve_intercept(&*svc, &use_site_only), TraceMeta { layers: strings(&["site-outer", "site-inner"]) });
+  assert_eq!(Service::resolve_intercept(&*svc, &root), TraceMeta::default());
+}
+
+define_event!(WaitSyncEvent, "test/wait-sync", SyncMode, String);
+
+#[tokio::test]
+async fn wait_for_resolves_on_emitter_and_context() {
+  let root = Context::new();
+
+  let sync_fut = root.wait_for::<WaitSyncEvent>(EventOptions::default(), None);
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 1);
+  root.emit::<WaitSyncEvent>(&"hello-ctx".to_owned()).unwrap();
+  assert_eq!(sync_fut.await.unwrap(), "hello-ctx");
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
+
+  let emitter = root.events();
+  let emitter_sync_fut = emitter.wait_for::<WaitSyncEvent>(EventOptions::default(), None);
+  assert_eq!(emitter.listener_count_of::<WaitSyncEvent>(), 1);
+  emitter.emit::<WaitSyncEvent>(&"hello-emitter".to_owned()).unwrap();
+  assert_eq!(emitter_sync_fut.await.unwrap(), "hello-emitter");
+  assert_eq!(emitter.listener_count_of::<WaitSyncEvent>(), 0);
+
+  let (scope_a, scope_b) = (root.with_child_scope(), root.with_child_scope());
+  let scoped_fut = scope_a.wait_for::<WaitSyncEvent>(EventOptions::default(), None);
+  let global_fut = scope_a.wait_for::<WaitSyncEvent>(EventOptions::global(), None);
+  scope_b.emit::<WaitSyncEvent>(&"from-b".to_owned()).unwrap();
+  assert_eq!(global_fut.await.unwrap(), "from-b");
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 1);
+  scope_a.emit::<WaitSyncEvent>(&"from-a".to_owned()).unwrap();
+  assert_eq!(scoped_fut.await.unwrap(), "from-a");
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
+}
+
+#[tokio::test]
+async fn wait_for_abort_signal_pre_aborted_and_mid_wait() {
+  let root = Context::new();
+
+  let pre_ctrl = AbortController::new();
+  pre_ctrl.abort();
+  assert_eq!(root.wait_for::<WaitSyncEvent>(EventOptions::default(), Some(pre_ctrl.signal())).await.unwrap_err(), CoreError::Aborted);
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
+
+  let mid_ctrl = AbortController::new();
+  let mid_sig = mid_ctrl.signal();
+  let handle = tokio::spawn(root.wait_for::<WaitSyncEvent>(EventOptions::default(), Some(mid_sig.clone())));
+  tokio::task::yield_now().await;
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 1);
+  mid_ctrl.abort();
+  assert_eq!(handle.await.unwrap().unwrap_err(), CoreError::Aborted);
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
+  assert_eq!(mid_sig.waker_count(), 0);
+}
+
+#[tokio::test]
+async fn wait_for_early_drop_and_fiber_disposal_cleanup() {
+  let root = Context::new();
+
+  let sync_fut = root.wait_for::<WaitSyncEvent>(EventOptions::default(), None);
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 1);
+  drop(sync_fut);
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
+
+  let ctrl = AbortController::new();
+  let sig = ctrl.signal();
+  {
+    let mut fut = root.wait_for::<WaitSyncEvent>(EventOptions::default(), Some(sig.clone()));
+    let waker = futures_util::task::noop_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(std::future::Future::poll(fut.as_mut(), &mut cx).is_pending());
+    assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 1);
+    assert_eq!(sig.waker_count(), 1);
+  }
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
+  assert_eq!(sig.waker_count(), 0);
+
+  let fiber = mount(&root, noop_component("wait-for-owner")).await;
+  let sync_wait = tokio::spawn(fiber.ctx().wait_for::<WaitSyncEvent>(EventOptions::default(), None));
+  tokio::task::yield_now().await;
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 1);
+
+  fiber.dispose().await.unwrap();
+  let sync_err = tokio::time::timeout(std::time::Duration::from_secs(2), sync_wait).await.expect("wait_for should resolve on disposal").unwrap().unwrap_err();
+  assert_eq!(sync_err, CoreError::Disposed);
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Scoped & async event dispatch
+// ---------------------------------------------------------------------------
+
+define_event!(SyncPing, "scoped/sync-ping", SyncMode, String);
+define_event!(SyncBail, "scoped/sync-bail", SyncMode, i32, Option<String>);
+define_event!(AsyncCascade, "scoped/async-cascade", AsyncCascadeMode, (), Vec<String>);
+
+#[test]
+fn scope_hears_hierarchy_and_context_propagation() {
+  let root = Scope::root();
+  let (a, b) = (root.child(), root.child());
+  let (a1, b1) = (a.child(), b.child());
+  let a1_deep = a1.child();
+
+  for s in [&root, &a, &b, &a1, &a1_deep, &b1] {
+    assert!(root.hears(s), "root must hear {s:?}");
+  }
+  for (listener, emitter) in [(&a, &a), (&a, &a1), (&a, &a1_deep), (&a1, &a1), (&a1, &a1_deep)] {
+    assert!(listener.hears(emitter));
+  }
+  for (listener, emitter) in [(&a, &root), (&a1, &a), (&a1, &root), (&a1_deep, &a1), (&a1_deep, &a), (&a, &b), (&b, &a), (&a, &b1), (&b, &a1), (&a1, &b1), (&b1, &a1_deep)] {
+    assert!(!listener.hears(emitter));
+  }
+
+  let ctx_root = Context::new();
+  assert_eq!(ctx_root.scope(), Scope::root());
+  assert_eq!(ctx_root.extend().scope(), ctx_root.scope());
+
+  let (ctx_a, ctx_b) = (ctx_root.with_child_scope(), ctx_root.with_child_scope());
+  let ctx_a1 = ctx_a.with_child_scope();
+  assert_eq!(ctx_a1.scope(), ctx_a1.extend().scope());
+  assert!(ctx_root.scope().hears(&ctx_a1.scope()));
+  assert!(ctx_a.scope().hears(&ctx_a1.scope()));
+  assert!(!ctx_a.scope().hears(&ctx_b.scope()));
+  assert!(!ctx_a1.scope().hears(&ctx_a.scope()));
+}
+
+#[test]
+fn scoped_sync_emit_global_override_and_once_non_consumption() {
+  let root = Context::new();
+  let tenant_a = root.with_child_scope();
+  let tenant_a_sub = tenant_a.with_child_scope();
+  let tenant_b = root.with_child_scope();
+
+  let log = EventLog::new();
+  let rec = |label: &'static str, ctx: &Context, opts: EventOptions| {
+    let log = log.clone();
+    ctx
+      .on::<SyncPing, _>(
+        move |msg| {
+          log.push(format!("{label}:{msg}"));
+          Ok(())
+        },
+        opts,
+      )
+      .unwrap()
+  };
+
+  let _d_root = rec("root", &root, EventOptions::default());
+  let _d_a = rec("a", &tenant_a, EventOptions::default());
+  let _d_a_sub = rec("a_sub", &tenant_a_sub, EventOptions::default());
+  let _d_b = rec("b", &tenant_b, EventOptions::default());
+  let _d_b_global = rec("b_global", &tenant_b, EventOptions::global());
+
+  let once_hits = Counter::new();
+  let oh = once_hits.clone();
+  let _d_a_once = tenant_a
+    .once::<SyncPing, _>(
+      move |_| {
+        oh.inc();
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  tenant_b.emit::<SyncPing>(&"from-b".into()).unwrap();
+  assert_eq!(log.take(), vec!["root:from-b", "b:from-b", "b_global:from-b"]);
+  assert_eq!((once_hits.get(), root.listener_count_of::<SyncPing>()), (0, 6));
+
+  root.emit::<SyncPing>(&"from-root".into()).unwrap();
+  assert_eq!(log.take(), vec!["root:from-root", "b_global:from-root"]);
+  assert_eq!((once_hits.get(), root.listener_count_of::<SyncPing>()), (0, 6));
+
+  tenant_a_sub.emit::<SyncPing>(&"from-a-sub".into()).unwrap();
+  assert_eq!(log.take(), vec!["root:from-a-sub", "a:from-a-sub", "a_sub:from-a-sub", "b_global:from-a-sub"]);
+  assert_eq!((once_hits.get(), root.listener_count_of::<SyncPing>()), (1, 5));
+
+  tenant_a.emit::<SyncPing>(&"from-a".into()).unwrap();
+  assert_eq!(log.take(), vec!["root:from-a", "a:from-a", "b_global:from-a"]);
+  assert_eq!(once_hits.get(), 1);
+}
+
+#[test]
+fn emit_with_routes_using_source_scope_and_rejects_foreign_root() {
+  let root = Context::new();
+  let (child_a, child_b) = (root.with_child_scope(), root.with_child_scope());
+
+  let seen = EventLog::new();
+  let reg = |ctx: &Context, tag: &'static str, opts: EventOptions| {
+    let s = seen.clone();
+    ctx
+      .on::<SyncPing, _>(
+        move |_| {
+          s.push(tag);
+          Ok(())
+        },
+        opts,
+      )
+      .unwrap()
+  };
+  let _da = reg(&child_a, "a", EventOptions::default());
+  let _db = reg(&child_b, "b", EventOptions::default());
+  let _dg = reg(&child_b, "b-global", EventOptions::global());
+
+  root.emit_with::<SyncPing>(&child_a, &"via-ctx".into()).unwrap();
+  assert_eq!(seen.take(), vec!["a", "b-global"]);
+
+  child_b.events().emit_with::<SyncPing>(&child_a, &"via-emitter".into()).unwrap();
+  assert_eq!(seen.take(), vec!["a", "b-global"]);
+
+  let foreign = Context::new();
+  assert!(root.emit_with::<SyncPing>(&foreign, &"bad".into()).unwrap_err().to_string().contains("different root"));
+  assert!(child_a.events().emit_with::<SyncPing>(&foreign.with_child_scope(), &"bad".into()).unwrap_err().to_string().contains("different root"));
+  assert!(seen.is_empty());
+}
+
+#[tokio::test]
+async fn scoped_bail_and_cascade_sync_and_async() {
+  let root = Context::new();
+  let (child_a, child_b) = (root.with_child_scope(), root.with_child_scope());
+
+  let _b_a = child_a.once::<SyncBail, _>(|_| Ok(Some("a".into())), EventOptions::default()).unwrap();
+  let _b_b = child_b.on::<SyncBail, _>(|_| Ok(Some("b".into())), EventOptions::default()).unwrap();
+
+  assert_eq!(child_b.events().bail::<SyncBail, _>(&1).unwrap().as_deref(), Some("b"));
+  assert_eq!(root.listener_count_of::<SyncBail>(), 2);
+  assert_eq!(child_a.events().bail::<SyncBail, _>(&1).unwrap().as_deref(), Some("a"));
+  assert_eq!(root.listener_count_of::<SyncBail>(), 1);
+
+  let add_layer = |tag: &'static str, opts: EventOptions| {
+    child_a
+      .events()
+      .on_cascade_async::<AsyncCascade, _>(
+        move |_, next| {
+          Box::pin(async move {
+            let mut v = vec![tag.into()];
+            v.extend(next().await?);
+            Ok(v)
+          })
+        },
+        opts,
+      )
+      .unwrap()
+  };
+  let _ca_a = add_layer("async-a", EventOptions::default());
+  let _ca_g = add_layer("async-global", EventOptions::global());
+
+  assert_eq!(child_b.events().cascade_async::<AsyncCascade, _>(Arc::new(()), || Box::pin(async { Ok(vec!["inner".into()]) })).await.unwrap(), vec!["async-global", "inner"]);
+  assert_eq!(child_a.events().cascade_async::<AsyncCascade, _>(Arc::new(()), || Box::pin(async { Ok(vec!["inner".into()]) })).await.unwrap(), vec!["async-a", "async-global", "inner"]);
+}
+
+// ---------------------------------------------------------------------------
+// EventBus multithreaded concurrency under disposable churn
+// ---------------------------------------------------------------------------
+
+define_event!(ConcurrentSyncEvent, "concurrency/sync", SyncMode, u64);
+define_event!(ConcurrentBailEvent, "concurrency/bail", SyncMode, u64, Option<u64>);
+
+#[test]
+fn multithreaded_emit_bail_once_and_listener_count_under_disposable_churn() {
+  let root = Context::new();
+  let (sync_hits, once_hits, once_registered) = (Counter::new(), Counter::new(), Counter::new());
+
+  let sh = sync_hits.clone();
+  let _base_sync = root
+    .on::<ConcurrentSyncEvent, _>(
+      move |_| {
+        sh.inc();
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let _base_bail = root.on::<ConcurrentBailEvent, _>(|v| Ok(Some(*v + 1)), EventOptions::default()).unwrap();
+
+  let stop = Flag::new();
+  let barrier = Arc::new(StdBarrier::new(6));
+  let mut handles = Vec::with_capacity(5);
+
+  for tid in 0..3usize {
+    let (ctx, stop_c, bar) = (root.clone(), stop.clone(), Arc::clone(&barrier));
+    handles.push(thread::spawn(move || {
+      bar.wait();
+      let mut iters = 0u64;
+      loop {
+        ctx.emit::<ConcurrentSyncEvent>(&iters).unwrap();
+        assert!(ctx.events().bail::<ConcurrentBailEvent, _>(&iters).unwrap().is_some(), "baseline bail listener must always respond");
+        assert!(ctx.listener_count_of::<ConcurrentSyncEvent>() >= 1);
+        assert!(ctx.events().listener_count(ConcurrentSyncEvent::NAME) >= 1);
+        if tid == 0 {
+          assert!(ctx.has_hooks_of::<ConcurrentBailEvent>());
+        }
+        iters += 1;
+        if stop_c.get() {
+          break;
+        }
+      }
+      assert!(iters > 0);
+    }));
+  }
+
+  for tid in 0..2usize {
+    let (ctx, stop_c, bar, once_hits_c, once_reg_c) = (root.clone(), stop.clone(), Arc::clone(&barrier), once_hits.clone(), once_registered.clone());
+    handles.push(thread::spawn(move || {
+      bar.wait();
+      for i in 0..250usize {
+        if stop_c.get() {
+          break;
+        }
+        let opts = if (i + tid) % 2 == 0 { EventOptions::prepend() } else { EventOptions::default() };
+        let d_sync = ctx.on::<ConcurrentSyncEvent, _>(|_| Ok(()), opts).unwrap();
+        let d_bail = ctx.on::<ConcurrentBailEvent, _>(|_| Ok(None), opts).unwrap();
+
+        let fired = Counter::new();
+        let (fired_cb, oh) = (fired.clone(), once_hits_c.clone());
+        let d_once = ctx
+          .once::<ConcurrentSyncEvent, _>(
+            move |_| {
+              assert_eq!(fired_cb.fetch_inc(), 0, "once listener fired more than once under concurrent emit");
+              oh.inc();
+              Ok(())
+            },
+            EventOptions::default(),
+          )
+          .unwrap();
+        once_reg_c.inc();
+
+        ctx.emit::<ConcurrentSyncEvent>(&(i as u64)).unwrap();
+
+        d_sync.dispose_sync().unwrap();
+        d_bail.dispose_sync().unwrap();
+        let _ = d_once.dispose_sync();
+      }
+    }));
+  }
+
+  barrier.wait();
+  let (writer2, writer1) = (handles.pop().unwrap(), handles.pop().unwrap());
+  writer1.join().unwrap();
+  writer2.join().unwrap();
+  stop.set();
+  for reader in handles {
+    reader.join().unwrap();
+  }
+
+  assert!(sync_hits.get() > 0);
+  assert!(once_hits.get() <= once_registered.get());
+  assert_eq!((root.listener_count_of::<ConcurrentSyncEvent>(), root.listener_count_of::<ConcurrentBailEvent>()), (1, 1));
+}
+
+// ---------------------------------------------------------------------------
+// Lazy event snapshots & lazy fiber state
+// ---------------------------------------------------------------------------
+
+define_event!(BatchSyncEvent, "perf/batch-sync", SyncMode, u64);
+
+#[test]
+fn lazy_event_snapshots_1000_listeners_counts_prepend_and_once() {
+  let root = Context::new();
+  let fired = Counter::new();
+  let mut disposables = Vec::with_capacity(1_000);
+
+  for i in 0..1_000usize {
+    let f = fired.clone();
+    disposables.push(
+      root
+        .on::<BatchSyncEvent, _>(
+          move |_| {
+            f.inc();
+            Ok(())
+          },
+          EventOptions::default(),
+        )
+        .unwrap(),
+    );
+    if i == 0 || i == 499 || i == 999 {
+      assert_eq!(root.listener_count_of::<BatchSyncEvent>(), i + 1);
+      assert_eq!(root.events().listener_count(BatchSyncEvent::NAME), i + 1);
+      assert!(root.has_hooks_of::<BatchSyncEvent>());
+      assert!(root.events().has_hooks(BatchSyncEvent::NAME));
+    }
+  }
+
+  root.emit::<BatchSyncEvent>(&1).unwrap();
+  assert_eq!(fired.get(), 1_000);
+
+  root.emit::<BatchSyncEvent>(&2).unwrap();
+  assert_eq!(fired.get(), 2_000);
+
+  for d in disposables.drain(..500) {
+    d.dispose_sync().unwrap();
+  }
+  assert_eq!((root.listener_count_of::<BatchSyncEvent>(), root.events().listener_count(BatchSyncEvent::NAME)), (500, 500));
+
+  root.emit::<BatchSyncEvent>(&3).unwrap();
+  assert_eq!(fired.get(), 2_500);
+
+  for d in disposables {
+    d.dispose_sync().unwrap();
+  }
+  assert_eq!((root.listener_count_of::<BatchSyncEvent>(), root.events().listener_count(BatchSyncEvent::NAME)), (0, 0));
+  assert!(!root.has_hooks_of::<BatchSyncEvent>() && !root.events().has_hooks(BatchSyncEvent::NAME));
+
+  let order = EventLog::new();
+  let reg = |tag: &'static str, opts: EventOptions, once: bool| {
+    let o = order.clone();
+    let cb = move |_: &u64| {
+      o.push(tag);
+      Ok(())
+    };
+    if once { root.once::<BatchSyncEvent, _>(cb, opts).unwrap() } else { root.on::<BatchSyncEvent, _>(cb, opts).unwrap() }
+  };
+
+  let d1 = reg("append-1", EventOptions::default(), false);
+  let _d_once = reg("once-prepend", EventOptions::prepend(), true);
+  let d3 = reg("prepend-2", EventOptions::prepend(), false);
+
+  assert_eq!((root.listener_count_of::<BatchSyncEvent>(), root.events().listener_count(BatchSyncEvent::NAME)), (3, 3));
+
+  root.emit::<BatchSyncEvent>(&10).unwrap();
+  assert_eq!(order.take(), vec!["prepend-2", "once-prepend", "append-1"]);
+  assert_eq!((root.listener_count_of::<BatchSyncEvent>(), root.events().listener_count(BatchSyncEvent::NAME)), (2, 2));
+
+  root.emit::<BatchSyncEvent>(&11).unwrap();
+  assert_eq!(order.take(), vec!["prepend-2", "append-1"]);
+
+  d1.dispose_sync().unwrap();
+  d3.dispose_sync().unwrap();
+  assert_eq!(root.listener_count_of::<BatchSyncEvent>(), 0);
+}
+
+#[tokio::test]
+async fn lazy_fiber_events_and_abort_signal_behave_correctly_on_demand() {
+  let root = Context::new();
+
+  let apply_runs = Counter::new();
+  let ar = apply_runs.clone();
+  let light = mount_with(
+    &root,
+    Component::with_config::<u32, _>(move |_ctx, cfg| {
+      ar.add(*cfg as usize);
+      Ok(EffectOutput::None)
+    }),
+    1u32,
+    FiberOptions::default(),
+  )
+  .await;
+  assert_eq!(apply_runs.get(), 1);
+
+  light.update(Arc::new(5u32)).await.unwrap();
+  assert_eq!(apply_runs.get(), 6);
+  light.dispose().await.unwrap();
+  assert_eq!(light.state(), FiberState::Disposed);
+  assert!(light.signal().is_aborted(), "signal() after disposal must be already aborted");
+
+  let (aborted_count, hook_seen) = (Counter::new(), Counter::new());
+  let (ac, hs) = (aborted_count.clone(), hook_seen.clone());
+  let hook_disp_slot = Arc::new(Mutex::new(None));
+  let hds = Arc::clone(&hook_disp_slot);
+
+  let rich = mount_with(
+    &root,
+    Component::with_config::<u32, _>(move |ctx, _cfg| {
+      let sig = ctx.fiber().signal();
+      assert!(!sig.is_aborted(), "signal() during apply must not be aborted");
+      let ac = ac.clone();
+      sig.on_abort(move || {
+        ac.inc();
+      });
+      let hs = hs.clone();
+      let d = ctx.fiber().on_update(move |cfg, _next| {
+        let hs = hs.clone();
+        Box::pin(async move {
+          hs.add(*cfg.downcast_ref::<u32>().unwrap() as usize);
+          Ok(())
+        })
+      })?;
+      *hds.lock().unwrap() = Some(d);
+      Ok(EffectOutput::None)
+    })
+    .with_name("RichLazyFiber"),
+    10u32,
+    FiberOptions::default(),
+  )
+  .await;
+
+  let active_sig = rich.signal();
+  assert!(!active_sig.is_aborted());
+
+  rich.update(Arc::new(20u32)).await.unwrap();
+  assert_eq!(hook_seen.get(), 20);
+  assert!(!active_sig.is_aborted());
+  assert_eq!(aborted_count.get(), 0);
+
+  hook_disp_slot.lock().unwrap().take().unwrap().dispose_sync().unwrap();
+  rich.update(Arc::new(30u32)).await.unwrap();
+  assert!(active_sig.is_aborted(), "previous generation signal must abort on restart");
+  assert_eq!(aborted_count.get(), 1);
+
+  let next_sig = rich.signal();
+  assert!(!next_sig.is_aborted());
+  rich.dispose().await.unwrap();
+  assert!(next_sig.is_aborted(), "active signal must abort on dispose");
+  assert_eq!(aborted_count.get(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sync_disposers_bypass_timeout_while_async_disposers_and_tasks_enforce_it() {
+  let root = Context::new();
+  let reported = EventLog::<CoreError>::new();
+  let rep_cb = reported.clone();
+  let _err_sub = root
+    .components()
+    .on_error(move |report| {
+      rep_cb.push(report.error.clone());
+      Ok(())
+    })
+    .unwrap();
+
+  let sync_order = EventLog::new();
+  let so = sync_order.clone();
+  let sync_fiber = mount_with(
+    &root,
+    sync_component("SyncOnlyFiber", move |ctx| {
+      for i in 1..=3usize {
+        let so = so.clone();
+        ctx.effect(
+          move || {
+            Ok(EffectOutput::sync(move || {
+              so.push(i);
+              if i == 2 {
+                return Err(CoreError::custom("sync-disposer-err"));
+              }
+              Ok(())
+            }))
+          },
+          Some("sync-step"),
+        )?;
+      }
+      Ok(())
+    }),
+    (),
+    dispose_timeout_opts(10),
+  )
+  .await;
+  sync_fiber.dispose().await.unwrap();
+  assert_eq!(sync_order.take(), vec![3, 2, 1]);
+  let errs = reported.take();
+  assert!(errs.iter().any(|e| e.to_string().contains("sync-disposer-err")));
+  assert!(!errs.iter().any(|e| matches!(e, CoreError::Timeout { .. })), "sync-only disposal must not emit timeout errors");
+
+  let async_fiber = mount_with(
+    &root,
+    Component::new(|_| {
+      Ok(async_disposer(|| async {
+        std::future::pending::<()>().await;
+        Ok(())
+      }))
+    })
+    .with_name("HungAsyncDisposer"),
+    (),
+    dispose_timeout_opts(25),
+  )
+  .await;
+  async_fiber.dispose().await.unwrap();
+  assert_eq!(async_fiber.state(), FiberState::Disposed);
+  assert!(reported.take().iter().any(|e| matches!(e, CoreError::Timeout { .. })), "hung async disposer must enforce dispose_timeout");
+
+  let task_fiber = mount_with(
+    &root,
+    sync_component("HungTaskFiber", |ctx| {
+      tokio::spawn(ctx.fiber().task(std::future::pending::<()>())?);
+      Ok(())
+    }),
+    (),
+    dispose_timeout_opts(25),
+  )
+  .await;
+  task_fiber.dispose().await.unwrap();
+  assert_eq!(task_fiber.state(), FiberState::Disposed);
+  assert!(reported.take().iter().any(|e| matches!(e, CoreError::Timeout { .. })), "active Fiber::task must enforce dispose_timeout");
+
+  let gate = Gate::new();
+  let detached_ran = Flag::new();
+  let (g, dr) = (gate.clone(), detached_ran.clone());
+  let detached_fiber = root
+    .use_component_with(
+      Component::new_async(move |_ctx| {
+        let (g, dr) = (g.clone(), dr.clone());
+        async move {
+          g.notify_entered();
+          g.wait_release().await;
+          Ok(EffectOutput::sync(move || {
+            dr.set();
+            Ok(())
+          }))
+        }
+      })
+      .with_name("DetachedSyncDisposer"),
+      Arc::new(()),
+      dispose_timeout_opts(25),
+    )
+    .unwrap();
+  gate.wait_entered().await;
+  let disp_fut = detached_fiber.dispose();
+  tokio::pin!(disp_fut);
+  tokio::select! {
+    _ = &mut disp_fut => panic!("dispose should wait for apply"),
+    _ = tokio::task::yield_now() => {}
+  }
+  gate.release_one();
+  disp_fut.await.unwrap();
+  assert!(detached_ran.get(), "detached sync disposer must run");
+  assert!(reported.is_empty(), "unexpected errors: {:?}", reported.snapshot());
+}
+
+#[tokio::test]
+async fn replace_component_from_non_empty_inject_to_empty_inject_clears_deps_cleanly() {
+  let root = Context::new();
+  let v1 = noop_component("NeedsDep").with_inject(["dep_a"]);
+  let v2 = noop_component("NoDeps").with_inject(Inject::empty());
+
+  let fiber = root.use_component(v1.clone()).unwrap();
+  assert_eq!(fiber.settle().await.state(), FiberState::Pending);
+
+  assert_eq!(root.components().replace(&v1, v2).len(), 1);
+  fiber.await_active().await.unwrap();
+  assert_eq!(fiber.state(), FiberState::Active);
+
+  let gen_before = fiber.generation();
+  let dep_disp = root.provide_named("dep_a", Arc::new(1u32)).unwrap();
+  root.flush().await;
+  dep_disp.dispose().await.unwrap();
+  root.flush().await;
+  assert_eq!((fiber.state(), fiber.generation()), (FiberState::Active, gen_before));
+  fiber.dispose().await.unwrap();
+
+  let dep_b = root.provide_named("dep_b", Arc::new(2u32)).unwrap();
+  let v3 = noop_component("ActiveWithDep").with_inject(["dep_b"]);
+  let fiber2 = mount(&root, v3.clone()).await;
+  root.components().replace(&v3, noop_component("ActiveNoDeps"));
+  fiber2.await_active().await.unwrap();
+
+  let gen2 = fiber2.generation();
+  dep_b.dispose().await.unwrap();
+  root.flush().await;
+  assert_eq!((fiber2.state(), fiber2.generation()), (FiberState::Active, gen2));
+  fiber2.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn direct_context_sync_and_async_dispatch_with_concurrent_mutations() {
+  let root = Context::new();
+  let (child_a, child_b) = (root.with_child_scope(), root.with_child_scope());
+
+  let sync_hits = Counter::new();
+  let s_hits = sync_hits.clone();
+  let _steady_sync = child_a
+    .on::<SyncPing, _>(
+      move |_| {
+        s_hits.inc();
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let stop = Flag::new();
+  let bar = Arc::new(StdBarrier::new(5));
+  let mut threads: Vec<_> = (0..4usize)
+    .map(|t| {
+      let (r, ca, cb, b, st) = (root.clone(), child_a.clone(), child_b.clone(), Arc::clone(&bar), stop.clone());
+      thread::spawn(move || {
+        b.wait();
+        for i in 0..400usize {
+          if t % 2 == 0 {
+            ca.emit::<SyncPing>(&format!("t{t}-{i}")).unwrap();
+          } else {
+            r.emit_with::<SyncPing>(&ca, &format!("w{t}-{i}")).unwrap();
+            cb.emit::<SyncPing>(&format!("b{t}-{i}")).unwrap();
+          }
+          assert!(r.listener_count_of::<SyncPing>() >= 1);
+        }
+        st.get()
+      })
+    })
+    .collect();
+  {
+    let (ca, b, st) = (child_a.clone(), Arc::clone(&bar), stop.clone());
+    threads.push(thread::spawn(move || {
+      b.wait();
+      for _ in 0..120usize {
+        let d1 = ca.on::<SyncPing, _>(|_| Ok(()), EventOptions::default()).unwrap();
+        let _d2 = ca.once::<SyncPing, _>(|_| Ok(()), EventOptions::default()).unwrap();
+        d1.dispose_sync().unwrap();
+      }
+      st.set();
+      true
+    }));
+  }
+  for h in threads {
+    h.join().unwrap();
+  }
+  assert_eq!(sync_hits.get(), 4 * 400);
+}
