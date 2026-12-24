@@ -4,18 +4,18 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as _};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Deref;
-use std::sync::OnceLock;
 
 pub mod value {
-  pub use crate::{ConfigObject, ConfigValue, PathSegment, UntaggedConfigValue, deep_equal};
+  pub use crate::{ConfigObject, ConfigValue, PathSegment, UntaggedConfigValue, UntaggedConfigValueRef, deep_equal};
 }
 pub mod schema {
   #[doc(hidden)]
   pub const MAX_SCHEMA_DEPTH: usize = 128;
-  pub use crate::{Field, ObjectBuilder, SchemaError, SchemaType};
+  pub use crate::{ArrayBuilder, Field, ObjectBuilder, SchemaError, SchemaType};
 }
 
 const INDEX_THRESHOLD: usize = 8;
@@ -150,11 +150,52 @@ impl ConfigValue {
     pub fn spec_id(&self) -> Option<&str> => self.get("id").and_then(Self::as_str).filter(|s| !s.is_empty());
     pub fn spec_name(&self) -> Option<&str> => self.get("name").and_then(Self::as_str);
     pub fn set_field(&mut self, key: impl Into<String>, value: ConfigValue) => if let Some(e) = self.as_object_mut() { e.insert(key, value); };
+    pub fn as_untagged(&self) -> UntaggedConfigValueRef<'_> => UntaggedConfigValueRef(self);
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UntaggedConfigValueRef<'a>(pub &'a ConfigValue);
+impl Serialize for UntaggedConfigValueRef<'_> {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::{SerializeMap as _, SerializeSeq as _};
+    match self.0 {
+      ConfigValue::Null => s.serialize_unit(),
+      ConfigValue::Bool(b) => s.serialize_bool(*b),
+      ConfigValue::Int(i) => s.serialize_i64(*i),
+      ConfigValue::Float(f) if f.is_finite() => s.serialize_f64(*f),
+      ConfigValue::Float(_) => s.serialize_unit(),
+      ConfigValue::String(st) => s.serialize_str(st),
+      ConfigValue::Array(items) => {
+        let mut seq = s.serialize_seq(Some(items.len()))?;
+        for item in items {
+          seq.serialize_element(&Self(item))?;
+        }
+        seq.end()
+      }
+      ConfigValue::Object(obj) => {
+        let mut map = s.serialize_map(Some(obj.len()))?;
+        for (k, v) in obj {
+          map.serialize_entry(k.as_str(), &Self(v))?;
+        }
+        map.end()
+      }
+    }
   }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UntaggedConfigValue<const STRICT_KEYS: bool = false>(pub ConfigValue);
+impl<const STRICT_KEYS: bool> From<ConfigValue> for UntaggedConfigValue<STRICT_KEYS> {
+  fn from(value: ConfigValue) -> Self {
+    Self(value)
+  }
+}
+impl<const STRICT_KEYS: bool> Serialize for UntaggedConfigValue<STRICT_KEYS> {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    UntaggedConfigValueRef(&self.0).serialize(s)
+  }
+}
 impl<'de, const STRICT_KEYS: bool> Deserialize<'de> for UntaggedConfigValue<STRICT_KEYS> {
   fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
     struct Visitor<const STRICT_KEYS: bool>;
@@ -200,7 +241,6 @@ fwd! {
   fn objects_equal(a: &ConfigObject, b: &ConfigObject) -> bool => { let mut st = Vec::new(); a.len() == b.len() && a.entries.iter().all(|(k, v)| b.get(k).is_some_and(|ov| eq_step(v, ov, &mut st))) && eq_stack(st) };
   pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool => eq_flat(a, b).unwrap_or_else(|| eq_stack(vec![(a, b)]));
   fn val_bit(v: &ConfigValue) -> u8 => match v { ConfigValue::Null => 1, ConfigValue::Bool(_) => 2, ConfigValue::Int(_) | ConfigValue::Float(_) => 4, ConfigValue::String(_) => 8, ConfigValue::Array(_) => 16, ConfigValue::Object(_) => 32 };
-  fn tag_vals(f: &Field) -> Option<&[String]> => match &f.schema { SchemaType::String { one_of: Some(v), .. } if f.required && f.default.is_none() && !v.is_empty() => Some(v), _ => None };
   fn err(segs: &[Seg<'_>], message: String) -> SchemaError => SchemaError { path: format_path(segs), message };
   fn num_str(v: &ConfigValue) -> String => match v { ConfigValue::Int(i) => i.to_string(), ConfigValue::Float(f) => f.to_string(), _ => String::new() };
   fn cmp_f64_bound(v: &ConfigValue, b: f64) -> (Option<Ordering>, f64) => (match *v { ConfigValue::Int(i) => cmp_i64_f64(i, b), ConfigValue::Float(f) => f.partial_cmp(&b), _ => None }, b);
@@ -208,8 +248,7 @@ fwd! {
   fn push_opt(out: &mut Vec<(String, ConfigValue)>, k: &str, v: Option<ConfigValue>) => if let Some(v) = v { out.push((k.into(), v)); };
   fn eq_step<'a>(a: &'a ConfigValue, b: &'a ConfigValue, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool => eq_flat(a, b).unwrap_or_else(|| { st.push((a, b)); true });
   fn format_path(segs: &[Seg<'_>]) -> String => { let mut out = String::from("$"); segs.iter().for_each(|&s| match s { Seg::Field(k) => _ = write!(out, ".{k}"), Seg::Index(i) => _ = write!(out, "[{i}]") }); out };
-  fn schema_kind_mask(s: &SchemaType, d: usize) -> u8 => if d >= schema::MAX_SCHEMA_DEPTH { 63 } else { match s { SchemaType::Any => 63, SchemaType::Null => 1, SchemaType::Boolean => 2, SchemaType::Number { .. } | SchemaType::Integer { .. } => 4, SchemaType::String { .. } => 8, SchemaType::Array { .. } => 16, SchemaType::Object { .. } | SchemaType::Map { .. } => 32, SchemaType::Optional { inner } => 1 | schema_kind_mask(inner, d + 1), SchemaType::Union { variants } => variants.iter().fold(0, |m, v| m | schema_kind_mask(v, d + 1)) } };
-  fn build_obj_index(fields: &BTreeMap<String, Field>) -> Box<ObjectIndex> => Box::new(ObjectIndex { total: fields.len(), required: fields.iter().filter(|(_, f)| f.required).map(|(k, _)| k.clone()).collect(), req_or_def: fields.iter().filter(|(_, f)| f.required || f.default.is_some()).map(|(k, _)| k.clone()).collect() });
+  fn schema_kind_mask(s: &SchemaType, d: usize) -> u8 => if d >= schema::MAX_SCHEMA_DEPTH { 63 } else { match s { SchemaType::Any => 63, SchemaType::Null => 1, SchemaType::Boolean => 2, SchemaType::Number { .. } | SchemaType::Integer { .. } => 4, SchemaType::String { .. } => 8, SchemaType::Array { .. } | SchemaType::BoundedArray { .. } => 16, SchemaType::Object { .. } | SchemaType::Map { .. } => 32, SchemaType::Optional { inner } => 1 | schema_kind_mask(inner, d + 1), SchemaType::Union { variants } => variants.iter().fold(0, |m, v| m | schema_kind_mask(v, d + 1)) } };
 }
 fn eq_flat(a: &ConfigValue, b: &ConfigValue) -> Option<bool> {
   use ConfigValue as V;
@@ -251,83 +290,7 @@ pub enum SchemaType {
   Optional { inner: Box<SchemaType> },
   Map { values: Box<SchemaType> },
   Integer { min: Option<i64>, max: Option<i64> },
-}
-
-#[derive(Default)]
-struct FieldCache {
-  default_res: OnceLock<Result<(ConfigValue, usize), SchemaError>>,
-  obj: OnceLock<Box<ObjectIndex>>,
-  union: OnceLock<Box<UnionIndex>>,
-  one_of: OnceLock<HashSet<String>>,
-}
-impl Clone for FieldCache {
-  fn clone(&self) -> Self {
-    Self::default()
-  }
-}
-impl PartialEq for FieldCache {
-  fn eq(&self, _: &Self) -> bool {
-    true
-  }
-}
-impl fmt::Debug for FieldCache {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("..")
-  }
-}
-
-struct ObjectIndex {
-  total: usize,
-  required: Vec<String>,
-  req_or_def: Vec<String>,
-}
-struct DiscIndex {
-  key: String,
-  tags: HashMap<String, Vec<usize>>,
-  fallbacks: Vec<usize>,
-}
-struct UnionIndex {
-  variant_count: usize,
-  masks: Vec<u8>,
-  disc: Option<DiscIndex>,
-}
-fn build_union_index(variants: &[SchemaType]) -> Box<UnionIndex> {
-  let masks = variants.iter().map(|v| schema_kind_mask(v, 0)).collect();
-  let (mut kc, mut objs) = (HashMap::<&str, (usize, HashMap<&str, usize>)>::new(), 0usize);
-  for var in variants {
-    if let SchemaType::Object { fields, .. } = var {
-      objs += 1;
-      for (k, f) in fields {
-        if let Some(vals) = tag_vals(f) {
-          let (t, c) = kc.entry(k.as_str()).or_default();
-          *t += 1;
-          vals.iter().for_each(|v| *c.entry(v.as_str()).or_insert(0) += 1);
-        }
-      }
-    }
-  }
-  let disc = (objs >= 2)
-    .then(|| kc.into_iter().filter_map(|(k, (t, c))| (t >= 2 && c.len() >= 2).then_some((k, (c.len(), usize::MAX - c.values().copied().max().unwrap_or(usize::MAX), t)))).max_by_key(|&(_, s)| s))
-    .flatten()
-    .map(|(tk, _)| {
-      let (mut tags, mut fallbacks) = (HashMap::<String, Vec<usize>>::new(), Vec::new());
-      for (i, var) in variants.iter().enumerate() {
-        if let SchemaType::Object { fields, .. } = var
-          && let Some(vals) = fields.get(tk).and_then(tag_vals)
-        {
-          vals.iter().for_each(|v| {
-            let e = tags.entry(v.clone()).or_default();
-            if e.last() != Some(&i) {
-              e.push(i);
-            }
-          });
-        } else {
-          fallbacks.push(i);
-        }
-      }
-      DiscIndex { key: tk.to_owned(), tags, fallbacks }
-    });
-  Box::new(UnionIndex { variant_count: variants.len(), masks, disc })
+  BoundedArray { items: Box<SchemaType>, min_items: Option<usize>, max_items: Option<usize>, unique_items: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -338,12 +301,10 @@ pub struct Field {
   pub default: Option<ConfigValue>,
   #[serde(default)]
   pub description: Option<String>,
-  #[serde(skip)]
-  cache: FieldCache,
 }
 impl Field {
   fwd! {
-    pub fn new(schema: SchemaType, required: bool) -> Self => Self { schema, required, default: None, description: None, cache: FieldCache::default() };
+    pub fn new(schema: SchemaType, required: bool) -> Self => Self { schema, required, default: None, description: None };
     pub fn with_default(mut self, default: ConfigValue) -> Self => { self.default = Some(default); self };
     pub fn with_description(mut self, description: impl Into<String>) -> Self => { self.description = Some(description.into()); self };
   }
@@ -377,6 +338,22 @@ impl fmt::Display for SchemaError {
   }
 }
 impl std::error::Error for SchemaError {}
+
+#[derive(Debug, Clone)]
+pub struct ArrayBuilder {
+  items: SchemaType,
+  min_items: Option<usize>,
+  max_items: Option<usize>,
+  unique_items: bool,
+}
+impl ArrayBuilder {
+  fwd! {
+    pub fn min_items(mut self, min: usize) -> Self => { self.min_items = Some(min); self };
+    pub fn max_items(mut self, max: usize) -> Self => { self.max_items = Some(max); self };
+    pub fn unique_items(mut self, unique: bool) -> Self => { self.unique_items = unique; self };
+    pub fn build(self) -> SchemaType => if self.min_items.is_none() && !self.unique_items { SchemaType::Array { items: Box::new(self.items), max_items: self.max_items } } else { SchemaType::BoundedArray { items: Box::new(self.items), min_items: self.min_items, max_items: self.max_items, unique_items: self.unique_items } };
+  }
+}
 
 #[derive(Debug, Clone)]
 pub struct ObjectBuilder {
@@ -428,22 +405,26 @@ type OneOfEntry = ((usize, usize), HashMap<String, usize>);
 thread_local! {
   static ONE_OF_CACHE: RefCell<Vec<OneOfEntry>> = const { RefCell::new(Vec::new()) };
 }
-fn check_one_of(a: &[String], s: &str, fc: Option<&FieldCache>) -> bool {
+fn check_one_of(a: &[String], s: &str) -> bool {
   if a.len() <= INDEX_THRESHOLD {
     return a.iter().any(|x| x == s);
-  }
-  if let Some(fc) = fc {
-    return fc.one_of.get_or_init(|| a.iter().cloned().collect()).contains(s);
   }
   let (key, build) = ((a.as_ptr() as usize, a.len()), || a.iter().enumerate().map(|(i, v)| (v.clone(), i)).collect::<HashMap<_, _>>());
   ONE_OF_CACHE.with(|cell| {
     let mut c = cell.borrow_mut();
     if let Some((_, map)) = c.iter_mut().find(|(k, _)| *k == key) {
-      return map.get(s).is_some_and(|&i| a.get(i).is_some_and(|x| x == s))
-        || (a.iter().any(|x| x == s) && {
-          *map = build();
-          true
-        });
+      if let Some(&i) = map.get(s) {
+        if a.get(i).is_some_and(|x| x == s) {
+          return true;
+        }
+        *map = build();
+        return map.contains_key(s);
+      }
+      if a.iter().any(|x| x == s) {
+        *map = build();
+        return true;
+      }
+      return false;
     }
     let map = build();
     let hit = map.contains_key(s);
@@ -455,31 +436,130 @@ fn check_one_of(a: &[String], s: &str, fc: Option<&FieldCache>) -> bool {
   })
 }
 
-fn resolve_default<'a>(k: &'a str, f: &'a Field, def: &'a ConfigValue, segs: &mut Vec<Seg<'a>>, d: usize, max_depth: &mut usize) -> Result<ConfigValue, SchemaError> {
-  segs.push(Seg::Field(k));
-  let res = if d >= schema::MAX_SCHEMA_DEPTH {
-    Err(err(segs, format!("schema validation nesting depth exceeded (limit: {})", schema::MAX_SCHEMA_DEPTH)))
-  } else {
-    match f.cache.default_res.get_or_init(|| {
-      let mut rm = 0;
-      eval::<true>(&f.schema, def, &mut Vec::new(), 0, &mut rm, Some(&f.cache)).map(|v| (v.into_owned(), rm))
-    }) {
-      Ok((val, rm)) if d + *rm < schema::MAX_SCHEMA_DEPTH => {
-        *max_depth = (*max_depth).max(d + *rm);
-        Ok(val.clone())
-      }
-      Ok(_) => eval::<true>(&f.schema, def, segs, d, max_depth, Some(&f.cache)).map(Cow::into_owned),
-      Err(e) => Err(SchemaError { path: if e.path == "$" { format_path(segs) } else { format!("{}{}", format_path(segs), &e.path[1..]) }, message: e.message.clone() }),
+fn hash_config_value(v: &ConfigValue, h: &mut DefaultHasher, d: usize) {
+  use ConfigValue as V;
+  if d >= schema::MAX_SCHEMA_DEPTH {
+    val_bit(v).hash(h);
+    return;
+  }
+  match v {
+    V::Null => 0u8.hash(h),
+    V::Bool(b) => {
+      1u8.hash(h);
+      b.hash(h);
     }
-  };
-  segs.pop();
-  res
+    V::Int(i) => {
+      2u8.hash(h);
+      i.hash(h);
+    }
+    V::Float(f) if f.is_nan() => 3u8.hash(h),
+    V::Float(f) if f.fract() == 0.0 && (I64_MIN_F64..-I64_MIN_F64).contains(f) => {
+      2u8.hash(h);
+      (*f as i64).hash(h);
+    }
+    V::Float(f) => {
+      4u8.hash(h);
+      (if *f == 0.0 { 0.0_f64.to_bits() } else { f.to_bits() }).hash(h);
+    }
+    V::String(s) => {
+      5u8.hash(h);
+      s.hash(h);
+    }
+    V::Array(items) => {
+      6u8.hash(h);
+      items.len().hash(h);
+      for item in items {
+        hash_config_value(item, h, d + 1);
+      }
+    }
+    V::Object(obj) => {
+      7u8.hash(h);
+      obj.len().hash(h);
+      let mut acc = 0u64;
+      for (k, val) in obj {
+        let mut eh = DefaultHasher::new();
+        k.hash(&mut eh);
+        hash_config_value(val, &mut eh, d + 1);
+        acc ^= eh.finish();
+      }
+      acc.hash(h);
+    }
+  }
 }
-fn eval_at<'a, const RESOLVE: bool>(
-  seg: Seg<'a>, schema: &'a SchemaType, val: &'a ConfigValue, segs: &mut Vec<Seg<'a>>, d: usize, max_depth: &mut usize, fc: Option<&'a FieldCache>,
+
+fn find_duplicate_item(items: &[ConfigValue]) -> Option<(usize, usize)> {
+  if items.len() <= 1 {
+    return None;
+  }
+  if items.len() <= 16 {
+    for i in 1..items.len() {
+      for j in 0..i {
+        if deep_equal(&items[j], &items[i]) {
+          return Some((j, i));
+        }
+      }
+    }
+    return None;
+  }
+  let mut buckets: HashMap<u64, Vec<usize>> = HashMap::with_capacity(items.len());
+  for (i, item) in items.iter().enumerate() {
+    let mut h = DefaultHasher::new();
+    hash_config_value(item, &mut h, 0);
+    let bucket = buckets.entry(h.finish()).or_default();
+    if let Some(&first) = bucket.iter().find(|&&j| deep_equal(&items[j], item)) {
+      return Some((first, i));
+    }
+    bucket.push(i);
+  }
+  None
+}
+
+#[derive(Clone, Copy)]
+struct ArrayRules {
+  min: Option<usize>,
+  max: Option<usize>,
+  unique: bool,
+}
+
+fn eval_array<'a, const RESOLVE: bool>(
+  items: &'a SchemaType, rules: ArrayRules, arr: &'a [ConfigValue], val: &'a ConfigValue, segs: &mut Vec<Seg<'a>>, d: usize, max_depth: &mut usize,
 ) -> Result<Cow<'a, ConfigValue>, SchemaError> {
+  if let Some(m) = rules.min
+    && arr.len() < m
+  {
+    return Err(err(segs, format!("fewer than {m} items")));
+  }
+  if let Some(m) = rules.max
+    && arr.len() > m
+  {
+    return Err(err(segs, format!("more than {m} items")));
+  }
+  let mut out: Option<Vec<ConfigValue>> = None;
+  for (i, item) in arr.iter().enumerate() {
+    let res = eval_at::<RESOLVE>(Seg::Index(i), items, item, segs, d + 1, max_depth)?;
+    if let Some(vec) = &mut out {
+      vec.push(res.into_owned());
+    } else if let Cow::Owned(u) = res {
+      let mut vec = Vec::with_capacity(arr.len());
+      vec.extend_from_slice(&arr[..i]);
+      vec.push(u);
+      out = Some(vec);
+    }
+  }
+  if rules.unique
+    && let Some((first, dup)) = find_duplicate_item(out.as_deref().unwrap_or(arr))
+  {
+    return Err(err(segs, format!("duplicate item at index {dup} (matches index {first})")));
+  }
+  Ok(out.map_or(Cow::Borrowed(val), |a| Cow::Owned(ConfigValue::Array(a))))
+}
+
+fn resolve_default<'a>(k: &'a str, f: &'a Field, def: &'a ConfigValue, segs: &mut Vec<Seg<'a>>, d: usize, max_depth: &mut usize) -> Result<ConfigValue, SchemaError> {
+  eval_at::<true>(Seg::Field(k), &f.schema, def, segs, d, max_depth).map(Cow::into_owned)
+}
+fn eval_at<'a, const RESOLVE: bool>(seg: Seg<'a>, schema: &'a SchemaType, val: &'a ConfigValue, segs: &mut Vec<Seg<'a>>, d: usize, max_depth: &mut usize) -> Result<Cow<'a, ConfigValue>, SchemaError> {
   segs.push(seg);
-  let res = eval::<RESOLVE>(schema, val, segs, d, max_depth, fc);
+  let res = eval::<RESOLVE>(schema, val, segs, d, max_depth);
   segs.pop();
   res
 }
@@ -487,47 +567,25 @@ fn eval_at<'a, const RESOLVE: bool>(
 fn eval_object<'a, const RESOLVE: bool>(
   fields: &'a BTreeMap<String, Field>, strict: bool, entries: &'a ConfigObject, val: &'a ConfigValue, segs: &mut Vec<Seg<'a>>, d: usize, max_depth: &mut usize,
 ) -> Result<Cow<'a, ConfigValue>, SchemaError> {
-  let (mut updates, mut appends, mut first_unknown) = (Vec::new(), Vec::new(), None);
-  let indexed = (fields.len() > INDEX_THRESHOLD).then(|| fields.values().next()).flatten().map(|f| f.cache.obj.get_or_init(|| build_obj_index(fields))).filter(|i| i.total == fields.len());
-  if let Some(idx) = indexed {
-    for k in if RESOLVE { &idx.req_or_def } else { &idx.required } {
-      if !entries.contains_key(k) {
-        let Some(f) = fields.get(k) else { continue };
-        match &f.default {
-          Some(def) if RESOLVE => appends.push((k.as_str(), resolve_default(k, f, def, segs, d + 1, max_depth)?)),
-          _ => return Err(err(segs, format!("missing required field \"{k}\""))),
-        }
-      }
-    }
-    for (i, (k, v)) in entries.iter().enumerate() {
-      if let Some(f) = fields.get(k) {
-        if let Cow::Owned(u) = eval_at::<RESOLVE>(Seg::Field(k), &f.schema, v, segs, d + 1, max_depth, Some(&f.cache))? {
+  let (mut updates, mut appends) = (Vec::new(), Vec::new());
+  let mut matched = 0usize;
+  for (k, f) in fields {
+    match if matched < entries.len() { entries.pos(k) } else { None } {
+      Some(i) => {
+        matched += 1;
+        if let Cow::Owned(u) = eval_at::<RESOLVE>(Seg::Field(k), &f.schema, &entries.entries[i].1, segs, d + 1, max_depth)? {
           updates.push((i, u));
         }
-      } else if strict {
-        first_unknown.get_or_insert(k.as_str());
       }
-    }
-  } else {
-    let mut matched = 0usize;
-    for (k, f) in fields {
-      match if matched < entries.len() { entries.pos(k) } else { None } {
-        Some(i) => {
-          matched += 1;
-          if let Cow::Owned(u) = eval_at::<RESOLVE>(Seg::Field(k), &f.schema, &entries.entries[i].1, segs, d + 1, max_depth, Some(&f.cache))? {
-            updates.push((i, u));
-          }
-        }
-        None if RESOLVE && let Some(def) = &f.default => appends.push((k.as_str(), resolve_default(k, f, def, segs, d + 1, max_depth)?)),
-        None if f.required => return Err(err(segs, format!("missing required field \"{k}\""))),
-        None => {}
-      }
-    }
-    if strict && matched != entries.len() {
-      first_unknown = entries.iter().find_map(|(u, _)| (!fields.contains_key(u)).then_some(u.as_str()));
+      None if RESOLVE && let Some(def) = &f.default => appends.push((k.as_str(), resolve_default(k, f, def, segs, d + 1, max_depth)?)),
+      None if f.required => return Err(err(segs, format!("missing required field \"{k}\""))),
+      None => {}
     }
   }
-  if let Some(u) = first_unknown {
+  if strict
+    && matched != entries.len()
+    && let Some(u) = entries.iter().find_map(|(u, _)| (!fields.contains_key(u)).then_some(u.as_str()))
+  {
     return Err(err(segs, format!("unknown field \"{u}\"")));
   }
   if updates.is_empty() && appends.is_empty() {
@@ -541,46 +599,21 @@ fn eval_object<'a, const RESOLVE: bool>(
 
 fn eval_union<'a, const RESOLVE: bool>(variants: &'a [SchemaType], v: &'a ConfigValue, segs: &mut Vec<Seg<'a>>, d: usize, max_depth: &mut usize) -> Result<Cow<'a, ConfigValue>, SchemaError> {
   let (vbit, mut sub) = (val_bit(v), Vec::new());
-  let idx = variants
-    .iter()
-    .find_map(|var| if let SchemaType::Object { fields, .. } = var { fields.values().next() } else { None })
-    .and_then(|f| Some(f.cache.union.get_or_init(|| build_union_index(variants)).as_ref()).filter(|ix| ix.variant_count == variants.len()));
-  let mut try_var = |i: usize, mask: u8| -> Option<Cow<'a, ConfigValue>> {
-    if (mask & vbit) == 0 {
-      return None;
+  for var in variants {
+    if (schema_kind_mask(var, 0) & vbit) == 0 {
+      continue;
     }
     sub.clear();
     let mut vd = d + 1;
-    let ok = eval::<RESOLVE>(&variants[i], v, &mut sub, d + 1, &mut vd, None).ok()?;
-    *max_depth = (*max_depth).max(vd);
-    Some(ok)
-  };
-  if let (Some(idx), ConfigValue::Object(entries)) = (idx, v)
-    && let Some(disc) = &idx.disc
-  {
-    let mut b = entries.get(&disc.key).and_then(ConfigValue::as_str).and_then(|s| disc.tags.get(s)).map_or(&[][..], Vec::as_slice).iter().copied().peekable();
-    let mut f = disc.fallbacks.iter().copied().peekable();
-    while let Some(i) = match (b.peek(), f.peek()) {
-      (Some(&x), Some(&y)) if x < y => b.next(),
-      (Some(_), None) => b.next(),
-      _ => f.next(),
-    } {
-      if let Some(ok) = try_var(i, idx.masks[i]) {
-        return Ok(ok);
-      }
-    }
-  } else {
-    for (i, var) in variants.iter().enumerate() {
-      if let Some(ok) = try_var(i, idx.map_or_else(|| schema_kind_mask(var, 0), |ix| ix.masks[i])) {
-        return Ok(ok);
-      }
+    if let Ok(ok) = eval::<RESOLVE>(var, v, &mut sub, d + 1, &mut vd) {
+      *max_depth = (*max_depth).max(vd);
+      return Ok(ok);
     }
   }
-  drop(try_var);
   let (mut base, mut reasons) = (None, Vec::with_capacity(variants.len()));
   for var in variants {
     sub.clear();
-    if let Err(e) = eval::<RESOLVE>(var, v, &mut sub, d + 1, &mut 0, None) {
+    if let Err(e) = eval::<RESOLVE>(var, v, &mut sub, d + 1, &mut 0) {
       reasons.push(if e.path == "$" { e.message } else { format!("{}{}: {}", base.get_or_insert_with(|| format_path(segs)), &e.path[1..], e.message) });
     }
   }
@@ -588,9 +621,7 @@ fn eval_union<'a, const RESOLVE: bool>(variants: &'a [SchemaType], v: &'a Config
   Err(err(segs, format!("no union variant matched a {}{s}", v.kind())))
 }
 
-fn eval<'a, const RESOLVE: bool>(
-  schema: &'a SchemaType, val: &'a ConfigValue, segs: &mut Vec<Seg<'a>>, d: usize, max_depth: &mut usize, field_cache: Option<&'a FieldCache>,
-) -> Result<Cow<'a, ConfigValue>, SchemaError> {
+fn eval<'a, const RESOLVE: bool>(schema: &'a SchemaType, val: &'a ConfigValue, segs: &mut Vec<Seg<'a>>, d: usize, max_depth: &mut usize) -> Result<Cow<'a, ConfigValue>, SchemaError> {
   use ConfigValue as V;
   if d >= schema::MAX_SCHEMA_DEPTH {
     return Err(err(segs, format!("schema validation nesting depth exceeded (limit: {})", schema::MAX_SCHEMA_DEPTH)));
@@ -611,40 +642,26 @@ fn eval<'a, const RESOLVE: bool>(
           return Err(err(segs, format!("string longer than {} chars", max_len.unwrap_or(0))));
         }
       }
-      if one_of.as_ref().is_some_and(|a| !check_one_of(a, s, field_cache)) {
+      if one_of.as_ref().is_some_and(|a| !check_one_of(a, s)) {
         return Err(err(segs, format!("value must be one of {:?}", one_of.as_deref().unwrap_or(&[]))));
       }
       Ok(Cow::Borrowed(val))
     }
-    (SchemaType::Array { items, max_items }, V::Array(arr)) => {
-      if max_items.is_some_and(|m| arr.len() > m) {
-        return Err(err(segs, format!("more than {} items", max_items.unwrap_or(0))));
-      }
-      let mut out: Option<Vec<ConfigValue>> = None;
-      for (i, item) in arr.iter().enumerate() {
-        let res = eval_at::<RESOLVE>(Seg::Index(i), items, item, segs, d + 1, max_depth, None)?;
-        if let Some(vec) = &mut out {
-          vec.push(res.into_owned());
-        } else if let Cow::Owned(u) = res {
-          let mut vec = Vec::with_capacity(arr.len());
-          vec.extend_from_slice(&arr[..i]);
-          vec.push(u);
-          out = Some(vec);
-        }
-      }
-      Ok(out.map_or(Cow::Borrowed(val), |a| Cow::Owned(V::Array(a))))
+    (SchemaType::Array { items, max_items }, V::Array(arr)) => eval_array::<RESOLVE>(items, ArrayRules { min: None, max: *max_items, unique: false }, arr, val, segs, d, max_depth),
+    (SchemaType::BoundedArray { items, min_items, max_items, unique_items }, V::Array(arr)) => {
+      eval_array::<RESOLVE>(items, ArrayRules { min: *min_items, max: *max_items, unique: *unique_items }, arr, val, segs, d, max_depth)
     }
     (SchemaType::Object { fields, strict }, V::Object(entries)) => eval_object::<RESOLVE>(fields, *strict, entries, val, segs, d, max_depth),
     (SchemaType::Map { values }, V::Object(entries)) => {
       let mut out: Option<ConfigObject> = None;
       for (i, (k, v)) in entries.iter().enumerate() {
-        if let Cow::Owned(u) = eval_at::<RESOLVE>(Seg::Field(k), values, v, segs, d + 1, max_depth, None)? {
+        if let Cow::Owned(u) = eval_at::<RESOLVE>(Seg::Field(k), values, v, segs, d + 1, max_depth)? {
           out.get_or_insert_with(|| entries.clone()).entries[i].1 = u;
         }
       }
       Ok(out.map_or(Cow::Borrowed(val), |o| Cow::Owned(V::Object(o))))
     }
-    (SchemaType::Optional { inner }, v) => eval::<RESOLVE>(inner, v, segs, d + 1, max_depth, field_cache),
+    (SchemaType::Optional { inner }, v) => eval::<RESOLVE>(inner, v, segs, d + 1, max_depth),
     (SchemaType::Union { variants }, v) => eval_union::<RESOLVE>(variants, v, segs, d, max_depth),
     (_, got) => Err(err(segs, format!("expected {}, got {}", schema.name(), got.kind()))),
   }
@@ -652,11 +669,13 @@ fn eval<'a, const RESOLVE: bool>(
 
 impl SchemaType {
   fwd! {
+    pub fn array(items: SchemaType) -> ArrayBuilder => ArrayBuilder { items, min_items: None, max_items: None, unique_items: false };
     pub fn object() -> ObjectBuilder => ObjectBuilder { fields: BTreeMap::new(), strict: true, last: None };
-    pub fn name(&self) -> &'static str => match self { Self::Any => "any", Self::Null => "null", Self::Boolean => "boolean", Self::Number { .. } | Self::Integer { .. } => "number", Self::String { .. } => "string", Self::Array { .. } => "array", Self::Object { .. } => "object", Self::Union { .. } => "union", Self::Optional { .. } => "optional", Self::Map { .. } => "map" };
-    pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> => eval::<false>(self, value, &mut Vec::new(), 0, &mut 0, None).map(|_| ());
-    pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, SchemaError> => eval::<true>(self, value, &mut Vec::new(), 0, &mut 0, None).map(Cow::into_owned);
+    pub fn name(&self) -> &'static str => match self { Self::Any => "any", Self::Null => "null", Self::Boolean => "boolean", Self::Number { .. } | Self::Integer { .. } => "number", Self::String { .. } => "string", Self::Array { .. } | Self::BoundedArray { .. } => "array", Self::Object { .. } => "object", Self::Union { .. } => "union", Self::Optional { .. } => "optional", Self::Map { .. } => "map" };
+    pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> => eval::<false>(self, value, &mut Vec::new(), 0, &mut 0).map(|_| ());
+    pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, SchemaError> => eval::<true>(self, value, &mut Vec::new(), 0, &mut 0).map(Cow::into_owned);
     pub fn to_json_schema(&self, title: Option<&str>, description: Option<&str>) -> ConfigValue => { let mut e = vec![("$schema".into(), ConfigValue::String("https://json-schema.org/draft/2020-12/schema".into()))]; push_opt(&mut e, "title", title.map(|s| ConfigValue::String(s.into()))); push_opt(&mut e, "description", description.map(|s| ConfigValue::String(s.into()))); self.write_json_schema(0, &mut e); ConfigValue::object(e) };
+    pub fn to_json_schema_document(&self, title: Option<&str>, description: Option<&str>) -> UntaggedConfigValue => UntaggedConfigValue(self.to_json_schema(title, description));
   }
   fn write_json_schema(&self, depth: usize, out: &mut Vec<(String, ConfigValue)>) {
     use ConfigValue as V;
@@ -694,6 +713,12 @@ impl SchemaType {
       Self::Array { items, max_items } => {
         out.push(("items".into(), node(items)));
         push_opt(out, "maxItems", max_items.map(int_len));
+      }
+      Self::BoundedArray { items, min_items, max_items, unique_items } => {
+        out.push(("items".into(), node(items)));
+        push_opt(out, "minItems", min_items.map(int_len));
+        push_opt(out, "maxItems", max_items.map(int_len));
+        push_opt(out, "uniqueItems", (*unique_items).then_some(V::Bool(true)));
       }
       Self::Object { fields, strict } => {
         let (mut props, mut req) = (Vec::with_capacity(fields.len()), Vec::new());
