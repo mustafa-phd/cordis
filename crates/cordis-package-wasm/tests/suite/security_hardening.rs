@@ -834,16 +834,23 @@ fn trust_store_load_from_path_allows_symlinked_ancestors_and_rejects_symlinked_k
   let dir_key = trust_dir.join("k1.trust.postcard");
   std::fs::write(&dir_key, &key_bytes).unwrap();
 
-  // Single key file and key directory under symlinked ancestor both succeed.
-  let loaded_single = TrustStore::load_from_path(&sym_parent.join("trusted.trust.postcard")).expect("single trust key under symlinked ancestor must load");
+  // Canonical real key file and key directory both load cleanly.
+  let loaded_single = TrustStore::load_from_path(&single_key).expect("canonical single trust key must load");
   assert!(loaded_single.get(&kp.public_key().key_id()).is_some());
 
-  let loaded_dir = TrustStore::load_from_path(&sym_parent.join("keys")).expect("trust key directory under symlinked ancestor must load");
+  let loaded_dir = TrustStore::load_from_path(&trust_dir).expect("canonical trust key directory must load");
   assert!(loaded_dir.get(&kp.public_key().key_id()).is_some());
 
-  // Symlinked key file inside the trust directory fails closed.
+  // Symlinked ancestor components fail closed for both single files and directories.
+  let err_sym_single = TrustStore::load_from_path(&sym_parent.join("trusted.trust.postcard")).expect_err("single trust key under symlinked ancestor must fail");
+  assert!(matches!(err_sym_single, IntegrityError::Io { .. }));
+
+  let err_sym_dir = TrustStore::load_from_path(&sym_parent.join("keys")).expect_err("trust key directory under symlinked ancestor must fail");
+  assert!(matches!(err_sym_dir, IntegrityError::Io { .. }));
+
+  // Symlinked key file inside the real trust directory also fails closed.
   symlink(&single_key, trust_dir.join("evil.trust.postcard")).unwrap();
-  let err = TrustStore::load_from_path(&sym_parent.join("keys")).expect_err("symlinked key inside trust directory must fail");
+  let err = TrustStore::load_from_path(&trust_dir).expect_err("symlinked key inside trust directory must fail");
   assert!(matches!(err, IntegrityError::Io { .. }));
 }
 

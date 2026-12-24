@@ -326,6 +326,16 @@ pub mod error {
     UntrustedKey {
       key_id: Blake3Hash,
     },
+    SignatureNotYetValid {
+      key_id: Blake3Hash,
+      not_before: u64,
+      now: u64,
+    },
+    SignatureExpired {
+      key_id: Blake3Hash,
+      expires_at: u64,
+      now: u64,
+    },
     DigestMismatch {
       expected: Blake3Hash,
       actual: Blake3Hash,
@@ -403,6 +413,8 @@ pub mod error {
         Self::InvalidSignatureEnvelope { reason } => write!(f, "invalid ML-DSA-65 signature envelope: {reason}"),
         Self::RevokedKey { key_id } => write!(f, "revoked ML-DSA-65 signing key: {key_id}"),
         Self::UntrustedKey { key_id } => write!(f, "untrusted ML-DSA-65 signing key: {key_id}"),
+        Self::SignatureNotYetValid { key_id, not_before, now } => write!(f, "ML-DSA-65 signature for key {key_id} is not yet valid: not_before {not_before}, now {now}"),
+        Self::SignatureExpired { key_id, expires_at, now } => write!(f, "ML-DSA-65 signature for key {key_id} is expired: expires_at {expires_at}, now {now}"),
         Self::DigestMismatch { expected, actual } => write!(f, "BLAKE3 artifact digest mismatch: expected {expected}, got {actual}"),
         Self::InvalidSignature { key_id } => write!(f, "invalid ML-DSA-65 signature for key {key_id}"),
         Self::PluginNameMismatch { expected, actual: Some(a) } => write!(f, "WASM signature plugin_name mismatch: expected \"{expected}\", got \"{a}\""),
@@ -1428,13 +1440,17 @@ pub mod manifest {
     }
 
     /// Unified signed envelope body binding the WASM artifact BLAKE3 digest, optional plugin name,
-    /// and optional canonical manifest digest.
+    /// optional canonical manifest digest, and optional `[not_before, expires_at]` UNIX-second validity window.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct WasmArtifactSignatureBody {
       pub artifact_digest: Blake3Hash,
       pub plugin_name: Option<String>,
       pub manifest_digest: Option<Blake3Hash>,
+      #[serde(default)]
+      pub not_before: Option<u64>,
+      #[serde(default)]
+      pub expires_at: Option<u64>,
     }
 
     pub type WasmSignedEnvelope = SignedEnvelope<WasmArtifactSignatureBody>;
@@ -1589,21 +1605,53 @@ pub mod manifest {
       hash_opt(&mut h, body.manifest_digest.as_ref(), |h, d| {
         h.update(d.as_bytes());
       });
+      hash_opt_u64(&mut h, body.not_before);
+      hash_opt_u64(&mut h, body.expires_at);
       h.finalize()
     }
 
-    fn sign_artifact_with(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>, det: bool) -> Result<WasmSignedEnvelope, WasmHostError> {
-      let body = WasmArtifactSignatureBody { artifact_digest: blake3_hash(wasm), plugin_name, manifest_digest: manifest.map(manifest_canonical_digest) };
+    fn validate_validity_window(not_before: Option<u64>, expires_at: Option<u64>) -> Result<(), WasmHostError> {
+      if let (Some(nb), Some(exp)) = (not_before, expires_at)
+        && nb > exp
+      {
+        return Err(sig_err(format!("inverted signature validity window: not_before ({nb}) > expires_at ({exp})")));
+      }
+      Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn current_unix_secs() -> u64 {
+      std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    }
+
+    fn sign_artifact_with(
+      sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>, not_before: Option<u64>, expires_at: Option<u64>, det: bool,
+    ) -> Result<WasmSignedEnvelope, WasmHostError> {
+      validate_validity_window(not_before, expires_at)?;
+      let body = WasmArtifactSignatureBody { artifact_digest: blake3_hash(wasm), plugin_name, manifest_digest: manifest.map(manifest_canonical_digest), not_before, expires_at };
       SignedEnvelope::sign_with(sk, WASM_SIGNATURE_ENVELOPE_VERSION, body, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, det).map_err(sig_err)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn sign_wasm_artifact(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>) -> Result<WasmSignedEnvelope, WasmHostError> {
-      sign_artifact_with(sk, wasm, plugin_name, manifest, false)
+      sign_artifact_with(sk, wasm, plugin_name, manifest, None, None, false)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sign_wasm_artifact_with_window(
+      sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>, not_before: Option<u64>, expires_at: Option<u64>,
+    ) -> Result<WasmSignedEnvelope, WasmHostError> {
+      sign_artifact_with(sk, wasm, plugin_name, manifest, not_before, expires_at, false)
     }
 
     pub fn sign_wasm_artifact_deterministic(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>) -> Result<WasmSignedEnvelope, WasmHostError> {
-      sign_artifact_with(sk, wasm, plugin_name, manifest, true)
+      sign_artifact_with(sk, wasm, plugin_name, manifest, None, None, true)
+    }
+
+    pub fn sign_wasm_artifact_deterministic_with_window(
+      sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>, not_before: Option<u64>, expires_at: Option<u64>,
+    ) -> Result<WasmSignedEnvelope, WasmHostError> {
+      sign_artifact_with(sk, wasm, plugin_name, manifest, not_before, expires_at, true)
     }
 
     pub fn encode_wasm_envelope(env: &WasmSignedEnvelope) -> Result<Vec<u8>, WasmHostError> {
@@ -1611,7 +1659,9 @@ pub mod manifest {
     }
 
     pub fn decode_wasm_envelope(bytes: &[u8]) -> Result<WasmSignedEnvelope, WasmHostError> {
-      WasmSignedEnvelope::from_postcard(bytes, WASM_SIGNATURE_ENVELOPE_VERSION, "signature envelope").map_err(sig_err)
+      let env = WasmSignedEnvelope::from_postcard(bytes, WASM_SIGNATURE_ENVELOPE_VERSION, "signature envelope").map_err(sig_err)?;
+      validate_validity_window(env.body.not_before, env.body.expires_at)?;
+      Ok(env)
     }
 
     pub fn wasm_signature_sidecar_path(wasm_path: &Path) -> PathBuf {
@@ -1624,21 +1674,50 @@ pub mod manifest {
       verify_wasm_envelope_with_digest(store, blake3_hash(wasm), env, expected_name, expected_manifest)
     }
 
+    pub fn verify_wasm_envelope_at(
+      store: &TrustStore, wasm: &[u8], env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>, now_unix_secs: u64,
+    ) -> Result<VerifiedWasmArtifact, WasmHostError> {
+      verify_wasm_envelope_with_digest_at(store, blake3_hash(wasm), env, expected_name, expected_manifest, now_unix_secs)
+    }
+
     pub fn verify_wasm_envelope_with_digest(
       store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>,
+    ) -> Result<VerifiedWasmArtifact, WasmHostError> {
+      #[cfg(not(target_arch = "wasm32"))]
+      let now = current_unix_secs();
+      #[cfg(target_arch = "wasm32")]
+      let now = 0;
+      verify_wasm_envelope_with_digest_at(store, actual, env, expected_name, expected_manifest, now)
+    }
+
+    pub fn verify_wasm_envelope_with_digest_at(
+      store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>, now_unix_secs: u64,
     ) -> Result<VerifiedWasmArtifact, WasmHostError> {
       if env.version != WASM_SIGNATURE_ENVELOPE_VERSION {
         return Err(sig_err(format!("unsupported signature envelope version {} (expected {WASM_SIGNATURE_ENVELOPE_VERSION})", env.version)));
       }
+      validate_validity_window(env.body.not_before, env.body.expires_at)?;
       if actual != env.body.artifact_digest {
         return Err(WasmHostError::DigestMismatch { expected: env.body.artifact_digest, actual });
       }
-      env.verify_with_trust_store(WASM_SIGNATURE_ENVELOPE_VERSION, store, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, "signature envelope").map_err(|err| match err {
+      env.verify_with_trust_store_at(WASM_SIGNATURE_ENVELOPE_VERSION, store, now_unix_secs, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, "signature envelope").map_err(|err| match err {
         IntegrityError::RevokedKey(key_id) => WasmHostError::RevokedKey { key_id },
         IntegrityError::UntrustedKey(key_id) => WasmHostError::UntrustedKey { key_id },
+        IntegrityError::NotYetValid { key_id, not_before, now } => WasmHostError::SignatureNotYetValid { key_id, not_before, now },
+        IntegrityError::Expired { key_id, expires_at, now } => WasmHostError::SignatureExpired { key_id, expires_at, now },
         IntegrityError::VerificationFailed => WasmHostError::InvalidSignature { key_id: env.key_id },
         other => sig_err(other),
       })?;
+      if let Some(not_before) = env.body.not_before
+        && now_unix_secs < not_before
+      {
+        return Err(WasmHostError::SignatureNotYetValid { key_id: env.key_id, not_before, now: now_unix_secs });
+      }
+      if let Some(expires_at) = env.body.expires_at
+        && now_unix_secs > expires_at
+      {
+        return Err(WasmHostError::SignatureExpired { key_id: env.key_id, expires_at, now: now_unix_secs });
+      }
       if let Some(exp) = expected_name
         && env.body.plugin_name.as_deref() != Some(exp)
       {

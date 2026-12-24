@@ -9,7 +9,7 @@ Wasmtime Component Model host runtime for Cordis with versioned WIT interfaces, 
 - Per-store `StoreLimits`, fuel metering, epoch interruption tied to `Fiber` disposal, and `WasmPluginLoader` integrating with `ComponentRegistry::replace` for in-process `.wasm` hot reload.
 - Host Wasmtime runtime enabled by default via the `host` feature (`default = ["host"]`). The `safe-open` feature (included in `host`) exposes `cap-std`-backed atomic symlink-safe file and directory open helpers (`safe_open`) without pulling in Wasmtime. On `wasm32` (or with `default-features = false`), compiles `postcard` wire types and error types cleanly without host runtime dependencies.
 
-- Optional host service bridges are gated behind `bridges`, `bridge-server`, `bridge-http`, `bridge-timer`, `bridge-ssr`, `bridge-template`, `bridge-builder`, `bridge-hmr-http`, and `all-bridges`; the `std` feature enables standard-library support for `wire` DTOs while preserving `#![no_std]` + `alloc` compatibility when disabled.
+- Optional host service bridges are gated behind `bridges`, `bridge-server`, `bridge-http`, `bridge-timer`, `bridge-ssr`, `bridge-template`, `bridge-builder`, `bridge-hmr-http`, and `all-bridges`; the `std` feature enables standard-library support for `wire` DTOs while preserving `#![no_std]` + `alloc` compatibility when disabled, and the `json` feature enables optional `serde_json` interoperability for `TemplateValue`.
 
 ## Related
 

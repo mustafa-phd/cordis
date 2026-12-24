@@ -13,7 +13,5 @@ mod local_callback_dispatch;
 mod rpc_contract;
 #[cfg(all(feature = "runtime", feature = "std"))]
 mod runtime_and_plugin_contract;
-#[cfg(all(not(target_arch = "wasm32"), feature = "runtime", feature = "std"))]
-mod test_harness;
 mod wire_services;
 mod wit_contract;

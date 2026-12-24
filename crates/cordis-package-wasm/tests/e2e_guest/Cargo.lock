@@ -45,9 +45,18 @@ name = "cordis-package-wasm"
 version = "0.1.0"
 dependencies = [
  "cordis-integrity",
+ "cordis-ssr",
  "postcard",
  "serde",
- "serde_json",
+]
+
+[[package]]
+name = "cordis-ssr"
+version = "0.1.0"
+dependencies = [
+ "cordis-integrity",
+ "postcard",
+ "serde",
 ]
 
 [[package]]

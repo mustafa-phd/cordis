@@ -9,22 +9,22 @@ repository.workspace = true
 
 [features]
 default = ["runtime"]
-runtime = ["serde/std", "dep:base64", "dep:bytes", "dep:cordis-integrity", "dep:futures-util", "dep:memchr", "dep:getrandom", "dep:tokio"]
+json = ["dep:serde_json"]
+runtime = ["json", "serde/std", "dep:base64", "dep:bytes", "dep:futures-util", "dep:memchr", "dep:getrandom", "dep:tokio"]
 
 [dependencies]
 base64 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
-cordis-integrity = { path = "../cordis-integrity", default-features = false, optional = true }
+cordis-integrity = { path = "../cordis-integrity", default-features = false }
 futures-util = { workspace = true, optional = true }
 memchr = { workspace = true, optional = true }
+postcard = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true, default-features = false, features = ["alloc"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "time"], optional = true }
-
-[dev-dependencies]
-postcard = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "time"] }

@@ -1078,3 +1078,37 @@ async fn kv_batch_get_set_delete_atomicity_and_quotas() {
   let del_resp: KvDeleteManyResponse = decode_postcard(&svc.call_with_context(&host, "delete_many", del_req).await.unwrap()).unwrap();
   assert_eq!(del_resp.deleted, 1);
 }
+
+#[test]
+fn ssr_wire_head_elements_all_seven_variants_and_deep_html_node_drop() {
+  use cordis_package_wasm::abi::{decode_postcard, encode_postcard};
+  use cordis_package_wasm::wire::services::ssr::{HeadElement, HtmlNode};
+
+  let elements = [
+    (0u8, HeadElement::Meta { name: "description".into(), content: "cordis".into() }, 17usize),
+    (1u8, HeadElement::Link { rel: "stylesheet".into(), href: "/app.css".into() }, 18usize),
+    (2u8, HeadElement::Style("body{margin:0}".into()), 14usize),
+    (3u8, HeadElement::PropertyMeta { property: "og:title".into(), content: "Cordis".into() }, 14usize),
+    (4u8, HeadElement::Charset("utf-8".into()), 5usize),
+    (5u8, HeadElement::HttpEquiv { http_equiv: "refresh".into(), content: "30".into() }, 9usize),
+    (6u8, HeadElement::Preload { href: "/font.woff2".into(), as_type: "font".into(), crossorigin: Some("anonymous".into()) }, 24usize),
+  ];
+
+  let mut total_budget = 0usize;
+  for (discriminant, el, expected_len) in elements {
+    assert_eq!(el.byte_len(), expected_len);
+    total_budget = total_budget.saturating_add(el.byte_len());
+    let encoded = encode_postcard(&el).expect("encode HeadElement");
+    assert_eq!(encoded[0], discriminant, "discriminant mismatch for {el:?}");
+    let decoded: HeadElement = decode_postcard(&encoded).expect("decode HeadElement");
+    assert_eq!(decoded, el);
+  }
+  assert_eq!(total_budget, 17 + 18 + 14 + 14 + 5 + 9 + 24);
+
+  // Verify deep HtmlNode iterative Drop does not overflow the stack.
+  let mut tree = HtmlNode::text("deep-leaf");
+  for _ in 0..50_000 {
+    tree = HtmlNode::element("span").child(tree);
+  }
+  drop(tree);
+}

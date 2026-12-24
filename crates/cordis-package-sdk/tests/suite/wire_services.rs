@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use cordis_package_sdk::codec::{DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError, decode, encode};
-use cordis_package_sdk::config::{MAX_CONFIG_DECODE_DEPTH, WasmConfigEntry, WasmConfigField, WasmConfigValue, config_entry_str, decode_config_entries};
+use cordis_package_sdk::config::{WasmConfigEntry, WasmConfigField, WasmConfigValue, config_entry_str};
 use cordis_package_sdk::fs::{DirEntry, EntryType, ReadDirResponse, ReadFileRequest, ReadFileResponse, Stats, WatchEvent, WatchEventKind, WriteFileRequest};
 use cordis_package_sdk::services::env::{EnvGetRequest, EnvGetResponse};
 use cordis_package_sdk::services::http::{HttpRequest, HttpResponse};
@@ -173,179 +173,42 @@ fn http_envelopes_bounded_and_postcard_methods_round_trip_and_enforce_bounds() {
 }
 
 #[test]
-fn wire_config_entries_round_trip_and_deserialize() {
+fn wire_config_entries_round_trip() {
   let entries = vec![WasmConfigEntry { key: "nested".to_owned(), value: WasmConfigValue::Object(vec![WasmConfigField { key: "flag".to_owned(), node: 0 }]), nodes: vec![WasmConfigValue::Bool(true)] }];
   let encoded = encode(&entries).unwrap();
   let decoded: Vec<WasmConfigEntry> = decode(&encoded).unwrap();
   assert_eq!(decoded, entries);
-
-  let map: BTreeMap<String, BTreeMap<String, bool>> = decode_config_entries(&decoded).unwrap();
-  assert!(map["nested"]["flag"]);
 }
 
 #[test]
-fn decode_config_entries_covers_enum_option_newtype_and_exact_depth_limit() {
-  use serde::Deserialize;
+fn ssr_head_elements_all_seven_variants_round_trip_and_byte_len() {
+  use cordis_package_sdk::ssr::{HeadElement, HtmlNode};
 
-  #[derive(Debug, PartialEq, Eq, Deserialize)]
-  enum Mode {
-    Unit,
-    Newtype(i64),
-    Tuple(String, bool),
-    Struct { x: i64, y: String },
-  }
-
-  #[derive(Debug, PartialEq, Eq, Deserialize)]
-  struct WrappedStr(String);
-
-  #[derive(Debug, PartialEq, Eq, Deserialize)]
-  struct TopConfig {
-    mode_unit_str: Mode,
-    mode_unit_obj: Mode,
-    mode_newtype: Mode,
-    mode_tuple: Mode,
-    mode_struct: Mode,
-    opt_none: Option<i64>,
-    opt_some: Option<i64>,
-    wrapped: WrappedStr,
-  }
-
-  #[derive(Debug, PartialEq, Eq, Deserialize)]
-  struct TopNewtype(BTreeMap<String, i64>);
-
-  let entries = vec![
-    WasmConfigEntry { key: "mode_unit_str".to_owned(), value: WasmConfigValue::String("Unit".to_owned()), nodes: Vec::new() },
-    WasmConfigEntry { key: "mode_unit_obj".to_owned(), value: WasmConfigValue::Object(vec![WasmConfigField { key: "Unit".to_owned(), node: 0 }]), nodes: vec![WasmConfigValue::Null] },
-    WasmConfigEntry { key: "mode_newtype".to_owned(), value: WasmConfigValue::Object(vec![WasmConfigField { key: "Newtype".to_owned(), node: 0 }]), nodes: vec![WasmConfigValue::Int(42)] },
-    WasmConfigEntry {
-      key: "mode_tuple".to_owned(),
-      value: WasmConfigValue::Object(vec![WasmConfigField { key: "Tuple".to_owned(), node: 0 }]),
-      nodes: vec![WasmConfigValue::Array(vec![1, 2]), WasmConfigValue::String("ok".to_owned()), WasmConfigValue::Bool(true)],
-    },
-    WasmConfigEntry {
-      key: "mode_struct".to_owned(),
-      value: WasmConfigValue::Object(vec![WasmConfigField { key: "Struct".to_owned(), node: 0 }]),
-      nodes: vec![
-        WasmConfigValue::Object(vec![WasmConfigField { key: "x".to_owned(), node: 1 }, WasmConfigField { key: "y".to_owned(), node: 2 }]),
-        WasmConfigValue::Int(7),
-        WasmConfigValue::String("hi".to_owned()),
-      ],
-    },
-    WasmConfigEntry { key: "opt_none".to_owned(), value: WasmConfigValue::Null, nodes: Vec::new() },
-    WasmConfigEntry { key: "opt_some".to_owned(), value: WasmConfigValue::Int(99), nodes: Vec::new() },
-    WasmConfigEntry { key: "wrapped".to_owned(), value: WasmConfigValue::String("inner".to_owned()), nodes: Vec::new() },
+  let elements = [
+    (0u8, HeadElement::Meta { name: "description".into(), content: "cordis".into() }, 17usize),
+    (1u8, HeadElement::Link { rel: "stylesheet".into(), href: "/app.css".into() }, 18usize),
+    (2u8, HeadElement::Style("body{margin:0}".into()), 14usize),
+    (3u8, HeadElement::PropertyMeta { property: "og:title".into(), content: "Cordis".into() }, 14usize),
+    (4u8, HeadElement::Charset("utf-8".into()), 5usize),
+    (5u8, HeadElement::HttpEquiv { http_equiv: "refresh".into(), content: "30".into() }, 9usize),
+    (6u8, HeadElement::Preload { href: "/font.woff2".into(), as_type: "font".into(), crossorigin: Some("anonymous".into()) }, 24usize),
   ];
 
-  let cfg: TopConfig = decode_config_entries(&entries).expect("decode full config");
-  assert_eq!(
-    cfg,
-    TopConfig {
-      mode_unit_str: Mode::Unit,
-      mode_unit_obj: Mode::Unit,
-      mode_newtype: Mode::Newtype(42),
-      mode_tuple: Mode::Tuple("ok".to_owned(), true),
-      mode_struct: Mode::Struct { x: 7, y: "hi".to_owned() },
-      opt_none: None,
-      opt_some: Some(99),
-      wrapped: WrappedStr("inner".to_owned()),
-    }
-  );
-
-  assert_eq!(decode_config_entries::<Option<BTreeMap<String, i64>>>(&[]).unwrap(), None);
-  let one = [WasmConfigEntry { key: "a".to_owned(), value: WasmConfigValue::Int(1), nodes: Vec::new() }];
-  assert_eq!(decode_config_entries::<Option<BTreeMap<String, i64>>>(&one).unwrap(), Some(BTreeMap::from([("a".to_owned(), 1)])));
-  assert_eq!(decode_config_entries::<TopNewtype>(&one).unwrap(), TopNewtype(BTreeMap::from([("a".to_owned(), 1)])));
-
-  #[derive(Debug, Deserialize)]
-  struct EnumHolder {
-    #[allow(dead_code)]
-    mode: Mode,
-  }
-  let bad_enum_cases = [
-    WasmConfigEntry { key: "mode".to_owned(), value: WasmConfigValue::Int(5), nodes: Vec::new() },
-    WasmConfigEntry { key: "mode".to_owned(), value: WasmConfigValue::Object(Vec::new()), nodes: Vec::new() },
-    WasmConfigEntry {
-      key: "mode".to_owned(),
-      value: WasmConfigValue::Object(vec![WasmConfigField { key: "Unit".to_owned(), node: 0 }, WasmConfigField { key: "Newtype".to_owned(), node: 1 }]),
-      nodes: vec![WasmConfigValue::Null, WasmConfigValue::Int(1)],
-    },
-    WasmConfigEntry { key: "mode".to_owned(), value: WasmConfigValue::Object(vec![WasmConfigField { key: "Unit".to_owned(), node: 0 }]), nodes: vec![WasmConfigValue::Int(1)] },
-    WasmConfigEntry { key: "mode".to_owned(), value: WasmConfigValue::Object(vec![WasmConfigField { key: "Newtype".to_owned(), node: 9 }]), nodes: Vec::new() },
-  ];
-  for case in bad_enum_cases {
-    assert!(matches!(decode_config_entries::<EnumHolder>(&[case]), Err(GuestError::ConfigDecode(_))));
+  for (expected_discriminant, element, expected_len) in elements {
+    assert_eq!(element.byte_len(), expected_len);
+    let encoded = encode(&element).expect("encode HeadElement");
+    assert_eq!(encoded[0], expected_discriminant, "postcard discriminant mismatch for {element:?}");
+    let decoded: HeadElement = decode(&encoded).expect("decode HeadElement");
+    assert_eq!(decoded, element);
   }
 
-  #[derive(Debug, PartialEq, Eq, Deserialize)]
-  #[serde(untagged)]
-  enum Nest {
-    Leaf(i64),
-    Arr(Vec<Nest>),
+  let preload_no_cors = HeadElement::Preload { href: "/hero.png".into(), as_type: "image".into(), crossorigin: None };
+  assert_eq!(preload_no_cors.byte_len(), "/hero.png".len() + "image".len());
+
+  // Deeply nested HtmlNode tree drops iteratively without stack overflow.
+  let mut node = HtmlNode::text("leaf");
+  for _ in 0..50_000 {
+    node = HtmlNode::element("div").child(node);
   }
-  let make_nested_entry = |depth: usize| -> WasmConfigEntry {
-    assert!(depth >= 1);
-    let mut nodes = Vec::with_capacity(depth);
-    for i in 0..(depth - 1) {
-      nodes.push(WasmConfigValue::Array(vec![(i + 1) as u32]));
-    }
-    nodes.push(WasmConfigValue::Int(7));
-    WasmConfigEntry { key: "nest".to_owned(), value: WasmConfigValue::Array(vec![0]), nodes }
-  };
-
-  let at_limit = [make_nested_entry(MAX_CONFIG_DECODE_DEPTH)];
-  let ok_map: BTreeMap<String, Nest> = decode_config_entries(&at_limit).expect("exact MAX_CONFIG_DECODE_DEPTH must succeed");
-  assert!(ok_map.contains_key("nest"));
-
-  let over_limit = [make_nested_entry(MAX_CONFIG_DECODE_DEPTH + 1)];
-  assert!(matches!(decode_config_entries::<BTreeMap<String, Nest>>(&over_limit), Err(GuestError::ConfigDecode(_))));
-}
-
-#[test]
-fn decode_config_entries_rejects_exponential_diamond_dag_and_cycles_in_linear_time() {
-  use serde::Deserialize;
-
-  #[derive(Debug, PartialEq, Eq, Deserialize)]
-  #[serde(untagged)]
-  enum TreeVal {
-    Leaf(i64),
-    Arr(Vec<TreeVal>),
-    Obj(BTreeMap<String, TreeVal>),
-  }
-
-  // 32-level binary diamond DAG: would expand to 2^32 (~4.29B) nodes without a visited-node bitset.
-  const DAG_LEVELS: usize = 32;
-  let mut dag_nodes = Vec::with_capacity(DAG_LEVELS);
-  for i in 0..(DAG_LEVELS - 1) {
-    let next = (i + 1) as u32;
-    dag_nodes.push(WasmConfigValue::Array(vec![next, next]));
-  }
-  dag_nodes.push(WasmConfigValue::Int(1));
-  let diamond_dag = [WasmConfigEntry { key: "bomb".to_owned(), value: WasmConfigValue::Array(vec![0, 0]), nodes: dag_nodes }];
-  let err = decode_config_entries::<BTreeMap<String, TreeVal>>(&diamond_dag).unwrap_err();
-  assert!(matches!(err, GuestError::ConfigDecode(ref msg) if msg.contains("already visited")), "expected visited-node rejection for diamond DAG, got {err:?}");
-
-  // Object diamond DAG (two fields aliasing the same child node index >= 64 to exercise multi-word bitset).
-  let mut wide_nodes: Vec<WasmConfigValue> = (0..69).map(WasmConfigValue::Int).collect();
-  wide_nodes.push(WasmConfigValue::Object(vec![WasmConfigField { key: "a".to_owned(), node: 68 }, WasmConfigField { key: "b".to_owned(), node: 68 }]));
-  let obj_dag = [WasmConfigEntry { key: "wide".to_owned(), value: WasmConfigValue::Array(vec![69]), nodes: wide_nodes }];
-  let err = decode_config_entries::<BTreeMap<String, TreeVal>>(&obj_dag).unwrap_err();
-  assert!(matches!(err, GuestError::ConfigDecode(ref msg) if msg.contains("already visited")), "expected visited-node rejection for aliased object field, got {err:?}");
-
-  // Cyclic object reference (node 0 -> node 1 -> node 0).
-  let cyclic_obj = [WasmConfigEntry {
-    key: "cycle".to_owned(),
-    value: WasmConfigValue::Object(vec![WasmConfigField { key: "start".to_owned(), node: 0 }]),
-    nodes: vec![WasmConfigValue::Object(vec![WasmConfigField { key: "next".to_owned(), node: 1 }]), WasmConfigValue::Object(vec![WasmConfigField { key: "back".to_owned(), node: 0 }])],
-  }];
-  let err = decode_config_entries::<BTreeMap<String, TreeVal>>(&cyclic_obj).unwrap_err();
-  assert!(matches!(err, GuestError::ConfigDecode(ref msg) if msg.contains("already visited")), "expected visited-node rejection for cyclic object, got {err:?}");
-
-  // Separate entries each have their own node pool and visited bitset, so both may use node index 0.
-  let two_entries = [
-    WasmConfigEntry { key: "first".to_owned(), value: WasmConfigValue::Array(vec![0]), nodes: vec![WasmConfigValue::Int(10)] },
-    WasmConfigEntry { key: "second".to_owned(), value: WasmConfigValue::Array(vec![0]), nodes: vec![WasmConfigValue::Int(20)] },
-  ];
-  let decoded: BTreeMap<String, Vec<i64>> = decode_config_entries(&two_entries).expect("independent entries must not share visited bitsets");
-  assert_eq!(decoded["first"], vec![10]);
-  assert_eq!(decoded["second"], vec![20]);
+  drop(node);
 }

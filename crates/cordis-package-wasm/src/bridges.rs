@@ -2585,13 +2585,10 @@ pub mod fs {
           lexical
         }
       };
-      if let Ok(target_path) = target.to_file_path() {
-        let is_dangling = tokio::task::spawn_blocking(move || std::fs::symlink_metadata(&target_path).is_ok_and(|meta| meta.file_type().is_symlink() && std::fs::metadata(&target_path).is_err()))
-          .await
-          .map_err(|_| format!("access denied: failed to inspect target path for {vp:?}"))?;
-        if is_dangling {
-          return Err(format!("access denied: dangling symlink leaf for {vp:?}"));
-        }
+      if self.fs.stat(target.clone(), StatOptions { follow: false }).await.is_ok_and(|st| st.entry_type == cordis_fs::EntryType::Symlink)
+        && self.fs.stat(target.clone(), StatOptions { follow: true }).await.is_err()
+      {
+        return Err(format!("access denied: dangling symlink leaf for {vp:?}"));
       }
       Ok(target)
     }
@@ -3185,9 +3182,12 @@ pub mod ssr {
     UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
   };
   use crate::{WasmPluginHandleSlot, WasmRpcService};
+  use arc_swap::ArcSwap;
   use cordis_core::lock::lock;
   use cordis_ssr::escape_text;
   use std::collections::{BTreeSet, HashMap};
+  #[cfg(feature = "bridge-template")]
+  use std::sync::atomic::AtomicBool;
   use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::{Arc, Mutex};
 
@@ -3237,15 +3237,7 @@ pub mod ssr {
   }
 
   fn head_element_bytes(el: &SsrHeadElement) -> usize {
-    match el {
-      SsrHeadElement::Meta { name, content } => name.len().saturating_add(content.len()),
-      SsrHeadElement::PropertyMeta { property, content } => property.len().saturating_add(content.len()),
-      SsrHeadElement::Charset(charset) => charset.len(),
-      SsrHeadElement::HttpEquiv { http_equiv, content } => http_equiv.len().saturating_add(content.len()),
-      SsrHeadElement::Link { rel, href } => rel.len().saturating_add(href.len()),
-      SsrHeadElement::Preload { href, as_type, crossorigin } => href.len().saturating_add(as_type.len()).saturating_add(crossorigin.as_deref().map_or(0, str::len)),
-      SsrHeadElement::Style(css) => css.len(),
-    }
+    el.byte_len()
   }
 
   fn has_control_chars(s: &str) -> bool {
@@ -3316,6 +3308,26 @@ pub mod ssr {
     handle_slot: Option<WasmPluginHandleSlot>,
   }
 
+  struct SsrSnapshot {
+    head_hooks: Vec<(String, WasmPluginHandleSlot, bool)>,
+    slots_by_name: HashMap<String, Vec<(SlotProviderSource, Option<WasmPluginHandleSlot>)>>,
+    max_collected_head_elements: usize,
+    max_collected_head_bytes: usize,
+    max_rendered_slot_bytes: usize,
+  }
+
+  impl Default for SsrSnapshot {
+    fn default() -> Self {
+      Self {
+        head_hooks: Vec::new(),
+        slots_by_name: HashMap::new(),
+        max_collected_head_elements: MAX_COLLECTED_HEAD_ELEMENTS,
+        max_collected_head_bytes: MAX_COLLECTED_HEAD_BYTES,
+        max_rendered_slot_bytes: MAX_RENDERED_SLOT_BYTES,
+      }
+    }
+  }
+
   struct SsrInner {
     head_hooks: super::OwnedBridgeTable<HeadHookEntry>,
     head_order: BTreeSet<(i32, u64)>,
@@ -3328,10 +3340,11 @@ pub mod ssr {
     max_collected_head_elements: usize,
     max_collected_head_bytes: usize,
     max_rendered_slot_bytes: usize,
+    snapshot: Arc<ArcSwap<SsrSnapshot>>,
   }
 
-  impl Default for SsrInner {
-    fn default() -> Self {
+  impl SsrInner {
+    fn new(snapshot: Arc<ArcSwap<SsrSnapshot>>) -> Self {
       Self {
         head_hooks: super::OwnedBridgeTable::default(),
         head_order: BTreeSet::new(),
@@ -3344,15 +3357,47 @@ pub mod ssr {
         max_collected_head_elements: MAX_COLLECTED_HEAD_ELEMENTS,
         max_collected_head_bytes: MAX_COLLECTED_HEAD_BYTES,
         max_rendered_slot_bytes: MAX_RENDERED_SLOT_BYTES,
+        snapshot,
       }
     }
-  }
 
-  impl SsrInner {
+    fn publish_snapshot(&self) {
+      let head_hooks = self
+        .head_order
+        .iter()
+        .filter_map(|&(_, id)| {
+          let h = self.head_hooks.get(id)?;
+          h.handle_slot.clone().map(|s| (h.event_name.clone(), s, h.trusted))
+        })
+        .collect();
+      let slots_by_name = self
+        .slots_by_name
+        .iter()
+        .map(|(name, order)| {
+          let providers = order
+            .iter()
+            .filter_map(|&(_, id)| {
+              let p = self.slot_providers.get(id)?;
+              Some((p.source.clone(), p.handle_slot.clone()))
+            })
+            .collect();
+          (name.clone(), providers)
+        })
+        .collect();
+      self.snapshot.store(Arc::new(SsrSnapshot {
+        head_hooks,
+        slots_by_name,
+        max_collected_head_elements: self.max_collected_head_elements,
+        max_collected_head_bytes: self.max_collected_head_bytes,
+        max_rendered_slot_bytes: self.max_rendered_slot_bytes,
+      }));
+    }
+
     fn insert_head_hook(&mut self, id: u64, owner: Option<u64>, entry: HeadHookEntry) {
       self.head_dedup.entry((owner, entry.priority, entry.event_name.clone())).or_insert(id);
       self.head_order.insert((entry.priority, id));
       self.head_hooks.insert(id, owner, entry);
+      self.publish_snapshot();
     }
 
     fn remove_head_hook(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<HeadHookEntry>> {
@@ -3362,6 +3407,7 @@ pub mod ssr {
       if self.head_dedup.get(&key) == Some(&id) {
         self.head_dedup.remove(&key);
       }
+      self.publish_snapshot();
       Some(entry)
     }
 
@@ -3369,6 +3415,7 @@ pub mod ssr {
       self.slot_dedup.entry((owner, entry.slot_name.clone(), entry.priority, slot_source_key(&entry.source))).or_insert(id);
       self.slots_by_name.entry(entry.slot_name.clone()).or_default().insert((entry.priority, id));
       self.slot_providers.insert(id, owner, entry);
+      self.publish_snapshot();
     }
 
     fn remove_slot_provider(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<SlotProviderEntry>> {
@@ -3383,19 +3430,28 @@ pub mod ssr {
       if self.slot_dedup.get(&key) == Some(&id) {
         self.slot_dedup.remove(&key);
       }
+      self.publish_snapshot();
       Some(entry)
     }
   }
 
-  #[derive(Clone, Default)]
+  #[derive(Clone)]
   pub struct SsrBridge {
     inner: Arc<Mutex<SsrInner>>,
+    snapshot: Arc<ArcSwap<SsrSnapshot>>,
     next_id: Arc<AtomicU64>,
+  }
+
+  impl Default for SsrBridge {
+    fn default() -> Self {
+      Self::new()
+    }
   }
 
   impl SsrBridge {
     pub fn new() -> Self {
-      Self { inner: Arc::default(), next_id: Arc::new(AtomicU64::new(1)) }
+      let snapshot = Arc::new(ArcSwap::from_pointee(SsrSnapshot::default()));
+      Self { inner: Arc::new(Mutex::new(SsrInner::new(Arc::clone(&snapshot)))), snapshot, next_id: Arc::new(AtomicU64::new(1)) }
     }
 
     pub fn with_max_global_head_hooks(self, max: usize) -> Self {
@@ -3409,7 +3465,10 @@ pub mod ssr {
     }
 
     pub fn with_max_rendered_slot_bytes(self, max: usize) -> Self {
-      lock(&self.inner).max_rendered_slot_bytes = max;
+      let mut g = lock(&self.inner);
+      g.max_rendered_slot_bytes = max;
+      g.publish_snapshot();
+      drop(g);
       self
     }
 
@@ -3433,26 +3492,16 @@ pub mod ssr {
       if in_ssr_render() {
         return Vec::new();
       }
-      let (hooks, max_elements, max_bytes): (Vec<(String, WasmPluginHandleSlot, bool)>, usize, usize) = {
-        let g = lock(&self.inner);
-        let hooks = g
-          .head_order
-          .iter()
-          .filter_map(|&(_, id)| {
-            let h = g.head_hooks.get(id)?;
-            h.handle_slot.clone().map(|s| (h.event_name.clone(), s, h.trusted))
-          })
-          .collect();
-        (hooks, g.max_collected_head_elements, g.max_collected_head_bytes)
-      };
+      let snap = self.snapshot.load();
+      let (max_elements, max_bytes) = (snap.max_collected_head_elements, snap.max_collected_head_bytes);
       let mut out = Vec::new();
       let mut total_bytes = 0usize;
-      'outer: for (ev, slot, trusted) in hooks {
+      'outer: for (ev, slot, trusted) in &snap.head_hooks {
         if out.len() >= max_elements || total_bytes >= max_bytes {
           break;
         }
         if let Some(handle) = slot.get()
-          && let Ok(els) = IN_SSR_RENDER.scope(true, handle.call_service_typed::<(&str, &str), Vec<SsrHeadElement>>(SERVICE_SSR, &ev, &(path, title))).await
+          && let Ok(els) = IN_SSR_RENDER.scope(true, handle.call_service_typed::<(&str, &str), Vec<SsrHeadElement>>(SERVICE_SSR, ev, &(path, title))).await
         {
           for el in els {
             if !trusted && !is_safe_untrusted_head_element(&el) {
@@ -3477,26 +3526,17 @@ pub mod ssr {
       if in_ssr_render() {
         return None;
       }
-      let (providers, max_slot_bytes): (Vec<(SlotProviderSource, Option<WasmPluginHandleSlot>)>, usize) = {
-        let g = lock(&self.inner);
-        let order = g.slots_by_name.get(slot_name)?;
-        let providers = order
-          .iter()
-          .filter_map(|&(_, id)| {
-            let p = g.slot_providers.get(id)?;
-            Some((p.source.clone(), p.handle_slot.clone()))
-          })
-          .collect();
-        (providers, g.max_rendered_slot_bytes)
-      };
+      let snap = self.snapshot.load();
+      let providers = snap.slots_by_name.get(slot_name)?;
+      let max_slot_bytes = snap.max_rendered_slot_bytes;
       for (source, slot) in providers {
         match source {
-          SlotProviderSource::Text(text) => return Some((truncate_utf8(&text, max_slot_bytes).to_owned(), max_slot_bytes)),
+          SlotProviderSource::Text(text) => return Some((truncate_utf8(text, max_slot_bytes).to_owned(), max_slot_bytes)),
           SlotProviderSource::Event(event_name) => {
-            let Some(handle) = slot.and_then(|s| s.get()) else {
+            let Some(handle) = slot.as_ref().and_then(|s| s.get()) else {
               continue;
             };
-            if let Ok(text) = IN_SSR_RENDER.scope(true, handle.call_service_typed::<(&str, &[u8]), String>(SERVICE_SSR, &event_name, &(slot_name, props))).await {
+            if let Ok(text) = IN_SSR_RENDER.scope(true, handle.call_service_typed::<(&str, &[u8]), String>(SERVICE_SSR, event_name, &(slot_name, props))).await {
               return Some((truncate_utf8(&text, max_slot_bytes).to_owned(), max_slot_bytes));
             }
           }
@@ -3623,7 +3663,15 @@ pub mod ssr {
               if !caller.is_host() && svc.resolve_intercept().namespace.is_none() {
                 return Err("TEMPLATE_NOT_FOUND".to_owned());
               }
+              struct CancelOnDrop(Arc<AtomicBool>);
+              impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                  self.0.store(true, Ordering::Release);
+                }
+              }
               let permit = render_permits.acquire_owned().await.map_err(|_| "template renderer unavailable".to_owned())?;
+              let cancel = Arc::new(AtomicBool::new(false));
+              let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
               let html = tokio::time::timeout(
                 TEMPLATE_RENDER_TIMEOUT,
                 tokio::task::spawn_blocking(move || {
@@ -3633,7 +3681,9 @@ pub mod ssr {
                   } else {
                     cordis_integrity::codec::decode_postcard_bounded::<HashMap<String, cordis_template::TemplateValue>>(&req.props).map_err(|e| redact_props_decode_err(e).to_owned())?
                   };
-                  svc.call(cordis_template::TemplateRequest { path: req.template_id, props }).map(|resp| resp.html).map_err(|e| redact_template_err(e).to_owned())
+                  cordis_template::TemplateService::call_with_cancel(&svc, cordis_template::TemplateRequest { path: req.template_id, props }, Arc::clone(&cancel))
+                    .map(|resp| resp.html)
+                    .map_err(|e| redact_template_err(e).to_owned())
                 }),
               )
               .await

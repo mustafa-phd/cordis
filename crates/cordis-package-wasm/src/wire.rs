@@ -486,17 +486,7 @@ pub mod services {
     use core::str::Utf8Error;
     use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-    /// Returns `true` if `s` is a valid non-empty RFC 9110 HTTP token (`1*tchar`).
-    #[inline]
-    pub fn is_valid_http_token(s: &str) -> bool {
-      !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
-    }
-
-    /// Returns `true` if `value` is a valid RFC 9110 HTTP field value.
-    #[inline]
-    pub fn is_valid_http_field_value(value: &str) -> bool {
-      value.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
-    }
+    pub use cordis_ssr::{is_valid_http_field_value, is_valid_http_token};
 
     /// Returns `true` if `s` is a valid RFC 9110 HTTP header value.
     #[inline]
@@ -758,91 +748,12 @@ pub mod services {
   }
 
   pub mod ssr {
-    use alloc::borrow::ToOwned;
-    use alloc::collections::BTreeMap;
     use alloc::string::String;
-    use alloc::vec;
     use alloc::vec::Vec;
-    use core::fmt;
     use serde::{Deserialize, Serialize};
 
-    #[cfg(all(feature = "bridge-ssr", not(target_arch = "wasm32")))]
-    pub use cordis_ssr::{FragmentBody, FragmentRequest, FragmentResponse, HeadElement, HtmlNode};
+    pub use cordis_ssr::{DEFAULT_MAX_JSON_DEPTH, FragmentBody, FragmentRequest, FragmentResponse, HeadElement, HtmlNode, TemplateValue};
 
-    #[cfg(not(all(feature = "bridge-ssr", not(target_arch = "wasm32"))))]
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub enum HeadElement {
-      Meta { name: String, content: String },
-      Link { rel: String, href: String },
-      Style(String),
-    }
-
-    #[cfg(not(all(feature = "bridge-ssr", not(target_arch = "wasm32"))))]
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub enum HtmlNode {
-      Text(String),
-      Element { tag: String, attrs: Vec<(String, String)>, children: Vec<HtmlNode> },
-    }
-
-    #[cfg(not(all(feature = "bridge-ssr", not(target_arch = "wasm32"))))]
-    impl HtmlNode {
-      pub fn text(s: impl Into<String>) -> Self {
-        Self::Text(s.into())
-      }
-
-      pub fn element(tag: impl Into<String>) -> Self {
-        Self::Element { tag: tag.into(), attrs: Vec::new(), children: Vec::new() }
-      }
-
-      pub fn attr(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        if let Self::Element { ref mut attrs, .. } = self {
-          attrs.push((name.into(), value.into()));
-        }
-        self
-      }
-
-      pub fn child(mut self, child: impl Into<Self>) -> Self {
-        if let Self::Element { ref mut children, .. } = self {
-          children.push(child.into());
-        }
-        self
-      }
-
-      pub fn children(mut self, items: impl IntoIterator<Item = impl Into<Self>>) -> Self {
-        if let Self::Element { ref mut children, .. } = self {
-          children.extend(items.into_iter().map(Into::into));
-        }
-        self
-      }
-    }
-
-    #[cfg(not(all(feature = "bridge-ssr", not(target_arch = "wasm32"))))]
-    impl From<String> for HtmlNode {
-      fn from(s: String) -> Self {
-        Self::Text(s)
-      }
-    }
-
-    #[cfg(not(all(feature = "bridge-ssr", not(target_arch = "wasm32"))))]
-    impl From<&str> for HtmlNode {
-      fn from(s: &str) -> Self {
-        Self::Text(s.to_owned())
-      }
-    }
-
-    #[cfg(not(all(feature = "bridge-ssr", not(target_arch = "wasm32"))))]
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub enum FragmentBody {
-      Text(String),
-      Nodes(Vec<HtmlNode>),
-      Error(String),
-    }
-
-    #[cfg(not(all(feature = "bridge-ssr", not(target_arch = "wasm32"))))]
-    wire_dto! {
-      FragmentRequest { slot_id: u64, plugin: String, fragment: String, path: String, props: Vec<u8> };
-      FragmentResponse { slot_id: u64, head: Vec<HeadElement>, body: FragmentBody };
-    }
     wire_dto! {
       RenderFragmentRequest { fragment: String, path: String, props: Vec<u8> };
       RenderFragmentResponse { head: Vec<HeadElement>, body: FragmentBody };
@@ -856,163 +767,6 @@ pub mod services {
 
     pub type UnregisterHeadHookRequest = RegisterHeadHookResponse;
     pub type UnregisterHeadHookResponse = super::server::UnregisterRouteResponse;
-
-    pub const DEFAULT_MAX_JSON_DEPTH: usize = 128;
-
-    /// Wire-compatible with `cordis_template::TemplateValue` (exact 7-variant order).
-    #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-    pub enum TemplateValue {
-      #[default]
-      Null,
-      Bool(bool),
-      Int(i64),
-      Float(f64),
-      String(String),
-      List(Vec<TemplateValue>),
-      Map(BTreeMap<String, TemplateValue>),
-    }
-
-    impl TemplateValue {
-      pub fn to_postcard(&self) -> Result<Vec<u8>, crate::wire::codec::GuestError> {
-        crate::wire::codec::encode(self)
-      }
-
-      pub fn from_postcard(bytes: &[u8]) -> Result<Self, crate::wire::codec::GuestError> {
-        crate::wire::codec::decode(bytes)
-      }
-
-      #[cfg(feature = "std")]
-      pub fn from_postcard_map(bytes: &[u8]) -> Result<std::collections::HashMap<String, Self>, crate::wire::codec::GuestError> {
-        let map: BTreeMap<String, Self> = crate::wire::codec::decode(bytes)?;
-        Ok(map.into_iter().collect())
-      }
-
-      pub fn is_truthy(&self) -> bool {
-        match self {
-          Self::Null => false,
-          Self::Bool(b) => *b,
-          Self::Int(n) => *n != 0,
-          Self::Float(f) => *f != 0.0 && !f.is_nan(),
-          Self::String(s) => !s.is_empty(),
-          Self::List(v) => !v.is_empty(),
-          Self::Map(m) => !m.is_empty(),
-        }
-      }
-
-      pub fn to_json_string(&self) -> String {
-        serde_json::to_string(&JsonTemplateValue(self, 0)).unwrap_or_else(|_| String::from("null"))
-      }
-
-      pub fn alloc_weight_capped(&self, limit: usize) -> usize {
-        let (mut total, mut st) = (0usize, vec![self]);
-        while let Some(node) = st.pop() {
-          match node {
-            Self::String(s) => total = total.saturating_add(s.len().max(1)),
-            Self::List(v) => {
-              total = total.saturating_add(1);
-              let lower = total.saturating_add(st.len()).saturating_add(v.len());
-              if lower > limit {
-                return lower;
-              }
-              st.extend(v);
-            }
-            Self::Map(m) => {
-              total = total.saturating_add(1);
-              let lower = total.saturating_add(st.len()).saturating_add(m.len().saturating_mul(2));
-              if lower > limit {
-                return lower;
-              }
-              for (k, v) in m {
-                total = total.saturating_add(k.len().max(1));
-                let bound = total.saturating_add(st.len()).saturating_add(1);
-                if bound > limit {
-                  return bound;
-                }
-                st.push(v);
-              }
-            }
-            _ => total = total.saturating_add(1),
-          }
-          if total > limit {
-            return total;
-          }
-        }
-        total
-      }
-
-      pub const fn type_name(&self) -> &'static str {
-        match self {
-          Self::Null => "null",
-          Self::Bool(_) => "bool",
-          Self::Int(_) => "int",
-          Self::Float(_) => "float",
-          Self::String(_) => "string",
-          Self::List(_) => "list",
-          Self::Map(_) => "map",
-        }
-      }
-    }
-
-    impl fmt::Display for TemplateValue {
-      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-          Self::Null => Ok(()),
-          Self::Bool(b) => f.write_str(if *b { "true" } else { "false" }),
-          Self::Int(n) => write!(f, "{n}"),
-          Self::Float(fl) => write!(f, "{fl}"),
-          Self::String(s) => f.write_str(s),
-          _ => f.write_str(&self.to_json_string()),
-        }
-      }
-    }
-
-    macro_rules! impl_from_template_value {
-      ($($src:ty => |$v:ident| $body:expr),* $(,)?) => {
-        $(impl From<$src> for TemplateValue { fn from($v: $src) -> Self { $body } })*
-      };
-    }
-
-    impl_from_template_value!(
-      bool => |v| Self::Bool(v),
-      i64 => |v| Self::Int(v),
-      i32 => |v| Self::Int(i64::from(v)),
-      f64 => |v| Self::Float(v),
-      String => |v| Self::String(v),
-      &str => |v| Self::String(v.to_owned()),
-      Vec<TemplateValue> => |v| Self::List(v),
-      BTreeMap<String, TemplateValue> => |v| Self::Map(v),
-    );
-
-    struct JsonTemplateValue<'a>(&'a TemplateValue, usize);
-
-    impl Serialize for JsonTemplateValue<'_> {
-      fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::{SerializeMap as _, SerializeSeq as _};
-        match self.0 {
-          TemplateValue::Null => s.serialize_unit(),
-          TemplateValue::Bool(b) => s.serialize_bool(*b),
-          TemplateValue::Int(n) => s.serialize_i64(*n),
-          TemplateValue::Float(f) if f.is_finite() => s.serialize_f64(*f),
-          TemplateValue::Float(_) => s.serialize_unit(),
-          TemplateValue::String(v) => s.serialize_str(v),
-          TemplateValue::List(_) | TemplateValue::Map(_) if self.1 >= DEFAULT_MAX_JSON_DEPTH => s.serialize_unit(),
-          TemplateValue::List(xs) => {
-            let mut seq = s.serialize_seq(Some(xs.len()))?;
-            for x in xs {
-              seq.serialize_element(&JsonTemplateValue(x, self.1 + 1))?;
-            }
-            seq.end()
-          }
-          TemplateValue::Map(m) => {
-            let mut map = s.serialize_map(Some(m.len()))?;
-            for (k, v) in m {
-              map.serialize_entry(k, &JsonTemplateValue(v, self.1 + 1))?;
-            }
-            map.end()
-          }
-        }
-      }
-    }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub enum SlotProviderSource {

@@ -10,12 +10,13 @@ repository.workspace = true
 [features]
 default = ["host"]
 std = []
+json = ["cordis-ssr/json", "dep:serde_json"]
 safe-open = ["dep:cordis-fs"]
 bridges = ["host", "dep:cordis-fs"]
 bridge-server = ["bridges", "dep:cordis-server"]
 bridge-http = ["bridges", "dep:cordis-http"]
 bridge-timer = ["bridges", "dep:cordis-timer"]
-bridge-ssr = ["bridges", "dep:cordis-ssr"]
+bridge-ssr = ["bridges", "cordis-ssr/runtime", "dep:arc-swap"]
 bridge-template = ["bridge-ssr", "dep:cordis-template"]
 all-bridges = ["bridges", "bridge-server", "bridge-http", "bridge-timer", "bridge-ssr", "bridge-template"]
 host = [
@@ -39,15 +40,16 @@ host = [
 cordis-core = { path = "../cordis-core", optional = true }
 cordis-integrity = { path = "../cordis-integrity", default-features = false }
 cordis-spec = { path = "../cordis-spec", optional = true }
+cordis-ssr = { path = "../cordis-ssr", default-features = false }
 postcard = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true, default-features = false, features = ["alloc"] }
+serde_json = { workspace = true, default-features = false, features = ["alloc"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+arc-swap = { workspace = true, optional = true }
 cordis-fs = { path = "../cordis-fs", default-features = false, optional = true }
 cordis-http = { path = "../cordis-http", optional = true }
 cordis-server = { path = "../cordis-server", optional = true }
-cordis-ssr = { path = "../cordis-ssr", optional = true }
 cordis-template = { path = "../cordis-template", optional = true }
 cordis-timer = { path = "../cordis-timer", optional = true }
 futures-util = { workspace = true, optional = true }
@@ -58,6 +60,8 @@ wasmtime-wasi = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 cordis-package-sdk = { path = "../cordis-package-sdk", default-features = false }
+cordis-ssr = { path = "../cordis-ssr", default-features = false, features = ["json"] }
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 wat = { workspace = true }
 

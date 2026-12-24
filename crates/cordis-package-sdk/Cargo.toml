@@ -17,6 +17,7 @@ cordis-package-wasm = { path = "../cordis-package-wasm", default-features = fals
 serde = { workspace = true }
 
 [dev-dependencies]
+cordis-ssr = { path = "../cordis-ssr", default-features = false, features = ["json"] }
 postcard = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

@@ -727,12 +727,20 @@ async fn wire_concurrent_subscribe_unsubscribe_and_publish_preserves_shared_list
   let inject = Inject::from_names([RECORDER]);
 
   let stop_publisher = Arc::new(AtomicBool::new(false));
+  let (pause_tx, mut pause_rx) = tokio::sync::watch::channel(false);
+  let (paused_tx, mut paused_rx) = tokio::sync::watch::channel(false);
   let pub_stop = Arc::clone(&stop_publisher);
   let pub_ctx = ctx.clone();
   let pub_wire = Arc::clone(&wire);
   let publisher = tokio::spawn(async move {
     let mut seq = 0u64;
     while !pub_stop.load(Ordering::Acquire) {
+      if *pause_rx.borrow() {
+        let _ = paused_tx.send(true);
+        let _ = pause_rx.wait_for(|&paused| !paused).await;
+        let _ = paused_tx.send(false);
+        continue;
+      }
       let topic = if seq.is_multiple_of(2) { TOPIC_A } else { TOPIC_B };
       let _ = pub_wire.publish(&pub_ctx, topic, b"noise".to_vec(), 0);
       seq = seq.wrapping_add(1);
@@ -765,6 +773,9 @@ async fn wire_concurrent_subscribe_unsubscribe_and_publish_preserves_shared_list
     active_fiber = mount_res.unwrap();
     active_topic = next_topic;
 
+    let _ = pause_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), paused_rx.wait_for(|&paused| paused)).await.expect("background publisher must pause").unwrap();
+
     assert_eq!(wire.topic_count(), 1, "iteration {iter}: expected exactly 1 active topic");
     assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 1, "iteration {iter}: shared WasmEvent listener must remain installed while topics is non-empty");
 
@@ -780,9 +791,13 @@ async fn wire_concurrent_subscribe_unsubscribe_and_publish_preserves_shared_list
         break;
       }
     }
+
+    let _ = pause_tx.send(false);
+    tokio::time::timeout(Duration::from_secs(2), paused_rx.wait_for(|&paused| !paused)).await.expect("background publisher must resume").unwrap();
   }
 
   stop_publisher.store(true, Ordering::Release);
+  let _ = pause_tx.send(false);
   publisher.await.unwrap();
 
   active_fiber.dispose().await.unwrap();

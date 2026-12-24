@@ -39,18 +39,7 @@ const AUTO_ACCEPT_ENCODING: &str = "identity";
 #[cfg(not(target_arch = "wasm32"))]
 const DEADLINE_TIMEOUT_PREFIX: &str = "\0cordis-http-deadline-timeout:";
 
-/// Returns `true` if `s` is a valid non-empty RFC 9110 HTTP token (`1*tchar`).
-#[inline]
-pub fn is_valid_http_token(s: &str) -> bool {
-  !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
-}
-
-/// Returns `true` if `value` is a valid RFC 9110 HTTP field value (`*( HTAB / SP / VCHAR / obs-text )`),
-/// allowing HTAB (`0x09`), `0x20..=0x7E`, and `>= 0x80` while rejecting C0 controls (`0x00..=0x08`, `0x0A..=0x1F`) and DEL (`0x7F`).
-#[inline]
-pub fn is_valid_http_field_value(value: &str) -> bool {
-  value.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
-}
+pub use cordis_ssr::{is_valid_http_field_value, is_valid_http_token};
 
 /// Returns `true` if `s` is a valid RFC 9110 HTTP header value.
 #[inline]
