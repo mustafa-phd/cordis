@@ -18,10 +18,10 @@ use cordis_core::{CallableService, Component, Context as CordisContext, CoreErro
 use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard_with_limits, encode_postcard};
 use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger};
 use cordis_ssr::{
-  CloseTagScan, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, decode_entities, find_raw_tag_close, fragment, h, html_tag_name_len, is_blocked_fragment_id, is_event_handler_attr,
-  is_raw_text_tag, is_reserved_cordis_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag, raw, render_stream_with_options, render_to_string_with_options, scan_close_tag,
-  scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status, scan_html_attr, scan_markup_decl, scan_tag_open, try_suspense_with_fallback, visit_sanitized_srcset_attr,
-  visit_sanitized_url_attr, write_escaped_attr, write_escaped_text,
+  AttrScanError, CloseTagScan, Html, HtmlAttr, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TagOpenError, decode_entities, find_closing_brace, find_raw_tag_close, fragment, h,
+  html_tag_name_len, is_blocked_fragment_id, is_dom_id_attr, is_event_handler_attr, is_raw_text_tag, is_reserved_cordis_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag, raw,
+  render_stream_with_options, render_to_string_with_options, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status, scan_html_attr_with, scan_markup_decl,
+  scan_tag_open_with, scan_unquoted_bytes, try_suspense_with_fallback, visit_sanitized_srcset_attr, visit_sanitized_url_attr, write_escaped_attr, write_escaped_text,
 };
 use futures_util::{future::BoxFuture, stream::Stream};
 use serde::{Deserialize, Serialize};
@@ -271,22 +271,6 @@ pub fn compile_expression(src: &str, base: SourceSpan, limits: &VmLimits) -> Res
   let expr = p.parse_ternary()?;
   p.ws();
   (p.i >= p.s.len()).then_some(expr).ok_or_else(|| TemplateError::parse(format!("unexpected trailing token `{}`", &p.s[p.i..]), p.span()))
-}
-
-fn scan_unquoted_bytes(bytes: &[u8], mut f: impl FnMut(usize, u8) -> bool) -> Option<usize> {
-  let (mut quote, mut esc) = (None::<u8>, false);
-  for (i, &b) in bytes.iter().enumerate() {
-    match quote {
-      Some(_) if esc => esc = false,
-      Some(_) if b == b'\\' => esc = true,
-      Some(q) if b == q => quote = None,
-      Some(_) => {}
-      None if matches!(b, b'"' | b'\'') => quote = Some(b),
-      None if f(i, b) => return Some(i),
-      None => {}
-    }
-  }
-  None
 }
 
 fn strip_inline_comment(line: &str) -> &str {
@@ -1483,7 +1467,7 @@ impl<'a> Scanner<'a> {
     }
     Ok(false)
   }
-  fn emit_dynamic_attr(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, ws_start: usize, need_space: bool, attr: &HtmlAttrItem<'_>) -> Result<bool, TemplateError> {
+  fn emit_dynamic_attr(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, ws_start: usize, need_space: bool, attr: &HtmlAttr<'_>) -> Result<bool, TemplateError> {
     let Some((val_start, quoted, raw_start, raw_end)) = attr.val else { return Ok(false) };
     let url_kind = is_url_attr(attr.name).then_some(SanitizedAttrKind::Url).or_else(|| is_srcset_attr(attr.name).then_some(SanitizedAttrKind::Srcset));
     let push_static = |lit: &mut String, parts: Vec<IrOp>| {
@@ -1769,9 +1753,6 @@ fn escape_dquotes(s: &mut String) {
     *s = s.replace('"', "&quot;");
   }
 }
-fn is_dom_id_attr(name: &str) -> bool {
-  name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name")
-}
 
 fn collect_forbidden_exprs(parts: Vec<IrOp>, out: &mut Vec<IrOp>) {
   for op in parts {
@@ -1811,81 +1792,32 @@ fn is_lowercase_html_start(rest: &str) -> bool {
   })
 }
 
-struct HtmlAttrItem<'a> {
-  name: &'a str,
-  after_name: usize,
-  val: Option<(usize, Option<char>, usize, usize)>,
-  next: usize,
-}
-
-fn scan_attr_val_end(src: &str, start: usize, end: usize, quote: Option<u8>, stop_kws: &[&str], sp: impl Fn(usize) -> SourceSpan) -> Result<usize, TemplateError> {
-  let (bytes, mut p, mut block_depth) = (src.as_bytes(), start + usize::from(quote.is_some()), 0usize);
-  while p < end {
-    let b = bytes[p];
-    if let Some(q) = quote {
-      if b == q {
-        return Ok(p);
-      }
-    } else if b.is_ascii_whitespace() || is_tag_end(bytes, p, end) {
-      return Ok(p);
-    } else if matches!(b, b'"' | b'\'') {
-      return Err(TemplateError::parse("unexpected quote in unquoted HTML attribute value", sp(p)));
+fn scan_html_attr_item<'a>(src: &'a str, start: usize, end: usize, stop_kws: &[&str], sp: impl Fn(usize) -> SourceSpan) -> Result<Option<HtmlAttr<'a>>, TemplateError> {
+  let mut block_depth = 0usize;
+  scan_html_attr_with(src, start, end, |slice, is_quoted| {
+    if slice.starts_with("{{") {
+      return Ok(Some(2));
     }
-    if b == b'{' {
-      if p + 1 < end && bytes[p + 1] == b'{' {
-        p += 2;
-        continue;
-      }
-      if quote.is_none() && block_depth == 0 && is_stop_kw(&src[p..end], stop_kws) {
-        return Ok(p);
-      }
-      let rel = find_closing_brace(&src[p + 1..end]).ok_or_else(|| TemplateError::parse("unbalanced `{` brace", sp(p)))?;
-      if quote.is_none() && !stop_kws.is_empty() {
-        let inner = src[p + 1..p + 1 + rel].trim();
-        if has_kw(inner, "#if") || has_kw(inner, "#each") {
-          block_depth += 1;
-        } else if matches!(inner, "/if" | "/each") {
-          block_depth = block_depth.saturating_sub(1);
-        }
-      }
-      p += 2 + rel;
-    } else {
-      p += 1;
+    if !is_quoted && block_depth == 0 && is_stop_kw(slice, stop_kws) {
+      return Ok(None);
     }
-  }
-  if quote.is_some() { Err(TemplateError::parse("unclosed attribute quote", sp(start))) } else { Ok(p) }
-}
-
-fn scan_html_attr_item<'a>(src: &'a str, start: usize, end: usize, stop_kws: &[&str], sp: impl Fn(usize) -> SourceSpan) -> Result<Option<HtmlAttrItem<'a>>, TemplateError> {
-  let (bytes, mut p) = (src.as_bytes(), start);
-  while p < end && !bytes[p].is_ascii_whitespace() && !matches!(bytes[p], b'=' | b'>' | b'/' | b'"' | b'\'' | b'{' | b'}') {
-    p += 1;
-  }
-  if p == start {
-    return Ok(None);
-  }
-  let (name, after_name) = (&src[start..p], p);
-  skip_ws(bytes, &mut p, end);
-  if p >= end || bytes[p] != b'=' {
-    return Ok(Some(HtmlAttrItem { name, after_name, val: None, next: after_name }));
-  }
-  p += 1;
-  skip_ws(bytes, &mut p, end);
-  if p >= end {
-    return Err(TemplateError::parse("missing HTML attribute value after `=`", sp(p)));
-  }
-  let (val_start, qb) = (p, bytes[p]);
-  let val = if matches!(qb, b'"' | b'\'') {
-    let end_q = scan_attr_val_end(src, val_start, end, Some(qb), stop_kws, &sp)?;
-    (Some(qb as char), val_start + 1, end_q, end_q + 1)
-  } else {
-    let end_u = scan_attr_val_end(src, val_start, end, None, stop_kws, &sp)?;
-    if val_start == end_u {
-      return Err(TemplateError::parse("missing HTML attribute value after `=`", sp(val_start)));
+    let rel = find_closing_brace(&slice[1..]).ok_or(())?;
+    if !is_quoted && !stop_kws.is_empty() {
+      let inner = slice[1..1 + rel].trim();
+      if has_kw(inner, "#if") || has_kw(inner, "#each") {
+        block_depth += 1;
+      } else if matches!(inner, "/if" | "/each") {
+        block_depth = block_depth.saturating_sub(1);
+      }
     }
-    (None, val_start, end_u, end_u)
-  };
-  Ok(Some(HtmlAttrItem { name, after_name, val: Some((val_start, val.0, val.1, val.2)), next: val.3 }))
+    Ok(Some(2 + rel))
+  })
+  .map_err(|e| match e {
+    AttrScanError::MissingValue(off) => TemplateError::parse("missing HTML attribute value after `=`", sp(off)),
+    AttrScanError::UnclosedQuote(off) => TemplateError::parse("unclosed attribute quote", sp(off)),
+    AttrScanError::UnquotedQuote(off) => TemplateError::parse("unexpected quote in unquoted HTML attribute value", sp(off)),
+    AttrScanError::UnbalancedBrace(off) => TemplateError::parse("unbalanced `{` brace", sp(off)),
+  })
 }
 
 enum ComponentAttrVal<'a> {
@@ -1895,24 +1827,11 @@ enum ComponentAttrVal<'a> {
 }
 
 fn scan_tag_open_braced<'a>(s: &'a str, base_off: usize, sp: impl Fn(usize) -> SourceSpan, name: &str) -> Result<(&'a str, &'a str, bool), TemplateError> {
-  if !s.as_bytes().contains(&b'{')
-    && let Some(res) = scan_tag_open(s)
-  {
-    return Ok(res);
-  }
-  let (bytes, mut p) = (s.as_bytes(), 0usize);
-  while p < bytes.len() {
-    match bytes[p] {
-      q @ (b'"' | b'\'') => {
-        p = bytes[p + 1..].iter().position(|&b| b == q).map(|r| p + 2 + r).ok_or_else(|| TemplateError::parse(format!("unclosed quote in `<{name}>`"), sp(base_off + p)))?;
-      }
-      b'{' => p += 2 + find_closing_brace(&s[p + 1..]).ok_or_else(|| TemplateError::parse("unbalanced `{` brace in component tag", sp(base_off + p)))?,
-      b'/' if bytes.get(p + 1) == Some(&b'>') => return Ok((&s[..p], &s[p + 2..], true)),
-      b'>' => return Ok((&s[..p], &s[p + 1..], false)),
-      _ => p += 1,
-    }
-  }
-  Err(TemplateError::parse(format!("unclosed `<{name}>`"), sp(base_off.saturating_sub(name.len() + 1))))
+  scan_tag_open_with(s, Some(find_closing_brace)).map_err(|e| match e {
+    TagOpenError::UnclosedQuote(off) => TemplateError::parse(format!("unclosed quote in `<{name}>`"), sp(base_off + off)),
+    TagOpenError::UnbalancedBrace(off) => TemplateError::parse("unbalanced `{` brace in component tag", sp(base_off + off)),
+    TagOpenError::UnclosedTag => TemplateError::parse(format!("unclosed `<{name}>`"), sp(base_off.saturating_sub(name.len() + 1))),
+  })
 }
 
 fn scan_component_attr<'a>(header: &'a str, mut p: usize, base_off: usize, sp: impl Fn(usize) -> SourceSpan) -> Result<Option<(&'a str, ComponentAttrVal<'a>, usize)>, TemplateError> {
@@ -1923,50 +1842,19 @@ fn scan_component_attr<'a>(header: &'a str, mut p: usize, base_off: usize, sp: i
   if p >= end {
     return Ok(None);
   }
-  if let Some(after_eq) = header[p..].find('=').map(|i| header[p + i + 1..].trim_start())
-    && after_eq.starts_with('{')
-  {
-    let name_start = p;
-    while p < end && !bytes[p].is_ascii_whitespace() && !matches!(bytes[p], b'=' | b'/') {
-      p += 1;
-    }
-    if p > name_start {
-      let name = &header[name_start..p];
-      skip_ws(bytes, &mut p, end);
-      if p < end && bytes[p] == b'=' {
-        p += 1;
-        skip_ws(bytes, &mut p, end);
-        if p < end && bytes[p] == b'{' {
-          let rel = find_closing_brace(&header[p + 1..]).ok_or_else(|| TemplateError::parse("unbalanced `{` brace in prop expression", sp(base_off + p)))?;
-          return Ok(Some((name, ComponentAttrVal::Expr { src: &header[p + 1..p + 1 + rel], offset: base_off + p + 1 }, p + rel + 2)));
-        }
-      }
-    }
-    p = name_start;
-  }
-  let rest = &header[p..];
-  let Some((name, val, next)) = scan_html_attr(rest) else {
-    return Ok(None);
-  };
-  let next_pos = end - next.len();
-  let val = match val {
+  let attr = scan_html_attr_with(header, p, end, |slice, is_quoted| if is_quoted { Ok(Some(1)) } else { find_closing_brace(&slice[1..]).map(|rel| Some(2 + rel)).ok_or(()) }).map_err(|e| match e {
+    AttrScanError::MissingValue(off) => TemplateError::parse("missing value for attribute after `=`", sp(base_off + off)),
+    AttrScanError::UnclosedQuote(off) => TemplateError::parse("unclosed attribute quote", sp(base_off + off)),
+    AttrScanError::UnquotedQuote(off) => TemplateError::parse("unexpected quote in unquoted attribute value", sp(base_off + off)),
+    AttrScanError::UnbalancedBrace(off) => TemplateError::parse("unbalanced `{` brace in prop expression", sp(base_off + off)),
+  })?;
+  let Some(attr) = attr else { return Ok(None) };
+  let val = match attr.val {
     None => ComponentAttrVal::Bool,
-    Some(v) => {
-      let raw_after_name = rest[name.len()..].trim_start();
-      let raw_val = raw_after_name.strip_prefix('=').map_or("", str::trim_start);
-      if raw_val.is_empty() {
-        return Err(TemplateError::parse(format!("missing value for attribute `{name}` after `=`"), sp(base_off + next_pos)));
-      }
-      if let Some(&q @ (b'"' | b'\'')) = raw_val.as_bytes().first()
-        && !raw_val.as_bytes()[1..].contains(&q)
-      {
-        let q_off = end - raw_val.len();
-        return Err(TemplateError::parse("unclosed attribute quote", sp(base_off + q_off)));
-      }
-      ComponentAttrVal::Str(v)
-    }
+    Some((val_start, None, rs, re)) if bytes[val_start] == b'{' && re > rs + 1 && bytes[re - 1] == b'}' => ComponentAttrVal::Expr { src: &header[rs + 1..re - 1], offset: base_off + rs + 1 },
+    Some((_, _, rs, re)) => ComponentAttrVal::Str(&header[rs..re]),
   };
-  Ok(Some((name, val, next_pos)))
+  Ok(Some((attr.name, val, attr.next)))
 }
 
 fn split_each_header(header: &str) -> Option<(&str, &str)> {
@@ -1994,21 +1882,6 @@ fn strip_kw_rel<'a>(s: &'a str, kw: &str) -> Option<(&'a str, usize)> {
   let after = s.strip_prefix(kw).filter(|r| r.is_empty() || r.starts_with(|c: char| c.is_ascii_whitespace() || c == '}'))?;
   let ws = after.len() - after.trim_start().len();
   Some((after[ws..].trim_end(), kw.len() + ws))
-}
-fn find_closing_brace(text: &str) -> Option<usize> {
-  let mut depth = 0usize;
-  scan_unquoted_bytes(text.as_bytes(), |_, b| match b {
-    b'{' => {
-      depth += 1;
-      false
-    }
-    b'}' if depth == 0 => true,
-    b'}' => {
-      depth -= 1;
-      false
-    }
-    _ => false,
-  })
 }
 
 type ScopeMap = HashMap<Arc<str>, (Arc<Path>, Arc<CompiledTemplate>)>;
@@ -2773,8 +2646,104 @@ impl ResolvedGraph {
   }
 }
 
+const LRU_NONE: u32 = u32::MAX;
+
+struct LruNode<T> {
+  val: Option<T>,
+  prev: u32,
+  next: u32,
+}
+
+/// O(1) index-linked doubly-linked list backed by a free-list slab.
+struct LruList<T> {
+  nodes: Vec<LruNode<T>>,
+  free: Vec<u32>,
+  head: u32,
+  tail: u32,
+  len: usize,
+}
+impl<T> Default for LruList<T> {
+  fn default() -> Self {
+    Self { nodes: Vec::new(), free: Vec::new(), head: LRU_NONE, tail: LRU_NONE, len: 0 }
+  }
+}
+impl<T> LruList<T> {
+  const fn len(&self) -> usize {
+    self.len
+  }
+  fn link_back(&mut self, idx: u32) {
+    let old_tail = self.tail;
+    self.nodes[idx as usize].prev = old_tail;
+    self.nodes[idx as usize].next = LRU_NONE;
+    if old_tail != LRU_NONE {
+      self.nodes[old_tail as usize].next = idx;
+    } else {
+      self.head = idx;
+    }
+    self.tail = idx;
+  }
+  fn unlink(&mut self, idx: u32) {
+    let (prev, next) = (self.nodes[idx as usize].prev, self.nodes[idx as usize].next);
+    if prev != LRU_NONE {
+      self.nodes[prev as usize].next = next;
+    } else {
+      self.head = next;
+    }
+    if next != LRU_NONE {
+      self.nodes[next as usize].prev = prev;
+    } else {
+      self.tail = prev;
+    }
+    self.nodes[idx as usize].prev = LRU_NONE;
+    self.nodes[idx as usize].next = LRU_NONE;
+  }
+  fn push_back(&mut self, val: T) -> u32 {
+    let idx = if let Some(slot) = self.free.pop() {
+      self.nodes[slot as usize] = LruNode { val: Some(val), prev: LRU_NONE, next: LRU_NONE };
+      slot
+    } else {
+      let slot = self.nodes.len() as u32;
+      self.nodes.push(LruNode { val: Some(val), prev: LRU_NONE, next: LRU_NONE });
+      slot
+    };
+    self.link_back(idx);
+    self.len += 1;
+    idx
+  }
+  fn move_to_back(&mut self, idx: u32) {
+    if idx != LRU_NONE && idx != self.tail {
+      self.unlink(idx);
+      self.link_back(idx);
+    }
+  }
+  fn remove(&mut self, idx: u32) -> Option<T> {
+    if idx == LRU_NONE {
+      return None;
+    }
+    let val = self.nodes.get_mut(idx as usize)?.val.take()?;
+    self.unlink(idx);
+    self.free.push(idx);
+    self.len -= 1;
+    Some(val)
+  }
+  fn pop_front(&mut self) -> Option<T> {
+    (self.head != LRU_NONE).then(|| self.remove(self.head)).flatten()
+  }
+  fn iter(&self) -> impl Iterator<Item = &T> {
+    let mut cur = self.head;
+    std::iter::from_fn(move || {
+      if cur == LRU_NONE {
+        return None;
+      }
+      let node = &self.nodes[cur as usize];
+      cur = node.next;
+      node.val.as_ref()
+    })
+  }
+}
+
 type ResolvedNode = (TemplateId, Arc<Path>, Arc<AtomicBool>, Arc<CompiledTemplate>);
-type ScopedNsMap = HashMap<Arc<Path>, (u64, Arc<ResolvedEntry>)>;
+type ScopedNsMap = HashMap<Arc<Path>, (u32, Arc<ResolvedEntry>)>;
 
 struct ResolvedEntry {
   tpl: Arc<CompiledTemplate>,
@@ -2785,33 +2754,24 @@ struct ResolvedState {
   all: Option<Arc<ResolvedGraph>>,
   unscoped: HashMap<Arc<Path>, Arc<ResolvedEntry>>,
   scoped: HashMap<Arc<Path>, ScopedNsMap>,
-  scoped_order: VecDeque<(Arc<Path>, Arc<Path>, u64)>,
-  scoped_count: usize,
-  scoped_seq: u64,
+  scoped_order: LruList<(Arc<Path>, Arc<Path>)>,
   max_scoped: usize,
 }
 impl Default for ResolvedState {
   fn default() -> Self {
-    Self { all: None, unscoped: HashMap::new(), scoped: HashMap::new(), scoped_order: VecDeque::new(), scoped_count: 0, scoped_seq: 0, max_scoped: DEFAULT_MAX_SCOPED_PER_SHARD }
+    Self { all: None, unscoped: HashMap::new(), scoped: HashMap::new(), scoped_order: LruList::default(), max_scoped: DEFAULT_MAX_SCOPED_PER_SHARD }
   }
 }
 impl ResolvedState {
   fn evict_scoped_to(&mut self, cap: usize) {
-    while self.scoped_count > cap {
-      let Some((old_path, old_ns, old_seq)) = self.scoped_order.pop_front() else { break };
-      if let Some(inner) = self.scoped.get_mut(&old_path)
-        && inner.get(&old_ns).is_some_and(|(s, _)| *s == old_seq)
-      {
+    while self.scoped_order.len() > cap {
+      let Some((old_path, old_ns)) = self.scoped_order.pop_front() else { break };
+      if let Some(inner) = self.scoped.get_mut(&old_path) {
         inner.remove(&old_ns);
-        self.scoped_count -= 1;
         if inner.is_empty() {
           self.scoped.remove(&old_path);
         }
       }
-    }
-    if self.scoped_order.len() > cap.saturating_mul(2).saturating_add(64) {
-      let scoped = &self.scoped;
-      self.scoped_order.retain(|(p, n, s)| scoped.get(p).and_then(|m| m.get(n)).is_some_and(|(cur, _)| cur == s));
     }
   }
 }
@@ -2866,13 +2826,17 @@ impl ResolvedCache {
       }
       Some(ns) => {
         let cap = g.max_scoped.max(1);
-        let ns_arc: Arc<Path> = Arc::from(ns);
-        g.scoped_seq += 1;
-        let seq = g.scoped_seq;
-        let is_new = g.scoped.entry(Arc::clone(&norm_path)).or_default().insert(Arc::clone(&ns_arc), (seq, entry)).is_none();
-        g.scoped_count += usize::from(is_new);
-        g.scoped_order.push_back((norm_path, ns_arc, seq));
-        g.evict_scoped_to(cap);
+        if let Some(existing_idx) = g.scoped.get_mut(&norm_path).and_then(|m| m.get_mut(ns)).map(|(idx, slot)| {
+          *slot = Arc::clone(&entry);
+          *idx
+        }) {
+          g.scoped_order.move_to_back(existing_idx);
+        } else {
+          let ns_arc: Arc<Path> = Arc::from(ns);
+          let idx = g.scoped_order.push_back((Arc::clone(&norm_path), Arc::clone(&ns_arc)));
+          g.scoped.entry(norm_path).or_default().insert(ns_arc, (idx, entry));
+          g.evict_scoped_to(cap);
+        }
       }
     }
   }
@@ -2886,7 +2850,9 @@ impl ResolvedCache {
     for path in it {
       g.unscoped.remove(path);
       if let Some(removed) = g.scoped.remove(path) {
-        g.scoped_count = g.scoped_count.saturating_sub(removed.len());
+        for (_, (idx, _)) in removed {
+          g.scoped_order.remove(idx);
+        }
       }
     }
     g.all = None;
@@ -2901,21 +2867,21 @@ struct Artifact {
 struct Entry {
   path: Arc<Path>,
   hash: Option<Blake3Hash>,
-  path_gen: u64,
+  queue_idx: u32,
   referenced: Arc<AtomicBool>,
   deps: HashSet<TemplateId>,
   rdeps: HashSet<TemplateId>,
 }
 impl Entry {
   fn new(path: Arc<Path>) -> Self {
-    Self { path, hash: None, path_gen: 0, referenced: Arc::new(AtomicBool::new(false)), deps: HashSet::new(), rdeps: HashSet::new() }
+    Self { path, hash: None, queue_idx: LRU_NONE, referenced: Arc::new(AtomicBool::new(false)), deps: HashSet::new(), rdeps: HashSet::new() }
   }
 }
 
 pub struct TemplateCache {
   artifacts: HashMap<Blake3Hash, Artifact>,
-  evict_queue: VecDeque<(TemplateId, u64)>,
-  unbound_queue: VecDeque<(TemplateId, u64)>,
+  evict_list: LruList<TemplateId>,
+  unbound_list: LruList<TemplateId>,
   parents_with_pruned_unbound: HashSet<TemplateId>,
   bound_paths: usize,
   max_artifacts: usize,
@@ -2941,8 +2907,8 @@ impl TemplateCache {
   pub fn new() -> Self {
     Self {
       artifacts: HashMap::new(),
-      evict_queue: VecDeque::new(),
-      unbound_queue: VecDeque::new(),
+      evict_list: LruList::default(),
+      unbound_list: LruList::default(),
       parents_with_pruned_unbound: HashSet::new(),
       bound_paths: 0,
       max_artifacts: DEFAULT_MAX_ARTIFACTS,
@@ -2988,11 +2954,12 @@ impl TemplateCache {
     self.prune_unbound_to(self.max_unbound());
   }
   fn enqueue_unbound(&mut self, id: TemplateId) {
-    let g = self.next_seq;
-    self.next_seq += 1;
     if let Some(e) = self.entries.get_mut(&id) {
-      e.path_gen = g;
-      self.unbound_queue.push_back((id, g));
+      if e.queue_idx != LRU_NONE {
+        self.unbound_list.move_to_back(e.queue_idx);
+      } else {
+        e.queue_idx = self.unbound_list.push_back(id);
+      }
     }
   }
   fn finish_unbound(&mut self, id: TemplateId) -> bool {
@@ -3024,20 +2991,18 @@ impl TemplateCache {
   }
   fn prune_unbound_to(&mut self, target: usize) {
     while self.entries.len().saturating_sub(self.bound_paths) > target {
-      let Some((tid, g)) = self.unbound_queue.pop_front() else { break };
-      if self.entries.get(&tid).is_some_and(|e| e.hash.is_none() && e.path_gen == g) {
-        self.prune_unbound_entry(tid);
+      let Some(tid) = self.unbound_list.pop_front() else { break };
+      if let Some(e) = self.entries.get_mut(&tid) {
+        e.queue_idx = LRU_NONE;
       }
-    }
-    if self.unbound_queue.len() > target.saturating_mul(2).saturating_add(64) {
-      self.unbound_queue.retain(|(tid, pg)| self.entries.get(tid).is_some_and(|e| e.hash.is_none() && e.path_gen == *pg));
+      self.prune_unbound_entry(tid);
     }
   }
   pub fn max_artifacts(&self) -> usize {
     self.max_artifacts
   }
   pub fn scoped_resolved_max_shard_len(&self) -> usize {
-    lock::read(&self.resolved.state).scoped_count
+    lock::read(&self.resolved.state).scoped_order.len()
   }
   pub fn entry_count(&self) -> usize {
     self.entries.len()
@@ -3133,6 +3098,13 @@ impl TemplateCache {
   }
   fn remove_entry(&mut self, id: TemplateId) -> Option<Entry> {
     let e = self.entries.remove(&id)?;
+    if e.queue_idx != LRU_NONE {
+      if e.hash.is_some() {
+        self.evict_list.remove(e.queue_idx);
+      } else {
+        self.unbound_list.remove(e.queue_idx);
+      }
+    }
     self.parents_with_pruned_unbound.remove(&id);
     self.path_to_id.remove(&e.path);
     self.update_path_index(id, &e.path, false);
@@ -3146,14 +3118,15 @@ impl TemplateCache {
   fn evict_paths_to(&mut self, target: usize) {
     let (mut detached, mut detached_paths, mut cleared_ref, mut queued_unbound) = (Vec::new(), Vec::new(), false, false);
     while self.bound_paths > target {
-      let Some((tid, g)) = self.evict_queue.pop_front() else { break };
-      let Some(entry) = self.entries.get(&tid).filter(|e| e.hash.is_some() && e.path_gen == g) else { continue };
+      let Some(tid) = self.evict_list.pop_front() else { break };
+      let Some(entry) = self.entries.get_mut(&tid) else { continue };
+      entry.queue_idx = LRU_NONE;
       if entry.referenced.swap(false, AtomicOrdering::AcqRel) {
         cleared_ref = true;
-        self.evict_queue.push_back((tid, g));
+        entry.queue_idx = self.evict_list.push_back(tid);
         continue;
       }
-      if let Some((h, path)) = self.entries.get_mut(&tid).and_then(|e| e.hash.take().map(|h| (h, Arc::clone(&e.path)))) {
+      if let Some((h, path)) = entry.hash.take().map(|h| (h, Arc::clone(&entry.path))) {
         self.bound_paths -= 1;
         self.parents_with_pruned_unbound.remove(&tid);
         self.release_ref(tid, h);
@@ -3180,20 +3153,26 @@ impl TemplateCache {
     }
   }
   fn bind(&mut self, id: TemplateId, path: &Path, hash: Blake3Hash, tpl: &Arc<CompiledTemplate>) {
-    let g = self.next_seq;
-    self.next_seq += 1;
     let mut prev = None;
     if let Some(e) = self.entries.get_mut(&id) {
-      e.path_gen = g;
       e.referenced.store(false, AtomicOrdering::Release);
-      self.bound_paths += usize::from(e.hash.is_none());
-      if e.hash != Some(hash) {
-        prev = e.hash.replace(hash);
+      if e.hash.is_none() {
+        if e.queue_idx != LRU_NONE {
+          self.unbound_list.remove(e.queue_idx);
+        }
+        e.queue_idx = self.evict_list.push_back(id);
+        self.bound_paths += 1;
+        e.hash = Some(hash);
+      } else {
+        if e.queue_idx != LRU_NONE {
+          self.evict_list.move_to_back(e.queue_idx);
+        } else {
+          e.queue_idx = self.evict_list.push_back(id);
+        }
+        if e.hash != Some(hash) {
+          prev = e.hash.replace(hash);
+        }
       }
-    }
-    self.evict_queue.push_back((id, g));
-    if self.evict_queue.len() > self.bound_paths.saturating_mul(2).saturating_add(64) {
-      self.evict_queue.retain(|(tid, pg)| self.entries.get(tid).is_some_and(|e| e.hash.is_some() && e.path_gen == *pg));
     }
     if let Some(p) = prev {
       self.release_ref(id, p);
@@ -3337,7 +3316,14 @@ impl TemplateCache {
   fn evict_ids(&mut self, evicted: &[TemplateId]) {
     let mut to_release = Vec::new();
     for &id in evicted {
-      let prev = self.entries.get_mut(&id).and_then(|e| e.hash.take());
+      let prev = self.entries.get_mut(&id).and_then(|e| {
+        let h = e.hash.take()?;
+        let idx = std::mem::replace(&mut e.queue_idx, LRU_NONE);
+        if idx != LRU_NONE {
+          self.evict_list.remove(idx);
+        }
+        Some(h)
+      });
       if let Some(h) = prev {
         self.bound_paths -= 1;
         self.parents_with_pruned_unbound.remove(&id);
@@ -3379,7 +3365,14 @@ impl TemplateCache {
       None => (compiled, false),
     };
     if let Some(&existing_id) = self.path_to_id.get(norm)
-      && let Some(prev_hash) = self.entries.get_mut(&existing_id).and_then(|e| (e.hash != Some(hash)).then(|| e.hash.take()).flatten())
+      && let Some(prev_hash) = self.entries.get_mut(&existing_id).and_then(|e| {
+        let h = (e.hash != Some(hash)).then(|| e.hash.take()).flatten()?;
+        let idx = std::mem::replace(&mut e.queue_idx, LRU_NONE);
+        if idx != LRU_NONE {
+          self.evict_list.remove(idx);
+        }
+        Some(h)
+      })
     {
       self.bound_paths -= 1;
       self.release_ref(existing_id, prev_hash);
@@ -3427,9 +3420,7 @@ impl TemplateCache {
     } else {
       let guard = lock::read(cache);
       let ver = resolved.version.load(AtomicOrdering::Acquire);
-      let mut ids: Vec<TemplateId> = guard.entries.keys().copied().collect();
-      ids.sort_unstable_by_key(|id| id.0);
-      for id in ids {
+      for &id in guard.evict_list.iter() {
         if let Some(e) = guard.entries.get(&id)
           && let Some(tpl) = e.hash.and_then(|h| guard.artifacts.get(&h)).map(|a| Arc::clone(&a.tpl))
         {
@@ -3865,16 +3856,29 @@ mod watcher_impl {
       Self::attach_inner(watcher, cache, on_inv, false)
     }
     fn attach_inner(watcher: Arc<Watcher>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>, owns_watcher: bool) -> Self {
+      let is_file = watcher.url().scheme() == "file";
       let raw_root = url_to_normalized_path(watcher.url().to_file_path(), watcher.url().path());
-      let canon_root = std::fs::canonicalize(&raw_root).ok().map(|c| normalize_path(&c)).filter(|c| c != &raw_root);
+      let canon_root: Arc<std::sync::OnceLock<Option<PathBuf>>> = Arc::new(std::sync::OnceLock::new());
+      if !is_file {
+        let _ = canon_root.set(None);
+      } else {
+        #[cfg(feature = "server")]
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+          let (cell, root) = (Arc::clone(&canon_root), raw_root.clone());
+          handle.spawn_blocking(move || {
+            let _ = cell.get_or_init(|| std::fs::canonicalize(&root).ok().map(|c| normalize_path(&c)).filter(|c| c != &root));
+          });
+        }
+      }
       let unsub = watcher.on_event(move |ev: WatchEvent| {
+        let canon = canon_root.get_or_init(|| std::fs::canonicalize(&raw_root).ok().map(|c| normalize_path(&c)).filter(|c| c != &raw_root)).as_deref();
         let path = url_to_normalized_path(ev.url.to_file_path(), ev.url.path());
-        let is_root = path == raw_root || canon_root.as_deref() == Some(path.as_path());
-        let rel_path = canon_root.as_deref().and_then(|c| path.strip_prefix(c).ok()).or_else(|| path.strip_prefix(&raw_root).ok()).map(normalize_path).filter(|p| !p.as_os_str().is_empty());
-        let alt_path = canon_root.as_deref().zip(rel_path.as_deref()).map(|(c, rp)| normalize_path(&if path.starts_with(c) { raw_root.join(rp) } else { c.join(rp) }));
+        let is_root = path == raw_root || canon == Some(path.as_path());
+        let rel_path = canon.and_then(|c| path.strip_prefix(c).ok()).or_else(|| path.strip_prefix(&raw_root).ok()).map(normalize_path).filter(|p| !p.as_os_str().is_empty());
+        let alt_path = canon.zip(rel_path.as_deref()).map(|(c, rp)| normalize_path(&if path.starts_with(c) { raw_root.join(rp) } else { c.join(rp) }));
         let inv = match ev.kind {
           WatchEventKind::Any if is_root => {
-            let prefixes = [Some(raw_root.as_path()), canon_root.as_deref(), None];
+            let prefixes = [Some(raw_root.as_path()), canon, None];
             Some(lock::write(&cache).evict_dir_prefixes(&prefixes, true))
           }
           WatchEventKind::Any if is_template_path(&path) => {
@@ -3890,7 +3894,7 @@ mod watcher_impl {
             Some(lock::write(&cache).evict_paths(&paths))
           }
           WatchEventKind::RemoveDir | WatchEventKind::CreateDir => {
-            let prefixes = if is_root { [Some(raw_root.as_path()), canon_root.as_deref(), None] } else { [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()] };
+            let prefixes = if is_root { [Some(raw_root.as_path()), canon, None] } else { [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()] };
             Some(lock::write(&cache).evict_dir_prefixes(&prefixes, is_root))
           }
           WatchEventKind::Any => {

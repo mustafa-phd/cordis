@@ -3332,3 +3332,28 @@ fn resolve_for_render_cached_retry_exhaustion_and_stale_insert_rejection() {
   // Once mutations stop, no stale resolved entry may be cached: render must see `final`.
   assert_eq!(svc.render("page.cordis", &HashMap::new()).unwrap().html, "<div><span>final</span></div>");
 }
+
+#[tokio::test]
+async fn o1_lru_cache_churn_and_non_blocking_watcher_attach() {
+  use cordis_fs::Watcher;
+  use cordis_template::TemplateWatcher;
+  use std::sync::Arc;
+
+  // 1. High-churn bounded TemplateCache & ResolvedCache eviction stays bounded and preserves hot entries.
+  let cfg = TemplateConfig { max_artifacts: 8, max_scoped_per_shard: 4, ..TemplateConfig::default() };
+  let svc = TemplateService::with_config(cfg);
+  svc.register_template("hot.cordis", "<p>hot</p>").unwrap();
+  for i in 0..64 {
+    svc.register_template(format!("cold_{i}.cordis"), &format!("<p>{i}</p>")).unwrap();
+    // Touch hot entry repeatedly during cold churn.
+    assert_eq!(svc.render("hot.cordis", &HashMap::new()).unwrap().html, "<p>hot</p>");
+  }
+  assert!(svc.get_by_path("hot.cordis").is_some(), "hot entry must survive O(1) LRU eviction under cold churn");
+  assert!(svc.cache().read().unwrap().artifact_count() <= 8);
+
+  // 2. Non-blocking TemplateWatcher::attach on virtual (non-file) watcher inside async runtime.
+  let vwatcher = Arc::new(Watcher::new(url::Url::parse("mem:///templates").unwrap(), cordis_fs::WatchOptions::default()));
+  let tw = TemplateWatcher::attach(Arc::clone(&vwatcher), svc.cache(), None);
+  tw.dispose();
+  vwatcher.dispose();
+}

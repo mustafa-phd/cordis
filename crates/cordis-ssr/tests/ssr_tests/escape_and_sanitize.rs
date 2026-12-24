@@ -1482,3 +1482,32 @@ fn template_value_postcard_alloc_weight_and_json_depth_boundaries() {
     assert!(json.contains("null") && !json.contains("42"), "{label} depth 129 must truncate inner container to null: {json}");
   }
 }
+
+#[test]
+fn brace_aware_scanner_and_dom_id_helpers() {
+  use cordis_ssr::{AttrScanError, TagOpenError, find_closing_brace, is_dom_id_attr, scan_html_attr_with, scan_tag_open_with, scan_unquoted_bytes};
+
+  assert!(is_dom_id_attr("id") && is_dom_id_attr("ID") && is_dom_id_attr("name") && is_dom_id_attr("Name"));
+  assert!(!is_dom_id_attr("class") && !is_dom_id_attr("data-id") && !is_dom_id_attr("id-x"));
+
+  assert_eq!(scan_unquoted_bytes(b"\"a/b\" // c", |i, b| b == b'/' && b"\"a/b\" // c".get(i + 1) == Some(&b'/')), Some(6));
+  assert_eq!(find_closing_brace("a + { b: \"}\" } } tail"), Some(15));
+  assert_eq!(find_closing_brace("unclosed { brace"), None);
+
+  assert_eq!(scan_tag_open_with(" x={a > b ? \"}\" : \"c\"} />rest", Some(find_closing_brace)), Ok((" x={a > b ? \"}\" : \"c\"} ", "rest", true)));
+  assert_eq!(scan_tag_open_with(" x=\"unclosed", Some(find_closing_brace)), Err(TagOpenError::UnclosedQuote(3)));
+  assert_eq!(scan_tag_open_with(" x={unbalanced", Some(find_closing_brace)), Err(TagOpenError::UnbalancedBrace(3)));
+  assert_eq!(scan_tag_open_with(" x={ok}", Some(find_closing_brace)), Err(TagOpenError::UnclosedTag));
+
+  let s = "a={1 + 2} b=\"x\" c";
+  let a = scan_html_attr_with(s, 0, s.len(), |sl, q| if q { Ok(Some(1)) } else { find_closing_brace(&sl[1..]).map(|r| Some(2 + r)).ok_or(()) }).unwrap().unwrap();
+  assert_eq!((a.name, a.val, a.next), ("a", Some((2, None, 2, 9)), 9));
+  let b = scan_html_attr_with(s, 10, s.len(), |_, _| Ok(Some(1))).unwrap().unwrap();
+  assert_eq!((b.name, b.val, b.next), ("b", Some((12, Some('"'), 13, 14)), 15));
+  let c = scan_html_attr_with(s, 16, s.len(), |_, _| Ok(Some(1))).unwrap().unwrap();
+  assert_eq!((c.name, c.val, c.next), ("c", None, 17));
+  assert_eq!(scan_html_attr_with("a=", 0, 2, |_, _| Ok(Some(1))), Err(AttrScanError::MissingValue(2)));
+  assert_eq!(scan_html_attr_with("a=x\"y", 0, 5, |_, _| Ok(Some(1))), Err(AttrScanError::UnquotedQuote(3)));
+  assert_eq!(scan_html_attr_with("a=\"unclosed", 0, 11, |_, _| Ok(Some(1))), Err(AttrScanError::UnclosedQuote(2)));
+  assert_eq!(scan_html_attr_with("a={bad", 0, 6, |_, _| Err(())), Err(AttrScanError::UnbalancedBrace(2)));
+}
