@@ -1532,8 +1532,6 @@ pub mod manifest {
     sign_wrappers! {
       #[cfg(not(target_arch = "wasm32"))]
       sign_wasm_artifact() => (None, None, false);
-      #[cfg(not(target_arch = "wasm32"))]
-      sign_wasm_artifact_with_window(not_before: Option<u64>, expires_at: Option<u64>) => (not_before, expires_at, false);
       sign_wasm_artifact_deterministic() => (None, None, true);
       sign_wasm_artifact_deterministic_with_window(not_before: Option<u64>, expires_at: Option<u64>) => (not_before, expires_at, true);
     }

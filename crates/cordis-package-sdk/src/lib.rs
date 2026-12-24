@@ -30,7 +30,7 @@ pub mod config {
   /// Deserializes a [`WireConfigValue`] (wire-compatible with `cordis_spec::ConfigValue`)
   /// into any `serde::Deserialize` config type `T`, enforcing [`MAX_CONFIG_DECODE_DEPTH`].
   pub fn decode_wire_config<T: DeserializeOwned>(value: &WireConfigValue) -> Result<T, GuestError> {
-    T::deserialize(WireValueDeserializer { value, depth: 0 })
+    T::deserialize(ConfigDeserializer { cursor: ValueCursor::Wire(value), depth: 0 })
   }
 
   fn check_depth(depth: usize) -> Result<usize, GuestError> {
@@ -156,7 +156,7 @@ pub mod config {
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, GuestError> {
       let entry = self.current.take().ok_or_else(|| GuestError::ConfigDecode(alloc::string::String::from("map value requested before key")))?;
       let depth = check_depth(0)?;
-      seed.deserialize(NodeDeserializer { value: &entry.value, nodes: &entry.nodes, depth, ancestors: AncestorStack::empty() })
+      seed.deserialize(ConfigDeserializer { cursor: ValueCursor::Node { value: &entry.value, nodes: &entry.nodes, ancestors: AncestorStack::empty() }, depth })
     }
 
     fn size_hint(&self) -> Option<usize> {
@@ -164,130 +164,204 @@ pub mod config {
     }
   }
 
-  struct NodeDeserializer<'a> {
-    value: &'a WasmConfigValue,
-    nodes: &'a [WasmConfigValue],
-    depth: usize,
-    ancestors: AncestorStack,
+  #[derive(Clone, Copy)]
+  enum ValueCursor<'a> {
+    Node { value: &'a WasmConfigValue, nodes: &'a [WasmConfigValue], ancestors: AncestorStack },
+    Wire(&'a WireConfigValue),
   }
 
-  impl<'de> de::Deserializer<'de> for NodeDeserializer<'de> {
+  enum ChildRef<'a> {
+    Node { idx: u32, nodes: &'a [WasmConfigValue], ancestors: AncestorStack },
+    Wire(&'a WireConfigValue),
+  }
+
+  impl<'a> ChildRef<'a> {
+    fn resolve(self) -> Result<ValueCursor<'a>, GuestError> {
+      match self {
+        Self::Node { idx, nodes, ancestors } => Ok(ValueCursor::Node { value: resolve_node(nodes, idx, ancestors)?, nodes, ancestors: ancestors.push(idx) }),
+        Self::Wire(value) => Ok(ValueCursor::Wire(value)),
+      }
+    }
+  }
+
+  impl<'a> ValueCursor<'a> {
+    fn is_null(self) -> bool {
+      matches!(self, Self::Node { value: WasmConfigValue::Null, .. } | Self::Wire(WireConfigValue::Null))
+    }
+    fn as_int(self) -> Option<i64> {
+      match self {
+        Self::Node { value: WasmConfigValue::Int(i), .. } | Self::Wire(WireConfigValue::Int(i)) => Some(*i),
+        _ => None,
+      }
+    }
+    fn as_float(self) -> Option<f64> {
+      match self {
+        Self::Node { value: WasmConfigValue::Float(f), .. } | Self::Wire(WireConfigValue::Float(f)) => Some(*f),
+        _ => None,
+      }
+    }
+    fn as_str(self) -> Option<&'a str> {
+      match self {
+        Self::Node { value: WasmConfigValue::String(s), .. } | Self::Wire(WireConfigValue::String(s)) => Some(s.as_str()),
+        _ => None,
+      }
+    }
+    fn into_seq(self) -> Option<SeqIter<'a>> {
+      match self {
+        Self::Node { value: WasmConfigValue::Array(indices), nodes, ancestors } => Some(SeqIter::Node { iter: indices.iter(), nodes, ancestors }),
+        Self::Wire(WireConfigValue::Array(items)) => Some(SeqIter::Wire(items.iter())),
+        _ => None,
+      }
+    }
+    fn single_object_entry(self) -> Option<(&'a str, ChildRef<'a>)> {
+      match self {
+        Self::Node { value: WasmConfigValue::Object(fields), nodes, ancestors } if fields.len() == 1 => Some((fields[0].key.as_str(), ChildRef::Node { idx: fields[0].node, nodes, ancestors })),
+        Self::Wire(WireConfigValue::Object(entries)) if entries.len() == 1 => Some((entries[0].0.as_str(), ChildRef::Wire(&entries[0].1))),
+        _ => None,
+      }
+    }
+  }
+
+  enum SeqIter<'a> {
+    Node { iter: core::slice::Iter<'a, u32>, nodes: &'a [WasmConfigValue], ancestors: AncestorStack },
+    Wire(core::slice::Iter<'a, WireConfigValue>),
+  }
+
+  impl<'a> SeqIter<'a> {
+    fn next_child(&mut self) -> Option<ChildRef<'a>> {
+      match self {
+        Self::Node { iter, nodes, ancestors } => iter.next().map(|&idx| ChildRef::Node { idx, nodes, ancestors: *ancestors }),
+        Self::Wire(iter) => iter.next().map(ChildRef::Wire),
+      }
+    }
+    fn len(&self) -> usize {
+      match self {
+        Self::Node { iter, .. } => iter.len(),
+        Self::Wire(iter) => iter.len(),
+      }
+    }
+  }
+
+  enum MapIter<'a> {
+    Node { iter: core::slice::Iter<'a, WasmConfigField>, nodes: &'a [WasmConfigValue], ancestors: AncestorStack },
+    Wire(core::slice::Iter<'a, (alloc::string::String, WireConfigValue)>),
+  }
+
+  impl<'a> MapIter<'a> {
+    fn next_entry(&mut self) -> Option<(&'a str, ChildRef<'a>)> {
+      match self {
+        Self::Node { iter, nodes, ancestors } => iter.next().map(|f| (f.key.as_str(), ChildRef::Node { idx: f.node, nodes, ancestors: *ancestors })),
+        Self::Wire(iter) => iter.next().map(|(k, v)| (k.as_str(), ChildRef::Wire(v))),
+      }
+    }
+    fn len(&self) -> usize {
+      match self {
+        Self::Node { iter, .. } => iter.len(),
+        Self::Wire(iter) => iter.len(),
+      }
+    }
+  }
+
+  struct ConfigDeserializer<'a> {
+    cursor: ValueCursor<'a>,
+    depth: usize,
+  }
+
+  macro_rules! checked_int_methods {
+    ($($method:ident => $ty:literal, $visit:ident;)*) => {
+      $(
+        fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+          match self.cursor.as_int() {
+            Some(i) => visit_checked_int(i, $ty, Visitor::$visit, visitor),
+            None => self.deserialize_any(visitor),
+          }
+        }
+      )*
+    };
+  }
+
+  impl<'de> de::Deserializer<'de> for ConfigDeserializer<'de> {
     type Error = GuestError;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WasmConfigValue::Null => visitor.visit_unit(),
-        WasmConfigValue::Bool(b) => visitor.visit_bool(*b),
-        WasmConfigValue::Int(i) => visitor.visit_i64(*i),
-        WasmConfigValue::Float(f) => visitor.visit_f64(*f),
-        WasmConfigValue::String(s) => visitor.visit_borrowed_str(s.as_str()),
-        WasmConfigValue::Array(indices) => visitor.visit_seq(NodeSeqAccess { iter: indices.iter(), nodes: self.nodes, depth: self.depth, ancestors: self.ancestors }),
-        WasmConfigValue::Object(fields) => visitor.visit_map(NodeMapAccess { iter: fields.iter(), current: None, nodes: self.nodes, depth: self.depth, ancestors: self.ancestors }),
+      match self.cursor {
+        ValueCursor::Node { value: WasmConfigValue::Null, .. } | ValueCursor::Wire(WireConfigValue::Null) => visitor.visit_unit(),
+        ValueCursor::Node { value: WasmConfigValue::Bool(b), .. } | ValueCursor::Wire(WireConfigValue::Bool(b)) => visitor.visit_bool(*b),
+        ValueCursor::Node { value: WasmConfigValue::Int(i), .. } | ValueCursor::Wire(WireConfigValue::Int(i)) => visitor.visit_i64(*i),
+        ValueCursor::Node { value: WasmConfigValue::Float(f), .. } | ValueCursor::Wire(WireConfigValue::Float(f)) => visitor.visit_f64(*f),
+        ValueCursor::Node { value: WasmConfigValue::String(s), .. } | ValueCursor::Wire(WireConfigValue::String(s)) => visitor.visit_borrowed_str(s.as_str()),
+        ValueCursor::Node { value: WasmConfigValue::Array(indices), nodes, ancestors } => {
+          visitor.visit_seq(ConfigSeqAccess { iter: SeqIter::Node { iter: indices.iter(), nodes, ancestors }, depth: self.depth })
+        }
+        ValueCursor::Wire(WireConfigValue::Array(items)) => visitor.visit_seq(ConfigSeqAccess { iter: SeqIter::Wire(items.iter()), depth: self.depth }),
+        ValueCursor::Node { value: WasmConfigValue::Object(fields), nodes, ancestors } => {
+          visitor.visit_map(ConfigMapAccess { iter: MapIter::Node { iter: fields.iter(), nodes, ancestors }, current: None, depth: self.depth })
+        }
+        ValueCursor::Wire(WireConfigValue::Object(entries)) => visitor.visit_map(ConfigMapAccess { iter: MapIter::Wire(entries.iter()), current: None, depth: self.depth }),
       }
     }
 
-    fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WasmConfigValue::Int(i) => visit_checked_int(*i, "i8", Visitor::visit_i8, visitor),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WasmConfigValue::Int(i) => visit_checked_int(*i, "i16", Visitor::visit_i16, visitor),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WasmConfigValue::Int(i) => visit_checked_int(*i, "i32", Visitor::visit_i32, visitor),
-        _ => self.deserialize_any(visitor),
-      }
+    checked_int_methods! {
+      deserialize_i8 => "i8", visit_i8;
+      deserialize_i16 => "i16", visit_i16;
+      deserialize_i32 => "i32", visit_i32;
+      deserialize_u8 => "u8", visit_u8;
+      deserialize_u16 => "u16", visit_u16;
+      deserialize_u32 => "u32", visit_u32;
+      deserialize_u64 => "u64", visit_u64;
+      deserialize_u128 => "u128", visit_u128;
     }
 
     fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WasmConfigValue::Int(i) => visitor.visit_i128(i128::from(*i)),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WasmConfigValue::Int(i) => visit_checked_int(*i, "u8", Visitor::visit_u8, visitor),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WasmConfigValue::Int(i) => visit_checked_int(*i, "u16", Visitor::visit_u16, visitor),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WasmConfigValue::Int(i) => visit_checked_int(*i, "u32", Visitor::visit_u32, visitor),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WasmConfigValue::Int(i) => visit_checked_int(*i, "u64", Visitor::visit_u64, visitor),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WasmConfigValue::Int(i) => visit_checked_int(*i, "u128", Visitor::visit_u128, visitor),
-        _ => self.deserialize_any(visitor),
+      match self.cursor.as_int() {
+        Some(i) => visitor.visit_i128(i128::from(i)),
+        None => self.deserialize_any(visitor),
       }
     }
 
     fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WasmConfigValue::Float(f) => visitor.visit_f32(*f as f32),
-        WasmConfigValue::Int(i) => visitor.visit_f32(*i as f32),
-        _ => self.deserialize_any(visitor),
+      if let Some(f) = self.cursor.as_float() {
+        visitor.visit_f32(f as f32)
+      } else if let Some(i) = self.cursor.as_int() {
+        visitor.visit_f32(i as f32)
+      } else {
+        self.deserialize_any(visitor)
       }
     }
 
     fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WasmConfigValue::Float(f) => visitor.visit_f64(*f),
-        WasmConfigValue::Int(i) => visitor.visit_f64(*i as f64),
-        _ => self.deserialize_any(visitor),
+      if let Some(f) = self.cursor.as_float() {
+        visitor.visit_f64(f)
+      } else if let Some(i) = self.cursor.as_int() {
+        visitor.visit_f64(i as f64)
+      } else {
+        self.deserialize_any(visitor)
       }
     }
 
     fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WasmConfigValue::String(s) => visit_single_char(s, visitor),
-        _ => self.deserialize_any(visitor),
+      match self.cursor.as_str() {
+        Some(s) => visit_single_char(s, visitor),
+        None => self.deserialize_any(visitor),
       }
     }
 
     fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WasmConfigValue::String(s) => visitor.visit_borrowed_bytes(s.as_bytes()),
-        WasmConfigValue::Array(indices) => {
-          let _ = check_depth(self.depth)?;
-          let mut buf = Vec::with_capacity(indices.len());
-          for &idx in indices {
-            match resolve_node(self.nodes, idx, self.ancestors)? {
-              WasmConfigValue::Int(i) => buf.push(u8::try_from(*i).map_err(|_| GuestError::ConfigDecode(format!("byte value {i} out of range for u8")))?),
-              _ => return Err(GuestError::ConfigDecode(alloc::string::String::from("expected integer byte in byte array"))),
-            }
-          }
-          visitor.visit_byte_buf(buf)
-        }
-        _ => self.deserialize_any(visitor),
+      if let Some(s) = self.cursor.as_str() {
+        return visitor.visit_borrowed_bytes(s.as_bytes());
       }
+      if let Some(mut seq) = self.cursor.into_seq() {
+        let _ = check_depth(self.depth)?;
+        let mut buf = Vec::with_capacity(seq.len());
+        while let Some(child) = seq.next_child() {
+          let Some(i) = child.resolve()?.as_int() else {
+            return Err(GuestError::ConfigDecode(alloc::string::String::from("expected integer byte in byte array")));
+          };
+          buf.push(u8::try_from(i).map_err(|_| GuestError::ConfigDecode(format!("byte value {i} out of range for u8")))?);
+        }
+        return visitor.visit_byte_buf(buf);
+      }
+      self.deserialize_any(visitor)
     }
 
     fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
@@ -295,10 +369,7 @@ pub mod config {
     }
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WasmConfigValue::Null => visitor.visit_none(),
-        _ => visitor.visit_some(self),
-      }
+      if self.cursor.is_null() { visitor.visit_none() } else { visitor.visit_some(self) }
     }
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, GuestError> {
@@ -306,13 +377,12 @@ pub mod config {
     }
 
     fn deserialize_enum<V: Visitor<'de>>(self, _name: &'static str, _variants: &'static [&'static str], visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WasmConfigValue::String(s) => visitor.visit_enum(IntoDeserializer::<GuestError>::into_deserializer(s.as_str())),
-        WasmConfigValue::Object(fields) if fields.len() == 1 => {
-          let field = &fields[0];
-          visitor.visit_enum(NodeEnumAccess { variant: field.key.as_str(), node_idx: field.node, nodes: self.nodes, depth: self.depth, ancestors: self.ancestors })
-        }
-        _ => Err(GuestError::ConfigDecode(alloc::string::String::from("expected enum string or single-entry object"))),
+      if let Some(s) = self.cursor.as_str() {
+        visitor.visit_enum(IntoDeserializer::<GuestError>::into_deserializer(s))
+      } else if let Some((variant, payload)) = self.cursor.single_object_entry() {
+        visitor.visit_enum(ConfigEnumAccess { variant, payload, depth: self.depth })
+      } else {
+        Err(GuestError::ConfigDecode(alloc::string::String::from("expected enum string or single-entry object")))
       }
     }
 
@@ -325,23 +395,20 @@ pub mod config {
     }
   }
 
-  struct NodeSeqAccess<'a> {
-    iter: core::slice::Iter<'a, u32>,
-    nodes: &'a [WasmConfigValue],
+  struct ConfigSeqAccess<'a> {
+    iter: SeqIter<'a>,
     depth: usize,
-    ancestors: AncestorStack,
   }
 
-  impl<'de> SeqAccess<'de> for NodeSeqAccess<'de> {
+  impl<'de> SeqAccess<'de> for ConfigSeqAccess<'de> {
     type Error = GuestError;
 
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, GuestError> {
-      let Some(&idx) = self.iter.next() else {
+      let Some(child) = self.iter.next_child() else {
         return Ok(None);
       };
       let next_depth = check_depth(self.depth)?;
-      let child = resolve_node(self.nodes, idx, self.ancestors)?;
-      seed.deserialize(NodeDeserializer { value: child, nodes: self.nodes, depth: next_depth, ancestors: self.ancestors.push(idx) }).map(Some)
+      seed.deserialize(ConfigDeserializer { cursor: child.resolve()?, depth: next_depth }).map(Some)
     }
 
     fn size_hint(&self) -> Option<usize> {
@@ -349,338 +416,81 @@ pub mod config {
     }
   }
 
-  struct NodeMapAccess<'a> {
-    iter: core::slice::Iter<'a, WasmConfigField>,
-    current: Option<u32>,
-    nodes: &'a [WasmConfigValue],
+  struct ConfigMapAccess<'a> {
+    iter: MapIter<'a>,
+    current: Option<ChildRef<'a>>,
     depth: usize,
-    ancestors: AncestorStack,
   }
 
-  impl<'de> MapAccess<'de> for NodeMapAccess<'de> {
+  impl<'de> MapAccess<'de> for ConfigMapAccess<'de> {
     type Error = GuestError;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, GuestError> {
-      match self.iter.next() {
-        Some(field) => {
-          self.current = Some(field.node);
-          seed.deserialize(IntoDeserializer::<GuestError>::into_deserializer(field.key.as_str())).map(Some)
-        }
-        None => Ok(None),
-      }
-    }
-
-    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, GuestError> {
-      let idx = self.current.take().ok_or_else(|| GuestError::ConfigDecode(alloc::string::String::from("map value requested before key")))?;
-      let next_depth = check_depth(self.depth)?;
-      let child = resolve_node(self.nodes, idx, self.ancestors)?;
-      seed.deserialize(NodeDeserializer { value: child, nodes: self.nodes, depth: next_depth, ancestors: self.ancestors.push(idx) })
-    }
-
-    fn size_hint(&self) -> Option<usize> {
-      Some(self.iter.len())
-    }
-  }
-
-  struct NodeEnumAccess<'a> {
-    variant: &'a str,
-    node_idx: u32,
-    nodes: &'a [WasmConfigValue],
-    depth: usize,
-    ancestors: AncestorStack,
-  }
-
-  impl<'de> EnumAccess<'de> for NodeEnumAccess<'de> {
-    type Error = GuestError;
-    type Variant = NodeVariantAccess<'de>;
-
-    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant), GuestError> {
-      let val = seed.deserialize(IntoDeserializer::<GuestError>::into_deserializer(self.variant))?;
-      Ok((val, NodeVariantAccess { node_idx: self.node_idx, nodes: self.nodes, depth: self.depth, ancestors: self.ancestors }))
-    }
-  }
-
-  struct NodeVariantAccess<'a> {
-    node_idx: u32,
-    nodes: &'a [WasmConfigValue],
-    depth: usize,
-    ancestors: AncestorStack,
-  }
-
-  impl<'de> VariantAccess<'de> for NodeVariantAccess<'de> {
-    type Error = GuestError;
-
-    fn unit_variant(self) -> Result<(), GuestError> {
-      let child = resolve_node(self.nodes, self.node_idx, self.ancestors)?;
-      match child {
-        WasmConfigValue::Null => Ok(()),
-        _ => Err(GuestError::ConfigDecode(alloc::string::String::from("expected null for unit variant"))),
-      }
-    }
-
-    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, GuestError> {
-      let next_depth = check_depth(self.depth)?;
-      let child = resolve_node(self.nodes, self.node_idx, self.ancestors)?;
-      seed.deserialize(NodeDeserializer { value: child, nodes: self.nodes, depth: next_depth, ancestors: self.ancestors.push(self.node_idx) })
-    }
-
-    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, GuestError> {
-      let next_depth = check_depth(self.depth)?;
-      let child = resolve_node(self.nodes, self.node_idx, self.ancestors)?;
-      de::Deserializer::deserialize_seq(NodeDeserializer { value: child, nodes: self.nodes, depth: next_depth, ancestors: self.ancestors.push(self.node_idx) }, visitor)
-    }
-
-    fn struct_variant<V: Visitor<'de>>(self, _fields: &'static [&'static str], visitor: V) -> Result<V::Value, GuestError> {
-      let next_depth = check_depth(self.depth)?;
-      let child = resolve_node(self.nodes, self.node_idx, self.ancestors)?;
-      de::Deserializer::deserialize_map(NodeDeserializer { value: child, nodes: self.nodes, depth: next_depth, ancestors: self.ancestors.push(self.node_idx) }, visitor)
-    }
-  }
-
-  struct WireValueDeserializer<'a> {
-    value: &'a WireConfigValue,
-    depth: usize,
-  }
-
-  impl<'de> de::Deserializer<'de> for WireValueDeserializer<'de> {
-    type Error = GuestError;
-
-    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::Null => visitor.visit_unit(),
-        WireConfigValue::Bool(b) => visitor.visit_bool(*b),
-        WireConfigValue::Int(i) => visitor.visit_i64(*i),
-        WireConfigValue::Float(f) => visitor.visit_f64(*f),
-        WireConfigValue::String(s) => visitor.visit_borrowed_str(s.as_str()),
-        WireConfigValue::Array(items) => visitor.visit_seq(WireSeqAccess { iter: items.iter(), depth: self.depth }),
-        WireConfigValue::Object(entries) => visitor.visit_map(WireMapAccess { iter: entries.iter(), current: None, depth: self.depth }),
-      }
-    }
-
-    fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::Int(i) => visit_checked_int(*i, "i8", Visitor::visit_i8, visitor),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::Int(i) => visit_checked_int(*i, "i16", Visitor::visit_i16, visitor),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::Int(i) => visit_checked_int(*i, "i32", Visitor::visit_i32, visitor),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::Int(i) => visitor.visit_i128(i128::from(*i)),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::Int(i) => visit_checked_int(*i, "u8", Visitor::visit_u8, visitor),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::Int(i) => visit_checked_int(*i, "u16", Visitor::visit_u16, visitor),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::Int(i) => visit_checked_int(*i, "u32", Visitor::visit_u32, visitor),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::Int(i) => visit_checked_int(*i, "u64", Visitor::visit_u64, visitor),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::Int(i) => visit_checked_int(*i, "u128", Visitor::visit_u128, visitor),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::Float(f) => visitor.visit_f32(*f as f32),
-        WireConfigValue::Int(i) => visitor.visit_f32(*i as f32),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::Float(f) => visitor.visit_f64(*f),
-        WireConfigValue::Int(i) => visitor.visit_f64(*i as f64),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::String(s) => visit_single_char(s, visitor),
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::String(s) => visitor.visit_borrowed_bytes(s.as_bytes()),
-        WireConfigValue::Array(items) => {
-          let _ = check_depth(self.depth)?;
-          let mut buf = Vec::with_capacity(items.len());
-          for item in items {
-            match item {
-              WireConfigValue::Int(i) => buf.push(u8::try_from(*i).map_err(|_| GuestError::ConfigDecode(format!("byte value {i} out of range for u8")))?),
-              _ => return Err(GuestError::ConfigDecode(alloc::string::String::from("expected integer byte in byte array"))),
-            }
-          }
-          visitor.visit_byte_buf(buf)
-        }
-        _ => self.deserialize_any(visitor),
-      }
-    }
-
-    fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      self.deserialize_bytes(visitor)
-    }
-
-    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::Null => visitor.visit_none(),
-        _ => visitor.visit_some(self),
-      }
-    }
-
-    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, GuestError> {
-      visitor.visit_newtype_struct(self)
-    }
-
-    fn deserialize_enum<V: Visitor<'de>>(self, _name: &'static str, _variants: &'static [&'static str], visitor: V) -> Result<V::Value, GuestError> {
-      match self.value {
-        WireConfigValue::String(s) => visitor.visit_enum(IntoDeserializer::<GuestError>::into_deserializer(s.as_str())),
-        WireConfigValue::Object(entries) if entries.len() == 1 => {
-          let (variant, payload) = &entries[0];
-          visitor.visit_enum(WireEnumAccess { variant: variant.as_str(), value: payload, depth: self.depth })
-        }
-        _ => Err(GuestError::ConfigDecode(alloc::string::String::from("expected enum string or single-entry object"))),
-      }
-    }
-
-    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
-      visitor.visit_unit()
-    }
-
-    serde::forward_to_deserialize_any! {
-      bool i64 str string unit unit_struct seq tuple tuple_struct map struct identifier
-    }
-  }
-
-  struct WireSeqAccess<'a> {
-    iter: core::slice::Iter<'a, WireConfigValue>,
-    depth: usize,
-  }
-
-  impl<'de> SeqAccess<'de> for WireSeqAccess<'de> {
-    type Error = GuestError;
-    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, GuestError> {
-      let Some(item) = self.iter.next() else {
-        return Ok(None);
-      };
-      let next_depth = check_depth(self.depth)?;
-      seed.deserialize(WireValueDeserializer { value: item, depth: next_depth }).map(Some)
-    }
-    fn size_hint(&self) -> Option<usize> {
-      Some(self.iter.len())
-    }
-  }
-
-  struct WireMapAccess<'a> {
-    iter: core::slice::Iter<'a, (alloc::string::String, WireConfigValue)>,
-    current: Option<&'a WireConfigValue>,
-    depth: usize,
-  }
-
-  impl<'de> MapAccess<'de> for WireMapAccess<'de> {
-    type Error = GuestError;
-    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, GuestError> {
-      match self.iter.next() {
+      match self.iter.next_entry() {
         Some((k, v)) => {
           self.current = Some(v);
-          seed.deserialize(IntoDeserializer::<GuestError>::into_deserializer(k.as_str())).map(Some)
+          seed.deserialize(IntoDeserializer::<GuestError>::into_deserializer(k)).map(Some)
         }
         None => Ok(None),
       }
     }
+
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, GuestError> {
-      let value = self.current.take().ok_or_else(|| GuestError::ConfigDecode(alloc::string::String::from("map value requested before key")))?;
+      let child = self.current.take().ok_or_else(|| GuestError::ConfigDecode(alloc::string::String::from("map value requested before key")))?;
       let next_depth = check_depth(self.depth)?;
-      seed.deserialize(WireValueDeserializer { value, depth: next_depth })
+      seed.deserialize(ConfigDeserializer { cursor: child.resolve()?, depth: next_depth })
     }
+
     fn size_hint(&self) -> Option<usize> {
       Some(self.iter.len())
     }
   }
 
-  struct WireEnumAccess<'a> {
+  struct ConfigEnumAccess<'a> {
     variant: &'a str,
-    value: &'a WireConfigValue,
+    payload: ChildRef<'a>,
     depth: usize,
   }
 
-  impl<'de> EnumAccess<'de> for WireEnumAccess<'de> {
+  impl<'de> EnumAccess<'de> for ConfigEnumAccess<'de> {
     type Error = GuestError;
-    type Variant = WireVariantAccess<'de>;
+    type Variant = ConfigVariantAccess<'de>;
+
     fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant), GuestError> {
       let val = seed.deserialize(IntoDeserializer::<GuestError>::into_deserializer(self.variant))?;
-      Ok((val, WireVariantAccess { value: self.value, depth: self.depth }))
+      Ok((val, ConfigVariantAccess { payload: self.payload, depth: self.depth }))
     }
   }
 
-  struct WireVariantAccess<'a> {
-    value: &'a WireConfigValue,
+  struct ConfigVariantAccess<'a> {
+    payload: ChildRef<'a>,
     depth: usize,
   }
 
-  impl<'de> VariantAccess<'de> for WireVariantAccess<'de> {
+  impl<'de> ConfigVariantAccess<'de> {
+    fn into_deserializer(self) -> Result<ConfigDeserializer<'de>, GuestError> {
+      let depth = check_depth(self.depth)?;
+      Ok(ConfigDeserializer { cursor: self.payload.resolve()?, depth })
+    }
+  }
+
+  impl<'de> VariantAccess<'de> for ConfigVariantAccess<'de> {
     type Error = GuestError;
+
     fn unit_variant(self) -> Result<(), GuestError> {
-      match self.value {
-        WireConfigValue::Null => Ok(()),
-        _ => Err(GuestError::ConfigDecode(alloc::string::String::from("expected null for unit variant"))),
-      }
+      if self.payload.resolve()?.is_null() { Ok(()) } else { Err(GuestError::ConfigDecode(alloc::string::String::from("expected null for unit variant"))) }
     }
+
     fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, GuestError> {
-      let next_depth = check_depth(self.depth)?;
-      seed.deserialize(WireValueDeserializer { value: self.value, depth: next_depth })
+      seed.deserialize(self.into_deserializer()?)
     }
+
     fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, GuestError> {
-      let next_depth = check_depth(self.depth)?;
-      de::Deserializer::deserialize_seq(WireValueDeserializer { value: self.value, depth: next_depth }, visitor)
+      de::Deserializer::deserialize_seq(self.into_deserializer()?, visitor)
     }
+
     fn struct_variant<V: Visitor<'de>>(self, _fields: &'static [&'static str], visitor: V) -> Result<V::Value, GuestError> {
-      let next_depth = check_depth(self.depth)?;
-      de::Deserializer::deserialize_map(WireValueDeserializer { value: self.value, depth: next_depth }, visitor)
+      de::Deserializer::deserialize_map(self.into_deserializer()?, visitor)
     }
   }
 }
@@ -693,6 +503,44 @@ fn decode_str<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String>
 #[cfg(feature = "runtime")]
 fn encode_str<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, String> {
   encode(value).map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "runtime")]
+fn contains_ascii_ci_any(haystack: &str, needles: &[&[u8]]) -> bool {
+  let bytes = haystack.as_bytes();
+  needles.iter().any(|n| bytes.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)))
+}
+
+#[cfg(feature = "runtime")]
+fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+  headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+#[cfg(feature = "runtime")]
+trait PullStream {
+  fn pull_chunk(&mut self, limit: Option<u32>) -> Result<(Vec<u8>, bool), String>;
+  fn close_stream(&mut self);
+  fn read_bounded(&mut self, max_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+      let remaining = max_bytes.saturating_sub(out.len());
+      let limit = u32::try_from(remaining.saturating_add(1)).unwrap_or(u32::MAX);
+      let (chunk, eof) = self.pull_chunk(Some(limit)).inspect_err(|_| self.close_stream())?;
+      if chunk.len() > remaining {
+        let total = out.len().saturating_add(chunk.len());
+        self.close_stream();
+        return Err(format!("{label} exceeded max_bytes limit ({total} > {max_bytes})"));
+      }
+      if out.is_empty() {
+        out = chunk;
+      } else {
+        out.extend_from_slice(&chunk);
+      }
+      if eof {
+        return Ok(out);
+      }
+    }
+  }
 }
 
 #[cfg(all(feature = "runtime", target_arch = "wasm32"))]
@@ -795,8 +643,7 @@ pub mod runtime {
   }
 
   fn is_host_closed_inbound_error(err: &str) -> bool {
-    let bytes = err.as_bytes();
-    [b"closed".as_slice(), b"not found", b"timed out", b"exceeds maximum"].iter().any(|n| bytes.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)))
+    crate::contains_ascii_ci_any(err, &[b"closed", b"not found", b"timed out", b"exceeds maximum"])
   }
 
   /// Pull-based reader for an inbound HTTP request body stream on [`SERVICE_SERVER`].
@@ -825,27 +672,7 @@ pub mod runtime {
       rpc::server::request_body_read(self.stream_id, max_bytes).inspect(|r| self.closed |= r.eof).inspect_err(|e| self.closed |= is_host_closed_inbound_error(e))
     }
     pub fn read_to_end(&mut self, max_bytes: usize) -> Result<Vec<u8>, String> {
-      let mut out = Vec::new();
-      loop {
-        let remaining = max_bytes.saturating_sub(out.len());
-        let limit = u32::try_from(remaining.saturating_add(1)).unwrap_or(u32::MAX);
-        let resp = self.read_chunk(Some(limit)).inspect_err(|_| {
-          let _ = self.close();
-        })?;
-        if resp.chunk.len() > remaining {
-          let total = out.len().saturating_add(resp.chunk.len());
-          let _ = self.close();
-          return Err(format!("http request body stream exceeded max_bytes limit ({total} > {max_bytes})"));
-        }
-        if out.is_empty() {
-          out = resp.chunk;
-        } else {
-          out.extend_from_slice(&resp.chunk);
-        }
-        if resp.eof {
-          return Ok(out);
-        }
-      }
+      crate::PullStream::read_bounded(self, max_bytes, "http request body stream")
     }
     pub fn close(&mut self) -> Result<bool, String> {
       if self.closed {
@@ -858,6 +685,15 @@ pub mod runtime {
 
   impl Drop for RequestBodyReader {
     fn drop(&mut self) {
+      let _ = self.close();
+    }
+  }
+
+  impl crate::PullStream for RequestBodyReader {
+    fn pull_chunk(&mut self, limit: Option<u32>) -> Result<(Vec<u8>, bool), String> {
+      self.read_chunk(limit).map(|r| (r.chunk, r.eof))
+    }
+    fn close_stream(&mut self) {
       let _ = self.close();
     }
   }
@@ -897,7 +733,7 @@ pub mod runtime {
       &self.params
     }
     pub fn header(&self, name: &str) -> Option<&str> {
-      self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+      crate::find_header(&self.headers, name)
     }
     pub fn query_param(&self, name: &str) -> Option<&str> {
       self.query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
@@ -1372,43 +1208,21 @@ pub mod runtime {
     pub fn new() -> Self {
       Self::default()
     }
-    pub fn route<F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static>(mut self, method: impl Into<String>, path: impl Into<String>, mut handler: F) -> Self {
-      self.routes.push(HttpRouteEntry {
-        kind: HttpRouteKind::Buffered,
-        method: method.into(),
-        path: path.into(),
-        handler: HttpRouteHandler::Buffered(Box::new(move |req| handler(req).map(HttpRouteOutput::Buffered))),
-      });
+    fn push_route(mut self, kind: HttpRouteKind, method: impl Into<String>, path: impl Into<String>, handler: HttpRouteHandler) -> Self {
+      self.routes.push(HttpRouteEntry { kind, method: method.into(), path: path.into(), handler });
       self
     }
-    pub fn stream_route<F: FnMut(HttpRequestEnvelope) -> Result<HttpStreamBody, String> + Send + 'static>(mut self, method: impl Into<String>, path: impl Into<String>, mut handler: F) -> Self {
-      self.routes.push(HttpRouteEntry {
-        kind: HttpRouteKind::Streaming,
-        method: method.into(),
-        path: path.into(),
-        handler: HttpRouteHandler::Buffered(Box::new(move |req| handler(req).map(HttpRouteOutput::Streaming))),
-      });
-      self
+    pub fn route<F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static>(self, method: impl Into<String>, path: impl Into<String>, mut handler: F) -> Self {
+      self.push_route(HttpRouteKind::Buffered, method, path, HttpRouteHandler::Buffered(Box::new(move |req| handler(req).map(HttpRouteOutput::Buffered))))
     }
-    pub fn inbound_stream_route<F: FnMut(IncomingRequest) -> Result<HttpResponseEnvelope, String> + Send + 'static>(
-      mut self, method: impl Into<String>, path: impl Into<String>, mut handler: F,
-    ) -> Self {
-      self.routes.push(HttpRouteEntry {
-        kind: HttpRouteKind::InboundStreaming,
-        method: method.into(),
-        path: path.into(),
-        handler: HttpRouteHandler::InboundStream(Box::new(move |req| handler(req).map(HttpRouteOutput::Buffered))),
-      });
-      self
+    pub fn stream_route<F: FnMut(HttpRequestEnvelope) -> Result<HttpStreamBody, String> + Send + 'static>(self, method: impl Into<String>, path: impl Into<String>, mut handler: F) -> Self {
+      self.push_route(HttpRouteKind::Streaming, method, path, HttpRouteHandler::Buffered(Box::new(move |req| handler(req).map(HttpRouteOutput::Streaming))))
     }
-    pub fn duplex_stream_route<F: FnMut(IncomingRequest) -> Result<HttpStreamBody, String> + Send + 'static>(mut self, method: impl Into<String>, path: impl Into<String>, mut handler: F) -> Self {
-      self.routes.push(HttpRouteEntry {
-        kind: HttpRouteKind::DuplexStreaming,
-        method: method.into(),
-        path: path.into(),
-        handler: HttpRouteHandler::InboundStream(Box::new(move |req| handler(req).map(HttpRouteOutput::Streaming))),
-      });
-      self
+    pub fn inbound_stream_route<F: FnMut(IncomingRequest) -> Result<HttpResponseEnvelope, String> + Send + 'static>(self, method: impl Into<String>, path: impl Into<String>, mut handler: F) -> Self {
+      self.push_route(HttpRouteKind::InboundStreaming, method, path, HttpRouteHandler::InboundStream(Box::new(move |req| handler(req).map(HttpRouteOutput::Buffered))))
+    }
+    pub fn duplex_stream_route<F: FnMut(IncomingRequest) -> Result<HttpStreamBody, String> + Send + 'static>(self, method: impl Into<String>, path: impl Into<String>, mut handler: F) -> Self {
+      self.push_route(HttpRouteKind::DuplexStreaming, method, path, HttpRouteHandler::InboundStream(Box::new(move |req| handler(req).map(HttpRouteOutput::Streaming))))
     }
     http_verb_methods! {
       get / stream_get => "GET";
@@ -1477,15 +1291,13 @@ pub mod runtime {
         match register_route(entry.kind, &entry.method, &entry.path, &key) {
           Ok(route_id) => {
             registered_ids.push(route_id);
+            let encode_output = |out: HttpRouteOutput| match out {
+              HttpRouteOutput::Buffered(res) => encode_str(&res),
+              HttpRouteOutput::Streaming(body) => encode_str(&finish_stream_response(body)),
+            };
             let cb: CallbackHandler = match entry.handler {
-              HttpRouteHandler::Buffered(mut handler) => Box::new(move |payload: &[u8]| match handler(decode_str(payload)?)? {
-                HttpRouteOutput::Buffered(res) => encode_str(&res),
-                HttpRouteOutput::Streaming(body) => encode_str(&finish_stream_response(body)),
-              }),
-              HttpRouteHandler::InboundStream(mut handler) => Box::new(move |payload: &[u8]| match handler(IncomingRequest::from_envelope(decode_str(payload)?))? {
-                HttpRouteOutput::Buffered(res) => encode_str(&res),
-                HttpRouteOutput::Streaming(body) => encode_str(&finish_stream_response(body)),
-              }),
+              HttpRouteHandler::Buffered(mut handler) => Box::new(move |payload: &[u8]| encode_output(handler(decode_str(payload)?)?)),
+              HttpRouteHandler::InboundStream(mut handler) => Box::new(move |payload: &[u8]| encode_output(handler(IncomingRequest::from_envelope(decode_str(payload)?))?)),
             };
             pending.push((route_id, key, cb));
           }
@@ -1498,7 +1310,9 @@ pub mod runtime {
       with_state(|state| {
         state.has_managed_streams |= has_streaming;
         for (route_id, key, cb) in pending {
-          state.http_route_keys.insert(route_id, key.clone());
+          if let Some(old_key) = state.http_route_keys.insert(route_id, key.clone()) {
+            state.http_route_handlers.remove(&old_key);
+          }
           state.http_route_handlers.insert(key, Some(cb));
         }
       });
@@ -1644,8 +1458,7 @@ pub mod rpc {
     }
 
     fn is_host_closed_stream_error(err: &str) -> bool {
-      let bytes = err.as_bytes();
-      [b"closed".as_slice(), b"not found", b"timed out", b"not in readable download state"].iter().any(|n| bytes.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)))
+      crate::contains_ascii_ci_any(err, &[b"closed", b"not found", b"timed out", b"not in readable download state"])
     }
 
     #[derive(Debug)]
@@ -1724,33 +1537,22 @@ pub mod rpc {
         &self.headers
       }
       pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        crate::find_header(&self.headers, name)
       }
       pub fn read(&mut self, max_bytes: Option<u32>) -> Result<HttpStreamReadResponse, String> {
         stream_read(self.handle.ensure_open("response")?, max_bytes).inspect(|r| self.handle.closed |= r.eof).inspect_err(|e| self.handle.closed |= is_host_closed_stream_error(e))
       }
       pub fn read_all(&mut self, max_bytes: usize) -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
-        loop {
-          let remaining = max_bytes.saturating_sub(out.len());
-          let limit = u32::try_from(remaining.saturating_add(1)).unwrap_or(u32::MAX);
-          let resp = self.read(Some(limit)).inspect_err(|_| {
-            let _ = self.close();
-          })?;
-          if resp.chunk.len() > remaining {
-            let total = out.len().saturating_add(resp.chunk.len());
-            let _ = self.close();
-            return Err(format!("http response stream exceeded max_bytes limit ({total} > {max_bytes})"));
-          }
-          if out.is_empty() {
-            out = resp.chunk;
-          } else {
-            out.extend_from_slice(&resp.chunk);
-          }
-          if resp.eof {
-            return Ok(out);
-          }
-        }
+        crate::PullStream::read_bounded(self, max_bytes, "http response stream")
+      }
+    }
+
+    impl crate::PullStream for HttpResponseStream {
+      fn pull_chunk(&mut self, limit: Option<u32>) -> Result<(Vec<u8>, bool), String> {
+        self.read(limit).map(|r| (r.chunk, r.eof))
+      }
+      fn close_stream(&mut self) {
+        let _ = self.close();
       }
     }
 
