@@ -812,3 +812,269 @@ async fn outbound_http_stream_read_enforces_cumulative_download_byte_cap() {
 
   server_task.abort();
 }
+
+#[cfg(feature = "bridges")]
+#[tokio::test]
+async fn kv_list_keys_page_pagination_edge_cases_and_capabilities() {
+  use cordis_package_wasm::bridges::{KvStore, kv_rpc_service};
+  use cordis_package_wasm::wire::services::kv::{KvListKeysPageRequest, KvListKeysPageResponse};
+  use cordis_package_wasm::{WasmResourceLimits, WasmRpcCallerContext, decode_postcard, encode_postcard};
+  use std::collections::HashSet;
+  use std::time::Duration;
+
+  let store = KvStore::new();
+  // Missing store & limit == Some(0) return empty page with next_cursor: None.
+  let missing = store.list_keys_page("absent", None, None, Some(10), 1024).unwrap();
+  assert_eq!(missing, KvListKeysPageResponse { keys: Vec::new(), next_cursor: None });
+  let zero_lim = store.list_keys_page("s", None, None, Some(0), 1024).unwrap();
+  assert_eq!(zero_lim, KvListKeysPageResponse { keys: Vec::new(), next_cursor: None });
+
+  // Empty-string key "" must not repeat when cursor is Some("").
+  store.set("empty".into(), String::new(), b"empty-val".to_vec(), None).unwrap();
+  store.set("empty".into(), "a".into(), b"a-val".to_vec(), None).unwrap();
+  store.set("empty".into(), "b".into(), b"b-val".to_vec(), None).unwrap();
+  let p1 = store.list_keys_page("empty", None, None, Some(1), 1024).unwrap();
+  assert_eq!(p1, KvListKeysPageResponse { keys: vec![String::new()], next_cursor: Some(String::new()) });
+  let p2 = store.list_keys_page("empty", None, p1.next_cursor.as_deref(), Some(2), 1024).unwrap();
+  assert_eq!(p2, KvListKeysPageResponse { keys: vec!["a".into(), "b".into()], next_cursor: None });
+
+  // Multi-page traversal constrained by max_payload_bytes (40 keys, tight 64-byte payload cap).
+  let mut expected = Vec::new();
+  for i in 0..40u32 {
+    let k = format!("item:{i:02}");
+    store.set("paged".into(), k.clone(), b"v".to_vec(), None).unwrap();
+    expected.push(k);
+  }
+  store.set("paged".into(), "other:00".into(), b"o".to_vec(), None).unwrap();
+  store.set("paged".into(), "item:99".into(), b"exp".to_vec(), Some(100)).unwrap();
+  store.advance_clock(Duration::from_millis(200));
+
+  let mut collected = Vec::new();
+  let mut cursor: Option<String> = None;
+  let mut pages = 0usize;
+  let max_bytes = 64usize;
+  loop {
+    let page = store.list_keys_page("paged", Some("item:"), cursor.as_deref(), None, max_bytes).unwrap();
+    let encoded = encode_postcard(&page).unwrap();
+    assert!(encoded.len() <= max_bytes, "page exceeded max_bytes: {} > {max_bytes}", encoded.len());
+    assert!(!page.keys.is_empty());
+    collected.extend(page.keys);
+    pages += 1;
+    cursor = page.next_cursor;
+    if cursor.is_none() {
+      break;
+    }
+    assert!(pages < 64, "pagination must terminate");
+  }
+  assert!(pages > 1, "expected multi-page traversal past max_payload_bytes");
+  assert_eq!(collected, expected, "expired trailing key item:99 and non-matching other:00 must be excluded");
+
+  // Prefix + cursor before/equal/past prefix and exact limit boundary.
+  let before = store.list_keys_page("paged", Some("item:"), Some("a"), Some(2), 1024).unwrap();
+  assert_eq!(before.keys, vec!["item:00", "item:01"]);
+  assert_eq!(before.next_cursor.as_deref(), Some("item:01"));
+  let exact_end = store.list_keys_page("paged", Some("item:"), Some("item:37"), Some(2), 1024).unwrap();
+  assert_eq!(exact_end.keys, vec!["item:38", "item:39"]);
+  assert_eq!(exact_end.next_cursor, None);
+  let past = store.list_keys_page("paged", Some("item:"), Some("z"), Some(5), 1024).unwrap();
+  assert_eq!(past, KvListKeysPageResponse { keys: Vec::new(), next_cursor: None });
+
+  // Oversized single key returns an error instead of an empty page.
+  store.set("big".into(), "k".repeat(40), b"v".to_vec(), None).unwrap();
+  assert!(store.list_keys_page("big", None, None, None, 20).is_err());
+  // Single key that fits alone (40+1+1+1 = 43 bytes) fails if a second key forces next_cursor (+41 bytes).
+  store.set("big".into(), "z".into(), b"v".to_vec(), None).unwrap();
+  assert!(store.list_keys_page("big", None, None, Some(1), 50).is_err());
+
+  // RPC dispatch enforces check_kv_store and max_payload_bytes.
+  let svc = kv_rpc_service(store);
+  let denied = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default());
+  let req = encode_postcard(&KvListKeysPageRequest { store: "paged".into(), prefix: Some("item:".into()), cursor: None, limit: Some(3) }).unwrap();
+  assert!(svc.call_with_context(&denied, "list_keys_page", req.clone()).await.is_err());
+
+  let host = WasmRpcCallerContext::host();
+  let raw = svc.call_with_context(&host, "list_keys_page", req).await.expect("list_keys_page rpc");
+  let resp: KvListKeysPageResponse = decode_postcard(&raw).unwrap();
+  assert_eq!(resp.keys, vec!["item:00", "item:01", "item:02"]);
+  assert_eq!(resp.next_cursor.as_deref(), Some("item:02"));
+}
+
+#[cfg(feature = "bridges")]
+#[tokio::test]
+async fn kv_versioned_cas_semantics_and_concurrent_contention() {
+  use cordis_package_wasm::bridges::{KvStore, kv_rpc_service};
+  use cordis_package_wasm::wire::services::kv::{KvCasResult, KvCompareAndSwapRequest, KvCompareAndSwapResponse, KvGetVersionedRequest, KvGetVersionedResponse};
+  use cordis_package_wasm::{WasmResourceLimits, WasmRpcCallerContext, decode_postcard, encode_postcard};
+  use std::collections::HashSet;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::time::Duration;
+
+  let store = KvStore::new();
+  assert!(store.get_versioned("cas", "k").is_none());
+
+  // Create-if-absent (expected_version: None) succeeds on missing key, conflicts on live key.
+  let created = store.compare_and_swap("cas".into(), "k".into(), None, b"v1".to_vec(), Some(500)).unwrap();
+  let v1 = match created {
+    KvCasResult::Swapped { version } => version,
+    other => panic!("expected Swapped, got {other:?}"),
+  };
+  assert_eq!(store.compare_and_swap("cas".into(), "k".into(), None, b"dup".to_vec(), None).unwrap(), KvCasResult::Conflict { current_version: Some(v1) });
+  let entry = store.get_versioned("cas", "k").expect("live entry");
+  assert_eq!((entry.value.as_slice(), entry.version), (b"v1".as_slice(), v1));
+
+  // Matching version updates; stale version conflicts without mutating value.
+  let v2 = match store.compare_and_swap("cas".into(), "k".into(), Some(v1), b"v2".to_vec(), Some(500)).unwrap() {
+    KvCasResult::Swapped { version } => version,
+    other => panic!("expected Swapped, got {other:?}"),
+  };
+  assert!(v2 > v1);
+  assert_eq!(store.compare_and_swap("cas".into(), "k".into(), Some(v1), b"stale".to_vec(), None).unwrap(), KvCasResult::Conflict { current_version: Some(v2) });
+  assert_eq!(store.get("cas", "k").as_deref(), Some(b"v2".as_slice()));
+
+  // Expired entry is treated as absent for both get_versioned and compare_and_swap.
+  store.advance_clock(Duration::from_millis(1_000));
+  assert!(store.get_versioned("cas", "k").is_none());
+  assert_eq!(store.compare_and_swap("cas".into(), "k".into(), Some(v2), b"too-late".to_vec(), None).unwrap(), KvCasResult::Conflict { current_version: None });
+  let v3 = match store.compare_and_swap("cas".into(), "k".into(), None, b"reborn".to_vec(), None).unwrap() {
+    KvCasResult::Swapped { version } => version,
+    other => panic!("expected Swapped on expired key, got {other:?}"),
+  };
+  assert_eq!(store.get("cas", "k").as_deref(), Some(b"reborn".as_slice()));
+
+  // Concurrent CAS contention: 16 tasks racing on the same version allow at most one winner per round.
+  let mut cur_ver = v3;
+  for round in 0..8usize {
+    let winners = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for worker in 0..16usize {
+      let s = store.clone();
+      let w = Arc::clone(&winners);
+      handles.push(tokio::spawn(async move {
+        let res = s.compare_and_swap("cas".into(), "k".into(), Some(cur_ver), format!("r{round}-w{worker}").into_bytes(), None).unwrap();
+        if let KvCasResult::Swapped { version } = res {
+          w.fetch_add(1, Ordering::AcqRel);
+          Some(version)
+        } else {
+          None
+        }
+      }));
+    }
+    let mut next_ver = None;
+    for h in handles {
+      if let Some(v) = h.await.unwrap() {
+        next_ver = Some(v);
+      }
+    }
+    assert_eq!(winners.load(Ordering::Acquire), 1, "exactly one CAS writer must win per version");
+    cur_ver = next_ver.expect("winner version");
+  }
+
+  // CAS with ttl_ms == Some(0) deletes the entry when version matches.
+  let deleted = store.compare_and_swap("cas".into(), "k".into(), Some(cur_ver), Vec::new(), Some(0)).unwrap();
+  assert!(matches!(deleted, KvCasResult::Swapped { .. }));
+  assert!(store.get_versioned("cas", "k").is_none());
+
+  // RPC dispatch enforces check_kv_store, max_payload_bytes, and validate_kv_ttl_ms.
+  let svc = kv_rpc_service(store);
+  let denied = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default());
+  let get_req = encode_postcard(&KvGetVersionedRequest { store: "cas".into(), key: "rpc".into() }).unwrap();
+  assert!(svc.call_with_context(&denied, "get_versioned", get_req.clone()).await.is_err());
+
+  let host = WasmRpcCallerContext::host();
+  let cas_req = encode_postcard(&KvCompareAndSwapRequest { store: "cas".into(), key: "rpc".into(), expected_version: None, value: b"ok".to_vec(), ttl_ms: None }).unwrap();
+  let cas_raw = svc.call_with_context(&host, "compare_and_swap", cas_req).await.unwrap();
+  let cas_resp: KvCompareAndSwapResponse = decode_postcard(&cas_raw).unwrap();
+  assert!(matches!(cas_resp.result, KvCasResult::Swapped { .. }));
+
+  let got_raw = svc.call_with_context(&host, "get_versioned", get_req).await.unwrap();
+  let got_resp: KvGetVersionedResponse = decode_postcard(&got_raw).unwrap();
+  assert_eq!(got_resp.entry.as_ref().map(|e| e.value.as_slice()), Some(b"ok".as_slice()));
+
+  let bad_ttl = encode_postcard(&KvCompareAndSwapRequest { store: "cas".into(), key: "rpc".into(), expected_version: None, value: b"x".to_vec(), ttl_ms: Some(u64::MAX) }).unwrap();
+  assert!(svc.call_with_context(&host, "compare_and_swap", bad_ttl).await.is_err());
+}
+
+#[cfg(feature = "bridges")]
+#[tokio::test]
+async fn kv_batch_get_set_delete_atomicity_and_quotas() {
+  use cordis_package_wasm::bridges::{KvStore, kv_rpc_service};
+  use cordis_package_wasm::wire::services::kv::{KvDeleteManyRequest, KvDeleteManyResponse, KvGetManyRequest, KvGetManyResponse, KvSetEntry, KvSetManyRequest};
+  use cordis_package_wasm::{WasmResourceLimits, WasmRpcCallerContext, decode_postcard, encode_postcard};
+  use std::collections::HashSet;
+  use std::time::Duration;
+
+  let store = KvStore::new().with_max_keys_per_store(3).with_max_total_keys(4).with_max_bytes_per_store(32).with_max_total_bytes(48).with_max_batch_items(4);
+
+  // Batch set with duplicate keys (last-write-wins) and TTL.
+  store
+    .set_many(
+      "b".into(),
+      vec![
+        KvSetEntry { key: "k1".into(), value: b"old".to_vec(), ttl_ms: None },
+        KvSetEntry { key: "k2".into(), value: b"exp".to_vec(), ttl_ms: Some(100) },
+        KvSetEntry { key: "k1".into(), value: b"new".to_vec(), ttl_ms: None },
+      ],
+      Some(1024),
+    )
+    .unwrap();
+  assert_eq!(store.total_keys(), 2);
+  let bytes_before = store.total_bytes();
+  let store_bytes_before = store.store_bytes("b");
+  assert_eq!(bytes_before, ("k1".len() + 3) + ("k2".len() + 3));
+  assert_eq!(store_bytes_before, bytes_before);
+
+  // Per-store key quota failure rolls back completely without mutating storage or global counters.
+  let err = store
+    .set_many("b".into(), vec![KvSetEntry { key: "k3".into(), value: b"v3".to_vec(), ttl_ms: None }, KvSetEntry { key: "k4".into(), value: b"v4".to_vec(), ttl_ms: None }], Some(1024))
+    .unwrap_err();
+  assert!(err.contains("key limit exceeded"), "unexpected err: {err}");
+  assert_eq!(store.total_keys(), 2);
+  assert_eq!(store.total_bytes(), bytes_before);
+  assert_eq!(store.store_bytes("b"), store_bytes_before);
+  assert!(store.get("b", "k3").is_none());
+
+  // Global byte quota failure rolls back completely without leaking total_keys or total_bytes.
+  store.set("other".into(), "o1".into(), vec![b'x'; 20], None).unwrap(); // 22 bytes in `other`, 10 in `b` = 32/48
+  let total_keys_before = store.total_keys();
+  let total_bytes_before = store.total_bytes();
+  let err = store.set_many("b".into(), vec![KvSetEntry { key: "k3".into(), value: vec![b'y'; 20], ttl_ms: None }], Some(1024)).unwrap_err();
+  assert!(err.contains("global byte limit exceeded"), "unexpected err: {err}");
+  assert_eq!(store.total_keys(), total_keys_before);
+  assert_eq!(store.total_bytes(), total_bytes_before);
+  assert!(store.get("b", "k3").is_none());
+
+  // Batch item cap enforced on set_many, get_many, delete_many.
+  let five_keys: Vec<String> = (0..5).map(|i| format!("k{i}")).collect();
+  assert!(store.get_many("b", &five_keys).unwrap_err().contains("batch size"));
+  assert!(store.delete_many("b", &five_keys).unwrap_err().contains("batch size"));
+  let five_entries: Vec<KvSetEntry> = five_keys.iter().map(|k| KvSetEntry { key: k.clone(), value: b"v".to_vec(), ttl_ms: None }).collect();
+  assert!(store.set_many("b".into(), five_entries, Some(1024)).unwrap_err().contains("batch size"));
+
+  // Expire k2, then verify get_many preserves request order, handles missing/expired/duplicates, and enforces max_bytes.
+  store.advance_clock(Duration::from_millis(200));
+  let keys = vec!["k2".into(), "k1".into(), "missing".into(), "k1".into()];
+  let got = store.get_many("b", &keys).unwrap();
+  assert_eq!(got, vec![None, Some(b"new".to_vec()), None, Some(b"new".to_vec())]);
+  assert!(store.get_many_bounded("b", &keys, 6).unwrap_err().contains("exceeds maximum allowed"));
+
+  // delete_many counts each live key once and updates global counters.
+  let deleted = store.delete_many("b", &keys).unwrap();
+  assert_eq!(deleted, 1);
+  assert_eq!(store.total_keys(), 1); // only other/o1 remains
+  assert_eq!(store.store_bytes("b"), 0);
+
+  // RPC dispatch enforces check_kv_store and round-trips get_many / set_many / delete_many.
+  let svc = kv_rpc_service(store);
+  let denied = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default());
+  let set_req = encode_postcard(&KvSetManyRequest { store: "b".into(), entries: vec![KvSetEntry { key: "r1".into(), value: b"ab".to_vec(), ttl_ms: None }] }).unwrap();
+  assert!(svc.call_with_context(&denied, "set_many", set_req.clone()).await.is_err());
+
+  let host = WasmRpcCallerContext::host();
+  svc.call_with_context(&host, "set_many", set_req).await.unwrap();
+  let get_req = encode_postcard(&KvGetManyRequest { store: "b".into(), keys: vec!["r1".into(), "nope".into()] }).unwrap();
+  let get_resp: KvGetManyResponse = decode_postcard(&svc.call_with_context(&host, "get_many", get_req).await.unwrap()).unwrap();
+  assert_eq!(get_resp.values, vec![Some(b"ab".to_vec()), None]);
+  let del_req = encode_postcard(&KvDeleteManyRequest { store: "b".into(), keys: vec!["r1".into(), "r1".into()] }).unwrap();
+  let del_resp: KvDeleteManyResponse = decode_postcard(&svc.call_with_context(&host, "delete_many", del_req).await.unwrap()).unwrap();
+  assert_eq!(del_resp.deleted, 1);
+}

@@ -1084,23 +1084,42 @@ pub mod services {
     use alloc::vec::Vec;
     use serde::{Deserialize, Serialize};
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum KvCasResult {
+      Swapped { version: u64 },
+      Conflict { current_version: Option<u64> },
+    }
+
     wire_dto! {
       KvGetRequest { store: String, key: String };
       KvSetRequest { store: String, key: String, value: Vec<u8> };
       KvGetResponse { value: Option<Vec<u8>> };
       KvListKeysRequest { store: String };
       KvListKeysPrefixRequest { store: String, prefix: String };
+      KvListKeysPageRequest { store: String, prefix: Option<String>, cursor: Option<String>, limit: Option<u32> };
+      KvListKeysPageResponse { keys: Vec<String>, next_cursor: Option<String> };
       KvSetWithTtlRequest { store: String, key: String, value: Vec<u8>, ttl_ms: u64 };
       KvIncrementRequest { store: String, key: String, delta: i64, ttl_ms: Option<u64> };
+      KvVersionedValue { value: Vec<u8>, version: u64 };
+      KvGetVersionedResponse { entry: Option<KvVersionedValue> };
+      KvCompareAndSwapRequest { store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64> };
+      KvGetManyRequest { store: String, keys: Vec<String> };
+      KvGetManyResponse { values: Vec<Option<Vec<u8>>> };
+      KvSetEntry { key: String, value: Vec<u8>, ttl_ms: Option<u64> };
+      KvSetManyRequest { store: String, entries: Vec<KvSetEntry> };
+      KvDeleteManyRequest { store: String, keys: Vec<String> };
     }
     wire_dto! {
       copy KvDeleteResponse { deleted: bool };
       copy KvExistsResponse { exists: bool };
       copy KvIncrementResponse { value: i64 };
+      copy KvCompareAndSwapResponse { result: KvCasResult };
+      copy KvDeleteManyResponse { deleted: u32 };
     }
 
     pub type KvDeleteRequest = KvGetRequest;
     pub type KvExistsRequest = KvGetRequest;
+    pub type KvGetVersionedRequest = KvGetRequest;
     pub type KvListKeysResponse = super::env::EnvListResponse;
   }
 

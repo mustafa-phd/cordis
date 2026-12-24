@@ -1334,7 +1334,23 @@ pub mod rpc {
   pub mod kv {
     use super::*;
     use crate::services::SERVICE_KV;
-    use crate::services::kv::{KvDeleteResponse, KvExistsResponse, KvGetResponse, KvIncrementResponse, KvListKeysResponse};
+    use crate::services::kv::{
+      KvCasResult, KvCompareAndSwapResponse, KvDeleteManyResponse, KvDeleteResponse, KvExistsResponse, KvGetManyResponse, KvGetResponse, KvGetVersionedResponse, KvIncrementResponse,
+      KvListKeysPageResponse, KvListKeysResponse, KvSetEntry, KvVersionedValue,
+    };
+
+    struct BorrowedStrSlice<'a, K: AsRef<str>>(&'a [K]);
+
+    impl<K: AsRef<str>> Serialize for BorrowedStrSlice<'_, K> {
+      fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for k in self.0 {
+          seq.serialize_element(k.as_ref())?;
+        }
+        seq.end()
+      }
+    }
 
     rpc_fns! { SERVICE_KV;
       get(store: impl AsRef<str>, key: impl AsRef<str>) => "get", &(store.as_ref(), key.as_ref()) => KvGetResponse : value -> Option<Vec<u8>>;
@@ -1344,7 +1360,13 @@ pub mod rpc {
       exists(store: impl AsRef<str>, key: impl AsRef<str>) => "exists", &(store.as_ref(), key.as_ref()) => KvExistsResponse : exists -> bool;
       list_keys(store: impl AsRef<str>) => "list_keys", &(store.as_ref(),) => KvListKeysResponse : keys -> Vec<String>;
       list_keys_prefix(store: impl AsRef<str>, prefix: impl AsRef<str>) => "list_keys_prefix", &(store.as_ref(), prefix.as_ref()) => KvListKeysResponse : keys -> Vec<String>;
+      list_keys_page(store: impl AsRef<str>, prefix: Option<&str>, cursor: Option<&str>, limit: Option<u32>) => "list_keys_page", &(store.as_ref(), prefix, cursor, limit) => KvListKeysPageResponse;
       increment(store: impl AsRef<str>, key: impl AsRef<str>, delta: i64, ttl_ms: Option<u64>) => "increment", &(store.as_ref(), key.as_ref(), delta, ttl_ms) => KvIncrementResponse : value -> i64;
+      get_versioned(store: impl AsRef<str>, key: impl AsRef<str>) => "get_versioned", &(store.as_ref(), key.as_ref()) => KvGetVersionedResponse : entry -> Option<KvVersionedValue>;
+      compare_and_swap(store: impl AsRef<str>, key: impl AsRef<str>, expected_version: Option<u64>, value: impl AsRef<[u8]>, ttl_ms: Option<u64>) => "compare_and_swap", &(store.as_ref(), key.as_ref(), expected_version, value.as_ref(), ttl_ms) => KvCompareAndSwapResponse : result -> KvCasResult;
+      get_many(store: impl AsRef<str>, keys: &[impl AsRef<str>]) => "get_many", &(store.as_ref(), BorrowedStrSlice(keys)) => KvGetManyResponse : values -> Vec<Option<Vec<u8>>>;
+      set_many(store: impl AsRef<str>, entries: &[KvSetEntry]) => "set_many", &(store.as_ref(), entries) => ();
+      delete_many(store: impl AsRef<str>, keys: &[impl AsRef<str>]) => "delete_many", &(store.as_ref(), BorrowedStrSlice(keys)) => KvDeleteManyResponse : deleted -> u32;
     }
 
     macro_rules! kv_forward {
@@ -1374,16 +1396,28 @@ pub mod rpc {
         exists(key: impl AsRef<str>) -> bool;
         list_keys() -> Vec<String>;
         list_keys_prefix(prefix: impl AsRef<str>) -> Vec<String>;
+        list_keys_page(prefix: Option<&str>, cursor: Option<&str>, limit: Option<u32>) -> KvListKeysPageResponse;
         increment(key: impl AsRef<str>, delta: i64, ttl_ms: Option<u64>) -> i64;
+        get_versioned(key: impl AsRef<str>) -> Option<KvVersionedValue>;
+        compare_and_swap(key: impl AsRef<str>, expected_version: Option<u64>, value: impl AsRef<[u8]>, ttl_ms: Option<u64>) -> KvCasResult;
+        get_many(keys: &[impl AsRef<str>]) -> Vec<Option<Vec<u8>>>;
+        set_many(entries: &[KvSetEntry]) -> ();
+        delete_many(keys: &[impl AsRef<str>]) -> u32;
       }
       pub fn get_postcard<T: DeserializeOwned>(&self, key: impl AsRef<str>) -> Result<Option<T>, String> {
         self.get(key)?.map(|b| decode_str(&b)).transpose()
+      }
+      pub fn get_versioned_postcard<T: DeserializeOwned>(&self, key: impl AsRef<str>) -> Result<Option<(T, u64)>, String> {
+        self.get_versioned(key)?.map(|e| decode_str(&e.value).map(|v| (v, e.version))).transpose()
       }
       pub fn set_postcard<T: Serialize + ?Sized>(&self, key: impl AsRef<str>, value: &T) -> Result<(), String> {
         with_encoded(value, |bytes| self.set(key, bytes)).map_err(|e| e.to_string())?
       }
       pub fn set_postcard_with_ttl<T: Serialize + ?Sized>(&self, key: impl AsRef<str>, value: &T, ttl_ms: u64) -> Result<(), String> {
         with_encoded(value, |bytes| self.set_with_ttl(key, bytes, ttl_ms)).map_err(|e| e.to_string())?
+      }
+      pub fn compare_and_swap_postcard<T: Serialize + ?Sized>(&self, key: impl AsRef<str>, expected_version: Option<u64>, value: &T, ttl_ms: Option<u64>) -> Result<KvCasResult, String> {
+        with_encoded(value, |bytes| self.compare_and_swap(key, expected_version, bytes, ttl_ms)).map_err(|e| e.to_string())?
       }
       pub fn get_str(&self, key: impl AsRef<str>) -> Result<Option<String>, String> {
         self.get(key)?.map(|b| String::from_utf8(b).map_err(|e| e.to_string())).transpose()
@@ -1497,8 +1531,9 @@ pub mod testing {
   use crate::runtime::{self, HttpRouteKind, RuntimeStateGuard};
   use crate::services::env::{EnvGetRequest, EnvGetResponse, EnvListResponse};
   use crate::services::kv::{
-    KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest,
-    KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest,
+    KvCasResult, KvCompareAndSwapRequest, KvCompareAndSwapResponse, KvDeleteManyRequest, KvDeleteManyResponse, KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetManyRequest,
+    KvGetManyResponse, KvGetRequest, KvGetResponse, KvGetVersionedRequest, KvGetVersionedResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPageRequest, KvListKeysPageResponse,
+    KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse, KvSetManyRequest, KvSetRequest, KvSetWithTtlRequest, KvVersionedValue,
   };
   use crate::services::server::{
     HttpRequestEnvelope, HttpResponseEnvelope, HttpStreamChunkRequest, HttpStreamChunkResponse, HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse, HttpStreamRouteResponse,
@@ -1564,6 +1599,21 @@ pub mod testing {
   type ProvideHook = Box<dyn FnMut(&str) -> Result<(), String>>;
 
   #[derive(Default)]
+  struct HarnessKvBucket {
+    entries: BTreeMap<String, (Vec<u8>, u64)>,
+    next_version: u64,
+  }
+
+  impl HarnessKvBucket {
+    fn put(&mut self, key: String, value: Vec<u8>) -> u64 {
+      self.next_version = self.next_version.wrapping_add(1);
+      let version = self.next_version;
+      self.entries.insert(key, (value, version));
+      version
+    }
+  }
+
+  #[derive(Default)]
   struct HarnessState {
     logs: Vec<RecordedLog>,
     subscriptions: Vec<String>,
@@ -1571,7 +1621,7 @@ pub mod testing {
     provided_services: Vec<String>,
     routes: Vec<RegisteredRoute>,
     next_route_id: u64,
-    kv: HashMap<String, HashMap<String, Vec<u8>>>,
+    kv: HashMap<String, HarnessKvBucket>,
     env: HashMap<String, String>,
     variables: HashMap<String, String>,
     method_mocks: HashMap<(String, String), MethodMock>,
@@ -1664,13 +1714,14 @@ pub mod testing {
   }
 
   fn handle_builtin_kv_call(state: &Rc<RefCell<HarnessState>>, method: &str, payload: &[u8]) -> Option<Result<Vec<u8>, String>> {
+    use core::ops::Bound;
     match method {
       "get" => {
         let req: KvGetRequest = match decode_str(payload) {
           Ok(r) => r,
           Err(e) => return Some(Err(e)),
         };
-        let value = state.borrow().kv.get(&req.store).and_then(|bucket| bucket.get(&req.key)).cloned();
+        let value = state.borrow().kv.get(&req.store).and_then(|bucket| bucket.entries.get(&req.key)).map(|(v, _)| v.clone());
         Some(encode_str(&KvGetResponse { value }))
       }
       "set" => {
@@ -1678,7 +1729,7 @@ pub mod testing {
           Ok(r) => r,
           Err(e) => return Some(Err(e)),
         };
-        state.borrow_mut().kv.entry(req.store).or_default().insert(req.key, req.value);
+        state.borrow_mut().kv.entry(req.store).or_default().put(req.key, req.value);
         Some(encode_str(&()))
       }
       "set_with_ttl" => {
@@ -1689,10 +1740,10 @@ pub mod testing {
         let mut st = state.borrow_mut();
         if req.ttl_ms == 0 {
           if let Some(bucket) = st.kv.get_mut(&req.store) {
-            bucket.remove(&req.key);
+            bucket.entries.remove(&req.key);
           }
         } else {
-          st.kv.entry(req.store).or_default().insert(req.key, req.value);
+          st.kv.entry(req.store).or_default().put(req.key, req.value);
         }
         Some(encode_str(&()))
       }
@@ -1701,7 +1752,7 @@ pub mod testing {
           Ok(r) => r,
           Err(e) => return Some(Err(e)),
         };
-        let deleted = state.borrow_mut().kv.get_mut(&req.store).and_then(|bucket| bucket.remove(&req.key)).is_some();
+        let deleted = state.borrow_mut().kv.get_mut(&req.store).and_then(|bucket| bucket.entries.remove(&req.key)).is_some();
         Some(encode_str(&KvDeleteResponse { deleted }))
       }
       "exists" => {
@@ -1709,7 +1760,7 @@ pub mod testing {
           Ok(r) => r,
           Err(e) => return Some(Err(e)),
         };
-        let exists = state.borrow().kv.get(&req.store).is_some_and(|bucket| bucket.contains_key(&req.key));
+        let exists = state.borrow().kv.get(&req.store).is_some_and(|bucket| bucket.entries.contains_key(&req.key));
         Some(encode_str(&KvExistsResponse { exists }))
       }
       "list_keys" => {
@@ -1717,8 +1768,7 @@ pub mod testing {
           Ok(r) => r,
           Err(e) => return Some(Err(e)),
         };
-        let mut keys: Vec<String> = state.borrow().kv.get(&req.store).map(|bucket| bucket.keys().cloned().collect()).unwrap_or_default();
-        keys.sort();
+        let keys: Vec<String> = state.borrow().kv.get(&req.store).map(|bucket| bucket.entries.keys().cloned().collect()).unwrap_or_default();
         Some(encode_str(&KvListKeysResponse { keys }))
       }
       "list_keys_prefix" => {
@@ -1726,9 +1776,46 @@ pub mod testing {
           Ok(r) => r,
           Err(e) => return Some(Err(e)),
         };
-        let mut keys: Vec<String> = state.borrow().kv.get(&req.store).map(|bucket| bucket.keys().filter(|k| k.starts_with(req.prefix.as_str())).cloned().collect()).unwrap_or_default();
-        keys.sort();
+        let keys: Vec<String> = state.borrow().kv.get(&req.store).map(|bucket| bucket.entries.keys().filter(|k| k.starts_with(req.prefix.as_str())).cloned().collect()).unwrap_or_default();
         Some(encode_str(&KvListKeysResponse { keys }))
+      }
+      "list_keys_page" => {
+        let req: KvListKeysPageRequest = match decode_str(payload) {
+          Ok(r) => r,
+          Err(e) => return Some(Err(e)),
+        };
+        if req.limit == Some(0) {
+          return Some(encode_str(&KvListKeysPageResponse { keys: Vec::new(), next_cursor: None }));
+        }
+        let st = state.borrow();
+        let Some(bucket) = st.kv.get(&req.store) else {
+          return Some(encode_str(&KvListKeysPageResponse { keys: Vec::new(), next_cursor: None }));
+        };
+        let pfx = req.prefix.as_deref().filter(|p| !p.is_empty());
+        let start = match (req.cursor.as_deref(), pfx) {
+          (Some(c), Some(p)) if c >= p => Bound::Excluded(c),
+          (Some(_), Some(p)) => Bound::Included(p),
+          (Some(c), None) => Bound::Excluded(c),
+          (None, Some(p)) => Bound::Included(p),
+          (None, None) => Bound::Unbounded,
+        };
+        let mut keys = Vec::new();
+        let mut has_more = false;
+        let max_items = req.limit.map(|l| l as usize);
+        for (k, _) in bucket.entries.range::<str, _>((start, Bound::Unbounded)) {
+          if let Some(p) = pfx
+            && !k.starts_with(p)
+          {
+            break;
+          }
+          if max_items.is_some_and(|lim| keys.len() >= lim) {
+            has_more = true;
+            break;
+          }
+          keys.push(k.clone());
+        }
+        let next_cursor = if has_more { keys.last().cloned() } else { None };
+        Some(encode_str(&KvListKeysPageResponse { keys, next_cursor }))
       }
       "increment" => {
         let req: KvIncrementRequest = match decode_str(payload) {
@@ -1736,8 +1823,8 @@ pub mod testing {
           Err(e) => return Some(Err(e)),
         };
         let mut st = state.borrow_mut();
-        let current = match st.kv.get(&req.store).and_then(|bucket| bucket.get(&req.key)) {
-          Some(bytes) => {
+        let current = match st.kv.get(&req.store).and_then(|bucket| bucket.entries.get(&req.key)) {
+          Some((bytes, _)) => {
             let s = match core::str::from_utf8(bytes) {
               Ok(s) => s,
               Err(_) => return Some(Err(String::from("kv value is not a valid UTF-8 integer"))),
@@ -1754,12 +1841,80 @@ pub mod testing {
         };
         if req.ttl_ms == Some(0) {
           if let Some(bucket) = st.kv.get_mut(&req.store) {
-            bucket.remove(&req.key);
+            bucket.entries.remove(&req.key);
           }
         } else {
-          st.kv.entry(req.store).or_default().insert(req.key, next.to_string().into_bytes());
+          st.kv.entry(req.store).or_default().put(req.key, next.to_string().into_bytes());
         }
         Some(encode_str(&KvIncrementResponse { value: next }))
+      }
+      "get_versioned" => {
+        let req: KvGetVersionedRequest = match decode_str(payload) {
+          Ok(r) => r,
+          Err(e) => return Some(Err(e)),
+        };
+        let entry = state.borrow().kv.get(&req.store).and_then(|bucket| bucket.entries.get(&req.key)).map(|(v, ver)| KvVersionedValue { value: v.clone(), version: *ver });
+        Some(encode_str(&KvGetVersionedResponse { entry }))
+      }
+      "compare_and_swap" => {
+        let req: KvCompareAndSwapRequest = match decode_str(payload) {
+          Ok(r) => r,
+          Err(e) => return Some(Err(e)),
+        };
+        let mut st = state.borrow_mut();
+        let bucket = st.kv.entry(req.store).or_default();
+        let current_version = bucket.entries.get(&req.key).map(|(_, ver)| *ver);
+        let result = if current_version != req.expected_version {
+          KvCasResult::Conflict { current_version }
+        } else if req.ttl_ms == Some(0) {
+          bucket.entries.remove(&req.key);
+          bucket.next_version = bucket.next_version.wrapping_add(1);
+          KvCasResult::Swapped { version: bucket.next_version }
+        } else {
+          let version = bucket.put(req.key, req.value);
+          KvCasResult::Swapped { version }
+        };
+        Some(encode_str(&KvCompareAndSwapResponse { result }))
+      }
+      "get_many" => {
+        let req: KvGetManyRequest = match decode_str(payload) {
+          Ok(r) => r,
+          Err(e) => return Some(Err(e)),
+        };
+        let st = state.borrow();
+        let values = match st.kv.get(&req.store) {
+          Some(bucket) => req.keys.iter().map(|k| bucket.entries.get(k).map(|(v, _)| v.clone())).collect(),
+          None => vec![None; req.keys.len()],
+        };
+        Some(encode_str(&KvGetManyResponse { values }))
+      }
+      "set_many" => {
+        let req: KvSetManyRequest = match decode_str(payload) {
+          Ok(r) => r,
+          Err(e) => return Some(Err(e)),
+        };
+        let mut st = state.borrow_mut();
+        let bucket = st.kv.entry(req.store).or_default();
+        for entry in req.entries {
+          if entry.ttl_ms == Some(0) {
+            bucket.entries.remove(&entry.key);
+          } else {
+            bucket.put(entry.key, entry.value);
+          }
+        }
+        Some(encode_str(&()))
+      }
+      "delete_many" => {
+        let req: KvDeleteManyRequest = match decode_str(payload) {
+          Ok(r) => r,
+          Err(e) => return Some(Err(e)),
+        };
+        let mut st = state.borrow_mut();
+        let deleted = match st.kv.get_mut(&req.store) {
+          Some(bucket) => req.keys.iter().filter(|k| bucket.entries.remove(k.as_str()).is_some()).count(),
+          None => 0,
+        };
+        Some(encode_str(&KvDeleteManyResponse { deleted: u32::try_from(deleted).unwrap_or(u32::MAX) }))
       }
       _ => None,
     }
@@ -1946,13 +2101,13 @@ pub mod testing {
 
     /// Seeds a raw byte value in the built-in `SERVICE_KV` fake.
     pub fn kv_set(&self, store: impl Into<String>, key: impl Into<String>, value: impl Into<Vec<u8>>) -> &Self {
-      self.state.borrow_mut().kv.entry(store.into()).or_default().insert(key.into(), value.into());
+      self.state.borrow_mut().kv.entry(store.into()).or_default().put(key.into(), value.into());
       self
     }
 
     /// Reads a raw byte value from the built-in `SERVICE_KV` fake.
     pub fn kv_get(&self, store: &str, key: &str) -> Option<Vec<u8>> {
-      self.state.borrow().kv.get(store).and_then(|bucket| bucket.get(key)).cloned()
+      self.state.borrow().kv.get(store).and_then(|bucket| bucket.entries.get(key)).map(|(v, _)| v.clone())
     }
 
     /// Registers a typed `postcard` mock handler for a specific `(service, method)` host call.
