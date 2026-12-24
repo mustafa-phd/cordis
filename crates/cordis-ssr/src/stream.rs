@@ -263,6 +263,14 @@ fn emit_tpl_direct_if_root(tmpl: &mut Option<&mut TemplateScanState>, out: &mut 
   }
 }
 
+#[inline]
+fn emit_suspense_placeholder(tmpl: &mut Option<&mut TemplateScanState>, out: &mut String, scratch: &mut String, id: u64) {
+  let close = if tmpl.as_deref().is_some_and(TemplateScanState::in_foreign) { "/>" } else { "></template>" };
+  emit_tpl_direct_if_root(tmpl, out, scratch, true, |o| {
+    let _ = write!(o, "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"{close}");
+  });
+}
+
 fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, mut tmpl: Option<&mut TemplateScanState>, mut mode: Mode<'_>, has_island: &mut bool, budget: &mut WalkBudget) {
   let mut rawtext_depth = 0usize;
   let mut scratch = String::new();
@@ -400,9 +408,7 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
               }
               let id = *nid;
               *nid += 1;
-              emit_tpl_direct_if_root(&mut tmpl, out, &mut scratch, true, |o| {
-                let _ = write!(o, "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"></template>");
-              });
+              emit_suspense_placeholder(&mut tmpl, out, &mut scratch, id);
               let efb = err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty));
               let fut = std::mem::replace(content, Box::pin(std::future::pending()));
               v.push((id, efb, fut));
@@ -433,9 +439,7 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
               }
               let id = *nid;
               *nid += 1;
-              emit_tpl_direct_if_root(&mut tmpl, out, &mut scratch, true, |o| {
-                let _ = write!(o, "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"></template>");
-              });
+              emit_suspense_placeholder(&mut tmpl, out, &mut scratch, id);
               let efb = err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty));
               let fut = std::mem::replace(content, Box::pin(std::future::pending()));
               v.push((id, efb, fut));
