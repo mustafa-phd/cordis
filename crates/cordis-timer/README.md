@@ -7,7 +7,7 @@ Cancellation-scoped timeout, interval, and cron timers for Cordis (Rust port of 
 - `#![forbid(unsafe_code)]`.
 - Automatic fiber-scoped cleanup via `cordis-core::Fiber` (`AbortSignal` / `AbortSubscription`).
 - Zero-dependency bitmask `CronSchedule` parser (5-field, 6-field, and `@` presets) and O(1) UTC next-run calculator, `wasm32-unknown-unknown` compatible.
-- Native `TimerService` on `tokio::time` providing `timeout_cb`, `interval_cb`, `cron_cb`, and an O(1) named timer registry (`named_timeout_cb`, `named_interval_cb`, `named_cron_cb`, `get_named_timer`, `list_named_timers`, `delete_named_timer`, conflict policy, pause/resume); core types compile cleanly on `wasm32-unknown-unknown`.
+- Native `TimerService` (`std:timer`) on `tokio::time` providing `after_in`, `every_in`, `cron_in`, `job`, `jobs`, `jobs_in`, and `active_count`, returning controllable `TimerHandle` handles (`id`, `kind`, `cancel`, `dispose`, `pause`, `resume`, `trigger`, `next_run`, `next_runs`, `previous_run`, `runs`, `is_active`, `is_paused`, `is_running`, `is_cancelled`) with `TimerKind` (`After`, `Every`, `Cron`); cron types compile cleanly on `wasm32-unknown-unknown`.
 
 ## Verification
 

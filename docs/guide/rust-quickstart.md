@@ -75,7 +75,7 @@ let routes = Component::new(move |route_ctx| {
     Ok(EffectOutput::None)
 });
 
-let route_fiber = ctx.components().use_component(routes)?;
+let route_fiber = ctx.use_component(routes)?;
 assert_eq!(route_fiber.settle().await, FiberSnapshot::Active);
 
 // Disposing the route fiber unregisters `/hello/:name` immediately.
@@ -99,14 +99,14 @@ cargo run --locked -p cordis-cli -- run --help
 Common invocations:
 
 ```bash
-# Run with file watching and debug logging
-cargo run --locked -p cordis-cli -- run ./cordis.yml --watch --log-level debug
+# Run with file watching, bind override, and debug logging
+cargo run --locked -p cordis-cli -- run ./cordis.yml --watch --listen 127.0.0.1:3000 --log-level debug
 
 # Run under daemon supervision with heartbeat monitoring
 cargo run --locked -p cordis-cli -- run ./cordis.yml --daemon
 
 # Run directly in the current process without spawning a worker
-cargo run --locked -p cordis-cli -- run ./cordis.yml --in-process
+cargo run --locked -p cordis-cli -- run ./cordis.yml --in-process --port 8080
 
 # Generate an ML-DSA-65 keypair, sign a .wasm component, and verify it
 cargo run --locked -p cordis-cli -- keygen
@@ -196,7 +196,6 @@ let component = loader.into_component(
 
 let config = WasmPluginConfig::from_value(&PluginConfig { greeting: "Welcome".to_owned() })?;
 let fiber = ctx
-    .components()
     .use_component_with(component, Arc::new(config), FiberOptions::default())?;
 fiber.settle().await;
 

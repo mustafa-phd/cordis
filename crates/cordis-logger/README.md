@@ -5,9 +5,9 @@ Structured logging service for Cordis.
 ## Highlights
 
 - `#![forbid(unsafe_code)]`.
-- `LoggerLevel`, `LoggerType`, and hierarchical `LogLevelFilter` resolution (`:` / `::` namespace prefixes).
-- Bounded `std::sync::mpsc::sync_channel` worker queues with lazy `sn`/`ts` allocation and per-exporter failure suppression/recovery.
-- `ConsoleExporter` and rotating `FileExporter` supporting Pretty (with control-character sanitization), NDJSON (`serde_json`), and length-prefixed Postcard formats.
+- `Logger` / `LoggerService`, `LoggerLevel`, `LoggerType`, and hierarchical `LogLevelFilter` resolution (`:` / `::` namespace prefixes).
+- Bounded `std::sync::mpsc::sync_channel` worker queues (`DEFAULT_QUEUE_CAPACITY`) with lazy `sn`/`ts` allocation and per-exporter failure suppression/recovery.
+- `ConsoleExporter` and rotating `FileExporter` (`RotationPolicy`) supporting `OutputFormat::Pretty` (with control-character sanitization), `OutputFormat::Json` (NDJSON), and `OutputFormat::Postcard` (length-prefixed Postcard).
 
 ## Verification
 

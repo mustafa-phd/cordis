@@ -1,54 +1,20 @@
 ---
-description: Build and run an HTTP and WebSocket server with @cordisjs/server, declarative cordis.yml configuration, and scoped route components.
+description: Build and run a native Rust HTTP server with cordis-server, declarative cordis.yml configuration, and fiber-scoped routes.
 ---
 
 # HTTP Server
 
-Cordis provides HTTP and WebSocket routing through the [`@cordisjs/server`](https://github.com/cordiverse/cordis/tree/main/packages/server/core) service (`std:server`). Every route registered on `ctx.std.server` is backed by `ctx.effect()`, so routes and WebSocket connections are automatically cleaned up when their owning fiber reloads or disposes.
+Cordis provides fiber-scoped HTTP routing through [`crates/cordis-server`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-server) (`std:server`), built on **`ntex`**, **`tokio`**, **`serde`**, and **`futures-util`**. Every route registered on `Server` is backed by `ctx.effect()`, so routes are automatically cleaned up when their owning `Fiber` reloads or disposes.
 
-For the primary native Rust HTTP starter project, see [`examples/rust-server`](https://github.com/cordiverse/cordis/tree/main/examples/rust-server).
-
-## Installation
-
-Install `cordis`, `@cordisjs/server`, and the declarative runner packages:
+For a complete runnable starter project, see [`examples/rust-server`](https://github.com/cordiverse/cordis/tree/main/examples/rust-server):
 
 ```bash
-npm install cordis @cordisjs/server @cordisjs/fs @cordisjs/fs-node @cordisjs/include @cordisjs/spec
-# or
-yarn add cordis @cordisjs/server @cordisjs/fs @cordisjs/fs-node @cordisjs/include @cordisjs/spec
+cargo run --manifest-path examples/rust-server/Cargo.toml
 ```
 
-## Define a Route Component
+## Declarative Server Configuration (`cordis.yml`)
 
-Inject `std:server` in a Cordis component and register HTTP routes with `ctx.std.server.get()`, `post()`, `put()`, `patch()`, `delete()`, `head()`, or `all()`:
-
-```js
-// routes.mjs
-import { Component } from 'cordis'
-
-export default Component.define({
-  name: 'example:http-api',
-  inject: ['std:server'],
-  apply(ctx) {
-    ctx.std.server.get('/health', async (_req, res) => {
-      res.json({
-        ok: true,
-        service: 'cordis-http-api',
-      })
-    })
-
-    ctx.std.server.get('/hello/:name', async (req, res) => {
-      res.json({
-        message: `Hello, ${req.params.name}!`,
-      })
-    })
-  },
-})
-```
-
-## Configure `cordis.yml`
-
-Declare `@cordisjs/server` and your route component in `cordis.yml`:
+Declare `@cordisjs/server` in `cordis.yml` alongside your WASM plugins:
 
 ```yaml
 - id: server
@@ -56,53 +22,70 @@ Declare `@cordisjs/server` and your route component in `cordis.yml`:
   config:
     host: 127.0.0.1
     port: 3000
+    body_limit: 1048576
 
-- id: routes
-  name: ./routes.mjs
+- id: api-plugin
+  name: ./target/wasm32-wasip2/release/my_plugin.wasm
+  inject:
+    - std:server
 ```
 
-Start the server using the `cordis` CLI binary:
+Run with `cordis-cli`, overriding bind address or port from the CLI when needed:
 
 ```bash
-npx cordis ./cordis.yml
+cargo run --locked -p cordis-cli -- run ./cordis.yml --trust-key ./cordis.ml-dsa-65.pk
+
+# Override bind host/port on the command line
+cargo run --locked -p cordis-cli -- run ./cordis.yml --host 0.0.0.0 --port 8080 --trust-key ./cordis.ml-dsa-65.pk
+cargo run --locked -p cordis-cli -- run ./cordis.yml --listen 127.0.0.1:4000 --trust-key ./cordis.ml-dsa-65.pk
 ```
 
-Query the live endpoints:
+## Programmatic Usage in Rust (`cordis-server`)
 
-```bash
-curl http://127.0.0.1:3000/health
-curl http://127.0.0.1:3000/hello/cordis
+Mount routes inside a child `Component` fiber so disposing the fiber unregisters its routes cleanly while keeping the server running:
+
+```rust
+use std::sync::Arc;
+use cordis_core::{Component, Context, EffectOutput, FiberSnapshot};
+use cordis_server::{RouteOptions, Server, ServerConfig};
+
+let ctx = Context::new();
+let server = Arc::new(Server::start(&ctx, ServerConfig::new(0)).await?);
+
+let route_server = Arc::clone(&server);
+let routes = Component::new(move |route_ctx| {
+    route_server
+        .get(
+            &route_ctx,
+            "/hello/:name",
+            Arc::new(|req, res, _next| {
+                Box::pin(async move {
+                    let name = req.params().get("name").unwrap_or("world");
+                    res.text(format!("Hello, {name}!"));
+                    Ok(None)
+                })
+            }),
+            RouteOptions::default(),
+        )
+        .map_err(|err| cordis_core::CoreError::custom(err.to_string()))?;
+    Ok(EffectOutput::None)
+});
+
+let route_fiber = ctx.use_component(routes)?;
+assert_eq!(route_fiber.settle().await, FiberSnapshot::Active);
+
+// Disposing the route fiber unregisters `/hello/:name` immediately.
+route_fiber.dispose().await?;
+
+// Disposing the root fiber gracefully drains and stops `cordis-server`.
+ctx.fiber().dispose().await?;
 ```
 
-## Programmatic Usage and Ephemeral Ports
+Pass `ServerConfig::new(0)` in tests to bind an ephemeral localhost port and read `server.public_url()`.
 
-For tests or embedded servers, pass `port: 0` to bind to an ephemeral localhost port and read `ctx.std.server.publicUrl` once ready:
+## Built-In Features & Middleware
 
-```ts
-import { Context } from 'cordis'
-import Server from '@cordisjs/server'
-import Routes from './routes.mjs'
+`cordis-server` enables `forwarded`, `static-files`, `cors`, `acl`, `rate-limit`, `tls`, and `compression` by default, with optional `ssr` support for `cordis-ssr`. It also exposes `WasmHttpHandler` / `WasmPluginHandler` for binary `postcard` route envelopes, and `cordis-package-wasm` (`bridge-server` + `wasi-http`) mounts `wasi:http/proxy@0.2.0` components via `WasmHttpBridge::mount_wasi_http_route`.
 
-const ctx = new Context()
-await ctx.use(Server, { host: '127.0.0.1', port: 0 })
-await ctx.use(Routes)
-
-const res = await fetch(`${ctx.std.server.publicUrl}/health`)
-console.log(await res.json())
-
-await ctx.fiber.dispose()
-```
-
-## Companion Server Packages
-
-- [`@cordisjs/server-acl`](https://github.com/cordiverse/cordis/tree/main/packages/server/acl) — `Host` header access control list middleware.
-- [`@cordisjs/server-echo`](https://github.com/cordiverse/cordis/tree/main/packages/server/echo) — Echo HTTP POST and WebSocket routes.
-- [`@cordisjs/server-proxy`](https://github.com/cordiverse/cordis/tree/main/packages/server/proxy) — Reverse proxy with origin isolation and header mapping.
-- [`@cordisjs/server-static`](https://github.com/cordiverse/cordis/tree/main/packages/server/static) — Static file server backed by `@cordisjs/fs`.
-
-## Native Rust Counterpart (`cordis-server`)
-
-The native Rust HTTP and WebSocket server in [`crates/cordis-server`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-server) is built on **`ntex`**, **`tokio`**, **`serde`**, and **`futures-util`**, providing fiber-scoped dynamic routing and binary `postcard` protocol envelopes for WASM plugins.
-
-- Runnable native Rust starter: [`examples/rust-server`](https://github.com/cordiverse/cordis/tree/main/examples/rust-server) (`cargo run --manifest-path examples/rust-server/Cargo.toml`).
 - Step-by-step setup: [Rust Quickstart](../rust-quickstart.md).
+- WASM & WASI HTTP plugins: [WebAssembly Component Model Plugins](../advanced/rust-wasm-plugins.md).

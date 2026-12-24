@@ -5,8 +5,8 @@ Native Rust HTTP server for Cordis built on `ntex`, `tokio`, `serde`, and `futur
 ## Highlights
 
 - `#![forbid(unsafe_code)]`.
-- Single catch-all `ntex::web::HttpServer` service dispatching into fiber-scoped HTTP route tables on `cordis-core`.
-- Streaming `bodyLimit` enforcement, `405 Method Not Allowed` with `Allow` header, `OPTIONS 204`, `port..=max_port` bind retry, graceful keep-alive drain, and binary `postcard` + `serde` envelopes for WASM-only plugins (`wasm32-unknown-unknown` compatible).
+- `Server` (`ntex::web::HttpServer`) dispatching into fiber-scoped `HttpRoute` and `RouteGroup` tables on `cordis-core`, with `Request` / `Response`, `sse`, `cookie`, and `accept` helpers.
+- Streaming `body_limit` (`BodyLimit`) enforcement, `405 Method Not Allowed` with `Allow` header, `port..=max_port` bind retry, graceful keep-alive drain, optional middleware features (`cors`, `acl`, `forwarded`, `rate-limit`, `static-files`, `tls`, `compression`, `ssr`), and `WasmHttpHandler` / `WasmPluginHandler` with binary `postcard` envelopes (`wasm32-unknown-unknown` compatible).
 
 ## Related
 
