@@ -148,7 +148,35 @@ mod app {
       CliAction::Completions(sh) => print!("{}", generate_completions(sh)),
       CliAction::Build(o) => {
         let env = load_env(&o.path, &o.env, quiet, c_err);
-        exit_if(run_async(run_build_with_cli_env_and_output(&o, &env, o.env.env_prefix.as_deref(), &o.config_overrides, out_opts), c_err).unwrap_or_else(|e| die("build", e, c_err)));
+        if o.watch && o.run {
+          let mut cfg = WorkerConfig { path: o.path, mode: Some(env.mode.clone()), watch: true, env: o.env.clone(), config_overrides: o.config_overrides, ..WorkerConfig::default() };
+          if quiet && cfg.log_level.is_none() {
+            cfg.log_level = Some("error".to_owned());
+          }
+          let dev = cli::DevOptions {
+            config: cfg,
+            build: o.build,
+            plugins: o.plugins,
+            skip_build: false,
+            debounce_ms: runtime::config::DEFAULT_DEV_DEBOUNCE_MS,
+            hmr_port: runtime::config::DEFAULT_DEV_HMR_PORT,
+            hmr_port_explicit: false,
+            no_hmr: false,
+            env: o.env,
+          };
+          exit_if(run_async(run_dev_with_cli_env_and_output(dev, &env, out_opts), c_err).unwrap_or_else(|e| die("build", e, c_err)));
+        } else {
+          let code = run_async(run_build_with_cli_env_and_output(&o, &env, o.env.env_prefix.as_deref(), &o.config_overrides, out_opts), c_err).unwrap_or_else(|e| die("build", e, c_err));
+          exit_if(code);
+          if o.run {
+            let cp = o.path.clone();
+            let mut cfg = WorkerConfig { path: o.path, mode: Some(env.mode), env: o.env, config_overrides: o.config_overrides, ..WorkerConfig::default() };
+            if quiet && cfg.log_level.is_none() {
+              cfg.log_level = Some("error".to_owned());
+            }
+            exit_if(run_async(run_in_process_with_env(cfg, None), c_err).unwrap_or_else(|e| die("build", format_startup_error("cordis error", &e, Some(&cp)), c_err)));
+          }
+        }
       }
       CliAction::Dev(mut o) => {
         let env = load_env(&o.config.path, &o.env, quiet, c_err);
