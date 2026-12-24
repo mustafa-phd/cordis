@@ -2799,3 +2799,133 @@ async fn mounted_template_routes_cancel_on_disconnect_and_bound_concurrency() {
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn template_service_buffered_render_preset_cancel_aborts_immediately() {
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+  use cordis_template::VmErrorKind;
+
+  let (app, svc) = start_template_service().await;
+  let calls = Arc::new(AtomicUsize::new(0));
+  let calls_fn = Arc::clone(&calls);
+  svc.register_host_fn("side_effect", move |_| {
+    calls_fn.fetch_add(1, Ordering::Relaxed);
+    Ok(TemplateValue::Int(42))
+  });
+  svc.register_template("tenant_a/static.cordis", "<p>hello</p>").unwrap();
+  svc.register_template("tenant_a/dynamic.cordis", "<p>{side_effect()}</p>").unwrap();
+  svc.register_template("tenant_b/secret.cordis", "<p>secret</p>").unwrap();
+
+  let pre_cancelled = Arc::new(AtomicBool::new(true));
+  let empty_props = HashMap::new();
+
+  // Direct render_with_cancel aborts before evaluating static or dynamic templates.
+  let err_static = svc.render_with_cancel("tenant_a/static.cordis", &empty_props, Arc::clone(&pre_cancelled)).unwrap_err();
+  assert!(matches!(err_static, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }), "expected Cancelled, got {err_static:?}");
+  let err_dyn = svc.render_with_cancel("tenant_a/dynamic.cordis", &empty_props, Arc::clone(&pre_cancelled)).unwrap_err();
+  assert!(matches!(err_dyn, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }), "expected Cancelled, got {err_dyn:?}");
+  assert_eq!(calls.load(Ordering::Relaxed), 0, "pre-cancelled render must not invoke host functions");
+
+  // Scoped call_with_cancel aborts immediately on valid in-namespace template, while still failing closed on namespace escape.
+  let scoped_ctx = app.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("tenant_a".into()) });
+  let scoped_svc = scoped_ctx.get_service::<TemplateService>().unwrap();
+  let err_scoped = TemplateService::call_with_cancel(&scoped_svc, TemplateRequest { path: "dynamic.cordis".into(), props: HashMap::new() }, Arc::clone(&pre_cancelled)).unwrap_err();
+  assert!(matches!(err_scoped, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }), "expected Cancelled, got {err_scoped:?}");
+  assert_eq!(calls.load(Ordering::Relaxed), 0, "pre-cancelled scoped call must not invoke host functions");
+
+  let err_escape = TemplateService::call_with_cancel(&scoped_svc, TemplateRequest { path: "../tenant_b/secret.cordis".into(), props: HashMap::new() }, Arc::clone(&pre_cancelled)).unwrap_err();
+  assert!(matches!(err_escape, TemplateError::Cache(_)), "namespace escape must still fail closed with Cache error, got {err_escape:?}");
+
+  // Uncancelled flag and None both render normally.
+  let active_flag = Arc::new(AtomicBool::new(false));
+  assert_eq!(svc.render_with_cancel("tenant_a/dynamic.cordis", &empty_props, Arc::clone(&active_flag)).unwrap().html, "<p>42</p>");
+  assert_eq!(TemplateService::call_with_cancel(&scoped_svc, TemplateRequest { path: "static.cordis".into(), props: HashMap::new() }, active_flag).unwrap().html, "<p>hello</p>");
+  assert_eq!(TemplateService::call_with_cancel(&scoped_svc, TemplateRequest { path: "static.cordis".into(), props: HashMap::new() }, None).unwrap().html, "<p>hello</p>");
+  assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+  app.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn template_service_buffered_render_concurrent_cancel_aborts_in_flight() {
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use std::sync::{Arc, Mutex, mpsc};
+
+  use cordis_template::VmErrorKind;
+
+  let (app, svc) = start_template_service().await;
+  svc.register_template("tenant_a/slow.cordis", "{#each xs as x}<span>{tick(x)}</span>{/each}").unwrap();
+
+  let scoped_ctx = app.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("tenant_a".into()) });
+  let scoped_svc = scoped_ctx.get_service::<TemplateService>().unwrap();
+
+  for use_scoped_call in [false, true] {
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+    let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let release_rx = Mutex::new(Some(release_rx));
+    let ticks_fn = Arc::clone(&ticks);
+
+    svc.register_host_fn("tick", move |_| {
+      let n = ticks_fn.fetch_add(1, Ordering::Relaxed) + 1;
+      if n == 1 {
+        if let Some(tx) = entered_tx.lock().unwrap().take() {
+          let _ = tx.send(());
+        }
+        if let Some(rx) = release_rx.lock().unwrap().take() {
+          let _ = rx.recv();
+        }
+      }
+      Ok(TemplateValue::Int(n as i64))
+    });
+
+    let loop_props = props([("xs", TemplateValue::List((0..500).map(TemplateValue::Int).collect()))]);
+    let svc_bg = svc.clone();
+    let scoped_bg = scoped_svc.clone();
+    let cancel_bg = Arc::clone(&cancel);
+    let handle = std::thread::spawn(move || {
+      if use_scoped_call {
+        TemplateService::call_with_cancel(&scoped_bg, TemplateRequest { path: "slow.cordis".into(), props: loop_props }, cancel_bg)
+      } else {
+        svc_bg.render_with_cancel("tenant_a/slow.cordis", &loop_props, cancel_bg)
+      }
+    });
+
+    // Wait deterministically until the render is in-flight inside iteration 1.
+    entered_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("render must enter tick host function");
+    cancel.store(true, Ordering::Release);
+    release_tx.send(()).expect("release tick host function");
+
+    let err = handle.join().expect("render thread must not panic").expect_err("in-flight render must abort on cancellation");
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }), "expected Cancelled (use_scoped_call={use_scoped_call}), got {err:?}");
+    assert_eq!(ticks.load(Ordering::Relaxed), 1, "VM must abort immediately on the next step after cancel (use_scoped_call={use_scoped_call})");
+  }
+
+  app.fiber().dispose().await.unwrap();
+}
+
+#[test]
+fn template_request_serde_and_postcard_round_trip() {
+  let req = TemplateRequest {
+    path: "tenant_a/pages/Home.cordis".into(),
+    props: props([
+      ("title", TemplateValue::from("Cordis")),
+      ("count", TemplateValue::Int(42)),
+      ("enabled", TemplateValue::Bool(true)),
+      ("tags", TemplateValue::List(vec![TemplateValue::from("ssr"), TemplateValue::from("wasm")])),
+    ]),
+  };
+
+  let pc_bytes = cordis_integrity::codec::encode_postcard(&req).expect("encode TemplateRequest with postcard");
+  let pc_decoded: TemplateRequest = cordis_integrity::codec::decode_postcard(&pc_bytes).expect("decode TemplateRequest with postcard");
+  assert_eq!(pc_decoded, req);
+
+  let json = serde_json::to_string(&req).expect("serialize TemplateRequest as JSON");
+  let json_decoded: TemplateRequest = serde_json::from_str(&json).expect("deserialize TemplateRequest from JSON");
+  assert_eq!(json_decoded, req);
+}
