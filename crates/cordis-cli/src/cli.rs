@@ -62,6 +62,53 @@ str_enum! {
   err: "unsupported shell"
 }
 
+str_enum! {
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+  #[serde(rename_all = "lowercase")]
+  pub enum ColorChoice { #[default] Auto => "auto", Always => "always", Never => "never" }
+  err: "invalid color mode"
+}
+impl ColorChoice {
+  /// Resolves whether ANSI color should be emitted for a stream given TTY status and `NO_COLOR`.
+  /// `--color always` overrides `NO_COLOR` and non-TTY streams; `--color auto` disables color
+  /// when `NO_COLOR` is set to a non-empty value or the stream is not a terminal.
+  pub fn use_color(self, is_tty: bool, no_color_env: Option<&str>) -> bool {
+    match self {
+      Self::Always => true,
+      Self::Never => false,
+      Self::Auto => is_tty && no_color_env.is_none_or(str::is_empty),
+    }
+  }
+  pub fn should_color_stdout(self) -> bool {
+    use std::io::IsTerminal;
+    let no_color = std::env::var("NO_COLOR").ok();
+    self.use_color(std::io::stdout().is_terminal(), no_color.as_deref())
+  }
+  pub fn should_color_stderr(self) -> bool {
+    use std::io::IsTerminal;
+    let no_color = std::env::var("NO_COLOR").ok();
+    self.use_color(std::io::stderr().is_terminal(), no_color.as_deref())
+  }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CliOutputOptions {
+  pub quiet: bool,
+  pub color: ColorChoice,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GlobalOptions {
+  pub cwd: Option<PathBuf>,
+  pub quiet: bool,
+  pub color: ColorChoice,
+}
+impl GlobalOptions {
+  pub const fn output_options(&self) -> CliOutputOptions {
+    CliOutputOptions { quiet: self.quiet, color: self.color }
+  }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptKind {
   Bool,
@@ -133,7 +180,13 @@ const GR: OptSpec = opt!(v "graph", None, "fmt", "Dependency graph format", ["do
 const OUT: OptSpec = opt!(v "out", Some('o'), "path", "Output file path");
 const KEY: OptSpec = opt!(v "key", Some('k'), "path", "ML-DSA-65 secret key");
 const LO: OptSpec = opt!(v "ledger-out", None, "path", "Write integrity ledger on shutdown");
-const ROOT_O: &[OptSpec] = &[opt!(b "version", Some('v'), ['V'], "Show version"), opt!(v "cwd", Some('C'), "dir", "Change working directory"), H];
+const ROOT_O: &[OptSpec] = &[
+  opt!(b "version", Some('v'), ['V'], "Show version"),
+  opt!(v "cwd", Some('C'), "dir", "Change working directory"),
+  opt!(b "quiet", Some('q'), "Suppress routine informational output"),
+  opt!(v "color", None, "when", "Control ANSI color output", ["auto", "always", "never"]),
+  H,
+];
 const SCAF_O: &[OptSpec] = &[
   opt!(v "template", Some('t'), "tpl", "Project template", ["rust-app", "wasm-plugin"]),
   opt!(b "yes", Some('y'), "Accept defaults"),
@@ -214,39 +267,191 @@ pub fn discover_config_path(start_dir: &std::path::Path) -> String {
   "./cordis.yml".to_owned()
 }
 
-/// Pure single-pass O(N) extractor for global `-C <dir>` / `--cwd <dir>` root flags.
-pub fn extract_global_cwd(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>), CliError> {
-  let (mut cwd, mut out, mut i) = (None::<PathBuf>, Vec::with_capacity(args.len()), 0);
+struct CmdOptIndex {
+  by_long: HashMap<&'static str, &'static OptSpec>,
+  by_short: HashMap<char, &'static OptSpec>,
+}
+fn opt_index_for(spec: &'static CmdSpec) -> &'static CmdOptIndex {
+  static OPT_INDICES: LazyLock<HashMap<&'static str, CmdOptIndex>> = LazyLock::new(|| {
+    CMD_SPECS
+      .iter()
+      .map(|s| {
+        let (mut by_long, mut by_short) = (HashMap::with_capacity(s.options.len()), HashMap::with_capacity(s.options.len()));
+        for o in s.options {
+          by_long.entry(o.long).or_insert(o);
+          for ch in o.all_shorts() {
+            by_short.entry(ch).or_insert(o);
+          }
+        }
+        (s.name, CmdOptIndex { by_long, by_short })
+      })
+      .collect()
+  });
+  &OPT_INDICES[spec.name]
+}
+
+fn format_did_you_mean(input: &str, cands: &[&str], prefix: &str) -> String {
+  let lower = input.to_ascii_lowercase();
+  find_closest_match(&lower, cands).map_or_else(String::new, |m| format!(" Did you mean '{prefix}{m}'?"))
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+fn format_invalid_choice(subject: &str, input: &str, valid: &[&str], prefix: &str) -> String {
+  let hint = format_did_you_mean(input, valid, prefix);
+  format!("{subject} `{input}` (expected one of: {}).{hint}", valid.join(", "))
+}
+
+fn format_invalid_opt_value(lbl: &str, raw: &str, valid: &[&str]) -> String {
+  let hint = format_did_you_mean(raw, valid, "");
+  format!("invalid value `{raw}` for `{lbl}` (expected one of: {}).{hint}", valid.join(", "))
+}
+
+fn parse_bool_val(cmd: &str, lbl: &str, raw: &str) -> Result<bool, CliError> {
+  match raw.to_ascii_lowercase().as_str() {
+    "true" | "1" | "yes" => Ok(true),
+    "false" | "0" | "no" => Ok(false),
+    _ => Err(syn(cmd, format!("invalid boolean `{raw}` for `{lbl}` (expected one of: true, false)"))),
+  }
+}
+
+fn apply_cwd(cwd: &mut Option<PathBuf>, raw: &str) -> Result<(), CliError> {
+  if raw.is_empty() {
+    return Err(syn("", "global option `-C`/`--cwd` requires a non-empty directory path"));
+  }
+  let p = PathBuf::from(raw);
+  *cwd = Some(match cwd.take() {
+    Some(prev) if !p.is_absolute() => prev.join(p),
+    _ => p,
+  });
+  Ok(())
+}
+
+fn extract_globals_inner(args: &[String], include_output_flags: bool) -> Result<(GlobalOptions, Vec<String>), CliError> {
+  const COLOR_VALUES: &[&str] = &["auto", "always", "never"];
+  let (mut globals, mut out, mut i) = (GlobalOptions::default(), Vec::with_capacity(args.len()), 0);
+  let mut active_cmd: Option<&'static CmdSpec> = None;
+  let mut seen_cmd = false;
+
   while i < args.len() {
     let tok = &args[i];
-    if tok == "--" || !tok.starts_with('-') || tok == "-" {
+    if tok == "--" {
       out.extend_from_slice(&args[i..]);
       break;
     }
-    let val = if tok == "-C" || tok == "--cwd" {
-      let v = args.get(i + 1).ok_or_else(|| syn("", "global option `-C`/`--cwd` requires a directory argument"))?;
-      i += 2;
-      Some(v.as_str())
-    } else if let Some(v) = tok.strip_prefix("-C=").or_else(|| tok.strip_prefix("--cwd=")) {
-      i += 1;
-      Some(v)
-    } else {
+    if !tok.starts_with('-') || tok == "-" {
+      if !seen_cmd {
+        seen_cmd = true;
+        active_cmd = find_command(tok);
+      }
       out.push(tok.clone());
       i += 1;
-      None
-    };
-    if let Some(raw) = val {
-      if raw.is_empty() {
-        return Err(syn("", "global option `-C`/`--cwd` requires a non-empty directory path"));
-      }
-      let p = PathBuf::from(raw);
-      cwd = Some(match cwd.take() {
-        Some(prev) if !p.is_absolute() => prev.join(p),
-        _ => p,
-      });
+      continue;
     }
+    // Global long flags (supported before and after any subcommand).
+    if tok == "--cwd" {
+      let v = args.get(i + 1).ok_or_else(|| syn("", "global option `-C`/`--cwd` requires a directory argument"))?;
+      apply_cwd(&mut globals.cwd, v)?;
+      i += 2;
+      continue;
+    }
+    if let Some(v) = tok.strip_prefix("--cwd=") {
+      apply_cwd(&mut globals.cwd, v)?;
+      i += 1;
+      continue;
+    }
+    if include_output_flags {
+      if tok == "--quiet" {
+        globals.quiet = true;
+        i += 1;
+        continue;
+      }
+      if let Some(v) = tok.strip_prefix("--quiet=") {
+        globals.quiet = parse_bool_val("", "--quiet", v)?;
+        i += 1;
+        continue;
+      }
+      if tok == "--color" {
+        let v = args.get(i + 1).ok_or_else(|| syn("", "global option `--color` requires a value (expected one of: auto, always, never)"))?;
+        globals.color = ColorChoice::parse(v).map_err(|_| syn("", format_invalid_opt_value("--color", v, COLOR_VALUES)))?;
+        i += 2;
+        continue;
+      }
+      if let Some(v) = tok.strip_prefix("--color=") {
+        globals.color = ColorChoice::parse(v).map_err(|_| syn("", format_invalid_opt_value("--color", v, COLOR_VALUES)))?;
+        i += 1;
+        continue;
+      }
+    }
+    // Other long flags: if the active subcommand takes a value for this flag, forward its value verbatim.
+    if let Some(rest) = tok.strip_prefix("--") {
+      out.push(tok.clone());
+      if !rest.contains('=')
+        && let Some(spec) = active_cmd
+        && let Some(&o) = opt_index_for(spec).by_long.get(rest)
+        && !matches!(o.kind, OptKind::Bool)
+        && let Some(next) = args.get(i + 1)
+      {
+        out.push(next.clone());
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    // Short flag or POSIX short-flag cluster (e.g. `-C`, `-C=dir`, `-q`, `-qv`, `-yq`, `-yt wasm-plugin`).
+    let idx = opt_index_for(active_cmd.unwrap_or(&CMD_SPECS[0]));
+    let body = &tok[1..];
+    let mut kept = String::new();
+    let mut consumed_next = false;
+    for (byte_pos, ch) in body.char_indices() {
+      let rem = &body[byte_pos + ch.len_utf8()..];
+      if ch == 'C' {
+        let raw = if rem.is_empty() {
+          consumed_next = true;
+          args.get(i + 1).ok_or_else(|| syn("", "global option `-C`/`--cwd` requires a directory argument"))?.as_str()
+        } else {
+          rem.strip_prefix('=').unwrap_or(rem)
+        };
+        apply_cwd(&mut globals.cwd, raw)?;
+        break;
+      }
+      if include_output_flags && ch == 'q' {
+        globals.quiet = true;
+        continue;
+      }
+      if let Some(&o) = idx.by_short.get(&ch)
+        && !matches!(o.kind, OptKind::Bool)
+      {
+        kept.push(ch);
+        kept.push_str(rem);
+        if rem.is_empty() && args.get(i + 1).is_some() {
+          consumed_next = true;
+        }
+        break;
+      }
+      kept.push(ch);
+    }
+    if !kept.is_empty() {
+      out.push(format!("-{kept}"));
+      if consumed_next && let Some(next) = args.get(i + 1) {
+        out.push(next.clone());
+      }
+    }
+    i += if consumed_next { 2 } else { 1 };
   }
-  Ok((cwd, out))
+  Ok((globals, out))
+}
+
+/// Pure single-pass O(N) extractor for global `-C <dir>` / `--cwd <dir>`, `-q` / `--quiet`,
+/// and `--color <auto|always|never>` flags before or after any subcommand (stopping at `--`).
+pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<String>), CliError> {
+  extract_globals_inner(args, true)
+}
+
+/// Pure single-pass O(N) extractor for global `-C <dir>` / `--cwd <dir>` flags before or after any subcommand.
+pub fn extract_global_cwd(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>), CliError> {
+  let (globals, out) = extract_globals_inner(args, false)?;
+  Ok((globals.cwd, out))
 }
 
 pub fn edit_distance(a: &str, b: &str) -> usize {
@@ -324,8 +529,12 @@ pub fn show_command_help(name: &str) -> Option<String> {
 }
 
 pub fn format_error(cmd: &str, msg: &str) -> String {
+  format_error_with_color(cmd, msg, false)
+}
+
+pub fn format_error_with_color(cmd: &str, msg: &str, use_color: bool) -> String {
   let p = if cmd.is_empty() { String::new() } else { format!(" {cmd}") };
-  format!("cordis{p} error: {msg}\nRun `cordis{p} --help` for usage.")
+  if use_color { format!("\x1b[1;31mcordis{p} error:\x1b[0m {msg}\nRun `cordis{p} --help` for usage.") } else { format!("cordis{p} error: {msg}\nRun `cordis{p} --help` for usage.") }
 }
 
 fn opt_flags(os: &[OptSpec]) -> String {
@@ -379,7 +588,7 @@ pub fn generate_completions(shell: Shell) -> String {
         let _ = writeln!(b, "    {}) {pre}COMPREPLY=( $(compgen -W \"{words}\" -- \"$cur\") ) ;;", ns.join("|"));
       }
       format!(
-        "# cordis bash completion\n_cordis_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\" prev=\"\" cmd=\"\" i=1\n  if [[ $COMP_CWORD -gt 0 ]]; then prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"; fi\n  while [[ $i -lt $COMP_CWORD ]]; do\n    case \"${{COMP_WORDS[$i]}}\" in\n      -C|--cwd) i=$((i+2)); continue ;;\n      -C=*|--cwd=*|-*) i=$((i+1)); continue ;;\n      *) cmd=\"${{COMP_WORDS[$i]}}\"; break ;;\n    esac\n  done\n  if [[ -z \"$cmd\" ]]; then\n    COMPREPLY=( $(compgen -W \"{} {}\" -- \"$cur\") ); return 0\n  fi\n  case \"$cmd\" in\n{b}  esac\n}}\ncomplete -F _cordis_completions cordis\n",
+        "# cordis bash completion\n_cordis_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\" prev=\"\" cmd=\"\" i=1\n  if [[ $COMP_CWORD -gt 0 ]]; then prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"; fi\n  if [[ \"$prev\" == \"--color\" ]]; then\n    COMPREPLY=( $(compgen -W \"auto always never\" -- \"$cur\") ); return 0\n  fi\n  while [[ $i -lt $COMP_CWORD ]]; do\n    case \"${{COMP_WORDS[$i]}}\" in\n      -C|--cwd|--color) i=$((i+2)); continue ;;\n      -C=*|--cwd=*|--color=*|-*) i=$((i+1)); continue ;;\n      *) cmd=\"${{COMP_WORDS[$i]}}\"; break ;;\n    esac\n  done\n  if [[ -z \"$cmd\" ]]; then\n    COMPREPLY=( $(compgen -W \"{} {}\" -- \"$cur\") ); return 0\n  fi\n  case \"$cmd\" in\n{b}  esac\n}}\ncomplete -F _cordis_completions cordis\n",
         all.join(" "),
         opt_flags(ROOT_O)
       )
@@ -461,7 +670,7 @@ pub fn generate_completions(shell: Shell) -> String {
         }
       }
       format!(
-        "# cordis PowerShell completion\nRegister-ArgumentCompleter -Native -CommandName cordis -ScriptBlock {{\n  param($wordToComplete, $commandAst, $cursorPosition)\n  $commands = @(\n{cmds}  )\n  $rootFlags = @(\n{rflags}  )\n  $cmdOpts = @{{\n{cmd_opts}  }}\n  $cmdSubs = @{{\n{cmd_subs}  }}\n  $tokens = @($commandAst.CommandElements | ForEach-Object {{ $_.ToString() }})\n  $limit = if ($wordToComplete -ne '') {{ $tokens.Count - 1 }} else {{ $tokens.Count }}\n  $cmd = $null\n  $i = 1\n  while ($i -lt $limit) {{\n    $tok = $tokens[$i]\n    if ($tok -eq '-C' -or $tok -eq '--cwd') {{ $i += 2; continue }}\n    if ($tok -like '-C=*' -or $tok -like '--cwd=*' -or $tok.StartsWith('-')) {{ $i += 1; continue }}\n    $cmd = $tok; break\n  }}\n  if ($null -eq $cmd) {{\n    ($commands + $rootFlags) | Where-Object {{ $_.Name -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc) }}\n    return\n  }}\n  $opts = $cmdOpts[$cmd]\n  if ($null -eq $opts) {{ return }}\n  $prevIdx = if ($wordToComplete -ne '') {{ $tokens.Count - 2 }} else {{ $tokens.Count - 1 }}\n  if ($prevIdx -ge 1) {{\n    $prev = $tokens[$prevIdx]\n    $matched = $opts | Where-Object {{ $_.Name -eq $prev -and $_.Values.Count -gt 0 }} | Select-Object -First 1\n    if ($null -ne $matched) {{\n      $matched.Values | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n      return\n    }}\n  }}\n  $cands = @()\n  if ($cmdSubs.ContainsKey($cmd)) {{ $cands += $cmdSubs[$cmd] }}\n  $cands += $opts\n  $cands | Where-Object {{ $_.Name -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc) }}\n}}\n"
+        "# cordis PowerShell completion\nRegister-ArgumentCompleter -Native -CommandName cordis -ScriptBlock {{\n  param($wordToComplete, $commandAst, $cursorPosition)\n  $commands = @(\n{cmds}  )\n  $rootFlags = @(\n{rflags}  )\n  $cmdOpts = @{{\n{cmd_opts}  }}\n  $cmdSubs = @{{\n{cmd_subs}  }}\n  $tokens = @($commandAst.CommandElements | ForEach-Object {{ $_.ToString() }})\n  $limit = if ($wordToComplete -ne '') {{ $tokens.Count - 1 }} else {{ $tokens.Count }}\n  $prevIdx = if ($wordToComplete -ne '') {{ $tokens.Count - 2 }} else {{ $tokens.Count - 1 }}\n  if ($prevIdx -ge 1 -and $tokens[$prevIdx] -eq '--color') {{\n    @('auto', 'always', 'never') | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n    return\n  }}\n  $cmd = $null\n  $i = 1\n  while ($i -lt $limit) {{\n    $tok = $tokens[$i]\n    if ($tok -eq '-C' -or $tok -eq '--cwd' -or $tok -eq '--color') {{ $i += 2; continue }}\n    if ($tok -like '-C=*' -or $tok -like '--cwd=*' -or $tok -like '--color=*' -or $tok.StartsWith('-')) {{ $i += 1; continue }}\n    $cmd = $tok; break\n  }}\n  if ($null -eq $cmd) {{\n    ($commands + $rootFlags) | Where-Object {{ $_.Name -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc) }}\n    return\n  }}\n  $opts = $cmdOpts[$cmd]\n  if ($null -eq $opts) {{ return }}\n  if ($prevIdx -ge 1) {{\n    $prev = $tokens[$prevIdx]\n    $matched = $opts | Where-Object {{ $_.Name -eq $prev -and $_.Values.Count -gt 0 }} | Select-Object -First 1\n    if ($null -ne $matched) {{\n      $matched.Values | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n      return\n    }}\n  }}\n  $cands = @()\n  if ($cmdSubs.ContainsKey($cmd)) {{ $cands += $cmdSubs[$cmd] }}\n  $cands += $opts\n  $cands | Where-Object {{ $_.Name -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc) }}\n}}\n"
       )
     }
   }
@@ -559,27 +768,9 @@ mod runtime_actions {
     }
   }
 
-  struct CmdOptIndex {
-    by_long: HashMap<&'static str, &'static OptSpec>,
-    by_short: HashMap<char, &'static OptSpec>,
-  }
-  fn opt_index_for(spec: &'static CmdSpec) -> &'static CmdOptIndex {
-    static OPT_INDICES: LazyLock<HashMap<&'static str, CmdOptIndex>> = LazyLock::new(|| {
-      CMD_SPECS
-        .iter()
-        .map(|s| {
-          let (mut by_long, mut by_short) = (HashMap::with_capacity(s.options.len()), HashMap::with_capacity(s.options.len()));
-          for o in s.options {
-            by_long.entry(o.long).or_insert(o);
-            for ch in o.all_shorts() {
-              by_short.entry(ch).or_insert(o);
-            }
-          }
-          (s.name, CmdOptIndex { by_long, by_short })
-        })
-        .collect()
-    });
-    &OPT_INDICES[spec.name]
+  fn unknown_short_opt_msg(spec: &CmdSpec, ch: char) -> String {
+    let shorts: Vec<String> = spec.options.iter().flat_map(|o| o.all_shorts().map(|c| format!("-{c}"))).collect();
+    if shorts.is_empty() { format!("unknown option `-{ch}`") } else { format!("unknown option `-{ch}` (valid short options: {})", shorts.join(", ")) }
   }
 
   fn parse_for_spec(spec: &'static CmdSpec, args: &[String]) -> Result<Parsed, CliError> {
@@ -601,33 +792,36 @@ mod runtime_actions {
         let Some(&o) = idx.by_long.get(name) else {
           let ns: Vec<&str> = spec.options.iter().map(|o| o.long).collect();
           let h = find_closest_match(name, &ns).map_or_else(String::new, |m| format!(" (did you mean `--{m}`?)"));
-          return Err(syn(spec.name, format!("unknown option `--{name}`{h}")));
+          let valid: Vec<String> = ns.iter().map(|n| format!("--{n}")).collect();
+          return Err(syn(spec.name, format!("unknown option `--{name}`{h} (valid options: {})", valid.join(", "))));
         };
         (o, inl, format!("--{name}"))
       } else {
-        let mut chs = tok[1..].chars();
-        let Some(ch) = chs.next() else {
-          return Err(syn(spec.name, format!("unknown option `{tok}`")));
-        };
-        let &o = idx.by_short.get(&ch).ok_or_else(|| syn(spec.name, format!("unknown option `-{ch}`")))?;
-        let tail: String = chs.collect();
-        if matches!(o.kind, OptKind::Bool) {
-          p.flags.insert(o.long, true);
-          for e in tail.chars() {
-            let eo = idx.by_short.get(&e).copied().filter(|o| matches!(o.kind, OptKind::Bool)).ok_or_else(|| syn(spec.name, format!("unknown flag `-{e}`")))?;
-            p.flags.insert(eo.long, true);
+        // POSIX Utility Syntax Guideline 5 short-flag clustering:
+        // one or more boolean short flags followed by at most one value-taking short flag.
+        let body = &tok[1..];
+        let mut found_val: Option<(&'static OptSpec, Option<String>, String)> = None;
+        for (byte_pos, ch) in body.char_indices() {
+          let &o = idx.by_short.get(&ch).ok_or_else(|| syn(spec.name, unknown_short_opt_msg(spec, ch)))?;
+          if matches!(o.kind, OptKind::Bool) {
+            p.flags.insert(o.long, true);
+          } else {
+            let rem = &body[byte_pos + ch.len_utf8()..];
+            let inl = rem.strip_prefix('=').map(ToString::to_string).or_else(|| (!rem.is_empty()).then(|| rem.to_string()));
+            found_val = Some((o, inl, format!("-{ch}")));
+            break;
           }
+        }
+        let Some(val_opt) = found_val else {
           i += 1;
           continue;
-        }
-        let inl = tail.strip_prefix('=').map(ToString::to_string).or_else(|| (!tail.is_empty()).then_some(tail));
-        (o, inl, format!("-{ch}"))
+        };
+        val_opt
       };
       if matches!(opt.kind, OptKind::Bool) {
-        let b = match inline.as_deref().map(str::to_ascii_lowercase).as_deref() {
-          None | Some("true" | "1" | "yes") => true,
-          Some("false" | "0" | "no") => false,
-          _ => return Err(syn(spec.name, format!("invalid boolean for `{lbl}`"))),
+        let b = match inline.as_deref() {
+          None => true,
+          Some(raw) => parse_bool_val(spec.name, &lbl, raw)?,
         };
         p.flags.insert(opt.long, b);
         i += 1;
@@ -643,6 +837,9 @@ mod runtime_actions {
             v.clone()
           }
         };
+        if !opt.values.is_empty() && !opt.values.iter().any(|&allowed| allowed.eq_ignore_ascii_case(&v)) {
+          return Err(syn(spec.name, format_invalid_opt_value(&lbl, &v, opt.values)));
+        }
         p.vals.entry(opt.long).or_default().push(v);
       }
     }
@@ -736,7 +933,7 @@ mod runtime_actions {
     if let Some(lvl) = p.opt("log-level") {
       let l = lvl.to_ascii_lowercase();
       if !matches!(l.as_str(), "trace" | "debug" | "info" | "warn" | "error" | "silent") {
-        return Err(syn(cmd, format!("invalid log level `{lvl}`")));
+        return Err(syn(cmd, format_invalid_choice("invalid log level", lvl, LL.values, "")));
       }
       c.log_level = Some(l);
     }
@@ -744,7 +941,7 @@ mod runtime_actions {
       c.log_format = Some(match fmt.to_ascii_lowercase().as_str() {
         "pretty" | "text" => OutputFormat::Pretty,
         "json" => OutputFormat::Json,
-        _ => return Err(syn(cmd, format!("invalid log format `{fmt}`"))),
+        _ => return Err(syn(cmd, format_invalid_choice("invalid log format", fmt, LF.values, ""))),
       });
     }
     c.log_file = p.sopt("log-file").or(c.log_file);
@@ -769,7 +966,7 @@ mod runtime_actions {
         "minimal" | "strict" => WasmResourceProfile::Minimal,
         "standard" | "balanced" => WasmResourceProfile::Standard,
         "polyglot" | "permissive" => WasmResourceProfile::Polyglot,
-        _ => return Err(syn(cmd, format!("invalid wasm profile `{pr}`"))),
+        _ => return Err(syn(cmd, format_invalid_choice("invalid wasm profile", pr, WP.values, ""))),
       });
     }
     c.wasm_plugins = p.wasm(cmd, c.wasm_plugins)?;
@@ -798,8 +995,7 @@ mod runtime_actions {
     let tok = args[0].as_str();
     let Some(spec) = find_command(tok) else {
       let ns: Vec<&str> = CMD_SPECS[1..].iter().map(|c| c.name).collect();
-      let h = find_closest_match(tok, &ns).map_or_else(String::new, |m| format!(" (did you mean `{m}`?)"));
-      return Err(syn("", format!("unknown command `{tok}`{h}")));
+      return Err(syn("", format_invalid_choice("unknown command", tok, &ns, "")));
     };
     let p = parse_for_spec(spec, &args[1..])?;
     if p.fl("help") {
@@ -811,7 +1007,11 @@ mod runtime_actions {
     match c {
       "help" => {
         p.max_pos(c, 1)?;
-        show_command_help(p.pos.first().map_or("", String::as_str)).map(CliAction::Output).ok_or_else(|| syn(c, "unknown command"))
+        let target = p.pos.first().map_or("", String::as_str);
+        show_command_help(target).map(CliAction::Output).ok_or_else(|| {
+          let ns: Vec<&str> = CMD_SPECS[1..].iter().map(|s| s.name).collect();
+          syn(c, format_invalid_choice("unknown command", target, &ns, ""))
+        })
       }
       "init" | "new" => {
         p.max_pos(c, 1)?;
@@ -942,7 +1142,7 @@ mod runtime_actions {
         if let Some(sub) = p.pos.first()
           && sub != "export"
         {
-          return Err(syn(c, format!("unknown wit subcommand `{sub}`")));
+          return Err(syn(c, format_invalid_choice("unknown wit subcommand", sub, spec.subcommands, "")));
         }
         let (ver, _) = resolve_wit_contract(p.opt("version").unwrap_or(DEFAULT_WIT_VERSION)).map_err(|e| syn(c, e))?;
         Ok(CliAction::Wit { version: ver.into(), out_path: p.sopt("out") })
@@ -962,13 +1162,13 @@ mod runtime_actions {
           "compile" => ManifestAction::Compile { input_path: mp, out_path: p.sopt("out") },
           "inspect" => ManifestAction::Inspect { path: mp, json },
           "validate" => ManifestAction::Validate { path: mp, json },
-          o => return Err(syn(c, format!("unknown manifest subcommand `{o}`"))),
+          o => return Err(syn(c, format_invalid_choice("unknown manifest subcommand", o, spec.subcommands, ""))),
         }))
       }
       "completions" => {
         let sh = p.req(c, 0, "missing shell (expected: bash, zsh, fish, powershell)")?;
         p.max_pos(c, 1)?;
-        Ok(CliAction::Completions(Shell::parse(&sh).map_err(|e| syn(c, e))?))
+        Ok(CliAction::Completions(Shell::parse(&sh).map_err(|_| syn(c, format_invalid_choice("unsupported shell", &sh, spec.subcommands, "")))?))
       }
       _ => Ok(CliAction::None),
     }

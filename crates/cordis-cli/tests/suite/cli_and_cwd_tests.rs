@@ -49,10 +49,14 @@ fn extract_global_cwd_handles_forms_chaining_passthrough_and_errors() {
   assert_eq!(d, None);
   assert_eq!(rest, sv(&["--", "-C", "/nope"]));
 
-  // Subcommand-local flags after subcommand are untouched
+  // Trailing -C/--cwd after subcommand is extracted, while flag values are untouched
   let (d, rest) = extract_global_cwd(&sv(&["run", "-C", "foo"])).unwrap();
+  assert_eq!(d, Some(PathBuf::from("foo")));
+  assert_eq!(rest, sv(&["run"]));
+
+  let (d, rest) = extract_global_cwd(&sv(&["run", "--log-file", "-C", "app.yml"])).unwrap();
   assert_eq!(d, None);
-  assert_eq!(rest, sv(&["run", "-C", "foo"]));
+  assert_eq!(rest, sv(&["run", "--log-file", "-C", "app.yml"]));
 
   // Missing or empty path is a syntax error
   assert!(matches!(extract_global_cwd(&sv(&["-C"])), Err(CliError::Syntax(_))));
@@ -448,4 +452,269 @@ fn cli_docs_match_cmd_specs_and_relative_links_exist() {
       }
     }
   }
+}
+
+#[test]
+fn global_quiet_color_and_trailing_cwd_extraction_help_and_completions() {
+  use cordis_cli::{ColorChoice, extract_global_options, format_error_with_color};
+
+  // 1. Help and completions advertise -q/--quiet and --color <auto|always|never>.
+  let root_help = show_command_list();
+  assert!(root_help.contains("-q, --quiet"), "root help missing -q/--quiet:\n{root_help}");
+  assert!(root_help.contains("--color <when>"), "root help missing --color:\n{root_help}");
+  assert!(root_help.contains("[possible values: auto, always, never]"), "root help missing color values:\n{root_help}");
+
+  for sh in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
+    let comp = generate_completions(sh);
+    assert!(comp.contains("quiet"), "missing quiet in {sh} completions");
+    assert!(comp.contains("-q") || comp.contains("-s q"), "missing -q in {sh} completions");
+    assert!(comp.contains("color"), "missing color in {sh} completions");
+    assert!(comp.contains("auto") && comp.contains("always") && comp.contains("never"), "missing color values in {sh} completions");
+  }
+
+  // 2. Global flags work before AND after subcommands, stopping at `--`.
+  let (g, rest) = extract_global_options(&sv(&["check", "app.yml", "-C", "/tmp/proj", "-q", "--color", "always"])).unwrap();
+  assert_eq!(g.cwd, Some(PathBuf::from("/tmp/proj")));
+  assert!(g.quiet);
+  assert_eq!(g.color, ColorChoice::Always);
+  assert_eq!(rest, sv(&["check", "app.yml"]));
+
+  let (g, rest) = extract_global_options(&sv(&["--color=never", "--quiet", "run", "a.yml", "--", "-C", "/nope", "-q", "--color", "always"])).unwrap();
+  assert_eq!(g.cwd, None);
+  assert!(g.quiet);
+  assert_eq!(g.color, ColorChoice::Never);
+  assert_eq!(rest, sv(&["run", "a.yml", "--", "-C", "/nope", "-q", "--color", "always"]));
+
+  // 3. Subcommand value-taking flags protect their arguments from being misread as global flags.
+  let (g, rest) = extract_global_options(&sv(&["build", "-p", "-q", "--plugin", "-C", "-m", "--color", "-pquick"])).unwrap();
+  assert_eq!(g.cwd, None);
+  assert!(!g.quiet);
+  assert_eq!(g.color, ColorChoice::Auto);
+  assert_eq!(rest, sv(&["build", "-p", "-q", "--plugin", "-C", "-m", "--color", "-pquick"]));
+
+  // 4. Short-flag clusters with `q` and `C` extract globals cleanly.
+  let (g, rest) = extract_global_options(&sv(&["-qv"])).unwrap();
+  assert!(g.quiet);
+  assert_eq!(rest, sv(&["-v"]));
+
+  let (g, rest) = extract_global_options(&sv(&["init", "-yq", "-C", "/tmp/init-dir"])).unwrap();
+  assert!(g.quiet);
+  assert_eq!(g.cwd, Some(PathBuf::from("/tmp/init-dir")));
+  assert_eq!(rest, sv(&["init", "-y"]));
+
+  // 5. Invalid --color value reports allowed choices and suggestion.
+  let err = extract_global_options(&sv(&["check", "--color", "alwayz"])).unwrap_err().to_string();
+  assert!(err.contains("auto, always, never"), "missing allowed choices: {err}");
+  assert!(err.contains("Did you mean 'always'?"), "missing suggestion: {err}");
+
+  // 6. ColorChoice + NO_COLOR precedence matrix.
+  assert!(ColorChoice::Auto.use_color(true, None));
+  assert!(ColorChoice::Auto.use_color(true, Some("")));
+  assert!(!ColorChoice::Auto.use_color(true, Some("1")));
+  assert!(!ColorChoice::Auto.use_color(false, None));
+  assert!(ColorChoice::Always.use_color(false, Some("1")));
+  assert!(!ColorChoice::Never.use_color(true, None));
+
+  // 7. Colored vs plain error formatting.
+  let colored = format_error_with_color("check", "bad flag", true);
+  let plain = format_error_with_color("check", "bad flag", false);
+  assert!(colored.contains("\x1b[1;31m"), "expected ANSI escape in colored error: {colored:?}");
+  assert!(!plain.contains("\x1b["), "unexpected ANSI escape in plain error: {plain:?}");
+}
+
+#[test]
+fn optspec_values_validation_typo_suggestions_and_short_flag_clustering() {
+  // 1. OptSpec.values validation with allowed choices + Did you mean suggestions.
+  let cases: &[(&[&str], &str, &str)] = &[
+    (&["run", "--log-level", "inf"], "trace, debug, info, warn, error, silent", "Did you mean 'info'?"),
+    (&["run", "--log-format", "jsn"], "pretty, json", "Did you mean 'json'?"),
+    (&["run", "--wasm-profile", "minmal"], "minimal, standard, polyglot", "Did you mean 'minimal'?"),
+    (&["config", "--format", "jsn"], "yaml, json, postcard", "Did you mean 'json'?"),
+    (&["info", "--graph", "mermid"], "dot, mermaid, postcard", "Did you mean 'mermaid'?"),
+    (&["schema", "--service", "servr"], "server, http, env, template, wasm-manifest", "Did you mean 'server'?"),
+    (&["new", "demo", "--template", "wasm-plugn"], "rust-app, wasm-plugin", "Did you mean 'wasm-plugin'?"),
+    (&["build", "--world", "plugn"], "plugin", "Did you mean 'plugin'?"),
+    (&["--color", "nevr"], "auto, always, never", "Did you mean 'never'?"),
+  ];
+  for &(args, expected_choices, expected_hint) in cases {
+    let err = parse_args(&sv(args), WorkerConfig::default()).expect_err(&format!("expected error for {args:?}"));
+    let msg = err.to_string();
+    assert!(msg.contains(expected_choices), "missing choices `{expected_choices}` for {args:?}, got: {msg}");
+    assert!(msg.contains(expected_hint), "missing hint `{expected_hint}` for {args:?}, got: {msg}");
+  }
+
+  // 2. help, wit, manifest, completions, and unknown command/flag error paths.
+  let sub_cases: &[(&[&str], &str, &str)] = &[
+    (&["chek"], "check", "Did you mean 'check'?"),
+    (&["help", "chek"], "check", "Did you mean 'check'?"),
+    (&["wit", "exprt"], "export", "Did you mean 'export'?"),
+    (&["manifest", "valdate", "m.json"], "compile, inspect, validate", "Did you mean 'validate'?"),
+    (&["completions", "bsh"], "bash, zsh, fish, powershell", "Did you mean 'bash'?"),
+    (&["check", "--jso"], "--json", "did you mean `--json`?"),
+  ];
+  for &(args, expected_choices, expected_hint) in sub_cases {
+    let err = parse_args(&sv(args), WorkerConfig::default()).expect_err(&format!("expected error for {args:?}"));
+    let msg = err.to_string();
+    assert!(msg.contains(expected_choices), "missing choices `{expected_choices}` for {args:?}, got: {msg}");
+    assert!(msg.contains(expected_hint), "missing hint `{expected_hint}` for {args:?}, got: {msg}");
+  }
+
+  // 3. POSIX Utility Syntax Guideline 5 short-flag clustering.
+  match parse_args(&sv(&["-qv"]), WorkerConfig::default()).expect("parse -qv") {
+    CliAction::Output(out) => assert!(out.contains(cordis_cli::CORDIS_VERSION), "got: {out}"),
+    other => panic!("expected Output for -qv, got {other:?}"),
+  }
+  match parse_args(&sv(&["new", "demo", "-yt", "wasm-plugin"]), WorkerConfig::default()).expect("parse -yt wasm-plugin") {
+    CliAction::New(o) => {
+      assert!(o.yes);
+      assert_eq!(o.template.as_deref(), Some("wasm-plugin"));
+    }
+    other => panic!("expected New, got {other:?}"),
+  }
+  match parse_args(&sv(&["new", "demo", "-yt=wasm-plugin"]), WorkerConfig::default()).expect("parse -yt=wasm-plugin") {
+    CliAction::New(o) => {
+      assert!(o.yes);
+      assert_eq!(o.template.as_deref(), Some("wasm-plugin"));
+    }
+    other => panic!("expected New, got {other:?}"),
+  }
+  match parse_args(&sv(&["new", "demo", "-fytwasm-plugin"]), WorkerConfig::default()).expect("parse -fytwasm-plugin") {
+    CliAction::New(o) => {
+      assert!(o.force);
+      assert!(o.yes);
+      assert_eq!(o.template.as_deref(), Some("wasm-plugin"));
+    }
+    other => panic!("expected New, got {other:?}"),
+  }
+  match parse_args(&sv(&["keygen", "-fs", "my.sk"]), WorkerConfig::default()).expect("parse -fs my.sk") {
+    CliAction::Keygen(o) => {
+      assert!(o.force);
+      assert_eq!(o.out_secret, "my.sk");
+    }
+    other => panic!("expected Keygen, got {other:?}"),
+  }
+  let bad_cluster_val = parse_args(&sv(&["new", "demo", "-yt", "wasm-plugn"]), WorkerConfig::default()).unwrap_err().to_string();
+  assert!(bad_cluster_val.contains("rust-app, wasm-plugin"), "got: {bad_cluster_val}");
+  assert!(bad_cluster_val.contains("Did you mean 'wasm-plugin'?"), "got: {bad_cluster_val}");
+  assert!(parse_args(&sv(&["new", "demo", "-yt"]), WorkerConfig::default()).is_err());
+}
+
+#[cfg(feature = "builder")]
+#[test]
+fn subprocess_quiet_color_no_color_and_trailing_cwd() {
+  let bin = env!("CARGO_BIN_EXE_cordis");
+  let dir = TempDir::new("cli-globals");
+  std::fs::write(dir.path().join("cordis.yml"), "plugins: []\n").unwrap();
+
+  // 1. Trailing -C after subcommand works.
+  let trailing = Command::new(bin).args(["check", "-C", dir.path().to_str().unwrap()]).output().unwrap();
+  assert!(trailing.status.success(), "stderr: {}", String::from_utf8_lossy(&trailing.stderr));
+  assert!(String::from_utf8_lossy(&trailing.stdout).contains("OK:"));
+
+  // 2. --quiet / -q suppresses routine output on check and build, while keeping errors visible.
+  let q_check = Command::new(bin).args(["check", "-q", "-C", dir.path().to_str().unwrap()]).output().unwrap();
+  assert!(q_check.status.success());
+  assert!(String::from_utf8_lossy(&q_check.stdout).trim().is_empty(), "expected empty stdout with -q, got: {}", String::from_utf8_lossy(&q_check.stdout));
+
+  let q_build = Command::new(bin).args(["build", "--quiet", "--cwd", dir.path().to_str().unwrap()]).output().unwrap();
+  assert!(q_build.status.success());
+  assert!(String::from_utf8_lossy(&q_build.stdout).trim().is_empty(), "expected empty stdout with build --quiet, got: {}", String::from_utf8_lossy(&q_build.stdout));
+
+  let q_err = Command::new(bin).args(["check", "-q", dir.path().join("missing.yml").to_str().unwrap()]).output().unwrap();
+  assert_eq!(q_err.status.code(), Some(1));
+  assert!(!String::from_utf8_lossy(&q_err.stderr).trim().is_empty(), "errors must remain visible under --quiet");
+
+  // 3. --color always overrides NO_COLOR=1 and piped stdio; --color never and NO_COLOR=1 suppress ANSI.
+  let c_always = Command::new(bin).env("NO_COLOR", "1").args(["check", "--color", "always", "-C", dir.path().to_str().unwrap()]).output().unwrap();
+  assert!(c_always.status.success());
+  assert!(String::from_utf8_lossy(&c_always.stdout).contains("\x1b["), "expected ANSI with --color always: {:?}", String::from_utf8_lossy(&c_always.stdout));
+
+  let c_err_always = Command::new(bin).env("NO_COLOR", "1").args(["--color", "always", "--unknown-flag"]).output().unwrap();
+  assert_eq!(c_err_always.status.code(), Some(2));
+  assert!(String::from_utf8_lossy(&c_err_always.stderr).contains("\x1b[1;31m"), "expected colored error: {:?}", String::from_utf8_lossy(&c_err_always.stderr));
+
+  let c_never = Command::new(bin).args(["check", "--color", "never", "-C", dir.path().to_str().unwrap()]).output().unwrap();
+  assert!(c_never.status.success());
+  assert!(!String::from_utf8_lossy(&c_never.stdout).contains("\x1b["), "unexpected ANSI with --color never");
+
+  let c_auto_nocolor = Command::new(bin).env("NO_COLOR", "1").args(["check", "--color", "auto", "-C", dir.path().to_str().unwrap()]).output().unwrap();
+  assert!(c_auto_nocolor.status.success());
+  assert!(!String::from_utf8_lossy(&c_auto_nocolor.stdout).contains("\x1b["), "unexpected ANSI with NO_COLOR=1");
+
+  // 4. Build summary quiet/color formatting helper preserves failures under quiet.
+  use cordis_cli::builder::{BuildError, BuildSummary, PluginBuildOutcome, PluginBuildSuccess, format_build_summary_lines};
+  let sum = BuildSummary {
+    outcomes: vec![
+      PluginBuildOutcome::Success(PluginBuildSuccess { id: "alpha".into(), output_path: PathBuf::from("dist/alpha.wasm"), bytes: 128, duration_ms: 12, signed: false }),
+      PluginBuildOutcome::Failed { id: "beta".into(), error: BuildError::Message("compile failed".into()) },
+    ],
+  };
+  let (q_out, q_err_lines) = format_build_summary_lines(&sum, true, false, false);
+  assert!(q_out.is_empty(), "quiet must suppress success lines: {q_out:?}");
+  assert_eq!(q_err_lines.len(), 1);
+  assert!(q_err_lines[0].contains("Failed to build beta: compile failed"));
+  let (c_out_lines, c_err_lines) = format_build_summary_lines(&sum, false, true, true);
+  assert!(c_out_lines[0].contains("\x1b[32mBuilt\x1b[0m"));
+  assert!(c_err_lines[0].contains("\x1b[1;31mFailed to build beta:\x1b[0m"));
+}
+
+#[cfg(feature = "builder")]
+#[tokio::test]
+async fn dev_watch_overflow_triggers_config_reload_and_refreshes_specs() {
+  use std::collections::BTreeMap;
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicBool, Ordering};
+  use std::time::Duration;
+
+  use cordis_cli::EnvLoadOptions;
+  use cordis_cli::builder::{BuildRunOptions, DevWatchEvent, reload_dev_specs_on_watch_batch};
+  use cordis_cli::runtime::worker::WatchDebouncer;
+  use cordis_cli::runtime::worker::debouncer::next_debounced_batch;
+  use tokio::sync::mpsc;
+
+  let dir = TempDir::new("dev-overflow-reload");
+  let plug_a = dir.path().join("plug-a");
+  let plug_b = dir.path().join("plug-b");
+  std::fs::create_dir_all(&plug_a).unwrap();
+  std::fs::create_dir_all(&plug_b).unwrap();
+
+  let cfg = dir.path().join("cordis.yml");
+  std::fs::write(&cfg, "plugins:\n  - id: plug-a\n    name: ./dist/plug-a.wasm\n    source: ./plug-a\n    build: [\"sh\", \"-c\", \"true\"]\n").unwrap();
+
+  let env_opts = EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() };
+  let env_map = BTreeMap::new();
+  let build_opts = BuildRunOptions::default();
+
+  // 1. Without overflow or ConfigReload, reload_dev_specs_on_watch_batch is a no-op.
+  let no_reload = reload_dev_specs_on_watch_batch(&[DevWatchEvent::Plugin(0)], false, cfg.to_str().unwrap(), &build_opts, &env_opts, &env_map, &[], &[]).await;
+  assert!(no_reload.is_none(), "plugin-only non-overflow batch should not reload config");
+
+  // 2. Update cordis.yml to add plug-b, then simulate bounded watch channel overflow dropping ConfigReload.
+  std::fs::write(
+    &cfg,
+    "plugins:\n  - id: plug-a\n    name: ./dist/plug-a.wasm\n    source: ./plug-a\n    build: [\"sh\", \"-c\", \"true\"]\n  - id: plug-b\n    name: ./dist/plug-b.wasm\n    source: ./plug-b\n    build: [\"sh\", \"-c\", \"true\"]\n",
+  )
+  .unwrap();
+
+  let (tx, mut rx) = mpsc::channel::<DevWatchEvent>(1);
+  let overflow = Arc::new(AtomicBool::new(false));
+  tx.try_send(DevWatchEvent::Plugin(0)).unwrap();
+  // Channel is full -> ConfigReload is dropped and overflow flag is set (exact watcher callback behavior).
+  if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(DevWatchEvent::ConfigReload) {
+    overflow.store(true, Ordering::Release);
+  }
+  assert!(overflow.load(Ordering::Acquire), "expected overflow flag to be set");
+
+  let mut deb = WatchDebouncer::with_limits(Duration::from_millis(10), Duration::from_millis(40), 4);
+  let batch = next_debounced_batch(&mut rx, &overflow, &mut deb).await.expect("debounced batch");
+  assert!(batch.overflowed, "batch must record channel overflow");
+  assert!(!batch.items.contains(&DevWatchEvent::ConfigReload), "ConfigReload was dropped by full channel");
+
+  // 3. Overflow triggers reload_dev_specs and discovers the newly added plug-b spec.
+  let reloaded = reload_dev_specs_on_watch_batch(&batch.items, batch.overflowed, cfg.to_str().unwrap(), &build_opts, &env_opts, &env_map, &[], &[])
+    .await
+    .expect("overflowed batch must trigger config reload")
+    .expect("reloaded specs");
+  let ids: Vec<&str> = reloaded.iter().map(|s| s.id.as_str()).collect();
+  assert_eq!(ids, vec!["plug-a", "plug-b"], "overflow reload must refresh plugin build specs");
 }

@@ -24,7 +24,7 @@ mod build_impl {
   #[cfg(feature = "hmr")]
   use crate::builder::hmr::{HmrConfig, HmrHttpControl, HmrServerHandle, ReloadError, ReloadErrorPhase, ReloadEvent, WasmHmr};
   use crate::cli::env::loader::{CliEnvResult, load_cli_env_for_config_with_process_env};
-  use crate::cli::{BuildOptions, DevOptions};
+  use crate::cli::{BuildOptions, CliOutputOptions, DevOptions};
   pub use crate::runtime::config::{BuildRunOptions, DEFAULT_IGNORED_WATCH_DIRS};
   use crate::runtime::config::{extract_plugin_builds, validate_secret_key_permissions};
   use crate::runtime::diagnostics::integrity::{load_secret_key, load_trust_store_from_paths};
@@ -41,7 +41,7 @@ mod build_impl {
 
   type Result<T> = std::result::Result<T, BuildError>;
   pub use crate::builder_core::{
-    BuildError, BuildSummary, PluginBuildOutcome, ResolvedPluginBuild, atomic_write_wasm, build_all_plugins_with_signing_and_env, build_single_plugin_with_signing,
+    BuildError, BuildSummary, PluginBuildOutcome, PluginBuildSuccess, ResolvedPluginBuild, atomic_write_wasm, build_all_plugins_with_signing_and_env, build_single_plugin_with_signing,
     build_single_plugin_with_signing_and_env, detect_plugin_toolchain, is_allowed_preset_compiler, matches_source_watch_path_with_filters, preset_build_steps, resolve_plugin_builds,
     resolve_plugin_toolchain, try_source_watch_filter, validate_polyglot_plugin_source, validate_rust_plugin_source,
   };
@@ -102,18 +102,43 @@ mod build_impl {
   }
 
   #[cfg(feature = "hmr")]
-  fn log_hmr_reload_events(events: &[ReloadEvent]) {
+  fn log_hmr_reload_events(events: &[ReloadEvent], output: CliOutputOptions) {
+    let (c_out, c_err) = (output.color.should_color_stdout(), output.color.should_color_stderr());
     for (is_err, line) in events.iter().filter_map(format_hmr_reload_event) {
-      if is_err { eprintln!("{line}") } else { println!("{line}") }
+      if is_err {
+        if c_err { eprintln!("\x1b[1;31m{line}\x1b[0m") } else { eprintln!("{line}") }
+      } else if !output.quiet {
+        if c_out { println!("\x1b[32m{line}\x1b[0m") } else { println!("{line}") }
+      }
     }
   }
 
-  fn print_build_summary(sum: &BuildSummary) {
+  #[doc(hidden)]
+  pub fn format_build_summary_lines(sum: &BuildSummary, quiet: bool, color_stdout: bool, color_stderr: bool) -> (Vec<String>, Vec<String>) {
+    let (mut stdout_lines, mut stderr_lines) = (Vec::new(), Vec::new());
     for o in &sum.outcomes {
       match o {
-        PluginBuildOutcome::Success(s) => println!("Built {} -> {} ({} bytes, {}ms{})", s.id, s.output_path.display(), s.bytes, s.duration_ms, if s.signed { ", signed" } else { "" }),
-        PluginBuildOutcome::Failed { id, error } => eprintln!("Failed to build {id}: {error}"),
+        PluginBuildOutcome::Success(s) if !quiet => {
+          let label = if color_stdout { "\x1b[32mBuilt\x1b[0m" } else { "Built" };
+          stdout_lines.push(format!("{label} {} -> {} ({} bytes, {}ms{})", s.id, s.output_path.display(), s.bytes, s.duration_ms, if s.signed { ", signed" } else { "" }));
+        }
+        PluginBuildOutcome::Success(_) => {}
+        PluginBuildOutcome::Failed { id, error } => {
+          let label = if color_stderr { format!("\x1b[1;31mFailed to build {id}:\x1b[0m") } else { format!("Failed to build {id}:") };
+          stderr_lines.push(format!("{label} {error}"));
+        }
       }
+    }
+    (stdout_lines, stderr_lines)
+  }
+
+  fn print_build_summary_with_output(sum: &BuildSummary, output: CliOutputOptions) {
+    let (stdout_lines, stderr_lines) = format_build_summary_lines(sum, output.quiet, output.color.should_color_stdout(), output.color.should_color_stderr());
+    for line in stdout_lines {
+      println!("{line}");
+    }
+    for line in stderr_lines {
+      eprintln!("{line}");
     }
   }
 
@@ -168,6 +193,10 @@ mod build_impl {
   }
 
   pub async fn run_build_with_cli_env(opts: &BuildOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)]) -> Result<i32> {
+    run_build_with_cli_env_and_output(opts, env, env_prefix, config_overrides, CliOutputOptions::default()).await
+  }
+
+  pub async fn run_build_with_cli_env_and_output(opts: &BuildOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)], output: CliOutputOptions) -> Result<i32> {
     let (path, build_opts, env_owned, prefix_owned, overrides_owned) = (opts.path.clone(), opts.build.clone(), env.clone(), env_prefix.map(str::to_owned), config_overrides.to_vec());
     let (mut specs, key) =
       tokio::task::spawn_blocking(move || prepare_builds(&path, &build_opts, &env_owned, prefix_owned.as_deref(), &overrides_owned)).await.map_err(|e| bctx("prepare builds task failed", e))??;
@@ -177,24 +206,28 @@ mod build_impl {
     }
     if specs.is_empty() {
       if opts.json {
-        println!("{}", format_build_summary_json(&BuildSummary::default())?)
-      } else {
-        println!("No plugin builds configured in {}", opts.path)
+        println!("{}", format_build_summary_json(&BuildSummary::default())?);
+      } else if !output.quiet {
+        println!("No plugin builds configured in {}", opts.path);
       }
       return Ok(0);
     }
     let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key, Some(env.loaded.env.as_map())).await;
     if opts.json {
-      println!("{}", format_build_summary_json(&sum)?)
+      println!("{}", format_build_summary_json(&sum)?);
     } else {
-      print_build_summary(&sum)
+      print_build_summary_with_output(&sum, output);
     }
     Ok(i32::from(!sum.all_succeeded()))
   }
 
   pub async fn run_dev_with_cli_env(opts: DevOptions, env: &CliEnvResult) -> Result<i32> {
+    run_dev_with_cli_env_and_output(opts, env, CliOutputOptions::default()).await
+  }
+
+  pub async fn run_dev_with_cli_env_and_output(opts: DevOptions, env: &CliEnvResult, output: CliOutputOptions) -> Result<i32> {
     let mut signals = crate::runtime::worker::supervisor::ShutdownSignals::new().map_err(|e| bctx("register shutdown signals", e))?;
-    run_dev_with_shutdown_and_cli_env(opts, env, async move {
+    run_dev_with_shutdown_and_cli_env_and_output(opts, env, output, async move {
       let _ = signals.recv().await;
     })
     .await
@@ -238,8 +271,9 @@ mod build_impl {
     }
   }
 
+  #[doc(hidden)]
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-  enum DevWatchEvent {
+  pub enum DevWatchEvent {
     Plugin(usize),
     ConfigReload,
   }
@@ -259,8 +293,34 @@ mod build_impl {
       && a.world == b.world
   }
 
+  fn diff_plugin_specs(prev: &[ResolvedPluginBuild], next: &[ResolvedPluginBuild]) -> (bool, Vec<ResolvedPluginBuild>) {
+    let changed: Vec<ResolvedPluginBuild> = next.iter().filter(|ns| !prev.iter().any(|ps| plugin_build_eq(ps, ns))).cloned().collect();
+    (prev.len() != next.len() || !changed.is_empty(), changed)
+  }
+
+  #[doc(hidden)]
+  #[allow(clippy::too_many_arguments)]
+  pub async fn reload_dev_specs_on_watch_batch(
+    batch_items: &[DevWatchEvent], overflowed: bool, config_path: &str, build_opts: &BuildRunOptions, env_opts: &crate::runtime::config::EnvLoadOptions, env_map: &BTreeMap<String, String>,
+    config_overrides: &[(String, String)], plugins_filter: &[String],
+  ) -> Option<Result<Vec<ResolvedPluginBuild>>> {
+    if !overflowed && !batch_items.contains(&DevWatchEvent::ConfigReload) {
+      return None;
+    }
+    let (cp, bo, eo, em, ov, pl) = (config_path.to_owned(), build_opts.clone(), env_opts.clone(), env_map.clone(), config_overrides.to_vec(), plugins_filter.to_vec());
+    Some(tokio::task::spawn_blocking(move || reload_dev_specs(&cp, &bo, &eo, &em, &ov, &pl)).await.map_err(|e| bctx("reload dev specs task failed", e)).and_then(|r| r))
+  }
+
   pub fn format_dev_readiness_banner(mode: &str, config_path: &str, hmr_status: &str, watched_plugins: usize) -> String {
     format!("cordis dev ready (mode={mode}, config={config_path}, hmr={hmr_status}, watched_plugins={watched_plugins})")
+  }
+
+  fn format_dev_readiness_banner_with_color(mode: &str, config_path: &str, hmr_status: &str, watched_plugins: usize, use_color: bool) -> String {
+    if use_color {
+      format!("\x1b[32mcordis dev ready\x1b[0m (mode={mode}, config={config_path}, hmr={hmr_status}, watched_plugins={watched_plugins})")
+    } else {
+      format_dev_readiness_banner(mode, config_path, hmr_status, watched_plugins)
+    }
   }
 
   async fn spawn_plugin_watchers(fs: &Fs, specs: &[ResolvedPluginBuild], fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>) -> Result<WatchHandles> {
@@ -346,10 +406,17 @@ mod build_impl {
     Ok(specs)
   }
 
-  pub async fn run_dev_with_shutdown_and_cli_env(mut opts: DevOptions, env: &CliEnvResult, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
+  pub async fn run_dev_with_shutdown_and_cli_env(opts: DevOptions, env: &CliEnvResult, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
+    run_dev_with_shutdown_and_cli_env_and_output(opts, env, CliOutputOptions::default(), shutdown).await
+  }
+
+  pub async fn run_dev_with_shutdown_and_cli_env_and_output(mut opts: DevOptions, env: &CliEnvResult, output: CliOutputOptions, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
     #[cfg(not(feature = "hmr"))]
     if opts.hmr_port_explicit {
       return Err(bmsg(format!("`--hmr-port {}` requires the `hmr` feature, which is not enabled in this build; rebuild with `--features hmr` or `--features full-services`", opts.hmr_port)));
+    }
+    if output.quiet && opts.config.log_level.is_none() {
+      opts.config.log_level = Some("error".to_owned());
     }
     opts.config.mode = opts.config.mode.or_else(|| Some(env.mode.clone()));
     let (mut specs, mut key) = {
@@ -393,7 +460,7 @@ mod build_impl {
     tokio::pin!(shutdown);
     if !opts.skip_build && !specs.is_empty() {
       let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key.clone(), Some(env_map)).await;
-      print_build_summary(&sum);
+      print_build_summary_with_output(&sum, output);
       if !sum.all_succeeded() {
         let mut failed: HashSet<usize> = sum.outcomes.iter().enumerate().filter_map(|(i, o)| matches!(o, PluginBuildOutcome::Failed { .. }).then_some(i)).collect();
         eprintln!("cordis dev: initial build failed; watching for source changes before booting runtime...");
@@ -403,26 +470,30 @@ mod build_impl {
             () = &mut shutdown => return Ok(1),
             b = next_debounced_batch(&mut rx, &overflow, &mut deb) => match b { Some(b) => b, None => return Ok(1) }
           };
+          let overflowed = batch.overflowed || overflow.swap(false, Ordering::AcqRel);
           let mut reloaded_cfg = false;
-          if batch.items.contains(&DevWatchEvent::ConfigReload) {
-            let (cp, bo, eo, em_owned, ov, pl) = (opts.config.path.clone(), opts.build.clone(), opts.config.env.clone(), env_map.clone(), opts.config.config_overrides.clone(), opts.plugins.clone());
-            match tokio::task::spawn_blocking(move || reload_dev_specs(&cp, &bo, &eo, &em_owned, &ov, &pl)).await {
-              Ok(Ok(new_specs)) => {
-                if let Ok(new_ws) = spawn_plugin_watchers(&fs, &new_specs, fs_debounce_ms, &tx, &overflow).await {
-                  specs = new_specs;
-                  plugin_ws = new_ws;
-                  failed = (0..specs.len()).collect();
-                  reloaded_cfg = true;
-                  if specs.is_empty() {
-                    break;
+          if let Some(res) = reload_dev_specs_on_watch_batch(&batch.items, overflowed, &opts.config.path, &opts.build, &opts.config.env, env_map, &opts.config.config_overrides, &opts.plugins).await {
+            match res {
+              Ok(new_specs) => {
+                let (specs_changed, _) = diff_plugin_specs(&specs, &new_specs);
+                if specs_changed {
+                  if let Ok(new_ws) = spawn_plugin_watchers(&fs, &new_specs, fs_debounce_ms, &tx, &overflow).await {
+                    specs = new_specs;
+                    plugin_ws = new_ws;
+                    failed = (0..specs.len()).collect();
+                    reloaded_cfg = true;
+                    if specs.is_empty() {
+                      break;
+                    }
                   }
+                } else if specs.is_empty() {
+                  break;
                 }
               }
-              Ok(Err(e)) => eprintln!("cordis dev: failed to reload build specs from {}: {e}", opts.config.path),
               Err(e) => eprintln!("cordis dev: failed to reload build specs from {}: {e}", opts.config.path),
             }
           }
-          let mut indices: Vec<usize> = if reloaded_cfg || batch.overflowed || overflow.swap(false, Ordering::AcqRel) {
+          let mut indices: Vec<usize> = if reloaded_cfg || overflowed {
             (0..specs.len()).collect()
           } else {
             let mut v: Vec<usize> = batch
@@ -444,7 +515,7 @@ mod build_impl {
           }
           let rebuild: Vec<_> = indices.iter().map(|&i| specs[i].clone()).collect();
           let rsum = build_all_plugins_with_signing_and_env(&rebuild, opts.build.jobs, key.clone(), Some(env_map)).await;
-          print_build_summary(&rsum);
+          print_build_summary_with_output(&rsum, output);
           for (&idx, o) in indices.iter().zip(rsum.outcomes.iter()) {
             if matches!(o, PluginBuildOutcome::Success(_)) {
               failed.remove(&idx);
@@ -493,7 +564,9 @@ mod build_impl {
           return Err(e);
         }
       };
-      println!("HMR server listening on http://{}", srv.addr());
+      if !output.quiet {
+        println!("HMR server listening on http://{}", srv.addr());
+      }
       Some(srv)
     } else {
       None
@@ -513,7 +586,9 @@ mod build_impl {
       }
     };
     let active_mode = opts.config.mode.as_deref().unwrap_or(&env.mode);
-    println!("{}", format_dev_readiness_banner(active_mode, &opts.config.path, &hmr_status, specs.len()));
+    if !output.quiet {
+      println!("{}", format_dev_readiness_banner_with_color(active_mode, &opts.config.path, &hmr_status, specs.len(), output.color.should_color_stdout()));
+    }
     let initial_len = specs.len().max(1);
     let bg_state = Arc::new(std::sync::Mutex::new((specs, plugin_ws)));
     let (kc, jobs, live_env) = (key, opts.build.jobs, rt.live_env());
@@ -534,18 +609,13 @@ mod build_impl {
         let (hmr_bg, include_bg) = (hmr_bg.clone(), include_bg.clone());
         async move {
           let mut dirty: Vec<ResolvedPluginBuild> = Vec::new();
-          let has_cfg_reload = batch.items.contains(&DevWatchEvent::ConfigReload);
-          if has_cfg_reload {
-            let env_snap = live_env.snapshot();
-            let (cp, bo, eo, ov, pl) = (cfg_path_bg.clone(), build_opts_bg.clone(), env_opts_bg.clone(), overrides_bg.clone(), plugins_bg.clone());
-            match tokio::task::spawn_blocking(move || reload_dev_specs(&cp, &bo, &eo, env_snap.as_ref(), &ov, &pl)).await {
-              Ok(Ok(new_specs)) => {
+          let overflowed = batch.overflowed || ov_bg.swap(false, Ordering::AcqRel);
+          if let Some(res) = reload_dev_specs_on_watch_batch(&batch.items, overflowed, &cfg_path_bg, &build_opts_bg, &env_opts_bg, live_env.snapshot().as_ref(), &overrides_bg, &plugins_bg).await {
+            match res {
+              Ok(new_specs) => {
                 let (specs_changed, changed) = {
                   let guard = bg_state.lock().unwrap_or_else(|e| e.into_inner());
-                  let prev_specs = &guard.0;
-                  let changed: Vec<ResolvedPluginBuild> = new_specs.iter().filter(|ns| !prev_specs.iter().any(|ps| plugin_build_eq(ps, ns))).cloned().collect();
-                  let same_len = prev_specs.len() == new_specs.len();
-                  (!same_len || !changed.is_empty(), changed)
+                  diff_plugin_specs(&guard.0, &new_specs)
                 };
                 let changed_specs = if specs_changed {
                   match spawn_plugin_watchers(&fs_bg, &new_specs, fs_debounce_ms, &tx_bg, &ov_bg).await {
@@ -565,14 +635,13 @@ mod build_impl {
                 };
                 dirty.extend(changed_specs);
               }
-              Ok(Err(e)) => eprintln!("cordis dev: failed to reload build specs from {cfg_path_bg}: {e}"),
               Err(e) => eprintln!("cordis dev: failed to reload build specs from {cfg_path_bg}: {e}"),
             }
           }
           {
             let guard = bg_state.lock().unwrap_or_else(|e| e.into_inner());
             let sc = &guard.0;
-            if batch.overflowed {
+            if overflowed {
               for sp in sc {
                 if !dirty.iter().any(|d| d.id == sp.id) {
                   dirty.push(sp.clone());
@@ -591,7 +660,7 @@ mod build_impl {
           }
           if !dirty.is_empty() {
             let sum = build_all_plugins_with_signing_and_env(&dirty, jobs, kc, Some(live_env.snapshot().as_ref())).await;
-            print_build_summary(&sum);
+            print_build_summary_with_output(&sum, output);
             #[cfg(feature = "hmr")]
             if let Some(ref hmr_bg) = hmr_bg {
               let mut rebuilt = Vec::new();
@@ -610,13 +679,13 @@ mod build_impl {
                       path: path.clone(),
                       error: ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: id.clone(), path, message: error.to_string(), fiber_ids: Vec::new() },
                     });
-                    log_hmr_reload_events(std::slice::from_ref(&ev.event));
+                    log_hmr_reload_events(std::slice::from_ref(&ev.event), output);
                   }
                 }
               }
               if !rebuilt.is_empty() {
                 sync_hmr_wasm_plugins(hmr_bg, &include_bg.wasm_plugins());
-                log_hmr_reload_events(&hmr_bg.reload_paths(&rebuilt).await);
+                log_hmr_reload_events(&hmr_bg.reload_paths(&rebuilt).await, output);
               }
             }
             #[cfg(not(feature = "hmr"))]

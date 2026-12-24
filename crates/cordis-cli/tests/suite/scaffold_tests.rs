@@ -458,8 +458,8 @@ mod templates_and_api {
   fn rejects_removed_legacy_and_unknown_templates() {
     for template in ["wasm-plugin-c", "wasm-plugin-cpp", "wasm-plugin-go", "wasm-plugin-python", "wasm-plugin-js", "wasm-plugin-ts", "wasm-plugin-ruby"] {
       let rejected = run_cli(&["legacy-demo", "--template", template, "--yes"], None);
-      assert_eq!(rejected.code, 1, "unsupported template {template} must fail: {}", rejected.output);
-      assert!(rejected.stderr.contains("unknown template"), "expected unknown template error for {template}, got: {}", rejected.stderr);
+      assert_eq!(rejected.code, 2, "unsupported template {template} must fail with syntax exit code 2: {}", rejected.output);
+      assert!(rejected.stderr.contains("rust-app, wasm-plugin"), "expected allowed template choices for {template}, got: {}", rejected.stderr);
     }
   }
 
