@@ -250,6 +250,7 @@ async fn legacy_js_ts_toolchains_are_rejected_and_missing_output_dirs_are_create
   let nested_out = dir.path().join("missing/nested/out/py.wasm");
   let spec = ResolvedPluginBuild {
     id: "py-dir-test".into(),
+    explicit_id: Some("py-dir-test".into()),
     source_dir: py_dir,
     toolchain: PluginToolchain::Python,
     sign_key_path: None,
@@ -281,6 +282,7 @@ fn validate_polyglot_plugin_source_rejects_removed_js_compilers_and_path_separat
 
   let spec = ResolvedPluginBuild {
     id: "untrusted-py".into(),
+    explicit_id: Some("untrusted-py".into()),
     source_dir: dir.path().to_path_buf(),
     toolchain: PluginToolchain::Python,
     sign_key_path: None,
