@@ -55,6 +55,8 @@ pub mod runtime {
   use alloc::boxed::Box;
   #[cfg(not(feature = "std"))]
   use alloc::collections::BTreeMap as Map;
+  #[cfg(not(feature = "std"))]
+  use alloc::collections::btree_map::Entry as MapEntry;
   use alloc::format;
   use alloc::string::{String, ToString};
   use alloc::sync::Arc;
@@ -62,6 +64,8 @@ pub mod runtime {
   use serde::{Serialize, de::DeserializeOwned};
   #[cfg(feature = "std")]
   use std::collections::HashMap as Map;
+  #[cfg(feature = "std")]
+  use std::collections::hash_map::Entry as MapEntry;
 
   use crate::HostLogLevel;
   use crate::codec::{GuestError, decode, encode};
@@ -194,6 +198,22 @@ pub mod runtime {
     Streaming,
   }
 
+  struct StreamCloseGuard(Option<DisposeCallback>);
+
+  impl StreamCloseGuard {
+    fn new(cb: DisposeCallback) -> Self {
+      Self(Some(cb))
+    }
+  }
+
+  impl Drop for StreamCloseGuard {
+    fn drop(&mut self) {
+      if let Some(cb) = self.0.take() {
+        cb();
+      }
+    }
+  }
+
   /// Streaming HTTP route response head paired with an optional pull-based chunk producer.
   pub struct HttpStreamBody {
     pub status: u16,
@@ -202,7 +222,7 @@ pub mod runtime {
     pub initial_chunk: Vec<u8>,
     pub eof: bool,
     producer: Option<HttpStreamProducer>,
-    on_close: Option<DisposeCallback>,
+    on_close: Option<StreamCloseGuard>,
   }
 
   impl HttpStreamBody {
@@ -277,12 +297,15 @@ pub mod runtime {
       })
     }
 
-    /// Attaches a cleanup callback invoked if the client disconnects (`stream_close`) or on dispose.
+    /// Attaches a cleanup callback invoked once when the stream ends or is dropped (normal EOF,
+    /// immediate EOF, producer error, middleware override/error, `stream_close`, or dispose).
     pub fn on_close<F>(mut self, cb: F) -> Self
     where
       F: FnOnce() + Send + 'static,
     {
-      self.on_close = Some(Box::new(cb));
+      if let Some(mut old) = self.on_close.replace(StreamCloseGuard::new(Box::new(cb))) {
+        old.0 = None;
+      }
       self
     }
   }
@@ -294,7 +317,7 @@ pub mod runtime {
 
   struct ActiveStream {
     producer: HttpStreamProducer,
-    on_close: Option<DisposeCallback>,
+    _on_close: Option<StreamCloseGuard>,
   }
 
   type EventHandler = Box<dyn FnMut(&[u8]) -> Result<(), String> + Send>;
@@ -556,21 +579,24 @@ pub mod runtime {
           let mut stream = with_state(|s| s.active_streams.remove(&req.stream_id)).ok_or_else(|| format!("unknown stream {}", req.stream_id))?;
           let resp = (stream.producer)(req.max_bytes)?;
           if !resp.eof {
-            with_state(|s| {
-              s.active_streams.entry(req.stream_id).or_insert(stream);
+            let leftover = with_state(|s| match s.active_streams.entry(req.stream_id) {
+              MapEntry::Vacant(slot) => {
+                slot.insert(stream);
+                None
+              }
+              MapEntry::Occupied(_) => Some(stream),
             });
+            drop(leftover);
+          } else {
+            drop(stream);
           }
           return encode(&resp).map_err(|e| e.to_string());
         }
         rpc::server::METHOD_STREAM_CLOSE if with_state(|s| s.has_managed_streams) => {
           let req: HttpStreamRouteCloseRequest = decode(payload).map_err(|e| e.to_string())?;
-          let closed = with_state(|s| s.active_streams.remove(&req.stream_id))
-            .map(|stream| {
-              if let Some(on_close) = stream.on_close {
-                on_close();
-              }
-            })
-            .is_some();
+          let removed = with_state(|s| s.active_streams.remove(&req.stream_id));
+          let closed = removed.is_some();
+          drop(removed);
           return encode(&HttpStreamRouteCloseResponse { closed }).map_err(|e| e.to_string());
         }
         _ => {}
@@ -586,7 +612,7 @@ pub mod runtime {
 
   /// Runs all registered disposers in LIFO order and clears runtime state.
   pub fn run_disposers() {
-    let (disposers, stream_closers) = with_state(|state| {
+    let (disposers, active_streams) = with_state(|state| {
       state.event_handlers.clear();
       state.callback_handlers.clear();
       state.service_handlers.clear();
@@ -594,12 +620,9 @@ pub mod runtime {
       state.has_managed_streams = false;
       state.next_http_route_key = 0;
       state.next_stream_id = 1;
-      let stream_closers: Vec<DisposeCallback> = core::mem::take(&mut state.active_streams).into_values().filter_map(|s| s.on_close).collect();
-      (core::mem::take(&mut state.disposers), stream_closers)
+      (core::mem::take(&mut state.disposers), core::mem::take(&mut state.active_streams))
     });
-    for cb in stream_closers {
-      cb();
-    }
+    drop(active_streams);
     for cb in disposers.into_iter().rev() {
       cb();
     }
@@ -724,13 +747,13 @@ pub mod runtime {
     })
   }
 
-  fn finish_stream_response(body: HttpStreamBody) -> HttpStreamRouteResponse {
+  fn finish_stream_response(mut body: HttpStreamBody) -> HttpStreamRouteResponse {
     let stream_id = alloc_stream_id();
     let eof = body.eof || body.producer.is_none();
-    if !eof && let Some(producer) = body.producer {
-      with_state(|state| {
-        state.active_streams.insert(stream_id, ActiveStream { producer, on_close: body.on_close });
-      });
+    if !eof && let Some(producer) = body.producer.take() {
+      let on_close = body.on_close.take();
+      let replaced = with_state(|state| state.active_streams.insert(stream_id, ActiveStream { producer, _on_close: on_close }));
+      drop(replaced);
     }
     HttpStreamRouteResponse { status: body.status, status_text: body.status_text, headers: body.headers, stream_id, initial_chunk: body.initial_chunk, eof }
   }

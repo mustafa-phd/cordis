@@ -1907,11 +1907,13 @@ mod runtime_and_plugin_contract {
     let chunk1: HttpStreamChunkResponse = decode(&c1_bytes).unwrap();
     assert_eq!(chunk1.chunk, b"chunk-1");
     assert!(!chunk1.eof);
+    assert!(closed_events.lock().unwrap().is_empty());
 
     let c2_bytes = dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: open.stream_id, max_bytes: Some(64) }).unwrap()).unwrap();
     let chunk2: HttpStreamChunkResponse = decode(&c2_bytes).unwrap();
     assert_eq!(chunk2.chunk, b"chunk-2");
     assert!(chunk2.eof);
+    assert_eq!(*closed_events.lock().unwrap(), vec!["events-closed"]);
 
     // Stream is removed immediately on EOF.
     assert!(dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: open.stream_id, max_bytes: None }).unwrap()).is_err());
@@ -1935,7 +1937,7 @@ mod runtime_and_plugin_contract {
     let close_bytes = dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CLOSE, &encode(&HttpStreamRouteCloseRequest { stream_id: up.stream_id }).unwrap()).unwrap();
     let close_resp: HttpStreamRouteCloseResponse = decode(&close_bytes).unwrap();
     assert!(close_resp.closed);
-    assert_eq!(*closed_events.lock().unwrap(), vec!["upload-closed"]);
+    assert_eq!(*closed_events.lock().unwrap(), vec!["events-closed", "upload-closed"]);
     let close_again: HttpStreamRouteCloseResponse =
       decode(&dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CLOSE, &encode(&HttpStreamRouteCloseRequest { stream_id: up.stream_id }).unwrap()).unwrap()).unwrap();
     assert!(!close_again.closed);
@@ -1973,8 +1975,278 @@ mod runtime_and_plugin_contract {
 
     // run_disposers clears remaining active streams and fires on_close.
     run_disposers();
-    assert_eq!(*closed_events.lock().unwrap(), vec!["upload-closed", "upload-closed"]);
+    assert_eq!(*closed_events.lock().unwrap(), vec!["events-closed", "upload-closed", "upload-closed"]);
     assert!(dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: up2.stream_id, max_bytes: None }).unwrap()).is_err());
+  }
+
+  #[test]
+  fn http_stream_on_close_runs_once_across_all_exit_paths() {
+    use cordis_package_sdk::services::server::{HttpStreamChunkRequest, HttpStreamChunkResponse, HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse, HttpStreamRouteResponse};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    run_disposers();
+
+    let eof_closes = Arc::new(AtomicUsize::new(0));
+    let immediate_eof_closes = Arc::new(AtomicUsize::new(0));
+    let no_producer_closes = Arc::new(AtomicUsize::new(0));
+    let producer_err_closes = Arc::new(AtomicUsize::new(0));
+    let mw_override_closes = Arc::new(AtomicUsize::new(0));
+    let mw_err_closes = Arc::new(AtomicUsize::new(0));
+    let explicit_close_closes = Arc::new(AtomicUsize::new(0));
+    let dispose_closes = Arc::new(AtomicUsize::new(0));
+
+    let c_eof = Arc::clone(&eof_closes);
+    let c_imm = Arc::clone(&immediate_eof_closes);
+    let c_none = Arc::clone(&no_producer_closes);
+    let c_perr = Arc::clone(&producer_err_closes);
+    let c_mwo = Arc::clone(&mw_override_closes);
+    let c_mwe = Arc::clone(&mw_err_closes);
+    let c_exp = Arc::clone(&explicit_close_closes);
+    let c_disp = Arc::clone(&dispose_closes);
+
+    let mut keys = Vec::new();
+    HttpRouter::new()
+      .stream_get("/eof", move |_| {
+        let c = Arc::clone(&c_eof);
+        Ok(HttpStreamBody::ok().from_chunks(vec![b"a".to_vec(), b"b".to_vec()]).on_close(move || {
+          c.fetch_add(1, Ordering::SeqCst);
+        }))
+      })
+      .stream_get("/immediate-eof", move |_| {
+        let c = Arc::clone(&c_imm);
+        Ok(HttpStreamBody::ok().initial_chunk(b"done".to_vec()).eof(true).chunks(|_| Ok(HttpStreamChunkResponse { chunk: b"never".to_vec(), eof: true })).on_close(move || {
+          c.fetch_add(1, Ordering::SeqCst);
+        }))
+      })
+      .stream_get("/no-producer", move |_| {
+        let c = Arc::clone(&c_none);
+        Ok(HttpStreamBody::ok().initial_chunk(b"only".to_vec()).on_close(move || {
+          c.fetch_add(1, Ordering::SeqCst);
+        }))
+      })
+      .stream_get("/producer-err", move |_| {
+        let c = Arc::clone(&c_perr);
+        let mut step = 0u8;
+        Ok(
+          HttpStreamBody::ok()
+            .chunks(move |_| {
+              step += 1;
+              if step == 1 { Ok(HttpStreamChunkResponse { chunk: b"ok".to_vec(), eof: false }) } else { Err(String::from("cursor failed")) }
+            })
+            .on_close(move || {
+              c.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+      })
+      .stream_get("/mw-override", move |_| {
+        let c = Arc::clone(&c_mwo);
+        Ok(HttpStreamBody::ok().chunks(|_| Ok(HttpStreamChunkResponse { chunk: b"never".to_vec(), eof: false })).on_close(move || {
+          c.fetch_add(1, Ordering::SeqCst);
+        }))
+      })
+      .stream_get("/mw-err", move |_| {
+        let c = Arc::clone(&c_mwe);
+        Ok(HttpStreamBody::ok().chunks(|_| Ok(HttpStreamChunkResponse { chunk: b"never".to_vec(), eof: false })).on_close(move || {
+          c.fetch_add(1, Ordering::SeqCst);
+        }))
+      })
+      .stream_get("/explicit-close", move |_| {
+        let c = Arc::clone(&c_exp);
+        Ok(HttpStreamBody::ok().chunks(|_| Ok(HttpStreamChunkResponse { chunk: b"tick".to_vec(), eof: false })).on_close(move || {
+          c.fetch_add(1, Ordering::SeqCst);
+        }))
+      })
+      .stream_get("/dispose-close", move |_| {
+        let c = Arc::clone(&c_disp);
+        Ok(HttpStreamBody::ok().chunks(|_| Ok(HttpStreamChunkResponse { chunk: b"tick".to_vec(), eof: false })).on_close(move || {
+          c.fetch_add(1, Ordering::SeqCst);
+        }))
+      })
+      .wrap(|req, next| {
+        let path = req.path.clone();
+        let res = next(req)?;
+        if path == "/mw-override" {
+          return Ok(HttpResponseEnvelope::text("overridden").status(200));
+        }
+        if path == "/mw-err" {
+          return Err(String::from("middleware failed"));
+        }
+        Ok(res)
+      })
+      .register_routes_with(
+        |_kind, _method, _path, key| {
+          keys.push(key.to_string());
+          Ok(keys.len() as u64)
+        },
+        |_| Ok(true),
+      )
+      .expect("streaming routes should register");
+
+    // 1. Normal EOF: does not fire until eof=true, fires once, clears active_streams.
+    let eof_open: HttpStreamRouteResponse = decode(&dispatch_call(SERVICE_SERVER, &keys[0], &encode(&make_http_request("GET", "/eof")).unwrap()).unwrap()).unwrap();
+    assert!(!eof_open.eof);
+    assert_eq!(eof_closes.load(Ordering::SeqCst), 0);
+    let ch1: HttpStreamChunkResponse =
+      decode(&dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: eof_open.stream_id, max_bytes: None }).unwrap()).unwrap()).unwrap();
+    assert!(!ch1.eof);
+    assert_eq!(eof_closes.load(Ordering::SeqCst), 0);
+    let ch2: HttpStreamChunkResponse =
+      decode(&dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: eof_open.stream_id, max_bytes: None }).unwrap()).unwrap()).unwrap();
+    assert!(ch2.eof);
+    assert_eq!(eof_closes.load(Ordering::SeqCst), 1);
+    let close_after_eof: HttpStreamRouteCloseResponse =
+      decode(&dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CLOSE, &encode(&HttpStreamRouteCloseRequest { stream_id: eof_open.stream_id }).unwrap()).unwrap()).unwrap();
+    assert!(!close_after_eof.closed);
+    assert_eq!(eof_closes.load(Ordering::SeqCst), 1);
+
+    // 2. Immediate EOF (`eof: true`) invokes on_close once and registers no active stream.
+    let imm_open: HttpStreamRouteResponse = decode(&dispatch_call(SERVICE_SERVER, &keys[1], &encode(&make_http_request("GET", "/immediate-eof")).unwrap()).unwrap()).unwrap();
+    assert!(imm_open.eof);
+    assert_eq!(imm_open.initial_chunk, b"done");
+    assert_eq!(immediate_eof_closes.load(Ordering::SeqCst), 1);
+    assert!(dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: imm_open.stream_id, max_bytes: None }).unwrap()).is_err());
+
+    // 3. `producer: None` invokes on_close once and registers no active stream.
+    let none_open: HttpStreamRouteResponse = decode(&dispatch_call(SERVICE_SERVER, &keys[2], &encode(&make_http_request("GET", "/no-producer")).unwrap()).unwrap()).unwrap();
+    assert!(none_open.eof);
+    assert_eq!(none_open.initial_chunk, b"only");
+    assert_eq!(no_producer_closes.load(Ordering::SeqCst), 1);
+    assert!(dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: none_open.stream_id, max_bytes: None }).unwrap()).is_err());
+
+    // 4. Producer returning Err invokes on_close once and clears active_streams.
+    let perr_open: HttpStreamRouteResponse = decode(&dispatch_call(SERVICE_SERVER, &keys[3], &encode(&make_http_request("GET", "/producer-err")).unwrap()).unwrap()).unwrap();
+    let ok_ch: HttpStreamChunkResponse =
+      decode(&dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: perr_open.stream_id, max_bytes: None }).unwrap()).unwrap()).unwrap();
+    assert_eq!(ok_ch.chunk, b"ok");
+    assert_eq!(producer_err_closes.load(Ordering::SeqCst), 0);
+    let err = dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: perr_open.stream_id, max_bytes: None }).unwrap()).unwrap_err();
+    assert_eq!(err, "cursor failed");
+    assert_eq!(producer_err_closes.load(Ordering::SeqCst), 1);
+    assert!(dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: perr_open.stream_id, max_bytes: None }).unwrap()).is_err());
+
+    // 5. Middleware body override drops stashed HttpStreamBody and invokes on_close once.
+    let mwo_open: HttpStreamRouteResponse = decode(&dispatch_call(SERVICE_SERVER, &keys[4], &encode(&make_http_request("GET", "/mw-override")).unwrap()).unwrap()).unwrap();
+    assert!(mwo_open.eof);
+    assert_eq!(mwo_open.initial_chunk, b"overridden");
+    assert_eq!(mw_override_closes.load(Ordering::SeqCst), 1);
+    assert!(dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: mwo_open.stream_id, max_bytes: None }).unwrap()).is_err());
+
+    // 6. Middleware returning Err drops stashed HttpStreamBody and invokes on_close once.
+    let mw_err = dispatch_call(SERVICE_SERVER, &keys[5], &encode(&make_http_request("GET", "/mw-err")).unwrap()).unwrap_err();
+    assert_eq!(mw_err, "middleware failed");
+    assert_eq!(mw_err_closes.load(Ordering::SeqCst), 1);
+
+    // 7. Explicit stream_close invokes on_close once and is idempotent.
+    let exp_open: HttpStreamRouteResponse = decode(&dispatch_call(SERVICE_SERVER, &keys[6], &encode(&make_http_request("GET", "/explicit-close")).unwrap()).unwrap()).unwrap();
+    assert_eq!(explicit_close_closes.load(Ordering::SeqCst), 0);
+    let close1: HttpStreamRouteCloseResponse =
+      decode(&dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CLOSE, &encode(&HttpStreamRouteCloseRequest { stream_id: exp_open.stream_id }).unwrap()).unwrap()).unwrap();
+    assert!(close1.closed);
+    assert_eq!(explicit_close_closes.load(Ordering::SeqCst), 1);
+    let close2: HttpStreamRouteCloseResponse =
+      decode(&dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CLOSE, &encode(&HttpStreamRouteCloseRequest { stream_id: exp_open.stream_id }).unwrap()).unwrap()).unwrap();
+    assert!(!close2.closed);
+    assert_eq!(explicit_close_closes.load(Ordering::SeqCst), 1);
+
+    // 8. Early direct drop of HttpStreamBody invokes on_close once (and replacing on_close disarms prior callback).
+    let direct_drop = Arc::new(AtomicUsize::new(0));
+    let replaced_cb = Arc::new(AtomicUsize::new(0));
+    {
+      let d = Arc::clone(&direct_drop);
+      let r = Arc::clone(&replaced_cb);
+      let _body = HttpStreamBody::ok()
+        .on_close(move || {
+          r.fetch_add(1, Ordering::SeqCst);
+        })
+        .on_close(move || {
+          d.fetch_add(1, Ordering::SeqCst);
+        });
+      assert_eq!(replaced_cb.load(Ordering::SeqCst), 0);
+      assert_eq!(direct_drop.load(Ordering::SeqCst), 0);
+    }
+    assert_eq!(replaced_cb.load(Ordering::SeqCst), 0);
+    assert_eq!(direct_drop.load(Ordering::SeqCst), 1);
+
+    // 9. run_disposers drops remaining active streams and invokes on_close once.
+    let disp_open: HttpStreamRouteResponse = decode(&dispatch_call(SERVICE_SERVER, &keys[7], &encode(&make_http_request("GET", "/dispose-close")).unwrap()).unwrap()).unwrap();
+    assert_eq!(dispose_closes.load(Ordering::SeqCst), 0);
+    run_disposers();
+    assert_eq!(dispose_closes.load(Ordering::SeqCst), 1);
+    assert!(dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: disp_open.stream_id, max_bytes: None }).unwrap()).is_err());
+  }
+
+  #[test]
+  fn http_stream_on_close_allows_reentrant_sdk_state_access_without_borrow_panic() {
+    use cordis_package_sdk::services::server::{HttpStreamChunkRequest, HttpStreamChunkResponse, HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse, HttpStreamRouteResponse};
+    run_disposers();
+
+    let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let e_eof = Arc::clone(&events);
+    let e_err = Arc::clone(&events);
+    let e_close = Arc::clone(&events);
+    let e_disp = Arc::clone(&events);
+
+    let mut keys = Vec::new();
+    HttpRouter::new()
+      .stream_get("/reentrant-eof", move |_| {
+        let e = Arc::clone(&e_eof);
+        Ok(HttpStreamBody::ok().from_chunks(vec![b"end".to_vec()]).on_close(move || {
+          register_callback("reentrant", "eof", |x: u32| Ok(x + 1));
+          let out: u32 = decode(&dispatch_call("reentrant", "eof", &encode(&1u32).unwrap()).unwrap()).unwrap();
+          assert_eq!(out, 2);
+          assert!(unregister_callback("reentrant", "eof"));
+          e.lock().unwrap().push("eof");
+        }))
+      })
+      .stream_get("/reentrant-err", move |_| {
+        let e = Arc::clone(&e_err);
+        Ok(HttpStreamBody::ok().chunks(|_| Err(String::from("boom"))).on_close(move || {
+          on_dispose(|| {});
+          register_callback("reentrant", "err", |x: u32| Ok(x + 1));
+          assert!(unregister_callback("reentrant", "err"));
+          e.lock().unwrap().push("err");
+        }))
+      })
+      .stream_get("/reentrant-close", move |_| {
+        let e = Arc::clone(&e_close);
+        Ok(HttpStreamBody::ok().chunks(|_| Ok(HttpStreamChunkResponse { chunk: b"x".to_vec(), eof: false })).on_close(move || {
+          register_callback("reentrant", "close", |x: u32| Ok(x + 1));
+          assert!(unregister_callback("reentrant", "close"));
+          e.lock().unwrap().push("close");
+        }))
+      })
+      .stream_get("/reentrant-dispose", move |_| {
+        let e = Arc::clone(&e_disp);
+        Ok(HttpStreamBody::ok().chunks(|_| Ok(HttpStreamChunkResponse { chunk: b"x".to_vec(), eof: false })).on_close(move || {
+          register_callback("reentrant", "dispose", |x: u32| Ok(x + 1));
+          assert!(unregister_callback("reentrant", "dispose"));
+          e.lock().unwrap().push("dispose");
+        }))
+      })
+      .register_routes_with(
+        |_kind, _method, _path, key| {
+          keys.push(key.to_string());
+          Ok(keys.len() as u64)
+        },
+        |_| Ok(true),
+      )
+      .expect("reentrant routes should register");
+
+    let s_eof: HttpStreamRouteResponse = decode(&dispatch_call(SERVICE_SERVER, &keys[0], &encode(&make_http_request("GET", "/reentrant-eof")).unwrap()).unwrap()).unwrap();
+    let _: HttpStreamChunkResponse =
+      decode(&dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: s_eof.stream_id, max_bytes: None }).unwrap()).unwrap()).unwrap();
+
+    let s_err: HttpStreamRouteResponse = decode(&dispatch_call(SERVICE_SERVER, &keys[1], &encode(&make_http_request("GET", "/reentrant-err")).unwrap()).unwrap()).unwrap();
+    assert!(dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: s_err.stream_id, max_bytes: None }).unwrap()).is_err());
+
+    let s_close: HttpStreamRouteResponse = decode(&dispatch_call(SERVICE_SERVER, &keys[2], &encode(&make_http_request("GET", "/reentrant-close")).unwrap()).unwrap()).unwrap();
+    let close_resp: HttpStreamRouteCloseResponse =
+      decode(&dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CLOSE, &encode(&HttpStreamRouteCloseRequest { stream_id: s_close.stream_id }).unwrap()).unwrap()).unwrap();
+    assert!(close_resp.closed);
+
+    let _s_disp: HttpStreamRouteResponse = decode(&dispatch_call(SERVICE_SERVER, &keys[3], &encode(&make_http_request("GET", "/reentrant-dispose")).unwrap()).unwrap()).unwrap();
+    run_disposers();
+
+    assert_eq!(*events.lock().unwrap(), vec!["eof", "err", "close", "dispose"]);
   }
 }
 
