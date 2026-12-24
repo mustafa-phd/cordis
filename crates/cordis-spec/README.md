@@ -4,8 +4,8 @@ Pure, minimal Rust/WebAssembly specification primitives backing `@cordisjs/spec`
 
 ## Highlights
 
-- Compiles cleanly for native targets and `wasm32-unknown-unknown`.
-- Strictly flat module layout: `value` and `schema`.
+- `#![forbid(unsafe_code)]`, compiles cleanly for native targets and `wasm32-unknown-unknown`.
+- Flat public modules (`schema`, `value`) with top-level re-exports (`SchemaType`, `ObjectBuilder`, `ArrayBuilder`, `Field`, `SchemaError`, `ConfigValue`, `ConfigObject`, `PathSegment`).
 
 ## Build & Verification
 

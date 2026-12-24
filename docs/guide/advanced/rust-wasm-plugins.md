@@ -65,7 +65,39 @@ Key properties of `1.0.0`:
 
 - **Minimal byte-bus WIT surface**: Five host primitives (`log`, `subscribe`, `emit`, `provide`, `call`) and four guest entrypoints (`apply`, `on-event`, `on-call`, `dispose`) keep bindings tiny and uniform across every Component Model language.
 - **Binary `postcard` framing everywhere**: Configuration passed to `guest.apply`, event payloads on `on-event` / `emit`, and host or plugin RPC payloads on `on-call` / `call` all use compact, deterministic binary `postcard` framing — never JSON strings.
+- **Exporting the WIT contract**: Run `cordis wit export --version 1.0.0 --out ./wit/cordis-plugin.wit` to write the canonical `cordis:plugin@1.0.0` WIT contract for any guest language toolchain.
 - **Capability-scoped host services**: Built-in host services (`fs`, `http`, `timer`, `logger`, `env`, `server`, `ssr`, `kv`, `variables`) are invoked through `host.call(service, method, payload)` with typed DTO wrappers in `cordis-package-sdk::rpc` — including bounded chunked filesystem RPCs (`read_file_range`, `write_stream_open`, `write_stream_chunk`, `write_stream_finish`, `write_stream_abort`) and inbound/duplex HTTP streaming RPCs (`register_inbound_streaming_route`, `register_duplex_streaming_route`, `request_body_read`, `request_body_close` with `HttpStreamingRequestEnvelope`). See [`crates/cordis-package-wasm/wit/wire-format.md`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-wasm/wit/wire-format.md) for the complete binary wire specification.
+
+## WASI HTTP (`wasi:http/proxy@0.2.0`) Components
+
+In addition to `cordis:plugin@1.0.0` (`--world plugin`, the default), `cordis-package-wasm` supports standard WASI Preview 2 HTTP proxy components (`wasi:http/proxy@0.2.0`, WIT vendored in [`crates/cordis-package-wasm/wit/wasi-http/proxy.wit`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-wasm/wit/wasi-http/proxy.wit)) when the `wasi-http` feature is enabled (on by default):
+
+- **Automatic world detection**: `WasmPluginLoader::compile` inspects component exports and detects `WasmComponentWorld::WasiHttpProxy` (`wasi:http/incoming-handler@0.2.0`) vs `WasmComponentWorld::CordisPlugin` (`cordis:plugin/guest@1.0.0`).
+- **Declarative `cordis.yml` build & server setup**: Configure `world: wasi-http` on the plugin build entry alongside `@cordisjs/server` (or override via `--world wasi-http` on `cordis build` / `cordis dev`):
+
+```yaml
+- id: server
+  name: '@cordisjs/server'
+  config:
+    host: 127.0.0.1
+    port: 3000
+
+- id: api-proxy
+  name: ./target/wasm32-wasip2/release/api_proxy.wasm
+  source: .
+  toolchain: rust
+  world: wasi-http
+  profile: standard
+```
+
+- **Mounting WASI HTTP routes in a Rust host**: With `cordis-package-wasm` features `["host", "wasi-http", "bridge-server"]`, mount a loaded `WasmPluginHandle` onto `cordis-server` via `WasmHttpBridge::mount_wasi_http_route` (or dispatch directly via `handle_wasi_http_server_request` / `handle.handle_wasi_http_request(WasiHttpIncomingRequestData { ... })`). Outbound `wasi:http/outgoing-handler@0.2.0` calls are routed through `cordis-http` with SSRF and `allowed_outbound_hosts` enforcement.
+
+```rust
+use cordis_package_wasm::bridges::WasmHttpBridge;
+
+// Mount a compiled WasiHttpProxy component handle on a cordis-server route:
+let _route = bridge.mount_wasi_http_route(&ctx, "GET", "/wasi/hello", handle, 1024 * 1024)?;
+```
 
 ## Resource Profiles & WASI Sandbox Policy
 
@@ -120,9 +152,15 @@ Use the unified `cordis` CLI across both the built-in Rust toolchain and custom 
 # Watch source files, rebuild the wasm32-wasip2 component, and hot-reload
 cordis dev
 
-# Build the component (and optionally sign with ML-DSA-65)
+# Build the component (and optionally sign with ML-DSA-65 or select WIT world)
 cordis build
 cordis build --release --sign-key ./cordis.ml-dsa-65.sk
+cordis build --world wasi-http --release
+
+# Watch and rebuild without running, or build and run (combine --watch --run for dev mode)
+cordis build --watch
+cordis build --run
+cordis build --watch --run
 
 # Validate cordis.yml and host environment
 cordis check
@@ -272,7 +310,7 @@ Start from [`examples/wasm-plugin-js`](https://github.com/cordiverse/cordis/tree
   name: ./build/cordis_example_wasm_plugin_js.wasm
   source: .
   profile: polyglot
-  build: ['npm', 'run', 'build']
+  build: ['jco', 'componentize', 'src/plugin.js', '--wit', '../wit', '--world-name', 'plugin', '-o', 'build/cordis_example_wasm_plugin_js.wasm']
   watch_extensions: ['js', 'mjs', 'cjs', 'wit']
   config:
     greeting: Hello
@@ -298,7 +336,7 @@ Start from [`examples/wasm-plugin-ts`](https://github.com/cordiverse/cordis/tree
   name: ./build/cordis_example_wasm_plugin_ts.wasm
   source: .
   profile: polyglot
-  build: ['npm', 'run', 'build']
+  build: ['sh', '-c', 'tsc && jco componentize dist/plugin.js --wit ../wit --world-name plugin -o build/cordis_example_wasm_plugin_ts.wasm']
   watch_extensions: ['ts', 'mts', 'cts', 'wit']
   config:
     greeting: Hello
@@ -330,8 +368,11 @@ cargo run --locked -p cordis-cli -- sign-wasm ./build/my_plugin.wasm --key ./cor
 # 3. Verify the detached signature against your trusted public key
 cargo run --locked -p cordis-cli -- verify-wasm ./build/my_plugin.wasm --trust-key ./cordis.ml-dsa-65.pk
 
-# 4. Run Cordis under strict verification with the trusted public key
+# 4. Run Cordis under strict verification (--trust-key accepts a .pk/.pub key, .trust.postcard trust store, or directory)
 cargo run --locked -p cordis-cli -- run --wasm ./build/my_plugin.wasm --trust-key ./cordis.ml-dsa-65.pk
+
+# Local development only: explicitly opt out of signature verification
+cargo run --locked -p cordis-cli -- run --wasm ./build/my_plugin.wasm --allow-unsigned-wasm
 ```
 
 ## Testing Any Language's Component with `examples/wasmtime-plugin`
