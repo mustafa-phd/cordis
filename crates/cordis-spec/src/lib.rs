@@ -54,8 +54,10 @@ impl ConfigObject {
   pub fn remove(&mut self, key: &str) -> Option<ConfigValue> {
     let idx = self.index.remove(key)?;
     let removed = self.entries.swap_remove(idx).1;
-    if let Some((moved_key, _)) = self.entries.get(idx) {
-      self.index.insert(moved_key.clone(), idx);
+    if let Some((moved_key, _)) = self.entries.get(idx)
+      && let Some(slot) = self.index.get_mut(moved_key.as_str())
+    {
+      *slot = idx;
     }
     Some(removed)
   }
@@ -63,7 +65,7 @@ impl ConfigObject {
 
 impl PartialEq for ConfigObject {
   fn eq(&self, other: &Self) -> bool {
-    self.len() == other.len() && self.entries.iter().all(|(k, v)| other.get(k).is_some_and(|ov| deep_equal(v, ov)))
+    objects_equal(self, other)
   }
 }
 impl Deref for ConfigObject {
@@ -158,17 +160,93 @@ fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
   }
 }
 
-pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool {
+#[inline]
+fn eq_flat(a: &ConfigValue, b: &ConfigValue) -> Option<bool> {
   use ConfigValue as V;
   match (a, b) {
-    (V::Null, V::Null) => true,
-    (V::Bool(x), V::Bool(y)) => x == y,
-    (V::Int(x), V::Int(y)) => x == y,
-    (V::Float(x), V::Float(y)) => (x.is_nan() && y.is_nan()) || x == y,
-    (V::Int(x), V::Float(y)) | (V::Float(y), V::Int(x)) => cmp_i64_f64(*x, *y) == Some(Ordering::Equal),
-    (V::String(x), V::String(y)) => x == y,
-    (V::Array(xs), V::Array(ys)) => xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| deep_equal(x, y)),
-    (V::Object(xs), V::Object(ys)) => xs == ys,
+    (V::Null, V::Null) => Some(true),
+    (V::Bool(x), V::Bool(y)) => Some(x == y),
+    (V::Int(x), V::Int(y)) => Some(x == y),
+    (V::Float(x), V::Float(y)) => Some((x.is_nan() && y.is_nan()) || x == y),
+    (V::Int(x), V::Float(y)) | (V::Float(y), V::Int(x)) => Some(cmp_i64_f64(*x, *y) == Some(Ordering::Equal)),
+    (V::String(x), V::String(y)) => Some(x == y),
+    (V::Array(xs), V::Array(ys)) if xs.len() != ys.len() => Some(false),
+    (V::Array(xs), V::Array(_)) if xs.is_empty() => Some(true),
+    (V::Object(xs), V::Object(ys)) if xs.len() != ys.len() => Some(false),
+    (V::Object(xs), V::Object(_)) if xs.is_empty() => Some(true),
+    (V::Array(_), V::Array(_)) | (V::Object(_), V::Object(_)) => None,
+    _ => Some(false),
+  }
+}
+
+#[inline]
+fn eq_step<'a>(a: &'a ConfigValue, b: &'a ConfigValue, stack: &mut Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
+  match eq_flat(a, b) {
+    Some(eq) => eq,
+    None => {
+      stack.push((a, b));
+      true
+    }
+  }
+}
+
+fn deep_equal_stack<'a>(mut stack: Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
+  while let Some((a, b)) = stack.pop() {
+    match (a, b) {
+      (ConfigValue::Array(xs), ConfigValue::Array(ys)) => {
+        for (x, y) in xs.iter().zip(ys) {
+          if !eq_step(x, y, &mut stack) {
+            return false;
+          }
+        }
+      }
+      (ConfigValue::Object(xs), ConfigValue::Object(ys)) => {
+        for (k, v) in &xs.entries {
+          let Some(ov) = ys.get(k) else {
+            return false;
+          };
+          if !eq_step(v, ov, &mut stack) {
+            return false;
+          }
+        }
+      }
+      _ => return false,
+    }
+  }
+  true
+}
+
+fn objects_equal(a: &ConfigObject, b: &ConfigObject) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  let mut stack = Vec::new();
+  for (k, v) in &a.entries {
+    let Some(ov) = b.get(k) else {
+      return false;
+    };
+    if !eq_step(v, ov, &mut stack) {
+      return false;
+    }
+  }
+  deep_equal_stack(stack)
+}
+
+pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool {
+  if let Some(eq) = eq_flat(a, b) {
+    return eq;
+  }
+  match (a, b) {
+    (ConfigValue::Array(xs), ConfigValue::Array(ys)) => {
+      let mut stack = Vec::new();
+      for (x, y) in xs.iter().zip(ys) {
+        if !eq_step(x, y, &mut stack) {
+          return false;
+        }
+      }
+      deep_equal_stack(stack)
+    }
+    (ConfigValue::Object(xs), ConfigValue::Object(ys)) => objects_equal(xs, ys),
     _ => false,
   }
 }
