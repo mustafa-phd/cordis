@@ -113,9 +113,17 @@ impl fmt::Debug for ResponseMeta {
 
 impl PartialEq for ResponseMeta {
   fn eq(&self, other: &Self) -> bool {
-    Arc::ptr_eq(&self.0, &other.0) || {
-      let a = lock(&self.0).clone();
-      a == *lock(&other.0)
+    if Arc::ptr_eq(&self.0, &other.0) {
+      return true;
+    }
+    if (Arc::as_ptr(&self.0) as usize) < (Arc::as_ptr(&other.0) as usize) {
+      let a = lock(&self.0);
+      let b = lock(&other.0);
+      *a == *b
+    } else {
+      let b = lock(&other.0);
+      let a = lock(&self.0);
+      *a == *b
     }
   }
 }
@@ -247,7 +255,9 @@ fn is_valid_csp_nonce(nonce: &str) -> bool {
 
 pub(crate) fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> Result<Option<&str>, SsrError> {
   match (nonce, policy) {
-    (Some(n), _) => Ok(Some(n)),
+    (Some(n), NoncePolicy::PerRequest) if !n.trim().is_empty() => Ok(Some(n)),
+    (Some(_), NoncePolicy::PerRequest) => Err(SsrError::Deferred("empty CSP nonce for NoncePolicy::PerRequest".into())),
+    (Some(n), NoncePolicy::Disabled) => Ok(Some(n)),
     (None, NoncePolicy::Disabled) => Ok(None),
     (None, NoncePolicy::PerRequest) => Err(SsrError::Deferred("missing CSP nonce for NoncePolicy::PerRequest".into())),
   }
@@ -339,14 +349,16 @@ impl RenderOptions {
     }
     self.response.apply_headers(&mut set_header, &mut append_header);
     self.response.seal();
-    if let Some(nonce) = self.nonce.as_deref().filter(|n| is_valid_csp_nonce(n))
-      && !has_header("content-security-policy")
-    {
-      let mut csp = String::with_capacity(20 + nonce.len());
-      csp.push_str("script-src 'nonce-");
-      csp.push_str(nonce);
-      csp.push('\'');
-      set_header("content-security-policy", &csp);
+    if !has_header("content-security-policy") {
+      if let Some(nonce) = self.nonce.as_deref().filter(|n| is_valid_csp_nonce(n)) {
+        let mut csp = String::with_capacity(20 + nonce.len());
+        csp.push_str("script-src 'nonce-");
+        csp.push_str(nonce);
+        csp.push('\'');
+        set_header("content-security-policy", &csp);
+      } else if self.nonce_policy == NoncePolicy::PerRequest {
+        set_header("content-security-policy", "script-src 'none'");
+      }
     }
     for (k, v) in [("content-type", "text/html; charset=utf-8"), ("x-content-type-options", "nosniff"), ("cache-control", "no-store")] {
       if !has_header(k) {

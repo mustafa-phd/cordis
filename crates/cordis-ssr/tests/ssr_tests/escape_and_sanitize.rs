@@ -1335,3 +1335,24 @@ fn background_imagesrcset_csp_nonce_and_linear_escape_regressions() {
   assert_eq!(ls_esc.len(), 8192 * 12);
   assert!(!ls_esc.contains('\u{2028}') && !ls_esc.contains('\u{2029}'));
 }
+
+#[test]
+fn single_pass_style_sanitizer_handles_all_forbidden_tokens_comments_escapes_and_boundaries() {
+  for forbidden in [
+    "@import 'evil.css';", "body { color: red; } @@IMPORT 'evil.css';", "@charset \"utf-8\";", "@c@charset 'utf-8';", "@im/**/port 'evil.css';", "a { background: url(https://evil.example/x.png); }",
+    "a { background: URL \t\n (x); }", "a { background: url url(x); }", "a { background: u/**/rl(x); }", "a { background: url/**/(x); }", "a { background: \\75rl(x); }",
+    "a { background: url\\28 x); }", "a { background: image-set(x 1x); }", "a { background: -webkit-image-set (x 1x); }", "a { width: expression(alert(1)); }", "a { -moz-binding: x; }",
+    "a { -moz-bindingfoo: x; }", "a { behavior: x; }", "a { content: 'javascript:alert(1)'; }", "a { content: 'vbscript :1'; }", "a { content: 'data data:text/html,1'; }",
+    "a { color: red; /* unclosed", "a { content: \"unclosed", "a { content: \"a\\\n\"; color: \0; }", "a { content: \"\\0\"; }",
+  ] {
+    assert!(!is_safe_head_element(&HeadElement::Style(forbidden.into())), "must reject unsafe CSS: {forbidden:?}");
+  }
+
+  for safe in [
+    "body { color: #111; margin: 0; padding: calc(1rem + 2px); }", ":root { --my-url: 1; --foo-data: 2; --bar-moz-binding: 3; }", ".foo-url(1) { color: blue; } .foo-data:hover { opacity: 0.9; }",
+    ".x { font-family: 'Inter', sans-serif; /* safe comment */ background: linear-gradient(90deg, red, blue); }", "@media (min-width: 768px) { .grid { display: grid; gap: 1rem; } }",
+    "/* comment 1 */ .a { color: red; } /* comment 2 */ .b { color: green; }",
+  ] {
+    assert!(is_safe_head_element(&HeadElement::Style(safe.into())), "must allow safe CSS: {safe:?}");
+  }
+}

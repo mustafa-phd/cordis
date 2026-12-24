@@ -33,6 +33,7 @@ pub enum Html {
   Fragment(Vec<Html>),
   Head(Vec<Html>),
   Suspense(Box<Html>, Option<Box<Html>>, BoxFuture<'static, Result<Html, SsrError>>),
+  Blocking(Option<Box<Html>>, BoxFuture<'static, Result<Html, SsrError>>),
   Island(Cow<'static, str>, Vec<u8>, Option<ClientDirective>, Box<Html>),
   Empty,
 }
@@ -51,6 +52,11 @@ impl Drop for Html {
         Html::Island(_, _, _, c) => push_non_empty(c, stack),
         Html::Suspense(fb, efb, _) => {
           push_non_empty(fb, stack);
+          if let Some(e) = efb.as_mut() {
+            push_non_empty(e, stack);
+          }
+        }
+        Html::Blocking(efb, _) => {
           if let Some(e) = efb.as_mut() {
             push_non_empty(e, stack);
           }
@@ -114,6 +120,21 @@ pub fn try_suspense<E: Into<SsrError>>(fb: impl Into<Html>, c: impl Future<Outpu
 
 pub fn try_suspense_with_fallback<E: Into<SsrError>>(loading: impl Into<Html>, error_fallback: Option<Html>, c: impl Future<Output = Result<Html, E>> + Send + 'static) -> Html {
   Html::Suspense(Box::new(loading.into()), error_fallback.map(Box::new), Box::pin(async move { c.await.map_err(Into::into) }))
+}
+
+/// Creates a critical blocking async boundary that resolves before HTTP status/headers commit in partially blocked streaming.
+pub fn blocking(c: impl Future<Output = Html> + Send + 'static) -> Html {
+  try_blocking(async move { Ok::<Html, SsrError>(c.await) })
+}
+
+/// Creates a fallible critical blocking async boundary that resolves before HTTP status/headers commit in partially blocked streaming.
+pub fn try_blocking<E: Into<SsrError>>(c: impl Future<Output = Result<Html, E>> + Send + 'static) -> Html {
+  try_blocking_with_fallback(None, c)
+}
+
+/// Creates a fallible critical blocking async boundary with an optional error fallback node.
+pub fn try_blocking_with_fallback<E: Into<SsrError>>(error_fallback: Option<Html>, c: impl Future<Output = Result<Html, E>> + Send + 'static) -> Html {
+  Html::Blocking(error_fallback.map(Box::new), Box::pin(async move { c.await.map_err(Into::into) }))
 }
 
 pub fn document(lang: &'static str, head: Html, body: Html) -> Html {

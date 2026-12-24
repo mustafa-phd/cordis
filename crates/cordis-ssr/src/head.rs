@@ -86,6 +86,12 @@ pub(crate) struct HeadCollector(pub(crate) Vec<Html>, HashMap<HeadKey, usize>);
 
 impl HeadCollector {
   pub(crate) fn extend(&mut self, items: impl IntoIterator<Item = Html>) {
+    self.extend_inner(items, None, 0);
+  }
+  pub(crate) fn extend_excluding(&mut self, items: impl IntoIterator<Item = Html>, existing: &HashSet<HeadKey>, base_count: usize) {
+    self.extend_inner(items, Some(existing), base_count);
+  }
+  fn extend_inner(&mut self, items: impl IntoIterator<Item = Html>, existing: Option<&HashSet<HeadKey>>, base_count: usize) {
     let mut stack = Vec::new();
     for root in items {
       stack.push((0usize, root));
@@ -94,31 +100,47 @@ impl HeadCollector {
           Html::Empty => {}
           Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(std::mem::take(v).into_iter().rev().map(|c| (depth + 1, c))),
           Html::Fragment(_) | Html::Head(_) => {}
-          _ => match head_key(&n) {
-            None => {
-              if self.0.len() < DEFAULT_MAX_HEAD_ELEMENTS {
-                self.0.push(n);
+          _ => {
+            let total = base_count.saturating_add(self.0.len());
+            match head_key(&n) {
+              None => {
+                if total < DEFAULT_MAX_HEAD_ELEMENTS {
+                  self.0.push(n);
+                }
+              }
+              Some(k) => {
+                let dup = existing.is_some_and(|e| e.contains(&k)) || self.1.contains_key(&k);
+                if !dup && total < DEFAULT_MAX_HEAD_ELEMENTS {
+                  self.1.insert(k, self.0.len());
+                  self.0.push(n);
+                }
               }
             }
-            Some(k) => {
-              if !self.1.contains_key(&k) && self.0.len() < DEFAULT_MAX_HEAD_ELEMENTS {
-                self.1.insert(k, self.0.len());
-                self.0.push(n);
-              }
-            }
-          },
+          }
         }
       }
     }
   }
   pub(crate) fn drain_keys(self, em: &mut HashSet<HeadKey>, keys: &mut HashSet<HeadKey>) -> Vec<Html> {
-    for (k, _) in self.1 {
-      if k.emit_once() {
-        em.insert(k.clone());
+    if keys.is_empty() {
+      for (k, _) in self.1 {
+        if k.emit_once() {
+          em.insert(k.clone());
+        }
+        keys.insert(k);
       }
-      keys.insert(k);
+      self.0
+    } else {
+      self.retain_by(|k| {
+        if !keys.insert(k.clone()) {
+          return false;
+        }
+        if k.emit_once() {
+          em.insert(k);
+        }
+        true
+      })
     }
-    self.0
   }
   fn retain_by(mut self, mut keep: impl FnMut(HeadKey) -> bool) -> Vec<Html> {
     let mut drop_idx: Option<Vec<bool>> = None;

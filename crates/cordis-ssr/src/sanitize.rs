@@ -119,28 +119,114 @@ fn is_css_ident_byte(b: u8) -> bool {
   b.is_ascii_alphanumeric() || b == b'-'
 }
 
-fn contains_css_token(hay: &[u8], needle: &[u8], need_ident_boundary: bool, trailing: Option<u8>) -> bool {
-  let mut i = 0;
-  while let Some(rel) = memchr(needle[0], &hay[i..]) {
-    let pos = i + rel;
-    let boundary_ok = !need_ident_boundary || pos == 0 || !is_css_ident_byte(hay[pos - 1]);
-    if boundary_ok && hay[pos..].starts_with(needle) {
-      let mut after = pos + needle.len();
-      match trailing {
-        None => return true,
-        Some(tc) => {
-          while hay.get(after).is_some_and(u8::is_ascii_whitespace) {
-            after += 1;
-          }
-          if hay.get(after) == Some(&tc) {
-            return true;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdentState {
+  Ready,
+  InIdent(u8),
+  Overflow,
+  WaitTrailing(u8),
+}
+
+#[derive(Clone, Copy)]
+struct CssTokenMatcher {
+  at_state: u8,
+  ident_state: IdentState,
+  ident: [u8; 17],
+}
+
+impl CssTokenMatcher {
+  const fn new() -> Self {
+    Self { at_state: 0, ident_state: IdentState::Ready, ident: [0; 17] }
+  }
+
+  #[inline]
+  fn feed(&mut self, c: u8) -> bool {
+    if self.feed_at(c) {
+      return true;
+    }
+    self.feed_ident(c)
+  }
+
+  #[inline]
+  fn feed_at(&mut self, c: u8) -> bool {
+    if c == b'@' {
+      self.at_state = 1;
+      return false;
+    }
+    self.at_state = match (self.at_state, c) {
+      (1, b'i') => 2,
+      (2, b'm') => 3,
+      (3, b'p') => 4,
+      (4, b'o') => 5,
+      (5, b'r') => 6,
+      (6, b't') => return true,
+      (1, b'c') => 8,
+      (8, b'h') => 9,
+      (9, b'a') => 10,
+      (10, b'r') => 11,
+      (11, b's') => 12,
+      (12, b'e') => 13,
+      (13, b't') => return true,
+      _ => 0,
+    };
+    false
+  }
+
+  #[inline]
+  fn feed_ident(&mut self, c: u8) -> bool {
+    if is_css_ident_byte(c) {
+      match self.ident_state {
+        IdentState::Ready | IdentState::WaitTrailing(_) => {
+          self.ident[0] = c;
+          self.ident_state = IdentState::InIdent(1);
+        }
+        IdentState::InIdent(len) => {
+          let n = len as usize;
+          if n < self.ident.len() {
+            self.ident[n] = c;
+            let next = len + 1;
+            if next == 12 && &self.ident[..12] == b"-moz-binding" {
+              return true;
+            }
+            self.ident_state = IdentState::InIdent(next);
+          } else {
+            self.ident_state = IdentState::Overflow;
           }
         }
+        IdentState::Overflow => {}
+      }
+      return false;
+    }
+    match self.ident_state {
+      IdentState::WaitTrailing(expected) => {
+        if c == expected {
+          return true;
+        }
+        if !c.is_ascii_whitespace() {
+          self.ident_state = IdentState::Ready;
+        }
+      }
+      IdentState::InIdent(len) => {
+        let expected = match &self.ident[..len as usize] {
+          b"javascript" | b"vbscript" | b"data" | b"behavior" => Some(b':'),
+          b"expression" | b"url" | b"image-set" | b"-webkit-image-set" => Some(b'('),
+          _ => None,
+        };
+        if let Some(tc) = expected {
+          if c == tc {
+            return true;
+          }
+          self.ident_state = if c.is_ascii_whitespace() { IdentState::WaitTrailing(tc) } else { IdentState::Ready };
+        } else {
+          self.ident_state = IdentState::Ready;
+        }
+      }
+      IdentState::Ready | IdentState::Overflow => {
+        self.ident_state = IdentState::Ready;
       }
     }
-    i = pos + 1;
+    false
   }
-  false
 }
 
 pub(crate) fn is_safe_head_style(css: &str) -> bool {
@@ -154,11 +240,19 @@ pub(crate) fn is_safe_head_style(css: &str) -> bool {
   if memchr(0, b).is_some() {
     return false;
   }
-  let mut norm = Vec::with_capacity(b.len());
-  let mut norm_stripped = Vec::new();
+  let mut spaced = CssTokenMatcher::new();
+  let mut stripped = CssTokenMatcher::new();
   let mut has_comment = false;
   let mut state = CssState::Normal;
   let mut i = 0;
+  macro_rules! push_byte {
+    ($c:expr) => {{
+      let c = $c;
+      if spaced.feed(c) || (has_comment && stripped.feed(c)) {
+        return false;
+      }
+    }};
+  }
   while i < b.len() {
     match state {
       CssState::Comment => {
@@ -172,103 +266,72 @@ pub(crate) fn is_safe_head_style(css: &str) -> bool {
         }
       }
       CssState::Normal => {
-        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+        let c = b[i];
+        if c == b'/' && b.get(i + 1) == Some(&b'*') {
           if !has_comment {
-            norm_stripped.reserve(b.len());
-            norm_stripped.extend_from_slice(&norm);
+            stripped = spaced;
             has_comment = true;
           }
-          norm.push(b' ');
+          if spaced.feed(b' ') {
+            return false;
+          }
           i += 2;
           state = CssState::Comment;
-        } else if matches!(b[i], b'"' | b'\'') {
-          norm.push(b[i]);
-          if has_comment {
-            norm_stripped.push(b[i]);
-          }
-          state = CssState::String(b[i]);
+        } else if matches!(c, b'"' | b'\'') {
+          push_byte!(c);
+          state = CssState::String(c);
           i += 1;
-        } else if b[i] == b'\\' {
+        } else if c == b'\\' {
           i += 1;
           if i >= b.len() {
             break;
           }
-          let start = norm.len();
-          if !decode_css_escape(b, &mut i, &mut norm) {
-            return false;
-          }
-          if has_comment {
-            norm_stripped.extend_from_slice(&norm[start..]);
+          match decode_css_escape(b, &mut i) {
+            Ok(Some(decoded)) => push_byte!(decoded),
+            Ok(None) => {}
+            Err(()) => return false,
           }
         } else {
-          let c = b[i].to_ascii_lowercase();
-          norm.push(c);
-          if has_comment {
-            norm_stripped.push(c);
-          }
+          push_byte!(c.to_ascii_lowercase());
           i += 1;
         }
       }
       CssState::String(quote) => {
-        if b[i] == quote {
-          norm.push(quote);
-          if has_comment {
-            norm_stripped.push(quote);
-          }
+        let c = b[i];
+        if c == quote {
+          push_byte!(quote);
           state = CssState::Normal;
           i += 1;
-        } else if matches!(b[i], b'\n' | b'\r' | b'\x0C') {
+        } else if matches!(c, b'\n' | b'\r' | b'\x0C') {
           return false;
-        } else if b[i] == b'\\' {
+        } else if c == b'\\' {
           i += 1;
           if i >= b.len() {
             return false;
           }
-          let start = norm.len();
-          if !decode_css_escape(b, &mut i, &mut norm) {
-            return false;
-          }
-          if has_comment {
-            norm_stripped.extend_from_slice(&norm[start..]);
+          match decode_css_escape(b, &mut i) {
+            Ok(Some(decoded)) => push_byte!(decoded),
+            Ok(None) => {}
+            Err(()) => return false,
           }
         } else {
-          let c = b[i].to_ascii_lowercase();
-          norm.push(c);
-          if has_comment {
-            norm_stripped.push(c);
-          }
+          push_byte!(c.to_ascii_lowercase());
           i += 1;
         }
       }
     }
   }
-  if state != CssState::Normal {
-    return false;
-  }
-  const FORBIDDEN: &[(&[u8], bool, Option<u8>)] = &[
-    (b"@import", false, None),
-    (b"@charset", false, None),
-    (b"javascript", true, Some(b':')),
-    (b"vbscript", true, Some(b':')),
-    (b"data", true, Some(b':')),
-    (b"expression", true, Some(b'(')),
-    (b"-moz-binding", true, None),
-    (b"behavior", true, Some(b':')),
-    (b"url", true, Some(b'(')),
-    (b"image-set", true, Some(b'(')),
-    (b"-webkit-image-set", true, Some(b'(')),
-  ];
-  !FORBIDDEN.iter().any(|&(needle, boundary, trailing)| contains_css_token(&norm, needle, boundary, trailing) || (has_comment && contains_css_token(&norm_stripped, needle, boundary, trailing)))
+  state == CssState::Normal
 }
 
-fn decode_css_escape(b: &[u8], i: &mut usize, norm: &mut Vec<u8>) -> bool {
+fn decode_css_escape(b: &[u8], i: &mut usize) -> Result<Option<u8>, ()> {
   if b[*i] == b'\r' && b.get(*i + 1) == Some(&b'\n') {
     *i += 2;
-    return true;
+    return Ok(None);
   }
   if matches!(b[*i], b'\n' | b'\r' | b'\x0C') {
     *i += 1;
-    return true;
+    return Ok(None);
   }
   if b[*i].is_ascii_hexdigit() {
     let mut val = 0u32;
@@ -289,14 +352,14 @@ fn decode_css_escape(b: &[u8], i: &mut usize, norm: &mut Vec<u8>) -> bool {
       *i += 1;
     }
     if val == 0 {
-      return false;
+      return Err(());
     }
-    norm.push(if val < 0x80 { (val as u8).to_ascii_lowercase() } else { 0xFF });
+    Ok(Some(if val < 0x80 { (val as u8).to_ascii_lowercase() } else { 0xFF }))
   } else {
-    norm.push(b[*i].to_ascii_lowercase());
+    let out = b[*i].to_ascii_lowercase();
     *i += 1;
+    Ok(Some(out))
   }
-  true
 }
 
 pub(crate) fn allowlisted_charset(charset: &str) -> Option<&'static str> {

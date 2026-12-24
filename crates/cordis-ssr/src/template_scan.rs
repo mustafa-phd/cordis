@@ -2,7 +2,7 @@ use crate::{
   sanitize::is_boundary_byte,
   scan::{CdataState, CommentState, ScriptEsc, step_tag_attr_state},
 };
-use memchr::{memchr, memchr2};
+use memchr::{memchr, memchr2, memchr3};
 use std::{borrow::Cow, prelude::v1::*};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -214,7 +214,117 @@ enum TagStop {
   Eof,
 }
 
+fn advance_tag_state_no_eq(seg: &[u8], mut st: u8) -> u8 {
+  if seg.is_empty() {
+    return st;
+  }
+  let mut idx = 0usize;
+  if st == 5 {
+    let Some(ws) = seg.iter().position(u8::is_ascii_whitespace) else {
+      return 5;
+    };
+    st = 1;
+    idx = ws + 1;
+  } else if st == 0 {
+    let Some(p) = seg.iter().position(|&c| c.is_ascii_whitespace() || c == b'/') else {
+      return 0;
+    };
+    st = if seg[p] == b'/' { 6 } else { 1 };
+    idx = p + 1;
+  }
+  let tail = &seg[idx..];
+  if tail.is_empty() {
+    return st;
+  }
+  let last = tail[tail.len() - 1];
+  if !last.is_ascii_whitespace() && last != b'/' {
+    return 2;
+  }
+  let mut end = tail.len();
+  while end > 0 && tail[end - 1].is_ascii_whitespace() {
+    end -= 1;
+  }
+  if end < tail.len() {
+    if end == 0 {
+      return match st {
+        2 | 3 => 3,
+        _ => 1,
+      };
+    }
+    let before_ws = advance_tag_state_no_eq(&tail[..end], st);
+    return match before_ws {
+      2 | 3 => 3,
+      _ => 1,
+    };
+  }
+  let mut slashes = 0usize;
+  while slashes < tail.len() && tail[tail.len() - 1 - slashes] == b'/' {
+    slashes += 1;
+  }
+  let before_slashes = if slashes == tail.len() {
+    st
+  } else {
+    let prev = tail[tail.len() - 1 - slashes];
+    if prev.is_ascii_whitespace() { 1 } else { 2 }
+  };
+  let first_slash = if before_slashes <= 3 { 6 } else { 2 };
+  if slashes == 1 {
+    first_slash
+  } else if first_slash == 6 {
+    if !slashes.is_multiple_of(2) { 6 } else { 2 }
+  } else if slashes.is_multiple_of(2) {
+    6
+  } else {
+    2
+  }
+}
+
+fn scan_tag_unquoted_fast(b: &[u8], mut i: usize, st: &mut u8) -> TagStop {
+  loop {
+    if *st == 4 {
+      while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+      }
+      if i >= b.len() {
+        return TagStop::Eof;
+      }
+      match b[i] {
+        b'>' => return TagStop::Gt(i, false),
+        b'<' => return TagStop::Lt(i),
+        c @ (b'"' | b'\'') => return TagStop::Quote(i, c),
+        _ => {
+          *st = 5;
+          i += 1;
+        }
+      }
+    }
+    let Some(rel) = memchr3(b'>', b'<', b'=', &b[i..]) else {
+      *st = advance_tag_state_no_eq(&b[i..], *st);
+      return TagStop::Eof;
+    };
+    let pos = i + rel;
+    match b[pos] {
+      b'>' => {
+        let self_closing = if rel == 0 { *st == 6 } else { b[pos - 1] == b'/' && advance_tag_state_no_eq(&b[i..pos], *st) == 6 };
+        return TagStop::Gt(pos, self_closing);
+      }
+      b'<' => {
+        *st = advance_tag_state_no_eq(&b[i..pos], *st);
+        return TagStop::Lt(pos);
+      }
+      _ => {
+        let cur = advance_tag_state_no_eq(&b[i..pos], *st);
+        *st = step_tag_attr_state(cur, b'=');
+        i = pos + 1;
+      }
+    }
+  }
+}
+
 fn scan_tag_unquoted(b: &[u8], mut i: usize, st: &mut u8, mut track: Option<(TagPending, &mut TagAttrTrack)>) -> TagStop {
+  if track.is_none() {
+    return scan_tag_unquoted_fast(b, i, st);
+  }
   while i < b.len() {
     let prev = *st;
     match b[i] {
@@ -305,6 +415,12 @@ impl TemplateScanState {
   }
   pub(crate) fn is_html_data(&self) -> bool {
     self.mode == ScanMode::Data && self.raw_tag.is_none() && !self.in_foreign()
+  }
+  pub(crate) fn is_root_html_data(&self) -> bool {
+    self.mode == ScanMode::Data && self.raw_tag.is_none() && self.ns_len == 0 && self.ns_overflow == 0
+  }
+  pub(crate) fn can_emit_plain_text(&self) -> bool {
+    self.mode == ScanMode::Data && !self.script_esc.is_active()
   }
   fn push_ns(&mut self, frame: NsFrame) {
     let len = self.ns_len as usize;

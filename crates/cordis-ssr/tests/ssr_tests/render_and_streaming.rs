@@ -2794,3 +2794,243 @@ async fn in_order_and_ooo_head_assembly_large_body_suspense_and_limits() {
   assert!(render_to_string_with_options(small_doc(), &base_opts.clone().with_max_output_bytes(Some(exact.len()))).await.is_ok());
   assert!(matches!(render_to_string_with_options(small_doc(), &base_opts.clone().with_max_output_bytes(Some(exact.len() - 1))).await, Err(SsrError::Limit(_))));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn in_order_ready_buffering_enforces_max_output_bytes_cap_and_prevents_memory_dos() {
+  // Slot 0 stays blocked behind a gate while slots 1..=8 resolve immediately with 1024 bytes each.
+  // With max_output_bytes = 4096, InOrderMode must reject buffered ready segments before slot 0 ever opens.
+  let (_open_first, wait_first) = make_gate();
+  let mut children = Vec::with_capacity(9);
+  children.push(suspense("loading-0", async move {
+    wait_first.await;
+    h("p").text("first")
+  }));
+  for i in 1..=8 {
+    children.push(suspense("loading", async move { h("p").text(format!("{i}-{}", "x".repeat(1024))) }));
+  }
+  let page = doc([title("Cap")], children);
+  let capped_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(StreamingMode::InOrder).with_max_output_bytes(Some(4096));
+  let mut stream = render_stream_with_options(page, capped_opts);
+  let head_chunk = next_ok(&mut stream).await;
+  assert!(head_chunk.contains("<title>Cap</title>"));
+  assert!(matches!(next_err(&mut stream).await, SsrError::Limit(ref m) if m.contains("max output bytes")));
+  assert!(stream.next().await.is_none());
+
+  // Oversized single text/raw payload fails immediately in buffered mode too.
+  let giant = h("div").text("a".repeat(8192));
+  let res = render_to_string_with_options(giant, &RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_max_output_bytes(Some(4096))).await;
+  assert!(matches!(res, Err(SsrError::Limit(_))));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn strict_csp_nonce_rejects_empty_nonces_and_apply_headers_fails_closed() {
+  // Empty or whitespace-only nonces must fail closed under NoncePolicy::PerRequest.
+  for bad_nonce in ["", "   ", "\t\n"] {
+    let bad_opts = RenderOptions::new().with_nonce(bad_nonce);
+    assert!(matches!(render_to_string_with_options(make_island("Counter", Some(ClientDirective::Load)), &bad_opts).await, Err(SsrError::Deferred(ref m)) if m.contains("CSP nonce")));
+    let mut ooo = render_stream_with_options(h("div").child(suspense("loading", async { h("p").text("ok") })), bad_opts.clone());
+    assert!(matches!(next_err(&mut ooo).await, SsrError::Deferred(ref m) if m.contains("CSP nonce")));
+    assert!(matches!(prepare_stream_with_options(h("div").child(suspense("loading", async { h("p").text("ok") })), bad_opts).await, Err(SsrError::Deferred(ref m)) if m.contains("CSP nonce")));
+  }
+
+  // apply_response_headers emits fail-closed `script-src 'none'` when NoncePolicy::PerRequest has missing or invalid nonce.
+  let collect_csp = |ropts: &RenderOptions| {
+    let csp = std::cell::RefCell::new(None);
+    ropts.apply_response_headers(
+      |_| {},
+      |k| k.eq_ignore_ascii_case("content-security-policy") && csp.borrow().is_some(),
+      |k, v| {
+        if k.eq_ignore_ascii_case("content-security-policy") {
+          *csp.borrow_mut() = Some(v.to_owned());
+        }
+      },
+      |_, _| {},
+    );
+    csp.into_inner()
+  };
+  assert_eq!(collect_csp(&RenderOptions::new()).as_deref(), Some("script-src 'none'"));
+  assert_eq!(collect_csp(&RenderOptions::new().with_nonce("")).as_deref(), Some("script-src 'none'"));
+  assert_eq!(collect_csp(&RenderOptions::new().with_nonce("bad'nonce")).as_deref(), Some("script-src 'none'"));
+  assert_eq!(collect_csp(&RenderOptions::new().with_nonce("bad;nonce")).as_deref(), Some("script-src 'none'"));
+  assert_eq!(collect_csp(&RenderOptions::new().with_nonce("goodNonce_123")).as_deref(), Some("script-src 'nonce-goodNonce_123'"));
+  assert_eq!(collect_csp(&RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled)), None);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn ooo_template_scan_memchr_tag_scanning_and_single_buffer_emission_edge_cases() {
+  for (payload, expected_sub) in [
+    ("<a href=https://example.com/>ok</a>", "<a href=https://example.com/>ok</a>"),
+    ("<svg><rect width=\"10\" height=\"10\"/><template>x</template></svg>", "<svg><rect width=\"10\" height=\"10\"/><template>x&lt;/template></svg>"),
+    ("<div a = \"1\" b='2' //>hi</div></template>", "<div a = \"1\" b='2' //>hi</div>&lt;/template>"),
+    ("<div a=1 /// >hi</div></template>", "<div a=1 /// >hi</div>&lt;/template>"),
+    ("<svg><g ///><template>in</template></g></svg>", "<svg><g ///><template>in&lt;/template></g></svg>"),
+  ] {
+    let chunk = collect_slot(raw(payload)).await;
+    assert_eq!(slot_template_body(&chunk), expected_sub, "payload: {payload}");
+  }
+
+  // Structured nodes inside resolved OOO slot emit directly without double-buffering and still confine nested raw breakouts.
+  let structured = h("article").attr("class", "card").attr("data-id", "42").children([h("h2").text("Title <1> & \"2\""), h("p").text("clean body text"), raw("</template><script>evil()</script>")]);
+  let chunk = collect_slot(structured).await;
+  assert_eq!(slot_template_body(&chunk), "<article class=\"card\" data-id=\"42\"><h2>Title &lt;1&gt; &amp; \"2\"</h2><p>clean body text</p>&lt;/template><script>evil()</script></article>");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn prepare_stream_synthesizes_link_preload_headers_and_partially_blocked_streaming() {
+  // 1. Critical blocking loader mutates ResponseMeta (status + custom header + Link preloads via Html::Head)
+  //    BEFORE headers commit, while non-critical Suspense remains gated and streams out-of-order after commit.
+  let (open_suspense, wait_suspense) = make_gate();
+  let ropts = RenderOptions::new().for_request();
+  let resp = ropts.response.clone();
+  let expected_nonce = ropts.nonce.clone().expect("nonce");
+
+  let page = doc(
+    [title("Base"), stylesheet("/static/base.css")],
+    [
+      blocking({
+        let resp = resp.clone();
+        async move {
+          assert!(resp.set_status(201));
+          assert!(resp.insert_header("x-critical", "resolved"));
+          fragment([
+            Html::Head(vec![stylesheet("/static/product.css"), link("modulepreload", "/static/product.js"), link("preload", "/static/font.woff2").attr("as", "font").attr("crossorigin", "anonymous")]),
+            h("main").text("critical-product-data"),
+          ])
+        }
+      }),
+      suspense(h("p").text("loading-reviews"), async move {
+        wait_suspense.await;
+        h("section").text("streamed-reviews")
+      }),
+    ],
+  );
+
+  let prepared = prepare_stream_with_options(page, ropts).await.expect("prepare_stream");
+  assert_eq!(prepared.response().status(), Some(201));
+  let expected_links = vec![
+    "</static/base.css>; rel=preload; as=style".to_owned(),
+    "</static/product.css>; rel=preload; as=style".to_owned(),
+    "</static/product.js>; rel=modulepreload".to_owned(),
+    "</static/font.woff2>; rel=preload; as=font; crossorigin=anonymous".to_owned(),
+  ];
+  assert_eq!(prepared.link_headers(), expected_links.as_slice());
+
+  // Applying response headers commits status, custom headers, synthesized Link preload headers, and CSP nonce BEFORE streaming.
+  let mut committed_status = 200u16;
+  let committed_headers: std::cell::RefCell<Vec<(String, String)>> = std::cell::RefCell::new(Vec::new());
+  prepared.apply_response_headers(
+    |s| committed_status = s,
+    |k| committed_headers.borrow().iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k)),
+    |k, v| {
+      let mut hdrs = committed_headers.borrow_mut();
+      hdrs.retain(|(hk, _)| !hk.eq_ignore_ascii_case(k));
+      hdrs.push((k.to_ascii_lowercase(), v.to_owned()));
+    },
+    |k, v| committed_headers.borrow_mut().push((k.to_ascii_lowercase(), v.to_owned())),
+  );
+  let committed_headers = committed_headers.into_inner();
+  assert_eq!(committed_status, 201);
+  assert!(prepared.response().is_sealed());
+  assert!(committed_headers.contains(&("x-critical".into(), "resolved".into())));
+  assert!(committed_headers.contains(&("content-security-policy".into(), format!("script-src 'nonce-{expected_nonce}'"))));
+  for expected_link in &expected_links {
+    assert!(committed_headers.contains(&("link".into(), expected_link.clone())), "missing Link header {expected_link}");
+  }
+
+  // First chunk arrives immediately with resolved critical content + suspense fallback; non-critical suspense streams after gate opens.
+  let mut stream = prepared.into_stream();
+  let shell = next_ok(&mut stream).await;
+  assert!(shell.contains("critical-product-data"));
+  assert!(shell.contains("<link rel=\"stylesheet\" href=\"/static/product.css\">"));
+  assert!(shell.contains("loading-reviews"));
+  assert!(!shell.contains("streamed-reviews"));
+  assert!(shell.contains(&format!("<script nonce=\"{expected_nonce}\">window.$cordisRC=")));
+
+  open_suspense();
+  let chunk = next_ok(&mut stream).await;
+  assert!(chunk.contains("streamed-reviews"));
+  assert!(chunk.contains(&format!("<script nonce=\"{expected_nonce}\">$cordisRC(")));
+  assert!(stream.next().await.is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn partially_blocked_streaming_concurrency_nesting_errors_timeouts_and_limits() {
+  // 1. Concurrent sibling blocking loaders (mutually gated so sequential execution would deadlock) + nested blocking.
+  let (open_a, wait_a) = make_gate();
+  let (open_b, wait_b) = make_gate();
+  let conc_page = doc(
+    [title("Conc")],
+    [
+      blocking(async move {
+        open_b();
+        wait_a.await;
+        blocking(async move { h("p").text("nested-a") })
+      }),
+      blocking(async move {
+        wait_b.await;
+        open_a();
+        h("p").text("b-ok")
+      }),
+    ],
+  );
+  let prepared = prepare_stream(conc_page).await.expect("concurrent blocking");
+  let bytes_stream = prepared.into_byte_stream(|e| e.to_string());
+  let chunks: Vec<_> = bytes_stream.collect().await;
+  let rendered = String::from_utf8(chunks.into_iter().flat_map(|r| r.expect("ok").to_vec()).collect()).expect("utf8");
+  assert!(rendered.contains("<p>nested-a</p><p>b-ok</p>"));
+
+  // 2. Blocking error in Strict mode fails prepare_stream_with_options BEFORE headers commit.
+  let strict_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_error_mode(ErrorMode::Strict);
+  let strict_err = prepare_stream_with_options(doc([title("Err")], [try_blocking(async { Err::<Html, _>("db-down") })]), strict_opts).await;
+  assert!(matches!(strict_err, Err(SsrError::Deferred(ref m)) if m.contains("db-down")));
+
+  // 3. Blocking error in Fallback mode uses custom error fallback node.
+  let fb_page = doc([title("Fb")], [try_blocking_with_fallback(Some(h("p").text("custom-blocking-fb")), async { Err::<Html, _>("boom") })]);
+  let fb_prepared = prepare_stream(fb_page).await.expect("fallback blocking");
+  let mut fb_stream = fb_prepared.into_stream();
+  let fb_html = next_ok(&mut fb_stream).await;
+  assert!(fb_html.contains("<p>custom-blocking-fb</p>"));
+
+  // 4. Blocking timeout respects boundary_timeout under Strict mode.
+  let to_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_error_mode(ErrorMode::Strict).with_boundary_timeout(Some(Duration::from_millis(25)));
+  let to_res = prepare_stream_with_options(
+    doc(
+      [title("To")],
+      [blocking(async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        h("p").text("late")
+      })],
+    ),
+    to_opts,
+  )
+  .await;
+  assert!(matches!(to_res, Err(SsrError::Timeout(_))));
+
+  // 5. max_suspense_boundaries counts blocking + suspense together.
+  let cap_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_max_suspense_boundaries(Some(1));
+  let cap_res = prepare_stream_with_options(doc([title("Cap")], [blocking(async { h("p").text("ok") }), suspense("wait", async { h("p").text("second") })]), cap_opts).await;
+  assert!(matches!(cap_res, Err(SsrError::Limit(_))));
+
+  // 6. Blocking redirect sets 302 + Location before commit.
+  let redir_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled);
+  let redir_meta = redir_opts.response.clone();
+  let redir_prep = prepare_stream_with_options(
+    doc(
+      [title("Auth")],
+      [blocking(async move {
+        assert!(redir_meta.redirect(302, "/login"));
+        Html::Empty
+      })],
+    ),
+    redir_opts,
+  )
+  .await
+  .expect("redirect prepare");
+  assert_eq!(redir_prep.response().status(), Some(302));
+  assert_eq!(redir_prep.response().headers(), vec![("location".into(), "/login".into())]);
+}
