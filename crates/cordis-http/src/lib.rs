@@ -49,7 +49,7 @@ pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn bytes_to_native(data: Bytes) -> ntex::util::Bytes {
-  if data.is_empty() { ntex::util::Bytes::new() } else { ntex::util::Bytes::from(Vec::from(data)) }
+  if data.is_empty() { ntex::util::Bytes::new() } else { ntex::util::Bytes::copy_from_slice(&data) }
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn native_to_bytes(b: ntex::util::Bytes) -> Bytes {
@@ -110,31 +110,15 @@ pub fn mime_type_for_path(path: &str) -> &'static str {
   }
 }
 pub fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
-  let bytes = input.as_bytes();
-  let mut out = Vec::with_capacity(bytes.len());
-  let mut i = 0;
-  while i < bytes.len() {
-    if bytes[i] == b'%' {
-      let (Some(&h1), Some(&h2)) = (bytes.get(i + 1), bytes.get(i + 2)) else {
-        return Err("malformed percent-encoding");
-      };
-      let hex = |b: u8| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-      };
-      let (Some(hi), Some(lo)) = (hex(h1), hex(h2)) else {
-        return Err("malformed percent-encoding");
-      };
-      out.push((hi << 4) | lo);
-      i += 3;
-    } else {
-      out.push(bytes[i]);
-      i += 1;
+  let (b, mut i) = (input.as_bytes(), 0);
+  while let Some(rel) = memchr::memchr(b'%', &b[i..]) {
+    let p = i + rel;
+    if !b.get(p + 1).is_some_and(u8::is_ascii_hexdigit) || !b.get(p + 2).is_some_and(u8::is_ascii_hexdigit) {
+      return Err("malformed percent-encoding");
     }
+    i = p + 3;
   }
-  String::from_utf8(out).map_err(|_| "invalid UTF-8")
+  percent_encoding::percent_decode_str(input).decode_utf8().map(Cow::into_owned).map_err(|_| "invalid UTF-8")
 }
 pub fn sanitize_url(raw: &str) -> String {
   Url::parse(raw).map_or_else(
@@ -176,19 +160,6 @@ pub fn resolve_url(raw: &str, base_url: Option<&str>, params: &[(String, String)
   Ok(url)
 }
 
-fn lower_key<'a>(k: &'a str, buf: &'a mut [u8; 64]) -> Cow<'a, str> {
-  if !k.bytes().any(|b| b.is_ascii_uppercase()) {
-    Cow::Borrowed(k)
-  } else if k.len() <= buf.len() {
-    for (d, s) in buf.iter_mut().zip(k.bytes()) {
-      *d = s.to_ascii_lowercase();
-    }
-    Cow::Borrowed(std::str::from_utf8(&buf[..k.len()]).unwrap_or(k))
-  } else {
-    Cow::Owned(k.to_ascii_lowercase())
-  }
-}
-
 fn into_lower(mut s: String) -> String {
   if s.bytes().any(|b| b.is_ascii_uppercase()) {
     s.make_ascii_lowercase();
@@ -196,39 +167,25 @@ fn into_lower(mut s: String) -> String {
   s
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HttpHeaders {
-  entries: Arc<HashMap<String, Vec<String>>>,
-  #[allow(clippy::box_collection)]
-  delta: Option<Box<HashMap<String, Option<Vec<String>>>>>,
+  map: http::HeaderMap<Vec<String>>,
 }
-impl PartialEq for HttpHeaders {
-  fn eq(&self, other: &Self) -> bool {
-    if self.delta.is_none() && other.delta.is_none() {
-      return Arc::ptr_eq(&self.entries, &other.entries) || self.entries == other.entries;
-    }
-    if self.len() != other.len() {
-      return false;
-    }
-    self.live_entries().all(|(k, vs)| other.get_raw(k) == Some(vs))
-  }
-}
-impl Eq for HttpHeaders {}
 impl Serialize for HttpHeaders {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     use serde::ser::{SerializeMap, SerializeStruct};
-    struct Entries<'a>(&'a HttpHeaders);
+    struct Entries<'a>(&'a http::HeaderMap<Vec<String>>);
     impl Serialize for Entries<'_> {
       fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut m = s.serialize_map(Some(self.0.len()))?;
-        for (k, vs) in self.0.live_entries() {
-          m.serialize_entry(k, vs)?;
+        for (k, vs) in self.0.iter() {
+          m.serialize_entry(k.as_str(), vs)?;
         }
         m.end()
       }
     }
     let mut st = s.serialize_struct("W", 1)?;
-    st.serialize_field("entries", &Entries(self))?;
+    st.serialize_field("entries", &Entries(&self.map))?;
     st.end()
   }
 }
@@ -239,158 +196,97 @@ impl<'de> Deserialize<'de> for HttpHeaders {
       #[serde(default)]
       entries: HashMap<String, Vec<String>>,
     }
-    Ok(Self { entries: Arc::new(W::deserialize(d)?.entries), delta: None })
+    let mut out = Self::new();
+    for (k, vs) in W::deserialize(d)?.entries {
+      if let Ok(name) = http::header::HeaderName::from_bytes(k.as_bytes()) {
+        out.map.insert(name, vs);
+      }
+    }
+    Ok(out)
   }
 }
 impl HttpHeaders {
   pub fn new() -> Self {
     Self::default()
   }
-  fn get_raw(&self, lower_k: &str) -> Option<&[String]> {
-    if let Some(delta) = &self.delta
-      && let Some(entry) = delta.get(lower_k)
-    {
-      return entry.as_deref();
-    }
-    self.entries.get(lower_k).map(Vec::as_slice)
-  }
-  fn live_entries(&self) -> impl Iterator<Item = (&str, &[String])> {
-    let base = self.entries.iter().filter(|(k, _)| self.delta.as_ref().is_none_or(|d| !d.contains_key(k.as_str()))).map(|(k, vs)| (k.as_str(), vs.as_slice()));
-    let overlay = self.delta.iter().flat_map(|d| d.iter()).filter_map(|(k, opt)| opt.as_deref().map(|vs| (k.as_str(), vs)));
-    base.chain(overlay)
-  }
   pub fn is_empty(&self) -> bool {
-    self.len() == 0
+    self.map.is_empty()
   }
   pub fn len(&self) -> usize {
-    let Some(delta) = &self.delta else {
-      return self.entries.len();
-    };
-    let mut n = self.entries.len();
-    for (k, opt) in delta.iter() {
-      match (self.entries.contains_key(k), opt.is_some()) {
-        (false, true) => n += 1,
-        (true, false) => n -= 1,
-        _ => {}
-      }
-    }
-    n
+    self.map.len()
   }
-  fn set_lower(&mut self, k: String, v: String) {
-    if self.delta.is_none()
-      && let Some(map) = Arc::get_mut(&mut self.entries)
-    {
-      map.insert(k, vec![v]);
-    } else {
-      self.delta.get_or_insert_with(Default::default).insert(k, Some(vec![v]));
+  fn set_name(&mut self, name: http::header::HeaderName, v: String) {
+    self.map.insert(name, vec![v]);
+  }
+  fn append_name(&mut self, name: http::header::HeaderName, v: String) {
+    match self.map.entry(name) {
+      http::header::Entry::Occupied(mut e) => e.get_mut().push(v),
+      http::header::Entry::Vacant(e) => {
+        e.insert(vec![v]);
+      }
     }
   }
   pub fn set(&mut self, k: impl Into<String>, v: impl Into<String>) {
-    self.set_lower(into_lower(k.into()), v.into());
+    if let Ok(name) = http::header::HeaderName::from_bytes(k.into().as_bytes()) {
+      self.set_name(name, v.into());
+    }
   }
   pub fn with(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
     self.set(k, v);
     self
   }
-  fn append_lower(&mut self, k: impl Into<String>, v: impl Into<String>) {
-    let (k, v) = (k.into(), v.into());
-    if self.delta.is_none()
-      && let Some(map) = Arc::get_mut(&mut self.entries)
-    {
-      map.entry(k).or_default().push(v);
-      return;
-    }
-    let delta = self.delta.get_or_insert_with(Default::default);
-    if let Some(slot) = delta.get_mut(&k) {
-      match slot {
-        Some(vs) => vs.push(v),
-        None => *slot = Some(vec![v]),
-      }
-    } else {
-      let mut vs = self.entries.get(&k).cloned().unwrap_or_default();
-      vs.push(v);
-      delta.insert(k, Some(vs));
-    }
-  }
   pub fn append(&mut self, k: impl Into<String>, v: impl Into<String>) {
-    self.append_lower(into_lower(k.into()), v);
+    if let Ok(name) = http::header::HeaderName::from_bytes(k.into().as_bytes()) {
+      self.append_name(name, v.into());
+    }
   }
   pub fn remove(&mut self, k: &str) -> Option<Vec<String>> {
-    let mut b = [0u8; 64];
-    let lk = lower_key(k, &mut b);
-    if self.delta.is_none()
-      && let Some(map) = Arc::get_mut(&mut self.entries)
-    {
-      return map.remove(lk.as_ref());
-    }
-    if let Some(delta) = &mut self.delta
-      && let Some(slot) = delta.get_mut(lk.as_ref())
-    {
-      return if self.entries.contains_key(lk.as_ref()) { slot.take() } else { delta.remove(lk.as_ref()).flatten() };
-    }
-    let prev = self.entries.get(lk.as_ref())?.clone();
-    self.delta.get_or_insert_with(Default::default).insert(lk.into_owned(), None);
-    Some(prev)
-  }
-  fn lookup(&self, k: &str) -> Option<&[String]> {
-    let mut b = [0u8; 64];
-    self.get_raw(lower_key(k, &mut b).as_ref())
+    self.map.remove(k)
   }
   pub fn contains(&self, k: &str) -> bool {
-    self.lookup(k).is_some()
+    self.map.contains_key(k)
   }
   pub fn get(&self, k: &str) -> Option<&str> {
-    self.lookup(k).and_then(|v| v.first()).map(String::as_str)
+    self.map.get(k).and_then(|v| v.first()).map(String::as_str)
   }
   pub fn get_all(&self, k: &str) -> &[String] {
-    self.lookup(k).unwrap_or(&[])
+    self.map.get(k).map_or(&[], Vec::as_slice)
   }
   pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-    self.live_entries().flat_map(|(k, vs)| vs.iter().map(move |v| (k, v.as_str())))
+    self.map.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k.as_str(), v.as_str())))
   }
   pub fn set_sanitized(&mut self, k: &str, v: &str) {
-    if is_valid_http_token(k) {
-      self.set_lower(k.to_ascii_lowercase(), sanitize_header_value(v).into_owned());
+    if is_valid_http_token(k)
+      && let Ok(name) = http::header::HeaderName::from_bytes(k.as_bytes())
+    {
+      self.set_name(name, sanitize_header_value(v).into_owned());
     }
   }
   pub fn append_sanitized(&mut self, k: &str, v: &str) {
-    if is_valid_http_token(k) {
-      self.append_lower(k.to_ascii_lowercase(), sanitize_header_value(v).into_owned());
+    if is_valid_http_token(k)
+      && let Ok(name) = http::header::HeaderName::from_bytes(k.as_bytes())
+    {
+      self.append_name(name, sanitize_header_value(v).into_owned());
     }
   }
   pub fn extend_from(&mut self, other: &Self) {
-    for (k, v) in other.iter() {
-      self.append_lower(k, v);
+    for (k, vs) in other.map.iter() {
+      match self.map.entry(k.clone()) {
+        http::header::Entry::Occupied(mut e) => e.get_mut().extend(vs.iter().cloned()),
+        http::header::Entry::Vacant(e) => {
+          e.insert(vs.clone());
+        }
+      }
     }
   }
   pub fn retain_keys(&mut self, mut keep: impl FnMut(&str) -> bool) {
-    if self.delta.is_none()
-      && let Some(map) = Arc::get_mut(&mut self.entries)
-    {
-      map.retain(|k, _| keep(k));
-      return;
-    }
-    let delta = self.delta.get_or_insert_with(Default::default);
-    delta.retain(|k, opt| {
-      if opt.is_some() && !keep(k) {
-        if self.entries.contains_key(k) {
-          *opt = None;
-          true
-        } else {
-          false
-        }
-      } else {
-        true
-      }
-    });
-    for k in self.entries.keys() {
-      if !delta.contains_key(k) && !keep(k) {
-        delta.insert(k.clone(), None);
-      }
+    let drop_keys: Vec<http::header::HeaderName> = self.map.keys().filter(|k| !keep(k.as_str())).cloned().collect();
+    for k in drop_keys {
+      self.map.remove(k);
     }
   }
   pub fn get_joined(&self, k: &str) -> Option<Cow<'_, str>> {
-    match self.lookup(k)? {
+    match self.get_all(k) {
       [] => None,
       [only] => Some(Cow::Borrowed(only.as_str())),
       many => Some(Cow::Owned(many.join(", "))),
@@ -400,8 +296,10 @@ impl HttpHeaders {
   pub fn from_ntex(map: &ntex::http::HeaderMap) -> Self {
     let mut out = Self::new();
     for (k, v) in map.iter() {
-      if let Ok(val) = v.to_str() {
-        out.append_lower(k.as_str(), val);
+      if let Ok(val) = v.to_str()
+        && let Ok(name) = http::header::HeaderName::from_bytes(k.as_str().as_bytes())
+      {
+        out.append_name(name, val.to_owned());
       }
     }
     out
@@ -1582,6 +1480,7 @@ impl ResponseBody {
   pub fn max_body_bytes(&self) -> Option<usize> {
     self.max_body_bytes
   }
+  #[cfg(not(target_arch = "wasm32"))]
   fn set_abort_guard(&self, g: AbortGuard) {
     if let Ok(mut slot) = self.guard.lock() {
       *slot = Some(g);
@@ -1653,8 +1552,46 @@ impl ResponseBody {
       None => Ok(None),
     }
   }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn wrap_deadline(&self, dl: tokio::time::Instant, ms: u64, method: String, url: String) {
+    if let Ok(mut g) = self.inner.lock() {
+      let inner = match g.take() {
+        Some(BodyInner::Stream(s)) => (s, false),
+        Some(BodyInner::ReadyStream(s)) => (s, true),
+        other => {
+          *g = other;
+          return;
+        }
+      };
+      let timed: BoxByteStream = Box::pin(stream::unfold(Some((inner.0, method, url)), move |state| async move {
+        let (mut s, m, u) = state?;
+        match tokio::time::timeout_at(dl, s.next()).await {
+          Ok(Some(item)) => Some((item, Some((s, m, u)))),
+          Ok(None) => None,
+          Err(_) => Some((Err(HttpError::timeout(&m, &u, ms)), None)),
+        }
+      }));
+      *g = Some(if inner.1 { BodyInner::ReadyStream(timed) } else { BodyInner::Stream(timed) });
+    }
+  }
+
   pub async fn bytes(&self) -> Result<Bytes, HttpError> {
     self.check_declared_len()?;
+    if let Ok(mut g) = self.inner.lock() {
+      match g.take() {
+        None | Some(BodyInner::Empty) => {
+          drop(g);
+          let _ = self.take_abort_guard();
+          return Ok(Bytes::new());
+        }
+        Some(BodyInner::Buffered(c)) => {
+          drop(g);
+          let _ = self.take_abort_guard();
+          return if self.max_body_bytes.is_some_and(|m| c.len() > m) { Err(HttpError::decode_error("response body exceeded max_body_bytes")) } else { Ok(c) };
+        }
+        other => *g = other,
+      }
+    }
     let mut s = self.into_stream();
     let Some(first) = s.next().await.transpose()? else {
       return Ok(Bytes::new());
@@ -1664,13 +1601,13 @@ impl ResponseBody {
     };
     let cap =
       self.declared_len.and_then(|d| usize::try_from(d).ok()).map(|d| d.min(self.max_body_bytes.unwrap_or(usize::MAX)).min(4 * 1024 * 1024)).unwrap_or(0).max(first.len().saturating_add(second.len()));
-    let mut buf = Vec::with_capacity(cap);
+    let mut buf = bytes::BytesMut::with_capacity(cap);
     buf.extend_from_slice(&first);
     buf.extend_from_slice(&second);
     while let Some(c) = s.next().await {
       buf.extend_from_slice(&c?);
     }
-    Ok(Bytes::from(buf))
+    Ok(buf.freeze())
   }
 }
 
@@ -1740,8 +1677,14 @@ impl HttpResponse {
   pub fn sse_stream(&self) -> SseStream {
     SseStream::new(self.stream())
   }
+  pub fn sse_stream_with_limits(&self, limits: SseLimits) -> SseStream {
+    SseStream::with_limits(self.stream(), limits)
+  }
   pub fn sse(self) -> SseStream {
     self.sse_stream()
+  }
+  pub fn sse_with_limits(self, limits: SseLimits) -> SseStream {
+    self.sse_stream_with_limits(limits)
   }
   pub fn cancel(&self) {
     self.body.cancel()
@@ -1830,10 +1773,29 @@ impl SseEvent {
     decode_json_bytes(self.data.as_bytes())
   }
 }
+pub const DEFAULT_SSE_MAX_LINE_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_SSE_MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
+pub const DEFAULT_SSE_MAX_FIELD_BYTES: usize = 64 * 1024;
+pub const DEFAULT_SSE_MAX_PENDING_EVENTS: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SseLimits {
+  pub max_line_bytes: usize,
+  pub max_event_bytes: usize,
+  pub max_field_bytes: usize,
+  pub max_pending_events: usize,
+}
+impl Default for SseLimits {
+  fn default() -> Self {
+    Self { max_line_bytes: DEFAULT_SSE_MAX_LINE_BYTES, max_event_bytes: DEFAULT_SSE_MAX_EVENT_BYTES, max_field_bytes: DEFAULT_SSE_MAX_FIELD_BYTES, max_pending_events: DEFAULT_SSE_MAX_PENDING_EVENTS }
+  }
+}
+
 #[derive(Default)]
 struct SseState {
   buf: Vec<u8>,
   pending: VecDeque<SseEvent>,
+  limits: SseLimits,
   bom_checked: bool,
   pending_cr: bool,
   eof: bool,
@@ -1850,7 +1812,10 @@ pub struct SseStream {
 }
 impl SseStream {
   pub fn new(inner: BoxByteStream) -> Self {
-    Self { inner, st: SseState::default() }
+    Self::with_limits(inner, SseLimits::default())
+  }
+  pub fn with_limits(inner: BoxByteStream, limits: SseLimits) -> Self {
+    Self { inner, st: SseState { limits, ..SseState::default() } }
   }
   pub fn last_event_id(&self) -> &str {
     &self.st.last_id
@@ -1858,10 +1823,17 @@ impl SseStream {
   pub fn retry_ms(&self) -> Option<u64> {
     self.st.retry_ms
   }
-  fn push_bytes(&mut self, chunk: &[u8]) {
+  fn push_bytes(&mut self, chunk: &[u8]) -> Result<(), HttpError> {
     let st = &mut self.st;
     if chunk.is_empty() {
-      return;
+      return Ok(());
+    }
+    let first_eol = memchr::memchr2(b'\n', b'\r', chunk);
+    let prefix_len = first_eol.unwrap_or(chunk.len());
+    let pending_lf = usize::from(st.pending_cr && st.buf.is_empty() && chunk.first() == Some(&b'\n'));
+    if st.buf.len().saturating_add(prefix_len).saturating_sub(pending_lf) > st.limits.max_line_bytes {
+      st.clear_on_error();
+      return Err(HttpError::decode_error("SSE line exceeded max_line_bytes"));
     }
     st.buf.extend_from_slice(chunk);
     if !st.bom_checked {
@@ -1873,11 +1845,15 @@ impl SseStream {
       } else if st.buf[0] != 0xEF || (st.buf.len() == 2 && st.buf[1] != 0xBB) {
         st.bom_checked = true;
       } else {
-        return;
+        return Ok(());
       }
     }
     let mut start = usize::from(std::mem::take(&mut st.pending_cr) && st.buf.first() == Some(&b'\n'));
     while let Some(rel) = memchr::memchr2(b'\n', b'\r', &st.buf[start..]) {
+      if rel > st.limits.max_line_bytes {
+        st.clear_on_error();
+        return Err(HttpError::decode_error("SSE line exceeded max_line_bytes"));
+      }
       let end = start + rel;
       let line = String::from_utf8_lossy(&st.buf[start..end]).into_owned();
       if st.buf[end] == b'\r' {
@@ -1890,43 +1866,71 @@ impl SseStream {
       } else {
         start = end + 1;
       }
-      st.process_line(&line);
+      if let Err(err) = st.process_line(&line) {
+        st.clear_on_error();
+        return Err(err);
+      }
     }
     if start > 0 {
       st.buf.drain(..start);
     }
+    if st.buf.len() > st.limits.max_line_bytes {
+      st.clear_on_error();
+      return Err(HttpError::decode_error("SSE line exceeded max_line_bytes"));
+    }
+    Ok(())
   }
 }
 impl SseState {
-  fn process_line(&mut self, line: &str) {
+  fn clear_on_error(&mut self) {
+    self.eof = true;
+    self.buf.clear();
+    self.pending.clear();
+    self.event_type.clear();
+    self.data.clear();
+    self.last_id_buf.clear();
+  }
+  fn process_line(&mut self, line: &str) -> Result<(), HttpError> {
     if line.is_empty() {
       self.last_id.clone_from(&self.last_id_buf);
       let retry = self.pending_retry.take();
       if self.data.is_empty() {
         self.event_type.clear();
-        return;
+        return Ok(());
+      }
+      if self.pending.len() >= self.limits.max_pending_events {
+        return Err(HttpError::decode_error("SSE pending event queue exceeded max_pending_events"));
       }
       if self.data.ends_with('\n') {
         self.data.pop();
       }
       let event = if self.event_type.is_empty() { "message".to_owned() } else { std::mem::take(&mut self.event_type) };
       self.pending.push_back(SseEvent { event, data: std::mem::take(&mut self.data), id: (!self.last_id.is_empty()).then(|| self.last_id.clone()), retry });
-      return;
+      return Ok(());
     }
     if line.starts_with(':') {
-      return;
+      return Ok(());
     }
     let (field, val) = line.split_once(':').map_or((line, ""), |(f, v)| (f, v.strip_prefix(' ').unwrap_or(v)));
     match field {
       "event" => {
+        if val.len() > self.limits.max_field_bytes {
+          return Err(HttpError::decode_error("SSE event field exceeded max_field_bytes"));
+        }
         self.event_type.clear();
         self.event_type.push_str(val);
       }
       "data" => {
+        if self.data.len().saturating_add(val.len()).saturating_add(1) > self.limits.max_event_bytes {
+          return Err(HttpError::decode_error("SSE event data exceeded max_event_bytes"));
+        }
         self.data.push_str(val);
         self.data.push('\n');
       }
       "id" if !val.contains('\0') => {
+        if val.len() > self.limits.max_field_bytes {
+          return Err(HttpError::decode_error("SSE id field exceeded max_field_bytes"));
+        }
         self.last_id_buf.clear();
         self.last_id_buf.push_str(val);
       }
@@ -1937,6 +1941,7 @@ impl SseState {
       }
       _ => {}
     }
+    Ok(())
   }
 }
 impl Stream for SseStream {
@@ -1951,9 +1956,13 @@ impl Stream for SseStream {
         return Poll::Ready(None);
       }
       match this.inner.as_mut().poll_next(cx) {
-        Poll::Ready(Some(Ok(chunk))) => this.push_bytes(&chunk),
+        Poll::Ready(Some(Ok(chunk))) => {
+          if let Err(err) = this.push_bytes(&chunk) {
+            return Poll::Ready(Some(Err(err)));
+          }
+        }
         Poll::Ready(Some(Err(err))) => {
-          this.st.eof = true;
+          this.st.clear_on_error();
           return Poll::Ready(Some(Err(err)));
         }
         Poll::Ready(None) => {
@@ -2138,6 +2147,9 @@ pub mod codec {
     Ok(out)
   }
 
+  const DECOMPRESS_OFFLOAD_IN_THRESHOLD: usize = 4 * 1024;
+  const DECOMPRESS_OFFLOAD_OUT_THRESHOLD: usize = 16 * 1024;
+
   pub(super) fn wrap_response(mut resp: HttpResponse, encs: &[CompressionEncoding], max_body: Option<usize>, max_ratio: Option<usize>) -> Result<HttpResponse, HttpError> {
     if encs.len() > 4 {
       return Err(HttpError::decode_error("too many stacked content-encoding layers"));
@@ -2157,11 +2169,23 @@ pub mod codec {
                 return Err(HttpError::decode_error("compressed body exceeded max_body_bytes"));
               }
               let b = Budget::compute(max_body, max_ratio, comp_in, dec_out)?;
-              let ls = ls_opt.as_mut().expect("present");
-              let mut cur = ls[0].push(&c, b)?;
-              for dec in &mut ls[1..] {
-                cur = dec.push(&cur, b)?;
-              }
+              let offload = comp_in >= DECOMPRESS_OFFLOAD_IN_THRESHOLD || dec_out >= DECOMPRESS_OFFLOAD_OUT_THRESHOLD;
+              let ls = ls_opt.take().expect("present");
+              let (ls, res) = maybe_offload(offload, move || {
+                let mut ls = ls;
+                let r = (|| {
+                  let mut cur = ls[0].push(&c, b)?;
+                  for dec in &mut ls[1..] {
+                    cur = dec.push(&cur, b)?;
+                  }
+                  Ok(cur)
+                })();
+                (ls, r)
+              })
+              .await
+              .map_err(|e| HttpError::decode_error(format!("decompress task failed: {e}")))?;
+              ls_opt = Some(ls);
+              let cur = res?;
               if !cur.is_empty() {
                 dec_out = dec_out.saturating_add(cur.len());
                 Budget::compute(max_body, max_ratio, comp_in, dec_out)?;
@@ -2175,12 +2199,18 @@ pub mod codec {
                 return Ok(None);
               }
               let b = Budget::compute(max_body, max_ratio, comp_in, dec_out)?;
-              let mut cur = Vec::new();
-              for mut dec in fin {
-                let mut next = if cur.is_empty() { Vec::new() } else { dec.push(&cur, b)? };
-                next.extend_from_slice(&dec.finish(b.consume(next.len())?)?);
-                cur = next;
-              }
+              let offload = comp_in >= DECOMPRESS_OFFLOAD_IN_THRESHOLD || dec_out >= DECOMPRESS_OFFLOAD_OUT_THRESHOLD;
+              let cur = maybe_offload(offload, move || {
+                let mut cur = Vec::new();
+                for mut dec in fin {
+                  let mut next = if cur.is_empty() { Vec::new() } else { dec.push(&cur, b)? };
+                  next.extend_from_slice(&dec.finish(b.consume(next.len())?)?);
+                  cur = next;
+                }
+                Ok::<_, HttpError>(cur)
+              })
+              .await
+              .map_err(|e| HttpError::decode_error(format!("decompress task failed: {e}")))??;
               if cur.is_empty() {
                 return Ok(None);
               }
@@ -2237,11 +2267,8 @@ pub mod codec {
       if inner.is_empty() {
         return Ok(Vec::new());
       }
-      let out = inner.to_vec();
-      inner.clear();
-      if inner.capacity() > max_retained_cap {
-        inner.shrink_to(max_retained_cap);
-      }
+      let out = std::mem::take(inner);
+      let _ = max_retained_cap;
       Ok(out)
     }
     fn finish(self) -> io::Result<Vec<u8>> {
@@ -2579,6 +2606,45 @@ struct HopPolicy {
   auto_dec: bool,
 }
 
+struct SharedRequestState {
+  method: String,
+  headers: HttpHeaders,
+  keep_alive: bool,
+  connect_timeout: Option<u64>,
+  headers_timeout: Option<u64>,
+  body_timeout: Option<u64>,
+  pinned_addrs: Option<Vec<SocketAddr>>,
+  block_private_ips: bool,
+  allow_loopback: bool,
+  tls: Option<Arc<HttpTlsConfig>>,
+  proxy: Option<ProxyConfig>,
+  no_proxy: Option<Arc<[NoProxyRule]>>,
+  on_redirect: Option<RedirectHook>,
+  policy: HopPolicy,
+}
+impl SharedRequestState {
+  fn build_init(&self, body: RequestBody, signal: Option<&AbortSignal>) -> FetchInit {
+    FetchInit {
+      method: self.method.clone(),
+      headers: self.headers.clone(),
+      body,
+      keep_alive: Some(self.keep_alive),
+      redirect: self.policy.redirect_mode,
+      max_redirects: Some(self.policy.max_redirects),
+      connect_timeout: self.connect_timeout,
+      headers_timeout: self.headers_timeout,
+      body_timeout: self.body_timeout,
+      max_body_bytes: self.policy.max_body,
+      signal: signal.cloned(),
+      pinned_addrs: self.pinned_addrs.clone(),
+      block_private_ips: self.block_private_ips,
+      allow_loopback: self.allow_loopback,
+      tls: self.tls.clone(),
+      proxy: None,
+    }
+  }
+}
+
 impl Http {
   pub fn register(ctx: &Context, config: HttpConfig) -> Result<Self, CoreError> {
     #[cfg(feature = "file-url")]
@@ -2698,92 +2764,104 @@ impl Http {
     if req_cfg.allow_loopback && req_cfg.config.allow_loopback.is_none() {
       req_cfg.config.allow_loopback = Some(true);
     }
-    let EffectiveRequest { config: eff, headers: base_headers, no_proxy } = self.resolve_request_effective(&req_cfg.config)?;
+    let EffectiveRequest { config: eff, headers: mut base_headers, no_proxy } = self.resolve_request_effective(&req_cfg.config)?;
     let target = resolve_url(url, eff.base_url.as_deref(), &req_cfg.params)?;
     check_abort(req_cfg.signal.as_ref(), &method, target.as_str())?;
-    let (overall_sig, mut overall_guard) = compose_signal(eff.timeout, req_cfg.signal.as_ref());
-    let policy = eff.retry.as_ref().map(resolve_retry_policy);
-    let max_retries = policy.as_ref().filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
-    let mut attempt = 0u32;
-    loop {
-      check_abort(overall_sig.as_ref(), &method, target.as_str())?;
-      let attempt_body = if attempt == 0 {
-        body.try_clone_replayable().unwrap_or_else(|| body.clone())
-      } else {
-        body.try_clone_replayable().ok_or_else(|| HttpError::config_error("cannot replay non-buffered body on retry"))?
-      };
-      let res = self.fetch_single_attempt(&method, &target, attempt_body, &eff, &base_headers, no_proxy.as_ref(), &req_cfg, overall_sig.as_ref()).await;
-      let Some(p) = policy.as_ref().filter(|_| attempt < max_retries) else {
-        return attach_guard(res, overall_guard.take());
-      };
-      let wait = match &res {
-        Ok(resp) if p.allows_status(resp.status) => {
-          let ra = resp.headers.get("retry-after").and_then(parse_retry_after).map(|d| d.min(p.max_delay));
-          resp.cancel();
-          ra.unwrap_or_else(|| compute_backoff_delay(p, attempt))
-        }
-        Err(e) if e.is_retryable() => compute_backoff_delay(p, attempt),
-        _ => return attach_guard(res, overall_guard.take()),
-      };
-      check_abort(overall_sig.as_ref(), &method, target.as_str())?;
-      sleep_with_abort(wait, overall_sig.as_ref(), &method, target.as_str()).await?;
-      attempt += 1;
-    }
-  }
-  #[allow(clippy::too_many_arguments)]
-  async fn fetch_single_attempt(
-    &self, method: &str, initial_url: &Url, initial_body: RequestBody, eff: &HttpConfig, base_headers: &HttpHeaders, no_proxy: Option<&Arc<[NoProxyRule]>>, req_cfg: &RequestConfig,
-    overall_sig: Option<&AbortSignal>,
-  ) -> Result<HttpResponse, HttpError> {
-    let mut cur_headers = base_headers.clone();
-    let auto_dec = eff.effective_auto_decompress() && !cur_headers.contains("accept-encoding") && !cur_headers.contains("range");
+    let auto_dec = eff.effective_auto_decompress() && !base_headers.contains("accept-encoding") && !base_headers.contains("range");
     if auto_dec {
-      cur_headers.set_lower("accept-encoding".to_owned(), AUTO_ACCEPT_ENCODING.to_owned());
+      base_headers.set_name(http::header::ACCEPT_ENCODING, AUTO_ACCEPT_ENCODING.to_owned());
     }
-    if let Some(ct) = initial_body.default_content_type()
-      && !cur_headers.contains("content-type")
+    if let Some(ct) = body.default_content_type()
+      && !base_headers.contains("content-type")
     {
-      cur_headers.set_lower("content-type".to_owned(), ct.to_owned());
+      base_headers.set_name(http::header::CONTENT_TYPE, ct.to_owned());
     }
     let (redirect_mode, max_redirects) = (eff.redirect.unwrap_or(RedirectMode::Follow), eff.max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS));
     let (max_body, max_ratio) = (eff.effective_max_body_bytes(), eff.effective_max_decompression_ratio());
-    let base_init = FetchInit {
-      method: method.to_owned(),
-      headers: cur_headers,
-      body: initial_body,
-      keep_alive: Some(eff.effective_keep_alive()),
-      redirect: redirect_mode,
-      max_redirects: Some(max_redirects),
+    let shared_req = Arc::new(SharedRequestState {
+      method: method.clone(),
+      headers: base_headers,
+      keep_alive: eff.effective_keep_alive(),
       connect_timeout: eff.connect_timeout.or(eff.timeout),
       headers_timeout: eff.headers_timeout.or(eff.timeout),
       body_timeout: eff.body_timeout.or(eff.timeout),
-      max_body_bytes: max_body,
-      signal: overall_sig.cloned(),
-      pinned_addrs: req_cfg.pinned_addrs.clone(),
+      pinned_addrs: req_cfg.pinned_addrs.take(),
       block_private_ips: eff.block_private_ips.unwrap_or(false),
       allow_loopback: eff.allow_loopback.unwrap_or(false),
       tls: eff.tls.clone().map(Arc::new),
-      proxy: None,
+      proxy: eff.proxy.clone(),
+      no_proxy,
+      on_redirect: req_cfg.on_redirect.take(),
+      policy: HopPolicy { redirect_mode, max_redirects, max_body, max_ratio, auto_dec },
+    });
+    let policy = eff.retry.as_ref().map(resolve_retry_policy);
+    let max_retries = policy.as_ref().filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
+    let caller_sig = req_cfg.signal.as_ref();
+    let eff_ref = eff.as_ref();
+    let run_attempts = async {
+      let mut attempt = 0u32;
+      loop {
+        check_abort(caller_sig, &method, target.as_str())?;
+        let attempt_body = if attempt == 0 {
+          body.try_clone_replayable().unwrap_or_else(|| body.clone())
+        } else {
+          body.try_clone_replayable().ok_or_else(|| HttpError::config_error("cannot replay non-buffered body on retry"))?
+        };
+        let res = self.fetch_single_attempt(&target, attempt_body, eff_ref, &shared_req, caller_sig).await;
+        let Some(p) = policy.as_ref().filter(|_| attempt < max_retries) else {
+          return res;
+        };
+        let wait = match &res {
+          Ok(resp) if p.allows_status(resp.status) => {
+            let ra = resp.headers.get("retry-after").and_then(parse_retry_after).map(|d| d.min(p.max_delay));
+            resp.cancel();
+            ra.unwrap_or_else(|| compute_backoff_delay(p, attempt))
+          }
+          Err(e) if e.is_retryable() => compute_backoff_delay(p, attempt),
+          _ => return res,
+        };
+        check_abort(caller_sig, &method, target.as_str())?;
+        sleep_with_abort(wait, caller_sig, &method, target.as_str()).await?;
+        attempt += 1;
+      }
     };
-    let policy = HopPolicy { redirect_mode, max_redirects, max_body, max_ratio, auto_dec };
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(ms) = eff.timeout.filter(|&ms| ms > 0) {
+      let dl = tokio::time::Instant::now() + Duration::from_millis(ms);
+      let resp = match tokio::time::timeout_at(dl, run_attempts).await {
+        Ok(res) => res?,
+        Err(_) => return Err(HttpError::timeout(&method, target.as_str(), ms)),
+      };
+      resp.body.wrap_deadline(dl, ms, method, sanitize_parsed_url(&target));
+      if let Some(sig) = caller_sig {
+        let sub = sig.on_abort_with_reason_scoped(|_| {});
+        resp.body.set_abort_guard(Arc::new(sub));
+      }
+      return Ok(resp);
+    }
+    run_attempts.await
+  }
+  async fn fetch_single_attempt(
+    &self, initial_url: &Url, initial_body: RequestBody, eff: &HttpConfig, shared_req: &Arc<SharedRequestState>, overall_sig: Option<&AbortSignal>,
+  ) -> Result<HttpResponse, HttpError> {
+    let base_init = shared_req.build_init(initial_body, overall_sig);
     if !self.ctx.has_hooks_of::<HttpFetchEvent>() {
-      return self.run_fetch_hops(initial_url.clone(), base_init, eff.proxy.as_ref(), no_proxy.map(Arc::as_ref), overall_sig, req_cfg.on_redirect.as_ref(), policy).await;
+      return self.run_fetch_hops(initial_url.clone(), base_init, Arc::clone(shared_req), overall_sig).await;
     }
     let payload = Arc::new(HttpFetchPayload { url: initial_url.clone(), init: Mutex::new(base_init), config: eff.clone() });
-    let (p_in, http, proxy_c, no_proxy_c, req_sig, on_redirect) = (Arc::clone(&payload), self.clone(), eff.proxy.clone(), no_proxy.cloned(), overall_sig.cloned(), req_cfg.on_redirect.clone());
+    let (p_in, http, shared_c, req_sig) = (Arc::clone(&payload), self.clone(), Arc::clone(shared_req), overall_sig.cloned());
     self
       .ctx
       .events()
-      .cascade_async::<HttpFetchEvent, _>(payload, move || {
-        Box::pin(async move { Ok(http.run_fetch_hops(p_in.url.clone(), p_in.take_init(), proxy_c.as_ref(), no_proxy_c.as_deref(), req_sig.as_ref(), on_redirect.as_ref(), policy).await) })
-      })
+      .cascade_async::<HttpFetchEvent, _>(payload, move || Box::pin(async move { Ok(http.run_fetch_hops(p_in.url.clone(), p_in.take_init(), shared_c, req_sig.as_ref()).await) }))
       .await
       .map_err(|e| HttpError::simple(HttpErrorCode::NetworkError, e.to_string()))?
   }
-  #[allow(clippy::too_many_arguments)]
-  async fn run_fetch_hops(
-    &self, mut cur_url: Url, mut init: FetchInit, proxy: Option<&ProxyConfig>, no_proxy: Option<&[NoProxyRule]>, req_sig: Option<&AbortSignal>, on_redirect: Option<&RedirectHook>, p: HopPolicy,
-  ) -> Result<HttpResponse, HttpError> {
+  async fn run_fetch_hops(&self, mut cur_url: Url, mut init: FetchInit, shared_req: Arc<SharedRequestState>, req_sig: Option<&AbortSignal>) -> Result<HttpResponse, HttpError> {
+    let p = shared_req.policy;
+    let proxy = shared_req.proxy.as_ref();
+    let no_proxy = shared_req.no_proxy.as_deref();
+    let on_redirect = shared_req.on_redirect.as_ref();
     let finalize = |mut resp: HttpResponse, method: String, url: &Url| {
       resp.body.set_max_body_bytes(p.max_body);
       resp = resp.with_meta(HttpRequestMeta { method, url: sanitize_parsed_url(url) });
@@ -2795,7 +2873,10 @@ impl Http {
       let follow = p.redirect_mode == RedirectMode::Follow;
       let body_backup = if follow { init.body.try_clone_replayable() } else { None };
       init.signal = req_sig.cloned();
-      init.proxy = proxy.and_then(|pr| pr.resolve_for_with_rules(&cur_url, no_proxy).ok().flatten());
+      init.proxy = match proxy {
+        Some(pr) => pr.resolve_for_with_rules(&cur_url, no_proxy)?,
+        None => None,
+      };
       if init.block_private_ips && !matches!(cur_url.scheme(), "http" | "https") {
         return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme '{}'", cur_url.scheme())));
       }
@@ -2922,51 +3003,6 @@ impl Http {
   }
 }
 
-struct ComposedSignalGuard {
-  _sub: Option<AbortSubscription>,
-  #[cfg(not(target_arch = "wasm32"))]
-  timer: Option<tokio::task::JoinHandle<()>>,
-}
-impl Drop for ComposedSignalGuard {
-  fn drop(&mut self) {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(h) = self.timer.take() {
-      h.abort();
-    }
-  }
-}
-fn compose_signal(timeout: Option<u64>, caller: Option<&AbortSignal>) -> (Option<AbortSignal>, Option<ComposedSignalGuard>) {
-  let Some(ms) = timeout.filter(|&ms| ms > 0) else {
-    return (caller.cloned(), None);
-  };
-  #[cfg(target_arch = "wasm32")]
-  {
-    let _ = ms;
-    (caller.cloned(), None)
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  {
-    let ctrl = AbortController::new();
-    let sub = caller.map(|sig| {
-      let c2 = ctrl.clone();
-      sig.on_abort_with_reason_scoped(move |r| c2.abort_with_reason(r))
-    });
-    let timer = tokio::runtime::Handle::try_current().ok().map(|h| {
-      let ct = ctrl.clone();
-      h.spawn(async move {
-        tokio::time::sleep(Duration::from_millis(ms)).await;
-        ct.abort_with_reason(format!("{DEADLINE_TIMEOUT_PREFIX}{ms}"));
-      })
-    });
-    (Some(ctrl.signal()), Some(ComposedSignalGuard { _sub: sub, timer }))
-  }
-}
-fn attach_guard(res: Result<HttpResponse, HttpError>, guard: Option<ComposedSignalGuard>) -> Result<HttpResponse, HttpError> {
-  if let (Ok(resp), Some(g)) = (&res, guard) {
-    resp.body.set_abort_guard(Arc::new(g));
-  }
-  res
-}
 fn check_abort(sig: Option<&AbortSignal>, method: &str, url: &str) -> Result<(), HttpError> {
   if let Some(s) = sig
     && s.is_aborted()
@@ -3787,7 +3823,7 @@ mod transport_native {
   use std::thread::JoinHandle;
   use std::time::{Duration, Instant};
 
-  use futures_util::{StreamExt, future};
+  use futures_util::{FutureExt, StreamExt, future, stream};
   use ntex::client::{Client, ClientConfig, error::ClientError};
   use ntex::codec::Decoder;
   use ntex::connect::{Connect, ConnectError, Connector as TcpConnector};
@@ -3809,7 +3845,7 @@ mod transport_native {
     AbortSignal, FetchFuture, FetchInit, HttpError, HttpHeaders, HttpResponse, HttpTransport, LruCache, RedirectMode, RequestBody, abort_reason_to_error, check_redirect_scheme, is_valid_http_token,
     sanitize_parsed_url,
   };
-  use crate::security::{HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
+  use crate::security::{DnsCacheConfig, HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
   #[cfg(feature = "tls")]
   use crate::security::{cached_http_rustls_client_config, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len};
 
@@ -3918,32 +3954,41 @@ mod transport_native {
     }
   }
 
+  const MAX_CONNECT_HEAD_BYTES: usize = 16 * 1024;
+  const INLINE_BODY_LIMIT: usize = 64 * 1024;
+
   struct ConnectCodec;
   impl Decoder for ConnectCodec {
     type Item = (u16, String);
     type Error = io::Error;
     fn decode(&self, src: &mut NtexBytesMut) -> Result<Option<Self::Item>, Self::Error> {
       let inv = |m: &'static str| io::Error::new(io::ErrorKind::InvalidData, m);
-      let Some(pos) = src.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return if src.len() > 16 * 1024 { Err(inv("proxy CONNECT response header too large")) } else { Ok(None) };
+      let mut headers = [httparse::EMPTY_HEADER; 64];
+      let mut resp = httparse::Response::new(&mut headers);
+      let status = resp.parse(src).map_err(|_| inv("malformed proxy CONNECT response"))?;
+      let head_len = match status {
+        httparse::Status::Partial => {
+          return if src.len() > MAX_CONNECT_HEAD_BYTES { Err(inv("proxy CONNECT response header too large")) } else { Ok(None) };
+        }
+        httparse::Status::Complete(n) => {
+          if n > MAX_CONNECT_HEAD_BYTES {
+            return Err(inv("proxy CONNECT response header too large"));
+          }
+          n
+        }
       };
-      if pos + 4 > 16 * 1024 {
-        return Err(inv("proxy CONNECT response header too large"));
-      }
-      let head = src.split_to(pos + 4);
-      let mut lines = std::str::from_utf8(&head[..pos]).map_err(|_| inv("invalid UTF-8 in proxy CONNECT response"))?.split("\r\n");
-      let (ver, rest) = lines.next().unwrap_or("").split_once(' ').ok_or_else(|| inv("malformed proxy CONNECT status line"))?;
-      if ver != "HTTP/1.1" && ver != "HTTP/1.0" {
+      if !matches!(resp.version, Some(0 | 1)) {
         return Err(inv("invalid HTTP version in proxy CONNECT response"));
       }
-      let (code_s, reason) = rest.split_once(' ').unwrap_or((rest, ""));
-      let status = StatusCode::from_bytes(code_s.as_bytes()).map_err(|_| inv("invalid HTTP status code in proxy CONNECT response"))?;
-      for line in lines {
-        let (k, v) = line.split_once(':').ok_or_else(|| inv("malformed header line in proxy CONNECT response"))?;
-        HeaderName::from_bytes(k.as_bytes()).map_err(|_| inv("invalid header in proxy CONNECT response"))?;
-        HeaderValue::from_str(v.trim()).map_err(|_| inv("invalid header in proxy CONNECT response"))?;
+      let code = resp.code.ok_or_else(|| inv("invalid HTTP status code in proxy CONNECT response"))?;
+      let status_code = StatusCode::from_u16(code).map_err(|_| inv("invalid HTTP status code in proxy CONNECT response"))?;
+      let reason = resp.reason.unwrap_or("").trim().to_owned();
+      for h in resp.headers.iter() {
+        HeaderName::from_bytes(h.name.as_bytes()).map_err(|_| inv("invalid header in proxy CONNECT response"))?;
+        HeaderValue::from_bytes(h.value).map_err(|_| inv("invalid header in proxy CONNECT response"))?;
       }
-      Ok(Some((status.as_u16(), reason.trim().to_owned())))
+      let _ = src.split_to(head_len);
+      Ok(Some((status_code.as_u16(), reason)))
     }
   }
 
@@ -4106,12 +4151,16 @@ mod transport_native {
       }
       #[cfg(feature = "tls")]
       let default_tls = cached_http_rustls_client_config(&cfg.tls.unwrap_or_default())?;
-      let (dns, count, max_pool) = (cfg.dns_cache.unwrap_or_default(), cfg.workers.max(1), cfg.pool_limit);
+      let pin_ttl = cfg.pin_ttl;
+      let dns = cfg.dns_cache.unwrap_or_else(|| SsrfDnsCache::with_config(DnsCacheConfig { ttl: pin_ttl, ..DnsCacheConfig::default() }));
+      let (count, max_pool) = (cfg.workers.max(1), cfg.pool_limit);
       let (mut workers, mut handles) = (Vec::with_capacity(count), Vec::with_capacity(count));
       for i in 0..count {
         let (tx, rx) = mpsc::unbounded_channel();
         let wdns = dns.clone();
-        handles.push(std::thread::Builder::new().name(format!("cordis-http-{i}")).spawn(move || run_worker(rx, max_pool, wdns)).map_err(|e| HttpError::config_error(format!("spawn worker: {e}")))?);
+        handles.push(
+          std::thread::Builder::new().name(format!("cordis-http-{i}")).spawn(move || run_worker(rx, max_pool, wdns, pin_ttl)).map_err(|e| HttpError::config_error(format!("spawn worker: {e}")))?,
+        );
         workers.push(tx);
       }
       Ok(Self {
@@ -4216,19 +4265,33 @@ mod transport_native {
 
   #[derive(Debug, Clone, PartialEq, Eq, Hash)]
   enum ClientPoolKey {
-    Direct { tls: Option<[u8; 32]>, no_ka: bool, connect_to: Option<u64> },
-    Proxy { is_https: bool, host: String, port: u16, proxy_addr: Option<SocketAddr>, auth: Option<[u8; 32]>, bp: bool, no_ka: bool, connect_to: Option<u64>, tls: Option<[u8; 32]> },
+    Direct { tls: Option<[u8; 32]>, no_ka: bool, connect_to: Option<u64>, bp: bool, lb: bool, pinned_addr: Option<SocketAddr> },
+    Proxy { is_https: bool, host: String, port: u16, proxy_addr: Option<SocketAddr>, auth: Option<[u8; 32]>, bp: bool, lb: bool, no_ka: bool, connect_to: Option<u64>, tls: Option<[u8; 32]> },
+  }
+  impl ClientPoolKey {
+    fn is_pinned(&self) -> bool {
+      match self {
+        Self::Direct { bp, .. } => *bp,
+        Self::Proxy { bp, .. } => *bp,
+      }
+    }
+  }
+
+  struct PoolEntry {
+    client: Client,
+    expires_at: Option<Instant>,
   }
 
   #[derive(Clone)]
   struct WorkerEnv {
-    pool: Rc<RefCell<LruCache<ClientPoolKey, Client>>>,
+    pool: Rc<RefCell<LruCache<ClientPoolKey, PoolEntry>>>,
     dns: SsrfDnsCache,
+    pin_ttl: Duration,
   }
 
-  fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, dns: SsrfDnsCache) {
+  fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, dns: SsrfDnsCache, pin_ttl: Duration) {
     ntex::rt::System::new("cordis-http", ntex::rt::DefaultRuntime).block_on(async move {
-      let env = WorkerEnv { pool: Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1)))), dns };
+      let env = WorkerEnv { pool: Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1)))), dns, pin_ttl };
       while let Some(cmd) = rx.recv().await {
         match cmd {
           WorkerCmd::Fetch { url, init, tls, tls_digest, reply } => {
@@ -4264,6 +4327,12 @@ mod transport_native {
         }
         saw_te = true;
       } else if k == "content-length" {
+        if saw_cl {
+          return Err(HttpError::config_error("duplicate Content-Length request header"));
+        }
+        if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) || v.parse::<u64>().is_err() {
+          return Err(HttpError::config_error("invalid Content-Length request header"));
+        }
         saw_cl = true;
       }
     }
@@ -4321,9 +4390,13 @@ mod transport_native {
   }
 
   fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKey, tls: &TlsArg) -> Client {
+    let now = Instant::now();
     let mut pool = env.pool.borrow_mut();
-    if let Some(c) = pool.get(key) {
-      return c.clone();
+    if let Some(entry) = pool.get(key) {
+      if entry.expires_at.is_none_or(|e| now < e) {
+        return entry.client.clone();
+      }
+      pool.remove(key);
     }
     let client = match (key, &init.proxy) {
       (ClientPoolKey::Proxy { is_https: true, proxy_addr, no_ka, connect_to, .. }, Some(proxy)) => build_ntex_client(
@@ -4351,7 +4424,8 @@ mod transport_native {
         build_ntex_client(TcpConnector::new(), tls, if *no_ka { "cordis-http-direct-noka" } else { "cordis-http-direct" }, *no_ka, *connect_to)
       }
     };
-    pool.insert(key.clone(), client.clone());
+    let expires_at = key.is_pinned().then(|| now + env.pin_ttl);
+    pool.insert(key.clone(), PoolEntry { client: client.clone(), expires_at });
     client
   }
 
@@ -4385,7 +4459,7 @@ mod transport_native {
       let is_https = url.scheme().eq_ignore_ascii_case("https");
       let no_ka = wants_close || (init.proxy.is_some() && !is_https && !init.body.is_replayable());
       let connect_timeout = init.connect_timeout.filter(|&ms| ms > 0).or_else(|| init.headers_timeout.filter(|&ms| ms > 0));
-      let pool_key = match &init.proxy {
+      let pool_key_for = |addr: Option<SocketAddr>| match &init.proxy {
         Some(proxy) => ClientPoolKey::Proxy {
           is_https,
           host: proxy.host.to_ascii_lowercase(),
@@ -4393,19 +4467,26 @@ mod transport_native {
           proxy_addr: resolved_proxy_addr,
           auth: proxy.auth_digest(),
           bp: init.block_private_ips,
+          lb: init.allow_loopback,
           no_ka,
           connect_to: connect_timeout,
           tls: is_https.then_some(tls_digest).flatten(),
         },
-        None => ClientPoolKey::Direct { tls: tls_digest, no_ka, connect_to: connect_timeout },
+        None => ClientPoolKey::Direct {
+          tls: tls_digest,
+          no_ka,
+          connect_to: connect_timeout,
+          bp: init.block_private_ips,
+          lb: init.allow_loopback,
+          pinned_addr: init.block_private_ips.then_some(addr).flatten(),
+        },
       };
-      let client = get_or_build_client(&env, &init, &pool_key, &tls);
       let proxy_auth = init.proxy.as_ref().filter(|_| !is_https && !init.headers.contains("proxy-authorization")).and_then(|p| p.authorization.clone());
       let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
       let can_retry_stale = matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE) && init.body.is_replayable() && !wants_close && !is_https;
       let add_close = init.keep_alive == Some(false) && !init.headers.contains("connection");
 
-      let send_once = |body: RequestBody, addr: Option<SocketAddr>| {
+      let send_once = |client: &Client, body: RequestBody, addr: Option<SocketAddr>| {
         let mut req = client.request(method.clone(), url.as_str());
         if let Some(a) = addr {
           req = req.address(a);
@@ -4437,13 +4518,17 @@ mod transport_native {
       };
       let to_spec = req_timeout.map(|ms| (Duration::from_millis(ms), ms));
       let mut last_res = None;
+      let mut used_pool_key = None;
       for (idx, addr) in target_addrs.iter().copied().enumerate() {
+        let pool_key = pool_key_for(addr);
+        let client = get_or_build_client(&env, &init, &pool_key, &tls);
+        used_pool_key = Some(pool_key);
         let is_last = idx + 1 == target_addrs.len();
         let attempt_body = if !is_last || can_retry_stale { init.body.try_clone_replayable().unwrap_or_else(|| std::mem::take(&mut init.body)) } else { std::mem::take(&mut init.body) };
-        let res = match run_with_timeout_and_abort(send_once(attempt_body, addr), to_spec, init.signal.as_ref(), &init.method, &url_str).await {
+        let res = match run_with_timeout_and_abort(send_once(&client, attempt_body, addr), to_spec, init.signal.as_ref(), &init.method, &url_str).await {
           Ok(Err(e)) if can_retry_stale && is_stale_disconnect(&e) => {
             let retry_body = init.body.try_clone_replayable().unwrap_or_else(|| std::mem::take(&mut init.body));
-            run_with_timeout_and_abort(send_once(retry_body, addr), to_spec, init.signal.as_ref(), &init.method, &url_str).await
+            run_with_timeout_and_abort(send_once(&client, retry_body, addr), to_spec, init.signal.as_ref(), &init.method, &url_str).await
           }
           other => other,
         };
@@ -4460,8 +4545,10 @@ mod transport_native {
       }
       let resp_headers = HttpHeaders::from_ntex(resp.headers());
       let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or("").to_owned());
-      if status == 101 || resp_headers.get_all("connection").iter().any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))) {
-        env.pool.borrow_mut().remove(&pool_key);
+      if (status == 101 || resp_headers.get_all("connection").iter().any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))))
+        && let Some(ref key) = used_pool_key
+      {
+        env.pool.borrow_mut().remove(key);
       }
       if init.redirect == RedirectMode::Follow
         && matches!(status, 301 | 302 | 303 | 307 | 308)
@@ -4489,9 +4576,67 @@ mod transport_native {
       let _ = reply.send(Ok(out));
       return;
     }
+    let inline_cap = init.max_body_bytes.map_or(INLINE_BODY_LIMIT, |m| m.min(INLINE_BODY_LIMIT));
+    let mut buffered = Vec::new();
+    let mut buffered_len = 0usize;
+    let mut eof = false;
+    let mut immediate_err = None;
+    loop {
+      match resp.next().now_or_never() {
+        None => break,
+        Some(None) => {
+          eof = true;
+          break;
+        }
+        Some(Some(Ok(chunk))) => {
+          if !chunk.is_empty() {
+            buffered_len = buffered_len.saturating_add(chunk.len());
+            buffered.push(chunk);
+            if buffered_len > inline_cap {
+              break;
+            }
+          }
+        }
+        Some(Some(Err(e))) => {
+          immediate_err = Some(net_err(&init.method, &url_str, e.to_string()));
+          break;
+        }
+      }
+    }
+    if eof && immediate_err.is_none() {
+      let mut out = match buffered.len() {
+        0 => HttpResponse::empty(status, status_text),
+        1 => HttpResponse::new(status, status_text, super::native_to_bytes(buffered.pop().expect("len == 1"))),
+        _ => {
+          let mut flat = bytes::BytesMut::with_capacity(buffered_len);
+          for chunk in buffered {
+            flat.extend_from_slice(&chunk);
+          }
+          HttpResponse::new(status, status_text, flat.freeze())
+        }
+      }
+      .with_url(url_str)
+      .with_headers(resp_headers);
+      out.body.set_declared_content_length(decl_len);
+      let _ = reply.send(Ok(out));
+      return;
+    }
+    if let Some(err) = immediate_err {
+      let prefix = stream::iter(buffered.into_iter().map(|b| Ok(super::native_to_bytes(b)))).chain(stream::once(async move { Err(err) }));
+      let mut out = HttpResponse::streaming(status, status_text, prefix).with_url(url_str).with_headers(resp_headers);
+      out.body.set_declared_content_length(decl_len);
+      let _ = reply.send(Ok(out));
+      return;
+    }
     let (tx, rx) = mpsc::channel::<Result<NtexBytes, HttpError>>(16);
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item.map(super::native_to_bytes), rx)) });
-    let mut out = HttpResponse::streaming(status, status_text, stream).with_url(url_str.clone()).with_headers(resp_headers);
+    let rx_stream = stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item.map(super::native_to_bytes), rx)) });
+    let mut out = if buffered.is_empty() {
+      HttpResponse::streaming(status, status_text, rx_stream)
+    } else {
+      HttpResponse::streaming(status, status_text, stream::iter(buffered.into_iter().map(|b| Ok(super::native_to_bytes(b)))).chain(rx_stream))
+    }
+    .with_url(url_str.clone())
+    .with_headers(resp_headers);
     out.body.set_declared_content_length(decl_len);
     if reply.send(Ok(out)).is_err() {
       return;

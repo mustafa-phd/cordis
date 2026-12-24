@@ -3524,3 +3524,134 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
     }
   }
 }
+
+mod hardening_and_perf {
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use std::time::Duration;
+
+  use cordis_http::{HttpErrorCode, SseLimits};
+  use futures_util::StreamExt;
+  use tokio::io::AsyncWriteExt;
+
+  use crate::common::{http_default, read_http_request, spawn_raw_server, tls_cache_read_guard};
+
+  #[tokio::test]
+  async fn sse_enforces_line_data_field_and_pending_buffer_caps() {
+    let _tls_guard = tls_cache_read_guard().await;
+    let server = spawn_raw_server(|mut sock| async move {
+      let mut leftover = Vec::new();
+      let Some((req_line, _, _)) = read_http_request(&mut sock, &mut leftover).await else {
+        return;
+      };
+      let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+      let body = match path {
+        "/long-line" => format!("data: {}\n\n", "a".repeat(128)),
+        "/long-line-unterminated" => format!("data: {}", "b".repeat(128)),
+        "/long-data" => "data: 1234567890\ndata: 1234567890\ndata: 1234567890\n\n".to_owned(),
+        "/long-event" => format!("event: {}\ndata: ok\n\n", "e".repeat(24)),
+        "/long-id" => format!("id: {}\ndata: ok\n\n", "i".repeat(24)),
+        "/many-events" => "data: 1\n\ndata: 2\n\ndata: 3\n\ndata: 4\n\n".to_owned(),
+        _ => "data: ok\n\n".to_owned(),
+      };
+      let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+      let _ = sock.write_all(resp.as_bytes()).await;
+      let _ = sock.flush().await;
+    })
+    .await;
+
+    let (ctx, http) = http_default();
+    let limits = SseLimits { max_line_bytes: 64, max_event_bytes: 24, max_field_bytes: 16, max_pending_events: 2 };
+
+    for (path, expected_substr) in [
+      ("/long-line", "max_line_bytes"),
+      ("/long-line-unterminated", "max_line_bytes"),
+      ("/long-data", "max_event_bytes"),
+      ("/long-event", "max_field_bytes"),
+      ("/long-id", "max_field_bytes"),
+      ("/many-events", "max_pending_events"),
+    ] {
+      let mut sse = http.get(server.url_for(path)).send().await.unwrap().sse_with_limits(limits);
+      let mut saw_err = None;
+      while let Some(item) = sse.next().await {
+        if let Err(err) = item {
+          saw_err = Some(err);
+          break;
+        }
+      }
+      let err = saw_err.unwrap_or_else(|| panic!("expected DecodeError for {path}"));
+      assert_eq!(err.code(), Some(HttpErrorCode::DecodeError), "path={path}, err={err}");
+      assert!(err.message().contains(expected_substr), "path={path}, expected {expected_substr:?} in {err}");
+      assert!(sse.next().await.is_none(), "SSE stream for {path} must clear buffers and terminate after limit error");
+    }
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[cfg(feature = "compression")]
+  #[tokio::test(flavor = "current_thread")]
+  async fn compressed_response_streaming_does_not_block_concurrent_tokio_tasks() {
+    let _tls_guard = tls_cache_read_guard().await;
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let payload: Vec<u8> = (0..2 * 1024 * 1024)
+      .map(|i| {
+        if i % 4 == 0 {
+          state ^= state << 13;
+          state ^= state >> 7;
+          state ^= state << 17;
+        }
+        ((state >> ((i % 4) * 8)) as u8) & 0x3f
+      })
+      .collect();
+    let gz = Arc::new(cordis_http::codec::compress_bytes(cordis_http::CompressionEncoding::Gzip, &payload).unwrap());
+    let br = Arc::new(cordis_http::codec::compress_bytes(cordis_http::CompressionEncoding::Br, &payload).unwrap());
+
+    let (gz_srv, br_srv) = (Arc::clone(&gz), Arc::clone(&br));
+    let server = spawn_raw_server(move |mut sock| {
+      let (gz_c, br_c) = (Arc::clone(&gz_srv), Arc::clone(&br_srv));
+      async move {
+        let mut leftover = Vec::new();
+        let Some((req_line, _, _)) = read_http_request(&mut sock, &mut leftover).await else {
+          return;
+        };
+        let (enc, data) = if req_line.contains("/br") { ("br", br_c) } else { ("gzip", gz_c) };
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Encoding: {enc}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+        let _ = sock.write_all(head.as_bytes()).await;
+        for chunk in data.chunks(16 * 1024) {
+          let frame_head = format!("{:x}\r\n", chunk.len());
+          if sock.write_all(frame_head.as_bytes()).await.is_err() || sock.write_all(chunk).await.is_err() || sock.write_all(b"\r\n").await.is_err() {
+            return;
+          }
+          tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let _ = sock.write_all(b"0\r\n\r\n").await;
+        let _ = sock.flush().await;
+      }
+    })
+    .await;
+
+    let (ctx, http) = http_default();
+    for path in ["/gzip", "/br"] {
+      let stop = Arc::new(AtomicBool::new(false));
+      let ticks = Arc::new(AtomicUsize::new(0));
+      let (stop_t, ticks_t) = (Arc::clone(&stop), Arc::clone(&ticks));
+      let ticker = tokio::spawn(async move {
+        while !stop_t.load(Ordering::Relaxed) {
+          ticks_t.fetch_add(1, Ordering::Relaxed);
+          tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+      });
+
+      let resp = http.get(server.url_for(path)).send().await.unwrap();
+      let decoded = resp.bytes().await.unwrap();
+      stop.store(true, Ordering::Relaxed);
+      ticker.await.unwrap();
+
+      assert_eq!(decoded.len(), payload.len(), "decompressed length mismatch for {path}");
+      assert_eq!(&decoded[..], &payload[..], "decompressed payload mismatch for {path}");
+      assert!(ticks.load(Ordering::Relaxed) > 0, "concurrent Tokio task must make progress during {path} decompression");
+    }
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+}
