@@ -246,15 +246,8 @@ impl IntegrityLedger {
     self.try_push_entry(kind, payload_hash)
   }
 
-  pub fn append(&mut self, kind: impl Into<String>, payload_hash: Blake3Hash) -> &LedgerEntry {
-    let mut kind = kind.into();
-    if kind.len() > self.limits.max_kind_bytes {
-      kind.truncate(kind.floor_char_boundary(self.limits.max_kind_bytes));
-    }
-    match self.try_push_entry(kind, payload_hash) {
-      Ok(entry) => entry,
-      Err(err) => panic!("integrity ledger sequence overflow: {err}"),
-    }
+  pub fn append(&mut self, kind: impl Into<String>, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {
+    self.try_append(kind, payload_hash)
   }
 
   fn try_push_entry(&mut self, kind: String, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {
@@ -265,11 +258,12 @@ impl IntegrityLedger {
     })?;
     let prev_hash = self.head();
     let entry_hash = LedgerEntry::compute_entry_hash(seq, &prev_hash, &payload_hash, &kind);
-    if self.entries.len() >= self.limits.max_entries
-      && let Some(evicted) = self.entries.pop_front()
-    {
-      self.evicted_count += 1;
-      self.anchor_prev_hash = evicted.entry_hash;
+    if self.entries.len() >= self.limits.max_entries {
+      let next_evicted = self.evicted_count.checked_add(1).ok_or(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: u64::MAX, actual: self.total_count() })?;
+      if let Some(evicted) = self.entries.pop_front() {
+        self.evicted_count = next_evicted;
+        self.anchor_prev_hash = evicted.entry_hash;
+      }
     }
     let idx = self.entries.len();
     self.entries.push_back(LedgerEntry { seq, prev_hash, payload_hash, kind, entry_hash });
