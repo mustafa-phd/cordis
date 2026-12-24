@@ -220,7 +220,7 @@ impl Request {
         c <= 0x20
           || c >= 0x7f
           || matches!(c, b'#' | b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}')
-          || (c == b'%' && (i + 2 >= b.len() || cordis_core::hex_nibble(b[i + 1]).is_none() || cordis_core::hex_nibble(b[i + 2]).is_none()))
+          || (c == b'%' && (i + 2 >= b.len() || cordis_integrity::hex_nibble(b[i + 1]).is_none() || cordis_integrity::hex_nibble(b[i + 2]).is_none()))
       })
     {
       return false;
@@ -1484,7 +1484,7 @@ pub mod http {
 
     fn unquote_param(v: &str) -> Option<Cow<'_, str>> {
       if v.starts_with('"') {
-        if v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        if !cordis_http::is_valid_http_field_value(v) {
           return None;
         }
         unquote_param_strict(v).ok()
@@ -3170,7 +3170,7 @@ pub mod protocol {
     fn from(v: CoreError) -> Self {
       match v.into_kind() {
         cordis_core::CoreErrorKind::Panic(m) => Self::Internal(m),
-        o => Self::Core(o.into()),
+        o => Self::Core(o),
       }
     }
   }

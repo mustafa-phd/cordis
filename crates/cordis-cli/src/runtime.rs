@@ -636,6 +636,17 @@ pub mod config {
     Ok(m)
   }
 
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn resolve_wasm_signing_plugin_name(wasm_path: &std::path::Path, explicit_override: Option<&str>, explicit_id: Option<&str>) -> Option<String> {
+    explicit_override
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(String::from)
+      .or_else(|| find_wasm_sidecar_manifest(wasm_path).and_then(|m| load_wasm_manifest_file(&m).ok()).map(|m| m.name).filter(|s| !s.trim().is_empty()))
+      .or_else(|| explicit_id.map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+      .or_else(|| wasm_path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()).map(String::from))
+  }
+
   pub(super) fn json_to_config_value(v: serde_json::Value) -> ConfigValue {
     match v {
       serde_json::Value::Null => ConfigValue::Null,
@@ -3034,12 +3045,12 @@ pub mod include {
             if lock(&u_st).3 {
               return Ok(());
             }
-            let spawned = start_inner(&iso, &next, &u_env).await?;
-            let to_dispose = {
+            let started = start_inner(&iso, &next, &u_env).await?;
+            let late_or_replaced = {
               let mut st = lock(&u_st);
-              if st.3 { spawned } else { std::mem::replace(&mut st.2, spawned) }
+              if st.3 { started } else { std::mem::replace(&mut st.2, started) }
             };
-            if let Some(f) = to_dispose {
+            if let Some(f) = late_or_replaced {
               let _ = f.dispose().await;
             }
             Ok(())
@@ -3927,8 +3938,12 @@ pub mod include {
 
       fn resolve_decl_wasm_manifest_with_sidecar(decl: &ConfigValue, sidecar: Option<(PathBuf, WasmPluginManifest)>) -> Result<WasmPluginManifest, CoreError> {
         let spec = decl_name(decl);
-        let logical = decl.spec_id().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| {
-          if is_wasm_path(&spec) { Path::new(&spec).file_stem().and_then(|s| s.to_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&spec).to_owned() } else { spec.clone() }
+        let logical = decl.spec_id().map(str::trim).filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| {
+          if is_wasm_path(&spec) {
+            Path::new(strip_query_and_fragment(&spec)).file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()).map(String::from).unwrap_or_else(|| spec.clone())
+          } else {
+            spec.clone()
+          }
         });
         let (mut m, signed, sc_path) = match sidecar {
           Some((p, m)) => {
@@ -5340,7 +5355,7 @@ pub mod diagnostics {
       use crate::cli::env::io::{MAX_CONFIG_FILE_BYTES, MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, read_bounded_bytes, read_bounded_bytes_async};
       use crate::cli::internal::{ensure_parent, write_file_atomic, write_file_atomic_with_mode};
       use crate::cli::{KeygenOptions, ManifestAction, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions};
-      use crate::runtime::config::{find_wasm_sidecar_manifest, load_wasm_manifest_file, validate_secret_key_permissions};
+      use crate::runtime::config::{load_wasm_manifest_file, resolve_wasm_signing_plugin_name, validate_secret_key_permissions};
       pub use crate::runtime::diagnostics::load_trust_store_from_paths;
       use crate::runtime::diagnostics::{export_config_json_schema, export_schema_type_json_schema};
       use cordis_spec::SchemaType;
@@ -5517,16 +5532,6 @@ pub mod diagnostics {
           return Err(err);
         }
         Ok(KeygenOutput { secret_key_path: sk_p, public_key_path: pk_p, key_id })
-      }
-
-      pub(crate) fn resolve_wasm_signing_plugin_name(wasm_path: &Path, cli_plugin_name: Option<&str>, explicit_id: Option<&str>) -> Option<String> {
-        cli_plugin_name
-          .map(str::trim)
-          .filter(|s| !s.is_empty())
-          .map(String::from)
-          .or_else(|| find_wasm_sidecar_manifest(wasm_path).and_then(|m| load_wasm_manifest_file(&m).ok()).map(|m| m.name.trim().to_owned()).filter(|s| !s.is_empty()))
-          .or_else(|| explicit_id.map(str::trim).filter(|s| !s.is_empty()).map(String::from))
-          .or_else(|| wasm_path.file_stem().and_then(|s| s.to_str()).map(str::trim).filter(|s| !s.is_empty()).map(String::from))
       }
 
       pub fn run_sign_wasm(o: &SignWasmOptions) -> Result<SignWasmOutput, String> {

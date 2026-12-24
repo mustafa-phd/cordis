@@ -681,6 +681,12 @@ mod unit {
       for invalid in ["\x00", "bad\x00val", "\x08", "\x0B", "\x0C", "\x1F", "\x7F", "ok\r\nX-Injected: 1", "line1\rline2", "line1\nline2"] {
         assert!(!is_valid_http_field_value(invalid), "expected invalid HTTP field value: {invalid:?}");
       }
+      for b in 0u8..=0x7F {
+        let bytes = [b];
+        let s = std::str::from_utf8(&bytes).unwrap();
+        let expected = b == b'\t' || (0x20..=0x7E).contains(&b);
+        assert_eq!(is_valid_http_field_value(s), expected, "unexpected result for ASCII byte 0x{b:02X}");
+      }
     }
 
     #[test]

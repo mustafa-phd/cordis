@@ -40,10 +40,7 @@ const AUTO_ACCEPT_ENCODING: &str = "identity";
 #[cfg(not(target_arch = "wasm32"))]
 const DEADLINE_TIMEOUT_PREFIX: &str = "\0cordis-http-deadline-timeout:";
 
-pub use cordis_package_wasm::wire::services::http::is_valid_http_token;
-pub fn is_valid_http_field_value(s: &str) -> bool {
-  s.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
-}
+pub use cordis_package_wasm::wire::services::http::{is_valid_http_field_value, is_valid_http_token};
 pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
   if is_valid_http_field_value(v) {
     return Cow::Borrowed(v);
@@ -672,20 +669,19 @@ impl IpRange {
     if p > max {
       return None;
     }
-    if let IpAddr::V6(v6) = ip
-      && let Some(v4) = v6.to_ipv4_mapped()
-    {
-      return Some(if p >= 96 { Self(IpAddr::V4(v4), p - 96) } else { Self(IpAddr::V6(Ipv6Addr::from(u128::from(v6) & Self::mask_v6(p))), p) });
-    }
-    Some(Self(ip, p))
+    let range = match ip {
+      IpAddr::V4(v4) => Self(IpAddr::V4(Ipv4Addr::from(u32::from(v4) & Self::mask_v4(p))), p),
+      IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+        Some(v4) if p >= 96 => Self(IpAddr::V4(Ipv4Addr::from(u32::from(v4) & Self::mask_v4(p - 96))), p - 96),
+        _ => Self(IpAddr::V6(Ipv6Addr::from(u128::from(v6) & Self::mask_v6(p))), p),
+      },
+    };
+    Some(range)
   }
   pub fn contains(self, ip: IpAddr) -> bool {
-    match (self.0, ip) {
+    match (self.0, normalize_ip(ip)) {
+      (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) & Self::mask_v4(self.1)) == (u32::from(b) & Self::mask_v4(self.1)),
       (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) & Self::mask_v6(self.1)) == (u128::from(b) & Self::mask_v6(self.1)),
-      (IpAddr::V4(a), _) => match normalize_ip(ip) {
-        IpAddr::V4(b) => (u32::from(a) & Self::mask_v4(self.1)) == (u32::from(b) & Self::mask_v4(self.1)),
-        IpAddr::V6(_) => false,
-      },
       _ => false,
     }
   }

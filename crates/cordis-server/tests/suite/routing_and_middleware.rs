@@ -1098,7 +1098,7 @@ mod routing_and_core {
         let server = start_server(&ctx, ServerConfig { error_format: format, expose_internal_errors: expose, ..ServerConfig::default() }).await;
         server.get_async(&ctx, "/panic", |_, _| async move { panic!("secret-db-password") }).unwrap();
         server.get_async(&ctx, "/internal", |_, _| async move { Err(ServerError::internal("db-dsn-secret")) }).unwrap();
-        server.get_async(&ctx, "/core", |_, _| async move { Err(ServerError::Core(cordis_core::CoreError::from(cordis_core::CoreErrorKind::Custom("core-custom-secret".into())))) }).unwrap();
+        server.get_async(&ctx, "/core", |_, _| async move { Err(ServerError::Core(cordis_core::CoreErrorKind::Custom("core-custom-secret".into()))) }).unwrap();
         server.get_async(&ctx, "/http-err", |_, _| async move { Err(HttpError::new(418, Some("teapot-msg")).into()) }).unwrap();
 
         for (path, secret) in [("/panic", "secret-db-password"), ("/internal", "db-dsn-secret"), ("/core", "core-custom-secret")] {
@@ -2607,7 +2607,7 @@ mod middleware_and_security {
 
     let mapped_8 = IpRange::parse("::ffff:10.0.0.0/8").unwrap();
     assert_eq!(mapped_8, IpRange::parse("::/8").unwrap());
-    assert!(!mapped_8.contains(ip("10.0.0.1")) && !mapped_8.contains(ip("1.2.3.4")) && mapped_8.contains(ip("::ffff:10.0.0.1")));
+    assert!(!mapped_8.contains(ip("10.0.0.1")) && !mapped_8.contains(ip("1.2.3.4")) && !mapped_8.contains(ip("::ffff:10.0.0.1")));
     assert!(mapped_8.contains(ip("::1")) && mapped_8.contains(ip("00ff::1")) && !mapped_8.contains(ip("0100::1")));
     check_cases(
       &["::ffff:10.0.0.0/8"],
@@ -2623,6 +2623,26 @@ mod middleware_and_security {
 
     assert_eq!(IpRange::parse("::ffff:10.0.0.0/129"), None);
     check_cases(&["not-an-ip", "10.0.0.0/33", "::1/129", "::ffff:10.0.0.0/129"], &[("10.0.0.1", "1.2.3.4", "10.0.0.1")]);
+
+    // Cross-crate parity: IpRange::contains, TrustProxyMatcher, and cordis_http::ProxyConfig no_proxy must agree.
+    let sentinel = ip("203.0.113.250");
+    let proxy_base = cordis_http::ProxyConfig::all("http://proxy.local:8080");
+    let parity_cidrs = ["0.0.0.0/0", "::/0", "10.0.0.1/8", "::ffff:10.0.0.1/104", "::ffff:10.0.0.1/96", "::ffff:10.0.0.0/80", "::ffff:10.0.0.0/8", "::/8", "2001:db8::1/32", "::ffff:127.0.0.1/128"];
+    let parity_ips = ["10.0.0.1", "11.0.0.1", "127.0.0.1", "::ffff:10.0.0.1", "::ffff:11.0.0.1", "::ffff:127.0.0.1", "::1", "00ff::1", "0100::1", "2001:db8::42"];
+    for cidr in parity_cidrs {
+      let range = IpRange::parse(cidr).expect("valid parity CIDR");
+      let matcher = TrustProxyConfig::Ranges(vec![cidr.into()]).compile();
+      let proxy_cfg = proxy_base.clone().with_no_proxy(cidr);
+      for ip_str in parity_ips {
+        let addr = ip(ip_str);
+        let direct = range.contains(addr);
+        let trusted = matcher.resolve_client_ip(addr, Some("203.0.113.250")) == sentinel;
+        let url_str = if addr.is_ipv6() { format!("http://[{ip_str}]/") } else { format!("http://{ip_str}/") };
+        let no_proxy_hit = proxy_cfg.resolve_for(&url::Url::parse(&url_str).unwrap()).unwrap().is_none();
+        assert_eq!(direct, trusted, "IpRange::contains vs TrustProxyMatcher mismatch for cidr={cidr} ip={ip_str}");
+        assert_eq!(direct, no_proxy_hit, "IpRange::contains vs no_proxy mismatch for cidr={cidr} ip={ip_str}");
+      }
+    }
   }
 
   #[cfg(feature = "forwarded")]

@@ -1078,3 +1078,367 @@ async fn disposed_contenders_drop_handles_and_prune_buckets_while_incumbent_stay
   assert_eq!(backup.state(), FiberState::Active);
   assert_eq!(*root.service_named::<u32>("contended_svc").unwrap(), 99);
 }
+
+// ============================================================================
+// Fiber readiness gating for service visibility
+// ============================================================================
+
+define_service!(ReadyGateSvc(u32), "ready_gate_svc");
+
+#[tokio::test]
+async fn service_hidden_while_provider_loading_and_activates_dependents_on_ready() {
+  use cordis_core::ServiceEvent;
+
+  let root = Context::new();
+  let provided = Arc::new(Notify::new());
+  let release = Arc::new(Notify::new());
+  let events = Arc::new(Mutex::new(Vec::<String>::new()));
+  let events_cb = Arc::clone(&events);
+  let _sub = root
+    .on::<ServiceEvent, _>(
+      move |p| {
+        events_cb.lock().unwrap().push(p.name.clone());
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let (provided_cb, release_cb) = (Arc::clone(&provided), Arc::clone(&release));
+  let provider = root
+    .use_component(
+      Component::with_config_async::<(), _>(move |ctx, _| {
+        let (provided, release) = (Arc::clone(&provided_cb), Arc::clone(&release_cb));
+        Box::pin(async move {
+          ctx.provide(Arc::new(ReadyGateSvc(7)))?;
+          ctx.provide_named("ready_gate_named", Arc::new(70u32))?;
+          provided.notify_one();
+          release.notified().await;
+          Ok(EffectOutput::None)
+        })
+      })
+      .with_name("AsyncLoadingProvider")
+      .with_provide([ReadyGateSvc::NAME, "ready_gate_named"]),
+    )
+    .unwrap();
+
+  provided.notified().await;
+  assert_eq!(provider.state(), FiberState::Loading);
+  assert!(!provider.is_ready());
+
+  // External and root lookups must see unready services as unavailable.
+  assert!(root.get_service::<ReadyGateSvc>().is_none());
+  assert!(matches!(root.service::<ReadyGateSvc>(), Err(CoreError::NotProvided(_))));
+  assert!(root.get_named::<u32>("ready_gate_named").is_none());
+  assert!(matches!(root.service_named::<u32>("ready_gate_named"), Err(CoreError::NotProvided(_))));
+  assert!(events.lock().unwrap().is_empty(), "provide during Loading must not emit ServiceEvent");
+
+  // Dependent fiber stays Pending while provider is Loading.
+  let dep_runs = Arc::new(AtomicUsize::new(0));
+  let observed = Arc::new(AtomicUsize::new(0));
+  let (dep_runs_cb, observed_cb) = (Arc::clone(&dep_runs), Arc::clone(&observed));
+  let dep = root
+    .use_component(
+      Component::new(move |ctx| {
+        dep_runs_cb.fetch_add(1, Ordering::SeqCst);
+        let svc = ctx.service::<ReadyGateSvc>()?;
+        observed_cb.store(svc.0 as usize, Ordering::SeqCst);
+        Ok(EffectOutput::None)
+      })
+      .with_name("WaitingDependent")
+      .with_inject([ReadyGateSvc::NAME]),
+    )
+    .unwrap();
+
+  assert_eq!(dep.settle().await, FiberSnapshot::Pending { missing: vec![ReadyGateSvc::NAME.to_owned()] });
+  assert_eq!(dep_runs.load(Ordering::SeqCst), 0);
+
+  // Completing apply transitions provider to Active, wakes watchers, and activates dependent.
+  release.notify_one();
+  provider.await_active().await.unwrap();
+  assert!(provider.is_ready());
+  dep.await_active().await.unwrap();
+
+  assert_eq!(dep_runs.load(Ordering::SeqCst), 1);
+  assert_eq!(observed.load(Ordering::SeqCst), 7);
+  assert_eq!(root.get_service::<ReadyGateSvc>().unwrap().0, 7);
+  assert_eq!(root.service::<ReadyGateSvc>().unwrap().0, 7);
+  assert_eq!(*root.get_named::<u32>("ready_gate_named").unwrap(), 70);
+  let emitted = events.lock().unwrap().clone();
+  assert!(emitted.contains(&ReadyGateSvc::NAME.to_owned()));
+  assert!(emitted.contains(&"ready_gate_named".to_owned()));
+}
+
+#[tokio::test]
+async fn loading_provider_and_descendants_retain_self_access_and_set_during_apply() {
+  use cordis_core::ServiceEvent;
+
+  let root = Context::new();
+  let events = Arc::new(AtomicUsize::new(0));
+  let events_cb = Arc::clone(&events);
+  let _sub = root
+    .on::<ServiceEvent, _>(
+      move |_| {
+        events_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let checked = Arc::new(Notify::new());
+  let release = Arc::new(Notify::new());
+  let child_saw = Arc::new(AtomicUsize::new(0));
+  let (checked_cb, release_cb, child_saw_cb) = (Arc::clone(&checked), Arc::clone(&release), Arc::clone(&child_saw));
+
+  let provider = root
+    .use_component(
+      Component::with_config_async::<(), _>(move |ctx, _| {
+        let (checked, release, child_saw) = (Arc::clone(&checked_cb), Arc::clone(&release_cb), Arc::clone(&child_saw_cb));
+        Box::pin(async move {
+          ctx.provide(Arc::new(ReadyGateSvc(1)))?;
+          ctx.provide_named("self_named", Arc::new(10u32))?;
+
+          // Direct self-access during Loading.
+          assert_eq!(ctx.get_service::<ReadyGateSvc>().unwrap().0, 1);
+          assert_eq!(ctx.service::<ReadyGateSvc>().unwrap().0, 1);
+          assert_eq!(*ctx.get_named::<u32>("self_named").unwrap(), 10);
+          assert_eq!(*ctx.service_named::<u32>("self_named").unwrap(), 10);
+
+          // Mutating own services via set during Loading stays visible to self.
+          ctx.set_service(Arc::new(ReadyGateSvc(2)))?;
+          ctx.set_named("self_named", Arc::new(20u32))?;
+          assert_eq!(ctx.get_service::<ReadyGateSvc>().unwrap().0, 2);
+          assert_eq!(*ctx.get_named::<u32>("self_named").unwrap(), 20);
+
+          // Derived context and descendant fiber retain O(1) self-access.
+          let derived = ctx.extend();
+          assert_eq!(derived.get_service::<ReadyGateSvc>().unwrap().0, 2);
+          assert_eq!(derived.service::<ReadyGateSvc>().unwrap().0, 2);
+
+          // Isolation boundary still hides own provision.
+          assert!(ctx.isolate::<ReadyGateSvc>(None).get_service::<ReadyGateSvc>().is_none());
+
+          let child_saw_inner = Arc::clone(&child_saw);
+          let child = ctx
+            .use_component(
+              Component::new(move |cctx| {
+                let t = cctx.get_service::<ReadyGateSvc>().expect("descendant must see loading ancestor provision").0;
+                let s = cctx.service::<ReadyGateSvc>()?.0;
+                let n = *cctx.get_named::<u32>("self_named").expect("descendant must see loading ancestor named provision");
+                assert_eq!(t, 2);
+                assert_eq!(s, 2);
+                assert_eq!(n, 20);
+                child_saw_inner.store((t + n) as usize, Ordering::SeqCst);
+                Ok(EffectOutput::None)
+              })
+              .with_name("DescendantReader"),
+            )
+            .unwrap();
+          child.await_active().await.unwrap();
+
+          checked.notify_one();
+          release.notified().await;
+          Ok(EffectOutput::None)
+        })
+      })
+      .with_name("SelfAccessProvider"),
+    )
+    .unwrap();
+
+  checked.notified().await;
+  assert_eq!(child_saw.load(Ordering::SeqCst), 22);
+  assert!(root.get_service::<ReadyGateSvc>().is_none());
+  assert!(root.get_named::<u32>("self_named").is_none());
+  assert_eq!(events.load(Ordering::SeqCst), 0, "provide and set during Loading must not emit ServiceEvent");
+
+  release.notify_one();
+  provider.await_active().await.unwrap();
+  assert_eq!(root.service::<ReadyGateSvc>().unwrap().0, 2);
+  assert_eq!(*root.service_named::<u32>("self_named").unwrap(), 20);
+  assert_eq!(events.load(Ordering::SeqCst), 2, "becoming Active should emit one ServiceEvent per live provision");
+}
+
+#[tokio::test]
+async fn failed_or_incomplete_loading_provider_cleans_up_without_waking_dependents() {
+  use cordis_core::ServiceEvent;
+
+  let root = Context::new();
+  let _err_sub = root.components().on_error(|_| Ok(())).unwrap();
+  let events = Arc::new(AtomicUsize::new(0));
+  let events_cb = Arc::clone(&events);
+  let _svc_sub = root
+    .on::<ServiceEvent, _>(
+      move |_| {
+        events_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let dep_runs = Arc::new(AtomicUsize::new(0));
+  let dep_val = Arc::new(AtomicUsize::new(0));
+  let (dep_runs_cb, dep_val_cb) = (Arc::clone(&dep_runs), Arc::clone(&dep_val));
+  let dep = root
+    .use_component(
+      Component::new(move |ctx| {
+        dep_runs_cb.fetch_add(1, Ordering::SeqCst);
+        dep_val_cb.store(ctx.service::<ReadyGateSvc>()?.0 as usize, Ordering::SeqCst);
+        Ok(EffectOutput::None)
+      })
+      .with_name("GuardedDependent")
+      .with_inject([ReadyGateSvc::NAME]),
+    )
+    .unwrap();
+  assert_eq!(dep.settle().await, FiberSnapshot::Pending { missing: vec![ReadyGateSvc::NAME.to_owned()] });
+
+  // Case 1: Provider fails missing declared provision validation.
+  let incomplete = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(ReadyGateSvc(11)))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("IncompleteProvider")
+      .with_provide([ReadyGateSvc::NAME, "missing_declared_svc"]),
+    )
+    .unwrap();
+  assert!(incomplete.await_active().await.is_err());
+  assert_eq!(incomplete.state(), FiberState::Failed);
+  root.flush().await;
+  assert_eq!(dep_runs.load(Ordering::SeqCst), 0, "dependent must never run when provider fails missing_provs");
+  assert_eq!(events.load(Ordering::SeqCst), 0, "failed loading provider must not emit ServiceEvent");
+  assert_eq!(dep.state(), FiberState::Pending);
+
+  // Case 2: Async provider provides service, detects contender conflict immediately, then fails apply.
+  let provided = Arc::new(Notify::new());
+  let release = Arc::new(Notify::new());
+  let (provided_cb, release_cb) = (Arc::clone(&provided), Arc::clone(&release));
+  let failing = root
+    .use_component(
+      Component::with_config_async::<(), _>(move |ctx, _| {
+        let (provided, release) = (Arc::clone(&provided_cb), Arc::clone(&release_cb));
+        Box::pin(async move {
+          ctx.provide(Arc::new(ReadyGateSvc(12)))?;
+          provided.notify_one();
+          release.notified().await;
+          Err(CoreError::custom("startup boom"))
+        })
+      })
+      .with_name("FailingAsyncProvider"),
+    )
+    .unwrap();
+
+  provided.notified().await;
+  assert_eq!(failing.state(), FiberState::Loading);
+
+  // Competing contender still sees AlreadyRegistered immediately and registers as contender.
+  let contender = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(ReadyGateSvc(99)))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("ContendingBackupProvider"),
+    )
+    .unwrap();
+  let err = contender.await_active().await.unwrap_err();
+  assert!(matches!(err, CoreError::AlreadyRegistered { .. }));
+  assert_eq!(dep_runs.load(Ordering::SeqCst), 0);
+  assert_eq!(events.load(Ordering::SeqCst), 0);
+
+  // Failing provider cleans up and wakes contender, which activates and wakes dependent once with value 99.
+  release.notify_one();
+  assert!(failing.await_active().await.is_err());
+  assert_eq!(failing.state(), FiberState::Failed);
+  contender.await_active().await.unwrap();
+  dep.await_active().await.unwrap();
+  assert_eq!(dep_runs.load(Ordering::SeqCst), 1);
+  assert_eq!(dep_val.load(Ordering::SeqCst), 99);
+}
+
+#[tokio::test]
+async fn updating_provider_keeps_service_visible_without_spurious_restarts() {
+  use cordis_core::ServiceEvent;
+
+  let root = Context::new();
+  let entered_update = Arc::new(Notify::new());
+  let release_update = Arc::new(Notify::new());
+  let (entered_cb, release_cb) = (Arc::clone(&entered_update), Arc::clone(&release_update));
+
+  let provider = root
+    .use_component_with(
+      Component::with_config::<u32, _>(move |ctx, _cfg| {
+        ctx.provide(Arc::new(ReadyGateSvc(55)))?;
+        let (entered, release) = (Arc::clone(&entered_cb), Arc::clone(&release_cb));
+        ctx.on_update::<u32, _, _>(move |_new_cfg, _next| {
+          let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+          async move {
+            entered.notify_one();
+            release.notified().await;
+            Ok(())
+          }
+        })?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("InPlaceUpdatingProvider"),
+      Arc::new(1u32),
+      FiberOptions::default(),
+    )
+    .unwrap();
+  provider.await_active().await.unwrap();
+
+  let dep_runs = Arc::new(AtomicUsize::new(0));
+  let dep_runs_cb = Arc::clone(&dep_runs);
+  let dep = root
+    .use_component(
+      Component::new(move |ctx| {
+        dep_runs_cb.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(ctx.service::<ReadyGateSvc>()?.0, 55);
+        Ok(EffectOutput::None)
+      })
+      .with_name("SteadyDependent")
+      .with_inject([ReadyGateSvc::NAME]),
+    )
+    .unwrap();
+  dep.await_active().await.unwrap();
+  assert_eq!(dep_runs.load(Ordering::SeqCst), 1);
+
+  let service_events = Arc::new(AtomicUsize::new(0));
+  let service_events_cb = Arc::clone(&service_events);
+  let _sub = root
+    .on::<ServiceEvent, _>(
+      move |_| {
+        service_events_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let update_fut = provider.update(Arc::new(2u32));
+  tokio::pin!(update_fut);
+  tokio::select! {
+    res = &mut update_fut => panic!("update finished before release: {res:?}"),
+    () = entered_update.notified() => {}
+  }
+
+  assert_eq!(provider.state(), FiberState::Updating);
+  assert!(provider.is_ready(), "Fiber::is_ready must remain true during FiberState::Updating");
+  assert_eq!(root.get_service::<ReadyGateSvc>().unwrap().0, 55);
+  assert_eq!(root.service::<ReadyGateSvc>().unwrap().0, 55);
+  assert_eq!(dep.state(), FiberState::Active);
+  assert_eq!(dep_runs.load(Ordering::SeqCst), 1);
+  assert_eq!(service_events.load(Ordering::SeqCst), 0);
+
+  release_update.notify_one();
+  update_fut.await.unwrap();
+  root.flush().await;
+
+  assert_eq!(provider.state(), FiberState::Active);
+  assert!(provider.is_ready());
+  assert_eq!(dep.state(), FiberState::Active);
+  assert_eq!(dep_runs.load(Ordering::SeqCst), 1, "Active <-> Updating transitions must not restart dependents");
+  assert_eq!(service_events.load(Ordering::SeqCst), 0, "Active <-> Updating transitions must not emit spurious ServiceEvents");
+}

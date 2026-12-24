@@ -881,6 +881,20 @@ async fn run_dev_wires_css_prebuilt_wasm_template_reload_and_broadcasts_compile_
     })
     .expect("Set-Cookie header on /hmr/client.js");
 
+  // 1b. Replaying the read-only session cookie token as Authorization: Bearer on POST /hmr/reload must fail with 401.
+  let cookie_val = cookie.split_once('=').map(|(_, v)| v).expect("cookie key=value");
+  let mut reload_stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("connect HMR reload");
+  reload_stream
+    .write_all(
+      format!("POST /hmr/reload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {cookie_val}\r\nContent-Type: application/x-postcard\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+  let mut reload_resp = String::new();
+  reload_stream.read_to_string(&mut reload_resp).await.unwrap();
+  assert!(reload_resp.starts_with("HTTP/1.1 401"), "replaying events cookie as Bearer on /hmr/reload must return 401, got: {reload_resp}");
+
   // 2. Open /hmr/events SSE stream.
   let mut sse_stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("connect HMR events");
   sse_stream.write_all(format!("GET {HMR_EVENTS_ROUTE} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n").as_bytes()).await.unwrap();

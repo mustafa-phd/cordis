@@ -33,7 +33,7 @@ use std::thread::LocalKey;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{Semaphore, TryAcquireError, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, TryAcquireError, mpsc, watch};
 use url::Url;
 use wasmtime::component::{Component as WasmComponent, Linker};
 use wasmtime::{Cache, CacheConfig, Config, Engine, EngineWeak, InstanceAllocationStrategy, PoolingAllocationConfig, Store, StoreContextMut, StoreLimits, Trap, UpdateDeadline};
@@ -1728,6 +1728,7 @@ const WASM_CORE_MODULE_VERSION: &[u8] = b"\x01\x00\x00\x00";
 const WASM_COMPONENT_MODEL_VERSION: &[u8] = b"\x0d\x00\x01\x00";
 const WASM_LEDGER_PAYLOAD_DOMAIN: &[u8] = b"cordis:wasm:ledger:v1\0";
 static NEXT_DISK_CACHE_PROBE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct CompiledWasmPlugin {
@@ -1908,6 +1909,19 @@ impl Drop for InFlightCompileGuard {
   }
 }
 
+/// Opaque affinity token identifying a specific live WASM plugin instance in a pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WasmInstanceAffinity {
+  instance_id: u64,
+}
+
+impl WasmInstanceAffinity {
+  #[inline]
+  pub const fn instance_id(self) -> u64 {
+    self.instance_id
+  }
+}
+
 #[derive(Clone)]
 pub struct WasmPluginHandle {
   plugin_name: Arc<str>,
@@ -1928,13 +1942,14 @@ impl WasmPluginHandle {
     ev.map_or(ctx.clone(), |e| ctx.with_event(e))
   }
 
-  async fn run_pooled_call<'a, T, L, F>(&self, stage: WasmLifecycleStage, label: L, hops: u8, f: F) -> Result<T, WasmHostError>
+  async fn run_pooled_call<'a, T, L, F>(&self, stage: WasmLifecycleStage, label: L, hops: u8, affinity: Option<WasmInstanceAffinity>, f: F) -> Result<(T, WasmInstanceAffinity), WasmHostError>
   where
     L: Fn() -> Cow<'a, str>,
     F: AsyncFnOnce(&mut LivePluginInstance) -> Result<Result<T, String>, wasmtime::Error>,
   {
     let err_ctx = || WasmErrorContext::new(&*self.plugin_name, stage).with_event(label().as_ref());
     let disposed = || WasmHostError::GuestError(format!("plugin \"{}\" has been disposed", self.plugin_name)).with_context(err_ctx());
+    let aborted = || WasmHostError::GuestError(format!("plugin \"{}\" has been aborted", self.plugin_name)).with_context(err_ctx());
     let timed_out = |timeout| WasmHostError::CallTimedOut { timeout }.with_context(err_ctx().with_trap(WasmTrapKind::CallTimedOut { timeout }));
     if self.pool.disposing.load(Ordering::Acquire) {
       return Err(disposed());
@@ -1953,44 +1968,114 @@ impl WasmPluginHandle {
     let timeout = self.pool.factory.limits.max_call_duration;
     let mut deadline: Option<Option<tokio::time::Instant>> = None;
     let mut dispose_rx: Option<watch::Receiver<bool>> = None;
-    let permit = match self.pool.permits.try_acquire() {
-      Ok(permit) => permit,
-      Err(TryAcquireError::Closed) => return Err(disposed()),
-      Err(TryAcquireError::NoPermits) => {
-        match race_disposed_inner(&self.pool.disposing, &self.pool.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), self.pool.permits.acquire()).await {
-          None => return Err(disposed()),
-          Some(Ok(Ok(permit))) => permit,
-          Some(Ok(Err(_))) => return Err(disposed()),
-          Some(Err(dur)) => return Err(timed_out(dur)),
-        }
-      }
-    };
-    if self.pool.disposing.load(Ordering::Acquire) {
-      return Err(disposed());
-    }
-    if self.pool.factory.aborted.load(Ordering::Acquire) {
-      return Err(WasmHostError::GuestError(format!("plugin \"{}\" has been aborted", self.plugin_name)).with_context(err_ctx()));
-    }
-    let maybe_idle = {
-      let mut s = self.pool.lock_state();
-      if let Some(live) = s.idle.pop() {
-        Some(live)
-      } else {
-        s.total_instances += 1;
-        None
-      }
-    };
-    let slot_guard = ActiveSlotGuard { pool: &self.pool, active: true };
-    let mut live = match maybe_idle {
-      Some(l) => l,
+
+    // Drop order is reverse of declaration: `live` -> `slot_guard` -> `permit` -> `_notify_guard`,
+    // ensuring `instance_event.notify_waiters()` always fires after both PoolState update and permit release.
+    let _notify_guard = InstanceReturnNotifier { pool: &self.pool };
+    let permit;
+    let mut slot_guard;
+    let mut live;
+
+    match affinity {
       None => {
-        let inst_fut: Pin<Box<dyn Future<Output = Result<LivePluginInstance, WasmHostError>> + Send + '_>> = Box::pin(self.pool.factory.instantiate_and_apply(true));
-        match race_disposed_inner(&self.pool.disposing, &self.pool.dispose_tx, &mut dispose_rx, None, inst_fut).await.and_then(Result::ok) {
-          Some(res) => res?,
-          None => return Err(disposed()),
+        permit = match self.pool.permits.try_acquire() {
+          Ok(permit) => permit,
+          Err(TryAcquireError::Closed) => return Err(disposed()),
+          Err(TryAcquireError::NoPermits) => {
+            match race_disposed_inner(&self.pool.disposing, &self.pool.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), self.pool.permits.acquire()).await {
+              None => return Err(disposed()),
+              Some(Ok(Ok(permit))) => permit,
+              Some(Ok(Err(_))) => return Err(disposed()),
+              Some(Err(dur)) => return Err(timed_out(dur)),
+            }
+          }
+        };
+        if self.pool.disposing.load(Ordering::Acquire) {
+          return Err(disposed());
+        }
+        if self.pool.factory.aborted.load(Ordering::Acquire) {
+          return Err(aborted());
+        }
+        let maybe_idle = {
+          let mut s = self.pool.lock_state();
+          if let Some(inst) = s.idle.pop_any() {
+            s.checked_out.insert(inst.instance_id);
+            Some(inst)
+          } else {
+            s.total_instances += 1;
+            None
+          }
+        };
+        slot_guard = ActiveSlotGuard { pool: &self.pool, instance_id: maybe_idle.as_ref().map(|inst| inst.instance_id), active: true };
+        live = match maybe_idle {
+          Some(l) => l,
+          None => {
+            let inst_fut: Pin<Box<dyn Future<Output = Result<LivePluginInstance, WasmHostError>> + Send + '_>> = Box::pin(self.pool.factory.instantiate_and_apply(true));
+            let inst = match race_disposed_inner(&self.pool.disposing, &self.pool.dispose_tx, &mut dispose_rx, None, inst_fut).await.and_then(Result::ok) {
+              Some(res) => res?,
+              None => return Err(disposed()),
+            };
+            self.pool.lock_state().checked_out.insert(inst.instance_id);
+            slot_guard.instance_id = Some(inst.instance_id);
+            inst
+          }
+        };
+      }
+      Some(target) => {
+        let target_id = target.instance_id;
+        loop {
+          if self.pool.disposing.load(Ordering::Acquire) {
+            return Err(disposed());
+          }
+          if self.pool.factory.aborted.load(Ordering::Acquire) {
+            return Err(aborted());
+          }
+          let notified = self.pool.instance_event.notified();
+          tokio::pin!(notified);
+          notified.as_mut().enable();
+
+          let mut acquired = None;
+          let mut wait_needed = false;
+          let mut closed = false;
+          {
+            let mut s = self.pool.lock_state();
+            if s.idle.contains(target_id) {
+              match self.pool.permits.try_acquire() {
+                Ok(p) => {
+                  let inst = s.idle.remove(target_id).expect("idle contains target_id");
+                  s.checked_out.insert(target_id);
+                  acquired = Some((p, inst));
+                }
+                Err(TryAcquireError::Closed) => closed = true,
+                Err(TryAcquireError::NoPermits) => wait_needed = true,
+              }
+            } else if s.checked_out.contains(&target_id) {
+              wait_needed = true;
+            }
+          }
+
+          if let Some((p, inst)) = acquired {
+            permit = p;
+            slot_guard = ActiveSlotGuard { pool: &self.pool, instance_id: Some(target_id), active: true };
+            live = inst;
+            break;
+          }
+          if closed {
+            return Err(disposed());
+          }
+          if !wait_needed {
+            return Err(WasmHostError::GuestError(format!("plugin \"{}\" instance #{target_id} is no longer available (recycled or disposed)", self.plugin_name)).with_context(err_ctx()));
+          }
+          match race_disposed_inner(&self.pool.disposing, &self.pool.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), notified).await {
+            None => return Err(disposed()),
+            Some(Ok(())) => continue,
+            Some(Err(dur)) => return Err(timed_out(dur)),
+          }
         }
       }
-    };
+    }
+
+    let used_affinity = WasmInstanceAffinity { instance_id: live.instance_id };
     let initial_fuel = match live.arm_invocation(live.limits.initial_fuel, hops) {
       Ok(fuel) => fuel,
       Err(err) => {
@@ -1998,6 +2083,7 @@ impl WasmPluginHandle {
         drop(live);
         drop(slot_guard);
         drop(permit);
+        drop(_notify_guard);
         self.pool.schedule_replenishment();
         return Err(contextualize_wasmtime_error(&self.plugin_name, stage, Some(lbl.as_ref()), &self.pool.factory.limits, err, None));
       }
@@ -2022,6 +2108,7 @@ impl WasmPluginHandle {
         drop(live);
         drop(slot_guard);
         drop(permit);
+        drop(_notify_guard);
         self.pool.schedule_replenishment();
         return Err(timed_out(dur));
       }
@@ -2039,7 +2126,7 @@ impl WasmPluginHandle {
         } else {
           drop(live);
         }
-        guest_res.map_err(|msg| WasmHostError::GuestError(msg).with_context(err_ctx()))
+        guest_res.map(|v| (v, used_affinity)).map_err(|msg| WasmHostError::GuestError(msg).with_context(err_ctx()))
       }
       Err(err) => {
         let lbl = label();
@@ -2048,6 +2135,7 @@ impl WasmPluginHandle {
         drop(live);
         drop(slot_guard);
         drop(permit);
+        drop(_notify_guard);
         self.pool.schedule_replenishment();
         Err(contextualize_wasmtime_error(&self.plugin_name, stage, Some(lbl.as_ref()), &limits, err, ex))
       }
@@ -2086,24 +2174,47 @@ impl WasmPluginHandle {
 
   async fn call_event_with_hops(&self, topic: &str, payload: &[u8], hops: u8) -> Result<(), WasmHostError> {
     self.check_payload_size(WasmLifecycleStage::Event, || Cow::Borrowed(topic), payload.len(), self.pool.factory.limits.max_payload_bytes)?;
-    self.run_pooled_call(WasmLifecycleStage::Event, || Cow::Borrowed(topic), hops, async |live| live.bindings.cordis_plugin_guest().call_on_event(&mut live.store, topic, payload).await).await
+    self
+      .run_pooled_call(WasmLifecycleStage::Event, || Cow::Borrowed(topic), hops, None, async |live| live.bindings.cordis_plugin_guest().call_on_event(&mut live.store, topic, payload).await)
+      .await
+      .map(|((), _)| ())
   }
 
   pub async fn call_service(&self, service: &str, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, WasmHostError> {
     self.call_service_bytes(service, method, &payload).await
   }
 
-  pub async fn call_service_bytes(&self, service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, WasmHostError> {
+  async fn call_service_bytes_inner(&self, service: &str, method: &str, payload: &[u8], affinity: Option<WasmInstanceAffinity>) -> Result<(Vec<u8>, WasmInstanceAffinity), WasmHostError> {
     let label = || Cow::Owned(format!("{service}.{method}"));
     let max = self.pool.factory.limits.max_payload_bytes;
     self.check_payload_size(WasmLifecycleStage::Call, label, payload.len(), max)?;
-    let bytes = self.run_pooled_call(WasmLifecycleStage::Call, label, 0, async |live| live.bindings.cordis_plugin_guest().call_on_call(&mut live.store, service, method, payload).await).await?;
+    let (bytes, used_affinity) =
+      self.run_pooled_call(WasmLifecycleStage::Call, label, 0, affinity, async |live| live.bindings.cordis_plugin_guest().call_on_call(&mut live.store, service, method, payload).await).await?;
     self.check_return_size(label, bytes.len(), max)?;
-    Ok(bytes)
+    Ok((bytes, used_affinity))
+  }
+
+  pub async fn call_service_bytes(&self, service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, WasmHostError> {
+    self.call_service_bytes_inner(service, method, payload, None).await.map(|(bytes, _)| bytes)
   }
 
   pub async fn call_service_typed<Req: Serialize + ?Sized, Res: DeserializeOwned>(&self, service: &str, method: &str, req: &Req) -> Result<Res, WasmHostError> {
     let bytes = self.call_service(service, method, encode_postcard(req)?).await?;
+    decode_postcard(&bytes).map_err(|e| e.with_context(self.decode_ctx(Some(&format!("{service}.{method}")))))
+  }
+
+  pub async fn call_service_typed_with_affinity<Req: Serialize + ?Sized, Res: DeserializeOwned>(&self, service: &str, method: &str, req: &Req) -> Result<(Res, WasmInstanceAffinity), WasmHostError> {
+    let payload = encode_postcard(req)?;
+    let (bytes, affinity) = self.call_service_bytes_inner(service, method, &payload, None).await?;
+    let res = decode_postcard(&bytes).map_err(|e| e.with_context(self.decode_ctx(Some(&format!("{service}.{method}")))))?;
+    Ok((res, affinity))
+  }
+
+  pub async fn call_service_typed_on_instance<Req: Serialize + ?Sized, Res: DeserializeOwned>(
+    &self, affinity: WasmInstanceAffinity, service: &str, method: &str, req: &Req,
+  ) -> Result<Res, WasmHostError> {
+    let payload = encode_postcard(req)?;
+    let (bytes, _) = self.call_service_bytes_inner(service, method, &payload, Some(affinity)).await?;
     decode_postcard(&bytes).map_err(|e| e.with_context(self.decode_ctx(Some(&format!("{service}.{method}")))))
   }
 
@@ -2742,6 +2853,7 @@ fn instantiate_plugin_pre(linker: &Linker<WasmStoreState>, component: &WasmCompo
 }
 
 struct LivePluginInstance {
+  instance_id: u64,
   store: Store<WasmStoreState>,
   bindings: bindings::Plugin,
   limits: WasmResourceLimits,
@@ -2915,26 +3027,88 @@ impl InstanceFactory {
         return Err(WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Init).with_trap(WasmTrapKind::CallTimedOut { timeout })));
       }
     }
-    Ok(LivePluginInstance { store, bindings, limits: self.limits.clone(), tick_epoch: Arc::clone(&self.tick_epoch), deadline_tick, ignore_pool_abort, disposed: false })
+    let instance_id = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+    Ok(LivePluginInstance { instance_id, store, bindings, limits: self.limits.clone(), tick_epoch: Arc::clone(&self.tick_epoch), deadline_tick, ignore_pool_abort, disposed: false })
+  }
+}
+
+struct IdleRegistry {
+  entries: Vec<LivePluginInstance>,
+  index_by_id: HashMap<u64, usize>,
+}
+
+impl IdleRegistry {
+  fn with_capacity(cap: usize) -> Self {
+    Self { entries: Vec::with_capacity(cap), index_by_id: HashMap::with_capacity(cap) }
+  }
+
+  fn len(&self) -> usize {
+    self.entries.len()
+  }
+
+  fn contains(&self, instance_id: u64) -> bool {
+    self.index_by_id.contains_key(&instance_id)
+  }
+
+  fn push(&mut self, live: LivePluginInstance) {
+    let idx = self.entries.len();
+    self.index_by_id.insert(live.instance_id, idx);
+    self.entries.push(live);
+  }
+
+  fn pop_any(&mut self) -> Option<LivePluginInstance> {
+    let live = self.entries.pop()?;
+    self.index_by_id.remove(&live.instance_id);
+    Some(live)
+  }
+
+  fn remove(&mut self, instance_id: u64) -> Option<LivePluginInstance> {
+    let idx = self.index_by_id.remove(&instance_id)?;
+    let live = self.entries.swap_remove(idx);
+    if let Some(moved) = self.entries.get(idx) {
+      self.index_by_id.insert(moved.instance_id, idx);
+    }
+    Some(live)
+  }
+
+  fn drain(&mut self) -> Vec<LivePluginInstance> {
+    self.index_by_id.clear();
+    std::mem::take(&mut self.entries)
   }
 }
 
 struct PoolState {
-  idle: Vec<LivePluginInstance>,
+  idle: IdleRegistry,
+  checked_out: HashSet<u64>,
   in_flight_replenish: usize,
   total_instances: usize,
   next_replenish_id: u64,
   replenish_tasks: HashMap<u64, tokio::task::AbortHandle>,
 }
 
+struct InstanceReturnNotifier<'a> {
+  pool: &'a InstancePool,
+}
+
+impl Drop for InstanceReturnNotifier<'_> {
+  fn drop(&mut self) {
+    self.pool.instance_event.notify_waiters();
+  }
+}
+
 struct ActiveSlotGuard<'a> {
   pool: &'a InstancePool,
+  instance_id: Option<u64>,
   active: bool,
 }
 
 impl ActiveSlotGuard<'_> {
   fn release_to_idle(mut self, live: LivePluginInstance) {
-    self.pool.lock_state().idle.push(live);
+    let mut s = self.pool.lock_state();
+    if let Some(id) = self.instance_id.take() {
+      s.checked_out.remove(&id);
+    }
+    s.idle.push(live);
     self.active = false;
   }
 }
@@ -2943,6 +3117,9 @@ impl Drop for ActiveSlotGuard<'_> {
   fn drop(&mut self) {
     if self.active {
       let mut s = self.pool.lock_state();
+      if let Some(id) = self.instance_id.take() {
+        s.checked_out.remove(&id);
+      }
       s.total_instances = s.total_instances.saturating_sub(1);
     }
   }
@@ -2951,34 +3128,42 @@ impl Drop for ActiveSlotGuard<'_> {
 struct ReplenishGuard {
   pool: Arc<InstancePool>,
   task_id: u64,
-  _permit: tokio::sync::OwnedSemaphorePermit,
+  permit: Option<tokio::sync::OwnedSemaphorePermit>,
   committed: bool,
 }
 
 impl ReplenishGuard {
   fn commit_to_idle(mut self, live: LivePluginInstance) -> Option<LivePluginInstance> {
-    let mut s = self.pool.lock_state();
-    s.replenish_tasks.remove(&self.task_id);
-    s.in_flight_replenish = s.in_flight_replenish.saturating_sub(1);
-    if !self.pool.disposing.load(Ordering::Acquire) && !self.pool.factory.aborted.load(Ordering::Acquire) {
-      s.idle.push(live);
+    let discarded = {
+      let mut s = self.pool.lock_state();
+      s.replenish_tasks.remove(&self.task_id);
+      s.in_flight_replenish = s.in_flight_replenish.saturating_sub(1);
       self.committed = true;
-      None
-    } else {
-      s.total_instances = s.total_instances.saturating_sub(1);
-      self.committed = true;
-      Some(live)
-    }
+      if !self.pool.disposing.load(Ordering::Acquire) && !self.pool.factory.aborted.load(Ordering::Acquire) {
+        s.idle.push(live);
+        None
+      } else {
+        s.total_instances = s.total_instances.saturating_sub(1);
+        Some(live)
+      }
+    };
+    drop(self.permit.take());
+    self.pool.instance_event.notify_waiters();
+    discarded
   }
 }
 
 impl Drop for ReplenishGuard {
   fn drop(&mut self) {
     if !self.committed {
-      let mut s = self.pool.lock_state();
-      s.replenish_tasks.remove(&self.task_id);
-      s.in_flight_replenish = s.in_flight_replenish.saturating_sub(1);
-      s.total_instances = s.total_instances.saturating_sub(1);
+      {
+        let mut s = self.pool.lock_state();
+        s.replenish_tasks.remove(&self.task_id);
+        s.in_flight_replenish = s.in_flight_replenish.saturating_sub(1);
+        s.total_instances = s.total_instances.saturating_sub(1);
+      }
+      drop(self.permit.take());
+      self.pool.instance_event.notify_waiters();
     }
   }
 }
@@ -2988,6 +3173,7 @@ struct InstancePool {
   min_idle_instances: usize,
   permits: Arc<Semaphore>,
   state: Mutex<PoolState>,
+  instance_event: Notify,
   disposing: AtomicBool,
   disposed: AtomicBool,
   dispose_tx: watch::Sender<bool>,
@@ -3027,7 +3213,7 @@ impl InstancePool {
       let pool = Arc::clone(self);
       let inherited_stack = current_active_plugin_stack();
       let handle = tokio::spawn(with_inherited_plugin_stack(inherited_stack, async move {
-        let guard = ReplenishGuard { pool: Arc::clone(&pool), task_id, _permit: permit, committed: false };
+        let guard = ReplenishGuard { pool: Arc::clone(&pool), task_id, permit: Some(permit), committed: false };
         if pool.disposing.load(Ordering::Acquire) || pool.factory.aborted.load(Ordering::Acquire) {
           return;
         }
@@ -3904,11 +4090,13 @@ impl WasmPluginLoader {
         let effective_warm_cap = max_instances.min(pool_slot_cap);
         let prewarm_target = limits.prewarm_instances.clamp(1, effective_warm_cap);
         let min_idle_instances = limits.min_idle_instances.min(effective_warm_cap);
-        let mut idle = Vec::with_capacity(max_instances);
+        let mut idle = IdleRegistry::with_capacity(max_instances);
         idle.push(factory.instantiate_and_apply(false).await?);
         if prewarm_target > 1 {
           let secondary = try_join_all((1..prewarm_target).map(|_| factory.instantiate_and_apply(true))).await?;
-          idle.extend(secondary);
+          for inst in secondary {
+            idle.push(inst);
+          }
         }
         let initial_count = idle.len();
         let (dispose_tx, _dispose_rx) = watch::channel(false);
@@ -3916,7 +4104,15 @@ impl WasmPluginLoader {
           max_instances,
           min_idle_instances,
           permits: Arc::new(Semaphore::new(max_instances)),
-          state: Mutex::new(PoolState { idle, in_flight_replenish: 0, total_instances: initial_count, next_replenish_id: 0, replenish_tasks: HashMap::new() }),
+          state: Mutex::new(PoolState {
+            idle,
+            checked_out: HashSet::with_capacity(max_instances),
+            in_flight_replenish: 0,
+            total_instances: initial_count,
+            next_replenish_id: 0,
+            replenish_tasks: HashMap::new(),
+          }),
+          instance_event: Notify::new(),
           disposing: AtomicBool::new(false),
           disposed: AtomicBool::new(false),
           dispose_tx,
@@ -4001,7 +4197,7 @@ impl WasmPluginLoader {
             let drained = run_with_timeout(pool.factory.limits.max_call_duration, pool.permits.acquire_many(max_p)).await.ok().and_then(Result::ok);
             pool.permits.close();
             drop(drained);
-            let instances = std::mem::take(&mut pool.lock_state().idle);
+            let instances = pool.lock_state().idle.drain();
             let futs = instances.into_iter().map(|mut live| {
               let name = Arc::clone(&name);
               async move {

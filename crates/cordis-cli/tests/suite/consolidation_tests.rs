@@ -203,28 +203,31 @@ async fn hmr_cookie_auth_enforces_4096_byte_and_64_pair_dos_bounds() {
   let token = "secret-token-value".to_owned();
   let ctrl = HmrHttpControl::with_token(hmr, token.clone());
 
+  // Mint read-only events cookie via GET /hmr/client.js; it must differ from auth_token.
   let req_js = TestRequest::get().uri(HMR_CLIENT_ROUTE).header("host", "127.0.0.1:3000").to_http_request();
   let resp_js = ctrl.handle_ntex_request(&req_js, Bytes::new()).await;
   assert_eq!(resp_js.status().as_u16(), 200);
-  let set_cookie = resp_js.headers().get("set-cookie").unwrap().to_str().unwrap();
-  let cookie_pair = set_cookie.split(';').next().unwrap().trim().to_owned();
-  let cookie_val = cookie_pair.strip_prefix(&format!("{HMR_SESSION_COOKIE_NAME}=")).unwrap();
-  assert_ne!(cookie_val, token);
+  let cookie_token = resp_js.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().trim().strip_prefix(&format!("{HMR_SESSION_COOKIE_NAME}=")).unwrap().to_owned();
+  assert_ne!(cookie_token, token);
 
-  // Valid minted cookie within bounds -> 200 OK
-  let req_ok = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", &cookie_pair).to_http_request();
+  // Sending reload auth_token as session cookie must be rejected -> 401 Unauthorized
+  let req_bearer_cookie = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", format!("{HMR_SESSION_COOKIE_NAME}={token}")).to_http_request();
+  assert_eq!(ctrl.handle_ntex_request(&req_bearer_cookie, Bytes::new()).await.status().as_u16(), 401);
+
+  // Valid minted events cookie within bounds -> 200 OK
+  let req_ok = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", format!("{HMR_SESSION_COOKIE_NAME}={cookie_token}")).to_http_request();
   let resp_ok = ctrl.handle_ntex_request(&req_ok, Bytes::new()).await;
   assert_eq!(resp_ok.status().as_u16(), 200);
 
   // Oversized cookie header (> 4096 bytes) -> 401 Unauthorized
   let pad = "a".repeat(4096);
-  let req_big = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", format!("pad={pad}; {cookie_pair}")).to_http_request();
+  let req_big = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", format!("pad={pad}; {HMR_SESSION_COOKIE_NAME}={cookie_token}")).to_http_request();
   let resp_big = ctrl.handle_ntex_request(&req_big, Bytes::new()).await;
   assert_eq!(resp_big.status().as_u16(), 401);
 
   // Too many cookie pairs (> 64 pairs, auth cookie at position 65) -> 401 Unauthorized
   let mut pairs: Vec<String> = (0..64).map(|i| format!("k{i}=v{i}")).collect();
-  pairs.push(cookie_pair);
+  pairs.push(format!("{HMR_SESSION_COOKIE_NAME}={cookie_token}"));
   let req_many = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", pairs.join("; ")).to_http_request();
   let resp_many = ctrl.handle_ntex_request(&req_many, Bytes::new()).await;
   assert_eq!(resp_many.status().as_u16(), 401);
