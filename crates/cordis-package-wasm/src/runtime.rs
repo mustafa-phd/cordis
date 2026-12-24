@@ -1,7 +1,7 @@
 use crate::abi::{WasmConfigEntry, WasmEventEnvelope, WasmLogLevel, WasmLogSink, WasmPluginAbiVersion, WasmPluginConfig, decode_postcard, encode_postcard, is_reserved_service_name};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 use crate::limits::{DEFAULT_FUEL_ASYNC_YIELD_INTERVAL, WasmDiskCacheConfig, WasmResourceLimits, WasmResourceProfile};
-use crate::manifest::{WasmConfigSchema, WasmPluginManifest, WasmWasiPolicy, parse_blake3_hex, read_regular_file_bounded_io, read_regular_file_relative_bounded_io};
+use crate::manifest::{WasmConfigSchema, WasmPluginManifest, WasmWasiPolicy, WasmWasiPreopenMode, parse_blake3_hex, read_regular_file_bounded_io, read_regular_file_relative_bounded_io};
 use crate::safe_open::{CapDir, SafeOpenOptions, create_dir_all_leaf_nofollow, is_symlink_io_error, open_dir_nofollow, open_file_nofollow_in_dir};
 use crate::signature::{
   TrustStore, VerifiedWasmArtifact, WasmSignedEnvelope, WasmTrustPolicy, decode_wasm_envelope, manifest_canonical_digest, verify_wasm_envelope_with_digest_at, wasm_signature_sidecar_path,
@@ -33,7 +33,8 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, Semaphore, TryAcquireError, mpsc, watch};
 use url::Url;
 use wasmtime::component::{Component as WasmComponent, Linker, WasmList, WasmStr};
-use wasmtime::{Cache, CacheConfig, Config, Engine, EngineWeak, InstanceAllocationStrategy, PoolingAllocationConfig, Store, StoreContextMut, StoreLimits, Trap, UpdateDeadline};
+use wasmtime::{Cache, CacheConfig, Config, Engine, EngineWeak, InstanceAllocationStrategy, PoolingAllocationConfig, ResourceLimiter, Store, StoreContextMut, StoreLimits, Trap, UpdateDeadline};
+use wasmtime_wasi::FsPerms;
 use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
 use wasmtime_wasi::clocks::{HostMonotonicClock, HostWallClock};
 use wasmtime_wasi::p2::OutputStream;
@@ -1410,8 +1411,53 @@ impl StdoutStream for BoundedStdioStream {
   }
 }
 
+struct TrackingStoreLimits {
+  inner: StoreLimits,
+  current_memory_bytes: usize,
+}
+
+impl TrackingStoreLimits {
+  const fn new(inner: StoreLimits) -> Self {
+    Self { inner, current_memory_bytes: 0 }
+  }
+}
+
+impl ResourceLimiter for TrackingStoreLimits {
+  fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+    let allowed = self.inner.memory_growing(current, desired, maximum)?;
+    if allowed {
+      self.current_memory_bytes = self.current_memory_bytes.saturating_sub(current).saturating_add(desired);
+    }
+    Ok(allowed)
+  }
+
+  fn table_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+    self.inner.table_growing(current, desired, maximum)
+  }
+
+  fn memory_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+    self.inner.memory_grow_failed(error)
+  }
+
+  fn table_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+    self.inner.table_grow_failed(error)
+  }
+
+  fn instances(&self) -> usize {
+    self.inner.instances()
+  }
+
+  fn tables(&self) -> usize {
+    self.inner.tables()
+  }
+
+  fn memories(&self) -> usize {
+    self.inner.memories()
+  }
+}
+
 pub struct WasmStoreState {
-  limits: StoreLimits,
+  limits: TrackingStoreLimits,
   wasi_ctx: wasmtime_wasi::WasiCtx,
   wasi_table: wasmtime_wasi::ResourceTable,
   stdout_stream: BoundedStdioStream,
@@ -1447,12 +1493,16 @@ impl Drop for WasmStoreState {
 }
 
 impl WasmStoreState {
+  fn current_memory_bytes(&self) -> usize {
+    self.limits.current_memory_bytes
+  }
+
   #[allow(clippy::too_many_arguments)]
   fn new_with_capabilities(
     plugin_name: Arc<str>, ctx: Context, inject: Inject, limits: Arc<WasmResourceLimits>, wp: &WasmWasiPolicy, fs_root: Option<String>, cap: &WasmCapabilitySet, capability_source: CapabilitySource,
     event_tx: mpsc::Sender<SharedWasmEvent>, observer: Option<WasmPluginObserver>, handle_slot: Option<WasmPluginHandleSlot>, resources: Arc<PluginResourceRegistry>, log_sink: Option<WasmLogSink>,
     trusted: bool,
-  ) -> Self {
+  ) -> Result<Self, WasmHostError> {
     let slot_id = resources.alloc_slot_id();
     let max_buf = wp.max_stdio_buffer_bytes.unwrap_or(limits.effective_max_stdio_buffer_bytes()).min(limits.effective_max_stdio_buffer_bytes());
     let max_line = wp.max_stdio_line_bytes.unwrap_or(limits.effective_max_stdio_line_bytes()).min(limits.effective_max_stdio_line_bytes()).min(max_buf);
@@ -1473,7 +1523,20 @@ impl WasmStoreState {
     if !wp.allow_monotonic_clock {
       wb.monotonic_clock(DeniedMonotonicClock);
     }
-    let store_limits = limits.build_store_limits();
+    for mount in &wp.preopened_dirs {
+      let canon_host =
+        std::fs::canonicalize(&mount.host_path).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to canonicalize WASI preopened host directory {:?}: {e}", mount.host_path)))?;
+      if !canon_host.is_dir() {
+        return Err(WasmHostError::CapabilityDenied(format!("WASI preopened host path {:?} is not a directory", mount.host_path)));
+      }
+      let perms = match mount.mode {
+        WasmWasiPreopenMode::ReadOnly => FsPerms::ReadOnly,
+        WasmWasiPreopenMode::ReadWrite => FsPerms::ReadWrite,
+      };
+      wb.preopened_dir(&canon_host, &mount.guest_path, perms)
+        .map_err(|e| WasmHostError::CapabilityDenied(format!("failed to configure WASI preopened directory {:?} -> {:?}: {e}", mount.host_path, mount.guest_path)))?;
+    }
+    let store_limits = TrackingStoreLimits::new(limits.build_store_limits());
     let invocation_fuel_budget = limits.effective_init_fuel();
     let caller_context = Arc::new(WasmRpcCallerContext {
       owner_id: Some(ctx.fiber().id()),
@@ -1491,7 +1554,7 @@ impl WasmStoreState {
     let root_ctx = ctx.root();
     let wire = Wire::for_context(&root_ctx).ok();
     let service_cache_epoch = (resources.service_epoch(), wire.as_ref().map_or(0, |w| w.service_epoch()));
-    Self {
+    Ok(Self {
       limits: store_limits,
       wasi_ctx: wb.build(),
       wasi_table: wasmtime_wasi::ResourceTable::new(),
@@ -1513,7 +1576,7 @@ impl WasmStoreState {
       resources,
       host_calls_used: 0,
       invocation_fuel_budget,
-    }
+    })
   }
 
   fn plugin_name(&self) -> &str {
@@ -2223,16 +2286,23 @@ impl WasmPluginHandle {
         if self.pool.factory.aborted.load(Ordering::Acquire) {
           return Err(aborted());
         }
-        let maybe_idle = {
+        let (maybe_idle, expired) = {
           let mut s = self.pool.lock_state();
-          if let Some(inst) = s.idle.pop_any() {
+          let (valid, expired) = s.idle.pop_valid(tokio::time::Instant::now());
+          s.total_instances = s.total_instances.saturating_sub(expired.len());
+          if let Some(inst) = valid {
             s.checked_out.insert(inst.instance_id);
-            Some(inst)
+            (Some(inst), expired)
           } else {
             s.total_instances += 1;
-            None
+            (None, expired)
           }
         };
+        let had_expired = !expired.is_empty();
+        drop(expired);
+        if had_expired {
+          self.pool.schedule_replenishment();
+        }
         slot_guard = ActiveSlotGuard { pool: &self.pool, instance_id: maybe_idle.as_ref().map(|inst| inst.instance_id), active: true };
         live = match maybe_idle {
           Some(l) => l,
@@ -2270,24 +2340,36 @@ impl WasmPluginHandle {
           notified.as_mut().enable();
 
           let mut acquired = None;
+          let mut expired_target = None;
           let mut wait_needed = false;
           let mut closed = false;
           {
             let mut s = self.pool.lock_state();
             if s.idle.contains(target_id) {
-              match self.pool.permits.try_acquire() {
-                Ok(p) => {
-                  if let Some(inst) = s.idle.remove(target_id) {
-                    s.checked_out.insert(target_id);
-                    acquired = Some((p, inst));
-                  }
+              if s.idle.is_entry_expired(target_id, tokio::time::Instant::now()) {
+                if let Some(inst) = s.idle.remove(target_id) {
+                  s.total_instances = s.total_instances.saturating_sub(1);
+                  expired_target = Some(inst);
                 }
-                Err(TryAcquireError::Closed) => closed = true,
-                Err(TryAcquireError::NoPermits) => wait_needed = true,
+              } else {
+                match self.pool.permits.try_acquire() {
+                  Ok(p) => {
+                    if let Some(inst) = s.idle.remove(target_id) {
+                      s.checked_out.insert(target_id);
+                      acquired = Some((p, inst));
+                    }
+                  }
+                  Err(TryAcquireError::Closed) => closed = true,
+                  Err(TryAcquireError::NoPermits) => wait_needed = true,
+                }
               }
             } else if s.checked_out.contains(&target_id) {
               wait_needed = true;
             }
+          }
+          if let Some(inst) = expired_target {
+            drop(inst);
+            self.pool.schedule_replenishment();
           }
 
           if let Some((p, inst)) = acquired {
@@ -2364,10 +2446,19 @@ impl WasmPluginHandle {
       Ok(guest_res) => {
         live.store.data_mut().flush_stdio();
         live.store.data_mut().set_active_event_hops(0);
-        if !self.pool.disposing.load(Ordering::Acquire) && !self.pool.factory.aborted.load(Ordering::Acquire) {
+        live.invocations = live.invocations.saturating_add(1);
+        live.last_used_at = tokio::time::Instant::now();
+        let should_recycle = live.should_recycle_on_checkin();
+        if !should_recycle && !self.pool.disposing.load(Ordering::Acquire) && !self.pool.factory.aborted.load(Ordering::Acquire) {
           slot_guard.release_to_idle(live);
         } else {
           drop(live);
+          drop(slot_guard);
+          drop(permit);
+          drop(_notify_guard);
+          if should_recycle {
+            self.pool.schedule_replenishment();
+          }
         }
         guest_res.map(|v| (v, used_affinity)).map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx()))
       }
@@ -2886,7 +2977,8 @@ fn extract_config_bytes(raw: &Arc<dyn Any + Send + Sync>, max_bytes: usize) -> R
 
 fn add_selective_wasi_to_linker_async(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
   use wasmtime_wasi::cli::{WasiCli, WasiCliView};
-  use wasmtime_wasi::p2::bindings::{cli, random};
+  use wasmtime_wasi::filesystem::{WasiFilesystem, WasiFilesystemView};
+  use wasmtime_wasi::p2::bindings::{cli, filesystem, random};
   use wasmtime_wasi::random::{WasiRandom, WasiRandomView};
   macro_rules! link_wasi {
     ($ns:ident, $ty:ty, $view:expr; $($iface:ident),+ $(,)?) => {
@@ -2896,6 +2988,7 @@ fn add_selective_wasi_to_linker_async(linker: &mut Linker<WasmStoreState>) -> wa
   wasmtime_wasi::p2::add_to_linker_proxy_interfaces_async(linker)?;
   link_wasi!(random, WasiRandom, WasiRandomView::random; insecure, insecure_seed);
   link_wasi!(cli, WasiCli, WasiCliView::cli; environment, exit, terminal_input, terminal_output, terminal_stdin, terminal_stdout, terminal_stderr);
+  link_wasi!(filesystem, WasiFilesystem, WasiFilesystemView::filesystem; types, preopens);
   Ok(())
 }
 
@@ -3073,10 +3166,19 @@ struct LivePluginInstance {
   tick_epoch: Arc<AtomicU64>,
   deadline_tick: Arc<AtomicU64>,
   ignore_pool_abort: Arc<AtomicBool>,
+  invocations: u64,
+  last_used_at: tokio::time::Instant,
   disposed: bool,
 }
 
 impl LivePluginInstance {
+  fn should_recycle_on_checkin(&self) -> bool {
+    self.limits.max_invocations_per_instance.is_some_and(|max| self.invocations >= max) || self.limits.max_idle_memory_bytes.is_some_and(|max| self.store.data().current_memory_bytes() > max)
+  }
+
+  fn is_idle_expired(&self, now: tokio::time::Instant) -> bool {
+    self.limits.idle_ttl.is_some_and(|ttl| now.saturating_duration_since(self.last_used_at) >= ttl)
+  }
   fn arm_epoch_deadline(&mut self) {
     arm_store_epoch_deadline(&mut self.store, &self.tick_epoch, &self.deadline_tick, self.limits.epoch_deadline);
   }
@@ -3197,7 +3299,7 @@ impl InstanceFactory {
       Arc::clone(&self.resources),
       spec.log_sink.clone(),
       spec.signer.is_some(),
-    );
+    )?;
     let ConfiguredStore { mut store, deadline_tick, ignore_pool_abort } = configure_store(&spec.engine, state, &spec.plugin_name, &spec.limits, &spec.tick_epoch, Some(&self.aborted))?;
     let init_started = spec.limits.max_call_duration.map(|_| Instant::now());
     let bindings = match run_with_timeout(spec.limits.max_call_duration, spec.plugin_pre.instantiate_async(&mut store)).await {
@@ -3253,7 +3355,18 @@ impl InstanceFactory {
       }
     }
     let instance_id = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
-    Ok(LivePluginInstance { instance_id, store, bindings, limits: Arc::clone(&spec.limits), tick_epoch: Arc::clone(&spec.tick_epoch), deadline_tick, ignore_pool_abort, disposed: false })
+    Ok(LivePluginInstance {
+      instance_id,
+      store,
+      bindings,
+      limits: Arc::clone(&spec.limits),
+      tick_epoch: Arc::clone(&spec.tick_epoch),
+      deadline_tick,
+      ignore_pool_abort,
+      invocations: 0,
+      last_used_at: tokio::time::Instant::now(),
+      disposed: false,
+    })
   }
 }
 
@@ -3285,6 +3398,22 @@ impl IdleRegistry {
     let live = self.entries.pop()?;
     self.index_by_id.remove(&live.instance_id);
     Some(live)
+  }
+
+  fn pop_valid(&mut self, now: tokio::time::Instant) -> (Option<LivePluginInstance>, Vec<LivePluginInstance>) {
+    let mut expired = Vec::new();
+    while let Some(live) = self.pop_any() {
+      if live.is_idle_expired(now) {
+        expired.push(live);
+      } else {
+        return (Some(live), expired);
+      }
+    }
+    (None, expired)
+  }
+
+  fn is_entry_expired(&self, instance_id: u64, now: tokio::time::Instant) -> bool {
+    self.index_by_id.get(&instance_id).and_then(|&idx| self.entries.get(idx)).is_some_and(|live| live.is_idle_expired(now))
   }
 
   fn remove(&mut self, instance_id: u64) -> Option<LivePluginInstance> {

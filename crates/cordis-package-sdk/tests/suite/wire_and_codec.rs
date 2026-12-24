@@ -260,6 +260,121 @@ mod codec_and_wire {
   }
 
   #[test]
+  fn multi_value_headers_query_params_and_header_mutation() {
+    let req = HttpRequest::post("https://api.example.com/items")
+      .header("Content-Type", "text/plain")
+      .header("content-type", "application/octet-stream")
+      .header("x-keep", "1")
+      .set_header("content-type", "application/x-postcard")
+      .remove_header("X-KEEP");
+    assert_eq!(req.headers, vec![("content-type".to_string(), "application/x-postcard".to_string())]);
+
+    let resp = HttpResponse {
+      status: 200,
+      headers: vec![("Set-Cookie".to_string(), "a=1".to_string()), ("set-cookie".to_string(), "b=2".to_string()), ("X-Other".to_string(), "v".to_string())],
+      body: Vec::new(),
+    };
+    assert_eq!(resp.header("set-cookie"), Some("a=1"));
+    assert_eq!(resp.header_values("SET-COOKIE").collect::<Vec<_>>(), vec!["a=1", "b=2"]);
+    assert!(resp.header_values("x-missing").next().is_none());
+
+    let env = HttpRequestEnvelope {
+      method: String::from("GET"),
+      url: String::from("/search?tag=rust&tag=wasm&page=1"),
+      path: String::from("/search"),
+      query: vec![(String::from("tag"), String::from("rust")), (String::from("tag"), String::from("wasm")), (String::from("page"), String::from("1"))],
+      headers: vec![(String::from("Cookie"), String::from("s=1")), (String::from("cookie"), String::from("t=2"))],
+      params: BTreeMap::new(),
+      body: Vec::new(),
+    };
+    assert_eq!(env.header_values("cookie").collect::<Vec<_>>(), vec!["s=1", "t=2"]);
+    assert_eq!(env.query_params("tag").collect::<Vec<_>>(), vec!["rust", "wasm"]);
+    assert!(env.query_params("missing").next().is_none());
+
+    let env_resp =
+      HttpResponseEnvelope::ok(b"{}".to_vec()).header("Content-Type", "text/plain").set_header("content-type", "application/json").header("X-Remove-Me", "bye").remove_header("x-remove-me");
+    assert_eq!(env_resp.headers, vec![("content-type".to_string(), "application/json".to_string())]);
+  }
+
+  #[cfg(feature = "json")]
+  #[test]
+  fn json_feature_helpers_round_trip_and_deduplicate_content_type() {
+    use cordis_package_sdk::services::http::JSON_CONTENT_TYPE;
+
+    let payload = SamplePayload { id: 77, name: String::from("json-ok") };
+    let req = HttpRequest::post("https://api.example.com/json").header("Content-Type", "text/plain").body_json(&payload).expect("encode request json");
+    assert_eq!(req.headers, vec![("content-type".to_string(), JSON_CONTENT_TYPE.to_string())]);
+
+    let resp = HttpResponse { status: 200, headers: vec![("content-type".to_string(), JSON_CONTENT_TYPE.to_string())], body: req.body.clone() };
+    assert_eq!(resp.json::<SamplePayload>().expect("decode response json"), payload);
+
+    let bad_resp = HttpResponse { status: 200, headers: Vec::new(), body: b"{not-json".to_vec() };
+    assert!(bad_resp.json::<SamplePayload>().is_err());
+
+    let env_req = HttpRequestEnvelope {
+      method: String::from("POST"),
+      url: String::from("/json"),
+      path: String::from("/json"),
+      query: Vec::new(),
+      headers: vec![("content-type".to_string(), JSON_CONTENT_TYPE.to_string())],
+      params: BTreeMap::new(),
+      body: req.body,
+    };
+    assert_eq!(env_req.json::<SamplePayload>().expect("decode envelope json"), payload);
+
+    let env_resp = HttpResponseEnvelope::ok_json(&payload).expect("encode envelope json");
+    assert_eq!(env_resp.status, 200);
+    assert_eq!(env_resp.headers, vec![("content-type".to_string(), JSON_CONTENT_TYPE.to_string())]);
+    assert_eq!(serde_json::from_slice::<SamplePayload>(&env_resp.body).unwrap(), payload);
+  }
+
+  #[cfg(feature = "runtime")]
+  #[test]
+  fn stream_body_mutation_and_response_stream_header_values() {
+    use cordis_package_sdk::services::http::HttpStreamOpenResponse;
+    use cordis_package_sdk::{HttpResponseStream, HttpStreamBody};
+
+    let body = HttpStreamBody::sse().set_header("Content-Type", "application/x-ndjson").remove_header("Cache-Control");
+    assert_eq!(body.headers, vec![("Content-Type".to_string(), "application/x-ndjson".to_string())]);
+
+    let mut stream = HttpResponseStream::from_open_response(HttpStreamOpenResponse {
+      stream_id: 99,
+      status: 200,
+      headers: vec![("Set-Cookie".to_string(), "c1=1".to_string()), ("set-cookie".to_string(), "c2=2".to_string())],
+    });
+    assert_eq!(stream.header_values("set-cookie").collect::<Vec<_>>(), vec!["c1=1", "c2=2"]);
+    let _ = stream.close();
+  }
+
+  #[test]
+  fn fs_range_and_write_stream_wire_dtos_round_trip() {
+    use cordis_package_sdk::fs::{
+      ReadFileRangeRequest, ReadFileRangeResponse, WriteStreamAbortRequest, WriteStreamAbortResponse, WriteStreamChunkRequest, WriteStreamChunkResponse, WriteStreamFinishRequest,
+      WriteStreamOpenRequest, WriteStreamOpenResponse,
+    };
+
+    let range_req = ReadFileRangeRequest { path: String::from("big.bin"), offset: 1024, length: 4096 };
+    assert_eq!(decode::<ReadFileRangeRequest>(&encode(&range_req).unwrap()).unwrap(), range_req);
+    let range_res = ReadFileRangeResponse { data: vec![1, 2, 3], eof: true };
+    assert_eq!(decode::<ReadFileRangeResponse>(&encode(&range_res).unwrap()).unwrap(), range_res);
+
+    let open_req = WriteStreamOpenRequest { path: String::from("out.bin") };
+    assert_eq!(decode::<WriteStreamOpenRequest>(&encode(&open_req).unwrap()).unwrap(), open_req);
+    let open_res = WriteStreamOpenResponse { stream_id: 42 };
+    assert_eq!(decode::<WriteStreamOpenResponse>(&encode(&open_res).unwrap()).unwrap(), open_res);
+    let chunk_req = WriteStreamChunkRequest { stream_id: 42, chunk: vec![9, 8, 7] };
+    assert_eq!(decode::<WriteStreamChunkRequest>(&encode(&chunk_req).unwrap()).unwrap(), chunk_req);
+    let chunk_res = WriteStreamChunkResponse { written: 3 };
+    assert_eq!(decode::<WriteStreamChunkResponse>(&encode(&chunk_res).unwrap()).unwrap(), chunk_res);
+    let fin_req = WriteStreamFinishRequest { stream_id: 42 };
+    assert_eq!(decode::<WriteStreamFinishRequest>(&encode(&fin_req).unwrap()).unwrap(), fin_req);
+    let abort_req = WriteStreamAbortRequest { stream_id: 42 };
+    assert_eq!(decode::<WriteStreamAbortRequest>(&encode(&abort_req).unwrap()).unwrap(), abort_req);
+    let abort_res = WriteStreamAbortResponse { aborted: true };
+    assert_eq!(decode::<WriteStreamAbortResponse>(&encode(&abort_res).unwrap()).unwrap(), abort_res);
+  }
+
+  #[test]
   fn http_stream_wire_builders_and_header_validation() {
     use cordis_package_sdk::services::http::HttpStreamRequestOpenRequest;
     use cordis_package_sdk::services::server::HttpStreamRouteResponse;

@@ -443,8 +443,19 @@ pub mod fs {
     RenameRequest { from: String, to: String };
     ReadFileRequest { path: String };
     ReadFileResponse { data: Vec<u8> };
+    ReadFileRangeRequest { path: String, offset: u64, length: u32 };
+    ReadFileRangeResponse { data: Vec<u8>, eof: bool };
     ReadDirResponse { entries: Vec<DirEntry> };
     WriteFileRequest { path: String, data: Vec<u8> };
+    WriteStreamOpenRequest { path: String };
+    WriteStreamChunkRequest { stream_id: u64, chunk: Vec<u8> };
+  }
+  wire_dto! {
+    copy WriteStreamOpenResponse { stream_id: u64 };
+    copy WriteStreamChunkResponse { written: u32 };
+    copy WriteStreamFinishRequest { stream_id: u64 };
+    copy WriteStreamAbortRequest { stream_id: u64 };
+    copy WriteStreamAbortResponse { aborted: bool };
   }
 
   pub type StatRequest = ReadFileRequest;
@@ -464,6 +475,8 @@ pub mod services {
   pub const SERVICE_VARIABLES: &str = "variables";
 
   pub mod http {
+    #[cfg(feature = "json")]
+    pub use super::server::JSON_CONTENT_TYPE;
     use super::server::POSTCARD_CONTENT_TYPE;
     use crate::wire::codec::GuestError;
     use alloc::string::{String, ToString};
@@ -536,6 +549,16 @@ pub mod services {
           self.headers.push((name.into(), value.into()));
           self
         }
+        pub fn set_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+          let name = name.into();
+          self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
+          self.headers.push((name, value.into()));
+          self
+        }
+        pub fn remove_header(mut self, name: &str) -> Self {
+          self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+          self
+        }
         pub fn headers<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, headers: I) -> Self {
           self.headers.extend(headers.into_iter().map(|(k, v)| (k.into(), v.into())));
           self
@@ -571,6 +594,11 @@ pub mod services {
         }
         Ok(self)
       }
+      #[cfg(feature = "json")]
+      pub fn body_json<T: Serialize + ?Sized>(self, value: &T) -> Result<Self, serde_json::Error> {
+        let body = serde_json::to_vec(value)?;
+        Ok(self.body(body).set_header("content-type", JSON_CONTENT_TYPE))
+      }
     }
 
     impl HttpResponse {
@@ -586,11 +614,18 @@ pub mod services {
       pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
       }
+      pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+      }
       pub fn text(&self) -> Result<&str, Utf8Error> {
         core::str::from_utf8(&self.body)
       }
       pub fn postcard<T: DeserializeOwned>(&self) -> Result<T, GuestError> {
         crate::wire::codec::decode(&self.body)
+      }
+      #[cfg(feature = "json")]
+      pub fn json<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
+        serde_json::from_slice(&self.body)
       }
       #[inline]
       pub fn validate_headers(&self) -> Result<(), &'static str> {
@@ -616,6 +651,8 @@ pub mod services {
     use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
     pub const POSTCARD_CONTENT_TYPE: &str = "application/x-postcard";
+    #[cfg(feature = "json")]
+    pub const JSON_CONTENT_TYPE: &str = "application/json";
 
     wire_dto! {
       RegisterRouteRequest { method: String, path: String, event_name: String };
@@ -647,6 +684,16 @@ pub mod services {
         $(impl $ty {
           pub fn status(mut self, status: u16) -> Self { self.status = status; self }
           pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self { self.headers.push((name.into(), value.into())); self }
+          pub fn set_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+            let name = name.into();
+            self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
+            self.headers.push((name, value.into()));
+            self
+          }
+          pub fn remove_header(mut self, name: &str) -> Self {
+            self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+            self
+          }
           #[inline]
           pub fn validate_headers(&self) -> Result<(), &'static str> {
             if !super::http::is_valid_http_header_value(&self.status_text) {
@@ -662,8 +709,14 @@ pub mod services {
       pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
       }
+      pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+      }
       pub fn query_param(&self, name: &str) -> Option<&str> {
         self.query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+      }
+      pub fn query_params<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.query.iter().filter(move |(k, _)| k == name).map(|(_, v)| v.as_str())
       }
       pub fn param(&self, name: &str) -> Option<&str> {
         self.params.get(name).map(String::as_str)
@@ -673,6 +726,10 @@ pub mod services {
       }
       pub fn postcard<T: DeserializeOwned>(&self) -> Result<T, GuestError> {
         crate::wire::codec::decode(&self.body)
+      }
+      #[cfg(feature = "json")]
+      pub fn json<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
+        serde_json::from_slice(&self.body)
       }
       #[inline]
       pub fn validate_headers(&self) -> Result<(), &'static str> {
@@ -684,8 +741,14 @@ pub mod services {
       pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
       }
+      pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+      }
       pub fn query_param(&self, name: &str) -> Option<&str> {
         self.query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+      }
+      pub fn query_params<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.query.iter().filter(move |(k, _)| k == name).map(|(_, v)| v.as_str())
       }
       pub fn param(&self, name: &str) -> Option<&str> {
         self.params.get(name).map(String::as_str)
@@ -720,6 +783,11 @@ pub mod services {
       }
       pub fn ok_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Self, postcard::Error> {
         Ok(Self::new(200, crate::wire::codec::encode(value).map_err(map_encode_err)?))
+      }
+      #[cfg(feature = "json")]
+      pub fn ok_json<T: Serialize + ?Sized>(value: &T) -> Result<Self, serde_json::Error> {
+        let body = serde_json::to_vec(value)?;
+        Ok(Self::new(200, body).set_header("content-type", JSON_CONTENT_TYPE))
       }
       pub fn text(body: impl Into<String>) -> Self {
         Self { status: 200, status_text: String::new(), headers: alloc::vec![("content-type".to_string(), "text/plain;charset=UTF-8".to_string())], body: body.into().into_bytes() }

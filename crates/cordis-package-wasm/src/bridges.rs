@@ -3210,23 +3210,57 @@ pub mod kv {
 pub mod fs {
   use crate::bridges::encode_rpc_bounded;
   use crate::wire::fs::{
-    DirEntry as FsDirEntry, EntryType as FsEntryType, MkdirRequest as FsMkdirRequest, ReadDirRequest as FsReadDirRequest, ReadDirResponse as FsReadDirResponse, ReadFileRequest as FsReadFileRequest,
-    ReadFileResponse as FsReadFileResponse, RemoveRequest as FsRemoveRequest, RenameRequest as FsRenameRequest, StatRequest as FsStatRequest, WriteFileRequest as FsWriteFileRequest,
+    DirEntry as FsDirEntry, EntryType as FsEntryType, MkdirRequest as FsMkdirRequest, ReadDirRequest as FsReadDirRequest, ReadDirResponse as FsReadDirResponse,
+    ReadFileRangeRequest as FsReadFileRangeRequest, ReadFileRangeResponse as FsReadFileRangeResponse, ReadFileRequest as FsReadFileRequest, ReadFileResponse as FsReadFileResponse,
+    RemoveRequest as FsRemoveRequest, RenameRequest as FsRenameRequest, StatRequest as FsStatRequest, WriteFileRequest as FsWriteFileRequest, WriteStreamAbortRequest as FsWriteStreamAbortRequest,
+    WriteStreamAbortResponse as FsWriteStreamAbortResponse, WriteStreamChunkRequest as FsWriteStreamChunkRequest, WriteStreamChunkResponse as FsWriteStreamChunkResponse,
+    WriteStreamFinishRequest as FsWriteStreamFinishRequest, WriteStreamOpenRequest as FsWriteStreamOpenRequest, WriteStreamOpenResponse as FsWriteStreamOpenResponse,
   };
   use crate::wire::services::SERVICE_FS;
   use crate::{WasmHostError, WasmRpcService, format_capability_denial_with_source};
-  use cordis_core::lock::{read, write};
+  use cordis_core::lock::{lock, read, write};
   use cordis_fs::{ConfineError, canonicalize_under_canon_root};
-  use cordis_fs::{Fs, FsErrorCode, FsIntercept, FsPermissionSet, MkdirOptions, ReaddirEntry, RemoveOptions, WriteSource, assert_location, resolve_path};
+  use cordis_fs::{Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsResult, MkdirOptions, ReaddirEntry, RemoveOptions, WriteOptions, WriteSource, assert_location, resolve_path};
   use futures_util::StreamExt;
   use std::collections::HashMap;
   use std::path::{Path, PathBuf};
-  use std::sync::{Arc, RwLock};
-  use tokio::sync::OnceCell;
+  use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+  use std::sync::{Arc, Mutex, RwLock};
+  use tokio::sync::{OnceCell, mpsc};
   use url::Url;
 
   const MAX_CACHED_SUB_SCOPES: usize = 1_024;
   pub const DEFAULT_MAX_READ_DIR_ENTRIES: usize = 10_000;
+  const DEFAULT_MAX_OPEN_FS_WRITE_STREAMS: usize = 16;
+  const FS_WRITE_CHANNEL_CAPACITY: usize = 4;
+  const MAX_FS_WRITE_STREAM_MULTIPLIER: usize = 64;
+
+  struct FsWriteStreamState {
+    tx: Option<mpsc::Sender<FsResult<Vec<u8>>>>,
+    task: Option<tokio::task::JoinHandle<Result<(), String>>>,
+    bytes_written: usize,
+    max_total_bytes: usize,
+  }
+
+  struct FsWriteStreamHandle {
+    state: tokio::sync::Mutex<FsWriteStreamState>,
+    cancel_tx: Mutex<Option<mpsc::Sender<FsResult<Vec<u8>>>>>,
+    finished: Arc<AtomicBool>,
+  }
+
+  impl FsWriteStreamHandle {
+    fn cancel(&self) {
+      drop(lock(&self.cancel_tx).take());
+      if let Ok(mut guard) = self.state.try_lock() {
+        drop(guard.tx.take());
+      }
+    }
+  }
+
+  #[derive(Default)]
+  struct FsWriteStreamRegistry {
+    streams: super::OwnedBridgeTable<Arc<FsWriteStreamHandle>>,
+  }
 
   fn url_within(boundary: &Url, target: &Url) -> bool {
     let (r, t) = (boundary.as_str(), target.as_str());
@@ -3535,14 +3569,19 @@ pub mod fs {
   pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entries: usize) -> WasmRpcService {
     let base_scope = Arc::new(base_scope);
     let scope_cache: Arc<RwLock<HashMap<String, Arc<WasmFsScope>>>> = Arc::new(RwLock::new(HashMap::new()));
+    let write_streams: Arc<Mutex<FsWriteStreamRegistry>> = Arc::new(Mutex::new(FsWriteStreamRegistry::default()));
+    let next_stream_id = Arc::new(AtomicU64::new(1));
     WasmRpcService::new_with_context(SERVICE_FS, move |caller, method, payload| {
       let fs_root = caller.fs_root().map(str::to_owned);
       let is_host = caller.is_host();
       let denial = (fs_root.is_none() && !is_host).then(|| format_capability_denial_with_source(caller.plugin_name(), "filesystem", method, "fs_root", caller.capability_source()));
       let max_bytes = caller.max_payload_bytes();
+      let caller = caller.clone();
       let method = method.to_owned();
       let base_scope = Arc::clone(&base_scope);
       let scope_cache = Arc::clone(&scope_cache);
+      let write_streams = Arc::clone(&write_streams);
+      let next_stream_id = Arc::clone(&next_stream_id);
       Box::pin(async move {
         let scope: Arc<WasmFsScope> = match fs_root {
           Some(sub) => {
@@ -3577,6 +3616,33 @@ pub mod fs {
             }
             encode_rpc_bounded(&FsReadFileResponse { data: buf }, max_bytes)
           },
+          "read_file_range" (req: FsReadFileRangeRequest) => {
+            let requested = usize::try_from(req.length).map_err(|_| "requested range length exceeds platform usize".to_owned())?;
+            if requested > max_bytes {
+              return Err(format!("requested range length ({requested} bytes) exceeds maximum allowed ({max_bytes} bytes)"));
+            }
+            let url = scope.resolve_canonical(&req.path).await?;
+            if requested == 0 {
+              let st = scope.fs().stat(url).await.map_err(|e| e.to_string())?;
+              return encode_rpc_bounded(&FsReadFileRangeResponse { data: Vec::new(), eof: req.offset >= st.size }, max_bytes);
+            }
+            let start = i64::try_from(req.offset).map_err(|_| "range offset exceeds i64::MAX".to_owned())?;
+            let probe_end = req.offset.checked_add(u64::from(req.length)).and_then(|v| v.checked_add(1)).and_then(|v| i64::try_from(v).ok());
+            let mut stream = scope.fs().file(url).map_err(|e| e.to_string())?.slice(Some(start), probe_end).stream().map_err(|e| e.to_string())?;
+            let mut buf = Vec::with_capacity(requested.min(64 * 1024));
+            let mut saw_extra = false;
+            while let Some(chunk) = stream.next().await {
+              let chunk = chunk.map_err(|e| e.to_string())?;
+              if buf.len().saturating_add(chunk.len()) > requested {
+                let take = requested.saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+                saw_extra = true;
+                break;
+              }
+              buf.extend_from_slice(&chunk);
+            }
+            encode_rpc_bounded(&FsReadFileRangeResponse { data: buf, eof: !saw_extra }, max_bytes)
+          },
           "write_file" (req: FsWriteFileRequest) => {
             if req.data.len() > max_bytes {
               return Err(format!("write payload ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.data.len()));
@@ -3584,6 +3650,131 @@ pub mod fs {
             let url = scope.resolve_canonical_for_write(&req.path).await?;
             scope.fs().write_file(url, WriteSource::Bytes(req.data)).await.map_err(|e| e.to_string())?;
             encode_rpc_bounded(&(), max_bytes)
+          },
+          "write_stream_open" (req: FsWriteStreamOpenRequest) => {
+            let url = scope.resolve_canonical_for_write(&req.path).await?;
+            let max_open = caller.max_open_http_streams().clamp(1, DEFAULT_MAX_OPEN_FS_WRITE_STREAMS);
+            let max_total_bytes = max_bytes.saturating_mul(MAX_FS_WRITE_STREAM_MULTIPLIER);
+            let (tx, rx) = mpsc::channel::<FsResult<Vec<u8>>>(FS_WRITE_CHANNEL_CAPACITY);
+            let finished = Arc::new(AtomicBool::new(false));
+            let finished_rx = Arc::clone(&finished);
+            let err_url = url.clone();
+            let byte_stream: cordis_fs::ByteStream = Box::pin(futures_util::stream::unfold((rx, false), move |(mut rx, done)| {
+              let finished_rx = Arc::clone(&finished_rx);
+              let err_url = err_url.clone();
+              async move {
+                if done {
+                  return None;
+                }
+                match rx.recv().await {
+                  Some(item) => Some((item, (rx, false))),
+                  None if finished_rx.load(Ordering::Acquire) => None,
+                  None => Some((Err(FsError::new(FsErrorCode::Unknown, Some(err_url), "fs write stream aborted before finish")), (rx, true))),
+                }
+              }
+            }));
+            let fs_clone = scope.fs().clone();
+            let write_url = url.clone();
+            let task = tokio::spawn(async move {
+              let file = fs_clone.file(write_url).map_err(|e| e.to_string())?;
+              file.write_with(WriteSource::Stream(byte_stream), WriteOptions { atomic: true, ..Default::default() }).await.map(|_| ()).map_err(|e| e.to_string())
+            });
+            let handle = Arc::new(FsWriteStreamHandle {
+              state: tokio::sync::Mutex::new(FsWriteStreamState { tx: Some(tx.clone()), task: Some(task), bytes_written: 0, max_total_bytes }),
+              cancel_tx: Mutex::new(Some(tx)),
+              finished,
+            });
+            let stream_id = {
+              let mut g = lock(&write_streams);
+              if g.streams.count(caller.owner_id()) >= max_open {
+                handle.cancel();
+                return Err(format!("open fs write stream limit exceeded (max {max_open})"));
+              }
+              let id = next_stream_id.fetch_add(1, Ordering::Relaxed);
+              g.streams.insert(id, caller.owner_id(), Arc::clone(&handle));
+              id
+            };
+            if let Err(err) = super::register_bridge_cleanup(caller.ctx(), &write_streams, stream_id, "fs:write-stream", "fs write stream", |g| &mut g.streams, |g, id| g.streams.remove(id), |h| h.cancel()) {
+              handle.cancel();
+              return Err(err);
+            }
+            encode_rpc_bounded(&FsWriteStreamOpenResponse { stream_id }, max_bytes)
+          },
+          "write_stream_chunk" (req: FsWriteStreamChunkRequest) => {
+            if req.chunk.len() > max_bytes {
+              return Err(format!("write stream chunk ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.chunk.len()));
+            }
+            let handle = {
+              let g = lock(&write_streams);
+              match g.streams.get_entry(req.stream_id) {
+                Some(entry) if caller.is_host() || entry.owner == caller.owner_id() => Arc::clone(&entry.value),
+                _ => return Err(format!("fs write stream {} not found", req.stream_id)),
+              }
+            };
+            let len = req.chunk.len();
+            let mut state = handle.state.lock().await;
+            let Some(next_total) = state.bytes_written.checked_add(len).filter(|&t| t <= state.max_total_bytes) else {
+              let limit = state.max_total_bytes;
+              drop(state.tx.take());
+              drop(lock(&handle.cancel_tx).take());
+              lock(&write_streams).streams.remove(req.stream_id);
+              return Err(format!("fs write stream {} exceeds maximum cumulative write size ({limit} bytes)", req.stream_id));
+            };
+            let Some(tx) = state.tx.as_ref() else {
+              return Err(format!("fs write stream {} is already closed", req.stream_id));
+            };
+            if len > 0 {
+              if tx.send(Ok(req.chunk)).await.is_err() {
+                drop(state.tx.take());
+                drop(lock(&handle.cancel_tx).take());
+                lock(&write_streams).streams.remove(req.stream_id);
+                return Err(format!("fs write stream {} writer closed unexpectedly", req.stream_id));
+              }
+              state.bytes_written = next_total;
+            }
+            let written = u32::try_from(len).map_err(|_| format!("write stream chunk ({len} bytes) exceeds u32::MAX"))?;
+            encode_rpc_bounded(&FsWriteStreamChunkResponse { written }, max_bytes)
+          },
+          "write_stream_finish" (req: FsWriteStreamFinishRequest) => {
+            let handle = {
+              let mut g = lock(&write_streams);
+              match g.streams.get_entry(req.stream_id) {
+                Some(entry) if caller.is_host() || entry.owner == caller.owner_id() => g.streams.remove(req.stream_id).map(|e| e.value),
+                _ => None,
+              }
+            }
+            .ok_or_else(|| format!("fs write stream {} not found", req.stream_id))?;
+            let mut state = handle.state.lock().await;
+            handle.finished.store(true, Ordering::Release);
+            drop(lock(&handle.cancel_tx).take());
+            drop(state.tx.take());
+            let task = state.task.take().ok_or_else(|| format!("fs write stream {} already finished", req.stream_id))?;
+            drop(state);
+            task.await.map_err(|e| format!("fs write stream task failed: {e}"))??;
+            encode_rpc_bounded(&(), max_bytes)
+          },
+          "write_stream_abort" (req: FsWriteStreamAbortRequest) => {
+            let handle = {
+              let mut g = lock(&write_streams);
+              match g.streams.get_entry(req.stream_id) {
+                Some(entry) if caller.is_host() || entry.owner == caller.owner_id() => g.streams.remove(req.stream_id).map(|e| e.value),
+                _ => None,
+              }
+            };
+            let aborted = if let Some(handle) = handle {
+              let mut state = handle.state.lock().await;
+              drop(lock(&handle.cancel_tx).take());
+              drop(state.tx.take());
+              let task = state.task.take();
+              drop(state);
+              if let Some(task) = task {
+                let _ = task.await;
+              }
+              true
+            } else {
+              false
+            };
+            encode_rpc_bounded(&FsWriteStreamAbortResponse { aborted }, max_bytes)
           },
           "stat" (req: FsStatRequest) => {
             let url = scope.resolve_canonical(&req.path).await?;
@@ -4159,12 +4350,15 @@ pub mod ssr {
     handle_slot: Option<WasmPluginHandleSlot>,
   }
 
+  pub const DEFAULT_HEAD_HOOK_CONCURRENCY: usize = 16;
+
   struct SsrSnapshot {
     head_hooks: Vec<(String, WasmPluginHandleSlot, bool)>,
     slots_by_name: HashMap<String, Vec<(SlotProviderSource, Option<WasmPluginHandleSlot>)>>,
     max_collected_head_elements: usize,
     max_collected_head_bytes: usize,
     max_rendered_slot_bytes: usize,
+    head_hook_concurrency: usize,
   }
 
   impl Default for SsrSnapshot {
@@ -4175,6 +4369,7 @@ pub mod ssr {
         max_collected_head_elements: MAX_COLLECTED_HEAD_ELEMENTS,
         max_collected_head_bytes: MAX_COLLECTED_HEAD_BYTES,
         max_rendered_slot_bytes: MAX_RENDERED_SLOT_BYTES,
+        head_hook_concurrency: DEFAULT_HEAD_HOOK_CONCURRENCY,
       }
     }
   }
@@ -4191,6 +4386,7 @@ pub mod ssr {
     max_collected_head_elements: usize,
     max_collected_head_bytes: usize,
     max_rendered_slot_bytes: usize,
+    head_hook_concurrency: usize,
     snapshot: Arc<ArcSwap<SsrSnapshot>>,
     dirty: Arc<AtomicBool>,
   }
@@ -4209,6 +4405,7 @@ pub mod ssr {
         max_collected_head_elements: MAX_COLLECTED_HEAD_ELEMENTS,
         max_collected_head_bytes: MAX_COLLECTED_HEAD_BYTES,
         max_rendered_slot_bytes: MAX_RENDERED_SLOT_BYTES,
+        head_hook_concurrency: DEFAULT_HEAD_HOOK_CONCURRENCY,
         snapshot,
         dirty,
       }
@@ -4247,6 +4444,7 @@ pub mod ssr {
         max_collected_head_elements: self.max_collected_head_elements,
         max_collected_head_bytes: self.max_collected_head_bytes,
         max_rendered_slot_bytes: self.max_rendered_slot_bytes,
+        head_hook_concurrency: self.head_hook_concurrency,
       });
       self.snapshot.store(Arc::clone(&next));
       self.dirty.store(false, Ordering::Release);
@@ -4342,6 +4540,14 @@ pub mod ssr {
       self
     }
 
+    pub fn with_head_hook_concurrency(self, concurrency: usize) -> Self {
+      let mut g = lock(&self.inner);
+      g.head_hook_concurrency = concurrency.max(1);
+      g.mark_dirty();
+      drop(g);
+      self
+    }
+
     pub fn head_hook_count(&self) -> usize {
       lock(&self.inner).head_hooks.len()
     }
@@ -4359,36 +4565,56 @@ pub mod ssr {
     }
 
     pub async fn collect_head_elements(&self, path: &str, title: &str) -> Vec<SsrHeadElement> {
+      use futures_util::StreamExt as _;
       if in_ssr_render() {
         return Vec::new();
       }
       let snap = self.load_snapshot();
-      let (max_elements, max_bytes) = (snap.max_collected_head_elements, snap.max_collected_head_bytes);
+      if snap.head_hooks.is_empty() {
+        return Vec::new();
+      }
+      let Ok(payload) = crate::encode_postcard(&(path, title)) else {
+        return Vec::new();
+      };
+      let (max_elements, max_bytes, concurrency) = (snap.max_collected_head_elements, snap.max_collected_head_bytes, snap.head_hook_concurrency.max(1));
       let mut out = Vec::new();
       let mut total_bytes = 0usize;
-      'outer: for (ev, slot, trusted) in &snap.head_hooks {
-        if out.len() >= max_elements || total_bytes >= max_bytes {
-          break;
-        }
-        if let Some(handle) = slot.get()
-          && let Ok(els) = IN_SSR_RENDER.scope(true, handle.call_service_typed::<(&str, &str), Vec<SsrHeadElement>>(SERVICE_SSR, ev, &(path, title))).await
-        {
-          for el in els {
-            if !trusted && !is_safe_untrusted_head_element(&el) {
-              continue;
+      let payload: Arc<[u8]> = payload.into();
+      let active: Vec<(String, crate::WasmPluginHandle, bool)> = snap.head_hooks.iter().filter_map(|(ev, slot, trusted)| slot.get().map(|handle| (ev.clone(), handle, *trusted))).collect();
+      IN_SSR_RENDER
+        .scope(true, async {
+          let mut stream = futures_util::stream::iter(active)
+            .map(|(ev, handle, trusted)| {
+              let payload = Arc::clone(&payload);
+              async move {
+                let res = handle.call_service_bytes(SERVICE_SSR, &ev, &payload).await.and_then(|bytes| crate::decode_postcard::<Vec<SsrHeadElement>>(&bytes));
+                (trusted, res)
+              }
+            })
+            .buffered(concurrency);
+          'outer: while let Some((trusted, res)) = stream.next().await {
+            if out.len() >= max_elements || total_bytes >= max_bytes {
+              break;
             }
-            if out.len() >= max_elements {
-              break 'outer;
+            if let Ok(els) = res {
+              for el in els {
+                if !trusted && !is_safe_untrusted_head_element(&el) {
+                  continue;
+                }
+                if out.len() >= max_elements {
+                  break 'outer;
+                }
+                let next_bytes = total_bytes.saturating_add(head_element_bytes(&el));
+                if next_bytes > max_bytes {
+                  break 'outer;
+                }
+                total_bytes = next_bytes;
+                out.push(el);
+              }
             }
-            let next_bytes = total_bytes.saturating_add(head_element_bytes(&el));
-            if next_bytes > max_bytes {
-              break 'outer;
-            }
-            total_bytes = next_bytes;
-            out.push(el);
           }
-        }
-      }
+        })
+        .await;
       out
     }
 
@@ -4508,11 +4734,11 @@ pub mod ssr {
             if in_ssr_render() {
               return Err("re-entrant SSR render_fragment call is forbidden".to_owned());
             }
-            let body = match bridge.render_slot_raw(&req.fragment, &req.props).await {
+            let (slot_res, head) = tokio::join!(bridge.render_slot_raw(&req.fragment, &req.props), bridge.collect_head_elements(&req.path, &req.fragment));
+            let body = match slot_res {
               Some((text, _)) => SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text(text)]),
               None => SsrFragmentBody::Text(req.path.clone()),
             };
-            let head = bridge.collect_head_elements(&req.path, &req.fragment).await;
             encode_rpc_bounded(&RenderFragmentResponse { head, body }, max_bytes)
           },
           "render_template" (req: RenderTemplateRequest) => {
