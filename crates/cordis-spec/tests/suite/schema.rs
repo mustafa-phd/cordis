@@ -463,3 +463,152 @@ fn object_composition_helpers_extend_merge_pick_omit_partial_required() {
   assert_eq!(SchemaType::Boolean.partial(), SchemaType::Boolean);
   assert_eq!(SchemaType::Boolean.required(), SchemaType::Boolean);
 }
+
+#[test]
+fn depth_limit_boundaries_and_validate_resolve_parity() {
+  // Helper to wrap a schema/value with `depth` layers of a container.
+  let wrap_array = |mut sch: SchemaType, mut val: ConfigValue, depth: usize| {
+    for _ in 0..depth {
+      sch = SchemaType::array(sch).build();
+      val = ConfigValue::Array(vec![val]);
+    }
+    (sch, val)
+  };
+  let wrap_object = |mut sch: SchemaType, mut val: ConfigValue, depth: usize| {
+    for _ in 0..depth {
+      sch = SchemaType::object().required_field("n", sch).build();
+      val = obj([("n", val)]);
+    }
+    (sch, val)
+  };
+  let wrap_map = |mut sch: SchemaType, mut val: ConfigValue, depth: usize| {
+    for _ in 0..depth {
+      sch = SchemaType::map(sch);
+      val = obj([("k", val)]);
+    }
+    (sch, val)
+  };
+
+  // Array, Object, and Map: MAX_SCHEMA_DEPTH - 1 succeeds; MAX_SCHEMA_DEPTH and MAX_SCHEMA_DEPTH + 1 fail identically in validate() and resolve().
+  for wrap in [wrap_array, wrap_object, wrap_map] {
+    let (ok_s, ok_v) = wrap(SchemaType::integer(), ConfigValue::Int(7), MAX_SCHEMA_DEPTH - 1);
+    assert!(ok_s.validate(&ok_v).is_ok());
+    assert_eq!(ok_s.resolve(&ok_v).unwrap(), ok_v);
+
+    for over in [MAX_SCHEMA_DEPTH, MAX_SCHEMA_DEPTH + 1] {
+      let (deep_s, deep_v) = wrap(SchemaType::integer(), ConfigValue::Int(7), over);
+      let v_err = deep_s.validate(&deep_v).unwrap_err();
+      let r_err = deep_s.resolve(&deep_v).unwrap_err();
+      assert_eq!(v_err, r_err);
+      assert!(v_err.message.contains(&format!("nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})")), "unexpected depth error: {v_err}");
+    }
+  }
+
+  // Optional wrapper chain: MAX_SCHEMA_DEPTH - 1 succeeds for non-null; MAX_SCHEMA_DEPTH fails even for Null when wrapped in arrays.
+  let mut opt_ok = SchemaType::integer();
+  for _ in 0..(MAX_SCHEMA_DEPTH - 1) {
+    opt_ok = opt_ok.optional();
+  }
+  assert!(opt_ok.validate(&ConfigValue::Int(3)).is_ok());
+  assert_eq!(opt_ok.resolve(&ConfigValue::Int(3)).unwrap(), ConfigValue::Int(3));
+  let opt_deep = opt_ok.optional();
+  assert_eq!(opt_deep.validate(&ConfigValue::Int(3)).unwrap_err(), opt_deep.resolve(&ConfigValue::Int(3)).unwrap_err());
+  let (arr_opt_at_limit, arr_null_at_limit) = wrap_array(SchemaType::integer().optional(), ConfigValue::Null, MAX_SCHEMA_DEPTH);
+  let v_null_err = arr_opt_at_limit.validate(&arr_null_at_limit).unwrap_err();
+  let r_null_err = arr_opt_at_limit.resolve(&arr_null_at_limit).unwrap_err();
+  assert_eq!(v_null_err, r_null_err);
+  assert!(v_null_err.message.contains("nesting depth exceeded"));
+
+  // Union at depth MAX_SCHEMA_DEPTH - 1 hits `at_limit = d + 1 >= MAX_SCHEMA_DEPTH`: validate() and resolve() fail identically.
+  let leaf_union = SchemaType::union([SchemaType::integer(), SchemaType::string()]);
+  let (u_ok, v_u_ok) = wrap_array(leaf_union.clone(), ConfigValue::Int(1), MAX_SCHEMA_DEPTH - 2);
+  assert!(u_ok.validate(&v_u_ok).is_ok());
+  assert_eq!(u_ok.resolve(&v_u_ok).unwrap(), v_u_ok);
+
+  let (u_limit, v_u_limit) = wrap_array(leaf_union, ConfigValue::Int(1), MAX_SCHEMA_DEPTH - 1);
+  let uv_err = u_limit.validate(&v_u_limit).unwrap_err();
+  let ur_err = u_limit.resolve(&v_u_limit).unwrap_err();
+  assert_eq!(uv_err, ur_err);
+  assert!(uv_err.message.contains("nesting depth exceeded"), "unexpected union depth error: {uv_err}");
+
+  // Object default at depth MAX_SCHEMA_DEPTH - 2 resolves cleanly; at MAX_SCHEMA_DEPTH - 1, default evaluation crosses MAX_SCHEMA_DEPTH.
+  let defaulted_leaf = SchemaType::object().field_with_default("def", SchemaType::integer(), ConfigValue::Int(9)).build();
+  let (d_ok, v_d_ok) = wrap_object(defaulted_leaf.clone(), obj([]), MAX_SCHEMA_DEPTH - 2);
+  assert!(d_ok.validate(&v_d_ok).is_ok());
+  assert!(d_ok.resolve(&v_d_ok).is_ok());
+
+  let (d_over, v_d_over) = wrap_object(defaulted_leaf, obj([]), MAX_SCHEMA_DEPTH - 1);
+  assert!(d_over.validate(&v_d_over).is_ok());
+  let def_err = d_over.resolve(&v_d_over).unwrap_err();
+  assert!(def_err.path.ends_with(".def"), "expected default field path, got: {def_err}");
+  assert!(def_err.message.contains("nesting depth exceeded"), "unexpected default depth error: {def_err}");
+}
+
+#[test]
+fn silent_union_probing_no_default_or_error_leakage_and_reason_cap() {
+  // 1. Earlier failing branch with top-level and nested defaults MUST NOT leak defaults into winning later branch.
+  let failing_branch = SchemaType::object()
+    .field_with_default("leaked_a", SchemaType::integer(), ConfigValue::Int(111))
+    .field_with_default("leaked_b", SchemaType::string(), s("ghost"))
+    .optional_field("nested", SchemaType::object().field_with_default("inner_leaked", SchemaType::integer(), ConfigValue::Int(222)).required_field("v", SchemaType::integer()).build())
+    .required_field("z", SchemaType::integer_range(Some(100), None))
+    .build();
+  let winning_branch = SchemaType::object()
+    .optional_field("nested", SchemaType::object().required_field("v", SchemaType::integer()).build())
+    .required_field("z", SchemaType::integer_range(Some(0), Some(10)))
+    .field_with_default("winner_def", SchemaType::string(), s("ok"))
+    .build();
+  let union_defaults = SchemaType::union([failing_branch, winning_branch]);
+
+  let input = obj([("nested", obj([("v", ConfigValue::Int(1))])), ("z", ConfigValue::Int(5))]);
+  assert!(union_defaults.validate(&input).is_ok());
+  let resolved = union_defaults.resolve(&input).unwrap();
+  assert_eq!(resolved.get("leaked_a"), None);
+  assert_eq!(resolved.get("leaked_b"), None);
+  assert_eq!(resolved.get("nested").unwrap().get("inner_leaked"), None);
+  assert_eq!(resolved.get("z"), Some(&ConfigValue::Int(5)));
+  assert_eq!(resolved.get("winner_def"), Some(&s("ok")));
+  assert_eq!(resolved.as_object_ref().unwrap().len(), 3);
+
+  // 2. SILENT fast-path (strict && entries.len() > fields.len()) and deep branch failures do not leak errors or corrupt paths.
+  let b_short_strict = SchemaType::object().required_field("only", SchemaType::integer()).build();
+  let b_deep_fail = SchemaType::object().required_field("a", SchemaType::array(SchemaType::integer_range(Some(10), None)).build()).required_field("b", s_str()).build();
+  let b_deep_win = SchemaType::object().required_field("a", SchemaType::array(SchemaType::integer_range(Some(0), Some(5))).build()).required_field("b", s_str()).build();
+  let u_probe = SchemaType::union([b_short_strict, b_deep_fail, b_deep_win]);
+
+  let pass_input = obj([("a", ConfigValue::Array(vec![ConfigValue::Int(3)])), ("b", s("hi"))]);
+  assert!(u_probe.validate(&pass_input).is_ok());
+  assert_eq!(u_probe.resolve(&pass_input).unwrap(), pass_input);
+
+  // When all branches fail, validate() and resolve() produce identical diagnostics with uncorrupted paths.
+  let fail_input = obj([("a", ConfigValue::Array(vec![ConfigValue::Int(7)])), ("b", s("hi"))]);
+  let v_err = u_probe.validate(&fail_input).unwrap_err();
+  let r_err = u_probe.resolve(&fail_input).unwrap_err();
+  assert_eq!(v_err, r_err);
+  assert_eq!(v_err.path, "$");
+  assert!(v_err.message.contains("missing required field \"only\""), "missing strict branch diagnostic: {v_err}");
+  assert!(v_err.message.contains("$.a[0]: 7 is below the minimum 10"), "missing second branch path: {v_err}");
+  assert!(v_err.message.contains("$.a[0]: 7 is above the maximum 5"), "missing third branch path: {v_err}");
+
+  // 3. Nested union probing inside an object does not corrupt EvalCtx path segments for subsequent sibling fields.
+  let outer = SchemaType::object().required_field("item", u_probe).required_field("after", SchemaType::integer_range(Some(10), None)).build();
+  let sibling_fail = obj([("item", pass_input), ("after", ConfigValue::Int(1))]);
+  let sv_err = outer.validate(&sibling_fail).unwrap_err();
+  let sr_err = outer.resolve(&sibling_fail).unwrap_err();
+  assert_eq!(sv_err, sr_err);
+  assert_eq!(sv_err.path, "$.after");
+  assert!(sv_err.message.contains("below the minimum 10"), "unexpected sibling error: {sv_err}");
+
+  // 4. Union with >8 failing branches caps diagnostic reasons at MAX_UNION_REASONS (8) identically in validate() and resolve().
+  let capped_variants: Vec<SchemaType> = (0..12_i64).map(|i| SchemaType::object().required_field("x", SchemaType::integer_range(Some(100 + i), None)).build()).collect();
+  let capped_union = SchemaType::union(capped_variants);
+  let capped_in = obj([("x", ConfigValue::Int(1))]);
+  let cv_err = capped_union.validate(&capped_in).unwrap_err();
+  let cr_err = capped_union.resolve(&capped_in).unwrap_err();
+  assert_eq!(cv_err, cr_err);
+  assert_eq!(cv_err.path, "$");
+  assert!(cv_err.message.contains("below the minimum 100"), "missing first reason: {cv_err}");
+  assert!(cv_err.message.contains("below the minimum 107"), "missing eighth reason: {cv_err}");
+  assert!(!cv_err.message.contains("below the minimum 108"), "ninth reason should be capped: {cv_err}");
+  assert!(cv_err.message.ends_with("; ... and 4 more)"), "missing cap suffix: {cv_err}");
+}
