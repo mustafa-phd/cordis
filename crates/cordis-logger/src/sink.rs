@@ -123,23 +123,38 @@ pub(crate) use impl_sink_exporter;
 
 #[cfg(target_arch = "wasm32")]
 mod backend {
-  use super::*;
+  use std::io::{self, Write};
 
-  pub(super) struct ConsoleBackend;
+  use super::*;
+  use crate::level::LoggerType;
+
+  pub(super) struct ConsoleBackend {
+    scratch: Mutex<EncodeScratch>,
+  }
   impl ConsoleBackend {
     pub(super) fn stdio() -> Self {
-      Self
+      Self { scratch: Mutex::new(EncodeScratch::new(256)) }
     }
     pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
       let res = validate_record_format(opts.format, msg).and_then(|()| {
-        let mut scratch = EncodeScratch::new(128);
-        encode_validated_record_into(opts, msg, &mut scratch)
+        let mut scratch = lock(&self.scratch);
+        encode_validated_record_into(opts, msg, &mut scratch)?;
+        if matches!(msg.kind, LoggerType::Error | LoggerType::Warn) {
+          io::stderr().write_all(&scratch.buf).map_err(|e| e.to_string())
+        } else {
+          io::stdout().write_all(&scratch.buf).map_err(|e| e.to_string())
+        }
       });
       last_error.set(res.as_ref().err().cloned());
       res
     }
-    pub(super) fn flush(&self) {}
-    pub(super) fn shutdown(&self) {}
+    pub(super) fn flush(&self) {
+      let _ = io::stdout().flush();
+      let _ = io::stderr().flush();
+    }
+    pub(super) fn shutdown(&self) {
+      self.flush();
+    }
   }
 }
 
@@ -148,16 +163,19 @@ mod backend {
   use std::io::{self, BufWriter, Write};
   use std::sync::{OnceLock, mpsc as std_mpsc};
   use std::thread;
+  use std::time::{Duration, Instant};
 
   use super::*;
   use crate::level::LoggerType;
 
   const WORKER_BUF_INIT_CAP: usize = 256;
   const WORKER_BUF_MAX_RETAIN: usize = 64 * 1024;
+  const WORKER_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
   enum WorkerCmd<P = ()> {
     Write { msg: Arc<Message>, opts: FormatOptions, extra: P },
     Flush(std_mpsc::SyncSender<()>),
+    FlushAsync,
     Shutdown,
   }
   struct WorkerHandle<P = ()> {
@@ -174,24 +192,56 @@ mod backend {
         .name(name.to_owned())
         .spawn(move || {
           let mut scratch = EncodeScratch::new(WORKER_BUF_INIT_CAP);
-          'worker: while let Ok(first) = rx.recv() {
+          let mut dirty_since: Option<Instant> = None;
+          'worker: loop {
+            let first = if let Some(since) = dirty_since {
+              let rem = WORKER_FLUSH_INTERVAL.saturating_sub(since.elapsed());
+              if rem.is_zero() {
+                on_flush(&mut state, false);
+                dirty_since = None;
+                continue;
+              }
+              match rx.recv_timeout(rem) {
+                Ok(cmd) => cmd,
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                  on_flush(&mut state, false);
+                  dirty_since = None;
+                  continue;
+                }
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => break 'worker,
+              }
+            } else {
+              match rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => break 'worker,
+              }
+            };
             for cmd in std::iter::once(first).chain(rx.try_iter()) {
               match cmd {
                 WorkerCmd::Write { msg, opts, extra } => {
                   on_write(&mut state, msg, opts, extra, &mut scratch);
                   scratch.maybe_shrink(WORKER_BUF_MAX_RETAIN);
+                  dirty_since.get_or_insert_with(Instant::now);
                 }
                 WorkerCmd::Flush(ack) => {
                   on_flush(&mut state, true);
+                  dirty_since = None;
                   let _ = ack.send(());
+                }
+                WorkerCmd::FlushAsync => {
+                  on_flush(&mut state, false);
+                  dirty_since = None;
                 }
                 WorkerCmd::Shutdown => {
                   on_flush(&mut state, true);
+                  dirty_since = None;
                   break 'worker;
                 }
               }
             }
-            on_flush(&mut state, false);
+          }
+          if dirty_since.is_some() {
+            on_flush(&mut state, true);
           }
         })
         .map_err(|e| format!("failed to spawn {name} worker: {e}"))?;
@@ -217,6 +267,9 @@ mod backend {
       if self.tx.send(WorkerCmd::Flush(ack_tx)).is_ok() {
         let _ = ack_rx.recv();
       }
+    }
+    fn flush_nonblocking(&self) {
+      let _ = self.tx.try_send(WorkerCmd::FlushAsync);
     }
     fn shutdown_blocking(&self) {
       let _ = self.tx.send(WorkerCmd::Shutdown);
@@ -367,7 +420,11 @@ mod backend {
       }
     }
     pub(super) fn shutdown(&self) {
-      self.flush();
+      if self.wrote.load(Ordering::Acquire)
+        && let Some(Ok(w)) = STDIO_WORKER.get()
+      {
+        w.flush_nonblocking();
+      }
     }
   }
 }

@@ -221,6 +221,32 @@ pub(crate) fn validate_record_format(format: OutputFormat, msg: &Message) -> Res
   }
 }
 
+#[cfg(feature = "json")]
+struct C1EscapeFormatter;
+#[cfg(feature = "json")]
+impl serde_json::ser::Formatter for C1EscapeFormatter {
+  fn write_string_fragment<W: ?Sized + std::io::Write>(&mut self, writer: &mut W, fragment: &str) -> std::io::Result<()> {
+    if fragment.is_ascii() {
+      return writer.write_all(fragment.as_bytes());
+    }
+    let bytes = fragment.as_bytes();
+    let mut start = 0;
+    for (i, ch) in fragment.char_indices() {
+      if matches!(ch, '\u{0080}'..='\u{009F}') {
+        if start < i {
+          writer.write_all(&bytes[start..i])?;
+        }
+        write!(writer, "\\u00{:02x}", ch as u32)?;
+        start = i + ch.len_utf8();
+      }
+    }
+    if start < bytes.len() {
+      writer.write_all(&bytes[start..])?;
+    }
+    Ok(())
+  }
+}
+
 pub(crate) fn encode_validated_record_into(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
   scratch.buf.clear();
   match opts.format {
@@ -231,7 +257,8 @@ pub(crate) fn encode_validated_record_into(opts: FormatOptions, msg: &Message, s
     #[cfg(feature = "json")]
     OutputFormat::Json => {
       let wire = JsonMessage { sn: msg.sn, ts: msg.ts, name: &msg.name, kind: msg.kind, level: msg.level, args: &msg.args, bindings: &msg.bindings };
-      serde_json::to_writer(&mut scratch.buf, &wire).map_err(|e| {
+      let mut ser = serde_json::Serializer::with_formatter(&mut scratch.buf, C1EscapeFormatter);
+      wire.serialize(&mut ser).map_err(|e| {
         scratch.buf.clear();
         e.to_string()
       })?;

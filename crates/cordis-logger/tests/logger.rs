@@ -658,4 +658,159 @@ mod native {
     handle.join().unwrap();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
   }
+
+  #[cfg(feature = "json")]
+  #[test]
+  fn json_escapes_all_c1_control_characters() {
+    let dir = TempDir::new("json-c1");
+    let json_path = dir.path().join("c1.jsonl");
+    let jexp = FileExporter::new(FileExporterConfig::new(&json_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json))).unwrap();
+
+    let all_c1: String = ('\u{0080}'..='\u{009F}').collect();
+    let msg = Message {
+      sn: 1,
+      ts: 1_700_000_000_000,
+      name: Arc::from("svc\u{009B}31mname"),
+      kind: LoggerType::Warn,
+      level: LoggerLevel::Warn.as_u8(),
+      args: vec![LogValue::from(format!("prefix-{all_c1}-café")), LogValue::from("csi\u{009B}2Jnel\u{0085}end")],
+      bindings: Bindings::from(BTreeMap::from([("k\u{0080}ey".into(), LogValue::from("v\u{009F}al")), ("plain".into(), LogValue::from("ascii"))])),
+    };
+    jexp.export(&msg).unwrap();
+    jexp.flush();
+    jexp.shutdown();
+
+    let raw = std::fs::read_to_string(&json_path).unwrap();
+    assert!(!raw.chars().any(|c| matches!(c, '\u{0080}'..='\u{009F}')), "raw JSON must not contain unescaped C1 control characters: {raw:?}");
+    for code in 0x80u32..=0x9Fu32 {
+      let needle = format!("\\u00{code:02x}");
+      assert!(raw.contains(&needle), "expected {needle} in JSON output: {raw}");
+    }
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim()).expect("JSON with C1 escapes must remain valid JSON");
+    assert_eq!(parsed["name"], "svc\u{009B}31mname");
+    assert_eq!(parsed["args"][0], format!("prefix-{all_c1}-café"));
+    assert_eq!(parsed["args"][1], "csi\u{009B}2Jnel\u{0085}end");
+    assert_eq!(parsed["bindings"]["k\u{0080}ey"], "v\u{009F}al");
+    assert_eq!(parsed["bindings"]["plain"], "ascii");
+  }
+
+  #[test]
+  fn disabled_level_fast_path_skips_allocation_and_sequence_numbers() {
+    // 1. Per-target env filter with explicit default: Trace is above global max (Debug), so it short-circuits in O(1).
+    let svc = service_clean();
+    let exp = Arc::new(RecordingExporter::new(ExporterConfig::new()));
+    svc.register_exporter(exp.clone());
+    svc.set_level_filter(Some(LogLevelFilter::parse("warn,app:http=debug").unwrap()));
+
+    let mut http = svc.logger("app:http");
+    let other = svc.logger("other");
+    http.warn(vec!["first".into()]);
+    assert_eq!(exp.snapshot()[0].sn, 1);
+
+    // Disabled above global max (Trace) and disabled by target (other Debug) must not allocate messages or advance sn.
+    assert!(!http.is_enabled(LoggerLevel::Trace.as_u8()));
+    assert!(!other.is_enabled(LoggerLevel::Debug.as_u8()));
+    assert!(!other.is_enabled(LoggerLevel::Trace.as_u8()));
+    http.trace(vec!["dropped-trace".into()]);
+    http.trace_fields(vec!["dropped-trace-fields".into()], [("k", LogValue::from("v"))]);
+    other.debug(vec!["dropped-other-debug".into()]);
+
+    // Even with a higher per-logger override, explicit env default prevents fallback to override.
+    http.level = Some(LoggerLevel::Trace.as_u8());
+    assert!(!http.is_enabled(LoggerLevel::Trace.as_u8()));
+    http.trace(vec!["still-dropped".into()]);
+
+    http.debug(vec!["second".into()]);
+    let snap = exp.snapshot();
+    assert_eq!(snap.len(), 2);
+    assert_eq!(snap[1].sn, 2, "disabled logs must not allocate Messages or consume sequence numbers");
+
+    // 2. Per-target env filter WITHOUT default: unmatched target falls back to level override when present.
+    svc.set_level_filter(Some(LogLevelFilter::parse("app:http=error").unwrap()));
+    let mut custom = svc.logger("custom");
+    assert!(!custom.is_enabled(LoggerLevel::Trace.as_u8()));
+    custom.level = Some(LoggerLevel::Trace.as_u8());
+    assert!(custom.is_enabled(LoggerLevel::Trace.as_u8()));
+    custom.trace(vec!["override-allowed".into()]);
+    assert_eq!(exp.len(), 3);
+
+    // 3. Dynamic exporter with explicit default + target rule: levels above max short-circuit.
+    let svc2 = service_clean();
+    let dyn_cfg = ExporterConfig { levels: Some(HashMap::from([("default".into(), LoggerLevel::Error.as_u8()), ("net".into(), LoggerLevel::Info.as_u8())])), ..ExporterConfig::default() };
+    let dyn_exp = Arc::new(RecordingExporter::new(dyn_cfg));
+    svc2.register_exporter(dyn_exp.clone());
+    let net = svc2.logger("net:tcp");
+    assert!(net.is_enabled(LoggerLevel::Info.as_u8()));
+    assert!(!net.is_enabled(LoggerLevel::Debug.as_u8()));
+    assert!(!net.is_enabled(LoggerLevel::Trace.as_u8()));
+    net.debug(vec!["dropped".into()]);
+    net.info(vec!["kept".into()]);
+    assert_eq!(dyn_exp.len(), 1);
+    assert_eq!(dyn_exp.snapshot()[0].sn, 1);
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn drop_is_non_blocking_on_tokio_current_thread_runtime() {
+    let dir = TempDir::new("tokio-drop-ct");
+    let path = dir.path().join("async.log");
+    let fexp = FileExporter::new(FileExporterConfig::new(&path).with_rotation(RotationPolicy::Size(1024)).with_max_files(Some(3))).unwrap();
+    let cexp = ConsoleExporter::with_config(ExporterConfig::new());
+    for i in 0..64u64 {
+      fexp.export(&make_msg(i + 1, 1_700_000_000_000 + i, "rt", LoggerType::Info, &format!("async-drop-payload-{i:04}"))).unwrap();
+    }
+    let started = std::time::Instant::now();
+    drop(fexp);
+    drop(cexp);
+    assert!(started.elapsed() < Duration::from_secs(1), "Drop must return immediately without blocking runtime");
+
+    // Verify sibling async task still runs cleanly on the same current_thread runtime.
+    let done = tokio::spawn(async { 42usize }).await.unwrap();
+    assert_eq!(done, 42);
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn drop_is_non_blocking_on_tokio_multi_thread_runtime() {
+    let dir = TempDir::new("tokio-drop-mt");
+    let path = dir.path().join("mt.log");
+    let svc = service_clean();
+    let fexp = Arc::new(FileExporter::new(FileExporterConfig::new(&path)).unwrap());
+    svc.register_exporter(fexp.clone());
+    let log = svc.logger("mt");
+    for i in 0..32usize {
+      log.info(vec![format!("mt-msg-{i}").into()]);
+    }
+    drop(log);
+    drop(fexp);
+    let started = std::time::Instant::now();
+    drop(svc);
+    assert!(started.elapsed() < Duration::from_secs(1), "LoggerService drop must not block Tokio worker threads");
+  }
+
+  #[test]
+  fn buffered_file_exporter_cached_rotation_and_pruning_across_many_rotations() {
+    let dir = TempDir::new("cached-rot");
+    let path = dir.path().join("many.log");
+    // Unrelated file in the same directory must never be touched by cached pruning.
+    let unrelated = dir.path().join("README.txt");
+    std::fs::write(&unrelated, "keep-me\n").unwrap();
+
+    let exp = FileExporter::new(FileExporterConfig::new(&path).with_rotation(RotationPolicy::Size(90)).with_max_files(Some(3))).unwrap();
+    for i in 1..=60u64 {
+      exp.export(&make_msg(i, 1_700_000_000_000 + i, "rot", LoggerType::Info, &format!("record-{i:03}-padding-0123456789abcdef"))).unwrap();
+    }
+    exp.flush();
+    exp.shutdown();
+
+    assert_eq!(exp.last_error(), None);
+    let archives = list_rotated(dir.path(), "many.log.");
+    assert_eq!(archives.len(), 3, "cached pruning must enforce max_files=3, got {archives:?}");
+    // Archives should be the 3 highest sequence numbers.
+    let seqs: Vec<u64> = archives.iter().map(|n| n.rsplit('.').next().unwrap().parse::<u64>().unwrap()).collect();
+    assert_eq!(seqs[1], seqs[0] + 1);
+    assert_eq!(seqs[2], seqs[1] + 1);
+    assert!(seqs[0] > 10, "expected many rotations to have pruned earlier archives, got {seqs:?}");
+    assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "keep-me\n");
+    let active = std::fs::read_to_string(&path).unwrap();
+    assert!(active.contains("record-060-padding-0123456789abcdef"));
+  }
 }
