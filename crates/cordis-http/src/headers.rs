@@ -1,0 +1,277 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+
+use serde::{Deserialize, Serialize};
+
+/// Returns `true` if `s` is a valid non-empty RFC 9110 HTTP token (`1*tchar`).
+#[inline]
+pub fn is_valid_http_token(s: &str) -> bool {
+  !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
+}
+
+/// Returns `true` if `value` is a valid RFC 9110 HTTP field value (`*( HTAB / SP / VCHAR / obs-text )`).
+#[inline]
+pub fn is_valid_http_field_value(value: &str) -> bool {
+  value.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
+}
+
+/// Returns `true` if `s` is a valid RFC 9110 HTTP header value.
+#[inline]
+pub fn is_valid_http_header_value(s: &str) -> bool {
+  is_valid_http_field_value(s)
+}
+
+/// Validates all `(name, value)` HTTP headers in O(n) with zero heap allocations,
+/// rejecting invalid RFC 9110 header names, C0 control bytes, and DEL (`0x7F`).
+#[inline]
+pub fn validate_http_headers(headers: &[(String, String)]) -> Result<(), &'static str> {
+  for (name, value) in headers {
+    if !is_valid_http_token(name) {
+      return Err("invalid HTTP header name");
+    }
+    if !is_valid_http_header_value(value) {
+      return Err("invalid HTTP header value");
+    }
+  }
+  Ok(())
+}
+
+pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
+  if is_valid_http_field_value(v) {
+    return Cow::Borrowed(v);
+  }
+  Cow::Owned(v.chars().filter(|&c| !matches!(c, '\x00'..='\x08' | '\x0A'..='\x1F' | '\x7F')).collect())
+}
+
+fn into_lower(mut s: String) -> String {
+  if s.bytes().any(|b| b.is_ascii_uppercase()) {
+    s.make_ascii_lowercase();
+  }
+  s
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type HeaderMapInner = ntex::http::HeaderMap;
+#[cfg(target_arch = "wasm32")]
+type HeaderMapInner = HashMap<String, Vec<String>>;
+
+static EMPTY_HEADERS: LazyLock<Arc<HeaderMapInner>> = LazyLock::new(|| Arc::new(HeaderMapInner::default()));
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpHeaders {
+  map: Arc<HeaderMapInner>,
+}
+impl Default for HttpHeaders {
+  fn default() -> Self {
+    Self { map: Arc::clone(&EMPTY_HEADERS) }
+  }
+}
+impl Serialize for HttpHeaders {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct W<'a> {
+      entries: HashMap<&'a str, Vec<&'a str>>,
+    }
+    let mut entries: HashMap<&str, Vec<&str>> = HashMap::with_capacity(self.map.len());
+    for (k, v) in self.iter() {
+      entries.entry(k).or_default().push(v);
+    }
+    W { entries }.serialize(s)
+  }
+}
+impl<'de> Deserialize<'de> for HttpHeaders {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    #[derive(Deserialize)]
+    struct W {
+      #[serde(default)]
+      entries: HashMap<String, Vec<String>>,
+    }
+    let mut out = Self::new();
+    for (k, vs) in W::deserialize(d)?.entries {
+      for v in vs {
+        out.append(&k, v);
+      }
+    }
+    Ok(out)
+  }
+}
+
+fn join_header_vals<'a>(mut it: impl Iterator<Item = &'a str>) -> Option<Cow<'a, str>> {
+  let first = it.next()?;
+  let Some(second) = it.next() else { return Some(Cow::Borrowed(first)) };
+  let mut joined = String::with_capacity(first.len() + 2 + second.len());
+  joined.push_str(first);
+  for v in std::iter::once(second).chain(it) {
+    joined.push_str(", ");
+    joined.push_str(v);
+  }
+  Some(Cow::Owned(joined))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn lower_key(k: &str) -> Cow<'_, str> {
+  if k.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(k.to_ascii_lowercase()) } else { Cow::Borrowed(k) }
+}
+
+macro_rules! fwd_methods {
+  ($($sig:item)*) => { $($sig)* };
+}
+
+impl HttpHeaders {
+  fwd_methods! {
+    pub fn new() -> Self { Self::default() }
+    pub fn is_empty(&self) -> bool { self.map.is_empty() }
+    pub fn len(&self) -> usize { self.map.len() }
+    pub fn with(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self { self.set(k, v); self }
+    pub fn set_sanitized(&mut self, k: &str, v: &str) { if is_valid_http_token(k) { self.set_str(k, sanitize_header_value(v).as_ref()); } }
+    pub fn append_sanitized(&mut self, k: &str, v: &str) { if is_valid_http_token(k) { self.append_str(k, sanitize_header_value(v).as_ref()); } }
+    pub fn has(&self, k: &str) -> bool { self.contains(k) }
+    pub fn delete(&mut self, k: &str) { self.remove_discard(k); }
+    pub fn get_first(&self, k: &str) -> Option<&str> { self.get(k) }
+    pub fn get_all(&self, k: &str) -> Vec<&str> { self.get_all_iter(k).collect() }
+    pub fn get_joined(&self, k: &str) -> Option<Cow<'_, str>> { join_header_vals(self.get_all_iter(k)) }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HttpHeaders {
+  pub(crate) fn as_ntex(&self) -> &ntex::http::HeaderMap {
+    &self.map
+  }
+  fn mutate_pair(&mut self, k: &str, hv: Result<ntex::http::header::HeaderValue, impl std::fmt::Debug>, append: bool) {
+    if let Ok(n) = ntex::http::header::HeaderName::from_bytes(k.as_bytes())
+      && let Ok(hv) = hv
+    {
+      let map = Arc::make_mut(&mut self.map);
+      if append {
+        map.append(n, hv);
+      } else {
+        map.insert(n, hv);
+      }
+    }
+  }
+  fwd_methods! {
+    pub fn set_str(&mut self, k: &str, v: &str) { self.mutate_pair(k, ntex::http::header::HeaderValue::from_bytes(v.as_bytes()), false); }
+    pub fn append_str(&mut self, k: &str, v: &str) { self.mutate_pair(k, ntex::http::header::HeaderValue::from_bytes(v.as_bytes()), true); }
+    pub fn remove_discard(&mut self, k: &str) { if self.map.contains_key(k) { Arc::make_mut(&mut self.map).remove(k); } }
+    pub fn set(&mut self, k: impl AsRef<str>, v: impl Into<String>) { self.mutate_pair(k.as_ref(), ntex::http::header::HeaderValue::from_shared(v.into()), false); }
+    pub fn append(&mut self, k: impl AsRef<str>, v: impl Into<String>) { self.mutate_pair(k.as_ref(), ntex::http::header::HeaderValue::from_shared(v.into()), true); }
+    pub fn contains(&self, k: &str) -> bool { self.map.contains_key(k) }
+    pub fn get(&self, k: &str) -> Option<&str> { self.map.get(k).and_then(|v| v.to_str().ok()) }
+    pub fn get_all_iter<'a>(&'a self, k: &str) -> impl Iterator<Item = &'a str> { self.map.get_all(k).filter_map(|v| v.to_str().ok()) }
+    pub fn set_ntex_header(&mut self, name: ntex::http::header::HeaderName, value: ntex::http::header::HeaderValue) { Arc::make_mut(&mut self.map).insert(name, value); }
+    pub fn set_ntex_if_absent(&mut self, name: &ntex::http::header::HeaderName, value: &ntex::http::header::HeaderValue) { if !self.map.contains_key(name) { Arc::make_mut(&mut self.map).insert(name.clone(), value.clone()); } }
+    pub fn get_ntex_joined(&self, name: &ntex::http::header::HeaderName) -> Option<Cow<'_, str>> { join_header_vals(self.map.get_all(name).filter_map(|v| v.to_str().ok())) }
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> { self.map.iter().filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s))) }
+    pub fn from_ntex(map: &ntex::http::HeaderMap) -> Self { if map.is_empty() { Self::new() } else { Self { map: Arc::new(map.clone()) } } }
+    pub fn from_ntex_owned(map: ntex::http::HeaderMap) -> Self { if map.is_empty() { Self::new() } else { Self { map: Arc::new(map) } } }
+    pub fn into_ntex(self) -> ntex::http::HeaderMap { Arc::unwrap_or_clone(self.map) }
+  }
+  pub fn remove(&mut self, k: &str) -> Option<Vec<String>> {
+    if !self.map.contains_key(k) {
+      return None;
+    }
+    let prev = self.map.get_all(k).filter_map(|v| v.to_str().ok().map(str::to_owned)).collect();
+    Arc::make_mut(&mut self.map).remove(k);
+    Some(prev)
+  }
+  pub fn extend_from(&mut self, other: &Self) {
+    if other.is_empty() {
+      return;
+    }
+    if self.is_empty() {
+      self.map = Arc::clone(&other.map);
+      return;
+    }
+    let map = Arc::make_mut(&mut self.map);
+    other.map.iter().for_each(|(k, v)| {
+      map.append(k.clone(), v.clone());
+    });
+  }
+  pub fn retain_keys(&mut self, mut keep: impl FnMut(&str) -> bool) {
+    let drop_keys: Vec<_> = self.map.keys().filter(|k| !keep(k.as_str())).cloned().collect();
+    if !drop_keys.is_empty() {
+      let map = Arc::make_mut(&mut self.map);
+      drop_keys.into_iter().for_each(|k| {
+        map.remove(k);
+      });
+    }
+  }
+  pub fn write_to_ntex(&self, out: &mut ntex::http::HeaderMap) {
+    if self.map.is_empty() {
+      return;
+    }
+    if out.is_empty() {
+      *out = (*self.map).clone();
+      return;
+    }
+    out.reserve(self.map.len());
+    self.map.iter().for_each(|(k, v)| {
+      out.append(k.clone(), v.clone());
+    });
+  }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl HttpHeaders {
+  fwd_methods! {
+    pub fn set_str(&mut self, k: &str, v: &str) { self.set(k, v); }
+    pub fn append_str(&mut self, k: &str, v: &str) { self.append(k, v); }
+    pub fn remove_discard(&mut self, k: &str) { let lk = lower_key(k); if self.map.contains_key(lk.as_ref()) { Arc::make_mut(&mut self.map).remove(lk.as_ref()); } }
+    pub fn set(&mut self, k: impl AsRef<str>, v: impl Into<String>) { if is_valid_http_token(k.as_ref()) { Arc::make_mut(&mut self.map).insert(k.as_ref().to_ascii_lowercase(), vec![v.into()]); } }
+    pub fn append(&mut self, k: impl AsRef<str>, v: impl Into<String>) { if is_valid_http_token(k.as_ref()) { Arc::make_mut(&mut self.map).entry(k.as_ref().to_ascii_lowercase()).or_default().push(v.into()); } }
+    pub fn remove(&mut self, k: &str) -> Option<Vec<String>> { let lk = lower_key(k); self.map.contains_key(lk.as_ref()).then(|| Arc::make_mut(&mut self.map).remove(lk.as_ref())).flatten() }
+    pub fn contains(&self, k: &str) -> bool { self.map.contains_key(lower_key(k).as_ref()) }
+    pub fn get(&self, k: &str) -> Option<&str> { self.map.get(lower_key(k).as_ref()).and_then(|v| v.first()).map(String::as_str) }
+    pub fn get_all_iter<'a>(&'a self, k: &str) -> impl Iterator<Item = &'a str> { self.map.get(lower_key(k).as_ref()).into_iter().flat_map(|v| v.iter().map(String::as_str)) }
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> { self.map.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k.as_str(), v.as_str()))) }
+    pub fn retain_keys(&mut self, mut keep: impl FnMut(&str) -> bool) { if !self.map.keys().all(|k| keep(k.as_str())) { Arc::make_mut(&mut self.map).retain(|k, _| keep(k.as_str())); } }
+  }
+  pub fn extend_from(&mut self, other: &Self) {
+    if other.is_empty() {
+      return;
+    }
+    if self.is_empty() {
+      self.map = Arc::clone(&other.map);
+      return;
+    }
+    let map = Arc::make_mut(&mut self.map);
+    other.map.iter().for_each(|(k, vs)| map.entry(k.clone()).or_default().extend(vs.iter().cloned()));
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HeaderPatchOp {
+  Set(String),
+  Append(String),
+  Omit,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeaderPatch {
+  ops: Vec<(String, HeaderPatchOp)>,
+}
+impl HeaderPatch {
+  fwd_methods! {
+    pub fn new() -> Self { Self::default() }
+    pub fn is_empty(&self) -> bool { self.ops.is_empty() }
+    pub fn entries(&self) -> &[(String, HeaderPatchOp)] { &self.ops }
+    pub fn extend_from(&mut self, other: &Self) { self.ops.extend(other.ops.iter().cloned()); }
+    pub fn push_set(&mut self, k: impl Into<String>, v: impl Into<String>) { self.ops.push((into_lower(k.into()), HeaderPatchOp::Set(v.into()))); }
+    pub fn push_append(&mut self, k: impl Into<String>, v: impl Into<String>) { self.ops.push((into_lower(k.into()), HeaderPatchOp::Append(v.into()))); }
+    pub fn push_omit(&mut self, k: impl Into<String>) { self.ops.push((into_lower(k.into()), HeaderPatchOp::Omit)); }
+    pub fn set(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.push_set(k, v); self }
+    pub fn append(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.push_append(k, v); self }
+    pub fn omit(mut self, k: impl Into<String>) -> Self { self.push_omit(k); self }
+  }
+  pub fn apply_to(&self, target: &mut HttpHeaders) {
+    for (k, op) in &self.ops {
+      match op {
+        HeaderPatchOp::Set(v) => target.set_str(k, v),
+        HeaderPatchOp::Append(v) => target.append_str(k, v),
+        HeaderPatchOp::Omit => target.remove_discard(k),
+      }
+    }
+  }
+}
