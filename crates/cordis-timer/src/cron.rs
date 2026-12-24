@@ -187,25 +187,23 @@ impl fmt::Display for CronSchedule {
     f.write_str(&self.expression)
   }
 }
-#[derive(Serialize)]
-struct WireSer<'a> {
-  expression: &'a str,
-  utc_offset_secs: i32,
+fn de_bounded_cow<'de, 'a, D: Deserializer<'de>>(d: D) -> Result<std::borrow::Cow<'a, str>, D::Error> {
+  de_bounded_string::<MAX_CRON_EXPR_BYTES, D>(d).map(std::borrow::Cow::Owned)
 }
-#[derive(Deserialize)]
-struct WireDe {
-  #[serde(deserialize_with = "de_bounded_string::<MAX_CRON_EXPR_BYTES, _>")]
-  expression: String,
+#[derive(Serialize, Deserialize)]
+struct Wire<'a> {
+  #[serde(deserialize_with = "de_bounded_cow")]
+  expression: std::borrow::Cow<'a, str>,
   utc_offset_secs: i32,
 }
 impl Serialize for CronSchedule {
   fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    WireSer { expression: &self.expression, utc_offset_secs: self.utc_offset_secs }.serialize(s)
+    Wire { expression: std::borrow::Cow::Borrowed(&self.expression), utc_offset_secs: self.utc_offset_secs }.serialize(s)
   }
 }
 impl<'de> Deserialize<'de> for CronSchedule {
   fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    let w = WireDe::deserialize(d)?;
+    let w = Wire::deserialize(d)?;
     Self::parse_with_offset(&w.expression, w.utc_offset_secs).map_err(serde::de::Error::custom)
   }
 }
@@ -298,15 +296,13 @@ fn parse_mask_item(item: &str, field: &str, min: u32, max: u32) -> Result<u64, C
 fn parse_val(tok: &str, field: &str, min: u32, max: u32) -> Result<u32, CronError> {
   if let [a, b, c] = tok.as_bytes() {
     let up = [a.to_ascii_uppercase(), b.to_ascii_uppercase(), c.to_ascii_uppercase()];
-    if field == "month"
-      && let Some(i) = MONTHS.iter().position(|m| m == &up)
-    {
-      return Ok(i as u32 + 1);
-    }
-    if field == "day-of-week"
-      && let Some(i) = DAYS.iter().position(|d| d == &up)
-    {
-      return Ok(i as u32);
+    let (list, off): (&[[u8; 3]], u32) = match field {
+      "month" => (&MONTHS, 1),
+      "day-of-week" => (&DAYS, 0),
+      _ => (&[], 0),
+    };
+    if let Some(i) = list.iter().position(|x| x == &up) {
+      return Ok(i as u32 + off);
     }
   }
   parse_range(tok, field, tok, min, max, field)
@@ -316,10 +312,7 @@ fn parse_range(s: &str, field: &str, full: &str, min: u32, max: u32, label: &str
   (min..=max).contains(&v).then_some(v).ok_or_else(|| CronError(format!("value {v} out of range for {label} ({min}..={max})")))
 }
 fn parse_u32(s: &str, field: &str, full: &str) -> Result<u32, CronError> {
-  (!s.is_empty())
-    .then(|| s.bytes().try_fold(0u32, |a, b| b.is_ascii_digit().then(|| a.checked_mul(10)?.checked_add(u32::from(b - b'0'))).flatten()))
-    .flatten()
-    .ok_or_else(|| CronError(format!("invalid token '{full}' in {field} field")))
+  (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u32>().ok()).flatten().ok_or_else(|| CronError(format!("invalid token '{full}' in {field} field")))
 }
 
 const fn valid_days(dim: u8) -> u32 {
@@ -351,11 +344,9 @@ fn days_from_civil(year: i64, month: u8, day: u8) -> i64 {
   era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) as i64 - 719_468
 }
 const fn days_in_month(y: i64, m: u8) -> u8 {
-  if m == 2 {
-    28 + ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0) as u8
-  } else if m >= 1 && m <= 12 {
-    MAX_D[(m - 1) as usize]
-  } else {
-    0
+  match m {
+    2 => 28 + ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0) as u8,
+    1..=12 => MAX_D[(m - 1) as usize],
+    _ => 0,
   }
 }

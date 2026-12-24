@@ -62,29 +62,6 @@ impl VmBudget {
 }
 
 #[inline]
-pub(crate) fn push_i64(buf: &mut String, n: i64) {
-  let mut tmp = [0u8; 20];
-  let neg = n < 0;
-  let mut u = n.unsigned_abs();
-  let mut i = tmp.len();
-  loop {
-    i -= 1;
-    tmp[i] = b'0' + (u % 10) as u8;
-    u /= 10;
-    if u == 0 {
-      break;
-    }
-  }
-  if neg {
-    i -= 1;
-    tmp[i] = b'-';
-  }
-  if let Ok(s) = std::str::from_utf8(&tmp[i..]) {
-    buf.push_str(s);
-  }
-}
-
-#[inline]
 pub(crate) fn charge_extra(budget: &mut VmBudget, need: usize, precharged: usize, sp: SourceSpan) -> Result<(), TemplateError> {
   if need > precharged {
     budget.charge_alloc(need - precharged, sp)?;
@@ -92,40 +69,36 @@ pub(crate) fn charge_extra(budget: &mut VmBudget, need: usize, precharged: usize
   Ok(())
 }
 
-const INLINE_BINDINGS_CAP: usize = 8;
-
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum InlineMap<'a> {
-  Inline { entries: [Option<(&'a str, Cow<'a, TemplateValue>)>; INLINE_BINDINGS_CAP], len: usize },
-  Heap(HashMap<&'a str, Cow<'a, TemplateValue>>),
+pub(crate) enum InlineMap<'a, V, const N: usize> {
+  Inline { entries: [Option<(&'a str, V)>; N], len: usize },
+  Heap(HashMap<&'a str, V>),
 }
-impl<'a> InlineMap<'a> {
+impl<'a, V, const N: usize> InlineMap<'a, V, N> {
   pub(crate) const fn new() -> Self {
-    Self::Inline { entries: [const { None }; INLINE_BINDINGS_CAP], len: 0 }
+    Self::Inline { entries: [const { None }; N], len: 0 }
   }
-  fn get(&self, key: &str) -> Option<&Cow<'a, TemplateValue>> {
+  pub(crate) fn get(&self, key: &str) -> Option<&V> {
     match self {
       Self::Inline { entries, len } => entries[..*len].iter().flatten().find_map(|(k, v)| (*k == key).then_some(v)),
       Self::Heap(m) => m.get(key),
     }
   }
-  pub(crate) fn insert(&mut self, key: &'a str, val: Cow<'a, TemplateValue>) {
+  pub(crate) fn insert(&mut self, key: &'a str, val: V) {
     match self {
       Self::Inline { entries, len } => {
-        for slot in &mut entries[..*len] {
-          if let Some((k, v)) = slot
-            && *k == key
-          {
+        for (k, v) in entries[..*len].iter_mut().flatten() {
+          if *k == key {
             *v = val;
             return;
           }
         }
-        if *len < INLINE_BINDINGS_CAP {
+        if *len < N {
           entries[*len] = Some((key, val));
           *len += 1;
           return;
         }
-        let mut map = HashMap::with_capacity(INLINE_BINDINGS_CAP * 2);
+        let mut map = HashMap::with_capacity(N * 2);
         for slot in entries.iter_mut() {
           if let Some((k, v)) = slot.take() {
             map.insert(k, v);
@@ -139,10 +112,32 @@ impl<'a> InlineMap<'a> {
       }
     }
   }
+}
+
+pub(crate) type LocalBindings<'a> = InlineMap<'a, Cow<'a, TemplateValue>, 8>;
+
+impl<'a> LocalBindings<'a> {
   pub(crate) fn as_props(&self) -> Props<'_> {
     match self {
       Self::Inline { entries, len } => Props::Inline(&entries[..*len]),
       Self::Heap(m) => Props::Map(m),
+    }
+  }
+}
+
+fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
+  const I64_MIN_F64: f64 = i64::MIN as f64;
+  if f.is_nan() {
+    None
+  } else if f < I64_MIN_F64 {
+    Some(Ordering::Greater)
+  } else if f >= -I64_MIN_F64 {
+    Some(Ordering::Less)
+  } else {
+    let ti = f as i64;
+    match i.cmp(&ti) {
+      Ordering::Equal => 0.0_f64.partial_cmp(&(f - ti as f64)),
+      ord => Some(ord),
     }
   }
 }
@@ -231,7 +226,7 @@ impl<'a, 'e> EvalVal<'a, 'e> {
 pub(crate) struct EvalEnv<'a, 'b> {
   pub(crate) props: Props<'a>,
   pub(crate) prop_schema: Option<&'a PropSchema>,
-  pub(crate) locals: Option<&'b InlineMap<'a>>,
+  pub(crate) locals: Option<&'b LocalBindings<'a>>,
 }
 impl<'a, 'b> EvalEnv<'a, 'b> {
   #[inline]
@@ -273,8 +268,8 @@ pub(crate) struct LoopFrame<'a> {
   pub(crate) parent: Option<&'a LoopFrame<'a>>,
 }
 
-pub(crate) fn run_frontmatter<'a>(fm: &'a Frontmatter, props: Props<'a>, prop_schema: Option<&'a PropSchema>, hosts: &HostRegistry, budget: &mut VmBudget) -> Result<InlineMap<'a>, TemplateError> {
-  let mut map = InlineMap::new();
+pub(crate) fn run_frontmatter<'a>(fm: &'a Frontmatter, props: Props<'a>, prop_schema: Option<&'a PropSchema>, hosts: &HostRegistry, budget: &mut VmBudget) -> Result<LocalBindings<'a>, TemplateError> {
+  let mut map = LocalBindings::new();
   for (name, expr, sp) in &fm.bindings {
     let val = eval_expr_val(expr, &EvalEnv { props, prop_schema, locals: Some(&map) }, None, hosts, budget, *sp)?.into_long_cow(budget, *sp)?;
     map.insert(name.as_str(), val);
@@ -375,8 +370,8 @@ where
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
           let ord = match (la, ra) {
             (TemplateValue::Int(x), TemplateValue::Int(y)) => Some(x.cmp(y)),
-            (TemplateValue::Int(x), TemplateValue::Float(y)) => cordis_spec::cmp_i64_f64(*x, *y),
-            (TemplateValue::Float(x), TemplateValue::Int(y)) => cordis_spec::cmp_i64_f64(*y, *x).map(Ordering::reverse),
+            (TemplateValue::Int(x), TemplateValue::Float(y)) => cmp_i64_f64(*x, *y),
+            (TemplateValue::Float(x), TemplateValue::Int(y)) => cmp_i64_f64(*y, *x).map(Ordering::reverse),
             (TemplateValue::Float(x), TemplateValue::Float(y)) => x.partial_cmp(y),
             (TemplateValue::String(x), TemplateValue::String(y)) => Some(eval_str_cmp(x, y, budget, sp)?),
             _ => return Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot compare {} and {}", la.type_name(), ra.type_name())), sp)),
@@ -390,29 +385,11 @@ where
           let pre = la.alloc_weight_capped(rem).saturating_add(ra.alloc_weight_capped(rem));
           budget.charge_alloc(pre, sp)?;
           let s = match (l, r) {
-            (EvalVal::Owned(TemplateValue::String(mut a)), r) => match r.as_ref() {
-              TemplateValue::String(b) => {
-                a.push_str(b);
-                a
-              }
-              TemplateValue::Int(n) => {
-                push_i64(&mut a, *n);
-                a
-              }
-              rv => {
-                let _ = write!(a, "{rv}");
-                a
-              }
-            },
-            (l, r) => match (l.as_ref(), r.as_ref()) {
-              (TemplateValue::String(a), TemplateValue::String(b)) => {
-                let mut out = String::with_capacity(a.len() + b.len());
-                out.push_str(a);
-                out.push_str(b);
-                out
-              }
-              (lv, rv) => format!("{lv}{rv}"),
-            },
+            (EvalVal::Owned(TemplateValue::String(mut a)), r) => {
+              let _ = write!(a, "{}", r.as_ref());
+              a
+            }
+            (l, r) => format!("{}{}", l.as_ref(), r.as_ref()),
           };
           charge_extra(budget, s.len(), pre, sp)?;
           TemplateValue::String(s)
@@ -455,33 +432,18 @@ fn eval_str_cmp(a: &str, b: &str, budget: &mut VmBudget, sp: SourceSpan) -> Resu
 
 #[inline]
 fn eval_scalar_eq(left: &TemplateValue, right: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan) -> Result<Option<bool>, TemplateError> {
-  Ok(Some(match (left, right) {
-    (TemplateValue::Null, TemplateValue::Null) => true,
-    (TemplateValue::Bool(a), TemplateValue::Bool(b)) => a == b,
-    (TemplateValue::Int(a), TemplateValue::Int(b)) => a == b,
-    (TemplateValue::Float(a), TemplateValue::Float(b)) => a == b,
-    (TemplateValue::Int(a), TemplateValue::Float(b)) | (TemplateValue::Float(b), TemplateValue::Int(a)) => cordis_spec::cmp_i64_f64(*a, *b) == Some(Ordering::Equal),
-    (TemplateValue::String(a), TemplateValue::String(b)) => a.len() == b.len() && eval_str_cmp(a, b, budget, sp)? == Ordering::Equal,
-    (TemplateValue::List(a), TemplateValue::List(b)) => {
-      if a.len() != b.len() {
-        false
-      } else if a.is_empty() {
-        true
-      } else {
-        return Ok(None);
-      }
-    }
-    (TemplateValue::Map(a), TemplateValue::Map(b)) => {
-      if a.len() != b.len() {
-        false
-      } else if a.is_empty() {
-        true
-      } else {
-        return Ok(None);
-      }
-    }
-    _ => false,
-  }))
+  let seq_eq = |a: usize, b: usize| if a != b { Some(false) } else { (a == 0).then_some(true) };
+  Ok(match (left, right) {
+    (TemplateValue::Null, TemplateValue::Null) => Some(true),
+    (TemplateValue::Bool(a), TemplateValue::Bool(b)) => Some(a == b),
+    (TemplateValue::Int(a), TemplateValue::Int(b)) => Some(a == b),
+    (TemplateValue::Float(a), TemplateValue::Float(b)) => Some(a == b),
+    (TemplateValue::Int(a), TemplateValue::Float(b)) | (TemplateValue::Float(b), TemplateValue::Int(a)) => Some(cmp_i64_f64(*a, *b) == Some(Ordering::Equal)),
+    (TemplateValue::String(a), TemplateValue::String(b)) => Some(a.len() == b.len() && eval_str_cmp(a, b, budget, sp)? == Ordering::Equal),
+    (TemplateValue::List(a), TemplateValue::List(b)) => seq_eq(a.len(), b.len()),
+    (TemplateValue::Map(a), TemplateValue::Map(b)) => seq_eq(a.len(), b.len()),
+    _ => Some(false),
+  })
 }
 
 #[inline]
@@ -537,15 +499,16 @@ fn eval_numeric_binop(op: BinOp, l: &TemplateValue, r: &TemplateValue, sp: Sourc
     if let Some(msg) = zero_err.filter(|_| *b == 0) {
       return Err(arith_err(msg.into()));
     }
-    let res = match op {
+    return match op {
       BinOp::Add => a.checked_add(*b),
       BinOp::Sub => a.checked_sub(*b),
       BinOp::Mul => a.checked_mul(*b),
       BinOp::Div => a.checked_div(*b),
       BinOp::Mod => a.checked_rem(*b),
       _ => unreachable!(),
-    };
-    return res.map(TemplateValue::Int).ok_or_else(|| arith_err(format!("integer {ovf} overflow")));
+    }
+    .map(TemplateValue::Int)
+    .ok_or_else(|| arith_err(format!("integer {ovf} overflow")));
   }
   let as_f64 = |v: &TemplateValue| match v {
     TemplateValue::Int(n) => Some(*n as f64),

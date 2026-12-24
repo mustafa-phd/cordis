@@ -2,7 +2,7 @@ use crate::{
   sanitize::is_boundary_byte,
   scan::{CdataState, CommentState, ScriptEsc, step_tag_attr_state},
 };
-use memchr::{memchr, memchr2, memchr3};
+use memchr::{memchr, memchr2};
 use std::{borrow::Cow, prelude::v1::*};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -56,8 +56,8 @@ const FOREIGN_BREAKOUT_TAGS: &[&[u8]] = &[
   b"b", b"big", b"blockquote", b"body", b"br", b"center", b"code", b"dd", b"div", b"dl", b"dt", b"em", b"embed", b"h1", b"h2", b"h3", b"h4", b"h5", b"h6", b"head", b"hr", b"i", b"img", b"li",
   b"listing", b"menu", b"meta", b"nobr", b"ol", b"p", b"pre", b"ruby", b"s", b"small", b"span", b"strike", b"strong", b"sub", b"sup", b"table", b"tt", b"u", b"ul", b"var",
 ];
-const SVG_INTEGRATION_POINTS: &[(NsFrame, &[u8])] = &[(NsFrame::SvgForeignObject, b"foreignobject"), (NsFrame::SvgDesc, b"desc"), (NsFrame::SvgTitle, b"title")];
-const MATH_INTEGRATION_POINTS: &[(NsFrame, &[u8])] = &[(NsFrame::MathMi, b"mi"), (NsFrame::MathMo, b"mo"), (NsFrame::MathMn, b"mn"), (NsFrame::MathMs, b"ms"), (NsFrame::MathMtext, b"mtext")];
+const SVG_INTEGRATION_POINTS: &[NsFrame] = &[NsFrame::SvgForeignObject, NsFrame::SvgDesc, NsFrame::SvgTitle];
+const MATH_INTEGRATION_POINTS: &[NsFrame] = &[NsFrame::MathMi, NsFrame::MathMo, NsFrame::MathMn, NsFrame::MathMs, NsFrame::MathMtext];
 const SCAN_BUF_CAP: usize = 16;
 const SCAN_LOOKAHEAD: usize = SCAN_BUF_CAP + 1;
 const NS_STACK_CAP: usize = 64;
@@ -81,14 +81,38 @@ impl TagPending {
   }
 }
 
+#[derive(Clone, Copy)]
+struct FixedLower<const N: usize> {
+  buf: [u8; N],
+  len: u8,
+  overflow: bool,
+}
+impl<const N: usize> Default for FixedLower<N> {
+  fn default() -> Self {
+    Self { buf: [0; N], len: 0, overflow: false }
+  }
+}
+impl<const N: usize> FixedLower<N> {
+  fn reset(&mut self) {
+    (self.len, self.overflow) = (0, false);
+  }
+  fn push(&mut self, c: u8) {
+    if (self.len as usize) < N {
+      self.buf[self.len as usize] = c.to_ascii_lowercase();
+      self.len += 1;
+    } else {
+      self.overflow = true;
+    }
+  }
+  fn valid(&self) -> Option<&[u8]> {
+    (!self.overflow).then_some(&self.buf[..self.len as usize])
+  }
+}
+
 #[derive(Default, Clone, Copy)]
 struct TagAttrTrack {
-  name: [u8; 10],
-  name_len: u8,
-  name_overflow: bool,
-  val: [u8; 24],
-  val_len: u8,
-  val_overflow: bool,
+  name: FixedLower<10>,
+  val: FixedLower<24>,
   capture_val: bool,
   encoding_seen: bool,
   matched: bool,
@@ -98,63 +122,37 @@ impl TagAttrTrack {
   fn reset(&mut self) {
     *self = Self::default();
   }
-  fn push_name(&mut self, c: u8) {
-    if (self.name_len as usize) < self.name.len() {
-      self.name[self.name_len as usize] = c.to_ascii_lowercase();
-      self.name_len += 1;
-    } else {
-      self.name_overflow = true;
-    }
-  }
   fn finish_name(&mut self, pending: TagPending) {
-    if self.name_len == 0 && !self.name_overflow {
+    if self.name.len == 0 && !self.name.overflow {
       return;
     }
-    if !self.name_overflow {
-      let name = &self.name[..self.name_len as usize];
+    if let Some(name) = self.name.valid() {
       match pending {
         TagPending::ForeignFont if matches!(name, b"color" | b"face" | b"size") => self.matched = true,
         TagPending::MathAnnotationXml if !self.encoding_seen && name == b"encoding" => {
-          self.encoding_seen = true;
-          self.capture_val = true;
-          self.val_len = 0;
-          self.val_overflow = false;
+          (self.encoding_seen, self.capture_val) = (true, true);
+          self.val.reset();
         }
         _ => {}
       }
     }
-    self.name_len = 0;
-    self.name_overflow = false;
-  }
-  fn push_val(&mut self, c: u8) {
-    if !self.capture_val {
-      return;
-    }
-    if (self.val_len as usize) < self.val.len() {
-      self.val[self.val_len as usize] = c.to_ascii_lowercase();
-      self.val_len += 1;
-    } else {
-      self.val_overflow = true;
-    }
+    self.name.reset();
   }
   fn push_val_slice(&mut self, seg: &[u8]) {
-    if !self.capture_val {
-      return;
-    }
-    for &c in seg {
-      self.push_val(c);
+    if self.capture_val {
+      for &c in seg {
+        self.val.push(c);
+      }
     }
   }
   fn finish_val(&mut self) {
-    if !self.capture_val {
-      return;
+    if self.capture_val {
+      if self.val.valid().is_some_and(|v| matches!(v, b"text/html" | b"application/xhtml+xml")) {
+        self.matched = true;
+      }
+      self.capture_val = false;
+      self.val.reset();
     }
-    if !self.val_overflow && matches!(&self.val[..self.val_len as usize], b"text/html" | b"application/xhtml+xml") {
-      self.matched = true;
-    }
-    self.capture_val = false;
-    self.val_len = 0;
-    self.val_overflow = false;
   }
   fn step_unquoted(&mut self, prev_st: u8, next_st: u8, c: u8, pending: TagPending) {
     if prev_st == 2 && next_st != 2 {
@@ -167,8 +165,8 @@ impl TagAttrTrack {
       self.capture_val = false;
     }
     match next_st {
-      2 => self.push_name(c),
-      5 => self.push_val(c),
+      2 => self.name.push(c),
+      5 if self.capture_val => self.val.push(c),
       _ => {}
     }
   }
@@ -214,136 +212,19 @@ enum TagStop {
   Eof,
 }
 
-fn advance_tag_state_no_eq(seg: &[u8], mut st: u8) -> u8 {
-  if seg.is_empty() {
-    return st;
-  }
-  let mut idx = 0usize;
-  if st == 5 {
-    let Some(ws) = seg.iter().position(u8::is_ascii_whitespace) else {
-      return 5;
-    };
-    st = 1;
-    idx = ws + 1;
-  } else if st == 0 {
-    let Some(p) = seg.iter().position(|&c| c.is_ascii_whitespace() || c == b'/') else {
-      return 0;
-    };
-    st = if seg[p] == b'/' { 6 } else { 1 };
-    idx = p + 1;
-  }
-  let tail = &seg[idx..];
-  if tail.is_empty() {
-    return st;
-  }
-  let last = tail[tail.len() - 1];
-  if !last.is_ascii_whitespace() && last != b'/' {
-    return 2;
-  }
-  let mut end = tail.len();
-  while end > 0 && tail[end - 1].is_ascii_whitespace() {
-    end -= 1;
-  }
-  if end < tail.len() {
-    if end == 0 {
-      return match st {
-        2 | 3 => 3,
-        _ => 1,
-      };
-    }
-    let before_ws = advance_tag_state_no_eq(&tail[..end], st);
-    return match before_ws {
-      2 | 3 => 3,
-      _ => 1,
-    };
-  }
-  let mut slashes = 0usize;
-  while slashes < tail.len() && tail[tail.len() - 1 - slashes] == b'/' {
-    slashes += 1;
-  }
-  let before_slashes = if slashes == tail.len() {
-    st
-  } else {
-    let prev = tail[tail.len() - 1 - slashes];
-    if prev.is_ascii_whitespace() { 1 } else { 2 }
-  };
-  let first_slash = if before_slashes <= 3 { 6 } else { 2 };
-  if slashes == 1 {
-    first_slash
-  } else if first_slash == 6 {
-    if !slashes.is_multiple_of(2) { 6 } else { 2 }
-  } else if slashes.is_multiple_of(2) {
-    6
-  } else {
-    2
-  }
-}
-
-fn scan_tag_unquoted_fast(b: &[u8], mut i: usize, st: &mut u8) -> TagStop {
-  loop {
-    if *st == 4 {
-      while i < b.len() && b[i].is_ascii_whitespace() {
-        i += 1;
-      }
-      if i >= b.len() {
-        return TagStop::Eof;
-      }
-      match b[i] {
-        b'>' => return TagStop::Gt(i, false),
-        b'<' => return TagStop::Lt(i),
-        c @ (b'"' | b'\'') => return TagStop::Quote(i, c),
-        _ => {
-          *st = 5;
-          i += 1;
-        }
-      }
-    }
-    let Some(rel) = memchr3(b'>', b'<', b'=', &b[i..]) else {
-      *st = advance_tag_state_no_eq(&b[i..], *st);
-      return TagStop::Eof;
-    };
-    let pos = i + rel;
-    match b[pos] {
-      b'>' => {
-        let self_closing = if rel == 0 { *st == 6 } else { b[pos - 1] == b'/' && advance_tag_state_no_eq(&b[i..pos], *st) == 6 };
-        return TagStop::Gt(pos, self_closing);
-      }
-      b'<' => {
-        *st = advance_tag_state_no_eq(&b[i..pos], *st);
-        return TagStop::Lt(pos);
-      }
-      _ => {
-        let cur = advance_tag_state_no_eq(&b[i..pos], *st);
-        *st = step_tag_attr_state(cur, b'=');
-        i = pos + 1;
-      }
-    }
-  }
-}
-
 fn scan_tag_unquoted(b: &[u8], mut i: usize, st: &mut u8, mut track: Option<(TagPending, &mut TagAttrTrack)>) -> TagStop {
-  if track.is_none() {
-    return scan_tag_unquoted_fast(b, i, st);
-  }
   while i < b.len() {
     let prev = *st;
-    match b[i] {
+    let next = match b[i] {
       b'>' => return TagStop::Gt(i, prev == 6),
       b'<' => return TagStop::Lt(i),
-      b'/' if prev <= 3 => {
-        *st = 6;
-        if let Some((pending, t)) = track.as_mut() {
-          t.step_unquoted(prev, 6, b'/', *pending);
-        }
-      }
       c @ (b'"' | b'\'') if prev == 4 => return TagStop::Quote(i, c),
-      c => {
-        let next = step_tag_attr_state(prev, c);
-        *st = next;
-        if let Some((pending, t)) = track.as_mut() {
-          t.step_unquoted(prev, next, c, *pending);
-        }
-      }
+      b'/' if prev <= 3 => 6,
+      c => step_tag_attr_state(prev, c),
+    };
+    *st = next;
+    if let Some((pending, t)) = track.as_mut() {
+      t.step_unquoted(prev, next, b[i], *pending);
     }
     i += 1;
   }
@@ -463,6 +344,11 @@ impl TemplateScanState {
       self.ns_len -= 1;
     }
   }
+  fn step_script_esc(&mut self, bytes: &[u8]) {
+    if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc.is_active() {
+      self.script_esc.step(bytes);
+    }
+  }
   pub(crate) fn flush(&mut self, out: &mut String) {
     let n = self.buf_len as usize;
     if n == 0 {
@@ -471,13 +357,10 @@ impl TemplateScanState {
     let buf = self.buf;
     let slice = &buf[..n];
     self.buf_len = 0;
-    if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc.is_active() {
-      self.script_esc.step(slice);
-    }
+    self.step_script_esc(slice);
     let text = std::str::from_utf8(slice).map_or_else(|_| String::from_utf8_lossy(slice), Cow::Borrowed);
     if let Some(rest) = text.strip_prefix('<') {
-      out.push_str("&lt;");
-      out.push_str(rest);
+      out.extend(["&lt;", rest]);
     } else {
       out.push_str(&text);
     }
@@ -500,10 +383,7 @@ impl TemplateScanState {
     self.mode = ScanMode::Data;
     if let Some(rt) = self.raw_tag.take() {
       if rt == "script" {
-        if self.script_esc.is_double() {
-          out.push_str("</script>");
-        }
-        out.push_str("</script>");
+        out.push_str(if self.script_esc.is_double() { "</script></script>" } else { "</script>" });
         self.script_esc = ScriptEsc::NONE;
       } else if rt != "plaintext" {
         out.extend(["</", rt, ">"]);
@@ -563,17 +443,11 @@ impl TemplateScanState {
         return m;
       }
       if self.ns_overflow == 0 {
-        if matches!(top, Some(NsFrame::MathMglyph | NsFrame::MathMalignmark)) {
-          if let Some(t) = top
-            && let Some(m) = check(b"</", t.tag_bytes(), false, TokKind::Tag(TagPending::CloseNs(t)))
-          {
-            return m;
-          }
-          for &(frame, name) in MATH_INTEGRATION_POINTS {
-            if let Some(m) = check(b"</", name, false, TokKind::Tag(TagPending::CloseNs(frame))) {
-              return m;
-            }
-          }
+        if let Some(t @ (NsFrame::MathMglyph | NsFrame::MathMalignmark)) = top
+          && let Some(m) = check(b"</", t.tag_bytes(), false, TokKind::Tag(TagPending::CloseNs(t)))
+            .or_else(|| MATH_INTEGRATION_POINTS.iter().find_map(|&f| check(b"</", f.tag_bytes(), false, TokKind::Tag(TagPending::CloseNs(f)))))
+        {
+          return m;
         }
         if top == Some(NsFrame::Math)
           && let Some(m) = check(b"<", b"annotation-xml", false, TokKind::Tag(TagPending::MathAnnotationXml))
@@ -585,20 +459,14 @@ impl TemplateScanState {
           Some(NsFrame::Math) => MATH_INTEGRATION_POINTS,
           _ => &[],
         };
-        for &(frame, name) in ips {
-          if let Some(m) = check(b"<", name, false, TokKind::Tag(TagPending::OpenNs(frame))) {
-            return m;
-          }
+        if let Some(m) = ips.iter().find_map(|&f| check(b"<", f.tag_bytes(), false, TokKind::Tag(TagPending::OpenNs(f)))) {
+          return m;
         }
       }
       if let Some(&b1) = cand.get(1) {
         let low = b1.to_ascii_lowercase();
-        for &tag in FOREIGN_BREAKOUT_TAGS {
-          if tag[0] == low
-            && let Some(m) = check(b"<", tag, false, TokKind::Tag(TagPending::BreakoutForeign))
-          {
-            return m;
-          }
+        if let Some(m) = FOREIGN_BREAKOUT_TAGS.iter().filter(|t| t[0] == low).find_map(|&tag| check(b"<", tag, false, TokKind::Tag(TagPending::BreakoutForeign))) {
+          return m;
         }
       }
     } else {
@@ -625,10 +493,8 @@ impl TemplateScanState {
           b'p' => &["plaintext"],
           _ => &[],
         };
-        for &rt in raw_cands {
-          if let Some(m) = check(b"<", rt.as_bytes(), false, TokKind::Tag(TagPending::OpenRaw(rt))) {
-            return m;
-          }
+        if let Some(m) = raw_cands.iter().find_map(|&rt| check(b"<", rt.as_bytes(), false, TokKind::Tag(TagPending::OpenRaw(rt)))) {
+          return m;
         }
       }
     }
@@ -642,58 +508,45 @@ impl TemplateScanState {
     }
   }
   fn apply_match(&mut self, kind: TokKind, tok: &str, out: &mut String) {
-    if let TokKind::CloseTemplate = kind {
-      if self.mode == ScanMode::Data && self.raw_tag.is_none() && !self.in_foreign() && self.depth > 0 {
+    match kind {
+      TokKind::CloseTemplate if self.is_html_data() && self.depth > 0 => {
         self.depth -= 1;
         out.push_str(tok);
         self.mode = ScanMode::Tag(1, 0, TagPending::None);
-      } else {
-        out.extend(["&lt;", &tok[1..]]);
       }
-      return;
-    }
-    if let TokKind::Tag(TagPending::OpenRaw("plaintext")) = kind {
-      out.extend(["&lt;", &tok[1..]]);
-      return;
-    }
-    out.push_str(tok);
-    match kind {
-      TokKind::CloseTemplate => {}
-      TokKind::Tag(p) => {
-        if p.tracks_attrs() {
-          self.attr_track.reset();
+      TokKind::CloseTemplate | TokKind::Tag(TagPending::OpenRaw("plaintext")) => out.extend(["&lt;", &tok[1..]]),
+      _ => {
+        out.push_str(tok);
+        match kind {
+          TokKind::Tag(p) => {
+            if p.tracks_attrs() {
+              self.attr_track.reset();
+            }
+            self.mode = ScanMode::Tag(1, 0, p);
+          }
+          TokKind::ScriptEsc(v) => self.script_esc = v,
+          TokKind::Comment if self.raw_tag == Some("script") => self.script_esc = ScriptEsc::COMMENT_START,
+          TokKind::Comment => self.mode = ScanMode::Comment(CommentState::default()),
+          TokKind::Cdata => self.mode = ScanMode::Cdata(CdataState(0)),
+          TokKind::BogusDecl => self.mode = ScanMode::BogusDecl,
+          TokKind::GenericTag => self.mode = ScanMode::Tag(0, 0, TagPending::None),
+          TokKind::CloseTemplate => {}
         }
-        self.mode = ScanMode::Tag(1, 0, p);
       }
-      TokKind::ScriptEsc(v) => self.script_esc = v,
-      TokKind::Comment if self.raw_tag == Some("script") => self.script_esc = ScriptEsc::COMMENT_START,
-      TokKind::Comment => self.mode = ScanMode::Comment(CommentState::default()),
-      TokKind::Cdata => self.mode = ScanMode::Cdata(CdataState(0)),
-      TokKind::BogusDecl => self.mode = ScanMode::BogusDecl,
-      TokKind::GenericTag => self.mode = ScanMode::Tag(0, 0, TagPending::None),
     }
   }
   fn finish_tag(&mut self, pending: TagPending, self_closing: bool) {
     self.mode = ScanMode::Data;
     match pending {
-      TagPending::None => {}
       TagPending::OpenTemplate => self.depth += 1,
       TagPending::OpenNs(frame) if !self_closing => self.push_ns(frame),
-      TagPending::OpenNs(_) => {}
       TagPending::CloseNs(frame) => self.pop_ns(frame),
       TagPending::BreakoutForeign => self.pop_foreign(),
-      TagPending::ForeignFont => {
-        if self.attr_track.finish(pending) {
-          self.pop_foreign();
-        }
-      }
-      TagPending::MathAnnotationXml => {
-        if self.attr_track.finish(pending) && !self_closing {
-          self.push_ns(NsFrame::MathAnnotationXml);
-        }
-      }
+      TagPending::ForeignFont if self.attr_track.finish(pending) => self.pop_foreign(),
+      TagPending::MathAnnotationXml if self.attr_track.finish(pending) && !self_closing => self.push_ns(NsFrame::MathAnnotationXml),
       TagPending::OpenRaw(rt) => (self.raw_tag, self.script_esc) = (Some(rt), ScriptEsc::NONE),
       TagPending::CloseRaw => (self.raw_tag, self.script_esc) = (None, ScriptEsc::NONE),
+      TagPending::None | TagPending::OpenNs(_) | TagPending::ForeignFont | TagPending::MathAnnotationXml => {}
     }
   }
   fn scan_lt(&mut self, s: &str, pos: usize, out: &mut String) -> Option<usize> {
@@ -710,9 +563,7 @@ impl TemplateScanState {
       }
       Classify::None => {
         out.push('<');
-        if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc.is_active() {
-          self.script_esc.step(b"<");
-        }
+        self.step_script_esc(b"<");
         Some(pos + 1)
       }
     }
@@ -748,7 +599,7 @@ impl TemplateScanState {
       match &mut self.mode {
         ScanMode::Comment(c) => c.reset_body(),
         ScanMode::Cdata(cd) => cd.0 = 0,
-        ScanMode::Tag(_, q, p) if *q != 0 && p.tracks_attrs() => self.attr_track.push_val(b'<'),
+        ScanMode::Tag(_, q, p) if *q != 0 && p.tracks_attrs() => self.attr_track.push_val_slice(b"<"),
         _ => {}
       }
       self.scan_lt(s, pos, out)
@@ -780,9 +631,7 @@ impl TemplateScanState {
         Classify::None => {
           out.push_str(&String::from_utf8_lossy(&self.buf[..old]));
           self.buf_len = 0;
-          if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc.is_active() {
-            self.script_esc.step(&tmp[..old]);
-          }
+          self.step_script_esc(&tmp[..old]);
         }
       }
     }
@@ -823,12 +672,9 @@ impl TemplateScanState {
             }
           }
         }
-        ScanMode::Tag(_, q, _) => {
-          let Some(n) = self.step_delim(s, i, q, out) else { return };
-          i = n;
-        }
-        ScanMode::Data | ScanMode::Comment(..) | ScanMode::BogusDecl | ScanMode::Cdata(..) => {
-          let Some(n) = self.step_delim(s, i, b'>', out) else { return };
+        mode => {
+          let delim = if let ScanMode::Tag(_, q, _) = mode { q } else { b'>' };
+          let Some(n) = self.step_delim(s, i, delim, out) else { return };
           i = n;
         }
       }

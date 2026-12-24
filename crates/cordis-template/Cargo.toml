@@ -14,7 +14,6 @@ server = ["dep:cordis-server", "cordis-server?/ssr"]
 arc-swap.workspace = true
 cordis-core = { path = "../cordis-core" }
 cordis-integrity = { path = "../cordis-integrity", features = ["ledger"] }
-cordis-spec = { path = "../cordis-spec" }
 cordis-ssr = { path = "../cordis-ssr" }
 futures-util = { workspace = true }
 serde = { workspace = true, features = ["std"] }

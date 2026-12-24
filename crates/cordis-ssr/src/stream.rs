@@ -4,7 +4,10 @@ use crate::{
   head::{HeadCollector, HeadKey, collect_link_headers_from_nodes},
   html::{Attrs, ClientDirective, Html, raw},
   response::{ErrorFallback, ErrorMode, NoncePolicy, RenderOptions, ResponseMeta, StreamingMode, await_timeout, require_script_nonce},
-  sanitize::{has_ascii_prefix, is_blocked_fragment_id, is_rawtext_or_rcdata_tag, is_void_tag, lower_ascii, sanitize_url_slice, valid_name, visit_sanitized_srcset_attr},
+  sanitize::{
+    has_ascii_prefix, is_blocked_fragment_id, is_dom_id_attr, is_event_handler_attr, is_rawtext_or_rcdata_tag, is_reserved_cordis_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag,
+    lower_ascii, sanitize_url_slice, valid_name, visit_sanitized_srcset_attr,
+  },
   scan::find_raw_tag_close,
   template_scan::TemplateScanState,
 };
@@ -87,7 +90,6 @@ enum Frame {
   Node(Html),
   Close(&'static str),
   EndSlot(u64),
-  MarkHeadClose(&'static str),
 }
 
 enum Seg {
@@ -122,21 +124,18 @@ impl WalkBudget {
   fn new(base_bytes: usize, max_bytes: Option<usize>, max_suspense: Option<usize>) -> Self {
     Self { base_bytes, max_bytes, max_suspense, err: None }
   }
-  fn check_bytes(&mut self, current_out_len: usize) -> bool {
-    if let Err(e) = check_max_bytes(self.base_bytes.saturating_add(current_out_len), self.max_bytes) {
+  fn check(&mut self, res: Result<(), SsrError>) -> bool {
+    if let Err(e) = res {
       self.err = Some(e);
       return false;
     }
     true
   }
+  fn check_bytes(&mut self, current_out_len: usize) -> bool {
+    self.check(check_max_bytes(self.base_bytes.saturating_add(current_out_len), self.max_bytes))
+  }
   fn check_suspense(&mut self, next_id: u64) -> bool {
-    if let Some(max) = self.max_suspense
-      && next_id >= max as u64
-    {
-      self.err = Some(SsrError::Limit(format!("max suspense boundaries ({max}) exceeded")));
-      return false;
-    }
-    true
+    self.check(check_max_suspense(next_id, self.max_suspense))
   }
 }
 
@@ -168,9 +167,7 @@ fn push_seg(segs: &mut Vec<Seg>, out: &mut String, seg: Seg, budget: &mut WalkBu
 }
 
 fn prepend(q: &mut VecDeque<Seg>, segs: Vec<Seg>) {
-  for seg in segs.into_iter().rev() {
-    q.push_front(seg);
-  }
+  segs.into_iter().rev().for_each(|seg| q.push_front(seg));
 }
 
 fn push_rev(st: &mut Vec<Frame>, v: Vec<Html>) {
@@ -189,56 +186,27 @@ where
 }
 
 fn write_elem_attrs(attrs: &Attrs, out: &mut String) {
-  let mut low = [0u8; 16];
   for (n, v) in attrs {
-    let nb = n.as_bytes();
-    if nb.is_empty() {
+    if !valid_name(n) || is_event_handler_attr(n) || is_reserved_cordis_attr(n) || is_srcdoc_attr(n) || (is_dom_id_attr(n) && is_blocked_fragment_id(v)) {
       continue;
     }
-    let mut valid = true;
-    for (i, &b) in nb.iter().enumerate() {
-      if !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':')) {
-        valid = false;
-        break;
-      }
-      if i < 16 {
-        low[i] = b.to_ascii_lowercase();
-      }
+    if is_url_attr(n) {
+      write_attr(out, n, sanitize_url_slice(v));
+    } else if is_srcset_attr(n) {
+      out.extend([" ", n, "=\""]);
+      let Ok(()) = visit_sanitized_srcset_attr::<std::convert::Infallible>(v, |seg| {
+        write_escaped_attr(seg, out);
+        Ok(())
+      });
+      out.push('"');
+    } else {
+      write_attr(out, n, v);
     }
-    if !valid || (nb.len() > 2 && low[0] == b'o' && low[1] == b'n') || (nb.len() >= 11 && &low[..11] == b"data-cordis") {
-      continue;
-    }
-    if nb.len() <= 11 {
-      match &low[..nb.len()] {
-        b"srcdoc" => continue,
-        b"id" | b"name" if is_blocked_fragment_id(v) => continue,
-        b"src" | b"href" | b"cite" | b"data" | b"action" | b"poster" | b"formaction" | b"xlink:href" | b"background" => {
-          write_attr(out, n, sanitize_url_slice(v));
-          continue;
-        }
-        b"srcset" | b"imagesrcset" => {
-          out.push(' ');
-          out.push_str(n);
-          out.push_str("=\"");
-          let Ok(()) = visit_sanitized_srcset_attr::<std::convert::Infallible>(v, |seg| {
-            write_escaped_attr(seg, out);
-            Ok(())
-          });
-          out.push('"');
-          continue;
-        }
-        _ => {}
-      }
-    }
-    write_attr(out, n, v);
   }
 }
 
 fn segs_bytes(segs: &[Seg]) -> usize {
-  segs.iter().fold(0usize, |acc, seg| match seg {
-    Seg::Html(s) => acc.saturating_add(s.len()),
-    _ => acc,
-  })
+  segs.iter().map(|s| if let Seg::Html(h) = s { h.len() } else { 0 }).fold(0usize, usize::saturating_add)
 }
 
 fn is_template_scan_special_tag(tag: &str) -> bool {
@@ -247,13 +215,12 @@ fn is_template_scan_special_tag(tag: &str) -> bool {
 }
 
 #[inline]
-fn emit_tpl_direct_if_root(tmpl: &mut Option<&mut TemplateScanState>, out: &mut String, scratch: &mut String, allow_direct: bool, write_fn: impl FnOnce(&mut String)) {
+fn emit_tpl(tmpl: &mut Option<&mut TemplateScanState>, out: &mut String, scratch: &mut String, direct: impl FnOnce(&TemplateScanState) -> bool, write_fn: impl FnOnce(&mut String)) {
   if let Some(s) = tmpl.as_deref_mut() {
-    if allow_direct && s.is_root_html_data() {
-      s.flush(out);
+    s.flush(out);
+    if direct(s) {
       write_fn(out);
     } else {
-      s.flush(out);
       scratch.clear();
       write_fn(scratch);
       s.push_raw(scratch, out);
@@ -266,14 +233,13 @@ fn emit_tpl_direct_if_root(tmpl: &mut Option<&mut TemplateScanState>, out: &mut 
 #[inline]
 fn emit_suspense_placeholder(tmpl: &mut Option<&mut TemplateScanState>, out: &mut String, scratch: &mut String, id: u64) {
   let close = if tmpl.as_deref().is_some_and(TemplateScanState::in_foreign) { "/>" } else { "></template>" };
-  emit_tpl_direct_if_root(tmpl, out, scratch, true, |o| {
+  emit_tpl(tmpl, out, scratch, TemplateScanState::is_root_html_data, |o| {
     let _ = write!(o, "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"{close}");
   });
 }
 
 fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, mut tmpl: Option<&mut TemplateScanState>, mut mode: Mode<'_>, has_island: &mut bool, budget: &mut WalkBudget) {
-  let mut rawtext_depth = 0usize;
-  let mut scratch = String::new();
+  let (mut rawtext_depth, mut scratch) = (0usize, String::new());
   while let Some(f) = st.pop() {
     if !budget.check_bytes(out.len()) {
       break;
@@ -283,45 +249,19 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
         if is_rawtext_or_rcdata_tag(t) {
           rawtext_depth = rawtext_depth.saturating_sub(1);
         }
-        emit_tpl_direct_if_root(&mut tmpl, out, &mut scratch, !is_template_scan_special_tag(t), |o| o.extend(["</", t, ">"]));
+        emit_tpl(&mut tmpl, out, &mut scratch, |s| !is_template_scan_special_tag(t) && s.is_root_html_data(), |o| o.extend(["</", t, ">"]));
       }
-      Frame::EndSlot(id) => emit_tpl_direct_if_root(&mut tmpl, out, &mut scratch, true, |o| {
+      Frame::EndSlot(id) => emit_tpl(&mut tmpl, out, &mut scratch, TemplateScanState::is_root_html_data, |o| {
         let _ = write!(o, "<!--/cordis-s-{id}-->");
       }),
-      Frame::MarkHeadClose(t) => match &mut mode {
-        Mode::InOrder(segs, _) => push_seg(segs, out, Seg::HeadTag(t, Vec::new()), budget),
-        Mode::Ooo(_) => out.extend(["</", t, ">"]),
-      },
       Frame::Node(mut node) => match &mut node {
         Html::Empty => {}
-        Html::Text(t) => {
-          if !budget.check_bytes(out.len().saturating_add(t.len())) {
-            break;
-          }
-          if let Some(s) = tmpl.as_deref_mut() {
-            if s.can_emit_plain_text() {
-              s.flush(out);
-              write_escaped_text(t, out);
-            } else {
-              s.flush(out);
-              scratch.clear();
-              write_escaped_text(t, &mut scratch);
-              s.push_raw(&scratch, out);
-            }
-          } else {
-            write_escaped_text(t, out);
-          }
-        }
-        Html::Raw(r) => {
-          if !budget.check_bytes(out.len().saturating_add(r.len())) {
-            break;
-          }
-          if let Some(s) = tmpl.as_deref_mut() {
-            s.push_raw(r, out);
-          } else {
-            out.push_str(r);
-          }
-        }
+        Html::Text(t) | Html::Raw(t) if !budget.check_bytes(out.len().saturating_add(t.len())) => break,
+        Html::Text(t) => emit_tpl(&mut tmpl, out, &mut scratch, TemplateScanState::can_emit_plain_text, |o| write_escaped_text(t, o)),
+        Html::Raw(r) => match tmpl.as_deref_mut() {
+          Some(s) => s.push_raw(r, out),
+          None => out.push_str(r),
+        },
         Html::Fragment(v) => push_rev(st, std::mem::take(v)),
         Html::Head(v) => {
           let v = std::mem::take(v);
@@ -344,11 +284,17 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
         Html::Element(tag, attrs, ch) => {
           let tag = *tag;
           let skip_close = tmpl.as_deref().is_some_and(|s| tag.eq_ignore_ascii_case("plaintext") && s.is_html_data());
-          emit_tpl_direct_if_root(&mut tmpl, out, &mut scratch, !is_template_scan_special_tag(tag), |o| {
-            o.extend(["<", tag]);
-            write_elem_attrs(attrs, o);
-            o.push('>');
-          });
+          emit_tpl(
+            &mut tmpl,
+            out,
+            &mut scratch,
+            |s| !is_template_scan_special_tag(tag) && s.is_root_html_data(),
+            |o| {
+              o.extend(["<", tag]);
+              write_elem_attrs(attrs, o);
+              o.push('>');
+            },
+          );
           if !is_void_tag(tag) {
             let ch = std::mem::take(ch);
             if tag.eq_ignore_ascii_case("head") && tmpl.is_none() {
@@ -378,7 +324,7 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
         }
         Html::Island(name, props, dir, ch) => {
           *has_island = true;
-          emit_tpl_direct_if_root(&mut tmpl, out, &mut scratch, true, |o| {
+          emit_tpl(&mut tmpl, out, &mut scratch, TemplateScanState::is_root_html_data, |o| {
             write_island_open_prefix(name, dir.as_ref(), o);
             o.push_str(" data-cordis-props=\"");
             STANDARD.encode_string(props, o);
@@ -387,66 +333,39 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
           let child = std::mem::replace(ch.as_mut(), Html::Empty);
           st.extend([Frame::Close("cordis-island"), Frame::Node(child)]);
         }
-        Html::Suspense(fb, err_fb, content) => match &mut mode {
-          Mode::InOrder(segs, (v, nid)) => {
-            if !budget.check_suspense(*nid) {
-              break;
-            }
-            let id = *nid;
-            *nid += 1;
-            let efb = err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty));
-            let fut = std::mem::replace(content, Box::pin(std::future::pending()));
-            v.push((id, efb, fut));
-            push_seg(segs, out, Seg::Slot(id), budget);
-          }
-          Mode::Ooo(pend) => {
-            if rawtext_depth == 0
-              && let Some((v, nid)) = pend.as_deref_mut()
-            {
-              if !budget.check_suspense(*nid) {
-                break;
-              }
+        Html::Suspense(..) | Html::Blocking(..) => {
+          let (fb_node, err_fb, content) = match &mut node {
+            Html::Suspense(fb, e, c) => (Some(std::mem::replace(fb.as_mut(), Html::Empty)), e, c),
+            Html::Blocking(e, c) => (None, e, c),
+            _ => unreachable!(),
+          };
+          let mut push_pend = |(v, nid): &mut Pend| {
+            budget.check_suspense(*nid).then(|| {
               let id = *nid;
               *nid += 1;
-              emit_suspense_placeholder(&mut tmpl, out, &mut scratch, id);
-              let efb = err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty));
-              let fut = std::mem::replace(content, Box::pin(std::future::pending()));
-              v.push((id, efb, fut));
-              st.push(Frame::EndSlot(id));
+              v.push((id, err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty)), std::mem::replace(content, Box::pin(std::future::pending()))));
+              id
+            })
+          };
+          match &mut mode {
+            Mode::InOrder(segs, pend) => {
+              let Some(id) = push_pend(pend) else { break };
+              push_seg(segs, out, Seg::Slot(id), budget);
             }
-            let fb_node = std::mem::replace(fb.as_mut(), Html::Empty);
-            st.push(Frame::Node(fb_node));
-          }
-        },
-        Html::Blocking(err_fb, content) => match &mut mode {
-          Mode::InOrder(segs, (v, nid)) => {
-            if !budget.check_suspense(*nid) {
-              break;
-            }
-            let id = *nid;
-            *nid += 1;
-            let efb = err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty));
-            let fut = std::mem::replace(content, Box::pin(std::future::pending()));
-            v.push((id, efb, fut));
-            push_seg(segs, out, Seg::Slot(id), budget);
-          }
-          Mode::Ooo(pend) => {
-            if rawtext_depth == 0
-              && let Some((v, nid)) = pend.as_deref_mut()
-            {
-              if !budget.check_suspense(*nid) {
-                break;
+            Mode::Ooo(pend) => {
+              if rawtext_depth == 0
+                && let Some(p) = pend.as_deref_mut()
+              {
+                let Some(id) = push_pend(p) else { break };
+                emit_suspense_placeholder(&mut tmpl, out, &mut scratch, id);
+                st.push(Frame::EndSlot(id));
               }
-              let id = *nid;
-              *nid += 1;
-              emit_suspense_placeholder(&mut tmpl, out, &mut scratch, id);
-              let efb = err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty));
-              let fut = std::mem::replace(content, Box::pin(std::future::pending()));
-              v.push((id, efb, fut));
-              st.push(Frame::EndSlot(id));
+              if let Some(fb) = fb_node {
+                st.push(Frame::Node(fb));
+              }
             }
           }
-        },
+        }
       },
     }
   }
@@ -500,12 +419,11 @@ fn write_script(out: &mut String, nonce: Option<&str>, body: &str) {
 }
 
 fn check_max_bytes(total: usize, max_bytes: Option<usize>) -> Result<(), SsrError> {
-  if let Some(max) = max_bytes
-    && total > max
-  {
-    return Err(SsrError::Limit(format!("max output bytes ({max}) exceeded")));
-  }
-  Ok(())
+  max_bytes.filter(|&max| total > max).map_or(Ok(()), |max| Err(SsrError::Limit(format!("max output bytes ({max}) exceeded"))))
+}
+
+fn check_max_suspense(next_id: u64, max_suspense: Option<usize>) -> Result<(), SsrError> {
+  max_suspense.filter(|&max| next_id >= max as u64).map_or(Ok(()), |max| Err(SsrError::Limit(format!("max suspense boundaries ({max}) exceeded"))))
 }
 
 fn maybe_append_island_runtime(html: &mut String, has_island: bool, nonce: Option<&str>, policy: NoncePolicy) -> Result<(), SsrError> {
@@ -612,6 +530,9 @@ impl StreamCore {
       self.inf.push(async move { (id, await_timeout(content, to.0, remaining(to), "boundary", id).await) }.boxed());
     }
   }
+  fn mark_head_slots(&mut self, items: &[PendItem]) {
+    self.head_slots.extend(items.iter().map(|&(id, _, _)| id));
+  }
   fn filter_head_slot(&mut self, id: u64, mut body: Html) -> (Html, bool) {
     let is_head = self.head_slots.remove(&id);
     if is_head {
@@ -657,11 +578,7 @@ struct StreamEngine {
 }
 
 impl StreamEngine {
-  fn new(html: Html, opts: &RenderOptions, streaming_mode: StreamingMode) -> Self {
-    Self::new_with_start_id(html, opts, streaming_mode, 0)
-  }
-
-  fn new_with_start_id(html: Html, opts: &RenderOptions, streaming_mode: StreamingMode, start_id: u64) -> Self {
+  fn new(html: Html, opts: &RenderOptions, streaming_mode: StreamingMode, start_id: u64) -> Self {
     match streaming_mode {
       StreamingMode::OutOfOrder => Self::init_ooo(html, opts, start_id),
       StreamingMode::InOrder => Self::init_in_order(html, opts, start_id),
@@ -704,18 +621,16 @@ impl StreamEngine {
     if let Some(e) = budget.err.take() {
       return fail(e);
     }
-    for &(id, _, _) in &pend.0[head_pend_start..] {
-      core.head_slots.insert(id);
-    }
+    core.mark_head_slots(&pend.0[head_pend_start..]);
     let (pending, nid) = pend;
     core.nid = nid;
     core.island_emitted = has_island;
     if pending.is_empty() {
       let mut init = assemble_head(hs.pre, None, head_html, shell, 0);
-      if let Err(e) = maybe_append_island_runtime(&mut init, has_island, opts.nonce.as_deref(), opts.nonce_policy).and_then(|()| check_max_bytes(init.len(), opts.max_output_bytes)) {
-        return fail(e);
-      }
-      return Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail: None, open: String::new(), act: BTreeSet::new() }) };
+      return match maybe_append_island_runtime(&mut init, has_island, opts.nonce.as_deref(), opts.nonce_policy).and_then(|()| check_max_bytes(init.len(), opts.max_output_bytes)) {
+        Ok(()) => Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail: None, open: String::new(), act: BTreeSet::new() }) },
+        Err(e) => fail(e),
+      };
     }
     let nonce = match require_script_nonce(opts.nonce.as_deref(), opts.nonce_policy) {
       Ok(n) => n,
@@ -769,9 +684,7 @@ impl StreamEngine {
       return;
     }
     if is_head_slot && let Some((v, _)) = p.as_deref() {
-      for &(child_id, _, _) in &v[pend_start..] {
-        core.head_slots.insert(child_id);
-      }
+      core.mark_head_slots(&v[pend_start..]);
     }
     let nodes = hs.hoisted.filter_emit_once(&mut core.em);
     if !nodes.is_empty() {
@@ -781,9 +694,7 @@ impl StreamEngine {
         return;
       }
       if let Some((v, _)) = p.as_deref() {
-        for &(child_id, _, _) in &v[head_pend_start..] {
-          core.head_slots.insert(child_id);
-        }
+        core.mark_head_slots(&v[head_pend_start..]);
       }
     }
     if has_island && !core.island_emitted {
@@ -813,13 +724,21 @@ impl StreamEngine {
       segs.push(Seg::Html(tail));
     }
     if is_head {
-      for &(id, _, _) in &pend.0 {
-        self.core.head_slots.insert(id);
-      }
+      self.core.mark_head_slots(&pend.0);
     }
     self.core.nid = pend.1;
     self.core.spawn(pend.0, None);
     Ok(segs)
+  }
+
+  fn enqueue_walk(&mut self, q: &mut VecDeque<Seg>, nodes: Vec<Html>, out_len: usize, is_head: bool, extra: Option<Seg>) -> Result<(), SsrError> {
+    let mut segs = self.walk_in_order(Html::Fragment(nodes), out_len, is_head, 0)?;
+    if let Some(seg) = extra {
+      segs.push(seg);
+    }
+    self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_add(segs_bytes(&segs));
+    prepend(q, segs);
+    Ok(())
   }
 
   fn check_in_order_limit(&self, out_len: usize) -> Option<SsrError> {
@@ -845,39 +764,27 @@ impl StreamEngine {
             out.push_str(&h);
           }
         }
-        Seg::Head(v) if hoist_head => {
-          if !self.io().flushed {
-            self.io_mut().hs.hoisted.extend(v);
-          } else {
-            let mut hc = HeadCollector::default();
-            hc.extend(v);
-            let nodes = hc.filter_emit_once(&mut self.core.em);
-            if !nodes.is_empty() {
-              if self.io().head_tmpl.is_some() {
-                match self.walk_in_order(Html::Fragment(nodes), out.len(), true, 0) {
-                  Ok(segs) => {
-                    self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_add(segs_bytes(&segs));
-                    prepend(q, segs);
-                  }
-                  Err(e) => return DrainStop::FatalErr(e),
-                }
-              } else {
-                if let Err(e) = require_script_nonce(self.core.nonce.as_deref(), self.core.nonce_policy) {
-                  return DrainStop::FatalErr(e);
-                }
-                let mut segs = match self.walk_in_order(Html::Fragment(nodes), out.len(), true, 0) {
-                  Ok(segs) => segs,
-                  Err(e) => return DrainStop::FatalErr(e),
-                };
-                self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_add(segs_bytes(&segs));
-                let io = self.io_mut();
-                let hid = io.next_head_id;
-                io.next_head_id += 1;
-                let _ = write!(out, "<template id=\"cordis-head-{hid}\">");
-                io.head_tmpl = Some(Box::new(TemplateScanState::default()));
-                segs.push(Seg::CloseHeadTemplate(hid));
-                prepend(q, segs);
+        Seg::Head(v) if hoist_head && !self.io().flushed => self.io_mut().hs.hoisted.extend(v),
+        Seg::Head(v) => {
+          let mut hc = HeadCollector::default();
+          hc.extend(v);
+          let nodes = if hoist_head { hc.filter_emit_once(&mut self.core.em) } else { hc.0 };
+          if !nodes.is_empty() {
+            let extra = if !hoist_head || self.io().head_tmpl.is_some() {
+              None
+            } else {
+              if let Err(e) = require_script_nonce(self.core.nonce.as_deref(), self.core.nonce_policy) {
+                return DrainStop::FatalErr(e);
               }
+              let io = self.io_mut();
+              let hid = io.next_head_id;
+              io.next_head_id += 1;
+              let _ = write!(out, "<template id=\"cordis-head-{hid}\">");
+              io.head_tmpl = Some(Box::new(TemplateScanState::default()));
+              Some(Seg::CloseHeadTemplate(hid))
+            };
+            if let Err(e) = self.enqueue_walk(q, nodes, out.len(), hoist_head, extra) {
+              return DrainStop::FatalErr(e);
             }
           }
         }
@@ -897,17 +804,6 @@ impl StreamEngine {
           write_script_open(out, nonce);
           let _ = write!(out, "$cordisRC({hid})</script>");
         }
-        Seg::Head(v) => {
-          let mut hc = HeadCollector::default();
-          hc.extend(v);
-          match self.walk_in_order(Html::Fragment(hc.0), out.len(), false, 0) {
-            Ok(segs) => {
-              self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_add(segs_bytes(&segs));
-              prepend(q, segs);
-            }
-            Err(e) => return DrainStop::FatalErr(e),
-          }
-        }
         Seg::HeadTag(tag, ch) if hoist_head && !self.io().flushed => {
           let hs = &mut self.io_mut().hs;
           hs.hoisted.extend(ch);
@@ -918,14 +814,11 @@ impl StreamEngine {
             out.extend(["</", tag, ">"]);
           }
         }
-        Seg::HeadTag(tag, ch) => match self.walk_in_order(Html::Fragment(ch), out.len(), false, 0) {
-          Ok(mut segs) => {
-            segs.push(Seg::Html(format!("</{tag}>")));
-            self.io_mut().buffered_bytes = self.io().buffered_bytes.saturating_add(segs_bytes(&segs));
-            prepend(q, segs);
+        Seg::HeadTag(tag, ch) => {
+          if let Err(e) = self.enqueue_walk(q, ch, out.len(), false, Some(Seg::Html(format!("</{tag}>")))) {
+            return DrainStop::FatalErr(e);
           }
-          Err(e) => return DrainStop::FatalErr(e),
-        },
+        }
         Seg::Slot(id) => match self.io_mut().ready.remove(&id) {
           Some(Err(e @ SsrError::Limit(_))) => return DrainStop::FatalErr(e),
           Some(Err(e)) if self.core.mode == ErrorMode::Strict => return DrainStop::StrictErr(id, e),
@@ -1091,15 +984,9 @@ impl StreamEngine {
           return self.abort(e);
         }
         loop {
-          let (mut q, mut out) = {
-            let io = self.io_mut();
-            (std::mem::take(&mut io.q), std::mem::take(&mut io.out))
-          };
+          let (mut q, mut out) = (std::mem::take(&mut self.io_mut().q), std::mem::take(&mut self.io_mut().out));
           let stop = self.drain_queue(&mut q, &mut out, true);
-          {
-            let io = self.io_mut();
-            (io.q, io.out) = (q, out);
-          }
+          (self.io_mut().q, self.io_mut().out) = (q, out);
           if let DrainStop::FatalErr(e) = stop {
             return self.abort(e);
           }
@@ -1178,37 +1065,35 @@ impl PreparedStream {
   }
 }
 
+fn visit_blocking(root: &mut Html, mut on_blocking: impl FnMut(&mut Html) -> Result<(), SsrError>) -> Result<(), SsrError> {
+  let mut stack = vec![root];
+  while let Some(node) = stack.pop() {
+    match node {
+      Html::Blocking(..) => on_blocking(node)?,
+      Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => stack.extend(ch.iter_mut().rev()),
+      Html::Island(_, _, _, ch) => stack.push(ch.as_mut()),
+      Html::Suspense(..) | Html::Text(_) | Html::Raw(_) | Html::Empty => {}
+    }
+  }
+  Ok(())
+}
+
 async fn resolve_blocking_tree(mut root: Html, opts: &RenderOptions, to: To) -> Result<(Html, u64), SsrError> {
   let mut total_boundaries = 0u64;
   loop {
     let mut pending: Vec<PendItem> = Vec::new();
-    let mut stack: Vec<&mut Html> = vec![&mut root];
-    while let Some(node) = stack.pop() {
-      match node {
-        Html::Blocking(err_fb, fut) => {
-          if let Some(max) = opts.max_suspense_boundaries
-            && total_boundaries >= max as u64
-          {
-            return Err(SsrError::Limit(format!("max suspense boundaries ({max}) exceeded")));
-          }
-          let id = total_boundaries;
-          total_boundaries += 1;
-          let efb = err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty));
-          let f = std::mem::replace(fut, Box::pin(std::future::pending()));
-          pending.push((id, efb, f));
-        }
-        Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => {
-          stack.extend(ch.iter_mut().rev());
-        }
-        Html::Island(_, _, _, ch) => stack.push(ch.as_mut()),
-        Html::Suspense(..) | Html::Text(_) | Html::Raw(_) | Html::Empty => {}
-      }
-    }
+    visit_blocking(&mut root, |node| {
+      let Html::Blocking(err_fb, fut) = node else { unreachable!() };
+      check_max_suspense(total_boundaries, opts.max_suspense_boundaries)?;
+      let id = total_boundaries;
+      total_boundaries += 1;
+      pending.push((id, err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty)), std::mem::replace(fut, Box::pin(std::future::pending()))));
+      Ok(())
+    })?;
     if pending.is_empty() {
       return Ok((root, total_boundaries));
     }
-    let mut err_fbs: HashMap<u64, Html> = HashMap::new();
-    let mut inf: InFlight = FuturesUnordered::new();
+    let (mut err_fbs, mut inf): (HashMap<u64, Html>, InFlight) = (HashMap::new(), FuturesUnordered::new());
     for (id, efb, fut) in pending {
       if let Some(fb) = efb {
         err_fbs.insert(id, fb);
@@ -1226,96 +1111,14 @@ async fn resolve_blocking_tree(mut root: Html, opts: &RenderOptions, to: To) -> 
       resolved.insert(id, node);
     }
     let mut next_idx = total_boundaries - resolved.len() as u64;
-    let mut stack: Vec<&mut Html> = vec![&mut root];
-    while let Some(node) = stack.pop() {
-      match node {
-        Html::Blocking(..) => {
-          if let Some(rep) = resolved.remove(&next_idx) {
-            *node = rep;
-          }
-          next_idx += 1;
-        }
-        Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => {
-          stack.extend(ch.iter_mut().rev());
-        }
-        Html::Island(_, _, _, ch) => stack.push(ch.as_mut()),
-        Html::Suspense(..) | Html::Text(_) | Html::Raw(_) | Html::Empty => {}
+    visit_blocking(&mut root, |node| {
+      if let Some(rep) = resolved.remove(&next_idx) {
+        *node = rep;
       }
-    }
+      next_idx += 1;
+      Ok(())
+    })?;
   }
-}
-
-struct BufferedHandoff {
-  out: String,
-  st: Vec<Frame>,
-  head_close_pos: Option<usize>,
-  in_head_depth: usize,
-  head_keys: HashSet<HeadKey>,
-  em: HashSet<HeadKey>,
-  late_hoisted: HeadCollector,
-  emitted_links: HashSet<String>,
-  has_island: bool,
-}
-
-async fn render_buffered_handoff(mut state: BufferedHandoff, opts: &RenderOptions) -> Result<String, SsrError> {
-  let mut engine = StreamEngine { core: StreamCore::new(opts, 0, false), mode: EngineMode::InOrder(InOrderMode::default()) };
-  engine.core.head_keys = state.head_keys;
-  engine.core.em = state.em;
-  engine.core.emitted_links = state.emitted_links;
-  let mut initial_segs = Vec::new();
-  if let Some(pos) = state.head_close_pos {
-    let body_prefix = state.out.split_off(pos);
-    let io = engine.io_mut();
-    io.hs.pre = Some(state.out);
-    io.hs.hoisted = state.late_hoisted;
-    io.has_island = state.has_island;
-    if !body_prefix.is_empty() {
-      initial_segs.push(Seg::Html(body_prefix));
-    }
-  } else {
-    let io = engine.io_mut();
-    io.hs.hoisted = state.late_hoisted;
-    io.has_island = state.has_island;
-    if !state.out.is_empty() {
-      initial_segs.push(Seg::Html(state.out));
-    }
-  }
-  let base = segs_bytes(&initial_segs).saturating_add(engine.io().hs.pre_len());
-  let (mut segs, mut pend, mut tail) = (Vec::new(), (Vec::new(), engine.core.nid), String::new());
-  let mut budget = engine.core.budget(base);
-  walk(&mut state.st, &mut tail, None, None, Mode::InOrder(&mut segs, &mut pend), &mut engine.io_mut().has_island, &mut budget);
-  if let Some(e) = budget.err.take() {
-    return Err(e);
-  }
-  if !tail.is_empty() {
-    segs.push(Seg::Html(tail));
-  }
-  if state.in_head_depth > 0 {
-    for seg in &segs {
-      match seg {
-        Seg::Slot(id) => {
-          engine.core.head_slots.insert(*id);
-        }
-        Seg::HeadTag(..) => break,
-        _ => {}
-      }
-    }
-  }
-  if engine.core.emit_link_headers {
-    for seg in &segs {
-      if let Seg::Head(v) | Seg::HeadTag(_, v) = seg {
-        engine.core.synthesize_links(v);
-      }
-    }
-  }
-  engine.core.nid = pend.1;
-  engine.core.spawn(pend.0, None);
-  initial_segs.extend(segs);
-  let bytes = segs_bytes(&initial_segs);
-  let io = engine.io_mut();
-  io.buffered_bytes = io.buffered_bytes.saturating_add(bytes);
-  io.q = VecDeque::from(initial_segs);
-  engine.render_buffered().await
 }
 
 pub async fn render_to_string(html: Html) -> String {
@@ -1323,185 +1126,7 @@ pub async fn render_to_string(html: Html) -> String {
 }
 
 pub async fn render_to_string_with_options(html: Html, opts: &RenderOptions) -> Result<String, SsrError> {
-  let mut out = String::with_capacity(initial_capacity(&html));
-  let mut st = vec![Frame::Node(html)];
-  let mut head_close_pos: Option<usize> = None;
-  let mut in_head_depth = 0usize;
-  let mut head_keys = HashSet::new();
-  let mut em = HashSet::new();
-  let mut head_count = 0usize;
-  let mut late_hoisted = HeadCollector::default();
-  let mut emitted_links = HashSet::new();
-  let mut has_island = false;
-  let mut budget = WalkBudget::new(0, opts.max_output_bytes, opts.max_suspense_boundaries);
-
-  while let Some(f) = st.pop() {
-    if !budget.check_bytes(out.len()) {
-      break;
-    }
-    match f {
-      Frame::Close(t) => out.extend(["</", t, ">"]),
-      Frame::EndSlot(_) => {}
-      Frame::MarkHeadClose(t) => {
-        in_head_depth = in_head_depth.saturating_sub(1);
-        head_close_pos = Some(out.len());
-        out.extend(["</", t, ">"]);
-      }
-      Frame::Node(mut node) => match &mut node {
-        Html::Empty => {}
-        Html::Text(t) => {
-          if !budget.check_bytes(out.len().saturating_add(t.len())) {
-            break;
-          }
-          write_escaped_text(t, &mut out);
-        }
-        Html::Raw(r) => {
-          if !budget.check_bytes(out.len().saturating_add(r.len())) {
-            break;
-          }
-          out.push_str(r);
-        }
-        Html::Fragment(v) => push_rev(&mut st, std::mem::take(v)),
-        Html::Head(v) => {
-          let v = std::mem::take(v);
-          if opts.emit_link_headers {
-            collect_link_headers_from_nodes(&v, &mut emitted_links, |hdr| {
-              let _ = opts.response.append_header("link", hdr);
-            });
-          }
-          late_hoisted.extend_excluding(v, &head_keys, head_count);
-        }
-        Html::Element(tag, _, ch) if !valid_name(tag) => push_rev(&mut st, std::mem::take(ch)),
-        Html::Element(tag, attrs, ch) => {
-          let tag = *tag;
-          out.extend(["<", tag]);
-          write_elem_attrs(attrs, &mut out);
-          out.push('>');
-          if !is_void_tag(tag) {
-            let ch = std::mem::take(ch);
-            if tag.eq_ignore_ascii_case("head") {
-              if head_close_pos.is_none() && in_head_depth == 0 {
-                let mut hc = std::mem::take(&mut late_hoisted);
-                hc.extend(ch);
-                let nodes = hc.drain_keys(&mut em, &mut head_keys);
-                head_count = nodes.len();
-                if opts.emit_link_headers {
-                  collect_link_headers_from_nodes(&nodes, &mut emitted_links, |hdr| {
-                    let _ = opts.response.append_header("link", hdr);
-                  });
-                }
-                in_head_depth += 1;
-                st.push(Frame::MarkHeadClose(tag));
-                push_rev(&mut st, nodes);
-              } else {
-                if opts.emit_link_headers {
-                  collect_link_headers_from_nodes(&ch, &mut emitted_links, |hdr| {
-                    let _ = opts.response.append_header("link", hdr);
-                  });
-                }
-                late_hoisted.extend_excluding(ch, &head_keys, head_count);
-                out.extend(["</", tag, ">"]);
-              }
-            } else {
-              st.push(Frame::Close(tag));
-              push_rev(&mut st, ch);
-            }
-          }
-        }
-        Html::Island(name, props, dir, ch) => {
-          has_island = true;
-          write_island_open_prefix(name, dir.as_ref(), &mut out);
-          out.push_str(" data-cordis-props=\"");
-          STANDARD.encode_string(props, &mut out);
-          out.push_str("\">");
-          let child = std::mem::replace(ch.as_mut(), Html::Empty);
-          st.extend([Frame::Close("cordis-island"), Frame::Node(child)]);
-        }
-        Html::Suspense(..) | Html::Blocking(..) => {
-          st.push(Frame::Node(node));
-          return render_buffered_handoff(BufferedHandoff { out, st, head_close_pos, in_head_depth, head_keys, em, late_hoisted, emitted_links, has_island }, opts).await;
-        }
-      },
-    }
-  }
-  if let Some(e) = budget.err.take() {
-    return Err(e);
-  }
-  if !late_hoisted.0.is_empty() {
-    let mut late_nodes = late_hoisted.drain_keys(&mut em, &mut head_keys);
-    let mut extra_head = String::new();
-    let mut late_st: Vec<Frame> = late_nodes.drain(..).rev().map(Frame::Node).collect();
-    budget.base_bytes = out.len();
-    while let Some(f) = late_st.pop() {
-      if !budget.check_bytes(extra_head.len()) {
-        break;
-      }
-      match f {
-        Frame::Close(t) => extra_head.extend(["</", t, ">"]),
-        Frame::EndSlot(_) | Frame::MarkHeadClose(_) => {}
-        Frame::Node(mut node) => match &mut node {
-          Html::Empty => {}
-          Html::Text(t) => {
-            if !budget.check_bytes(extra_head.len().saturating_add(t.len())) {
-              break;
-            }
-            write_escaped_text(t, &mut extra_head);
-          }
-          Html::Raw(r) => {
-            if !budget.check_bytes(extra_head.len().saturating_add(r.len())) {
-              break;
-            }
-            extra_head.push_str(r);
-          }
-          Html::Fragment(v) | Html::Head(v) => push_rev(&mut late_st, std::mem::take(v)),
-          Html::Element(tag, _, ch) if !valid_name(tag) => push_rev(&mut late_st, std::mem::take(ch)),
-          Html::Element(tag, attrs, ch) => {
-            let tag = *tag;
-            extra_head.extend(["<", tag]);
-            write_elem_attrs(attrs, &mut extra_head);
-            extra_head.push('>');
-            if !is_void_tag(tag) {
-              late_st.push(Frame::Close(tag));
-              push_rev(&mut late_st, std::mem::take(ch));
-            }
-          }
-          Html::Island(name, props, dir, ch) => {
-            has_island = true;
-            write_island_open_prefix(name, dir.as_ref(), &mut extra_head);
-            extra_head.push_str(" data-cordis-props=\"");
-            STANDARD.encode_string(props, &mut extra_head);
-            extra_head.push_str("\">");
-            let child = std::mem::replace(ch.as_mut(), Html::Empty);
-            late_st.extend([Frame::Close("cordis-island"), Frame::Node(child)]);
-          }
-          Html::Suspense(..) | Html::Blocking(..) => {
-            let mut remaining_late = vec![node];
-            while let Some(rf) = late_st.pop() {
-              if let Frame::Node(rn) = rf {
-                remaining_late.push(rn);
-              }
-            }
-            let mut hc = HeadCollector::default();
-            if !extra_head.is_empty() {
-              hc.extend([raw(extra_head)]);
-            }
-            hc.extend(remaining_late);
-            return render_buffered_handoff(BufferedHandoff { out, st: Vec::new(), head_close_pos, in_head_depth: 0, head_keys, em, late_hoisted: hc, emitted_links, has_island }, opts).await;
-          }
-        },
-      }
-    }
-    if let Some(e) = budget.err.take() {
-      return Err(e);
-    }
-    if !extra_head.is_empty() {
-      let pos = head_close_pos.unwrap_or_else(|| find_raw_tag_close(&out, "head").map_or(0, |(p, _)| p));
-      out.insert_str(pos, &extra_head);
-    }
-  }
-  maybe_append_island_runtime(&mut out, has_island, opts.nonce.as_deref(), opts.nonce_policy)?;
-  check_max_bytes(out.len(), opts.max_output_bytes)?;
-  Ok(out)
+  StreamEngine::new(html, opts, StreamingMode::InOrder, 0).render_buffered().await
 }
 
 pub fn render_stream(html: Html) -> HtmlStream {
@@ -1509,7 +1134,7 @@ pub fn render_stream(html: Html) -> HtmlStream {
 }
 
 pub fn render_stream_with_options(html: Html, opts: RenderOptions) -> HtmlStream {
-  StreamEngine::new(html, &opts, opts.streaming_mode).into_stream()
+  StreamEngine::new(html, &opts, opts.streaming_mode, 0).into_stream()
 }
 
 /// Prepares a streaming HTML response by resolving all critical [`Html::Blocking`] boundaries
@@ -1523,7 +1148,7 @@ pub async fn prepare_stream(html: Html) -> Result<PreparedStream, SsrError> {
 pub async fn prepare_stream_with_options(html: Html, opts: RenderOptions) -> Result<PreparedStream, SsrError> {
   let to = make_to(&opts);
   let (resolved, blocking_count) = resolve_blocking_tree(html, &opts, to).await?;
-  let mut engine = StreamEngine::new_with_start_id(resolved, &opts, opts.streaming_mode, blocking_count);
+  let mut engine = StreamEngine::new(resolved, &opts, opts.streaming_mode, blocking_count);
   if let Some(err) = engine.take_init_error() {
     return Err(err);
   }

@@ -155,13 +155,13 @@ mod file {
   }
   impl FileState {
     fn open_new(path: &Path) -> io::Result<Self> {
+      let bad = || invalid("invalid log file name");
       if path.as_os_str().is_empty() || has_trailing_separator(path) {
-        return Err(invalid("invalid log file name"));
+        return Err(bad());
       }
-      let file_name = path.file_name().ok_or_else(|| invalid("invalid log file name"))?;
-      let file_name_str = file_name.to_str().ok_or_else(|| invalid("invalid log file name"))?.to_owned();
-      let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-      let dir = create_dir_all_nofollow(parent, true)?;
+      let file_name = path.file_name().ok_or_else(bad)?;
+      let file_name_str = file_name.to_str().ok_or_else(bad)?.to_owned();
+      let dir = create_dir_all_nofollow(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")), true)?;
       let mut state = Self { dir, file_name: file_name.to_os_string(), file_name_str, file: None, size: 0, day: None, last_archive_day: None, seq: 0, archives: None };
       state.open_in_dir(None)?;
       Ok(state)
@@ -281,45 +281,36 @@ mod file {
         opts,
         &self.last_error,
         move |state, dirty, msg, bytes| {
-          let rec_len = bytes.len() as u64;
-          let (rotate, msg_day) = match rotation {
-            RotationPolicy::None => (false, 0),
-            RotationPolicy::Daily => {
-              let d = msg.ts / DAY_MS;
-              (state.day_crossed(d), d)
+          (|| -> io::Result<()> {
+            let (rec_len, cur_size, d) = (bytes.len() as u64, state.size, msg.ts / DAY_MS);
+            let over_size = |l| cur_size > 0 && cur_size.saturating_add(rec_len) > l;
+            let rotate = match rotation {
+              RotationPolicy::None => false,
+              RotationPolicy::Daily => state.day_crossed(d),
+              RotationPolicy::Size(l) => over_size(l),
+              RotationPolicy::DailyOrSize(l) => state.day_crossed(d) || over_size(l),
+            };
+            if rotate {
+              state.rotate(state.day.unwrap_or(d), d)?;
+              *dirty = false;
             }
-            RotationPolicy::Size(l) => {
-              let r = state.size > 0 && state.size.saturating_add(rec_len) > l;
-              (r, if r { msg.ts / DAY_MS } else { 0 })
+            if state.file.is_none() {
+              state.open_in_dir(None)?;
             }
-            RotationPolicy::DailyOrSize(l) => {
-              let d = msg.ts / DAY_MS;
-              (state.day_crossed(d) || (state.size > 0 && state.size.saturating_add(rec_len) > l), d)
+            if let Some(file) = state.file.as_mut() {
+              if let Err(e) = file.write_all(bytes) {
+                let _ = file.flush();
+                return Err(e);
+              }
+              state.size = state.size.saturating_add(rec_len);
+              *dirty = true;
             }
-          };
-          let prune_limit = if rotate {
-            let archive_day = state.day.unwrap_or(msg_day);
-            state.rotate(archive_day, msg_day).map_err(|e| e.to_string())?;
-            *dirty = false;
-            max_files
-          } else {
-            None
-          };
-          if state.file.is_none() {
-            state.open_in_dir(None).map_err(|e| e.to_string())?;
-          }
-          if let Some(file) = state.file.as_mut() {
-            file.write_all(bytes).map_err(|e| {
-              let _ = file.flush();
-              e.to_string()
-            })?;
-            state.size = state.size.saturating_add(rec_len);
-            *dirty = true;
-          }
-          if let Some(limit) = prune_limit {
-            state.prune_cached(limit).map_err(|e| e.to_string())?;
-          }
-          Ok(())
+            if rotate && let Some(limit) = max_files {
+              state.prune_cached(limit)?;
+            }
+            Ok(())
+          })()
+          .map_err(|e| e.to_string())
         },
         |state| state.file.as_mut().map_or(Ok(()), BufWriter::flush),
       )

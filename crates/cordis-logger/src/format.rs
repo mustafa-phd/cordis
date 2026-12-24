@@ -68,31 +68,12 @@ fn push_sanitized(out: &mut impl fmt::Write, input: &str) {
 }
 
 #[cfg(feature = "json")]
-fn escape_bidi(s: &str) -> std::borrow::Cow<'_, str> {
-  if s.is_ascii() || !s.chars().any(is_bidi_char) {
-    return std::borrow::Cow::Borrowed(s);
-  }
-  let mut out = String::with_capacity(s.len() + 8);
-  let mut start = 0;
-  for (i, ch) in s.char_indices().filter(|&(_, c)| is_bidi_char(c)) {
-    out.push_str(&s[start..i]);
-    let _ = fmt::Write::write_fmt(&mut out, format_args!("\\u{{{:04x}}}", ch as u32));
-    start = i + ch.len_utf8();
-  }
-  out.push_str(&s[start..]);
-  std::borrow::Cow::Owned(out)
-}
+struct FlatVal<'a>(&'a LogValue);
 #[cfg(feature = "json")]
-fn ser_bidi_str<S: serde::Serializer>(s: &str, ser: S) -> Result<S::Ok, S::Error> {
-  ser.serialize_str(&escape_bidi(s))
-}
-#[cfg(feature = "json")]
-struct BidiVal<'a>(&'a LogValue);
-#[cfg(feature = "json")]
-impl Serialize for BidiVal<'_> {
+impl Serialize for FlatVal<'_> {
   fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
     match self.0 {
-      LogValue::String(s) => ser_bidi_str(s, ser),
+      LogValue::String(s) => ser.serialize_str(s),
       LogValue::Int(v) => ser.serialize_i64(*v),
       LogValue::Uint(v) => ser.serialize_u64(*v),
       LogValue::Float(v) => ser.serialize_f64(*v),
@@ -102,36 +83,25 @@ impl Serialize for BidiVal<'_> {
   }
 }
 #[cfg(feature = "json")]
-fn ser_bidi_args<S: serde::Serializer>(args: &[LogValue], ser: S) -> Result<S::Ok, S::Error> {
-  use serde::ser::SerializeSeq as _;
-  let mut seq = ser.serialize_seq(Some(args.len()))?;
-  for v in args {
-    seq.serialize_element(&BidiVal(v))?;
-  }
-  seq.end()
+fn ser_flat_args<S: serde::Serializer>(args: &[LogValue], ser: S) -> Result<S::Ok, S::Error> {
+  ser.collect_seq(args.iter().map(FlatVal))
 }
 #[cfg(feature = "json")]
-fn ser_bidi_bindings<S: serde::Serializer>(bindings: &Bindings, ser: S) -> Result<S::Ok, S::Error> {
-  use serde::ser::SerializeMap as _;
-  let mut map = ser.serialize_map(Some(bindings.len()))?;
-  for (k, v) in bindings.iter() {
-    map.serialize_entry(&escape_bidi(k), &BidiVal(v))?;
-  }
-  map.end()
+fn ser_flat_bindings<S: serde::Serializer>(bindings: &Bindings, ser: S) -> Result<S::Ok, S::Error> {
+  ser.collect_map(bindings.iter().map(|(k, v)| (k, FlatVal(v))))
 }
 #[cfg(feature = "json")]
 #[derive(Serialize)]
 struct JsonMessage<'a> {
   sn: u64,
   ts: u64,
-  #[serde(serialize_with = "ser_bidi_str")]
   name: &'a str,
   #[serde(rename = "type")]
   kind: LoggerType,
   level: u8,
-  #[serde(serialize_with = "ser_bidi_args")]
+  #[serde(serialize_with = "ser_flat_args")]
   args: &'a [LogValue],
-  #[serde(serialize_with = "ser_bidi_bindings")]
+  #[serde(serialize_with = "ser_flat_bindings")]
   bindings: &'a Bindings,
 }
 
@@ -232,11 +202,16 @@ impl serde_json::ser::Formatter for C1EscapeFormatter {
     let bytes = fragment.as_bytes();
     let mut start = 0;
     for (i, ch) in fragment.char_indices() {
-      if matches!(ch, '\u{0080}'..='\u{009F}') {
+      let is_c1 = matches!(ch, '\u{0080}'..='\u{009F}');
+      if is_c1 || is_bidi_char(ch) {
         if start < i {
           writer.write_all(&bytes[start..i])?;
         }
-        write!(writer, "\\u00{:02x}", ch as u32)?;
+        if is_c1 {
+          write!(writer, "\\u00{:02x}", ch as u32)?;
+        } else {
+          write!(writer, "\\\\u{{{:04x}}}", ch as u32)?;
+        }
         start = i + ch.len_utf8();
       }
     }

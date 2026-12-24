@@ -1370,4 +1370,83 @@ mod runtime_tests {
     wait_for_alive_tasks(&metrics, baseline, "driver exit after introspection race test").await;
     root.fiber().dispose().await.unwrap();
   }
+
+  #[tokio::test(start_paused = true)]
+  async fn trigger_dedup_jobs_in_ordering_active_count_and_concurrent_disposal() {
+    let root = Context::new();
+    let timer = TimerService;
+
+    // 1. O(1) trigger_queued dedup: duplicate trigger() before driver pops returns false; re-trigger after completion succeeds.
+    let (trig_tx, mut trig_rx) = mpsc::unbounded_channel();
+    let h_trig = timer.every_in(&root, Duration::from_secs(3600), move || {
+      let tx = trig_tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    });
+    assert!(h_trig.trigger(), "first manual trigger must be accepted");
+    assert!(!h_trig.trigger(), "duplicate queued manual trigger must be rejected");
+    recv_tick(&mut trig_rx, "first manual trigger").await;
+    // Yield so complete_repeat_job re-arms callback.
+    tokio::task::yield_now().await;
+    assert!(h_trig.trigger(), "trigger after completion must be accepted again");
+    recv_tick(&mut trig_rx, "second manual trigger").await;
+    h_trig.cancel();
+    assert_eq!(timer.active_count(), 0);
+
+    // 2. jobs_in returns strictly sorted job IDs per fiber and active_count tracks insert/cancel/oneshot accurately.
+    let c1_slot = Arc::new(Mutex::new(None::<Context>));
+    let c2_slot = Arc::new(Mutex::new(None::<Context>));
+    let (c1s, c2s) = (Arc::clone(&c1_slot), Arc::clone(&c2_slot));
+    let f1 = root
+      .inject(cordis_core::Inject::default(), move |ctx| {
+        *c1s.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .unwrap();
+    let f2 = root
+      .inject(cordis_core::Inject::default(), move |ctx| {
+        *c2s.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .unwrap();
+    f1.await_active().await.unwrap();
+    f2.await_active().await.unwrap();
+    let ctx1 = c1_slot.lock().unwrap().clone().unwrap();
+    let ctx2 = c2_slot.lock().unwrap().clone().unwrap();
+
+    let h1a = timer.after_in(&ctx1, Duration::from_secs(60), async {});
+    let h2a = timer.after_in(&ctx2, Duration::from_secs(60), async {});
+    let h1b = timer.every_in(&ctx1, Duration::from_secs(60), || async {});
+    let (shot_tx, mut shot_rx) = mpsc::unbounded_channel();
+    let h1c = timer.after_in(&ctx1, Duration::from_millis(10), async move {
+      let _ = shot_tx.send(());
+    });
+    assert_eq!(timer.active_count(), 4);
+    let f1_ids: Vec<u64> = timer.jobs_in(&ctx1).into_iter().map(|h| h.id()).collect();
+    assert_eq!(f1_ids, vec![h1a.id(), h1b.id(), h1c.id()]);
+    let f2_ids: Vec<u64> = timer.jobs_in(&ctx2).into_iter().map(|h| h.id()).collect();
+    assert_eq!(f2_ids, vec![h2a.id()]);
+
+    tokio::time::advance(Duration::from_millis(10)).await;
+    recv_tick(&mut shot_rx, "oneshot fire").await;
+    assert_eq!(timer.active_count(), 3);
+    assert_eq!(timer.jobs_in(&ctx1).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h1a.id(), h1b.id()]);
+
+    // 3. Disposing fiber 1 evicts all its jobs from jobs_in and decrements active_count accurately.
+    f1.dispose().await.unwrap();
+    assert!(timer.jobs_in(&ctx1).is_empty());
+    assert_eq!(timer.active_count(), 1);
+    assert_eq!(timer.jobs_in(&ctx2).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h2a.id()]);
+
+    // 4. Scheduling on already-disposed fiber returns cancelled handle and never bumps active_count.
+    let h_dead = timer.after_in(&ctx1, Duration::from_millis(5), async {});
+    assert!(h_dead.is_cancelled() && !h_dead.is_active());
+    assert_eq!(timer.active_count(), 1);
+
+    f2.dispose().await.unwrap();
+    assert_eq!(timer.active_count(), 0);
+    assert!(timer.jobs().is_empty());
+    root.fiber().dispose().await.unwrap();
+  }
 }

@@ -1294,3 +1294,74 @@ async fn set_max_scoped_shrink_evicts_excess_and_preserves_invariants() {
   assert!(cache_arc.read().unwrap().ledger().verify().is_ok());
   app.fiber().dispose().await.unwrap();
 }
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn streaming_route_applies_prepared_stream_headers_and_preserves_custom_csp() {
+  use cordis_server::ServerRequestEvent;
+  use cordis_template::mount_template_stream_route;
+
+  use crate::{extract_csp_nonce, inject_stream, start_server_with_templates};
+
+  let (ctx, server, svc) = start_server_with_templates(None).await;
+  let custom_csp = "default-src 'self'; script-src 'strict-dynamic'";
+  ctx
+    .events()
+    .on_cascade_async::<ServerRequestEvent, _>(
+      move |p, next| {
+        Box::pin(async move {
+          if p.req.path() == "/stream-custom-csp" {
+            p.res.set_header("content-security-policy", custom_csp);
+          }
+          next().await
+        })
+      },
+      Default::default(),
+    )
+    .unwrap();
+  svc.register_template("s.cordis", "<main><p>{msg}</p></main>").unwrap();
+  mount_template_stream_route(&ctx, "/stream-default", "s.cordis", |_| props([("msg", "hello".into())])).unwrap();
+  mount_template_stream_route(&ctx, "/stream-custom-csp", "s.cordis", |_| props([("msg", "custom".into())])).unwrap();
+
+  let (st1, h1, b1) = inject_stream(&server, "/stream-default").await;
+  assert_eq!((st1, b1.as_str()), (200, "<main><p>hello</p></main>"));
+  let n1 = extract_csp_nonce(h1.get("content-security-policy").unwrap());
+  assert_eq!(h1.get("content-type"), Some("text/html; charset=utf-8"));
+  assert_eq!(h1.get("x-content-type-options"), Some("nosniff"));
+  assert_eq!(h1.get("cache-control"), Some("no-store"));
+
+  let (_, h2, _) = inject_stream(&server, "/stream-default").await;
+  assert_ne!(n1, extract_csp_nonce(h2.get("content-security-policy").unwrap()), "streaming route CSP nonce must rotate per request");
+
+  let (st_c, h_c, b_c) = inject_stream(&server, "/stream-custom-csp").await;
+  assert_eq!((st_c, b_c.as_str()), (200, "<main><p>custom</p></main>"));
+  assert_eq!(h_c.get("content-security-policy"), Some(custom_csp));
+
+  // Verify PreparedStream with Link preload header synthesis and blocking status/header updates
+  let blocking_doc = cordis_ssr::document(
+    "en",
+    cordis_ssr::h("head"),
+    cordis_ssr::h("body")
+      .child(cordis_ssr::head([cordis_ssr::h("link").attr("rel", "preload").attr("href", "/app.css").attr("as", "style")]))
+      .child(cordis_ssr::blocking(async { cordis_ssr::Html::from("ready") })),
+  );
+  let opts = RenderOptions::default().with_nonce_policy(cordis_ssr::NoncePolicy::Disabled).with_emit_link_headers(true);
+  opts.response.set_status(201);
+  opts.response.insert_header("x-template-mode", "prepared-stream");
+  let prepared = cordis_ssr::prepare_stream_with_options(blocking_doc, opts).await.unwrap();
+  assert!(prepared.link_headers().iter().any(|h| h.contains("</app.css>; rel=preload; as=style")), "expected synthesized Link header, got {:?}", prepared.link_headers());
+  let mut applied_status = None;
+  let applied_headers: std::cell::RefCell<Vec<(String, String)>> = std::cell::RefCell::new(Vec::new());
+  prepared.apply_response_headers(
+    |s| applied_status = Some(s),
+    |k| applied_headers.borrow().iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k)),
+    |k, v| applied_headers.borrow_mut().push((k.to_owned(), v.to_owned())),
+    |k, v| applied_headers.borrow_mut().push((k.to_owned(), v.to_owned())),
+  );
+  assert_eq!(applied_status, Some(201));
+  let applied_headers = applied_headers.into_inner();
+  assert!(applied_headers.iter().any(|(k, v)| k == "x-template-mode" && v == "prepared-stream"));
+  assert!(applied_headers.iter().any(|(k, v)| k == "link" && v.contains("</app.css>; rel=preload; as=style")));
+
+  ctx.fiber().dispose().await.unwrap();
+}

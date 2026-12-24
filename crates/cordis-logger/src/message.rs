@@ -68,18 +68,13 @@ impl Bindings {
     }
     if items.len() > 1 {
       items.sort_by(|a, b| a.0.cmp(&b.0));
-      let mut write = 0;
-      for read in 1..items.len() {
-        if items[write].0 == items[read].0 {
-          items.swap(write, read);
-        } else {
-          write += 1;
-          if write != read {
-            items.swap(write, read);
-          }
+      items.dedup_by(|later, earlier| {
+        let eq = later.0 == earlier.0;
+        if eq {
+          std::mem::swap(earlier, later);
         }
-      }
-      items.truncate(write + 1);
+        eq
+      });
     }
     Self { parent, overlay: items.into_boxed_slice() }
   }
