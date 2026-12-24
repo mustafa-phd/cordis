@@ -53,7 +53,6 @@ macro_rules! impl_from { ($($t:ty => $to:ty: |$v:ident| $e:expr);* $(;)?) => {$(
 impl_from!(
     String => SsrError: |m| SsrError::Deferred(m);
     &str => SsrError: |m| SsrError::Deferred(m.to_owned());
-    postcard::Error => SsrError: |e| SsrError::Codec(e.to_string());
     &'static str => Html: |s| Html::Text(Cow::Borrowed(s));
     String => Html: |s| Html::Text(Cow::Owned(s));
     Cow<'static, str> => Html: |s| Html::Text(s);
@@ -353,7 +352,7 @@ pub fn decode_postcard<T: DeserializeOwned>(b: &[u8], max: usize) -> Result<T, S
   decode_postcard_with_limits(b, max, DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| SsrError::Codec(e.to_string()))
 }
 pub fn encode_island_props<T: Serialize>(props: &T) -> Result<String, SsrError> {
-  Ok(STANDARD.encode(encode_postcard(props)?))
+  Ok(STANDARD.encode(encode_postcard(props).map_err(|e| SsrError::Codec(e.to_string()))?))
 }
 pub fn decode_island_props<T: DeserializeOwned>(encoded: &str) -> Result<T, SsrError> {
   let raw = decode_base64(encoded, DEFAULT_MAX_ISLAND_PROPS_BYTES)?;
