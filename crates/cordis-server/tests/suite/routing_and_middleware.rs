@@ -3825,6 +3825,86 @@ mod middleware_and_security {
   }
 
   #[tokio::test]
+  async fn unboxed_async_pre_handler_and_on_send_hooks() {
+    use cordis_server::{RouteHooks, RouteOptions, async_handler};
+    use std::sync::Mutex;
+
+    let ctx = Context::new();
+    let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+    let trace: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let (t_gpre, t_gon, t_rpre, t_ron, t_h) = (Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace));
+
+    let group = server
+      .group(&ctx, "/unboxed")
+      .pre_handler(move |req, _| {
+        let t = Arc::clone(&t_gpre);
+        async move {
+          t.lock().unwrap().push("group_pre".into());
+          if req.header("x-block").as_deref() == Some("1") {
+            return Ok(Some(HttpResponseData::text(403, "blocked")));
+          }
+          Ok(None)
+        }
+      })
+      .on_send(move |_, res| {
+        let t = Arc::clone(&t_gon);
+        async move {
+          res.set_header("x-group-on-send", "yes");
+          t.lock().unwrap().push("group_on_send".into());
+          Ok(())
+        }
+      });
+
+    let route_hooks = RouteHooks::new()
+      .pre_handler(move |_, _| {
+        let t = Arc::clone(&t_rpre);
+        async move {
+          t.lock().unwrap().push("route_pre".into());
+          Ok(None)
+        }
+      })
+      .on_send(move |_, res| {
+        let t = Arc::clone(&t_ron);
+        async move {
+          res.set_header("x-route-on-send", "yes");
+          t.lock().unwrap().push("route_on_send".into());
+          Ok(())
+        }
+      });
+
+    group
+      .register_http_with_hooks(
+        "GET",
+        "/ping",
+        async_handler(move |_, res| {
+          let t = Arc::clone(&t_h);
+          async move {
+            t.lock().unwrap().push("handler".into());
+            res.text("pong");
+            Ok(())
+          }
+        }),
+        RouteOptions::new(),
+        route_hooks,
+      )
+      .unwrap();
+
+    let (st, hdrs, body) = inject_req(&server, "GET", "/unboxed/ping", &[], b"").await;
+    assert_eq!((st, body.as_slice()), (200, b"pong".as_slice()));
+    assert_eq!(hdrs.get("x-group-on-send").as_deref(), Some("yes"));
+    assert_eq!(hdrs.get("x-route-on-send").as_deref(), Some("yes"));
+    assert_eq!(*trace.lock().unwrap(), vec!["group_pre", "route_pre", "handler", "group_on_send", "route_on_send"]);
+
+    trace.lock().unwrap().clear();
+    let (st2, hdrs2, body2) = inject_req(&server, "GET", "/unboxed/ping", &[("x-block", "1")], b"").await;
+    assert_eq!((st2, body2.as_slice()), (403, b"blocked".as_slice()));
+    assert_eq!(hdrs2.get("x-group-on-send").as_deref(), Some("yes"));
+    assert_eq!(*trace.lock().unwrap(), vec!["group_pre", "group_on_send", "route_on_send"]);
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
   async fn async_route_hooks_plain_closures_ordering_short_circuit_and_errors() {
     use cordis_server::ServerError;
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -2785,7 +2785,7 @@ impl Entry {
 pub struct TemplateCache {
   artifacts: HashMap<Blake3Hash, Artifact>,
   evict_queue: VecDeque<(TemplateId, u64)>,
-  unbound_queue: VecDeque<TemplateId>,
+  unbound_queue: VecDeque<(TemplateId, u64)>,
   bound_paths: usize,
   max_artifacts: usize,
   path_to_id: HashMap<Arc<Path>, TemplateId>,
@@ -2855,6 +2855,22 @@ impl TemplateCache {
     self.evict_paths_to(self.max_artifacts);
     self.prune_unbound_to(self.max_unbound());
   }
+  fn enqueue_unbound(&mut self, id: TemplateId) {
+    let g = self.next_seq;
+    self.next_seq += 1;
+    if let Some(e) = self.entries.get_mut(&id) {
+      e.path_gen = g;
+      self.unbound_queue.push_back((id, g));
+    }
+  }
+  fn finish_unbound(&mut self, id: TemplateId) -> bool {
+    self.prune_if_orphan(id);
+    if !self.entries.contains_key(&id) {
+      return false;
+    }
+    self.enqueue_unbound(id);
+    true
+  }
   fn prune_unbound_entry(&mut self, tid: TemplateId) {
     let Some(rdeps) = self.entries.get_mut(&tid).filter(|e| e.hash.is_none()).map(|e| std::mem::take(&mut e.rdeps)) else {
       return;
@@ -2869,11 +2885,13 @@ impl TemplateCache {
   }
   fn prune_unbound_to(&mut self, target: usize) {
     while self.entries.len().saturating_sub(self.bound_paths) > target {
-      let Some(tid) = self.unbound_queue.pop_front() else { break };
-      self.prune_unbound_entry(tid);
+      let Some((tid, g)) = self.unbound_queue.pop_front() else { break };
+      if self.entries.get(&tid).is_some_and(|e| e.hash.is_none() && e.path_gen == g) {
+        self.prune_unbound_entry(tid);
+      }
     }
     if self.unbound_queue.len() > target.saturating_mul(2).saturating_add(64) {
-      self.unbound_queue.retain(|tid| self.entries.get(tid).is_some_and(|e| e.hash.is_none()));
+      self.unbound_queue.retain(|(tid, pg)| self.entries.get(tid).is_some_and(|e| e.hash.is_none() && e.path_gen == *pg));
     }
   }
   pub fn max_artifacts(&self) -> usize {
@@ -2995,11 +3013,7 @@ impl TemplateCache {
         self.bound_paths -= 1;
         self.release_ref(tid, h);
         self.set_dependencies_inner(tid, HashSet::new());
-        self.prune_if_orphan(tid);
-        if self.entries.contains_key(&tid) {
-          self.unbound_queue.push_back(tid);
-          queued_unbound = true;
-        }
+        queued_unbound |= self.finish_unbound(tid);
         detached.push(tid);
         detached_paths.push(path);
       }
@@ -3040,8 +3054,7 @@ impl TemplateCache {
       self.release_ref(id, p);
     }
     self.artifacts.entry(hash).or_insert_with(|| Artifact { tpl: Arc::clone(tpl), ids: HashSet::new() }).ids.insert(id);
-    let interned_deps: Vec<TemplateId> = tpl.imports.iter().filter_map(|i| resolve_rel(path, &i.path)).map(|p| self.intern_path_bounded(p)).filter(|&d| d != id).collect();
-    let deps = interned_deps.into_iter().filter(|d| self.entries.contains_key(d)).collect();
+    let deps: HashSet<TemplateId> = tpl.imports.iter().filter_map(|i| resolve_rel(path, &i.path)).map(|p| self.intern_path_bounded(p)).collect();
     self.set_dependencies_inner(id, deps);
     let affected = self.reverse_dependents_many([id]);
     self.invalidate_resolved(&affected);
@@ -3081,7 +3094,7 @@ impl TemplateCache {
     }
     self.prune_unbound_to(self.max_unbound().saturating_sub(1));
     let id = self.intern_path_raw(pb);
-    self.unbound_queue.push_back(id);
+    self.enqueue_unbound(id);
     id
   }
   pub fn intern_path(&mut self, path: impl AsRef<Path>) -> TemplateId {
@@ -3131,7 +3144,13 @@ impl TemplateCache {
     to_release.into_iter().for_each(|(id, h)| self.release_ref(id, h));
     self.invalidate_resolved(evicted);
     evicted.iter().for_each(|&id| self.set_dependencies_inner(id, HashSet::new()));
-    evicted.iter().for_each(|&id| self.prune_if_orphan(id));
+    let mut queued_unbound = false;
+    for &id in evicted {
+      queued_unbound |= self.finish_unbound(id);
+    }
+    if queued_unbound {
+      self.prune_unbound_to(self.max_unbound());
+    }
   }
   pub fn invalidate(&mut self, root: TemplateId) -> Vec<TemplateId> {
     self.evict_root_ids(vec![root])

@@ -2440,3 +2440,61 @@ async fn template_watcher_percent_decodes_virtual_urls_and_prioritizes_root_over
   }
   sub_w.dispose();
 }
+
+#[test]
+fn unbound_queue_generation_tracking_preserves_fifo_order_and_bounds_under_churn() {
+  let mut cache = TemplateCache::new();
+  cache.set_max_artifacts(2);
+  let max_unbound = cache.max_artifacts() * 2;
+
+  // Parent imports Child (which starts unbound at the front of unbound_queue).
+  cache.compile_and_insert("pages/parent.cordis", "---\nimport Child from \"./child.cordis\";\n---\n<Child />").unwrap();
+  cache.intern_path("ghost/g0.cordis");
+  cache.intern_path("ghost/g1.cordis");
+  cache.intern_path("ghost/g2.cordis");
+  assert_eq!(cache.entry_count(), 1 + max_unbound);
+
+  // Bind Child, touch Parent so Parent survives CLOCK, then insert Filler to evict Child back to unbound.
+  // Child still has Parent in rdeps, so Child is re-enqueued at the tail of unbound_queue with a fresh generation.
+  cache.compile_and_insert("pages/child.cordis", "<p>v1</p>").unwrap();
+  assert!(cache.get_by_path("pages/parent.cordis").is_some());
+  cache.compile_and_insert("pages/filler.cordis", "<p>filler</p>").unwrap();
+  assert!(cache.get_by_path("pages/child.cordis").is_none());
+  assert!(cache.get_by_path("pages/parent.cordis").is_some());
+
+  // Interning one more unbound path must skip the stale Child slot and prune the oldest live unbound entry (g0),
+  // preserving Child's reverse-dependency edge to Parent.
+  cache.intern_path("ghost/g3.cordis");
+  assert!(cache.entry_count() <= 2 + max_unbound);
+  let invalidated = cache.invalidate_path("pages/child.cordis");
+  assert!(!invalidated.is_empty(), "Child should have survived FIFO pruning and kept Parent as a reverse dependent");
+  assert!(cache.get_by_path("pages/parent.cordis").is_none(), "invalidating Child must still invalidate Parent");
+
+  // Repeatedly binding and evicting a depended-on entry must stay bounded and amortized O(1) without retaining duplicates.
+  cache.compile_and_insert("pages/parent.cordis", "---\nimport Child from \"./child.cordis\";\n---\n<Child />").unwrap();
+  for i in 0..300 {
+    assert!(cache.get_by_path("pages/parent.cordis").is_some());
+    cache.compile_and_insert("pages/child.cordis", &format!("<p>c-{i}</p>")).unwrap();
+    assert!(cache.get_by_path("pages/parent.cordis").is_some());
+    cache.compile_and_insert(format!("pages/fill_{i}.cordis"), &format!("<p>f-{i}</p>")).unwrap();
+    assert!(cache.get_by_path("pages/child.cordis").is_none());
+    assert!(cache.entry_count() <= 2 + max_unbound, "entry_count exceeded cap during churn: {}", cache.entry_count());
+  }
+}
+
+#[test]
+fn cyclic_reload_source_tracks_surviving_unbound_entries_within_bounds() {
+  let mut cache = TemplateCache::new();
+  cache.set_max_artifacts(2);
+  let max_unbound = cache.max_artifacts() * 2;
+
+  for round in 0..20 {
+    let a_src = format!("---\nimport B from \"./b_{round}.cordis\";\n---\n<p>a-{round}</p>");
+    let b_src = format!("---\nimport A from \"./a.cordis\";\n---\n<p>b-{round}</p>");
+    cache.compile_and_insert("cycle/a.cordis", &a_src).unwrap();
+    cache.compile_and_insert(format!("cycle/b_{round}.cordis"), &b_src).unwrap();
+    let (_, affected) = cache.reload_source("cycle/a.cordis", &format!("{a_src}\n<!-- reloaded {round} -->")).unwrap();
+    assert!(affected.len() >= 2, "reloading A in cycle should invalidate B");
+    assert!(cache.entry_count() <= 2 + max_unbound, "cyclic reload leaked unbound entries: {}", cache.entry_count());
+  }
+}

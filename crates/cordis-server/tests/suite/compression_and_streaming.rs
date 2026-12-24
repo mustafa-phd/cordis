@@ -1245,7 +1245,7 @@ struct StreamDropGuard {
 impl Drop for StreamDropGuard {
   fn drop(&mut self) {
     self.dropped.store(true, Ordering::Release);
-    self.notify.notify_waiters();
+    self.notify.notify_one();
   }
 }
 
@@ -2558,6 +2558,152 @@ mod static_files {
     assert_eq!((strong_vs_weak_ir.status, strong_vs_weak_ir.header("content-range"), strong_vs_weak_ir.body.as_slice()), (200, None, &b"0123456789"[..]));
 
     app.dispose().await;
+  }
+
+  #[tokio::test]
+  async fn static_files_modified_between_stat_and_read_preserves_framing() {
+    use cordis_fs::{BoxFuture, Capabilities, FsProvider, FsResult, OpContext, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps};
+    use cordis_server::{BodyLimit, FinalizedBody, Headers, Request};
+    use futures_util::StreamExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use url::Url;
+
+    enum MutationMode {
+      RewriteBeforeRead(Vec<u8>),
+      StreamChunks(Vec<Vec<u8>>),
+    }
+    struct MutatingFs {
+      inner: LocalFs,
+      target: PathBuf,
+      mode: MutationMode,
+      fired: Arc<AtomicBool>,
+    }
+    impl FsProvider for MutatingFs {
+      fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+      }
+      fn supported_ops(&self) -> SupportedOps {
+        self.inner.supported_ops()
+      }
+      fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
+        match &self.mode {
+          MutationMode::RewriteBeforeRead(new_bytes) => {
+            if !self.fired.swap(true, Ordering::SeqCst) {
+              std::fs::write(&self.target, new_bytes).expect("mutate target file");
+            }
+            self.inner.read(url, opts, ctx)
+          }
+          MutationMode::StreamChunks(chunks) => {
+            let chunks = chunks.clone();
+            Box::pin(async move { Ok(ReadResult { stream: Box::pin(futures_util::stream::iter(chunks.into_iter().map(Ok))), version: None }) })
+          }
+        }
+      }
+      fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
+        self.inner.stat(url, follow, ctx)
+      }
+      fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
+        self.inner.realpath(url, ctx)
+      }
+      fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
+        self.inner.resolve_and_stat(url, follow, ctx)
+      }
+      fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
+        self.inner.resolve_and_stat_batch(urls, opts, ctx)
+      }
+    }
+
+    async fn read_one_http_response(stream: &mut tokio::net::TcpStream) -> (u16, usize, Vec<u8>) {
+      let mut buf = Vec::new();
+      let mut tmp = [0u8; 4096];
+      let head_end = loop {
+        let n = stream.read(&mut tmp).await.expect("read response head");
+        assert!(n > 0, "unexpected EOF reading headers");
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+          break pos;
+        }
+      };
+      let head = std::str::from_utf8(&buf[..head_end]).expect("utf8 head");
+      let mut lines = head.split("\r\n");
+      let status: u16 = lines.next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+      let cl: usize = lines.find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse().ok())).expect("content-length header");
+      let mut body = buf[head_end + 4..].to_vec();
+      while body.len() < cl {
+        let n = stream.read(&mut tmp).await.expect("read response body");
+        assert!(n > 0, "unexpected EOF after {} of {cl} bytes", body.len());
+        body.extend_from_slice(&tmp[..n]);
+      }
+      assert_eq!(body.len(), cl, "extra bytes bled past Content-Length");
+      (status, cl, body)
+    }
+
+    // 1 & 2: Small inline file shrunk or grown between stat and read -> retries and preserves keep-alive framing.
+    for (name, initial, mutated) in [("shrunk", b"01234567890123456789".to_vec(), b"short".to_vec()), ("grown", b"small".to_vec(), b"grown-content-much-longer-1234".to_vec())] {
+      let dir = crate::common::TempDirGuard::new(&format!("cordis-static-inline-{name}"));
+      crate::common::write_files(dir.path(), &[("target.txt", &initial), ("stable.txt", b"keep-alive-ok")]);
+      let provider =
+        Arc::new(MutatingFs { inner: LocalFs::new(), target: dir.path().join("target.txt"), mode: MutationMode::RewriteBeforeRead(mutated.clone()), fired: Arc::new(AtomicBool::new(false)) });
+      let (ctx, server, _m) = crate::common::mount_static(dir.path(), provider, no_comp(), |c| c.fallthrough = false).await;
+
+      let port = server.port();
+      let mut tcp = crate::common::connect_loopback(port).await;
+      let req1 = format!("GET /target.txt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n");
+      tcp.write_all(req1.as_bytes()).await.unwrap();
+      let (st1, cl1, body1) = read_one_http_response(&mut tcp).await;
+      assert_eq!((st1, cl1, body1), (200, mutated.len(), mutated), "inline {name} must match Content-Length");
+
+      let req2 = format!("GET /stable.txt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+      tcp.write_all(req2.as_bytes()).await.unwrap();
+      let (st2, cl2, body2) = read_one_http_response(&mut tcp).await;
+      assert_eq!((st2, cl2, body2.as_slice()), (200, 13, b"keep-alive-ok".as_slice()), "keep-alive after {name} must remain intact");
+      ctx.fiber().dispose().await.unwrap();
+    }
+
+    // 3 & 4: Large streamed file (> 64 KiB) shrunk or grown mid-transfer -> stream aborts with error and never leaks mismatched bytes.
+    for (name, second_chunk_len) in [("stream-shrunk", 50 * 1024usize), ("stream-grown", 250 * 1024usize)] {
+      let initial = vec![b'S'; 300 * 1024];
+      let chunks = vec![vec![b'S'; 100 * 1024], vec![b'M'; second_chunk_len]];
+      let dir = crate::common::TempDirGuard::new(&format!("cordis-static-{name}"));
+      crate::common::write_files(dir.path(), &[("large.bin", &initial)]);
+      let provider = Arc::new(MutatingFs { inner: LocalFs::new(), target: dir.path().join("large.bin"), mode: MutationMode::StreamChunks(chunks.clone()), fired: Arc::new(AtomicBool::new(false)) });
+      let (ctx, server, _m) = crate::common::mount_static(dir.path(), provider, no_comp(), |c| c.fallthrough = false).await;
+
+      // inject() stream must yield an error and never emit more than declared content_length bytes.
+      let resp = server.inject(Request::new("GET", "/large.bin", Headers::new(), None, BodyLimit::default())).await;
+      assert_eq!(resp.status, 200);
+      let FinalizedBody::Stream { mut stream, content_length } = resp.body else { panic!("expected streamed body for {name}") };
+      assert_eq!(content_length, Some(initial.len() as u64));
+      let s = stream.get_mut().unwrap();
+      let (mut total, mut saw_err) = (0usize, false);
+      while let Some(item) = s.next().await {
+        match item {
+          Ok(chunk) => total += chunk.len(),
+          Err(_) => {
+            saw_err = true;
+            break;
+          }
+        }
+      }
+      assert!(saw_err, "{name}: expected stream error on mid-transfer size change");
+      assert!(total <= initial.len(), "{name}: emitted {total} > declared {}", initial.len());
+
+      // Verify over real TCP keep-alive that server closes connection rather than emitting extra bytes.
+      let port = server.port();
+      let mut tcp = crate::common::connect_loopback(port).await;
+      let wire = format!("GET /large.bin HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n");
+      tcp.write_all(wire.as_bytes()).await.unwrap();
+      let mut raw = Vec::new();
+      let _ = tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut raw)).await.expect("server must abort connection on stream error");
+      let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("response head present");
+      let wire_body = &raw[head_end + 4..];
+      assert!(wire_body.len() < initial.len(), "{name}: wire body ({}) must be aborted short of declared Content-Length ({})", wire_body.len(), initial.len());
+
+      ctx.fiber().dispose().await.unwrap();
+    }
   }
 
   #[tokio::test]

@@ -5,11 +5,11 @@ use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Either, ready};
 use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId, type_name};
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::panic::AssertUnwindSafe;
@@ -26,7 +26,7 @@ type Deadline = Option<(Duration, tokio::time::Instant)>;
 type AsyncNext<O> = Arc<dyn Fn() -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
 type TypedSync<P, O> = Arc<dyn Fn(&P) -> Result<O, CoreError> + Send + Sync>;
 type TypedAsyncCascade<P, O> = Arc<dyn Fn(Arc<P>, AsyncNext<O>) -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
-type ErasedSync = Arc<dyn Fn(&dyn Any) -> Result<(), CoreError> + Send + Sync>;
+type ErasedSyncBox = Box<dyn Fn(&dyn Any) -> Result<(), CoreError> + Send + Sync>;
 type ExecutorFn = Arc<dyn Fn(Context, AnyArc) -> BoxFuture<'static, Result<EffectOutput, CoreError>> + Send + Sync>;
 type UpdateHookFn = Arc<dyn Fn(Arc<Mutex<AnyArc>>, AsyncNext<()>) -> BoxFuture<'static, Result<(), CoreError>> + Send + Sync>;
 
@@ -134,6 +134,120 @@ impl Hasher for FxHasher {
 }
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
+#[inline]
+fn fx_hash<Q: ?Sized + Hash>(key: &Q) -> u64 {
+  let mut h = FxHasher::default();
+  key.hash(&mut h);
+  h.finish()
+}
+
+#[derive(Clone)]
+enum PNode<K, V> {
+  Leaf(u64, K, V),
+  Collision(u64, Vec<(K, V)>),
+  Branch { bitmap: u32, children: Vec<Arc<PNode<K, V>>> },
+}
+impl<K: Eq + Clone, V: Clone> PNode<K, V> {
+  fn pair(shift: u32, h1: u64, n1: Arc<Self>, h2: u64, n2: Arc<Self>) -> Self {
+    let i1 = (h1 >> shift) & 31;
+    let i2 = (h2 >> shift) & 31;
+    let b1 = 1u32 << i1;
+    let b2 = 1u32 << i2;
+    if i1 == i2 {
+      Self::Branch { bitmap: b1, children: vec![Arc::new(Self::pair(shift + 5, h1, n1, h2, n2))] }
+    } else if i1 < i2 {
+      Self::Branch { bitmap: b1 | b2, children: vec![n1, n2] }
+    } else {
+      Self::Branch { bitmap: b1 | b2, children: vec![n2, n1] }
+    }
+  }
+  fn insert(node: &mut Arc<Self>, shift: u32, hash: u64, key: K, val: V) {
+    match Arc::make_mut(node) {
+      Self::Leaf(h, k, v) if *h == hash && *k == key => *v = val,
+      Self::Leaf(h, _, _) if *h == hash => {
+        let old = Arc::clone(node);
+        if let Self::Leaf(oh, ok, ov) = (*old).clone() {
+          *node = Arc::new(Self::Collision(oh, vec![(ok, ov), (key, val)]));
+        }
+      }
+      Self::Leaf(h, _, _) => {
+        let oh = *h;
+        let old = Arc::clone(node);
+        *node = Arc::new(Self::pair(shift, oh, old, hash, Arc::new(Self::Leaf(hash, key, val))));
+      }
+      Self::Collision(h, entries) if *h == hash => {
+        if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| *k == key) {
+          *existing = val;
+        } else {
+          entries.push((key, val));
+        }
+      }
+      Self::Collision(h, _) => {
+        let oh = *h;
+        let old = Arc::clone(node);
+        *node = Arc::new(Self::pair(shift, oh, old, hash, Arc::new(Self::Leaf(hash, key, val))));
+      }
+      Self::Branch { bitmap, children } => {
+        let bit = 1u32 << ((hash >> shift) & 31);
+        let idx = (*bitmap & (bit - 1)).count_ones() as usize;
+        if (*bitmap & bit) == 0 {
+          *bitmap |= bit;
+          children.insert(idx, Arc::new(Self::Leaf(hash, key, val)));
+        } else {
+          Self::insert(&mut children[idx], shift + 5, hash, key, val);
+        }
+      }
+    }
+  }
+}
+
+#[derive(Clone)]
+struct PMap<K, V>(Option<Arc<PNode<K, V>>>);
+impl<K, V> Default for PMap<K, V> {
+  fn default() -> Self {
+    Self(None)
+  }
+}
+impl<K: Eq + Hash + Clone, V: Clone> PMap<K, V> {
+  #[inline]
+  fn is_empty(&self) -> bool {
+    self.0.is_none()
+  }
+  #[inline]
+  fn get<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> Option<&V>
+  where
+    K: Borrow<Q>,
+  {
+    let mut node = self.0.as_deref()?;
+    let hash = fx_hash(key);
+    let mut shift = 0u32;
+    loop {
+      match node {
+        PNode::Leaf(h, k, v) => return (*h == hash && k.borrow() == key).then_some(v),
+        PNode::Collision(h, entries) => {
+          return (*h == hash).then(|| entries.iter().find(|(k, _)| k.borrow() == key).map(|(_, v)| v)).flatten();
+        }
+        PNode::Branch { bitmap, children } => {
+          let bit = 1u32 << ((hash >> shift) & 31);
+          if (*bitmap & bit) == 0 {
+            return None;
+          }
+          let idx = (*bitmap & (bit - 1)).count_ones() as usize;
+          node = &children[idx];
+          shift += 5;
+        }
+      }
+    }
+  }
+  fn insert(&mut self, key: K, val: V) {
+    let hash = fx_hash(&key);
+    match &mut self.0 {
+      Some(root) => PNode::insert(root, 0, hash, key, val),
+      None => self.0 = Some(Arc::new(PNode::Leaf(hash, key, val))),
+    }
+  }
+}
+
 struct RealmMap<V>(FxMap<RealmId, FxMap<Arc<str>, V>>);
 impl<V> Default for RealmMap<V> {
   fn default() -> Self {
@@ -213,6 +327,11 @@ impl EventOptions {
   }
 }
 
+enum HookHandler {
+  Sync { emit: ErasedSyncBox, bail: Option<Box<dyn Any + Send + Sync>> },
+  Cascade(Box<dyn Any + Send + Sync>),
+}
+
 struct HookEntry {
   slot: OnceLock<(Arc<str>, Key)>,
   disposable: OnceLock<Weak<EffectEntry>>,
@@ -223,8 +342,7 @@ struct HookEntry {
   payload_ty: TypeId,
   payload_name: &'static str,
   output_name: &'static str,
-  erased_sync: Option<ErasedSync>,
-  typed: AnyArc,
+  handler: HookHandler,
 }
 impl HookEntry {
   fwd! {
@@ -234,7 +352,7 @@ impl HookEntry {
 }
 
 fn mismatch_err<E: EventKey>(h: &HookEntry, is_cascade: bool, role: &str) -> CoreError {
-  let actual_cascade = h.erased_sync.is_none();
+  let actual_cascade = matches!(h.handler, HookHandler::Cascade(_));
   if actual_cascade != is_cascade {
     CoreError::custom(format!("event \"{}\" has incompatible {} listener", E::NAME, if actual_cascade { "cascade" } else { "sync" }))
   } else if h.payload_ty != TypeId::of::<E::Payload>() {
@@ -292,8 +410,8 @@ impl EventBus {
     fn count(&self, name: &str) -> usize => if self.total_hooks.load(Ordering::Acquire) == 0 { 0 } else { lock(&self.buckets).get(name).map_or(0, Chain::len) };
     fn cleanup_once(&self, fired: &[&HookEntry]) => for h in fired { if let Some((n, k)) = h.slot.get() { self.remove(n, *k); }; if let Some(d) = h.disposable.get().and_then(Weak::upgrade) { let _ = d.dispose_sync_only(); } };
     fn insert(&self, name: &str, entry: Arc<HookEntry>, prepend: bool) -> (Arc<str>, Key) => { let mut map = lock(&self.buckets); let k = map.get_key_value(name).map(|(k, _)| Arc::clone(k)).unwrap_or_else(|| Arc::from(name)); let c = map.entry(Arc::clone(&k)).or_default(); let ekey = if prepend { c.push_front(Arc::clone(&entry)) } else { c.push_back(Arc::clone(&entry)) }; let _ = entry.slot.set((Arc::clone(&k), ekey)); self.epoch.fetch_add(1, Ordering::AcqRel); self.total_hooks.fetch_add(1, Ordering::Release); (k, ekey) };
-    fn remove(&self, name: &str, key: Key) => { let dropped = { let mut map = lock(&self.buckets); let (Some(chain), mut old) = (map.get_mut(name), Vec::new()) else { return }; let Some(removed) = chain.remove(key) else { return }; let _ = chain.is_empty().then(|| map.remove(name)); self.epoch.fetch_add(1, Ordering::AcqRel); self.total_hooks.fetch_sub(1, Ordering::Release); let _ = self.has_cached.load(Ordering::Acquire).then(|| self.stripes.iter().for_each(|s| old.extend(write(&s.0).map.remove(name).flatten()))); (removed, old) }; drop(dropped); };
-    fn emit_in_scope[E: EventKey<Mode = SyncMode>](&self, scope: &Scope, payload: &E::Payload) -> Result<(), AggregateError> => { let Some(entries) = self.snapshot(E::NAME) else { return Ok(()) }; let (mut errors, mut fired) = (Vec::new(), Vec::new()); for h in entries.iter().filter(|h| h.claim(&mut fired, scope)) { let res = if let Some(f) = h.typed.downcast_ref::<TypedSync<E::Payload, E::Output>>() { f(payload).map(|_| ()) } else if let Some(f) = &h.erased_sync && h.payload_ty == TypeId::of::<E::Payload>() { f(payload) } else { Err(mismatch_err::<E>(h, false, "output")) }; if let Err(err) = res { errors.push(err.to_string()); } } let _ = (!fired.is_empty()).then(|| self.cleanup_once(&fired)); if errors.is_empty() { Ok(()) } else { Err(AggregateError::new(E::NAME, errors)) } };
+    fn remove(&self, name: &str, key: Key) => { let (removed, clear_stripes) = { let mut map = lock(&self.buckets); let Some(chain) = map.get_mut(name) else { return }; let Some(removed) = chain.remove(key) else { return }; let _ = chain.is_empty().then(|| map.remove(name)); self.epoch.fetch_add(1, Ordering::AcqRel); let prev = self.total_hooks.fetch_sub(1, Ordering::AcqRel); (removed, prev == 1) }; drop(removed); if clear_stripes && self.has_cached.swap(false, Ordering::AcqRel) { let mut old = Vec::new(); for s in &self.stripes { let mut g = write(&s.0); if self.total_hooks.load(Ordering::Acquire) == 0 { old.extend(g.map.drain().filter_map(|(_, v)| v)); } } drop(old); } };
+    fn emit_in_scope[E: EventKey<Mode = SyncMode>](&self, scope: &Scope, payload: &E::Payload) -> Result<(), AggregateError> => { let Some(entries) = self.snapshot(E::NAME) else { return Ok(()) }; let (mut errors, mut fired) = (Vec::new(), Vec::new()); for h in entries.iter().filter(|h| h.claim(&mut fired, scope)) { let res = match &h.handler { HookHandler::Sync { emit, .. } if h.payload_ty == TypeId::of::<E::Payload>() => emit(payload), _ => Err(mismatch_err::<E>(h, false, "output")) }; if let Err(err) = res { errors.push(err.to_string()); } } let _ = (!fired.is_empty()).then(|| self.cleanup_once(&fired)); if errors.is_empty() { Ok(()) } else { Err(AggregateError::new(E::NAME, errors)) } };
   }
   fn snapshot(&self, name: &str) -> Option<HookSnap> {
     let ep = self.total_hooks.load(Ordering::Acquire).ne(&0).then(|| self.epoch.load(Ordering::Acquire))?;
@@ -348,12 +466,12 @@ impl EventEmitter {
     pub fn listener_count_of[E: EventKey](&self) -> usize => self.bus.count(E::NAME);
     pub fn on[E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static](&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> => self.reg_sync::<E, F>(l, o, false);
     pub fn once[E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static](&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> => self.reg_sync::<E, F>(l, o, true);
-    pub fn on_cascade_async[E: EventKey<Mode = AsyncCascadeMode>, F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync + 'static](&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> => self.register::<E>(None, Arc::new(Arc::new(move |p, next| catch_async_call(E::NAME, || l(p, next))) as TypedAsyncCascade<E::Payload, E::Output>), o, false);
+    pub fn on_cascade_async[E: EventKey<Mode = AsyncCascadeMode>, F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync + 'static](&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> => self.register::<E>(HookHandler::Cascade(Box::new(Arc::new(move |p, next| catch_async_call(E::NAME, || l(p, next))) as TypedAsyncCascade<E::Payload, E::Output>)), o, false);
     pub fn emit[E: EventKey<Mode = SyncMode>](&self, payload: &E::Payload) -> Result<(), AggregateError> => self.bus.emit_in_scope::<E>(&self.ctx.inner.scope, payload);
     pub fn emit_with[E: EventKey<Mode = SyncMode>](&self, src: &Context, payload: &E::Payload) -> Result<(), CoreError> => if Arc::ptr_eq(&self.ctx.inner.root, &src.inner.root) { self.bus.emit_in_scope::<E>(&src.inner.scope, payload).map_err(CoreError::from) } else { Err(CoreError::custom("cannot emit event with source context from a different root")) };
-    fn reg_sync[E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static](&self, l: F, o: EventOptions, once: bool) -> Result<Disposable, CoreError> => { let typed: TypedSync<E::Payload, E::Output> = Arc::new(move |p| catch_sync(E::NAME, || l(p))); let t2 = Arc::clone(&typed); let erased: ErasedSync = Arc::new(move |p: &dyn Any| t2(p.downcast_ref::<E::Payload>().ok_or_else(|| CoreError::custom(format!("event \"{}\" payload type mismatch", E::NAME)))?).map(|_| ())); self.register::<E>(Some(erased), Arc::new(typed), o, once) };
-    pub fn bail[E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static](&self, payload: &E::Payload) -> Result<Option<R>, CoreError> => { let Some(entries) = self.bus.snapshot(E::NAME) else { return Ok(None) }; let (mut fired, mut out) = (Vec::new(), Ok(None)); for h in entries.iter().filter(|h| h.claim(&mut fired, &self.ctx.inner.scope)) { match h.typed.downcast_ref::<TypedSync<E::Payload, Option<R>>>() { Some(f) => match f(payload) { Ok(None) => continue, res => { out = res; break; } } None => { out = Err(mismatch_err::<E>(h, false, "bail output")); break; } } } let _ = (!fired.is_empty()).then(|| self.bus.cleanup_once(&fired)); out };
-    fn register[E: EventKey](&self, erased_sync: Option<ErasedSync>, typed: AnyArc, options: EventOptions, once: bool) -> Result<Disposable, CoreError> => { let (owner, bus) = (self.ctx.clone(), Arc::clone(&self.bus)); let entry = Arc::new(HookEntry { slot: OnceLock::new(), disposable: OnceLock::new(), scope: owner.scope(), global: options.global, once, alive: AtomicBool::new(true), payload_ty: TypeId::of::<E::Payload>(), payload_name: type_name::<E::Payload>(), output_name: type_name::<E::Output>(), erased_sync, typed }); let (entry_d, bus_d) = (Arc::clone(&entry), Arc::clone(&bus)); let disp = owner.fiber().effect_in_context(&owner, move || { Ok(EffectOutput::sync(move || { let _ = entry_d.alive.swap(false, Ordering::SeqCst).then(|| { if let Some((name, key)) = entry_d.slot.get() { bus_d.remove(name, *key); } }); Ok(()) })) }, Some(E::NAME))?; let _ = entry.disposable.set(Arc::downgrade(&disp.entry)); if entry.alive.load(Ordering::Acquire) { let (name, key) = bus.insert(E::NAME, Arc::clone(&entry), options.prepend); std::sync::atomic::fence(Ordering::SeqCst); if !entry.alive.load(Ordering::Acquire) { bus.remove(&name, key); } } Ok(disp) };
+    fn reg_sync[E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static](&self, l: F, o: EventOptions, once: bool) -> Result<Disposable, CoreError> => { let handler = if TypeId::of::<E::Output>() == TypeId::of::<()>() { HookHandler::Sync { emit: Box::new(move |p: &dyn Any| { let p = p.downcast_ref::<E::Payload>().ok_or_else(|| CoreError::custom(format!("event \"{}\" payload type mismatch", E::NAME)))?; catch_sync(E::NAME, || l(p)).map(|_| ()) }), bail: None } } else { let typed: TypedSync<E::Payload, E::Output> = Arc::new(move |p| catch_sync(E::NAME, || l(p))); let t2 = Arc::clone(&typed); HookHandler::Sync { emit: Box::new(move |p: &dyn Any| { t2(p.downcast_ref::<E::Payload>().ok_or_else(|| CoreError::custom(format!("event \"{}\" payload type mismatch", E::NAME)))?).map(|_| ()) }), bail: Some(Box::new(typed)) } }; self.register::<E>(handler, o, once) };
+    pub fn bail[E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static](&self, payload: &E::Payload) -> Result<Option<R>, CoreError> => { let Some(entries) = self.bus.snapshot(E::NAME) else { return Ok(None) }; let (mut fired, mut out) = (Vec::new(), Ok(None)); for h in entries.iter().filter(|h| h.claim(&mut fired, &self.ctx.inner.scope)) { let typed = match &h.handler { HookHandler::Sync { bail: Some(b), .. } => b.downcast_ref::<TypedSync<E::Payload, Option<R>>>(), _ => None }; match typed { Some(f) => match f(payload) { Ok(None) => continue, res => { out = res; break; } } None => { out = Err(mismatch_err::<E>(h, false, "bail output")); break; } } } let _ = (!fired.is_empty()).then(|| self.bus.cleanup_once(&fired)); out };
+    fn register[E: EventKey](&self, handler: HookHandler, options: EventOptions, once: bool) -> Result<Disposable, CoreError> => { let (owner, bus) = (self.ctx.clone(), Arc::clone(&self.bus)); let entry = Arc::new(HookEntry { slot: OnceLock::new(), disposable: OnceLock::new(), scope: owner.scope(), global: options.global, once, alive: AtomicBool::new(true), payload_ty: TypeId::of::<E::Payload>(), payload_name: type_name::<E::Payload>(), output_name: type_name::<E::Output>(), handler }); let (entry_d, bus_d) = (Arc::clone(&entry), Arc::clone(&bus)); let disp = owner.fiber().effect_in_context(&owner, move || { Ok(EffectOutput::sync(move || { let _ = entry_d.alive.swap(false, Ordering::SeqCst).then(|| { if let Some((name, key)) = entry_d.slot.get() { bus_d.remove(name, *key); } }); Ok(()) })) }, Some(E::NAME))?; let _ = entry.disposable.set(Arc::downgrade(&disp.entry)); if entry.alive.load(Ordering::Acquire) { let (name, key) = bus.insert(E::NAME, Arc::clone(&entry), options.prepend); std::sync::atomic::fence(Ordering::SeqCst); if !entry.alive.load(Ordering::Acquire) { bus.remove(&name, key); } } Ok(disp) };
   }
   pub fn wait_for<E: EventKey<Mode = SyncMode>>(&self, o: EventOptions, signal: Option<AbortSignal>) -> BoxFuture<'static, Result<E::Payload, CoreError>>
   where
@@ -397,7 +515,10 @@ impl EventEmitter {
     let layers: Vec<_> = entries
       .iter()
       .filter(|h| h.matches(&scope) && h.alive.load(Ordering::Acquire))
-      .map(|h| h.typed.downcast_ref::<TypedAsyncCascade<E::Payload, E::Output>>().map(|f| (Arc::clone(h), Arc::clone(f))).ok_or_else(|| mismatch_err::<E>(h, true, "cascade output")))
+      .map(|h| match &h.handler {
+        HookHandler::Cascade(c) => c.downcast_ref::<TypedAsyncCascade<E::Payload, E::Output>>().map(|f| (Arc::clone(h), Arc::clone(f))).ok_or_else(|| mismatch_err::<E>(h, true, "cascade output")),
+        HookHandler::Sync { .. } => Err(mismatch_err::<E>(h, true, "cascade output")),
+      })
       .collect::<Result<_, _>>()?;
     build_cascade(
       0,
@@ -712,6 +833,17 @@ struct InterceptLink {
   parent: Option<Arc<InterceptLink>>,
   value: AnyArc,
 }
+impl Drop for InterceptLink {
+  fn drop(&mut self) {
+    let mut cur = self.parent.take();
+    while let Some(arc) = cur {
+      match Arc::try_unwrap(arc) {
+        Ok(mut link) => cur = link.parent.take(),
+        Err(_) => break,
+      }
+    }
+  }
+}
 
 #[derive(Clone)]
 struct ContextInner {
@@ -720,9 +852,9 @@ struct ContextInner {
   fiber: Fiber,
   generation: u64,
   scope: Scope,
-  isolate_named: Arc<FxMap<Cow<'static, str>, (RealmId, u64)>>,
-  intercept: Arc<FxMap<Cow<'static, str>, Arc<InterceptLink>>>,
-  meta: Arc<FxMap<Box<str>, AnyArc>>,
+  isolate_named: PMap<Cow<'static, str>, (RealmId, u64)>,
+  intercept: PMap<Cow<'static, str>, Arc<InterceptLink>>,
+  meta: PMap<Box<str>, AnyArc>,
 }
 
 #[derive(Clone)]
@@ -739,13 +871,13 @@ impl Context {
     Self::root_with_fiber(root, rf)
   }
   fwd! {
-    fn root_with_fiber(root: Arc<RootState>, fiber: Fiber) -> Self => Self { inner: Arc::new(ContextInner { root, root_fiber: fiber.clone(), fiber, generation: 1, scope: Scope::root(), isolate_named: Arc::default(), intercept: Arc::default(), meta: Arc::default() }) };
+    fn root_with_fiber(root: Arc<RootState>, fiber: Fiber) -> Self => Self { inner: Arc::new(ContextInner { root, root_fiber: fiber.clone(), fiber, generation: 1, scope: Scope::root(), isolate_named: PMap::default(), intercept: PMap::default(), meta: PMap::default() }) };
     fn map_inner(&self, f: impl FnOnce(&mut ContextInner)) -> Self => { let mut i = (*self.inner).clone(); f(&mut i); Self { inner: Arc::new(i) } };
-    fn isolate_cow(&self, name: Cow<'static, str>, realm: Option<RealmId>) -> Context => self.map_inner(|i| { let _ = Arc::make_mut(&mut i.isolate_named).insert(name, (realm.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed))); });
-    fn intercept_cow(&self, name: Cow<'static, str>, value: AnyArc) -> Context => self.map_inner(|i| { let m = Arc::make_mut(&mut i.intercept); let parent = m.get(name.as_ref()).cloned(); m.insert(name, Arc::new(InterceptLink { parent, value })); });
+    fn isolate_cow(&self, name: Cow<'static, str>, realm: Option<RealmId>) -> Context => self.map_inner(|i| { i.isolate_named.insert(name, (realm.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed))); });
+    fn intercept_cow(&self, name: Cow<'static, str>, value: AnyArc) -> Context => self.map_inner(|i| { let parent = i.intercept.get(name.as_ref()).cloned(); i.intercept.insert(name, Arc::new(InterceptLink { parent, value })); });
     fn collect_intercepts[M: Clone + Send + Sync + 'static](&self, name: &str, leading: Option<M>) -> Vec<M> => { let (mut rev, mut cur) = (Vec::new(), self.inner.intercept.get(name).map(Arc::as_ref)); while let Some(node) = cur { if let Some(m) = node.value.downcast_ref::<M>() { rev.push(m.clone()); } cur = node.parent.as_deref(); } leading.into_iter().chain(rev.into_iter().rev()).collect() };
-    pub fn isolate_named_batch[I: IntoIterator<Item = (N, Option<RealmId>)>, N: Into<String>](&self, entries: I) -> Context => { let mut it = entries.into_iter().peekable(); if it.peek().is_none() { return self.clone(); } self.map_inner(|i| { let m = Arc::make_mut(&mut i.isolate_named); it.for_each(|(n, r)| _ = m.insert(Cow::Owned(n.into()), (r.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed)))); }) };
-    pub fn intercept_named_batch[I: IntoIterator<Item = (N, AnyArc)>, N: Into<String>](&self, entries: I) -> Context => { let mut it = entries.into_iter().peekable(); if it.peek().is_none() { return self.clone(); } self.map_inner(|i| { let m = Arc::make_mut(&mut i.intercept); it.for_each(|(n, value)| { let name: Cow<'static, str> = Cow::Owned(n.into()); let parent = m.get(name.as_ref()).cloned(); m.insert(name, Arc::new(InterceptLink { parent, value })); }); }) };
+    pub fn isolate_named_batch[I: IntoIterator<Item = (N, Option<RealmId>)>, N: Into<String>](&self, entries: I) -> Context => { let mut it = entries.into_iter().peekable(); if it.peek().is_none() { return self.clone(); } self.map_inner(|i| { it.for_each(|(n, r)| i.isolate_named.insert(Cow::Owned(n.into()), (r.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed)))); }) };
+    pub fn intercept_named_batch[I: IntoIterator<Item = (N, AnyArc)>, N: Into<String>](&self, entries: I) -> Context => { let mut it = entries.into_iter().peekable(); if it.peek().is_none() { return self.clone(); } self.map_inner(|i| { it.for_each(|(n, value)| { let name: Cow<'static, str> = Cow::Owned(n.into()); let parent = i.intercept.get(name.as_ref()).cloned(); i.intercept.insert(name, Arc::new(InterceptLink { parent, value })); }); }) };
   }
   pub async fn tick(&self) {
     self.inner.root.runtime.tick().await;
@@ -768,7 +900,7 @@ impl Context {
     pub fn spawn(&self, fut: BoxFuture<'static, ()>) => self.inner.fiber.spawn(fut);
     pub fn spawn_async[Fut: Future<Output = ()> + Send + 'static](&self, fut: Fut) => self.inner.fiber.spawn(Box::pin(fut));
     pub fn extend(&self) -> Context => self.map_inner(|_| {});
-    pub fn extend_with[T: Any + Send + Sync + 'static](&self, key: impl Into<String>, value: T) -> Context => self.map_inner(|i| drop(Arc::make_mut(&mut i.meta).insert(key.into().into_boxed_str(), Arc::new(value))));
+    pub fn extend_with[T: Any + Send + Sync + 'static](&self, key: impl Into<String>, value: T) -> Context => self.map_inner(|i| i.meta.insert(key.into().into_boxed_str(), Arc::new(value)));
     pub fn use_site(&self) -> Context => self.clone();
     pub fn def_site(&self) -> Context => self.clone();
     pub fn realm_of(&self, name: &str) -> Option<RealmId> => Some(self.realm_id(name));
@@ -779,11 +911,11 @@ impl Context {
     pub fn config[T: Any + Send + Sync + 'static](&self) -> Option<Arc<T>> => self.fiber().config_as::<T>();
     pub fn on_update[T: Any + Send + Sync + 'static, F: Fn(Arc<T>, UpdateNext<T>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static](&self, l: F) -> Result<Disposable, CoreError> => self.fiber().on_update_typed::<T, F, Fut>(l);
     pub fn on_update_sync[T: Any + Send + Sync + 'static, F: Fn(Arc<T>) -> Result<Option<T>, CoreError> + Send + Sync + 'static](&self, l: F) -> Result<Disposable, CoreError> => self.fiber().on_update_typed_sync::<T, F>(l);
-    #[inline] pub fn service[S: Service](&self) -> Result<Scoped<S>, CoreError> => self.inner.root.services.resolve::<S>(self, S::NAME, Some(TypeId::of::<S>()));
-    #[inline] pub fn get_service[S: Service](&self) -> Option<Scoped<S>> => self.inner.root.services.try_get::<S>(self, S::NAME, Some(TypeId::of::<S>()));
+    #[inline] pub fn service[S: Service](&self) -> Result<Scoped<S>, CoreError> => self.inner.root.services.resolve_typed::<S>(self);
+    #[inline] pub fn get_service[S: Service](&self) -> Option<Scoped<S>> => self.inner.root.services.try_get_typed::<S>(self);
     #[inline] pub fn service_named[T: Any + Send + Sync + 'static](&self, name: &str) -> Result<Scoped<T>, CoreError> => self.inner.root.services.resolve::<T>(self, name, None);
     #[inline] pub fn get_named[T: Any + Send + Sync + 'static](&self, name: &str) -> Option<Scoped<T>> => self.inner.root.services.try_get::<T>(self, name, None);
-    #[inline] pub fn with_service[S: Service, R](&self, f: impl FnOnce(&S) -> R) -> Result<R, CoreError> => self.inner.root.services.resolve_borrowed::<S, R>(self, S::NAME, Some(TypeId::of::<S>()), f);
+    #[inline] pub fn with_service[S: Service, R](&self, f: impl FnOnce(&S) -> R) -> Result<R, CoreError> => self.inner.root.services.resolve_borrowed_typed::<S, R>(self, f);
     #[inline] pub fn with_service_named[T: Any + Send + Sync + 'static, R](&self, name: &str, f: impl FnOnce(&T) -> R) -> Result<R, CoreError> => self.inner.root.services.resolve_borrowed::<T, R>(self, name, None, f);
     pub fn provide[S: Service](&self, service: Arc<S>) -> Result<Disposable, CoreError> => self.services().provide(service);
     pub fn provide_named[T: Any + Send + Sync + 'static](&self, name: impl Into<String>, value: Arc<T>) -> Result<Disposable, CoreError> => self.services().provide_named(name, value);
@@ -976,7 +1108,7 @@ impl SlotEntry {
 
 type WeakFiberBuckets = HashMap<(String, RealmId), HashMap<u64, Weak<FiberInner>>>;
 type AdmKey = (u64, u64, RealmId);
-type AdmEntry = (Fiber, bool);
+type AdmEntry = (Weak<FiberInner>, u64, bool);
 
 #[derive(Default)]
 struct ServiceStripe {
@@ -1007,34 +1139,42 @@ impl ServiceRegistryInner {
     fn has_binding_id(&self, name: &str, realm: RealmId, id: u64) -> bool => read(&self.stripes[tls_stripe()].0).named.get(name, realm).is_some_and(|e| e.binding.id == id);
     fn lookup_slot(&self, name: &str, typed: Option<TypeId>, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<Arc<ServiceBinding>> => { let (b, v, c) = { let s = read(&self.stripes[tls_stripe()].0); let e = s.find_slot(name, typed, realm)?; (e.provider.is_ready() || (!strict && e.provider.is_ancestor_of(check_ctx.fiber()))).then(|| (Arc::clone(&e.binding), Arc::clone(&e.value), e.check))? }; c.is_none_or(|f| f(v.as_ref(), check_ctx)).then_some(b) };
     #[inline] fn try_get[T: Any + Send + Sync + 'static](&self, ctx: &Context, name: &str, typed: Option<TypeId>) -> Option<Scoped<T>> => { let s = read(&self.stripes[tls_stripe()].0); let e = s.find_slot(name, typed, ctx.realm_id(name)).filter(|e| e.visible_to(ctx))?; e.check.is_none_or(|f| f(e.value.as_ref(), ctx)).then(|| Arc::clone(&e.value).downcast::<T>().ok().map(|service| Scoped { service, def_site: (!e.binding.ctx.ptr_eq(ctx)).then(|| e.binding.ctx.clone()), use_site: ctx.clone(), caller: None }))? };
-    #[inline] fn resolve[T: Any + Send + Sync + 'static](&self, ctx: &Context, name: &str, typed: Option<TypeId>) -> Result<Scoped<T>, CoreError> => self.resolve_with(ctx, name, typed, |val, def_ctx| Arc::clone(val).downcast::<T>().map(|service| Scoped { service, def_site: (!def_ctx.ptr_eq(ctx)).then(|| def_ctx.clone()), use_site: ctx.clone(), caller: None }).map_err(|_| CoreError::TypeMismatch { service: name.to_owned(), expected: type_name::<T>().to_owned() }));
-    #[inline] fn resolve_borrowed[T: Any + Send + Sync + 'static, R](&self, ctx: &Context, name: &str, typed: Option<TypeId>, f: impl FnOnce(&T) -> R) -> Result<R, CoreError> => self.resolve_with(ctx, name, typed, |val, _| val.downcast_ref::<T>().map(f).ok_or_else(|| CoreError::TypeMismatch { service: name.to_owned(), expected: type_name::<T>().to_owned() }));
+    #[inline] fn try_get_typed[S: Service](&self, ctx: &Context) -> Option<Scoped<S>> => { let s = read(&self.stripes[tls_stripe()].0); let e = s.find_slot(S::NAME, Some(TypeId::of::<S>()), ctx.realm_id(S::NAME)).filter(|e| e.visible_to(ctx))?; let service = Arc::clone(&e.value).downcast::<S>().ok()?; if e.check.is_some() && !service.check(ctx) { return None; } Some(Scoped { service, def_site: (!e.binding.ctx.ptr_eq(ctx)).then(|| e.binding.ctx.clone()), use_site: ctx.clone(), caller: None }) };
+    #[inline] fn resolve[T: Any + Send + Sync + 'static](&self, ctx: &Context, name: &str, typed: Option<TypeId>) -> Result<Scoped<T>, CoreError> => self.resolve_slot(ctx, name, typed, |val, def_ctx, check| Self::apply_slot(val, def_ctx, check, ctx, name, |v, d| Arc::clone(v).downcast::<T>().map(|service| Scoped { service, def_site: (!d.ptr_eq(ctx)).then(|| d.clone()), use_site: ctx.clone(), caller: None }).map_err(|_| CoreError::TypeMismatch { service: name.to_owned(), expected: type_name::<T>().to_owned() })));
+    #[inline] fn resolve_typed[S: Service](&self, ctx: &Context) -> Result<Scoped<S>, CoreError> => self.resolve_slot(ctx, S::NAME, Some(TypeId::of::<S>()), |val, def_ctx, check| match Arc::clone(val).downcast::<S>() { Ok(service) => if check.is_some() && !service.check(ctx) { Err(CoreError::NotProvided(S::NAME.to_owned())) } else { Ok(Scoped { service, def_site: (!def_ctx.ptr_eq(ctx)).then(|| def_ctx.clone()), use_site: ctx.clone(), caller: None }) } Err(val) => if check.is_some_and(|c| !c(val.as_ref(), ctx)) { Err(CoreError::NotProvided(S::NAME.to_owned())) } else { Err(CoreError::TypeMismatch { service: S::NAME.to_owned(), expected: type_name::<S>().to_owned() }) } });
+    #[inline] fn resolve_borrowed[T: Any + Send + Sync + 'static, R](&self, ctx: &Context, name: &str, typed: Option<TypeId>, f: impl FnOnce(&T) -> R) -> Result<R, CoreError> => self.resolve_slot(ctx, name, typed, |val, def_ctx, check| Self::apply_slot(val, def_ctx, check, ctx, name, |v, _| v.downcast_ref::<T>().map(f).ok_or_else(|| CoreError::TypeMismatch { service: name.to_owned(), expected: type_name::<T>().to_owned() })));
+    #[inline] fn resolve_borrowed_typed[S: Service, R](&self, ctx: &Context, f: impl FnOnce(&S) -> R) -> Result<R, CoreError> => self.resolve_slot(ctx, S::NAME, Some(TypeId::of::<S>()), |val, _, check| match val.downcast_ref::<S>() { Some(s) => if check.is_some() && !s.check(ctx) { Err(CoreError::NotProvided(S::NAME.to_owned())) } else { Ok(f(s)) } None => if check.is_some_and(|c| !c(val.as_ref(), ctx)) { Err(CoreError::NotProvided(S::NAME.to_owned())) } else { Err(CoreError::TypeMismatch { service: S::NAME.to_owned(), expected: type_name::<S>().to_owned() }) } });
     #[inline] fn apply_slot[R](val: &AnyArc, def_ctx: &Context, check: Option<ValueCheckFn>, ctx: &Context, name: &str, f: impl FnOnce(&AnyArc, &Context) -> Result<R, CoreError>) -> Result<R, CoreError> => if check.is_some_and(|c| !c(val.as_ref(), ctx)) { Err(CoreError::NotProvided(name.to_owned())) } else { f(val, def_ctx) };
     fn wake_contenders(&self, name: &str, realm: RealmId) => if !read(&self.stripes[tls_stripe()].0).named.contains(name, realm) { lock(&self.contenders).remove(&(name.to_owned(), realm)).into_iter().flat_map(|m| m.into_values()).filter_map(|w| w.upgrade().map(|inner| Fiber { inner })).collect::<Vec<_>>().into_iter().for_each(|f| f.retry_contender()); };
     fn write_stripes(&self, name: &Arc<str>, realm: RealmId, binding_id: u64, old_tid: Option<TypeId>, typed_key: Option<TypeId>, entry: SlotEntry) -> Vec<SlotEntry> => { let mut old = Vec::new(); for s in &self.stripes { let mut g = write(&s.0); old.extend(g.named.insert(Arc::clone(name), realm, entry.clone())); let _ = old_tid.filter(|&t| Some(t) != typed_key && g.typed.get(&(t, realm)).is_some_and(|e| e.binding.id == binding_id)).map(|t| old.extend(g.typed.remove(&(t, realm)))); let _ = typed_key.map(|tid| old.extend(g.typed.insert((tid, realm), entry.clone()))); } old };
-    fn invalidate_admission(&self, purge: bool) => { let next = self.adm_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1); if purge { let mut old = Vec::new(); for s in &self.stripes { let mut g = write(&s.0); if g.adm_epoch < next { g.adm_epoch = next; } old.extend(g.adm_typed.drain().map(|(_, (f, _))| f)); old.extend(g.adm_named.drain().flat_map(|(_, m)| m.into_values().map(|(f, _)| f))); } drop(old); } };
-    fn populate_adm(&self, ctx: &Context, name: &str, typed: Option<TypeId>, (realm, iso_ver, idx, epoch, fid): (RealmId, u64, usize, u64, u64)) -> Result<Option<Fiber>, CoreError> => { let (adm_f, opt) = check_admission(ctx, name).ok_or_else(|| CoreError::NotInjected(name.to_owned()))?; if let Some(ref f) = adm_f { let old = { let (mut g, mut old) = (write(&self.stripes[idx].0), Vec::new()); if self.adm_epoch.load(Ordering::Acquire) == epoch && g.adm_epoch <= epoch { if g.adm_epoch < epoch { g.adm_epoch = epoch; old.extend(g.adm_typed.drain().map(|(_, (f, _))| f)); old.extend(g.adm_named.drain().flat_map(|(_, m)| m.into_values().map(|(f, _)| f))); } match typed { Some(tid) => { if g.adm_typed.len() >= 512 && !g.adm_typed.contains_key(&(fid, iso_ver, realm, tid)) { old.extend(g.adm_typed.drain().map(|(_, (f, _))| f)); } old.extend(g.adm_typed.insert((fid, iso_ver, realm, tid), (f.clone(), opt)).map(|(f, _)| f)); } None => { if g.adm_named.len() >= 256 && !g.adm_named.contains_key(&(fid, iso_ver, realm)) { old.extend(g.adm_named.drain().flat_map(|(_, m)| m.into_values().map(|(f, _)| f))); } let m = g.adm_named.entry((fid, iso_ver, realm)).or_default(); if m.len() >= 512 && !m.contains_key(name) { old.extend(m.drain().map(|(_, (f, _))| f)); } old.extend(m.insert(Arc::from(name), (f.clone(), opt)).map(|(f, _)| f)); } } } old }; drop(old); if !opt && !f.is_active_or_unloading() { return Err(CoreError::InactiveContext(name.to_owned())); } } Ok(adm_f) };
+    #[inline] fn invalidate_admission(&self) => _ = self.adm_epoch.fetch_add(1, Ordering::AcqRel);
+    fn populate_adm(&self, ctx: &Context, name: &str, typed: Option<TypeId>, (realm, iso_ver, idx, epoch, fid): (RealmId, u64, usize, u64, u64)) -> Result<Option<Fiber>, CoreError> => { let (adm_f, opt) = check_admission(ctx, name).ok_or_else(|| CoreError::NotInjected(name.to_owned()))?; if let Some(ref f) = adm_f { let entry: AdmEntry = (Arc::downgrade(&f.inner), f.id(), opt); { let mut g = write(&self.stripes[idx].0); if self.adm_epoch.load(Ordering::Acquire) == epoch && g.adm_epoch <= epoch { if g.adm_epoch < epoch { g.adm_epoch = epoch; g.adm_typed.clear(); g.adm_named.clear(); } match typed { Some(tid) => { if g.adm_typed.len() >= 512 && !g.adm_typed.contains_key(&(fid, iso_ver, realm, tid)) { g.adm_typed.clear(); } g.adm_typed.insert((fid, iso_ver, realm, tid), entry); } None => { if g.adm_named.len() >= 256 && !g.adm_named.contains_key(&(fid, iso_ver, realm)) { g.adm_named.clear(); } let m = g.adm_named.entry((fid, iso_ver, realm)).or_default(); if m.len() >= 512 && !m.contains_key(name) { m.clear(); } m.insert(Arc::from(name), entry); } } } } if !opt && !f.is_active_or_unloading() { return Err(CoreError::InactiveContext(name.to_owned())); } } Ok(adm_f) };
     fn update_watchers(&self, fiber: &Fiber, ctx: &Context, old_inject: &Inject, new_inject: &Inject) => { if old_inject.is_empty() && new_inject.is_empty() { return; } let (mut watchers, fid, weak) = (write(&self.watchers), fiber.id(), Arc::downgrade(&fiber.inner)); for name in old_inject.keys().filter(|n| !new_inject.contains(n)) { let key = (name.to_owned(), ctx.realm_id(name)); let _ = watchers.get_mut(&key).is_some_and(|b| { b.remove(&fid); b.is_empty() }).then(|| watchers.remove(&key)); } new_inject.keys().filter(|n| !old_inject.contains(n)).for_each(|name| _ = watchers.entry((name.to_owned(), ctx.realm_id(name))).or_default().insert(fid, Weak::clone(&weak))); };
     fn notify_service_change(&self, ctx: &Context, name: &str, realm: RealmId) => { let (key, mut candidates, mut has_dead) = ((name.to_owned(), realm), Vec::new(), false); if let Some(bucket) = read(&self.watchers).get(&key) { bucket.values().for_each(|w| match w.upgrade() { Some(inner) => candidates.push(Fiber { inner }), None => has_dead = true }); } let _ = has_dead.then(|| { let mut w = write(&self.watchers); let _ = w.get_mut(&key).is_some_and(|b| { b.retain(|_, wk| wk.strong_count() > 0); b.is_empty() }).then(|| w.remove(&key)); }); candidates.into_iter().for_each(|f| f.trigger_reevaluate()); let _ = ctx.has_hooks_of::<ServiceEvent>().then(|| ctx.emit::<ServiceEvent>(&ServiceChangePayload { name: name.to_owned(), realm })); };
     fn unregister_binding(&self, binding: &Arc<ServiceBinding>, notify: bool) -> bool => { let (removed, old) = { let (_w, mut old) = (lock(&self.write_mu), Vec::new()); let is_cur = read(&self.stripes[0].0).named.get(&binding.name, binding.realm).is_some_and(|e| e.binding.id == binding.id); if is_cur { let tid = read(&binding.val).typed_key; for s in &self.stripes { let mut g = write(&s.0); old.extend(g.named.remove(&binding.name, binding.realm)); let _ = tid.filter(|&t| g.typed.get(&(t, binding.realm)).is_some_and(|e| e.binding.id == binding.id)).map(|t| old.extend(g.typed.remove(&(t, binding.realm)))); } } (is_cur, old) }; drop(old); binding.ctx.fiber().remove_provision(binding); if removed { let deps: Vec<Fiber> = { let mut d = lock(&binding.dependents); d.unregistered = true; d.map.values().cloned().collect() }; if notify { self.notify_service_change(&binding.ctx, &binding.name, binding.realm); } deps.into_iter().for_each(|dep| dep.trigger_reevaluate()); } removed };
   }
   #[inline]
-  fn resolve_with<R>(&self, ctx: &Context, name: &str, typed: Option<TypeId>, f: impl FnOnce(&AnyArc, &Context) -> Result<R, CoreError>) -> Result<R, CoreError> {
+  fn resolve_slot<R>(&self, ctx: &Context, name: &str, typed: Option<TypeId>, f: impl FnOnce(&AnyArc, &Context, Option<ValueCheckFn>) -> Result<R, CoreError>) -> Result<R, CoreError> {
     let ((realm, iso_ver), idx) = (ctx.realm_and_version(name), tls_stripe());
     if ctx.fiber().is_root() {
       let s = read(&self.stripes[idx].0);
       let e = s.find_slot(name, typed, realm).filter(|e| e.visible_to(ctx)).ok_or_else(|| CoreError::NotProvided(name.to_owned()))?;
-      return Self::apply_slot(&e.value, &e.binding.ctx, e.check, ctx, name, f);
+      return f(&e.value, &e.binding.ctx, e.check);
     }
     let (epoch, fid) = (self.adm_epoch.load(Ordering::Acquire), ctx.fiber().id());
     let adm_fiber = {
       let s = read(&self.stripes[idx].0);
       match s.find_adm(fid, iso_ver, realm, name, typed, epoch) {
-        Some((af, opt)) if !*opt && !af.is_active_or_unloading() => return Err(CoreError::InactiveContext(name.to_owned())),
-        Some((af, _)) => match s.find_slot(name, typed, realm).filter(|e| e.visible_to(ctx)) {
-          Some(e) => return Self::apply_slot(&e.value, &e.binding.ctx, e.check, ctx, name, f),
-          None => Some(Some(af.clone())),
-        },
+        Some((af_weak, adm_fid, opt)) => {
+          let active_ok = if *adm_fid == fid { ctx.fiber().is_active_or_unloading() } else { af_weak.upgrade().is_some_and(|inner| Fiber { inner }.is_active_or_unloading()) };
+          if !*opt && !active_ok {
+            return Err(CoreError::InactiveContext(name.to_owned()));
+          }
+          match s.find_slot(name, typed, realm).filter(|e| e.visible_to(ctx)) {
+            Some(e) => return f(&e.value, &e.binding.ctx, e.check),
+            None => Some(if *adm_fid == fid { Some(ctx.fiber().clone()) } else { af_weak.upgrade().map(|inner| Fiber { inner }) }),
+          }
+        }
         None => None,
       }
     };
@@ -1044,14 +1184,14 @@ impl ServiceRegistryInner {
         let af = self.populate_adm(ctx, name, typed, (realm, iso_ver, idx, epoch, fid))?;
         let s = read(&self.stripes[idx].0);
         if let Some(e) = s.find_slot(name, typed, realm).filter(|e| e.visible_to(ctx)) {
-          return Self::apply_slot(&e.value, &e.binding.ctx, e.check, ctx, name, f);
+          return f(&e.value, &e.binding.ctx, e.check);
         }
         af
       }
     };
     let bound = adm_fiber.as_ref().and_then(|af| read(&af.inner.data).dependencies.get(name, realm).cloned()).ok_or_else(|| CoreError::NotProvided(name.to_owned()))?;
     let v = read(&bound.val);
-    Self::apply_slot(&v.value, &bound.ctx, v.check, ctx, name, f)
+    f(&v.value, &bound.ctx, v.check)
   }
 }
 
@@ -1552,6 +1692,7 @@ struct FiberData {
   needs_restart: bool,
   needs_reeval: bool,
   contender_retry: bool,
+  has_provider_entry: bool,
   config: Option<AnyArc>,
   inject: Inject,
   runtime: Option<Arc<ComponentRuntime>>,
@@ -1652,8 +1793,8 @@ impl Fiber {
     fn assert_running_generation(&self, g: u64) -> Result<(), CoreError> => { let d = read(&self.inner.data); if d.disposed { Err(CoreError::Disposed) } else if !d.is_running() { Err(CoreError::NotRunning) } else if !self.is_root() && d.generation != g { Err(CoreError::StaleContext { expected: d.generation, actual: g }) } else { Ok(()) } };
     fn trigger_reevaluate(&self) => if !self.inner.is_root { self.poke_and_notify(|d| if d.disposed { false } else { d.needs_reeval = true; true }); };
     fn retry_contender(&self) => if !self.inner.is_root { self.poke_and_notify(|d| if d.disposed { false } else if matches!(d.failure, Some(CoreError::AlreadyRegistered { .. })) { (d.failure, d.needs_reeval, d.contender_retry) = (None, true, false); true } else if d.state == FiberState::Loading { d.contender_retry = true; false } else { false }); };
-    fn add_provision(&self, b: Arc<ServiceBinding>) => { let n = Arc::clone(&b.name); let r = b.realm; if write(&self.inner.data).provisions.insert(Arc::clone(&n), r, b).is_none() && !self.is_root() { write(&self.inner.root.components.providers).add(self, &n); } self.inner.root.services.invalidate_admission(false); };
-    fn remove_provision(&self, b: &ServiceBinding) => { let r = { let mut d = write(&self.inner.data); d.provisions.get(&b.name, b.realm).is_some_and(|c| c.id == b.id) && d.provisions.remove(&b.name, b.realm).is_some() }; if r { if !self.is_root() { write(&self.inner.root.components.providers).remove(self.id(), &b.name); } self.inner.root.services.invalidate_admission(false); } };
+    fn add_provision(&self, b: Arc<ServiceBinding>) => { let n = Arc::clone(&b.name); let r = b.realm; let mut d = write(&self.inner.data); let added = d.provisions.insert(Arc::clone(&n), r, b).is_none(); if added && !self.is_root() { d.has_provider_entry = true; drop(d); write(&self.inner.root.components.providers).add(self, &n); } else { drop(d); } self.inner.root.services.invalidate_admission(); };
+    fn remove_provision(&self, b: &ServiceBinding) => { let r = { let mut d = write(&self.inner.data); d.provisions.get(&b.name, b.realm).is_some_and(|c| c.id == b.id) && d.provisions.remove(&b.name, b.realm).is_some() }; if r { if !self.is_root() { write(&self.inner.root.components.providers).remove(self.id(), &b.name); } self.inner.root.services.invalidate_admission(); } };
   }
   fwd! {
     fn provides_in_realm(&self, name: &str, realm: RealmId) -> bool => { let ctx = { let d = read(&self.inner.data); if d.provisions.contains(name, realm) { return true; } else if !d.runtime.as_ref().is_some_and(|rt| rt.provide_set.contains(name)) { return false; } d.ctx.clone() }; ctx.unwrap_or_else(|| self.ctx()).realm_id(name) == realm };
@@ -1668,11 +1809,11 @@ impl Fiber {
     fn record_failure(&self, err: CoreError) => { let err = match err { CoreError::Custom(m) if !m.contains(" (at ") => CoreError::Custom(format!("{m} (at {})", self.name())), other => other }; let mut d = write(&self.inner.data); if d.disposed { return; } let retry = std::mem::take(&mut d.contender_retry); if retry && matches!(err, CoreError::AlreadyRegistered { .. }) { (d.failure, d.needs_reeval) = (None, true); return; } d.failure = Some(err.clone()); self.set_state_locked(&mut d, FiberState::Failed); drop(d); self.report_error(err); };
     pub fn signal(&self) -> AbortSignal => { { let d = read(&self.inner.data); if !d.is_running() { return AbortSignal { inner: AbortInner::new(true) }; } else if let Some(sig) = &d.signal { return sig.clone(); } } let mut d = write(&self.inner.data); if !d.is_running() { AbortSignal { inner: AbortInner::new(true) } } else { d.signal.get_or_insert_with(|| AbortSignal { inner: AbortInner::new(false) }).clone() } };
     pub fn snapshot(&self) -> FiberSnapshot => { let (state, reason) = { let d = read(&self.inner.data); (d.state, d.failure.as_ref().map(ToString::to_string)) }; match state { FiberState::Pending => { let base = self.ctx(); let mut missing: Vec<String> = read(&self.inner.data).inject.required_names().into_iter().filter(|d| self.inner.root.services.lookup_slot(d, None, base.realm_id(d), &base, true).is_none()).collect(); missing.sort(); FiberSnapshot::Pending { missing } } FiberState::Loading => FiberSnapshot::Loading, FiberState::Active => FiberSnapshot::Active, FiberState::Failed => FiberSnapshot::Failed { reason: reason.unwrap_or_else(|| "fiber failed".to_owned()) }, FiberState::Disposed => FiberSnapshot::Disposed, FiberState::Unloading => FiberSnapshot::Unloading, FiberState::Updating => FiberSnapshot::Updating } };
-    fn replace_runtime(&self, runtime: Arc<ComponentRuntime>, inject: Inject) => { let base = self.ctx(); let (old_rt, old_inject) = { let mut d = write(&self.inner.data); if d.disposed { return; } (d.runtime.replace(Arc::clone(&runtime)), std::mem::replace(&mut d.inject, inject)) }; let _ = old_rt.as_ref().filter(|old| !Arc::ptr_eq(old, &runtime)).map(|old| { old.remove_fiber(self.id()); runtime.add_fiber(self.clone()); }); if !self.is_root() { let old_provs = old_rt.as_ref().map_or(&[][..], |r| r.provide.as_slice()); if old_provs != runtime.provide.as_slice() { let mut idx = write(&self.inner.root.components.providers); old_provs.iter().for_each(|svc| idx.remove(self.id(), svc)); runtime.provide.iter().for_each(|svc| idx.add(self, svc)); } self.inner.root.services.update_watchers(self, &base, &old_inject, &self.inject()); self.inner.root.services.invalidate_admission(false); } let _ = self.restart(); };
+    fn replace_runtime(&self, runtime: Arc<ComponentRuntime>, inject: Inject) => { let base = self.ctx(); let (old_rt, old_inject) = { let mut d = write(&self.inner.data); if d.disposed { return; } d.has_provider_entry |= !runtime.provide.is_empty(); (d.runtime.replace(Arc::clone(&runtime)), std::mem::replace(&mut d.inject, inject)) }; let _ = old_rt.as_ref().filter(|old| !Arc::ptr_eq(old, &runtime)).map(|old| { old.remove_fiber(self.id()); runtime.add_fiber(self.clone()); }); if !self.is_root() { let old_provs = old_rt.as_ref().map_or(&[][..], |r| r.provide.as_slice()); if old_provs != runtime.provide.as_slice() { let mut idx = write(&self.inner.root.components.providers); old_provs.iter().for_each(|svc| idx.remove(self.id(), svc)); runtime.provide.iter().for_each(|svc| idx.add(self, svc)); } self.inner.root.services.update_watchers(self, &base, &old_inject, &self.inject()); self.inner.root.services.invalidate_admission(); } let _ = self.restart(); };
     fn effect_in_context[F: FnOnce() -> Result<EffectOutput, CoreError>](&self, ctx: &Context, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> => { self.assert_running_generation(ctx.generation())?; let entry = EffectEntry::from_output(catch_sync(label.unwrap_or("effect"), setup)?, label, Some(Arc::downgrade(&self.inner))); let stale_gen = { let mut d = write(&self.inner.data); (!self.attach_disposable_locked(&mut d, ctx.generation(), &entry)).then_some(d.generation) }; if let Some(cur) = stale_gen { if entry.has_async_disposer() { let fiber = self.clone(); self.inner.root.runtime.spawn(Box::pin(async move { fiber.report_if_err(entry.dispose_async().await) })); } else { self.report_if_err(entry.dispose_sync_only()); } return Err(CoreError::StaleContext { expected: cur, actual: ctx.generation() }); } Ok(Disposable { entry }) };
-    pub fn dispose(&self) -> BoxFuture<'static, Result<(), CoreError>> => { let fiber = self.clone(); Box::pin(async move { if fiber.is_root() { fiber.restart()?; if !in_active_apply(&fiber) { fiber.settle().await; } return Ok(()); } let _ = write(&fiber.inner.data).parent_disposer.take().map(|d| d.entry.detach_from_owner()); fiber.mark_disposed_and_cleanup().await; if fiber.state() != FiberState::Disposed && !in_active_apply(&fiber) { fiber.inner.root.runtime.wait_until(&fiber.inner.settle_notify, || fiber.state() == FiberState::Disposed).await; } Ok(()) }) };
+    pub fn dispose(&self) -> BoxFuture<'static, Result<(), CoreError>> => { let fiber = self.clone(); Box::pin(async move { if fiber.is_root() { fiber.restart()?; if !in_active_apply(&fiber) { fiber.settle().await; } return Ok(()); } else if fiber.try_dispose_sync(true) { return Ok(()); } let _ = write(&fiber.inner.data).parent_disposer.take().map(|d| d.entry.detach_from_owner()); fiber.mark_disposed_and_cleanup().await; if fiber.state() != FiberState::Disposed && !in_active_apply(&fiber) { fiber.inner.root.runtime.wait_until(&fiber.inner.settle_notify, || fiber.state() == FiberState::Disposed).await; } Ok(()) }) };
     pub fn update(&self, config: AnyArc) -> BoxFuture<'static, Result<(), CoreError>> => { let ((tx, mut rx), mut disposed, mut superseded) = (oneshot::channel(), false, None); self.poke_and_notify(|d| if d.disposed { disposed = true; false } else { superseded = d.pending_update.replace(PendingUpdate { config, reply: tx }); true }); if disposed { return Box::pin(ready(Err(CoreError::Disposed))); } let _ = superseded.map(|prev| prev.reply.send(Err(CoreError::custom("update superseded before it was accepted")))); let root = Arc::clone(&self.inner.root); Box::pin(async move { root.runtime.drain_deferred(); futures_util::future::poll_fn(move |cx| { root.runtime.poll_deferred(cx); Pin::new(&mut rx).poll(cx) }).await.unwrap_or(Err(CoreError::Disposed)) }) };
-    fn complete_disposed(&self) => { let (base, declared) = (self.ctx(), read(&self.inner.data).runtime.as_ref().map(|r| r.provide.clone()).unwrap_or_default()); let (rt_id, old_inject, pending_update) = { let mut d = write(&self.inner.data); self.set_state_locked(&mut d, FiberState::Disposed); (d.live, d.needs_reeval, d.needs_restart, d.observed) = (false, false, false, d.requested); let pu = d.pending_update.take(); let extra = (!self.is_root()).then(|| { (d.config, d.ctx, d.failure) = (None, None, None); (d.runtime.take().map(|r| { r.remove_fiber(self.id()); r.id }), Some(std::mem::take(&mut d.inject))) }); (extra.as_ref().and_then(|(id, _)| *id), extra.and_then(|(_, inj)| inj), pu) }; self.inner.settle_notify.notify_waiters(); drop(pending_update); if !self.is_root() { self.inner.root.services.invalidate_admission(true); let _ = old_inject.as_ref().map(|inj| self.inner.root.services.update_watchers(self, &base, inj, &Inject::empty())); let _ = rt_id.map(|id| { let mut rts = write(&self.inner.root.components.runtimes); let _ = rts.get(&id).is_some_and(|r| read(&r.fibers).0.is_empty()).then(|| rts.remove(&id)); }); let mut idx = write(&self.inner.root.components.providers); declared.iter().for_each(|svc| idx.remove(self.id(), svc)); idx.fibers.remove(&self.id()); } };
+    fn complete_disposed(&self, clear_driver: bool) => { let (base, declared, rt_id, old_inject, pending_update, has_prov) = { let mut d = write(&self.inner.data); self.set_state_locked(&mut d, FiberState::Disposed); (d.live, d.needs_reeval, d.needs_restart, d.observed) = (false, false, false, d.requested); if clear_driver { d.driver_active = false; } let has_prov = std::mem::take(&mut d.has_provider_entry); let pu = d.pending_update.take(); let (base, declared, rt_id, old_inject) = if self.is_root() { (None, Vec::new(), None, None) } else { let declared = d.runtime.as_ref().map(|r| r.provide.clone()).unwrap_or_default(); let old_inject = std::mem::take(&mut d.inject); let base = (!old_inject.is_empty()).then(|| d.ctx.take().unwrap_or_else(|| self.make_ctx(d.generation))); (d.config, d.ctx, d.failure) = (None, None, None); let rt_id = d.runtime.take().map(|r| { r.remove_fiber(self.id()); r.id }); (base, declared, rt_id, (!old_inject.is_empty()).then_some(old_inject)) }; (base, declared, rt_id, old_inject, pu, has_prov) }; self.inner.settle_notify.notify_waiters(); drop(pending_update); if !self.is_root() { self.inner.root.services.invalidate_admission(); if let (Some(base), Some(inj)) = (base.as_ref(), old_inject.as_ref()) { self.inner.root.services.update_watchers(self, base, inj, &Inject::empty()); } let _ = rt_id.map(|id| { let mut rts = write(&self.inner.root.components.runtimes); let _ = rts.get(&id).is_some_and(|r| read(&r.fibers).0.is_empty()).then(|| rts.remove(&id)); }); if has_prov || !declared.is_empty() { let mut idx = write(&self.inner.root.components.providers); declared.iter().for_each(|svc| idx.remove(self.id(), svc)); idx.fibers.remove(&self.id()); } } };
     fn decide_step(&self, d: &FiberData, after_update: bool) -> Step => match (self.is_root(), d.disposed, d.state == FiberState::Disposed, d.needs_restart, !after_update && d.pending_update.is_some(), d.failure.is_some() || !d.needs_reeval, d.live) { (true, _, _, true, _, _, _) | (false, true, false, _, _, _, _) | (false, false, _, true, _, _, _) => Step::Stop, (false, true, true, _, _, _, _) => Step::End, (true, _, _, false, true, _, _) | (false, false, _, false, true, _, _) => Step::Consider, (true, _, _, false, false, _, _) | (false, false, _, false, false, true, _) => Step::Rest, (false, false, _, false, false, false, true) => Step::Check, (false, false, _, false, false, false, false) => Step::Start };
   }
   pub async fn settle(&self) -> FiberSnapshot {
@@ -1718,7 +1859,7 @@ impl Fiber {
         let mut idx = write(&self.inner.root.components.providers);
         provisions.values().for_each(|b| idx.remove(self.id(), &b.name));
       }
-      self.inner.root.services.invalidate_admission(false);
+      self.inner.root.services.invalidate_admission();
     }
     signal.into_iter().for_each(|s| s.trigger(None));
     let (mut deadline, mut timeout_err): (Option<Deadline>, Option<CoreError>) = (None, None);
@@ -1759,7 +1900,48 @@ impl Fiber {
       _ => Err(CoreError::NotRunning),
     }
   }
+  fn try_dispose_sync(&self, detach_parent: bool) -> bool {
+    let (parent_disp, signal, tasks_cancel, mut disposables) = {
+      let mut d = write(&self.inner.data);
+      if d.state == FiberState::Disposed {
+        return true;
+      }
+      if d.driver_active || d.disposed || self.inner.active_tasks.load(Ordering::Acquire) > 0 || !d.provisions.is_empty() || d.disposables.iter().any(|(_, e)| e.has_async_disposer()) {
+        return false;
+      }
+      d.disposed = true;
+      d.driver_active = true;
+      d.needs_restart = false;
+      d.needs_reeval = false;
+      d.requested += 1;
+      self.set_state_locked(&mut d, FiberState::Unloading);
+      self.inner.root.runtime.enter_work();
+      (if detach_parent { d.parent_disposer.take() } else { None }, d.signal.take(), d.tasks_cancel.take(), std::mem::take(&mut d.disposables))
+    };
+    let rt = Arc::clone(&self.inner.root.runtime);
+    let _work_guard = DropGuard(Some(move || rt.exit_work()));
+    let _ = parent_disp.map(|pd| pd.entry.detach_from_owner());
+    signal.into_iter().for_each(|s| s.trigger(None));
+    drop(tasks_cancel);
+    while let Some(entry) = disposables.pop_back() {
+      self.report_if_err(entry.dispose_sync_only());
+    }
+    let deps = {
+      let mut d = write(&self.inner.data);
+      d.live = false;
+      d.optional_ids.clear();
+      std::mem::take(&mut d.dependencies)
+    };
+    if !deps.is_empty() {
+      deps.into_values().for_each(|dep| dep.remove_dependent(self.id()));
+    }
+    self.complete_disposed(true);
+    true
+  }
   async fn mark_disposed_and_cleanup(&self) {
+    if !self.is_root() && self.try_dispose_sync(false) {
+      return;
+    }
     let (in_apply, mut signal) = (in_active_apply(self), None);
     self.poke_and_notify(|d| {
       if d.state == FiberState::Disposed || std::mem::replace(&mut d.disposed, true) {
@@ -1820,7 +2002,7 @@ impl Fiber {
     let res = self.cleanup_effects_and_deps(was_ready).await;
     if disposed || read(&self.inner.data).disposed {
       self.report_if_err(res);
-      self.complete_disposed();
+      self.complete_disposed(false);
     } else if let Err(e) = res {
       if was_restart {
         self.record_failure(e);
