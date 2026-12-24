@@ -90,6 +90,7 @@ async fn cors_preflight_and_origin_policies() {
       server.port()
     );
     let raw_resp = String::from_utf8_lossy(&send_raw(&server, raw_req.as_bytes()).await).into_owned();
+    assert!(raw_resp.starts_with("HTTP/1.1 "), "expected HTTP/1.1 response for {bad_val:?}, got: {raw_resp:?}");
     assert!(!raw_resp.to_ascii_lowercase().contains("x-injected"), "CRLF injection leaked: {raw_resp:?}");
     if !bad_val.contains("\r\n") {
       assert!(raw_resp.starts_with("HTTP/1.1 400"), "control-char preflight {bad_val:?} got: {raw_resp:?}");
@@ -408,7 +409,7 @@ fn trust_proxy_matcher_cidr_edge_prefixes_and_ipv4_mapped_v6() {
 
   let mapped_8 = IpRange::parse("::ffff:10.0.0.0/8").unwrap();
   assert_eq!(mapped_8, IpRange::parse("::/8").unwrap());
-  assert!(!mapped_8.contains(ip("10.0.0.1")) && !mapped_8.contains(ip("1.2.3.4")) && !mapped_8.contains(ip("::ffff:10.0.0.1")));
+  assert!(!mapped_8.contains(ip("10.0.0.1")) && !mapped_8.contains(ip("1.2.3.4")) && mapped_8.contains(ip("::ffff:10.0.0.1")));
   assert!(mapped_8.contains(ip("::1")) && mapped_8.contains(ip("00ff::1")) && !mapped_8.contains(ip("0100::1")));
   check_cases(
     &["::ffff:10.0.0.0/8"],
@@ -1402,6 +1403,120 @@ async fn error_reset_preserves_cors_middleware_headers_while_stripping_handler_h
   }
   assert!(r.headers().has("x-request-id"));
   assert_eq!(r.header("x-content-type-options").as_deref(), Some("nosniff"));
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn accept_header_rejects_invalid_parameter_values_and_controls() {
+  use cordis_server::accept::negotiate_media_type;
+
+  let invalid_ranges = [
+    "text/html; charset=utf 8", r#"text/html; charset=utf"8"#, "text/html; profile=a/b", "text/html; version=(1)", "text/html; k=a=b", "text/html; charset=utf\x008", "text/html; charset=utf\x7f8",
+    "text/html; charset=utf\r\n8", "text/html; note=\"bad\x00val\"", "text/html; note=\"bad\x0bval\"", "text/html; note=\"bad\x7fval\"", "text/html; note=\"bad\r\nval\"",
+    "text/html; note=\"unterminated", "text/html; note=\"trailing\"junk", r#"text/html; note="dangling\"#,
+  ];
+  for bad in invalid_ranges {
+    assert_eq!(negotiate_media_type(Some(bad), &["text/html", "text/html; charset=utf-8"]), None, "bad Accept must not match: {bad:?}");
+    let with_fallback = format!("{bad}, text/plain; q=0.5");
+    if bad.bytes().filter(|&b| b == b'"').count().is_multiple_of(2) {
+      assert_eq!(negotiate_media_type(Some(&with_fallback), &["text/html", "text/plain"]), Some("text/plain"), "fallback must win over malformed range: {with_fallback:?}");
+    }
+  }
+
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+  server
+    .get_async(&ctx, "/accept-check", |req, res| async move {
+      match req.accepts(&["text/html; charset=utf-8", "text/plain"]) {
+        Some(mt) => {
+          res.text(mt);
+        }
+        None => {
+          res.status(406).text("Not Acceptable");
+        }
+      }
+      Ok(())
+    })
+    .unwrap();
+
+  for bad in ["text/html; charset=utf 8", r#"text/html; charset=utf"8"#, "text/html; profile=a/b", "text/html; note=\"trailing\"junk"] {
+    let r = send(&server, TestRequest::get("/accept-check").header("accept", bad)).await;
+    assert_eq!(r.status, 406, "malformed Accept {bad:?} must return 406");
+  }
+  let valid = send(&server, TestRequest::get("/accept-check").header("accept", r#"text/html; charset="utf-8""#)).await;
+  assert_eq!((valid.status, valid.text().as_str()), (200, "text/html; charset=utf-8"));
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "ssr")]
+#[tokio::test]
+async fn ssr_csp_nonce_rejects_malformed_and_injection_values() {
+  use cordis_ssr::{RenderOptions, h};
+
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+
+  let bad_nonces: &[(&str, &str)] = &[
+    ("empty", ""),
+    ("quote", "abc' 'unsafe-inline"),
+    ("semicolon", "abc; default-src *"),
+    ("space", "abc def"),
+    ("tab", "abc\tdef"),
+    ("crlf", "abc\r\nX-Injected: evil"),
+    ("lf", "abc\ndef"),
+    ("nul", "abc\x00def"),
+    ("del", "abc\x7fdef"),
+  ];
+
+  for &(name, bad_nonce) in bad_nonces {
+    let buffered_path = format!("/csp-buf/{name}");
+    let stream_path = format!("/csp-stream/{name}");
+    server
+      .get_async(&ctx, buffered_path, move |_, res| {
+        let mut opts = RenderOptions::new();
+        opts.nonce = Some(bad_nonce.to_owned());
+        async move {
+          res.set_html_with_options("<p>hi</p>", &opts);
+          Ok(())
+        }
+      })
+      .unwrap();
+    server
+      .get_async(&ctx, stream_path, move |_, res| {
+        let mut opts = RenderOptions::new();
+        opts.nonce = Some(bad_nonce.to_owned());
+        async move {
+          res.set_html_stream_with_options(h("p").text("hi"), opts);
+          Ok(())
+        }
+      })
+      .unwrap();
+  }
+
+  server
+    .get_async(&ctx, "/csp-valid", |_, res| {
+      let mut opts = RenderOptions::new();
+      opts.nonce = Some("validNonce_123-abc".to_owned());
+      async move {
+        res.set_html_with_options("<p>ok</p>", &opts);
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  for &(name, _) in bad_nonces {
+    for path in [format!("/csp-buf/{name}"), format!("/csp-stream/{name}")] {
+      let resp = send(&server, TestRequest::get(&path)).await;
+      assert_eq!(resp.status, 200, "path={path}");
+      assert_eq!(resp.header("content-security-policy"), None, "malicious nonce {name} must not emit CSP on {path}");
+      assert_eq!(resp.header("x-injected"), None, "malicious nonce {name} leaked injected header on {path}");
+    }
+  }
+
+  let valid = send(&server, TestRequest::get("/csp-valid")).await;
+  assert_eq!((valid.status, valid.header("content-security-policy").as_deref()), (200, Some("script-src 'nonce-validNonce_123-abc'")));
 
   ctx.fiber().dispose().await.unwrap();
 }

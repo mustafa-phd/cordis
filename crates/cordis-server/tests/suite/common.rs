@@ -388,15 +388,16 @@ pub async fn open_raw_get(server: &Server, path: &str) -> TcpStream {
 
 pub async fn send_raw(server: &Server, wire: &[u8]) -> Vec<u8> {
   let mut stream = connect_loopback(server.port()).await;
-  let _ = stream.write_all(wire).await;
-  let _ = stream.flush().await;
+  stream.write_all(wire).await.unwrap_or_else(|e| panic!("send_raw write failed ({} bytes): {e}", wire.len()));
+  stream.flush().await.unwrap_or_else(|e| panic!("send_raw flush failed: {e}"));
 
   let mut raw = Vec::new();
   let mut buf = [0u8; 8192];
   loop {
     match stream.read(&mut buf).await {
-      Ok(0) | Err(_) => break,
+      Ok(0) => break,
       Ok(n) => raw.extend_from_slice(&buf[..n]),
+      Err(e) => panic!("send_raw read failed after {} bytes: {e}", raw.len()),
     }
   }
   raw
@@ -491,21 +492,27 @@ fn parse_http_response(raw: &[u8], is_head: bool) -> TestResponse {
 
 fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
   let mut out = Vec::new();
-  while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
-    let size_line = std::str::from_utf8(&data[..pos]).unwrap_or("0").split(';').next().unwrap_or("0").trim();
-    let Ok(size) = usize::from_str_radix(size_line, 16) else {
-      break;
+  loop {
+    let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
+      panic!("malformed chunked body: missing CRLF after chunk size (remaining: {:?})", String::from_utf8_lossy(data));
     };
+    let size_header = std::str::from_utf8(&data[..pos]).unwrap_or_else(|e| panic!("malformed chunked body: non-UTF-8 chunk size line: {e}"));
+    let size_line = size_header.split(';').next().unwrap_or("").trim();
+    let size = usize::from_str_radix(size_line, 16).unwrap_or_else(|e| panic!("malformed chunked body: invalid hex chunk size {size_line:?}: {e}"));
     data = &data[pos + 2..];
     if size == 0 {
-      break;
+      if !data.starts_with(b"\r\n") && !data.windows(4).any(|w| w == b"\r\n\r\n") {
+        panic!("malformed chunked body: missing terminal CRLF after 0-length chunk (remaining: {:?})", String::from_utf8_lossy(data));
+      }
+      return out;
     }
-    let take = size.min(data.len());
-    out.extend_from_slice(&data[..take]);
-    data = &data[take..];
-    if data.starts_with(b"\r\n") {
-      data = &data[2..];
+    if data.len() < size + 2 {
+      panic!("malformed chunked body: truncated chunk (expected {size} bytes + CRLF, got {} bytes)", data.len());
     }
+    out.extend_from_slice(&data[..size]);
+    if &data[size..size + 2] != b"\r\n" {
+      panic!("malformed chunked body: missing CRLF after {size}-byte chunk");
+    }
+    data = &data[size + 2..];
   }
-  out
 }

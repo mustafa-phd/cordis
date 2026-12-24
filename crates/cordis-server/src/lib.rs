@@ -15,7 +15,7 @@ use std::{
   fmt::Display,
   pin::Pin,
   str::FromStr,
-  sync::{Arc, Mutex, OnceLock, RwLock},
+  sync::{Arc, LazyLock, Mutex, OnceLock, RwLock},
 };
 
 type Res<T> = Result<T, ServerError>;
@@ -286,8 +286,8 @@ fn canonical_method(m: &str) -> Cow<'static, str> {
 }
 
 fn empty_params() -> Arc<RouteParams> {
-  static EMPTY: OnceLock<Arc<RouteParams>> = OnceLock::new();
-  Arc::clone(EMPTY.get_or_init(Arc::default))
+  static EMPTY: LazyLock<Arc<RouteParams>> = LazyLock::new(Arc::default);
+  Arc::clone(&EMPTY)
 }
 
 struct RequestInner {
@@ -1798,7 +1798,16 @@ pub mod http {
     }
 
     fn unquote_param(v: &str) -> Option<Cow<'_, str>> {
-      if v.starts_with('"') { unquote_param_strict(v).ok() } else { Some(Cow::Borrowed(v)) }
+      if v.starts_with('"') {
+        if v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+          return None;
+        }
+        unquote_param_strict(v).ok()
+      } else if super::is_valid_http_token(v) {
+        Some(Cow::Borrowed(v))
+      } else {
+        None
+      }
     }
 
     fn parse_media_type(item: &str, allow_wildcard: bool) -> Option<MediaRange<'_>> {
@@ -2165,10 +2174,6 @@ pub mod http {
       }
       h.append_vary_accept_encoding();
     }
-
-    pub fn compress_bytes(enc: CompressionEncoding, input: &[u8]) -> std::io::Result<Vec<u8>> {
-      super::super::native_rt::compress_bytes_impl(enc, input)
-    }
   }
 }
 
@@ -2199,7 +2204,7 @@ pub mod server {
   use std::collections::{BTreeSet, HashMap};
   use std::panic::AssertUnwindSafe;
   use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-  use std::sync::{Arc, Mutex, OnceLock, RwLock};
+  use std::sync::{Arc, LazyLock, Mutex, RwLock};
   use std::time::Duration;
   use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -2927,8 +2932,8 @@ pub mod server {
   }
 
   fn noop_next() -> RouteNext {
-    static NOOP: OnceLock<RouteNext> = OnceLock::new();
-    Arc::clone(NOOP.get_or_init(|| Arc::new(|| Box::pin(async { Ok(None) }))))
+    static NOOP: LazyLock<RouteNext> = LazyLock::new(|| Arc::new(|| Box::pin(async { Ok(None) })));
+    Arc::clone(&NOOP)
   }
 
   async fn run_fallbacks(state: &Arc<ServerState>, req: &Request, res: &Response) -> Res<bool> {
