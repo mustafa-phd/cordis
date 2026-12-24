@@ -1788,7 +1788,6 @@ mod proxy {
     });
     tx.send(Ok(Bytes::from_static(chunk1))).unwrap();
     tokio::time::timeout(Duration::from_secs(2), interim_sent.notified()).await.expect("proxy must send 100 Continue");
-    tokio::task::yield_now().await;
     tx.send(Ok(Bytes::from_static(chunk2))).unwrap();
     drop(tx);
     let echoed = tokio::time::timeout(Duration::from_secs(2), send_task).await.expect("POST response").unwrap();
@@ -1853,7 +1852,6 @@ mod proxy {
       );
     tx.send(Ok(Bytes::from_static(chunk1))).unwrap();
     tokio::time::timeout(Duration::from_secs(2), interim_sent.notified()).await.expect("proxy must send early 100 Continue");
-    tokio::task::yield_now().await;
     tx.send(Ok(Bytes::from_static(chunk2))).unwrap();
     drop(tx);
     let echoed = tokio::time::timeout(Duration::from_secs(2), send_task).await.expect("POST response").unwrap();
@@ -1963,10 +1961,10 @@ mod proxy {
     let pc = ProxyConfig::http(proxy_c.server.url());
     assert_eq!(http.request("http://evict.test/a", RequestConfig::new().proxy(pa.clone())).await.unwrap().text().await.unwrap(), "proxy-a");
     assert_eq!(http.request("http://evict.test/b", RequestConfig::new().proxy(pb.clone())).await.unwrap().text().await.unwrap(), "proxy-b");
-    let mut eof_a = std::pin::pin!(proxy_a.eof_notify.notified());
-    eof_a.as_mut().enable();
+    assert_eq!(proxy_a.eof_count(), 0);
     assert_eq!(http.request("http://evict.test/c", RequestConfig::new().proxy(pc)).await.unwrap().text().await.unwrap(), "proxy-c");
-    tokio::time::timeout(Duration::from_secs(2), eof_a).await.expect("evicting pooled proxy client A must close its idle keep-alive socket");
+    timed(proxy_a.wait_for_eof(1), "evicting pooled proxy client A must close its idle keep-alive socket").await;
+    assert_eq!(proxy_a.eof_count(), 1);
     assert_eq!(http.request("http://evict.test/b2", RequestConfig::new().proxy(pb)).await.unwrap().text().await.unwrap(), "proxy-b");
     assert_eq!(proxy_b.accepted_conns(), 1);
     assert_eq!(http.request("http://evict.test/a2", RequestConfig::new().proxy(pa)).await.unwrap().text().await.unwrap(), "proxy-a");

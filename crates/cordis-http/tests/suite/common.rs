@@ -646,7 +646,7 @@ pub struct KeepAliveServer {
   pub server: TestServer,
   pub total_reqs: Arc<AtomicUsize>,
   pub close_headers_seen: Arc<AtomicUsize>,
-  pub eof_notify: Arc<Notify>,
+  eof_rx: tokio::sync::watch::Receiver<usize>,
 }
 impl KeepAliveServer {
   pub fn addr(&self) -> SocketAddr {
@@ -658,11 +658,19 @@ impl KeepAliveServer {
   pub fn accepted_conns(&self) -> usize {
     self.server.accepted_conns()
   }
+  pub fn eof_count(&self) -> usize {
+    *self.eof_rx.borrow()
+  }
+  pub async fn wait_for_eof(&self, min_eofs: usize) {
+    let mut rx = self.eof_rx.clone();
+    let _ = rx.wait_for(|&count| count >= min_eofs).await;
+  }
 }
 
 pub async fn spawn_keep_alive_server(tag: &'static str) -> KeepAliveServer {
-  let (total_reqs, close_headers_seen, eof_notify) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
-  let (reqs_srv, close_srv, eof_srv) = (Arc::clone(&total_reqs), Arc::clone(&close_headers_seen), Arc::clone(&eof_notify));
+  let (total_reqs, close_headers_seen) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (eof_tx, eof_rx) = tokio::sync::watch::channel(0usize);
+  let (reqs_srv, close_srv, eof_srv) = (Arc::clone(&total_reqs), Arc::clone(&close_headers_seen), Arc::new(eof_tx));
   let server = spawn_raw_server(move |mut sock| {
     let (reqs_c, close_c, eof_c) = (Arc::clone(&reqs_srv), Arc::clone(&close_srv), Arc::clone(&eof_srv));
     async move {
@@ -670,7 +678,7 @@ pub async fn spawn_keep_alive_server(tag: &'static str) -> KeepAliveServer {
       loop {
         let n = match sock.read(&mut buf).await {
           Ok(0) | Err(_) => {
-            eof_c.notify_waiters();
+            eof_c.send_modify(|c| *c += 1);
             break;
           }
           Ok(n) => n,
@@ -694,7 +702,7 @@ pub async fn spawn_keep_alive_server(tag: &'static str) -> KeepAliveServer {
     }
   })
   .await;
-  KeepAliveServer { server, total_reqs, close_headers_seen, eof_notify }
+  KeepAliveServer { server, total_reqs, close_headers_seen, eof_rx }
 }
 
 pub async fn read_http_request_head(socket: &mut TcpStream) -> Option<String> {

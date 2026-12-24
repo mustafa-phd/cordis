@@ -311,7 +311,6 @@ mod streaming_and_lifecycle {
       assert_eq!(sig.listener_count(), 0);
       resp.cancel();
       assert_eq!(sig.listener_count(), 0);
-      tokio::task::yield_now().await;
       assert!(!sig.is_aborted());
     });
 
@@ -589,22 +588,16 @@ mod streaming_and_lifecycle {
         })
         .await;
         let (_ctx, http) = http_default();
-        let (ticks, stop) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
-        let (ticks_c, stop_c) = (Arc::clone(&ticks), Arc::clone(&stop));
-        let ticker = tokio::spawn(async move {
-          while !stop_c.load(Ordering::SeqCst) {
-            ticks_c.fetch_add(1, Ordering::SeqCst);
-            tokio::task::yield_now().await;
-          }
+        let (progressed_tx, mut progressed_rx) = oneshot::channel::<()>();
+        let probe = tokio::spawn(async move {
+          let _ = progressed_tx.send(());
         });
         for path in ["/gzip", "/deflate-zlib", "/deflate-raw", "/br", "/stacked"] {
           let got = http.request(&server.url_for(path), RequestConfig::new()).await.unwrap().bytes().await.unwrap();
           assert_eq!(got.as_ref(), plain.as_slice(), "mismatch for {path}");
         }
-        let ticks_during = ticks.load(Ordering::SeqCst);
-        stop.store(true, Ordering::SeqCst);
-        ticker.await.unwrap();
-        assert!(ticks_during > 0, "expected concurrent task to make progress during decompression");
+        assert!(progressed_rx.try_recv().is_ok(), "expected concurrent task to make progress during decompression");
+        probe.await.unwrap();
         let bomb_resp = http.request(&server.url_for("/bomb"), RequestConfig::new().max_decompression_ratio(10)).await.unwrap();
         expect_err_code(bomb_resp.bytes().await, HttpErrorCode::DecodeError);
         let drop_resp = http.request(&server.url_for("/stacked"), RequestConfig::new()).await.unwrap();
@@ -622,7 +615,7 @@ mod streaming_and_lifecycle {
     use std::time::Duration;
 
     use cordis_http::{HttpConfig, HttpErrorCode, HttpFetchEvent, RedirectMode, RequestConfig, RetryConfig};
-    use futures_util::StreamExt;
+    use futures_util::{FutureExt, StreamExt};
     use tokio::io::AsyncWriteExt;
     use tokio::sync::Notify;
 
@@ -780,16 +773,17 @@ mod streaming_and_lifecycle {
         let cfg = timeout_opt.map_or_else(RequestConfig::new, |ms| RequestConfig::new().body_timeout(ms));
         let resp = http.request(&server.url_for("/slow-once"), cfg).await.unwrap();
         slow_once_headers_sent.notified().await;
-        let task = tokio::spawn(async move { resp.text().await });
         if expect_timeout {
+          let task = tokio::spawn(async move { resp.text().await });
           let err = timed(task, "control body_timeout must fire promptly").await.unwrap().unwrap_err();
           assert_eq!((err.code(), err.timeout_ms()), (Some(HttpErrorCode::Timeout), timeout_opt));
           slow_once_release.notify_one();
         } else {
-          tokio::task::yield_now().await;
-          assert!(!task.is_finished(), "disabled body_timeout must wait for server body instead of failing early");
+          let body_fut = resp.text();
+          tokio::pin!(body_fut);
+          assert!((&mut body_fut).now_or_never().is_none(), "disabled body_timeout must wait for server body instead of failing early");
           slow_once_release.notify_one();
-          assert_eq!(task.await.unwrap().unwrap(), "ok");
+          assert_eq!(timed(body_fut, "disabled body_timeout must complete after server release").await.unwrap(), "ok");
         }
       }
     });
@@ -827,13 +821,18 @@ mod streaming_and_lifecycle {
       assert_eq!(err.timeout_ms(), Some(80));
       // 2. connect_timeout (50ms) does NOT prematurely abort headers held past connect_timeout (< 5000ms headers_timeout)
       let slow_headers_url = server.url_for("/slow-headers");
+      let stall_headers_url = server.url_for("/stall-headers");
       let req_fut = http.request(&slow_headers_url, RequestConfig::new().connect_timeout(50).headers_timeout(5000));
       tokio::pin!(req_fut);
       tokio::select! {
         res = &mut req_fut => panic!("request finished before server released headers: {res:?}"),
         () = slow_headers_received.notified() => {}
       }
-      assert!(tokio::time::timeout(Duration::from_millis(120), &mut req_fut).await.is_err(), "connect_timeout should not prematurely abort pending response headers");
+      let canary_err = tokio::select! {
+        res = &mut req_fut => panic!("connect_timeout prematurely aborted pending response headers: {res:?}"),
+        res = timed(http.request(&stall_headers_url, RequestConfig::new().connect_timeout(1000).headers_timeout(80)), "canary headers_timeout should fire") => res.unwrap_err(),
+      };
+      assert_timeout(&canary_err, 80);
       slow_headers_release.notify_one();
       let resp = req_fut.await.unwrap();
       assert_eq!(resp.status, 200);
@@ -845,7 +844,11 @@ mod streaming_and_lifecycle {
         res = &mut req_no_hdr_to => panic!("request finished before server released headers: {res:?}"),
         () = slow_headers_received.notified() => {}
       }
-      assert!(tokio::time::timeout(Duration::from_millis(120), &mut req_no_hdr_to).await.is_err(), "connect_timeout alone must not abort response headers");
+      let canary_err_no_hdr = tokio::select! {
+        res = &mut req_no_hdr_to => panic!("connect_timeout alone prematurely aborted pending response headers: {res:?}"),
+        res = timed(http.request(&stall_headers_url, RequestConfig::new().connect_timeout(1000).headers_timeout(80)), "canary headers_timeout should fire") => res.unwrap_err(),
+      };
+      assert_timeout(&canary_err_no_hdr, 80);
       slow_headers_release.notify_one();
       let resp_no_hdr_to = req_no_hdr_to.await.unwrap();
       assert_eq!(resp_no_hdr_to.status, 200);
@@ -1407,21 +1410,13 @@ mod streaming_and_lifecycle {
       assert_eq!(resp.status, 200);
       assert_eq!(resp.text().await.unwrap(), "ok");
       assert_eq!(server.accepted_conns(), 1);
-      let ticks = Arc::new(AtomicUsize::new(0));
-      let ticks_task = Arc::clone(&ticks);
-      let stop = Arc::new(AtomicBool::new(false));
-      let stop_task = Arc::clone(&stop);
-      let ticker = tokio::spawn(async move {
-        while !stop_task.load(Ordering::SeqCst) {
-          ticks_task.fetch_add(1, Ordering::SeqCst);
-          tokio::task::yield_now().await;
-        }
+      let (progressed_tx, mut progressed_rx) = tokio::sync::oneshot::channel::<()>();
+      let probe = tokio::spawn(async move {
+        let _ = progressed_tx.send(());
       });
       timed(ctx.fiber().dispose(), "Http fiber disposal with NtexHttpTransport timed out").await.unwrap();
-      let ticks_during = ticks.load(Ordering::SeqCst);
-      stop.store(true, Ordering::SeqCst);
-      ticker.await.unwrap();
-      assert!(ticks_during > 0, "expected concurrent task to make progress during fiber disposal");
+      assert!(progressed_rx.try_recv().is_ok(), "expected concurrent task to make progress during fiber disposal");
+      probe.await.unwrap();
       // After fiber disposal closes the transport, subsequent requests must fail cleanly
       // without opening a new connection to the still-running server.
       let post_close_err = expect_err_code(http.get(&url).send().await, HttpErrorCode::NetworkError);
@@ -3042,12 +3037,11 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
 
 mod hardening_and_perf {
   use std::sync::Arc;
-  #[cfg(feature = "compression")]
-  use std::sync::atomic::AtomicBool;
   use std::sync::atomic::{AtomicUsize, Ordering};
   use std::time::Duration;
 
   use crate::common::*;
+  #[cfg(feature = "compression")]
   use cordis_http::HttpErrorCode;
   #[cfg(feature = "compression")]
   use futures_util::StreamExt;
@@ -3075,7 +3069,6 @@ mod hardening_and_perf {
             return;
           }
           let _ = sock.flush().await;
-          tokio::task::yield_now().await;
         }
         let _ = sock.write_all(b"0\r\n\r\n").await;
         let _ = sock.flush().await;
@@ -3084,19 +3077,14 @@ mod hardening_and_perf {
     .await;
     let (ctx, http) = http_default();
     for path in ["/gzip", "/br"] {
-      let (stop, ticks) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
-      let (stop_t, ticks_t) = (Arc::clone(&stop), Arc::clone(&ticks));
-      let ticker = tokio::spawn(async move {
-        while !stop_t.load(Ordering::Relaxed) {
-          ticks_t.fetch_add(1, Ordering::Relaxed);
-          tokio::task::yield_now().await;
-        }
+      let (progressed_tx, mut progressed_rx) = tokio::sync::oneshot::channel::<()>();
+      let probe = tokio::spawn(async move {
+        let _ = progressed_tx.send(());
       });
       let decoded = http.get(server.url_for(path)).send().await.unwrap().bytes().await.unwrap();
-      stop.store(true, Ordering::Relaxed);
-      ticker.await.unwrap();
+      assert!(progressed_rx.try_recv().is_ok(), "concurrent Tokio task must make progress during {path} decompression");
+      probe.await.unwrap();
       assert_eq!(&decoded[..], &payload[..], "decompressed payload mismatch for {path}");
-      assert!(ticks.load(Ordering::Relaxed) > 0, "concurrent Tokio task must make progress during {path} decompression");
     }
     ctx.fiber().dispose().await.unwrap();
   });
@@ -3315,9 +3303,13 @@ mod hardening_and_perf {
     .await;
     let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
     let url = Url::parse(&srv_stale_then_stall.url_for("/budget")).unwrap();
-    // Warm keep-alive socket on srv_stale_then_stall.
-    let warm = transport.fetch(url.clone(), FetchInit { method: "GET".into(), keep_alive: Some(true), pinned_addrs: Some(vec![srv_stale_then_stall.addr()]), ..FetchInit::default() }).await.unwrap();
+    // Warm keep-alive socket on srv_stale_then_stall with the same connect_timeout so the next request reuses it.
+    let warm = transport
+      .fetch(url.clone(), FetchInit { method: "GET".into(), keep_alive: Some(true), connect_timeout: Some(150), pinned_addrs: Some(vec![srv_stale_then_stall.addr()]), ..FetchInit::default() })
+      .await
+      .unwrap();
     assert_eq!(warm.text().await.unwrap(), "warm");
+    assert_eq!((srv_stale_then_stall.accepted_conns(), req_idx.load(Ordering::SeqCst), srv_stall.accepted_conns()), (1, 1, 0));
     // Second request hits stale disconnect -> retries -> stalls, with a second pinned addr also stalling.
     // Shared headers_timeout (150ms) must fire within one budget, not 3 * 150ms.
     let started = Instant::now();
@@ -3336,7 +3328,10 @@ mod hardening_and_perf {
       .await
       .expect_err("stalled retry must time out");
     let elapsed = started.elapsed();
-    assert_err_code(&err, HttpErrorCode::Timeout);
+    assert_timeout(&err, 150);
+    assert_eq!(req_idx.load(Ordering::SeqCst), 3, "expected warm (0) -> stale disconnect (1) -> retried stall (2)");
+    assert_eq!(srv_stale_then_stall.accepted_conns(), 2, "expected 1 warm keep-alive socket + 1 retry socket after stale disconnect");
+    assert_eq!(srv_stall.accepted_conns(), 0, "second pinned address must not be dialed after headers_timeout expires");
     assert!(elapsed < Duration::from_millis(400), "shared headers_timeout must not reset per retry/address (elapsed={elapsed:?})");
     transport.close();
   });
