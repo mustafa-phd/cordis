@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -8,12 +8,11 @@ use cordis_core::{Context, ErrorEvent, EventKey, EventOptions, Fiber, FiberOptio
 use cordis_integrity::{MlDsa65Keypair, blake3_hash};
 use cordis_package_wasm::error::{WasmHostError, WasmLifecycleStage};
 use cordis_package_wasm::host::{OutboundHostMatcher, WasmRpcService, Wire, format_capability_denial, format_capability_denial_with_source};
-use cordis_package_wasm::limits::{DEFAULT_DISK_CACHE_CLEANUP_INTERVAL, DEFAULT_DISK_CACHE_FILES_TOTAL_SIZE_SOFT_LIMIT, WasmDiskCacheConfig};
-use cordis_package_wasm::signature::{TrustStore, encode_wasm_envelope, sign_wasm_artifact};
+use cordis_package_wasm::signature::{encode_wasm_envelope, sign_wasm_artifact};
 use cordis_package_wasm::{
   CapabilitySource, CompileOptions, CompiledWasmPlugin, ComponentOptions, WasmCapabilitySet, WasmEvent, WasmEventEnvelope, WasmInstanceAffinity, WasmLogLevel, WasmLogSink, WasmManifestLimits,
   WasmPluginConfig, WasmPluginHandle, WasmPluginHealth, WasmPluginLoader, WasmPluginManifest, WasmPluginMetricsSnapshot, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile,
-  WasmRpcCallerContext, WasmSource, WasmTrapKind, WasmTrustPolicy, WasmWasiPolicy, WasmWasiPreopenDir, WasmWasiPreopenMode, decode_postcard, encode_postcard,
+  WasmRpcCallerContext, WasmTrapKind, WasmWasiPolicy, WasmWasiPreopenDir, WasmWasiPreopenMode, decode_postcard, encode_postcard,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Barrier, Notify, mpsc};
@@ -21,65 +20,23 @@ use url::Url;
 
 use crate::common::{
   self, OK_EMPTY_BYTES_WAT, PluginSpec, TempDir, build_event_emit_plugin_wasm_with_payload, build_event_forwarding_plugin_wasm, build_event_pubsub_plugin_wasm, build_gated_loop_plugin_wasm,
-  build_plugin, build_prewarm_and_fault_probe_plugin_wasm, build_service_calling_plugin_wasm, build_service_calling_plugin_wasm_with_payload, build_service_dispatch_plugin_wasm,
-  build_static_plugin_wasm, compile_plugin, escape_wat_bytes, poll_until, wait_until,
+  build_prewarm_and_fault_probe_plugin_wasm, build_service_calling_plugin_wasm, build_service_calling_plugin_wasm_with_payload, build_service_dispatch_plugin_wasm, build_static_plugin_wasm,
+  compile_bytes as compile_bytes_opts, compile_file, compile_plugin, default_loader, escape_wat_bytes, mount_compiled, opts_manifest, permissive_loader, poll_until, wait_until,
 };
 
 // ── Shared helpers ──────────────────────────────────────────────────────────
 
-fn permissive_loader(limits: WasmResourceLimits) -> WasmPluginLoader {
-  WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned)
-}
-
-fn default_loader() -> WasmPluginLoader {
-  WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned)
-}
-
 async fn compile_bytes(loader: &WasmPluginLoader, name: &str, bytes: Vec<u8>) -> Result<CompiledWasmPlugin, WasmHostError> {
-  loader.compile(WasmSource::Bytes { name: name.to_owned(), bytes }, CompileOptions::default()).await.map(|o| o.unwrap())
-}
-
-async fn compile_bytes_opts(loader: &WasmPluginLoader, name: &str, bytes: Vec<u8>, opts: CompileOptions) -> Result<CompiledWasmPlugin, WasmHostError> {
-  loader.compile(WasmSource::Bytes { name: name.to_owned(), bytes }, opts).await.map(|o| o.unwrap())
-}
-
-async fn compile_file(loader: &WasmPluginLoader, path: impl Into<PathBuf>, opts: CompileOptions) -> Result<CompiledWasmPlugin, WasmHostError> {
-  loader.compile(WasmSource::File(path.into()), opts).await.map(|o| o.unwrap())
-}
-
-fn opts_manifest(m: WasmPluginManifest) -> CompileOptions {
-  CompileOptions { manifest: Some(m), ..CompileOptions::default() }
+  compile_bytes_opts(loader, name, bytes, CompileOptions::default()).await
 }
 
 async fn mount_active(ctx: &Context, loader: &WasmPluginLoader, name: &str, wasm: Vec<u8>, inject: Inject, manifest: Option<WasmPluginManifest>) -> (Fiber, WasmPluginHandle, WasmPluginObserver) {
   let compiled = compile_bytes_opts(loader, name, wasm, CompileOptions { manifest: manifest.clone(), ..Default::default() }).await.unwrap();
-  let obs = WasmPluginObserver::new();
-  let comp = loader.into_component(compiled, ComponentOptions { inject, manifest, observer: Some(obs.clone()) }).unwrap();
-  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
-  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
-  let handle = obs.latest_handle().expect("handle recorded");
-  (fiber, handle, obs)
+  mount_compiled(ctx, loader, compiled, inject, manifest, WasmPluginConfig::empty(), None).await
 }
 
 fn minimal_bytes(tag: u8) -> Vec<u8> {
   build_static_plugin_wasm(&[tag], &[tag])
-}
-
-fn collect_files_recursively(root: &Path) -> Vec<PathBuf> {
-  let mut files = Vec::new();
-  let mut stack = vec![root.to_path_buf()];
-  while let Some(dir) = stack.pop() {
-    let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-    for entry in entries.flatten() {
-      let p = entry.path();
-      if p.is_dir() {
-        stack.push(p);
-      } else if p.is_file() {
-        files.push(p);
-      }
-    }
-  }
-  files
 }
 
 type CapturedLogs = Arc<Mutex<Vec<(String, WasmLogLevel, String)>>>;
@@ -314,71 +271,6 @@ fn host_matchers_capabilities_limits_wire_and_config_units() {
     vec![WasmWasiPreopenDir { host_path: hstr, guest_path: "/data".into(), mode: WasmWasiPreopenMode::ReadOnly }]
   );
   assert!(req.clamp_to(&WasmWasiPolicy::default(), false, false, false, false, false, false, 0, 0, 1024, 4096).preopened_dirs.is_empty());
-
-  // Disk cache config defaults, toggling, clamping, and Unix directory hardening.
-  let dcfg = WasmDiskCacheConfig::default();
-  assert!(
-    dcfg.enabled
-      && dcfg.directory.is_none()
-      && dcfg.cleanup_interval == Some(DEFAULT_DISK_CACHE_CLEANUP_INTERVAL)
-      && dcfg.files_total_size_soft_limit == Some(DEFAULT_DISK_CACHE_FILES_TOTAL_SIZE_SOFT_LIMIT)
-      && dcfg.fallback_to_memory
-  );
-  assert!(!WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::disabled()), ..Default::default() }).unwrap().is_disk_cache_active());
-  let cdir = TempDir::new("dc-toggle");
-  let en = WasmPluginLoader::with_defaults().unwrap().with_disk_cache_dir(cdir.path()).unwrap();
-  assert!(en.is_disk_cache_active());
-  let off = en.without_disk_cache().unwrap();
-  assert!(!off.is_disk_cache_active() && off.disk_cache_config().is_none());
-  let hlim = WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(cdir.path())), ..Default::default() };
-  assert_eq!(WasmResourceLimits { disk_cache: None, ..Default::default() }.clamp_to(&hlim).disk_cache, hlim.disk_cache);
-
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-    let parent = TempDir::new("dc-unix");
-    let nested = parent.path().join("nested").join("cache");
-    let l0 = WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&nested).fallback_to_memory(false)), ..Default::default() }).unwrap();
-    assert!(l0.is_disk_cache_active() && (std::fs::symlink_metadata(&nested).unwrap().mode() & 0o777) == 0o700 && collect_files_recursively(&nested).is_empty());
-
-    let real_t = parent.path().join("real");
-    std::fs::create_dir(&real_t).unwrap();
-    std::fs::set_permissions(&real_t, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let link = parent.path().join("link");
-    symlink(&real_t, &link).unwrap();
-    let (sink, logs) = capture_sink();
-    assert!(
-      !WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&link).fallback_to_memory(true)), ..Default::default() })
-        .unwrap()
-        .with_log_sink(sink)
-        .is_disk_cache_active()
-    );
-    assert!(logs.lock().unwrap().iter().any(|(n, l, _)| n == "wasm.disk_cache" && *l == WasmLogLevel::Warn));
-    assert!(matches!(
-      WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&link).fallback_to_memory(false)), ..Default::default() }).err().unwrap(),
-      WasmHostError::Wasmtime(_)
-    ));
-
-    let dangling_t = parent.path().join("missing-t");
-    let dangling = parent.path().join("dangling");
-    symlink(&dangling_t, &dangling).unwrap();
-    assert!(
-      WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&dangling).fallback_to_memory(false)), ..Default::default() }).is_err() && !dangling_t.exists()
-    );
-
-    for (lbl, mode) in [("world", 0o777), ("group", 0o770)] {
-      let d = parent.path().join(lbl);
-      std::fs::create_dir(&d).unwrap();
-      std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).unwrap();
-      assert!(WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&d).fallback_to_memory(false)), ..Default::default() }).is_err());
-    }
-
-    let sym_p = parent.path().join("sym-p");
-    symlink(&real_t, &sym_p).unwrap();
-    let sub = sym_p.join("sub").join("c");
-    assert!(WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&sub).fallback_to_memory(false)), ..Default::default() }).unwrap().is_disk_cache_active());
-    assert_eq!(std::fs::symlink_metadata(real_t.join("sub").join("c")).unwrap().mode() & 0o777, 0o700);
-  }
 }
 
 // ── 2. Wire direct, hybrid, recursive, and concurrent event routing ─────────
@@ -980,11 +872,8 @@ async fn pool_parallelism_lifo_reuse_concurrent_disposal_and_metrics() {
   let hc = hm.clone();
   let live = tokio::spawn(async move { hc.call_service("svc", "w", vec![]).await });
   ent.notified().await;
-  let lm = hm.pool_metrics();
-  assert_eq!((lm.max_instances, lm.active_instances, lm.available_permits, lm.idle_instances), (2, 1, 1, 0));
   rel.notify_one();
   assert_eq!(live.await.unwrap().unwrap(), b"done");
-  assert_eq!((hm.pool_metrics().active_instances, hm.pool_metrics().idle_instances), (0, 1));
   let snap = om.snapshot();
   assert!(snap.invocation_count == 1 && snap.total_fuel_consumed > 0 && decode_postcard::<WasmPluginMetricsSnapshot>(&encode_postcard(&snap).unwrap()).unwrap() == snap);
   om.reset_metrics();
@@ -1459,13 +1348,6 @@ async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
   assert_eq!(f_ok.settle().await, FiberSnapshot::Active);
   let ho = oo.latest_handle().unwrap();
   wait_until(&fnot, Duration::from_secs(2), "min_idle", || flags.lock().unwrap().len() >= 3).await;
-  tokio::time::timeout(Duration::from_secs(2), async {
-    while ho.pool_metrics().idle_instances < 3 {
-      tokio::task::yield_now().await;
-    }
-  })
-  .await
-  .unwrap();
   assert_eq!(*flags.lock().unwrap(), vec![false, true, true]);
   assert_eq!(ho.call_service("s", "ok", b"hi".to_vec()).await.unwrap(), b"hi");
   assert_eq!(*wflags.lock().unwrap(), vec![false]);
@@ -1485,7 +1367,6 @@ async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
       .use_component_with(lp.into_component(cp.clone(), ComponentOptions { observer: Some(po.clone()), ..Default::default() }).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default())
       .unwrap();
     assert_eq!(fp.settle().await, FiberSnapshot::Active);
-    assert_eq!(po.latest_handle().unwrap().pool_metrics().idle_instances, 4);
     assert_eq!(pctx.get_named::<WasmRpcService>("pw_svc").unwrap().call("e", b"ok".to_vec()).await.unwrap(), b"ok");
     if run == 0 {
       let fp2 = pctx.components().use_component_with(lp.into_component(cp.clone(), ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
@@ -1530,7 +1411,7 @@ async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
   let lb =
     permissive_loader(WasmResourceLimits { max_concurrent_instances: 4, prewarm_instances: 3, min_idle_instances: 2, max_call_duration: Some(Duration::from_millis(120)), ..Default::default() });
   let (fbw, hbw, _) = mount_active(&ctx, &lb, "bw", build_prewarm_and_fault_probe_plugin_wasm("bw_app", "bw_work"), Inject::from_names(["bw_app", "bw_work"]), None).await;
-  assert_eq!((acnt.load(Ordering::SeqCst), hbw.pool_metrics().idle_instances), (3, 3));
+  assert_eq!(acnt.load(Ordering::SeqCst), 3);
   let mut js = tokio::task::JoinSet::new();
   for _ in 0..3 {
     let h = hbw.clone();
@@ -1548,10 +1429,9 @@ async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
   while let Some(r) = js.join_next().await {
     r.unwrap();
   }
-  assert_eq!((acnt.load(Ordering::SeqCst), hbw.pool_metrics().idle_instances), (4, 4));
+  assert_eq!(acnt.load(Ordering::SeqCst), 4);
   assert!(matches!(hbw.call_service("s", "slow", b"S".to_vec()).await.unwrap_err().trap_kind(), Some(WasmTrapKind::CallTimedOut { .. })));
   fbw.dispose().await.unwrap();
-  assert_eq!(lb.metrics_snapshot().allocator.unwrap().component_instances, 0);
 
   // Disposal cancels in-flight replenishment without leaking instances.
   let (rcnt, rstart) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
@@ -1576,7 +1456,7 @@ async fn prewarm_secondary_apply_replenishment_and_reentrancy_stack() {
   assert!(matches!(hrep.call_service("s", "trap", b"T".to_vec()).await.unwrap_err().trap_kind(), Some(WasmTrapKind::Unreachable)));
   tokio::time::timeout(Duration::from_secs(5), rstart.notified()).await.unwrap();
   tokio::time::timeout(Duration::from_secs(5), frep.dispose()).await.unwrap().unwrap();
-  assert_eq!((hrep.health(), hrep.pool_metrics().idle_instances, lrep.metrics_snapshot().allocator.unwrap().component_instances), (WasmPluginHealth::Disposed, 0, 0));
+  assert_eq!(hrep.health(), WasmPluginHealth::Disposed);
 }
 
 // ── 8. Pooled calls: fast path, contention, disposal, reentrancy, affinity & recycling ──
@@ -2024,87 +1904,14 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
     assert!(matches!(compile_file(&sml, &es_w, CompileOptions::default()).await.err().unwrap(), WasmHostError::CapabilityDenied(_)));
   }
 
-  // Loader metrics snapshot (memory, no-pool, disk cache).
+  // Loader compile & cache count tracking.
   let m_l = default_loader();
-  assert_eq!(m_l.metrics_snapshot().compile_count, 0);
-  assert!(m_l.metrics_snapshot().allocator.is_some());
+  assert_eq!(m_l.compile_count(), 0);
   compile_bytes(&m_l, "m1", minimal_bytes(91)).await.unwrap();
-  assert_eq!((m_l.metrics_snapshot().cached_component_count, m_l.metrics_snapshot().compile_count), (1, 1));
-  assert!(permissive_loader(WasmResourceLimits { enable_pooling_allocator: false, ..Default::default() }).metrics_snapshot().allocator.is_none());
+  assert_eq!((m_l.cached_component_count(), m_l.compile_count()), (1, 1));
 }
 
-// ── 11. Disk cache: cold-start reuse, limits change, corruption recovery, strict trust & fallback ──
-
-#[tokio::test]
-async fn disk_cache_reuse_recovery_trust_and_fallback() {
-  let cdir = TempDir::new("dc-reuse");
-  let (w1, w2) = (build_plugin(1), build_plugin(2));
-  let l1 = default_loader().with_disk_cache_dir(cdir.path()).unwrap();
-  assert!(l1.is_disk_cache_active() && l1.disk_cache_dir().is_some());
-  compile_bytes(&l1, "v1", w1.clone()).await.unwrap();
-  assert!(l1.disk_cache_misses() >= 1 && !collect_files_recursively(cdir.path()).is_empty());
-  drop(l1);
-
-  let l2 = default_loader().with_disk_cache_dir(cdir.path()).unwrap();
-  compile_bytes(&l2, "v1", w1.clone()).await.unwrap();
-  assert!(l2.disk_cache_hits() >= 1 && l2.disk_cache_misses() == 0);
-  compile_bytes(&l2, "v2", w2.clone()).await.unwrap();
-  assert!(l2.disk_cache_misses() >= 1);
-  drop(l2);
-
-  // Limits change + corrupted cache files recover safely.
-  let l_alt = permissive_loader(WasmResourceLimits {
-    enable_pooling_allocator: false,
-    max_wasm_stack_bytes: 1024 * 1024,
-    disk_cache: Some(WasmDiskCacheConfig::with_directory(cdir.path())),
-    ..Default::default()
-  });
-  assert_eq!(compile_bytes(&l_alt, "v1", w1.clone()).await.unwrap().name(), "v1");
-  drop(l_alt);
-  for f in collect_files_recursively(cdir.path()) {
-    std::fs::write(f, b"CORRUPTED_CACHE").unwrap();
-  }
-  let l3 = default_loader().with_disk_cache_dir(cdir.path()).unwrap();
-  assert_eq!(compile_bytes(&l3, "v1", w1).await.unwrap().name(), "v1");
-
-  // Graceful fallback on invalid/unwritable cache path logs warning; strict errors.
-  let fdir = TempDir::new("dc-fb");
-  let blocker = fdir.path().join("file");
-  std::fs::write(&blocker, b"x").unwrap();
-  for bad_path in [blocker.clone(), blocker.join("nested")] {
-    let (sink, logs) = capture_sink();
-    let fl = permissive_loader(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&bad_path).fallback_to_memory(true)), ..Default::default() }).with_log_sink(sink);
-    assert!(!fl.is_disk_cache_active());
-    assert!(logs.lock().unwrap().iter().any(|(n, l, m)| n == "wasm.disk_cache" && *l == WasmLogLevel::Warn && m.contains("memory-only")));
-    assert_eq!(compile_bytes(&fl, "fb", w2.clone()).await.unwrap().name(), "fb");
-    assert!(matches!(
-      WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&bad_path).fallback_to_memory(false)), ..Default::default() }).err().unwrap(),
-      WasmHostError::Wasmtime(_)
-    ));
-  }
-
-  // Strict trust rejects unsigned & tampered before touching disk cache, then caches signed.
-  let sdir = TempDir::new("dc-strict");
-  let kp = MlDsa65Keypair::generate().unwrap();
-  let mut ts = TrustStore::new();
-  ts.insert(kp.public_key().clone()).unwrap();
-  let sw = build_plugin(42);
-  let mut tamp = sw.clone();
-  *tamp.last_mut().unwrap() ^= 0xFF;
-  let env = sign_wasm_artifact(kp.secret_key(), &sw, Some("sc".into()), None).unwrap();
-  let sl1 = WasmPluginLoader::with_defaults().unwrap().with_trust_store(ts.clone()).with_disk_cache_dir(sdir.path()).unwrap();
-  assert!(matches!(compile_bytes(&sl1, "sc", sw.clone()).await.err().unwrap(), WasmHostError::UnsignedPluginRejected { .. }));
-  assert!(matches!(compile_bytes_opts(&sl1, "sc", tamp, CompileOptions { envelope: Some(env.clone()), ..Default::default() }).await.err().unwrap(), WasmHostError::DigestMismatch { .. }));
-  assert!(collect_files_recursively(sdir.path()).is_empty() && sl1.disk_cache_hits() == 0 && sl1.disk_cache_misses() == 0);
-  compile_bytes_opts(&sl1, "sc", sw.clone(), CompileOptions { envelope: Some(env.clone()), ..Default::default() }).await.unwrap();
-  assert!(sl1.disk_cache_misses() >= 1);
-  drop(sl1);
-  let sl2 = WasmPluginLoader::with_defaults().unwrap().with_trust_store(ts).with_disk_cache_dir(sdir.path()).unwrap();
-  compile_bytes_opts(&sl2, "sc", sw, CompileOptions { envelope: Some(env), ..Default::default() }).await.unwrap();
-  assert!(sl2.disk_cache_hits() >= 1 && sl2.disk_cache_misses() == 0);
-}
-
-// ── 12. Current-thread JIT offload, shared epoch ticker, and WASI filesystem preopen ──
+// ── 11. Current-thread JIT offload, shared epoch ticker, and WASI filesystem preopen ──
 
 #[tokio::test(flavor = "current_thread")]
 async fn epoch_ticker_jit_offload_and_wasi_filesystem_preopen() {
@@ -2143,28 +1950,131 @@ async fn epoch_ticker_jit_offload_and_wasi_filesystem_preopen() {
   assert_eq!(clamped.effective_epoch_tick_interval(), Some(Duration::from_millis(1)));
   assert!(poll_until(Duration::from_secs(2), Duration::from_millis(2), || clamped.tick_epoch() >= 1).await);
 
-  // WASI filesystem component instantiates with valid preopen dir and fails cleanly on missing host dir.
-  let wasi_fs_w = wat::parse_str(r#"(component
-    (import "wasi:filesystem/types@0.2.0" (instance $ft (export "descriptor" (type (sub resource)))))
-    (alias export $ft "descriptor" (type $d)) (type $od (own $d)) (type $pe (tuple $od string))
-    (import "wasi:filesystem/preopens@0.2.0" (instance $fp (export "get-directories" (func (result (list $pe))))))
-    (core module $m (memory (export "memory") 1) (global $b (mut i32) (i32.const 4096))
-      (func (export "realloc") (param i32 i32 i32 i32) (result i32) (local $p i32) (local.set $p (global.get $b)) (global.set $b (i32.add (local.get $p) (local.get 3))) (local.get $p))
+  // WASI filesystem component exercises get-directories, open-at, and read under ReadOnly preopen:
+  // permits in-sandbox reads, blocks writes, blocks symlink escapes outside the preopened dir, and fails on missing host dir.
+  let wasi_fs_w = wat::parse_str(
+    r#"(component
+    (import "wasi:filesystem/types@0.2.0" (instance $ft
+      (export "descriptor" (type $descriptor (sub resource)))
+      (type $filesize' u64)
+      (export "filesize" (type $filesize (eq $filesize')))
+      (type $path-flags' (flags "symlink-follow"))
+      (export "path-flags" (type $path-flags (eq $path-flags')))
+      (type $open-flags' (flags "create" "directory" "exclusive" "truncate"))
+      (export "open-flags" (type $open-flags (eq $open-flags')))
+      (type $descriptor-flags' (flags "read" "write" "file-integrity-sync" "data-integrity-sync" "requested-write-sync" "mutate-directory"))
+      (export "descriptor-flags" (type $descriptor-flags (eq $descriptor-flags')))
+      (type $error-code' (enum
+        "access" "would-block" "already" "bad-descriptor" "busy" "deadlock" "quota" "exist"
+        "file-too-large" "illegal-byte-sequence" "in-progress" "interrupted" "invalid" "io"
+        "is-directory" "loop" "too-many-links" "message-size" "name-too-long" "no-device"
+        "no-entry" "no-lock" "insufficient-memory" "insufficient-space" "not-directory"
+        "not-empty" "not-recoverable" "unsupported" "no-tty" "no-such-device" "overflow"
+        "not-permitted" "pipe" "read-only" "invalid-seek" "text-file-busy" "cross-device"))
+      (export "error-code" (type $error-code (eq $error-code')))
+      (type $bdesc (borrow $descriptor))
+      (type $odesc (own $descriptor))
+      (export "[method]descriptor.open-at" (func
+        (param "self" $bdesc) (param "path-flags" $path-flags) (param "path" string)
+        (param "open-flags" $open-flags) (param "flags" $descriptor-flags)
+        (result (result $odesc (error $error-code)))))
+      (export "[method]descriptor.read" (func
+        (param "self" $bdesc) (param "length" $filesize) (param "offset" $filesize)
+        (result (result (tuple (list u8) bool) (error $error-code)))))
+    ))
+    (alias export $ft "descriptor" (type $d))
+    (type $od (own $d))
+    (type $pe (tuple $od string))
+    (import "wasi:filesystem/preopens@0.2.0" (instance $fp
+      (export "get-directories" (func (result (list $pe))))))
+    (core module $mem_mod
+      (memory (export "memory") 2)
+      (global $b (mut i32) (i32.const 4096))
+      (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+        (local $p i32) (local $mask i32)
+        (local.set $mask (i32.sub (local.get 2) (i32.const 1)))
+        (local.set $p (i32.and (i32.add (global.get $b) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+        (global.set $b (i32.add (local.get $p) (local.get 3)))
+        (local.get $p)))
+    (core instance $mem_inst (instantiate $mem_mod))
+    (alias core export $mem_inst "memory" (core memory $mem))
+    (alias core export $mem_inst "realloc" (core func $r))
+    (alias export $fp "get-directories" (func $get_dirs))
+    (alias export $ft "[method]descriptor.open-at" (func $open_at))
+    (alias export $ft "[method]descriptor.read" (func $read_desc))
+    (core func $c_get_dirs (canon lower (func $get_dirs) (memory $mem) (realloc $r)))
+    (core func $c_open_at (canon lower (func $open_at) (memory $mem) (realloc $r)))
+    (core func $c_read (canon lower (func $read_desc) (memory $mem) (realloc $r)))
+    (core module $m
+      (import "env" "memory" (memory 2))
+      (import "env" "get_dirs" (func $get_dirs (param i32)))
+      (import "env" "open_at" (func $open_at (param i32 i32 i32 i32 i32 i32 i32)))
+      (import "env" "read" (func $read (param i32 i64 i64 i32)))
+      (data (i32.const 1024) "no-preopen")
+      (data (i32.const 1040) "open-denied")
+      (data (i32.const 1056) "read-failed")
+      (data (i32.const 1072) "opened-rw")
       (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
       (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-      (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256))
+      (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+        (local $dir i32) (local $fd i32) (local $is_write i32)
+        (call $get_dirs (i32.const 512))
+        (if (i32.eqz (i32.load (i32.const 516))) (then
+          (i32.store (i32.const 256) (i32.const 1)) (i32.store (i32.const 260) (i32.const 1024)) (i32.store (i32.const 264) (i32.const 10))
+          (return (i32.const 256))))
+        (local.set $dir (i32.load (i32.load (i32.const 512))))
+        (local.set $is_write (i32.and (i32.gt_u (local.get $ml) (i32.const 0)) (i32.eq (i32.load8_u (local.get $mp)) (i32.const 119))))
+        (if (local.get $is_write)
+          (then (call $open_at (local.get $dir) (i32.const 0) (local.get $pp) (local.get $pl) (i32.const 1) (i32.const 2) (i32.const 544)))
+          (else (call $open_at (local.get $dir) (i32.const 1) (local.get $pp) (local.get $pl) (i32.const 0) (i32.const 1) (i32.const 544))))
+        (if (i32.load8_u (i32.const 544)) (then
+          (i32.store (i32.const 256) (i32.const 1)) (i32.store (i32.const 260) (i32.const 1040)) (i32.store (i32.const 264) (i32.const 11))
+          (return (i32.const 256))))
+        (if (local.get $is_write) (then
+          (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 1072)) (i32.store (i32.const 264) (i32.const 9))
+          (return (i32.const 256))))
+        (local.set $fd (i32.load (i32.const 548)))
+        (call $read (local.get $fd) (i64.const 64) (i64.const 0) (i32.const 576))
+        (if (i32.load8_u (i32.const 576)) (then
+          (i32.store (i32.const 256) (i32.const 1)) (i32.store (i32.const 260) (i32.const 1056)) (i32.store (i32.const 264) (i32.const 11))
+          (return (i32.const 256))))
+        (i32.store (i32.const 256) (i32.const 0))
+        (i32.store (i32.const 260) (i32.load (i32.const 580)))
+        (i32.store (i32.const 264) (i32.load (i32.const 584)))
+        (i32.const 256))
       (func (export "dispose")))
-    (core instance $i (instantiate $m)) (alias core export $i "memory" (core memory $mem)) (alias core export $i "realloc" (core func $r))
+    (core instance $i (instantiate $m (with "env" (instance
+      (export "memory" (memory $mem)) (export "get_dirs" (func $c_get_dirs))
+      (export "open_at" (func $c_open_at)) (export "read" (func $c_read))))))
     (func $a (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $r)))
     (func $e (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $r)))
     (func $c (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $r)))
     (func $dp (canon lift (core func $i "dispose")))
     (instance $g (export "apply" (func $a)) (export "on-event" (func $e)) (export "on-call" (func $c)) (export "dispose" (func $dp)))
-    (export "cordis:plugin/guest@1.0.0" (instance $g)))"#).unwrap();
+    (export "cordis:plugin/guest@1.0.0" (instance $g)))"#,
+  )
+  .unwrap();
+  let preopen_dir = tmp.path().join("preopen");
+  std::fs::create_dir(&preopen_dir).unwrap();
+  std::fs::write(preopen_dir.join("hello.txt"), b"wasi-readonly-ok").unwrap();
+  let outside_secret = tmp.path().join("outside-secret.txt");
+  std::fs::write(&outside_secret, b"top-secret-outside").unwrap();
+  #[cfg(unix)]
+  std::os::unix::fs::symlink(&outside_secret, preopen_dir.join("escape-link")).unwrap();
+
   let ctx = Context::new();
-  let wl = default_loader().with_wasi_policy(WasmWasiPolicy::new().with_read_only_dir(tmp.path().to_string_lossy().into_owned(), "/data"));
+  let wl = default_loader().with_wasi_policy(WasmWasiPolicy::new().with_read_only_dir(preopen_dir.to_string_lossy().into_owned(), "/data"));
   let (fw, hw, _) = mount_active(&ctx, &wl, "wasi-fs", wasi_fs_w.clone(), Inject::default(), None).await;
-  assert!(hw.call_service_bytes("s", "ok", &[]).await.unwrap().is_empty());
+  // Read inside ReadOnly preopen succeeds and returns exact file bytes.
+  assert_eq!(hw.call_service_bytes("fs", "read", b"hello.txt").await.unwrap(), b"wasi-readonly-ok");
+  // Write/create inside ReadOnly preopen is blocked and does not create or modify files.
+  assert!(hw.call_service_bytes("fs", "write", b"evil.txt").await.is_err());
+  assert!(!preopen_dir.join("evil.txt").exists());
+  assert!(hw.call_service_bytes("fs", "write", b"hello.txt").await.is_err());
+  // Path traversal and symlink escapes outside the preopened directory are blocked.
+  assert!(hw.call_service_bytes("fs", "read", b"../outside-secret.txt").await.is_err());
+  #[cfg(unix)]
+  assert!(hw.call_service_bytes("fs", "read", b"escape-link").await.is_err());
   fw.dispose().await.unwrap();
 
   let bl = default_loader().with_wasi_policy(WasmWasiPolicy::new().with_read_only_dir(tmp.path().join("nope").to_string_lossy().into_owned(), "/data"));
@@ -2280,6 +2190,57 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
   svc.call_with_context(&plugin_a, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: a_open.stream_id, chunk: b"ok-from-a".to_vec() }).unwrap()).await.unwrap();
   svc.call_with_context(&plugin_a, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: a_open.stream_id }).unwrap()).await.unwrap();
   assert_eq!(fs.read_bytes(Url::parse("mem:///sandbox/plugin_a/owned.bin").unwrap()).await.unwrap(), b"ok-from-a");
+
+  // Plugin-scoped per-chunk cap (max_payload_bytes), cumulative cap (64 * max_payload_bytes), and fiber-disposal cleanup.
+  let limits_small = WasmResourceLimits { max_payload_bytes: 256, max_open_http_streams: 1, ..WasmResourceLimits::default() };
+  fs.mkdir_all(Url::parse("mem:///sandbox/plugin_cap/").unwrap()).await.unwrap();
+  let plugin_cap = WasmRpcCallerContext::for_plugin(303, Arc::new(HashSet::new()), &limits_small).with_fs_root(Some("plugin_cap".into()));
+  let cap_open: WriteStreamOpenResponse =
+    decode_postcard(&svc.call_with_context(&plugin_cap, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "capped.bin".into() }).unwrap()).await.unwrap()).unwrap();
+  // Per-chunk payload exceeding max_payload_bytes (256) is rejected while keeping the stream usable.
+  let chunk_err =
+    svc.call_with_context(&plugin_cap, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: cap_open.stream_id, chunk: vec![0xBB; 257] }).unwrap()).await.unwrap_err();
+  assert!(chunk_err.contains("exceeds"), "unexpected per-chunk cap error: {chunk_err}");
+  // Cumulative write-stream cap (256 * 64 = 16_384 bytes): 81 * 200 = 16_200 succeeds; next 200 (16_400) exceeds cap & cleans up.
+  for _ in 0..81 {
+    svc.call_with_context(&plugin_cap, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: cap_open.stream_id, chunk: vec![0xCC; 200] }).unwrap()).await.unwrap();
+  }
+  assert!(
+    svc
+      .call_with_context(&plugin_cap, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: cap_open.stream_id, chunk: vec![0xCC; 200] }).unwrap())
+      .await
+      .unwrap_err()
+      .contains("cumulative write size")
+  );
+  assert!(svc.call_with_context(&plugin_cap, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: cap_open.stream_id }).unwrap()).await.is_err());
+  assert!(fs.stat(Url::parse("mem:///sandbox/plugin_cap/capped.bin").unwrap()).await.is_err());
+
+  // Fiber-disposal cleanup: disposing the owning plugin fiber aborts in-flight write streams, frees quota, and leaves no partial file.
+  fs.mkdir_all(Url::parse("mem:///sandbox/plugin_disp/").unwrap()).await.unwrap();
+  let disp_ctx = Context::new();
+  let captured_ctx = Arc::new(Mutex::new(None::<Context>));
+  let cap_slot = Arc::clone(&captured_ctx);
+  let fiber = disp_ctx
+    .inject(Inject::default(), move |c: Context| {
+      *cap_slot.lock().unwrap() = Some(c);
+      Ok(cordis_core::EffectOutput::None)
+    })
+    .unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let fiber_ctx = captured_ctx.lock().unwrap().take().unwrap();
+  let plugin_disp = WasmRpcCallerContext::for_plugin(404, Arc::new(HashSet::new()), &limits_small).with_fs_root(Some("plugin_disp".into())).with_context(fiber_ctx);
+  let disp_open: WriteStreamOpenResponse =
+    decode_postcard(&svc.call_with_context(&plugin_disp, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "abandoned.bin".into() }).unwrap()).await.unwrap()).unwrap();
+  svc.call_with_context(&plugin_disp, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: disp_open.stream_id, chunk: vec![0xDD; 128] }).unwrap()).await.unwrap();
+  fiber.dispose().await.unwrap();
+  assert!(svc.call_with_context(&plugin_disp, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: disp_open.stream_id, chunk: vec![0xEE; 16] }).unwrap()).await.is_err());
+  assert!(svc.call_with_context(&plugin_disp, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: disp_open.stream_id }).unwrap()).await.is_err());
+  assert!(fs.stat(Url::parse("mem:///sandbox/plugin_disp/abandoned.bin").unwrap()).await.is_err());
+  // Quota slot was released by fiber disposal so a fresh caller for the same owner can open a new stream.
+  let plugin_disp_fresh = WasmRpcCallerContext::for_plugin(404, Arc::new(HashSet::new()), &limits_small).with_fs_root(Some("plugin_disp".into()));
+  let reopened: WriteStreamOpenResponse =
+    decode_postcard(&svc.call_with_context(&plugin_disp_fresh, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "after_dispose.bin".into() }).unwrap()).await.unwrap()).unwrap();
+  svc.call_with_context(&plugin_disp_fresh, "write_stream_abort", encode_postcard(&WriteStreamAbortRequest { stream_id: reopened.stream_id }).unwrap()).await.unwrap();
 }
 
 #[cfg(feature = "bridge-ssr")]
@@ -2408,8 +2369,8 @@ async fn ssr_head_hooks_fan_out_concurrently_in_priority_order_and_overlap_rende
 }
 
 #[tokio::test]
-async fn loader_load_bytes_load_file_and_file_kv_borrowed_persistence() {
-  // 1. WasmPluginLoader::load_bytes and load_file one-step DX helpers (with and without manifest).
+async fn loader_load_bytes_and_load_file_helpers() {
+  // WasmPluginLoader::load_bytes and load_file one-step DX helpers (with and without manifest).
   let wasm = compile_plugin(
     "dx-echo",
     PluginSpec { on_call: r#"(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (local.get 4)) (i32.store (i32.const 264) (local.get 5)) (i32.const 256)"#, ..Default::default() },
@@ -2436,147 +2397,6 @@ async fn loader_load_bytes_load_file_and_file_kv_borrowed_persistence() {
   assert_eq!(h2.call_service_bytes("svc", "echo", b"from-file").await.unwrap(), b"from-file");
   f1.dispose().await.unwrap();
   f2.dispose().await.unwrap();
-
-  // 2. FileKvBackend borrowed-record serialization across set, CAS, increment, set_many, delete_many, and compaction.
-  #[cfg(feature = "bridges")]
-  {
-    use cordis_package_wasm::bridges::{FileKvBackend, KvBackend};
-    use cordis_package_wasm::wire::services::kv::{KvCasResult, KvSetEntry};
-
-    let kv_dir = TempDir::new("file-kv-borrowed");
-    {
-      let fb = FileKvBackend::open(kv_dir.path()).unwrap().with_compact_threshold(4);
-      fb.set("s".into(), "k1".into(), b"v1".to_vec(), None).await.unwrap();
-      let v1 = fb.get_versioned("s".into(), "k1".into()).await.unwrap().unwrap().version;
-      let cas = fb.compare_and_swap("s".into(), "k1".into(), Some(v1), b"v1-cas".to_vec(), None).await.unwrap();
-      assert!(matches!(cas, KvCasResult::Swapped { .. }));
-      assert_eq!(fb.increment("s".into(), "cnt".into(), 5, None).await.unwrap(), 5);
-      fb.set_many(
-        "s".into(),
-        vec![
-          KvSetEntry { key: "m1".into(), value: b"a".to_vec(), ttl_ms: None },
-          KvSetEntry { key: "m2".into(), value: b"b".to_vec(), ttl_ms: None },
-          KvSetEntry { key: "m1".into(), value: b"a2".to_vec(), ttl_ms: None },
-        ],
-        None,
-      )
-      .await
-      .unwrap();
-      assert_eq!(fb.delete_many("s".into(), vec!["m2".into()]).await.unwrap(), 1);
-    }
-    let reopened = FileKvBackend::open(kv_dir.path()).unwrap();
-    assert_eq!(reopened.get("s".into(), "k1".into()).await.unwrap().as_deref(), Some(b"v1-cas".as_slice()));
-    assert_eq!(reopened.get("s".into(), "cnt".into()).await.unwrap().as_deref(), Some(b"5".as_slice()));
-    assert_eq!(reopened.get("s".into(), "m1".into()).await.unwrap().as_deref(), Some(b"a2".as_slice()));
-    assert_eq!(reopened.get("s".into(), "m2".into()).await.unwrap(), None);
-  }
-}
-
-#[cfg(feature = "bridges")]
-#[tokio::test]
-async fn file_kv_hardening_expired_increment_corrupt_length_torn_tail_and_rollback() {
-  use cordis_package_wasm::bridges::{FileKvBackend, KvBackend};
-  use cordis_package_wasm::wire::services::kv::KvSetEntry;
-  use std::io::Write;
-
-  // 1. Incrementing an expired counter with ttl_ms = None clears stale wall_expiries so it survives compact + reopen.
-  let exp_dir = TempDir::new("file-kv-expired-incr");
-  {
-    let fb = FileKvBackend::open(exp_dir.path()).unwrap();
-    assert_eq!(fb.increment("s".into(), "cnt".into(), 10, Some(1)).await.unwrap(), 10);
-    while fb.get("s".into(), "cnt".into()).await.unwrap().is_some() {
-      tokio::task::yield_now().await;
-    }
-    assert_eq!(fb.increment("s".into(), "cnt".into(), 3, None).await.unwrap(), 3);
-    fb.compact("s").unwrap();
-  }
-  {
-    let reopened = FileKvBackend::open(exp_dir.path()).unwrap();
-    assert_eq!(reopened.get("s".into(), "cnt".into()).await.unwrap().as_deref(), Some(b"3".as_slice()));
-  }
-
-  // 2. Corrupt huge-length and zero-length records fail cleanly without OOM.
-  let huge_dir = TempDir::new("file-kv-huge-len");
-  std::fs::write(huge_dir.join("bad.kvlog"), [&u32::MAX.to_le_bytes()[..], &[0xAA; 8]].concat()).unwrap();
-  let err = FileKvBackend::open(huge_dir.path()).err().unwrap();
-  assert!(err.contains("exceeds maximum") || err.contains("corrupt"), "unexpected error: {err}");
-
-  let zero_dir = TempDir::new("file-kv-zero-len");
-  std::fs::write(zero_dir.join("zero.kvlog"), 0u32.to_le_bytes()).unwrap();
-  assert!(FileKvBackend::open(zero_dir.path()).is_err());
-
-  // 3. Torn-tail recovery (truncated 2-byte header and truncated payload) preserves prior records and truncates tail.
-  let torn_dir = TempDir::new("file-kv-torn-tail");
-  let log_path = torn_dir.join("s.kvlog");
-  {
-    let fb = FileKvBackend::open(torn_dir.path()).unwrap();
-    fb.set("s".into(), "k1".into(), b"v1".to_vec(), None).await.unwrap();
-  }
-  let valid_len = std::fs::metadata(&log_path).unwrap().len();
-  // Case A: truncated 2-byte header.
-  {
-    let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
-    f.write_all(&[0x10, 0x00]).unwrap();
-  }
-  {
-    let fb = FileKvBackend::open(torn_dir.path()).unwrap();
-    assert_eq!(std::fs::metadata(&log_path).unwrap().len(), valid_len);
-    assert_eq!(fb.get("s".into(), "k1".into()).await.unwrap().as_deref(), Some(b"v1".as_slice()));
-    fb.set("s".into(), "k2".into(), b"v2".to_vec(), None).await.unwrap();
-  }
-  let valid_len_2 = std::fs::metadata(&log_path).unwrap().len();
-  // Case B: valid length header (100) with only 12 payload bytes.
-  {
-    let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
-    f.write_all(&100u32.to_le_bytes()).unwrap();
-    f.write_all(&[0x55; 12]).unwrap();
-  }
-  {
-    let fb = FileKvBackend::open(torn_dir.path()).unwrap();
-    assert_eq!(std::fs::metadata(&log_path).unwrap().len(), valid_len_2);
-    assert_eq!(fb.get("s".into(), "k1".into()).await.unwrap().as_deref(), Some(b"v1".as_slice()));
-    assert_eq!(fb.get("s".into(), "k2".into()).await.unwrap().as_deref(), Some(b"v2".as_slice()));
-  }
-
-  // 4. Failed disk persistence rolls back in-memory KvStore state across all mutating operations.
-  let rb_dir = TempDir::new("file-kv-rollback");
-  let rb_log = rb_dir.join("s.kvlog");
-  let fb = FileKvBackend::open(rb_dir.path()).unwrap();
-  fb.set("s".into(), "k1".into(), b"v1".to_vec(), None).await.unwrap();
-  fb.set("s".into(), "k2".into(), b"v2".to_vec(), None).await.unwrap();
-  assert_eq!(fb.increment("s".into(), "cnt".into(), 10, None).await.unwrap(), 10);
-  let ver_k1 = fb.get_versioned("s".into(), "k1".into()).await.unwrap().unwrap().version;
-
-  // Sabotage s.kvlog by replacing it with a directory so OpenOptions::open fails deterministically.
-  std::fs::remove_file(&rb_log).unwrap();
-  std::fs::create_dir(&rb_log).unwrap();
-
-  assert!(fb.set("s".into(), "k1".into(), b"bad".to_vec(), None).await.is_err());
-  assert_eq!(fb.get("s".into(), "k1".into()).await.unwrap().as_deref(), Some(b"v1".as_slice()));
-
-  assert!(fb.delete("s".into(), "k1".into()).await.is_err());
-  assert_eq!(fb.get("s".into(), "k1".into()).await.unwrap().as_deref(), Some(b"v1".as_slice()));
-
-  assert!(fb.increment("s".into(), "cnt".into(), 5, None).await.is_err());
-  assert_eq!(fb.get("s".into(), "cnt".into()).await.unwrap().as_deref(), Some(b"10".as_slice()));
-
-  assert!(fb.compare_and_swap("s".into(), "k1".into(), Some(ver_k1), b"bad-cas".to_vec(), None).await.is_err());
-  let after_cas = fb.get_versioned("s".into(), "k1".into()).await.unwrap().unwrap();
-  assert_eq!((after_cas.value.as_slice(), after_cas.version), (b"v1".as_slice(), ver_k1));
-
-  assert!(
-    fb.set_many("s".into(), vec![KvSetEntry { key: "k1".into(), value: b"bad-batch".to_vec(), ttl_ms: None }, KvSetEntry { key: "new_k".into(), value: b"nv".to_vec(), ttl_ms: None }], None,)
-      .await
-      .is_err()
-  );
-  assert_eq!(fb.get("s".into(), "k1".into()).await.unwrap().as_deref(), Some(b"v1".as_slice()));
-  assert_eq!(fb.get("s".into(), "new_k".into()).await.unwrap(), None);
-
-  assert!(fb.delete_many("s".into(), vec!["k1".into(), "k2".into()]).await.is_err());
-  assert_eq!(fb.get("s".into(), "k1".into()).await.unwrap().as_deref(), Some(b"v1".as_slice()));
-  assert_eq!(fb.get("s".into(), "k2".into()).await.unwrap().as_deref(), Some(b"v2".as_slice()));
-
-  std::fs::remove_dir(&rb_log).unwrap();
 }
 
 #[cfg(feature = "bridges")]

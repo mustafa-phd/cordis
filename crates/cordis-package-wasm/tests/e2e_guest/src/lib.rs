@@ -137,46 +137,84 @@ impl CordisPlugin for E2eGuestPlugin {
         encode(&count).map_err(|e| e.to_string())
       }
       "register_inbound_streaming_routes" => {
-        use cordis_package_sdk::{HttpResponseEnvelope, HttpRouter, HttpStreamBody, services::server::HttpStreamChunkResponse};
+        use cordis_package_sdk::services::server::{HttpResponseEnvelope, HttpStreamChunkResponse, HttpStreamRouteCloseResponse, HttpStreamRouteResponse};
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicU64, Ordering};
 
-        let ids = HttpRouter::new()
-          .inbound_stream_route("POST", "/stream-upload", |mut req| {
-            if req.header("x-reject") == Some("1") {
-              return Ok(HttpResponseEnvelope::text("unauthorized").status(401));
-            }
-            if req.header("x-gate") == Some("1") {
-              let sid = req.body().stream_id();
-              call_raw("stream_gate", "pause", &sid.to_le_bytes())?;
-            }
-            let mut total: u64 = 0;
-            let mut chunks: u64 = 0;
-            let mut sig: u64 = 0;
-            loop {
-              let chunk = req.body().read_chunk(Some(64 * 1024))?;
-              if !chunk.chunk.is_empty() {
-                chunks = chunks.saturating_add(1);
-                let first = u64::from(chunk.chunk[0]);
-                let last = u64::from(chunk.chunk[chunk.chunk.len() - 1]);
-                sig = sig.wrapping_mul(31).wrapping_add(first).wrapping_mul(31).wrapping_add(last);
+        thread_local! {
+          static DUPLEX_STREAMS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
+        }
+        static NEXT_DUPLEX_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
+        let upload_id = cordis_package_sdk::rpc::server::register_inbound_streaming_route_handler("POST", "/stream-upload", "e2e_stream_upload", |req| {
+          let sid = req.body_stream_id;
+          let header = |name: &str| cordis_package_sdk::services::http::find_http_header(&req.headers, name);
+          if header("x-reject") == Some("1") {
+            let _ = cordis_package_sdk::rpc::server::request_body_close(sid);
+            return Ok(HttpResponseEnvelope::text("unauthorized").status(401));
+          }
+          if header("x-gate") == Some("1")
+            && let Err(err) = call_raw("stream_gate", "pause", &sid.to_le_bytes())
+          {
+            let _ = cordis_package_sdk::rpc::server::request_body_close(sid);
+            return Err(err);
+          }
+          let mut total: u64 = 0;
+          let mut chunks: u64 = 0;
+          let mut sig: u64 = 0;
+          loop {
+            let chunk = match cordis_package_sdk::rpc::server::request_body_read(sid, Some(64 * 1024)) {
+              Ok(c) => c,
+              Err(err) => {
+                let _ = cordis_package_sdk::rpc::server::request_body_close(sid);
+                return Err(err);
               }
-              total = total.saturating_add(chunk.chunk.len() as u64);
-              if chunk.eof {
-                break;
-              }
+            };
+            if !chunk.chunk.is_empty() {
+              chunks = chunks.saturating_add(1);
+              let first = u64::from(chunk.chunk[0]);
+              let last = u64::from(chunk.chunk[chunk.chunk.len() - 1]);
+              sig = sig.wrapping_mul(31).wrapping_add(first).wrapping_mul(31).wrapping_add(last);
             }
-            Ok(HttpResponseEnvelope::text(format!("{total}:{chunks}:{sig}")))
-          })
-          .duplex_stream_route("POST", "/duplex-echo", |req| {
-            let mut body = req.into_body();
-            Ok(HttpStreamBody::ok().chunks(move |max_bytes| {
-              let limit = max_bytes.unwrap_or(16 * 1024).min(16 * 1024);
-              let read = body.read_chunk(Some(limit))?;
-              let upper: Vec<u8> = read.chunk.into_iter().map(|b| b.to_ascii_uppercase()).collect();
-              Ok(HttpStreamChunkResponse { chunk: upper, eof: read.eof })
-            }))
-          })
-          .register()?;
-        encode(&ids).map_err(|e| e.to_string())
+            total = total.saturating_add(chunk.chunk.len() as u64);
+            if chunk.eof {
+              break;
+            }
+          }
+          Ok(HttpResponseEnvelope::text(format!("{total}:{chunks}:{sig}")))
+        })?;
+
+        cordis_package_sdk::rpc::server::on_stream_chunk(|req| {
+          let body_sid = DUPLEX_STREAMS.with(|m| m.borrow().get(&req.stream_id).copied()).ok_or_else(|| format!("unknown stream {}", req.stream_id))?;
+          let limit = req.max_bytes.unwrap_or(16 * 1024).min(16 * 1024);
+          let read = match cordis_package_sdk::rpc::server::request_body_read(body_sid, Some(limit)) {
+            Ok(r) => r,
+            Err(err) => {
+              DUPLEX_STREAMS.with(|m| m.borrow_mut().remove(&req.stream_id));
+              let _ = cordis_package_sdk::rpc::server::request_body_close(body_sid);
+              return Err(err);
+            }
+          };
+          if read.eof {
+            DUPLEX_STREAMS.with(|m| m.borrow_mut().remove(&req.stream_id));
+          }
+          let upper: Vec<u8> = read.chunk.into_iter().map(|b| b.to_ascii_uppercase()).collect();
+          Ok(HttpStreamChunkResponse { chunk: upper, eof: read.eof })
+        });
+        cordis_package_sdk::rpc::server::on_stream_close(|req| {
+          let removed = DUPLEX_STREAMS.with(|m| m.borrow_mut().remove(&req.stream_id));
+          if let Some(body_sid) = removed {
+            let _ = cordis_package_sdk::rpc::server::request_body_close(body_sid);
+          }
+          Ok(HttpStreamRouteCloseResponse { closed: removed.is_some() })
+        });
+
+        let duplex_id = cordis_package_sdk::rpc::server::register_duplex_streaming_route_handler("POST", "/duplex-echo", "e2e_duplex_echo", |req| {
+          let stream_id = NEXT_DUPLEX_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+          DUPLEX_STREAMS.with(|m| m.borrow_mut().insert(stream_id, req.body_stream_id));
+          Ok(HttpStreamRouteResponse { status: 200, status_text: String::new(), headers: Vec::new(), stream_id, initial_chunk: Vec::new(), eof: false })
+        })?;
+        encode(&vec![upload_id, duplex_id]).map_err(|e| e.to_string())
       }
       other => Err(format!("unknown method: {other}")),
     })?;
@@ -226,7 +264,7 @@ fn exercise_all_sdk_rpc() -> Result<u32, String> {
   calls += 1;
   let get_resp = rpc::http::get("https://api.example.test/get")?;
   ensure(get_resp.status == 200 && get_resp.body == b"pong", "http.get mismatch")?;
-  let post_b = rpc::http::post_bytes("https://api.example.test/bytes", b"raw".to_vec())?;
+  let post_b = rpc::http::post_bytes("https://api.example.test/bytes", b"raw")?;
   ensure(post_b.status == 200 && post_b.body == b"raw", "http.post_bytes mismatch")?;
   let post_p = rpc::http::post_postcard("https://api.example.test/pc", &42u32)?;
   ensure(post_p.status == 200 && decode::<u32>(&post_p.body).map_err(|e| e.to_string())? == 42, "http.post_postcard mismatch")?;

@@ -503,33 +503,6 @@ fn contains_ascii_ci_any(haystack: &str, needles: &[&[u8]]) -> bool {
   needles.iter().any(|n| bytes.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)))
 }
 
-#[cfg(feature = "runtime")]
-trait PullStream {
-  fn pull_chunk(&mut self, limit: Option<u32>) -> Result<(Vec<u8>, bool), String>;
-  fn close_stream(&mut self);
-  fn read_bounded(&mut self, max_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-      let remaining = max_bytes.saturating_sub(out.len());
-      let limit = u32::try_from(remaining.saturating_add(1)).unwrap_or(u32::MAX);
-      let (chunk, eof) = self.pull_chunk(Some(limit)).inspect_err(|_| self.close_stream())?;
-      if chunk.len() > remaining {
-        let total = out.len().saturating_add(chunk.len());
-        self.close_stream();
-        return Err(format!("{label} exceeded max_bytes limit ({total} > {max_bytes})"));
-      }
-      if out.is_empty() {
-        out = chunk;
-      } else {
-        out.extend_from_slice(&chunk);
-      }
-      if eof {
-        return Ok(out);
-      }
-    }
-  }
-}
-
 #[cfg(all(feature = "runtime", target_arch = "wasm32"))]
 mod host {
   use crate::HostLogLevel;
@@ -626,8 +599,7 @@ pub use rpc::{kv::KvStore, logger::Logger};
 pub use runtime::with_host_call_handler;
 #[cfg(feature = "runtime")]
 pub use runtime::{
-  HttpNext, HttpRouteKind, HttpRouter, HttpStreamBody, HttpStreamProducer, IncomingRequest, RequestBodyReader, ServiceRouter, call, call_raw, debug, emit, emit_raw, error, info, log, on, on_dispose,
-  on_raw, provide, register_callback, register_callback_raw, trace, unregister_callback, warn,
+  ServiceRouter, call, call_raw, debug, emit, emit_raw, error, info, log, on, on_dispose, on_raw, provide, register_callback, register_callback_raw, trace, unregister_callback, warn,
 };
 pub use serde::{Deserialize, Serialize};
 pub use services::logger::HostLogLevel;
@@ -635,277 +607,22 @@ pub use services::server::{
   HttpRequestBodyCloseRequest, HttpRequestBodyCloseResponse, HttpRequestBodyReadRequest, HttpRequestBodyReadResponse, HttpRequestEnvelope, HttpResponseEnvelope, HttpStreamingRequestEnvelope,
   POSTCARD_CONTENT_TYPE,
 };
-pub use services::{
-  SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, env, http, kv, logger, server, ssr, timer, variables,
-};
+#[cfg(feature = "ssr")]
+pub use services::ssr;
+pub use services::{SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, env, http, kv, logger, server, timer, variables};
 
-/// Guest byte-bus runtime, local callback dispatch, and declarative RPC/HTTP routers.
+/// Guest byte-bus runtime, local callback dispatch, and declarative RPC router.
 #[cfg(feature = "runtime")]
 pub mod runtime {
   use crate::codec::{DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError, decode, encode_into_bounded};
-  use crate::services::SERVICE_SERVER;
-  use crate::services::server::{
-    HttpRequestBodyReadResponse, HttpRequestEnvelope, HttpResponseEnvelope, HttpStreamChunkRequest, HttpStreamChunkResponse, HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse,
-    HttpStreamRouteResponse, HttpStreamingRequestEnvelope,
-  };
-  use crate::{BTreeMap, HostLogLevel, String, ToString, Vec, decode_str, encode_str, format, host, rpc, vec};
-  use alloc::{boxed::Box, sync::Arc};
+  use crate::{HostLogLevel, String, ToString, Vec, decode_str, encode_str, format, host, vec};
+  use alloc::boxed::Box;
   use serde::{Serialize, de::DeserializeOwned};
-  use std::collections::{HashMap as Map, hash_map::Entry as MapEntry};
-
-  /// Next-handler callback passed to [`HttpRouter::wrap`] middleware layers.
-  pub type HttpNext<'a> = &'a mut dyn FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String>;
-  /// Pull-based chunk producer for a managed streaming HTTP route.
-  pub type HttpStreamProducer = Box<dyn FnMut(Option<u32>) -> Result<HttpStreamChunkResponse, String> + Send>;
-
-  /// Kind of HTTP route registered by [`HttpRouter`].
-  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-  pub enum HttpRouteKind {
-    Buffered,
-    Streaming,
-    InboundStreaming,
-    DuplexStreaming,
-  }
-
-  fn is_host_closed_inbound_error(err: &str) -> bool {
-    crate::contains_ascii_ci_any(err, &[b"closed", b"not found", b"timed out", b"exceeds maximum"])
-  }
-
-  /// Pull-based reader for an inbound HTTP request body stream on [`SERVICE_SERVER`].
-  ///
-  /// Automatically calls `request_body_close` on [`Drop`] if not already closed or at EOF.
-  #[derive(Debug)]
-  pub struct RequestBodyReader {
-    stream_id: u64,
-    closed: bool,
-  }
-
-  impl RequestBodyReader {
-    pub const fn new(stream_id: u64) -> Self {
-      Self { stream_id, closed: false }
-    }
-    pub const fn stream_id(&self) -> u64 {
-      self.stream_id
-    }
-    pub const fn is_closed(&self) -> bool {
-      self.closed
-    }
-    pub fn read_chunk(&mut self, max_bytes: Option<u32>) -> Result<HttpRequestBodyReadResponse, String> {
-      if self.closed {
-        return Err(String::from("http request body stream is already closed"));
-      }
-      rpc::server::request_body_read(self.stream_id, max_bytes).inspect(|r| self.closed |= r.eof).inspect_err(|e| self.closed |= is_host_closed_inbound_error(e))
-    }
-    pub fn read_to_end(&mut self, max_bytes: usize) -> Result<Vec<u8>, String> {
-      crate::PullStream::read_bounded(self, max_bytes, "http request body stream")
-    }
-    pub fn close(&mut self) -> Result<bool, String> {
-      if self.closed {
-        return Ok(false);
-      }
-      self.closed = true;
-      rpc::server::request_body_close(self.stream_id)
-    }
-  }
-
-  impl Drop for RequestBodyReader {
-    fn drop(&mut self) {
-      let _ = self.close();
-    }
-  }
-
-  impl crate::PullStream for RequestBodyReader {
-    fn pull_chunk(&mut self, limit: Option<u32>) -> Result<(Vec<u8>, bool), String> {
-      self.read_chunk(limit).map(|r| (r.chunk, r.eof))
-    }
-    fn close_stream(&mut self) {
-      let _ = self.close();
-    }
-  }
-
-  /// Incoming HTTP request with metadata and a lazy pull-based [`RequestBodyReader`].
-  #[derive(Debug)]
-  pub struct IncomingRequest {
-    method: String,
-    url: String,
-    path: String,
-    query: Vec<(String, String)>,
-    headers: Vec<(String, String)>,
-    params: BTreeMap<String, String>,
-    body: RequestBodyReader,
-  }
-
-  impl IncomingRequest {
-    pub fn from_envelope(env: HttpStreamingRequestEnvelope) -> Self {
-      Self { method: env.method, url: env.url, path: env.path, query: env.query, headers: env.headers, params: env.params, body: RequestBodyReader::new(env.body_stream_id) }
-    }
-    pub fn method(&self) -> &str {
-      &self.method
-    }
-    pub fn url(&self) -> &str {
-      &self.url
-    }
-    pub fn path(&self) -> &str {
-      &self.path
-    }
-    pub fn query(&self) -> &[(String, String)] {
-      &self.query
-    }
-    pub fn headers(&self) -> &[(String, String)] {
-      &self.headers
-    }
-    pub fn params(&self) -> &BTreeMap<String, String> {
-      &self.params
-    }
-    pub fn header(&self, name: &str) -> Option<&str> {
-      cordis_package_wasm::wire::services::http::find_http_header(&self.headers, name)
-    }
-    pub fn query_param(&self, name: &str) -> Option<&str> {
-      self.query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
-    }
-    pub fn param(&self, name: &str) -> Option<&str> {
-      self.params.get(name).map(String::as_str)
-    }
-    pub fn body(&mut self) -> &mut RequestBodyReader {
-      &mut self.body
-    }
-    pub fn into_body(self) -> RequestBodyReader {
-      self.body
-    }
-  }
-
-  impl From<HttpStreamingRequestEnvelope> for IncomingRequest {
-    fn from(env: HttpStreamingRequestEnvelope) -> Self {
-      Self::from_envelope(env)
-    }
-  }
-
-  struct StreamCloseGuard(Option<DisposeCallback>);
-  impl Drop for StreamCloseGuard {
-    fn drop(&mut self) {
-      if let Some(cb) = self.0.take() {
-        cb();
-      }
-    }
-  }
-
-  /// Streaming HTTP route response head paired with an optional pull-based chunk producer.
-  pub struct HttpStreamBody {
-    pub status: u16,
-    pub status_text: String,
-    pub headers: Vec<(String, String)>,
-    pub initial_chunk: Vec<u8>,
-    pub eof: bool,
-    producer: Option<HttpStreamProducer>,
-    on_close: Option<StreamCloseGuard>,
-  }
-
-  macro_rules! stream_setters {
-    ($($name:ident : $ty:ty => $conv:ident;)*) => {
-      $(pub fn $name(mut self, value: $ty) -> Self { self.$name = value.$conv(); self })*
-    };
-  }
-
-  impl HttpStreamBody {
-    /// Creates a streaming response with `status` and no initial chunk.
-    pub fn new(status: u16) -> Self {
-      Self { status, status_text: String::new(), headers: Vec::new(), initial_chunk: Vec::new(), eof: false, producer: None, on_close: None }
-    }
-    /// Creates a `200 OK` streaming response.
-    pub fn ok() -> Self {
-      Self::new(200)
-    }
-    /// Creates a `200 OK` Server-Sent Events (`text/event-stream`) streaming response.
-    pub fn sse() -> Self {
-      Self::ok().header("content-type", "text/event-stream; charset=utf-8").header("cache-control", "no-cache")
-    }
-    stream_setters! { status: u16 => into; status_text: impl Into<String> => into; initial_chunk: impl Into<Vec<u8>> => into; eof: bool => into; }
-    /// Appends a response header.
-    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-      cordis_package_wasm::wire::services::http::push_http_header(&mut self.headers, name, value);
-      self
-    }
-    /// Replaces all existing case-insensitive matches for `name` with a single header entry.
-    pub fn set_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-      cordis_package_wasm::wire::services::http::set_http_header(&mut self.headers, name, value);
-      self
-    }
-    /// Removes all existing case-insensitive matches for `name`.
-    pub fn remove_header(mut self, name: &str) -> Self {
-      cordis_package_wasm::wire::services::http::remove_http_header(&mut self.headers, name);
-      self
-    }
-    /// Attaches a pull-based chunk producer invoked on each host `stream_chunk` request.
-    pub fn chunks<F: FnMut(Option<u32>) -> Result<HttpStreamChunkResponse, String> + Send + 'static>(mut self, producer: F) -> Self {
-      self.producer = Some(Box::new(producer));
-      self
-    }
-    /// Attaches a finite iterator of byte chunks as the pull-based chunk producer.
-    ///
-    /// Empty iterator chunks are skipped, and chunks larger than the host's `max_bytes`
-    /// pull budget are sliced across subsequent pulls before advancing the iterator.
-    pub fn from_chunks<I: IntoIterator<Item = Vec<u8>>>(self, chunks: I) -> Self
-    where
-      I::IntoIter: Send + 'static,
-    {
-      let mut iter = chunks.into_iter().filter(|c| !c.is_empty()).peekable();
-      if iter.peek().is_none() {
-        return self.eof(true);
-      }
-      let mut pending = Vec::new();
-      let mut offset = 0usize;
-      self.chunks(move |max_bytes| {
-        if offset >= pending.len() {
-          match iter.next() {
-            Some(buf) => {
-              pending = buf;
-              offset = 0;
-            }
-            None => return Ok(HttpStreamChunkResponse { chunk: Vec::new(), eof: true }),
-          }
-        }
-        let remaining = pending.len() - offset;
-        let limit = max_bytes.map(|n| usize::try_from(n).unwrap_or(usize::MAX).max(1));
-        if limit.is_none_or(|cap| remaining <= cap) {
-          let chunk = if offset == 0 { core::mem::take(&mut pending) } else { pending[offset..].to_vec() };
-          pending.clear();
-          offset = 0;
-          let eof = iter.peek().is_none();
-          Ok(HttpStreamChunkResponse { chunk, eof })
-        } else {
-          let cap = limit.unwrap_or(remaining);
-          let end = offset + cap;
-          let chunk = pending[offset..end].to_vec();
-          offset = end;
-          Ok(HttpStreamChunkResponse { chunk, eof: false })
-        }
-      })
-    }
-    /// Attaches a cleanup callback invoked once when the stream ends or is dropped.
-    pub fn on_close<F: FnOnce() + Send + 'static>(mut self, cb: F) -> Self {
-      if let Some(mut old) = self.on_close.replace(StreamCloseGuard(Some(Box::new(cb)))) {
-        old.0 = None;
-      }
-      self
-    }
-  }
-
-  enum HttpRouteOutput {
-    Buffered(HttpResponseEnvelope),
-    Streaming(HttpStreamBody),
-  }
-
-  struct ActiveStream {
-    producer: HttpStreamProducer,
-    _on_close: Option<StreamCloseGuard>,
-  }
+  use std::collections::HashMap as Map;
 
   type EventHandler = Box<dyn FnMut(&[u8]) -> Result<(), String> + Send>;
   type RpcHandler = Box<dyn FnMut(&str, &[u8]) -> Result<Vec<u8>, String> + Send>;
   type CallbackHandler = Box<dyn FnMut(&[u8]) -> Result<Vec<u8>, String> + Send>;
-  type UnifiedHttpHandler = Box<dyn FnMut(HttpRequestEnvelope) -> Result<HttpRouteOutput, String> + Send>;
-  type StreamingInputHttpHandler = Box<dyn FnMut(IncomingRequest) -> Result<HttpRouteOutput, String> + Send>;
-  type HttpMiddleware = Arc<dyn Fn(HttpRequestEnvelope, HttpNext<'_>) -> Result<HttpResponseEnvelope, String> + Send + Sync>;
   type DisposeCallback = Box<dyn FnOnce() + Send>;
 
   #[derive(Default)]
@@ -913,12 +630,6 @@ pub mod runtime {
     event_handlers: Map<String, Vec<EventHandler>>,
     callback_handlers: Map<String, Map<String, Option<CallbackHandler>>>,
     service_handlers: Map<String, RpcHandler>,
-    http_route_handlers: Map<String, Option<CallbackHandler>>,
-    http_route_keys: Map<u64, String>,
-    active_streams: Map<u64, ActiveStream>,
-    has_managed_streams: bool,
-    next_http_route_key: u64,
-    next_stream_id: u64,
     disposers: Vec<DisposeCallback>,
     encode_buf: Vec<u8>,
   }
@@ -1089,35 +800,6 @@ pub mod runtime {
     if let Some(res) = call_slot(|s| s.callback_handlers.get_mut(service).and_then(|m| m.get_mut(method)), payload) {
       return res;
     }
-    if service == SERVICE_SERVER {
-      if let Some(res) = call_slot(|s| s.http_route_handlers.get_mut(method), payload) {
-        return res;
-      }
-      match method {
-        rpc::server::METHOD_STREAM_CHUNK if with_state(|s| s.has_managed_streams) => {
-          let req: HttpStreamChunkRequest = decode_str(payload)?;
-          let mut stream = with_state(|s| s.active_streams.remove(&req.stream_id)).ok_or_else(|| format!("unknown stream {}", req.stream_id))?;
-          let resp = (stream.producer)(req.max_bytes)?;
-          if !resp.eof {
-            let leftover = with_state(|s| match s.active_streams.entry(req.stream_id) {
-              MapEntry::Vacant(slot) => {
-                slot.insert(stream);
-                None
-              }
-              MapEntry::Occupied(_) => Some(stream),
-            });
-            drop(leftover);
-          }
-          return encode_str(&resp);
-        }
-        rpc::server::METHOD_STREAM_CLOSE if with_state(|s| s.has_managed_streams) => {
-          let req: HttpStreamRouteCloseRequest = decode_str(payload)?;
-          let closed = with_state(|s| s.active_streams.remove(&req.stream_id)).is_some();
-          return encode_str(&HttpStreamRouteCloseResponse { closed });
-        }
-        _ => {}
-      }
-    }
     let (key, mut handler) = with_state(|s| s.service_handlers.remove_entry(service)).ok_or_else(|| format!("no handler registered for service \"{service}\" method \"{method}\""))?;
     let res = handler(method, payload);
     with_state(|s| {
@@ -1128,8 +810,7 @@ pub mod runtime {
 
   /// Runs all registered disposers in LIFO order and clears runtime state.
   pub fn run_disposers() {
-    let RuntimeState { active_streams, disposers, .. } = with_state(core::mem::take);
-    drop(active_streams);
+    let RuntimeState { disposers, .. } = with_state(core::mem::take);
     disposers.into_iter().rev().for_each(|cb| cb());
   }
 
@@ -1156,250 +837,6 @@ pub mod runtime {
     pub fn register(mut self, service: &str) -> Result<(), GuestError> {
       provide(service, move |method, payload| self.dispatch(method, payload))
     }
-  }
-
-  enum HttpRouteHandler {
-    Buffered(UnifiedHttpHandler),
-    InboundStream(StreamingInputHttpHandler),
-  }
-
-  struct HttpRouteEntry {
-    kind: HttpRouteKind,
-    method: String,
-    path: String,
-    handler: HttpRouteHandler,
-  }
-
-  fn join_paths(prefix: &str, path: &str) -> String {
-    let mut out = String::new();
-    for seg in prefix.split('/').chain(path.split('/')).filter(|s| !s.is_empty()) {
-      out.push('/');
-      out.push_str(seg);
-    }
-    if out.is_empty() {
-      out.push('/');
-    }
-    out
-  }
-
-  fn finish_middleware_output(res: HttpResponseEnvelope, stashed: Option<HttpStreamBody>, is_outbound_streaming: bool) -> HttpRouteOutput {
-    if !is_outbound_streaming {
-      return HttpRouteOutput::Buffered(res);
-    }
-    let body = match stashed {
-      Some(mut body) if res.body.is_empty() => {
-        (body.status, body.status_text, body.headers) = (res.status, res.status_text, res.headers);
-        body
-      }
-      _ => HttpStreamBody { status: res.status, status_text: res.status_text, headers: res.headers, initial_chunk: res.body, eof: true, producer: None, on_close: None },
-    };
-    HttpRouteOutput::Streaming(body)
-  }
-
-  fn apply_middlewares(mut routes: Vec<HttpRouteEntry>, middlewares: Vec<HttpMiddleware>) -> Vec<HttpRouteEntry> {
-    for mw in middlewares.into_iter().rev() {
-      for entry in &mut routes {
-        let is_outbound_streaming = matches!(entry.kind, HttpRouteKind::Streaming | HttpRouteKind::DuplexStreaming);
-        let layer = Arc::clone(&mw);
-        match &mut entry.handler {
-          HttpRouteHandler::Buffered(inner_slot) => {
-            let mut inner = core::mem::replace(inner_slot, Box::new(|_| unreachable!()));
-            *inner_slot = Box::new(move |req| {
-              let mut stashed: Option<HttpStreamBody> = None;
-              let mut next = |req: HttpRequestEnvelope| match inner(req)? {
-                HttpRouteOutput::Buffered(res) => Ok(res),
-                HttpRouteOutput::Streaming(mut body) => {
-                  let head = HttpResponseEnvelope { status: body.status, status_text: core::mem::take(&mut body.status_text), headers: core::mem::take(&mut body.headers), body: Vec::new() };
-                  stashed = Some(body);
-                  Ok(head)
-                }
-              };
-              let res = layer(req, &mut next)?;
-              Ok(finish_middleware_output(res, stashed, is_outbound_streaming))
-            });
-          }
-          HttpRouteHandler::InboundStream(inner_slot) => {
-            let mut inner = core::mem::replace(inner_slot, Box::new(|_| unreachable!()));
-            *inner_slot = Box::new(move |req: IncomingRequest| {
-              let IncomingRequest { method, url, path, query, headers, params, body } = req;
-              let meta_req = HttpRequestEnvelope { method, url, path, query, headers, params, body: Vec::new() };
-              let mut body_slot = Some(body);
-              let mut stashed: Option<HttpStreamBody> = None;
-              let mut next = |mw_req: HttpRequestEnvelope| {
-                let body = body_slot.take().ok_or_else(|| String::from("middleware called next() more than once on inbound streaming route"))?;
-                let forwarded = IncomingRequest { method: mw_req.method, url: mw_req.url, path: mw_req.path, query: mw_req.query, headers: mw_req.headers, params: mw_req.params, body };
-                match inner(forwarded)? {
-                  HttpRouteOutput::Buffered(res) => Ok(res),
-                  HttpRouteOutput::Streaming(mut stream_body) => {
-                    let head = HttpResponseEnvelope {
-                      status: stream_body.status,
-                      status_text: core::mem::take(&mut stream_body.status_text),
-                      headers: core::mem::take(&mut stream_body.headers),
-                      body: Vec::new(),
-                    };
-                    stashed = Some(stream_body);
-                    Ok(head)
-                  }
-                }
-              };
-              let res = layer(meta_req, &mut next)?;
-              Ok(finish_middleware_output(res, stashed, is_outbound_streaming))
-            });
-          }
-        }
-      }
-    }
-    routes
-  }
-
-  fn finish_stream_response(mut body: HttpStreamBody) -> HttpStreamRouteResponse {
-    let stream_id = with_state(|s| {
-      s.next_stream_id = s.next_stream_id.checked_add(1).unwrap_or(1);
-      s.next_stream_id
-    });
-    let eof = body.eof || body.producer.is_none();
-    if !eof && let Some(producer) = body.producer.take() {
-      let on_close = body.on_close.take();
-      drop(with_state(|s| s.active_streams.insert(stream_id, ActiveStream { producer, _on_close: on_close })));
-    }
-    HttpStreamRouteResponse { status: body.status, status_text: body.status_text, headers: body.headers, stream_id, initial_chunk: body.initial_chunk, eof }
-  }
-
-  macro_rules! http_verb_methods {
-    ($($buf_fn:ident / $stream_fn:ident => $verb:literal;)*) => {
-      $(
-        pub fn $buf_fn<F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static>(self, path: impl Into<String>, handler: F) -> Self { self.route($verb, path, handler) }
-        pub fn $stream_fn<F: FnMut(HttpRequestEnvelope) -> Result<HttpStreamBody, String> + Send + 'static>(self, path: impl Into<String>, handler: F) -> Self { self.stream_route($verb, path, handler) }
-      )*
-    };
-  }
-
-  /// Declarative HTTP route builder for buffered and streaming routes on [`SERVICE_SERVER`].
-  #[derive(Default)]
-  pub struct HttpRouter {
-    routes: Vec<HttpRouteEntry>,
-    middlewares: Vec<HttpMiddleware>,
-  }
-
-  impl HttpRouter {
-    pub fn new() -> Self {
-      Self::default()
-    }
-    fn push_route(mut self, kind: HttpRouteKind, method: impl Into<String>, path: impl Into<String>, handler: HttpRouteHandler) -> Self {
-      self.routes.push(HttpRouteEntry { kind, method: method.into(), path: path.into(), handler });
-      self
-    }
-    pub fn route<F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static>(self, method: impl Into<String>, path: impl Into<String>, mut handler: F) -> Self {
-      self.push_route(HttpRouteKind::Buffered, method, path, HttpRouteHandler::Buffered(Box::new(move |req| handler(req).map(HttpRouteOutput::Buffered))))
-    }
-    pub fn stream_route<F: FnMut(HttpRequestEnvelope) -> Result<HttpStreamBody, String> + Send + 'static>(self, method: impl Into<String>, path: impl Into<String>, mut handler: F) -> Self {
-      self.push_route(HttpRouteKind::Streaming, method, path, HttpRouteHandler::Buffered(Box::new(move |req| handler(req).map(HttpRouteOutput::Streaming))))
-    }
-    pub fn inbound_stream_route<F: FnMut(IncomingRequest) -> Result<HttpResponseEnvelope, String> + Send + 'static>(self, method: impl Into<String>, path: impl Into<String>, mut handler: F) -> Self {
-      self.push_route(HttpRouteKind::InboundStreaming, method, path, HttpRouteHandler::InboundStream(Box::new(move |req| handler(req).map(HttpRouteOutput::Buffered))))
-    }
-    pub fn duplex_stream_route<F: FnMut(IncomingRequest) -> Result<HttpStreamBody, String> + Send + 'static>(self, method: impl Into<String>, path: impl Into<String>, mut handler: F) -> Self {
-      self.push_route(HttpRouteKind::DuplexStreaming, method, path, HttpRouteHandler::InboundStream(Box::new(move |req| handler(req).map(HttpRouteOutput::Streaming))))
-    }
-    http_verb_methods! {
-      get / stream_get => "GET";
-      head / stream_head => "HEAD";
-      post / stream_post => "POST";
-      put / stream_put => "PUT";
-      patch / stream_patch => "PATCH";
-      delete / stream_delete => "DELETE";
-      options / stream_options => "OPTIONS";
-      any / stream_any => "ALL";
-    }
-    pub fn wrap<M: Fn(HttpRequestEnvelope, HttpNext<'_>) -> Result<HttpResponseEnvelope, String> + Send + Sync + 'static>(mut self, middleware: M) -> Self {
-      self.middlewares.push(Arc::new(middleware));
-      self
-    }
-    pub fn nest(mut self, prefix: impl AsRef<str>, sub_router: HttpRouter) -> Self {
-      let prefix = prefix.as_ref();
-      self.routes.extend(sub_router.into_wrapped_routes().into_iter().map(|mut entry| {
-        entry.path = join_paths(prefix, &entry.path);
-        entry
-      }));
-      self
-    }
-    pub fn merge(mut self, other: HttpRouter) -> Self {
-      self.routes = apply_middlewares(self.routes, core::mem::take(&mut self.middlewares));
-      self.routes.extend(other.into_wrapped_routes());
-      self
-    }
-    fn into_wrapped_routes(self) -> Vec<HttpRouteEntry> {
-      apply_middlewares(self.routes, self.middlewares)
-    }
-    pub fn register(self) -> Result<Vec<u64>, String> {
-      self.register_routes_with(
-        |kind, method, path, key| match kind {
-          HttpRouteKind::Buffered => rpc::server::register_route(method, path, key),
-          HttpRouteKind::Streaming => rpc::server::register_streaming_route(method, path, key),
-          HttpRouteKind::InboundStreaming => rpc::server::register_inbound_streaming_route(method, path, key),
-          HttpRouteKind::DuplexStreaming => rpc::server::register_duplex_streaming_route(method, path, key),
-        },
-        rpc::server::unregister_route,
-      )
-    }
-    pub fn unregister_route(route_id: u64) -> Result<bool, String> {
-      Self::unregister_route_with(route_id, rpc::server::unregister_route)
-    }
-    pub fn unregister_route_with<U: FnOnce(u64) -> Result<bool, String>>(route_id: u64, unregister_route: U) -> Result<bool, String> {
-      let removed = unregister_route(route_id)?;
-      if removed {
-        remove_http_route_closure(route_id);
-      }
-      Ok(removed)
-    }
-    pub fn register_routes_with<R: FnMut(HttpRouteKind, &str, &str, &str) -> Result<u64, String>, U: FnMut(u64) -> Result<bool, String>>(
-      self, mut register_route: R, mut unregister_route: U,
-    ) -> Result<Vec<u64>, String> {
-      let routes = self.into_wrapped_routes();
-      let has_streaming = routes.iter().any(|r| matches!(r.kind, HttpRouteKind::Streaming | HttpRouteKind::DuplexStreaming));
-      let (mut registered_ids, mut pending) = (Vec::with_capacity(routes.len()), Vec::with_capacity(routes.len()));
-      let base_key = with_state(|s| {
-        let start = s.next_http_route_key;
-        s.next_http_route_key = start.saturating_add(routes.len() as u64);
-        start
-      });
-      for (offset, entry) in routes.into_iter().enumerate() {
-        let key = format!("http:{}:{}:{}", base_key.saturating_add(offset as u64), entry.method, entry.path);
-        match register_route(entry.kind, &entry.method, &entry.path, &key) {
-          Ok(route_id) => {
-            registered_ids.push(route_id);
-            let encode_output = |out: HttpRouteOutput| match out {
-              HttpRouteOutput::Buffered(res) => encode_str(&res),
-              HttpRouteOutput::Streaming(body) => encode_str(&finish_stream_response(body)),
-            };
-            let cb: CallbackHandler = match entry.handler {
-              HttpRouteHandler::Buffered(mut handler) => Box::new(move |payload: &[u8]| encode_output(handler(decode_str(payload)?)?)),
-              HttpRouteHandler::InboundStream(mut handler) => Box::new(move |payload: &[u8]| encode_output(handler(IncomingRequest::from_envelope(decode_str(payload)?))?)),
-            };
-            pending.push((route_id, key, cb));
-          }
-          Err(err) => {
-            registered_ids.into_iter().rev().for_each(|id| _ = unregister_route(id));
-            return Err(err);
-          }
-        }
-      }
-      with_state(|state| {
-        state.has_managed_streams |= has_streaming;
-        for (route_id, key, cb) in pending {
-          if let Some(old_key) = state.http_route_keys.insert(route_id, key.clone()) {
-            state.http_route_handlers.remove(&old_key);
-          }
-          state.http_route_handlers.insert(key, Some(cb));
-        }
-      });
-      Ok(registered_ids)
-    }
-  }
-
-  pub(super) fn remove_http_route_closure(route_id: u64) -> bool {
-    let removed = with_state(|state| state.http_route_keys.remove(&route_id).and_then(|key| state.http_route_handlers.remove(&key)));
-    removed.is_some()
   }
 }
 
@@ -1509,54 +946,6 @@ pub mod rpc {
       mkdir(path: impl AsRef<str>, recursive: bool) => "mkdir", &(path.as_ref(), recursive) => ();
       remove(path: impl AsRef<str>, recursive: bool, force: bool) => "remove", &(path.as_ref(), recursive, force) => ();
       rename(from: impl AsRef<str>, to: impl AsRef<str>) => "rename", &(from.as_ref(), to.as_ref()) => ();
-    }
-
-    /// RAII guard for a chunked filesystem write stream that aborts on drop if not finished.
-    #[derive(Debug)]
-    pub struct FsWriteStream {
-      stream_id: u64,
-      closed: bool,
-    }
-
-    impl FsWriteStream {
-      pub fn open(path: impl AsRef<str>) -> Result<Self, String> {
-        write_stream_open(path).map(Self::from_stream_id)
-      }
-      pub const fn from_stream_id(stream_id: u64) -> Self {
-        Self { stream_id, closed: false }
-      }
-      pub const fn stream_id(&self) -> u64 {
-        self.stream_id
-      }
-      pub const fn is_closed(&self) -> bool {
-        self.closed
-      }
-      pub fn write(&mut self, chunk: impl AsRef<[u8]>) -> Result<u32, String> {
-        if self.closed {
-          return Err(String::from("fs write stream is already closed"));
-        }
-        write_stream_chunk(self.stream_id, chunk)
-      }
-      pub fn finish(mut self) -> Result<(), String> {
-        if self.closed {
-          return Err(String::from("fs write stream is already closed"));
-        }
-        self.closed = true;
-        write_stream_finish(self.stream_id)
-      }
-      pub fn abort(&mut self) -> Result<bool, String> {
-        if self.closed {
-          return Ok(false);
-        }
-        self.closed = true;
-        write_stream_abort(self.stream_id)
-      }
-    }
-
-    impl Drop for FsWriteStream {
-      fn drop(&mut self) {
-        let _ = self.abort();
-      }
     }
   }
 
@@ -1698,16 +1087,25 @@ pub mod rpc {
         stream_read(self.handle.ensure_open("response")?, max_bytes).inspect(|r| self.handle.closed |= r.eof).inspect_err(|e| self.handle.closed |= is_host_closed_stream_error(e))
       }
       pub fn read_all(&mut self, max_bytes: usize) -> Result<Vec<u8>, String> {
-        crate::PullStream::read_bounded(self, max_bytes, "http response stream")
-      }
-    }
-
-    impl crate::PullStream for HttpResponseStream {
-      fn pull_chunk(&mut self, limit: Option<u32>) -> Result<(Vec<u8>, bool), String> {
-        self.read(limit).map(|r| (r.chunk, r.eof))
-      }
-      fn close_stream(&mut self) {
-        let _ = self.close();
+        let mut out = Vec::new();
+        loop {
+          let remaining = max_bytes.saturating_sub(out.len());
+          let limit = u32::try_from(remaining.saturating_add(1)).unwrap_or(u32::MAX);
+          let resp = self.read(Some(limit)).inspect_err(|_| _ = self.close())?;
+          if resp.chunk.len() > remaining {
+            let total = out.len().saturating_add(resp.chunk.len());
+            let _ = self.close();
+            return Err(format!("http response stream exceeded max_bytes limit ({total} > {max_bytes})"));
+          }
+          if out.is_empty() {
+            out = resp.chunk;
+          } else {
+            out.extend_from_slice(&resp.chunk);
+          }
+          if resp.eof {
+            return Ok(out);
+          }
+        }
       }
     }
 
@@ -1992,13 +1390,7 @@ pub mod rpc {
       register_duplex_streaming_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>) => "register_duplex_streaming_route", &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64;
       request_body_read(stream_id: u64, max_bytes: Option<u32>) => "request_body_read", &HttpRequestBodyReadRequest { stream_id, max_bytes } => HttpRequestBodyReadResponse;
       request_body_close(stream_id: u64) => "request_body_close", &HttpRequestBodyCloseRequest { stream_id } => HttpRequestBodyCloseResponse : closed -> bool;
-    }
-    pub fn unregister_route(route_id: u64) -> Result<bool, String> {
-      let removed = rpc::<_, UnregisterRouteResponse>(SERVICE_SERVER, "unregister_route", &UnregisterRouteRequest { route_id }).map(|r| r.removed)?;
-      if removed {
-        crate::runtime::remove_http_route_closure(route_id);
-      }
-      Ok(removed)
+      unregister_route(route_id: u64) => "unregister_route", &UnregisterRouteRequest { route_id } => UnregisterRouteResponse : removed -> bool;
     }
     callback_wrappers! { SERVICE_SERVER;
       on on_route(HttpRequestEnvelope) -> HttpResponseEnvelope;
@@ -2017,6 +1409,7 @@ pub mod rpc {
   }
 
   /// Server-side rendering RPC client (`service = "ssr"`).
+  #[cfg(feature = "ssr")]
   pub mod ssr {
     use super::*;
     use crate::services::SERVICE_SSR;
@@ -2088,13 +1481,14 @@ pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), 
 /// Convenient prelude re-exporting commonly used SDK items.
 #[cfg(feature = "runtime")]
 pub mod prelude {
+  #[cfg(feature = "ssr")]
+  pub use crate::ssr;
   pub use crate::{
-    ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpNext, HttpRequestEnvelope,
-    HttpRequestStream, HttpResponseEnvelope, HttpResponseStream, HttpRouteKind, HttpRouter, HttpStreamBody, HttpStreamProducer, HttpStreamingRequestEnvelope, IncomingRequest, KvStore, Logger,
-    MAX_CONFIG_DECODE_DEPTH, MAX_WIRE_PAYLOAD_BYTES, RequestBodyReader, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER,
-    SERVICE_VARIABLES, Serialize, ServiceRouter, String, ToString, Vec, WasmConfigEntry, WasmConfigField, WasmConfigValue, WireConfigValue, call, call_raw, config_entry_str, debug, decode,
-    decode_bounded, decode_bounded_with_depth, emit, emit_raw, encode, encode_bounded, env, error, export_plugin, format, fs, http, info, kv, log, logger, on, on_dispose, on_raw, plugin, provide,
-    register_callback, register_callback_raw, rpc, server, ssr, timer, trace, unregister_callback, variables, vec, warn,
+    ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpRequestEnvelope,
+    HttpRequestStream, HttpResponseEnvelope, HttpResponseStream, HttpStreamingRequestEnvelope, KvStore, Logger, MAX_CONFIG_DECODE_DEPTH, MAX_WIRE_PAYLOAD_BYTES, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP,
+    SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, Serialize, ServiceRouter, String, ToString, Vec, WasmConfigEntry, WasmConfigField, WasmConfigValue,
+    WireConfigValue, call, call_raw, config_entry_str, debug, decode, decode_bounded, decode_bounded_with_depth, emit, emit_raw, encode, encode_bounded, env, error, export_plugin, format, fs, http,
+    info, kv, log, logger, on, on_dispose, on_raw, plugin, provide, register_callback, register_callback_raw, rpc, server, timer, trace, unregister_callback, variables, vec, warn,
   };
 }
 

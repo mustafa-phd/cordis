@@ -15,15 +15,13 @@ macro_rules! rpc_dispatch {
     let __res = $body?;
     $crate::bridges::encode_rpc_bounded(&__res, $max_bytes)
   }};
-  ($svc:literal, $method:expr, $payload:expr, $max_bytes:expr; $( $($pat:literal)|+ ($($spec:tt)*) -> $body:expr ),+ $(,)?) => {
+  (@arm $payload:expr, $max_bytes:expr, () => $body:expr) => {{
+    let (): () = $crate::bridges::decode_rpc_bounded(&$payload, $max_bytes)?;
+    $body
+  }};
+  ($svc:literal, $method:expr, $payload:expr, $max_bytes:expr; $( $($pat:literal)|+ ($($spec:tt)*) $arrow:tt $body:expr ),+ $(,)?) => {
     match $method {
-      $( $($pat)|+ => rpc_dispatch!(@arm $payload, $max_bytes, ($($spec)*) -> $body), )+
-      other => Err(format!("unknown {} method \"{other}\"", $svc)),
-    }
-  };
-  ($svc:literal, $method:expr, $payload:expr, $max_bytes:expr; $( $($pat:literal)|+ ($($spec:tt)*) => $body:expr ),+ $(,)?) => {
-    match $method {
-      $( $($pat)|+ => rpc_dispatch!(@arm $payload, $max_bytes, ($($spec)*) => $body), )+
+      $( $($pat)|+ => rpc_dispatch!(@arm $payload, $max_bytes, ($($spec)*) $arrow $body), )+
       other => Err(format!("unknown {} method \"{other}\"", $svc)),
     }
   };
@@ -47,6 +45,63 @@ mod net {
     eof: bool,
   }
 
+  enum StreamReadOutcome<E> {
+    Chunk(Vec<u8>),
+    Eof,
+    Timeout,
+    Overflow(String),
+    StreamErr(E),
+    EncodeErr(String),
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn read_bounded_stream_chunk<S, B, E>(
+    stream: &mut S, pending: &mut Vec<u8>, pending_offset: &mut usize, bytes_read: &mut usize, max_total_bytes: usize, limit: usize, max_bytes: usize, deadline: tokio::time::Instant,
+    overflow_msg: impl FnOnce(usize) -> String,
+  ) -> StreamReadOutcome<E>
+  where
+    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+  {
+    let take_pending = |pending: &mut Vec<u8>, offset: &mut usize, bytes_read: &mut usize| -> StreamReadOutcome<E> {
+      let avail = pending.len().saturating_sub(*offset);
+      let take = avail.min(limit);
+      let Some(next_total) = bytes_read.checked_add(take).filter(|&t| t <= max_total_bytes) else {
+        return StreamReadOutcome::Overflow(overflow_msg(max_total_bytes));
+      };
+      *bytes_read = next_total;
+      let start = *offset;
+      let end = start + take;
+      let encoded = crate::bridges::encode_rpc_bounded(&BorrowedHttpStreamReadResponse { chunk: &pending[start..end], eof: false }, max_bytes);
+      *offset = end;
+      if *offset >= pending.len() {
+        pending.clear();
+        *offset = 0;
+      }
+      match encoded {
+        Ok(out) => StreamReadOutcome::Chunk(out),
+        Err(err) => StreamReadOutcome::EncodeErr(err),
+      }
+    };
+    if *pending_offset < pending.len() {
+      return take_pending(pending, pending_offset, bytes_read);
+    }
+    loop {
+      match tokio::time::timeout_at(deadline, futures_util::StreamExt::next(stream)).await {
+        Err(_) => return StreamReadOutcome::Timeout,
+        Ok(None) => return StreamReadOutcome::Eof,
+        Ok(Some(Err(err))) => return StreamReadOutcome::StreamErr(err),
+        Ok(Some(Ok(bytes))) if !bytes.as_ref().is_empty() => {
+          pending.clear();
+          pending.extend_from_slice(bytes.as_ref());
+          *pending_offset = 0;
+          return take_pending(pending, pending_offset, bytes_read);
+        }
+        Ok(Some(Ok(_))) => {}
+      }
+    }
+  }
+
   #[cfg(feature = "bridge-server")]
   pub mod server {
     use crate::bridges::encode_rpc_bounded;
@@ -59,7 +114,7 @@ mod net {
     use cordis_core::lock::lock;
     use cordis_core::{Context, FiberState};
     use cordis_server::{BodyLimit, BoxByteStream, HttpError, HttpMiddleware, HttpRoute, RouteOptions, Server, ServerError};
-    use futures_util::{StreamExt, stream};
+    use futures_util::stream;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -231,25 +286,6 @@ mod net {
       state.pending_offset = 0;
       drop(state);
       close_inbound_stream(registry, id);
-    }
-
-    fn take_inbound_chunk(state: &mut InboundRequestStreamState, limit: usize, max_bytes: usize, stream_id: u64, overflowed: &AtomicBool) -> Result<Vec<u8>, String> {
-      let avail = state.pending.len().saturating_sub(state.pending_offset);
-      let take = avail.min(limit);
-      let Some(next_total) = state.bytes_read.checked_add(take).filter(|&t| t <= state.max_bytes) else {
-        overflowed.store(true, Ordering::Release);
-        return Err(format!("HTTP request body stream {stream_id} exceeds maximum cumulative inbound size ({} bytes)", state.max_bytes));
-      };
-      state.bytes_read = next_total;
-      let start = state.pending_offset;
-      let end = start + take;
-      let encoded = encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: &state.pending[start..end], eof: false }, max_bytes);
-      state.pending_offset = end;
-      if state.pending_offset >= state.pending.len() {
-        state.pending.clear();
-        state.pending_offset = 0;
-      }
-      encoded
     }
 
     struct InboundRequestGuard {
@@ -742,9 +778,9 @@ mod net {
               super::super::register_bridge_cleanup(caller.ctx(), &registry.inner, id, "server:route", "route", |g| &mut g.routes, RegistryInner::remove_route, dispose_live_route)?;
               encode_rpc_bounded(&RegisterRouteResponse { route_id: id }, max_bytes)
             },
-            "unregister_route" (req: UnregisterRouteRequest) => {
+            "unregister_route" (req: UnregisterRouteRequest) -> {
               let removed = super::super::remove_owned_entry(&registry.inner, req.route_id, &caller, |g| &g.routes, RegistryInner::remove_route, dispose_live_route);
-              encode_rpc_bounded(&UnregisterRouteResponse { removed }, max_bytes)
+              Ok::<_, String>(UnregisterRouteResponse { removed })
             },
             "request_body_read" (req: HttpRequestBodyReadRequest) => {
               let handle = lock(&registry.inner).get_owned_inbound_stream(req.stream_id, &caller)?;
@@ -753,54 +789,46 @@ mod net {
               if state.closed {
                 return Err(format!("HTTP request body stream {} is already closed", req.stream_id));
               }
-              if state.pending_offset < state.pending.len() {
-                return match take_inbound_chunk(&mut state, limit, max_bytes, req.stream_id, &handle.overflowed) {
-                  Ok(out) => Ok(out),
-                  Err(msg) => {
-                    close_inbound_state(state, &registry.inner, req.stream_id);
-                    Err(msg)
-                  }
-                };
-              }
-              loop {
-                let Some(stream) = state.stream.as_mut() else {
+              let InboundRequestStreamState { stream, pending, pending_offset, bytes_read, max_bytes: max_inbound, .. } = &mut *state;
+              let Some(stream) = stream.as_mut() else {
+                close_inbound_state(state, &registry.inner, req.stream_id);
+                return encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: &[], eof: true }, max_bytes);
+              };
+              let outcome = super::read_bounded_stream_chunk(stream, pending, pending_offset, bytes_read, *max_inbound, limit, max_bytes, handle.deadline, |cap| {
+                format!("HTTP request body stream {} exceeds maximum cumulative inbound size ({cap} bytes)", req.stream_id)
+              })
+              .await;
+              match outcome {
+                super::StreamReadOutcome::Chunk(out) => Ok(out),
+                super::StreamReadOutcome::Eof => {
                   close_inbound_state(state, &registry.inner, req.stream_id);
-                  return encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: &[], eof: true }, max_bytes);
-                };
-                match tokio::time::timeout_at(handle.deadline, stream.next()).await {
-                  Err(_) => {
-                    close_inbound_state(state, &registry.inner, req.stream_id);
-                    return Err(format!("HTTP request body stream {} timed out after {}ms", req.stream_id, handle.timeout_ms));
+                  encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: &[], eof: true }, max_bytes)
+                }
+                super::StreamReadOutcome::Timeout => {
+                  close_inbound_state(state, &registry.inner, req.stream_id);
+                  Err(format!("HTTP request body stream {} timed out after {}ms", req.stream_id, handle.timeout_ms))
+                }
+                super::StreamReadOutcome::Overflow(msg) => {
+                  handle.overflowed.store(true, Ordering::Release);
+                  close_inbound_state(state, &registry.inner, req.stream_id);
+                  Err(msg)
+                }
+                super::StreamReadOutcome::StreamErr(err) => {
+                  if matches!(err, ServerError::Http(ref h) if h.status == 413) {
+                    handle.overflowed.store(true, Ordering::Release);
                   }
-                  Ok(None) => {
-                    close_inbound_state(state, &registry.inner, req.stream_id);
-                    return encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: &[], eof: true }, max_bytes);
-                  }
-                  Ok(Some(Err(err))) => {
-                    if matches!(err, ServerError::Http(ref h) if h.status == 413) {
-                      handle.overflowed.store(true, Ordering::Release);
-                    }
-                    close_inbound_state(state, &registry.inner, req.stream_id);
-                    return Err(err.to_string());
-                  }
-                  Ok(Some(Ok(bytes))) if !bytes.is_empty() => {
-                    state.pending = bytes.to_vec();
-                    state.pending_offset = 0;
-                    return match take_inbound_chunk(&mut state, limit, max_bytes, req.stream_id, &handle.overflowed) {
-                      Ok(out) => Ok(out),
-                      Err(msg) => {
-                        close_inbound_state(state, &registry.inner, req.stream_id);
-                        Err(msg)
-                      }
-                    };
-                  }
-                  Ok(Some(Ok(_))) => {}
+                  close_inbound_state(state, &registry.inner, req.stream_id);
+                  Err(err.to_string())
+                }
+                super::StreamReadOutcome::EncodeErr(msg) => {
+                  close_inbound_state(state, &registry.inner, req.stream_id);
+                  Err(msg)
                 }
               }
             },
-            "request_body_close" (req: HttpRequestBodyCloseRequest) => {
+            "request_body_close" (req: HttpRequestBodyCloseRequest) -> {
               let closed = super::super::remove_owned_entry(&registry.inner, req.stream_id, &caller, |g| &g.inbound_streams, |g, id| g.inbound_streams.remove(id), |_| {});
-              encode_rpc_bounded(&HttpRequestBodyCloseResponse { closed }, max_bytes)
+              Ok::<_, String>(HttpRequestBodyCloseResponse { closed })
             },
           }
         })
@@ -820,7 +848,7 @@ mod net {
     use cordis_core::Context;
     use cordis_core::lock::lock;
     use cordis_http::{BoxByteStream, Bytes, Http, HttpError, RedirectAction, RedirectMode, RequestBody, RequestConfig, ResponseBody};
-    use futures_util::{StreamExt, stream};
+    use futures_util::stream;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -925,7 +953,8 @@ mod net {
     enum StreamState {
       Download {
         stream: BoxByteStream,
-        pending: Bytes,
+        pending: Vec<u8>,
+        pending_offset: usize,
         bytes_read: usize,
         max_download_bytes: usize,
       },
@@ -1059,16 +1088,6 @@ mod net {
       http_client_rpc_service_with_limits(http, policy, max_upload_bytes_cap, DEFAULT_MAX_DOWNLOAD_BYTES)
     }
 
-    fn take_download_chunk(buf: &mut Bytes, limit: usize, max_bytes: usize, bytes_read: &mut usize, max_download_bytes: usize, stream_id: u64) -> Result<Vec<u8>, String> {
-      let take = buf.len().min(limit);
-      let Some(next_total) = bytes_read.checked_add(take).filter(|&t| t <= max_download_bytes) else {
-        return Err(format!("HTTP download stream {stream_id} exceeds maximum cumulative download size ({max_download_bytes} bytes)"));
-      };
-      *bytes_read = next_total;
-      let head = if buf.len() > limit { buf.split_to(limit) } else { std::mem::take(buf) };
-      encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: head.as_ref(), eof: false }, max_bytes)
-    }
-
     pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPolicy, max_upload_bytes_cap: usize, max_download_bytes_cap: usize) -> WasmRpcService {
       let registry: Arc<Mutex<HttpStreamRegistry>> = Arc::new(Mutex::new(HttpStreamRegistry::default()));
       let next_id = Arc::new(AtomicU64::new(1));
@@ -1113,7 +1132,7 @@ mod net {
                 timeout_ms,
                 deadline,
                 CancelHandle::Download(cancel_body),
-                StreamState::Download { stream, pending: Bytes::new(), bytes_read: 0, max_download_bytes },
+                StreamState::Download { stream, pending: Vec::new(), pending_offset: 0, bytes_read: 0, max_download_bytes },
               )?;
               encode_rpc_bounded(&HttpStreamOpenResponse { stream_id, status, headers }, caller_max_bytes)
             },
@@ -1121,42 +1140,27 @@ mod net {
               let handle = lock(&registry).get_owned(req.stream_id, &caller)?;
               let limit = super::compute_stream_chunk_limit(caller_max_bytes, req.max_bytes);
               let mut state = handle.state.lock().await;
-              let StreamState::Download { stream, pending, bytes_read, max_download_bytes } = &mut *state else {
+              let StreamState::Download { stream, pending, pending_offset, bytes_read, max_download_bytes } = &mut *state else {
                 return Err(format!("HTTP stream {} is not in readable download state", req.stream_id));
               };
-              if !pending.is_empty() {
-                let dl_limit = *max_download_bytes;
-                return match take_download_chunk(pending, limit, caller_max_bytes, bytes_read, dl_limit, req.stream_id) {
-                  Ok(out) => Ok(out),
-                  Err(msg) => fail_stream(state, &registry, req.stream_id, msg),
-                };
-              }
-              loop {
-                match tokio::time::timeout_at(handle.deadline, stream.next()).await {
-                  Err(_) => return fail_stream(state, &registry, req.stream_id, format!("HTTP stream {} timed out after {}ms", req.stream_id, handle.timeout_ms)),
-                  Ok(None) => {
-                    close_stream_state(state, &registry, req.stream_id);
-                    return encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: &[], eof: true }, caller_max_bytes);
-                  }
-                  Ok(Some(Err(err))) => return fail_stream(state, &registry, req.stream_id, err.to_string()),
-                  Ok(Some(Ok(mut bytes))) if !bytes.is_empty() => {
-                    let dl_limit = *max_download_bytes;
-                    let res = take_download_chunk(&mut bytes, limit, caller_max_bytes, bytes_read, dl_limit, req.stream_id);
-                    if !bytes.is_empty() {
-                      *pending = bytes;
-                    }
-                    return match res {
-                      Ok(out) => Ok(out),
-                      Err(msg) => fail_stream(state, &registry, req.stream_id, msg),
-                    };
-                  }
-                  Ok(Some(Ok(_))) => {}
+              let outcome = super::read_bounded_stream_chunk(stream, pending, pending_offset, bytes_read, *max_download_bytes, limit, caller_max_bytes, handle.deadline, |cap| {
+                format!("HTTP download stream {} exceeds maximum cumulative download size ({cap} bytes)", req.stream_id)
+              })
+              .await;
+              match outcome {
+                super::StreamReadOutcome::Chunk(out) => Ok(out),
+                super::StreamReadOutcome::Eof => {
+                  close_stream_state(state, &registry, req.stream_id);
+                  encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: &[], eof: true }, caller_max_bytes)
                 }
+                super::StreamReadOutcome::Timeout => fail_stream(state, &registry, req.stream_id, format!("HTTP stream {} timed out after {}ms", req.stream_id, handle.timeout_ms)),
+                super::StreamReadOutcome::Overflow(msg) | super::StreamReadOutcome::EncodeErr(msg) => fail_stream(state, &registry, req.stream_id, msg),
+                super::StreamReadOutcome::StreamErr(err) => fail_stream(state, &registry, req.stream_id, err.to_string()),
               }
             },
-            "stream_close" (req: HttpStreamCloseRequest) => {
+            "stream_close" (req: HttpStreamCloseRequest) -> {
               let closed = super::super::remove_owned_entry(&registry, req.stream_id, &caller, |g| &g.streams, |g, id| g.streams.remove(id), |h| h.cancel());
-              encode_rpc_bounded(&HttpStreamCloseResponse { closed }, caller_max_bytes)
+              Ok::<_, String>(HttpStreamCloseResponse { closed })
             },
             "stream_request_open" (req: HttpStreamRequestOpenRequest) => {
               let timeout_ms = resolve_timeout_ms(&policy, &caller, req.timeout_ms);
@@ -1271,7 +1275,7 @@ mod net {
                 finish_guard.armed = false;
                 return Err(format!("HTTP stream {} was closed while finishing", req.stream_id));
               }
-              *state = StreamState::Download { stream, pending: Bytes::new(), bytes_read: 0, max_download_bytes };
+              *state = StreamState::Download { stream, pending: Vec::new(), pending_offset: 0, bytes_read: 0, max_download_bytes };
               let encoded = encode_rpc_bounded(&HttpStreamOpenResponse { stream_id: req.stream_id, status, headers }, caller_max_bytes)?;
               finish_guard.armed = false;
               Ok(encoded)
@@ -1300,7 +1304,7 @@ impl ServerRouteRegistry {
 }
 
 pub use fs::{WasmFsScope, fs_rpc_service, fs_rpc_service_with_max_dir_entries};
-pub use kv::{FileKvBackend, KvBackend, KvRouter, KvStore, kv_rpc_service, kv_rpc_service_with_backend};
+pub use kv::{KvStore, kv_rpc_service};
 #[cfg(feature = "bridge-ssr")]
 pub use ssr::{SsrBridge, ssr_rpc_service};
 #[cfg(feature = "bridge-timer")]
@@ -1419,16 +1423,15 @@ impl<T> OwnedBridgeTable<T> {
     self.entries.get_mut(&id).map(|e| &mut e.value)
   }
 
-  #[cfg(any(feature = "bridge-server", feature = "bridge-http", feature = "bridge-timer", feature = "bridge-ssr"))]
   fn is_accessible_by(&self, id: u64, is_host: bool, caller_owner: Option<u64>) -> bool {
     self.entries.get(&id).is_some_and(|e| is_host || e.owner == caller_owner)
   }
 
+  #[cfg(feature = "bridge-http")]
   fn get_entry(&self, id: u64) -> Option<&OwnedBridgeEntry<T>> {
     self.entries.get(&id)
   }
 
-  #[cfg(any(feature = "bridge-server", feature = "bridge-http"))]
   fn get_owned(&self, id: u64, caller: &WasmRpcCallerContext, label: &str) -> Result<T, String>
   where
     T: Clone,
@@ -1516,7 +1519,6 @@ where
   }
 }
 
-#[cfg(any(feature = "bridge-server", feature = "bridge-http", feature = "bridge-timer", feature = "bridge-ssr"))]
 fn remove_owned_entry<S, T>(
   state: &std::sync::Mutex<S>, id: u64, caller: &WasmRpcCallerContext, table: impl FnOnce(&S) -> &OwnedBridgeTable<T>, remove: impl FnOnce(&mut S, u64) -> Option<OwnedBridgeEntry<T>>,
   cleanup: impl FnOnce(T),
@@ -1540,13 +1542,14 @@ where
 {
   let sink = Arc::new(sink);
   WasmRpcService::new_sync_borrowed_with_context(SERVICE_LOGGER, move |caller, method, payload| {
-    if method != "log" {
-      return Err(format!("unknown logger method \"{method}\""));
-    }
     let max_bytes = caller.max_payload_bytes();
-    let entry: LogRpcRequest = decode_rpc_bounded(payload, max_bytes)?;
-    sink(entry);
-    encode_rpc_bounded(&(), max_bytes)
+    rpc_dispatch! {
+      "logger", method, payload, max_bytes;
+      "log" (entry: LogRpcRequest) -> {
+        sink(entry);
+        Ok::<_, String>(())
+      },
+    }
   })
 }
 
@@ -1565,21 +1568,19 @@ where
   let reader = Arc::new(reader);
   WasmRpcService::new_sync_borrowed_with_context(SERVICE_ENV, move |caller, method, payload| {
     let max_bytes = caller.max_payload_bytes();
-    match method {
-      "get" => {
-        let req: EnvGetRequest = decode_rpc_bounded(payload, max_bytes)?;
+    rpc_dispatch! {
+      "env", method, payload, max_bytes;
+      "get" (req: EnvGetRequest) -> {
         caller.check_env_key(&req.key)?;
         if !allow.contains(&req.key) {
           return Err(format!("env key {:?} is not in host allowlist", req.key));
         }
-        encode_rpc_bounded(&EnvGetResponse { value: reader(&req.key) }, max_bytes)
-      }
-      "list_keys" => {
-        let (): () = decode_rpc_bounded(payload, max_bytes)?;
+        Ok::<_, String>(EnvGetResponse { value: reader(&req.key) })
+      },
+      "list_keys" () => {
         let keys: Vec<&str> = sorted_keys.iter().filter(|k| caller.is_env_key_allowed(k)).map(String::as_str).collect();
         encode_rpc_bounded(&BorrowedEnvListResponse { keys }, max_bytes)
-      }
-      other => Err(format!("unknown env method \"{other}\"")),
+      },
     }
   })
 }
@@ -1632,17 +1633,13 @@ impl VariablesStore {
 pub fn variables_rpc_service(store: VariablesStore) -> WasmRpcService {
   WasmRpcService::new_sync_borrowed_with_context(SERVICE_VARIABLES, move |caller, method, payload| {
     let max_bytes = caller.max_payload_bytes();
-    match method {
-      "get" => {
-        let req: VariableGetRequest = decode_rpc_bounded(payload, max_bytes)?;
+    rpc_dispatch! {
+      "variables", method, payload, max_bytes;
+      "get" (req: VariableGetRequest) -> {
         caller.check_variable(&req.key)?;
-        encode_rpc_bounded(&VariableGetResponse { value: store.get(caller, &req.key) }, max_bytes)
-      }
-      "list_keys" => {
-        let (): () = decode_rpc_bounded(payload, max_bytes)?;
-        encode_rpc_bounded(&VariableListKeysResponse { keys: store.list_keys(caller) }, max_bytes)
-      }
-      other => Err(format!("unknown variables method \"{other}\"")),
+        Ok::<_, String>(VariableGetResponse { value: store.get(caller, &req.key) })
+      },
+      "list_keys" () -> Ok::<_, String>(VariableListKeysResponse { keys: store.list_keys(caller) }),
     }
   })
 }
@@ -1656,18 +1653,13 @@ pub mod kv {
     KvGetRequest, KvGetVersionedRequest, KvIncrementRequest, KvIncrementResponse, KvListKeysPageRequest, KvListKeysPageResponse, KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse,
     KvSetEntry, KvSetManyRequest, KvSetRequest, KvSetWithTtlRequest, KvVersionedValue,
   };
-  use cordis_core::lock::{lock, read, write};
-  use cordis_fs::{canonicalize_under_canon_root, normalize_confined_rel_path};
-  use futures_util::future::BoxFuture;
+  use cordis_core::lock::{read, write};
   use std::cmp::Reverse;
   use std::collections::{BTreeSet, BinaryHeap, HashMap};
-  use std::fs::{File, OpenOptions};
-  use std::io::{BufReader, Read, Write};
   use std::ops::Bound;
-  use std::path::{Path, PathBuf};
   use std::sync::atomic::{AtomicUsize, Ordering};
-  use std::sync::{Arc, Mutex, RwLock};
-  use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+  use std::sync::{Arc, RwLock};
+  use std::time::{Duration, Instant};
 
   const MAX_TTL_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1_000;
   const EXPIRY_HEAP_COMPACT_MIN: usize = 64;
@@ -2173,7 +2165,10 @@ pub mod kv {
 
     fn scan_keys_inner(&self, store: &str, prefix: Option<&str>, cursor: Option<&str>, limit: Option<u32>, max_bytes: Option<usize>, paginated: bool) -> Result<KvListKeysPageResponse, String> {
       let op = if paginated { "list_keys_page" } else { "list_keys" };
-      let empty_encoded = Self::postcard_varint_len(0) + usize::from(paginated);
+      let encoded_size = |count: usize, keys_bytes: usize, cursor_frame: Option<usize>| -> Option<usize> {
+        Self::postcard_varint_len(count).checked_add(keys_bytes)?.checked_add(usize::from(paginated))?.checked_add(cursor_frame.unwrap_or(0))
+      };
+      let empty_encoded = encoded_size(0, 0, None).unwrap_or(usize::MAX);
       if let Some(cap) = max_bytes
         && empty_encoded > cap
       {
@@ -2211,44 +2206,32 @@ pub mod kv {
         }
         if let Some(cap) = max_bytes {
           let key_frame = Self::postcard_varint_len(k.len()).checked_add(k.len()).ok_or_else(|| format!("kv {op} payload exceeds maximum allowed ({cap} bytes)"))?;
+          let next_kb = keys_encoded_bytes.checked_add(key_frame);
           if !paginated {
-            let next_keys_bytes = keys_encoded_bytes.checked_add(key_frame).ok_or_else(|| format!("kv {op} payload exceeds maximum allowed ({cap} bytes)"))?;
-            let total_encoded = Self::postcard_varint_len(keys.len() + 1).checked_add(next_keys_bytes).ok_or_else(|| format!("kv {op} payload exceeds maximum allowed ({cap} bytes)"))?;
-            if total_encoded > cap {
-              return Err(format!("kv {op} payload ({total_encoded} bytes) exceeds maximum allowed ({cap} bytes)"));
+            let total = next_kb.and_then(|kb| encoded_size(keys.len() + 1, kb, None)).ok_or_else(|| format!("kv {op} payload exceeds maximum allowed ({cap} bytes)"))?;
+            if total > cap {
+              return Err(format!("kv {op} payload ({total} bytes) exceeds maximum allowed ({cap} bytes)"));
             }
-            keys_encoded_bytes = next_keys_bytes;
-            keys.push(k.as_ref().to_owned());
-            continue;
-          }
-          if keys.is_empty() {
-            let without_cursor = Self::postcard_varint_len(1).checked_add(key_frame).and_then(|n| n.checked_add(1));
-            if without_cursor.is_none_or(|total| total > cap) {
+            keys_encoded_bytes = next_kb.unwrap_or(usize::MAX);
+          } else if keys.is_empty() {
+            if encoded_size(1, key_frame, None).is_none_or(|total| total > cap) {
               return Err(format!("kv list_keys_page single key ({} bytes) exceeds maximum allowed ({cap} bytes)", k.len()));
             }
-            keys.push(k.as_ref().to_owned());
             keys_encoded_bytes = key_frame;
             last_key_frame = key_frame;
-            continue;
-          }
-          let at_limit = max_items.is_some_and(|lim| keys.len() >= lim);
-          let next_keys_bytes = keys_encoded_bytes.checked_add(key_frame);
-          let with_cursor_if_added = next_keys_bytes.and_then(|kb| Self::postcard_varint_len(keys.len() + 1).checked_add(kb)).and_then(|n| n.checked_add(1)).and_then(|n| n.checked_add(key_frame));
-          if !at_limit
-            && let Some(kb) = next_keys_bytes
-            && with_cursor_if_added.is_some_and(|total| total <= cap)
+          } else if max_items.is_none_or(|lim| keys.len() < lim)
+            && let Some(kb) = next_kb
+            && encoded_size(keys.len() + 1, kb, Some(key_frame)).is_some_and(|total| total <= cap)
           {
-            keys.push(k.as_ref().to_owned());
             keys_encoded_bytes = kb;
             last_key_frame = key_frame;
-            continue;
+          } else {
+            if encoded_size(keys.len(), keys_encoded_bytes, Some(last_key_frame)).is_none_or(|total| total > cap) {
+              return Err(format!("kv list_keys_page single key with cursor exceeds maximum allowed ({cap} bytes)"));
+            }
+            has_more = true;
+            break;
           }
-          let current_with_cursor = Self::postcard_varint_len(keys.len()).checked_add(keys_encoded_bytes).and_then(|n| n.checked_add(1)).and_then(|n| n.checked_add(last_key_frame));
-          if current_with_cursor.is_none_or(|total| total > cap) {
-            return Err(format!("kv list_keys_page single key with cursor exceeds maximum allowed ({cap} bytes)"));
-          }
-          has_more = true;
-          break;
         }
         keys.push(k.as_ref().to_owned());
       }
@@ -2512,887 +2495,19 @@ pub mod kv {
       self.inner.apply_purged(rk.saturating_add(deleted_count), rb.saturating_add(deleted_bytes));
       Ok(u32::try_from(deleted_count).unwrap_or(u32::MAX))
     }
-
-    fn bucket_next_version(&self, store: &str) -> u64 {
-      self.inner.get_bucket(store).map_or(0, |b| read(&b).next_version)
-    }
-
-    fn restore_version_floor(&self, store: &str, version: u64) {
-      let bucket = self.inner.get_or_create_bucket(store);
-      let mut g = write(&bucket);
-      g.next_version = g.next_version.max(version);
-    }
-
-    fn restore_delete(&self, store: &str, key: &str, version: u64) {
-      let bucket = self.inner.get_or_create_bucket(store);
-      let mut g = write(&bucket);
-      g.next_version = g.next_version.max(version);
-      let removed = g.remove_entry(key, true);
-      drop(g);
-      if let Some((entry_bytes, old)) = removed {
-        drop(old);
-        self.inner.apply_purged(1, entry_bytes);
-      }
-    }
-
-    fn restore_entry(&self, store: &str, key: String, value: Vec<u8>, expires_at: Option<Instant>, version: u64) -> Result<(), String> {
-      let now = self.inner.now();
-      let bucket = self.inner.get_or_create_bucket(store);
-      let mut slot = Some(value);
-      let old = self.inner.retry_in_bucket(&bucket, now, |g| {
-        let v = slot.take().unwrap_or_default();
-        let new_bytes = key.len().checked_add(v.len()).ok_or_else(|| Err("kv entry byte size overflow".to_owned()))?;
-        let (old_bytes, is_new_key) = match g.entries.get(key.as_str()) {
-          Some(e) => (key.len().saturating_add(e.value.len()), false),
-          None => (0, true),
-        };
-        let next_store_bytes = self.inner.check_store_quota(store, g, 0, usize::from(is_new_key), old_bytes, new_bytes).map_err(Err)?;
-        if let Err(err) = self.inner.try_reserve_global(usize::from(is_new_key), old_bytes, new_bytes) {
-          slot = Some(v);
-          return Err(Ok(err));
-        }
-        g.next_version = g.next_version.max(version);
-        let (displaced, _) = g.insert_entry_with_version(&key, Arc::from(v), expires_at, version, true);
-        g.bytes = next_store_bytes;
-        Ok(displaced)
-      })?;
-      drop(old);
-      Ok(())
-    }
-
-    fn snapshot_live_entries(&self, store: &str) -> (Vec<(String, Vec<u8>, u64)>, u64) {
-      let now = self.inner.now();
-      let Some(bucket) = self.inner.get_bucket(store) else {
-        return (Vec::new(), 0);
-      };
-      let mut g = write(&bucket);
-      let (rk, rb) = g.purge_expired(now);
-      let entries = g.entries.iter().filter(|(_, e)| e.expires_at.is_none_or(|t| t > now)).map(|(k, e)| (k.as_ref().to_owned(), e.value.to_vec(), e.version)).collect();
-      let next_version = g.next_version;
-      drop(g);
-      self.inner.apply_purged(rk, rb);
-      (entries, next_version)
-    }
-
-    fn entry_has_expiry(&self, store: &str, key: &str) -> bool {
-      let now = self.inner.now();
-      let Some(bucket) = self.inner.get_bucket(store) else {
-        return false;
-      };
-      let g = read(&bucket);
-      g.entries.get(key).filter(|e| e.expires_at.is_none_or(|t| t > now)).is_some_and(|e| e.expires_at.is_some())
-    }
-
-    fn snapshot_keys_for_rollback(&self, store: &str, keys: &[&str]) -> KvRollbackSnapshot {
-      let Some(bucket) = self.inner.get_bucket(store) else {
-        return KvRollbackSnapshot { next_version: 0, entries: keys.iter().map(|&k| (k.to_owned(), None)).collect() };
-      };
-      let g = read(&bucket);
-      let entries = keys.iter().map(|&k| (k.to_owned(), g.entries.get(k).map(|e| (Arc::clone(&e.value), e.expires_at, e.version)))).collect();
-      KvRollbackSnapshot { next_version: g.next_version, entries }
-    }
-
-    fn rollback_keys(&self, store: &str, snap: KvRollbackSnapshot) {
-      let Some(bucket) = self.inner.get_bucket(store) else {
-        return;
-      };
-      let mut g = write(&bucket);
-      let mut removed_keys = 0usize;
-      let mut removed_bytes = 0usize;
-      let mut added_keys = 0usize;
-      let mut added_bytes = 0usize;
-      let mut touched_ttl = false;
-      let mut displaced = Vec::new();
-      for (key, prev) in snap.entries {
-        if let Some((entry_bytes, old)) = g.remove_entry(&key, false) {
-          touched_ttl |= old.expires_at.is_some();
-          removed_keys += 1;
-          removed_bytes = removed_bytes.saturating_add(entry_bytes);
-          displaced.push(old);
-        }
-        if let Some((value, expires_at, version)) = prev {
-          let entry_bytes = key.len().saturating_add(value.len());
-          let (_, t) = g.insert_entry_with_version(&key, value, expires_at, version, false);
-          touched_ttl |= t;
-          g.bytes = g.bytes.saturating_add(entry_bytes);
-          added_keys += 1;
-          added_bytes = added_bytes.saturating_add(entry_bytes);
-        }
-      }
-      g.next_version = snap.next_version;
-      if touched_ttl {
-        g.maybe_compact_expiry_heap();
-      }
-      drop(g);
-      drop(displaced);
-      if added_keys > removed_keys {
-        self.inner.total_keys.fetch_add(added_keys - removed_keys, Ordering::AcqRel);
-      } else if removed_keys > added_keys {
-        self.inner.total_keys.fetch_sub(removed_keys - added_keys, Ordering::AcqRel);
-      }
-      if added_bytes > removed_bytes {
-        self.inner.total_bytes.fetch_add(added_bytes - removed_bytes, Ordering::AcqRel);
-      } else if removed_bytes > added_bytes {
-        self.inner.total_bytes.fetch_sub(removed_bytes - added_bytes, Ordering::AcqRel);
-      }
-    }
-  }
-
-  type KvEntrySnapshot = (Arc<[u8]>, Option<Instant>, u64);
-
-  struct KvRollbackSnapshot {
-    next_version: u64,
-    entries: Vec<(String, Option<KvEntrySnapshot>)>,
   }
 
   fn check_kv_val_len(len: usize, max: usize) -> Result<(), String> {
     if len > max { Err(format!("kv value ({len} bytes) exceeds maximum allowed ({max} bytes)")) } else { Ok(()) }
   }
 
-  fn validate_ttl_ms(ttl_ms: Option<u64>) -> Result<(), String> {
-    match ttl_ms {
-      Some(ms) if ms > MAX_TTL_MS => Err(format!("kv ttl_ms ({ms}) exceeds maximum allowed ({MAX_TTL_MS}ms)")),
-      _ => Ok(()),
-    }
-  }
-
-  fn check_batch_len_limit(op: &str, len: usize, max: usize) -> Result<(), String> {
-    if len > max { Err(format!("kv {op} batch size ({len}) exceeds maximum allowed ({max} items)")) } else { Ok(()) }
-  }
-
-  /// Object-safe async backend trait for `SERVICE_KV` (`cordis:plugin@1.0.0`).
-  pub trait KvBackend: Send + Sync + 'static {
-    fn max_batch_items(&self) -> usize {
-      DEFAULT_MAX_BATCH_ITEMS
-    }
-    fn get(&self, store: String, key: String) -> BoxFuture<'static, Result<Option<Vec<u8>>, String>>;
-    fn exists(&self, store: String, key: String) -> BoxFuture<'static, Result<bool, String>>;
-    fn set(&self, store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> BoxFuture<'static, Result<(), String>>;
-    fn delete(&self, store: String, key: String) -> BoxFuture<'static, Result<bool, String>>;
-    fn list_keys(&self, store: String, prefix: Option<String>, max_bytes: usize) -> BoxFuture<'static, Result<Vec<String>, String>>;
-    fn list_keys_page(&self, store: String, prefix: Option<String>, cursor: Option<String>, limit: Option<u32>, max_bytes: usize) -> BoxFuture<'static, Result<KvListKeysPageResponse, String>>;
-    fn increment(&self, store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> BoxFuture<'static, Result<i64, String>>;
-    fn get_versioned(&self, store: String, key: String) -> BoxFuture<'static, Result<Option<KvVersionedValue>, String>>;
-    fn compare_and_swap(&self, store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> BoxFuture<'static, Result<KvCasResult, String>>;
-    fn get_many(&self, store: String, keys: Vec<String>, max_bytes: usize) -> BoxFuture<'static, Result<Vec<Option<Vec<u8>>>, String>>;
-    fn set_many(&self, store: String, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> BoxFuture<'static, Result<(), String>>;
-    fn delete_many(&self, store: String, keys: Vec<String>) -> BoxFuture<'static, Result<u32, String>>;
-  }
-
-  macro_rules! kv_store_ready {
-    ($self:ident; $($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => $body:expr;)*) => {
-      $(fn $name(&$self, $($arg: $ty),*) -> BoxFuture<'static, Result<$ret, String>> { Box::pin(std::future::ready($body)) })*
-    };
-  }
-
-  impl KvBackend for KvStore {
-    fn max_batch_items(&self) -> usize {
-      self.inner.max_batch_items.load(Ordering::Acquire)
-    }
-    kv_store_ready! {
-      self;
-      get(store: String, key: String) -> Option<Vec<u8>> => Ok(self.get(&store, &key));
-      exists(store: String, key: String) -> bool => Ok(self.exists(&store, &key));
-      set(store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> () => self.set(store, key, value, ttl_ms);
-      delete(store: String, key: String) -> bool => Ok(self.delete(&store, &key));
-      list_keys(store: String, prefix: Option<String>, max_bytes: usize) -> Vec<String> => self.list_keys_bounded(&store, prefix.as_deref(), max_bytes);
-      list_keys_page(store: String, prefix: Option<String>, cursor: Option<String>, limit: Option<u32>, max_bytes: usize) -> KvListKeysPageResponse => self.list_keys_page(&store, prefix.as_deref(), cursor.as_deref(), limit, max_bytes);
-      increment(store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> i64 => self.increment(store, key, delta, ttl_ms);
-      get_versioned(store: String, key: String) -> Option<KvVersionedValue> => Ok(self.get_versioned(&store, &key));
-      compare_and_swap(store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> KvCasResult => self.compare_and_swap(store, key, expected_version, value, ttl_ms);
-      get_many(store: String, keys: Vec<String>, max_bytes: usize) -> Vec<Option<Vec<u8>>> => self.get_many_bounded(&store, &keys, max_bytes).map(|vals| vals.into_iter().map(|v| v.map(|a| a.to_vec())).collect());
-      set_many(store: String, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> () => self.set_many(store, entries, max_value_bytes);
-      delete_many(store: String, keys: Vec<String>) -> u32 => self.delete_many(&store, &keys);
-    }
-  }
-
-  /// Per-store O(1) router dispatching named KV stores to distinct [`KvBackend`] implementations.
-  #[derive(Clone, Default)]
-  pub struct KvRouter {
-    stores: Arc<HashMap<String, Arc<dyn KvBackend>>>,
-    default_backend: Option<Arc<dyn KvBackend>>,
-  }
-
-  impl KvRouter {
-    pub fn new() -> Self {
-      Self::default()
-    }
-
-    pub fn with_store(mut self, store: impl Into<String>, backend: Arc<dyn KvBackend>) -> Self {
-      Arc::make_mut(&mut self.stores).insert(store.into(), backend);
-      self
-    }
-
-    pub fn with_default(mut self, backend: Arc<dyn KvBackend>) -> Self {
-      self.default_backend = Some(backend);
-      self
-    }
-
-    fn resolve(&self, store: &str) -> Result<Arc<dyn KvBackend>, String> {
-      self.stores.get(store).or(self.default_backend.as_ref()).map(Arc::clone).ok_or_else(|| format!("kv store {store:?} is not configured"))
-    }
-  }
-
-  macro_rules! kv_router_forward {
-    ($($name:ident(store: String $(, $arg:ident: $ty:ty)*) -> $ret:ty;)*) => {
-      $(
-        fn $name(&self, store: String $(, $arg: $ty)*) -> BoxFuture<'static, Result<$ret, String>> {
-          match self.resolve(&store) {
-            Ok(b) => b.$name(store $(, $arg)*),
-            Err(e) => Box::pin(std::future::ready(Err(e))),
-          }
-        }
-      )*
-    };
-  }
-
-  impl KvBackend for KvRouter {
-    fn max_batch_items(&self) -> usize {
-      self.default_backend.as_ref().map_or(DEFAULT_MAX_BATCH_ITEMS, |b| b.max_batch_items())
-    }
-    kv_router_forward! {
-      get(store: String, key: String) -> Option<Vec<u8>>;
-      exists(store: String, key: String) -> bool;
-      set(store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> ();
-      delete(store: String, key: String) -> bool;
-      list_keys(store: String, prefix: Option<String>, max_bytes: usize) -> Vec<String>;
-      list_keys_page(store: String, prefix: Option<String>, cursor: Option<String>, limit: Option<u32>, max_bytes: usize) -> KvListKeysPageResponse;
-      increment(store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> i64;
-      get_versioned(store: String, key: String) -> Option<KvVersionedValue>;
-      compare_and_swap(store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> KvCasResult;
-      get_many(store: String, keys: Vec<String>, max_bytes: usize) -> Vec<Option<Vec<u8>>>;
-      set_many(store: String, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> ();
-      delete_many(store: String, keys: Vec<String>) -> u32;
-    }
-  }
-
-  const DEFAULT_COMPACT_THRESHOLD: usize = 256;
-  const KVLOG_EXT: &str = "kvlog";
-  const MAX_KVLOG_RECORD_BYTES: usize = 16 * 1024 * 1024;
-
-  #[derive(serde::Serialize, serde::Deserialize)]
-  enum FileKvRecord {
-    Set { key: String, value: Vec<u8>, expires_at_unix_ms: Option<u64>, version: u64 },
-    Delete { key: String, version: u64 },
-    VersionFloor { version: u64 },
-  }
-
-  #[derive(serde::Serialize)]
-  enum BorrowedFileKvRecord<'a> {
-    Set { key: &'a str, value: &'a [u8], expires_at_unix_ms: Option<u64>, version: u64 },
-    Delete { key: &'a str, version: u64 },
-    VersionFloor { version: u64 },
-  }
-
-  fn now_unix_ms() -> Result<u64, String> {
-    let dur = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| format!("system clock before UNIX_EPOCH: {e}"))?;
-    u64::try_from(dur.as_millis()).map_err(|_| "system clock unix timestamp overflow".to_owned())
-  }
-
-  fn validate_store_name(store: &str) -> Result<(), String> {
-    if store.trim().is_empty() || store == "." || store == ".." || store.starts_with('.') || store.contains("..") || store.bytes().any(|b| matches!(b, b'/' | b'\\' | b'\0')) {
-      return Err(format!("invalid kv store name {store:?}: path traversal or separator characters are forbidden"));
-    }
-    Ok(())
-  }
-
-  fn confined_store_file(canon_root: &Path, file_name: &str) -> Result<PathBuf, String> {
-    let rel = normalize_confined_rel_path(Path::new(file_name)).ok_or_else(|| format!("kv store path {file_name:?} escapes storage directory"))?;
-    if rel.as_os_str().is_empty() || rel.components().count() != 1 {
-      return Err(format!("kv store path {file_name:?} escapes storage directory"));
-    }
-    let full = canon_root.join(&rel);
-    match std::fs::symlink_metadata(&full) {
-      Ok(meta) => {
-        if meta.file_type().is_symlink() {
-          return Err(format!("kv store path {file_name:?} cannot be a symlink"));
-        }
-        canonicalize_under_canon_root(canon_root, &full, false).map_err(|e| format!("kv store path {file_name:?} escapes storage directory: {e:?}"))?;
-      }
-      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-      Err(e) => return Err(format!("failed to inspect kv store path {file_name:?}: {e}")),
-    }
-    Ok(full)
-  }
-
-  fn append_framed_record<T: serde::Serialize>(buf: &mut Vec<u8>, record: &T) -> Result<(), String> {
-    let encoded = crate::encode_postcard(record).map_err(|e| format!("failed to encode kv log record: {e}"))?;
-    if encoded.len() > MAX_KVLOG_RECORD_BYTES {
-      return Err(format!("kv log record ({} bytes) exceeds maximum allowed ({MAX_KVLOG_RECORD_BYTES} bytes)", encoded.len()));
-    }
-    let len = u32::try_from(encoded.len()).map_err(|_| "kv log record exceeds u32::MAX bytes".to_owned())?;
-    buf.reserve(4 + encoded.len());
-    buf.extend_from_slice(&len.to_le_bytes());
-    buf.extend_from_slice(&encoded);
-    Ok(())
-  }
-
-  fn write_record<T: serde::Serialize>(file: &mut File, record: &T) -> Result<(), String> {
-    let mut frame = Vec::new();
-    append_framed_record(&mut frame, record)?;
-    file.write_all(&frame).map_err(|e| format!("failed to write kv log record: {e}"))
-  }
-
-  fn snapshot_wall_expiries(expiries: &HashMap<String, u64>, keys: &[&str]) -> Vec<(String, Option<u64>)> {
-    keys.iter().map(|&k| (k.to_owned(), expiries.get(k).copied())).collect()
-  }
-
-  fn restore_wall_expiries(expiries: &mut HashMap<String, u64>, saved: Vec<(String, Option<u64>)>) {
-    for (k, v) in saved {
-      match v {
-        Some(exp) => {
-          expiries.insert(k, exp);
-        }
-        None => {
-          expiries.remove(&k);
-        }
-      }
-    }
-  }
-
-  #[derive(Default)]
-  struct StoreLog {
-    wall_expiries: HashMap<String, u64>,
-    ops_since_compact: usize,
-  }
-
-  struct FileKvInner {
-    canon_root: PathBuf,
-    store: KvStore,
-    logs: RwLock<HashMap<String, Arc<Mutex<StoreLog>>>>,
-    compact_threshold: AtomicUsize,
-  }
-
-  impl FileKvInner {
-    fn store_log(&self, store: &str) -> Arc<Mutex<StoreLog>> {
-      if let Some(l) = read(&self.logs).get(store).cloned() {
-        return l;
-      }
-      let mut g = write(&self.logs);
-      Arc::clone(g.entry(store.to_owned()).or_default())
-    }
-
-    fn log_path(&self, store: &str) -> Result<PathBuf, String> {
-      validate_store_name(store)?;
-      confined_store_file(&self.canon_root, &format!("{store}.{KVLOG_EXT}"))
-    }
-
-    fn tmp_path(&self, store: &str) -> Result<PathBuf, String> {
-      validate_store_name(store)?;
-      confined_store_file(&self.canon_root, &format!("{store}.{KVLOG_EXT}.tmp"))
-    }
-
-    fn append_records_to_disk<T: serde::Serialize>(&self, store: &str, records: &[T]) -> Result<(), String> {
-      if records.is_empty() {
-        return Ok(());
-      }
-      let mut frame = Vec::new();
-      for rec in records {
-        append_framed_record(&mut frame, rec)?;
-      }
-      let path = self.log_path(store)?;
-      let mut file = OpenOptions::new().create(true).append(true).open(&path).map_err(|e| format!("failed to open kv log for {store:?}: {e}"))?;
-      file.write_all(&frame).map_err(|e| format!("failed to write kv log for {store:?}: {e}"))?;
-      file.sync_data().map_err(|e| format!("failed to sync kv log for {store:?}: {e}"))
-    }
-
-    fn maybe_compact(&self, store: &str, log: &mut StoreLog, added_ops: usize) -> Result<(), String> {
-      if added_ops == 0 {
-        return Ok(());
-      }
-      log.ops_since_compact = log.ops_since_compact.saturating_add(added_ops);
-      let threshold = self.compact_threshold.load(Ordering::Acquire);
-      if threshold > 0 && log.ops_since_compact >= threshold {
-        self.compact_locked(store, log)?;
-      }
-      Ok(())
-    }
-
-    fn persist_or_rollback<T: serde::Serialize>(&self, store: &str, log: &mut StoreLog, records: &[T], snap: KvRollbackSnapshot, saved_exp: Vec<(String, Option<u64>)>) -> Result<(), String> {
-      if let Err(err) = self.append_records_to_disk(store, records) {
-        self.store.rollback_keys(store, snap);
-        restore_wall_expiries(&mut log.wall_expiries, saved_exp);
-        return Err(err);
-      }
-      self.maybe_compact(store, log, records.len())
-    }
-
-    fn compact_locked(&self, store: &str, log: &mut StoreLog) -> Result<(), String> {
-      let now_ms = now_unix_ms()?;
-      let (entries, next_version) = self.store.snapshot_live_entries(store);
-      let tmp = self.tmp_path(store)?;
-      let target = self.log_path(store)?;
-      let write_res: Result<HashMap<String, u64>, String> = (|| {
-        let mut file = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp).map_err(|e| format!("failed to create kv compaction file for {store:?}: {e}"))?;
-        let mut max_written_version = 0u64;
-        let mut live_keys: HashMap<String, u64> = HashMap::new();
-        for (key, value, version) in entries {
-          let expires_at_unix_ms = log.wall_expiries.get(&key).copied();
-          if expires_at_unix_ms.is_some_and(|exp| exp <= now_ms) {
-            continue;
-          }
-          if let Some(exp) = expires_at_unix_ms {
-            live_keys.insert(key.clone(), exp);
-          }
-          max_written_version = max_written_version.max(version);
-          write_record(&mut file, &BorrowedFileKvRecord::Set { key: &key, value: &value, expires_at_unix_ms, version })?;
-        }
-        if next_version > max_written_version {
-          write_record(&mut file, &BorrowedFileKvRecord::VersionFloor { version: next_version })?;
-        }
-        file.sync_all().map_err(|e| format!("failed to sync kv compaction file for {store:?}: {e}"))?;
-        drop(file);
-        std::fs::rename(&tmp, &target).map_err(|e| format!("failed to replace kv log for {store:?}: {e}"))?;
-        Ok(live_keys)
-      })();
-      match write_res {
-        Ok(live_keys) => {
-          log.wall_expiries = live_keys;
-          log.ops_since_compact = 0;
-          Ok(())
-        }
-        Err(err) => {
-          let _ = std::fs::remove_file(&tmp);
-          Err(err)
-        }
-      }
-    }
-
-    fn replay_store(&self, store: &str, path: &Path) -> Result<(), String> {
-      let file = File::open(path).map_err(|e| format!("failed to open kv log {}: {e}", path.display()))?;
-      let file_len = file.metadata().map_err(|e| format!("failed to stat kv log {}: {e}", path.display()))?.len();
-      let mut reader = BufReader::new(file);
-      let log_arc = self.store_log(store);
-      let mut log = lock(&log_arc);
-      let now_ms = now_unix_ms()?;
-      let now_instant = self.store.inner.now();
-      let mut valid_offset = 0u64;
-      let mut needs_truncate = false;
-      let mut len_buf = [0u8; 4];
-      loop {
-        let mut header_read = 0usize;
-        while header_read < len_buf.len() {
-          match reader.read(&mut len_buf[header_read..]) {
-            Ok(0) => break,
-            Ok(n) => header_read += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("failed to read kv log header {}: {e}", path.display())),
-          }
-        }
-        if header_read == 0 {
-          break;
-        }
-        if header_read < len_buf.len() {
-          needs_truncate = true;
-          break;
-        }
-        let len = u32::from_le_bytes(len_buf) as usize;
-        if len == 0 || len > MAX_KVLOG_RECORD_BYTES {
-          return Err(format!("corrupt kv log record length ({len} bytes, max {MAX_KVLOG_RECORD_BYTES} bytes) in {}", path.display()));
-        }
-        let payload_start = valid_offset.saturating_add(4);
-        let remaining = file_len.saturating_sub(payload_start);
-        if (len as u64) > remaining {
-          needs_truncate = true;
-          break;
-        }
-        let mut rec_buf = vec![0u8; len];
-        match reader.read_exact(&mut rec_buf) {
-          Ok(()) => {}
-          Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-            needs_truncate = true;
-            break;
-          }
-          Err(e) => return Err(format!("failed to read kv log record {}: {e}", path.display())),
-        }
-        let record: FileKvRecord = crate::decode_postcard(&rec_buf).map_err(|e| format!("failed to decode kv log record {}: {e}", path.display()))?;
-        match record {
-          FileKvRecord::Set { key, value, expires_at_unix_ms, version } => match expires_at_unix_ms {
-            Some(exp_ms) if exp_ms <= now_ms => {
-              self.store.restore_delete(store, &key, version);
-              log.wall_expiries.remove(&key);
-            }
-            Some(exp_ms) => {
-              let remaining = Duration::from_millis(exp_ms.saturating_sub(now_ms));
-              let expires_at = now_instant.checked_add(remaining).ok_or_else(|| format!("kv log record expiry overflow for key {key:?} in {}", path.display()))?;
-              self.store.restore_entry(store, key.clone(), value, Some(expires_at), version)?;
-              log.wall_expiries.insert(key, exp_ms);
-            }
-            None => {
-              self.store.restore_entry(store, key.clone(), value, None, version)?;
-              log.wall_expiries.remove(&key);
-            }
-          },
-          FileKvRecord::Delete { key, version } => {
-            self.store.restore_delete(store, &key, version);
-            log.wall_expiries.remove(&key);
-          }
-          FileKvRecord::VersionFloor { version } => {
-            self.store.restore_version_floor(store, version);
-          }
-        }
-        valid_offset = payload_start.saturating_add(len as u64);
-      }
-      drop(reader);
-      if needs_truncate {
-        let f = OpenOptions::new().write(true).open(path).map_err(|e| format!("failed to open kv log {} for torn-tail truncation: {e}", path.display()))?;
-        f.set_len(valid_offset).map_err(|e| format!("failed to truncate torn tail of kv log {}: {e}", path.display()))?;
-        f.sync_data().map_err(|e| format!("failed to sync truncated kv log {}: {e}", path.display()))?;
-      }
-      Ok(())
-    }
-  }
-
-  fn run_blocking<T, F>(f: F) -> BoxFuture<'static, Result<T, String>>
-  where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, String> + Send + 'static,
-  {
-    match tokio::runtime::Handle::try_current() {
-      Ok(rt) => Box::pin(async move { rt.spawn_blocking(f).await.map_err(|e| format!("kv persistence task failed: {e}"))? }),
-      Err(_) => Box::pin(std::future::ready(f())),
-    }
-  }
-
-  /// Zero-dependency durable [`KvBackend`] serving O(1) reads from an in-memory [`KvStore`]
-  /// and persisting writes to confined per-store `postcard` append-only logs with compaction.
-  #[derive(Clone)]
-  pub struct FileKvBackend {
-    inner: Arc<FileKvInner>,
-  }
-
-  impl FileKvBackend {
-    pub fn open(dir: impl AsRef<Path>) -> Result<Self, String> {
-      Self::open_with_store(dir, KvStore::new())
-    }
-
-    pub fn open_with_store(dir: impl AsRef<Path>, store: KvStore) -> Result<Self, String> {
-      let dir = dir.as_ref();
-      std::fs::create_dir_all(dir).map_err(|e| format!("failed to create kv storage directory {}: {e}", dir.display()))?;
-      let canon_root = std::fs::canonicalize(dir).map_err(|e| format!("failed to canonicalize kv storage directory {}: {e}", dir.display()))?;
-      let inner = Arc::new(FileKvInner { canon_root, store, logs: RwLock::new(HashMap::new()), compact_threshold: AtomicUsize::new(DEFAULT_COMPACT_THRESHOLD) });
-      for entry in std::fs::read_dir(&inner.canon_root).map_err(|e| format!("failed to read kv storage directory: {e}"))? {
-        let entry = entry.map_err(|e| format!("failed to read kv storage entry: {e}"))?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some(KVLOG_EXT) {
-          continue;
-        }
-        let Some(store_name) = path.file_stem().and_then(|s| s.to_str()) else {
-          continue;
-        };
-        if validate_store_name(store_name).is_err() {
-          continue;
-        }
-        let confined = inner.log_path(store_name)?;
-        inner.replay_store(store_name, &confined)?;
-      }
-      Ok(Self { inner })
-    }
-
-    pub fn with_compact_threshold(self, threshold: usize) -> Self {
-      self.inner.compact_threshold.store(threshold, Ordering::Release);
-      self
-    }
-
-    pub fn store(&self) -> &KvStore {
-      &self.inner.store
-    }
-
-    pub fn compact(&self, store: &str) -> Result<(), String> {
-      validate_store_name(store)?;
-      let log_arc = self.inner.store_log(store);
-      let mut log = lock(&log_arc);
-      self.inner.compact_locked(store, &mut log)
-    }
-
-    fn with_store_log<T: Send + 'static>(&self, store: String, f: impl FnOnce(&FileKvInner, &str, &mut StoreLog) -> Result<T, String> + Send + 'static) -> BoxFuture<'static, Result<T, String>> {
-      let inner = Arc::clone(&self.inner);
-      run_blocking(move || {
-        validate_store_name(&store)?;
-        let log_arc = inner.store_log(&store);
-        let mut log = lock(&log_arc);
-        f(&inner, &store, &mut log)
-      })
-    }
-  }
-
-  fn dedup_keys<'a>(keys: impl Iterator<Item = &'a str>, cap: usize) -> Vec<&'a str> {
-    let mut seen = std::collections::HashSet::with_capacity(cap);
-    keys.filter(|k| seen.insert(*k)).collect()
-  }
-
-  fn wall_expiry_from_ttl(now_ms: u64, ttl_ms: Option<u64>) -> Result<Option<u64>, String> {
-    match ttl_ms {
-      Some(ms) if ms > 0 => Ok(Some(now_ms.checked_add(ms).ok_or_else(|| format!("kv ttl_ms overflow: {ms}"))?)),
-      _ => Ok(None),
-    }
-  }
-
-  fn set_wall_expiry(expiries: &mut HashMap<String, u64>, key: &str, expires_at_unix_ms: Option<u64>) {
-    match expires_at_unix_ms {
-      Some(exp) => {
-        expiries.insert(key.to_owned(), exp);
-      }
-      None => {
-        expiries.remove(key);
-      }
-    }
-  }
-
-  impl KvBackend for FileKvBackend {
-    fn max_batch_items(&self) -> usize {
-      self.inner.store.max_batch_items()
-    }
-
-    kv_store_ready! {
-      self;
-      get(store: String, key: String) -> Option<Vec<u8>> => validate_store_name(&store).map(|()| self.inner.store.get(&store, &key));
-      exists(store: String, key: String) -> bool => validate_store_name(&store).map(|()| self.inner.store.exists(&store, &key));
-      list_keys(store: String, prefix: Option<String>, max_bytes: usize) -> Vec<String> => validate_store_name(&store).and_then(|()| self.inner.store.list_keys_bounded(&store, prefix.as_deref(), max_bytes));
-      list_keys_page(store: String, prefix: Option<String>, cursor: Option<String>, limit: Option<u32>, max_bytes: usize) -> KvListKeysPageResponse => validate_store_name(&store).and_then(|()| self.inner.store.list_keys_page(&store, prefix.as_deref(), cursor.as_deref(), limit, max_bytes));
-      get_versioned(store: String, key: String) -> Option<KvVersionedValue> => validate_store_name(&store).map(|()| self.inner.store.get_versioned(&store, &key));
-      get_many(store: String, keys: Vec<String>, max_bytes: usize) -> Vec<Option<Vec<u8>>> => validate_store_name(&store).and_then(|()| self.inner.store.get_many_bounded(&store, &keys, max_bytes).map(|vals| vals.into_iter().map(|v| v.map(|a| a.to_vec())).collect()));
-    }
-
-    fn set(&self, store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> BoxFuture<'static, Result<(), String>> {
-      self.with_store_log(store, move |inner, store, log| {
-        let snap = inner.store.snapshot_keys_for_rollback(store, &[key.as_str()]);
-        let saved_exp = snapshot_wall_expiries(&log.wall_expiries, &[key.as_str()]);
-        if ttl_ms == Some(0) {
-          if inner.store.delete(store, &key) {
-            log.wall_expiries.remove(&key);
-            let version = inner.store.bucket_next_version(store);
-            inner.persist_or_rollback(store, log, &[BorrowedFileKvRecord::Delete { key: &key, version }], snap, saved_exp)?;
-          }
-          return Ok(());
-        }
-        let expires_at_unix_ms = wall_expiry_from_ttl(now_unix_ms()?, ttl_ms)?;
-        inner.store.set(store.to_owned(), key.clone(), value, ttl_ms)?;
-        set_wall_expiry(&mut log.wall_expiries, &key, expires_at_unix_ms);
-        if let Some((val, version)) = inner.store.get_versioned_shared(store, &key) {
-          inner.persist_or_rollback(store, log, &[BorrowedFileKvRecord::Set { key: &key, value: &val, expires_at_unix_ms, version }], snap, saved_exp)
-        } else {
-          Ok(())
-        }
-      })
-    }
-
-    fn delete(&self, store: String, key: String) -> BoxFuture<'static, Result<bool, String>> {
-      self.with_store_log(store, move |inner, store, log| {
-        let snap = inner.store.snapshot_keys_for_rollback(store, &[key.as_str()]);
-        let saved_exp = snapshot_wall_expiries(&log.wall_expiries, &[key.as_str()]);
-        let deleted = inner.store.delete(store, &key);
-        if deleted {
-          log.wall_expiries.remove(&key);
-          let version = inner.store.bucket_next_version(store);
-          inner.persist_or_rollback(store, log, &[BorrowedFileKvRecord::Delete { key: &key, version }], snap, saved_exp)?;
-        }
-        Ok(deleted)
-      })
-    }
-
-    fn increment(&self, store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> BoxFuture<'static, Result<i64, String>> {
-      self.with_store_log(store, move |inner, store, log| {
-        let now_ms = now_unix_ms()?;
-        let wall_exp = wall_expiry_from_ttl(now_ms, ttl_ms)?;
-        let snap = inner.store.snapshot_keys_for_rollback(store, &[key.as_str()]);
-        let saved_exp = snapshot_wall_expiries(&log.wall_expiries, &[key.as_str()]);
-        let next = inner.store.increment(store.to_owned(), key.clone(), delta, ttl_ms)?;
-        if ttl_ms == Some(0) {
-          log.wall_expiries.remove(&key);
-          let version = inner.store.bucket_next_version(store);
-          inner.persist_or_rollback(store, log, &[BorrowedFileKvRecord::Delete { key: &key, version }], snap, saved_exp)?;
-          return Ok(next);
-        }
-        let expires_at_unix_ms = match wall_exp {
-          Some(exp) => {
-            log.wall_expiries.insert(key.clone(), exp);
-            Some(exp)
-          }
-          None => {
-            if inner.store.entry_has_expiry(store, &key) {
-              match log.wall_expiries.get(&key).copied().filter(|&exp| exp > now_ms) {
-                Some(exp) => Some(exp),
-                None => {
-                  log.wall_expiries.remove(&key);
-                  None
-                }
-              }
-            } else {
-              log.wall_expiries.remove(&key);
-              None
-            }
-          }
-        };
-        let version = inner.store.get_versioned_shared(store, &key).map_or_else(|| inner.store.bucket_next_version(store), |(_, v)| v);
-        let val_str = next.to_string();
-        inner.persist_or_rollback(store, log, &[BorrowedFileKvRecord::Set { key: &key, value: val_str.as_bytes(), expires_at_unix_ms, version }], snap, saved_exp)?;
-        Ok(next)
-      })
-    }
-
-    fn compare_and_swap(&self, store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> BoxFuture<'static, Result<KvCasResult, String>> {
-      self.with_store_log(store, move |inner, store, log| {
-        let wall_exp = wall_expiry_from_ttl(now_unix_ms()?, ttl_ms)?;
-        let snap = inner.store.snapshot_keys_for_rollback(store, &[key.as_str()]);
-        let saved_exp = snapshot_wall_expiries(&log.wall_expiries, &[key.as_str()]);
-        let res = inner.store.compare_and_swap(store.to_owned(), key.clone(), expected_version, value, ttl_ms)?;
-        if let KvCasResult::Swapped { version } = res {
-          if ttl_ms == Some(0) {
-            log.wall_expiries.remove(&key);
-            inner.persist_or_rollback(store, log, &[BorrowedFileKvRecord::Delete { key: &key, version }], snap, saved_exp)?;
-          } else {
-            set_wall_expiry(&mut log.wall_expiries, &key, wall_exp);
-            if let Some((val, _)) = inner.store.get_versioned_shared(store, &key) {
-              inner.persist_or_rollback(store, log, &[BorrowedFileKvRecord::Set { key: &key, value: &val, expires_at_unix_ms: wall_exp, version }], snap, saved_exp)?;
-            }
-          }
-        }
-        Ok(res)
-      })
-    }
-
-    fn set_many(&self, store: String, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> BoxFuture<'static, Result<(), String>> {
-      self.with_store_log(store, move |inner, store, log| {
-        let now_ms = now_unix_ms()?;
-        let meta: Vec<(String, Option<u64>, Option<u64>)> = entries.iter().map(|e| Ok((e.key.clone(), e.ttl_ms, wall_expiry_from_ttl(now_ms, e.ttl_ms)?))).collect::<Result<_, String>>()?;
-        let unique_keys = dedup_keys(meta.iter().map(|(k, _, _)| k.as_str()), meta.len());
-        let snap = inner.store.snapshot_keys_for_rollback(store, &unique_keys);
-        let saved_exp = snapshot_wall_expiries(&log.wall_expiries, &unique_keys);
-        inner.store.set_many(store.to_owned(), entries, max_value_bytes)?;
-        let fallback_ver = inner.store.bucket_next_version(store);
-        enum PendingSetManyRecord {
-          Set { key: String, value: Arc<[u8]>, expires_at_unix_ms: Option<u64>, version: u64 },
-          Delete { key: String, version: u64 },
-        }
-        let mut pending = Vec::with_capacity(meta.len());
-        for (key, ttl_ms, expires_at_unix_ms) in meta {
-          if ttl_ms == Some(0) {
-            log.wall_expiries.remove(&key);
-            pending.push(PendingSetManyRecord::Delete { key, version: fallback_ver });
-          } else if let Some((val, version)) = inner.store.get_versioned_shared(store, &key) {
-            set_wall_expiry(&mut log.wall_expiries, &key, expires_at_unix_ms);
-            pending.push(PendingSetManyRecord::Set { key, value: val, expires_at_unix_ms, version });
-          }
-        }
-        let records: Vec<BorrowedFileKvRecord<'_>> = pending
-          .iter()
-          .map(|r| match r {
-            PendingSetManyRecord::Set { key, value, expires_at_unix_ms, version } => {
-              BorrowedFileKvRecord::Set { key: key.as_str(), value: value.as_ref(), expires_at_unix_ms: *expires_at_unix_ms, version: *version }
-            }
-            PendingSetManyRecord::Delete { key, version } => BorrowedFileKvRecord::Delete { key: key.as_str(), version: *version },
-          })
-          .collect();
-        inner.persist_or_rollback(store, log, &records, snap, saved_exp)
-      })
-    }
-
-    fn delete_many(&self, store: String, keys: Vec<String>) -> BoxFuture<'static, Result<u32, String>> {
-      self.with_store_log(store, move |inner, store, log| {
-        let unique_keys = dedup_keys(keys.iter().map(String::as_str), keys.len());
-        let snap = inner.store.snapshot_keys_for_rollback(store, &unique_keys);
-        let saved_exp = snapshot_wall_expiries(&log.wall_expiries, &unique_keys);
-        let deleted = inner.store.delete_many(store, &keys)?;
-        if deleted > 0 {
-          let version = inner.store.bucket_next_version(store);
-          for key in &keys {
-            log.wall_expiries.remove(key);
-          }
-          let records: Vec<BorrowedFileKvRecord<'_>> = keys.iter().map(|key| BorrowedFileKvRecord::Delete { key: key.as_str(), version }).collect();
-          inner.persist_or_rollback(store, log, &records, snap, saved_exp)?;
-        }
-        Ok(deleted)
-      })
-    }
-  }
-
-  fn check_encoded_payload_cap(op: &str, encoded: Vec<u8>, max_bytes: usize) -> Result<Vec<u8>, String> {
-    if encoded.len() > max_bytes {
-      return Err(format!("kv {op} payload ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", encoded.len()));
-    }
-    Ok(encoded)
-  }
-
   macro_rules! kv_rpc_dispatch {
-    ($caller:expr, $method:expr, $payload:expr, $max_bytes:expr; $( $name:literal ($req:ident : $req_ty:ty) => $body:expr ),+ $(,)?) => {
+    ($caller:expr, $method:expr, $payload:expr, $max_bytes:expr; $( $name:literal ($req:ident : $req_ty:ty) $arrow:tt $body:expr ),+ $(,)?) => {
       rpc_dispatch! {
         "kv", $method, $payload, $max_bytes;
-        $( $name ($req : $req_ty) => { $caller.check_kv_store(&$req.store)?; $body } ),+
+        $( $name ($req : $req_ty) $arrow { $caller.check_kv_store(&$req.store)?; $body } ),+
       }
     };
-  }
-
-  pub fn kv_rpc_service_with_backend(backend: Arc<dyn KvBackend>) -> WasmRpcService {
-    WasmRpcService::new_with_context(SERVICE_KV, move |caller, method, payload| {
-      let (backend, caller, method) = (Arc::clone(&backend), caller.clone(), method.to_owned());
-      Box::pin(async move {
-        let max_bytes = caller.max_payload_bytes();
-        let max_batch = backend.max_batch_items();
-        kv_rpc_dispatch! {
-          caller, method.as_str(), payload, max_bytes;
-          "get" (req: KvGetRequest) => encode_rpc_bounded(&BorrowedKvGetResponse { value: backend.get(req.store, req.key).await?.as_deref() }, max_bytes),
-          "exists" (req: KvExistsRequest) => encode_rpc_bounded(&KvExistsResponse { exists: backend.exists(req.store, req.key).await? }, max_bytes),
-          "set" (req: KvSetRequest) => {
-            check_kv_val_len(req.value.len(), max_bytes)?;
-            backend.set(req.store, req.key, req.value, None).await?;
-            encode_rpc_bounded(&(), max_bytes)
-          },
-          "set_with_ttl" (req: KvSetWithTtlRequest) => {
-            check_kv_val_len(req.value.len(), max_bytes)?;
-            validate_ttl_ms(Some(req.ttl_ms))?;
-            backend.set(req.store, req.key, req.value, Some(req.ttl_ms)).await?;
-            encode_rpc_bounded(&(), max_bytes)
-          },
-          "delete" (req: KvDeleteRequest) => encode_rpc_bounded(&KvDeleteResponse { deleted: backend.delete(req.store, req.key).await? }, max_bytes),
-          "list_keys" (req: KvListKeysRequest) => {
-            let keys = backend.list_keys(req.store, None, max_bytes).await?;
-            check_encoded_payload_cap("list_keys", encode_rpc_bounded(&KvListKeysResponse { keys }, max_bytes)?, max_bytes)
-          },
-          "list_keys_prefix" (req: KvListKeysPrefixRequest) => {
-            let keys = backend.list_keys(req.store, Some(req.prefix), max_bytes).await?;
-            check_encoded_payload_cap("list_keys_prefix", encode_rpc_bounded(&KvListKeysResponse { keys }, max_bytes)?, max_bytes)
-          },
-          "list_keys_page" (req: KvListKeysPageRequest) => {
-            let page = backend.list_keys_page(req.store, req.prefix, req.cursor, req.limit, max_bytes).await?;
-            check_encoded_payload_cap("list_keys_page", encode_rpc_bounded(&page, max_bytes)?, max_bytes)
-          },
-          "increment" (req: KvIncrementRequest) => {
-            validate_ttl_ms(req.ttl_ms)?;
-            encode_rpc_bounded(&KvIncrementResponse { value: backend.increment(req.store, req.key, req.delta, req.ttl_ms).await? }, max_bytes)
-          },
-          "get_versioned" (req: KvGetVersionedRequest) => {
-            let entry = backend.get_versioned(req.store, req.key).await?;
-            let borrowed = entry.as_ref().map(|e| BorrowedKvVersionedValue { value: e.value.as_slice(), version: e.version });
-            encode_rpc_bounded(&BorrowedKvGetVersionedResponse { entry: borrowed }, max_bytes)
-          },
-          "compare_and_swap" (req: KvCompareAndSwapRequest) => {
-            check_kv_val_len(req.value.len(), max_bytes)?;
-            validate_ttl_ms(req.ttl_ms)?;
-            encode_rpc_bounded(&KvCompareAndSwapResponse { result: backend.compare_and_swap(req.store, req.key, req.expected_version, req.value, req.ttl_ms).await? }, max_bytes)
-          },
-          "get_many" (req: KvGetManyRequest) => {
-            check_batch_len_limit("get_many", req.keys.len(), max_batch)?;
-            let vals = backend.get_many(req.store, req.keys, max_bytes).await?;
-            let borrowed: Vec<Option<&[u8]>> = vals.iter().map(|v| v.as_deref()).collect();
-            check_encoded_payload_cap("get_many", encode_rpc_bounded(&BorrowedKvGetManyResponse { values: borrowed }, max_bytes)?, max_bytes)
-          },
-          "set_many" (req: KvSetManyRequest) => {
-            check_batch_len_limit("set_many", req.entries.len(), max_batch)?;
-            for entry in &req.entries {
-              check_kv_val_len(entry.value.len(), max_bytes)?;
-              validate_ttl_ms(entry.ttl_ms)?;
-            }
-            backend.set_many(req.store, req.entries, Some(max_bytes)).await?;
-            encode_rpc_bounded(&(), max_bytes)
-          },
-          "delete_many" (req: KvDeleteManyRequest) => {
-            check_batch_len_limit("delete_many", req.keys.len(), max_batch)?;
-            encode_rpc_bounded(&KvDeleteManyResponse { deleted: backend.delete_many(req.store, req.keys).await? }, max_bytes)
-          },
-        }
-      })
-    })
   }
 
   pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
@@ -3401,40 +2516,35 @@ pub mod kv {
       kv_rpc_dispatch! {
         caller, method, payload, max_bytes;
         "get" (req: KvGetRequest) => encode_rpc_bounded(&BorrowedKvGetResponse { value: store.get_shared(&req.store, &req.key).as_deref() }, max_bytes),
-        "exists" (req: KvExistsRequest) => encode_rpc_bounded(&KvExistsResponse { exists: store.exists(&req.store, &req.key) }, max_bytes),
-        "set" (req: KvSetRequest) => {
+        "exists" (req: KvExistsRequest) -> Ok::<_, String>(KvExistsResponse { exists: store.exists(&req.store, &req.key) }),
+        "set" (req: KvSetRequest) -> {
           check_kv_val_len(req.value.len(), max_bytes)?;
-          store.set(req.store, req.key, req.value, None)?;
-          encode_rpc_bounded(&(), max_bytes)
+          store.set(req.store, req.key, req.value, None)
         },
-        "set_with_ttl" (req: KvSetWithTtlRequest) => {
+        "set_with_ttl" (req: KvSetWithTtlRequest) -> {
           check_kv_val_len(req.value.len(), max_bytes)?;
-          store.set(req.store, req.key, req.value, Some(req.ttl_ms))?;
-          encode_rpc_bounded(&(), max_bytes)
+          store.set(req.store, req.key, req.value, Some(req.ttl_ms))
         },
-        "delete" (req: KvDeleteRequest) => encode_rpc_bounded(&KvDeleteResponse { deleted: store.delete(&req.store, &req.key) }, max_bytes),
-        "list_keys" (req: KvListKeysRequest) => encode_rpc_bounded(&KvListKeysResponse { keys: store.list_keys_bounded(&req.store, None, max_bytes)? }, max_bytes),
-        "list_keys_prefix" (req: KvListKeysPrefixRequest) => encode_rpc_bounded(&KvListKeysResponse { keys: store.list_keys_bounded(&req.store, Some(req.prefix.as_str()), max_bytes)? }, max_bytes),
-        "list_keys_page" (req: KvListKeysPageRequest) => encode_rpc_bounded(&store.list_keys_page(&req.store, req.prefix.as_deref(), req.cursor.as_deref(), req.limit, max_bytes)?, max_bytes),
-        "increment" (req: KvIncrementRequest) => encode_rpc_bounded(&KvIncrementResponse { value: store.increment(req.store, req.key, req.delta, req.ttl_ms)? }, max_bytes),
+        "delete" (req: KvDeleteRequest) -> Ok::<_, String>(KvDeleteResponse { deleted: store.delete(&req.store, &req.key) }),
+        "list_keys" (req: KvListKeysRequest) -> Ok::<_, String>(KvListKeysResponse { keys: store.list_keys_bounded(&req.store, None, max_bytes)? }),
+        "list_keys_prefix" (req: KvListKeysPrefixRequest) -> Ok::<_, String>(KvListKeysResponse { keys: store.list_keys_bounded(&req.store, Some(req.prefix.as_str()), max_bytes)? }),
+        "list_keys_page" (req: KvListKeysPageRequest) -> store.list_keys_page(&req.store, req.prefix.as_deref(), req.cursor.as_deref(), req.limit, max_bytes),
+        "increment" (req: KvIncrementRequest) -> Ok::<_, String>(KvIncrementResponse { value: store.increment(req.store, req.key, req.delta, req.ttl_ms)? }),
         "get_versioned" (req: KvGetVersionedRequest) => {
           let entry = store.get_versioned_shared(&req.store, &req.key);
           let borrowed = entry.as_ref().map(|(v, version)| BorrowedKvVersionedValue { value: v.as_ref(), version: *version });
           encode_rpc_bounded(&BorrowedKvGetVersionedResponse { entry: borrowed }, max_bytes)
         },
-        "compare_and_swap" (req: KvCompareAndSwapRequest) => {
+        "compare_and_swap" (req: KvCompareAndSwapRequest) -> {
           check_kv_val_len(req.value.len(), max_bytes)?;
-          encode_rpc_bounded(&KvCompareAndSwapResponse { result: store.compare_and_swap(req.store, req.key, req.expected_version, req.value, req.ttl_ms)? }, max_bytes)
+          Ok::<_, String>(KvCompareAndSwapResponse { result: store.compare_and_swap(req.store, req.key, req.expected_version, req.value, req.ttl_ms)? })
         },
         "get_many" (req: KvGetManyRequest) => {
           let shared = store.get_many_bounded(&req.store, &req.keys, max_bytes)?;
           encode_rpc_bounded(&BorrowedKvGetManyResponse { values: shared.iter().map(|v| v.as_deref()).collect() }, max_bytes)
         },
-        "set_many" (req: KvSetManyRequest) => {
-          store.set_many(req.store, req.entries, Some(max_bytes))?;
-          encode_rpc_bounded(&(), max_bytes)
-        },
-        "delete_many" (req: KvDeleteManyRequest) => encode_rpc_bounded(&KvDeleteManyResponse { deleted: store.delete_many(&req.store, &req.keys)? }, max_bytes),
+        "set_many" (req: KvSetManyRequest) -> store.set_many(req.store, req.entries, Some(max_bytes)),
+        "delete_many" (req: KvDeleteManyRequest) -> Ok::<_, String>(KvDeleteManyResponse { deleted: store.delete_many(&req.store, &req.keys)? }),
       }
     })
   }
@@ -3985,13 +3095,12 @@ pub mod fs {
             }
             encode_rpc_bounded(&FsReadFileRangeResponse { data: buf, eof: !saw_extra }, max_bytes)
           },
-          "write_file" (req: FsWriteFileRequest) => {
+          "write_file" (req: FsWriteFileRequest) -> {
             if req.data.len() > max_bytes {
               return Err(format!("write payload ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.data.len()));
             }
             let url = scope.resolve_canonical_for_write(&req.path).await?;
-            scope.fs().write_file(url, WriteSource::Bytes(req.data)).await.map_err(|e| e.to_string())?;
-            encode_rpc_bounded(&(), max_bytes)
+            scope.fs().write_file(url, WriteSource::Bytes(req.data)).await.map_err(|e| e.to_string())
           },
           "write_stream_open" (req: FsWriteStreamOpenRequest) => {
             let max_open = caller.max_open_http_streams().clamp(1, DEFAULT_MAX_OPEN_FS_WRITE_STREAMS);
@@ -4040,13 +3149,7 @@ pub mod fs {
             if req.chunk.len() > max_bytes {
               return Err(format!("write stream chunk ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.chunk.len()));
             }
-            let handle = {
-              let g = lock(&write_streams);
-              match g.streams.get_entry(req.stream_id) {
-                Some(entry) if caller.is_host() || entry.owner == caller.owner_id() => Arc::clone(&entry.value),
-                _ => return Err(format!("fs write stream {} not found", req.stream_id)),
-              }
-            };
+            let handle = lock(&write_streams).streams.get_owned(req.stream_id, &caller, "fs write stream")?;
             let len = req.chunk.len();
             let mut state = handle.state.lock().await;
             let Some(next_total) = state.bytes_written.checked_add(len).filter(|&t| t <= state.max_total_bytes) else {
@@ -4066,15 +3169,10 @@ pub mod fs {
             let written = u32::try_from(len).map_err(|_| format!("write stream chunk ({len} bytes) exceeds u32::MAX"))?;
             encode_rpc_bounded(&FsWriteStreamChunkResponse { written }, max_bytes)
           },
-          "write_stream_finish" (req: FsWriteStreamFinishRequest) => {
-            let handle = {
-              let mut g = lock(&write_streams);
-              match g.streams.get_entry(req.stream_id) {
-                Some(entry) if caller.is_host() || entry.owner == caller.owner_id() => g.streams.remove(req.stream_id).map(super::OwnedBridgeEntry::into_value_and_detach),
-                _ => None,
-              }
-            }
-            .ok_or_else(|| format!("fs write stream {} not found", req.stream_id))?;
+          "write_stream_finish" (req: FsWriteStreamFinishRequest) -> {
+            let mut handle = None;
+            super::remove_owned_entry(&write_streams, req.stream_id, &caller, |g| &g.streams, |g, id| g.streams.remove(id), |h| handle = Some(h));
+            let handle = handle.ok_or_else(|| format!("fs write stream {} not found", req.stream_id))?;
             let mut state = handle.state.lock().await;
             handle.finished.store(true, Ordering::Release);
             drop(lock(&handle.cancel_tx).take());
@@ -4087,17 +3185,11 @@ pub mod fs {
               .map_err(|_| format!("fs write stream {} finish timed out after {}ms", req.stream_id, handle.timeout_ms))?
               .map_err(|e| format!("fs write stream task failed: {e}"))?;
             abort_guard.disarm();
-            res?;
-            encode_rpc_bounded(&(), max_bytes)
+            res
           },
-          "write_stream_abort" (req: FsWriteStreamAbortRequest) => {
-            let handle = {
-              let mut g = lock(&write_streams);
-              match g.streams.get_entry(req.stream_id) {
-                Some(entry) if caller.is_host() || entry.owner == caller.owner_id() => g.streams.remove(req.stream_id).map(super::OwnedBridgeEntry::into_value_and_detach),
-                _ => None,
-              }
-            };
+          "write_stream_abort" (req: FsWriteStreamAbortRequest) -> {
+            let mut handle = None;
+            super::remove_owned_entry(&write_streams, req.stream_id, &caller, |g| &g.streams, |g, id| g.streams.remove(id), |h| handle = Some(h));
             let aborted = if let Some(handle) = handle {
               let mut state = handle.state.lock().await;
               drop(lock(&handle.cancel_tx).take());
@@ -4114,12 +3206,11 @@ pub mod fs {
             } else {
               false
             };
-            encode_rpc_bounded(&FsWriteStreamAbortResponse { aborted }, max_bytes)
+            Ok::<_, String>(FsWriteStreamAbortResponse { aborted })
           },
-          "stat" (req: FsStatRequest) => {
+          "stat" (req: FsStatRequest) -> {
             let url = scope.resolve_canonical(&req.path).await?;
-            let st = scope.fs().stat(url).await.map_err(|e| e.to_string())?;
-            encode_rpc_bounded(&st, max_bytes)
+            scope.fs().stat(url).await.map_err(|e| e.to_string())
           },
           "read_dir" (req: FsReadDirRequest) => {
             let url = scope.resolve_canonical(&req.path).await?;
@@ -4140,29 +3231,26 @@ pub mod fs {
             }
             encode_rpc_bounded(&FsReadDirResponse { entries }, max_bytes)
           },
-          "mkdir" (req: FsMkdirRequest) => {
+          "mkdir" (req: FsMkdirRequest) -> {
             let url = scope.resolve_canonical_for_write(&req.path).await?;
-            scope.fs().mkdir_with(url, MkdirOptions { recursive: req.recursive }).await.map_err(|e| e.to_string())?;
-            encode_rpc_bounded(&(), max_bytes)
+            scope.fs().mkdir_with(url, MkdirOptions { recursive: req.recursive }).await.map_err(|e| e.to_string())
           },
-          "remove" (req: FsRemoveRequest) => {
+          "remove" (req: FsRemoveRequest) -> {
             let url = match scope.resolve_parent_canonical_checked(&req.path, "remove").await {
               Ok(u) => u,
               Err((Some(FsErrorCode::NotFound | FsErrorCode::NotADirectory), _)) if req.force => return encode_rpc_bounded(&(), max_bytes),
               Err((_, e)) => return Err(e),
             };
             match scope.fs().remove_with(url, RemoveOptions { recursive: req.recursive, force: req.force }).await {
-              Ok(()) => {}
-              Err(e) if req.force && matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) => {}
-              Err(e) => return Err(e.to_string()),
+              Ok(()) => Ok(()),
+              Err(e) if req.force && matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) => Ok(()),
+              Err(e) => Err(e.to_string()),
             }
-            encode_rpc_bounded(&(), max_bytes)
           },
-          "rename" (req: FsRenameRequest) => {
+          "rename" (req: FsRenameRequest) -> {
             let from = scope.resolve_parent_canonical_checked(&req.from, "rename").await.map_err(|(_, e)| e)?;
             let to = scope.resolve_parent_canonical_checked(&req.to, "rename").await.map_err(|(_, e)| e)?;
-            scope.fs().rename(from, to).await.map_err(|e| e.to_string())?;
-            encode_rpc_bounded(&(), max_bytes)
+            scope.fs().rename(from, to).await.map_err(|e| e.to_string())
           },
         }
       })
@@ -4439,9 +3527,9 @@ pub mod timer {
           };
           commit_timer_handle(g, &state, caller, id, Some(dedup_key), None, h, timeout_phase, None, max_bytes)
         },
-        "cancel" (req: CancelTimerRequest) => {
+        "cancel" (req: CancelTimerRequest) -> {
           let cancelled = super::remove_owned_entry(&state, req.timer_id, caller, |g| &g.handles, TimerBridgeState::remove_handle, |v| v.handle.dispose());
-          encode_rpc_bounded(&CancelTimerResponse { cancelled }, max_bytes)
+          Ok::<_, String>(CancelTimerResponse { cancelled })
         },
         "schedule_cron" (req: ScheduleCronRequest) => {
           caller.check_event_capability(&req.event_name)?;
@@ -4566,12 +3654,11 @@ pub mod ssr {
     UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
   };
   use crate::{WasmPluginHandleSlot, WasmRpcService};
-  use arc_swap::ArcSwap;
-  use cordis_core::lock::lock;
+  use cordis_core::lock::{lock, read, write};
   use cordis_ssr::escape_text;
   use std::collections::{BTreeSet, HashMap};
   use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-  use std::sync::{Arc, Mutex};
+  use std::sync::{Arc, Mutex, RwLock};
 
   pub const MAX_GLOBAL_HEAD_HOOKS: usize = 512;
   pub const MAX_GLOBAL_SLOT_PROVIDERS: usize = 512;
@@ -4732,12 +3819,12 @@ pub mod ssr {
     max_collected_head_bytes: usize,
     max_rendered_slot_bytes: Arc<AtomicUsize>,
     head_hook_concurrency: usize,
-    snapshot: Arc<ArcSwap<SsrSnapshot>>,
+    snapshot: Arc<RwLock<Arc<SsrSnapshot>>>,
     dirty: Arc<AtomicBool>,
   }
 
   impl SsrInner {
-    fn new(snapshot: Arc<ArcSwap<SsrSnapshot>>, dirty: Arc<AtomicBool>, max_rendered_slot_bytes: Arc<AtomicUsize>) -> Self {
+    fn new(snapshot: Arc<RwLock<Arc<SsrSnapshot>>>, dirty: Arc<AtomicBool>, max_rendered_slot_bytes: Arc<AtomicUsize>) -> Self {
       Self {
         head_hooks: super::OwnedBridgeTable::default(),
         head_order: BTreeSet::new(),
@@ -4791,7 +3878,7 @@ pub mod ssr {
         max_rendered_slot_bytes: self.max_rendered_slot_bytes.load(Ordering::Acquire),
         head_hook_concurrency: self.head_hook_concurrency,
       });
-      self.snapshot.store(Arc::clone(&next));
+      *write(&self.snapshot) = Arc::clone(&next);
       self.dirty.store(false, Ordering::Release);
       next
     }
@@ -4841,7 +3928,7 @@ pub mod ssr {
   #[derive(Clone)]
   pub struct SsrBridge {
     inner: Arc<Mutex<SsrInner>>,
-    snapshot: Arc<ArcSwap<SsrSnapshot>>,
+    snapshot: Arc<RwLock<Arc<SsrSnapshot>>>,
     dirty: Arc<AtomicBool>,
     max_rendered_slot_bytes: Arc<AtomicUsize>,
     next_id: Arc<AtomicU64>,
@@ -4855,7 +3942,7 @@ pub mod ssr {
 
   impl SsrBridge {
     pub fn new() -> Self {
-      let snapshot = Arc::new(ArcSwap::from_pointee(SsrSnapshot::default()));
+      let snapshot = Arc::new(RwLock::new(Arc::new(SsrSnapshot::default())));
       let dirty = Arc::new(AtomicBool::new(false));
       let max_rendered_slot_bytes = Arc::new(AtomicUsize::new(MAX_RENDERED_SLOT_BYTES));
       Self {
@@ -4869,10 +3956,10 @@ pub mod ssr {
 
     fn load_snapshot(&self) -> Arc<SsrSnapshot> {
       if !self.dirty.load(Ordering::Acquire) {
-        return self.snapshot.load_full();
+        return Arc::clone(&read(&self.snapshot));
       }
       let g = lock(&self.inner);
-      if self.dirty.load(Ordering::Acquire) { g.publish_snapshot() } else { self.snapshot.load_full() }
+      if self.dirty.load(Ordering::Acquire) { g.publish_snapshot() } else { Arc::clone(&read(&self.snapshot)) }
     }
 
     pub fn with_max_global_head_hooks(self, max: usize) -> Self {
@@ -5064,9 +4151,9 @@ pub mod ssr {
             super::register_bridge_cleanup(caller.ctx(), &bridge.inner, id, "ssr:head-hook", "head hook", |g| &mut g.head_hooks, SsrInner::remove_head_hook, |_| {})?;
             encode_rpc_bounded(&RegisterHeadHookResponse { hook_id: id }, max_bytes)
           },
-          "unregister_head_hook" (req: UnregisterHeadHookRequest) => {
+          "unregister_head_hook" (req: UnregisterHeadHookRequest) -> {
             let removed = super::remove_owned_entry(&bridge.inner, req.hook_id, &caller, |g| &g.head_hooks, SsrInner::remove_head_hook, |_| {});
-            encode_rpc_bounded(&UnregisterHeadHookResponse { removed }, max_bytes)
+            Ok::<_, String>(UnregisterHeadHookResponse { removed })
           },
           "register_slot_provider" (req: RegisterSlotProviderRequest) => {
             let max_slot_bytes = bridge.max_rendered_slot_bytes.load(Ordering::Acquire).min(max_bytes);
@@ -5092,9 +4179,9 @@ pub mod ssr {
             super::register_bridge_cleanup(caller.ctx(), &bridge.inner, id, "ssr:slot-provider", "slot provider", |g| &mut g.slot_providers, SsrInner::remove_slot_provider, |_| {})?;
             encode_rpc_bounded(&RegisterSlotProviderResponse { slot_id: id }, max_bytes)
           },
-          "unregister_slot_provider" (req: UnregisterSlotProviderRequest) => {
+          "unregister_slot_provider" (req: UnregisterSlotProviderRequest) -> {
             let removed = super::remove_owned_entry(&bridge.inner, req.slot_id, &caller, |g| &g.slot_providers, SsrInner::remove_slot_provider, |_| {});
-            encode_rpc_bounded(&UnregisterSlotProviderResponse { removed }, max_bytes)
+            Ok::<_, String>(UnregisterSlotProviderResponse { removed })
           },
           "render_fragment" (req: RenderFragmentRequest) => {
             if in_ssr_render() {
@@ -5161,17 +4248,14 @@ mod late_http {
   use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::{Arc, RwLock};
 
-  #[cfg(feature = "bridge-http")]
   type BridgeSlot = (Option<(u64, Arc<crate::WasmRpcService>)>, Option<Arc<crate::WasmRpcService>>);
 
-  #[cfg(feature = "bridge-http")]
   #[derive(Clone, Default)]
   pub struct LateBindingHttpBridge {
     inner: Arc<RwLock<BridgeSlot>>,
     next_id: Arc<AtomicU64>,
   }
 
-  #[cfg(feature = "bridge-http")]
   impl LateBindingHttpBridge {
     pub fn new() -> Self {
       Self { inner: Arc::default(), next_id: Arc::new(AtomicU64::new(1)) }
