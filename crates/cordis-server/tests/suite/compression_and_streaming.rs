@@ -4,8 +4,6 @@ use std::sync::atomic::AtomicUsize;
 #[cfg(any(feature = "compression", feature = "tls"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-#[cfg(feature = "compression")]
-use std::time::Instant;
 
 use bytes::Bytes;
 #[cfg(feature = "tls")]
@@ -229,10 +227,15 @@ async fn buffered_and_streaming_compression_single_worker_roundtrip_and_responsi
   let large_payload = format!("{{\"items\":[{}]}}", (0..4096).map(|i| format!("{{\"id\":{i},\"name\":\"cordis-item-{i:05}\"}}")).collect::<Vec<_>>().join(","));
   assert!(large_payload.len() >= 128 * 1024);
 
-  for (path, body, ct, etag) in
-    [("/small", Bytes::from(small_payload.clone()), "text/plain; charset=utf-8", "\"small-v1\""), ("/large", Bytes::from(large_payload.clone()), "application/json", "\"large-v1\"")]
-  {
+  let large_entered = Arc::new(Notify::new());
+  for (path, body, ct, etag, notify) in [
+    ("/small", Bytes::from(small_payload.clone()), "text/plain; charset=utf-8", "\"small-v1\"", None),
+    ("/large", Bytes::from(large_payload.clone()), "application/json", "\"large-v1\"", Some(Arc::clone(&large_entered))),
+  ] {
     get_sync(&server, &ctx, path, move |_, res| {
+      if let Some(ref n) = notify {
+        n.notify_waiters();
+      }
       res.set_header("content-type", ct).set_header("etag", etag).bytes(body.clone());
       Ok(())
     });
@@ -269,17 +272,16 @@ async fn buffered_and_streaming_compression_single_worker_roundtrip_and_responsi
   // Concurrent /ping responsiveness during large buffered compression
   let ping_loop = |srv: Server| {
     tokio::spawn(async move {
-      let mut max_ping = Duration::ZERO;
       for _ in 0..8 {
-        let t0 = Instant::now();
         let resp = send_get(&srv, "/ping").await;
         assert_eq!((resp.status, resp.body.as_slice()), (200, b"pong".as_slice()));
-        max_ping = max_ping.max(t0.elapsed());
       }
-      max_ping
     })
   };
 
+  let large_notified = large_entered.notified();
+  tokio::pin!(large_notified);
+  large_notified.as_mut().enable();
   let large_tasks: Vec<_> = (0..6)
     .map(|i| {
       let enc = if i % 2 == 0 { CompressionEncoding::Br } else { CompressionEncoding::Gzip };
@@ -289,31 +291,52 @@ async fn buffered_and_streaming_compression_single_worker_roundtrip_and_responsi
       })
     })
     .collect();
-  let max_ping = ping_loop(server.clone()).await.unwrap();
+  tokio::time::timeout(Duration::from_secs(5), large_notified).await.expect("/large did not enter single worker");
+  tokio::time::timeout(Duration::from_secs(2), ping_loop(server.clone())).await.expect("single-worker /ping stalled during buffered compression").unwrap();
   for t in large_tasks {
     t.await.unwrap();
   }
-  assert!(max_ping < Duration::from_secs(2), "single-worker /ping latency too high: {max_ping:?}");
 
-  // Concurrent /ping responsiveness during 4 KiB and 32 KiB Brotli streams
+  // Concurrent /ping responsiveness interleaved mid-stream during 4 KiB and 32 KiB Brotli streams
   let (chunks_4k, expected_4k) = make_repeated_chunks(64, 4096, |i| format!("chunk-{i:03}-cordis-brotli-stream-body\n"));
   let (chunks_32k, expected_32k) = make_repeated_chunks(8, 32 * 1024, |i| format!("chunk-{i:03}-cordis-brotli-stream-body\n"));
-  for (path, chunks) in [("/stream-4k", chunks_4k), ("/stream-32k", chunks_32k)] {
+  let (mid_4k, rel_4k) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+  let (mid_32k, rel_32k) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+  for (path, chunks, mid, rel) in [("/stream-4k", chunks_4k, Arc::clone(&mid_4k), Arc::clone(&rel_4k)), ("/stream-32k", chunks_32k, Arc::clone(&mid_32k), Arc::clone(&rel_32k))] {
     let chunks = Arc::new(chunks);
     get_sync(&server, &ctx, path, move |_, res| {
-      let (s, _) = yielding_stream((*chunks).clone(), 2);
-      res.set_header("content-type", "text/plain; charset=utf-8").stream(s);
+      let (chunks, mid, rel) = (Arc::clone(&chunks), Arc::clone(&mid), Arc::clone(&rel));
+      let (tx, mut rx) = mpsc::channel::<Result<Bytes, ServerError>>(2);
+      tokio::spawn(async move {
+        let split = chunks.len() / 2;
+        for c in &chunks[..split] {
+          if tx.send(Ok(c.clone())).await.is_err() {
+            return;
+          }
+        }
+        mid.notify_one();
+        rel.notified().await;
+        for c in &chunks[split..] {
+          if tx.send(Ok(c.clone())).await.is_err() {
+            return;
+          }
+        }
+      });
+      res.set_header("content-type", "text/plain; charset=utf-8").stream(Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx))));
       Ok(())
     });
   }
-  for (path, expected) in [("/stream-4k", &expected_4k), ("/stream-32k", &expected_32k)] {
+  for (path, expected, mid, rel) in [("/stream-4k", &expected_4k, &mid_4k, &rel_4k), ("/stream-32k", &expected_32k, &mid_32k, &rel_32k)] {
     let stream_srv = server.clone();
     let stream_task = tokio::spawn(async move { send_ae(&stream_srv, path, "br").await });
-    let max_ping = ping_loop(server.clone()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), mid.notified()).await.expect("stream did not reach midpoint");
+    assert!(!stream_task.is_finished(), "{path} finished before interleaved /ping ran");
+    tokio::time::timeout(Duration::from_secs(2), ping_loop(server.clone())).await.expect("concurrent /ping stalled during stream").unwrap();
+    assert!(!stream_task.is_finished(), "{path} must still be in-flight after interleaved /ping completed");
+    rel.notify_one();
     let stream_resp = stream_task.await.unwrap();
     assert_eq!((stream_resp.status, stream_resp.header("content-encoding").as_deref()), (200, Some("br")));
     assert_eq!(decompress_all(CompressionEncoding::Br, stream_resp.body()), *expected);
-    assert!(max_ping < Duration::from_secs(2), "concurrent /ping stalled for {max_ping:?} during {path}");
   }
 
   dispose(&ctx).await;
