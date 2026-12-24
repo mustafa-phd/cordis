@@ -278,7 +278,7 @@ fn head_collector_depth_bounds_and_deep_nesting() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn render_head_async_order_and_timeout_isolation() {
   let mut head = RenderHead::new();
   head
@@ -1092,7 +1092,7 @@ async fn in_order_streaming_nested_and_concurrent_siblings() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn error_boundaries_and_timeouts_across_modes() {
   // Default fallback & Debug formatting
   let default_opts = RenderOptions::default();
@@ -1131,10 +1131,18 @@ async fn error_boundaries_and_timeouts_across_modes() {
   assert_eq!(next_err(&mut es).await, SsrError::Deferred("first-error".into()));
   assert!(es.next().await.is_none());
 
-  // Timeouts: boundary & cumulative render_timeout in buffered, OOO, InOrder
+  // Timeouts: boundary & cumulative render_timeout in buffered, OOO, InOrder (driven by paused virtual clock)
   let make_stalled = || doc(Vec::<Html>::new(), [suspense("loading", async { std::future::pending::<Html>().await })]);
   let bto = opts(StreamingMode::OutOfOrder, ErrorMode::Fallback, Some(Duration::from_millis(25)), Some(Duration::from_secs(5)));
-  assert!(render_to_string_with_options(make_stalled(), &bto).await.unwrap().contains(FALLBACK));
+  let bto_handle = tokio::spawn({
+    let bto = bto.clone();
+    async move { render_to_string_with_options(make_stalled(), &bto).await }
+  });
+  tokio::task::yield_now().await;
+  tokio::time::advance(Duration::from_millis(24)).await;
+  assert!(!bto_handle.is_finished(), "boundary timeout must not fire before 25ms virtual time");
+  tokio::time::advance(Duration::from_millis(1)).await;
+  assert!(bto_handle.await.unwrap().unwrap().contains(FALLBACK));
   assert!(matches!(render_to_string_with_options(make_stalled(), &bto.clone().with_error_mode(ErrorMode::Strict)).await, Err(SsrError::Timeout(_))));
   let rto_fb = collect_stream_str(make_stalled(), Some(opts(StreamingMode::OutOfOrder, ErrorMode::Fallback, Some(Duration::from_secs(10)), Some(Duration::from_millis(30))))).await;
   assert!(rto_fb.contains(FALLBACK) && rto_fb.ends_with("</body></html>"));
@@ -1163,7 +1171,7 @@ async fn error_boundaries_and_timeouts_across_modes() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn custom_error_fallbacks_and_strict_bypass_across_modes() {
   // Custom global + per-boundary error_fallback across all modes, XSS escaping, and Strict bypass
   let make_pb_page = || {
@@ -1262,7 +1270,7 @@ async fn deferred_head_waves_dedupe_and_chunk_ordering() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn head_suspense_overrides_errors_and_timeouts() {
   // Suspense inside <head> + body Html::Head override, nested in <title>, errors & timeouts
   let make_head_susp = || {

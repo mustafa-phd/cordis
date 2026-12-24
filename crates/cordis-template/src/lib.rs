@@ -14,6 +14,7 @@ use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 
 use arc_swap::ArcSwap;
+use cordis_core::chain::{Chain, Key as ChainKey};
 use cordis_core::{CallableService, Component, Context as CordisContext, CoreError, EffectOutput, Scoped, Service, lock};
 use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard_with_limits, encode_postcard};
 use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger};
@@ -2780,104 +2781,8 @@ impl ResolvedGraph {
   }
 }
 
-const LRU_NONE: u32 = u32::MAX;
-
-struct LruNode<T> {
-  val: Option<T>,
-  prev: u32,
-  next: u32,
-}
-
-/// O(1) index-linked doubly-linked list backed by a free-list slab.
-struct LruList<T> {
-  nodes: Vec<LruNode<T>>,
-  free: Vec<u32>,
-  head: u32,
-  tail: u32,
-  len: usize,
-}
-impl<T> Default for LruList<T> {
-  fn default() -> Self {
-    Self { nodes: Vec::new(), free: Vec::new(), head: LRU_NONE, tail: LRU_NONE, len: 0 }
-  }
-}
-impl<T> LruList<T> {
-  const fn len(&self) -> usize {
-    self.len
-  }
-  fn link_back(&mut self, idx: u32) {
-    let old_tail = self.tail;
-    self.nodes[idx as usize].prev = old_tail;
-    self.nodes[idx as usize].next = LRU_NONE;
-    if old_tail != LRU_NONE {
-      self.nodes[old_tail as usize].next = idx;
-    } else {
-      self.head = idx;
-    }
-    self.tail = idx;
-  }
-  fn unlink(&mut self, idx: u32) {
-    let (prev, next) = (self.nodes[idx as usize].prev, self.nodes[idx as usize].next);
-    if prev != LRU_NONE {
-      self.nodes[prev as usize].next = next;
-    } else {
-      self.head = next;
-    }
-    if next != LRU_NONE {
-      self.nodes[next as usize].prev = prev;
-    } else {
-      self.tail = prev;
-    }
-    self.nodes[idx as usize].prev = LRU_NONE;
-    self.nodes[idx as usize].next = LRU_NONE;
-  }
-  fn push_back(&mut self, val: T) -> u32 {
-    let idx = if let Some(slot) = self.free.pop() {
-      self.nodes[slot as usize] = LruNode { val: Some(val), prev: LRU_NONE, next: LRU_NONE };
-      slot
-    } else {
-      let slot = self.nodes.len() as u32;
-      self.nodes.push(LruNode { val: Some(val), prev: LRU_NONE, next: LRU_NONE });
-      slot
-    };
-    self.link_back(idx);
-    self.len += 1;
-    idx
-  }
-  fn move_to_back(&mut self, idx: u32) {
-    if idx != LRU_NONE && idx != self.tail {
-      self.unlink(idx);
-      self.link_back(idx);
-    }
-  }
-  fn remove(&mut self, idx: u32) -> Option<T> {
-    if idx == LRU_NONE {
-      return None;
-    }
-    let val = self.nodes.get_mut(idx as usize)?.val.take()?;
-    self.unlink(idx);
-    self.free.push(idx);
-    self.len -= 1;
-    Some(val)
-  }
-  fn pop_front(&mut self) -> Option<T> {
-    (self.head != LRU_NONE).then(|| self.remove(self.head)).flatten()
-  }
-  fn iter(&self) -> impl Iterator<Item = &T> {
-    let mut cur = self.head;
-    std::iter::from_fn(move || {
-      if cur == LRU_NONE {
-        return None;
-      }
-      let node = &self.nodes[cur as usize];
-      cur = node.next;
-      node.val.as_ref()
-    })
-  }
-}
-
 type ResolvedNode = (TemplateId, Arc<Path>, Arc<AtomicBool>, Arc<CompiledTemplate>);
-type ScopedNsMap = HashMap<Arc<Path>, (u32, Arc<ResolvedEntry>)>;
+type ScopedNsMap = HashMap<Arc<Path>, (ChainKey, Arc<ResolvedEntry>)>;
 
 struct ResolvedEntry {
   tpl: Arc<CompiledTemplate>,
@@ -2888,12 +2793,12 @@ struct ResolvedState {
   all: Option<Arc<ResolvedGraph>>,
   unscoped: HashMap<Arc<Path>, Arc<ResolvedEntry>>,
   scoped: HashMap<Arc<Path>, ScopedNsMap>,
-  scoped_order: LruList<(Arc<Path>, Arc<Path>)>,
+  scoped_order: Chain<(Arc<Path>, Arc<Path>)>,
   max_scoped: usize,
 }
 impl Default for ResolvedState {
   fn default() -> Self {
-    Self { all: None, unscoped: HashMap::new(), scoped: HashMap::new(), scoped_order: LruList::default(), max_scoped: DEFAULT_MAX_SCOPED_PER_SHARD }
+    Self { all: None, unscoped: HashMap::new(), scoped: HashMap::new(), scoped_order: Chain::new(), max_scoped: DEFAULT_MAX_SCOPED_PER_SHARD }
   }
 }
 impl ResolvedState {
@@ -3001,14 +2906,14 @@ struct Artifact {
 struct Entry {
   path: Arc<Path>,
   hash: Option<Blake3Hash>,
-  queue_idx: u32,
+  queue_idx: Option<ChainKey>,
   referenced: Arc<AtomicBool>,
   deps: HashSet<TemplateId>,
   rdeps: HashSet<TemplateId>,
 }
 impl Entry {
   fn new(path: Arc<Path>) -> Self {
-    Self { path, hash: None, queue_idx: LRU_NONE, referenced: Arc::new(AtomicBool::new(false)), deps: HashSet::new(), rdeps: HashSet::new() }
+    Self { path, hash: None, queue_idx: None, referenced: Arc::new(AtomicBool::new(false)), deps: HashSet::new(), rdeps: HashSet::new() }
   }
   #[inline]
   fn touch(&self) {
@@ -3020,8 +2925,8 @@ impl Entry {
 
 pub struct TemplateCache {
   artifacts: HashMap<Blake3Hash, Artifact>,
-  evict_list: LruList<TemplateId>,
-  unbound_list: LruList<TemplateId>,
+  evict_list: Chain<TemplateId>,
+  unbound_list: Chain<TemplateId>,
   waiting_parents_by_dep: HashMap<Arc<Path>, HashSet<TemplateId>>,
   waiting_deps_by_parent: HashMap<TemplateId, HashSet<Arc<Path>>>,
   bound_paths: usize,
@@ -3048,8 +2953,8 @@ impl TemplateCache {
   pub fn new() -> Self {
     Self {
       artifacts: HashMap::new(),
-      evict_list: LruList::default(),
-      unbound_list: LruList::default(),
+      evict_list: Chain::new(),
+      unbound_list: Chain::new(),
       waiting_parents_by_dep: HashMap::new(),
       waiting_deps_by_parent: HashMap::new(),
       bound_paths: 0,
@@ -3097,10 +3002,10 @@ impl TemplateCache {
   }
   fn enqueue_unbound(&mut self, id: TemplateId) {
     if let Some(e) = self.entries.get_mut(&id) {
-      if e.queue_idx != LRU_NONE {
-        self.unbound_list.move_to_back(e.queue_idx);
+      if let Some(key) = e.queue_idx {
+        self.unbound_list.move_to_back(key);
       } else {
-        e.queue_idx = self.unbound_list.push_back(id);
+        e.queue_idx = Some(self.unbound_list.push_back(id));
       }
     }
   }
@@ -3147,7 +3052,7 @@ impl TemplateCache {
     while self.entries.len().saturating_sub(self.bound_paths) > target {
       let Some(tid) = self.unbound_list.pop_front() else { break };
       if let Some(e) = self.entries.get_mut(&tid) {
-        e.queue_idx = LRU_NONE;
+        e.queue_idx = None;
       }
       self.prune_unbound_entry(tid);
     }
@@ -3259,11 +3164,11 @@ impl TemplateCache {
   }
   fn remove_entry(&mut self, id: TemplateId) -> Option<Entry> {
     let e = self.entries.remove(&id)?;
-    if e.queue_idx != LRU_NONE {
+    if let Some(key) = e.queue_idx {
       if e.hash.is_some() {
-        self.evict_list.remove(e.queue_idx);
+        self.evict_list.remove(key);
       } else {
-        self.unbound_list.remove(e.queue_idx);
+        self.unbound_list.remove(key);
       }
     }
     self.clear_waiting_deps(id);
@@ -3281,10 +3186,10 @@ impl TemplateCache {
     while self.bound_paths > target {
       let Some(tid) = self.evict_list.pop_front() else { break };
       let Some(entry) = self.entries.get_mut(&tid) else { continue };
-      entry.queue_idx = LRU_NONE;
+      entry.queue_idx = None;
       if entry.referenced.swap(false, AtomicOrdering::AcqRel) {
         cleared_ref = true;
-        entry.queue_idx = self.evict_list.push_back(tid);
+        entry.queue_idx = Some(self.evict_list.push_back(tid));
         continue;
       }
       if let Some((h, path)) = entry.hash.take().map(|h| (h, Arc::clone(&entry.path))) {
@@ -3318,17 +3223,17 @@ impl TemplateCache {
     if let Some(e) = self.entries.get_mut(&id) {
       e.referenced.store(false, AtomicOrdering::Release);
       if e.hash.is_none() {
-        if e.queue_idx != LRU_NONE {
-          self.unbound_list.remove(e.queue_idx);
+        if let Some(key) = e.queue_idx.take() {
+          self.unbound_list.remove(key);
         }
-        e.queue_idx = self.evict_list.push_back(id);
+        e.queue_idx = Some(self.evict_list.push_back(id));
         self.bound_paths += 1;
         e.hash = Some(hash);
       } else {
-        if e.queue_idx != LRU_NONE {
-          self.evict_list.move_to_back(e.queue_idx);
+        if let Some(key) = e.queue_idx {
+          self.evict_list.move_to_back(key);
         } else {
-          e.queue_idx = self.evict_list.push_back(id);
+          e.queue_idx = Some(self.evict_list.push_back(id));
         }
         if e.hash != Some(hash) {
           prev = e.hash.replace(hash);
@@ -3446,9 +3351,8 @@ impl TemplateCache {
   fn detach_evict_entry(&mut self, id: TemplateId, skip_if_hash: Option<Blake3Hash>) -> Option<Blake3Hash> {
     let e = self.entries.get_mut(&id)?;
     let h = (e.hash != skip_if_hash).then(|| e.hash.take()).flatten()?;
-    let idx = std::mem::replace(&mut e.queue_idx, LRU_NONE);
-    if idx != LRU_NONE {
-      self.evict_list.remove(idx);
+    if let Some(key) = e.queue_idx.take() {
+      self.evict_list.remove(key);
     }
     Some(h)
   }
@@ -3542,7 +3446,7 @@ impl TemplateCache {
       queue.push_back((Arc::clone(&rpath), rtpl));
       Some(rpath)
     } else {
-      for &id in self.evict_list.iter() {
+      for (_, &id) in self.evict_list.iter() {
         if let Some(e) = self.entries.get(&id)
           && let Some(tpl) = e.hash.and_then(|h| self.artifacts.get(&h)).map(|a| Arc::clone(&a.tpl))
         {

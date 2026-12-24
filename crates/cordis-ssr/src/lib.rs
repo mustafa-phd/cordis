@@ -4128,25 +4128,19 @@ mod runtime {
       if s.is_empty() {
         return None;
       }
-      let nn = s.find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '/')).unwrap_or(s.len());
-      if nn == 0 {
-        s = &s[1..];
-        continue;
+      match scan_html_attr_with(s, 0, s.len(), |_, _| Ok(Some(1))) {
+        Ok(Some(a)) => return Some((a.name, a.val.map(|(_, _, vs, ve)| &s[vs..ve]), &s[a.next..])),
+        Ok(None) => s = &s[1..],
+        Err(AttrScanError::UnclosedQuote(vs)) => return Some((s[..vs].trim_end_matches(|c: char| c.is_ascii_whitespace() || c == '='), Some(&s[vs + 1..]), "")),
+        Err(AttrScanError::MissingValue(p)) => return Some((s[..p].trim_end_matches(|c: char| c.is_ascii_whitespace() || c == '='), Some(""), &s[p..])),
+        Err(AttrScanError::UnquotedQuote(_)) => {
+          let (lhs, rhs) = s.split_once('=')?;
+          let rhs = rhs.trim_start();
+          let (v, rest) = rhs.split_at(rhs.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rhs.len()));
+          return Some((lhs.trim_end(), Some(v), rest));
+        }
+        Err(AttrScanError::UnbalancedBrace(_)) => return None,
       }
-      let name = &s[..nn];
-      s = s[nn..].trim_start();
-      let val = s.strip_prefix('=').map(|a| {
-        let a = a.trim_start();
-        let (v, rest) = if let Some(&q @ (b'"' | b'\'')) = a.as_bytes().first() {
-          let e = memchr(q, &a.as_bytes()[1..]).unwrap_or(a.len() - 1);
-          (&a[1..1 + e], &a[(e + 2).min(a.len())..])
-        } else {
-          a.split_at(a.find(|c: char| c.is_ascii_whitespace()).unwrap_or(a.len()))
-        };
-        s = rest;
-        v
-      });
-      return Some((name, val, s));
     }
   }
 }
