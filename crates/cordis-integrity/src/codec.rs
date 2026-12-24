@@ -14,14 +14,11 @@ const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 const HEX_LUT: [u8; 256] = {
   let mut t = [0xFFu8; 256];
   let mut i = 0u8;
-  while i < 10 {
-    t[(b'0' + i) as usize] = i;
-    i += 1;
-  }
-  let mut i = 0u8;
-  while i < 6 {
-    t[(b'a' + i) as usize] = 10 + i;
-    t[(b'A' + i) as usize] = 10 + i;
+  while i < 16 {
+    t[HEX_LOWER[i as usize] as usize] = i;
+    if i >= 10 {
+      t[(b'A' + i - 10) as usize] = i;
+    }
     i += 1;
   }
   t

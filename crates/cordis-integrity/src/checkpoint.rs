@@ -136,29 +136,20 @@ impl LedgerCheckpoint {
     }
     self.verify_with_resolved(pk)
   }
-  /// Verifies the checkpoint signature and enforces that `self.origin == expected_origin`.
   pub fn verify_signature_for_origin(&self, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
     self.check_origin(expected_origin)?;
     self.verify_signature(pk)
   }
-  /// Verifies the checkpoint signature against `store` at current UNIX time.
-  ///
-  /// Fails closed with [`IntegrityError::ClockUnavailable`] on `wasm32` or if the system clock
-  /// precedes `UNIX_EPOCH`; callers in those environments must use
-  /// [`Self::verify_signature_with_trust_store_at`].
   pub fn verify_signature_with_trust_store(&self, store: &TrustStore) -> Result<(), IntegrityError> {
     self.verify_signature_with_trust_store_at(store, current_unix_secs("verify_signature_with_trust_store_at")?)
   }
-  /// Verifies the checkpoint signature against `store`, enforcing key validity windows at `now_unix_secs`.
   pub fn verify_signature_with_trust_store_at(&self, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
     check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
     self.verify_with_resolved(store.resolve_key_at(&self.key_id, now_unix_secs)?)
   }
-  /// Verifies the checkpoint signature and expected origin against `store` at current UNIX time.
   pub fn verify_signature_for_origin_with_trust_store(&self, expected_origin: &str, store: &TrustStore) -> Result<(), IntegrityError> {
     self.verify_signature_for_origin_with_trust_store_at(expected_origin, store, current_unix_secs("verify_signature_for_origin_with_trust_store_at")?)
   }
-  /// Verifies the checkpoint signature and expected origin against `store` at `now_unix_secs`.
   pub fn verify_signature_for_origin_with_trust_store_at(&self, expected_origin: &str, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
     self.check_origin(expected_origin)?;
     self.verify_signature_with_trust_store_at(store, now_unix_secs)
@@ -180,15 +171,9 @@ impl IntegrityLedger {
   pub fn sign_checkpoint_for_origin_deterministic(&self, sk: &MlDsa65SecretKey, origin: &str) -> Result<LedgerCheckpoint, IntegrityError> {
     self.build_cp(sk, origin, true)
   }
-  /// Verifies `checkpoint` against this ledger and `store` at current UNIX time.
-  ///
-  /// Fails closed with [`IntegrityError::ClockUnavailable`] on `wasm32` or if the system clock
-  /// precedes `UNIX_EPOCH`; callers in those environments must use
-  /// [`Self::verify_checkpoint_with_trust_store_at`].
   pub fn verify_checkpoint_with_trust_store(&self, checkpoint: &LedgerCheckpoint, store: &TrustStore) -> Result<(), IntegrityError> {
     self.verify_checkpoint_for_origin_with_trust_store_at(checkpoint, DEFAULT_LEDGER_ORIGIN, store, current_unix_secs("verify_checkpoint_with_trust_store_at")?)
   }
-  /// Verifies `checkpoint` against this ledger and `store`, enforcing key validity windows at `now_unix_secs`.
   pub fn verify_checkpoint_with_trust_store_at(&self, checkpoint: &LedgerCheckpoint, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
     self.verify_checkpoint_for_origin_with_trust_store_at(checkpoint, DEFAULT_LEDGER_ORIGIN, store, now_unix_secs)
   }
@@ -212,11 +197,9 @@ impl IntegrityLedger {
     )
     .map(LedgerCheckpoint::from_envelope)
   }
-
   pub fn verify_checkpoint(&self, cp: &LedgerCheckpoint, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
     self.verify_checkpoint_for_origin(cp, DEFAULT_LEDGER_ORIGIN, pk)
   }
-
   pub fn verify_checkpoint_for_origin(&self, cp: &LedgerCheckpoint, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
     check_version(cp.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
     cp.check_origin(expected_origin)?;
@@ -234,43 +217,28 @@ impl IntegrityLedger {
     self.ensure_verified()?;
     cp.verify_with_resolved(pk)
   }
-
-  /// Verifies that this ledger's current state is a valid append-only extension of an
-  /// earlier pinned `checkpoint` signed by `pk`.
   pub fn verify_extends_checkpoint(&self, earlier: &LedgerCheckpoint, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
     self.verify_extends_checkpoint_for_origin(earlier, DEFAULT_LEDGER_ORIGIN, pk)
   }
-
-  /// Verifies that this ledger's current state is a valid append-only extension of an
-  /// earlier pinned `checkpoint` bound to `expected_origin` and signed by `pk`.
   pub fn verify_extends_checkpoint_for_origin(&self, earlier: &LedgerCheckpoint, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
     check_version(earlier.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
     earlier.check_origin(expected_origin)?;
     self.verify_prefix(earlier.entry_count, &earlier.head_hash)?;
     earlier.verify_signature(pk)
   }
-
-  /// Verifies that this ledger's current state is a valid append-only extension of `earlier`
-  /// using `store` at current UNIX time, failing closed on `wasm32` or pre-epoch clocks.
   pub fn verify_extends_checkpoint_with_trust_store(&self, earlier: &LedgerCheckpoint, store: &TrustStore) -> Result<(), IntegrityError> {
     self.verify_extends_checkpoint_for_origin_with_trust_store_at(earlier, DEFAULT_LEDGER_ORIGIN, store, current_unix_secs("verify_extends_checkpoint_with_trust_store_at")?)
   }
-
-  /// Verifies that this ledger's current state is a valid append-only extension of `earlier`
-  /// using `store`, enforcing key validity windows at `now_unix_secs`.
   pub fn verify_extends_checkpoint_with_trust_store_at(&self, earlier: &LedgerCheckpoint, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
     self.verify_extends_checkpoint_for_origin_with_trust_store_at(earlier, DEFAULT_LEDGER_ORIGIN, store, now_unix_secs)
   }
-
   pub fn verify_extends_checkpoint_for_origin_with_trust_store(&self, earlier: &LedgerCheckpoint, expected_origin: &str, store: &TrustStore) -> Result<(), IntegrityError> {
     self.verify_extends_checkpoint_for_origin_with_trust_store_at(earlier, expected_origin, store, current_unix_secs("verify_extends_checkpoint_for_origin_with_trust_store_at")?)
   }
-
   pub fn verify_extends_checkpoint_for_origin_with_trust_store_at(&self, earlier: &LedgerCheckpoint, expected_origin: &str, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
     earlier.check_origin(expected_origin)?;
     self.verify_extends_checkpoint_for_origin(earlier, expected_origin, store.resolve_key_at(&earlier.key_id, now_unix_secs)?)
   }
-
   fn verify_continuity_with_keys(
     &self, earlier: &LedgerCheckpoint, earlier_pk: &MlDsa65PublicKey, newer: &LedgerCheckpoint, newer_pk: &MlDsa65PublicKey, expected_origin: &str,
   ) -> Result<(), IntegrityError> {
@@ -289,36 +257,23 @@ impl IntegrityLedger {
     earlier.verify_signature(earlier_pk)?;
     newer.verify_signature(newer_pk)
   }
-
-  /// Verifies append-only continuity from `earlier` to `newer` against this ledger,
-  /// detecting rollback, truncation, and forks.
   pub fn verify_checkpoint_continuity(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
     self.verify_continuity_with_keys(earlier, pk, newer, pk, DEFAULT_LEDGER_ORIGIN)
   }
-
-  /// Verifies append-only continuity from `earlier` to `newer` bound to `expected_origin`.
   pub fn verify_checkpoint_continuity_for_origin(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
     self.verify_continuity_with_keys(earlier, pk, newer, pk, expected_origin)
   }
-
-  /// Verifies append-only continuity from `earlier` to `newer` against this ledger and
-  /// `store` at current UNIX time, failing closed on `wasm32` or pre-epoch clocks.
   pub fn verify_checkpoint_continuity_with_trust_store(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, store: &TrustStore) -> Result<(), IntegrityError> {
     self.verify_checkpoint_continuity_for_origin_with_trust_store_at(earlier, newer, DEFAULT_LEDGER_ORIGIN, store, current_unix_secs("verify_checkpoint_continuity_with_trust_store_at")?)
   }
-
-  /// Verifies append-only continuity from `earlier` to `newer` against this ledger and
-  /// `store`, enforcing key validity windows at `now_unix_secs`.
   pub fn verify_checkpoint_continuity_with_trust_store_at(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
     self.verify_checkpoint_continuity_for_origin_with_trust_store_at(earlier, newer, DEFAULT_LEDGER_ORIGIN, store, now_unix_secs)
   }
-
   pub fn verify_checkpoint_continuity_for_origin_with_trust_store(
     &self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, expected_origin: &str, store: &TrustStore,
   ) -> Result<(), IntegrityError> {
     self.verify_checkpoint_continuity_for_origin_with_trust_store_at(earlier, newer, expected_origin, store, current_unix_secs("verify_checkpoint_continuity_for_origin_with_trust_store_at")?)
   }
-
   pub fn verify_checkpoint_continuity_for_origin_with_trust_store_at(
     &self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, expected_origin: &str, store: &TrustStore, now_unix_secs: u64,
   ) -> Result<(), IntegrityError> {

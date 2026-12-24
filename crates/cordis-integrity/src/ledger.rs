@@ -9,9 +9,8 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "pqc")]
 pub use crate::checkpoint::*;
-use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits};
-use crate::error::{DecodeGuard, IntegrityError, de_bounded_seq, map_decode_err, record_decode_err, ser_err, with_decode_state};
-use crate::hash::{Blake3Hash, Blake3Hasher};
+use crate::error::{IntegrityError, de_bounded_seq, ser_err};
+use crate::hash::{Blake3Hash, Blake3Hasher, blake3_hash};
 
 pub const DEFAULT_LEDGER_MAX_ENTRIES: usize = 65_536;
 pub const DEFAULT_LEDGER_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -36,29 +35,89 @@ impl LedgerLimits {
 }
 
 fn de_bounded_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-  struct KindVisitor(usize);
+  struct KindVisitor;
   impl Visitor<'_> for KindVisitor {
     type Value = String;
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      write!(f, "ledger entry kind string (max {} bytes)", self.0)
+      write!(f, "ledger entry kind string (max {DEFAULT_LEDGER_MAX_KIND_BYTES} bytes)")
     }
     fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
-      if v.len() > self.0 {
-        return Err(record_decode_err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: self.0, actual: v.len() }));
+      if v.len() > DEFAULT_LEDGER_MAX_KIND_BYTES {
+        return Err(E::custom(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: DEFAULT_LEDGER_MAX_KIND_BYTES, actual: v.len() }));
       }
       Ok(v.to_owned())
     }
   }
-  d.deserialize_str(KindVisitor(with_decode_state(|s| s.ledger_limits.1)))
+  d.deserialize_str(KindVisitor)
 }
 
 fn de_bounded_entries<'de, D: serde::Deserializer<'de>>(d: D) -> Result<VecDeque<LedgerEntry>, D::Error> {
-  de_bounded_seq::<LedgerEntry, D>(d, with_decode_state(|s| s.ledger_limits.0), "ledger entries").map(VecDeque::from)
+  de_bounded_seq::<LedgerEntry, D>(d, DEFAULT_LEDGER_MAX_ENTRIES, "ledger entries").map(VecDeque::from)
 }
 
 #[inline]
 fn varint_len(v: u64) -> usize {
   if v == 0 { 1 } else { (64 - v.leading_zeros() as usize).div_ceil(7) }
+}
+#[inline]
+fn push_varint_u64(buf: &mut Vec<u8>, mut v: u64) {
+  while v >= 0x80 {
+    buf.push((v as u8 & 0x7f) | 0x80);
+    v >>= 7;
+  }
+  buf.push(v as u8);
+}
+#[inline]
+fn read_varint_u64(cur: &mut &[u8]) -> Result<u64, IntegrityError> {
+  let mut out = 0u64;
+  for shift in (0..64).step_by(7) {
+    let (&b, rest) = cur.split_first().ok_or_else(|| ser_err("failed to decode ledger: unexpected end of input"))?;
+    *cur = rest;
+    if shift == 63 && b > 1 {
+      return Err(ser_err("failed to decode ledger: bad varint encoding"));
+    }
+    out |= u64::from(b & 0x7f) << shift;
+    if b & 0x80 == 0 {
+      return Ok(out);
+    }
+  }
+  Err(ser_err("failed to decode ledger: bad varint encoding"))
+}
+#[inline]
+fn read_hash(cur: &mut &[u8]) -> Result<Blake3Hash, IntegrityError> {
+  let (head, rest) = cur.split_first_chunk::<32>().ok_or_else(|| ser_err("failed to decode ledger: unexpected end of input"))?;
+  *cur = rest;
+  Ok(Blake3Hash::from_bytes(*head))
+}
+
+#[inline]
+fn check_anchor(evicted_count: u64, anchor: Blake3Hash, count: usize) -> Result<(), IntegrityError> {
+  if evicted_count == 0 && anchor != Blake3Hash::ZERO {
+    return Err(IntegrityError::BrokenLink { index: 0, expected: Blake3Hash::ZERO, actual: anchor });
+  }
+  if evicted_count > 0 && count == 0 {
+    return Err(IntegrityError::SequenceMismatch { index: 0, expected: evicted_count, actual: 0 });
+  }
+  if evicted_count.checked_add(count as u64).is_none() {
+    return Err(IntegrityError::SequenceMismatch { index: count, expected: u64::MAX, actual: evicted_count.saturating_add(count as u64) });
+  }
+  Ok(())
+}
+
+#[inline]
+fn check_entry(expected: (usize, u64, Blake3Hash), seq: u64, prev: Blake3Hash, payload: Blake3Hash, kind: &str, entry_hash: Blake3Hash) -> Result<(), IntegrityError> {
+  let (index, expected_seq, expected_prev) = expected;
+  if seq != expected_seq {
+    return Err(IntegrityError::SequenceMismatch { index, expected: expected_seq, actual: seq });
+  }
+  if prev != expected_prev {
+    return Err(IntegrityError::BrokenLink { index, expected: expected_prev, actual: prev });
+  }
+  let hash = LedgerEntry::compute_entry_hash(seq, &prev, &payload, kind);
+  if entry_hash != hash {
+    return Err(IntegrityError::EntryHashMismatch { index, expected: hash, actual: entry_hash });
+  }
+  Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,8 +131,20 @@ pub struct LedgerEntry {
 }
 impl LedgerEntry {
   fn compute_entry_hash(seq: u64, prev: &Blake3Hash, payload: &Blake3Hash, kind: &str) -> Blake3Hash {
+    const FAST_MAX: usize = 256;
+    const PREFIX: usize = LEDGER_DOMAIN.len() + 8 + 32 + 32 + 8;
+    let kb = kind.as_bytes();
+    if kb.len() <= FAST_MAX {
+      let mut buf = [0u8; PREFIX + FAST_MAX];
+      let mut off = 0;
+      for p in [LEDGER_DOMAIN, &seq.to_le_bytes(), prev.as_bytes().as_slice(), payload.as_bytes().as_slice(), &(kb.len() as u64).to_le_bytes(), kb] {
+        buf[off..off + p.len()].copy_from_slice(p);
+        off += p.len();
+      }
+      return blake3_hash(&buf[..off]);
+    }
     let mut h = Blake3Hasher::new();
-    h.update(LEDGER_DOMAIN).update(&seq.to_le_bytes()).update(prev.as_bytes()).update(payload.as_bytes()).update_len_prefixed(kind.as_bytes());
+    h.update(LEDGER_DOMAIN).update(&seq.to_le_bytes()).update(prev.as_bytes()).update(payload.as_bytes()).update_len_prefixed(kb);
     h.finalize()
   }
 }
@@ -128,10 +199,8 @@ impl Serialize for IntegrityLedger {
 }
 impl<'de> Deserialize<'de> for IntegrityLedger {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    let limits = LedgerLimits::default();
-    let _guard = DecodeGuard::enter_with(|s| s.ledger_limits = (limits.max_entries, limits.max_kind_bytes));
     let LedgerWire(evicted, anchor, entries) = LedgerWire::deserialize(d)?;
-    Ok(Self::from_wire(evicted, anchor, entries, limits))
+    Ok(Self::from_wire(evicted, anchor, entries, LedgerLimits::default()))
   }
 }
 
@@ -212,9 +281,18 @@ impl IntegrityLedger {
     if exact_len > self.limits.max_bytes {
       return Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit: self.limits.max_bytes, actual: exact_len });
     }
-    let mut buf = vec![0u8; exact_len];
-    let written = postcard::to_slice(self, &mut buf).map_err(ser_err)?.len();
-    buf.truncate(written);
+    let mut buf = Vec::with_capacity(exact_len);
+    push_varint_u64(&mut buf, self.evicted_count);
+    buf.extend_from_slice(self.anchor_prev_hash.as_bytes());
+    push_varint_u64(&mut buf, self.entries.len() as u64);
+    for e in &self.entries {
+      push_varint_u64(&mut buf, e.seq);
+      buf.extend_from_slice(e.prev_hash.as_bytes());
+      buf.extend_from_slice(e.payload_hash.as_bytes());
+      push_varint_u64(&mut buf, e.kind.len() as u64);
+      buf.extend_from_slice(e.kind.as_bytes());
+      buf.extend_from_slice(e.entry_hash.as_bytes());
+    }
     Ok(buf)
   }
 
@@ -231,13 +309,41 @@ impl IntegrityLedger {
   }
 
   pub fn from_postcard_verified_with_limits(bytes: &[u8], limits: LedgerLimits) -> Result<Self, IntegrityError> {
+    const MIN_ENTRY_WIRE_BYTES: usize = 98;
     let limits = limits.normalized();
-    let guard = DecodeGuard::enter_with(|s| s.ledger_limits = (limits.max_entries, limits.max_kind_bytes));
-    let LedgerWire(evicted, anchor, entries) =
-      decode_postcard_with_limits::<LedgerWire>(bytes, limits.max_bytes, DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| guard.take_err().unwrap_or_else(|| map_decode_err(e, "ledger bytes", "ledger")))?;
-    let ledger = Self::from_wire(evicted, anchor, entries, limits);
-    ledger.verify()?;
-    Ok(ledger)
+    if bytes.len() > limits.max_bytes {
+      return Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit: limits.max_bytes, actual: bytes.len() });
+    }
+    let mut cur = bytes;
+    let evicted_count = read_varint_u64(&mut cur)?;
+    let anchor_prev_hash = read_hash(&mut cur)?;
+    let count = usize::try_from(read_varint_u64(&mut cur)?).map_err(|_| ser_err("failed to decode ledger: entry count overflow"))?;
+    if count > limits.max_entries {
+      return Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: limits.max_entries, actual: count });
+    }
+    check_anchor(evicted_count, anchor_prev_hash, count)?;
+    let mut entries = VecDeque::with_capacity(count.min(cur.len() / MIN_ENTRY_WIRE_BYTES));
+    let mut prev = anchor_prev_hash;
+    for index in 0..count {
+      let seq = read_varint_u64(&mut cur)?;
+      let prev_hash = read_hash(&mut cur)?;
+      let payload_hash = read_hash(&mut cur)?;
+      let kind_len = usize::try_from(read_varint_u64(&mut cur)?).map_err(|_| ser_err("failed to decode ledger: kind length overflow"))?;
+      if kind_len > limits.max_kind_bytes {
+        return Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: limits.max_kind_bytes, actual: kind_len });
+      }
+      let (kind_bytes, rest) = cur.split_at_checked(kind_len).ok_or_else(|| ser_err("failed to decode ledger: unexpected end of input"))?;
+      cur = rest;
+      let kind_str = core::str::from_utf8(kind_bytes).map_err(|_| ser_err("failed to decode ledger: invalid utf-8 in entry kind"))?;
+      let entry_hash = read_hash(&mut cur)?;
+      check_entry((index, evicted_count + index as u64, prev), seq, prev_hash, payload_hash, kind_str, entry_hash)?;
+      prev = entry_hash;
+      entries.push_back(LedgerEntry { seq, prev_hash, payload_hash, kind: kind_str.to_owned(), entry_hash });
+    }
+    if !cur.is_empty() {
+      return Err(IntegrityError::Serialization(format!("failed to decode ledger (unexpected {} trailing byte(s))", cur.len())));
+    }
+    Ok(Self { entries, limits, evicted_count, anchor_prev_hash, verified: AtomicBool::new(true) })
   }
 
   pub fn try_append(&mut self, kind: impl Into<String>, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {
@@ -271,29 +377,11 @@ impl IntegrityLedger {
   }
 
   pub fn verify(&self) -> Result<(), IntegrityError> {
-    if self.evicted_count == 0 && self.anchor_prev_hash != Blake3Hash::ZERO {
-      return Err(IntegrityError::BrokenLink { index: 0, expected: Blake3Hash::ZERO, actual: self.anchor_prev_hash });
-    }
-    if self.evicted_count > 0 && self.entries.is_empty() {
-      return Err(IntegrityError::SequenceMismatch { index: 0, expected: self.evicted_count, actual: 0 });
-    }
+    check_anchor(self.evicted_count, self.anchor_prev_hash, self.entries.len())?;
     let mut prev = self.anchor_prev_hash;
     for (index, e) in self.entries.iter().enumerate() {
-      let expected_seq = self.evicted_count.checked_add(index as u64).ok_or(IntegrityError::SequenceMismatch { index, expected: u64::MAX, actual: e.seq })?;
-      if e.seq != expected_seq {
-        return Err(IntegrityError::SequenceMismatch { index, expected: expected_seq, actual: e.seq });
-      }
-      if e.prev_hash != prev {
-        return Err(IntegrityError::BrokenLink { index, expected: prev, actual: e.prev_hash });
-      }
-      let expected = LedgerEntry::compute_entry_hash(e.seq, &e.prev_hash, &e.payload_hash, &e.kind);
-      if e.entry_hash != expected {
-        return Err(IntegrityError::EntryHashMismatch { index, expected, actual: e.entry_hash });
-      }
+      check_entry((index, self.evicted_count + index as u64, prev), e.seq, e.prev_hash, e.payload_hash, &e.kind, e.entry_hash)?;
       prev = e.entry_hash;
-    }
-    if self.evicted_count.checked_add(self.entries.len() as u64).is_none() {
-      return Err(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: u64::MAX, actual: self.total_count() });
     }
     self.verified.store(true, Ordering::Release);
     Ok(())
