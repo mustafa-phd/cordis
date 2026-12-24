@@ -11,7 +11,7 @@ use std::fmt::{self, Write as _};
 use std::hash::{Hash, Hasher};
 use std::path::{Component as PathComp, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 
@@ -175,6 +175,7 @@ pub fn alloc_weight_capped(value: &TemplateValue, limit: usize) -> usize {
 pub const DEFAULT_SLOT: &str = "default";
 pub const TEMPLATE_HASH_DOMAIN: &[u8] = b"cordis-template-ir-v3\0";
 pub const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
+pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1024 * 1024;
 
 pub type PropSchema = BTreeMap<String, Option<TemplateValue>>;
 pub type ComponentLibrary = HashMap<String, Arc<CompiledTemplate>>;
@@ -1059,18 +1060,35 @@ impl CompiledTemplate {
   }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct TemplateCompiler {
   pub limits: VmLimits,
+  pub max_source_bytes: usize,
+}
+impl Default for TemplateCompiler {
+  fn default() -> Self {
+    Self { limits: VmLimits::default(), max_source_bytes: DEFAULT_MAX_SOURCE_BYTES }
+  }
 }
 impl TemplateCompiler {
   pub fn new() -> Self {
     Self::default()
   }
+  pub fn with_max_source_bytes(mut self, max_source_bytes: usize) -> Self {
+    self.max_source_bytes = max_source_bytes;
+    self
+  }
+  fn check_source_size(&self, source: &str) -> Result<(), TemplateError> {
+    if source.len() > self.max_source_bytes {
+      return Err(TemplateError::parse(format!("template source size ({} bytes) exceeds maximum limit ({} bytes)", source.len(), self.max_source_bytes), SourceSpan::new(1, 1, 0)));
+    }
+    Ok(())
+  }
   pub fn compile(&self, source: &str) -> Result<CompiledTemplate, TemplateError> {
     self.compile_with_props(source, PropSchema::new())
   }
   pub fn compile_with_props(&self, source: &str, prop_schema: PropSchema) -> Result<CompiledTemplate, TemplateError> {
+    self.check_source_size(source)?;
     let (hash, (fm_src, _, body_offset)) = (compute_template_hash(source, &prop_schema), split_frontmatter_with_offset(source)?);
     let line_starts: Vec<usize> = std::iter::once(0).chain(source.as_bytes().iter().enumerate().filter_map(|(i, &b)| (b == b'\n').then_some(i + 1))).collect();
     let frontmatter = fm_src.filter(|(fm, _)| !fm.trim().is_empty()).map(|(fm, fm_off)| compile_frontmatter_with_base(fm, span_at(&line_starts, source.len(), fm_off), &self.limits)).transpose()?;
@@ -1155,7 +1173,7 @@ impl<'a> Scanner<'a> {
       BlockMode::Content(ctx) => self.scan_body(None, stop_kws, ctx, None),
       BlockMode::HtmlAttrs => {
         let (mut ops, mut lit) = (Vec::new(), String::new());
-        let _ = self.scan_html_attrs(&mut ops, &mut lit, false, stop_kws)?;
+        let _ = self.scan_html_attrs(&mut ops, &mut lit, None, stop_kws)?;
         Self::push_text(&mut ops, &lit);
         Ok(ops)
       }
@@ -1234,15 +1252,24 @@ impl<'a> Scanner<'a> {
               ops.push(op);
             }
           } else if text_ctx == EscapeContext::Text && is_lowercase_html_start(rest) {
-            if let Some(slots) = named_slots.as_deref_mut()
-              && let Some(sname) = peek_static_slot_attr(rest)
-            {
-              Self::push_text(&mut ops, &std::mem::take(&mut lit));
-              let elem_ops = self.scan_slotted_html_element(rest)?;
-              slots.entry(sname).or_default().extend(elem_ops);
+            if let Some(slots) = named_slots.as_deref_mut() {
+              let open = self.i;
+              let (mut elem_ops, mut elem_lit, mut detected_slot) = (Vec::new(), String::new(), None);
+              let (tag_name, self_closing) = self.scan_html_start_tag(&mut elem_ops, &mut elem_lit, Some(&mut detected_slot))?;
+              if let Some(sname) = detected_slot {
+                Self::push_text(&mut ops, &std::mem::take(&mut lit));
+                let slotted_ops = self.finish_slotted_html_element(open, tag_name, self_closing, elem_ops, elem_lit)?;
+                slots.entry(sname).or_default().extend(slotted_ops);
+              } else if elem_ops.is_empty() {
+                lit.push_str(&elem_lit);
+              } else {
+                Self::push_text(&mut ops, &std::mem::take(&mut lit));
+                Self::push_ops(&mut ops, elem_ops);
+                lit.push_str(&elem_lit);
+              }
             } else {
-              let (tag_name, self_closing) = self.scan_html_start_tag(&mut ops, &mut lit, false)?;
-              if named_slots.is_none() && !self_closing && !is_void_tag(tag_name) && close_tag.is_some_and(|ct| ct.eq_ignore_ascii_case(tag_name)) {
+              let (tag_name, self_closing) = self.scan_html_start_tag(&mut ops, &mut lit, None)?;
+              if !self_closing && !is_void_tag(tag_name) && close_tag.is_some_and(|ct| ct.eq_ignore_ascii_case(tag_name)) {
                 same_tag_depth += 1;
               }
             }
@@ -1257,12 +1284,8 @@ impl<'a> Scanner<'a> {
     Self::push_text(&mut ops, &lit);
     Ok(ops)
   }
-  fn scan_slotted_html_element(&mut self, rest: &'a str) -> Result<Vec<IrOp>, TemplateError> {
-    let open = self.i;
-    let tag = &rest[1..1 + html_tag_name_len(&rest[1..])];
+  fn finish_slotted_html_element(&mut self, open: usize, tag: &str, self_closing: bool, mut elem_ops: Vec<IrOp>, elem_lit: String) -> Result<Vec<IrOp>, TemplateError> {
     let is_tpl = tag.eq_ignore_ascii_case("template");
-    let (mut elem_ops, mut elem_lit) = (Vec::new(), String::new());
-    let (_, self_closing) = self.scan_html_start_tag(&mut elem_ops, &mut elem_lit, true)?;
     if is_tpl {
       elem_ops.clear();
     } else {
@@ -1351,10 +1374,8 @@ impl<'a> Scanner<'a> {
       after_open + find_raw_tag_close(&self.src[after_open..self.end], tag).ok_or_else(|| TemplateError::parse(format!("unclosed `<{tag}>` raw-text element"), self.sp(open)))?.1
     };
     if let Some(slots) = named_slots
-      && let Some(sname) = peek_static_slot_attr(rest)
+      && let Some((sname, mut elem)) = extract_raw_open_tag_slot(tag, &header[nlen..])
     {
-      let mut elem = String::with_capacity(full_end - open);
-      write_raw_open_tag_without_slot(&mut elem, tag, &header[nlen..]);
       elem.push_str(&self.src[after_open..full_end]);
       Self::push_text(slots.entry(sname).or_default(), &elem);
     } else {
@@ -1367,15 +1388,15 @@ impl<'a> Scanner<'a> {
     let mut sub = Scanner { src: self.src, line_starts: self.line_starts, i: start, end, depth: self.depth, max_depth: self.max_depth, limits: self.limits, eof_no_gt: false };
     sub.scan_body(None, &[], text_ctx, None)
   }
-  fn scan_html_start_tag(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, strip_slot_attr: bool) -> Result<(&'a str, bool), TemplateError> {
+  fn scan_html_start_tag(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, slot_out: Option<&mut Option<String>>) -> Result<(&'a str, bool), TemplateError> {
     let open = self.i;
     let nlen = html_tag_name_len(&self.src[open + 1..self.end]);
     let tag_name = &self.src[open + 1..open + 1 + nlen];
     lit.push_str(&self.src[open..open + 1 + nlen]);
     self.i = open + 1 + nlen;
-    Ok((tag_name, self.scan_html_attrs(ops, lit, strip_slot_attr, &[])?))
+    Ok((tag_name, self.scan_html_attrs(ops, lit, slot_out, &[])?))
   }
-  fn scan_html_attrs(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, strip_slot_attr: bool, stop_kws: &[&str]) -> Result<bool, TemplateError> {
+  fn scan_html_attrs(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, mut slot_out: Option<&mut Option<String>>, stop_kws: &[&str]) -> Result<bool, TemplateError> {
     while self.i < self.end {
       let ws_start = self.i;
       self.skip_ws();
@@ -1431,8 +1452,17 @@ impl<'a> Scanner<'a> {
         return Err(TemplateError::parse("dynamic interpolation is not allowed inside HTML attribute names", self.sp(attr.after_name)));
       }
       self.i = attr.next;
-      if strip_slot_attr && attr.name.eq_ignore_ascii_case("slot") {
-        continue;
+      if let Some(slot_target) = slot_out.as_deref_mut()
+        && attr.name.eq_ignore_ascii_case("slot")
+        && let Some((_, _, raw_start, raw_end)) = attr.val
+      {
+        let val = &self.src[raw_start..raw_end];
+        if !val.is_empty() && !val.contains(['{', '}']) {
+          if slot_target.is_none() {
+            *slot_target = Some(val.to_owned());
+          }
+          continue;
+        }
       }
       let Some((_, _, raw_start, raw_end)) = attr.val else {
         lit.push_str(&self.src[ws_start..self.i]);
@@ -1574,7 +1604,7 @@ impl<'a> Scanner<'a> {
       return Ok(None);
     }
     let (open, name, header_base) = (self.i, &rest[1..1 + nlen], self.i + 1 + nlen);
-    let (header, after, self_closing) = scan_tag_open_braced(&rest[1 + nlen..], header_base, |off| self.sp(off), name, false)?;
+    let (header, after, self_closing) = scan_tag_open_braced(&rest[1 + nlen..], header_base, |off| self.sp(off), name)?;
     self.i = self.end - after.len();
 
     let (mut slot_name, mut routed_slot, mut props, mut cur) = (None, None, Vec::new(), 0usize);
@@ -1700,13 +1730,22 @@ fn collect_forbidden_exprs(parts: Vec<IrOp>, out: &mut Vec<IrOp>) {
   }
 }
 
-fn write_raw_open_tag_without_slot(out: &mut String, tag: &str, attrs: &str) {
+fn extract_raw_open_tag_slot(tag: &str, attrs: &str) -> Option<(String, String)> {
+  let mut slot_name: Option<String> = None;
+  let mut out = String::with_capacity(tag.len() + attrs.len() + 2);
   out.push('<');
   out.push_str(tag);
   let (mut rest, mut stripped) = (attrs, false);
-  while let Some((name, _, next)) = scan_html_attr(rest) {
+  while let Some((name, val, next)) = scan_html_attr(rest) {
     let consumed = &rest[..rest.len() - next.len()];
-    if name.eq_ignore_ascii_case("slot") {
+    if name.eq_ignore_ascii_case("slot")
+      && let Some(v) = val
+      && !v.is_empty()
+      && !v.contains(['{', '}'])
+    {
+      if slot_name.is_none() {
+        slot_name = Some(v.to_owned());
+      }
       stripped = true;
     } else {
       let piece = if stripped && out.ends_with(|c: char| c.is_ascii_whitespace()) {
@@ -1722,6 +1761,7 @@ fn write_raw_open_tag_without_slot(out: &mut String, tag: &str, attrs: &str) {
     }
     rest = next;
   }
+  let sname = slot_name?;
   if stripped && rest.is_empty() {
     while out.ends_with(|c: char| c.is_ascii_whitespace()) {
       out.pop();
@@ -1729,6 +1769,7 @@ fn write_raw_open_tag_without_slot(out: &mut String, tag: &str, attrs: &str) {
   }
   out.push_str(rest);
   out.push('>');
+  Some((sname, out))
 }
 
 fn is_lowercase_html_start(rest: &str) -> bool {
@@ -1780,7 +1821,7 @@ fn scan_html_attr_item<'a>(src: &'a str, start: usize, end: usize, stop_kws: &[&
   let val_start = p;
   let qb = bytes[val_start];
   let (quoted, raw_start, raw_end, next) = if matches!(qb, b'"' | b'\'') {
-    let end_q = scan_quoted_attr_end(src, val_start, end, qb).ok_or_else(|| TemplateError::parse("unclosed attribute quote", sp(val_start)))?;
+    let end_q = scan_quoted_attr_end(src, val_start, end, qb, &sp)?;
     (Some(qb as char), val_start + 1, end_q, end_q + 1)
   } else {
     let end_u = scan_unquoted_attr_end(src, val_start, end, stop_kws, &sp)?;
@@ -1792,68 +1833,26 @@ fn scan_html_attr_item<'a>(src: &'a str, start: usize, end: usize, stop_kws: &[&
   Ok(Some(HtmlAttrItem { name, after_name, val: Some((val_start, quoted, raw_start, raw_end)), next }))
 }
 
-fn peek_static_slot_attr(rest: &str) -> Option<String> {
-  let after_lt = rest.strip_prefix('<')?;
-  let nlen = html_tag_name_len(after_lt);
-  let (s, _, _) = scan_tag_open_braced(&after_lt[nlen..], 0, |_| SourceSpan::default(), &after_lt[..nlen], true).ok()?;
-  let (bytes, mut p, mut block_depth) = (s.as_bytes(), 0usize, 0usize);
-  while p < bytes.len() {
-    while p < bytes.len() && (bytes[p].is_ascii_whitespace() || bytes[p] == b'/') {
-      p += 1;
-    }
-    if p >= bytes.len() {
-      break;
-    }
-    if s[p..].starts_with("{{") {
-      p += 2;
-      continue;
-    }
-    if bytes[p] == b'{' {
-      let rel = find_closing_brace(&s[p + 1..])?;
-      update_block_depth(&mut block_depth, s[p + 1..p + 1 + rel].trim());
-      p += rel + 2;
-      continue;
-    }
-    let Some(attr) = scan_html_attr_item(s, p, bytes.len(), &[], |_| SourceSpan::default()).ok()? else {
-      p += 1;
-      continue;
-    };
-    p = attr.next;
-    if block_depth == 0
-      && attr.name.eq_ignore_ascii_case("slot")
-      && let Some((_, _, raw_start, raw_end)) = attr.val
-    {
-      let val = &s[raw_start..raw_end];
-      if !val.is_empty() && !val.contains('{') && !val.contains('}') {
-        return Some(val.to_owned());
-      }
-    }
-  }
-  None
-}
-
-fn scan_quoted_attr_end(src: &str, open_q: usize, end: usize, q: u8) -> Option<usize> {
+fn scan_quoted_attr_end(src: &str, open_q: usize, end: usize, q: u8, sp: impl Fn(usize) -> SourceSpan) -> Result<usize, TemplateError> {
   let bytes = src.as_bytes();
   let mut p = open_q + 1;
   while p < end {
     let b = bytes[p];
     if b == q {
-      return Some(p);
+      return Ok(p);
     }
     if b == b'{' {
       if bytes.get(p + 1) == Some(&b'{') && p + 1 < end {
         p += 2;
         continue;
       }
-      if let Some(rel) = find_closing_brace(&src[p + 1..end]) {
-        p = p + 2 + rel;
-        continue;
-      }
-      return bytes[p + 1..end].iter().position(|&c| c == q).map(|rel| p + 1 + rel);
+      let rel = find_closing_brace(&src[p + 1..end]).ok_or_else(|| TemplateError::parse("unbalanced `{` brace", sp(p)))?;
+      p = p + 2 + rel;
+      continue;
     }
     p += 1;
   }
-  None
+  Err(TemplateError::parse("unclosed attribute quote", sp(open_q)))
 }
 
 fn scan_unquoted_attr_end(src: &str, start: usize, end: usize, stop_kws: &[&str], sp: impl Fn(usize) -> SourceSpan) -> Result<usize, TemplateError> {
@@ -1894,15 +1893,14 @@ enum ComponentAttrVal<'a> {
   Expr { src: &'a str, offset: usize },
 }
 
-fn scan_tag_open_braced<'a>(s: &'a str, base_off: usize, sp: impl Fn(usize) -> SourceSpan, name: &str, braces_in_quotes: bool) -> Result<(&'a str, &'a str, bool), TemplateError> {
+fn scan_tag_open_braced<'a>(s: &'a str, base_off: usize, sp: impl Fn(usize) -> SourceSpan, name: &str) -> Result<(&'a str, &'a str, bool), TemplateError> {
   let (bytes, mut p) = (s.as_bytes(), 0usize);
   while p < bytes.len() {
     match bytes[p] {
       q @ (b'"' | b'\'') => {
-        let end_q = if braces_in_quotes { scan_quoted_attr_end(s, p, bytes.len(), q) } else { bytes[p + 1..].iter().position(|&b| b == q).map(|rel| p + 1 + rel) };
+        let end_q = bytes[p + 1..].iter().position(|&b| b == q).map(|rel| p + 1 + rel);
         p = end_q.ok_or_else(|| TemplateError::parse(format!("unclosed quote in `<{name}>`"), sp(base_off + p)))? + 1;
       }
-      b'{' if braces_in_quotes && bytes.get(p + 1) == Some(&b'{') => p += 2,
       b'{' => {
         p = p + 2 + find_closing_brace(&s[p + 1..]).ok_or_else(|| TemplateError::parse("unbalanced `{` brace in component tag", sp(base_off + p)))?;
       }
@@ -2548,6 +2546,7 @@ pub async fn render_via_ssr_document_stream_async(
 
 pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
 pub const DEFAULT_MAX_ARTIFACTS: usize = 1024;
+pub const DEFAULT_MAX_SCOPED_PER_SHARD: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(transparent)]
@@ -2597,17 +2596,46 @@ type ResolvedEntry = (Arc<CompiledTemplate>, Arc<ResolvedGraph>);
 #[derive(Default)]
 struct ResolvedShard {
   unscoped: HashMap<PathBuf, ResolvedEntry>,
-  scoped: HashMap<PathBuf, HashMap<PathBuf, ResolvedEntry>>,
+  scoped: HashMap<PathBuf, HashMap<PathBuf, (u64, ResolvedEntry)>>,
+  scoped_order: VecDeque<(PathBuf, PathBuf, u64)>,
+  scoped_count: usize,
+  scoped_seq: u64,
+}
+impl ResolvedShard {
+  fn evict_scoped_to(&mut self, cap: usize) {
+    while self.scoped_count > cap {
+      let Some((old_path, old_ns, old_seq)) = self.scoped_order.pop_front() else { break };
+      if let Some(inner) = self.scoped.get_mut(&old_path)
+        && inner.get(&old_ns).is_some_and(|(s, _)| *s == old_seq)
+      {
+        inner.remove(&old_ns);
+        self.scoped_count -= 1;
+        if inner.is_empty() {
+          self.scoped.remove(&old_path);
+        }
+      }
+    }
+    if self.scoped_order.len() > cap.saturating_mul(2).saturating_add(64) {
+      let scoped = &self.scoped;
+      self.scoped_order.retain(|(p, n, s)| scoped.get(p).and_then(|m| m.get(n)).is_some_and(|(cur, _)| cur == s));
+    }
+  }
 }
 
 struct ResolvedCache {
   all: ArcSwapOption<ResolvedGraph>,
   eviction_epoch: AtomicU64,
+  max_scoped_per_shard: AtomicUsize,
   shards: [RwLock<ResolvedShard>; RESOLVED_SHARDS],
 }
 impl Default for ResolvedCache {
   fn default() -> Self {
-    Self { all: ArcSwapOption::empty(), eviction_epoch: AtomicU64::new(1), shards: std::array::from_fn(|_| RwLock::new(ResolvedShard::default())) }
+    Self {
+      all: ArcSwapOption::empty(),
+      eviction_epoch: AtomicU64::new(1),
+      max_scoped_per_shard: AtomicUsize::new(DEFAULT_MAX_SCOPED_PER_SHARD),
+      shards: std::array::from_fn(|_| RwLock::new(ResolvedShard::default())),
+    }
   }
 }
 impl ResolvedCache {
@@ -2616,11 +2644,21 @@ impl ResolvedCache {
     path.hash(&mut h);
     (h.finish() as usize) & (RESOLVED_SHARDS - 1)
   }
+  fn set_max_scoped_per_shard(&self, cap: usize) {
+    let cap = cap.max(1);
+    self.max_scoped_per_shard.store(cap, AtomicOrdering::Relaxed);
+    for shard in &self.shards {
+      lock::write(shard).evict_scoped_to(cap);
+    }
+  }
+  fn max_scoped_shard_len(&self) -> usize {
+    self.shards.iter().map(|s| lock::read(s).scoped_count).max().unwrap_or(0)
+  }
   fn get(&self, norm_path: &Path, namespace: Option<&Path>) -> Option<ResolvedEntry> {
     let shard = lock::read(&self.shards[Self::shard_index(norm_path)]);
     let hit = match namespace {
       None => shard.unscoped.get(norm_path),
-      Some(ns) => shard.scoped.get(norm_path).and_then(|m| m.get(ns)),
+      Some(ns) => shard.scoped.get(norm_path).and_then(|m| m.get(ns)).map(|(_, e)| e),
     };
     let entry = hit.cloned()?;
     drop(shard);
@@ -2634,7 +2672,16 @@ impl ResolvedCache {
         shard.unscoped.insert(norm_path, entry);
       }
       Some(ns) => {
-        shard.scoped.entry(norm_path).or_default().insert(ns.to_path_buf(), entry);
+        let cap = self.max_scoped_per_shard.load(AtomicOrdering::Relaxed).max(1);
+        let ns_buf = ns.to_path_buf();
+        shard.scoped_seq += 1;
+        let seq = shard.scoped_seq;
+        let is_new = shard.scoped.entry(norm_path.clone()).or_default().insert(ns_buf.clone(), (seq, entry)).is_none();
+        if is_new {
+          shard.scoped_count += 1;
+        }
+        shard.scoped_order.push_back((norm_path, ns_buf, seq));
+        shard.evict_scoped_to(cap);
       }
     }
   }
@@ -2650,7 +2697,9 @@ impl ResolvedCache {
       if present {
         let mut guard = lock::write(shard);
         guard.unscoped.remove(path);
-        guard.scoped.remove(path);
+        if let Some(removed) = guard.scoped.remove(path) {
+          guard.scoped_count = guard.scoped_count.saturating_sub(removed.len());
+        }
       }
     }
     if any && self.all.load().is_some() {
@@ -2694,7 +2743,7 @@ pub struct TemplateCache {
   compiler: TemplateCompiler,
   next_seq: u64,
   compile_count: u64,
-  skip_count: u64,
+  skip_count: AtomicU64,
 }
 impl Default for TemplateCache {
   fn default() -> Self {
@@ -2719,7 +2768,7 @@ impl TemplateCache {
       compiler: TemplateCompiler::new(),
       next_seq: 1,
       compile_count: 0,
-      skip_count: 0,
+      skip_count: AtomicU64::new(0),
     }
   }
   #[cfg(not(target_arch = "wasm32"))]
@@ -2753,6 +2802,15 @@ impl TemplateCache {
   pub fn max_artifacts(&self) -> usize {
     self.max_artifacts
   }
+  pub fn set_max_scoped_per_shard(&mut self, cap: usize) {
+    self.resolved.set_max_scoped_per_shard(cap);
+  }
+  pub fn scoped_resolved_max_shard_len(&self) -> usize {
+    self.resolved.max_scoped_shard_len()
+  }
+  pub fn entry_count(&self) -> usize {
+    self.entries.len()
+  }
   pub fn get_by_hash(&self, h: &Blake3Hash) -> Option<Arc<CompiledTemplate>> {
     let a = self.artifacts.get(h)?;
     for &id in &a.ids {
@@ -2778,7 +2836,7 @@ impl TemplateCache {
     self.compile_count
   }
   pub fn skip_count(&self) -> u64 {
-    self.skip_count
+    self.skip_count.load(AtomicOrdering::Relaxed)
   }
   pub fn ledger(&self) -> &IntegrityLedger {
     &self.ledger
@@ -2799,21 +2857,15 @@ impl TemplateCache {
     let affected = self.reverse_dependents_many([parent]);
     self.invalidate_resolved(&affected);
   }
-  fn evict_root_ids(&mut self, ids: Vec<TemplateId>, remove: bool) -> Vec<TemplateId> {
+  fn evict_root_ids(&mut self, ids: Vec<TemplateId>) -> Vec<TemplateId> {
     if ids.is_empty() {
       return Vec::new();
     }
-    let evicted = self.reverse_dependents_many(ids.iter().copied());
+    let evicted = self.reverse_dependents_many(ids);
     self.evict_ids(&evicted);
-    if remove {
-      for id in ids {
-        self.set_dependencies_inner(id, HashSet::new());
-        self.prune_if_orphan(id);
-      }
-    }
     evicted
   }
-  fn evict_paths(&mut self, paths: &[&Path], remove: bool) -> Vec<TemplateId> {
+  fn evict_paths(&mut self, paths: &[&Path]) -> Vec<TemplateId> {
     let (mut seen, mut ids) = (HashSet::new(), Vec::new());
     for &p in paths {
       if let Some(id) = self.lookup_id(p)
@@ -2822,10 +2874,10 @@ impl TemplateCache {
         ids.push(id);
       }
     }
-    self.evict_root_ids(ids, remove)
+    self.evict_root_ids(ids)
   }
   #[cfg(not(target_arch = "wasm32"))]
-  fn evict_dir_prefixes(&mut self, prefixes: &[Option<&Path>], include_relative: bool, remove: bool) -> Vec<TemplateId> {
+  fn evict_dir_prefixes(&mut self, prefixes: &[Option<&Path>], include_relative: bool) -> Vec<TemplateId> {
     let (mut seen, mut ids) = (HashSet::new(), Vec::new());
     if include_relative {
       for &id in &self.relative_ids {
@@ -2843,10 +2895,10 @@ impl TemplateCache {
         }
       }
     }
-    self.evict_root_ids(ids, remove)
+    self.evict_root_ids(ids)
   }
   pub fn invalidate_path(&mut self, path: impl AsRef<Path>) -> Vec<TemplateId> {
-    self.evict_paths(&[path.as_ref()], false)
+    self.evict_paths(&[path.as_ref()])
   }
   fn prune_if_orphan(&mut self, id: TemplateId) {
     if self.entries.get(&id).is_some_and(|e| e.rdeps.is_empty() && e.hash.is_none())
@@ -2979,33 +3031,39 @@ impl TemplateCache {
     }
     to_release.into_iter().for_each(|(id, h)| self.release_ref(id, h));
     self.invalidate_resolved(evicted);
+    for &id in evicted {
+      self.set_dependencies_inner(id, HashSet::new());
+    }
+    for &id in evicted {
+      self.prune_if_orphan(id);
+    }
   }
   pub fn invalidate(&mut self, root: TemplateId) -> Vec<TemplateId> {
-    self.evict_root_ids(vec![root], false)
+    self.evict_root_ids(vec![root])
   }
   pub fn remove_path(&mut self, path: impl AsRef<Path>) -> Vec<TemplateId> {
-    self.evict_paths(&[path.as_ref()], true)
+    self.evict_paths(&[path.as_ref()])
   }
-  pub fn compile_and_insert_with_props(&mut self, path: impl AsRef<Path>, source: &str, props: PropSchema) -> Result<CacheUpdateOutcome, TemplateError> {
-    let norm = normalize_path(path.as_ref());
-    let hash = compute_template_hash(source, &props);
-    if let Some(&id) = self.path_to_id.get(&norm)
-      && self.entries.get(&id).and_then(|e| e.hash) == Some(hash)
-      && let Some(a) = self.artifacts.get(&hash)
-    {
-      let template = Arc::clone(&a.tpl);
-      if let Some(e) = self.entries.get_mut(&id) {
-        e.referenced.store(true, AtomicOrdering::Relaxed);
+  fn lookup_unchanged(&self, norm: &Path, hash: Blake3Hash) -> Option<CacheUpdateOutcome> {
+    let id = *self.path_to_id.get(norm)?;
+    let entry = self.entries.get(&id).filter(|e| e.hash == Some(hash))?;
+    let a = self.artifacts.get(&hash)?;
+    entry.referenced.store(true, AtomicOrdering::Relaxed);
+    self.skip_count.fetch_add(1, AtomicOrdering::Relaxed);
+    Some(CacheUpdateOutcome { status: CacheStatus::Unchanged, id, hash, template: Arc::clone(&a.tpl) })
+  }
+  fn commit_compiled(&mut self, norm: &Path, hash: Blake3Hash, props: PropSchema, compiled: Arc<CompiledTemplate>) -> CacheUpdateOutcome {
+    if let Some(outcome) = self.lookup_unchanged(norm, hash) {
+      if let Some(e) = self.entries.get_mut(&outcome.id) {
         e.props = props;
       }
-      self.skip_count += 1;
-      return Ok(CacheUpdateOutcome { status: CacheStatus::Unchanged, id, hash, template });
+      return outcome;
     }
     let (template, dedup) = match self.artifacts.get(&hash) {
       Some(a) => (Arc::clone(&a.tpl), true),
-      None => (Arc::new(self.compiler.compile_with_props(source, props.clone())?), false),
+      None => (compiled, false),
     };
-    if let Some(&existing_id) = self.path_to_id.get(&norm)
+    if let Some(&existing_id) = self.path_to_id.get(norm)
       && let Some(prev_hash) = self.entries.get_mut(&existing_id).and_then(|e| (e.hash != Some(hash)).then(|| e.hash.take()).flatten())
     {
       self.bound_paths -= 1;
@@ -3015,10 +3073,26 @@ impl TemplateCache {
       self.compile_count += 1;
     }
     self.evict_paths_to(self.max_artifacts.saturating_sub(1));
-    let id = self.intern_path(&norm);
-    self.bind(id, &norm, hash, props, &template);
+    let id = self.intern_path(norm);
+    self.bind(id, norm, hash, props, &template);
     self.ledger.append(if dedup { "template.deduplicate" } else { "template.compile" }, hash);
-    Ok(CacheUpdateOutcome { status: if dedup { CacheStatus::Deduplicated } else { CacheStatus::Compiled }, id, hash, template })
+    CacheUpdateOutcome { status: if dedup { CacheStatus::Deduplicated } else { CacheStatus::Compiled }, id, hash, template }
+  }
+  pub fn compile_and_insert_with_props(&mut self, path: impl AsRef<Path>, source: &str, props: PropSchema) -> Result<CacheUpdateOutcome, TemplateError> {
+    self.compiler.check_source_size(source)?;
+    let norm = normalize_path(path.as_ref());
+    let hash = compute_template_hash(source, &props);
+    if let Some(outcome) = self.lookup_unchanged(&norm, hash) {
+      if let Some(e) = self.entries.get_mut(&outcome.id) {
+        e.props = props;
+      }
+      return Ok(outcome);
+    }
+    let tpl = match self.artifacts.get(&hash) {
+      Some(a) => Arc::clone(&a.tpl),
+      None => Arc::new(self.compiler.compile_with_props(source, props.clone())?),
+    };
+    Ok(self.commit_compiled(&norm, hash, props, tpl))
   }
   pub fn reload_source(&mut self, path: impl AsRef<Path>, new_source: &str) -> Result<(CacheUpdateOutcome, Vec<TemplateId>), TemplateError> {
     let norm = normalize_path(path.as_ref());
@@ -3189,10 +3263,18 @@ pub struct TemplateConfig {
   pub limits: VmLimits,
   pub render_options: RenderOptions,
   pub max_artifacts: usize,
+  pub max_source_bytes: usize,
+  pub max_scoped_per_shard: usize,
 }
 impl Default for TemplateConfig {
   fn default() -> Self {
-    Self { limits: VmLimits::default(), render_options: RenderOptions::default(), max_artifacts: DEFAULT_MAX_ARTIFACTS }
+    Self {
+      limits: VmLimits::default(),
+      render_options: RenderOptions::default(),
+      max_artifacts: DEFAULT_MAX_ARTIFACTS,
+      max_source_bytes: DEFAULT_MAX_SOURCE_BYTES,
+      max_scoped_per_shard: DEFAULT_MAX_SCOPED_PER_SHARD,
+    }
   }
 }
 
@@ -3215,6 +3297,7 @@ pub struct TemplateService {
   cache: Arc<RwLock<TemplateCache>>,
   resolved: Arc<ResolvedCache>,
   hosts: ArcSwap<HostRegistry>,
+  compiler: TemplateCompiler,
   limits: VmLimits,
   render_options: RenderOptions,
 }
@@ -3228,11 +3311,13 @@ impl TemplateService {
     Self::with_config(TemplateConfig::default())
   }
   pub fn with_config(cfg: TemplateConfig) -> Self {
+    let compiler = TemplateCompiler { limits: cfg.limits, max_source_bytes: cfg.max_source_bytes };
     let mut cache = TemplateCache::new();
     cache.set_max_artifacts(cfg.max_artifacts);
-    cache.compiler.limits = cfg.limits;
+    cache.set_max_scoped_per_shard(cfg.max_scoped_per_shard);
+    cache.compiler = compiler.clone();
     let resolved = Arc::clone(&cache.resolved);
-    Self { cache: Arc::new(RwLock::new(cache)), resolved, hosts: ArcSwap::from_pointee(HostRegistry::new()), limits: cfg.limits, render_options: cfg.render_options }
+    Self { cache: Arc::new(RwLock::new(cache)), resolved, hosts: ArcSwap::from_pointee(HostRegistry::new()), compiler, limits: cfg.limits, render_options: cfg.render_options }
   }
   pub fn cache(&self) -> Arc<RwLock<TemplateCache>> {
     Arc::clone(&self.cache)
@@ -3241,7 +3326,22 @@ impl TemplateService {
     lock::read(&self.cache).get_by_path(p)
   }
   pub fn register_template(&self, path: impl AsRef<Path>, source: &str) -> Result<CacheUpdateOutcome, TemplateError> {
-    lock::write(&self.cache).compile_and_insert(path, source)
+    self.compiler.check_source_size(source)?;
+    let norm = normalize_path(path.as_ref());
+    let props = PropSchema::new();
+    let hash = compute_template_hash(source, &props);
+    let existing = {
+      let cache = lock::read(&self.cache);
+      if let Some(outcome) = cache.lookup_unchanged(&norm, hash) {
+        return Ok(outcome);
+      }
+      cache.artifacts.get(&hash).map(|a| Arc::clone(&a.tpl))
+    };
+    let compiled = match existing {
+      Some(tpl) => tpl,
+      None => Arc::new(self.compiler.compile_with_props(source, props.clone())?),
+    };
+    Ok(lock::write(&self.cache).commit_compiled(&norm, hash, props, compiled))
   }
   pub fn register_host_fn<F: Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static>(&self, name: impl Into<String>, f: F) {
     let (name, func): (String, HostFn) = (name.into(), Arc::new(f));
@@ -3408,12 +3508,12 @@ mod watcher_impl {
         let inv = match ev.kind {
           WatchEventKind::RemoveDir => {
             let prefixes = if is_root { [Some(raw_root.as_path()), Some(canonical_root.as_path()), None] } else { [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()] };
-            Some(lock::write(&cache).evict_dir_prefixes(&prefixes, is_root, true))
+            Some(lock::write(&cache).evict_dir_prefixes(&prefixes, is_root))
           }
-          WatchEventKind::Any if !is_template_path(&path) && is_root => Some(lock::write(&cache).evict_dir_prefixes(&[Some(raw_root.as_path()), Some(canonical_root.as_path())], true, false)),
+          WatchEventKind::Any if !is_template_path(&path) && is_root => Some(lock::write(&cache).evict_dir_prefixes(&[Some(raw_root.as_path()), Some(canonical_root.as_path())], true)),
           WatchEventKind::Remove | WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any if is_template_path(&path) => {
             let paths: Vec<&Path> = [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()].into_iter().flatten().collect();
-            Some(lock::write(&cache).evict_paths(&paths, ev.kind == WatchEventKind::Remove))
+            Some(lock::write(&cache).evict_paths(&paths))
           }
           _ => None,
         };

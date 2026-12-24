@@ -1738,8 +1738,8 @@ fn watcher_remove_dir_uses_prefix_index_for_nested_transitive_and_reinsert_inval
   assert!(events.lock().unwrap().last().unwrap().invalidated.is_empty());
 
   // 3. Re-inserting into the previously removed directory and removing again verifies dir_index stays consistent.
-  //    `deep` remains a dependency stub while `page` still references it, so removing `blog` again invalidates
-  //    `a2`, `rel2`, and the `deep -> page` edge; once `page` is removed, `deep` is pruned from `dir_index` too.
+  //    `deep` and its reverse dependent `page` were already pruned on the first RemoveDir, so removing `blog` again
+  //    only invalidates `a2` and `rel2`.
   let (a2, rel2) = {
     let mut c = cache.write().unwrap();
     let a2 = c.compile_and_insert("/site/templates/blog/a.cordis", "<p>a2</p>").unwrap().id;
@@ -1756,16 +1756,15 @@ fn watcher_remove_dir_uses_prefix_index_for_nested_transitive_and_reinsert_inval
   {
     let evs = events.lock().unwrap();
     let last = evs.last().unwrap();
-    for expected_id in [a2, rel2, deep, page] {
+    for expected_id in [a2, rel2] {
       assert!(last.invalidated.contains(&expected_id), "missing invalidated id {expected_id:?}");
     }
-    assert_eq!(last.invalidated.len(), 4);
+    assert_eq!(last.invalidated.len(), 2);
   }
 
-  // Removing `page` prunes the orphan `deep` stub from `dir_index`; a subsequent re-insert + RemoveDir only touches `a3`.
+  // Re-inserting `a3` and removing `blog` again only touches `a3`.
   let a3 = {
     let mut c = cache.write().unwrap();
-    c.remove_path("/site/templates/pages/index.cordis");
     c.compile_and_insert("/site/templates/blog/a.cordis", "<p>a3</p>").unwrap().id
   };
   watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///site/templates/blog").unwrap(), kind: WatchEventKind::RemoveDir });
@@ -1777,4 +1776,157 @@ fn watcher_remove_dir_uses_prefix_index_for_nested_transitive_and_reinsert_inval
 
   tpl_watcher.dispose();
   watcher.dispose();
+}
+
+#[test]
+fn invalidation_reload_and_removal_leave_zero_orphans_or_stale_rdeps() {
+  let mut cache = TemplateCache::new();
+
+  // 1. Multi-hop chain: Page -> Card -> Badge. Invalidating Badge prunes all 3 entries and edges.
+  let badge = cache.compile_and_insert("c/Badge.cordis", "<span>{x}</span>").unwrap().id;
+  let card = cache.compile_and_insert("c/Card.cordis", "---\nimport Badge from \"./Badge.cordis\";\n---\n<div><Badge /></div>").unwrap().id;
+  let page = cache.compile_and_insert("p/Page.cordis", "---\nimport Card from \"../c/Card.cordis\";\n---\n<main><Card /></main>").unwrap().id;
+  assert_eq!(cache.entry_count(), 3);
+
+  let inv = cache.invalidate_path("c/Badge.cordis");
+  assert!(inv.contains(&badge) && inv.contains(&card) && inv.contains(&page));
+  assert_eq!(cache.entry_count(), 0, "all invalidated nodes in chain must be pruned");
+  assert!(cache.invalidate_path("c/Badge.cordis").is_empty());
+  assert!(cache.invalidate_path("c/Card.cordis").is_empty());
+  assert!(cache.invalidate_path("p/Page.cordis").is_empty());
+
+  // 2. Reloading a leaf evicts and prunes reverse dependents while keeping the reloaded leaf clean (no stale rdeps).
+  let badge2 = cache.compile_and_insert("c/Badge.cordis", "<span>v1</span>").unwrap().id;
+  let card2 = cache.compile_and_insert("c/Card.cordis", "---\nimport Badge from \"./Badge.cordis\";\n---\n<div><Badge /></div>").unwrap().id;
+  let page2 = cache.compile_and_insert("p/Page.cordis", "---\nimport Card from \"../c/Card.cordis\";\n---\n<main><Card /></main>").unwrap().id;
+  let (_, affected) = cache.reload_source("c/Badge.cordis", "<b>v2</b>").unwrap();
+  assert!(affected.contains(&badge2) && affected.contains(&card2) && affected.contains(&page2));
+  assert_eq!(cache.entry_count(), 1, "only reloaded leaf should remain in entries");
+  assert!(cache.invalidate_path("c/Card.cordis").is_empty());
+  assert!(cache.invalidate_path("p/Page.cordis").is_empty());
+  // A second reload of Badge must only affect Badge itself (no stale rdeps edges to pruned Card/Page).
+  let (_, affected2) = cache.reload_source("c/Badge.cordis", "<i>v3</i>").unwrap();
+  assert_eq!(affected2, vec![badge2]);
+
+  // 3. Removing a root dependency with multiple reverse dependents prunes the entire graph.
+  cache.compile_and_insert("c/Card.cordis", "---\nimport Badge from \"./Badge.cordis\";\n---\n<div><Badge /></div>").unwrap();
+  cache.compile_and_insert("p/Page.cordis", "---\nimport Card from \"../c/Card.cordis\";\n---\n<main><Card /></main>").unwrap();
+  let removed = cache.remove_path("c/Badge.cordis");
+  assert_eq!(removed.len(), 3);
+  assert_eq!(cache.entry_count(), 0, "remove_path must prune root and all evicted reverse dependents");
+}
+
+#[tokio::test]
+async fn resolved_scoped_cache_is_bounded_per_shard_under_high_namespace_cardinality() {
+  use cordis_template::{DEFAULT_MAX_SCOPED_PER_SHARD, TemplateInterceptMeta, TemplateRequest, template_component_with_config};
+
+  let cap = 16usize;
+  assert_eq!(DEFAULT_MAX_SCOPED_PER_SHARD, 256);
+
+  let app = cordis_core::Context::new();
+  let fiber = app.use_component(template_component_with_config(TemplateConfig { max_scoped_per_shard: cap, max_artifacts: 2048, ..TemplateConfig::default() })).unwrap();
+  fiber.await_active().await.unwrap();
+  let root_svc = app.get_service::<TemplateService>().unwrap();
+
+  // Register a single shared path under many distinct tenant namespaces that all map to the SAME shard via the same normalized path.
+  // Specifically, register `tenants/ns{i}/page.cordis` across 600 namespaces so multiple namespaces hit every shard,
+  // and also hit a single path with 128 distinct parent namespaces (`a`, `a/b`, etc.) to saturate one shard directly.
+  let deep_path = "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/page.cordis";
+  root_svc.register_template(deep_path, "<p>deep</p>").unwrap();
+  for i in 0..400 {
+    root_svc.register_template(format!("t{i}/page.cordis"), &format!("<p>{i}</p>")).unwrap();
+  }
+
+  // Invoke with 400 distinct namespaces.
+  for i in 0..400 {
+    let ns = format!("t{i}");
+    let scoped = app.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some(ns) }).get_service::<TemplateService>().unwrap();
+    let resp = scoped.call(TemplateRequest { path: "page.cordis".into(), props: HashMap::new() }).unwrap();
+    assert_eq!(resp.html, format!("<p>{i}</p>"));
+  }
+
+  // Also invoke the exact same target path `deep_path` from 20 distinct ancestor namespaces (all guaranteed to hash to the same shard).
+  let segs: Vec<&str> = deep_path.split('/').collect();
+  for depth in 1..segs.len() {
+    let ns = segs[..depth].join("/");
+    let rel = segs[depth..].join("/");
+    let scoped = app.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some(ns) }).get_service::<TemplateService>().unwrap();
+    let resp = scoped.call(TemplateRequest { path: rel, props: HashMap::new() }).unwrap();
+    assert_eq!(resp.html, "<p>deep</p>");
+  }
+
+  let max_shard = root_svc.cache().read().unwrap().scoped_resolved_max_shard_len();
+  assert!(max_shard <= cap, "expected per-shard scoped entries <= {cap}, got {max_shard}");
+  assert!(max_shard > 0, "expected scoped cache to hold live entries");
+
+  // Re-invoking an evicted early namespace still succeeds cleanly by repopulating on miss.
+  let scoped0 = app.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("t0".into()) }).get_service::<TemplateService>().unwrap();
+  assert_eq!(scoped0.call(TemplateRequest { path: "page.cordis".into(), props: HashMap::new() }).unwrap().html, "<p>0</p>");
+  assert!(root_svc.cache().read().unwrap().scoped_resolved_max_shard_len() <= cap);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_reads_proceed_while_register_template_compiles_large_template() {
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use std::sync::{Arc, Barrier};
+
+  let svc = Arc::new(TemplateService::new());
+  svc.register_template("hot/Leaf.cordis", "<span>{v}</span>").unwrap();
+  svc.register_template("hot/Page.cordis", "---\nimport Leaf from \"./Leaf.cordis\";\n---\n<div><Leaf v={v} /></div>").unwrap();
+
+  // Build a large valid template (~400 KiB) so compilation takes measurable CPU time outside the write lock.
+  let mut big_src = String::with_capacity(420 * 1024);
+  big_src.push_str("<section>");
+  for i in 0..4_000 {
+    big_src.push_str(&format!("<div class=\"item\" data-i=\"{i}\">{{#if ok}}<span>{{v}}-{i}</span>{{/if}}</div>"));
+  }
+  big_src.push_str("</section>");
+
+  let start = Arc::new(Barrier::new(3));
+  let done = Arc::new(AtomicBool::new(false));
+  let path_reads = Arc::new(AtomicUsize::new(0));
+  let render_reads = Arc::new(AtomicUsize::new(0));
+
+  let s1 = Arc::clone(&svc);
+  let b1 = Arc::clone(&start);
+  let d1 = Arc::clone(&done);
+  let c1 = Arc::clone(&path_reads);
+  let t_get = std::thread::spawn(move || {
+    b1.wait();
+    while !d1.load(Ordering::Relaxed) {
+      assert!(s1.get_by_path("hot/Page.cordis").is_some());
+      c1.fetch_add(1, Ordering::Relaxed);
+    }
+  });
+
+  let s2 = Arc::clone(&svc);
+  let b2 = Arc::clone(&start);
+  let d2 = Arc::clone(&done);
+  let c2 = Arc::clone(&render_reads);
+  let t_render = std::thread::spawn(move || {
+    let p = props([("v", TemplateValue::from("ok"))]);
+    b2.wait();
+    while !d2.load(Ordering::Relaxed) {
+      assert_eq!(s2.render("hot/Page.cordis", &p).unwrap().html, "<div><span>ok</span></div>");
+      c2.fetch_add(1, Ordering::Relaxed);
+    }
+  });
+
+  start.wait();
+  let outcome = svc.register_template("pages/Big.cordis", &big_src).unwrap();
+  assert_eq!(outcome.status, CacheStatus::Compiled);
+  done.store(true, Ordering::Relaxed);
+
+  t_get.join().unwrap();
+  t_render.join().unwrap();
+
+  assert!(path_reads.load(Ordering::Relaxed) > 0, "expected get_by_path reads during compilation");
+  assert!(render_reads.load(Ordering::Relaxed) > 0, "expected render reads during compilation");
+  assert!(svc.get_by_path("pages/Big.cordis").is_some());
+
+  // Re-registering the same source hits the lock::read Unchanged fast path.
+  let unchanged = svc.register_template("pages/Big.cordis", &big_src).unwrap();
+  assert_eq!(unchanged.status, CacheStatus::Unchanged);
+  assert_eq!(svc.cache().read().unwrap().skip_count(), 1);
 }
