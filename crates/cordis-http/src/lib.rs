@@ -44,6 +44,46 @@ pub use cordis_package_wasm::wire::services::http::is_valid_http_token;
 pub fn is_valid_http_field_value(s: &str) -> bool {
   s.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
 }
+pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
+  if is_valid_http_field_value(v) {
+    return Cow::Borrowed(v);
+  }
+  Cow::Owned(v.chars().filter(|&c| !matches!(c, '\x00'..='\x08' | '\x0A'..='\x1F' | '\x7F')).collect())
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub fn bytes_to_native(data: Bytes) -> ntex::util::Bytes {
+  if data.is_empty() { ntex::util::Bytes::new() } else { ntex::util::Bytes::from(Vec::from(data)) }
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub fn native_to_bytes(b: ntex::util::Bytes) -> Bytes {
+  if b.is_empty() { Bytes::new() } else { Bytes::from_owner(b) }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CompressionEncoding {
+  Br,
+  Gzip,
+  Deflate,
+}
+impl CompressionEncoding {
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      Self::Br => "br",
+      Self::Gzip => "gzip",
+      Self::Deflate => "deflate",
+    }
+  }
+  pub fn parse(t: &str) -> Option<Self> {
+    if t.eq_ignore_ascii_case("br") {
+      Some(Self::Br)
+    } else if t.eq_ignore_ascii_case("gzip") || t.eq_ignore_ascii_case("x-gzip") {
+      Some(Self::Gzip)
+    } else if t.eq_ignore_ascii_case("deflate") {
+      Some(Self::Deflate)
+    } else {
+      None
+    }
+  }
+}
 pub fn mime_type_for_path(path: &str) -> &'static str {
   let ext = path.rsplit('.').next().unwrap_or("");
   if ext.len() > 5 || !ext.is_ascii() {
@@ -310,6 +350,73 @@ impl HttpHeaders {
   }
   pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
     self.live_entries().flat_map(|(k, vs)| vs.iter().map(move |v| (k, v.as_str())))
+  }
+  pub fn set_sanitized(&mut self, k: &str, v: &str) {
+    if is_valid_http_token(k) {
+      self.set_lower(k.to_ascii_lowercase(), sanitize_header_value(v).into_owned());
+    }
+  }
+  pub fn append_sanitized(&mut self, k: &str, v: &str) {
+    if is_valid_http_token(k) {
+      self.append_lower(k.to_ascii_lowercase(), sanitize_header_value(v).into_owned());
+    }
+  }
+  pub fn extend_from(&mut self, other: &Self) {
+    for (k, v) in other.iter() {
+      self.append_lower(k, v);
+    }
+  }
+  pub fn retain_keys(&mut self, mut keep: impl FnMut(&str) -> bool) {
+    if self.delta.is_none()
+      && let Some(map) = Arc::get_mut(&mut self.entries)
+    {
+      map.retain(|k, _| keep(k));
+      return;
+    }
+    let delta = self.delta.get_or_insert_with(Default::default);
+    delta.retain(|k, opt| {
+      if opt.is_some() && !keep(k) {
+        if self.entries.contains_key(k) {
+          *opt = None;
+          true
+        } else {
+          false
+        }
+      } else {
+        true
+      }
+    });
+    for k in self.entries.keys() {
+      if !delta.contains_key(k) && !keep(k) {
+        delta.insert(k.clone(), None);
+      }
+    }
+  }
+  pub fn get_joined(&self, k: &str) -> Option<Cow<'_, str>> {
+    match self.lookup(k)? {
+      [] => None,
+      [only] => Some(Cow::Borrowed(only.as_str())),
+      many => Some(Cow::Owned(many.join(", "))),
+    }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn from_ntex(map: &ntex::http::HeaderMap) -> Self {
+    let mut out = Self::new();
+    for (k, v) in map.iter() {
+      if let Ok(val) = v.to_str() {
+        out.append_lower(k.as_str(), val);
+      }
+    }
+    out
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn write_to_ntex(&self, out: &mut ntex::http::HeaderMap) {
+    use ntex::http::header::{HeaderName, HeaderValue};
+    for (k, v) in self.iter() {
+      if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+        out.append(name, val);
+      }
+    }
   }
 }
 
@@ -1865,11 +1972,14 @@ impl Stream for SseStream {
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-mod decompress {
-  use crate::{HttpError, HttpResponse, ResponseBody};
+pub mod codec {
+  use crate::{CompressionEncoding, HttpError, HttpResponse, ResponseBody};
   use bytes::Bytes;
-  use futures_util::stream::{self, StreamExt};
+  use futures_util::future::poll_fn;
+  use futures_util::stream::{self, Stream, StreamExt};
   use std::io::{self, Write};
+  use std::pin::Pin;
+  use std::task::Poll;
 
   #[derive(Clone, Copy)]
   struct Budget(Option<usize>, &'static str);
@@ -1929,19 +2039,19 @@ mod decompress {
     }
   }
 
-  enum Dec {
+  enum StreamDecoder {
     Gz(flate2::write::GzDecoder<LimWriter>),
     DeflateInit,
     Zlib(flate2::write::ZlibDecoder<LimWriter>),
     Raw(flate2::write::DeflateDecoder<LimWriter>),
     Br(Box<brotli::DecompressorWriter<LimWriter>>),
   }
-  impl Dec {
-    fn new(enc: &str) -> Self {
+  impl StreamDecoder {
+    fn new(enc: CompressionEncoding) -> Self {
       match enc {
-        "gzip" | "x-gzip" => Self::Gz(flate2::write::GzDecoder::new(LimWriter::default())),
-        "deflate" => Self::DeflateInit,
-        _ => Self::Br(Box::new(brotli::DecompressorWriter::new(LimWriter::default(), 4096))),
+        CompressionEncoding::Gzip => Self::Gz(flate2::write::GzDecoder::new(LimWriter::default())),
+        CompressionEncoding::Deflate => Self::DeflateInit,
+        CompressionEncoding::Br => Self::Br(Box::new(brotli::DecompressorWriter::new(LimWriter::default(), 4096))),
       }
     }
     fn map_fin(e: io::Error, b: Budget) -> HttpError {
@@ -2017,12 +2127,27 @@ mod decompress {
     }
   }
 
-  pub(super) fn wrap(mut resp: HttpResponse, encs: &[String], max_body: Option<usize>, max_ratio: Option<usize>) -> Result<HttpResponse, HttpError> {
+  pub fn decompress_bytes(enc: CompressionEncoding, data: &[u8], max_body: Option<usize>, max_ratio: Option<usize>) -> Result<Vec<u8>, HttpError> {
+    if data.is_empty() {
+      return Ok(Vec::new());
+    }
+    if max_body.is_some_and(|m| data.len() > m) {
+      return Err(HttpError::decode_error("compressed body exceeded max_body_bytes"));
+    }
+    let b = Budget::compute(max_body, max_ratio, data.len(), 0)?;
+    let mut dec = StreamDecoder::new(enc);
+    let mut out = dec.push(data, b)?;
+    out.extend_from_slice(&dec.finish(b.consume(out.len())?)?);
+    Budget::compute(max_body, max_ratio, data.len(), out.len())?;
+    Ok(out)
+  }
+
+  pub(super) fn wrap_response(mut resp: HttpResponse, encs: &[CompressionEncoding], max_body: Option<usize>, max_ratio: Option<usize>) -> Result<HttpResponse, HttpError> {
     if encs.len() > 4 {
       return Err(HttpError::decode_error("too many stacked content-encoding layers"));
     }
     let (guard, raw) = (resp.body.take_abort_guard(), resp.body.into_stream());
-    let layers: Vec<Dec> = encs.iter().rev().map(|e| Dec::new(e)).collect();
+    let layers: Vec<StreamDecoder> = encs.iter().rev().copied().map(StreamDecoder::new).collect();
     let decoded = stream::unfold((raw, Some(layers), 0usize, 0usize, false), move |(mut raw, mut ls_opt, mut comp_in, mut dec_out, mut seen)| async move {
       ls_opt.as_ref()?;
       let step: Result<Option<Bytes>, HttpError> = async {
@@ -2085,6 +2210,160 @@ mod decompress {
     }
     Ok(resp)
   }
+
+  enum StreamEncoder {
+    Gzip(flate2::write::GzEncoder<Vec<u8>>),
+    Deflate(flate2::write::ZlibEncoder<Vec<u8>>),
+    Br(Box<brotli::CompressorWriter<Vec<u8>>>),
+  }
+  impl StreamEncoder {
+    fn new(enc: CompressionEncoding) -> Self {
+      match enc {
+        CompressionEncoding::Gzip => Self::Gzip(flate2::write::GzEncoder::new(vec![], Default::default())),
+        CompressionEncoding::Deflate => Self::Deflate(flate2::write::ZlibEncoder::new(vec![], Default::default())),
+        CompressionEncoding::Br => Self::Br(Box::new(brotli::CompressorWriter::new(vec![], 4096, 4, 18))),
+      }
+    }
+    fn write_all(&mut self, d: &[u8]) -> io::Result<()> {
+      match self {
+        Self::Gzip(x) => x.write_all(d),
+        Self::Deflate(x) => x.write_all(d),
+        Self::Br(x) => x.write_all(d),
+      }
+    }
+    fn push(&mut self, d: &[u8], max_retained_cap: usize) -> io::Result<Vec<u8>> {
+      self.write_all(d)?;
+      let inner = match self {
+        Self::Gzip(x) => x.get_mut(),
+        Self::Deflate(x) => x.get_mut(),
+        Self::Br(x) => x.get_mut(),
+      };
+      if inner.is_empty() {
+        return Ok(Vec::new());
+      }
+      let out = inner.to_vec();
+      inner.clear();
+      if inner.capacity() > max_retained_cap {
+        inner.shrink_to(max_retained_cap);
+      }
+      Ok(out)
+    }
+    fn finish(self) -> io::Result<Vec<u8>> {
+      match self {
+        Self::Gzip(x) => x.finish(),
+        Self::Deflate(x) => x.finish(),
+        Self::Br(x) => Ok(x.into_inner()),
+      }
+    }
+  }
+
+  async fn maybe_offload<T: Send + 'static>(offload: bool, f: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+    if offload && let Ok(handle) = tokio::runtime::Handle::try_current() {
+      return handle.spawn_blocking(f).await.map_err(io::Error::other);
+    }
+    Ok(f())
+  }
+
+  pub fn compress_bytes(enc: CompressionEncoding, input: &[u8]) -> io::Result<Vec<u8>> {
+    let mut e = StreamEncoder::new(enc);
+    if !input.is_empty() {
+      e.write_all(input)?;
+    }
+    e.finish()
+  }
+
+  pub async fn compress_bytes_async(enc: CompressionEncoding, input: Bytes, offload_threshold: usize) -> io::Result<Bytes> {
+    let offload = input.len() >= offload_threshold;
+    maybe_offload(offload, move || compress_bytes(enc, &input)).await?.map(Bytes::from)
+  }
+
+  fn compress_batch(enc: CompressionEncoding, state: Option<StreamEncoder>, buf: &[u8], max_retained_cap: usize, finish: bool) -> (Option<StreamEncoder>, io::Result<Vec<u8>>) {
+    let mut e = state.unwrap_or_else(|| StreamEncoder::new(enc));
+    if finish {
+      if !buf.is_empty()
+        && let Err(err) = e.write_all(buf)
+      {
+        return (None, Err(err));
+      }
+      return (None, e.finish());
+    }
+    if buf.is_empty() {
+      return (Some(e), Ok(Vec::new()));
+    }
+    match e.push(buf, max_retained_cap) {
+      Ok(v) => (Some(e), Ok(v)),
+      Err(err) => (None, Err(err)),
+    }
+  }
+
+  pub fn compress_stream<E, S>(enc: CompressionEncoding, inp: S, offload_threshold: usize, map_err: fn(io::Error) -> E) -> Pin<Box<dyn Stream<Item = Result<Bytes, E>> + Send>>
+  where
+    E: Send + 'static,
+    S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+  {
+    let max_retained_cap = offload_threshold.saturating_mul(2);
+    Box::pin(stream::unfold(Some((inp, None::<StreamEncoder>, Vec::<u8>::new(), 0usize)), move |st| async move {
+      let (mut inp, mut enc_state, mut buf, mut total_in) = st?;
+      loop {
+        buf.clear();
+        let mut eof = false;
+        loop {
+          match inp.next().await {
+            Some(Ok(c)) if c.is_empty() => continue,
+            Some(Ok(c)) => {
+              buf.extend_from_slice(&c);
+              break;
+            }
+            Some(Err(err)) => return Some((Err(err), None)),
+            None => {
+              eof = true;
+              break;
+            }
+          }
+        }
+        while !eof && buf.len() < offload_threshold {
+          match poll_fn(|cx| match Pin::new(&mut inp).poll_next(cx) {
+            Poll::Ready(item) => Poll::Ready(Some(item)),
+            Poll::Pending => Poll::Ready(None),
+          })
+          .await
+          {
+            Some(Some(Ok(c))) if !c.is_empty() => buf.extend_from_slice(&c),
+            Some(Some(Ok(_))) => {}
+            Some(Some(Err(err))) => return Some((Err(err), None)),
+            Some(None) => eof = true,
+            None => break,
+          }
+        }
+        total_in = total_in.saturating_add(buf.len());
+        let res = match maybe_offload(total_in >= offload_threshold, move || {
+          let pair = compress_batch(enc, enc_state, &buf, max_retained_cap, eof);
+          (buf, pair)
+        })
+        .await
+        {
+          Ok((returned_buf, (next_state, r))) => {
+            buf = returned_buf;
+            enc_state = next_state;
+            r
+          }
+          Err(err) => return Some((Err(map_err(err)), None)),
+        };
+        if !eof {
+          buf.clear();
+          if buf.capacity() > offload_threshold.saturating_mul(4) {
+            buf.shrink_to(max_retained_cap);
+          }
+        }
+        match res {
+          Ok(v) if eof => return (!v.is_empty()).then(|| (Ok(Bytes::from(v)), None)),
+          Ok(v) if !v.is_empty() => return Some((Ok(Bytes::from(v)), Some((inp, enc_state, buf, total_in)))),
+          Ok(_) => {}
+          Err(err) => return Some((Err(map_err(err)), None)),
+        }
+      }
+    }))
+  }
 }
 
 fn maybe_decompress_response(resp: HttpResponse, max_body: Option<usize>, max_ratio: Option<usize>) -> Result<HttpResponse, HttpError> {
@@ -2102,8 +2381,14 @@ fn maybe_decompress_response(resp: HttpResponse, max_body: Option<usize>, max_ra
     let Some(ce) = resp.headers.get("content-encoding") else {
       return Ok(resp);
     };
-    let encs: Vec<String> = ce.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty() && s != "identity").collect();
-    if encs.is_empty() || !encs.iter().all(|e| matches!(e.as_str(), "gzip" | "x-gzip" | "deflate" | "br")) {
+    let mut encs = Vec::new();
+    for part in ce.split(',').map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("identity")) {
+      let Some(enc) = CompressionEncoding::parse(part) else {
+        return Ok(resp);
+      };
+      encs.push(enc);
+    }
+    if encs.is_empty() {
       return Ok(resp);
     }
     #[cfg(not(feature = "compression"))]
@@ -2114,7 +2399,7 @@ fn maybe_decompress_response(resp: HttpResponse, max_body: Option<usize>, max_ra
       Err(HttpError::decode_error(format!("compressed response ('{ce_owned}') requires the `compression` feature")))
     }
     #[cfg(feature = "compression")]
-    decompress::wrap(resp, &encs, max_body, max_ratio)
+    codec::wrap_response(resp, &encs, max_body, max_ratio)
   }
 }
 
@@ -3510,7 +3795,6 @@ mod transport_native {
   use std::thread::JoinHandle;
   use std::time::{Duration, Instant};
 
-  use bytes::Bytes;
   use futures_util::{StreamExt, future};
   use ntex::client::{Client, ClientConfig, error::ClientError};
   use ntex::codec::Decoder;
@@ -3546,12 +3830,6 @@ mod transport_native {
 
   fn net_err(m: &str, u: &str, r: impl Into<String>) -> HttpError {
     HttpError::network(m, u, r, None)
-  }
-  fn bytes_to_ntex(data: Bytes) -> NtexBytes {
-    if data.is_empty() { NtexBytes::new() } else { NtexBytes::from(Vec::from(data)) }
-  }
-  fn ntex_bytes_to_bytes(b: NtexBytes) -> Bytes {
-    if b.is_empty() { Bytes::new() } else { Bytes::from_owner(b) }
   }
   fn io_err(e: io::Error) -> NtexError<ConnectError> {
     NtexError::from(ConnectError::Io(e))
@@ -4152,10 +4430,10 @@ mod transport_native {
         async move {
           match body {
             RequestBody::Empty => req.send().await,
-            RequestBody::Bytes { data, .. } => req.send_body(bytes_to_ntex(data)).await,
+            RequestBody::Bytes { data, .. } => req.send_body(super::bytes_to_native(data)).await,
             RequestBody::Stream { .. } => {
               let s = body.take_stream().ok_or(ClientError::Timeout)?;
-              req.send_stream(s.map(|r| r.map(bytes_to_ntex).map_err(|e| io::Error::other(e.to_string())))).await
+              req.send_stream(s.map(|r| r.map(super::bytes_to_native).map_err(|e| io::Error::other(e.to_string())))).await
             }
           }
         }
@@ -4188,12 +4466,7 @@ mod transport_native {
       if resp.headers().get_all(TRANSFER_ENCODING).any(|v| !v.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("chunked"))) {
         return Err(net_err(&init.method, &url_str, "unsupported Transfer-Encoding header"));
       }
-      let mut resp_headers = HttpHeaders::new();
-      for (k, v) in resp.headers().iter() {
-        if let Ok(val) = v.to_str() {
-          resp_headers.append_lower(k.as_str(), val);
-        }
-      }
+      let resp_headers = HttpHeaders::from_ntex(resp.headers());
       let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or("").to_owned());
       if status == 101 || resp_headers.get_all("connection").iter().any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))) {
         env.pool.borrow_mut().remove(&pool_key);
@@ -4225,7 +4498,7 @@ mod transport_native {
       return;
     }
     let (tx, rx) = mpsc::channel::<Result<NtexBytes, HttpError>>(16);
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item.map(ntex_bytes_to_bytes), rx)) });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item.map(super::native_to_bytes), rx)) });
     let mut out = HttpResponse::streaming(status, status_text, stream).with_url(url_str.clone()).with_headers(resp_headers);
     out.body.set_declared_content_length(decl_len);
     if reply.send(Ok(out)).is_err() {
