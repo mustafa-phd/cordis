@@ -7,7 +7,7 @@ use cordis_package_wasm::{
   CompileOptions, ComponentOptions, DEFAULT_EPOCH_DEADLINE, DEFAULT_EPOCH_TICK_INTERVAL, OutboundHostMatcher, WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmConfigEntry, WasmConfigField,
   WasmConfigFieldType, WasmConfigSchema, WasmConfigValue, WasmEvent, WasmEventEnvelope, WasmHostError, WasmLifecycleStage, WasmLogLevel, WasmLogSink, WasmManifestLimits, WasmPluginConfig,
   WasmPluginHandle, WasmPluginHealth, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcService, WasmTrapKind, WasmTrustPolicy, WasmWasiPolicy,
-  WasmWasiStdioMode, decode_postcard, encode_postcard, encode_wasm_envelope, read_regular_file_bounded_io, sign_wasm_artifact, validate_fs_root, verify_wasm_envelope_with_digest,
+  WasmWasiStdioMode, decode_postcard, encode_postcard, encode_wasm_envelope, read_regular_file_bounded_io, sign_wasm_artifact, validate_fs_root, verify_wasm_envelope_with_digest_at,
   wasm_signature_sidecar_path,
 };
 use cordis_spec::ConfigValue;
@@ -30,13 +30,9 @@ const MAX_WASI_TOTAL_ARGS_BYTES: usize = 65536;
 async fn mount_active(
   ctx: &Context, loader: &WasmPluginLoader, name: &str, wasm: Vec<u8>, inject: Inject, manifest: Option<WasmPluginManifest>, observer: Option<WasmPluginObserver>,
 ) -> (Fiber, WasmPluginHandle) {
-  let obs = observer.unwrap_or_default();
   let c_opts = manifest.clone().map(opts_manifest).unwrap_or_default();
   let compiled = compile_bytes(loader, name, wasm, c_opts).await.unwrap();
-  let comp = loader.into_component(compiled, ComponentOptions { inject, manifest, observer: Some(obs.clone()) }).unwrap();
-  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
-  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
-  let handle = obs.latest_handle().unwrap();
+  let (fiber, handle, _) = common::mount_compiled(ctx, loader, compiled, inject, manifest, WasmPluginConfig::empty(), observer).await;
   (fiber, handle)
 }
 
@@ -902,14 +898,14 @@ async fn strict_manifest_trust_revocation_blake3_and_oversized_compile_bounds() 
   let mut rev_store = TrustStore::new().with_key(kp.public_key().clone());
   rev_store.revoke(key_id);
   let rev_env = sign_wasm_artifact(kp.secret_key(), &wasm, Some("rev".into()), None).unwrap();
-  assert!(matches!(verify_wasm_envelope_with_digest(&rev_store, digest, &rev_env, Some("rev"), None), Err(WasmHostError::RevokedKey { key_id: g }) if g == key_id));
+  assert!(matches!(verify_wasm_envelope_with_digest_at(&rev_store, digest, &rev_env, Some("rev"), None, 1_000), Err(WasmHostError::RevokedKey { key_id: g }) if g == key_id));
   let other_kp = MlDsa65Keypair::generate().unwrap();
   let other_env = sign_wasm_artifact(other_kp.secret_key(), &wasm, Some("o".into()), None).unwrap();
-  assert!(matches!(verify_wasm_envelope_with_digest(&rev_store, digest, &other_env, Some("o"), None), Err(WasmHostError::UntrustedKey { key_id: g }) if g == other_kp.public_key().key_id()));
+  assert!(matches!(verify_wasm_envelope_with_digest_at(&rev_store, digest, &other_env, Some("o"), None, 1_000), Err(WasmHostError::UntrustedKey { key_id: g }) if g == other_kp.public_key().key_id()));
   let rev_m_base = WasmPluginManifest::new("rev");
   let rev_m_sig = sign_wasm_artifact(kp.secret_key(), &wasm, Some("rev".into()), Some(&rev_m_base)).unwrap();
   let rev_m = rev_m_base.with_signature(rev_m_sig.clone());
-  assert!(matches!(verify_wasm_envelope_with_digest(&rev_store, digest, &rev_m_sig, Some("rev"), Some(&rev_m)), Err(WasmHostError::RevokedKey { key_id: g }) if g == key_id));
+  assert!(matches!(verify_wasm_envelope_with_digest_at(&rev_store, digest, &rev_m_sig, Some("rev"), Some(&rev_m), 1_000), Err(WasmHostError::RevokedKey { key_id: g }) if g == key_id));
   let rev_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(rev_store);
   assert!(matches!(compile_bytes(&rev_loader, "rev", wasm.clone(), opts_manifest(rev_m)).await.err().unwrap(), WasmHostError::RevokedKey { key_id: g } if g == key_id));
 

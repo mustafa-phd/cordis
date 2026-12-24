@@ -487,7 +487,17 @@ pub mod services {
     use core::str::Utf8Error;
     use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-    pub use cordis_ssr::{is_valid_http_field_value, is_valid_http_token};
+    /// Returns `true` if `s` is a valid non-empty RFC 9110 HTTP token (`1*tchar`).
+    #[inline]
+    pub fn is_valid_http_token(s: &str) -> bool {
+      !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
+    }
+
+    /// Returns `true` if `value` is a valid RFC 9110 HTTP field value (`*( HTAB / SP / VCHAR / obs-text )`).
+    #[inline]
+    pub fn is_valid_http_field_value(value: &str) -> bool {
+      value.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
+    }
 
     /// Returns `true` if `s` is a valid RFC 9110 HTTP header value.
     #[inline]
@@ -842,6 +852,7 @@ pub mod services {
     pub type HttpRequestBodyCloseResponse = super::http::HttpStreamCloseResponse;
   }
 
+  #[cfg(feature = "ssr")]
   pub mod ssr {
     use alloc::string::String;
     use alloc::vec::Vec;
