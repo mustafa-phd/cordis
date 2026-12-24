@@ -416,6 +416,7 @@ fn build_wasi_http_header_validation_wasm() -> Vec<u8> {
 /// Builds a WASI 0.2.0 HTTP component that sends an outbound GET request via
 /// `wasi:http/outgoing-handler@0.2.0` to `http://{authority}{path}` and forwards
 /// the upstream status & body back to `response-outparam` (or returns the WASI error code).
+#[cfg(feature = "bridge-server")]
 fn build_wasi_http_outbound_client_wasm(authority: &str, path: &str) -> Vec<u8> {
   let auth_len = authority.len();
   let path_len = path.len();

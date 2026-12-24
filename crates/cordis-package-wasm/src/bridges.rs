@@ -1000,43 +1000,22 @@ mod net {
       }
     }
 
-    struct QuotaReservation {
-      registry: Arc<Mutex<HttpStreamRegistry>>,
-      owner: Option<u64>,
-      committed: bool,
+    type HttpQuotaReservation =
+      super::super::BridgeQuotaReservation<HttpStreamRegistry, Arc<HttpStreamHandle>, fn(&mut HttpStreamRegistry) -> &mut super::super::OwnedBridgeTable<Arc<HttpStreamHandle>>>;
+
+    fn acquire_http_stream(registry: &Arc<Mutex<HttpStreamRegistry>>, owner: Option<u64>, max_streams: usize) -> Result<HttpQuotaReservation, String> {
+      super::super::BridgeQuotaReservation::acquire(registry, owner, max_streams, |g| &mut g.streams, || format!("open HTTP stream limit exceeded (max {max_streams} open streams per plugin)"))
     }
 
-    impl QuotaReservation {
-      fn acquire(registry: &Arc<Mutex<HttpStreamRegistry>>, owner: Option<u64>, max_streams: usize) -> Result<Self, String> {
-        let mut g = lock(registry);
-        if g.streams.count(owner) >= max_streams {
-          return Err(format!("open HTTP stream limit exceeded (max {max_streams} open streams per plugin)"));
-        }
-        g.streams.reserve(owner);
-        Ok(Self { registry: Arc::clone(registry), owner, committed: false })
-      }
-
-      fn commit(mut self, id: u64, handle: Arc<HttpStreamHandle>) {
-        lock(&self.registry).streams.insert_reserved(id, self.owner, handle);
-        self.committed = true;
-      }
-
-      fn commit_handle(self, next_id: &AtomicU64, caller: &WasmRpcCallerContext, timeout_ms: u64, deadline: Instant, cancel: CancelHandle, state: StreamState) -> Result<u64, String> {
-        let registry = Arc::clone(&self.registry);
-        let stream_id = next_id.fetch_add(1, Ordering::Relaxed);
-        let handle = Arc::new(HttpStreamHandle { timeout_ms, deadline, cancel: Mutex::new(Some(cancel)), state: AsyncMutex::new(state) });
-        self.commit(stream_id, handle);
-        register_stream_cleanup(caller.ctx(), &registry, stream_id)?;
-        Ok(stream_id)
-      }
-    }
-
-    impl Drop for QuotaReservation {
-      fn drop(&mut self) {
-        if !self.committed {
-          lock(&self.registry).streams.release_reservation(self.owner);
-        }
-      }
+    fn commit_http_stream(
+      reservation: HttpQuotaReservation, next_id: &AtomicU64, caller: &WasmRpcCallerContext, timeout_ms: u64, deadline: Instant, cancel: CancelHandle, state: StreamState,
+    ) -> Result<u64, String> {
+      let registry = Arc::clone(reservation.registry());
+      let stream_id = next_id.fetch_add(1, Ordering::Relaxed);
+      let handle = Arc::new(HttpStreamHandle { timeout_ms, deadline, cancel: Mutex::new(Some(cancel)), state: AsyncMutex::new(state) });
+      reservation.commit(stream_id, handle);
+      register_stream_cleanup(caller.ctx(), &registry, stream_id)?;
+      Ok(stream_id)
     }
 
     fn register_stream_cleanup(ctx: Option<&Context>, registry: &Arc<Mutex<HttpStreamRegistry>>, id: u64) -> Result<(), String> {
@@ -1122,12 +1101,13 @@ mod net {
             },
             "stream_open" (req: HttpStreamOpenRequest) => {
               let (cfg, timeout_ms, _) = prepare_buffered_request(&req.url, req.method, req.headers, req.body, req.timeout_ms, &policy, &caller)?;
-              let reservation = QuotaReservation::acquire(&registry, caller.owner_id(), caller.max_open_http_streams())?;
+              let reservation = acquire_http_stream(&registry, caller.owner_id(), caller.max_open_http_streams())?;
               let deadline = Instant::now() + Duration::from_millis(timeout_ms);
               let resp = tokio::time::timeout_at(deadline, http.request(&req.url, cfg)).await.map_err(|_| format!("HTTP stream open timed out after {timeout_ms}ms"))?.map_err(|e| e.to_string())?;
               let (status, headers, cancel_body, stream) = (resp.status, extract_response_headers(&resp), resp.body.clone(), resp.stream());
               let max_download_bytes = caller_max_bytes.saturating_mul(MAX_DOWNLOAD_PAYLOAD_MULTIPLIER).min(max_download_bytes_cap);
-              let stream_id = reservation.commit_handle(
+              let stream_id = commit_http_stream(
+                reservation,
                 &next_id,
                 &caller,
                 timeout_ms,
@@ -1166,7 +1146,7 @@ mod net {
             "stream_request_open" (req: HttpStreamRequestOpenRequest) => {
               let timeout_ms = resolve_timeout_ms(&policy, &caller, req.timeout_ms);
               let mut cfg = build_request_config(&req.url, req.method, req.headers, timeout_ms, &policy, &caller)?;
-              let reservation = QuotaReservation::acquire(&registry, caller.owner_id(), caller.max_open_http_streams())?;
+              let reservation = acquire_http_stream(&registry, caller.owner_id(), caller.max_open_http_streams())?;
               let deadline = Instant::now() + Duration::from_millis(timeout_ms);
               let max_upload_bytes = caller_max_bytes.saturating_mul(MAX_UPLOAD_PAYLOAD_MULTIPLIER).min(max_upload_bytes_cap);
               let (tx, rx) = mpsc::channel::<Result<Bytes, HttpError>>(UPLOAD_CHANNEL_CAPACITY);
@@ -1176,7 +1156,8 @@ mod net {
                 tokio::time::timeout_at(deadline, http.request(&url, cfg)).await.map_err(|_| format!("HTTP upload stream timed out after {timeout_ms}ms"))?.map_err(|e| e.to_string())
               });
               let abort_handle = response_task.abort_handle();
-              let stream_id = reservation.commit_handle(
+              let stream_id = commit_http_stream(
+                reservation,
                 &next_id,
                 &caller,
                 timeout_ms,
@@ -1196,36 +1177,14 @@ mod net {
                 return Err(format!("HTTP stream {} is not in writable upload state", req.stream_id));
               };
               let (len, limit) = (req.chunk.len(), *max_upload_bytes);
-              let Some(next_total) = bytes_written.checked_add(len).filter(|&t| t <= limit) else {
-                return fail_stream(state, &registry, req.stream_id, format!("HTTP upload stream {} exceeds maximum cumulative upload size ({limit} bytes)", req.stream_id));
-              };
-              if len > 0 {
-                match tokio::time::timeout_at(handle.deadline, tx.send(Ok(Bytes::from(req.chunk)))).await {
-                  Ok(Ok(())) => *bytes_written = next_total,
-                  Ok(Err(_)) => return fail_stream(state, &registry, req.stream_id, format!("HTTP upload stream {} closed by remote", req.stream_id)),
-                  Err(_) => return fail_stream(state, &registry, req.stream_id, format!("HTTP upload stream {} timed out after {}ms", req.stream_id, handle.timeout_ms)),
-                }
+              match super::super::send_bounded_stream_chunk(tx, bytes_written, limit, handle.deadline, len, || Bytes::from(req.chunk), "HTTP upload chunk").await? {
+                super::super::StreamWriteOutcome::Written(written) => encode_rpc_bounded(&HttpStreamWriteResponse { written }, caller_max_bytes),
+                super::super::StreamWriteOutcome::Overflow => fail_stream(state, &registry, req.stream_id, format!("HTTP upload stream {} exceeds maximum cumulative upload size ({limit} bytes)", req.stream_id)),
+                super::super::StreamWriteOutcome::Closed => fail_stream(state, &registry, req.stream_id, format!("HTTP upload stream {} closed by remote", req.stream_id)),
+                super::super::StreamWriteOutcome::Timeout => fail_stream(state, &registry, req.stream_id, format!("HTTP upload stream {} timed out after {}ms", req.stream_id, handle.timeout_ms)),
               }
-              let written = u32::try_from(len).map_err(|_| format!("HTTP upload chunk ({len} bytes) exceeds u32::MAX"))?;
-              encode_rpc_bounded(&HttpStreamWriteResponse { written }, caller_max_bytes)
             },
             "stream_finish" (req: HttpStreamFinishRequest) => {
-              struct UploadFinishGuard {
-                abort_handle: Option<tokio::task::AbortHandle>,
-                registry: Arc<Mutex<HttpStreamRegistry>>,
-                stream_id: u64,
-                armed: bool,
-              }
-              impl Drop for UploadFinishGuard {
-                fn drop(&mut self) {
-                  if self.armed {
-                    if let Some(abort) = self.abort_handle.take() {
-                      abort.abort();
-                    }
-                    close_and_remove(&self.registry, self.stream_id);
-                  }
-                }
-              }
               let handle = lock(&registry).get_owned(req.stream_id, &caller)?;
               let mut state = handle.state.lock().await;
               let task = match &mut *state {
@@ -1235,22 +1194,20 @@ mod net {
                 }
                 _ => return Err(format!("HTTP stream {} is not an active upload stream", req.stream_id)),
               };
-              let mut finish_guard = UploadFinishGuard { abort_handle: Some(task.abort_handle()), registry: Arc::clone(&registry), stream_id: req.stream_id, armed: true };
+              let mut finish_guard = super::super::TaskAbortGuard::new(task.abort_handle(), || close_and_remove(&registry, req.stream_id));
               let resp = match tokio::time::timeout_at(handle.deadline, task).await {
                 Ok(Ok(Ok(r))) => r,
                 Ok(Ok(Err(err))) => {
-                  finish_guard.armed = false;
+                  finish_guard.disarm();
                   return fail_stream(state, &registry, req.stream_id, err);
                 }
                 Ok(Err(join_err)) => {
-                  finish_guard.armed = false;
+                  finish_guard.disarm();
                   return fail_stream(state, &registry, req.stream_id, format!("HTTP upload task failed: {join_err}"));
                 }
                 Err(_) => {
-                  if let Some(abort) = finish_guard.abort_handle.take() {
-                    abort.abort();
-                  }
-                  finish_guard.armed = false;
+                  finish_guard.abort_now();
+                  finish_guard.disarm();
                   return fail_stream(state, &registry, req.stream_id, format!("HTTP upload stream {} timed out after {}ms", req.stream_id, handle.timeout_ms));
                 }
               };
@@ -1273,12 +1230,12 @@ mod net {
                 }
                 drop(stream);
                 *state = StreamState::Closed;
-                finish_guard.armed = false;
+                finish_guard.disarm();
                 return Err(format!("HTTP stream {} was closed while finishing", req.stream_id));
               }
               *state = StreamState::Download { stream, pending: Vec::new(), pending_offset: 0, bytes_read: 0, max_download_bytes };
               let encoded = encode_rpc_bounded(&HttpStreamOpenResponse { stream_id: req.stream_id, status, headers }, caller_max_bytes)?;
-              finish_guard.armed = false;
+              finish_guard.disarm();
               Ok(encoded)
             },
           }
@@ -1539,6 +1496,112 @@ fn remove_owned_entry<S, T>(
   }
 }
 
+const MAX_DURATION_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1_000;
+
+fn postcard_varint_len(mut n: usize) -> usize {
+  let mut len = 1;
+  while n >= 0x80 {
+    n >>= 7;
+    len += 1;
+  }
+  len
+}
+
+struct BridgeQuotaReservation<S, T, A: Fn(&mut S) -> &mut OwnedBridgeTable<T>> {
+  registry: Arc<std::sync::Mutex<S>>,
+  owner: Option<u64>,
+  access: A,
+  committed: bool,
+  _marker: std::marker::PhantomData<T>,
+}
+
+impl<S, T, A: Fn(&mut S) -> &mut OwnedBridgeTable<T>> BridgeQuotaReservation<S, T, A> {
+  fn acquire(registry: &Arc<std::sync::Mutex<S>>, owner: Option<u64>, max_open: usize, access: A, err_msg: impl FnOnce() -> String) -> Result<Self, String> {
+    let mut g = cordis_core::lock::lock(registry);
+    let table = access(&mut g);
+    if table.count(owner) >= max_open {
+      return Err(err_msg());
+    }
+    table.reserve(owner);
+    Ok(Self { registry: Arc::clone(registry), owner, access, committed: false, _marker: std::marker::PhantomData })
+  }
+
+  #[cfg(feature = "bridge-http")]
+  fn registry(&self) -> &Arc<std::sync::Mutex<S>> {
+    &self.registry
+  }
+
+  fn commit(mut self, id: u64, value: T) {
+    (self.access)(&mut cordis_core::lock::lock(&self.registry)).insert_reserved(id, self.owner, value);
+    self.committed = true;
+  }
+}
+
+impl<S, T, A: Fn(&mut S) -> &mut OwnedBridgeTable<T>> Drop for BridgeQuotaReservation<S, T, A> {
+  fn drop(&mut self) {
+    if !self.committed {
+      (self.access)(&mut cordis_core::lock::lock(&self.registry)).release_reservation(self.owner);
+    }
+  }
+}
+
+struct TaskAbortGuard<F: FnOnce()> {
+  abort_handle: Option<tokio::task::AbortHandle>,
+  on_drop: Option<F>,
+}
+
+impl<F: FnOnce()> TaskAbortGuard<F> {
+  fn new(abort_handle: tokio::task::AbortHandle, on_drop: F) -> Self {
+    Self { abort_handle: Some(abort_handle), on_drop: Some(on_drop) }
+  }
+
+  #[cfg(feature = "bridge-http")]
+  fn abort_now(&mut self) {
+    if let Some(abort) = self.abort_handle.take() {
+      abort.abort();
+    }
+  }
+
+  fn disarm(&mut self) {
+    self.abort_handle = None;
+    self.on_drop = None;
+  }
+}
+
+impl<F: FnOnce()> Drop for TaskAbortGuard<F> {
+  fn drop(&mut self) {
+    if let Some(abort) = self.abort_handle.take() {
+      abort.abort();
+    }
+    if let Some(on_drop) = self.on_drop.take() {
+      on_drop();
+    }
+  }
+}
+
+enum StreamWriteOutcome {
+  Written(u32),
+  Overflow,
+  Closed,
+  Timeout,
+}
+
+async fn send_bounded_stream_chunk<Item, Err>(
+  tx: &tokio::sync::mpsc::Sender<Result<Item, Err>>, bytes_written: &mut usize, max_total_bytes: usize, deadline: tokio::time::Instant, len: usize, make_item: impl FnOnce() -> Item, err_prefix: &str,
+) -> Result<StreamWriteOutcome, String> {
+  let Some(next_total) = bytes_written.checked_add(len).filter(|&t| t <= max_total_bytes) else {
+    return Ok(StreamWriteOutcome::Overflow);
+  };
+  if len > 0 {
+    match tokio::time::timeout_at(deadline, tx.send(Ok(make_item()))).await {
+      Ok(Ok(())) => *bytes_written = next_total,
+      Ok(Err(_)) => return Ok(StreamWriteOutcome::Closed),
+      Err(_) => return Ok(StreamWriteOutcome::Timeout),
+    }
+  }
+  u32::try_from(len).map(StreamWriteOutcome::Written).map_err(|_| format!("{err_prefix} ({len} bytes) exceeds u32::MAX"))
+}
+
 pub fn logger_rpc_service_with_sink<F>(sink: F) -> WasmRpcService
 where
   F: Fn(LogRpcRequest) + Send + Sync + 'static,
@@ -1664,7 +1727,6 @@ pub mod kv {
   use std::sync::{Arc, RwLock};
   use std::time::{Duration, Instant};
 
-  const MAX_TTL_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1_000;
   const EXPIRY_HEAP_COMPACT_MIN: usize = 64;
 
   pub const DEFAULT_MAX_KEYS_PER_STORE: usize = 10_000;
@@ -1832,12 +1894,12 @@ pub mod kv {
       let Some(ms) = ttl_ms else {
         return Ok(None);
       };
-      if ms > MAX_TTL_MS {
-        return Err(format!("kv ttl_ms ({ms}) exceeds maximum allowed ({MAX_TTL_MS}ms)"));
+      if ms > super::MAX_DURATION_MS {
+        return Err(format!("kv ttl_ms ({ms}) exceeds maximum allowed ({}ms)", super::MAX_DURATION_MS));
       }
       let offset_ms = self.clock_offset_ms.load(Ordering::Acquire);
-      let _ = offset_ms.checked_add(ms).ok_or_else(|| format!("kv ttl_ms ({ms}) exceeds maximum allowed ({MAX_TTL_MS}ms): store clock overflow"))?;
-      now.checked_add(Duration::from_millis(ms)).map(Some).ok_or_else(|| format!("kv ttl_ms ({ms}) exceeds maximum allowed ({MAX_TTL_MS}ms): store clock overflow"))
+      let _ = offset_ms.checked_add(ms).ok_or_else(|| format!("kv ttl_ms ({ms}) exceeds maximum allowed ({}ms): store clock overflow", super::MAX_DURATION_MS))?;
+      now.checked_add(Duration::from_millis(ms)).map(Some).ok_or_else(|| format!("kv ttl_ms ({ms}) exceeds maximum allowed ({}ms): store clock overflow", super::MAX_DURATION_MS))
     }
 
     fn apply_purged(&self, removed_keys: usize, removed_bytes: usize) {
@@ -2157,19 +2219,10 @@ pub mod kv {
       }
     }
 
-    fn postcard_varint_len(mut n: usize) -> usize {
-      let mut len = 1;
-      while n >= 0x80 {
-        n >>= 7;
-        len += 1;
-      }
-      len
-    }
-
     fn scan_keys_inner(&self, store: &str, prefix: Option<&str>, cursor: Option<&str>, limit: Option<u32>, max_bytes: Option<usize>, paginated: bool) -> Result<KvListKeysPageResponse, String> {
       let op = if paginated { "list_keys_page" } else { "list_keys" };
       let encoded_size = |count: usize, keys_bytes: usize, cursor_frame: Option<usize>| -> Option<usize> {
-        Self::postcard_varint_len(count).checked_add(keys_bytes)?.checked_add(usize::from(paginated))?.checked_add(cursor_frame.unwrap_or(0))
+        super::postcard_varint_len(count).checked_add(keys_bytes)?.checked_add(usize::from(paginated))?.checked_add(cursor_frame.unwrap_or(0))
       };
       let empty_encoded = encoded_size(0, 0, None).unwrap_or(usize::MAX);
       if let Some(cap) = max_bytes
@@ -2208,7 +2261,7 @@ pub mod kv {
           continue;
         }
         if let Some(cap) = max_bytes {
-          let key_frame = Self::postcard_varint_len(k.len()).checked_add(k.len()).ok_or_else(|| format!("kv {op} payload exceeds maximum allowed ({cap} bytes)"))?;
+          let key_frame = super::postcard_varint_len(k.len()).checked_add(k.len()).ok_or_else(|| format!("kv {op} payload exceeds maximum allowed ({cap} bytes)"))?;
           let next_kb = keys_encoded_bytes.checked_add(key_frame);
           if !paginated {
             let total = next_kb.and_then(|kb| encoded_size(keys.len() + 1, kb, None)).ok_or_else(|| format!("kv {op} payload exceeds maximum allowed ({cap} bytes)"))?;
@@ -2326,7 +2379,7 @@ pub mod kv {
 
     pub fn get_many_bounded(&self, store: &str, keys: &[String], max_bytes: usize) -> Result<Vec<Option<Arc<[u8]>>>, String> {
       self.check_batch_len("get_many", keys.len())?;
-      let min_encoded = Self::postcard_varint_len(keys.len()).checked_add(keys.len());
+      let min_encoded = super::postcard_varint_len(keys.len()).checked_add(keys.len());
       if min_encoded.is_none_or(|n| n > max_bytes) {
         return Err(format!("kv get_many payload exceeds maximum allowed ({max_bytes} bytes)"));
       }
@@ -2338,12 +2391,12 @@ pub mod kv {
         return Ok(vec![None; keys.len()]);
       };
       let g = read(&bucket);
-      let mut total_encoded = Self::postcard_varint_len(keys.len());
+      let mut total_encoded = super::postcard_varint_len(keys.len());
       let mut values = Vec::with_capacity(keys.len());
       for key in keys {
         let entry = g.entries.get(key.as_str()).filter(|e| e.expires_at.is_none_or(|t| t > now));
         let item_bytes = match entry {
-          Some(e) => 1usize.checked_add(Self::postcard_varint_len(e.value.len())).and_then(|n| n.checked_add(e.value.len())),
+          Some(e) => 1usize.checked_add(super::postcard_varint_len(e.value.len())).and_then(|n| n.checked_add(e.value.len())),
           None => Some(1),
         };
         let next_total = item_bytes.and_then(|b| total_encoded.checked_add(b));
@@ -2582,41 +2635,16 @@ pub mod fs {
   const MAX_FS_WRITE_STREAM_MULTIPLIER: usize = 64;
   const DEFAULT_FS_WRITE_STREAM_TIMEOUT_MS: u64 = 30_000;
 
-  fn postcard_varint_len(mut n: usize) -> usize {
-    let mut len = 1;
-    while n >= 0x80 {
-      n >>= 7;
-      len += 1;
-    }
-    len
-  }
-
   fn max_range_data_bytes(max_bytes: usize) -> usize {
     // FsReadFileRangeResponse encodes as: varint(data.len()) + data + 1-byte eof bool.
     if max_bytes <= 2 {
       return 0;
     }
     let mut cap = max_bytes - 2;
-    while postcard_varint_len(cap).saturating_add(cap).saturating_add(1) > max_bytes {
+    while super::postcard_varint_len(cap).saturating_add(cap).saturating_add(1) > max_bytes {
       cap = cap.saturating_sub(1);
     }
     cap
-  }
-
-  struct FsTaskAbortGuard(Option<tokio::task::AbortHandle>);
-
-  impl FsTaskAbortGuard {
-    fn disarm(&mut self) {
-      self.0 = None;
-    }
-  }
-
-  impl Drop for FsTaskAbortGuard {
-    fn drop(&mut self) {
-      if let Some(abort) = self.0.take() {
-        abort.abort();
-      }
-    }
   }
 
   struct FsWriteStreamState {
@@ -2657,43 +2685,6 @@ pub mod fs {
   #[derive(Default)]
   struct FsWriteStreamRegistry {
     streams: super::OwnedBridgeTable<Arc<FsWriteStreamHandle>>,
-  }
-
-  struct FsWriteStreamReservation {
-    registry: Arc<Mutex<FsWriteStreamRegistry>>,
-    owner: Option<u64>,
-    active: bool,
-  }
-
-  impl FsWriteStreamReservation {
-    fn acquire(registry: &Arc<Mutex<FsWriteStreamRegistry>>, owner: Option<u64>, max_open: usize) -> Result<Self, String> {
-      let mut g = lock(registry);
-      if g.streams.count(owner) >= max_open {
-        return Err(format!("open fs write stream limit exceeded (max {max_open})"));
-      }
-      g.streams.reserve(owner);
-      drop(g);
-      Ok(Self { registry: Arc::clone(registry), owner, active: true })
-    }
-
-    fn commit(mut self, next_id: &AtomicU64, caller: &crate::WasmRpcCallerContext, handle: Arc<FsWriteStreamHandle>) -> Result<u64, String> {
-      let id = next_id.fetch_add(1, Ordering::Relaxed);
-      lock(&self.registry).streams.insert_reserved(id, self.owner, Arc::clone(&handle));
-      self.active = false;
-      if let Err(err) = super::register_bridge_cleanup(caller.ctx(), &self.registry, id, "fs:write-stream", "fs write stream", |g| &mut g.streams, |g, id| g.streams.remove(id), |h| h.cancel()) {
-        handle.cancel();
-        return Err(err);
-      }
-      Ok(id)
-    }
-  }
-
-  impl Drop for FsWriteStreamReservation {
-    fn drop(&mut self) {
-      if self.active {
-        lock(&self.registry).streams.release_reservation(self.owner);
-      }
-    }
   }
 
   fn fail_write_stream<T>(
@@ -3107,7 +3098,9 @@ pub mod fs {
           },
           "write_stream_open" (req: FsWriteStreamOpenRequest) => {
             let max_open = caller.max_open_http_streams().clamp(1, DEFAULT_MAX_OPEN_FS_WRITE_STREAMS);
-            let reservation = FsWriteStreamReservation::acquire(&write_streams, caller.owner_id(), max_open)?;
+            let reservation = super::BridgeQuotaReservation::acquire(&write_streams, caller.owner_id(), max_open, |g: &mut FsWriteStreamRegistry| &mut g.streams, || {
+              format!("open fs write stream limit exceeded (max {max_open})")
+            })?;
             let url = scope.resolve_canonical_for_write(&req.path).await?;
             let max_total_bytes = max_bytes.saturating_mul(MAX_FS_WRITE_STREAM_MULTIPLIER);
             let (tx, rx) = mpsc::channel::<FsResult<Vec<u8>>>(FS_WRITE_CHANNEL_CAPACITY);
@@ -3145,7 +3138,14 @@ pub mod fs {
               timeout_ms,
               finished,
             });
-            let stream_id = reservation.commit(&next_stream_id, &caller, handle)?;
+            let stream_id = next_stream_id.fetch_add(1, Ordering::Relaxed);
+            reservation.commit(stream_id, Arc::clone(&handle));
+            if let Err(err) =
+              super::register_bridge_cleanup(caller.ctx(), &write_streams, stream_id, "fs:write-stream", "fs write stream", |g| &mut g.streams, |g, id| g.streams.remove(id), |h| h.cancel())
+            {
+              handle.cancel();
+              return Err(err);
+            }
             encode_rpc_bounded(&FsWriteStreamOpenResponse { stream_id }, max_bytes)
           },
           "write_stream_chunk" (req: FsWriteStreamChunkRequest) => {
@@ -3155,22 +3155,17 @@ pub mod fs {
             let handle = lock(&write_streams).streams.get_owned(req.stream_id, &caller, "fs write stream")?;
             let len = req.chunk.len();
             let mut state = handle.state.lock().await;
-            let Some(next_total) = state.bytes_written.checked_add(len).filter(|&t| t <= state.max_total_bytes) else {
-              let limit = state.max_total_bytes;
-              return fail_write_stream(state, &write_streams, &handle, req.stream_id, format!("fs write stream {} exceeds maximum cumulative write size ({limit} bytes)", req.stream_id));
-            };
-            let Some(tx) = state.tx.as_ref() else {
+            let limit = state.max_total_bytes;
+            let s = &mut *state;
+            let Some(tx) = s.tx.as_ref() else {
               return Err(format!("fs write stream {} is already closed", req.stream_id));
             };
-            if len > 0 {
-              match tokio::time::timeout_at(handle.deadline, tx.send(Ok(req.chunk))).await {
-                Ok(Ok(())) => state.bytes_written = next_total,
-                Ok(Err(_)) => return fail_write_stream(state, &write_streams, &handle, req.stream_id, format!("fs write stream {} writer closed unexpectedly", req.stream_id)),
-                Err(_) => return fail_write_stream(state, &write_streams, &handle, req.stream_id, format!("fs write stream {} timed out after {}ms", req.stream_id, handle.timeout_ms)),
-              }
+            match super::send_bounded_stream_chunk(tx, &mut s.bytes_written, limit, handle.deadline, len, || req.chunk, "write stream chunk").await? {
+              super::StreamWriteOutcome::Written(written) => encode_rpc_bounded(&FsWriteStreamChunkResponse { written }, max_bytes),
+              super::StreamWriteOutcome::Overflow => fail_write_stream(state, &write_streams, &handle, req.stream_id, format!("fs write stream {} exceeds maximum cumulative write size ({limit} bytes)", req.stream_id)),
+              super::StreamWriteOutcome::Closed => fail_write_stream(state, &write_streams, &handle, req.stream_id, format!("fs write stream {} writer closed unexpectedly", req.stream_id)),
+              super::StreamWriteOutcome::Timeout => fail_write_stream(state, &write_streams, &handle, req.stream_id, format!("fs write stream {} timed out after {}ms", req.stream_id, handle.timeout_ms)),
             }
-            let written = u32::try_from(len).map_err(|_| format!("write stream chunk ({len} bytes) exceeds u32::MAX"))?;
-            encode_rpc_bounded(&FsWriteStreamChunkResponse { written }, max_bytes)
           },
           "write_stream_finish" (req: FsWriteStreamFinishRequest) -> {
             let mut handle = None;
@@ -3182,7 +3177,7 @@ pub mod fs {
             drop(state.tx.take());
             let task = state.task.take().ok_or_else(|| format!("fs write stream {} already finished", req.stream_id))?;
             drop(state);
-            let mut abort_guard = FsTaskAbortGuard(Some(task.abort_handle()));
+            let mut abort_guard = super::TaskAbortGuard::new(task.abort_handle(), || {});
             let res = tokio::time::timeout_at(handle.deadline, task)
               .await
               .map_err(|_| format!("fs write stream {} finish timed out after {}ms", req.stream_id, handle.timeout_ms))?
@@ -3200,7 +3195,7 @@ pub mod fs {
               let task = state.task.take();
               drop(state);
               if let Some(task) = task {
-                let mut abort_guard = FsTaskAbortGuard(Some(task.abort_handle()));
+                let mut abort_guard = super::TaskAbortGuard::new(task.abort_handle(), || {});
                 if tokio::time::timeout_at(handle.deadline, task).await.is_ok() {
                   abort_guard.disarm();
                 }
@@ -3279,7 +3274,6 @@ pub mod timer {
   use std::time::{Duration, Instant};
 
   const ANON_CRON_PREFIX: &str = "__anon_cron_";
-  const MAX_TIMER_DELAY_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1_000;
 
   fn is_reserved_name_for_caller(caller: &WasmRpcCallerContext, name: &str) -> bool {
     !caller.is_host() && name.starts_with(ANON_CRON_PREFIX)
@@ -3346,8 +3340,8 @@ pub mod timer {
       return Err(format!("timer delay {delay_ms}ms is below minimum allowed {min_ms}ms"));
     }
     let delay = Duration::from_millis(delay_ms);
-    if delay_ms > MAX_TIMER_DELAY_MS || Instant::now().checked_add(delay).is_none() {
-      return Err(format!("timer delay {delay_ms}ms exceeds maximum allowed {MAX_TIMER_DELAY_MS}ms"));
+    if delay_ms > super::MAX_DURATION_MS || Instant::now().checked_add(delay).is_none() {
+      return Err(format!("timer delay {delay_ms}ms exceeds maximum allowed {}ms", super::MAX_DURATION_MS));
     }
     Ok(delay)
   }
@@ -3685,10 +3679,6 @@ pub mod ssr {
     }
   }
 
-  fn head_element_bytes(el: &SsrHeadElement) -> usize {
-    el.byte_len()
-  }
-
   fn has_control_chars(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7f)
   }
@@ -3968,7 +3958,7 @@ pub mod ssr {
                 if out.len() >= max_elements {
                   break 'outer;
                 }
-                let next_bytes = total_bytes.saturating_add(head_element_bytes(&el));
+                let next_bytes = total_bytes.saturating_add(el.byte_len());
                 if next_bytes > max_bytes {
                   break 'outer;
                 }
@@ -4025,11 +4015,6 @@ pub mod ssr {
 
   #[cfg(feature = "bridge-template")]
   const TEMPLATE_RENDER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-  #[cfg(feature = "bridge-template")]
-  fn redact_template_err(err: cordis_template::TemplateError) -> &'static str {
-    err.redacted_message()
-  }
 
   #[cfg(feature = "bridge-template")]
   fn redact_props_decode_err(err: cordis_integrity::codec::PostcardDecodeError) -> &'static str {
@@ -4117,7 +4102,7 @@ pub mod ssr {
                   self.0.store(true, Ordering::Release);
                 }
               }
-              let permit = svc.acquire_render_permit().await.map_err(|e| redact_template_err(e).to_owned())?;
+              let permit = svc.acquire_render_permit().await.map_err(|e| e.redacted_message().to_owned())?;
               let cancel = Arc::new(AtomicBool::new(false));
               let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
               let html = tokio::time::timeout(
@@ -4131,7 +4116,7 @@ pub mod ssr {
                   };
                   cordis_template::TemplateService::call_with_cancel(&svc, cordis_template::TemplateRequest { path: req.template_id, props }, Arc::clone(&cancel))
                     .map(|resp| resp.html)
-                    .map_err(|e| redact_template_err(e).to_owned())
+                    .map_err(|e| e.redacted_message().to_owned())
                 }),
               )
               .await

@@ -12,12 +12,10 @@ default = ["runtime", "std"]
 std = ["cordis-package-wasm/std"]
 runtime = ["std", "dep:wit-bindgen"]
 ssr = ["cordis-package-wasm/ssr"]
-json = ["cordis-package-wasm/json", "dep:serde_json"]
 
 [dependencies]
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
 serde = { workspace = true }
-serde_json = { workspace = true, default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 cordis-ssr = { path = "../cordis-ssr", default-features = false, features = ["json"] }

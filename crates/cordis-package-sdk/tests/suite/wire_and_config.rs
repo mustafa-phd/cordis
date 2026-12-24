@@ -4,8 +4,8 @@ use std::path::Path;
 
 use cordis_package_sdk::codec::{GuestError, INITIAL_ENCODE_CAPACITY, decode, decode_bounded, encode, encode_bounded, encode_into_bounded};
 use cordis_package_sdk::fs::{
-  DirEntry, EntryType, ReadDirResponse, ReadFileRangeRequest, ReadFileRangeResponse, ReadFileRequest, ReadFileResponse, Stats, WatchEvent, WatchEventKind, WriteFileRequest, WriteStreamAbortRequest,
-  WriteStreamAbortResponse, WriteStreamChunkRequest, WriteStreamChunkResponse, WriteStreamFinishRequest, WriteStreamOpenRequest, WriteStreamOpenResponse,
+  DirEntry, EntryType, ReadDirResponse, ReadFileRangeRequest, ReadFileRangeResponse, ReadFileRequest, ReadFileResponse, Stats, WriteFileRequest, WriteStreamAbortRequest, WriteStreamAbortResponse,
+  WriteStreamChunkRequest, WriteStreamChunkResponse, WriteStreamFinishRequest, WriteStreamOpenRequest, WriteStreamOpenResponse,
 };
 use cordis_package_sdk::services::env::{EnvGetRequest, EnvGetResponse};
 use cordis_package_sdk::services::http::{
@@ -22,8 +22,8 @@ use cordis_package_sdk::services::server::{HttpRequestEnvelope, HttpResponseEnve
 use cordis_package_sdk::services::ssr::{DEFAULT_MAX_JSON_DEPTH, FragmentBody, FragmentRequest, FragmentResponse, HeadElement, HtmlNode, TemplateValue};
 use cordis_package_sdk::services::timer::{ConflictPolicy, NamedTimerKind, ScheduleNamedTimerRequest};
 use cordis_package_sdk::{
-  ConfigFieldSchema, ConfigFieldType, ConfigSchema, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, MAX_WIRE_PAYLOAD_BYTES, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER,
-  SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, Serialize, WireConfigValue,
+  ConfigFieldSchema, ConfigFieldType, ConfigSchema, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR,
+  SERVICE_TIMER, SERVICE_VARIABLES, Serialize, WireConfigValue,
 };
 use serde::de::DeserializeOwned;
 
@@ -40,7 +40,6 @@ fn assert_rt<T: Serialize + DeserializeOwned + PartialEq + Debug>(val: &T) {
 
 #[test]
 fn codec_bounds_presizing_and_service_constants() {
-  assert_eq!(DEFAULT_MAX_WIRE_PAYLOAD_BYTES, MAX_WIRE_PAYLOAD_BYTES);
   assert_eq!(
     [SERVICE_FS, SERVICE_HTTP, SERVICE_TIMER, SERVICE_LOGGER, SERVICE_ENV, SERVICE_SERVER, SERVICE_SSR, SERVICE_KV, SERVICE_VARIABLES],
     ["fs", "http", "timer", "logger", "env", "server", "ssr", "kv", "variables"]
@@ -226,19 +225,6 @@ fn http_builders_envelopes_headers_and_bounds() {
   assert_eq!(HttpStreamRouteResponse::new(206, 9).status(202).eof(true).status, 202);
   assert!(HttpStreamRouteResponse::ok(1).header("x-bad", "val\r\ninjected").validate_headers().is_err());
 
-  #[cfg(feature = "json")]
-  {
-    use cordis_package_sdk::services::http::JSON_CONTENT_TYPE;
-    let j_req = HttpRequest::post("https://api.example.com/json").header("Content-Type", "text/plain").body_json(&payload).unwrap();
-    assert_eq!(j_req.headers, vec![("content-type".into(), JSON_CONTENT_TYPE.into())]);
-    let j_resp = HttpResponse { status: 200, headers: vec![("content-type".into(), JSON_CONTENT_TYPE.into())], body: j_req.body.clone() };
-    assert_eq!(j_resp.json::<SamplePayload>().unwrap(), payload);
-    assert!(HttpResponse { status: 200, headers: Vec::new(), body: b"{bad".to_vec() }.json::<SamplePayload>().is_err());
-    assert_eq!(HttpRequestEnvelope { body: j_req.body, ..env_req }.json::<SamplePayload>().unwrap(), payload);
-    let j_env = HttpResponseEnvelope::ok_json(&payload).unwrap();
-    assert_eq!(serde_json::from_slice::<SamplePayload>(&j_env.body).unwrap(), payload);
-  }
-
   #[cfg(feature = "runtime")]
   {
     use cordis_package_sdk::HttpResponseStream;
@@ -255,7 +241,6 @@ fn wire_dtos_log_levels_and_ssr_head_elements_round_trip() {
   // FS + range + write-stream DTOs.
   assert_rt(&Stats { entry_type: EntryType::File, size: 128, mtime_ms: 1_700_000_000_000, mode: Some(0o644), ino: Some(7), dev: Some(1), version: Some("v1".into()) });
   assert_rt(&ReadDirResponse { entries: vec![DirEntry { name: "a.txt".into(), entry_type: EntryType::File }] });
-  assert_rt(&WatchEvent { path: "/data/a.txt".into(), kind: WatchEventKind::Modify });
   assert_rt(&ReadFileRequest { path: "/data/a.txt".into() });
   assert_rt(&ReadFileResponse { data: b"hello".to_vec() });
   assert_rt(&WriteFileRequest { path: "/data/b.txt".into(), data: b"world".to_vec() });
