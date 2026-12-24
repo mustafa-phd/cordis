@@ -2038,3 +2038,87 @@ fn eight_thread_event_emit_and_listener_churn_concurrency() {
   assert_eq!(child_hits.load(Ordering::Relaxed), expected);
   assert_eq!(sib_hits.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test]
+async fn deferred_task_draining_under_concurrent_spawn_never_strands_work() {
+  const PRODUCERS: usize = 4;
+  const PER_PRODUCER: usize = 150;
+  const TOTAL: usize = PRODUCERS * PER_PRODUCER;
+
+  let root = Context::new();
+  let applied = Arc::new(AtomicUsize::new(0));
+  let finished_producers = Arc::new(AtomicUsize::new(0));
+  let start = Arc::new(Barrier::new(PRODUCERS + 1));
+
+  // Spawn non-Tokio OS threads so `spawn_driver` takes the deferred-queue path
+  // concurrently with the Tokio runtime draining deferred work via `tick()`.
+  let mut producers = Vec::with_capacity(PRODUCERS);
+  for _ in 0..PRODUCERS {
+    let (r, applied, finished, start) = (root.clone(), Arc::clone(&applied), Arc::clone(&finished_producers), Arc::clone(&start));
+    producers.push(thread::spawn(move || {
+      start.wait();
+      let mut fibers = Vec::with_capacity(PER_PRODUCER);
+      for _ in 0..PER_PRODUCER {
+        let applied = Arc::clone(&applied);
+        let fiber = r
+          .use_component(Component::new(move |_| {
+            applied.fetch_add(1, Ordering::Relaxed);
+            Ok(EffectOutput::None)
+          }))
+          .unwrap();
+        fibers.push(fiber);
+      }
+      finished.fetch_add(1, Ordering::Release);
+      fibers
+    }));
+  }
+
+  start.wait();
+  while finished_producers.load(Ordering::Acquire) < PRODUCERS {
+    root.tick().await;
+  }
+
+  let mut all_fibers = Vec::with_capacity(TOTAL);
+  for handle in producers {
+    all_fibers.extend(handle.join().unwrap());
+  }
+
+  // If any deferred push lost its `has_deferred` wakeup flag, `flush()` would hang
+  // because `active > 0` while `has_deferred == false`.
+  tokio::time::timeout(Duration::from_secs(5), root.flush()).await.expect("deferred tasks must not be stranded after concurrent drain_deferred");
+  assert_eq!(applied.load(Ordering::Acquire), TOTAL);
+  for fiber in &all_fibers {
+    assert_eq!(fiber.state(), FiberState::Active);
+  }
+}
+
+#[tokio::test]
+async fn fiber_signal_read_fast_path_is_consistent_under_concurrency() {
+  let root = Context::new();
+  let fiber = root.use_component(noop_component("signal-fast-path")).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+  let bar = Arc::new(Barrier::new(4));
+  let mut handles = Vec::new();
+  for _ in 0..4 {
+    let (f, b) = (fiber.clone(), Arc::clone(&bar));
+    handles.push(thread::spawn(move || {
+      b.wait();
+      let first = f.signal();
+      assert!(!first.is_aborted());
+      for _ in 0..100 {
+        assert!(f.signal().ptr_eq(&first));
+      }
+      first
+    }));
+  }
+
+  let signals: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+  for sig in &signals[1..] {
+    assert!(sig.ptr_eq(&signals[0]));
+  }
+
+  fiber.dispose().await.unwrap();
+  assert!(signals[0].is_aborted());
+  assert!(fiber.signal().is_aborted());
+}
