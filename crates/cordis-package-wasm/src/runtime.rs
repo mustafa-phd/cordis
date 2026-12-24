@@ -638,10 +638,55 @@ impl WasmCapabilitySet {
     &self.allowed_outbound_hosts
   }
 
+  pub fn is_empty(&self) -> bool {
+    self.allowed_inject.is_empty()
+      && self.allowed_events.is_empty()
+      && self.allowed_outbound_hosts.is_empty()
+      && self.allowed_env.is_empty()
+      && self.allowed_kv_stores.is_empty()
+      && self.allowed_variables.is_empty()
+      && self.allowed_provides.is_empty()
+  }
+
+  pub fn merge(&self, other: &Self) -> Self {
+    fn union(a: &Arc<HashSet<String>>, b: &Arc<HashSet<String>>) -> Arc<HashSet<String>> {
+      if a.is_empty() {
+        return Arc::clone(b);
+      }
+      if b.is_empty() || Arc::ptr_eq(a, b) {
+        return Arc::clone(a);
+      }
+      let mut out = (**a).clone();
+      out.extend(b.iter().cloned());
+      Arc::new(out)
+    }
+    let allowed_outbound_hosts = if self.allowed_outbound_hosts.is_empty() {
+      Arc::clone(&other.allowed_outbound_hosts)
+    } else if other.allowed_outbound_hosts.is_empty() || Arc::ptr_eq(&self.allowed_outbound_hosts, &other.allowed_outbound_hosts) {
+      Arc::clone(&self.allowed_outbound_hosts)
+    } else {
+      let mut merged = (*self.allowed_outbound_hosts).clone();
+      merged.merge((*other.allowed_outbound_hosts).clone());
+      Arc::new(merged)
+    };
+    Self {
+      allowed_inject: union(&self.allowed_inject, &other.allowed_inject),
+      allowed_events: union(&self.allowed_events, &other.allowed_events),
+      allowed_outbound_hosts,
+      allowed_env: union(&self.allowed_env, &other.allowed_env),
+      allowed_kv_stores: union(&self.allowed_kv_stores, &other.allowed_kv_stores),
+      allowed_variables: union(&self.allowed_variables, &other.allowed_variables),
+      allowed_provides: union(&self.allowed_provides, &other.allowed_provides),
+    }
+  }
+
   pub fn clamp_to(&self, ceiling: &Self) -> Self {
     fn intersect(a: &Arc<HashSet<String>>, b: &Arc<HashSet<String>>) -> Arc<HashSet<String>> {
       if a.is_empty() || b.is_empty() {
         return Arc::new(HashSet::new());
+      }
+      if Arc::ptr_eq(a, b) {
+        return Arc::clone(a);
       }
       let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
       Arc::new(small.iter().filter(|k| large.contains(*k)).cloned().collect())
@@ -655,6 +700,65 @@ impl WasmCapabilitySet {
       allowed_variables: intersect(&self.allowed_variables, &ceiling.allowed_variables),
       allowed_provides: intersect(&self.allowed_provides, &ceiling.allowed_provides),
     }
+  }
+
+  pub fn clamp_to_policy(&self, policy: &WasmCapabilityCeilingPolicy, trust_verified: bool) -> Self {
+    match policy {
+      WasmCapabilityCeilingPolicy::Allowlist(ceiling) => self.clamp_to(ceiling),
+      WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback } => {
+        if trust_verified {
+          self.clone()
+        } else {
+          self.clamp_to(fallback)
+        }
+      }
+    }
+  }
+}
+
+#[derive(Debug, Clone)]
+pub enum WasmCapabilityCeilingPolicy {
+  Allowlist(WasmCapabilitySet),
+  TrustGatedPassthrough { fallback: WasmCapabilitySet },
+}
+
+impl Default for WasmCapabilityCeilingPolicy {
+  fn default() -> Self {
+    Self::deny_all()
+  }
+}
+
+impl WasmCapabilityCeilingPolicy {
+  pub fn deny_all() -> Self {
+    Self::Allowlist(WasmCapabilitySet::deny_all())
+  }
+
+  pub fn allowlist(capabilities: WasmCapabilitySet) -> Self {
+    Self::Allowlist(capabilities)
+  }
+
+  pub fn trust_gated_passthrough() -> Self {
+    Self::TrustGatedPassthrough { fallback: WasmCapabilitySet::deny_all() }
+  }
+
+  pub fn trust_gated_passthrough_with_fallback(fallback: WasmCapabilitySet) -> Self {
+    Self::TrustGatedPassthrough { fallback }
+  }
+
+  pub fn as_allowlist(&self) -> &WasmCapabilitySet {
+    match self {
+      Self::Allowlist(caps) | Self::TrustGatedPassthrough { fallback: caps } => caps,
+    }
+  }
+
+  pub(crate) fn as_allowlist_mut(&mut self) -> &mut WasmCapabilitySet {
+    match self {
+      Self::Allowlist(caps) | Self::TrustGatedPassthrough { fallback: caps } => caps,
+    }
+  }
+
+  pub fn is_trust_gated_passthrough(&self) -> bool {
+    matches!(self, Self::TrustGatedPassthrough { .. })
   }
 }
 
@@ -3054,7 +3158,7 @@ pub struct WasmPluginLoader {
   log_sink: Option<WasmLogSink>,
   module_root: Option<PathBuf>,
   module_root_anchor: Arc<OnceLock<ModuleRootAnchor>>,
-  capabilities: WasmCapabilitySet,
+  capability_ceiling: WasmCapabilityCeilingPolicy,
   signature_verifier: Option<(u64, WasmSignatureVerifier)>,
   trust_policy: WasmTrustPolicy,
   trust_store: Arc<WasmTrustStore>,
@@ -3093,7 +3197,7 @@ impl WasmPluginLoader {
       log_sink,
       module_root: None,
       module_root_anchor: Arc::new(OnceLock::new()),
-      capabilities: WasmCapabilitySet::deny_all(),
+      capability_ceiling: WasmCapabilityCeilingPolicy::deny_all(),
       signature_verifier: None,
       trust_policy: WasmTrustPolicy::Strict,
       trust_store: Arc::new(WasmTrustStore::new()),
@@ -3245,11 +3349,23 @@ impl WasmPluginLoader {
   }
 
   pub fn with_allowed_outbound_hosts<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, h: I) -> Result<Self, WasmHostError> {
-    self.capabilities = self.capabilities.with_allowed_outbound_hosts(h)?;
+    let caps = self.capability_ceiling.as_allowlist_mut();
+    *caps = std::mem::take(caps).with_allowed_outbound_hosts(h)?;
     Ok(self)
   }
+  pub fn with_capabilities(mut self, capabilities: WasmCapabilitySet) -> Self {
+    self.capability_ceiling = WasmCapabilityCeilingPolicy::Allowlist(capabilities);
+    self
+  }
+  pub fn with_capability_ceiling(mut self, policy: WasmCapabilityCeilingPolicy) -> Self {
+    self.capability_ceiling = policy;
+    self
+  }
   pub fn capabilities(&self) -> &WasmCapabilitySet {
-    &self.capabilities
+    self.capability_ceiling.as_allowlist()
+  }
+  pub fn capability_ceiling(&self) -> &WasmCapabilityCeilingPolicy {
+    &self.capability_ceiling
   }
   pub fn with_signature_verifier(mut self, v: WasmSignatureVerifier) -> Self {
     let id = NEXT_SIGNATURE_VERIFIER_ID.fetch_add(1, Ordering::Relaxed);
@@ -3263,7 +3379,8 @@ macro_rules! loader_cap_builders {
     impl WasmPluginLoader {
       $(
         pub fn $fn<I: IntoIterator<Item = S>, S: Into<String>>(mut self, items: I) -> Self {
-          self.capabilities = self.capabilities.$fn(items);
+          let caps = self.capability_ceiling.as_allowlist_mut();
+          *caps = std::mem::take(caps).$fn(items);
           self
         }
       )+
@@ -3274,7 +3391,7 @@ loader_cap_builders!(with_allowed_inject, with_allowed_events, with_allowed_env,
 
 impl WasmPluginLoader {
   pub fn resolve_manifest_inject(&self, m: &WasmPluginManifest) -> Inject {
-    let allowed = self.capabilities.allowed_inject();
+    let allowed = self.capabilities().allowed_inject();
     if m.inject.is_empty() || allowed.is_empty() {
       return Inject::default();
     }
@@ -3727,7 +3844,7 @@ impl WasmPluginLoader {
   }
 
   pub fn into_component_with_observer(&self, compiled: CompiledWasmPlugin, inject: Inject, obs: Option<WasmPluginObserver>) -> Component {
-    self.build_component(compiled, inject, self.limits.clone(), self.wasi_policy.clone(), self.fs_root.clone(), self.capabilities.clone(), CapabilitySource::Loader, None, obs)
+    self.build_component(compiled, inject, self.limits.clone(), self.wasi_policy.clone(), self.fs_root.clone(), self.capabilities().clone(), CapabilitySource::Loader, None, obs)
   }
 
   pub fn into_component_with_manifest(&self, mut compiled: CompiledWasmPlugin, m: &WasmPluginManifest, obs: Option<WasmPluginObserver>) -> Result<Component, WasmHostError> {
@@ -3748,9 +3865,10 @@ impl WasmPluginLoader {
     let limits = self.resolve_manifest_limits(m)?;
     let wasi = self.resolve_manifest_wasi_policy_with_limits(m, &limits)?;
     let fs_root = self.resolve_manifest_fs_root(m)?;
-    let caps = WasmCapabilitySet::from_manifest(m)?.clamp_to(&self.capabilities);
+    let trust_verified = m.signature.is_some() && compiled.signer_key_id().is_some();
+    let caps = WasmCapabilitySet::from_manifest(m)?.clamp_to_policy(&self.capability_ceiling, trust_verified);
     let schema = m.config_schema.clone().map(Arc::new);
-    let inject = self.resolve_manifest_inject(m);
+    let inject = if caps.allowed_inject().is_empty() { Inject::default() } else { Inject::from_names(caps.allowed_inject().iter().cloned()) };
     if !m.name.trim().is_empty() {
       compiled.name = m.name.clone();
     }

@@ -1519,3 +1519,163 @@ async fn disposal_health_reports_aborted_during_async_dispose_and_disposed_after
   assert_eq!(handle.health(), WasmPluginHealth::Disposed);
   assert!(!handle.is_alive().await);
 }
+
+#[tokio::test]
+async fn capability_ceiling_policy_enforces_allowlist_and_trust_gated_passthrough() {
+  use cordis_package_wasm::{WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmRpcService};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use url::Url;
+
+  // 1. Default loader uses deny_all allowlist policy; merge & clamp_to_policy semantics hold.
+  let default_loader = WasmPluginLoader::with_defaults().unwrap();
+  assert!(!default_loader.capability_ceiling().is_trust_gated_passthrough());
+  assert!(default_loader.capabilities().is_empty());
+
+  let cap_a = WasmCapabilitySet::deny_all().with_allowed_inject(["svc_a"]).with_allowed_outbound_hosts(["api.example.com"]).unwrap();
+  let cap_b = WasmCapabilitySet::deny_all().with_allowed_events(["evt:ok"]).with_allowed_outbound_hosts(["cdn.example.com"]).unwrap();
+  let merged = cap_a.merge(&cap_b);
+  assert!(merged.allowed_inject().contains("svc_a"));
+  assert!(merged.allowed_events().contains("evt:ok"));
+  assert!(merged.allowed_outbound_hosts().is_allowed(&Url::parse("https://api.example.com/v1").unwrap()));
+  assert!(merged.allowed_outbound_hosts().is_allowed(&Url::parse("https://cdn.example.com/v1").unwrap()));
+
+  let req_caps = WasmCapabilitySet::deny_all().with_allowed_inject(["svc_a", "svc_b"]).with_allowed_events(["evt:ok", "evt:denied"]);
+  let allowlist_clamped = req_caps.clamp_to_policy(&WasmCapabilityCeilingPolicy::allowlist(merged.clone()), true);
+  assert_eq!(allowlist_clamped.allowed_inject().len(), 1);
+  assert!(allowlist_clamped.allowed_inject().contains("svc_a"));
+  assert_eq!(allowlist_clamped.allowed_events().len(), 1);
+  assert!(allowlist_clamped.allowed_events().contains("evt:ok"));
+
+  let passthrough = WasmCapabilityCeilingPolicy::trust_gated_passthrough();
+  assert!(passthrough.is_trust_gated_passthrough());
+  let trusted_pass = req_caps.clamp_to_policy(&passthrough, true);
+  assert_eq!(trusted_pass.allowed_inject().len(), 2);
+  assert_eq!(trusted_pass.allowed_events().len(), 2);
+  let untrusted_pass = req_caps.clamp_to_policy(&passthrough, false);
+  assert!(untrusted_pass.is_empty());
+  let empty_pass = WasmCapabilitySet::deny_all().clamp_to_policy(&passthrough, true);
+  assert!(empty_pass.is_empty());
+
+  // 2. Runtime setup with two RPC services.
+  let hits_a = Arc::new(AtomicUsize::new(0));
+  let hits_a_cb = Arc::clone(&hits_a);
+  let hits_b = Arc::new(AtomicUsize::new(0));
+  let hits_b_cb = Arc::clone(&hits_b);
+
+  let ctx = Context::new();
+  ctx
+    .provide_named(
+      "svc_a",
+      Arc::new(WasmRpcService::new_sync("svc_a", move |_m, _p| {
+        hits_a_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+  ctx
+    .provide_named(
+      "svc_b",
+      Arc::new(WasmRpcService::new_sync("svc_b", move |_m, _p| {
+        hits_b_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+
+  let wasm_call_a = common::build_service_calling_plugin_wasm("svc_a", "ping", None);
+  let wasm_call_b = common::build_service_calling_plugin_wasm("svc_b", "ping", None);
+  let wasm_sub_evt = common::build_event_pubsub_plugin_wasm("evt:ok", "svc_a");
+
+  // 3. Default deny_all strips manifest capabilities even under AllowUnsigned.
+  let deny_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let req_manifest = WasmPluginManifest::new("deny-test").with_inject(["svc_a", "svc_b"]).with_allowed_events(["evt:ok"]);
+  let comp = deny_loader.into_component_with_manifest(deny_loader.compile_bytes_with_manifest_async(&req_manifest, wasm_call_a.clone()).await.unwrap(), &req_manifest, None).unwrap();
+  let f = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(f.settle().await, FiberSnapshot::Failed { reason } if reason.contains("capability denied")));
+  assert_eq!(hits_a.load(Ordering::SeqCst), 0);
+
+  // 4. Explicit allowlist via with_capabilities allows svc_a and strips svc_b.
+  let allow_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_capabilities(merged);
+  let comp_a = allow_loader.into_component_with_manifest(allow_loader.compile_bytes_with_manifest_async(&req_manifest, wasm_call_a.clone()).await.unwrap(), &req_manifest, None).unwrap();
+  let f_a = ctx.components().use_component_with(comp_a, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(f_a.settle().await, FiberSnapshot::Active);
+  assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+  f_a.dispose().await.unwrap();
+
+  let comp_b = allow_loader.into_component_with_manifest(allow_loader.compile_bytes_with_manifest_async(&req_manifest, wasm_call_b.clone()).await.unwrap(), &req_manifest, None).unwrap();
+  let f_b = ctx.components().use_component_with(comp_b, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(f_b.settle().await, FiberSnapshot::Failed { reason } if reason.contains("capability denied")));
+  assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+  // 5. Trust-gated passthrough: signed trusted manifest receives declared capabilities; undeclared & empty stay denied.
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let strict_pass_loader = WasmPluginLoader::with_defaults().unwrap().with_trusted_key(kp.public_key().clone()).with_capability_ceiling(WasmCapabilityCeilingPolicy::trust_gated_passthrough());
+
+  let base_signed = WasmPluginManifest::new("trusted-pass").with_inject(["svc_a"]).with_allowed_events(["evt:ok"]);
+  let sig_a = sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm_call_a, &base_signed).unwrap();
+  let signed_a = base_signed.clone().with_signature(sig_a);
+  let comp_pa = strict_pass_loader.into_component_with_manifest(strict_pass_loader.compile_bytes_with_manifest_async(&signed_a, wasm_call_a.clone()).await.unwrap(), &signed_a, None).unwrap();
+  let f_pa = ctx.components().use_component_with(comp_pa, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(f_pa.settle().await, FiberSnapshot::Active);
+  assert_eq!(hits_a.load(Ordering::SeqCst), 2);
+  f_pa.dispose().await.unwrap();
+
+  let sig_evt = sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm_sub_evt, &base_signed).unwrap();
+  let signed_evt = base_signed.clone().with_signature(sig_evt);
+  let comp_pevt = strict_pass_loader.into_component_with_manifest(strict_pass_loader.compile_bytes_with_manifest_async(&signed_evt, wasm_sub_evt.clone()).await.unwrap(), &signed_evt, None).unwrap();
+  let f_pevt = ctx.components().use_component_with(comp_pevt, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(f_pevt.settle().await, FiberSnapshot::Active);
+  f_pevt.dispose().await.unwrap();
+
+  // Undeclared capability (svc_b) is still denied even for a signed trusted manifest.
+  let sig_b = sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm_call_b, &base_signed).unwrap();
+  let signed_b = base_signed.with_signature(sig_b);
+  let comp_pb = strict_pass_loader.into_component_with_manifest(strict_pass_loader.compile_bytes_with_manifest_async(&signed_b, wasm_call_b.clone()).await.unwrap(), &signed_b, None).unwrap();
+  let f_pb = ctx.components().use_component_with(comp_pb, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(f_pb.settle().await, FiberSnapshot::Failed { reason } if reason.contains("capability denied")));
+  assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+  // Signed trusted manifest with empty capabilities still receives zero capabilities.
+  let empty_base = WasmPluginManifest::new("trusted-empty");
+  let sig_empty = sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm_call_a, &empty_base).unwrap();
+  let signed_empty = empty_base.with_signature(sig_empty);
+  let comp_empty =
+    strict_pass_loader.into_component_with_manifest(strict_pass_loader.compile_bytes_with_manifest_async(&signed_empty, wasm_call_a.clone()).await.unwrap(), &signed_empty, None).unwrap();
+  let f_empty = ctx.components().use_component_with(comp_empty, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(f_empty.settle().await, FiberSnapshot::Failed { reason } if reason.contains("capability denied")));
+  assert_eq!(hits_a.load(Ordering::SeqCst), 2);
+
+  // 6. Unsigned manifest under AllowUnsigned + TrustGatedPassthrough does NOT pass through; no-manifest plugin gets zero capabilities.
+  let mixed_loader = WasmPluginLoader::with_defaults()
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_trusted_key(kp.public_key().clone())
+    .with_capability_ceiling(WasmCapabilityCeilingPolicy::trust_gated_passthrough());
+
+  let comp_unsigned = mixed_loader.into_component_with_manifest(mixed_loader.compile_bytes_with_manifest_async(&req_manifest, wasm_call_a.clone()).await.unwrap(), &req_manifest, None).unwrap();
+  let f_unsigned = ctx.components().use_component_with(comp_unsigned, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(f_unsigned.settle().await, FiberSnapshot::Failed { reason } if reason.contains("capability denied")));
+  assert_eq!(hits_a.load(Ordering::SeqCst), 2);
+
+  // No-manifest plugin under TrustGatedPassthrough still gets zero event capabilities.
+  let no_manifest_compiled = mixed_loader.compile_bytes_async("no-manifest", wasm_sub_evt).await.unwrap();
+  let comp_no_manifest = mixed_loader.into_component(no_manifest_compiled, Inject::from_names(["svc_a"]));
+  let f_no_manifest = ctx.components().use_component_with(comp_no_manifest, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(f_no_manifest.settle().await, FiberSnapshot::Failed { reason } if reason.contains("capability denied")));
+
+  // Fallback allowlist applies to unsigned manifests under TrustGatedPassthroughWithFallback.
+  let fallback_loader = WasmPluginLoader::with_defaults()
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_capability_ceiling(WasmCapabilityCeilingPolicy::trust_gated_passthrough_with_fallback(WasmCapabilitySet::deny_all().with_allowed_inject(["svc_a"])));
+  let comp_fb_a = fallback_loader.into_component_with_manifest(fallback_loader.compile_bytes_with_manifest_async(&req_manifest, wasm_call_a).await.unwrap(), &req_manifest, None).unwrap();
+  let f_fb_a = ctx.components().use_component_with(comp_fb_a, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(f_fb_a.settle().await, FiberSnapshot::Active);
+  assert_eq!(hits_a.load(Ordering::SeqCst), 3);
+  f_fb_a.dispose().await.unwrap();
+
+  let comp_fb_b = fallback_loader.into_component_with_manifest(fallback_loader.compile_bytes_with_manifest_async(&req_manifest, wasm_call_b).await.unwrap(), &req_manifest, None).unwrap();
+  let f_fb_b = ctx.components().use_component_with(comp_fb_b, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(f_fb_b.settle().await, FiberSnapshot::Failed { reason } if reason.contains("capability denied")));
+  assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+}
