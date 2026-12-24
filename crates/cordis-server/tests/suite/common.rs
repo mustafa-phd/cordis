@@ -1,8 +1,10 @@
 #![allow(dead_code)]
 
 use cordis_core::Context;
+#[cfg(feature = "static-files")]
+use cordis_fs::Fs;
 use cordis_fs::{
-  BoxFuture, Capabilities, Fs, FsError, FsErrorCode, FsProvider, FsResult, LocalFs, OpContext, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps,
+  BoxFuture, Capabilities, FsError, FsErrorCode, FsProvider, FsResult, LocalFs, OpContext, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps,
 };
 #[cfg(feature = "tls")]
 use cordis_http::{HttpTlsConfig, build_rustls_client_config};
