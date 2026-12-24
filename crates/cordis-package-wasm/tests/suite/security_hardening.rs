@@ -1679,3 +1679,117 @@ async fn capability_ceiling_policy_enforces_allowlist_and_trust_gated_passthroug
   assert!(matches!(f_fb_b.settle().await, FiberSnapshot::Failed { reason } if reason.contains("capability denied")));
   assert_eq!(hits_b.load(Ordering::SeqCst), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn trust_store_load_from_path_rejects_symlinked_trust_dir() {
+  use std::os::unix::fs::symlink;
+
+  let base = common::TempDir::new("trust-dir-sym");
+  let real_dir = base.join("real-keys");
+  std::fs::create_dir_all(&real_dir).unwrap();
+
+  let kp = MlDsa65Keypair::from_seed(&[0x44u8; ML_DSA_65_SEED_LEN]);
+  let key_bytes = WasmTrustStore::new().with_key(kp.public_key().clone()).to_postcard().unwrap();
+  std::fs::write(real_dir.join("k1.trust.postcard"), &key_bytes).unwrap();
+
+  let sym_dir = base.join("sym-keys");
+  symlink(&real_dir, &sym_dir).unwrap();
+
+  let err_direct = WasmTrustStore::load_from_path(&sym_dir).expect_err("symlinked trust-store directory must be rejected");
+  assert!(matches!(err_direct, WasmHostError::Io { .. }), "expected Io error, got: {err_direct:?}");
+
+  let trailing_slash = std::path::PathBuf::from(format!("{}/", sym_dir.display()));
+  let err_trailing = WasmTrustStore::load_from_path(&trailing_slash).expect_err("symlinked trust-store directory with trailing slash must be rejected");
+  assert!(matches!(err_trailing, WasmHostError::Io { .. }), "expected Io error, got: {err_trailing:?}");
+}
+
+fn build_oversized_return_plugin_wasm(return_err: bool, byte_len: usize) -> Vec<u8> {
+  let pages = ((4096 + byte_len) / 65536) + 2;
+  let tag = if return_err { 1 } else { 0 };
+  let fill_byte = if return_err { b'e' } else { b'a' };
+  let wat = format!(
+    r#"(component
+  (core module $mem_mod
+    (memory (export "memory") {pages})
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
+      (local $p i32) (local $m i32)
+      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
+      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $p) (local.get $n)))
+      (local.get $p)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (core module $impl_mod
+    (import "env" "memory" (memory {pages}))
+    (func (export "apply") (param i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (memory.fill (i32.const 4096) (i32.const {fill_byte}) (i32.const {byte_len}))
+      (i32.store (i32.const 256) (i32.const {tag}))
+      (i32.store (i32.const 260) (i32.const 4096))
+      (i32.store (i32.const 264) (i32.const {byte_len}))
+      (i32.const 256)
+    )
+    (func (export "dispose"))
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $memory))))
+  ))
+  {lifts}
+)"#,
+    lifts = common::GUEST_LIFTS_AND_EXPORT_WAT,
+  );
+  wat::parse_str(&wat).expect("oversized return plugin WAT")
+}
+
+#[tokio::test]
+async fn guest_error_strings_are_truncated_and_oversized_guest_returns_trap_pre_copy() {
+  use cordis_package_wasm::WasmPluginObserver;
+
+  let ctx = Context::new();
+  let limits = WasmResourceLimits { max_payload_bytes: 1024, ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+  // 1. Guest returning a 5000-byte Err(String) is truncated to <= 4096 bytes.
+  let err_wasm = build_oversized_return_plugin_wasm(true, 5000);
+  let compiled_err = loader.compile_bytes_async("big-err", err_wasm).await.unwrap();
+  let obs_err = WasmPluginObserver::new();
+  let comp_err = loader.into_component_with_observer(compiled_err, Inject::empty(), Some(obs_err.clone()));
+  let fiber_err = ctx.components().use_component_with(comp_err, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_err.settle().await, FiberSnapshot::Active);
+
+  let handle_err = obs_err.latest_handle().unwrap();
+  let err = handle_err.call_service_bytes("svc", "m", &[]).await.expect_err("guest Err must fail");
+  assert!(
+    matches!(&err, WasmHostError::Plugin { source, .. } if matches!(source.as_ref(), WasmHostError::GuestError(s) if s.len() == 4096)),
+    "expected truncated GuestError (4096 bytes), got: {err:?}"
+  );
+  fiber_err.dispose().await.unwrap();
+
+  // 2. Guest attempting to return 256 KiB when max_payload_bytes is 1 KiB traps pre-copy via hostcall_fuel.
+  let big_ok_wasm = build_oversized_return_plugin_wasm(false, 256 * 1024);
+  let compiled_big = loader.compile_bytes_async("big-ok", big_ok_wasm).await.unwrap();
+  let obs_big = WasmPluginObserver::new();
+  let comp_big = loader.into_component_with_observer(compiled_big, Inject::empty(), Some(obs_big.clone()));
+  let fiber_big = ctx.components().use_component_with(comp_big, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_big.settle().await, FiberSnapshot::Active);
+
+  let handle_big = obs_big.latest_handle().unwrap();
+  let big_err = handle_big.call_service_bytes("svc", "m", &[]).await.expect_err("oversized guest return must be rejected");
+  assert!(
+    matches!(&big_err, WasmHostError::Plugin { source, .. } if matches!(source.as_ref(), WasmHostError::Wasmtime(_) | WasmHostError::PayloadTooLarge { .. })),
+    "expected Wasmtime trap or PayloadTooLarge, got: {big_err:?}"
+  );
+  fiber_big.dispose().await.unwrap();
+}

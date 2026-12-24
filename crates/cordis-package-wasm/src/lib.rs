@@ -1178,6 +1178,7 @@ pub mod manifest {
   }
 
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  #[serde(deny_unknown_fields)]
   pub struct WasmManifestSignature {
     pub algorithm: String,
     #[serde(alias = "publicKey", deserialize_with = "deserialize_hex_or_bytes")]
@@ -1201,7 +1202,7 @@ pub mod manifest {
   }
 
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-  #[serde(default)]
+  #[serde(default, deny_unknown_fields)]
   pub struct WasmPluginManifest {
     pub name: String,
     pub inject: HashSet<String>,
@@ -1367,6 +1368,53 @@ pub mod manifest {
       let file = open_file_leaf_nofollow(path, SafeOpenOptions::read_only()).map_err(|source| WasmHostError::Io { path: path.to_path_buf(), source })?;
       read_open_regular_file_bounded(file, path, max_bytes)
     }
+    pub(crate) fn open_dir_leaf_nofollow(path: &Path) -> io::Result<CapDir> {
+      if path.as_os_str().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "directory path cannot be empty"));
+      }
+      let Some(leaf) = path.file_name() else {
+        return open_dir_nofollow(path);
+      };
+      let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+      };
+      let canon_parent = std::fs::canonicalize(parent)?;
+      let parent_dir = CapDir::open_ambient_dir(&canon_parent, cap_std::ambient_authority())?;
+      #[cfg(unix)]
+      {
+        use cap_std::fs::OpenOptionsExt as _;
+        let mut opts = cap_std::fs::OpenOptions::new();
+        opts.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+        match parent_dir.open_with(leaf, &opts) {
+          Ok(f) => Ok(CapDir::from_std_file(f.into_std())),
+          Err(e) if e.kind() != io::ErrorKind::NotFound && parent_dir.symlink_metadata(leaf).is_ok_and(|m| m.file_type().is_symlink()) => Err(io::Error::from_raw_os_error(libc::ELOOP)),
+          Err(e) => Err(e),
+        }
+      }
+      #[cfg(windows)]
+      {
+        use cap_std::fs::OpenOptionsExt as _;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let mut opts = cap_std::fs::OpenOptions::new();
+        opts.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+        let f = parent_dir.open_with(leaf, &opts)?;
+        let m = f.metadata()?;
+        if m.file_type().is_symlink() {
+          return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlink directory rejected: {}", path.display())));
+        }
+        if !m.is_dir() {
+          return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("not a directory: {}", path.display())));
+        }
+        Ok(CapDir::from_std_file(f.into_std()))
+      }
+      #[cfg(not(any(unix, windows)))]
+      {
+        let _ = (parent_dir, leaf);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open unsupported"))
+      }
+    }
     pub(crate) fn is_symlink_io_error(err: &io::Error) -> bool {
       #[cfg(unix)]
       if err.raw_os_error() == Some(libc::ELOOP) {
@@ -1446,9 +1494,9 @@ pub mod manifest {
     }
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) use sidecar_io::is_symlink_io_error;
-  #[cfg(not(target_arch = "wasm32"))]
   pub use sidecar_io::{find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, load_wasm_sidecar_manifest_confined, read_regular_file_bounded_io, read_regular_file_relative_bounded_io};
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) use sidecar_io::{is_symlink_io_error, open_dir_leaf_nofollow};
 
   pub mod signature {
     use super::{WasmManifestSignature, WasmPluginManifest};
@@ -1581,14 +1629,16 @@ pub mod manifest {
       #[cfg(not(target_arch = "wasm32"))]
       pub fn load_from_path(path: &Path) -> Result<Self, WasmHostError> {
         let io = |p: &Path, source| WasmHostError::Io { path: p.to_path_buf(), source };
-        let meta = std::fs::metadata(path).map_err(|e| io(path, e))?;
+        let meta = std::fs::symlink_metadata(path).map_err(|e| io(path, e))?;
+        if meta.file_type().is_symlink() {
+          return Err(io(path, std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("trust key path {} must not be a symlink", path.display()))));
+        }
         if meta.is_file() {
           let bytes = super::read_regular_file_bounded_io(path, Self::DEFAULT_MAX_TRUST_STORE_FILE_BYTES)?;
           return Self::from_postcard(&bytes);
         }
         if meta.is_dir() {
-          let canon_dir = std::fs::canonicalize(path).map_err(|e| io(path, e))?;
-          let cap_dir = cap_std::fs::Dir::open_ambient_dir(&canon_dir, cap_std::ambient_authority()).map_err(|e| io(path, e))?;
+          let cap_dir = super::open_dir_leaf_nofollow(path).map_err(|e| io(path, e))?;
           let mut names = Vec::new();
           for (seen, entry) in cap_dir.entries().map_err(|e| io(path, e))?.enumerate() {
             if seen >= Self::DEFAULT_MAX_TRUST_STORE_DIR_FILES {
