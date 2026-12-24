@@ -629,7 +629,7 @@ macro_rules! impl_logger_levels {
   };
 }
 impl Logger {
-  pub fn child(&self, extra: impl IntoIterator<Item = (String, LogValue)>) -> Self {
+  pub fn child<K: Into<String>>(&self, extra: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     Self { bindings: merge_bindings(&self.bindings, extra), ..self.clone() }
   }
   pub fn is_enabled(&self, level: u8) -> bool {
@@ -659,6 +659,15 @@ macro_rules! __cordis_log_fields {
   };
   ($logger:expr, $level:ident, [$($fields:expr),*], $k:literal = $($rest:tt)+) => {
     $crate::__cordis_log_fields!($logger, $level, [$($fields),*] @ ($k) = $($rest)+)
+  };
+  ($logger:expr, $level:ident, [$($fields:expr),*], % $k:ident $($rest:tt)*) => {
+    $crate::__cordis_log_fields!($logger, $level, [$($fields),*] @ (::std::stringify!($k)) = % $k $($rest)*)
+  };
+  ($logger:expr, $level:ident, [$($fields:expr),*], ? $k:ident $($rest:tt)*) => {
+    $crate::__cordis_log_fields!($logger, $level, [$($fields),*] @ (::std::stringify!($k)) = ? $k $($rest)*)
+  };
+  ($logger:expr, $level:ident, [$($fields:expr),*], $k:ident $($rest:tt)*) => {
+    $crate::__cordis_log_fields!($logger, $level, [$($fields),*] @ (::std::stringify!($k)) = $k $($rest)*)
   };
   ($logger:expr, $level:ident, [$($fields:expr),*] @ ($k:expr) = % $v:expr, $($rest:tt)*) => {
     $crate::__cordis_log_fields!($logger, $level, [$($fields,)* ($k, $crate::LogValue::String(::std::format!("{}", $v)))], $($rest)*)
@@ -694,6 +703,11 @@ macro_rules! __cordis_log_fields {
 macro_rules! log_event {
   ($logger:expr, $level:ident, $k:ident = $($rest:tt)+) => { $crate::log_event!(@fields $logger, $level, $k = $($rest)+) };
   ($logger:expr, $level:ident, $k:literal = $($rest:tt)+) => { $crate::log_event!(@fields $logger, $level, $k = $($rest)+) };
+  ($logger:expr, $level:ident, % $k:ident $($rest:tt)*) => { $crate::log_event!(@fields $logger, $level, % $k $($rest)*) };
+  ($logger:expr, $level:ident, ? $k:ident $($rest:tt)*) => { $crate::log_event!(@fields $logger, $level, ? $k $($rest)*) };
+  ($logger:expr, $level:ident, $k:ident) => { $crate::log_event!(@fields $logger, $level, $k) };
+  ($logger:expr, $level:ident, $k:ident, $($rest:tt)*) => { $crate::log_event!(@fields $logger, $level, $k, $($rest)*) };
+  ($logger:expr, $level:ident, $k:ident; $($msg:tt)+) => { $crate::log_event!(@fields $logger, $level, $k; $($msg)+) };
   (@fields $logger:expr, $level:ident, $($rest:tt)+) => {{
     let __cordis_logger = &($logger);
     if __cordis_logger.is_enabled($crate::LoggerLevel::$level.as_u8()) {
