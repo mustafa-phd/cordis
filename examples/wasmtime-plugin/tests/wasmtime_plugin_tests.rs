@@ -127,3 +127,76 @@ async fn enforces_strict_ml_dsa_65_verification_policy() {
     Ok(_) => panic!("strict loader must reject unsigned .wasm without .wasm.sig"),
   }
 }
+
+#[tokio::test]
+async fn signs_and_compiles_in_parallel_without_sidecar_truncation() {
+  let wasm_path = resolve_compiled_plugin_wasm().unwrap();
+  let expected_key = sign_plugin_with_ephemeral_key(&wasm_path).unwrap();
+
+  let mut tasks = Vec::new();
+  for idx in 0..16 {
+    let path = wasm_path.clone();
+    let key = expected_key.clone();
+    tasks.push(tokio::spawn(async move {
+      let signed_key = tokio::task::spawn_blocking({
+        let path = path.clone();
+        move || sign_plugin_with_ephemeral_key(&path).map_err(|err| err.to_string())
+      })
+      .await
+      .unwrap()
+      .unwrap();
+      assert_eq!(signed_key, key);
+
+      // Untrusted strict loader must always observe UntrustedKey (never truncated postcard decode error).
+      let untrusted_loader = WasmPluginLoader::with_defaults().unwrap();
+      match untrusted_loader.compile(WasmSource::File(path.clone()), CompileOptions::default()).await {
+        Err(WasmHostError::UntrustedKey { .. }) => {}
+        Err(other) => panic!("expected UntrustedKey during parallel signing, got: {other}"),
+        Ok(_) => panic!("untrusted loader must reject signed artifact"),
+      }
+
+      // Exercise trusted parallel compilation alongside concurrent signing and verification.
+      if idx < 4 {
+        let trusted_loader = create_demo_loader(WasmResourceProfile::Standard, signed_key).unwrap();
+        let compiled = trusted_loader.compile(WasmSource::File(path), CompileOptions::default()).await.unwrap();
+        assert!(compiled.is_some());
+      }
+    }));
+  }
+
+  for task in tasks {
+    task.await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn resigns_isolated_copy_after_sidecar_removal_without_stale_temp_files() {
+  let wasm_path = resolve_compiled_plugin_wasm().unwrap();
+  let test_dir = std::env::temp_dir().join(format!("cordis-wasmtime-resign-test-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&test_dir);
+  std::fs::create_dir_all(&test_dir).unwrap();
+
+  let isolated_copy = test_dir.join("plugin.wasm");
+  let sidecar_path = wasm_signature_sidecar_path(&isolated_copy);
+  std::fs::copy(&wasm_path, &isolated_copy).unwrap();
+
+  let key_first = sign_plugin_with_ephemeral_key(&isolated_copy).unwrap();
+  assert!(sidecar_path.exists());
+
+  // Removing the sidecar must cause the next sign call to atomically recreate it.
+  std::fs::remove_file(&sidecar_path).unwrap();
+  assert!(!sidecar_path.exists());
+
+  let key_second = sign_plugin_with_ephemeral_key(&isolated_copy).unwrap();
+  assert_eq!(key_first, key_second);
+  assert!(sidecar_path.exists());
+
+  let loader = create_demo_loader(WasmResourceProfile::Standard, key_second).unwrap();
+  let compiled = loader.compile(WasmSource::File(isolated_copy.clone()), CompileOptions::default()).await.unwrap();
+  assert!(compiled.is_some());
+
+  let entries: Vec<String> = std::fs::read_dir(&test_dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+  assert!(!entries.iter().any(|name| name.contains(".tmp.")), "unexpected stale temp sidecar files: {entries:?}");
+
+  let _ = std::fs::remove_dir_all(&test_dir);
+}
