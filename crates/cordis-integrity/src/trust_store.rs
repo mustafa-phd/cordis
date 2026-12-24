@@ -337,10 +337,7 @@ impl TrustStore {
     if let Ok(pk) = decode_postcard::<MlDsa65PublicKey>(bytes) {
       return Ok(Self::new().with_key(pk));
     }
-    if let Some(err) = seed_err {
-      return Err(err);
-    }
-    Self::try_raw_key(bytes).ok_or_else(|| IntegrityError::Serialization("failed to decode ML-DSA-65 public key or trust bundle".into()))
+    Err(seed_err.unwrap_or_else(|| IntegrityError::Serialization("failed to decode ML-DSA-65 public key or trust bundle".into())))
   }
 
   /// Decodes a full `TrustStore` bundle (4-tuple, 3-tuple, or legacy 2-tuple), a single
@@ -348,6 +345,9 @@ impl TrustStore {
   pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
     if bytes.len() > DEFAULT_MAX_POSTCARD_BYTES {
       return Err(IntegrityError::LimitExceeded { kind: "trust store bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: bytes.len() });
+    }
+    if let Some(store) = Self::try_raw_key(bytes) {
+      return Ok(store);
     }
     let guard = DecodeGuard::enter_with(|_| {});
     let mut de = postcard::Deserializer::from_bytes(bytes);
@@ -358,15 +358,7 @@ impl TrustStore {
       return Self::from_wire(keys, revoked, None, 0);
     }
     let mut de = postcard::Deserializer::from_bytes(rem);
-    let windows = match de_trust_windows(&mut de) {
-      Ok(w) => w,
-      Err(e) => {
-        if let Some(err) = guard.take_err() {
-          return Err(err);
-        }
-        return Self::try_raw_key(bytes).ok_or_else(|| ser_err(e));
-      }
-    };
+    let windows = de_trust_windows(&mut de).map_err(|e| guard.take_err().unwrap_or_else(|| ser_err(e)))?;
     let rem = de.finalize().map_err(ser_err)?;
     if rem.is_empty() {
       return Self::from_wire(keys, revoked, Some(windows), 0);

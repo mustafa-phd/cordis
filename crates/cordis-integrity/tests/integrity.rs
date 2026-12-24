@@ -1238,6 +1238,62 @@ mod pqc_tests {
 
     let _ = std::fs::remove_dir_all(&root);
   }
+
+  #[test]
+  fn trust_store_from_postcard_accepts_raw_keys_with_varint_gt_1024_and_enforces_postcard_limits() {
+    // 1. Deterministic raw ML-DSA-65 public keys whose leading bytes decode as postcard varints > 1024
+    // (1025 = [0x81, 0x08], 1950 = [0x9E, 0x0F]), or resemble a 0-key postcard prefix with trailing
+    // bytes / oversized windows, must all decode cleanly as single-key TrustStores.
+    for prefix in [&[0x81u8, 0x08][..], &[0x9E, 0x0F], &[0xFF, 0x7F], &[0x00, 0x00, 0x00, 0x00], &[0x00, 0x00, 0x81, 0x08]] {
+      let mut raw = [0u8; ML_DSA_65_PUBLIC_KEY_LEN];
+      raw[..prefix.len()].copy_from_slice(prefix);
+      let pk = MlDsa65PublicKey::try_from_slice(&raw).unwrap();
+      let store = TrustStore::from_postcard(&raw).unwrap();
+      assert_eq!(store.len(), 1);
+      assert_eq!(store.get(&pk.key_id()), Some(&pk));
+    }
+
+    // 2. Real generated ML-DSA-65 keypair whose random leading rho bytes decode as a postcard varint
+    // in (1024, ML_DSA_65_PUBLIC_KEY_LEN) must decode cleanly and verify signatures.
+    let kp = (0u32..4096)
+      .map(|i| {
+        let mut seed = [0u8; 32];
+        seed[..4].copy_from_slice(&i.to_le_bytes());
+        MlDsa65Keypair::from_seed(&seed)
+      })
+      .find(|kp| {
+        let b = kp.public_key().as_bytes();
+        let varint = if b[0] & 0x80 != 0 && b[1] & 0x80 == 0 { usize::from(b[0] & 0x7F) | (usize::from(b[1]) << 7) } else { 0 };
+        varint > TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS && varint <= ML_DSA_65_PUBLIC_KEY_LEN - 2
+      })
+      .expect("deterministic seed search must find a key with leading varint in 1025..=1950");
+    let decoded = TrustStore::from_postcard(kp.public_key().as_bytes()).unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded.get(&kp.public_key().key_id()), Some(kp.public_key()));
+    let sig = kp.secret_key().sign_deterministic(b"regression", b"ctx").unwrap();
+    assert!(decoded.resolve_key(&kp.public_key().key_id()).unwrap().verify(b"regression", &sig, b"ctx"));
+
+    // 3. Genuine oversized / malformed postcard inputs must still fail with LimitExceeded / Serialization.
+    let mut oversized_keys = vec![0x81u8, 0x08]; // varint 1025 keys
+    oversized_keys.resize(2 + 1025, 0);
+    assert_eq!(TrustStore::from_postcard(&oversized_keys), Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, actual: 1025 }));
+
+    let mut oversized_revoked = vec![0x00u8, 0x81, 0x20]; // 0 keys, varint 4097 revocations
+    oversized_revoked.resize(3 + 4097, 0);
+    assert_eq!(TrustStore::from_postcard(&oversized_revoked), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: 4097 }));
+
+    let mut oversized_windows = vec![0x00u8, 0x00, 0x81, 0x08]; // 0 keys, 0 revocations, varint 1025 windows
+    oversized_windows.resize(4 + 1025, 0);
+    assert_eq!(TrustStore::from_postcard(&oversized_windows), Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, actual: 1025 }));
+
+    let oversized_bytes = vec![0u8; DEFAULT_MAX_POSTCARD_BYTES + 1];
+    assert_eq!(
+      TrustStore::from_postcard(&oversized_bytes),
+      Err(IntegrityError::LimitExceeded { kind: "trust store bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: DEFAULT_MAX_POSTCARD_BYTES + 1 })
+    );
+
+    assert!(matches!(TrustStore::from_postcard(&[0xFF, 0xFF, 0xFF]), Err(IntegrityError::Serialization(_))));
+  }
 }
 
 #[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
