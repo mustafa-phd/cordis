@@ -65,7 +65,7 @@ Key properties of `1.0.0`:
 
 - **Minimal byte-bus WIT surface**: Five host primitives (`log`, `subscribe`, `emit`, `provide`, `call`) and four guest entrypoints (`apply`, `on-event`, `on-call`, `dispose`) keep bindings tiny and uniform across every Component Model language.
 - **Binary `postcard` framing everywhere**: Configuration passed to `guest.apply`, event payloads on `on-event` / `emit`, and host or plugin RPC payloads on `on-call` / `call` all use compact, deterministic binary `postcard` framing — never JSON strings.
-- **Capability-scoped host services**: Built-in host services (`fs`, `http`, `timer`, `logger`, `env`, `server`, `ssr`, `kv`, `variables`) are invoked through `host.call(service, method, payload)` with typed DTO wrappers in `cordis-package-sdk::rpc`.
+- **Capability-scoped host services**: Built-in host services (`fs`, `http`, `timer`, `logger`, `env`, `server`, `ssr`, `kv`, `variables`) are invoked through `host.call(service, method, payload)` with typed DTO wrappers in `cordis-package-sdk::rpc` — including bounded chunked filesystem RPCs (`read_file_range`, `write_stream_open`, `write_stream_chunk`, `write_stream_finish`, `write_stream_abort`) and inbound/duplex HTTP streaming RPCs (`register_inbound_streaming_route`, `register_duplex_streaming_route`, `request_body_read`, `request_body_close` with `HttpStreamingRequestEnvelope`). See [`crates/cordis-package-wasm/wit/wire-format.md`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-wasm/wit/wire-format.md) for the complete binary wire specification.
 
 ## Resource Profiles & WASI Sandbox Policy
 
@@ -86,8 +86,8 @@ Embedded-runtime components (CPython in `componentize-py`, SpiderMonkey/Starling
 By default, `WasmPluginLoader` attaches a capability-scoped WASI Preview 2 context initialized with `WasmWasiPolicy::bounded_logger()`:
 
 - Bounded diagnostic `stdout`/`stderr` capture is enabled by default (clamped to `WasmResourceLimits` line/buffer bounds), while inherited host environment variables, CLI arguments, clocks, host filesystem preopens, and raw network sockets remain denied.
-- All external capabilities (KV, virtual filesystem, HTTP routes, host services, events, SSR) are mediated exclusively through the capability-scoped `cordis:plugin@1.0.0` `host` WIT interface.
-- Host integrators can pass `WasmWasiPolicy::new()` to drop `stdout`/`stderr` completely, or explicitly configure env vars, CLI args, and clock access via `WasmWasiPolicy` builders when required by polyglot runtimes.
+- External capabilities (KV, virtual filesystem, HTTP routes, host services, events, SSR) are mediated through the capability-scoped `cordis:plugin@1.0.0` `host` WIT interface.
+- Host integrators can pass `WasmWasiPolicy::new()` to drop `stdout`/`stderr` completely, or explicitly opt in to env vars, CLI args, clock access, and canonicalized preopened host directories via `WasmWasiPolicy` builders (`with_read_only_dir(host_path, guest_path)`, `with_read_write_dir(host_path, guest_path)`, or `with_preopened_dir(WasmWasiPreopenDir::...)`) when required by polyglot runtimes or WASI filesystem workloads. Preopened directories are canonicalized and verified to be existing directories on a blocking thread pool before mounting with the requested read-only or read-write permissions.
 
 ## `cordis dev` & `cordis build` Workflow
 

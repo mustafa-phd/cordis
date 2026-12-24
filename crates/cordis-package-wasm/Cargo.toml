@@ -59,6 +59,7 @@ wasmtime = { workspace = true, optional = true }
 wasmtime-wasi = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+cordis-fs = { path = "../cordis-fs", default-features = false, features = ["memory"] }
 cordis-package-sdk = { path = "../cordis-package-sdk", default-features = false }
 cordis-ssr = { path = "../cordis-ssr", default-features = false, features = ["json"] }
 serde_json = { workspace = true }

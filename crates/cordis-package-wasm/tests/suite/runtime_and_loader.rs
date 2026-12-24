@@ -2442,3 +2442,193 @@ async fn loader_load_bytes_load_file_and_file_kv_borrowed_persistence() {
     assert_eq!(reopened.get("s".into(), "m2".into()).await.unwrap(), None);
   }
 }
+
+#[cfg(feature = "bridges")]
+#[tokio::test]
+async fn file_kv_hardening_expired_increment_corrupt_length_torn_tail_and_rollback() {
+  use cordis_package_wasm::bridges::{FileKvBackend, KvBackend};
+  use cordis_package_wasm::wire::services::kv::KvSetEntry;
+  use std::io::Write;
+
+  // 1. Incrementing an expired counter with ttl_ms = None clears stale wall_expiries so it survives compact + reopen.
+  let exp_dir = TempDir::new("file-kv-expired-incr");
+  {
+    let fb = FileKvBackend::open(exp_dir.path()).unwrap();
+    assert_eq!(fb.increment("s".into(), "cnt".into(), 10, Some(1)).await.unwrap(), 10);
+    while fb.get("s".into(), "cnt".into()).await.unwrap().is_some() {
+      tokio::task::yield_now().await;
+    }
+    assert_eq!(fb.increment("s".into(), "cnt".into(), 3, None).await.unwrap(), 3);
+    fb.compact("s").unwrap();
+  }
+  {
+    let reopened = FileKvBackend::open(exp_dir.path()).unwrap();
+    assert_eq!(reopened.get("s".into(), "cnt".into()).await.unwrap().as_deref(), Some(b"3".as_slice()));
+  }
+
+  // 2. Corrupt huge-length and zero-length records fail cleanly without OOM.
+  let huge_dir = TempDir::new("file-kv-huge-len");
+  std::fs::write(huge_dir.join("bad.kvlog"), [&u32::MAX.to_le_bytes()[..], &[0xAA; 8]].concat()).unwrap();
+  let err = FileKvBackend::open(huge_dir.path()).err().unwrap();
+  assert!(err.contains("exceeds maximum") || err.contains("corrupt"), "unexpected error: {err}");
+
+  let zero_dir = TempDir::new("file-kv-zero-len");
+  std::fs::write(zero_dir.join("zero.kvlog"), 0u32.to_le_bytes()).unwrap();
+  assert!(FileKvBackend::open(zero_dir.path()).is_err());
+
+  // 3. Torn-tail recovery (truncated 2-byte header and truncated payload) preserves prior records and truncates tail.
+  let torn_dir = TempDir::new("file-kv-torn-tail");
+  let log_path = torn_dir.join("s.kvlog");
+  {
+    let fb = FileKvBackend::open(torn_dir.path()).unwrap();
+    fb.set("s".into(), "k1".into(), b"v1".to_vec(), None).await.unwrap();
+  }
+  let valid_len = std::fs::metadata(&log_path).unwrap().len();
+  // Case A: truncated 2-byte header.
+  {
+    let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+    f.write_all(&[0x10, 0x00]).unwrap();
+  }
+  {
+    let fb = FileKvBackend::open(torn_dir.path()).unwrap();
+    assert_eq!(std::fs::metadata(&log_path).unwrap().len(), valid_len);
+    assert_eq!(fb.get("s".into(), "k1".into()).await.unwrap().as_deref(), Some(b"v1".as_slice()));
+    fb.set("s".into(), "k2".into(), b"v2".to_vec(), None).await.unwrap();
+  }
+  let valid_len_2 = std::fs::metadata(&log_path).unwrap().len();
+  // Case B: valid length header (100) with only 12 payload bytes.
+  {
+    let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+    f.write_all(&100u32.to_le_bytes()).unwrap();
+    f.write_all(&[0x55; 12]).unwrap();
+  }
+  {
+    let fb = FileKvBackend::open(torn_dir.path()).unwrap();
+    assert_eq!(std::fs::metadata(&log_path).unwrap().len(), valid_len_2);
+    assert_eq!(fb.get("s".into(), "k1".into()).await.unwrap().as_deref(), Some(b"v1".as_slice()));
+    assert_eq!(fb.get("s".into(), "k2".into()).await.unwrap().as_deref(), Some(b"v2".as_slice()));
+  }
+
+  // 4. Failed disk persistence rolls back in-memory KvStore state across all mutating operations.
+  let rb_dir = TempDir::new("file-kv-rollback");
+  let rb_log = rb_dir.join("s.kvlog");
+  let fb = FileKvBackend::open(rb_dir.path()).unwrap();
+  fb.set("s".into(), "k1".into(), b"v1".to_vec(), None).await.unwrap();
+  fb.set("s".into(), "k2".into(), b"v2".to_vec(), None).await.unwrap();
+  assert_eq!(fb.increment("s".into(), "cnt".into(), 10, None).await.unwrap(), 10);
+  let ver_k1 = fb.get_versioned("s".into(), "k1".into()).await.unwrap().unwrap().version;
+
+  // Sabotage s.kvlog by replacing it with a directory so OpenOptions::open fails deterministically.
+  std::fs::remove_file(&rb_log).unwrap();
+  std::fs::create_dir(&rb_log).unwrap();
+
+  assert!(fb.set("s".into(), "k1".into(), b"bad".to_vec(), None).await.is_err());
+  assert_eq!(fb.get("s".into(), "k1".into()).await.unwrap().as_deref(), Some(b"v1".as_slice()));
+
+  assert!(fb.delete("s".into(), "k1".into()).await.is_err());
+  assert_eq!(fb.get("s".into(), "k1".into()).await.unwrap().as_deref(), Some(b"v1".as_slice()));
+
+  assert!(fb.increment("s".into(), "cnt".into(), 5, None).await.is_err());
+  assert_eq!(fb.get("s".into(), "cnt".into()).await.unwrap().as_deref(), Some(b"10".as_slice()));
+
+  assert!(fb.compare_and_swap("s".into(), "k1".into(), Some(ver_k1), b"bad-cas".to_vec(), None).await.is_err());
+  let after_cas = fb.get_versioned("s".into(), "k1".into()).await.unwrap().unwrap();
+  assert_eq!((after_cas.value.as_slice(), after_cas.version), (b"v1".as_slice(), ver_k1));
+
+  assert!(
+    fb.set_many("s".into(), vec![KvSetEntry { key: "k1".into(), value: b"bad-batch".to_vec(), ttl_ms: None }, KvSetEntry { key: "new_k".into(), value: b"nv".to_vec(), ttl_ms: None }], None,)
+      .await
+      .is_err()
+  );
+  assert_eq!(fb.get("s".into(), "k1".into()).await.unwrap().as_deref(), Some(b"v1".as_slice()));
+  assert_eq!(fb.get("s".into(), "new_k".into()).await.unwrap(), None);
+
+  assert!(fb.delete_many("s".into(), vec!["k1".into(), "k2".into()]).await.is_err());
+  assert_eq!(fb.get("s".into(), "k1".into()).await.unwrap().as_deref(), Some(b"v1".as_slice()));
+  assert_eq!(fb.get("s".into(), "k2".into()).await.unwrap().as_deref(), Some(b"v2".as_slice()));
+
+  std::fs::remove_dir(&rb_log).unwrap();
+}
+
+#[cfg(feature = "bridges")]
+#[tokio::test]
+async fn fs_read_file_range_at_exact_max_payload_bytes_budget() {
+  use cordis_fs::{Fs, MemoryFs};
+  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_package_wasm::wire::fs::{ReadFileRangeRequest, ReadFileRangeResponse};
+
+  let fs = Fs::new();
+  let _m = fs.mount("mem:///", Arc::new(MemoryFs::new())).unwrap();
+  fs.mkdir_all(Url::parse("mem:///sandbox/sub/").unwrap()).await.unwrap();
+  let expected: Vec<u8> = (0..10_000usize).map(|i| (i % 251) as u8).collect();
+  fs.write_file(Url::parse("mem:///sandbox/sub/exact.bin").unwrap(), expected.clone()).await.unwrap();
+  let svc = fs_rpc_service(WasmFsScope::new(fs, Url::parse("mem:///sandbox/").unwrap()).unwrap());
+  let limits = WasmResourceLimits { max_payload_bytes: 4096, ..Default::default() };
+  let caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits).with_fs_root(Some("sub".into()));
+
+  // Requesting length == max_payload_bytes must succeed without failing response framing budget.
+  let mut actual = Vec::new();
+  let mut offset = 0u64;
+  loop {
+    let raw = svc.call_with_context(&caller, "read_file_range", encode_postcard(&ReadFileRangeRequest { path: "exact.bin".into(), offset, length: 4096 }).unwrap()).await.unwrap();
+    assert!(raw.len() <= caller.max_payload_bytes());
+    let resp: ReadFileRangeResponse = decode_postcard(&raw).unwrap();
+    assert!(!resp.data.is_empty() || resp.eof);
+    offset += resp.data.len() as u64;
+    actual.extend_from_slice(&resp.data);
+    if resp.eof {
+      break;
+    }
+  }
+  assert_eq!(actual, expected);
+
+  // Requesting length == max_payload_bytes + 1 must still be rejected.
+  assert!(svc.call_with_context(&caller, "read_file_range", encode_postcard(&ReadFileRangeRequest { path: "exact.bin".into(), offset: 0, length: 4097 }).unwrap()).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_time_instance_pin_and_fifo_idle_eviction() {
+  let ctx = Context::new();
+
+  // 1. Pinned affinity instance survives max_invocations_per_instance recycling until pin is dropped.
+  let l_inv = permissive_loader(WasmResourceLimits { max_concurrent_instances: 2, max_invocations_per_instance: Some(1), ..Default::default() });
+  let (f_inv, h_inv, _) = mount_active(&ctx, &l_inv, "pin-inv", compile_plugin("pin-inv", PluginSpec::default()), Inject::default(), None).await;
+  let ((), pinned_id, pin) = h_inv.call_service_typed_with_pin::<(), ()>("s", "p", &()).await.unwrap();
+  h_inv.call_service_typed_on_instance::<(), ()>(pinned_id, "s", "p", &()).await.unwrap();
+  drop(pin);
+  assert!(h_inv.call_service_typed_on_instance::<(), ()>(pinned_id, "s", "p", &()).await.unwrap_err().to_string().contains("recycled or disposed"));
+  f_inv.dispose().await.unwrap();
+
+  // 2. Pinned affinity instance survives idle_ttl eviction while pinned, and is evicted once unpinned.
+  let l_ttl = permissive_loader(WasmResourceLimits { max_concurrent_instances: 2, idle_ttl: Some(Duration::from_secs(10)), ..Default::default() });
+  let (f_ttl, h_ttl, _) = mount_active(&ctx, &l_ttl, "pin-ttl", compile_plugin("pin-ttl", PluginSpec::default()), Inject::default(), None).await;
+  let ((), ttl_id, ttl_pin) = h_ttl.call_service_typed_with_pin::<(), ()>("s", "p", &()).await.unwrap();
+  tokio::time::advance(Duration::from_secs(20)).await;
+  h_ttl.call_service_typed_on_instance::<(), ()>(ttl_id, "s", "p", &()).await.unwrap();
+  tokio::time::advance(Duration::from_secs(20)).await;
+  drop(ttl_pin);
+  assert!(h_ttl.call_service_typed_on_instance::<(), ()>(ttl_id, "s", "p", &()).await.unwrap_err().to_string().contains("recycled or disposed"));
+  f_ttl.dispose().await.unwrap();
+
+  // 3. FIFO oldest-first idle checkout rotates across idle instances and evicts expired ones promptly.
+  let l_fifo = permissive_loader(WasmResourceLimits { max_concurrent_instances: 2, prewarm_instances: 2, idle_ttl: Some(Duration::from_secs(10)), ..Default::default() });
+  let (f_fifo, h_fifo, _) = mount_active(&ctx, &l_fifo, "fifo-pool", compile_plugin("fifo-pool", PluginSpec::default()), Inject::default(), None).await;
+
+  // Two sequential calls rotate oldest-first (FIFO) instead of repeatedly popping the newest instance (LIFO).
+  tokio::time::advance(Duration::from_secs(1)).await;
+  let (_, first_out) = h_fifo.call_service_typed_with_affinity::<(), ()>("s", "p", &()).await.unwrap();
+  tokio::time::advance(Duration::from_secs(1)).await;
+  let (_, second_out) = h_fifo.call_service_typed_with_affinity::<(), ()>("s", "p", &()).await.unwrap();
+  assert_ne!(first_out, second_out);
+
+  // Refresh first_out at +6s (7s idle), then advance 5s so second_out is 11s idle (>10s TTL) and first_out is 5s idle.
+  tokio::time::advance(Duration::from_secs(6)).await;
+  let (_, refreshed) = h_fifo.call_service_typed_with_affinity::<(), ()>("s", "p", &()).await.unwrap();
+  assert_eq!(refreshed, first_out);
+  tokio::time::advance(Duration::from_secs(5)).await;
+  // Next checkout must evict expired second_out and return still-fresh first_out.
+  let (_, survivor) = h_fifo.call_service_typed_with_affinity::<(), ()>("s", "p", &()).await.unwrap();
+  assert_eq!(survivor, first_out);
+  assert!(h_fifo.call_service_typed_on_instance::<(), ()>(second_out, "s", "p", &()).await.unwrap_err().to_string().contains("recycled or disposed"));
+  f_fifo.dispose().await.unwrap();
+}
