@@ -9,7 +9,6 @@ use cordis_cli::ConfigOutput;
 #[cfg(feature = "builder")]
 use cordis_cli::builder::{BuildError, validate_rust_plugin_source};
 use cordis_cli::cli::KeygenOptions;
-use cordis_cli::cli::scaffold::BuiltinTemplate;
 use cordis_cli::cli::{ConfigFormat, ConfigOptions};
 use cordis_cli::run_keygen;
 use cordis_cli::runtime::config::{DEFAULT_ENV_PREFIX, parse_cli_config_value, validate_secret_key_permissions};
@@ -367,14 +366,6 @@ fn secret_key_permissions_and_symlink_output_are_hardened() {
     assert!(err.contains("symlink"), "unexpected error: {err}");
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
   }
-}
-
-#[test]
-fn cpp_template_makefile_matches_example_build_flags() {
-  let makefile = BuiltinTemplate::WasmPluginCpp.files().iter().find(|f| f.path == "Makefile").expect("wasm-plugin-cpp template must include Makefile").contents;
-  assert!(makefile.contains("-I$(GEN_DIR) $(GEN_DIR)/plugin.c -o $(OUT_DIR)/plugin_wit.o"), "Makefile must compile plugin.c with -I$(GEN_DIR) into $(OUT_DIR)/plugin_wit.o:\n{makefile}");
-  assert!(makefile.contains("-fno-exceptions"), "Makefile must pass -fno-exceptions to clang++:\n{makefile}");
-  assert!(makefile.contains("$(OUT_DIR)/plugin_wit.o"), "Makefile must link $(OUT_DIR)/plugin_wit.o:\n{makefile}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

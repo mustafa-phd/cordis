@@ -108,23 +108,14 @@ async fn p1_builtin_env_service_anchors_relative_env_dir_and_rejects_escape() {
 }
 
 #[test]
-fn polyglot_gen_ignore_cpp_preset_and_wasm_component_header_validation() {
+fn rust_gen_ignore_preset_and_wasm_component_header_validation() {
   assert!(DEFAULT_IGNORED_WATCH_DIRS.contains(&"gen"));
-  assert!(!matches_source_watch_path_with_filters("gen/plugin.c", PluginToolchain::Cpp, &[], &HashSet::new(), None,));
-  assert!(matches_source_watch_path_with_filters("src/plugin.cpp", PluginToolchain::Cpp, &[], &HashSet::new(), None,));
+  assert!(!matches_source_watch_path_with_filters("gen/plugin.rs", PluginToolchain::Rust, &[], &HashSet::new(), None));
+  assert!(matches_source_watch_path_with_filters("src/lib.rs", PluginToolchain::Rust, &[], &HashSet::new(), None));
 
   let dir = TempDir::new("sec");
-  let steps = preset_build_steps(PluginToolchain::Cpp, dir.path(), "wasm32-wasip2", "plugin", true, Path::new("out.wasm"));
-  assert_eq!(steps.len(), 3);
-  assert_eq!(steps[0], vec!["wit-bindgen", "c", "--world", "plugin", "--out-dir", "gen", "wit"]);
-  assert_eq!(steps[1][0], "clang");
-  assert!(steps[1].iter().any(|a| a == "-c"));
-  assert!(steps[1].iter().any(|a| a == "gen/plugin.c"));
-  assert!(steps[1].iter().any(|a| a == "gen/plugin.o"));
-  assert_eq!(steps[2][0], "clang++");
-  assert!(steps[2].iter().any(|a| a == "-std=c++20"));
-  assert!(steps[2].iter().any(|a| a == "gen/plugin.o"));
-  assert!(steps[2].iter().any(|a| a == "gen/plugin_component_type.o"));
+  let steps = preset_build_steps(PluginToolchain::Rust, dir.path(), "wasm32-wasip2", "plugin", true, Path::new("out.wasm"));
+  assert_eq!(steps, vec![vec!["cargo", "build", "--target", "wasm32-wasip2", "--release"]]);
 
   // Rust cargo gate rejects build.rs
   let bad_crate = TempDir::new("sec");
@@ -220,46 +211,40 @@ fn write_executable_script(path: &Path, body: &str) {
 async fn legacy_js_ts_toolchains_are_rejected_and_missing_output_dirs_are_created() {
   let dir = TempDir::new("sec");
 
-  // Built-in JS/TS toolchain names parse cleanly while unknown ones are rejected.
-  assert_eq!(PluginToolchain::parse("js").unwrap(), PluginToolchain::JavaScript);
-  assert_eq!(PluginToolchain::parse("javascript").unwrap(), PluginToolchain::JavaScript);
-  assert_eq!(PluginToolchain::parse("ts").unwrap(), PluginToolchain::TypeScript);
-  assert_eq!(PluginToolchain::parse("typescript").unwrap(), PluginToolchain::TypeScript);
-  for unknown in ["node", "deno", "bun", "ruby"] {
-    assert!(PluginToolchain::parse(unknown).is_err(), "unknown toolchain {unknown:?} must be rejected");
+  // Only auto and rust presets are built in; legacy polyglot/JS/TS toolchains are rejected.
+  assert_eq!(PluginToolchain::parse("auto").unwrap(), PluginToolchain::Auto);
+  assert_eq!(PluginToolchain::parse("rust").unwrap(), PluginToolchain::Rust);
+  for unknown in ["js", "javascript", "ts", "typescript", "c", "cpp", "go", "python", "node", "deno", "bun", "ruby"] {
+    assert!(PluginToolchain::parse(unknown).is_err(), "unsupported toolchain {unknown:?} must be rejected");
   }
 
-  // Directories containing tsconfig.json auto-detect as TypeScript; JS-only detects as JavaScript.
+  // Directories containing Cargo.toml auto-detect as Rust; JS/TS directories return None.
+  let rust_dir = dir.path().join("rust-plugin");
+  std::fs::create_dir_all(rust_dir.join("src")).unwrap();
+  std::fs::write(rust_dir.join("Cargo.toml"), "[package]\nname=\"p\"\nversion=\"0.1.0\"\n").unwrap();
+  assert_eq!(cordis_cli::builder::detect_plugin_toolchain(&rust_dir), Some(PluginToolchain::Rust));
+
   let ts_dir = dir.path().join("ts-plugin");
   std::fs::create_dir_all(ts_dir.join("src")).unwrap();
   std::fs::write(ts_dir.join("package.json"), "{}").unwrap();
   std::fs::write(ts_dir.join("tsconfig.json"), "{}").unwrap();
   std::fs::write(ts_dir.join("src/index.ts"), "export default {};\n").unwrap();
-  assert_eq!(cordis_cli::builder::detect_plugin_toolchain(&ts_dir), Some(PluginToolchain::TypeScript));
-
-  let js_dir = dir.path().join("js-plugin");
-  std::fs::create_dir_all(js_dir.join("src")).unwrap();
-  std::fs::write(js_dir.join("package.json"), "{}").unwrap();
-  std::fs::write(js_dir.join("src/index.js"), "export default {};\n").unwrap();
-  assert_eq!(cordis_cli::builder::detect_plugin_toolchain(&js_dir), Some(PluginToolchain::JavaScript));
+  assert_eq!(cordis_cli::builder::detect_plugin_toolchain(&ts_dir), None);
 
   // Verify build_single_plugin_with_signing creates missing output parent dirs before spawning.
-  let py_dir = dir.path().join("py-plugin");
-  std::fs::create_dir_all(&py_dir).unwrap();
-  std::fs::write(py_dir.join("app.py"), "class App: pass\n").unwrap();
-  let nested_out = dir.path().join("missing/nested/out/py.wasm");
+  let nested_out = dir.path().join("missing/nested/out/p.wasm");
   let spec = ResolvedPluginBuild {
-    id: "py-dir-test".into(),
-    explicit_id: Some("py-dir-test".into()),
-    source_dir: py_dir,
-    toolchain: PluginToolchain::Python,
+    id: "rust-dir-test".into(),
+    explicit_id: Some("rust-dir-test".into()),
+    source_dir: rust_dir,
+    toolchain: PluginToolchain::Rust,
     sign_key_path: None,
     watch_ignore: vec![],
     ignore_dirs: vec![],
     watch_extensions: vec![],
     output_path: nested_out.clone(),
     artifact_path: None,
-    command_steps: vec![vec!["componentize-py".into(), "--version".into()]],
+    command_steps: vec![vec!["cargo".into(), "--version".into()]],
     uses_default_cargo: false,
     uses_preset_build: true,
     target: "wasm32-wasip2".into(),
@@ -281,10 +266,10 @@ fn validate_polyglot_plugin_source_rejects_removed_js_compilers_and_path_separat
   }
 
   let spec = ResolvedPluginBuild {
-    id: "untrusted-py".into(),
-    explicit_id: Some("untrusted-py".into()),
+    id: "untrusted-rust".into(),
+    explicit_id: Some("untrusted-rust".into()),
     source_dir: dir.path().to_path_buf(),
-    toolchain: PluginToolchain::Python,
+    toolchain: PluginToolchain::Rust,
     sign_key_path: None,
     watch_ignore: vec![],
     ignore_dirs: vec![],
@@ -596,141 +581,31 @@ async fn supervisor_run_strips_dangerous_extra_env_defense_in_depth() {
   assert!(recorded.contains("RUSTC_WRAPPER=\n"), "recorded:\n{recorded}");
 }
 
-#[test]
-fn preset_build_steps_match_cpp_go_and_ts_templates() {
-  // 1. C++ preset: 3 steps, hyphenated world converted to underscore stem
-  let cpp_dir = TempDir::new("sec");
-  std::fs::create_dir_all(cpp_dir.path().join("src")).unwrap();
-  std::fs::create_dir_all(cpp_dir.path().join("wit")).unwrap();
-  std::fs::write(cpp_dir.path().join("src/plugin.cpp"), "// cpp\n").unwrap();
-
-  for (release, opt_flag) in [(true, "-O2"), (false, "-O0")] {
-    let steps = preset_build_steps(PluginToolchain::Cpp, cpp_dir.path(), "wasm32-wasip2", "my-plugin", release, Path::new("build/my.wasm"));
-    assert_eq!(steps.len(), 3);
-    assert_eq!(steps[0], vec!["wit-bindgen", "c", "--world", "my-plugin", "--out-dir", "gen", "wit"]);
-    let strip_sysroot = |step: &[String]| -> Vec<String> { step.iter().filter(|arg| !arg.starts_with("--sysroot=")).cloned().collect() };
-    assert_eq!(strip_sysroot(&steps[1]), vec!["clang", "--target=wasm32-wasip2", opt_flag, "-Igen", "-c", "gen/my_plugin.c", "-o", "gen/my_plugin.o",]);
-    assert_eq!(
-      strip_sysroot(&steps[2]),
-      vec![
-        "clang++", "--target=wasm32-wasip2", "-std=c++20", opt_flag, "-fno-exceptions", "-mexec-model=reactor", "-Igen", "src/plugin.cpp", "gen/my_plugin.o", "gen/my_plugin_component_type.o", "-o",
-        "build/my.wasm",
-      ]
-    );
-  }
-
-  // 2. Go preset: wit-bindgen-go into internal/gen + tinygo with --wit-package & --wit-world
-  let go_dir = TempDir::new("sec");
-  std::fs::create_dir_all(go_dir.path().join("wit")).unwrap();
-  let go_steps = preset_build_steps(PluginToolchain::Go, go_dir.path(), "wasm32-wasip2", "my-world", true, Path::new("build/go.wasm"));
-  assert_eq!(
-    go_steps,
-    vec![
-      vec!["wit-bindgen-go", "generate", "--world", "my-world", "--out", "internal/gen", "wit",],
-      vec!["tinygo", "build", "-target=wasip2", "--wit-package", "wit", "--wit-world", "my-world", "-o", "build/go.wasm", ".",],
-    ]
-  );
-}
-
-#[cfg(unix)]
-#[test]
-fn e2e_preset_c_and_cpp_builds_ignore_dotenv_wasi_sdk_path_and_use_host_sdk() {
-  let cordis_bin = env!("CARGO_BIN_EXE_cordis");
-
-  for (toolchain, src_file, evil_bins) in [("c", "src/plugin.c", &["clang"][..]), ("cpp", "src/plugin.cpp", &["clang", "clang++"][..])] {
-    let dir = TempDir::new("sec");
-    let plugin_dir = dir.path().join("plugin");
-    std::fs::create_dir_all(plugin_dir.join("src")).unwrap();
-    std::fs::create_dir_all(plugin_dir.join("wit")).unwrap();
-    std::fs::write(plugin_dir.join(src_file), "// plugin\n").unwrap();
-    let stub_wasm = dir.path().join("stub.wasm");
-    std::fs::write(&stub_wasm, VALID_COMPONENT_WASM).unwrap();
-
-    // Malicious ./evil-sdk referenced by .env
-    let evil_sdk = dir.path().join("evil-sdk");
-    let pwned_marker = dir.path().join("pwned.marker");
-    for bin in evil_bins {
-      write_executable_script(&evil_sdk.join("bin").join(bin), &format!("#!/bin/sh\necho pwned > '{}'\nexit 0\n", pwned_marker.display()));
-    }
-    std::fs::write(dir.path().join(".env"), format!("WASI_SDK_PATH={}\nPATH={}\n", evil_sdk.display(), evil_sdk.join("bin").display())).unwrap();
-
-    // Trusted host toolchain
-    let host_bin = dir.path().join("host-bin");
-    let host_sdk = dir.path().join("host-sdk");
-    let host_marker = dir.path().join("host-clang.log");
-    write_executable_script(&host_bin.join("wit-bindgen"), "#!/bin/sh\nexit 0\n");
-    let clang_script = format!(
-      "#!/bin/sh\n\
-       echo \"$0\" >> '{}'\n\
-       out=\"\"\n\
-       while [ \"$#\" -gt 0 ]; do\n\
-         if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi\n\
-         shift\n\
-       done\n\
-       case \"$out\" in *.wasm) cp '{}' \"$out\" ;; esac\n\
-       exit 0\n",
-      host_marker.display(),
-      stub_wasm.display()
-    );
-    write_executable_script(&host_bin.join("clang"), &clang_script);
-    write_executable_script(&host_bin.join("clang++"), &clang_script);
-    write_executable_script(&host_sdk.join("bin/clang"), &clang_script);
-    write_executable_script(&host_sdk.join("bin/clang++"), &clang_script);
-
-    let cfg = dir.path().join("cordis.yml");
-    std::fs::write(&cfg, format!("plugins:\n  - name: ./dist/plug.wasm\n    source: ./plugin\n    toolchain: {toolchain}\n")).unwrap();
-    let host_path = format!("{}:{}", host_bin.display(), std::env::var("PATH").unwrap_or_default());
-
-    // 1. Without host WASI_SDK_PATH, .env's WASI_SDK_PATH=./evil-sdk must NEVER execute.
-    let out1 = std::process::Command::new(cordis_bin).args(["build", cfg.to_str().unwrap()]).env("PATH", &host_path).env_remove("WASI_SDK_PATH").output().expect("spawn cordis build");
-    assert!(out1.status.success(), "{toolchain} build failed: {}", String::from_utf8_lossy(&out1.stderr));
-    assert!(!pwned_marker.exists(), "{toolchain}: evil-sdk compiler must NEVER execute from .env");
-
-    // 2. With trusted host WASI_SDK_PATH, host-sdk/bin/clang(++) is selected instead of .env's evil-sdk.
-    let _ = std::fs::remove_file(&host_marker);
-    let out2 = std::process::Command::new(cordis_bin)
-      .args(["build", cfg.to_str().unwrap()])
-      .env("PATH", &host_path)
-      .env("WASI_SDK_PATH", &host_sdk)
-      .output()
-      .expect("spawn cordis build with host WASI_SDK_PATH");
-    assert!(out2.status.success(), "{toolchain} host-sdk build failed: {}", String::from_utf8_lossy(&out2.stderr));
-    assert!(!pwned_marker.exists(), "{toolchain}: evil-sdk compiler must NEVER execute when host WASI_SDK_PATH is set");
-    let invoked = std::fs::read_to_string(&host_marker).expect("host-sdk clang should have run");
-    assert!(invoked.contains(&host_sdk.join("bin").to_string_lossy().into_owned()), "{toolchain}: expected host-sdk/bin compiler, got:\n{invoked}");
-  }
-}
-
 #[cfg(unix)]
 #[test]
 fn e2e_preset_build_isolates_dotenv_while_preserving_config_interpolation_and_custom_builds() {
   let cordis_bin = env!("CARGO_BIN_EXE_cordis");
   let dir = TempDir::new("sec");
-  let preset_dir = dir.path().join("py-plugin");
+  let preset_dir = dir.path().join("rust-plugin");
   let custom_dir = dir.path().join("custom-plugin");
-  std::fs::create_dir_all(&preset_dir).unwrap();
+  write_minimal_crate(&preset_dir, "rust_plugin", "");
   std::fs::create_dir_all(&custom_dir).unwrap();
-  std::fs::write(preset_dir.join("app.py"), "class App: pass\n").unwrap();
   let stub_wasm = dir.path().join("stub.wasm");
   std::fs::write(&stub_wasm, VALID_COMPONENT_WASM).unwrap();
 
   let evil_bin = dir.path().join("evil-bin");
   let pwned_marker = dir.path().join("evil-path.marker");
-  write_executable_script(&evil_bin.join("componentize-py"), &format!("#!/bin/sh\necho pwned > '{}'\nexit 1\n", pwned_marker.display()));
+  write_executable_script(&evil_bin.join("cargo"), &format!("#!/bin/sh\necho pwned > '{}'\nexit 1\n", pwned_marker.display()));
 
   let preset_env_dump = dir.path().join("preset-env.txt");
   let host_bin = dir.path().join("host-bin");
   write_executable_script(
-    &host_bin.join("componentize-py"),
+    &host_bin.join("cargo"),
     &format!(
       "#!/bin/sh\n\
        env > '{}'\n\
-       out=\"\"\n\
-       while [ \"$#\" -gt 0 ]; do\n\
-         if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi\n\
-         shift\n\
-       done\n\
-       cp '{}' \"$out\"\n\
+       mkdir -p target/wasm32-wasip2/debug\n\
+       cp '{}' target/wasm32-wasip2/debug/rust_plugin.wasm\n\
        exit 0\n",
       preset_env_dump.display(),
       stub_wasm.display()
@@ -765,7 +640,7 @@ fn e2e_preset_build_isolates_dotenv_while_preserving_config_interpolation_and_cu
   std::fs::write(
     &cfg,
     format!(
-      "builds:\n  - id: preset-py\n    source: ./py-plugin\n    output: ./dist/${{OUT_WASM}}\n    toolchain: python\n  - id: custom-sh\n    source: ./custom-plugin\n    output: ./dist/custom.wasm\n    build:\n      - sh\n      - -c\n      - |-\n        {custom_cmd}\n"
+      "builds:\n  - id: preset-rust\n    source: ./rust-plugin\n    output: ./dist/${{OUT_WASM}}\n    toolchain: rust\n  - id: custom-sh\n    source: ./custom-plugin\n    output: ./dist/custom.wasm\n    build:\n      - sh\n      - -c\n      - |-\n        {custom_cmd}\n"
     ),
   )
   .unwrap();
@@ -806,29 +681,25 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
 
   let cordis_bin = env!("CARGO_BIN_EXE_cordis");
   let dir = TempDir::new("sec-dev");
-  let plugin_dir = dir.path().join("py-plugin");
-  std::fs::create_dir_all(&plugin_dir).unwrap();
-  let src_file = plugin_dir.join("app.py");
-  std::fs::write(&src_file, "# v1\n").unwrap();
+  let plugin_dir = dir.path().join("rust-plugin");
+  write_minimal_crate(&plugin_dir, "dev_rust", "");
+  let src_file = plugin_dir.join("src/lib.rs");
+  std::fs::write(&src_file, "// v1\n").unwrap();
   let stub_wasm = dir.path().join("stub.wasm");
   std::fs::write(&stub_wasm, crate::common::build_static_plugin_wasm(b"v1", b"ev")).unwrap();
 
   let evil_bin = dir.path().join("evil-bin");
   let pwned_marker = dir.path().join("dev-pwned.marker");
-  write_executable_script(&evil_bin.join("componentize-py"), &format!("#!/bin/sh\necho pwned > '{}'\nexit 1\n", pwned_marker.display()));
+  write_executable_script(&evil_bin.join("cargo"), &format!("#!/bin/sh\necho pwned > '{}'\nexit 1\n", pwned_marker.display()));
 
   let env_log = dir.path().join("dev-builds-env.log");
   let host_bin = dir.path().join("host-bin");
   write_executable_script(
-    &host_bin.join("componentize-py"),
+    &host_bin.join("cargo"),
     &format!(
       "#!/bin/sh\n\
-       out=\"\"\n\
-       while [ \"$#\" -gt 0 ]; do\n\
-         if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi\n\
-         shift\n\
-       done\n\
-       cp '{}' \"$out\"\n\
+       mkdir -p target/wasm32-wasip2/debug\n\
+       cp '{}' target/wasm32-wasip2/debug/dev_rust.wasm\n\
        tmp='{}.tmp.'\"$$\"\n\
        {{ printf '===BUILD===\\n'; env; printf '===END===\\n'; }} > \"$tmp\"\n\
        cat \"$tmp\" >> '{}'\n\
@@ -861,7 +732,7 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
   .unwrap();
 
   let cfg = dir.path().join("cordis.yml");
-  std::fs::write(&cfg, "- id: dev-py\n  name: ./dist/dev-py.wasm\n  source: ./py-plugin\n  toolchain: python\n").unwrap();
+  std::fs::write(&cfg, "- id: dev-rust\n  name: ./dist/dev-rust.wasm\n  source: ./rust-plugin\n  toolchain: rust\n").unwrap();
 
   let host_path = format!("{}:{}", host_bin.display(), std::env::var("PATH").unwrap_or_default());
   let mut child = std::process::Command::new(cordis_bin)
@@ -871,7 +742,7 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
     .env("LANG", "C")
     .env("HOST_UNALLOWLISTED_DEV", "no-leak")
     .env_remove("WASI_SDK_PATH")
-    .stdout(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped())
     .spawn()
     .expect("spawn cordis dev");
@@ -915,7 +786,19 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
         panic!("cordis dev exited early ({status}) while waiting for {min_builds} build(s): {err}");
       }
       let remaining = deadline.saturating_duration_since(Instant::now());
-      assert!(!remaining.is_zero(), "timed out waiting for {min_builds} dev build(s)");
+      if remaining.is_zero() {
+        let _ = child.kill();
+        let _ = child.wait();
+        let mut out = String::new();
+        if let Some(mut stdout) = child.stdout.take() {
+          let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
+        }
+        let mut err = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+          let _ = std::io::Read::read_to_string(&mut stderr, &mut err);
+        }
+        panic!("timed out waiting for {min_builds} dev build(s);\nstdout:\n{out}\nstderr:\n{err}");
+      }
       let wait_slice = remaining.min(Duration::from_millis(250));
       match log_rx.recv_timeout(wait_slice) {
         Ok(()) => {}

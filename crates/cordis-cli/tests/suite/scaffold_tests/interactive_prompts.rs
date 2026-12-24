@@ -68,41 +68,19 @@ fn interactive_template_picker_selects_templates_and_handles_retry() {
 }
 
 #[test]
-fn interactive_template_picker_lists_and_selects_all_six_templates() {
-  // Numeric selection 3 -> wasm-plugin-c
-  let r_c = run_cli(&["c-demo"], Some("3\n"));
-  assert_eq!(r_c.code, 0, "output: {}", r_c.output);
-  assert!(r_c.stdout.contains("[1-8 or name]"), "interactive picker prompt must show [1-8 or name]:\n{}", r_c.stdout);
-  for expected in ["rust-app", "wasm-plugin", "wasm-plugin-c", "wasm-plugin-cpp", "wasm-plugin-go", "wasm-plugin-python", "wasm-plugin-js", "wasm-plugin-ts"] {
-    assert!(r_c.stdout.contains(expected), "interactive picker must list {expected}:\n{}", r_c.stdout);
+fn interactive_template_picker_lists_and_selects_builtin_templates() {
+  let r_rust = run_cli(&["rust-demo"], Some("1\n"));
+  assert_eq!(r_rust.code, 0, "output: {}", r_rust.output);
+  assert!(r_rust.stdout.contains("[1-2 or name]"), "interactive picker prompt must show [1-2 or name]:\n{}", r_rust.stdout);
+  for expected in ["rust-app", "wasm-plugin"] {
+    assert!(r_rust.stdout.contains(expected), "interactive picker must list {expected}:\n{}", r_rust.stdout);
   }
-  assert!(r_c.cwd.join("c-demo/src/plugin.c").exists());
-  assert!(r_c.cwd.join("c-demo/wit/cordis-plugin.wit").exists());
+  assert!(r_rust.cwd.join("rust-demo/src/main.rs").exists());
 
-  // Numeric selection 4 -> wasm-plugin-cpp
-  let r_cpp = run_cli(&["cpp-demo"], Some("4\n"));
-  assert_eq!(r_cpp.code, 0, "output: {}", r_cpp.output);
-  assert!(r_cpp.cwd.join("cpp-demo/src/plugin.cpp").exists());
-
-  // Numeric selection 5 -> wasm-plugin-go
-  let r_go = run_cli(&["go-demo"], Some("5\n"));
-  assert_eq!(r_go.code, 0, "output: {}", r_go.output);
-  assert!(r_go.cwd.join("go-demo/main.go").exists());
-
-  // Numeric selection 6 -> wasm-plugin-python
-  let r_py = run_cli(&["py-demo"], Some("6\n"));
-  assert_eq!(r_py.code, 0, "output: {}", r_py.output);
-  assert!(r_py.cwd.join("py-demo/app.py").exists());
-
-  // Numeric selection 7 -> wasm-plugin-js
-  let r_js = run_cli(&["js-demo"], Some("7\n"));
-  assert_eq!(r_js.code, 0, "output: {}", r_js.output);
-  assert!(r_js.cwd.join("js-demo/src/plugin.js").exists());
-
-  // Numeric selection 8 -> wasm-plugin-ts
-  let r_ts = run_cli(&["ts-demo"], Some("8\n"));
-  assert_eq!(r_ts.code, 0, "output: {}", r_ts.output);
-  assert!(r_ts.cwd.join("ts-demo/src/plugin.ts").exists());
+  let r_wasm = run_cli(&["wasm-demo"], Some("2\n"));
+  assert_eq!(r_wasm.code, 0, "output: {}", r_wasm.output);
+  assert!(r_wasm.cwd.join("wasm-demo/src/lib.rs").exists());
+  assert!(r_wasm.cwd.join("wasm-demo/cordis.yml").exists());
 }
 
 #[test]

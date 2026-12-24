@@ -138,7 +138,11 @@ mod net {
         loop {
           match st
             .handle
-            .call_service_typed::<HttpStreamChunkRequest, HttpStreamChunkResponse>(SERVICE_SERVER, "stream_chunk", &HttpStreamChunkRequest { stream_id: st.stream_id, max_bytes: Some(chunk_budget) })
+            .call_service_typed::<HttpStreamChunkRequest, HttpStreamChunkResponse>(
+              SERVICE_SERVER,
+              "stream_chunk",
+              &HttpStreamChunkRequest { stream_id: st.stream_id, max_bytes: Some(u32::try_from(chunk_budget).unwrap_or(u32::MAX)) },
+            )
             .await
           {
             Ok(resp) => {
@@ -776,7 +780,7 @@ mod net {
               let req: HttpStreamReadRequest = decode_rpc(&payload)?;
               let handle = lock(&registry).get_owned(req.stream_id, &caller)?;
               let max_chunk = caller.max_payload_bytes().saturating_sub(STREAM_READ_ENVELOPE_OVERHEAD).max(1);
-              let limit = req.max_bytes.unwrap_or(max_chunk).clamp(1, max_chunk);
+              let limit = req.max_bytes.map(|b| usize::try_from(b).unwrap_or(usize::MAX)).unwrap_or(max_chunk).clamp(1, max_chunk);
 
               let mut state = handle.state.lock().await;
               let StreamState::Download { stream, pending } = &mut *state else {
@@ -884,7 +888,8 @@ mod net {
                   }
                 }
               }
-              encode_rpc(&HttpStreamWriteResponse { written: len })
+              let written = u32::try_from(len).map_err(|_| format!("HTTP upload chunk ({len} bytes) exceeds u32::MAX"))?;
+              encode_rpc(&HttpStreamWriteResponse { written })
             }
             "stream_finish" => {
               let req: HttpStreamFinishRequest = decode_rpc(&payload)?;
@@ -3001,31 +3006,115 @@ pub mod ssr {
 
   #[cfg(feature = "template")]
   const MAX_CONCURRENT_TEMPLATE_RENDERS: usize = 32;
+  #[cfg(feature = "template")]
+  const TEMPLATE_RENDER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
   #[cfg(feature = "template")]
-  fn redact_vm_err(kind: cordis_template::VmErrorKind) -> &'static str {
-    match kind {
-      cordis_template::VmErrorKind::FuelExhausted { .. } => "template eval error: fuel exhausted",
-      cordis_template::VmErrorKind::DepthExceeded { .. } => "template eval error: depth exceeded",
-      cordis_template::VmErrorKind::LoopLimitExceeded { .. } => "template eval error: loop limit exceeded",
-      cordis_template::VmErrorKind::AllocationLimitExceeded { .. } => "template eval error: allocation limit exceeded",
-      cordis_template::VmErrorKind::UnknownHostFunction(_) => "template eval error: host function not allowlisted",
-      cordis_template::VmErrorKind::HostCallFailed(_) => "template eval error: host call failed",
-      cordis_template::VmErrorKind::TypeMismatch(_) => "template eval error: type mismatch",
-      cordis_template::VmErrorKind::ArithmeticError(_) => "template eval error: arithmetic error",
+  struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+  #[cfg(feature = "template")]
+  impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+      self.0.store(true, Ordering::Relaxed);
     }
   }
 
   #[cfg(feature = "template")]
   fn redact_template_err(err: cordis_template::TemplateError) -> &'static str {
-    match err {
-      cordis_template::TemplateError::Cache(_) => "TEMPLATE_NOT_FOUND",
-      cordis_template::TemplateError::Parse { .. } => "template parse error",
-      cordis_template::TemplateError::Vm { kind, .. } => redact_vm_err(kind),
-      cordis_template::TemplateError::Render(_) => "template render error",
-      cordis_template::TemplateError::Integrity(_) => "template integrity error",
-      cordis_template::TemplateError::Codec(_) => "template codec error",
+    err.redacted_message()
+  }
+
+  #[cfg(feature = "template")]
+  fn normalize_template_namespace(raw: &str) -> Option<std::path::PathBuf> {
+    let mut out = std::path::PathBuf::new();
+    for seg in raw.split(['/', '\\']) {
+      if seg.is_empty() || seg == "." {
+        continue;
+      }
+      if seg == ".." {
+        return None;
+      }
+      out.push(seg);
     }
+    (!out.as_os_str().is_empty()).then_some(out)
+  }
+
+  #[cfg(feature = "template")]
+  fn resolve_scoped_template_path(ns: &str, raw_path: &str) -> Result<(std::path::PathBuf, std::path::PathBuf), cordis_template::TemplateError> {
+    use std::path::{Component, Path};
+    let ns_path = normalize_template_namespace(ns).ok_or_else(|| cordis_template::TemplateError::Cache(format!("invalid template namespace `{ns}`")))?;
+    if raw_path.starts_with(['/', '\\']) || raw_path.contains(['\\', '\0']) {
+      return Err(cordis_template::TemplateError::Cache(format!("template path `{raw_path}` is not allowed within namespace `{ns}`")));
+    }
+    let (mut joined, mut has_normal) = (ns_path.clone(), false);
+    for comp in Path::new(raw_path).components() {
+      match comp {
+        Component::CurDir => {}
+        Component::Normal(seg) => {
+          joined.push(seg);
+          has_normal = true;
+        }
+        Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+          return Err(cordis_template::TemplateError::Cache(format!("template path `{raw_path}` escapes namespace `{ns}`")));
+        }
+      }
+    }
+    if !has_normal || !joined.starts_with(&ns_path) || joined == ns_path {
+      return Err(cordis_template::TemplateError::Cache(format!("template path `{raw_path}` escapes namespace `{ns}`")));
+    }
+    Ok((ns_path, joined))
+  }
+
+  #[cfg(feature = "template")]
+  fn resolve_relative_template_import(base_path: &std::path::Path, import_path: &str) -> Option<std::path::PathBuf> {
+    use std::path::{Component, Path, PathBuf};
+    if import_path.starts_with(['/', '\\']) || import_path.contains(['\\', '\0']) {
+      return None;
+    }
+    let mut parts: Vec<std::ffi::OsString> = base_path
+      .parent()
+      .into_iter()
+      .flat_map(Path::components)
+      .filter_map(|c| match c {
+        Component::Normal(s) => Some(s.to_os_string()),
+        _ => None,
+      })
+      .collect();
+    for comp in Path::new(import_path).components() {
+      match comp {
+        Component::CurDir => {}
+        Component::Normal(seg) => parts.push(seg.to_os_string()),
+        Component::ParentDir => {
+          parts.pop()?;
+        }
+        Component::RootDir | Component::Prefix(_) => return None,
+      }
+    }
+    (!parts.is_empty()).then(|| parts.into_iter().collect::<PathBuf>())
+  }
+
+  #[cfg(feature = "template")]
+  fn validate_namespace_imports(
+    svc: &cordis_template::TemplateService, root_path: &std::path::Path, root_tpl: &Arc<cordis_template::CompiledTemplate>, ns_path: &std::path::Path,
+  ) -> Result<(), cordis_template::TemplateError> {
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![(root_path.to_path_buf(), Arc::clone(root_tpl))];
+    visited.insert(root_path.to_path_buf());
+    while let Some((cur_path, cur_tpl)) = stack.pop() {
+      for imp in &cur_tpl.imports {
+        let Some(target) = resolve_relative_template_import(&cur_path, &imp.path) else {
+          return Err(cordis_template::TemplateError::Cache(format!("template import `{}` escapes namespace", imp.path)));
+        };
+        if !target.starts_with(ns_path) || target == ns_path {
+          return Err(cordis_template::TemplateError::Cache(format!("template import `{}` escapes namespace", imp.path)));
+        }
+        if visited.insert(target.clone()) {
+          let dep = svc.get_by_path(&target).ok_or_else(|| cordis_template::TemplateError::Cache(format!("template `{}` not found", target.display())))?;
+          stack.push((target, dep));
+        }
+      }
+    }
+    Ok(())
   }
 
   #[cfg(feature = "template")]
@@ -3117,14 +3206,34 @@ pub mod ssr {
             {
               let svc = caller.ctx().and_then(|c| c.get_service::<cordis_template::TemplateService>()).ok_or_else(|| "template service is not registered".to_owned())?;
               let permit = render_permits.acquire_owned().await.map_err(|_| "template renderer unavailable".to_owned())?;
-              let resp = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let props = if req.props.is_empty() { HashMap::new() } else { cordis_template::TemplateValue::from_postcard_map(&req.props).map_err(|e| redact_guest_err(e).to_owned())? };
-                svc.call(cordis_template::TemplateRequest { path: req.template_id, props }).map_err(|e| redact_template_err(e).to_owned())
-              })
+              let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+              let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
+              let task_cancel = Arc::clone(&cancel_flag);
+              let html = tokio::time::timeout(
+                TEMPLATE_RENDER_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                  let _permit = permit;
+                  let props = if req.props.is_empty() { HashMap::new() } else { cordis_template::TemplateValue::from_postcard_map(&req.props).map_err(|e| redact_guest_err(e).to_owned())? };
+                  let ns = svc.resolve_intercept().namespace;
+                  let (ns_path, resolved_path) = match ns.as_deref() {
+                    Some(ns_str) => {
+                      let (np, rp) = resolve_scoped_template_path(ns_str, &req.template_id).map_err(|e| redact_template_err(e).to_owned())?;
+                      (Some(np), rp)
+                    }
+                    None => (None, std::path::PathBuf::from(&req.template_id)),
+                  };
+                  let tpl = svc.get_by_path(&resolved_path).ok_or_else(|| redact_template_err(cordis_template::TemplateError::Cache("not found".into())).to_owned())?;
+                  if let Some(ref np) = ns_path {
+                    validate_namespace_imports(&svc, &resolved_path, &tpl, np).map_err(|e| redact_template_err(e).to_owned())?;
+                  }
+                  let rc = svc.render_context_for(&resolved_path).with_cancel_flag(task_cancel);
+                  cordis_template::render_to_string(&tpl, &props, &rc).map_err(|e| redact_template_err(e).to_owned())
+                }),
+              )
               .await
+              .map_err(|_| cordis_template::VmErrorKind::Cancelled.redacted_label().to_owned())?
               .map_err(|_| "template render task failed".to_owned())??;
-              encode_rpc(&RenderTemplateResponse { html: resp.html })
+              encode_rpc(&RenderTemplateResponse { html })
             }
             #[cfg(not(feature = "template"))]
             {

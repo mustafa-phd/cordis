@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use cordis_cli::cli::scaffold::{CreateArgs, to_valid_cargo_name, validate_template_rel_path};
 use cordis_cli::{ScaffoldOptions, run_scaffold_with_args};
 
@@ -137,87 +135,12 @@ fn public_helpers_and_postcard_round_trip() {
 }
 
 #[test]
-fn scaffolds_all_non_rust_wasm_language_templates_with_exact_wit_parity() {
-  let canonical_wit = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cordis-package-wasm/wit/plugin.wit")).expect("read canonical v1.0.0 plugin.wit");
-
-  let cases: &[(&str, &str, &str, &str, &str)] = &[
-    ("wasm-plugin-c", "my-c-plugin", "src/plugin.c", "c", "standard"),
-    ("wasm-plugin-cpp", "my-cpp-plugin", "src/plugin.cpp", "cpp", "standard"),
-    ("wasm-plugin-go", "my-go-plugin", "main.go", "go", "standard"),
-    ("wasm-plugin-python", "my-py-plugin", "app.py", "python", "polyglot"),
-  ];
-
-  for &(template, project, guest_file, toolchain, profile) in cases {
-    let crate_ident = project.replace('-', "_");
-
-    // 1. --dry-run lists planned files without writing to disk
-    let dry = run_cli(&[project, "--template", template, "--dry-run"], None);
-    assert_eq!(dry.code, 0, "dry-run {template} failed: {}", dry.output);
-    assert!(dry.stdout.contains(&format!("Template: {template} (built-in offline)")));
-    assert!(dry.stdout.contains(&format!("{project}/wit/cordis-plugin.wit")));
-    assert!(dry.stdout.contains(&format!("{project}/{guest_file}")));
-    assert!(!dry.cwd.join(project).exists());
-
-    // 2. Real scaffold writes files with rendered placeholders and exact WIT parity
-    let res = run_cli(&[project, "--template", template, "--yes"], None);
-    assert_eq!(res.code, 0, "scaffold {template} failed: {}", res.output);
-
-    let wit = std::fs::read_to_string(res.cwd.join(project).join("wit/cordis-plugin.wit")).expect("read scaffolded wit/cordis-plugin.wit");
-    assert_eq!(wit, canonical_wit, "template {template} wit/cordis-plugin.wit must match canonical v1.0.0 host WIT");
-    assert!(wit.contains("package cordis:plugin@1.0.0;"));
-
-    let guest_src = std::fs::read_to_string(res.cwd.join(project).join(guest_file)).expect("read scaffolded guest source");
-    assert!(guest_src.contains(project));
-    assert!(!guest_src.contains("{{project_name}}"));
-    assert!(!guest_src.contains("{{crate_name}}"));
-    if template == "wasm-plugin-go" {
-      assert!(guest_src.contains(&format!("\"{project}/internal/gen/cordis/plugin/guest\"")), "Go template must import generated bindings from module path {project}");
-    }
-
-    let yml = std::fs::read_to_string(res.cwd.join(project).join("cordis.yml")).expect("read scaffolded cordis.yml");
-    assert!(yml.contains(&format!("- id: {project}")));
-    assert!(yml.contains(&format!("./build/{crate_ident}.wasm")));
-    assert!(yml.contains("source: ."));
-    assert!(yml.contains(&format!("toolchain: {toolchain}")));
-    assert!(yml.contains(&format!("profile: {profile}")));
-    assert!(yml.contains(&format!("cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk --plugin-name {project}")));
-    assert!(yml.contains(&format!("cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk --plugin-name {project}")));
-
-    let readme = std::fs::read_to_string(res.cwd.join(project).join("README.md")).expect("read scaffolded README.md");
-    assert!(readme.contains("cordis dev"));
-    assert!(readme.contains("cordis build"));
-    assert!(readme.contains(&format!("cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk --plugin-name {project}")));
-    assert!(readme.contains(&format!("cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk --plugin-name {project}")));
-    assert!(readme.contains("postcard"));
-    assert!(res.stdout.contains("  cordis dev"));
-    assert!(res.stdout.contains("  cordis build"));
-    assert!(res.stdout.contains(&format!("cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk --plugin-name {project}")));
-    assert!(res.stdout.contains(&format!("cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk --plugin-name {project}")));
+fn rejects_removed_legacy_and_unknown_templates() {
+  for template in ["wasm-plugin-c", "wasm-plugin-cpp", "wasm-plugin-go", "wasm-plugin-python", "wasm-plugin-js", "wasm-plugin-ts", "wasm-plugin-ruby"] {
+    let rejected = run_cli(&["legacy-demo", "--template", template, "--yes"], None);
+    assert_eq!(rejected.code, 1, "unsupported template {template} must fail: {}", rejected.output);
+    assert!(rejected.stderr.contains("unknown template"), "expected unknown template error for {template}, got: {}", rejected.stderr);
   }
-
-  // Non-hyphenated project name matches crate filename stem, so next_steps omits --plugin-name.
-  let plain = run_cli(&["demo", "--template", "wasm-plugin-c", "--yes"], None);
-  assert_eq!(plain.code, 0, "scaffold plain failed: {}", plain.output);
-  assert!(plain.stdout.contains("cordis sign-wasm ./build/demo.wasm --key ./cordis.ml-dsa-65.sk\n"));
-  assert!(plain.stdout.contains("cordis verify-wasm ./build/demo.wasm --trust-key ./cordis.ml-dsa-65.pk\n"));
-  assert!(!plain.stdout.contains("--plugin-name"));
-
-  // JS/TS templates scaffold cleanly with exact WIT parity.
-  for (template, project, guest_file, toolchain) in [("wasm-plugin-js", "my-js-plugin", "src/plugin.js", "javascript"), ("wasm-plugin-ts", "my-ts-plugin", "src/plugin.ts", "typescript")] {
-    let res = run_cli(&[project, "--template", template, "--yes"], None);
-    assert_eq!(res.code, 0, "scaffold {template} failed: {}", res.output);
-    let wit = std::fs::read_to_string(res.cwd.join(project).join("wit/cordis-plugin.wit")).expect("read scaffolded wit/cordis-plugin.wit");
-    assert_eq!(wit, canonical_wit, "template {template} wit/cordis-plugin.wit must match canonical v1.0.0 host WIT");
-    let guest_src = std::fs::read_to_string(res.cwd.join(project).join(guest_file)).expect("read scaffolded guest source");
-    assert!(guest_src.contains(project));
-    let yml = std::fs::read_to_string(res.cwd.join(project).join("cordis.yml")).expect("read scaffolded cordis.yml");
-    assert!(yml.contains(&format!("toolchain: {toolchain}")));
-  }
-
-  // Unknown templates must still be rejected.
-  let rejected = run_cli(&["legacy-demo", "--template", "wasm-plugin-ruby", "--yes"], None);
-  assert_eq!(rejected.code, 1, "unknown template must fail: {}", rejected.output);
-  assert!(rejected.stderr.contains("unknown template"), "expected unknown template error, got: {}", rejected.stderr);
 }
 
 #[test]
