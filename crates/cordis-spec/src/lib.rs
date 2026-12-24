@@ -92,7 +92,123 @@ pub mod schema {
 const OBJECT_INDEX_THRESHOLD: usize = 12;
 const ONE_OF_INDEX_THRESHOLD: usize = 8;
 const MAX_PREALLOC_CAPACITY: usize = 256;
+const MAX_UNION_REASONS: usize = 8;
 const I64_MIN_F64: f64 = i64::MIN as f64;
+
+fn depth_err(kind: &str) -> String {
+  format!("{kind} nesting depth exceeded (limit: {})", schema::MAX_SCHEMA_DEPTH)
+}
+
+struct OptSer<T>(Option<T>);
+impl<T: Serialize> Serialize for OptSer<T> {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    match &self.0 {
+      Some(v) => s.serialize_some(v),
+      None => s.serialize_none(),
+    }
+  }
+}
+
+struct SeqSer<'a, T, F>(&'a [T], F);
+impl<'a, T, U: Serialize, F: Fn(&'a T) -> U> Serialize for SeqSer<'a, T, F> {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq as _;
+    let mut seq = s.serialize_seq(Some(self.0.len()))?;
+    for item in self.0 {
+      seq.serialize_element(&(self.1)(item))?;
+    }
+    seq.end()
+  }
+}
+
+struct MapSer<'a, V, F>(&'a BTreeMap<String, V>, F);
+impl<'a, V, U: Serialize, F: Fn(&'a V) -> U> Serialize for MapSer<'a, V, F> {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap as _;
+    let mut map = s.serialize_map(Some(self.0.len()))?;
+    for (k, v) in self.0 {
+      map.serialize_entry(k, &(self.1)(v))?;
+    }
+    map.end()
+  }
+}
+
+#[derive(Clone, Copy)]
+struct SeqSeed<S>(S);
+impl<'de, S: serde::de::DeserializeSeed<'de> + Copy> serde::de::DeserializeSeed<'de> for SeqSeed<S> {
+  type Value = Vec<S::Value>;
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    d.deserialize_seq(self)
+  }
+}
+impl<'de, S: serde::de::DeserializeSeed<'de> + Copy> serde::de::Visitor<'de> for SeqSeed<S> {
+  type Value = Vec<S::Value>;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("sequence")
+  }
+  fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+    let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_PREALLOC_CAPACITY));
+    while let Some(v) = seq.next_element_seed(self.0)? {
+      out.push(v);
+    }
+    Ok(out)
+  }
+}
+
+#[derive(Clone, Copy)]
+struct OptSeed<S>(S);
+impl<'de, S: serde::de::DeserializeSeed<'de>> serde::de::DeserializeSeed<'de> for OptSeed<S> {
+  type Value = Option<S::Value>;
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    d.deserialize_option(self)
+  }
+}
+impl<'de, S: serde::de::DeserializeSeed<'de>> serde::de::Visitor<'de> for OptSeed<S> {
+  type Value = Option<S::Value>;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("option")
+  }
+  fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+    Ok(None)
+  }
+  fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+    Ok(None)
+  }
+  fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    self.0.deserialize(d).map(Some)
+  }
+}
+
+#[derive(Clone, Copy)]
+struct BTreeMapSeed<S>(S);
+impl<'de, S: serde::de::DeserializeSeed<'de> + Copy> serde::de::DeserializeSeed<'de> for BTreeMapSeed<S> {
+  type Value = BTreeMap<String, S::Value>;
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    d.deserialize_map(self)
+  }
+}
+impl<'de, S: serde::de::DeserializeSeed<'de> + Copy> serde::de::Visitor<'de> for BTreeMapSeed<S> {
+  type Value = BTreeMap<String, S::Value>;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("map")
+  }
+  fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+    let mut out = BTreeMap::new();
+    while let Some(k) = map.next_key::<String>()? {
+      out.insert(k, map.next_value_seed(self.0)?);
+    }
+    Ok(out)
+  }
+}
+
+#[derive(Clone, Copy)]
+struct StringSeed;
+impl<'de> serde::de::DeserializeSeed<'de> for StringSeed {
+  type Value = String;
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    String::deserialize(d)
+  }
+}
 
 macro_rules! fwd {
   ($($vis:vis fn $name:ident $(<$($lt:lifetime),*>)? ($($args:tt)*) $(-> $r:ty)? => $body:expr;)+) => {
@@ -237,14 +353,72 @@ impl<'a> IntoIterator for &'a ConfigObject {
     self.entries.iter()
   }
 }
+struct ConfigObjectSer<'a>(&'a ConfigObject, usize);
+impl Serialize for ConfigObjectSer<'_> {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq as _;
+    let Some(next) = self.1.checked_sub(1) else {
+      return Err(serde::ser::Error::custom(depth_err("config value")));
+    };
+    let mut seq = s.serialize_seq(Some(self.0.entries.len()))?;
+    for (k, v) in &self.0.entries {
+      seq.serialize_element(&(k.as_str(), ConfigValueSer(v, next)))?;
+    }
+    seq.end()
+  }
+}
 impl Serialize for ConfigObject {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    self.entries.serialize(s)
+    ConfigObjectSer(self, schema::MAX_SCHEMA_DEPTH).serialize(s)
+  }
+}
+#[derive(Clone, Copy)]
+struct EntrySeed(usize);
+impl<'de> serde::de::DeserializeSeed<'de> for EntrySeed {
+  type Value = (String, ConfigValue);
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    d.deserialize_tuple(2, self)
+  }
+}
+impl<'de> serde::de::Visitor<'de> for EntrySeed {
+  type Value = (String, ConfigValue);
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("a (String, ConfigValue) entry")
+  }
+  fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+    let k = seq.next_element::<String>()?.ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+    let v = seq.next_element_seed(ConfigValueSeed(self.0))?.ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+    Ok((k, v))
+  }
+}
+#[derive(Clone, Copy)]
+struct ConfigObjectSeed(usize);
+impl<'de> serde::de::DeserializeSeed<'de> for ConfigObjectSeed {
+  type Value = ConfigObject;
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    d.deserialize_seq(self)
+  }
+}
+impl<'de> serde::de::Visitor<'de> for ConfigObjectSeed {
+  type Value = ConfigObject;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("a sequence of config object entries")
+  }
+  fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+    let Some(next) = self.0.checked_sub(1) else {
+      return Err(serde::de::Error::custom(depth_err("config value")));
+    };
+    let mut obj = ConfigObject { entries: Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_PREALLOC_CAPACITY)), index: None };
+    while let Some((k, v)) = seq.next_element_seed(EntrySeed(next))? {
+      obj.insert(k, v);
+    }
+    Ok(obj)
   }
 }
 impl<'de> Deserialize<'de> for ConfigObject {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    Vec::<(String, ConfigValue)>::deserialize(d).map(Self::from_entries)
+    use serde::de::DeserializeSeed as _;
+    ConfigObjectSeed(schema::MAX_SCHEMA_DEPTH).deserialize(d)
   }
 }
 
@@ -254,7 +428,7 @@ pub enum PathSegment {
   Index(usize),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub enum ConfigValue {
   Null,
   Bool(bool),
@@ -263,6 +437,120 @@ pub enum ConfigValue {
   String(String),
   Array(Vec<ConfigValue>),
   Object(ConfigObject),
+}
+const CV_VARIANTS: &[&str] = &["Null", "Bool", "Int", "Float", "String", "Array", "Object"];
+struct ConfigValueSer<'a>(&'a ConfigValue, usize);
+impl Serialize for ConfigValueSer<'_> {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    match self.0 {
+      ConfigValue::Null => s.serialize_unit_variant("ConfigValue", 0, "Null"),
+      ConfigValue::Bool(v) => s.serialize_newtype_variant("ConfigValue", 1, "Bool", v),
+      ConfigValue::Int(v) => s.serialize_newtype_variant("ConfigValue", 2, "Int", v),
+      ConfigValue::Float(v) => s.serialize_newtype_variant("ConfigValue", 3, "Float", v),
+      ConfigValue::String(v) => s.serialize_newtype_variant("ConfigValue", 4, "String", v),
+      ConfigValue::Array(items) => {
+        let Some(next) = self.1.checked_sub(1) else {
+          return Err(serde::ser::Error::custom(depth_err("config value")));
+        };
+        s.serialize_newtype_variant("ConfigValue", 5, "Array", &SeqSer(items, |v| ConfigValueSer(v, next)))
+      }
+      ConfigValue::Object(obj) => s.serialize_newtype_variant("ConfigValue", 6, "Object", &ConfigObjectSer(obj, self.1)),
+    }
+  }
+}
+impl Serialize for ConfigValue {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    ConfigValueSer(self, schema::MAX_SCHEMA_DEPTH).serialize(s)
+  }
+}
+enum CvVar {
+  Null,
+  Bool,
+  Int,
+  Float,
+  String,
+  Array,
+  Object,
+}
+impl<'de> Deserialize<'de> for CvVar {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    struct V;
+    impl serde::de::Visitor<'_> for V {
+      type Value = CvVar;
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ConfigValue variant")
+      }
+      fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        match v {
+          0 => Ok(CvVar::Null),
+          1 => Ok(CvVar::Bool),
+          2 => Ok(CvVar::Int),
+          3 => Ok(CvVar::Float),
+          4 => Ok(CvVar::String),
+          5 => Ok(CvVar::Array),
+          6 => Ok(CvVar::Object),
+          _ => Err(E::invalid_value(serde::de::Unexpected::Unsigned(v), &"variant index 0 <= i < 7")),
+        }
+      }
+      fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        match v {
+          "Null" => Ok(CvVar::Null),
+          "Bool" => Ok(CvVar::Bool),
+          "Int" => Ok(CvVar::Int),
+          "Float" => Ok(CvVar::Float),
+          "String" => Ok(CvVar::String),
+          "Array" => Ok(CvVar::Array),
+          "Object" => Ok(CvVar::Object),
+          _ => Err(E::unknown_variant(v, CV_VARIANTS)),
+        }
+      }
+      fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+        core::str::from_utf8(v).map_err(|_| E::invalid_value(serde::de::Unexpected::Bytes(v), &self)).and_then(|s| self.visit_str(s))
+      }
+    }
+    d.deserialize_identifier(V)
+  }
+}
+#[derive(Clone, Copy)]
+struct ConfigValueSeed(usize);
+impl<'de> serde::de::DeserializeSeed<'de> for ConfigValueSeed {
+  type Value = ConfigValue;
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    d.deserialize_enum("ConfigValue", CV_VARIANTS, self)
+  }
+}
+impl<'de> serde::de::Visitor<'de> for ConfigValueSeed {
+  type Value = ConfigValue;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("enum ConfigValue")
+  }
+  fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+    use serde::de::VariantAccess as _;
+    let (var, acc) = data.variant::<CvVar>()?;
+    match var {
+      CvVar::Null => {
+        acc.unit_variant()?;
+        Ok(ConfigValue::Null)
+      }
+      CvVar::Bool => acc.newtype_variant().map(ConfigValue::Bool),
+      CvVar::Int => acc.newtype_variant().map(ConfigValue::Int),
+      CvVar::Float => acc.newtype_variant().map(ConfigValue::Float),
+      CvVar::String => acc.newtype_variant().map(ConfigValue::String),
+      CvVar::Array => {
+        let Some(next) = self.0.checked_sub(1) else {
+          return Err(serde::de::Error::custom(depth_err("config value")));
+        };
+        acc.newtype_variant_seed(SeqSeed(ConfigValueSeed(next))).map(ConfigValue::Array)
+      }
+      CvVar::Object => acc.newtype_variant_seed(ConfigObjectSeed(self.0)).map(ConfigValue::Object),
+    }
+  }
+}
+impl<'de> Deserialize<'de> for ConfigValue {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    use serde::de::DeserializeSeed as _;
+    ConfigValueSeed(schema::MAX_SCHEMA_DEPTH).deserialize(d)
+  }
 }
 impl PartialEq for ConfigValue {
   fn eq(&self, other: &Self) -> bool {
@@ -290,7 +578,8 @@ impl ConfigValue {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UntaggedConfigValueRef<'a>(pub &'a ConfigValue);
-impl Serialize for UntaggedConfigValueRef<'_> {
+struct UntaggedSer<'a>(&'a ConfigValue, usize);
+impl Serialize for UntaggedSer<'_> {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     use serde::ser::{SerializeMap as _, SerializeSeq as _};
     match self.0 {
@@ -301,20 +590,31 @@ impl Serialize for UntaggedConfigValueRef<'_> {
       ConfigValue::Float(_) => s.serialize_unit(),
       ConfigValue::String(st) => s.serialize_str(st),
       ConfigValue::Array(items) => {
+        let Some(next) = self.1.checked_sub(1) else {
+          return Err(serde::ser::Error::custom(depth_err("config value")));
+        };
         let mut seq = s.serialize_seq(Some(items.len()))?;
         for item in items {
-          seq.serialize_element(&Self(item))?;
+          seq.serialize_element(&Self(item, next))?;
         }
         seq.end()
       }
       ConfigValue::Object(obj) => {
+        let Some(next) = self.1.checked_sub(1) else {
+          return Err(serde::ser::Error::custom(depth_err("config value")));
+        };
         let mut map = s.serialize_map(Some(obj.len()))?;
         for (k, v) in obj {
-          map.serialize_entry(k.as_str(), &Self(v))?;
+          map.serialize_entry(k.as_str(), &Self(v, next))?;
         }
         map.end()
       }
     }
+  }
+}
+impl Serialize for UntaggedConfigValueRef<'_> {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    UntaggedSer(self.0, schema::MAX_SCHEMA_DEPTH).serialize(s)
   }
 }
 
@@ -427,7 +727,7 @@ fn eq_stack<'a>(mut stack: Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
   true
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SchemaType {
   Boolean,
   Number { min: Option<f64>, max: Option<f64>, integer: bool },
@@ -440,14 +740,382 @@ pub enum SchemaType {
   Integer { min: Option<i64>, max: Option<i64> },
   BoundedArray { items: Box<SchemaType>, min_items: Option<usize>, max_items: Option<usize>, unique_items: bool },
 }
+const SCHEMA_VARIANTS: &[&str] = &["Boolean", "Number", "String", "Array", "Object", "Union", "Optional", "Map", "Integer", "BoundedArray"];
+struct SchemaTypeSer<'a>(&'a SchemaType, usize);
+impl Serialize for SchemaTypeSer<'_> {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeStructVariant as _;
+    match self.0 {
+      SchemaType::Boolean => s.serialize_unit_variant("SchemaType", 0, "Boolean"),
+      SchemaType::Number { min, max, integer } => {
+        let mut st = s.serialize_struct_variant("SchemaType", 1, "Number", 3)?;
+        st.serialize_field("min", min)?;
+        st.serialize_field("max", max)?;
+        st.serialize_field("integer", integer)?;
+        st.end()
+      }
+      SchemaType::String { min_len, max_len, one_of } => {
+        let mut st = s.serialize_struct_variant("SchemaType", 2, "String", 3)?;
+        st.serialize_field("min_len", min_len)?;
+        st.serialize_field("max_len", max_len)?;
+        st.serialize_field("one_of", one_of)?;
+        st.end()
+      }
+      SchemaType::Array { items, max_items } => {
+        let Some(next) = self.1.checked_sub(1) else {
+          return Err(serde::ser::Error::custom(depth_err("schema")));
+        };
+        let mut st = s.serialize_struct_variant("SchemaType", 3, "Array", 2)?;
+        st.serialize_field("items", &SchemaTypeSer(items, next))?;
+        st.serialize_field("max_items", max_items)?;
+        st.end()
+      }
+      SchemaType::Object { fields, strict } => {
+        let Some(next) = self.1.checked_sub(1) else {
+          return Err(serde::ser::Error::custom(depth_err("schema")));
+        };
+        let mut st = s.serialize_struct_variant("SchemaType", 4, "Object", 2)?;
+        st.serialize_field("fields", &MapSer(fields, |f| FieldSer(f, next)))?;
+        st.serialize_field("strict", strict)?;
+        st.end()
+      }
+      SchemaType::Union { variants } => {
+        let Some(next) = self.1.checked_sub(1) else {
+          return Err(serde::ser::Error::custom(depth_err("schema")));
+        };
+        let mut st = s.serialize_struct_variant("SchemaType", 5, "Union", 1)?;
+        st.serialize_field("variants", &SeqSer(variants, |v| SchemaTypeSer(v, next)))?;
+        st.end()
+      }
+      SchemaType::Optional { inner } => {
+        let Some(next) = self.1.checked_sub(1) else {
+          return Err(serde::ser::Error::custom(depth_err("schema")));
+        };
+        let mut st = s.serialize_struct_variant("SchemaType", 6, "Optional", 1)?;
+        st.serialize_field("inner", &SchemaTypeSer(inner, next))?;
+        st.end()
+      }
+      SchemaType::Map { values } => {
+        let Some(next) = self.1.checked_sub(1) else {
+          return Err(serde::ser::Error::custom(depth_err("schema")));
+        };
+        let mut st = s.serialize_struct_variant("SchemaType", 7, "Map", 1)?;
+        st.serialize_field("values", &SchemaTypeSer(values, next))?;
+        st.end()
+      }
+      SchemaType::Integer { min, max } => {
+        let mut st = s.serialize_struct_variant("SchemaType", 8, "Integer", 2)?;
+        st.serialize_field("min", min)?;
+        st.serialize_field("max", max)?;
+        st.end()
+      }
+      SchemaType::BoundedArray { items, min_items, max_items, unique_items } => {
+        let Some(next) = self.1.checked_sub(1) else {
+          return Err(serde::ser::Error::custom(depth_err("schema")));
+        };
+        let mut st = s.serialize_struct_variant("SchemaType", 9, "BoundedArray", 4)?;
+        st.serialize_field("items", &SchemaTypeSer(items, next))?;
+        st.serialize_field("min_items", min_items)?;
+        st.serialize_field("max_items", max_items)?;
+        st.serialize_field("unique_items", unique_items)?;
+        st.end()
+      }
+    }
+  }
+}
+impl Serialize for SchemaType {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    SchemaTypeSer(self, schema::MAX_SCHEMA_DEPTH).serialize(s)
+  }
+}
+#[derive(Clone, Copy)]
+enum SchemaVar {
+  Boolean,
+  Number,
+  String,
+  Array,
+  Object,
+  Union,
+  Optional,
+  Map,
+  Integer,
+  BoundedArray,
+}
+impl<'de> Deserialize<'de> for SchemaVar {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    struct V;
+    impl serde::de::Visitor<'_> for V {
+      type Value = SchemaVar;
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SchemaType variant")
+      }
+      fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        match v {
+          0 => Ok(SchemaVar::Boolean),
+          1 => Ok(SchemaVar::Number),
+          2 => Ok(SchemaVar::String),
+          3 => Ok(SchemaVar::Array),
+          4 => Ok(SchemaVar::Object),
+          5 => Ok(SchemaVar::Union),
+          6 => Ok(SchemaVar::Optional),
+          7 => Ok(SchemaVar::Map),
+          8 => Ok(SchemaVar::Integer),
+          9 => Ok(SchemaVar::BoundedArray),
+          _ => Err(E::invalid_value(serde::de::Unexpected::Unsigned(v), &"variant index 0 <= i < 10")),
+        }
+      }
+      fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        match v {
+          "Boolean" => Ok(SchemaVar::Boolean),
+          "Number" => Ok(SchemaVar::Number),
+          "String" => Ok(SchemaVar::String),
+          "Array" => Ok(SchemaVar::Array),
+          "Object" => Ok(SchemaVar::Object),
+          "Union" => Ok(SchemaVar::Union),
+          "Optional" => Ok(SchemaVar::Optional),
+          "Map" => Ok(SchemaVar::Map),
+          "Integer" => Ok(SchemaVar::Integer),
+          "BoundedArray" => Ok(SchemaVar::BoundedArray),
+          _ => Err(E::unknown_variant(v, SCHEMA_VARIANTS)),
+        }
+      }
+      fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+        core::str::from_utf8(v).map_err(|_| E::invalid_value(serde::de::Unexpected::Bytes(v), &self)).and_then(|s| self.visit_str(s))
+      }
+    }
+    d.deserialize_identifier(V)
+  }
+}
+struct SchemaStructVisitor(SchemaVar, usize);
+impl<'de> serde::de::Visitor<'de> for SchemaStructVisitor {
+  type Value = SchemaType;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("SchemaType struct variant")
+  }
+  fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+    use serde::de::Error as _;
+    let d = self.1;
+    match self.0 {
+      SchemaVar::Number => Ok(SchemaType::Number {
+        min: seq.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?,
+        max: seq.next_element()?.ok_or_else(|| A::Error::invalid_length(1, &self))?,
+        integer: seq.next_element()?.ok_or_else(|| A::Error::invalid_length(2, &self))?,
+      }),
+      SchemaVar::String => Ok(SchemaType::String {
+        min_len: seq.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?,
+        max_len: seq.next_element()?.ok_or_else(|| A::Error::invalid_length(1, &self))?,
+        one_of: seq.next_element_seed(OptSeed(SeqSeed(StringSeed)))?.ok_or_else(|| A::Error::invalid_length(2, &self))?,
+      }),
+      SchemaVar::Array => Ok(SchemaType::Array {
+        items: Box::new(seq.next_element_seed(SchemaTypeSeed(d))?.ok_or_else(|| A::Error::invalid_length(0, &self))?),
+        max_items: seq.next_element()?.ok_or_else(|| A::Error::invalid_length(1, &self))?,
+      }),
+      SchemaVar::Object => Ok(SchemaType::Object {
+        fields: seq.next_element_seed(BTreeMapSeed(FieldSeed(d)))?.ok_or_else(|| A::Error::invalid_length(0, &self))?,
+        strict: seq.next_element()?.ok_or_else(|| A::Error::invalid_length(1, &self))?,
+      }),
+      SchemaVar::Union => Ok(SchemaType::Union { variants: seq.next_element_seed(SeqSeed(SchemaTypeSeed(d)))?.ok_or_else(|| A::Error::invalid_length(0, &self))? }),
+      SchemaVar::Optional => Ok(SchemaType::Optional { inner: Box::new(seq.next_element_seed(SchemaTypeSeed(d))?.ok_or_else(|| A::Error::invalid_length(0, &self))?) }),
+      SchemaVar::Map => Ok(SchemaType::Map { values: Box::new(seq.next_element_seed(SchemaTypeSeed(d))?.ok_or_else(|| A::Error::invalid_length(0, &self))?) }),
+      SchemaVar::Integer => {
+        Ok(SchemaType::Integer { min: seq.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?, max: seq.next_element()?.ok_or_else(|| A::Error::invalid_length(1, &self))? })
+      }
+      SchemaVar::BoundedArray => Ok(SchemaType::BoundedArray {
+        items: Box::new(seq.next_element_seed(SchemaTypeSeed(d))?.ok_or_else(|| A::Error::invalid_length(0, &self))?),
+        min_items: seq.next_element()?.ok_or_else(|| A::Error::invalid_length(1, &self))?,
+        max_items: seq.next_element()?.ok_or_else(|| A::Error::invalid_length(2, &self))?,
+        unique_items: seq.next_element()?.ok_or_else(|| A::Error::invalid_length(3, &self))?,
+      }),
+      SchemaVar::Boolean => unreachable!(),
+    }
+  }
+  fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+    use serde::de::{Error as _, IgnoredAny};
+    let d = self.1;
+    macro_rules! dup {
+      ($slot:ident, $name:literal, $val:expr) => {{
+        if $slot.is_some() {
+          return Err(A::Error::duplicate_field($name));
+        }
+        $slot = Some($val);
+      }};
+    }
+    match self.0 {
+      SchemaVar::Number => {
+        let (mut min, mut max, mut integer) = (None, None, None);
+        while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+          match &*k {
+            "min" => dup!(min, "min", map.next_value()?),
+            "max" => dup!(max, "max", map.next_value()?),
+            "integer" => dup!(integer, "integer", map.next_value()?),
+            _ => _ = map.next_value::<IgnoredAny>()?,
+          }
+        }
+        Ok(SchemaType::Number {
+          min: min.ok_or_else(|| A::Error::missing_field("min"))?,
+          max: max.ok_or_else(|| A::Error::missing_field("max"))?,
+          integer: integer.ok_or_else(|| A::Error::missing_field("integer"))?,
+        })
+      }
+      SchemaVar::String => {
+        let (mut min_len, mut max_len, mut one_of) = (None, None, None);
+        while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+          match &*k {
+            "min_len" => dup!(min_len, "min_len", map.next_value()?),
+            "max_len" => dup!(max_len, "max_len", map.next_value()?),
+            "one_of" => dup!(one_of, "one_of", map.next_value_seed(OptSeed(SeqSeed(StringSeed)))?),
+            _ => _ = map.next_value::<IgnoredAny>()?,
+          }
+        }
+        Ok(SchemaType::String {
+          min_len: min_len.ok_or_else(|| A::Error::missing_field("min_len"))?,
+          max_len: max_len.ok_or_else(|| A::Error::missing_field("max_len"))?,
+          one_of: one_of.ok_or_else(|| A::Error::missing_field("one_of"))?,
+        })
+      }
+      SchemaVar::Array => {
+        let (mut items, mut max_items) = (None, None);
+        while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+          match &*k {
+            "items" => dup!(items, "items", map.next_value_seed(SchemaTypeSeed(d))?),
+            "max_items" => dup!(max_items, "max_items", map.next_value()?),
+            _ => _ = map.next_value::<IgnoredAny>()?,
+          }
+        }
+        Ok(SchemaType::Array { items: Box::new(items.ok_or_else(|| A::Error::missing_field("items"))?), max_items: max_items.ok_or_else(|| A::Error::missing_field("max_items"))? })
+      }
+      SchemaVar::Object => {
+        let (mut fields, mut strict) = (None, None);
+        while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+          match &*k {
+            "fields" => dup!(fields, "fields", map.next_value_seed(BTreeMapSeed(FieldSeed(d)))?),
+            "strict" => dup!(strict, "strict", map.next_value()?),
+            _ => _ = map.next_value::<IgnoredAny>()?,
+          }
+        }
+        Ok(SchemaType::Object { fields: fields.ok_or_else(|| A::Error::missing_field("fields"))?, strict: strict.ok_or_else(|| A::Error::missing_field("strict"))? })
+      }
+      SchemaVar::Union => {
+        let mut variants = None;
+        while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+          if &*k == "variants" {
+            dup!(variants, "variants", map.next_value_seed(SeqSeed(SchemaTypeSeed(d)))?);
+          } else {
+            let _ = map.next_value::<IgnoredAny>()?;
+          }
+        }
+        Ok(SchemaType::Union { variants: variants.ok_or_else(|| A::Error::missing_field("variants"))? })
+      }
+      SchemaVar::Optional => {
+        let mut inner = None;
+        while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+          if &*k == "inner" {
+            dup!(inner, "inner", map.next_value_seed(SchemaTypeSeed(d))?);
+          } else {
+            let _ = map.next_value::<IgnoredAny>()?;
+          }
+        }
+        Ok(SchemaType::Optional { inner: Box::new(inner.ok_or_else(|| A::Error::missing_field("inner"))?) })
+      }
+      SchemaVar::Map => {
+        let mut values = None;
+        while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+          if &*k == "values" {
+            dup!(values, "values", map.next_value_seed(SchemaTypeSeed(d))?);
+          } else {
+            let _ = map.next_value::<IgnoredAny>()?;
+          }
+        }
+        Ok(SchemaType::Map { values: Box::new(values.ok_or_else(|| A::Error::missing_field("values"))?) })
+      }
+      SchemaVar::Integer => {
+        let (mut min, mut max) = (None, None);
+        while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+          match &*k {
+            "min" => dup!(min, "min", map.next_value()?),
+            "max" => dup!(max, "max", map.next_value()?),
+            _ => _ = map.next_value::<IgnoredAny>()?,
+          }
+        }
+        Ok(SchemaType::Integer { min: min.ok_or_else(|| A::Error::missing_field("min"))?, max: max.ok_or_else(|| A::Error::missing_field("max"))? })
+      }
+      SchemaVar::BoundedArray => {
+        let (mut items, mut min_items, mut max_items, mut unique_items) = (None, None, None, None);
+        while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+          match &*k {
+            "items" => dup!(items, "items", map.next_value_seed(SchemaTypeSeed(d))?),
+            "min_items" => dup!(min_items, "min_items", map.next_value()?),
+            "max_items" => dup!(max_items, "max_items", map.next_value()?),
+            "unique_items" => dup!(unique_items, "unique_items", map.next_value()?),
+            _ => _ = map.next_value::<IgnoredAny>()?,
+          }
+        }
+        Ok(SchemaType::BoundedArray {
+          items: Box::new(items.ok_or_else(|| A::Error::missing_field("items"))?),
+          min_items: min_items.ok_or_else(|| A::Error::missing_field("min_items"))?,
+          max_items: max_items.ok_or_else(|| A::Error::missing_field("max_items"))?,
+          unique_items: unique_items.ok_or_else(|| A::Error::missing_field("unique_items"))?,
+        })
+      }
+      SchemaVar::Boolean => unreachable!(),
+    }
+  }
+}
+#[derive(Clone, Copy)]
+struct SchemaTypeSeed(usize);
+impl<'de> serde::de::DeserializeSeed<'de> for SchemaTypeSeed {
+  type Value = SchemaType;
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    d.deserialize_enum("SchemaType", SCHEMA_VARIANTS, self)
+  }
+}
+impl<'de> serde::de::Visitor<'de> for SchemaTypeSeed {
+  type Value = SchemaType;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("enum SchemaType")
+  }
+  fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+    use serde::de::VariantAccess as _;
+    let (var, acc) = data.variant::<SchemaVar>()?;
+    let (fields, next) = match var {
+      SchemaVar::Boolean => {
+        acc.unit_variant()?;
+        return Ok(SchemaType::Boolean);
+      }
+      SchemaVar::Number => (&["min", "max", "integer"][..], self.0),
+      SchemaVar::String => (&["min_len", "max_len", "one_of"][..], self.0),
+      SchemaVar::Integer => (&["min", "max"][..], self.0),
+      SchemaVar::Array | SchemaVar::Object | SchemaVar::Union | SchemaVar::Optional | SchemaVar::Map | SchemaVar::BoundedArray => {
+        let Some(next) = self.0.checked_sub(1) else {
+          return Err(serde::de::Error::custom(depth_err("schema")));
+        };
+        let f: &[&str] = match var {
+          SchemaVar::Array => &["items", "max_items"],
+          SchemaVar::Object => &["fields", "strict"],
+          SchemaVar::Union => &["variants"],
+          SchemaVar::Optional => &["inner"],
+          SchemaVar::Map => &["values"],
+          SchemaVar::BoundedArray => &["items", "min_items", "max_items", "unique_items"],
+          _ => unreachable!(),
+        };
+        (f, next)
+      }
+    };
+    acc.struct_variant(fields, SchemaStructVisitor(var, next))
+  }
+}
+impl<'de> Deserialize<'de> for SchemaType {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    use serde::de::DeserializeSeed as _;
+    SchemaTypeSeed(schema::MAX_SCHEMA_DEPTH).deserialize(d)
+  }
+}
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Field {
   pub schema: SchemaType,
   pub required: bool,
-  #[serde(default)]
   pub default: Option<ConfigValue>,
-  #[serde(default)]
   pub description: Option<String>,
 }
 impl Field {
@@ -456,21 +1124,94 @@ impl Field {
     pub fn with_default(mut self, default: ConfigValue) -> Self => { self.default = Some(default); self };
   }
 }
-impl Serialize for Field {
+struct FieldSer<'a>(&'a Field, usize);
+impl Serialize for FieldSer<'_> {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeStruct as _;
     let hr = s.is_human_readable();
-    let (ed, es) = (!hr || self.default.is_some(), !hr || self.description.is_some());
+    let (ed, es) = (!hr || self.0.default.is_some(), !hr || self.0.description.is_some());
     let mut st = s.serialize_struct("Field", 2 + usize::from(ed) + usize::from(es))?;
-    st.serialize_field("schema", &self.schema)?;
-    st.serialize_field("required", &self.required)?;
+    st.serialize_field("schema", &SchemaTypeSer(&self.0.schema, self.1))?;
+    st.serialize_field("required", &self.0.required)?;
     if ed {
-      st.serialize_field("default", &self.default)?;
+      st.serialize_field("default", &OptSer(self.0.default.as_ref().map(|v| ConfigValueSer(v, self.1))))?;
     }
     if es {
-      st.serialize_field("description", &self.description)?;
+      st.serialize_field("description", &self.0.description)?;
     }
     st.end()
+  }
+}
+impl Serialize for Field {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    FieldSer(self, schema::MAX_SCHEMA_DEPTH).serialize(s)
+  }
+}
+#[derive(Clone, Copy)]
+struct FieldSeed(usize);
+impl<'de> serde::de::DeserializeSeed<'de> for FieldSeed {
+  type Value = Field;
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    d.deserialize_struct("Field", &["schema", "required", "default", "description"], self)
+  }
+}
+impl<'de> serde::de::Visitor<'de> for FieldSeed {
+  type Value = Field;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("struct Field")
+  }
+  fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+    use serde::de::Error as _;
+    let schema = seq.next_element_seed(SchemaTypeSeed(self.0))?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
+    let required = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(1, &self))?;
+    let default = seq.next_element_seed(OptSeed(ConfigValueSeed(self.0)))?.unwrap_or(None);
+    let description = seq.next_element()?.unwrap_or(None);
+    Ok(Field { schema, required, default, description })
+  }
+  fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+    use serde::de::{Error as _, IgnoredAny};
+    let (mut schema, mut required, mut default, mut description) = (None, None, None, None);
+    while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+      match &*k {
+        "schema" => {
+          if schema.is_some() {
+            return Err(A::Error::duplicate_field("schema"));
+          }
+          schema = Some(map.next_value_seed(SchemaTypeSeed(self.0))?);
+        }
+        "required" => {
+          if required.is_some() {
+            return Err(A::Error::duplicate_field("required"));
+          }
+          required = Some(map.next_value()?);
+        }
+        "default" => {
+          if default.is_some() {
+            return Err(A::Error::duplicate_field("default"));
+          }
+          default = Some(map.next_value_seed(OptSeed(ConfigValueSeed(self.0)))?);
+        }
+        "description" => {
+          if description.is_some() {
+            return Err(A::Error::duplicate_field("description"));
+          }
+          description = Some(map.next_value()?);
+        }
+        _ => _ = map.next_value::<IgnoredAny>()?,
+      }
+    }
+    Ok(Field {
+      schema: schema.ok_or_else(|| A::Error::missing_field("schema"))?,
+      required: required.ok_or_else(|| A::Error::missing_field("required"))?,
+      default: default.unwrap_or(None),
+      description: description.unwrap_or(None),
+    })
+  }
+}
+impl<'de> Deserialize<'de> for Field {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    use serde::de::DeserializeSeed as _;
+    FieldSeed(schema::MAX_SCHEMA_DEPTH).deserialize(d)
   }
 }
 
@@ -588,12 +1329,8 @@ fn find_unknown_field<'a>(cache: &mut FieldSetCache<'a>, fields: &'a BTreeMap<St
   entries.iter().find_map(|(u, _)| (!fields.contains_key(u)).then_some(u.as_str()))
 }
 
-fn hash_config_value(v: &ConfigValue, h: &mut ValueHasher, d: usize) {
+fn hash_config_value(v: &ConfigValue, state: &KeyHasher, h: &mut ValueHasher, d: usize) {
   use ConfigValue as V;
-  if d >= schema::MAX_SCHEMA_DEPTH {
-    val_bit(v).hash(h);
-    return;
-  }
   match v {
     V::Null => 0u8.hash(h),
     V::Bool(b) => {
@@ -620,19 +1357,34 @@ fn hash_config_value(v: &ConfigValue, h: &mut ValueHasher, d: usize) {
     V::Array(items) => {
       6u8.hash(h);
       items.len().hash(h);
-      for item in items {
-        hash_config_value(item, h, d + 1);
+      if d >= schema::MAX_SCHEMA_DEPTH {
+        for item in items {
+          val_bit(item).hash(h);
+        }
+      } else {
+        for item in items {
+          hash_config_value(item, state, h, d + 1);
+        }
       }
     }
     V::Object(obj) => {
       7u8.hash(h);
       obj.len().hash(h);
       let mut acc = 0u64;
-      for (k, val) in obj {
-        let mut eh = ValueHasher::new();
-        k.hash(&mut eh);
-        hash_config_value(val, &mut eh, d + 1);
-        acc ^= eh.finish();
+      if d >= schema::MAX_SCHEMA_DEPTH {
+        for (k, val) in obj {
+          let mut eh = state.build_hasher();
+          k.hash(&mut eh);
+          val_bit(val).hash(&mut eh);
+          acc ^= eh.finish();
+        }
+      } else {
+        for (k, val) in obj {
+          let mut eh = state.build_hasher();
+          k.hash(&mut eh);
+          hash_config_value(val, state, &mut eh, d + 1);
+          acc ^= eh.finish();
+        }
       }
       acc.hash(h);
     }
@@ -653,10 +1405,11 @@ fn find_duplicate_item(items: &[ConfigValue]) -> Option<(usize, usize)> {
     }
     return None;
   }
+  let state = KeyHasher::new();
   let mut buckets = new_bucket_map(items.len());
   for (i, item) in items.iter().enumerate() {
-    let mut h = ValueHasher::new();
-    hash_config_value(item, &mut h, 0);
+    let mut h = state.build_hasher();
+    hash_config_value(item, &state, &mut h, 0);
     let bucket = buckets.entry(h.finish()).or_default();
     if let Some(&first) = bucket.iter().find(|&&j| deep_equal(&items[j], item)) {
       return Some((first, i));
@@ -758,31 +1511,57 @@ fn eval_object<'a, const RESOLVE: bool>(
   Ok(Cow::Owned(ConfigValue::Object(ConfigObject::from_unique_entries(out))))
 }
 
+enum UnionFail<'a> {
+  Skipped(&'a SchemaType),
+  Err(SchemaError),
+}
+
 fn eval_union<'a, const RESOLVE: bool>(variants: &'a [SchemaType], v: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize) -> Result<Cow<'a, ConfigValue>, SchemaError> {
-  let (vbit, mut sub) = (val_bit(v), Vec::new());
+  let (vbit, mut sub, mut fails) = (val_bit(v), Vec::new(), Vec::new());
   for var in variants {
-    if (schema_kind_mask(var, 0) & vbit) == 0 {
+    if (schema_kind_mask(var, d + 1) & vbit) == 0 {
+      if fails.len() < MAX_UNION_REASONS {
+        fails.push(UnionFail::Skipped(var));
+      }
       continue;
     }
     sub.clear();
     mem::swap(&mut ctx.segs, &mut sub);
     let res = eval::<RESOLVE>(var, v, ctx, d + 1);
     mem::swap(&mut ctx.segs, &mut sub);
-    if let Ok(ok) = res {
-      return Ok(ok);
+    match res {
+      Ok(ok) => return Ok(ok),
+      Err(e) if fails.len() < MAX_UNION_REASONS => fails.push(UnionFail::Err(e)),
+      Err(_) => {}
     }
   }
-  let (mut base, mut reasons) = (None, Vec::with_capacity(variants.len()));
-  for var in variants {
-    sub.clear();
-    mem::swap(&mut ctx.segs, &mut sub);
-    let res = eval::<RESOLVE>(var, v, ctx, d + 1);
-    mem::swap(&mut ctx.segs, &mut sub);
-    if let Err(e) = res {
-      reasons.push(if e.path == "$" { e.message } else { format!("{}{}: {}", base.get_or_insert_with(|| format_path(&ctx.segs)), &e.path[1..], e.message) });
+  let mut base = None;
+  let mut reasons = Vec::with_capacity(fails.len());
+  for fail in fails {
+    match fail {
+      UnionFail::Skipped(mut leaf) => {
+        let mut ld = d + 1;
+        while let SchemaType::Optional { inner } = leaf {
+          if ld >= schema::MAX_SCHEMA_DEPTH {
+            break;
+          }
+          leaf = inner;
+          ld += 1;
+        }
+        reasons.push(format!("expected {}, got {}", leaf.name(), v.kind()));
+      }
+      UnionFail::Err(e) => {
+        reasons.push(if e.path == "$" { e.message } else { format!("{}{}: {}", base.get_or_insert_with(|| format_path(&ctx.segs)), &e.path[1..], e.message) });
+      }
     }
   }
-  let s = if reasons.is_empty() { String::new() } else { format!(" ({})", reasons.join("; ")) };
+  let s = if reasons.is_empty() {
+    String::new()
+  } else if variants.len() > MAX_UNION_REASONS {
+    format!(" ({}; ... and {} more)", reasons.join("; "), variants.len() - MAX_UNION_REASONS)
+  } else {
+    format!(" ({})", reasons.join("; "))
+  };
   Err(err(&ctx.segs, format!("no union variant matched a {}{s}", v.kind())))
 }
 
