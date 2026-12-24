@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use cordis_fs::local::LocalFs;
 use cordis_fs::local::watcher::watch_path;
-use cordis_fs::safe_open::{SafeOpenOptions, create_dir_all_nofollow, open_dir_nofollow, open_file_nofollow, open_file_nofollow_in};
+use cordis_fs::safe_open::{
+  SafeOpenOptions, create_dir_all_leaf_nofollow, create_dir_all_nofollow, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow, open_file_nofollow_in, open_file_nofollow_in_dir,
+};
 use cordis_fs::{
   BoxFuture, ByteStream, Capabilities, EntryType, FileTimes, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, MkdirOptions, OpContext, ReadOptions, RealpathResult,
   RemoveOptions, ResolveAndStatResult, StatOptions, Stats, SupportedOps, TransferOptions, WatchOptions, Watcher, WriteOptions, WriteResult, bytes_stream,
@@ -618,6 +620,93 @@ async fn safe_open_symlinks_create_new_mode_and_fifo() {
     std::io::ErrorKind::InvalidInput
   );
   assert!(tokio::time::timeout(dl, tokio::task::spawn_blocking(move || open_file_nofollow(&p3, SafeOpenOptions::append_create()))).await.unwrap().unwrap().is_err());
+}
+
+#[test]
+fn safe_open_hardening_and_leaf_anchor_helpers() {
+  use std::io::{ErrorKind, Read as _, Write as _};
+
+  let base = TempDir::new("safe-open-hardening");
+  let real_dir = base.mkdir("real");
+  base.mkdir("real/sub");
+  let outside = base.mkdir("outside");
+  let real_file = base.write("real/data.txt", b"hello-leaf");
+  base.write("real/sub/nested.txt", b"nested-ok");
+  let outside_file = base.write("outside/secret.txt", b"outside-secret");
+
+  // 1. Empty path rejection in open_ambient & create_dir_all_leaf_nofollow
+  assert_eq!(open_dir_nofollow(Path::new("")).unwrap_err().kind(), ErrorKind::InvalidInput);
+  assert_eq!(create_dir_all_nofollow(Path::new(""), None).unwrap_err().kind(), ErrorKind::InvalidInput);
+  assert_eq!(create_dir_all_leaf_nofollow(Path::new(""), None).unwrap_err().kind(), ErrorKind::InvalidInput);
+
+  // 2. Trailing non-file suffix rejection in open_file_nofollow, open_file_nofollow_in, open_file_nofollow_in_dir, open_file_leaf_nofollow
+  let anchor = open_dir_nofollow(&real_dir).unwrap();
+  for bad in ["", ".", "..", "data.txt/", "data.txt/.", "data.txt/.."] {
+    assert_eq!(open_file_nofollow(Path::new(bad), SafeOpenOptions::read_only()).unwrap_err().kind(), ErrorKind::InvalidInput, "open_file_nofollow({bad:?})");
+    assert_eq!(open_file_nofollow_in(&real_dir, Path::new(bad), SafeOpenOptions::read_only()).unwrap_err().kind(), ErrorKind::InvalidInput, "open_file_nofollow_in({bad:?})");
+    assert_eq!(open_file_nofollow_in_dir(&anchor, Path::new(bad), SafeOpenOptions::read_only()).unwrap_err().kind(), ErrorKind::InvalidInput, "open_file_nofollow_in_dir({bad:?})");
+    assert_eq!(open_file_leaf_nofollow(Path::new(bad), SafeOpenOptions::read_only()).unwrap_err().kind(), ErrorKind::InvalidInput, "open_file_leaf_nofollow({bad:?})");
+  }
+  for suffix in ["/", "/.", "/.."] {
+    let abs_bad = std::path::PathBuf::from(format!("{}{suffix}", real_file.display()));
+    assert_eq!(open_file_nofollow(&abs_bad, SafeOpenOptions::read_only()).unwrap_err().kind(), ErrorKind::InvalidInput, "open_file_nofollow({abs_bad:?})");
+    assert_eq!(open_file_leaf_nofollow(&abs_bad, SafeOpenOptions::read_only()).unwrap_err().kind(), ErrorKind::InvalidInput, "open_file_leaf_nofollow({abs_bad:?})");
+  }
+
+  // 3. Symlink ELOOP normalization in open_dir_step (dir symlink, file symlink, dangling symlink vs regular file)
+  let sym_to_dir = base.symlink(&outside, "sym_to_dir");
+  let sym_to_file = base.symlink(&outside_file, "sym_to_file");
+  let sym_dangling = base.symlink(outside.join("does_not_exist"), "sym_dangling");
+  for (label, p) in [("dir symlink", &sym_to_dir), ("file symlink", &sym_to_file), ("dangling symlink", &sym_dangling)] {
+    let err = open_dir_nofollow(p).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{label}: expected ELOOP, got {err:?}");
+  }
+  assert_eq!(open_dir_nofollow(&real_file).unwrap_err().kind(), ErrorKind::NotADirectory);
+
+  // 4a. open_file_nofollow_in_dir: valid direct & nested, rejects leaf/intermediate symlinks, absolute, '..'
+  let mut buf = String::new();
+  open_file_nofollow_in_dir(&anchor, Path::new("data.txt"), SafeOpenOptions::read_only()).unwrap().read_to_string(&mut buf).unwrap();
+  assert_eq!(buf, "hello-leaf");
+  buf.clear();
+  open_file_nofollow_in_dir(&anchor, Path::new("sub/nested.txt"), SafeOpenOptions::read_only()).unwrap().read_to_string(&mut buf).unwrap();
+  assert_eq!(buf, "nested-ok");
+
+  base.symlink(&outside_file, "real/leaf_sym.txt");
+  base.symlink(&outside, "real/dir_sym");
+  assert!(open_file_nofollow_in_dir(&anchor, Path::new("leaf_sym.txt"), SafeOpenOptions::read_only()).is_err());
+  assert_eq!(open_file_nofollow_in_dir(&anchor, Path::new("dir_sym/secret.txt"), SafeOpenOptions::read_only()).unwrap_err().raw_os_error(), Some(libc::ELOOP));
+  assert_eq!(open_file_nofollow_in_dir(&anchor, &outside_file, SafeOpenOptions::read_only()).unwrap_err().kind(), ErrorKind::InvalidInput);
+  assert_eq!(open_file_nofollow_in_dir(&anchor, Path::new("../outside/secret.txt"), SafeOpenOptions::read_only()).unwrap_err().kind(), ErrorKind::InvalidInput);
+
+  // 4b. open_file_leaf_nofollow: allows symlinked ancestors, rejects leaf symlinks
+  let sym_anc = base.symlink(&real_dir, "sym_anc");
+  buf.clear();
+  open_file_leaf_nofollow(&sym_anc.join("data.txt"), SafeOpenOptions::read_only()).unwrap().read_to_string(&mut buf).unwrap();
+  assert_eq!(buf, "hello-leaf");
+  let created_via_anc = sym_anc.join("created_leaf.txt");
+  open_file_leaf_nofollow(&created_via_anc, SafeOpenOptions::write_create_new().with_mode(0o600)).unwrap().write_all(b"leaf-new").unwrap();
+  assert_eq!(std::fs::read(real_dir.join("created_leaf.txt")).unwrap(), b"leaf-new");
+  assert!(open_file_leaf_nofollow(&sym_anc.join("leaf_sym.txt"), SafeOpenOptions::read_only()).is_err());
+  let dang_target = outside.join("must_not_exist.txt");
+  let dang_leaf = base.symlink(&dang_target, "real/dang_leaf.txt");
+  assert!(open_file_leaf_nofollow(&dang_leaf, SafeOpenOptions::append_create()).is_err() && !dang_target.exists());
+
+  // 4c. create_dir_all_leaf_nofollow: allows symlinked existing ancestors, rejects symlink at leaf/suffix & file leaf & '..'
+  let deep_dir = sym_anc.join("leaf_created/deep");
+  let _cap = create_dir_all_leaf_nofollow(&deep_dir, Some(0o700)).unwrap();
+  assert!(real_dir.join("leaf_created/deep").is_dir());
+  assert_eq!(mode(&real_dir.join("leaf_created/deep")), 0o700);
+  // Existing real directory through symlinked ancestor succeeds
+  assert!(create_dir_all_leaf_nofollow(&deep_dir, None).is_ok());
+  // Existing symlink at leaf is rejected
+  assert_eq!(create_dir_all_leaf_nofollow(&sym_anc, None).unwrap_err().kind(), ErrorKind::InvalidInput);
+  assert_eq!(create_dir_all_leaf_nofollow(&sym_anc.join("dir_sym"), None).unwrap_err().kind(), ErrorKind::InvalidInput);
+  // Existing regular file at leaf -> NotADirectory
+  assert_eq!(create_dir_all_leaf_nofollow(&sym_anc.join("data.txt"), None).unwrap_err().kind(), ErrorKind::NotADirectory);
+  // Parent traversal in missing suffix -> InvalidInput
+  assert_eq!(create_dir_all_leaf_nofollow(&real_dir.join("missing_a/../missing_b"), None).unwrap_err().kind(), ErrorKind::InvalidInput);
+  // Symlink in existing dir cannot be traversed to create a new subdir outside via open_dir_step
+  assert!(create_dir_all_nofollow(&sym_anc.join("dir_sym/escaped"), None).is_err() && !outside.join("escaped").exists());
 }
 
 #[tokio::test]
