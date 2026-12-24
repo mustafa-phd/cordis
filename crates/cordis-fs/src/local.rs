@@ -526,15 +526,7 @@ mod imp {
   }
   pub(super) fn clean_rel(root: &Path, path: &Path, url: &Url) -> FsResult<PathBuf> {
     let rel = path.strip_prefix(root).map_err(|_| denied(url, "escapes confinement"))?;
-    let mut clean = PathBuf::new();
-    for c in rel.components() {
-      match c {
-        Component::Normal(s) => clean.push(s),
-        Component::CurDir => {}
-        _ => return Err(denied(url, "escapes confinement")),
-      }
-    }
-    Ok(clean)
+    super::confine::normalize_confined_rel_path(rel).ok_or_else(|| denied(url, "escapes confinement"))
   }
 
   // Canonical confinement layer backed by `safe_open::open_dir_nofollow`.
@@ -2627,6 +2619,19 @@ pub mod confine {
     Escapes,
   }
 
+  /// Normalizes a relative path by skipping `.` segments and rejecting any
+  /// parent (`..`), root (`/`), or prefix component.
+  pub fn normalize_confined_rel_path(path: &Path) -> Option<PathBuf> {
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+      match comp {
+        Component::Normal(s) => clean.push(s),
+        Component::CurDir => {}
+        Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+      }
+    }
+    Some(clean)
+  }
   /// Returns `true` if `path` is absolute or contains parent/root/prefix traversal components.
   pub fn has_traversal_or_abs(path: &Path) -> bool {
     path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))

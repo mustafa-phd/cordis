@@ -139,7 +139,7 @@ mod fs_reader {
 
   #[cfg(unix)]
   #[test]
-  fn fs_file_reader_rejects_escaping_symlink_and_allows_in_tree_symlink() {
+  fn fs_file_reader_rejects_escaping_and_in_tree_symlinks_fail_closed() {
     use std::os::unix::fs::symlink;
 
     let root = TempDir::new("symlinks");
@@ -164,8 +164,13 @@ mod fs_reader {
     let expected_escape_path = base_dir.join(".env.escape").display().to_string();
     assert!(escape_err.to_string().contains(&expected_escape_path), "expected path {expected_escape_path:?} in: {escape_err}");
 
-    let inside_content = reader.read_to_string(".env.inside").expect("in-tree symlink should be allowed");
-    assert_eq!(inside_content, "INSIDE=ok\n");
+    let inside_err = reader.read_to_string(".env.inside").unwrap_err();
+    assert!(matches!(inside_err, EnvError::PermissionDenied(_)), "expected PermissionDenied for in-tree symlink (fail-closed O_NOFOLLOW), got: {inside_err:?}");
+    let expected_inside_path = base_dir.join(".env.inside").display().to_string();
+    assert!(inside_err.to_string().contains(&expected_inside_path), "expected path {expected_inside_path:?} in: {inside_err}");
+
+    let nested_content = reader.read_to_string("nested/real.env").expect("regular nested file should be allowed");
+    assert_eq!(nested_content, "INSIDE=ok\n");
   }
 
   #[test]

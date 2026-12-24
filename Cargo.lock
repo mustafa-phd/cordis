@@ -447,6 +447,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "toml",
  "url",
  "wat",
 ]
@@ -490,6 +491,7 @@ dependencies = [
  "cordis-core",
  "cordis-fs",
  "cordis-integrity",
+ "cordis-ssr",
  "flate2",
  "futures-util",
  "http",
@@ -538,6 +540,7 @@ name = "cordis-package-sdk"
 version = "0.1.0"
 dependencies = [
  "cordis-package-wasm",
+ "cordis-ssr",
  "postcard",
  "serde",
  "wit-bindgen",
@@ -547,6 +550,7 @@ dependencies = [
 name = "cordis-package-wasm"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "cordis-core",
  "cordis-fs",
  "cordis-http",
@@ -558,13 +562,10 @@ dependencies = [
  "cordis-template",
  "cordis-timer",
  "futures-util",
- "getrandom 0.4.4",
- "ntex",
  "postcard",
  "serde",
  "serde_json",
  "tokio",
- "toml",
  "url",
  "wasmtime",
  "wasmtime-wasi",
@@ -615,6 +616,7 @@ dependencies = [
  "memchr",
  "postcard",
  "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -627,6 +629,7 @@ dependencies = [
  "cordis-fs",
  "cordis-integrity",
  "cordis-server",
+ "cordis-spec",
  "cordis-ssr",
  "futures-util",
  "serde",

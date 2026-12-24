@@ -4010,9 +4010,9 @@ pub mod worker {
         let lt = logger.clone();
         pn(
           ctx,
-          cordis_package_sdk::SERVICE_LOGGER,
+          cordis_package_wasm::wire::services::SERVICE_LOGGER,
           wasm_bridges::logger_rpc_service_with_sink(move |e| {
-            use cordis_package_sdk::services::logger::LogLevel::*;
+            use cordis_package_wasm::wire::services::logger::LogLevel::*;
             let lvl = match e.level {
               Error => 0,
               Warn => 1,
@@ -4025,13 +4025,13 @@ pub mod worker {
         )?;
         let er = Arc::clone(&live_env);
         let env_svc = wasm_bridges::env_rpc_service_with_keys(allow, move |k| read(&er).get(k).cloned());
-        pn(ctx, cordis_package_sdk::SERVICE_ENV, env_svc)?;
-        pn(ctx, cordis_package_sdk::SERVICE_KV, wasm_bridges::kv_rpc_service(kv))?;
-        pn(ctx, cordis_package_sdk::SERVICE_VARIABLES, wasm_bridges::variables_rpc_service(variables))?;
+        pn(ctx, cordis_package_wasm::wire::services::SERVICE_ENV, env_svc)?;
+        pn(ctx, cordis_package_wasm::wire::services::SERVICE_KV, wasm_bridges::kv_rpc_service(kv))?;
+        pn(ctx, cordis_package_wasm::wire::services::SERVICE_VARIABLES, wasm_bridges::variables_rpc_service(variables))?;
         #[cfg(feature = "server")]
-        pn(ctx, cordis_package_sdk::SERVICE_SERVER, wasm_bridges::server_rpc_service(route_registry.clone()))?;
+        pn(ctx, cordis_package_wasm::wire::services::SERVICE_SERVER, wasm_bridges::server_rpc_service(route_registry.clone()))?;
         #[cfg(feature = "timer")]
-        pn(ctx, cordis_package_sdk::SERVICE_TIMER, wasm_bridges::timer_rpc_service(ctx.clone()))?;
+        pn(ctx, cordis_package_wasm::wire::services::SERVICE_TIMER, wasm_bridges::timer_rpc_service(ctx.clone()))?;
         #[cfg(feature = "http")]
         let http_bridge = {
           let bridge = LateBindingHttpBridge::new();
@@ -4039,7 +4039,7 @@ pub mod worker {
             let pol = wasm_bridges::WasmHttpPolicy::default().with_allow_loopback(allow_loopback_http);
             bridge.set_fallback(Arc::new(wasm_bridges::http_client_rpc_service_with_policy(Arc::new(fb), pol)));
           }
-          pn(ctx, cordis_package_sdk::SERVICE_HTTP, bridge.as_rpc_service())?;
+          pn(ctx, cordis_package_wasm::wire::services::SERVICE_HTTP, bridge.as_rpc_service())?;
           bridge
         };
         #[cfg(not(feature = "http"))]
@@ -4160,7 +4160,7 @@ pub mod worker {
           });
           pn(&ctx, "std:ssr", head)?;
           pn(&ctx, SSR_BRIDGE_SERVICE, br.clone())?;
-          pn(&ctx, cordis_package_sdk::SERVICE_SSR, wasm_bridges::ssr_rpc_service(br))?;
+          pn(&ctx, cordis_package_wasm::wire::services::SERVICE_SSR, wasm_bridges::ssr_rpc_service(br))?;
           Ok(EffectOutput::None)
         });
 
@@ -4459,7 +4459,7 @@ pub mod worker {
             fs.with_intercept(cordis_fs::FsIntercept::deny_all()).map_err(StartupError::boot)?
           };
           let fs_scope = crate::wasm_bridges::WasmFsScope::new(wasm_fs, base_url.clone()).map_err(StartupError::boot)?;
-          ctx.provide_named(cordis_package_sdk::SERVICE_FS, Arc::new(crate::wasm_bridges::fs_rpc_service(fs_scope))).map_err(StartupError::boot)?;
+          ctx.provide_named(cordis_package_wasm::wire::services::SERVICE_FS, Arc::new(crate::wasm_bridges::fs_rpc_service(fs_scope))).map_err(StartupError::boot)?;
 
           let ienv: HashMap<String, String> = env_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
           let env_prefix = config.env.env_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned);

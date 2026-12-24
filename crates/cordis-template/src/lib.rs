@@ -757,8 +757,8 @@ where
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
           let ord = match (la, ra) {
             (TemplateValue::Int(x), TemplateValue::Int(y)) => Some(x.cmp(y)),
-            (TemplateValue::Int(x), TemplateValue::Float(y)) => cmp_i64_f64(*x, *y),
-            (TemplateValue::Float(x), TemplateValue::Int(y)) => cmp_i64_f64(*y, *x).map(Ordering::reverse),
+            (TemplateValue::Int(x), TemplateValue::Float(y)) => cordis_spec::cmp_i64_f64(*x, *y),
+            (TemplateValue::Float(x), TemplateValue::Int(y)) => cordis_spec::cmp_i64_f64(*y, *x).map(Ordering::reverse),
             (TemplateValue::Float(x), TemplateValue::Float(y)) => x.partial_cmp(y),
             (TemplateValue::String(x), TemplateValue::String(y)) => Some(eval_str_cmp(x, y, budget, sp)?),
             _ => return Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot compare {} and {}", la.type_name(), ra.type_name())), sp)),
@@ -833,7 +833,7 @@ fn eval_value_eq(left: &TemplateValue, right: &TemplateValue, budget: &mut VmBud
       (TemplateValue::Bool(a), TemplateValue::Bool(b)) if a == b => {}
       (TemplateValue::Int(a), TemplateValue::Int(b)) if a == b => {}
       (TemplateValue::Float(a), TemplateValue::Float(b)) if a == b => {}
-      (TemplateValue::Int(a), TemplateValue::Float(b)) | (TemplateValue::Float(b), TemplateValue::Int(a)) if cmp_i64_f64(*a, *b) == Some(Ordering::Equal) => {}
+      (TemplateValue::Int(a), TemplateValue::Float(b)) | (TemplateValue::Float(b), TemplateValue::Int(a)) if cordis_spec::cmp_i64_f64(*a, *b) == Some(Ordering::Equal) => {}
       (TemplateValue::String(a), TemplateValue::String(b)) if a.len() == b.len() && eval_str_cmp(a, b, budget, sp)? == Ordering::Equal => {}
       (TemplateValue::List(a), TemplateValue::List(b)) if a.len() == b.len() && a.is_empty() => {}
       (TemplateValue::List(a), TemplateValue::List(b)) if a.len() == b.len() => {
@@ -854,21 +854,6 @@ fn eval_value_eq(left: &TemplateValue, right: &TemplateValue, budget: &mut VmBud
     }
   }
   Ok(true)
-}
-
-fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
-  if f.is_nan() {
-    None
-  } else if f < -9_223_372_036_854_775_808.0 {
-    Some(Ordering::Greater)
-  } else if f >= 9_223_372_036_854_775_808.0 {
-    Some(Ordering::Less)
-  } else {
-    Some(match i.cmp(&(f.trunc() as i64)) {
-      Ordering::Equal => 0.0_f64.partial_cmp(&f.fract()).unwrap_or(Ordering::Equal),
-      ord => ord,
-    })
-  }
 }
 
 fn eval_numeric_binop(op: BinOp, l: &TemplateValue, r: &TemplateValue, sp: SourceSpan) -> Result<TemplateValue, TemplateError> {

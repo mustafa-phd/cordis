@@ -688,7 +688,7 @@ impl<'de, const STRICT_KEYS: bool> Deserialize<'de> for UntaggedConfigValue<STRI
 
 fwd! {
   fn is_whole_f64(f: f64) -> bool => !(I64_MIN_F64..-I64_MIN_F64).contains(&f) || (f as i64) as f64 == f;
-  fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> => if f.is_nan() { None } else if f < I64_MIN_F64 { Some(Ordering::Greater) } else if f >= -I64_MIN_F64 { Some(Ordering::Less) } else { let ti = f as i64; match i.cmp(&ti) { Ordering::Equal => 0.0_f64.partial_cmp(&(f - ti as f64)), ord => Some(ord) } };
+  pub fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> => if f.is_nan() { None } else if f < I64_MIN_F64 { Some(Ordering::Greater) } else if f >= -I64_MIN_F64 { Some(Ordering::Less) } else { let ti = f as i64; match i.cmp(&ti) { Ordering::Equal => 0.0_f64.partial_cmp(&(f - ti as f64)), ord => Some(ord) } };
   fn objects_equal(a: &ConfigObject, b: &ConfigObject) -> bool => { let mut st = Vec::new(); a.len() == b.len() && a.entries.iter().all(|(k, v)| b.get(k).is_some_and(|ov| eq_step(v, ov, &mut st))) && eq_stack(st) };
   pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool => eq_flat(a, b).unwrap_or_else(|| eq_stack(vec![(a, b)]));
   fn val_bit(v: &ConfigValue) -> u8 => match v { ConfigValue::Null => 1, ConfigValue::Bool(_) => 2, ConfigValue::Int(_) | ConfigValue::Float(_) => 4, ConfigValue::String(_) => 8, ConfigValue::Array(_) => 16, ConfigValue::Object(_) => 32 };

@@ -16,7 +16,6 @@ runtime = [
   "cordis-fs/memory",
   "dep:cordis-logger",
   "dep:cordis-spec",
-  "dep:cordis-package-sdk",
   "dep:cordis-package-wasm",
   "cordis-package-wasm/host",
   "cordis-package-wasm/bridges",
@@ -50,7 +49,6 @@ cordis-core = { path = "../cordis-core", optional = true }
 cordis-http = { path = "../cordis-http", optional = true }
 cordis-integrity = { path = "../cordis-integrity", features = ["pqc", "ledger"], optional = true }
 cordis-logger = { path = "../cordis-logger", features = ["json"], optional = true }
-cordis-package-sdk = { path = "../cordis-package-sdk", default-features = false, optional = true }
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false, optional = true }
 cordis-server = { path = "../cordis-server", optional = true }
 cordis-spec = { path = "../cordis-spec", optional = true }
@@ -82,9 +80,10 @@ postcard = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+cordis-package-sdk = { path = "../cordis-package-sdk", default-features = false }
 ntex = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["test-util"] }
-wat = { workspace = true }
+wat = "1"
 
 [lints]
 workspace = true

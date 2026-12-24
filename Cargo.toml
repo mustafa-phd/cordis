@@ -49,7 +49,6 @@ notify = "8"
 ntex = { version = "4.13.2", default-features = false }
 percent-encoding = "2"
 postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 saphyr-parser = "0.0.6"
 serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }
@@ -58,7 +57,6 @@ serde_urlencoded = "0.7"
 tokio = "1.54.2"
 toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
 url = "2.5"
-wat = "1"
 webpki-roots = "1.0"
 wasmtime = { version = "51.0.2", default-features = false, features = [
   "cranelift",
