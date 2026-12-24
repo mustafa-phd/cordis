@@ -455,7 +455,6 @@ dependencies = [
 name = "cordis-core"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "cordis-integrity",
  "futures-util",
  "serde",
@@ -468,6 +467,7 @@ version = "0.1.0"
 dependencies = [
  "cap-std",
  "cordis-core",
+ "fast-glob",
  "futures-util",
  "libc",
  "notify",
@@ -493,9 +493,12 @@ dependencies = [
  "cordis-package-wasm",
  "flate2",
  "futures-util",
+ "http",
+ "httparse",
  "httpdate",
  "memchr",
  "ntex",
+ "percent-encoding",
  "rustls",
  "serde",
  "serde_json",
@@ -510,7 +513,6 @@ name = "cordis-integrity"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "cordis-integrity",
  "fips204",
  "postcard",
  "serde",
@@ -544,6 +546,7 @@ version = "0.1.0"
 dependencies = [
  "cap-std",
  "cordis-core",
+ "cordis-fs",
  "cordis-integrity",
  "cordis-spec",
  "futures-util",
@@ -588,7 +591,6 @@ dependencies = [
 name = "cordis-spec"
 version = "0.1.0"
 dependencies = [
- "hashbrown 0.17.2",
  "postcard",
  "serde",
 ]
@@ -1087,6 +1089,15 @@ checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
 dependencies = [
  "event-listener",
  "pin-project-lite",
+]
+
+[[package]]
+name = "fast-glob"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a044ed96eb57253e806d08b74260638af189687e583f04947a5e11e75e0b0d1"
+dependencies = [
+ "arrayvec",
 ]
 
 [[package]]

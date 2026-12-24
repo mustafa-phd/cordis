@@ -37,6 +37,7 @@ blake3 = { version = "1.8.9", default-features = false }
 brotli = { version = "9", default-features = false, features = ["std"] }
 bytes = "1"
 cap-std = "3"
+fast-glob = "1.1"
 fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-65"] }
 flate2 = "1.1"
 futures-util = "0.3.34"
