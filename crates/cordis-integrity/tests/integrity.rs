@@ -1615,22 +1615,28 @@ fn trust_store_deserialization_and_mutations_enforce_strict_element_caps() {
   let oversized_buf = vec![0u8; DEFAULT_MAX_POSTCARD_BYTES + 1];
   assert_eq!(TrustStore::from_postcard(&oversized_buf), Err(IntegrityError::LimitExceeded { kind: "trust store bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: DEFAULT_MAX_POSTCARD_BYTES + 1 }));
 
-  // 4. Write-side caps on try_revoke / revoke / try_extend_from stay consistent with decode caps.
+  // 4. Write-side caps on try_revoke / try_extend_from stay consistent with decode caps, while revoke is lossless.
   let mut store = exact_store;
   let extra_hash = blake3_hash(b"one-past-revocation-cap");
   assert_eq!(store.try_revoke(extra_hash), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count }));
   // Idempotent try_revoke of already-revoked hash succeeds.
   assert_eq!(store.try_revoke(over_revoked[0]), Ok(false));
-  // Infallible revoke removes active key even when revocation set is full without exceeding cap.
+  // try_revoke at capacity is atomic: active key remains trusted when LimitExceeded is returned.
+  let kp_id = kp.public_key().key_id();
   store.insert(kp.public_key().clone()).unwrap();
-  assert!(store.contains(&kp.public_key().key_id()));
-  assert!(!store.revoke(kp.public_key().key_id()));
-  assert!(!store.contains(&kp.public_key().key_id()));
+  assert!(store.contains(&kp_id));
+  assert_eq!(store.try_revoke(kp_id), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count }));
+  assert!(store.contains(&kp_id));
   // try_extend_from rejects without mutating self when merged revocations would exceed cap.
   let mut other = TrustStore::new();
   other.try_revoke(extra_hash).unwrap();
   assert_eq!(store.try_extend_from(other), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count }));
   assert!(!store.is_revoked(&extra_hash));
+  // Local revoke is lossless past capacity: removes active key, records revocation, and blocks re-insertion.
+  assert!(store.revoke(kp_id));
+  assert!(!store.contains(&kp_id));
+  assert!(store.is_revoked(&kp_id));
+  assert!(matches!(store.insert(kp.public_key().clone()), Err(IntegrityError::InvalidKey(_))));
 
   // 5. Forged SeqAccess::size_hint on TrustStore::deserialize rejects before reading any element.
   #[derive(Debug)]
@@ -2274,4 +2280,331 @@ fn trust_store_load_from_path_rejects_symlinked_ancestors_and_fifos() {
   let fifo_file = real_parent.join("stream.pub");
   assert!(Command::new("mkfifo").arg(&fifo_file).status().expect("run mkfifo").success());
   assert!(TrustStore::load_from_path(&fifo_file).is_err());
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_local_revoke_and_extend_from_are_lossless_past_capacity() {
+  let kp_revoke = MlDsa65Keypair::from_seed(&[0x91u8; ML_DSA_65_SEED_LEN]);
+  let kp_merge_revoked = MlDsa65Keypair::from_seed(&[0x92u8; ML_DSA_65_SEED_LEN]);
+  let kp_merge_active = MlDsa65Keypair::from_seed(&[0x93u8; ML_DSA_65_SEED_LEN]);
+  let id_revoke = kp_revoke.public_key().key_id();
+  let id_merge_revoked = kp_merge_revoked.public_key().key_id();
+  let id_merge_active = kp_merge_active.public_key().key_id();
+
+  // Fill TrustStore to DEFAULT_MAX_TRUST_STORE_REVOKED (4096).
+  let mut store = TrustStore::new();
+  for i in 0..TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED as u64 {
+    assert!(store.revoke(blake3_hash(&i.to_le_bytes())));
+  }
+  store.insert(kp_revoke.public_key().clone()).unwrap();
+  store.insert(kp_merge_revoked.public_key().clone()).unwrap();
+
+  // Revoking past 4096 removes the active key, records revocation, is idempotent, and blocks re-insertion.
+  assert!(store.revoke(id_revoke));
+  assert!(!store.revoke(id_revoke));
+  assert!(store.is_revoked(&id_revoke));
+  assert!(!store.contains(&id_revoke));
+  assert_eq!(store.resolve_key(&id_revoke), Err(IntegrityError::RevokedKey(id_revoke)));
+  assert!(matches!(store.insert(kp_revoke.public_key().clone()), Err(IntegrityError::InvalidKey(_))));
+
+  // extend_from past 4096 merges revocations losslessly and never re-trusts keys revoked in either store.
+  let mut other = TrustStore::new();
+  other.insert(kp_revoke.public_key().clone()).unwrap();
+  other.insert(kp_merge_active.public_key().clone()).unwrap();
+  assert!(other.revoke(id_merge_revoked));
+  let extra_revoked = blake3_hash(b"extra-merged-revocation");
+  assert!(other.revoke(extra_revoked));
+
+  store.extend_from(other);
+  assert!(store.is_revoked(&id_revoke));
+  assert!(!store.contains(&id_revoke));
+  assert!(store.is_revoked(&id_merge_revoked));
+  assert!(!store.contains(&id_merge_revoked));
+  assert!(store.is_revoked(&extra_revoked));
+  assert!(store.contains(&id_merge_active));
+  assert!(matches!(store.insert(kp_merge_revoked.public_key().clone()), Err(IntegrityError::InvalidKey(_))));
+
+  // Untrusted postcard deserialization still enforces DEFAULT_MAX_TRUST_STORE_REVOKED.
+  let over_revoked_count = TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED + 1;
+  let over_revoked: Vec<Blake3Hash> = (0..over_revoked_count as u64).map(|i| blake3_hash(&i.to_le_bytes())).collect();
+  let over_wire = encode_postcard(&(Vec::<MlDsa65PublicKey>::new(), &over_revoked)).unwrap();
+  assert_eq!(
+    TrustStore::from_postcard(&over_wire),
+    Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count })
+  );
+  // to_postcard also refuses to emit a store exceeding the wire revocation limit.
+  assert!(matches!(store.to_postcard(), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, .. })));
+}
+
+#[cfg(feature = "ledger")]
+#[test]
+fn ledger_entry_deserializes_from_map_format_with_validation() {
+  use serde::de::{self, DeserializeSeed, Deserializer, IntoDeserializer, MapAccess, SeqAccess, Visitor};
+  use serde::{Deserialize, Serialize};
+
+  #[derive(Debug, Clone)]
+  enum Val {
+    U64(u64),
+    Str(String),
+    Bytes([u8; 32]),
+    Bool(bool),
+    Nested(Vec<(String, Val)>),
+  }
+
+  #[derive(Debug)]
+  struct MapErr(String);
+  impl std::fmt::Display for MapErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str(&self.0)
+    }
+  }
+  impl std::error::Error for MapErr {}
+  impl de::Error for MapErr {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+      Self(msg.to_string())
+    }
+  }
+  impl serde::ser::Error for MapErr {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+      Self(msg.to_string())
+    }
+  }
+
+  struct ByteSeq {
+    bytes: [u8; 32],
+    idx: usize,
+  }
+  impl<'de> SeqAccess<'de> for ByteSeq {
+    type Error = MapErr;
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
+      if self.idx >= self.bytes.len() {
+        return Ok(None);
+      }
+      let b = self.bytes[self.idx];
+      self.idx += 1;
+      seed.deserialize(b.into_deserializer()).map(Some)
+    }
+  }
+
+  struct ValDe(Val);
+  impl<'de> Deserializer<'de> for ValDe {
+    type Error = MapErr;
+    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+      match self.0 {
+        Val::U64(n) => v.visit_u64(n),
+        Val::Str(s) => v.visit_string(s),
+        Val::Bytes(b) => v.visit_seq(ByteSeq { bytes: b, idx: 0 }),
+        Val::Bool(b) => v.visit_bool(b),
+        Val::Nested(entries) => v.visit_map(EntriesMap { iter: entries.into_iter(), next_val: None }),
+      }
+    }
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &'static str, v: V) -> Result<V::Value, Self::Error> {
+      v.visit_newtype_struct(self)
+    }
+    fn deserialize_tuple<V: Visitor<'de>>(self, _len: usize, v: V) -> Result<V::Value, Self::Error> {
+      self.deserialize_any(v)
+    }
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+      unit_struct seq tuple_struct map struct enum identifier ignored_any
+    }
+  }
+
+  struct EntriesMap {
+    iter: std::vec::IntoIter<(String, Val)>,
+    next_val: Option<Val>,
+  }
+  impl<'de> MapAccess<'de> for EntriesMap {
+    type Error = MapErr;
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
+      match self.iter.next() {
+        Some((k, v)) => {
+          self.next_val = Some(v);
+          seed.deserialize(k.into_deserializer()).map(Some)
+        }
+        None => Ok(None),
+      }
+    }
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
+      seed.deserialize(ValDe(self.next_val.take().expect("value for key")))
+    }
+  }
+
+  struct MapDe(Vec<(String, Val)>);
+  impl<'de> Deserializer<'de> for MapDe {
+    type Error = MapErr;
+    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+      v.visit_map(EntriesMap { iter: self.0.into_iter(), next_val: None })
+    }
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+      unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
+    }
+  }
+
+  // Minimal Serializer that captures a named struct as map fields (mirroring JSON / CBOR / MessagePack map formats).
+  struct ValSer;
+  struct BytesTupleSer(Vec<u8>);
+  impl serde::ser::SerializeTuple for BytesTupleSer {
+    type Ok = Val;
+    type Error = MapErr;
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
+      let Val::U64(b) = value.serialize(ValSer)? else { return Err(MapErr("expected byte".into())) };
+      self.0.push(u8::try_from(b).map_err(|_| MapErr("byte out of range".into()))?);
+      Ok(())
+    }
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+      Ok(Val::Bytes(self.0.try_into().map_err(|_| MapErr("expected 32 bytes".into()))?))
+    }
+  }
+  struct StructMapSer(Vec<(String, Val)>);
+  impl serde::ser::SerializeStruct for StructMapSer {
+    type Ok = Val;
+    type Error = MapErr;
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> Result<(), Self::Error> {
+      self.0.push((key.to_owned(), value.serialize(ValSer)?));
+      Ok(())
+    }
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+      Ok(Val::Nested(self.0))
+    }
+  }
+  impl serde::Serializer for ValSer {
+    type Ok = Val;
+    type Error = MapErr;
+    type SerializeSeq = serde::ser::Impossible<Val, MapErr>;
+    type SerializeTuple = BytesTupleSer;
+    type SerializeTupleStruct = serde::ser::Impossible<Val, MapErr>;
+    type SerializeTupleVariant = serde::ser::Impossible<Val, MapErr>;
+    type SerializeMap = serde::ser::Impossible<Val, MapErr>;
+    type SerializeStruct = StructMapSer;
+    type SerializeStructVariant = serde::ser::Impossible<Val, MapErr>;
+    fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> {
+      Ok(Val::U64(u64::from(v)))
+    }
+    fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> {
+      Ok(Val::U64(v))
+    }
+    fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
+      Ok(Val::Str(v.to_owned()))
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _name: &'static str, value: &T) -> Result<Self::Ok, Self::Error> {
+      value.serialize(self)
+    }
+    fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
+      Ok(BytesTupleSer(Vec::with_capacity(len)))
+    }
+    fn serialize_struct(self, _name: &'static str, len: usize) -> Result<Self::SerializeStruct, Self::Error> {
+      Ok(StructMapSer(Vec::with_capacity(len)))
+    }
+    fn serialize_bool(self, _: bool) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_i8(self, _: i8) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_i16(self, _: i16) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_i32(self, _: i32) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_i64(self, _: i64) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_u16(self, _: u16) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_u32(self, _: u32) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_f32(self, _: f32) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_f64(self, _: f64) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_char(self, _: char) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<Self::Ok, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+      unreachable!()
+    }
+    fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeStructVariant, Self::Error> {
+      unreachable!()
+    }
+  }
+
+  let mut ledger = IntegrityLedger::new();
+  let entry = ledger.append("audit.map.roundtrip", blake3_hash(b"map-payload")).clone();
+
+  // 1. Round-trip Serialize -> map -> Deserialize preserves all fields.
+  let Val::Nested(fields) = entry.serialize(ValSer).expect("serialize LedgerEntry as map") else { panic!("expected map") };
+  let decoded = LedgerEntry::deserialize(MapDe(fields.clone())).expect("deserialize LedgerEntry from map");
+  assert_eq!(decoded, entry);
+
+  // 2. Reversed field order and unknown fields (primitive + nested) are accepted and cleanly skipped.
+  let mut reordered = fields.clone();
+  reordered.reverse();
+  reordered.insert(0, ("unknown_flag".into(), Val::Bool(true)));
+  reordered.push(("unknown_nested".into(), Val::Nested(vec![("inner".into(), Val::Str("ignored".into()))])));
+  let decoded_with_unknowns = LedgerEntry::deserialize(MapDe(reordered)).expect("deserialize with reordered & unknown fields");
+  assert_eq!(decoded_with_unknowns, entry);
+
+  // 3. max_kind_bytes is enforced via KindSeed: exact limit succeeds, limit + 1 fails.
+  let replace_kind = |k: String| -> Vec<(String, Val)> { fields.iter().map(|(name, val)| if name == "kind" { (name.clone(), Val::Str(k.clone())) } else { (name.clone(), val.clone()) }).collect() };
+  let exact_kind = "k".repeat(DEFAULT_LEDGER_MAX_KIND_BYTES);
+  let decoded_exact = LedgerEntry::deserialize(MapDe(replace_kind(exact_kind.clone()))).expect("exact max_kind_bytes succeeds");
+  assert_eq!(decoded_exact.kind, exact_kind);
+
+  let oversized_kind = "k".repeat(DEFAULT_LEDGER_MAX_KIND_BYTES + 1);
+  let err = LedgerEntry::deserialize(MapDe(replace_kind(oversized_kind))).expect_err("oversized kind must fail");
+  assert!(err.0.contains("ledger entry kind bytes"), "unexpected error: {}", err.0);
+
+  // 4. Missing any required field is rejected.
+  for required in ["seq", "prev_hash", "payload_hash", "kind", "entry_hash"] {
+    let missing: Vec<_> = fields.iter().filter(|(k, _)| k != required).cloned().collect();
+    let err = LedgerEntry::deserialize(MapDe(missing)).expect_err("missing field must fail");
+    assert!(err.0.contains(required), "expected missing field error mentioning {required}, got: {}", err.0);
+  }
+
+  // 5. Duplicate of any field is rejected.
+  for dup_name in ["seq", "prev_hash", "payload_hash", "kind", "entry_hash"] {
+    let mut dup = fields.clone();
+    let extra = fields.iter().find(|(k, _)| k == dup_name).unwrap().clone();
+    dup.push(extra);
+    let err = LedgerEntry::deserialize(MapDe(dup)).expect_err("duplicate field must fail");
+    assert!(err.0.contains(dup_name), "expected duplicate field error mentioning {dup_name}, got: {}", err.0);
+  }
 }
