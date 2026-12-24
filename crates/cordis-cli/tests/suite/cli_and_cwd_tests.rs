@@ -5,7 +5,7 @@ use std::process::Command;
 use crate::common::{TempDir, sv};
 
 use cordis_cli::cli::{CMD_SPECS, Shell, find_closest_match, find_command, show_command_help, show_command_list};
-use cordis_cli::{CliAction, CliError, WorkerConfig, extract_global_cwd, generate_completions, parse_args};
+use cordis_cli::{CliAction, CliError, WorkerConfig, extract_global_options, generate_completions, parse_args};
 
 #[test]
 fn command_table_help_and_completions_include_cwd() {
@@ -30,37 +30,37 @@ fn command_table_help_and_completions_include_cwd() {
 }
 
 #[test]
-fn extract_global_cwd_handles_forms_chaining_passthrough_and_errors() {
-  let (d, rest) = extract_global_cwd(&sv(&["-C", "/tmp/a", "check"])).unwrap();
-  assert_eq!(d, Some(PathBuf::from("/tmp/a")));
+fn extract_global_options_cwd_handles_forms_chaining_passthrough_and_errors() {
+  let (g, rest) = extract_global_options(&sv(&["-C", "/tmp/a", "check"])).unwrap();
+  assert_eq!(g.cwd, Some(PathBuf::from("/tmp/a")));
   assert_eq!(rest, sv(&["check"]));
 
-  let (d, rest) = extract_global_cwd(&sv(&["-C=/tmp/a", "--cwd", "sub", "--cwd=leaf", "run"])).unwrap();
-  assert_eq!(d, Some(PathBuf::from("/tmp/a/sub/leaf")));
+  let (g, rest) = extract_global_options(&sv(&["-C=/tmp/a", "--cwd", "sub", "--cwd=leaf", "run"])).unwrap();
+  assert_eq!(g.cwd, Some(PathBuf::from("/tmp/a/sub/leaf")));
   assert_eq!(rest, sv(&["run"]));
 
   // Absolute later flag replaces earlier relative/absolute path
-  let (d, rest) = extract_global_cwd(&sv(&["-C", "rel", "-C", "/abs", "info"])).unwrap();
-  assert_eq!(d, Some(PathBuf::from("/abs")));
+  let (g, rest) = extract_global_options(&sv(&["-C", "rel", "-C", "/abs", "info"])).unwrap();
+  assert_eq!(g.cwd, Some(PathBuf::from("/abs")));
   assert_eq!(rest, sv(&["info"]));
 
   // `--` stops global extraction
-  let (d, rest) = extract_global_cwd(&sv(&["--", "-C", "/nope"])).unwrap();
-  assert_eq!(d, None);
+  let (g, rest) = extract_global_options(&sv(&["--", "-C", "/nope"])).unwrap();
+  assert_eq!(g.cwd, None);
   assert_eq!(rest, sv(&["--", "-C", "/nope"]));
 
   // Trailing -C/--cwd after subcommand is extracted, while flag values are untouched
-  let (d, rest) = extract_global_cwd(&sv(&["run", "-C", "foo"])).unwrap();
-  assert_eq!(d, Some(PathBuf::from("foo")));
+  let (g, rest) = extract_global_options(&sv(&["run", "-C", "foo"])).unwrap();
+  assert_eq!(g.cwd, Some(PathBuf::from("foo")));
   assert_eq!(rest, sv(&["run"]));
 
-  let (d, rest) = extract_global_cwd(&sv(&["run", "--log-file", "-C", "app.yml"])).unwrap();
-  assert_eq!(d, None);
+  let (g, rest) = extract_global_options(&sv(&["run", "--log-file", "-C", "app.yml"])).unwrap();
+  assert_eq!(g.cwd, None);
   assert_eq!(rest, sv(&["run", "--log-file", "-C", "app.yml"]));
 
   // Missing or empty path is a syntax error
-  assert!(matches!(extract_global_cwd(&sv(&["-C"])), Err(CliError::Syntax(_))));
-  assert!(matches!(extract_global_cwd(&sv(&["--cwd="])), Err(CliError::Syntax(_))));
+  assert!(matches!(extract_global_options(&sv(&["-C"])), Err(CliError::Syntax(_))));
+  assert!(matches!(extract_global_options(&sv(&["--cwd="])), Err(CliError::Syntax(_))));
 }
 
 #[test]
@@ -667,7 +667,7 @@ async fn dev_watch_overflow_triggers_config_reload_and_refreshes_specs() {
   use std::time::Duration;
 
   use cordis_cli::EnvLoadOptions;
-  use cordis_cli::builder::{BuildRunOptions, DevWatchEvent, reload_dev_specs_on_watch_batch};
+  use cordis_cli::builder::{BuildRunOptions, DevWatchEvent, diff_plugin_specs, reload_dev_specs_on_watch_batch};
   use cordis_cli::runtime::worker::WatchDebouncer;
   use cordis_cli::runtime::worker::debouncer::next_debounced_batch;
   use tokio::sync::mpsc;
@@ -711,12 +711,84 @@ async fn dev_watch_overflow_triggers_config_reload_and_refreshes_specs() {
   assert!(!batch.items.contains(&DevWatchEvent::ConfigReload), "ConfigReload was dropped by full channel");
 
   // 3. Overflow triggers reload_dev_specs and discovers the newly added plug-b spec.
+  let initial_specs =
+    reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, cfg.to_str().unwrap(), &build_opts, &env_opts, &env_map, &[], &[]).await.expect("config reload").expect("initial specs");
   let reloaded = reload_dev_specs_on_watch_batch(&batch.items, batch.overflowed, cfg.to_str().unwrap(), &build_opts, &env_opts, &env_map, &[], &[])
     .await
     .expect("overflowed batch must trigger config reload")
     .expect("reloaded specs");
   let ids: Vec<&str> = reloaded.iter().map(|s| s.id.as_str()).collect();
   assert_eq!(ids, vec!["plug-a", "plug-b"], "overflow reload must refresh plugin build specs");
+
+  // 4. diff_plugin_specs reports unchanged -> (false, []), modify -> (true, [modified]), remove -> (true, []).
+  let (unchanged_flag, unchanged_dirty) = diff_plugin_specs(&initial_specs, &reloaded);
+  assert!(!unchanged_flag && unchanged_dirty.is_empty(), "identical specs must not be marked changed");
+
+  // Modify plug-a's build command and reload via overflow batch.
+  std::fs::write(
+    &cfg,
+    "plugins:\n  - id: plug-a\n    name: ./dist/plug-a.wasm\n    source: ./plug-a\n    build: [\"sh\", \"-c\", \"echo modified\"]\n  - id: plug-b\n    name: ./dist/plug-b.wasm\n    source: ./plug-b\n    build: [\"sh\", \"-c\", \"true\"]\n",
+  )
+  .unwrap();
+  let modified_specs =
+    reload_dev_specs_on_watch_batch(&[], true, cfg.to_str().unwrap(), &build_opts, &env_opts, &env_map, &[], &[]).await.expect("overflow reload after modify").expect("modified specs");
+  let (mod_changed, mod_dirty) = diff_plugin_specs(&reloaded, &modified_specs);
+  assert!(mod_changed, "modifying a plugin spec must mark specs changed");
+  let mod_ids: Vec<&str> = mod_dirty.iter().map(|s| s.id.as_str()).collect();
+  assert_eq!(mod_ids, vec!["plug-a"], "only modified plugin should be in dirty rebuild list");
+
+  // Remove plug-b and reload via overflow batch.
+  std::fs::write(&cfg, "plugins:\n  - id: plug-a\n    name: ./dist/plug-a.wasm\n    source: ./plug-a\n    build: [\"sh\", \"-c\", \"echo modified\"]\n").unwrap();
+  let removed_specs =
+    reload_dev_specs_on_watch_batch(&[], true, cfg.to_str().unwrap(), &build_opts, &env_opts, &env_map, &[], &[]).await.expect("overflow reload after remove").expect("removed specs");
+  let (rem_changed, rem_dirty) = diff_plugin_specs(&modified_specs, &removed_specs);
+  assert!(rem_changed, "removing a plugin spec must mark specs changed so watchers are updated");
+  assert!(rem_dirty.is_empty(), "removing a plugin without modifying remaining plugins should not force unnecessary rebuilds");
+}
+
+#[cfg(feature = "builder")]
+#[tokio::test]
+async fn quiet_flag_wires_error_log_level_end_to_end_unless_overridden() {
+  use cordis_cli::builder::run_dev_with_shutdown_and_cli_env_and_output;
+  use cordis_cli::{EnvLoadOptions, load_cli_env_for_config};
+
+  let dir = TempDir::new("quiet-log-level-e2e");
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(&cfg_path, "[]\n").unwrap();
+  let cfg_str = cfg_path.to_str().unwrap();
+
+  let run_case = |cli_args: &[&str], log_name: &str| {
+    let log_path = dir.path().join(log_name);
+    let mut raw: Vec<String> = cli_args.iter().map(|s| (*s).to_owned()).collect();
+    raw.push(cfg_str.to_owned());
+    async move {
+      let (globals, rem) = extract_global_options(&raw).expect("extract globals");
+      let CliAction::Dev(mut dev_opts) = parse_args(&rem, WorkerConfig::default()).expect("parse dev args") else {
+        panic!("expected CliAction::Dev");
+      };
+      // Trigger a deterministic WARN log during NativeRuntime::boot via an out-of-root env watcher candidate.
+      dev_opts.config.log_file = Some(log_path.to_string_lossy().into_owned());
+      dev_opts.config.watch = true;
+      dev_opts.config.env.env_files = vec!["../escape.env".into()];
+      dev_opts.config.env.no_env = false;
+      let env = load_cli_env_for_config(&dev_opts.config.path, &EnvLoadOptions { no_env: true, ..Default::default() }).expect("load env");
+      let code = run_dev_with_shutdown_and_cli_env_and_output(*dev_opts, &env, globals.output_options(), std::future::ready(())).await.expect("run dev");
+      assert_eq!(code, 0);
+      std::fs::read_to_string(&log_path).unwrap_or_default()
+    }
+  };
+
+  // 1. Default (non-quiet) emits WARN to the log file.
+  let normal_log = run_case(&["dev", "--no-hmr", "--skip-build"], "normal.log").await;
+  assert!(normal_log.contains("skipping .env watcher candidate"), "expected WARN log without --quiet, got: {normal_log:?}");
+
+  // 2. --quiet without explicit --log-level wires log_level=error, suppressing WARN.
+  let quiet_log = run_case(&["--quiet", "dev", "--no-hmr", "--skip-build"], "quiet.log").await;
+  assert!(!quiet_log.contains("skipping .env watcher candidate"), "expected --quiet to wire error log level and suppress WARN, got: {quiet_log:?}");
+
+  // 3. Explicit --log-level warn overrides --quiet default so WARN is still emitted.
+  let override_log = run_case(&["--quiet", "dev", "--no-hmr", "--skip-build", "--log-level", "warn"], "override.log").await;
+  assert!(override_log.contains("skipping .env watcher candidate"), "expected explicit --log-level warn to override --quiet, got: {override_log:?}");
 }
 
 #[test]
@@ -742,14 +814,42 @@ fn clustered_short_cwd_flag_does_not_leak_path_into_subcommand_args() {
   assert_eq!(g2.cwd.as_deref(), Some(Path::new("/tmp/app")));
   assert_eq!(rem2, sv(&["run", "-w"]));
 
-  // Clustered global-only flags `-qC /tmp/app` consume both `-q` and `-C /tmp/app`.
-  let (g3, rem3) = extract_global_options(&sv(&["run", "-qC", "/tmp/app"])).expect("extract -qC /tmp/app");
+  // Clustered global-only flags `-qC /tmp/app` and `-qC/tmp/dir` before and after subcommand.
+  let (g3, rem3) = extract_global_options(&sv(&["run", "-qC", "/tmp/app"])).expect("extract run -qC /tmp/app");
   assert!(g3.quiet);
   assert_eq!(g3.cwd.as_deref(), Some(Path::new("/tmp/app")));
   assert_eq!(rem3, sv(&["run"]));
 
-  // Missing argument after clustered `-wC` errors cleanly.
-  assert!(extract_global_options(&sv(&["run", "-wC"])).is_err());
+  let (g4, rem4) = extract_global_options(&sv(&["-qC/tmp/dir", "run"])).expect("extract -qC/tmp/dir run");
+  assert!(g4.quiet);
+  assert_eq!(g4.cwd.as_deref(), Some(Path::new("/tmp/dir")));
+  assert_eq!(rem4, sv(&["run"]));
+
+  let (g5, rem5) = extract_global_options(&sv(&["run", "-qC/tmp/dir"])).expect("extract run -qC/tmp/dir");
+  assert!(g5.quiet);
+  assert_eq!(g5.cwd.as_deref(), Some(Path::new("/tmp/dir")));
+  assert_eq!(rem5, sv(&["run"]));
+
+  let (g6, rem6) = extract_global_options(&sv(&["-qC", "/tmp/dir", "check"])).expect("extract -qC /tmp/dir check");
+  assert!(g6.quiet);
+  assert_eq!(g6.cwd.as_deref(), Some(Path::new("/tmp/dir")));
+  assert_eq!(rem6, sv(&["check"]));
+
+  let (g7, rem7) = extract_global_options(&sv(&["-qC=/tmp/dir", "check"])).expect("extract -qC=/tmp/dir check");
+  assert!(g7.quiet);
+  assert_eq!(g7.cwd.as_deref(), Some(Path::new("/tmp/dir")));
+  assert_eq!(rem7, sv(&["check"]));
+
+  // `-C` consumes the remainder of the short-flag cluster as the path, so `-C/tmp/dir-q` does NOT set quiet.
+  let (g8, rem8) = extract_global_options(&sv(&["-C/tmp/dir-q", "check"])).expect("extract -C/tmp/dir-q");
+  assert!(!g8.quiet);
+  assert_eq!(g8.cwd.as_deref(), Some(Path::new("/tmp/dir-q")));
+  assert_eq!(rem8, sv(&["check"]));
+
+  // Missing or empty directory argument after clustered `-C` errors cleanly.
+  for bad in [&["run", "-wC"][..], &["-qC"][..], &["run", "-qC"][..], &["-qC="][..], &["run", "-wC="][..]] {
+    assert!(matches!(extract_global_options(&sv(bad)), Err(CliError::Syntax(_))), "expected syntax error for {bad:?}");
+  }
 }
 
 #[test]

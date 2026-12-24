@@ -298,7 +298,9 @@ fn take_opt_val<'a>(args: &'a [String], i: &mut usize, inline: Option<&'a str>, 
   }
 }
 
-fn extract_globals_inner(args: &[String], include_output_flags: bool) -> Result<(GlobalOptions, Vec<String>), CliError> {
+/// Pure single-pass O(N) extractor for global `-C <dir>` / `--cwd <dir>`, `-q` / `--quiet`,
+/// and `--color <auto|always|never>` flags before or after any subcommand (stopping at `--`).
+pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<String>), CliError> {
   const COLOR_VALUES: &[&str] = &["auto", "always", "never"];
   let (mut globals, mut out, mut i) = (GlobalOptions::default(), Vec::with_capacity(args.len()), 0);
   let (mut active_cmd, mut seen_cmd) = (None, false);
@@ -323,11 +325,11 @@ fn extract_globals_inner(args: &[String], include_output_flags: bool) -> Result<
           let v = take_opt_val(args, &mut i, inl, "", || "global option `-C`/`--cwd` requires a directory argument".into())?;
           apply_cwd(&mut globals.cwd, v)?;
         }
-        "quiet" if include_output_flags => {
+        "quiet" => {
           globals.quiet = inl.map_or(Ok(true), |v| parse_bool_val("", "--quiet", v))?;
           i += 1;
         }
-        "color" if include_output_flags => {
+        "color" => {
           let v = take_opt_val(args, &mut i, inl, "", || "global option `--color` requires a value (expected one of: auto, always, never)".into())?;
           globals.color = ColorChoice::parse(v).map_err(|_| syn("", format_invalid_opt_value("--color", v, COLOR_VALUES)))?;
         }
@@ -361,7 +363,7 @@ fn extract_globals_inner(args: &[String], include_output_flags: bool) -> Result<
         apply_cwd(&mut globals.cwd, raw)?;
         break;
       }
-      if include_output_flags && ch == 'q' {
+      if ch == 'q' {
         globals.quiet = true;
         continue;
       }
@@ -381,18 +383,6 @@ fn extract_globals_inner(args: &[String], include_output_flags: bool) -> Result<
     i += usize::from(consumed_cwd_next || consumed_subcmd_next) + 1;
   }
   Ok((globals, out))
-}
-
-/// Pure single-pass O(N) extractor for global `-C <dir>` / `--cwd <dir>`, `-q` / `--quiet`,
-/// and `--color <auto|always|never>` flags before or after any subcommand (stopping at `--`).
-pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<String>), CliError> {
-  extract_globals_inner(args, true)
-}
-
-/// Pure single-pass O(N) extractor for global `-C <dir>` / `--cwd <dir>` flags before or after any subcommand.
-pub fn extract_global_cwd(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>), CliError> {
-  let (globals, out) = extract_globals_inner(args, false)?;
-  Ok((globals.cwd, out))
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {

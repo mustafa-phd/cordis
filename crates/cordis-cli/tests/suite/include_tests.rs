@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::common::{TempDir, obj};
-use cordis_cli::runtime::include::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, is_native_dynamic_library, parse_fs_intercept};
+use cordis_cli::runtime::include::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, parse_fs_intercept};
 use cordis_core::{Component, Context, EffectOutput};
+use cordis_package_wasm::wasm_policy::is_forbidden_native_extension;
 
 #[tokio::test]
 async fn loads_yaml_overlays_env_and_refreshes() {
@@ -130,10 +131,10 @@ async fn errors_on_missing_file_and_rejects_native_dylib() {
   let err = Include::start(ctx, fs, IncludeConfig { path: "missing.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().expect("missing file must error");
   assert!(matches!(err, IncludeError::NotFound(_)), "got: {err:?}");
 
-  assert!(is_native_dynamic_library("plugin.so"));
-  assert!(is_native_dynamic_library("plugin.dll"));
-  assert!(is_native_dynamic_library("plugin.dylib"));
-  assert!(!is_native_dynamic_library("plugin.wasm"));
+  assert!(is_forbidden_native_extension("plugin.so"));
+  assert!(is_forbidden_native_extension("plugin.dll"));
+  assert!(is_forbidden_native_extension("plugin.dylib"));
+  assert!(!is_forbidden_native_extension("plugin.wasm"));
 }
 
 #[tokio::test]

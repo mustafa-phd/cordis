@@ -1409,7 +1409,6 @@ pub mod include {
   pub(in crate::runtime) fn group_members_mut(value: &mut ConfigValue) -> Option<&mut Vec<ConfigValue>> {
     (value.spec_name() == Some(GROUP_NAME)).then(|| value.get_mut("config")?.as_array_mut()).flatten()
   }
-  pub use cordis_package_wasm::wasm_policy::is_forbidden_native_extension as is_native_dynamic_library;
   use cordis_package_wasm::wasm_policy::is_wasm_path;
   pub use cordis_spec::value::{ConfigValue, PathSegment};
   pub use parse::{
@@ -1936,7 +1935,7 @@ pub mod include {
 
   fn validate_decl_target(decl: &ConfigValue, components: &ComponentMap, anc_dis: bool) -> Result<(), HostError> {
     let name = decl_name(decl);
-    if is_native_dynamic_library(&name) {
+    if cordis_package_wasm::wasm_policy::is_forbidden_native_extension(&name) {
       return Err(HostError::new("NATIVE_MODULE_REJECTED", format!("native dynamic library `{name}` is forbidden")));
     }
     let dis = anc_dis || is_decl_disabled(decl);
@@ -2850,7 +2849,6 @@ pub mod diagnostics {
     Text(String),
     Binary(Vec<u8>),
   }
-  pub type GraphOutput = ConfigOutput;
 
   fn fdiag(kind: &'static str, path: &str, msg: impl Into<String>) -> CheckDiagnostic {
     CheckDiagnostic { kind, severity: CheckStatus::Fail, path: Some(path.into()), message: msg.into() }
@@ -2975,7 +2973,7 @@ pub mod diagnostics {
     dcheck("env", st, msg)
   }
 
-  pub fn format_dependency_graph(s: &DependencyGraphSnapshot, fmt: GraphFormat) -> Result<GraphOutput, String> {
+  pub fn format_dependency_graph(s: &DependencyGraphSnapshot, fmt: GraphFormat) -> Result<ConfigOutput, String> {
     let mut o = String::from(match fmt {
       GraphFormat::Dot => "digraph cordis {\n",
       GraphFormat::Mermaid => "graph TD\n",
