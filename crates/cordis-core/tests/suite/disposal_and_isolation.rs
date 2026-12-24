@@ -1262,3 +1262,63 @@ async fn try_replace_during_unloading_async_disposer_does_not_leak_provider_or_w
   assert_eq!(root.provider_bucket_count(), 0, "provider buckets must be empty after unloading fiber finishes");
   assert_eq!(root.subscriber_bucket_count(), 0, "watcher buckets must be empty after unloading fiber finishes");
 }
+
+#[tokio::test]
+async fn scoped_on_error_does_not_swallow_root_or_sibling_errors_and_once_fallback_logs_stderr() {
+  if std::env::var_os(SUBPROCESS_ENV).is_none() {
+    let stderr = run_stderr_subprocess("scoped_on_error_does_not_swallow_root_or_sibling_errors_and_once_fallback_logs_stderr");
+    assert!(stderr.contains("root-direct-err"), "root error must fall back to stderr when only child has on_error, got: {stderr:?}");
+    assert!(stderr.contains("sibling-boom"), "sibling error must fall back to stderr when only other child has on_error, got: {stderr:?}");
+    assert!(!stderr.contains("child-handled-boom"), "child-scoped error must be handled and suppressed from stderr, got: {stderr:?}");
+    assert!(stderr.contains("after-once-boom"), "error after consumed once listener must fall back to stderr, got: {stderr:?}");
+    assert!(!stderr.contains("first-once-boom"), "first error consumed by once listener must be suppressed from stderr, got: {stderr:?}");
+    return;
+  }
+
+  let root = Context::new();
+  let child_a = root.with_child_scope();
+  let child_b = root.with_child_scope();
+  let seen_a = EventLog::<String>::new();
+  let seen_a_cb = seen_a.clone();
+
+  let d_a = child_a
+    .on_error(move |report| {
+      seen_a_cb.push(report.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  // Global listener_count_of still reports 1 across scopes.
+  assert!(root.has_hooks_of::<cordis_core::ErrorEvent>());
+  assert_eq!(root.listener_count_of::<cordis_core::ErrorEvent>(), 1);
+
+  // Root and sibling errors must NOT be swallowed by child_a's on_error.
+  root.report_error(CoreError::custom("root-direct-err"));
+  let sib = child_b.use_component(failing_component("sibling-plugin", "sibling-boom")).unwrap();
+  root.flush().await;
+  assert_eq!(sib.state(), FiberState::Failed);
+  assert!(seen_a.is_empty(), "child_a listener must not receive root or sibling errors");
+
+  // Descendant error in child_a's scope IS handled by child_a's on_error.
+  let sub_a = child_a.use_component(failing_component("child-a-plugin", "child-handled-boom")).unwrap();
+  root.flush().await;
+  assert_eq!(sub_a.state(), FiberState::Failed);
+  assert_eq!(seen_a.len(), 1);
+  d_a.dispose_sync().unwrap();
+
+  // A `once` ErrorEvent listener handles the first error; the second falls back to stderr.
+  let once_hits = Counter::new();
+  let once_hits_cb = once_hits.clone();
+  root
+    .once::<cordis_core::ErrorEvent, _>(
+      move |_| {
+        once_hits_cb.inc();
+        Ok(())
+      },
+      cordis_core::EventOptions::default(),
+    )
+    .unwrap();
+  root.report_error(CoreError::custom("first-once-boom"));
+  root.report_error(CoreError::custom("after-once-boom"));
+  assert_eq!(once_hits.get(), 1);
+}

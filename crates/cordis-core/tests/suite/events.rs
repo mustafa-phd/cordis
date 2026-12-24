@@ -1,4 +1,6 @@
-use crate::common::{Counter, EventLog, Flag, Gate, async_disposer, dispose_timeout_opts, mount, mount_with, noop_component, postcard_roundtrip, provide_typed_component, strings, sync_component};
+use crate::common::{
+  Counter, EventLog, Flag, Gate, Slot, async_disposer, dispose_timeout_opts, mount, mount_with, noop_component, postcard_roundtrip, provide_typed_component, strings, sync_component,
+};
 use crate::define_event;
 use cordis_core::{
   AbortController, AggregateError, AsyncCascadeMode, AsyncMode, Component, Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, FiberOptions, FiberState, Inject, Service, SyncMode,
@@ -2005,4 +2007,179 @@ async fn wait_for_async_resolves_non_clone_payload_and_cleans_up_on_abort_dispos
     assert_eq!(root.listener_count_of::<AsyncNonCloneEvent>(), 1);
   }
   assert_eq!(root.listener_count_of::<AsyncNonCloneEvent>(), 0, "dropping polled wait_for_async future must dispose listener");
+}
+
+#[tokio::test]
+async fn emit_async_parallel_with_same_root_filters_scope_bounds_concurrency_and_converts_aggregate_error() {
+  let root = Context::new();
+  let child_a = root.with_child_scope();
+  let child_b = root.with_child_scope();
+  let seen = EventLog::<String>::new();
+  let in_flight = Counter::new();
+  let peak = Counter::new();
+
+  let add_listener = |ctx: &Context, label: &'static str, opts: EventOptions, fail: bool| {
+    let (seen, in_flight, peak) = (seen.clone(), in_flight.clone(), peak.clone());
+    ctx
+      .on_async::<AsyncLogEvent, _, _>(
+        move |payload| {
+          let (seen, in_flight, peak) = (seen.clone(), in_flight.clone(), peak.clone());
+          async move {
+            let cur = in_flight.inc();
+            peak.max(cur);
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            in_flight.dec();
+            seen.push(format!("{label}:{}", payload.as_str()));
+            if fail { Err(CoreError::custom(format!("{label}-failed"))) } else { Ok(()) }
+          }
+        },
+        opts,
+      )
+      .unwrap()
+  };
+
+  let _d_r1 = add_listener(&root, "root1", EventOptions::default(), false);
+  let _d_r2 = add_listener(&root, "root2", EventOptions::default(), false);
+  let _d_a1 = add_listener(&child_a, "child_a1", EventOptions::default(), false);
+  let _d_a2 = add_listener(&child_a, "child_a2", EventOptions::default(), false);
+  let _d_b1 = add_listener(&child_b, "child_b1", EventOptions::default(), false);
+  let _d_bg = add_listener(&child_b, "child_b_global", EventOptions::global(), false);
+
+  root.emit_async_parallel_with::<AsyncLogEvent>(&child_a, Arc::new("go".to_owned()), 2).await.unwrap();
+  assert!(peak.get() <= 2, "expected concurrency bound <= 2, got peak {}", peak.get());
+  let mut got = seen.take();
+  got.sort();
+  assert_eq!(got, vec!["child_a1:go", "child_a2:go", "child_b_global:go", "root1:go", "root2:go"]);
+
+  let _d_fail1 = add_listener(&child_b, "fail_b1", EventOptions::default(), true);
+  let _d_fail2 = add_listener(&root, "fail_r1", EventOptions::default(), true);
+  let err = root.emit_async_parallel_with::<AsyncLogEvent>(&child_b, Arc::new("err".to_owned()), 2).await.unwrap_err();
+  match err {
+    CoreError::Aggregate(agg) => {
+      assert_eq!(agg.event, AsyncLogEvent::NAME);
+      assert_eq!(agg.errors.len(), 2);
+      assert!(agg.errors.iter().any(|e| e.contains("fail_b1-failed")));
+      assert!(agg.errors.iter().any(|e| e.contains("fail_r1-failed")));
+    }
+    other => panic!("expected CoreError::Aggregate, got: {other:?}"),
+  }
+}
+
+#[test]
+fn event_bus_n1000_register_dispose_concurrent_has_hooks_and_reentrant_sync_emit() {
+  define_event!(BulkEvent, "test/bulk-event", SyncMode, usize);
+  define_event!(ReentrantEvent, "test/reentrant-event", SyncMode, usize);
+
+  // 1. N=1000 register, emit, and dispose on a single topic.
+  let root = Context::new();
+  let sum = Counter::new();
+  let mut disps = Vec::with_capacity(1_000);
+  for _ in 0..1_000 {
+    let sum = sum.clone();
+    disps.push(
+      root
+        .on::<BulkEvent, _>(
+          move |&v| {
+            sum.add(v);
+            Ok(())
+          },
+          EventOptions::default(),
+        )
+        .unwrap(),
+    );
+  }
+  assert!(root.has_hooks_of::<BulkEvent>());
+  assert_eq!(root.listener_count_of::<BulkEvent>(), 1_000);
+  root.emit::<BulkEvent>(&1).unwrap();
+  assert_eq!(sum.get(), 1_000);
+  for d in disps {
+    d.dispose_sync().unwrap();
+  }
+  assert!(!root.has_hooks_of::<BulkEvent>());
+  assert_eq!(root.listener_count_of::<BulkEvent>(), 0);
+  root.emit::<BulkEvent>(&1).unwrap();
+  assert_eq!(sum.get(), 1_000);
+
+  // 2. Concurrent has_hooks_of consistency under active register/dispose churn.
+  let done = Flag::new();
+  let barrier = Arc::new(std::sync::Barrier::new(4));
+  let mut handles = Vec::new();
+  for _ in 0..3 {
+    let (ctx, b, done) = (root.clone(), Arc::clone(&barrier), done.clone());
+    handles.push(std::thread::spawn(move || {
+      b.wait();
+      while !done.get() {
+        let count = ctx.listener_count_of::<BulkEvent>();
+        let has = ctx.has_hooks_of::<BulkEvent>();
+        assert!(count <= 2);
+        let _ = has;
+      }
+    }));
+  }
+  {
+    let (ctx, b, done) = (root.clone(), Arc::clone(&barrier), done.clone());
+    handles.push(std::thread::spawn(move || {
+      b.wait();
+      for _ in 0..500 {
+        let d1 = ctx.on::<BulkEvent, _>(|_| Ok(()), EventOptions::default()).unwrap();
+        let d2 = ctx.on::<BulkEvent, _>(|_| Ok(()), EventOptions::default()).unwrap();
+        assert!(ctx.has_hooks_of::<BulkEvent>());
+        assert_eq!(ctx.listener_count_of::<BulkEvent>(), 2);
+        d1.dispose_sync().unwrap();
+        d2.dispose_sync().unwrap();
+      }
+      done.set();
+    }));
+  }
+  for h in handles {
+    h.join().unwrap();
+  }
+  assert!(!root.has_hooks_of::<BulkEvent>());
+
+  // 3. Re-entrant on() and dispose_sync() during sync emit.
+  let log = EventLog::<&'static str>::new();
+  let d2_slot: Slot<cordis_core::Disposable> = Slot::new();
+  let d2_slot_cb = d2_slot.clone();
+  let log1 = log.clone();
+  let ctx_re = root.clone();
+  let d1 = root
+    .on::<ReentrantEvent, _>(
+      move |&v| {
+        log1.push("first");
+        if v == 1 {
+          if let Some(d2) = d2_slot_cb.take() {
+            d2.dispose_sync()?;
+          }
+          let log3 = log1.clone();
+          let _ = ctx_re.on::<ReentrantEvent, _>(
+            move |_| {
+              log3.push("added");
+              Ok(())
+            },
+            EventOptions::default(),
+          )?;
+        }
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let log2 = log.clone();
+  let d2 = root
+    .on::<ReentrantEvent, _>(
+      move |_| {
+        log2.push("second");
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  d2_slot.set(d2);
+
+  root.emit::<ReentrantEvent>(&1).unwrap();
+  assert_eq!(log.take(), vec!["first"], "disposed second listener must not fire, newly added must wait for next emit");
+  root.emit::<ReentrantEvent>(&2).unwrap();
+  assert_eq!(log.take(), vec!["first", "added"]);
+  d1.dispose_sync().unwrap();
 }
