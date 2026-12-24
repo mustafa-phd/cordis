@@ -1,7 +1,8 @@
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use crate::{
-  BuildRunOptions, CreateArgs, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_ENV_PREFIX, DEFAULT_PUBLIC_KEY_PATH, DEFAULT_SECRET_KEY_PATH, DEFAULT_WASM_BUILD_TARGET, DEFAULT_WIT_VERSION,
-  EnvLoadOptions, WorkerConfig, resolve_wit_contract, validate_log_rotate_spec, validate_wasm_plugin_path, validate_wit_world,
+  BuildRunOptions, CreateArgs, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_ENV_PREFIX, DEFAULT_PUBLIC_KEY_PATH, DEFAULT_SECRET_KEY_PATH, DEFAULT_WASI_HTTP_WIT_VERSION,
+  DEFAULT_WASM_BUILD_TARGET, DEFAULT_WIT_VERSION, DEFAULT_WIT_WORLD, EnvLoadOptions, WorkerConfig, resolve_wit_contract_for_world, validate_log_rotate_spec, validate_wasm_plugin_path,
+  validate_wit_world,
 };
 use crate::{CORDIS_VERSION, ensure};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
@@ -109,6 +110,7 @@ const WM: OptSpec = opt!(m "wasm-manifest", None, "path", "Explicit .wasm manife
 const WI: OptSpec = opt!(m "wasm-inject", None, "svc", "Inject host service");
 const EA: OptSpec = opt!(m "env-allow", None, "key", "Allow env var for WASM");
 const TK: OptSpec = opt!(m "trust-key", None, "path", "Trusted ML-DSA-65 pubkey");
+const TS: OptSpec = opt!(m "trust-store", None, "path", "Trusted ML-DSA-65 trust store");
 const UW: OptSpec = opt!(b "allow-unsigned-wasm", None, "Allow unsigned WASM");
 const LH: OptSpec = opt!(b "allow-loopback-http", None, "Allow loopback HTTP");
 const TG: OptSpec = opt!(v "target", None, "target", "WASM build target");
@@ -149,16 +151,16 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
   "run" ["start"] "cordis run [config] [options]" => "Start a Cordis application" : &[
     opt!(b "daemon", None, "Enable daemon supervision"), opt!(b "watch", Some('w'), "Watch for hot reload"), opt!(b "in-process", None, "Run in-process"),
     opt!(v "log-file", None, "path", "Log file path"), opt!(v "log-rotate", None, "spec", "Log rotation policy"), opt!(v "log-max-files", None, "n", "Max rotated log files"),
-    PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H
+    PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, TS, UW, LH, H
   ];
   "dev" [] "cordis dev [config] [options]" => "Build, watch, and run in dev mode" : &[
     opt!(v "debounce", None, "ms", "Watch debounce window"), opt!(v "hmr-port", None, "port", "Dev HMR port"),
     opt!(b "no-hmr", None, "Disable HMR server"), opt!(b "skip-build", None, "Skip initial plugin builds"),
-    PT, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H
+    PT, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, TS, UW, LH, H
   ];
   "build" [] "cordis build [config] [options]" => "Build configured WASM plugins" : &[
     opt!(b "watch", Some('w'), "Watch plugin sources and rebuild on changes"), opt!(b "run", Some('r'), "Run the application after building"),
-    PL, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, JS, H
+    PL, TG, WD, RL, JB, SK, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H
   ];
   "info" [] "cordis info [config] [options]" => "Show runtime and config summary" : &[LL, MD, EF, NE, EP, NEP, CF, JS, GR, H];
   "check" ["validate"] "cordis check [config] [options]" => "Validate config & policies" : &[WS, MD, EF, NE, EP, NEP, CF, JS, GR, H];
@@ -167,17 +169,17 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
     opt!(v "key", None, "path", "Inspect dot-separated key"), opt!(b "origins", None, "Show key origins"),
     opt!(v "diff", None, "mode", "Diff against mode"), opt!(b "reveal", None, "Reveal redacted secrets"), MD, EF, NE, EP, NEP, CF, H
   ];
-  "doctor" [] "cordis doctor [config] [options]" => "Run env & integrity diagnostics" : &[TG, WS, TK, UW, MD, EF, NE, EP, NEP, CF, JS, H];
+  "doctor" [] "cordis doctor [config] [options]" => "Run env & integrity diagnostics" : &[TG, WS, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H];
   "keygen" [] "cordis keygen [options]" => "Generate ML-DSA-65 signing keypair" : &[
     opt!(v "out-secret", Some('s'), "path", "Secret key output"), opt!(v "out-public", Some('p'), "path", "Public key output"), opt!(b "force", Some('f'), "Overwrite existing keys"), H
   ];
   "sign-wasm" [] "cordis sign-wasm <wasm> --key <sk>" => "Sign a WASM component" : &[KEY, OUT, opt!(v "plugin-name", None, "name", "Plugin name override"), H];
   "sign-ledger" [] "cordis sign-ledger <ledger> --key <sk>" => "Sign an integrity ledger" : &[KEY, OUT, H];
-  "verify-ledger" [] "cordis verify-ledger <ledger> [options]" => "Verify integrity ledger & checkpoint" : &[opt!(v "sig", None, "path", "Detached checkpoint signature path"), TK, H];
+  "verify-ledger" [] "cordis verify-ledger <ledger> [options]" => "Verify integrity ledger & checkpoint" : &[opt!(v "sig", None, "path", "Detached checkpoint signature path"), TK, TS, H];
   "verify-wasm" [] "cordis verify-wasm <wasm> [options]" => "Verify WASM signature" : &[
-    opt!(v "sig", None, "path", "Detached signature path"), TK, opt!(v "plugin-name", None, "name", "Expected plugin name"), H
+    opt!(v "sig", None, "path", "Detached signature path"), TK, TS, opt!(v "plugin-name", None, "name", "Expected plugin name"), H
   ];
-  "wit" [] ("export") "cordis wit [export] [options]" => "Export plugin WIT contract" : &[opt!(v "version", Some('v'), "ver", "WIT contract version"), OUT, H];
+  "wit" [] ("export") "cordis wit [export] [options]" => "Export plugin WIT contract" : &[opt!(v "version", Some('v'), "ver", "WIT contract version"), WD, OUT, H];
   "schema" [] "cordis schema [options]" => "Export config JSON Schema" : &[
     opt!(v "service", None, "name", "Built-in service or wasm-manifest", ["server", "http", "env", "template", "wasm-manifest"]),
     opt!(v "schema", None, "path", "Custom plugin SchemaType JSON file"), OUT, H
@@ -185,6 +187,20 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
   "manifest" [] ("compile", "inspect", "validate") "cordis manifest <compile|inspect|validate> <path>" => "Manage manifests" : &[OUT, JS, H];
   "completions" ["completion"] ("bash", "zsh", "fish", "powershell") "cordis completions <shell>" => "Generate shell completions" : &[H];
 };
+pub fn validate_wasm_build_target(raw: &str) -> Result<&str, String> {
+  ensure(!raw.is_empty(), || "WASM build target cannot be empty".to_owned())?;
+  ensure(raw.len() <= 128, || format!("WASM build target `{raw}` exceeds maximum length (128)"))?;
+  ensure(
+    !raw.starts_with('-')
+      && !raw.contains("..")
+      && !raw.contains(['/', '\\', '\0'])
+      && !raw.bytes().any(|b| b.is_ascii_whitespace())
+      && raw.as_bytes()[0].is_ascii_alphanumeric()
+      && raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+    || format!("invalid WASM build target `{raw}`: expected a valid Rust target triple such as `wasm32-wasip2`"),
+  )?;
+  Ok(raw)
+}
 pub fn find_command(name: &str) -> Option<&'static CmdSpec> {
   static CMD_INDEX: LazyLock<HashMap<&'static str, &'static CmdSpec>> = LazyLock::new(|| {
     let mut map = HashMap::with_capacity(CMD_SPECS.len() * 2);
@@ -482,8 +498,9 @@ impl Parsed {
       .collect()
   }
   fn build_opts(&self, c: &str) -> Result<BuildRunOptions, CliError> {
+    let target = validate_wasm_build_target(self.opt("target").unwrap_or(DEFAULT_WASM_BUILD_TARGET)).map_err(|e| syn(c, e))?.to_owned();
     Ok(BuildRunOptions {
-      target: self.opt("target").unwrap_or(DEFAULT_WASM_BUILD_TARGET).into(),
+      target,
       world: self.opt("world").map(|w| validate_wit_world(w).map(str::to_string).map_err(|e| syn(c, e))).transpose()?,
       release: self.fl("release"),
       jobs: self.opt("jobs").map(|j| posint(c, "jobs", j)).transpose()?,
@@ -512,7 +529,7 @@ macro_rules! define_opts {
 define_opts! {
   pub struct RunOptions { config: WorkerConfig, in_process: bool, env: EnvLoadOptions }
   pub struct DevOptions { config: WorkerConfig, build: BuildRunOptions, plugins: Vec<String>, skip_build: bool, debounce_ms: u64, hmr_port: u16, hmr_port_explicit: bool, no_hmr: bool, env: EnvLoadOptions }
-  #[derive(Eq)] pub struct BuildOptions { path: String, build: BuildRunOptions, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, plugins: Vec<String>, json: bool, watch: bool, run: bool }
+  #[derive(Eq)] pub struct BuildOptions { path: String, build: BuildRunOptions, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, plugins: Vec<String>, trust_keys: Vec<String>, allow_unsigned_wasm: bool, json: bool, watch: bool, run: bool }
   #[derive(Eq)] pub struct InfoOptions { config_path: String, log_level: Option<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
   #[derive(Eq)] pub struct CheckOptions { path: String, extra_plugins: Vec<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
   #[derive(Eq)] pub struct ConfigOptions { path: String, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, format: ConfigFormat, key: Option<String>, origins: bool, diff: Option<String>, reveal: bool }
@@ -550,7 +567,7 @@ pub enum CliAction {
   SignLedger(SignLedgerOptions),
   VerifyLedger(VerifyLedgerOptions),
   VerifyWasm(VerifyWasmOptions),
-  Wit { version: String, out_path: Option<String> },
+  Wit { version: String, world: String, out_path: Option<String> },
   Schema { service: Option<String>, schema_path: Option<String>, out_path: Option<String> },
   Manifest(ManifestAction),
   Completions(Shell),
@@ -630,16 +647,23 @@ pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliE
         env,
       })))
     }
-    "build" => Ok(CliAction::Build(BuildOptions {
-      path,
-      build: p.build_opts(c)?,
-      env,
-      config_overrides: merge_overrides(base.config_overrides, &p, c)?,
-      plugins: p.list("plugin"),
-      json: p.fl("json"),
-      watch: p.fl("watch"),
-      run: p.fl("run"),
-    })),
+    "build" => {
+      let mut trust_keys = base.trust_keys;
+      trust_keys.extend(p.list("trust-key"));
+      trust_keys.extend(p.list("trust-store"));
+      Ok(CliAction::Build(BuildOptions {
+        path,
+        build: p.build_opts(c)?,
+        env,
+        config_overrides: merge_overrides(base.config_overrides, &p, c)?,
+        plugins: p.list("plugin"),
+        trust_keys,
+        allow_unsigned_wasm: base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm"),
+        json: p.fl("json"),
+        watch: p.fl("watch"),
+        run: p.fl("run"),
+      }))
+    }
     "info" => Ok(CliAction::Info(InfoOptions {
       config_path: path,
       log_level: p.sopt("log-level").or(base.log_level),
@@ -672,9 +696,11 @@ pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliE
     "doctor" => {
       let mut trust_keys = base.trust_keys;
       trust_keys.extend(p.list("trust-key"));
+      trust_keys.extend(p.list("trust-store"));
+      let target = p.opt("target").map(|t| validate_wasm_build_target(t).map(str::to_owned).map_err(|e| syn(c, e))).transpose()?;
       Ok(CliAction::Doctor(DoctorOptions {
         path,
-        target: p.sopt("target"),
+        target,
         extra_plugins: p.wasm(c, base.wasm_plugins)?,
         trust_keys,
         allow_unsigned_wasm: base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm"),
@@ -692,20 +718,26 @@ pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliE
       Ok(CliAction::SignWasm(SignWasmOptions { wasm_path: p.req(c, 0, "missing required <wasm> path")?, secret_key_path: req_key()?, out_path: p.sopt("out"), plugin_name: p.sopt("plugin-name") }))
     }
     "sign-ledger" => Ok(CliAction::SignLedger(SignLedgerOptions { ledger_path: p.req(c, 0, "missing required <ledger> path")?, secret_key_path: req_key()?, out_path: p.sopt("out") })),
-    "verify-ledger" => Ok(CliAction::VerifyLedger(VerifyLedgerOptions { ledger_path: p.req(c, 0, "missing required <ledger> path")?, sig_path: p.sopt("sig"), trust_keys: p.list("trust-key") })),
-    "verify-wasm" => Ok(CliAction::VerifyWasm(VerifyWasmOptions {
-      wasm_path: p.req(c, 0, "missing required <wasm> path")?,
-      sig_path: p.sopt("sig"),
-      trust_keys: p.list("trust-key"),
-      plugin_name: p.sopt("plugin-name"),
-    })),
+    "verify-ledger" => {
+      let mut trust_keys = p.list("trust-key");
+      trust_keys.extend(p.list("trust-store"));
+      Ok(CliAction::VerifyLedger(VerifyLedgerOptions { ledger_path: p.req(c, 0, "missing required <ledger> path")?, sig_path: p.sopt("sig"), trust_keys }))
+    }
+    "verify-wasm" => {
+      let mut trust_keys = p.list("trust-key");
+      trust_keys.extend(p.list("trust-store"));
+      Ok(CliAction::VerifyWasm(VerifyWasmOptions { wasm_path: p.req(c, 0, "missing required <wasm> path")?, sig_path: p.sopt("sig"), trust_keys, plugin_name: p.sopt("plugin-name") }))
+    }
     "wit" => {
       if let Some(sub) = p.pos.first()
         && sub != "export"
       {
         return Err(syn(c, format_invalid_choice("unknown wit subcommand", sub, spec.subcommands, "")));
       }
-      Ok(CliAction::Wit { version: resolve_wit_contract(p.opt("version").unwrap_or(DEFAULT_WIT_VERSION)).map_err(|e| syn(c, e))?.0.into(), out_path: p.sopt("out") })
+      let world = p.opt("world").map(|w| validate_wit_world(w).map_err(|e| syn(c, e))).transpose()?.unwrap_or(DEFAULT_WIT_WORLD);
+      let default_ver = if world == "wasi-http" { DEFAULT_WASI_HTTP_WIT_VERSION } else { DEFAULT_WIT_VERSION };
+      let version = resolve_wit_contract_for_world(p.opt("version").unwrap_or(default_ver), world).map_err(|e| syn(c, e))?.0.into();
+      Ok(CliAction::Wit { version, world: world.into(), out_path: p.sopt("out") })
     }
     "schema" => {
       let (service, schema_path) = (p.sopt("service"), p.sopt("schema"));
@@ -897,6 +929,7 @@ fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result<WorkerConf
   c.wasm_inject.extend(p.list("wasm-inject"));
   c.env_allow.extend(p.list("env-allow"));
   c.trust_keys.extend(p.list("trust-key"));
+  c.trust_keys.extend(p.list("trust-store"));
   c.config_overrides = merge_overrides(c.config_overrides, p, cmd)?;
   apply_bind_overrides(cmd, p, &mut c.config_overrides)?;
   Ok(c)

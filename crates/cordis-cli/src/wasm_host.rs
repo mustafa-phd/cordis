@@ -1,7 +1,7 @@
 #[cfg(feature = "template")]
 use crate::env::validate_rel_path;
 use crate::include::merge_component_inject;
-use crate::{MAX_MANIFEST_FILE_BYTES, ensure};
+use crate::{MAX_EVAL_DEPTH, MAX_MANIFEST_FILE_BYTES, ensure};
 use cordis_core::lock::lock;
 use cordis_core::{Component as CoreComponent, CoreError, Inject};
 use cordis_fs::{ConfineError, FsIntercept, FsPermissionSet, PathInput, canonicalize_confined, has_traversal_or_abs, parent_dir_or_dot, resolve_path};
@@ -22,7 +22,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 use url::Url;
 
 pub_structs! {
-  #[derive(Clone)] pub struct WasmDeclReloadContext { decl: ConfigValue, preloaded_manifest: Option<WasmPluginManifest>, decl_inject: Inject, base_dir: Option<PathBuf> }
+  #[derive(Debug, Clone, PartialEq, Eq)] pub struct DeclarativeWasiHttpRoute { method: String, path: String, max_body_bytes: usize }
+  #[derive(Clone)] pub struct WasmDeclReloadContext { decl: ConfigValue, preloaded_manifest: Option<WasmPluginManifest>, decl_inject: Inject, base_dir: Option<PathBuf>, http_routes: Vec<DeclarativeWasiHttpRoute> }
   #[derive(Clone)] pub struct ActiveWasmPlugin { path: PathBuf, component: CoreComponent, manifest: Arc<WasmPluginManifest>, observer: WasmPluginObserver, digest: Blake3Hash, signer_key_id: Option<Blake3Hash>, reload_context: Option<WasmDeclReloadContext> }
 }
 priv_structs! {
@@ -31,7 +32,7 @@ priv_structs! {
   pub(crate) struct VerifiedWasmSidecar { pub decl_key: Option<String>, pub path: PathBuf, pub manifest: WasmPluginManifest, pub bytes: Arc<Vec<u8>> }
   #[derive(Default, serde::Deserialize)] #[serde(default)]
   struct DeclManifestOverlay {
-    inject: Option<InjectSpec>, #[serde(alias = "allowed_events")] events: Option<StringOrVec>,
+    inject: Option<InjectSpec>, #[serde(alias = "allowed_events", alias = "allowedEvents")] events: Option<StringOrVec>,
     #[serde(alias = "allowedOutboundHosts")] allowed_outbound_hosts: Option<StringOrVec>,
     #[serde(alias = "allowedEnv")] allowed_env: Option<StringOrVec>,
     #[serde(alias = "allowedKvStores")] allowed_kv_stores: Option<StringOrVec>,
@@ -148,11 +149,15 @@ pub fn decl_wasm_manifest_schema() -> &'static SchemaType {
     let b = SchemaType::object().field("inject", opt(F::Inject.ty()), false).field("limits", opt(limits), false).field("wasi", opt(wasi), false).field("signature", opt(sig), false);
     let b = add_opt(
       b,
-      "events allowed_events allowed_outbound_hosts allowedOutboundHosts allowed_env allowedEnv allowed_kv_stores allowedKvStores allowed_variables allowedVariables allowed_provides allowedProvides",
+      "events allowed_events allowedEvents allowed_outbound_hosts allowedOutboundHosts allowed_env allowedEnv allowed_kv_stores allowedKvStores allowed_variables allowedVariables allowed_provides allowedProvides",
       || F::StrOrArr.ty(),
     );
     let b = add_opt(b, "max_provided_services maxProvidedServices", u);
     let b = add_opt(b, "fs_root fsRoot profile blake3 expected_blake3", s);
+    let route_obj = SchemaType::object().field("method", opt(s()), false).field("path", s(), true).field("max_body_bytes", opt(u()), false).field("maxBodyBytes", opt(u()), false).build();
+    let route_item = SchemaType::Union { variants: vec![s(), route_obj] };
+    let route_field = SchemaType::Union { variants: vec![route_item.clone(), SchemaType::Array { items: Box::new(route_item), max_items: None }] };
+    let b = add_opt(b, "routes http_routes httpRoutes", || route_field.clone());
     add_opt(b, "config_schema configSchema", || F::AnyObj.ty()).build()
   });
   &SCHEMA
@@ -888,20 +893,125 @@ fn deny_with_base(base: Option<Url>) -> FsIntercept {
   d
 }
 
+pub fn parse_decl_wasi_http_routes(decl: &ConfigValue) -> Result<Vec<DeclarativeWasiHttpRoute>, CoreError> {
+  let Some(raw) = decl
+    .get("routes")
+    .or_else(|| decl.get("http_routes"))
+    .or_else(|| decl.get("httpRoutes"))
+    .or_else(|| decl.get("manifest").and_then(|m| m.get("routes").or_else(|| m.get("http_routes")).or_else(|| m.get("httpRoutes"))))
+  else {
+    return Ok(Vec::new());
+  };
+  let items: Vec<&ConfigValue> = match raw {
+    ConfigValue::Null => return Ok(Vec::new()),
+    ConfigValue::Array(xs) => xs.iter().collect(),
+    other => vec![other],
+  };
+  let mut out = Vec::with_capacity(items.len());
+  for item in items {
+    let (method_raw, path_raw, max_body_bytes) = match item {
+      ConfigValue::String(s) => {
+        let t = s.trim();
+        match t.split_once(char::is_whitespace) {
+          Some((m, p)) => (m.trim().to_owned(), p.trim().to_owned(), 0usize),
+          None => ("GET".to_owned(), t.to_owned(), 0usize),
+        }
+      }
+      ConfigValue::Object(obj) => {
+        let path = obj.get("path").and_then(ConfigValue::as_str).map(str::trim).unwrap_or_default().to_owned();
+        let method = obj.get("method").and_then(ConfigValue::as_str).map(str::trim).filter(|m| !m.is_empty()).unwrap_or("GET").to_owned();
+        let max_body = match obj.get("max_body_bytes").or_else(|| obj.get("maxBodyBytes")) {
+          None | Some(ConfigValue::Null) => 0usize,
+          Some(ConfigValue::Int(n)) if *n >= 0 => usize::try_from(*n).map_err(|_| cerr("WASI_HTTP_ROUTE_INVALID: max_body_bytes out of range"))?,
+          _ => return Err(cerr("WASI_HTTP_ROUTE_INVALID: max_body_bytes must be a non-negative integer")),
+        };
+        (method, path, max_body)
+      }
+      other => return Err(cerr(format!("WASI_HTTP_ROUTE_INVALID: expected route string or object, got {}", other.kind()))),
+    };
+    let method = method_raw.to_ascii_uppercase();
+    ensure(matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS" | "ALL" | "*"), || {
+      cerr(format!("WASI_HTTP_ROUTE_INVALID: unsupported HTTP method `{method_raw}`"))
+    })?;
+    ensure(!path_raw.is_empty() && path_raw.starts_with('/') && !path_raw.contains('\0'), || cerr(format!("WASI_HTTP_ROUTE_INVALID: route path `{path_raw}` must start with `/`")))?;
+    out.push(DeclarativeWasiHttpRoute { method, path: path_raw, max_body_bytes });
+  }
+  Ok(out)
+}
+
+pub(crate) fn wrap_component_with_wasi_http_routes(inner: CoreComponent, observer: WasmPluginObserver, routes: &[DeclarativeWasiHttpRoute]) -> Result<CoreComponent, CoreError> {
+  if routes.is_empty() {
+    return Ok(inner);
+  }
+  #[cfg(not(feature = "server"))]
+  {
+    let _ = (inner, observer);
+    Err(cerr("WASI_HTTP_SERVER_DISABLED: declarative WASI HTTP routes require the `server` feature"))
+  }
+  #[cfg(feature = "server")]
+  {
+    use cordis_core::{EffectOutput, FiberOptions};
+    use cordis_package_wasm::WasmComponentWorld;
+    let bridge_inject = Inject::from_names([crate::runtime::WASM_HTTP_BRIDGE_SERVICE]);
+    let inject = merge_component_inject(inner.inject_deps(), bridge_inject);
+    let routes_arc: Arc<[DeclarativeWasiHttpRoute]> = Arc::from(routes.to_vec());
+    Ok(
+      CoreComponent::from_executor(Arc::new(move |ctx, raw_cfg| {
+        let (inner, observer, routes_arc) = (inner.clone(), observer.clone(), Arc::clone(&routes_arc));
+        Box::pin(async move {
+          let child = ctx.use_component_with(inner, raw_cfg, FiberOptions::default())?;
+          child.await_active().await?;
+          let Some(handle) = observer.latest_handle() else {
+            let _ = child.dispose().await;
+            return Err(cerr("WASI_HTTP_HANDLE_MISSING: plugin did not produce an active handle"));
+          };
+          if handle.world() != WasmComponentWorld::WasiHttpProxy {
+            let _ = child.dispose().await;
+            return Err(cerr("WASI_HTTP_WORLD_MISMATCH: declarative HTTP routes require a wasi:http/proxy component"));
+          }
+          let Some(bridge) = ctx.get_named::<cordis_package_wasm::bridges::WasmHttpBridge>(crate::runtime::WASM_HTTP_BRIDGE_SERVICE) else {
+            let _ = child.dispose().await;
+            return Err(cerr("WASI_HTTP_BRIDGE_MISSING: @cordisjs/server is not active"));
+          };
+          for r in routes_arc.iter() {
+            if let Err(e) = bridge.mount_wasi_http_route(&ctx, &r.method, r.path.clone(), handle.clone(), r.max_body_bytes) {
+              let _ = child.dispose().await;
+              return Err(cerr(format!("WASI_HTTP_ROUTE_MOUNT_FAILED: {} {}: {e}", r.method, r.path)));
+            }
+          }
+          Ok(EffectOutput::async_disposer(move || {
+            Box::pin(async move {
+              let _ = child.dispose().await;
+              Ok(())
+            })
+          }))
+        })
+      }))
+      .with_name("wasm:wasi-http")
+      .with_inject(inject),
+    )
+  }
+}
+
 pub(crate) fn walk_config_objects<'a, E>(v: &'a ConfigValue, extra_keys: &[&str], visit: &mut impl FnMut(&'a ConfigValue, &'a cordis_spec::ConfigObject, bool) -> Result<(), E>) -> Result<(), E> {
-  fn inner<'a, E>(v: &'a ConfigValue, extra_keys: &[&str], anc_disabled: bool, visit: &mut impl FnMut(&'a ConfigValue, &'a cordis_spec::ConfigObject, bool) -> Result<(), E>) -> Result<(), E> {
+  fn inner<'a, E>(
+    v: &'a ConfigValue, extra_keys: &[&str], anc_disabled: bool, depth: usize, visit: &mut impl FnMut(&'a ConfigValue, &'a cordis_spec::ConfigObject, bool) -> Result<(), E>,
+  ) -> Result<(), E> {
+    if depth >= MAX_EVAL_DEPTH {
+      return Ok(());
+    }
     match v {
-      ConfigValue::Array(xs) => xs.iter().try_for_each(|i| inner(i, extra_keys, anc_disabled, visit)),
+      ConfigValue::Array(xs) => xs.iter().try_for_each(|i| inner(i, extra_keys, anc_disabled, depth + 1, visit)),
       ConfigValue::Object(es) => {
         let disabled = anc_disabled || matches!(es.get("disabled"), Some(ConfigValue::Bool(true)));
         if es.get("name").and_then(ConfigValue::as_str) == Some("@cordisjs/group")
           && let Some(sub) = es.get("config")
         {
-          inner(sub, extra_keys, disabled, visit)?;
+          inner(sub, extra_keys, disabled, depth + 1, visit)?;
         }
         for &k in extra_keys {
           if let Some(sub) = es.get(k) {
-            inner(sub, extra_keys, disabled, visit)?;
+            inner(sub, extra_keys, disabled, depth + 1, visit)?;
           }
         }
         visit(v, es, disabled)
@@ -909,7 +1019,7 @@ pub(crate) fn walk_config_objects<'a, E>(v: &'a ConfigValue, extra_keys: &[&str]
       _ => Ok(()),
     }
   }
-  inner(v, extra_keys, false, visit)
+  inner(v, extra_keys, false, 0, visit)
 }
 
 fn profile_rank(p: cordis_package_wasm::WasmResourceProfile) -> u8 {
@@ -1104,19 +1214,24 @@ pub(crate) fn spawn_wasm_inner_fiber(inner_ctx: &cordis_core::Context, decl: &Co
     Some(pre) => pre,
     None => prepare_wasm_decl(decl, name, wasm.base_dir.as_deref(), Some(&loader), &wasm.preloaded_manifests).map_err(|(c, m)| cerr(format!("{c}: {m}")))?,
   };
+  let http_routes = parse_decl_wasi_http_routes(decl)?;
   let pre_verified_bytes = (!manifest.name.trim().is_empty()).then(|| lock(&wasm.verified_boot).get(&path).map(|(_, b)| Arc::clone(b))).flatten();
   let manifest = Arc::new(manifest);
   let preloaded_manifest = decl.spec_id().and_then(|id| wasm.preloaded_manifests.get(id)).cloned();
   let inject = merge_component_inject(&loader.resolve_manifest_inject(&manifest), decl_inject.clone());
-  let shared = Arc::new((path, manifest, loader, wasm.plugins.clone(), inject.clone(), preloaded_manifest, decl_inject, wasm.base_dir.clone(), pre_verified_bytes));
+  #[cfg(feature = "server")]
+  let inject = if !http_routes.is_empty() { merge_component_inject(&inject, Inject::from_names([crate::runtime::WASM_HTTP_BRIDGE_SERVICE])) } else { inject };
+  let shared = Arc::new((path, manifest, loader, wasm.plugins.clone(), inject.clone(), preloaded_manifest, decl_inject, wasm.base_dir.clone(), pre_verified_bytes, http_routes));
   let wrapper = CoreComponent::from_executor(Arc::new(move |ctx, raw_cfg| {
     let shared = Arc::clone(&shared);
     Box::pin(async move {
-      let (path, manifest, loader, table, child_inject, preloaded_manifest, decl_inject, base_dir, pre_verified_bytes) = &*shared;
+      let (path, manifest, loader, table, child_inject, preloaded_manifest, decl_inject, base_dir, pre_verified_bytes, initial_routes) = &*shared;
       let cur = raw_cfg.downcast::<ConfigValue>().map_err(|_| cerr("wasm config mismatch"))?;
       if matches!(cur.get("disabled"), Some(ConfigValue::Bool(true))) {
         return Ok(EffectOutput::None);
       }
+      let cur_routes = parse_decl_wasi_http_routes(&cur)?;
+      let routes = if cur_routes.is_empty() { initial_routes.clone() } else { cur_routes };
       let source = match pre_verified_bytes {
         Some(bytes) => WasmSource::Bytes { name: manifest.name.clone(), bytes: (**bytes).clone() },
         None => WasmSource::File(path.clone()),
@@ -1132,14 +1247,16 @@ pub(crate) fn spawn_wasm_inner_fiber(inner_ctx: &cordis_core::Context, decl: &Co
         _ => WasmPluginConfig::empty(),
       };
       let observer = WasmPluginObserver::new();
-      let component = loader
+      let raw_component = loader
         .into_component(compiled, ComponentOptions { manifest: Some((**manifest).clone()), observer: Some(observer.clone()), ..Default::default() })
         .map_err(|e| cerr(format!("WASM_POLICY_DENIED: {e}")))?
         .with_inject(child_inject.clone());
+      let component = wrap_component_with_wasi_http_routes(raw_component, observer.clone(), &routes)?;
       let child = ctx.use_component_with(component.clone(), Arc::new(wasm_cfg), FiberOptions::default())?;
       child.await_active().await?;
       let fid = ctx.fiber().id();
-      let reload_context = Some(WasmDeclReloadContext { decl: (*cur).clone(), preloaded_manifest: preloaded_manifest.clone(), decl_inject: decl_inject.clone(), base_dir: base_dir.clone() });
+      let reload_context =
+        Some(WasmDeclReloadContext { decl: (*cur).clone(), preloaded_manifest: preloaded_manifest.clone(), decl_inject: decl_inject.clone(), base_dir: base_dir.clone(), http_routes: routes });
       table.record_for_fiber(fid, ActiveWasmPlugin { path: path.clone(), component, manifest: Arc::clone(manifest), observer, digest, signer_key_id, reload_context });
       let tbl = table.clone();
       Ok(EffectOutput::async_disposer(move || {

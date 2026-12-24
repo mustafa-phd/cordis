@@ -2727,6 +2727,11 @@ mod diagnostics {
       assert_eq!(raw_bytes.len(), ML_DSA_65_SECRET_KEY_LEN);
       let raw_sk = dir.path().join("raw.sk");
       std::fs::write(&raw_sk, &raw_bytes).unwrap();
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&raw_sk, std::fs::Permissions::from_mode(0o600)).unwrap();
+      }
       assert_eq!(load_secret_key(&raw_sk).unwrap().try_to_bytes().unwrap(), raw_bytes);
       assert_eq!(load_secret_key_async(&raw_sk).await.unwrap().try_to_bytes().unwrap(), raw_bytes);
 
@@ -2739,6 +2744,11 @@ mod diagnostics {
       assert_ne!(bad_env.len(), ML_DSA_65_SECRET_KEY_LEN);
       let bad_env_path = dir.path().join("bad-version.sk");
       std::fs::write(&bad_env_path, &bad_env).unwrap();
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bad_env_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+      }
       assert!(load_secret_key(&bad_env_path).unwrap_err().contains("unsupported secret key version 99"));
       assert!(load_secret_key_async(&bad_env_path).await.unwrap_err().contains("unsupported secret key version 99"));
     });

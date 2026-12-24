@@ -930,6 +930,9 @@ async fn start_inner(iso: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) ->
 fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &SpecRuntimeEnv) -> Result<Fiber, CoreError> {
   validate_decl_target(&decl, &env.components, false).map_err(|e| crate::wasm_host::cerr(format!("{}: {}", e.code, e.message)))?;
   let env = env.clone();
+  let spec_name = crate::wasm_host::decl_name(&decl);
+  #[cfg(feature = "server")]
+  let needs_wasi_http_bridge = is_wasm_path(&spec_name) && !crate::wasm_host::parse_decl_wasi_http_routes(&decl)?.is_empty();
   let controller = CoreComponent::with_config_async::<ConfigValue, _>(move |ctx, initial_cfg| {
     let env = env.clone();
     Box::pin(async move {
@@ -989,7 +992,9 @@ fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &SpecRuntimeEn
       }))
     })
   })
-  .with_name(format!("spec:{}", crate::wasm_host::decl_name(&decl)));
+  .with_name(format!("spec:{spec_name}"));
+  #[cfg(feature = "server")]
+  let controller = if needs_wasi_http_bridge { controller.with_inject(Inject::from_names([crate::runtime::WASM_HTTP_BRIDGE_SERVICE])) } else { controller };
   parent_ctx.use_component_with(controller, Arc::new(decl), FiberOptions::default())
 }
 

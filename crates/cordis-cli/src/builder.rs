@@ -1,12 +1,13 @@
-use crate::cli::{BuildOptions, CliOutputOptions};
+use crate::cli::{BuildOptions, CliOutputOptions, validate_wasm_build_target};
 use crate::commands::{CheckStatus, DoctorCheck};
 use crate::config::{WorkerConfig, extract_plugin_builds, resolve_config_sync};
 use crate::env::{CliEnvResult, EnvLoadOptions, is_dangerous_env_key, load_cli_env_for_config};
 use crate::runtime::{WatchDebouncer, next_debounced_batch};
 use crate::signing::{
-  BuildRunOptions, PluginBuildConfig, PluginPolicyError, PluginToolchain, load_secret_key, load_trust_store_from_paths, resolve_wasm_signing_plugin_name, validate_secret_key_permissions,
-  validate_wit_world, write_file_atomic,
+  BuildRunOptions, PluginBuildConfig, PluginPolicyError, PluginToolchain, load_secret_key, load_trust_store_from_paths_with_fallback, resolve_wasm_signing_plugin_name,
+  validate_secret_key_permissions, validate_wit_world, write_file_atomic,
 };
+use crate::wasm_host::load_confined_sidecar_manifest;
 use crate::{
   DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_WASM_BUILD_TARGET, DEFAULT_WIT_WORLD, MAX_CMD_OUTPUT_BYTES, MAX_CONFIG_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, ensure, read_bounded_bytes,
 };
@@ -58,7 +59,7 @@ impl_from_err!(BuildError; PluginPolicyError => Policy);
 pub_structs! {
   #[derive(Debug, Clone)]
   pub struct ResolvedPluginBuild {
-    id: String, explicit_id: Option<String>, source_dir: PathBuf, toolchain: PluginToolchain, sign_key_path: Option<PathBuf>,
+    id: String, explicit_id: Option<String>, source_dir: PathBuf, toolchain: PluginToolchain, world: String, sign_key_path: Option<PathBuf>,
     watch_ignore: Vec<String>, ignore_dirs: Vec<String>, watch_extensions: Vec<String>, output_path: PathBuf, artifact_path: Option<PathBuf>,
     command_steps: Vec<Vec<String>>, uses_default_cargo: bool, uses_preset_build: bool, target: String, release: bool,
   }
@@ -98,7 +99,13 @@ pub fn resolve_plugin_toolchain(cfg: Option<PluginToolchain>, dir: &Path) -> Bui
 }
 pub fn preset_build_steps(tc: PluginToolchain, target: &str, release: bool) -> Vec<Vec<String>> {
   match tc {
-    PluginToolchain::Auto | PluginToolchain::Rust => vec![argv(&format!("cargo build --target {target}{}", if release { " --release" } else { "" }))],
+    PluginToolchain::Auto | PluginToolchain::Rust => {
+      let mut step = vec!["cargo".to_owned(), "build".to_owned(), "--target".to_owned(), target.to_owned()];
+      if release {
+        step.push("--release".to_owned());
+      }
+      vec![step]
+    }
   }
 }
 pub fn preset_required_binaries(tc: PluginToolchain) -> Vec<String> {
@@ -157,6 +164,7 @@ pub fn atomic_write_wasm(dest: &Path, bytes: &[u8]) -> BuildResult<()> {
   write_file_atomic(dest, bytes, "wasm artifact").map_err(bmsg)
 }
 pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &BuildRunOptions) -> BuildResult<Vec<ResolvedPluginBuild>> {
+  let target = validate_wasm_build_target(&opts.target).map_err(bmsg)?;
   let join = |p: &str| resolve_relative_path(base, p);
   cfgs
     .iter()
@@ -164,10 +172,10 @@ pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &Bui
     .map(|(i, c)| {
       c.validate()?;
       let (source_dir, output_path) = (join(&c.source), join(&c.output));
-      let _ = validate_wit_world(c.world.as_deref().or(opts.world.as_deref()).unwrap_or(DEFAULT_WIT_WORLD)).map_err(bmsg)?;
+      let world = validate_wit_world(c.world.as_deref().or(opts.world.as_deref()).unwrap_or(DEFAULT_WIT_WORLD)).map_err(bmsg)?.to_owned();
       let (tc, steps, def_cargo, preset) = if c.build.is_empty() {
         let tc = resolve_plugin_toolchain(c.toolchain, &source_dir)?;
-        let st = preset_build_steps(tc, &opts.target, opts.release);
+        let st = preset_build_steps(tc, target, opts.release);
         (tc, st, matches!(tc, PluginToolchain::Auto | PluginToolchain::Rust), true)
       } else {
         let tc = match c.toolchain {
@@ -183,6 +191,7 @@ pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &Bui
         explicit_id,
         source_dir,
         toolchain: tc,
+        world,
         sign_key_path: c.sign_key.as_deref().or(opts.sign_key.as_deref()).map(join),
         watch_ignore: c.watch_ignore.clone(),
         ignore_dirs: c.ignore_dirs.clone(),
@@ -192,7 +201,7 @@ pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &Bui
         command_steps: steps,
         uses_default_cargo: def_cargo,
         uses_preset_build: preset,
-        target: opts.target.clone(),
+        target: target.to_owned(),
         release: opts.release,
       })
     })
@@ -340,7 +349,13 @@ pub(crate) fn check_plugin_build_toolchains(cfg_val: &ConfigValue, base: &Path, 
     Ok(b) => b,
     Err(e) => return checks.push(crate::commands::dcheck("builds", Fail, e.to_string())),
   };
-  let target_triple = target.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_WASM_BUILD_TARGET);
+  let target_triple = match target {
+    Some(raw) => match validate_wasm_build_target(raw) {
+      Ok(valid) => valid,
+      Err(e) => return checks.push(crate::commands::dcheck("target", Fail, e)),
+    },
+    None => DEFAULT_WASM_BUILD_TARGET,
+  };
   for (i, build) in builds.iter().enumerate() {
     let name = format!("toolchain:{}", build.id.as_deref().unwrap_or(&format!("plugin-{i}")));
     let src = resolve_rel(base, &build.source);
@@ -377,10 +392,11 @@ pub(crate) fn check_plugin_build_toolchains(cfg_val: &ConfigValue, base: &Path, 
 
 fn check_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &str) -> Result<String, String> {
   let rustc_bin = find_executable("rustc", src, penv).ok_or_else(|| format!("missing required tool `rustc` in PATH to verify target `{target}`"))?;
+  let safe_env = penv.iter().filter(|(k, _)| k.eq_ignore_ascii_case("PATH") || k.eq_ignore_ascii_case("TMPDIR") || !is_dangerous_env_key(k));
   let out = std::process::Command::new(&rustc_bin)
     .args(["--print", "sysroot"])
     .env_clear()
-    .envs(penv)
+    .envs(safe_env)
     .output()
     .map_err(|e| format!("failed to execute `{}` --print sysroot: {e} (ensure `{target}` is installed via `rustup target add {target}`)", rustc_bin.display()))?;
   if !out.status.success() {
@@ -415,8 +431,7 @@ fn find_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String
   penv.get("PATH").filter(|s| !s.is_empty()).and_then(|pv| std::env::split_paths(pv).find_map(|d| with_exe(d.join(prog))))
 }
 
-const PRESET_BUILD_HOST_ENV_ALLOWLIST: &[&str] =
-  &["PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TERM", "SYSTEMROOT", "WINDIR", "RUSTUP_HOME", "CARGO_TARGET_DIR", "SSL_CERT_FILE", "SSL_CERT_DIR"];
+const PRESET_BUILD_HOST_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TERM", "SYSTEMROOT", "WINDIR", "RUSTUP_HOME", "CARGO_TARGET_DIR"];
 
 const CARGO_METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -453,10 +468,6 @@ async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max
     }
   }
   Ok(out)
-}
-
-fn argv(s: &str) -> Vec<String> {
-  s.split_whitespace().map(ToString::to_string).collect()
 }
 
 fn run_cargo_metadata(manifest_path: &Path) -> std::result::Result<CargoMetadata, String> {
@@ -699,17 +710,25 @@ async fn build_single_plugin_with_timeout(
     cmd.args(&args).current_dir(&spec.source_dir);
     if spec.uses_preset_build {
       cmd.env_clear().envs(preset_build_host_env());
-    } else if let Some(env) = env_map {
-      for (k, v) in env {
-        if is_dangerous_env_key(k) {
-          if std::env::var_os(k).as_deref() != Some(std::ffi::OsStr::new(v)) {
-            eprintln!("cordis warning: build skipping dangerous env key `{k}`");
+    } else {
+      for (k, _) in std::env::vars_os() {
+        if k.to_str().is_some_and(|ks| is_dangerous_env_key(ks) && !ks.eq_ignore_ascii_case("PATH") && !ks.eq_ignore_ascii_case("TMPDIR")) {
+          cmd.env_remove(&k);
+        }
+      }
+      if let Some(env) = env_map {
+        for (k, v) in env {
+          if is_dangerous_env_key(k) {
+            if std::env::var_os(k).as_deref() != Some(std::ffi::OsStr::new(v)) {
+              eprintln!("cordis warning: build skipping dangerous env key `{k}`");
+            }
+          } else {
+            cmd.env(k, v);
           }
-        } else {
-          cmd.env(k, v);
         }
       }
     }
+    cmd.env("CORDIS_WIT_WORLD", &spec.world);
     if spec.uses_default_cargo
       && prog == "cargo"
       && let Some(ref target_root) = cargo_target_root
@@ -869,14 +888,20 @@ pub(crate) fn check_unselected_signed(specs: &[ResolvedPluginBuild], selected: &
     return Ok(());
   }
   let base_dir = cfg.base_url.as_ref().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
-  let store = (!cfg.trust_keys.is_empty()).then(|| load_trust_store_from_paths(&cfg.trust_keys, Some(&base_dir)).map_err(bmsg)).transpose()?;
+  let cfg_dir = parent_dir_or_dot(Path::new(&cfg.path));
+  let store = (!cfg.trust_keys.is_empty()).then(|| load_trust_store_from_paths_with_fallback(&cfg.trust_keys, Some(&base_dir), Some(cfg_dir)).map_err(bmsg)).transpose()?;
   let unsigned: Vec<&str> = unselected
     .iter()
     .filter(|u| {
       !store.as_ref().is_some_and(|st| {
-        let wb = read_bounded_bytes(&u.output_path, MAX_WASM_FILE_BYTES).ok();
-        let sb = read_bounded_bytes(&wasm_signature_sidecar_path(&u.output_path), MAX_SIGNATURE_FILE_BYTES).ok();
-        wb.zip(sb).and_then(|(w, s)| decode_wasm_envelope(&s).ok().and_then(|e| verify_wasm_envelope(st, &w, &e, None, None).ok())).is_some()
+        let Some(wb) = read_bounded_bytes(&u.output_path, MAX_WASM_FILE_BYTES).ok() else { return false };
+        let sidecar = load_confined_sidecar_manifest(&u.output_path, Some(cfg_dir)).ok().flatten();
+        let env = match read_bounded_bytes(&wasm_signature_sidecar_path(&u.output_path), MAX_SIGNATURE_FILE_BYTES) {
+          Ok(sb) => decode_wasm_envelope(&sb).ok(),
+          Err(err) if err.kind() == std::io::ErrorKind::NotFound => sidecar.as_ref().and_then(|(_, m)| m.signature.clone()),
+          Err(_) => None,
+        };
+        env.and_then(|e| verify_wasm_envelope(st, &wb, &e, None, sidecar.as_ref().map(|(_, m)| m)).ok()).is_some()
       })
     })
     .map(|u| u.id.as_str())

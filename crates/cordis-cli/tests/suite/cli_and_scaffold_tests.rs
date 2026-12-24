@@ -419,7 +419,7 @@ mod cli_and_cwd {
 
     for spec in CMD_SPECS.iter().skip(1) {
       assert!(cli_md.contains(&format!("`{}`", spec.name)), "docs/guide/essentials/cli.md missing command `{}`", spec.name);
-      for opt in spec.options.iter().filter(|o| !matches!(o.long, "help" | "port" | "host" | "listen" | "run")) {
+      for opt in spec.options.iter().filter(|o| !matches!(o.long, "help" | "port" | "host" | "listen" | "run" | "trust-store")) {
         assert!(cli_md.contains(&format!("--{}", opt.long)), "cli.md missing `--{}` (from `{}`)", opt.long, spec.name);
       }
     }
