@@ -1724,3 +1724,189 @@ async fn event_bus_32_shards_sorting_drain_and_emit_mut_with_boundaries() {
   dw.dispose_sync().unwrap();
   assert!(!root.has_any_hooks());
 }
+
+#[test]
+fn fast_sync_slice_hot_path_mid_emit_disposal_panic_isolation_and_bail_compat() {
+  let root = Context::new();
+  let child = root.with_child_scope();
+  let log = Arc::new(Mutex::new(Vec::<String>::new()));
+  let target_disp: Arc<Mutex<Option<cordis_core::Disposable>>> = Arc::new(Mutex::new(None));
+
+  // All root/global, non-once, homogeneous SyncMode listeners hit FastSyncSlice<P>.
+  let l1 = Arc::clone(&log);
+  let td = Arc::clone(&target_disp);
+  let _d1 = root
+    .on::<Ping, _>(
+      move |v| {
+        l1.lock().unwrap().push(format!("first:{v}"));
+        if let Some(d) = td.lock().unwrap().take() {
+          d.dispose_sync().unwrap();
+        }
+        Ok(())
+      },
+      EventOptions::priority(-10),
+    )
+    .unwrap();
+
+  let l2 = Arc::clone(&log);
+  let d2 = child
+    .on::<Ping, _>(
+      move |v| {
+        l2.lock().unwrap().push(format!("disposed-mid-emit:{v}"));
+        Ok(())
+      },
+      EventOptions::priority(0).with_global(true),
+    )
+    .unwrap();
+  *target_disp.lock().unwrap() = Some(d2);
+
+  let _d3 = root.on::<Ping, _>(|_| Err(CoreError::custom("fast-sync-err")), EventOptions::priority(2)).unwrap();
+  let _d4 = root.on::<Ping, _>(|_| panic!("fast-sync-panic"), EventOptions::priority(5)).unwrap();
+
+  let l5 = Arc::clone(&log);
+  let _d5 = root
+    .on::<Ping, _>(
+      move |v| {
+        l5.lock().unwrap().push(format!("after-panic:{v}"));
+        Ok(())
+      },
+      EventOptions::priority(10),
+    )
+    .unwrap();
+
+  let agg = root.emit::<Ping>(&7).unwrap_err();
+  assert_eq!(*log.lock().unwrap(), vec!["first:7", "after-panic:7"]);
+  assert_eq!(agg.errors.len(), 2);
+  assert!(agg.errors[0].contains("fast-sync-err"));
+  assert!(agg.errors[1].contains("fast-sync-panic"));
+
+  // Payload type mismatch on a FastSyncSlice-packed topic falls back to mismatch error.
+  let mm = root.emit::<PingMismatch>(&"wrong".to_owned()).unwrap_err();
+  assert!(mm.errors.iter().any(|e| e.contains("payload type mismatch")));
+
+  // Non-unit output SyncMode event works on both FastSyncSlice emit and typed bail.
+  let bail_hits = Arc::new(AtomicUsize::new(0));
+  let bh = Arc::clone(&bail_hits);
+  let _db = root
+    .on::<BailEv, _>(
+      move |v| {
+        bh.fetch_add(*v as usize, Ordering::SeqCst);
+        Ok(Some(format!("val:{v}")))
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  root.emit::<BailEv>(&3).unwrap();
+  assert_eq!(bail_hits.load(Ordering::SeqCst), 3);
+  assert_eq!(root.bail::<BailEv, _>(&4).unwrap(), Some("val:4".into()));
+  assert_eq!(bail_hits.load(Ordering::SeqCst), 7);
+}
+
+#[test]
+fn wildcard_introspection_event_names_listeners_count_has_hooks_and_priority() {
+  use cordis_core::EventListenerKind;
+
+  let root = Context::new();
+  let child = root.with_child_scope();
+
+  assert!(root.event_names().is_empty());
+  assert!(!root.has_hooks("*"));
+  assert!(!root.has_hooks("user.*"));
+  assert_eq!(root.listener_count("*"), 0);
+  assert!(root.listeners("*").is_empty());
+
+  let d_any = root.on_any(|_| Ok(()), EventOptions::priority(50).with_label("catch-all")).unwrap();
+  let d_user = root.on_pattern("user.*", |_| Ok(()), EventOptions::priority(-10).with_label("user-wild")).unwrap();
+  let d_user_child = child.on_pattern("user.*", |_| Ok(()), EventOptions::priority(-20).with_label("child-wild")).unwrap();
+  let d_http = root.on_pattern("http/*", |_| Ok(()), EventOptions::priority(0).with_label("http-wild")).unwrap();
+  let d_auth = root.on_pattern("auth:*", |_| Ok(()), EventOptions::priority(0).with_label("auth-wild")).unwrap();
+  let d_exact = root.on::<UserCreated, _>(|_| Ok(()), EventOptions::priority(0).with_label("exact-user")).unwrap();
+
+  // event_names() includes live wildcard patterns deduplicated and sorted alongside exact names.
+  assert_eq!(root.event_names(), vec!["*", "auth:*", "http/*", "user.*", UserCreated::NAME]);
+
+  // Querying a wildcard pattern returns ONLY live listeners registered on that pattern.
+  let star_list = root.listeners("*");
+  assert_eq!(star_list.len(), 1);
+  assert_eq!(star_list[0].event, "*");
+  assert_eq!(star_list[0].kind, EventListenerKind::Wildcard);
+  assert_eq!(star_list[0].label.as_deref(), Some("catch-all"));
+  assert_eq!(root.listener_count("*"), 1);
+  assert!(root.has_hooks("*"));
+  assert_eq!(root.listener_priority("*", &d_any), Some(50));
+  assert_eq!(root.listener_priority("*", &d_user), None);
+
+  let user_pat_all = root.listeners("user.*");
+  assert_eq!(user_pat_all.len(), 2);
+  assert_eq!(user_pat_all.iter().map(|l| l.label.as_deref()).collect::<Vec<_>>(), vec![Some("child-wild"), Some("user-wild")]);
+  assert!(user_pat_all.iter().all(|l| l.event == "user.*" && l.kind == EventListenerKind::Wildcard));
+  assert_eq!(root.listener_count("user.*"), 2);
+  assert!(root.has_hooks("user.*"));
+  assert_eq!(root.listeners_in_scope("user.*").len(), 1);
+  assert_eq!(child.listeners_in_scope("user.*").len(), 2);
+  assert_eq!(root.listener_priority("user.*", &d_user), Some(-10));
+  assert_eq!(root.listener_priority("user.*", &d_any), None);
+
+  // Querying a concrete event name merges exact + matching wildcards in lower-number-first priority order.
+  let concrete_all = root.listeners_of::<UserCreated>();
+  assert_eq!(concrete_all.len(), 4);
+  assert_eq!(
+    concrete_all.iter().map(|l| (l.label.as_deref(), l.priority, l.kind, l.event.as_str())).collect::<Vec<_>>(),
+    vec![
+      (Some("child-wild"), -20, EventListenerKind::Wildcard, "user.*"),
+      (Some("user-wild"), -10, EventListenerKind::Wildcard, "user.*"),
+      (Some("exact-user"), 0, EventListenerKind::Sync, UserCreated::NAME),
+      (Some("catch-all"), 50, EventListenerKind::Wildcard, "*"),
+    ]
+  );
+  assert_eq!(root.listener_count_of::<UserCreated>(), 4);
+  assert!(root.has_hooks_of::<UserCreated>());
+  assert_eq!(root.listeners_in_scope_of::<UserCreated>().len(), 3);
+  assert_eq!(child.listeners_in_scope_of::<UserCreated>().len(), 4);
+
+  // listener_priority on a concrete event name finds exact and matching wildcard handles, but not non-matching wildcards.
+  assert_eq!(root.listener_priority_of::<UserCreated>(&d_exact), Some(0));
+  assert_eq!(root.listener_priority_of::<UserCreated>(&d_user), Some(-10));
+  assert_eq!(root.listener_priority_of::<UserCreated>(&d_user_child), Some(-20));
+  assert_eq!(root.listener_priority_of::<UserCreated>(&d_any), Some(50));
+  assert_eq!(root.listener_priority_of::<UserCreated>(&d_http), None);
+  assert_eq!(root.listener_priority_of::<UserCreated>(&d_auth), None);
+
+  // Wildcard-only concrete event (no exact listeners) still reports matching wildcards consistently.
+  assert!(root.has_hooks_of::<UserProfileUpdated>());
+  assert_eq!(root.listener_count_of::<UserProfileUpdated>(), 3);
+  assert_eq!(root.listeners_of::<UserProfileUpdated>().len(), 3);
+
+  // once_pattern firing removes it from event_names, listeners, count, has_hooks, and priority (even mid-emit).
+  let mid_count = Arc::new(AtomicUsize::new(usize::MAX));
+  let mc = Arc::clone(&mid_count);
+  let r_mid = root.clone();
+  let d_once_pat = root
+    .once_pattern(
+      "user.*",
+      move |_| {
+        mc.store(r_mid.listener_count("user.*"), Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::priority(-30).with_label("once-wild"),
+    )
+    .unwrap();
+  assert_eq!(root.listener_count("user.*"), 3);
+  assert_eq!(root.listener_priority_of::<UserCreated>(&d_once_pat), Some(-30));
+  root.emit::<UserCreated>(&1).unwrap();
+  assert_eq!(mid_count.load(Ordering::SeqCst), 2, "fired once_pattern must not be overcounted mid-emit");
+  assert_eq!(root.listener_count("user.*"), 2);
+  assert_eq!(root.listener_priority_of::<UserCreated>(&d_once_pat), None);
+
+  // Disposing all listeners empties event_names, counts, and has_hooks.
+  for d in [d_any, d_user, d_user_child, d_http, d_auth, d_exact] {
+    d.dispose_sync().unwrap();
+  }
+  assert!(root.event_names().is_empty());
+  assert_eq!(root.listener_count("*"), 0);
+  assert_eq!(root.listener_count("user.*"), 0);
+  assert_eq!(root.listener_count_of::<UserCreated>(), 0);
+  assert!(!root.has_hooks("*"));
+  assert!(!root.has_hooks_of::<UserCreated>());
+  assert!(!root.has_any_hooks());
+}
