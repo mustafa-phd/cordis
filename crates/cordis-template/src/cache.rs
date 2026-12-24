@@ -323,6 +323,9 @@ impl TemplateCache {
     self.evict_paths_to(self.max_artifacts);
     self.prune_unbound_to(self.max_unbound());
   }
+  pub fn set_max_scoped(&mut self, cap: usize) {
+    self.resolved.set_max_scoped(cap);
+  }
   fn enqueue_unbound(&mut self, id: TemplateId) {
     if let Some(e) = self.entries.get_mut(&id) {
       chain_touch(&mut self.unbound_list, &mut e.queue_idx, id);
