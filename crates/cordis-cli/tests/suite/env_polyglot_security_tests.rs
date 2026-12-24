@@ -34,22 +34,25 @@ fn p1_cli_env_loads_absolute_and_symlinked_env_files_and_tracks_watch_paths() {
 
   let real_secret = secret_dir.path().join("real.env");
   std::fs::write(&real_secret, "API_SECRET=top-secret\n").unwrap();
-  #[cfg(unix)]
-  let mount_path = {
-    let link = secret_dir.path().join("mounted.env");
-    std::os::unix::fs::symlink(&real_secret, &link).unwrap();
-    link
-  };
-  #[cfg(not(unix))]
-  let mount_path = real_secret.clone();
 
-  let opts = EnvLoadOptions { mode: Some("production".into()), env_files: vec![mount_path.to_string_lossy().into_owned()], no_env: false, ..EnvLoadOptions::default() };
+  let opts = EnvLoadOptions { mode: Some("production".into()), env_files: vec![real_secret.to_string_lossy().into_owned()], no_env: false, ..EnvLoadOptions::default() };
   let res = load_cli_env_for_config_with_process_env(cfg.to_str().unwrap(), &opts, &BTreeMap::new()).unwrap();
   assert_eq!(res.loaded.env.get("API_SECRET"), Some("top-secret"));
 
   // Watch paths include the explicit absolute --env-file
   let watched = resolve_watched_env_paths(&cfg, &opts, &BTreeMap::new());
-  assert!(watched.contains(&mount_path));
+  assert!(watched.contains(&real_secret));
+
+  // Hardened cordis-fs uses open_file_leaf_nofollow, so a symlinked --env-file leaf must be rejected.
+  #[cfg(unix)]
+  {
+    let link = secret_dir.path().join("mounted.env");
+    std::os::unix::fs::symlink(&real_secret, &link).unwrap();
+    let sym_opts = EnvLoadOptions { mode: Some("production".into()), env_files: vec![link.to_string_lossy().into_owned()], no_env: false, ..EnvLoadOptions::default() };
+    assert!(load_cli_env_for_config_with_process_env(cfg.to_str().unwrap(), &sym_opts, &BTreeMap::new()).is_err());
+    let sym_watched = resolve_watched_env_paths(&cfg, &sym_opts, &BTreeMap::new());
+    assert!(sym_watched.contains(&link));
+  }
 
   // Reject directory, NUL byte, and oversized explicit --env-file
   let dir_opts = EnvLoadOptions { mode: None, env_files: vec![secret_dir.path().to_string_lossy().into_owned()], no_env: false, ..EnvLoadOptions::default() };

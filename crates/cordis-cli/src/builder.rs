@@ -8,8 +8,8 @@ pub mod hmr {
     HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, HmrServerHandle, JS_CONTENT_TYPE, loopback_bind_addr,
   };
   pub use cordis_package_wasm::bridges::hmr::{
-    DEFAULT_CHANNEL_CAPACITY, DEFAULT_DEBOUNCE, DEFAULT_MAX_PENDING, DEFAULT_MAX_WAIT, HmrConfig, HmrError, HmrEventEnvelope, HmrReloadRequest, HmrReloadResponse, ReloadError, ReloadErrorPhase,
-    ReloadEvent, WasmHmr, decode_postcard, encode_postcard, http, is_css_path, is_forbidden_native_extension, is_wasm_path, watcher,
+    HmrConfig, HmrError, HmrReloadRequest, HmrReloadResponse, ReloadError, ReloadErrorPhase, ReloadEvent, WasmHmr, decode_postcard, encode_postcard, http, is_css_path, is_forbidden_native_extension,
+    is_wasm_path, watcher,
   };
   pub use cordis_server::sse::SSE_CONTENT_TYPE;
 }
@@ -33,7 +33,9 @@ mod build_impl {
   use crate::runtime::include::resolve_config_sync;
   use crate::runtime::worker::debouncer::{next_debounced_batch, run_debounced_channel_loop};
   use crate::runtime::worker::{NativeRuntime, WatchDebouncer, build_logger};
-  use cordis_fs::{Fs, LocalFs, WatchOptions, non_empty_parent, parent_dir_or_dot};
+  #[cfg(feature = "hmr")]
+  use cordis_fs::non_empty_parent;
+  use cordis_fs::{Fs, LocalFs, WatchOptions, parent_dir_or_dot};
   use cordis_integrity::{MlDsa65Keypair, MlDsa65SecretKey};
   use cordis_package_wasm::{decode_wasm_envelope, verify_wasm_envelope, wasm_signature_sidecar_path};
   use tokio::sync::mpsc;
@@ -41,9 +43,9 @@ mod build_impl {
 
   type Result<T> = std::result::Result<T, BuildError>;
   pub use cordis_package_wasm::bridges::builder::{
-    BuildError, BuildSummary, PluginBuildOutcome, PluginBuildSuccess, ResolvedPluginBuild, atomic_write_wasm, atomic_write_wasm_signature, build_all_plugins_with_signing_and_env,
-    build_single_plugin_with_signing, build_single_plugin_with_signing_and_env, detect_plugin_toolchain, is_allowed_preset_compiler, matches_source_watch_path_with_filters, preset_build_steps,
-    resolve_plugin_builds, resolve_plugin_toolchain, try_source_watch_filter, validate_polyglot_plugin_source, validate_rust_plugin_source,
+    BuildError, BuildSummary, PluginBuildOutcome, ResolvedPluginBuild, atomic_write_wasm, build_all_plugins_with_signing_and_env, build_single_plugin_with_signing,
+    build_single_plugin_with_signing_and_env, detect_plugin_toolchain, is_allowed_preset_compiler, matches_source_watch_path_with_filters, preset_build_steps, resolve_plugin_builds,
+    resolve_plugin_toolchain, try_source_watch_filter, validate_polyglot_plugin_source, validate_rust_plugin_source,
   };
 
   type WatchHandle = (Arc<cordis_fs::Watcher>, Box<dyn FnOnce() + Send>);
