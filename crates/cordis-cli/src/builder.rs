@@ -2113,17 +2113,26 @@ mod build_impl {
       };
       let overflowed = batch.overflowed || wctx.overflow.swap(false, Ordering::AcqRel);
       let mut dirty: Vec<ResolvedPluginBuild> = Vec::new();
-      if let Some(res) = reload_dev_specs_on_watch_batch(&batch.items, overflowed, &opts.path, &opts.build, &opts.env, env.loaded.env.as_map(), config_overrides, &opts.plugins).await {
-        match res {
-          Ok(new_specs) => {
-            let (changed_any, changed) = diff_plugin_specs(&specs, &new_specs);
-            if changed_any && let Ok(new_ws) = spawn_plugin_watchers(&wctx.fs, &new_specs, wctx.fs_debounce_ms, &wctx.tx, &wctx.overflow).await {
-              (specs, wctx.plugin_ws) = (new_specs, new_ws);
-              dirty.extend(changed);
-            }
-          }
-          Err(e) => eprintln!("cordis build --watch: failed to reload specs from {}: {e}", opts.path),
-        }
+      if let Some(changed) = reload_and_rewatch_specs(
+        &batch.items,
+        overflowed,
+        &opts.path,
+        &opts.build,
+        &opts.env,
+        env.loaded.env.as_map(),
+        config_overrides,
+        &opts.plugins,
+        &wctx.fs,
+        wctx.fs_debounce_ms,
+        &wctx.tx,
+        &wctx.overflow,
+        &mut specs,
+        &mut wctx.plugin_ws,
+        "cordis build --watch",
+      )
+      .await
+      {
+        dirty.extend(changed);
       }
       collect_dirty_specs(&specs, &batch.items, overflowed, &mut dirty);
       if !dirty.is_empty() {
@@ -2429,19 +2438,63 @@ mod build_impl {
     Ok(specs)
   }
 
+  #[allow(clippy::too_many_arguments)]
+  async fn reload_and_rewatch_specs(
+    batch_items: &[DevWatchEvent], overflowed: bool, config_path: &str, build_opts: &BuildRunOptions, env_opts: &crate::runtime::config::EnvLoadOptions, env_map: &BTreeMap<String, String>,
+    config_overrides: &[(String, String)], plugins_filter: &[String], fs: &Fs, fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>, specs: &mut Vec<ResolvedPluginBuild>,
+    plugin_ws: &mut WatchHandles, log_prefix: &str,
+  ) -> Option<Vec<ResolvedPluginBuild>> {
+    match reload_dev_specs_on_watch_batch(batch_items, overflowed, config_path, build_opts, env_opts, env_map, config_overrides, plugins_filter).await? {
+      Ok(new_specs) => {
+        let (changed_any, changed) = diff_plugin_specs(specs, &new_specs);
+        if !changed_any {
+          return None;
+        }
+        match spawn_plugin_watchers(fs, &new_specs, fs_debounce_ms, tx, overflow).await {
+          Ok(new_ws) => {
+            (*specs, *plugin_ws) = (new_specs, new_ws);
+            Some(changed)
+          }
+          Err(e) => {
+            eprintln!("{log_prefix}: failed to update plugin watchers after config reload: {e}");
+            None
+          }
+        }
+      }
+      Err(e) => {
+        eprintln!("{log_prefix}: failed to reload build specs from {config_path}: {e}");
+        None
+      }
+    }
+  }
+
   pub async fn run_dev_with_shutdown_and_cli_env(opts: DevOptions, env: &CliEnvResult, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
     run_dev_with_shutdown_and_cli_env_and_output(opts, env, CliOutputOptions::default(), shutdown).await
   }
 
   #[doc(hidden)]
   pub async fn run_dev_with_shutdown_and_cli_env_and_output(opts: DevOptions, env: &CliEnvResult, output: CliOutputOptions, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
+    run_dev_with_ready_and_shutdown_and_cli_env_and_output(opts, env, output, None, shutdown).await
+  }
+
+  #[doc(hidden)]
+  pub async fn run_dev_with_ready_and_shutdown_and_cli_env_and_output(
+    opts: DevOptions, env: &CliEnvResult, output: CliOutputOptions, ready: Option<tokio::sync::oneshot::Sender<()>>, shutdown: impl std::future::Future<Output = ()>,
+  ) -> Result<i32> {
     let shortcut_rx = should_enable_dev_shortcuts(std::io::IsTerminal::is_terminal(&std::io::stdin()), output.quiet).then(spawn_tty_shortcut_reader);
-    run_dev_with_shortcuts_and_output(opts, env, output, shutdown, shortcut_rx).await
+    run_dev_inner(opts, env, output, shutdown, shortcut_rx, ready).await
   }
 
   #[doc(hidden)]
   pub async fn run_dev_with_shortcuts_and_output(
+    opts: DevOptions, env: &CliEnvResult, output: CliOutputOptions, shutdown: impl std::future::Future<Output = ()>, shortcut_rx: Option<mpsc::Receiver<DevShortcut>>,
+  ) -> Result<i32> {
+    run_dev_inner(opts, env, output, shutdown, shortcut_rx, None).await
+  }
+
+  async fn run_dev_inner(
     mut opts: DevOptions, env: &CliEnvResult, output: CliOutputOptions, shutdown: impl std::future::Future<Output = ()>, shortcut_rx: Option<mpsc::Receiver<DevShortcut>>,
+    ready: Option<tokio::sync::oneshot::Sender<()>>,
   ) -> Result<i32> {
     #[cfg(not(feature = "hmr"))]
     if opts.hmr_port_explicit {
@@ -2494,20 +2547,17 @@ mod build_impl {
           };
           let overflowed = batch.overflowed || overflow.swap(false, Ordering::AcqRel);
           let mut reloaded_cfg = false;
-          if let Some(res) = reload_dev_specs_on_watch_batch(&batch.items, overflowed, &opts.config.path, &opts.build, &opts.config.env, env_map, &opts.config.config_overrides, &opts.plugins).await {
-            match res {
-              Ok(new_specs) => {
-                if diff_plugin_specs(&specs, &new_specs).0
-                  && let Ok(new_ws) = spawn_plugin_watchers(&fs, &new_specs, fs_debounce_ms, &tx, &overflow).await
-                {
-                  let next_failed: HashSet<String> = new_specs.iter().map(|sp| sp.id.clone()).collect();
-                  (specs, plugin_ws, failed, reloaded_cfg) = (new_specs, new_ws, next_failed, true);
-                }
-                if specs.is_empty() {
-                  break;
-                }
-              }
-              Err(e) => eprintln!("cordis dev: failed to reload build specs from {}: {e}", opts.config.path),
+          if reload_and_rewatch_specs(
+            &batch.items, overflowed, &opts.config.path, &opts.build, &opts.config.env, env_map, &opts.config.config_overrides, &opts.plugins, &fs, fs_debounce_ms, &tx, &overflow, &mut specs,
+            &mut plugin_ws, "cordis dev",
+          )
+          .await
+          .is_some()
+          {
+            failed = specs.iter().map(|sp| sp.id.clone()).collect();
+            reloaded_cfg = true;
+            if specs.is_empty() {
+              break;
             }
           }
           let rebuild: Vec<ResolvedPluginBuild> = if reloaded_cfg || overflowed {
@@ -2699,6 +2749,9 @@ mod build_impl {
       })
       .await;
     });
+    if let Some(tx) = ready {
+      let _ = tx.send(());
+    }
     if let Some(mut sc_rx) = shortcut_rx {
       loop {
         tokio::select! {

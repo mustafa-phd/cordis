@@ -478,7 +478,7 @@ mod parser {
       ("REF_NONEMPTY_BEFORE", "from_proc"),
       ("REF_NONEMPTY_AFTER", "from_proc"),
       ("REF_EMPTY_BEFORE", "fallback"),
-      ("REF_EMPTY_AFTER", "from_file"),
+      ("REF_EMPTY_AFTER", "fallback"),
       ("PROC_EMPTY_CD", "def"),
       ("PROC_EMPTY_D", ""),
       ("PROC_EMPTY_CP", ""),
@@ -486,6 +486,43 @@ mod parser {
     ] {
       assert_eq!(get(&proc, k), Some(exp), "key={k}");
     }
+  }
+
+  #[test]
+  fn expand_env_empty_process_env_shadows_dotenv_regardless_of_key_order() {
+    let penv = BTreeMap::from([("CLEARED".into(), String::new())]);
+    let cleared_first = expand_env(
+      &pairs(&[
+        ("CLEARED", "secret-default"),
+        ("DIRECT_BRACED", "${CLEARED}"),
+        ("DIRECT_UNBRACED", "pre:$CLEARED:post"),
+        ("FALLBACK_COLON_DASH", "${CLEARED:-fallback}"),
+        ("FALLBACK_DASH", "${CLEARED-fallback}"),
+        ("ALT_COLON_PLUS", "${CLEARED:+alt}"),
+        ("ALT_PLUS", "${CLEARED+alt}"),
+      ]),
+      &penv,
+    );
+    let cleared_last = expand_env(
+      &pairs(&[
+        ("DIRECT_BRACED", "${CLEARED}"),
+        ("DIRECT_UNBRACED", "pre:$CLEARED:post"),
+        ("FALLBACK_COLON_DASH", "${CLEARED:-fallback}"),
+        ("FALLBACK_DASH", "${CLEARED-fallback}"),
+        ("ALT_COLON_PLUS", "${CLEARED:+alt}"),
+        ("ALT_PLUS", "${CLEARED+alt}"),
+        ("CLEARED", "secret-default"),
+      ]),
+      &penv,
+    );
+    for (label, expanded) in [("cleared_first", &cleared_first), ("cleared_last", &cleared_last)] {
+      for (k, exp) in
+        [("CLEARED", ""), ("DIRECT_BRACED", ""), ("DIRECT_UNBRACED", "pre::post"), ("FALLBACK_COLON_DASH", "fallback"), ("FALLBACK_DASH", ""), ("ALT_COLON_PLUS", ""), ("ALT_PLUS", "alt")]
+      {
+        assert_eq!(get(expanded, k), Some(exp), "{label}: key={k}");
+      }
+    }
+    assert_eq!(cleared_first, cleared_last);
   }
 
   #[test]

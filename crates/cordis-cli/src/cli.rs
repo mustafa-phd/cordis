@@ -2063,14 +2063,11 @@ pub mod env {
         (out, child_tainted)
       }
       fn lookup(&mut self, name: &str, depth: usize) -> Option<Cow<'a, str>> {
-        if let Some(val) = self.process_env.get(name).filter(|v| !v.is_empty()) {
+        if let Some(val) = self.process_env.get(name) {
           return Some(Cow::Borrowed(val.as_str()));
         }
         if let Some(val) = self.memo.get(name) {
           return Some(Cow::Owned(val.clone()));
-        }
-        if let Some(val) = self.process_env.get(name) {
-          return Some(Cow::Borrowed(val.as_str()));
         }
         if self.active.contains(name) {
           self.tainted = true;
@@ -2158,7 +2155,7 @@ pub mod env {
         if exp.memo.len() >= MAX_EXPANDED_ENTRIES {
           break;
         }
-        if process_env.get(k).is_some_and(|v| !v.is_empty()) || exp.memo.contains_key(k) {
+        if process_env.contains_key(k) || exp.memo.contains_key(k) {
           continue;
         }
         let cap = exp.value_cap();
