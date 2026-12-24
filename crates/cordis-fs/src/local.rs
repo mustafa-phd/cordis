@@ -66,6 +66,7 @@ pub mod safe_open {
       self.mode = Some(mode);
       self
     }
+    #[cfg(feature = "local")]
     pub(super) fn to_std_options(self) -> std::fs::OpenOptions {
       #[cfg(unix)]
       use std::os::unix::fs::OpenOptionsExt as _;
@@ -1895,6 +1896,10 @@ pub mod watcher {
   use url::Url;
 
   const MAX_DEBOUNCE_PENDING: usize = 16_384;
+  const INITIAL_SYNC_SCAN_CAP: usize = 64;
+  pub const MAX_SCAN_DEPTH: usize = 64;
+  pub const MAX_SCAN_ENTRIES: usize = 16_384;
+  pub const MAX_KNOWN_DIRS: usize = 16_384;
 
   pub struct DebounceQueue {
     debounce: Duration,
@@ -2055,57 +2060,101 @@ pub mod watcher {
     rem.iter().for_each(|d| _ = set.remove(d));
     rem
   }
-  fn scan_subdirs(
-    root: &Path, start: &Path, pol: Option<&FsPolicy>, conf_dir: Option<&ConfinedDir>, known_dirs: &mut BTreeSet<PathBuf>, mut files: Option<(&mut Vec<PathBuf>, usize)>,
+  fn insert_known_dir(known_dirs: &mut BTreeSet<PathBuf>, path: PathBuf, cap: usize) {
+    if known_dirs.len() < cap {
+      known_dirs.insert(path);
+    }
+  }
+  fn read_dir_items(dir: &Path, rel: &Path, cap: Option<&ConfinedDir>) -> Vec<(OsString, bool, bool, bool)> {
+    match cap {
+      Some(vd) => (if rel.as_os_str().is_empty() { vd.dir.entries() } else { vd.dir.read_dir(rel) })
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_type().ok().map(|ft| (e.file_name(), ft.is_file(), ft.is_dir(), ft.is_symlink())))
+        .collect(),
+      None => std::fs::read_dir(dir).ok().into_iter().flatten().flatten().filter_map(|e| e.file_type().ok().map(|ft| (e.file_name(), ft.is_file(), ft.is_dir(), ft.is_symlink()))).collect(),
+    }
+  }
+  fn resolve_symlink_dir(path: &Path, rel: &Path, name: &OsStr, pol: Option<&FsPolicy>, cap: Option<&ConfinedDir>) -> Option<PathBuf> {
+    if let Some(vd) = cap {
+      Url::from_file_path(path).ok().and_then(|u| {
+        let rr = resolve_rel_in_dir(&vd.dir, &vd.root, &vd.canon_root, &rel.join(name), false, &u, false).ok()?.0;
+        let ok = if rr.as_os_str().is_empty() { vd.dir.dir_metadata() } else { vd.dir.metadata(&rr) }.is_ok_and(|m| m.is_dir());
+        let c = vd.canon_root.join(&rr);
+        (ok && permits_path(pol, &c, true)).then_some(c)
+      })
+    } else {
+      std::fs::canonicalize(path).ok().filter(|c| permits_path(pol, c, true) && std::fs::metadata(c).is_ok_and(|m| m.is_dir()))
+    }
+  }
+  fn scan_start_rel(start: &Path, conf_dir: Option<&ConfinedDir>) -> Option<PathBuf> {
+    match conf_dir {
+      Some(vd) => Url::from_directory_path(&vd.root).ok().and_then(|u| clean_rel(&vd.canon_root, start, &u).or_else(|_| clean_rel(&vd.root, start, &u)).ok()),
+      None => Some(PathBuf::new()),
+    }
+  }
+  struct ScanCtx<'a> {
+    root: &'a Path,
+    pol: Option<&'a FsPolicy>,
+    conf_dir: Option<&'a ConfinedDir>,
+    stop: Option<&'a AtomicBool>,
+    max_entries: usize,
+    handoff_on_cap: bool,
+  }
+  fn scan_subdirs_bounded(
+    ctx: &ScanCtx<'_>, queue: &mut VecDeque<(PathBuf, PathBuf, usize)>, known_dirs: &mut BTreeSet<PathBuf>, mut files: Option<(&mut Vec<PathBuf>, usize)>,
   ) -> Vec<(PathBuf, PathBuf)> {
     let mut links = Vec::new();
-    let cap = match conf_dir {
-      Some(vd) => match Url::from_directory_path(&vd.root).ok().and_then(|u| clean_rel(&vd.canon_root, start, &u).or_else(|_| clean_rel(&vd.root, start, &u)).ok()) {
-        Some(sr) => Some((vd, sr)),
-        None => return links,
-      },
-      None => None,
-    };
-    let mut stack = vec![(start.to_path_buf(), cap.as_ref().map(|(_, r)| r.clone()).unwrap_or_default())];
-    while let Some((dir, rel)) = stack.pop() {
-      let items: Vec<_> = match cap {
-        Some((vd, _)) => (if rel.as_os_str().is_empty() { vd.dir.entries() } else { vd.dir.read_dir(&rel) })
-          .ok()
-          .into_iter()
-          .flatten()
-          .flatten()
-          .filter_map(|e| e.file_type().ok().map(|ft| (e.file_name(), ft.is_file(), ft.is_dir(), ft.is_symlink())))
-          .collect(),
-        None => std::fs::read_dir(&dir).ok().into_iter().flatten().flatten().filter_map(|e| e.file_type().ok().map(|ft| (e.file_name(), ft.is_file(), ft.is_dir(), ft.is_symlink()))).collect(),
-      };
+    let mut visited = 0usize;
+    'scan: while let Some((dir, rel, depth)) = queue.pop_front() {
+      if ctx.stop.is_some_and(|s| s.load(Ordering::Acquire)) || depth >= MAX_SCAN_DEPTH {
+        continue;
+      }
+      if visited >= ctx.max_entries {
+        if ctx.handoff_on_cap {
+          queue.push_front((dir, rel, depth));
+        }
+        break;
+      }
+      let items = read_dir_items(&dir, &rel, ctx.conf_dir);
+      if ctx.handoff_on_cap && visited.saturating_add(items.len()) > ctx.max_entries {
+        queue.push_front((dir, rel, depth));
+        break;
+      }
       for (name, is_file, is_dir, is_sym) in items {
+        if ctx.stop.is_some_and(|s| s.load(Ordering::Acquire)) || visited >= ctx.max_entries {
+          break 'scan;
+        }
+        visited += 1;
         let path = dir.join(&name);
-        if is_dir && permits_path(pol, &path, true) {
-          known_dirs.insert(path.clone());
-          stack.push((path, if cap.is_some() { rel.join(&name) } else { PathBuf::new() }));
-        } else if is_sym && path.starts_with(root) {
-          let canon = if let Some((vd, _)) = cap {
-            Url::from_file_path(&path).ok().and_then(|u| {
-              let rr = resolve_rel_in_dir(&vd.dir, &vd.root, &vd.canon_root, &rel.join(&name), false, &u, false).ok()?.0;
-              let ok = if rr.as_os_str().is_empty() { vd.dir.dir_metadata() } else { vd.dir.metadata(&rr) }.is_ok_and(|m| m.is_dir());
-              let c = vd.canon_root.join(&rr);
-              (ok && permits_path(pol, &c, true)).then_some(c)
-            })
-          } else {
-            std::fs::canonicalize(&path).ok().filter(|c| permits_path(pol, c, true) && std::fs::metadata(c).is_ok_and(|m| m.is_dir()))
-          };
-          links.extend(canon.map(|c| (path, c)));
+        if is_dir && permits_path(ctx.pol, &path, true) {
+          insert_known_dir(known_dirs, path.clone(), MAX_KNOWN_DIRS);
+          if depth + 1 < MAX_SCAN_DEPTH {
+            queue.push_back((path, if ctx.conf_dir.is_some() { rel.join(&name) } else { PathBuf::new() }, depth + 1));
+          }
+        } else if is_sym && path.starts_with(ctx.root) {
+          links.extend(resolve_symlink_dir(&path, &rel, &name, ctx.pol, ctx.conf_dir).map(|c| (path, c)));
         } else if is_file
           && let Some((out, limit)) = files.as_mut()
           && out.len() < *limit
           && !name.to_str().is_some_and(is_temporary_file)
-          && if let Some((vd, _)) = cap { permits_path(pol, &vd.canon_root.join(&rel).join(&name), false) } else { permits_path(pol, &path, false) }
+          && if let Some(vd) = ctx.conf_dir { permits_path(ctx.pol, &vd.canon_root.join(&rel).join(&name), false) } else { permits_path(ctx.pol, &path, false) }
         {
           out.push(path);
         }
       }
     }
     links
+  }
+  fn scan_subdirs(
+    root: &Path, start: &Path, pol: Option<&FsPolicy>, conf_dir: Option<&ConfinedDir>, known_dirs: &mut BTreeSet<PathBuf>, files: Option<(&mut Vec<PathBuf>, usize)>, stop: Option<&AtomicBool>,
+  ) -> Vec<(PathBuf, PathBuf)> {
+    let Some(start_rel) = scan_start_rel(start, conf_dir) else { return Vec::new() };
+    let mut queue = VecDeque::from([(start.to_path_buf(), start_rel, 0)]);
+    let ctx = ScanCtx { root, pol, conf_dir, stop, max_entries: MAX_SCAN_ENTRIES, handoff_on_cap: false };
+    scan_subdirs_bounded(&ctx, &mut queue, known_dirs, files)
   }
   fn canonicalize_event_path(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.parent().and_then(|par| std::fs::canonicalize(par).ok()).zip(p.file_name()).map_or_else(|| p.to_path_buf(), |(par, n)| par.join(n)))
@@ -2179,6 +2228,7 @@ pub mod watcher {
     nw: Arc<Mutex<Option<RecommendedWatcher>>>,
     weak: Weak<Watcher>,
     stop: Arc<AtomicBool>,
+    initial_scan_queue: VecDeque<(PathBuf, PathBuf, usize)>,
     candidates: Vec<PathBuf>,
   }
   impl WatchWorker {
@@ -2272,9 +2322,9 @@ pub mod watcher {
         let mut scanned_files = Vec::new();
         if !self.is_file {
           if !is_rem && is_rdir {
-            self.known_dirs.insert(p.clone());
+            insert_known_dir(&mut self.known_dirs, p.clone(), MAX_KNOWN_DIRS);
             if matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(MK::Name(RM::To | RM::Any | RM::Both))) {
-              let links = scan_subdirs(&self.root, &p, pol, conf_dir_scan.as_deref(), &mut self.known_dirs, Some((&mut scanned_files, MAX_DEBOUNCE_PENDING)));
+              let links = scan_subdirs(&self.root, &p, pol, conf_dir_scan.as_deref(), &mut self.known_dirs, Some((&mut scanned_files, MAX_DEBOUNCE_PENDING)), Some(&self.stop));
               if !links.is_empty() {
                 let mut g = lock(&self.nw);
                 links.into_iter().for_each(|(l, c)| self.aliases.register(&self.root, l, c, g.as_mut()));
@@ -2313,6 +2363,18 @@ pub mod watcher {
       true
     }
     fn run(mut self, rx: mpsc::Receiver<Msg>, overflow: Arc<AtomicBool>) {
+      if !self.initial_scan_queue.is_empty() && !self.stopped() {
+        let mut queue = std::mem::take(&mut self.initial_scan_queue);
+        if let Some(w) = self.alive() {
+          let conf_dir = self.conf_state.as_mut().and_then(|cs| cs.refresh_dir(w.url()).ok().flatten());
+          let ctx = ScanCtx { root: &self.root, pol: w.policy().map(Arc::as_ref), conf_dir: conf_dir.as_deref(), stop: Some(&self.stop), max_entries: MAX_SCAN_ENTRIES, handoff_on_cap: false };
+          let links = scan_subdirs_bounded(&ctx, &mut queue, &mut self.known_dirs, None);
+          if !links.is_empty() && !self.stopped() {
+            let mut g = lock(&self.nw);
+            links.into_iter().for_each(|(l, c)| self.aliases.register(&self.root, l, c, g.as_mut()));
+          }
+        }
+      }
       let mut ready = Vec::new();
       'outer: while !self.stopped() {
         if let Some(w) = overflow.swap(false, Ordering::AcqRel).then(|| self.alive()).flatten() {
@@ -2381,11 +2443,16 @@ pub mod watcher {
     )
     .map_err(map_n)?;
     nw.watch(&root, if is_file { RecursiveMode::NonRecursive } else { RecursiveMode::Recursive }).map_err(map_n)?;
-    let (mut aliases, mut known_dirs) = (SymlinkAliases::default(), BTreeSet::new());
+    let (mut aliases, mut known_dirs, mut initial_scan_queue) = (SymlinkAliases::default(), BTreeSet::new(), VecDeque::new());
     if !is_file {
       let conf_dir = conf_state.as_mut().and_then(|cs| cs.refresh_dir(u).ok().flatten());
-      for (path, canon) in scan_subdirs(&root, &root, watcher.policy().map(Arc::as_ref), conf_dir.as_deref(), &mut known_dirs, None) {
-        aliases.register(&root, path, canon, Some(&mut nw));
+      if let Some(start_rel) = scan_start_rel(&root, conf_dir.as_deref()) {
+        initial_scan_queue.push_back((root.clone(), start_rel, 0));
+        let ctx = ScanCtx { root: &root, pol: watcher.policy().map(Arc::as_ref), conf_dir: conf_dir.as_deref(), stop: None, max_entries: INITIAL_SYNC_SCAN_CAP, handoff_on_cap: true };
+        let links = scan_subdirs_bounded(&ctx, &mut initial_scan_queue, &mut known_dirs, None);
+        for (path, canon) in links {
+          aliases.register(&root, path, canon, Some(&mut nw));
+        }
       }
     }
     let nw_slot = Arc::new(Mutex::new(Some(nw)));
@@ -2401,6 +2468,7 @@ pub mod watcher {
       nw: Arc::clone(&nw_slot),
       weak: Arc::downgrade(&watcher),
       stop: Arc::clone(&stop),
+      initial_scan_queue,
       candidates: Vec::new(),
     };
     std::thread::Builder::new().name("cordis-fs-watcher".into()).spawn(move || worker.run(rx, overflow)).map_err(map_io)?;
@@ -2460,9 +2528,6 @@ pub mod confine {
     }
     Ok(())
   }
-  fn ensure_regular_file(meta: &std::fs::Metadata, display_path: &Path) -> io::Result<()> {
-    if meta.is_file() { Ok(()) } else { Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a regular file", display_path.display()))) }
-  }
   fn ensure_within_limit(len: usize, max_bytes: usize, display_path: &Path) -> io::Result<()> {
     if len <= max_bytes { Ok(()) } else { Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: file exceeds maximum allowed size of {max_bytes} bytes", display_path.display()))) }
   }
@@ -2476,9 +2541,7 @@ pub mod confine {
     String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", display_path.display())))
   }
   pub fn read_bounded_bytes_display(target: &Path, display_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    ensure_regular_file(&std::fs::metadata(target)?, display_path)?;
-    let file = super::safe_open::SafeOpenOptions::read_only().to_std_options().open(target)?;
-    ensure_regular_file(&file.metadata()?, display_path)?;
+    let file = super::safe_open::open_file_leaf_nofollow(target, super::safe_open::SafeOpenOptions::read_only())?;
     read_bounded_file(file, display_path, max_bytes)
   }
   pub fn read_bounded_bytes(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
@@ -2497,14 +2560,8 @@ pub mod confine {
     bytes_to_utf8(read_bounded_bytes_nofollow(path, max_bytes)?, path)
   }
   pub async fn read_bounded_bytes_async(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-    ensure_regular_file(&tokio::fs::metadata(path).await?, path)?;
-    let file = tokio::fs::File::open(path).await?;
-    ensure_regular_file(&file.metadata().await?, path)?;
-    let mut buf = Vec::new();
-    file.take(max_bytes.saturating_add(1) as u64).read_to_end(&mut buf).await?;
-    ensure_within_limit(buf.len(), max_bytes, path)?;
-    Ok(buf)
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || read_bounded_bytes_display(&path, &path, max_bytes)).await.map_err(|e| io::Error::other(format!("bounded read task failed: {e}")))?
   }
   pub async fn read_bounded_string_async(path: &Path, max_bytes: usize) -> io::Result<String> {
     bytes_to_utf8(read_bounded_bytes_async(path, max_bytes).await?, path)
