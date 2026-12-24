@@ -273,3 +273,246 @@ fn enforces_max_schema_depth_boundary_without_stack_overflow() {
   assert_eq!(mixed_emitted.get("$schema"), Some(&ConfigValue::String(DRAFT_2020_12.into())));
   assert_eq!(mixed_emitted.get("title"), Some(&ConfigValue::String("DeepMixed".into())));
 }
+
+// Minimal JSON serializer used solely to verify `serde::Serialize` output without extra dev-dependencies.
+struct JsonOut(String);
+#[derive(Debug)]
+struct JsonErr(String);
+impl std::fmt::Display for JsonErr {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(&self.0)
+  }
+}
+impl std::error::Error for JsonErr {}
+impl serde::ser::Error for JsonErr {
+  fn custom<T: std::fmt::Display>(msg: T) -> Self {
+    Self(msg.to_string())
+  }
+}
+fn write_json_str(out: &mut String, s: &str) {
+  out.push('"');
+  for ch in s.chars() {
+    match ch {
+      '"' => out.push_str("\\\""),
+      '\\' => out.push_str("\\\\"),
+      '\n' => out.push_str("\\n"),
+      '\r' => out.push_str("\\r"),
+      '\t' => out.push_str("\\t"),
+      c => out.push(c),
+    }
+  }
+  out.push('"');
+}
+struct JsonSeq<'a>(&'a mut String, bool);
+impl serde::ser::SerializeSeq for JsonSeq<'_> {
+  type Ok = ();
+  type Error = JsonErr;
+  fn serialize_element<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), JsonErr> {
+    if self.1 {
+      self.0.push(',');
+    }
+    self.1 = true;
+    value.serialize(JsonSer(self.0))
+  }
+  fn end(self) -> Result<(), JsonErr> {
+    self.0.push(']');
+    Ok(())
+  }
+}
+struct JsonMap<'a>(&'a mut String, bool);
+impl serde::ser::SerializeMap for JsonMap<'_> {
+  type Ok = ();
+  type Error = JsonErr;
+  fn serialize_key<T: ?Sized + serde::Serialize>(&mut self, key: &T) -> Result<(), JsonErr> {
+    if self.1 {
+      self.0.push(',');
+    }
+    self.1 = true;
+    key.serialize(JsonSer(self.0))?;
+    self.0.push(':');
+    Ok(())
+  }
+  fn serialize_value<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> Result<(), JsonErr> {
+    value.serialize(JsonSer(self.0))
+  }
+  fn end(self) -> Result<(), JsonErr> {
+    self.0.push('}');
+    Ok(())
+  }
+}
+struct JsonSer<'a>(&'a mut String);
+impl<'a> serde::Serializer for JsonSer<'a> {
+  type Ok = ();
+  type Error = JsonErr;
+  type SerializeSeq = JsonSeq<'a>;
+  type SerializeTuple = serde::ser::Impossible<(), JsonErr>;
+  type SerializeTupleStruct = serde::ser::Impossible<(), JsonErr>;
+  type SerializeTupleVariant = serde::ser::Impossible<(), JsonErr>;
+  type SerializeMap = JsonMap<'a>;
+  type SerializeStruct = serde::ser::Impossible<(), JsonErr>;
+  type SerializeStructVariant = serde::ser::Impossible<(), JsonErr>;
+  fn serialize_bool(self, v: bool) -> Result<(), JsonErr> {
+    self.0.push_str(if v { "true" } else { "false" });
+    Ok(())
+  }
+  fn serialize_i8(self, v: i8) -> Result<(), JsonErr> {
+    self.serialize_i64(i64::from(v))
+  }
+  fn serialize_i16(self, v: i16) -> Result<(), JsonErr> {
+    self.serialize_i64(i64::from(v))
+  }
+  fn serialize_i32(self, v: i32) -> Result<(), JsonErr> {
+    self.serialize_i64(i64::from(v))
+  }
+  fn serialize_i64(self, v: i64) -> Result<(), JsonErr> {
+    use std::fmt::Write as _;
+    let _ = write!(self.0, "{v}");
+    Ok(())
+  }
+  fn serialize_u8(self, v: u8) -> Result<(), JsonErr> {
+    self.serialize_u64(u64::from(v))
+  }
+  fn serialize_u16(self, v: u16) -> Result<(), JsonErr> {
+    self.serialize_u64(u64::from(v))
+  }
+  fn serialize_u32(self, v: u32) -> Result<(), JsonErr> {
+    self.serialize_u64(u64::from(v))
+  }
+  fn serialize_u64(self, v: u64) -> Result<(), JsonErr> {
+    use std::fmt::Write as _;
+    let _ = write!(self.0, "{v}");
+    Ok(())
+  }
+  fn serialize_f32(self, v: f32) -> Result<(), JsonErr> {
+    self.serialize_f64(f64::from(v))
+  }
+  fn serialize_f64(self, v: f64) -> Result<(), JsonErr> {
+    use std::fmt::Write as _;
+    let _ = write!(self.0, "{v}");
+    Ok(())
+  }
+  fn serialize_char(self, v: char) -> Result<(), JsonErr> {
+    write_json_str(self.0, &v.to_string());
+    Ok(())
+  }
+  fn serialize_str(self, v: &str) -> Result<(), JsonErr> {
+    write_json_str(self.0, v);
+    Ok(())
+  }
+  fn serialize_bytes(self, _: &[u8]) -> Result<(), JsonErr> {
+    Err(JsonErr("bytes unsupported".into()))
+  }
+  fn serialize_none(self) -> Result<(), JsonErr> {
+    self.serialize_unit()
+  }
+  fn serialize_some<T: ?Sized + serde::Serialize>(self, value: &T) -> Result<(), JsonErr> {
+    value.serialize(self)
+  }
+  fn serialize_unit(self) -> Result<(), JsonErr> {
+    self.0.push_str("null");
+    Ok(())
+  }
+  fn serialize_unit_struct(self, _: &'static str) -> Result<(), JsonErr> {
+    self.serialize_unit()
+  }
+  fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<(), JsonErr> {
+    Err(JsonErr("tagged variant".into()))
+  }
+  fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(self, _: &'static str, value: &T) -> Result<(), JsonErr> {
+    value.serialize(self)
+  }
+  fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<(), JsonErr> {
+    Err(JsonErr("tagged variant".into()))
+  }
+  fn serialize_seq(self, _: Option<usize>) -> Result<JsonSeq<'a>, JsonErr> {
+    self.0.push('[');
+    Ok(JsonSeq(self.0, false))
+  }
+  fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, JsonErr> {
+    Err(JsonErr("tuple unsupported".into()))
+  }
+  fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, JsonErr> {
+    Err(JsonErr("tuple struct unsupported".into()))
+  }
+  fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, JsonErr> {
+    Err(JsonErr("tagged variant".into()))
+  }
+  fn serialize_map(self, _: Option<usize>) -> Result<JsonMap<'a>, JsonErr> {
+    self.0.push('{');
+    Ok(JsonMap(self.0, false))
+  }
+  fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, JsonErr> {
+    Err(JsonErr("struct unsupported".into()))
+  }
+  fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeStructVariant, JsonErr> {
+    Err(JsonErr("tagged variant".into()))
+  }
+}
+fn to_json<T: serde::Serialize>(v: &T) -> String {
+  let mut out = JsonOut(String::new());
+  v.serialize(JsonSer(&mut out.0)).expect("serialize untagged JSON");
+  out.0
+}
+
+#[test]
+fn emits_min_items_and_unique_items_in_json_schema() {
+  let arr = SchemaType::array(s_str()).min_items(1).max_items(8).unique_items(true).build();
+  let doc = arr.to_json_schema(Some("Tags"), Some("Unique tag list"));
+  assert_eq!(doc.get("type"), Some(&ConfigValue::String("array".into())));
+  assert_eq!(doc.get("minItems"), Some(&ConfigValue::Int(1)));
+  assert_eq!(doc.get("maxItems"), Some(&ConfigValue::Int(8)));
+  assert_eq!(doc.get("uniqueItems"), Some(&ConfigValue::Bool(true)));
+  assert_eq!(doc.get("items"), Some(&ConfigValue::object(vec![("type".into(), ConfigValue::String("string".into()))])));
+
+  // When unique_items is false and max_items is omitted, only minItems is emitted.
+  let min_only = SchemaType::array(SchemaType::Boolean).min_items(2).build().to_json_schema(None, None);
+  assert_eq!(min_only.get("minItems"), Some(&ConfigValue::Int(2)));
+  assert_eq!(min_only.get("maxItems"), None);
+  assert_eq!(min_only.get("uniqueItems"), None);
+
+  // When min_items is omitted and unique_items is true, only uniqueItems is emitted.
+  let unique_only = SchemaType::array(s_u16()).unique_items(true).build().to_json_schema(None, None);
+  assert_eq!(unique_only.get("minItems"), None);
+  assert_eq!(unique_only.get("maxItems"), None);
+  assert_eq!(unique_only.get("uniqueItems"), Some(&ConfigValue::Bool(true)));
+}
+
+#[test]
+fn serializes_untagged_config_values_and_json_schema_documents_directly() {
+  use cordis_spec::value::UntaggedConfigValue;
+
+  // Primitives, non-finite floats, arrays, and nested objects.
+  assert_eq!(to_json(&ConfigValue::Null.as_untagged()), "null");
+  assert_eq!(to_json(&ConfigValue::Bool(true).as_untagged()), "true");
+  assert_eq!(to_json(&ConfigValue::Int(-42).as_untagged()), "-42");
+  assert_eq!(to_json(&ConfigValue::Float(1.5).as_untagged()), "1.5");
+  assert_eq!(to_json(&ConfigValue::Float(f64::NAN).as_untagged()), "null");
+  assert_eq!(to_json(&ConfigValue::Float(f64::INFINITY).as_untagged()), "null");
+  assert_eq!(to_json(&ConfigValue::String("hi".into()).as_untagged()), "\"hi\"");
+
+  let nested = ConfigValue::object(vec![
+    ("arr".into(), ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::Bool(false), ConfigValue::Null])),
+    ("obj".into(), ConfigValue::object(vec![("k".into(), ConfigValue::String("v".into()))])),
+  ]);
+  let expected_nested = "{\"arr\":[1,false,null],\"obj\":{\"k\":\"v\"}}";
+  assert_eq!(to_json(&nested.as_untagged()), expected_nested);
+  assert_eq!(to_json(&UntaggedConfigValue::<false>::from(nested.clone())), expected_nested);
+  assert_eq!(to_json(&UntaggedConfigValue::<true>(nested)), expected_nested);
+
+  // Exported JSON Schema document (object + bounded array + primitives).
+  let schema = SchemaType::object()
+    .field("host", s_str(), true)
+    .field_with_default("port", s_u16(), ConfigValue::Int(8080))
+    .field("tags", SchemaType::array(s_str()).min_items(1).max_items(5).unique_items(true).build(), false)
+    .build();
+
+  let doc_via_helper = to_json(&schema.to_json_schema_document(Some("App"), None));
+  let doc_via_ref = to_json(&schema.to_json_schema(Some("App"), None).as_untagged());
+  assert_eq!(doc_via_helper, doc_via_ref);
+  assert_eq!(
+    doc_via_helper,
+    format!(
+      "{{\"$schema\":\"{DRAFT_2020_12}\",\"title\":\"App\",\"type\":\"object\",\"properties\":{{\"host\":{{\"type\":\"string\"}},\"port\":{{\"type\":\"integer\",\"minimum\":0,\"maximum\":65535,\"default\":8080}},\"tags\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}},\"minItems\":1,\"maxItems\":5,\"uniqueItems\":true}}}},\"required\":[\"host\"],\"additionalProperties\":false}}"
+    )
+  );
+}
