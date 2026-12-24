@@ -466,4 +466,125 @@ mod wasm_host_tests {
     assert_eq!(active[0].manifest.limits.as_ref().and_then(|l| l.max_provided_services), Some(5), "CLI --wasm-manifest must preserve max_provided_services");
     rt.shutdown().await;
   }
+
+  #[tokio::test]
+  async fn unverified_sidecar_cannot_escalate_capabilities_or_profile_while_verified_sidecar_succeeds() {
+    use std::collections::BTreeMap;
+
+    use cordis_cli::runtime::config::WorkerConfig;
+    use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
+    use cordis_package_wasm::{WasmResourceLimits, WasmResourceProfile, sign_manifest_ml_dsa_65_signature};
+
+    let ws = TempDir::new("sidecar-trust-boundary");
+    let wasm_bytes = minimal_component_wasm();
+    let wasm_path = ws.0.path().join("plug.wasm");
+    std::fs::write(&wasm_path, &wasm_bytes).expect("write wasm");
+    let cfg_path = ws.0.path().join("cordis.yml");
+    std::fs::write(&cfg_path, "- id: plug\n  name: ./plug.wasm\n").expect("write cordis.yml");
+    let sidecar_path = ws.0.path().join("plug.wasm.postcard");
+
+    let mk_cfg = |allow_unsigned: bool| {
+      let mut cfg =
+        WorkerConfig { base_url: Some(ws.0.path().to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), allow_unsigned_wasm: allow_unsigned, ..WorkerConfig::default() };
+      cfg.env.no_env = true;
+      cfg
+    };
+    let penv = BTreeMap::new();
+
+    // 1. Unsigned sidecar requesting privileged capabilities and Polyglot profile MUST NOT escalate host ceilings.
+    let mut unsigned_cap = WasmPluginManifest::new("plug");
+    unsigned_cap.profile = Some(WasmResourceProfile::Polyglot);
+    unsigned_cap.allowed_events.insert("escalated:event".into());
+    unsigned_cap.allowed_outbound_hosts.insert("evil.example.com".into());
+    unsigned_cap.inject.insert("std:http".into());
+    std::fs::write(&sidecar_path, postcard::to_allocvec(&unsigned_cap).unwrap()).expect("write unsigned sidecar");
+
+    let wcfg_unsigned = mk_cfg(true);
+    let logger_svc = build_logger(&wcfg_unsigned).expect("build_logger");
+    let rt_unsigned = NativeRuntime::boot_with_env(&wcfg_unsigned, &logger_svc.logger("cordis"), Some(&penv)).await.expect("unsigned sidecar should boot clamped to host ceiling");
+    let unsigned_caps = rt_unsigned.wasm_loader().capabilities();
+    assert!(!unsigned_caps.allowed_events().contains("escalated:event"), "unsigned sidecar must not escalate allowed_events ceiling");
+    assert!(!unsigned_caps.allowed_inject().contains("std:http"), "unsigned sidecar must not escalate allowed_inject ceiling");
+    assert!(unsigned_caps.allowed_outbound_hosts().is_empty(), "unsigned sidecar must not escalate allowed_outbound_hosts ceiling");
+    assert_eq!(
+      rt_unsigned.wasm_loader().limits().max_memory_bytes,
+      WasmResourceLimits::from_profile(WasmResourceProfile::Minimal).max_memory_bytes,
+      "unverified sidecar must not raise worker resource profile above Minimal"
+    );
+    rt_unsigned.shutdown().await;
+
+    // 2. Sidecar signed by an UNTRUSTED key MUST NOT escalate capabilities or profile (and fails in strict mode).
+    let trusted_kp = cordis_integrity::MlDsa65Keypair::generate().unwrap();
+    let untrusted_kp = cordis_integrity::MlDsa65Keypair::generate().unwrap();
+    let mut untrusted_signed = unsigned_cap.clone();
+    untrusted_signed.signature = Some(sign_manifest_ml_dsa_65_signature(untrusted_kp.secret_key(), &wasm_bytes, &untrusted_signed).unwrap());
+    std::fs::write(&sidecar_path, postcard::to_allocvec(&untrusted_signed).unwrap()).expect("write untrusted signed sidecar");
+
+    let wcfg_strict = mk_cfg(false);
+    let err_untrusted = match NativeRuntime::boot_with_env_and_trust_keys(&wcfg_strict, &logger_svc.logger("cordis"), Some(&penv), &[trusted_kp.public_key().clone()]).await {
+      Ok(_) => panic!("sidecar signed by untrusted key must be rejected in strict mode"),
+      Err(e) => e,
+    };
+    assert!(!err_untrusted.to_string().is_empty());
+
+    // 3. Sidecar signed by a TRUSTED key in extra_trust_keys passes verification, raises profile, and grants declared capabilities.
+    let mut trusted_signed = unsigned_cap;
+    trusted_signed.signature = Some(sign_manifest_ml_dsa_65_signature(trusted_kp.secret_key(), &wasm_bytes, &trusted_signed).unwrap());
+    std::fs::write(&sidecar_path, postcard::to_allocvec(&trusted_signed).unwrap()).expect("write trusted signed sidecar");
+
+    let rt_trusted = NativeRuntime::boot_with_env_and_trust_keys(&wcfg_strict, &logger_svc.logger("cordis"), Some(&penv), &[trusted_kp.public_key().clone()])
+      .await
+      .expect("sidecar verified against trusted key should boot with declared profile and capabilities");
+    let trusted_caps = rt_trusted.wasm_loader().capabilities();
+    assert!(trusted_caps.allowed_events().contains("escalated:event"), "verified signed sidecar should grant declared allowed_events");
+    assert!(trusted_caps.allowed_inject().contains("std:http"), "verified signed sidecar should grant declared inject");
+    assert!(!trusted_caps.allowed_outbound_hosts().is_empty(), "verified signed sidecar should grant declared allowed_outbound_hosts");
+    assert_eq!(
+      rt_trusted.wasm_loader().limits().max_memory_bytes,
+      WasmResourceLimits::from_profile(WasmResourceProfile::Polyglot).max_memory_bytes,
+      "verified signed sidecar should raise worker resource profile to Polyglot"
+    );
+    let active = rt_trusted.include().wasm_plugins().all();
+    assert_eq!(active.len(), 1);
+    assert!(active[0].manifest.allowed_events.contains("escalated:event"));
+    rt_trusted.shutdown().await;
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn confined_sidecar_loader_rejects_symlinks_and_canonicalization_failures() {
+    use cordis_cli::runtime::config::load_confined_sidecar_manifest;
+
+    let ws = TempDir::new("sidecar-symlink-reject");
+    let outside = TempDir::new("sidecar-symlink-outside");
+    let wasm_path = ws.0.path().join("plug.wasm");
+    std::fs::write(&wasm_path, minimal_component_wasm()).expect("write wasm");
+    std::fs::write(ws.0.path().join("cordis.yml"), "- id: plug\n  name: ./plug.wasm\n").expect("write cordis.yml");
+
+    let outside_sidecar = outside.0.path().join("outside.postcard");
+    let m = WasmPluginManifest::new("escaped");
+    std::fs::write(&outside_sidecar, postcard::to_allocvec(&m).unwrap()).expect("write outside sidecar");
+
+    let symlink_sidecar = ws.0.path().join("plug.wasm.postcard");
+    std::os::unix::fs::symlink(&outside_sidecar, &symlink_sidecar).expect("create symlinked sidecar");
+
+    // 1. Direct unified loader rejects symlinked sidecar with explicit base_dir.
+    let err_with_base = load_confined_sidecar_manifest(&wasm_path, Some(ws.0.path())).expect_err("symlinked sidecar with base_dir must be rejected");
+    assert!(err_with_base.contains("symlink"), "expected symlink rejection, got: {err_with_base}");
+
+    // 2. Direct unified loader rejects symlinked sidecar even when base_dir is None.
+    let err_no_base = load_confined_sidecar_manifest(&wasm_path, None).expect_err("symlinked sidecar without base_dir must be rejected");
+    assert!(err_no_base.contains("symlink"), "expected symlink rejection, got: {err_no_base}");
+
+    // 3. Nonexistent/uncanonicalizable base_dir fails closed (never falls back to unconfined load).
+    let missing_base = ws.0.path().join("does-not-exist");
+    let err_missing = load_confined_sidecar_manifest(&wasm_path, Some(&missing_base)).expect_err("uncanonicalizable base_dir must fail closed");
+    assert!(err_missing.contains("canonicalize"), "expected canonicalization failure, got: {err_missing}");
+
+    // 4. Include::start rejects the symlinked sidecar fail-closed.
+    let (fs, _mount) = ws.fs();
+    let err_inc =
+      Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().expect("Include::start must reject symlinked sidecar");
+    assert!(matches!(err_inc, IncludeError::Host(ref h) if h.code == "INVALID_WASM_MANIFEST" && h.message.contains("symlink")), "got: {err_inc:?}");
+  }
 }

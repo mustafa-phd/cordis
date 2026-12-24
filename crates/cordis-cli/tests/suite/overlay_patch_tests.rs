@@ -152,3 +152,33 @@ fn apply_patches_handles_large_indexed_trees_nested_inserts_and_chained_override
   assert_eq!(nested_members[1].get("id"), Some(&ConfigValue::String("deep-inserted".into())));
   assert_eq!(nested_members[1].get("disabled"), Some(&ConfigValue::Bool(true)));
 }
+
+#[test]
+fn apply_patches_handles_non_structural_config_and_structural_id_group_updates() {
+  let base = vec![
+    obj([("id", ConfigValue::String("svc".into())), ("name", ConfigValue::String("demo".into())), ("config", obj([("port", ConfigValue::Int(8080))]))]),
+    obj([
+      ("id", ConfigValue::String("grp".into())),
+      ("name", ConfigValue::String("@cordisjs/group".into())),
+      ("config", ConfigValue::Array(vec![obj([("id", ConfigValue::String("m1".into())), ("name", ConfigValue::String("leaf".into()))])])),
+    ]),
+  ];
+
+  // Duplicate set_override on the same key applies last-write-wins, and non-structural config patch preserves group index.
+  let mut p1 = PatchOptions { id: Some("svc".into()), ..PatchOptions::default() };
+  p1.set_override("config".into(), obj([("port", ConfigValue::Int(9000))]));
+  p1.set_override("config".into(), obj([("port", ConfigValue::Int(9001))]));
+
+  // Structural id rename followed by patching the renamed id.
+  let mut p2 = PatchOptions { id: Some("m1".into()), ..PatchOptions::default() };
+  p2.set_override("id".into(), ConfigValue::String("m1-renamed".into()));
+  let mut p3 = PatchOptions { id: Some("m1-renamed".into()), ..PatchOptions::default() };
+  p3.set_override("disabled".into(), ConfigValue::Bool(true));
+
+  let res = apply_patches(&base, &[p1, p2, p3]);
+  assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
+  assert_eq!(res.data[0].get("config").and_then(|c| c.get("port")), Some(&ConfigValue::Int(9001)));
+  let members = cordis_cli::runtime::include::group_members(&res.data[1]).expect("group members");
+  assert_eq!(members[0].get("id"), Some(&ConfigValue::String("m1-renamed".into())));
+  assert_eq!(members[0].get("disabled"), Some(&ConfigValue::Bool(true)));
+}
