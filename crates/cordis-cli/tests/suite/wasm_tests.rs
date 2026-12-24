@@ -238,7 +238,6 @@ mod wasm_host_tests {
   #[test]
   fn parses_camel_case_aliases_inject_map_hex_signature_and_null_stripping() {
     let blake3_upper = "A".repeat(64);
-    let sha256_upper = "B".repeat(64);
     let decl = obj([
       ("id", ConfigValue::String("alias-plugin".into())),
       ("name", ConfigValue::String("./alias.wasm".into())),
@@ -263,7 +262,6 @@ mod wasm_host_tests {
       ),
       ("configSchema", obj([("strict", ConfigValue::Bool(true)), ("fields", obj([("mode", ConfigValue::String("string".into()))]))])),
       ("expected_blake3", ConfigValue::String(format!("  {blake3_upper}  "))),
-      ("expected_sha256", ConfigValue::String(format!("  {sha256_upper}  "))),
     ]);
 
     let m = parse_decl_wasm_manifest(&decl).expect("parse aliased manifest");
@@ -291,7 +289,6 @@ mod wasm_host_tests {
     assert!(schema.strict);
     assert_eq!(schema.fields["mode"].field_type, WasmConfigFieldType::String);
     assert_eq!(m.expected_blake3.as_deref(), Some(blake3_upper.to_ascii_lowercase().as_str()));
-    assert_eq!(m.expected_sha256.as_deref(), Some(sha256_upper.to_ascii_lowercase().as_str()));
   }
 
   #[test]

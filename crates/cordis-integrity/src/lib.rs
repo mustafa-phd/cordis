@@ -1,4 +1,4 @@
-//! BLAKE3 & SHA-256 hashing, post-quantum cryptography (FIPS 204 ML-DSA-65),
+//! BLAKE3 hashing, post-quantum cryptography (FIPS 204 ML-DSA-65),
 //! revocation-aware trust stores, bounded postcard codec, and tamper-evident audit ledgers.
 //!
 //! # Audit Status
@@ -16,8 +16,6 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 #[cfg(feature = "hash")]
 use core::fmt;
-#[cfg(feature = "hash")]
-use sha2::{Digest, Sha256};
 #[cfg(feature = "std")]
 use std::path::{Path, PathBuf};
 
@@ -120,18 +118,6 @@ pub fn blake3_hash(d: &[u8]) -> Blake3Hash {
 #[inline]
 pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
   blake3::Hash::from(*a) == blake3::Hash::from(*b)
-}
-
-#[cfg(feature = "hash")]
-#[inline]
-pub fn sha256_hex(d: &[u8]) -> String {
-  crate::codec::encode_hex_lower(&sha256_bytes(d))
-}
-
-#[cfg(feature = "hash")]
-#[inline]
-pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-  Sha256::digest(data).into()
 }
 
 #[cfg(feature = "hash")]

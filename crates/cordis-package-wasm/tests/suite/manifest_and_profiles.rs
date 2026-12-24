@@ -1,10 +1,11 @@
 use crate::common::{self, TempDir};
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
+use cordis_integrity::blake3_hash;
 use cordis_package_wasm::manifest::{DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, load_wasm_sidecar_manifest_confined};
 use cordis_package_wasm::{
   WasmArtifactSignatureBody, WasmConfigEntry, WasmConfigField, WasmConfigFieldType, WasmConfigSchema, WasmConfigValue, WasmHostError, WasmManifestLimits, WasmPluginConfig, WasmPluginLoader,
   WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcService, WasmTrapKind, WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode, decode_postcard, encode_postcard,
-  find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, sha256_hex,
+  find_wasm_sidecar_manifest, load_wasm_sidecar_manifest,
 };
 use cordis_spec::ConfigValue;
 use std::collections::HashSet;
@@ -211,15 +212,15 @@ async fn sibling_plugins_have_isolated_manifest_capabilities_and_limits() {
 }
 
 #[tokio::test]
-async fn manifest_sha256_and_signature_verifier_enforce_integrity() {
+async fn manifest_blake3_and_signature_verifier_enforce_integrity() {
   let wasm_v1 = common::build_static_plugin_wasm(&encode_postcard(&RevTag { rev: 1 }).unwrap(), &[]);
   let wasm_v2 = common::build_static_plugin_wasm(&encode_postcard(&RevTag { rev: 2 }).unwrap(), &[]);
-  let hash_v1 = sha256_hex(&wasm_v1);
+  let hash_v1 = blake3_hash(&wasm_v1).to_hex();
   let wrong_hash = "0".repeat(64);
 
   let kp = cordis_integrity::MlDsa65Keypair::generate().unwrap();
   let other_kp = cordis_integrity::MlDsa65Keypair::generate().unwrap();
-  let base_manifest_v1 = WasmPluginManifest::new("signed-plugin").with_expected_sha256(hash_v1.to_uppercase());
+  let base_manifest_v1 = WasmPluginManifest::new("signed-plugin").with_expected_blake3(hash_v1.to_uppercase());
   let sig = cordis_package_wasm::sign_wasm_artifact(kp.secret_key(), &wasm_v1, Some("signed-plugin".to_owned()), Some(&base_manifest_v1)).unwrap();
   let manifest_v1 = base_manifest_v1.with_signature(sig);
 
@@ -233,7 +234,7 @@ async fn manifest_sha256_and_signature_verifier_enforce_integrity() {
     .map(|o| o.unwrap())
     .unwrap();
 
-  let bad_hash_manifest = WasmPluginManifest::new("signed-plugin").with_expected_sha256(wrong_hash);
+  let bad_hash_manifest = WasmPluginManifest::new("signed-plugin").with_expected_blake3(wrong_hash);
   assert!(matches!(
     loader
       .compile(
@@ -242,7 +243,7 @@ async fn manifest_sha256_and_signature_verifier_enforce_integrity() {
       )
       .await
       .map(|o| o.unwrap()),
-    Err(WasmHostError::IntegrityMismatch { .. })
+    Err(WasmHostError::DigestMismatch { .. })
   ));
 
   let rejecting_loader = WasmPluginLoader::with_defaults().unwrap().with_trusted_key(other_kp.public_key().clone());
@@ -277,7 +278,7 @@ async fn manifest_sha256_and_signature_verifier_enforce_integrity() {
       )
       .await
       .map(|o| o.unwrap()),
-    Err(WasmHostError::IntegrityMismatch { .. })
+    Err(WasmHostError::DigestMismatch { .. })
   ));
 
   let ctx = Context::new();
@@ -295,7 +296,7 @@ fn manifest_postcard_roundtrip_and_default_events_are_empty() {
     .with_allowed_events(["app:ready"])
     .with_allowed_provides(["custom:echo"])
     .with_fs_root("data/roundtrip")
-    .with_expected_sha256("a".repeat(64))
+    .with_expected_blake3("a".repeat(64))
     .with_limits(WasmManifestLimits { max_memory_bytes: Some(8 * 1024 * 1024), ..WasmManifestLimits::default() });
 
   let encoded = encode_postcard(&manifest).expect("postcard encode manifest");
