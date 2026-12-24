@@ -658,32 +658,182 @@ fn drop_template_value_iteratively(root: TemplateValue) {
 }
 
 fn assert_valid_json(input: &str) -> usize {
-  let mut de = serde_json::Deserializer::from_str(input);
-  de.disable_recursion_limit();
-  let val = <serde_json::Value as serde::Deserialize>::deserialize(&mut de).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
-  de.end().unwrap_or_else(|e| panic!("trailing JSON data: {e}"));
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  enum Container {
+    Array,
+    Object,
+  }
+  #[derive(Clone, Copy, PartialEq, Eq)]
+  enum Expect {
+    Value,
+    ArrayValueOrEnd,
+    ObjectKeyOrEnd,
+    ObjectColon,
+    AfterValue,
+  }
+  let bytes = input.as_bytes();
+  let mut i = 0usize;
+  let skip_ws = |i: &mut usize| {
+    while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r' | b'\n') {
+      *i += 1;
+    }
+  };
+  let scan_string = |i: &mut usize| {
+    assert_eq!(bytes.get(*i), Some(&b'"'), "expected JSON string at {i}");
+    *i += 1;
+    while *i < bytes.len() {
+      match bytes[*i] {
+        b'"' => {
+          *i += 1;
+          return;
+        }
+        b'\\' => {
+          *i += 1;
+          assert!(*i < bytes.len(), "unterminated JSON escape");
+          match bytes[*i] {
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => *i += 1,
+            b'u' => {
+              assert!(*i + 4 < bytes.len() && bytes[*i + 1..*i + 5].iter().all(u8::is_ascii_hexdigit), "invalid \\u escape");
+              *i += 5;
+            }
+            b => panic!("invalid JSON escape `\\{}`", b as char),
+          }
+        }
+        0x00..=0x1F => panic!("unescaped control byte in JSON string"),
+        _ => *i += 1,
+      }
+    }
+    panic!("unterminated JSON string");
+  };
+  let scan_number = |i: &mut usize| {
+    let start = *i;
+    if bytes.get(*i) == Some(&b'-') {
+      *i += 1;
+    }
+    match bytes.get(*i) {
+      Some(&b'0') => *i += 1,
+      Some(b'1'..=b'9') => {
+        while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+          *i += 1;
+        }
+      }
+      _ => panic!("invalid JSON number at {start}"),
+    }
+    if bytes.get(*i) == Some(&b'.') {
+      *i += 1;
+      assert!(bytes.get(*i).is_some_and(u8::is_ascii_digit), "invalid JSON fraction at {start}");
+      while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+        *i += 1;
+      }
+    }
+    if matches!(bytes.get(*i), Some(b'e' | b'E')) {
+      *i += 1;
+      if matches!(bytes.get(*i), Some(b'+' | b'-')) {
+        *i += 1;
+      }
+      assert!(bytes.get(*i).is_some_and(u8::is_ascii_digit), "invalid JSON exponent at {start}");
+      while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+        *i += 1;
+      }
+    }
+  };
+
+  let mut stack = Vec::new();
+  let mut expect = Expect::Value;
   let mut max_depth = 0usize;
-  let mut stack = vec![(&val, 0usize)];
-  while let Some((node, depth)) = stack.pop() {
-    match node {
-      serde_json::Value::Array(items) => {
-        let next = depth + 1;
-        max_depth = max_depth.max(next);
-        for item in items {
-          stack.push((item, next));
+  loop {
+    skip_ws(&mut i);
+    match expect {
+      Expect::Value | Expect::ArrayValueOrEnd => {
+        if expect == Expect::ArrayValueOrEnd && bytes.get(i) == Some(&b']') {
+          i += 1;
+          assert_eq!(stack.pop(), Some(Container::Array));
+          expect = Expect::AfterValue;
+          continue;
+        }
+        match bytes.get(i) {
+          Some(&b'[') => {
+            i += 1;
+            stack.push(Container::Array);
+            max_depth = max_depth.max(stack.len());
+            expect = Expect::ArrayValueOrEnd;
+          }
+          Some(&b'{') => {
+            i += 1;
+            stack.push(Container::Object);
+            max_depth = max_depth.max(stack.len());
+            expect = Expect::ObjectKeyOrEnd;
+          }
+          Some(&b'"') => {
+            scan_string(&mut i);
+            expect = Expect::AfterValue;
+          }
+          Some(b'-' | b'0'..=b'9') => {
+            scan_number(&mut i);
+            expect = Expect::AfterValue;
+          }
+          Some(&b't') if bytes[i..].starts_with(b"true") => {
+            i += 4;
+            expect = Expect::AfterValue;
+          }
+          Some(&b'f') if bytes[i..].starts_with(b"false") => {
+            i += 5;
+            expect = Expect::AfterValue;
+          }
+          Some(&b'n') if bytes[i..].starts_with(b"null") => {
+            i += 4;
+            expect = Expect::AfterValue;
+          }
+          _ => panic!("invalid JSON value at byte {i}"),
         }
       }
-      serde_json::Value::Object(map) => {
-        let next = depth + 1;
-        max_depth = max_depth.max(next);
-        for v in map.values() {
-          stack.push((v, next));
+      Expect::ObjectKeyOrEnd => {
+        if bytes.get(i) == Some(&b'}') {
+          i += 1;
+          assert_eq!(stack.pop(), Some(Container::Object));
+          expect = Expect::AfterValue;
+        } else {
+          scan_string(&mut i);
+          expect = Expect::ObjectColon;
         }
       }
-      _ => {}
+      Expect::ObjectColon => {
+        assert_eq!(bytes.get(i), Some(&b':'), "expected `:` at byte {i}");
+        i += 1;
+        expect = Expect::Value;
+      }
+      Expect::AfterValue => match stack.last().copied() {
+        None => {
+          assert_eq!(i, bytes.len(), "trailing JSON data at byte {i}");
+          return max_depth;
+        }
+        Some(Container::Array) => match bytes.get(i) {
+          Some(&b',') => {
+            i += 1;
+            expect = Expect::Value;
+          }
+          Some(&b']') => {
+            i += 1;
+            stack.pop();
+          }
+          _ => panic!("expected `,` or `]` at byte {i}"),
+        },
+        Some(Container::Object) => match bytes.get(i) {
+          Some(&b',') => {
+            i += 1;
+            skip_ws(&mut i);
+            scan_string(&mut i);
+            expect = Expect::ObjectColon;
+          }
+          Some(&b'}') => {
+            i += 1;
+            stack.pop();
+          }
+          _ => panic!("expected `,` or `}}` at byte {i}"),
+        },
+      },
     }
   }
-  max_depth
 }
 
 fn build_nested_list(depth: usize, leaf: TemplateValue) -> TemplateValue {
@@ -2288,4 +2438,46 @@ fn error_redaction_returns_static_labels_without_payload_leakage_while_preservin
   let cancelled_err = render("<p>{x}</p>", &props([("x", TemplateValue::Int(1))]), &cancelled_ctx).unwrap_err();
   assert_eq!(cancelled_err.redacted_message(), "template eval error: cancelled");
   assert!(cancelled_err.to_string().contains("evaluation cancelled"));
+}
+
+#[tokio::test]
+async fn explicit_default_slot_merges_with_unslotted_content_in_document_order() {
+  let ctx = ctx_with_components([
+    ("Card", "<article><header><slot name=\"hdr\">no-hdr</slot></header><main><slot>fallback</slot></main></article>"),
+    ("Badge", "<em>[{label}]</em>"),
+    ("Forward", "<Card><slot slot=\"default\">fwd-fb</slot><p>after-fwd</p></Card>"),
+  ]);
+  let p = props([("name", TemplateValue::from("Ada"))]);
+
+  // 1. Explicit `slot="default"` before, after, and interleaved with unslotted HTML content.
+  let before = compile("<Card><p slot=\"default\" class=\"a\">First</p><span>Second</span></Card>");
+  assert_eq!(render_all_modes(&before, &p, &ctx).await, "<article><header>no-hdr</header><main><p class=\"a\">First</p><span>Second</span></main></article>");
+
+  let after = compile("<Card><span>First</span><p slot=\"default\" class=\"b\">Second</p></Card>");
+  assert_eq!(render_all_modes(&after, &p, &ctx).await, "<article><header>no-hdr</header><main><span>First</span><p class=\"b\">Second</p></main></article>");
+
+  let interleaved = compile(
+    "<Card><h1 slot=\"hdr\">Title</h1>Start<p slot=\"default\">Mid1</p>-<template slot=\"default\"><b>{name}</b></template>-<Badge slot=\"default\" label=\"ok\" />-<style slot=\"default\">.x > .y { color: red; }</style>End</Card>",
+  );
+  assert_eq!(
+    render_all_modes(&interleaved, &p, &ctx).await,
+    "<article><header><h1>Title</h1></header><main>Start<p>Mid1</p>-<b>Ada</b>-<em>[ok]</em>-<style>.x > .y { color: red; }</style>End</main></article>"
+  );
+
+  // 2. `<template slot="default">`, nested component calls, raw-text elements, and HTML elements alone.
+  let html_alone = compile("<Card><div slot=\"default\" data-id=\"1\">OnlyHtml</div></Card>");
+  assert_eq!(render_all_modes(&html_alone, &p, &ctx).await, "<article><header>no-hdr</header><main><div data-id=\"1\">OnlyHtml</div></main></article>");
+
+  let tpl_alone = compile("<Card><template slot=\"default\"><span>OnlyTpl-{name}</span></template></Card>");
+  assert_eq!(render_all_modes(&tpl_alone, &p, &ctx).await, "<article><header>no-hdr</header><main><span>OnlyTpl-Ada</span></main></article>");
+
+  let comp_alone = compile("<Card><Badge slot=\"default\" label=\"solo\" /></Card>");
+  assert_eq!(render_all_modes(&comp_alone, &p, &ctx).await, "<article><header>no-hdr</header><main><em>[solo]</em></main></article>");
+
+  let raw_alone = compile("<Card><script slot=\"default\" defer>const ok = 1 < 2;</script><textarea slot=\"default\" rows=\"2\">a < b</textarea></Card>");
+  assert_eq!(render_all_modes(&raw_alone, &p, &ctx).await, "<article><header>no-hdr</header><main><script defer>const ok = 1 < 2;</script><textarea rows=\"2\">a < b</textarea></main></article>");
+
+  // 3. `<slot slot="default">` forwarding preserves sibling unslotted content in order.
+  let forwarded = compile("<Forward><b>Passed</b></Forward>");
+  assert_eq!(render_all_modes(&forwarded, &p, &ctx).await, "<article><header>no-hdr</header><main><b>Passed</b><p>after-fwd</p></main></article>");
 }
