@@ -10,7 +10,7 @@ use std::fmt::{self, Write as _};
 use std::path::{Component as PathComp, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 
 use arc_swap::ArcSwap;
@@ -2782,102 +2782,120 @@ impl ResolvedGraph {
 }
 
 type ResolvedNode = (TemplateId, Arc<Path>, Arc<AtomicBool>, Arc<CompiledTemplate>);
-type ScopedNsMap = HashMap<Arc<Path>, (ChainKey, Arc<ResolvedEntry>)>;
 
 struct ResolvedEntry {
   tpl: Arc<CompiledTemplate>,
   graph: ResolvedGraph,
 }
 
-struct ResolvedState {
+#[derive(Clone, Default)]
+struct ResolvedSnapshot {
   all: Option<Arc<ResolvedGraph>>,
   unscoped: HashMap<Arc<Path>, Arc<ResolvedEntry>>,
-  scoped: HashMap<Arc<Path>, ScopedNsMap>,
+  scoped: HashMap<Arc<Path>, HashMap<Arc<Path>, Arc<ResolvedEntry>>>,
+}
+
+struct ResolvedWriter {
+  snap: ResolvedSnapshot,
+  scoped_keys: HashMap<Arc<Path>, HashMap<Arc<Path>, ChainKey>>,
   scoped_order: Chain<(Arc<Path>, Arc<Path>)>,
   max_scoped: usize,
 }
-impl Default for ResolvedState {
+impl Default for ResolvedWriter {
   fn default() -> Self {
-    Self { all: None, unscoped: HashMap::new(), scoped: HashMap::new(), scoped_order: Chain::new(), max_scoped: DEFAULT_MAX_SCOPED_PER_SHARD }
+    Self { snap: ResolvedSnapshot::default(), scoped_keys: HashMap::new(), scoped_order: Chain::new(), max_scoped: DEFAULT_MAX_SCOPED_PER_SHARD }
   }
 }
-impl ResolvedState {
-  fn evict_scoped_to(&mut self, cap: usize) {
+impl ResolvedWriter {
+  fn evict_scoped_to(&mut self, cap: usize) -> bool {
+    let mut evicted = false;
     while self.scoped_order.len() > cap {
       let Some((old_path, old_ns)) = self.scoped_order.pop_front() else { break };
-      if let Some(inner) = self.scoped.get_mut(&old_path) {
+      evicted = true;
+      if let Some(inner) = self.scoped_keys.get_mut(&old_path) {
         inner.remove(&old_ns);
         if inner.is_empty() {
-          self.scoped.remove(&old_path);
+          self.scoped_keys.remove(&old_path);
+        }
+      }
+      if let Some(inner) = self.snap.scoped.get_mut(&old_path) {
+        inner.remove(&old_ns);
+        if inner.is_empty() {
+          self.snap.scoped.remove(&old_path);
         }
       }
     }
+    evicted
   }
 }
 
 struct ResolvedCache {
   version: AtomicU64,
   eviction_epoch: AtomicU64,
-  state: RwLock<ResolvedState>,
+  snapshot: ArcSwap<ResolvedSnapshot>,
+  writer: Mutex<ResolvedWriter>,
 }
 impl Default for ResolvedCache {
   fn default() -> Self {
-    Self { version: AtomicU64::new(0), eviction_epoch: AtomicU64::new(1), state: RwLock::new(ResolvedState::default()) }
+    Self { version: AtomicU64::new(0), eviction_epoch: AtomicU64::new(1), snapshot: ArcSwap::from_pointee(ResolvedSnapshot::default()), writer: Mutex::new(ResolvedWriter::default()) }
   }
 }
 impl ResolvedCache {
   fn set_max_scoped(&self, cap: usize) {
     let cap = cap.max(1);
-    let mut g = lock::write(&self.state);
+    let mut g = lock::lock(&self.writer);
     g.max_scoped = cap;
-    g.evict_scoped_to(cap);
+    if g.evict_scoped_to(cap) {
+      self.snapshot.store(Arc::new(g.snap.clone()));
+    }
   }
   fn get_all(&self) -> Option<Arc<ResolvedGraph>> {
     let ver = self.version.load(AtomicOrdering::Acquire);
-    lock::read(&self.state).all.as_ref().filter(|g| g.cache_version == ver).cloned()
+    self.snapshot.load().all.as_ref().filter(|g| g.cache_version == ver).cloned()
   }
   fn store_all(&self, graph: Arc<ResolvedGraph>) {
-    let mut g = lock::write(&self.state);
+    let mut g = lock::lock(&self.writer);
     if self.version.load(AtomicOrdering::Acquire) == graph.cache_version {
-      g.all = Some(graph);
+      g.snap.all = Some(graph);
+      self.snapshot.store(Arc::new(g.snap.clone()));
     }
   }
   fn get(&self, norm_path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
-    let entry = {
-      let g = lock::read(&self.state);
-      let hit = match namespace {
-        None => g.unscoped.get(norm_path),
-        Some(ns) => g.scoped.get(norm_path).and_then(|m| m.get(ns)).map(|(_, e)| e),
-      };
-      Arc::clone(hit?)
+    let snap = self.snapshot.load();
+    let hit = match namespace {
+      None => snap.unscoped.get(norm_path),
+      Some(ns) => snap.scoped.get(norm_path).and_then(|m| m.get(ns)),
     };
+    let entry = Arc::clone(hit?);
     entry.graph.touch(&self.eviction_epoch);
     Some(entry)
   }
   fn insert_if_version(&self, norm_path: Arc<Path>, namespace: Option<&Path>, entry: Arc<ResolvedEntry>, expected_version: u64) {
-    let mut g = lock::write(&self.state);
+    let mut g = lock::lock(&self.writer);
     if self.version.load(AtomicOrdering::Acquire) != expected_version {
       return;
     }
     match namespace {
       None => {
-        g.unscoped.insert(norm_path, entry);
+        g.snap.unscoped.insert(norm_path, entry);
       }
       Some(ns) => {
         let cap = g.max_scoped.max(1);
-        if let Some(existing_idx) = g.scoped.get_mut(&norm_path).and_then(|m| m.get_mut(ns)).map(|(idx, slot)| {
-          *slot = Arc::clone(&entry);
-          *idx
-        }) {
-          g.scoped_order.move_to_back(existing_idx);
+        if let Some(&existing_key) = g.scoped_keys.get(&norm_path).and_then(|m| m.get(ns)) {
+          g.scoped_order.move_to_back(existing_key);
+          if let Some(slot) = g.snap.scoped.get_mut(&norm_path).and_then(|m| m.get_mut(ns)) {
+            *slot = entry;
+          }
         } else {
           let ns_arc: Arc<Path> = Arc::from(ns);
-          let idx = g.scoped_order.push_back((Arc::clone(&norm_path), Arc::clone(&ns_arc)));
-          g.scoped.entry(norm_path).or_default().insert(ns_arc, (idx, entry));
+          let key = g.scoped_order.push_back((Arc::clone(&norm_path), Arc::clone(&ns_arc)));
+          g.scoped_keys.entry(Arc::clone(&norm_path)).or_default().insert(Arc::clone(&ns_arc), key);
+          g.snap.scoped.entry(norm_path).or_default().insert(ns_arc, entry);
           g.evict_scoped_to(cap);
         }
       }
     }
+    self.snapshot.store(Arc::new(g.snap.clone()));
   }
   fn invalidate_paths<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) {
     let mut it = paths.into_iter().peekable();
@@ -2885,16 +2903,21 @@ impl ResolvedCache {
       return;
     }
     self.version.fetch_add(1, AtomicOrdering::AcqRel);
-    let mut g = lock::write(&self.state);
+    let mut g = lock::lock(&self.writer);
+    let mut changed = g.snap.all.take().is_some();
     for path in it {
-      g.unscoped.remove(path);
-      if let Some(removed) = g.scoped.remove(path) {
-        for (_, (idx, _)) in removed {
-          g.scoped_order.remove(idx);
+      changed |= g.snap.unscoped.remove(path).is_some();
+      g.snap.scoped.remove(path);
+      if let Some(removed) = g.scoped_keys.remove(path) {
+        changed = true;
+        for (_, key) in removed {
+          g.scoped_order.remove(key);
         }
       }
     }
-    g.all = None;
+    if changed {
+      self.snapshot.store(Arc::new(g.snap.clone()));
+    }
   }
 }
 
@@ -3061,7 +3084,7 @@ impl TemplateCache {
     self.max_artifacts
   }
   pub fn scoped_resolved_max_shard_len(&self) -> usize {
-    lock::read(&self.resolved.state).scoped_order.len()
+    lock::lock(&self.resolved.writer).scoped_order.len()
   }
   pub fn entry_count(&self) -> usize {
     self.entries.len()
