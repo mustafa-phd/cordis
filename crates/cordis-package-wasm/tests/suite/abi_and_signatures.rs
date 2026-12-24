@@ -28,7 +28,9 @@ fn decode_postcard_accepts_exact_and_unit_payloads_and_rejects_trailing_bytes() 
 
 #[test]
 fn detects_all_forbidden_native_extensions() {
+  assert_eq!(cordis_package_wasm::FORBIDDEN_NATIVE_EXTENSIONS, FORBIDDEN_NATIVE_EXTENSIONS);
   for ext in FORBIDDEN_NATIVE_EXTENSIONS {
+    assert!(ext.starts_with('.'), "expected canonical dotted extension, got {ext}");
     let p = format!("/plugins/bad{ext}");
     assert!(is_forbidden_native_extension(&p));
     assert_eq!(find_forbidden_native_extension(&p), Some(*ext));
