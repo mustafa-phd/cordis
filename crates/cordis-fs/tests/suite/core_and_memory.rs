@@ -1556,7 +1556,7 @@ mod glob_walk {
     };
     let (dir_small, dir_filter) = (build_dir(10), build_dir(800));
     assert!(!dir_filter("excluded", true) && !dir_filter("excluded/sub", true) && dir_filter("excluded2", true));
-    assert!(dir_filter("other_0500", true) && dir_filter("other_0500/nested", true) && !dir_filter("other_05002", false) || dir_filter("other_05002", true));
+    assert!(dir_filter("other_0500", true) && dir_filter("other_0500/nested", true) && dir_filter("other_05002", true));
 
     let iters = 2_000u32;
     let bench = |f: &FilterPredicate, path: &str, dir: bool, exp: bool| {
