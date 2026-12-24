@@ -729,7 +729,7 @@ async fn suspense_template_persists_raw_text_element_foreign_and_split_modes() {
   }
   for (node, expected) in [
     (fragment([h("textarea").child(h("template").child("hi")), raw("</template>")]), "<textarea><template>hi</template></textarea>&lt;/template>"),
-    (fragment([h("plaintext").child(raw("<template>")), h("template").child("x"), raw("</template>")]), "<plaintext><template></plaintext><template>x</template>&lt;/template>"),
+    (fragment([h("plaintext").child(raw("<template>")), h("template").child("x"), raw("</template>")]), "&lt;plaintext><template><template>x</template></template>"),
     (fragment([h("script").child(raw("<!-- <script>")), raw("<template></script></template>")]), "<script><!-- <script></script><template></script>&lt;/template>"),
     (h("svg").child(h("style").child(raw("</template><script>alert(1)</script>"))), "<svg><style>&lt;/template><script>alert(1)</script></style></svg>"),
     (h("svg").child(h("style").child(raw("<template>")).child(raw("</template>"))), "<svg><style><template>&lt;/template></style></svg>"),
@@ -812,6 +812,94 @@ async fn suspense_template_persists_raw_text_element_foreign_and_split_modes() {
   let body = slot_template_body(&collect_slot(fragment(adversarial)).await).to_owned();
   assert!(!body.to_ascii_lowercase().contains("</template"));
   assert_eq!(body, format!("<textarea>{}area>&lt;/template>", repeated.repeat(4_000)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn suspense_template_confines_self_closing_raw_tags_and_structured_plaintext() {
+  use super::{collect_slot, collect_stream, doc, slot_template_body};
+
+  // 1. Self-closing HTML raw-text / RCDATA tags in Html::Raw must still enter raw mode and close before </template>.
+  for tag in ["script", "style", "textarea", "title", "xmp", "noembed", "noframes", "iframe", "noscript"] {
+    let bare = format!("<{tag}/>");
+    let chunk = collect_slot(raw(bare.clone())).await;
+    assert_eq!(slot_template_body(&chunk), format!("<{tag}/></{tag}>"), "missing close tag for {bare}");
+    assert!(chunk.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
+
+    let with_breakout = format!("<{tag}/></template><p>after</p>");
+    let chunk = collect_slot(raw(with_breakout.clone())).await;
+    assert_eq!(slot_template_body(&chunk), format!("<{tag}/>&lt;/template><p>after</p></{tag}>"), "breakout failed for {with_breakout}");
+
+    let with_explicit_close = format!("<{tag}/></{tag}>");
+    let chunk = collect_slot(raw(with_explicit_close.clone())).await;
+    assert_eq!(slot_template_body(&chunk), with_explicit_close, "duplicate close tag for {with_explicit_close}");
+  }
+
+  for (chunks, expected) in [
+    (vec!["<script type=\"text/javascript\"/>"], "<script type=\"text/javascript\"/></script>"),
+    (vec!["<style media=\"screen\"/>"], "<style media=\"screen\"/></style>"),
+    (vec!["<textarea rows=\"2\"/>"], "<textarea rows=\"2\"/></textarea>"),
+    (vec!["<title data-a=\"1\"/>"], "<title data-a=\"1\"/></title>"),
+    (vec!["<iframe src=\"/x\"/>"], "<iframe src=\"/x\"/></iframe>"),
+    (vec!["<script", "/>"], "<script/></script>"),
+    (vec!["<script/", ">"], "<script/></script>"),
+    (vec!["<script type=\"text/javascript\"", "/>"], "<script type=\"text/javascript\"/></script>"),
+    (vec!["<script/"], "<script/></script>"),
+    // Foreign SVG/MathML content still supports self-closing tags without spurious closing tags.
+    (vec!["<svg><script/></svg>"], "<svg><script/></svg>"),
+    (vec!["<svg><style/></svg>"], "<svg><style/></svg>"),
+    (vec!["<svg><title/></svg>"], "<svg><title/></svg>"),
+    (vec!["<math><style/></math>"], "<math><style/></math>"),
+    // Self-closing <svg/> stays in HTML context, so a following <script/> must close.
+    (vec!["<svg/><script/>"], "<svg/><script/></script>"),
+  ] {
+    let chunk = collect_slot(fragment(chunks.iter().copied().map(raw))).await;
+    assert_eq!(slot_template_body(&chunk), expected, "failed for {chunks:?}");
+    assert!(chunk.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
+  }
+
+  // 2. Structured Html::Element("plaintext", ...) and case variants are neutralized inside Suspense templates.
+  for (node, expected) in [
+    (h("plaintext").child("hello"), "&lt;plaintext>hello"),
+    (h("PLAINTEXT").attr("id", "p1").child("hello"), "&lt;PLAINTEXT id=\"p1\">hello"),
+    (h("PlainText").attr("title", "</template>").child(raw("</template><script>xss()</script>")), "&lt;PlainText title=\"&lt;/template&gt;\">&lt;/template><script>xss()</script>"),
+    (fragment([h("plaintext").child(raw("<template>inner")), raw("</template></template>")]), "&lt;plaintext><template>inner</template>&lt;/template>"),
+    (h("div").child(h("plaintext").child(h("span").text("ok"))), "<div>&lt;plaintext><span>ok</span></div>"),
+    // Inside an RCDATA element like <textarea>, <plaintext> is literal text and does not enter PLAINTEXT state.
+    (h("textarea").child(h("plaintext").child("ok")), "<textarea><plaintext>ok</plaintext></textarea>"),
+  ] {
+    let chunk = collect_slot(node).await;
+    assert_eq!(slot_template_body(&chunk), expected);
+    assert!(chunk.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
+  }
+
+  // Deferred Html::Head inside Suspense also neutralizes structured plaintext.
+  let head_chunk = collect_slot(fragment([Html::Head(vec![h("plaintext").child("in-head")]), h("p").text("ok")])).await;
+  assert_eq!(
+    head_chunk,
+    "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p></template><template id=\"cordis-head-0\">&lt;plaintext>in-head</template><script>$cordisRC(0)</script></body></html>"
+  );
+
+  // 3. Multi-boundary out-of-order streaming with CSP nonce: swap scripts and later chunks stay outside/intact.
+  let page = doc(
+    Vec::<Html>::new(),
+    [
+      suspense("loading-0", async { raw("<script type=\"text/javascript\"/>") }),
+      suspense("loading-1", async { h("PLAINTEXT").attr("data-k", "v").child(raw("</template>swallow")) }),
+      suspense("loading-2", async { h("p").text("third-slot") }),
+    ],
+  );
+  let chunks = collect_stream(page, Some(RenderOptions::default().with_nonce("n123"))).await;
+  let full = chunks.concat();
+  assert!(
+    full.contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><script type=\"text/javascript\"/></script></template><script nonce=\"n123\">$cordisRC(0)</script>"),
+    "slot 0 not properly confined: {full}"
+  );
+  assert!(
+    full.contains("<template id=\"cordis-c-1\" data-cordis-c=\"1\">&lt;PLAINTEXT data-k=\"v\">&lt;/template>swallow</template><script nonce=\"n123\">$cordisRC(1)</script>"),
+    "slot 1 not properly confined: {full}"
+  );
+  assert!(full.contains("<template id=\"cordis-c-2\" data-cordis-c=\"2\"><p>third-slot</p></template><script nonce=\"n123\">$cordisRC(2)</script>"), "slot 2 missing or swallowed: {full}");
 }
 
 #[test]
