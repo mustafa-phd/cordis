@@ -62,6 +62,8 @@ mod hash_core {
     VerificationFailed,
     RevokedKey(Blake3Hash),
     UntrustedKey(Blake3Hash),
+    NotYetValid { key_id: Blake3Hash, not_before: u64, now: u64 },
+    Expired { key_id: Blake3Hash, expires_at: u64, now: u64 },
     Serialization(String),
     SequenceMismatch { index: usize, expected: u64, actual: u64 },
     BrokenLink { index: usize, expected: Blake3Hash, actual: Blake3Hash },
@@ -80,6 +82,8 @@ mod hash_core {
     Self::VerificationFailed => f.write_str("ML-DSA-65 signature verification failed"),
     Self::RevokedKey(id) => write!(f, "ML-DSA-65 key {id} is revoked"),
     Self::UntrustedKey(id) => write!(f, "ML-DSA-65 key {id} is not trusted"),
+    Self::NotYetValid { key_id, not_before, now } => write!(f, "ML-DSA-65 key {key_id} is not yet valid: not_before {not_before}, now {now}"),
+    Self::Expired { key_id, expires_at, now } => write!(f, "ML-DSA-65 key {key_id} is expired: expires_at {expires_at}, now {now}"),
     Self::Serialization(m) => write!(f, "integrity postcard serialization error: {m}"),
     Self::SequenceMismatch { index, expected, actual } => write!(f, "ledger sequence mismatch at entry {index}: expected {expected}, got {actual}"),
     Self::BrokenLink { index, expected, actual } => write!(f, "broken ledger hash link at entry {index}: expected prev_hash {expected}, got {actual}"),
@@ -1211,10 +1215,27 @@ pub mod pqc {
     }
   }
 
-  /// O(1) ML-DSA-65 trust store with permanent revocation tracking and canonical sorted serde.
+  fn validate_window(id: &Blake3Hash, not_before: Option<u64>, expires_at: Option<u64>) -> Result<(), IntegrityError> {
+    if let (Some(nb), Some(exp)) = (not_before, expires_at)
+      && nb > exp
+    {
+      return Err(IntegrityError::InvalidKey(format!("inverted validity window for ML-DSA-65 key {id}: not_before {nb} > expires_at {exp}")));
+    }
+    Ok(())
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  struct TrustStoreEntry {
+    key: MlDsa65PublicKey,
+    not_before: Option<u64>,
+    expires_at: Option<u64>,
+  }
+
+  /// O(1) ML-DSA-65 trust store with permanent revocation tracking, optional key validity windows,
+  /// and canonical sorted serde.
   #[derive(Debug, Clone, Default, PartialEq, Eq)]
   pub struct TrustStore {
-    keys: HashMap<Blake3Hash, MlDsa65PublicKey>,
+    keys: HashMap<Blake3Hash, TrustStoreEntry>,
     revoked: HashSet<Blake3Hash>,
   }
 
@@ -1232,17 +1253,40 @@ pub mod pqc {
       self
     }
     pub fn remove(&mut self, id: &Blake3Hash) -> Option<MlDsa65PublicKey> {
-      self.keys.remove(id)
+      self.keys.remove(id).map(|entry| entry.key)
     }
     pub fn revoke(&mut self, id: Blake3Hash) -> bool {
       self.keys.remove(&id);
       self.revoked.insert(id)
     }
     pub fn get(&self, id: &Blake3Hash) -> Option<&MlDsa65PublicKey> {
-      (!self.revoked.contains(id)).then(|| self.keys.get(id)).flatten()
+      (!self.revoked.contains(id)).then(|| self.keys.get(id).map(|entry| &entry.key)).flatten()
     }
+    /// Resolves a trusted key by ID using O(1) revocation and membership checks only.
+    ///
+    /// This method does **not** evaluate key validity windows (`not_before` / `expires_at`).
+    /// Use [`Self::resolve_key_at`] when time-bounded validity enforcement is required.
     pub fn resolve_key(&self, id: &Blake3Hash) -> Result<&MlDsa65PublicKey, IntegrityError> {
       if self.is_revoked(id) { Err(IntegrityError::RevokedKey(*id)) } else { self.get(id).ok_or(IntegrityError::UntrustedKey(*id)) }
+    }
+    /// Resolves a trusted key by ID in O(1), enforcing revocation status and inclusive
+    /// `[not_before, expires_at]` UNIX-second validity bounds at `now_unix_secs`.
+    pub fn resolve_key_at(&self, id: &Blake3Hash, now_unix_secs: u64) -> Result<&MlDsa65PublicKey, IntegrityError> {
+      if self.is_revoked(id) {
+        return Err(IntegrityError::RevokedKey(*id));
+      }
+      let entry = self.keys.get(id).ok_or(IntegrityError::UntrustedKey(*id))?;
+      if let Some(not_before) = entry.not_before
+        && now_unix_secs < not_before
+      {
+        return Err(IntegrityError::NotYetValid { key_id: *id, not_before, now: now_unix_secs });
+      }
+      if let Some(expires_at) = entry.expires_at
+        && now_unix_secs > expires_at
+      {
+        return Err(IntegrityError::Expired { key_id: *id, expires_at, now: now_unix_secs });
+      }
+      Ok(&entry.key)
     }
     pub fn contains(&self, id: &Blake3Hash) -> bool {
       !self.revoked.contains(id) && self.keys.contains_key(id)
@@ -1270,14 +1314,19 @@ pub mod pqc {
     }
 
     pub fn insert(&mut self, pk: MlDsa65PublicKey) -> Result<Blake3Hash, IntegrityError> {
+      self.insert_with_window(pk, None, None)
+    }
+
+    pub fn insert_with_window(&mut self, pk: MlDsa65PublicKey, not_before: Option<u64>, expires_at: Option<u64>) -> Result<Blake3Hash, IntegrityError> {
       let id = pk.key_id();
       if self.revoked.contains(&id) {
         return Err(IntegrityError::InvalidKey(format!("cannot insert revoked ML-DSA-65 key {id}")));
       }
+      validate_window(&id, not_before, expires_at)?;
       if !self.keys.contains_key(&id) && self.keys.len() >= Self::DEFAULT_MAX_TRUST_STORE_KEYS {
         return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: Self::DEFAULT_MAX_TRUST_STORE_KEYS, actual: self.keys.len().saturating_add(1) });
       }
-      self.keys.insert(id, pk);
+      self.keys.insert(id, TrustStoreEntry { key: pk, not_before, expires_at });
       Ok(id)
     }
 
@@ -1297,9 +1346,9 @@ pub mod pqc {
         self.keys.remove(&id);
         self.revoked.insert(id);
       }
-      for (id, pk) in other.keys {
+      for (id, entry) in other.keys {
         if !self.revoked.contains(&id) {
-          self.keys.insert(id, pk);
+          self.keys.insert(id, entry);
         }
       }
       Ok(())
@@ -1309,11 +1358,32 @@ pub mod pqc {
       for id in other.revoked {
         self.revoke(id);
       }
-      for (id, pk) in other.keys {
+      for (id, entry) in other.keys {
         if !self.revoked.contains(&id) {
-          let _ = self.insert(pk);
+          let _ = self.insert_with_window(entry.key, entry.not_before, entry.expires_at);
         }
       }
+    }
+
+    fn from_wire(wire_keys: Vec<MlDsa65PublicKey>, wire_revoked: Vec<Blake3Hash>, wire_windows: Option<Vec<(Option<u64>, Option<u64>)>>) -> Result<Self, IntegrityError> {
+      let windows = match wire_windows {
+        Some(w) if w.len() == wire_keys.len() => Some(w),
+        Some(w) => {
+          return Err(IntegrityError::Serialization(format!("trust store validity windows count ({}) does not match key count ({})", w.len(), wire_keys.len())));
+        }
+        None => None,
+      };
+      let revoked: HashSet<_> = wire_revoked.into_iter().collect();
+      let mut keys = HashMap::with_capacity(wire_keys.len());
+      for (idx, key) in wire_keys.into_iter().enumerate() {
+        let (not_before, expires_at) = windows.as_ref().map_or((None, None), |w| w[idx]);
+        let id = key.key_id();
+        validate_window(&id, not_before, expires_at)?;
+        if !revoked.contains(&id) {
+          keys.insert(id, TrustStoreEntry { key, not_before, expires_at });
+        }
+      }
+      Ok(Self { keys, revoked })
     }
 
     pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
@@ -1330,13 +1400,15 @@ pub mod pqc {
       Ok(bytes)
     }
 
-    /// Decodes a full `TrustStore` bundle (with revocations), a single postcard-encoded `MlDsa65PublicKey`, or raw `ML_DSA_65_PUBLIC_KEY_LEN` bytes.
+    /// Decodes a full `TrustStore` bundle (windowed 3-tuple `(keys, revoked, windows)` or legacy
+    /// 2-tuple `(keys, revoked)`), a single postcard-encoded `MlDsa65PublicKey`, or raw
+    /// `ML_DSA_65_PUBLIC_KEY_LEN` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
       if bytes.len() > DEFAULT_MAX_POSTCARD_BYTES {
         return Err(IntegrityError::LimitExceeded { kind: "trust store bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: bytes.len() });
       }
       let err = Cell::new(None);
-      match decode_postcard_seed_with_limits(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, TrustStoreWireSeed(&err)) {
+      match decode_postcard_seed_with_limits(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, TrustStoreWireSeed { err: &err, allow_legacy_eof: false }) {
         Ok(store) => Ok(store),
         Err(decode_err) => {
           if matches!(decode_err, PostcardDecodeError::PayloadTooLarge { .. } | PostcardDecodeError::DepthExceeded { .. }) {
@@ -1345,8 +1417,20 @@ pub mod pqc {
           if let Ok(pk) = decode_postcard::<MlDsa65PublicKey>(bytes) {
             return Ok(Self::new().with_key(pk));
           }
-          if let Some(limit_err) = err.take() {
-            return Err(limit_err);
+          if let Some(seed_err) = err.take() {
+            return Err(seed_err);
+          }
+          let legacy_err = Cell::new(None);
+          match decode_postcard_seed_with_limits(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, LegacyTrustStoreWireSeed(&legacy_err)) {
+            Ok(store) => return Ok(store),
+            Err(legacy_decode_err) => {
+              if matches!(legacy_decode_err, PostcardDecodeError::PayloadTooLarge { .. } | PostcardDecodeError::DepthExceeded { .. }) {
+                return Err(map_decode_err(legacy_decode_err, "trust store bytes", "trust store"));
+              }
+              if let Some(limit_err) = legacy_err.take() {
+                return Err(limit_err);
+              }
+            }
           }
           if let Ok(pk) = MlDsa65PublicKey::try_from_slice(bytes) {
             return Ok(Self::new().with_key(pk));
@@ -1357,16 +1441,30 @@ pub mod pqc {
     }
 
     pub fn digest(&self, domain: &[u8]) -> Blake3Hash {
-      let (mut active, mut revoked): (Vec<_>, Vec<_>) = (self.keys.keys().copied().collect(), self.revoked.iter().copied().collect());
-      active.sort_unstable();
+      let mut active: Vec<(Blake3Hash, Option<u64>, Option<u64>)> = self.keys.iter().map(|(&id, entry)| (id, entry.not_before, entry.expires_at)).collect();
+      active.sort_unstable_by_key(|(id, _, _)| *id);
+      let mut revoked: Vec<Blake3Hash> = self.revoked.iter().copied().collect();
       revoked.sort_unstable();
       let mut h = Blake3Hasher::new();
       h.update(domain);
-      for list in [&active, &revoked] {
-        h.update(&(list.len() as u64).to_le_bytes());
-        for id in list {
-          h.update(id.as_bytes());
+      h.update(&(active.len() as u64).to_le_bytes());
+      for (id, not_before, expires_at) in &active {
+        h.update(id.as_bytes());
+        for bound in [not_before, expires_at] {
+          match bound {
+            Some(ts) => {
+              h.update(&[1u8]);
+              h.update(&ts.to_le_bytes());
+            }
+            None => {
+              h.update(&[0u8]);
+            }
+          }
         }
+      }
+      h.update(&(revoked.len() as u64).to_le_bytes());
+      for id in &revoked {
+        h.update(id.as_bytes());
       }
       h.finalize()
     }
@@ -1583,42 +1681,103 @@ pub mod pqc {
     }
   }
 
-  struct TrustStoreWireSeed<'a>(&'a Cell<Option<IntegrityError>>);
+  struct TrackedBoundedSeqSeed<'a, T> {
+    inner: BoundedSeqSeed<'a, T>,
+    started: &'a Cell<bool>,
+  }
+  impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for TrackedBoundedSeqSeed<'_, T> {
+    type Value = Vec<T>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+      d.deserialize_seq(self)
+    }
+  }
+  impl<'de, T: Deserialize<'de>> Visitor<'de> for TrackedBoundedSeqSeed<'_, T> {
+    type Value = Vec<T>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      self.inner.expecting(f)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+      self.started.set(true);
+      self.inner.visit_seq(seq)
+    }
+  }
+
+  struct TrustStoreWireSeed<'a> {
+    err: &'a Cell<Option<IntegrityError>>,
+    allow_legacy_eof: bool,
+  }
   impl<'de> DeserializeSeed<'de> for TrustStoreWireSeed<'_> {
     type Value = TrustStore;
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-      d.deserialize_tuple(2, self)
+      d.deserialize_tuple(3, self)
     }
   }
   impl<'de> Visitor<'de> for TrustStoreWireSeed<'_> {
     type Value = TrustStore;
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      f.write_str("TrustStore wire tuple (keys, revoked)")
+      f.write_str("TrustStore wire tuple (keys, revoked, windows)")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+      let keys_seed = BoundedSeqSeed::<MlDsa65PublicKey> { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: self.err, _m: PhantomData };
+      let revoked_seed = BoundedSeqSeed::<Blake3Hash> { max: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, kind: "trust store revocations", err: self.err, _m: PhantomData };
+      let wire_keys = seq.next_element_seed(keys_seed)?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
+      let wire_revoked = seq.next_element_seed(revoked_seed)?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
+      let windows_started = Cell::new(false);
+      let windows_seed = TrackedBoundedSeqSeed {
+        inner: BoundedSeqSeed::<(Option<u64>, Option<u64>)> { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: self.err, _m: PhantomData },
+        started: &windows_started,
+      };
+      let wire_windows = match seq.next_element_seed(windows_seed) {
+        Ok(Some(w)) => Some(w),
+        Ok(None) if self.allow_legacy_eof => None,
+        Ok(None) => return Err(de::Error::invalid_length(2, &self)),
+        Err(_) if self.allow_legacy_eof && !windows_started.get() => None,
+        Err(e) => return Err(e),
+      };
+      TrustStore::from_wire(wire_keys, wire_revoked, wire_windows).map_err(|e| {
+        let msg = e.to_string();
+        self.err.set(Some(e));
+        de::Error::custom(msg)
+      })
+    }
+  }
+
+  struct LegacyTrustStoreWireSeed<'a>(&'a Cell<Option<IntegrityError>>);
+  impl<'de> DeserializeSeed<'de> for LegacyTrustStoreWireSeed<'_> {
+    type Value = TrustStore;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+      d.deserialize_tuple(2, self)
+    }
+  }
+  impl<'de> Visitor<'de> for LegacyTrustStoreWireSeed<'_> {
+    type Value = TrustStore;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str("legacy TrustStore wire tuple (keys, revoked)")
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
       let keys_seed = BoundedSeqSeed::<MlDsa65PublicKey> { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: self.0, _m: PhantomData };
       let revoked_seed = BoundedSeqSeed::<Blake3Hash> { max: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, kind: "trust store revocations", err: self.0, _m: PhantomData };
       let wire_keys = seq.next_element_seed(keys_seed)?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
       let wire_revoked = seq.next_element_seed(revoked_seed)?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
-      let revoked: HashSet<_> = wire_revoked.into_iter().collect();
-      let keys = wire_keys.into_iter().filter_map(|pk| (!revoked.contains(&pk.key_id())).then(|| (pk.key_id(), pk))).collect();
-      Ok(TrustStore { keys, revoked })
+      TrustStore::from_wire(wire_keys, wire_revoked, None).map_err(de::Error::custom)
     }
   }
 
   impl Serialize for TrustStore {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-      let mut keys: Vec<&MlDsa65PublicKey> = self.keys.values().collect();
-      keys.sort_unstable_by_key(|pk| pk.key_id());
+      let mut entries: Vec<&TrustStoreEntry> = self.keys.values().collect();
+      entries.sort_unstable_by_key(|e| e.key.key_id());
+      let keys: Vec<&MlDsa65PublicKey> = entries.iter().map(|e| &e.key).collect();
+      let windows: Vec<(Option<u64>, Option<u64>)> = entries.iter().map(|e| (e.not_before, e.expires_at)).collect();
       let mut revoked: Vec<Blake3Hash> = self.revoked.iter().copied().collect();
       revoked.sort_unstable();
-      (&keys, &revoked).serialize(s)
+      (&keys, &revoked, &windows).serialize(s)
     }
   }
   impl<'de> Deserialize<'de> for TrustStore {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
       let err = Cell::new(None);
-      TrustStoreWireSeed(&err).deserialize(d)
+      TrustStoreWireSeed { err: &err, allow_legacy_eof: true }.deserialize(d)
     }
   }
 
@@ -1647,6 +1806,14 @@ pub mod pqc {
     ) -> Result<Blake3Hash, IntegrityError> {
       check_version(self.version, expected_version, label)?;
       let pk = store.resolve_key(self.key_id)?;
+      pk.verify_strict(payload_digest(self.version, self.key_id, &self.body).as_bytes(), self.signature, ctx)?;
+      Ok(*self.key_id)
+    }
+    pub fn verify_with_trust_store_at(
+      &self, expected_version: u16, store: &TrustStore, now_unix_secs: u64, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8], label: &str,
+    ) -> Result<Blake3Hash, IntegrityError> {
+      check_version(self.version, expected_version, label)?;
+      let pk = store.resolve_key_at(self.key_id, now_unix_secs)?;
       pk.verify_strict(payload_digest(self.version, self.key_id, &self.body).as_bytes(), self.signature, ctx)?;
       Ok(*self.key_id)
     }
@@ -1728,6 +1895,11 @@ pub mod pqc {
       &self, expected_version: u16, store: &TrustStore, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8], label: &str,
     ) -> Result<Blake3Hash, IntegrityError> {
       self.as_ref().verify_with_trust_store(expected_version, store, |v, k, b| payload_digest(v, k, b), ctx, label)
+    }
+    pub fn verify_with_trust_store_at(
+      &self, expected_version: u16, store: &TrustStore, now_unix_secs: u64, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8], label: &str,
+    ) -> Result<Blake3Hash, IntegrityError> {
+      self.as_ref().verify_with_trust_store_at(expected_version, store, now_unix_secs, |v, k, b| payload_digest(v, k, b), ctx, label)
     }
   }
   impl<B: Serialize> SignedEnvelope<B> {
