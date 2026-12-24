@@ -2656,6 +2656,57 @@ mod middleware_and_security {
 
   #[cfg(feature = "rate-limit")]
   #[tokio::test]
+  async fn rate_limit_zero_max_is_consistently_fail_closed() {
+    use cordis_server::rate_limit::{self, RateLimitConfig, RateLimitResult, RateLimitStore};
+    use std::time::Instant;
+
+    let cfg = RateLimitConfig { max: 0, window_ms: 5_000, add_headers: true, ..RateLimitConfig::default() };
+    let store = RateLimitStore::new(&cfg);
+    let now = Instant::now();
+    let expected = RateLimitResult { allowed: false, limit: 0, remaining: 0, reset_secs: 5 };
+    assert_eq!(store.check_at("client-a", now), expected);
+    assert_eq!(store.check_at("client-a", now + Duration::from_secs(10)), expected);
+    assert_eq!(store.check("client-b"), expected);
+
+    // Middleware with add_headers=true denies all requests with 429 and rate-limit headers.
+    let ctx = Context::new();
+    let server = start_server(&ctx, ServerConfig::default()).await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&hits);
+    rate_limit::register(&ctx, cfg).unwrap();
+    server
+      .get_async(&ctx, "/zero", move |_req, res| {
+        let hits = Arc::clone(&hits_c);
+        async move {
+          hits.fetch_add(1, Ordering::SeqCst);
+          res.text("should-not-run");
+          Ok(())
+        }
+      })
+      .unwrap();
+    for _ in 0..3 {
+      let resp = send_get(&server, "/zero").await;
+      assert_eq!(resp.status, 429);
+      assert_eq!(resp.header("x-ratelimit-limit").as_deref(), Some("0"));
+      assert_eq!(resp.header("x-ratelimit-remaining").as_deref(), Some("0"));
+      assert_eq!(resp.header("retry-after").as_deref(), Some("5"));
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    ctx.fiber().dispose().await.unwrap();
+
+    // Middleware with add_headers=false also denies all requests without rate-limit headers.
+    let ctx2 = Context::new();
+    let server2 = start_server(&ctx2, ServerConfig::default()).await;
+    rate_limit::register(&ctx2, RateLimitConfig { max: 0, window_ms: 5_000, add_headers: false, ..RateLimitConfig::default() }).unwrap();
+    ok_route(&server2, &ctx2, "/zero-no-hdr");
+    let resp = send_get(&server2, "/zero-no-hdr").await;
+    assert_eq!(resp.status, 429);
+    assert!(!resp.headers().has("x-ratelimit-limit") && !resp.headers().has("retry-after"));
+    ctx2.fiber().dispose().await.unwrap();
+  }
+
+  #[cfg(feature = "rate-limit")]
+  #[tokio::test]
   async fn rate_limit_concurrent_burst_and_eviction_under_contention() {
     use cordis_server::rate_limit::{self, RateLimitConfig, RateLimitStore};
     use futures_util::future::join_all;

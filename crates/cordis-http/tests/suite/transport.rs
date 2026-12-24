@@ -1282,16 +1282,13 @@ mod streaming_and_lifecycle {
     }
 
     #[tokio::test]
-    async fn data_url_rejects_malformed_percent_escapes_and_invalid_utf8() {
+    async fn data_url_percent_encoding_fragments_and_limits() {
       let _tls_guard = tls_cache_read_guard().await;
       let (ctx, http) = http_default();
       let get_init = make_fetch_init(|i| i.method = "GET".into());
 
-      for (raw, expected_msg) in [
-        ("data:text/plain,bad%2", "invalid percent-encoding: malformed percent-encoding"),
-        ("data:text/plain,bad%ZZ", "invalid percent-encoding: malformed percent-encoding"),
-        ("data:text/plain,%FF", "invalid percent-encoding: invalid UTF-8"),
-      ] {
+      for (raw, expected_msg) in [("data:text/plain,bad%2", "invalid percent-encoding: malformed percent-encoding"), ("data:text/plain,bad%ZZ", "invalid percent-encoding: malformed percent-encoding")]
+      {
         let direct_err = handle_data_url(&Url::parse(raw).unwrap(), &get_init).expect_err(raw);
         assert_eq!(direct_err.code(), Some(HttpErrorCode::DecodeError), "direct error code for {raw}");
         assert_eq!(direct_err.message(), expected_msg, "direct error message for {raw}");
@@ -1300,6 +1297,28 @@ mod streaming_and_lifecycle {
         assert_eq!(http_err.code(), Some(HttpErrorCode::DecodeError), "http error code for {raw}");
         assert_eq!(http_err.message(), expected_msg, "http error message for {raw}");
       }
+
+      // RFC 2397: percent-encoded data: URLs allow arbitrary non-UTF-8 octets on both GET and HEAD.
+      for (raw, expected) in [("data:text/plain,%FF", b"\xFF".as_slice()), ("data:application/octet-stream,%80%00%FE%FF", b"\x80\x00\xFE\xFF".as_slice())] {
+        let direct = handle_data_url(&Url::parse(raw).unwrap(), &get_init).unwrap().unwrap();
+        assert_eq!(direct.bytes().await.unwrap().as_ref(), expected, "direct raw bytes for {raw}");
+
+        let got = http.get(raw).send().await.unwrap();
+        assert_eq!(got.status, 200);
+        assert_eq!(got.bytes().await.unwrap().as_ref(), expected, "GET raw bytes for {raw}");
+
+        let head = http.request(raw, cordis_http::RequestConfig::new().method("HEAD")).await.unwrap();
+        assert_eq!(head.status, 200);
+        assert!(head.bytes().await.unwrap().is_empty(), "HEAD raw bytes must be empty for {raw}");
+      }
+
+      // RFC 3986: strip #fragment before splitting on ','.
+      assert_eq!(http.get("data:text/plain,hello#world").send().await.unwrap().text().await.unwrap(), "hello");
+      assert_eq!(http.get("data:text/plain;base64,SGVsbG8=#frag").send().await.unwrap().text().await.unwrap(), "Hello");
+      assert_eq!(http.get("data:text/plain,%23hash#frag").send().await.unwrap().text().await.unwrap(), "#hash");
+      let frag_comma_err = http.get("data:text/plain#a,b").send().await.expect_err("comma inside fragment must not satisfy missing comma");
+      assert_eq!(frag_comma_err.code(), Some(HttpErrorCode::ConfigError));
+      assert!(frag_comma_err.message().contains("missing comma"), "unexpected message: {}", frag_comma_err.message());
 
       let ok_text = http.get("data:text/plain,caf%C3%A9%21").send().await.unwrap().text().await.unwrap();
       assert_eq!(ok_text, "café!");
@@ -1333,8 +1352,8 @@ mod streaming_and_lifecycle {
         assert_eq!(direct_head.code(), Some(HttpErrorCode::DecodeError));
       }
 
-      // HEAD still validates malformed base64 and invalid percent/UTF-8 encodings.
-      for bad in ["data:text/plain;base64,not!valid", "data:text/plain,bad%2", "data:text/plain,%FF"] {
+      // HEAD still validates malformed base64 and malformed percent-encoding.
+      for bad in ["data:text/plain;base64,not!valid", "data:text/plain,bad%2"] {
         let err = http.request(bad, cordis_http::RequestConfig::new().method("HEAD").max_body_bytes(100)).await.expect_err(bad);
         assert_eq!(err.code(), Some(HttpErrorCode::DecodeError), "HEAD malformed validation for {bad}");
       }
@@ -1349,6 +1368,157 @@ mod streaming_and_lifecycle {
         assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "proxy error code for {raw}");
         assert_eq!(err.message(), expected_msg, "proxy error message for {raw}");
       }
+
+      ctx.fiber().dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_fetch_event_init_mutations_apply_end_to_end() {
+      let _tls_guard = tls_cache_read_guard().await;
+      let origin = spawn_http_server(|req| async move {
+        match req.path.as_str() {
+          "/hop1" => (302, vec![("location".into(), "/hop2".into())], b"".to_vec()),
+          "/hop2" => (302, vec![("location".into(), "/final".into())], b"".to_vec()),
+          "/final" => (200, vec![("content-type".into(), "text/plain".into())], b"0123456789".to_vec()),
+          _ => (404, vec![], b"missing".to_vec()),
+        }
+      })
+      .await;
+      let proxy = spawn_raw_server(|mut sock| async move {
+        let req_line = read_http_head(&mut sock, &mut Vec::new()).await.map(|(line, _)| line).unwrap_or_default();
+        let body = format!("via-proxy:{req_line}");
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let _ = sock.write_all(resp.as_bytes()).await;
+      })
+      .await;
+
+      // 1. Hook mutates redirect mode (Follow -> Manual, Follow -> Error) and max_redirects (0 -> 2, 5 -> 0).
+      let (ctx, http) = http_with_base(origin.url());
+      let g_manual = ctx
+        .events()
+        .on_cascade_async::<HttpFetchEvent, _>(
+          |p, next| {
+            p.init.lock().unwrap().redirect = RedirectMode::Manual;
+            next()
+          },
+          Default::default(),
+        )
+        .unwrap();
+      let manual_resp = http.get("/hop1").send().await.unwrap();
+      assert_eq!(manual_resp.status, 302);
+      assert_eq!(manual_resp.headers.get("location"), Some("/hop2"));
+      g_manual.dispose().await.unwrap();
+
+      let g_err = ctx
+        .events()
+        .on_cascade_async::<HttpFetchEvent, _>(
+          |p, next| {
+            p.init.lock().unwrap().redirect = RedirectMode::Error;
+            next()
+          },
+          Default::default(),
+        )
+        .unwrap();
+      let redir_err = http.get("/hop1").send().await.expect_err("hook RedirectMode::Error must reject 302");
+      assert_eq!(redir_err.code(), Some(HttpErrorCode::RedirectError));
+      g_err.dispose().await.unwrap();
+
+      let g_max_zero = ctx
+        .events()
+        .on_cascade_async::<HttpFetchEvent, _>(
+          |p, next| {
+            p.init.lock().unwrap().max_redirects = Some(0);
+            next()
+          },
+          Default::default(),
+        )
+        .unwrap();
+      let max0_err = http.get("/hop1").send().await.expect_err("hook max_redirects=0 must reject redirect");
+      assert_eq!(max0_err.code(), Some(HttpErrorCode::RedirectError));
+      g_max_zero.dispose().await.unwrap();
+
+      let g_max_two = ctx
+        .events()
+        .on_cascade_async::<HttpFetchEvent, _>(
+          |p, next| {
+            p.init.lock().unwrap().max_redirects = Some(2);
+            next()
+          },
+          Default::default(),
+        )
+        .unwrap();
+      let followed = http.get("/hop1").max_redirects(0).send().await.unwrap();
+      assert_eq!(followed.text().await.unwrap(), "0123456789");
+      g_max_two.dispose().await.unwrap();
+
+      // 2. Hook mutates max_body_bytes (tighten and loosen on HTTP, tighten on data: URL).
+      let g_tight = ctx
+        .events()
+        .on_cascade_async::<HttpFetchEvent, _>(
+          |p, next| {
+            p.init.lock().unwrap().max_body_bytes = Some(4);
+            next()
+          },
+          Default::default(),
+        )
+        .unwrap();
+      let tight_http = http.get("/final").send().await;
+      let tight_http_err = match tight_http {
+        Ok(r) => r.bytes().await.expect_err("hook max_body_bytes=4 must reject 10-byte HTTP body"),
+        Err(e) => e,
+      };
+      assert_eq!(tight_http_err.code(), Some(HttpErrorCode::DecodeError));
+      let tight_data_err = http.get("data:text/plain,0123456789").send().await.expect_err("hook max_body_bytes=4 must reject 10-byte data: URL");
+      assert_eq!(tight_data_err.code(), Some(HttpErrorCode::DecodeError));
+      g_tight.dispose().await.unwrap();
+
+      let g_loose = ctx
+        .events()
+        .on_cascade_async::<HttpFetchEvent, _>(
+          |p, next| {
+            p.init.lock().unwrap().max_body_bytes = Some(16);
+            next()
+          },
+          Default::default(),
+        )
+        .unwrap();
+      let loose_resp = http.get("/final").max_body_bytes(4).send().await.unwrap();
+      assert_eq!(loose_resp.text().await.unwrap(), "0123456789");
+      g_loose.dispose().await.unwrap();
+
+      // 3. Hook injects a custom proxy.
+      let custom_proxy = ResolvedProxy::from_url(&proxy.url()).unwrap();
+      let g_proxy = ctx
+        .events()
+        .on_cascade_async::<HttpFetchEvent, _>(
+          move |p, next| {
+            p.init.lock().unwrap().proxy = Some(custom_proxy.clone());
+            next()
+          },
+          Default::default(),
+        )
+        .unwrap();
+      let proxied = http.get("http://example.invalid/hook-proxied").send().await.unwrap().text().await.unwrap();
+      assert!(proxied.starts_with("via-proxy:GET http://example.invalid/hook-proxied HTTP/1.1"), "unexpected proxied response: {proxied}");
+      g_proxy.dispose().await.unwrap();
+
+      // 4. Hook injects an aborted AbortSignal.
+      let ctrl = cordis_http::AbortController::new();
+      ctrl.abort_with_reason("hook-cancelled");
+      let hook_sig = ctrl.signal();
+      let g_sig = ctx
+        .events()
+        .on_cascade_async::<HttpFetchEvent, _>(
+          move |p, next| {
+            p.init.lock().unwrap().signal = Some(hook_sig.clone());
+            next()
+          },
+          Default::default(),
+        )
+        .unwrap();
+      let abort_err = http.get("/final").send().await.expect_err("hook-injected aborted signal must cancel request");
+      assert_eq!(abort_err.code(), Some(HttpErrorCode::Aborted));
+      g_sig.dispose().await.unwrap();
 
       ctx.fiber().dispose().await.unwrap();
     }
