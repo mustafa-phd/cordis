@@ -2164,3 +2164,253 @@ fn unique_items_handles_adversarial_and_deeply_nested_inputs() {
   let err = deep_obj_arr.validate(&ConfigValue::Array(deep_items)).unwrap_err();
   assert!(err.message.contains("duplicate item at index 40 (matches index 17)"), "unexpected: {err:?}");
 }
+
+#[test]
+fn validate_all_and_resolve_all_succeed_on_valid_inputs() {
+  let endpoint = SchemaType::object().field("url", String::schema(), true).field_with_default("timeoutMs", u32::schema(), ConfigValue::Int(5000)).build();
+  let schema = SchemaType::object()
+    .field_with_default("host", String::schema(), ConfigValue::String("127.0.0.1".into()))
+    .field("endpoints", SchemaType::array(endpoint.clone()).min_items(1).max_items(4).unique_items(true).build(), true)
+    .field("services", SchemaType::Map { values: Box::new(endpoint) }, true)
+    .field("mode", SchemaType::Union { variants: vec![SchemaType::Boolean, String::schema()] }, true)
+    .build();
+
+  let input = ConfigValue::object(vec![
+    ("endpoints".into(), ConfigValue::Array(vec![ConfigValue::object(vec![("url".into(), ConfigValue::String("https://a.test".into()))])])),
+    ("services".into(), ConfigValue::object(vec![("svc".into(), ConfigValue::object(vec![("url".into(), ConfigValue::String("https://s.test".into()))]))])),
+    ("mode".into(), ConfigValue::String("fast".into())),
+  ]);
+
+  assert_eq!(schema.validate_all(&input), Ok(()));
+  let resolved = schema.resolve_all(&input).expect("resolve_all valid input");
+  assert_eq!(resolved, schema.resolve(&input).expect("resolve valid input"));
+  assert_eq!(resolved.get("host"), Some(&ConfigValue::String("127.0.0.1".into())));
+  assert_eq!(resolved.get("endpoints").unwrap().as_array().unwrap()[0].get("timeoutMs"), Some(&ConfigValue::Int(5000)));
+  assert_eq!(resolved.get("services").unwrap().get("svc").unwrap().get("timeoutMs"), Some(&ConfigValue::Int(5000)));
+}
+
+#[test]
+fn validate_all_and_resolve_all_collect_all_strict_object_errors() {
+  let nested = SchemaType::object().field("retries", u16::schema(), true).field_with_default("bad_nested_def", u16::schema(), ConfigValue::Int(-2)).build();
+  let schema = SchemaType::object()
+    .field("host", String::schema(), true)
+    .field("port", u16::schema(), true)
+    .field("token", String::schema(), true)
+    .field("nested", nested, false)
+    .field_with_default("bad_default_a", u16::schema(), ConfigValue::Int(-1))
+    .field_with_default("bad_default_b", SchemaType::Boolean, ConfigValue::String("nope".into()))
+    .build();
+
+  let invalid = ConfigValue::object(vec![
+    ("host".into(), ConfigValue::Int(123)),
+    ("nested".into(), ConfigValue::object(vec![("retries".into(), ConfigValue::String("three".into())), ("nested_extra".into(), ConfigValue::Bool(true))])),
+    ("unknown_one".into(), ConfigValue::Bool(true)),
+    ("unknown_two".into(), ConfigValue::Int(9)),
+  ]);
+
+  let val_errs = schema.validate_all(&invalid).unwrap_err();
+  let val_pairs: Vec<(&str, &str)> = val_errs.iter().map(|e| (e.path.as_str(), e.message.as_str())).collect();
+  assert_eq!(
+    val_pairs,
+    vec![
+      ("$.host", "expected string, got number"),
+      ("$.nested.retries", "expected number, got string"),
+      ("$.nested", "unknown field \"nested_extra\""),
+      ("$", "missing required field \"port\""),
+      ("$", "missing required field \"token\""),
+      ("$", "unknown field \"unknown_one\""),
+      ("$", "unknown field \"unknown_two\""),
+    ]
+  );
+
+  let res_errs = schema.resolve_all(&invalid).unwrap_err();
+  let res_pairs: Vec<(&str, &str)> = res_errs.iter().map(|e| (e.path.as_str(), e.message.as_str())).collect();
+  assert_eq!(
+    res_pairs,
+    vec![
+      ("$.bad_default_a", "-1 is below the minimum 0"),
+      ("$.bad_default_b", "expected boolean, got string"),
+      ("$.host", "expected string, got number"),
+      ("$.nested.bad_nested_def", "-2 is below the minimum 0"),
+      ("$.nested.retries", "expected number, got string"),
+      ("$.nested", "unknown field \"nested_extra\""),
+      ("$", "missing required field \"port\""),
+      ("$", "missing required field \"token\""),
+      ("$", "unknown field \"unknown_one\""),
+      ("$", "unknown field \"unknown_two\""),
+    ]
+  );
+
+  // Large strict object (>12 fields) inside an array exercises ctx.field_sets cache reuse across elements.
+  let mut large_builder = SchemaType::object();
+  for i in 0..16 {
+    large_builder = large_builder.field(&format!("f{i:02}"), u32::schema(), false);
+  }
+  let large_arr = SchemaType::Array { items: Box::new(large_builder.build()), max_items: None };
+  let make_large_obj = |u1: &str, u2: &str| {
+    let mut entries: Vec<(String, ConfigValue)> = (0..14).map(|i| (format!("f{i:02}"), ConfigValue::Int(i))).collect();
+    entries.push((u1.into(), ConfigValue::Bool(true)));
+    entries.push((u2.into(), ConfigValue::Bool(false)));
+    ConfigValue::object(entries)
+  };
+  let large_input = ConfigValue::Array(vec![make_large_obj("extra_a", "extra_b"), make_large_obj("extra_c", "extra_d")]);
+  let large_errs = large_arr.validate_all(&large_input).unwrap_err();
+  let large_pairs: Vec<(&str, &str)> = large_errs.iter().map(|e| (e.path.as_str(), e.message.as_str())).collect();
+  assert_eq!(large_pairs, vec![("$[0]", "unknown field \"extra_a\""), ("$[0]", "unknown field \"extra_b\""), ("$[1]", "unknown field \"extra_c\""), ("$[1]", "unknown field \"extra_d\""),]);
+}
+
+#[test]
+fn validate_all_and_resolve_all_collect_array_length_item_and_duplicate_errors() {
+  // Small array (<= 16): min_items + invalid elements + multiple duplicates (including triplicate).
+  let small_schema = SchemaType::array(u16::schema()).min_items(8).unique_items(true).build();
+  let small_input =
+    ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::String("bad1".into()), ConfigValue::Int(1), ConfigValue::Int(1), ConfigValue::String("bad2".into()), ConfigValue::String("bad1".into())]);
+  let errs = small_schema.validate_all(&small_input).unwrap_err();
+  let pairs: Vec<(&str, &str)> = errs.iter().map(|e| (e.path.as_str(), e.message.as_str())).collect();
+  assert_eq!(
+    pairs,
+    vec![
+      ("$", "fewer than 8 items"),
+      ("$[1]", "expected number, got string"),
+      ("$[4]", "expected number, got string"),
+      ("$[5]", "expected number, got string"),
+      ("$", "duplicate item at index 2 (matches index 0)"),
+      ("$", "duplicate item at index 3 (matches index 0)"),
+      ("$", "duplicate item at index 5 (matches index 1)"),
+    ]
+  );
+  assert_eq!(small_schema.resolve_all(&small_input).unwrap_err(), errs);
+
+  // Large array (> 16, hashed bucket path): max_items + invalid items + multiple duplicates.
+  let large_schema = SchemaType::array(u16::schema()).max_items(18).unique_items(true).build();
+  let mut large_items: Vec<ConfigValue> = (0..18).map(ConfigValue::Int).collect();
+  large_items[3] = ConfigValue::String("bad_a".into());
+  large_items[10] = ConfigValue::Int(-5);
+  large_items.push(ConfigValue::Int(0)); // index 18 -> dup of 0
+  large_items.push(ConfigValue::Float(5.0)); // index 19 -> dup of 5
+  large_items.push(ConfigValue::Int(0)); // index 20 -> dup of 0
+  let large_errs = large_schema.validate_all(&ConfigValue::Array(large_items)).unwrap_err();
+  let large_pairs: Vec<(&str, &str)> = large_errs.iter().map(|e| (e.path.as_str(), e.message.as_str())).collect();
+  assert_eq!(
+    large_pairs,
+    vec![
+      ("$", "more than 18 items"),
+      ("$[3]", "expected number, got string"),
+      ("$[10]", "-5 is below the minimum 0"),
+      ("$", "duplicate item at index 18 (matches index 0)"),
+      ("$", "duplicate item at index 19 (matches index 5)"),
+      ("$", "duplicate item at index 20 (matches index 0)"),
+    ]
+  );
+
+  // resolve_all detects duplicates created after materializing defaults on valid items.
+  let item_obj = SchemaType::object().field_with_default("v", u16::schema(), ConfigValue::Int(1)).build();
+  let unique_defaulted = SchemaType::array(item_obj).unique_items(true).build();
+  let dup_after_default = ConfigValue::Array(vec![ConfigValue::object(vec![]), ConfigValue::object(vec![("v".into(), ConfigValue::Int(1))])]);
+  assert!(unique_defaulted.validate_all(&dup_after_default).is_ok());
+  let dup_errs = unique_defaulted.resolve_all(&dup_after_default).unwrap_err();
+  assert_eq!(dup_errs.len(), 1);
+  assert_eq!(dup_errs[0].path, "$");
+  assert_eq!(dup_errs[0].message, "duplicate item at index 1 (matches index 0)");
+}
+
+#[test]
+fn validate_all_and_resolve_all_collect_all_map_errors() {
+  let map_schema = SchemaType::Map { values: Box::new(u16::schema()) };
+  let input = ConfigValue::object(vec![
+    ("ok".into(), ConfigValue::Int(80)),
+    ("first_bad".into(), ConfigValue::String("8080".into())),
+    ("second_bad".into(), ConfigValue::Int(70_000)),
+    ("third_bad".into(), ConfigValue::Bool(false)),
+  ]);
+  let errs = map_schema.validate_all(&input).unwrap_err();
+  let pairs: Vec<(&str, &str)> = errs.iter().map(|e| (e.path.as_str(), e.message.as_str())).collect();
+  assert_eq!(pairs, vec![("$.first_bad", "expected number, got string"), ("$.second_bad", "70000 is above the maximum 65535"), ("$.third_bad", "expected number, got boolean"),]);
+  assert_eq!(map_schema.resolve_all(&input).unwrap_err(), errs);
+}
+
+#[test]
+fn validate_all_and_resolve_all_handle_unions_without_leaking_candidate_errors() {
+  let v1 = SchemaType::object().field("a", String::schema(), true).field("b", u16::schema(), true).build();
+  let v2 = SchemaType::object().field("host", String::schema(), true).field_with_default("port", u16::schema(), ConfigValue::Int(443)).build();
+  let union = SchemaType::Union { variants: vec![v1, v2] };
+
+  // Earlier variant fails with multiple errors, later variant matches -> zero leaked errors.
+  let matching = ConfigValue::object(vec![("host".into(), ConfigValue::String("example.com".into()))]);
+  assert_eq!(union.validate_all(&matching), Ok(()));
+  let resolved = union.resolve_all(&matching).expect("resolve_all matching later union variant");
+  assert_eq!(resolved.get("port"), Some(&ConfigValue::Int(443)));
+
+  // Failing union inside a larger object records a single union error and continues sibling fields.
+  let root = SchemaType::object().field("alpha", u16::schema(), true).field("choice", union, true).field("omega", String::schema(), true).build();
+  let bad = ConfigValue::object(vec![("alpha".into(), ConfigValue::String("not_num".into())), ("choice".into(), ConfigValue::Int(99)), ("extra".into(), ConfigValue::Bool(true))]);
+  let errs = root.validate_all(&bad).unwrap_err();
+  assert_eq!(errs.len(), 4, "unexpected errors: {errs:?}");
+  assert_eq!(errs[0].path, "$.alpha");
+  assert_eq!(errs[0].message, "expected number, got string");
+  assert_eq!(errs[1].path, "$.choice");
+  assert!(errs[1].message.starts_with("no union variant matched a number"), "unexpected: {:?}", errs[1]);
+  assert_eq!(errs[2].path, "$");
+  assert_eq!(errs[2].message, "missing required field \"omega\"");
+  assert_eq!(errs[3].path, "$");
+  assert_eq!(errs[3].message, "unknown field \"extra\"");
+  assert_eq!(root.resolve_all(&bad).unwrap_err(), errs);
+
+  // In resolve_all, a union variant whose default is invalid does not match; later valid variant wins.
+  let def_union = SchemaType::Union {
+    variants: vec![
+      SchemaType::object().field_with_default("port", u16::schema(), ConfigValue::Int(-1)).build(),
+      SchemaType::object().field_with_default("port", u16::schema(), ConfigValue::Int(8080)).build(),
+    ],
+  };
+  let resolved_def = def_union.resolve_all(&ConfigValue::object(vec![])).expect("resolve_all falls through invalid default variant");
+  assert_eq!(resolved_def.get("port"), Some(&ConfigValue::Int(8080)));
+}
+
+#[test]
+fn validate_all_and_resolve_all_cap_errors_and_enforce_max_depth() {
+  assert_eq!(MAX_VALIDATION_ERRORS, 64);
+
+  // 1. Large invalid array caps at MAX_VALIDATION_ERRORS.
+  let arr_schema = SchemaType::Array { items: Box::new(u16::schema()), max_items: None };
+  let many_bad = ConfigValue::Array((0..200).map(|i| ConfigValue::String(format!("bad_{i}"))).collect());
+  let arr_errs = arr_schema.validate_all(&many_bad).unwrap_err();
+  assert_eq!(arr_errs.len(), MAX_VALIDATION_ERRORS);
+  assert_eq!(arr_errs[0].path, "$[0]");
+  assert_eq!(arr_errs[MAX_VALIDATION_ERRORS - 1].path, format!("$[{}]", MAX_VALIDATION_ERRORS - 1));
+  assert_eq!(arr_schema.resolve_all(&many_bad).unwrap_err(), arr_errs);
+
+  // 2. Strict object with many unknown keys caps at MAX_VALIDATION_ERRORS.
+  let strict_obj = SchemaType::object().field("known", String::schema(), false).build();
+  let many_unknown = ConfigValue::object((0..120).map(|i| (format!("u{i}"), ConfigValue::Int(i))).collect::<Vec<_>>());
+  let obj_errs = strict_obj.validate_all(&many_unknown).unwrap_err();
+  assert_eq!(obj_errs.len(), MAX_VALIDATION_ERRORS);
+
+  // 3. unique_items with many duplicates caps at MAX_VALIDATION_ERRORS.
+  let uniq_schema = SchemaType::array(u16::schema()).unique_items(true).build();
+  let many_dups = ConfigValue::Array(vec![ConfigValue::Int(7); 200]);
+  let dup_errs = uniq_schema.validate_all(&many_dups).unwrap_err();
+  assert_eq!(dup_errs.len(), MAX_VALIDATION_ERRORS);
+
+  // 4. Map with many invalid entries caps at MAX_VALIDATION_ERRORS.
+  let map_schema = SchemaType::Map { values: Box::new(SchemaType::Boolean) };
+  let many_map_bad = ConfigValue::object((0..120).map(|i| (format!("k{i}"), ConfigValue::Int(i))).collect::<Vec<_>>());
+  let map_errs = map_schema.validate_all(&many_map_bad).unwrap_err();
+  assert_eq!(map_errs.len(), MAX_VALIDATION_ERRORS);
+
+  // 5. MAX_SCHEMA_DEPTH is strictly enforced in both validate_all and resolve_all, while sibling errors still collect.
+  let mut deep_schema = SchemaType::Boolean;
+  let mut deep_val = ConfigValue::Bool(true);
+  for _ in 0..=MAX_SCHEMA_DEPTH {
+    deep_schema = SchemaType::Array { items: Box::new(deep_schema), max_items: None };
+    deep_val = ConfigValue::Array(vec![deep_val]);
+  }
+  let wrapper = SchemaType::object().field("deep", deep_schema, true).field("sibling", u16::schema(), true).build();
+  let wrapped_val = ConfigValue::object(vec![("deep".into(), deep_val), ("sibling".into(), ConfigValue::String("bad".into()))]);
+  let depth_errs = wrapper.validate_all(&wrapped_val).unwrap_err();
+  assert_eq!(depth_errs.len(), 2, "unexpected depth errors: {depth_errs:?}");
+  assert!(depth_errs[0].message.contains("nesting depth exceeded"));
+  assert_eq!(depth_errs[1].path, "$.sibling");
+  assert_eq!(depth_errs[1].message, "expected number, got string");
+  assert_eq!(wrapper.resolve_all(&wrapped_val).unwrap_err(), depth_errs);
+}
