@@ -2188,6 +2188,201 @@ mod extractors_and_handlers {
   }
 
   #[tokio::test]
+  async fn response_status_mutations_clear_stale_status_text() {
+    let ctx = Context::new();
+    let server = start_server(&ctx, ServerConfig { compression: cordis_server::CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+
+    // 1. Response::status clears prior status_text on change, preserves when unchanged, and allows setting afterwards.
+    server
+      .get_async(&ctx, "/status/changed", |_, res| async move {
+        res.status(200).set_status_text("Accepted").status(201).text("created");
+        assert_eq!(res.status_text(), "Created");
+        Ok(())
+      })
+      .unwrap();
+    server
+      .get_async(&ctx, "/status/same", |_, res| async move {
+        res.status(201).set_status_text("Accepted").status(201).text("same");
+        assert_eq!(res.status_text(), "Accepted");
+        Ok(())
+      })
+      .unwrap();
+    server
+      .get_async(&ctx, "/status/set-after", |_, res| async move {
+        res.status(200).set_status_text("Accepted").status(201).set_status_text("No Content").text("after");
+        assert_eq!(res.status_text(), "No Content");
+        Ok(())
+      })
+      .unwrap();
+
+    // 2. no_content and redirect_with_status clear on status change and preserve when status matches.
+    server
+      .get_async(&ctx, "/no-content/changed", |_, res| async move {
+        res.status(200).set_status_text("Accepted").no_content();
+        Ok(())
+      })
+      .unwrap();
+    server
+      .get_async(&ctx, "/no-content/same", |_, res| async move {
+        res.status(204).set_status_text("Accepted").no_content();
+        Ok(())
+      })
+      .unwrap();
+    server
+      .get_async(&ctx, "/redirect/changed", |_, res| async move {
+        res.status(200).set_status_text("Accepted").redirect_with_status(302, "/next")?;
+        Ok(())
+      })
+      .unwrap();
+    server
+      .get_async(&ctx, "/redirect/same", |_, res| async move {
+        res.status(302).set_status_text("Accepted").redirect_with_status(302, "/next")?;
+        Ok(())
+      })
+      .unwrap();
+
+    // 3. handle_error clears status_text set by a non-finalizing ServerErrorEvent hook when error status != 200.
+    let _err_hook = ctx
+      .events()
+      .on_cascade_async::<cordis_server::ServerErrorEvent, _>(
+        |p, next| {
+          Box::pin(async move {
+            p.res.set_status_text("Accepted");
+            next().await
+          })
+        },
+        Default::default(),
+      )
+      .unwrap();
+    server.get_async(&ctx, "/err/404", |_, _| async move { Err(cordis_server::HttpError::new(404, Some("missing")).into()) }).unwrap();
+
+    let r = server.inject(Request::new("GET", "/status/changed", Headers::new(), None, BodyLimit::default())).await;
+    let tcp = send(&server, TestRequest::get("/status/changed")).await;
+    assert_eq!((r.status, r.status_text.as_deref(), tcp.status, tcp.status_text.as_str()), (201, None, 201, "Created"));
+
+    let r = server.inject(Request::new("GET", "/status/same", Headers::new(), None, BodyLimit::default())).await;
+    let tcp = send(&server, TestRequest::get("/status/same")).await;
+    assert_eq!((r.status, r.status_text.as_deref(), tcp.status, tcp.status_text.as_str()), (201, Some("Accepted"), 201, "Accepted"));
+
+    let r = server.inject(Request::new("GET", "/status/set-after", Headers::new(), None, BodyLimit::default())).await;
+    let tcp = send(&server, TestRequest::get("/status/set-after")).await;
+    assert_eq!((r.status, r.status_text.as_deref(), tcp.status, tcp.status_text.as_str()), (201, Some("No Content"), 201, "No Content"));
+
+    let r = server.inject(Request::new("GET", "/no-content/changed", Headers::new(), None, BodyLimit::default())).await;
+    let tcp = send(&server, TestRequest::get("/no-content/changed")).await;
+    assert_eq!((r.status, r.status_text.as_deref(), tcp.status, tcp.status_text.as_str()), (204, None, 204, "No Content"));
+
+    let r = server.inject(Request::new("GET", "/no-content/same", Headers::new(), None, BodyLimit::default())).await;
+    let tcp = send(&server, TestRequest::get("/no-content/same")).await;
+    assert_eq!((r.status, r.status_text.as_deref(), tcp.status, tcp.status_text.as_str()), (204, Some("Accepted"), 204, "Accepted"));
+
+    let r = server.inject(Request::new("GET", "/redirect/changed", Headers::new(), None, BodyLimit::default())).await;
+    let tcp = send(&server, TestRequest::get("/redirect/changed")).await;
+    assert_eq!((r.status, r.status_text.as_deref(), tcp.status, tcp.status_text.as_str()), (302, None, 302, "Found"));
+
+    let r = server.inject(Request::new("GET", "/redirect/same", Headers::new(), None, BodyLimit::default())).await;
+    let tcp = send(&server, TestRequest::get("/redirect/same")).await;
+    assert_eq!((r.status, r.status_text.as_deref(), tcp.status, tcp.status_text.as_str()), (302, Some("Accepted"), 302, "Accepted"));
+
+    let r = server.inject(Request::new("GET", "/err/404", Headers::new(), None, BodyLimit::default())).await;
+    let tcp = send(&server, TestRequest::get("/err/404")).await;
+    assert_eq!((r.status, r.status_text.as_deref(), tcp.status, tcp.status_text.as_str()), (404, None, 404, "Not Found"));
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[cfg(feature = "cors")]
+  #[tokio::test]
+  async fn cors_preflight_clears_stale_status_text() {
+    let ctx = Context::new();
+    let server = start_server(&ctx, ServerConfig { compression: cordis_server::CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+
+    let _pre = ctx
+      .events()
+      .on_cascade_async::<cordis_server::ServerRequestEvent, _>(
+        |p, next| {
+          Box::pin(async move {
+            p.res.status(200).set_status_text("Accepted");
+            next().await
+          })
+        },
+        Default::default(),
+      )
+      .unwrap();
+    let _cors = cordis_server::cors::register(&ctx, cordis_server::cors::CorsConfig::default()).unwrap();
+
+    let mut hdrs = Headers::new();
+    hdrs.set("origin", "https://example.com");
+    hdrs.set("access-control-request-method", "POST");
+    let inj = server.inject(Request::new("OPTIONS", "/api", hdrs, None, BodyLimit::default())).await;
+    let tcp = send(&server, TestRequest::options("/api").header("origin", "https://example.com").header("access-control-request-method", "POST")).await;
+    assert_eq!((inj.status, inj.status_text.as_deref(), tcp.status, tcp.status_text.as_str()), (204, None, 204, "No Content"));
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[cfg(feature = "ssr")]
+  #[tokio::test]
+  async fn ssr_options_status_change_clears_stale_status_text() {
+    let ctx = Context::new();
+    let server = start_server(&ctx, ServerConfig { compression: cordis_server::CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+
+    server
+      .get_async(&ctx, "/ssr/changed", |_, res| async move {
+        let opts = cordis_ssr::RenderOptions::new();
+        opts.response.set_status(404);
+        res.status(200).set_status_text("Accepted").set_html_with_options("<p>missing</p>", &opts);
+        Ok(())
+      })
+      .unwrap();
+    server
+      .get_async(&ctx, "/ssr/same", |_, res| async move {
+        let opts = cordis_ssr::RenderOptions::new();
+        opts.response.set_status(200);
+        res.status(200).set_status_text("Accepted").set_html_with_options("<p>ok</p>", &opts);
+        Ok(())
+      })
+      .unwrap();
+
+    let changed = server.inject(Request::new("GET", "/ssr/changed", Headers::new(), None, BodyLimit::default())).await;
+    let tcp_changed = send(&server, TestRequest::get("/ssr/changed")).await;
+    assert_eq!((changed.status, changed.status_text.as_deref(), tcp_changed.status, tcp_changed.status_text.as_str()), (404, None, 404, "Not Found"));
+
+    let same = server.inject(Request::new("GET", "/ssr/same", Headers::new(), None, BodyLimit::default())).await;
+    let tcp_same = send(&server, TestRequest::get("/ssr/same")).await;
+    assert_eq!((same.status, same.status_text.as_deref(), tcp_same.status, tcp_same.status_text.as_str()), (200, Some("Accepted"), 200, "Accepted"));
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[cfg(feature = "static-files")]
+  #[tokio::test]
+  async fn static_range_206_clears_stale_status_text() {
+    let app = crate::common::StaticApp::new("static-206-reason", &[("hello.txt", b"0123456789")], |_| {}).await;
+    let _pre = app
+      .ctx
+      .events()
+      .on_cascade_async::<cordis_server::ServerRequestEvent, _>(
+        |p, next| {
+          Box::pin(async move {
+            p.res.status(200).set_status_text("Accepted");
+            next().await
+          })
+        },
+        Default::default(),
+      )
+      .unwrap();
+
+    let mut hdrs = Headers::new();
+    hdrs.set("range", "bytes=0-3");
+    let inj = app.server.inject(Request::new("GET", "/hello.txt", hdrs, None, BodyLimit::default())).await;
+    let tcp = send(&app.server, TestRequest::get("/hello.txt").header("range", "bytes=0-3")).await;
+    assert_eq!((inj.status, inj.status_text.as_deref(), tcp.status, tcp.status_text.as_str()), (206, None, 206, "Partial Content"));
+
+    app.dispose().await;
+  }
+
+  #[tokio::test]
   async fn typed_wasm_middleware_rejects_invalid_response_headers() {
     let ctx = Context::new();
     let server = start_server(&ctx, ServerConfig { compression: cordis_server::CompressionConfig::disabled(), ..ServerConfig::default() }).await;

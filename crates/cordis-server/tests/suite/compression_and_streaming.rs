@@ -1322,6 +1322,90 @@ async fn h2_rst_stream_cancellation_cleans_up_without_breaking_siblings() {
   tokio::time::timeout(Duration::from_secs(5), ctx.fiber().dispose()).await.expect("server shutdown must not hang after RST_STREAM cancellation").unwrap();
 }
 
+#[tokio::test]
+async fn head_and_stream_responses_strip_stale_and_duplicate_content_length() {
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+
+  server
+    .get_async(&ctx, "/head/stale", |_, res| async move {
+      res.set_header("content-length", "999").text("hello");
+      Ok(())
+    })
+    .unwrap();
+  server
+    .get_async(&ctx, "/head/dup", |_, res| async move {
+      res.append_header("content-length", "99").append_header("content-length", "100").text("hello");
+      Ok(())
+    })
+    .unwrap();
+
+  server
+    .get_async(&ctx, "/native/valid", |_, res| async move {
+      res.set_header("content-length", "5").native_stream(Box::pin(stream::iter([Ok(NativeBytes::from_static(b"he")), Ok(NativeBytes::from_static(b"llo"))])));
+      Ok(())
+    })
+    .unwrap();
+  server
+    .get_async(&ctx, "/native/invalid", |_, res| async move {
+      res.set_header("content-length", "not-a-number").native_stream(Box::pin(stream::iter([Ok(NativeBytes::from_static(b"he")), Ok(NativeBytes::from_static(b"llo"))])));
+      Ok(())
+    })
+    .unwrap();
+  server
+    .get_async(&ctx, "/native/dup", |_, res| async move {
+      res.append_header("content-length", "5").append_header("content-length", "10").native_stream(Box::pin(stream::iter([Ok(NativeBytes::from_static(b"he")), Ok(NativeBytes::from_static(b"llo"))])));
+      Ok(())
+    })
+    .unwrap();
+
+  server
+    .get_async(&ctx, "/stream/valid", |_, res| async move {
+      res.set_header("content-length", "5").stream(Box::pin(stream::iter([Ok(Bytes::from_static(b"he")), Ok(Bytes::from_static(b"llo"))])));
+      Ok(())
+    })
+    .unwrap();
+  server
+    .get_async(&ctx, "/stream/invalid", |_, res| async move {
+      res.set_header("content-length", "bogus").stream(Box::pin(stream::iter([Ok(Bytes::from_static(b"he")), Ok(Bytes::from_static(b"llo"))])));
+      Ok(())
+    })
+    .unwrap();
+  server
+    .get_async(&ctx, "/stream/dup", |_, res| async move {
+      res.append_header("content-length", "5").append_header("content-length", "10").stream(Box::pin(stream::iter([Ok(Bytes::from_static(b"he")), Ok(Bytes::from_static(b"llo"))])));
+      Ok(())
+    })
+    .unwrap();
+
+  // HEAD with content_length: Some(5) emits one authoritative Content-Length and empty body.
+  for path in ["/head/stale", "/head/dup"] {
+    let r = send(&server, TestRequest::head(path)).await;
+    assert_eq!(r.status, 200, "path={path}");
+    assert_eq!(r.headers().get_all("content-length"), vec!["5"], "path={path}");
+    assert!(r.headers().get_all("transfer-encoding").is_empty(), "path={path}");
+    assert!(r.body().is_empty(), "path={path}");
+  }
+
+  // Single valid Content-Length on native and finalized streams emits one Content-Length without chunked encoding.
+  for path in ["/native/valid", "/stream/valid"] {
+    let r = send(&server, TestRequest::get(path)).await;
+    assert_eq!((r.status, r.body()), (200, b"hello".as_slice()), "path={path}");
+    assert_eq!(r.headers().get_all("content-length"), vec!["5"], "path={path}");
+    assert!(r.headers().get_all("transfer-encoding").is_empty(), "path={path}");
+  }
+
+  // Invalid or duplicate Content-Length on streams falls back to chunked framing with zero Content-Length headers.
+  for path in ["/native/invalid", "/native/dup", "/stream/invalid", "/stream/dup"] {
+    let r = send(&server, TestRequest::get(path)).await;
+    assert_eq!((r.status, r.body()), (200, b"hello".as_slice()), "path={path}");
+    assert!(r.headers().get_all("content-length").is_empty(), "path={path} leaked content-length: {:?}", r.headers().get_all("content-length"));
+    assert_eq!(r.headers().get_all("transfer-encoding"), vec!["chunked"], "path={path}");
+  }
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // SSR streaming (feature = "ssr")
 // ---------------------------------------------------------------------------

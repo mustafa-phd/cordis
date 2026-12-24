@@ -243,6 +243,12 @@ impl HttpResponseData {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn status_code(&self) -> ntex::http::StatusCode => ntex::http::StatusCode::from_u16(self.status).unwrap_or(ntex::http::StatusCode::INTERNAL_SERVER_ERROR);
   }
+  pub(crate) fn set_status(&mut self, status: u16) {
+    if self.status != status {
+      self.status_text = None;
+    }
+    self.status = status;
+  }
 }
 
 #[derive(Default)]
@@ -653,7 +659,7 @@ impl Response {
         native: None,
       }))
     };
-    pub fn status(&self, s: u16) -> &Self => { lock(&self.inner).data.status = s; self };
+    pub fn status(&self, s: u16) -> &Self => { lock(&self.inner).data.set_status(s); self };
     pub fn status_code(&self) -> u16 => lock(&self.inner).data.status;
     pub fn status_text(&self) -> String => { let g = lock(&self.inner); g.data.status_text.as_deref().unwrap_or_else(|| crate::protocol::default_status_message(g.data.status)).to_owned() };
     /// Sets a custom HTTP reason phrase (sanitized to strip CR/LF and control bytes).
@@ -675,7 +681,7 @@ impl Response {
     pub fn is_finalized(&self) -> bool => lock(&self.inner).finalized;
     fn finish(&self, body: FinalizedBody) -> &Self => self.with_data(|d, fin| (d.body, *fin) = (body, true));
     fn finish_with_ct(&self, ct: &str, overwrite_ct: bool, b: Bytes) -> &Self => self.with_data(|d, fin| { if overwrite_ct || !d.headers.has("content-type") { d.headers.set_str("content-type", ct); } (d.body, *fin) = (FinalizedBody::from_bytes(b), true); });
-    fn finish_empty(&self, status: u16, f: impl FnOnce(&mut Headers)) -> &Self => self.with_data(|d, fin| { d.status = status; f(&mut d.headers); (d.body, *fin) = (FinalizedBody::Empty, true); });
+    fn finish_empty(&self, status: u16, f: impl FnOnce(&mut Headers)) -> &Self => self.with_data(|d, fin| { d.set_status(status); f(&mut d.headers); (d.body, *fin) = (FinalizedBody::Empty, true); });
     pub fn bytes(&self, d: impl Into<Bytes>) -> &Self => self.finish(FinalizedBody::from_bytes(d.into()));
     #[cfg(not(target_arch = "wasm32"))]
     pub fn native_bytes(&self, d: impl Into<NativeBytes>) -> &Self => {
@@ -733,7 +739,7 @@ impl Response {
   #[cfg(feature = "ssr")]
   fn apply_ssr_options_inner(d: &mut HttpResponseData, opts: &cordis_ssr::RenderOptions) {
     if let Some(status) = opts.response.status() {
-      d.status = status;
+      d.set_status(status);
     }
     let headers = std::cell::RefCell::new(&mut d.headers);
     opts.response.apply_headers(|k, v| headers.borrow_mut().set(k, v), |k, v| headers.borrow_mut().append(k, v));
@@ -768,9 +774,10 @@ impl Response {
   #[cfg(not(target_arch = "wasm32"))]
   fn apply_data(&self, d: HttpResponseData) {
     self.with_data(|dst, fin| {
-      let same_status = dst.status == d.status;
-      dst.status = d.status;
-      dst.status_text = d.status_text.or_else(|| same_status.then(|| dst.status_text.take()).flatten());
+      dst.set_status(d.status);
+      if d.status_text.is_some() {
+        dst.status_text = d.status_text;
+      }
       dst.headers.extend_from(d.headers);
       (dst.body, *fin) = (d.body, true);
     });
@@ -2194,10 +2201,17 @@ pub mod server {
     None
   }
 
+  fn single_content_length(headers: &Headers) -> Option<u64> {
+    match headers.get_all("content-length").as_slice() {
+      [only] => only.parse::<u64>().ok(),
+      _ => None,
+    }
+  }
+
   async fn execute_http_pipeline(state: Arc<ServerState>, req: Request, hbytes: usize) -> HttpResponseData {
     let (mut data, native) = execute_http_pipeline_native(state, req, hbytes).await;
     if let Some(nb) = native {
-      let cl = data.headers.get_first("content-length").and_then(|s| s.parse().ok());
+      let cl = single_content_length(&data.headers);
       data.body = nb.into_finalized(cl);
     }
     data
@@ -2240,7 +2254,7 @@ pub mod server {
         }
       }
     }
-    let hdr_cl = data.headers.get_first("content-length").and_then(|s| s.parse().ok());
+    let hdr_cl = single_content_length(&data.headers);
     if is_head {
       let content_length = match native.take() {
         Some(NativeBody::Bytes(b)) => Some(b.len() as u64),
@@ -2488,7 +2502,7 @@ pub mod server {
       ErrorFormat::Legacy => ("application/json", serde_json::to_vec(&LegacyErrorBody { status, message: &msg, code: code.as_deref() }).unwrap_or_default()),
     };
     res.with_data(|d, fin| {
-      d.status = status;
+      d.set_status(status);
       for (k, v) in extra {
         d.headers.append(k, v);
       }
@@ -2624,14 +2638,17 @@ pub mod server {
       b.reason(reason);
     }
     let close = resp.force_close || resp.headers.get_all("connection").into_iter().any(|v| v.eq_ignore_ascii_case("close"));
-    let hdr_cl = resp.headers.get_first("content-length").and_then(|s| s.parse::<u64>().ok());
+    let hdr_cl = single_content_length(&resp.headers);
     let mut hdrs = resp.headers.into_ntex();
     let mut r = match native {
       Some(NativeBody::Bytes(nb)) => {
         hdrs.remove(ntex::http::header::CONTENT_LENGTH);
         b.body(nb)
       }
-      Some(NativeBody::Stream(ns)) => encode_ntex_stream(b, ns.map(|x| x.map_err(|e| std::io::Error::other(e.to_string()))), hdr_cl),
+      Some(NativeBody::Stream(ns)) => {
+        hdrs.remove(ntex::http::header::CONTENT_LENGTH);
+        encode_ntex_stream(b, ns.map(|x| x.map_err(|e| std::io::Error::other(e.to_string()))), hdr_cl)
+      }
       None => match resp.body {
         FinalizedBody::Empty => {
           let keep_zero_cl = {
@@ -2643,13 +2660,19 @@ pub mod server {
           }
           b.build()
         }
-        FinalizedBody::Head { content_length: Some(len) } => b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NB, BoxErr>>()))),
+        FinalizedBody::Head { content_length: Some(len) } => {
+          hdrs.remove(ntex::http::header::CONTENT_LENGTH);
+          b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NB, BoxErr>>())))
+        }
         FinalizedBody::Head { content_length: None } => b.body(Body::None),
         FinalizedBody::Bytes(d) => {
           hdrs.remove(ntex::http::header::CONTENT_LENGTH);
           b.body(bytes_to_native(d))
         }
-        FinalizedBody::Stream { stream, content_length } => encode_ntex_stream(b, into_inner(stream).map(|x| x.map(bytes_to_native).map_err(|e| std::io::Error::other(e.to_string()))), content_length),
+        FinalizedBody::Stream { stream, content_length } => {
+          hdrs.remove(ntex::http::header::CONTENT_LENGTH);
+          encode_ntex_stream(b, into_inner(stream).map(|x| x.map(bytes_to_native).map_err(|e| std::io::Error::other(e.to_string()))), content_length)
+        }
       },
     };
     extend_ntex_headers(r.headers_mut(), hdrs);
@@ -3381,7 +3404,8 @@ pub mod middleware {
                   d.headers.set_str("access-control-max-age", ma);
                 }
                 if !cfg.preflight_continue {
-                  (d.status, d.body, *fin) = (cfg.options_success_status, crate::FinalizedBody::Empty, true);
+                  d.set_status(cfg.options_success_status);
+                  (d.body, *fin) = (crate::FinalizedBody::Empty, true);
                   short_circuit = true;
                 }
               }
@@ -4061,7 +4085,7 @@ pub mod middleware {
             d.headers.set_str("accept-ranges", "bytes");
           }
           if let Some((a, b)) = range {
-            d.status = 206;
+            d.set_status(206);
             d.headers.set("content-range", format!("bytes {a}-{b}/{}", s.size));
           }
           d.headers.set("content-length", expected_len.to_string());
