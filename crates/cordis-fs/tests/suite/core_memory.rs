@@ -675,3 +675,161 @@ async fn cross_mount_nested_dir_rename_and_trailing_slash_symlink_parity() {
   assert!(!fs.exists("memory:///moved").await.unwrap());
   assert!(!fs.exists("other:///moved").await.unwrap());
 }
+
+#[cfg(feature = "memory")]
+async fn readdir_names(fs: &Fs, url: &str) -> Vec<(String, EntryType)> {
+  let mut out: Vec<(String, EntryType)> = fs.readdir(url).await.unwrap().into_iter().map(|e| (e.name().to_owned(), e.entry_type())).collect();
+  out.sort_by(|a, b| a.0.cmp(&b.0));
+  out
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_fs_dir_index_consistency_across_mutations() {
+  let mem = Arc::new(MemoryFs::new());
+  let tree = BTreeMap::from([("alpha".to_string(), MemoryTree::dir([("a.txt", MemoryTree::text("a")), ("sub", MemoryTree::dir([("nested.txt", MemoryTree::text("n"))]))]))]);
+  mem.populate("memory:///ws/", &tree).unwrap();
+
+  let fs = Fs::new();
+  let _guard = fs.mount("memory:", mem).unwrap();
+
+  // Direct children only (no grandchildren leaked into parent readdir).
+  assert_eq!(readdir_names(&fs, "memory:///ws/").await, vec![("alpha".into(), EntryType::Directory)]);
+  assert_eq!(readdir_names(&fs, "memory:///ws/alpha/").await, vec![("a.txt".into(), EntryType::File), ("sub".into(), EntryType::Directory)]);
+  assert_eq!(readdir_names(&fs, "memory:///ws/alpha/sub/").await, vec![("nested.txt".into(), EntryType::File)]);
+
+  // Overwrite, copy, symlink, mkdir must keep direct-children set exact without duplicates.
+  fs.write_file("memory:///ws/alpha/a.txt", "a2").await.unwrap();
+  fs.copy("memory:///ws/alpha/a.txt", "memory:///ws/alpha/copy.txt").await.unwrap();
+  fs.symlink("a.txt", "memory:///ws/alpha/link.txt").await.unwrap();
+  fs.mkdir("memory:///ws/empty_dst").await.unwrap();
+  assert_eq!(
+    readdir_names(&fs, "memory:///ws/alpha/").await,
+    vec![("a.txt".into(), EntryType::File), ("copy.txt".into(), EntryType::File), ("link.txt".into(), EntryType::Symlink), ("sub".into(), EntryType::Directory)]
+  );
+
+  // Non-empty directory removal & rename-over-non-empty-dir must fail with DirectoryNotEmpty.
+  assert_eq!(fs.remove("memory:///ws/alpha").await.unwrap_err().code, FsErrorCode::DirectoryNotEmpty);
+  assert_eq!(fs.rename("memory:///ws/empty_dst", "memory:///ws/alpha").await.unwrap_err().code, FsErrorCode::DirectoryNotEmpty);
+
+  // Renaming a populated directory over an existing empty directory updates both parents & subtree.
+  fs.rename("memory:///ws/alpha", "memory:///ws/empty_dst").await.unwrap();
+  assert_eq!(readdir_names(&fs, "memory:///ws/").await, vec![("empty_dst".into(), EntryType::Directory)]);
+  assert_eq!(
+    readdir_names(&fs, "memory:///ws/empty_dst/").await,
+    vec![("a.txt".into(), EntryType::File), ("copy.txt".into(), EntryType::File), ("link.txt".into(), EntryType::Symlink), ("sub".into(), EntryType::Directory)]
+  );
+  assert_eq!(readdir_names(&fs, "memory:///ws/empty_dst/sub/").await, vec![("nested.txt".into(), EntryType::File)]);
+
+  // Re-creating at old path and emptying a directory until non-recursive remove succeeds.
+  fs.mkdir("memory:///ws/alpha").await.unwrap();
+  fs.write_file("memory:///ws/alpha/tmp.txt", "x").await.unwrap();
+  assert_eq!(fs.remove("memory:///ws/alpha").await.unwrap_err().code, FsErrorCode::DirectoryNotEmpty);
+  fs.remove("memory:///ws/alpha/tmp.txt").await.unwrap();
+  assert_eq!(readdir_names(&fs, "memory:///ws/alpha/").await, vec![]);
+  fs.remove("memory:///ws/alpha").await.unwrap();
+  assert_eq!(readdir_names(&fs, "memory:///ws/").await, vec![("empty_dst".into(), EntryType::Directory)]);
+
+  // Recursive remove cleans subtree while leaving siblings intact.
+  fs.mkdir("memory:///ws/keep").await.unwrap();
+  fs.write_file("memory:///ws/keep/ok.txt", "ok").await.unwrap();
+  fs.remove_all("memory:///ws/empty_dst").await.unwrap();
+  assert_eq!(readdir_names(&fs, "memory:///ws/").await, vec![("keep".into(), EntryType::Directory)]);
+  assert_eq!(readdir_names(&fs, "memory:///ws/keep/").await, vec![("ok.txt".into(), EntryType::File)]);
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_fs_non_quadratic_directory_walk() {
+  let mem = Arc::new(MemoryFs::new());
+  let dir_count = 300usize;
+  let files_per_dir = 8usize;
+  let mut root_map = BTreeMap::new();
+  for d in 0..dir_count {
+    let mut dir_map = BTreeMap::new();
+    for f in 0..files_per_dir {
+      dir_map.insert(format!("f{f}.txt"), MemoryTree::text("v"));
+    }
+    root_map.insert(format!("d{d:03}"), MemoryTree::Dir(dir_map));
+  }
+  mem.populate("memory:///bulk/", &root_map).unwrap();
+
+  let fs = Fs::new();
+  let _guard = fs.mount("memory:", mem).unwrap();
+
+  let walked: Vec<_> = fs.walk("memory:///bulk/").collect().await;
+  let ok_count = walked.into_iter().filter(Result::is_ok).count();
+  assert_eq!(ok_count, dir_count * (files_per_dir + 1));
+
+  // Targeted readdir, subtree rename, and subtree remove only affect their subtree.
+  assert_eq!(readdir_names(&fs, "memory:///bulk/d042/").await.len(), files_per_dir);
+  fs.rename("memory:///bulk/d042", "memory:///bulk/renamed_042").await.unwrap();
+  assert!(!fs.exists("memory:///bulk/d042").await.unwrap());
+  assert_eq!(readdir_names(&fs, "memory:///bulk/renamed_042/").await.len(), files_per_dir);
+
+  fs.remove_all("memory:///bulk/renamed_042").await.unwrap();
+  assert!(!fs.exists("memory:///bulk/renamed_042").await.unwrap());
+  assert_eq!(readdir_names(&fs, "memory:///bulk/").await.len(), dir_count - 1);
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_fs_truncate_and_write_enforce_memory_cap() {
+  // Default MemoryFs enforces DEFAULT_MAX_FILE_BYTES without allocating unbounded memory.
+  let default_mem = Arc::new(MemoryFs::new());
+  assert_eq!(default_mem.max_file_bytes(), MemoryFs::DEFAULT_MAX_FILE_BYTES);
+  let fs = Fs::new();
+  let _g1 = fs.mount("memory:", default_mem).unwrap();
+
+  fs.write_file("memory:///f.bin", "hello").await.unwrap();
+  let before = fs.stat("memory:///f.bin").await.unwrap();
+
+  let oom_err = fs.truncate("memory:///f.bin", u64::MAX).await.unwrap_err();
+  assert_eq!(oom_err.code, FsErrorCode::PermissionDenied);
+  let over_err = fs.truncate("memory:///f.bin", MemoryFs::DEFAULT_MAX_FILE_BYTES + 1).await.unwrap_err();
+  assert_eq!(over_err.code, FsErrorCode::PermissionDenied);
+
+  // Failed truncate must leave content, size, and version untouched.
+  let after = fs.stat("memory:///f.bin").await.unwrap();
+  assert_eq!(after.size, before.size);
+  assert_eq!(after.version, before.version);
+  assert_eq!(fs.read_text("memory:///f.bin").await.unwrap(), "hello");
+
+  // Missing file and directory errors still take precedence.
+  assert_eq!(fs.truncate("memory:///missing.bin", u64::MAX).await.unwrap_err().code, FsErrorCode::NotFound);
+  fs.mkdir("memory:///dir").await.unwrap();
+  assert_eq!(fs.truncate("memory:///dir", u64::MAX).await.unwrap_err().code, FsErrorCode::IsADirectory);
+
+  // Configurable cap enforces limits across truncate, write, append, and populate.
+  let capped_mem = Arc::new(MemoryFs::with_max_file_bytes(16));
+  assert_eq!(capped_mem.max_file_bytes(), 16);
+  let over_tree = BTreeMap::from([("too_big.bin".to_string(), MemoryTree::bytes(vec![b'x'; 17]))]);
+  assert_eq!(capped_mem.populate("capped:///", &over_tree).unwrap_err().code, FsErrorCode::PermissionDenied);
+  let ok_tree = BTreeMap::from([("exact.bin".to_string(), MemoryTree::bytes(vec![b'a'; 16]))]);
+  capped_mem.populate("capped:///", &ok_tree).unwrap();
+
+  let _g2 = fs.mount("capped:", capped_mem).unwrap();
+  assert_eq!(fs.read_bytes("capped:///exact.bin").await.unwrap().len(), 16);
+
+  // Oversized write fails without creating file.
+  assert_eq!(fs.write_file("capped:///new.bin", vec![b'z'; 17]).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert!(!fs.exists("capped:///new.bin").await.unwrap());
+
+  // Write within cap, append exceeding cap fails, truncate at cap succeeds, truncate > cap fails, shrink succeeds.
+  fs.write_file("capped:///grow.bin", "0123456789").await.unwrap();
+  let v0 = fs.stat("capped:///grow.bin").await.unwrap().version;
+  assert_eq!(fs.write_file_with("capped:///grow.bin", "abcdefg", WriteOptions { append: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(fs.read_text("capped:///grow.bin").await.unwrap(), "0123456789");
+  assert_eq!(fs.stat("capped:///grow.bin").await.unwrap().version, v0);
+
+  fs.write_file_with("capped:///grow.bin", "abcdef", WriteOptions { append: true, ..Default::default() }).await.unwrap();
+  assert_eq!(fs.read_text("capped:///grow.bin").await.unwrap(), "0123456789abcdef");
+
+  assert_eq!(fs.truncate("capped:///grow.bin", 17).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(fs.read_text("capped:///grow.bin").await.unwrap(), "0123456789abcdef");
+
+  fs.truncate("capped:///grow.bin", 4).await.unwrap();
+  assert_eq!(fs.read_text("capped:///grow.bin").await.unwrap(), "0123");
+  fs.truncate("capped:///grow.bin", 16).await.unwrap();
+  assert_eq!(fs.read_bytes("capped:///grow.bin").await.unwrap().len(), 16);
+}
