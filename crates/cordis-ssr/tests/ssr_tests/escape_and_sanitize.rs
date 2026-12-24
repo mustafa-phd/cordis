@@ -62,12 +62,24 @@ fn escape_text_attr_style_and_script_json_zero_alloc_and_breakout_protection() {
 
   let rendered =
     render_sync(h("script").attr("id", "app-state").attr("type", "application/json").child(raw(escape_script_json("{\"user\":\"alice\",\"bio\":\"</script><!-- & >\u{2028}\u{2029}\"}").into_owned())));
-  assert!(rendered.starts_with("<script id=\"app-state\" type=\"application/json\">") && rendered.ends_with("</script>") && !rendered.contains("<@/script>"));
+  assert!(rendered.starts_with("<script id=\"app-state\" type=\"application/json\">") && rendered.ends_with("</script>") && rendered.matches("</script>").count() == 1);
   assert!(rendered.contains(r"\u003c/script\u003e\u003c!-- \u0026 \u003e\u2028\u2029"));
   assert_eq!(
     render_sync(h("script").attr("id", "raw-state").attr("type", "application/json").child(raw(escape_script_json("{\"a\":\"<b>&</b>\"}").into_owned()))),
     r#"<script id="raw-state" type="application/json">{"a":"\u003cb\u003e\u0026\u003c/b\u003e"}</script>"#
   );
+
+  // Boundary: non-LS/PS 0xE2 UTF-8 sequences (em-dash E2 80 94, ellipsis E2 80 A6, euro E2 82 AC, arrow E2 86 92)
+  let clean_e2 = r#"{"dash":"a—b","ellipsis":"wait…","price":"€10","dir":"x→y"}"#;
+  assert_borrowed_eq(escape_script_json(clean_e2), clean_e2, "script_json non-LS/PS 0xE2");
+  let mut buf_e2 = String::new();
+  write_escaped_script_json(clean_e2, &mut buf_e2);
+  assert_eq!(buf_e2, clean_e2);
+
+  let mixed_e2 = "{\"lead\":\"—…€→\",\"ls\":\"—\u{2028}—\",\"tag\":\"—</script>&—\",\"ps\":\"…\u{2029}→\"}";
+  let want_mixed_e2 = r#"{"lead":"—…€→","ls":"—\u2028—","tag":"—\u003c/script\u003e\u0026—","ps":"…\u2029→"}"#;
+  assert!(matches!(escape_script_json(mixed_e2), Cow::Owned(_)));
+  assert_esc(escape_script_json, write_escaped_script_json, mixed_e2, want_mixed_e2);
 }
 
 #[test]

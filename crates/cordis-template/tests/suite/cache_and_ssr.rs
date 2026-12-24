@@ -336,12 +336,93 @@ async fn watcher_paths_prefix_index_virtual_urls_symlinks_and_real_fs() {
   std::fs::write(&file, "<p>v2</p>").unwrap();
   wait_until_notified(&notify, Duration::from_secs(5), || fs_cache.read().unwrap().get_by_path(&file).is_none(), "expected real-fs invalidation").await;
   assert!(seen.load(Ordering::Acquire) >= 1);
+
+  // Symlink canonicalization: real symlink root invalidates relative, symlinked, and canonical keys while preserving unrelated roots
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::symlink;
+
+    use cordis_fs::{WatchEvent, WatchOptions, Watcher};
+    use cordis_template::TemplateWatcher;
+
+    let sym_dir = TempDirGuard::new("cordis-tpl-symlink");
+    let real_root = sym_dir.path().join("real");
+    let real_sub = real_root.join("sub");
+    let other_root = sym_dir.path().join("other");
+    std::fs::create_dir_all(&real_sub).unwrap();
+    std::fs::create_dir_all(&other_root).unwrap();
+    std::fs::write(real_sub.join("page.cordis"), "<p>v1</p>").unwrap();
+
+    let link_root = sym_dir.path().join("link");
+    symlink(&real_root, &link_root).unwrap();
+
+    let canonical_root = std::fs::canonicalize(&real_root).unwrap();
+    let canonical_file = canonical_root.join("sub/page.cordis");
+    let symlink_file = link_root.join("sub/page.cordis");
+    let unrelated_file = other_root.join("keep.cordis");
+
+    let sym_cache = Arc::new(RwLock::new(TemplateCache::new()));
+    {
+      let mut c = sym_cache.write().unwrap();
+      c.compile_and_insert("sub/page.cordis", "<p>rel</p>").unwrap();
+      c.compile_and_insert(&symlink_file, "<p>link</p>").unwrap();
+      c.compile_and_insert(&canonical_file, "<p>canon</p>").unwrap();
+      c.compile_and_insert(&unrelated_file, "<p>keep</p>").unwrap();
+    }
+
+    let sym_notify = Arc::new(Notify::new());
+    let sym_notify_cb = Arc::clone(&sym_notify);
+    let link_url = url::Url::from_directory_path(&link_root).unwrap();
+    let sym_watcher = attach_ready_watcher(
+      &fs,
+      link_url.clone(),
+      Arc::clone(&sym_cache),
+      Arc::new(move |_| {
+        sym_notify_cb.notify_waiters();
+      }),
+      "symlink watcher",
+    )
+    .await;
+
+    std::fs::write(&canonical_file, "<p>v2</p>").unwrap();
+    wait_until_notified(
+      &sym_notify,
+      Duration::from_secs(5),
+      || {
+        let c = sym_cache.read().unwrap();
+        c.get_by_path("sub/page.cordis").is_none() && c.get_by_path(&symlink_file).is_none() && c.get_by_path(&canonical_file).is_none()
+      },
+      "expected symlink watcher invalidation",
+    )
+    .await;
+    assert!(sym_cache.read().unwrap().get_by_path(&unrelated_file).is_some(), "unrelated root must survive symlinked file invalidation");
+    sym_watcher.dispose();
+
+    // WatchEventKind::Any overflow on raw symlink URL and canonical URL evicts watched + relative keys, preserving unrelated roots
+    let overflow_watcher = Arc::new(Watcher::new(link_url.clone(), WatchOptions::default()));
+    let _overflow_tpl = TemplateWatcher::attach(Arc::clone(&overflow_watcher), Arc::clone(&sym_cache), None);
+    for event_url in [link_url, url::Url::from_directory_path(&canonical_root).unwrap()] {
+      {
+        let mut c = sym_cache.write().unwrap();
+        c.compile_and_insert("sub/page.cordis", "<p>rel</p>").unwrap();
+        c.compile_and_insert(&symlink_file, "<p>link</p>").unwrap();
+        c.compile_and_insert(&canonical_file, "<p>canon</p>").unwrap();
+        c.compile_and_insert(&unrelated_file, "<p>keep</p>").unwrap();
+      }
+      overflow_watcher.emit_event(WatchEvent { url: event_url, kind: WatchEventKind::Any });
+      let c = sym_cache.read().unwrap();
+      assert!(c.get_by_path("sub/page.cordis").is_none());
+      assert!(c.get_by_path(&symlink_file).is_none());
+      assert!(c.get_by_path(&canonical_file).is_none());
+      assert!(c.get_by_path(&unrelated_file).is_some());
+    }
+  }
 }
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn server_routes_buffered_streaming_redaction_csp_scoping_semaphore_and_tcp() {
-  use cordis_server::{BodyLimit, Headers, Request, Server, ServerConfig};
+  use cordis_server::{BodyLimit, Headers, Request, Server, ServerConfig, ServerRequestEvent};
   use cordis_template::{mount_template_route, mount_template_stream_route};
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -353,6 +434,21 @@ async fn server_routes_buffered_streaming_redaction_csp_scoping_semaphore_and_tc
 
   // Buffered & streaming routes, nested components, CSP nonce rotation, custom CSP preservation, error redaction, 404 before stream
   let (ctx, server, svc) = start_server_with_templates(None).await;
+  let custom_csp = "default-src 'self'; script-src 'strict-dynamic'";
+  ctx
+    .events()
+    .on_cascade_async::<ServerRequestEvent, _>(
+      move |p, next| {
+        Box::pin(async move {
+          if p.req.path() == "/custom-csp" {
+            p.res.set_header("content-security-policy", custom_csp);
+          }
+          next().await
+        })
+      },
+      Default::default(),
+    )
+    .unwrap();
   let errors = observe_server_errors(&ctx);
   let secret = "SECRET_DB_PASSWORD_XYZ";
   svc.register_host_fn("fail_secret", move |_| Err(secret.to_owned()));
@@ -367,6 +463,7 @@ async fn server_routes_buffered_streaming_redaction_csp_scoping_semaphore_and_tc
   );
 
   mount_template_route(&ctx, "/buf", "app/page.cordis", |_| props([("who", "world".into())])).unwrap();
+  mount_template_route(&ctx, "/custom-csp", "app/page.cordis", |_| props([("who", "custom".into())])).unwrap();
   mount_template_stream_route(&ctx, "/stream", "app/page.cordis", |_| props([("who", "stream".into())])).unwrap();
   mount_template_route(&ctx, "/err", "app/err.cordis", |_| HashMap::new()).unwrap();
   mount_template_stream_route(&ctx, "/missing", "app/does-not-exist.cordis", |_| HashMap::new()).unwrap();
@@ -377,6 +474,11 @@ async fn server_routes_buffered_streaming_redaction_csp_scoping_semaphore_and_tc
   let n1 = extract_csp_nonce(&h1.get("content-security-policy").unwrap());
   let (_, h2, _) = inject_bytes(&server, "/buf").await;
   assert_ne!(n1, extract_csp_nonce(&h2.get("content-security-policy").unwrap()), "CSP nonce must rotate per request");
+
+  // Upstream custom CSP header must be preserved without overwriting
+  let (st_csp, h_csp, b_csp) = inject_bytes(&server, "/custom-csp").await;
+  assert_eq!((st_csp, b_csp.as_str()), (200, "<div><b>custom</b></div>"));
+  assert_eq!(h_csp.get("content-security-policy").as_deref(), Some(custom_csp));
 
   let (sts, hs, bs) = inject_stream(&server, "/stream").await;
   assert_eq!(sts, 200);
@@ -396,12 +498,22 @@ async fn server_routes_buffered_streaming_redaction_csp_scoping_semaphore_and_tc
   let (stm, _, _) = inject_bytes(&server, "/missing").await;
   assert_eq!(stm, 404);
 
-  // Scoped server routes enforce namespace bounds at mount and render
+  // Scoped server routes enforce monotonic nested namespace bounds at mount and render
   let scoped_ctx = ctx.extend().intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("app".into()) });
   assert!(mount_template_route(&scoped_ctx, "/bad-mount", "../other/priv.cordis", |_| HashMap::new()).is_err());
   mount_template_route(&scoped_ctx, "/scoped-ok", "page.cordis", |_| props([("who", "ns".into())])).unwrap();
   let (st_sc, _, b_sc) = inject_bytes(&server, "/scoped-ok").await;
   assert_eq!((st_sc, b_sc.as_str()), (200, "<div><b>ns</b></div>"));
+
+  let nested_none = scoped_ctx.intercept::<TemplateService>(TemplateInterceptMeta { namespace: None });
+  mount_template_route(&nested_none, "/nested-ok", "page.cordis", |_| props([("who", "nested".into())])).unwrap();
+  let (st_ns, _, b_ns) = inject_bytes(&server, "/nested-ok").await;
+  assert_eq!((st_ns, b_ns.as_str()), (200, "<div><b>nested</b></div>"));
+
+  let disjoint_ctx = scoped_ctx.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("other".into()) });
+  assert!(matches!(mount_template_route(&disjoint_ctx, "/bad-disjoint", "priv.cordis", |_| HashMap::new()), Err(TemplateError::Cache(_))));
+  let empty_ns_ctx = scoped_ctx.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some(String::new()) });
+  assert!(matches!(mount_template_route(&empty_ns_ctx, "/bad-empty", "app/page.cordis", |_| HashMap::new()), Err(TemplateError::Cache(_))));
 
   // Concurrency semaphore (503 TEMPLATE_OVERLOADED + retry-after: 1) & blocking offload
   let lim_cfg = TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::ZERO, ..Default::default() };
@@ -429,23 +541,77 @@ async fn server_routes_buffered_streaming_redaction_csp_scoping_semaphore_and_tc
   assert_eq!((st200, b200.as_str()), (200, "<p>done</p>"));
 
   // Real loopback TCP: streaming error redaction & disconnect triggers cancel-on-drop
+  async fn tcp_get(addr: &str, path: &str) -> (u16, String, String) {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&raw[..split]).unwrap().to_owned();
+    let status = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { decode_chunked_strict(&raw[split + 4..]).unwrap() } else { raw[split + 4..].to_vec() };
+    (status, head, String::from_utf8(body).unwrap())
+  }
+
   let tcp_ctx = cordis_core::Context::new();
+  let tcp_errors = observe_server_errors(&tcp_ctx);
   let tcp_srv = Server::start(&tcp_ctx, ServerConfig { host: "127.0.0.1".into(), port: 0, max_port: None, ..Default::default() }).await.unwrap();
-  tcp_ctx.use_component(template_component_with_config(TemplateConfig::default())).unwrap().await_active().await.unwrap();
+  let tcp_cfg = TemplateConfig {
+    limits: cordis_template::VmLimits { max_allocations: 2 * 1024 * 1024, ..Default::default() },
+    max_concurrent_renders: 1,
+    render_permit_timeout: Duration::from_secs(2),
+    ..TemplateConfig::default()
+  };
+  tcp_ctx.use_component(template_component_with_config(tcp_cfg)).unwrap().await_active().await.unwrap();
   let tcp_svc = tcp_ctx.get_service::<TemplateService>().unwrap();
+  let tcp_secret = "secret-live-tcp-stack-trace";
+  tcp_svc.register_host_fn("tcp_boom", move |_| Err(tcp_secret.to_owned()));
   tcp_svc.register_template("ok.cordis", "<p>tcp-ok</p>").unwrap();
+  tcp_svc.register_template("boom.cordis", "<p>{tcp_boom()}</p>").unwrap();
+  tcp_svc.register_template("big.cordis", "{#each xs as x}<p>{pad}</p>{/each}").unwrap();
   mount_template_stream_route(&tcp_ctx, "/tcp-ok", "ok.cordis", |_| HashMap::new()).unwrap();
+  mount_template_route(&tcp_ctx, "/tcp-err-buf", "boom.cordis", |_| HashMap::new()).unwrap();
+  mount_template_stream_route(&tcp_ctx, "/tcp-err-stream", "boom.cordis", |_| HashMap::new()).unwrap();
+  let chunk_pad = "x".repeat(2048);
+  mount_template_stream_route(&tcp_ctx, "/tcp-big", "big.cordis", move |_| {
+    props([("xs", TemplateValue::List((0..512).map(TemplateValue::Int).collect())), ("pad", TemplateValue::from(chunk_pad.as_str()))])
+  })
+  .unwrap();
   let addr = format!("127.0.0.1:{}", tcp_srv.port());
 
-  let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
-  stream.write_all(b"GET /tcp-ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
-  let mut raw = Vec::new();
-  stream.read_to_end(&mut raw).await.unwrap();
-  let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-  let head = std::str::from_utf8(&raw[..split]).unwrap();
-  assert!(head.starts_with("HTTP/1.1 200"));
-  let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { decode_chunked_strict(&raw[split + 4..]).unwrap() } else { raw[split + 4..].to_vec() };
-  assert_eq!(std::str::from_utf8(&body).unwrap(), "<p>tcp-ok</p>");
+  let (st_ok, head_ok, body_ok) = tcp_get(&addr, "/tcp-ok").await;
+  assert_eq!((st_ok, body_ok.as_str()), (200, "<p>tcp-ok</p>"));
+  let csp_line = head_ok.lines().find(|l| l.to_ascii_lowercase().starts_with("content-security-policy:")).unwrap();
+  let tcp_n1 = extract_csp_nonce(csp_line.split_once(':').unwrap().1.trim());
+  let (_, head_ok2, _) = tcp_get(&addr, "/tcp-ok").await;
+  let csp_line2 = head_ok2.lines().find(|l| l.to_ascii_lowercase().starts_with("content-security-policy:")).unwrap();
+  assert_ne!(tcp_n1, extract_csp_nonce(csp_line2.split_once(':').unwrap().1.trim()));
+
+  // Real loopback TCP 500 error redaction for both buffered and streaming routes
+  for path in ["/tcp-err-buf", "/tcp-err-stream"] {
+    let (st_err, _, body_err) = tcp_get(&addr, path).await;
+    assert_eq!(st_err, 500, "expected 500 for {path}, got {st_err}: {body_err}");
+    assert!(!body_err.contains(tcp_secret), "leaked secret over TCP for {path}: {body_err}");
+  }
+  {
+    let seen = tcp_errors.lock().unwrap();
+    assert!(seen.len() >= 2, "expected ServerErrorEvent for both TCP 500 routes: {seen:?}");
+    assert!(seen.iter().all(|m| !m.contains(tcp_secret)), "ServerErrorEvent leaked secret: {seen:?}");
+  }
+
+  // Real TCP disconnect mid-stream drops GuardedTemplateStream -> CancelOnDrop arms cancellation & releases permit
+  let mut disc_stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+  disc_stream.write_all(b"GET /tcp-big HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+  disc_stream.flush().await.unwrap();
+  let mut head_buf = [0u8; 64];
+  let n = tokio::time::timeout(Duration::from_secs(2), disc_stream.read(&mut head_buf)).await.expect("initial stream bytes timed out").unwrap();
+  assert!(n > 0 && std::str::from_utf8(&head_buf[..n]).unwrap_or("").starts_with("HTTP/1.1 200"));
+  drop(disc_stream);
+
+  let (st_after, _, body_after) = tokio::time::timeout(Duration::from_secs(2), inject_stream(&tcp_srv, "/tcp-ok")).await.expect("server must serve /tcp-ok after TCP disconnect");
+  assert_eq!((st_after, body_after.as_str()), (200, "<p>tcp-ok</p>"));
+  tokio::time::timeout(Duration::from_secs(5), tcp_srv.close()).await.expect("server close must drain cleanly after TCP disconnect");
 
   // Keep Request/Headers/BodyLimit import used cleanly
   let _ = Request::new("GET", "/", Headers::new(), None, BodyLimit::default());
