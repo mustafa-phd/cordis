@@ -740,3 +740,67 @@ fn logger_service_implements_cordis_core_service_and_scoped_exporter_disposal() 
   assert!(svc.register_exporter_scoped(&stale_ctx, Arc::clone(&late) as _).is_err());
   assert!(!svc.has_external_exporter() && late.flushes() == 0);
 }
+
+#[test]
+fn lazy_log_macros_short_circuit_and_emit_structured_fields() {
+  use cordis_logger::{log_debug, log_error, log_event, log_info, log_trace, log_warn};
+
+  let svc = service_clean();
+  let rec = rec_exporter(LoggerLevel::Info);
+  svc.register_exporter(rec.clone());
+  let logger = svc.logger("macro:svc");
+
+  let evals = AtomicUsize::new(0);
+  let bump = |v: u64| -> u64 {
+    evals.fetch_add(1, Ordering::Relaxed);
+    v
+  };
+  let bump_str = |s: &'static str| -> &'static str {
+    evals.fetch_add(1, Ordering::Relaxed);
+    s
+  };
+
+  // Disabled levels must short-circuit BEFORE evaluating format args or structured field expressions.
+  let sn0 = svc.sequence_number();
+  log_debug!(logger, "never {}", bump(1));
+  log_debug!(&logger, user = %bump_str("alice"), count = bump(2), dbg = ?bump(3); "never {}", bump(4));
+  log_trace!(logger, "http.path" = bump_str("/health"), ok = { evals.fetch_add(1, Ordering::Relaxed); true }; "trace {}", bump(5));
+  log_event!(logger, Trace, k = bump(6));
+  assert_eq!((evals.load(Ordering::Relaxed), svc.sequence_number(), rec.len()), (0, sn0, 0));
+
+  // Completely disabled service (buffer=0, no exporters) skips even Error/Warn/Info.
+  let off_svc = service_clean();
+  off_svc.set_buffer_size(0);
+  let off_log = off_svc.logger("macro:off");
+  log_error!(off_log, code = bump(500); "err {}", bump(1));
+  log_warn!(off_log, "warn {}", bump(2));
+  log_info!(off_log, k = %bump_str("v"); "info {}", bump(3));
+  assert_eq!((evals.load(Ordering::Relaxed), off_svc.sequence_number()), (0, 0));
+
+  // Enabled levels evaluate expressions and record typed/formatted structured fields.
+  let trace_rec = rec_exporter(LoggerLevel::Trace);
+  svc.register_exporter(trace_rec.clone());
+  let user = "bob";
+  log_error!(logger, code = 500u16, user = %user; "failed {}", bump(10));
+  log_warn!(&logger, "http.method" = "POST", retry = true, detail = ?vec![1, 2]; "retrying");
+  log_info!(logger, "plain info {}", bump(20));
+  log_debug!(logger, offset = -3i32, opt = None::<&str>,);
+  log_trace!(logger, "plain literal");
+  log_event!(logger, Info, via = "event",; "custom {}", 7);
+
+  assert_eq!(evals.load(Ordering::Relaxed), 2);
+  let msgs = trace_rec.snapshot();
+  assert_eq!(msgs.len(), 6);
+  assert_eq!(
+    (msgs[0].kind, msgs[0].args[0].as_str(), msgs[0].bindings.get("code"), msgs[0].bindings.get("user")),
+    (LoggerType::Error, Some("failed 10"), Some(&LogValue::Uint(500)), Some(&LogValue::from("bob")))
+  );
+  assert_eq!(
+    (msgs[1].kind, msgs[1].args[0].as_str(), msgs[1].bindings.get("http.method"), msgs[1].bindings.get("retry"), msgs[1].bindings.get("detail")),
+    (LoggerType::Warn, Some("retrying"), Some(&LogValue::from("POST")), Some(&LogValue::Bool(true)), Some(&LogValue::from("[1, 2]")))
+  );
+  assert_eq!((msgs[2].kind, msgs[2].args[0].as_str()), (LoggerType::Info, Some("plain info 20")));
+  assert_eq!((msgs[3].kind, msgs[3].args.is_empty(), msgs[3].bindings.get("offset"), msgs[3].bindings.get("opt")), (LoggerType::Debug, true, Some(&LogValue::Int(-3)), Some(&LogValue::Null)));
+  assert_eq!((msgs[4].kind, msgs[4].args[0].as_str()), (LoggerType::Trace, Some("plain literal")));
+  assert_eq!((msgs[5].kind, msgs[5].args[0].as_str(), msgs[5].bindings.get("via")), (LoggerType::Info, Some("custom 7"), Some(&LogValue::from("event"))));
+}
