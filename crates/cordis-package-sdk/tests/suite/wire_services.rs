@@ -46,6 +46,23 @@ fn wire_fs_and_service_dtos_round_trip() {
   assert_eq!(decode::<KvSetWithTtlRequest>(&encode(&kv_set).unwrap()).unwrap(), kv_set);
   let kv_inc = KvIncrementRequest { store: "cache".to_owned(), key: "n".to_owned(), delta: -2, ttl_ms: Some(1_000) };
   assert_eq!(decode::<KvIncrementRequest>(&encode(&kv_inc).unwrap()).unwrap(), kv_inc);
+  let kv_page_req = cordis_package_sdk::services::kv::KvListKeysPageRequest { store: "cache".to_owned(), prefix: Some("p:".to_owned()), cursor: Some("p:1".to_owned()), limit: Some(10) };
+  assert_eq!(decode::<cordis_package_sdk::services::kv::KvListKeysPageRequest>(&encode(&kv_page_req).unwrap()).unwrap(), kv_page_req);
+  let kv_page_res = cordis_package_sdk::services::kv::KvListKeysPageResponse { keys: vec!["p:2".to_owned()], next_cursor: Some("p:2".to_owned()) };
+  assert_eq!(decode::<cordis_package_sdk::services::kv::KvListKeysPageResponse>(&encode(&kv_page_res).unwrap()).unwrap(), kv_page_res);
+  let kv_cas_res = cordis_package_sdk::services::kv::KvCompareAndSwapResponse { result: cordis_package_sdk::services::kv::KvCasResult::Conflict { current_version: Some(3) } };
+  assert_eq!(decode::<cordis_package_sdk::services::kv::KvCompareAndSwapResponse>(&encode(&kv_cas_res).unwrap()).unwrap(), kv_cas_res);
+  let kv_ver_res = cordis_package_sdk::services::kv::KvGetVersionedResponse { entry: Some(cordis_package_sdk::services::kv::KvVersionedValue { value: b"v".to_vec(), version: 4 }) };
+  assert_eq!(decode::<cordis_package_sdk::services::kv::KvGetVersionedResponse>(&encode(&kv_ver_res).unwrap()).unwrap(), kv_ver_res);
+  let kv_set_many = cordis_package_sdk::services::kv::KvSetManyRequest {
+    store: "cache".to_owned(),
+    entries: vec![cordis_package_sdk::services::kv::KvSetEntry { key: "k".to_owned(), value: b"v".to_vec(), ttl_ms: None }],
+  };
+  assert_eq!(decode::<cordis_package_sdk::services::kv::KvSetManyRequest>(&encode(&kv_set_many).unwrap()).unwrap(), kv_set_many);
+  let kv_get_many = cordis_package_sdk::services::kv::KvGetManyResponse { values: vec![Some(b"v".to_vec()), None] };
+  assert_eq!(decode::<cordis_package_sdk::services::kv::KvGetManyResponse>(&encode(&kv_get_many).unwrap()).unwrap(), kv_get_many);
+  let kv_del_many = cordis_package_sdk::services::kv::KvDeleteManyResponse { deleted: 2 };
+  assert_eq!(decode::<cordis_package_sdk::services::kv::KvDeleteManyResponse>(&encode(&kv_del_many).unwrap()).unwrap(), kv_del_many);
 
   let log_entry = LogEntry { level: LogLevel::Warn, target: "plug".to_owned(), message: "msg".to_owned(), fields: vec![("k".to_owned(), "v".to_owned())] };
   assert_eq!(decode::<LogEntry>(&encode(&log_entry).unwrap()).unwrap(), log_entry);

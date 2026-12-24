@@ -1318,8 +1318,9 @@ pub mod kv {
   use crate::bridges::{decode_rpc, encode_rpc};
   use crate::wire::services::SERVICE_KV;
   use crate::wire::services::kv::{
-    KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse,
-    KvSetRequest, KvSetWithTtlRequest,
+    KvCasResult, KvCompareAndSwapRequest, KvCompareAndSwapResponse, KvDeleteManyRequest, KvDeleteManyResponse, KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetManyRequest,
+    KvGetRequest, KvGetVersionedRequest, KvIncrementRequest, KvIncrementResponse, KvListKeysPageRequest, KvListKeysPageResponse, KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse,
+    KvSetEntry, KvSetManyRequest, KvSetRequest, KvSetWithTtlRequest, KvVersionedValue,
   };
   use cordis_core::lock::{read, write};
   use std::cmp::Reverse;
@@ -1336,10 +1337,27 @@ pub mod kv {
   pub const DEFAULT_MAX_TOTAL_KEYS: usize = 100_000;
   pub const DEFAULT_MAX_BYTES_PER_STORE: usize = 16 * 1024 * 1024;
   pub const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+  pub const DEFAULT_MAX_BATCH_ITEMS: usize = 1_024;
 
   #[derive(serde::Serialize)]
   struct BorrowedKvGetResponse<'a> {
     value: Option<&'a [u8]>,
+  }
+
+  #[derive(serde::Serialize)]
+  struct BorrowedKvVersionedValue<'a> {
+    value: &'a [u8],
+    version: u64,
+  }
+
+  #[derive(serde::Serialize)]
+  struct BorrowedKvGetVersionedResponse<'a> {
+    entry: Option<BorrowedKvVersionedValue<'a>>,
+  }
+
+  #[derive(serde::Serialize)]
+  struct BorrowedKvGetManyResponse<'a> {
+    values: Vec<Option<&'a [u8]>>,
   }
 
   struct KvEntry {
@@ -1407,6 +1425,7 @@ pub mod kv {
     max_total_keys: AtomicUsize,
     max_bytes_per_store: AtomicUsize,
     max_total_bytes: AtomicUsize,
+    max_batch_items: AtomicUsize,
     clock_offset_ms: std::sync::atomic::AtomicU64,
   }
 
@@ -1420,6 +1439,7 @@ pub mod kv {
         max_total_keys: AtomicUsize::new(DEFAULT_MAX_TOTAL_KEYS),
         max_bytes_per_store: AtomicUsize::new(DEFAULT_MAX_BYTES_PER_STORE),
         max_total_bytes: AtomicUsize::new(DEFAULT_MAX_TOTAL_BYTES),
+        max_batch_items: AtomicUsize::new(DEFAULT_MAX_BATCH_ITEMS),
         clock_offset_ms: std::sync::atomic::AtomicU64::new(0),
       }
     }
@@ -1603,6 +1623,7 @@ pub mod kv {
       with_max_total_keys => max_total_keys,
       with_max_bytes_per_store => max_bytes_per_store,
       with_max_total_bytes => max_total_bytes,
+      with_max_batch_items => max_batch_items,
     );
 
     pub fn advance_clock(&self, delta: Duration) {
@@ -1841,6 +1862,359 @@ pub mod kv {
     pub fn list_keys_bounded(&self, store: &str, prefix: Option<&str>, max_bytes: usize) -> Result<Vec<String>, String> {
       self.list_keys_impl(store, prefix, Some(max_bytes))
     }
+
+    pub fn list_keys_page(&self, store: &str, prefix: Option<&str>, cursor: Option<&str>, limit: Option<u32>, max_bytes: usize) -> Result<KvListKeysPageResponse, String> {
+      let empty_encoded = Self::postcard_varint_len(0) + 1;
+      if empty_encoded > max_bytes {
+        return Err(format!("kv list_keys_page payload ({empty_encoded} bytes) exceeds maximum allowed ({max_bytes} bytes)"));
+      }
+      if limit == Some(0) {
+        return Ok(KvListKeysPageResponse { keys: Vec::new(), next_cursor: None });
+      }
+      let now = self.inner.now();
+      let Some(bucket) = self.inner.get_bucket(store) else {
+        return Ok(KvListKeysPageResponse { keys: Vec::new(), next_cursor: None });
+      };
+      let g = read(&bucket);
+      let pfx = prefix.filter(|p| !p.is_empty());
+      let start_bound = match (cursor, pfx) {
+        (Some(c), Some(p)) if c >= p => Bound::Excluded(c),
+        (Some(_), Some(p)) => Bound::Included(p),
+        (Some(c), None) => Bound::Excluded(c),
+        (None, Some(p)) => Bound::Included(p),
+        (None, None) => Bound::Unbounded,
+      };
+      let max_items = limit.map(|l| l as usize);
+      let mut keys: Vec<String> = Vec::new();
+      let mut keys_encoded_bytes = 0usize;
+      let mut last_key_frame = 0usize;
+      let mut has_more = false;
+      for k in g.sorted_keys.range::<str, _>((start_bound, Bound::Unbounded)) {
+        if let Some(p) = pfx
+          && !k.starts_with(p)
+        {
+          break;
+        }
+        if !g.entries.get(k).is_some_and(|e| e.expires_at.is_none_or(|t| t > now)) {
+          continue;
+        }
+        let key_frame = Self::postcard_varint_len(k.len()).checked_add(k.len()).ok_or_else(|| format!("kv list_keys_page payload exceeds maximum allowed ({max_bytes} bytes)"))?;
+        if keys.is_empty() {
+          let without_cursor = Self::postcard_varint_len(1).checked_add(key_frame).and_then(|n| n.checked_add(1));
+          if without_cursor.is_none_or(|total| total > max_bytes) {
+            return Err(format!("kv list_keys_page single key ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", k.len()));
+          }
+          keys.push(k.as_ref().to_owned());
+          keys_encoded_bytes = key_frame;
+          last_key_frame = key_frame;
+          continue;
+        }
+        let at_limit = max_items.is_some_and(|lim| keys.len() >= lim);
+        let next_keys_bytes = keys_encoded_bytes.checked_add(key_frame);
+        let with_cursor_if_added = next_keys_bytes.and_then(|kb| Self::postcard_varint_len(keys.len() + 1).checked_add(kb)).and_then(|n| n.checked_add(1)).and_then(|n| n.checked_add(key_frame));
+        if !at_limit && with_cursor_if_added.is_some_and(|total| total <= max_bytes) {
+          keys.push(k.as_ref().to_owned());
+          keys_encoded_bytes = next_keys_bytes.expect("checked");
+          last_key_frame = key_frame;
+          continue;
+        }
+        // Stopping before `k`; verify current page + `next_cursor = Some(keys.last())` fits.
+        let current_with_cursor = Self::postcard_varint_len(keys.len()).checked_add(keys_encoded_bytes).and_then(|n| n.checked_add(1)).and_then(|n| n.checked_add(last_key_frame));
+        if current_with_cursor.is_none_or(|total| total > max_bytes) {
+          return Err(format!("kv list_keys_page single key with cursor exceeds maximum allowed ({max_bytes} bytes)"));
+        }
+        has_more = true;
+        break;
+      }
+      let next_cursor = if has_more { keys.last().cloned() } else { None };
+      Ok(KvListKeysPageResponse { keys, next_cursor })
+    }
+
+    pub fn get_versioned_shared(&self, store: &str, key: &str) -> Option<(Arc<[u8]>, u64)> {
+      let now = self.inner.now();
+      let bucket = self.inner.get_bucket(store)?;
+      let g = read(&bucket);
+      g.entries.get(key).filter(|e| e.expires_at.is_none_or(|t| t > now)).map(|e| (Arc::clone(&e.value), e.version))
+    }
+
+    pub fn get_versioned(&self, store: &str, key: &str) -> Option<KvVersionedValue> {
+      self.get_versioned_shared(store, key).map(|(v, version)| KvVersionedValue { value: v.to_vec(), version })
+    }
+
+    pub fn compare_and_swap(&self, store: String, key: String, expected_version: Option<u64>, mut value: Vec<u8>, ttl_ms: Option<u64>) -> Result<KvCasResult, String> {
+      let now = self.inner.now();
+      if ttl_ms == Some(0) {
+        let bucket = self.inner.get_or_create_bucket(&store);
+        let mut g = write(&bucket);
+        let (rk, rb) = g.purge_expired(now);
+        let current_version = g.entries.get(key.as_str()).filter(|e| e.expires_at.is_none_or(|t| t > now)).map(|e| e.version);
+        if current_version != expected_version {
+          drop(g);
+          self.inner.apply_purged(rk, rb);
+          return Ok(KvCasResult::Conflict { current_version });
+        }
+        let removed = g.remove_entry(key.as_str(), true);
+        g.next_version = g.next_version.wrapping_add(1);
+        let version = g.next_version;
+        drop(g);
+        self.inner.apply_purged(rk, rb);
+        if let Some((entry_bytes, old)) = removed {
+          drop(old);
+          self.inner.apply_purged(1, entry_bytes);
+        }
+        return Ok(KvCasResult::Swapped { version });
+      }
+      let expires_at = ttl_ms.and_then(|ms| now.checked_add(Duration::from_millis(ms)));
+      let bucket = self.inner.get_or_create_bucket(&store);
+      let mut retried = false;
+      loop {
+        let outcome = {
+          let mut g = write(&bucket);
+          let (rk, rb) = g.purge_expired(now);
+          self.inner.apply_purged(rk, rb);
+          let current_version = g.entries.get(key.as_str()).filter(|e| e.expires_at.is_none_or(|t| t > now)).map(|e| e.version);
+          if current_version != expected_version {
+            return Ok(KvCasResult::Conflict { current_version });
+          }
+          match self.inner.put_into_bucket(&store, &mut g, &key, value, expires_at) {
+            Ok(old) => Ok((g.next_version, old)),
+            Err(Err(fatal)) => return Err(fatal),
+            Err(Ok((global_err, returned_val))) => {
+              if retried {
+                return Err(KvInner::format_reserve_err(global_err));
+              }
+              Err(returned_val)
+            }
+          }
+        };
+        match outcome {
+          Ok((version, old)) => {
+            drop(old);
+            return Ok(KvCasResult::Swapped { version });
+          }
+          Err(returned_val) => {
+            value = returned_val;
+            self.inner.purge_all_expired(now);
+            retried = true;
+          }
+        }
+      }
+    }
+
+    fn check_batch_len(&self, op: &str, len: usize) -> Result<(), String> {
+      let max = self.inner.max_batch_items.load(Ordering::Acquire);
+      if len > max { Err(format!("kv {op} batch size ({len}) exceeds maximum allowed ({max} items)")) } else { Ok(()) }
+    }
+
+    pub fn get_many_bounded(&self, store: &str, keys: &[String], max_bytes: usize) -> Result<Vec<Option<Arc<[u8]>>>, String> {
+      self.check_batch_len("get_many", keys.len())?;
+      let min_encoded = Self::postcard_varint_len(keys.len()).checked_add(keys.len());
+      if min_encoded.is_none_or(|n| n > max_bytes) {
+        return Err(format!("kv get_many payload exceeds maximum allowed ({max_bytes} bytes)"));
+      }
+      if keys.is_empty() {
+        return Ok(Vec::new());
+      }
+      let now = self.inner.now();
+      let Some(bucket) = self.inner.get_bucket(store) else {
+        return Ok(vec![None; keys.len()]);
+      };
+      let g = read(&bucket);
+      let mut total_encoded = Self::postcard_varint_len(keys.len());
+      let mut values = Vec::with_capacity(keys.len());
+      for key in keys {
+        let entry = g.entries.get(key.as_str()).filter(|e| e.expires_at.is_none_or(|t| t > now));
+        let item_bytes = match entry {
+          Some(e) => 1usize.checked_add(Self::postcard_varint_len(e.value.len())).and_then(|n| n.checked_add(e.value.len())),
+          None => Some(1),
+        };
+        let next_total = item_bytes.and_then(|b| total_encoded.checked_add(b));
+        let Some(next_total) = next_total else {
+          return Err(format!("kv get_many payload exceeds maximum allowed ({max_bytes} bytes)"));
+        };
+        if next_total > max_bytes {
+          return Err(format!("kv get_many payload ({next_total} bytes) exceeds maximum allowed ({max_bytes} bytes)"));
+        }
+        total_encoded = next_total;
+        values.push(entry.map(|e| Arc::clone(&e.value)));
+      }
+      Ok(values)
+    }
+
+    pub fn get_many(&self, store: &str, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
+      self.get_many_bounded(store, keys, usize::MAX).map(|vals| vals.into_iter().map(|v| v.map(|a| a.to_vec())).collect())
+    }
+
+    pub fn set_many(&self, store: String, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> Result<(), String> {
+      self.check_batch_len("set_many", entries.len())?;
+      for entry in &entries {
+        if let Some(max) = max_value_bytes {
+          check_kv_val_len(entry.value.len(), max)?;
+        }
+        if let Some(ttl_ms) = entry.ttl_ms {
+          validate_kv_ttl_ms(ttl_ms)?;
+        }
+        entry.key.len().checked_add(entry.value.len()).ok_or_else(|| "kv entry byte size overflow".to_owned())?;
+      }
+      if entries.is_empty() {
+        return Ok(());
+      }
+      // Deduplicate keys (last-write-wins) in O(k) before locking.
+      let mut last_idx: HashMap<&str, usize> = HashMap::with_capacity(entries.len());
+      for (idx, entry) in entries.iter().enumerate() {
+        last_idx.insert(entry.key.as_str(), idx);
+      }
+      let mut effective_indices: Vec<usize> = last_idx.into_values().collect();
+      effective_indices.sort_unstable();
+      let mut effective: Vec<KvSetEntry> = Vec::with_capacity(effective_indices.len());
+      let mut iter = entries.into_iter().enumerate();
+      for target in effective_indices {
+        for (idx, item) in iter.by_ref() {
+          if idx == target {
+            effective.push(item);
+            break;
+          }
+        }
+      }
+      let has_any_set = effective.iter().any(|e| e.ttl_ms != Some(0));
+      let bucket = if has_any_set {
+        self.inner.get_or_create_bucket(&store)
+      } else {
+        let Some(b) = self.inner.get_bucket(&store) else {
+          return Ok(());
+        };
+        b
+      };
+      let now = self.inner.now();
+      let mut retried = false;
+      let displaced = loop {
+        let mut g = write(&bucket);
+        let (rk, rb) = g.purge_expired(now);
+        self.inner.apply_purged(rk, rb);
+        let (mut added_keys, mut removed_keys, mut old_bytes, mut new_bytes) = (0usize, 0usize, 0usize, 0usize);
+        for entry in &effective {
+          let existing = g.entries.get(entry.key.as_str());
+          if let Some(e) = existing {
+            old_bytes = old_bytes.checked_add(entry.key.len().saturating_add(e.value.len())).ok_or_else(|| "kv store byte size overflow".to_owned())?;
+          }
+          if entry.ttl_ms == Some(0) {
+            if existing.is_some() {
+              removed_keys += 1;
+            }
+          } else {
+            if existing.is_none() {
+              added_keys += 1;
+            }
+            let entry_bytes = entry.key.len().checked_add(entry.value.len()).ok_or_else(|| "kv entry byte size overflow".to_owned())?;
+            new_bytes = new_bytes.checked_add(entry_bytes).ok_or_else(|| "kv store byte size overflow".to_owned())?;
+          }
+        }
+        let max_keys_per_store = self.inner.max_keys_per_store.load(Ordering::Acquire);
+        let next_store_keys = g.entries.len().saturating_sub(removed_keys).checked_add(added_keys).ok_or_else(|| "kv store key count overflow".to_owned())?;
+        if next_store_keys > max_keys_per_store {
+          return Err(format!("kv store {store:?} key limit exceeded (max {max_keys_per_store} keys per store)"));
+        }
+        let max_bytes_per_store = self.inner.max_bytes_per_store.load(Ordering::Acquire);
+        let next_store_bytes = g.bytes.saturating_sub(old_bytes).checked_add(new_bytes).ok_or_else(|| "kv store byte size overflow".to_owned())?;
+        if next_store_bytes > max_bytes_per_store {
+          return Err(format!("kv store {store:?} byte limit exceeded ({next_store_bytes} > {max_bytes_per_store} bytes)"));
+        }
+        let net_add_keys = added_keys.saturating_sub(removed_keys);
+        match self.inner.try_reserve_global(net_add_keys, old_bytes, new_bytes) {
+          Ok(()) => {
+            if removed_keys > added_keys {
+              self.inner.total_keys.fetch_sub(removed_keys - added_keys, Ordering::AcqRel);
+            }
+            let mut displaced = Vec::new();
+            let mut touched_ttl = false;
+            for entry in effective {
+              if entry.ttl_ms == Some(0) {
+                if let Some((_, old)) = g.remove_entry(&entry.key, false) {
+                  if old.expires_at.is_some() {
+                    touched_ttl = true;
+                  }
+                  displaced.push(old);
+                }
+              } else {
+                let expires_at = entry.ttl_ms.and_then(|ms| now.checked_add(Duration::from_millis(ms)));
+                let old_had_ttl = g.entries.get(entry.key.as_str()).is_some_and(|e| e.expires_at.is_some());
+                g.next_version = g.next_version.wrapping_add(1);
+                let version = g.next_version;
+                let shared_key: Arc<str> = if let Some(existing_key) = g.sorted_keys.get(entry.key.as_str()) {
+                  Arc::clone(existing_key)
+                } else {
+                  let k: Arc<str> = Arc::from(entry.key);
+                  g.sorted_keys.insert(Arc::clone(&k));
+                  k
+                };
+                if let Some(exp) = expires_at {
+                  g.expiry_heap.push(Reverse((exp, version, Arc::clone(&shared_key))));
+                }
+                if let Some(old) = g.entries.insert(shared_key, KvEntry { value: Arc::from(entry.value), expires_at, version }) {
+                  displaced.push(old);
+                }
+                if old_had_ttl {
+                  g.live_ttl_entries = g.live_ttl_entries.saturating_sub(1);
+                  touched_ttl = true;
+                }
+                if expires_at.is_some() {
+                  g.live_ttl_entries = g.live_ttl_entries.saturating_add(1);
+                  touched_ttl = true;
+                }
+              }
+            }
+            g.bytes = next_store_bytes;
+            if touched_ttl {
+              g.maybe_compact_expiry_heap();
+            }
+            break displaced;
+          }
+          Err(global_err) => {
+            drop(g);
+            if retried {
+              return Err(KvInner::format_reserve_err(global_err));
+            }
+            self.inner.purge_all_expired(now);
+            retried = true;
+          }
+        }
+      };
+      drop(displaced);
+      Ok(())
+    }
+
+    pub fn delete_many(&self, store: &str, keys: &[String]) -> Result<u32, String> {
+      self.check_batch_len("delete_many", keys.len())?;
+      if keys.is_empty() {
+        return Ok(0);
+      }
+      let now = self.inner.now();
+      let Some(bucket) = self.inner.get_bucket(store) else {
+        return Ok(0);
+      };
+      let mut g = write(&bucket);
+      let (rk, rb) = g.purge_expired(now);
+      let (mut deleted_count, mut deleted_bytes) = (0usize, 0usize);
+      let mut displaced = Vec::new();
+      let mut touched_ttl = false;
+      for key in keys {
+        if let Some((entry_bytes, old)) = g.remove_entry(key.as_str(), false) {
+          if old.expires_at.is_some() {
+            touched_ttl = true;
+          }
+          deleted_count = deleted_count.saturating_add(1);
+          deleted_bytes = deleted_bytes.saturating_add(entry_bytes);
+          displaced.push(old);
+        }
+      }
+      if touched_ttl {
+        g.maybe_compact_expiry_heap();
+      }
+      drop(g);
+      drop(displaced);
+      self.inner.apply_purged(rk.saturating_add(deleted_count), rb.saturating_add(deleted_bytes));
+      Ok(u32::try_from(deleted_count).unwrap_or(u32::MAX))
+    }
   }
 
   fn check_kv_val_len(len: usize, max: usize) -> Result<(), String> {
@@ -1894,6 +2268,11 @@ pub mod kv {
         caller.check_kv_store(&req.store)?;
         encode_rpc(&KvListKeysResponse { keys: store.list_keys_bounded(&req.store, Some(req.prefix.as_str()), caller.max_payload_bytes())? })
       }
+      "list_keys_page" => {
+        let req: KvListKeysPageRequest = decode_rpc(&payload)?;
+        caller.check_kv_store(&req.store)?;
+        encode_rpc(&store.list_keys_page(&req.store, req.prefix.as_deref(), req.cursor.as_deref(), req.limit, caller.max_payload_bytes())?)
+      }
       "increment" => {
         let req: KvIncrementRequest = decode_rpc(&payload)?;
         caller.check_kv_store(&req.store)?;
@@ -1902,6 +2281,42 @@ pub mod kv {
         }
         let value = store.increment(req.store, req.key, req.delta, req.ttl_ms)?;
         encode_rpc(&KvIncrementResponse { value })
+      }
+      "get_versioned" => {
+        let req: KvGetVersionedRequest = decode_rpc(&payload)?;
+        caller.check_kv_store(&req.store)?;
+        let entry = store.get_versioned_shared(&req.store, &req.key);
+        let borrowed = entry.as_ref().map(|(v, version)| BorrowedKvVersionedValue { value: v.as_ref(), version: *version });
+        encode_rpc(&BorrowedKvGetVersionedResponse { entry: borrowed })
+      }
+      "compare_and_swap" => {
+        let req: KvCompareAndSwapRequest = decode_rpc(&payload)?;
+        caller.check_kv_store(&req.store)?;
+        check_kv_val_len(req.value.len(), caller.max_payload_bytes())?;
+        if let Some(ttl_ms) = req.ttl_ms {
+          validate_kv_ttl_ms(ttl_ms)?;
+        }
+        let result = store.compare_and_swap(req.store, req.key, req.expected_version, req.value, req.ttl_ms)?;
+        encode_rpc(&KvCompareAndSwapResponse { result })
+      }
+      "get_many" => {
+        let req: KvGetManyRequest = decode_rpc(&payload)?;
+        caller.check_kv_store(&req.store)?;
+        let shared = store.get_many_bounded(&req.store, &req.keys, caller.max_payload_bytes())?;
+        let values = shared.iter().map(|v| v.as_deref()).collect();
+        encode_rpc(&BorrowedKvGetManyResponse { values })
+      }
+      "set_many" => {
+        let req: KvSetManyRequest = decode_rpc(&payload)?;
+        caller.check_kv_store(&req.store)?;
+        store.set_many(req.store, req.entries, Some(caller.max_payload_bytes()))?;
+        encode_rpc(&())
+      }
+      "delete_many" => {
+        let req: KvDeleteManyRequest = decode_rpc(&payload)?;
+        caller.check_kv_store(&req.store)?;
+        let deleted = store.delete_many(&req.store, &req.keys)?;
+        encode_rpc(&KvDeleteManyResponse { deleted })
       }
       other => Err(format!("unknown kv method \"{other}\"")),
     })

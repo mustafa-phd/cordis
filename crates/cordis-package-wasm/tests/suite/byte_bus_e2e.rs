@@ -437,6 +437,105 @@ async fn byte_bus_kv_rpc_and_concurrent_pool() {
   fiber.dispose().await.unwrap();
 }
 
+#[cfg(feature = "bridges")]
+#[tokio::test]
+async fn byte_bus_kv_pagination_cas_and_batch_e2e() {
+  use cordis_package_sdk::services::kv::{
+    KvCasResult, KvCompareAndSwapRequest, KvCompareAndSwapResponse, KvDeleteManyRequest, KvDeleteManyResponse, KvGetManyRequest, KvGetManyResponse, KvGetVersionedRequest, KvGetVersionedResponse,
+    KvListKeysPageRequest, KvListKeysPageResponse, KvSetEntry, KvSetManyRequest,
+  };
+  use cordis_package_wasm::bridges::{KvStore, kv_rpc_service};
+
+  let ctx = Context::new();
+  let kv_store = KvStore::new();
+  ctx.provide_named(SERVICE_KV, Arc::new(kv_rpc_service(kv_store))).unwrap();
+
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let wasm = guest_wasm_bytes();
+  let sig = sign_wasm_artifact(kp.secret_key(), wasm, Some("kv-e2e".into()), None).unwrap();
+
+  let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
+  limits.max_concurrent_instances = 4;
+
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trusted_key(kp.public_key().clone()).with_allowed_inject([SERVICE_KV]).with_allowed_provides(["kv_e2e"]).with_allowed_kv_stores(["app"]);
+  let manifest_base = WasmPluginManifest::new("kv-e2e").with_inject([SERVICE_KV]).with_allowed_provides(["kv_e2e"]).with_allowed_kv_stores(["app"]);
+  let manifest = manifest_base.clone().with_signature(sign_wasm_artifact(kp.secret_key(), wasm, None, Some(&manifest_base)).unwrap());
+  let compiled = loader
+    .compile(
+      cordis_package_wasm::WasmSource::Bytes { name: "kv-e2e".into(), bytes: wasm.to_vec() },
+      cordis_package_wasm::CompileOptions { envelope: Some(sig), ..cordis_package_wasm::CompileOptions::default() },
+    )
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
+  let obs = WasmPluginObserver::new();
+  let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest), observer: Some(obs.clone()) }).unwrap();
+  let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "kv_e2e".into(), subscribe_topic: String::new(), greeting: "kv".into() }).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = obs.latest_handle().unwrap();
+
+  // 1. set_many + get_many over real WASM byte-bus.
+  let (): () = guest_kv_call(
+    &handle,
+    "kv_e2e",
+    "set_many",
+    &KvSetManyRequest {
+      store: "app".into(),
+      entries: vec![
+        KvSetEntry { key: "u:01".into(), value: b"alice".to_vec(), ttl_ms: None },
+        KvSetEntry { key: "u:02".into(), value: b"bob".to_vec(), ttl_ms: None },
+        KvSetEntry { key: "u:03".into(), value: b"carol".to_vec(), ttl_ms: None },
+        KvSetEntry { key: "cfg".into(), value: b"v1".to_vec(), ttl_ms: None },
+      ],
+    },
+  )
+  .await;
+
+  let batch: KvGetManyResponse = guest_kv_call(&handle, "kv_e2e", "get_many", &KvGetManyRequest { store: "app".into(), keys: vec!["u:02".into(), "missing".into(), "u:01".into()] }).await;
+  assert_eq!(batch.values, vec![Some(b"bob".to_vec()), None, Some(b"alice".to_vec())]);
+
+  // 2. list_keys_page cursor traversal over real WASM byte-bus.
+  let p1: KvListKeysPageResponse = guest_kv_call(&handle, "kv_e2e", "list_keys_page", &KvListKeysPageRequest { store: "app".into(), prefix: Some("u:".into()), cursor: None, limit: Some(2) }).await;
+  assert_eq!(p1.keys, vec!["u:01", "u:02"]);
+  assert_eq!(p1.next_cursor.as_deref(), Some("u:02"));
+  let p2: KvListKeysPageResponse =
+    guest_kv_call(&handle, "kv_e2e", "list_keys_page", &KvListKeysPageRequest { store: "app".into(), prefix: Some("u:".into()), cursor: p1.next_cursor, limit: Some(2) }).await;
+  assert_eq!(p2.keys, vec!["u:03"]);
+  assert_eq!(p2.next_cursor, None);
+
+  // 3. get_versioned + concurrent compare_and_swap across pooled WASM instances.
+  let ver: KvGetVersionedResponse = guest_kv_call(&handle, "kv_e2e", "get_versioned", &KvGetVersionedRequest { store: "app".into(), key: "cfg".into() }).await;
+  let initial_ver = ver.entry.expect("cfg present").version;
+  let mut tasks = Vec::new();
+  for i in 0..4usize {
+    let h = handle.clone();
+    tasks.push(tokio::spawn(async move {
+      let resp: KvCompareAndSwapResponse = guest_kv_call(
+        &h,
+        "kv_e2e",
+        "compare_and_swap",
+        &KvCompareAndSwapRequest { store: "app".into(), key: "cfg".into(), expected_version: Some(initial_ver), value: format!("w{i}").into_bytes(), ttl_ms: None },
+      )
+      .await;
+      matches!(resp.result, KvCasResult::Swapped { .. })
+    }));
+  }
+  let mut swapped = 0usize;
+  for t in tasks {
+    if t.await.unwrap() {
+      swapped += 1;
+    }
+  }
+  assert_eq!(swapped, 1, "exactly one pooled WASM guest CAS must commit");
+
+  // 4. delete_many over real WASM byte-bus.
+  let del: KvDeleteManyResponse = guest_kv_call(&handle, "kv_e2e", "delete_many", &KvDeleteManyRequest { store: "app".into(), keys: vec!["u:01".into(), "u:03".into(), "missing".into()] }).await;
+  assert_eq!(del.deleted, 2);
+
+  fiber.dispose().await.unwrap();
+}
+
 #[tokio::test]
 async fn byte_bus_enforces_payload_overflow_on_host_call_and_service_return() {
   use cordis_package_sdk::services::kv::KvGetRequest;

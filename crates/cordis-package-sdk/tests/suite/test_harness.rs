@@ -564,3 +564,53 @@ fn http_router_head_options_any_and_wildcard_dispatch_precedence() {
   assert_eq!(harness.dispatch_http_stream(&http_request("DELETE", "/s/any/a/b"), None).unwrap().body, b"DELETE:a/b");
   assert_eq!(harness.dispatch_http_stream(&http_request("POST", "/s/any"), None).unwrap().body, b"POST:");
 }
+
+#[test]
+fn test_harness_builtin_kv_pagination_cas_and_batch() {
+  #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+  struct Counter {
+    count: u32,
+  }
+
+  let harness = TestHarness::new();
+  let store = KvStore::open("app");
+
+  // set_many + get_many + list_keys_page (including empty-string key cursor).
+  store
+    .set_many(&[
+      kv::KvSetEntry { key: String::new(), value: b"empty".to_vec(), ttl_ms: None },
+      kv::KvSetEntry { key: String::from("a:1"), value: b"one".to_vec(), ttl_ms: None },
+      kv::KvSetEntry { key: String::from("a:2"), value: b"two".to_vec(), ttl_ms: None },
+      kv::KvSetEntry { key: String::from("b:1"), value: b"three".to_vec(), ttl_ms: None },
+    ])
+    .unwrap();
+  assert_eq!(harness.kv_get("app", "a:1").as_deref(), Some(b"one".as_slice()));
+  assert_eq!(store.get_many(&["a:2", "missing", "a:1"]).unwrap(), vec![Some(b"two".to_vec()), None, Some(b"one".to_vec())]);
+
+  let p0 = store.list_keys_page(None, None, Some(1)).unwrap();
+  assert_eq!(p0, kv::KvListKeysPageResponse { keys: vec![String::new()], next_cursor: Some(String::new()) });
+  let p1 = store.list_keys_page(None, p0.next_cursor.as_deref(), Some(2)).unwrap();
+  assert_eq!(p1, kv::KvListKeysPageResponse { keys: vec![String::from("a:1"), String::from("a:2")], next_cursor: Some(String::from("a:2")) });
+  let p2 = store.list_keys_page(Some("a:"), Some("a:1"), Some(5)).unwrap();
+  assert_eq!(p2, kv::KvListKeysPageResponse { keys: vec![String::from("a:2")], next_cursor: None });
+
+  // get_versioned_postcard + compare_and_swap_postcard.
+  assert!(store.get_versioned_postcard::<Counter>("c").unwrap().is_none());
+  let v1 = match store.compare_and_swap_postcard("c", None, &Counter { count: 1 }, None).unwrap() {
+    kv::KvCasResult::Swapped { version } => version,
+    other => panic!("expected Swapped, got {other:?}"),
+  };
+  assert_eq!(store.compare_and_swap_postcard("c", None, &Counter { count: 2 }, None).unwrap(), kv::KvCasResult::Conflict { current_version: Some(v1) });
+  let (val, ver) = store.get_versioned_postcard::<Counter>("c").unwrap().expect("counter present");
+  assert_eq!((val, ver), (Counter { count: 1 }, v1));
+  let v2 = match store.compare_and_swap_postcard("c", Some(v1), &Counter { count: 2 }, None).unwrap() {
+    kv::KvCasResult::Swapped { version } => version,
+    other => panic!("expected Swapped, got {other:?}"),
+  };
+  assert!(v2 > v1);
+
+  // delete_many.
+  assert_eq!(store.delete_many(&["a:1", "a:1", "missing", "b:1"]).unwrap(), 2);
+  assert!(!store.exists("a:1").unwrap());
+  assert!(!store.exists("b:1").unwrap());
+}

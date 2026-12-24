@@ -37,9 +37,22 @@ fn borrowed_rpc_request_tuples_match_owned_wire_structs_byte_for_byte() {
   assert_wire_parity(&("s", "k"), &kv::KvExistsRequest { store: String::from("s"), key: String::from("k") });
   assert_wire_parity(&("s",), &kv::KvListKeysRequest { store: String::from("s") });
   assert_wire_parity(&("s", "pre:"), &kv::KvListKeysPrefixRequest { store: String::from("s"), prefix: String::from("pre:") });
+  assert_wire_parity(
+    &("s", Some("pre:"), Some("pre:1"), Some(25u32)),
+    &kv::KvListKeysPageRequest { store: String::from("s"), prefix: Some(String::from("pre:")), cursor: Some(String::from("pre:1")), limit: Some(25) },
+  );
   assert_wire_parity(&("s", "k", b"val".as_slice()), &kv::KvSetRequest { store: String::from("s"), key: String::from("k"), value: b"val".to_vec() });
   assert_wire_parity(&("s", "k", b"val".as_slice(), 5_000u64), &kv::KvSetWithTtlRequest { store: String::from("s"), key: String::from("k"), value: b"val".to_vec(), ttl_ms: 5_000 });
   assert_wire_parity(&("s", "cnt", -3i64, Some(1_000u64)), &kv::KvIncrementRequest { store: String::from("s"), key: String::from("cnt"), delta: -3, ttl_ms: Some(1_000) });
+  assert_wire_parity(&("s", "k"), &kv::KvGetVersionedRequest { store: String::from("s"), key: String::from("k") });
+  assert_wire_parity(
+    &("s", "k", Some(7u64), b"val".as_slice(), Some(500u64)),
+    &kv::KvCompareAndSwapRequest { store: String::from("s"), key: String::from("k"), expected_version: Some(7), value: b"val".to_vec(), ttl_ms: Some(500) },
+  );
+  assert_wire_parity(&("s", &["k1", "k2"][..]), &kv::KvGetManyRequest { store: String::from("s"), keys: vec![String::from("k1"), String::from("k2")] });
+  let batch_entries = vec![kv::KvSetEntry { key: String::from("k1"), value: b"v1".to_vec(), ttl_ms: Some(100) }];
+  assert_wire_parity(&("s", batch_entries.as_slice()), &kv::KvSetManyRequest { store: String::from("s"), entries: batch_entries.clone() });
+  assert_wire_parity(&("s", &["k1", "k2"][..]), &kv::KvDeleteManyRequest { store: String::from("s"), keys: vec![String::from("k1"), String::from("k2")] });
   assert_wire_parity(&("API_URL",), &variables::VariableGetRequest { key: String::from("API_URL") });
   assert_wire_parity(&("GET", "/items", "ev.items"), &server::RegisterRouteRequest { method: String::from("GET"), path: String::from("/items"), event_name: String::from("ev.items") });
   assert_wire_parity(&("head.seo", 10i32), &ssr::RegisterHeadHookRequest { event_name: String::from("head.seo"), priority: 10 });
@@ -110,7 +123,13 @@ fn rpc_clients_accept_borrowed_and_owned_inputs_and_enforce_wire_bounds() {
   assert_eq!(rpc::kv::exists("s", "k").unwrap_err(), UNSUPPORTED_HOST_MSG);
   assert_eq!(rpc::kv::list_keys("s").unwrap_err(), UNSUPPORTED_HOST_MSG);
   assert_eq!(rpc::kv::list_keys_prefix("s", "p:").unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(rpc::kv::list_keys_page("s", Some("p:"), None, Some(10)).unwrap_err(), UNSUPPORTED_HOST_MSG);
   assert_eq!(rpc::kv::increment("s", "k", 1, None).unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(rpc::kv::get_versioned("s", "k").unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(rpc::kv::compare_and_swap("s", "k", None, b"v", None).unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(rpc::kv::get_many("s", &["k1", "k2"]).unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(rpc::kv::set_many("s", &[kv::KvSetEntry { key: String::from("k1"), value: b"v1".to_vec(), ttl_ms: None }]).unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(rpc::kv::delete_many("s", &["k1"]).unwrap_err(), UNSUPPORTED_HOST_MSG);
 
   assert_eq!(rpc::server::register_route("GET", "/x", "ev.x").unwrap_err(), UNSUPPORTED_HOST_MSG);
   assert_eq!(rpc::server::register_streaming_route("GET", "/y", "ev.y").unwrap_err(), UNSUPPORTED_HOST_MSG);
@@ -156,11 +175,19 @@ fn kv_store_scoped_handle_typed_helpers_and_wire_bounds() {
   assert_eq!(store.exists("user:1").unwrap_err(), UNSUPPORTED_HOST_MSG);
   assert_eq!(store.list_keys().unwrap_err(), UNSUPPORTED_HOST_MSG);
   assert_eq!(store.list_keys_prefix("user:").unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.list_keys_page(Some("user:"), None, Some(5)).unwrap_err(), UNSUPPORTED_HOST_MSG);
   assert_eq!(store.increment("counter", 1, Some(1_000)).unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.get_versioned("user:1").unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.compare_and_swap("user:1", None, b"v", None).unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.get_many(&["user:1", "user:2"]).unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.set_many(&[kv::KvSetEntry { key: String::from("user:1"), value: b"v".to_vec(), ttl_ms: None }]).unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.delete_many(&["user:1"]).unwrap_err(), UNSUPPORTED_HOST_MSG);
 
   assert_eq!(store.get_postcard::<Profile>("user:1").unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.get_versioned_postcard::<Profile>("user:1").unwrap_err(), UNSUPPORTED_HOST_MSG);
   assert_eq!(store.set_postcard("user:1", &profile).unwrap_err(), UNSUPPORTED_HOST_MSG);
   assert_eq!(store.set_postcard_with_ttl("user:1", &profile, 60_000).unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.compare_and_swap_postcard("user:1", None, &profile, None).unwrap_err(), UNSUPPORTED_HOST_MSG);
   assert_eq!(store.get_str("greeting").unwrap_err(), UNSUPPORTED_HOST_MSG);
   assert_eq!(store.set_str("greeting", "hello").unwrap_err(), UNSUPPORTED_HOST_MSG);
   assert_eq!(store.set_str(&key, String::from("owned")).unwrap_err(), UNSUPPORTED_HOST_MSG);
