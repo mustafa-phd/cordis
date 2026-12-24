@@ -14,8 +14,6 @@ use cordis_server::{BodyLimit, BoxByteStream, FinalizedBody, Headers, Request, S
 use futures_util::StreamExt;
 #[cfg(feature = "tls")]
 use ntex::{SharedCfg, client::Client, tls::rustls::TlsConnector};
-#[cfg(feature = "compression")]
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -155,19 +153,7 @@ impl FsProvider for HookedLocalFs {
 
 #[cfg(feature = "compression")]
 pub fn decompress_all(enc: CompressionEncoding, data: &[u8]) -> Vec<u8> {
-  let mut out = Vec::new();
-  match enc {
-    CompressionEncoding::Gzip => {
-      flate2::read::GzDecoder::new(data).read_to_end(&mut out).unwrap();
-    }
-    CompressionEncoding::Deflate => {
-      flate2::read::ZlibDecoder::new(data).read_to_end(&mut out).unwrap();
-    }
-    CompressionEncoding::Br => {
-      brotli::Decompressor::new(data, 4096).read_to_end(&mut out).unwrap();
-    }
-  }
-  out
+  cordis_http::codec::decompress_bytes(enc, data, None, None).unwrap()
 }
 
 pub struct TempDirGuard(PathBuf);

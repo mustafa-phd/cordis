@@ -5,9 +5,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use cordis_core::lock::{lock, read, write};
 use cordis_integrity::codec::{PostcardDecodeError, decode_postcard_bounded};
 use futures_util::{Stream, StreamExt, stream};
-#[cfg(not(target_arch = "wasm32"))]
-use ntex::http::header::{HeaderMap, HeaderName, HeaderValue};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
   any::{Any, TypeId},
   borrow::Cow,
@@ -30,9 +28,7 @@ type InnerBytes = ntex::util::Bytes;
 type InnerBytes = Bytes;
 
 #[cfg(not(target_arch = "wasm32"))]
-fn bytes_to_native(b: Bytes) -> ntex::util::Bytes {
-  if b.is_empty() { ntex::util::Bytes::new() } else { ntex::util::Bytes::from(Vec::from(b)) }
-}
+use cordis_http::bytes_to_native;
 
 fn herr(s: u16, m: impl Into<String>) -> ServerError {
   HttpError::new(s, Some(m)).into()
@@ -46,146 +42,64 @@ fn payload_too_large() -> ServerError {
   herr_code(413, "Payload Too Large", "PAYLOAD_TOO_LARGE")
 }
 
-use cordis_http::is_valid_http_token;
+use cordis_http::{HttpHeaders, is_valid_http_token};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Headers {
-  #[cfg(not(target_arch = "wasm32"))]
-  inner: HeaderMap,
-  #[cfg(target_arch = "wasm32")]
-  inner: HashMap<String, Vec<String>>,
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Headers(HttpHeaders);
+impl From<HttpHeaders> for Headers {
+  fn from(h: HttpHeaders) -> Self {
+    Self(h)
+  }
 }
 impl Headers {
   pub fn new() -> Self {
     Self::default()
   }
-  #[cfg(not(target_arch = "wasm32"))]
-  fn parse_pair(k: &str, v: &str) -> Option<(HeaderName, HeaderValue)> {
-    Some((HeaderName::from_bytes(k.as_bytes()).ok()?, HeaderValue::from_str(&http::sanitize_header_value(v)).ok()?))
+  pub fn as_http(&self) -> &HttpHeaders {
+    &self.0
+  }
+  pub fn into_http(self) -> HttpHeaders {
+    self.0
   }
   fn set_str(&mut self, k: &str, v: &str) {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some((n, val)) = Self::parse_pair(k, v) {
-      self.inner.insert(n, val);
-    }
-    #[cfg(target_arch = "wasm32")]
-    if is_valid_http_token(k) {
-      let val = http::sanitize_header_value(v).into_owned();
-      self.inner.insert(k.to_ascii_lowercase(), vec![val]);
-    }
+    self.0.set_sanitized(k, v);
   }
   pub fn set(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
-    self.set_str(k.as_ref(), &v.into());
-  }
-  fn append_str(&mut self, k: &str, v: &str) {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some((n, val)) = Self::parse_pair(k, v) {
-      self.inner.append(n, val);
-    }
-    #[cfg(target_arch = "wasm32")]
-    if is_valid_http_token(k) {
-      let val = http::sanitize_header_value(v).into_owned();
-      self.inner.entry(k.to_ascii_lowercase()).or_default().push(val);
-    }
+    self.0.set_sanitized(k.as_ref(), &v.into());
   }
   pub fn append(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
-    self.append_str(k.as_ref(), &v.into());
+    self.0.append_sanitized(k.as_ref(), &v.into());
   }
   pub fn delete(&mut self, k: &str) {
-    #[cfg(not(target_arch = "wasm32"))]
-    self.inner.remove(k);
-    #[cfg(target_arch = "wasm32")]
-    self.inner.remove(&k.to_ascii_lowercase());
+    self.0.remove(k);
   }
-  pub fn retain_keys(&mut self, mut keep: impl FnMut(&str) -> bool) {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      let drop_keys: Vec<HeaderName> = self.inner.keys().filter(|k| !keep(k.as_str())).cloned().collect();
-      for k in drop_keys {
-        self.inner.remove(&k);
-      }
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      self.inner.retain(|k, _| keep(k));
-    }
+  pub fn retain_keys(&mut self, keep: impl FnMut(&str) -> bool) {
+    self.0.retain_keys(keep);
   }
   pub fn get_all(&self, k: &str) -> Vec<&str> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      self.inner.get_all(k).filter_map(|v| v.to_str().ok()).collect()
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      self.inner.get(&k.to_ascii_lowercase()).map(|v| v.iter().map(String::as_str).collect()).unwrap_or_default()
-    }
+    self.0.get_all(k).iter().map(String::as_str).collect()
   }
   pub fn has(&self, k: &str) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      self.inner.contains_key(k)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      self.inner.contains_key(&k.to_ascii_lowercase())
-    }
+    self.0.contains(k)
   }
   pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      self.inner.iter().filter_map(|(k, v)| Some((k.as_str(), v.to_str().ok()?)))
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      self.inner.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k.as_str(), v.as_str())))
-    }
+    self.0.iter()
   }
   pub fn get_first(&self, k: &str) -> Option<&str> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      self.inner.get_all(k).find_map(|v| v.to_str().ok())
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      self.inner.get(&k.to_ascii_lowercase()).and_then(|v| v.first()).map(String::as_str)
-    }
+    self.0.get(k)
   }
   fn get_cow(&self, k: &str) -> Option<Cow<'_, str>> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      let mut it = self.inner.get_all(k).filter_map(|v| v.to_str().ok());
-      let first = it.next()?;
-      let Some(second) = it.next() else {
-        return Some(Cow::Borrowed(first));
-      };
-      let mut out = String::with_capacity(first.len() + 2 + second.len());
-      out.push_str(first);
-      out.push_str(", ");
-      out.push_str(second);
-      for v in it {
-        out.push_str(", ");
-        out.push_str(v);
-      }
-      Some(Cow::Owned(out))
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      let vals = self.inner.get(&k.to_ascii_lowercase())?;
-      match vals.as_slice() {
-        [] => None,
-        [only] => Some(Cow::Borrowed(only.as_str())),
-        many => Some(Cow::Owned(many.join(", "))),
-      }
-    }
+    self.0.get_joined(k)
   }
   pub fn get(&self, k: &str) -> Option<String> {
-    self.get_cow(k).map(Cow::into_owned)
+    self.0.get_joined(k).map(Cow::into_owned)
   }
   #[cfg(all(not(target_arch = "wasm32"), any(feature = "static-files", feature = "compression")))]
   fn append_vary_accept_encoding(&mut self) {
-    let has_ae = self.inner.get_all("vary").filter_map(|v| v.to_str().ok()).any(|v| v.split(',').any(|p| p.trim() == "*" || p.trim().eq_ignore_ascii_case("accept-encoding")));
+    let has_ae = self.0.get_all("vary").iter().any(|v| v.split(',').any(|p| p.trim() == "*" || p.trim().eq_ignore_ascii_case("accept-encoding")));
     if !has_ae {
-      self.append_str("vary", "Accept-Encoding");
+      self.0.append_sanitized("vary", "Accept-Encoding");
     }
   }
 }
@@ -1070,9 +984,7 @@ impl Response {
     let mut g = lock(&self.inner);
     g.0.status = d.status;
     g.0.status_text = d.status_text.or_else(|| g.0.status_text.take());
-    for (k, v) in &d.headers.inner {
-      g.0.headers.inner.append(k.clone(), v.clone());
-    }
+    g.0.headers.0.extend_from(&d.headers.0);
     (g.0.body, g.1) = (d.body, true);
   }
   pub fn finalize(&self) -> HttpResponseData {
@@ -1165,12 +1077,15 @@ impl<'a> AcceptEncoding<'a> {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native_rt {
-  use super::{AcceptEncoding, BoxByteStream, RouteParams, RoutePath, ServerError, http, protocol};
+  #[cfg(feature = "static-files")]
+  use super::AcceptEncoding;
+  #[cfg(feature = "compression")]
+  use super::{BoxByteStream, ServerError};
+  use super::{RouteParams, RoutePath, http, protocol};
+  #[cfg(feature = "compression")]
   use bytes::Bytes;
-  use futures_util::{Stream, StreamExt, stream};
   use std::borrow::Cow;
   use std::collections::{BTreeMap, BTreeSet, HashMap};
-  use std::pin::Pin;
 
   const M_GET: u16 = 1 << 0;
   const M_HEAD: u16 = 1 << 1;
@@ -1488,165 +1403,13 @@ mod native_rt {
   }
 
   #[cfg(feature = "compression")]
-  enum CompressionEnc {
-    Gzip(flate2::write::GzEncoder<Vec<u8>>),
-    Deflate(flate2::write::ZlibEncoder<Vec<u8>>),
-    Br(Box<brotli::CompressorWriter<Vec<u8>>>),
-  }
-
-  #[cfg(feature = "compression")]
-  impl CompressionEnc {
-    fn new(e: protocol::CompressionEncoding) -> Self {
-      match e {
-        protocol::CompressionEncoding::Gzip => Self::Gzip(flate2::write::GzEncoder::new(vec![], Default::default())),
-        protocol::CompressionEncoding::Deflate => Self::Deflate(flate2::write::ZlibEncoder::new(vec![], Default::default())),
-        protocol::CompressionEncoding::Br => Self::Br(Box::new(brotli::CompressorWriter::new(vec![], 4096, 4, 18))),
-      }
-    }
-    fn write_all(&mut self, d: &[u8]) -> std::io::Result<()> {
-      use std::io::Write;
-      match self {
-        Self::Gzip(x) => x.write_all(d),
-        Self::Deflate(x) => x.write_all(d),
-        Self::Br(x) => x.write_all(d),
-      }
-    }
-    fn push(&mut self, d: &[u8]) -> std::io::Result<Vec<u8>> {
-      const MAX_RETAINED_OUT_CAP: usize = http::compression::BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD * 2;
-      self.write_all(d)?;
-      let inner = match self {
-        Self::Gzip(x) => x.get_mut(),
-        Self::Deflate(x) => x.get_mut(),
-        Self::Br(x) => x.get_mut(),
-      };
-      if inner.is_empty() {
-        return Ok(Vec::new());
-      }
-      let out = inner.to_vec();
-      inner.clear();
-      if inner.capacity() > MAX_RETAINED_OUT_CAP {
-        inner.shrink_to(MAX_RETAINED_OUT_CAP);
-      }
-      Ok(out)
-    }
-    fn finish(self) -> std::io::Result<Vec<u8>> {
-      match self {
-        Self::Gzip(x) => x.finish(),
-        Self::Deflate(x) => x.finish(),
-        Self::Br(x) => Ok(x.into_inner()),
-      }
-    }
-  }
-
-  #[cfg(feature = "compression")]
-  async fn maybe_offload<T: Send + 'static>(offload: bool, f: impl FnOnce() -> T + Send + 'static) -> std::io::Result<T> {
-    if offload && let Ok(handle) = tokio::runtime::Handle::try_current() {
-      return handle.spawn_blocking(f).await.map_err(std::io::Error::other);
-    }
-    Ok(f())
-  }
-
-  #[cfg(feature = "compression")]
-  pub fn compress_bytes_impl(enc: protocol::CompressionEncoding, input: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut e = CompressionEnc::new(enc);
-    if !input.is_empty() {
-      e.write_all(input)?;
-    }
-    e.finish()
-  }
-
-  #[cfg(feature = "compression")]
   pub async fn compress_bytes_inner(enc: protocol::CompressionEncoding, input: Bytes) -> std::io::Result<Bytes> {
-    let offload = input.len() >= http::compression::BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD;
-    maybe_offload(offload, move || compress_bytes_impl(enc, &input)).await?.map(Bytes::from)
-  }
-
-  #[cfg(feature = "compression")]
-  fn compress_batch(enc: protocol::CompressionEncoding, state: Option<CompressionEnc>, buf: &[u8], finish: bool) -> (Option<CompressionEnc>, std::io::Result<Vec<u8>>) {
-    let mut e = state.unwrap_or_else(|| CompressionEnc::new(enc));
-    if finish {
-      if !buf.is_empty()
-        && let Err(err) = e.write_all(buf)
-      {
-        return (None, Err(err));
-      }
-      return (None, e.finish());
-    }
-    if buf.is_empty() {
-      return (Some(e), Ok(Vec::new()));
-    }
-    match e.push(buf) {
-      Ok(v) => (Some(e), Ok(v)),
-      Err(err) => (None, Err(err)),
-    }
+    cordis_http::codec::compress_bytes_async(enc, input, http::compression::BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD).await
   }
 
   #[cfg(feature = "compression")]
   pub fn compress_stream_inner(enc: protocol::CompressionEncoding, inp: BoxByteStream) -> BoxByteStream {
-    use futures_util::future::poll_fn;
-    use std::task::Poll;
-    const THRESHOLD: usize = http::compression::BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD;
-    Box::pin(stream::unfold(Some((inp, None::<CompressionEnc>, Vec::<u8>::new(), 0usize)), move |st| async move {
-      let (mut inp, mut enc_state, mut buf, mut total_in) = st?;
-      loop {
-        buf.clear();
-        let mut eof = false;
-        loop {
-          match inp.next().await {
-            Some(Ok(c)) if c.is_empty() => continue,
-            Some(Ok(c)) => {
-              buf.extend_from_slice(&c);
-              break;
-            }
-            Some(Err(err)) => return Some((Err(err), None)),
-            None => {
-              eof = true;
-              break;
-            }
-          }
-        }
-        while !eof && buf.len() < THRESHOLD {
-          match poll_fn(|cx| match Pin::new(&mut inp).poll_next(cx) {
-            Poll::Ready(item) => Poll::Ready(Some(item)),
-            Poll::Pending => Poll::Ready(None),
-          })
-          .await
-          {
-            Some(Some(Ok(c))) if !c.is_empty() => buf.extend_from_slice(&c),
-            Some(Some(Ok(_))) => {}
-            Some(Some(Err(err))) => return Some((Err(err), None)),
-            Some(None) => eof = true,
-            None => break,
-          }
-        }
-        total_in = total_in.saturating_add(buf.len());
-        let res = match maybe_offload(total_in >= THRESHOLD, move || {
-          let pair = compress_batch(enc, enc_state, &buf, eof);
-          (buf, pair)
-        })
-        .await
-        {
-          Ok((returned_buf, (next_state, r))) => {
-            buf = returned_buf;
-            enc_state = next_state;
-            r
-          }
-          Err(err) => return Some((Err(ServerError::internal(err.to_string())), None)),
-        };
-        if !eof {
-          buf.clear();
-          if buf.capacity() > THRESHOLD * 4 {
-            buf.shrink_to(THRESHOLD * 2);
-          }
-        }
-        match res {
-          Ok(v) if eof => return (!v.is_empty()).then(|| (Ok(Bytes::from(v)), None)),
-          Ok(v) if !v.is_empty() => return Some((Ok(Bytes::from(v)), Some((inp, enc_state, buf, total_in)))),
-          Ok(_) => {}
-          Err(err) => return Some((Err(ServerError::internal(err.to_string())), None)),
-        }
-      }
-    }))
+    cordis_http::codec::compress_stream(enc, inp, http::compression::BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, |e| ServerError::internal(e.to_string()))
   }
 }
 
@@ -1662,12 +1425,7 @@ pub mod http {
   use serde::{Serialize, de::DeserializeOwned};
   use std::borrow::Cow;
 
-  pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
-    if cordis_http::is_valid_http_field_value(v) {
-      return Cow::Borrowed(v);
-    }
-    Cow::Owned(v.chars().filter(|&c| !matches!(c, '\x00'..='\x08' | '\x0A'..='\x1F' | '\x7F')).collect())
-  }
+  pub use cordis_http::sanitize_header_value;
 
   pub fn decode_percent_lenient(s: &str) -> Cow<'_, str> {
     percent_encoding::percent_decode_str(s).decode_utf8_lossy()
@@ -2062,8 +1820,8 @@ pub mod http {
     pub const BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD: usize = 16 * 1024;
 
     pub fn select_compression(cfg: &CompressionConfig, status: u16, ae: Option<&str>, h: &Headers, len: Option<u64>) -> Option<CompressionEncoding> {
-      let ce = h.inner.get_all("content-encoding").any(|v| v.to_str().is_ok_and(|s| !s.trim().is_empty()));
-      let nt = h.inner.get_all("cache-control").any(|v| v.to_str().is_ok_and(|c| c.to_ascii_lowercase().contains("no-transform")));
+      let ce = h.as_http().get_all("content-encoding").iter().any(|s| !s.trim().is_empty());
+      let nt = h.as_http().get_all("cache-control").iter().any(|c| c.to_ascii_lowercase().contains("no-transform"));
       if !cfg.enabled || cfg.encodings.is_empty() || status < 200 || matches!(status, 204 | 206 | 304) || ce || nt || len.is_some_and(|l| l < cfg.threshold as u64) {
         return None;
       }
@@ -2115,7 +1873,6 @@ pub mod server {
   use cordis_core::lock::{into_inner, lock, read, write};
   use cordis_core::{Context, EffectOutput, Service};
   use futures_util::{FutureExt, Stream, StreamExt, future::BoxFuture};
-  use ntex::http::header::{CONNECTION, CONTENT_LENGTH};
   use ntex::http::{ConnectionType, HttpServiceConfig, KeepAlive, StatusCode};
   use ntex::web::{self, HttpResponse};
   use ntex::{SharedCfg, time::Seconds};
@@ -2776,7 +2533,7 @@ pub mod server {
         }
       }
     }
-    let hdr_cl = data.headers.inner.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse().ok());
+    let hdr_cl = data.headers.get_first("content-length").and_then(|s| s.parse().ok());
     if is_head {
       let content_length = match &data.body {
         FinalizedBody::Bytes(b) => Some(b.len() as u64),
@@ -3074,7 +2831,7 @@ pub mod server {
     let peer_ip = nreq.peer_addr().map(|a| a.ip());
     let inc = extract_ntex_body(nreq.take_payload());
     let uri = nreq.uri().path_and_query().as_str().to_owned();
-    let headers = Headers { inner: std::mem::take(nreq.headers_mut()) };
+    let headers = Headers(cordis_http::HttpHeaders::from_ntex(nreq.headers()));
     let req = Request::from_ntex(nreq.method().as_str(), uri, headers, inc, state.config.body_limit, peer_ip);
     encode_ntex_response(execute_http_pipeline(state, req, hbytes).await)
   }
@@ -3087,7 +2844,7 @@ pub mod server {
     type BoxErr = std::rc::Rc<dyn std::error::Error>;
     let code = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut b = HttpResponse::builder(code);
-    let close = resp.force_close || resp.headers.inner.get_all(CONNECTION).any(|v| v.as_bytes().eq_ignore_ascii_case(b"close"));
+    let close = resp.force_close || resp.headers.as_http().get_all("connection").iter().any(|v| v.eq_ignore_ascii_case("close"));
     let mut r = match resp.body {
       FinalizedBody::Empty => b.build(),
       FinalizedBody::Head { content_length: Some(len) } => b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NB, BoxErr>>()))),
@@ -3101,7 +2858,7 @@ pub mod server {
         }
       }
     };
-    *r.headers_mut() = resp.headers.inner;
+    resp.headers.as_http().write_to_ntex(r.headers_mut());
     if close {
       r.head_mut().set_connection_type(ConnectionType::Close);
     }
@@ -3122,29 +2879,7 @@ pub mod protocol {
       ($($t:ty),*) => { $(impl $t { pub fn disabled() -> Self { Self { enabled: false, ..Self::default() } } })* };
   }
 
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-  pub enum CompressionEncoding {
-    Br,
-    Gzip,
-    Deflate,
-  }
-  impl CompressionEncoding {
-    pub const fn as_str(self) -> &'static str {
-      match self {
-        Self::Br => "br",
-        Self::Gzip => "gzip",
-        Self::Deflate => "deflate",
-      }
-    }
-    pub fn parse(t: &str) -> Option<Self> {
-      match t.to_ascii_lowercase().as_str() {
-        "br" => Some(Self::Br),
-        "gzip" | "x-gzip" => Some(Self::Gzip),
-        "deflate" => Some(Self::Deflate),
-        _ => None,
-      }
-    }
-  }
+  pub use cordis_http::CompressionEncoding;
 
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub struct CompressionConfig {

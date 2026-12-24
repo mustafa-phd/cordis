@@ -538,6 +538,42 @@ mod headers_delta {
     assert_eq!(overlay, HttpHeaders::new());
     assert_eq!(overlay.iter().count(), 0);
   }
+
+  #[test]
+  fn retain_keys_get_joined_sanitized_and_shared_codec_round_trip() {
+    let mut base = HttpHeaders::new();
+    base.set_sanitized("X-Keep", "a\r\nb");
+    base.append_sanitized("X-Keep", "c\0d");
+    base.set_sanitized("X-Drop-Base", "v");
+    base.set_sanitized("bad name", "ignored");
+    assert_eq!(base.get_joined("x-keep").as_deref(), Some("ab, cd"));
+    assert!(!base.contains("bad name"));
+
+    let _shared = base.clone();
+    let mut overlay = base.clone();
+    overlay.remove("x-drop-base");
+    overlay.set("x-drop-delta", "tmp");
+    overlay.set("x-keep-delta", "ok");
+    overlay.retain_keys(|k| k == "x-keep" || k == "x-keep-delta" || k == "x-drop-base");
+    assert_eq!(overlay.len(), 2);
+    assert!(overlay.contains("x-keep"));
+    assert!(overlay.contains("x-keep-delta"));
+    assert!(!overlay.contains("x-drop-base"));
+    assert!(!overlay.contains("x-drop-delta"));
+    assert_eq!(base.len(), 2);
+
+    #[cfg(feature = "compression")]
+    {
+      use cordis_http::{CompressionEncoding, codec};
+      let payload = b"cordis-shared-codec-round-trip-".repeat(4096);
+      for enc in [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Br] {
+        let compressed = codec::compress_bytes(enc, &payload).unwrap();
+        assert_eq!(codec::decompress_bytes(enc, &compressed, None, None).unwrap(), payload);
+        assert!(codec::decompress_bytes(enc, &compressed, Some(1024), None).is_err());
+        assert!(codec::decompress_bytes(enc, &compressed, None, Some(2)).is_err());
+      }
+    }
+  }
 }
 
 mod response_helpers {

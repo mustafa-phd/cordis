@@ -534,7 +534,6 @@ name = "cordis-package-sdk"
 version = "0.1.0"
 dependencies = [
  "cordis-package-wasm",
- "hashbrown 0.17.2",
  "serde",
  "wit-bindgen",
 ]
@@ -563,7 +562,6 @@ name = "cordis-server"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
- "brotli",
  "bytes",
  "cordis-core",
  "cordis-fs",
@@ -571,7 +569,6 @@ dependencies = [
  "cordis-integrity",
  "cordis-package-wasm",
  "cordis-ssr",
- "flate2",
  "futures-util",
  "hashbrown 0.17.2",
  "httpdate",
@@ -580,7 +577,6 @@ dependencies = [
  "percent-encoding",
  "postcard",
  "rcgen",
- "rustls",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -621,10 +617,10 @@ dependencies = [
  "cordis-core",
  "cordis-fs",
  "cordis-integrity",
+ "cordis-package-wasm",
  "cordis-server",
  "cordis-ssr",
  "futures-util",
- "postcard",
  "serde",
  "serde_json",
  "tokio",
