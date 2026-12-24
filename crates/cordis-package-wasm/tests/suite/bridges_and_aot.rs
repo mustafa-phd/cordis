@@ -1,0 +1,814 @@
+use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, TempDir, build_plugin, escape_wat_bytes};
+use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
+use cordis_integrity::MlDsa65Keypair;
+use cordis_package_wasm::wire::services::ssr::TemplateValue;
+use cordis_package_wasm::{
+  CompileOptions, ComponentOptions, TrustStore, WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmHostError, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver,
+  WasmRpcService, WasmSource, WasmTrustPolicy, encode_wasm_envelope, sign_wasm_artifact,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+fn build_rpc_caller_plugin_wasm(service: &str, method: &str) -> Vec<u8> {
+  let wat = format!(
+    r#"(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
+      (local $p i32) (local $m i32)
+      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
+      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $p) (local.get $n)))
+      (local.get $p)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "call" (func $host_call))
+  (core func $core_host_call (canon lower (func $host_call) (memory $memory) (realloc $realloc)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 1))
+    (import "env" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32 i32)))
+    (data (i32.const 64) "{svc_bytes}")
+    (data (i32.const 192) "{meth_bytes}")
+    (func (export "apply") (param i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param $svc_ptr i32) (param $svc_len i32) (param $meth_ptr i32) (param $meth_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (call $host_call (i32.const 64) (i32.const {svc_len}) (i32.const 192) (i32.const {meth_len}) (local.get $payload_ptr) (local.get $payload_len) (i32.const 512))
+      (i32.const 512)
+    )
+    (func (export "dispose"))
+  )
+  (core instance $impl_inst (instantiate $impl_mod (with "env" (instance
+    (export "memory" (memory $memory))
+    (export "host_call" (func $core_host_call))
+  ))))
+  {GUEST_LIFTS_AND_EXPORT_WAT}
+)"#,
+    svc_bytes = escape_wat_bytes(service.as_bytes()),
+    svc_len = service.len(),
+    meth_bytes = escape_wat_bytes(method.as_bytes()),
+    meth_len = method.len(),
+  );
+  wat::parse_str(&wat).expect("parse rpc caller wat")
+}
+
+// ---------------------------------------------------------------------------
+// 1. Trust & capability ceiling policies
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn detached_and_sidecar_signed_manifests_preserve_trust_gated_passthrough_capabilities() {
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let mut trust = TrustStore::new();
+  let key_id = trust.insert(kp.public_key().clone()).unwrap();
+
+  let svc_name = "trusted_backend";
+  let wasm = build_rpc_caller_plugin_wasm(svc_name, "ping");
+  let manifest = WasmPluginManifest::new("signed-plugin").with_inject([svc_name]).with_allowed_events(["evt:ok"]);
+
+  // Detached envelope binds both the WASM bytes and the policy-bearing manifest.
+  let bound_env = sign_wasm_artifact(kp.secret_key(), &wasm, Some(manifest.name.clone()), Some(&manifest)).unwrap();
+  assert!(bound_env.body.manifest_digest.is_some());
+
+  let loader =
+    WasmPluginLoader::with_defaults().unwrap().with_trust_store(trust).with_trust_policy(WasmTrustPolicy::Strict).with_capability_ceiling(WasmCapabilityCeilingPolicy::TrustGatedPassthrough {
+      // Untrusted fallback denies everything; trusted plugins must bypass this via verified signature!
+      fallback: WasmCapabilitySet::default(),
+    });
+
+  // Case A: In-memory detached signature (`CompileOptions::with_envelope`).
+  let compiled_detached = loader
+    .compile(WasmSource::Bytes { name: manifest.name.clone(), bytes: wasm.clone() }, CompileOptions { envelope: Some(bound_env.clone()), manifest: Some(manifest.clone()), skip_if_digest: None })
+    .await
+    .expect("detached-signed manifest compile must succeed")
+    .expect("compile returns Some");
+  assert_eq!(compiled_detached.signer_key_id(), Some(key_id));
+
+  let ctx = Context::new();
+  let _disp = ctx.provide_named(svc_name, Arc::new(WasmRpcService::new(svc_name, |_m, _p| Box::pin(async { Ok(b"pong".to_vec()) })))).unwrap();
+  let observer = WasmPluginObserver::new();
+  let comp_detached = loader
+    .into_component(compiled_detached, ComponentOptions { inject: Inject::from_names([svc_name]), manifest: Some(manifest.clone()), observer: Some(observer.clone()) })
+    .expect("into_component must preserve verified detached signature under Strict + TrustGatedPassthrough");
+
+  let fiber = ctx.components().use_component_with(comp_detached, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = observer.latest_handle().expect("handle");
+  let out = handle.call_service("self", "run", Vec::new()).await.expect("trusted detached plugin must be allowed to call injected service");
+  assert_eq!(out, b"pong");
+  fiber.dispose().await.unwrap();
+
+  // Case B: Sidecar `.wasm.sig` file binding the policy-bearing manifest.
+  let dir = TempDir::new("sidecar-trust-gated");
+  let wasm_path = dir.join("signed-plugin.wasm");
+  let sig_path = dir.join("signed-plugin.wasm.sig");
+  std::fs::write(&wasm_path, &wasm).unwrap();
+  std::fs::write(&sig_path, encode_wasm_envelope(&bound_env).unwrap()).unwrap();
+
+  let compiled_sidecar = loader
+    .compile(WasmSource::File(wasm_path), CompileOptions { envelope: None, manifest: Some(manifest.clone()), skip_if_digest: None })
+    .await
+    .expect("sidecar-signed manifest compile must succeed")
+    .expect("compile returns Some");
+  assert_eq!(compiled_sidecar.signer_key_id(), Some(key_id));
+
+  let observer_b = WasmPluginObserver::new();
+  let comp_sidecar = loader
+    .into_component(compiled_sidecar, ComponentOptions { inject: Inject::from_names([svc_name]), manifest: Some(manifest.clone()), observer: Some(observer_b.clone()) })
+    .expect("into_component must preserve verified sidecar signature under Strict + TrustGatedPassthrough");
+
+  let fiber_b = ctx.components().use_component_with(comp_sidecar, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+  let handle_b = observer_b.latest_handle().expect("handle_b");
+  let out_b = handle_b.call_service("self", "run", Vec::new()).await.expect("trusted sidecar plugin must be allowed to call injected service");
+  assert_eq!(out_b, b"pong");
+  fiber_b.dispose().await.unwrap();
+}
+
+fn build_event_emitter_plugin_wasm(topic: &str) -> Vec<u8> {
+  let wat = format!(
+    r#"(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "emit" (func (param "topic" string) (param "payload" (list u8)) (result (result u32 (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
+      (local $p i32) (local $m i32)
+      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
+      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $p) (local.get $n)))
+      (local.get $p)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "emit" (func $host_emit))
+  (core func $core_host_emit (canon lower (func $host_emit) (memory $memory) (realloc $realloc)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 1))
+    (import "env" "host_emit" (func $host_emit (param i32 i32 i32 i32 i32)))
+    (data (i32.const 64) "{topic_bytes}")
+    (func (export "apply") (param i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      ;; call host_emit(topic, []) -> ret at 512: [tag @ 512, u32 or (err_ptr, err_len)]
+      (call $host_emit (i32.const 64) (i32.const {topic_len}) (i32.const 0) (i32.const 0) (i32.const 512))
+      (if (i32.eq (i32.load8_u (i32.const 512)) (i32.const 0)) (then
+        ;; Return Ok([])
+        (i32.store (i32.const 600) (i32.const 0))
+        (i32.store (i32.const 604) (i32.const 0))
+        (i32.store (i32.const 608) (i32.const 0))
+        (return (i32.const 600))
+      ))
+      ;; Propagate Err(string) from 512..524
+      (i32.const 512)
+    )
+    (func (export "dispose"))
+  )
+  (core instance $impl_inst (instantiate $impl_mod (with "env" (instance
+    (export "memory" (memory $memory))
+    (export "host_emit" (func $core_host_emit))
+  ))))
+  {GUEST_LIFTS_AND_EXPORT_WAT}
+)"#,
+    topic_bytes = escape_wat_bytes(topic.as_bytes()),
+    topic_len = topic.len(),
+  );
+  wat::parse_str(&wat).expect("parse event emitter wat")
+}
+
+#[tokio::test]
+async fn manifestless_plugin_receives_per_plugin_capability_ceiling_at_runtime() {
+  let topic = "evt:per_plugin_ok";
+  let wasm = build_event_emitter_plugin_wasm(topic);
+
+  let mut ceilings = HashMap::new();
+  ceilings.insert("allowed-plugin".to_owned(), WasmCapabilitySet::default().with_allowed_events([topic]));
+
+  let loader = WasmPluginLoader::with_defaults()
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_capability_ceiling(WasmCapabilityCeilingPolicy::PerPlugin { default: WasmCapabilitySet::default(), ceilings: Arc::new(ceilings) });
+
+  let ctx = Context::new();
+
+  // Named plugin configured in `ceilings` gets its configured capability set even without a manifest.
+  let compiled_allowed = loader.compile(WasmSource::Bytes { name: "allowed-plugin".into(), bytes: wasm.clone() }, CompileOptions::default()).await.unwrap().unwrap();
+  let obs_a = WasmPluginObserver::new();
+  let comp_a = loader.into_component(compiled_allowed, ComponentOptions { inject: Inject::default(), manifest: None, observer: Some(obs_a.clone()) }).unwrap();
+  let fiber_a = ctx.components().use_component_with(comp_a, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+  let res_a = obs_a.latest_handle().unwrap().call_service("self", "emit", Vec::new()).await.expect("per-plugin ceiling must grant allowed_events to manifest-less plugin");
+  assert!(res_a.is_empty());
+  fiber_a.dispose().await.unwrap();
+
+  // Unlisted plugin falls back to `default` (deny-all) and is denied at runtime.
+  let compiled_other = loader.compile(WasmSource::Bytes { name: "other-plugin".into(), bytes: wasm }, CompileOptions::default()).await.unwrap().unwrap();
+  let obs_b = WasmPluginObserver::new();
+  let comp_b = loader.into_component(compiled_other, ComponentOptions { inject: Inject::default(), manifest: None, observer: Some(obs_b.clone()) }).unwrap();
+  let fiber_b = ctx.components().use_component_with(comp_b, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+  let err_b = obs_b.latest_handle().unwrap().call_service("self", "emit", Vec::new()).await.expect_err("unlisted manifest-less plugin must fall back to default deny-all ceiling");
+  assert!(err_b.to_string().contains("not permitted") || err_b.to_string().contains("denied"), "unexpected error: {err_b}");
+  fiber_b.dispose().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 2. Safe, trust-verified AOT precompiled `.cwasm` loading
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn precompiled_cwasm_enforces_mandatory_signature_and_executes_end_to_end() {
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let untrusted_kp = MlDsa65Keypair::generate().unwrap();
+  let mut trust = TrustStore::new();
+  let key_id = trust.insert(kp.public_key().clone()).unwrap();
+
+  let svc_name = "aot_svc";
+  let wasm = build_rpc_caller_plugin_wasm(svc_name, "echo");
+
+  // Even under `AllowUnsigned`, precompiled `.cwasm` MUST fail closed without a valid signature.
+  let allow_unsigned_loader = WasmPluginLoader::with_defaults()
+    .unwrap()
+    .with_trust_store(trust.clone())
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_capability_ceiling(WasmCapabilityCeilingPolicy::Allowlist(WasmCapabilitySet::default().with_allowed_inject([svc_name])));
+
+  let cwasm = allow_unsigned_loader.precompile_component(&wasm).expect("precompile valid component");
+  assert!(!cwasm.is_empty());
+
+  // Negative 1: Unsigned `PrecompiledBytes` rejected even under `AllowUnsigned`.
+  let err = allow_unsigned_loader.compile(WasmSource::precompiled_bytes("aot-unsigned", cwasm.clone()), CompileOptions::default()).await.err().expect("unsigned precompiled bytes must be rejected");
+  assert!(matches!(err, WasmHostError::UnsignedPluginRejected { .. }), "got {err:?}");
+
+  // Negative 2: Unsigned `PrecompiledFile` (missing `.cwasm.sig`) rejected even under `AllowUnsigned`.
+  let dir = TempDir::new("aot-cwasm");
+  let cwasm_path = dir.join("aot-plugin.cwasm");
+  let cwasm_sig_path = dir.join("aot-plugin.cwasm.sig");
+  std::fs::write(&cwasm_path, &cwasm).unwrap();
+
+  let err = allow_unsigned_loader.compile(WasmSource::precompiled_file(&cwasm_path), CompileOptions::default()).await.err().expect("unsigned precompiled file must be rejected");
+  assert!(matches!(err, WasmHostError::MissingSignature { .. }), "got {err:?}");
+
+  // Negative 3: Bad extension passed to `PrecompiledFile` rejected.
+  let bad_ext_path = dir.join("aot-plugin.wasm");
+  std::fs::write(&bad_ext_path, &cwasm).unwrap();
+  let err = allow_unsigned_loader.compile(WasmSource::precompiled_file(&bad_ext_path), CompileOptions::default()).await.err().expect("non-.cwasm extension must be rejected");
+  assert!(matches!(err, WasmHostError::InvalidArtifact { .. }), "got {err:?}");
+
+  // Negative 4: Untrusted signer rejected with `UntrustedKey`.
+  let untrusted_env = sign_wasm_artifact(untrusted_kp.secret_key(), &cwasm, Some("aot-plugin".into()), None).unwrap();
+  let err = allow_unsigned_loader
+    .compile(WasmSource::precompiled_bytes("aot-plugin", cwasm.clone()), CompileOptions::default().with_envelope(untrusted_env))
+    .await
+    .err()
+    .expect("untrusted signer must be rejected");
+  assert!(matches!(err, WasmHostError::UntrustedKey { .. }), "got {err:?}");
+
+  // Negative 5: Tampered `.cwasm` bytes rejected with `DigestMismatch` before `deserialize`.
+  let valid_env = sign_wasm_artifact(kp.secret_key(), &cwasm, Some("aot-plugin".into()), None).unwrap();
+  let mut tampered = cwasm.clone();
+  tampered[0] ^= 0xFF;
+  let err = allow_unsigned_loader
+    .compile(WasmSource::precompiled_bytes("aot-plugin", tampered), CompileOptions::default().with_envelope(valid_env.clone()))
+    .await
+    .err()
+    .expect("tampered cwasm must be rejected");
+  assert!(matches!(err, WasmHostError::DigestMismatch { .. }), "got {err:?}");
+
+  // Positive 1: Signed `PrecompiledBytes` deserializes and executes end-to-end.
+  let compiled_bytes = allow_unsigned_loader
+    .compile(WasmSource::precompiled_bytes("aot-plugin", cwasm.clone()), CompileOptions::default().with_envelope(valid_env.clone()))
+    .await
+    .expect("signed precompiled bytes must deserialize")
+    .expect("compile returns Some");
+  assert_eq!(compiled_bytes.signer_key_id(), Some(key_id));
+
+  let ctx = Context::new();
+  let _disp = ctx.provide_named(svc_name, Arc::new(WasmRpcService::new(svc_name, |_m, p| Box::pin(async move { Ok(p) })))).unwrap();
+  let obs = WasmPluginObserver::new();
+  let comp = allow_unsigned_loader.into_component(compiled_bytes, ComponentOptions { inject: Inject::from_names([svc_name]), manifest: None, observer: Some(obs.clone()) }).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let echoed = obs.latest_handle().unwrap().call_service("self", "run", b"aot-ok".to_vec()).await.expect("precompiled plugin call must succeed");
+  assert_eq!(echoed, b"aot-ok");
+  fiber.dispose().await.unwrap();
+
+  // Positive 2: Signed `PrecompiledFile` with `.cwasm.sig` sidecar deserializes and executes.
+  std::fs::write(&cwasm_sig_path, encode_wasm_envelope(&valid_env).unwrap()).unwrap();
+  let strict_loader = WasmPluginLoader::with_defaults()
+    .unwrap()
+    .with_trust_store(trust)
+    .with_trust_policy(WasmTrustPolicy::Strict)
+    .with_capability_ceiling(WasmCapabilityCeilingPolicy::Allowlist(WasmCapabilitySet::default().with_allowed_inject([svc_name])));
+  let compiled_file =
+    strict_loader.compile(WasmSource::precompiled_file(&cwasm_path), CompileOptions::default()).await.expect("signed precompiled file must deserialize").expect("compile returns Some");
+  assert_eq!(compiled_file.signer_key_id(), Some(key_id));
+  let obs2 = WasmPluginObserver::new();
+  let comp2 = strict_loader.into_component(compiled_file, ComponentOptions { inject: Inject::from_names([svc_name]), manifest: None, observer: Some(obs2.clone()) }).unwrap();
+  let fiber2 = ctx.components().use_component_with(comp2, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber2.settle().await, FiberSnapshot::Active);
+  let echoed2 = obs2.latest_handle().unwrap().call_service("self", "run", b"aot-file-ok".to_vec()).await.expect("precompiled file plugin call must succeed");
+  assert_eq!(echoed2, b"aot-file-ok");
+  fiber2.dispose().await.unwrap();
+
+  // Also ensure `precompile_component` rejects non-component / invalid bytes cleanly.
+  let _ = build_plugin(1); // smoke-check helper import stays used
+  assert!(strict_loader.precompile_component(b"not-a-wasm-component").is_err());
+}
+
+// ---------------------------------------------------------------------------
+// 3. Wire TemplateValue serde_json serialization
+// ---------------------------------------------------------------------------
+
+#[test]
+fn template_value_to_json_string_uses_valid_json_escaping() {
+  let val = TemplateValue::Map(std::collections::BTreeMap::from([
+    ("escaped".to_owned(), TemplateValue::String("a\"b\\c\n\r\t\x08\x0c\x01".to_owned())),
+    ("int".to_owned(), TemplateValue::Int(-42)),
+    ("float".to_owned(), TemplateValue::Float(1.5)),
+    ("nan".to_owned(), TemplateValue::Float(f64::NAN)),
+    ("flag".to_owned(), TemplateValue::Bool(true)),
+    ("arr".to_owned(), TemplateValue::List(vec![TemplateValue::Null, TemplateValue::Int(7)])),
+  ]));
+  let json = val.to_json_string();
+  let parsed: serde_json::Value = serde_json::from_str(&json).expect("to_json_string must emit valid JSON");
+  assert_eq!(parsed["escaped"], serde_json::Value::String("a\"b\\c\n\r\t\x08\x0c\x01".to_owned()));
+  assert_eq!(parsed["int"], serde_json::json!(-42));
+  assert_eq!(parsed["float"], serde_json::json!(1.5));
+  assert_eq!(parsed["nan"], serde_json::Value::Null);
+  assert_eq!(parsed["flag"], serde_json::json!(true));
+  assert_eq!(parsed["arr"], serde_json::json!([null, 7]));
+}
+
+// ---------------------------------------------------------------------------
+// 4. Bridge tests: KV zero-copy reads, server route validation & streaming affinity,
+//    and outbound HTTP streaming download byte-cap enforcement
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "bridges")]
+#[tokio::test]
+async fn kv_store_get_shared_avoids_value_clone_and_rpc_roundtrips() {
+  use cordis_package_wasm::bridges::{KvStore, kv_rpc_service};
+  use cordis_package_wasm::wire::services::kv::{KvGetRequest, KvGetResponse, KvSetRequest};
+  use cordis_package_wasm::{WasmRpcCallerContext, decode_postcard, encode_postcard};
+
+  let store = KvStore::new();
+  store.set("cache".into(), "k1".into(), b"large-shared-value".to_vec(), None).unwrap();
+
+  let a = store.get_shared("cache", "k1").expect("first shared read");
+  let b = store.get_shared("cache", "k1").expect("second shared read");
+  assert!(Arc::ptr_eq(&a, &b), "get_shared must return the same Arc allocation without cloning bytes");
+  assert_eq!(&*a, b"large-shared-value");
+
+  let svc = kv_rpc_service(store);
+  let caller = WasmRpcCallerContext::host();
+  let set_req = encode_postcard(&KvSetRequest { store: "cache".into(), key: "k2".into(), value: b"rpc-val".to_vec() }).unwrap();
+  svc.call_with_context(&caller, "set", set_req).await.expect("kv set");
+
+  let get_req = encode_postcard(&KvGetRequest { store: "cache".into(), key: "k2".into() }).unwrap();
+  let raw = svc.call_with_context(&caller, "get", get_req).await.expect("kv get");
+  let resp: KvGetResponse = decode_postcard(&raw).expect("decode borrowed KvGetResponse");
+  assert_eq!(resp.value.as_deref(), Some(b"rpc-val".as_slice()));
+}
+
+#[cfg(feature = "bridge-server")]
+#[tokio::test]
+async fn server_route_validation_blocks_reserved_prefix_bypass_attempts() {
+  use cordis_package_wasm::bridges::{ServerRouteRegistry, server_rpc_service};
+  use cordis_package_wasm::wire::services::server::{RegisterRouteRequest, RegisterRouteResponse};
+  use cordis_package_wasm::{WasmResourceLimits, WasmRpcCallerContext, decode_postcard, encode_postcard};
+  use std::collections::HashSet;
+
+  let registry = ServerRouteRegistry::new().with_reserved_route_prefixes(["/hmr", "/admin/internal"]);
+  let svc = server_rpc_service(registry);
+  let caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default());
+
+  let register = |path: &str| {
+    let req = encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: path.into(), event_name: "handler".into() }).unwrap();
+    let svc = &svc;
+    let caller = &caller;
+    async move { svc.call_with_context(caller, "register_route", req).await }
+  };
+
+  let bypass_paths = [
+    "/hmr", "/hmr/", "/hmr/events", "//hmr", "///hmr/ws", "/HMR/events", " /hmr", "/hmr ", "/hmr\t/ws", "/./hmr", "/foo/../hmr", "/%2e/hmr", "/%2E%2E/hmr", "/%2fhmr", "/%5chmr", "/*", "/*rest",
+    "/:any", "/:any/events", "/admin/internal", "/admin/:section", "/admin/*rest",
+  ];
+  for bad in bypass_paths {
+    assert!(register(bad).await.is_err(), "expected reserved-prefix bypass path {bad:?} to be rejected");
+  }
+
+  let safe_paths = ["/", "/api/hello", "/api/:id", "/api/*rest", "/hmr-status", "/admin/public"];
+  for ok in safe_paths {
+    let raw = register(ok).await.unwrap_or_else(|e| panic!("expected safe route {ok:?} to succeed, got {e}"));
+    let resp: RegisterRouteResponse = decode_postcard(&raw).expect("decode RegisterRouteResponse");
+    assert!(resp.route_id > 0);
+  }
+}
+
+#[cfg(feature = "bridge-server")]
+#[tokio::test]
+async fn pooled_streaming_route_preserves_instance_affinity_across_concurrent_requests() {
+  use cordis_package_wasm::bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
+  use cordis_package_wasm::wire::services::SERVICE_SERVER;
+  use cordis_package_wasm::wire::services::server::{HttpStreamChunkResponse, HttpStreamRouteCloseResponse, HttpStreamRouteResponse, RegisterRouteRequest};
+  use cordis_package_wasm::{WasmResourceLimits, encode_postcard};
+  use cordis_server::{BodyLimit, FinalizedBody, Headers, Request, Server, ServerConfig};
+  use futures_util::StreamExt;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::time::Duration;
+  use tokio::sync::Notify;
+
+  // Pre-encode exact postcard responses for stream_id 1 and stream_id 2.
+  let open_resp_1 = encode_postcard(&HttpStreamRouteResponse { status: 200, status_text: "OK".into(), headers: vec![], stream_id: 1, initial_chunk: b"init1-".to_vec(), eof: false }).unwrap();
+  let open_resp_2 = encode_postcard(&HttpStreamRouteResponse { status: 200, status_text: "OK".into(), headers: vec![], stream_id: 2, initial_chunk: b"init2-".to_vec(), eof: false }).unwrap();
+  let chunk_resp_1 = encode_postcard(&HttpStreamChunkResponse { chunk: b"mid1-".to_vec(), eof: false }).unwrap();
+  let chunk_resp_2 = encode_postcard(&HttpStreamChunkResponse { chunk: b"mid2-".to_vec(), eof: false }).unwrap();
+  let eof_resp_1 = encode_postcard(&HttpStreamChunkResponse { chunk: b"end1".to_vec(), eof: true }).unwrap();
+  let eof_resp_2 = encode_postcard(&HttpStreamChunkResponse { chunk: b"end2".to_vec(), eof: true }).unwrap();
+  let close_resp = encode_postcard(&HttpStreamRouteCloseResponse { closed: true }).unwrap();
+  let reg_req = encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/stream".into(), event_name: "open_stream".into() }).unwrap();
+
+  let wat = format!(
+    r#"(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 8192))
+    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
+      (local $p i32) (local $m i32)
+      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
+      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $p) (local.get $n)))
+      (local.get $p)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "call" (func $host_call))
+  (core func $core_host_call (canon lower (func $host_call) (memory $memory) (realloc $realloc)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32 i32)))
+    (global $active_stream (mut i32) (i32.const 0))
+    (global $stage (mut i32) (i32.const 0))
+
+    (data (i32.const 64) "server")
+    (data (i32.const 80) "register_streaming_route")
+    (data (i32.const 128) "stream_gate")
+    (data (i32.const 160) "open")
+    (data (i32.const 176) "close")
+    (data (i32.const 200) "wrong instance affinity")
+
+    (data (i32.const 1024) "{reg_req_b}")
+    (data (i32.const 1280) "{open1_b}")
+    (data (i32.const 1536) "{open2_b}")
+    (data (i32.const 1792) "{chunk1_b}")
+    (data (i32.const 2048) "{chunk2_b}")
+    (data (i32.const 2304) "{eof1_b}")
+    (data (i32.const 2560) "{eof2_b}")
+    (data (i32.const 2816) "{close_b}")
+
+    (func (export "apply") (param i32 i32) (result i32)
+      ;; Register the streaming route on startup (deduplicated across pooled instances).
+      (call $host_call (i32.const 64) (i32.const 6) (i32.const 80) (i32.const 24) (i32.const 1024) (i32.const {reg_req_len}) (i32.const 320))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param $svc_ptr i32) (param $svc_len i32) (param $meth_ptr i32) (param $meth_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+      (local $m0 i32)
+      (local $id i32)
+      (local $ret_ptr i32)
+      (local $ret_len i32)
+      (local.set $m0 (i32.load8_u (local.get $meth_ptr)))
+
+      ;; 'o' (111) = "open_stream"
+      (if (i32.eq (local.get $m0) (i32.const 111)) (then
+        (call $host_call (i32.const 128) (i32.const 11) (i32.const 160) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 384))
+        ;; Result Ok(list<u8>) at 384: [tag=0 @ 384, ptr @ 388, len @ 392]
+        (local.set $id (i32.load8_u (i32.load (i32.const 388))))
+        (global.set $active_stream (local.get $id))
+        (global.set $stage (i32.const 0))
+        (if (i32.eq (local.get $id) (i32.const 1)) (then
+          (local.set $ret_ptr (i32.const 1280))
+          (local.set $ret_len (i32.const {open1_len}))
+        ) (else
+          (local.set $ret_ptr (i32.const 1536))
+          (local.set $ret_len (i32.const {open2_len}))
+        ))
+        (i32.store (i32.const 512) (i32.const 0))
+        (i32.store (i32.const 516) (local.get $ret_ptr))
+        (i32.store (i32.const 520) (local.get $ret_len))
+        (return (i32.const 512))
+      ))
+
+      ;; Both "__cordis_stream_chunk" (len 21) and "__cordis_stream_close" (len 21) carry stream_id as first byte.
+      (local.set $id (i32.load8_u (local.get $payload_ptr)))
+      (if (i32.ne (local.get $id) (global.get $active_stream)) (then
+        (i32.store (i32.const 512) (i32.const 1))
+        (i32.store (i32.const 516) (i32.const 200))
+        (i32.store (i32.const 520) (i32.const 23))
+        (return (i32.const 512))
+      ))
+
+      ;; Byte 8 is 'h' (104) for "stream_chunk" vs 'l' (108) for "stream_close".
+      (if (i32.eq (i32.load8_u (i32.add (local.get $meth_ptr) (i32.const 8))) (i32.const 104)) (then
+        (if (i32.eq (global.get $stage) (i32.const 0)) (then
+          (global.set $stage (i32.const 1))
+          (if (i32.eq (local.get $id) (i32.const 1)) (then
+            (local.set $ret_ptr (i32.const 1792))
+            (local.set $ret_len (i32.const {chunk1_len}))
+          ) (else
+            (local.set $ret_ptr (i32.const 2048))
+            (local.set $ret_len (i32.const {chunk2_len}))
+          ))
+        ) (else
+          (if (i32.eq (local.get $id) (i32.const 1)) (then
+            (local.set $ret_ptr (i32.const 2304))
+            (local.set $ret_len (i32.const {eof1_len}))
+          ) (else
+            (local.set $ret_ptr (i32.const 2560))
+            (local.set $ret_len (i32.const {eof2_len}))
+          ))
+        ))
+        (i32.store (i32.const 512) (i32.const 0))
+        (i32.store (i32.const 516) (local.get $ret_ptr))
+        (i32.store (i32.const 520) (local.get $ret_len))
+        (return (i32.const 512))
+      ))
+
+      ;; "__cordis_stream_close"
+      (i32.store8 (i32.const 448) (local.get $id))
+      (call $host_call (i32.const 128) (i32.const 11) (i32.const 176) (i32.const 5) (i32.const 448) (i32.const 1) (i32.const 384))
+      (i32.store (i32.const 512) (i32.const 0))
+      (i32.store (i32.const 516) (i32.const 2816))
+      (i32.store (i32.const 520) (i32.const {close_len}))
+      (i32.const 512)
+    )
+    (func (export "dispose"))
+  )
+  (core instance $impl_inst (instantiate $impl_mod (with "env" (instance
+    (export "memory" (memory $memory))
+    (export "host_call" (func $core_host_call))
+  ))))
+  {GUEST_LIFTS_AND_EXPORT_WAT}
+)"#,
+    reg_req_b = escape_wat_bytes(&reg_req),
+    reg_req_len = reg_req.len(),
+    open1_b = escape_wat_bytes(&open_resp_1),
+    open1_len = open_resp_1.len(),
+    open2_b = escape_wat_bytes(&open_resp_2),
+    open2_len = open_resp_2.len(),
+    chunk1_b = escape_wat_bytes(&chunk_resp_1),
+    chunk1_len = chunk_resp_1.len(),
+    chunk2_b = escape_wat_bytes(&chunk_resp_2),
+    chunk2_len = chunk_resp_2.len(),
+    eof1_b = escape_wat_bytes(&eof_resp_1),
+    eof1_len = eof_resp_1.len(),
+    eof2_b = escape_wat_bytes(&eof_resp_2),
+    eof2_len = eof_resp_2.len(),
+    close_b = escape_wat_bytes(&close_resp),
+    close_len = close_resp.len(),
+  );
+  let wasm = wat::parse_str(&wat).expect("parse streaming affinity wat");
+
+  let ctx = Context::new();
+  let server = Server::new_in_memory(&ctx, ServerConfig::default()).expect("in-memory server");
+  let registry = ServerRouteRegistry::new();
+  registry.attach_http_bridge(WasmHttpBridge::new(server.clone())).expect("attach bridge");
+  let _srv_disp = ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(registry))).unwrap();
+
+  let open_counter = Arc::new(AtomicUsize::new(0));
+  let both_open = Arc::new(Notify::new());
+  let release_open = Arc::new(Notify::new());
+  let closed_ids = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+  let close_notify = Arc::new(Notify::new());
+
+  let oc = Arc::clone(&open_counter);
+  let bo = Arc::clone(&both_open);
+  let ro = Arc::clone(&release_open);
+  let ci = Arc::clone(&closed_ids);
+  let cn = Arc::clone(&close_notify);
+  let _gate_disp = ctx
+    .provide_named(
+      "stream_gate",
+      Arc::new(WasmRpcService::new("stream_gate", move |method, payload| {
+        let oc = Arc::clone(&oc);
+        let bo = Arc::clone(&bo);
+        let ro = Arc::clone(&ro);
+        let ci = Arc::clone(&ci);
+        let cn = Arc::clone(&cn);
+        let method = method.to_owned();
+        let payload = payload.to_vec();
+        Box::pin(async move {
+          if method == "open" {
+            let n = oc.fetch_add(1, Ordering::AcqRel) + 1;
+            if n <= 2 {
+              let wait = ro.notified();
+              tokio::pin!(wait);
+              wait.as_mut().enable();
+              bo.notify_waiters();
+              wait.await;
+              Ok(vec![n as u8])
+            } else {
+              Ok(vec![1u8])
+            }
+          } else if method == "close" {
+            if let Some(&id) = payload.first() {
+              ci.lock().unwrap().push(id);
+              cn.notify_waiters();
+            }
+            Ok(Vec::new())
+          } else {
+            Err(format!("unknown method {method}"))
+          }
+        })
+      })),
+    )
+    .unwrap();
+
+  let limits = WasmResourceLimits { max_concurrent_instances: 2, prewarm_instances: 2, min_idle_instances: 2, max_call_duration: Some(Duration::from_secs(5)), ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits)
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_capability_ceiling(WasmCapabilityCeilingPolicy::Allowlist(WasmCapabilitySet::default().with_allowed_inject([SERVICE_SERVER, "stream_gate"])));
+  let compiled = loader.compile(WasmSource::Bytes { name: "stream-pool".into(), bytes: wasm }, CompileOptions::default()).await.unwrap().unwrap();
+  let comp = loader.into_component(compiled, ComponentOptions { inject: Inject::from_names([SERVICE_SERVER, "stream_gate"]), manifest: None, observer: None }).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+  // Fire two concurrent HTTP requests so both pooled instances open distinct stream IDs simultaneously.
+  let s1 = server.clone();
+  let s2 = server.clone();
+  let req1 = tokio::spawn(async move { s1.inject(Request::new("GET", "/stream", Headers::new(), None, BodyLimit::default())).await });
+  let req2 = tokio::spawn(async move { s2.inject(Request::new("GET", "/stream", Headers::new(), None, BodyLimit::default())).await });
+
+  crate::common::wait_until(&both_open, Duration::from_secs(2), "both pooled instances must open concurrently", || open_counter.load(Ordering::Acquire) == 2).await;
+  release_open.notify_waiters();
+
+  let res1 = req1.await.unwrap();
+  let res2 = req2.await.unwrap();
+  assert_eq!(res1.status, 200);
+  assert_eq!(res2.status, 200);
+
+  let mut stream1 = match res1.body {
+    FinalizedBody::Stream { stream, .. } => stream.into_inner().unwrap(),
+    other => panic!("expected streaming body 1, got {:?}", std::mem::discriminant(&other)),
+  };
+  let mut stream2 = match res2.body {
+    FinalizedBody::Stream { stream, .. } => stream.into_inner().unwrap(),
+    other => panic!("expected streaming body 2, got {:?}", std::mem::discriminant(&other)),
+  };
+
+  // Interleave reads across both streams; each stream_chunk MUST hit the exact instance that opened it.
+  let mut buf1 = Vec::new();
+  let mut buf2 = Vec::new();
+  loop {
+    let a = stream1.next().await;
+    let b = stream2.next().await;
+    if let Some(chunk) = a {
+      buf1.extend_from_slice(&chunk.expect("stream1 chunk must succeed with matching affinity"));
+    }
+    if let Some(chunk) = b {
+      buf2.extend_from_slice(&chunk.expect("stream2 chunk must succeed with matching affinity"));
+    }
+    if buf1.ends_with(b"end1") && buf2.ends_with(b"end2") || (buf1.ends_with(b"end2") && buf2.ends_with(b"end1")) {
+      break;
+    }
+  }
+  let mut collected = [String::from_utf8(buf1).unwrap(), String::from_utf8(buf2).unwrap()];
+  collected.sort();
+  assert_eq!(collected, ["init1-mid1-end1", "init2-mid2-end2"]);
+
+  // Early drop must dispatch `__cordis_stream_close` to the SAME instance that opened the stream.
+  let res3 = server.inject(Request::new("GET", "/stream", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(res3.status, 200);
+  let mut stream3 = match res3.body {
+    FinalizedBody::Stream { stream, .. } => stream.into_inner().unwrap(),
+    _ => panic!("expected streaming body 3"),
+  };
+  let first = stream3.next().await.expect("initial chunk").expect("ok");
+  assert_eq!(&first[..], b"init1-");
+  drop(stream3);
+  crate::common::wait_until(&close_notify, Duration::from_secs(2), "stream_close must be delivered to owning instance on drop", || !closed_ids.lock().unwrap().is_empty()).await;
+  assert_eq!(*closed_ids.lock().unwrap(), vec![1u8]);
+
+  fiber.dispose().await.unwrap();
+}
+
+#[cfg(feature = "bridge-http")]
+#[tokio::test]
+async fn outbound_http_stream_read_enforces_cumulative_download_byte_cap() {
+  use cordis_http::{Http, HttpConfig};
+  use cordis_package_wasm::bridges::{WasmHttpPolicy, http_client_rpc_service_with_limits};
+  use cordis_package_wasm::wire::services::http::{HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadRequest, HttpStreamReadResponse};
+  use cordis_package_wasm::{WasmRpcCallerContext, decode_postcard, encode_postcard};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind local test server");
+  let addr = listener.local_addr().unwrap();
+
+  let server_task = tokio::spawn(async move {
+    for _ in 0..2 {
+      let Ok((mut socket, _)) = listener.accept().await else {
+        break;
+      };
+      tokio::spawn(async move {
+        let mut req_buf = [0u8; 1024];
+        let n = socket.read(&mut req_buf).await.unwrap_or(0);
+        let req_str = String::from_utf8_lossy(&req_buf[..n]);
+        let body = if req_str.starts_with("GET /small ") { vec![b's'; 700] } else { vec![b'L'; 3000] };
+        let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        let _ = socket.write_all(header.as_bytes()).await;
+        let _ = socket.write_all(&body).await;
+        let _ = socket.shutdown().await;
+      });
+    }
+  });
+
+  let ctx = Context::new();
+  let http = Arc::new(Http::register(&ctx, HttpConfig::default()).expect("register http"));
+  let policy = WasmHttpPolicy::default().with_allow_loopback(true).with_block_private_ips(false);
+  let svc = http_client_rpc_service_with_limits(http, policy, 1024, 1500);
+  let caller = WasmRpcCallerContext::host();
+
+  // 1. Small download (700 bytes <= 1500 cap) succeeds across multiple stream_read calls.
+  let open_small = encode_postcard(&HttpStreamOpenRequest { url: format!("http://{addr}/small"), method: "GET".into(), headers: vec![], body: Vec::new(), timeout_ms: Some(5_000) }).unwrap();
+  let open_raw = svc.call_with_context(&caller, "stream_open", open_small).await.expect("open small stream");
+  let opened: HttpStreamOpenResponse = decode_postcard(&open_raw).unwrap();
+  assert_eq!(opened.status, 200);
+
+  let mut received = Vec::new();
+  loop {
+    let read_req = encode_postcard(&HttpStreamReadRequest { stream_id: opened.stream_id, max_bytes: Some(256) }).unwrap();
+    let chunk_raw = svc.call_with_context(&caller, "stream_read", read_req).await.expect("read small chunk");
+    let chunk: HttpStreamReadResponse = decode_postcard(&chunk_raw).expect("decode borrowed HttpStreamReadResponse");
+    received.extend_from_slice(&chunk.chunk);
+    if chunk.eof {
+      break;
+    }
+  }
+  assert_eq!(received.len(), 700);
+  assert!(received.iter().all(|&b| b == b's'));
+
+  // 2. Large download (3000 bytes > 1500 cap) fails once cumulative bytes_read exceeds cap and closes stream.
+  let open_large = encode_postcard(&HttpStreamOpenRequest { url: format!("http://{addr}/large"), method: "GET".into(), headers: vec![], body: Vec::new(), timeout_ms: Some(5_000) }).unwrap();
+  let open_raw = svc.call_with_context(&caller, "stream_open", open_large).await.expect("open large stream");
+  let opened_large: HttpStreamOpenResponse = decode_postcard(&open_raw).unwrap();
+
+  let mut cap_err = None;
+  for _ in 0..16 {
+    let read_req = encode_postcard(&HttpStreamReadRequest { stream_id: opened_large.stream_id, max_bytes: Some(512) }).unwrap();
+    match svc.call_with_context(&caller, "stream_read", read_req).await {
+      Ok(raw) => {
+        let chunk: HttpStreamReadResponse = decode_postcard(&raw).unwrap();
+        if chunk.eof {
+          break;
+        }
+      }
+      Err(e) => {
+        cap_err = Some(e);
+        break;
+      }
+    }
+  }
+  let err_msg = cap_err.expect("cumulative download cap must reject stream exceeding 1500 bytes");
+  assert!(err_msg.contains("exceeds maximum cumulative download size"), "unexpected cap error: {err_msg}");
+
+  // Stream must be closed/removed after cap violation.
+  let read_after = encode_postcard(&HttpStreamReadRequest { stream_id: opened_large.stream_id, max_bytes: Some(64) }).unwrap();
+  let after_err = svc.call_with_context(&caller, "stream_read", read_after).await.expect_err("stream must be closed after cap error");
+  assert!(after_err.contains("not found or already closed"), "unexpected post-close error: {after_err}");
+
+  server_task.abort();
+}
