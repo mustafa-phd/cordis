@@ -1023,7 +1023,7 @@ async fn preserves_forwarded_named_fallback_scoped_and_many_prop_semantics() {
     }),
   );
 
-  ctx = ctx.with_async_slot("feed", || async { Ok("LIVE".to_owned()) });
+  ctx = ctx.with_options(cordis_ssr::RenderOptions::default().for_request()).with_async_slot("feed", || async { Ok("LIVE".to_owned()) });
   ctx.hosts = Arc::new(hosts);
 
   // Forwarded named slot populated, default slot dynamically empty -> falls back to inner-body, footer absent -> inner-ftr.
@@ -1163,7 +1163,7 @@ async fn enforces_vm_budget_on_async_pending_segments_and_buffered_slot_snapshot
   // 4. render_to_string_async skips loading fallback while preserving error fallback; render_stream emits loading fallback.
   let err_ctx = RenderContext::new().with_async_slot("feed", || async { Err(TemplateError::Render("boom".into())) });
   assert_eq!(render_to_string_async(&fb_tpl, &HashMap::new(), &err_ctx).await.unwrap(), "0123456789");
-  let ok_ctx = RenderContext::new().with_async_slot("feed", || async { Ok("LIVE".to_owned()) });
+  let ok_ctx = RenderContext::new().with_options(cordis_ssr::RenderOptions::default().for_request()).with_async_slot("feed", || async { Ok("LIVE".to_owned()) });
   let streamed = collect_stream(render_stream(&fb_tpl, &HashMap::new(), &ok_ctx).unwrap()).await;
   assert!(streamed.contains("0123456789") && streamed.contains("LIVE"));
 }
@@ -2568,7 +2568,7 @@ async fn streaming_mid_stream_cancellation_and_fuel_exhaustion_boundaries() {
   let (tx, rx) = tokio::sync::oneshot::channel::<String>();
   let rx_cell = Arc::new(std::sync::Mutex::new(Some(rx)));
   let drop_flag = Arc::clone(&slot_dropped);
-  let ctx = RenderContext::new().with_async_slot("feed", move || {
+  let ctx = RenderContext::new().with_options(cordis_ssr::RenderOptions::default().for_request()).with_async_slot("feed", move || {
     let rx = rx_cell.lock().unwrap().take();
     let guard = DropSignal(Arc::clone(&drop_flag));
     async move {
@@ -2622,7 +2622,7 @@ async fn streaming_mid_stream_cancellation_and_fuel_exhaustion_boundaries() {
   let inner_tpl = Arc::new(compile("<section>{#each xs as x}<span>{x}</span>{/each}</section>"));
   let dc = Arc::clone(&deferred_cancel);
   let it = Arc::clone(&inner_tpl);
-  let deferred_ctx = RenderContext::new().with_async_slot("feed", move || {
+  let deferred_ctx = RenderContext::new().with_options(cordis_ssr::RenderOptions::default().for_request()).with_async_slot("feed", move || {
     let rx = wake_cell.lock().unwrap().take();
     let flag = Arc::clone(&dc);
     let inner = Arc::clone(&it);
@@ -2669,7 +2669,7 @@ async fn streaming_mid_stream_cancellation_and_fuel_exhaustion_boundaries() {
   let (fuel_tx, fuel_rx) = tokio::sync::oneshot::channel::<()>();
   let fuel_rx_cell = Arc::new(std::sync::Mutex::new(Some(fuel_rx)));
   let it_fuel = Arc::clone(&inner_tpl);
-  let fuel_slot_ctx = RenderContext::new().with_async_slot("feed", move || {
+  let fuel_slot_ctx = RenderContext::new().with_options(cordis_ssr::RenderOptions::default().for_request()).with_async_slot("feed", move || {
     let rx = fuel_rx_cell.lock().unwrap().take();
     let inner = Arc::clone(&it_fuel);
     async move {
@@ -2736,6 +2736,7 @@ async fn mid_stream_cancel_flag_aborts_render_stream_and_render_to_string_async(
     let d2 = Arc::clone(&slot2_dropped);
 
     let ctx = RenderContext::new()
+      .with_options(RenderOptions::default().for_request())
       .with_cancel_flag(Arc::clone(&cancel))
       .with_async_slot("first", move || {
         let rx = rx1_cell.lock().unwrap().take();
@@ -2943,7 +2944,7 @@ async fn async_streaming_cancellation_deferred_producers_and_structured_errors()
   // 2. Cancelled slot under default ErrorMode::Fallback must abort with Cancelled (not swallow into fallback HTML).
   {
     let ctx = RenderContext::new()
-      .with_options(RenderOptions { error_mode: ErrorMode::Fallback, ..RenderOptions::default() })
+      .with_options(RenderOptions { error_mode: ErrorMode::Fallback, ..RenderOptions::default().for_request() })
       .with_async_slot("feed", || async { Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::new(2, 4, 10))) });
 
     let mut stream = render_stream(&tpl, &HashMap::new(), &ctx).unwrap();
@@ -2957,7 +2958,7 @@ async fn async_streaming_cancellation_deferred_producers_and_structured_errors()
 
   // 3. Structured TemplateError variants are preserved across cordis-ssr in ErrorMode::Strict.
   {
-    let strict_opts = RenderOptions { error_mode: ErrorMode::Strict, ..RenderOptions::default() };
+    let strict_opts = RenderOptions { error_mode: ErrorMode::Strict, ..RenderOptions::default().for_request() };
     let fuel_ctx =
       RenderContext::new().with_options(strict_opts.clone()).with_async_slot("feed", || async { Err(TemplateError::vm(VmErrorKind::FuelExhausted { limit: 42 }, SourceSpan::new(3, 5, 12))) });
     let err = render_to_string_async(&tpl, &HashMap::new(), &fuel_ctx).await.unwrap_err();
@@ -2989,7 +2990,8 @@ async fn async_streaming_cancellation_deferred_producers_and_structured_errors()
     assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }));
 
     let mid_cancel = Arc::new(AtomicBool::new(false));
-    let mid_ctx = RenderContext::new().with_cancel_flag(Arc::clone(&mid_cancel)).with_async_slot("feed", || async { Ok("<p>delayed</p>".to_owned()) });
+    let mid_ctx =
+      RenderContext::new().with_options(RenderOptions::default().for_request()).with_cancel_flag(Arc::clone(&mid_cancel)).with_async_slot("feed", || async { Ok("<p>delayed</p>".to_owned()) });
     let mut doc_stream = render_via_ssr_document_stream_async(&tpl, &HashMap::new(), &mid_ctx, "en", &page, &head).await.unwrap();
     let head_chunk = doc_stream.next().await.expect("initial document chunk").unwrap();
     assert!(head_chunk.to_ascii_lowercase().contains("<!doctype html>"));
