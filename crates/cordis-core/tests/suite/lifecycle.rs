@@ -242,3 +242,62 @@ async fn typed_component_config_and_update_config_avoid_double_boxing_any_arc() 
   root.flush().await;
   assert_eq!(root.component_count(), 0);
 }
+
+#[tokio::test]
+async fn same_id_try_replace_updates_alias_metadata_chained_replace_and_prunes_to_zero() {
+  let root = Context::new();
+  let comp = Component::new(|_| Ok(EffectOutput::None)).with_name("v1");
+
+  let f1 = root.use_component(comp.clone()).unwrap();
+  f1.await_active().await.unwrap();
+  assert_eq!(f1.name(), "v1");
+
+  // Same-ID replacement adds a required dependency (`SvcA`) and renames to `v2`.
+  let comp_v2_same_id = comp.clone().with_name("v2").require::<SvcA>();
+  let replaced = root.try_replace(&comp, comp_v2_same_id).unwrap();
+  assert_eq!(replaced.len(), 1);
+  root.flush().await;
+  assert_eq!(f1.name(), "v2");
+  assert!(matches!(f1.snapshot(), FiberSnapshot::Pending { ref missing } if missing == &vec!["svc_a".to_owned()]));
+
+  // Remounting the ORIGINAL `comp` handle must pick up the updated `inject` metadata from `aliases.targets`.
+  let f2 = root.use_component(comp.clone()).unwrap();
+  root.flush().await;
+  assert_eq!(f2.name(), "v2");
+  assert!(matches!(f2.snapshot(), FiberSnapshot::Pending { ref missing } if missing == &vec!["svc_a".to_owned()]));
+
+  // Providing SvcA activates both fibers.
+  let _prov_a = root.provide_value(SvcA).unwrap();
+  f1.await_active().await.unwrap();
+  f2.await_active().await.unwrap();
+
+  // Chained cross-ID replace (`comp` -> `comp_b`) followed by same-ID replace on `comp_b`.
+  let comp_b = Component::new(|_| Ok(EffectOutput::None)).with_name("b-v1").require::<SvcB>();
+  let replaced_b = root.try_replace(&comp, comp_b.clone()).unwrap();
+  assert_eq!(replaced_b.len(), 2);
+
+  let comp_b_same_id = comp_b.clone().with_name("b-v2").require::<SvcA>().require::<SvcB>();
+  let replaced_b2 = root.try_replace(&comp_b, comp_b_same_id).unwrap();
+  assert_eq!(replaced_b2.len(), 2);
+
+  // Remounting original `comp` resolves through `aliases.ids` + `aliases.targets` to `b-v2`.
+  let f3 = root.use_component(comp.clone()).unwrap();
+  root.flush().await;
+  assert_eq!(f3.name(), "b-v2");
+  assert!(matches!(f3.snapshot(), FiberSnapshot::Pending { ref missing } if missing == &vec!["svc_b".to_owned()]));
+
+  // Dispose all fibers: alias table & runtime must prune cleanly back to 0.
+  f1.dispose().await.unwrap();
+  f2.dispose().await.unwrap();
+  f3.dispose().await.unwrap();
+  root.flush().await;
+  assert_eq!(root.component_count(), 0);
+
+  // Remounting original `comp` after full pruning uses its original metadata (`v1`, no `SvcB` required).
+  let f4 = root.use_component(comp).unwrap();
+  f4.await_active().await.unwrap();
+  assert_eq!(f4.name(), "v1");
+  f4.dispose().await.unwrap();
+  root.flush().await;
+  assert_eq!(root.component_count(), 0);
+}
