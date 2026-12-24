@@ -821,27 +821,51 @@ impl FileRef {
   pub fn slice(&self, start: Option<i64>, end: Option<i64>) -> Self {
     Self { fs: self.fs.clone(), url: self.url.clone(), range: Some((start, end)) }
   }
-  pub fn stream(&self, if_match: Option<String>) -> FsResult<ByteStream> {
+  #[inline]
+  pub fn stream(&self) -> FsResult<ByteStream> {
+    self.stream_with(None)
+  }
+  pub fn stream_with(&self, if_match: Option<String>) -> FsResult<ByteStream> {
     self.fs.read_stream(&self.url, self.range, if_match)
   }
-  pub async fn bytes(&self, if_match: Option<String>) -> FsResult<Vec<u8>> {
-    collect_stream(self.stream(if_match)?).await
+  #[inline]
+  pub async fn bytes(&self) -> FsResult<Vec<u8>> {
+    self.bytes_with(None).await
   }
-  pub async fn text(&self, if_match: Option<String>) -> FsResult<String> {
-    Ok(decode_utf8_strip_bom(self.bytes(if_match).await?))
+  pub async fn bytes_with(&self, if_match: Option<String>) -> FsResult<Vec<u8>> {
+    collect_stream(self.stream_with(if_match)?).await
   }
-  pub async fn text_with_version(&self, if_match: Option<String>) -> FsResult<VersionedText> {
+  #[inline]
+  pub async fn text(&self) -> FsResult<String> {
+    self.text_with(None).await
+  }
+  pub async fn text_with(&self, if_match: Option<String>) -> FsResult<String> {
+    Ok(decode_utf8_strip_bom(self.bytes_with(if_match).await?))
+  }
+  #[inline]
+  pub async fn text_with_version(&self) -> FsResult<VersionedText> {
+    self.text_with_version_with(None).await
+  }
+  pub async fn text_with_version_with(&self, if_match: Option<String>) -> FsResult<VersionedText> {
     let r = self.fs.open_read(&self.url, self.range, if_match)?.await?;
     Ok(VersionedText { text: decode_utf8_strip_bom(collect_stream(r.stream).await?), version: r.version })
   }
   fn reject_slice(&self, action: &str) -> FsResult<()> {
     ensure(self.range.is_none(), || inv_path(&self.url, format!("cannot {action} a slice")))
   }
-  pub async fn write(&self, data: impl Into<WriteSource>, opts: WriteOptions) -> FsResult<WriteResult> {
+  #[inline]
+  pub async fn write(&self, data: impl Into<WriteSource>) -> FsResult<WriteResult> {
+    self.write_with(data, WriteOptions::default()).await
+  }
+  pub async fn write_with(&self, data: impl Into<WriteSource>, opts: WriteOptions) -> FsResult<WriteResult> {
     self.reject_slice("write")?;
     self.fs.write_source(&self.url, data.into(), opts).await
   }
-  pub async fn append(&self, data: impl Into<WriteSource>, mut opts: WriteOptions) -> FsResult<WriteResult> {
+  #[inline]
+  pub async fn append(&self, data: impl Into<WriteSource>) -> FsResult<WriteResult> {
+    self.append_with(data, WriteOptions::default()).await
+  }
+  pub async fn append_with(&self, data: impl Into<WriteSource>, mut opts: WriteOptions) -> FsResult<WriteResult> {
     self.reject_slice("append to")?;
     opts.append = true;
     self.fs.write_source(&self.url, data.into(), opts).await
@@ -2691,7 +2715,7 @@ impl WalkState {
     (self.permits_read(&canon) && self.visited.insert(canon.clone())).then_some(canon)
   }
   async fn stat_is_dir(&self, url: &Url, follow: bool) -> FsResult<Option<bool>> {
-    match self.fs.stat(url, StatOptions { follow }).await {
+    match self.fs.stat_with(url, StatOptions { follow }).await {
       Ok(st) => Ok(Some(st.entry_type == EntryType::Directory)),
       Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory | FsErrorCode::InterceptDenied) => Ok(Some(false)),
       Err(e) if e.code == FsErrorCode::NotSupported => Ok(None),
@@ -2787,7 +2811,7 @@ impl WalkState {
         Err(e) if e.code == FsErrorCode::NotFound => return Ok(can_yield.then_some(WalkEntry { url, relative_path: rel, entry_type: EntryType::Symlink, depth })),
         Err(e) => return Err(e),
       };
-      let et = match self.fs.stat(&canon, StatOptions { follow: true }).await {
+      let et = match self.fs.stat(&canon).await {
         Ok(st) => st.entry_type,
         Err(e) if e.code == FsErrorCode::InterceptDenied => return Ok(None),
         Err(e) if e.code == FsErrorCode::NotFound => EntryType::Symlink,
@@ -2914,16 +2938,32 @@ impl Fs {
   pub async fn scope<F: FnOnce(Fs) -> Fut, Fut: Future<Output = T>, T>(&self, f: F) -> T {
     f(self.clone()).await
   }
-  pub async fn read_bytes(&self, p: impl Into<PathInput>, im: Option<String>) -> FsResult<Vec<u8>> {
+  #[inline]
+  pub async fn read_bytes(&self, p: impl Into<PathInput>) -> FsResult<Vec<u8>> {
+    self.read_bytes_with(p, None).await
+  }
+  pub async fn read_bytes_with(&self, p: impl Into<PathInput>, im: Option<String>) -> FsResult<Vec<u8>> {
     collect_stream(self.read_stream(&self.resolve(p)?, None, im)?).await
   }
-  pub async fn read_text(&self, p: impl Into<PathInput>, im: Option<String>) -> FsResult<String> {
-    Ok(decode_utf8_strip_bom(self.read_bytes(p, im).await?))
+  #[inline]
+  pub async fn read_text(&self, p: impl Into<PathInput>) -> FsResult<String> {
+    self.read_text_with(p, None).await
   }
-  pub async fn write_file(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>, o: WriteOptions) -> FsResult<WriteResult> {
+  pub async fn read_text_with(&self, p: impl Into<PathInput>, im: Option<String>) -> FsResult<String> {
+    Ok(decode_utf8_strip_bom(self.read_bytes_with(p, im).await?))
+  }
+  #[inline]
+  pub async fn write_file(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>) -> FsResult<WriteResult> {
+    self.write_file_with(p, d, WriteOptions::default()).await
+  }
+  pub async fn write_file_with(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>, o: WriteOptions) -> FsResult<WriteResult> {
     self.write_source(&self.resolve(p)?, d.into(), o).await
   }
-  pub async fn append_file(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>, mut o: WriteOptions) -> FsResult<WriteResult> {
+  #[inline]
+  pub async fn append_file(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>) -> FsResult<WriteResult> {
+    self.append_file_with(p, d, WriteOptions::default()).await
+  }
+  pub async fn append_file_with(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>, mut o: WriteOptions) -> FsResult<WriteResult> {
     o.append = true;
     self.write_source(&self.resolve(p)?, d.into(), o).await
   }
@@ -2951,7 +2991,15 @@ impl Fs {
   pub async fn set_times(&self, p: impl Into<PathInput>, times: FileTimes) -> FsResult<()> {
     self.run_op(p, FsPermissionSet::WRITE, |o| o.set_times, "set_times", true, |p, c, ctx| p.set_times(c, times, ctx)).await
   }
-  pub async fn mkdir(&self, p: impl Into<PathInput>, opts: MkdirOptions) -> FsResult<()> {
+  #[inline]
+  pub async fn mkdir(&self, p: impl Into<PathInput>) -> FsResult<()> {
+    self.mkdir_with(p, MkdirOptions::default()).await
+  }
+  #[inline]
+  pub async fn mkdir_all(&self, p: impl Into<PathInput>) -> FsResult<()> {
+    self.mkdir_with(p, MkdirOptions { recursive: true }).await
+  }
+  pub async fn mkdir_with(&self, p: impl Into<PathInput>, opts: MkdirOptions) -> FsResult<()> {
     self.run_op(p, FsPermissionSet::WRITE, |o| o.mkdir, "mkdir", true, |p, c, ctx| p.mkdir(c, opts.recursive, ctx)).await
   }
   pub async fn mkdtemp(&self, prefix: impl Into<PathInput>) -> FsResult<Url> {
@@ -2982,7 +3030,15 @@ impl Fs {
     }
     unreachable!()
   }
-  pub async fn remove(&self, p: impl Into<PathInput>, opts: RemoveOptions) -> FsResult<()> {
+  #[inline]
+  pub async fn remove(&self, p: impl Into<PathInput>) -> FsResult<()> {
+    self.remove_with(p, RemoveOptions::default()).await
+  }
+  #[inline]
+  pub async fn remove_all(&self, p: impl Into<PathInput>) -> FsResult<()> {
+    self.remove_with(p, RemoveOptions { recursive: true, ..Default::default() }).await
+  }
+  pub async fn remove_with(&self, p: impl Into<PathInput>, opts: RemoveOptions) -> FsResult<()> {
     match self.run_op(p, FsPermissionSet::WRITE, |o| o.remove, "remove", false, |p, c, ctx| p.remove(c, opts.recursive, ctx)).await {
       Err(e) if opts.force && e.code == FsErrorCode::NotFound => Ok(()),
       other => other,
@@ -3026,7 +3082,7 @@ impl Fs {
     }));
     if let Err(err) = self.write_source(to, WriteSource::Stream(counted), WriteOptions::default()).await {
       if cleanup_target && !matches!(err.code, FsErrorCode::AlreadyExists | FsErrorCode::IsADirectory | FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied) {
-        let _ = self.remove(to, RemoveOptions { recursive: false, force: true }).await;
+        let _ = self.remove_with(to, RemoveOptions { recursive: false, force: true }).await;
       }
       return Err(err);
     }
@@ -3068,10 +3124,10 @@ impl Fs {
   }
   fn copy_tree<'a>(&'a self, from: Url, to: Url, sm: Mount, dm: Mount) -> BoxFuture<'a, FsResult<()>> {
     Box::pin(async move {
-      let entry_type = if sm.provider.supported_ops().stat { self.stat(&from, StatOptions { follow: false }).await?.entry_type } else { EntryType::File };
+      let entry_type = if sm.provider.supported_ops().stat { self.lstat(&from).await?.entry_type } else { EntryType::File };
       match entry_type {
         EntryType::Directory => {
-          self.mkdir(&to, MkdirOptions { recursive: false }).await?;
+          self.mkdir(&to).await?;
           let (mut src_dir, mut dst_dir) = (from, to);
           ensure_trailing_slash(&mut src_dir);
           ensure_trailing_slash(&mut dst_dir);
@@ -3093,15 +3149,15 @@ impl Fs {
     let (sm, dm) = (self.route(&from)?, self.route(&to)?);
     if sm.id != dm.id {
       self.check_policy(&from, FsPermissionSet::READ, "rename")?;
-      let is_dir = sm.provider.supported_ops().stat && self.stat(&from, StatOptions { follow: false }).await?.entry_type == EntryType::Directory;
+      let is_dir = sm.provider.supported_ops().stat && self.lstat(&from).await?.entry_type == EntryType::Directory;
       let cleanup_target = self.target_is_absent(&dm, &to, "rename").await;
       let res = async {
         self.copy_tree(from.clone(), to.clone(), sm, dm).await?;
-        self.remove(&from, RemoveOptions { recursive: is_dir, force: false }).await
+        self.remove_with(&from, RemoveOptions { recursive: is_dir, force: false }).await
       }
       .await;
       if res.is_err() && cleanup_target {
-        let _ = self.remove(&to, RemoveOptions { recursive: is_dir, force: true }).await;
+        let _ = self.remove_with(&to, RemoveOptions { recursive: is_dir, force: true }).await;
       }
       return res;
     }
@@ -3109,13 +3165,21 @@ impl Fs {
     let (cf, ct, ctx) = self.prep_pair((&sm, &from, FsPermissionSet::WRITE), (&sm, &to, FsPermissionSet::WRITE), "rename", false).await?;
     sm.provider.rename(cf, ct, &ctx).await.map_err(|e| self.redact_policy_pair_err(e, (&from, FsPermissionSet::WRITE), (&to, FsPermissionSet::WRITE), "rename"))
   }
-  pub async fn stat(&self, p: impl Into<PathInput>, opts: StatOptions) -> FsResult<Stats> {
+  #[inline]
+  pub async fn stat(&self, p: impl Into<PathInput>) -> FsResult<Stats> {
+    self.stat_with(p, StatOptions::default()).await
+  }
+  #[inline]
+  pub async fn lstat(&self, p: impl Into<PathInput>) -> FsResult<Stats> {
+    self.stat_with(p, StatOptions { follow: false }).await
+  }
+  pub async fn stat_with(&self, p: impl Into<PathInput>, opts: StatOptions) -> FsResult<Stats> {
     let u = self.resolve(p)?;
     let fl = opts.follow || is_trailing_dir(&u);
     self.run_op(u, FsPermissionSet::READ, |o| o.stat, "stat", fl, |p, c, ctx| p.stat(c, opts.follow, ctx)).await
   }
   pub async fn exists(&self, p: impl Into<PathInput>) -> FsResult<bool> {
-    match self.stat(p, StatOptions::default()).await {
+    match self.stat(p).await {
       Ok(_) => Ok(true),
       Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) => Ok(false),
       Err(e) => Err(e),
@@ -3171,10 +3235,18 @@ impl Fs {
       Err(e) => err_stream(e),
     }
   }
-  pub fn walk(&self, root: impl Into<PathInput>, opts: WalkOptions) -> BoxStream<'static, FsResult<WalkEntry>> {
+  #[inline]
+  pub fn walk(&self, root: impl Into<PathInput>) -> BoxStream<'static, FsResult<WalkEntry>> {
+    self.walk_with(root, WalkOptions::default())
+  }
+  pub fn walk_with(&self, root: impl Into<PathInput>, opts: WalkOptions) -> BoxStream<'static, FsResult<WalkEntry>> {
     self.walk_stream(root.into(), None, false, opts)
   }
-  pub fn glob(&self, root: impl Into<PathInput>, patterns: &[String], opts: WalkOptions) -> BoxStream<'static, FsResult<WalkEntry>> {
+  #[inline]
+  pub fn glob(&self, root: impl Into<PathInput>, patterns: &[String]) -> BoxStream<'static, FsResult<WalkEntry>> {
+    self.glob_with(root, patterns, WalkOptions::default())
+  }
+  pub fn glob_with(&self, root: impl Into<PathInput>, patterns: &[String], opts: WalkOptions) -> BoxStream<'static, FsResult<WalkEntry>> {
     if patterns.is_empty() {
       self.walk_stream(root.into(), None, true, opts)
     } else {
@@ -3226,7 +3298,11 @@ impl Fs {
     let (c, ctx) = resolve_target_with(self.policy.as_deref(), &m, url, req, name, fl).await?;
     Ok((m, c, ctx))
   }
-  pub async fn resolve_and_stat(&self, p: impl Into<PathInput>, opts: StatOptions) -> FsResult<ResolveAndStatResult> {
+  #[inline]
+  pub async fn resolve_and_stat(&self, p: impl Into<PathInput>) -> FsResult<ResolveAndStatResult> {
+    self.resolve_and_stat_with(p, StatOptions::default()).await
+  }
+  pub async fn resolve_and_stat_with(&self, p: impl Into<PathInput>, opts: StatOptions) -> FsResult<ResolveAndStatResult> {
     let u = self.resolve(p)?;
     let fl = opts.follow || is_trailing_dir(&u);
     let (m, c, ctx) = self.prep_confined(&u, FsPermissionSet::READ, |o| o.stat, "resolve_and_stat", fl).await?;
@@ -3478,11 +3554,19 @@ impl Fs {
     .for_each(|u| u());
     Ok(w)
   }
-  pub fn watch(&self, p: impl Into<PathInput>, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
+  #[inline]
+  pub fn watch(&self, p: impl Into<PathInput>) -> FsResult<Arc<Watcher>> {
+    self.watch_with(p, WatchOptions::default())
+  }
+  pub fn watch_with(&self, p: impl Into<PathInput>, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
     let (url, mount) = self.prep_watch(p)?;
     self.start_watcher(&mount, url, opts)
   }
-  pub async fn watch_async(&self, p: impl Into<PathInput>, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
+  #[inline]
+  pub async fn watch_async(&self, p: impl Into<PathInput>) -> FsResult<Arc<Watcher>> {
+    self.watch_async_with(p, WatchOptions::default()).await
+  }
+  pub async fn watch_async_with(&self, p: impl Into<PathInput>, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
     let (url, mount) = self.prep_watch(p)?;
     #[cfg(not(target_arch = "wasm32"))]
     return {

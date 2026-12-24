@@ -3906,7 +3906,7 @@ mod watcher_impl {
   }
   impl TemplateWatcher {
     pub fn watch(fs: &Fs, root: impl Into<PathInput>, cache: Arc<RwLock<TemplateCache>>, debounce_ms: Option<u64>, on_inv: Option<InvalidationListener>) -> FsResult<Self> {
-      Ok(Self::attach_inner(fs.watch(root, WatchOptions { filter: None, debounce_ms: debounce_ms.or(Some(DEFAULT_TEMPLATE_DEBOUNCE_MS)) })?, cache, on_inv, true))
+      Ok(Self::attach_inner(fs.watch_with(root, WatchOptions { filter: None, debounce_ms: debounce_ms.or(Some(DEFAULT_TEMPLATE_DEBOUNCE_MS)) })?, cache, on_inv, true))
     }
     pub fn attach(watcher: Arc<Watcher>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Self {
       Self::attach_inner(watcher, cache, on_inv, false)

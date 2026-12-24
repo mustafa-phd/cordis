@@ -516,8 +516,8 @@ async fn optional_fs_inject_starts_when_absent_confines_when_present_and_fails_c
       Box::pin(async move {
         let scoped_fs = c.get_service::<Fs>().expect("std:fs should resolve when provided");
         let fs_svc = Fs::from_scoped(&scoped_fs).expect("apply resolved FsIntercept");
-        let inside = fs_svc.read_text(PathInput::from(ok_url_c.as_str()), None).await.map_err(|e| e.to_string());
-        let outside = fs_svc.read_text(PathInput::from(secret_url_c.as_str()), None).await.map_err(|e| e.to_string());
+        let inside = fs_svc.read_text(PathInput::from(ok_url_c.as_str())).await.map_err(|e| e.to_string());
+        let outside = fs_svc.read_text(PathInput::from(secret_url_c.as_str())).await.map_err(|e| e.to_string());
         *out_c.lock().unwrap() = Some((inside, outside));
         Ok(EffectOutput::None)
       })
@@ -634,7 +634,7 @@ async fn bare_optional_inject_objects_remain_valid_via_optional_name() {
         let scoped_fs = c.get_service::<Fs>().expect("std:fs present");
         assert!(scoped_fs.resolve_intercept().is_unrestricted(), "bare optional std:fs must not invent confinement metadata");
         let fs_svc = Fs::from_scoped(&scoped_fs).expect("apply unrestricted FsIntercept");
-        let text = fs_svc.read_text(PathInput::from(furl_c.as_str()), None).await.expect("unconfined bare optional std:fs must read");
+        let text = fs_svc.read_text(PathInput::from(furl_c.as_str())).await.expect("unconfined bare optional std:fs must read");
         let custom = *c.get_named::<u32>("custom:svc").expect("custom:svc present");
         *sp_c.lock().unwrap() = Some((text, custom));
         Ok(EffectOutput::None)

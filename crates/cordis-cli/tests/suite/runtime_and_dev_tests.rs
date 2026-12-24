@@ -304,7 +304,7 @@ async fn native_runtime_watch_reloads_config_and_env_files() {
   let yml_notify = Arc::new(Notify::new());
   let yml_notify_c = Arc::clone(&yml_notify);
   let yml_watcher = yml_fs
-    .watch(dir_url, cordis_fs::WatchOptions { debounce_ms: Some(100), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(|rel: &str, _| rel.replace('\\', "/").ends_with("cordis.yml")))) })
+    .watch_with(dir_url, cordis_fs::WatchOptions { debounce_ms: Some(100), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(|rel: &str, _| rel.replace('\\', "/").ends_with("cordis.yml")))) })
     .unwrap();
   let yml_unsub = yml_watcher.on_change(move |_| {
     yml_notify_c.notify_one();
@@ -729,7 +729,7 @@ async fn run_dev_rebuilds_under_continuous_source_writes() {
   let build_notify = Arc::new(Notify::new());
   let build_notify_c = Arc::clone(&build_notify);
   let log_watcher = log_fs
-    .watch(dir_url, cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(|rel: &str, _| rel.replace('\\', "/").ends_with("builds.log")))) })
+    .watch_with(dir_url, cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(|rel: &str, _| rel.replace('\\', "/").ends_with("builds.log")))) })
     .unwrap();
   let log_unsub = log_watcher.on_change(move |_| {
     build_notify_c.notify_one();
@@ -973,7 +973,7 @@ async fn wait_for_file_contains(path: &std::path::Path, needle: &str, timeout: D
   let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
   let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(8);
   let watcher = watch_fs
-    .watch(dir_url, cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&file_name)))) })
+    .watch_with(dir_url, cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&file_name)))) })
     .unwrap();
   let unsub = watcher.on_change(move |_| {
     let _ = tx.try_send(());

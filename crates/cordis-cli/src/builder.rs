@@ -331,7 +331,7 @@ mod build_impl {
     for ((idx, sp), canon) in specs.iter().enumerate().zip(canonicals) {
       if let Some(canon) = canon
         && let Ok(url) = Url::from_directory_path(&canon)
-        && let Ok(w) = fs.watch(
+        && let Ok(w) = fs.watch_with(
           url,
           WatchOptions {
             debounce_ms: Some(fs_debounce_ms),
@@ -374,7 +374,7 @@ mod build_impl {
     let canon_dir = tokio::task::spawn_blocking(move || std::fs::canonicalize(&parent).ok()).await.ok().flatten();
     if let Some(canon_dir) = canon_dir
       && let Ok(url) = Url::from_directory_path(&canon_dir)
-      && let Ok(w) = fs.watch(
+      && let Ok(w) = fs.watch_with(
         url,
         WatchOptions {
           debounce_ms: Some(fs_debounce_ms),

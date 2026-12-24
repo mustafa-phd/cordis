@@ -843,7 +843,7 @@ async fn watcher_non_file_skip_custom_event_limits_concurrency_and_burst_debounc
   let mut rx = hmr.subscribe();
   let mem_watcher = hmr.watch_dir(&mem_fs, url::Url::parse("mem:///").unwrap()).expect("watch mem://");
   wait_watcher_ready(&mem_watcher).await;
-  mem_fs.write_file(url::Url::parse("mem:///plug.wasm").unwrap(), b"wasm".as_slice(), cordis_fs::WriteOptions::default()).await.expect("write mem file");
+  mem_fs.write_file(url::Url::parse("mem:///plug.wasm").unwrap(), b"wasm".as_slice()).await.expect("write mem file");
   let skipped = tokio::time::timeout(Duration::from_secs(3), async {
     loop {
       let env = rx.recv().await.unwrap();

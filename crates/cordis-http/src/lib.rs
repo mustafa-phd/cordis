@@ -2948,7 +2948,7 @@ pub async fn handle_file_url(url: &Url, init: &FetchInit, fs: &Fs) -> Result<Opt
     let msg = err.to_string();
     Ok(Some(HttpResponse::empty(if msg.contains("NotFound") || msg.contains("not found") { 404 } else { 500 }, msg).with_url(href)))
   };
-  let mut stream = match file.stream(None) {
+  let mut stream = match file.stream() {
     Ok(s) => s,
     Err(err) => return fs_err(&err),
   };

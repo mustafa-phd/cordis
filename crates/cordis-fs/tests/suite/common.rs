@@ -546,7 +546,7 @@ pub mod conformance {
   use serde::{Deserialize, Serialize};
   use url::Url;
 
-  use cordis_fs::{BoxFuture, ByteStream, EntryType, FileRef, Fs, FsError, FsErrorCode, FsResult, MkdirOptions, ReaddirEntry, RemoveOptions, StatOptions, Stats, WriteOptions};
+  use cordis_fs::{BoxFuture, ByteStream, EntryType, FileRef, Fs, FsError, FsErrorCode, FsResult, ReaddirEntry, RemoveOptions, Stats, WriteOptions};
 
   #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
   pub struct ConformanceConditional {
@@ -601,14 +601,14 @@ pub mod conformance {
     }
     pub async fn write_bytes(&self, path: &str, content: Vec<u8>) {
       let target = self.url(path);
-      self.fs.mkdir(target.join(".").unwrap(), MkdirOptions { recursive: true }).await.unwrap();
-      self.fs.file(target).unwrap().write(content, WriteOptions::default()).await.unwrap();
+      self.fs.mkdir_all(target.join(".").unwrap()).await.unwrap();
+      self.fs.file(target).unwrap().write(content).await.unwrap();
     }
     pub async fn write_text(&self, path: &str, content: &str) {
       self.write_bytes(path, content.as_bytes().to_vec()).await;
     }
     pub async fn text(&self, path: &str) -> String {
-      self.file(path).text(None).await.unwrap()
+      self.file(path).text().await.unwrap()
     }
     pub async fn list(&self, path: &str) -> Vec<ReaddirEntry> {
       self.fs.readdir(self.url(path)).await.unwrap()
@@ -623,22 +623,22 @@ pub mod conformance {
       if let Some(ref f) = self.version_fn {
         return f(&self.fs, target).await.unwrap();
       }
-      self.fs.stat(target, StatOptions::default()).await.unwrap().version.expect("Stats.version")
+      self.fs.stat(target).await.unwrap().version.expect("Stats.version")
     }
     fn file(&self, path: &str) -> FileRef {
       self.fs.file(self.url(path)).unwrap()
     }
     async fn mkdir(&self, path: &str) {
-      self.fs.mkdir(self.url(path), MkdirOptions::default()).await.unwrap();
+      self.fs.mkdir(self.url(path)).await.unwrap();
     }
     async fn exists(&self, path: &str) -> bool {
       self.fs.exists(self.url(path)).await.unwrap()
     }
     async fn stat(&self, path: &str) -> Stats {
-      self.fs.stat(self.url(path), StatOptions::default()).await.unwrap()
+      self.fs.stat(self.url(path)).await.unwrap()
     }
     async fn rm(&self, path: &str, opts: RemoveOptions) {
-      self.fs.remove(self.url(path), opts).await.unwrap();
+      self.fs.remove_with(self.url(path), opts).await.unwrap();
     }
     async fn mv(&self, src: &str, dst: &str) {
       self.fs.rename(self.url(src), self.url(dst)).await.unwrap();
@@ -734,41 +734,41 @@ pub mod conformance {
     // multi-chunk
     let content: Vec<u8> = (0..(200 * 1024)).map(|i| (i % 251) as u8).collect();
     f.write_bytes("a.bin", content.clone()).await;
-    assert_eq!(f.file("a.bin").bytes(None).await.unwrap(), content);
-    let s = f.file("a.bin").stream(None).unwrap();
-    f.file("b.bin").write(s, WriteOptions::default()).await.unwrap();
-    assert_eq!(f.file("b.bin").bytes(None).await.unwrap(), content);
+    assert_eq!(f.file("a.bin").bytes().await.unwrap(), content);
+    let s = f.file("a.bin").stream().unwrap();
+    f.file("b.bin").write(s).await.unwrap();
+    assert_eq!(f.file("b.bin").bytes().await.unwrap(), content);
 
     // exclusive concurrent creator
     if f.capabilities.exclusive {
       let dest = f.file("dest");
       let opts = WriteOptions { exclusive: true, ..Default::default() };
-      let (r1, r2) = future::join(dest.write("first", opts.clone()), dest.write("second", opts)).await;
+      let (r1, r2) = future::join(dest.write_with("first", opts.clone()), dest.write_with("second", opts)).await;
       match (r1, r2) {
         (Ok(_), Err(e)) => {
-          assert_eq!((e.code, dest.text(None).await.unwrap()), (FsErrorCode::AlreadyExists, "first".into()));
+          assert_eq!((e.code, dest.text().await.unwrap()), (FsErrorCode::AlreadyExists, "first".into()));
         }
         (Err(e), Ok(_)) => {
-          assert_eq!((e.code, dest.text(None).await.unwrap()), (FsErrorCode::AlreadyExists, "second".into()));
+          assert_eq!((e.code, dest.text().await.unwrap()), (FsErrorCode::AlreadyExists, "second".into()));
         }
         other => panic!("expected one winner and one AlreadyExists, got {other:?}"),
       }
     }
 
     // parent missing, stream error, missing location, dir, trailing sep, below file
-    assert_code(f.file("missing/a.txt").write("foo", WriteOptions::default()).await, &[FsErrorCode::NotFound]);
+    assert_code(f.file("missing/a.txt").write("foo").await, &[FsErrorCode::NotFound]);
     assert!(!f.exists("missing").await);
     let body: ByteStream = Box::pin(stream::iter(vec![Ok(b"foo".to_vec()), Err(FsError::new(FsErrorCode::Unknown, None, "aborted"))]));
-    assert_eq!(f.file("err.txt").write(body, WriteOptions::default()).await.unwrap_err().message, "aborted");
+    assert_eq!(f.file("err.txt").write(body).await.unwrap_err().message, "aborted");
     let mf = f.file("missing.txt");
-    assert_eq!(assert_code(mf.text(None).await, &[FsErrorCode::NotFound]).url().map(Url::as_str), Some(mf.url().as_str()));
+    assert_eq!(assert_code(mf.text().await, &[FsErrorCode::NotFound]).url().map(Url::as_str), Some(mf.url().as_str()));
     f.mkdir("dir").await;
-    assert_code(f.file("dir").text(None).await, &[FsErrorCode::IsADirectory]);
-    assert_code(f.file("dir").write("foo", WriteOptions::default()).await, &[FsErrorCode::IsADirectory]);
-    assert_code(f.file("dir/").text(None).await, &[FsErrorCode::IsADirectory]);
-    assert_code(f.file("missing2/").write("foo", WriteOptions::default()).await, &[FsErrorCode::IsADirectory]);
+    assert_code(f.file("dir").text().await, &[FsErrorCode::IsADirectory]);
+    assert_code(f.file("dir").write("foo").await, &[FsErrorCode::IsADirectory]);
+    assert_code(f.file("dir/").text().await, &[FsErrorCode::IsADirectory]);
+    assert_code(f.file("missing2/").write("foo").await, &[FsErrorCode::IsADirectory]);
     assert!(!f.exists("missing2").await);
-    assert_code(f.file("a.txt/b.txt").text(None).await, f.below_file_codes());
+    assert_code(f.file("a.txt/b.txt").text().await, f.below_file_codes());
   }
 
   // 2. atomic write
@@ -778,8 +778,8 @@ pub mod conformance {
       return;
     }
     f.write_text("a.txt", "foo").await;
-    f.file("a.txt").write("bar", atomic_write()).await.unwrap();
-    f.file("b.txt").write("baz", atomic_write()).await.unwrap();
+    f.file("a.txt").write_with("bar", atomic_write()).await.unwrap();
+    f.file("b.txt").write_with("baz", atomic_write()).await.unwrap();
     assert_eq!((f.text("a.txt").await, f.text("b.txt").await), ("bar".into(), "baz".into()));
     assert_eq!(f.names("").await, names_vec(&[("a.txt", EntryType::File), ("b.txt", EntryType::File)]));
 
@@ -799,7 +799,7 @@ pub mod conformance {
         _ => None,
       }
     }));
-    let (w_res, ()) = future::join(f2.file("a").write(body, atomic_write()), async {
+    let (w_res, ()) = future::join(f2.file("a").write_with(body, atomic_write()), async {
       consumed.wait().await;
       assert_eq!(f2.text("a").await, "old");
       finish.trigger();
@@ -812,16 +812,16 @@ pub mod conformance {
     let f3 = h.setup().await;
     f3.write_text("a.txt", "foo").await;
     let err_body: ByteStream = Box::pin(stream::iter(vec![Ok(b"bar".to_vec()), Err(FsError::new(FsErrorCode::Unknown, None, "aborted"))]));
-    assert_eq!(f3.file("a.txt").write(err_body, atomic_write()).await.unwrap_err().message, "aborted");
+    assert_eq!(f3.file("a.txt").write_with(err_body, atomic_write()).await.unwrap_err().message, "aborted");
     assert_eq!(f3.text("a.txt").await, "foo");
     assert_eq!(f3.names("").await, names_vec(&[("a.txt", EntryType::File)]));
 
     // missing parent, dir, trailing sep
-    assert_code(f3.file("missing/a.txt").write("foo", atomic_write()).await, &[FsErrorCode::NotFound]);
+    assert_code(f3.file("missing/a.txt").write_with("foo", atomic_write()).await, &[FsErrorCode::NotFound]);
     assert!(!f3.exists("missing").await);
     f3.mkdir("dir").await;
-    assert_code(f3.file("dir").write("foo", atomic_write()).await, &[FsErrorCode::IsADirectory]);
-    assert_code(f3.file("missing/").write("foo", atomic_write()).await, &[FsErrorCode::IsADirectory]);
+    assert_code(f3.file("dir").write_with("foo", atomic_write()).await, &[FsErrorCode::IsADirectory]);
+    assert_code(f3.file("missing/").write_with("foo", atomic_write()).await, &[FsErrorCode::IsADirectory]);
     assert_eq!(f3.names("").await, names_vec(&[("a.txt", EntryType::File), ("dir", EntryType::Directory)]));
   }
 
@@ -842,24 +842,24 @@ pub mod conformance {
       f.write_text("r.txt", "0123456789").await;
       let file = f.file("r.txt");
       let cur = f.version("r.txt").await;
-      assert_eq!(file.text(Some(cur.clone())).await.unwrap(), "0123456789");
-      assert_eq!(file.slice(Some(2), Some(8)).text(Some(cur.clone())).await.unwrap(), "234567");
-      assert_eq!(file.slice(Some(-3), None).text(Some(cur.clone())).await.unwrap(), "789");
+      assert_eq!(file.text_with(Some(cur.clone())).await.unwrap(), "0123456789");
+      assert_eq!(file.slice(Some(2), Some(8)).text_with(Some(cur.clone())).await.unwrap(), "234567");
+      assert_eq!(file.slice(Some(-3), None).text_with(Some(cur.clone())).await.unwrap(), "789");
 
       f.write_text("r.txt", "changed").await;
       for r in [file.clone(), file.slice(Some(1), Some(2)), file.slice(Some(-2), None), file.slice(Some(0), Some(0))] {
-        let mut s = r.stream(Some(cur.clone())).unwrap();
+        let mut s = r.stream_with(Some(cur.clone())).unwrap();
         assert_code(s.next().await.unwrap(), &[FsErrorCode::VersionMismatch]);
       }
       f.mkdir("rdir").await;
-      assert_code(f.file("rdir").text(Some(cur.clone())).await, &[FsErrorCode::VersionMismatch]);
-      assert_code(f.file("missing.txt").text(Some(cur)).await, &[FsErrorCode::NotFound, FsErrorCode::VersionMismatch]);
+      assert_code(f.file("rdir").text_with(Some(cur.clone())).await, &[FsErrorCode::VersionMismatch]);
+      assert_code(f.file("missing.txt").text_with(Some(cur)).await, &[FsErrorCode::NotFound, FsErrorCode::VersionMismatch]);
     }
     for mut opts in conditional_write_modes(f.capabilities.conditional) {
       let f2 = h.setup().await;
       f2.write_text("a.txt", "foo").await;
       opts.if_match = Some(f2.version("a.txt").await);
-      let res = f2.file("a.txt").write("foobar", opts.clone()).await.unwrap();
+      let res = f2.file("a.txt").write_with("foobar", opts.clone()).await.unwrap();
       assert_eq!(f2.text("a.txt").await, "foobar");
       if let Some(ver) = res.version {
         assert_eq!(f2.version("a.txt").await, ver);
@@ -869,7 +869,7 @@ pub mod conformance {
       let prev = f2.version("a.txt").await;
       f2.write_text("a.txt", "foobar2").await;
       opts.if_match = Some(prev);
-      assert_code(f2.file("a.txt").write("baz", opts.clone()).await, &[FsErrorCode::VersionMismatch]);
+      assert_code(f2.file("a.txt").write_with("baz", opts.clone()).await, &[FsErrorCode::VersionMismatch]);
       assert_eq!(f2.text("a.txt").await, "foobar2");
       assert_eq!(f2.names("").await, names_vec(&[("a.txt", EntryType::File)]));
 
@@ -877,18 +877,18 @@ pub mod conformance {
       let cur = f2.version("a.txt").await;
       f2.mkdir("dir").await;
       opts.if_match = Some(cur);
-      assert_code(f2.file("dir").write("bar", opts.clone()).await, &[FsErrorCode::VersionMismatch]);
+      assert_code(f2.file("dir").write_with("bar", opts.clone()).await, &[FsErrorCode::VersionMismatch]);
       assert_eq!(f2.stat("dir").await.entry_type, EntryType::Directory);
 
       // does not create missing file or removed parent
       let f3 = h.setup().await;
       f3.write_text("dir/a.txt", "foo").await;
       opts.if_match = Some(f3.version("dir/a.txt").await);
-      assert_code(f3.file("dir/b.txt").write("bar", opts.clone()).await, &[FsErrorCode::VersionMismatch]);
+      assert_code(f3.file("dir/b.txt").write_with("bar", opts.clone()).await, &[FsErrorCode::VersionMismatch]);
       f3.rm("dir/a.txt", RemoveOptions::default()).await;
-      assert_code(f3.file("dir/a.txt").write("bar", opts.clone()).await, &[FsErrorCode::VersionMismatch]);
+      assert_code(f3.file("dir/a.txt").write_with("bar", opts.clone()).await, &[FsErrorCode::VersionMismatch]);
       f3.rm("dir", RemoveOptions::default()).await;
-      assert_code(f3.file("dir/a.txt").write("bar", opts).await, &[FsErrorCode::VersionMismatch]);
+      assert_code(f3.file("dir/a.txt").write_with("bar", opts).await, &[FsErrorCode::VersionMismatch]);
       assert!(f3.names("").await.is_empty());
     }
 
@@ -900,11 +900,11 @@ pub mod conformance {
     f4.mv("b.txt", "a.txt").await;
     assert_ne!(f4.version("a.txt").await, prev);
     if f4.capabilities.conditional.read {
-      assert_code(f4.file("a.txt").text(Some(prev.clone())).await, &[FsErrorCode::VersionMismatch]);
+      assert_code(f4.file("a.txt").text_with(Some(prev.clone())).await, &[FsErrorCode::VersionMismatch]);
     }
     for mut opts in conditional_write_modes(f4.capabilities.conditional) {
       opts.if_match = Some(prev.clone());
-      assert_code(f4.file("a.txt").write("baz", opts).await, &[FsErrorCode::VersionMismatch]);
+      assert_code(f4.file("a.txt").write_with("baz", opts).await, &[FsErrorCode::VersionMismatch]);
     }
     assert_eq!(f4.text("a.txt").await, "foobar");
   }
@@ -928,11 +928,11 @@ pub mod conformance {
     assert_eq!((st.entry_type, st.size), (EntryType::File, 3));
     assert_eq!(f.stat("dir").await.entry_type, EntryType::Directory);
     assert_eq!(f.stat("dir/").await.entry_type, EntryType::Directory);
-    assert_eq!(f.fs.stat(f.base.clone(), StatOptions::default()).await.unwrap().entry_type, EntryType::Directory);
-    assert_code(f.fs.stat(f.url("missing.txt"), StatOptions::default()).await, &[FsErrorCode::NotFound]);
-    assert_code(f.fs.stat(f.url("missing/a.txt"), StatOptions::default()).await, &[FsErrorCode::NotFound]);
-    assert_code(f.fs.stat(f.url("a.txt/"), StatOptions::default()).await, &[FsErrorCode::NotADirectory]);
-    assert_code(f.fs.stat(f.url("a.txt/b.txt"), StatOptions::default()).await, f.below_file_codes());
+    assert_eq!(f.fs.stat(f.base.clone()).await.unwrap().entry_type, EntryType::Directory);
+    assert_code(f.fs.stat(f.url("missing.txt")).await, &[FsErrorCode::NotFound]);
+    assert_code(f.fs.stat(f.url("missing/a.txt")).await, &[FsErrorCode::NotFound]);
+    assert_code(f.fs.stat(f.url("a.txt/")).await, &[FsErrorCode::NotADirectory]);
+    assert_code(f.fs.stat(f.url("a.txt/b.txt")).await, f.below_file_codes());
 
     assert!(f.exists("a.txt").await && f.exists("dir").await && f.exists("dir/").await);
     assert!(!f.exists("missing.txt").await && !f.exists("missing/a.txt").await && !f.exists("a.txt/").await && !f.exists("a.txt/b.txt").await);
@@ -958,17 +958,17 @@ pub mod conformance {
     assert_code(f.fs.readdir(f.url("a.txt")).await.map(|_| ()), &[FsErrorCode::NotADirectory]);
     assert_code(f.fs.readdir(f.url("missing")).await.map(|_| ()), &[FsErrorCode::NotFound]);
 
-    assert_code(f.fs.mkdir(f.url("dir"), MkdirOptions::default()).await, &[FsErrorCode::AlreadyExists]);
-    assert_code(f.fs.mkdir(f.url("a.txt"), MkdirOptions::default()).await, &[FsErrorCode::AlreadyExists]);
-    assert_code(f.fs.mkdir(f.url("missing/dir"), MkdirOptions::default()).await, &[FsErrorCode::NotFound]);
+    assert_code(f.fs.mkdir(f.url("dir")).await, &[FsErrorCode::AlreadyExists]);
+    assert_code(f.fs.mkdir(f.url("a.txt")).await, &[FsErrorCode::AlreadyExists]);
+    assert_code(f.fs.mkdir(f.url("missing/dir")).await, &[FsErrorCode::NotFound]);
     assert!(!f.exists("missing").await);
 
-    f.fs.mkdir(f.url("x/y/z"), MkdirOptions { recursive: true }).await.unwrap();
+    f.fs.mkdir_all(f.url("x/y/z")).await.unwrap();
     assert_eq!(f.stat("x/y/z").await.entry_type, EntryType::Directory);
-    f.fs.mkdir(f.url("dir"), MkdirOptions { recursive: true }).await.unwrap();
-    f.fs.mkdir(f.base.clone(), MkdirOptions { recursive: true }).await.unwrap();
-    assert_code(f.fs.mkdir(f.url("a.txt"), MkdirOptions { recursive: true }).await, &[FsErrorCode::AlreadyExists]);
-    assert_code(f.fs.mkdir(f.url("a.txt/dir"), MkdirOptions { recursive: true }).await, &[FsErrorCode::NotADirectory]);
+    f.fs.mkdir_all(f.url("dir")).await.unwrap();
+    f.fs.mkdir_all(f.base.clone()).await.unwrap();
+    assert_code(f.fs.mkdir_all(f.url("a.txt")).await, &[FsErrorCode::AlreadyExists]);
+    assert_code(f.fs.mkdir_all(f.url("a.txt/dir")).await, &[FsErrorCode::NotADirectory]);
     assert_eq!(f.text("a.txt").await, "foo");
   }
 
@@ -1029,7 +1029,7 @@ pub mod conformance {
     f.write_text("dir/a.txt", "").await;
     f.write_text("dir/sub/b.txt", "").await;
     f.write_text("c.txt", "").await;
-    assert_code(f.fs.remove(f.url("dir"), RemoveOptions::default()).await, &[FsErrorCode::DirectoryNotEmpty]);
+    assert_code(f.fs.remove(f.url("dir")).await, &[FsErrorCode::DirectoryNotEmpty]);
     f.rm("dir", rm_rec()).await;
     assert!(!f.exists("dir").await);
     assert_eq!(f.names(".").await, names_vec(&[("c.txt", EntryType::File)]));
@@ -1038,12 +1038,12 @@ pub mod conformance {
     assert!(!f.exists("c.txt").await);
 
     f.write_text("t.txt", "").await;
-    assert_code(f.fs.remove(f.url("t.txt/"), RemoveOptions::default()).await, &[FsErrorCode::NotADirectory]);
-    assert_code(f.fs.remove(f.url("t.txt/"), rm_rec()).await, &[FsErrorCode::NotADirectory]);
+    assert_code(f.fs.remove(f.url("t.txt/")).await, &[FsErrorCode::NotADirectory]);
+    assert_code(f.fs.remove_with(f.url("t.txt/"), rm_rec()).await, &[FsErrorCode::NotADirectory]);
     assert!(f.exists("t.txt").await);
 
-    assert_code(f.fs.remove(f.url("missing.txt"), RemoveOptions::default()).await, &[FsErrorCode::NotFound]);
-    assert_code(f.fs.remove(f.url("missing"), rm_rec()).await, &[FsErrorCode::NotFound]);
+    assert_code(f.fs.remove(f.url("missing.txt")).await, &[FsErrorCode::NotFound]);
+    assert_code(f.fs.remove_with(f.url("missing"), rm_rec()).await, &[FsErrorCode::NotFound]);
     f.rm("missing.txt", RemoveOptions { recursive: false, force: true }).await;
     f.rm("missing", RemoveOptions { recursive: true, force: true }).await;
   }
@@ -1071,51 +1071,51 @@ pub mod conformance {
       (Some(0), Some(1i64 << 60)),
       (Some(-(1i64 << 60)), None),
     ] {
-      assert_eq!(file.slice(s, e).bytes(None).await.unwrap(), blob_slice(content.as_bytes(), s, e), "slice({s:?}, {e:?})");
+      assert_eq!(file.slice(s, e).bytes().await.unwrap(), blob_slice(content.as_bytes(), s, e), "slice({s:?}, {e:?})");
     }
 
     let bytes: Vec<u8> = (0..(200 * 1024)).map(|i| (i % 251) as u8).collect();
     f.write_bytes("a.bin", bytes.clone()).await;
     let bf = f.file("a.bin");
-    assert_eq!(bf.slice(Some(70_000), Some(140_000)).bytes(None).await.unwrap(), bytes[70_000..140_000]);
-    assert_eq!(bf.slice(Some(-70_000), None).bytes(None).await.unwrap(), bytes[(bytes.len() - 70_000)..]);
+    assert_eq!(bf.slice(Some(70_000), Some(140_000)).bytes().await.unwrap(), bytes[70_000..140_000]);
+    assert_eq!(bf.slice(Some(-70_000), None).bytes().await.unwrap(), bytes[(bytes.len() - 70_000)..]);
 
     f.mkdir("dir").await;
     for (s, e) in [(Some(1), Some(2)), (Some(0), Some(0)), (Some(-2), None)] {
-      assert_code(f.file("missing.txt").slice(s, e).text(None).await, &[FsErrorCode::NotFound]);
-      assert_code(f.file("dir").slice(s, e).text(None).await, &[FsErrorCode::IsADirectory]);
+      assert_code(f.file("missing.txt").slice(s, e).text().await, &[FsErrorCode::NotFound]);
+      assert_code(f.file("dir").slice(s, e).text().await, &[FsErrorCode::IsADirectory]);
     }
-    assert_code(file.slice(Some(1), None).write("foo", WriteOptions::default()).await, &[FsErrorCode::InvalidPath]);
+    assert_code(file.slice(Some(1), None).write("foo").await, &[FsErrorCode::InvalidPath]);
     assert_eq!(f.text("a.txt").await, content);
 
     // location: directory ops fail on file with trailing slash
     let dir_u = f.url("a.txt/");
-    assert_code(f.fs.file(&dir_u).unwrap().text(None).await, &[FsErrorCode::IsADirectory]);
-    assert_code(f.fs.file(&dir_u).unwrap().write("bar", WriteOptions::default()).await, &[FsErrorCode::IsADirectory]);
-    assert_code(f.fs.stat(&dir_u, StatOptions::default()).await, &[FsErrorCode::NotADirectory]);
+    assert_code(f.fs.file(&dir_u).unwrap().text().await, &[FsErrorCode::IsADirectory]);
+    assert_code(f.fs.file(&dir_u).unwrap().write("bar").await, &[FsErrorCode::IsADirectory]);
+    assert_code(f.fs.stat(&dir_u).await, &[FsErrorCode::NotADirectory]);
     assert_code(f.fs.readdir(&dir_u).await.map(|_| ()), &[FsErrorCode::NotADirectory]);
     assert_code(f.fs.rename(&dir_u, f.url("b.txt")).await, &[FsErrorCode::NotADirectory]);
-    assert_code(f.fs.remove(&dir_u, RemoveOptions::default()).await, &[FsErrorCode::NotADirectory]);
+    assert_code(f.fs.remove(&dir_u).await, &[FsErrorCode::NotADirectory]);
     assert_eq!(f.text("a.txt").await, content);
 
     // append
     let log = f.file("log.txt");
-    log.append("hello", WriteOptions::default()).await.unwrap();
-    f.fs.append_file(f.url("log.txt"), ", ", WriteOptions::default()).await.unwrap();
+    log.append("hello").await.unwrap();
+    f.fs.append_file(f.url("log.txt"), ", ").await.unwrap();
     let chunks: ByteStream = Box::pin(stream::iter(vec![Ok(b"world".to_vec()), Ok(b"!".to_vec())]));
-    log.append(chunks, WriteOptions::default()).await.unwrap();
+    log.append(chunks).await.unwrap();
     assert_eq!(f.text("log.txt").await, "hello, world!");
 
-    assert_code(f.fs.append_file(f.url("a.txt"), "def", atomic_write()).await, &[FsErrorCode::InvalidPath]);
-    assert_code(file.slice(Some(0), Some(2)).append("def", WriteOptions::default()).await, &[FsErrorCode::InvalidPath]);
-    assert_code(f.fs.append_file(f.url("dir"), "def", WriteOptions::default()).await, &[FsErrorCode::IsADirectory]);
+    assert_code(f.fs.append_file_with(f.url("a.txt"), "def", atomic_write()).await, &[FsErrorCode::InvalidPath]);
+    assert_code(file.slice(Some(0), Some(2)).append("def").await, &[FsErrorCode::InvalidPath]);
+    assert_code(f.fs.append_file(f.url("dir"), "def").await, &[FsErrorCode::IsADirectory]);
 
     if f.capabilities.conditional.write {
       f.write_text("ver.txt", "line1\n").await;
       let opts = WriteOptions { if_match: Some(f.version("ver.txt").await), ..Default::default() };
-      f.fs.append_file(f.url("ver.txt"), "line2\n", opts.clone()).await.unwrap();
+      f.fs.append_file_with(f.url("ver.txt"), "line2\n", opts.clone()).await.unwrap();
       assert_eq!(f.text("ver.txt").await, "line1\nline2\n");
-      assert_code(f.fs.append_file(f.url("ver.txt"), "line3\n", opts).await, &[FsErrorCode::VersionMismatch]);
+      assert_code(f.fs.append_file_with(f.url("ver.txt"), "line3\n", opts).await, &[FsErrorCode::VersionMismatch]);
       assert_eq!(f.text("ver.txt").await, "line1\nline2\n");
     }
   }

@@ -759,7 +759,7 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
   let (log_tx, log_rx) = std::sync::mpsc::channel::<()>();
   let log_name = env_log.file_name().unwrap().to_string_lossy().into_owned();
   let log_watcher = watch_fs
-    .watch(log_url, cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&log_name)))) })
+    .watch_with(log_url, cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&log_name)))) })
     .unwrap();
   let log_unsub = log_watcher.on_change(move |_| {
     let _ = log_tx.send(());

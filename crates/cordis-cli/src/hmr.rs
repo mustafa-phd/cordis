@@ -405,7 +405,7 @@ pub mod watcher {
       let debounce_ms = u64::try_from(self.inner.config.debounce.as_millis()).unwrap_or(u64::MAX);
       let fs_debounce_ms = (debounce_ms / 4).clamp(10, 40).min(debounce_ms.max(1));
       let opts = WatchOptions { filter: Some(filter), debounce_ms: Some(fs_debounce_ms) };
-      let watcher = fs.watch(input, opts).map_err(HmrError::Fs)?;
+      let watcher = fs.watch_with(input, opts).map_err(HmrError::Fs)?;
       let (tx, overflow) = self.ensure_debounce_sender();
       let weak = Arc::downgrade(&self.inner);
       let unsub = watcher.on_change(move |url| {
