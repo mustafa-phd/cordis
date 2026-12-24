@@ -23,7 +23,7 @@ pub use error::{SourceSpan, TemplateError, VmErrorKind};
 pub use eval::VmBudget;
 pub use expr::compile_expression;
 pub use ir::{
-  BinOp, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_SOURCE_BYTES, EscapeContext, Expr, Frontmatter, HostRegistry, IrOp, PropArg, PropSchema, SanitizedAttrKind, TEMPLATE_HASH_DOMAIN,
+  BinOp, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_SOURCE_BYTES, EscapeContext, Expr, Frontmatter, HostEntry, HostRegistry, IrOp, PropArg, PropSchema, SanitizedAttrKind, TEMPLATE_HASH_DOMAIN,
   TemplateImport, VmLimits,
 };
 pub use render::{RenderContext, TemplateStream, render_stream, render_to_string, render_to_string_async, render_via_ssr_document_stream_async};

@@ -1365,3 +1365,34 @@ async fn streaming_route_applies_prepared_stream_headers_and_preserves_custom_cs
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn cached_sync_mounted_route_inline_fast_path_preserves_nonces_and_redaction() {
+  use cordis_template::mount_template_route;
+
+  use crate::{extract_csp_nonce, inject_bytes, start_server_with_templates};
+
+  let (ctx, server, svc) = start_server_with_templates(None).await;
+  svc.register_template("fast.cordis", "<article><h1>{title}</h1><p>{body}</p></article>").unwrap();
+  svc.register_template("boom_inline.cordis", "<p>{1 / 0}</p>").unwrap();
+  mount_template_route(&ctx, "/fast", "fast.cordis", |_| props([("title", "Hi".into()), ("body", "Cached".into())])).unwrap();
+  mount_template_route(&ctx, "/boom-inline", "boom_inline.cordis", |_| HashMap::new()).unwrap();
+
+  // First call populates ResolvedCache; subsequent calls hit the inline fast path.
+  let (st1, h1, b1) = inject_bytes(&server, "/fast").await;
+  assert_eq!((st1, b1.as_str()), (200, "<article><h1>Hi</h1><p>Cached</p></article>"));
+  let n1 = extract_csp_nonce(h1.get("content-security-policy").unwrap());
+
+  let (st2, h2, b2) = inject_bytes(&server, "/fast").await;
+  assert_eq!((st2, b2.as_str()), (200, "<article><h1>Hi</h1><p>Cached</p></article>"));
+  let n2 = extract_csp_nonce(h2.get("content-security-policy").unwrap());
+  assert_ne!(n1, n2, "inline fast path must still rotate per-request CSP nonces");
+
+  // Runtime VM error on cached inline route still returns redacted 500
+  let (st_err1, _, _) = inject_bytes(&server, "/boom-inline").await;
+  let (st_err2, _, _) = inject_bytes(&server, "/boom-inline").await;
+  assert_eq!((st_err1, st_err2), (500, 500));
+
+  ctx.fiber().dispose().await.unwrap();
+}

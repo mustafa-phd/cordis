@@ -13,7 +13,87 @@ use serde::{Deserialize, Serialize};
 use crate::compiler::TemplateCompiler;
 use crate::error::TemplateError;
 use crate::ir::{CompiledTemplate, ComponentLibrary, PropSchema, compute_template_hash};
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+use crate::ir::{Expr, IrOp, PropArg};
 use crate::render::{ScopedByPath, ScopedComponents};
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+const INLINE_RENDER_MAX_BYTES: usize = 16 * 1024;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+const INLINE_RENDER_MAX_OPS: usize = 256;
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+fn expr_has_call(expr: &Expr) -> bool {
+  let mut stack = vec![expr];
+  while let Some(e) = stack.pop() {
+    match e {
+      Expr::Call { .. } => return true,
+      Expr::Field(b, _) | Expr::Not(b) | Expr::Neg(b) => stack.push(b),
+      Expr::Index(a, b) | Expr::Binary { left: a, right: b, .. } => stack.extend([a.as_ref(), b.as_ref()]),
+      Expr::Ternary { cond, then_expr, else_expr } => stack.extend([cond.as_ref(), then_expr.as_ref(), else_expr.as_ref()]),
+      Expr::List(items) => stack.extend(items.iter()),
+      Expr::Literal(_) | Expr::Var(_) => {}
+    }
+  }
+  false
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+fn tpl_has_host_call(tpl: &CompiledTemplate) -> bool {
+  if tpl.frontmatter.as_ref().is_some_and(|fm| fm.bindings.iter().any(|(_, e, _)| expr_has_call(e))) {
+    return true;
+  }
+  let mut stack: Vec<&IrOp> = tpl.ops.iter().collect();
+  while let Some(op) = stack.pop() {
+    match op {
+      IrOp::TextExpr { expr, .. } | IrOp::RawExpr { expr, .. } => {
+        if expr_has_call(expr) {
+          return true;
+        }
+      }
+      IrOp::SanitizedAttr { parts, .. } | IrOp::GuardedAttr { parts, .. } => stack.extend(parts.iter()),
+      IrOp::Conditional { branches, else_ops } => {
+        for (cond, _, bops) in branches {
+          if expr_has_call(cond) {
+            return true;
+          }
+          stack.extend(bops.iter());
+        }
+        stack.extend(else_ops.iter());
+      }
+      IrOp::Loop { iterable, body, else_ops, .. } => {
+        if expr_has_call(iterable) {
+          return true;
+        }
+        stack.extend(body.iter());
+        stack.extend(else_ops.iter());
+      }
+      IrOp::SlotOutlet { fallback, .. } => stack.extend(fallback.iter()),
+      IrOp::ComponentCall { props, slots, .. } => {
+        for (_, arg) in props {
+          if let PropArg::Expr { expr, .. } = arg
+            && expr_has_call(expr)
+          {
+            return true;
+          }
+        }
+        for sops in slots.values() {
+          stack.extend(sops.iter());
+        }
+      }
+      IrOp::StaticHtml(_) => {}
+    }
+  }
+  false
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+fn is_inline_safe(tpl: &CompiledTemplate, graph: &ResolvedGraph) -> bool {
+  if tpl.estimated_size > INLINE_RENDER_MAX_BYTES || tpl.ops.len() > INLINE_RENDER_MAX_OPS || tpl_has_host_call(tpl) {
+    return false;
+  }
+  !graph.components.values().any(|c| tpl_has_host_call(c)) && !graph.scoped.by_path.values().any(|m| m.values().any(|(_, c)| tpl_has_host_call(c)))
+}
 
 pub const DEFAULT_MAX_ARTIFACTS: usize = 1024;
 pub const DEFAULT_MAX_SCOPED_PER_SHARD: usize = 256;
@@ -70,6 +150,8 @@ type ResolvedNode = (TemplateId, Arc<Path>, Arc<AtomicBool>, Arc<CompiledTemplat
 pub(crate) struct ResolvedEntry {
   pub(crate) tpl: Arc<CompiledTemplate>,
   pub(crate) graph: ResolvedGraph,
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  pub(crate) inline_safe: bool,
 }
 
 const RESOLVED_SHARDS: usize = 32;
@@ -164,7 +246,7 @@ impl ResolvedCache {
       self.all.store(Some(graph));
     }
   }
-  fn get(&self, norm_path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
+  pub(crate) fn get(&self, norm_path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
     let entry = {
       let shard = lock::read(&self.shards[shard_index(norm_path)]);
       let hit = match namespace {
@@ -791,7 +873,14 @@ impl TemplateCache {
       let graph = guard.resolve_graph_locked(resolved, Some((id, Arc::clone(&entry_path), entry_ref, Arc::clone(&tpl))), namespace, ver)?;
       (ver, entry_path, tpl, graph)
     };
-    let entry = Arc::new(ResolvedEntry { tpl, graph });
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    let inline_safe = is_inline_safe(&tpl, &graph);
+    let entry = Arc::new(ResolvedEntry {
+      tpl,
+      graph,
+      #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+      inline_safe,
+    });
     resolved.insert_if_version(entry_path, namespace, Arc::clone(&entry), ver);
     Ok(entry)
   }

@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use cordis_template::{
-  CompiledTemplate, ComponentLibrary, DEFAULT_MAX_JSON_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostRegistry, PropSchema, RenderContext, SourceSpan, TemplateCompiler, TemplateError, TemplateValue, VmBudget,
-  VmErrorKind, VmLimits, render_stream, render_to_string, render_to_string_async,
+  CompiledTemplate, ComponentLibrary, DEFAULT_MAX_JSON_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostEntry, HostRegistry, PropSchema, RenderContext, SourceSpan, TemplateCompiler, TemplateError, TemplateValue,
+  VmBudget, VmErrorKind, VmLimits, render_stream, render_to_string, render_to_string_async,
 };
 use futures_util::{Stream, StreamExt};
 use tokio::sync::{Notify, oneshot};
@@ -51,7 +51,7 @@ fn core_escaping_control_flow_frontmatter_hosts_components_and_postcard() {
 
   // Expressions, host functions, and allowlist
   let mut hosts = HostRegistry::new();
-  hosts.insert("upper".into(), Arc::new(|args: &[TemplateValue]| Ok(TemplateValue::String(args.first().map(ToString::to_string).unwrap_or_default().to_uppercase()))));
+  hosts.insert("upper".into(), HostEntry::Slice(Arc::new(|args: &[TemplateValue]| Ok(TemplateValue::String(args.first().map(ToString::to_string).unwrap_or_default().to_uppercase())))));
   let mut hctx = RenderContext::new();
   hctx.hosts = Arc::new(hosts);
   assert_eq!(render_ok("{upper(name)}", &props([("name", "cordis".into())]), &hctx), "CORDIS");
@@ -635,4 +635,104 @@ async fn stripped_dynamic_attrs_emit_no_dead_ir_and_coalesce_static_html() {
   assert_parse_err("<div onclick={1 +}>hi</div>", "");
   assert_parse_err("<div onclick={@html x}>hi</div>", "not allowed inside HTML attribute values");
   assert_parse_err("<div data-cordis-x={unclosed>hi</div>", "unbalanced `{` brace");
+}
+
+#[test]
+fn host_fn_zero_clone_fast_paths_and_ref_api_under_default_limits() {
+  use cordis_template::TemplateService;
+
+  let svc = TemplateService::new();
+  svc.register_host_fn("zero", |args| Ok(TemplateValue::Int(args.len() as i64)));
+  svc.register_host_fn("str_len", |args| match args {
+    [TemplateValue::String(s)] => Ok(TemplateValue::Int(s.len() as i64)),
+    _ => Err("expected 1 string".into()),
+  });
+  svc.register_host_fn("list_len", |args| match args {
+    [TemplateValue::List(xs)] => Ok(TemplateValue::Int(xs.len() as i64)),
+    _ => Err("expected 1 list".into()),
+  });
+  svc.register_host_fn_ref("pair_len", |args| match args {
+    [TemplateValue::String(s), TemplateValue::List(xs)] => Ok(TemplateValue::Int((s.len() + xs.len()) as i64)),
+    _ => Err("expected (string, list)".into()),
+  });
+  svc.register_host_fn_ref("many_sum", |args| {
+    let mut sum = 0i64;
+    for a in args {
+      if let TemplateValue::Int(n) = a {
+        sum += *n;
+      }
+    }
+    Ok(TemplateValue::Int(sum))
+  });
+
+  // 1,000 iterations calling 0-arg & 1-arg legacy register_host_fn AND multi-arg register_host_fn_ref
+  // on a 4 KiB string and 256-item list must succeed under default VmLimits (max_allocations = 65_536).
+  svc.register_template("hot.cordis", "{#each iters as _}{zero()}:{str_len(big)}:{list_len(items)}:{pair_len(big, items)};{/each}{many_sum(1,2,3,4,5,6,7,8,9,10)}").unwrap();
+  let p = props([
+    ("iters", TemplateValue::List((0..1_000).map(TemplateValue::Int).collect())),
+    ("big", TemplateValue::String("x".repeat(4096))),
+    ("items", TemplateValue::List((0..256).map(TemplateValue::Int).collect())),
+  ]);
+  let res = svc.render("hot.cordis", &p).expect("zero-clone host calls must stay within default VmLimits");
+  let expected_unit = "0:4096:256:4352;";
+  assert!(res.html.starts_with(expected_unit));
+  assert!(res.html.ends_with("55"));
+  assert_eq!(res.html.len(), expected_unit.len() * 1_000 + 2);
+}
+
+#[tokio::test]
+async fn vm_budget_checkpoint_cancellation_and_slot_reuse_shared_segments() {
+  // 1. Pre-cancelled charge_fuel(1, ...) fails immediately
+  let pre_flag = Arc::new(AtomicBool::new(true));
+  let mut pre_budget = VmBudget::new(VmLimits::default()).with_cancel_flag(Arc::clone(&pre_flag));
+  assert!(matches!(pre_budget.charge_fuel(1, SourceSpan::default()), Err(TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })));
+
+  // 2. Mid-loop checkpoint cancellation returns Cancelled
+  let loop_flag = Arc::new(AtomicBool::new(false));
+  let mut loop_budget = VmBudget::new(VmLimits::default()).with_cancel_flag(Arc::clone(&loop_flag));
+  for i in 0..16 {
+    loop_budget.charge_loop_iteration(SourceSpan::default()).unwrap();
+    if i == 5 {
+      loop_flag.store(true, Ordering::Release);
+    }
+  }
+  assert!(matches!(loop_budget.charge_loop_iteration(SourceSpan::default()), Err(TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })));
+
+  // 3. 20x <slot /> reuse across render_to_string and render_stream produces exact HTML and enforces max_allocations
+  let payload = "A".repeat(4 * 1024);
+  let repeat20 = "<slot />".repeat(20);
+  let repeater = Arc::new(compile(&format!("<div>{repeat20}</div>")));
+  let mut ctx = RenderContext::new();
+  ctx.components = Arc::new(ComponentLibrary::from([("Rep".into(), repeater)]));
+  ctx.limits.max_allocations = 256 * 1024;
+  ctx.options = cordis_ssr::RenderOptions::new().with_nonce_policy(cordis_ssr::NoncePolicy::Disabled);
+
+  let page = compile("<Rep>{body}</Rep>");
+  let p = props([("body", TemplateValue::String(payload.clone()))]);
+  let expected = format!("<div>{}</div>", payload.repeat(20));
+  let sync_out = render_to_string(&page, &p, &ctx).unwrap();
+  assert_eq!(sync_out, expected);
+
+  let mut stream = render_stream(&page, &p, &ctx).unwrap();
+  let mut chunks = Vec::new();
+  while let Some(c) = stream.next().await {
+    chunks.push(c.unwrap());
+  }
+  assert_eq!(chunks.len(), 1, "coalesced sync slot reuse stream should emit a single chunk");
+  assert_eq!(chunks[0], expected);
+
+  // Enforce max_allocations on repeated slot reuse
+  let mut tight_ctx = ctx.clone();
+  tight_ctx.limits.max_allocations = 16 * 1024;
+  assert!(matches!(render_to_string(&page, &p, &tight_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })));
+
+  // Slot reuse inside buffered async slot fallback with Seg::Shared
+  let fb_comp = Arc::new(compile("<div><slot /><slot name=\"slow\"><slot />-<slot /></slot></div>"));
+  let mut fb_ctx =
+    RenderContext::new().with_options(cordis_ssr::RenderOptions::new().with_nonce_policy(cordis_ssr::NoncePolicy::Disabled)).with_async_slot("slow", || async { Ok("<span>ready</span>".into()) });
+  fb_ctx.components = Arc::new(ComponentLibrary::from([("Fb".into(), fb_comp)]));
+  let fb_page = compile("<Fb>{slug}</Fb>");
+  let mut fb_stream = render_stream(&fb_page, &props([("slug", "hi".into())]), &fb_ctx).unwrap();
+  let first_chunk = fb_stream.next().await.unwrap().unwrap();
+  assert!(first_chunk.contains("<div>hi") && first_chunk.contains("hi-hi"), "expected shared slot in fallback: {first_chunk}");
 }

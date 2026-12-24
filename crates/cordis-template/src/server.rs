@@ -100,6 +100,16 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
     Box::pin(async move {
       let permit = t.acquire_render_permit().await.map_err(|err| HttpError::new(503, Some("Service Unavailable")).with_code(err.redacted_message()).with_header("retry-after", "1"))?;
       let props = f(&req);
+      if !stream
+        && let Some(entry) = t.get_cached_for_render(&resolved.0, resolved.1.as_deref())
+        && entry.inline_safe
+      {
+        let opts = t.request_render_options().map_err(|e| ServerError::internal(e.redacted_message()))?;
+        let html = t.render_entry_inline(&entry, &props).map_err(|e| ServerError::internal(e.redacted_message()))?;
+        drop(permit);
+        res.set_html_with_options(html, &opts);
+        return Ok(None);
+      }
       let cancel = Arc::new(AtomicBool::new(false));
       let mut guard = CancelOnDrop::new(Arc::clone(&cancel));
       if stream {

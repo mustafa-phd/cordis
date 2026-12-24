@@ -3248,3 +3248,155 @@ async fn malformed_csp_nonces_rejected_under_both_policies_across_render_paths()
     assert!(html.contains("<script nonce=\"valid_Nonce-123\">"));
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn late_hoisted_async_head_buffered_matches_in_order_streaming() {
+  let make_cases: Vec<fn() -> Html> = vec![
+    // Body-hoisted <title> with inner Suspense plus trailing <meta> and <link> siblings (no prior <title> in <head>)
+    || {
+      doc(
+        [h("meta").attr("charset", "utf-8")],
+        [
+          Html::Head(vec![h("title").child(suspense("loading", async { Html::from("Async Title") })), meta("description", "after-suspense"), stylesheet("/after-suspense.css")]),
+          h("main").text("body"),
+        ],
+      )
+    },
+    // Body-hoisted <title> with inner Blocking + nested non-void wrapper + duplicate async head keys
+    || {
+      doc(
+        [h("meta").attr("charset", "utf-8")],
+        [
+          Html::Head(vec![
+            h("title").child(blocking(async { Html::from("Blocked Title") })),
+            h("noscript").child(h("div").child(suspense("w", async { h("span").text("nested") }))),
+            meta("og:type", "first"),
+            suspense(Html::Empty, async { fragment([meta("og:type", "dup-ignored"), meta("og:title", "kept")]) }),
+            stylesheet("/app.css"),
+            suspense(Html::Empty, async { stylesheet("/app.css") }),
+          ]),
+          h("p").text("done"),
+        ],
+      )
+    },
+    // Html::Island inside late-hoisted Html::Head alongside async boundary
+    || {
+      doc(
+        [h("meta").attr("charset", "utf-8")],
+        [
+          Html::Head(vec![make_island("HeadWidget", Some(ClientDirective::Load)), h("title").child(suspense("w", async { Html::from("Island Head") })), meta("after", "ok")]),
+          h("section").text("main"),
+        ],
+      )
+    },
+  ];
+
+  for make_tree in make_cases {
+    let io_opts = in_order_opts(ErrorMode::Strict);
+    let buffered = render_to_string_with_options(make_tree(), &io_opts).await.unwrap();
+    let streamed = collect_stream_str(make_tree(), Some(io_opts)).await;
+    assert_eq!(buffered, streamed, "buffered render_to_string_with_options must match InOrder streaming");
+    assert!(buffered.contains("</title>"), "closing </title> tag must be preserved: {buffered}");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn prepare_stream_shares_single_render_timeout_deadline_across_blocking_and_suspense() {
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    // Blocking takes 70ms + Suspense takes 60ms = 130ms > 100ms single render_timeout (even though each phase < 100ms).
+    let slow_tree = doc(
+      [h("title").text("SharedDeadline")],
+      [
+        blocking(async {
+          tokio::time::sleep(Duration::from_millis(70)).await;
+          h("p").text("blocked")
+        }),
+        suspense("loading", async {
+          tokio::time::sleep(Duration::from_millis(60)).await;
+          h("p").text("late")
+        }),
+      ],
+    );
+    let strict_opts = opts(mode, ErrorMode::Strict, Some(Duration::from_millis(500)), Some(Duration::from_millis(100)));
+    let prepared = prepare_stream_with_options(slow_tree, strict_opts).await.expect("blocking phase finishes within 100ms");
+    let mut stream = prepared.into_stream();
+    let mut saw_timeout = false;
+    while let Some(item) = stream.next().await {
+      if matches!(item, Err(SsrError::Timeout(_))) {
+        saw_timeout = true;
+        break;
+      }
+    }
+    assert!(saw_timeout, "mode {mode:?} must share single 100ms render_timeout across blocking + suspense");
+
+    // Blocking 40ms + Suspense 40ms = 80ms < 100ms succeeds under the same shared deadline.
+    let fast_tree = doc(
+      [h("title").text("WithinBudget")],
+      [
+        blocking(async {
+          tokio::time::sleep(Duration::from_millis(40)).await;
+          h("p").text("b-ok")
+        }),
+        suspense("loading", async {
+          tokio::time::sleep(Duration::from_millis(40)).await;
+          h("p").text("s-ok")
+        }),
+      ],
+    );
+    let ok_opts = opts(mode, ErrorMode::Strict, Some(Duration::from_millis(500)), Some(Duration::from_millis(100)));
+    let prepared_ok = prepare_stream_with_options(fast_tree, ok_opts).await.expect("within budget");
+    let mut s_ok = prepared_ok.into_stream();
+    let mut out = String::new();
+    while let Some(chunk) = s_ok.next().await {
+      out.push_str(&chunk.expect("chunk within shared deadline"));
+    }
+    assert!(out.contains("b-ok") && out.contains("s-ok"), "missing resolved content for {mode:?}: {out}");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn frontier_blocking_resolution_deep_nesting_order_and_ooo_raw_fast_path() {
+  fn build_nested_blocking(depth: usize) -> Html {
+    if depth == 0 {
+      return h("span").text("leaf");
+    }
+    let label = format!("d{depth}");
+    blocking(async move { fragment([h("em").text(label), build_nested_blocking(depth - 1)]) })
+  }
+
+  let mut children: Vec<Html> = (0..1_000).map(|i| h("i").text(i.to_string())).collect();
+  children.push(build_nested_blocking(16));
+  children.push(blocking(async { h("b").text("tail") }));
+
+  let tree = doc([h("title").text("DeepBlocking")], children);
+  let prepared = prepare_stream_with_options(tree, RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled)).await.unwrap();
+  let mut stream = prepared.into_stream();
+  let mut html = String::new();
+  while let Some(c) = stream.next().await {
+    html.push_str(&c.unwrap());
+  }
+  let mut prev = 0;
+  for d in (1..=16).rev() {
+    let needle = format!("<em>d{d}</em>");
+    let pos = html.find(&needle).unwrap_or_else(|| panic!("missing {needle}"));
+    assert!(pos >= prev, "blocking wave order broken at depth {d}");
+    prev = pos;
+  }
+  let leaf_pos = html.find("<span>leaf</span>").unwrap();
+  let tail_pos = html.find("<b>tail</b>").unwrap();
+  assert!(prev < leaf_pos && leaf_pos < tail_pos);
+
+  // max_suspense_boundaries enforced across frontier waves
+  let capped = prepare_stream_with_options(build_nested_blocking(5), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_max_suspense_boundaries(Some(3))).await;
+  assert!(matches!(capped, Err(SsrError::Limit(_))));
+
+  // Single-chunk Html::Raw OOO fast path yields exact output and enforces max_output_bytes
+  let raw_ok = collect_stream_str(raw("<main>single-chunk</main>"), Some(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled))).await;
+  assert_eq!(raw_ok, "<main>single-chunk</main>");
+
+  let mut raw_over = render_stream_with_options(raw("0123456789"), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_max_output_bytes(Some(5)));
+  assert!(matches!(raw_over.next().await, Some(Err(SsrError::Limit(_)))));
+}

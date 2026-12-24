@@ -813,4 +813,42 @@ mod native {
     let active = std::fs::read_to_string(&path).unwrap();
     assert!(active.contains("record-060-padding-0123456789abcdef"));
   }
+
+  #[test]
+  fn logger_flush_delegates_to_service_and_flushes_file_exporter() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = TempDir::new("logger-flush");
+    let path = dir.path().join("app.log");
+    let svc = LoggerService::new();
+    if let Some(cid) = svc.console_exporter_id() {
+      svc.remove_exporter(cid);
+    }
+    let flushes = Arc::new(AtomicUsize::new(0));
+    struct CountFlushExporter(Arc<AtomicUsize>);
+    impl Exporter for CountFlushExporter {
+      fn export(&self, _: &Message) -> Result<(), String> {
+        Ok(())
+      }
+      fn flush(&self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+      }
+    }
+    svc.register_exporter(Arc::new(CountFlushExporter(Arc::clone(&flushes))));
+    let file_exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path)).unwrap());
+    svc.register_exporter(file_exp);
+
+    let root_log = svc.logger("app");
+    let child_log = root_log.child([("req", LogValue::String("42".into()))]);
+    root_log.info(vec![LogValue::String("root-msg".into())]);
+    child_log.info(vec![LogValue::String("child-msg".into())]);
+
+    child_log.flush();
+    assert_eq!(flushes.load(Ordering::Acquire), 1);
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(content.contains("root-msg") && content.contains("child-msg"), "expected flushed file records, got: {content}");
+
+    root_log.flush();
+    assert_eq!(flushes.load(Ordering::Acquire), 2);
+  }
 }
