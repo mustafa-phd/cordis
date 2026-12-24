@@ -1290,8 +1290,9 @@ print("OK")
 
     #[test]
     fn wit_world_validation_removes_plugin_with_schema_and_rust_preset_works() {
-      assert_eq!(SUPPORTED_WIT_WORLDS, &["plugin"]);
+      assert_eq!(SUPPORTED_WIT_WORLDS, &["plugin", "wasi-http"]);
       assert_eq!(validate_wit_world("plugin"), Ok("plugin"));
+      assert_eq!(validate_wit_world("wasi-http"), Ok("wasi-http"));
       assert!(validate_wit_world("plugin-with-schema").is_err());
 
       let dir = TempDir::new("rust-preset");

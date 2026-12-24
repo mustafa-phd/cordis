@@ -38,7 +38,7 @@ mod cli_and_cwd {
       assert!(run_help.contains(tok), "run help missing {tok}:\n{run_help}");
     }
     let build_help = show_command_help("build").unwrap();
-    for tok in ["--plugin", "--json", "[possible values: plugin]"] {
+    for tok in ["--plugin", "--json", "[possible values: plugin, wasi-http]"] {
       assert!(build_help.contains(tok), "build help missing {tok}:\n{build_help}");
     }
     assert!(!build_help.contains("plugin-v2"));
@@ -173,6 +173,10 @@ mod cli_and_cwd {
     }
     match parse_args(&sv(&["build", "--release", "-j", "4", "--world", "plugin"]), WorkerConfig::default()).unwrap() {
       CliAction::Build(o) => assert!(o.build.release && o.build.jobs == Some(4) && o.build.world.as_deref() == Some("plugin")),
+      other => panic!("unexpected: {other:?}"),
+    }
+    match parse_args(&sv(&["build", "--world", "wasi-http"]), WorkerConfig::default()).unwrap() {
+      CliAction::Build(o) => assert_eq!(o.build.world.as_deref(), Some("wasi-http")),
       other => panic!("unexpected: {other:?}"),
     }
     match parse_args(&sv(&["build", "app.yml", "-p", "alpha", "--plugin", "beta", "--plugin=gamma", "--json"]), WorkerConfig::default()).unwrap() {

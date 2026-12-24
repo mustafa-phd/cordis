@@ -44,9 +44,11 @@ pub mod host {
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub mod loader {
   pub use crate::runtime::{
-    CompileOptions, CompiledWasmPlugin, ComponentOptions, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth, WasmPluginLoader, WasmPluginMetricsSnapshot, WasmPluginObserver, WasmSource,
-    validate_fs_root, validate_wasm_component_header,
+    CompileOptions, CompiledWasmPlugin, ComponentOptions, WasmComponentWorld, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth, WasmPluginLoader, WasmPluginMetricsSnapshot,
+    WasmPluginObserver, WasmSource, validate_fs_root, validate_wasm_component_header,
   };
+  #[cfg(feature = "wasi-http")]
+  pub use crate::runtime::{WasiHttpIncomingRequestData, WasiHttpOutgoingResponseData};
 }
 #[cfg(feature = "host")]
 pub use manifest::signature;

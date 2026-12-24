@@ -17,6 +17,9 @@ mod runtime_and_loader;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/security_and_faults.rs"]
 mod security_and_faults;
+#[cfg(all(feature = "host", feature = "wasi-http", not(target_arch = "wasm32")))]
+#[path = "suite/wasi_http_proxy.rs"]
+mod wasi_http_proxy;
 
 mod wire_roundtrips {
   use cordis_package_wasm::wire::HostLogLevel;

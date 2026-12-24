@@ -4896,6 +4896,7 @@ pub mod worker {
         .map_err(StartupError::boot)?
         .with_log_sink(log_sink)
         .with_capability_ceiling(capabilities)
+        .with_allow_loopback_http(config.allow_loopback_http)
         .with_trust_policy(if config.allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict });
       if let Some(root) = validated_wasm_fs_root {
         loader = loader.with_fs_root(root).map_err(StartupError::boot)?;
@@ -5716,7 +5717,7 @@ pub mod decl_support {
             ("id", F::Str, false, ""),
             ("source", F::Str, true, "Plugin source directory"),
             ("toolchain", F::Enum(&["auto", "rust"]), false, ""),
-            ("world", F::Enum(&["plugin"]), false, ""),
+            ("world", F::Enum(&["plugin", "wasi-http"]), false, ""),
             ("sign_key", F::Str, false, "ML-DSA-65 signing secret key path"),
             ("output", F::Str, true, "Output .wasm artifact path"),
             ("artifact", F::Str, false, "Intermediate built .wasm artifact path"),
@@ -6896,7 +6897,7 @@ pub mod decl_support {
 
     pub const DEFAULT_WASM_BUILD_TARGET: &str = "wasm32-wasip2";
     pub const DEFAULT_WIT_WORLD: &str = "plugin";
-    pub const SUPPORTED_WIT_WORLDS: &[&str] = &["plugin"];
+    pub const SUPPORTED_WIT_WORLDS: &[&str] = &["plugin", "wasi-http"];
     pub const SECRET_KEY_FILE_VERSION: u16 = 1;
     #[cfg(feature = "builder")]
     pub use crate::cli::env::io::MAX_CONFIG_FILE_BYTES;
@@ -6957,6 +6958,7 @@ pub mod decl_support {
     pub fn validate_wit_world(raw: &str) -> Result<&'static str, String> {
       match raw.trim() {
         "plugin" => Ok("plugin"),
+        "wasi-http" => Ok("wasi-http"),
         o => Err(format!("unsupported WIT world \"{o}\" (expected: {})", SUPPORTED_WIT_WORLDS.join(", "))),
       }
     }

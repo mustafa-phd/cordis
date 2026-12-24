@@ -215,6 +215,38 @@ mod net {
       pub fn server(&self) -> &Server {
         &self.server
       }
+
+      #[cfg(feature = "wasi-http")]
+      pub fn mount_wasi_http_route(&self, ctx: &Context, method: &str, path: impl Into<String>, handle: WasmPluginHandle, max_body_bytes: usize) -> Result<Arc<HttpRoute>, ServerError> {
+        let middleware: HttpMiddleware = Arc::new(move |req, res, _next| {
+          let handle = handle.clone();
+          Box::pin(async move {
+            handle_wasi_http_server_request(&handle, &req, &res, max_body_bytes).await?;
+            Ok(None)
+          })
+        });
+        let opts = if max_body_bytes > 0 { RouteOptions::default().with_body_limit(BodyLimit::Bytes(max_body_bytes)) } else { RouteOptions::default() };
+        self.server.register_route(ctx, method, path.into(), middleware, opts)
+      }
+    }
+
+    #[cfg(feature = "wasi-http")]
+    pub async fn handle_wasi_http_server_request(handle: &WasmPluginHandle, req: &cordis_server::Request, res: &cordis_server::Response, max_body_bytes: usize) -> Result<(), ServerError> {
+      let body = req.bytes().await?;
+      if max_body_bytes > 0 && body.len() > max_body_bytes {
+        return Err(HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into());
+      }
+      let scheme = req.header_first("x-forwarded-proto").map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).or_else(|| Some("http".to_owned()));
+      let authority = req.header_first("host").map(str::to_owned);
+      let headers: Vec<(String, Vec<u8>)> = req.headers().iter().map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec())).collect();
+      let incoming = crate::WasiHttpIncomingRequestData { method: req.method().to_owned(), scheme, authority, path_with_query: Some(req.url().to_owned()), headers, body: body.to_vec() };
+      let resp = handle.handle_wasi_http_request(incoming).await.map_err(|err| HttpError::new(502, Some(err.to_string())).with_code("WASI_HTTP_BAD_GATEWAY"))?;
+      res.status(resp.status);
+      for (k, v) in resp.headers {
+        res.append_header(k, String::from_utf8_lossy(&v).into_owned());
+      }
+      res.bytes(resp.body);
+      Ok(())
     }
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1260,6 +1292,8 @@ mod net {
 pub use net::http::{
   DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_UPLOAD_BYTES, WasmHttpPolicy, http_client_rpc_service_with_limits, http_client_rpc_service_with_policy, http_client_rpc_service_with_upload_limit,
 };
+#[cfg(all(feature = "bridge-server", feature = "wasi-http"))]
+pub use net::server::handle_wasi_http_server_request;
 #[cfg(feature = "bridge-server")]
 pub use net::server::{DEFAULT_MAX_INBOUND_STREAM_BYTES, ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
 #[cfg(not(feature = "bridge-server"))]

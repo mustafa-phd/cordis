@@ -8,11 +8,12 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["host"]
+default = ["host", "wasi-http"]
 std = []
 ssr = ["dep:cordis-ssr"]
 json = ["cordis-ssr?/json", "dep:serde_json"]
 safe-open = ["dep:cordis-fs", "cordis-fs/local"]
+wasi-http = ["host", "dep:cordis-http"]
 bridges = ["host", "dep:cordis-fs"]
 bridge-server = ["bridges", "dep:cordis-server"]
 bridge-http = ["bridges", "dep:cordis-http"]
