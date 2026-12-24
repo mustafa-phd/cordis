@@ -8,7 +8,7 @@ use cordis_ssr::*;
 
 #[cfg(not(target_arch = "wasm32"))]
 use {
-  super::{Gate, assert_js_free_in_order_html, collect_bytes, collect_slot, collect_stream, collect_stream_str, in_order_opts, make_gate, next_err, next_ok, opts, slot_template_body},
+  super::{Gate, assert_js_free_in_order_html, collect_bytes, collect_slot, collect_stream, collect_stream_str, drain_stream, in_order_opts, make_gate, next_err, next_ok, opts, slot_template_body},
   futures_util::StreamExt,
   std::sync::{
     Arc, Mutex,
@@ -98,8 +98,8 @@ fn render_head_hooks_deduplication_and_link_sanitization() {
 }
 
 #[test]
-fn in_place_head_dedupe_hoisting_raw_splicing_and_deep_nesting() {
-  // 1. In-place <head> local dedupe + body Html::Head overrides/appends across all keyed/unkeyed variants
+fn in_place_head_dedupe_and_body_hoisting() {
+  // In-place <head> local dedupe + body Html::Head overrides/appends across all keyed/unkeyed variants
   let page = doc(
     [
       h("TITLE").text("Title 1"),
@@ -143,8 +143,11 @@ fn in_place_head_dedupe_hoisting_raw_splicing_and_deep_nesting() {
       "<link rel=\"preload\" href=\"/f.woff2\" as=\"script\"><style>b{color:blue}</style><script src=\"/s2.js\"></script><!-- raw-2 --></head><body><p>body</p></body></html>",
     )
   );
+}
 
-  // 2. Duplicate-only emit-once body Html::Head, multiple hoisted blocks, before-<head>, uppercase <HEAD>, raw </HeAd >
+#[test]
+fn head_hoisting_raw_splicing_and_emit_once_variants() {
+  // Duplicate-only emit-once body Html::Head, multiple hoisted blocks, before-<head>, uppercase <HEAD>, raw </HeAd >
   for (tree, expected) in [
     (
       doc([h("title").text("Keep"), stylesheet("/app.css"), link("modulepreload", "/e.js")], [Html::Head(vec![stylesheet("/app.css"), link("modulepreload", "/e.js")]), h("p").text("b")]),
@@ -182,8 +185,11 @@ fn in_place_head_dedupe_hoisting_raw_splicing_and_deep_nesting() {
   ] {
     assert_eq!(render_sync(tree), expected);
   }
+}
 
-  // 3. HeadCollector depth bounds & 20,000-level stack-safety
+#[test]
+fn head_collector_depth_bounds_and_deep_nesting() {
+  // HeadCollector depth bounds & 20,000-level stack-safety
   fn wrap_nested(depth: usize, mode: u8, mut node: Html) -> Html {
     for i in 0..depth {
       node = match mode {
@@ -220,7 +226,7 @@ fn in_place_head_dedupe_hoisting_raw_splicing_and_deep_nesting() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
-async fn render_head_async_order_concurrency_and_timeout_isolation() {
+async fn render_head_async_order_and_timeout_isolation() {
   let mut head = RenderHead::new();
   head
     .register_fn(|_| vec![meta("description", "sync-initial"), meta("x-step-1", "sync-first"), stylesheet("/app.css"), link("canonical", "/sync-canonical")])
@@ -259,7 +265,22 @@ async fn render_head_async_order_concurrency_and_timeout_isolation() {
       && doc_out.contains("<main>body</main>")
   );
 
-  // Concurrent execution preserving registration order
+  // Timeout isolation in Fallback vs Strict
+  let mut to_head = RenderHead::new();
+  to_head.register_fn(|_| vec![meta("x-sync", "ok")]).register_async_fn(|_| async { std::future::pending::<Vec<Html>>().await }).register_async_fn(|_| async { vec![meta("x-healthy", "ok")] });
+  let to_info = PageInfo::new("/to", "Timeout");
+  let fb_opts = opts(StreamingMode::OutOfOrder, ErrorMode::Fallback, Some(Duration::from_millis(25)), Some(Duration::from_secs(5)));
+  let fb_html = render_to_string(to_head.document_async_with_options("en", &to_info, h("body").child(h("p").text("ok")), &fb_opts).await.expect("fb ok")).await;
+  assert!(fb_html.contains("x-sync") && fb_html.contains("x-healthy") && fb_html.contains("<p>ok</p>"));
+
+  let strict_opts = opts(StreamingMode::OutOfOrder, ErrorMode::Strict, Some(Duration::from_secs(5)), Some(Duration::from_millis(25)));
+  assert!(matches!(to_head.collect_async_with_options(&to_info, &strict_opts).await.err(), Some(SsrError::Timeout(_))));
+  assert!(matches!(to_head.document_async_with_options("en", &to_info, h("body"), &strict_opts).await.err(), Some(SsrError::Timeout(_))));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn render_head_async_concurrent_execution_preserves_order() {
   let (hook3_started, hook2_done) = (Gate::new(), Gate::new());
   let (h1_wait, h2_wait, h2_done, h3_start) = (hook2_done.clone(), hook3_started.clone(), hook2_done.clone(), hook3_started.clone());
   let mut conc = RenderHead::new();
@@ -292,18 +313,6 @@ async fn render_head_async_order_concurrency_and_timeout_isolation() {
   assert!(conc_html.contains("from-async-2") && !conc_html.contains("from-async-1") && !conc_html.contains("from-sync"));
   let ord: Vec<usize> = ["x-order-0", "x-order-1", "x-order-2", "x-order-3"].iter().map(|k| conc_html.find(k).expect(k)).collect();
   assert!(ord.windows(2).all(|w| w[0] < w[1]));
-
-  // Timeout isolation in Fallback vs Strict
-  let mut to_head = RenderHead::new();
-  to_head.register_fn(|_| vec![meta("x-sync", "ok")]).register_async_fn(|_| async { std::future::pending::<Vec<Html>>().await }).register_async_fn(|_| async { vec![meta("x-healthy", "ok")] });
-  let to_info = PageInfo::new("/to", "Timeout");
-  let fb_opts = opts(StreamingMode::OutOfOrder, ErrorMode::Fallback, Some(Duration::from_millis(25)), Some(Duration::from_secs(5)));
-  let fb_html = render_to_string(to_head.document_async_with_options("en", &to_info, h("body").child(h("p").text("ok")), &fb_opts).await.expect("fb ok")).await;
-  assert!(fb_html.contains("x-sync") && fb_html.contains("x-healthy") && fb_html.contains("<p>ok</p>"));
-
-  let strict_opts = opts(StreamingMode::OutOfOrder, ErrorMode::Strict, Some(Duration::from_secs(5)), Some(Duration::from_millis(25)));
-  assert!(matches!(to_head.collect_async_with_options(&to_info, &strict_opts).await.err(), Some(SsrError::Timeout(_))));
-  assert!(matches!(to_head.document_async_with_options("en", &to_info, h("body"), &strict_opts).await.err(), Some(SsrError::Timeout(_))));
 }
 
 #[test]
@@ -346,7 +355,7 @@ fn render_head_async_and_streams_work_outside_tokio_runtime() {
 }
 
 #[test]
-fn response_meta_lifecycle_validation_apply_headers_and_for_request_isolation() {
+fn response_meta_lifecycle_validation_and_apply_headers() {
   let meta_obj = ResponseMeta::new();
   assert!(meta_obj.status().is_none() && meta_obj.headers().is_empty() && !meta_obj.is_sealed());
   assert!(!meta_obj.set_status(99) && !meta_obj.set_status(600) && meta_obj.status().is_none());
@@ -403,7 +412,10 @@ fn response_meta_lifecycle_validation_apply_headers_and_for_request_isolation() 
   assert_eq!(head.collect(&sync_info).len(), 1);
   assert_eq!(sync_meta.status(), Some(404));
   assert_eq!(sync_meta.headers(), vec![("cache-control".into(), "private, max-age=10".into())]);
+}
 
+#[test]
+fn render_options_for_request_rotates_nonce_and_isolates_meta() {
   // RenderOptions::for_request config preservation, CSP nonce rotation & ResponseMeta isolation
   let mut base = RenderOptions::new().with_nonce("req-nonce").with_error_mode(ErrorMode::Strict).with_error_fallback(|e| format!("<p>{e}</p>"));
   base.streaming_mode = StreamingMode::InOrder;
@@ -503,14 +515,7 @@ fn postcard_fragment_envelope_and_island_props_codec_bounds() {
 }
 
 #[test]
-fn island_directives_runtime_contract_and_props_escaping() {
-  #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-  struct CounterProps {
-    initial: i32,
-    label: String,
-    flags: Vec<u8>,
-  }
-
+fn island_directives_and_runtime_contract() {
   // Static page omits island runtime
   let static_html = render_sync(doc([h("title").text("Static")], [h("p").text("No islands")]));
   assert_eq!(static_html, "<!doctype html><html lang=\"en\"><head><title>Static</title></head><body><p>No islands</p></body></html>");
@@ -544,6 +549,16 @@ fn island_directives_runtime_contract_and_props_escaping() {
     "IntersectionObserver", "disconnect()", "matchMedia", "removeEventListener", "disconnectedCallback()",
   ] {
     assert!(html.contains(needle), "missing {needle}");
+  }
+}
+
+#[test]
+fn island_props_round_trip_and_attr_escaping() {
+  #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+  struct CounterProps {
+    initial: i32,
+    label: String,
+    flags: Vec<u8>,
   }
 
   // Props round-trip & attribute escaping for Html::Island and write_island_open_with_encoded_props
@@ -668,7 +683,7 @@ async fn island_runtime_streaming_dedupe_and_escaped_csp_nonce() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
-async fn out_of_order_suspense_nested_strict_order_and_depth_40() {
+async fn out_of_order_suspense_streaming_and_nested_slots() {
   let (open_slow, wait_slow) = make_gate();
   let page = doc(
     Vec::<Html>::new(),
@@ -713,7 +728,11 @@ async fn out_of_order_suspense_nested_strict_order_and_depth_40() {
   assert!(n0.contains("<template id=\"cordis-s-0\" data-cordis-s=\"0\"></template>outer-fb<!--/cordis-s-0-->"));
   assert!(n1.contains("outer:") && n1.contains("<template id=\"cordis-s-1\" data-cordis-s=\"1\"></template>inner-fb<!--/cordis-s-1-->"));
   assert!(n2.contains("<template id=\"cordis-c-1\" data-cordis-c=\"1\"><b>inner</b></template>"));
+}
 
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn suspense_buffered_ordering_strict_errors_and_depth_40() {
   // Sibling + nested + strict document-order error + depth-40 nested suspense
   let (open_f1, wait_f1) = make_gate();
   let tree = h("div")
@@ -812,7 +831,7 @@ async fn csp_nonce_html5_markers_byte_stream_and_64_wave_stress() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
-async fn in_order_prefix_document_order_concurrency_and_deferred_head() {
+async fn in_order_streaming_prefix_reverse_order_and_deferred_head() {
   assert_eq!(RenderOptions::default().streaming_mode, StreamingMode::OutOfOrder);
 
   // Static prefix flushes before boundary resolves
@@ -833,9 +852,7 @@ async fn in_order_prefix_document_order_concurrency_and_deferred_head() {
   assert_eq!(prefix, "<!doctype html><html lang=\"en\"><head><title>InOrder</title></head><body><header>Static Header</header>");
   open();
   let mut full = prefix;
-  while let Some(item) = stream.next().await {
-    full.push_str(&item.unwrap());
-  }
+  drain_stream(&mut stream, &mut full).await;
   assert_eq!(full, "<!doctype html><html lang=\"en\"><head><title>InOrder</title></head><body><header>Static Header</header><main>Async Body</main><footer>Static Footer</footer></body></html>");
   assert_js_free_in_order_html(&full);
 
@@ -862,12 +879,24 @@ async fn in_order_prefix_document_order_concurrency_and_deferred_head() {
   o2();
   o1();
   let mut full3 = String::from("<div>");
-  while let Some(item) = s3.next().await {
-    full3.push_str(&item.unwrap());
-  }
+  drain_stream(&mut s3, &mut full3).await;
   assert_eq!(full3, "<div><p>one</p>-<p>two</p>-<p>three</p></div>");
   assert_js_free_in_order_html(&full3);
 
+  // Deferred head after head flushed in InOrder produces no scripts
+  let dh = doc(
+    [h("title").text("Shell Title")],
+    [Html::Head(vec![meta("description", "sync-hoisted")]), suspense("loading", async { fragment([Html::Head(vec![h("title").text("Late Title")]), h("article").text("Deferred")]) })],
+  );
+  let dh_full = collect_stream_str(dh, Some(in_order_opts(ErrorMode::Fallback))).await;
+  assert!(dh_full.starts_with("<!doctype html><html lang=\"en\"><head><title>Shell Title</title><meta name=\"description\" content=\"sync-hoisted\"></head><body>"));
+  assert!(dh_full.ends_with("<article>Deferred</article></body></html>") && !dh_full.contains("Late Title"));
+  assert_js_free_in_order_html(&dh_full);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn in_order_streaming_nested_and_concurrent_siblings() {
   // Nested suspense in InOrder string stream & BoxByteStream
   let make_nested = || {
     let g = Gate::new();
@@ -926,21 +955,11 @@ async fn in_order_prefix_document_order_concurrency_and_deferred_head() {
   let nf = collect_stream_str(nested_sib, Some(opts(StreamingMode::InOrder, ErrorMode::Strict, Some(Duration::from_secs(2)), Some(Duration::from_secs(2))))).await;
   assert_eq!(nf, "<main><div>s1:<b>s1-inner</b></div><div>s2:<i>s2-inner</i></div></main>");
   assert_js_free_in_order_html(&nf);
-
-  // Deferred head after head flushed in InOrder produces no scripts
-  let dh = doc(
-    [h("title").text("Shell Title")],
-    [Html::Head(vec![meta("description", "sync-hoisted")]), suspense("loading", async { fragment([Html::Head(vec![h("title").text("Late Title")]), h("article").text("Deferred")]) })],
-  );
-  let dh_full = collect_stream_str(dh, Some(in_order_opts(ErrorMode::Fallback))).await;
-  assert!(dh_full.starts_with("<!doctype html><html lang=\"en\"><head><title>Shell Title</title><meta name=\"description\" content=\"sync-hoisted\"></head><body>"));
-  assert!(dh_full.ends_with("<article>Deferred</article></body></html>") && !dh_full.contains("Late Title"));
-  assert_js_free_in_order_html(&dh_full);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
-async fn error_boundaries_timeouts_and_custom_fallbacks_across_modes() {
+async fn error_boundaries_and_timeouts_across_modes() {
   // Default fallback & Debug formatting
   let default_opts = RenderOptions::default();
   assert!(default_opts.error_fallback.is_none() && format!("{default_opts:?}").contains("error_fallback: None"));
@@ -1007,7 +1026,11 @@ async fn error_boundaries_timeouts_and_custom_fallbacks_across_modes() {
     }
   }
   assert!(out.contains("<p>b1</p>") && got_to);
+}
 
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn custom_error_fallbacks_and_strict_bypass_across_modes() {
   // Custom global + per-boundary error_fallback across all modes, XSS escaping, and Strict bypass
   let make_pb_page = || {
     h("div")
@@ -1059,7 +1082,7 @@ async fn error_boundaries_timeouts_and_custom_fallbacks_across_modes() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
-async fn deferred_head_waves_head_suspense_and_all_api_equivalence() {
+async fn deferred_head_waves_dedupe_and_chunk_ordering() {
   // 1. OutOfOrder multi-wave emit-once head dedupe & chunk ordering (body < head < script < tail)
   let (open_w1, wait_w1) = make_gate();
   let ooo_doc = doc(
@@ -1102,8 +1125,12 @@ async fn deferred_head_waves_head_suspense_and_all_api_equivalence() {
   let c2 = next_ok(&mut ws).await;
   assert!(c2.contains("<template id=\"cordis-head-1\"><link rel=\"stylesheet\" href=\"/wave1.css\"></template>") && c2.ends_with("</body></html>"));
   assert!(!c2.contains("/head.css") && !c2.contains("/wave0.css") && ws.next().await.is_none());
+}
 
-  // 2. Suspense inside <head> + body Html::Head override, nested in <title>, errors & timeouts
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn head_suspense_overrides_errors_and_timeouts() {
+  // Suspense inside <head> + body Html::Head override, nested in <title>, errors & timeouts
   let make_head_susp = || {
     doc(
       [h("title").text("Init"), h("meta").attr("charset", "utf-8"), suspense(meta("s", "loading"), async { meta("s", "ready") }), meta("after", "1")],
@@ -1142,8 +1169,12 @@ async fn deferred_head_waves_head_suspense_and_all_api_equivalence() {
   let to_io = opts(StreamingMode::InOrder, ErrorMode::Strict, Some(Duration::from_millis(20)), None);
   assert!(matches!(render_to_string_with_options(make_stalled_head(), &to_io).await, Err(SsrError::Timeout(_))));
   assert!(matches!(next_err(&mut render_stream_with_options(make_stalled_head(), to_io)).await, SsrError::Timeout(_)));
+}
 
-  // 3. Cross-API equivalence (buffered, OOO, InOrder, BoxByteStream), raw </head>, 256KiB body, empty stream
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn head_hoisting_cross_api_and_sync_async_equivalence() {
+  // Cross-API equivalence (buffered, OOO, InOrder, BoxByteStream), raw </head>, 256KiB body, empty stream
   async fn assert_all_apis(make_tree: impl Fn() -> Html, expected: &str) {
     assert_eq!(render_to_string(make_tree()).await, expected);
     for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
@@ -1327,59 +1358,7 @@ async fn in_order_streaming_defers_island_runtime_until_final_chunk() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
-async fn island_runtime_js_late_registration_disconnect_margin_and_streaming() {
-  // Extract the exact emitted ISLAND_RUNTIME_BODY from cordis-ssr output.
-  let rendered =
-    render_sync(doc([h("title").text("RT")], [Html::Island(Cow::Borrowed("Probe"), vec![7, 8, 9], Some(ClientDirective::Visible(Some(Cow::Borrowed("200px 0px")))), Box::new(h("p").text("ok")))]));
-  let script_start = rendered.find("<script>").expect("script open") + "<script>".len();
-  let script_end = rendered[script_start..].find("</script>").expect("script close") + script_start;
-  let runtime_js = &rendered[script_start..script_end];
-
-  // Also render real multi-chunk InOrder and OutOfOrder streams to verify emitted order.
-  let (open_io, wait_io) = make_gate();
-  let io_page = doc(
-    [h("title").text("IO")],
-    [
-      Html::Island(Cow::Borrowed("First"), vec![1], Some(ClientDirective::Load), Box::new(h("span").text("first-child"))),
-      suspense("loading", async move {
-        wait_io.await;
-        Html::Island(Cow::Borrowed("Second"), vec![2], Some(ClientDirective::Load), Box::new(h("b").text("second-child")))
-      }),
-    ],
-  );
-  let mut io_stream = render_stream_with_options(io_page, in_order_opts(ErrorMode::Fallback));
-  let io_c1 = next_ok(&mut io_stream).await;
-  open_io();
-  let io_c2 = next_ok(&mut io_stream).await;
-  assert!(io_stream.next().await.is_none());
-  assert!(!io_c1.contains(ISLAND_RUNTIME_MARKER) && io_c2.contains(ISLAND_RUNTIME_MARKER));
-
-  let (open_ooo, wait_ooo) = make_gate();
-  let ooo_page = doc(
-    [h("title").text("OOO")],
-    [suspense("loading", async move {
-      wait_ooo.await;
-      Html::Island(Cow::Borrowed("Deferred"), vec![3, 4], Some(ClientDirective::Load), Box::new(h("em").text("ooo-child")))
-    })],
-  );
-  let mut ooo_stream = render_stream(ooo_page);
-  let _ooo_shell = next_ok(&mut ooo_stream).await;
-  open_ooo();
-  let ooo_chunk = next_ok(&mut ooo_stream).await;
-  assert!(ooo_stream.next().await.is_none());
-  assert!(ooo_chunk.contains("<em>ooo-child</em></cordis-island></template>"));
-  assert!(ooo_chunk.find(ISLAND_RUNTIME_MARKER).unwrap() < ooo_chunk.find("$cordisRC(0)").unwrap());
-
-  let node_check = std::process::Command::new("node").arg("--version").output();
-  let Ok(ver) = node_check else {
-    return;
-  };
-  if !ver.status.success() {
-    return;
-  }
-
-  let test_script = r#"
+const ISLAND_RUNTIME_VM_TEST_JS: &str = r#"
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const plain = (v) => JSON.parse(JSON.stringify(v));
@@ -1624,6 +1603,59 @@ function createEnv(preIslands) {
 }
 "#;
 
-  let output = std::process::Command::new("node").arg("-e").arg(test_script).env("CORDIS_RUNTIME_JS", runtime_js).output().expect("spawn node");
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn island_runtime_js_late_registration_disconnect_margin_and_streaming() {
+  // Extract the exact emitted ISLAND_RUNTIME_BODY from cordis-ssr output.
+  let rendered =
+    render_sync(doc([h("title").text("RT")], [Html::Island(Cow::Borrowed("Probe"), vec![7, 8, 9], Some(ClientDirective::Visible(Some(Cow::Borrowed("200px 0px")))), Box::new(h("p").text("ok")))]));
+  let script_start = rendered.find("<script>").expect("script open") + "<script>".len();
+  let script_end = rendered[script_start..].find("</script>").expect("script close") + script_start;
+  let runtime_js = &rendered[script_start..script_end];
+
+  // Also render real multi-chunk InOrder and OutOfOrder streams to verify emitted order.
+  let (open_io, wait_io) = make_gate();
+  let io_page = doc(
+    [h("title").text("IO")],
+    [
+      Html::Island(Cow::Borrowed("First"), vec![1], Some(ClientDirective::Load), Box::new(h("span").text("first-child"))),
+      suspense("loading", async move {
+        wait_io.await;
+        Html::Island(Cow::Borrowed("Second"), vec![2], Some(ClientDirective::Load), Box::new(h("b").text("second-child")))
+      }),
+    ],
+  );
+  let mut io_stream = render_stream_with_options(io_page, in_order_opts(ErrorMode::Fallback));
+  let io_c1 = next_ok(&mut io_stream).await;
+  open_io();
+  let io_c2 = next_ok(&mut io_stream).await;
+  assert!(io_stream.next().await.is_none());
+  assert!(!io_c1.contains(ISLAND_RUNTIME_MARKER) && io_c2.contains(ISLAND_RUNTIME_MARKER));
+
+  let (open_ooo, wait_ooo) = make_gate();
+  let ooo_page = doc(
+    [h("title").text("OOO")],
+    [suspense("loading", async move {
+      wait_ooo.await;
+      Html::Island(Cow::Borrowed("Deferred"), vec![3, 4], Some(ClientDirective::Load), Box::new(h("em").text("ooo-child")))
+    })],
+  );
+  let mut ooo_stream = render_stream(ooo_page);
+  let _ooo_shell = next_ok(&mut ooo_stream).await;
+  open_ooo();
+  let ooo_chunk = next_ok(&mut ooo_stream).await;
+  assert!(ooo_stream.next().await.is_none());
+  assert!(ooo_chunk.contains("<em>ooo-child</em></cordis-island></template>"));
+  assert!(ooo_chunk.find(ISLAND_RUNTIME_MARKER).unwrap() < ooo_chunk.find("$cordisRC(0)").unwrap());
+
+  let node_check = std::process::Command::new("node").arg("--version").output();
+  let Ok(ver) = node_check else {
+    return;
+  };
+  if !ver.status.success() {
+    return;
+  }
+
+  let output = std::process::Command::new("node").arg("-e").arg(ISLAND_RUNTIME_VM_TEST_JS).env("CORDIS_RUNTIME_JS", runtime_js).output().expect("spawn node");
   assert!(output.status.success(), "node runtime test failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }
