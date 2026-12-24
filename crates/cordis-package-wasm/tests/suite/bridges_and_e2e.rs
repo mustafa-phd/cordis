@@ -1837,6 +1837,168 @@ async fn timer_bridge_native_pause_resume_trigger_and_introspection() {
   root.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "bridge-timer")]
+#[tokio::test(start_paused = true)]
+async fn timer_bridge_hop_limit_trigger_throttle_and_cron_min_interval() {
+  use crate::common;
+  use cordis_package_wasm::bridges::timer::timer_rpc_service;
+  use cordis_package_wasm::wire::services::SERVICE_TIMER;
+  use cordis_package_wasm::wire::services::timer::{
+    ConflictPolicy, NamedTimerKind, NamedTimerRequest, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse, TimerIdRequest, TriggerTimerResponse,
+  };
+  use cordis_package_wasm::{WasmLogLevel, WasmRpcCallerContext};
+  use std::collections::HashSet;
+  use tokio::sync::Notify;
+
+  let root = Context::new();
+  let svc = timer_rpc_service(root.clone());
+  let allowed = Arc::new(HashSet::from(["tick".to_owned(), "cron".to_owned()]));
+
+  // 1. 6-field second-level cron schedules violating min_timer_interval_ms are rejected.
+  let cron_limits = WasmResourceLimits { min_timer_interval_ms: 5_000, ..Default::default() };
+  let cron_caller = WasmRpcCallerContext::for_plugin(10, Arc::clone(&allowed), &cron_limits).with_context(root.clone());
+  for bad_expr in ["* * * * * *", "0,1 * * * * *", "*/2 * * * * *"] {
+    let err = rpc_call::<_, ScheduleTimerResponse>(
+      &svc,
+      &cron_caller,
+      "schedule_cron",
+      &ScheduleCronRequest { expression: bad_expr.into(), utc_offset_secs: 0, event_name: "cron".into(), payload: Vec::new() },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("below minimum allowed"), "expected min-interval rejection for {bad_expr}, got: {err}");
+  }
+  let named_bad = rpc_call::<_, ScheduleTimerResponse>(
+    &svc,
+    &cron_caller,
+    "schedule_named",
+    &ScheduleNamedTimerRequest {
+      name: "fast-cron".into(),
+      kind: NamedTimerKind::Cron { expression: "*/2 * * * * *".into(), utc_offset_secs: 0 },
+      policy: ConflictPolicy::Reject,
+      event_name: "cron".into(),
+      payload: Vec::new(),
+    },
+  )
+  .await
+  .unwrap_err();
+  assert!(named_bad.contains("below minimum allowed"), "expected named cron min-interval rejection, got: {named_bad}");
+  // 5-second 6-field cron and 5-field (60s) cron both satisfy min_timer_interval_ms = 5_000.
+  assert!(
+    rpc_call::<_, ScheduleTimerResponse>(
+      &svc,
+      &cron_caller,
+      "schedule_cron",
+      &ScheduleCronRequest { expression: "*/5 * * * * *".into(), utc_offset_secs: 0, event_name: "cron".into(), payload: Vec::new() }
+    )
+    .await
+    .is_ok()
+  );
+  assert!(
+    rpc_call::<_, ScheduleTimerResponse>(
+      &svc,
+      &cron_caller,
+      "schedule_cron",
+      &ScheduleCronRequest { expression: "* * * * *".into(), utc_offset_secs: 0, event_name: "cron".into(), payload: Vec::new() }
+    )
+    .await
+    .is_ok()
+  );
+
+  // 2. Manual trigger & trigger_named are throttled by min_timer_interval_ms.
+  let throttle_limits = WasmResourceLimits { min_timer_interval_ms: 500, ..Default::default() };
+  let throttle_caller = WasmRpcCallerContext::for_plugin(11, Arc::clone(&allowed), &throttle_limits).with_context(root.clone());
+  let anon: ScheduleTimerResponse =
+    rpc_call(&svc, &throttle_caller, "schedule", &ScheduleTimerRequest { delay_ms: 10_000, event_name: "tick".into(), payload: b"a".to_vec(), repeat: true }).await.unwrap();
+  let named: ScheduleTimerResponse = rpc_call(
+    &svc,
+    &throttle_caller,
+    "schedule_named",
+    &ScheduleNamedTimerRequest { name: "manual-job".into(), kind: NamedTimerKind::Interval { delay_ms: 10_000 }, policy: ConflictPolicy::Reject, event_name: "tick".into(), payload: b"n".to_vec() },
+  )
+  .await
+  .unwrap();
+
+  assert!(rpc_call::<_, TriggerTimerResponse>(&svc, &throttle_caller, "trigger", &TimerIdRequest { timer_id: anon.timer_id }).await.unwrap().triggered);
+  let err_imm = rpc_call::<_, TriggerTimerResponse>(&svc, &throttle_caller, "trigger", &TimerIdRequest { timer_id: anon.timer_id }).await.unwrap_err();
+  assert!(err_imm.contains("throttled"), "expected immediate trigger throttle, got: {err_imm}");
+  tokio::time::advance(Duration::from_millis(499)).await;
+  let err_early = rpc_call::<_, TriggerTimerResponse>(&svc, &throttle_caller, "trigger", &TimerIdRequest { timer_id: anon.timer_id }).await.unwrap_err();
+  assert!(err_early.contains("throttled"), "expected early trigger throttle, got: {err_early}");
+  tokio::time::advance(Duration::from_millis(1)).await;
+  assert!(rpc_call::<_, TriggerTimerResponse>(&svc, &throttle_caller, "trigger", &TimerIdRequest { timer_id: anon.timer_id }).await.unwrap().triggered);
+
+  // trigger_named and by-ID trigger share the same per-timer throttle window.
+  assert!(rpc_call::<_, TriggerTimerResponse>(&svc, &throttle_caller, "trigger_named", &NamedTimerRequest { name: "manual-job".into() }).await.unwrap().triggered);
+  let err_named = rpc_call::<_, TriggerTimerResponse>(&svc, &throttle_caller, "trigger_named", &NamedTimerRequest { name: "manual-job".into() }).await.unwrap_err();
+  assert!(err_named.contains("throttled"), "expected trigger_named throttle, got: {err_named}");
+  let err_cross = rpc_call::<_, TriggerTimerResponse>(&svc, &throttle_caller, "trigger", &TimerIdRequest { timer_id: named.timer_id }).await.unwrap_err();
+  assert!(err_cross.contains("throttled"), "expected cross trigger throttle, got: {err_cross}");
+  tokio::time::advance(Duration::from_millis(500)).await;
+  assert!(rpc_call::<_, TriggerTimerResponse>(&svc, &throttle_caller, "trigger_named", &NamedTimerRequest { name: "manual-job".into() }).await.unwrap().triggered);
+
+  // 3. Direct max_event_hops = 0 rejects timer scheduling immediately.
+  let zero_hop_limits = WasmResourceLimits { max_event_hops: 0, ..Default::default() };
+  let zero_hop_caller = WasmRpcCallerContext::for_plugin(12, Arc::clone(&allowed), &zero_hop_limits).with_context(root.clone());
+  let err_zero =
+    rpc_call::<_, ScheduleTimerResponse>(&svc, &zero_hop_caller, "schedule", &ScheduleTimerRequest { delay_ms: 50, event_name: "tick".into(), payload: Vec::new(), repeat: false }).await.unwrap_err();
+  assert!(err_zero.contains("event hop limit exceeded"), "expected hop limit error, got: {err_zero}");
+
+  // 4. End-to-end WASM plugin timer-to-event-to-timer loop is halted by max_event_hops = 2.
+  let loop_ctx = Context::new();
+  loop_ctx.provide_named(SERVICE_TIMER, Arc::new(timer_rpc_service(loop_ctx.clone()))).unwrap();
+  let deliveries = Arc::new(AtomicUsize::new(0));
+  let hop_rejected = Arc::new(Notify::new());
+  let del_c = Arc::clone(&deliveries);
+  let del_notify = Arc::new(Notify::new());
+  let del_n = Arc::clone(&del_notify);
+  loop_ctx
+    .provide_named(
+      "recorder",
+      Arc::new(WasmRpcService::new_sync("recorder", move |_, _| {
+        del_c.fetch_add(1, Ordering::SeqCst);
+        del_n.notify_waiters();
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+  let hop_rej_c = Arc::clone(&hop_rejected);
+  let loop_loader = WasmPluginLoader::new(WasmResourceLimits { max_event_hops: 2, min_timer_interval_ms: 10, ..Default::default() })
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_allowed_events(["timer:loop"])
+    .with_log_sink(Arc::new(move |_plugin, level, msg| {
+      if level == WasmLogLevel::Warn && msg.contains("event hop limit exceeded") {
+        hop_rej_c.notify_waiters();
+      }
+    }));
+  let sched_bytes = encode_postcard(&ScheduleTimerRequest { delay_ms: 20, event_name: "timer:loop".into(), payload: b"x".to_vec(), repeat: false }).unwrap();
+  let loop_wasm = common::build_timer_loop_plugin_wasm("timer:loop", "recorder", &sched_bytes);
+  let comp = loop_loader.load_bytes("timer-loop", loop_wasm, ComponentOptions::new().with_inject(Inject::from([SERVICE_TIMER, "recorder"]))).await.unwrap();
+  let fiber = loop_ctx.use_component(comp).unwrap();
+  fiber.await_active().await.unwrap();
+
+  let rejected_fut = hop_rejected.notified();
+  tokio::pin!(rejected_fut);
+  rejected_fut.as_mut().enable();
+
+  // Hop 1 fires at +20ms -> schedules Hop 2; Hop 2 fires at +40ms -> attempts Hop 3 -> rejected!
+  tokio::time::advance(Duration::from_millis(20)).await;
+  common::wait_until(&del_notify, Duration::from_secs(2), "hop 1 delivery", || deliveries.load(Ordering::SeqCst) >= 1).await;
+  tokio::time::advance(Duration::from_millis(20)).await;
+  common::wait_until(&del_notify, Duration::from_secs(2), "hop 2 delivery", || deliveries.load(Ordering::SeqCst) >= 2).await;
+  tokio::time::timeout(Duration::from_secs(2), rejected_fut).await.expect("timer hop limit warning on hop 3 attempt");
+
+  // Advancing further must NOT produce any additional deliveries.
+  tokio::time::advance(Duration::from_millis(200)).await;
+  tokio::task::yield_now().await;
+  assert_eq!(deliveries.load(Ordering::SeqCst), 2);
+
+  fiber.dispose().await.unwrap();
+  loop_ctx.fiber().dispose().await.unwrap();
+  root.fiber().dispose().await.unwrap();
+}
+
 #[cfg(feature = "bridge-http")]
 #[tokio::test]
 async fn outbound_http_stream_download_cap_and_close_race() {

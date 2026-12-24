@@ -433,6 +433,31 @@ pub fn build_event_bounce_plugin_wasm(topic: &str, recorder_service: &str) -> Ve
   compile_plugin("build_event_bounce_plugin_wasm", PluginSpec { pages: 2, host_call: true, host_emit: true, host_sub: true, defs: &defs, apply: &apply, on_event: &on_event, ..Default::default() })
 }
 
+pub fn build_timer_loop_plugin_wasm(topic: &str, recorder_service: &str, schedule_payload: &[u8]) -> Vec<u8> {
+  let defs = format!(
+    r#"(data (i32.const 64) "{}") (data (i32.const 128) "{}") (data (i32.const 192) "bounce") (data (i32.const 208) "timer") (data (i32.const 224) "schedule") (data (i32.const 512) "{}")"#,
+    escape_wat_bytes(topic.as_bytes()),
+    escape_wat_bytes(recorder_service.as_bytes()),
+    escape_wat_bytes(schedule_payload)
+  );
+  let apply = format!(
+    "(call $host_sub (i32.const 64) (i32.const {}) (i32.const 256)) \
+     (call $host_call (i32.const 208) (i32.const 5) (i32.const 224) (i32.const 8) (i32.const 512) (i32.const {}) (i32.const 384)) {OK_UNIT_WAT}",
+    topic.len(),
+    schedule_payload.len()
+  );
+  let on_event = format!(
+    "(call $host_call (i32.const 128) (i32.const {}) (i32.const 192) (i32.const 6) (local.get $payload_ptr) (local.get $payload_len) (i32.const 384)) \
+     (call $host_call (i32.const 208) (i32.const 5) (i32.const 224) (i32.const 8) (i32.const 512) (i32.const {}) (i32.const 416)) \
+     (if (i32.ne (i32.load8_u (i32.const 416)) (i32.const 0)) (then \
+       (call $host_log (i32.const 3) (i32.load (i32.const 420)) (i32.load (i32.const 424))) \
+     )) {OK_UNIT_WAT}",
+    recorder_service.len(),
+    schedule_payload.len()
+  );
+  compile_plugin("build_timer_loop_plugin_wasm", PluginSpec { pages: 2, host_log: true, host_call: true, host_sub: true, defs: &defs, apply: &apply, on_event: &on_event, ..Default::default() })
+}
+
 pub fn build_subscribed_conditional_trap_plugin_wasm(topic: &str, recorder_service: &str) -> Vec<u8> {
   let defs = format!(r#"(data (i32.const 64) "{}") (data (i32.const 192) "{}") (data (i32.const 320) "record")"#, escape_wat_bytes(topic.as_bytes()), escape_wat_bytes(recorder_service.as_bytes()));
   let apply = format!("(call $host_sub (i32.const 64) (i32.const {}) (i32.const 256)) (i32.const 256)", topic.len());

@@ -1,5 +1,6 @@
 //! Structured logger RPC client (`service = "logger"`).
 
+use core::cell::Cell;
 use serde::ser::SerializeSeq;
 
 use super::*;
@@ -12,11 +13,35 @@ fn log_borrowed<F: Serialize + ?Sized>(level: LogLevel, target: &str, message: &
   rpc_raw(SERVICE_LOGGER, "log", &(level, target, message, fields)).map(|_| ())
 }
 
-struct CombinedFields<'a, K, V>(&'a [(String, String)], &'a [(K, V)]);
-impl<K: AsRef<str>, V: AsRef<str>> Serialize for CombinedFields<'_, K, V> {
+struct CombinedFieldsIter<'a, I> {
+  defaults: &'a [(String, String)],
+  extra_len: usize,
+  extra: Cell<Option<I>>,
+}
+
+impl<I, K, V> Serialize for CombinedFieldsIter<'_, I>
+where
+  I: Iterator<Item = (K, V)>,
+  K: AsRef<str>,
+  V: AsRef<str>,
+{
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    let mut seq = serializer.serialize_seq(Some(self.0.len() + self.1.len()))?;
-    self.0.iter().map(|(k, v)| (k.as_str(), v.as_str())).chain(self.1.iter().map(|(k, v)| (k.as_ref(), v.as_ref()))).try_for_each(|e| seq.serialize_element(&e))?;
+    let iter = self.extra.take().ok_or_else(|| serde::ser::Error::custom("fields iterator already consumed"))?;
+    let mut seq = serializer.serialize_seq(Some(self.defaults.len() + self.extra_len))?;
+    for (k, v) in self.defaults {
+      seq.serialize_element(&(k.as_str(), v.as_str()))?;
+    }
+    let mut count = 0usize;
+    for (k, v) in iter {
+      count += 1;
+      if count > self.extra_len {
+        return Err(serde::ser::Error::custom("fields iterator exceeded size_hint"));
+      }
+      seq.serialize_element(&(k.as_ref(), v.as_ref()))?;
+    }
+    if count != self.extra_len {
+      return Err(serde::ser::Error::custom("fields iterator shorter than size_hint"));
+    }
     seq.end()
   }
 }
@@ -71,8 +96,15 @@ impl Logger {
     log_borrowed(level, &self.target, message.as_ref(), self.fields.as_slice())
   }
   pub fn log_with_fields<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(&self, level: LogLevel, message: impl AsRef<str>, fields: I) -> Result<(), String> {
-    let extra: Vec<(K, V)> = fields.into_iter().collect();
-    log_borrowed(level, &self.target, message.as_ref(), &CombinedFields(&self.fields, &extra))
+    let iter = fields.into_iter();
+    match iter.size_hint() {
+      (lo, Some(hi)) if lo == hi => log_borrowed(level, &self.target, message.as_ref(), &CombinedFieldsIter { defaults: &self.fields, extra_len: lo, extra: Cell::new(Some(iter)) }),
+      _ => {
+        let extra: Vec<(K, V)> = iter.collect();
+        let extra_len = extra.len();
+        log_borrowed(level, &self.target, message.as_ref(), &CombinedFieldsIter { defaults: &self.fields, extra_len, extra: Cell::new(Some(extra.into_iter())) })
+      }
+    }
   }
   logger_methods! { error / error_with => Error; warn / warn_with => Warn; info / info_with => Info; debug / debug_with => Debug; trace / trace_with => Trace; }
 }

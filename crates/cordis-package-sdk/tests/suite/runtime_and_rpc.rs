@@ -1263,3 +1263,71 @@ fn event_and_callback_reentrancy_and_host_handler_panic_safety() {
   );
   assert_unsupported(call_raw("svc", "op", b""));
 }
+
+#[test]
+fn reentrant_encoding_pool_structured_logging_and_dispatch_semantics() {
+  use cordis_package_sdk::services::logger::LogEntry;
+  use cordis_package_sdk::services::timer::{ScheduleTimerRequest, ScheduleTimerResponse};
+
+  let _guard = ResetGuard::new();
+
+  // 1. Nested/reentrant typed RPC encoding preserves all layers cleanly via the scratch buffer pool.
+  let seen_logs = Arc::new(Mutex::new(Vec::<LogEntry>::new()));
+  let seen_logs_c = Arc::clone(&seen_logs);
+  let seen_timers = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+  let seen_timers_c = Arc::clone(&seen_timers);
+  with_host_call_handler(
+    move |svc, method, payload| match (svc, method) {
+      (SERVICE_TIMER, "schedule") => {
+        let req: ScheduleTimerRequest = decode(payload).map_err(|e| e.to_string())?;
+        let inner_msg: String = decode(&req.payload).map_err(|e| e.to_string())?;
+        seen_timers_c.lock().unwrap().push((req.event_name.clone(), inner_msg));
+        encode(&ScheduleTimerResponse { timer_id: 1 }).map_err(|e| e.to_string())
+      }
+      (SERVICE_LOGGER, "log") => {
+        let entry: LogEntry = decode(payload).map_err(|e| e.to_string())?;
+        seen_logs_c.lock().unwrap().push(entry);
+        encode(&()).map_err(|e| e.to_string())
+      }
+      _ => Err(format!("unexpected call {svc}.{method}")),
+    },
+    || {
+      // Trigger nested with_encoded (outer encodes payload, inner encodes ScheduleTimerRequest).
+      for i in 0..8u32 {
+        assert_eq!(rpc::timer::after_typed(25, "t.nested", &format!("msg-{i}")).unwrap(), 1);
+      }
+
+      // 2. Structured logging: exact-size iterator (no Vec) and non-exact Filter iterator both match LogEntry wire format.
+      let logger = Logger::new("auth").with_field("env", "prod");
+      logger.info_with("exact-fields", [("req", "r1"), ("user", "alice")]).unwrap();
+      let filtered = [("a", "1"), ("skip", "x"), ("b", "2")].into_iter().filter(|(k, _)| *k != "skip");
+      logger.warn_with("filtered-fields", filtered).unwrap();
+      logger.debug_with("empty-fields", core::iter::empty::<(&str, &str)>()).unwrap();
+    },
+  );
+  assert_eq!(seen_timers.lock().unwrap().len(), 8);
+  assert_eq!(seen_timers.lock().unwrap()[7], ("t.nested".into(), "msg-7".into()));
+  let logs = seen_logs.lock().unwrap();
+  assert_eq!(logs.len(), 3);
+  assert_eq!(logs[0], LogEntry::info("auth", "exact-fields").field("env", "prod").field("req", "r1").field("user", "alice"));
+  assert_eq!(logs[1], LogEntry::warn("auth", "filtered-fields").field("env", "prod").field("a", "1").field("b", "2"));
+  assert_eq!(logs[2], LogEntry::debug("auth", "empty-fields").field("env", "prod"));
+
+  // 3. Reentrant dispatch: same-callback reentrancy returns clean error and preserves callback;
+  //    self-replace followed by immediate reentrant call dispatches to the replacement cleanly.
+  register_callback::<u32, u32, _>(SERVICE_SERVER, "reenter_err", |n| {
+    if n == 0 {
+      let err = dispatch_typed::<u32, u32>(SERVICE_SERVER, "reenter_err", &1).unwrap_err();
+      assert!(err.contains("reentrant"), "expected reentrant error, got: {err}");
+    }
+    Ok(n + 1)
+  });
+  assert_eq!(dispatch_typed::<u32, u32>(SERVICE_SERVER, "reenter_err", &0).unwrap(), 1);
+  assert_eq!(dispatch_typed::<u32, u32>(SERVICE_SERVER, "reenter_err", &41).unwrap(), 42);
+
+  register_callback::<u32, u32, _>(SERVICE_SERVER, "replace_and_call", |n| {
+    register_callback::<u32, u32, _>(SERVICE_SERVER, "replace_and_call", |m| Ok(m * 10));
+    dispatch_typed::<u32, u32>(SERVICE_SERVER, "replace_and_call", &(n + 1))
+  });
+  assert_eq!(dispatch_typed::<u32, u32>(SERVICE_SERVER, "replace_and_call", &3).unwrap(), 40);
+}

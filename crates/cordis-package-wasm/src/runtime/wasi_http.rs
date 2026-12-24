@@ -568,7 +568,15 @@ impl OutputStream for BoundedWasiOutputStream {
         let mut g = lock(chan);
         check_body_sink_open(g.finished, g.aborted, g.overflowed)?;
         let (cur, max) = (g.bytes_written, g.max_bytes);
-        g.bytes_written = check_body_sink_advance(cur, bytes.len(), max, &mut g.overflowed)?;
+        match check_body_sink_advance(cur, bytes.len(), max, &mut g.overflowed) {
+          Ok(next) => g.bytes_written = next,
+          Err(err) => {
+            if let Some(tx) = g.tx.take() {
+              let _ = tx.send(Err(HttpError::config_error(format!("HTTP request body exceeds maximum allowed ({max} bytes)"))));
+            }
+            return Err(err);
+          }
+        }
         if !bytes.is_empty()
           && let Some(ref tx) = g.tx
           && tx.send(Ok(bytes)).is_err()
@@ -805,6 +813,8 @@ fn map_http_error(err: &HttpError) -> ErrorCode {
     ErrorCode::TlsProtocolError
   } else if lower.contains("redirect") {
     ErrorCode::LoopDetected
+  } else if lower.contains("request body") && lower.contains("exceed") {
+    ErrorCode::HttpRequestBodySize(None)
   } else if lower.contains("max_body_bytes") || (lower.contains("body") && lower.contains("exceed")) {
     ErrorCode::HttpResponseBodySize(None)
   } else if lower.contains("dropped before finish") {
@@ -1237,7 +1247,11 @@ impl wasi::http::types::HostOutgoingBody for WasmStoreState {
       OutgoingBodySink::Request(chan) => {
         let mut g = lock(chan);
         g.finished = true;
-        g.tx.take();
+        if let Some(tx) = g.tx.take()
+          && g.overflowed
+        {
+          let _ = tx.send(Err(HttpError::config_error(format!("HTTP request body exceeds maximum allowed ({} bytes)", g.max_bytes))));
+        }
         if g.overflowed {
           return Ok(Err(ErrorCode::HttpRequestBodySize(Some(g.max_bytes as u64))));
         }
@@ -1321,6 +1335,9 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
       return Ok(Err(ErrorCode::HttpRequestUriInvalid));
     };
     let path_and_query = req.path_with_query.as_deref().unwrap_or("/");
+    if !path_and_query.starts_with('/') {
+      return Ok(Err(ErrorCode::HttpRequestUriInvalid));
+    }
     let url_str = format!("{scheme_str}://{authority}{path_and_query}");
     let Ok(parsed) = Url::parse(&url_str) else {
       return Ok(Err(ErrorCode::HttpRequestUriInvalid));
