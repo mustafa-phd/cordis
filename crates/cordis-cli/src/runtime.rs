@@ -36,20 +36,18 @@ pub mod config {
   use serde::ser::{SerializeMap, SerializeSeq, Serializer};
   use serde::{Deserialize, Serialize};
   use std::fmt;
-  pub const DEFAULT_IGNORED_WATCH_DIRS: &[&str] =
-    &["target", ".git", ".hg", ".svn", "dist", "build", "out", "gen", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ruff_cache"];
   pub const EXIT_CODE_RELOAD: i32 = 51;
   pub const EXIT_CODE_FATAL: i32 = 52;
   pub const DEFAULT_CONFIG_PATH: &str = "./cordis.yml";
-  pub const DEFAULT_WASM_BUILD_TARGET: &str = "wasm32-wasip2";
   pub const DEFAULT_DEV_DEBOUNCE_MS: u64 = 150;
   pub const DEFAULT_DEV_HMR_PORT: u16 = 0;
-  pub const SUPPORTED_WIT_WORLDS: &[&str] = &["plugin"];
   pub const DEFAULT_SECRET_KEY_PATH: &str = "./cordis.ml-dsa-65.sk";
   pub const DEFAULT_PUBLIC_KEY_PATH: &str = "./cordis.ml-dsa-65.pk";
   #[cfg(not(target_arch = "wasm32"))]
   pub use crate::runtime::decl_support::build_types::validate_secret_key_permissions;
-  pub use crate::runtime::decl_support::build_types::{BuildRunOptions, PluginBuildConfig, PluginPolicyError, PluginToolchain, validate_wasm_plugin_path, validate_wit_world};
+  pub use crate::runtime::decl_support::build_types::{
+    BuildRunOptions, DEFAULT_IGNORED_WATCH_DIRS, DEFAULT_WASM_BUILD_TARGET, PluginBuildConfig, PluginPolicyError, PluginToolchain, SUPPORTED_WIT_WORLDS, validate_wasm_plugin_path, validate_wit_world,
+  };
   pub(super) use crate::runtime::decl_support::decl::{extract_config, normalize_key, walk_config_objects};
   pub use crate::runtime::decl_support::decl::{load_confined_sidecar_manifest, load_wasm_manifest_file};
   pub use cordis_fs::env::{DEFAULT_ENV_PREFIX, EnvLoadOptions};
@@ -1841,14 +1839,9 @@ pub mod include {
     }
   }
 
-  fn cerr(m: impl std::fmt::Display) -> CoreError {
-    CoreError::custom(m.to_string())
-  }
+  use crate::runtime::decl_support::decl::{cerr, decl_name};
   fn is_decl_disabled(d: &ConfigValue) -> bool {
     matches!(d.get("disabled"), Some(ConfigValue::Bool(true)))
-  }
-  fn decl_name(d: &ConfigValue) -> String {
-    d.get("name").and_then(ConfigValue::as_str).unwrap_or_default().to_owned()
   }
   fn extract_group_items_slice(d: &ConfigValue) -> &[ConfigValue] {
     d.get("config").and_then(ConfigValue::as_array).unwrap_or(&[])
@@ -2426,7 +2419,7 @@ pub mod include {
         }),
       };
       if config.watch {
-        include.setup_watch()?;
+        include.setup_watch().await?;
       }
       #[cfg(not(target_arch = "wasm32"))]
       let init_res = if let Some(pre) = preloaded { include.apply_preloaded(pre).await } else { include.read_or_initial(config.initial).await };
@@ -2484,12 +2477,12 @@ pub mod include {
       }
     }
 
-    fn setup_watch(&self) -> Result<(), IncludeError> {
+    async fn setup_watch(&self) -> Result<(), IncludeError> {
       let st = &self.state;
       let names: HashSet<String> = self.watched_urls().into_iter().filter_map(|u| u.path().rsplit('/').next().filter(|s| !s.is_empty()).map(str::to_owned)).collect();
       let dir = st.url.join("./").unwrap_or_else(|_| st.url.clone());
       let filter = WatchFilter::Predicate(Arc::new(move |rel, d| !d && names.contains(rel)));
-      let watcher = st.fs.watch_with(PathInput::from(dir), WatchOptions { filter: Some(filter), debounce_ms: Some(25) })?;
+      let watcher = st.fs.watch_async_with(PathInput::from(dir), WatchOptions { filter: Some(filter), debounce_ms: Some(25) }).await?;
       let weak = Arc::downgrade(&self.state);
       let unsub = watcher.on_event(move |_| {
         if let Some(s) = weak.upgrade() {
@@ -3176,7 +3169,7 @@ pub mod diagnostics {
             continue;
           }
         };
-        let req = crate::builder::preset_required_binaries(tc, &src);
+        let req = crate::builder::preset_required_binaries(tc);
         let missing: Vec<&str> = req.iter().filter(|p| find_executable(p, &src, penv).is_none()).map(String::as_str).collect();
         if !missing.is_empty() {
           checks.push(dcheck(&name, Fail, format!("toolchain={tc} missing required tool(s): {}", missing.join(", "))));
@@ -3535,7 +3528,7 @@ pub mod diagnostics {
     #[cfg(not(target_arch = "wasm32"))]
     mod native_integrity {
       use super::load_trust_store_from_paths;
-      use crate::cli::env::io::{MAX_CONFIG_FILE_BYTES, read_bounded_bytes};
+      use crate::cli::env::io::{MAX_CONFIG_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, read_bounded_bytes};
       use crate::cli::{KeygenOptions, ManifestAction, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions};
       use crate::runtime::config::load_wasm_manifest_file;
       use crate::runtime::decl_support::build_types::{self as bt, MAX_WASM_FILE_BYTES, SECRET_KEY_FILE_VERSION, SecretKeyFileEnvelope};
@@ -3545,9 +3538,7 @@ pub mod diagnostics {
       use cordis_spec::SchemaType;
       use std::fmt;
       use std::path::{Path, PathBuf};
-
-      const MAX_LEDGER_BYTES: usize = 16 * 1024 * 1024;
-      const MAX_SIG_BYTES: usize = 256 * 1024;
+      use std::time::{SystemTime, UNIX_EPOCH};
 
       pub_structs! {
         #[derive(Debug, Clone)] pub struct KeygenOutput { secret_key_path: PathBuf, public_key_path: PathBuf, key_id: Blake3Hash }
@@ -3606,7 +3597,7 @@ pub mod diagnostics {
       pub fn run_sign_ledger(o: &SignLedgerOptions) -> Result<SignLedgerOutput, String> {
         let (lp, sk_path) = (PathBuf::from(&o.ledger_path), Path::new(&o.secret_key_path));
         bt::validate_secret_key_permissions(sk_path)?;
-        let raw = read_bounded_bytes(&lp, MAX_LEDGER_BYTES).map_err(|e| format!("read ledger: {e}"))?;
+        let raw = read_bounded_bytes(&lp, MAX_LEDGER_FILE_BYTES).map_err(|e| format!("read ledger: {e}"))?;
         let ledger = IntegrityLedger::from_postcard_verified(&raw).map_err(|e| format!("invalid ledger: {e}"))?;
         let cp = ledger.sign_checkpoint(&bt::load_secret_key(sk_path)?).map_err(|e| format!("sign checkpoint: {e}"))?;
         let sp = o.out_path.as_deref().map_or_else(|| PathBuf::from(format!("{}.sig", lp.display())), PathBuf::from);
@@ -3615,7 +3606,7 @@ pub mod diagnostics {
       }
       pub fn run_verify_ledger(o: &VerifyLedgerOptions) -> Result<VerifyLedgerOutput, String> {
         let lp = PathBuf::from(&o.ledger_path);
-        let raw = read_bounded_bytes(&lp, MAX_LEDGER_BYTES).map_err(|e| format!("read ledger: {e}"))?;
+        let raw = read_bounded_bytes(&lp, MAX_LEDGER_FILE_BYTES).map_err(|e| format!("read ledger: {e}"))?;
         let ledger = IntegrityLedger::from_postcard_verified(&raw).map_err(|e| format!("invalid ledger: {e}"))?;
         let (entry_count, head_hash) = (ledger.total_count(), ledger.head());
         if o.sig_path.is_none() && o.trust_keys.is_empty() {
@@ -3625,10 +3616,13 @@ pub mod diagnostics {
           return Err("missing required `--trust-key <path>` to verify ledger checkpoint".to_owned());
         }
         let sp = o.sig_path.as_deref().map_or_else(|| LedgerCheckpoint::sidecar_path_for(&lp), PathBuf::from);
-        let cp = LedgerCheckpoint::from_postcard(&read_bounded_bytes(&sp, MAX_SIG_BYTES).map_err(|e| format!("read checkpoint: {e}"))?).map_err(|e| format!("invalid checkpoint: {e}"))?;
+        let cp = LedgerCheckpoint::from_postcard(&read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES).map_err(|e| format!("read checkpoint: {e}"))?).map_err(|e| format!("invalid checkpoint: {e}"))?;
         let store = load_trust_store_from_paths(&o.trust_keys, None)?;
-        let pk = store.get(&cp.key_id).ok_or_else(|| format!("verify checkpoint failed: untrusted signer key {}", cp.key_id.to_hex()))?;
-        ledger.verify_checkpoint(&cp, pk).map_err(|e| format!("verify checkpoint failed: {e}"))?;
+        let now_unix_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "system clock precedes UNIX epoch".to_owned())?.as_secs();
+        ledger.verify_checkpoint_with_trust_store_at(&cp, &store, now_unix_secs).map_err(|e| match e {
+          cordis_integrity::IntegrityError::UntrustedKey(id) => format!("checkpoint signed by untrusted key {id}"),
+          other => format!("verify checkpoint failed: {other}"),
+        })?;
         Ok(VerifyLedgerOutput { ledger_path: lp, signature_path: Some(sp), entry_count, head_hash, signer_key_id: Some(cp.key_id) })
       }
       pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String> {
@@ -3638,7 +3632,7 @@ pub mod diagnostics {
         let wp = PathBuf::from(&o.wasm_path);
         let bytes = read_valid_wasm(&wp)?;
         let sp = o.sig_path.as_deref().map_or_else(|| wasm_signature_sidecar_path(&wp), PathBuf::from);
-        let env = decode_wasm_envelope(&read_bounded_bytes(&sp, MAX_SIG_BYTES).map_err(|e| format!("read sig: {e}"))?).map_err(|e| format!("invalid sig: {e}"))?;
+        let env = decode_wasm_envelope(&read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES).map_err(|e| format!("read sig: {e}"))?).map_err(|e| format!("invalid sig: {e}"))?;
         let store = load_trust_store_from_paths(&o.trust_keys, None)?;
         verify_wasm_envelope(&store, &bytes, &env, o.plugin_name.as_deref(), None).map_err(|e| format!("verify failed: {e}"))?;
         Ok(VerifyWasmOutput { wasm_path: wp, signature_path: sp, digest: env.body.artifact_digest, signer_key_id: env.key_id, plugin_name: env.body.plugin_name })
@@ -3963,11 +3957,27 @@ pub mod worker {
         }
       }
 
-      struct SocketDirGuard(PathBuf);
+      struct SocketDirGuard(Option<PathBuf>);
+
+      impl SocketDirGuard {
+        fn path(&self) -> &Path {
+          self.0.as_deref().unwrap_or_else(|| Path::new(""))
+        }
+        async fn cleanup_async(mut self) {
+          if let Some(dir) = self.0.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+              let _ = std::fs::remove_dir_all(&dir);
+            })
+            .await;
+          }
+        }
+      }
 
       impl Drop for SocketDirGuard {
         fn drop(&mut self) {
-          let _ = std::fs::remove_dir_all(&self.0);
+          if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(&dir);
+          }
         }
       }
 
@@ -4044,15 +4054,37 @@ pub mod worker {
 
         pub async fn run(self) -> Result<SupervisorOutcome, IpcError> {
           let mut signals = ShutdownSignals::new()?;
-          let sock_dir_guard = SocketDirGuard(create_private_socket_dir()?);
-          #[cfg(unix)]
-          let expected_uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&sock_dir_guard.0)?);
-          let sock_path = sock_dir_guard.0.join("worker.sock");
+          let (sock_dir, expected_uid) = tokio::task::spawn_blocking(|| -> std::io::Result<(PathBuf, u32)> {
+            let dir = create_private_socket_dir()?;
+            #[cfg(unix)]
+            let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir)?);
+            #[cfg(not(unix))]
+            let uid = 0u32;
+            Ok((dir, uid))
+          })
+          .await
+          .map_err(|e| IpcError::Io(std::io::Error::other(format!("socket dir task failed: {e}"))))??;
+          let sock_dir_guard = SocketDirGuard(Some(sock_dir));
+          #[cfg(not(unix))]
+          let _ = expected_uid;
+          let sock_path = sock_dir_guard.path().join("worker.sock");
           let mut policy = SupervisorPolicy::new(self.config.daemon.clone());
           let mut shared = SharedState { start_time_ms: now_epoch_ms(), entries: Default::default() };
           let mut restarts = 0usize;
           let outcome = loop {
-            let listener = bind_unix_listener(&sock_path)?;
+            let rm_path = sock_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+              let _ = std::fs::remove_file(&rm_path);
+            })
+            .await;
+            let listener = UnixListener::bind(&sock_path)?;
+            #[cfg(unix)]
+            {
+              let perm_path = sock_path.clone();
+              tokio::task::spawn_blocking(move || std::fs::set_permissions(&perm_path, std::os::unix::fs::PermissionsExt::from_mode(0o600)))
+                .await
+                .map_err(|e| IpcError::Io(std::io::Error::other(format!("socket chmod task failed: {e}"))))??;
+            }
             let mut cmd = Command::new(&self.launch_spec.program);
             cmd.args(&self.launch_spec.pre_args).arg(WORKER_IPC_FLAG).arg(&sock_path).stdin(Stdio::null());
             for (k, v) in &self.launch_spec.extra_env {
@@ -4177,7 +4209,7 @@ pub mod worker {
               }
             }
           };
-          drop(sock_dir_guard);
+          sock_dir_guard.cleanup_async().await;
           Ok(outcome)
         }
       }
@@ -4926,7 +4958,7 @@ pub mod worker {
             let (paths, by_dir) = tokio::task::spawn_blocking(move || collect_confined_env_watch_targets(&cfg_dir_b, &env_opts_b, &penv_b, &logger_b))
               .await
               .map_err(|e| StartupError::boot(format!("env watch target scan failed: {e}")))?;
-            let (watches, rx) = arm_env_watchers(&fs, by_dir);
+            let (watches, rx) = arm_env_watchers(&fs, by_dir).await;
             (paths, EnvWatchGuard(watches), rx)
           } else {
             (Vec::new(), EnvWatchGuard(Vec::new()), None)
@@ -5039,7 +5071,7 @@ pub mod worker {
         struct EnvWatchCtx { cfg_str: String, env_opts: EnvLoadOptions, penv: Arc<BTreeMap<String, String>>, include: Include, live_env: LiveEnvMap, env_reload: EnvReloadRegistry, logger: Logger }
       }
 
-      fn arm_env_watchers(fs: &Fs, by_dir: HashMap<PathBuf, HashSet<String>>) -> (Vec<EnvWatchHandle>, Option<mpsc::Receiver<()>>) {
+      async fn arm_env_watchers(fs: &Fs, by_dir: HashMap<PathBuf, HashSet<String>>) -> (Vec<EnvWatchHandle>, Option<mpsc::Receiver<()>>) {
         if by_dir.is_empty() {
           return (Vec::new(), None);
         }
@@ -5047,7 +5079,7 @@ pub mod worker {
         for (dir, names) in by_dir {
           let Ok(url) = Url::from_directory_path(&dir) else { continue };
           let filter = WatchFilter::Predicate(Arc::new(move |rel, is_dir| !is_dir && names.contains(rel.replace('\\', "/").rsplit('/').next().unwrap_or(rel))));
-          if let Ok(w) = fs.watch_with(url, WatchOptions { debounce_ms: Some(15), filter: Some(filter) }) {
+          if let Ok(w) = fs.watch_async_with(url, WatchOptions { debounce_ms: Some(15), filter: Some(filter) }).await {
             let tx_c = tx.clone();
             let unsub = w.on_change(move |_| {
               let _ = tx_c.try_send(());
@@ -5686,10 +5718,10 @@ pub mod decl_support {
     fn herr(c: &'static str, m: impl std::fmt::Display) -> (&'static str, String) {
       (c, m.to_string())
     }
-    fn decl_name(decl: &ConfigValue) -> String {
+    pub(in crate::runtime) fn decl_name(decl: &ConfigValue) -> String {
       decl.get("name").and_then(ConfigValue::as_str).unwrap_or("").to_owned()
     }
-    fn cerr(m: impl std::fmt::Display) -> CoreError {
+    pub(in crate::runtime) fn cerr(m: impl std::fmt::Display) -> CoreError {
       CoreError::custom(m.to_string())
     }
     fn merr(s: &str, m: impl std::fmt::Display) -> CoreError {

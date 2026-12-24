@@ -133,11 +133,10 @@ pub mod hmr {
     use tokio::task::JoinHandle;
 
     use super::{DEFAULT_IGNORED_WATCH_DIRS, HmrConfig, HmrError, HmrEventEnvelope, ReloadError, ReloadErrorPhase, ReloadEvent, is_css_path, is_forbidden_native_extension, is_wasm_path};
+    use crate::cli::env::io::{MAX_MANIFEST_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES};
     use crate::runtime::worker::debouncer::{WatchDebouncer, run_debounced_channel_loop};
     use cordis_core::now_epoch_ms;
     use cordis_fs::non_empty_parent;
-
-    const MAX_SIG_SIDECAR_BYTES: usize = 256 * 1024;
 
     #[derive(Clone)]
     struct Entry {
@@ -389,9 +388,7 @@ pub mod hmr {
         }
       }
 
-      pub fn watch_dir(&self, fs: &Fs, dir: impl Into<PathInput>) -> Result<Arc<Watcher>, HmrError> {
-        let input = dir.into();
-        let root = fs.resolve(input.clone()).ok().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok()).map(|p| canon(&p));
+      fn watch_dir_options(&self) -> WatchOptions {
         let filter = WatchFilter::Predicate(Arc::new(|rel: &str, is_dir: bool| {
           let norm = rel.replace('\\', "/");
           let t = norm.trim_start_matches("./").trim_start_matches('/');
@@ -415,8 +412,10 @@ pub mod hmr {
         }));
         let debounce_ms = u64::try_from(self.inner.config.debounce.as_millis()).unwrap_or(u64::MAX);
         let fs_debounce_ms = (debounce_ms / 4).clamp(10, 40).min(debounce_ms.max(1));
-        let opts = WatchOptions { filter: Some(filter), debounce_ms: Some(fs_debounce_ms) };
-        let watcher = fs.watch_with(input, opts).map_err(HmrError::Fs)?;
+        WatchOptions { filter: Some(filter), debounce_ms: Some(fs_debounce_ms) }
+      }
+
+      fn finish_watch_dir(&self, watcher: Arc<Watcher>, root: Option<PathBuf>) -> Arc<Watcher> {
         let (tx, overflow) = self.ensure_debounce_sender();
         let weak = Arc::downgrade(&self.inner);
         let unsub = watcher.on_change(move |url| {
@@ -465,7 +464,25 @@ pub mod hmr {
           }
           self.attach_existing_template_caches_to_watcher(&watcher);
         }
-        Ok(watcher)
+        watcher
+      }
+
+      pub fn watch_dir(&self, fs: &Fs, dir: impl Into<PathInput>) -> Result<Arc<Watcher>, HmrError> {
+        let input = dir.into();
+        let root = fs.resolve(input.clone()).ok().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok()).map(|p| canon(&p));
+        let watcher = fs.watch_with(input, self.watch_dir_options()).map_err(HmrError::Fs)?;
+        Ok(self.finish_watch_dir(watcher, root))
+      }
+
+      pub async fn watch_dir_async(&self, fs: &Fs, dir: impl Into<PathInput>) -> Result<Arc<Watcher>, HmrError> {
+        let input = dir.into();
+        let raw_root = fs.resolve(input.clone()).ok().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok());
+        let root = match raw_root {
+          Some(p) => tokio::task::spawn_blocking(move || canon(&p)).await.ok(),
+          None => None,
+        };
+        let watcher = fs.watch_async_with(input, self.watch_dir_options()).await.map_err(HmrError::Fs)?;
+        Ok(self.finish_watch_dir(watcher, root))
       }
 
       #[cfg(feature = "template")]
@@ -815,12 +832,12 @@ pub mod hmr {
     }
 
     fn hash_sidecar(wasm_path: &Path) -> Option<Blake3Hash> {
-      hash_bounded_file(&wasm_signature_sidecar_path(wasm_path), MAX_SIG_SIDECAR_BYTES)
+      hash_bounded_file(&wasm_signature_sidecar_path(wasm_path), MAX_SIGNATURE_FILE_BYTES)
     }
 
     fn hash_manifest_sidecar(wasm_path: &Path) -> Option<Blake3Hash> {
       let sidecar = cordis_package_wasm::find_wasm_sidecar_manifest(wasm_path)?;
-      hash_bounded_file(&sidecar, crate::runtime::decl_support::decl::MAX_MANIFEST_FILE_BYTES)
+      hash_bounded_file(&sidecar, MAX_MANIFEST_FILE_BYTES)
     }
 
     fn sidecar_manifest_wasm_name(file_name: &str) -> Option<String> {
@@ -1270,7 +1287,7 @@ mod build_impl {
     pub struct ResolvedPluginBuild {
       id: String, explicit_id: Option<String>, source_dir: PathBuf, toolchain: PluginToolchain, sign_key_path: Option<PathBuf>,
       watch_ignore: Vec<String>, ignore_dirs: Vec<String>, watch_extensions: Vec<String>, output_path: PathBuf, artifact_path: Option<PathBuf>,
-      command_steps: Vec<Vec<String>>, uses_default_cargo: bool, uses_preset_build: bool, target: String, world: String, release: bool,
+      command_steps: Vec<Vec<String>>, uses_default_cargo: bool, uses_preset_build: bool, target: String, release: bool,
     }
     #[derive(Debug, Clone)] pub struct PluginBuildSuccess { id: String, output_path: PathBuf, bytes: usize, duration_ms: u64, signed: bool }
     #[derive(Debug, Clone, Default)] pub struct BuildSummary { outcomes: Vec<PluginBuildOutcome> }
@@ -1355,15 +1372,15 @@ mod build_impl {
     (!name.is_empty()).then(|| format!("{}.wasm", name.replace('-', "_")))
   }
 
-  pub fn preset_build_steps(tc: PluginToolchain, _dir: &Path, target: &str, _world: &str, release: bool, _output: &Path) -> Vec<Vec<String>> {
+  pub fn preset_build_steps(tc: PluginToolchain, target: &str, release: bool) -> Vec<Vec<String>> {
     match tc {
       PluginToolchain::Auto | PluginToolchain::Rust => vec![argv(&format!("cargo build --target {target}{}", if release { " --release" } else { "" }))],
     }
   }
 
-  pub fn preset_required_binaries(tc: PluginToolchain, dir: &Path) -> Vec<String> {
+  pub fn preset_required_binaries(tc: PluginToolchain) -> Vec<String> {
     let mut bins = Vec::new();
-    for step in preset_build_steps(tc, dir, "wasm32-wasip2", DEFAULT_WIT_WORLD, false, Path::new("out.wasm")) {
+    for step in preset_build_steps(tc, "wasm32-wasip2", false) {
       if let Some(prog) = step.first()
         && !bins.iter().any(|b| b == prog)
       {
@@ -1658,10 +1675,10 @@ mod build_impl {
       .map(|(i, c)| {
         c.validate()?;
         let (source_dir, output_path) = (join(&c.source), join(&c.output));
-        let world = validate_wit_world(c.world.as_deref().or(opts.world.as_deref()).unwrap_or(DEFAULT_WIT_WORLD)).map_err(bmsg)?.to_string();
+        let _ = validate_wit_world(c.world.as_deref().or(opts.world.as_deref()).unwrap_or(DEFAULT_WIT_WORLD)).map_err(bmsg)?;
         let (tc, steps, def_cargo, preset) = if c.build.is_empty() {
           let tc = resolve_plugin_toolchain(c.toolchain, &source_dir)?;
-          let st = preset_build_steps(tc, &source_dir, &opts.target, &world, opts.release, &output_path);
+          let st = preset_build_steps(tc, &opts.target, opts.release);
           (tc, st, matches!(tc, PluginToolchain::Auto | PluginToolchain::Rust), true)
         } else {
           let tc = match c.toolchain {
@@ -1687,7 +1704,6 @@ mod build_impl {
           uses_default_cargo: def_cargo,
           uses_preset_build: preset,
           target: opts.target.clone(),
-          world,
           release: opts.release,
         })
       })
@@ -1971,12 +1987,16 @@ mod build_impl {
     Ok(selected)
   }
 
-  pub async fn run_build(opts: &BuildOptions, env_map: &BTreeMap<String, String>) -> Result<i32> {
-    let (path, env_opts, env_map_owned) = (opts.path.clone(), opts.env.clone(), env_map.clone());
-    let env = tokio::task::spawn_blocking(move || load_cli_env_for_config_with_process_env(&path, &env_opts, &env_map_owned))
+  async fn load_env_async(path: &str, env_opts: &crate::runtime::config::EnvLoadOptions, env_map: &BTreeMap<String, String>) -> Result<CliEnvResult> {
+    let (path, env_opts, env_map) = (path.to_owned(), env_opts.clone(), env_map.clone());
+    tokio::task::spawn_blocking(move || load_cli_env_for_config_with_process_env(&path, &env_opts, &env_map))
       .await
       .map_err(|e| bctx("env load task failed", e))?
-      .map_err(|e| bctx("failed to load .env files", e))?;
+      .map_err(|e| bctx("failed to load .env files", e))
+  }
+
+  pub async fn run_build(opts: &BuildOptions, env_map: &BTreeMap<String, String>) -> Result<i32> {
+    let env = load_env_async(&opts.path, &opts.env, env_map).await?;
     run_build_with_cli_env(opts, &env, opts.env.env_prefix.as_deref(), &opts.config_overrides).await
   }
 
@@ -2022,11 +2042,7 @@ mod build_impl {
   }
 
   pub async fn run_dev_with_shutdown(opts: DevOptions, env_map: &BTreeMap<String, String>, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
-    let (path, env_opts, env_map_owned) = (opts.config.path.clone(), opts.env.clone(), env_map.clone());
-    let env = tokio::task::spawn_blocking(move || load_cli_env_for_config_with_process_env(&path, &env_opts, &env_map_owned))
-      .await
-      .map_err(|e| bctx("env load task failed", e))?
-      .map_err(|e| bctx("failed to load .env files", e))?;
+    let env = load_env_async(&opts.config.path, &opts.env, env_map).await?;
     run_dev_with_shutdown_and_cli_env(opts, &env, shutdown).await
   }
 
@@ -2060,15 +2076,15 @@ mod build_impl {
   }
 
   #[doc(hidden)]
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+  #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
   pub enum DevWatchEvent {
-    Plugin(usize),
+    Plugin(String),
     ConfigReload,
   }
 
   fn plugin_build_eq(a: &ResolvedPluginBuild, b: &ResolvedPluginBuild) -> bool {
-    (&a.id, &a.source_dir, a.toolchain, &a.sign_key_path, &a.watch_ignore, &a.ignore_dirs, &a.watch_extensions, &a.output_path, &a.artifact_path, &a.command_steps, &a.target, &a.world)
-      == (&b.id, &b.source_dir, b.toolchain, &b.sign_key_path, &b.watch_ignore, &b.ignore_dirs, &b.watch_extensions, &b.output_path, &b.artifact_path, &b.command_steps, &b.target, &b.world)
+    (&a.id, &a.source_dir, a.toolchain, &a.sign_key_path, &a.watch_ignore, &a.ignore_dirs, &a.watch_extensions, &a.output_path, &a.artifact_path, &a.command_steps, &a.target, a.release)
+      == (&b.id, &b.source_dir, b.toolchain, &b.sign_key_path, &b.watch_ignore, &b.ignore_dirs, &b.watch_extensions, &b.output_path, &b.artifact_path, &b.command_steps, &b.target, b.release)
   }
 
   fn diff_plugin_specs(prev: &[ResolvedPluginBuild], next: &[ResolvedPluginBuild]) -> (bool, Vec<ResolvedPluginBuild>) {
@@ -2106,20 +2122,22 @@ mod build_impl {
     let canonicals =
       tokio::task::spawn_blocking(move || dirs.into_iter().map(|d| std::fs::canonicalize(&d).ok()).collect::<Vec<_>>()).await.map_err(|e| bctx("canonicalize plugin watch dirs task failed", e))?;
     let mut ws = WatchHandles(Vec::new());
-    for ((idx, sp), canon) in specs.iter().enumerate().zip(canonicals) {
+    for (sp, canon) in specs.iter().zip(canonicals) {
       if let Some(canon) = canon
         && let Ok(url) = Url::from_directory_path(&canon)
-        && let Ok(w) = fs.watch_with(
-          url,
-          WatchOptions {
-            debounce_ms: Some(fs_debounce_ms),
-            filter: Some(try_source_watch_filter(sp.toolchain, sp.watch_extensions.clone(), sp.ignore_dirs.iter().cloned().collect(), &sp.watch_ignore)?),
-          },
-        )
+        && let Ok(w) = fs
+          .watch_async_with(
+            url,
+            WatchOptions {
+              debounce_ms: Some(fs_debounce_ms),
+              filter: Some(try_source_watch_filter(sp.toolchain, sp.watch_extensions.clone(), sp.ignore_dirs.iter().cloned().collect(), &sp.watch_ignore)?),
+            },
+          )
+          .await
       {
-        let (tx_i, ov_i) = (tx.clone(), Arc::clone(overflow));
+        let (tx_i, ov_i, plugin_id) = (tx.clone(), Arc::clone(overflow), sp.id.clone());
         let unsub = w.on_change(move |_| {
-          if let Err(mpsc::error::TrySendError::Full(_)) = tx_i.try_send(DevWatchEvent::Plugin(idx)) {
+          if let Err(mpsc::error::TrySendError::Full(_)) = tx_i.try_send(DevWatchEvent::Plugin(plugin_id.clone())) {
             ov_i.store(true, Ordering::Release);
           }
         });
@@ -2152,13 +2170,15 @@ mod build_impl {
     let canon_dir = tokio::task::spawn_blocking(move || std::fs::canonicalize(&parent).ok()).await.ok().flatten();
     if let Some(canon_dir) = canon_dir
       && let Ok(url) = Url::from_directory_path(&canon_dir)
-      && let Ok(w) = fs.watch_with(
-        url,
-        WatchOptions {
-          debounce_ms: Some(fs_debounce_ms),
-          filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, is_dir: bool| !is_dir && is_matching_config_file(rel, &file_name, &stem)))),
-        },
-      )
+      && let Ok(w) = fs
+        .watch_async_with(
+          url,
+          WatchOptions {
+            debounce_ms: Some(fs_debounce_ms),
+            filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, is_dir: bool| !is_dir && is_matching_config_file(rel, &file_name, &stem)))),
+          },
+        )
+        .await
     {
       let (tx_c, ov_c) = (tx.clone(), Arc::clone(overflow));
       let unsub = w.on_change(move |_| {
@@ -2240,7 +2260,7 @@ mod build_impl {
       let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key.clone(), Some(env_map)).await;
       print_build_summary_with_output(&sum, output);
       if !sum.all_succeeded() {
-        let mut failed: HashSet<usize> = sum.outcomes.iter().enumerate().filter_map(|(i, o)| matches!(o, PluginBuildOutcome::Failed { .. }).then_some(i)).collect();
+        let mut failed: HashSet<String> = sum.outcomes.iter().zip(specs.iter()).filter(|&(o, _)| matches!(o, PluginBuildOutcome::Failed { .. })).map(|(_, sp)| sp.id.clone()).collect();
         eprintln!("cordis dev: initial build failed; watching for source changes before booting runtime...");
         let mut deb = WatchDebouncer::with_limits(win, max_wait, specs.len().max(1));
         while !failed.is_empty() {
@@ -2256,8 +2276,8 @@ mod build_impl {
                 if diff_plugin_specs(&specs, &new_specs).0
                   && let Ok(new_ws) = spawn_plugin_watchers(&fs, &new_specs, fs_debounce_ms, &tx, &overflow).await
                 {
-                  let n = new_specs.len();
-                  (specs, plugin_ws, failed, reloaded_cfg) = (new_specs, new_ws, (0..n).collect(), true);
+                  let next_failed: HashSet<String> = new_specs.iter().map(|sp| sp.id.clone()).collect();
+                  (specs, plugin_ws, failed, reloaded_cfg) = (new_specs, new_ws, next_failed, true);
                 }
                 if specs.is_empty() {
                   break;
@@ -2266,34 +2286,27 @@ mod build_impl {
               Err(e) => eprintln!("cordis dev: failed to reload build specs from {}: {e}", opts.config.path),
             }
           }
-          let mut indices: Vec<usize> = if reloaded_cfg || overflowed {
-            (0..specs.len()).collect()
+          let rebuild: Vec<ResolvedPluginBuild> = if reloaded_cfg || overflowed {
+            specs.clone()
           } else {
-            let mut v: Vec<usize> = batch
-              .items
-              .into_iter()
-              .filter_map(|ev| match ev {
-                DevWatchEvent::Plugin(i) => Some(i),
-                DevWatchEvent::ConfigReload => None,
-              })
-              .collect();
-            v.extend(failed.iter().copied());
-            v.sort_unstable();
-            v.dedup();
-            v
+            let mut wanted: HashSet<String> = failed.clone();
+            for ev in batch.items {
+              if let DevWatchEvent::Plugin(id) = ev {
+                wanted.insert(id);
+              }
+            }
+            specs.iter().filter(|sp| wanted.contains(&sp.id)).cloned().collect()
           };
-          indices.retain(|&i| i < specs.len());
-          if indices.is_empty() {
+          if rebuild.is_empty() {
             continue;
           }
-          let rebuild: Vec<_> = indices.iter().map(|&i| specs[i].clone()).collect();
           let rsum = build_all_plugins_with_signing_and_env(&rebuild, opts.build.jobs, key.clone(), Some(env_map)).await;
           print_build_summary_with_output(&rsum, output);
-          for (&idx, o) in indices.iter().zip(rsum.outcomes.iter()) {
+          for (sp, o) in rebuild.iter().zip(rsum.outcomes.iter()) {
             if matches!(o, PluginBuildOutcome::Success(_)) {
-              failed.remove(&idx);
+              failed.remove(&sp.id);
             } else {
-              failed.insert(idx);
+              failed.insert(sp.id.clone());
             }
           }
         }
@@ -2320,7 +2333,7 @@ mod build_impl {
       for dir in candidates {
         if !dir.ancestors().any(|a| watched.contains(a))
           && let Ok(url) = Url::from_directory_path(&dir)
-          && let Ok(watcher) = hmr.watch_dir(&fs, url)
+          && let Ok(watcher) = hmr.watch_dir_async(&fs, url).await
         {
           #[cfg(feature = "template")]
           let _ = hmr.attach_child_template_watchers(&watcher, rt.include().children().into_iter().map(|(_, f)| f));
@@ -2406,17 +2419,19 @@ mod build_impl {
           }
           {
             let guard = bg_state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen_ids: HashSet<String> = dirty.iter().map(|d| d.id.clone()).collect();
             let mut push_unique = |sp: &ResolvedPluginBuild| {
-              if !dirty.iter().any(|d| d.id == sp.id) {
+              if seen_ids.insert(sp.id.clone()) {
                 dirty.push(sp.clone());
               }
             };
             if overflowed {
               guard.0.iter().for_each(&mut push_unique);
             } else {
+              let by_id: HashMap<&str, &ResolvedPluginBuild> = guard.0.iter().map(|sp| (sp.id.as_str(), sp)).collect();
               for ev in batch.items {
-                if let DevWatchEvent::Plugin(i) = ev
-                  && let Some(sp) = guard.0.get(i)
+                if let DevWatchEvent::Plugin(ref id) = ev
+                  && let Some(&sp) = by_id.get(id.as_str())
                 {
                   push_unique(sp);
                 }

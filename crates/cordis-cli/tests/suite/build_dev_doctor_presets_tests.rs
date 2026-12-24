@@ -826,13 +826,17 @@ async fn dev_reloads_cordis_yml_build_specs_without_restart() {
 
   let dir = TempDir::new("dev-reload-specs");
   let stub_wasm = dir.path().join("stub.wasm");
-  std::fs::write(&stub_wasm, VALID_COMPONENT_WASM).unwrap();
+  std::fs::write(&stub_wasm, crate::common::build_static_plugin_wasm(b"ok", b"ev")).unwrap();
 
+  let src_a = dir.path().join("plug-a");
   let src_b = dir.path().join("plug-b");
+  std::fs::create_dir_all(&src_a).unwrap();
   std::fs::create_dir_all(&src_b).unwrap();
+  let out_a = dir.path().join("dist/a.wasm");
   let out_b = dir.path().join("dist/b.wasm");
   let cfg_path = dir.path().join("cordis.yml");
-  std::fs::write(&cfg_path, "[]\n").unwrap();
+  let initial_yml = format!("- id: dyn-a\n  name: ./dist/a.wasm\n  source: plug-a\n  build: [sh, -c, \"mkdir -p dist && cp '{}' '{}'\"]\n", stub_wasm.display(), out_a.display());
+  std::fs::write(&cfg_path, &initial_yml).unwrap();
 
   let (tx, rx) = tokio::sync::oneshot::channel::<()>();
   let opts = DevOptions {
@@ -860,13 +864,32 @@ async fn dev_reloads_cordis_yml_build_specs_without_restart() {
     .await
   });
 
-  // Give dev watcher a moment to arm, then edit cordis.yml to add a new plugin build spec.
-  tokio::time::sleep(Duration::from_millis(120)).await;
-  let updated_yml = format!("builds:\n  - id: dyn-b\n    source: plug-b\n    output: dist/b.wasm\n    build: [sh, -c, \"mkdir -p dist && cp '{}' '{}'\"]\n", stub_wasm.display(), out_b.display());
+  // Wait for the initial build artifact (watchers are armed before initial build starts).
+  let initial_built = tokio::time::timeout(Duration::from_secs(5), async {
+    let mut tick = tokio::time::interval(Duration::from_millis(25));
+    loop {
+      tick.tick().await;
+      if out_a.is_file() {
+        return true;
+      }
+    }
+  })
+  .await
+  .unwrap_or(false);
+  assert!(initial_built, "expected initial plugin build {}", out_a.display());
+
+  // Prepend dyn-b before dyn-a in cordis.yml so plugin positions shift, verifying dynamic reload.
+  let updated_yml = format!(
+    "- id: dyn-b\n  name: ./dist/b.wasm\n  source: plug-b\n  build: [sh, -c, \"mkdir -p dist && cp '{}' '{}'\"]\n- id: dyn-a\n  name: ./dist/a.wasm\n  source: plug-a\n  build: [sh, -c, \"mkdir -p dist && cp '{}' '{}'\"]\n",
+    stub_wasm.display(),
+    out_b.display(),
+    stub_wasm.display(),
+    out_a.display(),
+  );
   std::fs::write(&cfg_path, &updated_yml).unwrap();
 
   let built = tokio::time::timeout(Duration::from_secs(5), async {
-    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    let mut tick = tokio::time::interval(Duration::from_millis(25));
     loop {
       tick.tick().await;
       if out_b.is_file() {
