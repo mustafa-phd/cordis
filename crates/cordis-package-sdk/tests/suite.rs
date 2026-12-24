@@ -624,6 +624,141 @@ mod rpc_contract {
     let unclosed_req = HttpRequestStream::from_stream_id(9);
     drop(unclosed_req);
   }
+
+  #[test]
+  fn http_response_stream_eof_marks_closed_and_skips_stream_close_rpc_on_drop() {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    let close_calls = Rc::new(RefCell::new(Vec::<u64>::new()));
+    let chunks = Rc::new(RefCell::new(VecDeque::from([http::HttpStreamReadResponse { chunk: b"hello ".to_vec(), eof: false }, http::HttpStreamReadResponse { chunk: b"world".to_vec(), eof: true }])));
+
+    let close_calls_cb = Rc::clone(&close_calls);
+    let chunks_cb = Rc::clone(&chunks);
+    cordis_package_sdk::runtime::with_host_call_handler(
+      move |service, method, payload| match (service, method) {
+        (SERVICE_HTTP, "stream_read") => {
+          let req: http::HttpStreamReadRequest = decode(payload).map_err(|e| e.to_string())?;
+          assert_eq!(req.stream_id, 42);
+          let resp = chunks_cb.borrow_mut().pop_front().ok_or_else(|| String::from("HTTP stream 42 not found or already closed"))?;
+          encode(&resp).map_err(|e| e.to_string())
+        }
+        (SERVICE_HTTP, "stream_close") => {
+          let req: http::HttpStreamCloseRequest = decode(payload).map_err(|e| e.to_string())?;
+          close_calls_cb.borrow_mut().push(req.stream_id);
+          encode(&http::HttpStreamCloseResponse { closed: true }).map_err(|e| e.to_string())
+        }
+        _ => Err(format!("unexpected RPC {service}.{method}")),
+      },
+      || {
+        let mut stream = HttpResponseStream::from_stream_id(42);
+        assert!(!stream.is_closed());
+
+        let first = stream.read(Some(64)).expect("first chunk");
+        assert_eq!(first.chunk, b"hello ");
+        assert!(!first.eof);
+        assert!(!stream.is_closed());
+
+        let second = stream.read(Some(64)).expect("eof chunk");
+        assert_eq!(second.chunk, b"world");
+        assert!(second.eof);
+        assert!(stream.is_closed());
+
+        assert!(!stream.close().expect("close after EOF is a no-op"));
+        assert!(stream.read(Some(64)).unwrap_err().contains("already closed"));
+        drop(stream);
+      },
+    );
+
+    assert!(close_calls.borrow().is_empty(), "expected zero http.stream_close RPCs after EOF, got {:?}", *close_calls.borrow());
+  }
+
+  #[test]
+  fn http_response_stream_read_all_eof_sends_zero_stream_close_rpcs() {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    let close_calls = Rc::new(RefCell::new(Vec::<u64>::new()));
+    let chunks =
+      Rc::new(RefCell::new(VecDeque::from([http::HttpStreamReadResponse { chunk: b"part-1-".to_vec(), eof: false }, http::HttpStreamReadResponse { chunk: b"part-2".to_vec(), eof: true }])));
+
+    let close_calls_cb = Rc::clone(&close_calls);
+    let chunks_cb = Rc::clone(&chunks);
+    cordis_package_sdk::runtime::with_host_call_handler(
+      move |service, method, payload| match (service, method) {
+        (SERVICE_HTTP, "stream_read") => {
+          let _req: http::HttpStreamReadRequest = decode(payload).map_err(|e| e.to_string())?;
+          let resp = chunks_cb.borrow_mut().pop_front().ok_or_else(|| String::from("HTTP stream 55 not found or already closed"))?;
+          encode(&resp).map_err(|e| e.to_string())
+        }
+        (SERVICE_HTTP, "stream_close") => {
+          let req: http::HttpStreamCloseRequest = decode(payload).map_err(|e| e.to_string())?;
+          close_calls_cb.borrow_mut().push(req.stream_id);
+          encode(&http::HttpStreamCloseResponse { closed: true }).map_err(|e| e.to_string())
+        }
+        _ => Err(format!("unexpected RPC {service}.{method}")),
+      },
+      || {
+        let mut stream = HttpResponseStream::from_stream_id(55);
+        let body = stream.read_all(128).expect("read_all to EOF");
+        assert_eq!(body, b"part-1-part-2");
+        assert!(stream.is_closed());
+        drop(stream);
+      },
+    );
+
+    assert!(close_calls.borrow().is_empty(), "expected zero http.stream_close RPCs after read_all EOF, got {:?}", *close_calls.borrow());
+  }
+
+  #[test]
+  fn http_response_stream_host_closed_error_marks_closed_and_skips_drop_close_while_open_drop_closes() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let close_calls = Rc::new(RefCell::new(Vec::<u64>::new()));
+    let close_calls_cb = Rc::clone(&close_calls);
+
+    cordis_package_sdk::runtime::with_host_call_handler(
+      move |service, method, payload| match (service, method) {
+        (SERVICE_HTTP, "stream_read") => {
+          let req: http::HttpStreamReadRequest = decode(payload).map_err(|e| e.to_string())?;
+          match req.stream_id {
+            70 => Err(String::from("HTTP stream 70 not found or already closed")),
+            71 => Err(String::from("HTTP stream 71 timed out after 5000ms")),
+            _ => encode(&http::HttpStreamReadResponse { chunk: b"open".to_vec(), eof: false }).map_err(|e| e.to_string()),
+          }
+        }
+        (SERVICE_HTTP, "stream_close") => {
+          let req: http::HttpStreamCloseRequest = decode(payload).map_err(|e| e.to_string())?;
+          close_calls_cb.borrow_mut().push(req.stream_id);
+          encode(&http::HttpStreamCloseResponse { closed: true }).map_err(|e| e.to_string())
+        }
+        _ => Err(format!("unexpected RPC {service}.{method}")),
+      },
+      || {
+        let mut closed_by_host = HttpResponseStream::from_stream_id(70);
+        assert!(closed_by_host.read(Some(64)).unwrap_err().contains("already closed"));
+        assert!(closed_by_host.is_closed());
+        drop(closed_by_host);
+
+        let mut timed_out = HttpResponseStream::from_stream_id(71);
+        assert!(timed_out.read(Some(64)).unwrap_err().contains("timed out"));
+        assert!(timed_out.is_closed());
+        drop(timed_out);
+
+        // Control: an open stream dropped before EOF still sends http.stream_close once.
+        let mut still_open = HttpResponseStream::from_stream_id(72);
+        let chunk = still_open.read(Some(64)).expect("non-eof chunk");
+        assert_eq!(chunk.chunk, b"open");
+        assert!(!still_open.is_closed());
+        drop(still_open);
+      },
+    );
+
+    assert_eq!(*close_calls.borrow(), vec![72]);
+  }
 }
 
 #[cfg(all(feature = "runtime", feature = "std"))]

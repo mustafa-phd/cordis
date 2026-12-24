@@ -115,6 +115,11 @@ pub mod http {
     send_request("POST", url.as_ref(), &[("content-type", POSTCARD_CONTENT_TYPE)], &body)
   }
 
+  fn is_host_closed_stream_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("closed") || lower.contains("not found") || lower.contains("timed out") || lower.contains("not in readable download state")
+  }
+
   #[derive(Debug)]
   struct StreamHandle {
     stream_id: u64,
@@ -215,7 +220,21 @@ pub mod http {
 
     /// Reads the next chunk from the response stream.
     pub fn read(&mut self, max_bytes: Option<usize>) -> Result<HttpStreamReadResponse, String> {
-      stream_read(self.handle.ensure_open("response")?, max_bytes)
+      let stream_id = self.handle.ensure_open("response")?;
+      match stream_read(stream_id, max_bytes) {
+        Ok(resp) => {
+          if resp.eof {
+            self.handle.closed = true;
+          }
+          Ok(resp)
+        }
+        Err(err) => {
+          if is_host_closed_stream_error(&err) {
+            self.handle.closed = true;
+          }
+          Err(err)
+        }
+      }
     }
 
     /// Reads all remaining chunks until EOF, closing the stream on completion, error, or overflow.
