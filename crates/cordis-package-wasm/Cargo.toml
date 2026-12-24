@@ -54,7 +54,7 @@ cordis-template = { path = "../cordis-template", optional = true }
 cordis-timer = { path = "../cordis-timer", optional = true }
 futures-util = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"], optional = true }
-url = { workspace = true, features = ["serde"], optional = true }
+url = { workspace = true, optional = true }
 wasmtime = { workspace = true, optional = true }
 wasmtime-wasi = { workspace = true, optional = true }
 

@@ -211,5 +211,14 @@ mod doc_sync {
       assert!(!guide.contains(forbidden), "docs/guide/advanced/rust-wasm-plugins.md contains removed token `{forbidden}`");
       assert!(!readme.contains(forbidden), "crates/cordis-package-wasm/README.md contains removed token `{forbidden}`");
     }
+
+    // 5. wit/wire-format.md documents all chunked fs RPCs and inbound/duplex server streaming RPCs.
+    let wire_format = fs::read_to_string(crate_dir.join("wit/wire-format.md")).expect("read wit/wire-format.md");
+    for rpc in [
+      "read_file_range", "write_stream_open", "write_stream_chunk", "write_stream_finish", "write_stream_abort", "register_inbound_streaming_route", "register_duplex_streaming_route",
+      "request_body_read", "request_body_close",
+    ] {
+      assert!(wire_format.contains(&format!("`{rpc}`")), "wit/wire-format.md must document RPC `{rpc}`");
+    }
   }
 }

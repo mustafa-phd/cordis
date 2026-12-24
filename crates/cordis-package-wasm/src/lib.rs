@@ -997,16 +997,14 @@ pub mod manifest {
   }
 
   fn preopen_host_paths_match(a: &str, b: &str) -> bool {
-    if a == b {
-      return true;
-    }
     #[cfg(not(target_arch = "wasm32"))]
     {
-      if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        return ca == cb;
-      }
+      a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(ca), Ok(cb)) if ca == cb)
     }
-    false
+    #[cfg(target_arch = "wasm32")]
+    {
+      a == b
+    }
   }
 
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

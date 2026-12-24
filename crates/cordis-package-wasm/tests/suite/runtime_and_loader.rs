@@ -2248,9 +2248,38 @@ async fn fs_rpc_chunked_write_stream_and_read_file_range_above_one_mib() {
     );
   }
   assert!(svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "s16.bin".into() }).unwrap()).await.is_err());
+  assert!(fs.stat(Url::parse("mem:///sandbox/s16.bin").unwrap()).await.is_err(), "quota-rejected write_stream_open must not create target file");
   for id in opened {
     let _ = svc.call_with_context(&caller, "write_stream_abort", encode_postcard(&WriteStreamAbortRequest { stream_id: id }).unwrap()).await;
   }
+
+  // Per-plugin quota enforcement before disk write (must not create or truncate existing file) & cross-plugin stream ownership isolation.
+  let limits_one = WasmResourceLimits { max_open_http_streams: 1, ..WasmResourceLimits::default() };
+  let plugin_a = WasmRpcCallerContext::for_plugin(101, Arc::new(HashSet::new()), &limits_one).with_fs_root(Some("plugin_a".into()));
+  let plugin_b = WasmRpcCallerContext::for_plugin(202, Arc::new(HashSet::new()), &limits_one).with_fs_root(Some("plugin_b".into()));
+  fs.mkdir_all(Url::parse("mem:///sandbox/plugin_a/").unwrap()).await.unwrap();
+  fs.mkdir_all(Url::parse("mem:///sandbox/plugin_b/").unwrap()).await.unwrap();
+  fs.write_file(Url::parse("mem:///sandbox/plugin_a/existing.bin").unwrap(), cordis_fs::WriteSource::Bytes(b"keep-me".to_vec())).await.unwrap();
+
+  let a_open: WriteStreamOpenResponse =
+    decode_postcard(&svc.call_with_context(&plugin_a, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "owned.bin".into() }).unwrap()).await.unwrap()).unwrap();
+  // Plugin A is at quota (1): second open must fail without touching existing.bin or creating blocked.bin.
+  assert!(svc.call_with_context(&plugin_a, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "existing.bin".into() }).unwrap()).await.unwrap_err().contains("limit exceeded"));
+  assert!(svc.call_with_context(&plugin_a, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "blocked.bin".into() }).unwrap()).await.unwrap_err().contains("limit exceeded"));
+  assert_eq!(fs.read_bytes(Url::parse("mem:///sandbox/plugin_a/existing.bin").unwrap()).await.unwrap(), b"keep-me");
+  assert!(fs.stat(Url::parse("mem:///sandbox/plugin_a/blocked.bin").unwrap()).await.is_err());
+
+  // Cross-plugin ownership rejection: Plugin B cannot write, finish, or abort Plugin A's stream.
+  assert!(svc.call_with_context(&plugin_b, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: a_open.stream_id, chunk: b"evil".to_vec() }).unwrap()).await.is_err());
+  assert!(svc.call_with_context(&plugin_b, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: a_open.stream_id }).unwrap()).await.is_err());
+  let b_abort: WriteStreamAbortResponse =
+    decode_postcard(&svc.call_with_context(&plugin_b, "write_stream_abort", encode_postcard(&WriteStreamAbortRequest { stream_id: a_open.stream_id }).unwrap()).await.unwrap()).unwrap();
+  assert!(!b_abort.aborted, "cross-plugin abort must not abort another plugin's stream");
+
+  // Plugin A's stream remains intact and completes cleanly.
+  svc.call_with_context(&plugin_a, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: a_open.stream_id, chunk: b"ok-from-a".to_vec() }).unwrap()).await.unwrap();
+  svc.call_with_context(&plugin_a, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: a_open.stream_id }).unwrap()).await.unwrap();
+  assert_eq!(fs.read_bytes(Url::parse("mem:///sandbox/plugin_a/owned.bin").unwrap()).await.unwrap(), b"ok-from-a");
 }
 
 #[cfg(feature = "bridge-ssr")]

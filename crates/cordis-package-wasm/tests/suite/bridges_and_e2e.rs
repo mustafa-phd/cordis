@@ -1731,6 +1731,23 @@ async fn ssr_bridge_lazy_snapshot_bulk_register_and_remove() {
     svc.call_with_context(&caller, "unregister_slot_provider", encode_postcard(&UnregisterSlotProviderRequest { slot_id: *id }).unwrap()).await.unwrap();
   }
   assert_eq!((bridge.slot_provider_count(), bridge.render_slot("footer", b"").await), (0, None));
+
+  // Oversized text slot payloads are rejected both at default MAX_RENDERED_SLOT_BYTES and custom cap.
+  let oversized_default =
+    RegisterSlotProviderRequest { slot_name: "hero".into(), source: SlotProviderSource::Text("x".repeat(cordis_package_wasm::bridges::ssr::MAX_RENDERED_SLOT_BYTES + 1)), priority: 0 };
+  let err = svc.call_with_context(&caller, "register_slot_provider", encode_postcard(&oversized_default).unwrap()).await.unwrap_err();
+  assert!(err.contains("exceeds maximum allowed"), "unexpected error: {err}");
+  assert_eq!(bridge.slot_provider_count(), 0);
+
+  let capped = SsrBridge::new().with_max_rendered_slot_bytes(64);
+  let capped_svc = ssr_rpc_service(capped.clone());
+  let ok_at_cap: RegisterSlotProviderResponse =
+    rpc_call(&capped_svc, &caller, "register_slot_provider", &RegisterSlotProviderRequest { slot_name: "banner".into(), source: SlotProviderSource::Text("a".repeat(64)), priority: 0 }).await.unwrap();
+  assert!(ok_at_cap.slot_id > 0 && capped.slot_provider_count() == 1);
+  let over_cap = RegisterSlotProviderRequest { slot_name: "banner".into(), source: SlotProviderSource::Text("a".repeat(65)), priority: 1 };
+  let err = capped_svc.call_with_context(&caller, "register_slot_provider", encode_postcard(&over_cap).unwrap()).await.unwrap_err();
+  assert!(err.contains("exceeds maximum allowed"), "unexpected error: {err}");
+  assert_eq!(capped.slot_provider_count(), 1);
 }
 
 #[cfg(feature = "bridge-timer")]
