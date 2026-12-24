@@ -324,3 +324,162 @@ fn concise_schema_builders_field_description_and_object_helpers() {
   assert_eq!(props.get("target").unwrap().get("anyOf").unwrap().as_array().unwrap().len(), 2);
   assert_eq!(props.get("labels").unwrap().get("additionalProperties").unwrap().get("anyOf").unwrap().as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn const_literal_matching_errors_and_json_schema() {
+  // String, integer/float equivalence, boolean, null, array, and object const literals.
+  let c_str = SchemaType::const_value("create");
+  assert_eq!(c_str.name(), "const");
+  assert!(c_str.validate(&ConfigValue::String("create".into())).is_ok());
+  assert_eq!(c_str.resolve(&ConfigValue::String("create".into())).unwrap(), ConfigValue::String("create".into()));
+  assert_err_contains(c_str.validate(&ConfigValue::String("delete".into())), "expected const \"create\", got \"delete\"");
+  assert_err_contains(c_str.validate(&ConfigValue::Int(1)), "expected const \"create\", got number");
+
+  // Numeric equivalence: Int(42) matches Float(42.0) via deep_equal.
+  let c_int = SchemaType::const_value(42_i64);
+  assert!(c_int.validate(&ConfigValue::Int(42)).is_ok());
+  assert!(c_int.validate(&ConfigValue::Float(42.0)).is_ok());
+  assert_err_contains(c_int.validate(&ConfigValue::Int(99)), "expected const 42, got 99");
+
+  let c_bool = SchemaType::const_value(true);
+  assert!(c_bool.validate(&ConfigValue::Bool(true)).is_ok());
+  assert_err_contains(c_bool.validate(&ConfigValue::Bool(false)), "expected const true, got false");
+
+  let c_null = SchemaType::const_value(ConfigValue::Null);
+  assert!(c_null.validate(&ConfigValue::Null).is_ok());
+  assert_err_contains(c_null.validate(&ConfigValue::Bool(false)), "expected const null, got boolean");
+
+  // Compound literals (array and order-independent object).
+  let c_arr = SchemaType::const_value(vec![ConfigValue::Int(1), ConfigValue::String("a".into())]);
+  assert!(c_arr.validate(&ConfigValue::Array(vec![ConfigValue::Float(1.0), ConfigValue::String("a".into())])).is_ok());
+  assert_err_contains(c_arr.validate(&ConfigValue::Array(vec![ConfigValue::Int(1)])), "expected const array value");
+  assert_err_contains(c_arr.validate(&ConfigValue::Int(1)), "expected const array, got number");
+
+  let c_obj = SchemaType::const_value(ConfigValue::object(vec![("a".into(), ConfigValue::Int(1)), ("b".into(), ConfigValue::Bool(true))]));
+  assert!(c_obj.validate(&ConfigValue::object(vec![("b".into(), ConfigValue::Bool(true)), ("a".into(), ConfigValue::Float(1.0))])).is_ok());
+  assert_err_contains(c_obj.validate(&ConfigValue::object(vec![("a".into(), ConfigValue::Int(2))])), "expected const object value");
+
+  // Const inside regular Union uses kind-mask prefiltering cleanly.
+  let u = SchemaType::union([SchemaType::const_value("auto"), SchemaType::integer_range(Some(1), Some(10))]);
+  assert!(u.validate(&ConfigValue::String("auto".into())).is_ok());
+  assert!(u.validate(&ConfigValue::Int(5)).is_ok());
+  assert_err_contains(u.validate(&ConfigValue::String("manual".into())), "expected const \"auto\", got \"manual\"");
+
+  // JSON Schema 2020-12 export emits `const` without redundant `type`.
+  let js_str = c_str.to_json_schema(Some("Action"), None);
+  assert_eq!(js_str.get("$schema"), Some(&ConfigValue::String(DRAFT_2020_12.into())));
+  assert_eq!(js_str.get("const"), Some(&ConfigValue::String("create".into())));
+  assert_eq!(js_str.get("type"), None);
+
+  let js_int = c_int.to_json_schema(None, None);
+  assert_eq!(js_int.get("const"), Some(&ConfigValue::Int(42)));
+  assert_eq!(js_int.get("type"), None);
+}
+
+#[test]
+fn discriminated_union_o1_dispatch_pinpoint_errors_and_edge_cases() {
+  // Explicit discriminator field preserved, and omitted discriminator field auto-populated as required Const.
+  let http_branch = SchemaType::object()
+    .required_field("type", SchemaType::const_value("http"))
+    .with_description("HTTP transport")
+    .required_field("url", SchemaType::String { min_len: Some(1), max_len: None, one_of: None })
+    .field_with_default("timeout_ms", SchemaType::integer_range(Some(1), Some(60_000)), ConfigValue::Int(5_000))
+    .build();
+  let local_branch = SchemaType::object()
+    .required_field("path", SchemaType::String { min_len: Some(1), max_len: None, one_of: None })
+    .field_with_default("readonly", SchemaType::boolean(), ConfigValue::Bool(false))
+    .build();
+
+  let transport = SchemaType::discriminated_union("type").variant("http", http_branch).variant("local", local_branch).build();
+  assert_eq!(transport.name(), "object");
+
+  // Valid dispatch + default resolution on both explicit and auto-populated branches.
+  let http_in = ConfigValue::object(vec![("type".into(), ConfigValue::String("http".into())), ("url".into(), ConfigValue::String("https://example.com".into()))]);
+  assert!(transport.validate(&http_in).is_ok());
+  let http_resolved = transport.resolve(&http_in).unwrap();
+  assert_eq!(http_resolved.get("timeout_ms"), Some(&ConfigValue::Int(5_000)));
+
+  let local_in = ConfigValue::object(vec![("type".into(), ConfigValue::String("local".into())), ("path".into(), ConfigValue::String("/tmp/data".into()))]);
+  assert!(transport.validate(&local_in).is_ok());
+  let local_resolved = transport.resolve(&local_in).unwrap();
+  assert_eq!(local_resolved.get("readonly"), Some(&ConfigValue::Bool(false)));
+
+  // Pinpoint error on matched branch (no noisy multi-variant error).
+  let bad_http =
+    ConfigValue::object(vec![("type".into(), ConfigValue::String("http".into())), ("url".into(), ConfigValue::String("https://example.com".into())), ("timeout_ms".into(), ConfigValue::Int(99_999))]);
+  let err = transport.validate(&bad_http).unwrap_err();
+  assert_eq!(err.path, "$.timeout_ms");
+  assert!(err.message.contains("above the maximum 60000"), "expected pinpoint branch error, got {err}");
+  assert!(!err.message.contains("no union variant"), "should not emit generic union backtracking error: {err}");
+
+  // validate_all / resolve_all collect all pinpoint errors within the matched branch.
+  let multi_bad = ConfigValue::object(vec![("type".into(), ConfigValue::String("http".into())), ("timeout_ms".into(), ConfigValue::Int(0)), ("extra".into(), ConfigValue::Bool(true))]);
+  let all_errs = transport.validate_all(&multi_bad).unwrap_err();
+  assert_eq!(all_errs.len(), 3, "expected missing url, timeout below min, and unknown extra: {all_errs:?}");
+  assert!(all_errs.iter().any(|e| e.path == "$" && e.message.contains("missing required field \"url\"")));
+  assert!(all_errs.iter().any(|e| e.path == "$.timeout_ms" && e.message.contains("below the minimum")));
+  assert!(all_errs.iter().any(|e| e.path == "$" && e.message.contains("unknown field \"extra\"")));
+  assert_eq!(transport.resolve_all(&multi_bad).unwrap_err(), all_errs);
+
+  // Edge cases: non-object input, missing discriminator, non-string discriminator, unknown discriminator.
+  let non_obj = transport.validate(&ConfigValue::Int(7)).unwrap_err();
+  assert_eq!(non_obj.path, "$");
+  assert!(non_obj.message.contains("expected object, got number"), "unexpected error: {non_obj}");
+
+  let missing_disc = transport.validate(&ConfigValue::object(vec![("url".into(), ConfigValue::String("x".into()))])).unwrap_err();
+  assert_eq!(missing_disc.path, "$");
+  assert!(missing_disc.message.contains("missing discriminator field \"type\""), "unexpected error: {missing_disc}");
+
+  let non_str_disc = transport.validate(&ConfigValue::object(vec![("type".into(), ConfigValue::Int(123))])).unwrap_err();
+  assert_eq!(non_str_disc.path, "$.type");
+  assert!(non_str_disc.message.contains("expected string for discriminator field \"type\", got number"), "unexpected error: {non_str_disc}");
+
+  let unknown_disc = transport.validate(&ConfigValue::object(vec![("type".into(), ConfigValue::String("grpc".into()))])).unwrap_err();
+  assert_eq!(unknown_disc.path, "$.type");
+  assert!(unknown_disc.message.contains("unknown discriminator value \"grpc\""), "unexpected error: {unknown_disc}");
+  assert!(unknown_disc.message.contains("\"http\"") && unknown_disc.message.contains("\"local\""), "expected known tags in error: {unknown_disc}");
+
+  // Empty discriminated union reports clear error.
+  let empty_du = SchemaType::discriminated_union("kind").build();
+  let empty_err = empty_du.validate(&ConfigValue::object(vec![("kind".into(), ConfigValue::String("x".into()))])).unwrap_err();
+  assert_eq!(empty_err.path, "$.kind");
+  assert!(empty_err.message.contains("no variants defined"), "unexpected error: {empty_err}");
+
+  // Large 128-variant discriminated union exercises O(1) KeyIndex dispatch and capped error listing.
+  let large = SchemaType::discriminated_union("kind")
+    .variants((0..128_i64).map(|i| {
+      (
+        format!("v{i}"),
+        SchemaType::object().required_field("payload", SchemaType::integer_range(Some(i), Some(i + 10))).field_with_default("tag_id", SchemaType::integer(), ConfigValue::Int(i)).build(),
+      )
+    }))
+    .build();
+  let hit = large.resolve(&ConfigValue::object(vec![("kind".into(), ConfigValue::String("v127".into())), ("payload".into(), ConfigValue::Int(130))])).unwrap();
+  assert_eq!(hit.get("tag_id"), Some(&ConfigValue::Int(127)));
+  let branch_err = large.validate(&ConfigValue::object(vec![("kind".into(), ConfigValue::String("v127".into())), ("payload".into(), ConfigValue::Int(1))])).unwrap_err();
+  assert_eq!(branch_err.path, "$.payload");
+  assert!(branch_err.message.contains("below the minimum 127"), "unexpected error: {branch_err}");
+  let miss_err = large.validate(&ConfigValue::object(vec![("kind".into(), ConfigValue::String("v999".into()))])).unwrap_err();
+  assert!(miss_err.message.contains("... and 120 more"), "expected capped variant list, got {miss_err}");
+
+  // JSON Schema 2020-12 export emits type=object, discriminator.propertyName, and oneOf with const tags.
+  let js = transport.to_json_schema(Some("Transport"), Some("Connection transport"));
+  assert_eq!(js.get("$schema"), Some(&ConfigValue::String(DRAFT_2020_12.into())));
+  assert_eq!(js.get("type"), Some(&ConfigValue::String("object".into())));
+  assert_eq!(js.get("discriminator").and_then(|d| d.get("propertyName")), Some(&ConfigValue::String("type".into())));
+  let one_of = js.get("oneOf").and_then(ConfigValue::as_array).unwrap();
+  assert_eq!(one_of.len(), 2);
+  let http_js_type = one_of[0].get("properties").unwrap().get("type").unwrap();
+  assert_eq!(http_js_type.get("const"), Some(&ConfigValue::String("http".into())));
+  assert_eq!(http_js_type.get("description"), Some(&ConfigValue::String("HTTP transport".into())));
+  let local_js_type = one_of[1].get("properties").unwrap().get("type").unwrap();
+  assert_eq!(local_js_type.get("const"), Some(&ConfigValue::String("local".into())));
+
+  // Nested discriminated union respects MAX_SCHEMA_DEPTH.
+  let mut deep_du = SchemaType::object().required_field("leaf", SchemaType::boolean()).build();
+  for _ in 0..MAX_SCHEMA_DEPTH {
+    deep_du = SchemaType::discriminated_union("k").variant("a", deep_du).build();
+  }
+  let deep_err = deep_du.validate(&ConfigValue::object(vec![("k".into(), ConfigValue::String("a".into())), ("leaf".into(), ConfigValue::Bool(true))])).unwrap_err();
+  assert!(deep_err.message.contains("depth"), "expected depth error, got {deep_err}");
+}

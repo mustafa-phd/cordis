@@ -575,3 +575,25 @@ fn human_readable_serializer_omits_none_field_metadata_and_emits_untagged_values
     assert_eq!(decode_strict::<Wrap>(&wb).unwrap(), w);
   }
 }
+
+#[test]
+fn postcard_roundtrip_and_depth_limit_for_const_and_discriminated_union() {
+  let schema = SchemaType::discriminated_union("mode")
+    .variants((0..16_i64).map(|i| (format!("m{i}"), SchemaType::object().required_field("version", SchemaType::const_value(i)).optional_field("label", SchemaType::string()).build())))
+    .build();
+  let bytes = postcard::to_allocvec(&schema).unwrap();
+  let decoded: SchemaType = decode_strict(&bytes).unwrap();
+  assert_eq!(decoded, schema);
+  // Decoded DiscriminatedUnion preserves O(1) dispatch after deserialization.
+  let ok_val = ConfigValue::object(vec![("mode".into(), ConfigValue::String("m15".into())), ("version".into(), ConfigValue::Int(15))]);
+  assert!(decoded.validate(&ok_val).is_ok());
+  let bad_val = ConfigValue::object(vec![("mode".into(), ConfigValue::String("m15".into())), ("version".into(), ConfigValue::Int(14))]);
+  assert!(decoded.validate(&bad_val).is_err());
+
+  // Deeply nested DiscriminatedUnion hits serde DepthGuard instead of stack overflow.
+  let mut deep = SchemaType::const_value("end");
+  for _ in 0..=cordis_spec::schema::MAX_SCHEMA_DEPTH {
+    deep = SchemaType::discriminated_union("k").variant("a", deep).build();
+  }
+  assert_eq!(postcard::to_allocvec(&deep), Err(postcard::Error::SerdeSerCustom));
+}

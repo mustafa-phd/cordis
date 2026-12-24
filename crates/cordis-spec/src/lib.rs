@@ -124,10 +124,11 @@ pub mod schema {
   #[doc(hidden)]
   pub const MAX_SCHEMA_DEPTH: usize = 128;
   pub const MAX_VALIDATION_ERRORS: usize = 64;
-  pub use crate::{ArrayBuilder, Field, ObjectBuilder, SchemaError, SchemaType};
+  pub use crate::{ArrayBuilder, DiscriminatedUnionBuilder, Field, ObjectBuilder, SchemaError, SchemaType, VariantMap};
 }
 
 const OBJECT_INDEX_THRESHOLD: usize = 12;
+const VARIANT_INDEX_THRESHOLD: usize = 4;
 const ONE_OF_INDEX_THRESHOLD: usize = 8;
 const MAX_PREALLOC_CAPACITY: usize = 256;
 const MAX_UNION_REASONS: usize = 8;
@@ -222,7 +223,7 @@ impl KeyIndex {
       hasher: KeyHasher::default(),
     }
   }
-  fn build(entries: &[(String, ConfigValue)]) -> Self {
+  fn build<T>(entries: &[(String, T)]) -> Self {
     let mut ix = Self::with_capacity(entries.len());
     entries.iter().enumerate().for_each(|(i, (k, _))| ix.insert_slot(k, i));
     ix
@@ -236,7 +237,7 @@ impl KeyIndex {
     h.write(key.as_bytes());
     h.finish() as usize
   }
-  fn find_or_empty(&self, entries: &[(String, ConfigValue)], key: &str) -> Result<(usize, usize), usize> {
+  fn find_or_empty<T>(&self, entries: &[(String, T)], key: &str) -> Result<(usize, usize), usize> {
     let mask = self.slots.len() - 1;
     let mut slot = self.hash(key) & mask;
     while let Some(nz) = self.slots[slot] {
@@ -256,11 +257,11 @@ impl KeyIndex {
     }
     self.slots[slot] = Some(NonZeroUsize::MIN.saturating_add(idx));
   }
-  fn rebuild(&mut self, entries: &[(String, ConfigValue)]) {
+  fn rebuild<T>(&mut self, entries: &[(String, T)]) {
     self.slots = vec![None; Self::slot_cap(entries.len())].into_boxed_slice();
     entries.iter().enumerate().for_each(|(i, (k, _))| self.insert_slot(k, i));
   }
-  fn remove_swap(&mut self, entries: &[(String, ConfigValue)], idx: usize, del_slot: usize) {
+  fn remove_swap<T>(&mut self, entries: &[(String, T)], idx: usize, del_slot: usize) {
     let mask = self.slots.len() - 1;
     if idx < entries.len() {
       let old_nz = NonZeroUsize::MIN.saturating_add(entries.len());
@@ -635,7 +636,16 @@ pub fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
   }
 }
 pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool {
-  eq_flat(a, b).unwrap_or_else(|| eq_stack(vec![(a, b)]))
+  if let Some(eq) = eq_flat(a, b) {
+    return eq;
+  }
+  let mut st = Vec::new();
+  let ok = match (a, b) {
+    (ConfigValue::Array(x), ConfigValue::Array(y)) => x.iter().zip(y).all(|(a, b)| eq_step(a, b, &mut st)),
+    (ConfigValue::Object(x), ConfigValue::Object(y)) => x.entries.iter().all(|(k, v)| y.get(k).is_some_and(|ov| eq_step(v, ov, &mut st))),
+    _ => false,
+  };
+  ok && (st.is_empty() || eq_stack(st))
 }
 fn val_bit(v: &ConfigValue) -> u8 {
   match v {
@@ -704,7 +714,8 @@ fn compute_kind_mask(s: &SchemaType, d: usize, cache: &mut KindMaskCache) -> (u8
     SchemaType::Number { .. } | SchemaType::Integer { .. } => (4, 0, true),
     SchemaType::String { .. } => (8, 0, true),
     SchemaType::Array { .. } | SchemaType::BoundedArray { .. } => (16, 0, true),
-    SchemaType::Object { .. } | SchemaType::Map { .. } => (32, 0, true),
+    SchemaType::Object { .. } | SchemaType::Map { .. } | SchemaType::DiscriminatedUnion { .. } => (32, 0, true),
+    SchemaType::Const { value } => (val_bit(value), 0, true),
     SchemaType::Optional { .. } | SchemaType::Union { .. } => {
       let key = ptr::from_ref(s) as usize;
       if let Some(&(mask, rel_depth)) = cache.get(&key) {
@@ -811,6 +822,104 @@ pub enum SchemaType {
     max_items: Option<usize>,
     unique_items: bool,
   },
+  Const {
+    value: ConfigValue,
+  },
+  DiscriminatedUnion {
+    discriminator: String,
+    variants: VariantMap,
+  },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VariantMap {
+  entries: Vec<(String, SchemaType)>,
+  index: Option<KeyIndex>,
+}
+impl VariantMap {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn with_capacity(cap: usize) -> Self {
+    Self { entries: Vec::with_capacity(cap), index: (cap > VARIANT_INDEX_THRESHOLD).then(|| KeyIndex::with_capacity(cap)) }
+  }
+  pub fn as_slice(&self) -> &[(String, SchemaType)] {
+    &self.entries
+  }
+  fn lookup_slot(&self, key: &str) -> Result<usize, Option<usize>> {
+    match &self.index {
+      None => self.entries.iter().position(|(k, _)| k == key).ok_or(None),
+      Some(ix) => ix.find_or_empty(&self.entries, key).map(|(i, _)| i).map_err(Some),
+    }
+  }
+  pub fn get(&self, key: &str) -> Option<&SchemaType> {
+    self.lookup_slot(key).ok().map(|i| &self.entries[i].1)
+  }
+  pub fn contains_key(&self, key: &str) -> bool {
+    self.lookup_slot(key).is_ok()
+  }
+  fn shrink_index_if_small(&mut self) {
+    if self.entries.len() <= VARIANT_INDEX_THRESHOLD {
+      self.index = None;
+    }
+  }
+  pub fn from_entries(entries: Vec<(String, SchemaType)>) -> Self {
+    let mut map = Self::with_capacity(entries.len());
+    entries.into_iter().for_each(|(k, v)| map.insert(k, v));
+    map.shrink_index_if_small();
+    map
+  }
+  pub fn insert(&mut self, key: impl Into<String>, schema: SchemaType) {
+    let key = key.into();
+    match self.lookup_slot(&key) {
+      Ok(pos) => self.entries[pos].1 = schema,
+      Err(empty_slot) => {
+        let idx = self.entries.len();
+        self.entries.push((key, schema));
+        match (&mut self.index, empty_slot) {
+          (Some(ix), Some(slot)) if self.entries.len() * 2 <= ix.slots.len() => ix.slots[slot] = Some(NonZeroUsize::MIN.saturating_add(idx)),
+          (Some(ix), _) => ix.rebuild(&self.entries),
+          (None, _) if self.entries.len() > VARIANT_INDEX_THRESHOLD => self.index = Some(KeyIndex::build(&self.entries)),
+          (None, _) => {}
+        }
+      }
+    }
+  }
+}
+impl PartialEq for VariantMap {
+  fn eq(&self, other: &Self) -> bool {
+    self.len() == other.len() && self.entries.iter().all(|(k, v)| other.get(k).is_some_and(|ov| v == ov))
+  }
+}
+impl Deref for VariantMap {
+  type Target = [(String, SchemaType)];
+  fn deref(&self) -> &Self::Target {
+    &self.entries
+  }
+}
+impl From<Vec<(String, SchemaType)>> for VariantMap {
+  fn from(entries: Vec<(String, SchemaType)>) -> Self {
+    Self::from_entries(entries)
+  }
+}
+impl<'a> IntoIterator for &'a VariantMap {
+  type Item = &'a (String, SchemaType);
+  type IntoIter = slice::Iter<'a, (String, SchemaType)>;
+  fn into_iter(self) -> Self::IntoIter {
+    self.entries.iter()
+  }
+}
+impl Serialize for VariantMap {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    ser_guarded("schema", &self.entries, s)
+  }
+}
+impl<'de> Deserialize<'de> for VariantMap {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    let mut map = de_seq_with("schema", Self::with_capacity, |m, (k, v): (String, SchemaType)| m.insert(k, v), d)?;
+    map.shrink_index_if_small();
+    Ok(map)
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -936,6 +1045,31 @@ impl ObjectBuilder {
   }
   pub fn build(self) -> SchemaType {
     SchemaType::Object { fields: self.fields, strict: self.strict }
+  }
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscriminatedUnionBuilder {
+  discriminator: String,
+  variants: VariantMap,
+}
+impl DiscriminatedUnionBuilder {
+  pub fn variant(mut self, tag: impl Into<String>, mut schema: SchemaType) -> Self {
+    let tag = tag.into();
+    if let SchemaType::Object { fields, .. } = &mut schema {
+      fields.entry(self.discriminator.clone()).or_insert_with(|| Field::new(SchemaType::const_value(tag.clone()), true));
+    }
+    self.variants.insert(tag, schema);
+    self
+  }
+  pub fn variants<K: Into<String>>(mut self, variants: impl IntoIterator<Item = (K, SchemaType)>) -> Self {
+    for (tag, schema) in variants {
+      self = self.variant(tag, schema);
+    }
+    self
+  }
+  pub fn build(self) -> SchemaType {
+    SchemaType::DiscriminatedUnion { discriminator: self.discriminator, variants: self.variants }
   }
 }
 
@@ -1362,6 +1496,57 @@ fn eval_union<'a, const RESOLVE: bool, const COLLECT: bool>(variants: &'a [Schem
   fail::<COLLECT>(ctx, v, err(&ctx.segs, ctx.base_len, format!("no union variant matched a {}{s}", v.kind())))
 }
 
+fn format_value_brief(v: &ConfigValue) -> String {
+  match v {
+    ConfigValue::Null => "null".into(),
+    ConfigValue::Bool(b) => if *b { "true" } else { "false" }.into(),
+    ConfigValue::Int(i) => i.to_string(),
+    ConfigValue::Float(f) => f.to_string(),
+    ConfigValue::String(s) => format!("{s:?}"),
+    ConfigValue::Array(_) => "array".into(),
+    ConfigValue::Object(_) => "object".into(),
+  }
+}
+
+fn eval_discriminated_union<'a, const RESOLVE: bool, const COLLECT: bool>(
+  discriminator: &'a str, variants: &'a VariantMap, entries: &'a ConfigObject, val: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize,
+) -> Result<Cow<'a, ConfigValue>, SchemaError> {
+  match entries.get(discriminator) {
+    None => fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, format!("missing discriminator field \"{discriminator}\""))),
+    Some(ConfigValue::String(tag)) => {
+      if let Some(branch) = variants.get(tag) {
+        return eval::<RESOLVE, COLLECT>(branch, val, ctx, d + 1);
+      }
+      let expected = if variants.is_empty() {
+        String::from("(no variants defined)")
+      } else {
+        let mut names = String::from("(expected one of: ");
+        for (i, (k, _)) in variants.iter().take(MAX_UNION_REASONS).enumerate() {
+          if i > 0 {
+            names.push_str(", ");
+          }
+          let _ = write!(names, "{k:?}");
+        }
+        if variants.len() > MAX_UNION_REASONS {
+          let _ = write!(names, ", ... and {} more", variants.len() - MAX_UNION_REASONS);
+        }
+        names.push(')');
+        names
+      };
+      ctx.segs.push(Seg::Field(discriminator));
+      let e = err(&ctx.segs, ctx.base_len, format!("unknown discriminator value {tag:?} for field \"{discriminator}\" {expected}"));
+      ctx.segs.pop();
+      fail::<COLLECT>(ctx, val, e)
+    }
+    Some(other) => {
+      ctx.segs.push(Seg::Field(discriminator));
+      let e = err(&ctx.segs, ctx.base_len, format!("expected string for discriminator field \"{discriminator}\", got {}", other.kind()));
+      ctx.segs.pop();
+      fail::<COLLECT>(ctx, val, e)
+    }
+  }
+}
+
 fn eval<'a, const RESOLVE: bool, const COLLECT: bool>(schema: &'a SchemaType, val: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize) -> Result<Cow<'a, ConfigValue>, SchemaError> {
   use ConfigValue as V;
   if COLLECT && ctx.is_full() {
@@ -1372,6 +1557,20 @@ fn eval<'a, const RESOLVE: bool, const COLLECT: bool>(schema: &'a SchemaType, va
   }
   match (schema, val) {
     (SchemaType::Boolean, V::Bool(_)) | (SchemaType::Optional { .. }, V::Null) => Ok(Cow::Borrowed(val)),
+    (SchemaType::Const { value }, got) => {
+      if deep_equal(got, value) {
+        Ok(Cow::Borrowed(val))
+      } else {
+        let msg = if val_bit(got) != val_bit(value) {
+          format!("expected const {}, got {}", format_value_brief(value), got.kind())
+        } else if matches!(value, V::Array(_) | V::Object(_)) {
+          format!("expected const {} value", value.kind())
+        } else {
+          format!("expected const {}, got {}", format_value_brief(value), format_value_brief(got))
+        };
+        fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, msg))
+      }
+    }
     (SchemaType::Number { min, max, integer }, V::Int(_) | V::Float(_)) => check_number(val, min.map(|b| cmp_f64_bound(val, b)), max.map(|b| cmp_f64_bound(val, b)), *integer, &ctx.segs, ctx.base_len)
       .map(|()| Cow::Borrowed(val))
       .or_else(|e| fail::<COLLECT>(ctx, val, e)),
@@ -1380,15 +1579,24 @@ fn eval<'a, const RESOLVE: bool, const COLLECT: bool>(schema: &'a SchemaType, va
     }
     (SchemaType::String { min_len, max_len, one_of }, V::String(s)) => {
       if min_len.is_some() || max_len.is_some() {
-        let len = if s.is_ascii() { s.len() } else { s.chars().count() };
+        let byte_len = s.len();
         if let Some(m) = *min_len
-          && len < m
+          && byte_len < m
         {
           return fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, format!("string shorter than {m} chars")));
-        } else if let Some(m) = *max_len
-          && len > m
-        {
-          return fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, format!("string longer than {m} chars")));
+        }
+        let need_count = min_len.is_some() || max_len.is_some_and(|m| byte_len > m);
+        if need_count {
+          let len = if s.is_ascii() { byte_len } else { s.chars().count() };
+          if let Some(m) = *min_len
+            && len < m
+          {
+            return fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, format!("string shorter than {m} chars")));
+          } else if let Some(m) = *max_len
+            && len > m
+          {
+            return fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, format!("string longer than {m} chars")));
+          }
         }
       }
       if let Some(a) = one_of
@@ -1401,6 +1609,7 @@ fn eval<'a, const RESOLVE: bool, const COLLECT: bool>(schema: &'a SchemaType, va
     (SchemaType::Array { items, max_items }, V::Array(arr)) => eval_array::<RESOLVE, COLLECT>(items, (None, *max_items, false), arr, val, ctx, d),
     (SchemaType::BoundedArray { items, min_items, max_items, unique_items }, V::Array(arr)) => eval_array::<RESOLVE, COLLECT>(items, (*min_items, *max_items, *unique_items), arr, val, ctx, d),
     (SchemaType::Object { fields, strict }, V::Object(entries)) => eval_object::<RESOLVE, COLLECT>(fields, *strict, entries, val, ctx, d),
+    (SchemaType::DiscriminatedUnion { discriminator, variants }, V::Object(entries)) => eval_discriminated_union::<RESOLVE, COLLECT>(discriminator, variants, entries, val, ctx, d),
     (SchemaType::Map { values }, V::Object(entries)) => {
       let mut out: Option<Vec<(String, ConfigValue)>> = None;
       for (i, (k, v)) in entries.iter().enumerate() {
@@ -1457,6 +1666,12 @@ impl SchemaType {
   pub fn union(variants: impl Into<Vec<SchemaType>>) -> Self {
     Self::Union { variants: variants.into() }
   }
+  pub fn const_value(value: impl Into<ConfigValue>) -> Self {
+    Self::Const { value: value.into() }
+  }
+  pub fn discriminated_union(discriminator: impl Into<String>) -> DiscriminatedUnionBuilder {
+    DiscriminatedUnionBuilder { discriminator: discriminator.into(), variants: VariantMap::new() }
+  }
   pub fn object() -> ObjectBuilder {
     ObjectBuilder { fields: BTreeMap::new(), strict: true, last: None }
   }
@@ -1466,10 +1681,11 @@ impl SchemaType {
       Self::Number { .. } | Self::Integer { .. } => "number",
       Self::String { .. } => "string",
       Self::Array { .. } | Self::BoundedArray { .. } => "array",
-      Self::Object { .. } => "object",
+      Self::Object { .. } | Self::DiscriminatedUnion { .. } => "object",
       Self::Union { .. } => "union",
       Self::Optional { .. } => "optional",
       Self::Map { .. } => "map",
+      Self::Const { .. } => "const",
     }
   }
   pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> {
@@ -1516,7 +1732,7 @@ impl SchemaType {
       V::Object(ConfigObject::from_unique_entries(e))
     };
     let type_name = match self {
-      Self::Union { .. } | Self::Optional { .. } => None,
+      Self::Union { .. } | Self::Optional { .. } | Self::Const { .. } => None,
       Self::Number { integer: true, .. } | Self::Integer { .. } => Some("integer"),
       Self::Map { .. } => Some("object"),
       _ => Some(self.name()),
@@ -1566,6 +1782,11 @@ impl SchemaType {
       Self::Union { variants } => out.push(("anyOf".into(), V::Array(variants.iter().map(node).collect()))),
       Self::Optional { inner } => out.push(("anyOf".into(), V::Array(vec![node(inner), V::Object(ConfigObject::from_unique_entries(vec![("type".into(), ty("null"))]))]))),
       Self::Map { values } => out.push(("additionalProperties".into(), node(values))),
+      Self::Const { value } => out.push(("const".into(), value.clone())),
+      Self::DiscriminatedUnion { discriminator, variants } => {
+        out.push(("discriminator".into(), V::Object(ConfigObject::from_unique_entries(vec![("propertyName".into(), ty(discriminator))]))));
+        out.push(("oneOf".into(), V::Array(variants.iter().map(|(_, s)| node(s)).collect())));
+      }
     }
   }
 }
