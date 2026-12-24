@@ -1125,13 +1125,21 @@ mod runtime {
       }
     }
   }
+  fn is_rawtext_or_rcdata_tag(tag: &str) -> bool {
+    const TAGS: [&str; 8] = ["title", "textarea", "script", "style", "xmp", "iframe", "noembed", "noframes"];
+    TAGS.iter().any(|&t| tag.eq_ignore_ascii_case(t))
+  }
   fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, mut tmpl: Option<&mut TemplateScanState>, mut mode: Mode<'_>, has_island: &mut bool, budget: &mut WalkBudget) {
+    let mut rawtext_depth = 0usize;
     while let Some(f) = st.pop() {
       if !budget.check_bytes(out.len()) {
         break;
       }
       match f {
         Frame::Close(t) => {
+          if is_rawtext_or_rcdata_tag(t) {
+            rawtext_depth = rawtext_depth.saturating_sub(1);
+          }
           if let Some(s) = tmpl.as_deref_mut() {
             s.flush(out);
             s.on_element_close(t, out);
@@ -1209,6 +1217,9 @@ mod runtime {
                 if let Some(s) = tmpl.as_deref_mut() {
                   s.on_element_open(tag);
                 }
+                if is_rawtext_or_rcdata_tag(tag) {
+                  rawtext_depth += 1;
+                }
                 st.push(Frame::Close(tag));
                 push_rev(st, ch);
               }
@@ -1237,7 +1248,9 @@ mod runtime {
               push_seg(segs, out, Seg::Slot(id), budget);
             }
             Mode::Ooo(pend) => {
-              if let Some((v, nid)) = pend.as_deref_mut() {
+              if rawtext_depth == 0
+                && let Some((v, nid)) = pend.as_deref_mut()
+              {
                 if !budget.check_suspense(*nid) {
                   break;
                 }
@@ -2825,7 +2838,7 @@ mod runtime {
     let after = &rest[tag.len()..];
     match after.as_bytes().first() {
       Some(b'>') => CloseTagScan::Matched(tag.len() + 3),
-      Some(b) if b.is_ascii_whitespace() || *b == b'/' => scan_tag_open(after).map_or(CloseTagScan::NoGt, |(_, tail, _)| CloseTagScan::Matched(src.len() - tail.len())),
+      Some(b) if b.is_ascii_whitespace() || *b == b'/' => memchr(b'>', after.as_bytes()).map_or(CloseTagScan::NoGt, |pos| CloseTagScan::Matched(tag.len() + 2 + pos + 1)),
       _ => CloseTagScan::NoMatch,
     }
   }
