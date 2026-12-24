@@ -66,7 +66,7 @@ tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread"
 wat = "1"
 
 [lints.rust]
-unsafe_code = "deny"
+unsafe_code = "forbid"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
