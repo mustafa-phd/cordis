@@ -958,6 +958,120 @@ async fn local_copy_and_rename_independent_confinement_asymmetric_policies() {
 }
 
 #[tokio::test]
+async fn local_confined_copy_and_rename_in_root_absolute_symlinks_and_same_file() {
+  let base = TempDir::new("inroot-abs-copy-rename");
+  let inside = base.mkdir("inside");
+  let real_src = base.mkdir("inside/real_src");
+  let real_dst = base.mkdir("inside/real_dst");
+  let amb = base.mkdir("ambient");
+  let outside = base.mkdir("outside");
+
+  let payload = b"in-root-absolute-symlink-payload";
+  let src_file = base.write("inside/real_src/data.txt", payload);
+  let out_secret = base.write("outside/secret.txt", b"OUTSIDE_SECRET");
+  let canon_src_dir = std::fs::canonicalize(&real_src).unwrap();
+  let canon_dst_dir = std::fs::canonicalize(&real_dst).unwrap();
+  let canon_src_file = std::fs::canonicalize(&src_file).unwrap();
+
+  let abs_src_dir_link = base.symlink(&canon_src_dir, "inside/abs_src_dir");
+  let abs_dst_dir_link = base.symlink(&canon_dst_dir, "inside/abs_dst_dir");
+  let abs_file_link = base.symlink(&canon_src_file, "inside/abs_file_link.txt");
+  let esc_file_link = base.symlink(&out_secret, "inside/esc_file_link.txt");
+  let esc_dir_link = base.symlink(&outside, "inside/esc_dir_link");
+
+  let (fs, _g) = make_confined_fs(&inside);
+
+  // 1. Confined copy through valid in-root absolute symlinks (file symlink, src parent symlink, dst parent symlink, both)
+  let c1 = real_dst.join("from_abs_file_link.txt");
+  assert_eq!(fs.copy(file_url(&abs_file_link), file_url(&c1)).await.unwrap(), payload.len() as u64);
+  assert_eq!(std::fs::read(&c1).unwrap(), payload);
+
+  let c2 = abs_dst_dir_link.join("via_both_abs_dirs.txt");
+  assert_eq!(fs.copy(file_url(&abs_src_dir_link.join("data.txt")), file_url(&c2)).await.unwrap(), payload.len() as u64);
+  assert_eq!(std::fs::read(real_dst.join("via_both_abs_dirs.txt")).unwrap(), payload);
+
+  // Overwriting an existing file through an in-root absolute file symlink
+  let target_overwrite = base.write("inside/real_dst/overwrite_target.txt", b"old");
+  let abs_overwrite_link = base.symlink(std::fs::canonicalize(&target_overwrite).unwrap(), "inside/abs_overwrite.txt");
+  assert_eq!(fs.copy(file_url(&src_file), file_url(&abs_overwrite_link)).await.unwrap(), payload.len() as u64);
+  assert_eq!(std::fs::read(&target_overwrite).unwrap(), payload);
+
+  // 2. Mixed confined <-> ambient copy through valid in-root absolute symlinks
+  let base_fs = local_fs();
+  let c2a = base_fs.with_intercept(FsIntercept::deny_all().with_scheme("file", FsPermissionSet::WRITE).with_rule(dir_url(&inside).as_str(), FsPermissionSet::READ)).unwrap();
+  let amb_copied = amb.join("from_abs_confined.txt");
+  assert_eq!(c2a.copy(file_url(&abs_file_link), file_url(&amb_copied)).await.unwrap(), payload.len() as u64);
+  assert_eq!(std::fs::read(&amb_copied).unwrap(), payload);
+  assert_err(c2a.copy(file_url(&esc_file_link), file_url(&amb.join("nope.txt"))).await, FsErrorCode::InterceptDenied);
+
+  let a2c = base_fs.with_intercept(FsIntercept::deny_all().with_scheme("file", FsPermissionSet::READ).with_rule(dir_url(&inside).as_str(), FsPermissionSet::WRITE)).unwrap();
+  let dst_via_abs = abs_dst_dir_link.join("from_ambient_via_abs.txt");
+  assert_eq!(a2c.copy(file_url(&amb_copied), file_url(&dst_via_abs)).await.unwrap(), payload.len() as u64);
+  assert_eq!(std::fs::read(real_dst.join("from_ambient_via_abs.txt")).unwrap(), payload);
+  assert_err(a2c.copy(file_url(&amb_copied), file_url(&esc_file_link)).await, FsErrorCode::InterceptDenied);
+  assert_err(a2c.copy(file_url(&amb_copied), file_url(&esc_dir_link.join("nope.txt"))).await, FsErrorCode::InterceptDenied);
+  assert_eq!(std::fs::read(&out_secret).unwrap(), b"OUTSIDE_SECRET");
+
+  // 3. Same-file copy detection through in-root absolute symlinks and single-file root without truncating
+  assert_eq!(fs.copy(file_url(&src_file), file_url(&abs_file_link)).await.unwrap(), payload.len() as u64);
+  assert_eq!(fs.copy(file_url(&abs_file_link), file_url(&src_file)).await.unwrap(), payload.len() as u64);
+  assert_eq!(fs.copy(file_url(&abs_src_dir_link.join("data.txt")), file_url(&abs_file_link)).await.unwrap(), payload.len() as u64);
+  assert_eq!(std::fs::read(&src_file).unwrap(), payload);
+
+  let single_fs = base_fs.with_intercept(FsIntercept::allow(file_url(&src_file).as_str(), FsPermissionSet::ALL)).unwrap();
+  assert_eq!(single_fs.copy(file_url(&src_file), file_url(&src_file)).await.unwrap(), payload.len() as u64);
+  assert_eq!(std::fs::read(&src_file).unwrap(), payload);
+
+  // 4. Escaping symlinks in confined copy are rejected with InterceptDenied
+  assert_err(fs.copy(file_url(&esc_file_link), file_url(&real_dst.join("stolen.txt"))).await, FsErrorCode::InterceptDenied);
+  assert_err(fs.copy(file_url(&src_file), file_url(&esc_file_link)).await, FsErrorCode::InterceptDenied);
+  assert_err(fs.copy(file_url(&src_file), file_url(&esc_dir_link.join("pwned.txt"))).await, FsErrorCode::InterceptDenied);
+  assert_eq!(std::fs::read(&out_secret).unwrap(), b"OUTSIDE_SECRET");
+  assert!(!outside.join("pwned.txt").exists());
+
+  // 5. Confined rename through valid in-root absolute parent symlinks
+  let mv_file = base.write("inside/real_src/move_me.txt", b"renamed-payload");
+  fs.rename(file_url(&abs_src_dir_link.join("move_me.txt")), file_url(&abs_dst_dir_link.join("moved_me.txt"))).await.unwrap();
+  assert!(!mv_file.exists());
+  assert_eq!(std::fs::read(real_dst.join("moved_me.txt")).unwrap(), b"renamed-payload");
+
+  // 6. Confined rename of a leaf symlink inside a symlinked parent preserves the leaf symlink itself
+  let leaf_target = base.write("inside/real_src/leaf_target.txt", b"keep-target");
+  let leaf_link = base.symlink("leaf_target.txt", "inside/real_src/leaf_link");
+  let moved_link = real_dst.join("moved_leaf_link");
+  fs.rename(file_url(&abs_src_dir_link.join("leaf_link")), file_url(&abs_dst_dir_link.join("moved_leaf_link"))).await.unwrap();
+  assert!(std::fs::symlink_metadata(&leaf_link).is_err());
+  assert!(leaf_target.exists(), "renaming a leaf symlink must not move its target");
+  assert!(std::fs::symlink_metadata(&moved_link).unwrap().file_type().is_symlink());
+  assert_eq!(std::fs::read_link(&moved_link).unwrap(), Path::new("leaf_target.txt"));
+
+  // 7. Confined trailing-slash directory rename (`require_dir = true`) through in-root absolute symlinks
+  let child_dir = base.mkdir("inside/real_src/child_dir");
+  base.write("inside/real_src/child_dir/item.txt", b"inside-dir");
+  fs.rename(dir_url(&abs_src_dir_link.join("child_dir")), dir_url(&abs_dst_dir_link.join("renamed_child_dir"))).await.unwrap();
+  assert!(!child_dir.exists());
+  assert_eq!(std::fs::read(real_dst.join("renamed_child_dir/item.txt")).unwrap(), b"inside-dir");
+
+  // Trailing-slash rename on an in-root absolute dir symlink renames the symlink itself without mutating the target dir
+  let dir_sym_src = base.symlink(&canon_dst_dir, "inside/dir_sym_src");
+  let dir_sym_dst = inside.join("dir_sym_dst");
+  fs.rename(dir_url(&dir_sym_src), dir_url(&dir_sym_dst)).await.unwrap();
+  assert!(std::fs::symlink_metadata(&dir_sym_src).is_err());
+  assert!(std::fs::symlink_metadata(&dir_sym_dst).unwrap().file_type().is_symlink());
+  assert!(real_dst.is_dir());
+
+  // Trailing-slash rename on a non-directory through an in-root absolute symlink returns NotADirectory
+  assert_err(fs.rename(dir_url(&abs_file_link), dir_url(&inside.join("not_a_dir"))).await, FsErrorCode::NotADirectory);
+
+  // 8. Escaping symlinks in confined rename (including trailing-slash) are rejected with InterceptDenied
+  assert_err(fs.rename(file_url(&esc_dir_link.join("secret.txt")), file_url(&real_dst.join("stolen.txt"))).await, FsErrorCode::InterceptDenied);
+  assert_err(fs.rename(file_url(&src_file), file_url(&esc_dir_link.join("pwned.txt"))).await, FsErrorCode::InterceptDenied);
+  assert_err(fs.rename(dir_url(&esc_dir_link), dir_url(&inside.join("esc_renamed"))).await, FsErrorCode::InterceptDenied);
+  assert!(std::fs::symlink_metadata(&esc_dir_link).is_ok());
+  assert_eq!(std::fs::read(&out_secret).unwrap(), b"OUTSIDE_SECRET");
+}
+
+#[tokio::test]
 async fn local_standalone_file_rule_all_ops_atomic_sibling_isolation_and_symlink_denial() {
   let base = TempDir::new("standalone-file-rule");
   let outside = TempDir::new("standalone-outside");

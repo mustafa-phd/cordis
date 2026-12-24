@@ -1069,7 +1069,7 @@ mod watcher {
 
   use cordis_fs::local::watcher::{DebounceQueue, classify_event_kind, watch_path};
   use cordis_fs::{FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, WriteOptions};
-  use notify::event::{CreateKind, EventKind, ModifyKind, RemoveKind, RenameMode};
+  use notify::event::{CreateKind, DataChange, EventKind, MetadataKind, ModifyKind, RemoveKind, RenameMode};
   use url::Url;
 
   #[cfg(unix)]
@@ -1126,10 +1126,15 @@ mod watcher {
       (EventKind::Modify(ModifyKind::Name(RenameMode::From)), false, false, true, Some(WatchEventKind::RemoveDir)),
       (EventKind::Modify(ModifyKind::Name(RenameMode::From)), false, false, false, Some(WatchEventKind::Modify)),
       (EventKind::Modify(ModifyKind::Name(RenameMode::Any)), false, false, true, Some(WatchEventKind::RemoveDir)),
-      (EventKind::Modify(ModifyKind::Name(RenameMode::Any)), true, true, false, None),
+      (EventKind::Modify(ModifyKind::Name(RenameMode::Any)), true, true, false, Some(WatchEventKind::CreateDir)),
+      (EventKind::Modify(ModifyKind::Name(RenameMode::To)), true, true, false, Some(WatchEventKind::CreateDir)),
       (EventKind::Modify(ModifyKind::Name(RenameMode::Both)), false, false, true, Some(WatchEventKind::RemoveDir)),
       (EventKind::Modify(ModifyKind::Name(RenameMode::Both)), false, false, false, Some(WatchEventKind::Modify)),
-      (EventKind::Modify(ModifyKind::Name(RenameMode::Both)), true, true, false, None),
+      (EventKind::Modify(ModifyKind::Name(RenameMode::Both)), true, true, false, Some(WatchEventKind::CreateDir)),
+      (EventKind::Modify(ModifyKind::Data(DataChange::Any)), true, true, false, None),
+      (EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)), true, true, false, None),
+      (EventKind::Modify(ModifyKind::Any), true, true, false, None),
+      (EventKind::Any, true, true, false, None),
       (EventKind::Create(CreateKind::Folder), true, true, false, Some(WatchEventKind::CreateDir)),
     ] {
       assert_eq!(classify_event_kind(&kind, exists, is_dir, was_dir), exp);
@@ -1659,17 +1664,24 @@ mod watcher {
     assert_eq!(rem.kind, WatchEventKind::Remove);
     tokio::time::timeout(Duration::from_secs(3), async { while !ch_rx.recv().await.unwrap().as_str().ends_with("/tree/nested") {} }).await.unwrap();
 
-    // 4. Intra-root dir rename -> RemoveDir on old_dir, then RemoveDir on new_dir
+    // 4. Intra-root dir rename -> RemoveDir on old_dir and CreateDir on new_dir, then RemoveDir on new_dir
     let new_dir = r.join("new_dir");
     std::fs::rename(&old_dir, &new_dir).unwrap();
-    wait_kind(&mut rx, "/old_dir/", WatchEventKind::RemoveDir).await;
+    let ren_evs = wait_for_suffixes(&mut rx, &["/old_dir/", "/new_dir/"], Duration::from_secs(3)).await;
+    assert!(ren_evs.iter().any(|e| e.url.as_str().ends_with("/old_dir/") && e.kind == WatchEventKind::RemoveDir), "expected RemoveDir on /old_dir/: {ren_evs:?}");
+    assert!(ren_evs.iter().any(|e| e.url.as_str().ends_with("/new_dir/") && e.kind == WatchEventKind::CreateDir), "expected CreateDir on /new_dir/: {ren_evs:?}");
     sync_watcher_with_sentinel(r.path(), &mut rx, "sync_ren.txt", "/sync_ren.txt").await;
     std::fs::remove_dir_all(&new_dir).unwrap();
     wait_kind(&mut rx, "/new_dir/", WatchEventKind::RemoveDir).await;
+
+    // 5. Moving an empty directory into a watched root emits CreateDir (without firing on_change)
+    let empty_staged = out.mkdir("empty_moved_in");
+    std::fs::rename(&empty_staged, r.join("empty_moved_in")).unwrap();
+    wait_kind(&mut rx, "/empty_moved_in/", WatchEventKind::CreateDir).await;
     sync_watcher_with_sentinel(r.path(), &mut rx, "sync_end.txt", "/sync_end.txt").await;
 
     let ch = changes.lock().unwrap().clone();
-    for dir_name in ["/pre_existing", "/dynamic_dir", "/moved_in", "/moved_in/sub", "/moved_in/sub/deep", "/old_dir", "/new_dir", "/subdir"] {
+    for dir_name in ["/pre_existing", "/dynamic_dir", "/moved_in", "/moved_in/sub", "/moved_in/sub/deep", "/old_dir", "/new_dir", "/empty_moved_in", "/subdir"] {
       assert!(!ch.iter().any(|u| u.as_str().trim_end_matches('/').ends_with(dir_name)), "on_change must not fire for dir {dir_name}: {ch:?}");
     }
     assert!(!all_evs.lock().unwrap().iter().any(|e| (e.url.as_str().ends_with("/subdir") || e.url.as_str().ends_with("/dynamic_dir")) && e.kind == WatchEventKind::Modify));
