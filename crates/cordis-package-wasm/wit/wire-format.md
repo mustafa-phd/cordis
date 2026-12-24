@@ -2,7 +2,7 @@
 
 This document specifies the binary wire framing carried inside `list<u8>` payloads across the [`plugin.wit`](./plugin.wit) (`cordis:plugin@1.0.0`) WebAssembly Component Model ABI. It is intended for non-Rust WASM plugin authors (Go, TinyGo, Zig, C/C++, AssemblyScript, TypeScript/ComponentizeJS, Python, etc.) who cannot import `cordis-package-wasm` or `cordis-package-sdk` directly.
 
-The canonical Rust DTO definitions live in [`crates/cordis-package-wasm/src/wire.rs`](../src/wire.rs).
+The canonical Rust DTO definitions live in [`crates/cordis-package-wasm/src/lib.rs`](../src/lib.rs) (`pub mod wire`).
 
 ## 1. Codec Overview
 
@@ -29,21 +29,18 @@ All structured payloads exchanged over `cordis:plugin@1.0.0` use raw **[postcard
 ## 2. ABI Entry Points (`plugin.wit`)
 
 - **`guest.apply(config: list<u8>) -> result<_, string>`**
-  - Empty `config` (`[]`) represents an empty configuration entry map (decoding cleanly into both `()` and `#[serde(default)]` structs).
-  - When `cordis.yml` supplies a `config:` block (or when the plugin manifest declares a `config_schema`), non-empty `config` bytes are encoded as `Vec<WasmConfigEntry>` (host schema validation also accepts `ConfigValue`).
-  - Without `Vec<WasmConfigEntry>` framing, `config` may carry a positional `postcard`-encoded configuration struct agreed upon by the host and plugin.
-  - Exact `postcard` layout of `Vec<WasmConfigEntry>` (`varint(count)` followed by `count` entries in field order):
-    - `WasmConfigEntry`: `{ key: String, value: WasmConfigValue, nodes: Vec<WasmConfigValue> }`
-    - `WasmConfigField`: `{ key: String, node: u32 }`
-    - `WasmConfigValue` (enum, 0-based `varint` discriminant):
-      - `0 = Null` (no payload)
-      - `1 = Bool(bool)`
-      - `2 = Int(i64)` (ZigZag varint)
-      - `3 = Float(f64)` (IEEE 754 little-endian 8 bytes)
-      - `4 = String(String)` (`varint(len)` + UTF-8 bytes)
-      - `5 = Array(Vec<u32>)` (each `u32` is a 0-based index into the enclosing `WasmConfigEntry.nodes`)
-      - `6 = Object(Vec<WasmConfigField>)` (each `WasmConfigField.node` is a 0-based index into the enclosing `WasmConfigEntry.nodes`)
-    - Decoders must reject out-of-bounds `nodes` indices and excessive nesting depth (SDK limit: `MAX_CONFIG_DECODE_DEPTH = 32`).
+  - Empty `config` (`[]`) represents an empty configuration (decoding cleanly into `()`, `Option<T>`, and `#[serde(default)]` structs).
+  - When `cordis.yml` supplies a `config:` block (or when the plugin manifest declares a `config_schema`), non-empty `config` bytes are encoded as `WireConfigValue` (wire-compatible with `cordis_spec::ConfigValue`).
+  - Without `WireConfigValue` framing, `config` may carry a positional `postcard`-encoded configuration struct agreed upon by the host and plugin.
+  - Exact `postcard` layout of `WireConfigValue` (enum, 0-based `varint` discriminant):
+    - `0 = Null` (no payload)
+    - `1 = Bool(bool)` (`0x00` or `0x01`)
+    - `2 = Int(i64)` (ZigZag varint)
+    - `3 = Float(f64)` (IEEE 754 little-endian 8 bytes)
+    - `4 = String(String)` (`varint(len)` + UTF-8 bytes)
+    - `5 = Array(Vec<WireConfigValue>)` (`varint(count)` followed by `count` `WireConfigValue` elements)
+    - `6 = Object(Vec<(String, WireConfigValue)>)` (`varint(count)` followed by `count` `(key, value)` pairs)
+  - Decoders must enforce bounded nesting depth (SDK limit: `MAX_CONFIG_DECODE_DEPTH = 32`).
 - **`host.emit(topic: string, payload: list<u8>) -> result<u32, string>`** and **`guest.on-event(topic: string, payload: list<u8>) -> result<_, string>`**
   - `payload` is raw `postcard`-encoded bytes for the event topic (not wrapped in an extra envelope inside the guest ABI).
   - Events are subject to `allowed_events`, `max_payload_bytes`, and `max_event_hops` (default `8`); capability denials, payload overflows, hop-limit exhaustion, missing wire, and publish failures return `Err(string)`, while an authorized emit with zero subscribers returns `Ok(0)`.

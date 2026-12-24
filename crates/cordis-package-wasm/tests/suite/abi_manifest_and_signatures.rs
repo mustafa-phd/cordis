@@ -185,11 +185,11 @@ mod host_abi_manifest_and_profiles {
   use cordis_integrity::{ML_DSA_65_SEED_LEN, MlDsa65Keypair, TrustStore, blake3_hash};
   use cordis_package_wasm::manifest::{DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, load_wasm_sidecar_manifest_confined};
   use cordis_package_wasm::{
-    CompileOptions, ComponentOptions, DEFAULT_MAX_OPEN_HTTP_STREAMS, DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS, WasmArtifactSignatureBody, WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmConfigEntry,
-    WasmConfigField, WasmConfigFieldType, WasmConfigSchema, WasmConfigValue, WasmHostError, WasmManifestLimits, WasmPluginAbiVersion, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest,
-    WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcCallerContext, WasmRpcService, WasmSource, WasmTrapKind, WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode, decode_postcard,
-    decode_wasm_envelope, encode_postcard, encode_wasm_envelope, find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, manifest_canonical_digest, sign_wasm_artifact,
-    verify_wasm_envelope_with_digest_at, wasm_signature_sidecar_path,
+    CompileOptions, ComponentOptions, DEFAULT_MAX_OPEN_HTTP_STREAMS, DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS, WasmArtifactSignatureBody, WasmCapabilityCeilingPolicy, WasmCapabilitySet,
+    WasmConfigFieldType, WasmConfigSchema, WasmHostError, WasmManifestLimits, WasmPluginAbiVersion, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits,
+    WasmResourceProfile, WasmRpcCallerContext, WasmRpcService, WasmSource, WasmTrapKind, WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode, WireConfigValue, decode_postcard, decode_wasm_envelope,
+    encode_postcard, encode_wasm_envelope, find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, manifest_canonical_digest, sign_wasm_artifact, verify_wasm_envelope_with_digest_at,
+    wasm_signature_sidecar_path,
   };
   use cordis_spec::ConfigValue;
   use std::collections::HashSet;
@@ -564,9 +564,13 @@ mod host_abi_manifest_and_profiles {
     assert_eq!(TrustStore::load_from_path(&custom).unwrap().len(), 1);
     assert_eq!(TrustStore::load_from_path(&dir.join("release.trust.postcard")).unwrap().len(), 1);
 
-    // Empty config entries, HTTP u32 wire framing, LogLevel discriminants & LogEntry builders
-    let cfg = WasmPluginConfig::from_entries(&[]).unwrap();
-    assert!(cfg.as_bytes().is_empty() && cfg == WasmPluginConfig::empty());
+    // Empty config, deny-by-default WASI defaults, HTTP u32 wire framing, LogLevel discriminants & LogEntry builders
+    let cfg = WasmPluginConfig::empty();
+    assert!(cfg.as_bytes().is_empty());
+    for profile in [WasmResourceProfile::Minimal, WasmResourceProfile::Standard, WasmResourceProfile::Polyglot] {
+      let lim = WasmResourceLimits::from_profile(profile);
+      assert!(!lim.wasi_allow_stdout && !lim.wasi_allow_stderr && !lim.wasi_allow_env && !lim.wasi_allow_args && !lim.wasi_allow_wall_clock && !lim.wasi_allow_monotonic_clock);
+    }
 
     use cordis_package_sdk::services::http::{HttpStreamReadRequest, HttpStreamWriteResponse};
     use cordis_package_sdk::services::logger::{LogEntry, LogLevel};
@@ -912,7 +916,6 @@ mod host_abi_manifest_and_profiles {
 
   #[test]
   fn config_entry_validation_and_sidecar_confinement() {
-    let scalar = |k: &str, v: WasmConfigValue| WasmConfigEntry { key: k.into(), value: v, nodes: Vec::new() };
     let opt = WasmConfigSchema::new()
       .with_field("name", WasmConfigFieldType::String, false)
       .with_field("count", WasmConfigFieldType::Int, false)
@@ -922,63 +925,38 @@ mod host_abi_manifest_and_profiles {
       .with_field("tags", WasmConfigFieldType::Array, false)
       .with_field("meta", WasmConfigFieldType::Object, false)
       .with_field("extra", WasmConfigFieldType::Any, false);
-    opt.validate_config_entries("p", &[]).unwrap();
+    opt.validate_config_value("p", Some(&ConfigValue::object(Vec::new()))).unwrap();
     opt
-      .validate_config_entries(
+      .validate_config_value(
         "p",
-        &[
-          scalar("name", WasmConfigValue::String("cordis".into())),
-          scalar("count", WasmConfigValue::Int(42)),
-          scalar("ratio", WasmConfigValue::Int(2)),
-          scalar("amount", WasmConfigValue::Float(1.5)),
-          scalar("enabled", WasmConfigValue::Bool(true)),
-          scalar("tags", WasmConfigValue::Array(Vec::new())),
-          WasmConfigEntry { key: "meta".into(), value: WasmConfigValue::Object(vec![WasmConfigField { key: "k".into(), node: 0 }]), nodes: vec![WasmConfigValue::Bool(true)] },
-          scalar("extra", WasmConfigValue::Null),
-          scalar("undeclared", WasmConfigValue::Bool(false)),
-        ],
+        Some(&ConfigValue::object(vec![
+          ("name".into(), ConfigValue::String("cordis".into())),
+          ("count".into(), ConfigValue::Int(42)),
+          ("ratio".into(), ConfigValue::Int(2)),
+          ("amount".into(), ConfigValue::Float(1.5)),
+          ("enabled".into(), ConfigValue::Bool(true)),
+          ("tags".into(), ConfigValue::Array(Vec::new())),
+          ("meta".into(), ConfigValue::object(vec![("k".into(), ConfigValue::Bool(true))])),
+          ("extra".into(), ConfigValue::Null),
+          ("undeclared".into(), ConfigValue::Bool(false)),
+        ])),
       )
       .unwrap();
-    assert!(opt.validate_config_entries("p", &[scalar("", WasmConfigValue::Null)]).unwrap_err().to_string().contains("empty config field key"));
-    assert!(
-      opt
-        .validate_config_entries("p", &[scalar("name", WasmConfigValue::String("a".into())), scalar("name", WasmConfigValue::String("b".into()))])
-        .unwrap_err()
-        .to_string()
-        .contains("duplicate config field `name`")
-    );
 
     let strict = WasmConfigSchema::new().with_strict(true).with_field("api_key", WasmConfigFieldType::String, true).with_field("retries", WasmConfigFieldType::Int, false).with_field(
       "nested",
       WasmConfigFieldType::Object,
       false,
     );
-    strict.validate_config_entries("p", &[scalar("api_key", WasmConfigValue::String("ok".into())), scalar("retries", WasmConfigValue::Null)]).unwrap();
+    strict.validate_config_value("p", Some(&ConfigValue::object(vec![("api_key".into(), ConfigValue::String("ok".into())), ("retries".into(), ConfigValue::Null)]))).unwrap();
     for bad in [
-      vec![],
-      vec![scalar("api_key", WasmConfigValue::Null)],
-      vec![scalar("api_key", WasmConfigValue::String("ok".into())), scalar("unknown", WasmConfigValue::Bool(true))],
-      vec![WasmConfigEntry { key: String::new(), value: WasmConfigValue::Object(Vec::new()), nodes: Vec::new() }, scalar("unknown", WasmConfigValue::Bool(true))],
-      vec![WasmConfigEntry { key: String::new(), value: WasmConfigValue::Object(vec![WasmConfigField { key: "api_key".into(), node: 0 }]), nodes: vec![WasmConfigValue::String("s".into())] }],
-      vec![scalar("api_key", WasmConfigValue::String("s".into())), scalar("retries", WasmConfigValue::String("nope".into()))],
-      vec![
-        scalar("api_key", WasmConfigValue::String("s".into())),
-        WasmConfigEntry {
-          key: "nested".into(),
-          value: WasmConfigValue::Object(vec![WasmConfigField { key: "k".into(), node: 0 }, WasmConfigField { key: "k".into(), node: 1 }]),
-          nodes: vec![WasmConfigValue::String("a".into()), WasmConfigValue::String("b".into())],
-        },
-      ],
-      vec![
-        scalar("api_key", WasmConfigValue::String("s".into())),
-        WasmConfigEntry { key: "nested".into(), value: WasmConfigValue::Object(vec![WasmConfigField { key: String::new(), node: 0 }]), nodes: vec![WasmConfigValue::String("v".into())] },
-      ],
-      vec![
-        scalar("api_key", WasmConfigValue::String("s".into())),
-        WasmConfigEntry { key: "nested".into(), value: WasmConfigValue::Object(vec![WasmConfigField { key: "k".into(), node: 5 }]), nodes: vec![WasmConfigValue::String("v".into())] },
-      ],
+      ConfigValue::object(Vec::new()),
+      ConfigValue::object(vec![("api_key".into(), ConfigValue::Null)]),
+      ConfigValue::object(vec![("api_key".into(), ConfigValue::String("ok".into())), ("unknown".into(), ConfigValue::Bool(true))]),
+      ConfigValue::object(vec![("api_key".into(), ConfigValue::String("s".into())), ("retries".into(), ConfigValue::String("nope".into()))]),
+      ConfigValue::String("not-an-object".into()),
     ] {
-      assert!(strict.validate_config_entries("p", &bad).is_err());
+      assert!(strict.validate_config_value("p", Some(&bad)).is_err());
     }
 
     // Sidecar discovery precedence, confined loading, oversized & non-regular rejection
@@ -1074,18 +1052,10 @@ mod host_abi_manifest_and_profiles {
       WasmConfigFieldType::Int,
       false,
     ));
-    let scalar = |k: &str, v: WasmConfigValue| WasmConfigEntry { key: k.into(), value: v, nodes: Vec::new() };
     let bad_cfgs = [
       WasmPluginConfig::empty(),
       WasmPluginConfig::from_value(&ConfigValue::object(vec![("token".into(), ConfigValue::String("a".into())), ("extra".into(), ConfigValue::Bool(true))])).unwrap(),
-      WasmPluginConfig::from_entries(&[WasmConfigEntry {
-        key: String::new(),
-        value: WasmConfigValue::Object(vec![WasmConfigField { key: "token".into(), node: 0 }]),
-        nodes: vec![WasmConfigValue::String("a".into())],
-      }])
-      .unwrap(),
-      WasmPluginConfig::from_entries(&[scalar("token", WasmConfigValue::String("a".into())), scalar("token", WasmConfigValue::String("b".into()))]).unwrap(),
-      WasmPluginConfig::from_entries(&[scalar("token", WasmConfigValue::String("a".into())), scalar("retries", WasmConfigValue::String("bad".into()))]).unwrap(),
+      WasmPluginConfig::from_value(&WireConfigValue::Object(vec![("token".into(), WireConfigValue::String("a".into())), ("retries".into(), WireConfigValue::String("bad".into()))])).unwrap(),
     ];
     for cfg in bad_cfgs {
       let (_, snap) = mount_with_manifest(&ctx, &loader, compiled.clone(), schema_m.clone(), cfg, None).await;
@@ -1093,7 +1063,7 @@ mod host_abi_manifest_and_profiles {
     }
     for ok_cfg in [
       WasmPluginConfig::from_value(&ConfigValue::object(vec![("token".into(), ConfigValue::String("abc".into())), ("retries".into(), ConfigValue::Int(3))])).unwrap(),
-      WasmPluginConfig::from_entries(&[scalar("token", WasmConfigValue::String("abc".into())), scalar("retries", WasmConfigValue::Int(2))]).unwrap(),
+      WasmPluginConfig::from_value(&WireConfigValue::Object(vec![("token".into(), WireConfigValue::String("abc".into())), ("retries".into(), WireConfigValue::Int(2))])).unwrap(),
     ] {
       let obs = WasmPluginObserver::new();
       let (f, snap) = mount_with_manifest(&ctx, &loader, compiled.clone(), schema_m.clone(), ok_cfg, Some(obs.clone())).await;

@@ -186,7 +186,7 @@ mod doc_sync {
     let active = loader.wasi_policy();
     assert_eq!(active.stdio_mode, bounded.stdio_mode);
     assert_eq!(bounded.stdio_mode, WasmWasiStdioMode::BoundedLogger);
-    assert!(active.effective_allow_stdout() && active.effective_allow_stderr());
+    assert!(!active.effective_allow_stdout() && !active.effective_allow_stderr());
     assert!(active.env.is_empty() && active.args.is_empty());
     assert!(!active.allow_wall_clock && !active.allow_monotonic_clock);
     assert_eq!(drop_stdio.stdio_mode, WasmWasiStdioMode::Drop);

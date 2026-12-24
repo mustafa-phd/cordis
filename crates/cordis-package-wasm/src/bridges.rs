@@ -110,7 +110,7 @@ mod net {
       HttpRequestBodyCloseRequest, HttpRequestBodyCloseResponse, HttpRequestBodyReadRequest, HttpResponseEnvelope, HttpStreamChunkRequest, HttpStreamChunkResponse, HttpStreamRouteCloseRequest,
       HttpStreamRouteCloseResponse, HttpStreamRouteResponse, RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse,
     };
-    use crate::{WasmInstanceAffinity, WasmInstancePin, WasmPluginHandle, WasmPluginHandleSlot, WasmRpcCallerContext, WasmRpcService};
+    use crate::{WasmPluginHandle, WasmPluginHandleSlot, WasmRpcCallerContext, WasmRpcService};
     use cordis_core::lock::lock;
     use cordis_core::{Context, FiberState};
     use cordis_server::{BodyLimit, BoxByteStream, HttpError, HttpMiddleware, HttpRoute, RouteOptions, Server, ServerError};
@@ -301,8 +301,6 @@ mod net {
 
     struct InboundStreamState {
       handle: WasmPluginHandle,
-      affinity: WasmInstanceAffinity,
-      pin: Option<WasmInstancePin>,
       stream_id: u64,
       pending_initial: Option<Vec<u8>>,
       max_payload_bytes: usize,
@@ -317,26 +315,17 @@ mod net {
           && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
           let handle = self.handle.clone();
-          let affinity = self.affinity;
-          let pin = self.pin.take();
           let stream_id = self.stream_id;
           rt.spawn(async move {
-            let _pin = pin;
-            let _ = handle
-              .call_service_typed_on_instance::<HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse>(affinity, SERVICE_SERVER, "stream_close", &HttpStreamRouteCloseRequest { stream_id })
-              .await;
+            let _ = handle.call_service_typed::<HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse>(SERVICE_SERVER, "stream_close", &HttpStreamRouteCloseRequest { stream_id }).await;
           });
         }
       }
     }
 
-    fn build_streaming_body(
-      handle: WasmPluginHandle, affinity: WasmInstanceAffinity, pin: WasmInstancePin, stream_id: u64, initial_chunk: Vec<u8>, max_payload_bytes: usize, inbound_guard: Option<InboundRequestGuard>,
-    ) -> BoxByteStream {
+    fn build_streaming_body(handle: WasmPluginHandle, stream_id: u64, initial_chunk: Vec<u8>, max_payload_bytes: usize, inbound_guard: Option<InboundRequestGuard>) -> BoxByteStream {
       let state = InboundStreamState {
         handle,
-        affinity,
-        pin: Some(pin),
         stream_id,
         pending_initial: (!initial_chunk.is_empty()).then_some(initial_chunk),
         max_payload_bytes,
@@ -356,8 +345,7 @@ mod net {
         loop {
           match st
             .handle
-            .call_service_typed_on_instance::<HttpStreamChunkRequest, HttpStreamChunkResponse>(
-              st.affinity,
+            .call_service_typed::<HttpStreamChunkRequest, HttpStreamChunkResponse>(
               SERVICE_SERVER,
               "stream_chunk",
               &HttpStreamChunkRequest { stream_id: st.stream_id, max_bytes: Some(u32::try_from(chunk_budget).unwrap_or(u32::MAX)) },
@@ -394,12 +382,6 @@ mod net {
       }))
     }
 
-    type RouteDedupKey = (Option<u64>, String, String, String, RouteMode);
-
-    fn route_dedup_key(owner: Option<u64>, spec: &RouteMountSpec) -> RouteDedupKey {
-      (owner, spec.method.clone(), spec.path.clone(), spec.event_name.clone(), spec.mode)
-    }
-
     fn apply_response_head(res: &cordis_server::Response, status: u16, status_text: String, headers: Vec<(String, String)>) {
       res.status(status);
       if !status_text.is_empty() {
@@ -420,7 +402,6 @@ mod net {
       bridge: Option<(u64, WasmHttpBridge)>,
       routes: super::super::OwnedBridgeTable<RouteRecord>,
       inbound_streams: super::super::OwnedBridgeTable<Arc<InboundRequestStreamHandle>>,
-      route_dedup: std::collections::HashMap<RouteDedupKey, u64>,
       max_global_routes: usize,
       max_inbound_stream_bytes: usize,
       reserved_prefixes: Vec<String>,
@@ -433,7 +414,6 @@ mod net {
           bridge: None,
           routes: super::super::OwnedBridgeTable::default(),
           inbound_streams: super::super::OwnedBridgeTable::default(),
-          route_dedup: std::collections::HashMap::new(),
           max_global_routes: DEFAULT_MAX_GLOBAL_ROUTES,
           max_inbound_stream_bytes: DEFAULT_MAX_INBOUND_STREAM_BYTES,
           reserved_prefixes: DEFAULT_RESERVED_ROUTE_PREFIXES.iter().map(|s| (*s).to_owned()).collect(),
@@ -444,17 +424,11 @@ mod net {
 
     impl RegistryInner {
       fn insert_route(&mut self, id: u64, owner: Option<u64>, rec: RouteRecord) {
-        self.route_dedup.entry(route_dedup_key(owner, &rec.spec)).or_insert(id);
         self.routes.insert(id, owner, rec);
       }
 
       fn remove_route(&mut self, id: u64) -> Option<super::super::OwnedBridgeEntry<RouteRecord>> {
-        let entry = self.routes.remove(id)?;
-        let key = route_dedup_key(entry.owner, &entry.value.spec);
-        if self.route_dedup.get(&key) == Some(&id) {
-          self.route_dedup.remove(&key);
-        }
-        Some(entry)
+        self.routes.remove(id)
       }
 
       fn get_owned_inbound_stream(&self, id: u64, caller: &WasmRpcCallerContext) -> Result<Arc<InboundRequestStreamHandle>, String> {
@@ -468,7 +442,7 @@ mod net {
       map_err: impl Fn(crate::WasmHostError) -> ServerError,
     ) -> Result<(), ServerError> {
       if outbound_streaming {
-        let (resp, affinity, pin) = handle.call_service_typed_with_pin::<Req, HttpStreamRouteResponse>(SERVICE_SERVER, ev, envelope).await.map_err(map_err)?;
+        let resp = handle.call_service_typed::<Req, HttpStreamRouteResponse>(SERVICE_SERVER, ev, envelope).await.map_err(map_err)?;
         if resp.initial_chunk.len() > max_payload_bytes {
           return Err(ServerError::internal(format!("streaming response initial chunk ({} bytes) exceeds maximum allowed ({max_payload_bytes} bytes)", resp.initial_chunk.len())));
         }
@@ -476,7 +450,7 @@ mod net {
         if resp.eof {
           res.bytes(resp.initial_chunk);
         } else {
-          res.stream(build_streaming_body(handle, affinity, pin, resp.stream_id, resp.initial_chunk, max_payload_bytes, guard.take()));
+          res.stream(build_streaming_body(handle, resp.stream_id, resp.initial_chunk, max_payload_bytes, guard.take()));
         }
       } else {
         let resp = handle.call_service_typed::<Req, HttpResponseEnvelope>(SERVICE_SERVER, ev, envelope).await.map_err(map_err)?;
@@ -726,11 +700,6 @@ mod net {
                 "register_duplex_streaming_route" => RouteMode::DuplexStreaming,
                 _ => RouteMode::Buffered,
               };
-              if caller.is_secondary_apply() {
-                let key = (caller.owner_id(), req.method, req.path, req.event_name, mode);
-                let existing = lock(&registry.inner).route_dedup.get(&key).copied().unwrap_or(0);
-                return encode_rpc_bounded(&RegisterRouteResponse { route_id: existing }, max_bytes);
-              }
               let (id, active_bridge, mount_spec) = {
                 let mut g = lock(&registry.inner);
                 if !caller.is_host() {
@@ -3383,15 +3352,8 @@ pub mod timer {
     }
   }
 
-  #[derive(Clone, PartialEq, Eq, Hash)]
-  enum TimerDedupKey {
-    Schedule { owner: Option<u64>, delay_ms: u64, repeat: bool, event_name: String },
-    Cron { owner: Option<u64>, expression: String, utc_offset_secs: i32, event_name: String },
-  }
-
   struct TimerEntry {
     name: Option<String>,
-    dedup_key: Option<TimerDedupKey>,
     handle: TimerHandle,
     timeout_phase: Option<Arc<AtomicU8>>,
   }
@@ -3400,7 +3362,6 @@ pub mod timer {
   struct TimerBridgeState {
     handles: super::OwnedBridgeTable<TimerEntry>,
     named: BTreeMap<String, NamedEntry>,
-    dedup: std::collections::HashMap<TimerDedupKey, u64>,
   }
 
   impl TimerBridgeState {
@@ -3408,11 +3369,8 @@ pub mod timer {
       self.named.get(name).filter(|e| is_owned_by_caller(caller, e.owner))
     }
 
-    fn insert_handle(&mut self, id: u64, owner: Option<u64>, name: Option<String>, dedup_key: Option<TimerDedupKey>, handle: TimerHandle, timeout_phase: Option<Arc<AtomicU8>>) {
-      if let Some(ref key) = dedup_key {
-        self.dedup.entry(key.clone()).or_insert(id);
-      }
-      self.handles.insert(id, owner, TimerEntry { name, dedup_key, handle, timeout_phase });
+    fn insert_handle(&mut self, id: u64, owner: Option<u64>, name: Option<String>, handle: TimerHandle, timeout_phase: Option<Arc<AtomicU8>>) {
+      self.handles.insert(id, owner, TimerEntry { name, handle, timeout_phase });
     }
 
     fn remove_handle(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<TimerEntry>> {
@@ -3421,11 +3379,6 @@ pub mod timer {
         && self.named.get(name).is_some_and(|n| n.timer_id == id)
       {
         self.named.remove(name);
-      }
-      if let Some(ref key) = entry.value.dedup_key
-        && self.dedup.get(key) == Some(&id)
-      {
-        self.dedup.remove(key);
       }
       Some(entry)
     }
@@ -3475,13 +3428,13 @@ pub mod timer {
 
   #[allow(clippy::too_many_arguments)]
   fn commit_timer_handle(
-    mut g: std::sync::MutexGuard<'_, TimerBridgeState>, state: &Arc<Mutex<TimerBridgeState>>, caller: &WasmRpcCallerContext, id: u64, dedup_key: Option<TimerDedupKey>,
-    named: Option<(String, NamedEntry)>, handle: TimerHandle, timeout_phase: Option<Arc<AtomicU8>>, old_removed: Option<super::OwnedBridgeEntry<TimerEntry>>, max_bytes: usize,
+    mut g: std::sync::MutexGuard<'_, TimerBridgeState>, state: &Arc<Mutex<TimerBridgeState>>, caller: &WasmRpcCallerContext, id: u64, named: Option<(String, NamedEntry)>, handle: TimerHandle,
+    timeout_phase: Option<Arc<AtomicU8>>, old_removed: Option<super::OwnedBridgeEntry<TimerEntry>>, max_bytes: usize,
   ) -> Result<Vec<u8>, String> {
     let inserted = try_commit_timeout_phase(timeout_phase.as_ref());
     if inserted {
       let name = named.as_ref().map(|(n, _)| n.clone());
-      g.insert_handle(id, caller.owner_id(), name, dedup_key, handle, timeout_phase);
+      g.insert_handle(id, caller.owner_id(), name, handle, timeout_phase);
       if let Some((n, entry)) = named {
         g.named.insert(n, entry);
       }
@@ -3507,10 +3460,6 @@ pub mod timer {
         "timer", method, payload, max_bytes;
         "schedule" (req: ScheduleTimerRequest) => {
           caller.check_event_capability(&req.event_name)?;
-          let dedup_key = TimerDedupKey::Schedule { owner: caller.owner_id(), delay_ms: req.delay_ms, repeat: req.repeat, event_name: req.event_name.clone() };
-          if caller.is_secondary_apply() {
-            return encode_rpc_bounded(&ScheduleTimerResponse { timer_id: lock(&state).dedup.get(&dedup_key).copied().unwrap_or(0) }, max_bytes);
-          }
           let delay = validate_delay_ms(req.delay_ms, caller.min_timer_interval_ms())?;
           let g = lock(&state);
           check_timer_quota(&g, caller)?;
@@ -3525,7 +3474,7 @@ pub mod timer {
           } else {
             schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev: req.event_name, data }, None)
           };
-          commit_timer_handle(g, &state, caller, id, Some(dedup_key), None, h, timeout_phase, None, max_bytes)
+          commit_timer_handle(g, &state, caller, id, None, h, timeout_phase, None, max_bytes)
         },
         "cancel" (req: CancelTimerRequest) -> {
           let cancelled = super::remove_owned_entry(&state, req.timer_id, caller, |g| &g.handles, TimerBridgeState::remove_handle, |v| v.handle.dispose());
@@ -3533,10 +3482,6 @@ pub mod timer {
         },
         "schedule_cron" (req: ScheduleCronRequest) => {
           caller.check_event_capability(&req.event_name)?;
-          let dedup_key = TimerDedupKey::Cron { owner: caller.owner_id(), expression: req.expression.clone(), utc_offset_secs: req.utc_offset_secs, event_name: req.event_name.clone() };
-          if caller.is_secondary_apply() {
-            return encode_rpc_bounded(&ScheduleTimerResponse { timer_id: lock(&state).dedup.get(&dedup_key).copied().unwrap_or(0) }, max_bytes);
-          }
           let sched = CronSchedule::parse_with_offset(&req.expression, req.utc_offset_secs).map_err(|e| e.to_string())?;
           let g = lock(&state);
           check_timer_quota(&g, caller)?;
@@ -3545,17 +3490,13 @@ pub mod timer {
             let (root, ev, data) = (root.clone(), Arc::clone(&ev), Arc::clone(&data));
             async move { emit_wasm_event(&root, &ev, &data) }
           });
-          commit_timer_handle(g, &state, caller, id, Some(dedup_key), None, h, None, None, max_bytes)
+          commit_timer_handle(g, &state, caller, id, None, h, None, None, max_bytes)
         },
         "schedule_named" (req: ScheduleNamedTimerRequest) => {
           caller.check_event_capability(&req.event_name)?;
           validate_timer_name(&req.name)?;
           if is_reserved_name_for_caller(caller, &req.name) {
             return Err(format!("access denied: timer name {:?} is reserved", req.name));
-          }
-          if caller.is_secondary_apply() {
-            let existing = lock(&state).named.get(&req.name).filter(|e| e.owner == caller.owner_id()).map_or(0, |e| e.timer_id);
-            return encode_rpc_bounded(&ScheduleTimerResponse { timer_id: existing }, max_bytes);
           }
           let validated_kind = match &req.kind {
             NamedTimerKind::Timeout { delay_ms } => (Some(validate_delay_ms(*delay_ms, caller.min_timer_interval_ms())?), None, false),
@@ -3608,7 +3549,7 @@ pub mod timer {
           };
           let old_removed = existing.and_then(|(_, old_id)| g.remove_handle(old_id));
           let named = Some((name, NamedEntry { timer_id: id, owner: caller.owner_id(), kind: req.kind, paused, metrics }));
-          commit_timer_handle(g, &state, caller, id, None, named, handle, timeout_phase, old_removed, max_bytes)
+          commit_timer_handle(g, &state, caller, id, named, handle, timeout_phase, old_removed, max_bytes)
         },
         "cancel_named" | "pause_named" | "resume_named" | "get_named" (req: NamedTimerRequest) => {
           validate_timer_name(&req.name)?;
@@ -3710,9 +3651,6 @@ pub mod ssr {
     }
   }
 
-  type HeadDedupKey = (Option<u64>, i32, Arc<str>);
-  type SlotDedupKey = (Option<u64>, Arc<str>, i32, StoredSlotSource);
-
   fn head_element_bytes(el: &SsrHeadElement) -> usize {
     el.byte_len()
   }
@@ -3784,71 +3722,40 @@ pub mod ssr {
 
   pub const DEFAULT_HEAD_HOOK_CONCURRENCY: usize = 16;
 
-  struct SsrSnapshot {
-    head_hooks: Vec<(Arc<str>, WasmPluginHandleSlot, bool)>,
-    slots_by_name: HashMap<Arc<str>, Vec<(StoredSlotSource, Option<WasmPluginHandleSlot>)>>,
-    max_collected_head_elements: usize,
-    max_collected_head_bytes: usize,
-    max_rendered_slot_bytes: usize,
-    head_hook_concurrency: usize,
-  }
-
-  impl Default for SsrSnapshot {
-    fn default() -> Self {
-      Self {
-        head_hooks: Vec::new(),
-        slots_by_name: HashMap::new(),
-        max_collected_head_elements: MAX_COLLECTED_HEAD_ELEMENTS,
-        max_collected_head_bytes: MAX_COLLECTED_HEAD_BYTES,
-        max_rendered_slot_bytes: MAX_RENDERED_SLOT_BYTES,
-        head_hook_concurrency: DEFAULT_HEAD_HOOK_CONCURRENCY,
-      }
-    }
-  }
+  type HeadHookSnap = (Arc<str>, WasmPluginHandleSlot, bool);
+  type SlotProviderSnap = (StoredSlotSource, Option<WasmPluginHandleSlot>);
+  type HeadSnapshot = Arc<[HeadHookSnap]>;
+  type SlotSnapshotMap = HashMap<Arc<str>, Arc<[SlotProviderSnap]>>;
 
   struct SsrInner {
     head_hooks: super::OwnedBridgeTable<HeadHookEntry>,
     head_order: BTreeSet<(i32, u64)>,
-    head_dedup: HashMap<HeadDedupKey, u64>,
     slot_providers: super::OwnedBridgeTable<SlotProviderEntry>,
     slots_by_name: HashMap<Arc<str>, BTreeSet<(i32, u64)>>,
-    slot_dedup: HashMap<SlotDedupKey, u64>,
     max_global_head_hooks: usize,
     max_global_slot_providers: usize,
-    max_collected_head_elements: usize,
-    max_collected_head_bytes: usize,
-    max_rendered_slot_bytes: Arc<AtomicUsize>,
-    head_hook_concurrency: usize,
-    snapshot: Arc<RwLock<Arc<SsrSnapshot>>>,
-    dirty: Arc<AtomicBool>,
+    head_snapshot: Arc<RwLock<HeadSnapshot>>,
+    head_dirty: Arc<AtomicBool>,
+    slots_snapshot: Arc<RwLock<SlotSnapshotMap>>,
   }
 
   impl SsrInner {
-    fn new(snapshot: Arc<RwLock<Arc<SsrSnapshot>>>, dirty: Arc<AtomicBool>, max_rendered_slot_bytes: Arc<AtomicUsize>) -> Self {
+    fn new(head_snapshot: Arc<RwLock<HeadSnapshot>>, head_dirty: Arc<AtomicBool>, slots_snapshot: Arc<RwLock<SlotSnapshotMap>>) -> Self {
       Self {
         head_hooks: super::OwnedBridgeTable::default(),
         head_order: BTreeSet::new(),
-        head_dedup: HashMap::new(),
         slot_providers: super::OwnedBridgeTable::default(),
         slots_by_name: HashMap::new(),
-        slot_dedup: HashMap::new(),
         max_global_head_hooks: MAX_GLOBAL_HEAD_HOOKS,
         max_global_slot_providers: MAX_GLOBAL_SLOT_PROVIDERS,
-        max_collected_head_elements: MAX_COLLECTED_HEAD_ELEMENTS,
-        max_collected_head_bytes: MAX_COLLECTED_HEAD_BYTES,
-        max_rendered_slot_bytes,
-        head_hook_concurrency: DEFAULT_HEAD_HOOK_CONCURRENCY,
-        snapshot,
-        dirty,
+        head_snapshot,
+        head_dirty,
+        slots_snapshot,
       }
     }
 
-    fn mark_dirty(&self) {
-      self.dirty.store(true, Ordering::Release);
-    }
-
-    fn publish_snapshot(&self) -> Arc<SsrSnapshot> {
-      let head_hooks = self
+    fn publish_head_snapshot(&self) -> HeadSnapshot {
+      let head_hooks: HeadSnapshot = self
         .head_order
         .iter()
         .filter_map(|&(_, id)| {
@@ -3856,56 +3763,45 @@ pub mod ssr {
           h.handle_slot.clone().map(|s| (Arc::clone(&h.event_name), s, h.trusted))
         })
         .collect();
-      let slots_by_name = self
-        .slots_by_name
-        .iter()
-        .map(|(name, order)| {
-          let providers = order
-            .iter()
-            .filter_map(|&(_, id)| {
-              let p = self.slot_providers.get(id)?;
-              Some((p.source.clone(), p.handle_slot.clone()))
-            })
-            .collect();
-          (Arc::clone(name), providers)
-        })
-        .collect();
-      let next = Arc::new(SsrSnapshot {
-        head_hooks,
-        slots_by_name,
-        max_collected_head_elements: self.max_collected_head_elements,
-        max_collected_head_bytes: self.max_collected_head_bytes,
-        max_rendered_slot_bytes: self.max_rendered_slot_bytes.load(Ordering::Acquire),
-        head_hook_concurrency: self.head_hook_concurrency,
-      });
-      *write(&self.snapshot) = Arc::clone(&next);
-      self.dirty.store(false, Ordering::Release);
-      next
+      *write(&self.head_snapshot) = Arc::clone(&head_hooks);
+      self.head_dirty.store(false, Ordering::Release);
+      head_hooks
+    }
+
+    fn update_slot_snapshot(&self, slot_name: &Arc<str>) {
+      let mut snap = write(&self.slots_snapshot);
+      if let Some(order) = self.slots_by_name.get(slot_name) {
+        let providers: Arc<[SlotProviderSnap]> = order
+          .iter()
+          .filter_map(|&(_, id)| {
+            let p = self.slot_providers.get(id)?;
+            Some((p.source.clone(), p.handle_slot.clone()))
+          })
+          .collect();
+        snap.insert(Arc::clone(slot_name), providers);
+      } else {
+        snap.remove(slot_name);
+      }
     }
 
     fn insert_head_hook(&mut self, id: u64, owner: Option<u64>, entry: HeadHookEntry) {
-      self.head_dedup.entry((owner, entry.priority, Arc::clone(&entry.event_name))).or_insert(id);
       self.head_order.insert((entry.priority, id));
       self.head_hooks.insert(id, owner, entry);
-      self.mark_dirty();
+      self.head_dirty.store(true, Ordering::Release);
     }
 
     fn remove_head_hook(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<HeadHookEntry>> {
       let entry = self.head_hooks.remove(id)?;
       self.head_order.remove(&(entry.value.priority, id));
-      let key = (entry.owner, entry.value.priority, Arc::clone(&entry.value.event_name));
-      if self.head_dedup.get(&key) == Some(&id) {
-        self.head_dedup.remove(&key);
-      }
-      self.mark_dirty();
+      self.head_dirty.store(true, Ordering::Release);
       Some(entry)
     }
 
     fn insert_slot_provider(&mut self, id: u64, owner: Option<u64>, entry: SlotProviderEntry) {
-      self.slot_dedup.entry((owner, Arc::clone(&entry.slot_name), entry.priority, entry.source.clone())).or_insert(id);
-      self.slots_by_name.entry(Arc::clone(&entry.slot_name)).or_default().insert((entry.priority, id));
+      let slot_name = Arc::clone(&entry.slot_name);
+      self.slots_by_name.entry(Arc::clone(&slot_name)).or_default().insert((entry.priority, id));
       self.slot_providers.insert(id, owner, entry);
-      self.mark_dirty();
+      self.update_slot_snapshot(&slot_name);
     }
 
     fn remove_slot_provider(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<SlotProviderEntry>> {
@@ -3916,11 +3812,7 @@ pub mod ssr {
           self.slots_by_name.remove(&entry.value.slot_name);
         }
       }
-      let key = (entry.owner, Arc::clone(&entry.value.slot_name), entry.value.priority, entry.value.source.clone());
-      if self.slot_dedup.get(&key) == Some(&id) {
-        self.slot_dedup.remove(&key);
-      }
-      self.mark_dirty();
+      self.update_slot_snapshot(&entry.value.slot_name);
       Some(entry)
     }
   }
@@ -3928,9 +3820,11 @@ pub mod ssr {
   #[derive(Clone)]
   pub struct SsrBridge {
     inner: Arc<Mutex<SsrInner>>,
-    snapshot: Arc<RwLock<Arc<SsrSnapshot>>>,
-    dirty: Arc<AtomicBool>,
+    head_snapshot: Arc<RwLock<HeadSnapshot>>,
+    head_dirty: Arc<AtomicBool>,
+    slots_snapshot: Arc<RwLock<SlotSnapshotMap>>,
     max_rendered_slot_bytes: Arc<AtomicUsize>,
+    head_hook_concurrency: Arc<AtomicUsize>,
     next_id: Arc<AtomicU64>,
   }
 
@@ -3942,24 +3836,26 @@ pub mod ssr {
 
   impl SsrBridge {
     pub fn new() -> Self {
-      let snapshot = Arc::new(RwLock::new(Arc::new(SsrSnapshot::default())));
-      let dirty = Arc::new(AtomicBool::new(false));
-      let max_rendered_slot_bytes = Arc::new(AtomicUsize::new(MAX_RENDERED_SLOT_BYTES));
+      let head_snapshot: Arc<RwLock<HeadSnapshot>> = Arc::new(RwLock::new(Arc::from([])));
+      let head_dirty = Arc::new(AtomicBool::new(false));
+      let slots_snapshot: Arc<RwLock<SlotSnapshotMap>> = Arc::new(RwLock::new(HashMap::new()));
       Self {
-        inner: Arc::new(Mutex::new(SsrInner::new(Arc::clone(&snapshot), Arc::clone(&dirty), Arc::clone(&max_rendered_slot_bytes)))),
-        snapshot,
-        dirty,
-        max_rendered_slot_bytes,
+        inner: Arc::new(Mutex::new(SsrInner::new(Arc::clone(&head_snapshot), Arc::clone(&head_dirty), Arc::clone(&slots_snapshot)))),
+        head_snapshot,
+        head_dirty,
+        slots_snapshot,
+        max_rendered_slot_bytes: Arc::new(AtomicUsize::new(MAX_RENDERED_SLOT_BYTES)),
+        head_hook_concurrency: Arc::new(AtomicUsize::new(DEFAULT_HEAD_HOOK_CONCURRENCY)),
         next_id: Arc::new(AtomicU64::new(1)),
       }
     }
 
-    fn load_snapshot(&self) -> Arc<SsrSnapshot> {
-      if !self.dirty.load(Ordering::Acquire) {
-        return Arc::clone(&read(&self.snapshot));
+    fn load_head_snapshot(&self) -> HeadSnapshot {
+      if !self.head_dirty.load(Ordering::Acquire) {
+        return Arc::clone(&read(&self.head_snapshot));
       }
       let g = lock(&self.inner);
-      if self.dirty.load(Ordering::Acquire) { g.publish_snapshot() } else { Arc::clone(&read(&self.snapshot)) }
+      if self.head_dirty.load(Ordering::Acquire) { g.publish_head_snapshot() } else { Arc::clone(&read(&self.head_snapshot)) }
     }
 
     pub fn with_max_global_head_hooks(self, max: usize) -> Self {
@@ -3973,18 +3869,12 @@ pub mod ssr {
     }
 
     pub fn with_max_rendered_slot_bytes(self, max: usize) -> Self {
-      let g = lock(&self.inner);
       self.max_rendered_slot_bytes.store(max, Ordering::Release);
-      g.mark_dirty();
-      drop(g);
       self
     }
 
     pub fn with_head_hook_concurrency(self, concurrency: usize) -> Self {
-      let mut g = lock(&self.inner);
-      g.head_hook_concurrency = concurrency.max(1);
-      g.mark_dirty();
-      drop(g);
+      self.head_hook_concurrency.store(concurrency.max(1), Ordering::Release);
       self
     }
 
@@ -4009,18 +3899,18 @@ pub mod ssr {
       if in_ssr_render() {
         return Vec::new();
       }
-      let snap = self.load_snapshot();
-      if snap.head_hooks.is_empty() {
+      let head_hooks = self.load_head_snapshot();
+      if head_hooks.is_empty() {
         return Vec::new();
       }
       let Ok(payload) = crate::encode_postcard(&(path, title)) else {
         return Vec::new();
       };
-      let (max_elements, max_bytes, concurrency) = (snap.max_collected_head_elements, snap.max_collected_head_bytes, snap.head_hook_concurrency.max(1));
+      let (max_elements, max_bytes, concurrency) = (MAX_COLLECTED_HEAD_ELEMENTS, MAX_COLLECTED_HEAD_BYTES, self.head_hook_concurrency.load(Ordering::Acquire).max(1));
       let mut out = Vec::new();
       let mut total_bytes = 0usize;
       let payload: Arc<[u8]> = payload.into();
-      let active: Vec<(Arc<str>, crate::WasmPluginHandle, bool)> = snap.head_hooks.iter().filter_map(|(ev, slot, trusted)| slot.get().map(|handle| (Arc::clone(ev), handle, *trusted))).collect();
+      let active: Vec<(Arc<str>, crate::WasmPluginHandle, bool)> = head_hooks.iter().filter_map(|(ev, slot, trusted)| slot.get().map(|handle| (Arc::clone(ev), handle, *trusted))).collect();
       IN_SSR_RENDER
         .scope(true, async {
           let mut stream = futures_util::stream::iter(active)
@@ -4062,10 +3952,9 @@ pub mod ssr {
       if in_ssr_render() {
         return None;
       }
-      let snap = self.load_snapshot();
-      let providers = snap.slots_by_name.get(slot_name)?;
-      let max_slot_bytes = snap.max_rendered_slot_bytes;
-      for (source, slot) in providers {
+      let providers = read(&self.slots_snapshot).get(slot_name).cloned()?;
+      let max_slot_bytes = self.max_rendered_slot_bytes.load(Ordering::Acquire);
+      for (source, slot) in providers.iter() {
         match source {
           StoredSlotSource::Text(text) => return Some((truncate_utf8(text, max_slot_bytes).to_owned(), max_slot_bytes)),
           StoredSlotSource::Event(event_name) => {
@@ -4101,8 +3990,6 @@ pub mod ssr {
   }
 
   #[cfg(feature = "bridge-template")]
-  const MAX_CONCURRENT_TEMPLATE_RENDERS: usize = 32;
-  #[cfg(feature = "bridge-template")]
   const TEMPLATE_RENDER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
   #[cfg(feature = "bridge-template")]
@@ -4122,24 +4009,16 @@ pub mod ssr {
   }
 
   pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
-    #[cfg(feature = "bridge-template")]
-    let render_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TEMPLATE_RENDERS));
     WasmRpcService::new_with_context(SERVICE_SSR, move |caller, method, payload| {
       let bridge = bridge.clone();
       let caller = caller.clone();
       let method = method.to_owned();
-      #[cfg(feature = "bridge-template")]
-      let render_permits = Arc::clone(&render_permits);
       Box::pin(async move {
         let max_bytes = caller.max_payload_bytes();
         rpc_dispatch! {
           "ssr", method.as_str(), payload, max_bytes;
           "register_head_hook" (req: RegisterHeadHookRequest) => {
             let event_name: Arc<str> = Arc::from(req.event_name);
-            if caller.is_secondary_apply() {
-              let key = (caller.owner_id(), req.priority, event_name);
-              return encode_rpc_bounded(&RegisterHeadHookResponse { hook_id: lock(&bridge.inner).head_dedup.get(&key).copied().unwrap_or(0) }, max_bytes);
-            }
             let id = {
               let mut g = lock(&bridge.inner);
               let global_max = g.max_global_head_hooks;
@@ -4164,10 +4043,6 @@ pub mod ssr {
             }
             let slot_name: Arc<str> = Arc::from(req.slot_name);
             let source = StoredSlotSource::from(req.source);
-            if caller.is_secondary_apply() {
-              let key = (caller.owner_id(), slot_name, req.priority, source);
-              return encode_rpc_bounded(&RegisterSlotProviderResponse { slot_id: lock(&bridge.inner).slot_dedup.get(&key).copied().unwrap_or(0) }, max_bytes);
-            }
             let id = {
               let mut g = lock(&bridge.inner);
               let global_max = g.max_global_slot_providers;
@@ -4208,7 +4083,7 @@ pub mod ssr {
                   self.0.store(true, Ordering::Release);
                 }
               }
-              let permit = render_permits.acquire_owned().await.map_err(|_| "template renderer unavailable".to_owned())?;
+              let permit = svc.acquire_render_permit().await.map_err(|e| redact_template_err(e).to_owned())?;
               let cancel = Arc::new(AtomicBool::new(false));
               let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
               let html = tokio::time::timeout(
