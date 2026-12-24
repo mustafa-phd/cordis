@@ -5,7 +5,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits};
-use cordis_package_wasm::wire::services::http::is_valid_http_token;
+use cordis_package_wasm::wire::services::http::{is_valid_http_field_value, is_valid_http_token};
 pub use cordis_package_wasm::wire::services::ssr::{FragmentBody, FragmentRequest, FragmentResponse, HeadElement, HtmlNode};
 use futures_util::{
   FutureExt,
@@ -435,10 +435,6 @@ impl PartialEq for ResponseMeta {
 }
 impl Eq for ResponseMeta {}
 
-fn is_valid_header_value(value: &str) -> bool {
-  value.bytes().all(|b| !b.is_ascii_control())
-}
-
 impl ResponseMeta {
   pub fn new() -> Self {
     Self::default()
@@ -456,7 +452,7 @@ impl ResponseMeta {
   }
   fn push_header(&self, name: String, value: String, replace: bool) -> bool {
     is_valid_http_token(&name)
-      && is_valid_header_value(&value)
+      && is_valid_http_field_value(&value)
       && self.mutate(|g| {
         if replace {
           g.headers.retain(|(_, k, _)| !k.eq_ignore_ascii_case(&name));
@@ -473,7 +469,7 @@ impl ResponseMeta {
   pub fn redirect(&self, status: u16, location: impl Into<String>) -> bool {
     let location = location.into();
     (300..=399).contains(&status)
-      && is_valid_header_value(&location)
+      && is_valid_http_field_value(&location)
       && self.mutate(|g| {
         g.status = Some(status);
         g.headers.retain(|(_, k, _)| !k.eq_ignore_ascii_case("location"));

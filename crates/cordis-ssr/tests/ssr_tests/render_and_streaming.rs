@@ -372,11 +372,18 @@ fn response_meta_lifecycle_validation_and_apply_headers() {
   for bad_name in ["", "Bad Name", "X-Test:evil", "X-Test\r\nInjected", "X-Test\n", "X-Test\r", "X-Test\0", "X-Test\t", "X-Test\x1f", "X-Test\x7f", "X-Test(1)", "X-Test/1", "X-Test=1", "X-Tést"] {
     assert!(!meta_obj.insert_header(bad_name, "value") && !meta_obj.append_header(bad_name, "value"));
   }
-  for bad_val in ["ok\r\nX-Injected: evil", "line1\nline2", "line1\rline2", "has\0nul", "has\ttab", "has\x01soh", "has\x0bvtab", "has\x0cff", "has\x1fus", "has\x7fdel"] {
+  for bad_val in ["ok\r\nX-Injected: evil", "line1\nline2", "line1\rline2", "has\0nul", "has\x01soh", "has\x08bs", "has\x0bvtab", "has\x0cff", "has\x1fus", "has\x7fdel"] {
     assert!(!meta_obj.insert_header("cache-control", bad_val) && !meta_obj.insert_header("X-New", bad_val) && !meta_obj.append_header("Set-Cookie", bad_val) && !meta_obj.redirect(302, bad_val));
   }
   assert_eq!(meta_obj.status(), Some(404));
   assert_eq!(meta_obj.headers(), baseline);
+
+  // RFC 9110 field-value allows HTAB (0x09)
+  let tab_meta = ResponseMeta::new();
+  assert!(tab_meta.insert_header("X-Tab", "has\ttab"));
+  assert!(tab_meta.append_header("X-Tab-Append", "a\tb"));
+  assert!(tab_meta.redirect(302, "/next\tpath") && tab_meta.status() == Some(302));
+  assert_eq!(tab_meta.headers(), vec![("X-Tab".into(), "has\ttab".into()), ("X-Tab-Append".into(), "a\tb".into()), ("location".into(), "/next\tpath".into())]);
 
   assert!(!meta_obj.redirect(200, "/nope") && !meta_obj.redirect(400, "/nope"));
   assert!(meta_obj.insert_header("!#$%&'*+-.^_`|~09azAZ", "valid value; key=1"));
