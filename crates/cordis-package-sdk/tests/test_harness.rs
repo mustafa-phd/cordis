@@ -315,3 +315,96 @@ fn test_harness_raii_isolation_panic_safety_and_legacy_helpers() {
   assert_eq!(provide("after", |_, _| Ok(Vec::new())).unwrap_err(), GuestError::Host(UNSUPPORTED_HOST_MSG.to_string()));
   assert_eq!(call_raw("after", "m", b"").unwrap_err(), UNSUPPORTED_HOST_MSG);
 }
+
+#[test]
+fn http_request_stream_finish_ownership_transfer_and_boundary_paths() {
+  use std::cell::RefCell;
+  use std::rc::Rc;
+
+  let harness = TestHarness::new();
+  let next_id = Rc::new(RefCell::new(500u64));
+  let writes = Rc::new(RefCell::new(Vec::<(u64, Vec<u8>)>::new()));
+  let finishes = Rc::new(RefCell::new(Vec::<u64>::new()));
+  let closes = Rc::new(RefCell::new(Vec::<u64>::new()));
+
+  let next_id_cb = Rc::clone(&next_id);
+  let writes_cb = Rc::clone(&writes);
+  let finishes_cb = Rc::clone(&finishes);
+  let closes_cb = Rc::clone(&closes);
+
+  harness
+    .mock_method::<http::HttpStreamRequestOpenRequest, http::HttpStreamRequestOpenResponse, _>(SERVICE_HTTP, "stream_request_open", move |_| {
+      let mut id = next_id_cb.borrow_mut();
+      let assigned = *id;
+      *id += 1;
+      Ok(http::HttpStreamRequestOpenResponse { stream_id: assigned })
+    })
+    .mock_method::<http::HttpStreamWriteRequest, http::HttpStreamWriteResponse, _>(SERVICE_HTTP, "stream_write", move |req| {
+      writes_cb.borrow_mut().push((req.stream_id, req.chunk.clone()));
+      match req.stream_id {
+        // Simulate partial write for >3-byte chunks and 0 written for empty chunks.
+        500 => Ok(http::HttpStreamWriteResponse { written: u32::try_from(req.chunk.len().min(3)).expect("fits u32") }),
+        501 => Err(String::from("transient write backpressure")),
+        other => Err(format!("unexpected write stream_id {other}")),
+      }
+    })
+    .mock_method::<http::HttpStreamFinishRequest, http::HttpStreamOpenResponse, _>(SERVICE_HTTP, "stream_finish", move |req| {
+      finishes_cb.borrow_mut().push(req.stream_id);
+      match req.stream_id {
+        // Reuse the same stream_id (500) to verify HttpRequestStream::drop does not close it on transfer.
+        500 => Ok(http::HttpStreamOpenResponse { stream_id: 500, status: 200, headers: vec![(String::from("x-reused"), String::from("yes"))] }),
+        501 => Err(String::from("upload aborted on finish")),
+        502 => Ok(http::HttpStreamOpenResponse { stream_id: 602, status: 413, headers: vec![(String::from("x-reason"), String::from("too-large"))] }),
+        other => Err(format!("unexpected finish stream_id {other}")),
+      }
+    })
+    .mock_method::<http::HttpStreamReadRequest, http::HttpStreamReadResponse, _>(SERVICE_HTTP, "stream_read", |req| match req.stream_id {
+      500 => Ok(http::HttpStreamReadResponse { chunk: b"ok".to_vec(), eof: false }),
+      602 => Err(String::from("HTTP stream 602 already closed")),
+      other => Err(format!("unexpected read stream_id {other}")),
+    })
+    .mock_method::<http::HttpStreamCloseRequest, http::HttpStreamCloseResponse, _>(SERVICE_HTTP, "stream_close", move |req| {
+      closes_cb.borrow_mut().push(req.stream_id);
+      Ok(http::HttpStreamCloseResponse { closed: true })
+    });
+
+  let open_req = http::HttpStreamRequestOpenRequest::post("https://example.test/upload");
+
+  // 1) Partial chunk + empty chunk writes followed by finish() reusing the same stream_id.
+  let mut req_500 = HttpRequestStream::open(&open_req).expect("open 500");
+  assert_eq!(req_500.stream_id(), 500);
+  assert_eq!(req_500.write(b"abcdef").expect("partial write"), 3);
+  assert_eq!(req_500.write(b"").expect("empty chunk write"), 0);
+  assert_eq!(req_500.write(b"def").expect("remainder write"), 3);
+
+  let mut resp_500 = req_500.finish().expect("finish transfers ownership with reused stream_id");
+  assert!(closes.borrow().is_empty(), "finish() must not emit stream_close on ownership transfer");
+  assert_eq!(resp_500.stream_id(), 500);
+  assert!(resp_500.is_success());
+  assert_eq!(resp_500.header("x-reused"), Some("yes"));
+  assert_eq!(resp_500.read(Some(16)).expect("read reused stream").chunk, b"ok");
+  assert!(!resp_500.is_closed());
+  drop(resp_500);
+  assert_eq!(*closes.borrow(), vec![500]);
+
+  // 2) Non-terminal write error leaves stream open; subsequent finish() error propagates without double-close.
+  let mut req_501 = HttpRequestStream::open(&open_req).expect("open 501");
+  assert_eq!(req_501.write(b"bad").unwrap_err(), "transient write backpressure");
+  assert!(!req_501.is_closed());
+  assert_eq!(req_501.finish().unwrap_err(), "upload aborted on finish");
+  assert_eq!(*closes.borrow(), vec![500], "failed finish() must not emit stream_close on drop");
+
+  // 3) Empty-body finish() returning non-2xx response whose read() hits a host-closed error suppresses drop close.
+  let req_502 = HttpRequestStream::open(&open_req).expect("open 502");
+  let mut resp_602 = req_502.finish().expect("finish 502 into 413 response");
+  assert_eq!(resp_602.stream_id(), 602);
+  assert!(resp_602.is_client_error());
+  assert_eq!(resp_602.header("x-reason"), Some("too-large"));
+  assert!(resp_602.read(Some(64)).unwrap_err().contains("already closed"));
+  assert!(resp_602.is_closed());
+  drop(resp_602);
+
+  assert_eq!(*writes.borrow(), vec![(500, b"abcdef".to_vec()), (500, Vec::new()), (500, b"def".to_vec()), (501, b"bad".to_vec())]);
+  assert_eq!(*finishes.borrow(), vec![500, 501, 502]);
+  assert_eq!(*closes.borrow(), vec![500]);
+}
