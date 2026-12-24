@@ -5,7 +5,7 @@ use bytes::Bytes;
 #[cfg(not(target_arch = "wasm32"))]
 use bytes::BytesMut;
 use cordis_core::lock::{lock, read, write};
-use cordis_integrity::codec::{PostcardDecodeError, decode_postcard_bounded};
+use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard_with_limits};
 #[cfg(not(target_arch = "wasm32"))]
 use futures_util::StreamExt;
 use futures_util::{Stream, stream};
@@ -575,7 +575,9 @@ impl Request {
     http::from_json_slice(&self.body_bytes().await?).map_err(|e| herr_code(400, e, "INVALID_JSON"))
   }
   pub async fn postcard<T: DeserializeOwned>(&self) -> Res<T> {
-    decode_postcard_bounded(&self.body_bytes().await?).map_err(|e| match e {
+    let bytes = self.body_bytes().await?;
+    let max_bytes = self.effective_body_limit().unwrap_or(usize::MAX);
+    decode_postcard_with_limits(&bytes, max_bytes, DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| match e {
       PostcardDecodeError::PayloadTooLarge { .. } => payload_too_large(),
       other => herr_code(400, other.to_string(), "INVALID_POSTCARD"),
     })
@@ -599,6 +601,14 @@ impl Request {
     let bytes = self.body_bytes().await?;
     serde_urlencoded::from_bytes(&bytes).map_err(|e| herr_code(400, e.to_string(), "INVALID_FORM"))
   }
+}
+
+fn sanitize_status_text(raw: String) -> Option<String> {
+  let val = match http::sanitize_header_value(&raw) {
+    Cow::Borrowed(_) => raw,
+    Cow::Owned(s) => s,
+  };
+  (!val.is_empty()).then_some(val)
 }
 
 #[derive(Clone)]
@@ -625,13 +635,14 @@ impl Response {
     let g = lock(&self.inner);
     g.0.status_text.clone().unwrap_or_else(|| crate::protocol::default_status_message(g.0.status).to_owned())
   }
+  /// Sets a custom HTTP reason phrase (sanitized to strip CR/LF and control bytes).
+  ///
+  /// `Server::inject` preserves any non-empty sanitized `status_text` in [`HttpResponseData`].
+  /// Live HTTP/1.1 responses encoded via `ntex` forward known standard static reason phrases
+  /// and fall back to the canonical reason phrase for arbitrary dynamic strings to avoid
+  /// leaking per-request heap allocations into `'static`.
   pub fn set_status_text(&self, text: impl Into<String>) -> &Self {
-    let raw = text.into();
-    let val = match http::sanitize_header_value(&raw) {
-      Cow::Borrowed(_) => raw,
-      Cow::Owned(s) => s,
-    };
-    lock(&self.inner).0.status_text = (!val.is_empty()).then_some(val);
+    lock(&self.inner).0.status_text = sanitize_status_text(text.into());
     self
   }
   pub fn header(&self, name: impl AsRef<str>) -> Option<String> {
@@ -823,8 +834,13 @@ impl Response {
   #[cfg(not(target_arch = "wasm32"))]
   fn apply_data(&self, d: HttpResponseData) {
     self.with_data(|dst, fin| {
+      let same_status = dst.status == d.status;
       dst.status = d.status;
-      dst.status_text = d.status_text.or_else(|| dst.status_text.take());
+      dst.status_text = match d.status_text {
+        Some(text) => Some(text),
+        None if same_status => dst.status_text.take(),
+        None => None,
+      };
       dst.headers.extend_from(&d.headers);
       (dst.body, *fin) = (d.body, true);
     });
@@ -1333,6 +1349,27 @@ pub mod http {
       return false;
     };
     httpdate::parse_http_date(ims.trim()).is_ok_and(|ims_time| res_time <= ims_time)
+  }
+
+  /// Evaluates an `If-Range` precondition per RFC 9110 §13.1.5.
+  ///
+  /// Returns `true` when no `If-Range` header is present or when the validator matches via
+  /// strong ETag comparison (rejecting weak `W/` tags) or exact HTTP-date comparison against `mtime_ms`.
+  pub fn if_range_matches(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
+    let Some(ir) = h.get_cow("if-range") else {
+      return true;
+    };
+    let val = ir.trim();
+    if val.is_empty() || val.starts_with("W/") || val.starts_with("w/") {
+      return false;
+    }
+    if val.starts_with('"') {
+      return val.len() >= 2 && val.ends_with('"') && etag.is_some_and(|e| !e.starts_with("W/") && !e.starts_with("w/") && e == val);
+    }
+    let Some(res_time) = mtime_ms.filter(|&m| m >= 0).and_then(|m| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs((m / 1000) as u64))) else {
+      return false;
+    };
+    httpdate::parse_http_date(val).is_ok_and(|ir_time| res_time == ir_time)
   }
 
   pub fn to_json_vec<T: Serialize>(v: &T) -> Result<Vec<u8>, String> {
@@ -2279,7 +2316,7 @@ pub mod server {
         };
         let out = h(env).await?;
         let mut res = HttpResponseData::new(out.status, out.body);
-        res.status_text = (!out.status_text.is_empty()).then_some(out.status_text);
+        res.status_text = super::sanitize_status_text(out.status_text);
         out.headers.into_iter().for_each(|(k, v)| res.headers.append(k, v));
         Ok(Some(res))
       })
@@ -2848,6 +2885,24 @@ pub mod server {
     encode_ntex_response(resp)
   }
 
+  fn static_reason_phrase(text: &str) -> Option<&'static str> {
+    const PHRASES: &[&str] = &[
+      "Continue", "Switching Protocols", "Processing", "Early Hints", "OK", "Created", "Accepted", "Non-Authoritative Information", "No Content", "Reset Content", "Partial Content", "Multi-Status",
+      "Already Reported", "IM Used", "Multiple Choices", "Moved Permanently", "Found", "See Other", "Not Modified", "Use Proxy", "Temporary Redirect", "Permanent Redirect", "Bad Request",
+      "Unauthorized", "Payment Required", "Forbidden", "Not Found", "Method Not Allowed", "Not Acceptable", "Proxy Authentication Required", "Request Timeout", "Conflict", "Gone", "Length Required",
+      "Precondition Failed", "Payload Too Large", "URI Too Long", "Unsupported Media Type", "Range Not Satisfiable", "Expectation Failed", "I'm a teapot", "Misdirected Request",
+      "Unprocessable Entity", "Locked", "Failed Dependency", "Too Early", "Upgrade Required", "Precondition Required", "Too Many Requests", "Request Header Fields Too Large",
+      "Unavailable For Legal Reasons", "Internal Server Error", "Not Implemented", "Bad Gateway", "Service Unavailable", "Gateway Timeout", "HTTP Version Not Supported", "Variant Also Negotiates",
+      "Insufficient Storage", "Loop Detected", "Not Extended", "Network Authentication Required",
+    ];
+    PHRASES.iter().copied().find(|&p| p == text)
+  }
+
+  /// Encodes [`HttpResponseData`] into an `ntex` [`HttpResponse`].
+  ///
+  /// Because `ntex` requires `&'static str` for custom HTTP/1.1 reason phrases, known standard
+  /// phrases from `resp.status_text` are forwarded via `ResponseHead::reason` while arbitrary
+  /// dynamic strings fall back to the status code's canonical reason phrase without leaking heap memory.
   fn encode_ntex_response(resp: HttpResponseData) -> HttpResponse {
     use ntex::{
       http::body::{Body, SizedStream},
@@ -2856,6 +2911,9 @@ pub mod server {
     type BoxErr = std::rc::Rc<dyn std::error::Error>;
     let code = resp.status_code();
     let mut b = HttpResponse::builder(code);
+    if let Some(reason) = resp.status_text.as_deref().and_then(static_reason_phrase) {
+      b.reason(reason);
+    }
     let close = resp.force_close || resp.headers.get_all("connection").into_iter().any(|v| v.eq_ignore_ascii_case("close"));
     let mut r = match resp.body {
       FinalizedBody::Empty => b.build(),
@@ -3890,7 +3948,10 @@ pub mod middleware {
       let Some(spec) = hdr.trim().strip_prefix("bytes=") else {
         return Ok(None);
       };
-      let (s, e) = spec.split_once('-').filter(|_| !spec.contains(',') && total > 0).ok_or("range")?;
+      if spec.contains(',') {
+        return Ok(None);
+      }
+      let (s, e) = spec.split_once('-').filter(|_| total > 0).ok_or("range")?;
       let (s, e) = (s.trim(), e.trim());
       let (a, b) = if s.is_empty() {
         (total.saturating_sub(e.parse::<u64>().ok().filter(|&n| n > 0).ok_or("range")?), total - 1)
@@ -3904,7 +3965,7 @@ pub mod middleware {
     #[cfg(not(target_arch = "wasm32"))]
     mod native {
       use super::{DotfilesPolicy, StaticConfig, mime_type_for_path, parse_single_byte_range};
-      use crate::http::{format_http_date, is_fresh};
+      use crate::http::{format_http_date, if_range_matches, is_fresh};
       use crate::native_rt::{negotiate_precompressed, prefix_from_path};
       use crate::{HttpResponseData, HttpRoute, Request, Response, RouteNext, RouteOptions, Server, ServerError};
       use bytes::Bytes;
@@ -4120,7 +4181,7 @@ pub mod middleware {
             return Ok(None);
           }
           let range = match (st.cfg.accept_ranges, req.headers().get_cow("range")) {
-            (true, Some(rh)) => match parse_single_byte_range(&rh, s.size) {
+            (true, Some(rh)) if if_range_matches(req.headers(), etag.as_deref(), last_mod.is_some().then_some(s.mtime_ms)) => match parse_single_byte_range(&rh, s.size) {
               Ok(r) => r,
               Err(_) => {
                 res.with_data(|d, fin| {

@@ -1655,7 +1655,7 @@ mod extractors_and_handlers {
       })
       .unwrap();
     server
-      .on_with_options(&ctx, "POST", "/postcard-big", RouteOptions::new().with_body_limit(BodyLimit::Unlimited), |req, res| async move {
+      .on_with_options(&ctx, "POST", "/postcard-capped", RouteOptions::new().with_body_limit(BodyLimit::Bytes(128)), |req, res| async move {
         let _: Vec<u8> = req.postcard().await?;
         res.text("ok");
         Ok(())
@@ -1706,7 +1706,7 @@ mod extractors_and_handlers {
       ("/postcard", vec![0xff, 0xff], 400, "INVALID_POSTCARD"),
       ("/postcard", trailing_pc, 400, "INVALID_POSTCARD"),
       ("/postcard-nested", deep, 400, "INVALID_POSTCARD"),
-      ("/postcard-big", vec![0u8; 4 * 1024 * 1024 + 1], 413, "PAYLOAD_TOO_LARGE"),
+      ("/postcard-capped", vec![0u8; 256], 413, "PAYLOAD_TOO_LARGE"),
     ] {
       let r = send(&server, TestRequest::post(path).header("content-type", POSTCARD_CONTENT_TYPE).body(body)).await;
       assert_eq!((r.status(), r.json::<Value>()["code"].as_str()), (status, Some(code)));
@@ -2001,6 +2001,157 @@ mod extractors_and_handlers {
     assert_eq!(r4.status_text, None);
 
     assert_eq!(*observed.lock().unwrap(), vec!["Short And Stout", "Created", "CleanX-Evil: 1", "Accepted"]);
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn request_postcard_honors_configured_body_limit() {
+    let ctx = Context::new();
+    let server = start_server(&ctx, ServerConfig { compression: cordis_server::CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+
+    server
+      .on_with_options(&ctx, "POST", "/postcard-8m", RouteOptions::new().with_body_limit(BodyLimit::Bytes(8 * 1024 * 1024)), |req, res| async move {
+        let payload: Vec<u8> = req.postcard().await?;
+        res.json(&json!({ "len": payload.len() }))?;
+        Ok(())
+      })
+      .unwrap();
+    server
+      .on_with_options(&ctx, "POST", "/postcard-unlimited", RouteOptions::new().with_body_limit(BodyLimit::Unlimited), |req, res| async move {
+        let payload: Vec<u8> = req.postcard().await?;
+        res.json(&json!({ "len": payload.len() }))?;
+        Ok(())
+      })
+      .unwrap();
+    server
+      .on_with_options(&ctx, "POST", "/postcard-small", RouteOptions::new().with_body_limit(BodyLimit::Bytes(64)), |req, res| async move {
+        let payload: Vec<u8> = req.postcard().await?;
+        res.json(&json!({ "len": payload.len() }))?;
+        Ok(())
+      })
+      .unwrap();
+
+    let large_payload = vec![0x5a_u8; 4 * 1024 * 1024 + 1024];
+    let encoded_large = postcard::to_allocvec(&large_payload).unwrap();
+    assert!(encoded_large.len() > 4 * 1024 * 1024);
+
+    let r8m = send(&server, TestRequest::post("/postcard-8m").header("content-type", POSTCARD_CONTENT_TYPE).body(encoded_large.clone())).await;
+    assert_eq!((r8m.status(), r8m.json::<Value>()["len"].as_u64()), (200, Some(large_payload.len() as u64)));
+
+    let runlim = send(&server, TestRequest::post("/postcard-unlimited").header("content-type", POSTCARD_CONTENT_TYPE).body(encoded_large.clone())).await;
+    assert_eq!((runlim.status(), runlim.json::<Value>()["len"].as_u64()), (200, Some(large_payload.len() as u64)));
+
+    let small_exceeding = postcard::to_allocvec(&vec![0x5a_u8; 128]).unwrap();
+    let rsmall = send(&server, TestRequest::post("/postcard-small").header("content-type", POSTCARD_CONTENT_TYPE).body(small_exceeding)).await;
+    assert_eq!((rsmall.status(), rsmall.json::<Value>()["code"].as_str()), (413, Some("PAYLOAD_TOO_LARGE")));
+
+    let mut hdrs = Headers::new();
+    hdrs.set("content-type", POSTCARD_CONTENT_TYPE);
+    let rsmall_large = server.inject(Request::new("POST", "/postcard-small", hdrs, Some(encoded_large), BodyLimit::default())).await;
+    assert_eq!(rsmall_large.status, 413);
+
+    let mut trailing = postcard::to_allocvec(&vec![1u8, 2, 3]).unwrap();
+    trailing.push(0xff);
+    let rtrail = send(&server, TestRequest::post("/postcard-unlimited").header("content-type", POSTCARD_CONTENT_TYPE).body(trailing)).await;
+    assert_eq!((rtrail.status(), rtrail.json::<Value>()["code"].as_str()), (400, Some("INVALID_POSTCARD")));
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn response_status_text_apply_data_wasm_sanitization_and_live_tcp_contract() {
+    let ctx = Context::new();
+    let server = start_server(&ctx, ServerConfig { compression: cordis_server::CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+
+    server
+      .get(
+        &ctx,
+        "/apply/changed",
+        std::sync::Arc::new(|_req, res, _next| {
+          Box::pin(async move {
+            res.status(200).set_status_text("Stale Reason");
+            Ok(Some(cordis_server::HttpResponseData::new(201, bytes::Bytes::from_static(b"created"))))
+          })
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+
+    server
+      .get(
+        &ctx,
+        "/apply/same",
+        std::sync::Arc::new(|_req, res, _next| {
+          Box::pin(async move {
+            res.status(200).set_status_text("Kept Reason");
+            Ok(Some(cordis_server::HttpResponseData::new(200, bytes::Bytes::from_static(b"same"))))
+          })
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+
+    server
+      .register_typed_wasm_route(
+        &ctx,
+        "GET",
+        "/wasm/sanitize",
+        std::sync::Arc::new(|_env| {
+          Box::pin(async move { Ok(cordis_server::HttpResponseEnvelope { status: 200, status_text: "Safe\r\nX-Injected: 1".into(), headers: vec![], body: b"ok".to_vec() }) })
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+
+    server
+      .register_typed_wasm_route(
+        &ctx,
+        "GET",
+        "/wasm/control-only",
+        std::sync::Arc::new(|_env| Box::pin(async move { Ok(cordis_server::HttpResponseEnvelope { status: 202, status_text: "\r\n\x00".into(), headers: vec![], body: b"ok".to_vec() }) })),
+        RouteOptions::new(),
+      )
+      .unwrap();
+
+    server
+      .get_async(&ctx, "/reason/static", |_, res| async move {
+        res.status(200).set_status_text("Created").text("ok");
+        Ok(())
+      })
+      .unwrap();
+
+    server
+      .get_async(&ctx, "/reason/dynamic", |_, res| async move {
+        res.status(418).set_status_text("Short And Stout").text("tea");
+        Ok(())
+      })
+      .unwrap();
+
+    // apply_data clears stale status_text on status change, preserves when status is unchanged.
+    let changed = server.inject(Request::new("GET", "/apply/changed", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!((changed.status, changed.status_text.as_deref()), (201, None));
+    let same = server.inject(Request::new("GET", "/apply/same", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!((same.status, same.status_text.as_deref()), (200, Some("Kept Reason")));
+
+    // typed_wasm_middleware sanitizes out.status_text identically to Response::set_status_text.
+    let wasm_sanitized = server.inject(Request::new("GET", "/wasm/sanitize", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!((wasm_sanitized.status, wasm_sanitized.status_text.as_deref()), (200, Some("SafeX-Injected: 1")));
+    let wasm_ctrl = server.inject(Request::new("GET", "/wasm/control-only", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!((wasm_ctrl.status, wasm_ctrl.status_text), (202, None));
+
+    // Live TCP vs server.inject() reason-phrase contract:
+    // Known static reason phrases are forwarded on live TCP; dynamic strings are preserved in
+    // inject() and fall back to canonical reason phrases on live TCP without leaking heap strings.
+    let inj_static = server.inject(Request::new("GET", "/reason/static", Headers::new(), None, BodyLimit::default())).await;
+    let tcp_static = send(&server, TestRequest::get("/reason/static")).await;
+    assert_eq!((inj_static.status, inj_static.status_text.as_deref()), (200, Some("Created")));
+    assert_eq!((tcp_static.status, tcp_static.status_text.as_str()), (200, "Created"));
+
+    let inj_dyn = server.inject(Request::new("GET", "/reason/dynamic", Headers::new(), None, BodyLimit::default())).await;
+    let tcp_dyn = send(&server, TestRequest::get("/reason/dynamic")).await;
+    assert_eq!((inj_dyn.status, inj_dyn.status_text.as_deref()), (418, Some("Short And Stout")));
+    assert_eq!((tcp_dyn.status, tcp_dyn.status_text.as_str()), (418, "I'm a teapot"));
 
     ctx.fiber().dispose().await.unwrap();
   }
