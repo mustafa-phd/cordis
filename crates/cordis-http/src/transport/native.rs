@@ -1,4 +1,5 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
@@ -51,10 +52,69 @@ crate::fwd_methods! {
   fn is_stale_disconnect(e: &ClientError) -> bool { match e { ClientError::Connect(ntex::client::error::ConnectError::Disconnected(None)) => true, ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_e))) | ClientError::Send(io_e) => matches!(io_e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionAborted), _ => false } }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ConnectDeadlineKey {
+  host: String,
+  port: u16,
+  addr: Option<SocketAddr>,
+}
+
+fn norm_connect_host(host: &str) -> String {
+  host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase()
+}
+
+type ConnectDeadlineMap = HashMap<ConnectDeadlineKey, Vec<(u64, Option<(Instant, u64)>)>>;
+
+#[derive(Clone, Default)]
+struct ConnectDeadlines {
+  next_id: Rc<Cell<u64>>,
+  entries: Rc<RefCell<ConnectDeadlineMap>>,
+}
+
+impl ConnectDeadlines {
+  fn push(&self, key: ConnectDeadlineKey, timeout_ms: Option<u64>) -> ConnectDeadlineGuard {
+    let id = self.next_id.get().wrapping_add(1);
+    self.next_id.set(id);
+    let spec = timeout_ms.filter(|&ms| ms > 0).and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)).map(|dl| (dl, ms)));
+    self.entries.borrow_mut().entry(key.clone()).or_default().push((id, spec));
+    ConnectDeadlineGuard { entries: Rc::clone(&self.entries), key, id }
+  }
+
+  fn take(&self, key: &ConnectDeadlineKey) -> Option<(Instant, u64)> {
+    let mut map = self.entries.borrow_mut();
+    let list = map.get_mut(key)?;
+    let (_, spec) = list.pop()?;
+    if list.is_empty() {
+      map.remove(key);
+    }
+    spec
+  }
+}
+
+struct ConnectDeadlineGuard {
+  entries: Rc<RefCell<ConnectDeadlineMap>>,
+  key: ConnectDeadlineKey,
+  id: u64,
+}
+
+impl Drop for ConnectDeadlineGuard {
+  fn drop(&mut self) {
+    let mut map = self.entries.borrow_mut();
+    if let Some(list) = map.get_mut(&self.key) {
+      if let Some(pos) = list.iter().rposition(|(id, _)| *id == self.id) {
+        list.remove(pos);
+      }
+      if list.is_empty() {
+        map.remove(&self.key);
+      }
+    }
+  }
+}
+
 #[derive(Clone)]
 struct TimeoutConnector<S> {
   inner: S,
-  timeout_ms: Option<u64>,
+  deadlines: ConnectDeadlines,
 }
 impl<S> Service<SharedCfg, Connect<ntex::url::Url>> for TimeoutConnector<S>
 where
@@ -64,10 +124,18 @@ where
   type Error = NtexError<ConnectError>;
 
   async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
+    let key = ConnectDeadlineKey { host: norm_connect_host(req.host()), port: req.port(), addr: req.addrs().next() };
+    let deadline = self.deadlines.take(&key);
     let fut = ctx.call(&self.inner, req);
-    match self.timeout_ms {
-      Some(ms) if ms > 0 => timeout(Duration::from_millis(ms), fut).await.map_err(|_| conn_err(io::ErrorKind::TimedOut, format!("connect timeout after {ms}ms")))?,
-      _ => fut.await,
+    match deadline {
+      Some((dl, ms)) => {
+        let rem = dl.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+          return Err(conn_err(io::ErrorKind::TimedOut, format!("connect timeout after {ms}ms")));
+        }
+        timeout(rem, fut).await.map_err(|_| conn_err(io::ErrorKind::TimedOut, format!("connect timeout after {ms}ms")))?
+      }
+      None => fut.await,
     }
   }
 }
@@ -97,11 +165,11 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for SsrfDirectConnector {
 }
 
 fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>> + Clone + 'static>(
-  conn: C, tls: &TlsArg, tag: &'static str, no_ka: bool, lifetime_secs: Option<u16>, timeout_ms: Option<u64>,
+  conn: C, tls: &TlsArg, tag: &'static str, no_ka: bool, lifetime_secs: Option<u16>, deadlines: ConnectDeadlines,
 ) -> Client {
-  let b = Client::builder().connector(TimeoutConnector { inner: conn.clone(), timeout_ms });
+  let b = Client::builder().connector(TimeoutConnector { inner: conn.clone(), deadlines: deadlines.clone() });
   #[cfg(feature = "tls")]
-  let b = b.tls_connector(TimeoutConnector { inner: TlsConnector::from(Arc::clone(tls)).connector(conn), timeout_ms });
+  let b = b.tls_connector(TimeoutConnector { inner: TlsConnector::from(Arc::clone(tls)).connector(conn), deadlines });
   #[cfg(not(feature = "tls"))]
   let _ = tls;
   b.build(client_shared_cfg(tag, no_ka, lifetime_secs))
@@ -353,15 +421,14 @@ impl HttpTransport for NtexHttpTransport {
 struct PoolKeyBase {
   tls: Option<[u8; 32]>,
   no_ka: bool,
-  connect_to: Option<u64>,
   bp: bool,
   lb: bool,
   dns_gen: u64,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum PoolKeyTarget {
-  Direct { target_addr: Option<SocketAddr> },
-  Proxy { is_https: bool, proxy_https: bool, host: String, port: u16, proxy_addr: Option<SocketAddr>, target_addr: Option<SocketAddr>, auth: Option<[u8; 32]> },
+  Direct,
+  Proxy { is_https: bool, proxy_https: bool, host: String, port: u16, proxy_addr: Option<SocketAddr>, auth: Option<[u8; 32]> },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ClientPoolKey {
@@ -372,13 +439,14 @@ struct ClientPoolKey {
 #[derive(Clone)]
 struct WorkerEnv {
   pool: Rc<RefCell<LruCache<ClientPoolKey, Client>>>,
+  connect_deadlines: ConnectDeadlines,
   dns: SsrfDnsCache,
   pin_ttl: Duration,
 }
 
 fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, dns: SsrfDnsCache, pin_ttl: Duration) {
   ntex::rt::System::new("cordis-http", ntex::rt::DefaultRuntime).block_on(async move {
-    let env = WorkerEnv { pool: Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1)))), dns, pin_ttl };
+    let env = WorkerEnv { pool: Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1)))), connect_deadlines: ConnectDeadlines::default(), dns, pin_ttl };
     while let Some(cmd) = rx.recv().await {
       match cmd {
         WorkerCmd::Fetch { url, init, tls, tls_digest, reply } => {
@@ -463,8 +531,9 @@ fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKey, t
   if let Some(client) = pool.get(key) {
     return client.clone();
   }
-  let PoolKeyBase { no_ka, connect_to, bp, lb, .. } = key.base;
+  let PoolKeyBase { no_ka, bp, lb, .. } = key.base;
   let lifetime_secs = (bp && !no_ka && !env.pin_ttl.is_zero()).then(|| env.pin_ttl.as_secs().clamp(1, u16::MAX as u64) as u16);
+  let deadlines = env.connect_deadlines.clone();
   let client = match (&key.target, &init.proxy) {
     (PoolKeyTarget::Proxy { is_https: true, proxy_https, proxy_addr, .. }, Some(proxy)) => build_ntex_client(
       ProxyConnectConnector { base: ProxyBase::new(proxy.host.clone(), proxy.port, *proxy_addr, bp, *proxy_https, tls), auth: proxy.authorization.clone(), sanitized: proxy.sanitized_url.clone() },
@@ -472,15 +541,15 @@ fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKey, t
       if no_ka { "cordis-http-proxy-connect-noka" } else { "cordis-http-proxy-connect" },
       no_ka,
       lifetime_secs,
-      connect_to,
+      deadlines,
     ),
     (PoolKeyTarget::Proxy { is_https: false, proxy_https, proxy_addr, .. }, Some(proxy)) => Client::builder()
-      .connector(TimeoutConnector { inner: HttpProxyConnector(ProxyBase::new(proxy.host.clone(), proxy.port, *proxy_addr, bp, *proxy_https, tls)), timeout_ms: connect_to })
+      .connector(TimeoutConnector { inner: HttpProxyConnector(ProxyBase::new(proxy.host.clone(), proxy.port, *proxy_addr, bp, *proxy_https, tls)), deadlines })
       .build(client_shared_cfg(if no_ka { "cordis-http-proxy-http-noka" } else { "cordis-http-proxy-http" }, no_ka, lifetime_secs)),
     _ if bp => {
-      build_ntex_client(SsrfDirectConnector { tcp: TcpConnector::new(), lb }, tls, if no_ka { "cordis-http-direct-ssrf-noka" } else { "cordis-http-direct-ssrf" }, no_ka, lifetime_secs, connect_to)
+      build_ntex_client(SsrfDirectConnector { tcp: TcpConnector::new(), lb }, tls, if no_ka { "cordis-http-direct-ssrf-noka" } else { "cordis-http-direct-ssrf" }, no_ka, lifetime_secs, deadlines)
     }
-    _ => build_ntex_client(TcpConnector::new(), tls, if no_ka { "cordis-http-direct-noka" } else { "cordis-http-direct" }, no_ka, lifetime_secs, connect_to),
+    _ => build_ntex_client(TcpConnector::new(), tls, if no_ka { "cordis-http-direct-noka" } else { "cordis-http-direct" }, no_ka, lifetime_secs, deadlines),
   };
   pool.insert(key.clone(), client.clone());
   client
@@ -552,25 +621,27 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     let base_key = PoolKeyBase {
       tls: if init.proxy.is_some() && !is_https && !init.proxy.as_ref().is_some_and(|p| p.is_https) { None } else { tls_digest },
       no_ka,
-      connect_to: connect_timeout,
       bp: init.block_private_ips,
       lb: init.allow_loopback,
       dns_gen: if init.block_private_ips { env.dns.generation() } else { 0 },
     };
     let proxy_auth_digest = init.proxy.as_ref().and_then(|p| p.auth_digest());
-    let make_pool_key = |target_addr: Option<SocketAddr>| ClientPoolKey {
+    let pool_key = ClientPoolKey {
       base: base_key,
       target: match &init.proxy {
         Some(proxy) => {
-          PoolKeyTarget::Proxy { is_https, proxy_https: proxy.is_https, host: proxy.host.to_ascii_lowercase(), port: proxy.port, proxy_addr: resolved_proxy_addr, target_addr, auth: proxy_auth_digest }
+          PoolKeyTarget::Proxy { is_https, proxy_https: proxy.is_https, host: proxy.host.to_ascii_lowercase(), port: proxy.port, proxy_addr: resolved_proxy_addr, auth: proxy_auth_digest }
         }
-        None => PoolKeyTarget::Direct { target_addr },
+        None => PoolKeyTarget::Direct,
       },
     };
     let proxy_auth = init.proxy.as_ref().filter(|_| !is_https && !init.headers.as_ntex().contains_key(&PROXY_AUTHORIZATION)).and_then(|p| p.authorization.as_deref());
     let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
     let can_retry_stale = matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE) && init.body.is_replayable() && !wants_close && !is_https;
     let add_close = init.keep_alive == Some(false) && !init.headers.as_ntex().contains_key(&CONNECTION);
+    let connect_host = norm_connect_host(url.host_str().unwrap_or(""));
+    let connect_port = url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 });
+    let client = get_or_build_client(&env, &init, &pool_key, &tls);
 
     let send_once = |client: &Client, body: RequestBody, addr: Option<SocketAddr>| {
       let mut req = client.request(method.clone(), url.as_str());
@@ -589,7 +660,10 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       if add_close {
         req.headers_mut().append(CONNECTION, HeaderValue::from_static("close"));
       }
+      let deadlines = env.connect_deadlines.clone();
+      let deadline_key = ConnectDeadlineKey { host: connect_host.clone(), port: connect_port, addr };
       async move {
+        let _deadline_guard = deadlines.push(deadline_key, connect_timeout);
         match body {
           RequestBody::Empty => req.send().await,
           RequestBody::Bytes { data, .. } => req.send_body(bytes_to_native(data)).await,
@@ -609,13 +683,10 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
         _ => Ok(None),
       }
     };
-    let (mut last_res, mut used_pool_key) = (None, None);
+    let mut last_res = None;
     for idx in 0..addr_count {
       let attempt_to = remaining_to()?;
       let addr = resolved_pinned.as_ref().map(|v| v[idx]);
-      let pool_key = make_pool_key(addr);
-      let client = get_or_build_client(&env, &init, &pool_key, &tls);
-      used_pool_key = Some(pool_key);
       let is_last = idx + 1 == addr_count;
       let attempt_body = if !is_last || can_retry_stale { init.body.try_clone_replayable().unwrap_or_else(|| std::mem::take(&mut init.body)) } else { std::mem::take(&mut init.body) };
       let res = match run_with_timeout_and_abort(send_once(&client, attempt_body, addr), attempt_to, init.signal.as_ref(), &init.method, &url_str).await {
@@ -638,11 +709,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     }
     let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or("").to_owned());
     let resp_headers = HttpHeaders::from_ntex_owned(std::mem::take(resp.headers_mut()));
-    if (status == 101 || resp_headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))))
-      && let Some(ref pk) = used_pool_key
-    {
-      env.pool.borrow_mut().remove(pk);
-    }
+    let is_upgrade = status == 101 || resp_headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")));
     if init.redirect == RedirectMode::Follow
       && matches!(status, 301 | 302 | 303 | 307 | 308)
       && let Some(loc) = resp_headers.get("location")
@@ -652,12 +719,12 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     }
     let decl_len = resp_headers.get("content-length").and_then(|v| v.trim().parse::<u64>().ok());
     let is_empty = method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !resp_headers.contains("transfer-encoding"));
-    Ok((resp, status, status_text, resp_headers, decl_len, is_empty))
+    Ok((resp, status, status_text, resp_headers, decl_len, is_empty, is_upgrade))
   };
   let Some(head_res) = select_until(head_fut, reply.closed()).await else {
     return;
   };
-  let (mut resp, status, status_text, resp_headers, decl_len, is_empty) = match head_res {
+  let (mut resp, status, status_text, resp_headers, decl_len, is_empty, is_upgrade) = match head_res {
     Ok(v) => v,
     Err(e) => {
       let _ = reply.send(Err(e));
@@ -684,6 +751,10 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       Some(Ok(c)) if !c.is_empty() => {
         buffered_len = buffered_len.saturating_add(c.len());
         chunks.push(c);
+        if is_upgrade && decl_len.is_some_and(|n| buffered_len as u64 >= n) {
+          eof = true;
+          break;
+        }
         if buffered_len > inline_cap {
           break;
         }
@@ -731,6 +802,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     let s = s.clone();
     Box::pin(async move { s.aborted_with_reason().await }) as Pin<Box<dyn Future<Output = String> + Send>>
   });
+  let mut sent_len = buffered_len as u64;
   loop {
     let permit = match race_body_cancel(tx.reserve(), &mut abort_fut, &mut body_sleep, bt, &init.method, &url_str).await {
       Ok(Ok(p)) => p,
@@ -746,7 +818,13 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     };
     match race_body_cancel(select_until(resp.next(), tx.closed()), &mut abort_fut, &mut body_sleep, bt, &init.method, &url_str).await {
       Ok(None | Some(None)) => break,
-      Ok(Some(Some(Ok(b)))) if !b.is_empty() => permit.send(Ok(b)),
+      Ok(Some(Some(Ok(b)))) if !b.is_empty() => {
+        sent_len = sent_len.saturating_add(b.len() as u64);
+        permit.send(Ok(b));
+        if is_upgrade && decl_len.is_some_and(|n| sent_len >= n) {
+          break;
+        }
+      }
       Ok(Some(Some(Ok(_)))) => {}
       Ok(Some(Some(Err(e)))) => {
         permit.send(Err(net_err(&init.method, &url_str, e.to_string())));

@@ -242,7 +242,15 @@ impl ProxyBase {
       proxy_addr,
       bp,
       #[cfg(feature = "tls")]
-      proxy_tls: proxy_https.then(|| tls.clone()),
+      proxy_tls: proxy_https.then(|| {
+        if tls.alpn_protocols.len() == 1 && tls.alpn_protocols[0].as_slice() == b"http/1.1" {
+          std::sync::Arc::clone(tls)
+        } else {
+          let mut cfg = (**tls).clone();
+          cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+          std::sync::Arc::new(cfg)
+        }
+      }),
       tcp: TcpConnector::new(),
     }
   }
@@ -252,10 +260,8 @@ impl ProxyBase {
   async fn wrap_io(&self, io: Io<Base>) -> Result<Io<Sealed>, NtexError<ConnectError>> {
     #[cfg(feature = "tls")]
     if let Some(tls_cfg) = &self.proxy_tls {
-      let mut cfg = (**tls_cfg).clone();
-      cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
       let domain = rustls::pki_types::ServerName::try_from(self.host.clone()).map_err(|_| conn_err(io::ErrorKind::InvalidInput, "invalid HTTPS proxy host"))?;
-      let tls_io = ntex::tls::rustls::TlsClientFilter::create(io, std::sync::Arc::new(cfg), domain).await.map_err(io_err)?;
+      let tls_io = ntex::tls::rustls::TlsClientFilter::create(io, std::sync::Arc::clone(tls_cfg), domain).await.map_err(io_err)?;
       return Ok(tls_io.seal());
     }
     Ok(io.seal())
