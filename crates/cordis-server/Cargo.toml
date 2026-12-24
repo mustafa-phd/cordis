@@ -41,8 +41,7 @@ ntex = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-cordis-fs = { path = "../cordis-fs" }
-cordis-http = { path = "../cordis-http" }
+cordis-http = { path = "../cordis-http", default-features = false }
 rcgen = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
