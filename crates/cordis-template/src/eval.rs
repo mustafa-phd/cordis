@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use cordis_ssr::TemplateValue;
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::ir::{BinOp, Expr, Frontmatter, HostRegistry, PropSchema, VmLimits};
+use crate::ir::{BinOp, Expr, Frontmatter, HostEntry, HostRegistry, PropSchema, VmLimits};
 
 #[derive(Debug, Clone)]
 pub struct VmBudget {
@@ -31,7 +31,7 @@ impl VmBudget {
     self.cancel = cancel.into();
   }
   #[inline]
-  fn check_cancelled(&self, sp: SourceSpan) -> Result<(), TemplateError> {
+  pub(crate) fn check_cancelled(&self, sp: SourceSpan) -> Result<(), TemplateError> {
     (!self.cancel.as_deref().is_some_and(|f| f.load(AtomicOrdering::Relaxed))).then_some(()).ok_or_else(|| TemplateError::vm(VmErrorKind::Cancelled, sp))
   }
   #[inline]
@@ -44,13 +44,17 @@ impl VmBudget {
   }
   #[inline]
   pub fn charge_fuel(&mut self, units: u64, sp: SourceSpan) -> Result<(), TemplateError> {
-    self.check_cancelled(sp)?;
+    if self.fuel_remaining == self.limits.max_fuel {
+      self.check_cancelled(sp)?;
+    }
     self.fuel_remaining = self.fuel_remaining.checked_sub(units).ok_or_else(|| TemplateError::vm(VmErrorKind::FuelExhausted { limit: self.limits.max_fuel }, sp))?;
     Ok(())
   }
   #[inline]
   pub fn charge_loop_iteration(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
-    self.check_cancelled(sp)?;
+    if self.loop_iterations & 15 == 0 {
+      self.check_cancelled(sp)?;
+    }
     self.loop_iterations = self.loop_iterations.saturating_add(1);
     (self.loop_iterations <= self.limits.max_loop_iterations).then_some(()).ok_or_else(|| TemplateError::vm(VmErrorKind::LoopLimitExceeded { limit: self.limits.max_loop_iterations }, sp))
   }
@@ -400,9 +404,44 @@ where
       Ok(EvalVal::Owned(res))
     }
     Expr::Call { name, args } => {
-      let func = hosts.get(name).ok_or_else(|| TemplateError::vm(VmErrorKind::UnknownHostFunction(name.clone()), sp))?;
-      let evaluated: Vec<_> = args.iter().map(|a| eval_expr_owned(a, env, frames, hosts, budget, sp)).collect::<Result<_, _>>()?;
-      let out = func(&evaluated).map_err(|m| TemplateError::vm(VmErrorKind::HostCallFailed(m), sp))?;
+      budget.check_cancelled(sp)?;
+      let entry = hosts.get(name).ok_or_else(|| TemplateError::vm(VmErrorKind::UnknownHostFunction(name.clone()), sp))?;
+      let out = match entry {
+        HostEntry::Slice(func) => match args.as_slice() {
+          [] => func(&[]),
+          [only] => {
+            let v = eval_expr_val(only, env, frames, hosts, budget, sp)?;
+            func(std::slice::from_ref(v.as_ref()))
+          }
+          _ => {
+            let evaluated: Vec<_> = args.iter().map(|a| eval_expr_owned(a, env, frames, hosts, budget, sp)).collect::<Result<_, _>>()?;
+            func(&evaluated)
+          }
+        },
+        HostEntry::Ref(func) => match args.len() {
+          0 => func(&[]),
+          n if n <= 8 => {
+            let mut vals: [Option<EvalVal<'_, '_>>; 8] = [const { None }; 8];
+            for (slot, a) in vals.iter_mut().zip(args.iter()) {
+              *slot = Some(eval_expr_val(a, env, frames, hosts, budget, sp)?);
+            }
+            let mut refs: [&TemplateValue; 8] = [&TemplateValue::Null; 8];
+            for (r, v) in refs.iter_mut().zip(vals.iter().take(n)) {
+              if let Some(val) = v {
+                *r = val.as_ref();
+              }
+            }
+            func(&refs[..n])
+          }
+          _ => {
+            let vals: Vec<_> = args.iter().map(|a| eval_expr_val(a, env, frames, hosts, budget, sp)).collect::<Result<_, _>>()?;
+            let refs: Vec<&TemplateValue> = vals.iter().map(EvalVal::as_ref).collect();
+            func(&refs)
+          }
+        },
+      }
+      .map_err(|m| TemplateError::vm(VmErrorKind::HostCallFailed(m), sp))?;
+      budget.check_cancelled(sp)?;
       budget.charge_alloc(out.alloc_weight_capped(budget.remaining_alloc()), sp)?;
       Ok(EvalVal::Owned(out))
     }
@@ -420,6 +459,9 @@ fn eval_str_cmp(a: &str, b: &str, budget: &mut VmBudget, sp: SourceSpan) -> Resu
   let (ab, bb, mut off) = (a.as_bytes(), b.as_bytes(), 0usize);
   let min_len = ab.len().min(bb.len());
   while off < min_len {
+    if off & 4095 == 0 {
+      budget.check_cancelled(sp)?;
+    }
     budget.charge_fuel(1, sp)?;
     let end = (off + STR_CMP_CHUNK).min(min_len);
     match ab[off..end].cmp(&bb[off..end]) {

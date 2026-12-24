@@ -83,6 +83,7 @@ impl RenderContext {
 
 enum Seg {
   Ready(String),
+  Shared(Arc<str>),
   Pending(Option<Arc<str>>, AsyncSlotProducer),
 }
 #[inline]
@@ -271,10 +272,14 @@ fn copy_seg_range(src: Option<&[Seg]>, start: SegPos, end: SegPos, dst: &mut Vec
           if let Some(Seg::Ready(t)) = src.and_then(|sl| sl.get(idx)) {
             out_buf(dst).push_str(&t[lo..hi]);
           } else {
-            let copy = s[lo..hi].to_owned();
-            out_buf(dst).push_str(&copy);
+            let shared: Arc<str> = Arc::from(&s[lo..hi]);
+            dst.push(Seg::Shared(shared));
           }
         }
+      }
+      Seg::Shared(a) => {
+        budget.charge_alloc(a.len(), SourceSpan::default())?;
+        dst.push(Seg::Shared(Arc::clone(a)));
       }
       Seg::Pending(fb, prod) => push_pending(dst, budget, allow_async, fb.as_ref().map(Arc::clone), Arc::clone(prod))?,
     }
@@ -282,10 +287,100 @@ fn copy_seg_range(src: Option<&[Seg]>, start: SegPos, end: SegPos, dst: &mut Vec
   Ok(())
 }
 
+fn promote_in_main(src: Option<&[Seg]>, start: SegPos, end: SegPos, dst: &mut Vec<Seg>, budget: &mut VmBudget, allow_async: bool) -> Result<SlotState, TemplateError> {
+  if start == end {
+    return Ok(SlotState::Empty);
+  }
+  let last = if end.1 > 0 { end.0 } else { end.0.saturating_sub(1) };
+  if start.0 == last {
+    let single = match src.map_or_else(|| &dst[start.0], |s| &s[start.0]) {
+      Seg::Ready(s) => {
+        let (lo, hi) = (start.1, if last == end.0 { end.1 } else { s.len() });
+        if hi <= lo {
+          return Ok(SlotState::Empty);
+        }
+        budget.charge_alloc(hi - lo, SourceSpan::default())?;
+        Some(Arc::<str>::from(&s[lo..hi]))
+      }
+      Seg::Shared(a) => {
+        budget.charge_alloc(a.len(), SourceSpan::default())?;
+        Some(Arc::clone(a))
+      }
+      Seg::Pending(..) => None,
+    };
+    if let Some(shared) = single {
+      dst.push(Seg::Shared(Arc::clone(&shared)));
+      return Ok(SlotState::Shared(shared));
+    }
+  }
+  let mut buf = Vec::with_capacity(last - start.0 + 1);
+  for idx in start.0..=last {
+    match src.map_or_else(|| &dst[idx], |s| &s[idx]) {
+      Seg::Ready(s) => {
+        let (lo, hi) = (if idx == start.0 { start.1 } else { 0 }, if idx == end.0 { end.1 } else { s.len() });
+        if hi > lo {
+          budget.charge_alloc(hi - lo, SourceSpan::default())?;
+          buf.push(Seg::Shared(Arc::from(&s[lo..hi])));
+        }
+      }
+      Seg::Shared(a) => {
+        budget.charge_alloc(a.len(), SourceSpan::default())?;
+        buf.push(Seg::Shared(Arc::clone(a)));
+      }
+      Seg::Pending(fb, prod) => {
+        if !allow_async {
+          return Err(TemplateError::Render("template contains async slots; use render_to_string_async or render_stream".into()));
+        }
+        budget.charge_alloc(1usize.saturating_add(fb.as_deref().map_or(0, str::len)), SourceSpan::default())?;
+        buf.push(Seg::Pending(fb.as_ref().map(Arc::clone), Arc::clone(prod)));
+      }
+    }
+  }
+  for seg in &buf {
+    match seg {
+      Seg::Shared(a) => dst.push(Seg::Shared(Arc::clone(a))),
+      Seg::Pending(fb, prod) => dst.push(Seg::Pending(fb.as_ref().map(Arc::clone), Arc::clone(prod))),
+      Seg::Ready(_) => unreachable!(),
+    }
+  }
+  Ok(SlotState::Buffered(buf))
+}
+
+fn segs_to_string(mut segs: Vec<Seg>) -> String {
+  match segs.len() {
+    0 => String::new(),
+    1 => match segs.pop() {
+      Some(Seg::Ready(s)) => s,
+      Some(Seg::Shared(s)) => s.to_string(),
+      _ => String::new(),
+    },
+    _ => {
+      let total: usize = segs
+        .iter()
+        .map(|seg| match seg {
+          Seg::Ready(s) => s.len(),
+          Seg::Shared(s) => s.len(),
+          Seg::Pending(..) => 0,
+        })
+        .fold(0, usize::saturating_add);
+      let mut out = String::with_capacity(total);
+      for seg in segs {
+        match seg {
+          Seg::Ready(s) => out.push_str(&s),
+          Seg::Shared(s) => out.push_str(&s),
+          Seg::Pending(..) => {}
+        }
+      }
+      out
+    }
+  }
+}
+
 enum SlotState {
   Unrendered,
   Empty,
   InMain(SegPos, SegPos),
+  Shared(Arc<str>),
   Buffered(Vec<Seg>),
 }
 
@@ -385,14 +480,20 @@ impl Eval<'_> {
     &mut self, ops: &[IrOp], frame: EvalFrame<'_>, out: &mut OutputBuf<'_>, sp: SourceSpan, f: impl FnOnce(&mut Self, &str, &mut Vec<Seg>) -> Result<T, TemplateError>,
   ) -> Result<T, TemplateError> {
     let segs = self.eval_buffered(ops, frame, out, sp, true, false)?;
-    let res = match segs.last() {
-      Some(Seg::Ready(s)) => f(self, s, out.segs),
-      _ => f(self, "", out.segs),
-    };
-    if self.scratch.is_empty() {
-      self.scratch = segs;
+    if segs.len() <= 1 {
+      let res = match segs.first() {
+        Some(Seg::Ready(s)) => f(self, s, out.segs),
+        Some(Seg::Shared(s)) => f(self, s, out.segs),
+        _ => f(self, "", out.segs),
+      };
+      if self.scratch.is_empty() {
+        self.scratch = segs;
+      }
+      res
+    } else {
+      let combined = segs_to_string(segs);
+      f(self, &combined, out.segs)
     }
-    res
   }
   fn eval_child(&mut self, child: &CompiledTemplate, child_path: Option<&Path>, props: Props<'_>, slots: Option<&SlotScope<'_>>, out: &mut OutputBuf<'_>) -> Result<(), TemplateError> {
     self.depth += 1;
@@ -401,6 +502,7 @@ impl Eval<'_> {
     res
   }
   fn eval_tpl(&mut self, tpl: &CompiledTemplate, cur_path: Option<&Path>, props: Props<'_>, slots: Option<&SlotScope<'_>>, out: &mut OutputBuf<'_>) -> Result<(), TemplateError> {
+    self.budget.check_cancelled(SourceSpan::default())?;
     self.budget.charge_fuel(1, SourceSpan::default())?;
     if self.depth > self.ctx.max_component_depth {
       return Err(TemplateError::Render(format!("maximum component nesting depth ({}) exceeded", self.ctx.max_component_depth)));
@@ -508,7 +610,15 @@ impl Eval<'_> {
                 let (start, end) = (*start, *end);
                 drop(state);
                 handled = true;
-                copy_seg_range(out.main_ref, start, end, out.segs, self.budget, self.allow_async)?;
+                let next = promote_in_main(out.main_ref, start, end, out.segs, self.budget, self.allow_async)?;
+                *state_cell.borrow_mut() = next;
+              }
+              SlotState::Shared(arc) => {
+                let arc = Arc::clone(arc);
+                drop(state);
+                handled = true;
+                self.budget.charge_alloc(arc.len(), SourceSpan::default())?;
+                out.segs.push(Seg::Shared(arc));
               }
               SlotState::Buffered(buf) => {
                 handled = true;
@@ -519,10 +629,17 @@ impl Eval<'_> {
           if !handled {
             if let Some(prod) = self.ctx.async_slots.and_then(|m| m.get(key)) {
               let fb = if !fallback.is_empty() && self.allow_async && self.depth < self.ctx.max_component_depth {
-                self.eval_buffered(fallback, frame, out, SourceSpan::default(), false, true)?.pop().and_then(|s| match s {
-                  Seg::Ready(t) if !t.is_empty() => Some(Arc::from(t)),
-                  _ => None,
-                })
+                let segs = self.eval_buffered(fallback, frame, out, SourceSpan::default(), false, true)?;
+                if segs.len() == 1 {
+                  match segs.into_iter().next() {
+                    Some(Seg::Ready(t)) if !t.is_empty() => Some(Arc::from(t)),
+                    Some(Seg::Shared(t)) if !t.is_empty() => Some(t),
+                    _ => None,
+                  }
+                } else {
+                  let combined = segs_to_string(segs);
+                  (!combined.is_empty()).then(|| Arc::from(combined))
+                }
               } else {
                 None
               };
@@ -677,10 +794,7 @@ fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx
 }
 
 pub(crate) fn eval_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: EvalCtx<'_>) -> Result<String, TemplateError> {
-  Ok(match eval_root(tpl, props, ctx, false)?.pop() {
-    Some(Seg::Ready(s)) => s,
-    _ => String::new(),
-  })
+  Ok(segs_to_string(eval_root(tpl, props, ctx, false)?))
 }
 
 pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
@@ -712,12 +826,30 @@ pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<Stri
 pub(crate) fn render_to_ssr_html_inner(
   tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, include_loading: bool, slot_errors: Option<&SlotErrorStore>,
 ) -> Result<Html, TemplateError> {
-  let mut nodes: Vec<Html> = eval_root(tpl, props, EvalCtx::from_render_context(ctx), true)?
-    .into_iter()
-    .filter_map(|seg| match seg {
-      Seg::Ready(s) if s.is_empty() => None,
-      Seg::Ready(s) => Some(raw(s)),
+  let segs = eval_root(tpl, props, EvalCtx::from_render_context(ctx), true)?;
+  let mut nodes: Vec<Html> = Vec::with_capacity(segs.len());
+  let mut pending_raw: Option<String> = None;
+  let flush_raw = |pending_raw: &mut Option<String>, nodes: &mut Vec<Html>| {
+    if let Some(s) = pending_raw.take()
+      && !s.is_empty()
+    {
+      nodes.push(raw(s));
+    }
+  };
+  for seg in segs {
+    match seg {
+      Seg::Ready(s) if s.is_empty() => {}
+      Seg::Ready(s) => match &mut pending_raw {
+        Some(buf) => buf.push_str(&s),
+        None => pending_raw = Some(s),
+      },
+      Seg::Shared(s) if s.is_empty() => {}
+      Seg::Shared(s) => match &mut pending_raw {
+        Some(buf) => buf.push_str(&s),
+        None => pending_raw = Some(s.to_string()),
+      },
       Seg::Pending(fb, prod) => {
+        flush_raw(&mut pending_raw, &mut nodes);
         let cancel = ctx.cancel.clone();
         let slot_errors = slot_errors.cloned();
         let mapped: BoxFuture<'static, Result<Html, SsrError>> = Box::pin(async move {
@@ -735,10 +867,11 @@ pub(crate) fn render_to_ssr_html_inner(
           res.map(raw).map_err(record_err)
         });
         let (loading, err_fb) = fb.filter(|f| !f.is_empty()).map_or((Html::Empty, None), |s| (if include_loading { raw(s.to_string()) } else { Html::Empty }, Some(raw(s.to_string()))));
-        Some(try_suspense_with_fallback(loading, err_fb, mapped))
+        nodes.push(try_suspense_with_fallback(loading, err_fb, mapped));
       }
-    })
-    .collect();
+    }
+  }
+  flush_raw(&mut pending_raw, &mut nodes);
   Ok(match nodes.len() {
     0 => Html::Empty,
     1 => nodes.pop().unwrap_or(Html::Empty),

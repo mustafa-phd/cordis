@@ -482,14 +482,14 @@ struct StreamCore {
 }
 
 impl StreamCore {
-  fn new(opts: &RenderOptions, nid: u64, island_emitted: bool) -> Self {
+  fn new(opts: &RenderOptions, nid: u64, island_emitted: bool, to: To) -> Self {
     Self {
       nid,
       nonce: opts.nonce.clone(),
       nonce_policy: opts.nonce_policy,
       emit_link_headers: opts.emit_link_headers,
       response: opts.response.clone(),
-      to: make_to(opts),
+      to,
       mode: opts.error_mode,
       fb: opts.error_fallback.clone(),
       island_emitted,
@@ -578,10 +578,10 @@ struct StreamEngine {
 }
 
 impl StreamEngine {
-  fn new(html: Html, opts: &RenderOptions, streaming_mode: StreamingMode, start_id: u64) -> Self {
+  fn new(html: Html, opts: &RenderOptions, streaming_mode: StreamingMode, start_id: u64, to: To) -> Self {
     match streaming_mode {
-      StreamingMode::OutOfOrder => Self::init_ooo(html, opts, start_id),
-      StreamingMode::InOrder => Self::init_in_order(html, opts, start_id),
+      StreamingMode::OutOfOrder => Self::init_ooo(html, opts, start_id, to),
+      StreamingMode::InOrder => Self::init_in_order(html, opts, start_id, to),
     }
   }
 
@@ -603,15 +603,22 @@ impl StreamEngine {
     s
   }
 
-  fn init_ooo(html: Html, opts: &RenderOptions, start_id: u64) -> Self {
+  fn init_ooo(mut html: Html, opts: &RenderOptions, start_id: u64, to: To) -> Self {
     let fail = |e| Self { core: StreamCore::default(), mode: EngineMode::Ooo(OooMode { queued: Some(Err(e)), tail: None, open: String::new(), act: BTreeSet::new() }) };
+    if let Html::Raw(ref mut s) = html {
+      let mut core = StreamCore::new(opts, start_id, false, to);
+      return match core.account_bytes(s.len()) {
+        Ok(()) => Self { core, mode: EngineMode::Ooo(OooMode { queued: (!s.is_empty()).then(|| Ok(std::mem::take(s).into_owned())), tail: None, open: String::new(), act: BTreeSet::new() }) },
+        Err(e) => fail(e),
+      };
+    }
     let (mut shell, mut hs, mut pend, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), (Vec::new(), start_id), false);
     let mut budget = WalkBudget::new(0, opts.max_output_bytes, opts.max_suspense_boundaries);
     walk_v([html], &mut shell, Some(&mut hs), None, Some(&mut pend), &mut has_island, &mut budget);
     if let Some(e) = budget.err.take() {
       return fail(e);
     }
-    let mut core = StreamCore::new(opts, start_id, has_island);
+    let mut core = StreamCore::new(opts, start_id, has_island, to);
     let hoisted_nodes = hs.hoisted.drain_keys(&mut core.em, &mut core.head_keys);
     core.synthesize_links(&hoisted_nodes);
     let mut head_html = String::new();
@@ -653,9 +660,9 @@ impl StreamEngine {
     Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail, open, act }) }
   }
 
-  fn init_in_order(html: Html, opts: &RenderOptions, start_id: u64) -> Self {
+  fn init_in_order(html: Html, opts: &RenderOptions, start_id: u64, to: To) -> Self {
     let cap = initial_capacity(&html);
-    let mut engine = Self { core: StreamCore::new(opts, start_id, false), mode: EngineMode::InOrder(InOrderMode::default()) };
+    let mut engine = Self { core: StreamCore::new(opts, start_id, false, to), mode: EngineMode::InOrder(InOrderMode::default()) };
     match engine.walk_in_order(html, 0, false, cap) {
       Ok(segs) => {
         if engine.core.emit_link_headers {
@@ -1065,60 +1072,57 @@ impl PreparedStream {
   }
 }
 
-fn visit_blocking(root: &mut Html, mut on_blocking: impl FnMut(&mut Html) -> Result<(), SsrError>) -> Result<(), SsrError> {
-  let mut stack = vec![root];
-  while let Some(node) = stack.pop() {
-    match node {
-      Html::Blocking(..) => on_blocking(node)?,
-      Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => stack.extend(ch.iter_mut().rev()),
-      Html::Island(_, _, _, ch) => stack.push(ch.as_mut()),
-      Html::Suspense(..) | Html::Text(_) | Html::Raw(_) | Html::Empty => {}
-    }
-  }
-  Ok(())
-}
-
 async fn resolve_blocking_tree(mut root: Html, opts: &RenderOptions, to: To) -> Result<(Html, u64), SsrError> {
   let mut total_boundaries = 0u64;
+  let mut frontier: Vec<&mut Html> = vec![&mut root];
   loop {
+    let mut targets: Vec<&mut Html> = Vec::new();
     let mut pending: Vec<PendItem> = Vec::new();
-    visit_blocking(&mut root, |node| {
-      let Html::Blocking(err_fb, fut) = node else { unreachable!() };
-      check_max_suspense(total_boundaries, opts.max_suspense_boundaries)?;
-      let id = total_boundaries;
-      total_boundaries += 1;
-      pending.push((id, err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty)), std::mem::replace(fut, Box::pin(std::future::pending()))));
-      Ok(())
-    })?;
-    if pending.is_empty() {
-      return Ok((root, total_boundaries));
-    }
-    let (mut err_fbs, mut inf): (HashMap<u64, Html>, InFlight) = (HashMap::new(), FuturesUnordered::new());
-    for (id, efb, fut) in pending {
-      if let Some(fb) = efb {
-        err_fbs.insert(id, fb);
+    while let Some(node) = frontier.pop() {
+      match node {
+        Html::Blocking(err_fb, fut) => {
+          check_max_suspense(total_boundaries, opts.max_suspense_boundaries)?;
+          let id = total_boundaries;
+          total_boundaries += 1;
+          pending.push((id, err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty)), std::mem::replace(fut, Box::pin(std::future::pending()))));
+          targets.push(node);
+        }
+        Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => frontier.extend(ch.iter_mut().rev()),
+        Html::Island(_, _, _, ch) => frontier.push(ch.as_mut()),
+        Html::Suspense(..) | Html::Text(_) | Html::Raw(_) | Html::Empty => {}
       }
+    }
+    if pending.is_empty() {
+      break;
+    }
+    let wave_len = pending.len();
+    let wave_start = total_boundaries - wave_len as u64;
+    let mut err_fbs: Vec<Option<Html>> = Vec::with_capacity(wave_len);
+    let mut inf: InFlight = FuturesUnordered::new();
+    for (id, efb, fut) in pending {
+      err_fbs.push(efb);
       inf.push(async move { (id, await_timeout(fut, to.0, remaining(to), "blocking", id).await) }.boxed());
     }
-    let mut resolved: HashMap<u64, Html> = HashMap::with_capacity(inf.len());
+    let mut resolved: Vec<Option<Html>> = (0..wave_len).map(|_| None).collect();
     while let Some((id, res)) = inf.next().await {
-      let fb = err_fbs.remove(&id);
+      let idx = (id - wave_start) as usize;
+      let fb = err_fbs[idx].take();
       let node = match res {
         Ok(n) => n,
         Err(e) if opts.error_mode == ErrorMode::Strict => return Err(e),
         Err(e) => fb.unwrap_or_else(|| raw(opts.error_fallback.as_ref().map_or(Cow::Borrowed(FALLBACK), |f| Cow::Owned(f(&e))))),
       };
-      resolved.insert(id, node);
+      resolved[idx] = Some(node);
     }
-    let mut next_idx = total_boundaries - resolved.len() as u64;
-    visit_blocking(&mut root, |node| {
-      if let Some(rep) = resolved.remove(&next_idx) {
-        *node = rep;
+    for (target, rep) in targets.into_iter().zip(resolved).rev() {
+      if let Some(node) = rep {
+        *target = node;
       }
-      next_idx += 1;
-      Ok(())
-    })?;
+      frontier.push(target);
+    }
   }
+  drop(frontier);
+  Ok((root, total_boundaries))
 }
 
 pub async fn render_to_string(html: Html) -> String {
@@ -1126,7 +1130,7 @@ pub async fn render_to_string(html: Html) -> String {
 }
 
 pub async fn render_to_string_with_options(html: Html, opts: &RenderOptions) -> Result<String, SsrError> {
-  StreamEngine::new(html, opts, StreamingMode::InOrder, 0).render_buffered().await
+  StreamEngine::new(html, opts, StreamingMode::InOrder, 0, make_to(opts)).render_buffered().await
 }
 
 pub fn render_stream(html: Html) -> HtmlStream {
@@ -1134,7 +1138,8 @@ pub fn render_stream(html: Html) -> HtmlStream {
 }
 
 pub fn render_stream_with_options(html: Html, opts: RenderOptions) -> HtmlStream {
-  StreamEngine::new(html, &opts, opts.streaming_mode, 0).into_stream()
+  let to = make_to(&opts);
+  StreamEngine::new(html, &opts, opts.streaming_mode, 0, to).into_stream()
 }
 
 /// Prepares a streaming HTML response by resolving all critical [`Html::Blocking`] boundaries
@@ -1148,7 +1153,7 @@ pub async fn prepare_stream(html: Html) -> Result<PreparedStream, SsrError> {
 pub async fn prepare_stream_with_options(html: Html, opts: RenderOptions) -> Result<PreparedStream, SsrError> {
   let to = make_to(&opts);
   let (resolved, blocking_count) = resolve_blocking_tree(html, &opts, to).await?;
-  let mut engine = StreamEngine::new(resolved, &opts, opts.streaming_mode, blocking_count);
+  let mut engine = StreamEngine::new(resolved, &opts, opts.streaming_mode, blocking_count, to);
   if let Some(err) = engine.take_init_error() {
     return Err(err);
   }

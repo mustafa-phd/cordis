@@ -15,7 +15,7 @@ use crate::cache::{
 };
 use crate::compiler::TemplateCompiler;
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::ir::{CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostFn, HostRegistry, VmLimits};
+use crate::ir::{CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostEntry, HostRegistry, VmLimits};
 use crate::render::{EvalCtx, RenderContext, ScopedComponents, TemplateStream, eval_to_string, render_stream};
 
 pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
@@ -179,13 +179,41 @@ impl TemplateService {
       |_, norm, hash, tpl| lock::write(&self.cache).commit_compiled(norm, hash, tpl),
     )
   }
-  pub fn register_host_fn<F: Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static>(&self, name: impl Into<String>, f: F) {
-    let (name, func): (String, HostFn) = (name.into(), Arc::new(f));
+  fn insert_host_entry(&self, name: String, entry: HostEntry) {
     self.hosts.rcu(|cur| {
       let mut next = (**cur).clone();
-      next.insert(name.clone(), Arc::clone(&func));
+      next.insert(name.clone(), entry.clone());
       next
     });
+  }
+  pub fn register_host_fn<F: Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static>(&self, name: impl Into<String>, f: F) {
+    self.insert_host_entry(name.into(), HostEntry::Slice(Arc::new(f)));
+  }
+  pub fn register_host_fn_ref<F: Fn(&[&TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static>(&self, name: impl Into<String>, f: F) {
+    self.insert_host_entry(name.into(), HostEntry::Ref(Arc::new(f)));
+  }
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  pub(crate) fn get_cached_for_render(&self, path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
+    let norm = normalize_path_cow(path);
+    self.resolved.get(&norm, namespace)
+  }
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  pub(crate) fn request_render_options(&self) -> Result<RenderOptions, TemplateError> {
+    self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))
+  }
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  pub(crate) fn render_entry_inline(&self, entry: &ResolvedEntry, props: &HashMap<String, TemplateValue>) -> Result<String, TemplateError> {
+    let hosts = self.hosts.load();
+    let ctx = EvalCtx {
+      components: &entry.graph.components,
+      hosts: &hosts,
+      limits: self.limits,
+      max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
+      async_slots: None,
+      scoped_components: Some(&entry.graph.scoped),
+      cancel: None,
+    };
+    eval_to_string(&entry.tpl, props, ctx)
   }
   pub(crate) fn build_render_context(&self, resolved: &ResolvedGraph) -> Result<RenderContext, TemplateError> {
     let opts = self.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))?;

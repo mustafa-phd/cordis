@@ -259,6 +259,9 @@ impl Logger {
   pub fn is_enabled(&self, level: u8) -> bool {
     self.service.is_enabled(level, &self.name, self.level)
   }
+  pub fn flush(&self) {
+    self.service.flush();
+  }
   pub fn log(&self, kind: LoggerType, level: u8, args: Vec<LogValue>) {
     self.service.dispatch((kind, level, false), &self.name, &self.shared_name, self.level, args, &mut || Bindings::from_parent(Arc::clone(&self.bindings)));
   }

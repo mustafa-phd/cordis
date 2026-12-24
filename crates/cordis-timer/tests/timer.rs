@@ -1449,4 +1449,64 @@ mod runtime_tests {
     assert!(timer.jobs().is_empty());
     root.fiber().dispose().await.unwrap();
   }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn repeating_timer_completion_lock_ordering_prevents_trigger_and_resume_races() {
+    let root = Context::new();
+    let timer = TimerService;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let completed = Arc::new(AtomicUsize::new(0));
+
+    let (e_cl, r_cl, c_cl) = (Arc::clone(&entered), Arc::clone(&release), Arc::clone(&completed));
+    let handle = timer.every_in(&root, Duration::from_secs(3600), move || {
+      let (e, r, c) = (Arc::clone(&e_cl), Arc::clone(&r_cl), Arc::clone(&c_cl));
+      async move {
+        e.notify_one();
+        r.notified().await;
+        c.fetch_add(1, Ordering::AcqRel);
+      }
+    });
+
+    // Repeatedly release an in-flight callback while concurrently racing trigger() and pause()/resume()
+    // across worker threads to verify FLAG_RUNNING is never cleared before callback restoration.
+    let mut expected = 0usize;
+    for round in 1..=40 {
+      assert!(handle.trigger() || handle.is_running());
+      entered.notified().await;
+      assert!(handle.is_running());
+
+      let h_race = handle.clone();
+      let racer = tokio::spawn(async move {
+        for _ in 0..64 {
+          if h_race.pause() {
+            let _ = h_race.resume();
+          }
+          tokio::task::yield_now().await;
+        }
+      });
+
+      expected += 1;
+      release.notify_one();
+      racer.await.unwrap();
+
+      // Wait until the round's callback finishes and FLAG_RUNNING is cleared under the lock.
+      while completed.load(Ordering::Acquire) < expected || handle.is_running() {
+        tokio::task::yield_now().await;
+      }
+      assert!(handle.is_active(), "repeating timer must remain active after round {round}");
+      // Immediately after !is_running(), callback slot must already be restored so trigger() succeeds.
+      assert!(handle.trigger(), "callback slot must be restored when FLAG_RUNNING clears (round {round})");
+      entered.notified().await;
+      expected += 1;
+      release.notify_one();
+      while completed.load(Ordering::Acquire) < expected || handle.is_running() {
+        tokio::task::yield_now().await;
+      }
+    }
+
+    handle.cancel();
+    root.fiber().dispose().await.unwrap();
+    assert_eq!(timer.active_count(), 0);
+  }
 }
