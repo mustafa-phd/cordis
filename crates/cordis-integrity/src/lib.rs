@@ -52,7 +52,7 @@ mod hash_core {
   use core::fmt::{self, Write as _};
 
   pub const BLAKE3_HASH_LEN: usize = 32;
-  pub(crate) const MAX_ML_DSA_65_CONTEXT_LEN: usize = 255;
+  pub(super) const MAX_ML_DSA_65_CONTEXT_LEN: usize = 255;
 
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub enum IntegrityError {
@@ -92,9 +92,9 @@ mod hash_core {
   });
 
   items! {
-    pub(crate) fn to_arr<const N: usize>(slice: &[u8], kind: &'static str) -> Result<[u8; N], IntegrityError> { slice.try_into().map_err(|_| IntegrityError::InvalidLength { kind, expected: N, actual: slice.len() }) }
-    #[cfg(any(feature = "ledger", feature = "pqc"))] pub(crate) fn ser_err(e: impl fmt::Display) -> IntegrityError { IntegrityError::Serialization(e.to_string()) }
-    #[cfg(feature = "pqc")] pub(crate) fn check_version(actual: u16, expected: u16, label: &str) -> Result<(), IntegrityError> {
+    pub(super) fn to_arr<const N: usize>(slice: &[u8], kind: &'static str) -> Result<[u8; N], IntegrityError> { slice.try_into().map_err(|_| IntegrityError::InvalidLength { kind, expected: N, actual: slice.len() }) }
+    #[cfg(any(feature = "ledger", feature = "pqc"))] pub(super) fn ser_err(e: impl fmt::Display) -> IntegrityError { IntegrityError::Serialization(e.to_string()) }
+    #[cfg(feature = "pqc")] pub(super) fn check_version(actual: u16, expected: u16, label: &str) -> Result<(), IntegrityError> {
       (actual == expected).then_some(()).ok_or_else(|| IntegrityError::Serialization(alloc::format!("unsupported {label} version {actual} (expected {expected})")))
     }
     #[inline] pub fn blake3_hash(d: &[u8]) -> Blake3Hash { Blake3Hash(*blake3::hash(d).as_bytes()) }
@@ -102,7 +102,7 @@ mod hash_core {
   }
 
   #[cfg(any(feature = "ledger", feature = "pqc"))]
-  pub(crate) fn map_decode_err(err: crate::codec::PostcardDecodeError, bytes_kind: &'static str, label: &str) -> IntegrityError {
+  pub(super) fn map_decode_err(err: crate::codec::PostcardDecodeError, bytes_kind: &'static str, label: &str) -> IntegrityError {
     use crate::codec::PostcardDecodeError as E;
     match err {
       E::PayloadTooLarge { actual, max } => IntegrityError::LimitExceeded { kind: bytes_kind, limit: max, actual },
@@ -168,7 +168,7 @@ pub mod codec {
 
   pub const DEFAULT_MAX_POSTCARD_BYTES: usize = 4 * 1024 * 1024;
   pub const DEFAULT_MAX_POSTCARD_DEPTH: usize = 128;
-  pub(crate) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+  pub(super) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub enum PostcardDecodeError {
@@ -351,7 +351,7 @@ pub mod ledger {
   use crate::{Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash, map_decode_err, ser_err};
   #[cfg(feature = "pqc")]
   pub use checkpoint::*;
-  use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+  use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
   use serde::{Deserialize, Serialize};
 
   pub const DEFAULT_LEDGER_MAX_ENTRIES: usize = 65_536;
@@ -442,26 +442,6 @@ pub mod ledger {
         payload_hash: seq.next_element()?.ok_or_else(|| de::Error::invalid_length(2, &self))?,
         kind: seq.next_element_seed(KindSeed(self.0))?.ok_or_else(|| de::Error::invalid_length(3, &self))?,
         entry_hash: seq.next_element()?.ok_or_else(|| de::Error::invalid_length(4, &self))?,
-      })
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-      let (mut seq_num, mut prev_hash, mut payload_hash, mut kind, mut entry_hash) = (None, None, None, None, None);
-      while let Some(k) = map.next_key::<String>()? {
-        match k.as_str() {
-          "seq" => seq_num = Some(map.next_value()?),
-          "prev_hash" => prev_hash = Some(map.next_value()?),
-          "payload_hash" => payload_hash = Some(map.next_value()?),
-          "kind" => kind = Some(map.next_value_seed(KindSeed(self.0))?),
-          "entry_hash" => entry_hash = Some(map.next_value()?),
-          _ => { let _: de::IgnoredAny = map.next_value()?; }
-        }
-      }
-      Ok(LedgerEntry {
-        seq: seq_num.ok_or_else(|| de::Error::missing_field("seq"))?,
-        prev_hash: prev_hash.ok_or_else(|| de::Error::missing_field("prev_hash"))?,
-        payload_hash: payload_hash.ok_or_else(|| de::Error::missing_field("payload_hash"))?,
-        kind: kind.ok_or_else(|| de::Error::missing_field("kind"))?,
-        entry_hash: entry_hash.ok_or_else(|| de::Error::missing_field("entry_hash"))?,
       })
     }
   });
@@ -568,7 +548,7 @@ pub mod ledger {
         return Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: self.limits.max_kind_bytes, actual: kind.len() });
       }
       let payload_hash = blake3_hash(&encode_postcard(payload).map_err(ser_err)?);
-      Ok(self.push_entry(kind, payload_hash))
+      self.try_push_entry(kind, payload_hash)
     }
 
     pub fn from_postcard_verified(bytes: &[u8]) -> Result<Self, IntegrityError> {
@@ -591,7 +571,7 @@ pub mod ledger {
       if kind.len() > self.limits.max_kind_bytes {
         return Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: self.limits.max_kind_bytes, actual: kind.len() });
       }
-      Ok(self.push_entry(kind, payload_hash))
+      self.try_push_entry(kind, payload_hash)
     }
 
     pub fn append(&mut self, kind: impl Into<String>, payload_hash: Blake3Hash) -> &LedgerEntry {
@@ -599,21 +579,30 @@ pub mod ledger {
       if kind.len() > self.limits.max_kind_bytes {
         kind.truncate(kind.floor_char_boundary(self.limits.max_kind_bytes));
       }
-      self.push_entry(kind, payload_hash)
+      match self.try_push_entry(kind, payload_hash) {
+        Ok(entry) => entry,
+        Err(err) => panic!("integrity ledger sequence overflow: {err}"),
+      }
     }
 
-    fn push_entry(&mut self, kind: String, payload_hash: Blake3Hash) -> &LedgerEntry {
-      let (seq, prev_hash) = (self.total_count(), self.head());
+    fn try_push_entry(&mut self, kind: String, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {
+      let seq = self.evicted_count.checked_add(self.entries.len() as u64).filter(|&n| n < u64::MAX).ok_or(IntegrityError::SequenceMismatch {
+        index: self.entries.len(),
+        expected: u64::MAX,
+        actual: self.total_count(),
+      })?;
+      let prev_hash = self.head();
       let entry_hash = LedgerEntry::compute_entry_hash(seq, &prev_hash, &payload_hash, &kind);
+      *self.verified.get_mut() = false;
       if self.entries.len() >= self.limits.max_entries
         && let Some(evicted) = self.entries.pop_front()
       {
-        self.evicted_count = self.evicted_count.saturating_add(1);
+        self.evicted_count += 1;
         self.anchor_prev_hash = evicted.entry_hash;
       }
       let idx = self.entries.len();
       self.entries.push_back(LedgerEntry { seq, prev_hash, payload_hash, kind, entry_hash });
-      &self.entries[idx]
+      Ok(&self.entries[idx])
     }
 
     pub fn verify(&self) -> Result<(), IntegrityError> {
@@ -735,7 +724,7 @@ pub mod pqc {
   use crate::{Blake3Hash, Blake3Hasher, IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, blake3_hash, check_version, map_decode_err, ser_err, to_arr};
   use fips204::ml_dsa_65;
   use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
-  use serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+  use serde::de::{self, DeserializeOwned, DeserializeSeed, SeqAccess, Visitor};
   use serde::{Deserialize, Serialize};
   pub use zeroize::Zeroizing;
   use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -1164,9 +1153,8 @@ pub mod pqc {
 
   impl Serialize for TrustStore {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-      let mut pairs: Vec<_> = self.keys.iter().collect();
-      pairs.sort_unstable_by_key(|(id, _)| **id);
-      let keys: Vec<&MlDsa65PublicKey> = pairs.into_iter().map(|(_, pk)| pk).collect();
+      let mut keys: Vec<&MlDsa65PublicKey> = self.keys.values().collect();
+      keys.sort_unstable_by_key(|pk| pk.key_id());
       let mut revoked: Vec<Blake3Hash> = self.revoked.iter().copied().collect();
       revoked.sort_unstable();
       (&keys, &revoked).serialize(s)
@@ -1240,24 +1228,6 @@ pub mod pqc {
           key_id: seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?,
           body: seq.next_element()?.ok_or_else(|| de::Error::invalid_length(2, &self))?,
           signature: seq.next_element()?.ok_or_else(|| de::Error::invalid_length(3, &self))?,
-        })
-      }
-      fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let (mut version, mut key_id, mut body, mut signature) = (None, None, None, None);
-        while let Some(k) = map.next_key::<String>()? {
-          match k.as_str() {
-            "version" => version = Some(self.check_ver(map.next_value()?)?),
-            "key_id" => key_id = Some(map.next_value()?),
-            "body" => body = Some(map.next_value()?),
-            "signature" => signature = Some(map.next_value()?),
-            _ => { let _: de::IgnoredAny = map.next_value()?; }
-          }
-        }
-        Ok(SignedEnvelope {
-          version: version.ok_or_else(|| de::Error::missing_field("version"))?,
-          key_id: key_id.ok_or_else(|| de::Error::missing_field("key_id"))?,
-          body: body.ok_or_else(|| de::Error::missing_field("body"))?,
-          signature: signature.ok_or_else(|| de::Error::missing_field("signature"))?,
         })
       }
     }

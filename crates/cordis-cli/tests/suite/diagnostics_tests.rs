@@ -729,3 +729,54 @@ tags:
   assert_eq!(changed["tags.1"]["from"], "beta");
   assert_eq!(changed["tags.1"]["to"], "gamma");
 }
+
+#[test]
+fn config_yaml_format_emits_real_yaml_and_round_trips() {
+  use cordis_cli::runtime::diagnostics::dump_yaml;
+  use cordis_cli::runtime::include::parse_yaml;
+
+  let val = ConfigValue::Array(vec![ConfigValue::object(vec![
+    ("id".into(), ConfigValue::String("server".into())),
+    ("name".into(), ConfigValue::String("@cordisjs/server".into())),
+    (
+      "config".into(),
+      ConfigValue::object(vec![
+        ("port".into(), ConfigValue::Int(3000)),
+        ("ratio".into(), ConfigValue::Float(1.0)),
+        ("enabled".into(), ConfigValue::Bool(true)),
+        ("empty_list".into(), ConfigValue::Array(Vec::new())),
+        ("empty_map".into(), ConfigValue::object(Vec::new())),
+        ("secret".into(), ConfigValue::String("[REDACTED]".into())),
+        ("literal_bool".into(), ConfigValue::String("true".into())),
+        ("tags".into(), ConfigValue::Array(vec![ConfigValue::String("alpha".into()), ConfigValue::String("beta: gamma".into())])),
+      ]),
+    ),
+  ])]);
+
+  let yaml = dump_yaml(&val);
+  assert!(!yaml.trim_start().starts_with('[') && !yaml.trim_start().starts_with('{'), "YAML output must not be JSON:\n{yaml}");
+  assert!(yaml.contains("- id: server"), "expected YAML block sequence:\n{yaml}");
+
+  let parsed = parse_yaml(&yaml);
+  assert!(parsed.errors.is_empty(), "YAML output must parse cleanly: {:?}\n{yaml}", parsed.errors);
+  assert_eq!(parsed.value, val, "YAML output must round-trip identically:\n{yaml}");
+}
+
+#[test]
+fn mermaid_graph_renders_isolated_and_connected_nodes() {
+  use cordis_cli::cli::GraphFormat;
+  use cordis_cli::runtime::diagnostics::{DependencyGraphSnapshot, format_dependency_graph};
+
+  let snap = DependencyGraphSnapshot {
+    nodes: vec!["root".into(), "alpha".into(), "isolated_node".into(), "@cordisjs/server".into()],
+    edges: vec![("root".into(), "alpha".into()), ("root".into(), "@cordisjs/server".into())],
+  };
+  let ConfigOutput::Text(mmd) = format_dependency_graph(&snap, GraphFormat::Mermaid).expect("mermaid output") else {
+    panic!("expected text output");
+  };
+  assert!(mmd.starts_with("graph TD\n"));
+  assert!(mmd.contains("  isolated_node\n"), "isolated node must appear standalone:\n{mmd}");
+  assert!(!mmd.contains("  alpha\n"), "connected node must not be duplicated standalone:\n{mmd}");
+  assert!(mmd.contains("  root --> alpha\n"));
+  assert!(mmd.contains("  root --> \"@cordisjs/server\"\n"));
+}

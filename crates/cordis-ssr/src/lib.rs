@@ -1915,10 +1915,11 @@ fn step_comment(start: &mut u8, dashes: &mut u8, bytes: &[u8]) {
   };
   for &c in tail {
     if *start == 0 && c == b'-' {
-      *start = 1;
+      (*start, *dashes) = (1, 1);
     } else {
       *start = 2;
       *dashes = match (*dashes, c) {
+        (3, b'-') => 1,
         (_, b'-') => (*dashes + 1).min(2),
         (2, b'!') => 3,
         _ => 0,
@@ -1994,17 +1995,62 @@ impl TemplateScanState {
     if n == 0 {
       return;
     }
-    let slice = &self.buf[..n];
+    let buf = self.buf;
+    let slice = &buf[..n];
+    self.buf_len = 0;
+    if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc > 0 {
+      self.step_script_esc(slice);
+    }
     let text = String::from_utf8_lossy(slice);
-    if slice.eq_ignore_ascii_case(b"</template") {
-      out.extend(["&lt;", &text[1..]]);
+    if let Some(rest) = text.strip_prefix('<') {
+      out.extend(["&lt;", rest]);
     } else {
       out.push_str(&text);
     }
-    self.buf_len = 0;
   }
   fn finish(&mut self, out: &mut String) {
     self.flush(out);
+    match self.mode {
+      ScanMode::Data => {}
+      ScanMode::Tag(st, q, p) => {
+        if q != 0 {
+          out.push(q as char);
+        }
+        out.push('>');
+        self.finish_tag(p, st == 6 && q == 0);
+      }
+      ScanMode::Comment(_, da) => {
+        out.push_str(match da {
+          0 => "-->",
+          1 => "->",
+          _ => ">",
+        });
+        self.mode = ScanMode::Data;
+      }
+      ScanMode::BogusDecl => {
+        out.push('>');
+        self.mode = ScanMode::Data;
+      }
+      ScanMode::Cdata(br) => {
+        out.push_str(match br {
+          0 => "]]>",
+          1 => "]>",
+          _ => ">",
+        });
+        self.mode = ScanMode::Data;
+      }
+    }
+    if let Some(rt) = self.raw_tag.take() {
+      if rt == "script" {
+        if self.script_esc >= 6 {
+          out.push_str("</script>");
+        }
+        out.push_str("</script>");
+        self.script_esc = 0;
+      } else if rt != "plaintext" {
+        out.extend(["</", rt, ">"]);
+      }
+    }
     while self.depth > 0 {
       out.push_str("</template>");
       self.depth -= 1;
@@ -2075,6 +2121,10 @@ impl TemplateScanState {
       } else {
         out.extend(["&lt;", &tok[1..]]);
       }
+      return;
+    }
+    if let TokKind::Tag(TagPending::OpenRaw("plaintext")) = kind {
+      out.extend(["&lt;", &tok[1..]]);
       return;
     }
     out.push_str(tok);
@@ -2207,6 +2257,9 @@ impl TemplateScanState {
         Classify::None => {
           out.push_str(&String::from_utf8_lossy(&self.buf[..old]));
           self.buf_len = 0;
+          if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc > 0 {
+            self.step_script_esc(&tmp[..old]);
+          }
         }
       }
     }
