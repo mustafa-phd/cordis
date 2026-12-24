@@ -1542,14 +1542,19 @@ pub mod include {
         let iso = apply_decl_isolates(&base_ctx, &init, &mut realms, &env.global_realms)?;
         let inner = start_inner(&iso, &init, &env).await?;
         let state = Arc::new(Mutex::new((init, realms, inner, false)));
-        let (u_st, u_env, u_ctx) = (Arc::clone(&state), env, base_ctx);
+        let ctrl_signal = ctx.fiber().signal();
+        let abort_st = Arc::clone(&state);
+        ctrl_signal.on_abort(move || {
+          lock(&abort_st).3 = true;
+        });
+        let (u_st, u_env, u_ctx, u_sig) = (Arc::clone(&state), env, base_ctx, ctrl_signal);
         let _sub = ctx.fiber().on_update(move |next_cfg, _| {
-          let (u_st, u_env, u_ctx) = (Arc::clone(&u_st), u_env.clone(), u_ctx.clone());
+          let (u_st, u_env, u_ctx, u_sig) = (Arc::clone(&u_st), u_env.clone(), u_ctx.clone(), u_sig.clone());
           Box::pin(async move {
             let next = Arc::unwrap_or_clone(next_cfg.downcast::<ConfigValue>().map_err(|_| cerr("spec update config type mismatch"))?);
             let (old, iso) = {
               let mut st = lock(&u_st);
-              if st.3 || st.0 == next {
+              if st.3 || u_sig.is_aborted() || st.0 == next {
                 return Ok(());
               }
               let iso = apply_decl_isolates(&u_ctx, &next, &mut st.1, &u_env.global_realms)?;
@@ -1559,13 +1564,13 @@ pub mod include {
             if let Some(prev) = old {
               let _ = prev.dispose().await;
             }
-            if lock(&u_st).3 {
+            if lock(&u_st).3 || u_sig.is_aborted() {
               return Ok(());
             }
             let started = start_inner(&iso, &next, &u_env).await?;
             let late_or_replaced = {
               let mut st = lock(&u_st);
-              if st.3 { started } else { std::mem::replace(&mut st.2, started) }
+              if st.3 || u_sig.is_aborted() { started } else { std::mem::replace(&mut st.2, started) }
             };
             if let Some(f) = late_or_replaced {
               let _ = f.dispose().await;
@@ -1863,18 +1868,31 @@ pub mod include {
       Ok((url, overlay_urls))
     }
 
+    async fn read_bounded_config_text(fs: &Fs, url: &Url) -> Result<String, IncludeError> {
+      const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+      let stats = fs.stat(PathInput::from(url.clone()), cordis_fs::StatOptions::default()).await?;
+      if stats.size > MAX_CONFIG_BYTES as u64 {
+        return Err(IncludeError::InvalidConfig(format!("config file `{url}` is {} bytes, exceeding maximum allowed size of {MAX_CONFIG_BYTES} bytes", stats.size)));
+      }
+      let text = fs.file(PathInput::from(url.clone()))?.text(None).await?;
+      if text.len() > MAX_CONFIG_BYTES {
+        return Err(IncludeError::InvalidConfig(format!("config file `{url}` is {} bytes, exceeding maximum allowed size of {MAX_CONFIG_BYTES} bytes", text.len())));
+      }
+      Ok(text)
+    }
+
     async fn read_config_sources(fs: &Fs, url: &Url, overlay_urls: &[Option<Url>; 3]) -> Result<(String, Vec<(usize, String, String)>, Blake3Hash), IncludeError> {
-      let content = fs.file(PathInput::from(url.clone()))?.text(None).await?;
+      let content = Self::read_bounded_config_text(fs, url).await?;
       let (mut ov_texts, mut ov_digests) = (Vec::new(), [None; 3]);
       for (i, u) in overlay_urls.iter().enumerate() {
         let Some(ov_url) = u else { continue };
-        match fs.file(PathInput::from(ov_url.clone()))?.text(None).await {
+        match Self::read_bounded_config_text(fs, ov_url).await {
           Ok(t) => {
             ov_digests[i] = Some(blake3_hash(t.as_bytes()));
             ov_texts.push((i, ov_url.as_str().to_owned(), t));
           }
-          Err(e) if e.code == FsErrorCode::NotFound => {}
-          Err(e) => return Err(IncludeError::Fs(e)),
+          Err(IncludeError::Fs(e)) if e.code == FsErrorCode::NotFound => {}
+          Err(e) => return Err(e),
         }
       }
       let digest = composite_digest(blake3_hash(content.as_bytes()), &ov_digests);
@@ -2661,7 +2679,9 @@ pub mod diagnostics {
     use crate::runtime::include::{ResolvedConfig, YamlError, env_origins_for_path, lookup_winning_file, resolve_config_sync, validate_mode_name};
     use cordis_package_wasm::{decode_wasm_envelope, is_wasm_path, validate_wasm_component_header, verify_wasm_envelope, wasm_signature_sidecar_path};
     use std::collections::{BTreeMap, HashMap, HashSet};
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    #[cfg(feature = "builder")]
+    use std::path::PathBuf;
 
     pub use cordis_package_wasm::bridges::build_types::load_trust_store_from_paths;
 
@@ -2676,34 +2696,87 @@ pub mod diagnostics {
     }
 
     #[cfg(feature = "builder")]
-    fn executable_exists_in_dir(dir: &Path, prog: &str) -> bool {
+    fn find_executable_in_dir(dir: &Path, prog: &str) -> Option<PathBuf> {
       let ext = std::env::consts::EXE_SUFFIX;
-      dir.join(prog).is_file() || (!ext.is_empty() && !prog.ends_with(ext) && dir.join(format!("{prog}{ext}")).is_file())
+      let direct = dir.join(prog);
+      if direct.is_file() {
+        return Some(direct);
+      }
+      if !ext.is_empty() && !prog.ends_with(ext) {
+        let with_ext = dir.join(format!("{prog}{ext}"));
+        if with_ext.is_file() {
+          return Some(with_ext);
+        }
+      }
+      None
+    }
+
+    #[cfg(feature = "builder")]
+    fn find_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>, check_wasi_sdk_bin: bool) -> Option<PathBuf> {
+      if prog.contains(['/', '\\']) {
+        let p = resolve_rel(source_dir, prog);
+        if p.is_file() {
+          return Some(p);
+        }
+        let ext = std::env::consts::EXE_SUFFIX;
+        if !ext.is_empty() && !prog.ends_with(ext) {
+          let with_ext = PathBuf::from(format!("{}{ext}", p.display()));
+          if with_ext.is_file() {
+            return Some(with_ext);
+          }
+        }
+        return None;
+      }
+      if check_wasi_sdk_bin
+        && let Some(sdk) = penv.get("WASI_SDK_PATH").map(|s| s.trim()).filter(|s| !s.is_empty())
+        && let Some(found) = find_executable_in_dir(&Path::new(sdk).join("bin"), prog)
+      {
+        return Some(found);
+      }
+      penv.get("PATH").filter(|s| !s.is_empty()).and_then(|pv| std::env::split_paths(pv).find_map(|d| find_executable_in_dir(&d, prog)))
     }
 
     #[cfg(feature = "builder")]
     fn executable_available(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>, check_wasi_sdk_bin: bool) -> bool {
-      if prog.contains(['/', '\\']) {
-        let p = resolve_rel(source_dir, prog);
-        let ext = std::env::consts::EXE_SUFFIX;
-        return p.is_file() || (!ext.is_empty() && !prog.ends_with(ext) && PathBuf::from(format!("{}{ext}", p.display())).is_file());
-      }
-      if check_wasi_sdk_bin
-        && let Some(sdk) = penv.get("WASI_SDK_PATH").map(|s| s.trim()).filter(|s| !s.is_empty())
-        && executable_exists_in_dir(&Path::new(sdk).join("bin"), prog)
-      {
-        return true;
-      }
-      penv.get("PATH").filter(|s| !s.is_empty()).is_some_and(|pv| std::env::split_paths(pv).any(|d| executable_exists_in_dir(&d, prog)))
+      find_executable(prog, source_dir, penv, check_wasi_sdk_bin).is_some()
     }
 
     #[cfg(feature = "builder")]
-    fn check_plugin_build_toolchains(cfg_val: &ConfigValue, base: &Path, penv: &BTreeMap<String, String>, checks: &mut Vec<DoctorCheck>) {
+    fn check_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &str) -> Result<String, String> {
+      let Some(rustc_bin) = find_executable("rustc", src, penv, false) else {
+        return Err(format!("missing required tool `rustc` in PATH to verify target `{target}`"));
+      };
+      let out = std::process::Command::new(&rustc_bin)
+        .args(["--print", "sysroot"])
+        .env_clear()
+        .envs(penv)
+        .output()
+        .map_err(|e| format!("failed to execute `{}` --print sysroot: {e} (ensure `{target}` is installed via `rustup target add {target}`)", rustc_bin.display()))?;
+      if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        return Err(format!(
+          "`rustc --print sysroot` exited with {}{}; ensure target `{target}` is installed (`rustup target add {target}`)",
+          out.status,
+          if detail.is_empty() { String::new() } else { format!(": {detail}") }
+        ));
+      }
+      let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+      if sysroot.is_empty() {
+        return Err(format!("`rustc --print sysroot` returned empty output; ensure target `{target}` is installed (`rustup target add {target}`)"));
+      }
+      let target_dir = Path::new(&sysroot).join("lib").join("rustlib").join(target);
+      if target_dir.is_dir() { Ok(sysroot) } else { Err(format!("missing Rust target `{target}` in sysroot `{sysroot}`; run `rustup target add {target}`")) }
+    }
+
+    #[cfg(feature = "builder")]
+    fn check_plugin_build_toolchains(cfg_val: &ConfigValue, base: &Path, penv: &BTreeMap<String, String>, target: Option<&str>, checks: &mut Vec<DoctorCheck>) {
       use CheckStatus::*;
       let builds = match extract_plugin_builds(cfg_val) {
         Ok(b) => b,
         Err(e) => return checks.push(dcheck("builds", Fail, e.to_string())),
       };
+      let target_triple = target.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(crate::runtime::config::DEFAULT_WASM_BUILD_TARGET);
       for (i, build) in builds.iter().enumerate() {
         let name = format!("toolchain:{}", build.id.as_deref().unwrap_or(&format!("plugin-{i}")));
         let src = resolve_rel(base, &build.source);
@@ -2721,11 +2794,18 @@ pub mod diagnostics {
         };
         let req = cordis_package_wasm::bridges::builder::preset_required_binaries(tc, &src);
         let missing: Vec<&str> = req.iter().filter(|p| !executable_available(p, &src, penv, false)).map(String::as_str).collect();
-        checks.push(if missing.is_empty() {
-          dcheck(&name, Pass, format!("toolchain={tc} ready ({})", req.join(", ")))
+        if !missing.is_empty() {
+          checks.push(dcheck(&name, Fail, format!("toolchain={tc} missing required tool(s): {}", missing.join(", "))));
+          continue;
+        }
+        if tc == crate::runtime::config::PluginToolchain::Rust {
+          match check_rust_wasm_target(&src, penv, target_triple) {
+            Ok(_) => checks.push(dcheck(&name, Pass, format!("toolchain={tc} ready ({}, target={target_triple})", req.join(", ")))),
+            Err(msg) => checks.push(dcheck(&name, Fail, format!("toolchain={tc} {msg}"))),
+          }
         } else {
-          dcheck(&name, Fail, format!("toolchain={tc} missing required tool(s): {}", missing.join(", ")))
-        });
+          checks.push(dcheck(&name, Pass, format!("toolchain={tc} ready ({})", req.join(", "))));
+        }
       }
     }
 
@@ -2898,8 +2978,11 @@ pub mod diagnostics {
       for ep in extra {
         if let Err(e) = validate_wasm_plugin_path(ep) {
           diags.push(fdiag("plugin_policy", ep, e.to_string()));
-        } else if !Path::new(ep).is_file() {
-          diags.push(fdiag("missing_file", ep, format!("extra WASM plugin not found: {ep}")));
+        } else {
+          let wp = resolve_rel(base, ep);
+          if !wp.is_file() {
+            diags.push(fdiag("missing_file", ep, format!("extra WASM plugin not found: {}", wp.display())));
+          }
         }
       }
       CheckReport { config_path: ps, mode, diagnostics: diags }
@@ -2945,16 +3028,24 @@ pub mod diagnostics {
 
     pub fn run_doctor(o: &DoctorOptions) -> DoctorReport {
       let (p, env) = (Path::new(&o.path), std::env::vars().collect());
-      run_doctor_with_env_and_overrides(p, &o.env, &env, &o.extra_plugins, &o.trust_keys, o.allow_unsigned_wasm, base_dir(p), &o.config_overrides)
+      run_doctor_with_env_overrides_and_target(p, &o.env, &env, &o.extra_plugins, &o.trust_keys, o.allow_unsigned_wasm, base_dir(p), &o.config_overrides, o.target.as_deref())
     }
 
     pub fn run_doctor_with_env(cfg_path: &Path, env_opts: &EnvLoadOptions, penv: &BTreeMap<String, String>, extra: &[String], keys: &[String], unsigned: bool, base: &Path) -> DoctorReport {
-      run_doctor_with_env_and_overrides(cfg_path, env_opts, penv, extra, keys, unsigned, base, &[])
+      run_doctor_with_env_overrides_and_target(cfg_path, env_opts, penv, extra, keys, unsigned, base, &[], None)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn run_doctor_with_env_and_overrides(
       cfg_path: &Path, env_opts: &EnvLoadOptions, penv: &BTreeMap<String, String>, extra: &[String], keys: &[String], unsigned: bool, base: &Path, cli_overrides: &[(String, String)],
+    ) -> DoctorReport {
+      run_doctor_with_env_overrides_and_target(cfg_path, env_opts, penv, extra, keys, unsigned, base, cli_overrides, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_doctor_with_env_overrides_and_target(
+      cfg_path: &Path, env_opts: &EnvLoadOptions, penv: &BTreeMap<String, String>, extra: &[String], keys: &[String], unsigned: bool, base: &Path, cli_overrides: &[(String, String)],
+      target: Option<&str>,
     ) -> DoctorReport {
       use CheckStatus::*;
       let cs = cfg_path.to_string_lossy().into_owned();
@@ -2984,10 +3075,10 @@ pub mod diagnostics {
       }
       #[cfg(feature = "builder")]
       if let Some(ref cfg_val) = resolved_value {
-        check_plugin_build_toolchains(cfg_val, base, penv, &mut checks);
+        check_plugin_build_toolchains(cfg_val, base, penv, target, &mut checks);
       }
       #[cfg(not(feature = "builder"))]
-      let _ = &resolved_value;
+      let _ = (&resolved_value, target);
       let store = (!keys.is_empty()).then(|| load_trust_store_from_paths(keys, Some(base))).and_then(|r| r.map_err(|e| checks.push(dcheck("trust-store", Fail, e))).ok());
       for raw in wasm_paths {
         let res: Result<&str, String> = (|| {

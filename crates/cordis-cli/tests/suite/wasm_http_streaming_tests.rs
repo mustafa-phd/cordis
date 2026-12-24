@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use crate::common::spawn_test_http_server;
 use cordis_cli::wasm_bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
-use cordis_core::{Component, Context, EffectOutput, FiberOptions, FiberSnapshot, Inject};
+#[cfg(feature = "server")]
+use cordis_core::Inject;
+use cordis_core::{Component, Context, EffectOutput, FiberOptions, FiberSnapshot};
 use cordis_http::{Http, HttpConfig};
 use cordis_package_sdk::services::http::HttpRequest as HttpRpcRequest;
 use cordis_package_sdk::services::http::HttpStreamCloseRequest;
@@ -694,6 +696,7 @@ async fn server_bridge_unregister_detaches_disposer_and_reattach_prunes_stale_ro
   let _ = server.close().await;
 }
 
+#[cfg(feature = "server")]
 #[tokio::test]
 async fn server_bridge_calls_stream_close_on_host_abort_but_not_guest_eof() {
   use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};

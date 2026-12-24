@@ -72,9 +72,15 @@ pub enum OptKind {
 pub struct OptSpec {
   pub long: &'static str,
   pub short: Option<char>,
+  pub short_aliases: &'static [char],
   pub kind: OptKind,
   pub desc: &'static str,
   pub values: &'static [&'static str],
+}
+impl OptSpec {
+  fn all_shorts(&self) -> impl Iterator<Item = char> + '_ {
+    self.short.into_iter().chain(self.short_aliases.iter().copied())
+  }
 }
 #[derive(Debug, Clone, Copy)]
 pub struct CmdSpec {
@@ -87,10 +93,11 @@ pub struct CmdSpec {
 }
 
 macro_rules! opt {
-  (b $l:literal, $s:expr, $d:literal) => { OptSpec { long: $l, short: $s, kind: OptKind::Bool, desc: $d, values: &[] } };
-  (v $l:literal, $s:expr, $m:literal, $d:literal) => { OptSpec { long: $l, short: $s, kind: OptKind::Value($m), desc: $d, values: &[] } };
-  (v $l:literal, $s:expr, $m:literal, $d:literal, [$($val:literal),* $(,)?]) => { OptSpec { long: $l, short: $s, kind: OptKind::Value($m), desc: $d, values: &[$($val),*] } };
-  (m $l:literal, $s:expr, $m:literal, $d:literal) => { OptSpec { long: $l, short: $s, kind: OptKind::Multi($m), desc: $d, values: &[] } };
+  (b $l:literal, $s:expr, $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Bool, desc: $d, values: &[] } };
+  (b $l:literal, $s:expr, [$($sa:literal),* $(,)?], $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[$($sa),*], kind: OptKind::Bool, desc: $d, values: &[] } };
+  (v $l:literal, $s:expr, $m:literal, $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Value($m), desc: $d, values: &[] } };
+  (v $l:literal, $s:expr, $m:literal, $d:literal, [$($val:literal),* $(,)?]) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Value($m), desc: $d, values: &[$($val),*] } };
+  (m $l:literal, $s:expr, $m:literal, $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Multi($m), desc: $d, values: &[] } };
 }
 macro_rules! cmd_table {
   ($($n:literal [$($a:literal),*] $(($($sc:literal),*))? $u:literal => $d:literal : $opts:expr;)*) => {
@@ -116,7 +123,7 @@ const TK: OptSpec = opt!(m "trust-key", None, "path", "Trusted ML-DSA-65 pubkey"
 const UW: OptSpec = opt!(b "allow-unsigned-wasm", None, "Allow unsigned WASM");
 const LH: OptSpec = opt!(b "allow-loopback-http", None, "Allow loopback HTTP");
 const TG: OptSpec = opt!(v "target", None, "target", "WASM build target");
-const WD: OptSpec = opt!(v "world", None, "world", "WIT world", ["plugin", "plugin-v2"]);
+const WD: OptSpec = opt!(v "world", None, "world", "WIT world", ["plugin"]);
 const RL: OptSpec = opt!(b "release", None, "Release build");
 const JB: OptSpec = opt!(v "jobs", Some('j'), "n", "Max parallel builds");
 const PL: OptSpec = opt!(m "plugin", Some('p'), "id", "Build only the specified plugin ID");
@@ -126,7 +133,7 @@ const GR: OptSpec = opt!(v "graph", None, "fmt", "Dependency graph format", ["do
 const OUT: OptSpec = opt!(v "out", Some('o'), "path", "Output file path");
 const KEY: OptSpec = opt!(v "key", Some('k'), "path", "ML-DSA-65 secret key");
 const LO: OptSpec = opt!(v "ledger-out", None, "path", "Write integrity ledger on shutdown");
-const ROOT_O: &[OptSpec] = &[opt!(b "version", Some('v'), "Show version"), opt!(v "cwd", Some('C'), "dir", "Change working directory"), H];
+const ROOT_O: &[OptSpec] = &[opt!(b "version", Some('v'), ['V'], "Show version"), opt!(v "cwd", Some('C'), "dir", "Change working directory"), H];
 const SCAF_O: &[OptSpec] = &[
   opt!(v "template", Some('t'), "tpl", "Project template", ["rust-app", "wasm-plugin"]),
   opt!(b "yes", Some('y'), "Accept defaults"),
@@ -153,14 +160,14 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
     PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H
   ];
   "build" [] "cordis build [config] [options]" => "Build configured WASM plugins" : &[PL, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, JS, H];
-  "info" [] "cordis info [config] [options]" => "Show runtime and config summary" : &[LL, MD, EF, NE, CF, JS, GR, H];
+  "info" [] "cordis info [config] [options]" => "Show runtime and config summary" : &[LL, MD, EF, NE, EP, NEP, CF, JS, GR, H];
   "check" ["validate"] "cordis check [config] [options]" => "Validate config & policies" : &[WS, MD, EF, NE, EP, NEP, CF, JS, GR, H];
   "config" [] "cordis config [config] [options]" => "Inspect resolved configuration" : &[
     opt!(v "format", None, "fmt", "Output format (yaml, json, postcard)", ["yaml", "json", "postcard"]),
     opt!(v "key", None, "path", "Inspect dot-separated key"), opt!(b "origins", None, "Show key origins"),
     opt!(v "diff", None, "mode", "Diff against mode"), opt!(b "reveal", None, "Reveal redacted secrets"), MD, EF, NE, EP, NEP, CF, H
   ];
-  "doctor" [] "cordis doctor [config] [options]" => "Run env & integrity diagnostics" : &[WS, TK, UW, MD, EF, NE, EP, NEP, CF, JS, H];
+  "doctor" [] "cordis doctor [config] [options]" => "Run env & integrity diagnostics" : &[TG, WS, TK, UW, MD, EF, NE, EP, NEP, CF, JS, H];
   "keygen" [] "cordis keygen [options]" => "Generate ML-DSA-65 signing keypair" : &[
     opt!(v "out-secret", Some('s'), "path", "Secret key output"), opt!(v "out-public", Some('p'), "path", "Public key output"), opt!(b "force", Some('f'), "Overwrite existing keys"), H
   ];
@@ -271,12 +278,23 @@ pub fn find_closest_match<'a>(input: &str, cands: &[&'a str]) -> Option<&'a str>
 }
 
 fn fmt_opt(o: &OptSpec) -> String {
-  let sh = o.short.map_or_else(|| "    ".into(), |c| format!("-{c}, "));
+  let sh = match (o.short, o.short_aliases) {
+    (Some(c), []) => format!("-{c}, "),
+    (Some(c), aliases) => {
+      let mut s = format!("-{c}, ");
+      for &a in aliases {
+        let _ = write!(s, "-{a}, ");
+      }
+      s
+    }
+    (None, _) => "    ".into(),
+  };
   let meta = match o.kind {
     OptKind::Bool => String::new(),
     OptKind::Value(m) | OptKind::Multi(m) => format!(" <{m}>"),
   };
-  format!("  {:<28} {}\n", format!("{sh}--{}{meta}", o.long), o.desc)
+  let vals = if o.values.is_empty() { String::new() } else { format!(" [possible values: {}]", o.values.join(", ")) };
+  format!("  {:<28} {}{vals}\n", format!("{sh}--{}{meta}", o.long), o.desc)
 }
 
 pub fn show_command_list() -> String {
@@ -291,9 +309,18 @@ pub fn show_command_help(name: &str) -> Option<String> {
   }
   let s = find_command(name)?;
   let al = if s.aliases.is_empty() { String::new() } else { format!("\nAliases: {}\n", s.aliases.join(", ")) };
+  let subs = if s.subcommands.is_empty() {
+    String::new()
+  } else {
+    let mut out = String::from("\nSubcommands:\n");
+    for &sub in s.subcommands {
+      let _ = writeln!(out, "  {sub}");
+    }
+    out
+  };
   let opts: String = s.options.iter().map(fmt_opt).collect();
   let op = if opts.is_empty() { String::new() } else { format!("\nOptions:\n{opts}") };
-  Some(format!("{}\n\nUsage:\n  {}\n{al}{op}", s.desc, s.usage))
+  Some(format!("{}\n\nUsage:\n  {}\n{al}{subs}{op}", s.desc, s.usage))
 }
 
 pub fn format_error(cmd: &str, msg: &str) -> String {
@@ -302,7 +329,7 @@ pub fn format_error(cmd: &str, msg: &str) -> String {
 }
 
 fn opt_flags(os: &[OptSpec]) -> String {
-  os.iter().flat_map(|o| o.short.map(|c| format!("-{c}")).into_iter().chain(std::iter::once(format!("--{}", o.long)))).collect::<Vec<_>>().join(" ")
+  os.iter().flat_map(|o| o.all_shorts().map(|c| format!("-{c}")).chain(std::iter::once(format!("--{}", o.long)))).collect::<Vec<_>>().join(" ")
 }
 fn cmd_names(sp: &CmdSpec) -> Vec<&'static str> {
   std::iter::once(sp.name).chain(sp.aliases.iter().copied()).collect()
@@ -310,7 +337,11 @@ fn cmd_names(sp: &CmdSpec) -> Vec<&'static str> {
 fn fish_opt(b: &mut String, cond: &str, o: &OptSpec) {
   let sh = o.short.map_or_else(String::new, |c| format!(" -s {c}"));
   let vals = if o.values.is_empty() { String::new() } else { format!(" -x -a '{}'", o.values.join(" ")) };
-  let _ = writeln!(b, "complete -c cordis -n \"{cond}\"{sh} -l {}{vals} -d '{}'", o.long, o.desc.replace('\'', ""));
+  let desc = o.desc.replace('\'', "");
+  let _ = writeln!(b, "complete -c cordis -n \"{cond}\"{sh} -l {}{vals} -d '{desc}'", o.long);
+  for &a in o.short_aliases {
+    let _ = writeln!(b, "complete -c cordis -n \"{cond}\" -s {a}{vals} -d '{desc}'");
+  }
 }
 fn zsh_opt(o: &OptSpec) -> String {
   let d = o.desc.replace('\'', "").replace('[', "\\[").replace(']', "\\]");
@@ -319,9 +350,13 @@ fn zsh_opt(o: &OptSpec) -> String {
     OptKind::Value(m) | OptKind::Multi(m) if o.values.is_empty() => format!(":{m}:"),
     OptKind::Value(m) | OptKind::Multi(m) => format!(":{m}:({})", o.values.join(" ")),
   };
-  match o.short {
-    Some(c) => format!("'(-{c} --{}){{-{c},--{}}}[{d}]{vsuf}'", o.long, o.long),
-    None => format!("'--{}[{d}]{vsuf}'", o.long),
+  let shorts: Vec<char> = o.all_shorts().collect();
+  if shorts.is_empty() {
+    format!("'--{}[{d}]{vsuf}'", o.long)
+  } else {
+    let mut excl: Vec<String> = shorts.iter().map(|c| format!("-{c}")).collect();
+    excl.push(format!("--{}", o.long));
+    format!("'({}){{{}}}[{d}]{vsuf}'", excl.join(" "), excl.join(","))
   }
 }
 
@@ -402,7 +437,7 @@ pub fn generate_completions(shell: Shell) -> String {
           .flat_map(|o| {
             let (od, vals) = (ps(o.desc), format!("@({})", o.values.iter().map(|v| format!("'{}'", ps(v))).collect::<Vec<_>>().join(", ")));
             let mut v = vec![format!("@{{ Name = '--{}'; Desc = '{od}'; Values = {vals} }}", o.long)];
-            if let Some(c) = o.short {
+            for c in o.all_shorts() {
               v.push(format!("@{{ Name = '-{c}'; Desc = '{od}'; Values = {vals} }}"));
             }
             v
@@ -421,7 +456,7 @@ pub fn generate_completions(shell: Shell) -> String {
       for o in ROOT_O {
         let od = ps(o.desc);
         let _ = writeln!(rflags, "    @{{ Name = '--{}'; Desc = '{od}' }}", o.long);
-        if let Some(c) = o.short {
+        for c in o.all_shorts() {
           let _ = writeln!(rflags, "    @{{ Name = '-{c}'; Desc = '{od}' }}");
         }
       }
@@ -467,6 +502,12 @@ mod runtime_actions {
     }
     fn req(&self, c: &str, i: usize, m: &str) -> Result<String, CliError> {
       self.pos.get(i).cloned().ok_or_else(|| syn(c, m))
+    }
+    fn max_pos(&self, c: &str, max: usize) -> Result<(), CliError> {
+      if let Some(extra) = self.pos.get(max) {
+        return Err(syn(c, format!("unexpected argument `{extra}`")));
+      }
+      Ok(())
     }
     fn env(&self, c: &str) -> Result<EnvLoadOptions, CliError> {
       let (no_prefix, raw_prefix) = (self.fl("no-env-prefix"), self.opt("env-prefix").map(str::trim));
@@ -530,7 +571,7 @@ mod runtime_actions {
           let (mut by_long, mut by_short) = (HashMap::with_capacity(s.options.len()), HashMap::with_capacity(s.options.len()));
           for o in s.options {
             by_long.entry(o.long).or_insert(o);
-            if let Some(ch) = o.short {
+            for ch in o.all_shorts() {
               by_short.entry(ch).or_insert(o);
             }
           }
@@ -625,7 +666,7 @@ mod runtime_actions {
     #[derive(Eq)] pub struct InfoOptions { config_path: String, log_level: Option<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
     #[derive(Eq)] pub struct CheckOptions { path: String, extra_plugins: Vec<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
     #[derive(Eq)] pub struct ConfigOptions { path: String, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, format: ConfigFormat, key: Option<String>, origins: bool, diff: Option<String>, reveal: bool }
-    #[derive(Eq)] pub struct DoctorOptions { path: String, extra_plugins: Vec<String>, trust_keys: Vec<String>, allow_unsigned_wasm: bool, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool }
+    #[derive(Eq)] pub struct DoctorOptions { path: String, target: Option<String>, extra_plugins: Vec<String>, trust_keys: Vec<String>, allow_unsigned_wasm: bool, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool }
     #[derive(Eq)] pub struct KeygenOptions { out_secret: String, out_public: String, force: bool }
     #[derive(Eq)] pub struct SignWasmOptions { wasm_path: String, secret_key_path: String, out_path: Option<String>, plugin_name: Option<String> }
     #[derive(Eq)] pub struct SignLedgerOptions { ledger_path: String, secret_key_path: String, out_path: Option<String> }
@@ -768,8 +809,12 @@ mod runtime_actions {
     let graph = || p.opt("graph").map(|g| GraphFormat::parse(g).map_err(|e| syn(c, e))).transpose();
     let req_key = || p.sopt("key").ok_or_else(|| syn(c, "missing required `--key <path>`"));
     match c {
-      "help" => show_command_help(p.pos.first().map_or("", String::as_str)).map(CliAction::Output).ok_or_else(|| syn(c, "unknown command")),
+      "help" => {
+        p.max_pos(c, 1)?;
+        show_command_help(p.pos.first().map_or("", String::as_str)).map(CliAction::Output).ok_or_else(|| syn(c, "unknown command"))
+      }
       "init" | "new" => {
+        p.max_pos(c, 1)?;
         let (force, ignore_existing) = (p.fl("force"), p.fl("ignore-existing"));
         if force && ignore_existing {
           return Err(syn(c, "cannot use `--force` and `--ignore-existing` together"));
@@ -786,11 +831,13 @@ mod runtime_actions {
         Ok(if c == "init" { CliAction::Init(o) } else { CliAction::New(o) })
       }
       "run" => {
+        p.max_pos(c, 1)?;
         let mut config = apply_worker(c, &p, base)?;
         config.env = env.clone();
         Ok(CliAction::Run(RunOptions { config, in_process: p.fl("in-process"), env }))
       }
       "dev" => {
+        p.max_pos(c, 1)?;
         let mut config = apply_worker(c, &p, base)?;
         (config.watch, config.env) = (true, env.clone());
         let debounce_ms = p.opt("debounce").map_or(Ok(DEFAULT_DEV_DEBOUNCE_MS), |v| v.parse().map_err(|_| syn(c, format!("invalid debounce `{v}`"))))?;
@@ -809,39 +856,51 @@ mod runtime_actions {
         })))
       }
       "build" => {
+        p.max_pos(c, 1)?;
         Ok(CliAction::Build(BuildOptions { path, build: p.build_opts(c)?, env, config_overrides: merge_overrides(base.config_overrides, &p, c)?, plugins: p.list("plugin"), json: p.fl("json") }))
       }
-      "info" => Ok(CliAction::Info(InfoOptions {
-        config_path: path,
-        log_level: p.sopt("log-level").or(base.log_level),
-        env,
-        config_overrides: merge_overrides(base.config_overrides, &p, c)?,
-        json: p.fl("json"),
-        graph: graph()?,
-      })),
-      "check" => Ok(CliAction::Check(CheckOptions {
-        path,
-        extra_plugins: p.wasm(c, base.wasm_plugins)?,
-        env,
-        config_overrides: merge_overrides(base.config_overrides, &p, c)?,
-        json: p.fl("json"),
-        graph: graph()?,
-      })),
-      "config" => Ok(CliAction::Config(ConfigOptions {
-        path,
-        env,
-        config_overrides: merge_overrides(base.config_overrides, &p, c)?,
-        format: p.opt("format").map(|f| ConfigFormat::parse(f).map_err(|e| syn(c, e))).transpose()?.unwrap_or_default(),
-        key: p.sopt("key"),
-        origins: p.fl("origins"),
-        diff: p.sopt("diff"),
-        reveal: p.fl("reveal"),
-      })),
+      "info" => {
+        p.max_pos(c, 1)?;
+        Ok(CliAction::Info(InfoOptions {
+          config_path: path,
+          log_level: p.sopt("log-level").or(base.log_level),
+          env,
+          config_overrides: merge_overrides(base.config_overrides, &p, c)?,
+          json: p.fl("json"),
+          graph: graph()?,
+        }))
+      }
+      "check" => {
+        p.max_pos(c, 1)?;
+        Ok(CliAction::Check(CheckOptions {
+          path,
+          extra_plugins: p.wasm(c, base.wasm_plugins)?,
+          env,
+          config_overrides: merge_overrides(base.config_overrides, &p, c)?,
+          json: p.fl("json"),
+          graph: graph()?,
+        }))
+      }
+      "config" => {
+        p.max_pos(c, 1)?;
+        Ok(CliAction::Config(ConfigOptions {
+          path,
+          env,
+          config_overrides: merge_overrides(base.config_overrides, &p, c)?,
+          format: p.opt("format").map(|f| ConfigFormat::parse(f).map_err(|e| syn(c, e))).transpose()?.unwrap_or_default(),
+          key: p.sopt("key"),
+          origins: p.fl("origins"),
+          diff: p.sopt("diff"),
+          reveal: p.fl("reveal"),
+        }))
+      }
       "doctor" => {
+        p.max_pos(c, 1)?;
         let mut trust_keys = base.trust_keys;
         trust_keys.extend(p.list("trust-key"));
         Ok(CliAction::Doctor(DoctorOptions {
           path,
+          target: p.sopt("target"),
           extra_plugins: p.wasm(c, base.wasm_plugins)?,
           trust_keys,
           allow_unsigned_wasm: base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm"),
@@ -850,23 +909,36 @@ mod runtime_actions {
           json: p.fl("json"),
         }))
       }
-      "keygen" => Ok(CliAction::Keygen(KeygenOptions {
-        out_secret: p.opt("out-secret").unwrap_or(DEFAULT_SECRET_KEY_PATH).into(),
-        out_public: p.opt("out-public").unwrap_or(DEFAULT_PUBLIC_KEY_PATH).into(),
-        force: p.fl("force"),
-      })),
-      "sign-wasm" => {
-        Ok(CliAction::SignWasm(SignWasmOptions { wasm_path: p.req(c, 0, "missing required <wasm> path")?, secret_key_path: req_key()?, out_path: p.sopt("out"), plugin_name: p.sopt("plugin-name") }))
+      "keygen" => {
+        p.max_pos(c, 0)?;
+        Ok(CliAction::Keygen(KeygenOptions {
+          out_secret: p.opt("out-secret").unwrap_or(DEFAULT_SECRET_KEY_PATH).into(),
+          out_public: p.opt("out-public").unwrap_or(DEFAULT_PUBLIC_KEY_PATH).into(),
+          force: p.fl("force"),
+        }))
       }
-      "sign-ledger" => Ok(CliAction::SignLedger(SignLedgerOptions { ledger_path: p.req(c, 0, "missing required <ledger> path")?, secret_key_path: req_key()?, out_path: p.sopt("out") })),
-      "verify-ledger" => Ok(CliAction::VerifyLedger(VerifyLedgerOptions { ledger_path: p.req(c, 0, "missing required <ledger> path")?, sig_path: p.sopt("sig"), trust_keys: p.list("trust-key") })),
-      "verify-wasm" => Ok(CliAction::VerifyWasm(VerifyWasmOptions {
-        wasm_path: p.req(c, 0, "missing required <wasm> path")?,
-        sig_path: p.sopt("sig"),
-        trust_keys: p.list("trust-key"),
-        plugin_name: p.sopt("plugin-name"),
-      })),
+      "sign-wasm" => {
+        let wasm_path = p.req(c, 0, "missing required <wasm> path")?;
+        p.max_pos(c, 1)?;
+        Ok(CliAction::SignWasm(SignWasmOptions { wasm_path, secret_key_path: req_key()?, out_path: p.sopt("out"), plugin_name: p.sopt("plugin-name") }))
+      }
+      "sign-ledger" => {
+        let ledger_path = p.req(c, 0, "missing required <ledger> path")?;
+        p.max_pos(c, 1)?;
+        Ok(CliAction::SignLedger(SignLedgerOptions { ledger_path, secret_key_path: req_key()?, out_path: p.sopt("out") }))
+      }
+      "verify-ledger" => {
+        let ledger_path = p.req(c, 0, "missing required <ledger> path")?;
+        p.max_pos(c, 1)?;
+        Ok(CliAction::VerifyLedger(VerifyLedgerOptions { ledger_path, sig_path: p.sopt("sig"), trust_keys: p.list("trust-key") }))
+      }
+      "verify-wasm" => {
+        let wasm_path = p.req(c, 0, "missing required <wasm> path")?;
+        p.max_pos(c, 1)?;
+        Ok(CliAction::VerifyWasm(VerifyWasmOptions { wasm_path, sig_path: p.sopt("sig"), trust_keys: p.list("trust-key"), plugin_name: p.sopt("plugin-name") }))
+      }
       "wit" => {
+        p.max_pos(c, 1)?;
         if let Some(sub) = p.pos.first()
           && sub != "export"
         {
@@ -876,6 +948,7 @@ mod runtime_actions {
         Ok(CliAction::Wit { version: ver.into(), out_path: p.sopt("out") })
       }
       "schema" => {
+        p.max_pos(c, 0)?;
         let (service, schema_path) = (p.sopt("service"), p.sopt("schema"));
         if service.is_some() && schema_path.is_some() {
           return Err(syn(c, "--service and --schema cannot be used together"));
@@ -884,6 +957,7 @@ mod runtime_actions {
       }
       "manifest" => {
         let (sub, mp, json) = (p.req(c, 0, "missing subcommand (`compile`, `inspect`, or `validate`)")?, p.req(c, 1, "missing required <path>")?, p.fl("json"));
+        p.max_pos(c, 2)?;
         Ok(CliAction::Manifest(match sub.as_str() {
           "compile" => ManifestAction::Compile { input_path: mp, out_path: p.sopt("out") },
           "inspect" => ManifestAction::Inspect { path: mp, json },
@@ -891,7 +965,11 @@ mod runtime_actions {
           o => return Err(syn(c, format!("unknown manifest subcommand `{o}`"))),
         }))
       }
-      "completions" => Ok(CliAction::Completions(Shell::parse(&p.req(c, 0, "missing shell (expected: bash, zsh, fish, powershell)")?).map_err(|e| syn(c, e))?)),
+      "completions" => {
+        let sh = p.req(c, 0, "missing shell (expected: bash, zsh, fish, powershell)")?;
+        p.max_pos(c, 1)?;
+        Ok(CliAction::Completions(Shell::parse(&sh).map_err(|e| syn(c, e))?))
+      }
       _ => Ok(CliAction::None),
     }
   }

@@ -2,7 +2,6 @@ use std::path::PathBuf;
 #[cfg(feature = "builder")]
 use std::process::Command;
 
-#[cfg(feature = "builder")]
 use crate::common::TempDir;
 
 use cordis_cli::cli::{CMD_SPECS, Shell, find_closest_match, find_command, show_command_help, show_command_list};
@@ -239,11 +238,14 @@ fn discover_config_path_walks_ancestors_prefers_yml_over_yaml_and_skips_dirs() {
   assert_eq!(discover_config_path(&nested), root.path().join("a/b/cordis.yaml").to_string_lossy());
 
   // CLI binary honors ancestor discovery after -C/--cwd.
-  let bin = env!("CARGO_BIN_EXE_cordis");
-  let out = Command::new(bin).args(["-C", nested.to_str().unwrap(), "info", "--json"]).output().unwrap();
-  assert!(out.status.success(), "cordis info from nested subdir failed: {}", String::from_utf8_lossy(&out.stderr));
-  let stdout = String::from_utf8_lossy(&out.stdout);
-  assert!(stdout.contains("cordis.yaml"), "expected discovered ancestor cordis.yaml in info output: {stdout}");
+  #[cfg(feature = "builder")]
+  {
+    let bin = env!("CARGO_BIN_EXE_cordis");
+    let out = Command::new(bin).args(["-C", nested.to_str().unwrap(), "info", "--json"]).output().unwrap();
+    assert!(out.status.success(), "cordis info from nested subdir failed: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("cordis.yaml"), "expected discovered ancestor cordis.yaml in info output: {stdout}");
+  }
 }
 
 #[test]
@@ -279,6 +281,103 @@ fn multi_shell_completions_cover_aliases_short_flags_subcommands_enums_and_power
   assert!(ps.contains("'compile'") && ps.contains("'validate'"), "powershell missing manifest subcommand values");
   assert!(ps.contains("'minimal', 'standard', 'polyglot'"), "powershell missing wasm-profile enum values");
   assert!(ps.contains("'-w'"), "powershell missing short flag -w");
+}
+
+#[test]
+fn strict_positional_arity_version_flag_help_rendering_and_sibling_flags() {
+  // 1. -V works alongside -v and --version, and appears in help & completions.
+  for flag in ["-v", "-V", "--version"] {
+    match parse_args(&sv(&[flag]), WorkerConfig::default()).expect("version flag") {
+      CliAction::Output(out) => assert!(out.contains(cordis_cli::CORDIS_VERSION), "flag {flag} output: {out}"),
+      other => panic!("expected Output for {flag}, got {other:?}"),
+    }
+  }
+  let root_help = show_command_list();
+  assert!(root_help.contains("-v, -V, --version"), "root help missing -V:\n{root_help}");
+  for sh in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
+    let comp = generate_completions(sh);
+    assert!(comp.contains("-V") || comp.contains("-s V"), "missing -V in {sh} completions");
+    assert!(!comp.contains("plugin-v2"), "stale plugin-v2 found in {sh} completions");
+  }
+
+  // 2. Help renders [possible values: ...] and Subcommands: sections, and omits stale plugin-v2.
+  let build_help = show_command_help("build").expect("build help");
+  assert!(build_help.contains("[possible values: plugin]"), "build help missing possible values:\n{build_help}");
+  assert!(!build_help.contains("plugin-v2"), "build help must not advertise stale plugin-v2:\n{build_help}");
+  let config_help = show_command_help("config").expect("config help");
+  assert!(config_help.contains("[possible values: yaml, json, postcard]"), "config help:\n{config_help}");
+  let manifest_help = show_command_help("manifest").expect("manifest help");
+  assert!(manifest_help.contains("Subcommands:\n  compile\n  inspect\n  validate\n"), "manifest help:\n{manifest_help}");
+  let comp_help = show_command_help("completions").expect("completions help");
+  assert!(comp_help.contains("Subcommands:\n  bash\n  zsh\n  fish\n  powershell\n"), "completions help:\n{comp_help}");
+
+  // 3. Strict positional arity rejects unexpected trailing arguments across subcommands.
+  let extra_cases: &[&[&str]] = &[
+    &["help", "run", "extra"],
+    &["init", "dir1", "extra"],
+    &["new", "app1", "extra"],
+    &["run", "a.yml", "extra"],
+    &["dev", "a.yml", "extra"],
+    &["build", "a.yml", "extra"],
+    &["info", "a.yml", "extra"],
+    &["check", "a.yml", "extra"],
+    &["config", "a.yml", "extra"],
+    &["doctor", "a.yml", "extra"],
+    &["keygen", "extra"],
+    &["sign-wasm", "a.wasm", "extra", "--key", "k.sk"],
+    &["sign-ledger", "l.bin", "extra", "--key", "k.sk"],
+    &["verify-ledger", "l.bin", "extra"],
+    &["verify-wasm", "a.wasm", "extra"],
+    &["wit", "export", "extra"],
+    &["schema", "extra"],
+    &["manifest", "validate", "m.json", "extra"],
+    &["completions", "bash", "extra"],
+  ];
+  for &args in extra_cases {
+    let err = parse_args(&sv(args), WorkerConfig::default()).expect_err(&format!("expected syntax error for {args:?}"));
+    assert!(matches!(err, CliError::Syntax(_)), "expected CliError::Syntax for {args:?}, got {err:?}");
+    assert!(err.to_string().contains("unexpected argument `extra`"), "unexpected error message for {args:?}: {err}");
+  }
+
+  // 4. `cordis info` accepts --env-prefix and --no-env-prefix.
+  match parse_args(&sv(&["info", "--env-prefix", "MYAPP_"]), WorkerConfig::default()).expect("info --env-prefix") {
+    CliAction::Info(o) => assert_eq!(o.env.env_prefix.as_deref(), Some("MYAPP_")),
+    other => panic!("expected Info, got {other:?}"),
+  }
+  match parse_args(&sv(&["info", "--no-env-prefix"]), WorkerConfig::default()).expect("info --no-env-prefix") {
+    CliAction::Info(o) => assert_eq!(o.env.env_prefix, None),
+    other => panic!("expected Info, got {other:?}"),
+  }
+  assert!(matches!(parse_args(&sv(&["info", "--env-prefix", "X_", "--no-env-prefix"]), WorkerConfig::default()), Err(CliError::Syntax(_))));
+
+  // 5. `cordis doctor` accepts --target.
+  match parse_args(&sv(&["doctor", "--target", "wasm32-wasip2"]), WorkerConfig::default()).expect("doctor --target") {
+    CliAction::Doctor(o) => assert_eq!(o.target.as_deref(), Some("wasm32-wasip2")),
+    other => panic!("expected Doctor, got {other:?}"),
+  }
+}
+
+#[cfg(feature = "builder")]
+#[test]
+fn subprocess_exits_2_on_syntax_errors_and_1_on_runtime_errors_and_supports_dash_big_v() {
+  let bin = env!("CARGO_BIN_EXE_cordis");
+
+  // -V succeeds with version output.
+  let v_out = Command::new(bin).arg("-V").output().unwrap();
+  assert!(v_out.status.success());
+  assert!(String::from_utf8_lossy(&v_out.stdout).contains(cordis_cli::CORDIS_VERSION));
+
+  // Syntax errors exit with code 2.
+  for args in [&["--unknown-flag"][..], &["check", "a.yml", "extra"][..], &["keygen", "extra"][..]] {
+    let out = Command::new(bin).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "expected exit code 2 for {args:?}, stderr: {}", String::from_utf8_lossy(&out.stderr));
+  }
+
+  // Runtime / validation failures still exit with code 1.
+  let dir = TempDir::new("exit-code-1");
+  let missing_cfg = dir.path().join("does-not-exist.yml");
+  let rt_out = Command::new(bin).args(["check", missing_cfg.to_str().unwrap()]).output().unwrap();
+  assert_eq!(rt_out.status.code(), Some(1), "expected exit code 1 for missing config");
 }
 
 #[test]
