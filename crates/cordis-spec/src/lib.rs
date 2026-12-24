@@ -10,7 +10,7 @@ use std::ops::Deref;
 use std::sync::OnceLock;
 
 pub mod value {
-  pub use crate::{ConfigObject, ConfigValue, PathSegment, deep_equal};
+  pub use crate::{ConfigObject, ConfigValue, PathSegment, UntaggedConfigValue, deep_equal};
 }
 pub mod schema {
   #[doc(hidden)]
@@ -138,6 +138,70 @@ impl ConfigValue {
     pub fn spec_id(&self) -> Option<&str> => self.get("id").and_then(Self::as_str).filter(|s| !s.is_empty());
     pub fn spec_name(&self) -> Option<&str> => self.get("name").and_then(Self::as_str);
     pub fn set_field(&mut self, key: impl Into<String>, value: ConfigValue) => if let Some(e) = self.as_object_mut() { e.insert(key, value); };
+  }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UntaggedConfigValue<const STRICT_KEYS: bool = false>(pub ConfigValue);
+
+impl<'de, const STRICT_KEYS: bool> Deserialize<'de> for UntaggedConfigValue<STRICT_KEYS> {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    struct Visitor<const STRICT_KEYS: bool>;
+    impl<'de, const STRICT_KEYS: bool> serde::de::Visitor<'de> for Visitor<STRICT_KEYS> {
+      type Value = UntaggedConfigValue<STRICT_KEYS>;
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any config value")
+      }
+      fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(UntaggedConfigValue(ConfigValue::Null))
+      }
+      fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(UntaggedConfigValue(ConfigValue::Null))
+      }
+      fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(UntaggedConfigValue(ConfigValue::Bool(v)))
+      }
+      fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(UntaggedConfigValue(ConfigValue::Int(v)))
+      }
+      fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(UntaggedConfigValue(ConfigValue::Int(i64::try_from(v).unwrap_or(i64::MAX))))
+      }
+      fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(UntaggedConfigValue(ConfigValue::Float(v)))
+      }
+      fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(UntaggedConfigValue(ConfigValue::String(v.to_owned())))
+      }
+      fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(UntaggedConfigValue(ConfigValue::String(v)))
+      }
+      fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(v) = seq.next_element::<UntaggedConfigValue<STRICT_KEYS>>()? {
+          items.push(v.0);
+        }
+        Ok(UntaggedConfigValue(ConfigValue::Array(items)))
+      }
+      fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let cap = map.size_hint().unwrap_or(0);
+        let mut obj = ConfigObject { entries: Vec::with_capacity(cap), index: HashMap::with_capacity(cap) };
+        while let Some(key) = map.next_key::<String>()? {
+          if STRICT_KEYS {
+            if key.is_empty() {
+              return Err(serde::de::Error::custom("empty config field key"));
+            }
+            if obj.contains_key(&key) {
+              return Err(serde::de::Error::custom(format!("duplicate config field `{key}`")));
+            }
+          }
+          let val = map.next_value::<UntaggedConfigValue<STRICT_KEYS>>()?;
+          obj.insert(key, val.0);
+        }
+        Ok(UntaggedConfigValue(ConfigValue::Object(obj)))
+      }
+    }
+    deserializer.deserialize_any(Visitor::<STRICT_KEYS>)
   }
 }
 
