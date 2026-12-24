@@ -159,13 +159,18 @@ pub mod safe_open {
     Ok(cur)
   }
 
-  /// Opens or creates a directory without following symlink components.
-  pub fn create_dir_all_nofollow(path: &Path, allow_temp_prefix: bool) -> io::Result<CapDir> {
+  fn open_anchor<'a>(path: &'a Path, allow_temp_prefix: bool, empty_msg: &str) -> io::Result<(CapDir, Vec<Option<&'a OsStr>>)> {
     if path.as_os_str().is_empty() {
-      return Err(invalid("directory path cannot be empty"));
+      return Err(invalid(empty_msg));
     }
     let (base, steps) = split_base_and_steps(path, allow_temp_prefix);
-    walk_dirs(CapDir::open_ambient_dir(&base, ambient_authority())?, &steps, path, true)
+    Ok((CapDir::open_ambient_dir(&base, ambient_authority())?, steps))
+  }
+
+  /// Opens or creates a directory without following symlink components.
+  pub fn create_dir_all_nofollow(path: &Path, allow_temp_prefix: bool) -> io::Result<CapDir> {
+    let (anchor, steps) = open_anchor(path, allow_temp_prefix, "directory path cannot be empty")?;
+    walk_dirs(anchor, &steps, path, true)
   }
 
   /// Opens a regular file inside a pinned [`CapDir`] with `O_NOFOLLOW | O_NONBLOCK` (Unix)
@@ -194,18 +199,13 @@ pub mod safe_open {
   /// Atomically opens a regular file or directory without following symlinks in any component.
   pub fn open_path_nofollow(path: &Path) -> io::Result<PathTarget> {
     ensure_supported()?;
-    if path.as_os_str().is_empty() {
-      return Err(invalid("path cannot be empty"));
-    }
-    let trailing_sep = has_trailing_separator(path);
-    let (base, steps) = split_base_and_steps(path, true);
-    let anchor = CapDir::open_ambient_dir(&base, ambient_authority())?;
+    let (anchor, steps) = open_anchor(path, true, "path cannot be empty")?;
     let Some((&last, parents)) = steps.split_last() else {
       return Ok(PathTarget::Dir(anchor));
     };
     let parent_dir = walk_dirs(anchor, parents, path, false)?;
     let leaf = last.ok_or_else(|| invalid(format!("parent traversal ('..') disallowed: {}", path.display())))?;
-    if trailing_sep {
+    if has_trailing_separator(path) {
       return Ok(PathTarget::Dir(open_dir_step(&parent_dir, leaf)?));
     }
     let mut opts = CapOpenOptions::new();
@@ -305,30 +305,63 @@ mod hash_core {
   }
 
   #[cfg(any(feature = "ledger", feature = "pqc"))]
-  std::thread_local! {
-    static DECODE_ERR: core::cell::Cell<Option<IntegrityError>> = const { core::cell::Cell::new(None) };
+  pub(super) struct DecodeState {
+    pub(super) err: Option<IntegrityError>,
+    #[cfg(feature = "ledger")]
+    pub(super) ledger_limits: (usize, usize),
+    #[cfg(feature = "pqc")]
+    pub(super) ver_check: (Option<u16>, Option<u16>),
   }
   #[cfg(any(feature = "ledger", feature = "pqc"))]
-  pub(super) struct DecodeErrGuard(Option<IntegrityError>);
+  impl DecodeState {
+    const DEFAULT: Self = Self {
+      err: None,
+      #[cfg(feature = "ledger")]
+      ledger_limits: (crate::ledger::DEFAULT_LEDGER_MAX_ENTRIES, crate::ledger::DEFAULT_LEDGER_MAX_KIND_BYTES),
+      #[cfg(feature = "pqc")]
+      ver_check: (None, None),
+    };
+  }
   #[cfg(any(feature = "ledger", feature = "pqc"))]
-  impl DecodeErrGuard {
-    pub fn enter() -> Self {
-      Self(DECODE_ERR.replace(None))
+  std::thread_local! {
+    static DECODE_STATE: core::cell::Cell<DecodeState> = const { core::cell::Cell::new(DecodeState::DEFAULT) };
+  }
+  #[cfg(any(feature = "ledger", feature = "pqc"))]
+  pub(super) fn with_decode_state<R>(f: impl FnOnce(&mut DecodeState) -> R) -> R {
+    let mut st = DECODE_STATE.replace(DecodeState::DEFAULT);
+    let out = f(&mut st);
+    DECODE_STATE.set(st);
+    out
+  }
+  #[cfg(any(feature = "ledger", feature = "pqc"))]
+  pub(super) struct DecodeGuard(DecodeState);
+  #[cfg(any(feature = "ledger", feature = "pqc"))]
+  impl DecodeGuard {
+    pub fn enter_with(configure: impl FnOnce(&mut DecodeState)) -> Self {
+      let prev = DECODE_STATE.replace(DecodeState::DEFAULT);
+      let mut next = DecodeState::DEFAULT;
+      configure(&mut next);
+      DECODE_STATE.set(next);
+      Self(prev)
     }
     pub fn take_err(&self) -> Option<IntegrityError> {
-      DECODE_ERR.take()
+      with_decode_state(|s| s.err.take())
+    }
+    #[cfg(feature = "pqc")]
+    pub fn take_bad_version(&self) -> Option<u16> {
+      with_decode_state(|s| s.ver_check.1.take())
     }
   }
   #[cfg(any(feature = "ledger", feature = "pqc"))]
-  impl Drop for DecodeErrGuard {
+  impl Drop for DecodeGuard {
     fn drop(&mut self) {
-      DECODE_ERR.set(self.0.take());
+      DECODE_STATE.set(core::mem::replace(&mut self.0, DecodeState::DEFAULT));
     }
   }
   #[cfg(any(feature = "ledger", feature = "pqc"))]
   pub(super) fn record_decode_err<E: serde::de::Error>(err: IntegrityError) -> E {
     let msg = err.to_string();
-    DECODE_ERR.set(Some(err));
+    with_decode_state(|s| s.err = Some(err));
     E::custom(msg)
   }
   #[cfg(any(feature = "ledger", feature = "pqc"))]
@@ -704,13 +737,12 @@ pub mod codec {
 /// Tamper-evident BLAKE3 hash-chained audit ledger with ML-DSA-65 checkpoints.
 #[cfg(feature = "ledger")]
 pub mod ledger {
-  use std::cell::Cell;
   use std::collections::VecDeque;
   use std::fmt;
   use std::sync::atomic::{AtomicBool, Ordering};
 
   use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits};
-  use crate::{Blake3Hash, Blake3Hasher, DecodeErrGuard, IntegrityError, blake3_hash, de_bounded_seq, map_decode_err, record_decode_err, ser_err};
+  use crate::{Blake3Hash, Blake3Hasher, DecodeGuard, IntegrityError, de_bounded_seq, map_decode_err, record_decode_err, ser_err, with_decode_state};
   #[cfg(feature = "pqc")]
   pub use checkpoint::*;
   use serde::de::{self, Visitor};
@@ -738,25 +770,6 @@ pub mod ledger {
     }
   }
 
-  thread_local! {
-    static LEDGER_DECODE_LIMITS: Cell<(usize, usize)> = const { Cell::new((DEFAULT_LEDGER_MAX_ENTRIES, DEFAULT_LEDGER_MAX_KIND_BYTES)) };
-  }
-
-  struct LedgerDecodeGuard {
-    prev: (usize, usize),
-    err: DecodeErrGuard,
-  }
-  impl LedgerDecodeGuard {
-    fn enter(limits: LedgerLimits) -> Self {
-      Self { prev: LEDGER_DECODE_LIMITS.replace((limits.max_entries, limits.max_kind_bytes)), err: DecodeErrGuard::enter() }
-    }
-  }
-  impl Drop for LedgerDecodeGuard {
-    fn drop(&mut self) {
-      LEDGER_DECODE_LIMITS.set(self.prev);
-    }
-  }
-
   fn de_bounded_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     struct KindVisitor(usize);
     impl Visitor<'_> for KindVisitor {
@@ -771,11 +784,11 @@ pub mod ledger {
         Ok(v.to_owned())
       }
     }
-    d.deserialize_str(KindVisitor(LEDGER_DECODE_LIMITS.get().1))
+    d.deserialize_str(KindVisitor(with_decode_state(|s| s.ledger_limits.1)))
   }
 
   fn de_bounded_entries<'de, D: serde::Deserializer<'de>>(d: D) -> Result<VecDeque<LedgerEntry>, D::Error> {
-    de_bounded_seq::<LedgerEntry, D>(d, LEDGER_DECODE_LIMITS.get().0, "ledger entries").map(VecDeque::from)
+    de_bounded_seq::<LedgerEntry, D>(d, with_decode_state(|s| s.ledger_limits.0), "ledger entries").map(VecDeque::from)
   }
 
   #[inline]
@@ -813,22 +826,8 @@ pub mod ledger {
   }
   impl LedgerEntry {
     fn compute_entry_hash(seq: u64, prev: &Blake3Hash, payload: &Blake3Hash, kind: &str) -> Blake3Hash {
-      const D: usize = LEDGER_DOMAIN.len();
-      const HDR: usize = D + 80;
-      const FAST_KIND_MAX: usize = 256;
-      let kb = kind.as_bytes();
-      if kb.len() <= FAST_KIND_MAX {
-        let mut buf = [0u8; HDR + FAST_KIND_MAX];
-        buf[..D].copy_from_slice(LEDGER_DOMAIN);
-        buf[D..D + 8].copy_from_slice(&seq.to_le_bytes());
-        buf[D + 8..D + 40].copy_from_slice(prev.as_bytes());
-        buf[D + 40..D + 72].copy_from_slice(payload.as_bytes());
-        buf[D + 72..HDR].copy_from_slice(&(kb.len() as u64).to_le_bytes());
-        buf[HDR..HDR + kb.len()].copy_from_slice(kb);
-        return blake3_hash(&buf[..HDR + kb.len()]);
-      }
       let mut h = Blake3Hasher::new();
-      h.update(LEDGER_DOMAIN).update(&seq.to_le_bytes()).update(prev.as_bytes()).update(payload.as_bytes()).update_len_prefixed(kb);
+      h.update(LEDGER_DOMAIN).update(&seq.to_le_bytes()).update(prev.as_bytes()).update(payload.as_bytes()).update_len_prefixed(kind.as_bytes());
       h.finalize()
     }
   }
@@ -884,7 +883,7 @@ pub mod ledger {
   impl<'de> Deserialize<'de> for IntegrityLedger {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
       let limits = LedgerLimits::default();
-      let _guard = LedgerDecodeGuard::enter(limits);
+      let _guard = DecodeGuard::enter_with(|s| s.ledger_limits = (limits.max_entries, limits.max_kind_bytes));
       let LedgerWire(evicted, anchor, entries) = LedgerWire::deserialize(d)?;
       Ok(Self::from_wire(evicted, anchor, entries, limits))
     }
@@ -986,9 +985,9 @@ pub mod ledger {
 
     pub fn from_postcard_verified_with_limits(bytes: &[u8], limits: LedgerLimits) -> Result<Self, IntegrityError> {
       let limits = limits.normalized();
-      let guard = LedgerDecodeGuard::enter(limits);
-      let LedgerWire(evicted, anchor, entries) = decode_postcard_with_limits::<LedgerWire>(bytes, limits.max_bytes, DEFAULT_MAX_POSTCARD_DEPTH)
-        .map_err(|e| guard.err.take_err().unwrap_or_else(|| map_decode_err(e, "ledger bytes", "ledger")))?;
+      let guard = DecodeGuard::enter_with(|s| s.ledger_limits = (limits.max_entries, limits.max_kind_bytes));
+      let LedgerWire(evicted, anchor, entries) =
+        decode_postcard_with_limits::<LedgerWire>(bytes, limits.max_bytes, DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| guard.take_err().unwrap_or_else(|| map_decode_err(e, "ledger bytes", "ledger")))?;
       let ledger = Self::from_wire(evicted, anchor, entries, limits);
       ledger.verify()?;
       Ok(ledger)
@@ -1094,7 +1093,7 @@ pub mod ledger {
     use super::IntegrityLedger;
     use crate::codec::encode_postcard;
     use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, SignedEnvelope, TrustStore, current_unix_secs};
-    use crate::{Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash, check_version, record_decode_err, ser_err};
+    use crate::{Blake3Hash, Blake3Hasher, IntegrityError, check_version, record_decode_err, ser_err};
 
     pub const LEDGER_CHECKPOINT_VERSION: u16 = 1;
     pub const DEFAULT_LEDGER_ORIGIN: &str = "cordis:integrity:ledger";
@@ -1177,22 +1176,8 @@ pub mod ledger {
         Self::signing_payload_for_origin(v, DEFAULT_LEDGER_ORIGIN, n, head, key_id)
       }
       pub fn signing_payload_for_origin(v: u16, origin: &str, n: u64, head: &Blake3Hash, key_id: &Blake3Hash) -> Blake3Hash {
-        const D: usize = LEDGER_CHECKPOINT_DOMAIN.len();
-        const HDR: usize = D + 82;
-        let ob = origin.as_bytes();
-        if ob.len() <= MAX_LEDGER_ORIGIN_BYTES {
-          let mut buf = [0u8; HDR + MAX_LEDGER_ORIGIN_BYTES];
-          buf[..D].copy_from_slice(LEDGER_CHECKPOINT_DOMAIN);
-          buf[D..D + 2].copy_from_slice(&v.to_le_bytes());
-          buf[D + 2..D + 10].copy_from_slice(&n.to_le_bytes());
-          buf[D + 10..D + 42].copy_from_slice(head.as_bytes());
-          buf[D + 42..D + 74].copy_from_slice(key_id.as_bytes());
-          buf[D + 74..HDR].copy_from_slice(&(ob.len() as u64).to_le_bytes());
-          buf[HDR..HDR + ob.len()].copy_from_slice(ob);
-          return blake3_hash(&buf[..HDR + ob.len()]);
-        }
         let mut h = Blake3Hasher::new();
-        h.update(LEDGER_CHECKPOINT_DOMAIN).update(&v.to_le_bytes()).update(&n.to_le_bytes()).update(head.as_bytes()).update(key_id.as_bytes()).update_len_prefixed(ob);
+        h.update(LEDGER_CHECKPOINT_DOMAIN).update(&v.to_le_bytes()).update(&n.to_le_bytes()).update(head.as_bytes()).update(key_id.as_bytes()).update_len_prefixed(origin.as_bytes());
         h.finalize()
       }
       fn as_wire(&self) -> CheckpointWire<'_> {
@@ -1431,13 +1416,14 @@ pub mod ledger {
 /// Post-quantum signing (FIPS 204 ML-DSA-65) and revocation-aware [`TrustStore`].
 #[cfg(feature = "pqc")]
 pub mod pqc {
-  use std::cell::Cell;
   use std::collections::{HashMap, HashSet, hash_map::Entry};
   use std::fmt;
   use std::sync::Arc;
 
   use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard, decode_postcard_with_limits, encode_postcard};
-  use crate::{Blake3Hash, Blake3Hasher, DecodeErrGuard, IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, blake3_hash, check_version, de_bounded_seq, map_decode_err, ser_err, to_arr, version_err};
+  use crate::{
+    Blake3Hash, Blake3Hasher, DecodeGuard, IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, blake3_hash, check_version, de_bounded_seq, map_decode_err, ser_err, to_arr, version_err, with_decode_state,
+  };
   use fips204::ml_dsa_65;
   use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
   use serde::de::{self, DeserializeOwned, SeqAccess, Visitor};
@@ -1726,15 +1712,30 @@ pub mod pqc {
     Ok((not_before, expires_at))
   }
 
-  fn upsert_entry(keys: &mut HashMap<Blake3Hash, TrustStoreEntry>, id: Blake3Hash, entry: TrustStoreEntry) -> Result<(), IntegrityError> {
+  fn upsert_entry(keys: &mut HashMap<Blake3Hash, TrustStoreEntry>, id: Blake3Hash, entry: TrustStoreEntry, max_keys: Option<usize>) -> Result<(), IntegrityError> {
+    let cur_len = keys.len();
     match keys.entry(id) {
       Entry::Occupied(mut occ) => {
         let existing = occ.get_mut();
         (existing.not_before, existing.expires_at) = intersect_windows(&id, (existing.not_before, existing.expires_at), (entry.not_before, entry.expires_at))?;
       }
       Entry::Vacant(vac) => {
+        if let Some(limit) = max_keys
+          && cur_len >= limit
+        {
+          return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit, actual: cur_len.saturating_add(1) });
+        }
         vac.insert(entry);
       }
+    }
+    Ok(())
+  }
+
+  fn check_revoked_cap(existing: &HashSet<Blake3Hash>, incoming: &HashSet<Blake3Hash>) -> Result<(), IntegrityError> {
+    let new_revoked = incoming.iter().filter(|id| !existing.contains(*id)).count();
+    let total = existing.len().saturating_add(new_revoked);
+    if total > TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED {
+      return Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: total });
     }
     Ok(())
   }
@@ -1773,16 +1774,15 @@ pub mod pqc {
 
   impl TrustStoreUpdate {
     pub fn signing_payload(envelope_version: u16, key_id: &Blake3Hash, body: &Self) -> Blake3Hash {
-      const D: usize = TRUST_STORE_UPDATE_DOMAIN.len();
       let store_digest = body.store.digest(TRUST_STORE_UPDATE_DOMAIN);
-      let mut buf = [0u8; D + 82];
-      buf[..D].copy_from_slice(TRUST_STORE_UPDATE_DOMAIN);
-      buf[D..D + 2].copy_from_slice(&envelope_version.to_le_bytes());
-      buf[D + 2..D + 34].copy_from_slice(key_id.as_bytes());
-      buf[D + 34..D + 42].copy_from_slice(&body.version.to_le_bytes());
-      buf[D + 42..D + 50].copy_from_slice(&body.expires_at.to_le_bytes());
-      buf[D + 50..D + 82].copy_from_slice(store_digest.as_bytes());
-      blake3_hash(&buf)
+      let mut h = Blake3Hasher::new();
+      h.update(TRUST_STORE_UPDATE_DOMAIN)
+        .update(&envelope_version.to_le_bytes())
+        .update(key_id.as_bytes())
+        .update(&body.version.to_le_bytes())
+        .update(&body.expires_at.to_le_bytes())
+        .update(store_digest.as_bytes());
+      h.finalize()
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub fn sign(sk: &MlDsa65SecretKey, version: u64, expires_at: u64, store: TrustStore) -> Result<SignedTrustStoreUpdate, IntegrityError> {
@@ -1829,27 +1829,23 @@ pub mod pqc {
     pub fn validity_window(&self, id: &Blake3Hash) -> Option<(Option<u64>, Option<u64>)> {
       self.keys.get(id).map(|entry| (entry.not_before, entry.expires_at))
     }
+    #[inline]
+    fn resolve_entry(&self, id: &Blake3Hash) -> Result<&TrustStoreEntry, IntegrityError> {
+      self.keys.get(id).ok_or_else(|| if self.revoked.contains(id) { IntegrityError::RevokedKey(*id) } else { IntegrityError::UntrustedKey(*id) })
+    }
     /// Resolves a trusted key by ID using O(1) revocation and membership checks only.
     ///
     /// This method does **not** evaluate key validity windows (`not_before` / `expires_at`).
     /// Use [`Self::resolve_key_at`] when time-bounded validity enforcement is required.
     #[inline]
     pub fn resolve_key(&self, id: &Blake3Hash) -> Result<&MlDsa65PublicKey, IntegrityError> {
-      if let Some(entry) = self.keys.get(id) {
-        Ok(&entry.key)
-      } else if self.revoked.contains(id) {
-        Err(IntegrityError::RevokedKey(*id))
-      } else {
-        Err(IntegrityError::UntrustedKey(*id))
-      }
+      self.resolve_entry(id).map(|entry| &entry.key)
     }
     /// Resolves a trusted key by ID in O(1), enforcing revocation status and inclusive
     /// `[not_before, expires_at]` UNIX-second validity bounds at `now_unix_secs`.
     #[inline]
     pub fn resolve_key_at(&self, id: &Blake3Hash, now_unix_secs: u64) -> Result<&MlDsa65PublicKey, IntegrityError> {
-      let Some(entry) = self.keys.get(id) else {
-        return if self.revoked.contains(id) { Err(IntegrityError::RevokedKey(*id)) } else { Err(IntegrityError::UntrustedKey(*id)) };
-      };
+      let entry = self.resolve_entry(id)?;
       if let Some(not_before) = entry.not_before
         && now_unix_secs < not_before
       {
@@ -1910,11 +1906,7 @@ pub mod pqc {
     /// permanent revocations and advancing `self.version()`.
     pub fn apply_signed_update_at(&mut self, update: &SignedTrustStoreUpdate, now_unix_secs: u64) -> Result<Blake3Hash, IntegrityError> {
       let signer = self.verify_signed_update_at(update, now_unix_secs)?;
-      let new_revoked = update.body.store.revoked.iter().filter(|id| !self.revoked.contains(*id)).count();
-      let total_revoked = self.revoked.len().saturating_add(new_revoked);
-      if total_revoked > Self::DEFAULT_MAX_TRUST_STORE_REVOKED {
-        return Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: Self::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: total_revoked });
-      }
+      check_revoked_cap(&self.revoked, &update.body.store.revoked)?;
       let mut merged_revoked = self.revoked.clone();
       merged_revoked.extend(update.body.store.revoked.iter().copied());
       let mut next_keys = HashMap::with_capacity(update.body.store.keys.len());
@@ -1955,28 +1947,12 @@ pub mod pqc {
         return Err(IntegrityError::InvalidKey(format!("cannot insert revoked ML-DSA-65 key {id}")));
       }
       validate_window(&id, not_before, expires_at)?;
-      let cur_len = self.keys.len();
-      match self.keys.entry(id) {
-        Entry::Occupied(mut occ) => {
-          let existing = occ.get_mut();
-          (existing.not_before, existing.expires_at) = intersect_windows(&id, (existing.not_before, existing.expires_at), (not_before, expires_at))?;
-        }
-        Entry::Vacant(vac) => {
-          if cur_len >= Self::DEFAULT_MAX_TRUST_STORE_KEYS {
-            return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: Self::DEFAULT_MAX_TRUST_STORE_KEYS, actual: cur_len.saturating_add(1) });
-          }
-          vac.insert(TrustStoreEntry { key: pk, not_before, expires_at });
-        }
-      }
+      upsert_entry(&mut self.keys, id, TrustStoreEntry { key: pk, not_before, expires_at }, Some(Self::DEFAULT_MAX_TRUST_STORE_KEYS))?;
       Ok(id)
     }
 
     pub fn try_extend_from(&mut self, other: Self) -> Result<(), IntegrityError> {
-      let new_revoked = other.revoked.iter().filter(|id| !self.revoked.contains(*id)).count();
-      let total_revoked = self.revoked.len().saturating_add(new_revoked);
-      if total_revoked > Self::DEFAULT_MAX_TRUST_STORE_REVOKED {
-        return Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: Self::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: total_revoked });
-      }
+      check_revoked_cap(&self.revoked, &other.revoked)?;
       let removed_keys = if other.revoked.is_empty() {
         0
       } else if other.revoked.len() < self.keys.len() {
@@ -1984,7 +1960,6 @@ pub mod pqc {
       } else {
         self.keys.keys().filter(|id| other.revoked.contains(*id)).count()
       };
-      let remaining_keys = self.keys.len() - removed_keys;
       let mut new_keys = 0usize;
       for (id, entry) in &other.keys {
         if self.revoked.contains(id) {
@@ -1996,17 +1971,16 @@ pub mod pqc {
           new_keys += 1;
         }
       }
-      let total_keys = remaining_keys.saturating_add(new_keys);
+      let total_keys = (self.keys.len() - removed_keys).saturating_add(new_keys);
       if total_keys > Self::DEFAULT_MAX_TRUST_STORE_KEYS {
         return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: Self::DEFAULT_MAX_TRUST_STORE_KEYS, actual: total_keys });
       }
       for id in other.revoked {
-        self.keys.remove(&id);
-        self.revoked.insert(id);
+        self.revoke(id);
       }
       for (id, entry) in other.keys {
         if !self.revoked.contains(&id) {
-          upsert_entry(&mut self.keys, id, entry)?;
+          upsert_entry(&mut self.keys, id, entry, None)?;
         }
       }
       self.version = self.version.max(other.version);
@@ -2040,7 +2014,7 @@ pub mod pqc {
         let id = key.key_id();
         validate_window(&id, not_before, expires_at)?;
         if !revoked.contains(&id) {
-          upsert_entry(&mut keys, id, TrustStoreEntry { key, not_before, expires_at })?;
+          upsert_entry(&mut keys, id, TrustStoreEntry { key, not_before, expires_at }, None)?;
         }
       }
       Ok(Self { keys, revoked, version: 0 })
@@ -2064,7 +2038,7 @@ pub mod pqc {
     /// 2-tuple `(keys, revoked)`), a single postcard-encoded `MlDsa65PublicKey`, or raw
     /// `ML_DSA_65_PUBLIC_KEY_LEN` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
-      let guard = DecodeErrGuard::enter();
+      let guard = DecodeGuard::enter_with(|_| {});
       match decode_postcard_with_limits::<TrustStoreWire>(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH) {
         Ok(TrustStoreWire(keys, revoked, windows)) => Self::from_wire(keys, revoked, Some(windows)),
         Err(decode_err) => {
@@ -2073,7 +2047,7 @@ pub mod pqc {
           }
           let seed_err = guard.take_err();
           if seed_err.is_none() && matches!(decode_err, PostcardDecodeError::Postcard(postcard::Error::DeserializeUnexpectedEnd)) {
-            let legacy_guard = DecodeErrGuard::enter();
+            let legacy_guard = DecodeGuard::enter_with(|_| {});
             match decode_postcard_with_limits::<TrustStoreLegacyWire>(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH) {
               Ok(TrustStoreLegacyWire(keys, revoked)) => return Self::from_wire(keys, revoked, None),
               Err(_) => {
@@ -2153,14 +2127,11 @@ pub mod pqc {
             let ft = entry.file_type().map_err(|e| path_io_err(&p, e))?;
             if ft.is_symlink() {
               return Err(path_io_err(&p, format!("trust key path {} must be a regular file, not a symlink", p.display())));
-            }
-            if ft.is_dir() {
-              continue;
-            }
-            if !ft.is_file() {
+            } else if ft.is_file() {
+              names.push(name);
+            } else if !ft.is_dir() {
               return Err(path_io_err(&p, format!("path {} is not a regular file", p.display())));
             }
-            names.push(name);
           }
           names.sort_unstable();
           let mut store = Self::new();
@@ -2219,29 +2190,19 @@ pub mod pqc {
   #[derive(Deserialize)]
   struct TrustStoreLegacyWire(#[serde(deserialize_with = "de_trust_keys")] Vec<MlDsa65PublicKey>, #[serde(deserialize_with = "de_trust_revoked")] Vec<Blake3Hash>);
 
-  enum SerEntries<'a> {
-    Keys(&'a [&'a TrustStoreEntry]),
-    Windows(&'a [&'a TrustStoreEntry]),
-  }
+  struct SerEntries<'a>(&'a [&'a TrustStoreEntry], bool);
   impl Serialize for SerEntries<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
       use serde::ser::SerializeSeq as _;
-      match self {
-        Self::Keys(es) => {
-          let mut seq = s.serialize_seq(Some(es.len()))?;
-          for e in *es {
-            seq.serialize_element(&e.key)?;
-          }
-          seq.end()
-        }
-        Self::Windows(es) => {
-          let mut seq = s.serialize_seq(Some(es.len()))?;
-          for e in *es {
-            seq.serialize_element(&(e.not_before, e.expires_at))?;
-          }
-          seq.end()
+      let mut seq = s.serialize_seq(Some(self.0.len()))?;
+      for e in self.0 {
+        if self.1 {
+          seq.serialize_element(&(e.not_before, e.expires_at))?;
+        } else {
+          seq.serialize_element(&e.key)?;
         }
       }
+      seq.end()
     }
   }
 
@@ -2251,7 +2212,7 @@ pub mod pqc {
       entries.sort_unstable_by_key(|e| e.key.key_id());
       let mut revoked: Vec<Blake3Hash> = self.revoked.iter().copied().collect();
       revoked.sort_unstable();
-      (SerEntries::Keys(&entries), &revoked, SerEntries::Windows(&entries)).serialize(s)
+      (SerEntries(&entries, false), &revoked, SerEntries(&entries, true)).serialize(s)
     }
   }
   impl<'de> Deserialize<'de> for TrustStore {
@@ -2270,31 +2231,17 @@ pub mod pqc {
     pub signature: MlDsa65Signature,
   }
 
-  thread_local! {
-    static ENVELOPE_VER_CHECK: Cell<(Option<u16>, Option<u16>)> = const { Cell::new((None, None)) };
-  }
-  struct EnvelopeVerGuard((Option<u16>, Option<u16>));
-  impl EnvelopeVerGuard {
-    fn enter(expected: u16) -> Self {
-      Self(ENVELOPE_VER_CHECK.replace((Some(expected), None)))
-    }
-    fn take_mismatch(&self) -> Option<u16> {
-      let (exp, bad) = ENVELOPE_VER_CHECK.get();
-      ENVELOPE_VER_CHECK.set((exp, None));
-      bad
-    }
-  }
-  impl Drop for EnvelopeVerGuard {
-    fn drop(&mut self) {
-      ENVELOPE_VER_CHECK.set(self.0);
-    }
-  }
   fn de_checked_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
     let v = u16::deserialize(d)?;
-    if let (Some(exp), _) = ENVELOPE_VER_CHECK.get()
-      && v != exp
-    {
-      ENVELOPE_VER_CHECK.set((Some(exp), Some(v)));
+    let mismatch = with_decode_state(|s| {
+      if s.ver_check.0.is_some_and(|exp| v != exp) {
+        s.ver_check.1 = Some(v);
+        true
+      } else {
+        false
+      }
+    });
+    if mismatch {
       return Err(de::Error::custom("unsupported envelope version"));
     }
     Ok(v)
@@ -2361,10 +2308,9 @@ pub mod pqc {
       Self::from_postcard_with_max_bytes(bytes, DEFAULT_MAX_POSTCARD_BYTES, expected_version, label)
     }
     pub fn from_postcard_with_max_bytes(bytes: &[u8], max_bytes: usize, expected_version: u16, label: &str) -> Result<Self, IntegrityError> {
-      let guard = EnvelopeVerGuard::enter(expected_version);
-      let err_guard = DecodeErrGuard::enter();
+      let guard = DecodeGuard::enter_with(|s| s.ver_check = (Some(expected_version), None));
       let env = decode_postcard_with_limits::<VersionedEnvelope<B>>(bytes, max_bytes, DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| {
-        if let Some(actual) = guard.take_mismatch() { version_err(actual, expected_version, label) } else { err_guard.take_err().unwrap_or_else(|| map_decode_err(e, "postcard bytes", label)) }
+        if let Some(actual) = guard.take_bad_version() { version_err(actual, expected_version, label) } else { guard.take_err().unwrap_or_else(|| map_decode_err(e, "postcard bytes", label)) }
       })?;
       Ok(Self { version: env.version, key_id: env.key_id, body: env.body, signature: env.signature })
     }
