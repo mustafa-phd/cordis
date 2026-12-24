@@ -488,8 +488,41 @@ mod hash_core {
       self
     }
     #[inline]
+    pub fn update_postcard<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<(), postcard::Error> {
+      postcard::serialize_with_flavor(value, Blake3HashFlavor(self))
+    }
+    #[inline]
     pub fn finalize(&self) -> Blake3Hash {
       Blake3Hash(*self.inner.finalize().as_bytes())
+    }
+  }
+
+  /// Streaming `postcard` serialization flavor that feeds canonical bytes directly into a [`Blake3Hasher`].
+  #[derive(Debug)]
+  pub struct Blake3HashFlavor<'a>(pub &'a mut Blake3Hasher);
+
+  impl<'a> Blake3HashFlavor<'a> {
+    #[inline]
+    pub fn new(hasher: &'a mut Blake3Hasher) -> Self {
+      Self(hasher)
+    }
+  }
+
+  impl postcard::ser_flavors::Flavor for Blake3HashFlavor<'_> {
+    type Output = ();
+    #[inline]
+    fn try_push(&mut self, data: u8) -> postcard::Result<()> {
+      self.0.update(&[data]);
+      Ok(())
+    }
+    #[inline]
+    fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+      self.0.update(data);
+      Ok(())
+    }
+    #[inline]
+    fn finalize(self) -> postcard::Result<Self::Output> {
+      Ok(())
     }
   }
 }
@@ -796,25 +829,6 @@ pub mod ledger {
     if v == 0 { 1 } else { (64 - v.leading_zeros() as usize).div_ceil(7) }
   }
 
-  struct HashFlavor(blake3::Hasher);
-  impl postcard::ser_flavors::Flavor for HashFlavor {
-    type Output = Blake3Hash;
-    #[inline]
-    fn try_push(&mut self, data: u8) -> postcard::Result<()> {
-      self.0.update(&[data]);
-      Ok(())
-    }
-    #[inline]
-    fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
-      self.0.update(data);
-      Ok(())
-    }
-    #[inline]
-    fn finalize(self) -> postcard::Result<Self::Output> {
-      Ok(Blake3Hash::from_bytes(*self.0.finalize().as_bytes()))
-    }
-  }
-
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub struct LedgerEntry {
     pub seq: u64,
@@ -975,8 +989,9 @@ pub mod ledger {
     pub fn append_postcard<T: Serialize>(&mut self, kind: impl Into<String>, payload: &T) -> Result<&LedgerEntry, IntegrityError> {
       let kind = kind.into();
       self.check_kind(&kind)?;
-      let payload_hash = postcard::serialize_with_flavor(payload, HashFlavor(blake3::Hasher::new())).map_err(ser_err)?;
-      self.try_push_entry(kind, payload_hash)
+      let mut hasher = Blake3Hasher::new();
+      hasher.update_postcard(payload).map_err(ser_err)?;
+      self.try_push_entry(kind, hasher.finalize())
     }
 
     pub fn from_postcard_verified(bytes: &[u8]) -> Result<Self, IntegrityError> {

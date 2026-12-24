@@ -66,7 +66,7 @@ mod hash_tests {
   use super::*;
   use std::collections::{BTreeSet, HashMap};
 
-  use cordis_integrity::{BLAKE3_HASH_LEN, Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash, constant_time_eq_32};
+  use cordis_integrity::{BLAKE3_HASH_LEN, Blake3Hash, Blake3HashFlavor, Blake3Hasher, IntegrityError, blake3_hash, constant_time_eq_32};
 
   #[test]
   fn blake3_hash_hex_ct_eq_ord_and_postcard() {
@@ -102,6 +102,64 @@ mod hash_tests {
     assert_eq!(map.get(&h1), Some(&1));
     let set: BTreeSet<_> = [h2, h1, Blake3Hash::ZERO].into_iter().collect();
     assert_eq!(set.len(), 3);
+  }
+
+  #[test]
+  fn blake3_hasher_update_postcard_and_flavor_match_allocvec() {
+    #[derive(serde::Serialize)]
+    struct Payload {
+      id: u64,
+      name: String,
+      tags: Vec<String>,
+      flag: bool,
+      nested: Option<(u16, [u8; 4])>,
+    }
+
+    let payload = Payload { id: 42, name: "cordis-integrity".into(), tags: vec!["blake3".into(), "postcard".into()], flag: true, nested: Some((7, [1, 2, 3, 4])) };
+    let wire = postcard::to_allocvec(&payload).unwrap();
+
+    // Without domain prefix: update_postcard and Blake3HashFlavor match hashing postcard::to_allocvec.
+    let expected = blake3_hash(&wire);
+    let mut h_method = Blake3Hasher::new();
+    h_method.update_postcard(&payload).unwrap();
+    assert_eq!(h_method.finalize(), expected);
+
+    let mut h_flavor = Blake3Hasher::new();
+    postcard::serialize_with_flavor(&payload, Blake3HashFlavor(&mut h_flavor)).unwrap();
+    assert_eq!(h_flavor.finalize(), expected);
+
+    // Unsized values (&str) work directly through update_postcard.
+    let mut h_unsized = Blake3Hasher::new();
+    h_unsized.update_postcard("unsized-str").unwrap();
+    assert_eq!(h_unsized.finalize(), blake3_hash(&postcard::to_allocvec("unsized-str").unwrap()));
+
+    // With domain-prefix bytes: streaming after domain matches hashing domain || postcard::to_allocvec.
+    const DOMAIN: &[u8] = b"cordis:integrity:test:v1\0";
+    let mut expected_dom = Blake3Hasher::new();
+    expected_dom.update(DOMAIN).update(&wire);
+    let expected_dom = expected_dom.finalize();
+    assert_ne!(expected_dom, expected);
+
+    let mut h_dom_method = Blake3Hasher::new();
+    h_dom_method.update(DOMAIN);
+    h_dom_method.update_postcard(&payload).unwrap();
+    assert_eq!(h_dom_method.finalize(), expected_dom);
+
+    let mut h_dom_flavor = Blake3Hasher::new();
+    h_dom_flavor.update(DOMAIN);
+    postcard::serialize_with_flavor(&payload, Blake3HashFlavor::new(&mut h_dom_flavor)).unwrap();
+    assert_eq!(h_dom_flavor.finalize(), expected_dom);
+
+    // Serialization errors propagate cleanly.
+    struct FailingSerialize;
+    impl serde::Serialize for FailingSerialize {
+      fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("serialize failed"))
+      }
+    }
+    let mut h_err = Blake3Hasher::new();
+    assert!(h_err.update_postcard(&FailingSerialize).is_err());
+    assert!(postcard::serialize_with_flavor(&FailingSerialize, Blake3HashFlavor(&mut h_err)).is_err());
   }
 }
 
