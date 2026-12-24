@@ -677,7 +677,7 @@ impl TemplateCache {
       if let Some(h) = prev {
         self.release_ref(id, h);
       }
-      self.ledger.append("template.invalidate", prev.unwrap_or(Blake3Hash::ZERO));
+      let _ = self.ledger.append("template.invalidate", prev.unwrap_or(Blake3Hash::ZERO));
     }
     self.invalidate_resolved(evicted);
     evicted.iter().for_each(|&id| self.set_dependencies_inner(id, HashSet::new()));
@@ -714,7 +714,7 @@ impl TemplateCache {
     self.evict_paths_to(self.max_artifacts.saturating_sub(1));
     let id = self.intern_path_raw(norm.to_path_buf());
     self.bind(id, norm, hash, &template);
-    self.ledger.append(if dedup { "template.deduplicate" } else { "template.compile" }, hash);
+    let _ = self.ledger.append(if dedup { "template.deduplicate" } else { "template.compile" }, hash);
     CacheUpdateOutcome { status: if dedup { CacheStatus::Deduplicated } else { CacheStatus::Compiled }, id, hash, template }
   }
   pub fn reload_source(&mut self, path: impl AsRef<Path>, new_source: &str) -> Result<(CacheUpdateOutcome, Vec<TemplateId>), TemplateError> {
@@ -724,7 +724,7 @@ impl TemplateCache {
     }
     let affected = self.reverse_dependents_many([outcome.id]);
     self.evict_ids(&affected[1..]);
-    self.ledger.append("template.reload", outcome.hash);
+    let _ = self.ledger.append("template.reload", outcome.hash);
     Ok((outcome, affected))
   }
   fn lookup_node(&self, path: &Path, normalized: bool) -> Option<ResolvedNode> {
