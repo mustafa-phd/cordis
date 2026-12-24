@@ -52,9 +52,8 @@ mod net {
     use crate::bridges::encode_rpc_bounded;
     use crate::wire::services::SERVICE_SERVER;
     use crate::wire::services::server::{
-      HttpRequestBodyCloseRequest, HttpRequestBodyCloseResponse, HttpRequestBodyReadRequest, HttpRequestEnvelope, HttpResponseEnvelope, HttpStreamChunkRequest, HttpStreamChunkResponse,
-      HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse, HttpStreamRouteResponse, HttpStreamingRequestEnvelope, RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest,
-      UnregisterRouteResponse,
+      HttpRequestBodyCloseRequest, HttpRequestBodyCloseResponse, HttpRequestBodyReadRequest, HttpResponseEnvelope, HttpStreamChunkRequest, HttpStreamChunkResponse, HttpStreamRouteCloseRequest,
+      HttpStreamRouteCloseResponse, HttpStreamRouteResponse, RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse,
     };
     use crate::{WasmInstanceAffinity, WasmPluginHandle, WasmPluginHandleSlot, WasmRpcCallerContext, WasmRpcService};
     use cordis_core::lock::lock;
@@ -69,10 +68,6 @@ mod net {
     const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 8;
     const DEFAULT_INBOUND_STREAM_TIMEOUT_MS: u64 = 30_000;
     const DEFAULT_RESERVED_ROUTE_PREFIXES: &[&str] = &["/hmr"];
-
-    fn normalize_route_segments(raw: &str) -> Vec<&str> {
-      raw.trim().trim_matches('/').split('/').filter(|s| !s.is_empty()).collect()
-    }
 
     fn segments_match_prefix(path_segs: &[&str], prefix_segs: &[&str], case_insensitive: bool) -> bool {
       if prefix_segs.is_empty() {
@@ -125,16 +120,27 @@ mod net {
           norm_segs.push(seg);
         }
       }
+      let mut pfx_buf = Vec::new();
       if reserved_prefixes.iter().any(|pfx| {
         let trimmed = pfx.trim();
-        !trimmed.is_empty() && route_can_shadow_reserved_prefix(&norm_segs, &normalize_route_segments(trimmed))
+        if trimmed.is_empty() {
+          return false;
+        }
+        pfx_buf.clear();
+        pfx_buf.extend(trimmed.split('/').filter(|s| !s.is_empty()));
+        route_can_shadow_reserved_prefix(&norm_segs, &pfx_buf)
       }) {
         return Err(format!("access denied: route path {path:?} targets or shadows a reserved host prefix"));
       }
       if !allowed_prefixes.is_empty()
         && !allowed_prefixes.iter().any(|pfx| {
           let trimmed = pfx.trim();
-          !trimmed.is_empty() && segments_match_prefix(&norm_segs, &normalize_route_segments(trimmed), false)
+          if trimmed.is_empty() {
+            return false;
+          }
+          pfx_buf.clear();
+          pfx_buf.extend(trimmed.split('/').filter(|s| !s.is_empty()));
+          segments_match_prefix(&norm_segs, &pfx_buf, false)
         })
       {
         return Err(format!("access denied: route path {path:?} is outside allowed route prefixes"));
@@ -504,15 +510,29 @@ mod net {
               res.status(503).text("wasm route handler unavailable");
               return Ok(None);
             };
-            let method = req.method().to_owned();
-            let url = req.url().to_owned();
-            let path = req.path().to_owned();
-            let query = req.query().to_vec();
-            let headers: Vec<(String, String)> = req.headers().iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
-            let params = req.params().named.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            #[derive(serde::Serialize)]
+            struct BorrowedHttpRequestEnvelope<'a> {
+              method: &'a str,
+              url: &'a str,
+              path: &'a str,
+              query: &'a [(String, String)],
+              headers: Vec<(&'a str, &'a str)>,
+              params: &'a std::collections::BTreeMap<String, String>,
+              body: &'a [u8],
+            }
+            #[derive(serde::Serialize)]
+            struct BorrowedHttpStreamingRequestEnvelope<'a> {
+              method: &'a str,
+              url: &'a str,
+              path: &'a str,
+              query: &'a [(String, String)],
+              headers: Vec<(&'a str, &'a str)>,
+              params: &'a std::collections::BTreeMap<String, String>,
+              body_stream_id: u64,
+            }
             if mode.is_inbound_streaming() {
               let body_stream = req.stream().await?;
-              let stream_id = {
+              let (stream_id, stream_handle) = {
                 let mut g = lock(&reg);
                 if g.inbound_streams.count(owner_id) >= max_open_http_streams {
                   return Err(HttpError::new(503, Some("Too Many Open Streams")).with_code("TOO_MANY_STREAMS").into());
@@ -532,14 +552,15 @@ mod net {
                     closed: false,
                   }),
                 });
-                g.inbound_streams.insert(id, owner_id, stream_handle);
-                id
+                g.inbound_streams.insert(id, owner_id, Arc::clone(&stream_handle));
+                (id, stream_handle)
               };
-              let stream_handle = lock(&reg).inbound_streams.get_entry(stream_id).map(|e| Arc::clone(&e.value));
               let guard = Some(InboundRequestGuard { registry: Arc::clone(&reg), stream_id });
-              let envelope = HttpStreamingRequestEnvelope { method, url, path, query, headers, params, body_stream_id: stream_id };
+              let headers: Vec<(&str, &str)> = req.headers().iter().collect();
+              let envelope =
+                BorrowedHttpStreamingRequestEnvelope { method: req.method(), url: req.url(), path: req.path(), query: req.query(), headers, params: &req.params().named, body_stream_id: stream_id };
               let map_call_err = |e: crate::WasmHostError| {
-                if stream_handle.as_ref().is_some_and(|h| h.overflowed.load(Ordering::Acquire)) {
+                if stream_handle.overflowed.load(Ordering::Acquire) {
                   HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into()
                 } else {
                   ServerError::internal(e.to_string())
@@ -548,21 +569,12 @@ mod net {
               dispatch_route_envelope(handle, &res, &ev, &envelope, mode.is_outbound_streaming(), max_payload_bytes, guard, map_call_err).await?;
               return Ok(None);
             }
-            let envelope = HttpRequestEnvelope {
-              method,
-              url,
-              path,
-              query,
-              headers,
-              params,
-              body: {
-                let b = req.bytes().await?;
-                if b.len() > max_payload_bytes {
-                  return Err(HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into());
-                }
-                b
-              },
-            };
+            let body = req.bytes().await?;
+            if body.len() > max_payload_bytes {
+              return Err(HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into());
+            }
+            let headers: Vec<(&str, &str)> = req.headers().iter().collect();
+            let envelope = BorrowedHttpRequestEnvelope { method: req.method(), url: req.url(), path: req.path(), query: req.query(), headers, params: &req.params().named, body: &body };
             dispatch_route_envelope(handle, &res, &ev, &envelope, mode.is_outbound_streaming(), max_payload_bytes, None, |e| ServerError::internal(e.to_string())).await?;
             Ok(None)
           })
@@ -1252,7 +1264,7 @@ pub use ssr::{SsrBridge, ssr_rpc_service};
 #[cfg(feature = "bridge-timer")]
 pub use timer::timer_rpc_service;
 
-use crate::wire::services::env::{EnvGetRequest, EnvGetResponse, EnvListResponse};
+use crate::wire::services::env::{EnvGetRequest, EnvGetResponse};
 use crate::wire::services::logger::LogEntry as LogRpcRequest;
 use crate::wire::services::variables::{VariableGetRequest, VariableGetResponse, VariableListKeysResponse};
 use crate::wire::services::{SERVICE_ENV, SERVICE_LOGGER, SERVICE_VARIABLES};
@@ -1512,6 +1524,13 @@ pub fn env_rpc_service_with_keys<F>(allow: HashSet<String>, reader: F) -> WasmRp
 where
   F: Fn(&str) -> Option<String> + Send + Sync + 'static,
 {
+  #[derive(serde::Serialize)]
+  struct BorrowedEnvListResponse<'a> {
+    keys: Vec<&'a str>,
+  }
+  let mut sorted: Vec<String> = allow.iter().cloned().collect();
+  sorted.sort();
+  let sorted_keys: Arc<[String]> = sorted.into();
   let allow = Arc::new(allow);
   let reader = Arc::new(reader);
   WasmRpcService::new_sync_borrowed_with_context(SERVICE_ENV, move |caller, method, payload| {
@@ -1527,10 +1546,8 @@ where
       }
       "list_keys" => {
         let (): () = decode_rpc_bounded(payload, max_bytes)?;
-        let mut keys: Vec<String> = allow.iter().filter(|k| caller.is_env_key_allowed(k)).cloned().collect();
-        keys.sort();
-        keys.dedup();
-        encode_rpc_bounded(&EnvListResponse { keys }, max_bytes)
+        let keys: Vec<&str> = sorted_keys.iter().filter(|k| caller.is_env_key_allowed(k)).map(String::as_str).collect();
+        encode_rpc_bounded(&BorrowedEnvListResponse { keys }, max_bytes)
       }
       other => Err(format!("unknown env method \"{other}\"")),
     }
@@ -1789,10 +1806,7 @@ pub mod kv {
         return Err(format!("kv ttl_ms ({ms}) exceeds maximum allowed ({MAX_TTL_MS}ms)"));
       }
       let offset_ms = self.clock_offset_ms.load(Ordering::Acquire);
-      let total_ms = offset_ms.checked_add(ms).ok_or_else(|| format!("kv ttl_ms ({ms}) exceeds maximum allowed ({MAX_TTL_MS}ms): store clock overflow"))?;
-      if Instant::now().checked_add(Duration::from_millis(total_ms)).is_none() {
-        return Err(format!("kv ttl_ms ({ms}) exceeds maximum allowed ({MAX_TTL_MS}ms): store clock overflow"));
-      }
+      let _ = offset_ms.checked_add(ms).ok_or_else(|| format!("kv ttl_ms ({ms}) exceeds maximum allowed ({MAX_TTL_MS}ms): store clock overflow"))?;
       now.checked_add(Duration::from_millis(ms)).map(Some).ok_or_else(|| format!("kv ttl_ms ({ms}) exceeds maximum allowed ({MAX_TTL_MS}ms): store clock overflow"))
     }
 
@@ -2331,36 +2345,45 @@ pub mod kv {
     pub fn set_many(&self, store: String, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> Result<(), String> {
       self.check_batch_len("set_many", entries.len())?;
       let now = self.inner.now();
+      if entries.is_empty() {
+        return Ok(());
+      }
+      let mut resolved_expiries = Vec::with_capacity(entries.len());
       for entry in &entries {
         if let Some(max) = max_value_bytes {
           check_kv_val_len(entry.value.len(), max)?;
         }
-        if entry.ttl_ms != Some(0) {
-          self.inner.resolve_expires_at(now, entry.ttl_ms)?;
-        }
+        let exp = if entry.ttl_ms != Some(0) { self.inner.resolve_expires_at(now, entry.ttl_ms)? } else { None };
         entry.key.len().checked_add(entry.value.len()).ok_or_else(|| "kv entry byte size overflow".to_owned())?;
+        resolved_expiries.push(exp);
       }
-      if entries.is_empty() {
-        return Ok(());
-      }
-      // Deduplicate keys (last-write-wins) in O(k) before locking.
-      let mut last_idx: HashMap<&str, usize> = HashMap::with_capacity(entries.len());
-      for (idx, entry) in entries.iter().enumerate() {
-        last_idx.insert(entry.key.as_str(), idx);
-      }
-      let mut effective_indices: Vec<usize> = last_idx.into_values().collect();
-      effective_indices.sort_unstable();
-      let mut effective: Vec<KvSetEntry> = Vec::with_capacity(effective_indices.len());
-      let mut iter = entries.into_iter().enumerate();
-      for target in effective_indices {
-        for (idx, item) in iter.by_ref() {
-          if idx == target {
-            effective.push(item);
-            break;
-          }
+      // Deduplicate keys (last-write-wins) in O(k) before locking; skip map/sort for single-entry batches.
+      let effective: Vec<(KvSetEntry, Option<Instant>)> = if entries.len() <= 1 {
+        entries.into_iter().zip(resolved_expiries).collect()
+      } else {
+        let mut last_idx: HashMap<&str, usize> = HashMap::with_capacity(entries.len());
+        for (idx, entry) in entries.iter().enumerate() {
+          last_idx.insert(entry.key.as_str(), idx);
         }
-      }
-      let has_any_set = effective.iter().any(|e| e.ttl_ms != Some(0));
+        if last_idx.len() == entries.len() {
+          entries.into_iter().zip(resolved_expiries).collect()
+        } else {
+          let mut effective_indices: Vec<usize> = last_idx.into_values().collect();
+          effective_indices.sort_unstable();
+          let mut out = Vec::with_capacity(effective_indices.len());
+          let mut iter = entries.into_iter().zip(resolved_expiries).enumerate();
+          for target in effective_indices {
+            for (idx, item) in iter.by_ref() {
+              if idx == target {
+                out.push(item);
+                break;
+              }
+            }
+          }
+          out
+        }
+      };
+      let has_any_set = effective.iter().any(|(e, _)| e.ttl_ms != Some(0));
       let bucket = if has_any_set {
         self.inner.get_or_create_bucket(&store)
       } else {
@@ -2373,7 +2396,7 @@ pub mod kv {
       let displaced = self.inner.retry_in_bucket(&bucket, now, |g| {
         let effective = effective_slot.as_deref().unwrap_or(&[]);
         let (mut added_keys, mut removed_keys, mut old_bytes, mut new_bytes) = (0usize, 0usize, 0usize, 0usize);
-        for entry in effective {
+        for (entry, _) in effective {
           let existing = g.entries.get(entry.key.as_str());
           if let Some(e) = existing {
             old_bytes = old_bytes.checked_add(entry.key.len().saturating_add(e.value.len())).ok_or_else(|| Err("kv store byte size overflow".to_owned()))?;
@@ -2398,14 +2421,13 @@ pub mod kv {
         }
         let mut displaced = Vec::new();
         let mut touched_ttl = false;
-        for entry in effective_slot.take().unwrap_or_default() {
+        for (entry, expires_at) in effective_slot.take().unwrap_or_default() {
           if entry.ttl_ms == Some(0) {
             if let Some((_, old)) = g.remove_entry(&entry.key, false) {
               touched_ttl |= old.expires_at.is_some();
               displaced.push(old);
             }
           } else {
-            let expires_at = self.inner.resolve_expires_at(now, entry.ttl_ms).map_err(Err)?;
             let (_, old, t) = g.insert_entry(&entry.key, entry.value, expires_at, false);
             touched_ttl |= t;
             if let Some(old) = old {
@@ -2669,6 +2691,13 @@ pub mod kv {
     VersionFloor { version: u64 },
   }
 
+  #[derive(serde::Serialize)]
+  enum BorrowedFileKvRecord<'a> {
+    Set { key: &'a str, value: &'a [u8], expires_at_unix_ms: Option<u64>, version: u64 },
+    Delete { key: &'a str, version: u64 },
+    VersionFloor { version: u64 },
+  }
+
   fn now_unix_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
   }
@@ -2699,7 +2728,7 @@ pub mod kv {
     Ok(full)
   }
 
-  fn write_record(file: &mut File, record: &FileKvRecord) -> Result<(), String> {
+  fn write_record<T: serde::Serialize>(file: &mut File, record: &T) -> Result<(), String> {
     let encoded = crate::encode_postcard(record).map_err(|e| format!("failed to encode kv log record: {e}"))?;
     let len = u32::try_from(encoded.len()).map_err(|_| "kv log record exceeds u32::MAX bytes".to_owned())?;
     file.write_all(&len.to_le_bytes()).and_then(|()| file.write_all(&encoded)).map_err(|e| format!("failed to write kv log record: {e}"))
@@ -2737,7 +2766,7 @@ pub mod kv {
       confined_store_file(&self.canon_root, &format!("{store}.{KVLOG_EXT}.tmp"))
     }
 
-    fn append_and_maybe_compact(&self, store: &str, log: &mut StoreLog, records: &[FileKvRecord]) -> Result<(), String> {
+    fn append_and_maybe_compact<T: serde::Serialize>(&self, store: &str, log: &mut StoreLog, records: &[T]) -> Result<(), String> {
       if records.is_empty() {
         return Ok(());
       }
@@ -2772,10 +2801,10 @@ pub mod kv {
           live_keys.insert(key.clone(), exp);
         }
         max_written_version = max_written_version.max(version);
-        write_record(&mut file, &FileKvRecord::Set { key, value, expires_at_unix_ms, version })?;
+        write_record(&mut file, &BorrowedFileKvRecord::Set { key: &key, value: &value, expires_at_unix_ms, version })?;
       }
       if next_version > max_written_version {
-        write_record(&mut file, &FileKvRecord::VersionFloor { version: next_version })?;
+        write_record(&mut file, &BorrowedFileKvRecord::VersionFloor { version: next_version })?;
       }
       file.sync_all().map_err(|e| format!("failed to sync kv compaction file for {store:?}: {e}"))?;
       drop(file);
@@ -2939,15 +2968,18 @@ pub mod kv {
           if inner.store.delete(&store, &key) {
             log.wall_expiries.remove(&key);
             let version = inner.store.bucket_next_version(&store);
-            inner.append_and_maybe_compact(&store, &mut log, &[FileKvRecord::Delete { key, version }])?;
+            inner.append_and_maybe_compact(&store, &mut log, &[BorrowedFileKvRecord::Delete { key: &key, version }])?;
           }
           return Ok(());
         }
         let expires_at_unix_ms = wall_expiry_from_ttl(now_unix_ms(), ttl_ms)?;
-        inner.store.set(store.clone(), key.clone(), value.clone(), ttl_ms)?;
-        let version = inner.store.get_versioned_shared(&store, &key).map_or_else(|| inner.store.bucket_next_version(&store), |(_, v)| v);
+        inner.store.set(store.clone(), key.clone(), value, ttl_ms)?;
         set_wall_expiry(&mut log.wall_expiries, &key, expires_at_unix_ms);
-        inner.append_and_maybe_compact(&store, &mut log, &[FileKvRecord::Set { key, value, expires_at_unix_ms, version }])
+        if let Some((val, version)) = inner.store.get_versioned_shared(&store, &key) {
+          inner.append_and_maybe_compact(&store, &mut log, &[BorrowedFileKvRecord::Set { key: &key, value: &val, expires_at_unix_ms, version }])
+        } else {
+          Ok(())
+        }
       })
     }
 
@@ -2961,7 +2993,7 @@ pub mod kv {
         if deleted {
           log.wall_expiries.remove(&key);
           let version = inner.store.bucket_next_version(&store);
-          inner.append_and_maybe_compact(&store, &mut log, &[FileKvRecord::Delete { key, version }])?;
+          inner.append_and_maybe_compact(&store, &mut log, &[BorrowedFileKvRecord::Delete { key: &key, version }])?;
         }
         Ok(deleted)
       })
@@ -2978,7 +3010,7 @@ pub mod kv {
         if ttl_ms == Some(0) {
           log.wall_expiries.remove(&key);
           let version = inner.store.bucket_next_version(&store);
-          inner.append_and_maybe_compact(&store, &mut log, &[FileKvRecord::Delete { key, version }])?;
+          inner.append_and_maybe_compact(&store, &mut log, &[BorrowedFileKvRecord::Delete { key: &key, version }])?;
           return Ok(next);
         }
         let expires_at_unix_ms = match wall_exp {
@@ -2989,7 +3021,8 @@ pub mod kv {
           None => log.wall_expiries.get(&key).copied(),
         };
         let version = inner.store.get_versioned_shared(&store, &key).map_or_else(|| inner.store.bucket_next_version(&store), |(_, v)| v);
-        inner.append_and_maybe_compact(&store, &mut log, &[FileKvRecord::Set { key, value: next.to_string().into_bytes(), expires_at_unix_ms, version }])?;
+        let val_str = next.to_string();
+        inner.append_and_maybe_compact(&store, &mut log, &[BorrowedFileKvRecord::Set { key: &key, value: val_str.as_bytes(), expires_at_unix_ms, version }])?;
         Ok(next)
       })
     }
@@ -3001,15 +3034,17 @@ pub mod kv {
         let log_arc = inner.store_log(&store);
         let mut log = lock(&log_arc);
         let wall_exp = wall_expiry_from_ttl(now_unix_ms(), ttl_ms)?;
-        let res = inner.store.compare_and_swap(store.clone(), key.clone(), expected_version, value.clone(), ttl_ms)?;
+        let res = inner.store.compare_and_swap(store.clone(), key.clone(), expected_version, value, ttl_ms)?;
         if let KvCasResult::Swapped { version } = res {
           if ttl_ms == Some(0) {
             log.wall_expiries.remove(&key);
-            inner.append_and_maybe_compact(&store, &mut log, &[FileKvRecord::Delete { key, version }])?;
+            inner.append_and_maybe_compact(&store, &mut log, &[BorrowedFileKvRecord::Delete { key: &key, version }])?;
           } else {
             let expires_at_unix_ms = wall_exp;
             set_wall_expiry(&mut log.wall_expiries, &key, expires_at_unix_ms);
-            inner.append_and_maybe_compact(&store, &mut log, &[FileKvRecord::Set { key, value, expires_at_unix_ms, version }])?;
+            if let Some((val, _)) = inner.store.get_versioned_shared(&store, &key) {
+              inner.append_and_maybe_compact(&store, &mut log, &[BorrowedFileKvRecord::Set { key: &key, value: &val, expires_at_unix_ms, version }])?;
+            }
           }
         }
         Ok(res)
@@ -3025,17 +3060,30 @@ pub mod kv {
         let now_ms = now_unix_ms();
         let meta: Vec<(String, Option<u64>, Option<u64>)> = entries.iter().map(|e| Ok((e.key.clone(), e.ttl_ms, wall_expiry_from_ttl(now_ms, e.ttl_ms)?))).collect::<Result<_, String>>()?;
         inner.store.set_many(store.clone(), entries, max_value_bytes)?;
-        let mut records = Vec::with_capacity(meta.len());
         let fallback_ver = inner.store.bucket_next_version(&store);
+        enum PendingSetManyRecord {
+          Set { key: String, value: Arc<[u8]>, expires_at_unix_ms: Option<u64>, version: u64 },
+          Delete { key: String, version: u64 },
+        }
+        let mut pending = Vec::with_capacity(meta.len());
         for (key, ttl_ms, expires_at_unix_ms) in meta {
           if ttl_ms == Some(0) {
             log.wall_expiries.remove(&key);
-            records.push(FileKvRecord::Delete { key, version: fallback_ver });
+            pending.push(PendingSetManyRecord::Delete { key, version: fallback_ver });
           } else if let Some((val, version)) = inner.store.get_versioned_shared(&store, &key) {
             set_wall_expiry(&mut log.wall_expiries, &key, expires_at_unix_ms);
-            records.push(FileKvRecord::Set { key, value: val.to_vec(), expires_at_unix_ms, version });
+            pending.push(PendingSetManyRecord::Set { key, value: val, expires_at_unix_ms, version });
           }
         }
+        let records: Vec<BorrowedFileKvRecord<'_>> = pending
+          .iter()
+          .map(|r| match r {
+            PendingSetManyRecord::Set { key, value, expires_at_unix_ms, version } => {
+              BorrowedFileKvRecord::Set { key: key.as_str(), value: value.as_ref(), expires_at_unix_ms: *expires_at_unix_ms, version: *version }
+            }
+            PendingSetManyRecord::Delete { key, version } => BorrowedFileKvRecord::Delete { key: key.as_str(), version: *version },
+          })
+          .collect();
         inner.append_and_maybe_compact(&store, &mut log, &records)
       })
     }
@@ -3049,11 +3097,10 @@ pub mod kv {
         let deleted = inner.store.delete_many(&store, &keys)?;
         if deleted > 0 {
           let version = inner.store.bucket_next_version(&store);
-          let mut records = Vec::with_capacity(keys.len());
-          for key in keys {
-            log.wall_expiries.remove(&key);
-            records.push(FileKvRecord::Delete { key, version });
+          for key in &keys {
+            log.wall_expiries.remove(key);
           }
+          let records: Vec<BorrowedFileKvRecord<'_>> = keys.iter().map(|key| BorrowedFileKvRecord::Delete { key: key.as_str(), version }).collect();
           inner.append_and_maybe_compact(&store, &mut log, &records)?;
         }
         Ok(deleted)
@@ -3559,9 +3606,8 @@ pub mod fs {
     let write_streams: Arc<Mutex<FsWriteStreamRegistry>> = Arc::new(Mutex::new(FsWriteStreamRegistry::default()));
     let next_stream_id = Arc::new(AtomicU64::new(1));
     WasmRpcService::new_with_context(SERVICE_FS, move |caller, method, payload| {
-      let fs_root = caller.fs_root().map(str::to_owned);
       let is_host = caller.is_host();
-      let denial = (fs_root.is_none() && !is_host).then(|| format_capability_denial_with_source(caller.plugin_name(), "filesystem", method, "fs_root", caller.capability_source()));
+      let denial = (caller.fs_root().is_none() && !is_host).then(|| format_capability_denial_with_source(caller.plugin_name(), "filesystem", method, "fs_root", caller.capability_source()));
       let max_bytes = caller.max_payload_bytes();
       let caller = caller.clone();
       let method = method.to_owned();
@@ -3570,18 +3616,22 @@ pub mod fs {
       let write_streams = Arc::clone(&write_streams);
       let next_stream_id = Arc::clone(&next_stream_id);
       Box::pin(async move {
-        let scope: Arc<WasmFsScope> = match fs_root {
+        let scope: Arc<WasmFsScope> = match caller.fs_root() {
           Some(sub) => {
-            let valid = crate::loader::validate_fs_root(&sub).map_err(|e| e.to_string())?;
-            if let Some(cached) = read(&scope_cache).get(&valid).cloned() {
+            if let Some(cached) = read(&scope_cache).get(sub).cloned() {
               cached
             } else {
-              let resolved = Arc::new(base_scope.sub_scope_async(&sub).await.map_err(|e| e.to_string())?);
-              if resolved.is_canonicalized() {
-                let mut guard = write(&scope_cache);
-                if guard.len() < MAX_CACHED_SUB_SCOPES { Arc::clone(guard.entry(valid).or_insert_with(|| Arc::clone(&resolved))) } else { resolved }
+              let valid = crate::loader::validate_fs_root(sub).map_err(|e| e.to_string())?;
+              if let Some(cached) = read(&scope_cache).get(&valid).cloned() {
+                cached
               } else {
-                resolved
+                let resolved = Arc::new(base_scope.sub_scope_async(&valid).await.map_err(|e| e.to_string())?);
+                if resolved.is_canonicalized() {
+                  let mut guard = write(&scope_cache);
+                  if guard.len() < MAX_CACHED_SUB_SCOPES { Arc::clone(guard.entry(valid).or_insert_with(|| Arc::clone(&resolved))) } else { resolved }
+                } else {
+                  resolved
+                }
               }
             }
           }
@@ -3641,6 +3691,9 @@ pub mod fs {
           "write_stream_open" (req: FsWriteStreamOpenRequest) => {
             let url = scope.resolve_canonical_for_write(&req.path).await?;
             let max_open = caller.max_open_http_streams().clamp(1, DEFAULT_MAX_OPEN_FS_WRITE_STREAMS);
+            if lock(&write_streams).streams.count(caller.owner_id()) >= max_open {
+              return Err(format!("open fs write stream limit exceeded (max {max_open})"));
+            }
             let max_total_bytes = max_bytes.saturating_mul(MAX_FS_WRITE_STREAM_MULTIPLIER);
             let (tx, rx) = mpsc::channel::<FsResult<Vec<u8>>>(FS_WRITE_CHANNEL_CAPACITY);
             let finished = Arc::new(AtomicBool::new(false));
@@ -4296,29 +4349,26 @@ pub mod ssr {
         if n.is_empty() || !n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':')) {
           return false;
         }
-        let lower = n.to_ascii_lowercase();
-        !matches!(lower.as_str(), "referrer" | "content-security-policy" | "csp" | "refresh" | "x-ua-compatible" | "http-equiv")
+        !["referrer", "content-security-policy", "csp", "refresh", "x-ua-compatible", "http-equiv"].iter().any(|blocked| n.eq_ignore_ascii_case(blocked))
       }
       SsrHeadElement::PropertyMeta { property, content } => {
         if has_control_chars(property) || has_control_chars(content) || has_dangerous_url_scheme(content) {
           return false;
         }
         let p = property.trim();
-        let lower = p.to_ascii_lowercase();
-        let allowed_prefix = ["og:", "article:", "music:", "video:", "book:", "profile:"].iter().any(|pre| lower.starts_with(pre) && lower.len() > pre.len());
+        let allowed_prefix = ["og:", "article:", "music:", "video:", "book:", "profile:"].iter().any(|pre| p.len() > pre.len() && p.as_bytes()[..pre.len()].eq_ignore_ascii_case(pre.as_bytes()));
         allowed_prefix && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
       }
       SsrHeadElement::Link { rel, href } => {
         if has_control_chars(rel) || !is_same_origin_relative_href(href) {
           return false;
         }
-        matches!(rel.trim().to_ascii_lowercase().as_str(), "stylesheet" | "icon" | "canonical" | "manifest" | "alternate" | "prev" | "next" | "author")
+        let r = rel.trim();
+        ["stylesheet", "icon", "canonical", "manifest", "alternate", "prev", "next", "author"].iter().any(|allowed| r.eq_ignore_ascii_case(allowed))
       }
       SsrHeadElement::Preload { href, as_type, crossorigin } => {
-        crossorigin.is_none()
-          && is_same_origin_relative_href(href)
-          && !has_control_chars(as_type)
-          && matches!(as_type.trim().to_ascii_lowercase().as_str(), "style" | "image" | "font" | "audio" | "video")
+        let a = as_type.trim();
+        crossorigin.is_none() && is_same_origin_relative_href(href) && !has_control_chars(as_type) && ["style", "image", "font", "audio", "video"].iter().any(|allowed| a.eq_ignore_ascii_case(allowed))
       }
     }
   }
@@ -4340,7 +4390,7 @@ pub mod ssr {
   pub const DEFAULT_HEAD_HOOK_CONCURRENCY: usize = 16;
 
   struct SsrSnapshot {
-    head_hooks: Vec<(String, WasmPluginHandleSlot, bool)>,
+    head_hooks: Vec<(Arc<str>, WasmPluginHandleSlot, bool)>,
     slots_by_name: HashMap<String, Vec<(SlotProviderSource, Option<WasmPluginHandleSlot>)>>,
     max_collected_head_elements: usize,
     max_collected_head_bytes: usize,
@@ -4408,7 +4458,7 @@ pub mod ssr {
         .iter()
         .filter_map(|&(_, id)| {
           let h = self.head_hooks.get(id)?;
-          h.handle_slot.clone().map(|s| (h.event_name.clone(), s, h.trusted))
+          h.handle_slot.clone().map(|s| (Arc::<str>::from(h.event_name.as_str()), s, h.trusted))
         })
         .collect();
       let slots_by_name = self
@@ -4567,7 +4617,7 @@ pub mod ssr {
       let mut out = Vec::new();
       let mut total_bytes = 0usize;
       let payload: Arc<[u8]> = payload.into();
-      let active: Vec<(String, crate::WasmPluginHandle, bool)> = snap.head_hooks.iter().filter_map(|(ev, slot, trusted)| slot.get().map(|handle| (ev.clone(), handle, *trusted))).collect();
+      let active: Vec<(Arc<str>, crate::WasmPluginHandle, bool)> = snap.head_hooks.iter().filter_map(|(ev, slot, trusted)| slot.get().map(|handle| (Arc::clone(ev), handle, *trusted))).collect();
       IN_SSR_RENDER
         .scope(true, async {
           let mut stream = futures_util::stream::iter(active)
@@ -4619,8 +4669,12 @@ pub mod ssr {
             let Some(handle) = slot.as_ref().and_then(|s| s.get()) else {
               continue;
             };
-            if let Ok(text) = IN_SSR_RENDER.scope(true, handle.call_service_typed::<(&str, &[u8]), String>(SERVICE_SSR, event_name, &(slot_name, props))).await {
-              return Some((truncate_utf8(&text, max_slot_bytes).to_owned(), max_slot_bytes));
+            if let Ok(mut text) = IN_SSR_RENDER.scope(true, handle.call_service_typed::<(&str, &[u8]), String>(SERVICE_SSR, event_name, &(slot_name, props))).await {
+              if text.len() > max_slot_bytes {
+                let end = text.floor_char_boundary(max_slot_bytes);
+                text.truncate(end);
+              }
+              return Some((text, max_slot_bytes));
             }
           }
         }

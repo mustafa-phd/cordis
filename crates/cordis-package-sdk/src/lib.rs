@@ -1465,13 +1465,13 @@ pub mod rpc {
   pub mod fs {
     use super::*;
     use crate::fs::{
-      DirEntry, ReadDirResponse, ReadFileRangeRequest, ReadFileRangeResponse, ReadFileResponse, Stats, WriteStreamAbortRequest, WriteStreamAbortResponse, WriteStreamChunkResponse,
-      WriteStreamFinishRequest, WriteStreamOpenResponse,
+      DirEntry, ReadDirResponse, ReadFileRangeResponse, ReadFileResponse, Stats, WriteStreamAbortRequest, WriteStreamAbortResponse, WriteStreamChunkResponse, WriteStreamFinishRequest,
+      WriteStreamOpenResponse,
     };
     use crate::services::SERVICE_FS;
     rpc_fns! { SERVICE_FS;
       read_file(path: impl AsRef<str>) => "read_file", &(path.as_ref(),) => ReadFileResponse : data -> Vec<u8>;
-      read_file_range(path: impl AsRef<str>, offset: u64, length: u32) => "read_file_range", &ReadFileRangeRequest { path: path.as_ref().to_string(), offset, length } => ReadFileRangeResponse;
+      read_file_range(path: impl AsRef<str>, offset: u64, length: u32) => "read_file_range", &(path.as_ref(), offset, length) => ReadFileRangeResponse;
       write_file(path: impl AsRef<str>, data: impl AsRef<[u8]>) => "write_file", &(path.as_ref(), data.as_ref()) => ();
       write_stream_open(path: impl AsRef<str>) => "write_stream_open", &(path.as_ref(),) => WriteStreamOpenResponse : stream_id -> u64;
       write_stream_chunk(stream_id: u64, chunk: impl AsRef<[u8]>) => "write_stream_chunk", &(stream_id, chunk.as_ref()) => WriteStreamChunkResponse : written -> u32;
@@ -1559,8 +1559,19 @@ pub mod rpc {
     pub fn get(url: impl AsRef<str>) -> Result<HttpResponse, String> {
       send_request("GET", url.as_ref(), &[], &[])
     }
-    pub fn post_bytes(url: impl AsRef<str>, body: impl Into<Vec<u8>>) -> Result<HttpResponse, String> {
-      send_request("POST", url.as_ref(), &[], &body.into())
+    pub fn get_text(url: impl AsRef<str>) -> Result<String, String> {
+      let resp = get(url)?;
+      String::from_utf8(resp.body).map_err(|e| e.to_string())
+    }
+    pub fn get_postcard<T: DeserializeOwned>(url: impl AsRef<str>) -> Result<T, String> {
+      let resp = get(url)?;
+      decode_str(&resp.body)
+    }
+    pub fn delete(url: impl AsRef<str>) -> Result<HttpResponse, String> {
+      send_request("DELETE", url.as_ref(), &[], &[])
+    }
+    pub fn post_bytes(url: impl AsRef<str>, body: impl AsRef<[u8]>) -> Result<HttpResponse, String> {
+      send_request("POST", url.as_ref(), &[], body.as_ref())
     }
     pub fn post_postcard<T: Serialize + ?Sized>(url: impl AsRef<str>, value: &T) -> Result<HttpResponse, String> {
       with_encoded_str(value, |body| send_request("POST", url.as_ref(), &[("content-type", POSTCARD_CONTENT_TYPE)], body))
@@ -1717,6 +1728,25 @@ pub mod rpc {
       resume_named(name: impl AsRef<str>) => "resume_named", &(name.as_ref(),) => ResumeNamedTimerResponse : resumed -> bool;
       get_named(name: impl AsRef<str>) => "get_named", &(name.as_ref(),) => GetNamedTimerResponse : info -> Option<NamedTimerInfo>;
       list_named() => "list_named", &() => ListNamedTimersResponse : timers -> Vec<NamedTimerInfo>;
+    }
+    fn schedule_borrowed(delay_ms: u64, event_name: &str, payload: &[u8], repeat: bool) -> Result<u64, String> {
+      rpc::<_, ScheduleTimerResponse>(SERVICE_TIMER, "schedule", &(delay_ms, event_name, payload, repeat)).map(|r| r.timer_id)
+    }
+    /// Schedules a one-shot timer emitting `event_name` with raw `payload` after `delay_ms`.
+    pub fn after(delay_ms: u64, event_name: impl AsRef<str>, payload: impl AsRef<[u8]>) -> Result<u64, String> {
+      schedule_borrowed(delay_ms, event_name.as_ref(), payload.as_ref(), false)
+    }
+    /// Schedules a repeating interval timer emitting `event_name` with raw `payload` every `delay_ms`.
+    pub fn every(delay_ms: u64, event_name: impl AsRef<str>, payload: impl AsRef<[u8]>) -> Result<u64, String> {
+      schedule_borrowed(delay_ms, event_name.as_ref(), payload.as_ref(), true)
+    }
+    /// Schedules a one-shot timer emitting `event_name` with a `postcard`-encoded `payload` after `delay_ms`.
+    pub fn after_typed<T: Serialize + ?Sized>(delay_ms: u64, event_name: impl AsRef<str>, payload: &T) -> Result<u64, String> {
+      with_encoded_str(payload, |bytes| schedule_borrowed(delay_ms, event_name.as_ref(), bytes, false))
+    }
+    /// Schedules a repeating interval timer emitting `event_name` with a `postcard`-encoded `payload` every `delay_ms`.
+    pub fn every_typed<T: Serialize + ?Sized>(delay_ms: u64, event_name: impl AsRef<str>, payload: &T) -> Result<u64, String> {
+      with_encoded_str(payload, |bytes| schedule_borrowed(delay_ms, event_name.as_ref(), bytes, true))
     }
   }
 
@@ -1891,6 +1921,15 @@ pub mod rpc {
       pub fn get_postcard<T: DeserializeOwned>(&self, key: impl AsRef<str>) -> Result<Option<T>, String> {
         self.get(key)?.map(|b| decode_str(&b)).transpose()
       }
+      pub fn get_or_default_postcard<T: DeserializeOwned + Default>(&self, key: impl AsRef<str>) -> Result<T, String> {
+        Ok(self.get_postcard(key)?.unwrap_or_default())
+      }
+      pub fn incr(&self, key: impl AsRef<str>) -> Result<i64, String> {
+        self.increment(key, 1, None)
+      }
+      pub fn decr(&self, key: impl AsRef<str>) -> Result<i64, String> {
+        self.increment(key, -1, None)
+      }
       pub fn get_versioned_postcard<T: DeserializeOwned>(&self, key: impl AsRef<str>) -> Result<Option<(T, u64)>, String> {
         self.get_versioned(key)?.map(|e| decode_str(&e.value).map(|v| (v, e.version))).transpose()
       }
@@ -1958,7 +1997,7 @@ pub mod rpc {
     rpc_fns! { SERVICE_SSR;
       register_head_hook(event_name: impl AsRef<str>, priority: i32) => "register_head_hook", &(event_name.as_ref(), priority) => RegisterHeadHookResponse : hook_id -> u64;
       unregister_head_hook(hook_id: u64) => "unregister_head_hook", &UnregisterHeadHookRequest { hook_id } => UnregisterHeadHookResponse : removed -> bool;
-      register_slot_provider(slot_name: impl AsRef<str>, source: SlotProviderSource, priority: i32) => "register_slot_provider", &RegisterSlotProviderRequest { slot_name: slot_name.as_ref().to_string(), source, priority } => RegisterSlotProviderResponse : slot_id -> u64;
+      register_slot_provider(slot_name: impl AsRef<str>, source: SlotProviderSource, priority: i32) => "register_slot_provider", &(slot_name.as_ref(), &source, priority) => RegisterSlotProviderResponse : slot_id -> u64;
       unregister_slot_provider(slot_id: u64) => "unregister_slot_provider", &UnregisterSlotProviderRequest { slot_id } => UnregisterSlotProviderResponse : removed -> bool;
       render_fragment(req: &RenderFragmentRequest) => "render_fragment", req => RenderFragmentResponse;
       render_template(req: &RenderTemplateRequest) => "render_template", req => RenderTemplateResponse;
@@ -2055,9 +2094,20 @@ macro_rules! export_plugin {
 }
 
 /// Exports a function-based Cordis WASM plugin for `cordis:plugin@1.0.0`.
+///
+/// Supports three concise forms:
+/// - `plugin!(|| -> Result<(), String> { ... });` (zero-config, `Config = ()`)
+/// - `plugin!(MyConfig, |cfg| -> Result<(), String> { ... });`
+/// - `plugin!(MyConfig, |cfg| -> Result<(), String> { ... }, || { /* dispose */ });`
 #[cfg(feature = "runtime")]
 #[macro_export]
 macro_rules! plugin {
+  ($apply:expr) => {
+    $crate::plugin!((), |()| {
+      let f: fn() -> Result<(), $crate::String> = $apply;
+      f()
+    });
+  };
   ($config:ty, $apply:expr) => {
     struct __CordisFnPlugin;
     impl $crate::CordisPlugin for __CordisFnPlugin {
@@ -2065,6 +2115,22 @@ macro_rules! plugin {
       fn apply(config: Self::Config) -> Result<(), $crate::String> {
         let f: fn($config) -> Result<(), $crate::String> = $apply;
         f(config)
+      }
+    }
+    $crate::export_plugin!(__CordisFnPlugin);
+  };
+  ($config:ty, $apply:expr, $dispose:expr) => {
+    struct __CordisFnPlugin;
+    impl $crate::CordisPlugin for __CordisFnPlugin {
+      type Config = $config;
+      fn apply(config: Self::Config) -> Result<(), $crate::String> {
+        let f: fn($config) -> Result<(), $crate::String> = $apply;
+        f(config)
+      }
+      fn dispose() {
+        let d: fn() = $dispose;
+        d();
+        $crate::runtime::run_disposers();
       }
     }
     $crate::export_plugin!(__CordisFnPlugin);

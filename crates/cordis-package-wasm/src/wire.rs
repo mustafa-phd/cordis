@@ -267,10 +267,13 @@ pub mod config {
       }
       impl ConfigFieldType {
         pub fn parse(raw: &str) -> Option<Self> {
-          match raw.trim().to_ascii_lowercase().as_str() {
-            $($canon $(| $alias)* => Some(Self::$variant),)+
-            _ => None,
-          }
+          let trimmed = raw.trim();
+          $(
+            if trimmed.eq_ignore_ascii_case($canon) $(|| trimmed.eq_ignore_ascii_case($alias))* {
+              return Some(Self::$variant);
+            }
+          )+
+          None
         }
         pub const fn as_str(self) -> &'static str {
           match self { $(Self::$variant => $canon,)+ }
@@ -769,15 +772,28 @@ pub mod services {
         Self::text(message).status(500)
       }
       pub fn ok_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Self, postcard::Error> {
-        Ok(Self::new(200, crate::wire::codec::encode(value).map_err(map_encode_err)?))
+        Self::postcard(200, value)
+      }
+      pub fn postcard<T: Serialize + ?Sized>(status: u16, value: &T) -> Result<Self, postcard::Error> {
+        Ok(Self::new(status, crate::wire::codec::encode(value).map_err(map_encode_err)?))
       }
       #[cfg(feature = "json")]
       pub fn ok_json<T: Serialize + ?Sized>(value: &T) -> Result<Self, serde_json::Error> {
+        Self::json(200, value)
+      }
+      #[cfg(feature = "json")]
+      pub fn json<T: Serialize + ?Sized>(status: u16, value: &T) -> Result<Self, serde_json::Error> {
         let body = serde_json::to_vec(value)?;
-        Ok(Self::new(200, body).set_header("content-type", JSON_CONTENT_TYPE))
+        Ok(Self { status, status_text: String::new(), headers: alloc::vec![("content-type".to_string(), JSON_CONTENT_TYPE.to_string())], body })
       }
       pub fn text(body: impl Into<String>) -> Self {
         Self { status: 200, status_text: String::new(), headers: alloc::vec![("content-type".to_string(), "text/plain;charset=UTF-8".to_string())], body: body.into().into_bytes() }
+      }
+      pub fn html(body: impl Into<String>) -> Self {
+        Self { status: 200, status_text: String::new(), headers: alloc::vec![("content-type".to_string(), "text/html;charset=UTF-8".to_string())], body: body.into().into_bytes() }
+      }
+      pub fn redirect(status: u16, location: impl Into<String>) -> Self {
+        Self { status, status_text: String::new(), headers: alloc::vec![("location".to_string(), location.into())], body: Vec::new() }
       }
     }
 

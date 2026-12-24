@@ -2377,3 +2377,68 @@ async fn ssr_head_hooks_fan_out_concurrently_in_priority_order_and_overlap_rende
   fs.dispose().await.unwrap();
   fh.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn loader_load_bytes_load_file_and_file_kv_borrowed_persistence() {
+  // 1. WasmPluginLoader::load_bytes and load_file one-step DX helpers (with and without manifest).
+  let wasm = compile_plugin(
+    "dx-echo",
+    PluginSpec { on_call: r#"(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (local.get 4)) (i32.store (i32.const 264) (local.get 5)) (i32.const 256)"#, ..Default::default() },
+  );
+  let loader = default_loader();
+  let ctx = Context::new();
+  let obs1 = WasmPluginObserver::new();
+  let comp1 = loader.load_bytes("dx-bytes", wasm.clone(), ComponentOptions::new().with_observer(obs1.clone())).await.unwrap();
+  let f1 = ctx.components().use_component_with(comp1, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(f1.settle().await, FiberSnapshot::Active);
+  let h1 = obs1.latest_handle().unwrap();
+  assert_eq!(h1.call_service_bytes("svc", "echo", b"from-bytes").await.unwrap(), b"from-bytes");
+  assert_eq!(obs1.invocation_count(), 1);
+  assert_eq!(obs1.error_count(), 0);
+
+  let dir = TempDir::new("dx-load-file");
+  let wasm_path = dir.path().join("plugin.wasm");
+  std::fs::write(&wasm_path, &wasm).unwrap();
+  let obs2 = WasmPluginObserver::new();
+  let comp2 = loader.load_file(&wasm_path, ComponentOptions::new().with_manifest(WasmPluginManifest::new("dx-file")).with_observer(obs2.clone())).await.unwrap();
+  let f2 = ctx.components().use_component_with(comp2, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(f2.settle().await, FiberSnapshot::Active);
+  let h2 = obs2.latest_handle().unwrap();
+  assert_eq!(h2.call_service_bytes("svc", "echo", b"from-file").await.unwrap(), b"from-file");
+  f1.dispose().await.unwrap();
+  f2.dispose().await.unwrap();
+
+  // 2. FileKvBackend borrowed-record serialization across set, CAS, increment, set_many, delete_many, and compaction.
+  #[cfg(feature = "bridges")]
+  {
+    use cordis_package_wasm::bridges::{FileKvBackend, KvBackend};
+    use cordis_package_wasm::wire::services::kv::{KvCasResult, KvSetEntry};
+
+    let kv_dir = TempDir::new("file-kv-borrowed");
+    {
+      let fb = FileKvBackend::open(kv_dir.path()).unwrap().with_compact_threshold(4);
+      fb.set("s".into(), "k1".into(), b"v1".to_vec(), None).await.unwrap();
+      let v1 = fb.get_versioned("s".into(), "k1".into()).await.unwrap().unwrap().version;
+      let cas = fb.compare_and_swap("s".into(), "k1".into(), Some(v1), b"v1-cas".to_vec(), None).await.unwrap();
+      assert!(matches!(cas, KvCasResult::Swapped { .. }));
+      assert_eq!(fb.increment("s".into(), "cnt".into(), 5, None).await.unwrap(), 5);
+      fb.set_many(
+        "s".into(),
+        vec![
+          KvSetEntry { key: "m1".into(), value: b"a".to_vec(), ttl_ms: None },
+          KvSetEntry { key: "m2".into(), value: b"b".to_vec(), ttl_ms: None },
+          KvSetEntry { key: "m1".into(), value: b"a2".to_vec(), ttl_ms: None },
+        ],
+        None,
+      )
+      .await
+      .unwrap();
+      assert_eq!(fb.delete_many("s".into(), vec!["m2".into()]).await.unwrap(), 1);
+    }
+    let reopened = FileKvBackend::open(kv_dir.path()).unwrap();
+    assert_eq!(reopened.get("s".into(), "k1".into()).await.unwrap().as_deref(), Some(b"v1-cas".as_slice()));
+    assert_eq!(reopened.get("s".into(), "cnt".into()).await.unwrap().as_deref(), Some(b"5".as_slice()));
+    assert_eq!(reopened.get("s".into(), "m1".into()).await.unwrap().as_deref(), Some(b"a2".as_slice()));
+    assert_eq!(reopened.get("s".into(), "m2".into()).await.unwrap(), None);
+  }
+}

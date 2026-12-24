@@ -427,11 +427,15 @@ pub mod limits {
   }
   impl WasmResourceProfile {
     pub fn parse(raw: &str) -> Option<Self> {
-      match raw.trim().to_ascii_lowercase().as_str() {
-        "minimal" => Some(Self::Minimal),
-        "standard" => Some(Self::Standard),
-        "polyglot" => Some(Self::Polyglot),
-        _ => None,
+      let trimmed = raw.trim();
+      if trimmed.eq_ignore_ascii_case("minimal") {
+        Some(Self::Minimal)
+      } else if trimmed.eq_ignore_ascii_case("standard") {
+        Some(Self::Standard)
+      } else if trimmed.eq_ignore_ascii_case("polyglot") {
+        Some(Self::Polyglot)
+      } else {
+        None
       }
     }
     pub const fn as_str(self) -> &'static str {

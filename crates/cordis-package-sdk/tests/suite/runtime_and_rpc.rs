@@ -999,3 +999,142 @@ fn http_router_streaming_on_close_reentrancy_and_inbound_duplex() {
   assert!(HttpRouter::unregister_route_with(1, |id| Ok(id == 1)).unwrap() && w_in.upgrade().is_none());
   assert!(HttpRouter::unregister_route_with(2, |id| Ok(id == 2)).unwrap() && w_dup.upgrade().is_none());
 }
+
+#[test]
+fn dx_helpers_plugin_macros_responses_timers_kv_and_http() {
+  use cordis_package_sdk::services::http::{HttpRequest, HttpResponse};
+  use cordis_package_sdk::services::kv::{KvIncrementRequest, KvIncrementResponse};
+  use cordis_package_sdk::services::timer::{ScheduleTimerRequest, ScheduleTimerResponse};
+
+  let _guard = ResetGuard::new();
+
+  // 1. Concise `plugin!` macro forms: zero-config and custom dispose hook.
+  mod zero_cfg_plugin {
+    use super::*;
+    pub static APPLIED: AtomicUsize = AtomicUsize::new(0);
+    plugin!(|| {
+      APPLIED.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    });
+    pub fn run() {
+      cordis_package_sdk::__apply_trait_plugin::<__CordisFnPlugin>(&[]).unwrap();
+    }
+  }
+  zero_cfg_plugin::run();
+  assert_eq!(zero_cfg_plugin::APPLIED.load(Ordering::SeqCst), 1);
+
+  mod dispose_plugin {
+    use super::*;
+    pub static ORDER: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    plugin!(
+      PluginConfig,
+      |cfg| {
+        assert_eq!(cfg.greeting, "hi");
+        on_dispose(|| ORDER.lock().unwrap().push("registered-disposer"));
+        Ok(())
+      },
+      || {
+        ORDER.lock().unwrap().push("custom-dispose");
+      }
+    );
+    pub fn run_and_dispose() {
+      let bytes = encode(&PluginConfig { greeting: "hi".into() }).unwrap();
+      cordis_package_sdk::__apply_trait_plugin::<__CordisFnPlugin>(&bytes).unwrap();
+      <__CordisFnPlugin as CordisPlugin>::dispose();
+    }
+  }
+  dispose_plugin::run_and_dispose();
+  assert_eq!(*dispose_plugin::ORDER.lock().unwrap(), vec!["custom-dispose", "registered-disposer"]);
+
+  // 2. HttpResponseEnvelope DX constructors.
+  let html = HttpResponseEnvelope::html("<h1>hi</h1>");
+  assert_eq!((html.status, html.headers.as_slice(), html.body.as_slice()), (200, &[("content-type".to_string(), "text/html;charset=UTF-8".to_string())][..], b"<h1>hi</h1>".as_slice()));
+  let redir = HttpResponseEnvelope::redirect(302, "/login");
+  assert_eq!((redir.status, redir.headers.as_slice(), redir.body.is_empty()), (302, &[("location".to_string(), "/login".to_string())][..], true));
+  let pc = HttpResponseEnvelope::postcard(201, &42u32).unwrap();
+  assert_eq!((pc.status, decode::<u32>(&pc.body).unwrap()), (201, 42));
+  #[cfg(feature = "json")]
+  {
+    let js = HttpResponseEnvelope::json(202, &PluginConfig { greeting: "ok".into() }).unwrap();
+    assert_eq!(js.status, 202);
+    assert_eq!(js.headers.as_slice(), &[("content-type".to_string(), "application/json".to_string())][..]);
+    assert_eq!(serde_json::from_slice::<PluginConfig>(&js.body).unwrap().greeting, "ok");
+  }
+
+  // 3. rpc::timer::{after, every, after_typed, every_typed} wire compatibility.
+  let seen_timers = Arc::new(Mutex::new(Vec::<ScheduleTimerRequest>::new()));
+  let seen_timers_c = Arc::clone(&seen_timers);
+  let timer_res = with_host_call_handler(
+    move |svc, method, payload| {
+      assert_eq!((svc, method), (SERVICE_TIMER, "schedule"));
+      let req: ScheduleTimerRequest = decode(payload).unwrap();
+      let mut g = seen_timers_c.lock().unwrap();
+      g.push(req);
+      encode(&ScheduleTimerResponse { timer_id: g.len() as u64 }).map_err(|e| e.to_string())
+    },
+    || -> Result<Vec<u64>, String> {
+      Ok(vec![
+        rpc::timer::after(50, "t.one", b"raw")?,
+        rpc::timer::every(100, "t.rep", b"tick")?,
+        rpc::timer::after_typed(75, "t.typed", &99u32)?,
+        rpc::timer::every_typed(200, "t.typed_rep", &"pulse")?,
+      ])
+    },
+  )
+  .unwrap();
+  assert_eq!(timer_res, vec![1, 2, 3, 4]);
+  let timers = seen_timers.lock().unwrap();
+  assert_eq!((timers[0].delay_ms, timers[0].event_name.as_str(), timers[0].payload.as_slice(), timers[0].repeat), (50, "t.one", b"raw".as_slice(), false));
+  assert_eq!((timers[1].delay_ms, timers[1].event_name.as_str(), timers[1].payload.as_slice(), timers[1].repeat), (100, "t.rep", b"tick".as_slice(), true));
+  assert_eq!((timers[2].delay_ms, decode::<u32>(&timers[2].payload).unwrap(), timers[2].repeat), (75, 99, false));
+  assert_eq!((timers[3].delay_ms, decode::<String>(&timers[3].payload).unwrap().as_str(), timers[3].repeat), (200, "pulse", true));
+
+  // 4. KvStore::{get_or_default_postcard, incr, decr}.
+  let store = RootKvStore::open("metrics");
+  let kv_out = with_host_call_handler(
+    |svc, method, payload| {
+      assert_eq!(svc, SERVICE_KV);
+      match method {
+        "get" => {
+          let req: KvGetRequest = decode(payload).unwrap();
+          let value = if req.key == "present" { Some(encode(&77u32).unwrap()) } else { None };
+          encode(&KvGetResponse { value }).map_err(|e| e.to_string())
+        }
+        "increment" => {
+          let req: KvIncrementRequest = decode(payload).unwrap();
+          encode(&KvIncrementResponse { value: 10 + req.delta }).map_err(|e| e.to_string())
+        }
+        other => Err(format!("unexpected kv method {other}")),
+      }
+    },
+    || -> Result<(u32, u32, i64, i64), String> { Ok((store.get_or_default_postcard::<u32>("missing")?, store.get_or_default_postcard::<u32>("present")?, store.incr("hits")?, store.decr("hits")?)) },
+  )
+  .unwrap();
+  assert_eq!(kv_out, (0, 77, 11, 9));
+
+  // 5. rpc::http::{get_text, get_postcard, delete, post_bytes(&[u8])}.
+  let http_out = with_host_call_handler(
+    |svc, method, payload| {
+      assert_eq!((svc, method), (SERVICE_HTTP, "request"));
+      let req: HttpRequest = decode(payload).unwrap();
+      let body = match (req.method.as_str(), req.url.as_str()) {
+        ("GET", "https://example.test/txt") => b"hello-text".to_vec(),
+        ("GET", "https://example.test/pc") => encode(&123u32).unwrap(),
+        ("DELETE", "https://example.test/item/1") => b"deleted".to_vec(),
+        ("POST", "https://example.test/raw") => req.body,
+        _ => return Err("unexpected request".into()),
+      };
+      encode(&HttpResponse { status: 200, headers: Vec::new(), body }).map_err(|e| e.to_string())
+    },
+    || -> Result<(String, u32, Vec<u8>, Vec<u8>), String> {
+      Ok((
+        rpc::http::get_text("https://example.test/txt")?,
+        rpc::http::get_postcard::<u32>("https://example.test/pc")?,
+        rpc::http::delete("https://example.test/item/1")?.body,
+        rpc::http::post_bytes("https://example.test/raw", b"zero-alloc-slice")?.body,
+      ))
+    },
+  )
+  .unwrap();
+  assert_eq!(http_out, ("hello-text".into(), 123, b"deleted".to_vec(), b"zero-alloc-slice".to_vec()));
+}
