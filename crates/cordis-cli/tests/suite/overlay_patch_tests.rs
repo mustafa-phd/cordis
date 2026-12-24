@@ -1,4 +1,5 @@
 use cordis_cli::runtime::include::{ConfigValue, PatchOptions, apply_patches, overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths, validate_mode_name};
+use std::collections::HashMap;
 
 fn obj(entries: impl IntoIterator<Item = (&'static str, ConfigValue)>) -> ConfigValue {
   ConfigValue::object(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>())
@@ -51,7 +52,7 @@ fn applies_overlay_layers_and_patches() {
   assert_eq!(patched.data[2].get("id"), Some(&ConfigValue::String("c".into())));
 
   // Programmatic patch overrides "c"
-  let updated = apply_patches(&patched.data, &[PatchOptions { id: Some("c".into()), insert: None, name: None, overrides: vec![("disabled".into(), ConfigValue::Bool(true))] }]);
+  let updated = apply_patches(&patched.data, &[PatchOptions { id: Some("c".into()), insert: None, name: None, overrides: HashMap::from([("disabled".into(), ConfigValue::Bool(true))]) }]);
   assert_eq!(updated.data.len(), 3);
   assert_eq!(updated.data[2].get("disabled"), Some(&ConfigValue::Bool(true)));
 }
@@ -70,27 +71,27 @@ fn insert_patch_validates_target_group_name_and_kind() {
   let new_member = obj([("id", ConfigValue::String("m2".into())), ("name", ConfigValue::String("leaf".into()))]);
 
   // 1. Mismatched `name` emits mismatch warning and does not mutate group members.
-  let mismatch = apply_patches(&base, &[PatchOptions { id: Some("g1".into()), name: Some("other-group".into()), insert: Some(vec![new_member.clone()]), overrides: Vec::new() }]);
+  let mismatch = apply_patches(&base, &[PatchOptions { id: Some("g1".into()), name: Some("other-group".into()), insert: Some(vec![new_member.clone()]), overrides: HashMap::new() }]);
   assert_eq!(mismatch.warnings.len(), 1);
   assert!(mismatch.warnings[0].format.contains("patch name mismatch for %C: expected %C"), "unexpected warning: {:?}", mismatch.warnings[0]);
   assert_eq!(cordis_cli::runtime::include::group_members(&mismatch.data[0]).map(<[_]>::len), Some(1), "mismatched insert patch must not mutate group members");
 
   // 2. Matching `name` inserts cleanly with no warnings.
-  let matched = apply_patches(&base, &[PatchOptions { id: Some("g1".into()), name: Some("@cordisjs/group".into()), insert: Some(vec![new_member.clone()]), overrides: Vec::new() }]);
+  let matched = apply_patches(&base, &[PatchOptions { id: Some("g1".into()), name: Some("@cordisjs/group".into()), insert: Some(vec![new_member.clone()]), overrides: HashMap::new() }]);
   assert!(matched.warnings.is_empty(), "warnings: {:?}", matched.warnings);
   assert_eq!(cordis_cli::runtime::include::group_members(&matched.data[0]).map(<[_]>::len), Some(2));
 
   // 3. `name: None` continues to insert cleanly.
-  let unnamed = apply_patches(&base, &[PatchOptions { id: Some("g1".into()), name: None, insert: Some(vec![new_member.clone()]), overrides: Vec::new() }]);
+  let unnamed = apply_patches(&base, &[PatchOptions { id: Some("g1".into()), name: None, insert: Some(vec![new_member.clone()]), overrides: HashMap::new() }]);
   assert!(unnamed.warnings.is_empty(), "warnings: {:?}", unnamed.warnings);
   assert_eq!(cordis_cli::runtime::include::group_members(&unnamed.data[0]).map(<[_]>::len), Some(2));
 
   // 4. Missing target vs. non-group target emit distinct warnings without mutating.
-  let missing = apply_patches(&base, &[PatchOptions { id: Some("missing".into()), name: Some("@cordisjs/group".into()), insert: Some(vec![new_member.clone()]), overrides: Vec::new() }]);
+  let missing = apply_patches(&base, &[PatchOptions { id: Some("missing".into()), name: Some("@cordisjs/group".into()), insert: Some(vec![new_member.clone()]), overrides: HashMap::new() }]);
   assert_eq!(missing.warnings.len(), 1);
   assert!(missing.warnings[0].format.contains("not found"), "unexpected warning: {:?}", missing.warnings[0]);
 
-  let non_group = apply_patches(&base, &[PatchOptions { id: Some("s1".into()), name: Some("service".into()), insert: Some(vec![new_member]), overrides: Vec::new() }]);
+  let non_group = apply_patches(&base, &[PatchOptions { id: Some("s1".into()), name: Some("service".into()), insert: Some(vec![new_member]), overrides: HashMap::new() }]);
   assert_eq!(non_group.warnings.len(), 1);
   assert!(non_group.warnings[0].format.contains("not a group"), "unexpected warning: {:?}", non_group.warnings[0]);
   assert_eq!(non_group.data, base);
@@ -124,7 +125,7 @@ fn apply_patches_handles_large_indexed_trees_nested_inserts_and_chained_override
     id: Some("grp-nested".into()),
     name: Some("@cordisjs/group".into()),
     insert: Some(vec![obj([("id", ConfigValue::String("deep-inserted".into())), ("name", ConfigValue::String("leaf".into()))])]),
-    overrides: Vec::new(),
+    overrides: HashMap::new(),
   });
   let mut patch_inserted = PatchOptions { id: Some("deep-inserted".into()), name: Some("leaf".into()), ..PatchOptions::default() };
   patch_inserted.set_override("disabled".into(), ConfigValue::Bool(true));
@@ -133,7 +134,7 @@ fn apply_patches_handles_large_indexed_trees_nested_inserts_and_chained_override
     id: None,
     name: None,
     insert: Some(vec![obj([("id", ConfigValue::String("top-inserted".into())), ("name", ConfigValue::String("extra".into()))])]),
-    overrides: Vec::new(),
+    overrides: HashMap::new(),
   });
   let mut patch_top = PatchOptions { id: Some("top-inserted".into()), ..PatchOptions::default() };
   patch_top.set_override("disabled".into(), ConfigValue::Bool(false));
@@ -180,5 +181,69 @@ fn apply_patches_handles_non_structural_config_and_structural_id_group_updates()
   assert_eq!(res.data[0].get("config").and_then(|c| c.get("port")), Some(&ConfigValue::Int(9001)));
   let members = cordis_cli::runtime::include::group_members(&res.data[1]).expect("group members");
   assert_eq!(members[0].get("id"), Some(&ConfigValue::String("m1-renamed".into())));
+  assert_eq!(members[0].get("disabled"), Some(&ConfigValue::Bool(true)));
+}
+
+#[test]
+fn stress_incremental_id_index_and_o1_set_override() {
+  const N: usize = 5_000;
+  let mut base: Vec<ConfigValue> =
+    (0..N).map(|i| obj([("id", ConfigValue::String(format!("svc-{i}"))), ("name", ConfigValue::String("demo".into())), ("config", obj([("port", ConfigValue::Int(i as i64))]))])).collect();
+  base.push(obj([
+    ("id", ConfigValue::String("grp-swap".into())),
+    ("name", ConfigValue::String("@cordisjs/group".into())),
+    (
+      "config",
+      ConfigValue::Array(vec![
+        obj([("id", ConfigValue::String("old-child-0".into())), ("name", ConfigValue::String("leaf".into()))]),
+        obj([("id", ConfigValue::String("old-child-1".into())), ("name", ConfigValue::String("leaf".into()))]),
+      ]),
+    ),
+  ]));
+
+  // O(1) set_override stress: 10,000 repeated overwrites on a single PatchOptions stays deduplicated in HashMap.
+  let mut multi = PatchOptions { id: Some("svc-0".into()), ..PatchOptions::default() };
+  for k in 0..10_000i64 {
+    multi.set_override("config".into(), obj([("port", ConfigValue::Int(k))]));
+  }
+  assert_eq!(multi.overrides.len(), 1);
+
+  let mut patches = vec![multi];
+  // Rename 2,000 entries and immediately patch each renamed ID — would be O(N * 2,000) with full-tree reindex.
+  for i in 1..=2_000 {
+    let mut rename = PatchOptions { id: Some(format!("svc-{i}")), ..PatchOptions::default() };
+    rename.set_override("id".into(), ConfigValue::String(format!("renamed-{i}")));
+    patches.push(rename);
+
+    let mut follow = PatchOptions { id: Some(format!("renamed-{i}")), ..PatchOptions::default() };
+    follow.set_override("disabled".into(), ConfigValue::Bool(true));
+    patches.push(follow);
+  }
+
+  // Replace group subtree config incrementally, verify old child IDs are evicted and new child IDs are indexed.
+  let mut swap_grp = PatchOptions { id: Some("grp-swap".into()), ..PatchOptions::default() };
+  swap_grp.set_override("config".into(), ConfigValue::Array(vec![obj([("id", ConfigValue::String("new-child-0".into())), ("name", ConfigValue::String("leaf".into()))])]));
+  patches.push(swap_grp);
+
+  let mut patch_new_child = PatchOptions { id: Some("new-child-0".into()), ..PatchOptions::default() };
+  patch_new_child.set_override("disabled".into(), ConfigValue::Bool(true));
+  patches.push(patch_new_child);
+
+  let mut patch_evicted = PatchOptions { id: Some("old-child-0".into()), ..PatchOptions::default() };
+  patch_evicted.set_override("disabled".into(), ConfigValue::Bool(true));
+  patches.push(patch_evicted);
+
+  let res = apply_patches(&base, &patches);
+  // Only the evicted old-child-0 patch should warn.
+  assert_eq!(res.warnings.len(), 1, "expected only evicted child warning, got: {:?}", res.warnings);
+  assert!(res.warnings[0].args.iter().any(|a| a == "old-child-0"));
+  assert_eq!(res.data[0].get("config").and_then(|c| c.get("port")), Some(&ConfigValue::Int(9_999)));
+  for (i, item) in res.data.iter().enumerate().take(2_001).skip(1) {
+    assert_eq!(item.get("id"), Some(&ConfigValue::String(format!("renamed-{i}"))));
+    assert_eq!(item.get("disabled"), Some(&ConfigValue::Bool(true)));
+  }
+  let members = cordis_cli::runtime::include::group_members(&res.data[N]).expect("grp-swap members");
+  assert_eq!(members.len(), 1);
+  assert_eq!(members[0].get("id"), Some(&ConfigValue::String("new-child-0".into())));
   assert_eq!(members[0].get("disabled"), Some(&ConfigValue::Bool(true)));
 }

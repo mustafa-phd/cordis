@@ -2440,3 +2440,117 @@ pub mod watcher {
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
 pub use imp::LocalFs;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod confine {
+  use std::path::{Component, Path, PathBuf};
+
+  #[derive(Debug)]
+  pub enum ConfineError {
+    BaseIo(std::io::Error),
+    TargetIo(std::io::Error),
+    Escapes,
+  }
+
+  /// Returns `true` if `path` is absolute or contains parent/root/prefix traversal components.
+  pub fn has_traversal_or_abs(path: &Path) -> bool {
+    path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+  }
+
+  /// Canonicalizes `target` and verifies it stays confined within an already-canonicalized `canon_base`.
+  pub fn canonicalize_under_canon_root(canon_base: &Path, target: &Path, allow_equal: bool) -> Result<PathBuf, ConfineError> {
+    let canon_target = std::fs::canonicalize(target).map_err(ConfineError::TargetIo)?;
+    if !canon_target.starts_with(canon_base) || (!allow_equal && canon_target == canon_base) {
+      return Err(ConfineError::Escapes);
+    }
+    Ok(canon_target)
+  }
+
+  /// Canonicalizes both `base` and `target` and verifies `target` stays confined within `base`.
+  pub fn canonicalize_confined(base: &Path, target: &Path, allow_equal: bool) -> Result<PathBuf, ConfineError> {
+    let canon_base = std::fs::canonicalize(base).map_err(ConfineError::BaseIo)?;
+    canonicalize_under_canon_root(&canon_base, target, allow_equal)
+  }
+
+  pub fn non_empty_parent(path: &Path) -> Option<&Path> {
+    path.parent().filter(|d| !d.as_os_str().is_empty())
+  }
+
+  pub fn parent_dir_or_dot(path: &Path) -> &Path {
+    non_empty_parent(path).unwrap_or_else(|| Path::new("."))
+  }
+
+  pub fn resolve_relative_path(base: &Path, path: impl AsRef<Path>) -> PathBuf {
+    let p = path.as_ref();
+    if p.is_absolute() { p.to_path_buf() } else { base.join(p) }
+  }
+
+  pub fn ensure_parent(p: &Path) -> Result<(), String> {
+    if let Some(d) = non_empty_parent(p) {
+      std::fs::create_dir_all(d).map_err(|e| format!("create dir: {e}"))?;
+    }
+    Ok(())
+  }
+
+  fn ensure_regular_file(meta: &std::fs::Metadata, display_path: &Path) -> std::io::Result<()> {
+    if meta.is_file() { Ok(()) } else { Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{}: not a regular file", display_path.display()))) }
+  }
+
+  fn ensure_within_limit(len: usize, max_bytes: usize, display_path: &Path) -> std::io::Result<()> {
+    if len <= max_bytes { Ok(()) } else { Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: file exceeds maximum allowed size of {max_bytes} bytes", display_path.display()))) }
+  }
+
+  pub fn read_bounded_bytes_display(target: &Path, display_path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    ensure_regular_file(&std::fs::metadata(target)?, display_path)?;
+    let file = std::fs::File::open(target)?;
+    ensure_regular_file(&file.metadata()?, display_path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1) as u64).read_to_end(&mut buf)?;
+    ensure_within_limit(buf.len(), max_bytes, display_path)?;
+    Ok(buf)
+  }
+
+  pub fn read_bounded_bytes(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    read_bounded_bytes_display(path, path, max_bytes)
+  }
+
+  pub fn read_bounded_string_display(target: &Path, display_path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let buf = read_bounded_bytes_display(target, display_path, max_bytes)?;
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {e}", display_path.display())))
+  }
+
+  pub fn read_bounded_string(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    read_bounded_string_display(path, path, max_bytes)
+  }
+
+  pub fn read_bounded_bytes_nofollow(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = super::safe_open::open_file_nofollow(path, super::safe_open::SafeOpenOptions::read_only())?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1) as u64).read_to_end(&mut buf)?;
+    ensure_within_limit(buf.len(), max_bytes, path)?;
+    Ok(buf)
+  }
+
+  pub fn read_bounded_string_nofollow(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let buf = read_bounded_bytes_nofollow(path, max_bytes)?;
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))
+  }
+
+  pub async fn read_bounded_bytes_async(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    ensure_regular_file(&tokio::fs::metadata(path).await?, path)?;
+    let file = tokio::fs::File::open(path).await?;
+    ensure_regular_file(&file.metadata().await?, path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1) as u64).read_to_end(&mut buf).await?;
+    ensure_within_limit(buf.len(), max_bytes, path)?;
+    Ok(buf)
+  }
+
+  pub async fn read_bounded_string_async(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let buf = read_bounded_bytes_async(path, max_bytes).await?;
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))
+  }
+}

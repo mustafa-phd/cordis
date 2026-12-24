@@ -1,4 +1,4 @@
-use cordis_cli::runtime::include::{ConfigValue, MAX_EVAL_DEPTH, MAX_EVAL_NODES, dump_yaml, parse_yaml, resolve_core_scalar};
+use cordis_cli::runtime::include::{ConfigValue, MAX_EVAL_DEPTH, MAX_EVAL_NODES, parse_yaml, resolve_core_scalar};
 
 fn obj(entries: impl IntoIterator<Item = (&'static str, ConfigValue)>) -> ConfigValue {
   ConfigValue::object(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>())
@@ -114,15 +114,10 @@ fn round_trips_yaml_json_and_postcard() {
     ("config", obj([("port", ConfigValue::Int(5140)), ("enabled", ConfigValue::Bool(true)), ("note", ConfigValue::String("a: b".into()))])),
   ])];
 
-  let dumped = dump_yaml(&ConfigValue::Array(items.clone())).expect("dump yaml");
-  let reparsed = parse_yaml(&dumped);
+  let yaml_text = "- id: p1\n  name: demo\n  config:\n    port: 5140\n    enabled: true\n    note: \"a: b\"\n";
+  let reparsed = parse_yaml(yaml_text);
   assert!(reparsed.errors.is_empty(), "errors: {:?}", reparsed.errors);
   assert_eq!(reparsed.value, ConfigValue::Array(items.clone()));
-
-  let single_yaml = dump_yaml(&items[0]).expect("dump single yaml");
-  let single_parsed = parse_yaml(&single_yaml);
-  assert!(single_parsed.errors.is_empty(), "errors: {:?}", single_parsed.errors);
-  assert_eq!(single_parsed.value, items[0]);
 
   let bytes = postcard::to_allocvec(&items).expect("postcard encode");
   let decoded: Vec<ConfigValue> = postcard::from_bytes(&bytes).expect("postcard decode");
@@ -130,26 +125,7 @@ fn round_trips_yaml_json_and_postcard() {
 }
 
 #[test]
-fn dump_yaml_rejects_excessive_nesting_depth() {
-  // Deeply nested arrays exceeding MAX_EVAL_DEPTH must return Err instead of overflowing the stack.
-  let mut deep_arr = ConfigValue::Int(1);
-  for _ in 0..=(MAX_EVAL_DEPTH + 4) {
-    deep_arr = ConfigValue::Array(vec![deep_arr]);
-  }
-  let err = dump_yaml(&deep_arr).expect_err("deep array must exceed dump depth limit");
-  assert!(err.message.contains("depth"), "expected depth error, got: {err}");
-
-  // Deeply nested objects exceeding MAX_EVAL_DEPTH must also return Err.
-  let mut deep_obj = ConfigValue::String("leaf".into());
-  for _ in 0..=(MAX_EVAL_DEPTH + 4) {
-    deep_obj = obj([("nested", deep_obj)]);
-  }
-  let err = dump_yaml(&deep_obj).expect_err("deep object must exceed dump depth limit");
-  assert!(err.message.contains("depth"), "expected depth error, got: {err}");
-}
-
-#[test]
-fn enforces_exact_depth_boundary_for_parse_and_dump() {
+fn enforces_exact_depth_boundary_for_parse() {
   // Depth MAX_EVAL_DEPTH (64 nested arrays around a scalar) must succeed.
   let mut at_limit_yaml = String::new();
   for _ in 0..MAX_EVAL_DEPTH {
@@ -167,17 +143,6 @@ fn enforces_exact_depth_boundary_for_parse_and_dump() {
   let err_doc = parse_yaml(&over_limit_yaml);
   assert!(!err_doc.errors.is_empty(), "depth == MAX_EVAL_DEPTH + 1 must fail");
   assert!(err_doc.errors[0].message.contains("depth"), "expected depth error, got: {:?}", err_doc.errors[0]);
-
-  // Same exact boundary for dump_yaml: MAX_EVAL_DEPTH succeeds, MAX_EVAL_DEPTH + 1 fails.
-  let mut at_limit_val = ConfigValue::Int(1);
-  for _ in 0..MAX_EVAL_DEPTH {
-    at_limit_val = ConfigValue::Array(vec![at_limit_val]);
-  }
-  assert!(dump_yaml(&at_limit_val).is_ok(), "dump_yaml at depth == MAX_EVAL_DEPTH ({MAX_EVAL_DEPTH}) should succeed");
-
-  let over_limit_val = ConfigValue::Array(vec![at_limit_val]);
-  let dump_err = dump_yaml(&over_limit_val).expect_err("dump_yaml at depth == MAX_EVAL_DEPTH + 1 must fail");
-  assert!(dump_err.message.contains("depth"), "expected depth error, got: {dump_err}");
 }
 
 #[test]

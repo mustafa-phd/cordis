@@ -9,14 +9,13 @@ repository.workspace = true
 
 [features]
 default = ["runtime", "std"]
-std = []
+std = ["cordis-package-wasm/std"]
 runtime = ["dep:wit-bindgen"]
 
 [dependencies]
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
 postcard = { workspace = true }
 serde = { workspace = true }
-serde_json = { version = "1", default-features = false, features = ["alloc"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wit-bindgen = { workspace = true, optional = true }

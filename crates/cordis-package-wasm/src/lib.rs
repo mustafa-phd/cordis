@@ -1,10 +1,12 @@
 //! Minimal Wasmtime Component Model byte-bus host runtime for Cordis (`cordis:plugin@1.0.0`).
 
 #![recursion_limit = "256"]
-#![cfg_attr(not(any(feature = "host", all(feature = "safe-open", not(target_arch = "wasm32")))), no_std)]
+#![cfg_attr(not(any(feature = "std", feature = "host", all(feature = "safe-open", not(target_arch = "wasm32")))), no_std)]
 
 extern crate alloc;
 
+#[cfg(all(feature = "bridges", not(target_arch = "wasm32")))]
+pub mod bridges;
 pub mod wire;
 #[cfg(not(feature = "host"))]
 pub use wire::HostLogLevel;
