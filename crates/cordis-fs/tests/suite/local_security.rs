@@ -177,6 +177,29 @@ async fn local_fifo_all_ops_reject_immediately_without_blocking() {
 }
 
 #[tokio::test]
+async fn local_fifo_copy_and_set_times_reject_immediately_without_blocking() {
+  let base = TempDir::new("fifo-copy-times");
+  let fifo_path = base.join("pipe.fifo");
+  assert!(Command::new("mkfifo").arg(&fifo_path).status().unwrap().success());
+  let reg_path = base.write("regular.txt", b"hello");
+  let dst_path = base.join("copied.txt");
+  let (fifo_url, reg_url, dst_url) = (file_url(&fifo_path), file_url(&reg_path), file_url(&dst_path));
+  let (local, ctx, dl) = (LocalFs::new(), OpContext::unconfined(), Duration::from_secs(2));
+  let (fs, _g) = make_confined_fs(base.path());
+  let times = cordis_fs::FileTimes { accessed_ms: Some(1_700_000_000_000), modified_ms: Some(1_700_000_000_000) };
+
+  // copy_sync: FIFO as source and as destination (unconfined & confined) must reject immediately without blocking
+  assert_err(tokio::time::timeout(dl, local.copy(fifo_url.clone(), dst_url.clone(), &ctx)).await.unwrap(), FsErrorCode::NotSupported);
+  assert_err(tokio::time::timeout(dl, local.copy(reg_url.clone(), fifo_url.clone(), &ctx)).await.unwrap(), FsErrorCode::NotSupported);
+  assert_err(tokio::time::timeout(dl, fs.copy(&fifo_url, &dst_url)).await.unwrap(), FsErrorCode::NotSupported);
+  assert_err(tokio::time::timeout(dl, fs.copy(&reg_url, &fifo_url)).await.unwrap(), FsErrorCode::NotSupported);
+
+  // set_times_sync: FIFO (unconfined & confined) must reject immediately without blocking
+  assert_err(tokio::time::timeout(dl, local.set_times(fifo_url.clone(), times, &ctx)).await.unwrap(), FsErrorCode::NotSupported);
+  assert_err(tokio::time::timeout(dl, fs.set_times(&fifo_url, times)).await.unwrap(), FsErrorCode::NotSupported);
+}
+
+#[tokio::test]
 async fn local_policy_single_file_and_overlapping_rules() {
   let base = TempDir::new("single-overlapping");
   let sandbox = base.path().to_path_buf();

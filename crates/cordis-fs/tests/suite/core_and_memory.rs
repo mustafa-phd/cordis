@@ -1280,7 +1280,7 @@ mod glob_walk {
   }
 
   fn check_matcher(pats: &[&str], yes: &[&str], no: &[&str]) {
-    let m = GlobMatcher::try_new(&sv(pats)).unwrap();
+    let m = GlobMatcher::try_new(pats).unwrap();
     for s in yes {
       assert!(m.is_match(s), "expected {pats:?} to match {s:?}");
     }
@@ -1660,7 +1660,7 @@ mod glob_walk {
       (&["**"], &[], None),
       (&["*.rs", "**/*.ts"], &[], None),
     ] {
-      let m = GlobMatcher::try_new(&sv(pats)).unwrap();
+      let m = GlobMatcher::try_new(pats).unwrap();
       assert_eq!(m.static_prefix_dirs(), exp_pre, "{pats:?}");
       assert_eq!(m.max_depth(), exp_depth, "{pats:?}");
     }
@@ -1676,7 +1676,7 @@ mod glob_walk {
       (&[r"a/b\"], &[], &["a"]),
       (&["pkg/*/file_?.rs", "docs/**/index.md", "dist/**"], &["pkg", "pkg/fs", "docs/deep/nested", "dist/sub"], &["pkg/fs/sub", "other"]),
     ] {
-      let m = GlobMatcher::try_new(&sv(pats)).unwrap();
+      let m = GlobMatcher::try_new(pats).unwrap();
       for d in yes {
         assert!(m.can_match_under(d), "expected can_match_under({d:?}) for {pats:?}");
       }
@@ -1728,7 +1728,7 @@ mod glob_walk {
   #[test]
   fn glob_matcher_bucketed_descent_trailing_slash_utf8_and_200_pattern_workload() {
     // 1. Anchored /** matching self and descendants without allocating on misses
-    let m_anc = GlobMatcher::try_new(&sv(&["src/**", "packages/core/**", "データ/**"])).unwrap();
+    let m_anc = GlobMatcher::try_new(["src/**", "packages/core/**", "データ/**"]).unwrap();
     assert!(m_anc.is_match("src") && m_anc.is_match("src/lib.rs") && m_anc.is_match("packages/core") && m_anc.is_match("packages/core/a/b.rs"));
     assert!(m_anc.is_match("データ") && m_anc.is_match("データ/日本語.txt"));
     assert!(!m_anc.is_match("src2") && !m_anc.is_match("src2/lib.rs") && !m_anc.is_match("packages/other/a.rs"));
@@ -1738,7 +1738,7 @@ mod glob_walk {
     assert!(!m_anc.can_match_under("src2") && !m_anc.can_match_under("packages/other") && !m_anc.can_match_under("other"));
 
     // 2. Brace-with-slash descent plans & adversarial brace-with-slash anti-DoS
-    let m_bs = GlobMatcher::try_new(&sv(&["{src/a,lib/b}/**/*.rs", "pkg/{x/y,z}/file.txt"])).unwrap();
+    let m_bs = GlobMatcher::try_new(["{src/a,lib/b}/**/*.rs", "pkg/{x/y,z}/file.txt"]).unwrap();
     assert!(m_bs.can_match_under("src") && m_bs.can_match_under("src/a") && m_bs.can_match_under("src/a/deep"));
     assert!(m_bs.can_match_under("lib") && m_bs.can_match_under("lib/b") && !m_bs.can_match_under("lib/a"));
     assert!(m_bs.can_match_under("pkg") && m_bs.can_match_under("pkg/x") && m_bs.can_match_under("pkg/x/y") && m_bs.can_match_under("pkg/z"));
@@ -1752,7 +1752,7 @@ mod glob_walk {
     assert!(t0.elapsed() < Duration::from_millis(250), "brace-with-slash compile+match took {:?}", t0.elapsed());
 
     // 3. UTF-8 anchored patterns
-    let m_utf8 = GlobMatcher::try_new(&sv(&["src/日本語/*.rs"])).unwrap();
+    let m_utf8 = GlobMatcher::try_new(["src/日本語/*.rs"]).unwrap();
     assert!(m_utf8.is_match("src/日本語/テスト.rs") && !m_utf8.is_match("src/日本語/sub/テスト.rs"));
     assert!(m_utf8.can_match_under("src") && m_utf8.can_match_under("src/日本語") && !m_utf8.can_match_under("src/英語"));
 
@@ -1784,17 +1784,17 @@ mod glob_walk {
     check_matcher(&["a{**/b.rs,c.rs}"], &["a/b.rs", "axyz/b.rs", "ac.rs"], &["ab.rs", "a/x/b.rs", "ax/y/b.rs"]);
 
     // Verify metadata helpers (static_prefix_dirs, max_depth, can_match_under) for globstar braces
-    let m1 = GlobMatcher::try_new(&sv(&["{**/foo.rs,bar.rs}"])).unwrap();
+    let m1 = GlobMatcher::try_new(["{**/foo.rs,bar.rs}"]).unwrap();
     assert!(m1.static_prefix_dirs().is_empty());
     assert_eq!(m1.max_depth(), None);
     assert!(m1.can_match_under("a") && m1.can_match_under("a/b/c"));
 
-    let m2 = GlobMatcher::try_new(&sv(&["src/{**/a.rs,b.rs}"])).unwrap();
+    let m2 = GlobMatcher::try_new(["src/{**/a.rs,b.rs}"]).unwrap();
     assert_eq!(m2.static_prefix_dirs(), ["src"]);
     assert_eq!(m2.max_depth(), None);
     assert!(m2.can_match_under("src") && m2.can_match_under("src/x/y") && !m2.can_match_under("other"));
 
-    let m3 = GlobMatcher::try_new(&sv(&["src/{**,b.rs}"])).unwrap();
+    let m3 = GlobMatcher::try_new(["src/{**,b.rs}"]).unwrap();
     assert_eq!(m3.static_prefix_dirs(), ["src"]);
     assert_eq!(m3.max_depth(), None);
     assert!(m3.can_match_under("src") && m3.can_match_under("src/x/y") && !m3.can_match_under("other"));
@@ -2052,10 +2052,10 @@ mod glob_walk {
       assert_eq!(entries.iter().find(|e| e.relative_path == "src/lib.rs").unwrap().url.as_str(), "mem:///src/lib.rs");
 
       let opts = WalkOptions { exclude: vec![".git".into(), "target".into()], ..WalkOptions::default() };
-      assert_eq!(walk_paths(fs.glob_with("mem:///", &["**/*.rs".into()], opts)).await, vec!["src/lib.rs", "src/nested/mod.rs"]);
-      assert!(collect_walk(fs.glob("mem:///", &[])).await.is_empty());
+      assert_eq!(walk_paths(fs.glob_with("mem:///", ["**/*.rs"], opts)).await, vec!["src/lib.rs", "src/nested/mod.rs"]);
+      assert!(collect_walk(fs.glob("mem:///", [""; 0])).await.is_empty());
 
-      let mut bad = fs.glob("mem:///", &["{a,{b,{c,{d,{e,{f,{g,{h,{i,{j,{k,{l,{m,{n,{o,{p,{q}}}}}}}}}}}}}}}}}".into()]);
+      let mut bad = fs.glob("mem:///", ["{a,{b,{c,{d,{e,{f,{g,{h,{i,{j,{k,{l,{m,{n,{o,{p,{q}}}}}}}}}}}}}}}}}"]);
       assert_eq!(bad.next().await.unwrap().unwrap_err().code, FsErrorCode::InvalidPath);
     }
 
@@ -2078,7 +2078,7 @@ mod glob_walk {
       );
       assert!(collect_walk(fs.walk_with("mem:///", WalkOptions { max_entries: Some(0), ..WalkOptions::default() })).await.is_empty());
       assert_eq!(collect_walk(fs.walk_with("mem:///", WalkOptions { max_entries: Some(2), include_dirs: false, ..WalkOptions::default() })).await.len(), 2);
-      assert_eq!(walk_paths(fs.glob_with("mem:///", &["**/*.rs".into()], WalkOptions { max_entries: Some(1), exclude: vec!["target".into()], ..WalkOptions::default() })).await, vec!["src/lib.rs"]);
+      assert_eq!(walk_paths(fs.glob_with("mem:///", ["**/*.rs"], WalkOptions { max_entries: Some(1), exclude: vec!["target".into()], ..WalkOptions::default() })).await, vec!["src/lib.rs"]);
 
       lock(&calls).clear();
       let paths = walk_paths(fs.walk_with("mem:///", WalkOptions { exclude: vec![".git".into(), "target/**".into()], ..WalkOptions::default() })).await;
@@ -2104,7 +2104,7 @@ mod glob_walk {
       assert_eq!(restricted.walk("mem:///secret/").next().await.unwrap().unwrap_err().code, FsErrorCode::InterceptDenied);
       assert!(lock(&calls).is_empty());
 
-      assert_eq!(walk_paths(restricted.glob_with("mem:///public/", &["**/*.rs".into()], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await, vec!["sub/b.rs"]);
+      assert_eq!(walk_paths(restricted.glob_with("mem:///public/", ["**/*.rs"], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await, vec!["sub/b.rs"]);
       assert!(!lock(&calls).iter().any(|u| u.contains("/secret") || u.contains("/escape")));
     }
 
@@ -2161,7 +2161,7 @@ mod glob_walk {
         walk_paths(fs.walk_with(&root, WalkOptions { exclude: vec!["target".into()], include_dirs: false, ..WalkOptions::default() })).await,
         vec!["Cargo.toml", "src/main.rs", "src/deep/helper.rs"]
       );
-      assert_eq!(walk_paths(fs.glob_with(&root, &["**/*.rs".into()], WalkOptions { exclude: vec!["target".into()], ..WalkOptions::default() })).await, vec!["src/main.rs", "src/deep/helper.rs"]);
+      assert_eq!(walk_paths(fs.glob_with(&root, ["**/*.rs"], WalkOptions { exclude: vec!["target".into()], ..WalkOptions::default() })).await, vec!["src/main.rs", "src/deep/helper.rs"]);
 
       // >256 files exercises multi-batch streaming in LocalFs::readdir
       let bdir = crate::common::TempDir::new("walk-batched");
@@ -2169,7 +2169,7 @@ mod glob_walk {
         bdir.write(format!("pkg/sub/f_{i:03}.rs"), format!("// {i}"));
       }
       bdir.write("other/deep/skip.rs", "// skip");
-      let matched = collect_walk(fs.glob(bdir.url(""), &["pkg/sub/*.rs".into()])).await;
+      let matched = collect_walk(fs.glob(bdir.url(""), ["pkg/sub/*.rs"])).await;
       assert_eq!(matched.len(), 300);
       assert_eq!(matched.first().unwrap().relative_path, "pkg/sub/f_000.rs");
       assert_eq!(matched.last().unwrap().relative_path, "pkg/sub/f_299.rs");
@@ -2229,40 +2229,38 @@ mod glob_walk {
       let (prov, calls) = CountingProvider::new(mem_from_tree(tree));
       let _g = fs.mount("mem:", prov).unwrap();
 
-      let matched = collect_walk(fs.glob("mem:///", &["target_dir/sub_0/*.rs".into()])).await;
+      let matched = collect_walk(fs.glob("mem:///", ["target_dir/sub_0/*.rs"])).await;
       assert_eq!(matched.iter().map(|e| (e.relative_path.as_str(), e.depth)).collect::<Vec<_>>(), vec![("target_dir/sub_0/a.rs", 3), ("target_dir/sub_0/b.rs", 3)]);
       assert_eq!(lock(&calls).as_slice(), &["mem:///target_dir/sub_0/"]);
 
       for pat in ["missing/sub/*.rs", "README.md/*.rs"] {
         lock(&calls).clear();
-        assert!(collect_walk(fs.glob("mem:///", &[pat.into()])).await.is_empty() && lock(&calls).is_empty());
+        assert!(collect_walk(fs.glob("mem:///", [pat])).await.is_empty() && lock(&calls).is_empty());
       }
       for ex in ["target_dir", "target_dir/", "target_dir/sub_0/"] {
         lock(&calls).clear();
-        assert!(
-          collect_walk(fs.glob_with("mem:///", &["target_dir/sub_0/*.rs".into()], WalkOptions { exclude: vec![ex.into()], ..WalkOptions::default() })).await.is_empty() && lock(&calls).is_empty()
-        );
+        assert!(collect_walk(fs.glob_with("mem:///", ["target_dir/sub_0/*.rs"], WalkOptions { exclude: vec![ex.into()], ..WalkOptions::default() })).await.is_empty() && lock(&calls).is_empty());
       }
 
       lock(&calls).clear();
-      let wd = collect_walk(fs.glob_with("mem:///", &["target_dir/sub_0/**".into()], WalkOptions { include_dirs: true, max_depth: Some(2), ..WalkOptions::default() })).await;
+      let wd = collect_walk(fs.glob_with("mem:///", ["target_dir/sub_0/**"], WalkOptions { include_dirs: true, max_depth: Some(2), ..WalkOptions::default() })).await;
       assert_eq!(wd.iter().map(|e| (e.relative_path.as_str(), e.entry_type, e.depth)).collect::<Vec<_>>(), vec![("target_dir/sub_0", EntryType::Directory, 2)]);
       assert!(lock(&calls).is_empty());
       assert_eq!(
-        walk_paths(fs.glob_with("mem:///", &["target_dir/sub_0/**".into()], WalkOptions { include_dirs: false, ..WalkOptions::default() })).await,
+        walk_paths(fs.glob_with("mem:///", ["target_dir/sub_0/**"], WalkOptions { include_dirs: false, ..WalkOptions::default() })).await,
         vec!["target_dir/sub_0/a.rs", "target_dir/sub_0/b.rs", "target_dir/sub_0/note.txt", "target_dir/sub_0/deep/c.rs"]
       );
 
       lock(&calls).clear();
-      assert_eq!(walk_paths(fs.glob("mem:///", &["crates/*".into()])).await, vec!["crates/alpha", "crates/beta"]);
+      assert_eq!(walk_paths(fs.glob("mem:///", ["crates/*"])).await, vec!["crates/alpha", "crates/beta"]);
       assert_eq!(lock(&calls).as_slice(), &["mem:///crates/"]);
 
       lock(&calls).clear();
-      assert_eq!(walk_paths(fs.glob("mem:///", &["{src,lib}/**/*.rs".into()])).await, vec!["lib/mod.rs", "src/main.rs"]);
+      assert_eq!(walk_paths(fs.glob("mem:///", ["{src,lib}/**/*.rs"])).await, vec!["lib/mod.rs", "src/main.rs"]);
       assert_eq!(lock(&calls).as_slice(), &["mem:///", "mem:///lib/", "mem:///src/"]);
 
       lock(&calls).clear();
-      assert_eq!(walk_paths(fs.glob("mem:///", &["a/*/keep/*.rs".into()])).await, vec!["a/x/keep/ok.rs"]);
+      assert_eq!(walk_paths(fs.glob("mem:///", ["a/*/keep/*.rs"])).await, vec!["a/x/keep/ok.rs"]);
       assert_eq!(lock(&calls).as_slice(), &["mem:///a/", "mem:///a/x/", "mem:///a/x/keep/"]);
     }
 
@@ -2279,34 +2277,34 @@ mod glob_walk {
         fs.write_file(p, c).await.unwrap();
       }
 
-      assert_eq!(walk_paths(fs.glob_with("mem:///tree", &["**/*.rs".into()], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await, vec!["a/b/c/one.rs", "d/e/two.rs"]);
+      assert_eq!(walk_paths(fs.glob_with("mem:///tree", ["**/*.rs"], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await, vec!["a/b/c/one.rs", "d/e/two.rs"]);
       assert_eq!(lock(&rpc).as_slice(), &["mem:///tree/"]);
 
       lock(&rdc).clear();
       lock(&rpc).clear();
-      assert_eq!(walk_paths(fs.glob_with("mem:///tree", &["a/b/**/*.rs".into()], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await, vec!["a/b/c/one.rs"]);
+      assert_eq!(walk_paths(fs.glob_with("mem:///tree", ["a/b/**/*.rs"], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await, vec!["a/b/c/one.rs"]);
       assert_eq!(lock(&rpc).as_slice(), &["mem:///tree/a/b/"]);
       assert_eq!(lock(&rdc).as_slice(), &["mem:///tree/a/b/", "mem:///tree/a/b/c/"]);
 
       fs.symlink("..", "mem:///tree/a/b/back").await.unwrap();
       fs.symlink(".", "mem:///tree/a/b/c/self_loop").await.unwrap();
       lock(&rpc).clear();
-      assert_eq!(walk_paths(fs.glob_with("mem:///tree", &["a/b/**/*.rs".into()], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await, vec!["a/b/c/one.rs"]);
+      assert_eq!(walk_paths(fs.glob_with("mem:///tree", ["a/b/**/*.rs"], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await, vec!["a/b/c/one.rs"]);
       assert!(!lock(&rpc).iter().any(|u| u == "mem:///tree/a/b/c"));
 
       // Static prefix respects policy confinement and nofollow symlinks
       fs.symlink("../real_target", "mem:///public/sym_dir").await.unwrap();
       let restricted = fs.with_intercept(FsIntercept::allow("mem:///public/", FsPermissionSet::READ)).unwrap();
       lock(&rdc).clear();
-      assert_eq!(restricted.glob("mem:///real_target/", &["sub/*.rs".into()]).next().await.unwrap().unwrap_err().code, FsErrorCode::InterceptDenied);
+      assert_eq!(restricted.glob("mem:///real_target/", ["sub/*.rs"]).next().await.unwrap().unwrap_err().code, FsErrorCode::InterceptDenied);
       assert!(lock(&rdc).is_empty());
 
-      assert_eq!(walk_paths(restricted.glob("mem:///public/", &["ok/*.rs".into()])).await, vec!["ok/a.rs"]);
+      assert_eq!(walk_paths(restricted.glob("mem:///public/", ["ok/*.rs"])).await, vec!["ok/a.rs"]);
       assert_eq!(lock(&rdc).as_slice(), &["mem:///public/ok/"]);
 
       for (target_fs, follow) in [(&fs, false), (&restricted, true)] {
         lock(&rdc).clear();
-        assert!(collect_walk(target_fs.glob_with("mem:///public/", &["sym_dir/*.rs".into()], WalkOptions { follow_symlinks: follow, ..WalkOptions::default() })).await.is_empty());
+        assert!(collect_walk(target_fs.glob_with("mem:///public/", ["sym_dir/*.rs"], WalkOptions { follow_symlinks: follow, ..WalkOptions::default() })).await.is_empty());
         assert!(lock(&rdc).is_empty());
       }
     }
@@ -3467,5 +3465,144 @@ mod memory {
     assert!(!fs.exists("deep").await.unwrap());
     fs.remove_with("nonexistent", RemoveOptions { recursive: false, force: true }).await.unwrap();
     assert_err(fs.remove("nonexistent").await, FsErrorCode::NotFound);
+  }
+
+  #[tokio::test]
+  async fn watch_stream_ready_overflow_dispose_and_ownership() {
+    use cordis_fs::{WatchEvent, WatchEventKind, WatchOptions, Watcher};
+    use futures_util::StreamExt;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // 1. ready() resolves when emit_ready() fires, and immediately once already ready
+    let w = Arc::new(Watcher::new(u("memory:///watch/"), WatchOptions::default()));
+    let w_bg = Arc::clone(&w);
+    let ready_task = tokio::spawn(async move {
+      w_bg.ready().await;
+    });
+    tokio::task::yield_now().await;
+    assert!(!ready_task.is_finished());
+    w.emit_ready();
+    tokio::time::timeout(Duration::from_secs(2), ready_task).await.unwrap().unwrap();
+    // Already-ready future resolves immediately
+    tokio::time::timeout(Duration::from_secs(1), w.ready()).await.unwrap();
+
+    // 2. ready() also resolves cleanly if dispose() is called before emit_ready()
+    let w_closed = Arc::new(Watcher::new(u("memory:///closed/"), WatchOptions::default()));
+    let w_closed_bg = Arc::clone(&w_closed);
+    let closed_ready = tokio::spawn(async move {
+      w_closed_bg.ready().await;
+    });
+    tokio::task::yield_now().await;
+    w_closed.dispose();
+    tokio::time::timeout(Duration::from_secs(2), closed_ready).await.unwrap().unwrap();
+
+    // 3. Bounded WatchStream: ring-buffer overflow drops oldest and sets take_overflow()
+    let mut s = w.stream(2);
+    assert!(!s.take_overflow());
+    w.emit_event(WatchEvent { url: u("memory:///watch/a.txt"), kind: WatchEventKind::Create });
+    w.emit_event(WatchEvent { url: u("memory:///watch/b.txt"), kind: WatchEventKind::Modify });
+    w.emit_event(WatchEvent { url: u("memory:///watch/c.txt"), kind: WatchEventKind::Remove });
+    assert!(s.take_overflow());
+    assert!(!s.take_overflow());
+    let first = s.next().await.unwrap();
+    assert_eq!(first.url.as_str(), "memory:///watch/b.txt");
+    assert_eq!(first.kind, WatchEventKind::Modify);
+
+    // 4. dispose() drains buffered events before yielding None
+    w.dispose();
+    let second = s.next().await.unwrap();
+    assert_eq!(second.url.as_str(), "memory:///watch/c.txt");
+    assert_eq!(s.next().await, None);
+
+    // 5. Borrowed stream drop unsubscribes without disposing watcher; owned into_stream disposes on drop
+    let w2 = Arc::new(Watcher::new(u("memory:///own/"), WatchOptions::default()));
+    let borrowed = w2.stream(4);
+    drop(borrowed);
+    assert!(!w2.is_closed());
+    let owned = Arc::clone(&w2).into_stream(4);
+    assert!(!w2.is_closed());
+    drop(owned);
+    assert!(w2.is_closed());
+  }
+
+  #[tokio::test]
+  async fn path_input_from_path_and_pathbuf() {
+    use std::path::{Path, PathBuf};
+    let (fs, _) = mem_fs();
+    let rel = Path::new("dir/file.txt");
+    let rel_buf = PathBuf::from("dir/file2.txt");
+    fs.mkdir_all(Path::new("dir")).await.unwrap();
+    fs.write_file(rel, "via-path").await.unwrap();
+    fs.write_file(&rel_buf, "via-pathbuf-ref").await.unwrap();
+    assert_eq!(fs.read_text(rel).await.unwrap(), "via-path");
+    assert_eq!(fs.read_text(rel_buf).await.unwrap(), "via-pathbuf-ref");
+  }
+
+  #[tokio::test]
+  async fn generic_glob_inputs_slices_arrays_and_empty() {
+    use cordis_fs::{GlobMatcher, WalkEntry, WalkOptions};
+    use futures_util::TryStreamExt;
+    let (fs, _) = mem_fs();
+    fs.mkdir_all("src/sub").await.unwrap();
+    fs.write_file("src/a.rs", "a").await.unwrap();
+    fs.write_file("src/sub/b.rs", "b").await.unwrap();
+    fs.write_file("src/c.txt", "c").await.unwrap();
+
+    let m1 = GlobMatcher::new(["**/*.rs", "*.txt"]);
+    assert!(m1.is_match("src/a.rs"));
+    let slice_pat: &[&str] = &["**/*.rs"];
+    let m2 = GlobMatcher::try_new(slice_pat).unwrap();
+    assert!(m2.is_match("src/sub/b.rs"));
+
+    let from_array: Vec<String> = fs.glob("src", ["**/*.rs"]).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
+    assert_eq!(from_array, vec!["a.rs", "sub/b.rs"]);
+
+    let slice: &[&str] = &["*.txt"];
+    let from_slice: Vec<String> = fs.glob_with("src", slice, WalkOptions::default()).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
+    assert_eq!(from_slice, vec!["c.txt"]);
+
+    let empty: Vec<WalkEntry> = fs.glob("src", [""; 0]).try_collect::<Vec<_>>().await.unwrap();
+    assert!(empty.is_empty());
+  }
+
+  #[tokio::test]
+  async fn recursive_copy_with_same_mount_cross_mount_symlinks_and_self_rejection() {
+    use cordis_fs::CopyOptions;
+
+    let fs = Fs::with_base_url("mem1:///").unwrap();
+    let m1 = Arc::new(MemoryFs::new());
+    let m2 = Arc::new(MemoryFs::new());
+    fs.mount("mem1:", Arc::clone(&m1) as Arc<dyn FsProvider>).unwrap().detach();
+    fs.mount("mem2:", Arc::clone(&m2) as Arc<dyn FsProvider>).unwrap().detach();
+
+    fs.mkdir_all("src/nested").await.unwrap();
+    fs.write_file("src/root.txt", "hello").await.unwrap();
+    fs.write_file("src/nested/deep.txt", "world!").await.unwrap();
+    fs.symlink("root.txt", "src/link.txt").await.unwrap();
+
+    // Non-recursive copy of a directory still returns IsADirectory
+    assert_err(fs.copy("src", "dst_nonrec").await, FsErrorCode::IsADirectory);
+    assert_err(fs.copy_with("src", "dst_nonrec", CopyOptions { recursive: false }).await, FsErrorCode::IsADirectory);
+
+    // Same-mount recursive copy returns total bytes copied and preserves symlinks
+    let same_bytes = fs.copy_with("src", "dst_same", CopyOptions { recursive: true }).await.unwrap();
+    assert_eq!(same_bytes, 11);
+    assert_eq!(fs.read_text("dst_same/root.txt").await.unwrap(), "hello");
+    assert_eq!(fs.read_text("dst_same/nested/deep.txt").await.unwrap(), "world!");
+    assert_eq!(fs.read_link("dst_same/link.txt").await.unwrap(), "root.txt");
+
+    // Cross-mount recursive copy returns total bytes copied and preserves symlinks
+    let cross_bytes = fs.copy_with("mem1:///src", "mem2:///copied", CopyOptions { recursive: true }).await.unwrap();
+    assert_eq!(cross_bytes, 11);
+    assert_eq!(fs.read_text("mem2:///copied/root.txt").await.unwrap(), "hello");
+    assert_eq!(fs.read_text("mem2:///copied/nested/deep.txt").await.unwrap(), "world!");
+    assert_eq!(fs.read_link("mem2:///copied/link.txt").await.unwrap(), "root.txt");
+
+    // Reject copying a directory into itself or a descendant (including via symlink alias)
+    assert_err(fs.copy_with("src", "src", CopyOptions { recursive: true }).await, FsErrorCode::InvalidPath);
+    assert_err(fs.copy_with("src", "src/nested/sub", CopyOptions { recursive: true }).await, FsErrorCode::InvalidPath);
+    fs.symlink("src", "alias_to_src").await.unwrap();
+    assert_err(fs.copy_with("src", "alias_to_src/child", CopyOptions { recursive: true }).await, FsErrorCode::InvalidPath);
   }
 }

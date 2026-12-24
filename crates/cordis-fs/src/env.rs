@@ -596,7 +596,6 @@ pub mod parser {
     process_env: &'a BTreeMap<String, String>,
     raw: HashMap<&'a str, &'a str>,
     memo: HashMap<&'a str, String>,
-    scratch: HashMap<&'a str, std::rc::Rc<str>>,
     active: HashSet<&'a str>,
     remaining_steps: usize,
     total_remaining_steps: usize,
@@ -609,23 +608,17 @@ pub mod parser {
     fn value_cap(&self) -> usize {
       MAX_EXPANDED_VALUE_BYTES.min(self.remaining_bytes())
     }
+    fn charge_bytes(&mut self, len: usize) {
+      self.total_bytes = self.total_bytes.saturating_add(len).min(MAX_TOTAL_EXPANDED_BYTES);
+    }
     fn memoize(&mut self, key: &'a str, mut val: String) {
-      if self.memo.len() >= MAX_EXPANDED_ENTRIES {
-        return;
-      }
       let rem = self.remaining_bytes();
       if val.len() > rem {
         val.truncate(val.floor_char_boundary(rem));
       }
-      self.total_bytes = self.total_bytes.saturating_add(val.len());
-      self.memo.insert(key, val);
-    }
-    fn memoize_child(&mut self, key: &'a str, val: String) {
-      if self.memo.len() < MAX_EXPANDED_ENTRIES && self.remaining_bytes().saturating_sub(MAX_EXPANDED_VALUE_BYTES) >= val.len() {
-        self.total_bytes = self.total_bytes.saturating_add(val.len());
+      self.charge_bytes(val.len());
+      if self.memo.len() < MAX_EXPANDED_ENTRIES {
         self.memo.insert(key, val);
-      } else {
-        self.scratch.insert(key, std::rc::Rc::from(val));
       }
     }
   }
@@ -645,7 +638,6 @@ pub mod parser {
       process_env,
       raw,
       memo: HashMap::with_capacity(parsed.len().min(MAX_EXPANDED_ENTRIES)),
-      scratch: HashMap::new(),
       active: HashSet::new(),
       remaining_steps: MAX_EXPANSION_STEPS,
       total_remaining_steps: MAX_TOTAL_EXPANSION_STEPS,
@@ -664,7 +656,6 @@ pub mod parser {
         ctx.memoize(k, String::new());
         continue;
       }
-      ctx.scratch.clear();
       let val = ctx.raw[k];
       (ctx.remaining_steps, _) = (MAX_EXPANSION_STEPS.min(ctx.total_remaining_steps), ctx.active.insert(k));
       let (mut out, mut tainted) = (String::with_capacity(val.len().min(cap)), false);
@@ -731,9 +722,6 @@ pub mod parser {
     if let Some(val) = ctx.memo.get(name) {
       return Some(Cow::Owned(val.clone()));
     }
-    if let Some(val) = ctx.scratch.get(name) {
-      return Some(Cow::Owned(val.as_ref().to_owned()));
-    }
     if ctx.active.contains(name) {
       *tainted = true;
       return Some(Cow::Borrowed(""));
@@ -742,8 +730,8 @@ pub mod parser {
       return Some(Cow::Borrowed(val.as_str()));
     }
     let (&key_ref, &raw) = ctx.raw.get_key_value(name)?;
-    let cap = MAX_EXPANDED_VALUE_BYTES;
-    if depth + 1 >= MAX_EXPANSION_DEPTH || ctx.remaining_steps == 0 || ctx.total_remaining_steps == 0 {
+    let cap = ctx.value_cap();
+    if cap == 0 || depth + 1 >= MAX_EXPANSION_DEPTH || ctx.remaining_steps == 0 || ctx.total_remaining_steps == 0 {
       *tainted = true;
       return Some(Cow::Borrowed(""));
     }
@@ -755,8 +743,9 @@ pub mod parser {
     ctx.active.remove(key_ref);
     if child_tainted {
       *tainted = true;
+      ctx.charge_bytes(out.len());
     } else {
-      ctx.memoize_child(key_ref, out.clone());
+      ctx.memoize(key_ref, out.clone());
     }
     Some(Cow::Owned(out))
   }

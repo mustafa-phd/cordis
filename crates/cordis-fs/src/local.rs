@@ -229,17 +229,27 @@ pub mod safe_open {
     require_file_path(rel_path, true)?;
     open_leaf_from_anchor(anchor, &split_comps(rel_path)?.1, rel_path, opts)
   }
+  #[cfg(unix)]
+  fn map_symlink_err(e: io::Error, path: &Path) -> io::Error {
+    if e.raw_os_error() == Some(libc::ELOOP) { invalid(format!("symlink directory rejected: {}", path.display())) } else { e }
+  }
+  #[cfg(not(unix))]
+  fn map_symlink_err(e: io::Error, _path: &Path) -> io::Error {
+    e
+  }
   /// Opens a regular file rejecting a symlink at the leaf while permitting symlinked ancestors.
   pub fn open_file_leaf_nofollow(path: &Path, opts: SafeOpenOptions) -> io::Result<File> {
     require_file_path(path, false)?;
     let leaf = path.file_name().ok_or_else(|| invalid(format!("path {} has no file name", path.display())))?;
-    let dir = CapDir::open_ambient_dir(std::fs::canonicalize(parent_dir_or_dot(path))?, ambient_authority())?;
-    open_leaf_in_dir(&dir, leaf, opts)
+    open_leaf_in_dir(&CapDir::open_ambient_dir(parent_dir_or_dot(path), ambient_authority())?, leaf, opts)
   }
   /// Opens a directory rejecting a symlink at the leaf while permitting symlinked ancestors.
   pub fn open_dir_leaf_nofollow(path: &Path) -> io::Result<CapDir> {
+    if path.as_os_str().is_empty() {
+      return Err(invalid("directory path cannot be empty"));
+    }
     let Some(leaf) = path.file_name() else { return open_dir_nofollow(path) };
-    open_dir_nofollow(&std::fs::canonicalize(parent_dir_or_dot(path))?.join(leaf))
+    open_dir_step(&CapDir::open_ambient_dir(parent_dir_or_dot(path), ambient_authority())?, leaf)
   }
   /// Returns `true` if `err` indicates a symlink rejection or if any component of `rel` under `anchor` is a symlink.
   pub fn is_symlink_io_error(err: &io::Error, anchor: &CapDir, rel: &Path) -> bool {
@@ -263,25 +273,23 @@ pub mod safe_open {
       return Err(invalid("directory path cannot be empty"));
     }
     let normalized: PathBuf = path.components().collect();
-    match std::fs::symlink_metadata(&normalized) {
-      Ok(meta) => {
-        if meta.file_type().is_symlink() {
-          return Err(invalid(format!("symlink directory rejected: {}", path.display())));
+    if let Some(Component::Normal(leaf)) = normalized.components().next_back() {
+      match CapDir::open_ambient_dir(parent_dir_or_dot(&normalized), ambient_authority()) {
+        Ok(pdir) => {
+          return match open_dir_step(&pdir, leaf) {
+            Ok(d) => Ok(d),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => walk_dirs(pdir, &[leaf], Some(mode)).map_err(|e| map_symlink_err(e, path)),
+            Err(e) => Err(map_symlink_err(e, path)),
+          };
         }
-        if !meta.is_dir() {
-          return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("path {} is not a directory", path.display())));
-        }
-        return if let Some(Component::Normal(leaf)) = normalized.components().next_back() {
-          open_dir_step(&CapDir::open_ambient_dir(std::fs::canonicalize(parent_dir_or_dot(&normalized))?, ambient_authority())?, leaf)
-        } else {
-          CapDir::open_ambient_dir(std::fs::canonicalize(&normalized)?, ambient_authority())
-        };
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
       }
-      Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-      Err(e) => return Err(e),
+    } else {
+      return CapDir::open_ambient_dir(&normalized, ambient_authority());
     }
     let (mut cur, mut missing) = (normalized.as_path(), Vec::new());
-    let anchor = loop {
+    let dir = loop {
       match cur.components().next_back() {
         Some(Component::Normal(name)) => {
           missing.push(name);
@@ -289,18 +297,19 @@ pub mod safe_open {
         }
         Some(Component::CurDir) => cur = cur.parent().unwrap_or_else(|| Path::new("")),
         Some(Component::ParentDir) => return Err(invalid(format!("parent traversal ('..') disallowed in missing directory suffix: {}", path.display()))),
-        None | Some(Component::RootDir | Component::Prefix(_)) => break if cur.as_os_str().is_empty() { Path::new(".") } else { cur },
+        None | Some(Component::RootDir | Component::Prefix(_)) => {
+          break CapDir::open_ambient_dir(if cur.as_os_str().is_empty() { Path::new(".") } else { cur }, ambient_authority())?;
+        }
       }
       let probe = if cur.as_os_str().is_empty() { Path::new(".") } else { cur };
-      match std::fs::symlink_metadata(probe) {
-        Ok(_) => break probe,
+      match CapDir::open_ambient_dir(probe, ambient_authority()) {
+        Ok(d) => break d,
         Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
         Err(e) => return Err(e),
       }
     };
-    let dir = CapDir::open_ambient_dir(std::fs::canonicalize(anchor)?, ambient_authority())?;
     missing.reverse();
-    walk_dirs(dir, &missing, Some(mode))
+    walk_dirs(dir, &missing, Some(mode)).map_err(|e| map_symlink_err(e, path))
   }
 }
 
@@ -326,7 +335,7 @@ mod imp {
   #[cfg(unix)]
   use std::os::unix::fs::{MetadataExt, PermissionsExt};
   use std::{
-    collections::{HashSet, VecDeque},
+    collections::VecDeque,
     ffi::{OsStr, OsString},
     fs::Metadata,
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
@@ -581,37 +590,13 @@ mod imp {
     }
   }
 
-  struct RootCacheState {
+  pub(super) struct RootCache {
     cap: usize,
-    lru: LruCache<PathBuf, Arc<ConfinedDir>>,
-    keys: HashSet<PathBuf>,
+    lru: Mutex<LruCache<PathBuf, Arc<ConfinedDir>>>,
   }
-  impl RootCacheState {
-    fn new(cap: usize) -> Self {
-      Self { cap, lru: LruCache::with_capacity(cap), keys: HashSet::with_capacity(cap.min(64)) }
-    }
-    fn insert(&mut self, root: PathBuf, dir: Arc<ConfinedDir>) {
-      if self.cap == 0 {
-        return;
-      }
-      if let Some(evicted) = self.lru.insert(root.clone(), dir)
-        && evicted.root != root
-      {
-        self.keys.remove(&evicted.root);
-      }
-      self.keys.insert(root);
-    }
-    fn remove(&mut self, root: &Path) {
-      if self.lru.remove(root).is_some() {
-        self.keys.remove(root);
-      }
-    }
-  }
-  pub(super) struct RootCache(Mutex<RootCacheState>);
   impl std::fmt::Debug for RootCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-      let g = lock(&self.0);
-      f.debug_struct("RootCache").field("len", &g.lru.len()).field("cap", &g.cap).finish()
+      f.debug_struct("RootCache").field("len", &lock(&self.lru).len()).field("cap", &self.cap).finish()
     }
   }
   impl Default for RootCache {
@@ -621,16 +606,16 @@ mod imp {
   }
   impl RootCache {
     fn with_capacity(cap: usize) -> Self {
-      Self(Mutex::new(RootCacheState::new(cap)))
+      Self { cap, lru: Mutex::new(LruCache::with_capacity(cap)) }
     }
     fn len(&self) -> usize {
-      lock(&self.0).lru.len()
+      lock(&self.lru).len()
     }
     fn contains(&self, root: &Path) -> bool {
-      lock(&self.0).keys.contains(root)
+      lock(&self.lru).get(root).is_some()
     }
     fn get_or_open(&self, root: &Path, url: &Url, op: Op) -> FsResult<Arc<ConfinedDir>> {
-      if let Some(vd) = lock(&self.0).lru.get(root).cloned()
+      if let Some(vd) = lock(&self.lru).get(root).cloned()
         && vd.is_still_valid()
       {
         return Ok(vd);
@@ -638,11 +623,13 @@ mod imp {
       match ConfinedDir::open(root, url, op) {
         Ok(vd) => {
           let arc = Arc::new(vd);
-          lock(&self.0).insert(root.to_path_buf(), Arc::clone(&arc));
+          if self.cap > 0 {
+            lock(&self.lru).insert(root.to_path_buf(), Arc::clone(&arc));
+          }
           Ok(arc)
         }
         Err(e) => {
-          lock(&self.0).remove(root);
+          lock(&self.lru).remove(root);
           Err(e)
         }
       }
@@ -753,14 +740,13 @@ mod imp {
   enum CapHandle {
     Cached(Arc<ConfinedDir>),
     Owned(CapDir),
-    OwnedFile(CapDir, PathBuf),
   }
   impl Deref for CapHandle {
     type Target = CapDir;
     fn deref(&self) -> &CapDir {
       match self {
         Self::Cached(vd) => &vd.dir,
-        Self::Owned(d) | Self::OwnedFile(d, _) => d,
+        Self::Owned(d) => d,
       }
     }
   }
@@ -785,7 +771,7 @@ mod imp {
         }
         return match ConfinedRoot::open(rp, cache, url, op, allow_missing_root)? {
           ConfinedRoot::Dir(vd) => Ok(Self::Confined { handle: CapHandle::Cached(vd), rel: PathBuf::from("."), is_root: true }),
-          ConfinedRoot::File { dir, name, canon_path, .. } => Ok(Self::Confined { handle: CapHandle::OwnedFile(dir, canon_path), rel: PathBuf::from(name), is_root: false }),
+          ConfinedRoot::File { dir, name, .. } => Ok(Self::Confined { handle: CapHandle::Owned(dir), rel: PathBuf::from(name), is_root: false }),
         };
       }
       Ok(Self::Confined { handle: open_root_handle(rp, cache, url, op)?, rel, is_root: false })
@@ -827,20 +813,6 @@ mod imp {
           if sc || dc { Ok(f(src, dst)) } else { Ok(Err(e)) }
         }
         other => Ok(other),
-      }
-    }
-    fn canonical_path(&self, url: &Url) -> FsResult<Option<PathBuf>> {
-      match self {
-        Self::Confined { handle: CapHandle::Cached(vd), rel, is_root } => {
-          if *is_root {
-            Ok(Some(vd.canon_root.clone()))
-          } else {
-            Ok(Some(vd.canon_root.join(vd.resolve_rel(rel, false, url, false)?.0)))
-          }
-        }
-        Self::Confined { handle: CapHandle::OwnedFile(_, canon_path), .. } => Ok(Some(canon_path.clone())),
-        Self::Confined { handle: CapHandle::Owned(_), .. } => Ok(None),
-        Self::Ambient(p) => Ok(std::fs::canonicalize(p).ok()),
       }
     }
     fn stat_raw(&self, follow: bool) -> io::Result<Stats> {
@@ -1008,9 +980,11 @@ mod imp {
       std_times = std_times.set_modified(ms_to_system_time(m, url)?);
     }
     let mut target = LocalTarget::open(path, root, cache, url, Op::Mut, false, false)?;
-    target.require_dir_if(trail, true, url, Op::Mut)?;
     let spec = if cfg!(windows) { SafeOpenOptions { write: true, ..Default::default() } } else { SafeOpenOptions::read_only() };
     let file = target.retry_io(true, trail, url, false, |t| t.open_file(spec))?.map_err(|e| target.map_err(e, url, Op::Mut))?;
+    let meta = file.metadata().map_err(|e| target.map_err(e, url, Op::Mut))?;
+    ensure(!(trail && !meta.is_dir()), || not_dir(url))?;
+    ensure(meta.is_file() || meta.is_dir(), || fserr(FsErrorCode::NotSupported, url, "non-regular file"))?;
     file.set_times(std_times).map_err(|e| target.map_err(e, url, Op::Mut))
   }
   fn unlink_if_inode(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, dev_ino: (u64, u64), url: &Url) {
@@ -1099,40 +1073,25 @@ mod imp {
     }
   }
   fn copy_sync(src: &Path, dst: &Path, s_root: Option<&Path>, d_root: Option<&Path>, cache: Option<&RootCache>, su: &Url, du: &Url) -> FsResult<u64> {
-    let (mut s_t, mut d_t) = (LocalTarget::open(src, s_root, cache, su, Op::Read, false, false)?, LocalTarget::open(dst, d_root, cache, du, Op::Mut, false, true)?);
-    let st = s_t.retry_io(true, false, su, false, |t| t.stat_raw(true))?.map_err(|e| s_t.map_err(e, su, Op::Read))?;
-    check_preopen_type(st.entry_type == EntryType::File, st.entry_type == EntryType::Directory, su, None)?;
-    match d_t.retry_io(true, false, du, false, |t| t.stat_raw(true))? {
-      Ok(dt) if dt.entry_type == EntryType::File => {
-        let same = match (st.dev, st.ino, dt.dev, dt.ino) {
-          (Some(sd), Some(si), Some(dd), Some(di)) => sd == dd && si == di,
-          _ => s_t.canonical_path(su)?.zip(d_t.canonical_path(du)?).is_some_and(|(sc, dc)| sc == dc),
-        };
-        if same {
-          return Ok(st.size);
-        }
-      }
-      Err(e) if d_t.is_confined() && is_escape_err(&e) => return Err(d_t.map_err(e, du, Op::Mut)),
-      _ => {}
+    let (mut r, sm) = open_local(src, s_root, cache, su, Op::Read, SafeOpenOptions::read_only(), None)?;
+    let (mut w, dm) = open_local(dst, d_root, cache, du, Op::Mut, SafeOpenOptions { write: true, create: true, ..Default::default() }, None)?;
+    #[cfg(unix)]
+    if sm.dev() == dm.dev() && sm.ino() == dm.ino() {
+      return Ok(sm.len());
     }
-    match (&s_t, &d_t) {
-      (LocalTarget::Confined { .. }, LocalTarget::Confined { .. }) => LocalTarget::retry_pair_io(&mut s_t, &mut d_t, true, true, su, du, |s, d| match (s, d) {
-        (LocalTarget::Confined { handle: sh, rel: sr, .. }, LocalTarget::Confined { handle: dh, rel: dr, .. }) => sh.copy(sr, dh, dr),
-        _ => unreachable!(),
-      })?
-      .map_err(|e| map_conf_err(e, su, Op::Mut)),
-      (LocalTarget::Ambient(sp), LocalTarget::Ambient(dp)) => std::fs::copy(sp, dp).map_err(|e| io_err(e, su, Op::Mut)),
-      _ => {
-        let mut r = s_t.retry_io(true, false, su, false, |t| t.open_file(SafeOpenOptions::read_only()))?.map_err(|e| s_t.map_err(e, su, Op::Read))?;
-        let sm = r.metadata().map_err(|e| s_t.map_err(e, su, Op::Read))?;
-        check_preopen_type(sm.is_file(), sm.is_dir(), su, None)?;
-        let mut w =
-          d_t.retry_io(true, false, du, false, |t| t.open_file(SafeOpenOptions { write: true, create: true, truncate: true, ..Default::default() }))?.map_err(|e| d_t.map_err(e, du, Op::Mut))?;
-        let n = io::copy(&mut r, &mut w).map_err(|e| d_t.map_err(e, du, Op::Mut))?;
-        w.set_permissions(sm.permissions()).map_err(|e| d_t.map_err(e, du, Op::Mut))?;
-        Ok(n)
+    #[cfg(not(unix))]
+    {
+      let _ = dm;
+      if let (Ok(sc), Ok(dc)) = (std::fs::canonicalize(src), std::fs::canonicalize(dst))
+        && sc == dc
+      {
+        return Ok(sm.len());
       }
     }
+    w.set_len(0).map_err(|e| err_for(d_root.is_some(), e, du, Op::Mut))?;
+    let n = io::copy(&mut r, &mut w).map_err(|e| err_for(d_root.is_some(), e, du, Op::Mut))?;
+    w.set_permissions(sm.permissions()).map_err(|e| err_for(d_root.is_some(), e, du, Op::Mut))?;
+    Ok(n)
   }
   fn validate_symlink_target_confined(root: &Path, canon_root: Option<&Path>, link_rel: &Path, target: &str, url: &Url) -> FsResult<()> {
     let (deny, t) = (|| denied(url, "symlink escapes confinement"), Path::new(target));
@@ -2118,16 +2077,34 @@ pub mod watcher {
       known_dirs.insert(path);
     }
   }
-  fn read_dir_items(dir: &Path, rel: &Path, cap: Option<&ConfinedDir>) -> Vec<(OsString, bool, bool, bool)> {
+  enum ScanDirIter {
+    Confined(cap_std::fs::ReadDir),
+    Ambient(std::fs::ReadDir),
+  }
+  impl Iterator for ScanDirIter {
+    type Item = (OsString, bool, bool, bool);
+    fn next(&mut self) -> Option<Self::Item> {
+      loop {
+        let (name, ft) = match self {
+          Self::Confined(rd) => {
+            let Ok(e) = rd.next()? else { continue };
+            let Ok(ft) = e.file_type() else { continue };
+            (e.file_name(), (ft.is_file(), ft.is_dir(), ft.is_symlink()))
+          }
+          Self::Ambient(rd) => {
+            let Ok(e) = rd.next()? else { continue };
+            let Ok(ft) = e.file_type() else { continue };
+            (e.file_name(), (ft.is_file(), ft.is_dir(), ft.is_symlink()))
+          }
+        };
+        return Some((name, ft.0, ft.1, ft.2));
+      }
+    }
+  }
+  fn open_scan_dir(dir: &Path, rel: &Path, cap: Option<&ConfinedDir>) -> Option<ScanDirIter> {
     match cap {
-      Some(vd) => (if rel.as_os_str().is_empty() { vd.dir.entries() } else { vd.dir.read_dir(rel) })
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_type().ok().map(|ft| (e.file_name(), ft.is_file(), ft.is_dir(), ft.is_symlink())))
-        .collect(),
-      None => std::fs::read_dir(dir).ok().into_iter().flatten().flatten().filter_map(|e| e.file_type().ok().map(|ft| (e.file_name(), ft.is_file(), ft.is_dir(), ft.is_symlink()))).collect(),
+      Some(vd) => (if rel.as_os_str().is_empty() { vd.dir.entries() } else { vd.dir.read_dir(rel) }).ok().map(ScanDirIter::Confined),
+      None => std::fs::read_dir(dir).ok().map(ScanDirIter::Ambient),
     }
   }
   fn resolve_symlink_dir(path: &Path, rel: &Path, name: &OsStr, pol: Option<&FsPolicy>, cap: Option<&ConfinedDir>) -> Option<PathBuf> {
@@ -2180,17 +2157,15 @@ pub mod watcher {
         }
         break;
       }
-      let items = read_dir_items(&dir, &rel, ctx.conf_dir);
-      if ctx.handoff_on_cap && visited.saturating_add(items.len()) > ctx.max_entries {
-        queue.push_front((dir, rel, depth));
-        break;
-      }
-      for (name, is_file, is_dir, is_sym) in items {
+      let Some(iter) = open_scan_dir(&dir, &rel, ctx.conf_dir) else { continue };
+      for (name, is_file, is_dir, is_sym) in iter {
         if ctx.stop.is_some_and(|s| s.load(Ordering::Acquire)) {
           break 'scan;
         }
         if visited >= ctx.max_entries {
-          if !ctx.handoff_on_cap {
+          if ctx.handoff_on_cap {
+            queue.push_front((dir, rel, depth));
+          } else {
             truncated = true;
           }
           break 'scan;
@@ -2664,28 +2639,37 @@ pub mod confine {
     }
     Ok(())
   }
-  fn ensure_within_limit(len: usize, max_bytes: usize, display_path: &Path) -> io::Result<()> {
-    if len <= max_bytes { Ok(()) } else { Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: file exceeds maximum allowed size of {max_bytes} bytes", display_path.display()))) }
+  enum BoundedSource<'a> {
+    InDir(&'a super::safe_open::CapDir, &'a Path),
+    LeafNoFollow(&'a Path),
+    NoFollow(&'a Path),
   }
-  fn read_bounded_file(file: std::fs::File, display_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+  fn read_bounded_source(src: BoundedSource<'_>, display_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    use super::safe_open::{SafeOpenOptions, open_file_leaf_nofollow, open_file_nofollow, open_file_nofollow_in_dir};
+    let ro = SafeOpenOptions::read_only();
+    let file = match src {
+      BoundedSource::InDir(anchor, rel) => open_file_nofollow_in_dir(anchor, rel, ro)?,
+      BoundedSource::LeafNoFollow(p) => open_file_leaf_nofollow(p, ro)?,
+      BoundedSource::NoFollow(p) => open_file_nofollow(p, ro)?,
+    };
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1) as u64).read_to_end(&mut buf)?;
-    ensure_within_limit(buf.len(), max_bytes, display_path)?;
+    if buf.len() > max_bytes {
+      return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: file exceeds maximum allowed size of {max_bytes} bytes", display_path.display())));
+    }
     Ok(buf)
   }
   fn bytes_to_utf8(buf: Vec<u8>, display_path: &Path) -> io::Result<String> {
     String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", display_path.display())))
   }
   pub fn read_bounded_bytes_in_dir(anchor: &super::safe_open::CapDir, rel_path: &Path, display_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let file = super::safe_open::open_file_nofollow_in_dir(anchor, rel_path, super::safe_open::SafeOpenOptions::read_only())?;
-    read_bounded_file(file, display_path, max_bytes)
+    read_bounded_source(BoundedSource::InDir(anchor, rel_path), display_path, max_bytes)
   }
   pub fn read_bounded_string_in_dir(anchor: &super::safe_open::CapDir, rel_path: &Path, display_path: &Path, max_bytes: usize) -> io::Result<String> {
     bytes_to_utf8(read_bounded_bytes_in_dir(anchor, rel_path, display_path, max_bytes)?, display_path)
   }
   pub fn read_bounded_bytes_display(target: &Path, display_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let file = super::safe_open::open_file_leaf_nofollow(target, super::safe_open::SafeOpenOptions::read_only())?;
-    read_bounded_file(file, display_path, max_bytes)
+    read_bounded_source(BoundedSource::LeafNoFollow(target), display_path, max_bytes)
   }
   pub fn read_bounded_bytes(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     read_bounded_bytes_display(path, path, max_bytes)
@@ -2697,7 +2681,7 @@ pub mod confine {
     read_bounded_string_display(path, path, max_bytes)
   }
   pub fn read_bounded_bytes_nofollow(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    read_bounded_file(super::safe_open::open_file_nofollow(path, super::safe_open::SafeOpenOptions::read_only())?, path, max_bytes)
+    read_bounded_source(BoundedSource::NoFollow(path), path, max_bytes)
   }
   pub fn read_bounded_string_nofollow(path: &Path, max_bytes: usize) -> io::Result<String> {
     bytes_to_utf8(read_bounded_bytes_nofollow(path, max_bytes)?, path)

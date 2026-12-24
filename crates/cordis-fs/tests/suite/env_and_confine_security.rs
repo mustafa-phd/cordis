@@ -152,6 +152,29 @@ fn env_unmatched_open_brace_linear_time_and_total_budgets() {
   assert!(resolved_count > 0 && resolved_count < num_groups, "expected shared global step budget to cap resolutions across keys, got {resolved_count}/{num_groups}");
 }
 
+#[test]
+fn env_child_expansion_bounded_by_total_expanded_bytes() {
+  // Child expansions triggered inside conditional modifiers (${K:+...}) must charge the global
+  // total_bytes budget and cap per-child output so repeated references cannot bypass MAX_TOTAL_EXPANDED_BYTES.
+  let big = "a".repeat(MAX_EXPANDED_VALUE_BYTES);
+  let mut entries = vec![("BIG".into(), big)];
+  for i in 0..64 {
+    entries.push((format!("REF{i}"), "${BIG:+ok}".into()));
+  }
+  let out = expand_env(&entries, &BTreeMap::new());
+  let total_bytes: usize = out.values().map(String::len).sum();
+  assert!(total_bytes <= MAX_TOTAL_EXPANDED_BYTES, "total bytes {total_bytes} exceeded {MAX_TOTAL_EXPANDED_BYTES}");
+
+  // Tainted (cyclic) child expansion referencing large values must also stay strictly bounded.
+  let mut cyclic = vec![("SEED".into(), "b".repeat(MAX_EXPANDED_VALUE_BYTES))];
+  for i in 0..32 {
+    cyclic.push((format!("C{i}"), format!("${{C{i}:-}}${{SEED:+x}}")));
+  }
+  let cyclic_out = expand_env(&cyclic, &BTreeMap::new());
+  let cyclic_bytes: usize = cyclic_out.values().map(String::len).sum();
+  assert!(cyclic_bytes <= MAX_TOTAL_EXPANDED_BYTES, "cyclic total bytes {cyclic_bytes} exceeded {MAX_TOTAL_EXPANDED_BYTES}");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native_security {
   use std::collections::BTreeMap;
