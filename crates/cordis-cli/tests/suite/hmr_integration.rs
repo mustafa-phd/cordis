@@ -361,7 +361,8 @@ async fn http_control_security_auth_client_js_reload_and_sse() {
   assert!(js_body.contains("cordis-error-overlay"));
   assert!(js_body.contains("attachShadow"));
   assert!(js_body.contains("cordisHmrPending"));
-  for forbidden in ["RegExp", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"] {
+  assert!(js_body.contains("reportError"));
+  for forbidden in ["RegExp", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "console."] {
     assert!(!js_body.contains(forbidden), "client JS must not contain {forbidden}");
   }
 
