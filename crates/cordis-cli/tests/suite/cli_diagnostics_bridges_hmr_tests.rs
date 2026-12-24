@@ -272,6 +272,22 @@ async fn cli_wasm_manifest_name_first_partial_duplicate_unmatched_and_signed() {
   assert!(by_name["beta"].contains("ev:beta") && !by_name["beta"].contains("ev:alpha"));
   rt.shutdown().await;
 
+  // 1b. Out-of-order named + unmatched manifest falls back positionally to the remaining unmatched plugin.
+  let man_custom = dir.path().join("custom.manifest.json");
+  std::fs::write(&man_custom, r#"{"name":"custom-alpha","allowed_events":["ev:custom-alpha"]}"#).unwrap();
+  let cfg_out_of_order =
+    mk_cfg(vec![wasm_a.to_string_lossy().into_owned(), wasm_b.to_string_lossy().into_owned()], vec![man_b.to_string_lossy().into_owned(), man_custom.to_string_lossy().into_owned()]);
+  let rt_ooo = NativeRuntime::boot_with_env(&cfg_out_of_order, &svc.logger("cordis"), Some(&penv)).await.expect("out-of-order named + positional fallback manifests should boot");
+  let loaded_ooo = rt_ooo.include().wasm_plugins().all();
+  assert_eq!(loaded_ooo.len(), 2);
+  let alpha_ooo = loaded_ooo.iter().find(|p| p.path.ends_with("alpha.wasm")).unwrap();
+  let beta_ooo = loaded_ooo.iter().find(|p| p.path.ends_with("beta.wasm")).unwrap();
+  assert!(alpha_ooo.manifest.allowed_events.contains("ev:custom-alpha"), "unmatched plugin should receive remaining manifest via positional fallback");
+  assert!(!alpha_ooo.manifest.allowed_events.contains("ev:beta"));
+  assert!(beta_ooo.manifest.allowed_events.contains("ev:beta"), "named manifest should bind to beta.wasm");
+  assert!(!beta_ooo.manifest.allowed_events.contains("ev:custom-alpha"));
+  rt_ooo.shutdown().await;
+
   // 2. Partial manifest matches only beta.wasm by name; alpha.wasm receives no manifest capabilities.
   let cfg_partial = mk_cfg(vec![wasm_a.to_string_lossy().into_owned(), wasm_b.to_string_lossy().into_owned()], vec![man_b.to_string_lossy().into_owned()]);
   let rt_partial = NativeRuntime::boot_with_env(&cfg_partial, &svc.logger("cordis"), Some(&penv)).await.expect("partial manifest should boot");

@@ -467,7 +467,7 @@ pub fn generate_completions(shell: Shell) -> String {
   }
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod runtime_actions {
   use super::*;
   use crate::runtime::config::{
@@ -975,7 +975,7 @@ mod runtime_actions {
   }
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use runtime_actions::*;
 
 #[cfg(feature = "runtime")]
@@ -1391,9 +1391,6 @@ pub mod env {
     pub const MAX_SIGNATURE_FILE_BYTES: usize = 256 * 1024;
     pub const MAX_LEDGER_FILE_BYTES: usize = 16 * 1024 * 1024;
     pub const MAX_WASM_FILE_BYTES: usize = 64 * 1024 * 1024;
-    pub use cordis_fs::{
-      read_bounded_bytes, read_bounded_bytes_async, read_bounded_bytes_display, read_bounded_bytes_nofollow, read_bounded_string, read_bounded_string_async, read_bounded_string_display,
-      read_bounded_string_nofollow,
-    };
+    pub use cordis_fs::{read_bounded_bytes, read_bounded_string, read_bounded_string_async};
   }
 }

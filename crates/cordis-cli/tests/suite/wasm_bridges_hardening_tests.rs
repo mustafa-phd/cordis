@@ -205,11 +205,15 @@ fn ssr_bridge_render_head_elements_sanitizes_style_and_link_href() {
   assert!(style_html.contains("<\\/STYLE>"), "expected escaped closing style tag: {style_html}");
   assert!(style_html.contains("<\\/Style>"), "expected escaped mixed-case closing style tag: {style_html}");
 
+  // Hardened cordis-ssr drops non-allowlisted `rel="stylesheet"` links completely.
+  let dropped_stylesheet = SsrBridge::render_head_elements(&[SsrHeadElement::Link { rel: "stylesheet".to_owned(), href: "/assets/app.css".to_owned() }]);
+  assert!(dropped_stylesheet.is_empty(), "non-allowlisted rel=stylesheet must be dropped: {dropped_stylesheet}");
+
   let unsafe_links = SsrBridge::render_head_elements(&[
-    SsrHeadElement::Link { rel: "stylesheet".to_owned(), href: "javascript:void(0)".to_owned() },
-    SsrHeadElement::Link { rel: "stylesheet".to_owned(), href: "  \tJaVaScRiPt:alert(1)".to_owned() },
-    SsrHeadElement::Link { rel: "stylesheet".to_owned(), href: "data:text/css,body{}".to_owned() },
-    SsrHeadElement::Link { rel: "stylesheet".to_owned(), href: "//evil.example/a.css".to_owned() },
+    SsrHeadElement::Link { rel: "canonical".to_owned(), href: "javascript:void(0)".to_owned() },
+    SsrHeadElement::Link { rel: "canonical".to_owned(), href: "  \tJaVaScRiPt:alert(1)".to_owned() },
+    SsrHeadElement::Link { rel: "icon".to_owned(), href: "data:text/css,body{}".to_owned() },
+    SsrHeadElement::Link { rel: "alternate".to_owned(), href: "//evil.example/a.css".to_owned() },
   ]);
   assert!(!unsafe_links.contains("javascript:"), "javascript: href must be blocked: {unsafe_links}");
   assert!(!unsafe_links.contains("JaVaScRiPt:"), "mixed-case javascript: href must be blocked: {unsafe_links}");
@@ -219,12 +223,12 @@ fn ssr_bridge_render_head_elements_sanitizes_style_and_link_href() {
 
   let safe_html = SsrBridge::render_head_elements(&[
     SsrHeadElement::Meta { name: "desc\"x".to_owned(), content: "a & b <c>".to_owned() },
-    SsrHeadElement::Link { rel: "stylesheet".to_owned(), href: "/assets/app.css".to_owned() },
+    SsrHeadElement::Link { rel: "icon".to_owned(), href: "/assets/icon.png".to_owned() },
     SsrHeadElement::Link { rel: "canonical".to_owned(), href: "https://example.com/docs".to_owned() },
     SsrHeadElement::Link { rel: "alternate".to_owned(), href: "http://example.com/feed".to_owned() },
   ]);
   assert!(safe_html.contains("<meta name=\"desc&quot;x\" content=\"a &amp; b &lt;c&gt;\">"), "unexpected meta: {safe_html}");
-  assert!(safe_html.contains("href=\"/assets/app.css\""), "relative URL must be preserved: {safe_html}");
+  assert!(safe_html.contains("href=\"/assets/icon.png\""), "relative URL must be preserved: {safe_html}");
   assert!(safe_html.contains("href=\"https://example.com/docs\""), "https URL must be preserved: {safe_html}");
   assert!(safe_html.contains("href=\"http://example.com/feed\""), "http URL must be preserved: {safe_html}");
 }

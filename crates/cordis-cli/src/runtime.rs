@@ -41,8 +41,6 @@ pub mod config {
   pub const DEFAULT_WASM_BUILD_TARGET: &str = "wasm32-wasip2";
   pub const DEFAULT_DEV_DEBOUNCE_MS: u64 = 150;
   pub const DEFAULT_DEV_HMR_PORT: u16 = 0;
-  #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-  pub const DEFAULT_WIT_WORLD: &str = "plugin";
   pub const SUPPORTED_WIT_WORLDS: &[&str] = &["plugin"];
   pub const DEFAULT_SECRET_KEY_PATH: &str = "./cordis.ml-dsa-65.sk";
   pub const DEFAULT_PUBLIC_KEY_PATH: &str = "./cordis.ml-dsa-65.pk";
@@ -2712,7 +2710,7 @@ pub mod diagnostics {
     }
 
     #[cfg(feature = "builder")]
-    fn find_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>, check_wasi_sdk_bin: bool) -> Option<PathBuf> {
+    fn find_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>) -> Option<PathBuf> {
       if prog.contains(['/', '\\']) {
         let p = resolve_rel(source_dir, prog);
         if p.is_file() {
@@ -2727,23 +2725,17 @@ pub mod diagnostics {
         }
         return None;
       }
-      if check_wasi_sdk_bin
-        && let Some(sdk) = penv.get("WASI_SDK_PATH").map(|s| s.trim()).filter(|s| !s.is_empty())
-        && let Some(found) = find_executable_in_dir(&Path::new(sdk).join("bin"), prog)
-      {
-        return Some(found);
-      }
       penv.get("PATH").filter(|s| !s.is_empty()).and_then(|pv| std::env::split_paths(pv).find_map(|d| find_executable_in_dir(&d, prog)))
     }
 
     #[cfg(feature = "builder")]
-    fn executable_available(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>, check_wasi_sdk_bin: bool) -> bool {
-      find_executable(prog, source_dir, penv, check_wasi_sdk_bin).is_some()
+    fn executable_available(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>) -> bool {
+      find_executable(prog, source_dir, penv).is_some()
     }
 
     #[cfg(feature = "builder")]
     fn check_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &str) -> Result<String, String> {
-      let Some(rustc_bin) = find_executable("rustc", src, penv, false) else {
+      let Some(rustc_bin) = find_executable("rustc", src, penv) else {
         return Err(format!("missing required tool `rustc` in PATH to verify target `{target}`"));
       };
       let out = std::process::Command::new(&rustc_bin)
@@ -2781,7 +2773,7 @@ pub mod diagnostics {
         let name = format!("toolchain:{}", build.id.as_deref().unwrap_or(&format!("plugin-{i}")));
         let src = resolve_rel(base, &build.source);
         if let Some(prog) = build.build.first() {
-          let ok = executable_available(prog, &src, penv, false);
+          let ok = executable_available(prog, &src, penv);
           checks.push(dcheck(&name, if ok { Pass } else { Fail }, if ok { format!("custom build command ready ({prog})") } else { format!("missing custom build binary `{prog}` in PATH") }));
           continue;
         }
@@ -2793,7 +2785,7 @@ pub mod diagnostics {
           }
         };
         let req = cordis_package_wasm::bridges::builder::preset_required_binaries(tc, &src);
-        let missing: Vec<&str> = req.iter().filter(|p| !executable_available(p, &src, penv, false)).map(String::as_str).collect();
+        let missing: Vec<&str> = req.iter().filter(|p| !executable_available(p, &src, penv)).map(String::as_str).collect();
         if !missing.is_empty() {
           checks.push(dcheck(&name, Fail, format!("toolchain={tc} missing required tool(s): {}", missing.join(", "))));
           continue;
@@ -3790,7 +3782,6 @@ pub mod worker {
       use crate::cli::env::{EnvConfig, FsFileReader, load_env_with_config};
       use crate::runtime::include::ComponentMap;
       use crate::wasm_bridges;
-      #[cfg(feature = "http")]
       use cordis_core::lock::{lock, read};
       use cordis_core::{Component, Context, CoreError, EffectOutput, FiberState};
       use cordis_fs::Fs;
@@ -3863,7 +3854,7 @@ pub mod worker {
       }
 
       #[cfg(feature = "template")]
-      pub use cordis_package_wasm::bridges::template_registry::{TemplateServiceEvent, TemplateServiceRegistry};
+      pub use cordis_package_wasm::bridges::template_registry::TemplateServiceRegistry;
 
       fn ce(ctx: &str, e: impl std::fmt::Display) -> CoreError {
         CoreError::custom(format!("{ctx}: {e}"))
@@ -4209,6 +4200,41 @@ pub mod worker {
 
       pub use cordis_core::now_epoch_ms;
 
+      /// Aligns `--wasm-manifest` paths to `--wasm` plugins when counts match so that
+      /// name-matched manifests bind first and any remaining unmatched manifests fall back
+      /// positionally to the remaining unmatched plugins (even when passed out of order).
+      fn align_cli_wasm_manifests(wasm_plugins: &[String], wasm_manifests: &[String], base_dir: &Path) -> Result<Vec<String>, String> {
+        if wasm_plugins.is_empty() || wasm_manifests.len() != wasm_plugins.len() {
+          return Ok(wasm_manifests.to_vec());
+        }
+        let mut manifests_by_name: HashMap<String, usize> = HashMap::with_capacity(wasm_manifests.len());
+        for (idx, raw) in wasm_manifests.iter().enumerate() {
+          let resolved = resolve_relative_path(base_dir, raw);
+          let manifest = crate::runtime::config::load_wasm_manifest_file(&resolved)?;
+          if !manifest.name.is_empty() && manifests_by_name.insert(manifest.name.clone(), idx).is_some() {
+            return Err(format!("duplicate --wasm-manifest name {:?}", manifest.name));
+          }
+        }
+        let mut used = vec![false; wasm_manifests.len()];
+        let mut matched: Vec<Option<usize>> = vec![None; wasm_plugins.len()];
+        for (idx, raw) in wasm_plugins.iter().enumerate() {
+          let stem = Path::new(raw).file_stem().and_then(|s| s.to_str());
+          if let Some(&m_idx) = stem.and_then(|st| manifests_by_name.get(st))
+            && !used[m_idx]
+          {
+            used[m_idx] = true;
+            matched[idx] = Some(m_idx);
+          }
+        }
+        let mut remaining = used.iter().enumerate().filter_map(|(i, &u)| (!u).then_some(i));
+        for slot in &mut matched {
+          if slot.is_none() {
+            *slot = remaining.next();
+          }
+        }
+        Ok(matched.into_iter().flatten().map(|m_idx| wasm_manifests[m_idx].clone()).collect())
+      }
+
       pub fn build_logger(config: &WorkerConfig) -> Result<Arc<LoggerService>, StartupError> {
         let svc = LoggerService::new();
         if let Some(ref lvl) = config.log_level {
@@ -4384,7 +4410,8 @@ pub mod worker {
           let cfg_str = cfg_path.to_string_lossy().into_owned();
           let env_res = load_cli_env_for_config_with_process_env(&cfg_str, &config.env, &penv).map_err(StartupError::boot)?;
           let env_map = Arc::new(env_res.loaded.env.as_map().clone());
-          let (inserts, wasm_manifests) = build_cli_wasm_inserts(&config.wasm_plugins, &config.wasm_manifests, &config.wasm_inject, &base_dir, cfg_dir).map_err(StartupError::boot)?;
+          let aligned_manifests = align_cli_wasm_manifests(&config.wasm_plugins, &config.wasm_manifests, &base_dir).map_err(StartupError::boot)?;
+          let (inserts, wasm_manifests) = build_cli_wasm_inserts(&config.wasm_plugins, &aligned_manifests, &config.wasm_inject, &base_dir, cfg_dir).map_err(StartupError::boot)?;
           let patches: Vec<PatchOptions> = inserts.into_iter().map(|v| PatchOptions { insert: Some(vec![v]), ..Default::default() }).collect();
           let base_dir_canon = std::fs::canonicalize(&base_dir).unwrap_or_else(|_| base_dir.clone());
           let base_url = Url::from_directory_path(&base_dir_canon).map_err(|()| StartupError::boot(format!("invalid base directory: {}", base_dir_canon.display())))?;
