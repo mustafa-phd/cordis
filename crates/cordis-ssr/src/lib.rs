@@ -1890,10 +1890,20 @@ fn is_protocol_relative(t: &str) -> bool {
   let mut b = t.bytes().filter(|c| !matches!(c, b'\t' | b'\n' | b'\r'));
   matches!((b.next(), b.next()), (Some(b'/' | b'\\'), Some(b'/' | b'\\')))
 }
-pub fn sanitize_url_attr(url: &str) -> Cow<'_, str> {
+fn sanitize_url_slice(url: &str) -> &str {
   let t = url.trim_start_matches(|c: char| (c as u32) <= 0x20);
   let bad = |i| t.as_bytes()[i] == b':' && !is_safe_url_scheme(&t[..i]);
-  Cow::Borrowed(if is_protocol_relative(t) || t.find([':', '/', '?', '#']).is_some_and(bad) { "about:blank" } else { t })
+  if is_protocol_relative(t) || t.find([':', '/', '?', '#']).is_some_and(bad) { "about:blank" } else { t }
+}
+pub fn sanitize_url_attr(url: &str) -> Cow<'_, str> {
+  Cow::Borrowed(sanitize_url_slice(url))
+}
+pub fn visit_sanitized_url_attr<E>(url: &str, mut emit: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
+  let sanitized = sanitize_url_slice(url);
+  if !sanitized.is_empty() {
+    emit(sanitized)?;
+  }
+  Ok(())
 }
 fn srcset_descriptor_end(t: &str) -> usize {
   let (b, mut i) = (t.as_bytes(), 0);
@@ -1909,24 +1919,53 @@ fn srcset_descriptor_end(t: &str) -> usize {
   }
   b.len()
 }
-pub fn sanitize_srcset_attr(srcset: &str) -> Cow<'_, str> {
-  let (mut out, mut r, mut chg) = (String::new(), srcset, false);
+fn scan_srcset<E>(mut r: &str, mut on_part: impl FnMut(&str, bool) -> Result<(), E>) -> Result<(), E> {
   while !r.is_empty() {
     let (w, rest) = r.split_at(r.find(|c: char| !c.is_ascii_whitespace() && c != ',').unwrap_or(r.len()));
-    out.push_str(w);
+    if !w.is_empty() {
+      on_part(w, false)?;
+    }
     if rest.is_empty() {
       break;
     }
     let (u, t) = rest.split_at(rest.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rest.len()));
     let trimmed = u.trim_end_matches(',');
-    let cl = sanitize_url_attr(trimmed);
-    chg |= cl.as_ref() != trimmed;
-    out.extend([cl.as_ref(), &u[trimmed.len()..]]);
+    let cl = sanitize_url_slice(trimmed);
+    let changed = cl != trimmed;
+    if changed || !cl.is_empty() {
+      on_part(cl, changed)?;
+    }
+    let trailing = &u[trimmed.len()..];
+    if !trailing.is_empty() {
+      on_part(trailing, false)?;
+    }
     let end = if trimmed.len() < u.len() { 0 } else { srcset_descriptor_end(t) };
-    out.push_str(&t[..end]);
+    if end > 0 {
+      on_part(&t[..end], false)?;
+    }
     r = &t[end..];
   }
-  if chg { Cow::Owned(out) } else { Cow::Borrowed(srcset) }
+  Ok(())
+}
+pub fn visit_sanitized_srcset_attr<E>(srcset: &str, mut emit: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
+  scan_srcset(srcset, |seg, _| if seg.is_empty() { Ok(()) } else { emit(seg) })
+}
+pub fn sanitize_srcset_attr(srcset: &str) -> Cow<'_, str> {
+  let (mut out, mut clean_len): (Option<String>, usize) = (None, 0);
+  let Ok(()) = scan_srcset::<std::convert::Infallible>(srcset, |seg, changed| {
+    if let Some(buf) = out.as_mut() {
+      buf.push_str(seg);
+    } else if changed {
+      let mut buf = String::with_capacity(srcset.len().max(clean_len.saturating_add(seg.len())));
+      buf.push_str(&srcset[..clean_len]);
+      buf.push_str(seg);
+      out = Some(buf);
+    } else {
+      clean_len += seg.len();
+    }
+    Ok(())
+  });
+  out.map_or(Cow::Borrowed(srcset), Cow::Owned)
 }
 fn clean_attr<'a>(n: &str, v: &'a str) -> Cow<'a, str> {
   if is_url_attr(n) {
