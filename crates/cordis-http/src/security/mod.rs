@@ -6,7 +6,7 @@ mod ssrf;
 mod tls;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use dns::{DEFAULT_DNS_CACHE_CAPACITY, DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, DnsResolverFn, SsrfDnsCache};
+pub use dns::{DEFAULT_DNS_CACHE_CAPACITY, DEFAULT_DNS_CACHE_TTL_MS, DEFAULT_DNS_LOOKUP_TIMEOUT_MS, DEFAULT_DNS_MAX_CONCURRENT_LOOKUPS, DnsCacheConfig, DnsResolverFn, SsrfDnsCache};
 pub(crate) use ssrf::normalize_hostname_cow;
 pub use ssrf::{
   IpClass, SSRF_BLOCKED_PREFIX, SsrfError, classify_ip, classify_ipv4, classify_ipv6, is_blocked_hostname, is_blocked_ip, is_loopback_ip, is_private_ip, is_private_ipv4, is_private_ipv6,

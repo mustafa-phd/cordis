@@ -495,7 +495,7 @@ impl<'a> RequestBuilder<'a> {
       timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64,
       timeout_duration: Duration, connect_timeout_duration: Duration, headers_timeout_duration: Duration, body_timeout_duration: Duration,
       redirect: RedirectMode, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool,
-      max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig,
+      max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig,
       block_private_ips: bool, allow_loopback: bool, signal: AbortSignal,
       pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook
     ];

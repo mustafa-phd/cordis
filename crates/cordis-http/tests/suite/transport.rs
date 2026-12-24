@@ -406,6 +406,93 @@ mod streaming_and_lifecycle {
       timed(eof_rx, "upstream socket did not observe EOF within 5s after dropping HttpResponse").await.expect("eof channel dropped");
     });
 
+    http_test!(backpressured_streaming_body_respects_body_timeout_and_abort, {
+      let spawn_flood_server = || async {
+        let (filled_tx, filled_rx) = oneshot::channel::<()>();
+        let (closed_tx, closed_rx) = oneshot::channel::<()>();
+        let filled_tx = Arc::new(tokio::sync::Mutex::new(Some(filled_tx)));
+        let closed_tx = Arc::new(tokio::sync::Mutex::new(Some(closed_tx)));
+        let server = spawn_raw_server(move |mut sock| {
+          let (filled_tx, closed_tx) = (Arc::clone(&filled_tx), Arc::clone(&closed_tx));
+          async move {
+            let Some(_) = read_http_request_head(&mut sock).await else { return };
+            let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if sock.write_all(head).await.is_err() {
+              return;
+            }
+            // Write enough distinct chunks to exceed INLINE_BODY_LIMIT (64 KiB) + 16-slot mpsc channel.
+            let chunk = vec![b'x'; 8 * 1024];
+            let frame_head = format!("{:x}\r\n", chunk.len());
+            for i in 0..64 {
+              if sock.write_all(frame_head.as_bytes()).await.is_err() || sock.write_all(&chunk).await.is_err() || sock.write_all(b"\r\n").await.is_err() {
+                break;
+              }
+              if i == 32
+                && let Some(tx) = filled_tx.lock().await.take()
+              {
+                let _ = tx.send(());
+              }
+            }
+            if let Some(tx) = filled_tx.lock().await.take() {
+              let _ = tx.send(());
+            }
+            let mut buf = [0u8; 64];
+            while let Ok(n) = sock.read(&mut buf).await {
+              if n == 0 {
+                break;
+              }
+            }
+            if let Some(tx) = closed_tx.lock().await.take() {
+              let _ = tx.send(());
+            }
+          }
+        })
+        .await;
+        (server, filled_rx, closed_rx)
+      };
+      let (_ctx, http) = http_default();
+      // 1. Stalled receiver with body_timeout closes upstream promptly and surfaces Timeout error.
+      let (srv_to, _filled_to, closed_to) = spawn_flood_server().await;
+      let resp_to = http.get(srv_to.url_for("/flood-to")).body_timeout(80).send().await.unwrap();
+      timed(closed_to, "backpressured streaming body_timeout must close upstream promptly").await.unwrap();
+      let err_to = resp_to.bytes().await.expect_err("backpressured body_timeout must yield Timeout error");
+      assert_timeout(&err_to, 80);
+      // 2. Stalled receiver with AbortSignal closes upstream promptly and surfaces Aborted error.
+      let (srv_ab, filled_ab, closed_ab) = spawn_flood_server().await;
+      let ctrl = AbortController::new();
+      let resp_ab = http.get(srv_ab.url_for("/flood-ab")).signal(ctrl.signal()).send().await.unwrap();
+      let _ = timed(filled_ab, "flood server must fill channel").await;
+      ctrl.abort_with_reason("backpressure-abort");
+      timed(closed_ab, "backpressured streaming abort must close upstream promptly").await.unwrap();
+      let err_ab = resp_ab.bytes().await.expect_err("backpressured abort must yield Aborted error");
+      assert_err_code(&err_ab, HttpErrorCode::Aborted);
+    });
+
+    http_test!(ntex_transport_spawns_fallback_workers_lazily, {
+      use cordis_http::{HttpTransport, NtexHttpTransport, NtexTransportConfig};
+      let srv = spawn_ok_server(b"lazy-ok").await;
+      let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(2)).unwrap());
+      assert_eq!(transport.thread_count(), 0, "NtexHttpTransport::with_config must not eagerly spawn worker threads");
+      // Inside an active ntex::rt::System, fetch uses the local system and spawns 0 fallback threads.
+      let t_ntex = Arc::clone(&transport);
+      let url_ntex = url::Url::parse(&srv.url_for("/in-ntex")).unwrap();
+      let body_ntex = tokio::task::spawn_blocking(move || {
+        ntex::rt::System::new("test-lazy-local", ntex::rt::DefaultRuntime).block_on(async move {
+          let resp = cordis_http::HttpTransport::fetch(&*t_ntex, url_ntex, direct_fetch_init(None, false, false, Some(false))).await.unwrap();
+          resp.text().await.unwrap()
+        })
+      })
+      .await
+      .unwrap();
+      assert_eq!(body_ntex, "lazy-ok");
+      assert_eq!(transport.thread_count(), 0, "requests inside ntex::rt::System must not spawn fallback worker threads");
+      // Outside ntex::rt::System (normal Tokio runtime), fallback workers spawn lazily on first fetch.
+      let body_tokio = fetch_text(&transport, url::Url::parse(&srv.url_for("/in-tokio")).unwrap(), direct_fetch_init(None, false, false, Some(false))).await;
+      assert_eq!(body_tokio, "lazy-ok");
+      assert_eq!(transport.thread_count(), 2, "fallback worker threads must spawn lazily when needed");
+      transport.close();
+    });
+
     http_test!(retry_after_clamped_to_max_delay_and_edge_cases, {
       let attempts = Arc::new(AtomicUsize::new(0));
       let attempts_srv = Arc::clone(&attempts);
@@ -2537,15 +2624,17 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
       let (srv, _conns) = spawn_tls_server(true, ServerKexMode::Hybrid).await;
       let port = srv.port();
       let (ctx, transport, root) = register_with_workers(2);
-      let initial_threads = transport.thread_count();
+      assert_eq!(transport.thread_count(), 0, "transport construction must not eagerly spawn worker threads");
       let root_err = root.request(&format!("https://localhost:{port}/root"), RequestConfig::new().timeout(3_000)).await.expect_err("root client must fail verification against custom CA mTLS server");
       assert_ne!(root_err.code(), Some(HttpErrorCode::ConfigError));
+      let after_root_threads = transport.thread_count();
+      assert_eq!(after_root_threads, 2, "fallback workers spawn lazily on first request outside ntex System");
       let extended = root.extend(HttpConfig::default().with_tls(mtls_config_a()));
       let resp = extended.request(&format!("https://localhost:{port}/extended"), RequestConfig::new()).await.expect("extended client HTTPS mTLS must succeed");
       assert_eq!(resp.status, 200);
       let body = resp.text().await.unwrap();
       assert!(body.contains("client=client-a:path=/extended"), "unexpected body: {body}");
-      assert_eq!(transport.thread_count(), initial_threads, "custom TLS overrides must not spawn additional ntex worker threads");
+      assert_eq!(transport.thread_count(), after_root_threads, "custom TLS overrides must not spawn additional ntex worker threads");
       ctx.fiber().dispose().await.unwrap();
     });
 

@@ -13,7 +13,14 @@ use crate::url::{from_postcard_bytes, to_postcard_bytes};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn bytes_to_native(data: Bytes) -> ntex::util::Bytes {
-  if data.is_empty() { ntex::util::Bytes::new() } else { ntex::util::Bytes::copy_from_slice(&data) }
+  if data.is_empty() {
+    ntex::util::Bytes::new()
+  } else {
+    match data.try_into_mut() {
+      Ok(bm) => ntex::util::Bytes::from(Vec::from(bm)),
+      Err(shared) => ntex::util::Bytes::copy_from_slice(&shared),
+    }
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -6,12 +6,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cordis_core::LruCache;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use super::ssrf::{SsrfError, is_blocked_hostname_norm, is_blocked_ip, normalize_hostname_cow};
 
 pub const DEFAULT_DNS_CACHE_CAPACITY: usize = 512;
 pub const DEFAULT_DNS_CACHE_TTL_MS: u64 = 30_000;
+pub const DEFAULT_DNS_LOOKUP_TIMEOUT_MS: u64 = 5_000;
+pub const DEFAULT_DNS_MAX_CONCURRENT_LOOKUPS: usize = 32;
 const DNS_SHARDS: usize = 16;
 
 #[derive(Debug, Clone, Copy)]
@@ -50,6 +52,8 @@ pub struct SsrfDnsCache {
   hasher: RandomState,
   generation: Arc<AtomicU64>,
   ttl: Duration,
+  lookup_timeout: Duration,
+  semaphore: Arc<Semaphore>,
   resolver: Option<DnsResolverFn>,
 }
 impl Default for SsrfDnsCache {
@@ -64,7 +68,23 @@ impl SsrfDnsCache {
       let shard_cap = (cap / DNS_SHARDS + usize::from(i < cap % DNS_SHARDS)).max(1);
       Mutex::new(DnsState { cache: LruCache::with_capacity(shard_cap), in_flight: HashMap::new() })
     }));
-    Self { shards, hasher: RandomState::new(), generation: Arc::new(AtomicU64::new(0)), ttl: cfg.ttl, resolver }
+    Self {
+      shards,
+      hasher: RandomState::new(),
+      generation: Arc::new(AtomicU64::new(0)),
+      ttl: cfg.ttl,
+      lookup_timeout: Duration::from_millis(DEFAULT_DNS_LOOKUP_TIMEOUT_MS),
+      semaphore: Arc::new(Semaphore::new(DEFAULT_DNS_MAX_CONCURRENT_LOOKUPS)),
+      resolver,
+    }
+  }
+  pub fn with_lookup_timeout(mut self, timeout: Duration) -> Self {
+    self.lookup_timeout = timeout.max(Duration::from_millis(1));
+    self
+  }
+  pub fn with_max_concurrent_lookups(mut self, max: usize) -> Self {
+    self.semaphore = Arc::new(Semaphore::new(max.max(1)));
+    self
   }
   fn shard_idx(&self, host: &str) -> usize {
     (self.hasher.hash_one(host) as usize) & (DNS_SHARDS - 1)
@@ -144,14 +164,36 @@ impl SsrfDnsCache {
       return Err(SsrfError::DnsResolutionFailed { host: norm.as_ref().to_owned(), reason: "DNS lookup state missing".into() });
     };
     if let Some((key, tx)) = lead {
-      let (shards, custom, ttl) = (Arc::clone(&self.shards), self.resolver.as_ref().map(Arc::clone), self.ttl);
-      drop(tokio::task::spawn_blocking(move || {
+      let (shards, custom, ttl, sem, lookup_to) = (Arc::clone(&self.shards), self.resolver.as_ref().map(Arc::clone), self.ttl, Arc::clone(&self.semaphore), self.lookup_timeout);
+      drop(tokio::spawn(async move {
         let mut guard = CleanupGuard(Arc::clone(&shards), sidx, Arc::clone(&key), true);
-        let raw = match custom {
-          Some(res) => res(&key, port),
-          None => (key.as_ref(), port).to_socket_addrs().map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>()).map_err(|e| e.to_string()),
+        let permit = match tokio::time::timeout(lookup_to, sem.acquire_owned()).await {
+          Ok(Ok(p)) => p,
+          Ok(Err(_)) => {
+            drop(guard);
+            let _ = tx.send(Some(Err("DNS lookup cancelled".into())));
+            return;
+          }
+          Err(_) => {
+            drop(guard);
+            let _ = tx.send(Some(Err("DNS lookup timed out waiting for concurrency limit".into())));
+            return;
+          }
         };
-        let result: DnsResult = raw.and_then(|ips| if ips.is_empty() { Err("no addresses returned".into()) } else { Ok(Arc::<[IpAddr]>::from(ips)) });
+        let key_bg = Arc::clone(&key);
+        let blocking = tokio::task::spawn_blocking(move || {
+          let _permit = permit;
+          let raw = match custom {
+            Some(res) => res(&key_bg, port),
+            None => (key_bg.as_ref(), port).to_socket_addrs().map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>()).map_err(|e| e.to_string()),
+          };
+          raw.and_then(|ips| if ips.is_empty() { Err("no addresses returned".into()) } else { Ok(Arc::<[IpAddr]>::from(ips)) })
+        });
+        let result: DnsResult = match tokio::time::timeout(lookup_to, blocking).await {
+          Ok(Ok(res)) => res,
+          Ok(Err(e)) => Err(format!("DNS lookup task failed: {e}")),
+          Err(_) => Err("DNS lookup timed out".into()),
+        };
         if let Ok(mut g) = shards[sidx].lock() {
           g.in_flight.remove(key.as_ref());
           guard.3 = false;
@@ -164,9 +206,9 @@ impl SsrfDnsCache {
         let _ = tx.send(Some(result));
       }));
     }
-    let resolved = rx
-      .wait_for(Option::is_some)
+    let resolved = tokio::time::timeout(self.lookup_timeout, rx.wait_for(Option::is_some))
       .await
+      .map_err(|_| SsrfError::DnsResolutionFailed { host: norm.as_ref().to_owned(), reason: "DNS lookup timed out".into() })?
       .map_err(|e| SsrfError::DnsResolutionFailed { host: norm.as_ref().to_owned(), reason: e.to_string() })?
       .as_ref()
       .cloned()
