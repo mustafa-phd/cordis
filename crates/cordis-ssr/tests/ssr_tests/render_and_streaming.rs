@@ -63,11 +63,11 @@ fn render_head_hooks_deduplication_and_link_sanitization() {
   };
   let rendered = render_sync(dedupe_head.document("en", &PageInfo::new("/home", "Default"), h("body").child(frag.into_html().expect("frag"))));
   assert_eq!(rendered.matches("<title>").count(), 1);
-  assert!(rendered.contains("<title>Hook 2</title>") && rendered.matches("charset=\"utf-8\"").count() == 1);
+  assert!(rendered.contains("<title>Default</title>") && rendered.matches("charset=\"utf-8\"").count() == 1);
   assert_eq!(rendered.matches("description").count() + rendered.matches("DESCRIPTION").count(), 1);
-  assert!(rendered.contains("<meta name=\"description\" content=\"from-wasm\">") && rendered.contains("<meta property=\"OG:TITLE\" content=\"OG 2\">"));
+  assert!(rendered.contains("<meta name=\"description\" content=\"first\">") && rendered.contains("<meta property=\"og:title\" content=\"OG 1\">"));
   assert_eq!(rendered.matches("rel=\"canonical\"").count(), 1);
-  assert!(rendered.contains("<link rel=\"canonical\" href=\"/v2\">"));
+  assert!(rendered.contains("<link rel=\"canonical\" href=\"/v1\">"));
   assert!(!rendered.contains("/blocked.css"));
   for asset in ["/base.css", "/theme.css", "/wasm.woff2"] {
     assert_eq!(rendered.matches(asset).count(), 1);
@@ -138,8 +138,8 @@ fn in_place_head_dedupe_and_body_hoisting() {
   assert_eq!(
     render_sync(page),
     concat!(
-      "<!doctype html><html lang=\"en\"><head>", "<title>Title 2</title><meta charset=\"utf-8\"><meta NAME=\"DESCRIPTION\" content=\"desc-2\">",
-      "<meta PROPERTY=\"OG:TYPE\" content=\"article\"><LINK REL=\"CANONICAL\" href=\"/v2\"><link rel=\"stylesheet\" href=\"/main.css\"><link rel=\"modulepreload\" href=\"/app.js\">",
+      "<!doctype html><html lang=\"en\"><head>", "<TITLE>Title 1</TITLE><META CHARSET=\"latin1\"><meta name=\"description\" content=\"desc-1\">",
+      "<meta property=\"og:type\" content=\"website\"><link rel=\"canonical\" href=\"/v1\"><link rel=\"stylesheet\" href=\"/main.css\"><link rel=\"modulepreload\" href=\"/app.js\">",
       "<link rel=\"preload\" href=\"/f.woff2\" as=\"font\"><link rel=\"preload\" href=\"/f.woff2\"><style>a{color:red}</style><script src=\"/s1.js\"></script><!-- raw-1 -->",
       "<link rel=\"preload\" href=\"/f.woff2\" as=\"script\"><style>b{color:blue}</style><script src=\"/s2.js\"></script><!-- raw-2 --></head><body><p>body</p></body></html>",
     )
@@ -163,11 +163,11 @@ fn head_hoisting_raw_splicing_and_emit_once_variants() {
           Html::Head(vec![h("title").text("Final"), meta("DESCRIPTION", "v2"), stylesheet("/extra.css"), meta("robots", "noindex")]),
         ],
       ),
-      "<!doctype html><html lang=\"en\"><head><title>Final</title><meta name=\"DESCRIPTION\" content=\"v2\"><link rel=\"stylesheet\" href=\"/base.css\"><link rel=\"stylesheet\" href=\"/extra.css\"><meta name=\"robots\" content=\"noindex\"></head><body><p>c</p></body></html>",
+      "<!doctype html><html lang=\"en\"><head><title>Init</title><meta name=\"description\" content=\"v1\"><link rel=\"stylesheet\" href=\"/base.css\"><link rel=\"stylesheet\" href=\"/extra.css\"><meta name=\"robots\" content=\"noindex\"></head><body><p>c</p></body></html>",
     ),
     (
       fragment([Html::Head(vec![h("title").text("Early"), stylesheet("/x.css")]), h("p").text("mid"), h("head").children([h("title").text("Late"), stylesheet("/x.css"), stylesheet("/y.css")])]),
-      "<p>mid</p><head><title>Late</title><link rel=\"stylesheet\" href=\"/x.css\"><link rel=\"stylesheet\" href=\"/y.css\"></head>",
+      "<p>mid</p><head><title>Early</title><link rel=\"stylesheet\" href=\"/x.css\"><link rel=\"stylesheet\" href=\"/y.css\"></head>",
     ),
     (
       document("en", h("HEAD").child(h("title").text("Upper")), h("body").child(Html::Head(vec![meta("x", "1")]))),
@@ -180,7 +180,7 @@ fn head_hoisting_raw_splicing_and_emit_once_variants() {
         h("p").text("ok"),
         raw("</body></html>"),
       ]),
-      "<html><header>not-head</header><head><title>Raw</title><meta NAME=\"K\" content=\"v2\"><link rel=\"stylesheet\" href=\"/r.css\"></HeAd ><body><p>ok</p></body></html>",
+      "<html><header>not-head</header><head><title>Raw</title><meta name=\"k\" content=\"v1\"><link rel=\"stylesheet\" href=\"/r.css\"></HeAd ><body><p>ok</p></body></html>",
     ),
     (fragment([Html::Head(vec![]), h("p").text("plain")]), "<p>plain</p>"),
   ] {
@@ -252,7 +252,7 @@ async fn render_head_async_order_and_timeout_isolation() {
   assert!(sync_out.contains("sync-initial") && sync_out.contains("x-step-1") && sync_out.contains("x-step-3") && !sync_out.contains("x-step-2") && !sync_out.contains("x-step-4"));
 
   let async_out = render_sync(fragment(head.collect_async(&info).await));
-  assert!(async_out.contains("async-hook:/orders") && !async_out.contains("sync-initial") && async_out.contains("/async-canonical") && !async_out.contains("/sync-canonical"));
+  assert!(async_out.contains("sync-initial") && !async_out.contains("async-hook:/orders") && async_out.contains("/sync-canonical") && !async_out.contains("/async-canonical"));
   assert_eq!(async_out.matches("/app.css").count(), 1);
   assert_eq!(async_out.matches("/entry.js").count(), 1);
   let pos: Vec<usize> = ["x-step-1", "x-step-2", "x-step-3", "x-step-4"].iter().map(|k| async_out.find(k).expect(k)).collect();
@@ -260,10 +260,7 @@ async fn render_head_async_order_and_timeout_isolation() {
 
   let doc_out = render_to_string(head.document_async("en", &info, h("body").child(h("main").text("body"))).await).await;
   assert!(
-    doc_out.starts_with("<!doctype html><html lang=\"en\"><head>")
-      && doc_out.matches("<title>").count() == 1
-      && doc_out.contains("<title>Async Orders</title>")
-      && doc_out.contains("<main>body</main>")
+    doc_out.starts_with("<!doctype html><html lang=\"en\"><head>") && doc_out.matches("<title>").count() == 1 && doc_out.contains("<title>Orders</title>") && doc_out.contains("<main>body</main>")
   );
 
   // Timeout isolation in Fallback vs Strict
@@ -311,7 +308,7 @@ async fn render_head_async_concurrent_execution_preserves_order() {
     });
   let conc_opts = opts(StreamingMode::OutOfOrder, ErrorMode::Fallback, Some(Duration::from_secs(2)), Some(Duration::from_secs(2)));
   let conc_html = render_sync(fragment(conc.collect_async_with_options(&PageInfo::new("/c", "C"), &conc_opts).await.expect("concurrent ok")));
-  assert!(conc_html.contains("from-async-2") && !conc_html.contains("from-async-1") && !conc_html.contains("from-sync"));
+  assert!(conc_html.contains("from-sync") && !conc_html.contains("from-async-1") && !conc_html.contains("from-async-2"));
   let ord: Vec<usize> = ["x-order-0", "x-order-1", "x-order-2", "x-order-3"].iter().map(|k| conc_html.find(k).expect(k)).collect();
   assert!(ord.windows(2).all(|w| w[0] < w[1]));
 }
@@ -1148,7 +1145,7 @@ async fn deferred_head_waves_dedupe_and_chunk_ordering() {
   );
   let mut ws = render_stream(ooo_doc);
   let c0 = next_ok(&mut ws).await;
-  assert!(c0.starts_with("<!doctype html><html lang=\"en\"><head><title>Shell Hoisted</title><link rel=\"stylesheet\" href=\"/head.css\"><link rel=\"modulepreload\" href=\"/head.js\"><link rel=\"preload\" href=\"/font.woff2\" as=\"font\"><link rel=\"stylesheet\" href=\"/shell-hoisted.css\"></head><body>"));
+  assert!(c0.starts_with("<!doctype html><html lang=\"en\"><head><title>Init</title><link rel=\"stylesheet\" href=\"/head.css\"><link rel=\"modulepreload\" href=\"/head.js\"><link rel=\"preload\" href=\"/font.woff2\" as=\"font\"><link rel=\"stylesheet\" href=\"/shell-hoisted.css\"></head><body>"));
   let c1 = next_ok(&mut ws).await;
   let pos_body = c1.find("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>w0</p></template>").expect("body");
   let pos_head = c1.find("<template id=\"cordis-head-0\"><title>Wave 0</title><link rel=\"stylesheet\" href=\"/wave0.css\"><style>p{color:green}</style><!-- slot0 --></template>").expect("head");
@@ -1173,7 +1170,7 @@ async fn head_suspense_overrides_errors_and_timeouts() {
       [Html::Head(vec![h("title").text("Overridden"), meta("extra", "2")]), h("main").text("ok")],
     )
   };
-  let exp_hs = "<!doctype html><html lang=\"en\"><head><title>Overridden</title><meta charset=\"utf-8\"><meta name=\"s\" content=\"ready\"><meta name=\"after\" content=\"1\"><meta name=\"extra\" content=\"2\"></head><body><main>ok</main></body></html>";
+  let exp_hs = "<!doctype html><html lang=\"en\"><head><title>Init</title><meta charset=\"utf-8\"><meta name=\"s\" content=\"ready\"><meta name=\"after\" content=\"1\"><meta name=\"extra\" content=\"2\"></head><body><main>ok</main></body></html>";
   assert_eq!(render_to_string(make_head_susp()).await, exp_hs);
   assert_eq!(collect_stream_str(make_head_susp(), Some(in_order_opts(ErrorMode::Fallback))).await, exp_hs);
 
@@ -1186,7 +1183,7 @@ async fn head_suspense_overrides_errors_and_timeouts() {
       [Html::Head(vec![h("title").child(suspense("loading", async { Html::from("Hoisted Async") })), meta("extra", "yes")]), h("main").text("sync-body")],
     )
   };
-  let exp_hoisted = "<!doctype html><html lang=\"en\"><head><title>Hoisted Async</title><meta charset=\"utf-8\"><meta name=\"extra\" content=\"yes\"></head><body><main>sync-body</main></body></html>";
+  let exp_hoisted = "<!doctype html><html lang=\"en\"><head><title>Old</title><meta charset=\"utf-8\"><meta name=\"extra\" content=\"yes\"></head><body><main>sync-body</main></body></html>";
   assert_eq!(render_to_string(make_hoisted_susp()).await, exp_hoisted);
   assert_eq!(collect_stream_str(make_hoisted_susp(), Some(in_order_opts(ErrorMode::Fallback))).await, exp_hoisted);
 
@@ -1309,7 +1306,7 @@ async fn streaming_security_attrs_template_breakouts_and_linear_slots() {
   let def_chunk = collect_slot(attack.into_html().unwrap()).await;
   assert!(def_chunk.contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p>&lt;/template&gt;&lt;/TEMPLATE&gt;&lt;/TeMpLaTe&gt;</template>") && !def_chunk.contains("a()"));
   assert!(
-    def_chunk.contains(r#"<template id="cordis-head-0"><meta name="DESCRIPTION" content="second"><style>div{}<\/style><\/TEMPLATE></style></template>"#) && !def_chunk.contains("content=\"first\"")
+    def_chunk.contains(r#"<template id="cordis-head-0"><meta name="description" content="first"><style>div{}<\/style><\/TEMPLATE></style></template>"#) && !def_chunk.contains("content=\"second\"")
   );
 
   // 3. Out-of-order slot template escaping for raw chunks and structured elements
@@ -1848,14 +1845,14 @@ fn response_meta_header_count_size_and_head_collector_caps() {
   assert!(!default_meta.insert_header("x-ok", "v".repeat(DEFAULT_MAX_HEADER_VALUE_BYTES + 1)));
   assert!(!default_meta.redirect(302, format!("/{}", "a".repeat(DEFAULT_MAX_HEADER_VALUE_BYTES))));
 
-  // HeadCollector caps total collected elements while preserving key overrides
+  // HeadCollector caps total collected elements while preserving first-writer keys
   let mut head = RenderHead::new();
   head.register_fn(|_| (0..(DEFAULT_MAX_HEAD_ELEMENTS + 50)).map(|i| meta(format!("m-{i}"), "v")).collect());
   head.register_fn(|_| vec![meta("m-0", "override")]);
   let collected = head.collect(&PageInfo::new("/cap", "Cap"));
   assert_eq!(collected.len(), DEFAULT_MAX_HEAD_ELEMENTS);
   let html = render_sync(fragment(collected));
-  assert!(html.contains(r#"<meta name="m-0" content="override">"#));
+  assert!(html.contains(r#"<meta name="m-0" content="v">"#) && !html.contains("override"));
   assert!(!html.contains(&format!("m-{}", DEFAULT_MAX_HEAD_ELEMENTS)));
 }
 
@@ -1996,15 +1993,72 @@ async fn head_element_opengraph_charset_http_equiv_and_preload_dedup_and_streami
   assert!(stream.next().await.is_none());
 
   assert_eq!(shell.matches("charset=").count(), 1);
-  assert!(shell.contains(r#"<meta charset="utf-8">"#));
+  assert!(shell.contains(r#"<meta charset="iso-8859-1">"#));
   assert_eq!(shell.matches("og:title").count() + shell.matches("OG:TITLE").count(), 1);
-  assert!(shell.contains(r#"<meta property="OG:TITLE" content="Updated Title">"#));
+  assert!(shell.contains(r#"<meta property="og:title" content="Shell OG">"#));
   assert_eq!(shell.matches("x-ua-compatible").count(), 1);
-  assert!(shell.contains(r#"<meta http-equiv="x-ua-compatible" content="IE=edge">"#));
+  assert!(shell.contains(r#"<meta http-equiv="x-ua-compatible" content="IE=10">"#));
   assert_eq!(shell.matches("/font.woff2").count(), 1);
   assert!(shell.contains("http-equiv"));
   // Deferred chunk must omit duplicate /font.woff2 preload, emit new /hero.webp preload and content-language
   assert!(!deferred.contains("/font.woff2"));
   assert!(deferred.contains(r#"<link rel="preload" href="/hero.webp" as="image">"#));
   assert!(deferred.contains(r#"<meta http-equiv="content-language" content="en-US">"#));
+}
+
+#[test]
+fn fail_closed_csp_nonce_generation_and_shell_first_head_precedence() {
+  // 1. RenderOptions::try_for_request_with fails closed on CSPRNG failure or empty nonce
+  let base = RenderOptions::new().with_nonce("stale-nonce");
+  let err = base.try_for_request_with(|| Err(SsrError::Deferred("csprng unavailable".into()))).expect_err("must fail closed on CSPRNG failure");
+  assert_eq!(err, SsrError::Deferred("csprng unavailable".into()));
+
+  let empty_err = base.try_for_request_with(|| Ok(String::new())).expect_err("must reject empty nonce");
+  assert!(matches!(empty_err, SsrError::Deferred(ref m) if m.contains("empty nonce")));
+
+  let ok_opts = base.try_for_request_with(|| Ok("fresh-crypto-nonce".into())).expect("valid nonce");
+  assert_eq!(ok_opts.nonce.as_deref(), Some("fresh-crypto-nonce"));
+
+  // Disabled policy succeeds without invoking generator
+  let disabled = base.clone().with_nonce_policy(NoncePolicy::Disabled);
+  let disabled_opts = disabled.try_for_request_with(|| Err(SsrError::Deferred("must not be called".into()))).expect("disabled policy skips CSPRNG");
+  assert_eq!(disabled_opts.nonce, None);
+
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let req_opts = base.try_for_request().expect("OS CSPRNG available");
+    let n = req_opts.nonce.as_deref().expect("nonce generated");
+    assert_eq!(n.len(), 22);
+    assert_ne!(n, "stale-nonce");
+    let direct = generate_csp_nonce();
+    assert_eq!(direct.len(), 22);
+    assert_ne!(direct, n);
+  }
+
+  // 2. Shell-first HeadCollector precedence blocks plugin hijacking of title, canonical, viewport, charset, and description
+  let mut head = RenderHead::new();
+  head.register_fn(|_| {
+    vec![
+      h("title").text("Hijacked Title"),
+      HeadElement::Charset("iso-8859-1".into()).into_html(),
+      HeadElement::Meta { name: "viewport".into(), content: "hijacked".into() }.into_html(),
+      HeadElement::Link { rel: "canonical".into(), href: "https://evil.example/hijack".into() }.into_html(),
+      HeadElement::Meta { name: "description".into(), content: "Shell Description".into() }.into_html(),
+    ]
+  });
+  let plugin_frag = FragmentResponse {
+    slot_id: 1,
+    head: vec![
+      HeadElement::Meta { name: "description".into(), content: "Plugin Hijack".into() },
+      HeadElement::Link { rel: "canonical".into(), href: "https://phish.example/steal".into() },
+      HeadElement::Meta { name: "viewport".into(), content: "plugin-viewport".into() },
+    ],
+    body: FragmentBody::Text("plugin content".into()),
+  };
+  let rendered = render_sync(head.document("en", &PageInfo::new("/secure", "Shell Title"), h("body").child(plugin_frag.into_html().unwrap())));
+  assert!(rendered.contains("<title>Shell Title</title>") && !rendered.contains("Hijacked Title"));
+  assert!(rendered.contains(r#"<meta charset="utf-8">"#) && !rendered.contains("iso-8859-1"));
+  assert!(rendered.contains(r#"<meta name="viewport" content="width=device-width, initial-scale=1">"#) && !rendered.contains("hijacked") && !rendered.contains("plugin-viewport"));
+  assert!(rendered.contains(r#"<meta name="description" content="Shell Description">"#) && !rendered.contains("Plugin Hijack"));
+  assert!(rendered.contains(r#"<link rel="canonical" href="https://evil.example/hijack">"#) && !rendered.contains("https://phish.example/steal"));
 }

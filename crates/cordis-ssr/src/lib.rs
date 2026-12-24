@@ -23,12 +23,6 @@ use std::{
   sync::{Arc, Mutex, MutexGuard},
   time::Duration,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use std::{
-  collections::hash_map::RandomState,
-  hash::{BuildHasher, Hasher},
-  sync::atomic::{AtomicU64, Ordering},
-};
 
 pub const MAX_HEAD_COLLECT_DEPTH: usize = 64;
 pub const DEFAULT_MAX_HEAD_ELEMENTS: usize = 256;
@@ -325,15 +319,12 @@ impl HeadCollector {
                 self.0.push(n);
               }
             }
-            Some(k) => match self.1.get(&k).copied() {
-              Some(i) if !k.emit_once() => self.0[i] = n,
-              Some(_) => {}
-              None if self.0.len() < DEFAULT_MAX_HEAD_ELEMENTS => {
+            Some(k) => {
+              if !self.1.contains_key(&k) && self.0.len() < DEFAULT_MAX_HEAD_ELEMENTS {
                 self.1.insert(k, self.0.len());
                 self.0.push(n);
               }
-              None => {}
-            },
+            }
           },
         }
       }
@@ -461,15 +452,28 @@ pub trait IntoHtml {
 impl HeadElement {
   fn visit<T>(&self, out: &mut T, on_void: impl FnOnce(&mut T, &'static str, &[(&'static str, &str)]), on_style: impl FnOnce(&mut T, &str)) {
     match self {
-      Self::Meta { name, content } => on_void(out, "meta", &[("name", name), ("content", content)]),
-      Self::Link { rel, href } => {
-        if let Some(canonical_rel) = allowlisted_link_rel(rel.trim()) {
-          on_void(out, "link", &[("rel", canonical_rel), ("href", sanitize_url_slice(href))]);
+      Self::Meta { name, content } => {
+        if let Some(valid_name) = allowlisted_meta_name(name) {
+          on_void(out, "meta", &[("name", valid_name), ("content", content)]);
         }
       }
-      Self::Style(css) => on_style(out, css),
-      Self::PropertyMeta { property, content } if !property.trim().is_empty() => on_void(out, "meta", &[("property", property), ("content", content)]),
-      Self::PropertyMeta { .. } => {}
+      Self::Link { rel, href } => {
+        if let Some(canonical_rel) = allowlisted_link_rel(rel.trim())
+          && let Some(clean_href) = sanitize_head_link_url(canonical_rel, href)
+        {
+          on_void(out, "link", &[("rel", canonical_rel), ("href", clean_href)]);
+        }
+      }
+      Self::Style(css) => {
+        if is_safe_head_style(css) {
+          on_style(out, css);
+        }
+      }
+      Self::PropertyMeta { property, content } => {
+        if let Some(valid_prop) = allowlisted_meta_property(property) {
+          on_void(out, "meta", &[("property", valid_prop), ("content", content)]);
+        }
+      }
       Self::Charset(charset) => {
         if let Some(canonical) = allowlisted_charset(charset.trim()) {
           on_void(out, "meta", &[("charset", canonical)]);
@@ -482,18 +486,28 @@ impl HeadElement {
       }
       Self::Preload { href, as_type, crossorigin } => {
         let Some(canonical_as) = allowlisted_preload_as(as_type.trim()) else { return };
-        let href = sanitize_url_slice(href);
+        let trimmed_href = href.trim();
+        if !is_same_origin_path(trimmed_href) {
+          return;
+        }
         match crossorigin.as_deref() {
-          None => on_void(out, "link", &[("rel", "preload"), ("href", href), ("as", canonical_as)]),
+          None => on_void(out, "link", &[("rel", "preload"), ("href", trimmed_href), ("as", canonical_as)]),
           Some(co) => {
             if let Some(canonical_co) = allowlisted_crossorigin(co.trim()) {
-              on_void(out, "link", &[("rel", "preload"), ("href", href), ("as", canonical_as), ("crossorigin", canonical_co)]);
+              on_void(out, "link", &[("rel", "preload"), ("href", trimmed_href), ("as", canonical_as), ("crossorigin", canonical_co)]);
             }
           }
         }
       }
     }
   }
+}
+
+/// Returns `true` if `el` passes strict untrusted-plugin head validation and will be emitted.
+pub fn is_safe_head_element(el: &HeadElement) -> bool {
+  let mut emitted = false;
+  el.visit(&mut emitted, |flag, _, _| *flag = true, |flag, _| *flag = true);
+  emitted
 }
 impl IntoHtml for HeadElement {
   type Output = Html;
@@ -764,19 +778,11 @@ pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
   Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 /// Generates a fresh 128-bit cryptographic CSP nonce encoded as URL-safe base64 without padding.
+///
+/// Fails closed (panics) if the OS CSPRNG is unavailable; prefer [`try_generate_csp_nonce`] for fallible handling.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn generate_csp_nonce() -> String {
-  try_generate_csp_nonce().unwrap_or_else(|_| {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let mut bytes = [0u8; 16];
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let (mut h1, mut h2) = (RandomState::new().build_hasher(), RandomState::new().build_hasher());
-    h1.write_u64(n);
-    h2.write_u64(n.wrapping_add(1));
-    bytes[..8].copy_from_slice(&h1.finish().to_le_bytes());
-    bytes[8..].copy_from_slice(&h2.finish().to_le_bytes());
-    URL_SAFE_NO_PAD.encode(bytes)
-  })
+  try_generate_csp_nonce().expect("OS CSPRNG failed to generate CSP nonce")
 }
 
 #[derive(Clone)]
@@ -856,15 +862,38 @@ impl RenderOptions {
     self.response = response;
     self
   }
-  pub fn for_request(&self) -> Self {
+  pub fn try_for_request_with<F>(&self, gen_nonce: F) -> Result<Self, SsrError>
+  where
+    F: FnOnce() -> Result<String, SsrError>,
+  {
     let mut copy = self.clone();
     copy.response = ResponseMeta::new();
+    copy.nonce = if self.nonce_policy == NoncePolicy::PerRequest {
+      let nonce = gen_nonce()?;
+      if nonce.is_empty() {
+        return Err(SsrError::Deferred("CSP nonce generator returned empty nonce".into()));
+      }
+      Some(nonce)
+    } else {
+      None
+    };
+    Ok(copy)
+  }
+  pub fn try_for_request(&self) -> Result<Self, SsrError> {
     #[cfg(not(target_arch = "wasm32"))]
-    let nonce = (self.nonce_policy == NoncePolicy::PerRequest).then(try_generate_csp_nonce).and_then(Result::ok);
+    {
+      self.try_for_request_with(try_generate_csp_nonce)
+    }
     #[cfg(target_arch = "wasm32")]
-    let nonce = None;
-    copy.nonce = nonce;
-    copy
+    {
+      let mut copy = self.clone();
+      copy.response = ResponseMeta::new();
+      copy.nonce = None;
+      Ok(copy)
+    }
+  }
+  pub fn for_request(&self) -> Self {
+    self.try_for_request().expect("OS CSPRNG failed to generate per-request CSP nonce")
   }
 }
 
@@ -1031,7 +1060,13 @@ where
 }
 fn write_elem_attrs(attrs: &Attrs, out: &mut String) {
   for (n, v) in attrs {
-    if !valid_name(n) || is_event_handler_attr(n) || is_srcdoc_attr(n) {
+    if !valid_name(n)
+      || is_event_handler_attr(n)
+      || is_srcdoc_attr(n)
+      || has_ascii_prefix(n, b"data-cordis-")
+      || n.eq_ignore_ascii_case("data-cordis")
+      || ((n.eq_ignore_ascii_case("id") || n.eq_ignore_ascii_case("name")) && is_blocked_fragment_id(v))
+    {
       continue;
     }
     if is_url_attr(n) {
@@ -1706,6 +1741,180 @@ fn allowlisted_fragment_tag(tag: &str) -> Option<&'static str> {
 fn allowlisted_link_rel(rel: &str) -> Option<&'static str> {
   const ALLOWED: &[&str] = &["alternate", "author", "canonical", "dns-prefetch", "help", "icon", "license", "next", "nofollow", "noopener", "noreferrer", "preconnect", "prev"];
   lookup_sorted(rel, ALLOWED)
+}
+const MAX_META_KEY_LEN: usize = 64;
+fn is_meta_key_suffix_valid(s: &str) -> bool {
+  !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
+}
+fn allowlisted_meta_name(name: &str) -> Option<&str> {
+  const EXACT: &[&str] =
+    &["application-name", "author", "color-scheme", "creator", "description", "format-detection", "generator", "googlebot", "keywords", "publisher", "rating", "robots", "theme-color", "viewport"];
+  const PREFIXES: &[&[u8]] = &[b"twitter:", b"og:", b"article:", b"book:", b"profile:", b"music:", b"video:", b"dc.", b"apple-mobile-web-app-"];
+  if name.bytes().any(|b| b < 0x20 || b == 0x7F) {
+    return None;
+  }
+  let t = name.trim_matches(' ');
+  if t.is_empty() || t.len() > MAX_META_KEY_LEN || t.bytes().any(|b| b == b' ') {
+    return None;
+  }
+  if EXACT.iter().any(|&cand| t.eq_ignore_ascii_case(cand)) {
+    return Some(t);
+  }
+  if PREFIXES.iter().any(|&p| has_ascii_prefix(t, p) && is_meta_key_suffix_valid(&t[p.len()..])) {
+    return Some(t);
+  }
+  None
+}
+fn allowlisted_meta_property(property: &str) -> Option<&str> {
+  const PREFIXES: &[&[u8]] = &[b"og:", b"article:", b"book:", b"profile:", b"music:", b"video:", b"product:", b"twitter:", b"fb:"];
+  if property.bytes().any(|b| b < 0x20 || b == 0x7F) {
+    return None;
+  }
+  let t = property.trim_matches(' ');
+  if t.is_empty() || t.len() > MAX_META_KEY_LEN || t.bytes().any(|b| b == b' ') {
+    return None;
+  }
+  PREFIXES.iter().any(|&p| has_ascii_prefix(t, p) && is_meta_key_suffix_valid(&t[p.len()..])).then_some(t)
+}
+fn is_same_origin_path(url: &str) -> bool {
+  url.starts_with('/') && !url.bytes().any(|b| b <= 0x20 || b == 0x7F) && !is_protocol_relative(url)
+}
+fn is_http_or_https_url(url: &str) -> bool {
+  (has_ascii_prefix(url, b"https://") || has_ascii_prefix(url, b"http://")) && !url.bytes().any(|b| b <= 0x20 || b == 0x7F)
+}
+fn sanitize_head_link_url<'a>(canonical_rel: &str, url: &'a str) -> Option<&'a str> {
+  let t = url.trim_matches(|c: char| (c as u32) <= 0x20);
+  if t.is_empty() {
+    return None;
+  }
+  if matches!(canonical_rel, "dns-prefetch" | "preconnect") {
+    return is_same_origin_path(t).then_some(t);
+  }
+  if is_same_origin_path(t) || is_http_or_https_url(t) {
+    return Some(t);
+  }
+  if is_protocol_relative(t) {
+    return Some("about:blank");
+  }
+  if let Some(i) = t.find([':', '/', '?', '#'])
+    && t.as_bytes()[i] == b':'
+  {
+    let scheme = &t[..i];
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("mailto") || scheme.eq_ignore_ascii_case("tel") {
+      return None;
+    }
+    return Some("about:blank");
+  }
+  None
+}
+fn is_css_ident_byte(b: u8) -> bool {
+  b.is_ascii_alphanumeric() || b == b'-'
+}
+fn contains_css_token(hay: &[u8], needle: &[u8], need_ident_boundary: bool, trailing: Option<u8>) -> bool {
+  let mut i = 0;
+  while let Some(rel) = memchr(needle[0], &hay[i..]) {
+    let pos = i + rel;
+    let boundary_ok = !need_ident_boundary || pos == 0 || !is_css_ident_byte(hay[pos - 1]);
+    if boundary_ok && hay[pos..].starts_with(needle) {
+      let mut after = pos + needle.len();
+      match trailing {
+        None => return true,
+        Some(tc) => {
+          while hay.get(after).is_some_and(u8::is_ascii_whitespace) {
+            after += 1;
+          }
+          if hay.get(after) == Some(&tc) {
+            return true;
+          }
+        }
+      }
+    }
+    i = pos + 1;
+  }
+  false
+}
+fn is_safe_head_style(css: &str) -> bool {
+  let b = css.as_bytes();
+  if memchr(0, b).is_some() {
+    return false;
+  }
+  let mut norm = Vec::with_capacity(b.len());
+  let mut i = 0;
+  while i < b.len() {
+    if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+      i += 2;
+      let mut closed = false;
+      while i + 1 < b.len() {
+        if b[i] == b'*' && b[i + 1] == b'/' {
+          i += 2;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if !closed {
+        return false;
+      }
+      continue;
+    }
+    if b[i] == b'\\' {
+      i += 1;
+      if i >= b.len() {
+        break;
+      }
+      if b[i] == b'\r' && b.get(i + 1) == Some(&b'\n') {
+        i += 2;
+        continue;
+      }
+      if matches!(b[i], b'\n' | b'\r' | b'\x0C') {
+        i += 1;
+        continue;
+      }
+      if b[i].is_ascii_hexdigit() {
+        let mut val = 0u32;
+        let mut count = 0usize;
+        while count < 6 && i < b.len() && b[i].is_ascii_hexdigit() {
+          let d = match b[i] {
+            c @ b'0'..=b'9' => (c - b'0') as u32,
+            c @ b'a'..=b'f' => (c - b'a' + 10) as u32,
+            c => (c - b'A' + 10) as u32,
+          };
+          val = (val << 4) | d;
+          i += 1;
+          count += 1;
+        }
+        if b.get(i) == Some(&b'\r') && b.get(i + 1) == Some(&b'\n') {
+          i += 2;
+        } else if b.get(i).is_some_and(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C')) {
+          i += 1;
+        }
+        if val == 0 {
+          return false;
+        }
+        norm.push(if val < 0x80 { (val as u8).to_ascii_lowercase() } else { 0xFF });
+      } else {
+        norm.push(b[i].to_ascii_lowercase());
+        i += 1;
+      }
+      continue;
+    }
+    norm.push(b[i].to_ascii_lowercase());
+    i += 1;
+  }
+  const FORBIDDEN: &[(&[u8], bool, Option<u8>)] = &[
+    (b"@import", false, None),
+    (b"@charset", false, None),
+    (b"javascript", true, Some(b':')),
+    (b"vbscript", true, Some(b':')),
+    (b"data", true, Some(b':')),
+    (b"expression", true, Some(b'(')),
+    (b"-moz-binding", true, None),
+    (b"behavior", true, Some(b':')),
+    (b"url", true, Some(b'(')),
+    (b"image-set", true, Some(b'(')),
+    (b"-webkit-image-set", true, Some(b'(')),
+  ];
+  !FORBIDDEN.iter().any(|&(needle, boundary, trailing)| contains_css_token(&norm, needle, boundary, trailing))
 }
 fn allowlisted_charset(charset: &str) -> Option<&'static str> {
   const ALLOWED: &[&str] = &["iso-8859-1", "us-ascii", "utf-8", "windows-1252"];
