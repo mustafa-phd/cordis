@@ -1,0 +1,255 @@
+#[cfg(unix)]
+use crate::common::create_fifo;
+use crate::common::{TestDir, confined_local_fs, local_fs, next_matching_event};
+use cordis_fs::local::confine::{
+  ConfineError, canonicalize_confined, canonicalize_under_canon_root, has_traversal_or_abs, normalize_confined_rel_path, read_bounded_bytes, read_bounded_bytes_async, read_bounded_string,
+  read_bounded_string_async, read_bounded_string_nofollow,
+};
+use cordis_fs::local::safe_open::{
+  SafeOpenOptions, create_dir_all_leaf_nofollow, create_dir_all_nofollow, is_symlink_io_error, open_dir_leaf_nofollow, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow,
+  open_file_nofollow_in, open_file_nofollow_in_dir,
+};
+use cordis_fs::local::watcher::{classify_event_kind, map_event_kind, merge_event_kind};
+use cordis_fs::{FileTimes, FsErrorCode, FsIntercept, FsPermissionSet, RemoveOptions, StatOptions, WatchEventKind, WatchFilter, WatchOptions, WriteOptions};
+use futures_util::StreamExt;
+use notify::event::{CreateKind, DataChange, EventKind, ModifyKind, RemoveKind, RenameMode};
+use std::path::Path;
+use std::time::Duration;
+
+#[tokio::test]
+async fn local_fs_crud_atomic_exclusive_conditional_and_walk() {
+  let dir = TestDir::new("local-crud");
+  let fs = local_fs();
+
+  let f_url = dir.url("sub/hello.txt");
+  fs.mkdir_all(dir.url("sub/")).await.unwrap();
+  fs.write_file_with(&f_url, "hello world", WriteOptions { atomic: true, ..Default::default() }).await.unwrap();
+  assert_eq!(fs.read_text(&f_url).await.unwrap(), "hello world");
+
+  // Range read & append via FileRef.
+  let fref = fs.file(&f_url).unwrap();
+  assert_eq!(fref.slice(Some(0), Some(5)).text().await.unwrap(), "hello");
+  fref.append("!").await.unwrap();
+  assert_eq!(fref.text().await.unwrap(), "hello world!");
+
+  // Conditional write (atomic) and version mismatch.
+  let st = fs.stat(&f_url).await.unwrap();
+  let ver = st.version.clone().unwrap();
+  let bad = fs.write_file_with(&f_url, "bad", WriteOptions { atomic: true, if_match: Some("stale".into()), ..Default::default() }).await.unwrap_err();
+  assert_eq!(bad.code, FsErrorCode::VersionMismatch);
+  fs.write_file_with(&f_url, "v2", WriteOptions { atomic: true, if_match: Some(ver), ..Default::default() }).await.unwrap();
+  assert_eq!(fs.read_text(&f_url).await.unwrap(), "v2");
+
+  // Exclusive write (atomic).
+  let ex_url = dir.url("sub/excl.txt");
+  fs.write_file_with(&ex_url, "once", WriteOptions { atomic: true, exclusive: true, ..Default::default() }).await.unwrap();
+  assert_eq!(fs.write_file_with(&ex_url, "twice", WriteOptions { atomic: true, exclusive: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+
+  // Truncate, set_permissions, set_times, copy (including self-copy), rename, remove.
+  fs.truncate(&ex_url, 2).await.unwrap();
+  assert_eq!(fs.read_text(&ex_url).await.unwrap(), "on");
+  fs.set_permissions(&ex_url, 0o600).await.unwrap();
+  fs.file(&ex_url).unwrap().set_times(FileTimes { accessed_ms: None, modified_ms: Some(1_700_000_000_000) }).await.unwrap();
+
+  let cp_url = dir.url("sub/copy.txt");
+  assert_eq!(fs.copy(&ex_url, &ex_url).await.unwrap(), 2);
+  assert_eq!(fs.copy(&ex_url, &cp_url).await.unwrap(), 2);
+  let mv_url = dir.url("sub/moved.txt");
+  fs.rename(&cp_url, &mv_url).await.unwrap();
+  assert!(fs.exists(&mv_url).await.unwrap());
+  assert!(!fs.exists(&cp_url).await.unwrap());
+
+  // Walk, glob, readdir, resolve_and_stat_batch.
+  let globs: Vec<_> = fs.glob(dir.url(""), ["**/*.txt"]).filter_map(|r| async { r.ok() }).collect().await;
+  assert_eq!(globs.len(), 3);
+
+  let batch = fs.resolve_and_stat_batch(&[f_url.clone(), dir.url("nope.txt")], StatOptions::default()).await.unwrap();
+  assert!(batch[0].is_ok());
+  assert_eq!(batch[1].as_ref().unwrap_err().code, FsErrorCode::NotFound);
+
+  // Ensure no leaked temp files in sub/.
+  let entries = fs.readdir(dir.url("sub/")).await.unwrap();
+  assert!(!entries.iter().any(|e| e.name().contains(".cordis-tmp-")));
+
+  fs.remove_with(dir.url("sub/"), RemoveOptions { recursive: true, force: false }).await.unwrap();
+  assert!(!fs.exists(dir.url("sub/")).await.unwrap());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_confinement_blocks_symlink_escapes_without_leaking_target() {
+  let root = TestDir::new("conf-root");
+  let outside = TestDir::new("conf-outside");
+  let secret_file = outside.write("secret.txt", "classified");
+  root.write("inside.txt", "public");
+  root.symlink("inside.txt", "good_link.txt");
+  root.symlink(&secret_file, "escape_abs.txt");
+  root.symlink(outside.path(), "escape_dir");
+  root.symlink("../../../../etc/passwd", "escape_rel.txt");
+
+  let fs = confined_local_fs(&root.url(""), FsPermissionSet::ALL);
+
+  // Allowed operations inside root (including internal symlinks).
+  assert_eq!(fs.read_text(root.url("inside.txt")).await.unwrap(), "public");
+  assert_eq!(fs.read_text(root.url("good_link.txt")).await.unwrap(), "public");
+  assert_eq!(fs.realpath(root.url("good_link.txt")).await.unwrap(), root.url("inside.txt"));
+  fs.symlink("inside.txt", root.url("created_good_link")).await.unwrap();
+  assert_eq!(fs.file(root.url("created_good_link")).unwrap().text().await.unwrap(), "public");
+
+  // Direct outside access denied.
+  let out_u = outside.url("secret.txt");
+  assert_eq!(fs.read_text(&out_u).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+  // Symlink escape attempts must fail uniformly with InterceptDenied and never leak outside path.
+  let outside_str = outside.path().to_string_lossy().to_string();
+  let assert_blocked = |err: cordis_fs::FsError, label: &str| {
+    assert_eq!(err.code, FsErrorCode::InterceptDenied, "{label}: expected InterceptDenied, got {err:?}");
+    assert!(!err.message.contains(&outside_str), "{label}: leaked outside path in message: {}", err.message);
+    if let Some(u) = &err.url {
+      assert!(!u.as_str().contains(&outside_str), "{label}: leaked outside path in url: {u}");
+    }
+  };
+
+  let esc = root.url("escape_abs.txt");
+  assert_blocked(fs.read_text(&esc).await.unwrap_err(), "read escape_abs");
+  assert_blocked(fs.write_file(&esc, "x").await.unwrap_err(), "write escape_abs");
+  assert_blocked(fs.write_file_with(&esc, "x", WriteOptions { atomic: true, ..Default::default() }).await.unwrap_err(), "atomic write escape_abs");
+  assert_blocked(fs.stat(&esc).await.unwrap_err(), "stat escape_abs");
+  assert_blocked(fs.realpath(&esc).await.unwrap_err(), "realpath escape_abs");
+  assert_blocked(fs.truncate(&esc, 0).await.unwrap_err(), "truncate escape_abs");
+  assert_blocked(fs.set_permissions(&esc, 0o644).await.unwrap_err(), "set_permissions escape_abs");
+  assert_blocked(fs.copy(&esc, root.url("stolen.txt")).await.unwrap_err(), "copy from escape_abs");
+  assert_blocked(fs.watch(&esc).err().unwrap(), "watch escape_abs");
+
+  let esc_dir_file = root.url("escape_dir/secret.txt");
+  assert_blocked(fs.read_text(&esc_dir_file).await.unwrap_err(), "read via escape_dir");
+  assert_blocked(fs.readdir(root.url("escape_dir/")).await.err().unwrap(), "readdir escape_dir");
+
+  // Creating an escaping symlink inside confinement is blocked.
+  assert_eq!(fs.symlink(secret_file.to_string_lossy().to_string(), root.url("bad_sym")).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(fs.symlink("../outside", root.url("bad_rel_sym")).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+  // Outside secret file must remain untouched.
+  assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), "classified");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fifo_is_rejected_non_blockingly_everywhere() {
+  let dir = TestDir::new("fifo");
+  let fifo = dir.join("pipe.fifo");
+  create_fifo(&fifo);
+  let fifo_url = dir.url("pipe.fifo");
+  let fs = local_fs();
+  let dl = Duration::from_secs(2);
+
+  let r = tokio::time::timeout(dl, fs.read_text(&fifo_url)).await.expect("read hung on fifo").unwrap_err();
+  assert_eq!(r.code, FsErrorCode::NotSupported);
+
+  let w = tokio::time::timeout(dl, fs.write_file(&fifo_url, "data")).await.expect("write hung on fifo").unwrap_err();
+  assert_eq!(w.code, FsErrorCode::NotSupported);
+
+  let t = tokio::time::timeout(dl, fs.truncate(&fifo_url, 0)).await.expect("truncate hung on fifo").unwrap_err();
+  assert_eq!(t.code, FsErrorCode::NotSupported);
+
+  let st = tokio::time::timeout(dl, fs.file(&fifo_url).unwrap().set_times(FileTimes { accessed_ms: None, modified_ms: Some(1_700_000_000_000) })).await.expect("set_times hung on fifo").unwrap_err();
+  assert_eq!(st.code, FsErrorCode::NotSupported);
+
+  let werr = fs.watch(&fifo_url).err().expect("watch should reject fifo");
+  assert_eq!(werr.code, FsErrorCode::NotSupported);
+
+  assert!(open_file_nofollow(&fifo, SafeOpenOptions::read_only()).is_err());
+  assert!(read_bounded_string_nofollow(&fifo, 1024).is_err());
+}
+
+#[tokio::test]
+async fn safe_open_and_confine_primitives() {
+  let dir = TestDir::new("safe-open");
+  let outside = TestDir::new("safe-open-out");
+  let f = dir.write("a/b.txt", "content");
+  outside.write("ext.txt", "ext");
+
+  assert_eq!(normalize_confined_rel_path(Path::new("a/./b/../c")), Some(Path::new("a/c").to_path_buf()));
+  assert_eq!(normalize_confined_rel_path(Path::new("../escape")), None);
+  assert!(has_traversal_or_abs(Path::new("../x")));
+  assert!(has_traversal_or_abs(Path::new("/abs")));
+  assert!(!has_traversal_or_abs(Path::new("a/b.txt")));
+
+  assert!(canonicalize_confined(dir.path(), &f, false).is_ok());
+  assert!(matches!(canonicalize_confined(dir.path(), &outside.join("ext.txt"), false), Err(ConfineError::Escapes)));
+  assert!(canonicalize_under_canon_root(dir.path(), dir.path(), true).is_ok());
+  assert!(matches!(canonicalize_under_canon_root(dir.path(), dir.path(), false), Err(ConfineError::Escapes)));
+
+  assert_eq!(read_bounded_bytes(&f, 16).unwrap(), b"content");
+  assert!(read_bounded_bytes(&f, 3).is_err());
+  assert_eq!(read_bounded_string(&f, 16).unwrap(), "content");
+  assert_eq!(read_bounded_string_nofollow(&f, 16).unwrap(), "content");
+  assert_eq!(read_bounded_bytes_async(&f, 16).await.unwrap(), b"content");
+  assert_eq!(read_bounded_string_async(&f, 16).await.unwrap(), "content");
+
+  let anchor = open_dir_nofollow(dir.path()).unwrap();
+  assert!(open_file_nofollow_in_dir(&anchor, Path::new("a/b.txt"), SafeOpenOptions::read_only()).is_ok());
+  assert!(open_file_nofollow_in_dir(&anchor, Path::new("../x"), SafeOpenOptions::read_only()).is_err());
+  assert!(open_file_nofollow_in(dir.path(), Path::new("a/b.txt"), SafeOpenOptions::read_only()).is_ok());
+  assert!(create_dir_all_nofollow(&dir.join("new/nested"), Some(0o755)).is_ok());
+  assert!(create_dir_all_leaf_nofollow(&dir.join("leaf/nested"), Some(0o755)).is_ok());
+
+  #[cfg(unix)]
+  {
+    dir.symlink(&f, "leaf_sym.txt");
+    dir.symlink(dir.join("a"), "dir_sym");
+    let err = open_file_nofollow_in_dir(&anchor, Path::new("leaf_sym.txt"), SafeOpenOptions::read_only()).unwrap_err();
+    assert!(is_symlink_io_error(&err, &anchor, Path::new("leaf_sym.txt")));
+    assert!(open_file_leaf_nofollow(&dir.join("leaf_sym.txt"), SafeOpenOptions::read_only()).is_err());
+    assert!(open_dir_leaf_nofollow(&dir.join("dir_sym")).is_err());
+    assert!(open_file_leaf_nofollow(&dir.join("dir_sym/b.txt"), SafeOpenOptions::read_only()).is_ok());
+    assert!(open_file_nofollow(&dir.join("dir_sym/b.txt"), SafeOpenOptions::read_only()).is_err());
+  }
+}
+
+#[test]
+fn watcher_kind_classification_and_merging() {
+  assert_eq!(map_event_kind(&EventKind::Create(CreateKind::File)), Some(WatchEventKind::Create));
+  assert_eq!(classify_event_kind(&EventKind::Create(CreateKind::Folder), true, true, false), Some(WatchEventKind::CreateDir));
+  assert_eq!(classify_event_kind(&EventKind::Remove(RemoveKind::Folder), false, false, true), Some(WatchEventKind::RemoveDir));
+  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Data(DataChange::Content)), true, true, false), None);
+  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::To)), true, true, false), Some(WatchEventKind::CreateDir));
+  assert_eq!(merge_event_kind(WatchEventKind::Create, WatchEventKind::Modify), WatchEventKind::Create);
+  assert_eq!(merge_event_kind(WatchEventKind::Create, WatchEventKind::Remove), WatchEventKind::Remove);
+  assert_eq!(merge_event_kind(WatchEventKind::Any, WatchEventKind::Modify), WatchEventKind::Modify);
+}
+
+#[tokio::test]
+async fn local_watcher_events_filtering_and_policy_confinement() {
+  let dir = TestDir::new("watch-dir");
+  dir.mkdir("allowed");
+  dir.mkdir("denied");
+
+  let fs = local_fs();
+  let intercept = FsIntercept::allow(dir.url("allowed/").as_str(), FsPermissionSet::ALL);
+  let confined = fs.with_intercept(intercept).unwrap();
+
+  let opts = WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Patterns(vec!["**/*.txt".into()])) };
+  let watcher = confined.watch_with(dir.url("allowed/"), opts).unwrap();
+  let mut stream = watcher.stream(32);
+  watcher.ready().await;
+
+  dir.write("allowed/skip.tmp", "tmp");
+  dir.write("denied/secret.txt", "no");
+  dir.write("allowed/ignore.md", "md");
+  dir.write("allowed/hit.txt", "yes");
+
+  let ev = next_matching_event(&mut stream, Duration::from_secs(3), |e| e.url.as_str().ends_with("/allowed/hit.txt")).await;
+  assert!(ev.is_some(), "expected watch event for allowed/hit.txt");
+
+  dir.write("allowed/hit.txt", "modified");
+  let ev_mod = next_matching_event(&mut stream, Duration::from_secs(3), |e| e.url.as_str().ends_with("/allowed/hit.txt")).await;
+  assert!(ev_mod.is_some(), "expected modify event for allowed/hit.txt");
+
+  std::fs::remove_file(dir.join("allowed/hit.txt")).unwrap();
+  let ev_rem = next_matching_event(&mut stream, Duration::from_secs(3), |e| e.url.as_str().ends_with("/allowed/hit.txt") && e.kind == WatchEventKind::Remove).await;
+  assert!(ev_rem.is_some(), "expected remove event for allowed/hit.txt");
+
+  watcher.dispose();
+  assert!(watcher.is_closed());
+}
