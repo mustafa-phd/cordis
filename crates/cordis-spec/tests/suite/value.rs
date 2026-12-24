@@ -1200,6 +1200,234 @@ fn untagged_config_value_caps_forged_size_hint_without_oom() {
     assert_eq!(map_lenient.0, ConfigValue::object(vec![("a".into(), ConfigValue::Int(10)), ("b".into(), ConfigValue::Bool(true))]));
     let map_strict: cordis_spec::value::UntaggedConfigValue<true> = serde::Deserialize::deserialize(ForgedContainer::Map(hint, map_entries)).expect("strict forged map");
     assert_eq!(map_strict.0, ConfigValue::object(vec![("a".into(), ConfigValue::Int(10)), ("b".into(), ConfigValue::Bool(true))]));
+
+    // Verify the underlying allocation capacity itself is tightly bounded (<= 256).
+    let ConfigValue::Array(arr) = empty_seq_lenient.0 else { panic!("expected array") };
+    assert!(arr.capacity() <= 256, "forged seq preallocated {} slots", arr.capacity());
+    let ConfigValue::Object(obj) = empty_map_lenient.0 else { panic!("expected object") };
+    let cap = obj.into_entries().capacity();
+    assert!(cap <= 256, "forged map preallocated {cap} slots");
+  }
+}
+
+struct TruncatedForgedSeq(usize);
+impl<'de> serde::de::SeqAccess<'de> for TruncatedForgedSeq {
+  type Error = serde::de::value::Error;
+  fn next_element_seed<T: serde::de::DeserializeSeed<'de>>(&mut self, _seed: T) -> Result<Option<T::Value>, Self::Error> {
+    Err(serde::de::Error::custom("unexpected EOF in binary seq"))
+  }
+  fn size_hint(&self) -> Option<usize> {
+    Some(self.0)
+  }
+}
+
+struct TruncatedForgedMap(usize);
+impl<'de> serde::de::MapAccess<'de> for TruncatedForgedMap {
+  type Error = serde::de::value::Error;
+  fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(&mut self, _seed: K) -> Result<Option<K::Value>, Self::Error> {
+    Err(serde::de::Error::custom("unexpected EOF in binary map"))
+  }
+  fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(&mut self, _seed: V) -> Result<V::Value, Self::Error> {
+    Err(serde::de::Error::custom("unexpected EOF in binary map value"))
+  }
+  fn size_hint(&self) -> Option<usize> {
+    Some(self.0)
+  }
+}
+
+enum TruncatedForgedDeserializer {
+  Seq(usize),
+  Map(usize),
+}
+impl<'de> serde::Deserializer<'de> for TruncatedForgedDeserializer {
+  type Error = serde::de::value::Error;
+  fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    match self {
+      Self::Seq(hint) => visitor.visit_seq(TruncatedForgedSeq(hint)),
+      Self::Map(hint) => visitor.visit_map(TruncatedForgedMap(hint)),
+    }
+  }
+  serde::forward_to_deserialize_any! {
+    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+    bytes byte_buf option unit unit_struct newtype_struct seq tuple
+    tuple_struct map struct enum identifier ignored_any
+  }
+}
+
+#[test]
+fn untagged_config_value_rejects_truncated_spoofed_size_hint_without_oom() {
+  for hint in [usize::MAX, 1_usize << 40, 1_000_000_000] {
+    let err_seq_lenient = <cordis_spec::UntaggedConfigValue as serde::Deserialize>::deserialize(TruncatedForgedDeserializer::Seq(hint)).unwrap_err();
+    assert!(err_seq_lenient.to_string().contains("unexpected EOF in binary seq"));
+
+    let err_seq_strict = <cordis_spec::value::UntaggedConfigValue<true> as serde::Deserialize>::deserialize(TruncatedForgedDeserializer::Seq(hint)).unwrap_err();
+    assert!(err_seq_strict.to_string().contains("unexpected EOF in binary seq"));
+
+    let err_map_lenient = <cordis_spec::UntaggedConfigValue as serde::Deserialize>::deserialize(TruncatedForgedDeserializer::Map(hint)).unwrap_err();
+    assert!(err_map_lenient.to_string().contains("unexpected EOF in binary map"));
+
+    let err_map_strict = <cordis_spec::value::UntaggedConfigValue<true> as serde::Deserialize>::deserialize(TruncatedForgedDeserializer::Map(hint)).unwrap_err();
+    assert!(err_map_strict.to_string().contains("unexpected EOF in binary map"));
+  }
+}
+
+// Minimal zero-dependency JSON Deserializer with NO internal recursion limit,
+// ensuring UntaggedConfigValue enforces its own depth bound independently of serde_json.
+struct UnboundedJsonDe<'de> {
+  input: &'de [u8],
+  pos: usize,
+}
+impl<'de> UnboundedJsonDe<'de> {
+  fn new(s: &'de str) -> Self {
+    Self { input: s.as_bytes(), pos: 0 }
+  }
+  fn skip_ws(&mut self) {
+    while self.pos < self.input.len() && self.input[self.pos].is_ascii_whitespace() {
+      self.pos += 1;
+    }
+  }
+  fn peek(&mut self) -> Option<u8> {
+    self.skip_ws();
+    self.input.get(self.pos).copied()
+  }
+  fn parse_str(&mut self) -> Result<&'de str, serde::de::value::Error> {
+    self.skip_ws();
+    if self.input.get(self.pos) != Some(&b'"') {
+      return Err(serde::de::Error::custom("expected '\"'"));
+    }
+    self.pos += 1;
+    let start = self.pos;
+    while self.pos < self.input.len() && self.input[self.pos] != b'"' {
+      self.pos += 1;
+    }
+    if self.pos >= self.input.len() {
+      return Err(serde::de::Error::custom("unterminated string"));
+    }
+    let s = std::str::from_utf8(&self.input[start..self.pos]).map_err(serde::de::Error::custom)?;
+    self.pos += 1;
+    Ok(s)
+  }
+}
+impl<'de> serde::de::SeqAccess<'de> for &mut UnboundedJsonDe<'de> {
+  type Error = serde::de::value::Error;
+  fn next_element_seed<T: serde::de::DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
+    if self.peek() == Some(b']') {
+      self.pos += 1;
+      return Ok(None);
+    }
+    let val = seed.deserialize(&mut **self)?;
+    if self.peek() == Some(b',') {
+      self.pos += 1;
+    }
+    Ok(Some(val))
+  }
+}
+impl<'de> serde::de::MapAccess<'de> for &mut UnboundedJsonDe<'de> {
+  type Error = serde::de::value::Error;
+  fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
+    if self.peek() == Some(b'}') {
+      self.pos += 1;
+      return Ok(None);
+    }
+    let key = seed.deserialize(&mut **self)?;
+    if self.peek() != Some(b':') {
+      return Err(serde::de::Error::custom("expected ':'"));
+    }
+    self.pos += 1;
+    Ok(Some(key))
+  }
+  fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
+    let val = seed.deserialize(&mut **self)?;
+    if self.peek() == Some(b',') {
+      self.pos += 1;
+    }
+    Ok(val)
+  }
+}
+impl<'de> serde::Deserializer<'de> for &mut UnboundedJsonDe<'de> {
+  type Error = serde::de::value::Error;
+  fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    match self.peek() {
+      Some(b'[') => {
+        self.pos += 1;
+        visitor.visit_seq(self)
+      }
+      Some(b'{') => {
+        self.pos += 1;
+        visitor.visit_map(self)
+      }
+      Some(b'"') => visitor.visit_borrowed_str(self.parse_str()?),
+      Some(b't') if self.input[self.pos..].starts_with(b"true") => {
+        self.pos += 4;
+        visitor.visit_bool(true)
+      }
+      Some(b'f') if self.input[self.pos..].starts_with(b"false") => {
+        self.pos += 5;
+        visitor.visit_bool(false)
+      }
+      Some(b'n') if self.input[self.pos..].starts_with(b"null") => {
+        self.pos += 4;
+        visitor.visit_unit()
+      }
+      Some(b'0'..=b'9' | b'-') => {
+        let start = self.pos;
+        if self.input[self.pos] == b'-' {
+          self.pos += 1;
+        }
+        while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
+          self.pos += 1;
+        }
+        let n: i64 = std::str::from_utf8(&self.input[start..self.pos]).map_err(serde::de::Error::custom)?.parse().map_err(serde::de::Error::custom)?;
+        visitor.visit_i64(n)
+      }
+      _ => Err(serde::de::Error::custom("unexpected JSON token")),
+    }
+  }
+  serde::forward_to_deserialize_any! {
+    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+    bytes byte_buf option unit unit_struct newtype_struct seq tuple
+    tuple_struct map struct enum identifier ignored_any
+  }
+}
+
+#[test]
+fn untagged_config_value_enforces_depth_limit_on_raw_json_payloads() {
+  use cordis_spec::schema::MAX_SCHEMA_DEPTH;
+
+  let json_arr = |depth: usize| format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+  let json_obj = |depth: usize| format!("{}1{}", "{\"a\":".repeat(depth), "}".repeat(depth));
+  let json_mixed = |depth: usize| {
+    let mut open = String::new();
+    let mut close = String::new();
+    for i in 0..depth {
+      if i % 2 == 0 {
+        open.push('[');
+        close.insert(0, ']');
+      } else {
+        open.push_str("{\"k\":");
+        close.insert(0, '}');
+      }
+    }
+    format!("{open}true{close}")
+  };
+
+  // Exact MAX_SCHEMA_DEPTH succeeds on raw JSON arrays, objects, and alternating nesting.
+  for ok_json in [json_arr(MAX_SCHEMA_DEPTH), json_obj(MAX_SCHEMA_DEPTH), json_mixed(MAX_SCHEMA_DEPTH)] {
+    let mut de_lenient = UnboundedJsonDe::new(&ok_json);
+    assert!(<cordis_spec::UntaggedConfigValue as serde::Deserialize>::deserialize(&mut de_lenient).is_ok());
+    let mut de_strict = UnboundedJsonDe::new(&ok_json);
+    assert!(<cordis_spec::value::UntaggedConfigValue<true> as serde::Deserialize>::deserialize(&mut de_strict).is_ok());
+  }
+
+  // Exceeding MAX_SCHEMA_DEPTH fails cleanly with nesting depth error even when the JSON deserializer has no depth limit.
+  for bad_json in [json_arr(MAX_SCHEMA_DEPTH + 1), json_obj(MAX_SCHEMA_DEPTH + 1), json_mixed(MAX_SCHEMA_DEPTH + 1), json_arr(MAX_SCHEMA_DEPTH + 64), json_obj(MAX_SCHEMA_DEPTH + 64)] {
+    let mut de_lenient = UnboundedJsonDe::new(&bad_json);
+    let err_lenient = <cordis_spec::UntaggedConfigValue as serde::Deserialize>::deserialize(&mut de_lenient).unwrap_err().to_string();
+    assert!(err_lenient.contains("nesting depth exceeded"), "unexpected lenient JSON error: {err_lenient}");
+
+    let mut de_strict = UnboundedJsonDe::new(&bad_json);
+    let err_strict = <cordis_spec::value::UntaggedConfigValue<true> as serde::Deserialize>::deserialize(&mut de_strict).unwrap_err().to_string();
+    assert!(err_strict.contains("nesting depth exceeded"), "unexpected strict JSON error: {err_strict}");
   }
 }
 

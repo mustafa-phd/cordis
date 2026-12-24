@@ -153,3 +153,31 @@ fn postcard_roundtrip_exact_numeric_bounds() {
     assert_eq!(err.path, format!("$.{field}"));
   }
 }
+
+#[test]
+fn postcard_strict_decode_rejects_spoofed_huge_length_prefixes_without_oom() {
+  use cordis_spec::value::ConfigObject;
+
+  // LEB128 varint encoding for u64::MAX (0xff * 9 + 0x01) and u32::MAX (0xff * 4 + 0x0f).
+  const VARINT_U64_MAX: &[u8] = &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+  const VARINT_U32_MAX: &[u8] = &[0xff, 0xff, 0xff, 0xff, 0x0f];
+
+  for huge_len in [VARINT_U32_MAX, VARINT_U64_MAX] {
+    // ConfigValue::String (variant 4), ConfigValue::Array (variant 5), ConfigValue::Object (variant 6)
+    for variant in [4u8, 5u8, 6u8] {
+      let mut frame = vec![variant];
+      frame.extend_from_slice(huge_len);
+      assert_eq!(decode_strict::<ConfigValue>(&frame), Err(postcard::Error::DeserializeUnexpectedEnd));
+    }
+
+    // ConfigObject (serialized as Vec<(String, ConfigValue)>)
+    assert_eq!(decode_strict::<ConfigObject>(huge_len), Err(postcard::Error::DeserializeUnexpectedEnd));
+
+    // SchemaType::Object (variant 6, BTreeMap<String, Field>) and SchemaType::Union (variant 7, Vec<SchemaType>)
+    for variant in [6u8, 7u8] {
+      let mut frame = vec![variant];
+      frame.extend_from_slice(huge_len);
+      assert_eq!(decode_strict::<SchemaType>(&frame), Err(postcard::Error::DeserializeUnexpectedEnd));
+    }
+  }
+}
