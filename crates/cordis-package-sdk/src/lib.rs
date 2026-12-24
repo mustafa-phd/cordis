@@ -504,11 +504,6 @@ fn contains_ascii_ci_any(haystack: &str, needles: &[&[u8]]) -> bool {
 }
 
 #[cfg(feature = "runtime")]
-fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-  headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
-}
-
-#[cfg(feature = "runtime")]
 trait PullStream {
   fn pull_chunk(&mut self, limit: Option<u32>) -> Result<(Vec<u8>, bool), String>;
   fn close_stream(&mut self);
@@ -763,7 +758,7 @@ pub mod runtime {
       &self.params
     }
     pub fn header(&self, name: &str) -> Option<&str> {
-      crate::find_header(&self.headers, name)
+      cordis_package_wasm::wire::services::http::find_http_header(&self.headers, name)
     }
     pub fn query_param(&self, name: &str) -> Option<&str> {
       self.query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
@@ -827,19 +822,17 @@ pub mod runtime {
     stream_setters! { status: u16 => into; status_text: impl Into<String> => into; initial_chunk: impl Into<Vec<u8>> => into; eof: bool => into; }
     /// Appends a response header.
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-      self.headers.push((name.into(), value.into()));
+      cordis_package_wasm::wire::services::http::push_http_header(&mut self.headers, name, value);
       self
     }
     /// Replaces all existing case-insensitive matches for `name` with a single header entry.
     pub fn set_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-      let name = name.into();
-      self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
-      self.headers.push((name, value.into()));
+      cordis_package_wasm::wire::services::http::set_http_header(&mut self.headers, name, value);
       self
     }
     /// Removes all existing case-insensitive matches for `name`.
     pub fn remove_header(mut self, name: &str) -> Self {
-      self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+      cordis_package_wasm::wire::services::http::remove_http_header(&mut self.headers, name);
       self
     }
     /// Attaches a pull-based chunk producer invoked on each host `stream_chunk` request.
@@ -1696,10 +1689,10 @@ pub mod rpc {
         &self.headers
       }
       pub fn header(&self, name: &str) -> Option<&str> {
-        crate::find_header(&self.headers, name)
+        cordis_package_wasm::wire::services::http::find_http_header(&self.headers, name)
       }
       pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        cordis_package_wasm::wire::services::http::http_header_values(&self.headers, name)
       }
       pub fn read(&mut self, max_bytes: Option<u32>) -> Result<HttpStreamReadResponse, String> {
         stream_read(self.handle.ensure_open("response")?, max_bytes).inspect(|r| self.handle.closed |= r.eof).inspect_err(|e| self.handle.closed |= is_host_closed_stream_error(e))

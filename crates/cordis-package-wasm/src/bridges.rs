@@ -1391,21 +1391,19 @@ impl<T> OwnedBridgeTable<T> {
     self.counts.count(owner)
   }
 
-  #[cfg(feature = "bridge-http")]
   fn reserve(&mut self, owner: Option<u64>) {
     self.counts.inc(owner);
   }
 
-  #[cfg(feature = "bridge-http")]
   fn release_reservation(&mut self, owner: Option<u64>) {
     self.counts.dec(owner);
   }
 
-  #[cfg(feature = "bridge-http")]
   fn insert_reserved(&mut self, id: u64, owner: Option<u64>, value: T) {
     self.entries.insert(id, OwnedBridgeEntry { owner, value, disposer: None });
   }
 
+  #[cfg(any(feature = "bridge-server", feature = "bridge-timer", feature = "bridge-ssr"))]
   fn insert(&mut self, id: u64, owner: Option<u64>, value: T) {
     self.entries.insert(id, OwnedBridgeEntry { owner, value, disposer: None });
     self.counts.inc(owner);
@@ -1739,10 +1737,8 @@ pub mod kv {
       Some((entry_bytes, removed))
     }
 
-    fn insert_entry(&mut self, key: &str, value: Vec<u8>, expires_at: Option<Instant>, compact_heap: bool) -> (u64, Option<KvEntry>, bool) {
+    fn insert_entry_with_version(&mut self, key: &str, value: Arc<[u8]>, expires_at: Option<Instant>, version: u64, compact_heap: bool) -> (Option<KvEntry>, bool) {
       let old_had_ttl = self.entries.get(key).is_some_and(|e| e.expires_at.is_some());
-      self.next_version = self.next_version.wrapping_add(1);
-      let version = self.next_version;
       let shared_key: Arc<str> = if let Some(existing_key) = self.sorted_keys.get(key) {
         Arc::clone(existing_key)
       } else {
@@ -1753,7 +1749,7 @@ pub mod kv {
       if let Some(exp) = expires_at {
         self.expiry_heap.push(Reverse((exp, version, Arc::clone(&shared_key))));
       }
-      let displaced = self.entries.insert(shared_key, KvEntry { value: Arc::from(value), expires_at, version });
+      let displaced = self.entries.insert(shared_key, KvEntry { value, expires_at, version });
       if old_had_ttl {
         self.live_ttl_entries = self.live_ttl_entries.saturating_sub(1);
       }
@@ -1764,6 +1760,13 @@ pub mod kv {
       if compact_heap && touched_ttl {
         self.maybe_compact_expiry_heap();
       }
+      (displaced, touched_ttl)
+    }
+
+    fn insert_entry(&mut self, key: &str, value: Vec<u8>, expires_at: Option<Instant>, compact_heap: bool) -> (u64, Option<KvEntry>, bool) {
+      self.next_version = self.next_version.wrapping_add(1);
+      let version = self.next_version;
+      let (displaced, touched_ttl) = self.insert_entry_with_version(key, Arc::from(value), expires_at, version, compact_heap);
       (version, displaced, touched_ttl)
     }
 
@@ -2548,28 +2551,8 @@ pub mod kv {
           slot = Some(v);
           return Err(Ok(err));
         }
-        let old_had_ttl = g.entries.get(key.as_str()).is_some_and(|e| e.expires_at.is_some());
         g.next_version = g.next_version.max(version);
-        let shared_key: Arc<str> = if let Some(existing_key) = g.sorted_keys.get(key.as_str()) {
-          Arc::clone(existing_key)
-        } else {
-          let k: Arc<str> = Arc::from(key.as_str());
-          g.sorted_keys.insert(Arc::clone(&k));
-          k
-        };
-        if let Some(exp) = expires_at {
-          g.expiry_heap.push(Reverse((exp, version, Arc::clone(&shared_key))));
-        }
-        let displaced = g.entries.insert(shared_key, KvEntry { value: Arc::from(v), expires_at, version });
-        if old_had_ttl {
-          g.live_ttl_entries = g.live_ttl_entries.saturating_sub(1);
-        }
-        if expires_at.is_some() {
-          g.live_ttl_entries = g.live_ttl_entries.saturating_add(1);
-        }
-        if old_had_ttl || expires_at.is_some() {
-          g.maybe_compact_expiry_heap();
-        }
+        let (displaced, _) = g.insert_entry_with_version(&key, Arc::from(v), expires_at, version, true);
         g.bytes = next_store_bytes;
         Ok(displaced)
       })?;
@@ -2629,19 +2612,8 @@ pub mod kv {
         }
         if let Some((value, expires_at, version)) = prev {
           let entry_bytes = key.len().saturating_add(value.len());
-          let shared_key: Arc<str> = if let Some(existing_key) = g.sorted_keys.get(key.as_str()) {
-            Arc::clone(existing_key)
-          } else {
-            let k: Arc<str> = Arc::from(key.as_str());
-            g.sorted_keys.insert(Arc::clone(&k));
-            k
-          };
-          if let Some(exp) = expires_at {
-            g.expiry_heap.push(Reverse((exp, version, Arc::clone(&shared_key))));
-            g.live_ttl_entries = g.live_ttl_entries.saturating_add(1);
-            touched_ttl = true;
-          }
-          g.entries.insert(shared_key, KvEntry { value, expires_at, version });
+          let (_, t) = g.insert_entry_with_version(&key, value, expires_at, version, false);
+          touched_ttl |= t;
           g.bytes = g.bytes.saturating_add(entry_bytes);
           added_keys += 1;
           added_bytes = added_bytes.saturating_add(entry_bytes);
@@ -2812,8 +2784,9 @@ pub mod kv {
     VersionFloor { version: u64 },
   }
 
-  fn now_unix_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+  fn now_unix_ms() -> Result<u64, String> {
+    let dur = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| format!("system clock before UNIX_EPOCH: {e}"))?;
+    u64::try_from(dur.as_millis()).map_err(|_| "system clock unix timestamp overflow".to_owned())
   }
 
   fn validate_store_name(store: &str) -> Result<(), String> {
@@ -2935,8 +2908,17 @@ pub mod kv {
       Ok(())
     }
 
+    fn persist_or_rollback<T: serde::Serialize>(&self, store: &str, log: &mut StoreLog, records: &[T], snap: KvRollbackSnapshot, saved_exp: Vec<(String, Option<u64>)>) -> Result<(), String> {
+      if let Err(err) = self.append_records_to_disk(store, records) {
+        self.store.rollback_keys(store, snap);
+        restore_wall_expiries(&mut log.wall_expiries, saved_exp);
+        return Err(err);
+      }
+      self.maybe_compact(store, log, records.len())
+    }
+
     fn compact_locked(&self, store: &str, log: &mut StoreLog) -> Result<(), String> {
-      let now_ms = now_unix_ms();
+      let now_ms = now_unix_ms()?;
       let (entries, next_version) = self.store.snapshot_live_entries(store);
       let tmp = self.tmp_path(store)?;
       let target = self.log_path(store)?;
@@ -2982,7 +2964,7 @@ pub mod kv {
       let mut reader = BufReader::new(file);
       let log_arc = self.store_log(store);
       let mut log = lock(&log_arc);
-      let now_ms = now_unix_ms();
+      let now_ms = now_unix_ms()?;
       let now_instant = self.store.inner.now();
       let mut valid_offset = 0u64;
       let mut needs_truncate = false;
@@ -3122,6 +3104,21 @@ pub mod kv {
       let mut log = lock(&log_arc);
       self.inner.compact_locked(store, &mut log)
     }
+
+    fn with_store_log<T: Send + 'static>(&self, store: String, f: impl FnOnce(&FileKvInner, &str, &mut StoreLog) -> Result<T, String> + Send + 'static) -> BoxFuture<'static, Result<T, String>> {
+      let inner = Arc::clone(&self.inner);
+      run_blocking(move || {
+        validate_store_name(&store)?;
+        let log_arc = inner.store_log(&store);
+        let mut log = lock(&log_arc);
+        f(&inner, &store, &mut log)
+      })
+    }
+  }
+
+  fn dedup_keys<'a>(keys: impl Iterator<Item = &'a str>, cap: usize) -> Vec<&'a str> {
+    let mut seen = std::collections::HashSet::with_capacity(cap);
+    keys.filter(|k| seen.insert(*k)).collect()
   }
 
   fn wall_expiry_from_ttl(now_ms: u64, ttl_ms: Option<u64>) -> Result<Option<u64>, String> {
@@ -3158,36 +3155,22 @@ pub mod kv {
     }
 
     fn set(&self, store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> BoxFuture<'static, Result<(), String>> {
-      let inner = Arc::clone(&self.inner);
-      run_blocking(move || {
-        validate_store_name(&store)?;
-        let log_arc = inner.store_log(&store);
-        let mut log = lock(&log_arc);
-        let snap = inner.store.snapshot_keys_for_rollback(&store, &[key.as_str()]);
+      self.with_store_log(store, move |inner, store, log| {
+        let snap = inner.store.snapshot_keys_for_rollback(store, &[key.as_str()]);
         let saved_exp = snapshot_wall_expiries(&log.wall_expiries, &[key.as_str()]);
         if ttl_ms == Some(0) {
-          if inner.store.delete(&store, &key) {
+          if inner.store.delete(store, &key) {
             log.wall_expiries.remove(&key);
-            let version = inner.store.bucket_next_version(&store);
-            if let Err(err) = inner.append_records_to_disk(&store, &[BorrowedFileKvRecord::Delete { key: &key, version }]) {
-              inner.store.rollback_keys(&store, snap);
-              restore_wall_expiries(&mut log.wall_expiries, saved_exp);
-              return Err(err);
-            }
-            inner.maybe_compact(&store, &mut log, 1)?;
+            let version = inner.store.bucket_next_version(store);
+            inner.persist_or_rollback(store, log, &[BorrowedFileKvRecord::Delete { key: &key, version }], snap, saved_exp)?;
           }
           return Ok(());
         }
-        let expires_at_unix_ms = wall_expiry_from_ttl(now_unix_ms(), ttl_ms)?;
-        inner.store.set(store.clone(), key.clone(), value, ttl_ms)?;
+        let expires_at_unix_ms = wall_expiry_from_ttl(now_unix_ms()?, ttl_ms)?;
+        inner.store.set(store.to_owned(), key.clone(), value, ttl_ms)?;
         set_wall_expiry(&mut log.wall_expiries, &key, expires_at_unix_ms);
-        if let Some((val, version)) = inner.store.get_versioned_shared(&store, &key) {
-          if let Err(err) = inner.append_records_to_disk(&store, &[BorrowedFileKvRecord::Set { key: &key, value: &val, expires_at_unix_ms, version }]) {
-            inner.store.rollback_keys(&store, snap);
-            restore_wall_expiries(&mut log.wall_expiries, saved_exp);
-            return Err(err);
-          }
-          inner.maybe_compact(&store, &mut log, 1)
+        if let Some((val, version)) = inner.store.get_versioned_shared(store, &key) {
+          inner.persist_or_rollback(store, log, &[BorrowedFileKvRecord::Set { key: &key, value: &val, expires_at_unix_ms, version }], snap, saved_exp)
         } else {
           Ok(())
         }
@@ -3195,48 +3178,30 @@ pub mod kv {
     }
 
     fn delete(&self, store: String, key: String) -> BoxFuture<'static, Result<bool, String>> {
-      let inner = Arc::clone(&self.inner);
-      run_blocking(move || {
-        validate_store_name(&store)?;
-        let log_arc = inner.store_log(&store);
-        let mut log = lock(&log_arc);
-        let snap = inner.store.snapshot_keys_for_rollback(&store, &[key.as_str()]);
+      self.with_store_log(store, move |inner, store, log| {
+        let snap = inner.store.snapshot_keys_for_rollback(store, &[key.as_str()]);
         let saved_exp = snapshot_wall_expiries(&log.wall_expiries, &[key.as_str()]);
-        let deleted = inner.store.delete(&store, &key);
+        let deleted = inner.store.delete(store, &key);
         if deleted {
           log.wall_expiries.remove(&key);
-          let version = inner.store.bucket_next_version(&store);
-          if let Err(err) = inner.append_records_to_disk(&store, &[BorrowedFileKvRecord::Delete { key: &key, version }]) {
-            inner.store.rollback_keys(&store, snap);
-            restore_wall_expiries(&mut log.wall_expiries, saved_exp);
-            return Err(err);
-          }
-          inner.maybe_compact(&store, &mut log, 1)?;
+          let version = inner.store.bucket_next_version(store);
+          inner.persist_or_rollback(store, log, &[BorrowedFileKvRecord::Delete { key: &key, version }], snap, saved_exp)?;
         }
         Ok(deleted)
       })
     }
 
     fn increment(&self, store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> BoxFuture<'static, Result<i64, String>> {
-      let inner = Arc::clone(&self.inner);
-      run_blocking(move || {
-        validate_store_name(&store)?;
-        let log_arc = inner.store_log(&store);
-        let mut log = lock(&log_arc);
-        let now_ms = now_unix_ms();
+      self.with_store_log(store, move |inner, store, log| {
+        let now_ms = now_unix_ms()?;
         let wall_exp = wall_expiry_from_ttl(now_ms, ttl_ms)?;
-        let snap = inner.store.snapshot_keys_for_rollback(&store, &[key.as_str()]);
+        let snap = inner.store.snapshot_keys_for_rollback(store, &[key.as_str()]);
         let saved_exp = snapshot_wall_expiries(&log.wall_expiries, &[key.as_str()]);
-        let next = inner.store.increment(store.clone(), key.clone(), delta, ttl_ms)?;
+        let next = inner.store.increment(store.to_owned(), key.clone(), delta, ttl_ms)?;
         if ttl_ms == Some(0) {
           log.wall_expiries.remove(&key);
-          let version = inner.store.bucket_next_version(&store);
-          if let Err(err) = inner.append_records_to_disk(&store, &[BorrowedFileKvRecord::Delete { key: &key, version }]) {
-            inner.store.rollback_keys(&store, snap);
-            restore_wall_expiries(&mut log.wall_expiries, saved_exp);
-            return Err(err);
-          }
-          inner.maybe_compact(&store, &mut log, 1)?;
+          let version = inner.store.bucket_next_version(store);
+          inner.persist_or_rollback(store, log, &[BorrowedFileKvRecord::Delete { key: &key, version }], snap, saved_exp)?;
           return Ok(next);
         }
         let expires_at_unix_ms = match wall_exp {
@@ -3245,7 +3210,7 @@ pub mod kv {
             Some(exp)
           }
           None => {
-            if inner.store.entry_has_expiry(&store, &key) {
+            if inner.store.entry_has_expiry(store, &key) {
               match log.wall_expiries.get(&key).copied().filter(|&exp| exp > now_ms) {
                 Some(exp) => Some(exp),
                 None => {
@@ -3259,68 +3224,43 @@ pub mod kv {
             }
           }
         };
-        let version = inner.store.get_versioned_shared(&store, &key).map_or_else(|| inner.store.bucket_next_version(&store), |(_, v)| v);
+        let version = inner.store.get_versioned_shared(store, &key).map_or_else(|| inner.store.bucket_next_version(store), |(_, v)| v);
         let val_str = next.to_string();
-        if let Err(err) = inner.append_records_to_disk(&store, &[BorrowedFileKvRecord::Set { key: &key, value: val_str.as_bytes(), expires_at_unix_ms, version }]) {
-          inner.store.rollback_keys(&store, snap);
-          restore_wall_expiries(&mut log.wall_expiries, saved_exp);
-          return Err(err);
-        }
-        inner.maybe_compact(&store, &mut log, 1)?;
+        inner.persist_or_rollback(store, log, &[BorrowedFileKvRecord::Set { key: &key, value: val_str.as_bytes(), expires_at_unix_ms, version }], snap, saved_exp)?;
         Ok(next)
       })
     }
 
     fn compare_and_swap(&self, store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> BoxFuture<'static, Result<KvCasResult, String>> {
-      let inner = Arc::clone(&self.inner);
-      run_blocking(move || {
-        validate_store_name(&store)?;
-        let log_arc = inner.store_log(&store);
-        let mut log = lock(&log_arc);
-        let wall_exp = wall_expiry_from_ttl(now_unix_ms(), ttl_ms)?;
-        let snap = inner.store.snapshot_keys_for_rollback(&store, &[key.as_str()]);
+      self.with_store_log(store, move |inner, store, log| {
+        let wall_exp = wall_expiry_from_ttl(now_unix_ms()?, ttl_ms)?;
+        let snap = inner.store.snapshot_keys_for_rollback(store, &[key.as_str()]);
         let saved_exp = snapshot_wall_expiries(&log.wall_expiries, &[key.as_str()]);
-        let res = inner.store.compare_and_swap(store.clone(), key.clone(), expected_version, value, ttl_ms)?;
+        let res = inner.store.compare_and_swap(store.to_owned(), key.clone(), expected_version, value, ttl_ms)?;
         if let KvCasResult::Swapped { version } = res {
-          let persist_res = if ttl_ms == Some(0) {
+          if ttl_ms == Some(0) {
             log.wall_expiries.remove(&key);
-            inner.append_records_to_disk(&store, &[BorrowedFileKvRecord::Delete { key: &key, version }])
+            inner.persist_or_rollback(store, log, &[BorrowedFileKvRecord::Delete { key: &key, version }], snap, saved_exp)?;
           } else {
-            let expires_at_unix_ms = wall_exp;
-            set_wall_expiry(&mut log.wall_expiries, &key, expires_at_unix_ms);
-            if let Some((val, _)) = inner.store.get_versioned_shared(&store, &key) {
-              inner.append_records_to_disk(&store, &[BorrowedFileKvRecord::Set { key: &key, value: &val, expires_at_unix_ms, version }])
-            } else {
-              Ok(())
+            set_wall_expiry(&mut log.wall_expiries, &key, wall_exp);
+            if let Some((val, _)) = inner.store.get_versioned_shared(store, &key) {
+              inner.persist_or_rollback(store, log, &[BorrowedFileKvRecord::Set { key: &key, value: &val, expires_at_unix_ms: wall_exp, version }], snap, saved_exp)?;
             }
-          };
-          if let Err(err) = persist_res {
-            inner.store.rollback_keys(&store, snap);
-            restore_wall_expiries(&mut log.wall_expiries, saved_exp);
-            return Err(err);
           }
-          inner.maybe_compact(&store, &mut log, 1)?;
         }
         Ok(res)
       })
     }
 
     fn set_many(&self, store: String, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> BoxFuture<'static, Result<(), String>> {
-      let inner = Arc::clone(&self.inner);
-      run_blocking(move || {
-        validate_store_name(&store)?;
-        let log_arc = inner.store_log(&store);
-        let mut log = lock(&log_arc);
-        let now_ms = now_unix_ms();
+      self.with_store_log(store, move |inner, store, log| {
+        let now_ms = now_unix_ms()?;
         let meta: Vec<(String, Option<u64>, Option<u64>)> = entries.iter().map(|e| Ok((e.key.clone(), e.ttl_ms, wall_expiry_from_ttl(now_ms, e.ttl_ms)?))).collect::<Result<_, String>>()?;
-        let unique_keys: Vec<&str> = {
-          let mut seen = std::collections::HashSet::with_capacity(meta.len());
-          meta.iter().filter_map(|(k, _, _)| seen.insert(k.as_str()).then_some(k.as_str())).collect()
-        };
-        let snap = inner.store.snapshot_keys_for_rollback(&store, &unique_keys);
+        let unique_keys = dedup_keys(meta.iter().map(|(k, _, _)| k.as_str()), meta.len());
+        let snap = inner.store.snapshot_keys_for_rollback(store, &unique_keys);
         let saved_exp = snapshot_wall_expiries(&log.wall_expiries, &unique_keys);
-        inner.store.set_many(store.clone(), entries, max_value_bytes)?;
-        let fallback_ver = inner.store.bucket_next_version(&store);
+        inner.store.set_many(store.to_owned(), entries, max_value_bytes)?;
+        let fallback_ver = inner.store.bucket_next_version(store);
         enum PendingSetManyRecord {
           Set { key: String, value: Arc<[u8]>, expires_at_unix_ms: Option<u64>, version: u64 },
           Delete { key: String, version: u64 },
@@ -3330,7 +3270,7 @@ pub mod kv {
           if ttl_ms == Some(0) {
             log.wall_expiries.remove(&key);
             pending.push(PendingSetManyRecord::Delete { key, version: fallback_ver });
-          } else if let Some((val, version)) = inner.store.get_versioned_shared(&store, &key) {
+          } else if let Some((val, version)) = inner.store.get_versioned_shared(store, &key) {
             set_wall_expiry(&mut log.wall_expiries, &key, expires_at_unix_ms);
             pending.push(PendingSetManyRecord::Set { key, value: val, expires_at_unix_ms, version });
           }
@@ -3344,40 +3284,23 @@ pub mod kv {
             PendingSetManyRecord::Delete { key, version } => BorrowedFileKvRecord::Delete { key: key.as_str(), version: *version },
           })
           .collect();
-        if let Err(err) = inner.append_records_to_disk(&store, &records) {
-          inner.store.rollback_keys(&store, snap);
-          restore_wall_expiries(&mut log.wall_expiries, saved_exp);
-          return Err(err);
-        }
-        inner.maybe_compact(&store, &mut log, records.len())
+        inner.persist_or_rollback(store, log, &records, snap, saved_exp)
       })
     }
 
     fn delete_many(&self, store: String, keys: Vec<String>) -> BoxFuture<'static, Result<u32, String>> {
-      let inner = Arc::clone(&self.inner);
-      run_blocking(move || {
-        validate_store_name(&store)?;
-        let log_arc = inner.store_log(&store);
-        let mut log = lock(&log_arc);
-        let unique_keys: Vec<&str> = {
-          let mut seen = std::collections::HashSet::with_capacity(keys.len());
-          keys.iter().filter_map(|k| seen.insert(k.as_str()).then_some(k.as_str())).collect()
-        };
-        let snap = inner.store.snapshot_keys_for_rollback(&store, &unique_keys);
+      self.with_store_log(store, move |inner, store, log| {
+        let unique_keys = dedup_keys(keys.iter().map(String::as_str), keys.len());
+        let snap = inner.store.snapshot_keys_for_rollback(store, &unique_keys);
         let saved_exp = snapshot_wall_expiries(&log.wall_expiries, &unique_keys);
-        let deleted = inner.store.delete_many(&store, &keys)?;
+        let deleted = inner.store.delete_many(store, &keys)?;
         if deleted > 0 {
-          let version = inner.store.bucket_next_version(&store);
+          let version = inner.store.bucket_next_version(store);
           for key in &keys {
             log.wall_expiries.remove(key);
           }
           let records: Vec<BorrowedFileKvRecord<'_>> = keys.iter().map(|key| BorrowedFileKvRecord::Delete { key: key.as_str(), version }).collect();
-          if let Err(err) = inner.append_records_to_disk(&store, &records) {
-            inner.store.rollback_keys(&store, snap);
-            restore_wall_expiries(&mut log.wall_expiries, saved_exp);
-            return Err(err);
-          }
-          inner.maybe_compact(&store, &mut log, records.len())?;
+          inner.persist_or_rollback(store, log, &records, snap, saved_exp)?;
         }
         Ok(deleted)
       })
@@ -3621,6 +3544,56 @@ pub mod fs {
   #[derive(Default)]
   struct FsWriteStreamRegistry {
     streams: super::OwnedBridgeTable<Arc<FsWriteStreamHandle>>,
+  }
+
+  struct FsWriteStreamReservation {
+    registry: Arc<Mutex<FsWriteStreamRegistry>>,
+    owner: Option<u64>,
+    active: bool,
+  }
+
+  impl FsWriteStreamReservation {
+    fn acquire(registry: &Arc<Mutex<FsWriteStreamRegistry>>, owner: Option<u64>, max_open: usize) -> Result<Self, String> {
+      let mut g = lock(registry);
+      if g.streams.count(owner) >= max_open {
+        return Err(format!("open fs write stream limit exceeded (max {max_open})"));
+      }
+      g.streams.reserve(owner);
+      drop(g);
+      Ok(Self { registry: Arc::clone(registry), owner, active: true })
+    }
+
+    fn commit(mut self, next_id: &AtomicU64, caller: &crate::WasmRpcCallerContext, handle: Arc<FsWriteStreamHandle>) -> Result<u64, String> {
+      let id = next_id.fetch_add(1, Ordering::Relaxed);
+      lock(&self.registry).streams.insert_reserved(id, self.owner, Arc::clone(&handle));
+      self.active = false;
+      if let Err(err) = super::register_bridge_cleanup(caller.ctx(), &self.registry, id, "fs:write-stream", "fs write stream", |g| &mut g.streams, |g, id| g.streams.remove(id), |h| h.cancel()) {
+        handle.cancel();
+        return Err(err);
+      }
+      Ok(id)
+    }
+  }
+
+  impl Drop for FsWriteStreamReservation {
+    fn drop(&mut self) {
+      if self.active {
+        lock(&self.registry).streams.release_reservation(self.owner);
+      }
+    }
+  }
+
+  fn fail_write_stream<T>(
+    mut state: tokio::sync::MutexGuard<'_, FsWriteStreamState>, registry: &Arc<Mutex<FsWriteStreamRegistry>>, handle: &FsWriteStreamHandle, id: u64, msg: String,
+  ) -> Result<T, String> {
+    drop(state.tx.take());
+    drop(state);
+    if let Some(entry) = lock(registry).streams.remove(id) {
+      entry.into_value_and_detach().cancel();
+    } else {
+      handle.cancel();
+    }
+    Err(msg)
   }
 
   fn url_within(boundary: &Url, target: &Url) -> bool {
@@ -4021,11 +3994,9 @@ pub mod fs {
             encode_rpc_bounded(&(), max_bytes)
           },
           "write_stream_open" (req: FsWriteStreamOpenRequest) => {
-            let url = scope.resolve_canonical_for_write(&req.path).await?;
             let max_open = caller.max_open_http_streams().clamp(1, DEFAULT_MAX_OPEN_FS_WRITE_STREAMS);
-            if lock(&write_streams).streams.count(caller.owner_id()) >= max_open {
-              return Err(format!("open fs write stream limit exceeded (max {max_open})"));
-            }
+            let reservation = FsWriteStreamReservation::acquire(&write_streams, caller.owner_id(), max_open)?;
+            let url = scope.resolve_canonical_for_write(&req.path).await?;
             let max_total_bytes = max_bytes.saturating_mul(MAX_FS_WRITE_STREAM_MULTIPLIER);
             let (tx, rx) = mpsc::channel::<FsResult<Vec<u8>>>(FS_WRITE_CHANNEL_CAPACITY);
             let finished = Arc::new(AtomicBool::new(false));
@@ -4062,20 +4033,7 @@ pub mod fs {
               timeout_ms,
               finished,
             });
-            let stream_id = {
-              let mut g = lock(&write_streams);
-              if g.streams.count(caller.owner_id()) >= max_open {
-                handle.cancel();
-                return Err(format!("open fs write stream limit exceeded (max {max_open})"));
-              }
-              let id = next_stream_id.fetch_add(1, Ordering::Relaxed);
-              g.streams.insert(id, caller.owner_id(), Arc::clone(&handle));
-              id
-            };
-            if let Err(err) = super::register_bridge_cleanup(caller.ctx(), &write_streams, stream_id, "fs:write-stream", "fs write stream", |g| &mut g.streams, |g, id| g.streams.remove(id), |h| h.cancel()) {
-              handle.cancel();
-              return Err(err);
-            }
+            let stream_id = reservation.commit(&next_stream_id, &caller, handle)?;
             encode_rpc_bounded(&FsWriteStreamOpenResponse { stream_id }, max_bytes)
           },
           "write_stream_chunk" (req: FsWriteStreamChunkRequest) => {
@@ -4093,14 +4051,7 @@ pub mod fs {
             let mut state = handle.state.lock().await;
             let Some(next_total) = state.bytes_written.checked_add(len).filter(|&t| t <= state.max_total_bytes) else {
               let limit = state.max_total_bytes;
-              drop(state.tx.take());
-              drop(state);
-              if let Some(entry) = lock(&write_streams).streams.remove(req.stream_id) {
-                entry.into_value_and_detach().cancel();
-              } else {
-                handle.cancel();
-              }
-              return Err(format!("fs write stream {} exceeds maximum cumulative write size ({limit} bytes)", req.stream_id));
+              return fail_write_stream(state, &write_streams, &handle, req.stream_id, format!("fs write stream {} exceeds maximum cumulative write size ({limit} bytes)", req.stream_id));
             };
             let Some(tx) = state.tx.as_ref() else {
               return Err(format!("fs write stream {} is already closed", req.stream_id));
@@ -4108,26 +4059,8 @@ pub mod fs {
             if len > 0 {
               match tokio::time::timeout_at(handle.deadline, tx.send(Ok(req.chunk))).await {
                 Ok(Ok(())) => state.bytes_written = next_total,
-                Ok(Err(_)) => {
-                  drop(state.tx.take());
-                  drop(state);
-                  if let Some(entry) = lock(&write_streams).streams.remove(req.stream_id) {
-                    entry.into_value_and_detach().cancel();
-                  } else {
-                    handle.cancel();
-                  }
-                  return Err(format!("fs write stream {} writer closed unexpectedly", req.stream_id));
-                }
-                Err(_) => {
-                  drop(state.tx.take());
-                  drop(state);
-                  if let Some(entry) = lock(&write_streams).streams.remove(req.stream_id) {
-                    entry.into_value_and_detach().cancel();
-                  } else {
-                    handle.cancel();
-                  }
-                  return Err(format!("fs write stream {} timed out after {}ms", req.stream_id, handle.timeout_ms));
-                }
+                Ok(Err(_)) => return fail_write_stream(state, &write_streams, &handle, req.stream_id, format!("fs write stream {} writer closed unexpectedly", req.stream_id)),
+                Err(_) => return fail_write_stream(state, &write_streams, &handle, req.stream_id, format!("fs write stream {} timed out after {}ms", req.stream_id, handle.timeout_ms)),
               }
             }
             let written = u32::try_from(len).map_err(|_| format!("write stream chunk ({len} bytes) exceeds u32::MAX"))?;
@@ -4637,7 +4570,7 @@ pub mod ssr {
   use cordis_core::lock::lock;
   use cordis_ssr::escape_text;
   use std::collections::{BTreeSet, HashMap};
-  use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+  use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
   use std::sync::{Arc, Mutex};
 
   pub const MAX_GLOBAL_HEAD_HOOKS: usize = 512;
@@ -4675,15 +4608,23 @@ pub mod ssr {
     out
   }
 
-  type HeadDedupKey = (Option<u64>, i32, String);
-  type SlotDedupKey = (Option<u64>, String, i32, (u8, String));
+  #[derive(Clone, PartialEq, Eq, Hash)]
+  enum StoredSlotSource {
+    Text(Arc<str>),
+    Event(Arc<str>),
+  }
 
-  fn slot_source_key(src: &SlotProviderSource) -> (u8, String) {
-    match src {
-      SlotProviderSource::Text(s) => (0, s.clone()),
-      SlotProviderSource::Event(s) => (1, s.clone()),
+  impl From<SlotProviderSource> for StoredSlotSource {
+    fn from(src: SlotProviderSource) -> Self {
+      match src {
+        SlotProviderSource::Text(s) => Self::Text(Arc::from(s)),
+        SlotProviderSource::Event(s) => Self::Event(Arc::from(s)),
+      }
     }
   }
+
+  type HeadDedupKey = (Option<u64>, i32, Arc<str>);
+  type SlotDedupKey = (Option<u64>, Arc<str>, i32, StoredSlotSource);
 
   fn head_element_bytes(el: &SsrHeadElement) -> usize {
     el.byte_len()
@@ -4742,15 +4683,15 @@ pub mod ssr {
 
   struct HeadHookEntry {
     priority: i32,
-    event_name: String,
+    event_name: Arc<str>,
     handle_slot: Option<WasmPluginHandleSlot>,
     trusted: bool,
   }
 
   struct SlotProviderEntry {
     priority: i32,
-    slot_name: String,
-    source: SlotProviderSource,
+    slot_name: Arc<str>,
+    source: StoredSlotSource,
     handle_slot: Option<WasmPluginHandleSlot>,
   }
 
@@ -4758,7 +4699,7 @@ pub mod ssr {
 
   struct SsrSnapshot {
     head_hooks: Vec<(Arc<str>, WasmPluginHandleSlot, bool)>,
-    slots_by_name: HashMap<String, Vec<(SlotProviderSource, Option<WasmPluginHandleSlot>)>>,
+    slots_by_name: HashMap<Arc<str>, Vec<(StoredSlotSource, Option<WasmPluginHandleSlot>)>>,
     max_collected_head_elements: usize,
     max_collected_head_bytes: usize,
     max_rendered_slot_bytes: usize,
@@ -4783,20 +4724,20 @@ pub mod ssr {
     head_order: BTreeSet<(i32, u64)>,
     head_dedup: HashMap<HeadDedupKey, u64>,
     slot_providers: super::OwnedBridgeTable<SlotProviderEntry>,
-    slots_by_name: HashMap<String, BTreeSet<(i32, u64)>>,
+    slots_by_name: HashMap<Arc<str>, BTreeSet<(i32, u64)>>,
     slot_dedup: HashMap<SlotDedupKey, u64>,
     max_global_head_hooks: usize,
     max_global_slot_providers: usize,
     max_collected_head_elements: usize,
     max_collected_head_bytes: usize,
-    max_rendered_slot_bytes: usize,
+    max_rendered_slot_bytes: Arc<AtomicUsize>,
     head_hook_concurrency: usize,
     snapshot: Arc<ArcSwap<SsrSnapshot>>,
     dirty: Arc<AtomicBool>,
   }
 
   impl SsrInner {
-    fn new(snapshot: Arc<ArcSwap<SsrSnapshot>>, dirty: Arc<AtomicBool>) -> Self {
+    fn new(snapshot: Arc<ArcSwap<SsrSnapshot>>, dirty: Arc<AtomicBool>, max_rendered_slot_bytes: Arc<AtomicUsize>) -> Self {
       Self {
         head_hooks: super::OwnedBridgeTable::default(),
         head_order: BTreeSet::new(),
@@ -4808,7 +4749,7 @@ pub mod ssr {
         max_global_slot_providers: MAX_GLOBAL_SLOT_PROVIDERS,
         max_collected_head_elements: MAX_COLLECTED_HEAD_ELEMENTS,
         max_collected_head_bytes: MAX_COLLECTED_HEAD_BYTES,
-        max_rendered_slot_bytes: MAX_RENDERED_SLOT_BYTES,
+        max_rendered_slot_bytes,
         head_hook_concurrency: DEFAULT_HEAD_HOOK_CONCURRENCY,
         snapshot,
         dirty,
@@ -4825,7 +4766,7 @@ pub mod ssr {
         .iter()
         .filter_map(|&(_, id)| {
           let h = self.head_hooks.get(id)?;
-          h.handle_slot.clone().map(|s| (Arc::<str>::from(h.event_name.as_str()), s, h.trusted))
+          h.handle_slot.clone().map(|s| (Arc::clone(&h.event_name), s, h.trusted))
         })
         .collect();
       let slots_by_name = self
@@ -4839,7 +4780,7 @@ pub mod ssr {
               Some((p.source.clone(), p.handle_slot.clone()))
             })
             .collect();
-          (name.clone(), providers)
+          (Arc::clone(name), providers)
         })
         .collect();
       let next = Arc::new(SsrSnapshot {
@@ -4847,7 +4788,7 @@ pub mod ssr {
         slots_by_name,
         max_collected_head_elements: self.max_collected_head_elements,
         max_collected_head_bytes: self.max_collected_head_bytes,
-        max_rendered_slot_bytes: self.max_rendered_slot_bytes,
+        max_rendered_slot_bytes: self.max_rendered_slot_bytes.load(Ordering::Acquire),
         head_hook_concurrency: self.head_hook_concurrency,
       });
       self.snapshot.store(Arc::clone(&next));
@@ -4856,7 +4797,7 @@ pub mod ssr {
     }
 
     fn insert_head_hook(&mut self, id: u64, owner: Option<u64>, entry: HeadHookEntry) {
-      self.head_dedup.entry((owner, entry.priority, entry.event_name.clone())).or_insert(id);
+      self.head_dedup.entry((owner, entry.priority, Arc::clone(&entry.event_name))).or_insert(id);
       self.head_order.insert((entry.priority, id));
       self.head_hooks.insert(id, owner, entry);
       self.mark_dirty();
@@ -4865,7 +4806,7 @@ pub mod ssr {
     fn remove_head_hook(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<HeadHookEntry>> {
       let entry = self.head_hooks.remove(id)?;
       self.head_order.remove(&(entry.value.priority, id));
-      let key = (entry.owner, entry.value.priority, entry.value.event_name.clone());
+      let key = (entry.owner, entry.value.priority, Arc::clone(&entry.value.event_name));
       if self.head_dedup.get(&key) == Some(&id) {
         self.head_dedup.remove(&key);
       }
@@ -4874,8 +4815,8 @@ pub mod ssr {
     }
 
     fn insert_slot_provider(&mut self, id: u64, owner: Option<u64>, entry: SlotProviderEntry) {
-      self.slot_dedup.entry((owner, entry.slot_name.clone(), entry.priority, slot_source_key(&entry.source))).or_insert(id);
-      self.slots_by_name.entry(entry.slot_name.clone()).or_default().insert((entry.priority, id));
+      self.slot_dedup.entry((owner, Arc::clone(&entry.slot_name), entry.priority, entry.source.clone())).or_insert(id);
+      self.slots_by_name.entry(Arc::clone(&entry.slot_name)).or_default().insert((entry.priority, id));
       self.slot_providers.insert(id, owner, entry);
       self.mark_dirty();
     }
@@ -4888,7 +4829,7 @@ pub mod ssr {
           self.slots_by_name.remove(&entry.value.slot_name);
         }
       }
-      let key = (entry.owner, entry.value.slot_name.clone(), entry.value.priority, slot_source_key(&entry.value.source));
+      let key = (entry.owner, Arc::clone(&entry.value.slot_name), entry.value.priority, entry.value.source.clone());
       if self.slot_dedup.get(&key) == Some(&id) {
         self.slot_dedup.remove(&key);
       }
@@ -4902,6 +4843,7 @@ pub mod ssr {
     inner: Arc<Mutex<SsrInner>>,
     snapshot: Arc<ArcSwap<SsrSnapshot>>,
     dirty: Arc<AtomicBool>,
+    max_rendered_slot_bytes: Arc<AtomicUsize>,
     next_id: Arc<AtomicU64>,
   }
 
@@ -4915,7 +4857,14 @@ pub mod ssr {
     pub fn new() -> Self {
       let snapshot = Arc::new(ArcSwap::from_pointee(SsrSnapshot::default()));
       let dirty = Arc::new(AtomicBool::new(false));
-      Self { inner: Arc::new(Mutex::new(SsrInner::new(Arc::clone(&snapshot), Arc::clone(&dirty)))), snapshot, dirty, next_id: Arc::new(AtomicU64::new(1)) }
+      let max_rendered_slot_bytes = Arc::new(AtomicUsize::new(MAX_RENDERED_SLOT_BYTES));
+      Self {
+        inner: Arc::new(Mutex::new(SsrInner::new(Arc::clone(&snapshot), Arc::clone(&dirty), Arc::clone(&max_rendered_slot_bytes)))),
+        snapshot,
+        dirty,
+        max_rendered_slot_bytes,
+        next_id: Arc::new(AtomicU64::new(1)),
+      }
     }
 
     fn load_snapshot(&self) -> Arc<SsrSnapshot> {
@@ -4937,8 +4886,8 @@ pub mod ssr {
     }
 
     pub fn with_max_rendered_slot_bytes(self, max: usize) -> Self {
-      let mut g = lock(&self.inner);
-      g.max_rendered_slot_bytes = max;
+      let g = lock(&self.inner);
+      self.max_rendered_slot_bytes.store(max, Ordering::Release);
       g.mark_dirty();
       drop(g);
       self
@@ -5031,8 +4980,8 @@ pub mod ssr {
       let max_slot_bytes = snap.max_rendered_slot_bytes;
       for (source, slot) in providers {
         match source {
-          SlotProviderSource::Text(text) => return Some((truncate_utf8(text, max_slot_bytes).to_owned(), max_slot_bytes)),
-          SlotProviderSource::Event(event_name) => {
+          StoredSlotSource::Text(text) => return Some((truncate_utf8(text, max_slot_bytes).to_owned(), max_slot_bytes)),
+          StoredSlotSource::Event(event_name) => {
             let Some(handle) = slot.as_ref().and_then(|s| s.get()) else {
               continue;
             };
@@ -5099,8 +5048,9 @@ pub mod ssr {
         rpc_dispatch! {
           "ssr", method.as_str(), payload, max_bytes;
           "register_head_hook" (req: RegisterHeadHookRequest) => {
+            let event_name: Arc<str> = Arc::from(req.event_name);
             if caller.is_secondary_apply() {
-              let key = (caller.owner_id(), req.priority, req.event_name);
+              let key = (caller.owner_id(), req.priority, event_name);
               return encode_rpc_bounded(&RegisterHeadHookResponse { hook_id: lock(&bridge.inner).head_dedup.get(&key).copied().unwrap_or(0) }, max_bytes);
             }
             let id = {
@@ -5108,7 +5058,7 @@ pub mod ssr {
               let global_max = g.max_global_head_hooks;
               check_ssr_quota(&g.head_hooks, caller.owner_id(), global_max, caller.max_head_hooks_per_plugin(), "head hook")?;
               let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
-              g.insert_head_hook(id, caller.owner_id(), HeadHookEntry { priority: req.priority, event_name: req.event_name, handle_slot: caller.plugin_handle().cloned(), trusted: caller.is_trusted() });
+              g.insert_head_hook(id, caller.owner_id(), HeadHookEntry { priority: req.priority, event_name, handle_slot: caller.plugin_handle().cloned(), trusted: caller.is_trusted() });
               id
             };
             super::register_bridge_cleanup(caller.ctx(), &bridge.inner, id, "ssr:head-hook", "head hook", |g| &mut g.head_hooks, SsrInner::remove_head_hook, |_| {})?;
@@ -5119,8 +5069,16 @@ pub mod ssr {
             encode_rpc_bounded(&UnregisterHeadHookResponse { removed }, max_bytes)
           },
           "register_slot_provider" (req: RegisterSlotProviderRequest) => {
+            let max_slot_bytes = bridge.max_rendered_slot_bytes.load(Ordering::Acquire).min(max_bytes);
+            if let SlotProviderSource::Text(ref text) = req.source
+              && text.len() > max_slot_bytes
+            {
+              return Err(format!("slot provider text payload ({} bytes) exceeds maximum allowed ({max_slot_bytes} bytes)", text.len()));
+            }
+            let slot_name: Arc<str> = Arc::from(req.slot_name);
+            let source = StoredSlotSource::from(req.source);
             if caller.is_secondary_apply() {
-              let key = (caller.owner_id(), req.slot_name, req.priority, slot_source_key(&req.source));
+              let key = (caller.owner_id(), slot_name, req.priority, source);
               return encode_rpc_bounded(&RegisterSlotProviderResponse { slot_id: lock(&bridge.inner).slot_dedup.get(&key).copied().unwrap_or(0) }, max_bytes);
             }
             let id = {
@@ -5128,7 +5086,7 @@ pub mod ssr {
               let global_max = g.max_global_slot_providers;
               check_ssr_quota(&g.slot_providers, caller.owner_id(), global_max, caller.max_head_hooks_per_plugin(), "slot provider")?;
               let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
-              g.insert_slot_provider(id, caller.owner_id(), SlotProviderEntry { priority: req.priority, slot_name: req.slot_name, source: req.source, handle_slot: caller.plugin_handle().cloned() });
+              g.insert_slot_provider(id, caller.owner_id(), SlotProviderEntry { priority: req.priority, slot_name, source, handle_slot: caller.plugin_handle().cloned() });
               id
             };
             super::register_bridge_cleanup(caller.ctx(), &bridge.inner, id, "ssr:slot-provider", "slot provider", |g| &mut g.slot_providers, SsrInner::remove_slot_provider, |_| {})?;
