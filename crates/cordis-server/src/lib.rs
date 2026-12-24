@@ -487,7 +487,7 @@ impl Request {
   impl_async_delegators! {
     pub fn bytes(&self) -> Res<Vec<u8>> => Ok(Vec::from(self.body_bytes().await?));
     pub fn text(&self) -> Res<String> => std::str::from_utf8(&self.body_bytes().await?).map(str::to_owned).map_err(|e| herr(400, format!("invalid UTF-8: {e}")));
-    pub fn json[T: DeserializeOwned](&self) -> Res<T> => http::from_json_slice(&self.body_bytes().await?).map_err(|e| herr_code(400, e, "INVALID_JSON"));
+    pub fn json[T: DeserializeOwned](&self) -> Res<T> => serde_json::from_slice(&self.body_bytes().await?).map_err(|e| herr_code(400, e.to_string(), "INVALID_JSON"));
     pub fn form(&self) -> Res<Vec<(String, String)>> => { self.check_form_content_type()?; Ok(url::form_urlencoded::parse(&self.body_bytes().await?).into_owned().collect()) };
     pub fn form_as[T: DeserializeOwned](&self) -> Res<T> => { self.check_form_content_type()?; serde_urlencoded::from_bytes(&self.body_bytes().await?).map_err(|e| herr_code(400, e.to_string(), "INVALID_FORM")) };
   }
@@ -582,7 +582,7 @@ impl Response {
       self
     };
     pub fn text(&self, text: impl Into<String>) -> &Self => self.finish_with_ct("text/plain; charset=utf-8", false, Bytes::from(text.into().into_bytes()));
-    pub fn json[T: Serialize](&self, v: &T) -> Res<&Self> => Ok(self.finish_with_ct("application/json", true, Bytes::from(http::to_json_vec(v).map_err(ServerError::internal)?)));
+    pub fn json[T: Serialize](&self, v: &T) -> Res<&Self> => Ok(self.finish_with_ct("application/json", true, Bytes::from(serde_json::to_vec(v).map_err(|e| ServerError::internal(e.to_string()))?)));
     pub fn postcard[T: Serialize](&self, value: &T) -> Res<&Self> => Ok(self.finish_with_ct(crate::protocol::POSTCARD_CONTENT_TYPE, true, Bytes::from(postcard::to_allocvec(value)?)));
     /// Appends a formatted `Set-Cookie` header using `http::cookie::format_set_cookie`.
     pub fn set_cookie(&self, name: &str, value: &str, options: &http::cookie::CookieOptions) -> Res<&Self> => Ok(self.append_header("set-cookie", format_set_cookie_inner(name, value, options, options.max_age)?));
@@ -1140,16 +1140,11 @@ fn encoding_q_pair(header: &str, a: &str, b: &str) -> (f32, f32) {
   (qa.unwrap_or(wc), qb.unwrap_or(wc))
 }
 
-pub mod route {
-  pub use super::{RouteParams, RoutePath};
-}
-
 pub mod http {
   pub use super::{BoxByteStream, FinalizedBody, Headers, HttpResponseData, Request, Response};
   #[cfg(not(target_arch = "wasm32"))]
   pub use super::{BoxNativeByteStream, NativeBytes};
   use super::{Res, is_valid_http_token};
-  use serde::{Serialize, de::DeserializeOwned};
   use std::borrow::Cow;
 
   pub use cordis_http::sanitize_header_value;
@@ -1186,18 +1181,6 @@ pub mod http {
       return val.len() >= 2 && val.ends_with('"') && etag.is_some_and(|e| !e.starts_with("W/") && !e.starts_with("w/") && e == val);
     }
     mtime_to_system_time(mtime_ms).is_some_and(|res_time| httpdate::parse_http_date(val).is_ok_and(|ir_time| res_time == ir_time))
-  }
-  pub fn to_json_vec<T: Serialize>(v: &T) -> Result<Vec<u8>, String> {
-    serde_json::to_vec(v).map_err(|e| e.to_string())
-  }
-  pub fn from_json_slice<T: DeserializeOwned>(b: &[u8]) -> Result<T, String> {
-    serde_json::from_slice(b).map_err(|e| e.to_string())
-  }
-
-  pub mod body {
-    pub use super::{BoxByteStream, FinalizedBody, Headers, HttpResponseData, Request, Response};
-    #[cfg(not(target_arch = "wasm32"))]
-    pub use super::{BoxNativeByteStream, NativeBytes};
   }
 
   pub mod accept {
@@ -1556,7 +1539,6 @@ pub mod server {
   use crate::events::*;
   #[cfg(feature = "compression")]
   use crate::http::compression::{apply_compression_headers, select_compression};
-  use crate::http::to_json_vec;
   use crate::protocol::*;
   #[cfg(feature = "tls")]
   use crate::tls::build_ntex_tls_server_config;
@@ -2397,10 +2379,11 @@ pub mod server {
       }
     };
     let (ct, body) = match state.config.error_format {
-      ErrorFormat::ProblemDetails => {
-        ("application/problem+json", to_json_vec(&ProblemErrorBody { r#type: "about:blank", title: default_status_message(status), status, detail: &msg, code: code.as_deref() }).unwrap_or_default())
-      }
-      ErrorFormat::Legacy => ("application/json", to_json_vec(&LegacyErrorBody { status, message: &msg, code: code.as_deref() }).unwrap_or_default()),
+      ErrorFormat::ProblemDetails => (
+        "application/problem+json",
+        serde_json::to_vec(&ProblemErrorBody { r#type: "about:blank", title: default_status_message(status), status, detail: &msg, code: code.as_deref() }).unwrap_or_default(),
+      ),
+      ErrorFormat::Legacy => ("application/json", serde_json::to_vec(&LegacyErrorBody { status, message: &msg, code: code.as_deref() }).unwrap_or_default()),
     };
     res.with_data(|d, fin| {
       d.status = status;
@@ -2961,7 +2944,7 @@ pub mod protocol {
   impl_from!(
     HttpError => ServerError : |e| Self::Http(e);
     postcard::Error => ServerError : |e| Self::Internal(format!("postcard error: {e}"));
-    CoreError => ServerError : |v| match v.into_kind() { cordis_core::CoreErrorKind::Panic(m) => Self::Internal(m), o => Self::Core(o) };
+    CoreError => ServerError : |v| match v { CoreError::Panic(m) => Self::Internal(m), o => Self::Core(o) };
     std::convert::Infallible => ServerError : |v| match v {}
   );
   impl fmt::Display for ServerError {
@@ -4238,7 +4221,7 @@ pub mod middleware {
 pub use events::*;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub use http::compression;
-pub use http::{accept, body, cookie, sse};
+pub use http::{accept, cookie, sse};
 #[cfg(feature = "acl")]
 pub use middleware::acl;
 #[cfg(feature = "cors")]

@@ -1094,7 +1094,7 @@ mod routing_and_core {
         let server = start_server(&ctx, ServerConfig { error_format: format, expose_internal_errors: expose, ..ServerConfig::default() }).await;
         server.get_async(&ctx, "/panic", |_, _| async move { panic!("secret-db-password") }).unwrap();
         server.get_async(&ctx, "/internal", |_, _| async move { Err(ServerError::internal("db-dsn-secret")) }).unwrap();
-        server.get_async(&ctx, "/core", |_, _| async move { Err(ServerError::Core(cordis_core::CoreErrorKind::Custom("core-custom-secret".into()))) }).unwrap();
+        server.get_async(&ctx, "/core", |_, _| async move { Err(ServerError::Core(cordis_core::CoreError::Custom("core-custom-secret".into()))) }).unwrap();
         server.get_async(&ctx, "/http-err", |_, _| async move { Err(HttpError::new(418, Some("teapot-msg")).into()) }).unwrap();
 
         for (path, secret) in [("/panic", "secret-db-password"), ("/internal", "db-dsn-secret"), ("/core", "core-custom-secret")] {
