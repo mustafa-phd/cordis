@@ -312,24 +312,34 @@ pub mod cron {
       let (days, h, m, s) = split_local(local_secs);
       let (fs, fm, fh) = (next_bit(self.second, 0)?, next_bit(self.minute, 0)?, next_bit(self.hour.into(), 0)?);
       let (y0, mon, dom) = civil_from_days(days);
-      let mut search = days;
-      if (self.month & (1 << mon)) != 0 && (self.day_mask(y0, mon) & (1 << dom)) != 0 {
-        let h_ok = (self.hour & (1 << h)) != 0;
-        if let Some((nh, nm, ns)) = (h_ok && (self.minute & (1 << m)) != 0)
-          .then(|| next_bit(self.second, s).map(|ns| (h, m, ns)))
-          .flatten()
-          .or_else(|| h_ok.then(|| next_bit(self.minute, m + 1).map(|nm| (h, nm, fs))).flatten())
-          .or_else(|| next_bit(self.hour.into(), h + 1).map(|nh| (nh, fm, fs)))
-        {
-          return compose_secs(days, nh, nm, ns);
+      let (sy, sm, sd, cached_dm) = if (self.month & (1 << mon)) != 0 {
+        let dm = self.day_mask(y0, mon);
+        if (dm & (1 << dom)) != 0 {
+          let h_ok = (self.hour & (1 << h)) != 0;
+          if let Some((nh, nm, ns)) = (h_ok && (self.minute & (1 << m)) != 0)
+            .then(|| next_bit(self.second, s).map(|ns| (h, m, ns)))
+            .flatten()
+            .or_else(|| h_ok.then(|| next_bit(self.minute, m + 1).map(|nm| (h, nm, fs))).flatten())
+            .or_else(|| next_bit(self.hour.into(), h + 1).map(|nh| (nh, fm, fs)))
+          {
+            return compose_secs(days, nh, nm, ns);
+          }
+          if let Some(d) = next_bit(dm.into(), dom + 1) {
+            return compose_secs(days_from_civil(y0, mon, d), fh, fm, fs);
+          }
+          let (ny, nm) = if mon < 12 { (y0, mon + 1) } else { (y0.checked_add(1)?, 1) };
+          (ny, nm, 1, None)
+        } else {
+          (y0, mon, dom, Some(dm))
         }
-        search = days.checked_add(1)?;
-      }
-      let (sy, sm, sd) = civil_from_days(search);
+      } else {
+        (y0, mon, dom, None)
+      };
       for y in sy..=sy.saturating_add(40) {
         let mut mc = if y == sy { sm } else { 1 };
         while let Some(mo) = next_bit(self.month.into(), mc) {
-          if let Some(d) = next_bit(self.day_mask(y, mo).into(), if y == sy && mo == sm { sd } else { 1 }) {
+          let dm = if y == sy && mo == sm { cached_dm.unwrap_or_else(|| self.day_mask(y, mo)) } else { self.day_mask(y, mo) };
+          if let Some(d) = next_bit(dm.into(), if y == sy && mo == sm { sd } else { 1 }) {
             return compose_secs(days_from_civil(y, mo, d), fh, fm, fs);
           }
           mc = mo + 1;
@@ -347,11 +357,16 @@ pub mod cron {
       let dom = if dom_w {
         0
       } else {
-        let (w, last, sats, suns) = (self.dom[2] & valid, 1u32 << dim, self.dom[2] & dow_days(first, valid, 0x40), self.dom[2] & dow_days(first, valid, 0x01));
+        let w = self.dom[2] & valid;
         (self.dom[0] & valid)
           | if self.dom[1] != 0 { (self.dom[1].reverse_bits() >> (31 - dim)) & valid } else { 0 }
           | if self.flags & DOM_LW != 0 { 1u32 << (dim - [2, 0, 0, 0, 0, 0, 1][((first + dim - 1) % 7) as usize]) } else { 0 }
-          | if w != 0 { (w & dow_days(first, valid, 0x3E)) | ((sats & 2) << 2) | ((sats & !2) >> 1) | ((suns & last) >> 2) | ((suns & !last) << 1) } else { 0 }
+          | if w != 0 {
+            let (last, sats, suns) = (1u32 << dim, w & dow_days(first, valid, 0x40), w & dow_days(first, valid, 0x01));
+            (w & dow_days(first, valid, 0x3E)) | ((sats & 2) << 2) | ((sats & !2) >> 1) | ((suns & last) >> 2) | ((suns & !last) << 1)
+          } else {
+            0
+          }
       };
       if dow_w {
         return dom;
@@ -475,6 +490,9 @@ pub mod cron {
       }
     };
     let step = step.unwrap_or(1) as usize;
+    if step == 1 && start <= end {
+      return Ok(if is_dow && end == 7 { (if start < 7 { ((1u64 << (7 - start)) - 1) << start } else { 0 }) | 1 } else { ((1u64 << (end - start + 1)) - 1) << start });
+    }
     let fold = |m, v| m | (1u64 << if is_dow { v % 7 } else { v });
     Ok(if start <= end { (start..=end).step_by(step).fold(0u64, fold) } else { (start..=cmax).chain(min..=end).step_by(step).fold(0u64, fold) })
   }
@@ -499,7 +517,10 @@ pub mod cron {
     (min..=max).contains(&v).then_some(v).ok_or_else(|| CronError(format!("value {v} out of range for {label} ({min}..={max})")))
   }
   fn parse_u32(s: &str, field: &str, full: &str) -> Result<u32, CronError> {
-    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten().ok_or_else(|| CronError(format!("invalid token '{full}' in {field} field")))
+    (!s.is_empty())
+      .then(|| s.bytes().try_fold(0u32, |a, b| b.is_ascii_digit().then(|| a.checked_mul(10)?.checked_add(u32::from(b - b'0'))).flatten()))
+      .flatten()
+      .ok_or_else(|| CronError(format!("invalid token '{full}' in {field} field")))
   }
 
   enum CandidateResult {
@@ -621,7 +642,7 @@ mod runtime {
   use std::panic::AssertUnwindSafe;
   use std::pin::{Pin, pin};
   use std::sync::Arc;
-  use std::sync::atomic::{AtomicBool, Ordering};
+  use std::sync::atomic::{AtomicU8, Ordering};
   use std::task::Poll;
   use std::time::Duration;
 
@@ -634,36 +655,37 @@ mod runtime {
   const CRON_MAX_SLICE_MS: u64 = 30_000;
   const MAX_SLEEP_CHUNK: Duration = Duration::from_secs(30 * 86_400);
   const MIN_INTERVAL: Duration = Duration::from_millis(1);
+  const FLAG_CANCELLED: u8 = 1;
+  const FLAG_FINISHED: u8 = 2;
 
   struct CancelState {
-    cancelled: AtomicBool,
-    finished: AtomicBool,
+    flags: AtomicU8,
     notify: Notify,
     signal: AbortSignal,
   }
   impl fmt::Debug for CancelState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      f.debug_struct("CancelState").field("cancelled", &self.is_cancelled()).field("finished", &self.finished.load(Ordering::Acquire)).finish()
+      f.debug_struct("CancelState").field("cancelled", &self.is_cancelled()).field("finished", &(self.flags.load(Ordering::Acquire) & FLAG_FINISHED != 0)).finish()
     }
   }
   impl CancelState {
     fn new(signal: AbortSignal) -> Self {
-      Self { cancelled: AtomicBool::new(false), finished: AtomicBool::new(false), notify: Notify::new(), signal }
+      Self { flags: AtomicU8::new(0), notify: Notify::new(), signal }
     }
     fn cancel(&self) {
-      if !self.cancelled.swap(true, Ordering::AcqRel) {
+      if self.flags.fetch_or(FLAG_CANCELLED, Ordering::AcqRel) & FLAG_CANCELLED == 0 {
         self.notify.notify_waiters();
       }
     }
     fn mark_finished(&self) {
-      self.finished.store(true, Ordering::Release);
+      self.flags.fetch_or(FLAG_FINISHED, Ordering::Release);
     }
     fn is_cancelled(&self) -> bool {
-      let finished = self.finished.load(Ordering::Acquire);
-      self.cancelled.load(Ordering::Acquire) || (!finished && self.signal.is_aborted())
+      let f = self.flags.load(Ordering::Acquire);
+      (f & FLAG_CANCELLED != 0) || (f & FLAG_FINISHED == 0 && self.signal.is_aborted())
     }
     fn is_active(&self) -> bool {
-      !self.finished.load(Ordering::Acquire) && !self.cancelled.load(Ordering::Acquire) && !self.signal.is_aborted()
+      self.flags.load(Ordering::Acquire) == 0 && !self.signal.is_aborted()
     }
   }
 
@@ -750,22 +772,23 @@ mod runtime {
       return TimerHandle(None);
     }
     let state = Arc::new(CancelState::new(signal));
-    let (task_state, guard_state) = (Arc::clone(&state), Arc::clone(&state));
+    let guard_state = Arc::clone(&state);
     let task_ctx = ctx.clone();
     let body = build(ctx.clone(), Arc::clone(&state));
     let Ok(tracked) = ctx.fiber().task(async move {
       let mut exit_guard = ExitGuard { state: guard_state, completed_normally: false };
-      let mut notified = pin!(task_state.notify.notified());
-      notified.as_mut().enable();
-      if task_state.is_cancelled() || !is_context_live(&task_ctx) {
-        return;
-      }
       let completed = {
-        let mut aborted = pin!(task_state.signal.aborted());
+        let st = &exit_guard.state;
+        let mut notified = pin!(st.notify.notified());
+        notified.as_mut().enable();
+        if st.is_cancelled() || !is_context_live(&task_ctx) {
+          return;
+        }
+        let mut aborted = pin!(st.signal.aborted());
         let mut body = pin!(body);
         std::future::poll_fn(|cx| if notified.as_mut().poll(cx).is_ready() || aborted.as_mut().poll(cx).is_ready() { Poll::Ready(false) } else { body.as_mut().poll(cx) }).await
       };
-      exit_guard.completed_normally = completed && !task_state.is_cancelled();
+      exit_guard.completed_normally = completed && !exit_guard.state.is_cancelled();
     }) else {
       return TimerHandle(None);
     };
