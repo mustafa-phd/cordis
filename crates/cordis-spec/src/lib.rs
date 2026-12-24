@@ -21,38 +21,132 @@ use std::{
 #[cfg(feature = "std")]
 type StrSet<'a> = std::collections::HashSet<&'a str>;
 #[cfg(feature = "std")]
+type KindMaskCache = std::collections::HashMap<usize, (u8, u8)>;
+#[cfg(feature = "std")]
 fn new_bucket_map(cap: usize) -> BucketMap<u64, Vec<usize>> {
   BucketMap::with_capacity(cap)
 }
 
 #[cfg(not(feature = "std"))]
-#[derive(Debug, Clone, Default)]
-struct KeyHasher;
+static HASH_SEED_COUNTER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+#[cfg(not(feature = "std"))]
+fn splitmix64(mut x: u64) -> u64 {
+  x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+  x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+  x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+  x ^ (x >> 31)
+}
+#[cfg(not(feature = "std"))]
+#[derive(Debug, Clone)]
+struct KeyHasher {
+  k0: u64,
+  k1: u64,
+}
+#[cfg(not(feature = "std"))]
+impl Default for KeyHasher {
+  fn default() -> Self {
+    let seq = HASH_SEED_COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed) as u64;
+    let stack_addr = ptr::from_ref(&seq) as usize as u64;
+    let static_addr = ptr::from_ref(&HASH_SEED_COUNTER) as usize as u64;
+    let k0 = splitmix64(seq ^ stack_addr.rotate_left(17) ^ static_addr);
+    let k1 = splitmix64(k0 ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ static_addr.rotate_left(31));
+    Self { k0, k1 }
+  }
+}
 #[cfg(not(feature = "std"))]
 impl core::hash::BuildHasher for KeyHasher {
   type Hasher = ValueHasher;
   fn build_hasher(&self) -> ValueHasher {
-    ValueHasher(0xcbf2_9ce4_8422_2325)
+    ValueHasher::new(self.k0, self.k1)
   }
 }
 #[cfg(not(feature = "std"))]
-struct ValueHasher(u64);
+#[derive(Clone, Copy)]
+struct ValueHasher {
+  v0: u64,
+  v1: u64,
+  v2: u64,
+  v3: u64,
+  tail: u64,
+  ntail: usize,
+  length: usize,
+}
+#[cfg(not(feature = "std"))]
+impl ValueHasher {
+  fn new(k0: u64, k1: u64) -> Self {
+    Self { v0: 0x736f_6d65_7073_6575 ^ k0, v1: 0x646f_7261_6e64_6f6d ^ k1, v2: 0x6c79_6765_6e65_7261 ^ k0, v3: 0x7465_6462_7974_6573 ^ k1, tail: 0, ntail: 0, length: 0 }
+  }
+  fn sip_round(&mut self) {
+    self.v0 = self.v0.wrapping_add(self.v1);
+    self.v1 = self.v1.rotate_left(13);
+    self.v1 ^= self.v0;
+    self.v0 = self.v0.rotate_left(32);
+    self.v2 = self.v2.wrapping_add(self.v3);
+    self.v3 = self.v3.rotate_left(16);
+    self.v3 ^= self.v2;
+    self.v0 = self.v0.wrapping_add(self.v3);
+    self.v3 = self.v3.rotate_left(21);
+    self.v3 ^= self.v0;
+    self.v2 = self.v2.wrapping_add(self.v1);
+    self.v1 = self.v1.rotate_left(17);
+    self.v1 ^= self.v2;
+    self.v2 = self.v2.rotate_left(32);
+  }
+  fn compress(&mut self, m: u64) {
+    self.v3 ^= m;
+    self.sip_round();
+    self.v0 ^= m;
+  }
+}
 #[cfg(not(feature = "std"))]
 impl Hasher for ValueHasher {
   fn finish(&self) -> u64 {
-    self.0
+    let b = ((self.length as u64 & 0xff) << 56) | self.tail;
+    let mut s = *self;
+    s.compress(b);
+    s.v2 ^= 0xff;
+    s.sip_round();
+    s.sip_round();
+    s.sip_round();
+    s.v0 ^ s.v1 ^ s.v2 ^ s.v3
   }
-  fn write(&mut self, bytes: &[u8]) {
-    for &b in bytes {
-      self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+  fn write(&mut self, mut bytes: &[u8]) {
+    self.length = self.length.wrapping_add(bytes.len());
+    if self.ntail > 0 {
+      while self.ntail < 8 && !bytes.is_empty() {
+        self.tail |= u64::from(bytes[0]) << (self.ntail * 8);
+        self.ntail += 1;
+        bytes = &bytes[1..];
+      }
+      if self.ntail == 8 {
+        let m = self.tail;
+        self.tail = 0;
+        self.ntail = 0;
+        self.compress(m);
+      }
+    }
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+      self.compress(u64::from_le_bytes(*chunk));
+    }
+    for &b in rem {
+      self.tail |= u64::from(b) << (self.ntail * 8);
+      self.ntail += 1;
     }
   }
 }
 #[cfg(not(feature = "std"))]
 type StrSet<'a> = alloc::collections::BTreeSet<&'a str>;
 #[cfg(not(feature = "std"))]
+type KindMaskCache = BTreeMap<usize, (u8, u8)>;
+#[cfg(not(feature = "std"))]
 fn new_bucket_map(_: usize) -> BTreeMap<u64, Vec<usize>> {
   BTreeMap::new()
+}
+
+#[doc(hidden)]
+pub fn hash_key_once(key: &str) -> u64 {
+  KeyHasher::default().hash_one(key)
 }
 
 pub mod value {
@@ -449,7 +543,53 @@ fwd! {
   fn push_opt(out: &mut Vec<(String, ConfigValue)>, k: &str, v: Option<ConfigValue>) => if let Some(v) = v { out.push((k.into(), v)); };
   fn eq_step<'a>(a: &'a ConfigValue, b: &'a ConfigValue, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool => eq_flat(a, b).unwrap_or_else(|| { st.push((a, b)); true });
   fn format_path(segs: &[Seg<'_>]) -> String => { let mut out = String::from("$"); segs.iter().for_each(|&s| match s { Seg::Field(k) => _ = write!(out, ".{k}"), Seg::Index(i) => _ = write!(out, "[{i}]") }); out };
-  fn schema_kind_mask(s: &SchemaType, d: usize) -> u8 => if d >= schema::MAX_SCHEMA_DEPTH { 63 } else { match s { SchemaType::Boolean => 2, SchemaType::Number { .. } | SchemaType::Integer { .. } => 4, SchemaType::String { .. } => 8, SchemaType::Array { .. } | SchemaType::BoundedArray { .. } => 16, SchemaType::Object { .. } | SchemaType::Map { .. } => 32, SchemaType::Optional { inner } => 1 | schema_kind_mask(inner, d + 1), SchemaType::Union { variants } => variants.iter().fold(0, |m, v| m | schema_kind_mask(v, d + 1)) } };
+}
+fn compute_kind_mask(s: &SchemaType, d: usize, cache: &mut KindMaskCache) -> (u8, u8, bool) {
+  if d >= schema::MAX_SCHEMA_DEPTH {
+    return (63, 0, false);
+  }
+  match s {
+    SchemaType::Boolean => (2, 0, true),
+    SchemaType::Number { .. } | SchemaType::Integer { .. } => (4, 0, true),
+    SchemaType::String { .. } => (8, 0, true),
+    SchemaType::Array { .. } | SchemaType::BoundedArray { .. } => (16, 0, true),
+    SchemaType::Object { .. } | SchemaType::Map { .. } => (32, 0, true),
+    SchemaType::Optional { inner } => {
+      let key = ptr::from_ref(s) as usize;
+      if let Some(&(mask, rel_depth)) = cache.get(&key) {
+        return if d + usize::from(rel_depth) < schema::MAX_SCHEMA_DEPTH { (mask, rel_depth, true) } else { (63, rel_depth, false) };
+      }
+      let (im, id, exact) = compute_kind_mask(inner, d + 1, cache);
+      let (mask, rel_depth) = (1 | im, id.saturating_add(1));
+      if exact {
+        cache.insert(key, (mask, rel_depth));
+      }
+      (mask, rel_depth, exact)
+    }
+    SchemaType::Union { variants } => {
+      let key = ptr::from_ref(s) as usize;
+      if let Some(&(mask, rel_depth)) = cache.get(&key) {
+        return if d + usize::from(rel_depth) < schema::MAX_SCHEMA_DEPTH { (mask, rel_depth, true) } else { (63, rel_depth, false) };
+      }
+      let (mut mask, mut max_rel, mut exact) = (0u8, 0u8, true);
+      for v in variants {
+        let (vm, vd, vexact) = compute_kind_mask(v, d + 1, cache);
+        mask |= vm;
+        max_rel = max_rel.max(vd.saturating_add(1));
+        if !vexact {
+          exact = false;
+          break;
+        }
+      }
+      if exact {
+        cache.insert(key, (mask, max_rel));
+      }
+      (mask, max_rel, exact)
+    }
+  }
+}
+fn cached_kind_mask(s: &SchemaType, d: usize, cache: &mut KindMaskCache) -> u8 {
+  compute_kind_mask(s, d, cache).0
 }
 fn eq_flat(a: &ConfigValue, b: &ConfigValue) -> Option<bool> {
   use ConfigValue as V;
@@ -639,6 +779,7 @@ struct EvalCtx<'a> {
   segs: Vec<Seg<'a>>,
   one_of: Vec<(&'a [String], Option<StrSet<'a>>)>,
   field_sets: FieldSetCache<'a>,
+  kind_masks: KindMaskCache,
   errors: Vec<SchemaError>,
   max_errors: usize,
 }
@@ -899,7 +1040,7 @@ enum UnionFail<'a> {
 fn eval_union<'a, const RESOLVE: bool, const COLLECT: bool>(variants: &'a [SchemaType], v: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize) -> Result<Cow<'a, ConfigValue>, SchemaError> {
   let (vbit, mut sub, mut fails) = (val_bit(v), Vec::new(), Vec::new());
   for var in variants {
-    if (schema_kind_mask(var, d + 1) & vbit) == 0 {
+    if (cached_kind_mask(var, d + 1, &mut ctx.kind_masks) & vbit) == 0 {
       if fails.len() < MAX_UNION_REASONS {
         fails.push(UnionFail::Skipped(var));
       }
