@@ -60,6 +60,8 @@ use url::Url;
 
 const ATOMIC_TEMP_ATTEMPTS: usize = 16;
 const ATOMIC_RENAME_RETRIES: usize = 10;
+#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
+const MAX_LINKS: usize = 40;
 const NAME_ENCODE_SET: &AsciiSet = &CONTROLS.remove(0x7F).add(b' ').add(b'%').add(b'?').add(b'#').add(b'\\');
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -1463,7 +1465,7 @@ pub mod glob {
   enum CompiledGlob {
     Never,
     Lit(String),
-    Pattern { raw: String, fg: Option<String>, nfa: Option<GlobNfa>, descent: DescentPlan, has_char_wild: bool, glob_suffix: bool, trailing_slash: bool },
+    Pattern { raw: String, fg: Option<String>, fg_prefix_len: Option<usize>, nfa: Option<GlobNfa>, descent: DescentPlan, has_char_wild: bool, trailing_slash: bool },
   }
   impl CompiledGlob {
     fn compile(raw: &str, orig: &str, braces: bool, cost: &mut usize, cap: usize) -> Result<Self, GlobError> {
@@ -1477,18 +1479,23 @@ pub mod glob {
       if dangling {
         return Ok(Self::Never);
       }
-      let has_braces = braces && norm.contains('{');
-      let fg = (!fg_bad && !has_braces && !norm.contains('{'))
+      let fg = (!fg_bad && !norm.contains('{'))
         .then(|| {
           let s = if let Some(rest) = norm.strip_prefix('!') { format!(r"\!{rest}") } else { norm.clone() };
           fast_glob::validate(&s).ok().map(|()| s)
         })
         .flatten();
+      let fg_prefix_len = fg.as_deref().and_then(|s| {
+        let mut pre = s.strip_suffix("/**").filter(|p| p.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0)?;
+        while let Some(next) = pre.strip_suffix("/**") {
+          pre = next;
+        }
+        Some(pre.len())
+      });
       let nfa = (fg.is_none() || wild).then(|| GlobNfa::compile(&norm, braces));
       let descent = DescentPlan::compile(&norm, braces);
-      let glob_suffix = norm.strip_suffix("/**").is_some_and(|pre| pre.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0);
       let trailing_slash = pattern_ends_with_slash(&norm, braces);
-      Ok(Self::Pattern { raw: norm, fg, nfa, descent, has_char_wild: wild, glob_suffix, trailing_slash })
+      Ok(Self::Pattern { raw: norm, fg, fg_prefix_len, nfa, descent, has_char_wild: wild, trailing_slash })
     }
     fn has_trailing_slash(&self) -> bool {
       matches!(self, Self::Pattern { trailing_slash: true, .. })
@@ -1497,18 +1504,11 @@ pub mod glob {
       match self {
         Self::Never => false,
         Self::Lit(l) => l == path,
-        Self::Pattern { fg, nfa, has_char_wild, glob_suffix, .. } => {
+        Self::Pattern { fg, fg_prefix_len, nfa, has_char_wild, .. } => {
           if let Some(fg) = fg
             && (!*has_char_wild || path.is_ascii())
           {
-            fast_glob::glob_match(fg, path)
-              || (*glob_suffix && {
-                let mut pre = &fg[..fg.len() - 3];
-                while let Some(next) = pre.strip_suffix("/**") {
-                  pre = next;
-                }
-                fast_glob::glob_match(pre, path)
-              })
+            fast_glob::glob_match(fg, path) || fg_prefix_len.is_some_and(|n| fast_glob::glob_match(&fg[..n], path))
           } else if let Some(nfa) = nfa {
             nfa.matches(path)
           } else {
@@ -3368,9 +3368,9 @@ pub mod memory {
   //! Pure-Rust in-memory virtual filesystem provider for Cordis.
 
   use crate::{
-    BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, DirEntry, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsProvider, FsResult, OpContext,
-    RangeCapability, ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps, TransferOptions, WatchDisposer, WatchEvent, WatchEventKind, Watcher, WriteResult, bytes_stream, clamp_range, ensure,
-    ensure_trailing_slash, fserr, now_millis, percent_decode_segment, resolve_path,
+    BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, DirEntry, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsProvider, FsResult, MAX_LINKS,
+    OpContext, RangeCapability, ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps, TransferOptions, WatchDisposer, WatchEvent, WatchEventKind, Watcher, WriteResult, bytes_stream,
+    clamp_range, ensure, ensure_trailing_slash, fserr, now_millis, percent_decode_segment, resolve_path,
   };
   use cordis_core::lock::{read, write};
   use futures_util::{StreamExt, stream};
@@ -3385,7 +3385,6 @@ pub mod memory {
   };
   use url::Url;
 
-  const MAX_LINKS: usize = 40;
   // Resolution mode flags: (follow_leaf, allow_missing_leaf, deep_missing)
   const FOLLOW: (bool, bool, bool) = (true, false, false);
   const NO_FOLLOW: (bool, bool, bool) = (false, false, false);

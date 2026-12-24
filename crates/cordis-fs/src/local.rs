@@ -312,7 +312,7 @@ mod imp {
   };
   use crate::{
     ATOMIC_RENAME_RETRIES, ATOMIC_TEMP_ATTEMPTS, BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntry, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsProvider,
-    FsResult, OpContext, RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, Stats, SupportedOps, TransferOptions, WatchDisposer, Watcher, WriteResult, ensure,
+    FsResult, MAX_LINKS, OpContext, RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, Stats, SupportedOps, TransferOptions, WatchDisposer, Watcher, WriteResult, ensure,
     ensure_trailing_slash, fserr, next_temp_name, rename_retry_delay_ms, validate_atomic_target, validate_write_opts,
   };
   #[cfg(unix)]
@@ -342,7 +342,6 @@ mod imp {
 
   const CHUNK: usize = 256 * 1024;
   const READ_BATCH_CHUNKS: usize = 4;
-  const MAX_LINKS: usize = 40;
   const ROOT_CACHE_MAX: usize = 256;
   const BATCH_PAR_CACHE_MAX: usize = 64;
   const READDIR_BATCH: usize = 256;
