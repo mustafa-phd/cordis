@@ -20,7 +20,7 @@ fips204 = { workspace = true, optional = true }
 postcard = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true, optional = true }
-zeroize = { version = "1.9", default-features = false, optional = true }
+zeroize = { version = "1.9", default-features = false, features = ["alloc", "serde"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 fips204 = { workspace = true, features = ["default-rng"], optional = true }
