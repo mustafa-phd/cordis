@@ -3383,6 +3383,7 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
       peak_in_flight: AtomicUsize,
       slow_started: Arc<Notify>,
       slow_release: Arc<Notify>,
+      slow_released: std::sync::atomic::AtomicBool,
     }
 
     struct TestTlsServer {
@@ -3403,6 +3404,7 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
           peak_in_flight: AtomicUsize::new(0),
           slow_started: Arc::new(Notify::new()),
           slow_release: Arc::new(Notify::new()),
+          slow_released: std::sync::atomic::AtomicBool::new(false),
         });
 
         let provider = pq_crypto_provider(false);
@@ -3436,6 +3438,7 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
       }
 
       async fn shutdown(mut self) {
+        self.state.slow_released.store(true, Ordering::Release);
         self.state.slow_release.notify_waiters();
         let _ = self.server.stop(false).await;
         self.system.stop();
@@ -3450,6 +3453,7 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
 
     impl Drop for TestTlsServer {
       fn drop(&mut self) {
+        self.state.slow_released.store(true, Ordering::Release);
         self.state.slow_release.notify_waiters();
         drop(self.server.stop(false));
         self.system.stop();
@@ -3478,8 +3482,12 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
           NtexHttpResponse::Ok().header("x-proto", proto).body(format!("proto={proto};query={query};peak={peak}"))
         }
         "/slow" => {
+          let mut release = std::pin::pin!(state.slow_release.notified());
+          release.as_mut().enable();
           state.slow_started.notify_one();
-          let _ = tokio::time::timeout(Duration::from_secs(10), state.slow_release.notified()).await;
+          if !state.slow_released.load(Ordering::Acquire) {
+            let _ = tokio::time::timeout(Duration::from_secs(10), release).await;
+          }
           NtexHttpResponse::Ok().header("x-proto", proto).body("slow-done")
         }
         "/status/404" => NtexHttpResponse::builder(StatusCode::NOT_FOUND).header("x-proto", proto).body("missing"),
