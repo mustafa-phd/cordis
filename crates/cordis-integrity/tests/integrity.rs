@@ -395,10 +395,9 @@ fn ledger_decode_bounds_rejects_oversized_and_malicious_payloads() {
   let decoded = IntegrityLedger::from_postcard_verified(&wire).unwrap();
   assert_eq!(decoded, ledger);
 
-  // 1. Oversized kind (> 1024 bytes) rejected.
-  let mut oversized_kind = IntegrityLedger::new();
-  oversized_kind.append("k".repeat(1025), blake3_hash(b"payload"));
-  let oversized_kind_wire = oversized_kind.to_postcard().unwrap();
+  // 1. Oversized kind (> 1024 bytes) rejected on decode.
+  let oversized_entry = LedgerEntry { seq: 0, prev_hash: Blake3Hash::ZERO, payload_hash: blake3_hash(b"payload"), kind: "k".repeat(1025), entry_hash: Blake3Hash::ZERO };
+  let oversized_kind_wire = encode_postcard(&(0u64, Blake3Hash::ZERO, vec![oversized_entry])).unwrap();
   assert_eq!(IntegrityLedger::from_postcard_verified(&oversized_kind_wire), Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: 1024, actual: 1025 }));
   assert!(postcard::from_bytes::<IntegrityLedger>(&oversized_kind_wire).is_err());
 
@@ -1492,4 +1491,211 @@ fn trust_store_load_from_path_handles_file_dir_revocation_oversized_and_symlinks
   }
 
   let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(feature = "ledger")]
+#[test]
+fn ledger_write_serialize_and_reopen_limits_stay_consistent() {
+  // 1. with_max_entries clamps to 1..=DEFAULT_LEDGER_MAX_ENTRIES so default writes always reopen.
+  let clamped_high = IntegrityLedger::with_max_entries(DEFAULT_LEDGER_MAX_ENTRIES + 50_000);
+  assert_eq!(clamped_high.max_entries(), DEFAULT_LEDGER_MAX_ENTRIES);
+  assert_eq!(clamped_high.limits(), LedgerLimits::default());
+
+  // 2. try_append and append_postcard reject oversized kind without mutating the ledger.
+  let mut ledger = IntegrityLedger::new();
+  let exact_kind = "k".repeat(DEFAULT_LEDGER_MAX_KIND_BYTES);
+  let over_kind = "k".repeat(DEFAULT_LEDGER_MAX_KIND_BYTES + 1);
+  assert!(ledger.try_append(exact_kind.clone(), blake3_hash(b"ok")).is_ok());
+  let head_before = ledger.head();
+  assert_eq!(
+    ledger.try_append(over_kind.clone(), blake3_hash(b"bad")),
+    Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: DEFAULT_LEDGER_MAX_KIND_BYTES, actual: DEFAULT_LEDGER_MAX_KIND_BYTES + 1 })
+  );
+  assert_eq!(
+    ledger.append_postcard(over_kind, &42u32),
+    Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: DEFAULT_LEDGER_MAX_KIND_BYTES, actual: DEFAULT_LEDGER_MAX_KIND_BYTES + 1 })
+  );
+  assert_eq!(ledger.len(), 1);
+  assert_eq!(ledger.head(), head_before);
+
+  // 3. Infallible append clamps oversized UTF-8 kind on a valid char boundary and still reopens cleanly.
+  let utf8_over = "é".repeat(DEFAULT_LEDGER_MAX_KIND_BYTES); // 2 bytes each => 2048 bytes
+  let appended = ledger.append(utf8_over, blake3_hash(b"utf8"));
+  assert!(appended.kind.len() <= DEFAULT_LEDGER_MAX_KIND_BYTES);
+  assert_eq!(appended.kind.len(), DEFAULT_LEDGER_MAX_KIND_BYTES);
+  let wire = ledger.to_postcard().expect("serialize clamped ledger");
+  let reopened = IntegrityLedger::from_postcard_verified(&wire).expect("reopen clamped ledger");
+  assert_eq!(reopened, ledger);
+
+  // 4. to_postcard rejects ledgers exceeding configured max_bytes so un-reopenable bytes are never emitted.
+  let tight = LedgerLimits { max_entries: 16, max_bytes: 256, max_kind_bytes: 64 };
+  let mut tight_ledger = IntegrityLedger::with_limits(tight);
+  assert_eq!(tight_ledger.limits(), tight);
+  assert_eq!(tight_ledger.try_append("x".repeat(65), blake3_hash(b"over-custom-kind")), Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: 64, actual: 65 }));
+  for i in 0..4u64 {
+    tight_ledger.try_append(format!("ev.{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  assert!(matches!(tight_ledger.to_postcard(), Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit: 256, .. })));
+
+  // 5. Custom limits round-trip with from_postcard_verified_with_limits (including relaxed kind cap).
+  let custom = LedgerLimits { max_entries: 8, max_bytes: 64 * 1024, max_kind_bytes: 2048 };
+  let mut custom_ledger = IntegrityLedger::with_limits(custom);
+  custom_ledger.try_append("c".repeat(1500), blake3_hash(b"custom-kind")).expect("custom kind accepted");
+  let custom_wire = custom_ledger.to_postcard().expect("serialize custom ledger");
+  // Default decode rejects the 1500-byte kind, while matching custom limits reopen cleanly.
+  assert_eq!(IntegrityLedger::from_postcard_verified(&custom_wire), Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: DEFAULT_LEDGER_MAX_KIND_BYTES, actual: 1500 }));
+  let custom_reopened = IntegrityLedger::from_postcard_verified_with_limits(&custom_wire, custom).expect("reopen with custom limits");
+  assert_eq!(custom_reopened, custom_ledger);
+  assert_eq!(custom_reopened.limits(), custom);
+
+  // Tighter custom max_entries rejects on decode.
+  let mut two_entries = IntegrityLedger::with_limits(LedgerLimits { max_entries: 4, max_bytes: 8192, max_kind_bytes: 64 });
+  two_entries.try_append("a", blake3_hash(b"1")).unwrap();
+  two_entries.try_append("b", blake3_hash(b"2")).unwrap();
+  let two_wire = two_entries.to_postcard().unwrap();
+  assert_eq!(
+    IntegrityLedger::from_postcard_verified_with_limits(&two_wire, LedgerLimits { max_entries: 1, max_bytes: 8192, max_kind_bytes: 64 }),
+    Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: 1, actual: 2 })
+  );
+
+  // 6. Standalone LedgerEntry deserialization also enforces DEFAULT_LEDGER_MAX_KIND_BYTES.
+  let valid_entry = LedgerEntry { seq: 0, prev_hash: Blake3Hash::ZERO, payload_hash: Blake3Hash::ZERO, kind: exact_kind, entry_hash: Blake3Hash::ZERO };
+  let valid_entry_wire = encode_postcard(&valid_entry).unwrap();
+  assert_eq!(decode_postcard::<LedgerEntry>(&valid_entry_wire).unwrap(), valid_entry);
+
+  let bad_entry = LedgerEntry { seq: 0, prev_hash: Blake3Hash::ZERO, payload_hash: Blake3Hash::ZERO, kind: "k".repeat(DEFAULT_LEDGER_MAX_KIND_BYTES + 1), entry_hash: Blake3Hash::ZERO };
+  let bad_entry_wire = encode_postcard(&bad_entry).unwrap();
+  assert!(decode_postcard::<LedgerEntry>(&bad_entry_wire).is_err());
+  assert!(postcard::from_bytes::<LedgerEntry>(&bad_entry_wire).is_err());
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_deserialization_and_mutations_enforce_strict_element_caps() {
+  use serde::Deserialize;
+  use serde::de::{self, DeserializeSeed, Deserializer, SeqAccess, Visitor};
+
+  // 1. Real postcard-encoded oversized revocation list (> DEFAULT_MAX_TRUST_STORE_REVOKED) is rejected.
+  let over_revoked_count = TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED + 1;
+  let over_revoked: Vec<Blake3Hash> = (0..over_revoked_count as u64).map(|i| blake3_hash(&i.to_le_bytes())).collect();
+  let over_revoked_wire = encode_postcard(&(Vec::<MlDsa65PublicKey>::new(), &over_revoked)).expect("encode oversized revoked list");
+  assert_eq!(
+    TrustStore::from_postcard(&over_revoked_wire),
+    Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count })
+  );
+  assert!(decode_postcard::<TrustStore>(&over_revoked_wire).is_err());
+  assert!(postcard::from_bytes::<TrustStore>(&over_revoked_wire).is_err());
+
+  // Exact DEFAULT_MAX_TRUST_STORE_REVOKED round-trips cleanly.
+  let exact_revoked_wire = encode_postcard(&(Vec::<MlDsa65PublicKey>::new(), &over_revoked[..TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED])).unwrap();
+  let exact_store = TrustStore::from_postcard(&exact_revoked_wire).expect("exact revocation cap succeeds");
+  assert!(exact_store.is_revoked(&over_revoked[0]));
+  assert!(exact_store.is_revoked(&over_revoked[TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED - 1]));
+  assert!(exact_store.to_postcard().unwrap().len() <= DEFAULT_MAX_POSTCARD_BYTES);
+
+  // 2. Real postcard-encoded oversized public key list (> DEFAULT_MAX_TRUST_STORE_KEYS) is rejected.
+  let kp = MlDsa65Keypair::from_seed(&[0x55u8; ML_DSA_65_SEED_LEN]);
+  let pk_wire = encode_postcard(kp.public_key()).unwrap();
+  let over_keys_count = TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS + 1;
+  let mut over_keys_wire = Vec::with_capacity(8 + pk_wire.len() * over_keys_count);
+  over_keys_wire.extend_from_slice(&encode_postcard(&over_keys_count).unwrap());
+  for _ in 0..over_keys_count {
+    over_keys_wire.extend_from_slice(&pk_wire);
+  }
+  over_keys_wire.push(0x00); // 0 revoked hashes
+  assert!(over_keys_wire.len() <= DEFAULT_MAX_POSTCARD_BYTES, "oversized key sequence must fit under 4 MiB so element cap is what rejects it");
+  assert_eq!(TrustStore::from_postcard(&over_keys_wire), Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, actual: over_keys_count }));
+  assert!(decode_postcard::<TrustStore>(&over_keys_wire).is_err());
+  assert!(postcard::from_bytes::<TrustStore>(&over_keys_wire).is_err());
+
+  // 3. Oversized raw byte buffer (> DEFAULT_MAX_POSTCARD_BYTES) returns LimitExceeded.
+  let oversized_buf = vec![0u8; DEFAULT_MAX_POSTCARD_BYTES + 1];
+  assert_eq!(TrustStore::from_postcard(&oversized_buf), Err(IntegrityError::LimitExceeded { kind: "trust store bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: DEFAULT_MAX_POSTCARD_BYTES + 1 }));
+
+  // 4. Write-side caps on try_revoke / revoke / try_extend_from stay consistent with decode caps.
+  let mut store = exact_store;
+  let extra_hash = blake3_hash(b"one-past-revocation-cap");
+  assert_eq!(store.try_revoke(extra_hash), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count }));
+  // Idempotent try_revoke of already-revoked hash succeeds.
+  assert_eq!(store.try_revoke(over_revoked[0]), Ok(false));
+  // Infallible revoke removes active key even when revocation set is full without exceeding cap.
+  store.insert(kp.public_key().clone()).unwrap();
+  assert!(store.contains(&kp.public_key().key_id()));
+  assert!(!store.revoke(kp.public_key().key_id()));
+  assert!(!store.contains(&kp.public_key().key_id()));
+  // try_extend_from rejects without mutating self when merged revocations would exceed cap.
+  let mut other = TrustStore::new();
+  other.try_revoke(extra_hash).unwrap();
+  assert_eq!(store.try_extend_from(other), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count }));
+  assert!(!store.is_revoked(&extra_hash));
+
+  // 5. Forged SeqAccess::size_hint on TrustStore::deserialize rejects before reading any element.
+  #[derive(Debug)]
+  struct HintErr(String);
+  impl std::fmt::Display for HintErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str(&self.0)
+    }
+  }
+  impl std::error::Error for HintErr {}
+  impl de::Error for HintErr {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+      Self(msg.to_string())
+    }
+  }
+  struct HugeHintSeq(usize);
+  impl<'de> SeqAccess<'de> for HugeHintSeq {
+    type Error = HintErr;
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, _seed: T) -> Result<Option<T::Value>, Self::Error> {
+      panic!("TrustStore visitor must reject oversized size_hint before reading elements");
+    }
+    fn size_hint(&self) -> Option<usize> {
+      Some(self.0)
+    }
+  }
+  struct HugeHintInnerDe(usize);
+  impl<'de> Deserializer<'de> for HugeHintInnerDe {
+    type Error = HintErr;
+    fn deserialize_any<V: Visitor<'de>>(self, _v: V) -> Result<V::Value, Self::Error> {
+      unreachable!()
+    }
+    fn deserialize_seq<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+      v.visit_seq(HugeHintSeq(self.0))
+    }
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+      unit_struct newtype_struct tuple tuple_struct map struct enum identifier ignored_any
+    }
+  }
+  struct TupleSeq {
+    hint: usize,
+    idx: usize,
+  }
+  impl<'de> SeqAccess<'de> for TupleSeq {
+    type Error = HintErr;
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
+      let cur = self.idx;
+      self.idx += 1;
+      match cur {
+        0 => seed.deserialize(HugeHintInnerDe(self.hint)).map(Some),
+        _ => Ok(None),
+      }
+    }
+  }
+  struct TupleDe(usize);
+  impl<'de> Deserializer<'de> for TupleDe {
+    type Error = HintErr;
+    fn deserialize_any<V: Visitor<'de>>(self, _v: V) -> Result<V::Value, Self::Error> {
+      unreachable!()
+    }
+    fn deserialize_tuple<V: Visitor<'de>>(self, _len: usize, v: V) -> Result<V::Value, Self::Error> {
+      v.visit_seq(TupleSeq { hint: self.0, idx: 0 })
+    }
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+      unit_struct newtype_struct seq tuple_struct map struct enum identifier ignored_any
+    }
+  }
+  assert!(TrustStore::deserialize(TupleDe(TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS + 1)).is_err());
+  assert!(TrustStore::deserialize(TupleDe(usize::MAX)).is_err());
 }
