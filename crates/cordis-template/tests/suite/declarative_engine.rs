@@ -1890,3 +1890,70 @@ async fn rejects_raw_html_directive_inside_all_html_attributes_and_preserves_tex
   let rendered = render_all_modes(&text_tpl, &p, &RenderContext::new()).await;
   assert_eq!(rendered, "<em>hi</em><section><p data-x=\"1\">raw &amp; ok</p><ul><li><b>a</b></li><li><i>b</i></li></ul></section>");
 }
+
+#[test]
+fn repeated_quoted_attrs_with_unclosed_braces_fail_fast_in_linear_time() {
+  // Thousands of separate quoted attributes each containing an unclosed `{` must fail fast on the first `{`.
+  let mut single_attrs = String::with_capacity(64 * 1024);
+  for i in 0..4_096 {
+    let _ = write!(single_attrs, " a{i}=\"{{\"");
+  }
+  assert!(single_attrs.contains("a0=\"{\"") && single_attrs.contains("a4095=\"{\""));
+
+  for src in [format!("<div{single_attrs}>x</div>"), format!("<Card><div{single_attrs} slot=\"hdr\">x</div></Card>")] {
+    let first_open = src.find('{').unwrap();
+    let err = TemplateCompiler::new().compile(&src).unwrap_err();
+    assert!(
+      matches!(err, TemplateError::Parse { ref message, span } if message.contains("unbalanced `{`") && span == SourceSpan::from_offset(&src, first_open)),
+      "expected fail-fast unbalanced brace Parse error at first `{{`, got {err:?}",
+    );
+  }
+}
+
+#[test]
+fn rejects_oversized_template_source_before_scanning() {
+  use cordis_template::DEFAULT_MAX_SOURCE_BYTES;
+
+  // Default 1 MiB limit accepts exact boundary and rejects 1 byte over.
+  let at_limit = "a".repeat(DEFAULT_MAX_SOURCE_BYTES);
+  assert!(TemplateCompiler::new().compile(&at_limit).is_ok());
+
+  let over_default = "a".repeat(DEFAULT_MAX_SOURCE_BYTES + 1);
+  let err = TemplateCompiler::new().compile(&over_default).unwrap_err();
+  assert!(
+    matches!(err, TemplateError::Parse { ref message, span } if message.contains("exceeds maximum limit") && span == SourceSpan::new(1, 1, 0)),
+    "expected oversized source Parse error, got {err:?}",
+  );
+
+  // Configurable limit via builder rejects even unparsed/malformed oversized inputs immediately.
+  let small = TemplateCompiler::new().with_max_source_bytes(32);
+  assert!(small.compile("<p>fits within 32 bytes</p>").is_ok());
+  let over_small = format!("<div a=\"{}\">", "{ ".repeat(64));
+  let err_small = small.compile(&over_small).unwrap_err();
+  assert!(
+    matches!(err_small, TemplateError::Parse { ref message, span } if message.contains("exceeds maximum limit") && message.contains("32 bytes") && span == SourceSpan::new(1, 1, 0)),
+    "expected custom size limit Parse error, got {err_small:?}",
+  );
+}
+
+#[tokio::test]
+async fn single_pass_start_tag_slot_detection_matches_unslotted_and_slotted_ir() {
+  let ctx = ctx_with_components([("Card", "<article><header><slot name=\"hdr\">no-hdr</slot></header><main><slot>no-body</slot></main><footer><slot name=\"ftr\">no-ftr</slot></footer></article>")]);
+
+  let src = concat!(
+    "<Card>", "<div class=\"h\" data-id={id} slot=\"hdr\"><span>{title}</span></div>", "<p class=\"body\" data-ok={ok}>Hello {title}</p>", "<br class=\"sep\" />",
+    "<template slot=\"ftr\"><em data-k={id}>End</em></template>", "</Card>",
+  );
+  let tpl = compile(src);
+  let p = props([("id", TemplateValue::Int(7)), ("title", TemplateValue::from("Ada")), ("ok", TemplateValue::Bool(true))]);
+  let html = render_all_modes(&tpl, &p, &ctx).await;
+  assert_eq!(
+    html,
+    "<article><header><div class=\"h\" data-id=\"7\"><span>Ada</span></div></header><main><p class=\"body\" data-ok=\"true\">Hello Ada</p><br class=\"sep\" /></main><footer><em data-k=\"7\">End</em></footer></article>"
+  );
+
+  // Dynamic or empty `slot` attributes remain unslotted and are preserved on the element.
+  let dyn_slot = compile("<Card><div slot=\"{name}\">Dyn</div><div slot=\"\">Empty</div></Card>");
+  let dyn_html = render_all_modes(&dyn_slot, &props([("name", TemplateValue::from("hdr"))]), &ctx).await;
+  assert_eq!(dyn_html, "<article><header>no-hdr</header><main><div slot=\"hdr\">Dyn</div><div slot=\"\">Empty</div></main><footer>no-ftr</footer></article>");
+}
