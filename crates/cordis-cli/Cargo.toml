@@ -81,7 +81,7 @@ serde_json = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 cordis-package-sdk = { path = "../cordis-package-sdk", default-features = false }
 tokio = { workspace = true, features = ["test-util"] }
-wat = "1"
+wat.workspace = true
 
 [lints]
 workspace = true
