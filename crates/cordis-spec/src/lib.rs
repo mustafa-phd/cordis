@@ -6,6 +6,8 @@ extern crate alloc;
 extern crate std;
 
 use alloc::borrow::{Cow, ToOwned};
+#[cfg(not(feature = "std"))]
+use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::{boxed::Box, collections::BTreeMap, format, vec, vec::Vec};
 use core::fmt::{self, Write as _};
@@ -112,6 +114,10 @@ type KeyIndex = std::collections::HashMap<String, usize, SharedFastBuildHasher>;
 #[cfg(not(feature = "std"))]
 type KeyIndex = BTreeMap<String, usize>;
 #[cfg(feature = "std")]
+type KeySet = std::collections::HashSet<String, SharedFastBuildHasher>;
+#[cfg(not(feature = "std"))]
+type KeySet = BTreeSet<String>;
+#[cfg(feature = "std")]
 type HashBuckets = std::collections::HashMap<u64, Vec<usize>, SharedFastBuildHasher>;
 #[cfg(not(feature = "std"))]
 type HashBuckets = BTreeMap<u64, Vec<usize>>;
@@ -128,10 +134,11 @@ pub mod schema {
   #[doc(hidden)]
   pub const MAX_SCHEMA_DEPTH: usize = 128;
   pub const MAX_VALIDATION_ERRORS: usize = 64;
-  pub use crate::{ArrayBuilder, DiscriminatedUnionBuilder, Field, ObjectBuilder, SchemaError, SchemaType, VariantMap};
+  pub use crate::{ArrayBuilder, CompiledSchema, DiscriminatedUnionBuilder, Field, ObjectBuilder, SchemaError, SchemaType, VariantMap};
 }
 
 const OBJECT_INDEX_THRESHOLD: usize = 12;
+const ONE_OF_INDEX_THRESHOLD: usize = 16;
 const VARIANT_INDEX_THRESHOLD: usize = 4;
 const MAX_PREALLOC_CAPACITY: usize = 256;
 const MAX_UNION_REASONS: usize = 8;
@@ -972,28 +979,248 @@ impl DiscriminatedUnionBuilder {
   }
 }
 
+fn new_key_set(cap: usize) -> KeySet {
+  #[cfg(feature = "std")]
+  {
+    KeySet::with_capacity_and_hasher(cap, SharedFastBuildHasher)
+  }
+  #[cfg(not(feature = "std"))]
+  {
+    let _ = cap;
+    KeySet::new()
+  }
+}
+
+#[derive(Debug, Clone)]
+enum NodeMeta {
+  None,
+  OneOf(KeySet),
+  Child(Box<NodeMeta>),
+  Children(Vec<NodeMeta>),
+  Object(Box<ObjectMeta>),
+  Union(Box<UnionMeta>),
+}
+impl NodeMeta {
+  fn is_none(&self) -> bool {
+    matches!(self, Self::None)
+  }
+}
+
+#[derive(Debug, Clone)]
+struct ObjectMeta {
+  fields: Vec<NodeMeta>,
+  #[cfg(feature = "std")]
+  field_set: Option<KeySet>,
+}
+
+#[derive(Debug, Clone)]
+struct UnionDiscriminator {
+  field: String,
+  index: KeyIndex,
+}
+
+#[derive(Debug, Clone)]
+struct UnionMeta {
+  kind_masks: Vec<u8>,
+  variants: Vec<NodeMeta>,
+  discriminator: Option<UnionDiscriminator>,
+}
+
+fn is_tag_field(field: &Field) -> bool {
+  field.required
+    && match &field.schema {
+      SchemaType::Const { .. } => true,
+      SchemaType::String { one_of: Some(vals), .. } => vals.len() == 1,
+      _ => false,
+    }
+}
+
+fn tag_field_matches(field: &Field, val: Option<&ConfigValue>) -> bool {
+  let Some(v) = val else { return false };
+  match &field.schema {
+    SchemaType::Const { value } => deep_equal(v, value),
+    SchemaType::String { one_of: Some(vals), .. } if vals.len() == 1 => v.as_str() == Some(vals[0].as_str()),
+    _ => true,
+  }
+}
+
+fn extract_string_tag(field: &Field) -> Option<&str> {
+  if !field.required {
+    return None;
+  }
+  match &field.schema {
+    SchemaType::Const { value: ConfigValue::String(s) } => Some(s.as_str()),
+    SchemaType::String { one_of: Some(vals), .. } if vals.len() == 1 => Some(vals[0].as_str()),
+    _ => None,
+  }
+}
+
+fn detect_union_discriminator(variants: &[SchemaType], kind_masks: &[u8]) -> Option<UnionDiscriminator> {
+  let mut obj_indices = Vec::new();
+  for (i, (var, &mask)) in variants.iter().zip(kind_masks).enumerate() {
+    if (mask & 32) == 0 {
+      continue;
+    }
+    if !matches!(var, SchemaType::Object { .. }) {
+      return None;
+    }
+    obj_indices.push(i);
+  }
+  if obj_indices.len() < 2 {
+    return None;
+  }
+  let SchemaType::Object { fields: first_fields, .. } = &variants[obj_indices[0]] else { return None };
+  for (candidate, first_field) in first_fields {
+    if extract_string_tag(first_field).is_none() {
+      continue;
+    }
+    let mut index = new_key_index(obj_indices.len());
+    let mut all_unique = true;
+    for &vi in &obj_indices {
+      let SchemaType::Object { fields, .. } = &variants[vi] else {
+        all_unique = false;
+        break;
+      };
+      let Some(tag) = fields.get(candidate).and_then(extract_string_tag) else {
+        all_unique = false;
+        break;
+      };
+      if index.insert(tag.to_owned(), vi).is_some() {
+        all_unique = false;
+        break;
+      }
+    }
+    if all_unique {
+      return Some(UnionDiscriminator { field: candidate.clone(), index });
+    }
+  }
+  None
+}
+
+fn compile_meta(schema: &SchemaType, d: usize) -> NodeMeta {
+  if d >= schema::MAX_SCHEMA_DEPTH {
+    return NodeMeta::None;
+  }
+  match schema {
+    SchemaType::Boolean | SchemaType::Number { .. } | SchemaType::Integer { .. } | SchemaType::Const { .. } => NodeMeta::None,
+    SchemaType::String { one_of: Some(vals), .. } if vals.len() >= ONE_OF_INDEX_THRESHOLD => {
+      let mut set = new_key_set(vals.len());
+      for v in vals {
+        set.insert(v.clone());
+      }
+      NodeMeta::OneOf(set)
+    }
+    SchemaType::String { .. } => NodeMeta::None,
+    SchemaType::Array { items, .. } | SchemaType::BoundedArray { items, .. } | SchemaType::Optional { inner: items } | SchemaType::Map { values: items } => {
+      let child = compile_meta(items, d + 1);
+      if child.is_none() { NodeMeta::None } else { NodeMeta::Child(Box::new(child)) }
+    }
+    SchemaType::Object { fields, strict } => {
+      let child_metas: Vec<NodeMeta> = fields.values().map(|f| compile_meta(&f.schema, d + 1)).collect();
+      let has_child = child_metas.iter().any(|m| !m.is_none());
+      #[cfg(feature = "std")]
+      let field_set = (*strict && fields.len() > OBJECT_INDEX_THRESHOLD).then(|| {
+        let mut set = new_key_set(fields.len());
+        for k in fields.keys() {
+          set.insert(k.clone());
+        }
+        set
+      });
+      #[cfg(not(feature = "std"))]
+      let _ = strict;
+      #[cfg(feature = "std")]
+      let empty = !has_child && field_set.is_none();
+      #[cfg(not(feature = "std"))]
+      let empty = !has_child;
+      if empty {
+        NodeMeta::None
+      } else {
+        NodeMeta::Object(Box::new(ObjectMeta {
+          fields: if has_child { child_metas } else { Vec::new() },
+          #[cfg(feature = "std")]
+          field_set,
+        }))
+      }
+    }
+    SchemaType::Union { variants } => {
+      let kind_masks: Vec<u8> = variants.iter().map(|v| compute_kind_mask(v, d + 1)).collect();
+      let var_metas: Vec<NodeMeta> = variants.iter().map(|v| compile_meta(v, d + 1)).collect();
+      let discriminator = detect_union_discriminator(variants, &kind_masks);
+      NodeMeta::Union(Box::new(UnionMeta { kind_masks, variants: var_metas, discriminator }))
+    }
+    SchemaType::DiscriminatedUnion { variants, .. } => {
+      let metas: Vec<NodeMeta> = variants.iter().map(|(_, s)| compile_meta(s, d + 1)).collect();
+      if metas.iter().all(NodeMeta::is_none) { NodeMeta::None } else { NodeMeta::Children(metas) }
+    }
+  }
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledSchema {
+  schema: SchemaType,
+  meta: NodeMeta,
+}
+impl CompiledSchema {
+  pub fn new(schema: SchemaType) -> Self {
+    let meta = compile_meta(&schema, 0);
+    Self { schema, meta }
+  }
+  pub fn schema(&self) -> &SchemaType {
+    &self.schema
+  }
+  pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> {
+    eval::<false, false, false>(&self.schema, Some(&self.meta), value, &mut EvalCtx::default(), 0).map(|_| ())
+  }
+  pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, SchemaError> {
+    eval::<true, false, false>(&self.schema, Some(&self.meta), value, &mut EvalCtx::default(), 0).map(Cow::into_owned)
+  }
+  pub fn validate_all(&self, value: &ConfigValue) -> Result<(), Vec<SchemaError>> {
+    let mut ctx = EvalCtx::collecting(schema::MAX_VALIDATION_ERRORS);
+    let _ = eval::<false, true, false>(&self.schema, Some(&self.meta), value, &mut ctx, 0);
+    if ctx.errors.is_empty() { Ok(()) } else { Err(ctx.errors) }
+  }
+  pub fn resolve_all(&self, value: &ConfigValue) -> Result<ConfigValue, Vec<SchemaError>> {
+    let mut ctx = EvalCtx::collecting(schema::MAX_VALIDATION_ERRORS);
+    match eval::<true, true, false>(&self.schema, Some(&self.meta), value, &mut ctx, 0) {
+      Ok(v) if ctx.errors.is_empty() => Ok(v.into_owned()),
+      Ok(_) => Err(ctx.errors),
+      Err(e) => {
+        ctx.push_error(e);
+        Err(ctx.errors)
+      }
+    }
+  }
+}
+
 #[derive(Clone, Copy)]
 enum Seg<'a> {
   Field(&'a str),
   Index(usize),
 }
 
-fn check_number<T: fmt::Display>(val: &ConfigValue, min: Option<(Option<Ordering>, T)>, max: Option<(Option<Ordering>, T)>, integer: bool, segs: &[Seg<'_>], base: usize) -> Result<(), SchemaError> {
+#[inline]
+fn silent_err() -> SchemaError {
+  SchemaError { path: String::new(), message: String::new() }
+}
+
+fn check_number<T: fmt::Display, const SILENT: bool>(
+  val: &ConfigValue, min: Option<(Option<Ordering>, T)>, max: Option<(Option<Ordering>, T)>, integer: bool, segs: &[Seg<'_>], base: usize,
+) -> Result<(), SchemaError> {
   if let ConfigValue::Float(f) = *val {
     if !f.is_finite() {
-      return Err(err(segs, base, format!("expected finite number, got {f}")));
+      return Err(if SILENT { silent_err() } else { err(segs, base, format!("expected finite number, got {f}")) });
     } else if integer && !is_whole_f64(f) {
-      return Err(err(segs, base, format!("expected integer, got {f}")));
+      return Err(if SILENT { silent_err() } else { err(segs, base, format!("expected integer, got {f}")) });
     } else if integer && !(I64_MIN_F64..-I64_MIN_F64).contains(&f) {
-      return Err(err(segs, base, format!("{f} is outside 64-bit signed integer range")));
+      return Err(if SILENT { silent_err() } else { err(segs, base, format!("{f} is outside 64-bit signed integer range")) });
     }
   }
   for (bound, bad, label, kind) in [(min, Ordering::Less, "below the minimum", "minimum"), (max, Ordering::Greater, "above the maximum", "maximum")] {
     if let Some((ord, m)) = bound {
       if ord == Some(bad) {
-        return Err(err(segs, base, format!("{} is {label} {m}", num_str(val))));
+        return Err(if SILENT { silent_err() } else { err(segs, base, format!("{} is {label} {m}", num_str(val))) });
       } else if ord.is_none() {
-        return Err(err(segs, base, format!("invalid {kind} bound {m}")));
+        return Err(if SILENT { silent_err() } else { err(segs, base, format!("invalid {kind} bound {m}")) });
       }
     }
   }
@@ -1020,23 +1247,47 @@ impl EvalCtx<'_> {
     }
   }
 }
-fn record<const COLLECT: bool>(ctx: &mut EvalCtx<'_>, e: SchemaError) -> Result<(), SchemaError> {
+#[inline]
+fn record_lazy<const COLLECT: bool, const SILENT: bool>(ctx: &mut EvalCtx<'_>, msg: impl FnOnce() -> String) -> Result<(), SchemaError> {
+  if SILENT {
+    return Err(silent_err());
+  }
+  let e = err(&ctx.segs, ctx.base_len, msg());
   if !COLLECT {
     return Err(e);
   }
   ctx.push_error(e);
   Ok(())
 }
-fn fail<'a, const COLLECT: bool>(ctx: &mut EvalCtx<'a>, val: &'a ConfigValue, e: SchemaError) -> Result<Cow<'a, ConfigValue>, SchemaError> {
-  record::<COLLECT>(ctx, e).map(|()| Cow::Borrowed(val))
+#[inline]
+fn fail_lazy<'a, const COLLECT: bool, const SILENT: bool>(ctx: &mut EvalCtx<'a>, val: &'a ConfigValue, msg: impl FnOnce() -> String) -> Result<Cow<'a, ConfigValue>, SchemaError> {
+  record_lazy::<COLLECT, SILENT>(ctx, msg).map(|()| Cow::Borrowed(val))
 }
-fn check_unknown_fields<const COLLECT: bool>(ctx: &mut EvalCtx<'_>, fields: &BTreeMap<String, Field>, entries: &ConfigObject) -> Result<(), SchemaError> {
+#[inline]
+fn fail_err<'a, const COLLECT: bool, const SILENT: bool>(ctx: &mut EvalCtx<'a>, val: &'a ConfigValue, e: SchemaError) -> Result<Cow<'a, ConfigValue>, SchemaError> {
+  if SILENT || !COLLECT {
+    return Err(e);
+  }
+  ctx.push_error(e);
+  Ok(Cow::Borrowed(val))
+}
+fn check_unknown_fields<const COLLECT: bool, const SILENT: bool>(
+  ctx: &mut EvalCtx<'_>, fields: &BTreeMap<String, Field>, meta: Option<&ObjectMeta>, entries: &ConfigObject,
+) -> Result<(), SchemaError> {
+  #[cfg(feature = "std")]
+  let field_set = meta.and_then(|m| m.field_set.as_ref());
+  #[cfg(not(feature = "std"))]
+  let _ = meta;
   for (u, _) in entries {
     if COLLECT && ctx.is_full() {
       break;
     }
-    if !fields.contains_key(u) {
-      record::<COLLECT>(ctx, err(&ctx.segs, ctx.base_len, format!("unknown field \"{u}\"")))?;
+    #[cfg(feature = "std")]
+    let known = field_set.map_or_else(|| fields.contains_key(u), |s| s.contains(u.as_str()));
+    #[cfg(not(feature = "std"))]
+    let known = fields.contains_key(u);
+    if !known {
+      record_lazy::<COLLECT, SILENT>(ctx, || format!("unknown field \"{u}\""))?;
     }
   }
   Ok(())
@@ -1080,7 +1331,7 @@ fn hash_config_value(v: &ConfigValue, state: &KeyHasher, h: &mut ValueHasher, d:
   }
 }
 
-fn check_unique_items<const COLLECT: bool>(items: &[ConfigValue], ctx: &mut EvalCtx<'_>) -> Result<(), SchemaError> {
+fn check_unique_items<const COLLECT: bool, const SILENT: bool>(items: &[ConfigValue], ctx: &mut EvalCtx<'_>) -> Result<(), SchemaError> {
   if items.len() <= 1 || (COLLECT && ctx.is_full()) {
     return Ok(());
   }
@@ -1090,7 +1341,7 @@ fn check_unique_items<const COLLECT: bool>(items: &[ConfigValue], ctx: &mut Eval
         return Ok(());
       }
       if let Some(j) = (0..i).find(|&j| deep_equal(&items[j], &items[i])) {
-        record::<COLLECT>(ctx, err(&ctx.segs, ctx.base_len, format!("duplicate item at index {i} (matches index {j})")))?;
+        record_lazy::<COLLECT, SILENT>(ctx, || format!("duplicate item at index {i} (matches index {j})"))?;
       }
     }
     return Ok(());
@@ -1108,7 +1359,7 @@ fn check_unique_items<const COLLECT: bool>(items: &[ConfigValue], ctx: &mut Eval
     hash_config_value(item, state, &mut h, 0);
     let list = buckets.entry(h.finish()).or_default();
     if let Some(&first) = list.iter().find(|&&j| deep_equal(&items[j], item)) {
-      record::<COLLECT>(ctx, err(&ctx.segs, ctx.base_len, format!("duplicate item at index {i} (matches index {first})")))?;
+      record_lazy::<COLLECT, SILENT>(ctx, || format!("duplicate item at index {i} (matches index {first})"))?;
     } else {
       list.push(i);
     }
@@ -1127,19 +1378,19 @@ fn cow_push<T: Clone>(out: &mut Option<Vec<T>>, prefix: &[T], i: usize, val: T) 
   }
 }
 
-fn eval_array<'a, const RESOLVE: bool, const COLLECT: bool>(
-  items: &'a SchemaType, (min, max, unique): (Option<usize>, Option<usize>, bool), arr: &'a [ConfigValue], val: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize,
+fn eval_array<'a, const RESOLVE: bool, const COLLECT: bool, const SILENT: bool>(
+  items: &'a SchemaType, meta: Option<&'a NodeMeta>, (min, max, unique): (Option<usize>, Option<usize>, bool), arr: &'a [ConfigValue], val: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize,
 ) -> Result<Cow<'a, ConfigValue>, SchemaError> {
   if let Some(m) = min
     && arr.len() < m
   {
-    record::<COLLECT>(ctx, err(&ctx.segs, ctx.base_len, format!("fewer than {m} items")))?;
+    record_lazy::<COLLECT, SILENT>(ctx, || format!("fewer than {m} items"))?;
   }
   let mut bounded = arr;
   if let Some(m) = max
     && arr.len() > m
   {
-    record::<COLLECT>(ctx, err(&ctx.segs, ctx.base_len, format!("more than {m} items")))?;
+    record_lazy::<COLLECT, SILENT>(ctx, || format!("more than {m} items"))?;
     bounded = &arr[..m];
   }
   let mut out: Option<Vec<ConfigValue>> = None;
@@ -1147,7 +1398,7 @@ fn eval_array<'a, const RESOLVE: bool, const COLLECT: bool>(
     if COLLECT && ctx.is_full() {
       break;
     }
-    let res = eval_at::<RESOLVE, COLLECT>(Seg::Index(i), items, item, ctx, d + 1)?;
+    let res = eval_at::<RESOLVE, COLLECT, SILENT>(Seg::Index(i), items, meta, item, ctx, d + 1)?;
     if RESOLVE && (!COLLECT || ctx.errors.is_empty()) && (out.is_some() || matches!(res, Cow::Owned(_))) {
       cow_push(&mut out, bounded, i, res.into_owned());
     }
@@ -1159,7 +1410,7 @@ fn eval_array<'a, const RESOLVE: bool, const COLLECT: bool>(
     } else {
       out.as_deref().unwrap_or(bounded)
     };
-    check_unique_items::<COLLECT>(slice, ctx)?;
+    check_unique_items::<COLLECT, SILENT>(slice, ctx)?;
   }
   if COLLECT && !ctx.errors.is_empty() {
     return Ok(Cow::Borrowed(val));
@@ -1167,26 +1418,59 @@ fn eval_array<'a, const RESOLVE: bool, const COLLECT: bool>(
   Ok(out.map_or(Cow::Borrowed(val), |a| Cow::Owned(ConfigValue::Array(a))))
 }
 
-fn eval_at<'a, const RESOLVE: bool, const COLLECT: bool>(seg: Seg<'a>, schema: &'a SchemaType, val: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize) -> Result<Cow<'a, ConfigValue>, SchemaError> {
+fn eval_at<'a, const RESOLVE: bool, const COLLECT: bool, const SILENT: bool>(
+  seg: Seg<'a>, schema: &'a SchemaType, meta: Option<&'a NodeMeta>, val: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize,
+) -> Result<Cow<'a, ConfigValue>, SchemaError> {
+  if SILENT {
+    return eval::<RESOLVE, COLLECT, true>(schema, meta, val, ctx, d);
+  }
   ctx.segs.push(seg);
-  let res = eval::<RESOLVE, COLLECT>(schema, val, ctx, d);
+  let res = eval::<RESOLVE, COLLECT, false>(schema, meta, val, ctx, d);
   ctx.segs.pop();
   res
 }
 
-fn eval_object<'a, const RESOLVE: bool, const COLLECT: bool>(
-  fields: &'a BTreeMap<String, Field>, strict: bool, entries: &'a ConfigObject, val: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize,
+fn eval_object<'a, const RESOLVE: bool, const COLLECT: bool, const SILENT: bool>(
+  fields: &'a BTreeMap<String, Field>, meta: Option<&'a ObjectMeta>, strict: bool, entries: &'a ConfigObject, val: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize,
 ) -> Result<Cow<'a, ConfigValue>, SchemaError> {
+  if SILENT {
+    if strict && entries.len() > fields.len() {
+      return Err(silent_err());
+    }
+    let has_child_meta = meta.is_some_and(|m| !m.fields.is_empty());
+    if !has_child_meta {
+      let mut matched = 0usize;
+      for (k, v) in entries {
+        match fields.get(k) {
+          Some(f) => {
+            matched += 1;
+            eval::<false, false, true>(&f.schema, None, v, ctx, d + 1)?;
+          }
+          None if strict => return Err(silent_err()),
+          None => {}
+        }
+      }
+      if matched < fields.len() {
+        for (k, f) in fields {
+          if f.required && !entries.contains_key(k) {
+            return Err(silent_err());
+          }
+        }
+      }
+      return Ok(Cow::Borrowed(val));
+    }
+  }
   let (mut updates, mut appends) = (Vec::new(), Vec::new());
   let mut matched = 0usize;
-  for (k, f) in fields {
+  for (idx, (k, f)) in fields.iter().enumerate() {
     if COLLECT && ctx.is_full() {
       break;
     }
+    let fmeta = meta.and_then(|m| m.fields.get(idx));
     match if matched < entries.len() { entries.pos(k) } else { None } {
       Some(i) => {
         matched += 1;
-        let res = eval_at::<RESOLVE, COLLECT>(Seg::Field(k), &f.schema, &entries.0.entries[i].1, ctx, d + 1)?;
+        let res = eval_at::<RESOLVE, COLLECT, SILENT>(Seg::Field(k), &f.schema, fmeta, &entries.0.entries[i].1, ctx, d + 1)?;
         if RESOLVE
           && (!COLLECT || ctx.errors.is_empty())
           && let Cow::Owned(u) = res
@@ -1195,19 +1479,19 @@ fn eval_object<'a, const RESOLVE: bool, const COLLECT: bool>(
         }
       }
       None if RESOLVE && let Some(def) = &f.default => {
-        let res = eval_at::<true, COLLECT>(Seg::Field(k), &f.schema, def, ctx, d + 1)?;
+        let res = eval_at::<true, COLLECT, SILENT>(Seg::Field(k), &f.schema, fmeta, def, ctx, d + 1)?;
         if !COLLECT || ctx.errors.is_empty() {
           appends.push((k.as_str(), res.into_owned()));
         }
       }
-      None if f.required => record::<COLLECT>(ctx, err(&ctx.segs, ctx.base_len, format!("missing required field \"{k}\"")))?,
+      None if f.required => record_lazy::<COLLECT, SILENT>(ctx, || format!("missing required field \"{k}\""))?,
       None => {}
     }
   }
   if strict && matched != entries.len() && (!COLLECT || !ctx.is_full()) {
-    check_unknown_fields::<COLLECT>(ctx, fields, entries)?;
+    check_unknown_fields::<COLLECT, SILENT>(ctx, fields, meta, entries)?;
   }
-  if (COLLECT && !ctx.errors.is_empty()) || (updates.is_empty() && appends.is_empty()) {
+  if SILENT || (COLLECT && !ctx.errors.is_empty()) || (updates.is_empty() && appends.is_empty()) {
     return Ok(Cow::Borrowed(val));
   }
   let mut out = Vec::with_capacity(entries.len() + appends.len());
@@ -1225,54 +1509,49 @@ fn eval_object<'a, const RESOLVE: bool, const COLLECT: bool>(
   Ok(Cow::Owned(ConfigValue::Object(ConfigObject::from_unique_entries(out))))
 }
 
-enum UnionFail<'a> {
-  Skipped(&'a SchemaType),
-  Err(SchemaError),
+fn eval_union_variant<'a, const RESOLVE: bool>(var: &'a SchemaType, vmeta: Option<&'a NodeMeta>, v: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize) -> Option<Cow<'a, ConfigValue>> {
+  if eval::<false, false, true>(var, vmeta, v, ctx, d + 1).is_err() {
+    return None;
+  }
+  if !RESOLVE {
+    return Some(Cow::Borrowed(v));
+  }
+  let (saved_len, saved_base) = (ctx.segs.len(), ctx.base_len);
+  ctx.base_len = saved_len;
+  let res = eval::<true, false, false>(var, vmeta, v, ctx, d + 1);
+  ctx.segs.truncate(saved_len);
+  ctx.base_len = saved_base;
+  res.ok()
 }
 
-fn eval_union<'a, const RESOLVE: bool, const COLLECT: bool>(variants: &'a [SchemaType], v: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize) -> Result<Cow<'a, ConfigValue>, SchemaError> {
-  let (vbit, saved_len, saved_base) = (val_bit(v), ctx.segs.len(), ctx.base_len);
-  let mut fails: [Option<UnionFail<'a>>; MAX_UNION_REASONS] = [const { None }; MAX_UNION_REASONS];
-  let mut fail_len = 0usize;
-  for var in variants {
-    if (compute_kind_mask(var, d + 1) & vbit) == 0 {
-      if fail_len < MAX_UNION_REASONS {
-        fails[fail_len] = Some(UnionFail::Skipped(var));
-        fail_len += 1;
+fn eval_union_errors<'a, const RESOLVE: bool, const COLLECT: bool>(
+  variants: &'a [SchemaType], meta: Option<&'a UnionMeta>, v: &'a ConfigValue, vbit: u8, ctx: &mut EvalCtx<'a>, d: usize,
+) -> Result<Cow<'a, ConfigValue>, SchemaError> {
+  let (saved_len, saved_base) = (ctx.segs.len(), ctx.base_len);
+  let mut base = None;
+  let count = variants.len().min(MAX_UNION_REASONS);
+  let mut reasons = Vec::with_capacity(count);
+  for (i, var) in variants.iter().enumerate().take(count) {
+    let mask = meta.map_or_else(|| compute_kind_mask(var, d + 1), |um| um.kind_masks[i]);
+    if (mask & vbit) == 0 {
+      let mut leaf = var;
+      let mut ld = d + 1;
+      while let SchemaType::Optional { inner } = leaf {
+        if ld >= schema::MAX_SCHEMA_DEPTH {
+          break;
+        }
+        leaf = inner;
+        ld += 1;
       }
+      reasons.push(format!("expected {}, got {}", leaf.name(), v.kind()));
       continue;
     }
     ctx.base_len = saved_len;
-    let res = eval::<RESOLVE, false>(var, v, ctx, d + 1);
+    let res = eval::<RESOLVE, false, false>(var, meta.and_then(|um| um.variants.get(i)), v, ctx, d + 1);
     ctx.segs.truncate(saved_len);
     ctx.base_len = saved_base;
-    match res {
-      Ok(ok) => return Ok(ok),
-      Err(e) if fail_len < MAX_UNION_REASONS => {
-        fails[fail_len] = Some(UnionFail::Err(e));
-        fail_len += 1;
-      }
-      Err(_) => {}
-    }
-  }
-  let mut base = None;
-  let mut reasons = Vec::with_capacity(fail_len);
-  for fail in fails[..fail_len].iter_mut().filter_map(Option::take) {
-    match fail {
-      UnionFail::Skipped(mut leaf) => {
-        let mut ld = d + 1;
-        while let SchemaType::Optional { inner } = leaf {
-          if ld >= schema::MAX_SCHEMA_DEPTH {
-            break;
-          }
-          leaf = inner;
-          ld += 1;
-        }
-        reasons.push(format!("expected {}, got {}", leaf.name(), v.kind()));
-      }
-      UnionFail::Err(e) => {
-        reasons.push(if e.path == "$" { e.message } else { format!("{}{}: {}", base.get_or_insert_with(|| format_path(&ctx.segs, ctx.base_len)), &e.path[1..], e.message) });
-      }
+    if let Err(e) = res {
+      reasons.push(if e.path == "$" { e.message } else { format!("{}{}: {}", base.get_or_insert_with(|| format_path(&ctx.segs, ctx.base_len)), &e.path[1..], e.message) });
     }
   }
   let s = if reasons.is_empty() {
@@ -1282,7 +1561,61 @@ fn eval_union<'a, const RESOLVE: bool, const COLLECT: bool>(variants: &'a [Schem
   } else {
     format!(" ({})", reasons.join("; "))
   };
-  fail::<COLLECT>(ctx, v, err(&ctx.segs, ctx.base_len, format!("no union variant matched a {}{s}", v.kind())))
+  fail_lazy::<COLLECT, false>(ctx, v, || format!("no union variant matched a {}{s}", v.kind()))
+}
+
+fn eval_union<'a, const RESOLVE: bool, const COLLECT: bool, const SILENT: bool>(
+  variants: &'a [SchemaType], meta: Option<&'a UnionMeta>, v: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize,
+) -> Result<Cow<'a, ConfigValue>, SchemaError> {
+  let vbit = val_bit(v);
+  if let Some(um) = meta
+    && let Some(disc) = &um.discriminator
+    && let ConfigValue::Object(entries) = v
+  {
+    if let Some(ConfigValue::String(tag)) = entries.get(&disc.field)
+      && let Some(&idx) = disc.index.get(tag.as_str())
+      && let Some(ok) = eval_union_variant::<RESOLVE>(&variants[idx], um.variants.get(idx), v, ctx, d)
+    {
+      return Ok(ok);
+    }
+    if SILENT {
+      return Err(silent_err());
+    }
+    return eval_union_errors::<RESOLVE, COLLECT>(variants, Some(um), v, vbit, ctx, d);
+  }
+
+  let hint = if variants.len() >= 2
+    && let ConfigValue::Object(entries) = v
+  {
+    variants.iter().find_map(|var| match var {
+      SchemaType::Object { fields, .. } => fields.iter().find(|(_, f)| is_tag_field(f)).map(|(k, _)| (k.as_str(), entries.get(k.as_str()))),
+      _ => None,
+    })
+  } else {
+    None
+  };
+
+  for (i, var) in variants.iter().enumerate() {
+    let mask = meta.map_or_else(|| compute_kind_mask(var, d + 1), |um| um.kind_masks[i]);
+    if (mask & vbit) == 0 {
+      continue;
+    }
+    if let Some((hk, hv)) = hint
+      && let SchemaType::Object { fields, .. } = var
+      && let Some(f) = fields.get(hk)
+      && is_tag_field(f)
+      && !tag_field_matches(f, hv)
+    {
+      continue;
+    }
+    if let Some(ok) = eval_union_variant::<RESOLVE>(var, meta.and_then(|um| um.variants.get(i)), v, ctx, d) {
+      return Ok(ok);
+    }
+  }
+  if SILENT {
+    return Err(silent_err());
+  }
+  eval_union_errors::<RESOLVE, COLLECT>(variants, meta, v, vbit, ctx, d)
 }
 
 fn format_value_brief(v: &ConfigValue) -> String {
@@ -1297,14 +1630,17 @@ fn format_value_brief(v: &ConfigValue) -> String {
   }
 }
 
-fn eval_discriminated_union<'a, const RESOLVE: bool, const COLLECT: bool>(
-  discriminator: &'a str, variants: &'a VariantMap, entries: &'a ConfigObject, val: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize,
+fn eval_discriminated_union<'a, const RESOLVE: bool, const COLLECT: bool, const SILENT: bool>(
+  discriminator: &'a str, variants: &'a VariantMap, meta: Option<&'a [NodeMeta]>, entries: &'a ConfigObject, val: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize,
 ) -> Result<Cow<'a, ConfigValue>, SchemaError> {
   match entries.get(discriminator) {
-    None => fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, format!("missing discriminator field \"{discriminator}\""))),
+    None => fail_lazy::<COLLECT, SILENT>(ctx, val, || format!("missing discriminator field \"{discriminator}\"")),
     Some(ConfigValue::String(tag)) => {
-      if let Some(branch) = variants.get(tag) {
-        return eval::<RESOLVE, COLLECT>(branch, val, ctx, d + 1);
+      if let Some(pos) = variants.0.pos(tag) {
+        return eval::<RESOLVE, COLLECT, SILENT>(&variants.0.entries[pos].1, meta.and_then(|m| m.get(pos)), val, ctx, d + 1);
+      }
+      if SILENT {
+        return Err(silent_err());
       }
       let expected = if variants.is_empty() {
         String::from("(no variants defined)")
@@ -1325,46 +1661,60 @@ fn eval_discriminated_union<'a, const RESOLVE: bool, const COLLECT: bool>(
       ctx.segs.push(Seg::Field(discriminator));
       let e = err(&ctx.segs, ctx.base_len, format!("unknown discriminator value {tag:?} for field \"{discriminator}\" {expected}"));
       ctx.segs.pop();
-      fail::<COLLECT>(ctx, val, e)
+      fail_err::<COLLECT, false>(ctx, val, e)
     }
     Some(other) => {
+      if SILENT {
+        return Err(silent_err());
+      }
       ctx.segs.push(Seg::Field(discriminator));
       let e = err(&ctx.segs, ctx.base_len, format!("expected string for discriminator field \"{discriminator}\", got {}", other.kind()));
       ctx.segs.pop();
-      fail::<COLLECT>(ctx, val, e)
+      fail_err::<COLLECT, false>(ctx, val, e)
     }
   }
 }
 
-fn eval<'a, const RESOLVE: bool, const COLLECT: bool>(schema: &'a SchemaType, val: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize) -> Result<Cow<'a, ConfigValue>, SchemaError> {
+fn eval<'a, const RESOLVE: bool, const COLLECT: bool, const SILENT: bool>(
+  schema: &'a SchemaType, meta: Option<&'a NodeMeta>, val: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize,
+) -> Result<Cow<'a, ConfigValue>, SchemaError> {
   use ConfigValue as V;
   if COLLECT && ctx.is_full() {
     return Ok(Cow::Borrowed(val));
   }
   if d >= schema::MAX_SCHEMA_DEPTH {
-    return fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, format!("schema validation nesting depth exceeded (limit: {})", schema::MAX_SCHEMA_DEPTH)));
+    return fail_lazy::<COLLECT, SILENT>(ctx, val, || format!("schema validation nesting depth exceeded (limit: {})", schema::MAX_SCHEMA_DEPTH));
   }
+  let child_meta = match meta {
+    Some(NodeMeta::Child(c)) => Some(c.as_ref()),
+    _ => None,
+  };
   match (schema, val) {
     (SchemaType::Boolean, V::Bool(_)) | (SchemaType::Optional { .. }, V::Null) => Ok(Cow::Borrowed(val)),
     (SchemaType::Const { value }, got) => {
       if deep_equal(got, value) {
         Ok(Cow::Borrowed(val))
       } else {
-        let msg = if val_bit(got) != val_bit(value) {
-          format!("expected const {}, got {}", format_value_brief(value), got.kind())
-        } else if matches!(value, V::Array(_) | V::Object(_)) {
-          format!("expected const {} value", value.kind())
-        } else {
-          format!("expected const {}, got {}", format_value_brief(value), format_value_brief(got))
-        };
-        fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, msg))
+        fail_lazy::<COLLECT, SILENT>(ctx, val, || {
+          if val_bit(got) != val_bit(value) {
+            format!("expected const {}, got {}", format_value_brief(value), got.kind())
+          } else if matches!(value, V::Array(_) | V::Object(_)) {
+            format!("expected const {} value", value.kind())
+          } else {
+            format!("expected const {}, got {}", format_value_brief(value), format_value_brief(got))
+          }
+        })
       }
     }
-    (SchemaType::Number { min, max, integer }, V::Int(_) | V::Float(_)) => check_number(val, min.map(|b| cmp_f64_bound(val, b)), max.map(|b| cmp_f64_bound(val, b)), *integer, &ctx.segs, ctx.base_len)
-      .map(|()| Cow::Borrowed(val))
-      .or_else(|e| fail::<COLLECT>(ctx, val, e)),
+    (SchemaType::Number { min, max, integer }, V::Int(_) | V::Float(_)) => {
+      check_number::<f64, SILENT>(val, min.map(|b| cmp_f64_bound(val, b)), max.map(|b| cmp_f64_bound(val, b)), *integer, &ctx.segs, ctx.base_len)
+        .map(|()| Cow::Borrowed(val))
+        .or_else(|e| fail_err::<COLLECT, SILENT>(ctx, val, e))
+    }
     (SchemaType::Integer { min, max }, V::Int(_) | V::Float(_)) => {
-      check_number(val, min.map(|b| cmp_i64_bound(val, b)), max.map(|b| cmp_i64_bound(val, b)), true, &ctx.segs, ctx.base_len).map(|()| Cow::Borrowed(val)).or_else(|e| fail::<COLLECT>(ctx, val, e))
+      check_number::<i64, SILENT>(val, min.map(|b| cmp_i64_bound(val, b)), max.map(|b| cmp_i64_bound(val, b)), true, &ctx.segs, ctx.base_len)
+        .map(|()| Cow::Borrowed(val))
+        .or_else(|e| fail_err::<COLLECT, SILENT>(ctx, val, e))
     }
     (SchemaType::String { min_len, max_len, one_of }, V::String(s)) => {
       if min_len.is_some() || max_len.is_some() {
@@ -1372,7 +1722,7 @@ fn eval<'a, const RESOLVE: bool, const COLLECT: bool>(schema: &'a SchemaType, va
         if let Some(m) = *min_len
           && byte_len < m
         {
-          return fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, format!("string shorter than {m} chars")));
+          return fail_lazy::<COLLECT, SILENT>(ctx, val, || format!("string shorter than {m} chars"));
         }
         let need_count = min_len.is_some() || max_len.is_some_and(|m| byte_len > m);
         if need_count {
@@ -1380,32 +1730,50 @@ fn eval<'a, const RESOLVE: bool, const COLLECT: bool>(schema: &'a SchemaType, va
           if let Some(m) = *min_len
             && len < m
           {
-            return fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, format!("string shorter than {m} chars")));
+            return fail_lazy::<COLLECT, SILENT>(ctx, val, || format!("string shorter than {m} chars"));
           } else if let Some(m) = *max_len
             && len > m
           {
-            return fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, format!("string longer than {m} chars")));
+            return fail_lazy::<COLLECT, SILENT>(ctx, val, || format!("string longer than {m} chars"));
           }
         }
       }
-      if let Some(a) = one_of
-        && !a.iter().any(|x| x == s)
-      {
-        return fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, format!("value must be one of {a:?}")));
+      if let Some(a) = one_of {
+        let found = match meta {
+          Some(NodeMeta::OneOf(set)) => set.contains(s.as_str()),
+          _ => a.iter().any(|x| x == s),
+        };
+        if !found {
+          return fail_lazy::<COLLECT, SILENT>(ctx, val, || format!("value must be one of {a:?}"));
+        }
       }
       Ok(Cow::Borrowed(val))
     }
-    (SchemaType::Array { items, max_items }, V::Array(arr)) => eval_array::<RESOLVE, COLLECT>(items, (None, *max_items, false), arr, val, ctx, d),
-    (SchemaType::BoundedArray { items, min_items, max_items, unique_items }, V::Array(arr)) => eval_array::<RESOLVE, COLLECT>(items, (*min_items, *max_items, *unique_items), arr, val, ctx, d),
-    (SchemaType::Object { fields, strict }, V::Object(entries)) => eval_object::<RESOLVE, COLLECT>(fields, *strict, entries, val, ctx, d),
-    (SchemaType::DiscriminatedUnion { discriminator, variants }, V::Object(entries)) => eval_discriminated_union::<RESOLVE, COLLECT>(discriminator, variants, entries, val, ctx, d),
+    (SchemaType::Array { items, max_items }, V::Array(arr)) => eval_array::<RESOLVE, COLLECT, SILENT>(items, child_meta, (None, *max_items, false), arr, val, ctx, d),
+    (SchemaType::BoundedArray { items, min_items, max_items, unique_items }, V::Array(arr)) => {
+      eval_array::<RESOLVE, COLLECT, SILENT>(items, child_meta, (*min_items, *max_items, *unique_items), arr, val, ctx, d)
+    }
+    (SchemaType::Object { fields, strict }, V::Object(entries)) => {
+      let om = match meta {
+        Some(NodeMeta::Object(om)) => Some(om.as_ref()),
+        _ => None,
+      };
+      eval_object::<RESOLVE, COLLECT, SILENT>(fields, om, *strict, entries, val, ctx, d)
+    }
+    (SchemaType::DiscriminatedUnion { discriminator, variants }, V::Object(entries)) => {
+      let vm = match meta {
+        Some(NodeMeta::Children(v)) => Some(v.as_slice()),
+        _ => None,
+      };
+      eval_discriminated_union::<RESOLVE, COLLECT, SILENT>(discriminator, variants, vm, entries, val, ctx, d)
+    }
     (SchemaType::Map { values }, V::Object(entries)) => {
       let mut out: Option<Vec<(String, ConfigValue)>> = None;
       for (i, (k, v)) in entries.iter().enumerate() {
         if COLLECT && ctx.is_full() {
           break;
         }
-        let res = eval_at::<RESOLVE, COLLECT>(Seg::Field(k), values, v, ctx, d + 1)?;
+        let res = eval_at::<RESOLVE, COLLECT, SILENT>(Seg::Field(k), values, child_meta, v, ctx, d + 1)?;
         if RESOLVE && (!COLLECT || ctx.errors.is_empty()) && (out.is_some() || matches!(res, Cow::Owned(_))) {
           cow_push(&mut out, entries, i, (k.clone(), res.into_owned()));
         }
@@ -1415,9 +1783,15 @@ fn eval<'a, const RESOLVE: bool, const COLLECT: bool>(schema: &'a SchemaType, va
       }
       Ok(out.map_or(Cow::Borrowed(val), |e| Cow::Owned(V::Object(ConfigObject::from_unique_entries(e)))))
     }
-    (SchemaType::Optional { inner }, v) => eval::<RESOLVE, COLLECT>(inner, v, ctx, d + 1),
-    (SchemaType::Union { variants }, v) => eval_union::<RESOLVE, COLLECT>(variants, v, ctx, d),
-    (_, got) => fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, format!("expected {}, got {}", schema.name(), got.kind()))),
+    (SchemaType::Optional { inner }, v) => eval::<RESOLVE, COLLECT, SILENT>(inner, child_meta, v, ctx, d + 1),
+    (SchemaType::Union { variants }, v) => {
+      let um = match meta {
+        Some(NodeMeta::Union(um)) => Some(um.as_ref()),
+        _ => None,
+      };
+      eval_union::<RESOLVE, COLLECT, SILENT>(variants, um, v, ctx, d)
+    }
+    (_, got) => fail_lazy::<COLLECT, SILENT>(ctx, val, || format!("expected {}, got {}", schema.name(), got.kind())),
   }
 }
 
@@ -1477,20 +1851,23 @@ impl SchemaType {
       Self::Const { .. } => "const",
     }
   }
+  pub fn compile(&self) -> CompiledSchema {
+    CompiledSchema::new(self.clone())
+  }
   pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> {
-    eval::<false, false>(self, value, &mut EvalCtx::default(), 0).map(|_| ())
+    eval::<false, false, false>(self, None, value, &mut EvalCtx::default(), 0).map(|_| ())
   }
   pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, SchemaError> {
-    eval::<true, false>(self, value, &mut EvalCtx::default(), 0).map(Cow::into_owned)
+    eval::<true, false, false>(self, None, value, &mut EvalCtx::default(), 0).map(Cow::into_owned)
   }
   pub fn validate_all(&self, value: &ConfigValue) -> Result<(), Vec<SchemaError>> {
     let mut ctx = EvalCtx::collecting(schema::MAX_VALIDATION_ERRORS);
-    let _ = eval::<false, true>(self, value, &mut ctx, 0);
+    let _ = eval::<false, true, false>(self, None, value, &mut ctx, 0);
     if ctx.errors.is_empty() { Ok(()) } else { Err(ctx.errors) }
   }
   pub fn resolve_all(&self, value: &ConfigValue) -> Result<ConfigValue, Vec<SchemaError>> {
     let mut ctx = EvalCtx::collecting(schema::MAX_VALIDATION_ERRORS);
-    match eval::<true, true>(self, value, &mut ctx, 0) {
+    match eval::<true, true, false>(self, None, value, &mut ctx, 0) {
       Ok(v) if ctx.errors.is_empty() => Ok(v.into_owned()),
       Ok(_) => Err(ctx.errors),
       Err(e) => {

@@ -534,3 +534,133 @@ fn path_stack_depths_16_and_17_formatting_and_union_truncation() {
     assert!(uerr.message.contains(&format!("{expected_path}: 1 is below the minimum 100")), "missing second branch path: {uerr}");
   }
 }
+
+#[test]
+fn tagged_object_union_64_variants_validate_resolve_and_compiled_parity() {
+  // 64-variant Const-tagged object union where defaults appear alphabetically before the tag field.
+  let const_variants: Vec<SchemaType> = (0..64_i64)
+    .map(|i| {
+      SchemaType::object()
+        .field_with_default("a_default", SchemaType::string(), ConfigValue::String(format!("def_{i}")))
+        .required_field("b_payload", SchemaType::integer_range(Some(i), Some(i + 100)))
+        .required_field("type", SchemaType::const_value(format!("v{i}")))
+        .field_with_default("z_default", SchemaType::integer(), ConfigValue::Int(i * 10))
+        .build()
+    })
+    .collect();
+  let const_union = SchemaType::union(const_variants);
+  let compiled_const = const_union.compile();
+  assert_eq!(compiled_const.schema(), &const_union);
+
+  for idx in [0_i64, 31, 63] {
+    let input = ConfigValue::object(vec![("type".into(), ConfigValue::String(format!("v{idx}"))), ("b_payload".into(), ConfigValue::Int(idx + 5))]);
+    assert!(const_union.validate(&input).is_ok());
+    assert!(compiled_const.validate(&input).is_ok());
+    assert!(const_union.validate_all(&input).is_ok());
+    assert!(compiled_const.validate_all(&input).is_ok());
+
+    let resolved = const_union.resolve(&input).unwrap();
+    let compiled_resolved = compiled_const.resolve(&input).unwrap();
+    assert_eq!(resolved, compiled_resolved);
+    assert_eq!(resolved.get("a_default"), Some(&ConfigValue::String(format!("def_{idx}"))));
+    assert_eq!(resolved.get("z_default"), Some(&ConfigValue::Int(idx * 10)));
+    assert_eq!(const_union.resolve_all(&input).unwrap(), resolved);
+    assert_eq!(compiled_const.resolve_all(&input).unwrap(), resolved);
+  }
+
+  // Non-matching inputs must produce identical errors and MAX_UNION_REASONS (8) truncation ("... and 56 more").
+  let non_matching_cases = [
+    ConfigValue::object(vec![("type".into(), ConfigValue::String("v999".into())), ("b_payload".into(), ConfigValue::Int(1))]),
+    ConfigValue::object(vec![("b_payload".into(), ConfigValue::Int(1))]),
+    ConfigValue::object(vec![("type".into(), ConfigValue::Int(42)), ("b_payload".into(), ConfigValue::Int(1))]),
+    ConfigValue::object(vec![("type".into(), ConfigValue::String("v63".into())), ("b_payload".into(), ConfigValue::Int(0))]),
+    ConfigValue::Bool(true),
+  ];
+  for bad in &non_matching_cases {
+    let err_raw = const_union.validate(bad).unwrap_err();
+    let err_compiled = compiled_const.validate(bad).unwrap_err();
+    assert_eq!(err_raw, err_compiled);
+    assert!(err_raw.message.contains("... and 56 more"), "expected MAX_UNION_REASONS truncation, got: {err_raw}");
+    assert_eq!(const_union.resolve(bad).unwrap_err(), err_raw);
+    assert_eq!(compiled_const.resolve(bad).unwrap_err(), err_compiled);
+    assert_eq!(const_union.validate_all(bad).unwrap_err(), vec![err_raw.clone()]);
+    assert_eq!(compiled_const.validate_all(bad).unwrap_err(), vec![err_compiled.clone()]);
+    assert_eq!(const_union.resolve_all(bad).unwrap_err(), vec![err_raw]);
+    assert_eq!(compiled_const.resolve_all(bad).unwrap_err(), vec![err_compiled]);
+  }
+
+  // Mixed union (primitive + 64 single-value one_of tagged objects) dispatches both primitives and objects cleanly.
+  let mut mixed_variants = vec![SchemaType::string()];
+  mixed_variants
+    .extend((0..64_i64).map(|i| SchemaType::object().field_with_default("a_tag_id", SchemaType::integer(), ConfigValue::Int(i)).required_field("kind", SchemaType::one_of([format!("t{i}")])).build()));
+  let mixed = SchemaType::union(mixed_variants).compile();
+  assert!(mixed.validate(&ConfigValue::String("plain".into())).is_ok());
+  let hit = mixed.resolve(&ConfigValue::object(vec![("kind".into(), ConfigValue::String("t63".into()))])).unwrap();
+  assert_eq!(hit.get("a_tag_id"), Some(&ConfigValue::Int(63)));
+  let miss = mixed.validate(&ConfigValue::object(vec![("kind".into(), ConfigValue::String("t999".into()))])).unwrap_err();
+  assert!(miss.message.contains("... and 57 more"), "expected truncation for 65 variants, got: {miss}");
+}
+
+#[test]
+fn large_one_of_repeated_validate_resolve_and_compiled_parity() {
+  for size in [256usize, 1024usize] {
+    let choices: Vec<String> = (0..size).map(|i| format!("choice_{i:04}")).collect();
+    let schema = SchemaType::one_of(choices);
+    let compiled = schema.compile();
+
+    let hits = [ConfigValue::String("choice_0000".into()), ConfigValue::String(format!("choice_{:04}", size / 2)), ConfigValue::String(format!("choice_{:04}", size - 1))];
+    let misses = [ConfigValue::String(format!("choice_{size:04}")), ConfigValue::String("choice_000".into()), ConfigValue::String("choice_0000_extra".into())];
+
+    for _ in 0..16 {
+      for ok in &hits {
+        assert!(schema.validate(ok).is_ok());
+        assert!(compiled.validate(ok).is_ok());
+        assert_eq!(schema.resolve(ok).unwrap(), *ok);
+        assert_eq!(compiled.resolve(ok).unwrap(), *ok);
+      }
+      for bad in &misses {
+        let e1 = schema.validate(bad).unwrap_err();
+        let e2 = compiled.validate(bad).unwrap_err();
+        assert_eq!(e1, e2);
+        assert!(e1.message.contains("value must be one of"), "unexpected error: {e1}");
+        assert_eq!(schema.resolve(bad).unwrap_err(), e1);
+        assert_eq!(compiled.resolve(bad).unwrap_err(), e2);
+      }
+    }
+  }
+
+  // CompiledSchema with wide strict Object (> 12 fields) + nested one_of/array/map/optional/discriminated union.
+  let big_enum = SchemaType::one_of((0..256).map(|i| format!("e_{i}")));
+  let mut obj_builder = SchemaType::object();
+  let mut valid_entries = Vec::new();
+  for i in 0..24_i64 {
+    let key = format!("k_{i:02}");
+    obj_builder = obj_builder.required_field(&key, SchemaType::integer());
+    valid_entries.push((key, ConfigValue::Int(i)));
+  }
+  obj_builder = obj_builder.required_field("mode", big_enum.clone()).optional_field("tags", SchemaType::array(big_enum.clone()).build()).optional_field("labels", SchemaType::map(big_enum.optional()));
+  let wide_schema = obj_builder.build();
+  let wide_compiled = wide_schema.compile();
+
+  valid_entries.push(("mode".into(), ConfigValue::String("e_255".into())));
+  valid_entries.push(("tags".into(), ConfigValue::Array(vec![ConfigValue::String("e_0".into()), ConfigValue::String("e_128".into())])));
+  valid_entries.push(("labels".into(), ConfigValue::object(vec![("a".into(), ConfigValue::String("e_42".into())), ("b".into(), ConfigValue::Null)])));
+  let valid_obj = ConfigValue::object(valid_entries.clone());
+  assert!(wide_compiled.validate(&valid_obj).is_ok());
+  assert_eq!(wide_compiled.resolve(&valid_obj).unwrap(), valid_obj);
+
+  // Unknown field on wide strict object matches SchemaType error exactly.
+  let mut unknown_entries = valid_entries;
+  unknown_entries.push(("unexpected".into(), ConfigValue::Bool(false)));
+  let unknown_obj = ConfigValue::object(unknown_entries);
+  assert_eq!(wide_schema.validate(&unknown_obj), wide_compiled.validate(&unknown_obj));
+  assert_err_contains(wide_compiled.validate(&unknown_obj), "unknown field \"unexpected\"");
+
+  // Deeply nested schema compiles safely without stack overflow.
+  let mut deep = SchemaType::Boolean;
+  for _ in 0..(MAX_SCHEMA_DEPTH + 5) {
+    deep = SchemaType::Optional { inner: Box::new(deep) };
+  }
+  let deep_compiled = deep.compile();
+  assert!(deep_compiled.validate(&ConfigValue::Bool(true)).is_err());
+}
