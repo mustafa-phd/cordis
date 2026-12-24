@@ -15,12 +15,20 @@ pub use wire::services::logger::HostLogLevel;
 pub use cordis_fs::safe_open;
 
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
-fn is_symlink_io_error(err: &std::io::Error) -> bool {
-  #[cfg(unix)]
-  if err.raw_os_error() == Some(libc::ELOOP) {
+fn is_symlink_io_error(err: &std::io::Error, anchor: &cap_std::fs::Dir, rel: &std::path::Path) -> bool {
+  if err.kind() == std::io::ErrorKind::InvalidInput && err.to_string().contains("symlink") {
     return true;
   }
-  err.kind() == std::io::ErrorKind::InvalidInput && err.to_string().contains("symlink")
+  let mut prefix = std::path::PathBuf::new();
+  for comp in rel.components() {
+    if let std::path::Component::Normal(seg) = comp {
+      prefix.push(seg);
+      if anchor.symlink_metadata(&prefix).is_ok_and(|m| m.file_type().is_symlink()) {
+        return true;
+      }
+    }
+  }
+  false
 }
 
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
@@ -46,16 +54,15 @@ mod runtime;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub mod host {
   pub use crate::runtime::{
-    CapabilitySource, OutboundHostMatcher, WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmEvent, WasmRpcCallerContext, WasmRpcContextHandler, WasmRpcHandler, WasmRpcService, WasmStoreState,
-    Wire, format_capability_denial, format_capability_denial_with_source,
+    CapabilitySource, OutboundHostMatcher, WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmEvent, WasmRpcCallerContext, WasmRpcService, WasmStoreState, Wire, format_capability_denial,
+    format_capability_denial_with_source,
   };
 }
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub mod loader {
   pub use crate::runtime::{
-    CompiledWasmPlugin, WasmAllocatorMetricsSnapshot, WasmEventDropHook, WasmInstanceAffinity, WasmLoaderMetricsSnapshot, WasmPluginErrorHook, WasmPluginHandle, WasmPluginHandleSlot,
-    WasmPluginHealth, WasmPluginLoader, WasmPluginMetricsSnapshot, WasmPluginObserver, WasmPoolMetrics, WasmSignatureVerifier, sha256_bytes, sha256_hex, validate_fs_root,
-    validate_wasm_component_header,
+    CompiledWasmPlugin, WasmAllocatorMetricsSnapshot, WasmInstanceAffinity, WasmLoaderMetricsSnapshot, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth, WasmPluginLoader,
+    WasmPluginMetricsSnapshot, WasmPluginObserver, WasmPoolMetrics, WasmSignatureVerifier, sha256_bytes, sha256_hex, validate_fs_root, validate_wasm_component_header,
   };
 }
 #[cfg(feature = "host")]
@@ -1396,51 +1403,12 @@ pub mod manifest {
       read_open_regular_file_bounded(file, path, max_bytes)
     }
     pub(super) fn open_dir_leaf_nofollow(path: &Path) -> io::Result<CapDir> {
-      if path.as_os_str().is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "directory path cannot be empty"));
-      }
       let Some(leaf) = path.file_name() else {
         return open_dir_nofollow(path);
       };
-      let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-      };
+      let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
       let canon_parent = std::fs::canonicalize(parent)?;
-      let parent_dir = CapDir::open_ambient_dir(&canon_parent, cap_std::ambient_authority())?;
-      #[cfg(unix)]
-      {
-        use cap_std::fs::OpenOptionsExt as _;
-        let mut opts = cap_std::fs::OpenOptions::new();
-        opts.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
-        match parent_dir.open_with(leaf, &opts) {
-          Ok(f) => Ok(CapDir::from_std_file(f.into_std())),
-          Err(e) if e.kind() != io::ErrorKind::NotFound && parent_dir.symlink_metadata(leaf).is_ok_and(|m| m.file_type().is_symlink()) => Err(io::Error::from_raw_os_error(libc::ELOOP)),
-          Err(e) => Err(e),
-        }
-      }
-      #[cfg(windows)]
-      {
-        use cap_std::fs::OpenOptionsExt as _;
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        let mut opts = cap_std::fs::OpenOptions::new();
-        opts.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-        let f = parent_dir.open_with(leaf, &opts)?;
-        let m = f.metadata()?;
-        if m.file_type().is_symlink() {
-          return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlink directory rejected: {}", path.display())));
-        }
-        if !m.is_dir() {
-          return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("not a directory: {}", path.display())));
-        }
-        Ok(CapDir::from_std_file(f.into_std()))
-      }
-      #[cfg(not(any(unix, windows)))]
-      {
-        let _ = (parent_dir, leaf);
-        Err(io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open unsupported"))
-      }
+      open_dir_nofollow(&canon_parent.join(leaf))
     }
     fn decode_and_validate_sidecar(bytes: &[u8], path: &Path) -> Result<WasmPluginManifest, WasmHostError> {
       let manifest: WasmPluginManifest = decode_postcard(bytes).map_err(|e| inv(format!("failed to decode postcard wasm sidecar manifest {}: {e}", path.display())))?;
@@ -1463,7 +1431,7 @@ pub mod manifest {
             Ok(bytes) => return Ok(Some((display.clone(), decode_and_validate_sidecar(&bytes, &display)?))),
             Err(WasmHostError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => continue,
             Err(e @ WasmHostError::FileTooLarge { .. }) => return Err(e),
-            Err(WasmHostError::Io { source, .. }) if crate::is_symlink_io_error(&source) => {
+            Err(WasmHostError::Io { source, .. }) if crate::is_symlink_io_error(&source, &anchor, &rel_cand) => {
               return Err(WasmHostError::CapabilityDenied(format!("symlink rejected for wasm sidecar manifest {} within base directory {}: {source}", display.display(), base.display())));
             }
             Err(WasmHostError::Io { source, .. }) => return Err(inv(format!("failed to read wasm sidecar manifest {}: {source}", display.display()))),
