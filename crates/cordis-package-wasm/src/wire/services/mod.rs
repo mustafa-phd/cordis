@@ -69,11 +69,21 @@ pub mod timer {
     Cron { expression: String, utc_offset_secs: i32 },
   }
 
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+  pub enum WireTimerKind {
+    After,
+    Every,
+    Cron,
+  }
+
   wire_dto! {
     copy ScheduleTimerResponse { timer_id: u64 };
     copy CancelTimerResponse { cancelled: bool };
     copy PauseNamedTimerResponse { paused: bool };
     copy ResumeNamedTimerResponse { resumed: bool };
+    copy TriggerTimerResponse { triggered: bool };
+    copy ActiveTimerCountResponse { count: u64 };
+    copy NextRunsRequest { timer_id: u64, count: u32 };
   }
   wire_dto! {
     ScheduleTimerRequest { delay_ms: u64, event_name: String, payload: Vec<u8>, repeat: bool };
@@ -81,11 +91,18 @@ pub mod timer {
     GetNamedTimerResponse { info: Option<NamedTimerInfo> };
     ListNamedTimersResponse { timers: Vec<NamedTimerInfo> };
     NamedTimerInfo { name: String, timer_id: u64, kind: NamedTimerKind, next_run_utc_ms: Option<i64>, paused: bool, last_run_utc_ms: Option<i64>, run_count: u64, skipped_count: u64, running: bool };
+    TimerInfo { timer_id: u64, name: Option<String>, kind: WireTimerKind, active: bool, paused: bool, running: bool, next_run_utc_ms: Option<i64>, previous_run_utc_ms: Option<i64>, runs: u64 };
+    GetTimerResponse { info: Option<TimerInfo> };
+    ListTimersResponse { timers: Vec<TimerInfo> };
+    NextRunsResponse { timestamps_utc_ms: Vec<i64> };
     ScheduleCronRequest { expression: String, utc_offset_secs: i32, event_name: String, payload: Vec<u8> };
     ScheduleNamedTimerRequest { name: String, kind: NamedTimerKind, policy: ConflictPolicy, event_name: String, payload: Vec<u8> };
   }
 
   pub type CancelTimerRequest = ScheduleTimerResponse;
+  pub type TimerIdRequest = ScheduleTimerResponse;
+  pub type PauseTimerResponse = PauseNamedTimerResponse;
+  pub type ResumeTimerResponse = ResumeNamedTimerResponse;
 }
 
 pub mod env {

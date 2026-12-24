@@ -1,19 +1,21 @@
 use super::encode_rpc_bounded;
 use crate::wire::services::SERVICE_TIMER;
 use crate::wire::services::timer::{
-  CancelTimerRequest, CancelTimerResponse, ConflictPolicy, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerInfo, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse,
-  ResumeNamedTimerResponse, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse,
+  ActiveTimerCountResponse, CancelTimerRequest, CancelTimerResponse, ConflictPolicy, GetNamedTimerResponse, GetTimerResponse, ListNamedTimersResponse, ListTimersResponse, NamedTimerInfo,
+  NamedTimerKind, NamedTimerRequest, NextRunsRequest, NextRunsResponse, PauseNamedTimerResponse, PauseTimerResponse, ResumeNamedTimerResponse, ResumeTimerResponse, ScheduleCronRequest,
+  ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse, TimerIdRequest, TimerInfo, TriggerTimerResponse, WireTimerKind,
 };
 use crate::{WasmEvent, WasmEventEnvelope, WasmRpcCallerContext, WasmRpcService};
 use cordis_core::Context;
 use cordis_core::lock::lock;
-use cordis_timer::{CronSchedule, TimerHandle, TimerService};
+use cordis_timer::{CronSchedule, TimerHandle, TimerKind, TimerService};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const ANON_CRON_PREFIX: &str = "__anon_cron_";
+const MAX_NEXT_RUNS_COUNT: usize = 256;
 
 fn is_reserved_name_for_caller(caller: &WasmRpcCallerContext, name: &str) -> bool {
   !caller.is_host() && name.starts_with(ANON_CRON_PREFIX)
@@ -34,8 +36,12 @@ fn try_commit_timeout_phase(timeout_phase: Option<&Arc<AtomicU8>>) -> bool {
   timeout_phase.is_none_or(|p| p.compare_exchange(PHASE_REGISTERING, PHASE_REGISTERED, Ordering::AcqRel, Ordering::Acquire).is_ok())
 }
 
-fn now_utc_ms() -> i64 {
-  cordis_core::now_epoch_ms() as i64
+const fn map_timer_kind(kind: TimerKind) -> WireTimerKind {
+  match kind {
+    TimerKind::After => WireTimerKind::After,
+    TimerKind::Every => WireTimerKind::Every,
+    TimerKind::Cron => WireTimerKind::Cron,
+  }
 }
 
 struct TimerEvent {
@@ -44,35 +50,28 @@ struct TimerEvent {
   data: Arc<[u8]>,
 }
 
+/// Optional pause/trigger gate used only for named one-shot `Timeout` timers so a paused
+/// one-shot still expires and releases its handle/quota/name at its original deadline while
+/// suppressing event emission (unless explicitly triggered on demand).
+#[derive(Default)]
+struct OneshotPauseGate {
+  paused: AtomicBool,
+  force_emit: AtomicBool,
+}
+
 fn schedule_oneshot_timeout(
-  svc: &TimerService, owner_ctx: &Context, delay: Duration, state: &Arc<Mutex<TimerBridgeState>>, id: u64, event: TimerEvent, paused: Option<Arc<AtomicBool>>,
+  svc: &TimerService, owner_ctx: &Context, delay: Duration, state: &Arc<Mutex<TimerBridgeState>>, id: u64, event: TimerEvent, gate: Option<Arc<OneshotPauseGate>>,
 ) -> (TimerHandle, Option<Arc<AtomicU8>>) {
   let phase = Arc::new(AtomicU8::new(PHASE_REGISTERING));
   let cleanup = TimeoutCleanupGuard { state: Arc::clone(state), id, phase: Arc::clone(&phase) };
   let h = svc.after_in(owner_ctx, delay, async move {
     drop(cleanup);
-    if paused.as_ref().is_none_or(|p| !p.load(Ordering::Acquire)) {
+    let should_emit = gate.as_ref().is_none_or(|g| g.force_emit.swap(false, Ordering::AcqRel) || !g.paused.load(Ordering::Acquire));
+    if should_emit {
       emit_wasm_event(&event.root, &event.ev, &event.data);
     }
   });
   (h, Some(phase))
-}
-
-async fn run_repeating_timer_tick(root: Context, ev: Arc<str>, data: Arc<[u8]>, paused: Arc<AtomicBool>, metrics: Arc<Mutex<NamedMetrics>>, next_run: impl Fn(i64) -> Option<i64>) {
-  let now = now_utc_ms();
-  if paused.load(Ordering::Acquire) {
-    let mut m = lock(&metrics);
-    m.skipped_count = m.skipped_count.saturating_add(1);
-    m.next_run_utc_ms = next_run(now);
-    return;
-  }
-  lock(&metrics).running = true;
-  emit_wasm_event(&root, &ev, &data);
-  let mut m = lock(&metrics);
-  m.running = false;
-  m.run_count = m.run_count.saturating_add(1);
-  m.last_run_utc_ms = Some(now);
-  m.next_run_utc_ms = next_run(now_utc_ms());
 }
 
 fn validate_delay_ms(delay_ms: u64, min_ms: u64) -> Result<Duration, String> {
@@ -86,44 +85,126 @@ fn validate_delay_ms(delay_ms: u64, min_ms: u64) -> Result<Duration, String> {
   Ok(delay)
 }
 
-#[derive(Default)]
-struct NamedMetrics {
-  next_run_utc_ms: Option<i64>,
-  last_run_utc_ms: Option<i64>,
-  run_count: u64,
-  skipped_count: u64,
-  running: bool,
-}
-
 struct NamedEntry {
   timer_id: u64,
   owner: Option<u64>,
   kind: NamedTimerKind,
-  paused: Arc<AtomicBool>,
-  metrics: Arc<Mutex<NamedMetrics>>,
+  handle: TimerHandle,
+  oneshot_gate: Option<Arc<OneshotPauseGate>>,
 }
 
 impl NamedEntry {
+  fn is_paused(&self) -> bool {
+    match &self.oneshot_gate {
+      Some(g) => self.handle.is_active() && g.paused.load(Ordering::Acquire),
+      None => self.handle.is_paused(),
+    }
+  }
+
+  fn pause(&self) -> bool {
+    match &self.oneshot_gate {
+      Some(g) => self.handle.is_active() && !g.paused.swap(true, Ordering::AcqRel),
+      None => self.handle.pause(),
+    }
+  }
+
+  fn resume(&self) -> bool {
+    match &self.oneshot_gate {
+      Some(g) => self.handle.is_active() && g.paused.swap(false, Ordering::AcqRel),
+      None => self.handle.resume(),
+    }
+  }
+
+  fn trigger(&self) -> bool {
+    if let Some(g) = &self.oneshot_gate {
+      g.force_emit.store(true, Ordering::Release);
+      if !self.handle.trigger() {
+        g.force_emit.store(false, Ordering::Release);
+        return false;
+      }
+      true
+    } else {
+      self.handle.trigger()
+    }
+  }
+
   fn to_info(&self, name: &str) -> NamedTimerInfo {
-    let m = lock(&self.metrics);
+    let paused = self.is_paused();
     NamedTimerInfo {
       name: name.to_owned(),
       timer_id: self.timer_id,
       kind: self.kind.clone(),
-      next_run_utc_ms: m.next_run_utc_ms,
-      paused: self.paused.load(Ordering::Acquire),
-      last_run_utc_ms: m.last_run_utc_ms,
-      run_count: m.run_count,
-      skipped_count: m.skipped_count,
-      running: m.running,
+      next_run_utc_ms: if paused { None } else { self.handle.next_run() },
+      paused,
+      last_run_utc_ms: self.handle.previous_run(),
+      run_count: self.handle.runs(),
+      skipped_count: 0,
+      running: self.handle.is_running(),
     }
   }
 }
 
 struct TimerEntry {
   name: Option<String>,
+  kind: WireTimerKind,
   handle: TimerHandle,
   timeout_phase: Option<Arc<AtomicU8>>,
+  oneshot_gate: Option<Arc<OneshotPauseGate>>,
+}
+
+impl TimerEntry {
+  fn is_paused(&self) -> bool {
+    match &self.oneshot_gate {
+      Some(g) => self.handle.is_active() && g.paused.load(Ordering::Acquire),
+      None => self.handle.is_paused(),
+    }
+  }
+
+  fn pause(&self) -> bool {
+    match &self.oneshot_gate {
+      Some(g) => self.handle.is_active() && !g.paused.swap(true, Ordering::AcqRel),
+      None => self.handle.pause(),
+    }
+  }
+
+  fn resume(&self) -> bool {
+    match &self.oneshot_gate {
+      Some(g) => self.handle.is_active() && g.paused.swap(false, Ordering::AcqRel),
+      None => self.handle.resume(),
+    }
+  }
+
+  fn trigger(&self) -> bool {
+    if let Some(g) = &self.oneshot_gate {
+      g.force_emit.store(true, Ordering::Release);
+      if !self.handle.trigger() {
+        g.force_emit.store(false, Ordering::Release);
+        return false;
+      }
+      true
+    } else {
+      self.handle.trigger()
+    }
+  }
+
+  fn next_runs(&self, count: usize) -> Vec<i64> {
+    if self.is_paused() { Vec::new() } else { self.handle.next_runs(count) }
+  }
+
+  fn to_info(&self, timer_id: u64) -> TimerInfo {
+    let paused = self.is_paused();
+    TimerInfo {
+      timer_id,
+      name: self.name.clone(),
+      kind: self.handle.kind().map_or(self.kind, map_timer_kind),
+      active: self.handle.is_active(),
+      paused,
+      running: self.handle.is_running(),
+      next_run_utc_ms: if paused { None } else { self.handle.next_run() },
+      previous_run_utc_ms: self.handle.previous_run(),
+      runs: self.handle.runs(),
+    }
+  }
 }
 
 #[derive(Default)]
@@ -137,8 +218,12 @@ impl TimerBridgeState {
     self.named.get(name).filter(|e| is_owned_by_caller(caller, e.owner))
   }
 
-  fn insert_handle(&mut self, id: u64, owner: Option<u64>, name: Option<String>, handle: TimerHandle, timeout_phase: Option<Arc<AtomicU8>>) {
-    self.handles.insert(id, owner, TimerEntry { name, handle, timeout_phase });
+  fn accessible_handle(&self, id: u64, caller: &WasmRpcCallerContext) -> Option<&TimerEntry> {
+    self.handles.get_entry(id).filter(|e| is_owned_by_caller(caller, e.owner)).map(|e| &e.value)
+  }
+
+  fn insert_handle(&mut self, id: u64, owner: Option<u64>, entry: TimerEntry) {
+    self.handles.insert(id, owner, entry);
   }
 
   fn remove_handle(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<TimerEntry>> {
@@ -196,13 +281,13 @@ fn validate_timer_name(name: &str) -> Result<(), String> {
 
 #[allow(clippy::too_many_arguments)]
 fn commit_timer_handle(
-  mut g: std::sync::MutexGuard<'_, TimerBridgeState>, state: &Arc<Mutex<TimerBridgeState>>, caller: &WasmRpcCallerContext, id: u64, named: Option<(String, NamedEntry)>, handle: TimerHandle,
-  timeout_phase: Option<Arc<AtomicU8>>, old_removed: Option<super::OwnedBridgeEntry<TimerEntry>>, max_bytes: usize,
+  mut g: std::sync::MutexGuard<'_, TimerBridgeState>, state: &Arc<Mutex<TimerBridgeState>>, caller: &WasmRpcCallerContext, id: u64, kind: WireTimerKind, named: Option<(String, NamedEntry)>,
+  handle: TimerHandle, timeout_phase: Option<Arc<AtomicU8>>, oneshot_gate: Option<Arc<OneshotPauseGate>>, old_removed: Option<super::OwnedBridgeEntry<TimerEntry>>, max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
   let inserted = try_commit_timeout_phase(timeout_phase.as_ref());
   if inserted {
     let name = named.as_ref().map(|(n, _)| n.clone());
-    g.insert_handle(id, caller.owner_id(), name, handle, timeout_phase);
+    g.insert_handle(id, caller.owner_id(), TimerEntry { name, kind, handle, timeout_phase, oneshot_gate });
     if let Some((n, entry)) = named {
       g.named.insert(n, entry);
     }
@@ -232,21 +317,53 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
         let g = lock(&state);
         check_timer_quota(&g, caller)?;
         let (id, root, owner_ctx, data) = (next_id.fetch_add(1, Ordering::Relaxed), root_ctx.root(), caller.ctx().unwrap_or(&root_ctx), Arc::<[u8]>::from(req.payload));
-        let (h, timeout_phase) = if req.repeat {
+        let (kind, (h, timeout_phase)) = if req.repeat {
           let ev: Arc<str> = Arc::from(req.event_name);
           let h = svc.every_in(owner_ctx, delay, move || {
             let (root, ev, data) = (root.clone(), Arc::clone(&ev), Arc::clone(&data));
             async move { emit_wasm_event(&root, &ev, &data) }
           });
-          (h, None)
+          (WireTimerKind::Every, (h, None))
         } else {
-          schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev: req.event_name, data }, None)
+          (WireTimerKind::After, schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev: req.event_name, data }, None))
         };
-        commit_timer_handle(g, &state, caller, id, None, h, timeout_phase, None, max_bytes)
+        commit_timer_handle(g, &state, caller, id, kind, None, h, timeout_phase, None, None, max_bytes)
       },
       "cancel" (req: CancelTimerRequest) -> {
         let cancelled = super::remove_owned_entry(&state, req.timer_id, caller, |g| &g.handles, TimerBridgeState::remove_handle, |v| v.handle.dispose());
         Ok::<_, String>(CancelTimerResponse { cancelled })
+      },
+      "pause" (req: TimerIdRequest) -> {
+        let paused = lock(&state).accessible_handle(req.timer_id, caller).is_some_and(TimerEntry::pause);
+        Ok::<_, String>(PauseTimerResponse { paused })
+      },
+      "resume" (req: TimerIdRequest) -> {
+        let resumed = lock(&state).accessible_handle(req.timer_id, caller).is_some_and(TimerEntry::resume);
+        Ok::<_, String>(ResumeTimerResponse { resumed })
+      },
+      "trigger" (req: TimerIdRequest) -> {
+        let triggered = lock(&state).accessible_handle(req.timer_id, caller).is_some_and(TimerEntry::trigger);
+        Ok::<_, String>(TriggerTimerResponse { triggered })
+      },
+      "get" (req: TimerIdRequest) -> {
+        let info = lock(&state).accessible_handle(req.timer_id, caller).map(|e| e.to_info(req.timer_id));
+        Ok::<_, String>(GetTimerResponse { info })
+      },
+      "list" (_req: ()) -> {
+        let g = lock(&state);
+        let mut timers: Vec<TimerInfo> = g.handles.iter().filter(|(_, e)| is_owned_by_caller(caller, e.owner)).map(|(id, e)| e.value.to_info(id)).collect();
+        timers.sort_by_key(|t| t.timer_id);
+        Ok::<_, String>(ListTimersResponse { timers })
+      },
+      "active_count" (_req: ()) -> {
+        let g = lock(&state);
+        let count = g.handles.iter().filter(|(_, e)| is_owned_by_caller(caller, e.owner) && e.value.handle.is_active()).count() as u64;
+        Ok::<_, String>(ActiveTimerCountResponse { count })
+      },
+      "next_runs" (req: NextRunsRequest) -> {
+        let count = usize::try_from(req.count).unwrap_or(MAX_NEXT_RUNS_COUNT).min(MAX_NEXT_RUNS_COUNT);
+        let timestamps_utc_ms = lock(&state).accessible_handle(req.timer_id, caller).map_or_else(Vec::new, |e| e.next_runs(count));
+        Ok::<_, String>(NextRunsResponse { timestamps_utc_ms })
       },
       "schedule_cron" (req: ScheduleCronRequest) => {
         caller.check_event_capability(&req.event_name)?;
@@ -258,7 +375,7 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
           let (root, ev, data) = (root.clone(), Arc::clone(&ev), Arc::clone(&data));
           async move { emit_wasm_event(&root, &ev, &data) }
         });
-        commit_timer_handle(g, &state, caller, id, None, h, None, None, max_bytes)
+        commit_timer_handle(g, &state, caller, id, WireTimerKind::Cron, None, h, None, None, None, max_bytes)
       },
       "schedule_named" (req: ScheduleNamedTimerRequest) => {
         caller.check_event_capability(&req.event_name)?;
@@ -290,36 +407,35 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
           p.store(PHASE_SUPPRESSED, Ordering::Release);
         }
         let (id, root, owner_ctx, ev, data, name) = (next_id.fetch_add(1, Ordering::Relaxed), root_ctx.root(), caller.ctx().unwrap_or(&root_ctx), req.event_name, Arc::<[u8]>::from(req.payload), req.name);
-        let paused = Arc::new(AtomicBool::new(false));
-        let next_run = match &validated_kind {
-          (Some(delay), None, _) => now_utc_ms().checked_add(delay.as_millis() as i64),
-          (None, Some(sched), _) => sched.next_utc_millis_after(now_utc_ms()),
-          _ => None,
-        };
-        let metrics = Arc::new(Mutex::new(NamedMetrics { next_run_utc_ms: next_run, ..NamedMetrics::default() }));
-        let (handle, timeout_phase) = match validated_kind {
-          (Some(delay), None, false) => schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev, data }, Some(Arc::clone(&paused))),
+        let (wire_kind, handle, timeout_phase, oneshot_gate) = match validated_kind {
+          (Some(delay), None, false) => {
+            let gate = Arc::new(OneshotPauseGate::default());
+            let (h, phase) = schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev, data }, Some(Arc::clone(&gate)));
+            (WireTimerKind::After, h, phase, Some(gate))
+          }
           (Some(delay), None, true) => {
-            let (ev, paused_c, metrics_c, delay_ms) = (Arc::<str>::from(ev), Arc::clone(&paused), Arc::clone(&metrics), delay.as_millis() as i64);
-            (svc.every_in(owner_ctx, delay, move || run_repeating_timer_tick(root.clone(), Arc::clone(&ev), Arc::clone(&data), Arc::clone(&paused_c), Arc::clone(&metrics_c), move |t| t.checked_add(delay_ms))), None)
+            let ev: Arc<str> = Arc::from(ev);
+            let h = svc.every_in(owner_ctx, delay, move || {
+              let (root, ev, data) = (root.clone(), Arc::clone(&ev), Arc::clone(&data));
+              async move { emit_wasm_event(&root, &ev, &data) }
+            });
+            (WireTimerKind::Every, h, None, None)
           }
           (None, Some(sched), _) => {
-            let (ev, paused_c, metrics_c, sched_c) = (Arc::<str>::from(ev), Arc::clone(&paused), Arc::clone(&metrics), sched.clone());
-            (
-              svc.cron_in(owner_ctx, sched, move || {
-                let sched_c = sched_c.clone();
-                run_repeating_timer_tick(root.clone(), Arc::clone(&ev), Arc::clone(&data), Arc::clone(&paused_c), Arc::clone(&metrics_c), move |t| sched_c.next_utc_millis_after(t))
-              }),
-              None,
-            )
+            let ev: Arc<str> = Arc::from(ev);
+            let h = svc.cron_in(owner_ctx, sched, move || {
+              let (root, ev, data) = (root.clone(), Arc::clone(&ev), Arc::clone(&data));
+              async move { emit_wasm_event(&root, &ev, &data) }
+            });
+            (WireTimerKind::Cron, h, None, None)
           }
           _ => unreachable!(),
         };
         let old_removed = existing.and_then(|(_, old_id)| g.remove_handle(old_id));
-        let named = Some((name, NamedEntry { timer_id: id, owner: caller.owner_id(), kind: req.kind, paused, metrics }));
-        commit_timer_handle(g, &state, caller, id, named, handle, timeout_phase, old_removed, max_bytes)
+        let named = Some((name, NamedEntry { timer_id: id, owner: caller.owner_id(), kind: req.kind, handle: handle.clone(), oneshot_gate: oneshot_gate.clone() }));
+        commit_timer_handle(g, &state, caller, id, wire_kind, named, handle, timeout_phase, oneshot_gate, old_removed, max_bytes)
       },
-      "cancel_named" | "pause_named" | "resume_named" | "get_named" (req: NamedTimerRequest) => {
+      "cancel_named" | "pause_named" | "resume_named" | "trigger_named" | "get_named" (req: NamedTimerRequest) => {
         validate_timer_name(&req.name)?;
         let reserved = is_reserved_name_for_caller(caller, &req.name);
         match method {
@@ -336,8 +452,9 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
             });
             encode_rpc_bounded(&CancelTimerResponse { cancelled }, max_bytes)
           }
-          "pause_named" => encode_rpc_bounded(&PauseNamedTimerResponse { paused: !reserved && lock(&state).accessible_named(&req.name, caller).is_some_and(|e| !e.paused.swap(true, Ordering::AcqRel)) }, max_bytes),
-          "resume_named" => encode_rpc_bounded(&ResumeNamedTimerResponse { resumed: !reserved && lock(&state).accessible_named(&req.name, caller).is_some_and(|e| e.paused.swap(false, Ordering::AcqRel)) }, max_bytes),
+          "pause_named" => encode_rpc_bounded(&PauseNamedTimerResponse { paused: !reserved && lock(&state).accessible_named(&req.name, caller).is_some_and(NamedEntry::pause) }, max_bytes),
+          "resume_named" => encode_rpc_bounded(&ResumeNamedTimerResponse { resumed: !reserved && lock(&state).accessible_named(&req.name, caller).is_some_and(NamedEntry::resume) }, max_bytes),
+          "trigger_named" => encode_rpc_bounded(&TriggerTimerResponse { triggered: !reserved && lock(&state).accessible_named(&req.name, caller).is_some_and(NamedEntry::trigger) }, max_bytes),
           _ => encode_rpc_bounded(&GetNamedTimerResponse { info: (!reserved).then(|| lock(&state).accessible_named(&req.name, caller).map(|e| e.to_info(&req.name))).flatten() }, max_bytes),
         }
       },

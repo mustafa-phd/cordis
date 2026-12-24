@@ -19,7 +19,7 @@ use tokio::sync::{Barrier, Notify, mpsc};
 use url::Url;
 
 use crate::common::{
-  self, OK_EMPTY_BYTES_WAT, PluginSpec, TempDir, build_event_emit_plugin_wasm_with_payload, build_event_forwarding_plugin_wasm, build_event_pubsub_plugin_wasm, build_gated_loop_plugin_wasm,
+  self, PluginSpec, TempDir, build_event_emit_plugin_wasm_with_payload, build_event_forwarding_plugin_wasm, build_event_pubsub_plugin_wasm, build_gated_loop_plugin_wasm,
   build_prewarm_and_fault_probe_plugin_wasm, build_service_calling_plugin_wasm, build_service_calling_plugin_wasm_with_payload, build_service_dispatch_plugin_wasm, build_static_plugin_wasm,
   compile_bytes as compile_bytes_opts, compile_file, compile_plugin, default_loader, escape_wat_bytes, mount_compiled, opts_manifest, permissive_loader, poll_until, wait_until,
 };
@@ -580,35 +580,39 @@ async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics() {
-  // Concurrent up to max_instances=4.
+  // Genuine concurrent dispatch across 4 pooled instances synchronized by a 4-party Barrier.
   let ctx = Context::new();
   let (active, peak, done_cnt) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-  let done_n = Arc::new(Notify::new());
-  let (a, p, d, dn) = (Arc::clone(&active), Arc::clone(&peak), Arc::clone(&done_cnt), Arc::clone(&done_n));
+  let barrier = Arc::new(tokio::sync::Barrier::new(4));
+  let (a, p, d, b) = (Arc::clone(&active), Arc::clone(&peak), Arc::clone(&done_cnt), Arc::clone(&barrier));
   ctx
     .provide_named(
       "work",
       Arc::new(WasmRpcService::new("work", move |_, pl| {
-        let (a, p, d, dn) = (Arc::clone(&a), Arc::clone(&p), Arc::clone(&d), Arc::clone(&dn));
+        let (a, p, d, b) = (Arc::clone(&a), Arc::clone(&p), Arc::clone(&d), Arc::clone(&b));
         Box::pin(async move {
           let c = a.fetch_add(1, Ordering::AcqRel) + 1;
           p.fetch_max(c, Ordering::AcqRel);
+          tokio::time::timeout(Duration::from_secs(5), b.wait()).await.expect("all 4 pooled instances must execute concurrently");
           a.fetch_sub(1, Ordering::AcqRel);
-          if d.fetch_add(1, Ordering::AcqRel) + 1 == 4 {
-            dn.notify_one();
-          }
+          d.fetch_add(1, Ordering::AcqRel);
           Ok(pl)
         })
       })),
     )
     .unwrap();
-  let l4 = permissive_loader(WasmResourceLimits::default()).with_allowed_events(["job", "err.ev", "hang.ev"]);
-  let (f_par, _, _) = mount_active(&ctx, &l4, "par-sub", build_event_pubsub_plugin_wasm("job", "work"), Inject::from_names(["work"]), None).await;
-  for i in 0u8..4 {
-    ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "job".into(), payload: Arc::from([i]), hops: 0 }).unwrap();
+  let l4 = permissive_loader(WasmResourceLimits { max_concurrent_instances: 4, ..Default::default() }).with_allowed_events(["job", "err.ev", "hang.ev"]);
+  let (f_par, h_par, _) = mount_active(&ctx, &l4, "par-sub", build_event_pubsub_plugin_wasm("job", "work"), Inject::from_names(["work"]), None).await;
+  let par_tasks: Vec<_> = (0u8..4)
+    .map(|i| {
+      let h = h_par.clone();
+      tokio::spawn(async move { h.call_event_bytes("job", &[i]).await })
+    })
+    .collect();
+  for t in par_tasks {
+    tokio::time::timeout(Duration::from_secs(5), t).await.expect("parallel dispatch task must not hang").unwrap().unwrap();
   }
-  tokio::time::timeout(Duration::from_secs(5), done_n.notified()).await.unwrap();
-  assert_eq!((peak.load(Ordering::Acquire), done_cnt.load(Ordering::Acquire)), (1, 4));
+  assert_eq!((peak.load(Ordering::Acquire), done_cnt.load(Ordering::Acquire)), (4, 4));
   f_par.dispose().await.unwrap();
 
   // Strictly serial when max_instances=1.
@@ -853,7 +857,7 @@ async fn pool_parallelism_lifo_reuse_concurrent_disposal_and_metrics() {
         let (e, r) = (Arc::clone(&en), Arc::clone(&rn));
         Box::pin(async move {
           e.notify_one();
-          r.notified().await;
+          let _ = tokio::time::timeout(Duration::from_secs(5), r.notified()).await;
           Ok(vec![])
         })
       })),
@@ -865,7 +869,7 @@ async fn pool_parallelism_lifo_reuse_concurrent_disposal_and_metrics() {
   assert_eq!((hm.health(), om.snapshot()), (WasmPluginHealth::Healthy, WasmPluginMetricsSnapshot::default()));
   let hc = hm.clone();
   let live = tokio::spawn(async move { hc.call_service("svc", "w", vec![]).await });
-  ent.notified().await;
+  tokio::time::timeout(Duration::from_secs(5), ent.notified()).await.expect("pm_gate entered");
   rel.notify_one();
   assert_eq!(live.await.unwrap().unwrap(), b"done");
   let snap = om.snapshot();
@@ -1364,7 +1368,7 @@ async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
         Box::pin(async move {
           if n == 0 || n >= 2 {
             e.notify_one();
-            r.notified().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), r.notified()).await;
           }
           Ok(vec![])
         })
@@ -1376,25 +1380,21 @@ async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
   let (f1, h1, o1) = mount_active(&ctx, &l1, "cont", build_gated_loop_plugin_wasm("cg", "cd", 1, b"done"), Inject::from_names(["cg", "cd"]), None).await;
   let (ha, hb) = (h1.clone(), h1.clone());
   let t1 = tokio::spawn(async move { ha.call_service_bytes("s", "r", b"1").await });
-  ent.notified().await;
-  let t2 = tokio::spawn(async move { hb.call_service_bytes("s", "r", b"2").await });
-  for _ in 0..8 {
-    tokio::task::yield_now().await;
-  }
-  assert!(!t2.is_finished());
+  tokio::time::timeout(Duration::from_secs(5), ent.notified()).await.expect("contended holder entered");
+  let mut t2 = Box::pin(async move { hb.call_service_bytes("s", "r", b"2").await });
+  assert!(common::poll_once(&mut t2).await.is_none(), "contended call must wait on permit");
   rel.notify_one();
-  assert_eq!((t1.await.unwrap().unwrap(), t2.await.unwrap().unwrap(), o1.invocation_count()), (b"done".to_vec(), b"done".to_vec(), 2));
+  let (r1, r2) = tokio::join!(t1, t2);
+  assert_eq!((r1.unwrap().unwrap(), r2.unwrap(), o1.invocation_count()), (b"done".to_vec(), b"done".to_vec(), 2));
   // Now dispose while contended.
   let (hc, hd) = (h1.clone(), h1.clone());
   let inf = tokio::spawn(async move { hc.call_service_bytes("s", "i", b"").await });
-  ent.notified().await;
-  let wait = tokio::spawn(async move { hd.call_service_bytes("s", "w", b"").await });
-  for _ in 0..8 {
-    tokio::task::yield_now().await;
-  }
+  tokio::time::timeout(Duration::from_secs(5), ent.notified()).await.expect("in-flight holder entered");
+  let mut wait = Box::pin(async move { hd.call_service_bytes("s", "w", b"").await });
+  assert!(common::poll_once(&mut wait).await.is_none(), "contended waiter must park on permit before dispose");
   f1.dispose().await.unwrap();
   assert!(inf.await.unwrap().unwrap_err().to_string().contains("disposed"));
-  assert!(wait.await.unwrap().unwrap_err().to_string().contains("disposed"));
+  assert!(wait.await.unwrap_err().to_string().contains("disposed"));
   assert!(h1.call_service_bytes("s", "a", b"").await.unwrap_err().to_string().contains("disposed"));
   rel.notify_waiters();
 
@@ -1444,19 +1444,28 @@ async fn pooled_calls_contention_disposal_reentrancy_and_affinity() {
   assert_eq!(hi.call_service_typed::<u8, (u8, u8)>("s", "get", &0u8).await.unwrap(), (0, 1));
   fi.dispose().await.unwrap();
 
-  let lm = permissive_loader(WasmResourceLimits { max_idle_memory_bytes: Some(128 * 1024), ..Default::default() });
-  let (fm, hm, _) = mount_active(
-    &ctx,
-    &lm,
+  let mem_grow_wasm = compile_plugin(
     "rmem",
-    compile_plugin("rmem", PluginSpec { pages: 1, on_call: &format!("(drop (memory.grow (i32.const 4))) {OK_EMPTY_BYTES_WAT}"), ..Default::default() }),
-    Inject::default(),
-    None,
-  )
-  .await;
-  hm.call_service_typed::<(), ()>("s", "g", &()).await.unwrap();
-  hm.call_service_typed::<(), ()>("s", "g", &()).await.unwrap();
+    PluginSpec {
+      pages: 1,
+      on_call: "(i32.store (i32.const 300) (memory.size)) (drop (memory.grow (i32.const 4))) (i32.store (i32.const 304) (memory.size)) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 300)) (i32.store (i32.const 264) (i32.const 8)) (i32.const 256)",
+      ..Default::default()
+    },
+  );
+  let parse_pages = |b: Vec<u8>| -> (u32, u32) { (u32::from_le_bytes(b[0..4].try_into().unwrap()), u32::from_le_bytes(b[4..8].try_into().unwrap())) };
+  let lm = permissive_loader(WasmResourceLimits { max_idle_memory_bytes: Some(128 * 1024), ..Default::default() });
+  let (fm, hm, _) = mount_active(&ctx, &lm, "rmem", mem_grow_wasm.clone(), Inject::default(), None).await;
+  // Call 1 grows linear memory from 1 page (64 KiB) to 5 pages (320 KiB > 128 KiB cap) -> recycled on check-in.
+  assert_eq!(parse_pages(hm.call_service_bytes("s", "g", b"").await.unwrap()), (1, 5));
+  // Call 2 MUST observe a fresh 1-page linear memory (reset by pooling/instance recycle), not 5 pages.
+  assert_eq!(parse_pages(hm.call_service_bytes("s", "g", b"").await.unwrap()), (1, 5));
   fm.dispose().await.unwrap();
+  // Control check without max_idle_memory_bytes: same store retains grown pages across invocations.
+  let lm_norec = permissive_loader(WasmResourceLimits { max_idle_memory_bytes: None, ..Default::default() });
+  let (fm2, hm2, _) = mount_active(&ctx, &lm_norec, "rmem-norec", mem_grow_wasm, Inject::default(), None).await;
+  assert_eq!(parse_pages(hm2.call_service_bytes("s", "g", b"").await.unwrap()), (1, 5));
+  assert_eq!(parse_pages(hm2.call_service_bytes("s", "g", b"").await.unwrap()), (5, 9));
+  fm2.dispose().await.unwrap();
 }
 
 // ── 9. Paused-time tests: shared acquire+exec deadline & idle_ttl eviction ──
@@ -1496,28 +1505,25 @@ async fn paused_time_pool_deadlines_and_idle_ttl_eviction() {
   // Timeout during permit wait.
   let (h1, h2) = (h.clone(), h.clone());
   let holder = tokio::spawn(async move { h1.call_service_bytes("s", "h", b"").await });
-  ef.notified().await;
-  let waiter = tokio::spawn(async move { h2.call_service_bytes("s", "w", b"").await });
-  for _ in 0..8 {
-    tokio::task::yield_now().await;
-  }
+  tokio::time::timeout(Duration::from_secs(5), ef.notified()).await.expect("holder entered tg");
+  let mut waiter = Box::pin(async move { h2.call_service_bytes("s", "w", b"").await });
+  assert!(common::poll_once(&mut waiter).await.is_none(), "waiter must arm permit timeout before clock advance");
   tokio::time::advance(Duration::from_millis(101)).await;
-  assert!(matches!(waiter.await.unwrap().unwrap_err().trap_kind(), Some(WasmTrapKind::CallTimedOut { timeout: t }) if *t == timeout));
+  assert!(matches!(waiter.await.unwrap_err().trap_kind(), Some(WasmTrapKind::CallTimedOut { timeout: t }) if *t == timeout));
   let _ = holder.await.unwrap();
 
   // Shared deadline across acquire (60ms) + execution (remaining 40ms).
   gc.store(0, Ordering::Release);
   let (ha, hb) = (h.clone(), h.clone());
   let ca = tokio::spawn(async move { ha.call_service_bytes("s", "a", b"").await });
-  ef.notified().await;
-  let cb = tokio::spawn(async move { hb.call_service_bytes("s", "b", b"").await });
-  for _ in 0..8 {
-    tokio::task::yield_now().await;
-  }
+  tokio::time::timeout(Duration::from_secs(5), ef.notified()).await.expect("first call entered tg");
+  let mut cb_fut = Box::pin(async move { hb.call_service_bytes("s", "b", b"").await });
+  assert!(common::poll_once(&mut cb_fut).await.is_none(), "second call must arm shared deadline before clock advance");
   tokio::time::advance(Duration::from_millis(60)).await;
   rf.notify_one();
   assert_eq!(ca.await.unwrap().unwrap(), b"ok");
-  es.notified().await;
+  let cb = tokio::spawn(cb_fut);
+  tokio::time::timeout(Duration::from_secs(5), es.notified()).await.expect("second call entered tg");
   assert!(!cb.is_finished());
   let inv_before = obs.invocation_count();
   tokio::time::advance(Duration::from_millis(45)).await;

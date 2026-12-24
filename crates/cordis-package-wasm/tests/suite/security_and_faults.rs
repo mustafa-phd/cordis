@@ -469,14 +469,24 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
       })),
     )
     .unwrap();
-  let hop_loader =
-    WasmPluginLoader::new(WasmResourceLimits { max_event_hops: 3, ..Default::default() }).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events(["topic:bounce"]);
+  let hop_warn_n = Arc::new(Notify::new());
+  let hop_warn_c = Arc::clone(&hop_warn_n);
+  let hop_loader = WasmPluginLoader::new(WasmResourceLimits { max_event_hops: 3, ..Default::default() })
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_allowed_events(["topic:bounce"])
+    .with_log_sink(Arc::new(move |_plugin, level, msg| {
+      if level == WasmLogLevel::Warn && msg.contains("event hop limit exceeded") {
+        hop_warn_c.notify_waiters();
+      }
+    }));
   let (f_hop, _) = mount_active(&ctx, &hop_loader, "bouncer", common::build_event_bounce_plugin_wasm("topic:bounce", "recorder"), Inject::from(["recorder"]), None, None).await;
+  let hop_warned = hop_warn_n.notified();
+  tokio::pin!(hop_warned);
+  hop_warned.as_mut().enable();
   ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:bounce".into(), payload: Arc::from([1u8, 2, 3]), hops: 0 }).unwrap();
   common::wait_until(&bounce_n, Duration::from_secs(2), "4 bounce deliveries", || bounces.load(Ordering::SeqCst) >= 4).await;
-  for _ in 0..8 {
-    tokio::task::yield_now().await;
-  }
+  tokio::time::timeout(Duration::from_secs(2), hop_warned).await.expect("hop limit warning after 4th bounce");
   assert_eq!(bounces.load(Ordering::SeqCst), 4);
   f_hop.dispose().await.unwrap();
 
@@ -638,11 +648,9 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
   r2.unwrap();
   rec_v.lock().unwrap().clear();
   ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:resilient".into(), payload: Arc::from([9u8, 99]), hops: 1 }).unwrap();
-  common::wait_until(&rec_n, Duration::from_secs(2), "dedup delivery", || !rec_v.lock().unwrap().is_empty()).await;
-  for _ in 0..8 {
-    tokio::task::yield_now().await;
-  }
-  assert_eq!(*rec_v.lock().unwrap(), vec![vec![9, 99]]);
+  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:resilient".into(), payload: Arc::from([9u8, 100]), hops: 1 }).unwrap();
+  common::wait_until(&rec_n, Duration::from_secs(2), "dedup delivery + FIFO sentinel", || rec_v.lock().unwrap().iter().any(|p| p == &[9, 100])).await;
+  assert_eq!(*rec_v.lock().unwrap(), vec![vec![9, 99], vec![9, 100]]);
   f_pool.dispose().await.unwrap();
   assert_eq!(ctx.events().listener_count(<WasmEvent as EventKey>::NAME), 0);
 }

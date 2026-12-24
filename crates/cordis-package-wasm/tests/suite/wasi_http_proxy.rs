@@ -1693,6 +1693,13 @@ fn build_wasi_http_cancel_safe_poll_wasm(authority: &str, path: &str) -> Vec<u8>
       (call $poll-list (i32.const 3000) (i32.const 2) (i32.const 2048))
       (call $poll-drop (local.get $tpoll))
 
+      ;; Deterministically signal upstream that poll([hpoll, tpoll]) already returned via the 1ns timer.
+      (local.set $oreq (call $out-req-new (call $fields-new)))
+      (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+      (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {auth_len})))
+      (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const {path_len})))
+      (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048))
+
       ;; Now block on hpoll again — if cancel-safe, it waits and delivers the response!
       (call $poll-block (local.get $hpoll))
       (call $poll-drop (local.get $hpoll))
@@ -2050,15 +2057,27 @@ async fn wasi_http_response_size_cap_streaming_wakeup_cancel_safe_poll_and_concu
   let cs_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind cs");
   let cs_auth = format!("127.0.0.1:{}", cs_listener.local_addr().expect("addr").port());
   let cs_release = Arc::new(Notify::new());
-  let cs_connected = Arc::new(Notify::new());
-  let (cs_rel_s, cs_conn_s) = (Arc::clone(&cs_release), Arc::clone(&cs_connected));
+  let cs_rel_s = Arc::clone(&cs_release);
   let cs_task = tokio::spawn(async move {
-    if let Ok((mut sock, _)) = cs_listener.accept().await {
+    let first = if let Ok((mut sock, _)) = tokio::time::timeout(std::time::Duration::from_secs(3), cs_listener.accept()).await.expect("accept slow") {
       let mut buf = [0u8; 512];
       let _ = sock.read(&mut buf).await;
-      cs_conn_s.notify_one();
-      cs_rel_s.notified().await;
-      let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\ncancel-safe").await;
+      let rel = Arc::clone(&cs_rel_s);
+      Some(tokio::spawn(async move {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), rel.notified()).await;
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\ncancel-safe").await;
+      }))
+    } else {
+      None
+    };
+    if let Ok((mut ack, _)) = tokio::time::timeout(std::time::Duration::from_secs(3), cs_listener.accept()).await.expect("accept post-poll ack") {
+      let mut buf = [0u8; 512];
+      let _ = ack.read(&mut buf).await;
+      cs_rel_s.notify_one();
+      let _ = ack.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+    }
+    if let Some(t) = first {
+      let _ = t.await;
     }
   });
   let cs_limits = WasmResourceLimits { wasi_allow_monotonic_clock: true, ..Default::default() };
@@ -2087,12 +2106,6 @@ async fn wasi_http_response_size_cap_streaming_wakeup_cancel_safe_poll_and_concu
       })
       .await
   });
-  cs_connected.notified().await;
-  // Yield a few turns so the 1ns timer wins poll([hpoll, tpoll]) before releasing upstream.
-  for _ in 0..8 {
-    tokio::task::yield_now().await;
-  }
-  cs_release.notify_one();
   let cs_resp = tokio::time::timeout(std::time::Duration::from_secs(3), cs_req).await.expect("cancel-safe poll must not hang").expect("join").expect("cancel-safe response");
   assert_eq!(cs_resp.status, 200);
   assert_eq!(cs_resp.body, b"cancel-safe");

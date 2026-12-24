@@ -102,9 +102,14 @@ impl<T> OwnedBridgeTable<T> {
     self.entries.get(&id).is_some_and(|e| is_host || e.owner == caller_owner)
   }
 
-  #[cfg(feature = "bridge-http")]
+  #[cfg(any(feature = "bridge-http", feature = "bridge-timer"))]
   pub(super) fn get_entry(&self, id: u64) -> Option<&OwnedBridgeEntry<T>> {
     self.entries.get(&id)
+  }
+
+  #[cfg(feature = "bridge-timer")]
+  pub(super) fn iter(&self) -> impl Iterator<Item = (u64, &OwnedBridgeEntry<T>)> {
+    self.entries.iter().map(|(&id, e)| (id, e))
   }
 
   pub(super) fn get_owned(&self, id: u64, caller: &WasmRpcCallerContext, label: &str) -> Result<T, String>
