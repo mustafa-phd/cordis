@@ -634,6 +634,66 @@ mod ops {
   }
 
   #[tokio::test]
+  async fn local_fs_same_file_copy_short_circuits_without_truncating() {
+    let dir = TempDir::new("local-self-copy");
+    dir.mkdir("allowed/sub");
+    let payload = b"preserve every byte on self-copy";
+    dir.write("allowed/src.txt", payload);
+    let len = payload.len() as u64;
+
+    let fs = local_fs();
+    let src_url = dir.url("allowed/src.txt");
+
+    // Direct self-copy (ambient)
+    assert_eq!(fs.copy(&src_url, &src_url).await.unwrap(), len);
+    assert_eq!(dir.read("allowed/src.txt"), payload);
+
+    // Hardlink-alias self-copy (ambient)
+    std::fs::hard_link(dir.join("allowed/src.txt"), dir.join("allowed/hard.txt")).unwrap();
+    let hard_url = dir.url("allowed/hard.txt");
+    assert_eq!(fs.copy(&src_url, &hard_url).await.unwrap(), len);
+    assert_eq!(fs.copy(&hard_url, &src_url).await.unwrap(), len);
+    assert_eq!(dir.read("allowed/src.txt"), payload);
+
+    #[cfg(unix)]
+    {
+      // Symlink-alias self-copy (ambient)
+      dir.symlink("src.txt", "allowed/sym.txt");
+      let sym_url = dir.url("allowed/sym.txt");
+      assert_eq!(fs.copy(&src_url, &sym_url).await.unwrap(), len);
+      assert_eq!(fs.copy(&sym_url, &src_url).await.unwrap(), len);
+      assert_eq!(dir.read("allowed/src.txt"), payload);
+
+      // Confined self-copy (direct, symlink-alias, hardlink-alias)
+      let confined = fs.with_intercept(FsIntercept::allow(dir.url("allowed/").as_str(), FsPermissionSet::ALL)).unwrap();
+      assert_eq!(confined.copy(&src_url, &src_url).await.unwrap(), len);
+      assert_eq!(confined.copy(&src_url, &sym_url).await.unwrap(), len);
+      assert_eq!(confined.copy(&sym_url, &src_url).await.unwrap(), len);
+      assert_eq!(confined.copy(&src_url, &hard_url).await.unwrap(), len);
+      assert_eq!(confined.copy(&hard_url, &src_url).await.unwrap(), len);
+      assert_eq!(dir.read("allowed/src.txt"), payload);
+
+      // Cross-mount copy_stream self-copy (two distinct sibling LocalFs mounts pointing to the same file)
+      dir.mkdir("m1");
+      dir.mkdir("m2");
+      dir.write("m1/src.txt", payload);
+      dir.symlink("../m1/src.txt", "m2/cross_sym.txt");
+      std::fs::hard_link(dir.join("m1/src.txt"), dir.join("m2/cross_hard.txt")).unwrap();
+      let cross = Fs::new();
+      cross.mount(dir.url("m1/").as_str(), Arc::new(LocalFs::new())).unwrap().detach();
+      cross.mount(dir.url("m2/").as_str(), Arc::new(LocalFs::new())).unwrap().detach();
+      let m1_src = dir.url("m1/src.txt");
+      let cross_sym = dir.url("m2/cross_sym.txt");
+      let cross_hard = dir.url("m2/cross_hard.txt");
+      assert_eq!(cross.copy(&m1_src, &cross_sym).await.unwrap(), len);
+      assert_eq!(cross.copy(&cross_sym, &m1_src).await.unwrap(), len);
+      assert_eq!(cross.copy(&m1_src, &cross_hard).await.unwrap(), len);
+      assert_eq!(cross.copy(&cross_hard, &m1_src).await.unwrap(), len);
+      assert_eq!(dir.read("m1/src.txt"), payload);
+    }
+  }
+
+  #[tokio::test]
   async fn local_fs_root_cache_invalidation_and_clock_eviction() {
     let dir = TempDir::new("root-cache");
     let fs = local_fs();
