@@ -119,17 +119,14 @@ mod hmr_integration {
     assert_eq!(resp_dec, resp);
   }
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn wasm_reload_compile_failure_and_settle_rollback() {
+  crate::common::mt_test!(wasm_reload_compile_failure_and_settle_rollback, async {
     let dir = TempDir::new("lifecycle");
     let wasm_path = dir.path().join("counter.wasm");
     let v1 = encode_postcard(&PluginVersion { version: "v1".into(), build: 1 }).unwrap();
     let v2 = encode_postcard(&PluginVersion { version: "v2".into(), build: 2 }).unwrap();
     std::fs::write(&wasm_path, build_static_plugin_wasm(&v1, b"ev1")).unwrap();
 
-    let ctx = Context::new();
-    let loader = test_loader();
-    let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
+    let (ctx, loader, hmr) = crate::common::hmr_unsigned_harness();
     let man = WasmPluginManifest::new("counter");
 
     // Forbidden native extensions & non-.wasm paths are rejected on register.
@@ -203,10 +200,9 @@ mod hmr_integration {
         ReloadEvent::Skipped { ref reason, .. } if reason == "not registered"
     ));
     hmr.dispose();
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn watch_dir_debounces_wasm_digest_skip_and_css_updates() {
+  crate::common::mt_test!(watch_dir_debounces_wasm_digest_skip_and_css_updates, async {
     let wasm_v1 = v_bytes("v1", 1, b"e1");
     let wasm_v2 = v_bytes("v2", 2, b"e2");
     let (dir, wasm_path, _ctx, _loader, hmr) = setup_hmr_plugin("watch", "mod.wasm", "watched", HmrConfig { debounce: Duration::from_millis(30), ..Default::default() }, &wasm_v1, None).await;
@@ -246,10 +242,9 @@ mod hmr_integration {
     let custom = hmr.publish_custom_event("app:ready", "ok").unwrap();
     assert!(matches!(custom.event, ReloadEvent::Custom { ref event, ref payload } if event == "app:ready" && payload == "ok"));
     hmr.dispose();
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn http_control_security_auth_client_js_reload_and_sse() {
+  crate::common::mt_test!(http_control_security_auth_client_js_reload_and_sse, async {
     let (_dir, _wasm_path, _ctx, _loader, hmr) = setup_hmr_plugin("http", "svc.wasm", "svc", HmrConfig::default(), &v_bytes("v1", 1, b"e1"), None).await;
 
     let ctrl = HmrHttpControl::new(hmr.clone());
@@ -440,10 +435,9 @@ mod hmr_integration {
     assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "localhost:3000"), ("sec-fetch-site", "same-site"), ("referer", "http://localhost:5173/app/index.html?x=1")], &[]).await.status, 200);
     assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "localhost:3000"), ("sec-fetch-site", "same-origin"), ("sec-fetch-site", "same-origin")], &[]).await.status, 403);
     assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "localhost:3000"), ("sec-fetch-site", &"a".repeat(33))], &[]).await.status, 403);
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn http_auth_headers_cookies_and_reload_status_codes() {
+  crate::common::mt_test!(http_auth_headers_cookies_and_reload_status_codes, async {
     let (_dir, _wasm_path, _ctx, _loader, hmr) = setup_hmr_plugin("http-auth", "auth.wasm", "auth", HmrConfig::default(), &v_bytes("v1", 1, b"e1"), None).await;
 
     // 1. Empty token control rejects client.js (GET/HEAD), events, and reload with 401.
@@ -508,10 +502,9 @@ mod hmr_integration {
     assert_eq!(client.send("POST", HMR_RELOAD_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", &bearer), ("content-type", POSTCARD_CONTENT_TYPE)], &[0xff, 0xff, 0xff]).await.status, 400);
     assert_eq!(client.send("POST", "/hmr/unknown", &[("host", "127.0.0.1:3000"), ("authorization", &bearer)], &[]).await.status, 404);
     assert_eq!(client.send("POST", HMR_RELOAD_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", &bearer), ("content-type", "text/plain")], &[]).await.status, 415);
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn signed_ml_dsa_65_reload_strict_and_tamper_rejection() {
+  crate::common::mt_test!(signed_ml_dsa_65_reload_strict_and_tamper_rejection, async {
     use cordis_integrity::MlDsa65Keypair;
     use cordis_integrity::TrustStore;
     use cordis_package_wasm::{encode_wasm_envelope, sign_wasm_artifact};
@@ -579,13 +572,10 @@ mod hmr_integration {
     assert!(matches!(ev_sig, ReloadEvent::Reloaded { .. }));
     assert_ne!(hmr.component_generation(&wasm_path).unwrap(), gen2);
     hmr.dispose();
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn sse_backpressure_lagged_and_closed() {
-    let ctx = Context::new();
-    let loader = test_loader();
-    let hmr = WasmHmr::with_defaults(ctx, loader);
+  crate::common::mt_test!(sse_backpressure_lagged_and_closed, async {
+    let (_ctx, _loader, hmr) = crate::common::hmr_unsigned_harness();
     let ctrl = HmrHttpControl::new(hmr.clone());
     let token = ctrl.auth_token().to_owned();
     let bearer = format!("Bearer {token}");
@@ -624,13 +614,11 @@ mod hmr_integration {
     .await
     .expect("stream close timeout");
     assert!(ended, "SSE stream must terminate when WasmHmr is dropped");
-  }
+  });
 
   #[tokio::test]
   async fn sse_subscriber_cap_rejects_excess_and_restores_capacity_on_disconnect() {
-    let ctx = Context::new();
-    let loader = test_loader();
-    let hmr = WasmHmr::with_defaults(ctx, loader);
+    let (_ctx, _loader, hmr) = crate::common::hmr_unsigned_harness();
     let ctrl = HmrHttpControl::new(hmr.clone()).with_max_sse_subscribers(2);
     let bearer = format!("Bearer {}", ctrl.auth_token());
     let client = HmrTestClient::new(&ctrl);
@@ -664,8 +652,7 @@ mod hmr_integration {
     drop(r4);
   }
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn watcher_non_file_skip_custom_event_limits_concurrency_and_burst_debounce() {
+  crate::common::mt_test!(watcher_non_file_skip_custom_event_limits_concurrency_and_burst_debounce, async {
     use cordis_fs::{Fs, FsProvider, MemoryFs};
 
     let (dir, wasm_path, _ctx, _loader, hmr) =
@@ -735,10 +722,9 @@ mod hmr_integration {
     assert!(extra_reloads <= 1, "burst writes should coalesce, saw {} extra reloads", extra_reloads);
 
     hmr.dispose();
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn wasm_hmr_continuous_writes_reload_within_max_wait() {
+  crate::common::mt_test!(wasm_hmr_continuous_writes_reload_within_max_wait, async {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let (dir, wasm_path, _ctx, _loader, hmr) = setup_hmr_plugin(
@@ -795,10 +781,9 @@ mod hmr_integration {
     let _ = stop_tx.send(true);
     writer.await.unwrap();
     hmr.dispose();
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn wasm_hmr_burst_overflow_recovers_with_full_reload_and_plugin_sweep() {
+  crate::common::mt_test!(wasm_hmr_burst_overflow_recovers_with_full_reload_and_plugin_sweep, async {
     let (dir, wasm_path, _ctx, _loader, hmr) = setup_hmr_plugin(
       "hmr-overflow",
       "plugin.wasm",
@@ -843,10 +828,9 @@ mod hmr_integration {
     assert!(reloaded_idx < full_reload_idx, "expected plugin Reloaded (idx {reloaded_idx}) strictly before FullReload (idx {full_reload_idx}), got: {events:?}");
 
     hmr.dispose();
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn wasm_sig_sidecar_change_or_removal_forces_reverification_with_unchanged_wasm() {
+  crate::common::mt_test!(wasm_sig_sidecar_change_or_removal_forces_reverification_with_unchanged_wasm, async {
     use cordis_integrity::MlDsa65Keypair;
     use cordis_integrity::TrustStore;
     use cordis_package_wasm::{encode_wasm_envelope, sign_wasm_artifact};
@@ -906,10 +890,9 @@ mod hmr_integration {
     assert!(matches!(ev_restored, ReloadEvent::Reloaded { replaced_fibers: 1, .. }), "restoring valid .wasm.sig must force reload even with unchanged .wasm, got: {ev_restored:?}");
 
     hmr.dispose();
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manifest_name() {
+  crate::common::mt_test!(strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manifest_name, async {
     use cordis_integrity::{MlDsa65Keypair, blake3_hash};
 
     let dir = TempDir::new("strict-manifest-checks");
@@ -997,10 +980,9 @@ mod hmr_integration {
     assert_eq!(hmr.component_generation(&blake3_path).unwrap(), blake3_gen);
 
     hmr.dispose();
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn wasm_sig_unchanged_rewrite_skips_and_changed_sig_reloads() {
+  crate::common::mt_test!(wasm_sig_unchanged_rewrite_skips_and_changed_sig_reloads, async {
     use cordis_integrity::MlDsa65Keypair;
     use cordis_package_wasm::{encode_wasm_envelope, sign_wasm_artifact};
 
@@ -1049,13 +1031,12 @@ mod hmr_integration {
 
     watcher.dispose();
     hmr.dispose();
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn watch_dir_skips_ignored_build_and_vcs_directories() {
+  crate::common::mt_test!(watch_dir_skips_ignored_build_and_vcs_directories, async {
     let dir = TempDir::new("watch-dir-ignores");
-    std::fs::create_dir_all(dir.path().join("target/debug")).unwrap();
-    std::fs::create_dir_all(dir.path().join(".git/objects")).unwrap();
+    dir.create_dir("target/debug");
+    dir.create_dir(".git/objects");
 
     let ctx = Context::new();
     let loader = test_loader();
@@ -1075,11 +1056,10 @@ mod hmr_integration {
 
     watcher.dispose();
     hmr.dispose();
-  }
+  });
 
   #[cfg(feature = "template")]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn watch_dir_reuses_primary_watcher_for_templates_without_skipped_or_ignored_dir_invalidation() {
+  crate::common::mt_test!(watch_dir_reuses_primary_watcher_for_templates_without_skipped_or_ignored_dir_invalidation, async {
     let dir = TempDir::new("watch-dir-template-reuse");
     let target_sub = dir.path().join("target/debug");
     std::fs::create_dir_all(&target_sub).unwrap();
@@ -1119,11 +1099,10 @@ mod hmr_integration {
 
     watcher.dispose();
     hmr.dispose();
-  }
+  });
 
   #[cfg(feature = "template")]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn template_hmr_coalesces_burst_edits_and_invalidates_deduplicated_child_realms() {
+  crate::common::mt_test!(template_hmr_coalesces_burst_edits_and_invalidates_deduplicated_child_realms, async {
     use cordis_core::EffectOutput;
     use cordis_template::{TEMPLATE_SERVICE_NAME, TemplateConfig, TemplateService};
 
@@ -1216,14 +1195,12 @@ mod hmr_integration {
 
     watcher.dispose();
     hmr.dispose();
-  }
+  });
 
   #[cfg(feature = "template")]
   #[tokio::test]
   async fn template_hmr_tracks_isolated_grouped_and_reloaded_services_via_registry() {
-    use cordis_cli::runtime::config::{EnvLoadOptions, WorkerConfig};
-    use cordis_cli::runtime::worker::NativeRuntime;
-    use cordis_logger::LoggerService;
+    use cordis_cli::runtime::config::WorkerConfig;
 
     let dir = TempDir::new("template-registry-hmr");
     let page = dir.path().join("page.cordis");
@@ -1246,15 +1223,9 @@ mod hmr_integration {
     )
     .unwrap();
 
-    let logger_svc = LoggerService::new();
-    let cfg = WorkerConfig {
-      path: cfg_path.to_string_lossy().into_owned(),
-      base_url: Some(dir.path().to_string_lossy().into_owned()),
-      watch: true,
-      env: EnvLoadOptions { no_env: true, ..Default::default() },
-      ..Default::default()
-    };
-    let rt = NativeRuntime::boot_with_env(&cfg, &logger_svc.logger("test"), None).await.expect("boot runtime");
+    let cfg =
+      WorkerConfig { path: cfg_path.to_string_lossy().into_owned(), base_url: Some(dir.path().to_string_lossy().into_owned()), watch: true, env: crate::common::no_env_opts(), ..Default::default() };
+    let rt = crate::common::try_boot_runtime_with_env(&cfg, None).await.expect("boot runtime");
 
     let initial_svcs = rt.template_services().active_services();
     assert_eq!(initial_svcs.len(), 2, "expected both isolated and grouped TemplateService instances in registry");
@@ -1331,9 +1302,7 @@ mod hmr_integration {
   #[cfg(feature = "template")]
   #[tokio::test]
   async fn template_hmr_allows_ancestor_build_and_out_dirs_while_ignoring_inner_dist() {
-    use cordis_cli::runtime::config::{EnvLoadOptions, WorkerConfig};
-    use cordis_cli::runtime::worker::NativeRuntime;
-    use cordis_logger::LoggerService;
+    use cordis_cli::runtime::config::WorkerConfig;
 
     let base = TempDir::new("ancestor-ignored");
     let project_dir = base.path().join("build/out/my-site");
@@ -1356,15 +1325,9 @@ mod hmr_integration {
     )
     .unwrap();
 
-    let logger_svc = LoggerService::new();
-    let cfg = WorkerConfig {
-      path: cfg_path.to_string_lossy().into_owned(),
-      base_url: Some(project_dir.to_string_lossy().into_owned()),
-      watch: false,
-      env: EnvLoadOptions { no_env: true, ..Default::default() },
-      ..Default::default()
-    };
-    let rt = NativeRuntime::boot_with_env(&cfg, &logger_svc.logger("test"), None).await.expect("boot runtime");
+    let cfg =
+      WorkerConfig { path: cfg_path.to_string_lossy().into_owned(), base_url: Some(project_dir.to_string_lossy().into_owned()), watch: false, env: crate::common::no_env_opts(), ..Default::default() };
+    let rt = crate::common::try_boot_runtime_with_env(&cfg, None).await.expect("boot runtime");
     let svc = rt.template_services().active_services().into_iter().next().expect("active template service");
     svc.register_template("pages/home.cordis", "<p>home1</p>").unwrap();
 
@@ -1404,10 +1367,8 @@ mod hmr_integration {
   #[cfg(feature = "template")]
   #[tokio::test]
   async fn native_runtime_ledger_out_collects_root_isolated_grouped_and_reloaded_template_ledgers() {
-    use cordis_cli::runtime::config::{EnvLoadOptions, WorkerConfig};
-    use cordis_cli::runtime::worker::NativeRuntime;
+    use cordis_cli::runtime::config::WorkerConfig;
     use cordis_integrity::IntegrityLedger;
-    use cordis_logger::LoggerService;
     use cordis_template::{TemplateConfig, TemplateService};
 
     let dir = TempDir::new("template-ledger-out");
@@ -1431,16 +1392,15 @@ mod hmr_integration {
     )
     .unwrap();
 
-    let logger_svc = LoggerService::new();
     let cfg = WorkerConfig {
       path: cfg_path.to_string_lossy().into_owned(),
       base_url: Some(dir.path().to_string_lossy().into_owned()),
       watch: false,
       ledger_out: Some(ledger_path.to_string_lossy().into_owned()),
-      env: EnvLoadOptions { no_env: true, ..Default::default() },
+      env: crate::common::no_env_opts(),
       ..Default::default()
     };
-    let rt = NativeRuntime::boot_with_env(&cfg, &logger_svc.logger("test"), None).await.expect("boot runtime");
+    let rt = crate::common::try_boot_runtime_with_env(&cfg, None).await.expect("boot runtime");
 
     // Provide an extra root TemplateService on rt.ctx() as well.
     let root_svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
@@ -1792,10 +1752,9 @@ mod cli_diagnostics_bridges_hmr {
   #[cfg(all(feature = "hmr", feature = "builder"))]
   use std::time::Duration;
 
+  use cordis_cli::WorkerConfig;
   use cordis_cli::runtime::diagnostics::{CheckStatus, build_dependency_graph_from_value, run_check_with_env, run_doctor_with_env};
   use cordis_cli::runtime::include::parse_yaml;
-  use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
-  use cordis_cli::{EnvLoadOptions, WorkerConfig};
   use cordis_package_wasm::{WasmPluginManifest, WasmResourceLimits, WasmRpcCallerContext, encode_postcard};
 
   use crate::common::{TempDir, build_static_plugin_wasm};
@@ -1831,7 +1790,7 @@ mod cli_diagnostics_bridges_hmr {
     use cordis_cli::runtime::diagnostics::run_doctor_with_env_overrides_and_target;
 
     let dir = TempDir::new("doctor-toolchains");
-    let env_opts = EnvLoadOptions { no_env: true, ..Default::default() };
+    let env_opts = crate::common::no_env_opts();
 
     // 1. No builds configured -> zero toolchain:* checks, no failures.
     let cfg_empty = dir.path().join("empty.yml");
@@ -1933,7 +1892,7 @@ mod cli_diagnostics_bridges_hmr {
     let cfg_path = cfg_dir.join("cordis.yml");
     std::fs::write(&cfg_path, "plugins: []\n").unwrap();
 
-    let env_opts = EnvLoadOptions { no_env: true, ..Default::default() };
+    let env_opts = crate::common::no_env_opts();
     let penv = BTreeMap::new();
     let ok_rep = run_check_with_env(&cfg_path, &["dist/plug.wasm".to_owned()], &env_opts, &penv);
     assert!(ok_rep.is_ok(), "relative --wasm should resolve against config dir: {:?}", ok_rep.diagnostics);
@@ -1946,7 +1905,7 @@ mod cli_diagnostics_bridges_hmr {
   #[test]
   fn diagnostics_skip_disabled_plugins_and_groups_while_rejecting_native() {
     let dir = TempDir::new("diag-disabled");
-    let env_opts = EnvLoadOptions { no_env: true, ..Default::default() };
+    let env_opts = crate::common::no_env_opts();
     let penv = BTreeMap::new();
 
     let active_wasm = dir.path().join("active.wasm");
@@ -2020,11 +1979,9 @@ mod cli_diagnostics_bridges_hmr {
     assert!(native_rep.diagnostics.iter().any(|d| d.kind == "plugin_policy" && d.path.as_deref() == Some("addon.node")));
   }
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn cli_wasm_manifest_name_first_partial_duplicate_unmatched_and_signed() {
-    let dir = TempDir::new("cli-wasm-manifests");
-    let cfg_path = dir.path().join("cordis.yml");
-    std::fs::write(&cfg_path, "[]\n").unwrap();
+  crate::common::mt_test!(cli_wasm_manifest_name_first_partial_duplicate_unmatched_and_signed, async {
+    let dir = crate::common::TestProject::new("cli-wasm-manifests").with_empty_config();
+    let cfg_path = dir.cfg_path().to_path_buf();
 
     let wasm_a = dir.path().join("alpha.wasm");
     let wasm_b = dir.path().join("beta.wasm");
@@ -2040,7 +1997,7 @@ mod cli_diagnostics_bridges_hmr {
     let mk_cfg = |plugins: Vec<String>, manifests: Vec<String>| WorkerConfig {
       base_url: Some(dir.path().to_string_lossy().into_owned()),
       path: cfg_path.to_string_lossy().into_owned(),
-      env: EnvLoadOptions { no_env: true, ..Default::default() },
+      env: crate::common::no_env_opts(),
       allow_unsigned_wasm: true,
       wasm_plugins: plugins,
       wasm_manifests: manifests,
@@ -2050,8 +2007,7 @@ mod cli_diagnostics_bridges_hmr {
 
     // 1. Reordered manifests match by name first (beta manifest -> beta.wasm, alpha manifest -> alpha.wasm).
     let cfg_reordered = mk_cfg(vec![wasm_a.to_string_lossy().into_owned(), wasm_b.to_string_lossy().into_owned()], vec![man_b.to_string_lossy().into_owned(), man_a.to_string_lossy().into_owned()]);
-    let svc = build_logger(&cfg_reordered).unwrap();
-    let rt = NativeRuntime::boot_with_env(&cfg_reordered, &svc.logger("cordis"), Some(&penv)).await.expect("reordered manifests should boot");
+    let rt = crate::common::boot_runtime_with_env(&cfg_reordered, &penv).await;
     let loaded = rt.include().wasm_plugins().all();
     assert_eq!(loaded.len(), 2);
     let by_name: BTreeMap<_, _> = loaded.iter().map(|p| (p.manifest.name.as_str(), &p.manifest.allowed_events)).collect();
@@ -2064,7 +2020,7 @@ mod cli_diagnostics_bridges_hmr {
     std::fs::write(&man_custom, r#"{"name":"custom-alpha","allowed_events":["ev:custom-alpha"]}"#).unwrap();
     let cfg_out_of_order =
       mk_cfg(vec![wasm_a.to_string_lossy().into_owned(), wasm_b.to_string_lossy().into_owned()], vec![man_b.to_string_lossy().into_owned(), man_custom.to_string_lossy().into_owned()]);
-    let rt_ooo = NativeRuntime::boot_with_env(&cfg_out_of_order, &svc.logger("cordis"), Some(&penv)).await.expect("out-of-order named + positional fallback manifests should boot");
+    let rt_ooo = crate::common::try_boot_runtime_with_env(&cfg_out_of_order, Some(&penv)).await.expect("out-of-order named + positional fallback manifests should boot");
     let loaded_ooo = rt_ooo.include().wasm_plugins().all();
     assert_eq!(loaded_ooo.len(), 2);
     let alpha_ooo = loaded_ooo.iter().find(|p| p.path.ends_with("alpha.wasm")).unwrap();
@@ -2077,7 +2033,7 @@ mod cli_diagnostics_bridges_hmr {
 
     // 2. Partial manifest matches only beta.wasm by name; alpha.wasm receives no manifest capabilities.
     let cfg_partial = mk_cfg(vec![wasm_a.to_string_lossy().into_owned(), wasm_b.to_string_lossy().into_owned()], vec![man_b.to_string_lossy().into_owned()]);
-    let rt_partial = NativeRuntime::boot_with_env(&cfg_partial, &svc.logger("cordis"), Some(&penv)).await.expect("partial manifest should boot");
+    let rt_partial = crate::common::try_boot_runtime_with_env(&cfg_partial, Some(&penv)).await.expect("partial manifest should boot");
     let loaded_p = rt_partial.include().wasm_plugins().all();
     assert_eq!(loaded_p.len(), 2);
     let alpha_p = loaded_p.iter().find(|p| p.path.ends_with("alpha.wasm")).unwrap();
@@ -2096,7 +2052,7 @@ mod cli_diagnostics_bridges_hmr {
       std::fs::write(&mp, json).unwrap();
       let mans = if expected == "duplicate" { vec![man_a.to_string_lossy().into_owned(), mp.to_string_lossy().into_owned()] } else { vec![mp.to_string_lossy().into_owned()] };
       let cfg = mk_cfg(plugins.into_iter().map(|p| p.to_string_lossy().into_owned()).collect(), mans);
-      let err = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.err().unwrap_or_else(|| panic!("{file} must fail"));
+      let err = crate::common::try_boot_runtime_with_env(&cfg, Some(&penv)).await.err().unwrap_or_else(|| panic!("{file} must fail"));
       assert!(err.to_string().contains(expected), "expected {expected} for {file}, got: {err}");
     }
 
@@ -2106,7 +2062,7 @@ mod cli_diagnostics_bridges_hmr {
     let wasm_a2 = sub.join("alpha.wasm");
     std::fs::write(&wasm_a2, &wasm_bytes).unwrap();
     let cfg_same_stem = mk_cfg(vec![wasm_a.to_string_lossy().into_owned(), wasm_a2.to_string_lossy().into_owned()], vec![man_a.to_string_lossy().into_owned()]);
-    let rt_same = NativeRuntime::boot_with_env(&cfg_same_stem, &svc.logger("cordis"), Some(&penv)).await.expect("same-stem plugins with one manifest should boot");
+    let rt_same = crate::common::try_boot_runtime_with_env(&cfg_same_stem, Some(&penv)).await.expect("same-stem plugins with one manifest should boot");
     let loaded_s = rt_same.include().wasm_plugins().all();
     let with_ev = loaded_s.iter().filter(|p| p.manifest.allowed_events.contains("ev:alpha")).count();
     assert_eq!(with_ev, 1, "manifest must be bound to at most one plugin");
@@ -2121,14 +2077,13 @@ mod cli_diagnostics_bridges_hmr {
     let man_signed_path = dir.path().join("alpha_signed.manifest.json");
     std::fs::write(&man_signed_path, serde_json::to_string(&signed_man).unwrap()).unwrap();
     let cfg_signed = mk_cfg(vec![wasm_a.to_string_lossy().into_owned()], vec![man_signed_path.to_string_lossy().into_owned()]);
-    let rt_signed = NativeRuntime::boot_with_env_and_trust_keys(&cfg_signed, &svc.logger("cordis"), Some(&penv), &[kp.public_key().clone()]).await.expect("signed manifest should boot");
+    let rt_signed = crate::common::try_boot_runtime_with_trust_keys(&cfg_signed, Some(&penv), &[kp.public_key().clone()]).await.expect("signed manifest should boot");
     assert!(rt_signed.include().wasm_plugins().all()[0].manifest.signature.is_some());
     rt_signed.shutdown().await;
-  }
+  });
 
   #[cfg(unix)]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn fs_bridge_remove_and_rename_preserve_leaf_symlinks_and_force_missing() {
+  crate::common::mt_test!(fs_bridge_remove_and_rename_preserve_leaf_symlinks_and_force_missing, async {
     use std::os::unix::fs::symlink;
 
     use cordis_cli::wasm_bridges::{WasmFsScope, fs_rpc_service};
@@ -2196,21 +2151,18 @@ mod cli_diagnostics_bridges_hmr {
     let esc_err = rpc.call_with_context(&plugin, "remove", encode_postcard(&FsRemoveRequest { path: "escape_dir/secret.txt".into(), recursive: false, force: true }).unwrap()).await;
     assert!(esc_err.is_err(), "escaping parent symlink must fail closed even with force=true");
     assert!(outside_secret.is_file(), "outside file must not be deleted");
-  }
+  });
 
   #[cfg(feature = "ssr")]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn ssr_bridge_enforces_global_caps_and_collect_head_caps() {
+  crate::common::mt_test!(ssr_bridge_enforces_global_caps_and_collect_head_caps, async {
     use cordis_cli::wasm_bridges::ssr::{MAX_COLLECTED_HEAD_BYTES, MAX_COLLECTED_HEAD_ELEMENTS, MAX_GLOBAL_HEAD_HOOKS, MAX_GLOBAL_SLOT_PROVIDERS};
-    use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
     use cordis_package_sdk::services::ssr::HeadElement as SsrHeadElement;
     use cordis_package_sdk::services::ssr::RegisterHeadHookRequest;
     use cordis_package_sdk::services::ssr::RegisterSlotProviderRequest;
     use cordis_package_sdk::services::ssr::SlotProviderSource;
     use cordis_package_wasm::{WasmPluginHandleSlot, WasmPluginLoader, WasmTrustPolicy};
 
-    let bridge = SsrBridge::new();
-    let svc = ssr_rpc_service(bridge.clone());
+    let (_bridge, svc) = crate::common::ssr_rpc_pair();
     let limits = WasmResourceLimits { max_head_hooks_per_plugin: MAX_GLOBAL_HEAD_HOOKS + 10, ..WasmResourceLimits::default() };
 
     // 1. Global head hook cap enforced across multiple owners.
@@ -2276,8 +2228,7 @@ mod cli_diagnostics_bridges_hmr {
     assert_eq!(f_many.settle().await, cordis_core::FiberSnapshot::Active);
     let handle_many = obs_many.latest_handle().unwrap();
 
-    let bridge_el = SsrBridge::new();
-    let svc_el = ssr_rpc_service(bridge_el.clone());
+    let (bridge_el, svc_el) = crate::common::ssr_rpc_pair();
     let slot_many = WasmPluginHandleSlot::new();
     slot_many.set(handle_many);
     let caller_many = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_plugin_handle(slot_many);
@@ -2309,8 +2260,7 @@ mod cli_diagnostics_bridges_hmr {
     assert_eq!(f_big.settle().await, cordis_core::FiberSnapshot::Active);
     let handle_big = obs_big.latest_handle().unwrap();
 
-    let bridge_bytes = SsrBridge::new();
-    let svc_bytes = ssr_rpc_service(bridge_bytes.clone());
+    let (bridge_bytes, svc_bytes) = crate::common::ssr_rpc_pair();
     let slot_big = WasmPluginHandleSlot::new();
     slot_big.set(handle_big);
     let hooks_needed = (MAX_COLLECTED_HEAD_BYTES / (32 * 1024)) + 2;
@@ -2320,7 +2270,7 @@ mod cli_diagnostics_bridges_hmr {
     }
     let collected_bytes = bridge_bytes.collect_head_elements("/", "Home").await;
     assert_eq!(collected_bytes.len(), MAX_COLLECTED_HEAD_BYTES / (32 * 1024), "must stop once MAX_COLLECTED_HEAD_BYTES is reached");
-  }
+  });
 
   #[cfg(feature = "ssr")]
   #[tokio::test]
@@ -2362,12 +2312,23 @@ mod cli_diagnostics_bridges_hmr {
         .unwrap(),
     )
     .unwrap();
+    // Oversized text payload (> max_rendered_slot_bytes = 10) is rejected at registration time.
+    let oversized_err = svc
+      .call_with_context(
+        &owner1,
+        "register_slot_provider",
+        encode_postcard(&RegisterSlotProviderRequest { priority: 5, slot_name: "banner".into(), source: SlotProviderSource::Text("hi<>&\"123456".into()) }).unwrap(),
+      )
+      .await
+      .expect_err("oversized slot text payload must be rejected");
+    assert!(oversized_err.contains("exceeds maximum allowed (10 bytes)"), "got: {oversized_err}");
+
     let s2: cordis_package_sdk::services::ssr::RegisterSlotProviderResponse = decode_postcard(
       &svc
         .call_with_context(
           &owner1,
           "register_slot_provider",
-          encode_postcard(&RegisterSlotProviderRequest { priority: 5, slot_name: "banner".into(), source: SlotProviderSource::Text("hi<>&\"123456".into()) }).unwrap(),
+          encode_postcard(&RegisterSlotProviderRequest { priority: 5, slot_name: "banner".into(), source: SlotProviderSource::Text("hi<>&\"1234".into()) }).unwrap(),
         )
         .await
         .unwrap(),
@@ -2388,7 +2349,7 @@ mod cli_diagnostics_bridges_hmr {
       .call_with_context(
         &owner2,
         "register_slot_provider",
-        encode_postcard(&RegisterSlotProviderRequest { priority: 1, slot_name: "utf8".into(), source: SlotProviderSource::Text("éééééé".into()) }).unwrap(),
+        encode_postcard(&RegisterSlotProviderRequest { priority: 1, slot_name: "utf8".into(), source: SlotProviderSource::Text("ééééé".into()) }).unwrap(),
       )
       .await
       .unwrap();
@@ -2439,8 +2400,7 @@ mod cli_diagnostics_bridges_hmr {
   }
 
   #[cfg(all(feature = "hmr", feature = "builder"))]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn hmr_watches_and_atomically_reloads_sidecar_manifest_with_rollback() {
+  crate::common::mt_test!(hmr_watches_and_atomically_reloads_sidecar_manifest_with_rollback, async {
     use cordis_cli::builder::hmr::{HmrConfig, ReloadErrorPhase, ReloadEvent, WasmHmr};
     use cordis_core::{Context, FiberOptions, FiberSnapshot};
     use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy};
@@ -2516,11 +2476,10 @@ mod cli_diagnostics_bridges_hmr {
     assert!(matches!(ev3, ReloadEvent::Failed { ref error, .. } if error.phase == ReloadErrorPhase::SettleRollback), "got: {ev3:?}");
     assert_eq!(hmr.manifest(&wasm_path).unwrap().name, "plug-v2", "manifest must roll back on settle failure");
     hmr.dispose();
-  }
+  });
 
   #[cfg(all(feature = "hmr", feature = "builder"))]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn dev_no_hmr_skips_hmr_server_and_rebuilds_cleanly() {
+  crate::common::mt_test!(dev_no_hmr_skips_hmr_server_and_rebuilds_cleanly, async {
     use cordis_cli::builder::run_dev_with_shutdown_and_cli_env;
     use cordis_cli::cli::DevOptions;
     use cordis_cli::runtime::config::BuildRunOptions;
@@ -2548,7 +2507,7 @@ mod cli_diagnostics_bridges_hmr {
     .unwrap();
 
     let hmr_port = crate::common::free_loopback_port();
-    let env_opts = EnvLoadOptions { no_env: true, ..Default::default() };
+    let env_opts = crate::common::no_env_opts();
     let dev_opts = DevOptions {
       config: WorkerConfig {
         base_url: Some(dir.path().to_string_lossy().into_owned()),
@@ -2615,10 +2574,9 @@ mod cli_diagnostics_bridges_hmr {
     let _ = tx.send(());
     let code = dev_task.await.unwrap().expect("dev should exit cleanly");
     assert_eq!(code, 0);
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn cli_wasm_manifest_applies_to_cordis_yml_plugins_and_rejects_unnamed() {
+  crate::common::mt_test!(cli_wasm_manifest_applies_to_cordis_yml_plugins_and_rejects_unnamed, async {
     let dir = TempDir::new("cli-wasm-manifest-yml");
     let wasm_a = dir.path().join("alpha.wasm");
     std::fs::write(&wasm_a, build_static_plugin_wasm(b"ok", b"ev")).unwrap();
@@ -2632,15 +2590,14 @@ mod cli_diagnostics_bridges_hmr {
     let cfg = WorkerConfig {
       base_url: Some(dir.path().to_string_lossy().into_owned()),
       path: cfg_path.to_string_lossy().into_owned(),
-      env: EnvLoadOptions { no_env: true, ..Default::default() },
+      env: crate::common::no_env_opts(),
       allow_unsigned_wasm: true,
       wasm_plugins: Vec::new(),
       wasm_manifests: vec![man_a.to_string_lossy().into_owned()],
       ..Default::default()
     };
     let penv = BTreeMap::new();
-    let svc = build_logger(&cfg).unwrap();
-    let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot with cordis.yml plugin and --wasm-manifest");
+    let rt = crate::common::boot_runtime_with_env(&cfg, &penv).await;
     let loaded = rt.include().wasm_plugins().all();
     assert_eq!(loaded.len(), 1);
     assert!(loaded[0].manifest.allowed_events.contains("ev:from-cli-manifest"), "manifest capabilities must apply to cordis.yml plugin by spec_id()");
@@ -2650,12 +2607,12 @@ mod cli_diagnostics_bridges_hmr {
     let unnamed = dir.path().join("unnamed.manifest.json");
     std::fs::write(&unnamed, r#"{"name":"","allowed_events":["ev:anon"]}"#).unwrap();
     let bad_cfg = WorkerConfig { wasm_manifests: vec![unnamed.to_string_lossy().into_owned()], ..cfg };
-    let err = match NativeRuntime::boot_with_env(&bad_cfg, &svc.logger("cordis"), Some(&penv)).await {
+    let err = match crate::common::try_boot_runtime_with_env(&bad_cfg, Some(&penv)).await {
       Ok(_) => panic!("unnamed --wasm-manifest without --wasm must fail closed"),
       Err(e) => e,
     };
     assert!(err.to_string().contains("unnamed"), "unexpected error: {err}");
-  }
+  });
 
   #[cfg(feature = "hmr")]
   #[tokio::test]
@@ -2698,8 +2655,6 @@ mod cli_diagnostics_bridges_hmr {
     #[cfg(feature = "template")]
     {
       use cordis_cli::WorkerConfig;
-      use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
-      use std::collections::BTreeMap;
 
       let dir = TempDir::new("tpl-cfg-limits");
       let boot_with = |yaml: &str| {
@@ -2714,20 +2669,19 @@ mod cli_diagnostics_bridges_hmr {
       let valid_cfg = boot_with(
         "- id: tpl\n  name: '@cordisjs/template'\n  config:\n    max_fuel: 1000\n    max_depth: 16\n    max_loop_iterations: 500\n    max_allocations: 2000\n    max_artifacts: 64\n    max_source_bytes: 8192\n    max_scoped_per_shard: 32\n",
       );
-      let log_svc = build_logger(&valid_cfg).unwrap();
-      let rt = NativeRuntime::boot_with_env(&valid_cfg, &log_svc.logger("cordis"), Some(&BTreeMap::new())).await.expect("valid 7-limit template config must boot");
+      let rt = crate::common::boot_runtime(&valid_cfg).await;
       rt.shutdown().await;
 
       // Every numeric limit must reject 0.
       for key in ["max_fuel", "max_depth", "max_loop_iterations", "max_allocations", "max_artifacts", "max_source_bytes", "max_scoped_per_shard"] {
         let bad_cfg = boot_with(&format!("- id: tpl\n  name: '@cordisjs/template'\n  config:\n    {key}: 0\n"));
-        let err = NativeRuntime::boot_with_env(&bad_cfg, &log_svc.logger("cordis"), Some(&BTreeMap::new())).await.err().unwrap_or_else(|| panic!("{key}=0 must be rejected"));
+        let err = crate::common::try_boot_runtime(&bad_cfg).await.err().unwrap_or_else(|| panic!("{key}=0 must be rejected"));
         assert!(err.to_string().contains(key) || err.to_string().contains(">= 1"), "unexpected error for {key}=0: {err}");
       }
 
       // Unknown keys must be rejected.
       let unk_cfg = boot_with("- id: tpl\n  name: '@cordisjs/template'\n  config:\n    unknown_knob: 1\n");
-      let err = NativeRuntime::boot_with_env(&unk_cfg, &log_svc.logger("cordis"), Some(&BTreeMap::new())).await.err().expect("unknown template config key must be rejected");
+      let err = crate::common::try_boot_runtime(&unk_cfg).await.err().expect("unknown template config key must be rejected");
       assert!(err.to_string().contains("unknown_knob") || err.to_string().contains("unknown field"), "unexpected unknown-key error: {err}");
     }
   }

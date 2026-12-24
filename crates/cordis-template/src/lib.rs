@@ -113,6 +113,7 @@ pub enum TemplateError {
   Cache(String),
   Integrity(IntegrityError),
   Codec(String),
+  Overloaded,
 }
 impl TemplateError {
   pub fn parse(m: impl Into<String>, span: SourceSpan) -> Self {
@@ -129,6 +130,7 @@ impl TemplateError {
       Self::Render(_) => "template render error",
       Self::Integrity(_) => "template integrity error",
       Self::Codec(_) => "template codec error",
+      Self::Overloaded => "TEMPLATE_OVERLOADED",
     }
   }
 }
@@ -141,6 +143,7 @@ impl fmt::Display for TemplateError {
       Self::Cache(m) => write!(f, "template cache error: {m}"),
       Self::Integrity(e) => write!(f, "template integrity error: {e}"),
       Self::Codec(m) => write!(f, "template codec error: {m}"),
+      Self::Overloaded => f.write_str("TEMPLATE_OVERLOADED"),
     }
   }
 }
@@ -3689,10 +3692,10 @@ pub struct TemplateService {
   compiler: TemplateCompiler,
   limits: VmLimits,
   render_options: RenderOptions,
-  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  render_permits: Arc<tokio::sync::Semaphore>,
-  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  max_concurrent_renders: usize,
   render_permit_timeout: std::time::Duration,
+  #[cfg(not(target_arch = "wasm32"))]
+  render_permits: Arc<tokio::sync::Semaphore>,
 }
 impl Default for TemplateService {
   fn default() -> Self {
@@ -3710,6 +3713,7 @@ impl TemplateService {
     cache.resolved.set_max_scoped(cfg.max_scoped_per_shard);
     cache.compiler = compiler;
     let resolved = Arc::clone(&cache.resolved);
+    let max_concurrent_renders = cfg.max_concurrent_renders.max(1);
     Self {
       cache: Arc::new(RwLock::new(cache)),
       resolved,
@@ -3717,10 +3721,24 @@ impl TemplateService {
       compiler,
       limits: cfg.limits,
       render_options: cfg.render_options,
-      #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-      render_permits: Arc::new(tokio::sync::Semaphore::new(cfg.max_concurrent_renders.max(1))),
-      #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+      max_concurrent_renders,
       render_permit_timeout: cfg.render_permit_timeout,
+      #[cfg(not(target_arch = "wasm32"))]
+      render_permits: Arc::new(tokio::sync::Semaphore::new(max_concurrent_renders)),
+    }
+  }
+  pub fn max_concurrent_renders(&self) -> usize {
+    self.max_concurrent_renders
+  }
+  pub fn render_permit_timeout(&self) -> std::time::Duration {
+    self.render_permit_timeout
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub async fn acquire_render_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, TemplateError> {
+    if self.render_permit_timeout.is_zero() {
+      Arc::clone(&self.render_permits).try_acquire_owned().map_err(|_| TemplateError::Overloaded)
+    } else {
+      tokio::time::timeout(self.render_permit_timeout, Arc::clone(&self.render_permits).acquire_owned()).await.ok().and_then(Result::ok).ok_or(TemplateError::Overloaded)
     }
   }
   pub fn cache(&self) -> Arc<RwLock<TemplateCache>> {
@@ -3974,7 +3992,7 @@ mod server_impl {
   use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
   use std::task::{Context, Poll};
   use std::time::Duration;
-  use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+  use tokio::sync::OwnedSemaphorePermit;
 
   const TEMPLATE_RENDER_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -4018,15 +4036,6 @@ mod server_impl {
     }
   }
 
-  async fn acquire_render_permit(permits: &Arc<Semaphore>, timeout: Duration) -> Result<OwnedSemaphorePermit, ServerError> {
-    let overloaded = || HttpError::new(503, Some("Service Unavailable")).with_code("TEMPLATE_OVERLOADED").with_header("retry-after", "1").into();
-    if timeout.is_zero() {
-      Arc::clone(permits).try_acquire_owned().map_err(|_| overloaded())
-    } else {
-      tokio::time::timeout(timeout, Arc::clone(permits).acquire_owned()).await.ok().and_then(Result::ok).ok_or_else(overloaded)
-    }
-  }
-
   async fn render_mounted<T: Send + 'static>(
     t: Scoped<TemplateService>, resolved: Arc<(PathBuf, Option<PathBuf>)>, permit: OwnedSemaphorePermit, cancel: &Arc<AtomicBool>,
     render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
@@ -4061,7 +4070,7 @@ mod server_impl {
     let h: HttpMiddleware = Arc::new(move |req, res, _| {
       let (t, resolved, f) = (templates.clone(), Arc::clone(&resolved), Arc::clone(&pfn));
       Box::pin(async move {
-        let permit = acquire_render_permit(&t.render_permits, t.render_permit_timeout).await?;
+        let permit = t.acquire_render_permit().await.map_err(|err| HttpError::new(503, Some("Service Unavailable")).with_code(err.redacted_message()).with_header("retry-after", "1"))?;
         let props = f(&req);
         let cancel = Arc::new(AtomicBool::new(false));
         let mut guard = CancelOnDrop::new(Arc::clone(&cancel));

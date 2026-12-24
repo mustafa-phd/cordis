@@ -2578,15 +2578,19 @@ mod middleware_and_security {
       let val = "a".repeat(val_len);
       (0..count).fold(TestRequest::get("/ok"), |req, i| req.header(format!("x-h{i:02}"), val.clone()))
     };
+    let req_base = || TestRequest::get("/ok").header("Host", "127.0.0.1").header("Connection", "close");
 
-    // 1. Small budget (512 bytes): 200 within budget, 431 on single or combined oversized headers
-    let (ctx_s, srv_s) = start_with(|c| c.max_header_bytes = 512).await;
+    // 1. Small budget (256 bytes): exact byte boundary (256 -> 200, 257 -> 431) and combined headers > budget -> 431
+    // Accounting: k.len() + v.len() + 4 per header; base headers = (4+9+4) + (10+5+4) = 36 bytes.
+    let (ctx_s, srv_s) = start_with(|c| c.max_header_bytes = 256).await;
     ok_route(&srv_s, &ctx_s, "/ok");
-    let ok = send(&srv_s, build_req(1, 128)).await;
-    assert_eq!((ok.status, ok.text().as_str()), (200, "ok"));
-    for (n, len) in [(1, 600), (6, 100)] {
+    let at_limit = send(&srv_s, req_base().header("X-Pad", "a".repeat(211))).await; // 36 + (5 + 211 + 4) = 256
+    assert_eq!((at_limit.status, at_limit.text().as_str()), (200, "ok"));
+    let over_one = send(&srv_s, req_base().header("X-Pad", "a".repeat(212))).await; // 36 + (5 + 212 + 4) = 257
+    assert_eq!((over_one.status, over_one.status_text.as_str(), over_one.text().as_str()), (431, "Request Header Fields Too Large", "Request Header Fields Too Large"));
+    for (n, len) in [(1, 300), (4, 70)] {
       let r = send(&srv_s, build_req(n, len)).await;
-      assert_eq!((r.status, r.text().as_str()), (431, "Request Header Fields Too Large"), "n={n} len={len}");
+      assert_eq!((r.status, r.status_text.as_str(), r.text().as_str()), (431, "Request Header Fields Too Large", "Request Header Fields Too Large"), "n={n} len={len}");
     }
     dispose(&ctx_s).await;
 
@@ -2596,7 +2600,7 @@ mod middleware_and_security {
     let ok_d = send(&srv_d, build_req(2, 4_096)).await;
     assert_eq!((ok_d.status, ok_d.text().as_str()), (200, "ok"));
     let over_d = send(&srv_d, build_req(4, 4_500)).await;
-    assert_eq!((over_d.status, over_d.text().as_str()), (431, "Request Header Fields Too Large"));
+    assert_eq!((over_d.status, over_d.status_text.as_str(), over_d.text().as_str()), (431, "Request Header Fields Too Large", "Request Header Fields Too Large"));
     dispose(&ctx_d).await;
 
     // 3. Scaled budget above 65,535 bytes (96 KiB): >64 KiB headers succeed via ntex set_max_buf_size scaling, >96 KiB returns 431
@@ -2605,8 +2609,15 @@ mod middleware_and_security {
     let over_64k = send(&srv_l, build_req(10, 7_200)).await;
     assert_eq!((over_64k.status, over_64k.text().as_str()), (200, "ok"));
     let over_96k = send(&srv_l, build_req(14, 7_100)).await;
-    assert_eq!((over_96k.status, over_96k.text().as_str()), (431, "Request Header Fields Too Large"));
+    assert_eq!((over_96k.status, over_96k.status_text.as_str(), over_96k.text().as_str()), (431, "Request Header Fields Too Large", "Request Header Fields Too Large"));
     dispose(&ctx_l).await;
+
+    // 4. Disabled (max_header_bytes == 0): headers larger than default 16 KiB succeed
+    let (ctx_z, srv_z) = start_with(|c| c.max_header_bytes = 0).await;
+    ok_route(&srv_z, &ctx_z, "/ok");
+    let ok_z = send(&srv_z, build_req(5, 4_000)).await;
+    assert_eq!((ok_z.status, ok_z.text().as_str()), (200, "ok"));
+    dispose(&ctx_z).await;
   }
 
   #[tokio::test]

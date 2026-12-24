@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-server = ["dep:cordis-server", "cordis-server?/ssr", "dep:tokio"]
+server = ["dep:cordis-server", "cordis-server?/ssr"]
 
 [dependencies]
 arc-swap.workspace = true
@@ -25,10 +25,10 @@ serde_json = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-fs = { path = "../cordis-fs" }
 cordis-server = { path = "../cordis-server", default-features = false, optional = true }
-tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "test-util", "time"] }
 url = { workspace = true }
 
 [lints]

@@ -1,4 +1,5 @@
 #[cfg(not(target_arch = "wasm32"))]
+#[macro_use]
 mod common;
 
 mod core;

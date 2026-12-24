@@ -8,113 +8,111 @@ mod streaming_and_lifecycle {
     use futures_util::{FutureExt, StreamExt};
     use tokio::io::AsyncWriteExt;
 
-    use crate::common::{http_default, read_http_request_head, spawn_raw_server, tls_cache_read_guard};
+    use crate::common::{http_default, read_http_request_head, spawn_raw_server};
 
-    #[tokio::test]
-    async fn repeated_http_requests_with_shared_signal_leave_zero_listeners() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let retry_hits = Arc::new(AtomicUsize::new(0));
-      let retry_hits_server = Arc::clone(&retry_hits);
+    tls_test! {
+      async fn repeated_http_requests_with_shared_signal_leave_zero_listeners() {
+        let retry_hits = Arc::new(AtomicUsize::new(0));
+        let retry_hits_server = Arc::clone(&retry_hits);
 
-      let server = spawn_raw_server(move |mut sock| {
-        let retry_hits_conn = Arc::clone(&retry_hits_server);
-        async move {
-          while let Some(req) = read_http_request_head(&mut sock).await {
-            let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
-            match path {
-              "/ok" => {
-                let _ = sock.write_all(&crate::common::http_ok_typed("text/plain", b"ok", true)).await;
-              }
-              "/retry" if retry_hits_conn.fetch_add(1, Ordering::SeqCst) < 2 => {
-                let _ = sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nretry").await;
-              }
-              "/retry" => {
-                let _ = crate::common::write_http_ok(&mut sock, b"recovered", true).await;
-              }
-              "/stream" => {
-                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\npart1\r\n5\r\npart2\r\n0\r\n\r\n").await;
-                return;
-              }
-              _ => {
-                let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                return;
+        let server = spawn_raw_server(move |mut sock| {
+          let retry_hits_conn = Arc::clone(&retry_hits_server);
+          async move {
+            while let Some(req) = read_http_request_head(&mut sock).await {
+              let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+              match path {
+                "/ok" => {
+                  let _ = sock.write_all(&crate::common::http_ok_typed("text/plain", b"ok", true)).await;
+                }
+                "/retry" if retry_hits_conn.fetch_add(1, Ordering::SeqCst) < 2 => {
+                  let _ = sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nretry").await;
+                }
+                "/retry" => {
+                  let _ = crate::common::write_http_ok(&mut sock, b"recovered", true).await;
+                }
+                "/stream" => {
+                  let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\npart1\r\n5\r\npart2\r\n0\r\n\r\n").await;
+                  return;
+                }
+                _ => {
+                  let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                  return;
+                }
               }
             }
           }
-        }
-      })
-      .await;
+        })
+        .await;
 
-      let (_ctx, http) = http_default();
-      let shared_sig = AbortController::new().signal();
+        let (_ctx, http) = http_default();
+        let shared_sig = AbortController::new().signal();
 
-      // Repeated requests without & with config.timeout leave 0 lingering listeners.
-      for timeout in [None, Some(5_000)] {
-        for _ in 0..20 {
-          let mut cfg = RequestConfig::new().signal(shared_sig.clone());
-          if let Some(ms) = timeout {
-            cfg = cfg.timeout(ms);
+        // Repeated requests without & with config.timeout leave 0 lingering listeners.
+        for timeout in [None, Some(5_000)] {
+          for _ in 0..20 {
+            let mut cfg = RequestConfig::new().signal(shared_sig.clone());
+            if let Some(ms) = timeout {
+              cfg = cfg.timeout(ms);
+            }
+            assert_eq!(http.request(&server.url_for("/ok"), cfg).await.unwrap().text().await.unwrap(), "ok");
+            assert_eq!(shared_sig.listener_count(), 0);
           }
-          assert_eq!(http.request(&server.url_for("/ok"), cfg).await.unwrap().text().await.unwrap(), "ok");
-          assert_eq!(shared_sig.listener_count(), 0);
         }
+
+        // Retried requests (503 -> 503 -> 200) with config.timeout leave 0 lingering listeners.
+        let retry_cfg = RetryConfig { max_retries: Some(3), delay: Some(1), max_delay: Some(5), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() };
+        let retry_resp = http.request(&server.url_for("/retry"), RequestConfig::new().signal(shared_sig.clone()).timeout(5_000).retry(retry_cfg)).await.unwrap();
+        assert_eq!((retry_resp.text().await.unwrap().as_str(), retry_hits.load(Ordering::SeqCst), shared_sig.listener_count()), ("recovered", 3, 0));
+
+        // Streaming body does not attach a synthetic abort listener and leaves 0 listeners after EOF or early cancel().
+        let stream_resp = http.request(&server.url_for("/stream"), RequestConfig::new().signal(shared_sig.clone()).timeout(5_000)).await.unwrap();
+        assert_eq!(shared_sig.listener_count(), 0);
+        assert_eq!((stream_resp.text().await.unwrap().as_str(), shared_sig.listener_count()), ("part1part2", 0));
+
+        let dropped_resp = http.request(&server.url_for("/stream"), RequestConfig::new().signal(shared_sig.clone()).timeout(5_000)).await.unwrap();
+        assert_eq!(shared_sig.listener_count(), 0);
+        dropped_resp.cancel();
+        assert_eq!(shared_sig.listener_count(), 0);
       }
 
-      // Retried requests (503 -> 503 -> 200) with config.timeout leave 0 lingering listeners.
-      let retry_cfg = RetryConfig { max_retries: Some(3), delay: Some(1), max_delay: Some(5), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() };
-      let retry_resp = http.request(&server.url_for("/retry"), RequestConfig::new().signal(shared_sig.clone()).timeout(5_000).retry(retry_cfg)).await.unwrap();
-      assert_eq!((retry_resp.text().await.unwrap().as_str(), retry_hits.load(Ordering::SeqCst), shared_sig.listener_count()), ("recovered", 3, 0));
+      async fn aborting_caller_signal_cancels_active_streaming_body_promptly() {
+        let server = spawn_raw_server(|mut sock| async move {
+          let Some(_req) = read_http_request_head(&mut sock).await else {
+            return;
+          };
+          // Send headers + first chunk, then stall indefinitely so abort must interrupt promptly.
+          let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\nchunk-1\r\n").await;
+          let _ = sock.flush().await;
+          std::future::pending::<()>().await;
+        })
+        .await;
 
-      // Streaming body does not attach a synthetic abort listener and leaves 0 listeners after EOF or early cancel().
-      let stream_resp = http.request(&server.url_for("/stream"), RequestConfig::new().signal(shared_sig.clone()).timeout(5_000)).await.unwrap();
-      assert_eq!(shared_sig.listener_count(), 0);
-      assert_eq!((stream_resp.text().await.unwrap().as_str(), shared_sig.listener_count()), ("part1part2", 0));
+        let (_ctx, http) = http_default();
 
-      let dropped_resp = http.request(&server.url_for("/stream"), RequestConfig::new().signal(shared_sig.clone()).timeout(5_000)).await.unwrap();
-      assert_eq!(shared_sig.listener_count(), 0);
-      dropped_resp.cancel();
-      assert_eq!(shared_sig.listener_count(), 0);
-    }
+        for timeout in [None, Some(10_000)] {
+          let ctrl = AbortController::new();
+          let sig = ctrl.signal();
 
-    #[tokio::test]
-    async fn aborting_caller_signal_cancels_active_streaming_body_promptly() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let server = spawn_raw_server(|mut sock| async move {
-        let Some(_req) = read_http_request_head(&mut sock).await else {
-          return;
-        };
-        // Send headers + first chunk, then stall indefinitely so abort must interrupt promptly.
-        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\nchunk-1\r\n").await;
-        let _ = sock.flush().await;
-        std::future::pending::<()>().await;
-      })
-      .await;
+          let resp =
+            http.request(&server.url_for("/sse"), RequestConfig { signal: Some(sig.clone()), config: HttpConfig { timeout, ..HttpConfig::default() }, ..RequestConfig::default() }).await.unwrap();
 
-      let (_ctx, http) = http_default();
+          assert_eq!(sig.listener_count(), 0);
 
-      for timeout in [None, Some(10_000)] {
-        let ctrl = AbortController::new();
-        let sig = ctrl.signal();
+          let mut stream = resp.stream();
+          let first = stream.next().await.unwrap().unwrap();
+          assert_eq!(&first[..], b"chunk-1");
 
-        let resp =
-          http.request(&server.url_for("/sse"), RequestConfig { signal: Some(sig.clone()), config: HttpConfig { timeout, ..HttpConfig::default() }, ..RequestConfig::default() }).await.unwrap();
+          let mut next_fut = stream.next();
+          assert!((&mut next_fut).now_or_never().is_none(), "second chunk should be pending before abort");
 
-        assert_eq!(sig.listener_count(), 0);
+          ctrl.abort_with_reason("stream-cancelled");
+          let second = tokio::time::timeout(Duration::from_secs(5), next_fut).await.expect("streaming abort should cancel promptly");
 
-        let mut stream = resp.stream();
-        let first = stream.next().await.unwrap().unwrap();
-        assert_eq!(&first[..], b"chunk-1");
-
-        let mut next_fut = stream.next();
-        assert!((&mut next_fut).now_or_never().is_none(), "second chunk should be pending before abort");
-
-        ctrl.abort_with_reason("stream-cancelled");
-        let second = tokio::time::timeout(Duration::from_secs(5), next_fut).await.expect("streaming abort should cancel promptly");
-
-        let err = second.expect("stream should yield abort error").expect_err("second chunk must fail with abort");
-        assert_eq!(err.code(), Some(HttpErrorCode::Aborted));
-        drop(stream);
-        assert_eq!(sig.listener_count(), 0);
+          let err = second.expect("stream should yield abort error").expect_err("second chunk must fail with abort");
+          assert_eq!(err.code(), Some(HttpErrorCode::Aborted));
+          drop(stream);
+          assert_eq!(sig.listener_count(), 0);
+        }
       }
     }
   }
@@ -129,184 +127,182 @@ mod streaming_and_lifecycle {
     use tokio::io::AsyncWriteExt;
     use tokio::sync::Notify;
 
-    use crate::common::{http_client, http_with_base, read_http_request_head, spawn_raw_server, tls_cache_read_guard};
+    use crate::common::{http_client, http_with_base, read_http_request_head, spawn_raw_server};
 
-    #[tokio::test]
-    async fn inline_buffered_fast_path_handles_empty_small_boundary_timeout_abort_and_limits() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let abort_ready = Arc::new(Notify::new());
-      let abort_ready_srv = Arc::clone(&abort_ready);
+    tls_test! {
+      async fn inline_buffered_fast_path_handles_empty_small_boundary_timeout_abort_and_limits() {
+        let abort_ready = Arc::new(Notify::new());
+        let abort_ready_srv = Arc::clone(&abort_ready);
 
-      let server = spawn_raw_server(move |mut sock| {
-        let abort_ready_c = Arc::clone(&abort_ready_srv);
-        async move {
-          while let Some(req) = read_http_request_head(&mut sock).await {
-            let mut parts = req.lines().next().unwrap_or("").split_whitespace();
-            let (method, path) = (parts.next().unwrap_or("GET"), parts.next().unwrap_or("/"));
-            match (method, path) {
-              ("GET", "/empty-204") => {
-                let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n").await;
-              }
-              ("GET", "/empty-cl0") => {
-                let _ = crate::common::write_http_ok(&mut sock, b"", true).await;
-              }
-              ("HEAD", "/head") => {
-                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nConnection: keep-alive\r\n\r\n").await;
-              }
-              ("GET", "/small-json") => {
-                let _ = sock.write_all(&crate::common::http_ok_typed("application/json", br#"{"ok":true,"n":42}"#, true)).await;
-              }
-              ("GET", "/exact-64k") => {
-                let body = vec![b'a'; 64 * 1024];
-                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", body.len());
-                let _ = (sock.write_all(head.as_bytes()).await, sock.write_all(&body[..16 * 1024]).await, sock.flush().await, sock.write_all(&body[16 * 1024..]).await);
-              }
-              ("GET", "/large-96k") => {
-                let _ = sock.write_all(&crate::common::http_ok_typed("application/octet-stream", &vec![b'z'; 96 * 1024], true)).await;
-              }
-              ("GET", "/stall-bounded" | "/stall-bounded-abort") => {
-                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello").await;
-                let _ = sock.flush().await;
-                if path == "/stall-bounded-abort" {
-                  abort_ready_c.notify_one();
+        let server = spawn_raw_server(move |mut sock| {
+          let abort_ready_c = Arc::clone(&abort_ready_srv);
+          async move {
+            while let Some(req) = read_http_request_head(&mut sock).await {
+              let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+              let (method, path) = (parts.next().unwrap_or("GET"), parts.next().unwrap_or("/"));
+              match (method, path) {
+                ("GET", "/empty-204") => {
+                  let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n").await;
                 }
-                std::future::pending::<()>().await;
+                ("GET", "/empty-cl0") => {
+                  let _ = crate::common::write_http_ok(&mut sock, b"", true).await;
+                }
+                ("HEAD", "/head") => {
+                  let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nConnection: keep-alive\r\n\r\n").await;
+                }
+                ("GET", "/small-json") => {
+                  let _ = sock.write_all(&crate::common::http_ok_typed("application/json", br#"{"ok":true,"n":42}"#, true)).await;
+                }
+                ("GET", "/exact-64k") => {
+                  let body = vec![b'a'; 64 * 1024];
+                  let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", body.len());
+                  let _ = (sock.write_all(head.as_bytes()).await, sock.write_all(&body[..16 * 1024]).await, sock.flush().await, sock.write_all(&body[16 * 1024..]).await);
+                }
+                ("GET", "/large-96k") => {
+                  let _ = sock.write_all(&crate::common::http_ok_typed("application/octet-stream", &vec![b'z'; 96 * 1024], true)).await;
+                }
+                ("GET", "/stall-bounded" | "/stall-bounded-abort") => {
+                  let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello").await;
+                  let _ = sock.flush().await;
+                  if path == "/stall-bounded-abort" {
+                    abort_ready_c.notify_one();
+                  }
+                  std::future::pending::<()>().await;
+                }
+                ("GET", "/sse-small") => {
+                  let _ = sock.write_all(&crate::common::http_ok_typed("text/event-stream", b"event: ping\ndata: hi\n\n", false)).await;
+                  return;
+                }
+                _ => {
+                  let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+                }
               }
-              ("GET", "/sse-small") => {
-                let _ = sock.write_all(&crate::common::http_ok_typed("text/event-stream", b"event: ping\ndata: hi\n\n", false)).await;
-                return;
-              }
-              _ => {
-                let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
-              }
+              let _ = sock.flush().await;
             }
-            let _ = sock.flush().await;
           }
+        })
+        .await;
+
+        let (_ctx, http) = http_with_base(server.url());
+        for (method, path, expected_status) in [("GET", "/empty-204", 204), ("GET", "/empty-cl0", 200), ("HEAD", "/head", 200)] {
+          let resp = http.request(path, RequestConfig::new().method(method)).await.unwrap();
+          assert_eq!((resp.status, resp.bytes().await.unwrap().is_empty()), (expected_status, true));
         }
-      })
-      .await;
 
-      let (_ctx, http) = http_with_base(server.url());
-      for (method, path, expected_status) in [("GET", "/empty-204", 204), ("GET", "/empty-cl0", 200), ("HEAD", "/head", 200)] {
-        let resp = http.request(path, RequestConfig::new().method(method)).await.unwrap();
-        assert_eq!((resp.status, resp.bytes().await.unwrap().is_empty()), (expected_status, true));
-      }
+        let rjson: serde_json::Value = http.request("/small-json", RequestConfig::new()).await.unwrap().json().await.unwrap();
+        assert_eq!((&rjson["ok"], &rjson["n"]), (&serde_json::json!(true), &serde_json::json!(42)));
 
-      let rjson: serde_json::Value = http.request("/small-json", RequestConfig::new()).await.unwrap().json().await.unwrap();
-      assert_eq!((&rjson["ok"], &rjson["n"]), (&serde_json::json!(true), &serde_json::json!(42)));
+        for (path, expected_len) in [("/exact-64k", 64 * 1024), ("/large-96k", 96 * 1024)] {
+          assert_eq!(http.request(path, RequestConfig::new()).await.unwrap().bytes().await.unwrap().len(), expected_len);
+        }
+        let err_limit = http.request("/exact-64k", RequestConfig::new().max_body_bytes(1024)).await.unwrap().bytes().await.unwrap_err();
+        assert_eq!(err_limit.code(), Some(HttpErrorCode::DecodeError));
 
-      for (path, expected_len) in [("/exact-64k", 64 * 1024), ("/large-96k", 96 * 1024)] {
-        assert_eq!(http.request(path, RequestConfig::new()).await.unwrap().bytes().await.unwrap().len(), expected_len);
-      }
-      let err_limit = http.request("/exact-64k", RequestConfig::new().max_body_bytes(1024)).await.unwrap().bytes().await.unwrap_err();
-      assert_eq!(err_limit.code(), Some(HttpErrorCode::DecodeError));
+        let err_timeout = tokio::time::timeout(Duration::from_secs(5), async {
+          let r = http.request("/stall-bounded", RequestConfig::new().body_timeout(80)).await.unwrap();
+          assert_eq!(r.status, 200);
+          r.text().await.unwrap_err()
+        })
+        .await
+        .expect("body_timeout should fire promptly");
+        assert_eq!((err_timeout.code(), err_timeout.timeout_ms()), (Some(HttpErrorCode::Timeout), Some(80)));
 
-      let err_timeout = tokio::time::timeout(Duration::from_secs(5), async {
-        let r = http.request("/stall-bounded", RequestConfig::new().body_timeout(80)).await.unwrap();
-        assert_eq!(r.status, 200);
-        r.text().await.unwrap_err()
-      })
-      .await
-      .expect("body_timeout should fire promptly");
-      assert_eq!((err_timeout.code(), err_timeout.timeout_ms()), (Some(HttpErrorCode::Timeout), Some(80)));
-
-      let ctrl = AbortController::new();
-      let ctrl_bg = ctrl.clone();
-      let aborter = tokio::spawn(async move {
-        abort_ready.notified().await;
-        ctrl_bg.abort_with_reason("inline-body-abort");
-      });
-      let err_abort = match http.request("/stall-bounded-abort", RequestConfig::new().signal(ctrl.signal())).await {
-        Ok(resp) => resp.text().await.unwrap_err(),
-        Err(err) => err,
-      };
-      aborter.await.unwrap();
-      assert_eq!(err_abort.code(), Some(HttpErrorCode::Aborted));
-      assert!(err_abort.to_string().contains("inline-body-abort"));
-
-      let sse_text = http.request("/sse-small", RequestConfig::new()).await.unwrap().text().await.unwrap();
-      assert!(sse_text.contains("event: ping") && sse_text.contains("data: hi"));
-    }
-
-    #[tokio::test]
-    async fn http_request_fast_path_without_and_with_external_fetch_listeners() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let server = spawn_raw_server(|mut sock| async move {
-        let Some(req) = read_http_request_head(&mut sock).await else {
-          return;
+        let ctrl = AbortController::new();
+        let ctrl_bg = ctrl.clone();
+        let aborter = tokio::spawn(async move {
+          abort_ready.notified().await;
+          ctrl_bg.abort_with_reason("inline-body-abort");
+        });
+        let err_abort = match http.request("/stall-bounded-abort", RequestConfig::new().signal(ctrl.signal())).await {
+          Ok(resp) => resp.text().await.unwrap_err(),
+          Err(err) => err,
         };
-        let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
-        let has_default_hdr = req.lines().any(|l| l.eq_ignore_ascii_case("x-client-default: preserved"));
-        let has_hook_hdr = req.lines().any(|l| l.eq_ignore_ascii_case("x-hook-injected: yes"));
+        aborter.await.unwrap();
+        assert_eq!(err_abort.code(), Some(HttpErrorCode::Aborted));
+        assert!(err_abort.to_string().contains("inline-body-abort"));
 
-        match path {
-          "/echo" => {
-            let body = format!("default={has_default_hdr},hook={has_hook_hdr}");
-            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
-            let _ = sock.write_all(resp.as_bytes()).await;
+        let sse_text = http.request("/sse-small", RequestConfig::new()).await.unwrap().text().await.unwrap();
+        assert!(sse_text.contains("event: ping") && sse_text.contains("data: hi"));
+      }
+
+      async fn http_request_fast_path_without_and_with_external_fetch_listeners() {
+        let server = spawn_raw_server(|mut sock| async move {
+          let Some(req) = read_http_request_head(&mut sock).await else {
+            return;
+          };
+          let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+          let has_default_hdr = req.lines().any(|l| l.eq_ignore_ascii_case("x-client-default: preserved"));
+          let has_hook_hdr = req.lines().any(|l| l.eq_ignore_ascii_case("x-hook-injected: yes"));
+
+          match path {
+            "/echo" => {
+              let body = format!("default={has_default_hdr},hook={has_hook_hdr}");
+              let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+              let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            "/redir" => {
+              let _ = sock.write_all(b"HTTP/1.1 302 Found\r\nLocation: /echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            }
+            _ => {
+              let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+            }
           }
-          "/redir" => {
-            let _ = sock.write_all(b"HTTP/1.1 302 Found\r\nLocation: /echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-          }
-          _ => {
-            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
-          }
-        }
-      })
-      .await;
+        })
+        .await;
 
-      let (ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), headers: HeaderPatch::new().set("X-Client-Default", "preserved"), ..HttpConfig::default() });
+        let (ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), headers: HeaderPatch::new().set("X-Client-Default", "preserved"), ..HttpConfig::default() });
 
-      // 1. Without external http/fetch listeners: fast path preserves default headers and skips hook wrapper
-      let body = http.get("/echo").send().await.unwrap().text().await.unwrap();
-      assert_eq!(body, "default=true,hook=false");
+        // 1. Without external http/fetch listeners: fast path preserves default headers and skips hook wrapper
+        let body = crate::common::get_text(&http, "/echo").await;
+        assert_eq!(body, "default=true,hook=false");
 
-      // 2. Without external listeners: RedirectMode::Follow with max_redirects == 0 errors on redirect
-      let err = http.request("/redir", RequestConfig::new().redirect(RedirectMode::Follow).max_redirects(0)).await.unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::RedirectError));
+        // 2. Without external listeners: RedirectMode::Follow with max_redirects == 0 errors on redirect
+        let err = http.request("/redir", RequestConfig::new().redirect(RedirectMode::Follow).max_redirects(0)).await.unwrap_err();
+        assert_eq!(err.code(), Some(HttpErrorCode::RedirectError));
 
-      // 3. Without external listeners: RedirectMode::Follow succeeds when hops allowed
-      let redirected = http.get("/redir").send().await.unwrap().text().await.unwrap();
-      assert_eq!(redirected, "default=true,hook=false");
+        // 3. Without external listeners: RedirectMode::Follow succeeds when hops allowed
+        let redirected = crate::common::get_text(&http, "/redir").await;
+        assert_eq!(redirected, "default=true,hook=false");
 
-      // 4. Built-in data: URL handler still works when no external listeners are registered
-      let data_text = http.get("data:text/plain,fast-path-data").send().await.unwrap().text().await.unwrap();
-      assert_eq!(data_text, "fast-path-data");
+        // 4. Built-in data: URL handler still works when no external listeners are registered
+        let data_text = crate::common::get_text(&http, "data:text/plain,fast-path-data").await;
+        assert_eq!(data_text, "fast-path-data");
 
-      // 5. Attaching an external http/fetch listener engages full cascade semantics
-      let hook_calls = Arc::new(AtomicUsize::new(0));
-      let hook_calls_inner = Arc::clone(&hook_calls);
-      let guard = ctx
-        .events()
-        .on_cascade_async::<HttpFetchEvent, _>(
-          move |payload, next| {
-            let calls = Arc::clone(&hook_calls_inner);
-            Box::pin(async move {
-              calls.fetch_add(1, Ordering::SeqCst);
-              if payload.url.path() == "/short-circuit" {
-                return Ok(Ok(HttpResponse::new(200, "OK", b"from-hook".as_slice()).with_header("content-type", "text/plain")));
-              }
-              payload.init.lock().unwrap().headers.set("X-Hook-Injected", "yes");
-              next().await
-            })
-          },
-          EventOptions::default(),
-        )
-        .unwrap();
+        // 5. Attaching an external http/fetch listener engages full cascade semantics
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls_inner = Arc::clone(&hook_calls);
+        let guard = ctx
+          .events()
+          .on_cascade_async::<HttpFetchEvent, _>(
+            move |payload, next| {
+              let calls = Arc::clone(&hook_calls_inner);
+              Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if payload.url.path() == "/short-circuit" {
+                  return Ok(Ok(HttpResponse::new(200, "OK", b"from-hook".as_slice()).with_header("content-type", "text/plain")));
+                }
+                payload.init.lock().unwrap().headers.set("X-Hook-Injected", "yes");
+                next().await
+              })
+            },
+            EventOptions::default(),
+          )
+          .unwrap();
 
-      let body_with_hook = http.get("/echo").send().await.unwrap().text().await.unwrap();
-      assert_eq!(body_with_hook, "default=true,hook=true");
-      assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        let body_with_hook = crate::common::get_text(&http, "/echo").await;
+        assert_eq!(body_with_hook, "default=true,hook=true");
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
 
-      let short_circuited = http.get("/short-circuit").send().await.unwrap().text().await.unwrap();
-      assert_eq!(short_circuited, "from-hook");
-      assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+        let short_circuited = crate::common::get_text(&http, "/short-circuit").await;
+        assert_eq!(short_circuited, "from-hook");
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
 
-      // 6. Disposing the external listener returns to the zero-hook fast path
-      guard.dispose().await.unwrap();
-      let body_after_dispose = http.get("/echo").send().await.unwrap().text().await.unwrap();
-      assert_eq!(body_after_dispose, "default=true,hook=false");
-      assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+        // 6. Disposing the external listener returns to the zero-hook fast path
+        guard.dispose().await.unwrap();
+        let body_after_dispose = crate::common::get_text(&http, "/echo").await;
+        assert_eq!(body_after_dispose, "default=true,hook=false");
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+      }
     }
   }
 
@@ -320,263 +316,257 @@ mod streaming_and_lifecycle {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::{Notify, oneshot};
 
-    use crate::common::{http_client, http_default, read_http_request_head, spawn_raw_server, tls_cache_read_guard};
+    #[cfg(feature = "compression")]
+    use crate::common::tls_cache_read_guard;
+    use crate::common::{http_client, http_default, read_http_request_head, spawn_raw_server};
 
     fn request_path(head: &str) -> &str {
       head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/")
     }
 
-    #[tokio::test]
-    async fn overall_timeout_enforced_across_redirect_hops_and_cancelled_on_guard_drop() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let hops_seen = Arc::new(AtomicUsize::new(0));
-      let hops_seen_srv = Arc::clone(&hops_seen);
-      let stall_hop3 = Arc::new(AtomicBool::new(true));
-      let stall_hop3_srv = Arc::clone(&stall_hop3);
+    tls_test! {
+      async fn overall_timeout_enforced_across_redirect_hops_and_cancelled_on_guard_drop() {
+        let hops_seen = Arc::new(AtomicUsize::new(0));
+        let hops_seen_srv = Arc::clone(&hops_seen);
+        let stall_hop3 = Arc::new(AtomicBool::new(true));
+        let stall_hop3_srv = Arc::clone(&stall_hop3);
 
-      let server = spawn_raw_server(move |mut sock| {
-        let hops = Arc::clone(&hops_seen_srv);
-        let stall = Arc::clone(&stall_hop3_srv);
-        async move {
-          let Some(head) = read_http_request_head(&mut sock).await else {
-            return;
-          };
-          match request_path(&head) {
-            "/hop1" => {
-              hops.fetch_add(1, Ordering::SeqCst);
-              let _ = sock.write_all(b"HTTP/1.1 302 Found\r\nLocation: /hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-            }
-            "/hop2" => {
-              hops.fetch_add(1, Ordering::SeqCst);
-              let _ = sock.write_all(b"HTTP/1.1 302 Found\r\nLocation: /hop3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-            }
-            "/hop3" => {
-              hops.fetch_add(1, Ordering::SeqCst);
-              if stall.load(Ordering::SeqCst) {
-                std::future::pending::<()>().await;
-              }
-              let _ = crate::common::write_http_ok(&mut sock, b"done", false).await;
-            }
-            "/fast-stream" => {
-              let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nhi\r\n0\r\n\r\n").await;
-            }
-            _ => {
-              let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-            }
-          }
-        }
-      })
-      .await;
-
-      let (_ctx, http) = http_default();
-
-      // 1. Redirect chain stalls on hop 3; overall deadline must fire across hops.
-      let err = tokio::time::timeout(Duration::from_secs(5), http.request(&server.url_for("/hop1"), RequestConfig::new().timeout(160))).await.expect("overall redirect timeout hung").unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
-      assert_eq!(err.timeout_ms(), Some(160));
-      assert!(hops_seen.load(Ordering::SeqCst) >= 2, "expected at least 2 hops before overall deadline expired");
-
-      // 2. When hop 3 responds without stalling, the full 3-hop chain succeeds.
-      stall_hop3.store(false, Ordering::SeqCst);
-      let ok_resp = http.request(&server.url_for("/hop1"), RequestConfig::new().timeout(1_500)).await.unwrap();
-      assert_eq!(ok_resp.text().await.unwrap(), "done");
-
-      // 3. Cancel cleanly drops the deadline stream without registering or aborting the caller signal.
-      let ctrl = AbortController::new();
-      let sig = ctrl.signal();
-      let resp = http.request(&server.url_for("/fast-stream"), RequestConfig::new().signal(sig.clone()).timeout(80)).await.unwrap();
-      assert_eq!(sig.listener_count(), 0);
-      resp.cancel();
-      assert_eq!(sig.listener_count(), 0);
-      tokio::task::yield_now().await;
-      assert!(!sig.is_aborted());
-    }
-
-    #[tokio::test]
-    async fn slow_drip_body_exceeding_overall_body_timeout_fails_promptly() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let chunk_read = Arc::new(Notify::new());
-      let chunk_read_srv = Arc::clone(&chunk_read);
-
-      let server = spawn_raw_server(move |mut sock| {
-        let chunk_read = Arc::clone(&chunk_read_srv);
-        async move {
-          let Some(_) = read_http_request_head(&mut sock).await else {
-            return;
-          };
-          let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
-          let _ = sock.flush().await;
-          // Send two chunks deterministically via Notify, then stall so body_timeout fires.
-          for i in 0..2u8 {
-            let payload = format!("c{i}");
-            let frame = format!("{:x}\r\n{payload}\r\n", payload.len());
-            if sock.write_all(frame.as_bytes()).await.is_err() {
+        let server = spawn_raw_server(move |mut sock| {
+          let hops = Arc::clone(&hops_seen_srv);
+          let stall = Arc::clone(&stall_hop3_srv);
+          async move {
+            let Some(head) = read_http_request_head(&mut sock).await else {
               return;
-            }
-            let _ = sock.flush().await;
-            if i == 0 {
-              chunk_read.notified().await;
-            }
-          }
-          std::future::pending::<()>().await;
-        }
-      })
-      .await;
-
-      let (_ctx, http) = http_default();
-
-      let (chunks_read, final_err) = tokio::time::timeout(Duration::from_secs(5), async {
-        let resp = http.request(&server.url_for("/drip"), RequestConfig::new().body_timeout(150)).await.unwrap();
-        let mut st = resp.stream();
-        let mut chunks_read = 0usize;
-        let mut final_err = None;
-        while let Some(item) = st.next().await {
-          match item {
-            Ok(_) => {
-              chunks_read += 1;
-              if chunks_read == 1 {
-                chunk_read.notify_one();
+            };
+            match request_path(&head) {
+              "/hop1" => {
+                hops.fetch_add(1, Ordering::SeqCst);
+                let _ = sock.write_all(b"HTTP/1.1 302 Found\r\nLocation: /hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+              }
+              "/hop2" => {
+                hops.fetch_add(1, Ordering::SeqCst);
+                let _ = sock.write_all(b"HTTP/1.1 302 Found\r\nLocation: /hop3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+              }
+              "/hop3" => {
+                hops.fetch_add(1, Ordering::SeqCst);
+                if stall.load(Ordering::SeqCst) {
+                  std::future::pending::<()>().await;
+                }
+                let _ = crate::common::write_http_ok(&mut sock, b"done", false).await;
+              }
+              "/fast-stream" => {
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nhi\r\n0\r\n\r\n").await;
+              }
+              _ => {
+                let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
               }
             }
-            Err(e) => {
-              final_err = Some(e);
-              break;
-            }
           }
-        }
-        (chunks_read, final_err)
-      })
-      .await
-      .expect("slow-drip body timeout hung");
-      let err = final_err.expect("slow-drip stream should time out");
-      assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
-      assert_eq!(err.timeout_ms(), Some(150));
-      assert!((1..12).contains(&chunks_read), "expected partial chunks before timeout, got {chunks_read}");
-    }
+        })
+        .await;
 
-    #[tokio::test]
-    async fn dropping_streaming_response_without_body_timeout_closes_upstream_promptly() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let (eof_tx, eof_rx) = oneshot::channel::<()>();
-      let eof_tx = Arc::new(tokio::sync::Mutex::new(Some(eof_tx)));
+        let (_ctx, http) = http_default();
 
-      let server = spawn_raw_server(move |mut sock| {
-        let eof_tx = Arc::clone(&eof_tx);
-        async move {
-          let Some(_) = read_http_request_head(&mut sock).await else {
-            return;
-          };
-          let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
-          let _ = sock.flush().await;
-          // Hold connection open without sending any body chunks and wait for client-side disconnect/EOF.
-          let mut buf = [0u8; 64];
-          loop {
-            match sock.read(&mut buf).await {
-              Ok(0) | Err(_) => {
-                if let Some(tx) = eof_tx.lock().await.take() {
-                  let _ = tx.send(());
+        // 1. Redirect chain stalls on hop 3; overall deadline must fire across hops.
+        let err = tokio::time::timeout(Duration::from_secs(5), http.request(&server.url_for("/hop1"), RequestConfig::new().timeout(160))).await.expect("overall redirect timeout hung").unwrap_err();
+        assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
+        assert_eq!(err.timeout_ms(), Some(160));
+        assert!(hops_seen.load(Ordering::SeqCst) >= 2, "expected at least 2 hops before overall deadline expired");
+
+        // 2. When hop 3 responds without stalling, the full 3-hop chain succeeds.
+        stall_hop3.store(false, Ordering::SeqCst);
+        let ok_resp = http.request(&server.url_for("/hop1"), RequestConfig::new().timeout(1_500)).await.unwrap();
+        assert_eq!(ok_resp.text().await.unwrap(), "done");
+
+        // 3. Cancel cleanly drops the deadline stream without registering or aborting the caller signal.
+        let ctrl = AbortController::new();
+        let sig = ctrl.signal();
+        let resp = http.request(&server.url_for("/fast-stream"), RequestConfig::new().signal(sig.clone()).timeout(80)).await.unwrap();
+        assert_eq!(sig.listener_count(), 0);
+        resp.cancel();
+        assert_eq!(sig.listener_count(), 0);
+        tokio::task::yield_now().await;
+        assert!(!sig.is_aborted());
+      }
+
+      async fn slow_drip_body_exceeding_overall_body_timeout_fails_promptly() {
+        let chunk_read = Arc::new(Notify::new());
+        let chunk_read_srv = Arc::clone(&chunk_read);
+
+        let server = spawn_raw_server(move |mut sock| {
+          let chunk_read = Arc::clone(&chunk_read_srv);
+          async move {
+            let Some(_) = read_http_request_head(&mut sock).await else {
+              return;
+            };
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
+            let _ = sock.flush().await;
+            // Send two chunks deterministically via Notify, then stall so body_timeout fires.
+            for i in 0..2u8 {
+              let payload = format!("c{i}");
+              let frame = format!("{:x}\r\n{payload}\r\n", payload.len());
+              if sock.write_all(frame.as_bytes()).await.is_err() {
+                return;
+              }
+              let _ = sock.flush().await;
+              if i == 0 {
+                chunk_read.notified().await;
+              }
+            }
+            std::future::pending::<()>().await;
+          }
+        })
+        .await;
+
+        let (_ctx, http) = http_default();
+
+        let (chunks_read, final_err) = tokio::time::timeout(Duration::from_secs(5), async {
+          let resp = http.request(&server.url_for("/drip"), RequestConfig::new().body_timeout(150)).await.unwrap();
+          let mut st = resp.stream();
+          let mut chunks_read = 0usize;
+          let mut final_err = None;
+          while let Some(item) = st.next().await {
+            match item {
+              Ok(_) => {
+                chunks_read += 1;
+                if chunks_read == 1 {
+                  chunk_read.notify_one();
                 }
+              }
+              Err(e) => {
+                final_err = Some(e);
                 break;
               }
-              Ok(_) => {}
             }
           }
-        }
-      })
-      .await;
+          (chunks_read, final_err)
+        })
+        .await
+        .expect("slow-drip body timeout hung");
+        let err = final_err.expect("slow-drip stream should time out");
+        assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
+        assert_eq!(err.timeout_ms(), Some(150));
+        assert!((1..12).contains(&chunks_read), "expected partial chunks before timeout, got {chunks_read}");
+      }
 
-      let (_ctx, http) = http_default();
+      async fn dropping_streaming_response_without_body_timeout_closes_upstream_promptly() {
+        let (eof_tx, eof_rx) = oneshot::channel::<()>();
+        let eof_tx = Arc::new(tokio::sync::Mutex::new(Some(eof_tx)));
 
-      let resp = http.request(&server.url_for("/hold"), RequestConfig::new()).await.unwrap();
-      assert_eq!(resp.status, 200);
-      drop(resp);
-
-      tokio::time::timeout(Duration::from_secs(5), eof_rx).await.expect("upstream socket did not observe EOF within 5s after dropping HttpResponse").expect("eof channel dropped");
-    }
-
-    #[tokio::test]
-    async fn retry_after_clamped_to_max_delay_and_edge_cases() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let attempts = Arc::new(AtomicUsize::new(0));
-      let attempts_srv = Arc::clone(&attempts);
-
-      let server = spawn_raw_server(move |mut sock| {
-        let cnt = Arc::clone(&attempts_srv);
-        async move {
-          let Some(head) = read_http_request_head(&mut sock).await else {
-            return;
-          };
-          let path = request_path(&head);
-          let n = cnt.fetch_add(1, Ordering::SeqCst);
-          let resp = if n.is_multiple_of(2) {
-            let ra = match path {
-              "/huge-secs" => "86400",
-              "/u64-max" => "18446744073709551615",
-              "/far-future" => "Wed, 21 Oct 2099 07:28:00 GMT",
-              "/zero" => "0",
-              "/past-date" => "Wed, 21 Oct 2015 07:28:00 GMT",
-              _ => "86400",
+        let server = spawn_raw_server(move |mut sock| {
+          let eof_tx = Arc::clone(&eof_tx);
+          async move {
+            let Some(_) = read_http_request_head(&mut sock).await else {
+              return;
             };
-            format!("HTTP/1.1 503 Service Unavailable\r\nRetry-After: {ra}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-          } else {
-            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_owned()
-          };
-          let _ = sock.write_all(resp.as_bytes()).await;
-        }
-      })
-      .await;
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
+            let _ = sock.flush().await;
+            // Hold connection open without sending any body chunks and wait for client-side disconnect/EOF.
+            let mut buf = [0u8; 64];
+            loop {
+              match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                  if let Some(tx) = eof_tx.lock().await.take() {
+                    let _ = tx.send(());
+                  }
+                  break;
+                }
+                Ok(_) => {}
+              }
+            }
+          }
+        })
+        .await;
 
-      let (_ctx, http) = http_client(HttpConfig {
-        timeout: Some(500),
-        allow_loopback: Some(true),
-        retry: Some(RetryConfig { max_retries: Some(1), delay: Some(10), max_delay: Some(60), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() }),
-        ..HttpConfig::default()
-      });
+        let (_ctx, http) = http_default();
 
-      for path in ["/huge-secs", "/u64-max", "/far-future", "/zero", "/past-date"] {
-        let resp = tokio::time::timeout(Duration::from_secs(5), http.get(server.url_for(path)).send()).await.expect("retry request hung past timeout").expect("clamped retry should succeed");
+        let resp = http.request(&server.url_for("/hold"), RequestConfig::new()).await.unwrap();
         assert_eq!(resp.status, 200);
+        drop(resp);
+
+        tokio::time::timeout(Duration::from_secs(5), eof_rx).await.expect("upstream socket did not observe EOF within 5s after dropping HttpResponse").expect("eof channel dropped");
+      }
+
+      async fn retry_after_clamped_to_max_delay_and_edge_cases() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+
+        let server = spawn_raw_server(move |mut sock| {
+          let cnt = Arc::clone(&attempts_srv);
+          async move {
+            let Some(head) = read_http_request_head(&mut sock).await else {
+              return;
+            };
+            let path = request_path(&head);
+            let n = cnt.fetch_add(1, Ordering::SeqCst);
+            let resp = if n.is_multiple_of(2) {
+              let ra = match path {
+                "/huge-secs" => "86400",
+                "/u64-max" => "18446744073709551615",
+                "/far-future" => "Wed, 21 Oct 2099 07:28:00 GMT",
+                "/zero" => "0",
+                "/past-date" => "Wed, 21 Oct 2015 07:28:00 GMT",
+                _ => "86400",
+              };
+              format!("HTTP/1.1 503 Service Unavailable\r\nRetry-After: {ra}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            } else {
+              "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_owned()
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+          }
+        })
+        .await;
+
+        let (_ctx, http) = http_client(HttpConfig {
+          timeout: Some(500),
+          allow_loopback: Some(true),
+          retry: Some(RetryConfig { max_retries: Some(1), delay: Some(10), max_delay: Some(60), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() }),
+          ..HttpConfig::default()
+        });
+
+        for path in ["/huge-secs", "/u64-max", "/far-future", "/zero", "/past-date"] {
+          let resp = tokio::time::timeout(Duration::from_secs(5), http.get(server.url_for(path)).send()).await.expect("retry request hung past timeout").expect("clamped retry should succeed");
+          assert_eq!(resp.status, 200);
+          assert_eq!(resp.text().await.unwrap(), "ok");
+        }
+
+        // Edge case: max_delay = 0 clamps Retry-After cleanly to Duration::ZERO.
+        let zero_max_http = http.extend(HttpConfig {
+          retry: Some(RetryConfig { max_retries: Some(1), delay: Some(0), max_delay: Some(0), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() }),
+          ..HttpConfig::default()
+        });
+        let resp = tokio::time::timeout(Duration::from_secs(5), zero_max_http.get(server.url_for("/huge-secs")).send()).await.expect("zero max_delay retry hung").unwrap();
         assert_eq!(resp.text().await.unwrap(), "ok");
       }
 
-      // Edge case: max_delay = 0 clamps Retry-After cleanly to Duration::ZERO.
-      let zero_max_http = http.extend(HttpConfig {
-        retry: Some(RetryConfig { max_retries: Some(1), delay: Some(0), max_delay: Some(0), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() }),
-        ..HttpConfig::default()
-      });
-      let resp = tokio::time::timeout(Duration::from_secs(5), zero_max_http.get(server.url_for("/huge-secs")).send()).await.expect("zero max_delay retry hung").unwrap();
-      assert_eq!(resp.text().await.unwrap(), "ok");
-    }
+      async fn overall_timeout_enforced_across_retry_loop_and_backoff_sleep() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
 
-    #[tokio::test]
-    async fn overall_timeout_enforced_across_retry_loop_and_backoff_sleep() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let attempts = Arc::new(AtomicUsize::new(0));
-      let attempts_srv = Arc::clone(&attempts);
+        let server = spawn_raw_server(move |mut sock| {
+          let cnt = Arc::clone(&attempts_srv);
+          async move {
+            let Some(_) = read_http_request_head(&mut sock).await else {
+              return;
+            };
+            cnt.fetch_add(1, Ordering::SeqCst);
+            let _ = sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 86400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+          }
+        })
+        .await;
 
-      let server = spawn_raw_server(move |mut sock| {
-        let cnt = Arc::clone(&attempts_srv);
-        async move {
-          let Some(_) = read_http_request_head(&mut sock).await else {
-            return;
-          };
-          cnt.fetch_add(1, Ordering::SeqCst);
-          let _ = sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 86400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-        }
-      })
-      .await;
+        let (_ctx, http) = http_client(HttpConfig {
+          timeout: Some(150),
+          allow_loopback: Some(true),
+          retry: Some(RetryConfig { max_retries: Some(3), delay: Some(120), max_delay: Some(2_000), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() }),
+          ..HttpConfig::default()
+        });
 
-      let (_ctx, http) = http_client(HttpConfig {
-        timeout: Some(150),
-        allow_loopback: Some(true),
-        retry: Some(RetryConfig { max_retries: Some(3), delay: Some(120), max_delay: Some(2_000), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() }),
-        ..HttpConfig::default()
-      });
-
-      let err = tokio::time::timeout(Duration::from_secs(5), http.get(server.url_for("/always-503")).send()).await.expect("overall retry deadline hung").unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
-      assert_eq!(err.timeout_ms(), Some(150));
-      assert_eq!(attempts.load(Ordering::SeqCst), 1, "should time out during first clamped 2000ms retry sleep before attempt 2");
+        let err = tokio::time::timeout(Duration::from_secs(5), http.get(server.url_for("/always-503")).send()).await.expect("overall retry deadline hung").unwrap_err();
+        assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
+        assert_eq!(err.timeout_ms(), Some(150));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "should time out during first clamped 2000ms retry sleep before attempt 2");
+      }
     }
 
     #[cfg(feature = "compression")]
@@ -679,255 +669,251 @@ mod streaming_and_lifecycle {
     use tokio::io::AsyncWriteExt;
     use tokio::sync::Notify;
 
-    use crate::common::{http_client, http_default, read_http_request_head, spawn_http_server, spawn_raw_server, tls_cache_read_guard};
+    #[cfg(feature = "compression")]
+    use crate::common::tls_cache_read_guard;
+    use crate::common::{http_client, http_default, read_http_request_head, spawn_http_server, spawn_raw_server};
 
-    #[tokio::test]
-    async fn deterministic_config_decode_and_redirect_errors_perform_zero_retries() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let server_hits = Arc::new(AtomicUsize::new(0));
-      let hits_clone = Arc::clone(&server_hits);
-      let server = spawn_http_server(move |req| {
-        let hits = Arc::clone(&hits_clone);
-        async move {
-          hits.fetch_add(1, Ordering::SeqCst);
-          match req.path.as_str() {
-            "/redirect-creds" => (302, vec![("Location".into(), "http://redir_user:redir_pass@example.com:8080/next".into())], Vec::new()),
-            "/redirect-invalid" => (302, vec![("Location".into(), "http://bad_user:bad_pass@bad host:99999/next".into())], Vec::new()),
-            _ => (200, vec![("Content-Type".into(), "application/json".into())], b"{not-valid-json".to_vec()),
-          }
-        }
-      })
-      .await;
-
-      let (ctx, http) = http_default();
-      let retry_cfg = RetryConfig { max_retries: Some(3), delay: Some(10), backoff_factor: Some(1.0), max_delay: Some(50), jitter: None, status_codes: None, methods: None };
-      let fetch_attempts = Arc::new(AtomicUsize::new(0));
-      let attempts_clone = Arc::clone(&fetch_attempts);
-      let _hook = ctx
-        .events()
-        .on_cascade_async::<HttpFetchEvent, _>(
-          move |_payload, next| {
-            let attempts = Arc::clone(&attempts_clone);
-            Box::pin(async move {
-              attempts.fetch_add(1, Ordering::SeqCst);
-              next().await
-            })
-          },
-          cordis_core::EventOptions::default(),
-        )
-        .unwrap();
-
-      // 1-3: request-level deterministic errors (invalid method, RedirectMode::Error, invalid Location)
-      let req_cases = [
-        ("/ok", RequestConfig::default().method("BAD METHOD").retry(retry_cfg.clone()), HttpErrorCode::ConfigError, None, &[][..], None),
-        (
-          "/redirect-creds",
-          RequestConfig { redirect: RedirectMode::Error, ..RequestConfig::default().retry(retry_cfg.clone()) },
-          HttpErrorCode::RedirectError,
-          Some(1),
-          &["redir_user", "redir_pass"][..],
-          Some("http://example.com:8080/next"),
-        ),
-        ("/redirect-invalid", RequestConfig::default().retry(retry_cfg.clone()), HttpErrorCode::RedirectError, Some(1), &["bad_user", "bad_pass"][..], Some("http://bad host:99999/next")),
-      ];
-      for (path, cfg, expected_code, expected_hits, forbidden, required) in req_cases {
-        fetch_attempts.store(0, Ordering::SeqCst);
-        server_hits.store(0, Ordering::SeqCst);
-        let err = http.request(&server.url_for(path), cfg).await.unwrap_err();
-        assert_eq!((err.code(), fetch_attempts.load(Ordering::SeqCst)), (Some(expected_code), 1));
-        if let Some(hits) = expected_hits {
-          assert_eq!(server_hits.load(Ordering::SeqCst), hits);
-        }
-        let msg = err.to_string();
-        for s in forbidden {
-          assert!(!msg.contains(s), "leaked secret {s} in {msg}");
-        }
-        if let Some(req_sub) = required {
-          assert!(msg.contains(req_sub), "expected {req_sub} in {msg}");
-        }
-      }
-
-      // 4-5: decode-level deterministic errors (invalid JSON, unknown custom responseType)
-      for (rt, expected_code) in [(ResponseType::Json, HttpErrorCode::DecodeError), (ResponseType::Custom("unknown_decoder".into()), HttpErrorCode::ConfigError)] {
-        fetch_attempts.store(0, Ordering::SeqCst);
-        server_hits.store(0, Ordering::SeqCst);
-        let err = http.get(server.url_for("/bad-json")).response_type(rt).retry(retry_cfg.clone()).send_decoded().await.unwrap_err();
-        assert_eq!((err.code(), fetch_attempts.load(Ordering::SeqCst), server_hits.load(Ordering::SeqCst)), (Some(expected_code), 1, 1));
-        assert!(!err.to_string().is_empty());
-      }
-    }
-
-    #[tokio::test]
-    async fn credential_redaction_in_response_urls() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let server = spawn_http_server(|req| async move {
-        if req.path == "/empty" {
-          return (204, vec![], Vec::new());
-        }
-        (200, vec![("Content-Type".into(), "text/plain".into())], b"ok".to_vec())
-      })
-      .await;
-
-      let (_ctx, http) = http_default();
-
-      // Direct request HttpResponse.url must strip embedded URL credentials
-      let direct_url_with_creds = server.url().replace("http://", "http://alice:direct_secret@") + "/ok";
-      let resp = http.request(&direct_url_with_creds, RequestConfig::default()).await.unwrap();
-      assert_eq!(resp.status, 200);
-      assert!(!resp.url.contains("alice"));
-      assert!(!resp.url.contains("direct_secret"));
-      assert_eq!(resp.url, server.url_for("/ok"));
-    }
-
-    #[tokio::test]
-    async fn body_timeout_triggers_on_stalled_body_resets_on_chunks_and_can_be_disabled() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let (active_ok_first_sent, active_ok_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-      let (slow_once_headers_sent, slow_once_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-      let (a_sent_s, a_rel_s, s_sent_s, s_rel_s) = (Arc::clone(&active_ok_first_sent), Arc::clone(&active_ok_release), Arc::clone(&slow_once_headers_sent), Arc::clone(&slow_once_release));
-
-      let server = spawn_raw_server(move |mut sock| {
-        let (a_sent, a_rel, s_sent, s_rel) = (Arc::clone(&a_sent_s), Arc::clone(&a_rel_s), Arc::clone(&s_sent_s), Arc::clone(&s_rel_s));
-        async move {
-          let Some(req) = read_http_request_head(&mut sock).await else { return };
-          let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
-          let chunked_head = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-          match path {
-            "/stall-body" => {
-              let _ = (sock.write_all(chunked_head).await, sock.write_all(b"5\r\nhello\r\n").await, sock.flush().await);
-              std::future::pending::<()>().await;
-            }
-            "/active-chunks-timeout" => {
-              let _ = (sock.write_all(chunked_head).await, sock.write_all(b"1\r\na\r\n1\r\nb\r\n").await, sock.flush().await);
-              std::future::pending::<()>().await;
-            }
-            "/active-chunks-ok" => {
-              let _ = (sock.write_all(chunked_head).await, sock.write_all(b"1\r\na\r\n").await, sock.flush().await);
-              a_sent.notify_one();
-              a_rel.notified().await;
-              let _ = (sock.write_all(b"1\r\nb\r\n1\r\nc\r\n1\r\nd\r\n0\r\n\r\n").await, sock.flush().await);
-            }
-            "/slow-once" => {
-              let _ = (sock.write_all(chunked_head).await, sock.flush().await);
-              s_sent.notify_one();
-              s_rel.notified().await;
-              let _ = (sock.write_all(b"2\r\nok\r\n0\r\n\r\n").await, sock.flush().await);
-            }
-            _ => {
-              let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+    tls_test! {
+      async fn deterministic_config_decode_and_redirect_errors_perform_zero_retries() {
+        let server_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&server_hits);
+        let server = spawn_http_server(move |req| {
+          let hits = Arc::clone(&hits_clone);
+          async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            match req.path.as_str() {
+              "/redirect-creds" => (302, vec![("Location".into(), "http://redir_user:redir_pass@example.com:8080/next".into())], Vec::new()),
+              "/redirect-invalid" => (302, vec![("Location".into(), "http://bad_user:bad_pass@bad host:99999/next".into())], Vec::new()),
+              _ => (200, vec![("Content-Type".into(), "application/json".into())], b"{not-valid-json".to_vec()),
             }
           }
-        }
-      })
-      .await;
+        })
+        .await;
 
-      let (_ctx, http) = http_default();
-      // 1-4: stalled / active-timeout bodies fail with Timeout on text(), bytes(), and stream().
-      let err_text = tokio::time::timeout(Duration::from_secs(5), async {
-        let r = http.request(&server.url_for("/stall-body"), RequestConfig::new().body_timeout(80)).await.unwrap();
-        assert_eq!(r.status, 200);
-        r.text().await.unwrap_err()
-      })
-      .await
-      .expect("body_timeout should fire promptly");
-      let err_bytes = http.request(&server.url_for("/stall-body"), RequestConfig::new().body_timeout(80)).await.unwrap().bytes().await.unwrap_err();
-      let err_active = http.request(&server.url_for("/active-chunks-timeout"), RequestConfig::new().body_timeout(80)).await.unwrap().text().await.unwrap_err();
-      let mut s = http.request(&server.url_for("/stall-body"), RequestConfig::new().body_timeout(80)).await.unwrap().stream();
-      assert_eq!(s.next().await.unwrap().unwrap().as_ref(), b"hello");
-      let err_stream = s.next().await.unwrap().unwrap_err();
-      for err in [err_text, err_bytes, err_active, err_stream] {
-        assert_eq!((err.code(), err.timeout_ms()), (Some(HttpErrorCode::Timeout), Some(80)));
-      }
+        let (ctx, http) = http_default();
+        let retry_cfg = RetryConfig { max_retries: Some(3), delay: Some(10), backoff_factor: Some(1.0), max_delay: Some(50), jitter: None, status_codes: None, methods: None };
+        let fetch_attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_clone = Arc::clone(&fetch_attempts);
+        let _hook = ctx
+          .events()
+          .on_cascade_async::<HttpFetchEvent, _>(
+            move |_payload, next| {
+              let attempts = Arc::clone(&attempts_clone);
+              Box::pin(async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                next().await
+              })
+            },
+            cordis_core::EventOptions::default(),
+          )
+          .unwrap();
 
-      // Gated multi-chunk delivery within body_timeout succeeds.
-      let resp_ok = http.request(&server.url_for("/active-chunks-ok"), RequestConfig::new().body_timeout(1_000)).await.unwrap();
-      active_ok_first_sent.notified().await;
-      let text_task = tokio::spawn(async move { resp_ok.text().await });
-      active_ok_release.notify_one();
-      assert_eq!(text_task.await.unwrap().unwrap(), "abcd");
-
-      // 5: control timeout (40ms) fails while server is gated; Some(0) and None wait for release and succeed.
-      for (timeout_opt, expect_timeout) in [(Some(40), true), (Some(0), false), (None, false)] {
-        let cfg = timeout_opt.map_or_else(RequestConfig::new, |ms| RequestConfig::new().body_timeout(ms));
-        let resp = http.request(&server.url_for("/slow-once"), cfg).await.unwrap();
-        slow_once_headers_sent.notified().await;
-        let task = tokio::spawn(async move { resp.text().await });
-        if expect_timeout {
-          let err = tokio::time::timeout(Duration::from_secs(5), task).await.expect("control body_timeout must fire promptly").unwrap().unwrap_err();
-          assert_eq!((err.code(), err.timeout_ms()), (Some(HttpErrorCode::Timeout), timeout_opt));
-          slow_once_release.notify_one();
-        } else {
-          tokio::task::yield_now().await;
-          assert!(!task.is_finished(), "disabled body_timeout must wait for server body instead of failing early");
-          slow_once_release.notify_one();
-          assert_eq!(task.await.unwrap().unwrap(), "ok");
-        }
-      }
-    }
-
-    #[tokio::test]
-    async fn headers_timeout_and_connect_timeout_enforce_independently() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let slow_headers_received = Arc::new(Notify::new());
-      let slow_headers_release = Arc::new(Notify::new());
-      let slow_headers_received_srv = Arc::clone(&slow_headers_received);
-      let slow_headers_release_srv = Arc::clone(&slow_headers_release);
-
-      let server = spawn_raw_server(move |mut sock| {
-        let slow_headers_received = Arc::clone(&slow_headers_received_srv);
-        let slow_headers_release = Arc::clone(&slow_headers_release_srv);
-        async move {
-          let Some(req) = read_http_request_head(&mut sock).await else {
-            return;
-          };
-          let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
-          if path == "/slow-headers" {
-            slow_headers_received.notify_one();
-            slow_headers_release.notified().await;
-          } else if path == "/stall-headers" {
-            std::future::pending::<()>().await;
+        // 1-3: request-level deterministic errors (invalid method, RedirectMode::Error, invalid Location)
+        let req_cases = [
+          ("/ok", RequestConfig::default().method("BAD METHOD").retry(retry_cfg.clone()), HttpErrorCode::ConfigError, None, &[][..], None),
+          (
+            "/redirect-creds",
+            RequestConfig { redirect: RedirectMode::Error, ..RequestConfig::default().retry(retry_cfg.clone()) },
+            HttpErrorCode::RedirectError,
+            Some(1),
+            &["redir_user", "redir_pass"][..],
+            Some("http://example.com:8080/next"),
+          ),
+          ("/redirect-invalid", RequestConfig::default().retry(retry_cfg.clone()), HttpErrorCode::RedirectError, Some(1), &["bad_user", "bad_pass"][..], Some("http://bad host:99999/next")),
+        ];
+        for (path, cfg, expected_code, expected_hits, forbidden, required) in req_cases {
+          fetch_attempts.store(0, Ordering::SeqCst);
+          server_hits.store(0, Ordering::SeqCst);
+          let err = http.request(&server.url_for(path), cfg).await.unwrap_err();
+          assert_eq!((err.code(), fetch_attempts.load(Ordering::SeqCst)), (Some(expected_code), 1));
+          if let Some(hits) = expected_hits {
+            assert_eq!(server_hits.load(Ordering::SeqCst), hits);
           }
-          let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+          let msg = err.to_string();
+          for s in forbidden {
+            assert!(!msg.contains(s), "leaked secret {s} in {msg}");
+          }
+          if let Some(req_sub) = required {
+            assert!(msg.contains(req_sub), "expected {req_sub} in {msg}");
+          }
         }
-      })
-      .await;
 
-      let (_ctx, http) = http_default();
+        // 4-5: decode-level deterministic errors (invalid JSON, unknown custom responseType)
+        for (rt, expected_code) in [(ResponseType::Json, HttpErrorCode::DecodeError), (ResponseType::Custom("unknown_decoder".into()), HttpErrorCode::ConfigError)] {
+          fetch_attempts.store(0, Ordering::SeqCst);
+          server_hits.store(0, Ordering::SeqCst);
+          let err = http.get(server.url_for("/bad-json")).response_type(rt).retry(retry_cfg.clone()).send_decoded().await.unwrap_err();
+          assert_eq!((err.code(), fetch_attempts.load(Ordering::SeqCst), server_hits.load(Ordering::SeqCst)), (Some(expected_code), 1, 1));
+          assert!(!err.to_string().is_empty());
+        }
+      }
 
-      // 1. Stalled response headers trigger HttpErrorCode::Timeout within headers_timeout
-      let err = tokio::time::timeout(Duration::from_secs(5), http.request(&server.url_for("/stall-headers"), RequestConfig::new().connect_timeout(1000).headers_timeout(80)))
+      async fn credential_redaction_in_response_urls() {
+        let server = spawn_http_server(|req| async move {
+          if req.path == "/empty" {
+            return (204, vec![], Vec::new());
+          }
+          (200, vec![("Content-Type".into(), "text/plain".into())], b"ok".to_vec())
+        })
+        .await;
+
+        let (_ctx, http) = http_default();
+
+        // Direct request HttpResponse.url must strip embedded URL credentials
+        let direct_url_with_creds = server.url().replace("http://", "http://alice:direct_secret@") + "/ok";
+        let resp = http.request(&direct_url_with_creds, RequestConfig::default()).await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(!resp.url.contains("alice"));
+        assert!(!resp.url.contains("direct_secret"));
+        assert_eq!(resp.url, server.url_for("/ok"));
+      }
+
+      async fn body_timeout_triggers_on_stalled_body_resets_on_chunks_and_can_be_disabled() {
+        let (active_ok_first_sent, active_ok_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (slow_once_headers_sent, slow_once_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (a_sent_s, a_rel_s, s_sent_s, s_rel_s) = (Arc::clone(&active_ok_first_sent), Arc::clone(&active_ok_release), Arc::clone(&slow_once_headers_sent), Arc::clone(&slow_once_release));
+
+        let server = spawn_raw_server(move |mut sock| {
+          let (a_sent, a_rel, s_sent, s_rel) = (Arc::clone(&a_sent_s), Arc::clone(&a_rel_s), Arc::clone(&s_sent_s), Arc::clone(&s_rel_s));
+          async move {
+            let Some(req) = read_http_request_head(&mut sock).await else { return };
+            let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+            let chunked_head = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            match path {
+              "/stall-body" => {
+                let _ = (sock.write_all(chunked_head).await, sock.write_all(b"5\r\nhello\r\n").await, sock.flush().await);
+                std::future::pending::<()>().await;
+              }
+              "/active-chunks-timeout" => {
+                let _ = (sock.write_all(chunked_head).await, sock.write_all(b"1\r\na\r\n1\r\nb\r\n").await, sock.flush().await);
+                std::future::pending::<()>().await;
+              }
+              "/active-chunks-ok" => {
+                let _ = (sock.write_all(chunked_head).await, sock.write_all(b"1\r\na\r\n").await, sock.flush().await);
+                a_sent.notify_one();
+                a_rel.notified().await;
+                let _ = (sock.write_all(b"1\r\nb\r\n1\r\nc\r\n1\r\nd\r\n0\r\n\r\n").await, sock.flush().await);
+              }
+              "/slow-once" => {
+                let _ = (sock.write_all(chunked_head).await, sock.flush().await);
+                s_sent.notify_one();
+                s_rel.notified().await;
+                let _ = (sock.write_all(b"2\r\nok\r\n0\r\n\r\n").await, sock.flush().await);
+              }
+              _ => {
+                let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+              }
+            }
+          }
+        })
+        .await;
+
+        let (_ctx, http) = http_default();
+        // 1-4: stalled / active-timeout bodies fail with Timeout on text(), bytes(), and stream().
+        let err_text = tokio::time::timeout(Duration::from_secs(5), async {
+          let r = http.request(&server.url_for("/stall-body"), RequestConfig::new().body_timeout(80)).await.unwrap();
+          assert_eq!(r.status, 200);
+          r.text().await.unwrap_err()
+        })
         .await
-        .expect("headers_timeout should fire promptly without hanging")
-        .unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
-      assert_eq!(err.timeout_ms(), Some(80));
+        .expect("body_timeout should fire promptly");
+        let err_bytes = http.request(&server.url_for("/stall-body"), RequestConfig::new().body_timeout(80)).await.unwrap().bytes().await.unwrap_err();
+        let err_active = http.request(&server.url_for("/active-chunks-timeout"), RequestConfig::new().body_timeout(80)).await.unwrap().text().await.unwrap_err();
+        let mut s = http.request(&server.url_for("/stall-body"), RequestConfig::new().body_timeout(80)).await.unwrap().stream();
+        assert_eq!(s.next().await.unwrap().unwrap().as_ref(), b"hello");
+        let err_stream = s.next().await.unwrap().unwrap_err();
+        for err in [err_text, err_bytes, err_active, err_stream] {
+          assert_eq!((err.code(), err.timeout_ms()), (Some(HttpErrorCode::Timeout), Some(80)));
+        }
 
-      // 2. connect_timeout (50ms) does NOT prematurely abort headers held past connect_timeout (< 5000ms headers_timeout)
-      let slow_headers_url = server.url_for("/slow-headers");
-      let req_fut = http.request(&slow_headers_url, RequestConfig::new().connect_timeout(50).headers_timeout(5000));
-      tokio::pin!(req_fut);
-      tokio::select! {
-        res = &mut req_fut => panic!("request finished before server released headers: {res:?}"),
-        () = slow_headers_received.notified() => {}
-      }
-      assert!(tokio::time::timeout(Duration::from_millis(120), &mut req_fut).await.is_err(), "connect_timeout should not prematurely abort pending response headers");
-      slow_headers_release.notify_one();
-      let resp = req_fut.await.unwrap();
-      assert_eq!(resp.status, 200);
-      assert_eq!(resp.text().await.unwrap(), "ok");
+        // Gated multi-chunk delivery within body_timeout succeeds.
+        let resp_ok = http.request(&server.url_for("/active-chunks-ok"), RequestConfig::new().body_timeout(1_000)).await.unwrap();
+        active_ok_first_sent.notified().await;
+        let text_task = tokio::spawn(async move { resp_ok.text().await });
+        active_ok_release.notify_one();
+        assert_eq!(text_task.await.unwrap().unwrap(), "abcd");
 
-      // 3. connect_timeout without headers_timeout/timeout still does NOT abort pending response headers
-      let req_no_hdr_to = http.request(&slow_headers_url, RequestConfig::new().connect_timeout(50));
-      tokio::pin!(req_no_hdr_to);
-      tokio::select! {
-        res = &mut req_no_hdr_to => panic!("request finished before server released headers: {res:?}"),
-        () = slow_headers_received.notified() => {}
+        // 5: control timeout (40ms) fails while server is gated; Some(0) and None wait for release and succeed.
+        for (timeout_opt, expect_timeout) in [(Some(40), true), (Some(0), false), (None, false)] {
+          let cfg = timeout_opt.map_or_else(RequestConfig::new, |ms| RequestConfig::new().body_timeout(ms));
+          let resp = http.request(&server.url_for("/slow-once"), cfg).await.unwrap();
+          slow_once_headers_sent.notified().await;
+          let task = tokio::spawn(async move { resp.text().await });
+          if expect_timeout {
+            let err = tokio::time::timeout(Duration::from_secs(5), task).await.expect("control body_timeout must fire promptly").unwrap().unwrap_err();
+            assert_eq!((err.code(), err.timeout_ms()), (Some(HttpErrorCode::Timeout), timeout_opt));
+            slow_once_release.notify_one();
+          } else {
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished(), "disabled body_timeout must wait for server body instead of failing early");
+            slow_once_release.notify_one();
+            assert_eq!(task.await.unwrap().unwrap(), "ok");
+          }
+        }
       }
-      assert!(tokio::time::timeout(Duration::from_millis(120), &mut req_no_hdr_to).await.is_err(), "connect_timeout alone must not abort response headers");
-      slow_headers_release.notify_one();
-      let resp_no_hdr_to = req_no_hdr_to.await.unwrap();
-      assert_eq!(resp_no_hdr_to.status, 200);
-      assert_eq!(resp_no_hdr_to.text().await.unwrap(), "ok");
+
+      async fn headers_timeout_and_connect_timeout_enforce_independently() {
+        let slow_headers_received = Arc::new(Notify::new());
+        let slow_headers_release = Arc::new(Notify::new());
+        let slow_headers_received_srv = Arc::clone(&slow_headers_received);
+        let slow_headers_release_srv = Arc::clone(&slow_headers_release);
+
+        let server = spawn_raw_server(move |mut sock| {
+          let slow_headers_received = Arc::clone(&slow_headers_received_srv);
+          let slow_headers_release = Arc::clone(&slow_headers_release_srv);
+          async move {
+            let Some(req) = read_http_request_head(&mut sock).await else {
+              return;
+            };
+            let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+            if path == "/slow-headers" {
+              slow_headers_received.notify_one();
+              slow_headers_release.notified().await;
+            } else if path == "/stall-headers" {
+              std::future::pending::<()>().await;
+            }
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+          }
+        })
+        .await;
+
+        let (_ctx, http) = http_default();
+
+        // 1. Stalled response headers trigger HttpErrorCode::Timeout within headers_timeout
+        let err = tokio::time::timeout(Duration::from_secs(5), http.request(&server.url_for("/stall-headers"), RequestConfig::new().connect_timeout(1000).headers_timeout(80)))
+          .await
+          .expect("headers_timeout should fire promptly without hanging")
+          .unwrap_err();
+        assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
+        assert_eq!(err.timeout_ms(), Some(80));
+
+        // 2. connect_timeout (50ms) does NOT prematurely abort headers held past connect_timeout (< 5000ms headers_timeout)
+        let slow_headers_url = server.url_for("/slow-headers");
+        let req_fut = http.request(&slow_headers_url, RequestConfig::new().connect_timeout(50).headers_timeout(5000));
+        tokio::pin!(req_fut);
+        tokio::select! {
+          res = &mut req_fut => panic!("request finished before server released headers: {res:?}"),
+          () = slow_headers_received.notified() => {}
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(120), &mut req_fut).await.is_err(), "connect_timeout should not prematurely abort pending response headers");
+        slow_headers_release.notify_one();
+        let resp = req_fut.await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.text().await.unwrap(), "ok");
+
+        // 3. connect_timeout without headers_timeout/timeout still does NOT abort pending response headers
+        let req_no_hdr_to = http.request(&slow_headers_url, RequestConfig::new().connect_timeout(50));
+        tokio::pin!(req_no_hdr_to);
+        tokio::select! {
+          res = &mut req_no_hdr_to => panic!("request finished before server released headers: {res:?}"),
+          () = slow_headers_received.notified() => {}
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(120), &mut req_no_hdr_to).await.is_err(), "connect_timeout alone must not abort response headers");
+        slow_headers_release.notify_one();
+        let resp_no_hdr_to = req_no_hdr_to.await.unwrap();
+        assert_eq!(resp_no_hdr_to.status, 200);
+        assert_eq!(resp_no_hdr_to.text().await.unwrap(), "ok");
+      }
     }
 
     #[cfg(feature = "tls")]
@@ -962,129 +948,127 @@ mod streaming_and_lifecycle {
       ctx.fiber().dispose().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn configurable_redirect_mode_and_max_redirects_including_zero() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let server = spawn_http_server(|req| async move {
-        match req.path.as_str() {
-          "/hop0" => (302, vec![("Location".into(), "/hop1".into())], vec![]),
-          "/hop1" => (302, vec![("Location".into(), "/hop2".into())], vec![]),
-          "/hop2" => (302, vec![("Location".into(), "/final".into())], vec![]),
-          "/final" => (200, vec![("Content-Type".into(), "text/plain".into())], b"reached-final".to_vec()),
-          _ => (404, vec![], b"not found".to_vec()),
-        }
-      })
-      .await;
-
-      let (_ctx, http) = http_client(HttpConfig { redirect: Some(RedirectMode::Manual), max_redirects: Some(2), ..HttpConfig::default() });
-
-      // 1. RequestConfig::new() inherits HttpConfig::redirect = Manual
-      let manual_resp = http.request(&server.url_for("/hop0"), RequestConfig::new()).await.unwrap();
-      assert_eq!(manual_resp.status, 302);
-      assert_eq!(manual_resp.headers.get("location"), Some("/hop1"));
-
-      // 2. RequestConfig::redirect(Follow) overrides client-wide Manual, but hits HttpConfig::max_redirects = 2 on 3-hop chain
-      let too_many = http.request(&server.url_for("/hop0"), RequestConfig::new().redirect(RedirectMode::Follow)).await.unwrap_err();
-      assert_eq!(too_many.code(), Some(HttpErrorCode::RedirectError));
-
-      // 3. 2-hop chain (/hop1 -> /hop2 -> /final) succeeds with HttpConfig::max_redirects = 2
-      let two_hops = http.request(&server.url_for("/hop1"), RequestConfig::new().redirect(RedirectMode::Follow)).await.unwrap();
-      assert_eq!(two_hops.status, 200);
-      assert_eq!(two_hops.text().await.unwrap(), "reached-final");
-
-      // 4. RequestConfig::max_redirects(3) overrides client-wide limit of 2 and reaches /final
-      let three_hops = http.request(&server.url_for("/hop0"), RequestConfig::new().redirect(RedirectMode::Follow).max_redirects(3)).await.unwrap();
-      assert_eq!(three_hops.status, 200);
-      assert_eq!(three_hops.text().await.unwrap(), "reached-final");
-
-      // 5. RequestConfig::max_redirects(0) rejects the very first redirect hop
-      let zero_hops = http.request(&server.url_for("/hop2"), RequestConfig::new().redirect(RedirectMode::Follow).max_redirects(0)).await.unwrap_err();
-      assert_eq!(zero_hops.code(), Some(HttpErrorCode::RedirectError));
-
-      // 6. RequestConfig::redirect(Error) overrides client-wide Manual
-      let err_mode = http.request(&server.url_for("/hop0"), RequestConfig::new().redirect(RedirectMode::Error)).await.unwrap_err();
-      assert_eq!(err_mode.code(), Some(HttpErrorCode::RedirectError));
-    }
-
-    #[tokio::test]
-    async fn cascade_redirect_clears_pinned_addrs_on_port_change_and_keeps_on_same_host_port() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let target_hits = Arc::new(AtomicUsize::new(0));
-      let target_hits_clone = Arc::clone(&target_hits);
-      let target_server = spawn_http_server(move |req| {
-        let hits = Arc::clone(&target_hits_clone);
-        async move {
-          hits.fetch_add(1, Ordering::SeqCst);
-          if req.path == "/target" {
-            return (200, vec![("Content-Type".into(), "text/plain".into())], b"from-target".to_vec());
-          }
-          (404, vec![], b"target-not-found".to_vec())
-        }
-      })
-      .await;
-
-      let origin_final_hits = Arc::new(AtomicUsize::new(0));
-      let origin_final_hits_clone = Arc::clone(&origin_final_hits);
-      let target_redirect_url = target_server.url_for("/target");
-      let origin_server = spawn_http_server(move |req| {
-        let final_hits = Arc::clone(&origin_final_hits_clone);
-        let redirect_url = target_redirect_url.clone();
-        async move {
+    tls_test! {
+      async fn configurable_redirect_mode_and_max_redirects_including_zero() {
+        let server = spawn_http_server(|req| async move {
           match req.path.as_str() {
-            "/to-target" => (302, vec![("Location".into(), redirect_url)], Vec::new()),
-            "/same-origin" => (302, vec![("Location".into(), "/final".into())], Vec::new()),
-            "/final" => {
-              final_hits.fetch_add(1, Ordering::SeqCst);
-              (200, vec![("Content-Type".into(), "text/plain".into())], b"from-origin-final".to_vec())
-            }
-            // If pinned_addrs is NOT cleared on the cross-port redirect, the second hop
-            // would erroneously dial origin_server instead of target_server.
-            "/target" => (200, vec![("Content-Type".into(), "text/plain".into())], b"stale-origin-target".to_vec()),
-            _ => (404, vec![], b"origin-not-found".to_vec()),
+            "/hop0" => (302, vec![("Location".into(), "/hop1".into())], vec![]),
+            "/hop1" => (302, vec![("Location".into(), "/hop2".into())], vec![]),
+            "/hop2" => (302, vec![("Location".into(), "/final".into())], vec![]),
+            "/final" => (200, vec![("Content-Type".into(), "text/plain".into())], b"reached-final".to_vec()),
+            _ => (404, vec![], b"not found".to_vec()),
           }
-        }
-      })
-      .await;
+        })
+        .await;
 
-      let origin_addr = origin_server.addr();
+        let (_ctx, http) = http_client(HttpConfig { redirect: Some(RedirectMode::Manual), max_redirects: Some(2), ..HttpConfig::default() });
 
-      let (ctx, http) = http_default();
+        // 1. RequestConfig::new() inherits HttpConfig::redirect = Manual
+        let manual_resp = http.request(&server.url_for("/hop0"), RequestConfig::new()).await.unwrap();
+        assert_eq!(manual_resp.status, 302);
+        assert_eq!(manual_resp.headers.get("location"), Some("/hop1"));
 
-      // Register a passthrough `HttpFetchEvent` cascade listener so requests take the
-      // `http/fetch` cascade redirect loop rather than the direct-bypass fast path.
-      let cascade_hits = Arc::new(AtomicUsize::new(0));
-      let cascade_hits_clone = Arc::clone(&cascade_hits);
-      let _hook = ctx
-        .events()
-        .on_cascade_async::<HttpFetchEvent, _>(
-          move |_payload, next| {
-            let hits = Arc::clone(&cascade_hits_clone);
-            Box::pin(async move {
-              hits.fetch_add(1, Ordering::SeqCst);
-              next().await
-            })
-          },
-          cordis_core::EventOptions::default(),
-        )
-        .unwrap();
+        // 2. RequestConfig::redirect(Follow) overrides client-wide Manual, but hits HttpConfig::max_redirects = 2 on 3-hop chain
+        let too_many = http.request(&server.url_for("/hop0"), RequestConfig::new().redirect(RedirectMode::Follow)).await.unwrap_err();
+        assert_eq!(too_many.code(), Some(HttpErrorCode::RedirectError));
 
-      // 1. Cross-port redirect from a pinned request clears `pinned_addrs` and reaches target_server.
-      let cross_port_resp = http.request(&origin_server.url_for("/to-target"), RequestConfig::new().pinned_addrs(vec![origin_addr])).await.unwrap();
-      assert_eq!(cross_port_resp.status, 200);
-      assert_eq!(cross_port_resp.url, target_server.url_for("/target"));
-      assert_eq!(cross_port_resp.text().await.unwrap(), "from-target");
-      assert_eq!(target_hits.load(Ordering::SeqCst), 1);
+        // 3. 2-hop chain (/hop1 -> /hop2 -> /final) succeeds with HttpConfig::max_redirects = 2
+        let two_hops = http.request(&server.url_for("/hop1"), RequestConfig::new().redirect(RedirectMode::Follow)).await.unwrap();
+        assert_eq!(two_hops.status, 200);
+        assert_eq!(two_hops.text().await.unwrap(), "reached-final");
 
-      // 2. Same-host, same-port redirect keeps `pinned_addrs` active (unresolvable hostname
-      //    `pinned-origin.invalid` succeeds on both hop 0 and hop 1 only while pinned).
-      let same_origin_url = format!("http://pinned-origin.invalid:{}/same-origin", origin_addr.port());
-      let same_port_resp = http.request(&same_origin_url, RequestConfig::new().pinned_addrs(vec![origin_addr])).await.unwrap();
-      assert_eq!(same_port_resp.status, 200);
-      assert_eq!(same_port_resp.url, format!("http://pinned-origin.invalid:{}/final", origin_addr.port()));
-      assert_eq!(same_port_resp.text().await.unwrap(), "from-origin-final");
-      assert_eq!(origin_final_hits.load(Ordering::SeqCst), 1);
+        // 4. RequestConfig::max_redirects(3) overrides client-wide limit of 2 and reaches /final
+        let three_hops = http.request(&server.url_for("/hop0"), RequestConfig::new().redirect(RedirectMode::Follow).max_redirects(3)).await.unwrap();
+        assert_eq!(three_hops.status, 200);
+        assert_eq!(three_hops.text().await.unwrap(), "reached-final");
 
-      assert_eq!(cascade_hits.load(Ordering::SeqCst), 2);
+        // 5. RequestConfig::max_redirects(0) rejects the very first redirect hop
+        let zero_hops = http.request(&server.url_for("/hop2"), RequestConfig::new().redirect(RedirectMode::Follow).max_redirects(0)).await.unwrap_err();
+        assert_eq!(zero_hops.code(), Some(HttpErrorCode::RedirectError));
+
+        // 6. RequestConfig::redirect(Error) overrides client-wide Manual
+        let err_mode = http.request(&server.url_for("/hop0"), RequestConfig::new().redirect(RedirectMode::Error)).await.unwrap_err();
+        assert_eq!(err_mode.code(), Some(HttpErrorCode::RedirectError));
+      }
+
+      async fn cascade_redirect_clears_pinned_addrs_on_port_change_and_keeps_on_same_host_port() {
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_clone = Arc::clone(&target_hits);
+        let target_server = spawn_http_server(move |req| {
+          let hits = Arc::clone(&target_hits_clone);
+          async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            if req.path == "/target" {
+              return (200, vec![("Content-Type".into(), "text/plain".into())], b"from-target".to_vec());
+            }
+            (404, vec![], b"target-not-found".to_vec())
+          }
+        })
+        .await;
+
+        let origin_final_hits = Arc::new(AtomicUsize::new(0));
+        let origin_final_hits_clone = Arc::clone(&origin_final_hits);
+        let target_redirect_url = target_server.url_for("/target");
+        let origin_server = spawn_http_server(move |req| {
+          let final_hits = Arc::clone(&origin_final_hits_clone);
+          let redirect_url = target_redirect_url.clone();
+          async move {
+            match req.path.as_str() {
+              "/to-target" => (302, vec![("Location".into(), redirect_url)], Vec::new()),
+              "/same-origin" => (302, vec![("Location".into(), "/final".into())], Vec::new()),
+              "/final" => {
+                final_hits.fetch_add(1, Ordering::SeqCst);
+                (200, vec![("Content-Type".into(), "text/plain".into())], b"from-origin-final".to_vec())
+              }
+              // If pinned_addrs is NOT cleared on the cross-port redirect, the second hop
+              // would erroneously dial origin_server instead of target_server.
+              "/target" => (200, vec![("Content-Type".into(), "text/plain".into())], b"stale-origin-target".to_vec()),
+              _ => (404, vec![], b"origin-not-found".to_vec()),
+            }
+          }
+        })
+        .await;
+
+        let origin_addr = origin_server.addr();
+
+        let (ctx, http) = http_default();
+
+        // Register a passthrough `HttpFetchEvent` cascade listener so requests take the
+        // `http/fetch` cascade redirect loop rather than the direct-bypass fast path.
+        let cascade_hits = Arc::new(AtomicUsize::new(0));
+        let cascade_hits_clone = Arc::clone(&cascade_hits);
+        let _hook = ctx
+          .events()
+          .on_cascade_async::<HttpFetchEvent, _>(
+            move |_payload, next| {
+              let hits = Arc::clone(&cascade_hits_clone);
+              Box::pin(async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                next().await
+              })
+            },
+            cordis_core::EventOptions::default(),
+          )
+          .unwrap();
+
+        // 1. Cross-port redirect from a pinned request clears `pinned_addrs` and reaches target_server.
+        let cross_port_resp = http.request(&origin_server.url_for("/to-target"), RequestConfig::new().pinned_addrs(vec![origin_addr])).await.unwrap();
+        assert_eq!(cross_port_resp.status, 200);
+        assert_eq!(cross_port_resp.url, target_server.url_for("/target"));
+        assert_eq!(cross_port_resp.text().await.unwrap(), "from-target");
+        assert_eq!(target_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Same-host, same-port redirect keeps `pinned_addrs` active (unresolvable hostname
+        //    `pinned-origin.invalid` succeeds on both hop 0 and hop 1 only while pinned).
+        let same_origin_url = format!("http://pinned-origin.invalid:{}/same-origin", origin_addr.port());
+        let same_port_resp = http.request(&same_origin_url, RequestConfig::new().pinned_addrs(vec![origin_addr])).await.unwrap();
+        assert_eq!(same_port_resp.status, 200);
+        assert_eq!(same_port_resp.url, format!("http://pinned-origin.invalid:{}/final", origin_addr.port()));
+        assert_eq!(same_port_resp.text().await.unwrap(), "from-origin-final");
+        assert_eq!(origin_final_hits.load(Ordering::SeqCst), 1);
+
+        assert_eq!(cascade_hits.load(Ordering::SeqCst), 2);
+      }
     }
   }
 
@@ -1095,10 +1079,10 @@ mod streaming_and_lifecycle {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use cordis_core::{Context, EventOptions};
+    use cordis_core::EventOptions;
     use cordis_http::{
-      DecodedValue, HeaderPatch, Http, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent, HttpResponse, IpClass, RedirectAction, RedirectMode, RequestBody, ResolvedProxy,
-      ResponseType, RetryConfig, classify_ip, decode_percent_strict, from_postcard_bytes, handle_data_url, to_postcard_bytes, validate_http_config,
+      DecodedValue, HeaderPatch, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent, HttpResponse, IpClass, RedirectAction, RedirectMode, RequestBody, ResolvedProxy, ResponseType,
+      RetryConfig, classify_ip, decode_percent_strict, from_postcard_bytes, handle_data_url, to_postcard_bytes, validate_http_config,
     };
     use futures_util::stream;
     use tokio::io::AsyncWriteExt;
@@ -1106,62 +1090,59 @@ mod streaming_and_lifecycle {
 
     use crate::common::{http_default, http_with_base, make_fetch_init, read_chunked_wire_step, read_http_head, spawn_http_server, spawn_raw_server, tls_cache_read_guard};
 
-    #[tokio::test]
-    async fn data_url_protocol_and_file_url_rejected() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let ctx = Context::new();
-      let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    tls_test! {
+      async fn data_url_protocol_and_file_url_rejected() {
+        let (_ctx, http) = crate::common::http_default();
 
-      // data: base64
-      let b64 = http.get("data:text/plain;base64,SGVsbG8gV29ybGQ=").send_decoded().await.unwrap().into_text().unwrap();
-      assert_eq!(b64, "Hello World");
+        // data: base64
+        let b64 = http.get("data:text/plain;base64,SGVsbG8gV29ybGQ=").send_decoded().await.unwrap().into_text().unwrap();
+        assert_eq!(b64, "Hello World");
 
-      // data: percent-encoded
-      let pct = http.get("data:text/plain,hello%20cordis%21").send_decoded().await.unwrap().into_text().unwrap();
-      assert_eq!(pct, "hello cordis!");
+        // data: percent-encoded
+        let pct = http.get("data:text/plain,hello%20cordis%21").send_decoded().await.unwrap().into_text().unwrap();
+        assert_eq!(pct, "hello cordis!");
 
-      // data: non-GET returns 405
-      let err_405 = http.post("data:text/plain,hi").body(RequestBody::empty()).send_decoded().await.unwrap_err();
-      assert_eq!(err_405.status(), Some(405));
+        // data: non-GET returns 405
+        let err_405 = http.post("data:text/plain,hi").body(RequestBody::empty()).send_decoded().await.unwrap_err();
+        assert_eq!(err_405.status(), Some(405));
 
-      // file: is rejected as an unsupported scheme
-      let file_err = http.get("file:///hello.txt").send_decoded().await.unwrap_err();
-      assert_eq!(file_err.code(), Some(HttpErrorCode::ConfigError));
-      assert!(file_err.message().contains("unsupported URL scheme"), "expected unsupported scheme error, got: {}", file_err.message());
-    }
+        // file: is rejected as an unsupported scheme
+        let file_err = http.get("file:///hello.txt").send_decoded().await.unwrap_err();
+        assert_eq!(file_err.code(), Some(HttpErrorCode::ConfigError));
+        assert!(file_err.message().contains("unsupported URL scheme"), "expected unsupported scheme error, got: {}", file_err.message());
+      }
 
-    #[tokio::test]
-    async fn custom_decoder_and_http_fetch_interceptor() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let (ctx, http) = http_default();
+      async fn custom_decoder_and_http_fetch_interceptor() {
+        let (ctx, http) = http_default();
 
-      // Register custom http/fetch handler
-      let _fetch_guard = ctx
-        .events()
-        .on_cascade_async::<HttpFetchEvent, _>(
-          |_payload, _next| Box::pin(async move { Ok(Ok(HttpResponse::new(200, "OK", b"21".as_slice()).with_header("content-type", "text/plain"))) }),
-          EventOptions::prepend(),
-        )
-        .unwrap();
+        // Register custom http/fetch handler
+        let _fetch_guard = ctx
+          .events()
+          .on_cascade_async::<HttpFetchEvent, _>(
+            |_payload, _next| Box::pin(async move { Ok(Ok(HttpResponse::new(200, "OK", b"21".as_slice()).with_header("content-type", "text/plain"))) }),
+            EventOptions::prepend(),
+          )
+          .unwrap();
 
-      // Register custom decoder
-      let decoder_guard = http
-        .decoder("double", |resp| {
-          Box::pin(async move {
-            let text = resp.text().await?;
-            let n: i64 = text.trim().parse().unwrap_or(0);
-            DecodedValue::from_json(&(n * 2))
+        // Register custom decoder
+        let decoder_guard = http
+          .decoder("double", |resp| {
+            Box::pin(async move {
+              let text = resp.text().await?;
+              let n: i64 = text.trim().parse().unwrap_or(0);
+              DecodedValue::from_json(&(n * 2))
+            })
           })
-        })
-        .unwrap();
+          .unwrap();
 
-      let val: i64 = http.get("http://intercepted.local/num").response_type(ResponseType::Custom("double".into())).send_decoded().await.unwrap().into_json().unwrap();
-      assert_eq!(val, 42);
+        let val: i64 = http.get("http://intercepted.local/num").response_type(ResponseType::Custom("double".into())).send_decoded().await.unwrap().into_json().unwrap();
+        assert_eq!(val, 42);
 
-      // Disposing decoder removes it
-      decoder_guard.dispose().await.unwrap();
-      let missing_err = http.get("http://intercepted.local/num").response_type(ResponseType::Custom("double".into())).send_decoded().await.unwrap_err();
-      assert!(missing_err.to_string().contains("Unknown responseType"));
+        // Disposing decoder removes it
+        decoder_guard.dispose().await.unwrap();
+        let missing_err = http.get("http://intercepted.local/num").response_type(ResponseType::Custom("double".into())).send_decoded().await.unwrap_err();
+        assert!(missing_err.to_string().contains("Unknown responseType"));
+      }
     }
 
     #[test]
@@ -1280,296 +1261,292 @@ mod streaming_and_lifecycle {
       }
     }
 
-    #[tokio::test]
-    async fn data_url_percent_encoding_fragments_and_limits() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let (ctx, http) = http_default();
-      let get_init = make_fetch_init(|i| i.method = "GET".into());
+    tls_test! {
+      async fn data_url_percent_encoding_fragments_and_limits() {
+        let (ctx, http) = http_default();
+        let get_init = make_fetch_init(|i| i.method = "GET".into());
 
-      for (raw, expected_msg) in [("data:text/plain,bad%2", "invalid percent-encoding: malformed percent-encoding"), ("data:text/plain,bad%ZZ", "invalid percent-encoding: malformed percent-encoding")]
-      {
-        let direct_err = handle_data_url(&Url::parse(raw).unwrap(), &get_init).expect_err(raw);
-        assert_eq!(direct_err.code(), Some(HttpErrorCode::DecodeError), "direct error code for {raw}");
-        assert_eq!(direct_err.message(), expected_msg, "direct error message for {raw}");
+        for (raw, expected_msg) in [("data:text/plain,bad%2", "invalid percent-encoding: malformed percent-encoding"), ("data:text/plain,bad%ZZ", "invalid percent-encoding: malformed percent-encoding")]
+        {
+          let direct_err = handle_data_url(&Url::parse(raw).unwrap(), &get_init).expect_err(raw);
+          assert_eq!(direct_err.code(), Some(HttpErrorCode::DecodeError), "direct error code for {raw}");
+          assert_eq!(direct_err.message(), expected_msg, "direct error message for {raw}");
 
-        let http_err = http.get(raw).send().await.expect_err(raw);
-        assert_eq!(http_err.code(), Some(HttpErrorCode::DecodeError), "http error code for {raw}");
-        assert_eq!(http_err.message(), expected_msg, "http error message for {raw}");
-      }
-
-      // RFC 2397: percent-encoded data: URLs allow arbitrary non-UTF-8 octets on both GET and HEAD.
-      for (raw, expected) in [("data:text/plain,%FF", b"\xFF".as_slice()), ("data:application/octet-stream,%80%00%FE%FF", b"\x80\x00\xFE\xFF".as_slice())] {
-        let direct = handle_data_url(&Url::parse(raw).unwrap(), &get_init).unwrap().unwrap();
-        assert_eq!(direct.bytes().await.unwrap().as_ref(), expected, "direct raw bytes for {raw}");
-
-        let got = http.get(raw).send().await.unwrap();
-        assert_eq!(got.status, 200);
-        assert_eq!(got.bytes().await.unwrap().as_ref(), expected, "GET raw bytes for {raw}");
-
-        let head = http.request(raw, cordis_http::RequestConfig::new().method("HEAD")).await.unwrap();
-        assert_eq!(head.status, 200);
-        assert!(head.bytes().await.unwrap().is_empty(), "HEAD raw bytes must be empty for {raw}");
-      }
-
-      // RFC 3986: strip #fragment before splitting on ','.
-      assert_eq!(http.get("data:text/plain,hello#world").send().await.unwrap().text().await.unwrap(), "hello");
-      assert_eq!(http.get("data:text/plain;base64,SGVsbG8=#frag").send().await.unwrap().text().await.unwrap(), "Hello");
-      assert_eq!(http.get("data:text/plain,%23hash#frag").send().await.unwrap().text().await.unwrap(), "#hash");
-      let frag_comma_err = http.get("data:text/plain#a,b").send().await.expect_err("comma inside fragment must not satisfy missing comma");
-      assert_eq!(frag_comma_err.code(), Some(HttpErrorCode::ConfigError));
-      assert!(frag_comma_err.message().contains("missing comma"), "unexpected message: {}", frag_comma_err.message());
-
-      let ok_text = http.get("data:text/plain,caf%C3%A9%21").send().await.unwrap().text().await.unwrap();
-      assert_eq!(ok_text, "café!");
-
-      // Enforce max_body_bytes for both base64 and percent-encoded data: URLs (GET and HEAD).
-      let b64_10 = "data:text/plain;base64,MDEyMzQ1Njc4OQ=="; // "0123456789" (10 bytes)
-      let pct_10 = "data:text/plain,0123456789";
-      let pct_esc_10 = "data:text/plain,%30%31%32%33%34%35%36%37%38%39";
-      for raw in [b64_10, pct_10, pct_esc_10] {
-        // Exactly at limit succeeds for GET and HEAD.
-        let ok_get = http.get(raw).max_body_bytes(10).send().await.unwrap();
-        assert_eq!(ok_get.text().await.unwrap(), "0123456789");
-        let ok_head = http.request(raw, cordis_http::RequestConfig::new().method("HEAD").max_body_bytes(10)).await.unwrap();
-        assert_eq!(ok_head.status, 200);
-        assert!(ok_head.bytes().await.unwrap().is_empty(), "HEAD on data: URL must not retain decoded body");
-
-        // Exceeding limit fails eagerly in send() and handle_data_url() for both GET and HEAD.
-        let err_get = http.get(raw).max_body_bytes(9).send().await.expect_err("oversized GET data: URL must fail");
-        assert_eq!(err_get.code(), Some(HttpErrorCode::DecodeError), "GET DecodeError for {raw}");
-        let err_head = http.request(raw, cordis_http::RequestConfig::new().method("HEAD").max_body_bytes(9)).await.expect_err("oversized HEAD data: URL must fail");
-        assert_eq!(err_head.code(), Some(HttpErrorCode::DecodeError), "HEAD DecodeError for {raw}");
-
-        let direct_head = handle_data_url(
-          &Url::parse(raw).unwrap(),
-          &make_fetch_init(|i| {
-            i.method = "HEAD".into();
-            i.max_body_bytes = Some(9);
-          }),
-        )
-        .expect_err("direct HEAD handle_data_url must enforce max_body_bytes");
-        assert_eq!(direct_head.code(), Some(HttpErrorCode::DecodeError));
-      }
-
-      // HEAD still validates malformed base64 and malformed percent-encoding.
-      for bad in ["data:text/plain;base64,not!valid", "data:text/plain,bad%2"] {
-        let err = http.request(bad, cordis_http::RequestConfig::new().method("HEAD").max_body_bytes(100)).await.expect_err(bad);
-        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError), "HEAD malformed validation for {bad}");
-      }
-
-      for (raw, expected_msg) in [
-        ("http://user%2:pass@127.0.0.1:8080", "invalid proxy username encoding: malformed percent-encoding"),
-        ("http://user:pass%ZZ@127.0.0.1:8080", "invalid proxy password encoding: malformed percent-encoding"),
-        ("http://user%FF:pass@127.0.0.1:8080", "invalid proxy username encoding: invalid UTF-8"),
-        ("http://user:pass%FF@127.0.0.1:8080", "invalid proxy password encoding: invalid UTF-8"),
-      ] {
-        let err = ResolvedProxy::from_url(raw).expect_err(raw);
-        assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "proxy error code for {raw}");
-        assert_eq!(err.message(), expected_msg, "proxy error message for {raw}");
-      }
-
-      ctx.fiber().dispose().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn http_fetch_event_init_mutations_apply_end_to_end() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let origin = spawn_http_server(|req| async move {
-        match req.path.as_str() {
-          "/hop1" => (302, vec![("location".into(), "/hop2".into())], b"".to_vec()),
-          "/hop2" => (302, vec![("location".into(), "/final".into())], b"".to_vec()),
-          "/final" => (200, vec![("content-type".into(), "text/plain".into())], b"0123456789".to_vec()),
-          _ => (404, vec![], b"missing".to_vec()),
+          let http_err = http.get(raw).send().await.expect_err(raw);
+          assert_eq!(http_err.code(), Some(HttpErrorCode::DecodeError), "http error code for {raw}");
+          assert_eq!(http_err.message(), expected_msg, "http error message for {raw}");
         }
-      })
-      .await;
-      let proxy = spawn_raw_server(|mut sock| async move {
-        let req_line = read_http_head(&mut sock, &mut Vec::new()).await.map(|(line, _)| line).unwrap_or_default();
-        let body = format!("via-proxy:{req_line}");
-        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-        let _ = sock.write_all(resp.as_bytes()).await;
-      })
-      .await;
 
-      // 1. Hook mutates redirect mode (Follow -> Manual, Follow -> Error) and max_redirects (0 -> 2, 5 -> 0).
-      let (ctx, http) = http_with_base(origin.url());
-      let g_manual = ctx
-        .events()
-        .on_cascade_async::<HttpFetchEvent, _>(
-          |p, next| {
-            p.init.lock().unwrap().redirect = RedirectMode::Manual;
-            next()
-          },
-          Default::default(),
-        )
-        .unwrap();
-      let manual_resp = http.get("/hop1").send().await.unwrap();
-      assert_eq!(manual_resp.status, 302);
-      assert_eq!(manual_resp.headers.get("location"), Some("/hop2"));
-      g_manual.dispose().await.unwrap();
+        // RFC 2397: percent-encoded data: URLs allow arbitrary non-UTF-8 octets on both GET and HEAD.
+        for (raw, expected) in [("data:text/plain,%FF", b"\xFF".as_slice()), ("data:application/octet-stream,%80%00%FE%FF", b"\x80\x00\xFE\xFF".as_slice())] {
+          let direct = handle_data_url(&Url::parse(raw).unwrap(), &get_init).unwrap().unwrap();
+          assert_eq!(direct.bytes().await.unwrap().as_ref(), expected, "direct raw bytes for {raw}");
 
-      let g_err = ctx
-        .events()
-        .on_cascade_async::<HttpFetchEvent, _>(
-          |p, next| {
-            p.init.lock().unwrap().redirect = RedirectMode::Error;
-            next()
-          },
-          Default::default(),
-        )
-        .unwrap();
-      let redir_err = http.get("/hop1").send().await.expect_err("hook RedirectMode::Error must reject 302");
-      assert_eq!(redir_err.code(), Some(HttpErrorCode::RedirectError));
-      g_err.dispose().await.unwrap();
+          let got = http.get(raw).send().await.unwrap();
+          assert_eq!(got.status, 200);
+          assert_eq!(got.bytes().await.unwrap().as_ref(), expected, "GET raw bytes for {raw}");
 
-      let g_max_zero = ctx
-        .events()
-        .on_cascade_async::<HttpFetchEvent, _>(
-          |p, next| {
-            p.init.lock().unwrap().max_redirects = Some(0);
-            next()
-          },
-          Default::default(),
-        )
-        .unwrap();
-      let max0_err = http.get("/hop1").send().await.expect_err("hook max_redirects=0 must reject redirect");
-      assert_eq!(max0_err.code(), Some(HttpErrorCode::RedirectError));
-      g_max_zero.dispose().await.unwrap();
-
-      let g_max_two = ctx
-        .events()
-        .on_cascade_async::<HttpFetchEvent, _>(
-          |p, next| {
-            p.init.lock().unwrap().max_redirects = Some(2);
-            next()
-          },
-          Default::default(),
-        )
-        .unwrap();
-      let followed = http.get("/hop1").max_redirects(0).send().await.unwrap();
-      assert_eq!(followed.text().await.unwrap(), "0123456789");
-      g_max_two.dispose().await.unwrap();
-
-      // 2. Hook mutates max_body_bytes (tighten and loosen on HTTP, tighten on data: URL).
-      let g_tight = ctx
-        .events()
-        .on_cascade_async::<HttpFetchEvent, _>(
-          |p, next| {
-            p.init.lock().unwrap().max_body_bytes = Some(4);
-            next()
-          },
-          Default::default(),
-        )
-        .unwrap();
-      let tight_http = http.get("/final").send().await;
-      let tight_http_err = match tight_http {
-        Ok(r) => r.bytes().await.expect_err("hook max_body_bytes=4 must reject 10-byte HTTP body"),
-        Err(e) => e,
-      };
-      assert_eq!(tight_http_err.code(), Some(HttpErrorCode::DecodeError));
-      let tight_data_err = http.get("data:text/plain,0123456789").send().await.expect_err("hook max_body_bytes=4 must reject 10-byte data: URL");
-      assert_eq!(tight_data_err.code(), Some(HttpErrorCode::DecodeError));
-      g_tight.dispose().await.unwrap();
-
-      let g_loose = ctx
-        .events()
-        .on_cascade_async::<HttpFetchEvent, _>(
-          |p, next| {
-            p.init.lock().unwrap().max_body_bytes = Some(16);
-            next()
-          },
-          Default::default(),
-        )
-        .unwrap();
-      let loose_resp = http.get("/final").max_body_bytes(4).send().await.unwrap();
-      assert_eq!(loose_resp.text().await.unwrap(), "0123456789");
-      g_loose.dispose().await.unwrap();
-
-      // 3. Hook injects a custom proxy.
-      let custom_proxy = ResolvedProxy::from_url(&proxy.url()).unwrap();
-      let g_proxy = ctx
-        .events()
-        .on_cascade_async::<HttpFetchEvent, _>(
-          move |p, next| {
-            p.init.lock().unwrap().proxy = Some(custom_proxy.clone());
-            next()
-          },
-          Default::default(),
-        )
-        .unwrap();
-      let proxied = http.get("http://example.invalid/hook-proxied").send().await.unwrap().text().await.unwrap();
-      assert!(proxied.starts_with("via-proxy:GET http://example.invalid/hook-proxied HTTP/1.1"), "unexpected proxied response: {proxied}");
-      g_proxy.dispose().await.unwrap();
-
-      // 4. Hook injects an aborted AbortSignal.
-      let ctrl = cordis_http::AbortController::new();
-      ctrl.abort_with_reason("hook-cancelled");
-      let hook_sig = ctrl.signal();
-      let g_sig = ctx
-        .events()
-        .on_cascade_async::<HttpFetchEvent, _>(
-          move |p, next| {
-            p.init.lock().unwrap().signal = Some(hook_sig.clone());
-            next()
-          },
-          Default::default(),
-        )
-        .unwrap();
-      let abort_err = http.get("/final").send().await.expect_err("hook-injected aborted signal must cancel request");
-      assert_eq!(abort_err.code(), Some(HttpErrorCode::Aborted));
-      g_sig.dispose().await.unwrap();
-
-      ctx.fiber().dispose().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn on_redirect_hook_observes_hops_and_can_block_or_pin() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let server = spawn_http_server(|req| async move {
-        match req.path.as_str() {
-          "/step1" => (302, vec![("Location".into(), "/step2".into())], Vec::new()),
-          "/step2" => (200, Vec::new(), b"reached".to_vec()),
-          "/blocked" => (302, vec![("Location".into(), "/forbidden".into())], Vec::new()),
-          _ => (404, Vec::new(), Vec::new()),
+          let head = http.request(raw, cordis_http::RequestConfig::new().method("HEAD")).await.unwrap();
+          assert_eq!(head.status, 200);
+          assert!(head.bytes().await.unwrap().is_empty(), "HEAD raw bytes must be empty for {raw}");
         }
-      })
-      .await;
-      let addr = server.addr();
 
-      let (_ctx, http) = http_with_base(server.url());
+        // RFC 3986: strip #fragment before splitting on ','.
+        assert_eq!(crate::common::get_text(&http, "data:text/plain,hello#world").await, "hello");
+        assert_eq!(crate::common::get_text(&http, "data:text/plain;base64,SGVsbG8=#frag").await, "Hello");
+        assert_eq!(crate::common::get_text(&http, "data:text/plain,%23hash#frag").await, "#hash");
+        let frag_comma_err = http.get("data:text/plain#a,b").send().await.expect_err("comma inside fragment must not satisfy missing comma");
+        assert_eq!(frag_comma_err.code(), Some(HttpErrorCode::ConfigError));
+        assert!(frag_comma_err.message().contains("missing comma"), "unexpected message: {}", frag_comma_err.message());
 
-      let seen_hops = Arc::new(AtomicUsize::new(0));
-      let seen_clone = Arc::clone(&seen_hops);
-      let resp = http
-        .get("/step1")
-        .redirect(RedirectMode::Follow)
-        .on_redirect(Arc::new(move |hop| {
-          let seen = Arc::clone(&seen_clone);
-          Box::pin(async move {
-            seen.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(hop.status, 302);
-            assert_eq!(hop.to.path(), "/step2");
-            Ok(RedirectAction { pinned_addrs: Some(vec![addr]) })
-          })
-        }))
-        .send()
-        .await
-        .unwrap();
-      assert_eq!(resp.status, 200);
-      assert_eq!(resp.text().await.unwrap(), "reached");
-      assert_eq!(seen_hops.load(Ordering::SeqCst), 1);
+        let ok_text = crate::common::get_text(&http, "data:text/plain,caf%C3%A9%21").await;
+        assert_eq!(ok_text, "café!");
 
-      let err = http
-        .get("/blocked")
-        .redirect(RedirectMode::Follow)
-        .on_redirect(Arc::new(|hop| {
-          Box::pin(async move { if hop.to.path() == "/forbidden" { Err(HttpError::config_error("redirect blocked by hook")) } else { Ok(RedirectAction { pinned_addrs: None }) } })
-        }))
-        .send()
-        .await
-        .unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-      assert!(err.message().contains("redirect blocked by hook"));
+        // Enforce max_body_bytes for both base64 and percent-encoded data: URLs (GET and HEAD).
+        let b64_10 = "data:text/plain;base64,MDEyMzQ1Njc4OQ=="; // "0123456789" (10 bytes)
+        let pct_10 = "data:text/plain,0123456789";
+        let pct_esc_10 = "data:text/plain,%30%31%32%33%34%35%36%37%38%39";
+        for raw in [b64_10, pct_10, pct_esc_10] {
+          // Exactly at limit succeeds for GET and HEAD.
+          let ok_get = http.get(raw).max_body_bytes(10).send().await.unwrap();
+          assert_eq!(ok_get.text().await.unwrap(), "0123456789");
+          let ok_head = http.request(raw, cordis_http::RequestConfig::new().method("HEAD").max_body_bytes(10)).await.unwrap();
+          assert_eq!(ok_head.status, 200);
+          assert!(ok_head.bytes().await.unwrap().is_empty(), "HEAD on data: URL must not retain decoded body");
+
+          // Exceeding limit fails eagerly in send() and handle_data_url() for both GET and HEAD.
+          let err_get = http.get(raw).max_body_bytes(9).send().await.expect_err("oversized GET data: URL must fail");
+          assert_eq!(err_get.code(), Some(HttpErrorCode::DecodeError), "GET DecodeError for {raw}");
+          let err_head = http.request(raw, cordis_http::RequestConfig::new().method("HEAD").max_body_bytes(9)).await.expect_err("oversized HEAD data: URL must fail");
+          assert_eq!(err_head.code(), Some(HttpErrorCode::DecodeError), "HEAD DecodeError for {raw}");
+
+          let direct_head = handle_data_url(
+            &Url::parse(raw).unwrap(),
+            &make_fetch_init(|i| {
+              i.method = "HEAD".into();
+              i.max_body_bytes = Some(9);
+            }),
+          )
+          .expect_err("direct HEAD handle_data_url must enforce max_body_bytes");
+          assert_eq!(direct_head.code(), Some(HttpErrorCode::DecodeError));
+        }
+
+        // HEAD still validates malformed base64 and malformed percent-encoding.
+        for bad in ["data:text/plain;base64,not!valid", "data:text/plain,bad%2"] {
+          let err = http.request(bad, cordis_http::RequestConfig::new().method("HEAD").max_body_bytes(100)).await.expect_err(bad);
+          assert_eq!(err.code(), Some(HttpErrorCode::DecodeError), "HEAD malformed validation for {bad}");
+        }
+
+        for (raw, expected_msg) in [
+          ("http://user%2:pass@127.0.0.1:8080", "invalid proxy username encoding: malformed percent-encoding"),
+          ("http://user:pass%ZZ@127.0.0.1:8080", "invalid proxy password encoding: malformed percent-encoding"),
+          ("http://user%FF:pass@127.0.0.1:8080", "invalid proxy username encoding: invalid UTF-8"),
+          ("http://user:pass%FF@127.0.0.1:8080", "invalid proxy password encoding: invalid UTF-8"),
+        ] {
+          let err = ResolvedProxy::from_url(raw).expect_err(raw);
+          assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "proxy error code for {raw}");
+          assert_eq!(err.message(), expected_msg, "proxy error message for {raw}");
+        }
+
+        ctx.fiber().dispose().await.unwrap();
+      }
+
+      async fn http_fetch_event_init_mutations_apply_end_to_end() {
+        let origin = spawn_http_server(|req| async move {
+          match req.path.as_str() {
+            "/hop1" => (302, vec![("location".into(), "/hop2".into())], b"".to_vec()),
+            "/hop2" => (302, vec![("location".into(), "/final".into())], b"".to_vec()),
+            "/final" => (200, vec![("content-type".into(), "text/plain".into())], b"0123456789".to_vec()),
+            _ => (404, vec![], b"missing".to_vec()),
+          }
+        })
+        .await;
+        let proxy = spawn_raw_server(|mut sock| async move {
+          let req_line = read_http_head(&mut sock, &mut Vec::new()).await.map(|(line, _)| line).unwrap_or_default();
+          let body = format!("via-proxy:{req_line}");
+          let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+          let _ = sock.write_all(resp.as_bytes()).await;
+        })
+        .await;
+
+        // 1. Hook mutates redirect mode (Follow -> Manual, Follow -> Error) and max_redirects (0 -> 2, 5 -> 0).
+        let (ctx, http) = http_with_base(origin.url());
+        let g_manual = ctx
+          .events()
+          .on_cascade_async::<HttpFetchEvent, _>(
+            |p, next| {
+              p.init.lock().unwrap().redirect = RedirectMode::Manual;
+              next()
+            },
+            Default::default(),
+          )
+          .unwrap();
+        let manual_resp = http.get("/hop1").send().await.unwrap();
+        assert_eq!(manual_resp.status, 302);
+        assert_eq!(manual_resp.headers.get("location"), Some("/hop2"));
+        g_manual.dispose().await.unwrap();
+
+        let g_err = ctx
+          .events()
+          .on_cascade_async::<HttpFetchEvent, _>(
+            |p, next| {
+              p.init.lock().unwrap().redirect = RedirectMode::Error;
+              next()
+            },
+            Default::default(),
+          )
+          .unwrap();
+        let redir_err = http.get("/hop1").send().await.expect_err("hook RedirectMode::Error must reject 302");
+        assert_eq!(redir_err.code(), Some(HttpErrorCode::RedirectError));
+        g_err.dispose().await.unwrap();
+
+        let g_max_zero = ctx
+          .events()
+          .on_cascade_async::<HttpFetchEvent, _>(
+            |p, next| {
+              p.init.lock().unwrap().max_redirects = Some(0);
+              next()
+            },
+            Default::default(),
+          )
+          .unwrap();
+        let max0_err = http.get("/hop1").send().await.expect_err("hook max_redirects=0 must reject redirect");
+        assert_eq!(max0_err.code(), Some(HttpErrorCode::RedirectError));
+        g_max_zero.dispose().await.unwrap();
+
+        let g_max_two = ctx
+          .events()
+          .on_cascade_async::<HttpFetchEvent, _>(
+            |p, next| {
+              p.init.lock().unwrap().max_redirects = Some(2);
+              next()
+            },
+            Default::default(),
+          )
+          .unwrap();
+        let followed = http.get("/hop1").max_redirects(0).send().await.unwrap();
+        assert_eq!(followed.text().await.unwrap(), "0123456789");
+        g_max_two.dispose().await.unwrap();
+
+        // 2. Hook mutates max_body_bytes (tighten and loosen on HTTP, tighten on data: URL).
+        let g_tight = ctx
+          .events()
+          .on_cascade_async::<HttpFetchEvent, _>(
+            |p, next| {
+              p.init.lock().unwrap().max_body_bytes = Some(4);
+              next()
+            },
+            Default::default(),
+          )
+          .unwrap();
+        let tight_http = http.get("/final").send().await;
+        let tight_http_err = match tight_http {
+          Ok(r) => r.bytes().await.expect_err("hook max_body_bytes=4 must reject 10-byte HTTP body"),
+          Err(e) => e,
+        };
+        assert_eq!(tight_http_err.code(), Some(HttpErrorCode::DecodeError));
+        let tight_data_err = http.get("data:text/plain,0123456789").send().await.expect_err("hook max_body_bytes=4 must reject 10-byte data: URL");
+        assert_eq!(tight_data_err.code(), Some(HttpErrorCode::DecodeError));
+        g_tight.dispose().await.unwrap();
+
+        let g_loose = ctx
+          .events()
+          .on_cascade_async::<HttpFetchEvent, _>(
+            |p, next| {
+              p.init.lock().unwrap().max_body_bytes = Some(16);
+              next()
+            },
+            Default::default(),
+          )
+          .unwrap();
+        let loose_resp = http.get("/final").max_body_bytes(4).send().await.unwrap();
+        assert_eq!(loose_resp.text().await.unwrap(), "0123456789");
+        g_loose.dispose().await.unwrap();
+
+        // 3. Hook injects a custom proxy.
+        let custom_proxy = ResolvedProxy::from_url(&proxy.url()).unwrap();
+        let g_proxy = ctx
+          .events()
+          .on_cascade_async::<HttpFetchEvent, _>(
+            move |p, next| {
+              p.init.lock().unwrap().proxy = Some(custom_proxy.clone());
+              next()
+            },
+            Default::default(),
+          )
+          .unwrap();
+        let proxied = crate::common::get_text(&http, "http://example.invalid/hook-proxied").await;
+        assert!(proxied.starts_with("via-proxy:GET http://example.invalid/hook-proxied HTTP/1.1"), "unexpected proxied response: {proxied}");
+        g_proxy.dispose().await.unwrap();
+
+        // 4. Hook injects an aborted AbortSignal.
+        let ctrl = cordis_http::AbortController::new();
+        ctrl.abort_with_reason("hook-cancelled");
+        let hook_sig = ctrl.signal();
+        let g_sig = ctx
+          .events()
+          .on_cascade_async::<HttpFetchEvent, _>(
+            move |p, next| {
+              p.init.lock().unwrap().signal = Some(hook_sig.clone());
+              next()
+            },
+            Default::default(),
+          )
+          .unwrap();
+        let abort_err = http.get("/final").send().await.expect_err("hook-injected aborted signal must cancel request");
+        assert_eq!(abort_err.code(), Some(HttpErrorCode::Aborted));
+        g_sig.dispose().await.unwrap();
+
+        ctx.fiber().dispose().await.unwrap();
+      }
+
+      async fn on_redirect_hook_observes_hops_and_can_block_or_pin() {
+        let server = spawn_http_server(|req| async move {
+          match req.path.as_str() {
+            "/step1" => (302, vec![("Location".into(), "/step2".into())], Vec::new()),
+            "/step2" => (200, Vec::new(), b"reached".to_vec()),
+            "/blocked" => (302, vec![("Location".into(), "/forbidden".into())], Vec::new()),
+            _ => (404, Vec::new(), Vec::new()),
+          }
+        })
+        .await;
+        let addr = server.addr();
+
+        let (_ctx, http) = http_with_base(server.url());
+
+        let seen_hops = Arc::new(AtomicUsize::new(0));
+        let seen_clone = Arc::clone(&seen_hops);
+        let resp = http
+          .get("/step1")
+          .redirect(RedirectMode::Follow)
+          .on_redirect(Arc::new(move |hop| {
+            let seen = Arc::clone(&seen_clone);
+            Box::pin(async move {
+              seen.fetch_add(1, Ordering::SeqCst);
+              assert_eq!(hop.status, 302);
+              assert_eq!(hop.to.path(), "/step2");
+              Ok(RedirectAction { pinned_addrs: Some(vec![addr]) })
+            })
+          }))
+          .send()
+          .await
+          .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.text().await.unwrap(), "reached");
+        assert_eq!(seen_hops.load(Ordering::SeqCst), 1);
+
+        let err = http
+          .get("/blocked")
+          .redirect(RedirectMode::Follow)
+          .on_redirect(Arc::new(|hop| {
+            Box::pin(async move { if hop.to.path() == "/forbidden" { Err(HttpError::config_error("redirect blocked by hook")) } else { Ok(RedirectAction { pinned_addrs: None }) } })
+          }))
+          .send()
+          .await
+          .unwrap_err();
+        assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+        assert!(err.message().contains("redirect blocked by hook"));
+      }
     }
   }
 
@@ -1581,7 +1558,7 @@ mod streaming_and_lifecycle {
     use tokio::io::AsyncWriteExt;
     use tokio::sync::Notify;
 
-    use crate::common::{http_with_base, read_http_request_head, spawn_raw_server, tls_cache_read_guard};
+    use crate::common::{http_with_base, read_http_request_head, spawn_raw_server};
 
     async fn write_sse_chunks(socket: &mut tokio::net::TcpStream, chunks: &[&[u8]]) {
       for chunk in chunks {
@@ -1607,97 +1584,95 @@ mod streaming_and_lifecycle {
       let _ = socket.shutdown().await;
     }
 
-    #[tokio::test]
-    async fn sse_stream_parses_bom_split_chunks_multiline_comments_ids_retry_and_mixed_line_endings() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let advance = Arc::new(Notify::new());
-      let advance_srv = Arc::clone(&advance);
-      let srv = spawn_raw_server(move |mut socket| {
-        let advance = Arc::clone(&advance_srv);
-        async move {
-          let _ = socket.set_nodelay(true);
-          let _ = read_http_request_head(&mut socket).await;
-          let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-          let _ = socket.write_all(head.as_bytes()).await;
-          // Stage 1: BOM + comment + ignored empty-data event + Event 1
-          write_sse_chunks(
-            &mut socket,
-            &[
-              &[0xEF, 0xBB],
-              &[0xBF],
-              b": keep-alive comment\r\nevent: ignored_without_data\n\n",
-              b"event: update\r",
-              b"\nid: 42\r",
-              b"retry: 2500\ndata: first line\r\ndata:  leading-space-preserved\rdata:caf",
-              &[0xC3],
-              &[0xA9],
-              b"\r",
-              b"\n\r\n",
-            ],
-          )
-          .await;
-          advance.notified().await;
-          // Stage 2: Event 2 (invalid retry ignored, NUL id ignored)
-          write_sse_chunks(&mut socket, &[b"retry: 12ms\nretry: -5\nretry: \nid: bad\0id\ndata: {\"ok\":true}\n\n"]).await;
-          advance.notified().await;
-          // Stage 3: Event 3 (empty `data:`, empty `id:` clears last_event_id), Event 4, and dangling tail
-          write_sse_chunks(&mut socket, &[b"id:\ndata:\n\n", b"data\n\n", b"event: dangling\nid: 999\ndata: never-dispatched"]).await;
-          let _ = socket.write_all(b"0\r\n\r\n").await;
-          let _ = socket.shutdown().await;
-        }
-      })
-      .await;
+    tls_test! {
+      async fn sse_stream_parses_bom_split_chunks_multiline_comments_ids_retry_and_mixed_line_endings() {
+        let advance = Arc::new(Notify::new());
+        let advance_srv = Arc::clone(&advance);
+        let srv = spawn_raw_server(move |mut socket| {
+          let advance = Arc::clone(&advance_srv);
+          async move {
+            let _ = socket.set_nodelay(true);
+            let _ = read_http_request_head(&mut socket).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(head.as_bytes()).await;
+            // Stage 1: BOM + comment + ignored empty-data event + Event 1
+            write_sse_chunks(
+              &mut socket,
+              &[
+                &[0xEF, 0xBB],
+                &[0xBF],
+                b": keep-alive comment\r\nevent: ignored_without_data\n\n",
+                b"event: update\r",
+                b"\nid: 42\r",
+                b"retry: 2500\ndata: first line\r\ndata:  leading-space-preserved\rdata:caf",
+                &[0xC3],
+                &[0xA9],
+                b"\r",
+                b"\n\r\n",
+              ],
+            )
+            .await;
+            advance.notified().await;
+            // Stage 2: Event 2 (invalid retry ignored, NUL id ignored)
+            write_sse_chunks(&mut socket, &[b"retry: 12ms\nretry: -5\nretry: \nid: bad\0id\ndata: {\"ok\":true}\n\n"]).await;
+            advance.notified().await;
+            // Stage 3: Event 3 (empty `data:`, empty `id:` clears last_event_id), Event 4, and dangling tail
+            write_sse_chunks(&mut socket, &[b"id:\ndata:\n\n", b"data\n\n", b"event: dangling\nid: 999\ndata: never-dispatched"]).await;
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+            let _ = socket.shutdown().await;
+          }
+        })
+        .await;
 
-      let (_ctx, http) = http_with_base(srv.url());
-      let resp = http.get("/events").send().await.unwrap();
-      let mut stream = resp.sse();
+        let (_ctx, http) = http_with_base(srv.url());
+        let resp = http.get("/events").send().await.unwrap();
+        let mut stream = resp.sse();
 
-      let ev1 = stream.next().await.unwrap().unwrap();
-      assert_eq!(ev1, SseEvent { event: "update".into(), data: "first line\n leading-space-preserved\ncafé".into(), id: Some("42".into()), retry: Some(2500) });
-      assert_eq!(stream.last_event_id(), "42");
-      assert_eq!(stream.retry_ms(), Some(2500));
-      advance.notify_one();
+        let ev1 = stream.next().await.unwrap().unwrap();
+        assert_eq!(ev1, SseEvent { event: "update".into(), data: "first line\n leading-space-preserved\ncafé".into(), id: Some("42".into()), retry: Some(2500) });
+        assert_eq!(stream.last_event_id(), "42");
+        assert_eq!(stream.retry_ms(), Some(2500));
+        advance.notify_one();
 
-      let ev2 = stream.next().await.unwrap().unwrap();
-      assert_eq!(ev2.event, "message");
-      assert_eq!(ev2.data, "{\"ok\":true}");
-      assert_eq!(ev2.id.as_deref(), Some("42"), "id containing NUL must be ignored");
-      assert_eq!(ev2.retry, None, "invalid retry values must be ignored");
-      let parsed: serde_json::Value = ev2.json().unwrap();
-      assert_eq!(parsed["ok"], serde_json::json!(true));
-      assert_eq!(stream.last_event_id(), "42");
-      assert_eq!(stream.retry_ms(), Some(2500));
-      advance.notify_one();
+        let ev2 = stream.next().await.unwrap().unwrap();
+        assert_eq!(ev2.event, "message");
+        assert_eq!(ev2.data, "{\"ok\":true}");
+        assert_eq!(ev2.id.as_deref(), Some("42"), "id containing NUL must be ignored");
+        assert_eq!(ev2.retry, None, "invalid retry values must be ignored");
+        let parsed: serde_json::Value = ev2.json().unwrap();
+        assert_eq!(parsed["ok"], serde_json::json!(true));
+        assert_eq!(stream.last_event_id(), "42");
+        assert_eq!(stream.retry_ms(), Some(2500));
+        advance.notify_one();
 
-      let ev3 = stream.next().await.unwrap().unwrap();
-      assert_eq!(ev3, SseEvent { event: "message".into(), data: String::new(), id: None, retry: None });
-      assert_eq!(stream.last_event_id(), "");
+        let ev3 = stream.next().await.unwrap().unwrap();
+        assert_eq!(ev3, SseEvent { event: "message".into(), data: String::new(), id: None, retry: None });
+        assert_eq!(stream.last_event_id(), "");
 
-      let ev4 = stream.next().await.unwrap().unwrap();
-      assert_eq!(ev4, SseEvent { event: "message".into(), data: String::new(), id: None, retry: None });
+        let ev4 = stream.next().await.unwrap().unwrap();
+        assert_eq!(ev4, SseEvent { event: "message".into(), data: String::new(), id: None, retry: None });
 
-      assert!(stream.next().await.is_none(), "incomplete trailing event at EOF must be discarded");
-      assert_eq!(stream.last_event_id(), "", "uncommitted id at EOF must not update last_event_id");
-    }
+        assert!(stream.next().await.is_none(), "incomplete trailing event at EOF must be discarded");
+        assert_eq!(stream.last_event_id(), "", "uncommitted id at EOF must not update last_event_id");
+      }
 
-    #[tokio::test]
-    async fn sse_stream_handles_single_byte_chunks_over_real_http() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let srv = spawn_raw_server(|mut socket| async move {
-        let payload = b"\xEF\xBB\xBF:comment\r\nid: 1\r\ndata: hello\r\ndata: world\r\n\r\n";
-        let byte_slices: Vec<&[u8]> = payload.chunks(1).collect();
-        send_chunked_sse(&mut socket, &byte_slices).await;
-      })
-      .await;
+      async fn sse_stream_handles_single_byte_chunks_over_real_http() {
+        let srv = spawn_raw_server(|mut socket| async move {
+          let payload = b"\xEF\xBB\xBF:comment\r\nid: 1\r\ndata: hello\r\ndata: world\r\n\r\n";
+          let byte_slices: Vec<&[u8]> = payload.chunks(1).collect();
+          send_chunked_sse(&mut socket, &byte_slices).await;
+        })
+        .await;
 
-      let (_ctx, http) = http_with_base(srv.url());
-      let resp = http.get("/byte-by-byte").send().await.unwrap();
-      let mut stream = resp.sse_stream();
+        let (_ctx, http) = http_with_base(srv.url());
+        let resp = http.get("/byte-by-byte").send().await.unwrap();
+        let mut stream = resp.sse_stream();
 
-      let ev = stream.next().await.unwrap().unwrap();
-      assert_eq!(ev, SseEvent { event: "message".into(), data: "hello\nworld".into(), id: Some("1".into()), retry: None });
-      assert_eq!(stream.last_event_id(), "1");
-      assert!(stream.next().await.is_none());
+        let ev = stream.next().await.unwrap().unwrap();
+        assert_eq!(ev, SseEvent { event: "message".into(), data: "hello\nworld".into(), id: Some("1".into()), retry: None });
+        assert_eq!(stream.last_event_id(), "1");
+        assert!(stream.next().await.is_none());
+      }
     }
   }
 
@@ -1713,7 +1688,7 @@ mod streaming_and_lifecycle {
     use tokio::sync::Notify;
     use url::Url;
 
-    use crate::common::{http_default, spawn_http_server, tls_cache_read_guard, tls_cache_read_guard_blocking};
+    use crate::common::{http_default, spawn_http_server, tls_cache_read_guard_blocking};
 
     struct AsyncYieldTransport {
       close_started: Arc<Notify>,
@@ -1742,119 +1717,116 @@ mod streaming_and_lifecycle {
       }
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn http_fiber_disposal_uses_async_disposer_without_stalling_current_thread_runtime() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let ctx = Context::new();
-      let close_started = Arc::new(Notify::new());
-      let allow_finish = Arc::new(Notify::new());
-      let close_async_calls = Arc::new(AtomicUsize::new(0));
-      let sync_close_calls = Arc::new(AtomicUsize::new(0));
+    tls_test! {
+      current_thread;
+      async fn http_fiber_disposal_uses_async_disposer_without_stalling_current_thread_runtime() {
+        let ctx = Context::new();
+        let close_started = Arc::new(Notify::new());
+        let allow_finish = Arc::new(Notify::new());
+        let close_async_calls = Arc::new(AtomicUsize::new(0));
+        let sync_close_calls = Arc::new(AtomicUsize::new(0));
 
-      let transport = Arc::new(AsyncYieldTransport {
-        close_started: Arc::clone(&close_started),
-        allow_finish: Arc::clone(&allow_finish),
-        close_async_calls: Arc::clone(&close_async_calls),
-        sync_close_calls: Arc::clone(&sync_close_calls),
-      });
+        let transport = Arc::new(AsyncYieldTransport {
+          close_started: Arc::clone(&close_started),
+          allow_finish: Arc::clone(&allow_finish),
+          close_async_calls: Arc::clone(&close_async_calls),
+          sync_close_calls: Arc::clone(&sync_close_calls),
+        });
 
-      let _http = Http::register_with_transport(&ctx, HttpConfig::default(), transport).unwrap();
+        let _http = Http::register_with_transport(&ctx, HttpConfig::default(), transport).unwrap();
 
-      // Concurrent tasks on the same single-threaded `current_thread` runtime wait until
-      // `close_async` begins, complete a deterministic oneshot roundtrip, and then unblock it.
-      let task_progressed = Arc::new(AtomicBool::new(false));
-      let task_progressed_inner = Arc::clone(&task_progressed);
-      let (ping_tx, ping_rx) = tokio::sync::oneshot::channel::<()>();
-      let (pong_tx, pong_rx) = tokio::sync::oneshot::channel::<()>();
-      let peer = tokio::spawn(async move {
-        ping_rx.await.unwrap();
-        let _ = pong_tx.send(());
-      });
-      let helper = tokio::spawn(async move {
-        close_started.notified().await;
-        let _ = ping_tx.send(());
-        pong_rx.await.unwrap();
-        task_progressed_inner.store(true, Ordering::SeqCst);
-        allow_finish.notify_one();
-      });
+        // Concurrent tasks on the same single-threaded `current_thread` runtime wait until
+        // `close_async` begins, complete a deterministic oneshot roundtrip, and then unblock it.
+        let task_progressed = Arc::new(AtomicBool::new(false));
+        let task_progressed_inner = Arc::clone(&task_progressed);
+        let (ping_tx, ping_rx) = tokio::sync::oneshot::channel::<()>();
+        let (pong_tx, pong_rx) = tokio::sync::oneshot::channel::<()>();
+        let peer = tokio::spawn(async move {
+          ping_rx.await.unwrap();
+          let _ = pong_tx.send(());
+        });
+        let helper = tokio::spawn(async move {
+          close_started.notified().await;
+          let _ = ping_tx.send(());
+          pong_rx.await.unwrap();
+          task_progressed_inner.store(true, Ordering::SeqCst);
+          allow_finish.notify_one();
+        });
 
-      tokio::time::timeout(Duration::from_secs(5), ctx.fiber().dispose()).await.expect("fiber disposal should not stall current_thread runtime").unwrap();
-      helper.await.unwrap();
-      peer.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), ctx.fiber().dispose()).await.expect("fiber disposal should not stall current_thread runtime").unwrap();
+        helper.await.unwrap();
+        peer.await.unwrap();
 
-      assert!(task_progressed.load(Ordering::SeqCst));
-      assert_eq!(close_async_calls.load(Ordering::SeqCst), 1);
-      assert_eq!(sync_close_calls.load(Ordering::SeqCst), 0);
-    }
+        assert!(task_progressed.load(Ordering::SeqCst));
+        assert_eq!(close_async_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(sync_close_calls.load(Ordering::SeqCst), 0);
+      }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn http_fiber_disposal_with_ntex_transport_completes_alongside_concurrent_timer() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let server = spawn_http_server(|_| async { (200, vec![("Content-Type".into(), "text/plain".into())], b"ok".to_vec()) }).await;
+      async fn http_fiber_disposal_with_ntex_transport_completes_alongside_concurrent_timer() {
+        let server = spawn_http_server(|_| async { (200, vec![("Content-Type".into(), "text/plain".into())], b"ok".to_vec()) }).await;
 
-      let (ctx, http) = http_default();
-      let url = server.url_for("/ping");
+        let (ctx, http) = http_default();
+        let url = server.url_for("/ping");
 
-      // Verify the transport serves a real request before fiber disposal.
-      let resp = http.get(&url).send().await.unwrap();
-      assert_eq!(resp.status, 200);
-      assert_eq!(resp.text().await.unwrap(), "ok");
-      assert_eq!(server.accepted_conns(), 1);
+        // Verify the transport serves a real request before fiber disposal.
+        let resp = http.get(&url).send().await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        assert_eq!(server.accepted_conns(), 1);
 
-      let ticks = Arc::new(AtomicUsize::new(0));
-      let ticks_task = Arc::clone(&ticks);
-      let stop = Arc::new(AtomicBool::new(false));
-      let stop_task = Arc::clone(&stop);
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_task = Arc::clone(&ticks);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_task = Arc::clone(&stop);
 
-      let ticker = tokio::spawn(async move {
-        while !stop_task.load(Ordering::SeqCst) {
-          ticks_task.fetch_add(1, Ordering::SeqCst);
-          tokio::task::yield_now().await;
-        }
-      });
+        let ticker = tokio::spawn(async move {
+          while !stop_task.load(Ordering::SeqCst) {
+            ticks_task.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+          }
+        });
 
-      tokio::time::timeout(Duration::from_secs(5), ctx.fiber().dispose()).await.expect("Http fiber disposal with NtexHttpTransport timed out").unwrap();
-      let ticks_during = ticks.load(Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), ctx.fiber().dispose()).await.expect("Http fiber disposal with NtexHttpTransport timed out").unwrap();
+        let ticks_during = ticks.load(Ordering::SeqCst);
 
-      stop.store(true, Ordering::SeqCst);
-      ticker.await.unwrap();
-      assert!(ticks_during > 0, "expected concurrent task to make progress during fiber disposal");
+        stop.store(true, Ordering::SeqCst);
+        ticker.await.unwrap();
+        assert!(ticks_during > 0, "expected concurrent task to make progress during fiber disposal");
 
-      // After fiber disposal closes the transport, subsequent requests must fail cleanly
-      // without opening a new connection to the still-running server.
-      let post_close_err = http.get(&url).send().await.unwrap_err();
-      assert_eq!(post_close_err.code(), Some(HttpErrorCode::NetworkError));
-      assert!(post_close_err.message().contains("transport closed"), "expected transport closed error, got: {}", post_close_err.message());
-      assert_eq!(server.accepted_conns(), 1);
-    }
+        // After fiber disposal closes the transport, subsequent requests must fail cleanly
+        // without opening a new connection to the still-running server.
+        let post_close_err = http.get(&url).send().await.unwrap_err();
+        assert_eq!(post_close_err.code(), Some(HttpErrorCode::NetworkError));
+        assert!(post_close_err.message().contains("transport closed"), "expected transport closed error, got: {}", post_close_err.message());
+        assert_eq!(server.accepted_conns(), 1);
+      }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn dropping_unclosed_ntex_transport_on_current_thread_runtime_does_not_block() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(4)).unwrap();
+      async fn dropping_unclosed_ntex_transport_on_current_thread_runtime_does_not_block() {
+        let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(4)).unwrap();
 
-      let started = Arc::new(Notify::new());
-      let started_inner = Arc::clone(&started);
-      let proceed = Arc::new(Notify::new());
-      let proceed_inner = Arc::clone(&proceed);
-      let task_completed = Arc::new(AtomicBool::new(false));
-      let task_completed_inner = Arc::clone(&task_completed);
-      let concurrent = tokio::spawn(async move {
-        started_inner.notify_one();
-        proceed_inner.notified().await;
-        task_completed_inner.store(true, Ordering::SeqCst);
-      });
+        let started = Arc::new(Notify::new());
+        let started_inner = Arc::clone(&started);
+        let proceed = Arc::new(Notify::new());
+        let proceed_inner = Arc::clone(&proceed);
+        let task_completed = Arc::new(AtomicBool::new(false));
+        let task_completed_inner = Arc::clone(&task_completed);
+        let concurrent = tokio::spawn(async move {
+          started_inner.notify_one();
+          proceed_inner.notified().await;
+          task_completed_inner.store(true, Ordering::SeqCst);
+        });
 
-      // Dropping an unclosed transport on a `current_thread` Tokio worker thread must
-      // offload OS thread joins via `Handle::try_current().spawn_blocking(...)` rather
-      // than blocking or deadlocking the runtime thread.
-      drop(transport);
+        // Dropping an unclosed transport on a `current_thread` Tokio worker thread must
+        // offload OS thread joins via `Handle::try_current().spawn_blocking(...)` rather
+        // than blocking or deadlocking the runtime thread.
+        drop(transport);
 
-      tokio::time::timeout(Duration::from_secs(5), started.notified()).await.expect("concurrent task failed to start after dropping NtexHttpTransport");
-      proceed.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), started.notified()).await.expect("concurrent task failed to start after dropping NtexHttpTransport");
+        proceed.notify_one();
 
-      tokio::time::timeout(Duration::from_secs(5), concurrent).await.expect("concurrent task stalled after dropping NtexHttpTransport").unwrap();
-      assert!(task_completed.load(Ordering::SeqCst));
+        tokio::time::timeout(Duration::from_secs(5), concurrent).await.expect("concurrent task stalled after dropping NtexHttpTransport").unwrap();
+        assert!(task_completed.load(Ordering::SeqCst));
+      }
     }
 
     #[test]
@@ -2043,208 +2015,204 @@ mod streaming_and_lifecycle {
       srv_task.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn opt_out_range_head_204_304_empty_and_identity_bypass_decompression() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let raw_gz = gzip_bytes(b"raw-compressed-payload");
-      let raw_gz_for_srv = raw_gz.clone();
+    tls_test! {
+      async fn opt_out_range_head_204_304_empty_and_identity_bypass_decompression() {
+        let raw_gz = gzip_bytes(b"raw-compressed-payload");
+        let raw_gz_for_srv = raw_gz.clone();
 
-      let server = spawn_http_server(move |req| {
-        let raw_gz = raw_gz_for_srv.clone();
-        async move {
-          let ae = req.header("accept-encoding").unwrap_or_default();
-          match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/opt-out") => {
-              assert!(ae.is_empty(), "auto_decompress=false must not send Accept-Encoding, got: {ae}");
-              (200, vec![("Content-Encoding".to_owned(), "gzip".to_owned())], raw_gz)
+        let server = spawn_http_server(move |req| {
+          let raw_gz = raw_gz_for_srv.clone();
+          async move {
+            let ae = req.header("accept-encoding").unwrap_or_default();
+            match (req.method.as_str(), req.path.as_str()) {
+              ("GET", "/opt-out") => {
+                assert!(ae.is_empty(), "auto_decompress=false must not send Accept-Encoding, got: {ae}");
+                (200, vec![("Content-Encoding".to_owned(), "gzip".to_owned())], raw_gz)
+              }
+              ("GET", "/explicit-ae") => {
+                assert_eq!(ae, "gzip");
+                (200, vec![("Content-Encoding".to_owned(), "gzip".to_owned())], raw_gz)
+              }
+              ("GET", "/range") => {
+                assert!(ae.is_empty(), "Range request must not auto-inject Accept-Encoding, got: {ae}");
+                (200, vec![("Content-Encoding".to_owned(), "gzip".to_owned())], raw_gz)
+              }
+              ("HEAD", "/head") => (200, vec![("Content-Encoding".to_owned(), "gzip".to_owned()), ("Content-Length".to_owned(), raw_gz.len().to_string())], Vec::new()),
+              ("GET", "/204") => (204, vec![("Content-Encoding".to_owned(), "gzip".to_owned())], Vec::new()),
+              ("GET", "/304") => (304, vec![("Content-Encoding".to_owned(), "gzip".to_owned())], Vec::new()),
+              ("GET", "/empty") => (200, vec![("Content-Encoding".to_owned(), "gzip".to_owned()), ("Content-Length".to_owned(), "0".to_owned())], Vec::new()),
+              ("GET", "/identity") => (200, vec![("Content-Encoding".to_owned(), "identity".to_owned())], b"plain-identity".to_vec()),
+              _ => (404, Vec::new(), Vec::new()),
             }
-            ("GET", "/explicit-ae") => {
-              assert_eq!(ae, "gzip");
-              (200, vec![("Content-Encoding".to_owned(), "gzip".to_owned())], raw_gz)
+          }
+        })
+        .await;
+
+        let (_ctx, http) = http_default();
+
+        // 1. auto_decompress = false preserves raw bytes and headers
+        let resp = http.request(&server.url_for("/opt-out"), RequestConfig::new().auto_decompress(false)).await.unwrap();
+        assert_eq!(resp.headers.get("content-encoding"), Some("gzip"));
+        assert!(resp.headers.contains("content-length"));
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), raw_gz.as_slice());
+
+        // 2. Explicit caller Accept-Encoding preserves raw bytes and headers
+        let resp = http.request(&server.url_for("/explicit-ae"), RequestConfig::new().header("Accept-Encoding", "gzip")).await.unwrap();
+        assert_eq!(resp.headers.get("content-encoding"), Some("gzip"));
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), raw_gz.as_slice());
+
+        // 3. Range request omits Accept-Encoding and preserves raw bytes
+        let resp = http.request(&server.url_for("/range"), RequestConfig::new().header("Range", "bytes=0-15")).await.unwrap();
+        assert_eq!(resp.headers.get("content-encoding"), Some("gzip"));
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), raw_gz.as_slice());
+
+        // 4. HEAD, 204, 304, empty body, and identity bypass decompression cleanly
+        let resp = http.request(&server.url_for("/head"), RequestConfig::new().method("HEAD")).await.unwrap();
+        assert_eq!(resp.headers.get("content-encoding"), Some("gzip"));
+        assert!(resp.bytes().await.unwrap().is_empty());
+
+        let resp = http.request(&server.url_for("/204"), RequestConfig::new()).await.unwrap();
+        assert_eq!(resp.status, 204);
+        assert_eq!(resp.headers.get("content-encoding"), Some("gzip"));
+        assert!(resp.bytes().await.unwrap().is_empty());
+
+        let resp = http.request(&server.url_for("/304"), RequestConfig::new()).await.unwrap();
+        assert_eq!(resp.status, 304);
+        assert_eq!(resp.headers.get("content-encoding"), Some("gzip"));
+        assert!(resp.bytes().await.unwrap().is_empty());
+
+        let resp = http.request(&server.url_for("/empty"), RequestConfig::new()).await.unwrap();
+        assert_eq!(resp.headers.get("content-encoding"), Some("gzip"));
+        assert!(resp.bytes().await.unwrap().is_empty());
+
+        let resp = http.request(&server.url_for("/identity"), RequestConfig::new()).await.unwrap();
+        assert_eq!(resp.headers.get("content-encoding"), Some("identity"));
+        assert_eq!(resp.text().await.unwrap(), "plain-identity");
+      }
+
+      async fn compressed_sse_delivers_events_incrementally_before_stream_closes() {
+        let release_second = Arc::new(Notify::new());
+        let release_second_srv = Arc::clone(&release_second);
+
+        let server = spawn_raw_server(move |mut socket| {
+          let release_second_srv = Arc::clone(&release_second_srv);
+          async move {
+            let _ = read_http_request_head(&mut socket).await;
+
+            let head = concat!("HTTP/1.1 200 OK\r\n", "Content-Type: text/event-stream\r\n", "Content-Encoding: gzip\r\n", "Transfer-Encoding: chunked\r\n", "Connection: close\r\n\r\n");
+            let _ = socket.write_all(head.as_bytes()).await;
+
+            // Compress event 1 with a complete gzip member and send as first HTTP chunk.
+            let chunk1 = gzip_bytes(b"data: first-event\n\n");
+            let frame1 = format!("{:x}\r\n", chunk1.len());
+            let _ = socket.write_all(frame1.as_bytes()).await;
+            let _ = socket.write_all(&chunk1).await;
+            let _ = socket.write_all(b"\r\n").await;
+            let _ = socket.flush().await;
+
+            // Wait until the client has already received event 1 before sending event 2.
+            release_second_srv.notified().await;
+
+            let chunk2 = gzip_bytes(b"data: second-event\n\n");
+            let frame2 = format!("{:x}\r\n", chunk2.len());
+            let _ = socket.write_all(frame2.as_bytes()).await;
+            let _ = socket.write_all(&chunk2).await;
+            let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
+            let _ = socket.flush().await;
+          }
+        })
+        .await;
+
+        let (_ctx, http) = http_default();
+        let resp = http.request(&server.url_for("/events"), RequestConfig::new()).await.unwrap();
+        assert!(!resp.headers.contains("content-encoding"));
+
+        let mut stream = resp.stream();
+        let chunk1 =
+          tokio::time::timeout(Duration::from_secs(5), stream.next()).await.expect("timed out waiting for incremental first decompressed chunk").expect("stream ended early").expect("chunk 1 ok");
+        assert_eq!(chunk1.as_ref(), b"data: first-event\n\n");
+
+        // Only now allow the server to send event 2 and close the response.
+        release_second.notify_one();
+
+        let mut rest = Vec::new();
+        while let Some(item) = tokio::time::timeout(Duration::from_secs(5), stream.next()).await.expect("timed out waiting for second decompressed chunk") {
+          rest.extend_from_slice(&item.expect("chunk 2 ok"));
+        }
+        assert_eq!(rest.as_slice(), b"data: second-event\n\n");
+      }
+
+      async fn bounded_layer_dec_enforces_byte_and_ratio_budgets_across_codecs() {
+        // 32 MiB of zeros compresses to ~32 KiB in gzip/deflate and <1 KiB in brotli.
+        let zeros_32m = vec![0u8; 32 * 1024 * 1024];
+        let gz_bomb = gzip_bytes(&zeros_32m);
+        let zlib_bomb = zlib_bytes(&zeros_32m);
+        let raw_deflate_bomb = raw_deflate_bytes(&zeros_32m);
+        let br_bomb = brotli_bytes(&zeros_32m);
+        let stacked_gz_bomb = gzip_bytes(&gz_bomb);
+        drop(zeros_32m);
+
+        // Exact boundary payloads (64 KiB vs 64 KiB + 1 byte) and small ratio-floor payload.
+        let exact_64k = gzip_bytes(&vec![b'a'; 64 * 1024]);
+        let over_64k = gzip_bytes(&vec![b'a'; 64 * 1024 + 1]);
+
+        let server = spawn_http_server(move |req| {
+          let (gz, zlib, raw, br, stacked, exact, over) = (gz_bomb.clone(), zlib_bomb.clone(), raw_deflate_bomb.clone(), br_bomb.clone(), stacked_gz_bomb.clone(), exact_64k.clone(), over_64k.clone());
+          async move {
+            match req.path.as_str() {
+              "/gz" => (200, vec![("Content-Encoding".into(), "gzip".into())], gz),
+              "/zlib" => (200, vec![("Content-Encoding".into(), "deflate".into())], zlib),
+              "/raw-deflate" => (200, vec![("Content-Encoding".into(), "deflate".into())], raw),
+              "/br" => (200, vec![("Content-Encoding".into(), "br".into())], br),
+              "/stacked" => (200, vec![("Content-Encoding".into(), "gzip, gzip".into())], stacked),
+              "/exact-64k" => (200, vec![("Content-Encoding".into(), "gzip".into())], exact),
+              "/over-64k" => (200, vec![("Content-Encoding".into(), "gzip".into())], over),
+              _ => (404, vec![], b"not found".to_vec()),
             }
-            ("GET", "/range") => {
-              assert!(ae.is_empty(), "Range request must not auto-inject Accept-Encoding, got: {ae}");
-              (200, vec![("Content-Encoding".to_owned(), "gzip".to_owned())], raw_gz)
-            }
-            ("HEAD", "/head") => (200, vec![("Content-Encoding".to_owned(), "gzip".to_owned()), ("Content-Length".to_owned(), raw_gz.len().to_string())], Vec::new()),
-            ("GET", "/204") => (204, vec![("Content-Encoding".to_owned(), "gzip".to_owned())], Vec::new()),
-            ("GET", "/304") => (304, vec![("Content-Encoding".to_owned(), "gzip".to_owned())], Vec::new()),
-            ("GET", "/empty") => (200, vec![("Content-Encoding".to_owned(), "gzip".to_owned()), ("Content-Length".to_owned(), "0".to_owned())], Vec::new()),
-            ("GET", "/identity") => (200, vec![("Content-Encoding".to_owned(), "identity".to_owned())], b"plain-identity".to_vec()),
-            _ => (404, Vec::new(), Vec::new()),
+          }
+        })
+        .await;
+
+        let (_ctx, http) = http_default();
+
+        // 1. Every codec and stacked encoding must fail with DecodeError under max_body_bytes(64 KiB).
+        for path in ["/gz", "/zlib", "/raw-deflate", "/br", "/stacked"] {
+          let resp = http.request(&server.url_for(path), RequestConfig::new().max_body_bytes(64 * 1024).max_decompression_ratio(0)).await.unwrap();
+          let err = resp.bytes().await.expect_err(&format!("{path} bomb must fail max_body_bytes"));
+          assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+          assert!(err.message().contains("max_body_bytes"), "expected max_body_bytes reason for {path}, got: {}", err.message());
+        }
+
+        // 2. Every codec and stacked encoding must fail with DecodeError under max_decompression_ratio(10).
+        for path in ["/gz", "/zlib", "/raw-deflate", "/br", "/stacked"] {
+          let resp = http.request(&server.url_for(path), RequestConfig::new().max_body_bytes(64 * 1024 * 1024).max_decompression_ratio(10)).await.unwrap();
+          let err = resp.bytes().await.expect_err(&format!("{path} bomb must fail max_decompression_ratio"));
+          assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+          assert!(err.message().contains("safety ratio"), "expected safety ratio reason for {path}, got: {}", err.message());
+        }
+
+        // 2b. Streaming consumption also aborts with DecodeError under max_decompression_ratio.
+        let mut s = http.request(&server.url_for("/gz"), RequestConfig::new().max_body_bytes(64 * 1024 * 1024).max_decompression_ratio(50)).await.unwrap().stream();
+        let mut stream_err = None;
+        while let Some(item) = s.next().await {
+          if let Err(e) = item {
+            stream_err = Some(e);
+            break;
           }
         }
-      })
-      .await;
+        assert_eq!(stream_err.expect("expected ratio decode error in stream()").code(), Some(HttpErrorCode::DecodeError));
 
-      let (_ctx, http) = http_default();
+        // 3. Exact 64 KiB payload succeeds (and stays within the 64 KiB ratio floor even with ratio=2);
+        //    64 KiB + 1 byte fails max_body_bytes.
+        let ok_resp = http.request(&server.url_for("/exact-64k"), RequestConfig::new().max_body_bytes(64 * 1024).max_decompression_ratio(2)).await.unwrap();
+        let ok_bytes = ok_resp.bytes().await.unwrap();
+        assert_eq!(ok_bytes.len(), 64 * 1024);
 
-      // 1. auto_decompress = false preserves raw bytes and headers
-      let resp = http.request(&server.url_for("/opt-out"), RequestConfig::new().auto_decompress(false)).await.unwrap();
-      assert_eq!(resp.headers.get("content-encoding"), Some("gzip"));
-      assert!(resp.headers.contains("content-length"));
-      assert_eq!(resp.bytes().await.unwrap().as_ref(), raw_gz.as_slice());
-
-      // 2. Explicit caller Accept-Encoding preserves raw bytes and headers
-      let resp = http.request(&server.url_for("/explicit-ae"), RequestConfig::new().header("Accept-Encoding", "gzip")).await.unwrap();
-      assert_eq!(resp.headers.get("content-encoding"), Some("gzip"));
-      assert_eq!(resp.bytes().await.unwrap().as_ref(), raw_gz.as_slice());
-
-      // 3. Range request omits Accept-Encoding and preserves raw bytes
-      let resp = http.request(&server.url_for("/range"), RequestConfig::new().header("Range", "bytes=0-15")).await.unwrap();
-      assert_eq!(resp.headers.get("content-encoding"), Some("gzip"));
-      assert_eq!(resp.bytes().await.unwrap().as_ref(), raw_gz.as_slice());
-
-      // 4. HEAD, 204, 304, empty body, and identity bypass decompression cleanly
-      let resp = http.request(&server.url_for("/head"), RequestConfig::new().method("HEAD")).await.unwrap();
-      assert_eq!(resp.headers.get("content-encoding"), Some("gzip"));
-      assert!(resp.bytes().await.unwrap().is_empty());
-
-      let resp = http.request(&server.url_for("/204"), RequestConfig::new()).await.unwrap();
-      assert_eq!(resp.status, 204);
-      assert_eq!(resp.headers.get("content-encoding"), Some("gzip"));
-      assert!(resp.bytes().await.unwrap().is_empty());
-
-      let resp = http.request(&server.url_for("/304"), RequestConfig::new()).await.unwrap();
-      assert_eq!(resp.status, 304);
-      assert_eq!(resp.headers.get("content-encoding"), Some("gzip"));
-      assert!(resp.bytes().await.unwrap().is_empty());
-
-      let resp = http.request(&server.url_for("/empty"), RequestConfig::new()).await.unwrap();
-      assert_eq!(resp.headers.get("content-encoding"), Some("gzip"));
-      assert!(resp.bytes().await.unwrap().is_empty());
-
-      let resp = http.request(&server.url_for("/identity"), RequestConfig::new()).await.unwrap();
-      assert_eq!(resp.headers.get("content-encoding"), Some("identity"));
-      assert_eq!(resp.text().await.unwrap(), "plain-identity");
-    }
-
-    #[tokio::test]
-    async fn compressed_sse_delivers_events_incrementally_before_stream_closes() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let release_second = Arc::new(Notify::new());
-      let release_second_srv = Arc::clone(&release_second);
-
-      let server = spawn_raw_server(move |mut socket| {
-        let release_second_srv = Arc::clone(&release_second_srv);
-        async move {
-          let _ = read_http_request_head(&mut socket).await;
-
-          let head = concat!("HTTP/1.1 200 OK\r\n", "Content-Type: text/event-stream\r\n", "Content-Encoding: gzip\r\n", "Transfer-Encoding: chunked\r\n", "Connection: close\r\n\r\n");
-          let _ = socket.write_all(head.as_bytes()).await;
-
-          // Compress event 1 with a complete gzip member and send as first HTTP chunk.
-          let chunk1 = gzip_bytes(b"data: first-event\n\n");
-          let frame1 = format!("{:x}\r\n", chunk1.len());
-          let _ = socket.write_all(frame1.as_bytes()).await;
-          let _ = socket.write_all(&chunk1).await;
-          let _ = socket.write_all(b"\r\n").await;
-          let _ = socket.flush().await;
-
-          // Wait until the client has already received event 1 before sending event 2.
-          release_second_srv.notified().await;
-
-          let chunk2 = gzip_bytes(b"data: second-event\n\n");
-          let frame2 = format!("{:x}\r\n", chunk2.len());
-          let _ = socket.write_all(frame2.as_bytes()).await;
-          let _ = socket.write_all(&chunk2).await;
-          let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
-          let _ = socket.flush().await;
-        }
-      })
-      .await;
-
-      let (_ctx, http) = http_default();
-      let resp = http.request(&server.url_for("/events"), RequestConfig::new()).await.unwrap();
-      assert!(!resp.headers.contains("content-encoding"));
-
-      let mut stream = resp.stream();
-      let chunk1 =
-        tokio::time::timeout(Duration::from_secs(5), stream.next()).await.expect("timed out waiting for incremental first decompressed chunk").expect("stream ended early").expect("chunk 1 ok");
-      assert_eq!(chunk1.as_ref(), b"data: first-event\n\n");
-
-      // Only now allow the server to send event 2 and close the response.
-      release_second.notify_one();
-
-      let mut rest = Vec::new();
-      while let Some(item) = tokio::time::timeout(Duration::from_secs(5), stream.next()).await.expect("timed out waiting for second decompressed chunk") {
-        rest.extend_from_slice(&item.expect("chunk 2 ok"));
+        let over_resp = http.request(&server.url_for("/over-64k"), RequestConfig::new().max_body_bytes(64 * 1024).max_decompression_ratio(0)).await.unwrap();
+        let over_err = over_resp.bytes().await.unwrap_err();
+        assert_eq!(over_err.code(), Some(HttpErrorCode::DecodeError));
+        assert!(over_err.message().contains("max_body_bytes"));
       }
-      assert_eq!(rest.as_slice(), b"data: second-event\n\n");
-    }
-
-    #[tokio::test]
-    async fn bounded_layer_dec_enforces_byte_and_ratio_budgets_across_codecs() {
-      let _tls_guard = tls_cache_read_guard().await;
-      // 32 MiB of zeros compresses to ~32 KiB in gzip/deflate and <1 KiB in brotli.
-      let zeros_32m = vec![0u8; 32 * 1024 * 1024];
-      let gz_bomb = gzip_bytes(&zeros_32m);
-      let zlib_bomb = zlib_bytes(&zeros_32m);
-      let raw_deflate_bomb = raw_deflate_bytes(&zeros_32m);
-      let br_bomb = brotli_bytes(&zeros_32m);
-      let stacked_gz_bomb = gzip_bytes(&gz_bomb);
-      drop(zeros_32m);
-
-      // Exact boundary payloads (64 KiB vs 64 KiB + 1 byte) and small ratio-floor payload.
-      let exact_64k = gzip_bytes(&vec![b'a'; 64 * 1024]);
-      let over_64k = gzip_bytes(&vec![b'a'; 64 * 1024 + 1]);
-
-      let server = spawn_http_server(move |req| {
-        let (gz, zlib, raw, br, stacked, exact, over) = (gz_bomb.clone(), zlib_bomb.clone(), raw_deflate_bomb.clone(), br_bomb.clone(), stacked_gz_bomb.clone(), exact_64k.clone(), over_64k.clone());
-        async move {
-          match req.path.as_str() {
-            "/gz" => (200, vec![("Content-Encoding".into(), "gzip".into())], gz),
-            "/zlib" => (200, vec![("Content-Encoding".into(), "deflate".into())], zlib),
-            "/raw-deflate" => (200, vec![("Content-Encoding".into(), "deflate".into())], raw),
-            "/br" => (200, vec![("Content-Encoding".into(), "br".into())], br),
-            "/stacked" => (200, vec![("Content-Encoding".into(), "gzip, gzip".into())], stacked),
-            "/exact-64k" => (200, vec![("Content-Encoding".into(), "gzip".into())], exact),
-            "/over-64k" => (200, vec![("Content-Encoding".into(), "gzip".into())], over),
-            _ => (404, vec![], b"not found".to_vec()),
-          }
-        }
-      })
-      .await;
-
-      let (_ctx, http) = http_default();
-
-      // 1. Every codec and stacked encoding must fail with DecodeError under max_body_bytes(64 KiB).
-      for path in ["/gz", "/zlib", "/raw-deflate", "/br", "/stacked"] {
-        let resp = http.request(&server.url_for(path), RequestConfig::new().max_body_bytes(64 * 1024).max_decompression_ratio(0)).await.unwrap();
-        let err = resp.bytes().await.expect_err(&format!("{path} bomb must fail max_body_bytes"));
-        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
-        assert!(err.message().contains("max_body_bytes"), "expected max_body_bytes reason for {path}, got: {}", err.message());
-      }
-
-      // 2. Every codec and stacked encoding must fail with DecodeError under max_decompression_ratio(10).
-      for path in ["/gz", "/zlib", "/raw-deflate", "/br", "/stacked"] {
-        let resp = http.request(&server.url_for(path), RequestConfig::new().max_body_bytes(64 * 1024 * 1024).max_decompression_ratio(10)).await.unwrap();
-        let err = resp.bytes().await.expect_err(&format!("{path} bomb must fail max_decompression_ratio"));
-        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
-        assert!(err.message().contains("safety ratio"), "expected safety ratio reason for {path}, got: {}", err.message());
-      }
-
-      // 2b. Streaming consumption also aborts with DecodeError under max_decompression_ratio.
-      let mut s = http.request(&server.url_for("/gz"), RequestConfig::new().max_body_bytes(64 * 1024 * 1024).max_decompression_ratio(50)).await.unwrap().stream();
-      let mut stream_err = None;
-      while let Some(item) = s.next().await {
-        if let Err(e) = item {
-          stream_err = Some(e);
-          break;
-        }
-      }
-      assert_eq!(stream_err.expect("expected ratio decode error in stream()").code(), Some(HttpErrorCode::DecodeError));
-
-      // 3. Exact 64 KiB payload succeeds (and stays within the 64 KiB ratio floor even with ratio=2);
-      //    64 KiB + 1 byte fails max_body_bytes.
-      let ok_resp = http.request(&server.url_for("/exact-64k"), RequestConfig::new().max_body_bytes(64 * 1024).max_decompression_ratio(2)).await.unwrap();
-      let ok_bytes = ok_resp.bytes().await.unwrap();
-      assert_eq!(ok_bytes.len(), 64 * 1024);
-
-      let over_resp = http.request(&server.url_for("/over-64k"), RequestConfig::new().max_body_bytes(64 * 1024).max_decompression_ratio(0)).await.unwrap();
-      let over_err = over_resp.bytes().await.unwrap_err();
-      assert_eq!(over_err.code(), Some(HttpErrorCode::DecodeError));
-      assert!(over_err.message().contains("max_body_bytes"));
     }
   }
 
@@ -2426,13 +2394,12 @@ pub mod tls_and_h2 {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use cordis_http::{HttpTlsConfig, pq_crypto_provider};
+    use rustls::ServerConfig;
     use rustls::crypto::aws_lc_rs::{self, kx_group};
     use rustls::pki_types::CertificateDer;
-    use rustls::server::WebPkiClientVerifier;
-    use rustls::{RootCertStore, ServerConfig};
 
     use crate::common::TestServer;
-    use crate::common::tls_pki::{pem_certs, pem_key, spawn_tls_raw_server};
+    use crate::common::tls_pki::{build_tls_server_config, pem_certs, spawn_tls_raw_server};
 
     // ECDSA P-256 test PKI (valid 2020-01-01 to 2120-01-01)
     pub const PROP_CA_CERT_PEM: &str = "\
@@ -2545,25 +2512,11 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgob+nsfuGik50Essh
           Arc::new(p)
         }
       };
-      let (server_certs, server_key) = (pem_certs(PROP_SERVER_CERT_PEM), pem_key(PROP_SERVER_KEY_PEM));
       let versions: &[&'static rustls::SupportedProtocolVersion] = match kex_mode {
         ServerKexMode::PqOnly => &[&rustls::version::TLS13],
         ServerKexMode::Hybrid | ServerKexMode::ClassicalOnly => &[&rustls::version::TLS13, &rustls::version::TLS12],
       };
-      let builder = ServerConfig::builder_with_provider(Arc::clone(&provider)).with_protocol_versions(versions).unwrap();
-
-      let mut cfg = if require_client_auth {
-        let mut client_roots = RootCertStore::empty();
-        for cert in pem_certs(PROP_CA_CERT_PEM) {
-          client_roots.add(cert).unwrap();
-        }
-        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), Arc::clone(&provider)).build().expect("build mTLS client verifier");
-        builder.with_client_cert_verifier(verifier).with_single_cert(server_certs, server_key).unwrap()
-      } else {
-        builder.with_no_client_auth().with_single_cert(server_certs, server_key).unwrap()
-      };
-      cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-      Arc::new(cfg)
+      build_tls_server_config(provider, versions, PROP_SERVER_CERT_PEM, PROP_SERVER_KEY_PEM, require_client_auth.then_some(PROP_CA_CERT_PEM))
     }
 
     fn identify_client_label(peer_certs: Option<&[CertificateDer<'_>]>) -> &'static str {
@@ -2876,7 +2829,7 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgob+nsfuGik50Essh
   }
 
   mod mtls {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -2887,11 +2840,12 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgob+nsfuGik50Essh
       to_postcard_bytes, validate_http_config,
     };
     use rustls::pki_types::ServerName;
-    use rustls::server::WebPkiClientVerifier;
-    use rustls::{ClientConnection, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig};
+    use rustls::{ClientConnection, NamedGroup, ProtocolVersion, ServerConfig};
 
     use crate::common::TestServer;
-    use crate::common::tls_pki::{TEST_CA_CERT_PEM, TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM, pem_certs, pem_key, spawn_tls_raw_server, test_tls_config};
+    use crate::common::tls_pki::{
+      TEST_CA_CERT_PEM, TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM, build_tls_server_config, pem_certs, pem_key, read_tls_request_head, spawn_tls_raw_server, test_tls_config,
+    };
 
     const TEST_CLIENT_CERT_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
@@ -2946,42 +2900,22 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
 ";
 
     fn build_mtls_server_config(require_pq_kex: bool) -> Arc<ServerConfig> {
-      let mut client_roots = RootCertStore::empty();
-      for cert in pem_certs(TEST_CA_CERT_PEM) {
-        client_roots.add(cert).unwrap();
-      }
-      let provider = pq_crypto_provider(require_pq_kex);
-      let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), Arc::clone(&provider)).build().expect("build mTLS client verifier");
       let versions: &[&'static rustls::SupportedProtocolVersion] = if require_pq_kex { &[&rustls::version::TLS13] } else { &[&rustls::version::TLS13, &rustls::version::TLS12] };
-      let mut cfg = ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(versions)
-        .unwrap()
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(pem_certs(TEST_SERVER_CERT_PEM), pem_key(TEST_SERVER_KEY_PEM))
-        .unwrap();
-      cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-      Arc::new(cfg)
+      build_tls_server_config(pq_crypto_provider(require_pq_kex), versions, TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM, Some(TEST_CA_CERT_PEM))
     }
 
     async fn spawn_mtls_server(require_pq_kex: bool) -> (TestServer, Arc<AtomicUsize>) {
       let authed_count = Arc::new(AtomicUsize::new(0));
       let authed_srv = Arc::clone(&authed_count);
       let server = spawn_tls_raw_server(build_mtls_server_config(require_pq_kex), move |stream| {
-        let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
-        while let Ok(n @ 1..) = stream.read(&mut tmp) {
-          buf.extend_from_slice(&tmp[..n]);
-          if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-          }
-        }
+        let _ = read_tls_request_head(stream);
         let peer_certs = stream.conn.peer_certificates().map_or(0, |c| c.len());
         if peer_certs == 0 {
           return;
         }
         authed_srv.fetch_add(1, Ordering::SeqCst);
         let body = format!("mtls-ok:certs={peer_certs}");
-        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-        let _ = (stream.write_all(resp.as_bytes()), stream.flush());
+        let _ = (stream.write_all(&crate::common::http_ok_response(body.as_bytes(), false)), stream.flush());
       })
       .await;
       (server, authed_count)
@@ -3002,87 +2936,83 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
       Http::register_with_transport(ctx, HttpConfig::default(), transport).unwrap()
     }
 
-    #[tokio::test]
-    async fn mtls_https_succeeds_with_pem_bundle_and_der_identities() {
-      let _tls_guard = crate::common::tls_cache_read_guard().await;
-      let (srv, authed_count) = spawn_mtls_server(false).await;
-      let port = srv.port();
-      let combined_pem = [TEST_CLIENT_CERT_PEM.as_bytes(), TEST_CLIENT_KEY_PEM.as_bytes()].concat();
+    tls_test! {
+      async fn mtls_https_succeeds_with_pem_bundle_and_der_identities() {
+        let (srv, authed_count) = spawn_mtls_server(false).await;
+        let port = srv.port();
+        let combined_pem = [TEST_CLIENT_CERT_PEM.as_bytes(), TEST_CLIENT_KEY_PEM.as_bytes()].concat();
 
-      let cases = [
-        ("separate-pem", test_tls_config().with_client_identity_pem(TEST_CLIENT_CERT_PEM.as_bytes(), TEST_CLIENT_KEY_PEM.as_bytes())),
-        ("pem-bundle", test_tls_config().with_client_identity_pem_bundle(combined_pem)),
-        ("der-pkcs8", test_tls_config().with_client_identity_der(vec![client_cert_der_bytes()], client_pkcs8_key_der_bytes())),
-        ("der-sec1", test_tls_config().with_client_identity_der(vec![client_cert_der_bytes()], client_sec1_key_der_bytes())),
-      ];
+        let cases = [
+          ("separate-pem", test_tls_config().with_client_identity_pem(TEST_CLIENT_CERT_PEM.as_bytes(), TEST_CLIENT_KEY_PEM.as_bytes())),
+          ("pem-bundle", test_tls_config().with_client_identity_pem_bundle(combined_pem)),
+          ("der-pkcs8", test_tls_config().with_client_identity_der(vec![client_cert_der_bytes()], client_pkcs8_key_der_bytes())),
+          ("der-sec1", test_tls_config().with_client_identity_der(vec![client_cert_der_bytes()], client_sec1_key_der_bytes())),
+        ];
 
-      for (label, tls_cfg) in cases {
+        for (label, tls_cfg) in cases {
+          let ctx = Context::new();
+          let http = make_http_with_tls(&ctx, tls_cfg);
+          let resp = http.request(&format!("https://localhost:{port}/mtls/{label}"), RequestConfig::new()).await.unwrap_or_else(|e| panic!("HTTPS mTLS failed for {label}: {e}"));
+          assert_eq!(resp.status, 200);
+          assert_eq!(resp.text().await.unwrap(), "mtls-ok:certs=1");
+          ctx.fiber().dispose().await.unwrap();
+        }
+        assert_eq!(authed_count.load(Ordering::SeqCst), 4);
+      }
+
+      async fn mtls_server_rejects_missing_and_untrusted_client_identities() {
+        let (srv, authed_count) = spawn_mtls_server(false).await;
+        let port = srv.port();
+
+        for (path, tls) in
+          [("/no-id", test_tls_config()), ("/untrusted", test_tls_config().with_client_identity_pem(TEST_UNTRUSTED_CLIENT_CERT_PEM.as_bytes(), TEST_UNTRUSTED_CLIENT_KEY_PEM.as_bytes()))]
+        {
+          let ctx = Context::new();
+          let http = make_http_with_tls(&ctx, tls);
+          let err = http.request(&format!("https://localhost:{port}{path}"), RequestConfig::new().timeout(3_000)).await.expect_err("invalid client cert must be rejected");
+          assert_ne!(err.code(), Some(HttpErrorCode::ConfigError));
+          ctx.fiber().dispose().await.unwrap();
+        }
+        assert_eq!(authed_count.load(Ordering::SeqCst), 0);
+      }
+
+      async fn mtls_preserves_strict_pq_x25519mlkem768_key_exchange() {
+        let (srv, authed_count) = spawn_mtls_server(true).await;
+        let port = srv.port();
+
+        let strict_mtls = HttpTlsConfig::new()
+          .with_webpki_roots(false)
+          .with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes())
+          .with_require_pq_kex(true)
+          .with_client_identity_pem(TEST_CLIENT_CERT_PEM.as_bytes(), TEST_CLIENT_KEY_PEM.as_bytes());
+
+        let rustls_cfg = build_rustls_client_config(&strict_mtls, vec![b"http/1.1".to_vec()]).expect("client tls");
+        let (proto, kex_name) = tokio::task::spawn_blocking(move || {
+          let server_name = ServerName::try_from("localhost").unwrap();
+          let mut conn = ClientConnection::new(rustls_cfg, server_name).unwrap();
+          let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+          tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+          tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+          conn.complete_io(&mut tcp).expect("PQ mTLS handshake");
+          let proto = conn.protocol_version();
+          let kex_name = conn.negotiated_key_exchange_group().expect("negotiated key exchange group").name();
+          (proto, kex_name)
+        })
+        .await
+        .unwrap();
+        assert_eq!(proto, Some(ProtocolVersion::TLSv1_3));
+        assert_eq!(kex_name, NamedGroup::X25519MLKEM768);
+
         let ctx = Context::new();
-        let http = make_http_with_tls(&ctx, tls_cfg);
-        let resp = http.request(&format!("https://localhost:{port}/mtls/{label}"), RequestConfig::new()).await.unwrap_or_else(|e| panic!("HTTPS mTLS failed for {label}: {e}"));
+        let http = make_http_with_tls(&ctx, strict_mtls);
+
+        let resp = http.request(&format!("https://localhost:{port}/pq-mtls"), RequestConfig::new()).await.expect("strict PQ mTLS HTTPS GET");
         assert_eq!(resp.status, 200);
         assert_eq!(resp.text().await.unwrap(), "mtls-ok:certs=1");
+
         ctx.fiber().dispose().await.unwrap();
+        assert!(authed_count.load(Ordering::SeqCst) >= 1);
       }
-      assert_eq!(authed_count.load(Ordering::SeqCst), 4);
-    }
-
-    #[tokio::test]
-    async fn mtls_server_rejects_missing_and_untrusted_client_identities() {
-      let _tls_guard = crate::common::tls_cache_read_guard().await;
-      let (srv, authed_count) = spawn_mtls_server(false).await;
-      let port = srv.port();
-
-      for (path, tls) in
-        [("/no-id", test_tls_config()), ("/untrusted", test_tls_config().with_client_identity_pem(TEST_UNTRUSTED_CLIENT_CERT_PEM.as_bytes(), TEST_UNTRUSTED_CLIENT_KEY_PEM.as_bytes()))]
-      {
-        let ctx = Context::new();
-        let http = make_http_with_tls(&ctx, tls);
-        let err = http.request(&format!("https://localhost:{port}{path}"), RequestConfig::new().timeout(3_000)).await.expect_err("invalid client cert must be rejected");
-        assert_ne!(err.code(), Some(HttpErrorCode::ConfigError));
-        ctx.fiber().dispose().await.unwrap();
-      }
-      assert_eq!(authed_count.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn mtls_preserves_strict_pq_x25519mlkem768_key_exchange() {
-      let _tls_guard = crate::common::tls_cache_read_guard().await;
-      let (srv, authed_count) = spawn_mtls_server(true).await;
-      let port = srv.port();
-
-      let strict_mtls = HttpTlsConfig::new()
-        .with_webpki_roots(false)
-        .with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes())
-        .with_require_pq_kex(true)
-        .with_client_identity_pem(TEST_CLIENT_CERT_PEM.as_bytes(), TEST_CLIENT_KEY_PEM.as_bytes());
-
-      let rustls_cfg = build_rustls_client_config(&strict_mtls, vec![b"http/1.1".to_vec()]).expect("client tls");
-      let (proto, kex_name) = tokio::task::spawn_blocking(move || {
-        let server_name = ServerName::try_from("localhost").unwrap();
-        let mut conn = ClientConnection::new(rustls_cfg, server_name).unwrap();
-        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
-        conn.complete_io(&mut tcp).expect("PQ mTLS handshake");
-        let proto = conn.protocol_version();
-        let kex_name = conn.negotiated_key_exchange_group().expect("negotiated key exchange group").name();
-        (proto, kex_name)
-      })
-      .await
-      .unwrap();
-      assert_eq!(proto, Some(ProtocolVersion::TLSv1_3));
-      assert_eq!(kex_name, NamedGroup::X25519MLKEM768);
-
-      let ctx = Context::new();
-      let http = make_http_with_tls(&ctx, strict_mtls);
-
-      let resp = http.request(&format!("https://localhost:{port}/pq-mtls"), RequestConfig::new()).await.expect("strict PQ mTLS HTTPS GET");
-      assert_eq!(resp.status, 200);
-      assert_eq!(resp.text().await.unwrap(), "mtls-ok:certs=1");
-
-      ctx.fiber().dispose().await.unwrap();
-      assert!(authed_count.load(Ordering::SeqCst) >= 1);
     }
 
     #[test]
@@ -3151,152 +3081,132 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
-    use cordis_core::Context;
     use cordis_http::{
-      ClientIdentity, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, NtexHttpTransport, NtexTransportConfig, RedirectMode, RequestConfig, RetryConfig, cached_http_rustls_client_config,
-      validate_http_config, validated_tls_cache_builds,
+      ClientIdentity, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, RedirectMode, RequestConfig, RetryConfig, cached_http_rustls_client_config, validate_http_config, validated_tls_cache_builds,
     };
 
     use super::propagation_server::{PROP_CA_CERT_PEM, ServerKexMode, TEST_CLIENT_A_CERT_PEM, TEST_CLIENT_B_KEY_PEM, cert_der, mtls_config_a, mtls_config_b, spawn_tls_server};
+    use crate::common::{http_client, http_default, http_with_workers, req_text, req_with_config};
 
-    fn req_with_config(cfg: HttpConfig) -> RequestConfig {
-      RequestConfig { config: cfg, ..RequestConfig::new() }
-    }
+    tls_test! {
+      async fn extended_client_custom_ca_and_mtls_succeeds_while_root_fails() {
+        let (srv, _conns) = spawn_tls_server(true, ServerKexMode::Hybrid).await;
+        let port = srv.port();
 
-    fn register_with_workers(workers: usize) -> (Context, Arc<NtexHttpTransport>, Http) {
-      let ctx = Context::new();
-      let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(workers)).unwrap());
-      let root = Http::register_with_transport(&ctx, HttpConfig::default(), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>).unwrap();
-      (ctx, transport, root)
-    }
+        let (ctx, transport, root) = http_with_workers(2);
+        let initial_threads = transport.thread_count();
 
-    #[tokio::test]
-    async fn extended_client_custom_ca_and_mtls_succeeds_while_root_fails() {
-      let _tls_guard = crate::common::tls_cache_read_guard().await;
-      let (srv, _conns) = spawn_tls_server(true, ServerKexMode::Hybrid).await;
-      let port = srv.port();
+        let root_err = root.request(&format!("https://localhost:{port}/root"), RequestConfig::new().timeout(3_000)).await.expect_err("root client must fail verification against custom CA mTLS server");
+        assert_ne!(root_err.code(), Some(HttpErrorCode::ConfigError));
 
-      let (ctx, transport, root) = register_with_workers(2);
-      let initial_threads = transport.thread_count();
+        let extended = root.extend(HttpConfig::default().with_tls(mtls_config_a()));
 
-      let root_err = root.request(&format!("https://localhost:{port}/root"), RequestConfig::new().timeout(3_000)).await.expect_err("root client must fail verification against custom CA mTLS server");
-      assert_ne!(root_err.code(), Some(HttpErrorCode::ConfigError));
+        let resp = extended.request(&format!("https://localhost:{port}/extended"), RequestConfig::new()).await.expect("extended client HTTPS mTLS must succeed");
+        assert_eq!(resp.status, 200);
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("client=client-a:path=/extended"), "unexpected body: {body}");
 
-      let extended = root.extend(HttpConfig::default().with_tls(mtls_config_a()));
+        assert_eq!(transport.thread_count(), initial_threads, "custom TLS overrides must not spawn additional ntex worker threads");
 
-      let resp = extended.request(&format!("https://localhost:{port}/extended"), RequestConfig::new()).await.expect("extended client HTTPS mTLS must succeed");
-      assert_eq!(resp.status, 200);
-      let body = resp.text().await.unwrap();
-      assert!(body.contains("client=client-a:path=/extended"), "unexpected body: {body}");
-
-      assert_eq!(transport.thread_count(), initial_threads, "custom TLS overrides must not spawn additional ntex worker threads");
-
-      ctx.fiber().dispose().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn context_intercept_and_per_request_override_enforce_pq_and_ca_for_http() {
-      let _tls_guard = crate::common::tls_cache_read_guard().await;
-      let (pq_srv, _) = spawn_tls_server(false, ServerKexMode::PqOnly).await;
-      let (classical_srv, _) = spawn_tls_server(false, ServerKexMode::ClassicalOnly).await;
-
-      let root_tls = HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(PROP_CA_CERT_PEM.as_bytes()).with_require_pq_kex(false);
-      let strict_pq_tls = HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(PROP_CA_CERT_PEM.as_bytes()).with_require_pq_kex(true);
-
-      let ctx = Context::new();
-      let root = Http::register(&ctx, HttpConfig::default().with_tls(root_tls)).unwrap();
-
-      let baseline = root.request(&format!("https://localhost:{}/baseline", classical_srv.port()), RequestConfig::new()).await.expect("root client must connect to classical-only server");
-      assert_eq!(baseline.status, 200);
-
-      let child_ctx = ctx.extend().intercept::<Http>(HttpConfig::default().with_tls(strict_pq_tls.clone()));
-      let intercepted_http = root.for_context(&child_ctx);
-
-      let pq_resp =
-        intercepted_http.request(&format!("https://localhost:{}/intercept-pq", pq_srv.port()), RequestConfig::new()).await.expect("intercepted strict PQ HTTP must succeed against PQ server");
-      assert_eq!(pq_resp.status, 200);
-
-      let classical_err = intercepted_http
-        .request(&format!("https://localhost:{}/intercept-classical", classical_srv.port()), RequestConfig::new().timeout(3_000))
-        .await
-        .expect_err("intercepted strict PQ HTTP must reject classical-only server");
-      assert_ne!(classical_err.code(), Some(HttpErrorCode::ConfigError));
-
-      let req_pq_resp = root
-        .request(&format!("https://localhost:{}/per-req-pq", pq_srv.port()), req_with_config(HttpConfig::default().with_tls(strict_pq_tls.clone())))
-        .await
-        .expect("per-request strict PQ HTTP must succeed against PQ server");
-      assert_eq!(req_pq_resp.status, 200);
-
-      assert!(
-        root.request(&format!("https://localhost:{}/per-req-classical", classical_srv.port()), req_with_config(HttpConfig::default().with_tls(strict_pq_tls)).timeout(3_000)).await.is_err(),
-        "per-request strict PQ HTTP must reject classical-only server"
-      );
-
-      ctx.fiber().dispose().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn distinct_mtls_identities_never_share_pooled_keep_alive_connections() {
-      let _tls_guard = crate::common::tls_cache_read_guard().await;
-      let (srv, conn_counter) = spawn_tls_server(true, ServerKexMode::Hybrid).await;
-      let addr = srv.addr();
-      let url = format!("https://localhost:{}/pool", srv.port());
-
-      let (ctx, _transport, root) = register_with_workers(1);
-
-      let client_a = root.extend(HttpConfig::default().with_tls(mtls_config_a()));
-      let client_b = root.extend(HttpConfig::default().with_tls(mtls_config_b()));
-
-      let a1 = client_a.request(&url, RequestConfig::new()).await.unwrap().text().await.unwrap();
-      let b1 = client_b.request(&url, RequestConfig::new()).await.unwrap().text().await.unwrap();
-      let a2 = client_a.request(&url, RequestConfig::new()).await.unwrap().text().await.unwrap();
-      let b2 = client_b.request(&url, RequestConfig::new()).await.unwrap().text().await.unwrap();
-
-      assert!(a1.contains("client=client-a"), "a1={a1}");
-      assert!(b1.contains("client=client-b"), "b1={b1}");
-      assert_eq!(a1, a2, "client-a should reuse its own keep-alive socket");
-      assert_eq!(b1, b2, "client-b should reuse its own keep-alive socket");
-      assert_ne!(a1.split(':').next(), b1.split(':').next(), "client-a and client-b must never share a keep-alive connection: a1={a1}, b1={b1}");
-      assert_eq!(conn_counter.load(Ordering::SeqCst), 2);
-
-      let timeout_cfg = HttpConfig { connect_timeout: Some(3_000), ..HttpConfig::default() };
-      let a_to = client_a.request(&url, req_with_config(timeout_cfg.clone())).await.unwrap().text().await.unwrap();
-      let b_to = client_b.request(&url, req_with_config(timeout_cfg)).await.unwrap().text().await.unwrap();
-      assert!(a_to.contains("client=client-a"), "a_to={a_to}");
-      assert!(b_to.contains("client=client-b"), "b_to={b_to}");
-      assert_ne!(a_to.split(':').next(), b_to.split(':').next());
-
-      let a_pin = client_a.request(&url, RequestConfig::new().pinned_addrs(vec![addr])).await.unwrap().text().await.unwrap();
-      let b_pin = client_b.request(&url, RequestConfig::new().pinned_addrs(vec![addr])).await.unwrap().text().await.unwrap();
-      assert!(a_pin.contains("client=client-a"), "a_pin={a_pin}");
-      assert!(b_pin.contains("client=client-b"), "b_pin={b_pin}");
-      assert_ne!(a_pin.split(':').next(), b_pin.split(':').next());
-
-      ctx.fiber().dispose().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn invalid_tls_override_fails_closed_for_http() {
-      let _tls_guard = crate::common::tls_cache_read_guard().await;
-      let ctx = Context::new();
-      let root = Http::register(&ctx, HttpConfig::default()).unwrap();
-
-      let invalid_configs: Vec<(&str, HttpTlsConfig)> = vec![
-        ("invalid-pem-ca", HttpTlsConfig::new().with_custom_ca_pem(b"not-a-pem-cert".to_vec())),
-        ("invalid-pem-client-key", HttpTlsConfig::new().with_client_identity_pem(TEST_CLIENT_A_CERT_PEM.as_bytes(), b"not-a-private-key".to_vec())),
-        ("invalid-der-client-key", HttpTlsConfig::new().with_client_identity(ClientIdentity::from_der(vec![cert_der(TEST_CLIENT_A_CERT_PEM)], vec![0xFF, 0x00, 0x01]))),
-        ("mismatched-cert-and-key", HttpTlsConfig::new().with_client_identity_pem(TEST_CLIENT_A_CERT_PEM.as_bytes(), TEST_CLIENT_B_KEY_PEM.as_bytes())),
-      ];
-
-      for (label, bad_tls) in invalid_configs {
-        let extended = root.extend(HttpConfig::default().with_tls(bad_tls));
-
-        let http_err = extended.request("https://127.0.0.1:1/never-dialed", RequestConfig::new()).await.expect_err(&format!("HTTP must fail closed for {label}"));
-        assert_eq!(http_err.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError for HTTP {label}, got: {http_err}");
+        ctx.fiber().dispose().await.unwrap();
       }
 
-      ctx.fiber().dispose().await.unwrap();
+      async fn context_intercept_and_per_request_override_enforce_pq_and_ca_for_http() {
+        let (pq_srv, _) = spawn_tls_server(false, ServerKexMode::PqOnly).await;
+        let (classical_srv, _) = spawn_tls_server(false, ServerKexMode::ClassicalOnly).await;
+
+        let root_tls = HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(PROP_CA_CERT_PEM.as_bytes()).with_require_pq_kex(false);
+        let strict_pq_tls = HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(PROP_CA_CERT_PEM.as_bytes()).with_require_pq_kex(true);
+
+        let (ctx, root) = http_client(HttpConfig::default().with_tls(root_tls));
+
+        let baseline = root.request(&format!("https://localhost:{}/baseline", classical_srv.port()), RequestConfig::new()).await.expect("root client must connect to classical-only server");
+        assert_eq!(baseline.status, 200);
+
+        let child_ctx = ctx.extend().intercept::<Http>(HttpConfig::default().with_tls(strict_pq_tls.clone()));
+        let intercepted_http = root.for_context(&child_ctx);
+
+        let pq_resp =
+          intercepted_http.request(&format!("https://localhost:{}/intercept-pq", pq_srv.port()), RequestConfig::new()).await.expect("intercepted strict PQ HTTP must succeed against PQ server");
+        assert_eq!(pq_resp.status, 200);
+
+        let classical_err = intercepted_http
+          .request(&format!("https://localhost:{}/intercept-classical", classical_srv.port()), RequestConfig::new().timeout(3_000))
+          .await
+          .expect_err("intercepted strict PQ HTTP must reject classical-only server");
+        assert_ne!(classical_err.code(), Some(HttpErrorCode::ConfigError));
+
+        let req_pq_resp = root
+          .request(&format!("https://localhost:{}/per-req-pq", pq_srv.port()), req_with_config(HttpConfig::default().with_tls(strict_pq_tls.clone())))
+          .await
+          .expect("per-request strict PQ HTTP must succeed against PQ server");
+        assert_eq!(req_pq_resp.status, 200);
+
+        assert!(
+          root.request(&format!("https://localhost:{}/per-req-classical", classical_srv.port()), req_with_config(HttpConfig::default().with_tls(strict_pq_tls)).timeout(3_000)).await.is_err(),
+          "per-request strict PQ HTTP must reject classical-only server"
+        );
+
+        ctx.fiber().dispose().await.unwrap();
+      }
+
+      async fn distinct_mtls_identities_never_share_pooled_keep_alive_connections() {
+        let (srv, conn_counter) = spawn_tls_server(true, ServerKexMode::Hybrid).await;
+        let addr = srv.addr();
+        let url = format!("https://localhost:{}/pool", srv.port());
+
+        let (ctx, _transport, root) = http_with_workers(1);
+
+        let client_a = root.extend(HttpConfig::default().with_tls(mtls_config_a()));
+        let client_b = root.extend(HttpConfig::default().with_tls(mtls_config_b()));
+
+        let a1 = req_text(&client_a, &url, RequestConfig::new()).await;
+        let b1 = req_text(&client_b, &url, RequestConfig::new()).await;
+        let a2 = req_text(&client_a, &url, RequestConfig::new()).await;
+        let b2 = req_text(&client_b, &url, RequestConfig::new()).await;
+
+        assert!(a1.contains("client=client-a"), "a1={a1}");
+        assert!(b1.contains("client=client-b"), "b1={b1}");
+        assert_eq!(a1, a2, "client-a should reuse its own keep-alive socket");
+        assert_eq!(b1, b2, "client-b should reuse its own keep-alive socket");
+        assert_ne!(a1.split(':').next(), b1.split(':').next(), "client-a and client-b must never share a keep-alive connection: a1={a1}, b1={b1}");
+        assert_eq!(conn_counter.load(Ordering::SeqCst), 2);
+
+        let timeout_cfg = HttpConfig { connect_timeout: Some(3_000), ..HttpConfig::default() };
+        let a_to = req_text(&client_a, &url, req_with_config(timeout_cfg.clone())).await;
+        let b_to = req_text(&client_b, &url, req_with_config(timeout_cfg)).await;
+        assert!(a_to.contains("client=client-a"), "a_to={a_to}");
+        assert!(b_to.contains("client=client-b"), "b_to={b_to}");
+        assert_ne!(a_to.split(':').next(), b_to.split(':').next());
+
+        let a_pin = req_text(&client_a, &url, RequestConfig::new().pinned_addrs(vec![addr])).await;
+        let b_pin = req_text(&client_b, &url, RequestConfig::new().pinned_addrs(vec![addr])).await;
+        assert!(a_pin.contains("client=client-a"), "a_pin={a_pin}");
+        assert!(b_pin.contains("client=client-b"), "b_pin={b_pin}");
+        assert_ne!(a_pin.split(':').next(), b_pin.split(':').next());
+
+        ctx.fiber().dispose().await.unwrap();
+      }
+
+      async fn invalid_tls_override_fails_closed_for_http() {
+        let (ctx, root) = http_default();
+
+        let invalid_configs: Vec<(&str, HttpTlsConfig)> = vec![
+          ("invalid-pem-ca", HttpTlsConfig::new().with_custom_ca_pem(b"not-a-pem-cert".to_vec())),
+          ("invalid-pem-client-key", HttpTlsConfig::new().with_client_identity_pem(TEST_CLIENT_A_CERT_PEM.as_bytes(), b"not-a-private-key".to_vec())),
+          ("invalid-der-client-key", HttpTlsConfig::new().with_client_identity(ClientIdentity::from_der(vec![cert_der(TEST_CLIENT_A_CERT_PEM)], vec![0xFF, 0x00, 0x01]))),
+          ("mismatched-cert-and-key", HttpTlsConfig::new().with_client_identity_pem(TEST_CLIENT_A_CERT_PEM.as_bytes(), TEST_CLIENT_B_KEY_PEM.as_bytes())),
+        ];
+
+        for (label, bad_tls) in invalid_configs {
+          let extended = root.extend(HttpConfig::default().with_tls(bad_tls));
+
+          let http_err = extended.request("https://127.0.0.1:1/never-dialed", RequestConfig::new()).await.expect_err(&format!("HTTP must fail closed for {label}"));
+          assert_eq!(http_err.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError for HTTP {label}, got: {http_err}");
+        }
+
+        ctx.fiber().dispose().await.unwrap();
+      }
     }
 
     #[tokio::test]
@@ -3305,7 +3215,7 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
       let (srv, _) = spawn_tls_server(true, ServerKexMode::Hybrid).await;
       let port = srv.port();
 
-      let (ctx, transport, root) = register_with_workers(2);
+      let (ctx, transport, root) = http_with_workers(2);
 
       let builds_0 = transport.tls_cache_builds();
       let _ = root.request(&format!("https://localhost:{port}/root-match"), req_with_config(HttpConfig::default().with_tls(HttpTlsConfig::default())).timeout(2_000)).await;
@@ -3351,8 +3261,7 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
       let (srv, _) = spawn_tls_server(true, ServerKexMode::Hybrid).await;
       let port = srv.port();
 
-      let ctx = Context::new();
-      let root = Http::register(&ctx, HttpConfig::default()).unwrap();
+      let (ctx, root) = http_default();
       let extended = root.extend(HttpConfig {
         tls: Some(mtls_config_a()),
         redirect: Some(RedirectMode::Follow),
@@ -3379,7 +3288,7 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
       let (srv, _) = spawn_tls_server(true, ServerKexMode::Hybrid).await;
       let url = format!("https://localhost:{}/shared-cache", srv.port());
 
-      let (ctx, transport, root) = register_with_workers(1);
+      let (ctx, transport, root) = http_with_workers(1);
 
       let make_unique_mtls = || mtls_config_a().with_session_cache_capacity(777);
       let tls_initial = make_unique_mtls();
@@ -3579,106 +3488,100 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
       assert_eq!(post_resp.text().await.unwrap(), format!("proto={proto};hdr={hdr};body={body}"));
     }
 
-    #[tokio::test]
-    async fn h2_alpn_negotiation_and_request_response_roundtrip() {
-      let _tls_guard = crate::common::tls_cache_read_guard().await;
-      let srv = TestTlsServer::spawn(vec![b"h2".to_vec(), b"http/1.1".to_vec()], 1);
-      let tls = test_tls_config();
+    tls_test! {
+      async fn h2_alpn_negotiation_and_request_response_roundtrip() {
+        let srv = TestTlsServer::spawn(vec![b"h2".to_vec(), b"http/1.1".to_vec()], 1);
+        let tls = test_tls_config();
 
-      let rustls_cfg = build_rustls_client_config(&tls, vec![b"h2".to_vec(), b"http/1.1".to_vec()]).unwrap();
-      let port = srv.port;
-      let negotiated_alpn = tokio::task::spawn_blocking(move || {
-        let server_name = ServerName::try_from("localhost").unwrap();
-        let mut conn = ClientConnection::new(rustls_cfg, server_name).unwrap();
-        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
-        conn.complete_io(&mut tcp).expect("TLS/H2 ALPN handshake");
-        conn.alpn_protocol().map(|p| p.to_vec())
-      })
-      .await
-      .unwrap();
-      assert_eq!(negotiated_alpn.as_deref(), Some(b"h2".as_slice()));
+        let rustls_cfg = build_rustls_client_config(&tls, vec![b"h2".to_vec(), b"http/1.1".to_vec()]).unwrap();
+        let port = srv.port;
+        let negotiated_alpn = tokio::task::spawn_blocking(move || {
+          let server_name = ServerName::try_from("localhost").unwrap();
+          let mut conn = ClientConnection::new(rustls_cfg, server_name).unwrap();
+          let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+          tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+          tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+          conn.complete_io(&mut tcp).expect("TLS/H2 ALPN handshake");
+          conn.alpn_protocol().map(|p| p.to_vec())
+        })
+        .await
+        .unwrap();
+        assert_eq!(negotiated_alpn.as_deref(), Some(b"h2".as_slice()));
 
-      let ctx = Context::new();
-      let http = make_http(&ctx, 1, tls);
-      assert_version_and_echo(&http, srv.port, "HTTP/2.0", "cordis-h2", "hello-http2-payload").await;
-      ctx.fiber().dispose().await.unwrap();
-      srv.shutdown().await;
-    }
+        let ctx = Context::new();
+        let http = make_http(&ctx, 1, tls);
+        assert_version_and_echo(&http, srv.port, "HTTP/2.0", "cordis-h2", "hello-http2-payload").await;
+        ctx.fiber().dispose().await.unwrap();
+        srv.shutdown().await;
+      }
 
-    #[tokio::test]
-    async fn h2_multiplexed_concurrent_requests_over_single_worker() {
-      let _tls_guard = crate::common::tls_cache_read_guard().await;
-      const CONCURRENCY: usize = 4;
-      let srv = TestTlsServer::spawn(vec![b"h2".to_vec()], CONCURRENCY);
-      let ctx = Context::new();
-      let http = make_http(&ctx, 1, test_tls_config());
+      async fn h2_multiplexed_concurrent_requests_over_single_worker() {
+        const CONCURRENCY: usize = 4;
+        let srv = TestTlsServer::spawn(vec![b"h2".to_vec()], CONCURRENCY);
+        let ctx = Context::new();
+        let http = make_http(&ctx, 1, test_tls_config());
 
-      let futs = (0..CONCURRENCY).map(|i| {
-        let http = http.clone();
-        let url = format!("https://127.0.0.1:{}/barrier?id={i}", srv.port);
-        async move {
-          let resp = http.get(url).timeout(5_000).send().await.unwrap_or_else(|e| panic!("H2 multiplexed request {i} failed: {e}"));
-          assert_eq!((resp.status, resp.headers.get("x-proto")), (200, Some("HTTP/2.0")));
-          (i, resp.text().await.unwrap())
+        let futs = (0..CONCURRENCY).map(|i| {
+          let http = http.clone();
+          let url = format!("https://127.0.0.1:{}/barrier?id={i}", srv.port);
+          async move {
+            let resp = http.get(url).timeout(5_000).send().await.unwrap_or_else(|e| panic!("H2 multiplexed request {i} failed: {e}"));
+            assert_eq!((resp.status, resp.headers.get("x-proto")), (200, Some("HTTP/2.0")));
+            (i, resp.text().await.unwrap())
+          }
+        });
+
+        for (i, text) in futures_util::future::join_all(futs).await {
+          assert!(text.starts_with(&format!("proto=HTTP/2.0;query=id={i};")), "unexpected H2 barrier response for {i}: {text}");
         }
-      });
+        assert!(srv.state.peak_in_flight.load(Ordering::SeqCst) >= CONCURRENCY, "expected at least {CONCURRENCY} concurrent in-flight H2 streams");
 
-      for (i, text) in futures_util::future::join_all(futs).await {
-        assert!(text.starts_with(&format!("proto=HTTP/2.0;query=id={i};")), "unexpected H2 barrier response for {i}: {text}");
-      }
-      assert!(srv.state.peak_in_flight.load(Ordering::SeqCst) >= CONCURRENCY, "expected at least {CONCURRENCY} concurrent in-flight H2 streams");
-
-      ctx.fiber().dispose().await.unwrap();
-      srv.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn h2_error_handling_cancellation_and_timeout() {
-      let _tls_guard = crate::common::tls_cache_read_guard().await;
-      let srv = TestTlsServer::spawn(vec![b"h2".to_vec()], 1);
-      let ctx = Context::new();
-      let http = make_http(&ctx, 1, test_tls_config());
-
-      for (path, status) in [("/status/404", 404), ("/status/500", 500)] {
-        let err = http.get(format!("https://127.0.0.1:{}{path}", srv.port)).send().await.unwrap().error_for_status().expect_err("must produce StatusError");
-        assert_eq!((err.code(), err.status()), (Some(HttpErrorCode::StatusError), Some(status)));
+        ctx.fiber().dispose().await.unwrap();
+        srv.shutdown().await;
       }
 
-      let ctrl = AbortController::new();
-      let sig = ctrl.signal();
-      let started = Arc::clone(&srv.state.slow_started);
-      let abort_task = tokio::spawn(async move {
-        started.notified().await;
-        ctrl.abort_with_reason("cancel-h2-stream");
-      });
+      async fn h2_error_handling_cancellation_and_timeout() {
+        let srv = TestTlsServer::spawn(vec![b"h2".to_vec()], 1);
+        let ctx = Context::new();
+        let http = make_http(&ctx, 1, test_tls_config());
 
-      let cancel_err = http.get(format!("https://127.0.0.1:{}/slow", srv.port)).signal(sig).send().await.expect_err("aborted H2 request must return Aborted");
-      abort_task.await.unwrap();
-      assert_eq!(cancel_err.code(), Some(HttpErrorCode::Aborted));
-      assert!(cancel_err.message().contains("cancel-h2-stream"));
+        for (path, status) in [("/status/404", 404), ("/status/500", 500)] {
+          let err = http.get(format!("https://127.0.0.1:{}{path}", srv.port)).send().await.unwrap().error_for_status().expect_err("must produce StatusError");
+          assert_eq!((err.code(), err.status()), (Some(HttpErrorCode::StatusError), Some(status)));
+        }
 
-      let after_cancel = http.get(format!("https://127.0.0.1:{}/version", srv.port)).send().await.expect("H2 client must recover after cancelled stream");
-      assert_eq!((after_cancel.status, after_cancel.headers.get("x-proto")), (200, Some("HTTP/2.0")));
-      assert_eq!(after_cancel.text().await.unwrap(), "HTTP/2.0");
+        let ctrl = AbortController::new();
+        let sig = ctrl.signal();
+        let started = Arc::clone(&srv.state.slow_started);
+        let abort_task = tokio::spawn(async move {
+          started.notified().await;
+          ctrl.abort_with_reason("cancel-h2-stream");
+        });
 
-      let timeout_err = http.get(format!("https://127.0.0.1:{}/slow", srv.port)).timeout(150).send().await.expect_err("slow H2 request must time out");
-      assert_eq!(timeout_err.code(), Some(HttpErrorCode::Timeout));
+        let cancel_err = http.get(format!("https://127.0.0.1:{}/slow", srv.port)).signal(sig).send().await.expect_err("aborted H2 request must return Aborted");
+        abort_task.await.unwrap();
+        assert_eq!(cancel_err.code(), Some(HttpErrorCode::Aborted));
+        assert!(cancel_err.message().contains("cancel-h2-stream"));
 
-      ctx.fiber().dispose().await.unwrap();
-      srv.shutdown().await;
-    }
+        let after_cancel = http.get(format!("https://127.0.0.1:{}/version", srv.port)).send().await.expect("H2 client must recover after cancelled stream");
+        assert_eq!((after_cancel.status, after_cancel.headers.get("x-proto")), (200, Some("HTTP/2.0")));
+        assert_eq!(after_cancel.text().await.unwrap(), "HTTP/2.0");
 
-    #[tokio::test]
-    async fn h2_client_falls_back_to_http11_when_server_only_offers_http11() {
-      let _tls_guard = crate::common::tls_cache_read_guard().await;
-      let srv = TestTlsServer::spawn(vec![b"http/1.1".to_vec()], 1);
-      let ctx = Context::new();
-      let http = make_http(&ctx, 1, test_tls_config());
-      assert_version_and_echo(&http, srv.port, "HTTP/1.1", "fallback-h1", "fallback-body").await;
-      ctx.fiber().dispose().await.unwrap();
-      srv.shutdown().await;
+        let timeout_err = http.get(format!("https://127.0.0.1:{}/slow", srv.port)).timeout(150).send().await.expect_err("slow H2 request must time out");
+        assert_eq!(timeout_err.code(), Some(HttpErrorCode::Timeout));
+
+        ctx.fiber().dispose().await.unwrap();
+        srv.shutdown().await;
+      }
+
+      async fn h2_client_falls_back_to_http11_when_server_only_offers_http11() {
+        let srv = TestTlsServer::spawn(vec![b"http/1.1".to_vec()], 1);
+        let ctx = Context::new();
+        let http = make_http(&ctx, 1, test_tls_config());
+        assert_version_and_echo(&http, srv.port, "HTTP/1.1", "fallback-h1", "fallback-body").await;
+        ctx.fiber().dispose().await.unwrap();
+        srv.shutdown().await;
+      }
     }
   }
 }
@@ -4112,7 +4015,7 @@ mod hardening_and_perf {
     let payload = b"chunked-despite-zero-content-length";
     let ctx = Context::new();
     let http = Http::register_with_transport(&ctx, HttpConfig::default(), Arc::new(ChunkedZeroClTransport(gzip_bytes(payload)))).unwrap();
-    let text = http.get("http://example.invalid/cl0-chunked").send().await.unwrap().text().await.unwrap();
+    let text = crate::common::get_text(&http, "http://example.invalid/cl0-chunked").await;
     assert_eq!(text, "chunked-despite-zero-content-length");
     ctx.fiber().dispose().await.unwrap();
   }
