@@ -548,9 +548,12 @@ impl IpRange {
     Some(Self(ip, p))
   }
   pub fn contains(self, ip: IpAddr) -> bool {
-    match (self.0, normalize_ip(ip)) {
-      (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) & Self::mask_v4(self.1)) == (u32::from(b) & Self::mask_v4(self.1)),
+    match (self.0, ip) {
       (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) & Self::mask_v6(self.1)) == (u128::from(b) & Self::mask_v6(self.1)),
+      (IpAddr::V4(a), _) => match normalize_ip(ip) {
+        IpAddr::V4(b) => (u32::from(a) & Self::mask_v4(self.1)) == (u32::from(b) & Self::mask_v4(self.1)),
+        IpAddr::V6(_) => false,
+      },
       _ => false,
     }
   }

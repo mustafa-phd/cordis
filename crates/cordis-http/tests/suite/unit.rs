@@ -655,3 +655,46 @@ mod response_helpers {
     assert_eq!(errored.chunk().await.unwrap(), None);
   }
 }
+
+mod http_helpers {
+  use cordis_http::{is_valid_http_field_value, mime_type_for_path};
+
+  #[test]
+  fn is_valid_http_field_value_boundaries() {
+    for valid in ["", "text/plain; charset=utf-8", " ", "~", "a\tb", "\t", "café", "日本語", "obs-\u{0080}-text"] {
+      assert!(is_valid_http_field_value(valid), "expected valid HTTP field value: {valid:?}");
+    }
+    for invalid in ["\x00", "bad\x00val", "\x08", "\x0B", "\x0C", "\x1F", "\x7F", "ok\r\nX-Injected: 1", "line1\rline2", "line1\nline2"] {
+      assert!(!is_valid_http_field_value(invalid), "expected invalid HTTP field value: {invalid:?}");
+    }
+  }
+
+  #[test]
+  fn mime_type_for_path_boundaries() {
+    let expected = [
+      ("index.html", "text/html; charset=utf-8"),
+      ("INDEX.HTM", "text/html; charset=utf-8"),
+      ("STYLE.CSS", "text/css; charset=utf-8"),
+      ("bundle.min.js", "text/javascript; charset=utf-8"),
+      ("App.MJS", "text/javascript; charset=utf-8"),
+      ("data.v1.JSON", "application/json; charset=utf-8"),
+      ("notes.MD", "text/plain; charset=utf-8"),
+      ("image.SVG", "image/svg+xml"),
+      ("path.with.dots/photo.PNG", "image/png"),
+      ("PHOTO.JPEG", "image/jpeg"),
+      ("font.WOFF2", "font/woff2"),
+      ("module.WASM", "application/wasm"),
+      ("doc.PDF", "application/pdf"),
+      ("archive.tar.gz", "application/octet-stream"),
+      ("file.unknown", "application/octet-stream"),
+      ("file.abcdef", "application/octet-stream"),
+      ("file.pngé", "application/octet-stream"),
+      ("file.", "application/octet-stream"),
+      ("noext", "application/octet-stream"),
+      ("", "application/octet-stream"),
+    ];
+    for (path, mime) in expected {
+      assert_eq!(mime_type_for_path(path), mime, "unexpected MIME type for {path:?}");
+    }
+  }
+}

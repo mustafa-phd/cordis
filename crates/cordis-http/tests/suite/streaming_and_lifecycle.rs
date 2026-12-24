@@ -966,21 +966,32 @@ mod errors_and_timeouts {
     release_active.notify_one();
     assert_eq!(text_task.await.unwrap().unwrap(), "abcd");
 
-    // 5. body_timeout: Some(0) and None disable idle body timeouts
+    // 5. Prove a short non-zero control body_timeout fails under a real delay on /slow-once,
+    // then hold /slow-once past that same delay for body_timeout: Some(0) and None.
+    const CONTROL_BODY_TIMEOUT_MS: u64 = 40;
+    let slow_delay = Duration::from_millis(120);
+
+    let resp_control = http.request(&server.url_for("/slow-once"), RequestConfig::new().body_timeout(CONTROL_BODY_TIMEOUT_MS)).await.unwrap();
+    slow_once_headers_sent.notified().await;
+    let control_task = tokio::spawn(async move { resp_control.text().await });
+    tokio::time::sleep(slow_delay).await;
+    slow_once_release.notify_one();
+    let control_err = control_task.await.unwrap().unwrap_err();
+    assert_eq!(control_err.code(), Some(HttpErrorCode::Timeout));
+    assert_eq!(control_err.timeout_ms(), Some(CONTROL_BODY_TIMEOUT_MS));
+
     let resp_zero = http.request(&server.url_for("/slow-once"), RequestConfig::new().body_timeout(0)).await.unwrap();
     slow_once_headers_sent.notified().await;
-    let release_zero = Arc::clone(&slow_once_release);
     let zero_task = tokio::spawn(async move { resp_zero.text().await });
-    tokio::task::yield_now().await;
-    release_zero.notify_one();
+    tokio::time::sleep(slow_delay).await;
+    slow_once_release.notify_one();
     assert_eq!(zero_task.await.unwrap().unwrap(), "ok");
 
     let resp_none = http.request(&server.url_for("/slow-once"), RequestConfig::new()).await.unwrap();
     slow_once_headers_sent.notified().await;
-    let release_none = Arc::clone(&slow_once_release);
     let none_task = tokio::spawn(async move { resp_none.text().await });
-    tokio::task::yield_now().await;
-    release_none.notify_one();
+    tokio::time::sleep(slow_delay).await;
+    slow_once_release.notify_one();
     assert_eq!(none_task.await.unwrap().unwrap(), "ok");
   }
 

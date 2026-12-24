@@ -1017,9 +1017,11 @@ mod tls_propagation {
 
   #[tokio::test]
   async fn shared_validated_tls_cache_builds_once_across_validation_and_requests() {
-    let _tls_guard = crate::common::tls_cache_read_guard().await;
+    let _tls_guard = crate::common::tls_cache_write_guard().await;
     let (srv, _) = spawn_tls_server(true, ServerKexMode::Hybrid).await;
     let url = format!("https://localhost:{}/shared-cache", srv.port());
+
+    let (ctx, transport, root) = register_with_workers(1);
 
     let make_unique_mtls = || mtls_config_a().with_session_cache_capacity(777);
     let tls_initial = make_unique_mtls();
@@ -1028,8 +1030,6 @@ mod tls_propagation {
 
     validate_http_config(&HttpConfig::default().with_tls(tls_initial.clone())).unwrap();
     let cached_after_validate = cached_http_rustls_client_config(&tls_initial).unwrap();
-
-    let (ctx, transport, root) = register_with_workers(1);
 
     let hits_before_reqs = transport.tls_cache_hits();
     let client = root.extend(HttpConfig::default().with_tls(tls_initial.clone()));
@@ -1046,7 +1046,7 @@ mod tls_propagation {
     let fresh_resp = root.request(&url, req_with_config(HttpConfig::default().with_tls(fresh_tls))).await.unwrap();
     assert_eq!(fresh_resp.status, 200);
 
-    assert!(validated_tls_cache_builds() > builds_before);
+    assert_eq!(validated_tls_cache_builds(), builds_before + 1);
     assert!(transport.tls_cache_len() >= 1);
     assert!(transport.tls_cache_hits() >= hits_before_reqs + 3);
 
