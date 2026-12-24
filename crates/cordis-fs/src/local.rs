@@ -100,6 +100,12 @@ pub mod safe_open {
   fn inv(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
   }
+  fn require_non_empty_dir(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() { Err(inv("directory path cannot be empty")) } else { Ok(()) }
+  }
+  fn open_ambient_dir(path: &Path) -> io::Result<CapDir> {
+    CapDir::open_ambient_dir(path, ambient_authority())
+  }
   fn require_file_path(path: &Path, rel_only: bool) -> io::Result<()> {
     if rel_only && path.is_absolute() {
       return Err(inv(format!("relative path required, got {}", path.display())));
@@ -207,11 +213,9 @@ pub mod safe_open {
     }
   }
   fn open_ambient(path: &Path, create: Option<Option<u32>>) -> io::Result<CapDir> {
-    if path.as_os_str().is_empty() {
-      return Err(inv("directory path cannot be empty"));
-    }
+    require_non_empty_dir(path)?;
     let (base, comps) = split_comps(path)?;
-    walk_dirs(CapDir::open_ambient_dir(&base, ambient_authority())?, &comps, create)
+    walk_dirs(open_ambient_dir(&base)?, &comps, create)
   }
   fn map_symlink_err(e: io::Error, path: &Path) -> io::Error {
     #[cfg(unix)]
@@ -230,7 +234,7 @@ pub mod safe_open {
   pub fn open_file_nofollow(path: &Path, opts: SafeOpenOptions) -> io::Result<File> {
     require_file_path(path, false)?;
     let (base, comps) = split_comps(path)?;
-    open_leaf_from(&CapDir::open_ambient_dir(&base, ambient_authority())?, &comps, path, opts)
+    open_leaf_from(&open_ambient_dir(&base)?, &comps, path, opts)
   }
   pub fn open_file_nofollow_in(base_dir: &Path, rel_path: &Path, opts: SafeOpenOptions) -> io::Result<File> {
     open_file_nofollow_in_dir(&open_dir_nofollow(base_dir)?, rel_path, opts)
@@ -242,14 +246,12 @@ pub mod safe_open {
   pub fn open_file_leaf_nofollow(path: &Path, opts: SafeOpenOptions) -> io::Result<File> {
     require_file_path(path, false)?;
     let leaf = path.file_name().ok_or_else(|| inv(format!("path {} has no file name", path.display())))?;
-    open_leaf_in_dir(&CapDir::open_ambient_dir(parent_dir_or_dot(path), ambient_authority())?, leaf, opts)
+    open_leaf_in_dir(&open_ambient_dir(parent_dir_or_dot(path))?, leaf, opts)
   }
   pub fn open_dir_leaf_nofollow(path: &Path) -> io::Result<CapDir> {
-    if path.as_os_str().is_empty() {
-      return Err(inv("directory path cannot be empty"));
-    }
+    require_non_empty_dir(path)?;
     let Some(leaf) = path.file_name() else { return open_dir_nofollow(path) };
-    open_dir_step(&CapDir::open_ambient_dir(parent_dir_or_dot(path), ambient_authority())?, leaf)
+    open_dir_step(&open_ambient_dir(parent_dir_or_dot(path))?, leaf)
   }
   pub fn is_symlink_io_error(err: &io::Error, anchor: &CapDir, rel: &Path) -> bool {
     if err.kind() == io::ErrorKind::InvalidInput && err.to_string().contains("symlink") {
@@ -259,12 +261,10 @@ pub mod safe_open {
     rel.components().any(|c| matches!(c, Component::Normal(s) if { prefix.push(s); anchor.symlink_metadata(&prefix).is_ok_and(|m| m.file_type().is_symlink()) }))
   }
   pub fn create_dir_all_leaf_nofollow(path: &Path, mode: Option<u32>) -> io::Result<CapDir> {
-    if path.as_os_str().is_empty() {
-      return Err(inv("directory path cannot be empty"));
-    }
+    require_non_empty_dir(path)?;
     let norm: PathBuf = path.components().collect();
     if !matches!(norm.components().next_back(), Some(Component::Normal(_))) {
-      return CapDir::open_ambient_dir(&norm, ambient_authority());
+      return open_ambient_dir(&norm);
     }
     let (mut cur, mut missing) = (norm.as_path(), Vec::new());
     let dir = loop {
@@ -272,11 +272,9 @@ pub mod safe_open {
         Some(Component::Normal(name)) => (missing.push(name), cur = cur.parent().unwrap_or_else(|| Path::new(""))).0,
         Some(Component::CurDir) => cur = cur.parent().unwrap_or_else(|| Path::new("")),
         Some(Component::ParentDir) => return Err(inv(format!("parent traversal ('..') disallowed: {}", path.display()))),
-        None | Some(Component::RootDir | Component::Prefix(_)) => {
-          break CapDir::open_ambient_dir(if cur.as_os_str().is_empty() { Path::new(".") } else { cur }, ambient_authority())?;
-        }
+        None | Some(Component::RootDir | Component::Prefix(_)) => break open_ambient_dir(if cur.as_os_str().is_empty() { Path::new(".") } else { cur })?,
       }
-      match CapDir::open_ambient_dir(if cur.as_os_str().is_empty() { Path::new(".") } else { cur }, ambient_authority()) {
+      match open_ambient_dir(if cur.as_os_str().is_empty() { Path::new(".") } else { cur }) {
         Ok(d) => break d,
         Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
         Err(e) => return Err(e),
@@ -525,6 +523,13 @@ mod imp {
 
   // Canonical confinement layer backed by `safe_open::open_dir_nofollow`.
 
+  #[cfg(unix)]
+  fn verify_dir_identity(dir: &CapDir, canon: &Path, url: &Url, op: Op, msg: &str) -> FsResult<(u64, u64)> {
+    let (dm, cm) = (dir.dir_metadata().map_err(|e| err_for(true, e, url, op))?, std::fs::symlink_metadata(canon).map_err(|e| err_for(true, e, url, op))?);
+    ensure((dm.dev(), dm.ino()) == (cm.dev(), cm.ino()), || denied(url, msg))?;
+    Ok((dm.dev(), dm.ino()))
+  }
+
   #[derive(Debug)]
   pub(super) struct ConfinedDir {
     pub(super) root: PathBuf,
@@ -538,11 +543,7 @@ mod imp {
       let dir = open_dir_nofollow(root).map_err(|e| err_for(true, e, url, op))?;
       let canon_root = std::fs::canonicalize(root).map_err(|e| err_for(true, e, url, op))?;
       #[cfg(unix)]
-      let dev_ino = {
-        let (dm, cm) = (dir.dir_metadata().map_err(|e| err_for(true, e, url, op))?, std::fs::symlink_metadata(&canon_root).map_err(|e| err_for(true, e, url, op))?);
-        ensure((dm.dev(), dm.ino()) == (cm.dev(), cm.ino()), || denied(url, "confinement root changed"))?;
-        (dm.dev(), dm.ino())
-      };
+      let dev_ino = verify_dir_identity(&dir, &canon_root, url, op, "confinement root changed")?;
       Ok(Self {
         root: root.to_path_buf(),
         canon_root,
@@ -550,6 +551,10 @@ mod imp {
         #[cfg(unix)]
         dev_ino,
       })
+    }
+    pub(super) fn rel_for(&self, p: &Path, url: &Url) -> FsResult<PathBuf> {
+      let entry = to_entry(p);
+      clean_rel(&self.canon_root, &entry, url).or_else(|_| clean_rel(&self.root, &entry, url))
     }
     fn is_still_valid(&self) -> bool {
       std::fs::symlink_metadata(&self.root).is_ok_and(|m| {
@@ -616,10 +621,7 @@ mod imp {
           let (dir, name, par) = open_parent_nofollow(root, url, op)?;
           let mut canon_path = std::fs::canonicalize(par).map_err(|e| err_for(true, e, url, op))?;
           #[cfg(unix)]
-          {
-            let (dm, cm) = (dir.dir_metadata().map_err(|e| err_for(true, e, url, op))?, std::fs::symlink_metadata(&canon_path).map_err(|e| err_for(true, e, url, op))?);
-            ensure((dm.dev(), dm.ino()) == (cm.dev(), cm.ino()), || denied(url, "confinement parent changed"))?;
-          }
+          verify_dir_identity(&dir, &canon_path, url, op, "confinement parent changed")?;
           canon_path.push(decode_os(&name, url)?);
           Ok(Self::File { root: root.to_path_buf(), dir, name, canon_path })
         }
@@ -636,8 +638,7 @@ mod imp {
     pub(super) fn symlink_meta(&self, p: &Path, url: &Url) -> Option<(bool, bool, bool)> {
       let m = match self {
         Self::Dir(vd) => {
-          let entry = to_entry(p);
-          let rel = clean_rel(&vd.canon_root, &entry, url).or_else(|_| clean_rel(&vd.root, &entry, url)).ok()?;
+          let rel = vd.rel_for(p, url).ok()?;
           if rel.as_os_str().is_empty() {
             vd.dir.dir_metadata().ok()?
           } else {
@@ -655,8 +656,7 @@ mod imp {
     pub(super) fn follow_is_dir(&self, p: &Path, url: &Url) -> bool {
       match self {
         Self::Dir(vd) => {
-          let entry = to_entry(p);
-          let Ok(rel) = clean_rel(&vd.canon_root, &entry, url).or_else(|_| clean_rel(&vd.root, &entry, url)) else { return false };
+          let Ok(rel) = vd.rel_for(p, url) else { return false };
           let Ok((rr, _, meta)) = vd.resolve_rel(&rel, false, url, false) else { return false };
           meta.map_or_else(|| cap_meta(&vd.dir, &rr, true).is_ok_and(|m| m.is_dir()), |m| m.is_dir())
         }
@@ -665,11 +665,7 @@ mod imp {
     }
     pub(super) fn resolve_path_buf(&self, p: &Path, url: &Url, deep_missing: bool) -> FsResult<PathBuf> {
       match self {
-        Self::Dir(vd) => {
-          let entry = to_entry(p);
-          let rel = clean_rel(&vd.canon_root, &entry, url).or_else(|_| clean_rel(&vd.root, &entry, url))?;
-          Ok(vd.canon_root.join(vd.resolve_rel(&rel, false, url, deep_missing)?.0))
-        }
+        Self::Dir(vd) => Ok(vd.canon_root.join(vd.resolve_rel(&vd.rel_for(p, url)?, false, url, deep_missing)?.0)),
         Self::File { root, .. } => resolve_realpath_sync(p, false, Some(root), None, url, deep_missing).and_then(|u| u.to_file_path().map_err(|()| inv(url, "invalid path"))),
       }
     }
@@ -717,6 +713,12 @@ mod imp {
       let (par, name) =
         (path.parent().ok_or_else(|| fserr(FsErrorCode::PermissionDenied, url, "no parent"))?, path.file_name().ok_or_else(|| fserr(FsErrorCode::PermissionDenied, url, "no filename"))?);
       Ok(Self::Confined { handle: CapHandle::Owned(CapDir::open_ambient_dir(par, ambient_authority()).map_err(|e| io_err(e, url, op))?), rel: PathBuf::from(name), is_root: false })
+    }
+    fn open_entry(path: &'a Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, op: Op, allow_missing: bool) -> FsResult<Self> {
+      if root.is_some() { Self::open(path, root, cache, url, op, true, allow_missing) } else { Self::open_ambient_entry(path, url, op) }
+    }
+    fn open_confined_pair(src: (&'a Path, Option<&Path>, &Url), dst: (&'a Path, Option<&Path>, &Url), cache: Option<&RootCache>, op: Op, allow_missing_dst: bool) -> FsResult<(Self, Self)> {
+      Ok((Self::open_entry(src.0, src.1, cache, src.2, op, false)?, Self::open_entry(dst.0, dst.1, cache, dst.2, op, allow_missing_dst)?))
     }
     fn is_confined(&self) -> bool {
       matches!(self, Self::Confined { .. })
@@ -790,6 +792,14 @@ mod imp {
           };
           std::fs::set_permissions(p, perms)
         }
+      }
+    }
+    fn create_dir(&self, recursive: bool) -> io::Result<()> {
+      match (self, recursive) {
+        (Self::Confined { handle, rel, .. }, true) => handle.create_dir_all(rel),
+        (Self::Confined { handle, rel, .. }, false) => handle.create_dir(rel),
+        (Self::Ambient(p), true) => std::fs::create_dir_all(p),
+        (Self::Ambient(p), false) => std::fs::create_dir(p),
       }
     }
     fn remove(&self, is_dir: bool, recursive: bool) -> io::Result<()> {
@@ -938,22 +948,10 @@ mod imp {
       Err(e) => return Err(e),
     };
     let mut target = Target::Confined { handle: dir, rel, is_root: false };
-    target
-      .retry_io(true, false, url, recursive, |t| match t {
-        Target::Confined { handle, rel, .. } if recursive => handle.create_dir_all(rel),
-        Target::Confined { handle, rel, .. } => handle.create_dir(rel),
-        Target::Ambient(_) => unreachable!(),
-      })?
-      .map_err(|e| target.map_err(e, url, Op::Other))
+    target.retry_io(true, false, url, recursive, |t| t.create_dir(recursive))?.map_err(|e| target.map_err(e, url, Op::Other))
   }
   fn rename_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>, require_dir: bool) -> FsResult<()> {
-    let mut pair = (src.1.is_some() || dst.1.is_some())
-      .then(|| -> FsResult<_> {
-        let sc = if src.1.is_some() { Target::open(src.0, src.1, cache, src.2, Op::DirMut, true, false)? } else { Target::open_ambient_entry(src.0, src.2, Op::DirMut)? };
-        let dc = if dst.1.is_some() { Target::open(dst.0, dst.1, cache, dst.2, Op::DirMut, true, true)? } else { Target::open_ambient_entry(dst.0, dst.2, Op::DirMut)? };
-        Ok((sc, dc))
-      })
-      .transpose()?;
+    let mut pair = (src.1.is_some() || dst.1.is_some()).then(|| Target::open_confined_pair(src, dst, cache, Op::DirMut, true)).transpose()?;
     if let Some((ref sc, _)) = pair
       && src.1.is_some()
     {
@@ -1026,8 +1024,7 @@ mod imp {
       err_for(confined, e, u, Op::Mut)
     };
     if confined {
-      let mut sc = if src.1.is_some() { Target::open(src.0, src.1, cache, src.2, Op::Mut, true, false)? } else { Target::open_ambient_entry(src.0, src.2, Op::Mut)? };
-      let mut dc = if dst.1.is_some() { Target::open(dst.0, dst.1, cache, dst.2, Op::Mut, true, false)? } else { Target::open_ambient_entry(dst.0, dst.2, Op::Mut)? };
+      let (mut sc, mut dc) = Target::open_confined_pair(src, dst, cache, Op::Mut, false)?;
       return Target::retry_pair_io(&mut sc, &mut dc, src.2, dst.2, |s, d| match (s, d) {
         (Target::Confined { handle: sh, rel: sr, .. }, Target::Confined { handle: dh, rel: dr, .. }) => sh.hard_link(sr, dh, dr),
         _ => unreachable!(),
@@ -1520,6 +1517,19 @@ mod imp {
         spawn_fs(move || f(to_entry_owned(p), t, ctx, roots, url)).await
       })
     }
+    fn run_pair<T: Send + 'static>(
+      &self, src: Url, dest: Url, ctx: &OpContext, file_only: bool, f: impl FnOnce(PathBuf, PathBuf, bool, OpContext, Arc<RootCache>, Url, Url) -> FsResult<T> + Send + 'static,
+    ) -> BoxFuture<'static, FsResult<T>> {
+      let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
+      Box::pin(async move {
+        let ((fp, ft), (tp, tt)) = (to_path(&src)?, to_path(&dest)?);
+        if file_only {
+          assert_file(ft, &src)?;
+          assert_file(tt, &dest)?;
+        }
+        spawn_fs(move || f(to_entry_owned(fp), to_entry_owned(tp), ft || tt, ctx, roots, src, dest)).await
+      })
+    }
   }
 
   impl FsProvider for LocalFs {
@@ -1689,13 +1699,7 @@ mod imp {
       self.copy_with(src, dest, CopyOptions::default(), ctx)
     }
     fn copy_with(&self, src: Url, dest: Url, opts: CopyOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
-      let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
-      Box::pin(async move {
-        let ((fp, ft), (tp, tt)) = (to_path(&src)?, to_path(&dest)?);
-        assert_file(ft, &src)?;
-        assert_file(tt, &dest)?;
-        spawn_fs(move || copy_sync((&fp, ctx.primary_root(), &src), (&tp, ctx.secondary_root(), &dest), Some(&roots), opts)).await
-      })
+      self.run_pair(src, dest, ctx, true, move |fp, tp, _, ctx, roots, src, dest| copy_sync((&fp, ctx.primary_root(), &src), (&tp, ctx.secondary_root(), &dest), Some(&roots), opts))
     }
     fn symlink(&self, target: String, link: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       self.run(link, ctx, true, move |e, _, ctx, r, u| symlink_sync(&target, &e, ctx.primary_root(), Some(&r), &u))
@@ -1704,21 +1708,10 @@ mod imp {
       self.run(url, ctx, true, move |e, _, ctx, r, u| read_link_sync(&e, ctx.primary_root(), Some(&r), &u))
     }
     fn hard_link(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
-      Box::pin(async move {
-        let ((fp, ft), (tp, tt)) = (to_path(&src)?, to_path(&dest)?);
-        assert_file(ft, &src)?;
-        assert_file(tt, &dest)?;
-        spawn_fs(move || hard_link_sync((&fp, ctx.primary_root(), &src), (&tp, ctx.secondary_root(), &dest), Some(&roots))).await
-      })
+      self.run_pair(src, dest, ctx, true, |fp, tp, _, ctx, roots, src, dest| hard_link_sync((&fp, ctx.primary_root(), &src), (&tp, ctx.secondary_root(), &dest), Some(&roots)))
     }
     fn rename(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
-      Box::pin(async move {
-        let ((fp, ft), (tp, tt)) = (to_path(&src)?, to_path(&dest)?);
-        let (s, d) = (to_entry_owned(fp), to_entry_owned(tp));
-        spawn_fs(move || rename_sync((&s, ctx.primary_root(), &src), (&d, ctx.secondary_root(), &dest), Some(&roots), ft || tt)).await
-      })
+      self.run_pair(src, dest, ctx, false, |s, d, req_dir, ctx, roots, src, dest| rename_sync((&s, ctx.primary_root(), &src), (&d, ctx.secondary_root(), &dest), Some(&roots), req_dir))
     }
     fn remove(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       self.run(url, ctx, false, move |e, t, ctx, r, u| {
@@ -1827,7 +1820,7 @@ mod imp {
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
 pub mod watcher {
-  use super::imp::{ConfinedDir, ConfinedRoot, DirIter, Op, classify_io, clean_rel, io_err, resolve_rel_in_dir, stat_sync};
+  use super::imp::{ConfinedDir, ConfinedRoot, DirIter, Op, classify_io, io_err, resolve_rel_in_dir, stat_sync};
   use crate::{CompiledWatchFilter, EntryType, FsError, FsErrorCode, FsPermissionSet, FsPolicy, FsResult, WatchDisposer, WatchEvent, WatchEventKind, Watcher, fserr, is_temporary_file};
   use cordis_core::lock::lock;
   use notify::{
@@ -1919,7 +1912,7 @@ pub mod watcher {
     root: &Path, start: &Path, pol: Option<&FsPolicy>, cap: Option<&ConfinedDir>, known: &mut BTreeSet<PathBuf>, mut files: Option<&mut Vec<PathBuf>>, stop: Option<&AtomicBool>,
   ) -> (Vec<(PathBuf, PathBuf)>, bool) {
     let start_rel = match cap {
-      Some(vd) => match Url::from_directory_path(&vd.root).ok().and_then(|u| clean_rel(&vd.canon_root, start, &u).or_else(|_| clean_rel(&vd.root, start, &u)).ok()) {
+      Some(vd) => match Url::from_directory_path(&vd.root).ok().and_then(|u| vd.rel_for(start, &u).ok()) {
         Some(r) => r,
         None => return (Vec::new(), false),
       },
@@ -2121,6 +2114,12 @@ pub mod watcher {
         self.known_dirs.remove(&d);
       }
     }
+    fn symlink_meta(&self, p: &Path, u: &Url) -> Option<(bool, bool, bool)> {
+      self.conf.as_ref().map_or_else(|| std::fs::symlink_metadata(p).ok().map(|m| (m.is_file(), m.is_dir(), m.file_type().is_symlink())), |cs| cs.symlink_meta(p, u))
+    }
+    fn follow_is_dir(&self, p: &Path, u: &Url) -> bool {
+      self.conf.as_ref().map_or_else(|| std::fs::metadata(p).is_ok_and(|m| m.is_dir()), |cs| cs.follow_is_dir(p, u))
+    }
     fn handle(&mut self, res: notify::Result<Event>) -> bool {
       let Some(w) = self.alive() else { return false };
       let ev = match res {
@@ -2135,9 +2134,7 @@ pub mod watcher {
       }
       let conf_dir = self.conf.as_mut().and_then(|cs| cs.refresh_dir(w.url()).ok().flatten());
       let (pol, now) = (w.policy().map(Arc::as_ref), Instant::now());
-      let both_dst_dir = !self.is_file
-        && matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both)))
-        && ev.paths.get(1).is_some_and(|d| self.conf.as_ref().map_or_else(|| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir()), |cs| cs.symlink_meta(d, w.url()).is_some_and(|(_, d, _)| d)));
+      let both_dst_dir = !self.is_file && matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both))) && ev.paths.get(1).is_some_and(|d| self.symlink_meta(d, w.url()).is_some_and(|(_, d, _)| d));
       for (idx, p) in ev.paths.into_iter().enumerate() {
         if self.stop.load(Ordering::Acquire) {
           return false;
@@ -2145,12 +2142,12 @@ pub mod watcher {
         if (self.is_file && self.target_file.as_deref() != p.file_name()) || (!self.is_file && p.file_name().and_then(OsStr::to_str).is_some_and(is_temporary_file)) {
           continue;
         }
-        let meta = self.conf.as_ref().map_or_else(|| std::fs::symlink_metadata(&p).ok().map(|m| (m.is_file(), m.is_dir(), m.file_type().is_symlink())), |cs| cs.symlink_meta(&p, w.url()));
+        let meta = self.symlink_meta(&p, w.url());
         if meta.is_some_and(|(f, d, s)| !f && !d && !s) {
           continue;
         }
         let (is_sym, is_rdir) = meta.map_or((false, false), |(_, d, s)| (s, d));
-        let is_dir = is_rdir || (is_sym && self.conf.as_ref().map_or_else(|| std::fs::metadata(&p).is_ok_and(|m| m.is_dir()), |cs| cs.follow_is_dir(&p, w.url())));
+        let is_dir = is_rdir || (is_sym && self.follow_is_dir(&p, w.url()));
         let is_both_src = idx == 0 && matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both)));
         let is_rem = matches!(ev.kind, EventKind::Remove(_) | EventKind::Modify(MK::Name(RM::From))) || is_both_src || (matches!(ev.kind, EventKind::Modify(MK::Name(RM::Any))) && meta.is_none());
         let was_dir = !self.is_file && is_rem && (self.known_dirs.remove(&p) || (is_both_src && both_dst_dir));
@@ -2406,12 +2403,14 @@ pub mod confine {
   pub fn read_bounded_string_nofollow(path: &Path, max_bytes: usize) -> io::Result<String> {
     bytes_to_utf8(read_bounded_bytes_nofollow(path, max_bytes)?, path)
   }
-  pub async fn read_bounded_bytes_async(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+  async fn spawn_bounded<T: Send + 'static>(path: &Path, max_bytes: usize, f: fn(&Path, usize) -> io::Result<T>) -> io::Result<T> {
     let p = path.to_path_buf();
-    tokio::task::spawn_blocking(move || read_bounded_bytes(&p, max_bytes)).await.map_err(io::Error::other)?
+    tokio::task::spawn_blocking(move || f(&p, max_bytes)).await.map_err(io::Error::other)?
+  }
+  pub async fn read_bounded_bytes_async(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    spawn_bounded(path, max_bytes, read_bounded_bytes).await
   }
   pub async fn read_bounded_string_async(path: &Path, max_bytes: usize) -> io::Result<String> {
-    let p = path.to_path_buf();
-    tokio::task::spawn_blocking(move || read_bounded_string(&p, max_bytes)).await.map_err(io::Error::other)?
+    spawn_bounded(path, max_bytes, read_bounded_string).await
   }
 }
