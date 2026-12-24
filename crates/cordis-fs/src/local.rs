@@ -781,11 +781,23 @@ mod imp {
         Self::Ambient(p) => std::fs::read_dir(p).map(DirIter::Ambient),
       }
     }
-    fn require_dir_if(&mut self, trail: bool, retry: bool, url: &Url, op: Op) -> FsResult<()> {
+    fn require_dir_if(&self, trail: bool, retry: bool, url: &Url, op: Op) -> FsResult<()> {
       if !trail {
         return Ok(());
       }
-      ensure_dir_stats(&if retry { self.retry_io(true, true, url, false, |t| t.stat_raw(true))? } else { self.stat_raw(true) }.map_err(|e| self.map_err(e, url, op))?, true, url)
+      let st = match self.stat_raw(true) {
+        Ok(st) => st,
+        Err(e) if retry && is_escape_err(&e) => {
+          let Self::Confined { handle: CapHandle::Cached(vd), rel, is_root: false } = self else {
+            return Err(self.map_err(e, url, op));
+          };
+          let resolved = vd.resolve_rel(rel, true, url, false)?.0;
+          let meta = if resolved.as_os_str().is_empty() { vd.dir.dir_metadata() } else { vd.dir.metadata(&resolved) }.map_err(|err| self.map_err(err, url, op))?;
+          cap_to_stats(&meta)
+        }
+        Err(e) => return Err(self.map_err(e, url, op)),
+      };
+      ensure_dir_stats(&st, true, url)
     }
   }
   fn ensure_dir_stats(st: &Stats, trail: bool, url: &Url) -> FsResult<()> {
