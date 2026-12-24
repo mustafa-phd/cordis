@@ -119,7 +119,13 @@ async fn abort_controller_listeners_wakers_and_scoped_cleanup() {
   assert_eq!(sig.waker_count(), 0);
 
   let wait_task = tokio::spawn(sig.aborted_with_reason());
-  tokio::task::yield_now().await;
+  tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    while sig.waker_count() < 1 {
+      tokio::task::yield_now().await;
+    }
+  })
+  .await
+  .expect("wait_task failed to register abort waker");
   ctrl.abort_with_reason("shutdown");
   assert!(sig.is_aborted());
   assert_eq!(sig.reason().as_deref(), Some("shutdown"));
