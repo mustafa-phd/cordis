@@ -6,9 +6,9 @@ use cordis_integrity::MlDsa65Keypair;
 use cordis_package_sdk::SERVICE_KV;
 use cordis_package_wasm::wire::services::ssr::{HeadElement, HtmlNode, TemplateValue};
 use cordis_package_wasm::{
-  CompileOptions, CompiledWasmPlugin, ComponentOptions, TrustStore, WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmEvent, WasmHostError, WasmInstanceAffinity, WasmLogLevel, WasmPluginConfig,
-  WasmPluginHandle, WasmPluginHandleSlot, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcService, WasmTrapKind, WasmTrustPolicy,
-  decode_postcard, encode_postcard, encode_wasm_envelope, sign_wasm_artifact,
+  CompileOptions, CompiledWasmPlugin, ComponentOptions, TrustStore, WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmEvent, WasmHostError, WasmLogLevel, WasmPluginConfig, WasmPluginHandle,
+  WasmPluginHandleSlot, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcService, WasmTrapKind, WasmTrustPolicy, decode_postcard,
+  encode_postcard, encode_wasm_envelope, sign_wasm_artifact,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -298,20 +298,20 @@ async fn multi_instance_affinity_reentrancy_rejects_without_deadlock() {
   let ctx = Context::new();
   let handle_slot = WasmPluginHandleSlot::new();
   let slot_for_svc = handle_slot.clone();
-  let target_affinity: Arc<Mutex<Option<WasmInstanceAffinity>>> = Arc::new(Mutex::new(None));
-  let affinity_for_svc = Arc::clone(&target_affinity);
+  let trigger_reenter = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let reenter_for_svc = Arc::clone(&trigger_reenter);
   let _disp = ctx
     .provide_named(
       svc_name,
       Arc::new(WasmRpcService::new(svc_name, move |_m, p| {
         let slot = slot_for_svc.clone();
-        let aff = *affinity_for_svc.lock().unwrap();
+        let should_reenter = reenter_for_svc.load(Ordering::Acquire);
         Box::pin(async move {
-          let Some(affinity) = aff else {
+          if !should_reenter {
             return Ok(p);
-          };
+          }
           let handle = slot.get().ok_or_else(|| "missing handle".to_owned())?;
-          handle.call_service_typed_on_instance::<Vec<u8>, Vec<u8>>(affinity, "self", "run", &b"nested".to_vec()).await.map_err(|e| e.to_string())
+          handle.call_service_typed::<Vec<u8>, Vec<u8>>("self", "run", &b"nested".to_vec()).await.map_err(|e| e.to_string())
         })
       })),
     )
@@ -320,11 +320,11 @@ async fn multi_instance_affinity_reentrancy_rejects_without_deadlock() {
   let (fiber, handle, _) = mount_plugin(&ctx, &loader, compiled, None, Inject::from_names([svc_name])).await;
   handle_slot.set(handle.clone());
 
-  let (echoed, affinity): (Vec<u8>, WasmInstanceAffinity) = handle.call_service_typed_with_affinity("self", "run", &b"probe".to_vec()).await.unwrap();
+  let echoed: Vec<u8> = handle.call_service_typed("self", "run", &b"probe".to_vec()).await.unwrap();
   assert_eq!(echoed, b"probe");
-  *target_affinity.lock().unwrap() = Some(affinity);
+  trigger_reenter.store(true, Ordering::Release);
 
-  let err = tokio::time::timeout(Duration::from_secs(5), handle.call_service_typed_on_instance::<Vec<u8>, Vec<u8>>(affinity, "self", "run", &b"outer".to_vec()))
+  let err = tokio::time::timeout(Duration::from_secs(5), handle.call_service_typed::<Vec<u8>, Vec<u8>>("self", "run", &b"outer".to_vec()))
     .await
     .expect("must not deadlock")
     .expect_err("must reject same-instance re-entrancy");
@@ -1913,27 +1913,17 @@ async fn server_bridge_route_validation_and_pooled_streaming_affinity() {
   registry.attach_http_bridge(WasmHttpBridge::new(server.clone())).unwrap();
   let _srv_disp = ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(registry))).unwrap();
 
-  let (open_counter, both_open, release_open, closed_ids, close_notify) =
-    (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(Mutex::new(Vec::<u8>::new())), Arc::new(Notify::new()));
-  let (oc, bo, ro, ci, cn) = (Arc::clone(&open_counter), Arc::clone(&both_open), Arc::clone(&release_open), Arc::clone(&closed_ids), Arc::clone(&close_notify));
+  let (open_counter, closed_ids, close_notify) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::<u8>::new())), Arc::new(Notify::new()));
+  let (oc, ci, cn) = (Arc::clone(&open_counter), Arc::clone(&closed_ids), Arc::clone(&close_notify));
   let _gate_disp = ctx
     .provide_named(
       "stream_gate",
       Arc::new(WasmRpcService::new("stream_gate", move |m, p| {
-        let (oc, bo, ro, ci, cn, m) = (Arc::clone(&oc), Arc::clone(&bo), Arc::clone(&ro), Arc::clone(&ci), Arc::clone(&cn), m.to_owned());
+        let (oc, ci, cn, m) = (Arc::clone(&oc), Arc::clone(&ci), Arc::clone(&cn), m.to_owned());
         Box::pin(async move {
           if m == "open" {
             let n = oc.fetch_add(1, Ordering::AcqRel) + 1;
-            if n <= 2 {
-              let wait = ro.notified();
-              tokio::pin!(wait);
-              wait.as_mut().enable();
-              bo.notify_waiters();
-              wait.await;
-              Ok(vec![n as u8])
-            } else {
-              Ok(vec![1u8])
-            }
+            Ok(vec![if n <= 2 { n as u8 } else { 1u8 }])
           } else if m == "close" {
             if let Some(&id) = p.first() {
               ci.lock().unwrap().push(id);
@@ -1948,7 +1938,7 @@ async fn server_bridge_route_validation_and_pooled_streaming_affinity() {
     )
     .unwrap();
 
-  let limits = WasmResourceLimits { max_concurrent_instances: 2, prewarm_instances: 2, min_idle_instances: 2, max_call_duration: Some(Duration::from_secs(5)), ..Default::default() };
+  let limits = WasmResourceLimits { max_call_duration: Some(Duration::from_secs(5)), ..Default::default() };
   let loader = WasmPluginLoader::new(limits)
     .unwrap()
     .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
@@ -1956,28 +1946,16 @@ async fn server_bridge_route_validation_and_pooled_streaming_affinity() {
   let compiled = compile_bytes(&loader, "stream-pool", wat::parse_str(&wat).unwrap(), CompileOptions::default()).await.unwrap();
   let (fiber, _, _) = mount_plugin(&ctx, &loader, compiled, None, Inject::from_names([SERVICE_SERVER, "stream_gate"])).await;
 
-  let (s1, s2) = (server.clone(), server.clone());
-  let req1 = tokio::spawn(async move { s1.inject(Request::new("GET", "/stream", Headers::new(), None, BodyLimit::default())).await });
-  let req2 = tokio::spawn(async move { s2.inject(Request::new("GET", "/stream", Headers::new(), None, BodyLimit::default())).await });
-  crate::common::wait_until(&both_open, Duration::from_secs(2), "both instances open", || open_counter.load(Ordering::Acquire) == 2).await;
-  release_open.notify_waiters();
-  let (res1, res2) = (req1.await.unwrap(), req2.await.unwrap());
-  let FinalizedBody::Stream { stream: st1, .. } = res1.body else { panic!() };
-  let FinalizedBody::Stream { stream: st2, .. } = res2.body else { panic!() };
-  let (mut stream1, mut stream2, mut buf1, mut buf2) = (st1.into_inner().unwrap(), st2.into_inner().unwrap(), Vec::new(), Vec::new());
-  loop {
-    if let Some(c) = stream1.next().await {
-      buf1.extend_from_slice(&c.unwrap());
+  let mut collected = Vec::new();
+  for _ in 0..2 {
+    let res = server.inject(Request::new("GET", "/stream", Headers::new(), None, BodyLimit::default())).await;
+    let FinalizedBody::Stream { stream: st, .. } = res.body else { panic!() };
+    let (mut stream, mut buf) = (st.into_inner().unwrap(), Vec::new());
+    while let Some(c) = stream.next().await {
+      buf.extend_from_slice(&c.unwrap());
     }
-    if let Some(c) = stream2.next().await {
-      buf2.extend_from_slice(&c.unwrap());
-    }
-    if (buf1.ends_with(b"end1") && buf2.ends_with(b"end2")) || (buf1.ends_with(b"end2") && buf2.ends_with(b"end1")) {
-      break;
-    }
+    collected.push(String::from_utf8(buf).unwrap());
   }
-  let mut collected = [String::from_utf8(buf1).unwrap(), String::from_utf8(buf2).unwrap()];
-  collected.sort();
   assert_eq!(collected, ["init1-mid1-end1", "init2-mid2-end2"]);
 
   let res3 = server.inject(Request::new("GET", "/stream", Headers::new(), None, BodyLimit::default())).await;
@@ -2122,4 +2100,66 @@ async fn inbound_streaming_large_body_reject_ownership_duplex_and_limit_e2e() {
   assert_eq!(server2.inject(Request::new("POST", "/stream-upload", Headers::new(), Some(vec![0x55; 128 * 1024]), BodyLimit::from_bytes(usize::MAX))).await.status, 413);
   assert_eq!(reg2.active_inbound_stream_count(), 0);
   f2.dispose().await.unwrap();
+}
+
+#[cfg(all(feature = "bridge-ssr", feature = "bridge-template", feature = "bridge-server"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssr_rpc_service_shares_template_service_render_permit_pool_with_http() {
+  use cordis_package_wasm::bridges::{SsrBridge, ssr_rpc_service};
+  use cordis_package_wasm::wire::services::ssr::{RenderTemplateRequest, RenderTemplateResponse};
+  use cordis_package_wasm::{WasmRpcCallerContext, decode_postcard, encode_postcard};
+  use cordis_server::{BodyLimit, FinalizedBody, Headers, Request, Server, ServerConfig};
+  use cordis_template::{TemplateConfig, TemplateService, TemplateValue as CTemplateValue, mount_template_route, template_component_with_config};
+
+  let ctx = Context::new();
+  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let cfg = TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::ZERO, ..Default::default() };
+  let tpl_fiber = ctx.use_component(template_component_with_config(cfg)).unwrap();
+  tpl_fiber.await_active().await.unwrap();
+  let templates = ctx.get_service::<TemplateService>().unwrap();
+
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let release = Arc::new(std::sync::Barrier::new(2));
+  let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
+  templates.register_host_fn("hold", move |_| {
+    e_cl.notify_one();
+    r_cl.wait();
+    Ok(CTemplateValue::String("done".into()))
+  });
+  templates.register_template("hold.cordis", "<p>{hold()}</p>").unwrap();
+  let _route = mount_template_route(&ctx, "/hold", "hold.cordis", |_| HashMap::new()).unwrap();
+
+  let ssr_svc = Arc::new(ssr_rpc_service(SsrBridge::new()));
+  let caller = WasmRpcCallerContext::host().with_context(ctx.clone());
+  let req_bytes = encode_postcard(&RenderTemplateRequest { template_id: "hold.cordis".into(), props: Vec::new() }).unwrap();
+
+  // 1. HTTP template render holds the sole permit -> WASM ssr_rpc_service fails with TEMPLATE_OVERLOADED.
+  let http_in_flight = tokio::spawn({
+    let srv = server.clone();
+    async move { srv.inject(Request::new("GET", "/hold", Headers::new(), None, BodyLimit::default())).await }
+  });
+  entered.notified().await;
+  assert_eq!(ssr_svc.call_with_context(&caller, "render_template", req_bytes.clone()).await.unwrap_err(), "TEMPLATE_OVERLOADED");
+  release.wait();
+  let http_resp = http_in_flight.await.unwrap();
+  assert_eq!(http_resp.status, 200);
+  let FinalizedBody::Bytes(http_body) = http_resp.body else { panic!("expected bytes body") };
+  assert_eq!(std::str::from_utf8(&http_body).unwrap(), "<p>done</p>");
+
+  // 2. WASM ssr_rpc_service render holds the sole permit -> HTTP template route fails with 503.
+  let wasm_in_flight = tokio::spawn({
+    let svc = Arc::clone(&ssr_svc);
+    let c = caller.clone();
+    let payload = req_bytes;
+    async move { svc.call_with_context(&c, "render_template", payload).await }
+  });
+  entered.notified().await;
+  let overloaded_http = server.inject(Request::new("GET", "/hold", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(overloaded_http.status, 503);
+  release.wait();
+  let wasm_resp_bytes = wasm_in_flight.await.unwrap().unwrap();
+  let wasm_resp: RenderTemplateResponse = decode_postcard(&wasm_resp_bytes).unwrap();
+  assert_eq!(wasm_resp.html, "<p>done</p>");
+
+  tpl_fiber.dispose().await.unwrap();
 }

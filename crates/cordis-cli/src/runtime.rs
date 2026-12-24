@@ -1472,7 +1472,7 @@ pub mod include {
   pub(crate) fn group_members_mut(value: &mut ConfigValue) -> Option<&mut Vec<ConfigValue>> {
     (value.spec_name() == Some(GROUP_NAME)).then(|| value.get_mut("config")?.as_array_mut()).flatten()
   }
-  pub use crate::runtime::decl_support::decl::{WasmPluginTable, decl_wasm_manifest_schema, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
+  pub use crate::runtime::decl_support::decl::{WasmPluginTable, config_value_to_wire, decl_wasm_manifest_schema, parse_decl_wasm_manifest, validate_decl_wasm_config};
   use crate::runtime::decl_support::decl::{WasmSpawnerState, spawn_wasm_inner_fiber};
   use cordis_package_wasm::wasm_policy::is_wasm_path;
   pub use cordis_spec::value::{ConfigValue, PathSegment};
@@ -5830,8 +5830,8 @@ pub mod decl_support {
     use cordis_integrity::{Blake3Hash, IntegrityError, IntegrityLedger};
     use cordis_package_wasm::wasm_policy::{is_wasm_path, strip_query_and_fragment};
     use cordis_package_wasm::{
-      WasmConfigEntry, WasmConfigField, WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmConfigValue, WasmManifestLimits, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver,
-      WasmResourceProfile, WasmSignedEnvelope, WasmWasiPolicy, parse_blake3_hex,
+      WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceProfile, WasmSignedEnvelope,
+      WasmWasiPolicy, WireConfigValue, parse_blake3_hex,
     };
     use url::Url;
 
@@ -6054,36 +6054,22 @@ pub mod decl_support {
       Ok(m)
     }
 
-    pub fn lower_config_value_to_entries(value: &ConfigValue) -> Result<Vec<WasmConfigEntry>, CoreError> {
-      let ConfigValue::Object(entries) = value else { return Ok(Vec::new()) };
-      entries
-        .iter()
-        .map(|(k, v)| {
-          let mut nodes = Vec::new();
-          let value = lower_val(v, 0, &mut nodes)?;
-          Ok(WasmConfigEntry { key: k.clone(), value, nodes })
-        })
-        .collect()
+    pub fn config_value_to_wire(value: &ConfigValue) -> Result<WireConfigValue, CoreError> {
+      convert_config_value(value, 0)
     }
 
-    fn lower_val(val: &ConfigValue, depth: usize, nodes: &mut Vec<WasmConfigValue>) -> Result<WasmConfigValue, CoreError> {
-      if depth > 32 || nodes.len() >= 2_048 {
-        return Err(CoreError::custom("WASM config exceeds depth or node limit"));
+    fn convert_config_value(val: &ConfigValue, depth: usize) -> Result<WireConfigValue, CoreError> {
+      if depth > cordis_package_wasm::wire::config::MAX_CONFIG_DECODE_DEPTH {
+        return Err(CoreError::custom("WASM config exceeds depth limit"));
       }
-      let push = |v, ns: &mut Vec<WasmConfigValue>| -> Result<u32, CoreError> {
-        let lv = lower_val(v, depth + 1, ns)?;
-        let idx = ns.len() as u32;
-        ns.push(lv);
-        Ok(idx)
-      };
       match val {
-        ConfigValue::Null => Ok(WasmConfigValue::Null),
-        ConfigValue::Bool(b) => Ok(WasmConfigValue::Bool(*b)),
-        ConfigValue::Int(i) => Ok(WasmConfigValue::Int(*i)),
-        ConfigValue::Float(f) => Ok(WasmConfigValue::Float(*f)),
-        ConfigValue::String(s) => Ok(WasmConfigValue::String(s.clone())),
-        ConfigValue::Array(items) => Ok(WasmConfigValue::Array(items.iter().map(|it| push(it, nodes)).collect::<Result<_, _>>()?)),
-        ConfigValue::Object(entries) => Ok(WasmConfigValue::Object(entries.iter().map(|(k, v)| Ok(WasmConfigField { key: k.clone(), node: push(v, nodes)? })).collect::<Result<_, CoreError>>()?)),
+        ConfigValue::Null => Ok(WireConfigValue::Null),
+        ConfigValue::Bool(b) => Ok(WireConfigValue::Bool(*b)),
+        ConfigValue::Int(i) => Ok(WireConfigValue::Int(*i)),
+        ConfigValue::Float(f) => Ok(WireConfigValue::Float(*f)),
+        ConfigValue::String(s) => Ok(WireConfigValue::String(s.clone())),
+        ConfigValue::Array(items) => Ok(WireConfigValue::Array(items.iter().map(|it| convert_config_value(it, depth + 1)).collect::<Result<_, _>>()?)),
+        ConfigValue::Object(entries) => Ok(WireConfigValue::Object(entries.iter().map(|(k, v)| Ok((k.clone(), convert_config_value(v, depth + 1)?))).collect::<Result<_, CoreError>>()?)),
       }
     }
 
@@ -6868,7 +6854,7 @@ pub mod decl_support {
             .ok_or_else(|| cerr("WASM_COMPILE_FAILED: unexpected cache skip"))?;
           let (digest, signer_key_id) = (compiled.digest(), compiled.signer_key_id());
           let wasm_cfg = match (compiled.abi_version(), cur.get("config")) {
-            (WasmPluginAbiVersion::V1_0_0, Some(v)) => WasmPluginConfig::from_entries(&lower_config_value_to_entries(v)?).map_err(|e| cerr(format!("WASM_CONFIG_ENCODE_FAILED: {e}")))?,
+            (WasmPluginAbiVersion::V1_0_0, Some(v)) => WasmPluginConfig::from_value(&config_value_to_wire(v)?).map_err(|e| cerr(format!("WASM_CONFIG_ENCODE_FAILED: {e}")))?,
             _ => WasmPluginConfig::empty(),
           };
           let observer = WasmPluginObserver::new();

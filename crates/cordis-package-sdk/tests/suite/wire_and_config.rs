@@ -23,7 +23,7 @@ use cordis_package_sdk::services::ssr::{DEFAULT_MAX_JSON_DEPTH, FragmentBody, Fr
 use cordis_package_sdk::services::timer::{ConflictPolicy, NamedTimerKind, ScheduleNamedTimerRequest};
 use cordis_package_sdk::{
   ConfigFieldSchema, ConfigFieldType, ConfigSchema, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, MAX_WIRE_PAYLOAD_BYTES, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER,
-  SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, Serialize, WasmConfigEntry, WasmConfigField, WasmConfigValue, WireConfigValue, config_entry_str,
+  SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, Serialize, WireConfigValue,
 };
 use serde::de::DeserializeOwned;
 
@@ -295,15 +295,12 @@ fn wire_dtos_log_levels_and_ssr_head_elements_round_trip() {
   schema.fields.insert("token".into(), ConfigFieldSchema::required(ConfigFieldType::String).with_secret(true).with_default(WireConfigValue::String("default-token".into())));
   assert_rt(&schema);
 
-  let entries = vec![
-    WasmConfigEntry { key: "port".into(), value: WasmConfigValue::Int(8080), nodes: Vec::new() },
-    WasmConfigEntry { key: "host".into(), value: WasmConfigValue::String("127.0.0.1".into()), nodes: Vec::new() },
-    WasmConfigEntry { key: "nested".into(), value: WasmConfigValue::Object(vec![WasmConfigField { key: "flag".into(), node: 0 }]), nodes: vec![WasmConfigValue::Bool(true)] },
-  ];
-  assert_rt(&entries);
-  assert_eq!(config_entry_str(&entries, "host"), Some("127.0.0.1"));
-  assert_eq!(config_entry_str(&entries, "port"), None);
-  assert_eq!(config_entry_str(&entries, "missing"), None);
+  let wire_cfg = WireConfigValue::Object(vec![
+    ("port".into(), WireConfigValue::Int(8080)),
+    ("host".into(), WireConfigValue::String("127.0.0.1".into())),
+    ("nested".into(), WireConfigValue::Object(vec![("flag".into(), WireConfigValue::Bool(true))])),
+  ]);
+  assert_rt(&wire_cfg);
 
   // LogLevel discriminants, HostLogLevel, and LogEntry builders.
   for (level, byte) in [(LogLevel::Error, 0u8), (LogLevel::Warn, 1), (LogLevel::Info, 2), (LogLevel::Debug, 3), (LogLevel::Trace, 4)] {
@@ -466,8 +463,8 @@ mod config_entries_and_apply {
   use std::cell::RefCell;
   use std::collections::BTreeMap;
 
-  use cordis_package_sdk::config::{MAX_CONFIG_DECODE_DEPTH, decode_config_entries};
-  use cordis_package_sdk::{__apply_trait_plugin, CordisPlugin, Deserialize, GuestError, Serialize, WasmConfigEntry, WasmConfigField, WasmConfigValue, WireConfigValue, encode};
+  use cordis_package_sdk::config::{MAX_CONFIG_DECODE_DEPTH, decode_wire_config};
+  use cordis_package_sdk::{__apply_trait_plugin, CordisPlugin, Deserialize, GuestError, Serialize, WireConfigValue, encode};
 
   #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
   struct NestedServer {
@@ -517,7 +514,6 @@ mod config_entries_and_apply {
 
     assert_eq!(apply_and_capture::<()>(&[]).unwrap(), ());
     assert_eq!(apply_and_capture::<Defaulted>(&[]).unwrap(), Defaulted::default());
-    assert_eq!(apply_and_capture::<Vec<WasmConfigEntry>>(&[]).unwrap(), Vec::new());
     assert!(apply_and_capture::<Required>(&[]).unwrap_err().contains("config decode failed"));
 
     // Falsy single-field positional structs (all encode to [0x00]).
@@ -539,7 +535,7 @@ mod config_entries_and_apply {
     check_falsy!(ReqOpt { opt: Option<String> } = None);
     check_falsy!(ReqVec { items: Vec<u32> } = Vec::new());
 
-    // Canonical postcard, WasmConfigEntry, and WireConfigValue all decode into ComplexConfig.
+    // Canonical postcard and WireConfigValue both decode into ComplexConfig.
     let expected = ComplexConfig {
       greeting: "Hello".into(),
       ratio: 0.25,
@@ -548,35 +544,6 @@ mod config_entries_and_apply {
       metadata: BTreeMap::from([("env".into(), "staging".into())]),
     };
     assert_eq!(apply_and_capture::<ComplexConfig>(&encode(&expected).unwrap()).unwrap(), expected);
-
-    let entries = vec![
-      WasmConfigEntry { key: "greeting".into(), value: WasmConfigValue::String("Hello".into()), nodes: Vec::new() },
-      WasmConfigEntry { key: "ratio".into(), value: WasmConfigValue::Float(0.25), nodes: Vec::new() },
-      WasmConfigEntry {
-        key: "server".into(),
-        value: WasmConfigValue::Object(vec![
-          WasmConfigField { key: "host".into(), node: 0 },
-          WasmConfigField { key: "port".into(), node: 1 },
-          WasmConfigField { key: "tags".into(), node: 2 },
-          WasmConfigField { key: "optional_note".into(), node: 5 },
-        ]),
-        nodes: vec![
-          WasmConfigValue::String("0.0.0.0".into()),
-          WasmConfigValue::Int(3000),
-          WasmConfigValue::Array(vec![3, 4]),
-          WasmConfigValue::String("a".into()),
-          WasmConfigValue::String("b".into()),
-          WasmConfigValue::String("note".into()),
-        ],
-      },
-      WasmConfigEntry {
-        key: "matrix".into(),
-        value: WasmConfigValue::Array(vec![0, 3]),
-        nodes: vec![WasmConfigValue::Array(vec![1, 2]), WasmConfigValue::Int(10), WasmConfigValue::Int(20), WasmConfigValue::Array(vec![4]), WasmConfigValue::Int(-5)],
-      },
-      WasmConfigEntry { key: "metadata".into(), value: WasmConfigValue::Object(vec![WasmConfigField { key: "env".into(), node: 0 }]), nodes: vec![WasmConfigValue::String("staging".into())] },
-    ];
-    assert_eq!(apply_and_capture::<ComplexConfig>(&encode(&entries).unwrap()).unwrap(), expected);
 
     let wire = WireConfigValue::Object(vec![
       ("greeting".into(), WireConfigValue::String("Hello".into())),
@@ -597,7 +564,7 @@ mod config_entries_and_apply {
   }
 
   #[test]
-  fn config_entry_deserializer_rejects_depth_cycles_oob_and_overflow() {
+  fn wire_config_deserializer_rejects_depth_and_overflow() {
     #[derive(Debug, Deserialize)]
     struct NestedList {
       _root: RecursiveVal,
@@ -623,30 +590,17 @@ mod config_entries_and_apply {
       _port: u16,
     }
 
-    let shallow = vec![WasmConfigEntry {
-      key: "_root".into(),
-      value: WasmConfigValue::Object(vec![WasmConfigField { key: "k".into(), node: 0 }]),
-      nodes: vec![WasmConfigValue::Array(vec![1]), WasmConfigValue::Int(7)],
-    }];
-    assert_eq!(decode_config_entries::<NestedList>(&shallow).unwrap()._root.weight(), 7);
+    let shallow = WireConfigValue::Object(vec![("_root".into(), WireConfigValue::Object(vec![("k".into(), WireConfigValue::Array(vec![WireConfigValue::Int(7)]))]))]);
+    assert_eq!(decode_wire_config::<NestedList>(&shallow).unwrap()._root.weight(), 7);
 
-    let total = MAX_CONFIG_DECODE_DEPTH + 4;
-    let mut nodes: Vec<_> = (0..(total - 1)).map(|i| WasmConfigValue::Array(vec![(i + 1) as u32])).collect();
-    nodes.push(WasmConfigValue::Int(1));
-    let deep = vec![WasmConfigEntry { key: "_root".into(), value: WasmConfigValue::Array(vec![0]), nodes }];
-    assert!(matches!(decode_config_entries::<NestedList>(&deep), Err(GuestError::DepthExceeded { max }) if max == MAX_CONFIG_DECODE_DEPTH));
+    let mut deep_leaf = WireConfigValue::Int(1);
+    for _ in 0..(MAX_CONFIG_DECODE_DEPTH + 4) {
+      deep_leaf = WireConfigValue::Array(vec![deep_leaf]);
+    }
+    let deep = WireConfigValue::Object(vec![("_root".into(), deep_leaf)]);
+    assert!(matches!(decode_wire_config::<NestedList>(&deep), Err(GuestError::DepthExceeded { max }) if max == MAX_CONFIG_DECODE_DEPTH));
 
-    let cyclic = vec![WasmConfigEntry {
-      key: "_root".into(),
-      value: WasmConfigValue::Object(vec![WasmConfigField { key: "loop".into(), node: 0 }]),
-      nodes: vec![WasmConfigValue::Object(vec![WasmConfigField { key: "loop".into(), node: 0 }])],
-    }];
-    assert!(matches!(decode_config_entries::<NestedList>(&cyclic), Err(GuestError::ConfigDecode(m)) if m.contains("cyclic")));
-
-    let oob = vec![WasmConfigEntry { key: "_root".into(), value: WasmConfigValue::Array(vec![99]), nodes: Vec::new() }];
-    assert!(matches!(decode_config_entries::<NestedList>(&oob), Err(GuestError::ConfigDecode(m)) if m.contains("out of bounds")));
-
-    let overflow = vec![WasmConfigEntry { key: "_port".into(), value: WasmConfigValue::Int(70_000), nodes: Vec::new() }];
-    assert!(matches!(decode_config_entries::<PortCfg>(&overflow), Err(GuestError::ConfigDecode(m)) if m.contains("out of range")));
+    let overflow = WireConfigValue::Object(vec![("_port".into(), WireConfigValue::Int(70_000))]);
+    assert!(matches!(decode_wire_config::<PortCfg>(&overflow), Err(GuestError::ConfigDecode(m)) if m.contains("out of range")));
   }
 }

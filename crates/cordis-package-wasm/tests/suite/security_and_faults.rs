@@ -4,11 +4,10 @@ use crate::common::{self, GUEST_LIFTS_AND_EXPORT_WAT, PluginSpec, TempDir, build
 use cordis_core::{Context, ErrorEvent, EventKey, EventOptions, Fiber, FiberOptions, FiberSnapshot, FiberState, Inject};
 use cordis_integrity::{IntegrityError, ML_DSA_65_SEED_LEN, MlDsa65Keypair, MlDsa65Signature, TrustStore, blake3_hash};
 use cordis_package_wasm::{
-  CompileOptions, ComponentOptions, DEFAULT_EPOCH_DEADLINE, DEFAULT_EPOCH_TICK_INTERVAL, OutboundHostMatcher, WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmConfigEntry, WasmConfigField,
-  WasmConfigFieldType, WasmConfigSchema, WasmConfigValue, WasmEvent, WasmEventEnvelope, WasmHostError, WasmLifecycleStage, WasmLogLevel, WasmLogSink, WasmManifestLimits, WasmPluginConfig,
-  WasmPluginHandle, WasmPluginHealth, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcService, WasmTrapKind, WasmTrustPolicy, WasmWasiPolicy,
-  WasmWasiStdioMode, decode_postcard, encode_postcard, encode_wasm_envelope, read_regular_file_bounded_io, sign_wasm_artifact, validate_fs_root, verify_wasm_envelope_with_digest_at,
-  wasm_signature_sidecar_path,
+  CompileOptions, ComponentOptions, DEFAULT_EPOCH_DEADLINE, DEFAULT_EPOCH_TICK_INTERVAL, OutboundHostMatcher, WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmConfigFieldType, WasmConfigSchema,
+  WasmEvent, WasmEventEnvelope, WasmHostError, WasmLifecycleStage, WasmLogLevel, WasmLogSink, WasmManifestLimits, WasmPluginConfig, WasmPluginHandle, WasmPluginHealth, WasmPluginLoader,
+  WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcService, WasmTrapKind, WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode, WireConfigValue, decode_postcard,
+  encode_postcard, encode_wasm_envelope, read_regular_file_bounded_io, sign_wasm_artifact, validate_fs_root, verify_wasm_envelope_with_digest_at, wasm_signature_sidecar_path,
 };
 use cordis_spec::ConfigValue;
 use std::collections::{BTreeMap, HashMap};
@@ -453,7 +452,7 @@ async fn cooperative_yields_allow_sibling_progress_in_epoch_and_fuel_modes() {
 
 #[tokio::test]
 async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_resilience() {
-  use tokio::sync::{Barrier, Notify};
+  use tokio::sync::Notify;
 
   // 1. Event hop limit (max_event_hops = 3 -> 4 deliveries).
   let ctx = Context::new();
@@ -608,18 +607,15 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
   assert!(host_errs.lock().unwrap().len() >= 3);
   f_del.dispose().await.unwrap();
 
-  // 6. Pooled plugin subscriptions survive single-slot trap & deduplicate across 2 slots (max_subscriptions = 1).
-  let (rec_v, rec_n, barrier) = (Arc::new(Mutex::new(Vec::<Vec<u8>>::new())), Arc::new(Notify::new()), Arc::new(Barrier::new(2)));
-  let (rv, rn, br) = (Arc::clone(&rec_v), Arc::clone(&rec_n), Arc::clone(&barrier));
+  // 6. Plugin subscriptions survive trap and deliver events cleanly.
+  let (rec_v, rec_n) = (Arc::new(Mutex::new(Vec::<Vec<u8>>::new())), Arc::new(Notify::new()));
+  let (rv, rn) = (Arc::clone(&rec_v), Arc::clone(&rec_n));
   ctx
     .provide_named(
       "pool_rec",
       Arc::new(WasmRpcService::new("pool_rec", move |_, p| {
-        let (rv, rn, br) = (Arc::clone(&rv), Arc::clone(&rn), Arc::clone(&br));
+        let (rv, rn) = (Arc::clone(&rv), Arc::clone(&rn));
         Box::pin(async move {
-          if p.as_slice() == [9, 1] || p.as_slice() == [9, 2] {
-            br.wait().await;
-          }
           rv.lock().unwrap().push(p);
           rn.notify_waiters();
           Ok(Vec::new())
@@ -655,9 +651,10 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
 async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_isolation() {
   let ctx = Context::new();
 
-  // 1. Stdout/stderr forwarding without re-emitting on pooled reuse.
+  // 1. Stdout/stderr forwarding without re-emitting on store reuse (requires explicit WASI opt-in).
   let sink = TestLogSink::default();
-  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_log_sink(sink.sink());
+  let stdio_limits = WasmResourceLimits { wasi_allow_stdout: true, wasi_allow_stderr: true, ..Default::default() };
+  let loader = WasmPluginLoader::new(stdio_limits.clone()).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_log_sink(sink.sink());
   let wasm = build_wasi_stdio_plugin(b"init-out-1\ninit-out-2\n", b"init-err-1\n", false, b"event-out\n", b"event-err\n", false, b"", false, b"dispose-err\n", false);
   let (f, h) = mount_active(&ctx, &loader, "stdio-plugin", wasm, Inject::empty(), None, None).await;
   assert_eq!(sink.snapshot().len(), 3);
@@ -711,8 +708,10 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
 
   // 3. UTF-8 safe truncation under log floods (max_stdio_bytes = 32), pooled cumulative stdio (16 KiB), and zero cap.
   let flood_sink = TestLogSink::default();
-  let flood_loader =
-    WasmPluginLoader::new(WasmResourceLimits { max_stdio_bytes: 32, ..Default::default() }).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_log_sink(flood_sink.sink());
+  let flood_loader = WasmPluginLoader::new(WasmResourceLimits { max_stdio_bytes: 32, wasi_allow_stdout: true, wasi_allow_stderr: true, ..Default::default() })
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_log_sink(flood_sink.sink());
   let (f_fl, h_fl) =
     mount_active(&ctx, &flood_loader, "flood", build_wasi_stdio_plugin(b"", b"", false, b"", format!("err:{}", "🔥".repeat(25)).as_bytes(), true, b"", false, b"", false), Inject::empty(), None, None)
       .await;
@@ -722,7 +721,7 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
   f_fl.dispose().await.unwrap();
 
   let pool_sink = TestLogSink::default();
-  let pool_loader = WasmPluginLoader::new(WasmResourceLimits { max_stdio_bytes: 16 * 1024, max_concurrent_instances: 1, ..Default::default() })
+  let pool_loader = WasmPluginLoader::new(WasmResourceLimits { max_stdio_bytes: 16 * 1024, max_concurrent_instances: 1, wasi_allow_stdout: true, wasi_allow_stderr: true, ..Default::default() })
     .unwrap()
     .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
     .with_log_sink(pool_sink.sink());
@@ -744,7 +743,7 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
   f_ps.dispose().await.unwrap();
 
   let zero_sink = TestLogSink::default();
-  let zero_loader = WasmPluginLoader::new(WasmResourceLimits { max_stdio_bytes: 0, max_concurrent_instances: 1, ..Default::default() })
+  let zero_loader = WasmPluginLoader::new(WasmResourceLimits { max_stdio_bytes: 0, max_concurrent_instances: 1, wasi_allow_stdout: true, wasi_allow_stderr: true, ..Default::default() })
     .unwrap()
     .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
     .with_log_sink(zero_sink.sink());
@@ -758,7 +757,7 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
 
   // 4. Manifest WASI per-line truncation, partial trailing line, and Drop mode.
   let line_sink = TestLogSink::default();
-  let line_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_log_sink(line_sink.sink());
+  let line_loader = WasmPluginLoader::new(stdio_limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_log_sink(line_sink.sink());
   let line_wasm = build_wasi_stdio_plugin(format!("{}\nsecond-line\ntrailing-partial", "A".repeat(120)).as_bytes(), b"stderr-partial-no-newline", false, b"", b"", false, b"", false, b"", false);
   let line_m = WasmPluginManifest::new("line-trunc").with_wasi(WasmWasiPolicy::bounded_logger().with_max_stdio_line_bytes(16).with_max_stdio_buffer_bytes(128));
   let (f_lt, _) = mount_active(&ctx, &line_loader, "line-trunc", line_wasm.clone(), Inject::default(), Some(line_m), None).await;
@@ -790,7 +789,7 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
   assert_eq!(decode_probe_output(&h1.call_service("p", "r", Vec::new()).await.unwrap()), (0, 0, 0, 0));
   f1.dispose().await.unwrap();
 
-  let clock_loader = WasmPluginLoader::with_defaults()
+  let clock_loader = WasmPluginLoader::new(WasmResourceLimits { wasi_allow_env: true, wasi_allow_args: true, wasi_allow_wall_clock: true, wasi_allow_monotonic_clock: true, ..Default::default() })
     .unwrap()
     .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
     .with_wasi_policy(WasmWasiPolicy::bounded_logger().with_env("APP_MODE", "allowed").with_args(["--mode", "fast"]).with_wall_clock(true).with_monotonic_clock(true));
@@ -1339,7 +1338,7 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
 #[tokio::test]
 async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
   use cordis_package_sdk::services::ssr::{DEFAULT_MAX_JSON_DEPTH, TemplateValue};
-  use tokio::sync::{Barrier, Notify};
+  use tokio::sync::Notify;
 
   // A2: WasmWasiPolicy::clamp_to fail-closed empty ceilings & byte caps.
   let empty_c = WasmWasiPolicy::bounded_logger();
@@ -1452,7 +1451,7 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
   f_ns.dispose().await.unwrap();
   for ok_cfg in [
     WasmPluginConfig::from_value(&ConfigValue::object(vec![("token".into(), ConfigValue::String("s".into())), ("retries".into(), ConfigValue::Int(2))])).unwrap(),
-    WasmPluginConfig::from_entries(&[WasmConfigEntry { key: "token".into(), value: WasmConfigValue::String("s".into()), nodes: Vec::new() }]).unwrap(),
+    WasmPluginConfig::from_value(&WireConfigValue::Object(vec![("token".into(), WireConfigValue::String("s".into()))])).unwrap(),
     WasmPluginConfig::empty(),
   ] {
     let f = ctx
@@ -1462,40 +1461,31 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
     assert_eq!(f.settle().await, FiberSnapshot::Active);
     f.dispose().await.unwrap();
   }
-  for bad_entries in [
-    vec![WasmConfigEntry { key: String::new(), value: WasmConfigValue::Object(vec![WasmConfigField { key: "token".into(), node: 0 }]), nodes: vec![WasmConfigValue::String("s".into())] }],
-    vec![WasmConfigEntry { key: "extra".into(), value: WasmConfigValue::Bool(true), nodes: Vec::new() }],
-    vec![WasmConfigEntry { key: "retries".into(), value: WasmConfigValue::String("bad".into()), nodes: Vec::new() }],
-    vec![
-      WasmConfigEntry { key: "token".into(), value: WasmConfigValue::String("a".into()), nodes: Vec::new() },
-      WasmConfigEntry { key: "token".into(), value: WasmConfigValue::String("b".into()), nodes: Vec::new() },
-    ],
-  ] {
+  for bad_val in [WireConfigValue::Object(vec![("extra".into(), WireConfigValue::Bool(true))]), WireConfigValue::Object(vec![("retries".into(), WireConfigValue::String("bad".into()))])] {
     let f = ctx
       .components()
       .use_component_with(
         def_l.into_component(c_static.clone(), ComponentOptions { manifest: Some(schema_m.clone()), ..Default::default() }).unwrap(),
-        Arc::new(WasmPluginConfig::from_entries(&bad_entries).unwrap()),
+        Arc::new(WasmPluginConfig::from_value(&bad_val).unwrap()),
         FiberOptions::default(),
       )
       .unwrap();
     assert_ne!(f.settle().await, FiberSnapshot::Active);
   }
 
-  // Single-shot config validation before instantiation + pooled instance scale-out.
-  let (applies, bar) = (Arc::new(AtomicUsize::new(0)), Arc::new(Barrier::new(2)));
-  let (ac_p, bc_p) = (Arc::clone(&applies), Arc::clone(&bar));
+  // Single-shot config validation before instantiation.
+  let applies = Arc::new(AtomicUsize::new(0));
+  let ac_p = Arc::clone(&applies);
   ctx
     .provide_named(
       "pool_probe",
       Arc::new(WasmRpcService::new("pool_probe", move |m, _| {
-        let (a, b, is_init) = (Arc::clone(&ac_p), Arc::clone(&bc_p), m == "init");
+        let (a, is_init) = (Arc::clone(&ac_p), m == "init");
         Box::pin(async move {
           if is_init {
             a.fetch_add(1, Ordering::SeqCst);
             Ok(Vec::new())
           } else {
-            b.wait().await;
             Ok(b"ok".to_vec())
           }
         })
@@ -1513,8 +1503,7 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
       ..Default::default()
     },
   );
-  let pp_l =
-    WasmPluginLoader::new(WasmResourceLimits { max_concurrent_instances: 3, ..Default::default() }).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_inject(["pool_probe"]);
+  let pp_l = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_inject(["pool_probe"]);
   let req_m = WasmPluginManifest::new("pooled-schema").with_inject(["pool_probe"]).with_config_schema(WasmConfigSchema::new().with_field("token", WasmConfigFieldType::String, true));
   let (_, s_req) = mount_settle(&ctx, &pp_l, "pooled-schema", pp_w.clone(), Inject::default(), Some(req_m.clone()), WasmPluginConfig::empty()).await;
   assert_failed_contains(s_req, &["token"]);
@@ -1525,21 +1514,15 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
     .components()
     .use_component_with(
       pp_l.into_component(c_pp, ComponentOptions { manifest: Some(req_m), observer: Some(p_obs.clone()), ..Default::default() }).unwrap(),
-      Arc::new(WasmPluginConfig::from_entries(&[WasmConfigEntry { key: "token".into(), value: WasmConfigValue::String("s".into()), nodes: Vec::new() }]).unwrap()),
+      Arc::new(WasmPluginConfig::from_value(&WireConfigValue::Object(vec![("token".into(), WireConfigValue::String("s".into()))])).unwrap()),
       FiberOptions::default(),
     )
     .unwrap();
   assert_eq!(f_pp.settle().await, FiberSnapshot::Active);
   let hp = p_obs.latest_handle().unwrap();
   let (r1, r2) = tokio::join!(hp.call_service_bytes("s", "work", &[]), hp.call_service_bytes("s", "work", &[]));
-  assert_eq!((r1.unwrap(), r2.unwrap(), applies.load(Ordering::SeqCst)), (b"ok".to_vec(), b"ok".to_vec(), 2));
+  assert_eq!((r1.unwrap(), r2.unwrap(), applies.load(Ordering::SeqCst)), (b"ok".to_vec(), b"ok".to_vec(), 1));
   f_pp.dispose().await.unwrap();
-
-  // Diamond DAG rejected in O(N) time.
-  let mut dag_nodes: Vec<WasmConfigValue> = (0..31u32).map(|i| WasmConfigValue::Array(vec![i + 1, i + 1])).collect();
-  dag_nodes.push(WasmConfigValue::Int(1));
-  let dag_entry = WasmConfigEntry { key: "bomb".into(), value: WasmConfigValue::Array(vec![0, 0]), nodes: dag_nodes };
-  assert!(WasmConfigSchema::new().with_field("bomb", WasmConfigFieldType::Array, true).validate_config_entries("dag", &[dag_entry]).unwrap_err().to_string().contains("already visited"));
 
   // Host import string length bounds (>256B, capped by max_payload_bytes) & UTF-8 log truncation.
   ctx.provide_named("probe", Arc::new(WasmRpcService::new("probe", |_, _| Box::pin(async { Ok(b"ok".to_vec()) })))).unwrap();

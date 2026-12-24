@@ -9,7 +9,7 @@ mod wasm_core {
 
   #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
   mod wasm_host_tests {
-    use cordis_cli::runtime::include::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
+    use cordis_cli::runtime::include::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, config_value_to_wire, parse_decl_wasm_manifest, validate_decl_wasm_config};
     use cordis_core::Context;
     use cordis_package_wasm::{
       WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits, WasmPluginLoader, WasmPluginManifest, WasmResourceProfile, WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode,
@@ -35,7 +35,7 @@ mod wasm_core {
 
       let ok_cfg = obj([("token", ConfigValue::String("abc".into()))]);
       validate_decl_wasm_config("./p.wasm", Some(&ok_cfg), schema).expect("valid config");
-      assert_eq!(lower_config_value_to_entries(&ok_cfg).expect("lower").len(), 1);
+      assert!(matches!(config_value_to_wire(&ok_cfg).expect("lower"), cordis_package_wasm::WireConfigValue::Object(map) if map.len() == 1));
 
       let bad_cfg = obj([("token", ConfigValue::Int(123))]);
       assert!(validate_decl_wasm_config("./p.wasm", Some(&bad_cfg), schema).is_err());
