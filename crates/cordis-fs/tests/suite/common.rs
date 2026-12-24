@@ -39,31 +39,13 @@ mod native {
     (fs, mem)
   }
 
-  #[cfg(feature = "local")]
-  mod local_helpers {
+  mod temp_helpers {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
-    use cordis_fs::{Fs, LocalFs, WatchEvent, Watcher};
     use url::Url;
 
     static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-    pub fn local_fs() -> Fs {
-      let fs = Fs::new();
-      fs.mount("file:", Arc::new(LocalFs::new())).unwrap().detach();
-      fs
-    }
-
-    pub fn watch_events(watcher: &Arc<Watcher>) -> (tokio::sync::mpsc::UnboundedReceiver<WatchEvent>, Box<dyn FnOnce() + Send>) {
-      let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-      let unsub = watcher.on_event(move |ev| {
-        let _ = tx.send(ev);
-      });
-      (rx, unsub)
-    }
 
     pub struct TempDir {
       path: PathBuf,
@@ -138,6 +120,34 @@ mod native {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
       }
+    }
+  }
+
+  pub use temp_helpers::*;
+
+  #[cfg(feature = "local")]
+  mod local_helpers {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use cordis_fs::{Fs, LocalFs, WatchEvent, Watcher};
+    use url::Url;
+
+    use super::TempDir;
+
+    pub fn local_fs() -> Fs {
+      let fs = Fs::new();
+      fs.mount("file:", Arc::new(LocalFs::new())).unwrap().detach();
+      fs
+    }
+
+    pub fn watch_events(watcher: &Arc<Watcher>) -> (tokio::sync::mpsc::UnboundedReceiver<WatchEvent>, Box<dyn FnOnce() + Send>) {
+      let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+      let unsub = watcher.on_event(move |ev| {
+        let _ = tx.send(ev);
+      });
+      (rx, unsub)
     }
 
     #[cfg(unix)]

@@ -1,0 +1,418 @@
+use std::collections::BTreeMap;
+
+use cordis_fs::env::{
+  EnvConfig, EnvError, EnvLoadOptions, EnvMap, EnvParseDiagnosticKind, expand_env, is_sensitive_key, loader, parse_dotenv, parse_dotenv_with_diagnostics,
+  parser::{MAX_EXPANDED_VALUE_BYTES, MAX_EXPANSION_DEPTH},
+  push_str_capped, try_resolve_env_files,
+};
+
+#[test]
+fn env_path_validation_rejects_traversal_nul_windows_unc_drive_and_mode_injection() {
+  let empty_penv = BTreeMap::new();
+
+  // Traversal, absolute, Windows/UNC, drive-letter, backslash, and NUL attempts in env_dir
+  let bad_dirs = [
+    "..", "../", "../outside", "a/../b", "a/b/..", "./../secret", "/", "///", "/etc", "/etc/cordis", "//server/share", "//server/share/sub", r"sub\dir", r"..\secret", r"\etc\passwd",
+    r"\\server\share", r"\\?\C:\Windows\System32", r"\\.\pipe\cordis", "C:", "c:", "C:foo", "c:foo/bar", "C:/Windows/System32", r"C:\Windows\System32", "Z:/secret", "\0", "sub\0dir", "sub/\0",
+  ];
+  for bad in bad_dirs {
+    let cfg = EnvConfig { env_dir: Some(bad.into()), ..Default::default() };
+    assert!(matches!(try_resolve_env_files(&cfg, &empty_penv), Err(EnvError::Config(_))), "env_dir={bad:?} must be rejected");
+  }
+
+  // Same hostile inputs plus empty/whitespace in explicit env_file_path
+  let bad_files = [
+    "", "   ", "\t\n", "..", "../.env", "a/../.env", "a/b/../../.env", "./../.env", "/", "/etc/passwd", "//server/share/.env", r"dir\.env", r"..\.env", r"\\server\share\.env", r"\\?\C:\secret\.env",
+    r"\\.\pipe\env", "C:", "C:.env", "d:.env", "C:/secret/.env", r"D:\secret\.env", "\0", ".env\0", "sub/\0.env",
+  ];
+  for bad in bad_files {
+    let cfg = EnvConfig { env_file_path: vec![bad.into()], ..Default::default() };
+    assert!(matches!(try_resolve_env_files(&cfg, &empty_penv), Err(EnvError::Config(_))), "env_file_path={bad:?} must be rejected");
+  }
+
+  // Mode injection via config.mode AND via process_env["CORDIS_ENV"]
+  let bad_modes = ["..", "../prod", "a..b", "dev/prod", r"dev\prod", "/prod", "prod\0", "\0", r"\\server\share"];
+  for bad in bad_modes {
+    let cfg = EnvConfig { mode: Some(bad.into()), ..Default::default() };
+    assert!(matches!(try_resolve_env_files(&cfg, &empty_penv), Err(EnvError::Config(_))), "config.mode={bad:?} must be rejected");
+
+    let injected_penv = BTreeMap::from([("CORDIS_ENV".into(), bad.into())]);
+    assert!(matches!(try_resolve_env_files(&EnvConfig::default(), &injected_penv), Err(EnvError::Config(_))), "CORDIS_ENV={bad:?} must be rejected");
+  }
+
+  // Boundary normalizations for benign env_dir values
+  for neutral in [None, Some(""), Some("   "), Some("."), Some("./")] {
+    let cfg = EnvConfig { env_dir: neutral.map(str::to_string), ..Default::default() };
+    let files = try_resolve_env_files(&cfg, &empty_penv).unwrap();
+    assert_eq!(files, vec!["./.env", "./.env.local", "./.env.development", "./.env.development.local"]);
+  }
+
+  // CLI explicit env_files rejects NUL and empty/whitespace entries
+  #[cfg(not(target_arch = "wasm32"))]
+  for bad in ["", "   ", "\0", "a\0b.env"] {
+    let opts = EnvLoadOptions { env_files: vec![bad.into()], ..Default::default() };
+    assert!(matches!(loader::resolve_cli_env_files(&opts, &empty_penv), Err(EnvError::Config(_))), "cli env_files={bad:?} must be rejected");
+  }
+}
+
+#[test]
+fn env_dangerous_keys_sensitive_redaction_and_boundary_parsing() {
+  // Every dangerous prefix (case-insensitive & whitespace-padded) and exact key must be blocked
+  let dangerous_keys = [
+    "", "   ", "\t", "A=B", "=VALUE", "KEY\0NAME", "\0", "LD_PRELOAD", "ld_library_path", " LD_AUDIT ", "DYLD_INSERT_LIBRARIES", "dyld_framework_path", "RUSTC", "rustc_wrapper", "RUSTDOC",
+    "rustdocflags", "CARGO_BUILD_RUSTC", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "CARGO_ENV_FOO", "CARGO_REGISTRIES_CRATES_IO_TOKEN", "CARGO_HTTP_PROXY", "CARGO_NET_OFFLINE", "PATH", "path",
+    " PATH ", "IFS", "ENV", "BASH_ENV", "ZDOTDIR", "GCONV_PATH", "LOCPATH", "HOSTALIASES", "RESOLV_HOST_CONF", "TMPDIR", "WASI_SDK_PATH", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_HOME",
+    "PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE", "NODE_OPTIONS", "NODE_PATH", "GOFLAGS", "GOENV", "GOPATH", "GOCACHE", "CC", "cc", "CXX",
+  ];
+  for key in dangerous_keys {
+    assert!(loader::is_dangerous_env_key(key), "expected dangerous env key: {key:?}");
+  }
+  for safe in ["CORDIS_PORT", "APP_NAME", "MY_PATH", "CUSTOM_CC_FLAG", "CARGO_PKG_NAME"] {
+    assert!(!loader::is_dangerous_env_key(safe), "unexpected dangerous env key: {safe:?}");
+  }
+
+  // Every sensitive marker must be detected and redacted in EnvMap::Debug
+  let sensitive_keys =
+    ["app_secret", "AUTH_TOKEN", "db_password", "user_passwd", "rsa_private_key", "gcp_credential", "basic_auth", "stripe_api_key", "aws_access_key", "jwt_signing_key", "kms_encryption_key"];
+  let mut map = BTreeMap::new();
+  for (idx, k) in sensitive_keys.iter().enumerate() {
+    assert!(is_sensitive_key(k), "expected sensitive key: {k:?}");
+    map.insert((*k).to_string(), format!("super-sensitive-val-{idx}"));
+  }
+  map.insert("PUBLIC_HOST".into(), "localhost".into());
+  let env_map = EnvMap::new(map);
+  assert!(!env_map.is_empty());
+  assert_eq!(env_map.get("PUBLIC_HOST"), Some("localhost"));
+  assert_eq!(env_map.as_map().len(), sensitive_keys.len() + 1);
+  let dbg = format!("{env_map:?}");
+  for idx in 0..sensitive_keys.len() {
+    assert!(!dbg.contains(&format!("super-sensitive-val-{idx}")), "secret leaked in Debug: {dbg}");
+  }
+  assert!(dbg.contains("[REDACTED]") && dbg.contains("localhost"));
+
+  // Empty & boundary parser inputs: empty, whitespace/comments, CRLF/CR, diagnostics, duplicate override
+  assert!(parse_dotenv("").is_empty());
+  assert!(parse_dotenv("   \n\t\n# comment only\r\n").is_empty());
+  let parsed = parse_dotenv_with_diagnostics("export A=1\r\nB: two # trailing\rC=\nA=override\nBAD\n=no_key\nBAD KEY=x\nQ='unclosed\n", Some(".env"));
+  let pairs: Vec<_> = parsed.entries.iter().map(|e| (e.key.as_str(), e.value.as_str())).collect();
+  assert_eq!(pairs, vec![("A", "override"), ("B", "two"), ("C", ""), ("Q", "unclosed\n")]);
+  let kinds: Vec<_> = parsed.diagnostics.iter().map(|d| d.kind).collect();
+  assert_eq!(kinds, vec![EnvParseDiagnosticKind::MissingSeparator, EnvParseDiagnosticKind::InvalidKey, EnvParseDiagnosticKind::InvalidKey, EnvParseDiagnosticKind::UnclosedQuote]);
+
+  // push_str_capped boundary behavior (zero cap, exact cap, multi-byte UTF-8 truncation)
+  let mut out = String::new();
+  assert!(push_str_capped(&mut out, "abc", Some(0)));
+  assert!(out.is_empty());
+  assert!(push_str_capped(&mut out, "éé", Some(3))); // 'é' is 2 UTF-8 bytes -> must stop at 2 bytes
+  assert_eq!(out, "é");
+  let mut exact = String::new();
+  assert!(push_str_capped(&mut exact, "abcd", Some(4)));
+  assert_eq!(exact, "abcd");
+
+  // Expansion bounds: cycles, depth limit, blowup cap
+  let self_cycle = vec![("SELF".into(), "${SELF}".into())];
+  assert_eq!(expand_env(&self_cycle, &BTreeMap::new()).get("SELF").map(String::as_str), Some(""));
+  let deep: Vec<_> = (0..=(MAX_EXPANSION_DEPTH + 4)).map(|i| (format!("D{i}"), format!("${{D{}}}", i + 1))).chain(std::iter::once((format!("D{}", MAX_EXPANSION_DEPTH + 5), "end".into()))).collect();
+  assert_eq!(expand_env(&deep, &BTreeMap::new()).get("D0").map(String::as_str), Some(""));
+  let mut exp_bomb = vec![("B0".into(), "z".repeat(512))];
+  for i in 1..=20 {
+    exp_bomb.push((format!("B{i}"), format!("${{B{p}}}${{B{p}}}", p = i - 1)));
+  }
+  assert!(expand_env(&exp_bomb, &BTreeMap::new())["B20"].len() <= MAX_EXPANDED_VALUE_BYTES);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native_security {
+  use std::collections::BTreeMap;
+  use std::io::{ErrorKind, Read as _, Write as _};
+  use std::path::Path;
+
+  use cordis_fs::env::{
+    DEFAULT_MAX_ENV_FILE_BYTES, EnvConfig, EnvError, EnvLoadOptions, EnvValueSource, FileReader, FsFileReader, load_env_from_files, load_env_with_config, loader, read_bounded_regular_file,
+  };
+  use cordis_fs::{
+    ConfineError, SafeOpenOptions, canonicalize_confined, canonicalize_under_canon_root, create_dir_all_leaf_nofollow, create_dir_all_nofollow, ensure_parent, has_traversal_or_abs,
+    is_symlink_io_error, non_empty_parent, open_dir_leaf_nofollow, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow, open_file_nofollow_in, open_file_nofollow_in_dir, parent_dir_or_dot,
+    read_bounded_bytes, read_bounded_bytes_async, read_bounded_bytes_display, read_bounded_bytes_nofollow, read_bounded_string, read_bounded_string_async, read_bounded_string_display,
+    read_bounded_string_nofollow, resolve_relative_path,
+  };
+
+  #[cfg(unix)]
+  use crate::common::ModeRestore;
+  use crate::common::TempDir;
+
+  #[test]
+  fn fs_file_reader_and_env_loader_enforce_confinement_prefix_and_readonly() {
+    let base = TempDir::new("env-sec-base");
+    let outside = TempDir::new("env-sec-outside");
+    let _outside_secret = outside.write("secret.env", b"SECRET=escaped\n");
+    base.write(".env", b"CORDIS_SAFE=from_file\nCORDIS_OVERRIDE=from_file\nLD_PRELOAD=/tmp/evil.so\nPATH=/evil/bin\nOTHER_KEY=hidden\n");
+    base.write("empty.env", b"");
+    base.write("exact.env", b"12345");
+    base.write("bad_utf8.env", [0xff, 0xfe, 0xfd]);
+    base.mkdir("subdir");
+
+    let reader = FsFileReader::new(base.path());
+
+    // Traversal, absolute, UNC forward-slash, and NUL byte rejections
+    for bad in ["..", "../secret.env", "subdir/../../secret.env", "./../secret.env", "/", "/etc/passwd", "//server/share/.env", "\0", ".env\0", "subdir/\0.env"] {
+      assert!(matches!(reader.read_to_string(bad), Err(EnvError::PermissionDenied(_))), "FsFileReader must deny {bad:?}");
+    }
+
+    // Empty path and directory-as-file rejected as non-regular file
+    for non_reg in ["", ".", "subdir", "subdir/"] {
+      assert!(matches!(reader.read_to_string(non_reg), Err(EnvError::Io(_))), "FsFileReader must reject directory/empty {non_reg:?}");
+    }
+
+    // Missing file and invalid UTF-8
+    assert!(matches!(reader.read_to_string("does_not_exist.env"), Err(EnvError::NotFound(_))));
+    assert!(matches!(reader.read_to_string("bad_utf8.env"), Err(EnvError::Io(_))));
+
+    // Boundary sizes on read_bounded_regular_file: 0-byte file with max=0, exact limit, limit+1
+    let empty_path = base.join("empty.env");
+    let exact_path = base.join("exact.env");
+    assert_eq!(read_bounded_regular_file(&empty_path, &empty_path, 0).unwrap(), "");
+    assert_eq!(read_bounded_regular_file(&exact_path, &exact_path, 5).unwrap(), "12345");
+    assert!(matches!(read_bounded_regular_file(&exact_path, &exact_path, 4), Err(EnvError::Io(ref m)) if m.contains("exceeds maximum allowed size")));
+    assert!(matches!(read_bounded_regular_file(&exact_path, &exact_path, 0), Err(EnvError::Io(ref m)) if m.contains("exceeds maximum allowed size")));
+
+    // Real non-mocked load_env_with_config: process_env precedence, dangerous key stripping, prefix allowlist
+    let penv = BTreeMap::from([("CORDIS_OVERRIDE".into(), "from_proc".into()), ("PROC_ONLY".into(), "denied_by_prefix".into())]);
+    let loaded = load_env_with_config(&reader, &penv, &EnvConfig::default()).unwrap();
+    assert_eq!(loaded.env.get("CORDIS_OVERRIDE"), Some("from_proc"));
+    assert_eq!(loaded.sources.get("CORDIS_OVERRIDE"), Some(&EnvValueSource::ProcessEnv));
+    assert_eq!(loaded.env.get("CORDIS_SAFE"), Some("from_file"));
+    let extra = loader::extra_env_pairs(&loaded);
+    assert!(extra.iter().any(|(k, v)| k == "CORDIS_SAFE" && v == "from_file"));
+    assert!(!extra.iter().any(|(k, _)| k == "LD_PRELOAD" || k == "PATH"));
+
+    // Prefix allowlist denies non-matching keys from both file and process_env
+    let pref_cfg = EnvConfig { env_prefix: vec!["CORDIS_".into()], ..Default::default() };
+    let pref_loaded = load_env_with_config(&reader, &penv, &pref_cfg).unwrap();
+    assert_eq!(pref_loaded.env.get("CORDIS_SAFE"), Some("from_file"));
+    assert_eq!(pref_loaded.env.get("CORDIS_OVERRIDE"), Some("from_proc"));
+    assert_eq!(pref_loaded.env.get("OTHER_KEY"), None);
+    assert_eq!(pref_loaded.env.get("PROC_ONLY"), None);
+    assert!(!pref_loaded.sources.contains_key("OTHER_KEY") && !pref_loaded.sources.contains_key("PROC_ONLY"));
+
+    // Empty-string prefix fails closed (does not act as wildcard)
+    let empty_pref_cfg = EnvConfig { env_prefix: vec!["".into()], ..Default::default() };
+    let denied_all = load_env_with_config(&reader, &penv, &empty_pref_cfg).unwrap();
+    assert!(denied_all.env.is_empty());
+    assert!(denied_all.file_keys.is_empty());
+    assert!(denied_all.sources.is_empty());
+
+    // Explicit empty files list fails with Config error
+    assert!(matches!(load_env_from_files(&reader, &penv, &[], true, &EnvConfig::default()), Err(EnvError::Config(_))));
+
+    // no_env: true skips disk reads entirely and preserves process_env
+    let cfg_path = base.join("cordis.toml");
+    let cfg_str = cfg_path.to_string_lossy();
+    let disabled = loader::load_cli_env_for_config_with_process_env(&cfg_str, &EnvLoadOptions { no_env: true, ..Default::default() }, &penv).unwrap();
+    assert!(disabled.disabled);
+    assert!(disabled.loaded.file_keys.is_empty());
+    assert_eq!(disabled.loaded.env.get("CORDIS_SAFE"), None);
+    assert_eq!(disabled.loaded.env.get("CORDIS_OVERRIDE"), Some("from_proc"));
+
+    // Oversized file exceeding DEFAULT_MAX_ENV_FILE_BYTES rejected
+    let _oversized = base.write("huge.env", vec![b'X'; DEFAULT_MAX_ENV_FILE_BYTES + 1]);
+    assert!(matches!(reader.read_to_string("huge.env"), Err(EnvError::Io(ref m)) if m.contains("exceeds maximum allowed size")));
+  }
+
+  #[tokio::test]
+  async fn confine_and_safe_open_negative_and_boundary_invariants() {
+    let parent = TempDir::new("confine-parent");
+    let base = parent.mkdir("root");
+    let _sibling = parent.mkdir("root_sibling"); // Prefix-confusion sibling directory!
+    let sibling_secret = parent.write("root_sibling/secret.txt", b"sibling-secret");
+    let nested = parent.mkdir("root/sub");
+    let reg = parent.write("root/sub/data.txt", b"abcdef");
+    let empty = parent.write("root/empty.txt", b"");
+    let bad_utf8 = parent.write("root/bad.bin", [0x80, 0xff]);
+
+    // 1. has_traversal_or_abs
+    for bad in ["..", "../", "../a", "a/../b", "a/b/..", "/", "/abs/path", "//unc/share"] {
+      assert!(has_traversal_or_abs(Path::new(bad)), "expected traversal/abs for {bad:?}");
+    }
+    for ok in ["", ".", "./a", "a/b", "..hidden", "a..b"] {
+      assert!(!has_traversal_or_abs(Path::new(ok)), "expected relative for {ok:?}");
+    }
+
+    // 2. non_empty_parent, parent_dir_or_dot, resolve_relative_path, ensure_parent
+    assert_eq!(non_empty_parent(Path::new("")), None);
+    assert_eq!(non_empty_parent(Path::new("file.txt")), None);
+    assert_eq!(non_empty_parent(Path::new("/")), None);
+    assert_eq!(non_empty_parent(Path::new("a/b")), Some(Path::new("a")));
+    assert_eq!(parent_dir_or_dot(Path::new("")), Path::new("."));
+    assert_eq!(parent_dir_or_dot(Path::new("file.txt")), Path::new("."));
+    assert_eq!(parent_dir_or_dot(Path::new("a/b")), Path::new("a"));
+    assert_eq!(resolve_relative_path(&base, "sub/data.txt"), base.join("sub/data.txt"));
+    assert_eq!(resolve_relative_path(&base, &sibling_secret), sibling_secret);
+    let deep_target = base.join("created_parent/leaf.txt");
+    ensure_parent(&deep_target).unwrap();
+    assert!(base.join("created_parent").is_dir());
+
+    // 3. canonicalize_confined & canonicalize_under_canon_root: sibling-prefix confusion, allow_equal, missing base/target, NUL
+    let canon_base = std::fs::canonicalize(&base).unwrap();
+    assert!(matches!(canonicalize_confined(&base, &sibling_secret, true), Err(ConfineError::Escapes)));
+    assert!(matches!(canonicalize_under_canon_root(&canon_base, &sibling_secret, true), Err(ConfineError::Escapes)));
+    assert!(matches!(canonicalize_confined(&base, &base.join("../root_sibling/secret.txt"), true), Err(ConfineError::Escapes)));
+    assert!(matches!(canonicalize_confined(&base, &base, false), Err(ConfineError::Escapes)));
+    assert_eq!(canonicalize_confined(&base, &base, true).unwrap(), canon_base);
+    assert!(matches!(canonicalize_confined(&base.join("no_such_base"), &reg, true), Err(ConfineError::BaseIo(_))));
+    assert!(matches!(canonicalize_confined(&base, &base.join("no_such_file"), true), Err(ConfineError::TargetIo(_))));
+    assert!(matches!(canonicalize_confined(&base, Path::new(&format!("{}/bad\0file", base.display())), true), Err(ConfineError::TargetIo(_))));
+
+    // 4. Bounded read boundaries (0, exact, +1, invalid UTF-8, directory, NUL)
+    assert_eq!(read_bounded_bytes(&empty, 0).unwrap(), b"");
+    assert_eq!(read_bounded_string(&empty, 0).unwrap(), "");
+    assert_eq!(read_bounded_bytes(&reg, 6).unwrap(), b"abcdef");
+    assert_eq!(read_bounded_string_nofollow(&reg, 6).unwrap(), "abcdef");
+    assert_eq!(read_bounded_bytes_async(&reg, 6).await.unwrap(), b"abcdef");
+    assert_eq!(read_bounded_string_async(&reg, 6).await.unwrap(), "abcdef");
+    assert_eq!(read_bounded_bytes(&reg, 5).unwrap_err().kind(), ErrorKind::InvalidData);
+    assert_eq!(read_bounded_bytes_display(&reg, Path::new("virt/x"), 5).unwrap_err().kind(), ErrorKind::InvalidData);
+    assert_eq!(read_bounded_string_display(&reg, Path::new("virt/x"), 5).unwrap_err().kind(), ErrorKind::InvalidData);
+    assert_eq!(read_bounded_bytes_nofollow(&reg, 5).unwrap_err().kind(), ErrorKind::InvalidData);
+    assert_eq!(read_bounded_bytes_async(&reg, 5).await.unwrap_err().kind(), ErrorKind::InvalidData);
+    assert_eq!(read_bounded_string(&bad_utf8, 16).unwrap_err().kind(), ErrorKind::InvalidData);
+    assert_eq!(read_bounded_string_nofollow(&bad_utf8, 16).unwrap_err().kind(), ErrorKind::InvalidData);
+    assert_eq!(read_bounded_string_async(&bad_utf8, 16).await.unwrap_err().kind(), ErrorKind::InvalidData);
+    assert_eq!(read_bounded_bytes(&nested, 16).unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(read_bounded_bytes_nofollow(&nested, 16).unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert!(read_bounded_bytes(Path::new(&format!("{}/bad\0.txt", base.display())), 16).is_err());
+    assert!(read_bounded_bytes_nofollow(Path::new(&format!("{}/bad\0.txt", base.display())), 16).is_err());
+
+    // 5. safe_open traversal, empty/non-file suffixes, NUL, and read-only / no-clobber enforcement
+    let anchor = open_dir_nofollow(&base).unwrap();
+    for bad in ["", ".", "..", "sub/data.txt/", "sub/data.txt/.", "sub/data.txt/.."] {
+      assert_eq!(open_file_nofollow(Path::new(bad), SafeOpenOptions::read_only()).unwrap_err().kind(), ErrorKind::InvalidInput);
+      assert_eq!(open_file_nofollow_in(&base, Path::new(bad), SafeOpenOptions::read_only()).unwrap_err().kind(), ErrorKind::InvalidInput);
+      assert_eq!(open_file_nofollow_in_dir(&anchor, Path::new(bad), SafeOpenOptions::read_only()).unwrap_err().kind(), ErrorKind::InvalidInput);
+      assert_eq!(open_file_leaf_nofollow(Path::new(bad), SafeOpenOptions::read_only()).unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+    assert_eq!(open_dir_nofollow(Path::new("")).unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(open_dir_leaf_nofollow(Path::new("")).unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(create_dir_all_nofollow(Path::new(""), None).unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(create_dir_all_leaf_nofollow(Path::new(""), None).unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(open_dir_nofollow(&base.join("../root_sibling")).unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(create_dir_all_nofollow(&base.join("../escaped_dir"), None).unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert!(!parent.join("escaped_dir").exists());
+    assert_eq!(open_file_nofollow_in_dir(&anchor, &sibling_secret, SafeOpenOptions::read_only()).unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(open_file_nofollow_in_dir(&anchor, Path::new("../root_sibling/secret.txt"), SafeOpenOptions::read_only()).unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert!(open_file_nofollow_in_dir(&anchor, Path::new("bad\0.txt"), SafeOpenOptions::read_only()).is_err());
+
+    // Read-only FD enforcement: writing to a file opened with SafeOpenOptions::read_only() must fail
+    let mut ro_file = open_file_nofollow_in_dir(&anchor, Path::new("sub/data.txt"), SafeOpenOptions::read_only()).unwrap();
+    let mut content = String::new();
+    ro_file.read_to_string(&mut content).unwrap();
+    assert_eq!(content, "abcdef");
+    assert!(ro_file.write_all(b"tamper").is_err(), "read_only handle must reject writes");
+    assert_eq!(std::fs::read(&reg).unwrap(), b"abcdef");
+
+    // write_create_new refuses to clobber an existing file
+    assert_eq!(open_file_nofollow_in_dir(&anchor, Path::new("sub/data.txt"), SafeOpenOptions::write_create_new()).unwrap_err().kind(), ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&reg).unwrap(), b"abcdef");
+
+    // is_symlink_io_error returns false for ordinary NotFound on non-symlink paths
+    let nf_err = open_file_nofollow_in_dir(&anchor, Path::new("sub/missing.txt"), SafeOpenOptions::read_only()).unwrap_err();
+    assert!(!is_symlink_io_error(&nf_err, &anchor, Path::new("sub/missing.txt")));
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn unix_symlink_escape_fifo_and_readonly_permissions_enforcement() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::time::Duration;
+
+    let base = TempDir::new("unix-env-confine-base");
+    let outside = TempDir::new("unix-env-confine-out");
+    let outside_secret = outside.write("secret.env", b"OUTSIDE_SECRET=leaked\n");
+    let nested = base.mkdir("nested");
+    let nested_env = base.write("nested/ok.env", b"NESTED_OK=1\n");
+
+    // Symlinks: leaf escape, dir escape, chained escape, dangling, and in-root dir/file links
+    let leaf_escape = base.symlink(&outside_secret, "escape_leaf.env");
+    let _dir_escape = base.symlink(outside.path(), "escape_dir");
+    let _chained_escape = base.symlink(&leaf_escape, "chained_escape.env");
+    let _dangling = base.symlink(outside.join("dangling_target.env"), "dangling.env");
+    let in_dir_link = base.symlink(&nested, "in_dir_link");
+    let _in_file_link = base.symlink(&nested_env, "in_file_link.env");
+
+    // FIFO inside base
+    let fifo = base.join("pipe.env");
+    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+
+    // 1. FsFileReader rejects all escaping symlinks, dangling symlinks, and FIFOs without hanging
+    let reader = FsFileReader::new(base.path());
+    for bad in ["escape_leaf.env", "escape_dir/secret.env", "chained_escape.env"] {
+      assert!(matches!(reader.read_to_string(bad), Err(EnvError::PermissionDenied(_))), "expected PermissionDenied for {bad:?}");
+    }
+    assert!(matches!(reader.read_to_string("dangling.env"), Err(EnvError::NotFound(_))));
+
+    let reader_for_fifo = reader.clone();
+    let fifo_err =
+      tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(move || reader_for_fifo.read_to_string("pipe.env"))).await.expect("FsFileReader hung on FIFO").unwrap().unwrap_err();
+    assert!(matches!(fifo_err, EnvError::Io(_)), "expected Io error for FIFO, got {fifo_err:?}");
+
+    // 2. Default CLI cascade fails closed when .env is an escaping symlink
+    let cascade_dir = TempDir::new("unix-cascade-escape");
+    cascade_dir.symlink(&outside_secret, ".env");
+    let cfg_str = cascade_dir.join("cordis.toml").to_string_lossy().to_string();
+    let res = loader::load_cli_env_for_config_with_process_env(&cfg_str, &EnvLoadOptions::default(), &BTreeMap::new());
+    assert!(matches!(res, Err(EnvError::PermissionDenied(_))), "cascade must fail closed on escaping .env symlink, got {res:?}");
+
+    // Explicit CLI env file also rejects leaf symlinks (even in-root)
+    let explicit_sym = EnvLoadOptions { env_files: vec!["in_file_link.env".into()], ..Default::default() };
+    assert!(loader::load_cli_env_for_config_with_process_env(&base.join("cordis.toml").to_string_lossy(), &explicit_sym, &BTreeMap::new()).is_err());
+
+    // 3. confine & safe_open symlink escape and nofollow enforcement
+    assert!(matches!(canonicalize_confined(base.path(), &base.join("chained_escape.env"), true), Err(ConfineError::Escapes)));
+    assert!(read_bounded_bytes_nofollow(&in_dir_link.join("ok.env"), 64).is_err());
+    assert!(read_bounded_string_nofollow(&base.join("in_file_link.env"), 64).is_err());
+
+    // open_dir_leaf_nofollow: permits symlinked ancestor, rejects leaf symlink and regular file
+    assert!(open_dir_leaf_nofollow(&in_dir_link).is_err());
+    assert!(open_dir_leaf_nofollow(&nested_env).is_err());
+    let deep_real = base.mkdir("nested/child_dir");
+    assert!(open_dir_leaf_nofollow(&in_dir_link.join("child_dir")).is_ok());
+    assert!(deep_real.is_dir());
+
+    // is_symlink_io_error detects both leaf and intermediate symlink rejections
+    let anchor = open_dir_nofollow(base.path()).unwrap();
+    let leaf_err = open_file_nofollow_in_dir(&anchor, Path::new("escape_leaf.env"), SafeOpenOptions::read_only()).unwrap_err();
+    assert!(is_symlink_io_error(&leaf_err, &anchor, Path::new("escape_leaf.env")));
+    let dir_err = open_file_nofollow_in_dir(&anchor, Path::new("escape_dir/secret.env"), SafeOpenOptions::read_only()).unwrap_err();
+    assert!(is_symlink_io_error(&dir_err, &anchor, Path::new("escape_dir/secret.env")));
+
+    // Dangling symlink with append_create must NOT create target outside
+    let dang_target = outside.join("must_not_create.env");
+    let dang_link = base.symlink(&dang_target, "dang_create.env");
+    assert!(open_file_nofollow(&dang_link, SafeOpenOptions::append_create()).is_err());
+    assert!(!dang_target.exists());
+
+    // 4. Read-only file & directory enforcement (0o444 file inside 0o555 dir)
+    let ro_dir = base.mkdir("readonly_dir");
+    let ro_file = base.write("readonly_dir/.env", b"READONLY_KEY=ok\n");
+    std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let _restore_file = ModeRestore(ro_file.clone(), 0o644);
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let _restore_dir = ModeRestore(ro_dir.clone(), 0o755);
+
+    let ro_reader = FsFileReader::new(&ro_dir);
+    assert_eq!(ro_reader.read_to_string(".env").unwrap(), "READONLY_KEY=ok\n");
+    assert_eq!(read_bounded_string_nofollow(&ro_file, 64).unwrap(), "READONLY_KEY=ok\n");
+
+    // Unreadable file (0o000) returns PermissionDenied when not running as root
+    let uid_out = Command::new("id").arg("-u").output().expect("id -u");
+    let uid: u32 = String::from_utf8_lossy(&uid_out.stdout).trim().parse().unwrap_or(0);
+    if uid != 0 {
+      let no_read = base.write("secret_000.env", b"TOP_SECRET=1\n");
+      std::fs::set_permissions(&no_read, std::fs::Permissions::from_mode(0o000)).unwrap();
+      let _restore_no_read = ModeRestore(no_read.clone(), 0o644);
+      assert!(matches!(reader.read_to_string("secret_000.env"), Err(EnvError::PermissionDenied(_))));
+      assert_eq!(open_file_nofollow(&ro_file, SafeOpenOptions::append_create()).unwrap_err().kind(), ErrorKind::PermissionDenied);
+    }
+  }
+}
