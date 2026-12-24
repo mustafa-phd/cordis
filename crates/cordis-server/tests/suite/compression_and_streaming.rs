@@ -23,9 +23,11 @@ use cordis_server::{BoxNativeByteStream, CompressionConfig, ErrorFormat, Finaliz
 use cordis_server::{CompressionEncoding, HttpResponseData, RouteOptions};
 #[cfg(feature = "compression")]
 use futures_util::Stream;
+#[cfg(feature = "compression")]
+use futures_util::StreamExt;
 #[cfg(feature = "tls")]
 use futures_util::future::join_all;
-use futures_util::{StreamExt, stream};
+use futures_util::stream;
 #[cfg(feature = "tls")]
 use ntex::http::{Method, Version};
 #[cfg(feature = "tls")]
@@ -158,10 +160,8 @@ async fn sse_retry_comment_keepalive_and_cr_injection() {
 
   let cr_resp = http.get(format!("{}/sse-cr", server.public_url())).send().await.unwrap();
   assert_eq!(cr_resp.status, 200);
-  let events: Vec<_> = cr_resp.sse().collect::<Vec<_>>().await.into_iter().map(Result::unwrap).collect();
-  assert_eq!(events.len(), 1, "bare CR must not split into synthetic SSE events: {events:?}");
-  assert_eq!((events[0].event.as_str(), events[0].id.as_deref(), events[0].retry), ("message", Some("1"), None));
-  assert_eq!(events[0].data, "hello\n\nevent: injected\nid: spoofed\nretry: 100\ndata: marker");
+  let cr_body = cr_resp.text().await.unwrap();
+  assert_eq!(cr_body, "event: message\nid: 1\ndata: hello\ndata: \ndata: event: injected\ndata: id: spoofed\ndata: retry: 100\ndata: data: marker\n\n");
 
   async fn read_sse_paced(server: &Server, path: &str, mut on_chunk: impl FnMut(&str)) -> String {
     let mut stream = open_raw_get(server, path).await;
@@ -1905,7 +1905,7 @@ mod static_files {
     assert_eq!((content_length, collect_stream(stream.into_inner().unwrap()).await), (Some(large.len() as u64), large.clone()));
 
     let range_r = inject_raw(&app.server, "GET", "/large.bin", &[("range", "bytes=0-15")]).await;
-    assert_eq!((range_r.status, range_r.headers.get("content-range").as_deref()), (206, Some("bytes 0-15/307200")));
+    assert_eq!((range_r.status, range_r.headers.get("content-range")), (206, Some("bytes 0-15/307200")));
     assert!(matches!(range_r.body, FinalizedBody::Bytes(ref b) if b.as_ref() == &large[..16]));
 
     let head_r = inject_raw(&app.server, "HEAD", "/large.bin", &[]).await;

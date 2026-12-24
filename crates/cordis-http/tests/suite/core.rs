@@ -698,15 +698,6 @@ mod unit {
       assert_eq!(s3.next().await.unwrap().unwrap_err().code(), Some(HttpErrorCode::NetworkError));
       assert!(dropped3.load(Ordering::SeqCst), "upstream stream must be dropped immediately on upstream error");
       assert!(s3.next().await.is_none(), "subsequent polls after upstream error must return None");
-      // 4. HttpResponse::sse_stream() inherits declared Content-Length rejection.
-      let mut sse_body = ResponseBody::from_stream(stream::iter(vec![Ok(Bytes::from_static(b"data: hello\n\n"))])).with_max_body_bytes(Some(4));
-      sse_body.set_declared_content_length(Some(13));
-      let mut sse_resp = HttpResponse::empty(200, "OK");
-      sse_resp.body = sse_body;
-      let mut sse = sse_resp.sse_stream();
-      let sse_err = sse.next().await.expect("expected SSE error").unwrap_err();
-      assert_eq!(sse_err.code(), Some(HttpErrorCode::DecodeError));
-      assert!(sse.next().await.is_none(), "SSE stream must terminate after declared_len error");
     }
   }
 
@@ -943,8 +934,8 @@ mod client_and_requests {
     use bytes::Bytes;
     use cordis_core::Service;
     use cordis_http::{
-      AbortController, HeaderPatch, HttpConfig, HttpErrorCode, RedirectMode, RequestBody, RequestConfig, RetryConfig, compute_backoff_delay, merge_headers, parse_retry_after, parse_retry_after_at,
-      resolve_retry_policy, resolve_url, sanitize_url,
+      AbortController, HeaderPatch, HttpConfig, HttpErrorCode, HttpHeaders, RedirectMode, RequestBody, RequestConfig, RetryConfig, compute_backoff_delay, parse_retry_after, resolve_retry_policy,
+      resolve_url, sanitize_url,
     };
     use tokio::sync::Notify;
 
@@ -971,18 +962,18 @@ mod client_and_requests {
       .await;
       let (_ctx, http) = http_with_base(server.url());
       // GET text
-      let text = http.get("/text").send_decoded().await.unwrap().into_text().unwrap();
+      let text = http.get("/text").send().await.unwrap().text().await.unwrap();
       assert_eq!(text, "hello world");
-      // GET auto JSON with charset
-      let json: serde_json::Value = http.get("/echo").header("X-Test", "abc").send_decoded().await.unwrap().into_json().unwrap();
+      // GET JSON with charset
+      let json: serde_json::Value = http.get("/echo").header("X-Test", "abc").send().await.unwrap().json().await.unwrap();
       assert_eq!(json["method"], "GET");
       assert_eq!(json["path"], "/echo");
       assert_eq!(json["customHeader"], "abc");
       // GET +json suffix
-      let vnd: serde_json::Value = http.get("/vnd-json").send_decoded().await.unwrap().into_json().unwrap();
+      let vnd: serde_json::Value = http.get("/vnd-json").send().await.unwrap().json().await.unwrap();
       assert_eq!(vnd["ok"], true);
       // POST JSON
-      let posted: serde_json::Value = http.post("/items").json(&serde_json::json!({"a": 1})).send_decoded().await.unwrap().into_json().unwrap();
+      let posted: serde_json::Value = http.post("/items").json(&serde_json::json!({"a": 1})).send().await.unwrap().json().await.unwrap();
       assert_eq!(posted["method"], "POST");
       assert_eq!(posted["contentType"], "application/json");
       assert_eq!(posted["body"], r#"{"a":1}"#);
@@ -990,24 +981,25 @@ mod client_and_requests {
       let form: serde_json::Value = http
         .post("/form")
         .body(RequestBody::Bytes { data: Bytes::from_static(b"foo=bar+baz&n=42"), content_type: Some("application/x-www-form-urlencoded".into()) })
-        .send_decoded()
+        .send()
         .await
         .unwrap()
-        .into_json()
+        .json()
+        .await
         .unwrap();
       assert_eq!(form["contentType"], "application/x-www-form-urlencoded");
       assert_eq!(form["body"], "foo=bar+baz&n=42");
       // PUT / PATCH / DELETE
-      let put: serde_json::Value = http.put("/r").body(RequestBody::text("up")).send_decoded().await.unwrap().into_json().unwrap();
+      let put: serde_json::Value = http.put("/r").body(RequestBody::text("up")).send().await.unwrap().json().await.unwrap();
       assert_eq!(put["method"], "PUT");
       assert_eq!(put["body"], "up");
-      let patch: serde_json::Value = http.patch("/r").body(RequestBody::bytes(b"bin".as_slice())).send_decoded().await.unwrap().into_json().unwrap();
+      let patch: serde_json::Value = http.patch("/r").body(RequestBody::bytes(b"bin".as_slice())).send().await.unwrap().json().await.unwrap();
       assert_eq!(patch["method"], "PATCH");
       assert_eq!(patch["body"], "bin");
-      let del: serde_json::Value = http.delete("/r").send_decoded().await.unwrap().into_json().unwrap();
+      let del: serde_json::Value = http.delete("/r").send().await.unwrap().json().await.unwrap();
       assert_eq!(del["method"], "DELETE");
       // HEAD returns headers
-      let head_headers = http.head("/h").send_decoded().await.unwrap().into_headers().unwrap();
+      let head_headers = http.head("/h").send().await.unwrap().headers;
       assert_eq!(head_headers.get("x-head-marker"), Some("present"));
     });
 
@@ -1015,7 +1007,9 @@ mod client_and_requests {
       // Case-insensitive header merging with nullable removal
       let base_headers = HeaderPatch::new().set("Authorization", "Bearer a").set("X-Keep", "1");
       let override_headers = HeaderPatch::new().omit("authorization").set("x-keep", "2").set("X-New", "3");
-      let merged = merge_headers([&base_headers, &override_headers]);
+      let mut merged = HttpHeaders::new();
+      base_headers.apply_to(&mut merged);
+      override_headers.apply_to(&mut merged);
       assert_eq!(merged.get("authorization"), None);
       assert_eq!(merged.get("x-keep"), Some("2"));
       assert_eq!(merged.get("x-new"), Some("3"));
@@ -1046,18 +1040,18 @@ mod client_and_requests {
       })
       .await;
       let (_ctx, http) = http_default();
-      // Non-2xx returns HttpError::StatusError with sanitized URL (credentials stripped)
+      // Non-2xx error_for_status returns HttpError::StatusError with sanitized URL (credentials stripped)
       let url_with_creds = server.url().replace("http://", "http://alice:supersecret@") + "/500";
-      let err = expect_err_code(http.get(&url_with_creds).send_decoded().await, HttpErrorCode::StatusError);
+      let err = expect_err_code(http.get(&url_with_creds).send().await.unwrap().error_for_status(), HttpErrorCode::StatusError);
       assert_eq!(err.status(), Some(500));
       let meta = err.meta();
       let meta_url = meta.url.as_deref().unwrap_or("");
       assert!(!meta_url.contains("alice"));
       assert!(!meta_url.contains("supersecret"));
       assert!(!err.to_string().contains("supersecret"));
-      // Custom validate_status allows 404
-      let resp = http.get(server.url_for("/404")).validate_status(|s| s == 404).send_decoded().await.unwrap().into_text().unwrap();
-      assert_eq!(resp, "not found");
+      let resp = http.get(server.url_for("/404")).send().await.unwrap();
+      assert_eq!(resp.status, 404);
+      assert_eq!(resp.text().await.unwrap(), "not found");
       // sanitize_url standalone
       assert_eq!(sanitize_url("https://user:pass@example.com:8443/a?b=1"), "https://example.com:8443/a?b=1");
     });
@@ -1110,8 +1104,7 @@ mod client_and_requests {
       // Follow (default)
       assert_eq!(get_text(&http, &start_url).await, "arrived");
       // Manual
-      let mut manual_cfg = RequestConfig::default().validate_status(|s| s == 302);
-      manual_cfg.redirect = RedirectMode::Manual;
+      let manual_cfg = RequestConfig { redirect: RedirectMode::Manual, ..Default::default() };
       let resp = http.request(&start_url, manual_cfg).await.unwrap();
       assert_eq!(resp.status, 302);
       assert_eq!(resp.headers.get("location"), Some("/dest"));
@@ -1128,13 +1121,10 @@ mod client_and_requests {
       assert_eq!(compute_backoff_delay(&policy, 1), Duration::from_millis(200));
       assert_eq!(compute_backoff_delay(&policy, 2), Duration::from_millis(400));
       assert_eq!(compute_backoff_delay(&policy, 3), Duration::from_millis(500));
-      // parse_retry_after delta-seconds and HTTP-date
+      // parse_retry_after delta-seconds
       assert_eq!(parse_retry_after("12"), Some(Duration::from_secs(12)));
       assert_eq!(parse_retry_after("0"), Some(Duration::from_secs(0)));
       assert_eq!(parse_retry_after("-5"), None);
-      let now = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000); // Tue, 14 Nov 2023 22:13:20 GMT
-      let target = "Tue, 14 Nov 2023 22:13:25 GMT";
-      assert_eq!(parse_retry_after_at(target, now), Some(Duration::from_secs(5)));
       // Live server: fails twice with 503 + Retry-After: 0, succeeds on 3rd attempt
       let attempts = Arc::new(AtomicUsize::new(0));
       let attempts_srv = Arc::clone(&attempts);
@@ -1159,8 +1149,8 @@ mod client_and_requests {
       assert_eq!(attempts.load(Ordering::SeqCst), 3);
       // POST does not retry by default
       attempts.store(0, Ordering::SeqCst);
-      let post_err = http.post(server.url_for("/post-fail")).body(RequestBody::text("x")).send_decoded().await.unwrap_err();
-      assert_eq!(post_err.status(), Some(503));
+      let post_resp = http.post(server.url_for("/post-fail")).body(RequestBody::text("x")).send().await.unwrap();
+      assert_eq!(post_resp.status, 503);
       assert_eq!(attempts.load(Ordering::SeqCst), 1);
     });
   }
@@ -1170,7 +1160,7 @@ mod client_and_requests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use cordis_http::{HeaderPatch, HttpConfig, HttpErrorCode, HttpFetchEvent, HttpHeaders, RedirectMode, RequestConfig, from_postcard_bytes, merge_headers, to_postcard_bytes};
+    use cordis_http::{HeaderPatch, HttpConfig, HttpErrorCode, HttpFetchEvent, HttpHeaders, RedirectMode, RequestConfig, from_postcard_bytes, to_postcard_bytes};
     use tokio::io::AsyncWriteExt;
     use tokio::sync::mpsc;
 
@@ -1203,7 +1193,9 @@ mod client_and_requests {
       let encoded_patch = to_postcard_bytes(&patch1).expect("encode HeaderPatch");
       let decoded_patch: HeaderPatch = from_postcard_bytes(&encoded_patch).expect("decode HeaderPatch");
       assert_eq!(decoded_patch, patch1);
-      let merged = merge_headers([&patch1, &patch2]);
+      let mut merged = HttpHeaders::new();
+      patch1.apply_to(&mut merged);
+      patch2.apply_to(&mut merged);
       assert_eq!(merged.get("x-trace"), Some("replaced"));
       assert_eq!(merged.get("cookie"), Some("a=1"));
       assert_eq!(merged.get_all("cookie"), &["a=1", "b=2", "c=3"]);
@@ -1217,7 +1209,8 @@ mod client_and_requests {
       for (k, v) in merged.iter() {
         rt_patch = rt_patch.append(k, v);
       }
-      let roundtrip = merge_headers([&rt_patch]);
+      let mut roundtrip = HttpHeaders::new();
+      rt_patch.apply_to(&mut roundtrip);
       assert_eq!(roundtrip.get_all("cookie"), &["a=1", "b=2", "c=3"]);
       assert_eq!(roundtrip.get_all("accept"), &["text/html", "application/json"]);
       // 2. End-to-end transport test: repeated request headers & repeated Set-Cookie response headers
@@ -1290,19 +1283,13 @@ mod client_and_requests {
       .await;
       let (_ctx, http) = http_with_base(server.url());
       // 2xx succeeds and returns headers.
-      let ok_headers = http.head("/ok").send_decoded().await.unwrap().into_headers().unwrap();
-      assert_eq!(ok_headers.get("x-head-status"), Some("ok"));
-      // 4xx fails with StatusError by default.
-      let err_404 = expect_err_code(http.head("/missing").send_decoded().await, HttpErrorCode::StatusError);
+      let ok_resp = http.head("/ok").send().await.unwrap().error_for_status().unwrap();
+      assert_eq!(ok_resp.headers.get("x-head-status"), Some("ok"));
+      // 4xx/5xx error_for_status fails with StatusError.
+      let err_404 = expect_err_code(http.head("/missing").send().await.unwrap().error_for_status(), HttpErrorCode::StatusError);
       assert_eq!(err_404.status(), Some(404));
-      // 5xx fails with StatusError by default.
-      let err_500 = expect_err_code(http.head("/boom").send_decoded().await, HttpErrorCode::StatusError);
+      let err_500 = expect_err_code(http.head("/boom").send().await.unwrap().error_for_status(), HttpErrorCode::StatusError);
       assert_eq!(err_500.status(), Some(500));
-      // Custom validate_status override allows 4xx and 5xx and returns headers.
-      let headers_404 = http.head("/missing").validate_status(|s| s == 404).send_decoded().await.unwrap().into_headers().unwrap();
-      assert_eq!(headers_404.get("x-head-status"), Some("missing"));
-      let headers_500 = http.head("/boom").validate_status(|s| s == 500).send_decoded().await.unwrap().into_headers().unwrap();
-      assert_eq!(headers_500.get("x-head-status"), Some("boom"));
     });
 
     http_test!(cross_origin_redirect_strips_caller_host_on_direct_and_cascade_paths, {
@@ -1393,7 +1380,7 @@ mod client_and_requests {
 
     use bytes::Bytes;
 
-    use cordis_http::{AbortController, DecodedValue, HeaderPatch, HttpConfig, HttpErrorCode, RedirectMode, RequestBody, RequestConfig, ResponseType, RetryConfig};
+    use cordis_http::{AbortController, HeaderPatch, HttpConfig, HttpErrorCode, RedirectMode, RequestBody, RequestConfig, RetryConfig};
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1571,44 +1558,12 @@ mod client_and_requests {
       // 5. postcard error
       expect_err_code(http.post("/never").postcard(&FailingSerialize).send().await, HttpErrorCode::ConfigError);
       // 6. form error
-      expect_err_code(http.post("/never").form(&"bare-string").send_decoded().await, HttpErrorCode::ConfigError);
+      expect_err_code(http.post("/never").form(&"bare-string").send().await, HttpErrorCode::ConfigError);
       // 7. First error wins when multiple fallible builder steps fail
       let first_err = expect_err_code(http.post("/never").bearer_auth("bad\r\ntoken").json(&FailingSerialize).postcard(&FailingSerialize).send().await, HttpErrorCode::ConfigError);
       assert!(first_err.to_string().to_ascii_lowercase().contains("bearer"), "expected first error (bearer_auth) to win, got: {first_err}");
       // Zero network requests should have reached the server
       assert_eq!(hits.load(Ordering::SeqCst), 0);
-    });
-
-    http_test!(send_decoded_custom_decoder_head_and_validate_status, {
-      let server = spawn_http_sync(|req| {
-        if req.method == "HEAD" {
-          return (200, vec![("X-Head-Val".into(), "42".into())], Vec::new());
-        }
-        if req.path == "/teapot" {
-          return (418, vec![("Content-Type".into(), "text/plain".into())], b"short and stout".to_vec());
-        }
-        ok_text(b"cordis".to_vec())
-      })
-      .await;
-      let (_ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() });
-      let _guard = http
-        .decoder("reverse", |resp| {
-          Box::pin(async move {
-            let text = resp.text().await?;
-            Ok(DecodedValue::Text(text.chars().rev().collect()))
-          })
-        })
-        .unwrap();
-      let reversed = http.get("/word").response_type(ResponseType::Custom("reverse".into())).send_decoded().await.unwrap().into_text().unwrap();
-      assert_eq!(reversed, "sidroc");
-      // HEAD defaults to ResponseType::Headers in send_decoded
-      let head_headers = http.head("/head").send_decoded().await.unwrap().into_headers().unwrap();
-      assert_eq!(head_headers.get("x-head-val"), Some("42"));
-      // Default status validator rejects 418; custom validate_status accepts it
-      let err = expect_err_code(http.get("/teapot").send_decoded().await, HttpErrorCode::StatusError);
-      assert_eq!(err.status(), Some(418));
-      let teapot = http.get("/teapot").validate_status(|s| s == 418).send_decoded().await.unwrap().into_text().unwrap();
-      assert_eq!(teapot, "short and stout");
     });
 
     http_test!(builder_options_cookies_redirects_limits_retry_abort_and_ssrf, {
@@ -2186,239 +2141,6 @@ mod client_and_requests {
     });
   }
 
-  mod multipart {
-    use crate::common::*;
-    use std::collections::HashSet;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use bytes::Bytes;
-
-    use cordis_http::{HttpConfig, HttpErrorCode, MultipartForm, MultipartPart, RedirectMode, RequestBody, RetryConfig};
-
-    http_test!(multipart_http_upload_text_and_binary_with_headers, {
-      let server = spawn_http_sync(|req| {
-        let ct = req.header("content-type").unwrap_or_default();
-        let cl = req.header("content-length").unwrap_or_default();
-        let resp = serde_json::json!({
-          "content_type": ct,
-          "content_length": cl,
-          "body": req.body,
-        });
-        ok_json(&resp)
-      })
-      .await;
-      let (_ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), ..Default::default() });
-      let binary = vec![0x00, 0x89, b'P', b'N', b'G', b'\r', b'\n', 0xff];
-      let form = MultipartForm::with_boundary("cordis-test-boundary_1.0")
-        .text("caption", "hello multipart")
-        .part("avatar", MultipartPart::bytes(binary.clone()).file_name("pic.png").mime_str("image/png").header("X-Part-Id", "p-42"));
-      let resp: serde_json::Value = http.post("/upload").multipart(form).send().await.unwrap().json().await.unwrap();
-      assert_eq!(resp["content_type"], "multipart/form-data; boundary=cordis-test-boundary_1.0");
-      let mut expected = Vec::new();
-      expected.extend_from_slice(b"--cordis-test-boundary_1.0\r\n");
-      expected.extend_from_slice(b"Content-Disposition: form-data; name=\"caption\"\r\n\r\n");
-      expected.extend_from_slice(b"hello multipart\r\n");
-      expected.extend_from_slice(b"--cordis-test-boundary_1.0\r\n");
-      expected.extend_from_slice(b"Content-Disposition: form-data; name=\"avatar\"; filename=\"pic.png\"\r\n");
-      expected.extend_from_slice(b"Content-Type: image/png\r\n");
-      expected.extend_from_slice(b"X-Part-Id: p-42\r\n\r\n");
-      expected.extend_from_slice(&binary);
-      expected.extend_from_slice(b"\r\n--cordis-test-boundary_1.0--\r\n");
-      let got_body: Vec<u8> = serde_json::from_value(resp["body"].clone()).unwrap();
-      assert_eq!(got_body, expected);
-      assert_eq!(resp["content_length"], expected.len().to_string());
-    });
-
-    #[test]
-    fn multipart_escapes_quotes_and_backslashes_and_encodes_empty_form() {
-      let form = MultipartForm::with_boundary("esc-bound").part(r#"field"a\b"#, MultipartPart::text("val").file_name(r#"dir\sub"file".txt"#));
-      let body = RequestBody::multipart(form).unwrap();
-      assert_eq!(body.default_content_type(), Some("multipart/form-data; boundary=esc-bound"));
-      let data = body.as_bytes().expect("expected buffered RequestBody");
-      let expected = concat!("--esc-bound\r\n", "Content-Disposition: form-data; name=\"field\\\"a\\\\b\"; filename=\"dir\\\\sub\\\"file\\\".txt\"\r\n\r\n", "val\r\n", "--esc-bound--\r\n",);
-      assert_eq!(data, expected.as_bytes());
-      let empty = MultipartForm::with_boundary("empty-bound");
-      let empty_body = RequestBody::multipart(empty).unwrap();
-      assert_eq!(empty_body.default_content_type(), Some("multipart/form-data; boundary=empty-bound"));
-      let empty_data = empty_body.as_bytes().expect("expected buffered RequestBody");
-      assert_eq!(empty_data, b"--empty-bound--\r\n");
-    }
-
-    http_test!(multipart_rejects_header_injection_and_invalid_boundaries, {
-      let (_ctx, http) = http_client(HttpConfig::default());
-      // Valid edge-case boundaries (1 byte and 70 bytes)
-      assert!(RequestBody::multipart(MultipartForm::with_boundary("a")).is_ok());
-      assert!(RequestBody::multipart(MultipartForm::with_boundary("a".repeat(70))).is_ok());
-      // Invalid boundaries: empty, >70 chars, space, semicolon, quote, CR/LF, non-ASCII
-      for bad in ["", &"a".repeat(71), "bad boundary", "bad;boundary", "bad\"boundary", "bad\r\nboundary", "bad\nboundary", "b\u{00e9}"] {
-        let err = RequestBody::multipart(MultipartForm::with_boundary(bad)).unwrap_err();
-        assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError for boundary {bad:?}");
-        let builder_err = http.post("http://127.0.0.1:1/unused").multipart(MultipartForm::with_boundary(bad)).send().await.unwrap_err();
-        assert_eq!(builder_err.code(), Some(HttpErrorCode::ConfigError), "expected RequestBuilder ConfigError for boundary {bad:?}");
-      }
-      // Header injection in part name, filename, MIME type, custom header name, custom header value
-      let bad_forms = [
-        MultipartForm::with_boundary("ok").text("bad\r\nX-Injected: 1", "v"),
-        MultipartForm::with_boundary("ok").text("bad\nname", "v"),
-        MultipartForm::with_boundary("ok").text("bad\0name", "v"),
-        MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").file_name("a.txt\r\nX-Evil: 1")),
-        MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").file_name("a\nb.txt")),
-        MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").file_name("a\0b.txt")),
-        MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").mime_str("")),
-        MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").mime_str("text/plain\r\nX-Evil: 1")),
-        MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").mime_str("text/plain\n")),
-        MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").header("Bad Header", "1")),
-        MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").header("X-Bad\r\nName", "1")),
-        MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").header("", "1")),
-        MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").header("X-Ok", "val\r\nX-Evil: 1")),
-        MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").header("X-Ok", "val\nnext")),
-        MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").header("X-Ok", "val\0nul")),
-      ];
-      for form in bad_forms {
-        expect_err_code(RequestBody::multipart(form.clone()), HttpErrorCode::ConfigError);
-        expect_err_code(http.post("http://127.0.0.1:1/unused").multipart(form).send().await, HttpErrorCode::ConfigError);
-      }
-    });
-
-    #[test]
-    fn multipart_default_boundaries_are_unique_32_hex_chars() {
-      let mut seen = HashSet::new();
-      for _ in 0..64 {
-        let form = MultipartForm::new();
-        let b = form.boundary();
-        assert_eq!(b.len(), 32);
-        assert!(b.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')), "boundary not lowercase hex: {b}");
-        assert!(seen.insert(b.to_owned()), "duplicate boundary generated: {b}");
-      }
-    }
-
-    http_test!(multipart_body_is_replayable_across_307_redirect_and_503_retry, {
-      let form = MultipartForm::with_boundary("replay-bound")
-        .text("note", "keep-me")
-        .part("blob", MultipartPart::bytes(Bytes::from_static(b"\x01\x02\x03")).file_name("blob.bin").mime_str("application/octet-stream"));
-      let body = RequestBody::multipart(form.clone()).unwrap();
-      assert!(body.is_replayable());
-      assert!(body.try_clone_replayable().is_some());
-      let retry_hits = Arc::new(AtomicUsize::new(0));
-      let retry_hits_srv = Arc::clone(&retry_hits);
-      let server = spawn_http_sync(move |req| {
-        let retry_hits_srv = Arc::clone(&retry_hits_srv);
-        if req.path == "/redirect" {
-          return (307, vec![("Location".into(), "/final".into())], Vec::new());
-        }
-        if req.path == "/flaky" {
-          let n = retry_hits_srv.fetch_add(1, Ordering::SeqCst);
-          if n == 0 {
-            return status_resp(503, b"try again".to_vec());
-          }
-        }
-        let resp = serde_json::json!({
-          "method": req.method,
-          "path": req.path,
-          "content_type": req.header("content-type"),
-          "body": req.body,
-        });
-        ok_json(&resp)
-      })
-      .await;
-      let (_ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), ..Default::default() });
-      let expected_bytes = Bytes::copy_from_slice(body.as_bytes().expect("expected buffered RequestBody"));
-      // 1. 307 redirect preserves method, Content-Type, and full multipart body
-      let redirected: serde_json::Value = http.post("/redirect").redirect(RedirectMode::Follow).multipart(form.clone()).send().await.unwrap().json().await.unwrap();
-      assert_eq!(redirected["method"], "POST");
-      assert_eq!(redirected["path"], "/final");
-      assert_eq!(redirected["content_type"], "multipart/form-data; boundary=replay-bound");
-      let got_redirect_body: Vec<u8> = serde_json::from_value(redirected["body"].clone()).unwrap();
-      assert_eq!(got_redirect_body, expected_bytes.as_ref());
-      // 2. 503 retry replays the exact multipart body and Content-Type
-      let retry_cfg =
-        RetryConfig { max_retries: Some(2), delay: Some(1), max_delay: Some(10), jitter: Some(false), methods: Some(vec!["POST".into()]), status_codes: Some(vec![503]), ..Default::default() };
-      let retried: serde_json::Value = http.post("/flaky").retry(retry_cfg).multipart(form).send().await.unwrap().json().await.unwrap();
-      assert_eq!(retry_hits.load(Ordering::SeqCst), 2);
-      assert_eq!(retried["method"], "POST");
-      assert_eq!(retried["content_type"], "multipart/form-data; boundary=replay-bound");
-      let got_retry_body: Vec<u8> = serde_json::from_value(retried["body"].clone()).unwrap();
-      assert_eq!(got_retry_body, expected_bytes.as_ref());
-    });
-
-    http_test!(multipart_streaming_uploads_mix_text_bytes_stream_and_file_parts, {
-      use futures_util::stream;
-      let tmp = TempDirGuard::new("cordis-http-multipart-file");
-      let file_path = tmp.path().join("report.txt");
-      // 96 KiB payload spans multiple 64 KiB file stream chunks.
-      let file_data: Vec<u8> = (0..(96 * 1024)).map(|i| b'a' + (i % 26) as u8).collect();
-      std::fs::write(&file_path, &file_data).unwrap();
-      let server = spawn_http_sync(|req| {
-        let resp = serde_json::json!({
-          "content_type": req.header("content-type"),
-          "content_length": req.header("content-length"),
-          "transfer_encoding": req.header("transfer-encoding"),
-          "body_len": req.body.len(),
-          "body_hash": cordis_integrity::blake3_hash(&req.body).to_hex(),
-        });
-        ok_json(&resp)
-      })
-      .await;
-      let (_ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), ..Default::default() });
-      let stream_chunks = vec![Ok(Bytes::from_static(b"chunk-one-")), Ok(Bytes::from_static(b"chunk-two"))];
-      let stream_bytes = b"chunk-one-chunk-two";
-      // Build expected wire body shared by both known-length and unknown-length uploads.
-      let mut expected = Vec::new();
-      expected.extend_from_slice(b"--stream-bound\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello streaming\r\n");
-      expected.extend_from_slice(b"--stream-bound\r\nContent-Disposition: form-data; name=\"raw\"\r\n\r\n\x00\x01\x02\r\n");
-      expected.extend_from_slice(b"--stream-bound\r\nContent-Disposition: form-data; name=\"async_data\"; filename=\"data.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n");
-      expected.extend_from_slice(stream_bytes);
-      expected.extend_from_slice(b"\r\n--stream-bound\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"report.txt\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n");
-      expected.extend_from_slice(&file_data);
-      expected.extend_from_slice(b"\r\n--stream-bound--\r\n");
-      let expected_hash = cordis_integrity::blake3_hash(&expected).to_hex();
-      // 1. All parts have known length (text + bytes + stream_with_length + file) -> exact Content-Length, no chunked.
-      let known_form = MultipartForm::with_boundary("stream-bound")
-        .text("title", "hello streaming")
-        .bytes("raw", Bytes::from_static(b"\x00\x01\x02"))
-        .part("async_data", MultipartPart::stream_with_length(stream::iter(stream_chunks.clone()), stream_bytes.len() as u64).file_name("data.bin").mime_str("application/octet-stream"))
-        .file("attachment", &file_path)
-        .await
-        .unwrap();
-      assert!(known_form.has_streaming_parts());
-      assert_eq!(known_form.encode().unwrap_err().code(), Some(HttpErrorCode::ConfigError));
-      let known_resp: serde_json::Value = http.post("/upload-known").multipart(known_form).send().await.unwrap().json().await.unwrap();
-      assert_eq!(known_resp["content_type"], "multipart/form-data; boundary=stream-bound");
-      assert_eq!(known_resp["content_length"], expected.len().to_string());
-      assert!(known_resp["transfer_encoding"].is_null());
-      assert_eq!(known_resp["body_len"], expected.len());
-      assert_eq!(known_resp["body_hash"], expected_hash);
-      // 2. Unknown-length stream part -> chunked transfer encoding, no Content-Length, identical wire body.
-      let unknown_form = MultipartForm::with_boundary("stream-bound")
-        .text("title", "hello streaming")
-        .bytes("raw", Bytes::from_static(b"\x00\x01\x02"))
-        .part("async_data", MultipartPart::stream(stream::iter(stream_chunks)).file_name("data.bin").mime_str("application/octet-stream"))
-        .file("attachment", &file_path)
-        .await
-        .unwrap();
-      let unknown_resp: serde_json::Value = http.post("/upload-chunked").multipart(unknown_form).send().await.unwrap().json().await.unwrap();
-      assert_eq!(unknown_resp["content_type"], "multipart/form-data; boundary=stream-bound");
-      assert!(unknown_resp["content_length"].is_null());
-      assert_eq!(unknown_resp["transfer_encoding"], "chunked");
-      assert_eq!(unknown_resp["body_len"], expected.len());
-      assert_eq!(unknown_resp["body_hash"], expected_hash);
-      // 3. Explicit RequestBody::multipart_stream on in-memory form preserves exact Content-Length.
-      let mem_form = MultipartForm::with_boundary("mem-stream").text("k", "v");
-      let mem_expected = mem_form.encode().unwrap().1;
-      let mem_stream_body = RequestBody::multipart_stream(mem_form).unwrap();
-      assert_eq!(mem_stream_body.content_length(), Some(mem_expected.len() as u64));
-      assert!(!mem_stream_body.is_replayable());
-      let mem_resp: serde_json::Value = http.post("/upload-mem-stream").body(mem_stream_body).send().await.unwrap().json().await.unwrap();
-      assert_eq!(mem_resp["content_length"], mem_expected.len().to_string());
-      assert_eq!(mem_resp["body_hash"], cordis_integrity::blake3_hash(&mem_expected).to_hex());
-      // 4. Error handling: missing file and invalid streaming form boundary fail eagerly with ConfigError.
-      expect_err_code(MultipartPart::file(tmp.path().join("does-not-exist.bin")).await, HttpErrorCode::ConfigError);
-      let bad_stream_form = MultipartForm::with_boundary("bad boundary").stream("s", stream::iter(Vec::<Result<Bytes, cordis_http::HttpError>>::new()));
-      assert_eq!(RequestBody::multipart(bad_stream_form).unwrap_err().code(), Some(HttpErrorCode::ConfigError));
-    });
-  }
-
   mod headers_delta_and_config_view {
     use crate::common::*;
     use std::sync::{Arc, Mutex};
@@ -2660,38 +2382,6 @@ mod extra_runtime_and_builder_tests {
     });
   }
 
-  #[tokio::test]
-  async fn multipart_part_file_streams_multi_chunk_and_empty_files() {
-    use cordis_http::{HttpConfig, MultipartForm, MultipartPart, RequestBody};
-    let tmp = TempDirGuard::new("cordis-http-mp-file-stream");
-    let big_path = tmp.path().join("payload.bin");
-    let big_data: Vec<u8> = (0..(192 * 1024 + 37)).map(|i| ((i * 17 + 3) % 251) as u8).collect();
-    std::fs::write(&big_path, &big_data).unwrap();
-    let empty_path = tmp.path().join("empty.txt");
-    std::fs::write(&empty_path, b"").unwrap();
-    let srv = spawn_http_sync(|req| {
-      let hash = cordis_integrity::blake3_hash(&req.body).to_hex();
-      let cl = req.headers.get("content-length").and_then(|v| v.first()).cloned();
-      let payload = serde_json::json!({ "body_len": req.body.len(), "body_hash": hash, "content_length": cl });
-      (200, vec![("content-type".into(), "application/json".into())], serde_json::to_vec(&payload).unwrap())
-    })
-    .await;
-    let (ctx, http) = single_worker_http(HttpConfig { base_url: Some(srv.url_for("")), ..HttpConfig::default() });
-    let expected_form = MultipartForm::with_boundary("multi-chunk-b")
-      .part("big", MultipartPart::bytes(big_data.clone()).file_name("payload.bin").mime_str("application/octet-stream"))
-      .part("empty", MultipartPart::bytes(Vec::new()).file_name("empty.txt").mime_str(cordis_http::mime_type_for_path("empty.txt")));
-    let expected_bytes = expected_form.encode().unwrap().1;
-    let expected_hash = cordis_integrity::blake3_hash(&expected_bytes).to_hex();
-    let file_form = MultipartForm::with_boundary("multi-chunk-b").file("big", &big_path).await.unwrap().file("empty", &empty_path).await.unwrap();
-    let body = RequestBody::multipart(file_form).unwrap();
-    assert_eq!(body.content_length(), Some(expected_bytes.len() as u64));
-    let resp: serde_json::Value = http.post("/upload-files").body(body).send().await.unwrap().json().await.unwrap();
-    assert_eq!(resp["content_length"], expected_bytes.len().to_string());
-    assert_eq!(resp["body_len"], expected_bytes.len());
-    assert_eq!(resp["body_hash"], expected_hash);
-    ctx.fiber().dispose().await.unwrap();
-  }
-
   #[test]
   fn bytes_to_native_and_tls_config_digest_caching() {
     use cordis_http::{Bytes, HttpTlsConfig, bytes_to_native};
@@ -2714,71 +2404,6 @@ mod extra_runtime_and_builder_tests {
     ] {
       assert_ne!(mutated.digest(), d_base);
       assert_eq!(mutated.digest(), fresh.digest());
-    }
-  }
-
-  #[tokio::test]
-  async fn send_decoded_content_type_handles_multibyte_utf8_short_and_standard_values() {
-    use cordis_core::Context;
-    use cordis_http::{DecodedValue, FetchFuture, FetchInit, Http, HttpConfig, HttpResponse, HttpTransport};
-    use std::sync::Arc;
-    use url::Url;
-    struct StaticContentTypeTransport {
-      content_type: Option<String>,
-      body: &'static [u8],
-    }
-    impl HttpTransport for StaticContentTypeTransport {
-      fn fetch(&self, url: Url, _init: FetchInit) -> FetchFuture {
-        let ct = self.content_type.clone();
-        let body = self.body;
-        Box::pin(async move {
-          let mut resp = HttpResponse::new(200, "OK", body).with_url(url.as_str());
-          if let Some(ct) = ct {
-            resp = resp.with_header("content-type", ct);
-          }
-          Ok(resp)
-        })
-      }
-    }
-    async fn decode_with_ct(content_type: Option<&str>, body: &'static [u8]) -> DecodedValue {
-      let ctx = Context::new();
-      let transport = Arc::new(StaticContentTypeTransport { content_type: content_type.map(ToOwned::to_owned), body });
-      let cfg = HttpConfig { base_url: Some("http://example.test".into()), ..HttpConfig::default() };
-      let http = Http::register_with_transport(&ctx, cfg, transport).unwrap();
-      let decoded = http.get("/probe").send_decoded().await.unwrap();
-      ctx.fiber().dispose().await.unwrap();
-      decoded
-    }
-    // Multi-byte UTF-8 headers where byte offsets 5 and/or len - 5 land mid-codepoint,
-    // plus empty and short (< 5 bytes) headers must never panic and must fall back to ArrayBuffer.
-    let fallback_cases = [
-      "abcdé",                // offset 5 lands inside 2-byte 'é' (bytes 4..6)
-      "éabcd",                // len - 5 == 1 lands inside 2-byte 'é' (bytes 0..2)
-      "ab🎉cd",               // offset 5 and len - 5 == 3 both land inside 4-byte '🎉' (bytes 2..6)
-      "🎉🎉",                 // both boundaries land inside 4-byte codepoints
-      "abcdé; charset=utf-8", // mid-codepoint before ';' parameter
-      "éabcd; param=🎉",      // mid-codepoint with UTF-8 parameter
-      "",                     // empty Content-Type
-      "a",                    // 1 byte
-      "é",                    // 2 bytes
-      "text",                 // 4 bytes (< 5)
-      "json",                 // 4 bytes (< 5)
-      "application/octet-stream",
-    ];
-    for ct in fallback_cases {
-      let val = decode_with_ct(Some(ct), b"raw-bytes").await;
-      assert_eq!(val.into_bytes().unwrap().as_ref(), b"raw-bytes", "expected ArrayBuffer fallback for Content-Type: {ct:?}");
-    }
-    // JSON detection: application/json, +json suffix (ASCII case-insensitive), and absent header.
-    for ct in [Some("application/json"), Some("APPLICATION/JSON; charset=utf-8"), Some("application/problem+json"), Some("application/vnd.api+JSON; charset=utf-8"), Some("application/é+json"), None]
-    {
-      let val: serde_json::Value = decode_with_ct(ct, br#"{"ok":true}"#).await.into_json().unwrap();
-      assert_eq!(val, serde_json::json!({ "ok": true }), "expected Json for Content-Type: {ct:?}");
-    }
-    // Text detection: text/ prefix (ASCII case-insensitive).
-    for ct in ["text/plain", "TEXT/HTML; charset=utf-8", "Text/csv"] {
-      let val = decode_with_ct(Some(ct), b"hello text").await.into_text().unwrap();
-      assert_eq!(val, "hello text", "expected Text for Content-Type: {ct:?}");
     }
   }
 
@@ -2933,27 +2558,10 @@ mod extra_runtime_and_builder_tests {
   }
 
   #[tokio::test]
-  async fn hot_path_perf_regression_sse_headers_noproxy_and_base_url() {
-    use cordis_http::{Bytes, HttpHeaders, ProxyConfig, RequestBody, SseLimits, SseStream};
-    use futures_util::stream::{self, StreamExt};
+  async fn hot_path_perf_regression_headers_noproxy_and_base_url() {
+    use cordis_http::{HttpHeaders, ProxyConfig, RequestBody};
     use url::Url;
-    // 1. SSE zero-copy fast path: complete chunks, split CRLF across chunks, and max_line_bytes.
-    let chunks = vec![Ok(Bytes::from_static(b"data: one\n\n")), Ok(Bytes::from_static(b"event: custom\r\ndata: two\r")), Ok(Bytes::from_static(b"\n\ndata: three\n\n"))];
-    let events: Vec<_> = SseStream::new(Box::pin(stream::iter(chunks))).collect::<Vec<_>>().await.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
-    assert_eq!(events.len(), 3);
-    assert_eq!(events[0].data, "one");
-    assert_eq!(events[1].event, "custom");
-    assert_eq!(events[1].data, "two");
-    assert_eq!(events[2].data, "three");
-    let over = SseStream::with_limits(
-      Box::pin(stream::iter(vec![Ok(Bytes::from_static(b"data: ok\n\n")), Ok(Bytes::from_static(b"data: 0123456789abcdef\n\n"))])),
-      SseLimits { max_line_bytes: 12, ..SseLimits::default() },
-    )
-    .collect::<Vec<_>>()
-    .await;
-    assert!(over[0].is_ok());
-    assert!(over[1].is_err());
-    // 2. PortMatch Single -> Multi -> Any in no_proxy.
+    // 1. PortMatch Single -> Multi -> Any in no_proxy.
     let p = ProxyConfig::all("http://proxy.test:8080").with_no_proxy("api.test:8080,api.test:9090,wild.test:80,wild.test");
     assert!(p.resolve_for(&Url::parse("http://api.test:8080/x").unwrap()).unwrap().is_none());
     assert!(p.resolve_for(&Url::parse("http://api.test:9090/x").unwrap()).unwrap().is_none());

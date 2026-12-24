@@ -89,7 +89,7 @@ mod routing_and_core {
         Arc::new(|raw| {
           Box::pin(async move {
             let req = cordis_server::HttpRequestEnvelope::from_postcard(&raw)?;
-            HttpResponseEnvelope { status: 200, status_text: "OK".into(), headers: vec![], body: req.body }.to_postcard().map_err(ServerError::from)
+            HttpResponseEnvelope { status: 200, status_text: "OK".into(), headers: vec![], body: req.body }.to_postcard()
           })
         }),
         RouteOptions::new(),
@@ -385,14 +385,14 @@ mod routing_and_core {
     }
     assert!(h.has("set-cookie") && h.has("Set-Cookie") && h.get_first("set-cookie") == Some("a=1; Path=/"));
     assert_eq!(h.get_all("SET-COOKIE"), vec!["a=1; Path=/", "b=2; HttpOnly", "c=3"]);
-    assert_eq!(h.get("set-cookie").as_deref(), Some("a=1; Path=/, b=2; HttpOnly, c=3"));
+    assert_eq!(h.get_joined("set-cookie").as_deref(), Some("a=1; Path=/, b=2; HttpOnly, c=3"));
 
     h.set("Set-Cookie", "only=1");
-    assert_eq!((h.get_first("set-cookie"), h.get("SET-COOKIE").as_deref(), h.get_all("set-cookie")), (Some("only=1"), Some("only=1"), vec!["only=1"]));
+    assert_eq!((h.get_first("set-cookie"), h.get("SET-COOKIE"), h.get_all("set-cookie")), (Some("only=1"), Some("only=1"), vec!["only=1"]));
 
-    h.set("X-Clean", "ok\r\nX-Injected: evil\0\tend");
-    assert_eq!(h.get("x-clean").as_deref(), Some("okX-Injected: evil\tend"));
-    h.append("X-Clean", "second\r\nline\0");
+    h.set_sanitized("X-Clean", "ok\r\nX-Injected: evil\0\tend");
+    assert_eq!(h.get("x-clean"), Some("okX-Injected: evil\tend"));
+    h.append_sanitized("X-Clean", "second\r\nline\0");
     assert_eq!(h.get_all("x-clean"), vec!["okX-Injected: evil\tend", "secondline"]);
     for bad in ["bad\r\nname", "bad\0name", ""] {
       h.set(bad, "value");
@@ -868,7 +868,7 @@ mod routing_and_core {
       })
       .unwrap();
     let (status, h, body) = inject_get(&server, "/api/profile").await;
-    assert_eq!((status, h.get("x-ext-user").as_deref(), h.get("x-ext-trace").as_deref(), body.as_slice()), (200, Some("42:member"), Some("mw-trace"), &b"42|member|mw-trace"[..]));
+    assert_eq!((status, h.get("x-ext-user"), h.get("x-ext-trace"), body.as_slice()), (200, Some("42:member"), Some("mw-trace"), &b"42|member|mw-trace"[..]));
 
     server
       .all(
@@ -950,10 +950,10 @@ mod routing_and_core {
     text_route(&server, &ctx, "PURGE", "/custom", "purged");
 
     let (s, h, _) = inject_req(&server, "DELETE", "/exact", &[], b"").await;
-    assert_eq!((s, h.get("allow").as_deref()), (405, Some("GET, HEAD, OPTIONS")));
+    assert_eq!((s, h.get("allow")), (405, Some("GET, HEAD, OPTIONS")));
     assert_eq!(inject_req(&server, "PURGE", "/custom", &[], b"").await.0, 200);
     let (s, h, _) = inject_get(&server, "/custom").await;
-    assert_eq!((s, h.get("allow").as_deref()), (405, Some("PURGE")));
+    assert_eq!((s, h.get("allow")), (405, Some("PURGE")));
 
     let req_no_q = Request::new("GET", "/exact", Headers::new(), None, BodyLimit::default());
     assert!(req_no_q.query().is_empty() && req_no_q.query_param("a").is_none());
@@ -976,7 +976,7 @@ mod routing_and_core {
         Ok(())
       });
       let (s, hdrs, _) = inject_req(&server, "POST", &format!("/dyn/{j}/99"), &[], b"").await;
-      assert_eq!((s, hdrs.get("allow").as_deref()), (405, Some("GET, HEAD")));
+      assert_eq!((s, hdrs.get("allow")), (405, Some("GET, HEAD")));
       h.dispose();
       assert_eq!(inject_get(&server, &format!("/dyn/{j}/99")).await.0, 404);
     }
@@ -990,7 +990,7 @@ mod routing_and_core {
   async fn error_hooks_reset_pre_error_response_and_on_send_inspection() {
     let mut h = hdrs(&[("X-Keep", "1"), ("X-Drop", "2"), ("Vary", "Origin")]);
     h.retain_keys(|k| matches!(k, "x-keep" | "vary"));
-    assert_eq!((h.get("x-keep").as_deref(), h.get("vary").as_deref(), h.get("x-drop")), (Some("1"), Some("Origin"), None));
+    assert_eq!((h.get("x-keep"), h.get("vary"), h.get("x-drop")), (Some("1"), Some("Origin"), None));
 
     // 1. Passive ServerErrorEvent + on_send response inspection & header removal
     let ctx = Context::new();
@@ -1371,24 +1371,25 @@ mod extractors_and_handlers {
     assert!(res.set_cookie("ok", "val", &bad_ss).is_err() && res.clear_cookie("ok", &bad_ss).is_err());
 
     // Postcard roundtrip, depth/trailing rejection, and body limits (64B, 8MiB, Unlimited)
-    let encoded = postcard::to_allocvec(&PostcardEcho { id: 7, label: "cordis".into(), tags: vec!["rust".into()] }).unwrap();
+    use cordis_integrity::codec::{decode_postcard_bounded, encode_postcard};
+    let encoded = encode_postcard(&PostcardEcho { id: 7, label: "cordis".into(), tags: vec!["rust".into()] }).unwrap();
     let rpc = send_post_ct(&server, "/postcard", POSTCARD_CONTENT_TYPE, encoded.clone()).await;
     assert_eq!((rpc.status(), rpc.header("content-type").as_deref()), (200, Some(POSTCARD_CONTENT_TYPE)));
-    assert_eq!(postcard::from_bytes::<PostcardEcho>(rpc.body()).unwrap(), PostcardEcho { id: 7, label: "cordis".into(), tags: vec!["rust".into(), "server".into()] });
+    assert_eq!(decode_postcard_bounded::<PostcardEcho>(rpc.body()).unwrap(), PostcardEcho { id: 7, label: "cordis".into(), tags: vec!["rust".into(), "server".into()] });
 
     let shallow = NestedPostcard::Wrap(Box::new(NestedPostcard::Leaf(42)));
-    let sr = send_post_ct(&server, "/postcard-nested", POSTCARD_CONTENT_TYPE, postcard::to_allocvec(&shallow).unwrap()).await;
-    assert_eq!((sr.status(), postcard::from_bytes::<NestedPostcard>(sr.body()).unwrap()), (200, shallow));
+    let sr = send_post_ct(&server, "/postcard-nested", POSTCARD_CONTENT_TYPE, encode_postcard(&shallow).unwrap()).await;
+    assert_eq!((sr.status(), decode_postcard_bounded::<NestedPostcard>(sr.body()).unwrap()), (200, shallow));
 
     let large_payload = vec![0x5a_u8; 4 * 1024 * 1024 + 1024];
-    let encoded_large = postcard::to_allocvec(&large_payload).unwrap();
+    let encoded_large = encode_postcard(&large_payload).unwrap();
     for path in ["/postcard-8m", "/postcard-unlimited"] {
       let r = send_post_ct(&server, path, POSTCARD_CONTENT_TYPE, encoded_large.clone()).await;
       assert_eq!((r.status(), r.json::<Value>()["len"].as_u64()), (200, Some(large_payload.len() as u64)));
     }
     assert_eq!(server.inject(Request::new("POST", "/postcard-small", hdrs(&[("content-type", POSTCARD_CONTENT_TYPE)]), Some(encoded_large), BodyLimit::default())).await.status, 413);
 
-    let (mut trailing_pc, mut deep, mut trail_vec) = (encoded, vec![1u8; 200], postcard::to_allocvec(&vec![1u8, 2, 3]).unwrap());
+    let (mut trailing_pc, mut deep, mut trail_vec) = (encoded, vec![1u8; 200], encode_postcard(&vec![1u8, 2, 3]).unwrap());
     trailing_pc.extend_from_slice(&[0xaa, 0xbb]);
     deep.extend_from_slice(&[0, 0]);
     trail_vec.push(0xff);
@@ -1397,7 +1398,7 @@ mod extractors_and_handlers {
       ("/postcard", trailing_pc, 400, "INVALID_POSTCARD"),
       ("/postcard-nested", deep, 400, "INVALID_POSTCARD"),
       ("/postcard-unlimited", trail_vec, 400, "INVALID_POSTCARD"),
-      ("/postcard-small", postcard::to_allocvec(&vec![0x5a_u8; 128]).unwrap(), 413, "PAYLOAD_TOO_LARGE"),
+      ("/postcard-small", encode_postcard(&vec![0x5a_u8; 128]).unwrap(), 413, "PAYLOAD_TOO_LARGE"),
     ] {
       let r = send_post_ct(&server, path, POSTCARD_CONTENT_TYPE, body).await;
       assert_eq!((r.status(), r.json::<Value>()["code"].as_str()), (status, Some(code)));
@@ -2280,7 +2281,7 @@ mod middleware_and_security {
 
     fn assert_rt<T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(val: &T) {
       assert_eq!(&serde_json::from_str::<T>(&serde_json::to_string(val).unwrap()).unwrap(), val);
-      assert_eq!(&postcard::from_bytes::<T>(&postcard::to_allocvec(val).unwrap()).unwrap(), val);
+      assert_eq!(&cordis_integrity::codec::decode_postcard_bounded::<T>(&cordis_integrity::codec::encode_postcard(val).unwrap()).unwrap(), val);
     }
 
     let acl_none = AclConfig { allowed_hosts: None, deny_hosts: vec![] };
@@ -2328,7 +2329,7 @@ mod middleware_and_security {
 
     let cors_cfg = CorsConfig { origin: OriginPolicy::Reflect, credentials: true, ..CorsConfig::default() };
     assert_rt(&cors_cfg);
-    let cors_bin: CorsConfig = postcard::from_bytes(&postcard::to_allocvec(&cors_cfg).unwrap()).unwrap();
+    let cors_bin: CorsConfig = cordis_integrity::codec::decode_postcard_bounded(&cordis_integrity::codec::encode_postcard(&cors_cfg).unwrap()).unwrap();
     let (ctx, server) = start_default().await;
     cors::register(&ctx, cors_bin).unwrap();
     ok_route(&server, &ctx, "/reflect");
@@ -2903,7 +2904,7 @@ mod middleware_and_security {
 
     trace.clear();
     let (st, h, body) = inject_get(&server, "/mw-only/hit").await;
-    assert!(st == 200 && body == b"mw-only-ok" && (0..4).all(|i| h.get(&format!("x-m{i}")).as_deref() == Some("1")));
+    assert!(st == 200 && body == b"mw-only-ok" && (0..4).all(|i| h.get(&format!("x-m{i}")) == Some("1")));
     assert_eq!(trace.snapshot(), vec!["m0:in", "m1:in", "m2:in", "m3:in", "leaf", "m3:out", "m2:out", "m1:out", "m0:out"]);
     trace.clear();
     assert_eq!(inject_req(&server, "GET", "/mw-only/hit", &[("x-double-next", "1")], b"").await.0, 200);
@@ -3009,7 +3010,7 @@ mod middleware_and_security {
         assert_eq!(String::from_utf8_lossy(&body), b);
       }
       if exp_trace.contains(&"send2") {
-        assert_eq!((rh.get("x-s1").as_deref(), rh.get("x-s2").as_deref()), (Some("1"), Some("1")));
+        assert_eq!((rh.get("x-s1"), rh.get("x-s2")), (Some("1"), Some("1")));
       }
       assert_eq!(trace.snapshot(), exp_trace);
     }
@@ -3110,7 +3111,7 @@ mod middleware_and_security {
     ] {
       trace.clear();
       let r = inject_raw(&server, m, p, &[]).await;
-      assert_eq!((r.status, r.headers.get("x-global-send").as_deref()), (st, Some("1")));
+      assert_eq!((r.status, r.headers.get("x-global-send")), (st, Some("1")));
       assert_eq!(trace.snapshot(), exp);
     }
 
@@ -3174,18 +3175,18 @@ mod middleware_and_security {
     for (m, p, st) in [("GET", "/err", 400), ("GET", "/missing", 404), ("POST", "/err", 405), ("GET", "/panic", 500)] {
       seen.clear();
       let (got_st, h, body) = inject_req(&server, m, p, &[], b"").await;
-      assert_eq!((got_st, h.get("x-custom-err").as_deref(), String::from_utf8(body).unwrap()), (st, Some("yes"), format!("handled:{st}")));
+      assert_eq!((got_st, h.get("x-custom-err"), String::from_utf8(body).unwrap()), (st, Some("yes"), format!("handled:{st}")));
       assert_eq!(seen.snapshot(), vec![format!("h1:{p}:{st}"), format!("h2:{p}:{st}")]);
     }
     seen.clear();
     let (pt_st, pt_h, _) = inject_get(&server, "/passthrough").await;
-    assert_eq!((pt_st, pt_h.get("content-type").as_deref()), (404, Some("application/json")));
+    assert_eq!((pt_st, pt_h.get("content-type")), (404, Some("application/json")));
     assert_eq!(seen.snapshot(), vec!["h1:/passthrough:404", "h2:/passthrough:404", "h3:/passthrough"]);
 
     dispose(&err_child).await;
     seen.clear();
     let (af_st, af_h, _) = inject_get(&server, "/err").await;
-    assert_eq!((af_st, af_h.get("content-type").as_deref(), af_h.get("x-custom-err")), (400, Some("application/json"), None));
+    assert_eq!((af_st, af_h.get("content-type"), af_h.get("x-custom-err")), (400, Some("application/json"), None));
     assert!(seen.snapshot().is_empty());
     dispose(&ctx).await;
   }
@@ -3412,11 +3413,11 @@ mod middleware_and_security {
 
     assert_eq!((inject_get(&server, "/exact/599").await.0, String::from_utf8(inject_get(&server, "/exact/599").await.2).unwrap()), (200, "exact-599".into()));
     let (s, h, _) = inject_req(&server, "DELETE", "/exact/42", &[], b"").await;
-    assert_eq!((s, h.get("allow").as_deref()), (405, Some("GET, HEAD")));
+    assert_eq!((s, h.get("allow")), (405, Some("GET, HEAD")));
     let (s, _, b) = inject_req(&server, "POST", "/dyn/399/abc/sub", &[], b"").await;
     assert_eq!((s, String::from_utf8(b).unwrap()), (200, "dyn-399:abc".into()));
     let (s, h, _) = inject_get(&server, "/dyn/399/abc/sub").await;
-    assert_eq!((s, h.get("allow").as_deref()), (405, Some("POST")));
+    assert_eq!((s, h.get("allow")), (405, Some("POST")));
     assert_eq!(String::from_utf8(inject_get(&server, "/order/fixed").await.2).unwrap(), "first");
 
     h1.dispose();
@@ -3689,11 +3690,11 @@ mod middleware_and_security {
     release_dis.notify_one();
 
     let r_long = h_long.await.unwrap();
-    assert_eq!((r_long.status, r_long.headers.get("x-global-mw").as_deref(), r_long.headers.get("x-global-send").as_deref()), (200, Some("1"), Some("1")));
+    assert_eq!((r_long.status, r_long.headers.get("x-global-mw"), r_long.headers.get("x-global-send")), (200, Some("1"), Some("1")));
     assert_eq!(r_long.into_text().await.unwrap(), "long-ok");
 
     let r_dis = h_dis.await.unwrap();
-    assert_eq!((r_dis.status, r_dis.headers.get("x-global-send").as_deref()), (200, Some("1")));
+    assert_eq!((r_dis.status, r_dis.headers.get("x-global-send")), (200, Some("1")));
     assert_eq!(r_dis.into_text().await.unwrap(), "unlimited-ok");
 
     // Global pre_handler stalling still times out at 40ms even though route sets timeout_ms=2000.
@@ -3708,20 +3709,36 @@ mod middleware_and_security {
 
     let (ctx, server) = in_mem(ServerConfig::default());
 
-    server.on_typed(&ctx, "GET", "/hello/:name", |req| async move { Ok(format!("hello {}", req.param("name").unwrap_or("world"))) }).unwrap();
-    server.on_typed(&ctx, "GET", "/created", |_| async move { Ok((201, "created-ok")) }).unwrap();
-    server.on_typed(&ctx, "DELETE", "/empty", |_| async move { Ok(()) }).unwrap();
+    server
+      .on(&ctx, "GET", "/hello/:name", |req, res| async move {
+        res.text(format!("hello {}", req.param("name").unwrap_or("world")));
+        Ok(())
+      })
+      .unwrap();
+    server
+      .on(&ctx, "GET", "/created", |_, res| async move {
+        res.status(201).text("created-ok");
+        Ok(())
+      })
+      .unwrap();
+    server
+      .on(&ctx, "DELETE", "/empty", |_, res| async move {
+        res.no_content();
+        Ok(())
+      })
+      .unwrap();
 
     let hooks = RouteHooks::new().on_send(|_, res| async move {
       res.set_header("x-route-hook", "applied");
       Ok(())
     });
     server
-      .on_typed_with(&ctx, "POST", "/echo-json", RouteOptions::new(), hooks, |req| async move {
+      .on_with_hooks(&ctx, "POST", "/echo-json", RouteOptions::new(), hooks, |req, res| async move {
         let mut payload: serde_json::Value = req.json().await?;
         payload["hdr"] = serde_json::json!(req.header_first("x-custom").unwrap_or(""));
         payload["ip"] = serde_json::json!(req.remote_addr().unwrap_or(""));
-        HttpResponseData::json(201, &payload)
+        res.status(201).json(&payload)?;
+        Ok(())
       })
       .unwrap();
 
@@ -3754,12 +3771,12 @@ mod middleware_and_security {
 
     let req_json = Request::post("/echo-json").with_header("x-custom", "fluent").with_remote_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7))).with_json(&serde_json::json!({ "ok": true })).unwrap();
     let r_json = server.inject(req_json).await;
-    assert_eq!((r_json.status, r_json.headers.get("x-route-hook").as_deref()), (201, Some("applied")));
+    assert_eq!((r_json.status, r_json.headers.get("x-route-hook")), (201, Some("applied")));
     let parsed: serde_json::Value = r_json.into_json().await.unwrap();
     assert_eq!(parsed, serde_json::json!({ "ok": true, "hdr": "fluent", "ip": "10.0.0.7" }));
 
     let r_stream = server.inject(Request::get("/stream-body")).await;
-    assert_eq!((r_stream.status, r_stream.headers.get("x-stream-hook").as_deref(), r_stream.body_bytes()), (200, Some("yes"), None));
+    assert_eq!((r_stream.status, r_stream.headers.get("x-stream-hook"), r_stream.body_bytes()), (200, Some("yes"), None));
     assert_eq!(r_stream.bytes().await.unwrap(), Bytes::from_static(b"chunk-a-chunk-b"));
   }
 
