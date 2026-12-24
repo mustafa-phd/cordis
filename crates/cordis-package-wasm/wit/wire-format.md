@@ -8,21 +8,21 @@ The canonical Rust DTO definitions live in [`crates/cordis-package-wasm/src/wire
 
 All structured payloads exchanged over `cordis:plugin@1.0.0` use raw **[postcard v1](https://postcard.jamesmunns.com/wire-format.html)** (without COBS framing, without length prefixes around the outer message, and without trailing bytes):
 
-| Type                                 | Postcard v1 Encoding                                                        |
-| ------------------------------------ | --------------------------------------------------------------------------- |
-| `bool`                               | 1 byte: `0x00` (`false`) or `0x01` (`true`)                                 |
-| `u8` / `i8`                          | 1 byte (raw / two's complement)                                             |
-| `u16`, `u32`, `u64`, `u128`          | Unsigned LEB128 varint (7 data bits per byte, MSB = continuation)           |
-| `i16`, `i32`, `i64`, `i128`          | ZigZag-encoded (`(n << 1) ^ (n >> (bits - 1))`) then unsigned LEB128 varint |
-| `f32` / `f64`                        | IEEE 754 little-endian (4 / 8 bytes)                                        |
-| `string` (`UTF-8`)                   | `varint(byte_len)` followed by `byte_len` UTF-8 bytes                       |
-| `list<u8>` / `Vec<u8>`               | `varint(len)` followed by `len` raw bytes                                   |
-| `list<T>` / `Vec<T>`                 | `varint(count)` followed by `count` encoded `T` elements                    |
-| `map<K, V>` / `BTreeMap<K, V>`       | `varint(count)` followed by `count` encoded `(K, V)` pairs                  |
-| `Option<T>`                          | `0x00` (`None`) or `0x01` followed by encoded `T` (`Some(T)`)               |
-| `struct` / `tuple`                   | Fields concatenated in declaration order with no field names or tags        |
-| `enum`                               | `varint(variant_index)` (0-based) followed by variant payload (if any)      |
-| `()` (unit)                          | 0 bytes (empty `list<u8>`)                                                  |
+| Type                           | Postcard v1 Encoding                                                        |
+| ------------------------------ | --------------------------------------------------------------------------- |
+| `bool`                         | 1 byte: `0x00` (`false`) or `0x01` (`true`)                                 |
+| `u8` / `i8`                    | 1 byte (raw / two's complement)                                             |
+| `u16`, `u32`, `u64`, `u128`    | Unsigned LEB128 varint (7 data bits per byte, MSB = continuation)           |
+| `i16`, `i32`, `i64`, `i128`    | ZigZag-encoded (`(n << 1) ^ (n >> (bits - 1))`) then unsigned LEB128 varint |
+| `f32` / `f64`                  | IEEE 754 little-endian (4 / 8 bytes)                                        |
+| `string` (`UTF-8`)             | `varint(byte_len)` followed by `byte_len` UTF-8 bytes                       |
+| `list<u8>` / `Vec<u8>`         | `varint(len)` followed by `len` raw bytes                                   |
+| `list<T>` / `Vec<T>`           | `varint(count)` followed by `count` encoded `T` elements                    |
+| `map<K, V>` / `BTreeMap<K, V>` | `varint(count)` followed by `count` encoded `(K, V)` pairs                  |
+| `Option<T>`                    | `0x00` (`None`) or `0x01` followed by encoded `T` (`Some(T)`)               |
+| `struct` / `tuple`             | Fields concatenated in declaration order with no field names or tags        |
+| `enum`                         | `varint(variant_index)` (0-based) followed by variant payload (if any)      |
+| `()` (unit)                    | 0 bytes (empty `list<u8>`)                                                  |
 
 > **Strict decoding & payload bounds:** The host rejects trailing bytes after a decoded value and enforces `max_payload_bytes` (default `1 MiB` = `1_048_576` bytes) on both inbound and outbound payloads.
 
