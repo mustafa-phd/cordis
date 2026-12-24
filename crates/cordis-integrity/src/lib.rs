@@ -449,7 +449,7 @@ pub mod ledger {
   use crate::{Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash, map_decode_err, ser_err};
   #[cfg(feature = "pqc")]
   pub use checkpoint::*;
-  use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
+  use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
   use serde::{Deserialize, Serialize};
 
   pub const DEFAULT_LEDGER_MAX_ENTRIES: usize = 65_536;
@@ -540,6 +540,65 @@ pub mod ledger {
         payload_hash: seq.next_element()?.ok_or_else(|| de::Error::invalid_length(2, &self))?,
         kind: seq.next_element_seed(KindSeed(self.0))?.ok_or_else(|| de::Error::invalid_length(3, &self))?,
         entry_hash: seq.next_element()?.ok_or_else(|| de::Error::invalid_length(4, &self))?,
+      })
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+      #[derive(Deserialize)]
+      #[serde(field_identifier, rename_all = "snake_case")]
+      enum Field {
+        Seq,
+        PrevHash,
+        PayloadHash,
+        Kind,
+        EntryHash,
+        #[serde(other)]
+        Ignore,
+      }
+      let (mut seq, mut prev_hash, mut payload_hash, mut kind, mut entry_hash) = (None, None, None, None, None);
+      while let Some(field) = map.next_key::<Field>()? {
+        match field {
+          Field::Seq => {
+            if seq.is_some() {
+              return Err(de::Error::duplicate_field("seq"));
+            }
+            seq = Some(map.next_value()?);
+          }
+          Field::PrevHash => {
+            if prev_hash.is_some() {
+              return Err(de::Error::duplicate_field("prev_hash"));
+            }
+            prev_hash = Some(map.next_value()?);
+          }
+          Field::PayloadHash => {
+            if payload_hash.is_some() {
+              return Err(de::Error::duplicate_field("payload_hash"));
+            }
+            payload_hash = Some(map.next_value()?);
+          }
+          Field::Kind => {
+            if kind.is_some() {
+              return Err(de::Error::duplicate_field("kind"));
+            }
+            kind = Some(map.next_value_seed(KindSeed(self.0))?);
+          }
+          Field::EntryHash => {
+            if entry_hash.is_some() {
+              return Err(de::Error::duplicate_field("entry_hash"));
+            }
+            entry_hash = Some(map.next_value()?);
+          }
+          Field::Ignore => {
+            let _: de::IgnoredAny = map.next_value()?;
+          }
+        }
+      }
+      Ok(LedgerEntry {
+        seq: seq.ok_or_else(|| de::Error::missing_field("seq"))?,
+        prev_hash: prev_hash.ok_or_else(|| de::Error::missing_field("prev_hash"))?,
+        payload_hash: payload_hash.ok_or_else(|| de::Error::missing_field("payload_hash"))?,
+        kind: kind.ok_or_else(|| de::Error::missing_field("kind"))?,
+        entry_hash: entry_hash.ok_or_else(|| de::Error::missing_field("entry_hash"))?,
       })
     }
   });
@@ -1176,7 +1235,8 @@ pub mod pqc {
       self.keys.remove(id)
     }
     pub fn revoke(&mut self, id: Blake3Hash) -> bool {
-      self.try_revoke(id).unwrap_or(false)
+      self.keys.remove(&id);
+      self.revoked.insert(id)
     }
     pub fn get(&self, id: &Blake3Hash) -> Option<&MlDsa65PublicKey> {
       (!self.revoked.contains(id)).then(|| self.keys.get(id)).flatten()

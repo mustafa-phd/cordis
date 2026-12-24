@@ -1615,22 +1615,24 @@ fn trust_store_deserialization_and_mutations_enforce_strict_element_caps() {
   let oversized_buf = vec![0u8; DEFAULT_MAX_POSTCARD_BYTES + 1];
   assert_eq!(TrustStore::from_postcard(&oversized_buf), Err(IntegrityError::LimitExceeded { kind: "trust store bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: DEFAULT_MAX_POSTCARD_BYTES + 1 }));
 
-  // 4. Write-side caps on try_revoke / revoke / try_extend_from stay consistent with decode caps.
+  // 4. Write-side caps on try_revoke / try_extend_from stay consistent with decode caps, while local revoke is lossless.
   let mut store = exact_store;
   let extra_hash = blake3_hash(b"one-past-revocation-cap");
   assert_eq!(store.try_revoke(extra_hash), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count }));
   // Idempotent try_revoke of already-revoked hash succeeds.
   assert_eq!(store.try_revoke(over_revoked[0]), Ok(false));
-  // Infallible revoke removes active key even when revocation set is full without exceeding cap.
-  store.insert(kp.public_key().clone()).unwrap();
-  assert!(store.contains(&kp.public_key().key_id()));
-  assert!(!store.revoke(kp.public_key().key_id()));
-  assert!(!store.contains(&kp.public_key().key_id()));
   // try_extend_from rejects without mutating self when merged revocations would exceed cap.
   let mut other = TrustStore::new();
   other.try_revoke(extra_hash).unwrap();
   assert_eq!(store.try_extend_from(other), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count }));
   assert!(!store.is_revoked(&extra_hash));
+  // Local revoke is lossless even at capacity: removes active key, records revocation, and blocks re-insertion.
+  store.insert(kp.public_key().clone()).unwrap();
+  assert!(store.contains(&kp.public_key().key_id()));
+  assert!(store.revoke(kp.public_key().key_id()));
+  assert!(!store.contains(&kp.public_key().key_id()));
+  assert!(store.is_revoked(&kp.public_key().key_id()));
+  assert!(matches!(store.insert(kp.public_key().clone()), Err(IntegrityError::InvalidKey(_))));
 
   // 5. Forged SeqAccess::size_hint on TrustStore::deserialize rejects before reading any element.
   #[derive(Debug)]
@@ -2274,4 +2276,100 @@ fn trust_store_load_from_path_rejects_symlinked_ancestors_and_fifos() {
   let fifo_file = real_parent.join("stream.pub");
   assert!(Command::new("mkfifo").arg(&fifo_file).status().expect("run mkfifo").success());
   assert!(TrustStore::load_from_path(&fifo_file).is_err());
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_revocation_and_merge_are_lossless_at_capacity() {
+  let mut store = TrustStore::new();
+  for i in 0..TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED as u64 {
+    assert!(store.revoke(blake3_hash(&i.to_le_bytes())));
+  }
+
+  let kp_local = MlDsa65Keypair::from_seed(&[0xa1u8; ML_DSA_65_SEED_LEN]);
+  let id_local = kp_local.public_key().key_id();
+  let kp_merged = MlDsa65Keypair::from_seed(&[0xa2u8; ML_DSA_65_SEED_LEN]);
+  let id_merged = kp_merged.public_key().key_id();
+  let kp_active = MlDsa65Keypair::from_seed(&[0xa3u8; ML_DSA_65_SEED_LEN]);
+  let id_active = kp_active.public_key().key_id();
+
+  // 1. Revoking a key at 4096 revocations records the revocation and permanently blocks re-insertion.
+  store.insert(kp_local.public_key().clone()).unwrap();
+  assert!(store.revoke(id_local));
+  assert!(store.is_revoked(&id_local));
+  assert!(!store.contains(&id_local));
+  assert_eq!(store.resolve_key(&id_local), Err(IntegrityError::RevokedKey(id_local)));
+  assert!(matches!(store.insert(kp_local.public_key().clone()), Err(IntegrityError::InvalidKey(_))));
+
+  // Idempotent re-revocation returns false while keeping the key revoked.
+  assert!(!store.revoke(id_local));
+  assert!(store.is_revoked(&id_local));
+  assert!(!store.revoke(blake3_hash(&0u64.to_le_bytes())));
+
+  // 2. Merging another store at or beyond 4096 revocations never drops revocations or re-trusts revoked keys.
+  store.insert(kp_merged.public_key().clone()).unwrap();
+  let mut other = TrustStore::new();
+  other.revoke(id_merged);
+  other.insert(kp_active.public_key().clone()).unwrap();
+  store.extend_from(other);
+
+  assert!(store.is_revoked(&id_merged));
+  assert!(!store.contains(&id_merged));
+  assert_eq!(store.resolve_key(&id_merged), Err(IntegrityError::RevokedKey(id_merged)));
+  assert!(matches!(store.insert(kp_merged.public_key().clone()), Err(IntegrityError::InvalidKey(_))));
+  assert!(store.contains(&id_active));
+
+  // Merging a third store that still trusts the revoked keys must not re-insert them.
+  let reinsert_attempt = TrustStore::new().with_key(kp_local.public_key().clone()).with_key(kp_merged.public_key().clone());
+  store.extend_from(reinsert_attempt);
+  assert!(!store.contains(&id_local));
+  assert!(!store.contains(&id_merged));
+  assert!(store.is_revoked(&id_local));
+  assert!(store.is_revoked(&id_merged));
+}
+
+#[cfg(feature = "ledger")]
+#[test]
+fn ledger_entry_serde_json_round_trip_bounds_and_field_errors() {
+  let mut ledger = IntegrityLedger::new();
+  let entry = ledger.append("audit.json.roundtrip", blake3_hash(b"json-payload")).clone();
+
+  // 1. Round-trip LedgerEntry and IntegrityLedger through serde_json.
+  let entry_json = serde_json::to_string(&entry).expect("serialize LedgerEntry to JSON");
+  let decoded_entry: LedgerEntry = serde_json::from_str(&entry_json).expect("deserialize LedgerEntry from JSON");
+  assert_eq!(decoded_entry, entry);
+
+  let ledger_json = serde_json::to_string(&ledger).expect("serialize IntegrityLedger to JSON");
+  let decoded_ledger: IntegrityLedger = serde_json::from_str(&ledger_json).expect("deserialize IntegrityLedger from JSON");
+  assert_eq!(decoded_ledger, ledger);
+  assert!(decoded_ledger.verify().is_ok());
+
+  // 2. Exact DEFAULT_LEDGER_MAX_KIND_BYTES succeeds; +1 byte is rejected via KindSeed.
+  let exact_entry = LedgerEntry { kind: "k".repeat(DEFAULT_LEDGER_MAX_KIND_BYTES), ..entry.clone() };
+  let exact_json = serde_json::to_string(&exact_entry).unwrap();
+  assert_eq!(serde_json::from_str::<LedgerEntry>(&exact_json).expect("exact kind limit succeeds"), exact_entry);
+
+  let oversized_entry = LedgerEntry { kind: "k".repeat(DEFAULT_LEDGER_MAX_KIND_BYTES + 1), ..entry.clone() };
+  let oversized_json = serde_json::to_string(&oversized_entry).unwrap();
+  let err = serde_json::from_str::<LedgerEntry>(&oversized_json).expect_err("oversized kind must be rejected");
+  assert!(err.to_string().contains("ledger entry kind bytes limit exceeded"), "unexpected error: {err}");
+
+  // 3. Unknown fields are ignored safely without failing deserialization.
+  let mut obj = serde_json::to_value(&entry).unwrap();
+  obj.as_object_mut().unwrap().insert("extra_unknown".to_string(), serde_json::json!({ "nested": [1, 2, 3] }));
+  let with_unknown = serde_json::to_string(&obj).unwrap();
+  assert_eq!(serde_json::from_str::<LedgerEntry>(&with_unknown).expect("unknown fields ignored"), entry);
+
+  // 4. Missing required field returns a standard serde missing-field error.
+  for field in ["seq", "prev_hash", "payload_hash", "kind", "entry_hash"] {
+    let mut missing = serde_json::to_value(&entry).unwrap();
+    missing.as_object_mut().unwrap().remove(field);
+    let err = serde_json::from_value::<LedgerEntry>(missing).expect_err("missing field must fail");
+    assert!(err.to_string().contains("missing field") && err.to_string().contains(field), "field `{field}` error: {err}");
+  }
+
+  // 5. Duplicate field returns a standard serde duplicate-field error.
+  let dup_json = format!(r#"{{"seq":0,{}}}"#, &entry_json[1..]);
+  let dup_err = serde_json::from_str::<LedgerEntry>(&dup_json).expect_err("duplicate field must fail");
+  assert!(dup_err.to_string().contains("duplicate field") && dup_err.to_string().contains("seq"), "unexpected error: {dup_err}");
 }
