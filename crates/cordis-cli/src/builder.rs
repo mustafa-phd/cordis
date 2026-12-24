@@ -123,6 +123,7 @@ pub mod hmr {
     #[derive(Clone)]
     struct Entry {
       component: Component,
+      generation: u64,
       manifest: Arc<WasmPluginManifest>,
       observer: Option<WasmPluginObserver>,
       digest: Blake3Hash,
@@ -297,7 +298,7 @@ pub mod hmr {
         let digest = hash_bounded_file(&key, limits.max_wasm_module_bytes).unwrap_or(Blake3Hash::ZERO);
         let sig_digest = hash_sidecar(&key);
         let manifest_digest = hash_manifest_sidecar(&key);
-        lock(&self.inner.plugins).insert(key.clone(), Entry { component, manifest: Arc::new(manifest), observer, digest, sig_digest, manifest_digest, reload_context });
+        lock(&self.inner.plugins).insert(key.clone(), Entry { component, generation: 1, manifest: Arc::new(manifest), observer, digest, sig_digest, manifest_digest, reload_context });
         Ok(key)
       }
 
@@ -312,6 +313,10 @@ pub mod hmr {
 
       pub fn get_component(&self, path: impl AsRef<Path>) -> Option<Component> {
         self.find(path.as_ref()).map(|(_, e)| e.component)
+      }
+
+      pub fn component_generation(&self, path: impl AsRef<Path>) -> Option<u64> {
+        self.find(path.as_ref()).map(|(_, e)| e.generation)
       }
 
       pub fn latest_observer(&self, path: impl AsRef<Path>) -> Option<WasmPluginObserver> {
@@ -752,7 +757,8 @@ pub mod hmr {
           return err(ReloadErrorPhase::SettleRollback, msgs.join("; "), ids);
         }
         if let Some(slot) = lock(&self.inner.plugins).get_mut(&key) {
-          (slot.component, slot.manifest, slot.observer, slot.digest, slot.sig_digest, slot.manifest_digest) = (new_comp, effective_manifest, obs, digest, cur_sig_digest, cur_manifest_digest);
+          (slot.component, slot.generation, slot.manifest, slot.observer, slot.digest, slot.sig_digest, slot.manifest_digest) =
+            (new_comp, slot.generation + 1, effective_manifest, obs, digest, cur_sig_digest, cur_manifest_digest);
         }
         ReloadEvent::Reloaded { path: pstr, plugin_name: name, replaced_fibers: fibers.len() }
       }

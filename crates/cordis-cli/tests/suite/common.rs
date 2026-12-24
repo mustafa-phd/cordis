@@ -527,6 +527,41 @@ pub(crate) mod wasm_helpers {
       _ => panic!("expected in-memory Bytes body"),
     }
   }
+
+  /// Writes `wasm_bytes` to `wasm_path`, signs it with `kp`, and writes the `.wasm.sig` sidecar.
+  pub(crate) fn write_signed_wasm(kp: &cordis_integrity::MlDsa65Keypair, wasm_path: &std::path::Path, wasm_bytes: &[u8], plugin_name: Option<&str>) -> std::path::PathBuf {
+    let sig_path = cordis_package_wasm::wasm_signature_sidecar_path(wasm_path);
+    let env = cordis_package_wasm::sign_wasm_artifact(kp.secret_key(), wasm_bytes, plugin_name.map(str::to_owned), None).expect("sign wasm artifact");
+    let sig_bytes = cordis_package_wasm::encode_wasm_envelope(&env).expect("encode wasm signature envelope");
+    std::fs::write(wasm_path, wasm_bytes).expect("write wasm");
+    std::fs::write(&sig_path, sig_bytes).expect("write wasm sig");
+    sig_path
+  }
+
+  /// Creates a `WasmPluginLoader` with `WasmTrustPolicy::Strict` trusting `keys`.
+  pub(crate) fn strict_wasm_loader(keys: &[&cordis_integrity::MlDsa65PublicKey]) -> cordis_package_wasm::WasmPluginLoader {
+    let mut store = cordis_integrity::TrustStore::new();
+    for &k in keys {
+      store = store.with_key(k.clone());
+    }
+    cordis_package_wasm::WasmPluginLoader::with_defaults().expect("loader").with_trust_store(store).with_trust_policy(cordis_package_wasm::WasmTrustPolicy::Strict)
+  }
+
+  #[cfg(feature = "hmr")]
+  pub(crate) async fn next_hmr_event(
+    rx: &mut tokio::sync::broadcast::Receiver<cordis_cli::builder::hmr::HmrEventEnvelope>, mut pred: impl FnMut(&cordis_cli::builder::hmr::ReloadEvent) -> bool,
+  ) -> cordis_cli::builder::hmr::ReloadEvent {
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+      loop {
+        let env = rx.recv().await.expect("hmr broadcast recv");
+        if pred(&env.event) {
+          return env.event;
+        }
+      }
+    })
+    .await
+    .expect("timed out waiting for HMR event")
+  }
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]

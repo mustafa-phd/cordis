@@ -20,6 +20,7 @@ pub mod config {
   pub const DEFAULT_DEV_HMR_PORT: u16 = 0;
   pub const DEFAULT_SECRET_KEY_PATH: &str = "./cordis.ml-dsa-65.sk";
   pub const DEFAULT_PUBLIC_KEY_PATH: &str = "./cordis.ml-dsa-65.pk";
+  pub use crate::cli::env::{DEFAULT_ENV_PREFIX, EnvLoadOptions};
   #[cfg(not(target_arch = "wasm32"))]
   pub use crate::runtime::decl_support::build_types::validate_secret_key_permissions;
   pub use crate::runtime::decl_support::build_types::{
@@ -27,7 +28,6 @@ pub mod config {
   };
   pub(super) use crate::runtime::decl_support::decl::{extract_config, normalize_key, walk_config_objects};
   pub use crate::runtime::decl_support::decl::{load_confined_sidecar_manifest, load_wasm_manifest_file};
-  pub use cordis_fs::env::{DEFAULT_ENV_PREFIX, EnvLoadOptions};
   pub fn normalize_config_keys(v: &ConfigValue) -> ConfigValue {
     match v {
       ConfigValue::Array(xs) => ConfigValue::Array(xs.iter().map(normalize_config_keys).collect()),
@@ -349,7 +349,7 @@ pub mod include {
           let mut used_vars = Vec::new();
           let mut resolved = String::with_capacity(s.len());
           let mut interp = Interp { env, path, issues, used_vars: pos_vars.is_some().then_some(&mut used_vars) };
-          cordis_fs::env::expand_template(s, &mut resolved, depth, &mut interp);
+          crate::cli::env::expand_template(s, &mut resolved, depth, &mut interp);
           if !used_vars.is_empty()
             && let Some(pv) = pos_vars
             && !path.is_empty()
@@ -405,7 +405,7 @@ pub mod include {
       }
     }
 
-    impl<E: EnvLookup> cordis_fs::env::ExpandHooks for Interp<'_, E> {
+    impl<E: EnvLookup> crate::cli::env::ExpandHooks for Interp<'_, E> {
       fn max_depth(&self) -> usize {
         MAX_INTERPOLATION_DEPTH
       }
@@ -429,7 +429,7 @@ pub mod include {
             if kind == b'-' {
               let def_raw = &expr[pos + 2..];
               if def_raw.as_bytes().contains(&b'$') {
-                cordis_fs::env::expand_template(def_raw, out, depth + 1, self);
+                crate::cli::env::expand_template(def_raw, out, depth + 1, self);
               } else {
                 out.push_str(def_raw);
               }
