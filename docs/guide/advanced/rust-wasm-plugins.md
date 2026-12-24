@@ -16,7 +16,7 @@ Scaffold a self-contained offline Rust WASM plugin starter (`wasm-plugin`) using
 cargo run -p cordis-cli -- new my-rust-plugin --template wasm-plugin --yes
 ```
 
-The `wasm-plugin` template embeds `wit/cordis-plugin.wit` directly from `crates/cordis-package-wasm/wit/plugin.wit` at compile time so the guest contract stays in lockstep with the host. For Component Model plugins written in other languages (C, C++, Go, Python, JavaScript, TypeScript, etc.), configure an explicit `build: [...]` command and `watch_extensions: [...]` in `cordis.yml`.
+The built-in `wasm-plugin` template embeds `wit/cordis-plugin.wit` directly from `crates/cordis-package-wasm/wit/plugin.wit` at compile time so the guest contract stays in lockstep with the host. For other Component Model languages (C, C++, Go, Python, JavaScript, TypeScript, Zig, etc.), start from the reference projects under `examples/wasm-plugin-*` and configure an explicit `build: [...]` command and `watch_extensions: [...]` in `cordis.yml`.
 
 Complete standalone examples in this repository:
 
@@ -79,7 +79,7 @@ Key properties of `1.0.0`:
 | `standard` | 32 MiB          | 64 MiB              | 100,000,000     | 10,000,000     | **Rust, C, C++, Go**                                           |
 | `polyglot` | **64 MiB**      | **256 MiB**         | **500,000,000** | **25,000,000** | **Python (`componentize-py`), JS/TS (`jco` / StarlingMonkey)** |
 
-Embedded-runtime components (CPython in `componentize-py`, SpiderMonkey/StarlingMonkey in `jco componentize`) commonly exceed 32 MiB on disk and require larger heap/fuel budgets during startup. Python, JavaScript, and TypeScript plugins should configure `profile: polyglot` in `cordis.yml`.
+Embedded-runtime components (CPython in `componentize-py`, SpiderMonkey/StarlingMonkey in `jco componentize`) commonly exceed 32 MiB on disk and require larger heap/fuel budgets during startup. Configure `profile: polyglot` in `cordis.yml` for Python, JavaScript, and TypeScript plugins.
 
 ### `WasmWasiPolicy`
 
@@ -91,7 +91,7 @@ By default, `WasmPluginLoader` attaches a capability-scoped WASI Preview 2 conte
 
 ## `cordis dev` & `cordis build` Workflow
 
-A scaffolded Rust WASM plugin includes a `cordis.yml` with `source: .`, a built-in `toolchain:` (`rust`, or `auto` for automatic `Cargo.toml` detection), and a matching `profile:` (`standard` or `polyglot`):
+A scaffolded Rust WASM plugin includes a `cordis.yml` with `source: .`, the built-in `toolchain: rust` preset (aliases: `rs`, `cargo`, or `auto` to auto-detect `Cargo.toml`), and a matching `profile:` (`standard` or `polyglot`):
 
 ```yaml
 - id: my-plugin
@@ -103,7 +103,7 @@ A scaffolded Rust WASM plugin includes a `cordis.yml` with `source: .`, a built-
     greeting: Hello from Cordis
 ```
 
-For other Component Model languages (C, C++, Go, Python, JavaScript, TypeScript, Zig, etc.) — or when overriding the Rust preset's default build steps — configure an explicit `build: [...]` command plus `watch_extensions`:
+For non-Rust Component Model languages (C, C++, Go, Python, JavaScript, TypeScript, Zig, etc.) — or when overriding Rust's default build steps — configure an explicit `build: [...]` command plus `watch_extensions`:
 
 ```yaml
 - id: my-custom-plugin
@@ -114,7 +114,7 @@ For other Component Model languages (C, C++, Go, Python, JavaScript, TypeScript,
   watch_extensions: ['zig', 'wit']
 ```
 
-Use the unified `cordis` CLI across both built-in Rust presets and custom build commands:
+Use the unified `cordis` CLI across both the built-in Rust toolchain and custom build commands:
 
 ```bash
 # Watch source files, rebuild the wasm32-wasip2 component, and hot-reload
@@ -265,15 +265,15 @@ See [`examples/wasm-plugin-python`](https://github.com/cordiverse/cordis/tree/ma
 
 Prerequisites: Node.js `>=20` and `jco` (`@bytecodealliance/jco` / `@bytecodealliance/componentize-js`, installed in the plugin directory or available on `PATH`).
 
-Configure an explicit `build` command and `watch_extensions` in `cordis.yml` with `profile: polyglot`:
+Start from [`examples/wasm-plugin-js`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-js) and configure a custom `build` command and `watch_extensions` in `cordis.yml` with `profile: polyglot`:
 
 ```yaml
 - id: my-js-plugin
-  name: ./build/my_js_plugin.wasm
+  name: ./build/cordis_example_wasm_plugin_js.wasm
   source: .
-  build: ['jco', 'componentize', 'src/plugin.js', '--wit', 'wit', '--world-name', 'plugin', '-o', 'build/my_js_plugin.wasm']
-  watch_extensions: ['js', 'mjs', 'cjs', 'wit']
   profile: polyglot
+  build: ['npm', 'run', 'build']
+  watch_extensions: ['js', 'mjs', 'cjs', 'wit']
   config:
     greeting: Hello
 ```
@@ -291,15 +291,15 @@ See [`examples/wasm-plugin-js`](https://github.com/cordiverse/cordis/tree/main/e
 
 Prerequisites: Node.js `>=20`, `typescript` (`tsc`), and `jco` (`@bytecodealliance/jco` / `@bytecodealliance/componentize-js`).
 
-Configure an explicit `build` command and `watch_extensions` in `cordis.yml` with `profile: polyglot`:
+Start from [`examples/wasm-plugin-ts`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-ts) and configure a custom `build` command and `watch_extensions` in `cordis.yml` with `profile: polyglot`:
 
 ```yaml
 - id: my-ts-plugin
-  name: ./build/my_ts_plugin.wasm
+  name: ./build/cordis_example_wasm_plugin_ts.wasm
   source: .
-  build: ['sh', '-c', 'tsc && jco componentize dist/plugin.js --wit wit --world-name plugin -o build/my_ts_plugin.wasm']
-  watch_extensions: ['ts', 'mts', 'cts', 'wit']
   profile: polyglot
+  build: ['npm', 'run', 'build']
+  watch_extensions: ['ts', 'mts', 'cts', 'wit']
   config:
     greeting: Hello
 ```
@@ -355,4 +355,4 @@ CORDIS_WASM_PLUGIN_PATH=examples/wasm-plugin-python/build/cordis_example_wasm_pl
 
 - [`crates/cordis-package-wasm`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-wasm) — Wasmtime Component Model host runtime with `cordis:plugin@1.0.0` WIT interfaces, `WasmWasiPolicy`, `WasmResourceProfile`, `postcard` framing, ML-DSA-65 + BLAKE3 verification, and in-process `.wasm` hot reload.
 - [`crates/cordis-package-sdk`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-sdk) — Ergonomic Rust guest SDK (`CordisPlugin` / `export_plugin!`) targeting `wasm32-wasip2`, supporting native Rust unit tests with `encode` and `decode` helpers alongside end-to-end testing with `examples/wasmtime-plugin`.
-- [`crates/cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli) — Native Rust `cordis` CLI (`init`, `new`/`create`, `run`, `dev`, `build`, `info`, `check`, `config`, `doctor`, `keygen`, `sign-wasm`, `sign-ledger`, `verify-ledger`, `verify-wasm`, `wit`, `schema`, `manifest`, `completions`), including offline scaffolding for `rust-app` and `wasm-plugin` (Rust), built-in `auto`/`rust` build toolchains, plus custom `build: [...]` steps for other Component Model languages.
+- [`crates/cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli) — Native Rust `cordis` CLI (`init`, `new`/`create`, `run`, `dev`, `build`, `info`, `check`, `config`, `doctor`, `keygen`, `sign-wasm`, `sign-ledger`, `verify-ledger`, `verify-wasm`, `wit`, `schema`, `manifest`, `completions`), including offline scaffolding for `rust-app` and `wasm-plugin` (Rust), built-in `toolchain: rust` / `auto` builds, plus custom `build: [...]` steps for other Component Model languages.

@@ -1742,3 +1742,227 @@ fn schema_type_clone_partial_eq_debug_and_serde_roundtrip_after_warming_caches()
   assert_eq!(warm_clone.resolve(&sample), Ok(expected_resolved.clone()));
   assert_eq!(decoded.resolve(&sample), Ok(expected_resolved));
 }
+
+#[test]
+fn in_place_object_key_swap_and_required_default_toggles_after_eval() {
+  // Exceeds INDEX_THRESHOLD (8) so previous ObjectIndex path would have been primed.
+  let mut b = SchemaType::object().field("a_first", String::schema(), true);
+  for i in 0..10 {
+    b = b.field(&format!("opt_{i:02}"), String::schema(), false);
+  }
+  b = b.field("z_last", String::schema(), true);
+  let mut schema = b.build();
+
+  let initial = ConfigValue::object(vec![("a_first".into(), ConfigValue::String("ok".into())), ("z_last".into(), ConfigValue::String("ok".into()))]);
+  assert!(schema.validate(&initial).is_ok());
+  assert_eq!(schema.resolve(&initial), Ok(initial.clone()));
+
+  // 1. Key swap with identical field count (remove z_last, insert y_swapped as required).
+  if let SchemaType::Object { fields, .. } = &mut schema {
+    fields.remove("z_last");
+    fields.insert("y_swapped".into(), Field::new(String::schema(), true));
+  }
+  assert!(schema.validate(&initial).is_err());
+  let swapped_ok = ConfigValue::object(vec![("a_first".into(), ConfigValue::String("ok".into())), ("y_swapped".into(), ConfigValue::String("ok".into()))]);
+  assert!(schema.validate(&swapped_ok).is_ok());
+  let missing_swapped = ConfigValue::object(vec![("a_first".into(), ConfigValue::String("ok".into()))]);
+  let err = schema.validate(&missing_swapped).unwrap_err();
+  assert!(err.message.contains("missing required field \"y_swapped\""), "unexpected: {err}");
+
+  // 2. Toggle `required` false -> true on an existing field and true -> false on y_swapped.
+  if let SchemaType::Object { fields, .. } = &mut schema {
+    fields.get_mut("opt_05").unwrap().required = true;
+    fields.get_mut("y_swapped").unwrap().required = false;
+  }
+  let err = schema.validate(&swapped_ok).unwrap_err();
+  assert!(err.message.contains("missing required field \"opt_05\""), "unexpected: {err}");
+  let with_opt05 = ConfigValue::object(vec![("a_first".into(), ConfigValue::String("ok".into())), ("opt_05".into(), ConfigValue::String("present".into()))]);
+  assert!(schema.validate(&with_opt05).is_ok());
+
+  // 3. Add a default to opt_02 and later remove it (with required = false).
+  if let SchemaType::Object { fields, .. } = &mut schema {
+    fields.get_mut("opt_02").unwrap().default = Some(ConfigValue::String("def_v1".into()));
+  }
+  let resolved = schema.resolve(&with_opt05).expect("resolve after adding default");
+  assert_eq!(resolved.get("opt_02"), Some(&ConfigValue::String("def_v1".into())));
+
+  if let SchemaType::Object { fields, .. } = &mut schema {
+    fields.get_mut("opt_02").unwrap().default = None;
+  }
+  let resolved_removed = schema.resolve(&with_opt05).expect("resolve after removing default");
+  assert_eq!(resolved_removed.get("opt_02"), None);
+}
+
+#[test]
+fn in_place_union_variant_mutations_after_eval() {
+  let mut union = SchemaType::Union {
+    variants: vec![
+      SchemaType::object().field("kind", tag_str(&["a"]), true).field_with_default("v", u32::schema(), ConfigValue::Int(1)).build(),
+      SchemaType::object().field("kind", tag_str(&["b"]), true).field_with_default("v", u32::schema(), ConfigValue::Int(2)).build(),
+    ],
+  };
+
+  let a_in = ConfigValue::object(vec![("kind".into(), ConfigValue::String("a".into()))]);
+  let b_in = ConfigValue::object(vec![("kind".into(), ConfigValue::String("b".into()))]);
+  assert_eq!(union.resolve(&a_in).unwrap().get("v"), Some(&ConfigValue::Int(1)));
+  assert_eq!(union.resolve(&b_in).unwrap().get("v"), Some(&ConfigValue::Int(2)));
+
+  // 1. Mutate variant 1's tag `one_of` in place from "b" to "c" (same variant count).
+  if let SchemaType::Union { variants } = &mut union
+    && let SchemaType::Object { fields, .. } = &mut variants[1]
+    && let SchemaType::String { one_of: Some(vals), .. } = &mut fields.get_mut("kind").unwrap().schema
+  {
+    vals[0] = "c".into();
+  }
+  assert!(union.validate(&b_in).is_err());
+  let c_in = ConfigValue::object(vec![("kind".into(), ConfigValue::String("c".into()))]);
+  assert_eq!(union.resolve(&c_in).unwrap().get("v"), Some(&ConfigValue::Int(2)));
+
+  // 2. Replace variant 1 with a completely different kind (Boolean) keeping same variant count.
+  if let SchemaType::Union { variants } = &mut union {
+    variants[1] = SchemaType::Boolean;
+  }
+  assert!(union.validate(&c_in).is_err());
+  assert!(union.validate(&ConfigValue::Bool(true)).is_ok());
+  assert_eq!(union.resolve(&ConfigValue::Bool(false)), Ok(ConfigValue::Bool(false)));
+
+  // 3. Swap variants so Boolean is first and Object is second.
+  if let SchemaType::Union { variants } = &mut union {
+    variants.swap(0, 1);
+  }
+  assert!(union.validate(&ConfigValue::Bool(true)).is_ok());
+  assert_eq!(union.resolve(&a_in).unwrap().get("v"), Some(&ConfigValue::Int(1)));
+}
+
+#[test]
+fn in_place_default_and_schema_mutations_after_resolve_default() {
+  let inner = SchemaType::object().field_with_default("port", u16::schema(), ConfigValue::Int(8080)).build();
+  let mut outer = SchemaType::object().field_with_default("net", inner, ConfigValue::object(vec![])).build();
+
+  let empty = ConfigValue::object(vec![]);
+  assert_eq!(outer.resolve(&empty).unwrap().get("net").unwrap().get("port"), Some(&ConfigValue::Int(8080)));
+
+  // 1. Mutate nested default value in place.
+  if let SchemaType::Object { fields, .. } = &mut outer
+    && let SchemaType::Object { fields: inner_fields, .. } = &mut fields.get_mut("net").unwrap().schema
+  {
+    inner_fields.get_mut("port").unwrap().default = Some(ConfigValue::Int(9090));
+  }
+  assert_eq!(outer.resolve(&empty).unwrap().get("net").unwrap().get("port"), Some(&ConfigValue::Int(9090)));
+
+  // 2. Mutate nested schema constraint so the current default becomes invalid.
+  if let SchemaType::Object { fields, .. } = &mut outer
+    && let SchemaType::Object { fields: inner_fields, .. } = &mut fields.get_mut("net").unwrap().schema
+  {
+    inner_fields.get_mut("port").unwrap().schema = SchemaType::Integer { min: Some(1000), max: Some(2000) };
+  }
+  let err = outer.resolve(&empty).unwrap_err();
+  assert_eq!(err.path, "$.net.port");
+  assert!(err.message.contains("above the maximum 2000"), "unexpected: {err}");
+
+  // 3. Mutate outer field's `default` directly to satisfy the new nested schema.
+  if let SchemaType::Object { fields, .. } = &mut outer {
+    fields.get_mut("net").unwrap().default = Some(ConfigValue::object(vec![("port".into(), ConfigValue::Int(1500))]));
+  }
+  assert_eq!(outer.resolve(&empty).unwrap().get("net").unwrap().get("port"), Some(&ConfigValue::Int(1500)));
+}
+
+#[test]
+fn in_place_one_of_mutations_after_eval() {
+  // Exceeds INDEX_THRESHOLD (8) so ONE_OF_CACHE is exercised.
+  let vals: Vec<String> = (0..12).map(|i| format!("v{i:02}")).collect();
+  let mut schema = SchemaType::object().field("mode", SchemaType::String { min_len: None, max_len: None, one_of: Some(vals) }, true).build();
+
+  let make = |s: &str| ConfigValue::object(vec![("mode".into(), ConfigValue::String(s.into()))]);
+  assert!(schema.validate(&make("v00")).is_ok());
+  assert!(schema.validate(&make("v11")).is_ok());
+  assert!(schema.validate(&make("v99")).is_err());
+
+  // 1. Replace an element in place (same ptr & same len).
+  if let SchemaType::Object { fields, .. } = &mut schema
+    && let SchemaType::String { one_of: Some(list), .. } = &mut fields.get_mut("mode").unwrap().schema
+  {
+    list[0] = "v99".into();
+  }
+  assert!(schema.validate(&make("v00")).is_err());
+  assert!(schema.validate(&make("v99")).is_ok());
+  assert!(schema.validate(&make("v11")).is_ok());
+
+  // 2. Push and pop elements.
+  if let SchemaType::Object { fields, .. } = &mut schema
+    && let SchemaType::String { one_of: Some(list), .. } = &mut fields.get_mut("mode").unwrap().schema
+  {
+    list.push("v_extra".into());
+    list.retain(|x| x != "v11");
+  }
+  assert!(schema.validate(&make("v_extra")).is_ok());
+  assert!(schema.validate(&make("v11")).is_err());
+}
+
+#[test]
+fn array_builder_min_items_max_items_and_unique_items_validation() {
+  let s = SchemaType::array(String::schema()).min_items(2).max_items(4).unique_items(true).build();
+  assert_eq!(s.name(), "array");
+
+  // Too few items.
+  let err_short = s.validate(&ConfigValue::Array(vec![ConfigValue::String("a".into())])).unwrap_err();
+  assert_eq!(err_short.path, "$");
+  assert!(err_short.message.contains("fewer than 2 items"), "unexpected: {err_short}");
+
+  // Too many items.
+  let err_long = s.validate(&ConfigValue::Array((0..5).map(|i| ConfigValue::String(format!("s{i}"))).collect())).unwrap_err();
+  assert_eq!(err_long.path, "$");
+  assert!(err_long.message.contains("more than 4 items"), "unexpected: {err_long}");
+
+  // Duplicate items.
+  let err_dup = s.validate(&ConfigValue::Array(vec![ConfigValue::String("a".into()), ConfigValue::String("b".into()), ConfigValue::String("a".into())])).unwrap_err();
+  assert_eq!(err_dup.path, "$");
+  assert!(err_dup.message.contains("duplicate item at index 2 (matches index 0)"), "unexpected: {err_dup}");
+
+  // Valid array.
+  let ok = ConfigValue::Array(vec![ConfigValue::String("a".into()), ConfigValue::String("b".into())]);
+  assert!(s.validate(&ok).is_ok());
+  assert_eq!(s.resolve(&ok), Ok(ok));
+
+  // Unbounded builder without min_items/unique_items produces SchemaType::Array for compatibility.
+  let plain = SchemaType::array(String::schema()).max_items(3).build();
+  assert_eq!(plain, SchemaType::Array { items: Box::new(String::schema()), max_items: Some(3) });
+
+  // Postcard round-trip of BoundedArray.
+  let bytes = postcard::to_allocvec(&s).expect("encode BoundedArray");
+  let (decoded, trailing): (SchemaType, _) = postcard::take_from_bytes(&bytes).expect("decode BoundedArray");
+  assert!(trailing.is_empty());
+  assert_eq!(decoded, s);
+}
+
+#[test]
+fn unique_items_handles_numeric_equivalence_objects_resolved_defaults_and_large_arrays() {
+  // 1. Numeric equivalence: Int(1) == Float(1.0) and Float(-0.0) == Int(0).
+  let num_arr = SchemaType::array(SchemaType::Any).unique_items(true).build();
+  assert!(num_arr.validate(&ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::Float(1.0)])).is_err());
+  assert!(num_arr.validate(&ConfigValue::Array(vec![ConfigValue::Int(0), ConfigValue::Float(-0.0)])).is_err());
+  assert!(num_arr.validate(&ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::Float(1.5)])).is_ok());
+
+  // 2. Order-independent object duplicates.
+  let obj_a = ConfigValue::object(vec![("a".into(), ConfigValue::Int(1)), ("b".into(), ConfigValue::Bool(true))]);
+  let obj_b = ConfigValue::object(vec![("b".into(), ConfigValue::Bool(true)), ("a".into(), ConfigValue::Int(1))]);
+  assert!(num_arr.validate(&ConfigValue::Array(vec![obj_a, obj_b])).is_err());
+
+  // 3. Resolved defaults producing duplicates in `resolve()`.
+  let item = SchemaType::object().field("name", String::schema(), true).field_with_default("enabled", bool::schema(), ConfigValue::Bool(true)).build();
+  let arr_with_defaults = SchemaType::array(item).unique_items(true).build();
+  let raw = ConfigValue::Array(vec![
+    ConfigValue::object(vec![("name".into(), ConfigValue::String("svc".into()))]),
+    ConfigValue::object(vec![("name".into(), ConfigValue::String("svc".into())), ("enabled".into(), ConfigValue::Bool(true))]),
+  ]);
+  assert!(arr_with_defaults.validate(&raw).is_ok());
+  let err = arr_with_defaults.resolve(&raw).unwrap_err();
+  assert!(err.message.contains("duplicate item at index 1 (matches index 0)"), "unexpected: {err}");
+
+  // 4. Large array (> 16 items) exercising hash-bucketed duplicate detection.
+  let mut large: Vec<ConfigValue> = (0..64).map(|i| ConfigValue::object(vec![("id".into(), ConfigValue::Int(i)), ("tag".into(), ConfigValue::String(format!("t{i}")))])).collect();
+  assert!(num_arr.validate(&ConfigValue::Array(large.clone())).is_ok());
+  large.push(ConfigValue::object(vec![("tag".into(), ConfigValue::String("t17".into())), ("id".into(), ConfigValue::Float(17.0))]));
+  let err_large = num_arr.validate(&ConfigValue::Array(large)).unwrap_err();
+  assert!(err_large.message.contains("duplicate item at index 64 (matches index 17)"), "unexpected: {err_large}");
+}

@@ -115,7 +115,7 @@ mod ssrf_and_security {
   }
 
   #[tokio::test]
-  async fn pinned_direct_shares_worker_client_without_evicting_at_small_pool_limit() {
+  async fn pinned_direct_isolates_distinct_pinned_addrs_and_enforces_pool_limit() {
     let _tls_guard = tls_cache_read_guard().await;
     let (srv_a, srv_b, srv_c) = (spawn_keep_alive_server("srv-a").await, spawn_keep_alive_server("srv-b").await, spawn_keep_alive_server("srv-c").await);
     let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pool_limit(2)).unwrap();
@@ -130,8 +130,82 @@ mod ssrf_and_security {
     assert_eq!(fetch_text(&transport, url_b, direct_fetch_init(Some(vec![srv_b.addr()]), false, false, None)).await, "srv-b");
     assert_eq!(srv_b.accepted_conns(), 1);
     assert_eq!(fetch_text(&transport, url_a, direct_fetch_init(Some(vec![srv_a.addr()]), false, false, None)).await, "srv-a");
-    assert_eq!(srv_a.accepted_conns(), 1, "pinned direct hosts share the worker direct client and must not be evicted by pool_limit");
+    assert_eq!(srv_a.accepted_conns(), 2, "distinct pinned target addresses have isolated pool entries and evict LRU at pool_limit");
     transport.close();
+  }
+
+  #[tokio::test]
+  async fn pinned_direct_and_proxy_keep_alive_never_alias_distinct_target_ips() {
+    use cordis_http::ProxyConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _tls_guard = tls_cache_read_guard().await;
+    let (srv_a, srv_b) = (spawn_keep_alive_server("backend-a").await, spawn_keep_alive_server("backend-b").await);
+
+    // 1. Direct keep-alive with block_private_ips=false: sequential requests to the same hostname
+    //    with different pinned target IPs must route to each distinct backend and reuse each keep-alive socket.
+    let direct_transport = single_worker_transport();
+    let direct_url = Url::parse(&format!("http://same-host.cordis.invalid:{}/probe", srv_a.addr().port())).unwrap();
+    assert_eq!(fetch_text(&direct_transport, direct_url.clone(), direct_fetch_init(Some(vec![srv_a.addr()]), false, false, Some(true))).await, "backend-a");
+    assert_eq!(fetch_text(&direct_transport, direct_url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await, "backend-b");
+    assert_eq!(fetch_text(&direct_transport, direct_url.clone(), direct_fetch_init(Some(vec![srv_a.addr()]), false, false, Some(true))).await, "backend-a");
+    assert_eq!(fetch_text(&direct_transport, direct_url, direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await, "backend-b");
+    assert_eq!((srv_a.accepted_conns(), srv_a.total_reqs.load(Ordering::SeqCst)), (1, 2));
+    assert_eq!((srv_b.accepted_conns(), srv_b.total_reqs.load(Ordering::SeqCst)), (1, 2));
+    direct_transport.close();
+
+    // 2. Proxied keep-alive: a real forwarding HTTP proxy that dials the authority from the
+    //    absolute-form request line and responds over keep-alive.
+    let seen_req_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = Arc::clone(&seen_req_lines);
+    let proxy = crate::common::spawn_raw_server(move |mut client_sock| {
+      let seen = Arc::clone(&seen_srv);
+      async move {
+        let mut leftover = Vec::new();
+        while let Some((req_line, _headers, _body)) = crate::common::read_http_request(&mut client_sock, &mut leftover).await {
+          seen.lock().unwrap().push(req_line.clone());
+          let target_url = req_line.split_whitespace().nth(1).unwrap_or("");
+          let parsed = Url::parse(target_url).expect("proxy must receive absolute-form URL");
+          let addr = format!("{}:{}", parsed.host_str().unwrap(), parsed.port_or_known_default().unwrap());
+          let mut upstream = tokio::net::TcpStream::connect(&addr).await.expect("proxy connect backend");
+          let upstream_req = format!("GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", parsed.path(), addr);
+          upstream.write_all(upstream_req.as_bytes()).await.unwrap();
+          let mut raw = Vec::new();
+          upstream.read_to_end(&mut raw).await.unwrap();
+          let body_start = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 4);
+          if crate::common::write_http_ok(&mut client_sock, &raw[body_start..], true).await.is_err() {
+            break;
+          }
+        }
+      }
+    })
+    .await;
+
+    let (srv_pa, srv_pb) = (spawn_keep_alive_server("proxied-a").await, spawn_keep_alive_server("proxied-b").await);
+    let proxy_transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+    let ctx = Context::new();
+    let http = Http::register_with_transport(&ctx, HttpConfig::default().with_proxy(ProxyConfig::http(proxy.url())), proxy_transport).unwrap();
+    let proxied_url = "http://same-proxy-host.cordis.invalid/probe";
+
+    assert_eq!(http.get(proxied_url).pinned_addrs(vec![srv_pa.addr()]).send().await.unwrap().text().await.unwrap(), "proxied-a");
+    assert_eq!(http.get(proxied_url).pinned_addrs(vec![srv_pb.addr()]).send().await.unwrap().text().await.unwrap(), "proxied-b");
+    assert_eq!(http.get(proxied_url).pinned_addrs(vec![srv_pa.addr()]).send().await.unwrap().text().await.unwrap(), "proxied-a");
+    assert_eq!(http.get(proxied_url).pinned_addrs(vec![srv_pb.addr()]).send().await.unwrap().text().await.unwrap(), "proxied-b");
+
+    assert_eq!(srv_pa.total_reqs.load(Ordering::SeqCst), 2);
+    assert_eq!(srv_pb.total_reqs.load(Ordering::SeqCst), 2);
+    assert_eq!(proxy.accepted_conns(), 2, "two distinct pinned target IPs must use two isolated proxy keep-alive connections without aliasing");
+    let lines = seen_req_lines.lock().unwrap().clone();
+    assert_eq!(
+      lines,
+      vec![
+        format!("GET http://{}/probe HTTP/1.1", srv_pa.addr()),
+        format!("GET http://{}/probe HTTP/1.1", srv_pb.addr()),
+        format!("GET http://{}/probe HTTP/1.1", srv_pa.addr()),
+        format!("GET http://{}/probe HTTP/1.1", srv_pb.addr()),
+      ]
+    );
+    ctx.fiber().dispose().await.unwrap();
   }
 
   #[tokio::test]
@@ -2310,6 +2384,87 @@ mod proxy {
     assert_eq!(echoed.as_ref(), expected_body.as_slice(), "body containing \" /\" must arrive intact without origin injection");
     assert_eq!(http.get("http://example.test/after").send().await.unwrap().text().await.unwrap(), "next-ok");
     assert_eq!(*seen_req_lines.lock().unwrap(), vec!["POST http://example.test/upload HTTP/1.1", "GET http://example.test/after HTTP/1.1"]);
+  }
+
+  #[tokio::test]
+  async fn proxy_http_interim_100_continue_does_not_corrupt_request_line_like_body() {
+    let _tls_guard = crate::common::tls_cache_read_guard().await;
+    let (interim_sent, seen_req_lines) = (Arc::new(Notify::new()), Arc::new(Mutex::new(Vec::<String>::new())));
+    let (interim_sent_srv, seen_req_lines_srv) = (Arc::clone(&interim_sent), Arc::clone(&seen_req_lines));
+    let chunk1 = b"prefix\r\n";
+    let chunk2 = b"GET /injected HTTP/1.1\r\nHost: evil.test\r\n\r\n";
+    let expected_body: Vec<u8> = [chunk1.as_slice(), chunk2.as_slice()].concat();
+    let expected_len = expected_body.len();
+
+    let srv = spawn_raw_server(move |mut sock| {
+      let (interim_sent_conn, seen_conn) = (Arc::clone(&interim_sent_srv), Arc::clone(&seen_req_lines_srv));
+      async move {
+        let mut leftover = Vec::new();
+        while let Some((req_line, headers)) = read_http_head(&mut sock, &mut leftover).await {
+          seen_conn.lock().unwrap().push(req_line.clone());
+          if req_line.starts_with("POST ") {
+            let cl: usize = headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse().ok()).expect("Content-Length header must be present");
+            assert_eq!(cl, expected_len);
+            let mut tmp = [0u8; 4096];
+            while leftover.len() < chunk1.len() {
+              let n = sock.read(&mut tmp).await.unwrap();
+              assert!(n > 0, "unexpected EOF before chunk 1");
+              leftover.extend_from_slice(&tmp[..n]);
+            }
+            // Send 100 Continue while the POST body is still in flight.
+            sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+            interim_sent_conn.notify_one();
+            while leftover.len() < cl {
+              let n = sock.read(&mut tmp).await.unwrap();
+              assert!(n > 0, "unexpected EOF reading fixed body");
+              leftover.extend_from_slice(&tmp[..n]);
+            }
+            let body1: Vec<u8> = leftover.drain(..cl).collect();
+            crate::common::write_http_ok(&mut sock, &body1, true).await.unwrap();
+            sock.flush().await.unwrap();
+          } else {
+            crate::common::write_http_ok(&mut sock, b"next-ok", true).await.unwrap();
+            sock.flush().await.unwrap();
+          }
+        }
+      }
+    })
+    .await;
+
+    let (_ctx, http) = single_worker_proxy_http(srv.port());
+    let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, HttpError>>();
+    let body_stream = stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
+    let http_client = http.clone();
+    let send_task = tokio::spawn(async move {
+      http_client
+        .post("http://example.test/upload")
+        .header("content-length", expected_len.to_string())
+        .body(RequestBody::stream(body_stream, Some("text/plain".into())))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap()
+    });
+
+    tx.send(Ok(Bytes::from_static(chunk1))).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), interim_sent.notified()).await.expect("proxy must send 100 Continue");
+    tokio::task::yield_now().await;
+    tx.send(Ok(Bytes::from_static(chunk2))).unwrap();
+    drop(tx);
+
+    let echoed = tokio::time::timeout(Duration::from_secs(2), send_task).await.expect("POST response").unwrap();
+    assert_eq!(echoed.as_ref(), expected_body.as_slice(), "100 Continue mid-body must not cause ProxyOriginPrefix to rewrite GET /injected HTTP/1.1 inside body");
+
+    // Also verify keep-alive reuse after a buffered POST whose body contains a request-line-like payload.
+    let conns_before = srv.accepted_conns();
+    let buffered_echo = http.post("http://example.test/upload-ka").body(expected_body.clone()).send().await.unwrap().bytes().await.unwrap();
+    assert_eq!(buffered_echo.as_ref(), expected_body.as_slice());
+    assert_eq!(http.get("http://example.test/after").send().await.unwrap().text().await.unwrap(), "next-ok");
+    assert_eq!(srv.accepted_conns(), conns_before + 1, "buffered POST and follow-up GET must share 1 keep-alive proxy connection");
+    assert_eq!(*seen_req_lines.lock().unwrap(), vec!["POST http://example.test/upload HTTP/1.1", "POST http://example.test/upload-ka HTTP/1.1", "GET http://example.test/after HTTP/1.1"]);
   }
 
   #[tokio::test]

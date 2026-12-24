@@ -33,11 +33,11 @@ The fastest way to start a new Cordis application or Rust WebAssembly plugin is 
 # Scaffold a native Rust Cordis server application (default: rust-app)
 cargo run -p cordis-cli -- new my-app --yes
 
-# Or scaffold a Rust cordis:plugin@1.0.0 WebAssembly plugin (wasm-plugin)
+# Or scaffold a Rust cordis:plugin@1.0.0 WebAssembly plugin (`wasm-plugin`)
 cargo run -p cordis-cli -- new my-plugin --template wasm-plugin --yes
 ```
 
-You can omit `my-app` or `--template` to pick the project name and template interactively from the built-in offline catalog (`rust-app`, `wasm-plugin`). After scaffolding finishes, follow the printed commands (`cargo run`, `cordis dev`, `cordis build`) to start your project.
+You can omit `my-app` or `--template` to pick the project name and template interactively from the built-in offline catalog (`rust-app`, `wasm-plugin`). After scaffolding finishes, follow the printed commands (`cargo run`, `cordis dev`, `cordis build`) to start your project. For polyglot WebAssembly plugins in C, C++, Go, Python, JavaScript, or TypeScript, start from the reference projects under `examples/wasm-plugin-*` and configure custom `build:` commands in `cordis.yml`.
 
 ## Direct Installation
 

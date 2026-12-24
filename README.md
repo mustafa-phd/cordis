@@ -43,7 +43,7 @@ cargo test
 cargo build --target wasm32-wasip2 --release
 ```
 
-Run `cargo run -p cordis-cli -- create --help` for all options (`--template <rust-app|wasm-plugin>`, `--yes`, `--force`, `--ignore-existing`, `--git`, `--dry-run`). For WebAssembly Component Model plugins in other languages, configure an explicit `build: [...]` command in `cordis.yml` (see [`docs/guide/advanced/rust-wasm-plugins.md`](./docs/guide/advanced/rust-wasm-plugins.md)).
+Run `cargo run -p cordis-cli -- create --help` for all options (`--template <rust-app|wasm-plugin>`, `--yes`, `--force`, `--ignore-existing`, `--git`, `--dry-run`). For polyglot WebAssembly Component Model plugins in C, C++, Go, Python, JavaScript, or TypeScript, see the reference projects under [`examples/`](./examples) (`wasm-plugin-c`, `wasm-plugin-cpp`, `wasm-plugin-go`, `wasm-plugin-python`, `wasm-plugin-js`, `wasm-plugin-ts`) configured with explicit `build: [...]` commands in `cordis.yml` (see [`docs/guide/advanced/rust-wasm-plugins.md`](./docs/guide/advanced/rust-wasm-plugins.md)).
 
 ## WASM Plugin Example (`examples/wasm-plugin`)
 
