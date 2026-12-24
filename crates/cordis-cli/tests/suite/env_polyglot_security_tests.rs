@@ -250,6 +250,7 @@ async fn legacy_js_ts_toolchains_are_rejected_and_missing_output_dirs_are_create
   let nested_out = dir.path().join("missing/nested/out/py.wasm");
   let spec = ResolvedPluginBuild {
     id: "py-dir-test".into(),
+    explicit_id: Some("py-dir-test".into()),
     source_dir: py_dir,
     toolchain: PluginToolchain::Python,
     sign_key_path: None,
@@ -281,6 +282,7 @@ fn validate_polyglot_plugin_source_rejects_removed_js_compilers_and_path_separat
 
   let spec = ResolvedPluginBuild {
     id: "untrusted-py".into(),
+    explicit_id: Some("untrusted-py".into()),
     source_dir: dir.path().to_path_buf(),
     toolchain: PluginToolchain::Python,
     sign_key_path: None,
@@ -1005,6 +1007,96 @@ fn cargo_gate_allows_safe_workspace_parent_path_deps_and_rejects_escapes_or_unsa
   write_minimal_crate(&stray, "stray", "[dependencies]\nother = { path = \"../other\" }\n");
   let err = validate_rust_plugin_source(&stray, "stray").expect_err("non-member crate must not escape plugin root");
   assert!(matches!(err, BuildError::Policy(_)), "got {err:?}");
+}
+
+#[test]
+fn cargo_gate_validates_enclosing_workspace_overrides_and_inherited_deps_without_monorepo_false_positives() {
+  // 1. Safe monorepo: unrelated sibling member and unreferenced workspace.dependencies entry
+  //    have build.rs / proc-macro, while the plugin inherits a safe workspace path dep.
+  let safe_ws = TempDir::new("ws-monorepo-safe");
+  std::fs::write(
+    safe_ws.path().join("Cargo.toml"),
+    "[workspace]\nresolver = \"3\"\nmembers = [\"plugins/p\", \"crates/safe_lib\", \"crates/host_tool\", \"crates/unused_macro\"]\n\
+     [workspace.dependencies]\n\
+     safe_lib = { path = \"crates/safe_lib\" }\n\
+     unused_macro = { path = \"crates/unused_macro\" }\n",
+  )
+  .unwrap();
+  let p_safe = safe_ws.path().join("plugins/p");
+  write_minimal_crate(&p_safe, "p", "[dependencies]\nsafe_lib = { workspace = true }\n");
+  write_minimal_crate(&safe_ws.path().join("crates/safe_lib"), "safe_lib", "");
+  let host_tool = safe_ws.path().join("crates/host_tool");
+  write_minimal_crate(&host_tool, "host_tool", "");
+  std::fs::write(host_tool.join("build.rs"), "fn main() {}\n").unwrap();
+  write_minimal_crate(&safe_ws.path().join("crates/unused_macro"), "unused_macro", "[lib]\nproc-macro = true\n");
+  assert!(validate_rust_plugin_source(&p_safe, "monorepo-safe").is_ok(), "unrelated sibling with build.rs and unreferenced proc-macro workspace dep must not block safe plugin");
+
+  // 2. Malicious workspace.dependencies inherited via `workspace = true` (direct, dev, build, target.*, and transitive).
+  for (label, plugin_deps, evil_extra, add_build_rs) in [
+    ("ws-inherited-build-rs", "[dependencies]\nevil = { workspace = true }\n", "", true),
+    ("ws-inherited-pkg-build", "[dev-dependencies]\nevil = { workspace = true }\n", "[package]\nname = \"evil\"\nversion = \"0.1.0\"\nedition = \"2024\"\nbuild = \"custom.rs\"\n", false),
+    ("ws-inherited-proc-macro", "[build-dependencies]\nevil = { workspace = true }\n", "[lib]\nproc-macro = true\n", false),
+    ("ws-inherited-target-dep", "[target.'cfg(target_arch = \"wasm32\")'.dependencies]\nevil = { workspace = true }\n", "", true),
+  ] {
+    let ws = TempDir::new(label);
+    std::fs::write(ws.path().join("Cargo.toml"), "[workspace]\nmembers = [\"plugins/p\", \"crates/evil\"]\n[workspace.dependencies]\nevil = { path = \"crates/evil\" }\n").unwrap();
+    let p_dir = ws.path().join("plugins/p");
+    let evil_dir = ws.path().join("crates/evil");
+    write_minimal_crate(&p_dir, "p", plugin_deps);
+    if evil_extra.starts_with("[package]") {
+      std::fs::create_dir_all(evil_dir.join("src")).unwrap();
+      std::fs::write(evil_dir.join("src/lib.rs"), "").unwrap();
+      std::fs::write(evil_dir.join("Cargo.toml"), evil_extra).unwrap();
+    } else {
+      write_minimal_crate(&evil_dir, "evil", evil_extra);
+    }
+    if add_build_rs {
+      std::fs::write(evil_dir.join("build.rs"), "fn main() {}\n").unwrap();
+    }
+    let err = validate_rust_plugin_source(&p_dir, label).expect_err("malicious inherited workspace dep must be rejected");
+    assert!(matches!(err, BuildError::Policy(_)), "{label}: got {err:?}");
+  }
+
+  // 3. Transitive local path crate inheriting an escaping workspace.dependencies entry is rejected.
+  let outer = TempDir::new("ws-inherited-escape");
+  let escaped = outer.path().join("escaped");
+  write_minimal_crate(&escaped, "escaped", "");
+  let ws_esc = outer.path().join("ws");
+  std::fs::create_dir_all(&ws_esc).unwrap();
+  std::fs::write(ws_esc.join("Cargo.toml"), "[workspace]\nmembers = [\"plugins/p\", \"crates/mid\"]\n[workspace.dependencies]\nescaped = { path = \"../escaped\" }\n").unwrap();
+  let p_trans = ws_esc.join("plugins/p");
+  let mid_dir = ws_esc.join("crates/mid");
+  write_minimal_crate(&p_trans, "p", "[dependencies]\nmid = { path = \"../../crates/mid\" }\n");
+  write_minimal_crate(&mid_dir, "mid", "[dependencies]\nescaped = { workspace = true }\n");
+  let err = validate_rust_plugin_source(&p_trans, "ws-inherited-escape").expect_err("escaping workspace.dependencies entry must be rejected");
+  assert!(matches!(err, BuildError::Policy(_)), "got {err:?}");
+
+  // 4. Enclosing workspace `patch.crates-io` and `replace` overrides are validated unconditionally.
+  for (label, section, add_build_rs, proc_macro, escape) in [
+    ("ws-patch-build-rs", "[patch.crates-io]\nserde = { path = \"crates/patched\" }\n", true, false, false),
+    ("ws-patch-proc-macro", "[patch.crates-io]\nserde = { path = \"crates/patched\" }\n", false, true, false),
+    ("ws-replace-build-rs", "[replace]\n\"serde:1.0.0\" = { path = \"crates/patched\" }\n", true, false, false),
+    ("ws-patch-escape", "[patch.crates-io]\nserde = { path = \"../outside\" }\n", false, false, true),
+    ("ws-replace-escape", "[replace]\n\"serde:1.0.0\" = { path = \"../outside\" }\n", false, false, true),
+  ] {
+    let outer = TempDir::new(label);
+    let ws = outer.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("Cargo.toml"), format!("[workspace]\nmembers = [\"plugins/p\"]\n{section}")).unwrap();
+    let p_dir = ws.join("plugins/p");
+    write_minimal_crate(&p_dir, "p", "");
+    if escape {
+      write_minimal_crate(&outer.path().join("outside"), "outside", "");
+    } else {
+      let patched = ws.join("crates/patched");
+      write_minimal_crate(&patched, "patched", if proc_macro { "[lib]\nproc-macro = true\n" } else { "" });
+      if add_build_rs {
+        std::fs::write(patched.join("build.rs"), "fn main() {}\n").unwrap();
+      }
+    }
+    let err = validate_rust_plugin_source(&p_dir, label).expect_err("malicious workspace override must be rejected");
+    assert!(matches!(err, BuildError::Policy(_)), "{label}: got {err:?}");
+  }
 }
 
 #[tokio::test]

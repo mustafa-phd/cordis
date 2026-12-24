@@ -348,8 +348,12 @@ async fn http_control_security_auth_client_js_reload_and_sse() {
   assert_eq!(resp_js.status(), 200);
   assert_eq!(resp_js.headers().get("cache-control").unwrap(), "no-store");
   assert_eq!(resp_js.headers().get("content-type").unwrap(), JS_CONTENT_TYPE);
-  let set_cookie = resp_js.headers().get("set-cookie").unwrap().to_str().unwrap();
-  assert!(set_cookie.contains(&format!("{HMR_SESSION_COOKIE_NAME}={token}")));
+  let set_cookie = resp_js.headers().get("set-cookie").unwrap().to_str().unwrap().to_owned();
+  let cookie_pair = set_cookie.split(';').next().unwrap().trim().to_owned();
+  let cookie_token = cookie_pair.strip_prefix(&format!("{HMR_SESSION_COOKIE_NAME}=")).expect("session cookie prefix").to_owned();
+  assert!(!cookie_token.is_empty(), "minted events cookie token must be non-empty");
+  assert_ne!(cookie_token, token, "events cookie token must not equal reload Bearer token");
+  assert!(!set_cookie.contains(&token), "Set-Cookie must never leak reload Bearer token");
   assert!(set_cookie.contains("HttpOnly"));
   assert!(set_cookie.contains("SameSite=Strict"));
   assert!(set_cookie.contains("Path=/hmr/events"));
@@ -361,7 +365,7 @@ async fn http_control_security_auth_client_js_reload_and_sse() {
     assert!(!js_body.contains(forbidden), "client JS must not contain {forbidden}");
   }
 
-  // 3. HEAD /hmr/client.js with loopback Origin sets CORS headers & 204.
+  // 3. HEAD /hmr/client.js with loopback Origin sets CORS headers & 204 and never leaks reload token.
   let head_js = TestRequest::default()
     .method(ntex::http::Method::HEAD)
     .uri(HMR_CLIENT_ROUTE)
@@ -373,11 +377,22 @@ async fn http_control_security_auth_client_js_reload_and_sse() {
   assert_eq!(resp_head.status(), 204);
   assert_eq!(resp_head.headers().get("access-control-allow-origin").unwrap(), "http://localhost:5173");
   assert_eq!(resp_head.headers().get("access-control-allow-credentials").unwrap(), "true");
+  let head_set_cookie = resp_head.headers().get("set-cookie").unwrap().to_str().unwrap();
+  assert!(!head_set_cookie.contains(&token), "HEAD Set-Cookie must never leak reload Bearer token");
 
   // 4. POST /hmr/reload auth, content-type, and postcard execution.
-  let cookie_hdr = format!("{HMR_SESSION_COOKIE_NAME}={token}");
+  let cookie_hdr = format!("{HMR_SESSION_COOKIE_NAME}={cookie_token}");
   let reload_cookie_only = TestRequest::post().uri(HMR_RELOAD_ROUTE).header("host", "127.0.0.1:3000").header("cookie", &cookie_hdr).header("content-type", POSTCARD_CONTENT_TYPE).to_http_request();
   assert_eq!(ctrl.handle_ntex_request(&reload_cookie_only, Bytes::new()).await.status(), 401);
+
+  // Replaying the minted events cookie value as Authorization: Bearer on POST /hmr/reload must fail with 401.
+  let reload_cookie_as_bearer = TestRequest::post()
+    .uri(HMR_RELOAD_ROUTE)
+    .header("host", "127.0.0.1:3000")
+    .header("authorization", format!("Bearer {cookie_token}"))
+    .header("content-type", POSTCARD_CONTENT_TYPE)
+    .to_http_request();
+  assert_eq!(ctrl.handle_ntex_request(&reload_cookie_as_bearer, Bytes::new()).await.status(), 401);
 
   let reload_bad_ct =
     TestRequest::post().uri(HMR_RELOAD_ROUTE).header("host", "127.0.0.1:3000").header("authorization", format!("Bearer {token}")).header("content-type", "application/json").to_http_request();
@@ -392,9 +407,12 @@ async fn http_control_security_auth_client_js_reload_and_sse() {
   assert_eq!(parsed.results.len(), 1);
   assert!(matches!(parsed.results[0], ReloadEvent::Reloaded { .. }));
 
-  // 5. GET /hmr/events requires bearer or session cookie, and streams valid JSON SSE frames.
+  // 5. GET /hmr/events requires bearer or minted events cookie, rejects reload token as cookie, and streams valid JSON SSE frames.
   let sse_unauth = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").to_http_request();
   assert_eq!(ctrl.handle_ntex_request(&sse_unauth, Bytes::new()).await.status(), 401);
+
+  let sse_bearer_as_cookie = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", format!("{HMR_SESSION_COOKIE_NAME}={token}")).to_http_request();
+  assert_eq!(ctrl.handle_ntex_request(&sse_bearer_as_cookie, Bytes::new()).await.status(), 401);
 
   let sse_req = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", &cookie_hdr).to_http_request();
   let mut sse_resp = ctrl.handle_ntex_request(&sse_req, Bytes::new()).await;
@@ -495,19 +513,25 @@ async fn http_auth_headers_cookies_and_reload_status_codes() {
   hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
   mount_comp(&ctx, comp).await;
 
-  // 1. Empty token control rejects client.js and all auth attempts.
+  // 1. Empty token control rejects client.js, events, and reload (fail closed).
   let empty_ctrl = HmrHttpControl::with_token(hmr.clone(), "");
   let req_js = TestRequest::get().uri(HMR_CLIENT_ROUTE).header("host", "127.0.0.1:3000").to_http_request();
   assert_eq!(empty_ctrl.handle_ntex_request(&req_js, Bytes::new()).await.status(), 401);
+  let req_empty_events = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", format!("{HMR_SESSION_COOKIE_NAME}=")).to_http_request();
+  assert_eq!(empty_ctrl.handle_ntex_request(&req_empty_events, Bytes::new()).await.status(), 401);
   let req_empty_bearer = TestRequest::post().uri(HMR_RELOAD_ROUTE).header("host", "127.0.0.1:3000").header("authorization", "Bearer ").header("content-type", POSTCARD_CONTENT_TYPE).to_http_request();
   assert_eq!(empty_ctrl.handle_ntex_request(&req_empty_bearer, Bytes::new()).await.status(), 401);
 
   let ctrl = HmrHttpControl::with_token(hmr.clone(), "secret-token-123");
   let token = ctrl.auth_token();
+  let minted_resp = ctrl.handle_ntex_request(&req_js, Bytes::new()).await;
+  assert_eq!(minted_resp.status(), 200);
+  let minted_cookie_val = minted_resp.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().trim().strip_prefix(&format!("{HMR_SESSION_COOKIE_NAME}=")).unwrap().to_owned();
+  assert_ne!(minted_cookie_val, token);
 
-  // 2. Invalid Bearer tokens rejected; case-insensitive ` bearer  ` prefix accepted.
-  for bad_auth in ["Basic dXNlcjpwYXNz", "Bearer wrong-token", "Bearer", "Bearersecret-token-123"] {
-    let req = TestRequest::post().uri(HMR_RELOAD_ROUTE).header("host", "127.0.0.1:3000").header("authorization", bad_auth).header("content-type", POSTCARD_CONTENT_TYPE).to_http_request();
+  // 2. Invalid Bearer tokens (including replayed events cookie) rejected; case-insensitive ` bearer  ` prefix accepted.
+  for bad_auth in ["Basic dXNlcjpwYXNz".to_owned(), "Bearer wrong-token".to_owned(), "Bearer".to_owned(), "Bearersecret-token-123".to_owned(), format!("Bearer {minted_cookie_val}")] {
+    let req = TestRequest::post().uri(HMR_RELOAD_ROUTE).header("host", "127.0.0.1:3000").header("authorization", &bad_auth).header("content-type", POSTCARD_CONTENT_TYPE).to_http_request();
     assert_eq!(ctrl.handle_ntex_request(&req, Bytes::new()).await.status(), 401, "bad auth {bad_auth:?} must return 401");
   }
 
@@ -519,19 +543,22 @@ async fn http_auth_headers_cookies_and_reload_status_codes() {
     .to_http_request();
   assert_eq!(ctrl.handle_ntex_request(&req_ci_bearer, Bytes::new()).await.status(), 200);
 
-  // 3. Invalid cookies, quoted cookies, >4096 bytes, >64 pairs.
+  // 3. Invalid cookies (including reload token used as cookie), quoted cookies, >4096 bytes, >64 pairs.
   let req_bad_cookie = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", format!("{HMR_SESSION_COOKIE_NAME}=wrong")).to_http_request();
   assert_eq!(ctrl.handle_ntex_request(&req_bad_cookie, Bytes::new()).await.status(), 401);
 
-  let req_quoted_cookie = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", format!("{HMR_SESSION_COOKIE_NAME}=\"{token}\"")).to_http_request();
+  let req_reload_as_cookie = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", format!("{HMR_SESSION_COOKIE_NAME}={token}")).to_http_request();
+  assert_eq!(ctrl.handle_ntex_request(&req_reload_as_cookie, Bytes::new()).await.status(), 401);
+
+  let req_quoted_cookie = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", format!("{HMR_SESSION_COOKIE_NAME}=\"{minted_cookie_val}\"")).to_http_request();
   assert_eq!(ctrl.handle_ntex_request(&req_quoted_cookie, Bytes::new()).await.status(), 200);
 
-  let overlong_cookie = format!("pad={}; {HMR_SESSION_COOKIE_NAME}={token}", "a".repeat(4100));
+  let overlong_cookie = format!("pad={}; {HMR_SESSION_COOKIE_NAME}={minted_cookie_val}", "a".repeat(4100));
   let req_long_cookie = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", overlong_cookie).to_http_request();
   assert_eq!(ctrl.handle_ntex_request(&req_long_cookie, Bytes::new()).await.status(), 401);
 
   let mut many_pairs = (0..64).map(|i| format!("k{i}=v{i}")).collect::<Vec<_>>().join("; ");
-  many_pairs.push_str(&format!("; {HMR_SESSION_COOKIE_NAME}={token}"));
+  many_pairs.push_str(&format!("; {HMR_SESSION_COOKIE_NAME}={minted_cookie_val}"));
   let req_many_pairs = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", many_pairs).to_http_request();
   assert_eq!(ctrl.handle_ntex_request(&req_many_pairs, Bytes::new()).await.status(), 401);
 

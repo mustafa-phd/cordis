@@ -850,6 +850,8 @@ pub mod hmr {
       hmr: WasmHmr,
       auth_token: Arc<str>,
       auth_digest: Blake3Hash,
+      events_cookie_token: Arc<str>,
+      events_cookie_digest: Blake3Hash,
     }
 
     impl HmrHttpControl {
@@ -862,7 +864,15 @@ pub mod hmr {
       pub fn with_token(hmr: WasmHmr, token: impl Into<String>) -> Self {
         let token = token.into();
         let auth_digest = blake3_hash(token.as_bytes());
-        Self { hmr, auth_token: Arc::from(token), auth_digest }
+        let events_cookie_token = if token.is_empty() {
+          String::new()
+        } else {
+          let mut bytes = [0u8; 32];
+          getrandom::fill(&mut bytes).expect("OS CSPRNG failed");
+          encode_hex_lower(&bytes)
+        };
+        let events_cookie_digest = blake3_hash(events_cookie_token.as_bytes());
+        Self { hmr, auth_token: Arc::from(token), auth_digest, events_cookie_token: Arc::from(events_cookie_token), events_cookie_digest }
       }
 
       pub fn auth_token(&self) -> &str {
@@ -882,14 +892,14 @@ pub mod hmr {
         }
       }
 
-      fn verify(&self, tok: &str) -> bool {
-        !self.auth_token.is_empty() && !tok.is_empty() && self.auth_digest == blake3_hash(tok.as_bytes())
+      fn verify_digest(expected_non_empty: bool, expected: &Blake3Hash, tok: &str) -> bool {
+        expected_non_empty && !tok.is_empty() && *expected == blake3_hash(tok.as_bytes())
       }
 
       fn has_bearer(&self, req: &web::HttpRequest) -> bool {
         single_hdr(req, "authorization", 4096).is_some_and(|raw| {
           let s = raw.trim();
-          s.len() >= 7 && s.is_char_boundary(7) && s[..7].eq_ignore_ascii_case("bearer ") && self.verify(s[7..].trim_start())
+          s.len() >= 7 && s.is_char_boundary(7) && s[..7].eq_ignore_ascii_case("bearer ") && Self::verify_digest(!self.auth_token.is_empty(), &self.auth_digest, s[7..].trim_start())
         })
       }
 
@@ -907,15 +917,15 @@ pub mod hmr {
           }
           parse_cookie_header_into(raw, &mut cookies);
         }
-        cookies.get(HMR_SESSION_COOKIE_NAME).is_some_and(|tok| self.verify(tok))
+        cookies.get(HMR_SESSION_COOKIE_NAME).is_some_and(|tok| Self::verify_digest(!self.events_cookie_token.is_empty(), &self.events_cookie_digest, tok))
       }
 
       fn handle_client_js(&self, req: &web::HttpRequest, head: bool) -> web::HttpResponse {
-        if self.auth_token.is_empty() {
+        if self.auth_token.is_empty() || self.events_cookie_token.is_empty() {
           return web::HttpResponse::Unauthorized().body("unauthorized");
         }
         let opts = CookieOptions::new().with_path(HMR_EVENTS_ROUTE).with_same_site(SameSite::Strict);
-        let Ok(cookie) = format_set_cookie(HMR_SESSION_COOKIE_NAME, &self.auth_token, &opts) else {
+        let Ok(cookie) = format_set_cookie(HMR_SESSION_COOKIE_NAME, &self.events_cookie_token, &opts) else {
           return web::HttpResponse::InternalServerError().body("invalid cookie");
         };
         let mut r = if head { web::HttpResponse::NoContent() } else { web::HttpResponse::Ok() };
@@ -1074,7 +1084,7 @@ mod build_impl {
   //! Polyglot WASM plugin builder, source-watch filtering (`GlobMatcher` + `load_workspace_manifests`),
   //! atomic artifact staging, and `cordis dev` loop sharing `WatchDebouncer`.
 
-  use std::collections::{BTreeMap, HashSet, VecDeque};
+  use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
   use std::fmt;
   use std::path::{Path, PathBuf};
   use std::sync::Arc;
@@ -1097,7 +1107,7 @@ mod build_impl {
   use crate::cli::{BuildOptions, DevOptions};
   pub use crate::runtime::config::{BuildRunOptions, DEFAULT_IGNORED_WATCH_DIRS};
   use crate::runtime::config::{DEFAULT_WIT_WORLD, PluginBuildConfig, PluginPolicyError, PluginToolchain, extract_plugin_builds, validate_secret_key_permissions, validate_wit_world};
-  use crate::runtime::diagnostics::integrity::{load_secret_key, load_trust_store_from_paths};
+  use crate::runtime::diagnostics::integrity::{load_secret_key, load_trust_store_from_paths, resolve_wasm_signing_plugin_name};
   use crate::runtime::worker::debouncer::run_debounced_channel_loop;
   use crate::runtime::worker::{NativeRuntime, WatchDebouncer, build_logger};
 
@@ -1169,6 +1179,7 @@ mod build_impl {
   #[derive(Debug, Clone)]
   pub struct ResolvedPluginBuild {
     pub id: String,
+    pub explicit_id: Option<String>,
     pub source_dir: PathBuf,
     pub toolchain: PluginToolchain,
     pub sign_key_path: Option<PathBuf>,
@@ -1447,7 +1458,27 @@ mod build_impl {
     Ok(WatchFilter::Predicate(Arc::new(move |rel: &str, _| matches_source_watch_path_with_filters(rel, tc, &extra_ext, &extra_ignore, m.as_ref()))))
   }
 
-  fn collect_local_path_deps(parsed: &toml::Value, out: &mut Vec<(String, String)>) {
+  fn collect_override_path_deps(parsed: &toml::Value, out: &mut Vec<(String, String)>) {
+    let mut push = |t: &toml::Table, pfx: &str| {
+      for (n, v) in t {
+        if let Some(dp) = v.get("path").and_then(toml::Value::as_str) {
+          out.push((format!("{pfx} `{n}`"), dp.to_string()));
+        }
+      }
+    };
+    if let Some(patches) = parsed.get("patch").and_then(toml::Value::as_table) {
+      for (src, v) in patches {
+        if let Some(t) = v.as_table() {
+          push(t, &format!("patch.{src}"));
+        }
+      }
+    }
+    if let Some(t) = parsed.get("replace").and_then(toml::Value::as_table) {
+      push(t, "replace");
+    }
+  }
+
+  fn collect_local_path_deps(parsed: &toml::Value, include_workspace_deps: bool, out: &mut Vec<(String, String)>) {
     let mut push = |t: &toml::Table, pfx: &str| {
       for (n, v) in t {
         if let Some(dp) = v.get("path").and_then(toml::Value::as_str) {
@@ -1461,7 +1492,7 @@ mod build_impl {
         push(t, s);
       }
     }
-    if let Some(t) = tget(parsed, "workspace", "dependencies").and_then(toml::Value::as_table) {
+    if include_workspace_deps && let Some(t) = tget(parsed, "workspace", "dependencies").and_then(toml::Value::as_table) {
       push(t, "workspace.dependencies");
     }
     if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
@@ -1473,15 +1504,31 @@ mod build_impl {
         }
       }
     }
-    if let Some(patches) = parsed.get("patch").and_then(toml::Value::as_table) {
-      for (src, v) in patches {
-        if let Some(t) = v.as_table() {
-          push(t, &format!("patch.{src}"));
+    collect_override_path_deps(parsed, out);
+  }
+
+  fn collect_workspace_inherited_deps(parsed: &toml::Value, out: &mut Vec<(String, String)>) {
+    let mut push = |t: &toml::Table, pfx: &str| {
+      for (n, v) in t {
+        if v.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+          out.push((format!("{pfx} `{n}`"), n.clone()));
         }
       }
+    };
+    let secs = ["dependencies", "dev-dependencies", "build-dependencies"];
+    for s in secs {
+      if let Some(t) = parsed.get(s).and_then(toml::Value::as_table) {
+        push(t, s);
+      }
     }
-    if let Some(t) = parsed.get("replace").and_then(toml::Value::as_table) {
-      push(t, "replace");
+    if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
+      for (cfg, v) in targets {
+        for s in secs {
+          if let Some(t) = v.get(s).and_then(toml::Value::as_table) {
+            push(t, &format!("target.{cfg}.{s}"));
+          }
+        }
+      }
     }
   }
 
@@ -1567,7 +1614,7 @@ mod build_impl {
     Ok(dirs)
   }
 
-  fn find_enclosing_workspace_root(root: &Path, home: Option<&Path>, pol: &impl Fn(String) -> BuildError) -> Option<PathBuf> {
+  fn find_enclosing_workspace_root(root: &Path, home: Option<&Path>, pol: &impl Fn(String) -> BuildError) -> Option<(PathBuf, toml::Value)> {
     let root_manifest = canonicalize_under_canon_root(root, &root.join("Cargo.toml"), true).ok()?;
     let root_text = crate::cli::env::io::read_bounded_string_nofollow(&root_manifest, crate::cli::env::io::MAX_CONFIG_FILE_BYTES).ok()?;
     let root_parsed: toml::Value = toml::from_str(&root_text).ok()?;
@@ -1601,7 +1648,7 @@ mod build_impl {
         return None;
       };
       if member_dirs.iter().any(|md| canonicalize_under_canon_root(anc, md, true).ok().as_deref() == Some(root)) {
-        return Some(anc.to_path_buf());
+        return Some((anc.to_path_buf(), parsed));
       }
       return None;
     }
@@ -1659,7 +1706,7 @@ mod build_impl {
       check_no_cargo_config(anc, &format!("ancestor `{}`", anc.display()), &pol)?;
     }
     let enclosing_ws = find_enclosing_workspace_root(&root, home.as_deref(), &pol);
-    let confinement_root = enclosing_ws.as_deref().unwrap_or(&root);
+    let confinement_root = enclosing_ws.as_ref().map_or(root.as_path(), |(p, _)| p.as_path());
     let scope_label = if enclosing_ws.is_some() { "workspace root" } else { "plugin root" };
     let inside = |base: &Path, t: &Path, lbl: &str, root_lbl: &str| -> Result<PathBuf> {
       canonicalize_under_canon_root(base, t, true).map_err(|e| match e {
@@ -1669,6 +1716,22 @@ mod build_impl {
     };
     let mut allowed_sdk_ws: Option<PathBuf> = None;
     let (mut visited, mut queue) = (HashSet::new(), VecDeque::from([root.clone()]));
+    let mut ws_path_deps: HashMap<String, String> = HashMap::new();
+    if let Some((ref ws_root, ref ws_parsed)) = enclosing_ws {
+      let mut ws_overrides = Vec::new();
+      collect_override_path_deps(ws_parsed, &mut ws_overrides);
+      for (dlbl, dp) in ws_overrides {
+        let c = inside(confinement_root, &ws_root.join(&dp), &format!("workspace {dlbl}"), scope_label)?;
+        queue.push_back(c);
+      }
+      if let Some(t) = tget(ws_parsed, "workspace", "dependencies").and_then(toml::Value::as_table) {
+        for (n, v) in t {
+          if let Some(dp) = v.get("path").and_then(toml::Value::as_str) {
+            ws_path_deps.insert(n.clone(), dp.to_string());
+          }
+        }
+      }
+    }
     while let Some(cdir) = queue.pop_front() {
       if !visited.insert(cdir.clone()) {
         continue;
@@ -1709,7 +1772,9 @@ mod build_impl {
       if tget(&parsed, "lib", "proc-macro").and_then(toml::Value::as_bool) == Some(true) || tget(&parsed, "lib", "proc_macro").and_then(toml::Value::as_bool) == Some(true) {
         return Err(pol(format!("proc-macro crates are forbidden in {lbl}")));
       }
-      if let Some(members) = tget(&parsed, "workspace", "members").and_then(toml::Value::as_array) {
+      if cdir == root
+        && let Some(members) = tget(&parsed, "workspace", "members").and_then(toml::Value::as_array)
+      {
         let pats: Vec<String> = members
           .iter()
           .map(|v| {
@@ -1727,7 +1792,7 @@ mod build_impl {
         }
       }
       let mut deps = Vec::new();
-      collect_local_path_deps(&parsed, &mut deps);
+      collect_local_path_deps(&parsed, cdir == root, &mut deps);
       for (dlbl, dp) in deps {
         let dep_joined = cdir.join(&dp);
         let c = match canonicalize_under_canon_root(&active_confinement, &dep_joined, true) {
@@ -1746,6 +1811,18 @@ mod build_impl {
         };
         if !visited.contains(&c) {
           queue.push_back(c);
+        }
+      }
+      if active_confinement == confinement_root && !ws_path_deps.is_empty() {
+        let mut ws_inherited = Vec::new();
+        collect_workspace_inherited_deps(&parsed, &mut ws_inherited);
+        for (dlbl, dep_key) in ws_inherited {
+          if let Some(dp) = ws_path_deps.get(&dep_key) {
+            let c = inside(confinement_root, &confinement_root.join(dp), &format!("{dlbl} (workspace.dependencies)"), scope_label)?;
+            if !visited.contains(&c) {
+              queue.push_back(c);
+            }
+          }
         }
       }
     }
@@ -1815,8 +1892,10 @@ mod build_impl {
           };
           (tc, vec![c.build.clone()], false, false)
         };
+        let explicit_id = c.id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         Ok(ResolvedPluginBuild {
-          id: c.id.clone().unwrap_or_else(|| format!("plugin-{i}")),
+          id: explicit_id.clone().unwrap_or_else(|| format!("plugin-{i}")),
+          explicit_id,
           source_dir,
           toolchain: tc,
           sign_key_path: c.sign_key.as_deref().or(opts.sign_key.as_deref()).map(join),
@@ -1990,7 +2069,8 @@ mod build_impl {
       (None, k) => k,
     };
     let signed = if let Some(key) = sk {
-      atomic_write_wasm_signature(&spec.output_path, &WasmSignatureEnvelope::sign(&key, &bytes, Some(spec.id.clone())).map_err(bmsg)?)?;
+      let plugin_name = resolve_wasm_signing_plugin_name(&spec.output_path, None, spec.explicit_id.as_deref()).unwrap_or_else(|| "wasm-plugin".to_owned());
+      atomic_write_wasm_signature(&spec.output_path, &WasmSignatureEnvelope::sign(&key, &bytes, Some(plugin_name)).map_err(bmsg)?)?;
       true
     } else {
       false

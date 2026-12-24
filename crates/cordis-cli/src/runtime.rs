@@ -3031,7 +3031,17 @@ pub mod include {
             if let Some(prev) = old {
               let _ = prev.dispose().await;
             }
-            lock(&u_st).2 = start_inner(&iso, &next, &u_env).await?;
+            if lock(&u_st).3 {
+              return Ok(());
+            }
+            let spawned = start_inner(&iso, &next, &u_env).await?;
+            let to_dispose = {
+              let mut st = lock(&u_st);
+              if st.3 { spawned } else { std::mem::replace(&mut st.2, spawned) }
+            };
+            if let Some(f) = to_dispose {
+              let _ = f.dispose().await;
+            }
             Ok(())
           })
         })?;
@@ -3917,7 +3927,9 @@ pub mod include {
 
       fn resolve_decl_wasm_manifest_with_sidecar(decl: &ConfigValue, sidecar: Option<(PathBuf, WasmPluginManifest)>) -> Result<WasmPluginManifest, CoreError> {
         let spec = decl_name(decl);
-        let logical = decl.spec_id().filter(|s| !s.trim().is_empty()).unwrap_or(&spec).to_owned();
+        let logical = decl.spec_id().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| {
+          if is_wasm_path(&spec) { Path::new(&spec).file_stem().and_then(|s| s.to_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&spec).to_owned() } else { spec.clone() }
+        });
         let (mut m, signed, sc_path) = match sidecar {
           Some((p, m)) => {
             let s = m.signature.is_some();
@@ -5507,20 +5519,22 @@ pub mod diagnostics {
         Ok(KeygenOutput { secret_key_path: sk_p, public_key_path: pk_p, key_id })
       }
 
+      pub(crate) fn resolve_wasm_signing_plugin_name(wasm_path: &Path, cli_plugin_name: Option<&str>, explicit_id: Option<&str>) -> Option<String> {
+        cli_plugin_name
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(String::from)
+          .or_else(|| find_wasm_sidecar_manifest(wasm_path).and_then(|m| load_wasm_manifest_file(&m).ok()).map(|m| m.name.trim().to_owned()).filter(|s| !s.is_empty()))
+          .or_else(|| explicit_id.map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+          .or_else(|| wasm_path.file_stem().and_then(|s| s.to_str()).map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+      }
+
       pub fn run_sign_wasm(o: &SignWasmOptions) -> Result<SignWasmOutput, String> {
         let wp = PathBuf::from(&o.wasm_path);
         let sk_path = Path::new(&o.secret_key_path);
         validate_secret_key_permissions(sk_path)?;
         let (bytes, sk) = (read_valid_wasm(&wp)?, load_secret_key(sk_path)?);
-        let plugin_name = o
-          .plugin_name
-          .as_deref()
-          .map(str::trim)
-          .filter(|s| !s.is_empty())
-          .map(String::from)
-          .or_else(|| find_wasm_sidecar_manifest(&wp).and_then(|m| load_wasm_manifest_file(&m).ok()).map(|m| m.name))
-          .or_else(|| wp.file_stem().and_then(|s| s.to_str()).map(String::from))
-          .ok_or_else(|| "unable to determine plugin name (pass --plugin-name)".to_string())?;
+        let plugin_name = resolve_wasm_signing_plugin_name(&wp, o.plugin_name.as_deref(), None).ok_or_else(|| "unable to determine plugin name (pass --plugin-name)".to_string())?;
         let env = WasmSignatureEnvelope::sign(&sk, &bytes, Some(plugin_name.clone())).map_err(|e| em("sign failed", e))?;
         let sp = o.out_path.as_ref().map_or_else(|| WasmSignatureEnvelope::sidecar_path_for(&wp), PathBuf::from);
         write_file_atomic(&sp, &env.to_postcard().map_err(|e| e.to_string())?, "signature")?;

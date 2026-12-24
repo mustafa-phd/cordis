@@ -285,7 +285,7 @@ mod net {
                   }
                   res.status(resp.status);
                   for (k, v) in resp.headers {
-                    res.set_header(k, v);
+                    res.append_header(k, v);
                   }
                   if resp.eof {
                     res.bytes(resp.initial_chunk);
@@ -301,7 +301,7 @@ mod net {
                 Ok(resp) => {
                   res.status(resp.status);
                   for (k, v) in resp.headers {
-                    res.set_header(k, v);
+                    res.append_header(k, v);
                   }
                   res.bytes(resp.body);
                   Ok(None)

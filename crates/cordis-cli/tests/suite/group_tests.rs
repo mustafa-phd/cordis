@@ -274,3 +274,132 @@ async fn group_concurrent_dispose_during_unlocked_spawn_disposes_late_fibers() {
   assert_eq!(fiber.snapshot(), FiberSnapshot::Disposed, "late-arriving spawned fiber must be disposed instead of leaked");
   assert_eq!(disposed_count.load(Ordering::SeqCst), setup_count.load(Ordering::SeqCst), "every setup that ran must have executed its disposer");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_decl_fiber_disposal_during_teardown_and_startup_leaks_zero_children() {
+  use cordis_core::FiberSnapshot;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use tokio::sync::Notify;
+
+  // Case 1: Controller is disposed while on_update awaits prev.dispose().
+  {
+    let ctx = Context::new();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let disposals = Arc::new(AtomicUsize::new(0));
+    let entered_teardown = Arc::new(Notify::new());
+    let release_teardown = Arc::new(Notify::new());
+
+    let (starts_c, disposals_c, entered_c, release_c) = (Arc::clone(&starts), Arc::clone(&disposals), Arc::clone(&entered_teardown), Arc::clone(&release_teardown));
+    let map = ComponentMap::new();
+    map.register(
+      "gated-teardown",
+      Component::with_config_async::<ConfigValue, _>(move |_ctx, _cfg| {
+        let starts = Arc::clone(&starts_c);
+        let disposals = Arc::clone(&disposals_c);
+        let entered = Arc::clone(&entered_c);
+        let release = Arc::clone(&release_c);
+        Box::pin(async move {
+          let n = starts.fetch_add(1, Ordering::SeqCst);
+          Ok(EffectOutput::async_disposer(move || {
+            Box::pin(async move {
+              if n == 0 {
+                entered.notify_one();
+                release.notified().await;
+              }
+              disposals.fetch_add(1, Ordering::SeqCst);
+              Ok(())
+            })
+          }))
+        })
+      }),
+    );
+
+    let spawner = build_spec_spawner(map);
+    let decl_v1 = obj([("id", ConfigValue::String("svc".into())), ("name", ConfigValue::String("gated-teardown".into())), ("config", obj([("v", ConfigValue::Int(1))]))]);
+    let decl_v2 = obj([("id", ConfigValue::String("svc".into())), ("name", ConfigValue::String("gated-teardown".into())), ("config", obj([("v", ConfigValue::Int(2))]))]);
+
+    let controller = spawner(&ctx, decl_v1).expect("spawn controller");
+    controller.await_active().await.expect("controller active");
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+    let ctrl_update = controller.clone();
+    let update_task = tokio::spawn(async move { ctrl_update.update(Arc::new(decl_v2)).await });
+    entered_teardown.notified().await;
+
+    // Dispose controller while on_update is blocked in prev.dispose().await.
+    let ctrl_dispose = controller.clone();
+    let dispose_task = tokio::spawn(async move { ctrl_dispose.dispose().await });
+    tokio::task::yield_now().await;
+    release_teardown.notify_one();
+
+    let _ = update_task.await.expect("update task join");
+    dispose_task.await.expect("dispose task join").expect("controller dispose");
+    ctx.flush().await;
+
+    assert_eq!(controller.snapshot(), FiberSnapshot::Disposed);
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "disposal during prev.dispose().await must prevent starting v2");
+    assert_eq!(disposals.load(Ordering::SeqCst), 1, "initial child must be disposed exactly once");
+  }
+
+  // Case 2: Controller is disposed while on_update awaits start_inner() for v2.
+  {
+    let ctx = Context::new();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let disposals = Arc::new(AtomicUsize::new(0));
+    let entered_v2_start = Arc::new(Notify::new());
+    let release_v2_start = Arc::new(Notify::new());
+
+    let (starts_c, disposals_c, entered_c, release_c) = (Arc::clone(&starts), Arc::clone(&disposals), Arc::clone(&entered_v2_start), Arc::clone(&release_v2_start));
+    let map = ComponentMap::new();
+    map.register(
+      "gated-startup",
+      Component::with_config_async::<ConfigValue, _>(move |_ctx, cfg| {
+        let v = match cfg.get("v") {
+          Some(ConfigValue::Int(n)) => *n,
+          _ => 0,
+        };
+        let starts = Arc::clone(&starts_c);
+        let disposals = Arc::clone(&disposals_c);
+        let entered = Arc::clone(&entered_c);
+        let release = Arc::clone(&release_c);
+        Box::pin(async move {
+          if v == 2 {
+            entered.notify_one();
+            release.notified().await;
+          }
+          starts.fetch_add(1, Ordering::SeqCst);
+          Ok(EffectOutput::sync(move || {
+            disposals.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }))
+        })
+      }),
+    );
+
+    let spawner = build_spec_spawner(map);
+    let decl_v1 = obj([("id", ConfigValue::String("svc".into())), ("name", ConfigValue::String("gated-startup".into())), ("config", obj([("v", ConfigValue::Int(1))]))]);
+    let decl_v2 = obj([("id", ConfigValue::String("svc".into())), ("name", ConfigValue::String("gated-startup".into())), ("config", obj([("v", ConfigValue::Int(2))]))]);
+
+    let controller = spawner(&ctx, decl_v1).expect("spawn controller");
+    controller.await_active().await.expect("controller active");
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+    let ctrl_update = controller.clone();
+    let update_task = tokio::spawn(async move { ctrl_update.update(Arc::new(decl_v2)).await });
+    entered_v2_start.notified().await;
+
+    // Dispose controller concurrently while v2 is still starting inside start_inner().await.
+    let ctrl_dispose = controller.clone();
+    let dispose_task = tokio::spawn(async move { ctrl_dispose.dispose().await });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    release_v2_start.notify_one();
+
+    let _ = update_task.await.expect("update task join");
+    dispose_task.await.expect("dispose task join").expect("controller dispose");
+    ctx.flush().await;
+
+    assert_eq!(controller.snapshot(), FiberSnapshot::Disposed);
+    assert_eq!(disposals.load(Ordering::SeqCst), starts.load(Ordering::SeqCst), "every started child fiber (including late v2) must be disposed instead of leaked");
+    assert!(starts.load(Ordering::SeqCst) >= 1);
+  }
+}
