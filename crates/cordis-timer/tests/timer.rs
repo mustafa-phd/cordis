@@ -903,4 +903,314 @@ mod runtime_tests {
     assert_eq!(timer.active_count(), 0);
     assert!(timer.jobs().is_empty());
   }
+
+  #[tokio::test(start_paused = true)]
+  async fn cron_in_multi_minute_and_multi_hour_virtual_clock_jumps() {
+    let root = Context::new();
+    let timer = TimerService;
+
+    // 1. Multi-minute cron (every 15 minutes = 900,000 ms): verify boundary precision, cursor advancement, and multi-tick jump.
+    const FIFTEEN_MIN_MS: i64 = 15 * 60 * 1000;
+    let (min_tx, mut min_rx) = mpsc::unbounded_channel();
+    let h_min = timer.cron_in(&root, CronSchedule::parse("0 */15 * * * *").unwrap(), move || {
+      let tx = min_tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    });
+    assert_eq!(h_min.kind(), Some(TimerKind::Cron));
+    assert_eq!(h_min.runs(), 0);
+    assert_eq!(h_min.previous_run(), None);
+
+    let first_min = h_min.next_run().expect("15m cron must report next_run");
+    assert_eq!(h_min.next_runs(3), vec![first_min, first_min + FIFTEEN_MIN_MS, first_min + 2 * FIFTEEN_MIN_MS]);
+
+    let delta_ms = (first_min - cordis_core::now_epoch_ms() as i64).max(1) as u64;
+    if delta_ms > 5 {
+      tokio::time::advance(Duration::from_millis(delta_ms - 5)).await;
+      assert!(min_rx.try_recv().is_err());
+      assert_eq!(h_min.runs(), 0);
+    }
+    tokio::time::advance(Duration::from_millis(delta_ms.min(5))).await;
+    recv_tick(&mut min_rx, "15m cron tick 1").await;
+    assert!(min_rx.try_recv().is_err());
+    assert_eq!(h_min.runs(), 1);
+    assert!(h_min.previous_run().is_some());
+    assert_eq!(h_min.next_run(), Some(first_min + FIFTEEN_MIN_MS));
+
+    // Step across 2nd and 3rd 15-minute boundaries, checking no premature or spurious ticks.
+    for tick in 2..=3u64 {
+      let rem_ms = (h_min.next_run().unwrap() - h_min.previous_run().unwrap()).max(1) as u64;
+      tokio::time::advance(Duration::from_millis(rem_ms.saturating_sub(5))).await;
+      assert!(min_rx.try_recv().is_err());
+      assert_eq!(h_min.runs(), tick - 1);
+      tokio::time::advance(Duration::from_millis(5)).await;
+      recv_tick(&mut min_rx, "15m cron boundary tick").await;
+      assert!(min_rx.try_recv().is_err());
+      assert_eq!(h_min.runs(), tick);
+      assert_eq!(h_min.next_run(), Some(first_min + tick as i64 * FIFTEEN_MIN_MS));
+    }
+
+    // Single 30-minute overshoot jump fires once without bursting and advances cursor strictly past now to +45m.
+    tokio::time::advance(Duration::from_secs(30 * 60)).await;
+    recv_tick(&mut min_rx, "15m cron overshoot tick 4").await;
+    assert!(min_rx.try_recv().is_err());
+    assert_eq!(h_min.runs(), 4);
+    assert_eq!(h_min.next_run(), Some(first_min + 5 * FIFTEEN_MIN_MS));
+
+    // Next 15-minute tick after overshoot resumes normally with zero missed/spurious ticks.
+    tokio::time::advance(Duration::from_millis(FIFTEEN_MIN_MS as u64)).await;
+    recv_tick(&mut min_rx, "15m cron post-overshoot tick 5").await;
+    assert!(min_rx.try_recv().is_err());
+    assert_eq!(h_min.runs(), 5);
+    assert_eq!(h_min.next_run(), Some(first_min + 6 * FIFTEEN_MIN_MS));
+    h_min.cancel();
+
+    // 2. Multi-hour cron (every 2 hours = 7,200,000 ms): verify multi-hour virtual-clock jumps & cursor advancement.
+    const TWO_HOUR_MS: i64 = 2 * 3600 * 1000;
+    let (hr_tx, mut hr_rx) = mpsc::unbounded_channel();
+    let h_hr = timer.cron_in(&root, CronSchedule::parse("0 0 */2 * * *").unwrap(), move || {
+      let tx = hr_tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    });
+    let first_hr = h_hr.next_run().expect("2h cron must report next_run");
+    assert_eq!(h_hr.next_runs(3), vec![first_hr, first_hr + TWO_HOUR_MS, first_hr + 2 * TWO_HOUR_MS]);
+
+    // Advance to first 2-hour boundary relative to virtual clock at h_min's 5th tick.
+    let hr_delta = (first_hr - h_min.previous_run().unwrap()).max(1) as u64;
+    if hr_delta > 5 {
+      tokio::time::advance(Duration::from_millis(hr_delta - 5)).await;
+      assert!(hr_rx.try_recv().is_err());
+      assert_eq!(h_hr.runs(), 0);
+    }
+    tokio::time::advance(Duration::from_millis(hr_delta.min(5))).await;
+    recv_tick(&mut hr_rx, "2h cron tick 1").await;
+    assert!(hr_rx.try_recv().is_err());
+    assert_eq!(h_hr.runs(), 1);
+    assert_eq!(h_hr.next_run(), Some(first_hr + TWO_HOUR_MS));
+
+    for tick in 2..=3u64 {
+      let rem_ms = (h_hr.next_run().unwrap() - h_hr.previous_run().unwrap()).max(1) as u64;
+      tokio::time::advance(Duration::from_millis(rem_ms.saturating_sub(5))).await;
+      assert!(hr_rx.try_recv().is_err());
+      assert_eq!(h_hr.runs(), tick - 1);
+      tokio::time::advance(Duration::from_millis(5)).await;
+      recv_tick(&mut hr_rx, "2h cron boundary tick").await;
+      assert!(hr_rx.try_recv().is_err());
+      assert_eq!(h_hr.runs(), tick);
+      assert_eq!(h_hr.next_run(), Some(first_hr + tick as i64 * TWO_HOUR_MS));
+    }
+
+    h_hr.cancel();
+    assert_eq!(timer.active_count(), 0);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn cron_in_disposed_context_early_return_and_immediate_cancellation() {
+    let root = Context::new();
+    let timer = TimerService;
+
+    // 1. Scheduling cron_in on an already-disposed child Context returns an inactive cancelled handle immediately.
+    let disposed_slot = Arc::new(Mutex::new(None::<Context>));
+    let slot = Arc::clone(&disposed_slot);
+    let dead_child = root
+      .inject(cordis_core::Inject::default(), move |ctx| {
+        *slot.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .unwrap();
+    dead_child.await_active().await.unwrap();
+    let dead_ctx = disposed_slot.lock().unwrap().clone().unwrap();
+    dead_child.dispose().await.unwrap();
+
+    let dead_fired = Arc::new(AtomicUsize::new(0));
+    let df = Arc::clone(&dead_fired);
+    let h_dead = timer.cron_in(&dead_ctx, CronSchedule::parse("* * * * * *").unwrap(), move || {
+      let df = Arc::clone(&df);
+      async move {
+        df.fetch_add(1, Ordering::SeqCst);
+      }
+    });
+    assert_eq!(h_dead.id(), 0);
+    assert_eq!(h_dead.kind(), None);
+    assert!(h_dead.is_cancelled() && !h_dead.is_active());
+    assert_eq!(h_dead.next_run(), None);
+    assert!(h_dead.next_runs(3).is_empty());
+    assert_eq!(timer.active_count(), 0);
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(dead_fired.load(Ordering::SeqCst), 0);
+
+    // 2. Disposing a live Context cancels its scheduled cron jobs immediately without firing again,
+    //    while a cron job on the live root Context continues firing normally.
+    let live_slot = Arc::new(Mutex::new(None::<Context>));
+    let lslot = Arc::clone(&live_slot);
+    let child = root
+      .inject(cordis_core::Inject::default(), move |ctx| {
+        *lslot.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .unwrap();
+    child.await_active().await.unwrap();
+    let child_ctx = live_slot.lock().unwrap().clone().unwrap();
+
+    let (child_tx, mut child_rx) = mpsc::unbounded_channel();
+    let (pending_tx, mut pending_rx) = mpsc::unbounded_channel();
+    let (root_tx, mut root_rx) = mpsc::unbounded_channel();
+
+    let h_child_active = timer.cron_in(&child_ctx, CronSchedule::parse("* * * * * *").unwrap(), move || {
+      let tx = child_tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    });
+    let h_root = timer.cron_in(&root, CronSchedule::parse("* * * * * *").unwrap(), move || {
+      let tx = root_tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    });
+
+    // Let the 1-second crons fire once, then register a pending child cron before disposing child_ctx.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    recv_tick(&mut child_rx, "child cron initial tick").await;
+    recv_tick(&mut root_rx, "root cron initial tick").await;
+    let h_child_pending = timer.cron_in(&child_ctx, CronSchedule::parse("0 */5 * * * *").unwrap(), move || {
+      let tx = pending_tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    });
+    assert_eq!(h_child_active.runs(), 1);
+    assert_eq!(h_child_pending.runs(), 0);
+
+    child.dispose().await.unwrap();
+    assert!(h_child_active.is_cancelled() && !h_child_active.is_active());
+    assert!(h_child_pending.is_cancelled() && !h_child_pending.is_active());
+    assert_eq!(h_child_active.next_run(), None);
+    assert_eq!(h_child_pending.next_run(), None);
+    assert!(timer.jobs_in(&child_ctx).is_empty());
+    assert!(timer.job(h_child_active.id()).is_none());
+    assert!(timer.job(h_child_pending.id()).is_none());
+    assert!(h_root.is_active());
+
+    // Advance 10 minutes: disposed child crons must never fire again; root cron keeps firing.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    recv_tick(&mut root_rx, "root cron tick after child disposal").await;
+    tokio::time::advance(Duration::from_secs(10 * 60)).await;
+    assert!(child_rx.try_recv().is_err());
+    assert!(pending_rx.try_recv().is_err());
+    assert_eq!(h_child_active.runs(), 1);
+    assert_eq!(h_child_pending.runs(), 0);
+    assert!(h_root.runs() >= 2);
+
+    h_root.cancel();
+    root.fiber().dispose().await.unwrap();
+    assert_eq!(timer.active_count(), 0);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn cron_in_panic_isolation_reports_errors_and_keeps_scheduler_healthy() {
+    let root = Context::new();
+    let timer = TimerService;
+
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (err_tx, mut err_rx) = mpsc::unbounded_channel();
+    let ec = Arc::clone(&errors);
+    let _sub = root
+      .on_error(move |rep| {
+        let msg = rep.error.to_string();
+        ec.lock().unwrap().push(msg.clone());
+        let _ = err_tx.send(msg);
+        Ok(())
+      })
+      .unwrap();
+
+    // 1. cron_in (every minute) survives sync and async panics, reports them to Context::report_error, and keeps firing.
+    const ONE_MIN_MS: i64 = 60_000;
+    let (cron_ok_tx, mut cron_ok_rx) = mpsc::unbounded_channel();
+    let cron_calls = Arc::new(AtomicUsize::new(0));
+    let cc = Arc::clone(&cron_calls);
+    let h_cron = timer.cron_in(&root, CronSchedule::parse("0 * * * * *").unwrap(), move || {
+      let n = cc.fetch_add(1, Ordering::SeqCst);
+      if n == 0 {
+        panic!("cron sync boom");
+      }
+      let tx = cron_ok_tx.clone();
+      async move {
+        if n == 1 {
+          panic!("cron async boom");
+        }
+        let _ = tx.send(n);
+      }
+    });
+
+    // Tick 1: sync panic inside cron_in callback closure.
+    let first_cron = h_cron.next_run().expect("cron next_run");
+    let first_delta = (first_cron - cordis_core::now_epoch_ms() as i64).max(1) as u64;
+    tokio::time::advance(Duration::from_millis(first_delta)).await;
+    let err_cron_sync = recv_tick(&mut err_rx, "cron_in sync panic report").await;
+    assert!(err_cron_sync.contains("timer cron panicked: cron sync boom"), "unexpected error: {err_cron_sync}");
+    tokio::task::yield_now().await;
+    assert!(h_cron.is_active() && !h_cron.is_cancelled());
+    assert_eq!(h_cron.next_run(), Some(first_cron + ONE_MIN_MS));
+
+    // 2. While cron_in is scheduled 60s out, concurrent panicking after_in & every_in run on the same scheduler.
+    let h_after_panic = timer.after_in(&root, Duration::from_millis(50), async {
+      panic!("after concurrent boom");
+    });
+    let every_calls = Arc::new(AtomicUsize::new(0));
+    let evc = Arc::clone(&every_calls);
+    let (every_ok_tx, mut every_ok_rx) = mpsc::unbounded_channel();
+    let h_every_panic = timer.every_in(&root, Duration::from_millis(100), move || {
+      let n = evc.fetch_add(1, Ordering::SeqCst);
+      let tx = every_ok_tx.clone();
+      async move {
+        if n == 0 {
+          panic!("every concurrent boom");
+        }
+        let _ = tx.send(n);
+      }
+    });
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let err_after = recv_tick(&mut err_rx, "after_in panic report").await;
+    assert!(err_after.contains("timer after panicked: after concurrent boom"), "unexpected error: {err_after}");
+    assert!(h_after_panic.is_cancelled() && !h_after_panic.is_active());
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let err_every = recv_tick(&mut err_rx, "every_in panic report").await;
+    assert!(err_every.contains("timer every panicked: every concurrent boom"), "unexpected error: {err_every}");
+    assert!(h_every_panic.is_active());
+
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert_eq!(recv_tick(&mut every_ok_rx, "every_in recovery tick").await, 1);
+    h_every_panic.cancel();
+
+    // Tick 2: async panic inside cron_in future; scheduler must keep cron_in alive and advance cursor.
+    tokio::time::advance(Duration::from_millis((ONE_MIN_MS - 200) as u64)).await;
+    let err_cron_async = recv_tick(&mut err_rx, "cron_in async panic report").await;
+    assert!(err_cron_async.contains("timer cron panicked: cron async boom"), "unexpected error: {err_cron_async}");
+    tokio::task::yield_now().await;
+    assert!(h_cron.is_active() && !h_cron.is_cancelled());
+    assert_eq!(h_cron.next_run(), Some(first_cron + 2 * ONE_MIN_MS));
+
+    // Ticks 3 & 4: healthy subsequent cron ticks succeed cleanly.
+    tokio::time::advance(Duration::from_millis(ONE_MIN_MS as u64)).await;
+    assert_eq!(recv_tick(&mut cron_ok_rx, "cron_in healthy tick 3").await, 2);
+    assert_eq!(h_cron.next_run(), Some(first_cron + 3 * ONE_MIN_MS));
+
+    tokio::time::advance(Duration::from_millis(ONE_MIN_MS as u64)).await;
+    assert_eq!(recv_tick(&mut cron_ok_rx, "cron_in healthy tick 4").await, 3);
+    assert_eq!(h_cron.runs(), 4);
+    assert_eq!(cron_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(errors.lock().unwrap().len(), 4);
+
+    h_cron.cancel();
+    root.fiber().dispose().await.unwrap();
+    assert_eq!(timer.active_count(), 0);
+  }
 }
