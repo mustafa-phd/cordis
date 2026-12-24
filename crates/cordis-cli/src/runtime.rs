@@ -893,7 +893,6 @@ pub mod include {
   use cordis_core::{AggregateError, Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, Inject, RealmId, Service};
   use cordis_fs::{Fs, FsError, FsErrorCode, PathInput, WatchFilter, WatchOptions, Watcher};
   use cordis_integrity::{Blake3Hash, IntegrityError, IntegrityLedger, blake3_hash};
-  use cordis_spec::value::deep_equal;
   #[cfg(all(feature = "template", not(target_arch = "wasm32")))]
   use cordis_template::TEMPLATE_SERVICE_NAME;
   use futures_util::future::join_all;
@@ -943,12 +942,6 @@ pub mod include {
     pub struct DiagnosticWarning { format: String, args: Vec<String> }
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct HostError { code: String, message: String, location: Option<SourceLocation> }
-    /// One plugin instance in a declarative plan; config is encoded as binary `postcard` bytes.
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct PlanEntry { id: String, plugin: String, config: Vec<u8>, realms: Vec<(String, String)> }
-    /// Outcome of one [`DeclarativeLoader::apply`] reconciliation pass, keyed by entry ID.
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub struct LoaderReport { started: Vec<String>, updated: Vec<String>, stopped: Vec<String>, unchanged: Vec<String>, failed: Vec<(String, String)> }
   }
   impl DiagnosticWarning {
     pub fn new(format: impl Into<String>, args: Vec<String>) -> Self {
@@ -1036,116 +1029,6 @@ pub mod include {
   impl_from_err!(LoadReconcileError; Vec<YamlError> => Yaml, HostError => Host);
   impl_from_err!(IncludeError; FsError => Fs, LoadReconcileError => LoadReconcile, HostError => Host, CoreError => Core, AggregateError => Aggregate, IntegrityError => Integrity);
 
-  // ── Postcard-first declarative loader (modeled on rusts/20.html) ────────────
-
-  impl PlanEntry {
-    pub fn from_config(id: impl Into<String>, plugin: impl Into<String>, config: &ConfigValue) -> Result<Self, postcard::Error> {
-      Ok(Self { id: id.into(), plugin: plugin.into(), config: postcard::to_allocvec(config)?, realms: Vec::new() })
-    }
-    pub fn in_realm(mut self, service: impl Into<String>, realm: impl Into<String>) -> Self {
-      self.realms.push((service.into(), realm.into()));
-      self
-    }
-  }
-  /// Encodes a declarative plan into binary `postcard` bytes.
-  pub fn encode_plan(plan: &[PlanEntry]) -> Result<Vec<u8>, postcard::Error> {
-    postcard::to_allocvec(plan)
-  }
-  /// Decodes a declarative plan written by [`encode_plan`].
-  pub fn decode_plan(bytes: &[u8]) -> Result<Vec<PlanEntry>, postcard::Error> {
-    postcard::from_bytes(bytes)
-  }
-
-  struct RunningEntry {
-    entry: PlanEntry,
-    fiber: Fiber,
-  }
-
-  /// Compact `postcard`-first declarative loader reconciling running fibers by entry ID via a `HashMap`.
-  #[derive(Clone)]
-  pub struct DeclarativeLoader {
-    ctx: Context,
-    components: ComponentMap,
-    instances: Arc<Mutex<HashMap<String, RunningEntry>>>,
-    global_realms: GlobalRealmMap,
-  }
-
-  impl DeclarativeLoader {
-    pub fn new(ctx: Context, components: ComponentMap) -> Self {
-      Self { ctx, components, instances: Arc::new(Mutex::new(HashMap::new())), global_realms: Arc::new(Mutex::new(HashMap::new())) }
-    }
-
-    pub fn fiber(&self, id: &str) -> Option<Fiber> {
-      lock(&self.instances).get(id).map(|r| r.fiber.clone())
-    }
-
-    pub async fn apply(&self, plan: Vec<PlanEntry>) -> LoaderReport {
-      let mut report = LoaderReport::default();
-      let wanted: HashSet<&str> = plan.iter().map(|e| e.id.as_str()).collect();
-      let removed: Vec<(String, Fiber)> = {
-        let mut st = lock(&self.instances);
-        let gone: Vec<String> = st.keys().filter(|id| !wanted.contains(id.as_str())).cloned().collect();
-        gone.into_iter().filter_map(|id| st.remove(&id).map(|r| (id, r.fiber))).collect()
-      };
-      for (id, fiber) in removed {
-        let _ = fiber.dispose().await;
-        report.stopped.push(id);
-      }
-      let mut seen = HashSet::with_capacity(plan.len());
-      for entry in plan {
-        if !seen.insert(entry.id.clone()) {
-          report.failed.push((entry.id, "duplicate entry id in plan".to_owned()));
-          continue;
-        }
-        let prev = lock(&self.instances).remove(&entry.id);
-        if let Some(mut running) = prev {
-          if running.entry == entry {
-            lock(&self.instances).insert(entry.id.clone(), running);
-            report.unchanged.push(entry.id);
-            continue;
-          }
-          if running.entry.plugin == entry.plugin && running.entry.realms == entry.realms {
-            let id = entry.id.clone();
-            match postcard::from_bytes::<ConfigValue>(&entry.config) {
-              Ok(cfg) => match running.fiber.update(Arc::new(cfg)).await {
-                Ok(()) => {
-                  running.entry = entry;
-                  report.updated.push(id.clone());
-                }
-                Err(e) => report.failed.push((id.clone(), e.to_string())),
-              },
-              Err(e) => report.failed.push((id.clone(), e.to_string())),
-            }
-            lock(&self.instances).insert(id, running);
-            continue;
-          }
-          let _ = running.fiber.dispose().await;
-        }
-        match self.mount(&entry) {
-          Ok(fiber) => {
-            let id = entry.id.clone();
-            lock(&self.instances).insert(id.clone(), RunningEntry { entry, fiber });
-            report.started.push(id);
-          }
-          Err(e) => report.failed.push((entry.id, e.to_string())),
-        }
-      }
-      report
-    }
-
-    fn mount(&self, entry: &PlanEntry) -> Result<Fiber, CoreError> {
-      let comp = self.components.get(&entry.plugin).ok_or_else(|| cerr(format!("no plugin is named {}", entry.plugin)))?;
-      let cfg: ConfigValue = postcard::from_bytes(&entry.config).map_err(|e| cerr(format!("decode plan entry `{}`: {e}", entry.id)))?;
-      let mut ctx = self.ctx.clone();
-      if !entry.realms.is_empty() {
-        let mut realms = lock(&self.global_realms);
-        let batch: Vec<(String, Option<RealmId>)> = entry.realms.iter().map(|(s, r)| (s.clone(), Some(*realms.entry((s.clone(), r.clone())).or_default()))).collect();
-        ctx = ctx.isolate_named_batch(batch);
-      }
-      ctx.use_component_with(comp, Arc::new(cfg), FiberOptions::default())
-    }
-  }
-
   // ── Group reconciliation ────────────────────────────────────────────────────
 
   const GROUP_META_KEY: &str = "cordis.group";
@@ -1158,12 +1041,8 @@ pub mod include {
     Remove { id: String },
   }
 
-  fn encode_entry_bytes(val: &ConfigValue) -> Option<Vec<u8>> {
-    postcard::to_allocvec(val).ok()
-  }
-
   fn diff_group(prev: &[ConfigValue], next: &[ConfigValue]) -> Vec<GroupAction> {
-    let prev_map: HashMap<&str, (&ConfigValue, Option<Vec<u8>>)> = prev.iter().filter_map(|d| d.spec_id().map(|id| (id, (d, encode_entry_bytes(d))))).collect();
+    let prev_map: HashMap<&str, &ConfigValue> = prev.iter().filter_map(|d| d.spec_id().map(|id| (id, d))).collect();
     let mut actions = Vec::new();
     let mut next_ids = HashSet::with_capacity(next.len());
     for d in next {
@@ -1171,15 +1050,8 @@ pub mod include {
       next_ids.insert(id);
       match prev_map.get(id) {
         None => actions.push(GroupAction::Create { id: id.to_owned(), config: d.clone() }),
-        Some((o, ob)) => {
-          let changed = match (ob.as_deref(), encode_entry_bytes(d)) {
-            (Some(a), Some(b)) => a != b.as_slice(),
-            _ => !deep_equal(o, d),
-          };
-          if changed {
-            actions.push(GroupAction::Update { id: id.to_owned(), config: d.clone() });
-          }
-        }
+        Some(o) if *o != d => actions.push(GroupAction::Update { id: id.to_owned(), config: d.clone() }),
+        Some(_) => {}
       }
     }
     actions.extend(prev.iter().filter_map(ConfigValue::spec_id).filter(|id| !next_ids.contains(id)).map(|id| GroupAction::Remove { id: id.to_owned() }));
@@ -2384,6 +2256,130 @@ pub mod diagnostics {
     serde_json::to_string_pretty(&wrapped).unwrap_or_default()
   }
 
+  fn is_plain_yaml_scalar(s: &str) -> bool {
+    if s.is_empty() || s.trim() != s {
+      return false;
+    }
+    if matches!(
+      s,
+      "null"
+        | "Null"
+        | "NULL"
+        | "~"
+        | "true"
+        | "True"
+        | "TRUE"
+        | "false"
+        | "False"
+        | "FALSE"
+        | ".nan"
+        | ".NaN"
+        | ".NAN"
+        | ".inf"
+        | ".Inf"
+        | ".INF"
+        | "+.inf"
+        | "+.Inf"
+        | "+.INF"
+        | "-.inf"
+        | "-.Inf"
+        | "-.INF"
+    ) {
+      return false;
+    }
+    if s.starts_with(['-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`']) {
+      return false;
+    }
+    if s.starts_with("0x") || s.starts_with("0o") || s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok() {
+      return false;
+    }
+    if s.ends_with(':') || s.contains(": ") || s.contains(" #") {
+      return false;
+    }
+    !s.chars().any(|c| c.is_control() || matches!(c, ',' | '[' | ']' | '{' | '}'))
+  }
+
+  fn format_yaml_str(s: &str) -> String {
+    if is_plain_yaml_scalar(s) { s.to_owned() } else { serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")) }
+  }
+
+  fn format_yaml_inline(v: &ConfigValue) -> Option<String> {
+    match v {
+      ConfigValue::Null => Some("null".into()),
+      ConfigValue::Bool(b) => Some(if *b { "true" } else { "false" }.into()),
+      ConfigValue::Int(i) => Some(i.to_string()),
+      ConfigValue::Float(f) => Some(if f.is_nan() {
+        ".nan".into()
+      } else if f.is_infinite() {
+        if f.is_sign_positive() { ".inf".into() } else { "-.inf".into() }
+      } else {
+        let s = f.to_string();
+        if s.contains(['.', 'e', 'E']) { s } else { format!("{s}.0") }
+      }),
+      ConfigValue::String(s) => Some(format_yaml_str(s)),
+      ConfigValue::Array(items) if items.is_empty() => Some("[]".into()),
+      ConfigValue::Object(entries) if entries.is_empty() => Some("{}".into()),
+      _ => None,
+    }
+  }
+
+  fn write_yaml_value(out: &mut String, val: &ConfigValue, indent: usize) {
+    if let Some(inline) = format_yaml_inline(val) {
+      let _ = writeln!(out, "{:indent$}{inline}", "");
+      return;
+    }
+    match val {
+      ConfigValue::Object(entries) => {
+        for (k, v) in entries {
+          let key = format_yaml_str(k);
+          if let Some(inline) = format_yaml_inline(v) {
+            let _ = writeln!(out, "{:indent$}{key}: {inline}", "");
+          } else {
+            let _ = writeln!(out, "{:indent$}{key}:", "");
+            write_yaml_value(out, v, indent + 2);
+          }
+        }
+      }
+      ConfigValue::Array(items) => {
+        for item in items {
+          if let Some(inline) = format_yaml_inline(item) {
+            let _ = writeln!(out, "{:indent$}- {inline}", "");
+          } else if let ConfigValue::Object(entries) = item {
+            for (idx, (k, v)) in entries.iter().enumerate() {
+              let key = format_yaml_str(k);
+              if idx == 0 {
+                if let Some(inline) = format_yaml_inline(v) {
+                  let _ = writeln!(out, "{:indent$}- {key}: {inline}", "");
+                } else {
+                  let _ = writeln!(out, "{:indent$}- {key}:", "");
+                  write_yaml_value(out, v, indent + 4);
+                }
+              } else if let Some(inline) = format_yaml_inline(v) {
+                let _ = writeln!(out, "{:pad$}{key}: {inline}", "", pad = indent + 2);
+              } else {
+                let _ = writeln!(out, "{:pad$}{key}:", "", pad = indent + 2);
+                write_yaml_value(out, v, indent + 4);
+              }
+            }
+          } else {
+            let _ = writeln!(out, "{:indent$}-", "");
+            write_yaml_value(out, item, indent + 2);
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+
+  pub fn dump_yaml(value: &ConfigValue) -> String {
+    let mut out = String::new();
+    write_yaml_value(&mut out, value, 0);
+    if out.ends_with('\n') {
+      out.pop();
+    }
+    out
+  }
+
   pub fn resolve_wit_contract(version: &str) -> Result<(&'static str, &'static str), String> {
     let t = version.trim();
     match t.strip_prefix(['v', 'V']).unwrap_or(t) {
@@ -2592,9 +2588,10 @@ pub mod diagnostics {
         let fmt_node = |id: &str| {
           if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { id.to_owned() } else { format!("\"{}\"", id.replace('\\', "\\\\").replace('"', "\\\"")) }
         };
+        let connected: std::collections::HashSet<&str> = s.edges.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]).collect();
         let mut o = String::from("graph TD\n");
         for n in &s.nodes {
-          if !s.edges.iter().any(|(a, b)| a == n || b == n) {
+          if !connected.contains(n.as_str()) {
             let _ = writeln!(o, "  {}", fmt_node(n));
           }
         }
@@ -2797,7 +2794,8 @@ pub mod diagnostics {
 
     fn encode_config_output(val: &ConfigValue, fmt: ConfigFormat) -> Result<ConfigOutput, String> {
       match fmt {
-        ConfigFormat::Yaml | ConfigFormat::Json => Ok(ConfigOutput::Text(dump_json(val))),
+        ConfigFormat::Yaml => Ok(ConfigOutput::Text(dump_yaml(val))),
+        ConfigFormat::Json => Ok(ConfigOutput::Text(dump_json(val))),
         ConfigFormat::Postcard => cordis_integrity::codec::encode_postcard(val).map(ConfigOutput::Binary).map_err(|e| e.to_string()),
       }
     }
