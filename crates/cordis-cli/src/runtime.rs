@@ -3302,11 +3302,19 @@ pub mod include {
     }
 
     fn setup_watch(&self) -> Result<(), IncludeError> {
+      const INCLUDE_WATCH_DEBOUNCE_MS: u64 = 25;
+      #[cfg(not(target_arch = "wasm32"))]
+      const INCLUDE_CONFIRM_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+      #[cfg(not(target_arch = "wasm32"))]
+      const INCLUDE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(30);
+      #[cfg(not(target_arch = "wasm32"))]
+      const INCLUDE_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
       let st = &self.state;
       let names: HashSet<String> = self.watched_urls().into_iter().filter_map(|u| u.path().rsplit('/').next().filter(|s| !s.is_empty()).map(str::to_owned)).collect();
       let dir = st.url.join("./").unwrap_or_else(|_| st.url.clone());
       let filter = WatchFilter::Predicate(Arc::new(move |rel, d| !d && names.contains(rel)));
-      let watcher = st.fs.watch(PathInput::from(dir), WatchOptions { filter: Some(filter), debounce_ms: None })?;
+      let watcher = st.fs.watch(PathInput::from(dir), WatchOptions { filter: Some(filter), debounce_ms: Some(INCLUDE_WATCH_DEBOUNCE_MS) })?;
       let weak = Arc::downgrade(&self.state);
       let unsub = watcher.on_event(move |_| {
         if let Some(s) = weak.upgrade() {
@@ -3321,10 +3329,59 @@ pub mod include {
         Some(tokio::spawn(async move {
           loop {
             notify.notified().await;
-            if lock(&bg.state.inner).disposed {
-              break;
+            'cycle: loop {
+              if lock(&bg.state.inner).disposed {
+                return;
+              }
+              let mut res = bg.flush().await;
+              if res.is_err() {
+                let deadline = tokio::time::Instant::now() + INCLUDE_RETRY_WINDOW;
+                while res.is_err() {
+                  if lock(&bg.state.inner).disposed {
+                    return;
+                  }
+                  let now = tokio::time::Instant::now();
+                  if now >= deadline {
+                    break;
+                  }
+                  let next_tick = (now + INCLUDE_RETRY_INTERVAL).min(deadline);
+                  tokio::select! {
+                    biased;
+                    _ = notify.notified() => {
+                      if lock(&bg.state.inner).disposed {
+                        return;
+                      }
+                    }
+                    _ = tokio::time::sleep_until(next_tick) => {
+                      if lock(&bg.state.inner).disposed {
+                        return;
+                      }
+                    }
+                  }
+                  bg.state.dirty_read.store(true, Ordering::SeqCst);
+                  res = bg.flush().await;
+                }
+              }
+              if res.is_ok() {
+                let new_event = tokio::select! {
+                  biased;
+                  _ = notify.notified() => true,
+                  _ = tokio::time::sleep(INCLUDE_CONFIRM_DELAY) => false,
+                };
+                if lock(&bg.state.inner).disposed {
+                  return;
+                }
+                bg.state.dirty_read.store(true, Ordering::SeqCst);
+                if new_event {
+                  continue 'cycle;
+                }
+                if bg.flush().await.is_err() {
+                  bg.state.dirty_read.store(true, Ordering::SeqCst);
+                  continue 'cycle;
+                }
+              }
+              break 'cycle;
             }
-            let _ = bg.flush().await;
           }
         }))
       };
@@ -3494,14 +3551,17 @@ pub mod include {
       Ok(())
     }
     pub async fn dispose(&self) -> Result<(), IncludeError> {
-      let group = {
+      let (group, watch) = {
         let mut i = lock(&self.state.inner);
         if i.disposed {
           return Ok(());
         }
-        (i.disposed, i.watch) = (true, None);
-        i.group.clone()
+        i.disposed = true;
+        (i.group.clone(), i.watch.take())
       };
+      #[cfg(not(target_arch = "wasm32"))]
+      self.state.watch_notify.notify_one();
+      drop(watch);
       group.dispose().await;
       Ok(())
     }
@@ -6297,6 +6357,123 @@ pub mod worker {
         }
       }
 
+      #[cfg(feature = "template")]
+      pub enum TemplateServiceEvent {
+        Added(Arc<cordis_template::TemplateService>),
+        Removed(Arc<cordis_template::TemplateService>),
+      }
+
+      #[cfg(feature = "template")]
+      type TemplateServiceListener = Arc<dyn Fn(TemplateServiceEvent) + Send + Sync>;
+
+      #[cfg(feature = "template")]
+      #[derive(Default)]
+      struct TemplateServiceRegistryState {
+        entries: HashMap<u64, Arc<cordis_template::TemplateService>>,
+        listeners: HashMap<u64, TemplateServiceListener>,
+        archived_ledger: cordis_integrity::IntegrityLedger,
+      }
+
+      /// Tracks active and reloaded `@cordisjs/template` services in O(1) for HMR watching and ledger export.
+      #[cfg(feature = "template")]
+      #[derive(Clone, Default)]
+      pub struct TemplateServiceRegistry {
+        state: Arc<Mutex<TemplateServiceRegistryState>>,
+        next_id: Arc<AtomicU64>,
+      }
+
+      #[cfg(feature = "template")]
+      impl TemplateServiceRegistry {
+        pub fn new() -> Self {
+          Self { state: Arc::new(Mutex::new(TemplateServiceRegistryState::default())), next_id: Arc::new(AtomicU64::new(1)) }
+        }
+
+        pub fn register(&self, svc: Arc<cordis_template::TemplateService>) -> u64 {
+          let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+          let listeners = {
+            let mut st = lock(&self.state);
+            st.entries.insert(id, Arc::clone(&svc));
+            st.listeners.values().cloned().collect::<Vec<_>>()
+          };
+          for cb in listeners {
+            cb(TemplateServiceEvent::Added(Arc::clone(&svc)));
+          }
+          id
+        }
+
+        pub fn unregister(&self, id: u64) {
+          let removed = {
+            let mut st = lock(&self.state);
+            st.entries.remove(&id)
+          };
+          let Some(svc) = removed else {
+            return;
+          };
+          let archived_entries: Vec<_> = read(&svc.cache()).ledger().iter().cloned().collect();
+          let listeners = {
+            let mut st = lock(&self.state);
+            let still_active = st.entries.values().any(|active| Arc::ptr_eq(&active.cache(), &svc.cache()));
+            if !still_active {
+              for entry in archived_entries {
+                st.archived_ledger.append(entry.kind, entry.payload_hash);
+              }
+            }
+            st.listeners.values().cloned().collect::<Vec<_>>()
+          };
+          for cb in listeners {
+            cb(TemplateServiceEvent::Removed(Arc::clone(&svc)));
+          }
+        }
+
+        pub fn subscribe<F>(&self, cb: F) -> (Vec<Arc<cordis_template::TemplateService>>, Box<dyn FnOnce() + Send>)
+        where
+          F: Fn(TemplateServiceEvent) + Send + Sync + 'static,
+        {
+          let sub_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+          let active = {
+            let mut st = lock(&self.state);
+            st.listeners.insert(sub_id, Arc::new(cb));
+            st.entries.values().cloned().collect::<Vec<_>>()
+          };
+          let state = Arc::clone(&self.state);
+          let unsub: Box<dyn FnOnce() + Send> = Box::new(move || {
+            lock(&state).listeners.remove(&sub_id);
+          });
+          (active, unsub)
+        }
+
+        pub fn active_services(&self) -> Vec<Arc<cordis_template::TemplateService>> {
+          lock(&self.state).entries.values().cloned().collect()
+        }
+
+        pub fn snapshot_unified_ledger(&self, root_cache: Option<Arc<std::sync::RwLock<cordis_template::TemplateCache>>>) -> Option<cordis_integrity::IntegrityLedger> {
+          let (active, archived) = {
+            let st = lock(&self.state);
+            (st.entries.values().cloned().collect::<Vec<_>>(), st.archived_ledger.clone())
+          };
+          let mut deduped: Vec<Arc<std::sync::RwLock<cordis_template::TemplateCache>>> = Vec::new();
+          for cache in root_cache.into_iter().chain(active.into_iter().map(|svc| svc.cache())) {
+            if !deduped.iter().any(|c| Arc::ptr_eq(c, &cache)) {
+              deduped.push(cache);
+            }
+          }
+          if archived.is_empty() && deduped.is_empty() {
+            return None;
+          }
+          let mut merged = cordis_integrity::IntegrityLedger::new();
+          for entry in archived.iter() {
+            merged.append(entry.kind.clone(), entry.payload_hash);
+          }
+          for cache in deduped {
+            let guard = read(&cache);
+            for entry in guard.ledger().iter() {
+              merged.append(entry.kind.clone(), entry.payload_hash);
+            }
+          }
+          Some(merged)
+        }
+      }
+
       fn ce(ctx: &str, e: impl std::fmt::Display) -> CoreError {
         CoreError::custom(format!("{ctx}: {e}"))
       }
@@ -6522,7 +6699,8 @@ pub mod worker {
         allow_loopback_http: bool, #[cfg(feature = "http")] http_bridge: Option<LateBindingHttpBridge>,
       ) {
         register_builtin_components_with_wasm_loader(
-          map, fs, logger, base_dir, env_map, route_registry, allow_loopback_http, None, None, #[cfg(feature = "http")]
+          map, fs, logger, base_dir, env_map, route_registry, allow_loopback_http, None, None, #[cfg(feature = "template")]
+          None, #[cfg(feature = "http")]
           http_bridge,
         );
       }
@@ -6530,7 +6708,8 @@ pub mod worker {
       #[allow(clippy::too_many_arguments)]
       pub fn register_builtin_components_with_wasm_loader(
         map: &ComponentMap, fs: Fs, logger: Logger, base_dir: Option<PathBuf>, env_map: Option<Arc<BTreeMap<String, String>>>, route_registry: wasm_bridges::ServerRouteRegistry,
-        allow_loopback_http: bool, wasm_loader: Option<wasm::WasmPluginLoader>, env_reload: Option<EnvReloadRegistry>, #[cfg(feature = "http")] http_bridge: Option<LateBindingHttpBridge>,
+        allow_loopback_http: bool, wasm_loader: Option<wasm::WasmPluginLoader>, env_reload: Option<EnvReloadRegistry>, #[cfg(feature = "template")] template_registry: Option<TemplateServiceRegistry>,
+        #[cfg(feature = "http")] http_bridge: Option<LateBindingHttpBridge>,
       ) {
         let (bd, em) = (base_dir.clone(), env_map.clone());
         reg_sync(map, "@cordisjs/env", move |ctx, decl| {
@@ -6621,11 +6800,23 @@ pub mod worker {
         });
 
         #[cfg(feature = "template")]
-        reg_sync(map, "@cordisjs/template", |ctx, decl| {
-          let cfg = parse_template_config_value(&decl).map_err(|e| ce("@cordisjs/template config", e))?;
-          ctx.provide(Arc::new(cordis_template::TemplateService::with_config(cfg)))?;
-          Ok(EffectOutput::None)
-        });
+        {
+          let tpl_reg = template_registry;
+          reg_sync(map, "@cordisjs/template", move |ctx, decl| {
+            let cfg = parse_template_config_value(&decl).map_err(|e| ce("@cordisjs/template config", e))?;
+            let svc = Arc::new(cordis_template::TemplateService::with_config(cfg));
+            ctx.provide(Arc::clone(&svc))?;
+            if let Some(ref reg) = tpl_reg {
+              let id = reg.register(svc);
+              let reg_c = reg.clone();
+              return Ok(EffectOutput::sync(move || {
+                reg_c.unregister(id);
+                Ok(())
+              }));
+            }
+            Ok(EffectOutput::None)
+          });
+        }
 
         #[cfg(feature = "hmr")]
         {
@@ -6669,6 +6860,8 @@ pub mod worker {
       use tokio::task::JoinHandle;
       use url::Url;
 
+      #[cfg(feature = "template")]
+      use super::builtin_registry::TemplateServiceRegistry;
       use super::builtin_registry::{EnvReloadRegistry, LiveEnvMap, RegisteredWasmBridges, register_builtin_components_with_wasm_loader, register_wasm_rpc_bridges};
       use super::debouncer::{WatchDebouncer, run_debounced_channel_loop};
       use crate::cli::env::loader::{load_cli_env_for_config_with_process_env, resolve_cli_env_files};
@@ -6899,6 +7092,8 @@ pub mod worker {
         loader: WasmPluginLoader,
         bridges: RegisteredWasmBridges,
         env_reload: EnvReloadRegistry,
+        #[cfg(feature = "template")]
+        template_services: TemplateServiceRegistry,
         logger: Logger,
         ledger_out: Option<PathBuf>,
         _fs_mount: MountGuard,
@@ -6925,6 +7120,10 @@ pub mod worker {
         pub fn env_reload(&self) -> &EnvReloadRegistry {
           &self.env_reload
         }
+        #[cfg(feature = "template")]
+        pub fn template_services(&self) -> &TemplateServiceRegistry {
+          &self.template_services
+        }
         /// Returns a read-only handle for reading the latest reloaded environment snapshot.
         pub fn live_env(&self) -> LiveEnvReader {
           LiveEnvReader(Arc::clone(&self.bridges.live_env))
@@ -6935,9 +7134,8 @@ pub mod worker {
         fn snapshot_template_ledger(&self) -> Option<IntegrityLedger> {
           #[cfg(feature = "template")]
           {
-            let svc =
-              self.ctx.get_service::<cordis_template::TemplateService>().or_else(|| self.include.children().into_iter().find_map(|(_, f)| f.ctx().get_service::<cordis_template::TemplateService>()));
-            svc.map(|s| cordis_core::lock::read(&s.cache()).ledger().clone())
+            let root_cache = self.ctx.get_service::<cordis_template::TemplateService>().map(|s| s.cache());
+            self.template_services.snapshot_unified_ledger(root_cache)
           }
           #[cfg(not(feature = "template"))]
           {
@@ -7026,6 +7224,8 @@ pub mod worker {
 
           let startup_process_env = Arc::new(penv.clone());
           let env_reload = EnvReloadRegistry::new();
+          #[cfg(feature = "template")]
+          let template_services = TemplateServiceRegistry::new();
           let components = ComponentMap::new();
           register_builtin_components_with_wasm_loader(
             &components,
@@ -7037,6 +7237,8 @@ pub mod worker {
             config.allow_loopback_http,
             Some(loader.clone()),
             Some(env_reload.clone()),
+            #[cfg(feature = "template")]
+            Some(template_services.clone()),
             #[cfg(feature = "http")]
             Some(bridges.http_bridge.clone()),
           );
@@ -7074,7 +7276,21 @@ pub mod worker {
           }
           let env_watch_task = env_watch_rx.map(|rx| spawn_env_watcher_task(rx, cfg_str, config.env.clone(), penv, include.clone(), Arc::clone(&bridges.live_env), env_reload.clone(), logger.clone()));
           let ledger_out = config.ledger_out.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|raw| crate::cli::internal::resolve_relative_path(&base_dir, raw));
-          Ok(Self { ctx, include, loader, bridges, env_reload, logger: logger.clone(), ledger_out, _fs_mount: fs_mount, watched_env_paths, env_watches, env_watch_task })
+          Ok(Self {
+            ctx,
+            include,
+            loader,
+            bridges,
+            env_reload,
+            #[cfg(feature = "template")]
+            template_services,
+            logger: logger.clone(),
+            ledger_out,
+            _fs_mount: fs_mount,
+            watched_env_paths,
+            env_watches,
+            env_watch_task,
+          })
         }
 
         pub async fn shutdown(mut self) {

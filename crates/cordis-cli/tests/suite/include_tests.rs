@@ -284,3 +284,142 @@ async fn children_order_stays_in_sync_across_reorders_and_mid_list_insertions() 
 
   inc.dispose().await.expect("dispose");
 }
+
+#[tokio::test]
+async fn include_watch_recovers_from_truncated_mid_write_yaml() {
+  use std::time::Duration;
+
+  let ws = TempWorkspace::new("watch-mid-write");
+  ws.write("cordis.yml", "- id: app\n  name: counter\n  config:\n    count: 1\n");
+
+  let ctx = Context::new();
+  let latest = Arc::new(Mutex::new(0i64));
+  let latest_c = Arc::clone(&latest);
+  let comps = ComponentMap::new();
+  comps.register(
+    "counter",
+    Component::with_config::<ConfigValue, _>(move |ctx, cfg| {
+      if let Some(ConfigValue::Int(n)) = cfg.get("count") {
+        *latest_c.lock().unwrap() = *n;
+      }
+      let lc = Arc::clone(&latest_c);
+      let _ = ctx.fiber().on_update(move |next, _| {
+        let lc = Arc::clone(&lc);
+        Box::pin(async move {
+          if let Ok(c) = next.downcast::<ConfigValue>()
+            && let Some(ConfigValue::Int(n)) = c.get("count")
+          {
+            *lc.lock().unwrap() = *n;
+          }
+          Ok(())
+        })
+      });
+      Ok(EffectOutput::None)
+    }),
+  );
+
+  let (fs, _mount) = ws.fs();
+  let inc = Include::start(ctx, fs, IncludeConfig { path: "cordis.yml".into(), watch: true, ..Default::default() }, comps).await.expect("start watch include");
+  inc.settle().await.expect("settle");
+  assert_eq!(*latest.lock().unwrap(), 1);
+
+  // Give OS file watcher a moment to arm, then simulate a truncated mid-write followed by valid YAML.
+  tokio::time::sleep(Duration::from_millis(80)).await;
+  ws.write("cordis.yml", "- id: app\n  name: [unterminated");
+  tokio::time::sleep(Duration::from_millis(45)).await;
+  ws.write("cordis.yml", "- id: app\n  name: counter\n  config:\n    count: 2\n");
+
+  tokio::time::timeout(Duration::from_secs(4), async {
+    loop {
+      if *latest.lock().unwrap() == 2 {
+        return;
+      }
+      tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+  })
+  .await
+  .expect("Include watcher must recover from transient mid-write truncated YAML");
+
+  inc.dispose().await.expect("dispose");
+}
+
+#[tokio::test]
+async fn include_watch_reconciles_atomic_temp_file_rename() {
+  use std::time::Duration;
+
+  let ws = TempWorkspace::new("watch-atomic-rename");
+  ws.write("cordis.yml", "- id: app\n  name: counter\n  config:\n    count: 10\n");
+
+  let ctx = Context::new();
+  let latest = Arc::new(Mutex::new(0i64));
+  let latest_c = Arc::clone(&latest);
+  let comps = ComponentMap::new();
+  comps.register(
+    "counter",
+    Component::with_config::<ConfigValue, _>(move |ctx, cfg| {
+      if let Some(ConfigValue::Int(n)) = cfg.get("count") {
+        *latest_c.lock().unwrap() = *n;
+      }
+      let lc = Arc::clone(&latest_c);
+      let _ = ctx.fiber().on_update(move |next, _| {
+        let lc = Arc::clone(&lc);
+        Box::pin(async move {
+          if let Ok(c) = next.downcast::<ConfigValue>()
+            && let Some(ConfigValue::Int(n)) = c.get("count")
+          {
+            *lc.lock().unwrap() = *n;
+          }
+          Ok(())
+        })
+      });
+      Ok(EffectOutput::None)
+    }),
+  );
+
+  let (fs, _mount) = ws.fs();
+  let inc = Include::start(ctx, fs, IncludeConfig { path: "cordis.yml".into(), watch: true, ..Default::default() }, comps).await.expect("start watch include");
+  inc.settle().await.expect("settle");
+  assert_eq!(*latest.lock().unwrap(), 10);
+
+  tokio::time::sleep(Duration::from_millis(80)).await;
+  let tmp_path = ws.0.path().join("cordis.yml.tmp");
+  let dst_path = ws.0.path().join("cordis.yml");
+  std::fs::write(&tmp_path, "- id: app\n  name: counter\n  config:\n    count: 20\n").unwrap();
+  std::fs::rename(&tmp_path, &dst_path).unwrap();
+
+  tokio::time::timeout(Duration::from_secs(4), async {
+    loop {
+      if *latest.lock().unwrap() == 20 {
+        return;
+      }
+      tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+  })
+  .await
+  .expect("Include watcher must reconcile atomic temp-file rename replacement");
+
+  inc.dispose().await.expect("dispose");
+}
+
+#[tokio::test]
+async fn include_watch_dispose_during_confirmation_window_exits_promptly() {
+  use std::time::Duration;
+
+  let ws = TempWorkspace::new("watch-dispose-confirm");
+  ws.write("cordis.yml", "- id: app\n  name: item\n");
+
+  let ctx = Context::new();
+  let comps = ComponentMap::new();
+  comps.register("item", Component::new(|_| Ok(EffectOutput::None)));
+
+  let (fs, _mount) = ws.fs();
+  let inc = Include::start(ctx, fs, IncludeConfig { path: "cordis.yml".into(), watch: true, ..Default::default() }, comps).await.expect("start watch include");
+  inc.settle().await.expect("settle");
+
+  tokio::time::sleep(Duration::from_millis(60)).await;
+  // Trigger a watch event that enters the retry/confirmation window, then immediately dispose.
+  ws.write("cordis.yml", "- id: app\n  name: [broken");
+  tokio::time::sleep(Duration::from_millis(35)).await;
+
+  tokio::time::timeout(Duration::from_millis(500), inc.dispose()).await.expect("dispose must exit promptly during active retry/confirmation window").expect("dispose ok");
+}

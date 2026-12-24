@@ -664,3 +664,475 @@ func TestPostcardHardening(t *testing.T) {
     assert!(out.status.success(), "{label} go test failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
   }
 }
+
+#[cfg(unix)]
+#[test]
+fn preset_cargo_target_dir_aligns_host_env_and_ignores_dotenv() {
+  let cordis_bin = env!("CARGO_BIN_EXE_cordis");
+
+  let make_fake_cargo = |dir: &Path, fake_bin: &Path, wasm_bytes: &[u8], expected_name: &str| {
+    let stub = dir.join("fresh_stub.wasm");
+    std::fs::write(&stub, wasm_bytes).unwrap();
+    write_exec(
+      &fake_bin.join("cargo"),
+      &format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         target_root=\"${{CARGO_TARGET_DIR:-target}}\"\n\
+         out_dir=\"$target_root/wasm32-wasip2/release\"\n\
+         mkdir -p \"$out_dir\"\n\
+         cp '{}' \"$out_dir/{expected_name}\"\n",
+        stub.display()
+      ),
+    );
+  };
+
+  // 1. Host absolute CARGO_TARGET_DIR: fake cargo writes fresh B to host CARGO_TARGET_DIR while
+  // <source_dir>/target holds stale A; cordis build must copy fresh B.
+  {
+    let dir = TempDir::new("preset-host-abs-target");
+    let src_dir = dir.path().join("rust-plug");
+    std::fs::create_dir_all(src_dir.join("src")).unwrap();
+    std::fs::write(src_dir.join("Cargo.toml"), "[package]\nname = \"my-plug\"\nversion = \"0.1.0\"\nedition = \"2024\"\n").unwrap();
+    std::fs::write(src_dir.join("src/lib.rs"), "").unwrap();
+
+    let stale_dir = src_dir.join("target/wasm32-wasip2/release");
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    std::fs::write(stale_dir.join("my_plug.wasm"), VALID_COMPONENT_WASM_A).unwrap();
+
+    let host_target = dir.path().join("host-target");
+    let fake_bin = dir.path().join("fake-bin");
+    make_fake_cargo(dir.path(), &fake_bin, VALID_COMPONENT_WASM_B, "my_plug.wasm");
+
+    let cfg_path = dir.path().join("cordis.yml");
+    std::fs::write(&cfg_path, "plugins: []\nbuilds:\n  - id: abs\n    source: ./rust-plug\n    output: ./out/plugin.wasm\n    toolchain: rust\n").unwrap();
+
+    let host_path = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap_or_default());
+    let out =
+      Command::new(cordis_bin).args(["build", "--no-env", "--release", cfg_path.to_str().unwrap()]).env("PATH", &host_path).env("CARGO_TARGET_DIR", &host_target).output().expect("spawn cordis build");
+    assert!(out.status.success(), "abs host CARGO_TARGET_DIR failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read(dir.path().join("out/plugin.wasm")).unwrap(), VALID_COMPONENT_WASM_B);
+  }
+
+  // 2. Host relative CARGO_TARGET_DIR: resolved consistently against spec.source_dir.
+  {
+    let dir = TempDir::new("preset-host-rel-target");
+    let src_dir = dir.path().join("rust-plug");
+    std::fs::create_dir_all(src_dir.join("src")).unwrap();
+    std::fs::write(src_dir.join("Cargo.toml"), "[package]\nname = \"rel-plug\"\nversion = \"0.1.0\"\nedition = \"2024\"\n").unwrap();
+    std::fs::write(src_dir.join("src/lib.rs"), "").unwrap();
+
+    let fake_bin = dir.path().join("fake-bin");
+    make_fake_cargo(dir.path(), &fake_bin, VALID_COMPONENT_WASM_B, "rel_plug.wasm");
+
+    let cfg_path = dir.path().join("cordis.yml");
+    std::fs::write(&cfg_path, "plugins: []\nbuilds:\n  - id: rel\n    source: ./rust-plug\n    output: ./out/plugin.wasm\n    toolchain: rust\n").unwrap();
+
+    let host_path = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap_or_default());
+    let out = Command::new(cordis_bin)
+      .args(["build", "--no-env", "--release", cfg_path.to_str().unwrap()])
+      .env("PATH", &host_path)
+      .env("CARGO_TARGET_DIR", "../shared-rel-target")
+      .output()
+      .expect("spawn cordis build");
+    assert!(out.status.success(), "rel host CARGO_TARGET_DIR failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read(dir.path().join("out/plugin.wasm")).unwrap(), VALID_COMPONENT_WASM_B);
+    assert!(dir.path().join("shared-rel-target/wasm32-wasip2/release/rel_plug.wasm").is_file());
+  }
+
+  // 3. .env CARGO_TARGET_DIR must not desynchronize preset builds when host CARGO_TARGET_DIR is unset.
+  {
+    let dir = TempDir::new("preset-dotenv-ignored");
+    let src_dir = dir.path().join("rust-plug");
+    std::fs::create_dir_all(src_dir.join("src")).unwrap();
+    std::fs::write(src_dir.join("Cargo.toml"), "[package]\nname = \"env-plug\"\nversion = \"0.1.0\"\nedition = \"2024\"\n").unwrap();
+    std::fs::write(src_dir.join("src/lib.rs"), "").unwrap();
+
+    let dotenv_target = dir.path().join("dotenv-target");
+    let stale_dotenv_dir = dotenv_target.join("wasm32-wasip2/release");
+    std::fs::create_dir_all(&stale_dotenv_dir).unwrap();
+    std::fs::write(stale_dotenv_dir.join("env_plug.wasm"), VALID_COMPONENT_WASM_A).unwrap();
+    std::fs::write(dir.path().join(".env"), format!("CARGO_TARGET_DIR={}\n", dotenv_target.display())).unwrap();
+
+    let fake_bin = dir.path().join("fake-bin");
+    make_fake_cargo(dir.path(), &fake_bin, VALID_COMPONENT_WASM_B, "env_plug.wasm");
+
+    let cfg_path = dir.path().join("cordis.yml");
+    std::fs::write(&cfg_path, "plugins: []\nbuilds:\n  - id: dotenv\n    source: ./rust-plug\n    output: ./out/plugin.wasm\n    toolchain: rust\n").unwrap();
+
+    let host_path = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap_or_default());
+    let out = Command::new(cordis_bin).args(["build", "--release", cfg_path.to_str().unwrap()]).env("PATH", &host_path).env_remove("CARGO_TARGET_DIR").output().expect("spawn cordis build");
+    assert!(out.status.success(), ".env CARGO_TARGET_DIR broke preset build:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read(dir.path().join("out/plugin.wasm")).unwrap(), VALID_COMPONENT_WASM_B, "preset build must ignore .env CARGO_TARGET_DIR and read freshly built binary");
+  }
+
+  // 4. Empty host CARGO_TARGET_DIR="" falls back to <source_dir>/target in both cargo and lookup.
+  {
+    let dir = TempDir::new("preset-empty-target");
+    let src_dir = dir.path().join("rust-plug");
+    std::fs::create_dir_all(src_dir.join("src")).unwrap();
+    std::fs::write(src_dir.join("Cargo.toml"), "[package]\nname = \"empty-plug\"\nversion = \"0.1.0\"\nedition = \"2024\"\n").unwrap();
+    std::fs::write(src_dir.join("src/lib.rs"), "").unwrap();
+
+    let fake_bin = dir.path().join("fake-bin");
+    make_fake_cargo(dir.path(), &fake_bin, VALID_COMPONENT_WASM_B, "empty_plug.wasm");
+
+    let cfg_path = dir.path().join("cordis.yml");
+    std::fs::write(&cfg_path, "plugins: []\nbuilds:\n  - id: empty\n    source: ./rust-plug\n    output: ./out/plugin.wasm\n    toolchain: rust\n").unwrap();
+
+    let host_path = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap_or_default());
+    let out = Command::new(cordis_bin).args(["build", "--no-env", "--release", cfg_path.to_str().unwrap()]).env("PATH", &host_path).env("CARGO_TARGET_DIR", "").output().expect("spawn cordis build");
+    assert!(out.status.success(), "empty host CARGO_TARGET_DIR failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read(dir.path().join("out/plugin.wasm")).unwrap(), VALID_COMPONENT_WASM_B);
+  }
+}
+
+#[test]
+fn polyglot_templates_decode_wasm_config_entries_and_reject_corrupted_payloads() {
+  use cordis_cli::runtime::include::{ConfigValue, lower_config_value_to_entries};
+  use cordis_package_wasm::WasmPluginConfig;
+
+  let encode_obj = |entries: Vec<(&str, ConfigValue)>| -> Vec<u8> {
+    let cv = ConfigValue::object(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>());
+    let lowered = lower_config_value_to_entries(&cv).expect("lower config");
+    WasmPluginConfig::from_entries(&lowered).expect("encode WasmConfigEntry list").into_bytes()
+  };
+
+  let default_cfg = encode_obj(vec![("greeting", ConfigValue::String("Hello".into()))]);
+  let custom_cfg = encode_obj(vec![("greeting", ConfigValue::String("  Bonjour  ".into()))]);
+  let rich_cfg = encode_obj(vec![
+    ("empty", ConfigValue::Null),
+    ("enabled", ConfigValue::Bool(true)),
+    ("retries", ConfigValue::Int(-42)),
+    ("ratio", ConfigValue::Float(3.25)),
+    ("tags", ConfigValue::Array(vec![ConfigValue::String("a".into()), ConfigValue::Int(7), ConfigValue::Null])),
+    ("nested", ConfigValue::object(vec![("flag".into(), ConfigValue::Bool(false)), ("items".into(), ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::Float(2.5)]))])),
+    ("greeting", ConfigValue::String("Ahoy".into())),
+  ]);
+  let omitted_cfg = encode_obj(vec![("other", ConfigValue::Int(99))]);
+  let non_string_cfg = encode_obj(vec![("greeting", ConfigValue::Int(123)), ("flag", ConfigValue::Bool(true))]);
+  let empty_entries_cfg = WasmPluginConfig::from_entries(&[]).expect("empty entries").into_bytes();
+
+  let mut trailing_bad = custom_cfg.clone();
+  trailing_bad.push(0x00);
+  let truncated_bad = custom_cfg[..custom_cfg.len() - 2].to_vec();
+  let invalid_tag_bad = vec![1, 1, b'k', 9, 0];
+  let invalid_bool_bad = vec![1, 1, b'b', 1, 2, 0];
+  let truncated_f64_bad = vec![1, 1, b'f', 3, 1, 2, 3];
+
+  let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+    ("default", default_cfg, "Hello, Alice!"),
+    ("custom", custom_cfg, "Bonjour, Alice!"),
+    ("rich", rich_cfg, "Ahoy, Alice!"),
+    ("omitted", omitted_cfg, "Hello, Alice!"),
+    ("non_string", non_string_cfg, "Hello, Alice!"),
+    ("empty_entries", empty_entries_cfg, "Hello, Alice!"),
+  ];
+  let bad_cases: Vec<(&str, Vec<u8>)> =
+    vec![("trailing", trailing_bad), ("truncated", truncated_bad), ("invalid_tag", invalid_tag_bad), ("invalid_bool", invalid_bool_bad), ("truncated_f64", truncated_f64_bad)];
+
+  let root = repo_root();
+  let tmp = TempDir::new("polyglot-config-entries");
+
+  // 1. Python template
+  {
+    let raw = std::fs::read_to_string(root.join("crates/cordis-cli/templates/wasm-plugin-python/app.py")).unwrap().replace("{{project_name}}", "demo-py");
+    let mod_path = tmp.path().join("template_app.py");
+    std::fs::write(&mod_path, raw).unwrap();
+
+    let mut py_cases = String::new();
+    for (name, bytes, expected) in &cases {
+      py_cases.push_str(&format!("({name:?}, bytes({bytes:?}), {expected:?}),\n"));
+    }
+    let mut py_bad = String::new();
+    for (name, bytes) in &bad_cases {
+      py_bad.push_str(&format!("({name:?}, bytes({bytes:?})),\n"));
+    }
+
+    let harness = format!(
+      r#"
+import importlib.util, sys, types
+
+class WitErr(Exception):
+    pass
+
+plugin_mod = types.ModuleType("plugin")
+types_mod = types.ModuleType("plugin.types")
+types_mod.Err = WitErr
+exports_mod = types.ModuleType("plugin.exports")
+exports_mod.Guest = object
+imports_mod = types.ModuleType("plugin.imports")
+host_mod = types.ModuleType("plugin.imports.host")
+host_mod.provide = lambda s: None
+host_mod.emit = lambda t, p: 0
+plugin_mod.types = types_mod
+plugin_mod.exports = exports_mod
+plugin_mod.imports = imports_mod
+imports_mod.host = host_mod
+for k, v in [("plugin", plugin_mod), ("plugin.types", types_mod), ("plugin.exports", exports_mod), ("plugin.imports", imports_mod), ("plugin.imports.host", host_mod)]:
+    sys.modules[k] = v
+
+spec = importlib.util.spec_from_file_location("guest_mod", {mod_path:?})
+mod = importlib.util.module_from_spec(spec)
+sys.modules["guest_mod"] = mod
+spec.loader.exec_module(mod)
+
+g = mod.Guest()
+req = mod.encode_postcard_str("Alice") + mod.encode_varint(0)
+for name, payload, expected in [{py_cases}]:
+    g.apply(payload)
+    resp = g.on_call("demo-py", "request", req)
+    greeting, _ = mod.decode_postcard_str(resp, 0)
+    assert greeting == expected, f"{{name}}: expected {{expected!r}}, got {{greeting!r}}"
+
+for name, payload in [{py_bad}]:
+    try:
+        g.apply(payload)
+    except WitErr:
+        continue
+    raise AssertionError(f"bad case {{name}} unexpectedly succeeded")
+print("OK")
+"#,
+      mod_path = mod_path.to_string_lossy(),
+    );
+    let out = Command::new("python3").args(["-c", &harness]).output().expect("spawn python3");
+    assert!(out.status.success(), "python template entries test failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+  }
+
+  // 2. JS and TS templates
+  {
+    let host_stub = tmp.path().join("host_stub.mjs");
+    std::fs::write(&host_stub, "export function provide() {}\nexport function emit() {}\n").unwrap();
+    let mut js_cases = String::new();
+    for (name, bytes, expected) in &cases {
+      js_cases.push_str(&format!("[{name:?}, Uint8Array.from({bytes:?}), {expected:?}],\n"));
+    }
+    let mut js_bad = String::new();
+    for (name, bytes) in &bad_cases {
+      js_bad.push_str(&format!("[{name:?}, Uint8Array.from({bytes:?})],\n"));
+    }
+    for (label, rel_path, svc, is_ts) in
+      [("js", "crates/cordis-cli/templates/wasm-plugin-js/src/plugin.js", "demo-js", false), ("ts", "crates/cordis-cli/templates/wasm-plugin-ts/src/plugin.ts", "demo-ts", true)]
+    {
+      let raw = std::fs::read_to_string(root.join(rel_path)).unwrap().replace("{{project_name}}", svc).replace("'cordis:plugin/host@1.0.0'", "'./host_stub.mjs'");
+      let ext = if is_ts { "mts" } else { "mjs" };
+      std::fs::write(tmp.path().join(format!("{label}.{ext}")), raw).unwrap();
+      let runner = tmp.path().join(format!("run_{label}.mjs"));
+      std::fs::write(
+        &runner,
+        format!(
+          r#"
+import assert from 'node:assert/strict'
+import {{ guest }} from './{label}.{ext}'
+const dec = new TextDecoder('utf-8', {{ fatal: true }})
+const req = Uint8Array.from([5, 65, 108, 105, 99, 101, 0])
+for (const [name, payload, expected] of [{js_cases}]) {{
+  guest.apply(payload)
+  const resp = guest.onCall({svc:?}, 'request', req)
+  const len = resp[0]
+  const greeting = dec.decode(resp.subarray(1, 1 + len))
+  assert.equal(greeting, expected, name)
+}}
+for (const [name, payload] of [{js_bad}]) {{
+  assert.throws(() => guest.apply(payload), name)
+}}
+console.log('OK')
+"#
+        ),
+      )
+      .unwrap();
+      let mut cmd = Command::new("node");
+      if is_ts {
+        cmd.arg("--experimental-strip-types");
+      }
+      let out = cmd.arg(&runner).current_dir(tmp.path()).output().expect("spawn node");
+      assert!(out.status.success(), "{label} template entries test failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+  }
+
+  // 3. C and C++ templates
+  {
+    let stub_h = r#"
+#ifndef STUB_PLUGIN_H
+#define STUB_PLUGIN_H
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+typedef struct { uint8_t *ptr; size_t len; } plugin_string_t;
+typedef struct { uint8_t *ptr; size_t len; } plugin_list_u8_t;
+static inline void plugin_string_set(plugin_string_t *ret, const char *s) { ret->ptr = (uint8_t *)s; ret->len = strlen(s); }
+static inline void plugin_string_dup(plugin_string_t *ret, const char *s) { size_t n = strlen(s); ret->ptr = (uint8_t *)malloc(n + 1); memcpy(ret->ptr, s, n + 1); ret->len = n; }
+static inline void plugin_string_free(plugin_string_t *ret) { free(ret->ptr); ret->ptr = NULL; ret->len = 0; }
+static inline bool cordis_plugin_host_provide(plugin_string_t *s, plugin_string_t *e) { (void)s; (void)e; return true; }
+static inline bool cordis_plugin_host_emit(plugin_string_t *t, plugin_list_u8_t *d, uint32_t *deliv, plugin_string_t *e) { (void)t; (void)d; *deliv = 0; (void)e; return true; }
+#ifdef __cplusplus
+extern "C" {
+#endif
+bool exports_cordis_plugin_guest_apply(plugin_list_u8_t *config, plugin_string_t *err);
+bool exports_cordis_plugin_guest_on_call(plugin_string_t *service, plugin_string_t *method, plugin_list_u8_t *payload, plugin_list_u8_t *ret, plugin_string_t *err);
+#ifdef __cplusplus
+}
+#endif
+#endif
+"#;
+    std::fs::write(tmp.path().join("plugin.h"), stub_h).unwrap();
+
+    let fmt_c_array = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b}u")).collect::<Vec<_>>().join(", ") };
+    let mut c_body = String::new();
+    for (idx, (_, bytes, expected)) in cases.iter().enumerate() {
+      c_body.push_str(&format!(
+        "  {{ uint8_t b[] = {{ {} }}; plugin_list_u8_t cfg = {{ b, sizeof(b) }}; assert(exports_cordis_plugin_guest_apply(&cfg, &err)); \
+         plugin_list_u8_t ret = {{NULL, 0}}; assert(exports_cordis_plugin_guest_on_call(&svc, &req_m, &req, &ret, &err)); \
+         assert(ret.len > {}u && ret.ptr[0] == {}u && memcmp(ret.ptr + 1, {:?}, {}u) == 0); free(ret.ptr); }}\n",
+        fmt_c_array(bytes),
+        expected.len(),
+        expected.len(),
+        expected,
+        expected.len()
+      ));
+      let _ = idx;
+    }
+    for (_, bytes) in &bad_cases {
+      c_body.push_str(&format!(
+        "  {{ uint8_t b[] = {{ {} }}; plugin_list_u8_t cfg = {{ b, sizeof(b) }}; assert(!exports_cordis_plugin_guest_apply(&cfg, &err)); plugin_string_free(&err); }}\n",
+        fmt_c_array(bytes)
+      ));
+    }
+
+    for (label, rel_path, svc, is_cpp) in
+      [("c-entries", "crates/cordis-cli/templates/wasm-plugin-c/src/plugin.c", "demo-c", false), ("cpp-entries", "crates/cordis-cli/templates/wasm-plugin-cpp/src/plugin.cpp", "demo-cpp", true)]
+    {
+      let ext = if is_cpp { "cpp" } else { "c" };
+      let src_file = tmp.path().join(format!("{label}.{ext}"));
+      let drv_file = tmp.path().join(format!("{label}_drv.c"));
+      let bin_file = tmp.path().join(label);
+      std::fs::write(&src_file, std::fs::read_to_string(root.join(rel_path)).unwrap().replace("{{project_name}}", svc)).unwrap();
+      std::fs::write(
+        &drv_file,
+        format!(
+          "#include <assert.h>\n#include <stdio.h>\n#include \"plugin.h\"\nint main(void) {{\n\
+           plugin_string_t err = {{NULL, 0}};\n\
+           plugin_string_t svc; plugin_string_set(&svc, \"{svc}\");\n\
+           plugin_string_t req_m; plugin_string_set(&req_m, \"request\");\n\
+           uint8_t req_b[] = {{ 5, 'A', 'l', 'i', 'c', 'e', 0 }};\n\
+           plugin_list_u8_t req = {{ req_b, sizeof(req_b) }};\n\
+           {c_body}puts(\"OK\"); return 0;\n}}\n"
+        ),
+      )
+      .unwrap();
+      let comp = if is_cpp {
+        Command::new("c++").args(["-std=c++20", "-fno-exceptions", "-Wall", "-Wextra", "-Werror", "-I"]).arg(tmp.path()).arg(&src_file).arg(&drv_file).arg("-o").arg(&bin_file).output().unwrap()
+      } else {
+        Command::new("cc").args(["-Wall", "-Wextra", "-Werror", "-I"]).arg(tmp.path()).arg(&src_file).arg(&drv_file).arg("-o").arg(&bin_file).output().unwrap()
+      };
+      assert!(comp.status.success(), "{label} compile failed:\n{}", String::from_utf8_lossy(&comp.stderr));
+      let run = Command::new(&bin_file).output().unwrap();
+      assert!(run.status.success(), "{label} run failed:\n{}", String::from_utf8_lossy(&run.stderr));
+    }
+  }
+
+  // 4. Go template
+  {
+    let mod_dir = tmp.path().join("go-entries");
+    std::fs::create_dir_all(mod_dir.join("internal/gen/cordis/plugin/guest")).unwrap();
+    std::fs::create_dir_all(mod_dir.join("internal/gen/cordis/plugin/host")).unwrap();
+    std::fs::create_dir_all(mod_dir.join("stubcm")).unwrap();
+    std::fs::write(mod_dir.join("go.mod"), "module demo-go\n\ngo 1.22\n\nrequire go.bytecodealliance.org/cm v0.0.0\n\nreplace go.bytecodealliance.org/cm => ./stubcm\n").unwrap();
+    std::fs::write(mod_dir.join("stubcm/go.mod"), "module go.bytecodealliance.org/cm\n\ngo 1.22\n").unwrap();
+    std::fs::write(
+      mod_dir.join("stubcm/cm.go"),
+      r#"package cm
+type List[T any] struct { s []T }
+func (l List[T]) Slice() []T { return l.s }
+func ToList[T any](s []T) List[T] { return List[T]{s: s} }
+type Result[Shape any, OK any, Err any] struct { ok OK; err Err; isErr bool }
+func (r Result[Shape, OK, Err]) IsErr() bool { return r.isErr }
+func (r Result[Shape, OK, Err]) OK() *OK { return &r.ok }
+func OK[R any, T any](v T) R { var r R; return r }
+func Err[R any, T any](v T) R { var r R; return r }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+      mod_dir.join("internal/gen/cordis/plugin/guest/guest.go"),
+      r#"package guest
+import "go.bytecodealliance.org/cm"
+var Exports struct {
+	Apply   func(cm.List[uint8]) cm.Result[string, struct{}, string]
+	OnEvent func(string, cm.List[uint8]) cm.Result[string, struct{}, string]
+	OnCall  func(string, string, cm.List[uint8]) cm.Result[string, cm.List[uint8], string]
+	Dispose func()
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+      mod_dir.join("internal/gen/cordis/plugin/host/host.go"),
+      r#"package host
+import "go.bytecodealliance.org/cm"
+func Provide(string) cm.Result[string, struct{}, string] { return cm.OK[cm.Result[string, struct{}, string]](struct{}{}) }
+func Emit(string, cm.List[uint8]) cm.Result[string, uint32, string] { return cm.OK[cm.Result[string, uint32, string]](uint32(0)) }
+"#,
+    )
+    .unwrap();
+    std::fs::write(mod_dir.join("main.go"), std::fs::read_to_string(root.join("crates/cordis-cli/templates/wasm-plugin-go/main.go")).unwrap().replace("{{project_name}}", "demo-go")).unwrap();
+
+    let fmt_go_bytes = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b}")).collect::<Vec<_>>().join(", ") };
+    let mut go_cases = String::new();
+    for (name, bytes, expected) in &cases {
+      let exp_greeting = expected.strip_suffix(", Alice!").unwrap();
+      go_cases.push_str(&format!("\t{{ name: {name:?}, raw: []byte{{{}}}, want: {exp_greeting:?} }},\n", fmt_go_bytes(bytes)));
+    }
+    let mut go_bad = String::new();
+    for (name, bytes) in &bad_cases {
+      go_bad.push_str(&format!("\t{{ name: {name:?}, raw: []byte{{{}}} }},\n", fmt_go_bytes(bytes)));
+    }
+
+    std::fs::write(
+      mod_dir.join("main_test.go"),
+      format!(
+        r#"package main
+
+import (
+	"testing"
+	"go.bytecodealliance.org/cm"
+	"demo-go/internal/gen/cordis/plugin/guest"
+)
+
+func TestWasmConfigEntries(t *testing.T) {{
+	cases := []struct {{
+		name string
+		raw  []byte
+		want string
+	}}{{
+{go_cases}	}}
+	for _, tc := range cases {{
+		guest.Exports.Apply(cm.ToList(tc.raw))
+		if configuredGreeting != tc.want {{
+			t.Fatalf("%s: want %q, got %q", tc.name, tc.want, configuredGreeting)
+		}}
+	}}
+	badCases := []struct {{
+		name string
+		raw  []byte
+	}}{{
+{go_bad}	}}
+	for _, tc := range badCases {{
+		if _, _, err := decodeConfigEntriesGreeting(tc.raw); err == nil {{
+			t.Fatalf("bad %s: decodeConfigEntriesGreeting unexpectedly succeeded", tc.name)
+		}}
+		if _, rest, err := readPostcardString(tc.raw); err == nil && len(rest) == 0 {{
+			t.Fatalf("bad %s: fallback string decode unexpectedly succeeded", tc.name)
+		}}
+	}}
+}}
+"#
+      ),
+    )
+    .unwrap();
+
+    let out = Command::new("go").args(["test", "-v", "."]).current_dir(&mod_dir).output().expect("spawn go test");
+    assert!(out.status.success(), "go template entries test failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+  }
+}

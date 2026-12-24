@@ -1460,3 +1460,303 @@ async fn template_hmr_coalesces_burst_edits_and_invalidates_deduplicated_child_r
   watcher.dispose();
   hmr.dispose();
 }
+
+#[cfg(feature = "template")]
+#[tokio::test]
+async fn template_hmr_tracks_isolated_grouped_and_reloaded_services_via_registry() {
+  use cordis_cli::runtime::config::{EnvLoadOptions, WorkerConfig};
+  use cordis_cli::runtime::worker::NativeRuntime;
+  use cordis_logger::LoggerService;
+
+  let dir = TempDir::new("template-registry-hmr");
+  let page = dir.path().join("page.cordis");
+  std::fs::write(&page, "<p>v1</p>").unwrap();
+
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(
+    &cfg_path, r#"
+- id: iso-tpl
+  name: "@cordisjs/template"
+  isolate:
+    "std:template": true
+- id: grp
+  name: "@cordisjs/group"
+  config:
+    - id: grp-tpl
+      name: "@cordisjs/template"
+"#,
+  )
+  .unwrap();
+
+  let logger_svc = LoggerService::new();
+  let cfg = WorkerConfig {
+    path: cfg_path.to_string_lossy().into_owned(),
+    base_url: Some(dir.path().to_string_lossy().into_owned()),
+    watch: true,
+    env: EnvLoadOptions { no_env: true, ..Default::default() },
+    ..Default::default()
+  };
+  let rt = NativeRuntime::boot_with_env(&cfg, &logger_svc.logger("test"), None).await.expect("boot runtime");
+
+  let initial_svcs = rt.template_services().active_services();
+  assert_eq!(initial_svcs.len(), 2, "expected both isolated and grouped TemplateService instances in registry");
+  for svc in &initial_svcs {
+    svc.register_template("page.cordis", "<p>v1</p>").unwrap();
+  }
+
+  let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: Duration::from_millis(60), max_wait: Duration::from_millis(200), ..Default::default() });
+  hmr.bind_template_registry(rt.template_services());
+  let fs = setup_local_fs();
+  let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
+  let watcher = hmr.watch_dir(&fs, dir_url).unwrap();
+  wait_watcher_ready(&watcher).await;
+
+  let mut rx = hmr.subscribe();
+  std::fs::write(&page, "<p>v2</p>").unwrap();
+
+  let ev = tokio::time::timeout(Duration::from_secs(4), async {
+    loop {
+      let env = rx.recv().await.unwrap();
+      if matches!(env.event, ReloadEvent::FullReload { .. }) {
+        return env.event;
+      }
+    }
+  })
+  .await
+  .expect("receive FullReload for isolated & grouped templates");
+  assert!(matches!(ev, ReloadEvent::FullReload { .. }));
+  for svc in &initial_svcs {
+    assert!(svc.get_by_path("page.cordis").is_none(), "expected isolated/grouped cache invalidation");
+  }
+
+  // Hot-reload cordis.yml: remove old isolated + grouped template plugins and add a brand-new one.
+  let old_svcs = initial_svcs;
+  for svc in &old_svcs {
+    svc.register_template("page.cordis", "<p>stale</p>").unwrap();
+  }
+  std::fs::write(
+    &cfg_path, r#"
+- id: reloaded-tpl
+  name: "@cordisjs/template"
+  isolate:
+    "std:template": reloaded
+"#,
+  )
+  .unwrap();
+
+  let new_svc = tokio::time::timeout(Duration::from_secs(4), async {
+    loop {
+      let active = rt.template_services().active_services();
+      if active.len() == 1 && old_svcs.iter().all(|old| !Arc::ptr_eq(&old.cache(), &active[0].cache())) {
+        return active.into_iter().next().unwrap();
+      }
+      tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+  })
+  .await
+  .expect("cordis.yml hot-reload must register new TemplateService and unregister old ones");
+
+  new_svc.register_template("page.cordis", "<p>v2</p>").unwrap();
+  while rx.try_recv().is_ok() {}
+
+  std::fs::write(&page, "<p>v3</p>").unwrap();
+  let ev2 = tokio::time::timeout(Duration::from_secs(4), async {
+    loop {
+      let env = rx.recv().await.unwrap();
+      if matches!(env.event, ReloadEvent::FullReload { .. }) {
+        return env.event;
+      }
+    }
+  })
+  .await
+  .expect("receive FullReload for newly hot-reloaded TemplateService");
+  assert!(matches!(ev2, ReloadEvent::FullReload { .. }));
+  assert!(new_svc.get_by_path("page.cordis").is_none(), "new TemplateService cache must invalidate");
+  for old in &old_svcs {
+    assert!(old.get_by_path("page.cordis").is_some(), "disposed old TemplateService cache must no longer have an active TemplateWatcher");
+  }
+
+  watcher.dispose();
+  hmr.dispose();
+  rt.shutdown().await;
+}
+
+#[cfg(feature = "template")]
+#[tokio::test]
+async fn template_hmr_allows_ancestor_build_and_out_dirs_while_ignoring_inner_dist() {
+  use cordis_cli::runtime::config::{EnvLoadOptions, WorkerConfig};
+  use cordis_cli::runtime::worker::NativeRuntime;
+  use cordis_logger::LoggerService;
+
+  let base = TempDir::new("ancestor-ignored");
+  let project_dir = base.path().join("build/out/my-site");
+  let pages_dir = project_dir.join("pages");
+  let inner_dist = project_dir.join("dist");
+  std::fs::create_dir_all(&pages_dir).unwrap();
+  std::fs::create_dir_all(&inner_dist).unwrap();
+
+  let home_tpl = pages_dir.join("home.cordis");
+  let dist_tpl = inner_dist.join("generated.cordis");
+  std::fs::write(&home_tpl, "<p>home1</p>").unwrap();
+  std::fs::write(&dist_tpl, "<p>dist1</p>").unwrap();
+
+  let cfg_path = project_dir.join("cordis.yml");
+  std::fs::write(
+    &cfg_path, r#"
+- id: tpl
+  name: "@cordisjs/template"
+"#,
+  )
+  .unwrap();
+
+  let logger_svc = LoggerService::new();
+  let cfg = WorkerConfig {
+    path: cfg_path.to_string_lossy().into_owned(),
+    base_url: Some(project_dir.to_string_lossy().into_owned()),
+    watch: false,
+    env: EnvLoadOptions { no_env: true, ..Default::default() },
+    ..Default::default()
+  };
+  let rt = NativeRuntime::boot_with_env(&cfg, &logger_svc.logger("test"), None).await.expect("boot runtime");
+  let svc = rt.template_services().active_services().into_iter().next().expect("active template service");
+  svc.register_template("pages/home.cordis", "<p>home1</p>").unwrap();
+
+  let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: Duration::from_millis(60), max_wait: Duration::from_millis(200), ..Default::default() });
+  hmr.bind_template_registry(rt.template_services());
+  let fs = setup_local_fs();
+  let dir_url = url::Url::from_directory_path(&project_dir).unwrap();
+  let watcher = hmr.watch_dir(&fs, dir_url).unwrap();
+  wait_watcher_ready(&watcher).await;
+
+  let mut rx = hmr.subscribe();
+
+  // 1. Editing inside <project_root>/dist must remain ignored.
+  std::fs::write(&dist_tpl, "<p>dist2</p>").unwrap();
+  let dist_ev = tokio::time::timeout(Duration::from_millis(300), async {
+    loop {
+      let env = rx.recv().await.unwrap();
+      if matches!(env.event, ReloadEvent::FullReload { .. }) {
+        return env.event;
+      }
+    }
+  })
+  .await;
+  assert!(dist_ev.is_err(), "edits under <project_root>/dist must stay ignored, got {dist_ev:?}");
+
+  // 2. Editing pages/home.cordis under ancestor build/out/my-site MUST emit FullReload.
+  std::fs::write(&home_tpl, "<p>home2</p>").unwrap();
+  let home_ev = tokio::time::timeout(Duration::from_secs(4), async {
+    loop {
+      let env = rx.recv().await.unwrap();
+      if matches!(env.event, ReloadEvent::FullReload { .. }) {
+        return env.event;
+      }
+    }
+  })
+  .await
+  .expect("template edit under ancestor build/out directories must emit FullReload");
+  assert!(matches!(home_ev, ReloadEvent::FullReload { .. }));
+  assert!(svc.get_by_path("pages/home.cordis").is_none());
+
+  watcher.dispose();
+  hmr.dispose();
+  rt.shutdown().await;
+}
+
+#[cfg(feature = "template")]
+#[tokio::test]
+async fn native_runtime_ledger_out_collects_root_isolated_grouped_and_reloaded_template_ledgers() {
+  use cordis_cli::runtime::config::{EnvLoadOptions, WorkerConfig};
+  use cordis_cli::runtime::worker::NativeRuntime;
+  use cordis_integrity::IntegrityLedger;
+  use cordis_logger::LoggerService;
+  use cordis_template::{TemplateConfig, TemplateService};
+
+  let dir = TempDir::new("template-ledger-out");
+  let ledger_path = dir.path().join("unified.ledger");
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(
+    &cfg_path,
+    r#"
+- id: iso-tpl
+  name: "@cordisjs/template"
+  isolate:
+    "std:template": true
+- id: grp
+  name: "@cordisjs/group"
+  config:
+    - id: grp-tpl
+      name: "@cordisjs/template"
+      isolate:
+        "std:template": grp
+"#,
+  )
+  .unwrap();
+
+  let logger_svc = LoggerService::new();
+  let cfg = WorkerConfig {
+    path: cfg_path.to_string_lossy().into_owned(),
+    base_url: Some(dir.path().to_string_lossy().into_owned()),
+    watch: false,
+    ledger_out: Some(ledger_path.to_string_lossy().into_owned()),
+    env: EnvLoadOptions { no_env: true, ..Default::default() },
+    ..Default::default()
+  };
+  let rt = NativeRuntime::boot_with_env(&cfg, &logger_svc.logger("test"), None).await.expect("boot runtime");
+
+  // Provide an extra root TemplateService on rt.ctx() as well.
+  let root_svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+  let _root_prov = rt.ctx().provide(Arc::clone(&root_svc)).expect("provide root TemplateService");
+  root_svc.register_template("root.cordis", "<p>root</p>").unwrap();
+
+  let initial_svcs = rt.template_services().active_services();
+  assert_eq!(initial_svcs.len(), 2);
+  initial_svcs[0].register_template("iso.cordis", "<p>iso</p>").unwrap();
+  initial_svcs[1].register_template("grp.cordis", "<p>grp</p>").unwrap();
+
+  // Reload cordis.yml to replace iso-tpl with reloaded-tpl so iso-tpl's ledger is archived on dispose.
+  std::fs::write(
+    &cfg_path,
+    r#"
+- id: reloaded-tpl
+  name: "@cordisjs/template"
+  isolate:
+    "std:template": reloaded
+- id: grp
+  name: "@cordisjs/group"
+  config:
+    - id: grp-tpl
+      name: "@cordisjs/template"
+      isolate:
+        "std:template": grp
+"#,
+  )
+  .unwrap();
+  rt.include().refresh().await.expect("refresh cordis.yml");
+  rt.include().settle().await.expect("settle cordis.yml");
+
+  let post_reload_svcs = rt.template_services().active_services();
+  assert_eq!(post_reload_svcs.len(), 2);
+  let reloaded_svc = post_reload_svcs.iter().find(|s| initial_svcs.iter().all(|old| !Arc::ptr_eq(&old.cache(), &s.cache()))).expect("find newly created reloaded TemplateService");
+  reloaded_svc.register_template("reloaded.cordis", "<p>reloaded</p>").unwrap();
+
+  let expected_entries: std::collections::HashSet<_> = [
+    cordis_core::lock::read(&root_svc.cache()).ledger().clone(),
+    cordis_core::lock::read(&initial_svcs[0].cache()).ledger().clone(),
+    cordis_core::lock::read(&initial_svcs[1].cache()).ledger().clone(),
+    cordis_core::lock::read(&reloaded_svc.cache()).ledger().clone(),
+  ]
+  .into_iter()
+  .flat_map(|l| l.iter().map(|e| (e.kind.clone(), e.payload_hash)).collect::<Vec<_>>())
+  .collect();
+  assert!(expected_entries.len() >= 4, "expected at least 4 distinct template ledger entries across root/iso/grp/reloaded, got {}", expected_entries.len());
+
+  rt.shutdown().await;
+
+  let bytes = std::fs::read(&ledger_path).expect("read unified ledger output");
+  let unified = IntegrityLedger::from_postcard_verified(&bytes).expect("decode and verify unified ledger");
+  let exported_entries: std::collections::HashSet<_> = unified.iter().map(|e| (e.kind.clone(), e.payload_hash)).collect();
+  for entry in &expected_entries {
+    assert!(exported_entries.contains(entry), "missing template ledger entry {entry:?} in unified --ledger-out");
+  }
+}
