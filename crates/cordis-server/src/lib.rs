@@ -305,9 +305,107 @@ fn canonical_method(m: &str) -> Cow<'static, str> {
     _ => Cow::Owned(m.to_ascii_uppercase()),
   }
 }
-fn empty_params() -> Arc<RouteParams> {
-  static EMPTY: LazyLock<Arc<RouteParams>> = LazyLock::new(Arc::default);
-  Arc::clone(&EMPTY)
+fn empty_params_ref() -> &'static RouteParams {
+  static EMPTY: LazyLock<RouteParams> = LazyLock::new(RouteParams::default);
+  &EMPTY
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct NativeBytesWriter(ntex::util::BytesMut);
+#[cfg(not(target_arch = "wasm32"))]
+impl std::io::Write for NativeBytesWriter {
+  fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    self.0.extend_from_slice(buf);
+    Ok(buf.len())
+  }
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const INLINE_PARAMS: usize = 4;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+enum ParamVal {
+  #[default]
+  Empty,
+  Slice(u32, u32),
+  Owned(String),
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl ParamVal {
+  fn as_str<'a>(&'a self, path: &'a str) -> &'a str {
+    match self {
+      Self::Empty => "",
+      Self::Slice(s, e) => &path[*s as usize..*e as usize],
+      Self::Owned(s) => s.as_str(),
+    }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct MatchedParams {
+  names: Arc<[Arc<str>]>,
+  wildcard_name: Option<Arc<str>>,
+  inline: [ParamVal; INLINE_PARAMS],
+  inline_len: u8,
+  overflow: Vec<ParamVal>,
+  wildcard: Option<ParamVal>,
+  materialized: OnceLock<RouteParams>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl MatchedParams {
+  fn val_at(&self, idx: usize) -> Option<&ParamVal> {
+    let n = self.inline_len as usize;
+    if idx < n { self.inline.get(idx) } else { self.overflow.get(idx - n) }
+  }
+  fn get<'a>(&'a self, key: &str, path: &'a str) -> Option<&'a str> {
+    if self.wildcard_name.as_deref() == Some(key)
+      && let Some(w) = &self.wildcard
+    {
+      return Some(w.as_str(path));
+    }
+    for (i, name) in self.names.iter().enumerate().rev() {
+      if name.as_ref() == key {
+        return self.val_at(i).map(|v| v.as_str(path));
+      }
+    }
+    None
+  }
+  fn for_each_named<'a>(&'a self, path: &'a str, mut f: impl FnMut(&'a str, &'a str)) {
+    let wn = self.wildcard_name.as_deref();
+    for (i, name) in self.names.iter().enumerate() {
+      let k = name.as_ref();
+      if wn == Some(k) && self.wildcard.is_some() {
+        continue;
+      }
+      if self.names[i + 1..].iter().any(|later| later.as_ref() == k) {
+        continue;
+      }
+      if let Some(v) = self.val_at(i) {
+        f(k, v.as_str(path));
+      }
+    }
+    if let (Some(k), Some(w)) = (wn, &self.wildcard) {
+      f(k, w.as_str(path));
+    }
+  }
+  fn to_route_params(&self, path: &str) -> RouteParams {
+    let mut named = BTreeMap::new();
+    for (i, name) in self.names.iter().enumerate() {
+      if let Some(v) = self.val_at(i) {
+        named.insert(name.to_string(), v.as_str(path).to_owned());
+      }
+    }
+    let wildcard = self.wildcard.as_ref().map(|w| w.as_str(path).to_owned());
+    if let (Some(wn), Some(wv)) = (&self.wildcard_name, &wildcard) {
+      named.insert(wn.to_string(), wv.clone());
+    }
+    RouteParams { named, wildcard }
+  }
 }
 
 type AppStateMap = HashMap<TypeId, Arc<dyn Any + Send + Sync>>;
@@ -331,7 +429,8 @@ struct RequestInner {
 #[derive(Clone)]
 pub struct Request {
   inner: Arc<RequestInner>,
-  params: Arc<RouteParams>,
+  #[cfg(not(target_arch = "wasm32"))]
+  params: Option<Arc<MatchedParams>>,
 }
 impl Request {
   pub fn new(m: impl Into<String>, u: impl Into<String>, h: Headers, b: Option<Vec<u8>>, lim: BodyLimit) -> Self {
@@ -438,7 +537,11 @@ impl Request {
       extensions: Extensions::default(),
       app_state: OnceLock::new(),
     };
-    Self { inner: Arc::new(inner), params: empty_params() }
+    Self {
+      inner: Arc::new(inner),
+      #[cfg(not(target_arch = "wasm32"))]
+      params: None,
+    }
   }
   pub fn has_valid_target(&self) -> bool {
     let (m, t) = (self.method(), self.url());
@@ -487,13 +590,25 @@ impl Request {
     pub fn header(&self, k: &str) -> Option<Cow<'_, str>> => self.inner.headers.get_cow(k);
     pub fn header_first(&self, k: &str) -> Option<&str> => self.inner.headers.get_first(k);
     pub fn accepts['a](&self, offered: &'a [&'a str]) -> Option<&'a str> => http::accept::negotiate_media_type(self.inner.headers.get_cow("accept").as_deref(), offered);
-    pub fn params(&self) -> &RouteParams => &self.params;
-    pub fn param(&self, k: &str) -> Option<&str> => self.params.get(k);
-    pub fn param_as[T: FromStr](&self, key: &str) -> Res<T> where [T::Err: Display] => self.params.get(key).ok_or_else(|| ServerError::bad_request(format!("missing route parameter: {key}")).with_code("INVALID_PARAM"))?.parse::<T>().map_err(|e| ServerError::bad_request(format!("invalid route parameter '{key}': {e}")).with_code("INVALID_PARAM"));
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn params(&self) -> &RouteParams => match self.params.as_deref() { Some(p) => p.materialized.get_or_init(|| p.to_route_params(self.path())), None => empty_params_ref() };
+    #[cfg(target_arch = "wasm32")]
+    pub fn params(&self) -> &RouteParams => empty_params_ref();
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn param(&self, k: &str) -> Option<&str> => self.params.as_deref().and_then(|p| p.get(k, self.path()));
+    #[cfg(target_arch = "wasm32")]
+    pub fn param(&self, _k: &str) -> Option<&str> => None;
+    pub fn param_as[T: FromStr](&self, key: &str) -> Res<T> where [T::Err: Display] => self.param(key).ok_or_else(|| ServerError::bad_request(format!("missing route parameter: {key}")).with_code("INVALID_PARAM"))?.parse::<T>().map_err(|e| ServerError::bad_request(format!("invalid route parameter '{key}': {e}")).with_code("INVALID_PARAM"));
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn params_as[T: DeserializeOwned](&self) -> Res<T> => {
-      let encoded = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(self.params.named.iter().map(|(k, v)| (k.as_str(), v.as_str()))).finish();
-      serde_urlencoded::from_str(&encoded).map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_PARAM"))
+      let mut ser = url::form_urlencoded::Serializer::new(String::new());
+      if let Some(p) = self.params.as_deref() {
+        p.for_each_named(self.path(), |k, v| { ser.append_pair(k, v); });
+      }
+      serde_urlencoded::from_str(&ser.finish()).map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_PARAM"))
     };
+    #[cfg(target_arch = "wasm32")]
+    pub fn params_as[T: DeserializeOwned](&self) -> Res<T> => serde_urlencoded::from_str("").map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_PARAM"));
     pub fn insert_ext[T: Send + Sync + 'static](&self, value: T) -> Option<Arc<T>> => write(&self.inner.extensions.0).get_or_insert_with(HashMap::new).insert(TypeId::of::<T>(), Arc::new(value)).and_then(|p| p.downcast::<T>().ok());
     pub fn ext[T: Send + Sync + 'static](&self) -> Option<Arc<T>> => read(&self.inner.extensions.0).as_ref().and_then(downcast_arc);
     pub fn remove_ext[T: Send + Sync + 'static](&self) -> Option<Arc<T>> => write(&self.inner.extensions.0).as_mut().and_then(|m| m.remove(&TypeId::of::<T>())).and_then(|v| v.downcast::<T>().ok());
@@ -503,7 +618,7 @@ impl Request {
     #[cfg(not(target_arch = "wasm32"))]
     fn attach_app_state(&self, state: Arc<AppStateMap>) => { let _ = self.inner.app_state.set(state); };
     #[cfg(not(target_arch = "wasm32"))]
-    fn with_params_arc(&self, params: Arc<RouteParams>) -> Self => Self { inner: Arc::clone(&self.inner), params };
+    fn with_params_arc(&self, params: Arc<MatchedParams>) -> Self => Self { inner: Arc::clone(&self.inner), params: Some(params) };
     #[cfg(not(target_arch = "wasm32"))]
     fn set_body_limit(&self, lim: BodyLimit) => { self.inner.body_limit.store(Self::limit_to_usize(lim), Ordering::Release); };
     pub fn cookie(&self, name: &str) -> Option<&str> => self.cookies().get(name).map(String::as_str);
@@ -697,7 +812,20 @@ impl Response {
     pub fn native_stream(&self, s: BoxNativeByteStream) -> &Self => { lock(&self.inner).set_native(Some(NativeBody::Stream(s))); self };
     pub fn text(&self, text: impl Into<String>) -> &Self => self.finish_with_ct("text/plain; charset=utf-8", false, text.into().into_bytes());
     pub fn html(&self, html: impl Into<String>) -> &Self => self.finish_with_ct("text/html; charset=utf-8", false, html.into().into_bytes());
-    pub fn json[T: Serialize](&self, v: &T) -> Res<&Self> => Ok(self.finish_with_ct("application/json", true, serde_json::to_vec(v).map_err(|e| ServerError::internal(e.to_string()))?));
+    pub fn json[T: Serialize](&self, v: &T) -> Res<&Self> => {
+      #[cfg(not(target_arch = "wasm32"))]
+      {
+        let mut w = NativeBytesWriter::default();
+        serde_json::to_writer(&mut w, v).map_err(|e| ServerError::internal(e.to_string()))?;
+        let mut g = lock(&self.inner);
+        g.data.headers.set_str("content-type", "application/json");
+        let b = w.0.freeze();
+        g.set_native((!b.is_empty()).then_some(NativeBody::Bytes(b)));
+        Ok(self)
+      }
+      #[cfg(target_arch = "wasm32")]
+      Ok(self.finish_with_ct("application/json", true, serde_json::to_vec(v).map_err(|e| ServerError::internal(e.to_string()))?))
+    };
     pub fn postcard[T: Serialize](&self, value: &T) -> Res<&Self> => Ok(self.finish_with_ct(crate::protocol::POSTCARD_CONTENT_TYPE, true, postcard::to_allocvec(value)?));
     /// Appends a formatted `Set-Cookie` header using `http::cookie::format_set_cookie`.
     pub fn set_cookie(&self, name: &str, value: &str, options: &http::cookie::CookieOptions) -> Res<&Self> => Ok(self.append_header("set-cookie", http::cookie::format_set_cookie(name, value, options)?));
@@ -846,13 +974,11 @@ impl RouteParams {
 #[cfg(not(target_arch = "wasm32"))]
 mod native_rt {
   #[cfg(feature = "compression")]
-  use super::{BoxByteStream, ServerError};
-  use super::{RouteParams, RoutePath, http, protocol};
-  #[cfg(feature = "compression")]
-  use bytes::Bytes;
+  use super::{BoxNativeByteStream, NativeBytes, ServerError};
+  use super::{INLINE_PARAMS, MatchedParams, ParamVal, RoutePath, http, protocol};
   use std::borrow::Cow;
   use std::collections::{BTreeMap, BTreeSet, HashMap};
-  use std::sync::Arc;
+  use std::sync::{Arc, OnceLock};
 
   const M_GET: u16 = 1 << 0;
   const M_HEAD: u16 = 1 << 1;
@@ -911,27 +1037,56 @@ mod native_rt {
     }
     ALLOW_METHODS.into_iter().filter_map(|(name, bit)| ((mask & bit) != 0).then_some(name)).collect::<Vec<_>>().join(", ")
   }
-  fn build_route_params(pnames: &[String], wname: Option<&str>, vals: &[&str], wc: Option<Cow<'_, str>>) -> Option<Arc<RouteParams>> {
-    let wc = wc.map(Cow::into_owned);
+  fn cow_to_param_val(full_path: &str, s: Cow<'_, str>) -> ParamVal {
+    match s {
+      Cow::Borrowed("") => ParamVal::Empty,
+      Cow::Borrowed(sub) => {
+        let base = full_path.as_ptr() as usize;
+        let ptr = sub.as_ptr() as usize;
+        let end = ptr.saturating_add(sub.len());
+        if ptr >= base
+          && end <= base.saturating_add(full_path.len())
+          && let (Ok(st), Ok(en)) = (u32::try_from(ptr - base), u32::try_from(end - base))
+        {
+          return ParamVal::Slice(st, en);
+        }
+        ParamVal::Owned(sub.to_owned())
+      }
+      Cow::Owned(owned) => ParamVal::Owned(owned),
+    }
+  }
+  fn build_route_params(full_path: &str, pnames: &Arc<[Arc<str>]>, wname: Option<&Arc<str>>, vals: &[&str], wc: Option<Cow<'_, str>>) -> Option<Arc<MatchedParams>> {
+    let wc = wc.map(|w| cow_to_param_val(full_path, w));
     if pnames.is_empty() && wname.is_none() {
-      return wc.map(|w| Arc::new(RouteParams { named: BTreeMap::new(), wildcard: Some(w) }));
+      return wc.map(|w| {
+        Arc::new(MatchedParams { names: Arc::clone(pnames), wildcard_name: None, inline: Default::default(), inline_len: 0, overflow: Vec::new(), wildcard: Some(w), materialized: OnceLock::new() })
+      });
     }
-    let mut named: BTreeMap<_, _> = pnames.iter().zip(vals.iter()).map(|(k, v)| (k.clone(), http::decode_percent_lenient(v).into_owned())).collect();
-    if let (Some(wn), Some(wv)) = (wname, &wc) {
-      named.insert(wn.to_owned(), wv.clone());
+    let mut inline: [ParamVal; INLINE_PARAMS] = Default::default();
+    let mut inline_len = 0u8;
+    let mut overflow = Vec::new();
+    for &v in vals.iter().take(pnames.len()) {
+      let pv = cow_to_param_val(full_path, http::decode_percent_lenient(v));
+      if (inline_len as usize) < INLINE_PARAMS {
+        inline[inline_len as usize] = pv;
+        inline_len += 1;
+      } else {
+        overflow.push(pv);
+      }
     }
-    Some(Arc::new(RouteParams { named, wildcard: wc }))
+    Some(Arc::new(MatchedParams { names: Arc::clone(pnames), wildcard_name: wname.cloned(), inline, inline_len, overflow, wildcard: wc, materialized: OnceLock::new() }))
   }
 
+  #[derive(Clone)]
   struct CompiledRoute<E> {
     id: u64,
     method_mask: u16,
     method: String,
-    params: Vec<String>,
-    wildcard: Option<String>,
+    params: Arc<[Arc<str>]>,
+    wildcard: Option<Arc<str>>,
     entry: E,
   }
-  #[derive(Default)]
+  #[derive(Clone, Default)]
   struct MaskCounts {
     mask: u16,
     counts: [u32; 11],
@@ -954,10 +1109,12 @@ mod native_rt {
       }
     }
   }
+  #[derive(Clone)]
   struct ExactPathEntry<E> {
     bits: MaskCounts,
     routes: BTreeMap<u64, CompiledRoute<E>>,
   }
+  #[derive(Clone)]
   struct DynamicRadixNode<E> {
     bits: MaskCounts,
     stat: HashMap<String, DynamicRadixNode<E>>,
@@ -1084,17 +1241,19 @@ mod native_rt {
     }
   }
 
+  #[derive(Clone)]
   enum RouteLocation {
     Exact(String),
     Dynamic(String),
   }
   pub enum RouteLookup<E> {
-    Single(E, Option<Arc<RouteParams>>),
-    Matched(Vec<(u64, E, Option<Arc<RouteParams>>)>),
+    Single(E, Option<Arc<MatchedParams>>),
+    Matched(Vec<(u64, E, Option<Arc<MatchedParams>>)>),
     MethodNotAllowed(String),
-    OtherMethods(Vec<(u64, E, Option<Arc<RouteParams>>)>),
+    OtherMethods(Vec<(u64, E, Option<Arc<MatchedParams>>)>),
     NotFound,
   }
+  #[derive(Clone)]
   pub struct RouteTable<E> {
     exact: HashMap<String, ExactPathEntry<E>>,
     dynamic_root: DynamicRadixNode<E>,
@@ -1112,19 +1271,19 @@ mod native_rt {
       let norm = RoutePath::new(pattern).0;
       let segs = path_segs(&norm);
       let method_mask = method_bit(&method);
-      let (mut params, mut wildcard, mut is_dynamic) = (Vec::new(), None, false);
+      let (mut params, mut wildcard, mut is_dynamic) = (Vec::<Arc<str>>::new(), None::<Arc<str>>, false);
       for &s in &segs {
         if let Some(w) = s.strip_prefix('*') {
           is_dynamic = true;
-          wildcard = (!w.is_empty()).then(|| w.to_owned());
+          wildcard = (!w.is_empty()).then(|| Arc::from(w));
           break;
         }
         if let Some(p) = s.strip_prefix(':') {
           is_dynamic = true;
-          params.push(p.to_owned());
+          params.push(Arc::from(p));
         }
       }
-      let compiled = CompiledRoute { id, method_mask, method, params, wildcard, entry };
+      let compiled = CompiledRoute { id, method_mask, method, params: Arc::from(params), wildcard, entry };
       if is_dynamic {
         self.dynamic_root.insert(&segs, compiled);
         self.dynamic_count += 1;
@@ -1164,9 +1323,10 @@ mod native_rt {
       self.descriptors.values().map(|d| (**d).clone()).collect()
     }
     fn visit_matching<'a>(
-      &self, exact_hit: Option<&ExactPathEntry<E>>, trimmed: &'a str, mask: u16, cap: &mut ParamBuf<'a>, pred: impl Fn(&CompiledRoute<E>) -> bool,
-      mut on_hit: impl FnMut(u64, E, Option<Arc<RouteParams>>),
+      &self, exact_hit: Option<&ExactPathEntry<E>>, paths: (&'a str, &'a str), mask: u16, cap: &mut ParamBuf<'a>, pred: impl Fn(&CompiledRoute<E>) -> bool,
+      mut on_hit: impl FnMut(u64, E, Option<Arc<MatchedParams>>),
     ) {
+      let (full_path, trimmed) = paths;
       if let Some(ex) = exact_hit
         && (ex.bits.mask & mask) != 0
       {
@@ -1180,19 +1340,19 @@ mod native_rt {
         cap.clear();
         self.dynamic_root.visit(trimmed, mask, cap, &mut |r, cap, wc| {
           if pred(r) {
-            on_hit(r.id, r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, wc.map(decode_wildcard)));
+            on_hit(r.id, r.entry.clone(), build_route_params(full_path, &r.params, r.wildcard.as_ref(), cap, wc.map(decode_wildcard)));
           }
         });
       }
     }
     fn collect_matching<'a>(
-      &self, exact_hit: Option<&ExactPathEntry<E>>, trimmed: &'a str, mask: u16, cap: &mut ParamBuf<'a>, pred: impl Fn(&CompiledRoute<E>) -> bool,
-    ) -> Vec<(u64, E, Option<Arc<RouteParams>>)> {
+      &self, exact_hit: Option<&ExactPathEntry<E>>, paths: (&'a str, &'a str), mask: u16, cap: &mut ParamBuf<'a>, pred: impl Fn(&CompiledRoute<E>) -> bool,
+    ) -> Vec<(u64, E, Option<Arc<MatchedParams>>)> {
       let mut out = Vec::new();
-      self.visit_matching(exact_hit, trimmed, mask, cap, pred, |id, e, p| out.push((id, e, p)));
+      self.visit_matching(exact_hit, paths, mask, cap, pred, |id, e, p| out.push((id, e, p)));
       out
     }
-    fn finish_other_methods(&self, other_mask: u16, has_route_check: bool, others: impl FnOnce() -> Vec<(u64, E, Option<Arc<RouteParams>>)>) -> RouteLookup<E> {
+    fn finish_other_methods(&self, other_mask: u16, has_route_check: bool, others: impl FnOnce() -> Vec<(u64, E, Option<Arc<MatchedParams>>)>) -> RouteLookup<E> {
       if other_mask == 0 {
         RouteLookup::NotFound
       } else if !has_route_check && (other_mask & M_CUSTOM) == 0 {
@@ -1228,11 +1388,11 @@ mod native_rt {
         });
       }
       let mut cap = ParamBuf::new();
-      let mut first: Option<(u64, E, Option<Arc<RouteParams>>)> = None;
-      let mut multi: Vec<(u64, E, Option<Arc<RouteParams>>)> = Vec::new();
+      let mut first: Option<(u64, E, Option<Arc<MatchedParams>>)> = None;
+      let mut multi: Vec<(u64, E, Option<Arc<MatchedParams>>)> = Vec::new();
       self.visit_matching(
         exact_hit,
-        trimmed,
+        (path, trimmed),
         req_mask,
         &mut cap,
         |r| method_matches(r.method_mask, &r.method, req_mask, method),
@@ -1261,12 +1421,12 @@ mod native_rt {
       cap.clear();
       self.dynamic_root.visit(trimmed, !M_ALL, &mut cap, &mut |r, _, _| other_mask |= r.method_mask & !M_ALL);
       self.finish_other_methods(other_mask, has_route_check, || {
-        self.collect_matching(exact_hit, trimmed, !M_ALL, &mut cap, |r| r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method))
+        self.collect_matching(exact_hit, (path, trimmed), !M_ALL, &mut cap, |r| r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method))
       })
     }
   }
 
-  #[derive(Default)]
+  #[derive(Clone, Default)]
   pub(super) struct PrefixIndex {
     by_prefix: HashMap<String, BTreeSet<u64>>,
     entries: HashMap<u64, String>,
@@ -1312,12 +1472,16 @@ mod native_rt {
     if rp.as_str() == "/" { String::new() } else { rp.0 }
   }
   #[cfg(feature = "compression")]
-  pub async fn compress_bytes_inner(enc: protocol::CompressionEncoding, input: Bytes) -> std::io::Result<Bytes> {
-    cordis_http::codec::compress_bytes_async(enc, input, http::compression::BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD).await
+  pub async fn compress_bytes_native_inner<B: AsRef<[u8]> + Send + 'static>(enc: protocol::CompressionEncoding, input: B) -> std::io::Result<NativeBytes> {
+    cordis_http::codec::compress_bytes_native_async(enc, input, http::compression::BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD).await
   }
   #[cfg(feature = "compression")]
-  pub fn compress_stream_inner(enc: protocol::CompressionEncoding, inp: BoxByteStream) -> BoxByteStream {
-    cordis_http::codec::compress_stream(enc, inp, http::compression::BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, |e| ServerError::internal(e.to_string()))
+  pub fn compress_stream_native_inner<B, S>(enc: protocol::CompressionEncoding, inp: S) -> BoxNativeByteStream
+  where
+    B: AsRef<[u8]> + Default + Send + 'static,
+    S: futures_util::Stream<Item = Result<B, ServerError>> + Send + Unpin + 'static,
+  {
+    cordis_http::codec::compress_stream_native(enc, inp, http::compression::BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, |e| ServerError::internal(e.to_string()))
   }
 }
 
@@ -1873,9 +2037,10 @@ pub mod http {
 pub mod server {
   use super::native_rt::{PrefixIndex, RouteLookup, RouteTable, prefix_from_path};
   #[cfg(feature = "compression")]
-  use super::native_rt::{compress_bytes_inner, compress_stream_inner};
+  use super::native_rt::{compress_bytes_native_inner, compress_stream_native_inner};
   use super::{
-    AppStateMap, FinalizedBody, Headers, HttpResponseData, IncomingBody, IntoResponse, NativeBody, NativeBytes, NativeChunkAcc, Request, Response, RouteParams, RoutePath, extend_ntex_headers,
+    AppStateMap, FinalizedBody, Headers, HttpResponseData, IncomingBody, IntoResponse, MatchedParams, NativeBody, NativeBytes, NativeBytesWriter, NativeChunkAcc, Request, Response, RoutePath,
+    extend_ntex_headers,
   };
   use crate::events::*;
   #[cfg(feature = "compression")]
@@ -1912,7 +2077,7 @@ pub mod server {
   type PreHook = Arc<dyn Fn(Request, Response) -> RouteOut + Send + Sync + 'static>;
   type OnSendHook = Arc<dyn Fn(Request, Response) -> OnSendOut + Send + Sync + 'static>;
   type OnErrorHook = Arc<dyn Fn(ServerError, Request, Response) -> OnSendOut + Send + Sync + 'static>;
-  type ChainCtx = Arc<(Arc<ServerState>, Request, Response, Vec<(u64, Arc<RouteEntry>, Option<Arc<RouteParams>>)>, RequestDeadline)>;
+  type ChainCtx = Arc<(Arc<ServerState>, Request, Response, Vec<(u64, Arc<RouteEntry>, Option<Arc<MatchedParams>>)>, RequestDeadline)>;
   pub type RouteNext = Arc<dyn Fn() -> RouteOut + Send + Sync + 'static>;
   pub type HttpMiddleware = Arc<dyn Fn(Request, Response, RouteNext) -> RouteOut + Send + Sync + 'static>;
 
@@ -1980,7 +2145,7 @@ pub mod server {
     run_mw_step(Arc::new(MwChain { mws, req, res, terminal }), 0)
   }
 
-  #[derive(Default)]
+  #[derive(Clone, Default)]
   struct FallbackTable {
     index: PrefixIndex,
     fallbacks: HashMap<u64, Arc<FallbackEntry>>,
@@ -2000,17 +2165,34 @@ pub mod server {
     middlewares: Vec<(u64, HttpMiddleware)>,
     on_send: Vec<(u64, OnSendHook)>,
     on_error: Vec<(u64, OnErrorHook)>,
-    snapshot: Arc<GlobalHookSnapshot>,
   }
   impl GlobalHooks {
-    fn rebuild_snapshot(&mut self) {
-      self.snapshot = Arc::new(GlobalHookSnapshot {
+    fn build_snapshot(&self) -> Arc<GlobalHookSnapshot> {
+      Arc::new(GlobalHookSnapshot {
         pre_handlers: self.pre_handlers.iter().map(|(_, h)| Arc::clone(h)).collect(),
         middlewares: self.middlewares.iter().map(|(_, h)| Arc::clone(h)).collect(),
         on_send: self.on_send.iter().map(|(_, h)| Arc::clone(h)).collect(),
         on_error: self.on_error.iter().map(|(_, h)| Arc::clone(h)).collect(),
-      });
+      })
     }
+  }
+
+  #[derive(Clone, Default)]
+  struct DispatchSnapshot {
+    routes: Arc<RouteTable<Arc<RouteEntry>>>,
+    global_hooks: Arc<GlobalHookSnapshot>,
+    app_state: Arc<AppStateMap>,
+    fallbacks: Arc<FallbackTable>,
+  }
+
+  struct WorkerDispatch(Arc<DispatchSnapshot>);
+
+  #[derive(Default)]
+  struct DispatchMutable {
+    routes: RouteTable<Arc<RouteEntry>>,
+    global_hooks: GlobalHooks,
+    app_state: Arc<AppStateMap>,
+    fallbacks: FallbackTable,
   }
 
   struct ServerState {
@@ -2027,28 +2209,39 @@ pub mod server {
     next_hook_id: AtomicU64,
     next_req_id: AtomicU64,
     has_app_state: AtomicBool,
-    app_state: RwLock<Arc<AppStateMap>>,
     has_global_hooks: AtomicBool,
     has_error_hooks: AtomicBool,
-    global_hooks: RwLock<GlobalHooks>,
-    routes: RwLock<RouteTable<Arc<RouteEntry>>>,
     has_fallbacks: AtomicBool,
-    fallbacks: RwLock<FallbackTable>,
+    dispatch_ver: AtomicU64,
+    dispatch_pub: RwLock<Arc<DispatchSnapshot>>,
+    dispatch_write: Mutex<DispatchMutable>,
     runtime: Mutex<Option<NtexRuntime>>,
   }
   impl ServerState {
-    fn sync_hook_flags(&self, hooks: &mut GlobalHooks) {
-      hooks.rebuild_snapshot();
+    fn load_dispatch(&self) -> Arc<DispatchSnapshot> {
+      Arc::clone(&read(&self.dispatch_pub))
+    }
+    fn update_dispatch<R>(&self, f: impl FnOnce(&mut DispatchMutable, &mut DispatchSnapshot) -> R) -> R {
+      let mut m = lock(&self.dispatch_write);
+      let mut next = (**read(&self.dispatch_pub)).clone();
+      let out = f(&mut m, &mut next);
+      *write(&self.dispatch_pub) = Arc::new(next);
+      self.dispatch_ver.fetch_add(1, Ordering::Release);
+      out
+    }
+    fn sync_hook_flags(&self, hooks: &GlobalHooks, next: &mut DispatchSnapshot) {
+      next.global_hooks = hooks.build_snapshot();
       self.has_global_hooks.store(!hooks.pre_handlers.is_empty() || !hooks.middlewares.is_empty() || !hooks.on_send.is_empty(), Ordering::Release);
       self.has_error_hooks.store(!hooks.on_error.is_empty(), Ordering::Release);
     }
     fn remove_global_hook(&self, id: u64) {
-      let mut hooks = write(&self.global_hooks);
-      hooks.pre_handlers.retain(|(hid, _)| *hid != id);
-      hooks.middlewares.retain(|(hid, _)| *hid != id);
-      hooks.on_send.retain(|(hid, _)| *hid != id);
-      hooks.on_error.retain(|(hid, _)| *hid != id);
-      self.sync_hook_flags(&mut hooks);
+      self.update_dispatch(|m, next| {
+        m.global_hooks.pre_handlers.retain(|(hid, _)| *hid != id);
+        m.global_hooks.middlewares.retain(|(hid, _)| *hid != id);
+        m.global_hooks.on_send.retain(|(hid, _)| *hid != id);
+        m.global_hooks.on_error.retain(|(hid, _)| *hid != id);
+        self.sync_hook_flags(&m.global_hooks, next);
+      });
     }
   }
 
@@ -2085,13 +2278,19 @@ pub mod server {
     };
   }
   dispose_handle!(HttpRoute, |st, id| {
-    write(&st.routes).remove(id);
+    st.update_dispatch(|m, next| {
+      if m.routes.remove(id) {
+        next.routes = Arc::new(m.routes.clone());
+      }
+    });
   });
   dispose_handle!(FallbackHandle, |st, id| {
-    let mut table = write(&st.fallbacks);
-    table.fallbacks.remove(&id);
-    table.index.remove(id);
-    st.has_fallbacks.store(!table.fallbacks.is_empty(), Ordering::Release);
+    st.update_dispatch(|m, next| {
+      m.fallbacks.fallbacks.remove(&id);
+      m.fallbacks.index.remove(id);
+      next.fallbacks = Arc::new(m.fallbacks.clone());
+      st.has_fallbacks.store(!m.fallbacks.fallbacks.is_empty(), Ordering::Release);
+    });
   });
   dispose_handle!(ServerHookHandle, |st, id| {
     st.remove_global_hook(id);
@@ -2196,9 +2395,19 @@ pub mod server {
       let (scfg, sf) = (SharedCfg::new("cordis-server").add(hcfg), Arc::clone(&st));
       let mut b = web::HttpServer::new(async move |_| {
         let s = Arc::clone(&sf);
+        let cache = std::rc::Rc::new(std::cell::RefCell::new((0u64, std::rc::Rc::new(WorkerDispatch(s.load_dispatch())))));
         ntex::service::fn_service(move |r: ntex::http::Request| {
           let s = Arc::clone(&s);
-          async move { Ok::<_, ntex::http::error::HttpError>(handle_ntex_request(s, r).await) }
+          let ver = s.dispatch_ver.load(Ordering::Acquire);
+          let snap = {
+            let mut c = cache.borrow_mut();
+            if c.0 != ver {
+              c.1 = std::rc::Rc::new(WorkerDispatch(s.load_dispatch()));
+              c.0 = ver;
+            }
+            std::rc::Rc::clone(&c.1)
+          };
+          async move { Ok::<_, ntex::http::error::HttpError>(handle_ntex_request(s, snap, r).await) }
         })
       })
       .workers(workers)
@@ -2256,13 +2465,12 @@ pub mod server {
         next_hook_id: AtomicU64::new(1),
         next_req_id: AtomicU64::new(1),
         has_app_state: AtomicBool::new(false),
-        app_state: RwLock::new(Arc::new(HashMap::new())),
         has_global_hooks: AtomicBool::new(false),
         has_error_hooks: AtomicBool::new(false),
-        global_hooks: RwLock::default(),
-        routes: RwLock::default(),
         has_fallbacks: AtomicBool::new(false),
-        fallbacks: RwLock::default(),
+        dispatch_ver: AtomicU64::new(1),
+        dispatch_pub: RwLock::new(Arc::new(DispatchSnapshot::default())),
+        dispatch_write: Mutex::new(DispatchMutable::default()),
         runtime: Mutex::new(None),
       });
       let server = Self { state };
@@ -2319,12 +2527,12 @@ pub mod server {
     }
     impl_delegators! {
       pub fn port(&self) -> u16 => self.state.bound_port;
-      pub fn routes(&self) -> Vec<RouteDescriptor> => read(&self.state.routes).descriptors();
+      pub fn routes(&self) -> Vec<RouteDescriptor> => read(&self.state.dispatch_pub).routes.descriptors();
       pub fn fallback(&self, ctx: &Context, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> => self.prefix_fallback(ctx, "/", h, RouteOptions::new());
       pub fn group(&self, ctx: &Context, prefix: impl Into<String>) -> RouteGroup => RouteGroup { server: self.clone(), ctx: ctx.clone(), prefix: prefix_from_path(prefix.into()), options: RouteOptions::new(), hooks: RouteHooks::new() };
       pub fn with_state[T: Send + Sync + 'static](&self, value: T) -> &Self => { let _ = self.set_state(value); self };
-      pub fn state[T: Send + Sync + 'static](&self) -> Option<Arc<T>> => self.state.has_app_state.load(Ordering::Acquire).then(|| super::downcast_arc(&read(&self.state.app_state))).flatten();
-      pub fn has_state[T: 'static](&self) -> bool => self.state.has_app_state.load(Ordering::Acquire) && read(&self.state.app_state).contains_key(&TypeId::of::<T>());
+      pub fn state[T: Send + Sync + 'static](&self) -> Option<Arc<T>> => self.state.has_app_state.load(Ordering::Acquire).then(|| super::downcast_arc(&read(&self.state.dispatch_pub).app_state)).flatten();
+      pub fn has_state[T: 'static](&self) -> bool => self.state.has_app_state.load(Ordering::Acquire) && read(&self.state.dispatch_pub).app_state.contains_key(&TypeId::of::<T>());
       pub fn pre_handler[F, Fut](&self, ctx: &Context, h: F) -> Res<Arc<ServerHookHandle>> where [F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static] => self.register_global_hook(ctx, "server.pre_handler", |hooks, id| hooks.pre_handlers.push((id, Arc::new(move |req, res| Box::pin(h(req, res))))));
       pub fn middleware(&self, ctx: &Context, mw: HttpMiddleware) -> Res<Arc<ServerHookHandle>> => self.register_global_hook(ctx, "server.middleware", |hooks, id| hooks.middlewares.push((id, mw)));
       pub fn wrap[F, Fut](&self, ctx: &Context, f: F) -> Res<Arc<ServerHookHandle>> where [F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static] => self.middleware(ctx, async_middleware(f));
@@ -2332,33 +2540,40 @@ pub mod server {
       pub fn on_error[F, Fut](&self, ctx: &Context, h: F) -> Res<Arc<ServerHookHandle>> where [F: Fn(ServerError, Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static] => self.register_global_hook(ctx, "server.on_error", |hooks, id| hooks.on_error.push((id, Arc::new(move |err, req, res| Box::pin(h(err, req, res))))));
     }
     pub fn set_state<T: Send + Sync + 'static>(&self, value: T) -> Option<Arc<T>> {
-      let mut guard = write(&self.state.app_state);
-      let mut next = (**guard).clone();
-      let prev = next.insert(TypeId::of::<T>(), Arc::new(value));
-      *guard = Arc::new(next);
-      self.state.has_app_state.store(true, Ordering::Release);
+      let prev = self.state.update_dispatch(|m, next| {
+        let mut map = (*m.app_state).clone();
+        let prev = map.insert(TypeId::of::<T>(), Arc::new(value));
+        m.app_state = Arc::new(map);
+        next.app_state = Arc::clone(&m.app_state);
+        self.state.has_app_state.store(true, Ordering::Release);
+        prev
+      });
       prev.and_then(|p| p.downcast::<T>().ok())
     }
     pub fn remove_state<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
       if !self.state.has_app_state.load(Ordering::Acquire) {
         return None;
       }
-      let mut guard = write(&self.state.app_state);
-      if !guard.contains_key(&TypeId::of::<T>()) {
-        return None;
-      }
-      let mut next = (**guard).clone();
-      let prev = next.remove(&TypeId::of::<T>());
-      self.state.has_app_state.store(!next.is_empty(), Ordering::Release);
-      *guard = Arc::new(next);
+      let prev = self.state.update_dispatch(|m, next| {
+        if !m.app_state.contains_key(&TypeId::of::<T>()) {
+          return None;
+        }
+        let mut map = (*m.app_state).clone();
+        let prev = map.remove(&TypeId::of::<T>());
+        self.state.has_app_state.store(!map.is_empty(), Ordering::Release);
+        m.app_state = Arc::new(map);
+        next.app_state = Arc::clone(&m.app_state);
+        prev
+      });
       prev.and_then(|p| p.downcast::<T>().ok())
     }
     fn register_global_hook(&self, ctx: &Context, name: &'static str, insert: impl FnOnce(&mut GlobalHooks, u64)) -> Res<Arc<ServerHookHandle>> {
       let id = self.state.next_hook_id.fetch_add(1, Ordering::Relaxed);
       let handle = ServerHookHandle::register(ctx, name, id, &self.state)?;
-      let mut hooks = write(&self.state.global_hooks);
-      insert(&mut hooks, id);
-      self.state.sync_hook_flags(&mut hooks);
+      self.state.update_dispatch(|m, next| {
+        insert(&mut m.global_hooks, id);
+        self.state.sync_hook_flags(&m.global_hooks, next);
+      });
       Ok(handle)
     }
     pub fn public_url(&self) -> String {
@@ -2383,7 +2598,10 @@ pub mod server {
       let (id, method) = (self.state.next_route_id.fetch_add(1, Ordering::Relaxed), m.to_ascii_lowercase());
       let (full, desc) = self.make_descriptor(ctx, id, method.clone(), p, options);
       let handle = HttpRoute::register(ctx, "server.http_route", id, &self.state)?;
-      write(&self.state.routes).insert(id, method, &full, Arc::clone(&desc), Arc::new((desc, h)));
+      self.state.update_dispatch(|m, next| {
+        m.routes.insert(id, method, &full, Arc::clone(&desc), Arc::new((desc, h)));
+        next.routes = Arc::new(m.routes.clone());
+      });
       Ok(handle)
     }
     pub fn register_route_with_hooks(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions, hooks: RouteHooks) -> RouteRes {
@@ -2394,10 +2612,12 @@ pub mod server {
       let id = self.state.next_fallback_id.fetch_add(1, Ordering::Relaxed);
       let (full_prefix, desc) = self.make_descriptor(ctx, id, "all".into(), prefix, options);
       let handle = FallbackHandle::register(ctx, "server.fallback", id, &self.state)?;
-      let mut table = write(&self.state.fallbacks);
-      table.fallbacks.insert(id, Arc::new((desc, h)));
-      table.index.insert(id, &full_prefix);
-      self.state.has_fallbacks.store(true, Ordering::Release);
+      self.state.update_dispatch(|m, next| {
+        m.fallbacks.fallbacks.insert(id, Arc::new((desc, h)));
+        m.fallbacks.index.insert(id, &full_prefix);
+        next.fallbacks = Arc::new(m.fallbacks.clone());
+        self.state.has_fallbacks.store(true, Ordering::Release);
+      });
       Ok(handle)
     }
     pub async fn inject(&self, req: Request) -> HttpResponseData {
@@ -2610,7 +2830,8 @@ pub mod server {
   }
 
   async fn execute_http_pipeline(state: Arc<ServerState>, req: Request, hbytes: usize) -> HttpResponseData {
-    let (mut data, native) = execute_http_pipeline_native(state, req, hbytes).await;
+    let snap = state.load_dispatch();
+    let (mut data, native) = execute_http_pipeline_native(&state, &snap, req, hbytes).await;
     if let Some(nb) = native {
       let cl = matches!(nb, NativeBody::Stream(_)).then(|| single_content_length(&data.headers)).flatten();
       data.body = nb.into_finalized(cl);
@@ -2618,14 +2839,14 @@ pub mod server {
     data
   }
 
-  async fn execute_http_pipeline_native(state: Arc<ServerState>, req: Request, hbytes: usize) -> (HttpResponseData, Option<NativeBody>) {
+  async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: Request, hbytes: usize) -> (HttpResponseData, Option<NativeBody>) {
     state.active.fetch_add(1, Ordering::AcqRel);
-    let _guard = ActiveGuard(&state);
-    if let Some(early) = check_early_reject_native(&state, hbytes) {
+    let _guard = ActiveGuard(state);
+    if let Some(early) = check_early_reject_native(state, hbytes) {
       return early;
     }
     if state.has_app_state.load(Ordering::Acquire) {
-      req.attach_app_state(Arc::clone(&*read(&state.app_state)));
+      req.attach_app_state(Arc::clone(&snap.app_state));
     }
     let req_id_val: Option<ntex::http::header::HeaderValue> = state.request_id_header.as_ref().and_then(|h| {
       if let Some(existing) = req.headers().get_ntex_joined(h) {
@@ -2638,7 +2859,7 @@ pub mod server {
     #[cfg(feature = "compression")]
     let ae = if state.config.compression.enabled { req.headers().get_cow("accept-encoding") } else { None };
     let (is_head, res, mut on_send_ran) = (req.method().eq_ignore_ascii_case("HEAD"), Response::new(), false);
-    let err = match AssertUnwindSafe(dispatch_http_request(&state, &req, &res, &mut on_send_ran)).catch_unwind().await {
+    let err = match AssertUnwindSafe(dispatch_http_request(state, snap, &req, &res, &mut on_send_ran)).catch_unwind().await {
       Ok(Ok(())) => None,
       Ok(Err(e)) => Some(e),
       Err(payload) => {
@@ -2647,10 +2868,9 @@ pub mod server {
       }
     };
     if let Some(e) = err {
-      handle_error(&state, &req, &res, e).await;
+      handle_error(state, snap, &req, &res, e).await;
       if !on_send_ran && state.has_global_hooks.load(Ordering::Acquire) {
-        let snap = Arc::clone(&read(&state.global_hooks).snapshot);
-        for h in snap.on_send.iter() {
+        for h in snap.global_hooks.on_send.iter() {
           let _ = AssertUnwindSafe(h(req.clone(), res.clone())).catch_unwind().await;
         }
       }
@@ -2680,8 +2900,8 @@ pub mod server {
         let hdr_cl = || single_content_length(&data.headers);
         match native.take() {
           Some(NativeBody::Bytes(nb)) => {
-            if let Some(c) = try_compress_bytes(comp, data.status, &mut data.headers, ae.as_deref(), Bytes::from_owner(nb.clone())).await {
-              data.body = FinalizedBody::Bytes(c);
+            if let Some(c) = try_compress_bytes_native(comp, data.status, &mut data.headers, ae.as_deref(), nb.clone()).await {
+              native = Some(NativeBody::Bytes(c));
             } else {
               native = Some(NativeBody::Bytes(nb));
             }
@@ -2689,20 +2909,28 @@ pub mod server {
           Some(NativeBody::Stream(ns)) => {
             if let Some(e) = select_compression(comp, data.status, ae.as_deref(), &data.headers, hdr_cl()) {
               apply_compression_headers(&mut data.headers, e);
-              data.body = FinalizedBody::Stream { stream: Mutex::new(compress_stream_inner(e, Box::pin(ns.map(|r| r.map(Bytes::from_owner))))), content_length: None };
+              native = Some(NativeBody::Stream(compress_stream_native_inner(e, ns)));
             } else {
               native = Some(NativeBody::Stream(ns));
             }
           }
           None => {
             data.body = match data.body {
-              FinalizedBody::Bytes(b) => FinalizedBody::Bytes(try_compress_bytes(comp, data.status, &mut data.headers, ae.as_deref(), Bytes::clone(&b)).await.unwrap_or(b)),
+              FinalizedBody::Bytes(b) => {
+                if let Some(c) = try_compress_bytes_native(comp, data.status, &mut data.headers, ae.as_deref(), Bytes::clone(&b)).await {
+                  native = Some(NativeBody::Bytes(c));
+                  FinalizedBody::Empty
+                } else {
+                  FinalizedBody::Bytes(b)
+                }
+              }
               FinalizedBody::Stream { stream, content_length } => {
                 let len = content_length.or_else(hdr_cl);
                 match select_compression(comp, data.status, ae.as_deref(), &data.headers, len) {
                   Some(e) => {
                     apply_compression_headers(&mut data.headers, e);
-                    FinalizedBody::Stream { stream: Mutex::new(compress_stream_inner(e, into_inner(stream))), content_length: None }
+                    native = Some(NativeBody::Stream(compress_stream_native_inner(e, into_inner(stream))));
+                    FinalizedBody::Empty
                   }
                   None => FinalizedBody::Stream { stream, content_length: len },
                 }
@@ -2724,9 +2952,9 @@ pub mod server {
   }
 
   #[cfg(feature = "compression")]
-  async fn try_compress_bytes(comp: &CompressionConfig, status: u16, headers: &mut Headers, ae: Option<&str>, bytes: Bytes) -> Option<Bytes> {
-    let e = select_compression(comp, status, ae, headers, Some(bytes.len() as u64))?;
-    let c = compress_bytes_inner(e, bytes).await.ok()?;
+  async fn try_compress_bytes_native<B: AsRef<[u8]> + Send + 'static>(comp: &CompressionConfig, status: u16, headers: &mut Headers, ae: Option<&str>, bytes: B) -> Option<NativeBytes> {
+    let e = select_compression(comp, status, ae, headers, Some(bytes.as_ref().len() as u64))?;
+    let c = compress_bytes_native_inner(e, bytes).await.ok()?;
     apply_compression_headers(headers, e);
     Some(c)
   }
@@ -2852,16 +3080,14 @@ pub mod server {
     }
   }
 
-  async fn run_fallbacks(state: &Arc<ServerState>, req: &Request, res: &Response, dl: &RequestDeadline) -> Res<bool> {
+  async fn run_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, dl: &RequestDeadline) -> Res<bool> {
     if !state.has_fallbacks.load(Ordering::Acquire) {
       return Ok(false);
     }
-    let candidates: Vec<_> = {
-      let table = read(&state.fallbacks);
-      table.index.match_longest_first(req.path()).into_iter().filter_map(|id| table.fallbacks.get(&id).cloned()).collect()
-    };
+    let table = &snap.fallbacks;
     let has_route_check = state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
-    for entry in candidates {
+    for id in table.index.match_longest_first(req.path()) {
+      let Some(entry) = table.fallbacks.get(&id) else { continue };
       if has_route_check && route_bailed(state, req.clone(), &entry.0) {
         continue;
       }
@@ -2891,10 +3117,10 @@ pub mod server {
     .await
   }
 
-  async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, req: &Request, res: &Response, dl: &RequestDeadline) -> Res<Option<HttpResponseData>> {
+  async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, dl: &RequestDeadline) -> Res<Option<HttpResponseData>> {
     let method = lowercase_method(req.method());
     let has_route_check = state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
-    let lookup = read(&state.routes).lookup(&method, req.path(), has_route_check);
+    let lookup = snap.routes.lookup(&method, req.path(), has_route_check);
     let out = match lookup {
       RouteLookup::Single(entry, params) => {
         let req = params.map_or_else(|| req.clone(), |p| req.with_params_arc(p));
@@ -2926,13 +3152,13 @@ pub mod server {
     if let Some(data) = out {
       return Ok(Some(data));
     }
-    if !res.is_finalized() && !run_fallbacks(state, req, res, dl).await? {
+    if !res.is_finalized() && !run_fallbacks(state, snap, req, res, dl).await? {
       return Err(HttpError::new(404, Some("Not Found")).into());
     }
     Ok(None)
   }
 
-  async fn dispatch_http_request(state: &Arc<ServerState>, req: &Request, res: &Response, on_send_ran: &mut bool) -> Res {
+  async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: &Request, res: &Response, on_send_ran: &mut bool) -> Res {
     let has_global = state.has_global_hooks.load(Ordering::Acquire);
     let dl = RequestDeadline::from_ms(state.config.request_timeout_ms, has_global);
     if state.ctx.has_hooks_of::<ServerRequestEvent>() {
@@ -2940,42 +3166,41 @@ pub mod server {
       with_deadline(dl.effective(), async { state.ctx.events().cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(async { Ok(Ok(())) })).await.map_err(ServerError::from)? }).await?;
       if res.is_finalized() {
         if has_global {
-          let snap = Arc::clone(&read(&state.global_hooks).snapshot);
           *on_send_ran = true;
-          with_deadline(dl.effective(), run_on_send_hooks(&snap.on_send, req, res)).await?;
+          with_deadline(dl.effective(), run_on_send_hooks(&snap.global_hooks.on_send, req, res)).await?;
         }
         return Ok(());
       }
     }
     if !has_global {
-      if let Some(data) = dispatch_route_and_fallbacks(state, req, res, &dl).await? {
+      if let Some(data) = dispatch_route_and_fallbacks(state, snap, req, res, &dl).await? {
         res.apply_data(data);
       }
       return Ok(());
     }
-    let snap = Arc::clone(&read(&state.global_hooks).snapshot);
-    with_deadline(dl.effective(), run_pre_handlers(&snap.pre_handlers, req, res)).await?;
+    let hooks = &snap.global_hooks;
+    with_deadline(dl.effective(), run_pre_handlers(&hooks.pre_handlers, req, res)).await?;
     if !res.is_finalized() {
-      let out = if snap.middlewares.is_empty() {
-        dispatch_route_and_fallbacks(state, req, res, &dl).await?
+      let out = if hooks.middlewares.is_empty() {
+        dispatch_route_and_fallbacks(state, snap, req, res, &dl).await?
       } else if let Some(cur_dl) = dl.effective() {
         let (pause_tx, mut pause_rx) = watch::channel(false);
         let mw_dl = dl.with_pause(pause_tx);
-        let st = Arc::clone(state);
+        let (st, sn) = (Arc::clone(state), Arc::clone(snap));
         with_pausable_deadline(
           cur_dl,
           &mut pause_rx,
-          run_mw_chain(Arc::clone(&snap.middlewares), req.clone(), res.clone(), move |r, rs| {
-            let (st, mw_dl) = (Arc::clone(&st), mw_dl.clone());
-            Box::pin(async move { dispatch_route_and_fallbacks(&st, &r, &rs, &mw_dl).await }) as RouteOut
+          run_mw_chain(Arc::clone(&hooks.middlewares), req.clone(), res.clone(), move |r, rs| {
+            let (st, sn, mw_dl) = (Arc::clone(&st), Arc::clone(&sn), mw_dl.clone());
+            Box::pin(async move { dispatch_route_and_fallbacks(&st, &sn, &r, &rs, &mw_dl).await }) as RouteOut
           }),
         )
         .await?
       } else {
-        let (st, mw_dl) = (Arc::clone(state), dl.clone());
-        run_mw_chain(Arc::clone(&snap.middlewares), req.clone(), res.clone(), move |r, rs| {
-          let (st, mw_dl) = (Arc::clone(&st), mw_dl.clone());
-          Box::pin(async move { dispatch_route_and_fallbacks(&st, &r, &rs, &mw_dl).await }) as RouteOut
+        let (st, sn, mw_dl) = (Arc::clone(state), Arc::clone(snap), dl.clone());
+        run_mw_chain(Arc::clone(&hooks.middlewares), req.clone(), res.clone(), move |r, rs| {
+          let (st, sn, mw_dl) = (Arc::clone(&st), Arc::clone(&sn), mw_dl.clone());
+          Box::pin(async move { dispatch_route_and_fallbacks(&st, &sn, &r, &rs, &mw_dl).await }) as RouteOut
         })
         .await?
       };
@@ -2984,7 +3209,7 @@ pub mod server {
       }
     }
     *on_send_ran = true;
-    with_deadline(dl.effective(), run_on_send_hooks(&snap.on_send, req, res)).await?;
+    with_deadline(dl.effective(), run_on_send_hooks(&hooks.on_send, req, res)).await?;
     Ok(())
   }
 
@@ -3024,11 +3249,10 @@ pub mod server {
     code: Option<&'a str>,
   }
 
-  async fn handle_error(state: &Arc<ServerState>, req: &Request, res: &Response, mut err: ServerError) {
+  async fn handle_error(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, mut err: ServerError) {
     res.reset_for_error();
     if state.has_error_hooks.load(Ordering::Acquire) {
-      let snap = Arc::clone(&read(&state.global_hooks).snapshot);
-      for h in snap.on_error.iter() {
+      for h in snap.global_hooks.on_error.iter() {
         if let Ok(Err(next_err)) = AssertUnwindSafe(h(err.clone(), req.clone(), res.clone())).catch_unwind().await
           && !res.is_finalized()
         {
@@ -3052,20 +3276,25 @@ pub mod server {
         (500, if state.config.expose_internal_errors { err.to_string() } else { default_status_message(500).into() }, Some("INTERNAL_ERROR".into()), vec![])
       }
     };
-    let (ct, body) = match state.config.error_format {
-      ErrorFormat::ProblemDetails => (
-        "application/problem+json",
-        serde_json::to_vec(&ProblemErrorBody { r#type: "about:blank", title: default_status_message(status), status, detail: &msg, code: code.as_deref() }).unwrap_or_default(),
-      ),
-      ErrorFormat::Legacy => ("application/json", serde_json::to_vec(&LegacyErrorBody { status, message: &msg, code: code.as_deref() }).unwrap_or_default()),
+    let mut w = NativeBytesWriter::default();
+    let ct = match state.config.error_format {
+      ErrorFormat::ProblemDetails => {
+        let _ = serde_json::to_writer(&mut w, &ProblemErrorBody { r#type: "about:blank", title: default_status_message(status), status, detail: &msg, code: code.as_deref() });
+        "application/problem+json"
+      }
+      ErrorFormat::Legacy => {
+        let _ = serde_json::to_writer(&mut w, &LegacyErrorBody { status, message: &msg, code: code.as_deref() });
+        "application/json"
+      }
     };
+    let body = w.0.freeze();
     let mut g = lock(&res.inner);
     g.data.set_status(status);
     for (k, v) in extra {
       g.data.headers.append(k, v);
     }
     g.data.headers.set_str("content-type", ct);
-    g.set_vec(body);
+    g.set_native((!body.is_empty()).then_some(NativeBody::Bytes(body)));
   }
 
   fn poll_ntex_body_eager(mut payload: ntex::http::Payload) -> Result<IncomingBody, (Option<NativeBytes>, ntex::http::Payload)> {
@@ -3120,7 +3349,7 @@ pub mod server {
     IncomingBody::NativeStream(Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))))
   }
 
-  async fn handle_ntex_request(state: Arc<ServerState>, mut nreq: ntex::http::Request) -> HttpResponse {
+  async fn handle_ntex_request(state: Arc<ServerState>, snap: std::rc::Rc<WorkerDispatch>, mut nreq: ntex::http::Request) -> HttpResponse {
     let hbytes = if state.config.max_header_bytes > 0 { nreq.headers().iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.as_str().len() + v.as_bytes().len() + 4)) } else { 0 };
     if let Some((early, native)) = check_early_reject_native(&state, hbytes) {
       return encode_ntex_response(early, native);
@@ -3133,7 +3362,7 @@ pub mod server {
     let uri = nreq.uri().path_and_query().as_str().to_owned();
     let headers = Headers::from_ntex(std::mem::take(nreq.headers_mut()));
     let req = Request::from_ntex(nreq.method().as_str(), uri, headers, inc, state.config.body_limit, peer_ip);
-    let (resp, native) = execute_http_pipeline_native(state, req, hbytes).await;
+    let (resp, native) = execute_http_pipeline_native(&state, &snap.0, req, hbytes).await;
     encode_ntex_response(resp, native)
   }
 

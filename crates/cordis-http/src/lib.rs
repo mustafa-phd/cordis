@@ -6,7 +6,6 @@ pub use bytes::Bytes;
 pub use security as ssrf;
 pub use security::*;
 
-use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -32,8 +31,6 @@ const DEFAULT_MAX_REDIRECTS: usize = 20;
 const AUTO_ACCEPT_ENCODING: &str = "gzip, deflate, br";
 #[cfg(not(feature = "compression"))]
 const AUTO_ACCEPT_ENCODING: &str = "identity";
-#[cfg(not(target_arch = "wasm32"))]
-const DEADLINE_TIMEOUT_PREFIX: &str = "\0cordis-http-deadline-timeout:";
 
 /// Returns `true` if `s` is a valid non-empty RFC 9110 HTTP token (`1*tchar`).
 #[inline]
@@ -80,6 +77,19 @@ pub fn bytes_to_native(data: Bytes) -> ntex::util::Bytes {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn native_to_bytes(b: ntex::util::Bytes) -> Bytes {
   if b.is_empty() { Bytes::new() } else { Bytes::from_owner(b) }
+}
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct NativeBytesWriter(ntex::util::BytesMut);
+#[cfg(not(target_arch = "wasm32"))]
+impl std::io::Write for NativeBytesWriter {
+  fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    self.0.extend_from_slice(buf);
+    Ok(buf.len())
+  }
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+  }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CompressionEncoding {
@@ -1463,6 +1473,9 @@ impl HttpError {
   }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const DEADLINE_TIMEOUT_PREFIX: &str = "\0cordis-http-deadline-timeout:";
+
 fn abort_reason_to_error(reason: String, method: &str, url: &str) -> HttpError {
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(ms_str) = reason.strip_prefix(DEADLINE_TIMEOUT_PREFIX)
@@ -1850,6 +1863,13 @@ impl RequestBody {
     Ok(Self::from_vec_with_ct(res.map_err(|e| HttpError::config_error(e.message()))?, ct))
   }
   pub fn json<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      let mut w = NativeBytesWriter(ntex::util::BytesMut::new());
+      serde_json::to_writer(&mut w, v).map_err(|e| HttpError::config_error(format!("JSON encode: {e}")))?;
+      Ok(Self::native_bytes_with_content_type(w.0.freeze(), "application/json"))
+    }
+    #[cfg(target_arch = "wasm32")]
     Self::encoded(json_to_vec(v), "application/json")
   }
   pub fn postcard<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
@@ -1937,10 +1957,8 @@ enum BodyInner {
   Stream(BoxByteStream),
   ReadyStream(BoxByteStream),
 }
-type AbortGuard = Arc<dyn Any + Send + Sync>;
-
 struct ResponseBodyState {
-  slot: Mutex<(Option<BodyInner>, Option<AbortGuard>)>,
+  slot: Mutex<Option<BodyInner>>,
   cancelled: AtomicBool,
 }
 
@@ -1962,7 +1980,7 @@ impl Default for ResponseBody {
 }
 impl ResponseBody {
   fn wrap(inner: BodyInner) -> Self {
-    Self { state: Arc::new(ResponseBodyState { slot: Mutex::new((Some(inner), None)), cancelled: AtomicBool::new(false) }), max_body_bytes: None, declared_len: None }
+    Self { state: Arc::new(ResponseBodyState { slot: Mutex::new(Some(inner)), cancelled: AtomicBool::new(false) }), max_body_bytes: None, declared_len: None }
   }
   pub fn empty() -> Self {
     Self::wrap(BodyInner::Empty)
@@ -1993,18 +2011,9 @@ impl ResponseBody {
   pub fn max_body_bytes(&self) -> Option<usize> {
     self.max_body_bytes
   }
-  #[cfg(not(target_arch = "wasm32"))]
-  fn set_abort_guard(&self, g: AbortGuard) {
-    let prev = self.state.slot.lock().ok().and_then(|mut s| s.1.replace(g));
-    drop(prev);
-  }
-  #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-  fn take_abort_guard(&self) -> Option<AbortGuard> {
-    self.state.slot.lock().ok().and_then(|mut s| s.1.take())
-  }
   pub fn cancel(&self) {
     self.state.cancelled.store(true, Ordering::Release);
-    let dropped = self.state.slot.lock().ok().map(|mut s| (s.0.take(), s.1.take()));
+    let dropped = self.state.slot.lock().ok().and_then(|mut s| s.take());
     drop(dropped);
   }
   fn check_declared_len(&self) -> Result<(), HttpError> {
@@ -2024,22 +2033,15 @@ impl ResponseBody {
       return Box::pin(stream::once(async move { Err(err) }));
     }
     let max = self.max_body_bytes;
-    let (inner, guard) = self.state.slot.lock().ok().map_or((None, None), |mut s| (s.0.take(), s.1.take()));
+    let inner = self.state.slot.lock().ok().and_then(|mut s| s.take());
     match inner {
-      None | Some(BodyInner::Empty) => {
-        drop(guard);
-        Box::pin(stream::empty())
-      }
-      Some(BodyInner::ReadyStream(s)) => {
-        drop(guard);
-        s
-      }
+      None | Some(BodyInner::Empty) => Box::pin(stream::empty()),
+      Some(BodyInner::ReadyStream(s)) => s,
       Some(BodyInner::Buffered(c)) => {
         let state = Arc::clone(&self.state);
         Box::pin(stream::once(async move {
           if max.is_some_and(|m| c.len() > m) {
             state.cancelled.store(true, Ordering::Release);
-            drop(guard);
             Err(HttpError::decode_error("response body exceeded max_body_bytes"))
           } else {
             Ok(c)
@@ -2048,8 +2050,8 @@ impl ResponseBody {
       }
       Some(BodyInner::Stream(inner)) => {
         let state = Arc::clone(&self.state);
-        Box::pin(stream::unfold(Some((inner, state, guard, 0usize)), move |st| async move {
-          let (mut s, state, g, mut seen) = st?;
+        Box::pin(stream::unfold(Some((inner, state, 0usize)), move |st| async move {
+          let (mut s, state, mut seen) = st?;
           if state.cancelled.load(Ordering::Acquire) {
             return None;
           }
@@ -2058,15 +2060,15 @@ impl ResponseBody {
               seen = seen.saturating_add(chunk.len());
               if max.is_some_and(|m| seen > m) {
                 state.cancelled.store(true, Ordering::Release);
-                drop((s, g));
+                drop(s);
                 Some((Err(HttpError::decode_error("response body exceeded max_body_bytes")), None))
               } else {
-                Some((Ok(chunk), Some((s, state, g, seen))))
+                Some((Ok(chunk), Some((s, state, seen))))
               }
             }
             Err(e) => {
               state.cancelled.store(true, Ordering::Release);
-              drop((s, g));
+              drop(s);
               Some((Err(e), None))
             }
           }
@@ -2086,7 +2088,7 @@ impl ResponseBody {
           && let Ok(mut s) = self.state.slot.lock()
           && !self.state.cancelled.load(Ordering::Acquire)
         {
-          s.0 = Some(BodyInner::ReadyStream(stream));
+          *s = Some(BodyInner::ReadyStream(stream));
         }
         Ok(Some(chunk))
       }
@@ -2097,42 +2099,40 @@ impl ResponseBody {
   #[cfg(not(target_arch = "wasm32"))]
   fn wrap_deadline(&self, dl: tokio::time::Instant, ms: u64, method: String, url: String) {
     if let Ok(mut slot) = self.state.slot.lock() {
-      let (s, ready) = match slot.0.take() {
+      let (s, ready) = match slot.take() {
         Some(BodyInner::Stream(s)) => (s, false),
         Some(BodyInner::ReadyStream(s)) => (s, true),
         other => {
-          slot.0 = other;
+          *slot = other;
           return;
         }
       };
-      let timed: BoxByteStream = Box::pin(stream::unfold(Some((s, method, url)), move |state| async move {
-        let (mut s, m, u) = state?;
-        match tokio::time::timeout_at(dl, s.next()).await {
-          Ok(Some(item)) => Some((item, Some((s, m, u)))),
-          Ok(None) => None,
-          Err(_) => Some((Err(HttpError::timeout(&m, &u, ms)), None)),
+      let sleep = Box::pin(tokio::time::sleep_until(dl));
+      let timed: BoxByteStream = Box::pin(stream::unfold(Some((s, sleep, method, url)), move |state| async move {
+        let (mut s, mut sleep, m, u) = state?;
+        let next = s.next();
+        futures_util::pin_mut!(next);
+        match futures_util::future::select(next, sleep.as_mut()).await {
+          futures_util::future::Either::Left((Some(item), _)) => Some((item, Some((s, sleep, m, u)))),
+          futures_util::future::Either::Left((None, _)) => None,
+          futures_util::future::Either::Right(_) => {
+            drop(s);
+            Some((Err(HttpError::timeout(&m, &u, ms)), None))
+          }
         }
       }));
-      slot.0 = Some(if ready { BodyInner::ReadyStream(timed) } else { BodyInner::Stream(timed) });
+      *slot = Some(if ready { BodyInner::ReadyStream(timed) } else { BodyInner::Stream(timed) });
     }
   }
   pub async fn bytes(&self) -> Result<Bytes, HttpError> {
     self.check_declared_len()?;
     if let Ok(mut slot) = self.state.slot.lock() {
-      match slot.0.take() {
-        None | Some(BodyInner::Empty) => {
-          let g = slot.1.take();
-          drop(slot);
-          drop(g);
-          return Ok(Bytes::new());
-        }
+      match slot.take() {
+        None | Some(BodyInner::Empty) => return Ok(Bytes::new()),
         Some(BodyInner::Buffered(c)) => {
-          let g = slot.1.take();
-          drop(slot);
-          drop(g);
           return if self.max_body_bytes.is_some_and(|m| c.len() > m) { Err(HttpError::decode_error("response body exceeded max_body_bytes")) } else { Ok(c) };
         }
-        other => slot.0 = other,
+        other => *slot = other,
       }
     }
     let mut s = self.into_stream();
@@ -2738,32 +2738,34 @@ pub mod codec {
   const DECOMPRESS_OFFLOAD_THRESHOLD: usize = 8 * 1024;
   const DECOMPRESS_COALESCE_CAP: usize = 64 * 1024;
 
-  enum BatchInput {
+  enum BatchInput<B = Bytes> {
     Empty,
-    Single(Bytes),
+    Single(B),
     Buf,
   }
-  impl BatchInput {
-    fn push(&mut self, c: Bytes, buf: &mut Vec<u8>) {
-      if c.is_empty() {
+  impl<B: AsRef<[u8]> + Default> BatchInput<B> {
+    fn push(&mut self, c: B, buf: &mut Vec<u8>) {
+      let slice = c.as_ref();
+      if slice.is_empty() {
         return;
       }
       match self {
         Self::Empty => *self = Self::Single(c),
         Self::Single(first) => {
           let first = std::mem::take(first);
-          buf.reserve(first.len().saturating_add(c.len()));
-          buf.extend_from_slice(&first);
-          buf.extend_from_slice(&c);
+          let fslice = first.as_ref();
+          buf.reserve(fslice.len().saturating_add(slice.len()));
+          buf.extend_from_slice(fslice);
+          buf.extend_from_slice(slice);
           *self = Self::Buf;
         }
-        Self::Buf => buf.extend_from_slice(&c),
+        Self::Buf => buf.extend_from_slice(slice),
       }
     }
     fn len(&self, buf: &[u8]) -> usize {
       match self {
         Self::Empty => 0,
-        Self::Single(b) => b.len(),
+        Self::Single(b) => b.as_ref().len(),
         Self::Buf => buf.len(),
       }
     }
@@ -2806,23 +2808,25 @@ pub mod codec {
     .and_then(|(ls, buf, r)| r.map(|out| (ls, buf, out)))
   }
 
-  struct CoalescedBatch {
-    batch: BatchInput,
+  struct CoalescedBatch<B = Bytes> {
+    batch: BatchInput<B>,
     eof: bool,
     stalled: bool,
   }
 
-  async fn coalesce_batch<S, E>(stream: &mut S, buf: &mut Vec<u8>, cap: usize, max_in: Option<usize>, total_in: &mut usize, max_err: impl Fn() -> E) -> Result<CoalescedBatch, E>
+  async fn coalesce_batch<B, S, E>(stream: &mut S, buf: &mut Vec<u8>, cap: usize, max_in: Option<usize>, total_in: &mut usize, max_err: impl Fn() -> E) -> Result<CoalescedBatch<B>, E>
   where
-    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    B: AsRef<[u8]> + Default,
+    S: Stream<Item = Result<B, E>> + Unpin,
   {
     buf.clear();
-    let (mut batch, mut eof, mut stalled) = (BatchInput::Empty, false, false);
-    let push = |c: Bytes, batch: &mut BatchInput, buf: &mut Vec<u8>, total_in: &mut usize| -> Result<(), E> {
-      if c.is_empty() {
+    let (mut batch, mut eof, mut stalled) = (BatchInput::<B>::Empty, false, false);
+    let push = |c: B, batch: &mut BatchInput<B>, buf: &mut Vec<u8>, total_in: &mut usize| -> Result<(), E> {
+      let clen = c.as_ref().len();
+      if clen == 0 {
         return Ok(());
       }
-      *total_in = total_in.saturating_add(c.len());
+      *total_in = total_in.saturating_add(clen);
       if max_in.is_some_and(|m| *total_in > m) {
         return Err(max_err());
       }
@@ -2875,7 +2879,7 @@ pub mod codec {
     if encs.len() > 4 {
       return Err(HttpError::decode_error("too many stacked content-encoding layers"));
     }
-    let (guard, raw) = (resp.body.take_abort_guard(), resp.body.into_stream());
+    let raw = resp.body.into_stream();
     let layers: Vec<StreamDecoder> = encs.iter().rev().copied().map(StreamDecoder::new).collect();
     let decoded = stream::unfold(Some((raw, layers, Vec::<u8>::new(), 0usize, 0usize)), move |state| async move {
       let (mut raw, mut layers, mut buf, mut comp_in, mut dec_out) = state?;
@@ -2904,16 +2908,13 @@ pub mod codec {
     resp.headers.remove_discard("content-encoding");
     resp.headers.remove_discard("content-length");
     resp.body = ResponseBody::from_stream(decoded).with_max_body_bytes(max_body);
-    if let Some(g) = guard {
-      resp.body.set_abort_guard(g);
-    }
     Ok(resp)
   }
 
   enum StreamEncoder {
-    Gzip(flate2::write::GzEncoder<Vec<u8>>),
-    Deflate(flate2::write::ZlibEncoder<Vec<u8>>),
-    Br(Box<brotli::CompressorWriter<Vec<u8>>>),
+    Gzip(flate2::write::GzEncoder<super::NativeBytesWriter>),
+    Deflate(flate2::write::ZlibEncoder<super::NativeBytesWriter>),
+    Br(Box<brotli::CompressorWriter<super::NativeBytesWriter>>),
   }
   macro_rules! enc_map {
     ($self:expr, $x:ident => $body:expr) => {
@@ -2927,23 +2928,23 @@ pub mod codec {
   impl StreamEncoder {
     fn new(enc: CompressionEncoding) -> Self {
       match enc {
-        CompressionEncoding::Gzip => Self::Gzip(flate2::write::GzEncoder::new(vec![], Default::default())),
-        CompressionEncoding::Deflate => Self::Deflate(flate2::write::ZlibEncoder::new(vec![], Default::default())),
-        CompressionEncoding::Br => Self::Br(Box::new(brotli::CompressorWriter::new(vec![], 4096, 4, 18))),
+        CompressionEncoding::Gzip => Self::Gzip(flate2::write::GzEncoder::new(super::NativeBytesWriter::default(), Default::default())),
+        CompressionEncoding::Deflate => Self::Deflate(flate2::write::ZlibEncoder::new(super::NativeBytesWriter::default(), Default::default())),
+        CompressionEncoding::Br => Self::Br(Box::new(brotli::CompressorWriter::new(super::NativeBytesWriter::default(), 4096, 4, 18))),
       }
     }
     fn write_all(&mut self, d: &[u8]) -> io::Result<()> {
       enc_map!(self, x => x.write_all(d))
     }
-    fn push(&mut self, d: &[u8]) -> io::Result<Vec<u8>> {
+    fn push(&mut self, d: &[u8]) -> io::Result<ntex::util::Bytes> {
       self.write_all(d)?;
-      Ok(std::mem::take(enc_map!(self, x => x.get_mut())))
+      Ok(enc_map!(self, x => x.get_mut().0.take()))
     }
-    fn finish(self) -> io::Result<Vec<u8>> {
+    fn finish(self) -> io::Result<ntex::util::Bytes> {
       match self {
-        Self::Gzip(x) => x.finish(),
-        Self::Deflate(x) => x.finish(),
-        Self::Br(x) => Ok(x.into_inner()),
+        Self::Gzip(x) => x.finish().map(|w| w.0.freeze()),
+        Self::Deflate(x) => x.finish().map(|w| w.0.freeze()),
+        Self::Br(x) => Ok(x.into_inner().0.freeze()),
       }
     }
   }
@@ -2955,7 +2956,7 @@ pub mod codec {
     Ok(f())
   }
 
-  pub fn compress_bytes(enc: CompressionEncoding, input: &[u8]) -> io::Result<Vec<u8>> {
+  pub fn compress_bytes_native(enc: CompressionEncoding, input: &[u8]) -> io::Result<ntex::util::Bytes> {
     let mut e = StreamEncoder::new(enc);
     if !input.is_empty() {
       e.write_all(input)?;
@@ -2963,18 +2964,26 @@ pub mod codec {
     e.finish()
   }
 
-  pub async fn compress_bytes_async(enc: CompressionEncoding, input: Bytes, offload_threshold: usize) -> io::Result<Bytes> {
-    maybe_offload(input.len() >= offload_threshold, move || compress_bytes(enc, &input)).await?.map(Bytes::from)
+  pub fn compress_bytes(enc: CompressionEncoding, input: &[u8]) -> io::Result<Vec<u8>> {
+    compress_bytes_native(enc, input).map(|b| b.to_vec())
   }
 
-  fn compress_batch(enc: CompressionEncoding, state: Option<StreamEncoder>, buf: &[u8], finish: bool) -> (Option<StreamEncoder>, io::Result<Vec<u8>>) {
+  pub async fn compress_bytes_native_async<B: AsRef<[u8]> + Send + 'static>(enc: CompressionEncoding, input: B, offload_threshold: usize) -> io::Result<ntex::util::Bytes> {
+    maybe_offload(input.as_ref().len() >= offload_threshold, move || compress_bytes_native(enc, input.as_ref())).await?
+  }
+
+  pub async fn compress_bytes_async(enc: CompressionEncoding, input: Bytes, offload_threshold: usize) -> io::Result<Bytes> {
+    compress_bytes_native_async(enc, input, offload_threshold).await.map(super::native_to_bytes)
+  }
+
+  fn compress_batch(enc: CompressionEncoding, state: Option<StreamEncoder>, buf: &[u8], finish: bool) -> (Option<StreamEncoder>, io::Result<ntex::util::Bytes>) {
     let mut e = state.unwrap_or_else(|| StreamEncoder::new(enc));
     if finish {
       let res = if !buf.is_empty() { e.write_all(buf).and_then(|()| e.finish()) } else { e.finish() };
       return (None, res);
     }
     if buf.is_empty() {
-      return (Some(e), Ok(Vec::new()));
+      return (Some(e), Ok(ntex::util::Bytes::new()));
     }
     match e.push(buf) {
       Ok(v) => (Some(e), Ok(v)),
@@ -2982,10 +2991,11 @@ pub mod codec {
     }
   }
 
-  pub fn compress_stream<E, S>(enc: CompressionEncoding, inp: S, offload_threshold: usize, map_err: fn(io::Error) -> E) -> Pin<Box<dyn Stream<Item = Result<Bytes, E>> + Send>>
+  pub fn compress_stream_native<B, E, S>(enc: CompressionEncoding, inp: S, offload_threshold: usize, map_err: fn(io::Error) -> E) -> Pin<Box<dyn Stream<Item = Result<ntex::util::Bytes, E>> + Send>>
   where
+    B: AsRef<[u8]> + Default + Send + 'static,
     E: Send + 'static,
-    S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    S: Stream<Item = Result<B, E>> + Send + Unpin + 'static,
   {
     Box::pin(stream::unfold(Some((inp, None::<StreamEncoder>, Vec::<u8>::new(), 0usize)), move |st| async move {
       let (mut inp, mut enc_state, mut buf, mut total_in) = st?;
@@ -3003,13 +3013,21 @@ pub mod codec {
         (buf, enc_state) = (returned_buf, next_state);
         trim_buf(&mut buf, eof, offload_threshold);
         match res {
-          Ok(v) if eof => return (!v.is_empty()).then(|| (Ok(Bytes::from(v)), None)),
-          Ok(v) if !v.is_empty() => return Some((Ok(Bytes::from(v)), Some((inp, enc_state, buf, total_in)))),
+          Ok(v) if eof => return (!v.is_empty()).then(|| (Ok(v), None)),
+          Ok(v) if !v.is_empty() => return Some((Ok(v), Some((inp, enc_state, buf, total_in)))),
           Ok(_) => {}
           Err(err) => return Some((Err(map_err(err)), None)),
         }
       }
     }))
+  }
+
+  pub fn compress_stream<E, S>(enc: CompressionEncoding, inp: S, offload_threshold: usize, map_err: fn(io::Error) -> E) -> Pin<Box<dyn Stream<Item = Result<Bytes, E>> + Send>>
+  where
+    E: Send + 'static,
+    S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+  {
+    Box::pin(compress_stream_native(enc, inp, offload_threshold, map_err).map(|r| r.map(super::native_to_bytes)))
   }
 }
 
@@ -3465,54 +3483,9 @@ impl Http {
       auto_dec,
     };
     let max_retries = retry_policy.as_ref().filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
-    let caller_sig = req_cfg.signal.as_ref();
+    let active_sig: Option<&AbortSignal> = req_cfg.signal.as_ref();
     #[cfg(not(target_arch = "wasm32"))]
-    struct DeadlineGuard {
-      ctrl: Option<AbortController>,
-      _sub: Option<AbortSubscription>,
-      timer: Option<tokio::task::JoinHandle<()>>,
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    impl Drop for DeadlineGuard {
-      fn drop(&mut self) {
-        if let Some(t) = self.timer.take() {
-          t.abort();
-        }
-        if let Some(c) = self.ctrl.take() {
-          c.abort_with_reason("request cancelled");
-        }
-      }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let (deadline_sig, deadline_meta) = match eff.timeout.filter(|&ms| ms > 0) {
-      Some(ms) => {
-        let dl = tokio::time::Instant::now() + Duration::from_millis(ms);
-        let ctrl = AbortController::new();
-        let eff_sig = ctrl.signal();
-        let sub = caller_sig.map(|sig| {
-          let c = ctrl.clone();
-          sig.on_abort_with_reason_scoped(move |reason| c.abort_with_reason(reason))
-        });
-        if let Some(sig) = caller_sig
-          && let Some(reason) = sig.reason()
-        {
-          ctrl.abort_with_reason(reason);
-        }
-        let timer = tokio::runtime::Handle::try_current().ok().map(|h| {
-          let c = ctrl.clone();
-          h.spawn(async move {
-            tokio::time::sleep_until(dl).await;
-            c.abort_with_reason(format!("{DEADLINE_TIMEOUT_PREFIX}{ms}"));
-          })
-        });
-        (Some(eff_sig), Some((dl, ms, ctrl.clone(), DeadlineGuard { ctrl: Some(ctrl), _sub: sub, timer })))
-      }
-      None => (None, None),
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let active_sig: Option<&AbortSignal> = deadline_sig.as_ref().or(caller_sig);
-    #[cfg(target_arch = "wasm32")]
-    let active_sig: Option<&AbortSignal> = caller_sig;
+    let deadline = eff.timeout.filter(|&ms| ms > 0).map(|ms| (tokio::time::Instant::now() + Duration::from_millis(ms), ms));
     let mut base_init = Some(FetchInit {
       method: method.clone(),
       headers: base_headers,
@@ -3558,17 +3531,9 @@ impl Http {
       }
     };
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some((dl, ms, ctrl, mut guard)) = deadline_meta {
-      let resp = match tokio::time::timeout_at(dl, run_attempts).await {
-        Ok(res) => res?,
-        Err(_) => {
-          ctrl.abort_with_reason(format!("{DEADLINE_TIMEOUT_PREFIX}{ms}"));
-          guard.ctrl = None;
-          return Err(HttpError::timeout(&method, target.as_str(), ms));
-        }
-      };
+    if let Some((dl, ms)) = deadline {
+      let resp = tokio::time::timeout_at(dl, run_attempts).await.map_err(|_| HttpError::timeout(&method, target.as_str(), ms))??;
       resp.body.wrap_deadline(dl, ms, method, sanitize_parsed_url(&target));
-      resp.body.set_abort_guard(Arc::new(guard));
       return Ok(resp);
     }
     run_attempts.await
@@ -5387,9 +5352,9 @@ mod transport_native {
     client
   }
 
-  async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsArg, tls_digest: Option<[u8; 32]>, reply: oneshot::Sender<Result<HttpResponse, HttpError>>) {
+  async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsArg, tls_digest: Option<[u8; 32]>, mut reply: oneshot::Sender<Result<HttpResponse, HttpError>>) {
     let url_str = sanitize_parsed_url(&url);
-    let head_res: Result<_, HttpError> = async {
+    let head_fut = async {
       if let Some(sig) = &init.signal
         && sig.is_aborted()
       {
@@ -5525,8 +5490,15 @@ mod transport_native {
       let decl_len = resp_headers.get("content-length").and_then(|v| v.trim().parse::<u64>().ok());
       let is_empty = method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !resp_headers.contains("transfer-encoding"));
       Ok((resp, status, status_text, resp_headers, decl_len, is_empty))
-    }
-    .await;
+    };
+    let head_res: Result<_, HttpError> = {
+      let closed = reply.closed();
+      futures_util::pin_mut!(head_fut, closed);
+      match future::select(head_fut, closed).await {
+        future::Either::Left((res, _)) => res,
+        future::Either::Right(_) => return,
+      }
+    };
 
     let (mut resp, status, status_text, resp_headers, decl_len, is_empty) = match head_res {
       Ok(v) => v,
@@ -5600,25 +5572,32 @@ mod transport_native {
       return;
     }
     let bt = init.body_timeout.filter(|&ms| ms > 0);
-    let body_dl = bt.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
+    let mut body_sleep = bt.map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
+    let mut abort_fut = init.signal.as_ref().map(|s| Box::pin(s.aborted_with_reason()));
+    let closed = tx.closed();
+    futures_util::pin_mut!(closed);
     loop {
-      let to = match body_dl {
-        Some(d) => match d.checked_duration_since(Instant::now()) {
-          Some(rem) if !rem.is_zero() => Some((rem, bt.unwrap_or(0))),
-          _ => {
-            let _ = tx.send(Err(HttpError::timeout(&init.method, &url_str, bt.unwrap_or(0)))).await;
-            break;
-          }
-        },
-        None => None,
-      };
-      let next_chunk = run_with_timeout_and_abort(resp.next(), to, init.signal.as_ref(), &init.method, &url_str);
-      let closed = tx.closed();
-      futures_util::pin_mut!(next_chunk, closed);
-      let chunk_res = match future::select(next_chunk, closed).await {
-        future::Either::Left((res, _)) => res,
-        future::Either::Right(_) => break,
-      };
+      let chunk_res = future::poll_fn(|cx| {
+        if closed.as_mut().poll(cx).is_ready() {
+          return std::task::Poll::Ready(None);
+        }
+        if let Some(ab) = abort_fut.as_mut()
+          && let std::task::Poll::Ready(reason) = ab.as_mut().poll(cx)
+        {
+          return std::task::Poll::Ready(Some(Err(abort_reason_to_error(reason, &init.method, &url_str))));
+        }
+        if let Some(sl) = body_sleep.as_mut()
+          && sl.as_mut().poll(cx).is_ready()
+        {
+          return std::task::Poll::Ready(Some(Err(HttpError::timeout(&init.method, &url_str, bt.unwrap_or(0)))));
+        }
+        match futures_util::Stream::poll_next(Pin::new(&mut resp), cx) {
+          std::task::Poll::Ready(item) => std::task::Poll::Ready(Some(Ok(item))),
+          std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+      })
+      .await;
+      let Some(chunk_res) = chunk_res else { break };
       match chunk_res {
         Ok(Some(Ok(b))) => {
           if !b.is_empty() && tx.send(Ok(b)).await.is_err() {

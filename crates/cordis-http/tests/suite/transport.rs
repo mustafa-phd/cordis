@@ -65,13 +65,13 @@ mod streaming_and_lifecycle {
       let retry_resp = http.request(&server.url_for("/retry"), RequestConfig::new().signal(shared_sig.clone()).timeout(5_000).retry(retry_cfg)).await.unwrap();
       assert_eq!((retry_resp.text().await.unwrap().as_str(), retry_hits.load(Ordering::SeqCst), shared_sig.listener_count()), ("recovered", 3, 0));
 
-      // Streaming body holds subscription until EOF or early cancel().
+      // Streaming body does not attach a synthetic abort listener and leaves 0 listeners after EOF or early cancel().
       let stream_resp = http.request(&server.url_for("/stream"), RequestConfig::new().signal(shared_sig.clone()).timeout(5_000)).await.unwrap();
-      assert_eq!(shared_sig.listener_count(), 1);
+      assert_eq!(shared_sig.listener_count(), 0);
       assert_eq!((stream_resp.text().await.unwrap().as_str(), shared_sig.listener_count()), ("part1part2", 0));
 
       let dropped_resp = http.request(&server.url_for("/stream"), RequestConfig::new().signal(shared_sig.clone()).timeout(5_000)).await.unwrap();
-      assert_eq!(shared_sig.listener_count(), 1);
+      assert_eq!(shared_sig.listener_count(), 0);
       dropped_resp.cancel();
       assert_eq!(shared_sig.listener_count(), 0);
     }
@@ -99,8 +99,7 @@ mod streaming_and_lifecycle {
         let resp =
           http.request(&server.url_for("/sse"), RequestConfig { signal: Some(sig.clone()), config: HttpConfig { timeout, ..HttpConfig::default() }, ..RequestConfig::default() }).await.unwrap();
 
-        let expected_listeners = usize::from(timeout.is_some());
-        assert_eq!(sig.listener_count(), expected_listeners);
+        assert_eq!(sig.listener_count(), 0);
 
         let mut stream = resp.stream();
         let first = stream.next().await.unwrap().unwrap();
@@ -382,11 +381,11 @@ mod streaming_and_lifecycle {
       let ok_resp = http.request(&server.url_for("/hop1"), RequestConfig::new().timeout(1_500)).await.unwrap();
       assert_eq!(ok_resp.text().await.unwrap(), "done");
 
-      // 3. Guard drop cleanly cancels the deadline timer and unregisters the caller listener.
+      // 3. Cancel cleanly drops the deadline stream without registering or aborting the caller signal.
       let ctrl = AbortController::new();
       let sig = ctrl.signal();
       let resp = http.request(&server.url_for("/fast-stream"), RequestConfig::new().signal(sig.clone()).timeout(80)).await.unwrap();
-      assert_eq!(sig.listener_count(), 1);
+      assert_eq!(sig.listener_count(), 0);
       resp.cancel();
       assert_eq!(sig.listener_count(), 0);
       tokio::task::yield_now().await;
@@ -2357,7 +2356,7 @@ mod streaming_and_lifecycle {
 
       let sig = AbortController::new().signal();
       let mut chunked = http.request("/chunked", RequestConfig::new().signal(sig.clone()).timeout(5_000)).await.unwrap();
-      assert_eq!((chunked.content_length(), sig.listener_count()), (None, 1));
+      assert_eq!((chunked.content_length(), sig.listener_count()), (None, 0));
       let mut collected = Vec::new();
       while let Some(c) = chunked.chunk().await.unwrap() {
         collected.extend_from_slice(&c);
@@ -2390,7 +2389,7 @@ mod streaming_and_lifecycle {
       assert!(rt_stream.next().await.is_none());
 
       let mut chunked_stream = http.request("/chunked", RequestConfig::new().max_body_bytes(6).signal(sig.clone()).timeout(5_000)).await.unwrap().stream();
-      assert_eq!(sig.listener_count(), 1);
+      assert_eq!(sig.listener_count(), 0);
       let mut stream_lim_err = None;
       while let Some(item) = chunked_stream.next().await {
         if let Err(e) = item {
@@ -2403,7 +2402,7 @@ mod streaming_and_lifecycle {
       assert!(chunked_stream.next().await.is_none(), "stream() must return None after overflow");
 
       let mut to_cancel = http.request("/chunked", RequestConfig::new().signal(sig.clone()).timeout(5_000)).await.unwrap();
-      assert_eq!(sig.listener_count(), 1);
+      assert_eq!(sig.listener_count(), 0);
       assert!(to_cancel.chunk().await.unwrap().is_some());
       to_cancel.cancel();
       assert_eq!((sig.listener_count(), to_cancel.chunk().await.unwrap()), (0, None));
@@ -3850,7 +3849,7 @@ mod hardening_and_perf {
     let (ctx, http) = http_default();
     let sig = cordis_core::AbortController::new().signal();
     let resp = http.request(&server.url_for("/gz-over"), cordis_http::RequestConfig::new().max_body_bytes(256).signal(sig.clone()).timeout(5_000)).await.unwrap();
-    assert_eq!(sig.listener_count(), 1);
+    assert_eq!(sig.listener_count(), 0);
     let mut s = resp.stream();
     let mut err = None;
     while let Some(item) = s.next().await {

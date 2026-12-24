@@ -4070,4 +4070,100 @@ mod middleware_and_security {
     assert_eq!((r_stream.status, r_stream.headers.get("x-stream-hook").as_deref(), r_stream.body_bytes()), (200, Some("yes"), None));
     assert_eq!(r_stream.bytes().await.unwrap(), Bytes::from_static(b"chunk-a-chunk-b"));
   }
+
+  #[tokio::test]
+  async fn overflow_route_params_and_live_worker_snapshot_updates() {
+    #[derive(serde::Deserialize, serde::Serialize, PartialEq, Debug)]
+    struct DeepParams {
+      a: String,
+      b: u32,
+      c: String,
+      d: String,
+      e: String,
+      f: u32,
+      rest: String,
+    }
+
+    let ctx = Context::new();
+    let cfg = ServerConfig { workers: Some(2), ..ServerConfig::default() };
+    let srv = start_server(&ctx, cfg).await;
+
+    // 6 named params (> INLINE_PARAMS=4) + named wildcard, exercising both zero-copy Slice and Owned percent-decoded paths.
+    srv
+      .on(&ctx, "GET", "/deep/:a/:b/:c/:d/:e/:f/*rest", |req, res| async move {
+        let by_param = (req.param("a").unwrap().to_owned(), req.param_as::<u32>("b")?, req.param("e").unwrap().to_owned(), req.param_as::<u32>("f")?, req.param("rest").unwrap().to_owned());
+        let parsed: DeepParams = req.params_as()?;
+        let materialized = req.params();
+        assert_eq!(materialized.named.get("a").map(String::as_str), Some(by_param.0.as_str()));
+        assert_eq!(materialized.named.get("e").map(String::as_str), Some(by_param.2.as_str()));
+        assert_eq!(materialized.named.get("rest").map(String::as_str), Some(by_param.4.as_str()));
+        assert_eq!(materialized.wildcard.as_deref(), Some(by_param.4.as_str()));
+        res.json(&parsed)?;
+        Ok(())
+      })
+      .unwrap();
+
+    let r = send_get(&srv, "/deep/alpha/42/hello%20world/delta/eps%2Filon/99/tail/one%20two").await;
+    assert_eq!(r.status, 200);
+    let parsed: DeepParams = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(parsed, DeepParams { a: "alpha".into(), b: 42, c: "hello world".into(), d: "delta".into(), e: "eps/ilon".into(), f: 99, rest: "tail/one two".into() });
+
+    // Live multi-worker DispatchSnapshot invalidation: route + app_state + global hook added after initial requests.
+    srv.set_state(1u32);
+    srv
+      .on(&ctx, "GET", "/snap", |req, res| async move {
+        let v = req.state::<u32>().map(|x| *x).unwrap_or(0);
+        res.text(format!("v={v}"));
+        Ok(())
+      })
+      .unwrap();
+    for _ in 0..8 {
+      let resp = send_get(&srv, "/snap").await;
+      assert_eq!((resp.status, resp.text().as_str()), (200, "v=1"));
+      assert_eq!(resp.header("x-live-hook"), None);
+    }
+
+    srv.set_state(2u32);
+    let d_hook = srv
+      .on_send(&ctx, |_, res| async move {
+        res.set_header("x-live-hook", "active");
+        Ok(())
+      })
+      .unwrap();
+    let d_route = srv
+      .on(&ctx, "GET", "/snap-new", |_, res| async move {
+        res.text("new-route");
+        Ok(())
+      })
+      .unwrap();
+
+    let mut futs = Vec::new();
+    for i in 0..16 {
+      let s = srv.clone();
+      futs.push(tokio::spawn(async move {
+        if i % 2 == 0 {
+          let resp = send_get(&s, "/snap").await;
+          assert_eq!((resp.status, resp.text().as_str(), resp.header("x-live-hook").as_deref()), (200, "v=2", Some("active")));
+        } else {
+          let resp = send_get(&s, "/snap-new").await;
+          assert_eq!((resp.status, resp.text().as_str(), resp.header("x-live-hook").as_deref()), (200, "new-route", Some("active")));
+        }
+      }));
+    }
+    for f in futs {
+      f.await.unwrap();
+    }
+
+    // Disposing the route and hook removes them across all workers.
+    d_route.dispose();
+    d_hook.dispose();
+    for _ in 0..8 {
+      let resp = send_get(&srv, "/snap-new").await;
+      assert_eq!(resp.status, 404);
+      let resp2 = send_get(&srv, "/snap").await;
+      assert_eq!((resp2.status, resp2.header("x-live-hook")), (200, None));
+    }
+
+    ctx.fiber().dispose().await.unwrap();
+  }
 }
