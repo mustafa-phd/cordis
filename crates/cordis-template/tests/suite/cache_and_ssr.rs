@@ -471,22 +471,22 @@ async fn server_routes_buffered_streaming_redaction_csp_scoping_semaphore_and_tc
   let (st1, h1, b1) = inject_bytes(&server, "/buf").await;
   assert_eq!(st1, 200);
   assert_eq!(b1, "<div><b>world</b></div>");
-  let n1 = extract_csp_nonce(&h1.get("content-security-policy").unwrap());
+  let n1 = extract_csp_nonce(h1.get("content-security-policy").unwrap());
   let (_, h2, _) = inject_bytes(&server, "/buf").await;
-  assert_ne!(n1, extract_csp_nonce(&h2.get("content-security-policy").unwrap()), "CSP nonce must rotate per request");
+  assert_ne!(n1, extract_csp_nonce(h2.get("content-security-policy").unwrap()), "CSP nonce must rotate per request");
 
   // Upstream custom CSP header must be preserved without overwriting
   let (st_csp, h_csp, b_csp) = inject_bytes(&server, "/custom-csp").await;
   assert_eq!((st_csp, b_csp.as_str()), (200, "<div><b>custom</b></div>"));
-  assert_eq!(h_csp.get("content-security-policy").as_deref(), Some(custom_csp));
+  assert_eq!(h_csp.get("content-security-policy"), Some(custom_csp));
 
   let (sts, hs, bs) = inject_stream(&server, "/stream").await;
   assert_eq!(sts, 200);
   assert_eq!(bs, "<div><b>stream</b></div>");
-  let _ = extract_csp_nonce(&hs.get("content-security-policy").unwrap());
-  assert_eq!(hs.get("content-type").as_deref(), Some("text/html; charset=utf-8"));
-  assert_eq!(hs.get("x-content-type-options").as_deref(), Some("nosniff"));
-  assert_eq!(hs.get("cache-control").as_deref(), Some("no-store"));
+  let _ = extract_csp_nonce(hs.get("content-security-policy").unwrap());
+  assert_eq!(hs.get("content-type"), Some("text/html; charset=utf-8"));
+  assert_eq!(hs.get("x-content-type-options"), Some("nosniff"));
+  assert_eq!(hs.get("cache-control"), Some("no-store"));
 
   // Error redaction: secret must not appear in response body or ServerErrorEvent
   let (ste, _, be) = inject_bytes(&server, "/err").await;
@@ -535,7 +535,7 @@ async fn server_routes_buffered_streaming_redaction_csp_scoping_semaphore_and_tc
   entered.notified().await;
   let (st503, h503, _) = inject_bytes(&lserver, "/hold").await;
   assert_eq!(st503, 503);
-  assert_eq!(h503.get("retry-after").as_deref(), Some("1"));
+  assert_eq!(h503.get("retry-after"), Some("1"));
   release.wait();
   let (st200, _, b200) = in_flight.await.unwrap();
   assert_eq!((st200, b200.as_str()), (200, "<p>done</p>"));
@@ -803,4 +803,154 @@ async fn template_service_acquire_render_permit_timeout_and_release() {
   drop(held);
   let acquired = waiter.await.expect("waiter task must not panic").expect("waiter must acquire permit once released");
   drop(acquired);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn direct_service_render_and_stream_enforce_max_concurrent_renders() {
+  use futures_util::StreamExt;
+
+  let cfg = TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::ZERO, ..Default::default() };
+  let app = cordis_core::Context::new();
+  app.use_component(template_component_with_config(cfg)).unwrap().await_active().await.unwrap();
+  let svc = app.get_service::<TemplateService>().unwrap();
+  svc.register_template("ns/p.cordis", "<p>hello</p>").unwrap();
+  let (_, scoped) = scoped_service(&app, "ns");
+
+  // 1. Direct render_stream holds permit until stream finishes
+  let mut stream1 = svc.render_stream("ns/p.cordis", &HashMap::new()).expect("first stream must acquire permit");
+  assert_eq!(svc.render("ns/p.cordis", &HashMap::new()), Err(TemplateError::Overloaded));
+  assert_eq!(svc.render_with_cancel("ns/p.cordis", &HashMap::new(), None), Err(TemplateError::Overloaded));
+  assert_eq!(TemplateService::call_with_cancel(&scoped, TemplateRequest { path: "p.cordis".into(), props: HashMap::new() }, None), Err(TemplateError::Overloaded));
+  assert!(matches!(svc.render_stream("ns/p.cordis", &HashMap::new()), Err(TemplateError::Overloaded)));
+
+  let mut out = String::new();
+  while let Some(chunk) = stream1.next().await {
+    out.push_str(&chunk.unwrap());
+  }
+  assert_eq!(out, "<p>hello</p>");
+  // Permit is released upon stream exhaustion even before `stream1` is dropped
+  assert_eq!(svc.render("ns/p.cordis", &HashMap::new()).unwrap().html, "<p>hello</p>");
+  drop(stream1);
+
+  // 2. Dropping an unpolled stream releases its permit immediately
+  let stream2 = svc.render_stream("ns/p.cordis", &HashMap::new()).expect("second stream must acquire permit");
+  assert_eq!(svc.render("ns/p.cordis", &HashMap::new()), Err(TemplateError::Overloaded));
+  drop(stream2);
+  assert_eq!(svc.render("ns/p.cordis", &HashMap::new()).unwrap().html, "<p>hello</p>");
+
+  // 3. In-flight direct buffered render blocks concurrent render and render_stream
+  let entered = Arc::new(std::sync::Barrier::new(2));
+  let release = Arc::new(std::sync::Barrier::new(2));
+  let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
+  svc.register_host_fn("gate", move |_| {
+    e_cl.wait();
+    r_cl.wait();
+    Ok(TemplateValue::String("ok".into()))
+  });
+  svc.register_template("gated.cordis", "<p>{gate()}</p>").unwrap();
+  let svc_bg = svc.clone();
+  let handle = std::thread::spawn(move || svc_bg.render("gated.cordis", &HashMap::new()));
+  entered.wait();
+  assert_eq!(svc.render("ns/p.cordis", &HashMap::new()), Err(TemplateError::Overloaded));
+  assert!(matches!(svc.render_stream("ns/p.cordis", &HashMap::new()), Err(TemplateError::Overloaded)));
+  release.wait();
+  assert_eq!(handle.join().unwrap().unwrap().html, "<p>ok</p>");
+  assert_eq!(svc.render("ns/p.cordis", &HashMap::new()).unwrap().html, "<p>hello</p>");
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn mounted_stream_route_holds_permit_until_stream_finishes_or_drops() {
+  use cordis_server::{BodyLimit, FinalizedBody, Headers, Request};
+  use cordis_template::mount_template_stream_route;
+  use futures_util::StreamExt;
+
+  use crate::{inject_bytes, start_server_with_templates};
+
+  let cfg = TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::ZERO, ..Default::default() };
+  let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
+  svc.register_template("page.cordis", "<main>stream-body</main>").unwrap();
+  mount_template_stream_route(&ctx, "/stream", "page.cordis", |_| HashMap::new()).unwrap();
+
+  // Open first streaming response without draining it yet
+  let resp1 = server.inject(Request::new("GET", "/stream", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(resp1.status, 200);
+  let FinalizedBody::Stream { stream: stream1, .. } = resp1.body else {
+    panic!("expected streaming body for /stream");
+  };
+
+  // While stream1 is still open, a second request must be rejected with 503 TEMPLATE_OVERLOADED
+  let (st_busy, hdr_busy, _) = inject_bytes(&server, "/stream").await;
+  assert_eq!(st_busy, 503);
+  assert_eq!(hdr_busy.get("retry-after"), Some("1"));
+
+  // Drain stream1 to completion; permit is released on Poll::Ready(None)
+  let mut s1 = stream1.into_inner().unwrap();
+  let mut body1 = Vec::new();
+  while let Some(chunk) = s1.next().await {
+    body1.extend_from_slice(&chunk.expect("stream1 chunk ok"));
+  }
+  assert_eq!(String::from_utf8(body1).unwrap(), "<main>stream-body</main>");
+
+  // Next streaming request now succeeds; verify dropping it early also releases the permit
+  let resp2 = server.inject(Request::new("GET", "/stream", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(resp2.status, 200);
+  let FinalizedBody::Stream { stream: stream2, .. } = resp2.body else {
+    panic!("expected streaming body for second /stream");
+  };
+  let (st_busy2, _, _) = inject_bytes(&server, "/stream").await;
+  assert_eq!(st_busy2, 503);
+  drop(stream2);
+
+  let resp3 = server.inject(Request::new("GET", "/stream", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(resp3.status, 200);
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn sharded_resolved_cache_invalidation_bounded_eviction_and_all_hot_clock_cap() {
+  // 1. Sharded ResolvedCache: O(1) insert, scoped invalidation preserves unrelated cached entries, and bounded per-shard eviction
+  let cfg = TemplateConfig { max_artifacts: 512, max_scoped_per_shard: 2, ..Default::default() };
+  let app = cordis_core::Context::new();
+  app.use_component(template_component_with_config(cfg)).unwrap().await_active().await.unwrap();
+  let svc = app.get_service::<TemplateService>().unwrap();
+
+  for i in 0..128 {
+    svc.register_template(format!("p_{i}.cordis"), &format!("<p>v1-{i}</p>")).unwrap();
+    assert_eq!(svc.render(format!("p_{i}.cordis"), &HashMap::new()).unwrap().html, format!("<p>v1-{i}</p>"));
+  }
+  let ctx_before = svc.render_context_for("p_0.cordis").unwrap();
+  // Reloading one template invalidates only that path while preserving unrelated resolved entries
+  svc.register_template("p_1.cordis", "<p>v2-1</p>").unwrap();
+  assert_eq!(svc.render("p_1.cordis", &HashMap::new()).unwrap().html, "<p>v2-1</p>");
+  let ctx_after = svc.render_context_for("p_0.cordis").unwrap();
+  assert!(Arc::ptr_eq(&ctx_before.components, &ctx_after.components), "unrelated shard entry should remain cached");
+
+  // Same template path under many namespaces hits the same shard and stays bounded by max_scoped_per_shard
+  for i in 0..32 {
+    let ns = format!("tenant_{i}");
+    svc.register_template(format!("{ns}/page.cordis"), &format!("<b>{i}</b>")).unwrap();
+    let (_, scoped) = scoped_service(&app, &ns);
+    assert_eq!(call_path(&scoped, "page.cordis").unwrap().html, format!("<b>{i}</b>"));
+  }
+  assert!(svc.cache().read().unwrap().scoped_resolved_max_shard_len() <= 2);
+
+  // 2. Bounded CLOCK eviction under all-hot churn (no O(N) full-table scan)
+  let mut cache = TemplateCache::new();
+  cache.set_max_artifacts(128);
+  for i in 0..128 {
+    cache.compile_and_insert(format!("hot/{i}.cordis"), &format!("<i>{i}</i>")).unwrap();
+  }
+  for i in 0..128 {
+    assert!(cache.get_by_path(format!("hot/{i}.cordis")).is_some());
+  }
+  for i in 0..256 {
+    cache.compile_and_insert(format!("churn/{i}.cordis"), &format!("<u>{i}</u>")).unwrap();
+    assert!(cache.artifact_count() <= 128);
+    assert!(cache.entry_count() <= 128);
+  }
+  cache.set_max_artifacts(1);
+  assert!(cache.artifact_count() <= 1);
+  assert!(cache.ledger().verify().is_ok());
 }

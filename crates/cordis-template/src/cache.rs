@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component as PathComp, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use arc_swap::ArcSwap;
+use arc_swap::ArcSwapOption;
 use cordis_core::chain::{Chain, Key as ChainKey};
 use cordis_core::lock;
 use cordis_integrity::{Blake3Hash, IntegrityLedger};
@@ -69,11 +69,16 @@ pub(crate) struct ResolvedEntry {
   pub(crate) graph: ResolvedGraph,
 }
 
-#[derive(Clone, Default)]
-struct ResolvedSnapshot {
-  all: Option<Arc<ResolvedGraph>>,
-  unscoped: HashMap<Arc<Path>, Arc<ResolvedEntry>>,
-  scoped: HashMap<Arc<Path>, HashMap<Arc<Path>, Arc<ResolvedEntry>>>,
+const RESOLVED_SHARDS: usize = 32;
+const MAX_CLOCK_SECOND_CHANCES: usize = 8;
+
+fn shard_index(path: &Path) -> usize {
+  let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+  for &b in path.as_os_str().as_encoded_bytes() {
+    h ^= u64::from(b);
+    h = h.wrapping_mul(0x0100_0000_01b3);
+  }
+  (h as usize) & (RESOLVED_SHARDS - 1)
 }
 
 fn map_remove_nested<K1: Eq + std::hash::Hash, K2: Eq + std::hash::Hash, V>(map: &mut HashMap<K1, HashMap<K2, V>>, k1: &K1, k2: &K2) {
@@ -99,100 +104,104 @@ fn chain_touch<T>(chain: &mut Chain<T>, slot: &mut Option<ChainKey>, val: T) {
   }
 }
 
-struct ResolvedWriter {
-  snap: ResolvedSnapshot,
+#[derive(Default)]
+struct ResolvedShard {
+  unscoped: HashMap<Arc<Path>, Arc<ResolvedEntry>>,
+  scoped: HashMap<Arc<Path>, HashMap<Arc<Path>, Arc<ResolvedEntry>>>,
   scoped_keys: HashMap<Arc<Path>, HashMap<Arc<Path>, ChainKey>>,
   scoped_order: Chain<(Arc<Path>, Arc<Path>)>,
-  max_scoped: usize,
 }
-impl Default for ResolvedWriter {
-  fn default() -> Self {
-    Self { snap: ResolvedSnapshot::default(), scoped_keys: HashMap::new(), scoped_order: Chain::new(), max_scoped: DEFAULT_MAX_SCOPED_PER_SHARD }
-  }
-}
-impl ResolvedWriter {
-  fn evict_scoped_to(&mut self, cap: usize) -> bool {
-    let mut evicted = false;
+impl ResolvedShard {
+  fn evict_scoped_to(&mut self, cap: usize) {
     while self.scoped_order.len() > cap {
       let Some((old_path, old_ns)) = self.scoped_order.pop_front() else { break };
-      evicted = true;
       map_remove_nested(&mut self.scoped_keys, &old_path, &old_ns);
-      map_remove_nested(&mut self.snap.scoped, &old_path, &old_ns);
+      map_remove_nested(&mut self.scoped, &old_path, &old_ns);
     }
-    evicted
+  }
+  fn remove_path(&mut self, path: &Path) {
+    self.unscoped.remove(path);
+    self.scoped.remove(path);
+    if let Some(removed) = self.scoped_keys.remove(path) {
+      for (_, key) in removed {
+        self.scoped_order.remove(key);
+      }
+    }
   }
 }
 
 pub(crate) struct ResolvedCache {
   version: AtomicU64,
   eviction_epoch: AtomicU64,
-  snapshot: ArcSwap<ResolvedSnapshot>,
-  writer: Mutex<ResolvedWriter>,
+  max_scoped: AtomicUsize,
+  all: ArcSwapOption<ResolvedGraph>,
+  all_writer: Mutex<()>,
+  shards: Box<[RwLock<ResolvedShard>]>,
 }
 impl Default for ResolvedCache {
   fn default() -> Self {
-    Self { version: AtomicU64::new(0), eviction_epoch: AtomicU64::new(1), snapshot: ArcSwap::from_pointee(ResolvedSnapshot::default()), writer: Mutex::new(ResolvedWriter::default()) }
+    let shards = (0..RESOLVED_SHARDS).map(|_| RwLock::new(ResolvedShard::default())).collect::<Vec<_>>().into_boxed_slice();
+    Self { version: AtomicU64::new(0), eviction_epoch: AtomicU64::new(1), max_scoped: AtomicUsize::new(DEFAULT_MAX_SCOPED_PER_SHARD), all: ArcSwapOption::empty(), all_writer: Mutex::new(()), shards }
   }
 }
 impl ResolvedCache {
-  fn publish(&self, snap: &ResolvedSnapshot) {
-    self.snapshot.store(Arc::new(snap.clone()));
-  }
   pub(crate) fn set_max_scoped(&self, cap: usize) {
     let cap = cap.max(1);
-    let mut g = lock::lock(&self.writer);
-    g.max_scoped = cap;
-    if g.evict_scoped_to(cap) {
-      self.publish(&g.snap);
+    self.max_scoped.store(cap, AtomicOrdering::Release);
+    for shard in &self.shards {
+      lock::write(shard).evict_scoped_to(cap);
     }
+  }
+  fn max_scoped_shard_len(&self) -> usize {
+    self.shards.iter().map(|s| lock::read(s).scoped_order.len()).max().unwrap_or(0)
   }
   fn get_all(&self) -> Option<Arc<ResolvedGraph>> {
     let ver = self.version.load(AtomicOrdering::Acquire);
-    self.snapshot.load().all.as_ref().filter(|g| g.cache_version == ver).cloned()
+    self.all.load_full().filter(|g| g.cache_version == ver)
   }
   fn store_all(&self, graph: Arc<ResolvedGraph>) {
-    let mut g = lock::lock(&self.writer);
+    let _g = lock::lock(&self.all_writer);
     if self.version.load(AtomicOrdering::Acquire) == graph.cache_version {
-      g.snap.all = Some(graph);
-      self.publish(&g.snap);
+      self.all.store(Some(graph));
     }
   }
   fn get(&self, norm_path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
-    let snap = self.snapshot.load();
-    let hit = match namespace {
-      None => snap.unscoped.get(norm_path),
-      Some(ns) => snap.scoped.get(norm_path).and_then(|m| m.get(ns)),
+    let entry = {
+      let shard = lock::read(&self.shards[shard_index(norm_path)]);
+      let hit = match namespace {
+        None => shard.unscoped.get(norm_path),
+        Some(ns) => shard.scoped.get(norm_path).and_then(|m| m.get(ns)),
+      };
+      Arc::clone(hit?)
     };
-    let entry = Arc::clone(hit?);
     entry.graph.touch(&self.eviction_epoch);
     Some(entry)
   }
   fn insert_if_version(&self, norm_path: Arc<Path>, namespace: Option<&Path>, entry: Arc<ResolvedEntry>, expected_version: u64) {
-    let mut g = lock::lock(&self.writer);
+    let mut shard = lock::write(&self.shards[shard_index(&norm_path)]);
     if self.version.load(AtomicOrdering::Acquire) != expected_version {
       return;
     }
     match namespace {
       None => {
-        g.snap.unscoped.insert(norm_path, entry);
+        shard.unscoped.insert(norm_path, entry);
       }
       Some(ns) => {
-        let cap = g.max_scoped.max(1);
-        if let Some(&existing_key) = g.scoped_keys.get(&norm_path).and_then(|m| m.get(ns)) {
-          g.scoped_order.move_to_back(existing_key);
-          if let Some(slot) = g.snap.scoped.get_mut(&norm_path).and_then(|m| m.get_mut(ns)) {
+        let cap = self.max_scoped.load(AtomicOrdering::Acquire).max(1);
+        if let Some(&existing_key) = shard.scoped_keys.get(&norm_path).and_then(|m| m.get(ns)) {
+          shard.scoped_order.move_to_back(existing_key);
+          if let Some(slot) = shard.scoped.get_mut(&norm_path).and_then(|m| m.get_mut(ns)) {
             *slot = entry;
           }
         } else {
           let ns_arc: Arc<Path> = Arc::from(ns);
-          let key = g.scoped_order.push_back((Arc::clone(&norm_path), Arc::clone(&ns_arc)));
-          g.scoped_keys.entry(Arc::clone(&norm_path)).or_default().insert(Arc::clone(&ns_arc), key);
-          g.snap.scoped.entry(norm_path).or_default().insert(ns_arc, entry);
-          g.evict_scoped_to(cap);
+          let key = shard.scoped_order.push_back((Arc::clone(&norm_path), Arc::clone(&ns_arc)));
+          shard.scoped_keys.entry(Arc::clone(&norm_path)).or_default().insert(Arc::clone(&ns_arc), key);
+          shard.scoped.entry(norm_path).or_default().insert(ns_arc, entry);
+          shard.evict_scoped_to(cap);
         }
       }
     }
-    self.publish(&g.snap);
   }
   fn invalidate_paths<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) {
     let mut it = paths.into_iter().peekable();
@@ -200,20 +209,14 @@ impl ResolvedCache {
       return;
     }
     self.version.fetch_add(1, AtomicOrdering::AcqRel);
-    let mut g = lock::lock(&self.writer);
-    let mut changed = g.snap.all.take().is_some();
-    for path in it {
-      changed |= g.snap.unscoped.remove(path).is_some();
-      g.snap.scoped.remove(path);
-      if let Some(removed) = g.scoped_keys.remove(path) {
-        changed = true;
-        for (_, key) in removed {
-          g.scoped_order.remove(key);
-        }
+    {
+      let _g = lock::lock(&self.all_writer);
+      if self.all.load().is_some() {
+        self.all.store(None);
       }
     }
-    if changed {
-      self.publish(&g.snap);
+    for path in it {
+      lock::write(&self.shards[shard_index(path)]).remove_path(path);
     }
   }
 }
@@ -384,7 +387,7 @@ impl TemplateCache {
     self.max_artifacts
   }
   pub fn scoped_resolved_max_shard_len(&self) -> usize {
-    lock::lock(&self.resolved.writer).scoped_order.len()
+    self.resolved.max_scoped_shard_len()
   }
   pub fn entry_count(&self) -> usize {
     self.entries.len()
@@ -501,15 +504,18 @@ impl TemplateCache {
   }
   fn evict_paths_to(&mut self, target: usize) {
     let (mut detached, mut detached_paths, mut cleared_ref) = (Vec::new(), Vec::new(), false);
+    let mut skips = 0usize;
     while self.bound_paths > target {
       let Some(tid) = self.evict_list.pop_front() else { break };
       let Some(entry) = self.entries.get_mut(&tid) else { continue };
       entry.queue_idx = None;
-      if entry.referenced.swap(false, AtomicOrdering::AcqRel) {
+      if target > 0 && skips < MAX_CLOCK_SECOND_CHANCES && entry.referenced.swap(false, AtomicOrdering::AcqRel) {
         cleared_ref = true;
+        skips += 1;
         entry.queue_idx = Some(self.evict_list.push_back(tid));
         continue;
       }
+      skips = 0;
       let path = Arc::clone(&entry.path);
       if let Some(h) = self.detach_bound(tid, None, true) {
         self.release_ref(tid, h);
