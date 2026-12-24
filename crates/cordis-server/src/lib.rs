@@ -96,17 +96,6 @@ impl_from!(HttpHeaders => Headers : |h| { let mut map = ntex::http::HeaderMap::n
 impl_from!(HttpHeaders => Headers : |h| Self(h));
 
 #[cfg(not(target_arch = "wasm32"))]
-fn bytes_to_native(data: Bytes) -> ntex::util::Bytes {
-  if data.is_empty() {
-    return ntex::util::Bytes::new();
-  }
-  match data.try_into_mut() {
-    Ok(mut_buf) => ntex::util::Bytes::from(Vec::from(mut_buf)),
-    Err(shared) => ntex::util::Bytes::copy_from_slice(&shared),
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn extend_ntex_headers(dst: &mut ntex::http::HeaderMap, src: ntex::http::HeaderMap) {
   if dst.is_empty() {
     *dst = src;
@@ -278,6 +267,121 @@ fn empty_params() -> Arc<RouteParams> {
   Arc::clone(&EMPTY)
 }
 
+#[derive(Debug)]
+struct ParamDeError(String);
+impl Display for ParamDeError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(&self.0)
+  }
+}
+impl std::error::Error for ParamDeError {}
+impl serde::de::Error for ParamDeError {
+  fn custom<T: Display>(msg: T) -> Self {
+    Self(msg.to_string())
+  }
+}
+
+struct ParamValueDe<'de>(&'de str);
+macro_rules! impl_param_parse {
+  ($($fn_name:ident => $visit:ident : $ty:ty),* $(,)?) => {
+    $(fn $fn_name<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+      v.$visit(self.0.parse::<$ty>().map_err(serde::de::Error::custom)?)
+    })*
+  };
+}
+impl<'de> serde::Deserializer<'de> for ParamValueDe<'de> {
+  type Error = ParamDeError;
+  fn deserialize_any<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_str(self.0)
+  }
+  impl_param_parse!(
+    deserialize_bool => visit_bool: bool,
+    deserialize_i8 => visit_i8: i8,
+    deserialize_i16 => visit_i16: i16,
+    deserialize_i32 => visit_i32: i32,
+    deserialize_i64 => visit_i64: i64,
+    deserialize_i128 => visit_i128: i128,
+    deserialize_u8 => visit_u8: u8,
+    deserialize_u16 => visit_u16: u16,
+    deserialize_u32 => visit_u32: u32,
+    deserialize_u64 => visit_u64: u64,
+    deserialize_u128 => visit_u128: u128,
+    deserialize_f32 => visit_f32: f32,
+    deserialize_f64 => visit_f64: f64,
+  );
+  fn deserialize_char<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    let mut chars = self.0.chars();
+    match (chars.next(), chars.next()) {
+      (Some(c), None) => v.visit_char(c),
+      _ => Err(serde::de::Error::custom("expected a single character")),
+    }
+  }
+  fn deserialize_str<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_str(self.0)
+  }
+  fn deserialize_string<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_str(self.0)
+  }
+  fn deserialize_bytes<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_bytes(self.0.as_bytes())
+  }
+  fn deserialize_byte_buf<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_bytes(self.0.as_bytes())
+  }
+  fn deserialize_option<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_some(self)
+  }
+  fn deserialize_unit<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    if self.0.is_empty() { v.visit_unit() } else { Err(serde::de::Error::custom("expected empty value for unit")) }
+  }
+  fn deserialize_unit_struct<V: serde::de::Visitor<'de>>(self, _name: &'static str, v: V) -> Result<V::Value, Self::Error> {
+    self.deserialize_unit(v)
+  }
+  fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(self, _name: &'static str, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_newtype_struct(self)
+  }
+  fn deserialize_enum<V: serde::de::Visitor<'de>>(self, name: &'static str, variants: &'static [&'static str], v: V) -> Result<V::Value, Self::Error> {
+    serde::de::value::StrDeserializer::<ParamDeError>::new(self.0).deserialize_enum(name, variants, v)
+  }
+  fn deserialize_identifier<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_str(self.0)
+  }
+  fn deserialize_ignored_any<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_unit()
+  }
+  serde::forward_to_deserialize_any! { seq tuple tuple_struct map struct }
+}
+
+struct ParamsDe<'de, I> {
+  iter: I,
+  value: Option<&'de str>,
+}
+impl<'de, I: Iterator<Item = (&'de str, &'de str)>> serde::de::MapAccess<'de> for ParamsDe<'de, I> {
+  type Error = ParamDeError;
+  fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
+    let Some((k, v)) = self.iter.next() else { return Ok(None) };
+    self.value = Some(v);
+    seed.deserialize(serde::de::value::StrDeserializer::<ParamDeError>::new(k)).map(Some)
+  }
+  fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
+    let v = self.value.take().ok_or_else(|| serde::de::Error::custom("missing parameter value"))?;
+    seed.deserialize(ParamValueDe(v))
+  }
+}
+impl<'de, I: Iterator<Item = (&'de str, &'de str)>> serde::Deserializer<'de> for ParamsDe<'de, I> {
+  type Error = ParamDeError;
+  fn deserialize_any<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_map(self)
+  }
+  fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(self, _name: &'static str, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_newtype_struct(self)
+  }
+  serde::forward_to_deserialize_any! {
+    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+    option unit unit_struct seq tuple tuple_struct map struct enum identifier ignored_any
+  }
+}
+
 struct RequestInner {
   method: Cow<'static, str>,
   url: String,
@@ -378,7 +482,7 @@ impl Request {
     pub fn params(&self) -> &RouteParams => &self.params;
     pub fn param(&self, k: &str) -> Option<String> => self.params.get(k).map(str::to_owned);
     pub fn param_as[T: FromStr](&self, key: &str) -> Res<T> where [T::Err: Display] => self.params.get(key).ok_or_else(|| herr_code(400, format!("missing route parameter: {key}"), "INVALID_PARAM"))?.parse::<T>().map_err(|e| herr_code(400, format!("invalid route parameter '{key}': {e}"), "INVALID_PARAM"));
-    pub fn params_as[T: DeserializeOwned](&self) -> Res<T> => { let enc = serde_urlencoded::to_string(&self.params.named).map_err(|e| herr_code(400, e.to_string(), "INVALID_PARAM"))?; serde_urlencoded::from_str(&enc).map_err(|e| herr_code(400, e.to_string(), "INVALID_PARAM")) };
+    pub fn params_as[T: DeserializeOwned](&self) -> Res<T> => T::deserialize(ParamsDe { iter: self.params.named.iter().map(|(k, v)| (k.as_str(), v.as_str())), value: None }).map_err(|e| herr_code(400, e.to_string(), "INVALID_PARAM"));
     pub fn insert_ext[T: Send + Sync + 'static](&self, value: T) -> Option<Arc<T>> => write(&self.inner.extensions.0).get_or_insert_with(HashMap::new).insert(TypeId::of::<T>(), Arc::new(value)).and_then(|p| p.downcast::<T>().ok());
     pub fn ext[T: Send + Sync + 'static](&self) -> Option<Arc<T>> => read(&self.inner.extensions.0).as_ref().and_then(|m| m.get(&TypeId::of::<T>())).and_then(|v| Arc::clone(v).downcast::<T>().ok());
     pub fn remove_ext[T: Send + Sync + 'static](&self) -> Option<Arc<T>> => write(&self.inner.extensions.0).as_mut().and_then(|m| m.remove(&TypeId::of::<T>())).and_then(|v| v.downcast::<T>().ok());
@@ -512,6 +616,15 @@ fn sanitize_status_text(raw: String) -> Option<String> {
 enum NativeBody {
   Bytes(NativeBytes),
   Stream(BoxNativeByteStream),
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl NativeBody {
+  fn into_finalized(self, content_length: Option<u64>) -> FinalizedBody {
+    match self {
+      Self::Bytes(b) => FinalizedBody::from_bytes(Bytes::from_owner(b)),
+      Self::Stream(s) => FinalizedBody::Stream { stream: Mutex::new(Box::pin(s.map(|r| r.map(Bytes::from_owner)))), content_length },
+    }
+  }
 }
 
 struct ResponseInner {
@@ -675,10 +788,7 @@ impl Response {
     {
       let (mut data, native) = self.finalize_native();
       if let Some(nb) = native {
-        data.body = match nb {
-          NativeBody::Bytes(b) => FinalizedBody::from_bytes(Bytes::from_owner(b)),
-          NativeBody::Stream(s) => FinalizedBody::Stream { stream: Mutex::new(Box::pin(s.map(|r| r.map(Bytes::from_owner)))), content_length: None },
-        };
+        data.body = nb.into_finalized(None);
       }
       data
     }
@@ -1532,7 +1642,7 @@ pub mod server {
   use super::native_rt::{PrefixIndex, RouteLookup, RouteTable, prefix_from_path};
   #[cfg(feature = "compression")]
   use super::native_rt::{compress_bytes_inner, compress_stream_inner};
-  use super::{FinalizedBody, Headers, HttpResponseData, IncomingBody, NativeBody, NativeBytes, NativeChunkAcc, Request, Response, RouteParams, RoutePath, bytes_to_native, extend_ntex_headers};
+  use super::{FinalizedBody, Headers, HttpResponseData, IncomingBody, NativeBody, NativeBytes, NativeChunkAcc, Request, Response, RouteParams, RoutePath, extend_ntex_headers};
   use crate::events::*;
   #[cfg(feature = "compression")]
   use crate::http::compression::{apply_compression_headers, select_compression};
@@ -1543,6 +1653,7 @@ pub mod server {
   use bytes::Bytes;
   use cordis_core::lock::{into_inner, lock, read, write};
   use cordis_core::{Context, EffectOutput, Service};
+  use cordis_http::bytes_to_native;
   use futures_util::{FutureExt, Stream, StreamExt, future::BoxFuture};
   use ntex::http::{ConnectionType, HttpServiceConfig, KeepAlive};
   use ntex::web::{self, HttpResponse};
@@ -1942,6 +2053,7 @@ pub mod server {
           body: req.bytes().await?,
         };
         let out = h(env).await?;
+        out.validate_headers().map_err(ServerError::internal)?;
         let mut res = HttpResponseData::new(out.status, out.body);
         res.status_text = super::sanitize_status_text(out.status_text);
         for (k, v) in out.headers {
@@ -2057,14 +2169,6 @@ pub mod server {
     impl_route_methods!(group);
   }
 
-  fn early_response(status: u16, body: &'static [u8], close_hdr: bool) -> HttpResponseData {
-    let mut r = HttpResponseData::new(status, Bytes::from_static(body));
-    if close_hdr {
-      r.headers.set_str("connection", "close");
-    }
-    r.force_close = true;
-    r
-  }
   fn early_response_native(status: u16, body: &'static [u8], close_hdr: bool) -> (HttpResponseData, Option<NativeBody>) {
     let mut r = HttpResponseData::new(status, Bytes::new());
     if close_hdr {
@@ -2072,6 +2176,13 @@ pub mod server {
     }
     r.force_close = true;
     (r, (!body.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from_static(body))))
+  }
+  fn early_response(status: u16, body: &'static [u8], close_hdr: bool) -> HttpResponseData {
+    let (mut r, native) = early_response_native(status, body, close_hdr);
+    if let Some(nb) = native {
+      r.body = nb.into_finalized(None);
+    }
+    r
   }
   fn check_early_reject_native(state: &ServerState, hbytes: usize) -> Option<(HttpResponseData, Option<NativeBody>)> {
     if state.closing.load(Ordering::Acquire) && state.config.return_503_on_closing {
@@ -2086,12 +2197,8 @@ pub mod server {
   async fn execute_http_pipeline(state: Arc<ServerState>, req: Request, hbytes: usize) -> HttpResponseData {
     let (mut data, native) = execute_http_pipeline_native(state, req, hbytes).await;
     if let Some(nb) = native {
-      data.body = match nb {
-        NativeBody::Bytes(b) => FinalizedBody::from_bytes(Bytes::from_owner(b)),
-        NativeBody::Stream(s) => {
-          FinalizedBody::Stream { stream: Mutex::new(Box::pin(s.map(|r| r.map(Bytes::from_owner)))), content_length: data.headers.get_first("content-length").and_then(|s| s.parse().ok()) }
-        }
-      };
+      let cl = data.headers.get_first("content-length").and_then(|s| s.parse().ok());
+      data.body = nb.into_finalized(cl);
     }
     data
   }
@@ -2485,71 +2592,21 @@ pub mod server {
   }
 
   fn static_reason_phrase(text: &str) -> Option<&'static str> {
-    Some(match text {
-      "Continue" => "Continue",
-      "Switching Protocols" => "Switching Protocols",
-      "Processing" => "Processing",
-      "Early Hints" => "Early Hints",
-      "OK" => "OK",
-      "Created" => "Created",
-      "Accepted" => "Accepted",
-      "Non-Authoritative Information" => "Non-Authoritative Information",
-      "No Content" => "No Content",
-      "Reset Content" => "Reset Content",
-      "Partial Content" => "Partial Content",
-      "Multi-Status" => "Multi-Status",
-      "Already Reported" => "Already Reported",
-      "IM Used" => "IM Used",
-      "Multiple Choices" => "Multiple Choices",
-      "Moved Permanently" => "Moved Permanently",
-      "Found" => "Found",
-      "See Other" => "See Other",
-      "Not Modified" => "Not Modified",
-      "Use Proxy" => "Use Proxy",
-      "Temporary Redirect" => "Temporary Redirect",
-      "Permanent Redirect" => "Permanent Redirect",
-      "Bad Request" => "Bad Request",
-      "Unauthorized" => "Unauthorized",
-      "Payment Required" => "Payment Required",
-      "Forbidden" => "Forbidden",
-      "Not Found" => "Not Found",
-      "Method Not Allowed" => "Method Not Allowed",
-      "Not Acceptable" => "Not Acceptable",
-      "Proxy Authentication Required" => "Proxy Authentication Required",
-      "Request Timeout" => "Request Timeout",
-      "Conflict" => "Conflict",
-      "Gone" => "Gone",
-      "Length Required" => "Length Required",
-      "Precondition Failed" => "Precondition Failed",
-      "Payload Too Large" => "Payload Too Large",
-      "URI Too Long" => "URI Too Long",
-      "Unsupported Media Type" => "Unsupported Media Type",
-      "Range Not Satisfiable" => "Range Not Satisfiable",
-      "Expectation Failed" => "Expectation Failed",
-      "I'm a teapot" => "I'm a teapot",
-      "Misdirected Request" => "Misdirected Request",
-      "Unprocessable Entity" => "Unprocessable Entity",
-      "Locked" => "Locked",
-      "Failed Dependency" => "Failed Dependency",
-      "Too Early" => "Too Early",
-      "Upgrade Required" => "Upgrade Required",
-      "Precondition Required" => "Precondition Required",
-      "Too Many Requests" => "Too Many Requests",
-      "Request Header Fields Too Large" => "Request Header Fields Too Large",
-      "Unavailable For Legal Reasons" => "Unavailable For Legal Reasons",
-      "Internal Server Error" => "Internal Server Error",
-      "Not Implemented" => "Not Implemented",
-      "Bad Gateway" => "Bad Gateway",
-      "Service Unavailable" => "Service Unavailable",
-      "Gateway Timeout" => "Gateway Timeout",
-      "HTTP Version Not Supported" => "HTTP Version Not Supported",
-      "Variant Also Negotiates" => "Variant Also Negotiates",
-      "Insufficient Storage" => "Insufficient Storage",
-      "Loop Detected" => "Loop Detected",
-      "Not Extended" => "Not Extended",
-      "Network Authentication Required" => "Network Authentication Required",
-      _ => return None,
-    })
+    static REASONS: LazyLock<std::collections::HashSet<&'static str>> =
+      LazyLock::new(|| (100..=599).filter_map(|code| ntex::http::StatusCode::from_u16(code).ok().and_then(|s| s.canonical_reason())).collect());
+    REASONS.get(text).copied()
+  }
+
+  fn encode_ntex_stream<S>(mut b: ntex::http::ResponseBuilder, stream: S, content_length: Option<u64>) -> HttpResponse
+  where
+    S: Stream<Item = Result<ntex::util::Bytes, std::io::Error>> + Unpin + 'static,
+  {
+    use ntex::http::body::{Body, SizedStream};
+    type BoxErr = std::rc::Rc<dyn std::error::Error>;
+    match content_length {
+      Some(len) => b.body(Body::from_message(SizedStream::new(len, stream.map(|x| x.map_err(|e| std::rc::Rc::new(e) as BoxErr))))),
+      None => b.streaming(stream),
+    }
   }
 
   fn encode_ntex_response(resp: HttpResponseData, native: Option<NativeBody>) -> HttpResponse {
@@ -2558,8 +2615,12 @@ pub mod server {
       util::Bytes as NB,
     };
     type BoxErr = std::rc::Rc<dyn std::error::Error>;
-    let mut b = HttpResponse::builder(resp.status_code());
-    if let Some(reason) = resp.status_text.as_deref().and_then(static_reason_phrase) {
+    let status_code = resp.status_code();
+    let mut b = HttpResponse::builder(status_code);
+    if let Some(text) = resp.status_text.as_deref()
+      && status_code.canonical_reason() != Some(text)
+      && let Some(reason) = static_reason_phrase(text)
+    {
       b.reason(reason);
     }
     let close = resp.force_close || resp.headers.get_all("connection").into_iter().any(|v| v.eq_ignore_ascii_case("close"));
@@ -2570,13 +2631,7 @@ pub mod server {
         hdrs.remove(ntex::http::header::CONTENT_LENGTH);
         b.body(nb)
       }
-      Some(NativeBody::Stream(ns)) => {
-        let mapped = ns.map(|x| x.map_err(|e| std::io::Error::other(e.to_string())));
-        match hdr_cl {
-          Some(len) => b.body(Body::from_message(SizedStream::new(len, mapped.map(|x| x.map_err(|e| std::rc::Rc::new(e) as BoxErr))))),
-          None => b.streaming(mapped),
-        }
-      }
+      Some(NativeBody::Stream(ns)) => encode_ntex_stream(b, ns.map(|x| x.map_err(|e| std::io::Error::other(e.to_string()))), hdr_cl),
       None => match resp.body {
         FinalizedBody::Empty => {
           let keep_zero_cl = {
@@ -2594,13 +2649,7 @@ pub mod server {
           hdrs.remove(ntex::http::header::CONTENT_LENGTH);
           b.body(bytes_to_native(d))
         }
-        FinalizedBody::Stream { stream, content_length } => {
-          let mapped = into_inner(stream).map(|x| x.map(bytes_to_native).map_err(|e| std::io::Error::other(e.to_string())));
-          match content_length {
-            Some(len) => b.body(Body::from_message(SizedStream::new(len, mapped.map(|x| x.map_err(|e| std::rc::Rc::new(e) as BoxErr))))),
-            None => b.streaming(mapped),
-          }
-        }
+        FinalizedBody::Stream { stream, content_length } => encode_ntex_stream(b, into_inner(stream).map(|x| x.map(bytes_to_native).map_err(|e| std::io::Error::other(e.to_string()))), content_length),
       },
     };
     extend_ntex_headers(r.headers_mut(), hdrs);
@@ -3082,7 +3131,7 @@ pub mod middleware {
     }
     fn norm(raw: &str) -> Option<String> {
       let s = raw.trim();
-      if s.is_empty() {
+      if s.is_empty() || s.bytes().any(|b| b == b',' || b.is_ascii_whitespace() || b.is_ascii_control()) {
         return None;
       }
       if s.starts_with('[') {
@@ -3166,8 +3215,12 @@ pub mod middleware {
       on_request!(ctx, move |p, next| {
         let matcher = std::sync::Arc::clone(&matcher);
         Box::pin(async move {
-          let host = p.req.headers().get_cow("host");
-          if !matcher.allows_host(host.as_deref().unwrap_or("")) {
+          let mut hosts = p.req.headers().0.get_all("host");
+          let single = match (hosts.next(), hosts.next()) {
+            (Some(v), None) => v.to_str().ok(),
+            _ => None,
+          };
+          if !single.is_some_and(|h| matcher.allows_host(h)) {
             return Ok(Err(crate::HttpError::new(404, Some("Not Found")).into()));
           }
           next().await
@@ -3254,10 +3307,24 @@ pub mod middleware {
       fn varies_by_origin(&self) -> bool {
         !matches!(self.origin, CompiledOrigin::Any)
       }
+      fn is_valid_reflect_origin(origin: &str) -> bool {
+        if origin.is_empty() || origin.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b',' | b'\\' | b'@' | b'?' | b'#')) {
+          return false;
+        }
+        let Some(authority) = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")) else {
+          return false;
+        };
+        if authority.is_empty() || authority.contains('/') {
+          return false;
+        }
+        url::Url::parse(origin).is_ok_and(|u| {
+          matches!(u.scheme(), "http" | "https") && u.has_host() && u.username().is_empty() && u.password().is_none() && u.path() == "/" && u.query().is_none() && u.fragment().is_none()
+        })
+      }
       fn match_origin<'a>(&self, origin: &'a str) -> Option<&'a str> {
         match &self.origin {
           CompiledOrigin::Any => Some("*"),
-          CompiledOrigin::Reflect => Some(origin),
+          CompiledOrigin::Reflect => Self::is_valid_reflect_origin(origin).then_some(origin),
           CompiledOrigin::Exact(e) => (e == origin).then_some(origin),
           CompiledOrigin::Set(s) => s.contains(origin).then_some(origin),
         }
@@ -3495,12 +3562,27 @@ pub mod middleware {
           (cnt, *exp)
         } else {
           let expired = self.map.contains_key(key);
-          while !expired
-            && self.map.len() >= self.cap
-            && let Some((old, g)) = self.order.pop_front()
-          {
-            if self.map.get(&old).is_some_and(|x| x.2 == g) {
-              self.map.remove(&old);
+          if !expired && self.map.len() >= self.cap {
+            self.map.retain(|_, e| now < e.1);
+            let mut remaining = self.order.len();
+            while self.map.len() >= self.cap && remaining > 0 {
+              remaining -= 1;
+              let Some((old, g)) = self.order.pop_front() else { break };
+              match self.map.get(&old) {
+                Some(x) if x.2 == g => {
+                  if now >= x.1 || x.0 < max {
+                    self.map.remove(&old);
+                  } else {
+                    self.order.push_back((old, g));
+                  }
+                }
+                _ => {}
+              }
+            }
+            if self.map.len() >= self.cap {
+              let min_exp = self.map.values().map(|e| e.1).min().unwrap_or(now + win);
+              let reset_secs = min_exp.saturating_duration_since(now).as_secs().max(1);
+              return RateLimitResult { allowed: false, limit: max, remaining: 0, reset_secs };
             }
           }
           self.seq += 1;
