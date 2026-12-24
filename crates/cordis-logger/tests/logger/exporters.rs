@@ -647,7 +647,7 @@ mod native {
 
   #[cfg(unix)]
   #[test]
-  fn file_exporter_allows_symlinked_ancestor_and_rotates_while_blocking_leaf_symlink() {
+  fn file_exporter_rejects_parent_symlink_traversal_on_open_and_rotation() {
     use std::os::unix::fs::symlink;
 
     let real_root = TempDirGuard::new("sym-ancestor-real");
@@ -655,35 +655,48 @@ mod native {
     let sym_ancestor = link_root.join("os_var");
     symlink(real_root.path(), &sym_ancestor).unwrap();
 
-    // 1. Direct file under symlinked ancestor opens, writes, and rotates cleanly.
+    // 1. Direct file under symlinked parent is rejected without touching symlink target.
     let direct_path = sym_ancestor.join("app.log");
-    let exp = FileExporter::new(FileExporterConfig::new(&direct_path).with_rotation(RotationPolicy::Size(50))).unwrap();
-    exp.export(&make_message(1, 1_700_000_000_000, "app", LoggerType::Info, "first-record-under-symlink-ancestor")).unwrap();
-    exp.export(&make_message(2, 1_700_000_000_001, "app", LoggerType::Info, "second-record-triggers-rotation-here")).unwrap();
-    exp.flush();
-    let archives = list_rotated(real_root.path(), "app.log.");
-    assert_eq!(archives.len(), 1);
-    assert!(std::fs::read_to_string(real_root.join(&archives[0])).unwrap().contains("first-record-under-symlink-ancestor"));
-    assert!(std::fs::read_to_string(real_root.join("app.log")).unwrap().contains("second-record-triggers-rotation-here"));
-
-    // 2. Missing nested subdirectories under symlinked ancestor are created and rotated cleanly.
-    let nested_path = sym_ancestor.join("nested").join("deep").join("sub.log");
-    let nested_exp = FileExporter::new(FileExporterConfig::new(&nested_path).with_rotation(RotationPolicy::Size(50))).unwrap();
-    nested_exp.export(&make_message(1, 1_700_000_000_000, "sub", LoggerType::Info, "nested-first-record-padding-0000000")).unwrap();
-    nested_exp.export(&make_message(2, 1_700_000_000_001, "sub", LoggerType::Info, "nested-second-record-triggers-rotat")).unwrap();
-    nested_exp.flush();
-    let nested_real_dir = real_root.join("nested").join("deep");
-    assert_eq!(list_rotated(&nested_real_dir, "sub.log.").len(), 1);
-    assert!(std::fs::read_to_string(nested_real_dir.join("sub.log")).unwrap().contains("nested-second-record-triggers-rotat"));
-
-    // 3. Symlinked leaf log file under the symlinked ancestor is still rejected with InvalidInput.
-    let victim = real_root.join("victim.log");
-    std::fs::write(&victim, "untouched\n").unwrap();
-    let leaf_link = sym_ancestor.join("leaf.log");
-    symlink(&victim, &leaf_link).unwrap();
-    let err = FileExporter::new(FileExporterConfig::new(&leaf_link)).err().unwrap();
+    let err = FileExporter::new(FileExporterConfig::new(&direct_path).with_rotation(RotationPolicy::Size(50))).err().unwrap();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched\n");
+    assert!(!real_root.join("app.log").exists());
+
+    // 2. Missing nested subdirectories under symlinked parent are rejected without creating dirs in target.
+    let nested_path = sym_ancestor.join("nested").join("deep").join("sub.log");
+    let nested_err = FileExporter::new(FileExporterConfig::new(&nested_path).with_rotation(RotationPolicy::Size(50))).err().unwrap();
+    assert_eq!(nested_err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(!real_root.join("nested").exists());
+
+    // 3. Parent directory traversal via `..` is rejected.
+    let dotdot_path = link_root.join("sub").join("..").join("escape.log");
+    let dotdot_err = FileExporter::new(FileExporterConfig::new(&dotdot_path)).err().unwrap();
+    assert_eq!(dotdot_err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // 4. Replacing a real parent directory with a symlink before rotation is rejected without touching target.
+    let rot_root = TempDirGuard::new("sym-parent-rot");
+    let outside = TempDirGuard::new("sym-parent-outside");
+    let sub_dir = rot_root.join("logs");
+    let log_path = sub_dir.join("svc.log");
+    let exp = FileExporter::new(FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(50))).unwrap();
+    exp.export(&make_message(1, 1_700_000_000_000, "svc", LoggerType::Info, "first-record-payload-padding-000000")).unwrap();
+    exp.flush();
+    std::fs::rename(&sub_dir, rot_root.join("logs_orig")).unwrap();
+    symlink(outside.path(), &sub_dir).unwrap();
+    let rot_err = exp.export(&make_message(2, 1_700_000_000_001, "svc", LoggerType::Info, "second-record-triggers-rotation-here")).unwrap_err();
+    assert!(rot_err.contains("symlink"), "unexpected rotation error: {rot_err}");
+    assert!(exp.last_error().is_some());
+    assert!(list_rotated(outside.path(), "svc.log").is_empty());
+    assert!(!outside.join("svc.log").exists());
+
+    // 5. Standard temp directory with real nested subdirectories opens, writes, and rotates cleanly.
+    let std_nested = real_root.join("nested").join("deep").join("clean.log");
+    let clean_exp = FileExporter::new(FileExporterConfig::new(&std_nested).with_rotation(RotationPolicy::Size(50))).unwrap();
+    clean_exp.export(&make_message(1, 1_700_000_000_000, "sub", LoggerType::Info, "nested-first-record-padding-0000000")).unwrap();
+    clean_exp.export(&make_message(2, 1_700_000_000_001, "sub", LoggerType::Info, "nested-second-record-triggers-rotat")).unwrap();
+    clean_exp.flush();
+    let clean_dir = real_root.join("nested").join("deep");
+    assert_eq!(list_rotated(&clean_dir, "clean.log.").len(), 1);
+    assert!(std::fs::read_to_string(clean_dir.join("clean.log")).unwrap().contains("nested-second-record-triggers-rotat"));
   }
 
   #[test]
@@ -1124,5 +1137,52 @@ mod native {
     }
     assert!(line.contains("café\t日本語"), "normal UTF-8 and tab must remain intact: {line:?}");
     assert!(line.contains("plain-ascii-123"), "plain ASCII must remain intact: {line:?}");
+  }
+
+  #[test]
+  fn lazy_macros_structured_fields_sanitize_crlf_and_ansi_c1_injection() {
+    use cordis_logger::{log_info, log_warn};
+
+    let (pretty_writer, pretty_buf) = SharedBuf::pair();
+    let svc = service_clean();
+    svc.register_exporter(Arc::new(ConsoleExporter::with_writer(ExporterConfig::new(), pretty_writer)));
+
+    #[cfg(feature = "json")]
+    let json_buf = {
+      let (jw, jb) = SharedBuf::pair();
+      svc.register_exporter(Arc::new(ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), jw)));
+      jb
+    };
+
+    let logger = svc.logger("sec:audit");
+    let raw_val = "alice\r\n[E] forged\x1b[31mred\x1b[0m\x07\x7f\u{009b}31m";
+    log_info!(logger, "bad\r\nkey\x1b[1m" = raw_val, disp = %raw_val; "event\r\n\x1b[2Jdone");
+    log_warn!(logger, ctrl = "nul\x00c1\u{0085}end"; "ok");
+    svc.flush();
+
+    let pretty = SharedBuf::read_utf8(&pretty_buf);
+    let lines: Vec<&str> = pretty.lines().collect();
+    assert_eq!(lines.len(), 2, "CRLF injection must not split log lines: {pretty:?}");
+    for line in &lines {
+      assert!(
+        !line.contains('\r') && !line.contains('\x1b') && !line.contains('\x00') && !line.contains('\x07') && !line.contains('\x7f') && !line.contains('\u{009b}'),
+        "raw control leaked: {line:?}"
+      );
+    }
+    assert!(lines[0].contains("event\\r\\n\\x1b[2Jdone"));
+    assert!(lines[0].contains("bad\\r\\nkey\\x1b[1m=alice\\r\\n[E] forged\\x1b[31mred\\x1b[0m\\u{0007}\\u{007f}\\u{009b}31m"));
+    assert!(lines[0].contains("disp=alice\\r\\n[E] forged\\x1b[31mred\\x1b[0m\\u{0007}\\u{007f}\\u{009b}31m"));
+    assert!(lines[1].contains("ctrl=nul\\u{0000}c1\\u{0085}end"));
+
+    #[cfg(feature = "json")]
+    {
+      let json_text = SharedBuf::read_utf8(&json_buf);
+      let jlines: Vec<&str> = json_text.lines().collect();
+      assert_eq!(jlines.len(), 2);
+      assert!(!jlines[0].contains('\r') && !jlines[0].contains('\x1b'));
+      let parsed: Message = serde_json::from_str(jlines[0]).unwrap();
+      assert_eq!(parsed.bindings.get("bad\r\nkey\x1b[1m").and_then(LogValue::as_str), Some(raw_val));
+      assert_eq!(parsed.bindings.get("disp").and_then(LogValue::as_str), Some(raw_val));
+    }
   }
 }

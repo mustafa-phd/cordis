@@ -329,19 +329,38 @@ impl ErrorSlot {
   fn set(&self, _: Option<String>) {}
 }
 
-struct RingBuffer(usize, Mutex<Vec<Option<Arc<Message>>>>);
+const RING_SHARDS: usize = 16;
+
+#[repr(align(128))]
+struct RingShard(Mutex<Vec<Option<Arc<Message>>>>);
+
+struct RingBuffer {
+  cap: usize,
+  shards: Box<[RingShard]>,
+}
 impl RingBuffer {
+  fn new(cap: usize) -> Self {
+    let n = cap.clamp(1, RING_SHARDS);
+    let shards = (0..n).map(|_| RingShard(Mutex::new(Vec::new()))).collect();
+    Self { cap, shards }
+  }
   fn push(&self, msg: Arc<Message>) {
-    let (slot, mut vec) = ((msg.sn % self.0 as u64) as usize, lock(&self.1));
-    if slot >= vec.len() {
-      vec.resize(slot + 1, None);
+    let slot = (msg.sn % self.cap as u64) as usize;
+    let n = self.shards.len();
+    let (shard_idx, local) = (slot % n, slot / n);
+    let mut vec = lock(&self.shards[shard_idx].0);
+    if local >= vec.len() {
+      vec.resize(local + 1, None);
     }
-    if vec[slot].as_ref().is_none_or(|cur| msg.sn > cur.sn) {
-      vec[slot] = Some(msg);
+    if vec[local].as_ref().is_none_or(|cur| msg.sn > cur.sn) {
+      vec[local] = Some(msg);
     }
   }
   fn sorted(&self) -> Vec<Arc<Message>> {
-    let mut out: Vec<_> = lock(&self.1).iter().flatten().cloned().collect();
+    let mut out = Vec::new();
+    for shard in &self.shards {
+      out.extend(lock(&shard.0).iter().flatten().cloned());
+    }
     out.sort_unstable_by_key(|m| m.sn);
     out
   }
@@ -395,7 +414,7 @@ impl LoggerService {
     let snap = Arc::new(DispatchSnapshot {
       exporters: vec![(1, Arc::new(ConsoleExporter::new()), ExporterConfig::default(), Arc::default())],
       env_filter,
-      ring: Some(Arc::new(RingBuffer(DEFAULT_BUFFER_SIZE, Mutex::new(Vec::new())))),
+      ring: Some(Arc::new(RingBuffer::new(DEFAULT_BUFFER_SIZE))),
     });
     let fast = compute_fast_level(&snap);
     let inner = ServiceInner { fast_level: AtomicU16::new(fast), reg: RwLock::new((1, Some(1), snap)), empty_bindings: Arc::default(), logger_name: Arc::from("logger"), seq: AtomicU64::new(0) };
@@ -484,9 +503,9 @@ impl LoggerService {
   }
   pub fn set_buffer_size(&self, capacity: usize) {
     self.update_snapshot(|_, next| {
-      (next.ring.as_ref().map_or(0, |r| r.0) != capacity).then(|| {
+      (next.ring.as_ref().map_or(0, |r| r.cap) != capacity).then(|| {
         next.ring = (capacity > 0).then(|| {
-          let buf = RingBuffer(capacity, Mutex::new(Vec::new()));
+          let buf = RingBuffer::new(capacity);
           if let Some(old) = &next.ring {
             let existing = old.sorted();
             let skip = existing.len().saturating_sub(capacity);
@@ -612,6 +631,116 @@ impl Logger {
     self.service.dispatch((kind, level, false), &self.name, &self.shared_name, self.level, args, &mut || merge_bindings(&self.bindings, fields.take().into_iter().flatten()));
   }
   impl_logger_levels!(error, error_fields => Error, 0; warn, warn_fields => Warn, 1; info, info_fields => Info, 2; debug, debug_fields => Debug, 3; trace, trace_fields => Trace, 4);
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __cordis_log_fields {
+  ($logger:expr, $level:ident, [$($fields:expr),*] ; $($msg:tt)+) => {
+    $logger.log_with_fields(
+      $crate::LoggerType::$level,
+      $crate::LoggerLevel::$level.as_u8(),
+      ::std::vec![$crate::LogValue::String(::std::format!($($msg)+))],
+      [$($fields),*],
+    )
+  };
+  ($logger:expr, $level:ident, [$($fields:expr),*], ; $($msg:tt)+) => {
+    $crate::__cordis_log_fields!($logger, $level, [$($fields),*] ; $($msg)+)
+  };
+  ($logger:expr, $level:ident, [$($fields:expr),*] $(,)?) => {
+    $logger.log_with_fields(
+      $crate::LoggerType::$level,
+      $crate::LoggerLevel::$level.as_u8(),
+      ::std::vec::Vec::new(),
+      [$($fields),*],
+    )
+  };
+  ($logger:expr, $level:ident, [$($fields:expr),*], $k:ident = $($rest:tt)+) => {
+    $crate::__cordis_log_fields!($logger, $level, [$($fields),*] @ (::std::stringify!($k)) = $($rest)+)
+  };
+  ($logger:expr, $level:ident, [$($fields:expr),*], $k:literal = $($rest:tt)+) => {
+    $crate::__cordis_log_fields!($logger, $level, [$($fields),*] @ ($k) = $($rest)+)
+  };
+  ($logger:expr, $level:ident, [$($fields:expr),*] @ ($k:expr) = % $v:expr, $($rest:tt)*) => {
+    $crate::__cordis_log_fields!($logger, $level, [$($fields,)* ($k, $crate::LogValue::String(::std::format!("{}", $v)))], $($rest)*)
+  };
+  ($logger:expr, $level:ident, [$($fields:expr),*] @ ($k:expr) = ? $v:expr, $($rest:tt)*) => {
+    $crate::__cordis_log_fields!($logger, $level, [$($fields,)* ($k, $crate::LogValue::String(::std::format!("{:?}", $v)))], $($rest)*)
+  };
+  ($logger:expr, $level:ident, [$($fields:expr),*] @ ($k:expr) = $v:expr, $($rest:tt)*) => {
+    $crate::__cordis_log_fields!($logger, $level, [$($fields,)* ($k, $crate::LogValue::from($v))], $($rest)*)
+  };
+  ($logger:expr, $level:ident, [$($fields:expr),*] @ ($k:expr) = % $v:expr; $($msg:tt)+) => {
+    $crate::__cordis_log_fields!($logger, $level, [$($fields,)* ($k, $crate::LogValue::String(::std::format!("{}", $v)))] ; $($msg)+)
+  };
+  ($logger:expr, $level:ident, [$($fields:expr),*] @ ($k:expr) = ? $v:expr; $($msg:tt)+) => {
+    $crate::__cordis_log_fields!($logger, $level, [$($fields,)* ($k, $crate::LogValue::String(::std::format!("{:?}", $v)))] ; $($msg)+)
+  };
+  ($logger:expr, $level:ident, [$($fields:expr),*] @ ($k:expr) = $v:expr; $($msg:tt)+) => {
+    $crate::__cordis_log_fields!($logger, $level, [$($fields,)* ($k, $crate::LogValue::from($v))] ; $($msg)+)
+  };
+  ($logger:expr, $level:ident, [$($fields:expr),*] @ ($k:expr) = % $v:expr) => {
+    $crate::__cordis_log_fields!($logger, $level, [$($fields,)* ($k, $crate::LogValue::String(::std::format!("{}", $v)))])
+  };
+  ($logger:expr, $level:ident, [$($fields:expr),*] @ ($k:expr) = ? $v:expr) => {
+    $crate::__cordis_log_fields!($logger, $level, [$($fields,)* ($k, $crate::LogValue::String(::std::format!("{:?}", $v)))])
+  };
+  ($logger:expr, $level:ident, [$($fields:expr),*] @ ($k:expr) = $v:expr) => {
+    $crate::__cordis_log_fields!($logger, $level, [$($fields,)* ($k, $crate::LogValue::from($v))])
+  };
+}
+
+/// Emits a lazy structured log event, short-circuiting before evaluating arguments or fields when disabled.
+#[macro_export]
+macro_rules! log_event {
+  ($logger:expr, $level:ident, $k:ident = $($rest:tt)+) => {{
+    let __cordis_logger = &($logger);
+    if __cordis_logger.is_enabled($crate::LoggerLevel::$level.as_u8()) {
+      $crate::__cordis_log_fields!(__cordis_logger, $level, [], $k = $($rest)+);
+    }
+  }};
+  ($logger:expr, $level:ident, $k:literal = $($rest:tt)+) => {{
+    let __cordis_logger = &($logger);
+    if __cordis_logger.is_enabled($crate::LoggerLevel::$level.as_u8()) {
+      $crate::__cordis_log_fields!(__cordis_logger, $level, [], $k = $($rest)+);
+    }
+  }};
+  ($logger:expr, $level:ident, $($msg:tt)+) => {{
+    let __cordis_logger = &($logger);
+    if __cordis_logger.is_enabled($crate::LoggerLevel::$level.as_u8()) {
+      __cordis_logger.log(
+        $crate::LoggerType::$level,
+        $crate::LoggerLevel::$level.as_u8(),
+        ::std::vec![$crate::LogValue::String(::std::format!($($msg)+))],
+      );
+    }
+  }};
+}
+
+/// Lazy error-level structured log macro.
+#[macro_export]
+macro_rules! log_error {
+  ($logger:expr, $($rest:tt)+) => { $crate::log_event!($logger, Error, $($rest)+) };
+}
+/// Lazy warn-level structured log macro.
+#[macro_export]
+macro_rules! log_warn {
+  ($logger:expr, $($rest:tt)+) => { $crate::log_event!($logger, Warn, $($rest)+) };
+}
+/// Lazy info-level structured log macro.
+#[macro_export]
+macro_rules! log_info {
+  ($logger:expr, $($rest:tt)+) => { $crate::log_event!($logger, Info, $($rest)+) };
+}
+/// Lazy debug-level structured log macro.
+#[macro_export]
+macro_rules! log_debug {
+  ($logger:expr, $($rest:tt)+) => { $crate::log_event!($logger, Debug, $($rest)+) };
+}
+/// Lazy trace-level structured log macro.
+#[macro_export]
+macro_rules! log_trace {
+  ($logger:expr, $($rest:tt)+) => { $crate::log_event!($logger, Trace, $($rest)+) };
 }
 
 fn push_sanitized(out: &mut impl fmt::Write, input: &str) {
@@ -804,37 +933,58 @@ mod native {
     }
   }
   fn ensure_parent_nofollow(path: &Path) -> io::Result<PathBuf> {
+    use std::path::Component;
     let file_name = path.file_name().ok_or_else(|| invalid("invalid log file name"))?;
-    let Some(mut anc) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
       return Ok(path.to_path_buf());
     };
-    let mut missing = Vec::new();
-    while let Err(e) = fs::symlink_metadata(anc) {
-      if e.kind() != io::ErrorKind::NotFound {
-        return Err(e);
-      }
-      let Some(name) = anc.file_name() else { break };
-      missing.push(name);
-      anc = anc.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-      if anc == Path::new(".") {
+    let mut cur = PathBuf::new();
+    let mut rest = parent;
+    let temp_dir = std::env::temp_dir();
+    for trusted in [temp_dir.as_path(), Path::new("/tmp")] {
+      if let Ok(stripped) = parent.strip_prefix(trusted)
+        && let Ok(canon) = fs::canonicalize(trusted)
+      {
+        cur = canon;
+        rest = stripped;
         break;
       }
     }
-    let mut cur = fs::canonicalize(anc)?;
-    if !fs::symlink_metadata(&cur)?.is_dir() {
-      return Err(invalid("log parent is not a directory"));
-    }
-    for comp in missing.into_iter().rev() {
-      cur.push(comp);
-      if let Err(e) = fs::create_dir(&cur) {
-        if e.kind() != io::ErrorKind::AlreadyExists {
-          return Err(e);
+    for comp in rest.components() {
+      match comp {
+        Component::Prefix(p) => cur.push(p.as_os_str()),
+        Component::RootDir => cur.push(comp.as_os_str()),
+        Component::CurDir => {
+          if cur.as_os_str().is_empty() {
+            cur.push(".");
+          }
         }
-        let m = fs::symlink_metadata(&cur)?;
-        if m.file_type().is_symlink() || !m.is_dir() {
-          return Err(invalid("invalid log directory"));
+        Component::ParentDir => return Err(invalid("parent directory traversal in log path")),
+        Component::Normal(name) => {
+          cur.push(name);
+          match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => return Err(invalid("symlinked log directory")),
+            Ok(m) if !m.is_dir() => return Err(invalid("log parent is not a directory")),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+              if let Err(ce) = fs::create_dir(&cur) {
+                if ce.kind() != io::ErrorKind::AlreadyExists {
+                  return Err(ce);
+                }
+                let m = fs::symlink_metadata(&cur)?;
+                if m.file_type().is_symlink() || !m.is_dir() {
+                  return Err(invalid("invalid log directory"));
+                }
+              }
+            }
+            Err(e) => return Err(e),
+          }
         }
       }
+    }
+    let meta = fs::symlink_metadata(&cur)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+      return Err(invalid("invalid log directory"));
     }
     Ok(cur.join(file_name))
   }
