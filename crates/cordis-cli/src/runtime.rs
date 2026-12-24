@@ -21,7 +21,6 @@ pub mod config {
   pub const DEFAULT_SECRET_KEY_PATH: &str = "./cordis.ml-dsa-65.sk";
   pub const DEFAULT_PUBLIC_KEY_PATH: &str = "./cordis.ml-dsa-65.pk";
   pub use crate::cli::env::{DEFAULT_ENV_PREFIX, EnvLoadOptions};
-  #[cfg(not(target_arch = "wasm32"))]
   pub use crate::runtime::decl_support::build_types::validate_secret_key_permissions;
   pub use crate::runtime::decl_support::build_types::{
     BuildRunOptions, DEFAULT_IGNORED_WATCH_DIRS, DEFAULT_WASM_BUILD_TARGET, PluginBuildConfig, PluginPolicyError, PluginToolchain, SUPPORTED_WIT_WORLDS, validate_wasm_plugin_path, validate_wit_world,
@@ -145,7 +144,7 @@ pub mod config {
     }
   }
   impl WorkerConfig {
-    pub(in crate::runtime) fn validate_plugins(&self) -> Result<(), PluginPolicyError> {
+    pub(crate) fn validate_plugins(&self) -> Result<(), PluginPolicyError> {
       self.wasm_plugins.iter().try_for_each(|p| validate_wasm_plugin_path(p))?;
       self.plugin_builds.iter().try_for_each(PluginBuildConfig::validate)
     }
@@ -213,8 +212,7 @@ pub mod config {
     COMPILED_FEATURES.iter().filter(|&&(_, on)| on).map(|&(name, _)| name.to_owned()).collect()
   }
 
-  #[cfg(not(target_arch = "wasm32"))]
-  pub(in crate::runtime) fn disabled_optional_features() -> Vec<&'static str> {
+  pub(crate) fn disabled_optional_features() -> Vec<&'static str> {
     COMPILED_FEATURES[2..].iter().filter(|&&(_, on)| !on).map(|&(name, _)| name).collect()
   }
 }
@@ -258,7 +256,7 @@ pub mod include {
       }
     }
 
-    pub(in crate::runtime) fn record_leaf_origins(v: &ConfigValue, pos_path: &mut Vec<PathSegment>, source: &str, out: &mut OriginMap) {
+    pub(crate) fn record_leaf_origins(v: &ConfigValue, pos_path: &mut Vec<PathSegment>, source: &str, out: &mut OriginMap) {
       match v {
         ConfigValue::Object(es) if !es.is_empty() => {
           for (k, val) in es {
@@ -282,7 +280,7 @@ pub mod include {
     }
 
     /// Deep-merges two `ConfigValue::Object`s, optionally recording winning file origins for overwritten/new leaves.
-    pub(in crate::runtime) fn merge_objects_tracked(base: &ConfigValue, overlay: &ConfigValue, pos_path: &mut Vec<PathSegment>, ov_src: &str, mut origins: Option<&mut OriginMap>) -> ConfigValue {
+    pub(crate) fn merge_objects_tracked(base: &ConfigValue, overlay: &ConfigValue, pos_path: &mut Vec<PathSegment>, ov_src: &str, mut origins: Option<&mut OriginMap>) -> ConfigValue {
       let (ConfigValue::Object(b), ConfigValue::Object(o)) = (base, overlay) else {
         if let Some(orig) = origins {
           record_leaf_origins(overlay, pos_path, ov_src, orig);
@@ -321,7 +319,7 @@ pub mod include {
       InterpolateEnvResponse { value, issues }
     }
 
-    pub(in crate::runtime) fn interpolate_env_items<E: EnvLookup>(items: &[ConfigValue], env: &E, base: &[PathSegment]) -> (Vec<ConfigValue>, Vec<InterpolationIssue>) {
+    pub(crate) fn interpolate_env_items<E: EnvLookup>(items: &[ConfigValue], env: &E, base: &[PathSegment]) -> (Vec<ConfigValue>, Vec<InterpolationIssue>) {
       let (mut path, mut issues) = (base.to_vec(), Vec::new());
       let mut out = Vec::with_capacity(items.len());
       for (idx, item) in items.iter().enumerate() {
@@ -337,7 +335,7 @@ pub mod include {
       issues.push(InterpolationIssue { key: key.to_owned(), path: path.to_vec(), message: msg.into(), location: None });
     }
 
-    pub(in crate::runtime) fn interpolate_walk<E: EnvLookup>(
+    pub(crate) fn interpolate_walk<E: EnvLookup>(
       v: &ConfigValue, env: &E, path: &mut Vec<PathSegment>, issues: &mut Vec<InterpolationIssue>, mut pos_vars: Option<&mut HashMap<Vec<PathSegment>, Vec<String>>>, depth: usize,
     ) -> ConfigValue {
       if depth >= MAX_INTERPOLATION_DEPTH {
@@ -467,14 +465,14 @@ pub mod include {
       if raw.is_empty() { ConfigValue::String(String::new()) } else { parse_scalar(raw, false) }
     }
 
-    pub(in crate::runtime) struct DeclPosIndex {
+    pub(crate) struct DeclPosIndex {
       exact: HashMap<String, Vec<PathSegment>>,
       lower: HashMap<String, Vec<PathSegment>>,
       server_pos: Option<Vec<PathSegment>>,
     }
 
     impl DeclPosIndex {
-      pub(in crate::runtime) fn build(items: &[ConfigValue], prefix: &[PathSegment]) -> Self {
+      pub(crate) fn build(items: &[ConfigValue], prefix: &[PathSegment]) -> Self {
         let mut idx = Self { exact: HashMap::with_capacity(items.len()), lower: HashMap::with_capacity(items.len()), server_pos: None };
         idx.visit(items, prefix);
         idx
@@ -499,7 +497,7 @@ pub mod include {
         }
       }
 
-      pub(in crate::runtime) fn get_exact(&self, id: &str) -> Option<&[PathSegment]> {
+      pub(crate) fn get_exact(&self, id: &str) -> Option<&[PathSegment]> {
         self.exact.get(id).map(Vec::as_slice)
       }
 
@@ -556,7 +554,7 @@ pub mod include {
       }
     }
 
-    pub(in crate::runtime) fn set_nested_value(
+    pub(crate) fn set_nested_value(
       root: &mut ConfigValue, segments: &[&str], value: ConfigValue, lowercase_new: bool, allow_array_index: bool, mut origins: Option<OriginTrack<'_>>,
     ) -> Option<Vec<String>> {
       if segments.is_empty() {
@@ -669,7 +667,7 @@ pub mod include {
       applied
     }
 
-    pub(in crate::runtime) fn apply_cli_overrides_to_items(
+    pub(crate) fn apply_cli_overrides_to_items(
       items: &mut [ConfigValue], overrides: &[(String, String)], mut origins: Option<(&mut OriginMap, &mut OriginMap)>, parse_val: impl Fn(&str) -> ConfigValue,
     ) -> Vec<(String, String)> {
       if items.is_empty() || overrides.is_empty() {
@@ -771,7 +769,7 @@ pub mod include {
       pub struct DiffLeaf { path: String, positional_path: Vec<PathSegment>, value: ConfigValue }
     }
 
-    pub(in crate::runtime) fn collect_diff_leaves(v: &ConfigValue, prefix: &str, pos: &mut Vec<PathSegment>, out: &mut Vec<DiffLeaf>) {
+    pub(crate) fn collect_diff_leaves(v: &ConfigValue, prefix: &str, pos: &mut Vec<PathSegment>, out: &mut Vec<DiffLeaf>) {
       let next_p = |seg: &str| if prefix.is_empty() { seg.to_owned() } else { format!("{prefix}.{seg}") };
       match v {
         ConfigValue::Object(es) if !es.is_empty() => {
@@ -1077,8 +1075,7 @@ pub mod include {
       }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(in crate::runtime) fn format_yaml_errors(file: &str, errs: &[YamlError]) -> String {
+    pub(crate) fn format_yaml_errors(file: &str, errs: &[YamlError]) -> String {
       errs.iter().map(|e| format!("{file}:{}:{}: {}", e.line, e.column, e.message)).collect::<Vec<_>>().join("; ")
     }
 
@@ -1272,7 +1269,6 @@ pub mod include {
     pub fn bind_cli_overrides(items: &mut [ConfigValue], overrides: &[(String, String)]) -> Vec<(String, String)> {
       apply_cli_overrides_to_items(items, overrides, None, crate::runtime::config::parse_cli_config_value)
     }
-    #[cfg(not(target_arch = "wasm32"))]
     mod sync_resolver {
       use super::*;
       use crate::cli::env::EnvValueSource;
@@ -1283,10 +1279,10 @@ pub mod include {
       pub_structs! {
         pub struct ResolvedConfig { value: ConfigValue, mode: String, file_origins: OriginMap, env_origins: OriginMap }
       }
-      pub(in crate::runtime) fn lookup_winning_file<'a>(file_origins: &'a OriginMap, pos_path: &[PathSegment]) -> &'a str {
+      pub(crate) fn lookup_winning_file<'a>(file_origins: &'a OriginMap, pos_path: &[PathSegment]) -> &'a str {
         file_origins.get(pos_path).map_or("base", String::as_str)
       }
-      pub(in crate::runtime) fn env_origins_for_path<'a>(env_origins: &'a OriginMap, pos_path: &[PathSegment]) -> Option<&'a str> {
+      pub(crate) fn env_origins_for_path<'a>(env_origins: &'a OriginMap, pos_path: &[PathSegment]) -> Option<&'a str> {
         env_origins.get(pos_path).map(String::as_str)
       }
       fn format_path_segments(segs: &[PathSegment]) -> String {
@@ -1423,15 +1419,13 @@ pub mod include {
         Ok(ResolvedConfig { value: resolved_value, mode, file_origins, env_origins })
       }
     }
-    #[cfg(not(target_arch = "wasm32"))]
     pub use sync_resolver::{ResolvedConfig, resolve_config_sync};
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(in crate::runtime) use sync_resolver::{env_origins_for_path, lookup_winning_file};
+    pub(crate) use sync_resolver::{env_origins_for_path, lookup_winning_file};
   }
   use cordis_core::{AggregateError, Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, Inject, RealmId, Service, lock::lock};
   use cordis_fs::{Fs, FsError, FsErrorCode, PathInput, WatchFilter, WatchOptions, Watcher};
   use cordis_integrity::{Blake3Hash, IntegrityError, IntegrityLedger, blake3_hash};
-  #[cfg(all(feature = "template", not(target_arch = "wasm32")))]
+  #[cfg(feature = "template")]
   use cordis_template::TEMPLATE_SERVICE_NAME;
   use futures_util::future::join_all;
   use serde::{Deserialize, Serialize};
@@ -1441,15 +1435,17 @@ pub mod include {
   use std::sync::atomic::{AtomicBool, Ordering};
   use std::sync::{Arc, Mutex};
   use url::Url;
-  #[cfg(not(all(feature = "template", not(target_arch = "wasm32"))))]
+  #[cfg(not(feature = "template"))]
   const TEMPLATE_SERVICE_NAME: &str = "std:template";
   pub const GROUP_NAME: &str = "@cordisjs/group";
   pub fn group_members(value: &ConfigValue) -> Option<&[ConfigValue]> {
     (value.spec_name() == Some(GROUP_NAME)).then(|| value.get("config")?.as_array()).flatten()
   }
-  pub(in crate::runtime) fn group_members_mut(value: &mut ConfigValue) -> Option<&mut Vec<ConfigValue>> {
+  pub(crate) fn group_members_mut(value: &mut ConfigValue) -> Option<&mut Vec<ConfigValue>> {
     (value.spec_name() == Some(GROUP_NAME)).then(|| value.get_mut("config")?.as_array_mut()).flatten()
   }
+  pub use crate::runtime::decl_support::decl::{WasmPluginTable, decl_wasm_manifest_schema, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
+  use crate::runtime::decl_support::decl::{WasmSpawnerState, spawn_wasm_inner_fiber};
   use cordis_package_wasm::wasm_policy::is_wasm_path;
   pub use cordis_spec::value::{ConfigValue, PathSegment};
   pub use parse::{
@@ -1457,16 +1453,9 @@ pub mod include {
     coerce_env_scalar, interpolate_env, interpolate_env_with, lookup_config_key, lookup_config_key_with_paths, overlay_layers_to_patches, parse_overlay_yaml, parse_yaml, resolve_core_scalar,
     resolve_overlay_paths, validate_mode_name,
   };
-  #[cfg(not(target_arch = "wasm32"))]
   pub use parse::{DiffLeaf, ResolvedConfig, resolve_config_sync};
-  #[cfg(not(target_arch = "wasm32"))]
-  pub(in crate::runtime) use parse::{collect_diff_leaves, env_origins_for_path, format_yaml_errors, lookup_winning_file};
+  pub(crate) use parse::{collect_diff_leaves, env_origins_for_path, format_yaml_errors, lookup_winning_file};
   use parse::{interpolate_env_items, parse_top_level_array};
-  pub use wasm::decl_wasm_manifest_schema;
-  #[cfg(not(target_arch = "wasm32"))]
-  pub use wasm::{WasmPluginTable, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
-  #[cfg(not(target_arch = "wasm32"))]
-  use wasm::{WasmSpawnerState, prevalidate_wasm_actions_async, spawn_wasm_inner_fiber};
 
   // ── Errors & diagnostics ────────────────────────────────────────────────────
   pub use parse::SourceLocation;
@@ -1704,7 +1693,7 @@ pub mod include {
       self.apply_actions_inner(actions, None)
     }
 
-    pub(in crate::runtime) fn apply_actions_with_config(&self, actions: &[GroupAction], next_config: Vec<ConfigValue>) -> Result<(), CoreError> {
+    pub(crate) fn apply_actions_with_config(&self, actions: &[GroupAction], next_config: Vec<ConfigValue>) -> Result<(), CoreError> {
       self.apply_actions_inner(actions, Some(next_config))
     }
 
@@ -1891,12 +1880,12 @@ pub mod include {
               inject = if optional { inject.optional_named_meta(svc.clone(), meta) } else { inject.with_named_meta(svc.clone(), meta) };
             }
             other if svc == TEMPLATE_SERVICE_NAME => {
-              #[cfg(all(feature = "template", not(target_arch = "wasm32")))]
+              #[cfg(feature = "template")]
               {
                 let meta = parse_template_intercept(other)?;
                 inject = if optional { inject.optional_named_meta(svc.clone(), meta) } else { inject.with_named_meta(svc.clone(), meta) };
               }
-              #[cfg(not(all(feature = "template", not(target_arch = "wasm32"))))]
+              #[cfg(not(feature = "template"))]
               {
                 let _ = other;
                 return Err(cerr("built-in service `std:template` is not enabled in this build"));
@@ -1962,9 +1951,9 @@ pub mod include {
       if svc == Fs::NAME {
         batch.push((Fs::NAME.to_owned(), Arc::new(parse_fs_intercept(meta)?)));
       } else if svc == TEMPLATE_SERVICE_NAME {
-        #[cfg(all(feature = "template", not(target_arch = "wasm32")))]
+        #[cfg(feature = "template")]
         batch.push((TEMPLATE_SERVICE_NAME.to_owned(), Arc::new(parse_template_intercept(meta)?)));
-        #[cfg(not(all(feature = "template", not(target_arch = "wasm32"))))]
+        #[cfg(not(feature = "template"))]
         return Err(cerr("built-in service `std:template` is not enabled in this build"));
       } else {
         batch.push((svc.clone(), Arc::new(meta.clone())));
@@ -1990,9 +1979,6 @@ pub mod include {
       return Ok(());
     }
     if is_wasm_path(&name) {
-      #[cfg(target_arch = "wasm32")]
-      return Err(HostError::new("WASM_HOST_DISABLED", format!("WASM module `{name}` requires a native host")));
-      #[cfg(not(target_arch = "wasm32"))]
       return Ok(());
     }
     if let Some(cap) = crate::runtime::config::builtin_service_feature(&name)
@@ -2007,17 +1993,11 @@ pub mod include {
   struct SpecRuntimeEnv {
     components: ComponentMap,
     global_realms: GlobalRealmMap,
-    #[cfg(not(target_arch = "wasm32"))]
     wasm: WasmSpawnerState,
   }
 
   pub fn build_spec_spawner(components: ComponentMap) -> SpecSpawner {
-    build_spec_spawner_from_env(SpecRuntimeEnv {
-      components,
-      global_realms: Arc::new(Mutex::new(HashMap::new())),
-      #[cfg(not(target_arch = "wasm32"))]
-      wasm: WasmSpawnerState::new(None, None, Arc::new(HashMap::new())),
-    })
+    build_spec_spawner_from_env(SpecRuntimeEnv { components, global_realms: Arc::new(Mutex::new(HashMap::new())), wasm: WasmSpawnerState::new(None, None, Arc::new(HashMap::new())) })
   }
 
   fn build_spec_spawner_from_env(env: SpecRuntimeEnv) -> SpecSpawner {
@@ -2034,7 +2014,6 @@ pub mod include {
     } else if let Some(comp) = env.components.get(&name) {
       (comp, Arc::new(decl.get("config").cloned().unwrap_or(ConfigValue::Null)))
     } else {
-      #[cfg(not(target_arch = "wasm32"))]
       if is_wasm_path(&name) {
         return spawn_wasm_inner_fiber(&inner_ctx, decl, &name, decl_inject, &env.wasm);
       }
@@ -2126,7 +2105,7 @@ pub mod include {
     pub struct IncludeConfig {
       path: String, mode: Option<String>, initial: Option<Vec<ConfigValue>>, patches: Vec<PatchOptions>, watch: bool,
       env: Option<Arc<HashMap<String, String>>>, env_prefix: Option<String>, env_separator: String, cli_overrides: Vec<(String, String)>,
-      #[cfg(not(target_arch = "wasm32"))] wasm_manifests: HashMap<String, cordis_package_wasm::WasmPluginManifest>,
+      wasm_manifests: HashMap<String, cordis_package_wasm::WasmPluginManifest>,
     }
   }
   impl Default for IncludeConfig {
@@ -2141,7 +2120,6 @@ pub mod include {
         env_prefix: None,
         env_separator: DEFAULT_ENV_SEPARATOR.to_owned(),
         cli_overrides: Vec::new(),
-        #[cfg(not(target_arch = "wasm32"))]
         wasm_manifests: HashMap::new(),
       }
     }
@@ -2162,7 +2140,6 @@ pub mod include {
       self.cli_overrides = cli_overrides;
       self
     }
-    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn with_wasm_manifests(mut self, wasm_manifests: HashMap<String, cordis_package_wasm::WasmPluginManifest>) -> Self {
       self.wasm_manifests = wasm_manifests;
@@ -2175,7 +2152,6 @@ pub mod include {
     actions: Vec<GroupAction>,
   }
 
-  #[cfg(not(target_arch = "wasm32"))]
   pub(super) struct PreloadedInclude {
     pub(super) digest: Blake3Hash,
     pub(super) effective_tree: Vec<ConfigValue>,
@@ -2238,17 +2214,17 @@ pub mod include {
   }
 
   priv_structs! {
-    struct WatchGuard { watcher: Arc<Watcher>, unsub: Option<Box<dyn FnOnce() + Send>>, #[cfg(not(target_arch = "wasm32"))] task: Option<tokio::task::JoinHandle<()>> }
+    struct WatchGuard { watcher: Arc<Watcher>, unsub: Option<Box<dyn FnOnce() + Send>>, task: Option<tokio::task::JoinHandle<()>> }
     struct IncludeInner {
-      group: Group, components: ComponentMap, #[cfg(not(target_arch = "wasm32"))] wasm: WasmSpawnerState, effective_tree: Vec<ConfigValue>,
+      group: Group, components: ComponentMap, wasm: WasmSpawnerState, effective_tree: Vec<ConfigValue>,
       programmatic_patches: Vec<PatchOptions>, patches_dirty: bool, env: Arc<HashMap<String, String>>, env_prefix: Option<String>,
       env_separator: String, cli_overrides: Vec<(String, String)>, env_dirty: bool, revision: u64, cached_digest: Option<Blake3Hash>,
       ledger: IntegrityLedger, watch: Option<WatchGuard>, disposed: bool,
     }
     struct IncludeState {
       fs: Fs, url: Url, overlay_urls: [Option<Url>; 3], dirty_read: AtomicBool,
-      #[cfg(not(target_arch = "wasm32"))] watch_notify: Arc<tokio::sync::Notify>,
-      #[cfg(not(target_arch = "wasm32"))] flush_lock: tokio::sync::Mutex<()>,
+      watch_notify: Arc<tokio::sync::Notify>,
+      flush_lock: tokio::sync::Mutex<()>,
       inner: Mutex<IncludeInner>,
     }
   }
@@ -2258,7 +2234,6 @@ pub mod include {
         u();
       }
       self.watcher.dispose();
-      #[cfg(not(target_arch = "wasm32"))]
       if let Some(t) = self.task.take() {
         t.abort();
       }
@@ -2286,22 +2261,9 @@ pub mod include {
 
   impl Include {
     pub async fn start(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap) -> Result<Self, IncludeError> {
-      Self::start_internal(
-        ctx,
-        fs,
-        config,
-        components,
-        #[cfg(not(target_arch = "wasm32"))]
-        None,
-        #[cfg(not(target_arch = "wasm32"))]
-        None,
-        #[cfg(not(target_arch = "wasm32"))]
-        HashMap::new(),
-      )
-      .await
+      Self::start_internal(ctx, fs, config, components, None, None, HashMap::new()).await
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub async fn start_with_wasm_loader(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader) -> Result<Self, IncludeError> {
       Self::start_internal(ctx, fs, config, components, Some(wasm_loader), None, HashMap::new()).await
     }
@@ -2312,7 +2274,6 @@ pub mod include {
       Ok((base, layers))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) async fn preload_config(fs: &Fs, config: &IncludeConfig) -> Result<PreloadedInclude, IncludeError> {
       let (url, overlay_urls) = Self::resolve_config_urls(fs, config.path.as_str(), config.mode.as_deref())?;
       let (content, ov_texts, digest) = Self::read_config_sources(fs, &url, &overlay_urls).await?;
@@ -2330,7 +2291,6 @@ pub mod include {
       Ok(PreloadedInclude { digest, effective_tree })
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) async fn start_with_wasm_loader_and_preloaded(
       ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader, preloaded: PreloadedInclude,
       verified_boot: HashMap<std::path::PathBuf, (cordis_package_wasm::WasmPluginManifest, Arc<Vec<u8>>)>,
@@ -2338,7 +2298,6 @@ pub mod include {
       Self::start_internal(ctx, fs, config, components, Some(wasm_loader), Some(preloaded), verified_boot).await
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn clear_verified_boot_cache(&self) {
       lock(&lock(&self.state.inner).wasm.verified_boot).clear();
     }
@@ -2394,13 +2353,11 @@ pub mod include {
     }
 
     async fn start_internal(
-      ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, #[cfg(not(target_arch = "wasm32"))] wasm_loader: Option<cordis_package_wasm::WasmPluginLoader>,
-      #[cfg(not(target_arch = "wasm32"))] preloaded: Option<PreloadedInclude>,
-      #[cfg(not(target_arch = "wasm32"))] verified_boot: HashMap<std::path::PathBuf, (cordis_package_wasm::WasmPluginManifest, Arc<Vec<u8>>)>,
+      ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: Option<cordis_package_wasm::WasmPluginLoader>, preloaded: Option<PreloadedInclude>,
+      verified_boot: HashMap<std::path::PathBuf, (cordis_package_wasm::WasmPluginManifest, Arc<Vec<u8>>)>,
     ) -> Result<Self, IncludeError> {
       let (url, overlay_urls) = Self::resolve_config_urls(&fs, config.path.as_str(), config.mode.as_deref())?;
       let global_realms: GlobalRealmMap = Arc::new(Mutex::new(HashMap::new()));
-      #[cfg(not(target_arch = "wasm32"))]
       let (wasm, spawner) = {
         let base_dir = url.to_file_path().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
         let loader = match (wasm_loader, base_dir.as_ref()) {
@@ -2411,8 +2368,6 @@ pub mod include {
         let env = SpecRuntimeEnv { components: components.clone(), global_realms, wasm: wasm.clone() };
         (wasm, build_spec_spawner_from_env(env))
       };
-      #[cfg(target_arch = "wasm32")]
-      let spawner = build_spec_spawner_from_env(SpecRuntimeEnv { components: components.clone(), global_realms });
       let env = config.env.unwrap_or_else(|| Arc::new(std::env::vars().collect()));
       let env_separator = if config.env_separator.is_empty() { DEFAULT_ENV_SEPARATOR.to_owned() } else { config.env_separator };
       let group = Group::new(ctx, spawner);
@@ -2422,14 +2377,11 @@ pub mod include {
           url,
           overlay_urls,
           dirty_read: AtomicBool::new(false),
-          #[cfg(not(target_arch = "wasm32"))]
           watch_notify: Arc::new(tokio::sync::Notify::new()),
-          #[cfg(not(target_arch = "wasm32"))]
           flush_lock: tokio::sync::Mutex::new(()),
           inner: Mutex::new(IncludeInner {
             group,
             components,
-            #[cfg(not(target_arch = "wasm32"))]
             wasm,
             effective_tree: Vec::new(),
             programmatic_patches: config.patches,
@@ -2450,10 +2402,7 @@ pub mod include {
       if config.watch {
         include.setup_watch().await?;
       }
-      #[cfg(not(target_arch = "wasm32"))]
       let init_res = if let Some(pre) = preloaded { include.apply_preloaded(pre).await } else { include.read_or_initial(config.initial).await };
-      #[cfg(target_arch = "wasm32")]
-      let init_res = include.read_or_initial(config.initial).await;
       if let Err(err) = init_res {
         let _ = include.dispose().await;
         return Err(err);
@@ -2472,16 +2421,9 @@ pub mod include {
           }
           let next = resolve_effective_tree(base_items, overlay_layers, &i.programmatic_patches, i.env.as_ref(), i.env_prefix.as_deref(), &i.env_separator, &i.cli_overrides)?;
           let staged = validate_and_diff(&i.effective_tree, next, &i.components)?;
-          #[cfg(not(target_arch = "wasm32"))]
-          let w = i.wasm.clone();
-          #[cfg(target_arch = "wasm32")]
-          let w = ();
-          (i.revision, staged, i.components.clone(), w)
+          (i.revision, staged, i.components.clone(), i.wasm.clone())
         };
-        #[cfg(not(target_arch = "wasm32"))]
         prevalidate_wasm_actions_async(staged.actions.clone(), wasm_ctx, components).await?;
-        #[cfg(target_arch = "wasm32")]
-        let _ = (components, wasm_ctx);
         let mut inner = lock(&st.inner);
         if inner.disposed {
           return Ok(());
@@ -2518,11 +2460,9 @@ pub mod include {
       let unsub = watcher.on_event(move |_| {
         if let Some(s) = weak.upgrade() {
           s.dirty_read.store(true, Ordering::SeqCst);
-          #[cfg(not(target_arch = "wasm32"))]
           s.watch_notify.notify_one();
         }
       });
-      #[cfg(not(target_arch = "wasm32"))]
       let task = {
         let (bg, notify) = (self.clone(), Arc::clone(&st.watch_notify));
         Some(tokio::spawn(async move {
@@ -2559,16 +2499,10 @@ pub mod include {
           }
         }))
       };
-      lock(&st.inner).watch = Some(WatchGuard {
-        watcher,
-        unsub: Some(unsub),
-        #[cfg(not(target_arch = "wasm32"))]
-        task,
-      });
+      lock(&st.inner).watch = Some(WatchGuard { watcher, unsub: Some(unsub), task });
       Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     async fn apply_preloaded(&self, pre: PreloadedInclude) -> Result<(), IncludeError> {
       let st = &self.state;
       let (components, wasm) = {
@@ -2603,7 +2537,6 @@ pub mod include {
       effective_tree -> Vec<ConfigValue> : |s| lock(&s.state.inner).effective_tree.clone();
       revision -> u64 : |s| lock(&s.state.inner).revision;
       children -> Vec<(String, Fiber)> : |s| lock(&s.state.inner).group.children();
-      #[cfg(not(target_arch = "wasm32"))]
       wasm_plugins -> WasmPluginTable : |s| lock(&s.state.inner).wasm.plugins.clone();
       verify_ledger -> Result<(), IntegrityError> : |s| lock(&s.state.inner).ledger.verify();
       ledger_snapshot -> IntegrityLedger : |s| lock(&s.state.inner).ledger.clone();
@@ -2631,7 +2564,6 @@ pub mod include {
       self.refresh().await
     }
     pub async fn flush(&self) -> Result<(), IncludeError> {
-      #[cfg(not(target_arch = "wasm32"))]
       let _guard = self.state.flush_lock.lock().await;
       if self.state.dirty_read.swap(false, Ordering::SeqCst) {
         self.read_and_reconcile().await?;
@@ -2652,7 +2584,6 @@ pub mod include {
         i.disposed = true;
         (i.group.clone(), i.watch.take())
       };
-      #[cfg(not(target_arch = "wasm32"))]
       self.state.watch_notify.notify_one();
       drop(watch);
       group.dispose().await;
@@ -2660,89 +2591,67 @@ pub mod include {
     }
   }
 
-  mod wasm {
-    pub use crate::runtime::decl_support::decl::decl_wasm_manifest_schema;
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(in crate::runtime) use crate::runtime::decl_support::decl::spawn_wasm_inner_fiber;
-    #[cfg(not(target_arch = "wasm32"))]
-    pub use crate::runtime::decl_support::decl::{WasmPluginTable, WasmSpawnerState, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
-    #[cfg(not(target_arch = "wasm32"))]
-    use crate::runtime::include::{ComponentMap, GROUP_NAME, GroupAction, HostError, decl_name, extract_group_items_slice, is_decl_disabled};
-    #[cfg(not(target_arch = "wasm32"))]
-    use cordis_package_wasm::{WasmPluginLoader, WasmPluginManifest, wasm_policy::is_wasm_path};
-    #[cfg(not(target_arch = "wasm32"))]
-    use cordis_spec::ConfigValue;
-    #[cfg(not(target_arch = "wasm32"))]
-    use std::collections::HashMap;
-    #[cfg(not(target_arch = "wasm32"))]
-    use std::path::{Path, PathBuf};
-    #[cfg(not(target_arch = "wasm32"))]
-    use std::sync::Arc;
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn herr(c: &str, m: impl std::fmt::Display) -> HostError {
-      HostError::new(c, m.to_string())
+  fn actions_have_wasm(actions: &[GroupAction], components: &ComponentMap) -> bool {
+    fn has_wasm(decl: &ConfigValue, components: &ComponentMap, anc_dis: bool) -> bool {
+      let (dis, name) = (anc_dis || is_decl_disabled(decl), decl_name(decl));
+      if name == GROUP_NAME { extract_group_items_slice(decl).iter().any(|item| has_wasm(item, components, dis)) } else { !dis && !components.contains(&name) && is_wasm_path(&name) }
     }
+    actions.iter().any(|a| matches!(a, GroupAction::Create { config, .. } | GroupAction::Update { config, .. } if has_wasm(config, components, false)))
+  }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn actions_have_wasm(actions: &[GroupAction], components: &ComponentMap) -> bool {
-      fn has_wasm(decl: &ConfigValue, components: &ComponentMap, anc_dis: bool) -> bool {
-        let (dis, name) = (anc_dis || is_decl_disabled(decl), decl_name(decl));
-        if name == GROUP_NAME { extract_group_items_slice(decl).iter().any(|item| has_wasm(item, components, dis)) } else { !dis && !components.contains(&name) && is_wasm_path(&name) }
-      }
-      actions.iter().any(|a| matches!(a, GroupAction::Create { config, .. } | GroupAction::Update { config, .. } if has_wasm(config, components, false)))
-    }
+  type PrevalidatedWasmEntries = HashMap<(Option<String>, String), (std::path::PathBuf, cordis_package_wasm::WasmPluginManifest)>;
 
-    #[cfg(not(target_arch = "wasm32"))]
-    type PrevalidatedWasmEntries = HashMap<(Option<String>, String), (PathBuf, WasmPluginManifest)>;
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn validate_wasm_actions_sync(
-      actions: &[GroupAction], base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, components: &ComponentMap, preloaded_manifests: &HashMap<String, WasmPluginManifest>,
-      verified_manifests: &HashMap<PathBuf, WasmPluginManifest>,
-    ) -> Result<PrevalidatedWasmEntries, HostError> {
-      let mut out = HashMap::new();
-      let ctx = (base_dir, loader, components, preloaded_manifests, verified_manifests);
-      #[allow(clippy::type_complexity)]
-      fn walk(
-        decl: &ConfigValue, ctx: (Option<&Path>, Option<&WasmPluginLoader>, &ComponentMap, &HashMap<String, WasmPluginManifest>, &HashMap<PathBuf, WasmPluginManifest>), anc_dis: bool,
-        out: &mut PrevalidatedWasmEntries,
-      ) -> Result<(), HostError> {
-        let (dis, name) = (anc_dis || is_decl_disabled(decl), decl_name(decl));
-        if name == GROUP_NAME {
-          for item in extract_group_items_slice(decl) {
-            walk(item, ctx, dis, out)?;
-          }
-        } else if !dis && !ctx.2.contains(&name) && is_wasm_path(&name) {
-          let prepared = crate::runtime::decl_support::decl::prepare_wasm_decl_with_verified(decl, &name, ctx.0, ctx.1, ctx.3, ctx.4).map_err(|(c, m)| herr(c, m))?;
-          out.insert((decl.spec_id().map(str::to_owned), name), prepared);
+  fn validate_wasm_actions_sync(
+    actions: &[GroupAction], base_dir: Option<&std::path::Path>, loader: Option<&cordis_package_wasm::WasmPluginLoader>, components: &ComponentMap,
+    preloaded_manifests: &HashMap<String, cordis_package_wasm::WasmPluginManifest>, verified_manifests: &HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest>,
+  ) -> Result<PrevalidatedWasmEntries, HostError> {
+    let mut out = HashMap::new();
+    let ctx = (base_dir, loader, components, preloaded_manifests, verified_manifests);
+    #[allow(clippy::type_complexity)]
+    fn walk(
+      decl: &ConfigValue,
+      ctx: (
+        Option<&std::path::Path>,
+        Option<&cordis_package_wasm::WasmPluginLoader>,
+        &ComponentMap,
+        &HashMap<String, cordis_package_wasm::WasmPluginManifest>,
+        &HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest>,
+      ),
+      anc_dis: bool, out: &mut PrevalidatedWasmEntries,
+    ) -> Result<(), HostError> {
+      let (dis, name) = (anc_dis || is_decl_disabled(decl), decl_name(decl));
+      if name == GROUP_NAME {
+        for item in extract_group_items_slice(decl) {
+          walk(item, ctx, dis, out)?;
         }
-        Ok(())
-      }
-      for a in actions {
-        if let GroupAction::Create { config, .. } | GroupAction::Update { config, .. } = a {
-          walk(config, ctx, false, &mut out)?;
-        }
-      }
-      Ok(out)
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) async fn prevalidate_wasm_actions_async(actions: Vec<GroupAction>, wasm: WasmSpawnerState, components: ComponentMap) -> Result<(), HostError> {
-      if !actions_have_wasm(&actions, &components) {
-        return Ok(());
-      }
-      let loader = wasm.ensure_loader_async().await.map_err(|e| herr("WASM_LOADER_INIT_FAILED", e))?;
-      let (base_dir, preloaded_manifests) = (wasm.base_dir.clone(), Arc::clone(&wasm.preloaded_manifests));
-      let verified_manifests: HashMap<PathBuf, WasmPluginManifest> = cordis_core::lock::lock(&wasm.verified_boot).iter().map(|(p, (m, _))| (p.clone(), m.clone())).collect();
-      let prepared = tokio::task::spawn_blocking(move || validate_wasm_actions_sync(&actions, base_dir.as_deref(), Some(&loader), &components, &preloaded_manifests, &verified_manifests))
-        .await
-        .map_err(|e| herr("WASM_PREVALIDATE_JOIN_ERROR", e))??;
-      if !prepared.is_empty() {
-        cordis_core::lock::lock(&wasm.prevalidated).extend(prepared);
+      } else if !dis && !ctx.2.contains(&name) && is_wasm_path(&name) {
+        let prepared = crate::runtime::decl_support::decl::prepare_wasm_decl_with_verified(decl, &name, ctx.0, ctx.1, ctx.3, ctx.4).map_err(|(c, m)| HostError::new(c, m))?;
+        out.insert((decl.spec_id().map(str::to_owned), name), prepared);
       }
       Ok(())
     }
+    for a in actions {
+      if let GroupAction::Create { config, .. } | GroupAction::Update { config, .. } = a {
+        walk(config, ctx, false, &mut out)?;
+      }
+    }
+    Ok(out)
+  }
+
+  async fn prevalidate_wasm_actions_async(actions: Vec<GroupAction>, wasm: WasmSpawnerState, components: ComponentMap) -> Result<(), HostError> {
+    if !actions_have_wasm(&actions, &components) {
+      return Ok(());
+    }
+    let loader = wasm.ensure_loader_async().await.map_err(|e| HostError::new("WASM_LOADER_INIT_FAILED", e.to_string()))?;
+    let (base_dir, preloaded_manifests) = (wasm.base_dir.clone(), Arc::clone(&wasm.preloaded_manifests));
+    let verified_manifests: HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest> = lock(&wasm.verified_boot).iter().map(|(p, (m, _))| (p.clone(), m.clone())).collect();
+    let prepared = tokio::task::spawn_blocking(move || validate_wasm_actions_sync(&actions, base_dir.as_deref(), Some(&loader), &components, &preloaded_manifests, &verified_manifests))
+      .await
+      .map_err(|e| HostError::new("WASM_PREVALIDATE_JOIN_ERROR", e.to_string()))??;
+    if !prepared.is_empty() {
+      lock(&wasm.prevalidated).extend(prepared);
+    }
+    Ok(())
   }
 }
 
@@ -2752,23 +2661,18 @@ pub mod diagnostics {
 
   use std::fmt::Write as _;
 
-  #[cfg(not(target_arch = "wasm32"))]
   use crate::cli::env::{EnvError, is_sensitive_key};
   use crate::runtime::include::GROUP_NAME;
-  #[cfg(not(target_arch = "wasm32"))]
   pub use crate::runtime::include::lookup_config_key;
   use crate::runtime::include::parse_yaml;
-  #[cfg(not(target_arch = "wasm32"))]
   use crate::runtime::include::{DiffLeaf, collect_diff_leaves, format_yaml_errors, lookup_config_key_with_paths};
   use cordis_spec::{ConfigValue, SchemaType};
   use serde::Serialize;
 
   use crate::cli::GraphFormat;
-  #[cfg(not(target_arch = "wasm32"))]
   use crate::cli::env::loader::CliEnvResult;
   use crate::runtime::config::{ConfigValueJson, builtin_service_feature, extract_plugin_builds, validate_wasm_plugin_path, walk_config_objects};
 
-  #[cfg(not(target_arch = "wasm32"))]
   pub const WASM_POLICY_STATUS: &str = "WASM-only (native .node/.so/.dylib/.dll forbidden)";
   pub const REDACTED_VALUE: &str = "[REDACTED]";
   pub const DEFAULT_WIT_VERSION: &str = "1.0.0";
@@ -2936,7 +2840,7 @@ pub mod diagnostics {
       self.checks.iter().any(|c| c.status == CheckStatus::Fail)
     }
 
-    pub(in crate::runtime) fn counts(&self) -> (usize, usize, usize) {
+    pub(crate) fn counts(&self) -> (usize, usize, usize) {
       self.checks.iter().fold((0, 0, 0), |(p, w, f), c| match c.status {
         CheckStatus::Pass => (p + 1, w, f),
         CheckStatus::Warn => (p, w + 1, f),
@@ -2955,13 +2859,11 @@ pub mod diagnostics {
     CheckDiagnostic { kind, severity: CheckStatus::Fail, path: Some(path.into()), message: msg.into() }
   }
 
-  #[cfg(not(target_arch = "wasm32"))]
   fn dcheck(name: &str, status: CheckStatus, msg: impl Into<String>) -> DoctorCheck {
     DoctorCheck { name: name.into(), status, message: msg.into() }
   }
 
-  #[cfg(not(target_arch = "wasm32"))]
-  pub(in crate::runtime) fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue {
+  pub(crate) fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue {
     if reveal {
       return v.clone();
     }
@@ -3010,25 +2912,9 @@ pub mod diagnostics {
         if let Err(e) = validate_wasm_plugin_path(name) {
           diags.push(fdiag("plugin_policy", name, e.to_string()));
         }
-      } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Err(e) = crate::runtime::worker::builtin_registry::validate_builtin_service_config(name, cfg) {
-          let kind = if builtin_service_feature(name).is_some_and(|c| !c.enabled) { "feature_disabled" } else { "invalid_config" };
-          diags.push(fdiag(kind, name, format!("{name}: {e}")));
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-          let _ = cfg;
-          if let Some(cap) = builtin_service_feature(name)
-            && !cap.enabled
-          {
-            diags.push(fdiag(
-              "feature_disabled",
-              name,
-              format!("{name}: feature_disabled: built-in service `{name}` is not enabled in this build; rebuild with `--features {}` or `--features full-services`", cap.feature),
-            ));
-          }
-        }
+      } else if let Err(e) = crate::runtime::worker::builtin_registry::validate_builtin_service_config(name, cfg) {
+        let kind = if builtin_service_feature(name).is_some_and(|c| !c.enabled) { "feature_disabled" } else { "invalid_config" };
+        diags.push(fdiag(kind, name, format!("{name}: {e}")));
       }
     }
   }
@@ -3040,7 +2926,6 @@ pub mod diagnostics {
     CheckReport { config_path: cfg_path.into(), mode: mode.into(), diagnostics: diags }
   }
 
-  #[cfg(not(target_arch = "wasm32"))]
   fn loaded_env_files(loaded: &crate::cli::env::LoadedEnv) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut files = Vec::new();
@@ -3054,8 +2939,7 @@ pub mod diagnostics {
     files
   }
 
-  #[cfg(not(target_arch = "wasm32"))]
-  pub(in crate::runtime) fn build_env_doctor_check(result: Result<&CliEnvResult, &EnvError>) -> DoctorCheck {
+  pub(crate) fn build_env_doctor_check(result: Result<&CliEnvResult, &EnvError>) -> DoctorCheck {
     use CheckStatus::*;
     let (st, msg) = match result {
       Err(e) => (Fail, format!("failed to load .env files: {e}")),
@@ -3150,625 +3034,608 @@ pub mod diagnostics {
     export_schema_type_json_schema(schema, Some(title), Some(description))
   }
 
-  #[cfg(not(target_arch = "wasm32"))]
-  mod native {
-    use super::*;
-    use crate::cli::env::io::{MAX_CONFIG_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, read_bounded_bytes, read_bounded_string};
-    use crate::cli::env::loader::{load_cli_env_for_config_with_process_env, resolve_effective_mode};
-    use crate::cli::{CORDIS_VERSION, CheckOptions, ConfigFormat, ConfigOptions, DoctorOptions, InfoOptions};
-    use crate::runtime::config::{EnvLoadOptions, compiled_features, disabled_optional_features};
-    use crate::runtime::include::{ResolvedConfig, YamlError, env_origins_for_path, lookup_winning_file, resolve_config_sync, validate_mode_name};
-    use cordis_package_wasm::{decode_wasm_envelope, is_wasm_path, validate_wasm_component_header, verify_wasm_envelope, wasm_signature_sidecar_path};
-    #[cfg(feature = "builder")]
-    use std::path::PathBuf;
-    use std::{
-      collections::{BTreeMap, HashMap, HashSet},
-      path::Path,
+  use crate::cli::env::io::{MAX_CONFIG_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, read_bounded_bytes, read_bounded_string};
+  use crate::cli::env::loader::{load_cli_env_for_config_with_process_env, resolve_effective_mode};
+  use crate::cli::{CORDIS_VERSION, CheckOptions, ConfigFormat, ConfigOptions, DoctorOptions, InfoOptions};
+  use crate::runtime::config::{EnvLoadOptions, compiled_features, disabled_optional_features};
+  use crate::runtime::include::{ResolvedConfig, YamlError, env_origins_for_path, lookup_winning_file, resolve_config_sync, validate_mode_name};
+  use cordis_package_wasm::{decode_wasm_envelope, is_wasm_path, validate_wasm_component_header, verify_wasm_envelope, wasm_signature_sidecar_path};
+  #[cfg(feature = "builder")]
+  use std::path::PathBuf;
+  use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
+  };
+
+  pub use crate::runtime::decl_support::build_types::load_trust_store_from_paths;
+
+  pub fn format_report_json<T: Serialize>(r: &T) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(r)
+  }
+  use cordis_fs::{parent_dir_or_dot as base_dir, resolve_relative_path as resolve_rel};
+  fn config_wasm_paths_from_value(v: &ConfigValue) -> Vec<String> {
+    let mut es = Vec::new();
+    collect_plugins(v, &mut es);
+    es.into_iter().filter(|(_, _, _, disabled)| !disabled).map(|(_, n, _, _)| n).filter(|n| is_wasm_path(n)).map(String::from).collect()
+  }
+
+  #[cfg(feature = "builder")]
+  fn find_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let with_exe = |p: PathBuf| -> Option<PathBuf> {
+      if p.is_file() {
+        return Some(p);
+      }
+      let ext = std::env::consts::EXE_SUFFIX;
+      (!ext.is_empty() && !prog.ends_with(ext)).then(|| PathBuf::from(format!("{}{ext}", p.display()))).filter(|q| q.is_file())
     };
-
-    pub use crate::runtime::decl_support::build_types::load_trust_store_from_paths;
-
-    pub fn format_report_json<T: Serialize>(r: &T) -> Result<String, serde_json::Error> {
-      serde_json::to_string_pretty(r)
+    if prog.contains(['/', '\\']) {
+      return with_exe(resolve_rel(source_dir, prog));
     }
-    use cordis_fs::{parent_dir_or_dot as base_dir, resolve_relative_path as resolve_rel};
-    fn config_wasm_paths_from_value(v: &ConfigValue) -> Vec<String> {
-      let mut es = Vec::new();
-      collect_plugins(v, &mut es);
-      es.into_iter().filter(|(_, _, _, disabled)| !disabled).map(|(_, n, _, _)| n).filter(|n| is_wasm_path(n)).map(String::from).collect()
+    penv.get("PATH").filter(|s| !s.is_empty()).and_then(|pv| std::env::split_paths(pv).find_map(|d| with_exe(d.join(prog))))
+  }
+
+  #[cfg(feature = "builder")]
+  fn check_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &str) -> Result<String, String> {
+    let rustc_bin = find_executable("rustc", src, penv).ok_or_else(|| format!("missing required tool `rustc` in PATH to verify target `{target}`"))?;
+    let out = std::process::Command::new(&rustc_bin)
+      .args(["--print", "sysroot"])
+      .env_clear()
+      .envs(penv)
+      .output()
+      .map_err(|e| format!("failed to execute `{}` --print sysroot: {e} (ensure `{target}` is installed via `rustup target add {target}`)", rustc_bin.display()))?;
+    if !out.status.success() {
+      let detail = String::from_utf8_lossy(&out.stderr);
+      let d = detail.trim();
+      return Err(format!(
+        "`rustc --print sysroot` exited with {}{}; ensure target `{target}` is installed (`rustup target add {target}`)",
+        out.status,
+        if d.is_empty() { String::new() } else { format!(": {d}") }
+      ));
     }
-
-    #[cfg(feature = "builder")]
-    fn find_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>) -> Option<PathBuf> {
-      let with_exe = |p: PathBuf| -> Option<PathBuf> {
-        if p.is_file() {
-          return Some(p);
-        }
-        let ext = std::env::consts::EXE_SUFFIX;
-        (!ext.is_empty() && !prog.ends_with(ext)).then(|| PathBuf::from(format!("{}{ext}", p.display()))).filter(|q| q.is_file())
-      };
-      if prog.contains(['/', '\\']) {
-        return with_exe(resolve_rel(source_dir, prog));
-      }
-      penv.get("PATH").filter(|s| !s.is_empty()).and_then(|pv| std::env::split_paths(pv).find_map(|d| with_exe(d.join(prog))))
+    let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if sysroot.is_empty() {
+      return Err(format!("`rustc --print sysroot` returned empty output; ensure target `{target}` is installed (`rustup target add {target}`)"));
     }
-
-    #[cfg(feature = "builder")]
-    fn check_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &str) -> Result<String, String> {
-      let rustc_bin = find_executable("rustc", src, penv).ok_or_else(|| format!("missing required tool `rustc` in PATH to verify target `{target}`"))?;
-      let out = std::process::Command::new(&rustc_bin)
-        .args(["--print", "sysroot"])
-        .env_clear()
-        .envs(penv)
-        .output()
-        .map_err(|e| format!("failed to execute `{}` --print sysroot: {e} (ensure `{target}` is installed via `rustup target add {target}`)", rustc_bin.display()))?;
-      if !out.status.success() {
-        let detail = String::from_utf8_lossy(&out.stderr);
-        let d = detail.trim();
-        return Err(format!(
-          "`rustc --print sysroot` exited with {}{}; ensure target `{target}` is installed (`rustup target add {target}`)",
-          out.status,
-          if d.is_empty() { String::new() } else { format!(": {d}") }
-        ));
-      }
-      let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-      if sysroot.is_empty() {
-        return Err(format!("`rustc --print sysroot` returned empty output; ensure target `{target}` is installed (`rustup target add {target}`)"));
-      }
-      if Path::new(&sysroot).join("lib").join("rustlib").join(target).is_dir() {
-        Ok(sysroot)
-      } else {
-        Err(format!("missing Rust target `{target}` in sysroot `{sysroot}`; run `rustup target add {target}`"))
-      }
-    }
-
-    #[cfg(feature = "builder")]
-    fn check_plugin_build_toolchains(cfg_val: &ConfigValue, base: &Path, penv: &BTreeMap<String, String>, target: Option<&str>, checks: &mut Vec<DoctorCheck>) {
-      use CheckStatus::*;
-      let builds = match extract_plugin_builds(cfg_val) {
-        Ok(b) => b,
-        Err(e) => return checks.push(dcheck("builds", Fail, e.to_string())),
-      };
-      let target_triple = target.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(crate::runtime::config::DEFAULT_WASM_BUILD_TARGET);
-      for (i, build) in builds.iter().enumerate() {
-        let name = format!("toolchain:{}", build.id.as_deref().unwrap_or(&format!("plugin-{i}")));
-        let src = resolve_rel(base, &build.source);
-        if let Some(prog) = build.build.first() {
-          let ok = find_executable(prog, &src, penv).is_some();
-          checks.push(dcheck(&name, if ok { Pass } else { Fail }, if ok { format!("custom build command ready ({prog})") } else { format!("missing custom build binary `{prog}` in PATH") }));
-          continue;
-        }
-        let tc = match crate::builder::resolve_plugin_toolchain(build.toolchain, &src) {
-          Ok(tc) => tc,
-          Err(e) => {
-            checks.push(dcheck(&name, Fail, e.to_string()));
-            continue;
-          }
-        };
-        let req = crate::builder::preset_required_binaries(tc);
-        let missing: Vec<&str> = req.iter().filter(|p| find_executable(p, &src, penv).is_none()).map(String::as_str).collect();
-        if !missing.is_empty() {
-          checks.push(dcheck(&name, Fail, format!("toolchain={tc} missing required tool(s): {}", missing.join(", "))));
-        } else if tc == crate::runtime::config::PluginToolchain::Rust {
-          match check_rust_wasm_target(&src, penv, target_triple) {
-            Ok(_) => checks.push(dcheck(&name, Pass, format!("toolchain={tc} ready ({}, target={target_triple})", req.join(", ")))),
-            Err(msg) => checks.push(dcheck(&name, Fail, format!("toolchain={tc} {msg}"))),
-          }
-        } else {
-          checks.push(dcheck(&name, Pass, format!("toolchain={tc} ready ({})", req.join(", "))));
-        }
-      }
-    }
-
-    fn collect_leaves_for_key(v: &ConfigValue, key: Option<&str>) -> Option<Vec<DiffLeaf>> {
-      let mut leaves = Vec::new();
-      match key {
-        Some(k) => {
-          let (val, sem, mut pos) = lookup_config_key_with_paths(v, k)?;
-          collect_diff_leaves(val, &sem, &mut pos, &mut leaves);
-        }
-        None => collect_diff_leaves(v, "", &mut Vec::new(), &mut leaves),
-      }
-      Some(leaves)
-    }
-
-    fn diff_resolved_configs(active: &ResolvedConfig, target: &ResolvedConfig, key: Option<&str>, reveal: bool, show_origins: bool) -> ConfigValue {
-      let (red_a, red_b) = (redact_config_value(&active.value, reveal), redact_config_value(&target.value, reveal));
-      let leaves_a = collect_leaves_for_key(&red_a, key).unwrap_or_default();
-      let leaves_b = collect_leaves_for_key(&red_b, key).unwrap_or_default();
-      let map_a: HashMap<&str, &DiffLeaf> = leaves_a.iter().map(|l| (l.path.as_str(), l)).collect();
-      let map_b: HashMap<&str, &DiffLeaf> = leaves_b.iter().map(|l| (l.path.as_str(), l)).collect();
-      let format_side = |res: &ResolvedConfig, leaf: &DiffLeaf| {
-        if !show_origins {
-          return leaf.value.clone();
-        }
-        let mut f = vec![("value".into(), leaf.value.clone()), ("origin".into(), ConfigValue::String(lookup_winning_file(&res.file_origins, &leaf.positional_path).into()))];
-        if let Some(e) = env_origins_for_path(&res.env_origins, &leaf.positional_path) {
-          f.push(("env_origin".into(), ConfigValue::String(e.into())));
-        }
-        ConfigValue::object(f)
-      };
-      let (mut added, mut removed, mut changed) = (Vec::new(), Vec::new(), Vec::new());
-      for lb in &leaves_b {
-        match map_a.get(lb.path.as_str()) {
-          None => added.push((lb.path.clone(), format_side(target, lb))),
-          Some(la) if la.value != lb.value => {
-            let mut f = vec![("from".into(), la.value.clone()), ("to".into(), lb.value.clone())];
-            if show_origins {
-              f.push(("from_origin".into(), ConfigValue::String(lookup_winning_file(&active.file_origins, &la.positional_path).into())));
-              f.push(("to_origin".into(), ConfigValue::String(lookup_winning_file(&target.file_origins, &lb.positional_path).into())));
-              if let Some(ea) = env_origins_for_path(&active.env_origins, &la.positional_path) {
-                f.push(("from_env_origin".into(), ConfigValue::String(ea.into())));
-              }
-              if let Some(eb) = env_origins_for_path(&target.env_origins, &lb.positional_path) {
-                f.push(("to_env_origin".into(), ConfigValue::String(eb.into())));
-              }
-            }
-            changed.push((lb.path.clone(), ConfigValue::object(f)));
-          }
-          Some(_) => {}
-        }
-      }
-      for la in &leaves_a {
-        if !map_b.contains_key(la.path.as_str()) {
-          removed.push((la.path.clone(), format_side(active, la)));
-        }
-      }
-      ConfigValue::object(vec![
-        ("from_mode".into(), ConfigValue::String(active.mode.clone())),
-        ("to_mode".into(), ConfigValue::String(target.mode.clone())),
-        ("added".into(), ConfigValue::object(added)),
-        ("removed".into(), ConfigValue::object(removed)),
-        ("changed".into(), ConfigValue::object(changed)),
-      ])
-    }
-
-    fn encode_config_output(val: &ConfigValue, fmt: ConfigFormat) -> Result<ConfigOutput, String> {
-      match fmt {
-        ConfigFormat::Yaml => Ok(ConfigOutput::Text(dump_yaml(val))),
-        ConfigFormat::Json => Ok(ConfigOutput::Text(dump_json(val))),
-        ConfigFormat::Postcard => cordis_integrity::codec::encode_postcard(val).map(ConfigOutput::Binary).map_err(|e| e.to_string()),
-      }
-    }
-
-    fn build_info_report(o: &InfoOptions, env_res: Option<&crate::cli::env::loader::CliEnvResult>, penv: &BTreeMap<String, String>) -> InfoReport {
-      let (mut mode, env_files_loaded) = match env_res {
-        Some(r) => (r.mode.clone(), loaded_env_files(&r.loaded)),
-        None => (resolve_effective_mode(&o.env, penv), Vec::new()),
-      };
-      let resolved = env_res.and_then(|er| resolve_config_sync(Path::new(&o.config_path), er, o.env.env_prefix.as_deref(), &o.config_overrides).ok());
-      if o.env.mode.is_none()
-        && let Some(ref res) = resolved
-        && let Some(m) = lookup_config_key(&res.value, "mode").and_then(ConfigValue::as_str).map(str::trim).filter(|s| !s.is_empty())
-      {
-        mode = m.to_owned();
-      }
-      let log_level = o
-        .log_level
-        .clone()
-        .or_else(|| {
-          resolved.as_ref().and_then(|res| ["log_level", "logLevel", "logger.level"].into_iter().find_map(|k| lookup_config_key(&res.value, k)).and_then(ConfigValue::as_str).map(str::to_owned))
-        })
-        .unwrap_or_else(|| "info".into());
-      InfoReport { version: CORDIS_VERSION.into(), config_path: o.config_path.clone(), mode, log_level, wasm_policy: WASM_POLICY_STATUS.into(), features: compiled_features(), env_files_loaded }
-    }
-
-    pub fn try_collect_info(o: &InfoOptions) -> Result<InfoReport, String> {
-      let penv: BTreeMap<String, String> = std::env::vars().collect();
-      let env_res = load_cli_env_for_config_with_process_env(&o.config_path, &o.env, &penv).map_err(|e| format!("failed to load .env files: {e}"))?;
-      Ok(build_info_report(o, Some(&env_res), &penv))
-    }
-
-    pub fn collect_info(o: &InfoOptions) -> InfoReport {
-      let penv: BTreeMap<String, String> = std::env::vars().collect();
-      let env_res = load_cli_env_for_config_with_process_env(&o.config_path, &o.env, &penv).ok();
-      build_info_report(o, env_res.as_ref(), &penv)
-    }
-
-    pub fn run_check(o: &CheckOptions) -> CheckReport {
-      let env = std::env::vars().collect();
-      run_check_with_env_and_overrides(Path::new(&o.path), &o.extra_plugins, &o.env, &env, &o.config_overrides)
-    }
-
-    pub fn run_check_with_env(path: &Path, extra: &[String], env_opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> CheckReport {
-      run_check_with_env_and_overrides(path, extra, env_opts, penv, &[])
-    }
-
-    type LoadedCfg = (ConfigValue, Option<String>, Vec<YamlError>);
-
-    fn run_check_or_doctor_load(path: &Path, ps: &str, env_res: Result<&CliEnvResult, &EnvError>, env_prefix: Option<&str>, cli_overrides: &[(String, String)]) -> Result<LoadedCfg, (bool, String)> {
-      if let Ok(er) = env_res {
-        resolve_config_sync(path, er, env_prefix, cli_overrides).map(|r| (r.value, Some(r.mode), Vec::new())).map_err(|e| (false, e))
-      } else {
-        let raw = read_bounded_string(path, MAX_CONFIG_FILE_BYTES).map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, format!("read {ps}: {e}")))?;
-        let doc = parse_yaml(&raw);
-        Ok((doc.value, None, doc.errors))
-      }
-    }
-
-    pub fn run_check_with_env_and_overrides(path: &Path, extra: &[String], env_opts: &EnvLoadOptions, penv: &BTreeMap<String, String>, cli_overrides: &[(String, String)]) -> CheckReport {
-      let ps = path.to_string_lossy().into_owned();
-      let (mut mode, mut diags) = (resolve_effective_mode(env_opts, penv), Vec::new());
-      let env_res = load_cli_env_for_config_with_process_env(&ps, env_opts, penv);
-      match &env_res {
-        Ok(r) => mode = r.mode.clone(),
-        Err(e) => diags.push(fdiag("env_error", &ps, e.to_string())),
-      }
-      if !path.exists() {
-        diags.push(fdiag("missing_file", &ps, format!("config file not found: {ps}")));
-        return CheckReport { config_path: ps, mode, diagnostics: diags };
-      }
-      let wasm_paths = match run_check_or_doctor_load(path, &ps, env_res.as_ref(), env_opts.env_prefix.as_deref(), cli_overrides) {
-        Ok((val, _, errs)) => {
-          diags.extend(errs.iter().map(|e| fdiag("yaml_syntax", &ps, &e.message)));
-          check_config_value(&val, &ps, &mut diags);
-          config_wasm_paths_from_value(&val)
-        }
-        Err((true, _)) => {
-          diags.push(fdiag("missing_file", &ps, format!("config file not found: {ps}")));
-          return CheckReport { config_path: ps, mode, diagnostics: diags };
-        }
-        Err((false, e)) => {
-          diags.push(fdiag("config_error", &ps, e));
-          Vec::new()
-        }
-      };
-      let base = base_dir(path);
-      for n in wasm_paths {
-        let wp = resolve_rel(base, &n);
-        if !wp.is_file() {
-          diags.push(fdiag("missing_file", &n, format!("WASM plugin not found: {}", wp.display())));
-        }
-      }
-      for ep in extra {
-        if let Err(e) = validate_wasm_plugin_path(ep) {
-          diags.push(fdiag("plugin_policy", ep, e.to_string()));
-        } else {
-          let wp = resolve_rel(base, ep);
-          if !wp.is_file() {
-            diags.push(fdiag("missing_file", ep, format!("extra WASM plugin not found: {}", wp.display())));
-          }
-        }
-      }
-      CheckReport { config_path: ps, mode, diagnostics: diags }
-    }
-
-    pub fn run_config(o: &ConfigOptions) -> Result<ConfigOutput, String> {
-      run_config_with_process_env(o, &std::env::vars().collect())
-    }
-
-    pub fn run_config_with_process_env(o: &ConfigOptions, penv: &BTreeMap<String, String>) -> Result<ConfigOutput, String> {
-      let env_res = load_cli_env_for_config_with_process_env(&o.path, &o.env, penv).map_err(|e| format!("failed to load .env files: {e}"))?;
-      let active = resolve_config_sync(Path::new(&o.path), &env_res, o.env.env_prefix.as_deref(), &o.config_overrides)?;
-
-      if let Some(ref target_mode_raw) = o.diff {
-        let target_mode = validate_mode_name(target_mode_raw).map_err(|e| e.to_string())?.to_owned();
-        let mut target_env_opts = o.env.clone();
-        target_env_opts.mode = Some(target_mode.clone());
-        let target_env = load_cli_env_for_config_with_process_env(&o.path, &target_env_opts, penv).map_err(|e| format!("failed to load .env files for mode `{target_mode}`: {e}"))?;
-        let target = resolve_config_sync(Path::new(&o.path), &target_env, target_env_opts.env_prefix.as_deref(), &o.config_overrides)?;
-        let diff_val = diff_resolved_configs(&active, &target, o.key.as_deref(), o.reveal, o.origins);
-        return encode_config_output(&diff_val, o.format);
-      }
-
-      let red = redact_config_value(&active.value, o.reveal);
-      if o.origins {
-        let leaves = collect_leaves_for_key(&red, o.key.as_deref()).ok_or_else(|| format!("config key `{}` not found", o.key.as_deref().unwrap_or_default()))?;
-        let entries: Vec<(String, ConfigValue)> = leaves
-          .into_iter()
-          .map(|leaf| {
-            let origin = env_origins_for_path(&active.env_origins, &leaf.positional_path).unwrap_or_else(|| lookup_winning_file(&active.file_origins, &leaf.positional_path)).to_owned();
-            (leaf.path, ConfigValue::object(vec![("value".into(), leaf.value), ("origin".into(), ConfigValue::String(origin))]))
-          })
-          .collect();
-        return encode_config_output(&ConfigValue::object(entries), o.format);
-      }
-
-      let sel = match o.key.as_deref() {
-        Some(k) => lookup_config_key(&red, k).ok_or_else(|| format!("config key `{k}` not found"))?.clone(),
-        None => red,
-      };
-      encode_config_output(&sel, o.format)
-    }
-
-    pub fn run_doctor(o: &DoctorOptions) -> DoctorReport {
-      let (p, env) = (Path::new(&o.path), std::env::vars().collect());
-      run_doctor_with_env_overrides_and_target(p, &o.env, &env, &o.extra_plugins, &o.trust_keys, o.allow_unsigned_wasm, base_dir(p), &o.config_overrides, o.target.as_deref())
-    }
-
-    pub fn run_doctor_with_env(cfg_path: &Path, env_opts: &EnvLoadOptions, penv: &BTreeMap<String, String>, extra: &[String], keys: &[String], unsigned: bool, base: &Path) -> DoctorReport {
-      run_doctor_with_env_overrides_and_target(cfg_path, env_opts, penv, extra, keys, unsigned, base, &[], None)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_doctor_with_env_and_overrides(
-      cfg_path: &Path, env_opts: &EnvLoadOptions, penv: &BTreeMap<String, String>, extra: &[String], keys: &[String], unsigned: bool, base: &Path, cli_overrides: &[(String, String)],
-    ) -> DoctorReport {
-      run_doctor_with_env_overrides_and_target(cfg_path, env_opts, penv, extra, keys, unsigned, base, cli_overrides, None)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_doctor_with_env_overrides_and_target(
-      cfg_path: &Path, env_opts: &EnvLoadOptions, penv: &BTreeMap<String, String>, extra: &[String], keys: &[String], unsigned: bool, base: &Path, cli_overrides: &[(String, String)],
-      target: Option<&str>,
-    ) -> DoctorReport {
-      use CheckStatus::*;
-      let cs = cfg_path.to_string_lossy().into_owned();
-      let env_res = load_cli_env_for_config_with_process_env(&cs, env_opts, penv);
-      let enabled_feats = compiled_features();
-      let disabled_feats = disabled_optional_features();
-      let features_check = if disabled_feats.is_empty() {
-        dcheck("features", Pass, format!("compiled features: {}", enabled_feats.join(", ")))
-      } else {
-        dcheck(
-          "features",
-          Warn,
-          format!("compiled features: {} (disabled: {}; rebuild with `--features full-services` for all built-in services and HMR)", enabled_feats.join(", "), disabled_feats.join(", ")),
-        )
-      };
-      let mut checks = vec![build_env_doctor_check(env_res.as_ref()), features_check];
-      let mut wasm_paths = extra.to_vec();
-      let mut resolved_value: Option<ConfigValue> = None;
-      match run_check_or_doctor_load(cfg_path, &cs, env_res.as_ref(), env_opts.env_prefix.as_deref(), cli_overrides) {
-        Ok((_, None, errs)) if !errs.is_empty() => checks.push(dcheck("config", Fail, format_yaml_errors(&cs, &errs))),
-        Ok((val, mode_opt, _)) => {
-          checks.push(dcheck("config", Pass, mode_opt.map_or_else(|| format!("parsed {cs}"), |m| format!("resolved {cs} (mode={m})"))));
-          wasm_paths.extend(config_wasm_paths_from_value(&val));
-          resolved_value = Some(val);
-        }
-        Err((_, e)) => checks.push(dcheck("config", Fail, if env_res.is_ok() { e } else { format!("config unreadable ({cs}): {e}") })),
-      }
-      #[cfg(feature = "builder")]
-      if let Some(ref cfg_val) = resolved_value {
-        check_plugin_build_toolchains(cfg_val, base, penv, target, &mut checks);
-      }
-      #[cfg(not(feature = "builder"))]
-      let _ = (&resolved_value, target);
-      let store = (!keys.is_empty()).then(|| load_trust_store_from_paths(keys, Some(base))).and_then(|r| r.map_err(|e| checks.push(dcheck("trust-store", Fail, e))).ok());
-      for raw in wasm_paths {
-        let res: Result<&str, String> = (|| {
-          validate_wasm_plugin_path(&raw).map_err(|e| e.to_string())?;
-          let p = resolve_rel(base, &raw);
-          let bytes = read_bounded_bytes(&p, MAX_WASM_FILE_BYTES)
-            .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { format!("missing file {}", p.display()) } else { format!("read WASM plugin {}: {e}", p.display()) })?;
-          validate_wasm_component_header(Some(&p), &bytes).map_err(|e| format!("invalid WASM component header: {e}"))?;
-          if let Some(ref st) = store {
-            let se = |e: &dyn std::fmt::Display| format!("signature verification failed: {e}");
-            let sb = read_bounded_bytes(&wasm_signature_sidecar_path(&p), MAX_SIGNATURE_FILE_BYTES).map_err(|e| se(&e))?;
-            let env = decode_wasm_envelope(&sb).map_err(|e| se(&e))?;
-            verify_wasm_envelope(st, &bytes, &env, None, None).map_err(|e| se(&e))?;
-            Ok("valid WASM component and signature")
-          } else if unsigned {
-            Ok("valid WASM component header (unsigned allowed)")
-          } else if !keys.is_empty() {
-            Err("trust store failed to load; cannot verify WASM signature under strict trust policy".into())
-          } else {
-            Err("unsigned WASM plugin rejected under strict trust policy (pass --trust-key <path> or --allow-unsigned-wasm)".into())
-          }
-        })();
-        let lbl = format!("plugin:{raw}");
-        checks.push(match res {
-          Ok(m) => dcheck(&lbl, Pass, m),
-          Err(e) => dcheck(&lbl, Fail, e),
-        });
-      }
-      DoctorReport { config_path: cs, checks }
-    }
-
-    pub fn build_dependency_graph_from_value(value: &ConfigValue) -> DependencyGraphSnapshot {
-      let mut es = Vec::new();
-      collect_plugins(value, &mut es);
-      let mut seen = HashSet::with_capacity(es.len() + 1);
-      seen.insert("root");
-      let (mut nodes, mut edges) = (vec!["root".to_owned()], Vec::with_capacity(es.len()));
-      for (id, name, _, disabled) in es {
-        if disabled {
-          continue;
-        }
-        let l = id.unwrap_or(name);
-        if seen.insert(l) {
-          nodes.push(l.to_owned());
-        }
-        edges.push(("root".to_owned(), l.to_owned()));
-      }
-      DependencyGraphSnapshot { nodes, edges }
-    }
-
-    pub fn build_dependency_graph_with_env_and_overrides(
-      path: &Path, env_opts: &EnvLoadOptions, penv: &BTreeMap<String, String>, cli_overrides: &[(String, String)],
-    ) -> Result<DependencyGraphSnapshot, String> {
-      let ps = path.to_string_lossy().into_owned();
-      let env_res = load_cli_env_for_config_with_process_env(&ps, env_opts, penv).map_err(|e| format!("failed to load .env files: {e}"))?;
-      let resolved = resolve_config_sync(path, &env_res, env_opts.env_prefix.as_deref(), cli_overrides)?;
-      Ok(build_dependency_graph_from_value(&resolved.value))
-    }
-
-    pub fn build_dependency_graph_for_config(path: &Path) -> Result<DependencyGraphSnapshot, String> {
-      let penv: BTreeMap<String, String> = std::env::vars().collect();
-      build_dependency_graph_with_env_and_overrides(path, &EnvLoadOptions::default(), &penv, &[])
+    if Path::new(&sysroot).join("lib").join("rustlib").join(target).is_dir() {
+      Ok(sysroot)
+    } else {
+      Err(format!("missing Rust target `{target}` in sysroot `{sysroot}`; run `rustup target add {target}`"))
     }
   }
 
-  #[cfg(not(target_arch = "wasm32"))]
-  pub use native::*;
+  #[cfg(feature = "builder")]
+  fn check_plugin_build_toolchains(cfg_val: &ConfigValue, base: &Path, penv: &BTreeMap<String, String>, target: Option<&str>, checks: &mut Vec<DoctorCheck>) {
+    use CheckStatus::*;
+    let builds = match extract_plugin_builds(cfg_val) {
+      Ok(b) => b,
+      Err(e) => return checks.push(dcheck("builds", Fail, e.to_string())),
+    };
+    let target_triple = target.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(crate::runtime::config::DEFAULT_WASM_BUILD_TARGET);
+    for (i, build) in builds.iter().enumerate() {
+      let name = format!("toolchain:{}", build.id.as_deref().unwrap_or(&format!("plugin-{i}")));
+      let src = resolve_rel(base, &build.source);
+      if let Some(prog) = build.build.first() {
+        let ok = find_executable(prog, &src, penv).is_some();
+        checks.push(dcheck(&name, if ok { Pass } else { Fail }, if ok { format!("custom build command ready ({prog})") } else { format!("missing custom build binary `{prog}` in PATH") }));
+        continue;
+      }
+      let tc = match crate::builder::resolve_plugin_toolchain(build.toolchain, &src) {
+        Ok(tc) => tc,
+        Err(e) => {
+          checks.push(dcheck(&name, Fail, e.to_string()));
+          continue;
+        }
+      };
+      let req = crate::builder::preset_required_binaries(tc);
+      let missing: Vec<&str> = req.iter().filter(|p| find_executable(p, &src, penv).is_none()).map(String::as_str).collect();
+      if !missing.is_empty() {
+        checks.push(dcheck(&name, Fail, format!("toolchain={tc} missing required tool(s): {}", missing.join(", "))));
+      } else if tc == crate::runtime::config::PluginToolchain::Rust {
+        match check_rust_wasm_target(&src, penv, target_triple) {
+          Ok(_) => checks.push(dcheck(&name, Pass, format!("toolchain={tc} ready ({}, target={target_triple})", req.join(", ")))),
+          Err(msg) => checks.push(dcheck(&name, Fail, format!("toolchain={tc} {msg}"))),
+        }
+      } else {
+        checks.push(dcheck(&name, Pass, format!("toolchain={tc} ready ({})", req.join(", "))));
+      }
+    }
+  }
 
+  fn collect_leaves_for_key(v: &ConfigValue, key: Option<&str>) -> Option<Vec<DiffLeaf>> {
+    let mut leaves = Vec::new();
+    match key {
+      Some(k) => {
+        let (val, sem, mut pos) = lookup_config_key_with_paths(v, k)?;
+        collect_diff_leaves(val, &sem, &mut pos, &mut leaves);
+      }
+      None => collect_diff_leaves(v, "", &mut Vec::new(), &mut leaves),
+    }
+    Some(leaves)
+  }
+
+  fn diff_resolved_configs(active: &ResolvedConfig, target: &ResolvedConfig, key: Option<&str>, reveal: bool, show_origins: bool) -> ConfigValue {
+    let (red_a, red_b) = (redact_config_value(&active.value, reveal), redact_config_value(&target.value, reveal));
+    let leaves_a = collect_leaves_for_key(&red_a, key).unwrap_or_default();
+    let leaves_b = collect_leaves_for_key(&red_b, key).unwrap_or_default();
+    let map_a: HashMap<&str, &DiffLeaf> = leaves_a.iter().map(|l| (l.path.as_str(), l)).collect();
+    let map_b: HashMap<&str, &DiffLeaf> = leaves_b.iter().map(|l| (l.path.as_str(), l)).collect();
+    let format_side = |res: &ResolvedConfig, leaf: &DiffLeaf| {
+      if !show_origins {
+        return leaf.value.clone();
+      }
+      let mut f = vec![("value".into(), leaf.value.clone()), ("origin".into(), ConfigValue::String(lookup_winning_file(&res.file_origins, &leaf.positional_path).into()))];
+      if let Some(e) = env_origins_for_path(&res.env_origins, &leaf.positional_path) {
+        f.push(("env_origin".into(), ConfigValue::String(e.into())));
+      }
+      ConfigValue::object(f)
+    };
+    let (mut added, mut removed, mut changed) = (Vec::new(), Vec::new(), Vec::new());
+    for lb in &leaves_b {
+      match map_a.get(lb.path.as_str()) {
+        None => added.push((lb.path.clone(), format_side(target, lb))),
+        Some(la) if la.value != lb.value => {
+          let mut f = vec![("from".into(), la.value.clone()), ("to".into(), lb.value.clone())];
+          if show_origins {
+            f.push(("from_origin".into(), ConfigValue::String(lookup_winning_file(&active.file_origins, &la.positional_path).into())));
+            f.push(("to_origin".into(), ConfigValue::String(lookup_winning_file(&target.file_origins, &lb.positional_path).into())));
+            if let Some(ea) = env_origins_for_path(&active.env_origins, &la.positional_path) {
+              f.push(("from_env_origin".into(), ConfigValue::String(ea.into())));
+            }
+            if let Some(eb) = env_origins_for_path(&target.env_origins, &lb.positional_path) {
+              f.push(("to_env_origin".into(), ConfigValue::String(eb.into())));
+            }
+          }
+          changed.push((lb.path.clone(), ConfigValue::object(f)));
+        }
+        Some(_) => {}
+      }
+    }
+    for la in &leaves_a {
+      if !map_b.contains_key(la.path.as_str()) {
+        removed.push((la.path.clone(), format_side(active, la)));
+      }
+    }
+    ConfigValue::object(vec![
+      ("from_mode".into(), ConfigValue::String(active.mode.clone())),
+      ("to_mode".into(), ConfigValue::String(target.mode.clone())),
+      ("added".into(), ConfigValue::object(added)),
+      ("removed".into(), ConfigValue::object(removed)),
+      ("changed".into(), ConfigValue::object(changed)),
+    ])
+  }
+
+  fn encode_config_output(val: &ConfigValue, fmt: ConfigFormat) -> Result<ConfigOutput, String> {
+    match fmt {
+      ConfigFormat::Yaml => Ok(ConfigOutput::Text(dump_yaml(val))),
+      ConfigFormat::Json => Ok(ConfigOutput::Text(dump_json(val))),
+      ConfigFormat::Postcard => cordis_integrity::codec::encode_postcard(val).map(ConfigOutput::Binary).map_err(|e| e.to_string()),
+    }
+  }
+
+  fn build_info_report(o: &InfoOptions, env_res: Option<&crate::cli::env::loader::CliEnvResult>, penv: &BTreeMap<String, String>) -> InfoReport {
+    let (mut mode, env_files_loaded) = match env_res {
+      Some(r) => (r.mode.clone(), loaded_env_files(&r.loaded)),
+      None => (resolve_effective_mode(&o.env, penv), Vec::new()),
+    };
+    let resolved = env_res.and_then(|er| resolve_config_sync(Path::new(&o.config_path), er, o.env.env_prefix.as_deref(), &o.config_overrides).ok());
+    if o.env.mode.is_none()
+      && let Some(ref res) = resolved
+      && let Some(m) = lookup_config_key(&res.value, "mode").and_then(ConfigValue::as_str).map(str::trim).filter(|s| !s.is_empty())
+    {
+      mode = m.to_owned();
+    }
+    let log_level = o
+      .log_level
+      .clone()
+      .or_else(|| {
+        resolved.as_ref().and_then(|res| ["log_level", "logLevel", "logger.level"].into_iter().find_map(|k| lookup_config_key(&res.value, k)).and_then(ConfigValue::as_str).map(str::to_owned))
+      })
+      .unwrap_or_else(|| "info".into());
+    InfoReport { version: CORDIS_VERSION.into(), config_path: o.config_path.clone(), mode, log_level, wasm_policy: WASM_POLICY_STATUS.into(), features: compiled_features(), env_files_loaded }
+  }
+
+  pub fn try_collect_info(o: &InfoOptions) -> Result<InfoReport, String> {
+    let penv: BTreeMap<String, String> = std::env::vars().collect();
+    let env_res = load_cli_env_for_config_with_process_env(&o.config_path, &o.env, &penv).map_err(|e| format!("failed to load .env files: {e}"))?;
+    Ok(build_info_report(o, Some(&env_res), &penv))
+  }
+
+  pub fn collect_info(o: &InfoOptions) -> InfoReport {
+    let penv: BTreeMap<String, String> = std::env::vars().collect();
+    let env_res = load_cli_env_for_config_with_process_env(&o.config_path, &o.env, &penv).ok();
+    build_info_report(o, env_res.as_ref(), &penv)
+  }
+
+  pub fn run_check(o: &CheckOptions) -> CheckReport {
+    let env = std::env::vars().collect();
+    run_check_with_env_and_overrides(Path::new(&o.path), &o.extra_plugins, &o.env, &env, &o.config_overrides)
+  }
+
+  pub fn run_check_with_env(path: &Path, extra: &[String], env_opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> CheckReport {
+    run_check_with_env_and_overrides(path, extra, env_opts, penv, &[])
+  }
+
+  type LoadedCfg = (ConfigValue, Option<String>, Vec<YamlError>);
+
+  fn run_check_or_doctor_load(path: &Path, ps: &str, env_res: Result<&CliEnvResult, &EnvError>, env_prefix: Option<&str>, cli_overrides: &[(String, String)]) -> Result<LoadedCfg, (bool, String)> {
+    if let Ok(er) = env_res {
+      resolve_config_sync(path, er, env_prefix, cli_overrides).map(|r| (r.value, Some(r.mode), Vec::new())).map_err(|e| (false, e))
+    } else {
+      let raw = read_bounded_string(path, MAX_CONFIG_FILE_BYTES).map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, format!("read {ps}: {e}")))?;
+      let doc = parse_yaml(&raw);
+      Ok((doc.value, None, doc.errors))
+    }
+  }
+
+  pub fn run_check_with_env_and_overrides(path: &Path, extra: &[String], env_opts: &EnvLoadOptions, penv: &BTreeMap<String, String>, cli_overrides: &[(String, String)]) -> CheckReport {
+    let ps = path.to_string_lossy().into_owned();
+    let (mut mode, mut diags) = (resolve_effective_mode(env_opts, penv), Vec::new());
+    let env_res = load_cli_env_for_config_with_process_env(&ps, env_opts, penv);
+    match &env_res {
+      Ok(r) => mode = r.mode.clone(),
+      Err(e) => diags.push(fdiag("env_error", &ps, e.to_string())),
+    }
+    if !path.exists() {
+      diags.push(fdiag("missing_file", &ps, format!("config file not found: {ps}")));
+      return CheckReport { config_path: ps, mode, diagnostics: diags };
+    }
+    let wasm_paths = match run_check_or_doctor_load(path, &ps, env_res.as_ref(), env_opts.env_prefix.as_deref(), cli_overrides) {
+      Ok((val, _, errs)) => {
+        diags.extend(errs.iter().map(|e| fdiag("yaml_syntax", &ps, &e.message)));
+        check_config_value(&val, &ps, &mut diags);
+        config_wasm_paths_from_value(&val)
+      }
+      Err((true, _)) => {
+        diags.push(fdiag("missing_file", &ps, format!("config file not found: {ps}")));
+        return CheckReport { config_path: ps, mode, diagnostics: diags };
+      }
+      Err((false, e)) => {
+        diags.push(fdiag("config_error", &ps, e));
+        Vec::new()
+      }
+    };
+    let base = base_dir(path);
+    for n in wasm_paths {
+      let wp = resolve_rel(base, &n);
+      if !wp.is_file() {
+        diags.push(fdiag("missing_file", &n, format!("WASM plugin not found: {}", wp.display())));
+      }
+    }
+    for ep in extra {
+      if let Err(e) = validate_wasm_plugin_path(ep) {
+        diags.push(fdiag("plugin_policy", ep, e.to_string()));
+      } else {
+        let wp = resolve_rel(base, ep);
+        if !wp.is_file() {
+          diags.push(fdiag("missing_file", ep, format!("extra WASM plugin not found: {}", wp.display())));
+        }
+      }
+    }
+    CheckReport { config_path: ps, mode, diagnostics: diags }
+  }
+
+  pub fn run_config(o: &ConfigOptions) -> Result<ConfigOutput, String> {
+    run_config_with_process_env(o, &std::env::vars().collect())
+  }
+
+  pub fn run_config_with_process_env(o: &ConfigOptions, penv: &BTreeMap<String, String>) -> Result<ConfigOutput, String> {
+    let env_res = load_cli_env_for_config_with_process_env(&o.path, &o.env, penv).map_err(|e| format!("failed to load .env files: {e}"))?;
+    let active = resolve_config_sync(Path::new(&o.path), &env_res, o.env.env_prefix.as_deref(), &o.config_overrides)?;
+
+    if let Some(ref target_mode_raw) = o.diff {
+      let target_mode = validate_mode_name(target_mode_raw).map_err(|e| e.to_string())?.to_owned();
+      let mut target_env_opts = o.env.clone();
+      target_env_opts.mode = Some(target_mode.clone());
+      let target_env = load_cli_env_for_config_with_process_env(&o.path, &target_env_opts, penv).map_err(|e| format!("failed to load .env files for mode `{target_mode}`: {e}"))?;
+      let target = resolve_config_sync(Path::new(&o.path), &target_env, target_env_opts.env_prefix.as_deref(), &o.config_overrides)?;
+      let diff_val = diff_resolved_configs(&active, &target, o.key.as_deref(), o.reveal, o.origins);
+      return encode_config_output(&diff_val, o.format);
+    }
+
+    let red = redact_config_value(&active.value, o.reveal);
+    if o.origins {
+      let leaves = collect_leaves_for_key(&red, o.key.as_deref()).ok_or_else(|| format!("config key `{}` not found", o.key.as_deref().unwrap_or_default()))?;
+      let entries: Vec<(String, ConfigValue)> = leaves
+        .into_iter()
+        .map(|leaf| {
+          let origin = env_origins_for_path(&active.env_origins, &leaf.positional_path).unwrap_or_else(|| lookup_winning_file(&active.file_origins, &leaf.positional_path)).to_owned();
+          (leaf.path, ConfigValue::object(vec![("value".into(), leaf.value), ("origin".into(), ConfigValue::String(origin))]))
+        })
+        .collect();
+      return encode_config_output(&ConfigValue::object(entries), o.format);
+    }
+
+    let sel = match o.key.as_deref() {
+      Some(k) => lookup_config_key(&red, k).ok_or_else(|| format!("config key `{k}` not found"))?.clone(),
+      None => red,
+    };
+    encode_config_output(&sel, o.format)
+  }
+
+  pub fn run_doctor(o: &DoctorOptions) -> DoctorReport {
+    let (p, env) = (Path::new(&o.path), std::env::vars().collect());
+    run_doctor_with_env_overrides_and_target(p, &o.env, &env, &o.extra_plugins, &o.trust_keys, o.allow_unsigned_wasm, base_dir(p), &o.config_overrides, o.target.as_deref())
+  }
+
+  pub fn run_doctor_with_env(cfg_path: &Path, env_opts: &EnvLoadOptions, penv: &BTreeMap<String, String>, extra: &[String], keys: &[String], unsigned: bool, base: &Path) -> DoctorReport {
+    run_doctor_with_env_overrides_and_target(cfg_path, env_opts, penv, extra, keys, unsigned, base, &[], None)
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub fn run_doctor_with_env_and_overrides(
+    cfg_path: &Path, env_opts: &EnvLoadOptions, penv: &BTreeMap<String, String>, extra: &[String], keys: &[String], unsigned: bool, base: &Path, cli_overrides: &[(String, String)],
+  ) -> DoctorReport {
+    run_doctor_with_env_overrides_and_target(cfg_path, env_opts, penv, extra, keys, unsigned, base, cli_overrides, None)
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub fn run_doctor_with_env_overrides_and_target(
+    cfg_path: &Path, env_opts: &EnvLoadOptions, penv: &BTreeMap<String, String>, extra: &[String], keys: &[String], unsigned: bool, base: &Path, cli_overrides: &[(String, String)],
+    target: Option<&str>,
+  ) -> DoctorReport {
+    use CheckStatus::*;
+    let cs = cfg_path.to_string_lossy().into_owned();
+    let env_res = load_cli_env_for_config_with_process_env(&cs, env_opts, penv);
+    let enabled_feats = compiled_features();
+    let disabled_feats = disabled_optional_features();
+    let features_check = if disabled_feats.is_empty() {
+      dcheck("features", Pass, format!("compiled features: {}", enabled_feats.join(", ")))
+    } else {
+      dcheck(
+        "features",
+        Warn,
+        format!("compiled features: {} (disabled: {}; rebuild with `--features full-services` for all built-in services and HMR)", enabled_feats.join(", "), disabled_feats.join(", ")),
+      )
+    };
+    let mut checks = vec![build_env_doctor_check(env_res.as_ref()), features_check];
+    let mut wasm_paths = extra.to_vec();
+    let mut resolved_value: Option<ConfigValue> = None;
+    match run_check_or_doctor_load(cfg_path, &cs, env_res.as_ref(), env_opts.env_prefix.as_deref(), cli_overrides) {
+      Ok((_, None, errs)) if !errs.is_empty() => checks.push(dcheck("config", Fail, format_yaml_errors(&cs, &errs))),
+      Ok((val, mode_opt, _)) => {
+        checks.push(dcheck("config", Pass, mode_opt.map_or_else(|| format!("parsed {cs}"), |m| format!("resolved {cs} (mode={m})"))));
+        wasm_paths.extend(config_wasm_paths_from_value(&val));
+        resolved_value = Some(val);
+      }
+      Err((_, e)) => checks.push(dcheck("config", Fail, if env_res.is_ok() { e } else { format!("config unreadable ({cs}): {e}") })),
+    }
+    #[cfg(feature = "builder")]
+    if let Some(ref cfg_val) = resolved_value {
+      check_plugin_build_toolchains(cfg_val, base, penv, target, &mut checks);
+    }
+    #[cfg(not(feature = "builder"))]
+    let _ = (&resolved_value, target);
+    let store = (!keys.is_empty()).then(|| load_trust_store_from_paths(keys, Some(base))).and_then(|r| r.map_err(|e| checks.push(dcheck("trust-store", Fail, e))).ok());
+    for raw in wasm_paths {
+      let res: Result<&str, String> = (|| {
+        validate_wasm_plugin_path(&raw).map_err(|e| e.to_string())?;
+        let p = resolve_rel(base, &raw);
+        let bytes = read_bounded_bytes(&p, MAX_WASM_FILE_BYTES)
+          .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { format!("missing file {}", p.display()) } else { format!("read WASM plugin {}: {e}", p.display()) })?;
+        validate_wasm_component_header(Some(&p), &bytes).map_err(|e| format!("invalid WASM component header: {e}"))?;
+        if let Some(ref st) = store {
+          let se = |e: &dyn std::fmt::Display| format!("signature verification failed: {e}");
+          let sb = read_bounded_bytes(&wasm_signature_sidecar_path(&p), MAX_SIGNATURE_FILE_BYTES).map_err(|e| se(&e))?;
+          let env = decode_wasm_envelope(&sb).map_err(|e| se(&e))?;
+          verify_wasm_envelope(st, &bytes, &env, None, None).map_err(|e| se(&e))?;
+          Ok("valid WASM component and signature")
+        } else if unsigned {
+          Ok("valid WASM component header (unsigned allowed)")
+        } else if !keys.is_empty() {
+          Err("trust store failed to load; cannot verify WASM signature under strict trust policy".into())
+        } else {
+          Err("unsigned WASM plugin rejected under strict trust policy (pass --trust-key <path> or --allow-unsigned-wasm)".into())
+        }
+      })();
+      let lbl = format!("plugin:{raw}");
+      checks.push(match res {
+        Ok(m) => dcheck(&lbl, Pass, m),
+        Err(e) => dcheck(&lbl, Fail, e),
+      });
+    }
+    DoctorReport { config_path: cs, checks }
+  }
+
+  pub fn build_dependency_graph_from_value(value: &ConfigValue) -> DependencyGraphSnapshot {
+    let mut es = Vec::new();
+    collect_plugins(value, &mut es);
+    let mut seen = HashSet::with_capacity(es.len() + 1);
+    seen.insert("root");
+    let (mut nodes, mut edges) = (vec!["root".to_owned()], Vec::with_capacity(es.len()));
+    for (id, name, _, disabled) in es {
+      if disabled {
+        continue;
+      }
+      let l = id.unwrap_or(name);
+      if seen.insert(l) {
+        nodes.push(l.to_owned());
+      }
+      edges.push(("root".to_owned(), l.to_owned()));
+    }
+    DependencyGraphSnapshot { nodes, edges }
+  }
+
+  pub fn build_dependency_graph_with_env_and_overrides(
+    path: &Path, env_opts: &EnvLoadOptions, penv: &BTreeMap<String, String>, cli_overrides: &[(String, String)],
+  ) -> Result<DependencyGraphSnapshot, String> {
+    let ps = path.to_string_lossy().into_owned();
+    let env_res = load_cli_env_for_config_with_process_env(&ps, env_opts, penv).map_err(|e| format!("failed to load .env files: {e}"))?;
+    let resolved = resolve_config_sync(path, &env_res, env_opts.env_prefix.as_deref(), cli_overrides)?;
+    Ok(build_dependency_graph_from_value(&resolved.value))
+  }
+
+  pub fn build_dependency_graph_for_config(path: &Path) -> Result<DependencyGraphSnapshot, String> {
+    let penv: BTreeMap<String, String> = std::env::vars().collect();
+    build_dependency_graph_with_env_and_overrides(path, &EnvLoadOptions::default(), &penv, &[])
+  }
   /// ML-DSA-65 keygen/signing/verification with zeroization and symlink-safe atomic key
   /// writes, plus WIT contract, JSON Schema, and WASM plugin manifest tooling.
   pub mod integrity {
-    #[cfg(not(target_arch = "wasm32"))]
+    use crate::cli::env::io::{MAX_CONFIG_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, read_bounded_bytes};
+    use crate::cli::{KeygenOptions, ManifestAction, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions};
+    use crate::runtime::config::load_wasm_manifest_file;
+    use crate::runtime::decl_support::build_types::{self as bt, MAX_WASM_FILE_BYTES, SECRET_KEY_FILE_VERSION, SecretKeyFileEnvelope};
     pub use crate::runtime::decl_support::build_types::{load_secret_key, load_secret_key_async};
     pub use crate::runtime::diagnostics::DEFAULT_WIT_VERSION;
-    #[cfg(not(target_arch = "wasm32"))]
+    use crate::runtime::diagnostics::{export_config_json_schema, export_schema_type_json_schema};
     pub use crate::runtime::diagnostics::{load_trust_store_from_paths, resolve_wit_contract};
+    use cordis_integrity::{Blake3Hash, IntegrityLedger, LedgerCheckpoint, MlDsa65Keypair, Zeroizing, codec::PostcardCodec};
+    use cordis_package_wasm::{decode_wasm_envelope, encode_postcard, encode_wasm_envelope, sign_wasm_artifact, validate_wasm_component_header, verify_wasm_envelope, wasm_signature_sidecar_path};
+    use cordis_spec::SchemaType;
+    use std::fmt;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[cfg(not(target_arch = "wasm32"))]
-    mod native_integrity {
-      use super::load_trust_store_from_paths;
-      use crate::cli::env::io::{MAX_CONFIG_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, read_bounded_bytes};
-      use crate::cli::{KeygenOptions, ManifestAction, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions};
-      use crate::runtime::config::load_wasm_manifest_file;
-      use crate::runtime::decl_support::build_types::{self as bt, MAX_WASM_FILE_BYTES, SECRET_KEY_FILE_VERSION, SecretKeyFileEnvelope};
-      use crate::runtime::diagnostics::{export_config_json_schema, export_schema_type_json_schema, resolve_wit_contract};
-      use cordis_integrity::{Blake3Hash, IntegrityLedger, LedgerCheckpoint, MlDsa65Keypair, Zeroizing, codec::PostcardCodec};
-      use cordis_package_wasm::{decode_wasm_envelope, encode_postcard, encode_wasm_envelope, sign_wasm_artifact, validate_wasm_component_header, verify_wasm_envelope, wasm_signature_sidecar_path};
-      use cordis_spec::SchemaType;
-      use std::fmt;
-      use std::path::{Path, PathBuf};
-      use std::time::{SystemTime, UNIX_EPOCH};
-
-      pub_structs! {
-        #[derive(Debug, Clone)] pub struct KeygenOutput { secret_key_path: PathBuf, public_key_path: PathBuf, key_id: Blake3Hash }
-        #[derive(Debug, Clone)] pub struct SignWasmOutput { wasm_path: PathBuf, signature_path: PathBuf, digest: Blake3Hash, signer_key_id: Blake3Hash, plugin_name: String }
-        #[derive(Debug, Clone)] pub struct SignLedgerOutput { ledger_path: PathBuf, signature_path: PathBuf, entry_count: u64, head_hash: Blake3Hash, signer_key_id: Blake3Hash }
-        #[derive(Debug, Clone)] pub struct VerifyLedgerOutput { ledger_path: PathBuf, signature_path: Option<PathBuf>, entry_count: u64, head_hash: Blake3Hash, signer_key_id: Option<Blake3Hash> }
-        #[derive(Debug, Clone)] pub struct VerifyWasmOutput { wasm_path: PathBuf, signature_path: PathBuf, digest: Blake3Hash, signer_key_id: Blake3Hash, plugin_name: Option<String> }
-      }
-      macro_rules! impl_disp {
+    pub_structs! {
+      #[derive(Debug, Clone)] pub struct KeygenOutput { secret_key_path: PathBuf, public_key_path: PathBuf, key_id: Blake3Hash }
+      #[derive(Debug, Clone)] pub struct SignWasmOutput { wasm_path: PathBuf, signature_path: PathBuf, digest: Blake3Hash, signer_key_id: Blake3Hash, plugin_name: String }
+      #[derive(Debug, Clone)] pub struct SignLedgerOutput { ledger_path: PathBuf, signature_path: PathBuf, entry_count: u64, head_hash: Blake3Hash, signer_key_id: Blake3Hash }
+      #[derive(Debug, Clone)] pub struct VerifyLedgerOutput { ledger_path: PathBuf, signature_path: Option<PathBuf>, entry_count: u64, head_hash: Blake3Hash, signer_key_id: Option<Blake3Hash> }
+      #[derive(Debug, Clone)] pub struct VerifyWasmOutput { wasm_path: PathBuf, signature_path: PathBuf, digest: Blake3Hash, signer_key_id: Blake3Hash, plugin_name: Option<String> }
+    }
+    macro_rules! impl_disp {
         ($($ty:ty => |$s:ident, $f:ident| $b:expr;)*) => {
           $(impl fmt::Display for $ty { fn fmt(&$s, $f: &mut fmt::Formatter<'_>) -> fmt::Result { $b } })*
         };
       }
-      impl_disp! {
-        KeygenOutput => |self, f| write!(f, "Generated ML-DSA-65 keypair\nSecret key : {}\nPublic key : {}\nKey ID     : {}", self.secret_key_path.display(), self.public_key_path.display(), self.key_id.to_hex());
-        SignWasmOutput => |self, f| write!(f, "Signed WASM component\nWASM      : {}\nSignature : {}\nPlugin    : {}\nDigest    : {}\nSigner ID : {}", self.wasm_path.display(), self.signature_path.display(), self.plugin_name, self.digest.to_hex(), self.signer_key_id.to_hex());
-        SignLedgerOutput => |self, f| write!(f, "Signed integrity ledger\nLedger    : {}\nSignature : {}\nEntries   : {}\nHead Hash : {}\nSigner ID : {}", self.ledger_path.display(), self.signature_path.display(), self.entry_count, self.head_hash.to_hex(), self.signer_key_id.to_hex());
-        VerifyLedgerOutput => |self, f| match (&self.signature_path, &self.signer_key_id) {
-          (Some(sig), Some(kid)) => write!(f, "Verified integrity ledger and checkpoint\nLedger    : {}\nSignature : {}\nEntries   : {}\nHead Hash : {}\nSigner ID : {}", self.ledger_path.display(), sig.display(), self.entry_count, self.head_hash.to_hex(), kid.to_hex()),
-          _ => write!(f, "Verified integrity ledger\nLedger    : {}\nEntries   : {}\nHead Hash : {}", self.ledger_path.display(), self.entry_count, self.head_hash.to_hex()),
-        };
-        VerifyWasmOutput => |self, f| write!(f, "Verified WASM signature\nWASM      : {}\nSignature : {}\nPlugin    : {}\nDigest    : {}\nSigner ID : {}", self.wasm_path.display(), self.signature_path.display(), self.plugin_name.as_deref().unwrap_or("<unspecified>"), self.digest.to_hex(), self.signer_key_id.to_hex());
-      }
+    impl_disp! {
+      KeygenOutput => |self, f| write!(f, "Generated ML-DSA-65 keypair\nSecret key : {}\nPublic key : {}\nKey ID     : {}", self.secret_key_path.display(), self.public_key_path.display(), self.key_id.to_hex());
+      SignWasmOutput => |self, f| write!(f, "Signed WASM component\nWASM      : {}\nSignature : {}\nPlugin    : {}\nDigest    : {}\nSigner ID : {}", self.wasm_path.display(), self.signature_path.display(), self.plugin_name, self.digest.to_hex(), self.signer_key_id.to_hex());
+      SignLedgerOutput => |self, f| write!(f, "Signed integrity ledger\nLedger    : {}\nSignature : {}\nEntries   : {}\nHead Hash : {}\nSigner ID : {}", self.ledger_path.display(), self.signature_path.display(), self.entry_count, self.head_hash.to_hex(), self.signer_key_id.to_hex());
+      VerifyLedgerOutput => |self, f| match (&self.signature_path, &self.signer_key_id) {
+        (Some(sig), Some(kid)) => write!(f, "Verified integrity ledger and checkpoint\nLedger    : {}\nSignature : {}\nEntries   : {}\nHead Hash : {}\nSigner ID : {}", self.ledger_path.display(), sig.display(), self.entry_count, self.head_hash.to_hex(), kid.to_hex()),
+        _ => write!(f, "Verified integrity ledger\nLedger    : {}\nEntries   : {}\nHead Hash : {}", self.ledger_path.display(), self.entry_count, self.head_hash.to_hex()),
+      };
+      VerifyWasmOutput => |self, f| write!(f, "Verified WASM signature\nWASM      : {}\nSignature : {}\nPlugin    : {}\nDigest    : {}\nSigner ID : {}", self.wasm_path.display(), self.signature_path.display(), self.plugin_name.as_deref().unwrap_or("<unspecified>"), self.digest.to_hex(), self.signer_key_id.to_hex());
+    }
 
-      fn read_valid_wasm(p: &Path) -> Result<Vec<u8>, String> {
-        let b = read_bounded_bytes(p, MAX_WASM_FILE_BYTES).map_err(|e| format!("read wasm: {e}"))?;
-        validate_wasm_component_header(Some(p), &b).map_err(|e| format!("invalid WASM component: {e}"))?;
-        Ok(b)
-      }
-      pub fn run_keygen(o: &KeygenOptions) -> Result<KeygenOutput, String> {
-        let (sk_p, pk_p) = (PathBuf::from(&o.out_secret), PathBuf::from(&o.out_public));
-        let kp = MlDsa65Keypair::generate().map_err(|e| format!("keygen failed: {e}"))?;
-        let key_id = kp.public_key().key_id();
-        let env = SecretKeyFileEnvelope { version: SECRET_KEY_FILE_VERSION, secret_key_bytes: Zeroizing::new(kp.secret_key().try_to_bytes().map_err(|e| format!("encode secret key: {e}"))?.to_vec()) };
-        let sk_b = Zeroizing::new(encode_postcard(&env).map_err(|e| format!("encode secret key: {e}"))?);
-        let pk_b = kp.public_key().to_postcard().map_err(|e| format!("encode public key: {e}"))?;
-        bt::write_file_atomic_with_mode(&sk_p, &sk_b, 0o600, "secret key", o.force)?;
-        if let Err(err) = bt::write_file_atomic_with_mode(&pk_p, &pk_b, 0o644, "public key", o.force) {
-          if !o.force {
-            let _ = std::fs::remove_file(&sk_p);
-          }
-          return Err(err);
+    fn read_valid_wasm(p: &Path) -> Result<Vec<u8>, String> {
+      let b = read_bounded_bytes(p, MAX_WASM_FILE_BYTES).map_err(|e| format!("read wasm: {e}"))?;
+      validate_wasm_component_header(Some(p), &b).map_err(|e| format!("invalid WASM component: {e}"))?;
+      Ok(b)
+    }
+    pub fn run_keygen(o: &KeygenOptions) -> Result<KeygenOutput, String> {
+      let (sk_p, pk_p) = (PathBuf::from(&o.out_secret), PathBuf::from(&o.out_public));
+      let kp = MlDsa65Keypair::generate().map_err(|e| format!("keygen failed: {e}"))?;
+      let key_id = kp.public_key().key_id();
+      let env = SecretKeyFileEnvelope { version: SECRET_KEY_FILE_VERSION, secret_key_bytes: Zeroizing::new(kp.secret_key().try_to_bytes().map_err(|e| format!("encode secret key: {e}"))?.to_vec()) };
+      let sk_b = Zeroizing::new(encode_postcard(&env).map_err(|e| format!("encode secret key: {e}"))?);
+      let pk_b = kp.public_key().to_postcard().map_err(|e| format!("encode public key: {e}"))?;
+      bt::write_file_atomic_with_mode(&sk_p, &sk_b, 0o600, "secret key", o.force)?;
+      if let Err(err) = bt::write_file_atomic_with_mode(&pk_p, &pk_b, 0o644, "public key", o.force) {
+        if !o.force {
+          let _ = std::fs::remove_file(&sk_p);
         }
-        Ok(KeygenOutput { secret_key_path: sk_p, public_key_path: pk_p, key_id })
+        return Err(err);
       }
-      pub fn run_sign_wasm(o: &SignWasmOptions) -> Result<SignWasmOutput, String> {
-        let (wp, sk_path) = (PathBuf::from(&o.wasm_path), Path::new(&o.secret_key_path));
-        bt::validate_secret_key_permissions(sk_path)?;
-        let (bytes, sk) = (read_valid_wasm(&wp)?, bt::load_secret_key(sk_path)?);
-        let pname = bt::resolve_wasm_signing_plugin_name(&wp, o.plugin_name.as_deref(), None).ok_or_else(|| "unable to determine plugin name (pass --plugin-name)".to_string())?;
-        let env = sign_wasm_artifact(&sk, &bytes, Some(pname.clone()), None).map_err(|e| format!("sign failed: {e}"))?;
-        let sp = o.out_path.as_deref().map_or_else(|| wasm_signature_sidecar_path(&wp), PathBuf::from);
-        bt::write_file_atomic(&sp, &encode_wasm_envelope(&env).map_err(|e| e.to_string())?, "signature")?;
-        Ok(SignWasmOutput { wasm_path: wp, signature_path: sp, digest: env.body.artifact_digest, signer_key_id: env.key_id, plugin_name: pname })
+      Ok(KeygenOutput { secret_key_path: sk_p, public_key_path: pk_p, key_id })
+    }
+    pub fn run_sign_wasm(o: &SignWasmOptions) -> Result<SignWasmOutput, String> {
+      let (wp, sk_path) = (PathBuf::from(&o.wasm_path), Path::new(&o.secret_key_path));
+      bt::validate_secret_key_permissions(sk_path)?;
+      let (bytes, sk) = (read_valid_wasm(&wp)?, bt::load_secret_key(sk_path)?);
+      let pname = bt::resolve_wasm_signing_plugin_name(&wp, o.plugin_name.as_deref(), None).ok_or_else(|| "unable to determine plugin name (pass --plugin-name)".to_string())?;
+      let env = sign_wasm_artifact(&sk, &bytes, Some(pname.clone()), None).map_err(|e| format!("sign failed: {e}"))?;
+      let sp = o.out_path.as_deref().map_or_else(|| wasm_signature_sidecar_path(&wp), PathBuf::from);
+      bt::write_file_atomic(&sp, &encode_wasm_envelope(&env).map_err(|e| e.to_string())?, "signature")?;
+      Ok(SignWasmOutput { wasm_path: wp, signature_path: sp, digest: env.body.artifact_digest, signer_key_id: env.key_id, plugin_name: pname })
+    }
+    pub fn run_sign_ledger(o: &SignLedgerOptions) -> Result<SignLedgerOutput, String> {
+      let (lp, sk_path) = (PathBuf::from(&o.ledger_path), Path::new(&o.secret_key_path));
+      bt::validate_secret_key_permissions(sk_path)?;
+      let raw = read_bounded_bytes(&lp, MAX_LEDGER_FILE_BYTES).map_err(|e| format!("read ledger: {e}"))?;
+      let ledger = IntegrityLedger::from_postcard_verified(&raw).map_err(|e| format!("invalid ledger: {e}"))?;
+      let cp = ledger.sign_checkpoint(&bt::load_secret_key(sk_path)?).map_err(|e| format!("sign checkpoint: {e}"))?;
+      let sp = o.out_path.as_deref().map_or_else(|| PathBuf::from(format!("{}.sig", lp.display())), PathBuf::from);
+      bt::write_file_atomic(&sp, &cp.to_postcard().map_err(|e| e.to_string())?, "checkpoint")?;
+      Ok(SignLedgerOutput { ledger_path: lp, signature_path: sp, entry_count: cp.entry_count, head_hash: cp.head_hash, signer_key_id: cp.key_id })
+    }
+    pub fn run_verify_ledger(o: &VerifyLedgerOptions) -> Result<VerifyLedgerOutput, String> {
+      let lp = PathBuf::from(&o.ledger_path);
+      let raw = read_bounded_bytes(&lp, MAX_LEDGER_FILE_BYTES).map_err(|e| format!("read ledger: {e}"))?;
+      let ledger = IntegrityLedger::from_postcard_verified(&raw).map_err(|e| format!("invalid ledger: {e}"))?;
+      let (entry_count, head_hash) = (ledger.total_count(), ledger.head());
+      if o.sig_path.is_none() && o.trust_keys.is_empty() {
+        return Ok(VerifyLedgerOutput { ledger_path: lp, signature_path: None, entry_count, head_hash, signer_key_id: None });
       }
-      pub fn run_sign_ledger(o: &SignLedgerOptions) -> Result<SignLedgerOutput, String> {
-        let (lp, sk_path) = (PathBuf::from(&o.ledger_path), Path::new(&o.secret_key_path));
-        bt::validate_secret_key_permissions(sk_path)?;
-        let raw = read_bounded_bytes(&lp, MAX_LEDGER_FILE_BYTES).map_err(|e| format!("read ledger: {e}"))?;
-        let ledger = IntegrityLedger::from_postcard_verified(&raw).map_err(|e| format!("invalid ledger: {e}"))?;
-        let cp = ledger.sign_checkpoint(&bt::load_secret_key(sk_path)?).map_err(|e| format!("sign checkpoint: {e}"))?;
-        let sp = o.out_path.as_deref().map_or_else(|| PathBuf::from(format!("{}.sig", lp.display())), PathBuf::from);
-        bt::write_file_atomic(&sp, &cp.to_postcard().map_err(|e| e.to_string())?, "checkpoint")?;
-        Ok(SignLedgerOutput { ledger_path: lp, signature_path: sp, entry_count: cp.entry_count, head_hash: cp.head_hash, signer_key_id: cp.key_id })
+      if o.trust_keys.is_empty() {
+        return Err("missing required `--trust-key <path>` to verify ledger checkpoint".to_owned());
       }
-      pub fn run_verify_ledger(o: &VerifyLedgerOptions) -> Result<VerifyLedgerOutput, String> {
-        let lp = PathBuf::from(&o.ledger_path);
-        let raw = read_bounded_bytes(&lp, MAX_LEDGER_FILE_BYTES).map_err(|e| format!("read ledger: {e}"))?;
-        let ledger = IntegrityLedger::from_postcard_verified(&raw).map_err(|e| format!("invalid ledger: {e}"))?;
-        let (entry_count, head_hash) = (ledger.total_count(), ledger.head());
-        if o.sig_path.is_none() && o.trust_keys.is_empty() {
-          return Ok(VerifyLedgerOutput { ledger_path: lp, signature_path: None, entry_count, head_hash, signer_key_id: None });
+      let sp = o.sig_path.as_deref().map_or_else(|| LedgerCheckpoint::sidecar_path_for(&lp), PathBuf::from);
+      let cp = LedgerCheckpoint::from_postcard(&read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES).map_err(|e| format!("read checkpoint: {e}"))?).map_err(|e| format!("invalid checkpoint: {e}"))?;
+      let store = load_trust_store_from_paths(&o.trust_keys, None)?;
+      let now_unix_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "system clock precedes UNIX epoch".to_owned())?.as_secs();
+      ledger.verify_checkpoint_with_trust_store_at(&cp, &store, now_unix_secs).map_err(|e| match e {
+        cordis_integrity::IntegrityError::UntrustedKey(id) => format!("checkpoint signed by untrusted key {id}"),
+        other => format!("verify checkpoint failed: {other}"),
+      })?;
+      Ok(VerifyLedgerOutput { ledger_path: lp, signature_path: Some(sp), entry_count, head_hash, signer_key_id: Some(cp.key_id) })
+    }
+    pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String> {
+      if o.trust_keys.is_empty() {
+        return Err("missing required `--trust-key <path>` to verify WASM signature".to_owned());
+      }
+      let wp = PathBuf::from(&o.wasm_path);
+      let bytes = read_valid_wasm(&wp)?;
+      let sp = o.sig_path.as_deref().map_or_else(|| wasm_signature_sidecar_path(&wp), PathBuf::from);
+      let env = decode_wasm_envelope(&read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES).map_err(|e| format!("read sig: {e}"))?).map_err(|e| format!("invalid sig: {e}"))?;
+      let store = load_trust_store_from_paths(&o.trust_keys, None)?;
+      verify_wasm_envelope(&store, &bytes, &env, o.plugin_name.as_deref(), None).map_err(|e| format!("verify failed: {e}"))?;
+      Ok(VerifyWasmOutput { wasm_path: wp, signature_path: sp, digest: env.body.artifact_digest, signer_key_id: env.key_id, plugin_name: env.body.plugin_name })
+    }
+    pub fn run_wit(version: &str, out_path: Option<&str>) -> Result<String, String> {
+      let (v, content) = resolve_wit_contract(version)?;
+      let Some(p) = out_path else { return Ok(content.to_string()) };
+      bt::write_file_atomic(Path::new(p), content.as_bytes(), "WIT")?;
+      Ok(format!("Wrote cordis:plugin@{v} WIT contract to {p} ({} bytes)", content.len()))
+    }
+    fn emit_schema_output(schema: String, out_path: Option<&str>) -> Result<String, String> {
+      let Some(p) = out_path else { return Ok(schema) };
+      bt::write_file_atomic(Path::new(p), schema.as_bytes(), "schema")?;
+      Ok(format!("Wrote JSON Schema to {p} ({} bytes)", schema.len()))
+    }
+    pub fn run_schema(service: Option<&str>, out_path: Option<&str>) -> Result<String, String> {
+      emit_schema_output(export_config_json_schema(service)?, out_path)
+    }
+    pub fn run_schema_for_type(schema: &SchemaType, title: Option<&str>, description: Option<&str>, out_path: Option<&str>) -> Result<String, String> {
+      emit_schema_output(export_schema_type_json_schema(schema, title, description)?, out_path)
+    }
+    pub fn run_schema_file(schema_path: &str, out_path: Option<&str>) -> Result<String, String> {
+      let path = Path::new(schema_path);
+      let bytes = read_bounded_bytes(path, MAX_CONFIG_FILE_BYTES).map_err(|e| format!("read schema {schema_path}: {e}"))?;
+      let schema: SchemaType = serde_json::from_slice(&bytes).map_err(|e| format!("invalid SchemaType JSON {schema_path}: {e}"))?;
+      run_schema_for_type(&schema, path.file_stem().and_then(|s| s.to_str()), None, out_path)
+    }
+    pub(crate) fn default_manifest_output_path(input: &Path) -> PathBuf {
+      let s = input.to_string_lossy();
+      PathBuf::from(format!("{}.manifest", s.strip_suffix(".manifest.json").or_else(|| s.strip_suffix(".json")).unwrap_or(&s)))
+    }
+    pub fn run_manifest(action: &ManifestAction) -> Result<String, String> {
+      match action {
+        ManifestAction::Compile { input_path, out_path } => {
+          let ip = Path::new(input_path);
+          let m = load_wasm_manifest_file(ip)?;
+          let b = encode_postcard(&m).map_err(|e| format!("encode manifest: {e}"))?;
+          let op = out_path.as_ref().map_or_else(|| default_manifest_output_path(ip), PathBuf::from);
+          bt::write_file_atomic(&op, &b, "manifest")?;
+          Ok(format!("Compiled WASM manifest\nInput   : {}\nOutput  : {}\nPlugin  : {}\nSize    : {} bytes", ip.display(), op.display(), m.name, b.len()))
         }
-        if o.trust_keys.is_empty() {
-          return Err("missing required `--trust-key <path>` to verify ledger checkpoint".to_owned());
+        ManifestAction::Inspect { path, json } => {
+          let m = load_wasm_manifest_file(Path::new(path))?;
+          if *json { serde_json::to_string_pretty(&m).map_err(|e| e.to_string()) } else { Ok(format!("Manifest: {path}\nName    : {}\nInject  : {:?}", m.name, m.inject)) }
         }
-        let sp = o.sig_path.as_deref().map_or_else(|| LedgerCheckpoint::sidecar_path_for(&lp), PathBuf::from);
-        let cp = LedgerCheckpoint::from_postcard(&read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES).map_err(|e| format!("read checkpoint: {e}"))?).map_err(|e| format!("invalid checkpoint: {e}"))?;
-        let store = load_trust_store_from_paths(&o.trust_keys, None)?;
-        let now_unix_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "system clock precedes UNIX epoch".to_owned())?.as_secs();
-        ledger.verify_checkpoint_with_trust_store_at(&cp, &store, now_unix_secs).map_err(|e| match e {
-          cordis_integrity::IntegrityError::UntrustedKey(id) => format!("checkpoint signed by untrusted key {id}"),
-          other => format!("verify checkpoint failed: {other}"),
-        })?;
-        Ok(VerifyLedgerOutput { ledger_path: lp, signature_path: Some(sp), entry_count, head_hash, signer_key_id: Some(cp.key_id) })
-      }
-      pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String> {
-        if o.trust_keys.is_empty() {
-          return Err("missing required `--trust-key <path>` to verify WASM signature".to_owned());
-        }
-        let wp = PathBuf::from(&o.wasm_path);
-        let bytes = read_valid_wasm(&wp)?;
-        let sp = o.sig_path.as_deref().map_or_else(|| wasm_signature_sidecar_path(&wp), PathBuf::from);
-        let env = decode_wasm_envelope(&read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES).map_err(|e| format!("read sig: {e}"))?).map_err(|e| format!("invalid sig: {e}"))?;
-        let store = load_trust_store_from_paths(&o.trust_keys, None)?;
-        verify_wasm_envelope(&store, &bytes, &env, o.plugin_name.as_deref(), None).map_err(|e| format!("verify failed: {e}"))?;
-        Ok(VerifyWasmOutput { wasm_path: wp, signature_path: sp, digest: env.body.artifact_digest, signer_key_id: env.key_id, plugin_name: env.body.plugin_name })
-      }
-      pub fn run_wit(version: &str, out_path: Option<&str>) -> Result<String, String> {
-        let (v, content) = resolve_wit_contract(version)?;
-        let Some(p) = out_path else { return Ok(content.to_string()) };
-        bt::write_file_atomic(Path::new(p), content.as_bytes(), "WIT")?;
-        Ok(format!("Wrote cordis:plugin@{v} WIT contract to {p} ({} bytes)", content.len()))
-      }
-      fn emit_schema_output(schema: String, out_path: Option<&str>) -> Result<String, String> {
-        let Some(p) = out_path else { return Ok(schema) };
-        bt::write_file_atomic(Path::new(p), schema.as_bytes(), "schema")?;
-        Ok(format!("Wrote JSON Schema to {p} ({} bytes)", schema.len()))
-      }
-      pub fn run_schema(service: Option<&str>, out_path: Option<&str>) -> Result<String, String> {
-        emit_schema_output(export_config_json_schema(service)?, out_path)
-      }
-      pub fn run_schema_for_type(schema: &SchemaType, title: Option<&str>, description: Option<&str>, out_path: Option<&str>) -> Result<String, String> {
-        emit_schema_output(export_schema_type_json_schema(schema, title, description)?, out_path)
-      }
-      pub fn run_schema_file(schema_path: &str, out_path: Option<&str>) -> Result<String, String> {
-        let path = Path::new(schema_path);
-        let bytes = read_bounded_bytes(path, MAX_CONFIG_FILE_BYTES).map_err(|e| format!("read schema {schema_path}: {e}"))?;
-        let schema: SchemaType = serde_json::from_slice(&bytes).map_err(|e| format!("invalid SchemaType JSON {schema_path}: {e}"))?;
-        run_schema_for_type(&schema, path.file_stem().and_then(|s| s.to_str()), None, out_path)
-      }
-      pub(in crate::runtime) fn default_manifest_output_path(input: &Path) -> PathBuf {
-        let s = input.to_string_lossy();
-        PathBuf::from(format!("{}.manifest", s.strip_suffix(".manifest.json").or_else(|| s.strip_suffix(".json")).unwrap_or(&s)))
-      }
-      pub fn run_manifest(action: &ManifestAction) -> Result<String, String> {
-        match action {
-          ManifestAction::Compile { input_path, out_path } => {
-            let ip = Path::new(input_path);
-            let m = load_wasm_manifest_file(ip)?;
-            let b = encode_postcard(&m).map_err(|e| format!("encode manifest: {e}"))?;
-            let op = out_path.as_ref().map_or_else(|| default_manifest_output_path(ip), PathBuf::from);
-            bt::write_file_atomic(&op, &b, "manifest")?;
-            Ok(format!("Compiled WASM manifest\nInput   : {}\nOutput  : {}\nPlugin  : {}\nSize    : {} bytes", ip.display(), op.display(), m.name, b.len()))
+        ManifestAction::Validate { path, json } => {
+          #[derive(serde::Serialize)]
+          struct ValidManifest<'a> {
+            path: &'a str,
+            name: &'a str,
+            valid: bool,
           }
-          ManifestAction::Inspect { path, json } => {
-            let m = load_wasm_manifest_file(Path::new(path))?;
-            if *json { serde_json::to_string_pretty(&m).map_err(|e| e.to_string()) } else { Ok(format!("Manifest: {path}\nName    : {}\nInject  : {:?}", m.name, m.inject)) }
-          }
-          ManifestAction::Validate { path, json } => {
-            #[derive(serde::Serialize)]
-            struct ValidManifest<'a> {
-              path: &'a str,
-              name: &'a str,
-              valid: bool,
-            }
-            let m = load_wasm_manifest_file(Path::new(path))?;
-            if *json { serde_json::to_string(&ValidManifest { path, name: &m.name, valid: true }).map_err(|e| e.to_string()) } else { Ok(format!("OK: valid WASM manifest {path} ({})", m.name)) }
-          }
+          let m = load_wasm_manifest_file(Path::new(path))?;
+          if *json { serde_json::to_string(&ValidManifest { path, name: &m.name, valid: true }).map_err(|e| e.to_string()) } else { Ok(format!("OK: valid WASM manifest {path} ({})", m.name)) }
         }
       }
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub use native_integrity::*;
   }
 }
 
@@ -3872,7 +3739,6 @@ pub mod worker {
         Ok((decode_postcard(&bytes[FRAME_HEADER_LEN..total]).map_err(IpcError::Decode)?, total))
       }
 
-      #[cfg(not(target_arch = "wasm32"))]
       pub mod async_io {
         use cordis_integrity::codec::decode_postcard;
         use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -3903,7 +3769,7 @@ pub mod worker {
       }
 
       impl WorkerExitStatus {
-        pub(in crate::runtime) fn resolved_exit_code(&self, ensure_non_zero: bool) -> i32 {
+        pub(crate) fn resolved_exit_code(&self, ensure_non_zero: bool) -> i32 {
           let c = self.code.or_else(|| self.signal.map(SignalKind::exit_code)).unwrap_or(1);
           if ensure_non_zero && c == 0 { 1 } else { c }
         }
@@ -3923,7 +3789,7 @@ pub mod worker {
         pub fn new(config: DaemonConfig) -> Self {
           Self { config, crash_timestamps: VecDeque::new() }
         }
-        pub(in crate::runtime) fn set_config(&mut self, config: DaemonConfig) {
+        pub(crate) fn set_config(&mut self, config: DaemonConfig) {
           self.config = config;
         }
         ref_getters! { crash_count -> usize : |s| s.crash_timestamps.len(); }
@@ -3973,1331 +3839,1303 @@ pub mod worker {
       }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    mod native {
-      use std::path::{Path, PathBuf};
-      use std::process::Stdio;
-      use std::time::{Duration, Instant};
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
 
-      use tokio::net::UnixListener;
-      use tokio::process::Command;
+    use tokio::net::UnixListener;
+    use tokio::process::Command;
 
-      use super::ipc::{
-        ConfigBootstrap, DEFAULT_MAX_FRAME_SIZE, ExitDecision, ExitPayload, IpcError, IpcMessage, SharedState, SupervisorPolicy, WorkerExitStatus,
-        async_io::{read_frame, write_frame},
-      };
-      use crate::runtime::config::{SignalKind, WorkerConfig};
-      use cordis_core::now_epoch_ms;
+    use self::ipc::{
+      ConfigBootstrap, DEFAULT_MAX_FRAME_SIZE, ExitDecision, ExitPayload, IpcError, IpcMessage, SharedState, SupervisorPolicy, WorkerExitStatus,
+      async_io::{read_frame, write_frame},
+    };
+    use crate::runtime::config::{SignalKind, WorkerConfig};
+    use cordis_core::now_epoch_ms;
 
-      pub const WORKER_IPC_FLAG: &str = "--worker-ipc";
+    pub const WORKER_IPC_FLAG: &str = "--worker-ipc";
 
-      pub_structs! {
-        #[derive(Debug, Clone)] pub struct WorkerLaunchSpec { program: PathBuf, pre_args: Vec<String>, extra_env: Vec<(String, String)> }
-        #[derive(Debug, Clone, PartialEq, Eq)] pub struct SupervisorOutcome { exit_code: i32, restarts: usize, stop_reason: String }
+    pub_structs! {
+      #[derive(Debug, Clone)] pub struct WorkerLaunchSpec { program: PathBuf, pre_args: Vec<String>, extra_env: Vec<(String, String)> }
+      #[derive(Debug, Clone, PartialEq, Eq)] pub struct SupervisorOutcome { exit_code: i32, restarts: usize, stop_reason: String }
+    }
+    impl WorkerLaunchSpec {
+      pub fn current_exe() -> std::io::Result<Self> {
+        Ok(Self { program: std::env::current_exe()?, pre_args: Vec::new(), extra_env: Vec::new() })
       }
-      impl WorkerLaunchSpec {
-        pub fn current_exe() -> std::io::Result<Self> {
-          Ok(Self { program: std::env::current_exe()?, pre_args: Vec::new(), extra_env: Vec::new() })
-        }
-      }
+    }
 
-      priv_structs! {
-        pub struct ShutdownSignals { #[cfg(unix)] sigint: tokio::signal::unix::Signal, #[cfg(unix)] sigterm: tokio::signal::unix::Signal, #[cfg(unix)] sighup: tokio::signal::unix::Signal }
-      }
+    priv_structs! {
+      pub struct ShutdownSignals { #[cfg(unix)] sigint: tokio::signal::unix::Signal, #[cfg(unix)] sigterm: tokio::signal::unix::Signal, #[cfg(unix)] sighup: tokio::signal::unix::Signal }
+    }
 
-      impl ShutdownSignals {
-        pub fn new() -> std::io::Result<Self> {
-          #[cfg(unix)]
-          {
-            use tokio::signal::unix::{SignalKind as TokioSignalKind, signal};
-            Ok(Self { sigint: signal(TokioSignalKind::interrupt())?, sigterm: signal(TokioSignalKind::terminate())?, sighup: signal(TokioSignalKind::hangup())? })
-          }
-          #[cfg(not(unix))]
-          {
-            Ok(Self {})
-          }
-        }
-
-        pub async fn recv(&mut self) -> SignalKind {
-          #[cfg(unix)]
-          {
-            tokio::select! {
-              _ = self.sigint.recv() => SignalKind::SigInt,
-              _ = self.sigterm.recv() => SignalKind::SigTerm,
-              _ = self.sighup.recv() => SignalKind::SigHup,
-            }
-          }
-          #[cfg(not(unix))]
-          {
-            let _ = tokio::signal::ctrl_c().await;
-            SignalKind::SigInt
-          }
-        }
-      }
-
-      struct SocketDirGuard(Option<PathBuf>);
-
-      impl SocketDirGuard {
-        fn path(&self) -> &Path {
-          self.0.as_deref().unwrap_or_else(|| Path::new(""))
-        }
-        async fn cleanup_async(mut self) {
-          if let Some(dir) = self.0.take() {
-            let _ = tokio::task::spawn_blocking(move || {
-              let _ = std::fs::remove_dir_all(&dir);
-            })
-            .await;
-          }
-        }
-      }
-
-      impl Drop for SocketDirGuard {
-        fn drop(&mut self) {
-          if let Some(dir) = self.0.take() {
-            let _ = std::fs::remove_dir_all(&dir);
-          }
-        }
-      }
-
-      pub fn create_private_socket_dir() -> std::io::Result<PathBuf> {
-        const MAX_ATTEMPTS: usize = 16;
-        let base = std::env::temp_dir();
-        let pid = std::process::id();
-        for _ in 0..MAX_ATTEMPTS {
-          let mut rnd = [0u8; 8];
-          getrandom::fill(&mut rnd).map_err(|e| std::io::Error::other(format!("getrandom failed: {e}")))?;
-          let hex = cordis_integrity::codec::encode_hex_lower(&rnd);
-          let dir = base.join(format!("cordis-ipc-{pid}-{hex}"));
-          let mut builder = std::fs::DirBuilder::new();
-          #[cfg(unix)]
-          std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-          match builder.create(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-          }
-        }
-        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "failed to create unique private socket directory"))
-      }
-
-      pub fn bind_unix_listener(socket_path: &Path) -> std::io::Result<UnixListener> {
-        let _ = std::fs::remove_file(socket_path);
-        let listener = UnixListener::bind(socket_path)?;
-        #[cfg(unix)]
-        std::fs::set_permissions(socket_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-        Ok(listener)
-      }
-
-      fn exit_status_signal(status: &std::process::ExitStatus) -> Option<SignalKind> {
+    impl ShutdownSignals {
+      pub fn new() -> std::io::Result<Self> {
         #[cfg(unix)]
         {
-          use SignalKind::*;
-          use std::os::unix::process::ExitStatusExt;
-          status.signal().and_then(|n| match n {
-            1 => Some(SigHup),
-            2 => Some(SigInt),
-            4 => Some(SigIll),
-            6 => Some(SigAbrt),
-            8 => Some(SigFpe),
-            9 => Some(SigKill),
-            11 => Some(SigSegv),
-            15 => Some(SigTerm),
-            #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
-            10 => Some(SigBus),
-            #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
-            7 => Some(SigBus),
-            #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
-            17 => Some(SigStop),
-            #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
-            19 => Some(SigStop),
-            _ => None,
-          })
+          use tokio::signal::unix::{SignalKind as TokioSignalKind, signal};
+          Ok(Self { sigint: signal(TokioSignalKind::interrupt())?, sigterm: signal(TokioSignalKind::terminate())?, sighup: signal(TokioSignalKind::hangup())? })
         }
         #[cfg(not(unix))]
         {
-          let _ = status;
-          None
+          Ok(Self {})
         }
       }
 
-      const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
-      const DEFAULT_IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-
-      priv_structs! {
-        pub struct Supervisor { config: WorkerConfig, launch_spec: WorkerLaunchSpec, max_frame_size: usize, startup_timeout: Duration, ipc_write_timeout: Duration }
-      }
-      impl Supervisor {
-        pub fn new(config: WorkerConfig, launch_spec: WorkerLaunchSpec) -> Self {
-          Self { config, launch_spec, max_frame_size: DEFAULT_MAX_FRAME_SIZE, startup_timeout: DEFAULT_STARTUP_TIMEOUT, ipc_write_timeout: DEFAULT_IPC_WRITE_TIMEOUT }
+      pub async fn recv(&mut self) -> SignalKind {
+        #[cfg(unix)]
+        {
+          tokio::select! {
+            _ = self.sigint.recv() => SignalKind::SigInt,
+            _ = self.sigterm.recv() => SignalKind::SigTerm,
+            _ = self.sighup.recv() => SignalKind::SigHup,
+          }
         }
-        pub fn with_startup_timeout(mut self, timeout: Duration) -> Self {
-          self.startup_timeout = timeout.max(Duration::from_millis(1));
-          self
-        }
-        pub fn with_ipc_write_timeout(mut self, timeout: Duration) -> Self {
-          self.ipc_write_timeout = timeout.max(Duration::from_millis(1));
-          self
-        }
-        async fn write_ipc(&self, stream: &mut tokio::net::UnixStream, msg: &IpcMessage) -> Result<(), IpcError> {
-          tokio::time::timeout(self.ipc_write_timeout, write_frame(stream, msg, self.max_frame_size))
-            .await
-            .map_err(|_| IpcError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC write timed out")))?
-        }
-
-        pub async fn run(self) -> Result<SupervisorOutcome, IpcError> {
-          let mut signals = ShutdownSignals::new()?;
-          let (sock_dir, expected_uid) = tokio::task::spawn_blocking(|| -> std::io::Result<(PathBuf, u32)> {
-            let dir = create_private_socket_dir()?;
-            #[cfg(unix)]
-            let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir)?);
-            #[cfg(not(unix))]
-            let uid = 0u32;
-            Ok((dir, uid))
-          })
-          .await
-          .map_err(|e| IpcError::Io(std::io::Error::other(format!("socket dir task failed: {e}"))))??;
-          let sock_dir_guard = SocketDirGuard(Some(sock_dir));
-          #[cfg(not(unix))]
-          let _ = expected_uid;
-          let sock_path = sock_dir_guard.path().join("worker.sock");
-          let mut policy = SupervisorPolicy::new(self.config.daemon.clone());
-          let mut shared = SharedState { start_time_ms: now_epoch_ms(), entries: Default::default() };
-          let mut restarts = 0usize;
-          let outcome = loop {
-            let rm_path = sock_path.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-              let _ = std::fs::remove_file(&rm_path);
-            })
-            .await;
-            let listener = UnixListener::bind(&sock_path)?;
-            #[cfg(unix)]
-            {
-              let perm_path = sock_path.clone();
-              tokio::task::spawn_blocking(move || std::fs::set_permissions(&perm_path, std::os::unix::fs::PermissionsExt::from_mode(0o600)))
-                .await
-                .map_err(|e| IpcError::Io(std::io::Error::other(format!("socket chmod task failed: {e}"))))??;
-            }
-            let mut cmd = Command::new(&self.launch_spec.program);
-            cmd.args(&self.launch_spec.pre_args).arg(WORKER_IPC_FLAG).arg(&sock_path).stdin(Stdio::null());
-            for (k, v) in &self.launch_spec.extra_env {
-              if crate::cli::env::loader::is_dangerous_env_key(k) {
-                eprintln!("cordis warning: supervisor skipping dangerous env key `{k}`");
-              } else {
-                cmd.env(k, v);
-              }
-            }
-            let mut child = cmd.spawn()?;
-            let (mut started, mut started_at, mut exiting) = (false, None::<Instant>, false);
-            let mut exit_timeout_ms = self.config.daemon.exit_timeout_ms;
-            let initial_hb = self.config.daemon.heartbeat_timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis);
-            let initial_deadline = tokio::time::Instant::now() + initial_hb.map_or(self.startup_timeout, |hb| hb.min(self.startup_timeout));
-            let (mut heartbeat_timeout, mut heartbeat_deadline, mut heartbeat_timed_out) = (initial_hb, Some(initial_deadline), false);
-            let (mut startup_signal, mut ipc_error) = (None::<SignalKind>, false);
-
-            let accepted = tokio::select! {
-              res = listener.accept() => Some(res?),
-              _ = tokio::time::sleep(self.startup_timeout) => {
-                eprintln!("cordis supervisor ipc error: worker did not connect within {}ms", self.startup_timeout.as_millis());
-                ipc_error = true;
-                let _ = child.start_kill();
-                None
-              }
-              _ = child.wait() => None,
-              sig = signals.recv() => { (exiting, startup_signal) = (true, Some(sig)); let _ = child.start_kill(); None }
-            };
-            drop(listener);
-            if let Some((mut stream, _)) = accepted {
-              #[cfg(unix)]
-              let peer_ok = match stream.peer_cred() {
-                Ok(cred) => {
-                  let expected_pid = child.id().map(|id| id as _);
-                  if cred.uid() != expected_uid {
-                    eprintln!("cordis supervisor ipc error: rejecting worker connection from unexpected uid {} (expected {expected_uid})", cred.uid());
-                    false
-                  } else if expected_pid.is_none() || cred.pid() != expected_pid {
-                    eprintln!("cordis supervisor ipc error: rejecting worker connection from unexpected pid {:?} (expected {expected_pid:?})", cred.pid());
-                    false
-                  } else {
-                    true
-                  }
-                }
-                Err(err) => {
-                  eprintln!("cordis supervisor ipc error: failed to inspect peer credentials: {err}");
-                  false
-                }
-              };
-              #[cfg(not(unix))]
-              let peer_ok = true;
-              if !peer_ok {
-                ipc_error = true;
-                let _ = child.start_kill();
-              } else if let Err(err) = self.write_ipc(&mut stream, &IpcMessage::ConfigBootstrap(ConfigBootstrap { config: self.config.clone(), shared: shared.clone() })).await {
-                eprintln!("cordis supervisor ipc error: {err}");
-                ipc_error = true;
-                let _ = child.start_kill();
-              } else {
-                loop {
-                  tokio::select! {
-                    frame = read_frame(&mut stream, self.max_frame_size) => match frame {
-                      Ok(Some(IpcMessage::Start(s))) => {
-                        (started, started_at, exit_timeout_ms) = (true, Some(Instant::now()), s.daemon.exit_timeout_ms);
-                        heartbeat_timeout = s.daemon.heartbeat_timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis);
-                        heartbeat_deadline = heartbeat_timeout.map(|d| tokio::time::Instant::now() + d);
-                        policy.set_config(s.daemon);
-                      }
-                      Ok(Some(IpcMessage::Shared(st))) => shared = st,
-                      Ok(Some(IpcMessage::Heartbeat(_))) => if let Some(d) = heartbeat_timeout { heartbeat_deadline = Some(tokio::time::Instant::now() + d); },
-                      Ok(Some(IpcMessage::Exit(_))) => { exiting = true; break; }
-                      Ok(Some(IpcMessage::ConfigBootstrap(_)) | None) => break,
-                      Err(err) => { eprintln!("cordis supervisor ipc error: {err}"); ipc_error = true; break; }
-                    },
-                    _ = async { match heartbeat_deadline { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending::<()>().await } } => {
-                      heartbeat_timed_out = true;
-                      let _ = child.start_kill();
-                      break;
-                    }
-                    sig = signals.recv() => {
-                      exiting = true;
-                      let _ = self.write_ipc(&mut stream, &IpcMessage::Exit(ExitPayload { signal: Some(sig), reason: None })).await;
-                      break;
-                    }
-                  }
-                }
-              }
-            }
-            let mut ipc_killed = false;
-            let reap_timeout = if exiting && exit_timeout_ms > 0 {
-              Some((Duration::from_millis(exit_timeout_ms), false))
-            } else if ipc_error {
-              Some((Duration::from_millis(250), true))
-            } else {
-              None
-            };
-            let status = match reap_timeout {
-              Some((dur, mark_ipc)) => match tokio::time::timeout(dur, child.wait()).await {
-                Ok(res) => res?,
-                Err(_) => {
-                  ipc_killed |= mark_ipc;
-                  let _ = child.start_kill();
-                  child.wait().await?
-                }
-              },
-              None => child.wait().await?,
-            };
-            if let Some(sig) = startup_signal {
-              break SupervisorOutcome { exit_code: sig.exit_code(), restarts, stop_reason: format!("supervisor received {sig} during startup") };
-            }
-            let code = if ipc_error && status.code() == Some(0) { Some(1) } else { status.code() };
-            let exit_status = WorkerExitStatus {
-              code,
-              signal: exit_status_signal(&status),
-              started,
-              uptime_ms: started_at.map(|t| t.elapsed().as_millis() as u64),
-              exiting,
-              heartbeat_timed_out: heartbeat_timed_out || ipc_killed,
-            };
-            match policy.evaluate_exit(exit_status, now_epoch_ms()) {
-              ExitDecision::Stop { exit_code, reason } => break SupervisorOutcome { exit_code, restarts, stop_reason: reason },
-              ExitDecision::RestartImmediate => restarts += 1,
-              ExitDecision::RestartAfter { delay_ms } => {
-                restarts += 1;
-                eprintln!("cordis supervisor: restarting worker in {delay_ms}ms (attempt {restarts})");
-                tokio::select! {
-                  _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
-                  sig = signals.recv() => break SupervisorOutcome { exit_code: sig.exit_code(), restarts, stop_reason: format!("supervisor received {sig} during restart backoff") },
-                }
-              }
-            }
-          };
-          sock_dir_guard.cleanup_async().await;
-          Ok(outcome)
+        #[cfg(not(unix))]
+        {
+          let _ = tokio::signal::ctrl_c().await;
+          SignalKind::SigInt
         }
       }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub use native::{ShutdownSignals, Supervisor, WORKER_IPC_FLAG, WorkerLaunchSpec, bind_unix_listener, create_private_socket_dir};
-  }
+    struct SocketDirGuard(Option<PathBuf>);
 
-  #[cfg(not(target_arch = "wasm32"))]
-  mod runtime_worker {
-    //! Unified debounced watch coordinator, native built-in `@cordisjs/*` service registry,
-    //! Cordis worker runtime, and supervised IPC worker loop.
-
-    pub use crate::runtime::decl_support::debouncer;
-
-    #[cfg(feature = "builder")]
-    pub use debouncer::WatchDebouncer;
-
-    #[cfg(feature = "runtime")]
-    pub mod builtin_registry {
-      //! Native built-in `@cordisjs/*` service registry, unified `serde::Deserialize` config
-      //! decoding over `cordis_spec::ConfigValue` (`snake_case` + `camelCase`), and WASM RPC bridges.
-
-      use crate::cli::env::{EnvConfig, FsFileReader, load_env_with_config};
-      use crate::runtime::include::ComponentMap;
-      use crate::wasm_bridges;
-      use cordis_core::lock::{lock, read};
-      use cordis_core::{Component, Context, CoreError, EffectOutput, FiberState};
-      use cordis_fs::Fs;
-      #[cfg(feature = "http")]
-      use cordis_http::{Http, HttpConfig};
-      use cordis_logger::{LogValue, Logger};
-      use cordis_package_wasm as wasm;
-      use cordis_spec::ConfigValue;
-      #[cfg(feature = "template")]
-      use serde::Deserialize;
-      use std::collections::{BTreeMap, HashMap, HashSet};
-      #[cfg(feature = "server")]
-      use std::future::Future;
-      use std::path::PathBuf;
-      use std::sync::atomic::{AtomicU64, Ordering};
-      use std::sync::{Arc, Mutex, RwLock};
-
-      #[cfg(feature = "server")]
-      pub const WASM_HTTP_BRIDGE_SERVICE: &str = "std:wasm-http-bridge";
-      #[cfg(feature = "ssr")]
-      pub const SSR_BRIDGE_SERVICE: &str = "std:ssr-bridge";
-      pub type LiveEnvMap = Arc<RwLock<Arc<BTreeMap<String, String>>>>;
-
-      struct EnvReloadEntry {
-        ctx: Context,
-        config: EnvConfig,
-        reader_dir: PathBuf,
-        process_env: Arc<BTreeMap<String, String>>,
+    impl SocketDirGuard {
+      fn path(&self) -> &Path {
+        self.0.as_deref().unwrap_or_else(|| Path::new(""))
       }
-
-      /// Tracks active `@cordisjs/env` fibers so watch-mode `.env` hot reloads can refresh `std:env`.
-      #[derive(Clone, Default)]
-      pub struct EnvReloadRegistry {
-        entries: Arc<Mutex<HashMap<u64, EnvReloadEntry>>>,
-        next_id: Arc<AtomicU64>,
-      }
-
-      impl EnvReloadRegistry {
-        pub fn new() -> Self {
-          Self { entries: Arc::new(Mutex::new(HashMap::new())), next_id: Arc::new(AtomicU64::new(1)) }
-        }
-
-        pub fn register(&self, ctx: Context, config: EnvConfig, reader_dir: PathBuf, process_env: BTreeMap<String, String>) -> u64 {
-          self.register_arc(ctx, config, reader_dir, Arc::new(process_env))
-        }
-
-        pub(super) fn register_arc(&self, ctx: Context, config: EnvConfig, reader_dir: PathBuf, process_env: Arc<BTreeMap<String, String>>) -> u64 {
-          let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-          lock(&self.entries).insert(id, EnvReloadEntry { ctx, config, reader_dir, process_env });
-          id
-        }
-
-        pub fn unregister(&self, id: u64) {
-          lock(&self.entries).remove(&id);
-        }
-
-        /// Reloads all active `@cordisjs/env` fibers, atomically replacing each fiber's `std:env` registration.
-        pub async fn reload_all(&self) {
-          let dead = |c: &Context| matches!(c.fiber().state(), FiberState::Disposed | FiberState::Unloading | FiberState::Failed);
-          let snapshot: Vec<_> = {
-            let mut entries = lock(&self.entries);
-            entries.retain(|_, e| !dead(&e.ctx));
-            entries.iter().map(|(&id, e)| (id, e.ctx.clone(), e.config.clone(), e.reader_dir.clone(), Arc::clone(&e.process_env))).collect()
-          };
-          for (id, ctx, config, reader_dir, process_env) in snapshot {
-            if dead(&ctx) {
-              self.unregister(id);
-            } else if let Ok(Ok(loaded)) = tokio::task::spawn_blocking(move || load_env_with_config(&FsFileReader::new(reader_dir), &process_env, &config)).await
-              && lock(&self.entries).contains_key(&id)
-            {
-              let _ = ctx.set_named("std:env", Arc::new(loaded));
-            }
-          }
+      async fn cleanup_async(mut self) {
+        if let Some(dir) = self.0.take() {
+          let _ = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_dir_all(&dir);
+          })
+          .await;
         }
       }
+    }
 
-      #[cfg(feature = "template")]
-      pub use crate::runtime::decl_support::template_registry::TemplateServiceRegistry;
-
-      fn ce(ctx: &str, e: impl std::fmt::Display) -> CoreError {
-        CoreError::custom(format!("{ctx}: {e}"))
-      }
-      fn pn<T: Send + Sync + 'static>(ctx: &Context, k: &str, v: T) -> Result<(), CoreError> {
-        ctx.provide_named(k, Arc::new(v)).map(|_| ())
-      }
-      fn decode_cv<T: Default + serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, String> {
-        if matches!(v, ConfigValue::Null) { Ok(T::default()) } else { crate::runtime::config::extract_config::<T>(v).map_err(|e| e.to_string()) }
-      }
-
-      #[cfg(feature = "server")]
-      pub(in crate::runtime) fn parse_server_config_value(v: &ConfigValue) -> Result<cordis_server::ServerConfig, String> {
-        decode_cv(v)
-      }
-      #[cfg(feature = "http")]
-      pub(in crate::runtime) fn parse_http_config_value(v: &ConfigValue) -> Result<HttpConfig, String> {
-        decode_cv(v)
-      }
-      pub fn parse_env_config_value(v: &ConfigValue) -> Result<EnvConfig, String> {
-        decode_cv(v)
-      }
-      #[cfg(feature = "template")]
-      pub fn parse_template_config_value(v: &ConfigValue) -> Result<cordis_template::TemplateConfig, String> {
-        #[derive(Default, Deserialize)]
-        #[serde(default, deny_unknown_fields)]
-        struct Dto {
-          max_fuel: Option<u64>,
-          max_depth: Option<usize>,
-          max_loop_iterations: Option<usize>,
-          max_allocations: Option<usize>,
-          max_artifacts: Option<usize>,
-          max_source_bytes: Option<usize>,
-          max_scoped_per_shard: Option<usize>,
-        }
-        fn pos<T: PartialEq + From<u8>>(name: &str, val: Option<T>, default: T) -> Result<T, String> {
-          match val {
-            Some(v) if v == T::from(0) => Err(format!("`{name}` must be >= 1")),
-            Some(v) => Ok(v),
-            None => Ok(default),
-          }
-        }
-        let d: Dto = decode_cv(v)?;
-        let mut cfg = cordis_template::TemplateConfig::default();
-        let l = &mut cfg.limits;
-        l.max_fuel = pos("max_fuel", d.max_fuel, l.max_fuel)?;
-        l.max_depth = pos("max_depth", d.max_depth, l.max_depth)?;
-        l.max_loop_iterations = pos("max_loop_iterations", d.max_loop_iterations, l.max_loop_iterations)?;
-        l.max_allocations = pos("max_allocations", d.max_allocations, l.max_allocations)?;
-        cfg.max_artifacts = pos("max_artifacts", d.max_artifacts, cfg.max_artifacts)?;
-        cfg.max_source_bytes = pos("max_source_bytes", d.max_source_bytes, cfg.max_source_bytes)?;
-        cfg.max_scoped_per_shard = pos("max_scoped_per_shard", d.max_scoped_per_shard, cfg.max_scoped_per_shard)?;
-        Ok(cfg)
-      }
-
-      pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<(), String> {
-        if let Some(cap) = crate::runtime::config::builtin_service_feature(name)
-          && !cap.enabled
-        {
-          return Err(format!("feature_disabled: built-in service `{name}` is not enabled in this build; rebuild with `--features {}` or `--features full-services`", cap.feature));
-        }
-        match name {
-          "@cordisjs/env" => parse_env_config_value(cfg).map(|_| ()),
-          #[cfg(feature = "server")]
-          "@cordisjs/server" => parse_server_config_value(cfg).map(|_| ()),
-          #[cfg(feature = "http")]
-          "@cordisjs/http" => parse_http_config_value(cfg).map(|_| ()),
-          #[cfg(feature = "template")]
-          "@cordisjs/template" => parse_template_config_value(cfg).map(|_| ()),
-          _ => Ok(()),
+    impl Drop for SocketDirGuard {
+      fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+          let _ = std::fs::remove_dir_all(&dir);
         }
       }
+    }
 
-      #[cfg(feature = "http")]
-      pub use cordis_package_wasm::bridges::LateBindingHttpBridge;
-
-      pub struct RegisteredWasmBridges {
-        pub live_env: LiveEnvMap,
-        pub route_registry: wasm_bridges::ServerRouteRegistry,
-        #[cfg(feature = "http")]
-        pub http_bridge: LateBindingHttpBridge,
-      }
-      impl RegisteredWasmBridges {
-        pub fn dispose(&self) {
-          #[cfg(feature = "server")]
-          self.route_registry.detach_http_bridge();
-          #[cfg(feature = "http")]
-          self.http_bridge.clear_all();
+    pub fn create_private_socket_dir() -> std::io::Result<PathBuf> {
+      const MAX_ATTEMPTS: usize = 16;
+      let base = std::env::temp_dir();
+      let pid = std::process::id();
+      for _ in 0..MAX_ATTEMPTS {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).map_err(|e| std::io::Error::other(format!("getrandom failed: {e}")))?;
+        let hex = cordis_integrity::codec::encode_hex_lower(&rnd);
+        let dir = base.join(format!("cordis-ipc-{pid}-{hex}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(&dir) {
+          Ok(()) => return Ok(dir),
+          Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+          Err(e) => return Err(e),
         }
       }
+      Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "failed to create unique private socket directory"))
+    }
 
-      pub(super) fn emit_log(logger: &Logger, target: &str, level: u8, message: String, fields: Vec<(String, String)>) {
-        let mut ch = if fields.is_empty() { logger.clone() } else { logger.child(fields.into_iter().map(|(k, v)| (k, LogValue::String(v)))) };
-        let t = target.trim();
-        if !t.is_empty() {
-          ch.name = t.to_owned();
-        }
-        let args = vec![message.into()];
-        match level {
-          0 => ch.error(args),
-          1 => ch.warn(args),
-          2 => ch.info(args),
-          3 => ch.debug(args),
-          _ => ch.trace(args),
-        }
-      }
+    pub fn bind_unix_listener(socket_path: &Path) -> std::io::Result<UnixListener> {
+      let _ = std::fs::remove_file(socket_path);
+      let listener = UnixListener::bind(socket_path)?;
+      #[cfg(unix)]
+      std::fs::set_permissions(socket_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+      Ok(listener)
+    }
 
-      fn sync_disposer<R>(f: impl FnOnce() -> R + Send + 'static) -> Result<EffectOutput, CoreError> {
-        Ok(EffectOutput::sync(move || {
-          let _ = f();
-          Ok(())
-        }))
-      }
-
-      pub(in crate::runtime) fn register_wasm_rpc_bridges(
-        ctx: &Context, logger: &Logger, env_allow: &[String], initial_env: Option<Arc<BTreeMap<String, String>>>, allow_loopback_http: bool,
-      ) -> Result<RegisteredWasmBridges, CoreError> {
-        let allow: HashSet<String> = env_allow.iter().map(|k| k.trim()).filter(|k| !k.is_empty()).map(ToOwned::to_owned).collect();
-        let var_allow = allow.clone();
-        let live_env: LiveEnvMap = Arc::new(RwLock::new(initial_env.unwrap_or_else(|| Arc::new(std::env::vars().collect()))));
-        let (kv, ev, route_registry) = (wasm_bridges::KvStore::new(), Arc::clone(&live_env), wasm_bridges::ServerRouteRegistry::new());
-        let variables = wasm_bridges::VariablesStore::new().with_provider(move |_, k| var_allow.contains(k).then(|| read(&ev).get(k).cloned()).flatten());
-
-        let lt = logger.clone();
-        pn(
-          ctx,
-          cordis_package_wasm::wire::services::SERVICE_LOGGER,
-          wasm_bridges::logger_rpc_service_with_sink(move |e| {
-            use cordis_package_wasm::wire::services::logger::LogLevel::*;
-            let lvl = match e.level {
-              Error => 0,
-              Warn => 1,
-              Info => 2,
-              Debug => 3,
-              Trace => 4,
-            };
-            emit_log(&lt, &e.target, lvl, e.message, e.fields);
-          }),
-        )?;
-        let er = Arc::clone(&live_env);
-        let env_svc = wasm_bridges::env_rpc_service_with_keys(allow, move |k| read(&er).get(k).cloned());
-        pn(ctx, cordis_package_wasm::wire::services::SERVICE_ENV, env_svc)?;
-        pn(ctx, cordis_package_wasm::wire::services::SERVICE_KV, wasm_bridges::kv_rpc_service(kv))?;
-        pn(ctx, cordis_package_wasm::wire::services::SERVICE_VARIABLES, wasm_bridges::variables_rpc_service(variables))?;
-        #[cfg(feature = "server")]
-        pn(ctx, cordis_package_wasm::wire::services::SERVICE_SERVER, wasm_bridges::server_rpc_service(route_registry.clone()))?;
-        #[cfg(feature = "timer")]
-        pn(ctx, cordis_package_wasm::wire::services::SERVICE_TIMER, wasm_bridges::timer_rpc_service(ctx.clone()))?;
-        #[cfg(feature = "http")]
-        let http_bridge = {
-          let bridge = LateBindingHttpBridge::new();
-          if let Ok(fb) = Http::register(ctx, HttpConfig::default()) {
-            let pol = wasm_bridges::WasmHttpPolicy::default().with_allow_loopback(allow_loopback_http);
-            bridge.set_fallback(Arc::new(wasm_bridges::http_client_rpc_service_with_policy(Arc::new(fb), pol)));
-          }
-          pn(ctx, cordis_package_wasm::wire::services::SERVICE_HTTP, bridge.as_rpc_service())?;
-          bridge
-        };
-        #[cfg(not(feature = "http"))]
-        let _ = allow_loopback_http;
-
-        Ok(RegisteredWasmBridges {
-          live_env,
-          route_registry,
-          #[cfg(feature = "http")]
-          http_bridge,
+    fn exit_status_signal(status: &std::process::ExitStatus) -> Option<SignalKind> {
+      #[cfg(unix)]
+      {
+        use SignalKind::*;
+        use std::os::unix::process::ExitStatusExt;
+        status.signal().and_then(|n| match n {
+          1 => Some(SigHup),
+          2 => Some(SigInt),
+          4 => Some(SigIll),
+          6 => Some(SigAbrt),
+          8 => Some(SigFpe),
+          9 => Some(SigKill),
+          11 => Some(SigSegv),
+          15 => Some(SigTerm),
+          #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+          10 => Some(SigBus),
+          #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
+          7 => Some(SigBus),
+          #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+          17 => Some(SigStop),
+          #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
+          19 => Some(SigStop),
+          _ => None,
         })
       }
-
-      fn reg_sync<F>(map: &ComponentMap, name: &'static str, f: F)
-      where
-        F: Fn(Context, Arc<ConfigValue>) -> Result<EffectOutput, CoreError> + Send + Sync + 'static,
+      #[cfg(not(unix))]
       {
-        map.register(name, Component::with_config::<ConfigValue, _>(f).with_name(name));
+        let _ = status;
+        None
       }
+    }
+
+    const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+    const DEFAULT_IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    priv_structs! {
+      pub struct Supervisor { config: WorkerConfig, launch_spec: WorkerLaunchSpec, max_frame_size: usize, startup_timeout: Duration, ipc_write_timeout: Duration }
+    }
+    impl Supervisor {
+      pub fn new(config: WorkerConfig, launch_spec: WorkerLaunchSpec) -> Self {
+        Self { config, launch_spec, max_frame_size: DEFAULT_MAX_FRAME_SIZE, startup_timeout: DEFAULT_STARTUP_TIMEOUT, ipc_write_timeout: DEFAULT_IPC_WRITE_TIMEOUT }
+      }
+      pub fn with_startup_timeout(mut self, timeout: Duration) -> Self {
+        self.startup_timeout = timeout.max(Duration::from_millis(1));
+        self
+      }
+      pub fn with_ipc_write_timeout(mut self, timeout: Duration) -> Self {
+        self.ipc_write_timeout = timeout.max(Duration::from_millis(1));
+        self
+      }
+      async fn write_ipc(&self, stream: &mut tokio::net::UnixStream, msg: &IpcMessage) -> Result<(), IpcError> {
+        tokio::time::timeout(self.ipc_write_timeout, write_frame(stream, msg, self.max_frame_size))
+          .await
+          .map_err(|_| IpcError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC write timed out")))?
+      }
+
+      pub async fn run(self) -> Result<SupervisorOutcome, IpcError> {
+        let mut signals = ShutdownSignals::new()?;
+        let (sock_dir, expected_uid) = tokio::task::spawn_blocking(|| -> std::io::Result<(PathBuf, u32)> {
+          let dir = create_private_socket_dir()?;
+          #[cfg(unix)]
+          let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir)?);
+          #[cfg(not(unix))]
+          let uid = 0u32;
+          Ok((dir, uid))
+        })
+        .await
+        .map_err(|e| IpcError::Io(std::io::Error::other(format!("socket dir task failed: {e}"))))??;
+        let sock_dir_guard = SocketDirGuard(Some(sock_dir));
+        #[cfg(not(unix))]
+        let _ = expected_uid;
+        let sock_path = sock_dir_guard.path().join("worker.sock");
+        let mut policy = SupervisorPolicy::new(self.config.daemon.clone());
+        let mut shared = SharedState { start_time_ms: now_epoch_ms(), entries: Default::default() };
+        let mut restarts = 0usize;
+        let outcome = loop {
+          let rm_path = sock_path.clone();
+          let _ = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_file(&rm_path);
+          })
+          .await;
+          let listener = UnixListener::bind(&sock_path)?;
+          #[cfg(unix)]
+          {
+            let perm_path = sock_path.clone();
+            tokio::task::spawn_blocking(move || std::fs::set_permissions(&perm_path, std::os::unix::fs::PermissionsExt::from_mode(0o600)))
+              .await
+              .map_err(|e| IpcError::Io(std::io::Error::other(format!("socket chmod task failed: {e}"))))??;
+          }
+          let mut cmd = Command::new(&self.launch_spec.program);
+          cmd.args(&self.launch_spec.pre_args).arg(WORKER_IPC_FLAG).arg(&sock_path).stdin(Stdio::null());
+          for (k, v) in &self.launch_spec.extra_env {
+            if crate::cli::env::loader::is_dangerous_env_key(k) {
+              eprintln!("cordis warning: supervisor skipping dangerous env key `{k}`");
+            } else {
+              cmd.env(k, v);
+            }
+          }
+          let mut child = cmd.spawn()?;
+          let (mut started, mut started_at, mut exiting) = (false, None::<Instant>, false);
+          let mut exit_timeout_ms = self.config.daemon.exit_timeout_ms;
+          let initial_hb = self.config.daemon.heartbeat_timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis);
+          let initial_deadline = tokio::time::Instant::now() + initial_hb.map_or(self.startup_timeout, |hb| hb.min(self.startup_timeout));
+          let (mut heartbeat_timeout, mut heartbeat_deadline, mut heartbeat_timed_out) = (initial_hb, Some(initial_deadline), false);
+          let (mut startup_signal, mut ipc_error) = (None::<SignalKind>, false);
+
+          let accepted = tokio::select! {
+            res = listener.accept() => Some(res?),
+            _ = tokio::time::sleep(self.startup_timeout) => {
+              eprintln!("cordis supervisor ipc error: worker did not connect within {}ms", self.startup_timeout.as_millis());
+              ipc_error = true;
+              let _ = child.start_kill();
+              None
+            }
+            _ = child.wait() => None,
+            sig = signals.recv() => { (exiting, startup_signal) = (true, Some(sig)); let _ = child.start_kill(); None }
+          };
+          drop(listener);
+          if let Some((mut stream, _)) = accepted {
+            #[cfg(unix)]
+            let peer_ok = match stream.peer_cred() {
+              Ok(cred) => {
+                let expected_pid = child.id().map(|id| id as _);
+                if cred.uid() != expected_uid {
+                  eprintln!("cordis supervisor ipc error: rejecting worker connection from unexpected uid {} (expected {expected_uid})", cred.uid());
+                  false
+                } else if expected_pid.is_none() || cred.pid() != expected_pid {
+                  eprintln!("cordis supervisor ipc error: rejecting worker connection from unexpected pid {:?} (expected {expected_pid:?})", cred.pid());
+                  false
+                } else {
+                  true
+                }
+              }
+              Err(err) => {
+                eprintln!("cordis supervisor ipc error: failed to inspect peer credentials: {err}");
+                false
+              }
+            };
+            #[cfg(not(unix))]
+            let peer_ok = true;
+            if !peer_ok {
+              ipc_error = true;
+              let _ = child.start_kill();
+            } else if let Err(err) = self.write_ipc(&mut stream, &IpcMessage::ConfigBootstrap(ConfigBootstrap { config: self.config.clone(), shared: shared.clone() })).await {
+              eprintln!("cordis supervisor ipc error: {err}");
+              ipc_error = true;
+              let _ = child.start_kill();
+            } else {
+              loop {
+                tokio::select! {
+                  frame = read_frame(&mut stream, self.max_frame_size) => match frame {
+                    Ok(Some(IpcMessage::Start(s))) => {
+                      (started, started_at, exit_timeout_ms) = (true, Some(Instant::now()), s.daemon.exit_timeout_ms);
+                      heartbeat_timeout = s.daemon.heartbeat_timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis);
+                      heartbeat_deadline = heartbeat_timeout.map(|d| tokio::time::Instant::now() + d);
+                      policy.set_config(s.daemon);
+                    }
+                    Ok(Some(IpcMessage::Shared(st))) => shared = st,
+                    Ok(Some(IpcMessage::Heartbeat(_))) => if let Some(d) = heartbeat_timeout { heartbeat_deadline = Some(tokio::time::Instant::now() + d); },
+                    Ok(Some(IpcMessage::Exit(_))) => { exiting = true; break; }
+                    Ok(Some(IpcMessage::ConfigBootstrap(_)) | None) => break,
+                    Err(err) => { eprintln!("cordis supervisor ipc error: {err}"); ipc_error = true; break; }
+                  },
+                  _ = async { match heartbeat_deadline { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending::<()>().await } } => {
+                    heartbeat_timed_out = true;
+                    let _ = child.start_kill();
+                    break;
+                  }
+                  sig = signals.recv() => {
+                    exiting = true;
+                    let _ = self.write_ipc(&mut stream, &IpcMessage::Exit(ExitPayload { signal: Some(sig), reason: None })).await;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          let mut ipc_killed = false;
+          let reap_timeout = if exiting && exit_timeout_ms > 0 {
+            Some((Duration::from_millis(exit_timeout_ms), false))
+          } else if ipc_error {
+            Some((Duration::from_millis(250), true))
+          } else {
+            None
+          };
+          let status = match reap_timeout {
+            Some((dur, mark_ipc)) => match tokio::time::timeout(dur, child.wait()).await {
+              Ok(res) => res?,
+              Err(_) => {
+                ipc_killed |= mark_ipc;
+                let _ = child.start_kill();
+                child.wait().await?
+              }
+            },
+            None => child.wait().await?,
+          };
+          if let Some(sig) = startup_signal {
+            break SupervisorOutcome { exit_code: sig.exit_code(), restarts, stop_reason: format!("supervisor received {sig} during startup") };
+          }
+          let code = if ipc_error && status.code() == Some(0) { Some(1) } else { status.code() };
+          let exit_status = WorkerExitStatus {
+            code,
+            signal: exit_status_signal(&status),
+            started,
+            uptime_ms: started_at.map(|t| t.elapsed().as_millis() as u64),
+            exiting,
+            heartbeat_timed_out: heartbeat_timed_out || ipc_killed,
+          };
+          match policy.evaluate_exit(exit_status, now_epoch_ms()) {
+            ExitDecision::Stop { exit_code, reason } => break SupervisorOutcome { exit_code, restarts, stop_reason: reason },
+            ExitDecision::RestartImmediate => restarts += 1,
+            ExitDecision::RestartAfter { delay_ms } => {
+              restarts += 1;
+              eprintln!("cordis supervisor: restarting worker in {delay_ms}ms (attempt {restarts})");
+              tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                sig = signals.recv() => break SupervisorOutcome { exit_code: sig.exit_code(), restarts, stop_reason: format!("supervisor received {sig} during restart backoff") },
+              }
+            }
+          }
+        };
+        sock_dir_guard.cleanup_async().await;
+        Ok(outcome)
+      }
+    }
+  }
+
+  pub use crate::runtime::decl_support::debouncer;
+
+  #[cfg(feature = "builder")]
+  pub use debouncer::WatchDebouncer;
+
+  pub mod builtin_registry {
+    //! Native built-in `@cordisjs/*` service registry, unified `serde::Deserialize` config
+    //! decoding over `cordis_spec::ConfigValue` (`snake_case` + `camelCase`), and WASM RPC bridges.
+
+    use crate::cli::env::{EnvConfig, FsFileReader, load_env_with_config};
+    use crate::runtime::include::ComponentMap;
+    use crate::wasm_bridges;
+    use cordis_core::lock::{lock, read};
+    use cordis_core::{Component, Context, CoreError, EffectOutput, FiberState};
+    use cordis_fs::Fs;
+    #[cfg(feature = "http")]
+    use cordis_http::{Http, HttpConfig};
+    use cordis_logger::{LogValue, Logger};
+    use cordis_package_wasm as wasm;
+    use cordis_spec::ConfigValue;
+    #[cfg(feature = "template")]
+    use serde::Deserialize;
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    #[cfg(feature = "server")]
+    use std::future::Future;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, RwLock};
+
+    #[cfg(feature = "server")]
+    pub const WASM_HTTP_BRIDGE_SERVICE: &str = "std:wasm-http-bridge";
+    #[cfg(feature = "ssr")]
+    pub const SSR_BRIDGE_SERVICE: &str = "std:ssr-bridge";
+    pub type LiveEnvMap = Arc<RwLock<Arc<BTreeMap<String, String>>>>;
+
+    struct EnvReloadEntry {
+      ctx: Context,
+      config: EnvConfig,
+      reader_dir: PathBuf,
+      process_env: Arc<BTreeMap<String, String>>,
+    }
+
+    /// Tracks active `@cordisjs/env` fibers so watch-mode `.env` hot reloads can refresh `std:env`.
+    #[derive(Clone, Default)]
+    pub struct EnvReloadRegistry {
+      entries: Arc<Mutex<HashMap<u64, EnvReloadEntry>>>,
+      next_id: Arc<AtomicU64>,
+    }
+
+    impl EnvReloadRegistry {
+      pub fn new() -> Self {
+        Self { entries: Arc::new(Mutex::new(HashMap::new())), next_id: Arc::new(AtomicU64::new(1)) }
+      }
+
+      pub fn register(&self, ctx: Context, config: EnvConfig, reader_dir: PathBuf, process_env: BTreeMap<String, String>) -> u64 {
+        self.register_arc(ctx, config, reader_dir, Arc::new(process_env))
+      }
+
+      pub(super) fn register_arc(&self, ctx: Context, config: EnvConfig, reader_dir: PathBuf, process_env: Arc<BTreeMap<String, String>>) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        lock(&self.entries).insert(id, EnvReloadEntry { ctx, config, reader_dir, process_env });
+        id
+      }
+
+      pub fn unregister(&self, id: u64) {
+        lock(&self.entries).remove(&id);
+      }
+
+      /// Reloads all active `@cordisjs/env` fibers, atomically replacing each fiber's `std:env` registration.
+      pub async fn reload_all(&self) {
+        let dead = |c: &Context| matches!(c.fiber().state(), FiberState::Disposed | FiberState::Unloading | FiberState::Failed);
+        let snapshot: Vec<_> = {
+          let mut entries = lock(&self.entries);
+          entries.retain(|_, e| !dead(&e.ctx));
+          entries.iter().map(|(&id, e)| (id, e.ctx.clone(), e.config.clone(), e.reader_dir.clone(), Arc::clone(&e.process_env))).collect()
+        };
+        for (id, ctx, config, reader_dir, process_env) in snapshot {
+          if dead(&ctx) {
+            self.unregister(id);
+          } else if let Ok(Ok(loaded)) = tokio::task::spawn_blocking(move || load_env_with_config(&FsFileReader::new(reader_dir), &process_env, &config)).await
+            && lock(&self.entries).contains_key(&id)
+          {
+            let _ = ctx.set_named("std:env", Arc::new(loaded));
+          }
+        }
+      }
+    }
+
+    #[cfg(feature = "template")]
+    pub use crate::runtime::decl_support::template_registry::TemplateServiceRegistry;
+
+    fn ce(ctx: &str, e: impl std::fmt::Display) -> CoreError {
+      CoreError::custom(format!("{ctx}: {e}"))
+    }
+    fn pn<T: Send + Sync + 'static>(ctx: &Context, k: &str, v: T) -> Result<(), CoreError> {
+      ctx.provide_named(k, Arc::new(v)).map(|_| ())
+    }
+    fn decode_cv<T: Default + serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, String> {
+      if matches!(v, ConfigValue::Null) { Ok(T::default()) } else { crate::runtime::config::extract_config::<T>(v).map_err(|e| e.to_string()) }
+    }
+
+    pub fn parse_env_config_value(v: &ConfigValue) -> Result<EnvConfig, String> {
+      decode_cv(v)
+    }
+    #[cfg(feature = "template")]
+    pub fn parse_template_config_value(v: &ConfigValue) -> Result<cordis_template::TemplateConfig, String> {
+      #[derive(Default, Deserialize)]
+      #[serde(default, deny_unknown_fields)]
+      struct Dto {
+        max_fuel: Option<u64>,
+        max_depth: Option<usize>,
+        max_loop_iterations: Option<usize>,
+        max_allocations: Option<usize>,
+        max_artifacts: Option<usize>,
+        max_source_bytes: Option<usize>,
+        max_scoped_per_shard: Option<usize>,
+      }
+      fn pos<T: PartialEq + From<u8>>(name: &str, val: Option<T>, default: T) -> Result<T, String> {
+        match val {
+          Some(v) if v == T::from(0) => Err(format!("`{name}` must be >= 1")),
+          Some(v) => Ok(v),
+          None => Ok(default),
+        }
+      }
+      let d: Dto = decode_cv(v)?;
+      let mut cfg = cordis_template::TemplateConfig::default();
+      let l = &mut cfg.limits;
+      l.max_fuel = pos("max_fuel", d.max_fuel, l.max_fuel)?;
+      l.max_depth = pos("max_depth", d.max_depth, l.max_depth)?;
+      l.max_loop_iterations = pos("max_loop_iterations", d.max_loop_iterations, l.max_loop_iterations)?;
+      l.max_allocations = pos("max_allocations", d.max_allocations, l.max_allocations)?;
+      cfg.max_artifacts = pos("max_artifacts", d.max_artifacts, cfg.max_artifacts)?;
+      cfg.max_source_bytes = pos("max_source_bytes", d.max_source_bytes, cfg.max_source_bytes)?;
+      cfg.max_scoped_per_shard = pos("max_scoped_per_shard", d.max_scoped_per_shard, cfg.max_scoped_per_shard)?;
+      Ok(cfg)
+    }
+
+    pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<(), String> {
+      if let Some(cap) = crate::runtime::config::builtin_service_feature(name)
+        && !cap.enabled
+      {
+        return Err(format!("feature_disabled: built-in service `{name}` is not enabled in this build; rebuild with `--features {}` or `--features full-services`", cap.feature));
+      }
+      match name {
+        "@cordisjs/env" => decode_cv::<EnvConfig>(cfg).map(|_| ()),
+        #[cfg(feature = "server")]
+        "@cordisjs/server" => decode_cv::<cordis_server::ServerConfig>(cfg).map(|_| ()),
+        #[cfg(feature = "http")]
+        "@cordisjs/http" => decode_cv::<HttpConfig>(cfg).map(|_| ()),
+        #[cfg(feature = "template")]
+        "@cordisjs/template" => parse_template_config_value(cfg).map(|_| ()),
+        _ => Ok(()),
+      }
+    }
+
+    #[cfg(feature = "http")]
+    pub use cordis_package_wasm::bridges::LateBindingHttpBridge;
+
+    pub struct RegisteredWasmBridges {
+      pub live_env: LiveEnvMap,
+      pub route_registry: wasm_bridges::ServerRouteRegistry,
+      #[cfg(feature = "http")]
+      pub http_bridge: LateBindingHttpBridge,
+    }
+    impl RegisteredWasmBridges {
+      pub fn dispose(&self) {
+        #[cfg(feature = "server")]
+        self.route_registry.detach_http_bridge();
+        #[cfg(feature = "http")]
+        self.http_bridge.clear_all();
+      }
+    }
+
+    pub(super) fn emit_log(logger: &Logger, target: &str, level: u8, message: String, fields: Vec<(String, String)>) {
+      let mut ch = if fields.is_empty() { logger.clone() } else { logger.child(fields.into_iter().map(|(k, v)| (k, LogValue::String(v)))) };
+      let t = target.trim();
+      if !t.is_empty() {
+        ch.name = t.to_owned();
+      }
+      let args = vec![message.into()];
+      match level {
+        0 => ch.error(args),
+        1 => ch.warn(args),
+        2 => ch.info(args),
+        3 => ch.debug(args),
+        _ => ch.trace(args),
+      }
+    }
+
+    fn sync_disposer<R>(f: impl FnOnce() -> R + Send + 'static) -> Result<EffectOutput, CoreError> {
+      Ok(EffectOutput::sync(move || {
+        let _ = f();
+        Ok(())
+      }))
+    }
+
+    pub(crate) fn register_wasm_rpc_bridges(
+      ctx: &Context, logger: &Logger, env_allow: &[String], initial_env: Option<Arc<BTreeMap<String, String>>>, allow_loopback_http: bool,
+    ) -> Result<RegisteredWasmBridges, CoreError> {
+      let allow: HashSet<String> = env_allow.iter().map(|k| k.trim()).filter(|k| !k.is_empty()).map(ToOwned::to_owned).collect();
+      let var_allow = allow.clone();
+      let live_env: LiveEnvMap = Arc::new(RwLock::new(initial_env.unwrap_or_else(|| Arc::new(std::env::vars().collect()))));
+      let (kv, ev, route_registry) = (wasm_bridges::KvStore::new(), Arc::clone(&live_env), wasm_bridges::ServerRouteRegistry::new());
+      let variables = wasm_bridges::VariablesStore::new().with_provider(move |_, k| var_allow.contains(k).then(|| read(&ev).get(k).cloned()).flatten());
+
+      let lt = logger.clone();
+      pn(
+        ctx,
+        cordis_package_wasm::wire::services::SERVICE_LOGGER,
+        wasm_bridges::logger_rpc_service_with_sink(move |e| {
+          use cordis_package_wasm::wire::services::logger::LogLevel::*;
+          let lvl = match e.level {
+            Error => 0,
+            Warn => 1,
+            Info => 2,
+            Debug => 3,
+            Trace => 4,
+          };
+          emit_log(&lt, &e.target, lvl, e.message, e.fields);
+        }),
+      )?;
+      let er = Arc::clone(&live_env);
+      let env_svc = wasm_bridges::env_rpc_service_with_keys(allow, move |k| read(&er).get(k).cloned());
+      pn(ctx, cordis_package_wasm::wire::services::SERVICE_ENV, env_svc)?;
+      pn(ctx, cordis_package_wasm::wire::services::SERVICE_KV, wasm_bridges::kv_rpc_service(kv))?;
+      pn(ctx, cordis_package_wasm::wire::services::SERVICE_VARIABLES, wasm_bridges::variables_rpc_service(variables))?;
+      #[cfg(feature = "server")]
+      pn(ctx, cordis_package_wasm::wire::services::SERVICE_SERVER, wasm_bridges::server_rpc_service(route_registry.clone()))?;
+      #[cfg(feature = "timer")]
+      pn(ctx, cordis_package_wasm::wire::services::SERVICE_TIMER, wasm_bridges::timer_rpc_service(ctx.clone()))?;
+      #[cfg(feature = "http")]
+      let http_bridge = {
+        let bridge = LateBindingHttpBridge::new();
+        if let Ok(fb) = Http::register(ctx, HttpConfig::default()) {
+          let pol = wasm_bridges::WasmHttpPolicy::default().with_allow_loopback(allow_loopback_http);
+          bridge.set_fallback(Arc::new(wasm_bridges::http_client_rpc_service_with_policy(Arc::new(fb), pol)));
+        }
+        pn(ctx, cordis_package_wasm::wire::services::SERVICE_HTTP, bridge.as_rpc_service())?;
+        bridge
+      };
+      #[cfg(not(feature = "http"))]
+      let _ = allow_loopback_http;
+
+      Ok(RegisteredWasmBridges {
+        live_env,
+        route_registry,
+        #[cfg(feature = "http")]
+        http_bridge,
+      })
+    }
+
+    fn reg_sync<F>(map: &ComponentMap, name: &'static str, f: F)
+    where
+      F: Fn(Context, Arc<ConfigValue>) -> Result<EffectOutput, CoreError> + Send + Sync + 'static,
+    {
+      map.register(name, Component::with_config::<ConfigValue, _>(f).with_name(name));
+    }
+
+    #[cfg(feature = "server")]
+    fn reg_async<F, Fut>(map: &ComponentMap, name: &'static str, f: F)
+    where
+      F: Fn(Context, Arc<ConfigValue>) -> Fut + Send + Sync + 'static,
+      Fut: Future<Output = Result<EffectOutput, CoreError>> + Send + 'static,
+    {
+      let f = Arc::new(f);
+      map.register(
+        name,
+        Component::from_executor(Arc::new(move |ctx, raw| {
+          let f = Arc::clone(&f);
+          Box::pin(async move {
+            let d = raw.downcast::<ConfigValue>().map_err(|_| CoreError::custom(format!("{name} config mismatch")))?;
+            f(ctx, d).await
+          })
+        }))
+        .with_name(name),
+      );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_builtin_components_with_wasm_loader(
+      map: &ComponentMap, fs: Fs, logger: Logger, base_dir: Option<PathBuf>, env_map: Option<Arc<BTreeMap<String, String>>>, route_registry: wasm_bridges::ServerRouteRegistry,
+      allow_loopback_http: bool, wasm_loader: Option<wasm::WasmPluginLoader>, env_reload: Option<EnvReloadRegistry>, #[cfg(feature = "template")] template_registry: Option<TemplateServiceRegistry>,
+      #[cfg(feature = "http")] http_bridge: Option<LateBindingHttpBridge>,
+    ) {
+      let (bd, em) = (base_dir.clone(), env_map.clone());
+      reg_sync(map, "@cordisjs/env", move |ctx, decl| {
+        let cfg = parse_env_config_value(&decl).map_err(|e| ce("@cordisjs/env config", e))?;
+        let reader_dir = bd.clone().unwrap_or_else(|| PathBuf::from("."));
+        let reader = FsFileReader::new(reader_dir.clone());
+        let penv = em.as_ref().map_or_else(|| Arc::new(std::env::vars().collect()), Arc::clone);
+        let loaded = load_env_with_config(&reader, &penv, &cfg).map_err(|e| ce("@cordisjs/env", e))?;
+        let _ = ctx.provide_named("std:env", Arc::new(loaded))?;
+        if let Some(ref reg) = env_reload {
+          let (id, reg_c) = (reg.register_arc(ctx.clone(), cfg, reader_dir, penv), reg.clone());
+          return sync_disposer(move || reg_c.unregister(id));
+        }
+        Ok(EffectOutput::None)
+      });
+      reg_sync(map, "@cordisjs/fs", move |ctx, _| {
+        ctx.provide(Arc::new(fs.clone()))?;
+        Ok(EffectOutput::None)
+      });
+      reg_sync(map, "@cordisjs/logger", move |ctx, _| {
+        pn(&ctx, "std:logger", logger.clone())?;
+        Ok(EffectOutput::None)
+      });
 
       #[cfg(feature = "server")]
-      fn reg_async<F, Fut>(map: &ComponentMap, name: &'static str, f: F)
-      where
-        F: Fn(Context, Arc<ConfigValue>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<EffectOutput, CoreError>> + Send + 'static,
       {
-        let f = Arc::new(f);
-        map.register(
-          name,
-          Component::from_executor(Arc::new(move |ctx, raw| {
-            let f = Arc::clone(&f);
-            Box::pin(async move {
-              let d = raw.downcast::<ConfigValue>().map_err(|_| CoreError::custom(format!("{name} config mismatch")))?;
-              f(ctx, d).await
-            })
-          }))
-          .with_name(name),
-        );
+        let rr = route_registry;
+        reg_async(map, "@cordisjs/server", move |ctx, decl| {
+          let rr = rr.clone();
+          async move {
+            let cfg: cordis_server::ServerConfig = decode_cv(&decl).map_err(|e| ce("@cordisjs/server config", e))?;
+            let srv = cordis_server::Server::start(&ctx, cfg).await.map_err(|e| ce("@cordisjs/server", e))?;
+            let br = Arc::new(wasm_bridges::WasmHttpBridge::new(srv));
+            ctx.provide_named(WASM_HTTP_BRIDGE_SERVICE, Arc::clone(&br))?;
+            let id = rr.attach_http_bridge((*br).clone()).map_err(|e| ce("@cordisjs/server attach", e))?;
+            sync_disposer(move || rr.detach_http_bridge_if(id))
+          }
+        });
       }
+      #[cfg(not(feature = "server"))]
+      let _ = route_registry;
 
-      #[allow(clippy::too_many_arguments)]
-      pub fn register_builtin_components_with_wasm_loader(
-        map: &ComponentMap, fs: Fs, logger: Logger, base_dir: Option<PathBuf>, env_map: Option<Arc<BTreeMap<String, String>>>, route_registry: wasm_bridges::ServerRouteRegistry,
-        allow_loopback_http: bool, wasm_loader: Option<wasm::WasmPluginLoader>, env_reload: Option<EnvReloadRegistry>, #[cfg(feature = "template")] template_registry: Option<TemplateServiceRegistry>,
-        #[cfg(feature = "http")] http_bridge: Option<LateBindingHttpBridge>,
-      ) {
-        let (bd, em) = (base_dir.clone(), env_map.clone());
-        reg_sync(map, "@cordisjs/env", move |ctx, decl| {
-          let cfg = parse_env_config_value(&decl).map_err(|e| ce("@cordisjs/env config", e))?;
-          let reader_dir = bd.clone().unwrap_or_else(|| PathBuf::from("."));
-          let reader = FsFileReader::new(reader_dir.clone());
-          let penv = em.as_ref().map_or_else(|| Arc::new(std::env::vars().collect()), Arc::clone);
-          let loaded = load_env_with_config(&reader, &penv, &cfg).map_err(|e| ce("@cordisjs/env", e))?;
-          let _ = ctx.provide_named("std:env", Arc::new(loaded))?;
-          if let Some(ref reg) = env_reload {
-            let (id, reg_c) = (reg.register_arc(ctx.clone(), cfg, reader_dir, penv), reg.clone());
+      #[cfg(feature = "http")]
+      reg_sync(map, "@cordisjs/http", move |ctx, decl| {
+        let cfg: HttpConfig = decode_cv(&decl).map_err(|e| ce("@cordisjs/http config", e))?;
+        let http = Http::register(&ctx, cfg)?;
+        if let Some(ref bridge) = http_bridge {
+          let pol = wasm_bridges::WasmHttpPolicy::default().with_allow_loopback(allow_loopback_http);
+          let rpc = Arc::new(wasm_bridges::http_client_rpc_service_with_policy(Arc::new(http), pol));
+          let (gid, b) = (bridge.set_active(rpc), bridge.clone());
+          return sync_disposer(move || b.clear_active_if(gid));
+        }
+        Ok(EffectOutput::None)
+      });
+      #[cfg(not(feature = "http"))]
+      let _ = allow_loopback_http;
+
+      #[cfg(feature = "timer")]
+      reg_sync(map, "@cordisjs/timer", |ctx, _| {
+        ctx.provide(Arc::new(cordis_timer::TimerService))?;
+        Ok(EffectOutput::None)
+      });
+
+      #[cfg(feature = "ssr")]
+      reg_sync(map, "@cordisjs/ssr", |ctx, _| {
+        let br = wasm_bridges::SsrBridge::new();
+        let mut head = cordis_ssr::RenderHead::new();
+        let hook_br = br.clone();
+        head.register_async_fn(move |info| {
+          let br = hook_br.clone();
+          let (path, title) = (info.path.clone(), info.title.clone());
+          async move { br.collect_head_elements(&path, &title).await.iter().map(|el| cordis_ssr::IntoHtml::into_html(wasm_bridges::ssr::SsrBridge::to_ssr_head_element(el))).collect() }
+        });
+        pn(&ctx, "std:ssr", head)?;
+        pn(&ctx, SSR_BRIDGE_SERVICE, br.clone())?;
+        pn(&ctx, cordis_package_wasm::wire::services::SERVICE_SSR, wasm_bridges::ssr_rpc_service(br))?;
+        Ok(EffectOutput::None)
+      });
+
+      #[cfg(all(feature = "template", feature = "hmr"))]
+      let hmr_tpl_reg = template_registry.clone();
+
+      #[cfg(feature = "template")]
+      {
+        let tpl_reg = template_registry;
+        reg_sync(map, "@cordisjs/template", move |ctx, decl| {
+          let cfg = parse_template_config_value(&decl).map_err(|e| ce("@cordisjs/template config", e))?;
+          let svc = Arc::new(cordis_template::TemplateService::with_config(cfg));
+          ctx.provide(Arc::clone(&svc))?;
+          if let Some(ref reg) = tpl_reg {
+            let (id, reg_c) = (reg.register(svc), reg.clone());
             return sync_disposer(move || reg_c.unregister(id));
           }
           Ok(EffectOutput::None)
         });
-        reg_sync(map, "@cordisjs/fs", move |ctx, _| {
-          ctx.provide(Arc::new(fs.clone()))?;
-          Ok(EffectOutput::None)
-        });
-        reg_sync(map, "@cordisjs/logger", move |ctx, _| {
-          pn(&ctx, "std:logger", logger.clone())?;
-          Ok(EffectOutput::None)
-        });
+      }
 
-        #[cfg(feature = "server")]
-        {
-          let rr = route_registry;
-          reg_async(map, "@cordisjs/server", move |ctx, decl| {
-            let rr = rr.clone();
-            async move {
-              let cfg = parse_server_config_value(&decl).map_err(|e| ce("@cordisjs/server config", e))?;
-              let srv = cordis_server::Server::start(&ctx, cfg).await.map_err(|e| ce("@cordisjs/server", e))?;
-              let br = Arc::new(wasm_bridges::WasmHttpBridge::new(srv));
-              ctx.provide_named(WASM_HTTP_BRIDGE_SERVICE, Arc::clone(&br))?;
-              let id = rr.attach_http_bridge((*br).clone()).map_err(|e| ce("@cordisjs/server attach", e))?;
-              sync_disposer(move || rr.detach_http_bridge_if(id))
-            }
-          });
-        }
-        #[cfg(not(feature = "server"))]
-        let _ = route_registry;
-
-        #[cfg(feature = "http")]
-        reg_sync(map, "@cordisjs/http", move |ctx, decl| {
-          let cfg = parse_http_config_value(&decl).map_err(|e| ce("@cordisjs/http config", e))?;
-          let http = Http::register(&ctx, cfg)?;
-          if let Some(ref bridge) = http_bridge {
-            let pol = wasm_bridges::WasmHttpPolicy::default().with_allow_loopback(allow_loopback_http);
-            let rpc = Arc::new(wasm_bridges::http_client_rpc_service_with_policy(Arc::new(http), pol));
-            let (gid, b) = (bridge.set_active(rpc), bridge.clone());
-            return sync_disposer(move || b.clear_active_if(gid));
+      #[cfg(feature = "hmr")]
+      {
+        let hmr_loader = wasm_loader;
+        reg_sync(map, "@cordisjs/hmr", move |ctx, _| {
+          let loader = hmr_loader.clone().ok_or_else(|| ce("@cordisjs/hmr", "WasmPluginLoader is required for @cordisjs/hmr"))?;
+          let hmr = crate::builder::hmr::WasmHmr::new(ctx.clone(), loader, crate::builder::hmr::HmrConfig::default());
+          #[cfg(feature = "template")]
+          if let Some(ref reg) = hmr_tpl_reg {
+            hmr.bind_template_registry(reg);
           }
-          Ok(EffectOutput::None)
+          let h = hmr.clone();
+          pn(&ctx, "std:hmr", hmr)?;
+          sync_disposer(move || h.dispose())
         });
-        #[cfg(not(feature = "http"))]
-        let _ = allow_loopback_http;
+      }
+      #[cfg(not(feature = "hmr"))]
+      let _ = wasm_loader;
+    }
+  }
 
-        #[cfg(feature = "timer")]
-        reg_sync(map, "@cordisjs/timer", |ctx, _| {
-          ctx.provide(Arc::new(cordis_timer::TimerService))?;
-          Ok(EffectOutput::None)
-        });
+  #[cfg(feature = "template")]
+  use self::builtin_registry::TemplateServiceRegistry;
+  use self::builtin_registry::{EnvReloadRegistry, LiveEnvMap, RegisteredWasmBridges, register_builtin_components_with_wasm_loader, register_wasm_rpc_bridges};
+  use self::debouncer::run_debounced_channel_loop;
+  use crate::cli::env::loader::{load_cli_env_for_config_with_process_env, resolve_cli_env_files};
+  use crate::runtime::config::{EnvLoadOptions, WorkerConfig};
+  use crate::runtime::decl_support::build_types::write_file_atomic;
+  use crate::runtime::decl_support::decl::{build_cli_wasm_inserts, collect_verified_sidecars, resolve_worker_wasm_capabilities, resolve_worker_wasm_profile};
+  use crate::runtime::diagnostics::load_trust_store_from_paths;
+  use crate::runtime::include::{ComponentMap, Include, IncludeConfig, PatchOptions};
+  use crate::runtime::worker::supervisor::ShutdownSignals;
+  use crate::runtime::worker::supervisor::ipc::async_io::{read_frame, write_frame};
+  use crate::runtime::worker::supervisor::ipc::{DEFAULT_MAX_FRAME_SIZE, ExitPayload, HeartbeatPayload, IpcError, IpcMessage, StartPayload};
+  use cordis_core::Context;
+  use cordis_fs::{
+    ConfineError, Fs, LocalFs, MountGuard, WatchFilter, WatchOptions, Watcher, canonicalize_under_canon_root, has_traversal_or_abs, non_empty_parent, parent_dir_or_dot, resolve_relative_path,
+  };
+  use cordis_integrity::{IntegrityLedger, MlDsa65PublicKey, TrustStore};
+  use cordis_logger::{ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, Logger, LoggerService, RotationPolicy};
+  use cordis_package_wasm::{WasmPluginLoader, WasmResourceLimits, WasmTrustPolicy};
+  use std::collections::{BTreeMap, HashMap, HashSet};
+  use std::fmt;
+  use std::path::{Path, PathBuf};
+  use std::sync::Arc;
+  use std::sync::atomic::AtomicBool;
+  use std::time::Duration;
+  use tokio::{net::UnixStream, sync::mpsc, task::JoinHandle};
+  use url::Url;
 
-        #[cfg(feature = "ssr")]
-        reg_sync(map, "@cordisjs/ssr", |ctx, _| {
-          let br = wasm_bridges::SsrBridge::new();
-          let mut head = cordis_ssr::RenderHead::new();
-          let hook_br = br.clone();
-          head.register_async_fn(move |info| {
-            let br = hook_br.clone();
-            let (path, title) = (info.path.clone(), info.title.clone());
-            async move { br.collect_head_elements(&path, &title).await.iter().map(|el| cordis_ssr::IntoHtml::into_html(wasm_bridges::ssr::SsrBridge::to_ssr_head_element(el))).collect() }
-          });
-          pn(&ctx, "std:ssr", head)?;
-          pn(&ctx, SSR_BRIDGE_SERVICE, br.clone())?;
-          pn(&ctx, cordis_package_wasm::wire::services::SERVICE_SSR, wasm_bridges::ssr_rpc_service(br))?;
-          Ok(EffectOutput::None)
-        });
+  pub use cordis_core::now_epoch_ms;
 
-        #[cfg(all(feature = "template", feature = "hmr"))]
-        let hmr_tpl_reg = template_registry.clone();
+  /// Aligns `--wasm-manifest` paths to `--wasm` plugins when counts match so that
+  /// name-matched manifests bind first and any remaining unmatched manifests fall back
+  /// positionally to the remaining unmatched plugins (even when passed out of order).
+  pub fn build_logger(config: &WorkerConfig) -> Result<Arc<LoggerService>, StartupError> {
+    let svc = LoggerService::new();
+    if let Some(ref lvl) = config.log_level {
+      svc.refresh_env_log_filter_from(|k| (k == "CORDIS_LOG_LEVEL").then(|| lvl.clone()));
+    }
+    let exp_cfg = config.log_format.map_or_else(ExporterConfig::default, |f| ExporterConfig::default().with_format(f));
+    if config.log_format.is_some() {
+      if let Some(id) = svc.console_exporter_id() {
+        svc.remove_exporter(id);
+      }
+      svc.register_exporter(Arc::new(ConsoleExporter::with_config(exp_cfg.clone())));
+    }
+    let rotation = match config.log_rotate.as_deref() {
+      Some(spec) => spec.parse::<RotationPolicy>().map_err(StartupError::boot)?,
+      None => RotationPolicy::None,
+    };
+    if config.log_max_files == Some(0) {
+      return Err(StartupError::boot("`--log-max-files` must be greater than zero"));
+    }
+    if config.log_file.as_deref().is_none_or(|f| f.trim().is_empty()) && (config.log_rotate.is_some() || config.log_max_files.is_some()) {
+      return Err(StartupError::boot("`--log-rotate` and `--log-max-files` require `--log-file`"));
+    }
+    if let Some(ref path) = config.log_file {
+      let fcfg = FileExporterConfig::new(path).with_exporter_config(exp_cfg).with_rotation(rotation).with_max_files(config.log_max_files);
+      let exp = FileExporter::new(fcfg).map_err(|e| StartupError::boot(format!("failed to open log file `{path}`: {e}")))?;
+      svc.register_exporter(Arc::new(exp));
+    }
+    Ok(Arc::new(svc))
+  }
 
-        #[cfg(feature = "template")]
-        {
-          let tpl_reg = template_registry;
-          reg_sync(map, "@cordisjs/template", move |ctx, decl| {
-            let cfg = parse_template_config_value(&decl).map_err(|e| ce("@cordisjs/template config", e))?;
-            let svc = Arc::new(cordis_template::TemplateService::with_config(cfg));
-            ctx.provide(Arc::clone(&svc))?;
-            if let Some(ref reg) = tpl_reg {
-              let (id, reg_c) = (reg.register(svc), reg.clone());
-              return sync_disposer(move || reg_c.unregister(id));
-            }
-            Ok(EffectOutput::None)
-          });
-        }
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub enum StartupErrorKind {
+    MissingConfig { path: String },
+    BootFailed { message: String },
+  }
+  pub_structs! { #[derive(Debug, Clone, PartialEq, Eq)] pub struct StartupError { kind: StartupErrorKind } }
+  impl StartupError {
+    fn boot(e: impl fmt::Display) -> Self {
+      Self { kind: StartupErrorKind::BootFailed { message: e.to_string() } }
+    }
+  }
+  impl_err!(StartupError, |s, f| match &s.kind {
+    StartupErrorKind::MissingConfig { path } => write!(f, "config file not found: {path}"),
+    StartupErrorKind::BootFailed { message } => f.write_str(message),
+  });
 
-        #[cfg(feature = "hmr")]
-        {
-          let hmr_loader = wasm_loader;
-          reg_sync(map, "@cordisjs/hmr", move |ctx, _| {
-            let loader = hmr_loader.clone().ok_or_else(|| ce("@cordisjs/hmr", "WasmPluginLoader is required for @cordisjs/hmr"))?;
-            let hmr = crate::builder::hmr::WasmHmr::new(ctx.clone(), loader, crate::builder::hmr::HmrConfig::default());
-            #[cfg(feature = "template")]
-            if let Some(ref reg) = hmr_tpl_reg {
-              hmr.bind_template_registry(reg);
-            }
-            let h = hmr.clone();
-            pn(&ctx, "std:hmr", hmr)?;
-            sync_disposer(move || h.dispose())
-          });
-        }
-        #[cfg(not(feature = "hmr"))]
-        let _ = wasm_loader;
+  pub fn format_startup_error(prefix: &str, err: &dyn fmt::Display, path: Option<&str>) -> String {
+    path.map_or_else(|| format!("{prefix}: {err}"), |p| format!("{prefix} ({p}): {err}"))
+  }
+
+  /// Resolves all `.env` file paths that dev/watch mode should monitor, using `resolve_cli_env_files`
+  /// so absolute `--env-file` paths are never dropped.
+  pub fn resolve_watched_env_paths(config_file_path: &Path, env_options: &EnvLoadOptions, process_env: &BTreeMap<String, String>) -> Vec<PathBuf> {
+    if env_options.no_env {
+      return Vec::new();
+    }
+    let Ok(candidates) = resolve_cli_env_files(env_options, process_env) else {
+      return Vec::new();
+    };
+    let dir = parent_dir_or_dot(config_file_path);
+    candidates.into_iter().map(|c| resolve_relative_path(dir, c)).collect()
+  }
+
+  type EnvWatchHandle = (Arc<Watcher>, Box<dyn FnOnce() + Send>);
+
+  struct EnvWatchGuard(Vec<EnvWatchHandle>);
+  impl Drop for EnvWatchGuard {
+    fn drop(&mut self) {
+      for (w, unsub) in self.0.drain(..) {
+        unsub();
+        w.dispose();
       }
     }
+  }
 
-    #[cfg(feature = "runtime")]
-    mod runtime {
+  /// Read-only handle to a runtime's live reloaded environment map.
+  #[derive(Clone)]
+  pub struct LiveEnvReader(LiveEnvMap);
+
+  impl LiveEnvReader {
+    /// Returns the latest environment snapshot after startup and any `.env` reloads.
+    pub fn snapshot(&self) -> Arc<BTreeMap<String, String>> {
+      Arc::clone(&cordis_core::lock::read(&self.0))
+    }
+  }
+
+  priv_structs! {
+    pub struct NativeRuntime {
+      ctx: Context, include: Include, loader: WasmPluginLoader, bridges: RegisteredWasmBridges, env_reload: EnvReloadRegistry,
+      #[cfg(feature = "template")] template_services: TemplateServiceRegistry,
+      logger: Logger, ledger_out: Option<PathBuf>, _fs_mount: MountGuard, watched_env_paths: Vec<PathBuf>,
+      env_watches: EnvWatchGuard, env_watch_task: Option<JoinHandle<()>>,
+    }
+  }
+  impl NativeRuntime {
+    ref_getters! {
+      ctx -> &Context : |s| &s.ctx;
+      include -> &Include : |s| &s.include;
+      wasm_loader -> &WasmPluginLoader : |s| &s.loader;
+      watched_env_paths -> &[PathBuf] : |s| &s.watched_env_paths;
+      env_watch_count -> usize : |s| s.env_watches.0.len();
+      env_reload -> &EnvReloadRegistry : |s| &s.env_reload;
       #[cfg(feature = "template")]
-      use super::builtin_registry::TemplateServiceRegistry;
-      use super::builtin_registry::{EnvReloadRegistry, LiveEnvMap, RegisteredWasmBridges, register_builtin_components_with_wasm_loader, register_wasm_rpc_bridges};
-      use super::debouncer::{WatchDebouncer, run_debounced_channel_loop};
-      use crate::cli::env::loader::{load_cli_env_for_config_with_process_env, resolve_cli_env_files};
-      use crate::runtime::config::{EnvLoadOptions, WorkerConfig};
-      use crate::runtime::decl_support::build_types::write_file_atomic;
-      use crate::runtime::decl_support::decl::{build_cli_wasm_inserts, collect_verified_sidecars, resolve_worker_wasm_capabilities, resolve_worker_wasm_profile};
-      use crate::runtime::diagnostics::load_trust_store_from_paths;
-      use crate::runtime::include::{ComponentMap, Include, IncludeConfig, PatchOptions};
-      use crate::runtime::worker::supervisor::ShutdownSignals;
-      use crate::runtime::worker::supervisor::ipc::async_io::{read_frame, write_frame};
-      use crate::runtime::worker::supervisor::ipc::{DEFAULT_MAX_FRAME_SIZE, ExitPayload, HeartbeatPayload, IpcError, IpcMessage, StartPayload};
-      use cordis_core::Context;
-      use cordis_fs::{
-        ConfineError, Fs, LocalFs, MountGuard, WatchFilter, WatchOptions, Watcher, canonicalize_under_canon_root, has_traversal_or_abs, non_empty_parent, parent_dir_or_dot, resolve_relative_path,
-      };
-      use cordis_integrity::{IntegrityLedger, MlDsa65PublicKey, TrustStore};
-      use cordis_logger::{ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, Logger, LoggerService, RotationPolicy};
-      use cordis_package_wasm::{WasmPluginLoader, WasmResourceLimits, WasmTrustPolicy};
-      use std::collections::{BTreeMap, HashMap, HashSet};
-      use std::fmt;
-      use std::path::{Path, PathBuf};
-      use std::sync::Arc;
-      use std::sync::atomic::AtomicBool;
-      use std::time::Duration;
-      use tokio::{net::UnixStream, sync::mpsc, task::JoinHandle};
-      use url::Url;
-
-      pub use cordis_core::now_epoch_ms;
-
-      /// Aligns `--wasm-manifest` paths to `--wasm` plugins when counts match so that
-      /// name-matched manifests bind first and any remaining unmatched manifests fall back
-      /// positionally to the remaining unmatched plugins (even when passed out of order).
-      pub fn build_logger(config: &WorkerConfig) -> Result<Arc<LoggerService>, StartupError> {
-        let svc = LoggerService::new();
-        if let Some(ref lvl) = config.log_level {
-          svc.refresh_env_log_filter_from(|k| (k == "CORDIS_LOG_LEVEL").then(|| lvl.clone()));
+      template_services -> &TemplateServiceRegistry : |s| &s.template_services;
+      live_env -> LiveEnvReader : |s| LiveEnvReader(Arc::clone(&s.bridges.live_env));
+      ledger_out -> Option<&Path> : |s| s.ledger_out.as_deref();
+    }
+    fn snapshot_template_ledger(&self) -> Option<IntegrityLedger> {
+      #[cfg(feature = "template")]
+      {
+        let root_cache = self.ctx.get_service::<cordis_template::TemplateService>().map(|s| s.cache());
+        self.template_services.snapshot_unified_ledger(root_cache)
+      }
+      #[cfg(not(feature = "template"))]
+      {
+        None
+      }
+    }
+    fn build_unified_ledger(&self, template_ledger: Option<IntegrityLedger>) -> IntegrityLedger {
+      let mut unified = IntegrityLedger::new();
+      for src in [Some(self.include.ledger_snapshot()), Some(self.include.wasm_plugins().ledger_snapshot()), Some(self.loader.ledger_snapshot()), template_ledger].into_iter().flatten() {
+        for entry in src.iter() {
+          unified.append(entry.kind.clone(), entry.payload_hash);
         }
-        let exp_cfg = config.log_format.map_or_else(ExporterConfig::default, |f| ExporterConfig::default().with_format(f));
-        if config.log_format.is_some() {
-          if let Some(id) = svc.console_exporter_id() {
-            svc.remove_exporter(id);
+      }
+      unified
+    }
+    pub async fn boot(config: &WorkerConfig, logger: &Logger) -> Result<Self, StartupError> {
+      Self::boot_with_env(config, logger, Some(&std::env::vars().collect())).await
+    }
+
+    /// Boots a [`NativeRuntime`] with an optional base OS process environment map
+    /// (`base_process_env`) before `.env` layering. When `None`, reads `std::env::vars()`.
+    pub async fn boot_with_env(config: &WorkerConfig, logger: &Logger, base_process_env: Option<&BTreeMap<String, String>>) -> Result<Self, StartupError> {
+      Self::boot_with_env_and_trust_keys(config, logger, base_process_env, &[]).await
+    }
+
+    /// Boots a [`NativeRuntime`] with additional ML-DSA-65 trust keys and an optional
+    /// base OS process environment map (`base_process_env`) representing the process
+    /// environment before `.env` layering.
+    ///
+    /// Pass `None` to read the real OS process environment (`std::env::vars()`).
+    /// Do not pass a pre-layered `.env` map here, or watch-mode `.env` edits and
+    /// deletions will be shadowed by `ProcessEnv` precedence.
+    pub async fn boot_with_env_and_trust_keys(
+      config: &WorkerConfig, logger: &Logger, base_process_env: Option<&BTreeMap<String, String>>, extra_trust_keys: &[MlDsa65PublicKey],
+    ) -> Result<Self, StartupError> {
+      Self::boot_with_preloaded_env_and_trust_keys(config, logger, base_process_env, None, extra_trust_keys).await
+    }
+
+    pub async fn boot_with_preloaded_env_and_trust_keys(
+      config: &WorkerConfig, logger: &Logger, base_process_env: Option<&BTreeMap<String, String>>, preloaded_env: Option<&crate::cli::env::loader::CliEnvResult>, extra_trust_keys: &[MlDsa65PublicKey],
+    ) -> Result<Self, StartupError> {
+      config.validate_plugins().map_err(StartupError::boot)?;
+      let base_dir = config.base_url.as_ref().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
+      let cfg_path = resolve_relative_path(&base_dir, &config.path);
+      let cfg_dir = non_empty_parent(&cfg_path).unwrap_or(&base_dir).to_path_buf();
+      let penv = Arc::new(base_process_env.cloned().unwrap_or_else(|| std::env::vars().collect()));
+      let cfg_str = cfg_path.to_string_lossy().into_owned();
+      let preloaded_env_map = preloaded_env.map(|e| Arc::new(e.loaded.env.as_map().clone()));
+
+      let (env_map, inserts, wasm_manifests, base_dir_canon) = {
+        let (cfg_path_b, cfg_str_b, cfg_dir_b, base_dir_b) = (cfg_path.clone(), cfg_str.clone(), cfg_dir.clone(), base_dir.clone());
+        let (env_opts_b, penv_b) = (config.env.clone(), Arc::clone(&penv));
+        let (wasm_plugins_b, wasm_manifests_b, wasm_inject_b) = (config.wasm_plugins.clone(), config.wasm_manifests.clone(), config.wasm_inject.clone());
+        tokio::task::spawn_blocking(move || -> Result<_, StartupError> {
+          if !cfg_path_b.exists() {
+            return Err(StartupError { kind: StartupErrorKind::MissingConfig { path: cfg_path_b.display().to_string() } });
           }
-          svc.register_exporter(Arc::new(ConsoleExporter::with_config(exp_cfg.clone())));
-        }
-        let rotation = match config.log_rotate.as_deref() {
-          Some(spec) => spec.parse::<RotationPolicy>().map_err(StartupError::boot)?,
-          None => RotationPolicy::None,
-        };
-        if config.log_max_files == Some(0) {
-          return Err(StartupError::boot("`--log-max-files` must be greater than zero"));
-        }
-        if config.log_file.as_deref().is_none_or(|f| f.trim().is_empty()) && (config.log_rotate.is_some() || config.log_max_files.is_some()) {
-          return Err(StartupError::boot("`--log-rotate` and `--log-max-files` require `--log-file`"));
-        }
-        if let Some(ref path) = config.log_file {
-          let fcfg = FileExporterConfig::new(path).with_exporter_config(exp_cfg).with_rotation(rotation).with_max_files(config.log_max_files);
-          let exp = FileExporter::new(fcfg).map_err(|e| StartupError::boot(format!("failed to open log file `{path}`: {e}")))?;
-          svc.register_exporter(Arc::new(exp));
-        }
-        Ok(Arc::new(svc))
-      }
-
-      #[derive(Debug, Clone, PartialEq, Eq)]
-      pub enum StartupErrorKind {
-        MissingConfig { path: String },
-        BootFailed { message: String },
-      }
-      pub_structs! { #[derive(Debug, Clone, PartialEq, Eq)] pub struct StartupError { kind: StartupErrorKind } }
-      impl StartupError {
-        fn boot(e: impl fmt::Display) -> Self {
-          Self { kind: StartupErrorKind::BootFailed { message: e.to_string() } }
-        }
-      }
-      impl_err!(StartupError, |s, f| match &s.kind {
-        StartupErrorKind::MissingConfig { path } => write!(f, "config file not found: {path}"),
-        StartupErrorKind::BootFailed { message } => f.write_str(message),
-      });
-
-      pub fn format_startup_error(prefix: &str, err: &dyn fmt::Display, path: Option<&str>) -> String {
-        path.map_or_else(|| format!("{prefix}: {err}"), |p| format!("{prefix} ({p}): {err}"))
-      }
-
-      /// Resolves all `.env` file paths that dev/watch mode should monitor, using `resolve_cli_env_files`
-      /// so absolute `--env-file` paths are never dropped.
-      pub fn resolve_watched_env_paths(config_file_path: &Path, env_options: &EnvLoadOptions, process_env: &BTreeMap<String, String>) -> Vec<PathBuf> {
-        if env_options.no_env {
-          return Vec::new();
-        }
-        let Ok(candidates) = resolve_cli_env_files(env_options, process_env) else {
-          return Vec::new();
-        };
-        let dir = parent_dir_or_dot(config_file_path);
-        candidates.into_iter().map(|c| resolve_relative_path(dir, c)).collect()
-      }
-
-      type EnvWatchHandle = (Arc<Watcher>, Box<dyn FnOnce() + Send>);
-
-      struct EnvWatchGuard(Vec<EnvWatchHandle>);
-      impl Drop for EnvWatchGuard {
-        fn drop(&mut self) {
-          for (w, unsub) in self.0.drain(..) {
-            unsub();
-            w.dispose();
-          }
-        }
-      }
-
-      /// Read-only handle to a runtime's live reloaded environment map.
-      #[derive(Clone)]
-      pub struct LiveEnvReader(LiveEnvMap);
-
-      impl LiveEnvReader {
-        /// Returns the latest environment snapshot after startup and any `.env` reloads.
-        pub fn snapshot(&self) -> Arc<BTreeMap<String, String>> {
-          Arc::clone(&cordis_core::lock::read(&self.0))
-        }
-      }
-
-      priv_structs! {
-        pub struct NativeRuntime {
-          ctx: Context, include: Include, loader: WasmPluginLoader, bridges: RegisteredWasmBridges, env_reload: EnvReloadRegistry,
-          #[cfg(feature = "template")] template_services: TemplateServiceRegistry,
-          logger: Logger, ledger_out: Option<PathBuf>, _fs_mount: MountGuard, watched_env_paths: Vec<PathBuf>,
-          env_watches: EnvWatchGuard, env_watch_task: Option<JoinHandle<()>>,
-        }
-      }
-      impl NativeRuntime {
-        ref_getters! {
-          ctx -> &Context : |s| &s.ctx;
-          include -> &Include : |s| &s.include;
-          wasm_loader -> &WasmPluginLoader : |s| &s.loader;
-          watched_env_paths -> &[PathBuf] : |s| &s.watched_env_paths;
-          env_watch_count -> usize : |s| s.env_watches.0.len();
-          env_reload -> &EnvReloadRegistry : |s| &s.env_reload;
-          #[cfg(feature = "template")]
-          template_services -> &TemplateServiceRegistry : |s| &s.template_services;
-          live_env -> LiveEnvReader : |s| LiveEnvReader(Arc::clone(&s.bridges.live_env));
-          ledger_out -> Option<&Path> : |s| s.ledger_out.as_deref();
-        }
-        fn snapshot_template_ledger(&self) -> Option<IntegrityLedger> {
-          #[cfg(feature = "template")]
-          {
-            let root_cache = self.ctx.get_service::<cordis_template::TemplateService>().map(|s| s.cache());
-            self.template_services.snapshot_unified_ledger(root_cache)
-          }
-          #[cfg(not(feature = "template"))]
-          {
-            None
-          }
-        }
-        fn build_unified_ledger(&self, template_ledger: Option<IntegrityLedger>) -> IntegrityLedger {
-          let mut unified = IntegrityLedger::new();
-          for src in [Some(self.include.ledger_snapshot()), Some(self.include.wasm_plugins().ledger_snapshot()), Some(self.loader.ledger_snapshot()), template_ledger].into_iter().flatten() {
-            for entry in src.iter() {
-              unified.append(entry.kind.clone(), entry.payload_hash);
-            }
-          }
-          unified
-        }
-        pub async fn boot(config: &WorkerConfig, logger: &Logger) -> Result<Self, StartupError> {
-          Self::boot_with_env(config, logger, Some(&std::env::vars().collect())).await
-        }
-
-        /// Boots a [`NativeRuntime`] with an optional base OS process environment map
-        /// (`base_process_env`) before `.env` layering. When `None`, reads `std::env::vars()`.
-        pub async fn boot_with_env(config: &WorkerConfig, logger: &Logger, base_process_env: Option<&BTreeMap<String, String>>) -> Result<Self, StartupError> {
-          Self::boot_with_env_and_trust_keys(config, logger, base_process_env, &[]).await
-        }
-
-        /// Boots a [`NativeRuntime`] with additional ML-DSA-65 trust keys and an optional
-        /// base OS process environment map (`base_process_env`) representing the process
-        /// environment before `.env` layering.
-        ///
-        /// Pass `None` to read the real OS process environment (`std::env::vars()`).
-        /// Do not pass a pre-layered `.env` map here, or watch-mode `.env` edits and
-        /// deletions will be shadowed by `ProcessEnv` precedence.
-        pub async fn boot_with_env_and_trust_keys(
-          config: &WorkerConfig, logger: &Logger, base_process_env: Option<&BTreeMap<String, String>>, extra_trust_keys: &[MlDsa65PublicKey],
-        ) -> Result<Self, StartupError> {
-          Self::boot_with_preloaded_env_and_trust_keys(config, logger, base_process_env, None, extra_trust_keys).await
-        }
-
-        pub async fn boot_with_preloaded_env_and_trust_keys(
-          config: &WorkerConfig, logger: &Logger, base_process_env: Option<&BTreeMap<String, String>>, preloaded_env: Option<&crate::cli::env::loader::CliEnvResult>,
-          extra_trust_keys: &[MlDsa65PublicKey],
-        ) -> Result<Self, StartupError> {
-          config.validate_plugins().map_err(StartupError::boot)?;
-          let base_dir = config.base_url.as_ref().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
-          let cfg_path = resolve_relative_path(&base_dir, &config.path);
-          let cfg_dir = non_empty_parent(&cfg_path).unwrap_or(&base_dir).to_path_buf();
-          let penv = Arc::new(base_process_env.cloned().unwrap_or_else(|| std::env::vars().collect()));
-          let cfg_str = cfg_path.to_string_lossy().into_owned();
-          let preloaded_env_map = preloaded_env.map(|e| Arc::new(e.loaded.env.as_map().clone()));
-
-          let (env_map, inserts, wasm_manifests, base_dir_canon) = {
-            let (cfg_path_b, cfg_str_b, cfg_dir_b, base_dir_b) = (cfg_path.clone(), cfg_str.clone(), cfg_dir.clone(), base_dir.clone());
-            let (env_opts_b, penv_b) = (config.env.clone(), Arc::clone(&penv));
-            let (wasm_plugins_b, wasm_manifests_b, wasm_inject_b) = (config.wasm_plugins.clone(), config.wasm_manifests.clone(), config.wasm_inject.clone());
-            tokio::task::spawn_blocking(move || -> Result<_, StartupError> {
-              if !cfg_path_b.exists() {
-                return Err(StartupError { kind: StartupErrorKind::MissingConfig { path: cfg_path_b.display().to_string() } });
-              }
-              let env_map = match preloaded_env_map {
-                Some(m) => m,
-                None => Arc::new(load_cli_env_for_config_with_process_env(&cfg_str_b, &env_opts_b, &penv_b).map_err(StartupError::boot)?.loaded.env.as_map().clone()),
-              };
-              let (inserts, wasm_manifests) = build_cli_wasm_inserts(&wasm_plugins_b, &wasm_manifests_b, &wasm_inject_b, &base_dir_b, &cfg_dir_b).map_err(StartupError::boot)?;
-              let base_dir_canon = std::fs::canonicalize(&base_dir_b).unwrap_or(base_dir_b);
-              Ok((env_map, inserts, wasm_manifests, base_dir_canon))
-            })
-            .await
-            .map_err(|e| StartupError::boot(format!("boot blocking task failed: {e}")))??
+          let env_map = match preloaded_env_map {
+            Some(m) => m,
+            None => Arc::new(load_cli_env_for_config_with_process_env(&cfg_str_b, &env_opts_b, &penv_b).map_err(StartupError::boot)?.loaded.env.as_map().clone()),
           };
-
-          let patches: Vec<PatchOptions> = inserts.into_iter().map(|v| PatchOptions { insert: Some(vec![v]), ..Default::default() }).collect();
-          let base_url = Url::from_directory_path(&base_dir_canon).map_err(|()| StartupError::boot(format!("invalid base directory: {}", base_dir_canon.display())))?;
-          let (ctx, fs) = (Context::new(), Fs::with_base_url(base_url.clone()).map_err(StartupError::boot)?);
-          let fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(StartupError::boot)?;
-          ctx.provide(Arc::new(fs.clone())).map_err(StartupError::boot)?;
-          ctx.provide_named("std:logger", Arc::new(logger.clone())).map_err(StartupError::boot)?;
-
-          let validated_wasm_fs_root = config.wasm_fs_root.as_deref().map(cordis_package_wasm::validate_fs_root).transpose().map_err(StartupError::boot)?;
-          let wasm_fs = if let Some(ref root) = validated_wasm_fs_root {
-            let mut confined_url = cordis_fs::resolve_path(root.as_str(), Some(&base_url)).map_err(StartupError::boot)?;
-            if !confined_url.path().ends_with('/') {
-              let next = format!("{}/", confined_url.path());
-              confined_url.set_path(&next);
-            }
-            fs.with_intercept(cordis_fs::FsIntercept::allow(confined_url.as_str(), cordis_fs::FsPermissionSet::ALL)).map_err(StartupError::boot)?
-          } else {
-            fs.with_intercept(cordis_fs::FsIntercept::deny_all()).map_err(StartupError::boot)?
-          };
-          let fs_scope = crate::wasm_bridges::WasmFsScope::new(wasm_fs, base_url.clone()).map_err(StartupError::boot)?;
-          ctx.provide_named(cordis_package_wasm::wire::services::SERVICE_FS, Arc::new(crate::wasm_bridges::fs_rpc_service(fs_scope))).map_err(StartupError::boot)?;
-
-          let ienv: HashMap<String, String> = env_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-          let env_prefix = config.env.env_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned);
-          let icfg = IncludeConfig {
-            path: cfg_str.clone(),
-            mode: config.mode.clone(),
-            initial: None,
-            patches,
-            watch: config.watch,
-            env: Some(Arc::new(ienv)),
-            env_prefix,
-            cli_overrides: config.config_overrides.clone(),
-            wasm_manifests,
-            ..Default::default()
-          };
-          let preloaded = Include::preload_config(&fs, &icfg).await.map_err(StartupError::boot)?;
-
-          let (trust_store, verified_sidecars) = {
-            let (trust_keys_b, extra_keys_b, base_dir_b, cfg_dir_b, wasm_plugins_b, tree_b) =
-              (config.trust_keys.clone(), extra_trust_keys.to_vec(), base_dir.clone(), cfg_dir.clone(), config.wasm_plugins.clone(), preloaded.effective_tree.clone());
-            tokio::task::spawn_blocking(move || -> Result<_, StartupError> {
-              let trust_store = (!trust_keys_b.is_empty() || !extra_keys_b.is_empty())
-                .then(|| {
-                  let mut store = if trust_keys_b.is_empty() { TrustStore::new() } else { load_trust_store_from_paths(&trust_keys_b, Some(&base_dir_b)).map_err(StartupError::boot)? };
-                  for pk in extra_keys_b {
-                    store = store.with_key(pk);
-                  }
-                  Ok(store)
-                })
-                .transpose()?;
-              let verified_sidecars = collect_verified_sidecars(&wasm_plugins_b, &cfg_dir_b, &tree_b, trust_store.as_ref(), crate::cli::env::io::MAX_WASM_FILE_BYTES);
-              Ok((trust_store, verified_sidecars))
-            })
-            .await
-            .map_err(|e| StartupError::boot(format!("trust verification task failed: {e}")))??
-          };
-          let sidecar_manifests: Vec<(Option<String>, cordis_package_wasm::WasmPluginManifest)> = verified_sidecars.iter().map(|v| (v.decl_key.clone(), v.manifest.clone())).collect();
-          let effective_profile = resolve_worker_wasm_profile(config.wasm_profile, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests);
-          let capabilities =
-            resolve_worker_wasm_capabilities(&config.wasm_inject, &config.env_allow, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests).map_err(StartupError::boot)?;
-          let verified_boot: HashMap<PathBuf, (cordis_package_wasm::WasmPluginManifest, Arc<Vec<u8>>)> = verified_sidecars.into_iter().map(|v| (v.path, (v.manifest, v.bytes))).collect();
-          let bridges = register_wasm_rpc_bridges(&ctx, logger, &config.env_allow, Some(Arc::clone(&env_map)), config.allow_loopback_http).map_err(StartupError::boot)?;
-          let sink_logger = logger.clone();
-          let log_sink: cordis_package_wasm::WasmLogSink = Arc::new(move |plugin, level, msg| {
-            use cordis_package_wasm::WasmLogLevel::*;
-            let lvl = match level {
-              Error => 0,
-              Warn => 1,
-              Info => 2,
-              Debug => 3,
-              Trace => 4,
-            };
-            super::builtin_registry::emit_log(&sink_logger, plugin, lvl, msg.to_owned(), Vec::new());
-          });
-          let mut loader = WasmPluginLoader::new(WasmResourceLimits::from_profile(effective_profile))
-            .map_err(StartupError::boot)?
-            .with_log_sink(log_sink)
-            .with_capability_ceiling(capabilities)
-            .with_trust_policy(if config.allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict });
-          if let Some(root) = validated_wasm_fs_root {
-            loader = loader.with_fs_root(root).map_err(StartupError::boot)?;
-          }
-          if let Some(store) = trust_store {
-            loader = loader.with_trust_store(store);
-          }
-
-          let (env_reload, components) = (EnvReloadRegistry::new(), ComponentMap::new());
-          #[cfg(feature = "template")]
-          let template_services = TemplateServiceRegistry::new();
-          register_builtin_components_with_wasm_loader(
-            &components,
-            fs.clone(),
-            logger.clone(),
-            Some(cfg_dir.clone()),
-            Some(Arc::clone(&penv)),
-            bridges.route_registry.clone(),
-            config.allow_loopback_http,
-            Some(loader.clone()),
-            Some(env_reload.clone()),
-            #[cfg(feature = "template")]
-            Some(template_services.clone()),
-            #[cfg(feature = "http")]
-            Some(bridges.http_bridge.clone()),
-          );
-          let (watched_env_paths, env_watches, env_watch_rx) = if config.watch {
-            let (cfg_dir_b, env_opts_b, penv_b, logger_b) = (cfg_dir.clone(), config.env.clone(), Arc::clone(&penv), logger.clone());
-            let (paths, by_dir) = tokio::task::spawn_blocking(move || collect_confined_env_watch_targets(&cfg_dir_b, &env_opts_b, &penv_b, &logger_b))
-              .await
-              .map_err(|e| StartupError::boot(format!("env watch target scan failed: {e}")))?;
-            let (watches, rx) = arm_env_watchers(&fs, by_dir).await;
-            (paths, EnvWatchGuard(watches), rx)
-          } else {
-            (Vec::new(), EnvWatchGuard(Vec::new()), None)
-          };
-          let include = Include::start_with_wasm_loader_and_preloaded(ctx.clone(), fs.clone(), icfg, components, loader.clone(), preloaded, verified_boot).await.map_err(StartupError::boot)?;
-          include.settle().await.map_err(StartupError::boot)?;
-          include.clear_verified_boot_cache();
-          let env_watch_task = env_watch_rx.map(|rx| {
-            spawn_env_watcher_task(
-              rx,
-              Arc::new(EnvWatchCtx {
-                cfg_str,
-                env_opts: config.env.clone(),
-                penv,
-                include: include.clone(),
-                live_env: Arc::clone(&bridges.live_env),
-                env_reload: env_reload.clone(),
-                logger: logger.clone(),
-              }),
-            )
-          });
-          let ledger_out = config.ledger_out.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|raw| resolve_relative_path(&base_dir, raw));
-          Ok(Self {
-            ctx,
-            include,
-            loader,
-            bridges,
-            env_reload,
-            #[cfg(feature = "template")]
-            template_services,
-            logger: logger.clone(),
-            ledger_out,
-            _fs_mount: fs_mount,
-            watched_env_paths,
-            env_watches,
-            env_watch_task,
-          })
-        }
-
-        pub async fn shutdown(mut self) {
-          if let Some(task) = self.env_watch_task.take() {
-            task.abort();
-          }
-          self.env_watches = EnvWatchGuard(Vec::new());
-          let template_ledger = self.ledger_out.is_some().then(|| self.snapshot_template_ledger()).flatten();
-          let _ = self.include.dispose().await;
-          let _ = self.ctx.fiber().dispose().await;
-          self.bridges.dispose();
-          if let Some(out_path) = self.ledger_out.clone() {
-            let res = match self.build_unified_ledger(template_ledger).to_postcard().map_err(|e| format!("encode integrity ledger: {e}")) {
-              Ok(bytes) => {
-                let p = out_path.clone();
-                tokio::task::spawn_blocking(move || write_file_atomic(&p, &bytes, "integrity ledger")).await.unwrap_or_else(|e| Err(format!("integrity ledger write task failed: {e}")))
-              }
-              Err(e) => Err(e),
-            };
-            if let Err(err) = res {
-              self.logger.error(vec![format!("failed to persist integrity ledger to `{}`: {err}", out_path.display()).into()]);
-            }
-          }
-        }
-      }
-
-      fn collect_confined_env_watch_targets(
-        cfg_dir: &Path, env_options: &EnvLoadOptions, process_env: &BTreeMap<String, String>, logger: &Logger,
-      ) -> (Vec<PathBuf>, HashMap<PathBuf, HashSet<String>>) {
-        if env_options.no_env {
-          return (Vec::new(), HashMap::new());
-        }
-        let candidates = if !env_options.env_files.is_empty() {
-          env_options.env_files.clone()
-        } else {
-          let Ok(c) = resolve_cli_env_files(env_options, process_env) else { return (Vec::new(), HashMap::new()) };
-          c
-        };
-        let Ok(cfg_canon) = std::fs::canonicalize(cfg_dir) else { return (Vec::new(), HashMap::new()) };
-        let (mut watched, mut by_dir) = (Vec::new(), HashMap::<PathBuf, HashSet<String>>::new());
-        for raw in candidates {
-          if raw.as_bytes().contains(&0) {
-            logger.warn(vec![format!("skipping .env watcher candidate containing NUL byte: {raw:?}").into()]);
-            continue;
-          }
-          let trimmed = raw.trim();
-          if trimmed.is_empty() {
-            continue;
-          }
-          let p = Path::new(trimmed);
-          if has_traversal_or_abs(p) {
-            logger.warn(vec![format!("skipping .env watcher candidate `{trimmed}`: path must be relative to config directory").into()]);
-            continue;
-          }
-          let joined = cfg_dir.join(p);
-          let parent = non_empty_parent(&joined).unwrap_or(cfg_dir);
-          let parent_canon = match canonicalize_under_canon_root(&cfg_canon, parent, true) {
-            Ok(c) => c,
-            Err(ConfineError::Escapes) => {
-              logger.warn(vec![format!("skipping .env watcher candidate `{trimmed}`: resolved parent escapes config directory `{}`", cfg_canon.display()).into()]);
-              continue;
-            }
-            Err(_) => continue,
-          };
-          if let Some(name) = joined.file_name().and_then(|n| n.to_str()) {
-            by_dir.entry(parent_canon.clone()).or_default().insert(name.to_owned());
-            watched.push(parent_canon.join(name));
-          }
-        }
-        (watched, by_dir)
-      }
-
-      priv_structs! {
-        struct EnvWatchCtx { cfg_str: String, env_opts: EnvLoadOptions, penv: Arc<BTreeMap<String, String>>, include: Include, live_env: LiveEnvMap, env_reload: EnvReloadRegistry, logger: Logger }
-      }
-
-      async fn arm_env_watchers(fs: &Fs, by_dir: HashMap<PathBuf, HashSet<String>>) -> (Vec<EnvWatchHandle>, Option<mpsc::Receiver<()>>) {
-        if by_dir.is_empty() {
-          return (Vec::new(), None);
-        }
-        let ((tx, rx), mut handles) = (mpsc::channel::<()>(1), Vec::new());
-        for (dir, names) in by_dir {
-          let Ok(url) = Url::from_directory_path(&dir) else { continue };
-          let filter = WatchFilter::Predicate(Arc::new(move |rel, is_dir| !is_dir && names.contains(rel.replace('\\', "/").rsplit('/').next().unwrap_or(rel))));
-          if let Ok(w) = fs.watch_async_with(url, WatchOptions { debounce_ms: Some(15), filter: Some(filter) }).await {
-            let tx_c = tx.clone();
-            let unsub = w.on_change(move |_| {
-              let _ = tx_c.try_send(());
-            });
-            handles.push((w, unsub));
-          }
-        }
-        if handles.is_empty() { (Vec::new(), None) } else { (handles, Some(rx)) }
-      }
-
-      fn spawn_env_watcher_task(rx: mpsc::Receiver<()>, w: Arc<EnvWatchCtx>) -> JoinHandle<()> {
-        tokio::spawn(async move {
-          let deb = WatchDebouncer::with_limits(Duration::from_millis(50), Duration::from_millis(250), 1);
-          run_debounced_channel_loop(rx, Arc::new(AtomicBool::new(false)), deb, move |_| {
-            let w = Arc::clone(&w);
-            async move {
-              let (cfg_str, env_opts, penv) = (w.cfg_str.clone(), w.env_opts.clone(), Arc::clone(&w.penv));
-              match tokio::task::spawn_blocking(move || load_cli_env_for_config_with_process_env(&cfg_str, &env_opts, &penv)).await {
-                Ok(Ok(res)) => {
-                  let next_map = Arc::new(res.loaded.env.as_map().clone());
-                  let ienv: HashMap<String, String> = next_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                  let prev_map = std::mem::replace(&mut *cordis_core::lock::write(&w.live_env), next_map);
-                  match w.include.refresh_with_env(Arc::new(ienv)).await {
-                    Ok(()) => w.env_reload.reload_all().await,
-                    Err(err) => {
-                      *cordis_core::lock::write(&w.live_env) = prev_map;
-                      w.logger.error(vec![format!("failed to refresh config after .env reload: {err}").into()]);
-                    }
-                  }
-                }
-                Ok(Err(err)) => w.logger.error(vec![format!("failed to reload .env files: {err}").into()]),
-                Err(err) => w.logger.error(vec![format!("failed to reload .env files: task failed: {err}").into()]),
-              }
-              true
-            }
-          })
-          .await;
+          let (inserts, wasm_manifests) = build_cli_wasm_inserts(&wasm_plugins_b, &wasm_manifests_b, &wasm_inject_b, &base_dir_b, &cfg_dir_b).map_err(StartupError::boot)?;
+          let base_dir_canon = std::fs::canonicalize(&base_dir_b).unwrap_or(base_dir_b);
+          Ok((env_map, inserts, wasm_manifests, base_dir_canon))
         })
-      }
-
-      pub async fn run_in_process_with_env(config: WorkerConfig, base_process_env: Option<&BTreeMap<String, String>>) -> Result<i32, StartupError> {
-        let mut signals = ShutdownSignals::new().map_err(StartupError::boot)?;
-        let svc = build_logger(&config)?;
-        let rt = NativeRuntime::boot_with_env(&config, &svc.logger("cordis"), base_process_env).await?;
-        let _ = signals.recv().await;
-        rt.shutdown().await;
-        Ok(0)
-      }
-
-      pub async fn run_supervised_worker(socket_path: &Path) -> Result<i32, IpcError> {
-        let mut signals = ShutdownSignals::new()?;
-        let mut stream = UnixStream::connect(socket_path).await?;
-        let Some(IpcMessage::ConfigBootstrap(bs)) = read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE).await? else {
-          return Ok(1);
-        };
-        let rt = match async {
-          let svc = build_logger(&bs.config)?;
-          NativeRuntime::boot(&bs.config, &svc.logger("worker")).await
-        }
         .await
-        {
-          Ok(rt) => rt,
-          Err(e) => {
-            eprintln!("cordis worker boot error: {e}");
-            return Ok(1);
-          }
+        .map_err(|e| StartupError::boot(format!("boot blocking task failed: {e}")))??
+      };
+
+      let patches: Vec<PatchOptions> = inserts.into_iter().map(|v| PatchOptions { insert: Some(vec![v]), ..Default::default() }).collect();
+      let base_url = Url::from_directory_path(&base_dir_canon).map_err(|()| StartupError::boot(format!("invalid base directory: {}", base_dir_canon.display())))?;
+      let (ctx, fs) = (Context::new(), Fs::with_base_url(base_url.clone()).map_err(StartupError::boot)?);
+      let fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(StartupError::boot)?;
+      ctx.provide(Arc::new(fs.clone())).map_err(StartupError::boot)?;
+      ctx.provide_named("std:logger", Arc::new(logger.clone())).map_err(StartupError::boot)?;
+
+      let validated_wasm_fs_root = config.wasm_fs_root.as_deref().map(cordis_package_wasm::validate_fs_root).transpose().map_err(StartupError::boot)?;
+      let wasm_fs = if let Some(ref root) = validated_wasm_fs_root {
+        let mut confined_url = cordis_fs::resolve_path(root.as_str(), Some(&base_url)).map_err(StartupError::boot)?;
+        if !confined_url.path().ends_with('/') {
+          let next = format!("{}/", confined_url.path());
+          confined_url.set_path(&next);
+        }
+        fs.with_intercept(cordis_fs::FsIntercept::allow(confined_url.as_str(), cordis_fs::FsPermissionSet::ALL)).map_err(StartupError::boot)?
+      } else {
+        fs.with_intercept(cordis_fs::FsIntercept::deny_all()).map_err(StartupError::boot)?
+      };
+      let fs_scope = crate::wasm_bridges::WasmFsScope::new(wasm_fs, base_url.clone()).map_err(StartupError::boot)?;
+      ctx.provide_named(cordis_package_wasm::wire::services::SERVICE_FS, Arc::new(crate::wasm_bridges::fs_rpc_service(fs_scope))).map_err(StartupError::boot)?;
+
+      let ienv: HashMap<String, String> = env_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+      let env_prefix = config.env.env_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned);
+      let icfg = IncludeConfig {
+        path: cfg_str.clone(),
+        mode: config.mode.clone(),
+        initial: None,
+        patches,
+        watch: config.watch,
+        env: Some(Arc::new(ienv)),
+        env_prefix,
+        cli_overrides: config.config_overrides.clone(),
+        wasm_manifests,
+        ..Default::default()
+      };
+      let preloaded = Include::preload_config(&fs, &icfg).await.map_err(StartupError::boot)?;
+
+      let (trust_store, verified_sidecars) = {
+        let (trust_keys_b, extra_keys_b, base_dir_b, cfg_dir_b, wasm_plugins_b, tree_b) =
+          (config.trust_keys.clone(), extra_trust_keys.to_vec(), base_dir.clone(), cfg_dir.clone(), config.wasm_plugins.clone(), preloaded.effective_tree.clone());
+        tokio::task::spawn_blocking(move || -> Result<_, StartupError> {
+          let trust_store = (!trust_keys_b.is_empty() || !extra_keys_b.is_empty())
+            .then(|| {
+              let mut store = if trust_keys_b.is_empty() { TrustStore::new() } else { load_trust_store_from_paths(&trust_keys_b, Some(&base_dir_b)).map_err(StartupError::boot)? };
+              for pk in extra_keys_b {
+                store = store.with_key(pk);
+              }
+              Ok(store)
+            })
+            .transpose()?;
+          let verified_sidecars = collect_verified_sidecars(&wasm_plugins_b, &cfg_dir_b, &tree_b, trust_store.as_ref(), crate::cli::env::io::MAX_WASM_FILE_BYTES);
+          Ok((trust_store, verified_sidecars))
+        })
+        .await
+        .map_err(|e| StartupError::boot(format!("trust verification task failed: {e}")))??
+      };
+      let sidecar_manifests: Vec<(Option<String>, cordis_package_wasm::WasmPluginManifest)> = verified_sidecars.iter().map(|v| (v.decl_key.clone(), v.manifest.clone())).collect();
+      let effective_profile = resolve_worker_wasm_profile(config.wasm_profile, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests);
+      let capabilities = resolve_worker_wasm_capabilities(&config.wasm_inject, &config.env_allow, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests).map_err(StartupError::boot)?;
+      let verified_boot: HashMap<PathBuf, (cordis_package_wasm::WasmPluginManifest, Arc<Vec<u8>>)> = verified_sidecars.into_iter().map(|v| (v.path, (v.manifest, v.bytes))).collect();
+      let bridges = register_wasm_rpc_bridges(&ctx, logger, &config.env_allow, Some(Arc::clone(&env_map)), config.allow_loopback_http).map_err(StartupError::boot)?;
+      let sink_logger = logger.clone();
+      let log_sink: cordis_package_wasm::WasmLogSink = Arc::new(move |plugin, level, msg| {
+        use cordis_package_wasm::WasmLogLevel::*;
+        let lvl = match level {
+          Error => 0,
+          Warn => 1,
+          Info => 2,
+          Debug => 3,
+          Trace => 4,
         };
-        if let Err(err) = write_frame(&mut stream, &IpcMessage::Start(StartPayload { daemon: bs.config.daemon.clone() }), DEFAULT_MAX_FRAME_SIZE).await {
+        builtin_registry::emit_log(&sink_logger, plugin, lvl, msg.to_owned(), Vec::new());
+      });
+      let mut loader = WasmPluginLoader::new(WasmResourceLimits::from_profile(effective_profile))
+        .map_err(StartupError::boot)?
+        .with_log_sink(log_sink)
+        .with_capability_ceiling(capabilities)
+        .with_trust_policy(if config.allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict });
+      if let Some(root) = validated_wasm_fs_root {
+        loader = loader.with_fs_root(root).map_err(StartupError::boot)?;
+      }
+      if let Some(store) = trust_store {
+        loader = loader.with_trust_store(store);
+      }
+
+      let (env_reload, components) = (EnvReloadRegistry::new(), ComponentMap::new());
+      #[cfg(feature = "template")]
+      let template_services = TemplateServiceRegistry::new();
+      register_builtin_components_with_wasm_loader(
+        &components,
+        fs.clone(),
+        logger.clone(),
+        Some(cfg_dir.clone()),
+        Some(Arc::clone(&penv)),
+        bridges.route_registry.clone(),
+        config.allow_loopback_http,
+        Some(loader.clone()),
+        Some(env_reload.clone()),
+        #[cfg(feature = "template")]
+        Some(template_services.clone()),
+        #[cfg(feature = "http")]
+        Some(bridges.http_bridge.clone()),
+      );
+      let (watched_env_paths, env_watches, env_watch_rx) = if config.watch {
+        let (cfg_dir_b, env_opts_b, penv_b, logger_b) = (cfg_dir.clone(), config.env.clone(), Arc::clone(&penv), logger.clone());
+        let (paths, by_dir) = tokio::task::spawn_blocking(move || collect_confined_env_watch_targets(&cfg_dir_b, &env_opts_b, &penv_b, &logger_b))
+          .await
+          .map_err(|e| StartupError::boot(format!("env watch target scan failed: {e}")))?;
+        let (watches, rx) = arm_env_watchers(&fs, by_dir).await;
+        (paths, EnvWatchGuard(watches), rx)
+      } else {
+        (Vec::new(), EnvWatchGuard(Vec::new()), None)
+      };
+      let include = Include::start_with_wasm_loader_and_preloaded(ctx.clone(), fs.clone(), icfg, components, loader.clone(), preloaded, verified_boot).await.map_err(StartupError::boot)?;
+      include.settle().await.map_err(StartupError::boot)?;
+      include.clear_verified_boot_cache();
+      let env_watch_task = env_watch_rx.map(|rx| {
+        spawn_env_watcher_task(
+          rx,
+          Arc::new(EnvWatchCtx {
+            cfg_str,
+            env_opts: config.env.clone(),
+            penv,
+            include: include.clone(),
+            live_env: Arc::clone(&bridges.live_env),
+            env_reload: env_reload.clone(),
+            logger: logger.clone(),
+          }),
+        )
+      });
+      let ledger_out = config.ledger_out.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|raw| resolve_relative_path(&base_dir, raw));
+      Ok(Self {
+        ctx,
+        include,
+        loader,
+        bridges,
+        env_reload,
+        #[cfg(feature = "template")]
+        template_services,
+        logger: logger.clone(),
+        ledger_out,
+        _fs_mount: fs_mount,
+        watched_env_paths,
+        env_watches,
+        env_watch_task,
+      })
+    }
+
+    pub async fn shutdown(mut self) {
+      if let Some(task) = self.env_watch_task.take() {
+        task.abort();
+      }
+      self.env_watches = EnvWatchGuard(Vec::new());
+      let template_ledger = self.ledger_out.is_some().then(|| self.snapshot_template_ledger()).flatten();
+      let _ = self.include.dispose().await;
+      let _ = self.ctx.fiber().dispose().await;
+      self.bridges.dispose();
+      if let Some(out_path) = self.ledger_out.clone() {
+        let res = match self.build_unified_ledger(template_ledger).to_postcard().map_err(|e| format!("encode integrity ledger: {e}")) {
+          Ok(bytes) => {
+            let p = out_path.clone();
+            tokio::task::spawn_blocking(move || write_file_atomic(&p, &bytes, "integrity ledger")).await.unwrap_or_else(|e| Err(format!("integrity ledger write task failed: {e}")))
+          }
+          Err(e) => Err(e),
+        };
+        if let Err(err) = res {
+          self.logger.error(vec![format!("failed to persist integrity ledger to `{}`: {err}", out_path.display()).into()]);
+        }
+      }
+    }
+  }
+
+  fn collect_confined_env_watch_targets(cfg_dir: &Path, env_options: &EnvLoadOptions, process_env: &BTreeMap<String, String>, logger: &Logger) -> (Vec<PathBuf>, HashMap<PathBuf, HashSet<String>>) {
+    if env_options.no_env {
+      return (Vec::new(), HashMap::new());
+    }
+    let candidates = if !env_options.env_files.is_empty() {
+      env_options.env_files.clone()
+    } else {
+      let Ok(c) = resolve_cli_env_files(env_options, process_env) else { return (Vec::new(), HashMap::new()) };
+      c
+    };
+    let Ok(cfg_canon) = std::fs::canonicalize(cfg_dir) else { return (Vec::new(), HashMap::new()) };
+    let (mut watched, mut by_dir) = (Vec::new(), HashMap::<PathBuf, HashSet<String>>::new());
+    for raw in candidates {
+      if raw.as_bytes().contains(&0) {
+        logger.warn(vec![format!("skipping .env watcher candidate containing NUL byte: {raw:?}").into()]);
+        continue;
+      }
+      let trimmed = raw.trim();
+      if trimmed.is_empty() {
+        continue;
+      }
+      let p = Path::new(trimmed);
+      if has_traversal_or_abs(p) {
+        logger.warn(vec![format!("skipping .env watcher candidate `{trimmed}`: path must be relative to config directory").into()]);
+        continue;
+      }
+      let joined = cfg_dir.join(p);
+      let parent = non_empty_parent(&joined).unwrap_or(cfg_dir);
+      let parent_canon = match canonicalize_under_canon_root(&cfg_canon, parent, true) {
+        Ok(c) => c,
+        Err(ConfineError::Escapes) => {
+          logger.warn(vec![format!("skipping .env watcher candidate `{trimmed}`: resolved parent escapes config directory `{}`", cfg_canon.display()).into()]);
+          continue;
+        }
+        Err(_) => continue,
+      };
+      if let Some(name) = joined.file_name().and_then(|n| n.to_str()) {
+        by_dir.entry(parent_canon.clone()).or_default().insert(name.to_owned());
+        watched.push(parent_canon.join(name));
+      }
+    }
+    (watched, by_dir)
+  }
+
+  priv_structs! {
+    struct EnvWatchCtx { cfg_str: String, env_opts: EnvLoadOptions, penv: Arc<BTreeMap<String, String>>, include: Include, live_env: LiveEnvMap, env_reload: EnvReloadRegistry, logger: Logger }
+  }
+
+  #[doc(hidden)]
+  pub fn matches_env_watch_path(names: &HashSet<String>, rel: &str, is_dir: bool) -> bool {
+    !is_dir && names.contains(rel)
+  }
+
+  async fn arm_env_watchers(fs: &Fs, by_dir: HashMap<PathBuf, HashSet<String>>) -> (Vec<EnvWatchHandle>, Option<mpsc::Receiver<()>>) {
+    if by_dir.is_empty() {
+      return (Vec::new(), None);
+    }
+    let ((tx, rx), mut handles) = (mpsc::channel::<()>(1), Vec::new());
+    for (dir, names) in by_dir {
+      let Ok(url) = Url::from_directory_path(&dir) else { continue };
+      let filter = WatchFilter::Predicate(Arc::new(move |rel, is_dir| matches_env_watch_path(&names, rel, is_dir)));
+      if let Ok(w) = fs.watch_async_with(url, WatchOptions { debounce_ms: Some(15), filter: Some(filter) }).await {
+        let tx_c = tx.clone();
+        let unsub = w.on_change(move |_| {
+          let _ = tx_c.try_send(());
+        });
+        handles.push((w, unsub));
+      }
+    }
+    if handles.is_empty() { (Vec::new(), None) } else { (handles, Some(rx)) }
+  }
+
+  fn spawn_env_watcher_task(rx: mpsc::Receiver<()>, w: Arc<EnvWatchCtx>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+      let deb = WatchDebouncer::with_limits(Duration::from_millis(50), Duration::from_millis(250), 1);
+      run_debounced_channel_loop(rx, Arc::new(AtomicBool::new(false)), deb, move |_| {
+        let w = Arc::clone(&w);
+        async move {
+          let (cfg_str, env_opts, penv) = (w.cfg_str.clone(), w.env_opts.clone(), Arc::clone(&w.penv));
+          match tokio::task::spawn_blocking(move || load_cli_env_for_config_with_process_env(&cfg_str, &env_opts, &penv)).await {
+            Ok(Ok(res)) => {
+              let next_map = Arc::new(res.loaded.env.as_map().clone());
+              let ienv: HashMap<String, String> = next_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+              let prev_map = std::mem::replace(&mut *cordis_core::lock::write(&w.live_env), next_map);
+              match w.include.refresh_with_env(Arc::new(ienv)).await {
+                Ok(()) => w.env_reload.reload_all().await,
+                Err(err) => {
+                  *cordis_core::lock::write(&w.live_env) = prev_map;
+                  w.logger.error(vec![format!("failed to refresh config after .env reload: {err}").into()]);
+                }
+              }
+            }
+            Ok(Err(err)) => w.logger.error(vec![format!("failed to reload .env files: {err}").into()]),
+            Err(err) => w.logger.error(vec![format!("failed to reload .env files: task failed: {err}").into()]),
+          }
+          true
+        }
+      })
+      .await;
+    })
+  }
+
+  pub async fn run_in_process_with_env(config: WorkerConfig, base_process_env: Option<&BTreeMap<String, String>>) -> Result<i32, StartupError> {
+    let mut signals = ShutdownSignals::new().map_err(StartupError::boot)?;
+    let svc = build_logger(&config)?;
+    let rt = NativeRuntime::boot_with_env(&config, &svc.logger("cordis"), base_process_env).await?;
+    let _ = signals.recv().await;
+    rt.shutdown().await;
+    Ok(0)
+  }
+
+  pub async fn run_supervised_worker(socket_path: &Path) -> Result<i32, IpcError> {
+    let mut signals = ShutdownSignals::new()?;
+    let mut stream = UnixStream::connect(socket_path).await?;
+    let Some(IpcMessage::ConfigBootstrap(bs)) = read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE).await? else {
+      return Ok(1);
+    };
+    let rt = match async {
+      let svc = build_logger(&bs.config)?;
+      NativeRuntime::boot(&bs.config, &svc.logger("worker")).await
+    }
+    .await
+    {
+      Ok(rt) => rt,
+      Err(e) => {
+        eprintln!("cordis worker boot error: {e}");
+        return Ok(1);
+      }
+    };
+    if let Err(err) = write_frame(&mut stream, &IpcMessage::Start(StartPayload { daemon: bs.config.daemon.clone() }), DEFAULT_MAX_FRAME_SIZE).await {
+      eprintln!("cordis worker ipc error: {err}");
+      rt.shutdown().await;
+      return Ok(1);
+    }
+    let (mut rd, mut wr) = stream.into_split();
+    let mut heartbeat = bs.config.daemon.heartbeat_interval_ms.filter(|&ms| ms > 0).or_else(|| bs.config.daemon.heartbeat_timeout_ms.filter(|&ms| ms > 0).map(|ms| (ms / 3).max(1))).map(|ms| {
+      let period = Duration::from_millis(ms);
+      let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+      iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+      iv
+    });
+    loop {
+      let mut read_fut = std::pin::pin!(read_frame(&mut rd, DEFAULT_MAX_FRAME_SIZE));
+      let msg = loop {
+        tokio::select! {
+          res = &mut read_fut => break res,
+          _ = async { match heartbeat.as_mut() { Some(iv) => { iv.tick().await; } None => std::future::pending::<()>().await } } => {
+            if write_frame(&mut wr, &IpcMessage::Heartbeat(HeartbeatPayload { timestamp_ms: now_epoch_ms() }), DEFAULT_MAX_FRAME_SIZE).await.is_err() { rt.shutdown().await; return Ok(0); }
+          }
+          sig = signals.recv() => {
+            let _ = write_frame(&mut wr, &IpcMessage::Exit(ExitPayload { signal: Some(sig), reason: None }), DEFAULT_MAX_FRAME_SIZE).await;
+            rt.shutdown().await;
+            return Ok(0);
+          }
+        }
+      };
+      match msg {
+        Ok(Some(IpcMessage::Exit(_)) | None) => {
+          rt.shutdown().await;
+          return Ok(0);
+        }
+        Ok(_) => {}
+        Err(err) => {
           eprintln!("cordis worker ipc error: {err}");
           rt.shutdown().await;
           return Ok(1);
         }
-        let (mut rd, mut wr) = stream.into_split();
-        let mut heartbeat = bs.config.daemon.heartbeat_interval_ms.filter(|&ms| ms > 0).or_else(|| bs.config.daemon.heartbeat_timeout_ms.filter(|&ms| ms > 0).map(|ms| (ms / 3).max(1))).map(|ms| {
-          let period = Duration::from_millis(ms);
-          let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-          iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-          iv
-        });
-        loop {
-          let mut read_fut = std::pin::pin!(read_frame(&mut rd, DEFAULT_MAX_FRAME_SIZE));
-          let msg = loop {
-            tokio::select! {
-              res = &mut read_fut => break res,
-              _ = async { match heartbeat.as_mut() { Some(iv) => { iv.tick().await; } None => std::future::pending::<()>().await } } => {
-                if write_frame(&mut wr, &IpcMessage::Heartbeat(HeartbeatPayload { timestamp_ms: now_epoch_ms() }), DEFAULT_MAX_FRAME_SIZE).await.is_err() { rt.shutdown().await; return Ok(0); }
-              }
-              sig = signals.recv() => {
-                let _ = write_frame(&mut wr, &IpcMessage::Exit(ExitPayload { signal: Some(sig), reason: None }), DEFAULT_MAX_FRAME_SIZE).await;
-                rt.shutdown().await;
-                return Ok(0);
-              }
-            }
-          };
-          match msg {
-            Ok(Some(IpcMessage::Exit(_)) | None) => {
-              rt.shutdown().await;
-              return Ok(0);
-            }
-            Ok(_) => {}
-            Err(err) => {
-              eprintln!("cordis worker ipc error: {err}");
-              rt.shutdown().await;
-              return Ok(1);
-            }
-          }
-        }
       }
     }
-
-    #[cfg(feature = "runtime")]
-    pub use runtime::*;
   }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub use runtime_worker::*;
 }
 
 #[doc(hidden)]
@@ -5346,7 +5184,7 @@ pub mod decl_support {
         }
         self.deadline = Some((now + self.window).min(first + self.max_wait));
       }
-      pub(in crate::runtime) fn mark_overflow(&mut self, now: Instant) {
+      pub(crate) fn mark_overflow(&mut self, now: Instant) {
         let first = *self.first_event_at.get_or_insert(now);
         self.overflowed = true;
         self.deadline = Some((now + self.window).min(first + self.max_wait));
@@ -5474,7 +5312,7 @@ pub mod decl_support {
           }),
         )
       }
-      pub(in crate::runtime) fn snapshot_unified_ledger(&self, root_cache: Option<Arc<std::sync::RwLock<cordis_template::TemplateCache>>>) -> Option<cordis_integrity::IntegrityLedger> {
+      pub(crate) fn snapshot_unified_ledger(&self, root_cache: Option<Arc<std::sync::RwLock<cordis_template::TemplateCache>>>) -> Option<cordis_integrity::IntegrityLedger> {
         let (active, archived) = {
           let st = lock(&self.state);
           (st.entries.values().cloned().collect::<Vec<_>>(), st.archived_ledger.clone())
@@ -5629,15 +5467,15 @@ pub mod decl_support {
       }
     }
 
-    pub(in crate::runtime) fn deserialize_config_value<T: serde::de::DeserializeOwned>(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Result<T, serde::de::value::Error> {
+    pub(crate) fn deserialize_config_value<T: serde::de::DeserializeOwned>(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Result<T, serde::de::value::Error> {
       T::deserialize(ConfigDe { val: v, normalize_keys, skip_null_fields })
     }
 
-    pub(in crate::runtime) fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, serde::de::value::Error> {
+    pub(crate) fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, serde::de::value::Error> {
       deserialize_config_value(v, true, false)
     }
 
-    pub(in crate::runtime) fn normalize_key(k: &str) -> std::borrow::Cow<'_, str> {
+    pub(crate) fn normalize_key(k: &str) -> std::borrow::Cow<'_, str> {
       if !k.bytes().any(|b| b.is_ascii_uppercase()) {
         return std::borrow::Cow::Borrowed(k);
       }
@@ -5927,10 +5765,10 @@ pub mod decl_support {
     fn herr(c: &'static str, m: impl std::fmt::Display) -> (&'static str, String) {
       (c, m.to_string())
     }
-    pub(in crate::runtime) fn decl_name(decl: &ConfigValue) -> String {
+    pub(crate) fn decl_name(decl: &ConfigValue) -> String {
       decl.get("name").and_then(ConfigValue::as_str).unwrap_or("").to_owned()
     }
-    pub(in crate::runtime) fn cerr(m: impl std::fmt::Display) -> CoreError {
+    pub(crate) fn cerr(m: impl std::fmt::Display) -> CoreError {
       CoreError::custom(m.to_string())
     }
     fn merr(s: &str, m: impl std::fmt::Display) -> CoreError {
@@ -6214,7 +6052,7 @@ pub mod decl_support {
       pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
         lock(&self.inner).ledger.verify()
       }
-      pub(in crate::runtime) fn ledger_snapshot(&self) -> IntegrityLedger {
+      pub(crate) fn ledger_snapshot(&self) -> IntegrityLedger {
         lock(&self.inner).ledger.clone()
       }
       pub fn all(&self) -> Vec<ActiveWasmPlugin> {
@@ -6227,12 +6065,12 @@ pub mod decl_support {
         let canon = std::fs::canonicalize(path).ok()?;
         lock(&self.inner).by_path.get(&canon).map(|(p, _)| p.clone())
       }
-      pub(in crate::runtime) fn remove_by_fiber(&self, fiber_id: u64) -> Option<ActiveWasmPlugin> {
+      pub(crate) fn remove_by_fiber(&self, fiber_id: u64) -> Option<ActiveWasmPlugin> {
         let mut st = lock(&self.inner);
         let p = st.by_fiber.remove(&fiber_id)?;
         st.evict(&p)
       }
-      pub(in crate::runtime) fn record_for_fiber(&self, fiber_id: u64, plugin: ActiveWasmPlugin) {
+      pub(crate) fn record_for_fiber(&self, fiber_id: u64, plugin: ActiveWasmPlugin) {
         let mut st = lock(&self.inner);
         let path = plugin.path.clone();
         let rec = (path.to_string_lossy().into_owned(), plugin.digest, plugin.signer_key_id);
@@ -6264,7 +6102,7 @@ pub mod decl_support {
       })
     }
 
-    pub(in crate::runtime) fn resolve_confined_wasm_path(spec: &str, base_dir: Option<&Path>) -> Result<PathBuf, String> {
+    pub(crate) fn resolve_confined_wasm_path(spec: &str, base_dir: Option<&Path>) -> Result<PathBuf, String> {
       let clean = strip_query_and_fragment(spec).trim();
       let Some(base) = base_dir else {
         return if clean.starts_with("file://") {
@@ -6315,7 +6153,7 @@ pub mod decl_support {
           verified_boot: Arc::new(Mutex::new(HashMap::new())),
         }
       }
-      pub(in crate::runtime) fn with_verified_boot(self, verified: HashMap<PathBuf, (WasmPluginManifest, Arc<Vec<u8>>)>) -> Self {
+      pub(crate) fn with_verified_boot(self, verified: HashMap<PathBuf, (WasmPluginManifest, Arc<Vec<u8>>)>) -> Self {
         *lock(&self.verified_boot) = verified;
         self
       }
@@ -6382,14 +6220,14 @@ pub mod decl_support {
       Ok(manifest)
     }
 
-    pub(in crate::runtime) fn prepare_wasm_decl(
+    pub(crate) fn prepare_wasm_decl(
       decl: &ConfigValue, name: &str, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, preloaded_manifests: &HashMap<String, WasmPluginManifest>,
     ) -> Result<(PathBuf, WasmPluginManifest), (&'static str, String)> {
       let empty = HashMap::new();
       prepare_wasm_decl_with_verified(decl, name, base_dir, loader, preloaded_manifests, &empty)
     }
 
-    pub(in crate::runtime) fn prepare_wasm_decl_with_verified(
+    pub(crate) fn prepare_wasm_decl_with_verified(
       decl: &ConfigValue, name: &str, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, preloaded_manifests: &HashMap<String, WasmPluginManifest>,
       verified_manifests: &HashMap<PathBuf, WasmPluginManifest>,
     ) -> Result<(PathBuf, WasmPluginManifest), (&'static str, String)> {
@@ -6589,9 +6427,7 @@ pub mod decl_support {
       Ok(TemplateInterceptMeta { namespace: Some(ns.to_owned()) })
     }
 
-    pub(in crate::runtime) fn walk_config_objects<'a, E>(
-      v: &'a ConfigValue, extra_keys: &[&str], visit: &mut impl FnMut(&'a ConfigValue, &'a cordis_spec::ConfigObject, bool) -> Result<(), E>,
-    ) -> Result<(), E> {
+    pub(crate) fn walk_config_objects<'a, E>(v: &'a ConfigValue, extra_keys: &[&str], visit: &mut impl FnMut(&'a ConfigValue, &'a cordis_spec::ConfigObject, bool) -> Result<(), E>) -> Result<(), E> {
       fn inner<'a, E>(v: &'a ConfigValue, extra_keys: &[&str], anc_disabled: bool, visit: &mut impl FnMut(&'a ConfigValue, &'a cordis_spec::ConfigObject, bool) -> Result<(), E>) -> Result<(), E> {
         match v {
           ConfigValue::Array(xs) => xs.iter().try_for_each(|i| inner(i, extra_keys, anc_disabled, visit)),
@@ -6635,14 +6471,14 @@ pub mod decl_support {
       Ok(m)
     }
 
-    pub(in crate::runtime) struct VerifiedWasmSidecar {
+    pub(crate) struct VerifiedWasmSidecar {
       pub decl_key: Option<String>,
       pub path: PathBuf,
       pub manifest: WasmPluginManifest,
       pub bytes: Arc<Vec<u8>>,
     }
 
-    pub(in crate::runtime) fn load_verified_sidecar(
+    pub(crate) fn load_verified_sidecar(
       cfg_dir: &Path, canon_cfg_dir: Option<&Path>, raw: &str, trust_store: Option<&cordis_package_wasm::TrustStore>, max_wasm_bytes: usize,
     ) -> Option<(PathBuf, WasmPluginManifest, Arc<Vec<u8>>)> {
       let store = trust_store?;
@@ -6670,7 +6506,7 @@ pub mod decl_support {
       Some((canon_wasm, sidecar, Arc::new(wasm_bytes)))
     }
 
-    pub(in crate::runtime) fn collect_verified_sidecars(
+    pub(crate) fn collect_verified_sidecars(
       wasm_plugins: &[String], cfg_dir: &Path, effective_tree: &[ConfigValue], trust_store: Option<&cordis_package_wasm::TrustStore>, max_wasm_bytes: usize,
     ) -> Vec<VerifiedWasmSidecar> {
       if trust_store.is_none() {
@@ -6707,7 +6543,7 @@ pub mod decl_support {
       verified
     }
 
-    pub(in crate::runtime) fn resolve_worker_wasm_profile(
+    pub(crate) fn resolve_worker_wasm_profile(
       explicit: Option<cordis_package_wasm::WasmResourceProfile>, effective_tree: &[ConfigValue], wasm_manifests: &HashMap<String, WasmPluginManifest>,
       verified_sidecars: &[(Option<String>, WasmPluginManifest)],
     ) -> cordis_package_wasm::WasmResourceProfile {
@@ -6818,7 +6654,7 @@ pub mod decl_support {
       Ok(cordis_package_wasm::WasmCapabilityCeilingPolicy::per_plugin(ceilings))
     }
 
-    pub(in crate::runtime) fn build_cli_wasm_inserts(
+    pub(crate) fn build_cli_wasm_inserts(
       wasm_plugins: &[String], wasm_manifests: &[String], wasm_inject: &[String], base_dir: &Path, cfg_dir: &Path,
     ) -> Result<(Vec<ConfigValue>, HashMap<String, WasmPluginManifest>), String> {
       let mut manifests = Vec::with_capacity(wasm_manifests.len());
@@ -6924,9 +6760,7 @@ pub mod decl_support {
       Ok((inserts, typed_manifests))
     }
 
-    pub(in crate::runtime) fn spawn_wasm_inner_fiber(
-      inner_ctx: &cordis_core::Context, decl: &ConfigValue, name: &str, decl_inject: Inject, wasm: &WasmSpawnerState,
-    ) -> Result<cordis_core::Fiber, CoreError> {
+    pub(crate) fn spawn_wasm_inner_fiber(inner_ctx: &cordis_core::Context, decl: &ConfigValue, name: &str, decl_inject: Inject, wasm: &WasmSpawnerState) -> Result<cordis_core::Fiber, CoreError> {
       use cordis_core::{EffectOutput, FiberOptions};
       use cordis_package_wasm::{CompileOptions, ComponentOptions, WasmPluginAbiVersion, WasmPluginConfig, WasmSource};
       let loader = wasm.loader()?;
@@ -7136,7 +6970,7 @@ pub mod decl_support {
       let _ = path;
       Ok(())
     }
-    pub(in crate::runtime) fn decode_secret_key(b: &Zeroizing<Vec<u8>>, p: &Path) -> Result<MlDsa65SecretKey, String> {
+    pub(crate) fn decode_secret_key(b: &Zeroizing<Vec<u8>>, p: &Path) -> Result<MlDsa65SecretKey, String> {
       if b.len() == ML_DSA_65_SECRET_KEY_LEN {
         return MlDsa65SecretKey::try_from_slice(b).map_err(|e| format!("invalid raw secret key: {e}"));
       }
@@ -7173,7 +7007,7 @@ pub mod decl_support {
       }
       Ok(())
     }
-    pub(in crate::runtime) fn write_file_atomic_with_mode(p: &Path, b: &[u8], mode: u32, lbl: &str, force: bool) -> std::result::Result<(), String> {
+    pub(crate) fn write_file_atomic_with_mode(p: &Path, b: &[u8], mode: u32, lbl: &str, force: bool) -> std::result::Result<(), String> {
       use std::io::ErrorKind;
       ensure_parent(p)?;
       match std::fs::symlink_metadata(p) {
