@@ -3390,4 +3390,56 @@ mod extra_runtime_and_builder_tests {
       ctx.fiber().dispose().await.unwrap();
     }
   }
+
+  #[tokio::test]
+  async fn hot_path_perf_regression_sse_headers_noproxy_and_base_url() {
+    use cordis_http::{Bytes, HttpHeaders, ProxyConfig, RequestBody, SseLimits, SseStream};
+    use futures_util::stream::{self, StreamExt};
+    use url::Url;
+
+    // 1. SSE zero-copy fast path: complete chunks, split CRLF across chunks, and max_line_bytes.
+    let chunks = vec![Ok(Bytes::from_static(b"data: one\n\n")), Ok(Bytes::from_static(b"event: custom\r\ndata: two\r")), Ok(Bytes::from_static(b"\n\ndata: three\n\n"))];
+    let events: Vec<_> = SseStream::new(Box::pin(stream::iter(chunks))).collect::<Vec<_>>().await.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].data, "one");
+    assert_eq!(events[1].event, "custom");
+    assert_eq!(events[1].data, "two");
+    assert_eq!(events[2].data, "three");
+
+    let over = SseStream::with_limits(
+      Box::pin(stream::iter(vec![Ok(Bytes::from_static(b"data: ok\n\n")), Ok(Bytes::from_static(b"data: 0123456789abcdef\n\n"))])),
+      SseLimits { max_line_bytes: 12, ..SseLimits::default() },
+    )
+    .collect::<Vec<_>>()
+    .await;
+    assert!(over[0].is_ok());
+    assert!(over[1].is_err());
+
+    // 2. PortMatch Single -> Multi -> Any in no_proxy.
+    let p = ProxyConfig::all("http://proxy.test:8080").with_no_proxy("api.test:8080,api.test:9090,wild.test:80,wild.test");
+    assert!(p.resolve_for(&Url::parse("http://api.test:8080/x").unwrap()).unwrap().is_none());
+    assert!(p.resolve_for(&Url::parse("http://api.test:9090/x").unwrap()).unwrap().is_none());
+    assert!(p.resolve_for(&Url::parse("http://api.test:7070/x").unwrap()).unwrap().is_some());
+    assert!(p.resolve_for(&Url::parse("http://wild.test:1234/x").unwrap()).unwrap().is_none());
+
+    // 3. HttpHeaders::write_to_ntex (empty dest fast path and non-empty append) + from_ntex.
+    let mut h = HttpHeaders::new();
+    h.set("x-a", "1");
+    h.append("x-a", "2");
+    let mut empty_dst = ntex::http::HeaderMap::new();
+    h.write_to_ntex(&mut empty_dst);
+    assert_eq!(HttpHeaders::from_ntex(&empty_dst).get_all("x-a"), vec!["1", "2"]);
+    let mut non_empty = ntex::http::HeaderMap::new();
+    non_empty.insert(ntex::http::header::HeaderName::from_static("x-b"), ntex::http::header::HeaderValue::from_static("0"));
+    h.write_to_ntex(&mut non_empty);
+    let merged = HttpHeaders::from_ntex(&non_empty);
+    assert_eq!(merged.get("x-b"), Some("0"));
+    assert_eq!(merged.get_all("x-a"), vec!["1", "2"]);
+
+    // 4. RequestBody::from(Vec<u8>) preserves bytes and replayability.
+    let body = RequestBody::from(b"zero-copy-vec".to_vec());
+    assert_eq!(body.as_bytes(), Some(b"zero-copy-vec".as_slice()));
+    assert_eq!(body.content_length(), Some(13));
+    assert!(body.is_replayable());
+  }
 }
