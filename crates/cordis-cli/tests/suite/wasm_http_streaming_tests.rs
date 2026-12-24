@@ -868,8 +868,10 @@ async fn server_bridge_calls_stream_close_on_host_abort_but_not_guest_eof() {
     if mode != "guest_eof" {
       let _ = tokio::time::timeout(Duration::from_secs(2), closed_notify.notified()).await;
     } else {
-      tokio::task::yield_now().await;
-      tokio::time::sleep(Duration::from_millis(20)).await;
+      for _ in 0..8 {
+        tokio::task::yield_now().await;
+      }
+      assert!(tokio::time::timeout(Duration::from_millis(30), closed_notify.notified()).await.is_err(), "clean guest EOF must not notify stream_close");
     }
 
     let count = close_count.load(Ordering::SeqCst);
@@ -905,9 +907,9 @@ async fn wasm_server_routes_preserve_multi_value_headers_for_buffered_and_stream
       ("x-custom".to_owned(), "v2".to_owned()),
     ];
     let resp_bytes = if streaming {
-      encode_postcard(&HttpStreamRouteResponse { status: 200, status_text: "OK".into(), headers, stream_id: 1, initial_chunk: b"ok".to_vec(), eof: true }).unwrap()
+      encode_postcard(&HttpStreamRouteResponse { status: 201, status_text: "Custom Created".into(), headers, stream_id: 1, initial_chunk: b"ok".to_vec(), eof: true }).unwrap()
     } else {
-      encode_postcard(&HttpResponseEnvelope { status: 200, status_text: "OK".into(), headers, body: b"ok".to_vec() }).unwrap()
+      encode_postcard(&HttpResponseEnvelope { status: 201, status_text: "Custom Created".into(), headers, body: b"ok".to_vec() }).unwrap()
     };
 
     let reg_off = 1024usize;
@@ -1015,6 +1017,10 @@ async fn wasm_server_routes_preserve_multi_value_headers_for_buffered_and_stream
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw).await;
 
+    let inproc = server.inject(cordis_server::Request::new("GET", "/cookies", cordis_server::Headers::new(), None, cordis_server::BodyLimit::default())).await;
+    assert_eq!(inproc.status, 201);
+    assert_eq!(inproc.status_text.as_deref(), Some("Custom Created"));
+
     let _ = fiber.dispose().await;
     registry.detach_http_bridge();
     let _ = server.close().await;
@@ -1024,6 +1030,8 @@ async fn wasm_server_routes_preserve_multi_value_headers_for_buffered_and_stream
   for (label, streaming) in [("buffered", false), ("streaming", true)] {
     let raw = run_multi_header(streaming).await;
     let head = raw.split("\r\n\r\n").next().unwrap_or("");
+    let status_line = head.lines().next().unwrap_or("");
+    assert!(status_line.contains("201"), "{label}: expected 201 status in status line, got: {status_line:?}");
     let lower = head.to_ascii_lowercase();
     assert!(lower.contains("set-cookie: a=1; path=/"), "{label}: missing first set-cookie in:\n{head}");
     assert!(lower.contains("set-cookie: b=2; httponly"), "{label}: missing second set-cookie in:\n{head}");

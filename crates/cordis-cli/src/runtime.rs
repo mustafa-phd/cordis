@@ -2283,7 +2283,9 @@ pub mod include {
   pub use parse::{DiffLeaf, ResolvedConfig, collect_diff_leaves, env_origins_for_path, format_yaml_errors, lookup_winning_file, resolve_config_sync};
   pub use wasm::decl_wasm_manifest_schema;
   #[cfg(not(target_arch = "wasm32"))]
-  pub use wasm::{WasmPluginTable, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
+  pub(crate) use wasm::resolve_wasm_manifest_for_path;
+  #[cfg(not(target_arch = "wasm32"))]
+  pub use wasm::{WasmDeclReloadContext, WasmPluginTable, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
 
   use cordis_package_wasm::wasm_policy::is_wasm_path;
   use parse::{interpolate_env_items, parse_top_level_array};
@@ -2766,7 +2768,7 @@ pub mod include {
     Ok(inject)
   }
 
-  fn merge_component_inject(comp: &Inject, decl: Inject) -> Inject {
+  pub(crate) fn merge_component_inject(comp: &Inject, decl: Inject) -> Inject {
     if decl.names().is_empty() {
       return comp.clone();
     }
@@ -4233,6 +4235,14 @@ pub mod include {
       // ── Runtime WASM plugin table & spawner ─────────────────────────────────
 
       #[derive(Clone)]
+      pub struct WasmDeclReloadContext {
+        pub decl: ConfigValue,
+        pub preloaded_manifest: Option<WasmPluginManifest>,
+        pub decl_inject: Inject,
+        pub base_dir: Option<PathBuf>,
+      }
+
+      #[derive(Clone)]
       pub struct ActiveWasmPlugin {
         pub path: PathBuf,
         pub specifier: String,
@@ -4241,6 +4251,7 @@ pub mod include {
         pub observer: WasmPluginObserver,
         pub digest: Blake3Hash,
         pub signer_key_id: Option<Blake3Hash>,
+        pub reload_context: Option<WasmDeclReloadContext>,
       }
 
       #[derive(Default)]
@@ -4371,25 +4382,23 @@ pub mod include {
         }
       }
 
-      fn prepare_wasm_decl(
-        decl: &ConfigValue, name: &str, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, preloaded_manifests: &HashMap<String, WasmPluginManifest>,
-      ) -> Result<(PathBuf, WasmPluginManifest), HostError> {
-        let path = resolve_confined_wasm_path(name, base_dir).map_err(|e| herr("WASM_PATH_OUTSIDE_BASE_DIR", e))?;
-        let disk_sidecar = load_confined_sidecar(&path, base_dir).map_err(|e| herr("INVALID_WASM_MANIFEST", e))?;
-        let preloaded = decl.spec_id().and_then(|id| preloaded_manifests.get(id)).cloned();
+      pub(crate) fn resolve_wasm_manifest_for_path(
+        path: &Path, name: &str, decl: &ConfigValue, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, preloaded: Option<&WasmPluginManifest>,
+      ) -> Result<WasmPluginManifest, HostError> {
+        let disk_sidecar = load_confined_sidecar(path, base_dir).map_err(|e| herr("INVALID_WASM_MANIFEST", e))?;
         let effective_sidecar = match (disk_sidecar, preloaded) {
           (Some((sp, sc)), Some(pm)) => {
             if sc.signature.is_some() {
-              if pm != sc {
+              if *pm != sc {
                 return Err(herr("INVALID_WASM_MANIFEST", format!("manifest for `{name}` cannot alter signed sidecar {}", sp.display())));
               }
               Some((sp, sc))
             } else {
-              Some((PathBuf::from("<cli-manifest>"), pm))
+              Some((PathBuf::from("<cli-manifest>"), pm.clone()))
             }
           }
           (Some(sc), None) => Some(sc),
-          (None, Some(pm)) => Some((PathBuf::from("<cli-manifest>"), pm)),
+          (None, Some(pm)) => Some((PathBuf::from("<cli-manifest>"), pm.clone())),
           (None, None) => None,
         };
         let manifest = resolve_decl_wasm_manifest_with_sidecar(decl, effective_sidecar).map_err(|e| herr("INVALID_WASM_MANIFEST", e))?;
@@ -4402,6 +4411,15 @@ pub mod include {
           l.resolve_manifest_wasi_policy(&manifest).map_err(pe)?;
           l.resolve_manifest_fs_root(&manifest).map_err(pe)?;
         }
+        Ok(manifest)
+      }
+
+      fn prepare_wasm_decl(
+        decl: &ConfigValue, name: &str, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, preloaded_manifests: &HashMap<String, WasmPluginManifest>,
+      ) -> Result<(PathBuf, WasmPluginManifest), HostError> {
+        let path = resolve_confined_wasm_path(name, base_dir).map_err(|e| herr("WASM_PATH_OUTSIDE_BASE_DIR", e))?;
+        let preloaded = decl.spec_id().and_then(|id| preloaded_manifests.get(id));
+        let manifest = resolve_wasm_manifest_for_path(&path, name, decl, base_dir, loader, preloaded)?;
         Ok((path, manifest))
       }
 
@@ -4443,12 +4461,13 @@ pub mod include {
         let loader = wasm.loader()?;
         let (path, manifest) = prepare_wasm_decl(decl, name, wasm.base_dir.as_deref(), Some(&loader), &wasm.preloaded_manifests).map_err(|e| cerr(format!("{}: {}", e.code, e.message)))?;
         let manifest = Arc::new(manifest);
-        let inject = merge_component_inject(&loader.resolve_manifest_inject(&manifest), decl_inject);
-        let shared = Arc::new((path, manifest, loader, wasm.plugins.clone(), name.to_owned(), inject.clone()));
+        let preloaded_manifest = decl.spec_id().and_then(|id| wasm.preloaded_manifests.get(id)).cloned();
+        let inject = merge_component_inject(&loader.resolve_manifest_inject(&manifest), decl_inject.clone());
+        let shared = Arc::new((path, manifest, loader, wasm.plugins.clone(), name.to_owned(), inject.clone(), preloaded_manifest, decl_inject, wasm.base_dir.clone()));
         let wrapper = Component::from_executor(Arc::new(move |ctx, raw_cfg| {
           let shared = Arc::clone(&shared);
           Box::pin(async move {
-            let (path, manifest, loader, table, spec, child_inject) = &*shared;
+            let (path, manifest, loader, table, spec, child_inject, preloaded_manifest, decl_inject, base_dir) = &*shared;
             let cur = raw_cfg.downcast::<ConfigValue>().map_err(|_| cerr("wasm config mismatch"))?;
             if is_decl_disabled(&cur) {
               return Ok(EffectOutput::None);
@@ -4464,7 +4483,8 @@ pub mod include {
             let child = ctx.use_component_with(component.clone(), Arc::new(wasm_cfg), FiberOptions::default())?;
             child.await_active().await?;
             let fid = ctx.fiber().id();
-            table.record_for_fiber(fid, ActiveWasmPlugin { path: path.clone(), specifier: spec.clone(), component, manifest: Arc::clone(manifest), observer, digest, signer_key_id });
+            let reload_context = Some(WasmDeclReloadContext { decl: (*cur).clone(), preloaded_manifest: preloaded_manifest.clone(), decl_inject: decl_inject.clone(), base_dir: base_dir.clone() });
+            table.record_for_fiber(fid, ActiveWasmPlugin { path: path.clone(), specifier: spec.clone(), component, manifest: Arc::clone(manifest), observer, digest, signer_key_id, reload_context });
             let tbl = table.clone();
             Ok(EffectOutput::async_disposer(move || {
               Box::pin(async move {
@@ -4482,7 +4502,9 @@ pub mod include {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub use native::{WasmPluginTable, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
+    pub(crate) use native::resolve_wasm_manifest_for_path;
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use native::{WasmDeclReloadContext, WasmPluginTable, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) use native::{WasmSpawnerState, prevalidate_wasm_actions_async, spawn_wasm_inner_fiber, validate_wasm_actions_sync};
   }
@@ -5697,7 +5719,7 @@ pub mod diagnostics {
         let (sk_p, pk_p) = (PathBuf::from(&o.out_secret), PathBuf::from(&o.out_public));
         let kp = MlDsa65Keypair::generate().map_err(|e| em("keygen failed", e))?;
         let key_id = kp.public_key().key_id();
-        let env = SecretKeyFileEnvelope { version: SECRET_KEY_FILE_VERSION, secret_key_bytes: kp.secret_key().to_bytes().to_vec() };
+        let env = SecretKeyFileEnvelope { version: SECRET_KEY_FILE_VERSION, secret_key_bytes: kp.secret_key().try_to_bytes().map_err(|e| em("encode secret key", e))?.to_vec() };
         let sk_b = SecretBytes::new(encode_postcard(&env).map_err(|e| em("encode secret key", e))?);
         let pk_b = kp.public_key().to_postcard().map_err(|e| em("encode public key", e))?;
         write_file_atomic_with_mode(&sk_p, &sk_b, 0o600, "secret key", o.force)?;
@@ -6664,6 +6686,10 @@ pub mod worker {
           Self { state: Arc::new(Mutex::new(TemplateServiceRegistryState::default())), next_id: Arc::new(AtomicU64::new(1)) }
         }
 
+        pub(crate) fn identity_key(&self) -> usize {
+          Arc::as_ptr(&self.state) as usize
+        }
+
         pub fn register(&self, svc: Arc<cordis_template::TemplateService>) -> u64 {
           let id = self.next_id.fetch_add(1, Ordering::Relaxed);
           let listeners = {
@@ -7075,6 +7101,9 @@ pub mod worker {
           Ok(EffectOutput::None)
         });
 
+        #[cfg(all(feature = "template", feature = "hmr"))]
+        let hmr_tpl_reg = template_registry.clone();
+
         #[cfg(feature = "template")]
         {
           let tpl_reg = template_registry;
@@ -7100,6 +7129,10 @@ pub mod worker {
           reg_sync(map, "@cordisjs/hmr", move |ctx, _| {
             let loader = hmr_loader.clone().ok_or_else(|| ce("@cordisjs/hmr", "WasmPluginLoader is required for @cordisjs/hmr"))?;
             let hmr = crate::builder::hmr::WasmHmr::new(ctx.clone(), loader, crate::builder::hmr::HmrConfig::default());
+            #[cfg(feature = "template")]
+            if let Some(ref reg) = hmr_tpl_reg {
+              hmr.bind_template_registry(reg);
+            }
             let h = hmr.clone();
             pn(&ctx, "std:hmr", hmr)?;
             Ok(EffectOutput::sync(move || {

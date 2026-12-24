@@ -284,6 +284,9 @@ mod net {
                     return Err(ServerError::internal(format!("streaming response initial chunk ({} bytes) exceeds maximum allowed ({max_payload_bytes} bytes)", resp.initial_chunk.len())));
                   }
                   res.status(resp.status);
+                  if !resp.status_text.is_empty() {
+                    res.set_status_text(resp.status_text);
+                  }
                   for (k, v) in resp.headers {
                     res.append_header(k, v);
                   }
@@ -300,6 +303,9 @@ mod net {
               match handle.call_service_typed::<HttpRequestEnvelope, HttpResponseEnvelope>(SERVICE_SERVER, &ev, &envelope).await {
                 Ok(resp) => {
                   res.status(resp.status);
+                  if !resp.status_text.is_empty() {
+                    res.set_status_text(resp.status_text);
+                  }
                   for (k, v) in resp.headers {
                     res.append_header(k, v);
                   }
@@ -2993,11 +2999,58 @@ pub mod ssr {
     Ok(())
   }
 
+  #[cfg(feature = "template")]
+  const MAX_CONCURRENT_TEMPLATE_RENDERS: usize = 32;
+
+  #[cfg(feature = "template")]
+  fn redact_vm_err(kind: cordis_template::VmErrorKind) -> &'static str {
+    match kind {
+      cordis_template::VmErrorKind::FuelExhausted { .. } => "template eval error: fuel exhausted",
+      cordis_template::VmErrorKind::DepthExceeded { .. } => "template eval error: depth exceeded",
+      cordis_template::VmErrorKind::LoopLimitExceeded { .. } => "template eval error: loop limit exceeded",
+      cordis_template::VmErrorKind::AllocationLimitExceeded { .. } => "template eval error: allocation limit exceeded",
+      cordis_template::VmErrorKind::UnknownHostFunction(_) => "template eval error: host function not allowlisted",
+      cordis_template::VmErrorKind::HostCallFailed(_) => "template eval error: host call failed",
+      cordis_template::VmErrorKind::TypeMismatch(_) => "template eval error: type mismatch",
+      cordis_template::VmErrorKind::ArithmeticError(_) => "template eval error: arithmetic error",
+    }
+  }
+
+  #[cfg(feature = "template")]
+  fn redact_template_err(err: cordis_template::TemplateError) -> &'static str {
+    match err {
+      cordis_template::TemplateError::Cache(_) => "TEMPLATE_NOT_FOUND",
+      cordis_template::TemplateError::Parse { .. } => "template parse error",
+      cordis_template::TemplateError::Vm { kind, .. } => redact_vm_err(kind),
+      cordis_template::TemplateError::Render(_) => "template render error",
+      cordis_template::TemplateError::Integrity(_) => "template integrity error",
+      cordis_template::TemplateError::Codec(_) => "template codec error",
+    }
+  }
+
+  #[cfg(feature = "template")]
+  fn redact_guest_err(err: cordis_package_wasm::wire::codec::GuestError) -> &'static str {
+    use cordis_package_wasm::wire::codec::GuestError;
+    match err {
+      GuestError::Postcard(_) => "template props decode error",
+      GuestError::TrailingBytes { .. } => "template props trailing bytes rejected",
+      GuestError::PayloadTooLarge { .. } => "template props payload too large",
+      GuestError::DepthExceeded { .. } => "template props nesting depth exceeded",
+      GuestError::Host(_) => "template props host error",
+      GuestError::HandlerNotFound(_) => "template props handler not found",
+      GuestError::ConfigDecode(_) => "template props config decode error",
+    }
+  }
+
   pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
+    #[cfg(feature = "template")]
+    let render_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TEMPLATE_RENDERS));
     WasmRpcService::new_with_context(SERVICE_SSR, move |caller, method, payload| {
       let bridge = bridge.clone();
       let caller = caller.clone();
       let method = method.to_owned();
+      #[cfg(feature = "template")]
+      let render_permits = Arc::clone(&render_permits);
       Box::pin(async move {
         match method.as_str() {
           "register_head_hook" => {
@@ -3062,17 +3115,15 @@ pub mod ssr {
             let req: RenderTemplateRequest = decode_rpc(&payload)?;
             #[cfg(feature = "template")]
             {
-              let redact_err = |err: cordis_template::TemplateError| match err {
-                cordis_template::TemplateError::Cache(_) => "TEMPLATE_NOT_FOUND".to_owned(),
-                cordis_template::TemplateError::Parse { .. } => "template parse error".to_owned(),
-                cordis_template::TemplateError::Vm { kind, .. } => format!("template eval error: {kind}"),
-                cordis_template::TemplateError::Render(_) => "template render error".to_owned(),
-                cordis_template::TemplateError::Integrity(_) => "template integrity error".to_owned(),
-                cordis_template::TemplateError::Codec(m) => format!("template codec error: {m}"),
-              };
               let svc = caller.ctx().and_then(|c| c.get_service::<cordis_template::TemplateService>()).ok_or_else(|| "template service is not registered".to_owned())?;
-              let props = if req.props.is_empty() { HashMap::new() } else { cordis_template::TemplateValue::from_postcard_map(&req.props).map_err(|e| e.to_string())? };
-              let resp = svc.call(cordis_template::TemplateRequest { path: req.template_id, props }).map_err(redact_err)?;
+              let permit = render_permits.acquire_owned().await.map_err(|_| "template renderer unavailable".to_owned())?;
+              let resp = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let props = if req.props.is_empty() { HashMap::new() } else { cordis_template::TemplateValue::from_postcard_map(&req.props).map_err(|e| redact_guest_err(e).to_owned())? };
+                svc.call(cordis_template::TemplateRequest { path: req.template_id, props }).map_err(|e| redact_template_err(e).to_owned())
+              })
+              .await
+              .map_err(|_| "template render task failed".to_owned())??;
               encode_rpc(&RenderTemplateResponse { html: resp.html })
             }
             #[cfg(not(feature = "template"))]

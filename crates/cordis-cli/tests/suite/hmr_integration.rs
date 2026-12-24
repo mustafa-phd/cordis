@@ -1565,6 +1565,9 @@ async fn template_hmr_tracks_isolated_grouped_and_reloaded_services_via_registry
   for svc in &old_svcs {
     svc.register_template("page.cordis", "<p>stale</p>").unwrap();
   }
+  let tpl_changed = Arc::new(tokio::sync::Notify::new());
+  let tpl_changed_cb = Arc::clone(&tpl_changed);
+  let (_, unsub_tpl) = rt.template_services().subscribe(move |_| tpl_changed_cb.notify_waiters());
   std::fs::write(
     &cfg_path, r#"
 - id: reloaded-tpl
@@ -1577,15 +1580,17 @@ async fn template_hmr_tracks_isolated_grouped_and_reloaded_services_via_registry
 
   let new_svc = tokio::time::timeout(Duration::from_secs(4), async {
     loop {
+      let notified = tpl_changed.notified();
       let active = rt.template_services().active_services();
       if active.len() == 1 && old_svcs.iter().all(|old| !Arc::ptr_eq(&old.cache(), &active[0].cache())) {
         return active.into_iter().next().unwrap();
       }
-      tokio::time::sleep(Duration::from_millis(25)).await;
+      notified.await;
     }
   })
   .await
   .expect("cordis.yml hot-reload must register new TemplateService and unregister old ones");
+  unsub_tpl();
 
   new_svc.register_template("page.cordis", "<p>v2</p>").unwrap();
   while rx.try_recv().is_ok() {}
@@ -1790,4 +1795,217 @@ async fn native_runtime_ledger_out_collects_root_isolated_grouped_and_reloaded_t
   for entry in &expected_entries {
     assert!(exported_entries.contains(entry), "missing template ledger entry {entry:?} in unified --ledger-out");
   }
+}
+
+#[tokio::test]
+async fn wasm_hmr_declarative_reload_preserves_overrides_inject_and_enforces_policies_with_rollback() {
+  use std::collections::{BTreeMap, HashMap};
+
+  use cordis_cli::runtime::include::{ComponentMap, Include, IncludeConfig};
+  use cordis_fs::{Fs, LocalFs};
+  use cordis_integrity::MlDsa65Keypair;
+  use cordis_package_wasm::{WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmWasiPolicy, sign_manifest_ml_dsa_65_signature};
+  use url::Url;
+
+  let dir = TempDir::new("hmr-decl-reload");
+  let wasm_path = dir.path().join("plug.wasm");
+  let sidecar_path = dir.path().join("plug.wasm.postcard");
+  std::fs::write(&wasm_path, build_static_plugin_wasm(b"v1", b"ev1")).unwrap();
+  std::fs::write(
+    dir.path().join("cordis.yml"),
+    r#"
+- id: plug
+  name: ./plug.wasm
+  inject: ["std:custom"]
+  events: ["ev1", "ev2"]
+  config:
+    mode: "ok"
+"#,
+  )
+  .unwrap();
+
+  let ctx = Context::new();
+  let _prov = ctx.provide_named("std:custom", Arc::new(42u32)).expect("provide std:custom");
+  let fs = Fs::new();
+  let _mount = fs.mount("file://", Arc::new(LocalFs::new())).unwrap();
+  let mut preloaded = HashMap::new();
+  let mut cli_man = WasmPluginManifest::new("plug");
+  cli_man.allowed_events.insert("ev_cli".into());
+  preloaded.insert("plug".to_owned(), cli_man.clone());
+
+  let loader =
+    WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_inject(["std:custom", "std:extra"]).with_allowed_events(["ev1", "ev2", "ev_cli"]);
+  let icfg = IncludeConfig { path: Url::from_file_path(dir.path().join("cordis.yml")).unwrap().to_string(), wasm_manifests: preloaded, ..Default::default() };
+  let inc = Include::start_with_wasm_loader(ctx.clone(), fs, icfg, ComponentMap::new(), loader.clone()).await.expect("start include");
+  inc.settle().await.expect("settle include");
+
+  let active = inc.wasm_plugins().all();
+  assert_eq!(active.len(), 1);
+  let p = active.into_iter().next().unwrap();
+  assert!(p.reload_context.is_some(), "declarative WASM plugin must retain reload_context");
+  assert!(p.component.inject_deps().contains("std:custom"));
+
+  let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
+  hmr.register_with_reload_context(&p.path, p.component.clone(), (*p.manifest).clone(), Some(p.observer.clone()), p.reload_context.clone()).unwrap();
+
+  // 1. Update WASM binary and reload -> inline `events` override and `decl_inject` are preserved.
+  std::fs::write(&wasm_path, build_static_plugin_wasm(b"v2", b"ev2")).unwrap();
+  let ev = hmr.reload_path(&wasm_path).await;
+  assert!(matches!(ev, ReloadEvent::Reloaded { .. }), "expected Reloaded, got: {ev:?}");
+  let comp_v2 = hmr.get_component(&wasm_path).unwrap();
+  assert!(comp_v2.inject_deps().contains("std:custom"), "decl_inject must be preserved across HMR reload");
+  let man_v2 = hmr.manifest(&wasm_path).unwrap();
+  assert!(man_v2.allowed_events.contains("ev1") && man_v2.allowed_events.contains("ev2"), "inline decl events override must be preserved");
+
+  // 2. Signed disk sidecar that disagrees with preloaded `--wasm-manifest` must fail & roll back.
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let mut signed_sc = WasmPluginManifest::new("plug");
+  signed_sc.allowed_events.insert("ev1".into());
+  let wasm_v2_bytes = std::fs::read(&wasm_path).unwrap();
+  signed_sc.signature = Some(sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm_v2_bytes, &signed_sc).unwrap());
+  std::fs::write(&sidecar_path, encode_postcard(&signed_sc).unwrap()).unwrap();
+  let ev_signed = hmr.reload_path(&wasm_path).await;
+  assert!(matches!(ev_signed, ReloadEvent::Failed { .. }), "signed sidecar mismatch must fail reload, got: {ev_signed:?}");
+  assert_eq!(hmr.manifest(&wasm_path).unwrap().allowed_events, man_v2.allowed_events, "failed reload must preserve previous manifest");
+  let _ = std::fs::remove_file(&sidecar_path);
+
+  // 3. Reload context with config_schema rejecting `decl.config` must fail & roll back.
+  let mut bad_schema_rc = p.reload_context.clone().unwrap();
+  let mut schema_man = WasmPluginManifest::new("plug");
+  schema_man.config_schema =
+    Some(WasmConfigSchema { strict: true, fields: BTreeMap::from([("mode".into(), WasmConfigFieldSchema { field_type: WasmConfigFieldType::Int, required: true, secret: false, default: None })]) });
+  bad_schema_rc.preloaded_manifest = Some(schema_man);
+  hmr.register_with_reload_context(&p.path, comp_v2.clone(), (*man_v2).clone(), None, Some(bad_schema_rc)).unwrap();
+  let ev_schema = hmr.reload_path(&wasm_path).await;
+  assert!(matches!(ev_schema, ReloadEvent::Failed { ref error, .. } if error.message.contains("INVALID_WASM_CONFIG")), "config_schema violation must fail reload: {ev_schema:?}");
+
+  // 4. Reload context with invalid WASI policy must fail `resolve_manifest_wasi_policy`.
+  let mut bad_wasi_rc = p.reload_context.clone().unwrap();
+  let mut wasi_man = WasmPluginManifest::new("plug");
+  wasi_man.wasi = Some(WasmWasiPolicy { env: BTreeMap::from([("BAD=KEY".into(), "val".into())]), ..Default::default() });
+  bad_wasi_rc.preloaded_manifest = Some(wasi_man);
+  hmr.register_with_reload_context(&p.path, comp_v2.clone(), (*man_v2).clone(), None, Some(bad_wasi_rc)).unwrap();
+  let ev_wasi = hmr.reload_path(&wasm_path).await;
+  assert!(
+    matches!(ev_wasi, ReloadEvent::Failed { ref error, .. } if error.message.contains("WASM_POLICY_DENIED") || error.message.contains("INVALID_WASM_MANIFEST")),
+    "invalid WASI policy must fail reload: {ev_wasi:?}"
+  );
+
+  // 5. Direct `WasmHmr::register` caller (no reload_context) preserves `e.component.inject_deps()`.
+  let direct_path = dir.path().join("direct.wasm");
+  std::fs::write(&direct_path, build_static_plugin_wasm(b"d1", b"ev1")).unwrap();
+  let direct_man = WasmPluginManifest::new("direct");
+  let compiled = loader.compile_file_with_manifest_async(&direct_path, &direct_man).await.unwrap();
+  let direct_comp = loader.into_component_with_manifest(compiled, &direct_man, None).unwrap().with_inject(["std:custom"]);
+  let direct_fiber = ctx.components().use_component_with(direct_comp.clone(), Arc::new(WasmPluginConfig::default()), FiberOptions::default()).unwrap();
+  direct_fiber.settle().await;
+  hmr.register(&direct_path, direct_comp, direct_man, None).unwrap();
+  std::fs::write(&direct_path, build_static_plugin_wasm(b"d2", b"ev1")).unwrap();
+  let ev_direct = hmr.reload_path(&direct_path).await;
+  assert!(matches!(ev_direct, ReloadEvent::Reloaded { .. }), "direct register reload must succeed: {ev_direct:?}");
+  assert!(hmr.get_component(&direct_path).unwrap().inject_deps().contains("std:custom"), "direct WasmHmr::register must preserve component inject_deps");
+
+  let _ = direct_fiber.dispose().await;
+  hmr.dispose();
+  inc.dispose().await.unwrap();
+}
+
+#[cfg(feature = "template")]
+#[tokio::test]
+async fn declarative_hmr_binds_template_registry_and_deduplicates_registry_refs_ownership() {
+  use cordis_cli::runtime::worker::builtin_registry::{TemplateServiceRegistry, register_builtin_components_with_wasm_loader};
+  use cordis_cli::wasm_bridges::ServerRouteRegistry;
+  use cordis_fs::{Fs, LocalFs};
+  use cordis_logger::LoggerService;
+  use cordis_template::{TemplateConfig, TemplateService};
+  use url::Url;
+
+  let dir = TempDir::new("hmr-decl-tpl-reg");
+  let page = dir.path().join("page.cordis");
+  std::fs::write(&page, "<p>v1</p>").unwrap();
+
+  let ctx = Context::new();
+  let fs = Fs::new();
+  let _mount = fs.mount("file://", Arc::new(LocalFs::new())).unwrap();
+  let logger_svc = LoggerService::new();
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let tpl_reg = TemplateServiceRegistry::new();
+  let comps = cordis_cli::runtime::include::ComponentMap::new();
+  register_builtin_components_with_wasm_loader(
+    &comps,
+    fs.clone(),
+    logger_svc.logger("test"),
+    Some(dir.path().to_path_buf()),
+    None,
+    ServerRouteRegistry::new(),
+    false,
+    Some(loader.clone()),
+    None,
+    Some(tpl_reg.clone()),
+    #[cfg(feature = "http")]
+    None,
+  );
+
+  // 1. Declarative `@cordisjs/hmr` automatically binds `TemplateServiceRegistry` without manual `bind_template_registry`.
+  let hmr_comp = comps.get("@cordisjs/hmr").expect("@cordisjs/hmr registered");
+  let tpl_comp = comps.get("@cordisjs/template").expect("@cordisjs/template registered");
+  let hmr_fiber = ctx.use_component_with(hmr_comp, Arc::new(cordis_spec::ConfigValue::Null), FiberOptions::default()).unwrap();
+  hmr_fiber.settle().await;
+  let hmr = ctx.get_named::<WasmHmr>("std:hmr").expect("std:hmr service provided");
+
+  let watcher = hmr.watch_dir(&fs, Url::from_directory_path(dir.path()).unwrap()).expect("watch_dir");
+  let mut rx = hmr.subscribe();
+
+  let tpl_fiber = ctx.use_component_with(tpl_comp, Arc::new(cordis_spec::ConfigValue::Null), FiberOptions::default()).unwrap();
+  tpl_fiber.settle().await;
+  let active = tpl_reg.active_services();
+  assert_eq!(active.len(), 1);
+  let decl_svc = Arc::clone(&active[0]);
+  decl_svc.register_template("page.cordis", "<p>v1</p>").unwrap();
+
+  std::fs::write(&page, "<p>v2</p>").unwrap();
+  let ev = tokio::time::timeout(Duration::from_secs(4), async {
+    loop {
+      let env = rx.recv().await.unwrap();
+      if matches!(env.event, ReloadEvent::FullReload { .. }) {
+        return env.event;
+      }
+    }
+  })
+  .await
+  .expect("declarative @cordisjs/hmr must invalidate @cordisjs/template cache on file change");
+  assert!(matches!(ev, ReloadEvent::FullReload { .. }));
+  assert!(decl_svc.get_by_path("page.cordis").is_none());
+
+  // 2. Duplicate `bind_template_registry` calls are O(1) no-ops, and manual `attach_template_watcher` (0)
+  //    transitions 0 -> 1 on registry add and 1 -> 0 (removing & disposing watchers) on registry remove.
+  hmr.bind_template_registry(&tpl_reg);
+  hmr.bind_template_registry(&tpl_reg);
+  let manual_svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+  manual_svc.register_template("page.cordis", "<p>manual</p>").unwrap();
+  hmr.attach_template_watcher(Arc::clone(&watcher), manual_svc.cache());
+  let reg_id = tpl_reg.register(Arc::clone(&manual_svc));
+  tpl_reg.unregister(reg_id);
+  manual_svc.register_template("page.cordis", "<p>after-remove</p>").unwrap();
+
+  // Trigger a fresh file change; `decl_svc` (still active) invalidates while removed `manual_svc` does not.
+  decl_svc.register_template("page.cordis", "<p>v2</p>").unwrap();
+  while rx.try_recv().is_ok() {}
+  std::fs::write(&page, "<p>v3</p>").unwrap();
+  tokio::time::timeout(Duration::from_secs(4), async {
+    loop {
+      let env = rx.recv().await.unwrap();
+      if matches!(env.event, ReloadEvent::FullReload { .. }) {
+        return;
+      }
+    }
+  })
+  .await
+  .expect("active declarative template service still invalidates");
+  assert!(decl_svc.get_by_path("page.cordis").is_none());
+  assert!(manual_svc.get_by_path("page.cordis").is_some(), "0 -> 1 -> 0 transition must remove and dispose template watcher");
+
+  let _ = tpl_fiber.dispose().await;
+  watcher.dispose();
+  let _ = hmr_fiber.dispose().await;
 }

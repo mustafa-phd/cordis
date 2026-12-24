@@ -176,8 +176,7 @@ fn c_plugin_preset_normalizes_hyphenated_wit_world_stem() {
 fn manifest_validate_json_escapes_special_characters_via_serde_json() {
   let dir = TempDir::new("manifest-json");
   let weird_path = dir.path().join("quoted\"name\\manifest.json");
-  std::fs::write(&weird_path, r#"{"schema_version":1,"plugin_name":"demo","version":"0.1.0","artifact":"./demo.wasm","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#)
-    .unwrap();
+  std::fs::write(&weird_path, r#"{"name":"demo"}"#).unwrap();
 
   // Test direct API as well as CLI stdout.
   let _ = run_manifest(&ManifestAction::Validate { path: weird_path.to_string_lossy().into_owned(), json: true });
