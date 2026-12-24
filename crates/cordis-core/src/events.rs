@@ -1017,7 +1017,17 @@ impl Context {
     pub fn listeners_in_scope_of<E: EventKey>(&self) -> Vec<ListenerInfo> { self.listeners_in_scope(E::NAME) }
     pub fn emit<E: EventKey<Mode = SyncMode>>(&self, payload: &E::Payload) -> Result<(), AggregateError> { self.inner.root.events.emit_in_scope_counted::<E>(&self.inner.scope, payload).map(|_| ()) }
     pub fn emit_mut<E: EventKey<Mode = MutSyncMode>>(&self, payload: &mut E::Payload) -> Result<bool, AggregateError> { self.inner.root.events.emit_mut_in_scope::<E>(&self.inner.scope, payload) }
+    pub fn emit_mut_with<E: EventKey<Mode = MutSyncMode>>(&self, make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, AggregateError> {
+      if !self.inner.root.events.has_any_for(E::NAME) { return Ok(None); }
+      let mut payload = make_payload();
+      let stopped = self.emit_mut::<E>(&mut payload)?;
+      Ok(Some((payload, stopped)))
+    }
     pub async fn emit_mut_async<E: EventKey<Mode = MutAsyncMode>>(&self, payload: E::Payload) -> Result<(E::Payload, bool), CoreError> { self.inner.root.events.emit_mut_async_in_scope::<E>(&self.inner.scope, payload).await }
+    pub async fn emit_mut_async_with<E: EventKey<Mode = MutAsyncMode>>(&self, make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, CoreError> {
+      if !self.inner.root.events.has_any_for(E::NAME) { return Ok(None); }
+      self.emit_mut_async::<E>(make_payload()).await.map(Some)
+    }
     pub async fn emit_async<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>) -> Result<(), AggregateError> { self.inner.root.events.emit_async_in_scope::<E>(&self.inner.scope, payload).await }
     pub async fn emit_async_with<E: EventKey<Mode = AsyncMode>>(&self, make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError> {
       if !self.inner.root.events.has_any_for(E::NAME) { return Ok(()); }
