@@ -180,36 +180,37 @@ impl de::Error for TestDeErr {
   }
 }
 
+macro_rules! fwd_any {
+  () => {
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+      unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
+    }
+  };
+}
+
 struct MapDe(Vec<(String, i64)>, Option<usize>);
 impl<'de> de::Deserializer<'de> for MapDe {
   type Error = TestDeErr;
   fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    struct Access {
-      iter: std::vec::IntoIter<(String, i64)>,
-      pending: Option<i64>,
-      hint: Option<usize>,
-    }
+    struct Access(std::vec::IntoIter<(String, i64)>, Option<i64>, Option<usize>);
     impl<'de> MapAccess<'de> for Access {
       type Error = TestDeErr;
       fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
-        let Some((k, val)) = self.iter.next() else { return Ok(None) };
-        self.pending = Some(val);
+        let Some((k, val)) = self.0.next() else { return Ok(None) };
+        self.1 = Some(val);
         seed.deserialize(de::value::StringDeserializer::<TestDeErr>::new(k)).map(Some)
       }
       fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
-        let val = self.pending.take().unwrap();
-        seed.deserialize(de::value::I64Deserializer::<TestDeErr>::new(val))
+        seed.deserialize(de::value::I64Deserializer::<TestDeErr>::new(self.1.take().unwrap()))
       }
       fn size_hint(&self) -> Option<usize> {
-        self.hint
+        self.2
       }
     }
-    v.visit_map(Access { iter: self.0.into_iter(), pending: None, hint: self.1 })
+    v.visit_map(Access(self.0.into_iter(), None, self.1))
   }
-  serde::forward_to_deserialize_any! {
-    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
-    unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
-  }
+  fwd_any!();
 }
 
 struct DeepSeqDe(usize, Option<usize>);
@@ -223,8 +224,7 @@ impl<'de> de::Deserializer<'de> for DeepSeqDe {
     impl<'de> SeqAccess<'de> for Access {
       type Error = TestDeErr;
       fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
-        let Some(rem) = self.0.take() else { return Ok(None) };
-        seed.deserialize(DeepSeqDe(rem, None)).map(Some)
+        self.0.take().map(|rem| seed.deserialize(DeepSeqDe(rem, None))).transpose()
       }
       fn size_hint(&self) -> Option<usize> {
         self.1
@@ -232,10 +232,7 @@ impl<'de> de::Deserializer<'de> for DeepSeqDe {
     }
     v.visit_seq(Access(Some(self.0 - 1), self.1))
   }
-  serde::forward_to_deserialize_any! {
-    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
-    unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
-  }
+  fwd_any!();
 }
 
 #[test]
@@ -378,8 +375,7 @@ impl serde::ser::Error for TestDeErr {
 struct HumanSer;
 struct HumanSeq(Vec<SerNode>);
 struct HumanMap(Vec<(String, SerNode)>, Option<String>);
-struct HumanStruct(&'static str, Vec<(&'static str, SerNode)>);
-struct HumanStructVariant(&'static str, Vec<(&'static str, SerNode)>);
+struct HumanFields(Option<&'static str>, &'static str, Vec<(&'static str, SerNode)>);
 
 impl serde::ser::SerializeSeq for HumanSeq {
   type Ok = SerNode;
@@ -415,28 +411,42 @@ impl serde::ser::SerializeMap for HumanMap {
   }
 }
 
-impl serde::ser::SerializeStruct for HumanStruct {
+impl serde::ser::SerializeStruct for HumanFields {
   type Ok = SerNode;
   type Error = TestDeErr;
   fn serialize_field<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> Result<(), TestDeErr> {
-    self.1.push((key, value.serialize(HumanSer)?));
+    self.2.push((key, value.serialize(HumanSer)?));
     Ok(())
   }
   fn end(self) -> Result<SerNode, TestDeErr> {
-    Ok(SerNode::Struct(self.0, self.1))
+    let node = SerNode::Struct(self.1, self.2);
+    Ok(match self.0 {
+      Some(v) => SerNode::Variant(v, Box::new(node)),
+      None => node,
+    })
   }
 }
 
-impl serde::ser::SerializeStructVariant for HumanStructVariant {
+impl serde::ser::SerializeStructVariant for HumanFields {
   type Ok = SerNode;
   type Error = TestDeErr;
   fn serialize_field<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> Result<(), TestDeErr> {
-    self.1.push((key, value.serialize(HumanSer)?));
-    Ok(())
+    serde::ser::SerializeStruct::serialize_field(self, key, value)
   }
   fn end(self) -> Result<SerNode, TestDeErr> {
-    Ok(SerNode::Variant(self.0, Box::new(SerNode::Struct(self.0, self.1))))
+    serde::ser::SerializeStruct::end(self)
   }
+}
+
+macro_rules! ser_prim {
+  ($($m:ident($($v:ident: $t:ty)?) => $e:expr;)+) => {
+    $(fn $m(self $(, $v: $t)?) -> Result<SerNode, TestDeErr> { Ok($e) })+
+  };
+}
+macro_rules! ser_err {
+  ($($m:ident($($p:tt)*) -> $r:ty => $k:literal;)+) => {
+    $(fn $m(self, $($p)*) -> Result<$r, TestDeErr> { Err(TestDeErr(concat!($k, " unsupported").into())) })+
+  };
 }
 
 impl serde::Serializer for HumanSer {
@@ -447,71 +457,40 @@ impl serde::Serializer for HumanSer {
   type SerializeTupleStruct = serde::ser::Impossible<SerNode, TestDeErr>;
   type SerializeTupleVariant = serde::ser::Impossible<SerNode, TestDeErr>;
   type SerializeMap = HumanMap;
-  type SerializeStruct = HumanStruct;
-  type SerializeStructVariant = HumanStructVariant;
+  type SerializeStruct = HumanFields;
+  type SerializeStructVariant = HumanFields;
 
   fn is_human_readable(&self) -> bool {
     true
   }
-  fn serialize_bool(self, v: bool) -> Result<SerNode, TestDeErr> {
-    Ok(SerNode::Bool(v))
-  }
-  fn serialize_i8(self, v: i8) -> Result<SerNode, TestDeErr> {
-    Ok(SerNode::I64(i64::from(v)))
-  }
-  fn serialize_i16(self, v: i16) -> Result<SerNode, TestDeErr> {
-    Ok(SerNode::I64(i64::from(v)))
-  }
-  fn serialize_i32(self, v: i32) -> Result<SerNode, TestDeErr> {
-    Ok(SerNode::I64(i64::from(v)))
-  }
-  fn serialize_i64(self, v: i64) -> Result<SerNode, TestDeErr> {
-    Ok(SerNode::I64(v))
-  }
-  fn serialize_u8(self, v: u8) -> Result<SerNode, TestDeErr> {
-    Ok(SerNode::I64(i64::from(v)))
-  }
-  fn serialize_u16(self, v: u16) -> Result<SerNode, TestDeErr> {
-    Ok(SerNode::I64(i64::from(v)))
-  }
-  fn serialize_u32(self, v: u32) -> Result<SerNode, TestDeErr> {
-    Ok(SerNode::I64(i64::from(v)))
+  ser_prim! {
+    serialize_bool(v: bool) => SerNode::Bool(v);
+    serialize_i8(v: i8) => SerNode::I64(i64::from(v));
+    serialize_i16(v: i16) => SerNode::I64(i64::from(v));
+    serialize_i32(v: i32) => SerNode::I64(i64::from(v));
+    serialize_i64(v: i64) => SerNode::I64(v);
+    serialize_u8(v: u8) => SerNode::I64(i64::from(v));
+    serialize_u16(v: u16) => SerNode::I64(i64::from(v));
+    serialize_u32(v: u32) => SerNode::I64(i64::from(v));
+    serialize_f32(v: f32) => SerNode::F64(f64::from(v));
+    serialize_f64(v: f64) => SerNode::F64(v);
+    serialize_char(v: char) => SerNode::Str(v.to_string());
+    serialize_str(v: &str) => SerNode::Str(v.to_owned());
+    serialize_none() => SerNode::Null;
+    serialize_unit() => SerNode::Null;
+    serialize_unit_struct(_n: &'static str) => SerNode::Null;
   }
   fn serialize_u64(self, v: u64) -> Result<SerNode, TestDeErr> {
     i64::try_from(v).map(SerNode::I64).map_err(|_| TestDeErr("u64 overflow".into()))
   }
-  fn serialize_f32(self, v: f32) -> Result<SerNode, TestDeErr> {
-    Ok(SerNode::F64(f64::from(v)))
-  }
-  fn serialize_f64(self, v: f64) -> Result<SerNode, TestDeErr> {
-    Ok(SerNode::F64(v))
-  }
-  fn serialize_char(self, v: char) -> Result<SerNode, TestDeErr> {
-    Ok(SerNode::Str(v.to_string()))
-  }
-  fn serialize_str(self, v: &str) -> Result<SerNode, TestDeErr> {
-    Ok(SerNode::Str(v.to_owned()))
-  }
-  fn serialize_bytes(self, _: &[u8]) -> Result<SerNode, TestDeErr> {
-    Err(TestDeErr("bytes unsupported".into()))
-  }
-  fn serialize_none(self) -> Result<SerNode, TestDeErr> {
-    Ok(SerNode::Null)
-  }
   fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<SerNode, TestDeErr> {
     value.serialize(self)
   }
-  fn serialize_unit(self) -> Result<SerNode, TestDeErr> {
-    Ok(SerNode::Null)
-  }
-  fn serialize_unit_struct(self, _: &'static str) -> Result<SerNode, TestDeErr> {
-    Ok(SerNode::Null)
+  fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _: &'static str, value: &T) -> Result<SerNode, TestDeErr> {
+    value.serialize(self)
   }
   fn serialize_unit_variant(self, _: &'static str, _: u32, variant: &'static str) -> Result<SerNode, TestDeErr> {
     Ok(SerNode::Variant(variant, Box::new(SerNode::Null)))
-  }
-  fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _: &'static str, value: &T) -> Result<SerNode, TestDeErr> {
-    value.serialize(self)
   }
   fn serialize_newtype_variant<T: ?Sized + Serialize>(self, _: &'static str, _: u32, variant: &'static str, value: &T) -> Result<SerNode, TestDeErr> {
     Ok(SerNode::Variant(variant, Box::new(value.serialize(self)?)))
@@ -519,23 +498,20 @@ impl serde::Serializer for HumanSer {
   fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, TestDeErr> {
     Ok(HumanSeq(Vec::new()))
   }
-  fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, TestDeErr> {
-    Err(TestDeErr("tuple unsupported".into()))
-  }
-  fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, TestDeErr> {
-    Err(TestDeErr("tuple_struct unsupported".into()))
-  }
-  fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, TestDeErr> {
-    Err(TestDeErr("tuple_variant unsupported".into()))
-  }
   fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, TestDeErr> {
     Ok(HumanMap(Vec::new(), None))
   }
   fn serialize_struct(self, name: &'static str, _: usize) -> Result<Self::SerializeStruct, TestDeErr> {
-    Ok(HumanStruct(name, Vec::new()))
+    Ok(HumanFields(None, name, Vec::new()))
   }
   fn serialize_struct_variant(self, _: &'static str, _: u32, variant: &'static str, _: usize) -> Result<Self::SerializeStructVariant, TestDeErr> {
-    Ok(HumanStructVariant(variant, Vec::new()))
+    Ok(HumanFields(Some(variant), variant, Vec::new()))
+  }
+  ser_err! {
+    serialize_bytes(_: &[u8]) -> SerNode => "bytes";
+    serialize_tuple(_: usize) -> Self::SerializeTuple => "tuple";
+    serialize_tuple_struct(_: &'static str, _: usize) -> Self::SerializeTupleStruct => "tuple_struct";
+    serialize_tuple_variant(_: &'static str, _: u32, _: &'static str, _: usize) -> Self::SerializeTupleVariant => "tuple_variant";
   }
 }
 
