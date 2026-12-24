@@ -1,13 +1,11 @@
 //! Declarative static CLI command table, parser, help renderer, suggestions,
 //! global `-C`/`--cwd` extractor, and table-driven shell completion emitter.
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::path::PathBuf;
 use std::sync::LazyLock;
-
-use serde::{Deserialize, Serialize};
-
 pub const CORDIS_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 macro_rules! impl_err {
@@ -17,13 +15,15 @@ macro_rules! impl_err {
   };
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliSyntaxError {
-  pub command: String,
-  pub message: String,
+macro_rules! pub_structs {
+  ($($(#[$m:meta])* pub struct $name:ident { $($f:ident : $t:ty),* $(,)? })*) => {
+    $($(#[$m])* pub struct $name { $(pub $f: $t),* })*
+  };
+}
+pub_structs! {
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct CliSyntaxError { command: String, message: String }
 }
 impl_err!(CliSyntaxError, |self, f| if self.command.is_empty() { f.write_str(&self.message) } else { write!(f, "{}: {}", self.command, self.message) });
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliError {
   Syntax(CliSyntaxError),
@@ -54,14 +54,12 @@ macro_rules! str_enum {
     impl fmt::Display for $n { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) } }
   };
 }
-
 str_enum! {
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
   #[serde(rename_all = "lowercase")]
   pub enum Shell { Bash => "bash", Zsh => "zsh", Fish => "fish", PowerShell => "powershell" | "pwsh" | "ps1" }
   err: "unsupported shell"
 }
-
 str_enum! {
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
   #[serde(rename_all = "lowercase")]
@@ -69,9 +67,6 @@ str_enum! {
   err: "invalid color mode"
 }
 impl ColorChoice {
-  /// Resolves whether ANSI color should be emitted for a stream given TTY status and `NO_COLOR`.
-  /// `--color always` overrides `NO_COLOR` and non-TTY streams; `--color auto` disables color
-  /// when `NO_COLOR` is set to a non-empty value or the stream is not a terminal.
   pub fn use_color(self, is_tty: bool, no_color_env: Option<&str>) -> bool {
     match self {
       Self::Always => true,
@@ -79,64 +74,37 @@ impl ColorChoice {
       Self::Auto => is_tty && no_color_env.is_none_or(str::is_empty),
     }
   }
+  fn should_color(self, is_tty: bool) -> bool {
+    self.use_color(is_tty, std::env::var("NO_COLOR").ok().as_deref())
+  }
   pub fn should_color_stdout(self) -> bool {
-    use std::io::IsTerminal;
-    let no_color = std::env::var("NO_COLOR").ok();
-    self.use_color(std::io::stdout().is_terminal(), no_color.as_deref())
+    self.should_color(std::io::IsTerminal::is_terminal(&std::io::stdout()))
   }
   pub fn should_color_stderr(self) -> bool {
-    use std::io::IsTerminal;
-    let no_color = std::env::var("NO_COLOR").ok();
-    self.use_color(std::io::stderr().is_terminal(), no_color.as_deref())
+    self.should_color(std::io::IsTerminal::is_terminal(&std::io::stderr()))
   }
 }
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CliOutputOptions {
-  pub quiet: bool,
-  pub color: ColorChoice,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GlobalOptions {
-  pub cwd: Option<PathBuf>,
-  pub quiet: bool,
-  pub color: ColorChoice,
+pub_structs! {
+  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)] pub struct CliOutputOptions { quiet: bool, color: ColorChoice }
+  #[derive(Debug, Clone, Default, PartialEq, Eq)] pub struct GlobalOptions { cwd: Option<PathBuf>, quiet: bool, color: ColorChoice }
+  #[derive(Debug, Clone, Copy)] pub struct OptSpec { long: &'static str, short: Option<char>, short_aliases: &'static [char], kind: OptKind, desc: &'static str, values: &'static [&'static str] }
+  #[derive(Debug, Clone, Copy)] pub struct CmdSpec { name: &'static str, aliases: &'static [&'static str], subcommands: &'static [&'static str], usage: &'static str, desc: &'static str, options: &'static [OptSpec] }
 }
 impl GlobalOptions {
   pub const fn output_options(&self) -> CliOutputOptions {
     CliOutputOptions { quiet: self.quiet, color: self.color }
   }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptKind {
   Bool,
   Value(&'static str),
   Multi(&'static str),
 }
-#[derive(Debug, Clone, Copy)]
-pub struct OptSpec {
-  pub long: &'static str,
-  pub short: Option<char>,
-  pub short_aliases: &'static [char],
-  pub kind: OptKind,
-  pub desc: &'static str,
-  pub values: &'static [&'static str],
-}
 impl OptSpec {
   fn all_shorts(&self) -> impl Iterator<Item = char> + '_ {
     self.short.into_iter().chain(self.short_aliases.iter().copied())
   }
-}
-#[derive(Debug, Clone, Copy)]
-pub struct CmdSpec {
-  pub name: &'static str,
-  pub aliases: &'static [&'static str],
-  pub subcommands: &'static [&'static str],
-  pub usage: &'static str,
-  pub desc: &'static str,
-  pub options: &'static [OptSpec],
 }
 
 macro_rules! opt {
@@ -151,7 +119,6 @@ macro_rules! cmd_table {
     &[$(CmdSpec { name: $n, aliases: &[$($a),*], subcommands: &[$($($sc),*)?], usage: $u, desc: $d, options: $opts }),*]
   };
 }
-
 const H: OptSpec = opt!(b "help", Some('h'), "Show help");
 const MD: OptSpec = opt!(v "mode", Some('m'), "mode", "Environment mode");
 const EF: OptSpec = opt!(m "env-file", None, "path", "Explicit .env file path");
@@ -326,11 +293,26 @@ fn apply_cwd(cwd: &mut Option<PathBuf>, raw: &str) -> Result<(), CliError> {
   Ok(())
 }
 
+fn split_long_opt(tok: &str) -> Option<(&str, Option<&str>)> {
+  let rest = tok.strip_prefix("--")?;
+  Some(rest.split_once('=').map_or((rest, None), |(n, v)| (n, Some(v))))
+}
+
+fn take_opt_val<'a>(args: &'a [String], i: &mut usize, inline: Option<&'a str>, cmd: &str, err: impl FnOnce() -> String) -> Result<&'a str, CliError> {
+  if let Some(v) = inline {
+    *i += 1;
+    Ok(v)
+  } else {
+    let v = args.get(*i + 1).ok_or_else(|| syn(cmd, err()))?;
+    *i += 2;
+    Ok(v.as_str())
+  }
+}
+
 fn extract_globals_inner(args: &[String], include_output_flags: bool) -> Result<(GlobalOptions, Vec<String>), CliError> {
   const COLOR_VALUES: &[&str] = &["auto", "always", "never"];
   let (mut globals, mut out, mut i) = (GlobalOptions::default(), Vec::with_capacity(args.len()), 0);
-  let mut active_cmd: Option<&'static CmdSpec> = None;
-  let mut seen_cmd = false;
+  let (mut active_cmd, mut seen_cmd) = (None, false);
 
   while i < args.len() {
     let tok = &args[i];
@@ -340,69 +322,44 @@ fn extract_globals_inner(args: &[String], include_output_flags: bool) -> Result<
     }
     if !tok.starts_with('-') || tok == "-" {
       if !seen_cmd {
-        seen_cmd = true;
-        active_cmd = find_command(tok);
+        (seen_cmd, active_cmd) = (true, find_command(tok));
       }
       out.push(tok.clone());
       i += 1;
       continue;
     }
-    // Global long flags (supported before and after any subcommand).
-    if tok == "--cwd" {
-      let v = args.get(i + 1).ok_or_else(|| syn("", "global option `-C`/`--cwd` requires a directory argument"))?;
-      apply_cwd(&mut globals.cwd, v)?;
-      i += 2;
+    if let Some((name, inl)) = split_long_opt(tok) {
+      match name {
+        "cwd" => {
+          let v = take_opt_val(args, &mut i, inl, "", || "global option `-C`/`--cwd` requires a directory argument".into())?;
+          apply_cwd(&mut globals.cwd, v)?;
+        }
+        "quiet" if include_output_flags => {
+          globals.quiet = inl.map_or(Ok(true), |v| parse_bool_val("", "--quiet", v))?;
+          i += 1;
+        }
+        "color" if include_output_flags => {
+          let v = take_opt_val(args, &mut i, inl, "", || "global option `--color` requires a value (expected one of: auto, always, never)".into())?;
+          globals.color = ColorChoice::parse(v).map_err(|_| syn("", format_invalid_opt_value("--color", v, COLOR_VALUES)))?;
+        }
+        _ => {
+          out.push(tok.clone());
+          if inl.is_none()
+            && active_cmd.and_then(|s| opt_index_for(s).by_long.get(name)).is_some_and(|o| !matches!(o.kind, OptKind::Bool))
+            && let Some(next) = args.get(i + 1)
+          {
+            out.push(next.clone());
+            i += 2;
+          } else {
+            i += 1;
+          }
+        }
+      }
       continue;
     }
-    if let Some(v) = tok.strip_prefix("--cwd=") {
-      apply_cwd(&mut globals.cwd, v)?;
-      i += 1;
-      continue;
-    }
-    if include_output_flags {
-      if tok == "--quiet" {
-        globals.quiet = true;
-        i += 1;
-        continue;
-      }
-      if let Some(v) = tok.strip_prefix("--quiet=") {
-        globals.quiet = parse_bool_val("", "--quiet", v)?;
-        i += 1;
-        continue;
-      }
-      if tok == "--color" {
-        let v = args.get(i + 1).ok_or_else(|| syn("", "global option `--color` requires a value (expected one of: auto, always, never)"))?;
-        globals.color = ColorChoice::parse(v).map_err(|_| syn("", format_invalid_opt_value("--color", v, COLOR_VALUES)))?;
-        i += 2;
-        continue;
-      }
-      if let Some(v) = tok.strip_prefix("--color=") {
-        globals.color = ColorChoice::parse(v).map_err(|_| syn("", format_invalid_opt_value("--color", v, COLOR_VALUES)))?;
-        i += 1;
-        continue;
-      }
-    }
-    // Other long flags: if the active subcommand takes a value for this flag, forward its value verbatim.
-    if let Some(rest) = tok.strip_prefix("--") {
-      out.push(tok.clone());
-      if !rest.contains('=')
-        && let Some(spec) = active_cmd
-        && let Some(&o) = opt_index_for(spec).by_long.get(rest)
-        && !matches!(o.kind, OptKind::Bool)
-        && let Some(next) = args.get(i + 1)
-      {
-        out.push(next.clone());
-        i += 2;
-        continue;
-      }
-      i += 1;
-      continue;
-    }
-    // Short flag or POSIX short-flag cluster (e.g. `-C`, `-C=dir`, `-q`, `-qv`, `-yq`, `-yt wasm-plugin`).
     let idx = opt_index_for(active_cmd.unwrap_or(&CMD_SPECS[0]));
     let body = &tok[1..];
-    let mut kept = String::new();
-    let mut consumed_next = false;
+    let (mut kept, mut consumed_next) = (String::new(), false);
     for (byte_pos, ch) in body.char_indices() {
       let rem = &body[byte_pos + ch.len_utf8()..];
       if ch == 'C' {
@@ -419,17 +376,12 @@ fn extract_globals_inner(args: &[String], include_output_flags: bool) -> Result<
         globals.quiet = true;
         continue;
       }
-      if let Some(&o) = idx.by_short.get(&ch)
-        && !matches!(o.kind, OptKind::Bool)
-      {
-        kept.push(ch);
+      kept.push(ch);
+      if idx.by_short.get(&ch).is_some_and(|o| !matches!(o.kind, OptKind::Bool)) {
         kept.push_str(rem);
-        if rem.is_empty() && args.get(i + 1).is_some() {
-          consumed_next = true;
-        }
+        consumed_next = rem.is_empty() && args.get(i + 1).is_some();
         break;
       }
-      kept.push(ch);
     }
     if !kept.is_empty() {
       out.push(format!("-{kept}"));
@@ -437,7 +389,7 @@ fn extract_globals_inner(args: &[String], include_output_flags: bool) -> Result<
         out.push(next.clone());
       }
     }
-    i += if consumed_next { 2 } else { 1 };
+    i += usize::from(consumed_next) + 1;
   }
   Ok((globals, out))
 }
@@ -537,60 +489,63 @@ pub fn format_error_with_color(cmd: &str, msg: &str, use_color: bool) -> String 
   if use_color { format!("\x1b[1;31mcordis{p} error:\x1b[0m {msg}\nRun `cordis{p} --help` for usage.") } else { format!("cordis{p} error: {msg}\nRun `cordis{p} --help` for usage.") }
 }
 
-fn opt_flags(os: &[OptSpec]) -> String {
-  os.iter().flat_map(|o| o.all_shorts().map(|c| format!("-{c}")).chain(std::iter::once(format!("--{}", o.long)))).collect::<Vec<_>>().join(" ")
-}
 fn cmd_names(sp: &CmdSpec) -> Vec<&'static str> {
   std::iter::once(sp.name).chain(sp.aliases.iter().copied()).collect()
 }
-fn fish_opt(b: &mut String, cond: &str, o: &OptSpec) {
-  let sh = o.short.map_or_else(String::new, |c| format!(" -s {c}"));
-  let vals = if o.values.is_empty() { String::new() } else { format!(" -x -a '{}'", o.values.join(" ")) };
-  let desc = o.desc.replace('\'', "");
-  let _ = writeln!(b, "complete -c cordis -n \"{cond}\"{sh} -l {}{vals} -d '{desc}'", o.long);
-  for &a in o.short_aliases {
-    let _ = writeln!(b, "complete -c cordis -n \"{cond}\" -s {a}{vals} -d '{desc}'");
-  }
+fn opt_flags(os: &[OptSpec]) -> String {
+  os.iter().flat_map(|o| o.all_shorts().map(|c| format!("-{c}")).chain(std::iter::once(format!("--{}", o.long)))).collect::<Vec<_>>().join(" ")
 }
-fn zsh_opt(o: &OptSpec) -> String {
-  let d = o.desc.replace('\'', "").replace('[', "\\[").replace(']', "\\]");
-  let vsuf = match o.kind {
-    OptKind::Bool => String::new(),
-    OptKind::Value(m) | OptKind::Multi(m) if o.values.is_empty() => format!(":{m}:"),
-    OptKind::Value(m) | OptKind::Multi(m) => format!(":{m}:({})", o.values.join(" ")),
-  };
-  let shorts: Vec<char> = o.all_shorts().collect();
-  if shorts.is_empty() {
-    format!("'--{}[{d}]{vsuf}'", o.long)
-  } else {
-    let mut excl: Vec<String> = shorts.iter().map(|c| format!("-{c}")).collect();
-    excl.push(format!("--{}", o.long));
-    format!("'({}){{{}}}[{d}]{vsuf}'", excl.join(" "), excl.join(","))
+
+struct CompletionTable {
+  all_cmds: Vec<&'static str>,
+  root_flags: String,
+}
+
+impl CompletionTable {
+  fn build() -> Self {
+    Self { all_cmds: CMD_SPECS[1..].iter().flat_map(cmd_names).collect(), root_flags: opt_flags(ROOT_O) }
   }
 }
 
 pub fn generate_completions(shell: Shell) -> String {
+  let tbl = CompletionTable::build();
   let (cl, ps) = (|s: &str| s.replace('\'', ""), |s: &str| s.replace('\'', "''"));
+  let zsh_opt = |o: &OptSpec| {
+    let d = cl(o.desc).replace('[', "\\[").replace(']', "\\]");
+    let vsuf = match o.kind {
+      OptKind::Bool => String::new(),
+      OptKind::Value(m) | OptKind::Multi(m) if o.values.is_empty() => format!(":{m}:"),
+      OptKind::Value(m) | OptKind::Multi(m) => format!(":{m}:({})", o.values.join(" ")),
+    };
+    let mut forms: Vec<String> = o.all_shorts().map(|c| format!("-{c}")).collect();
+    if forms.is_empty() {
+      format!("'--{}[{d}]{vsuf}'", o.long)
+    } else {
+      forms.push(format!("--{}", o.long));
+      format!("'({}){{{}}}[{d}]{vsuf}'", forms.join(" "), forms.join(","))
+    }
+  };
   let mut b = String::new();
   match shell {
     Shell::Bash => {
-      let mut all = Vec::new();
       for sp in &CMD_SPECS[1..] {
-        let ns = cmd_names(sp);
-        all.extend_from_slice(&ns);
         let words = [(!sp.subcommands.is_empty()).then(|| sp.subcommands.join(" ")), Some(opt_flags(sp.options)).filter(|s| !s.is_empty())].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        let mut vc = String::new();
-        for o in sp.options.iter().filter(|o| !o.values.is_empty()) {
-          let pat = o.short.map_or_else(|| format!("--{}", o.long), |c| format!("-{c}|--{}", o.long));
-          let _ = write!(vc, "{pat}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;; ", o.values.join(" "));
-        }
+        let vc: String = sp
+          .options
+          .iter()
+          .filter(|o| !o.values.is_empty())
+          .map(|o| {
+            let pat = o.short.map_or_else(|| format!("--{}", o.long), |c| format!("-{c}|--{}", o.long));
+            format!("{pat}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;; ", o.values.join(" "))
+          })
+          .collect();
         let pre = if vc.is_empty() { String::new() } else { format!("case \"$prev\" in {vc}esac; ") };
-        let _ = writeln!(b, "    {}) {pre}COMPREPLY=( $(compgen -W \"{words}\" -- \"$cur\") ) ;;", ns.join("|"));
+        let _ = writeln!(b, "    {}) {pre}COMPREPLY=( $(compgen -W \"{words}\" -- \"$cur\") ) ;;", cmd_names(sp).join("|"));
       }
       format!(
         "# cordis bash completion\n_cordis_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\" prev=\"\" cmd=\"\" i=1\n  if [[ $COMP_CWORD -gt 0 ]]; then prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"; fi\n  if [[ \"$prev\" == \"--color\" ]]; then\n    COMPREPLY=( $(compgen -W \"auto always never\" -- \"$cur\") ); return 0\n  fi\n  while [[ $i -lt $COMP_CWORD ]]; do\n    case \"${{COMP_WORDS[$i]}}\" in\n      -C|--cwd|--color) i=$((i+2)); continue ;;\n      -C=*|--cwd=*|--color=*|-*) i=$((i+1)); continue ;;\n      *) cmd=\"${{COMP_WORDS[$i]}}\"; break ;;\n    esac\n  done\n  if [[ -z \"$cmd\" ]]; then\n    COMPREPLY=( $(compgen -W \"{} {}\" -- \"$cur\") ); return 0\n  fi\n  case \"$cmd\" in\n{b}  esac\n}}\ncomplete -F _cordis_completions cordis\n",
-        all.join(" "),
-        opt_flags(ROOT_O)
+        tbl.all_cmds.join(" "),
+        tbl.root_flags
       )
     }
     Shell::Zsh => {
@@ -601,7 +556,7 @@ pub fn generate_completions(shell: Shell) -> String {
         for &n in &ns {
           let _ = writeln!(cmds, "    '{n}:{}'", cl(sp.desc));
         }
-        let mut os: Vec<String> = sp.options.iter().map(zsh_opt).collect();
+        let mut os: Vec<String> = sp.options.iter().map(&zsh_opt).collect();
         if !sp.subcommands.is_empty() {
           os.push(format!("'1:subcommand:({})'", sp.subcommands.join(" ")));
         }
@@ -612,12 +567,17 @@ pub fn generate_completions(shell: Shell) -> String {
       )
     }
     Shell::Fish => {
-      let l = CMD_SPECS[1..].iter().flat_map(cmd_names).collect::<Vec<_>>().join(" ");
+      let rc = format!("not __fish_seen_subcommand_from {}", tbl.all_cmds.join(" "));
+      let emit_fish = |out: &mut String, cond: &str, o: &OptSpec| {
+        let (sh, desc) = (o.short.map_or_else(String::new, |c| format!(" -s {c}")), cl(o.desc));
+        let vals = if o.values.is_empty() { String::new() } else { format!(" -x -a '{}'", o.values.join(" ")) };
+        let _ = writeln!(out, "complete -c cordis -n \"{cond}\"{sh} -l {}{vals} -d '{desc}'", o.long);
+        for &a in o.short_aliases {
+          let _ = writeln!(out, "complete -c cordis -n \"{cond}\" -s {a}{vals} -d '{desc}'");
+        }
+      };
       b.push_str("# cordis fish completion\n");
-      let rc = format!("not __fish_seen_subcommand_from {l}");
-      for o in ROOT_O {
-        fish_opt(&mut b, &rc, o);
-      }
+      ROOT_O.iter().for_each(|o| emit_fish(&mut b, &rc, o));
       for sp in &CMD_SPECS[1..] {
         let ns = cmd_names(sp);
         for &n in &ns {
@@ -630,14 +590,16 @@ pub fn generate_completions(shell: Shell) -> String {
             let _ = writeln!(b, "complete -c cordis -n \"{scond}\" -f -a '{sub}'");
           }
         }
-        for o in sp.options {
-          fish_opt(&mut b, &sc, o);
-        }
+        sp.options.iter().for_each(|o| emit_fish(&mut b, &sc, o));
       }
       b
     }
     Shell::PowerShell => {
       let (mut cmds, mut rflags, mut cmd_opts, mut cmd_subs) = (String::new(), String::new(), String::new(), String::new());
+      let ps_entry = |name: String, desc: &str, vals: Option<&str>| match vals {
+        Some(v) => format!("@{{ Name = '{name}'; Desc = '{desc}'; Values = {v} }}"),
+        None => format!("@{{ Name = '{name}'; Desc = '{desc}' }}"),
+      };
       for sp in &CMD_SPECS[1..] {
         let (d, ns) = (ps(sp.desc), cmd_names(sp));
         let oe: Vec<String> = sp
@@ -645,17 +607,13 @@ pub fn generate_completions(shell: Shell) -> String {
           .iter()
           .flat_map(|o| {
             let (od, vals) = (ps(o.desc), format!("@({})", o.values.iter().map(|v| format!("'{}'", ps(v))).collect::<Vec<_>>().join(", ")));
-            let mut v = vec![format!("@{{ Name = '--{}'; Desc = '{od}'; Values = {vals} }}", o.long)];
-            for c in o.all_shorts() {
-              v.push(format!("@{{ Name = '-{c}'; Desc = '{od}'; Values = {vals} }}"));
-            }
-            v
+            std::iter::once(format!("--{}", o.long)).chain(o.all_shorts().map(|c| format!("-{c}"))).map(move |n| ps_entry(n, &od, Some(&vals)))
           })
           .collect();
         let oa = format!("@({})", oe.join(", "));
-        let sa = (!sp.subcommands.is_empty()).then(|| format!("@({})", sp.subcommands.iter().map(|s| format!("@{{ Name = '{}'; Desc = '{}' }}", ps(s), ps(s))).collect::<Vec<_>>().join(", ")));
+        let sa = (!sp.subcommands.is_empty()).then(|| format!("@({})", sp.subcommands.iter().map(|s| ps_entry(ps(s), &ps(s), None)).collect::<Vec<_>>().join(", ")));
         for &n in &ns {
-          let _ = writeln!(cmds, "    @{{ Name = '{n}'; Desc = '{d}' }}");
+          let _ = writeln!(cmds, "    {}", ps_entry(n.into(), &d, None));
           let _ = writeln!(cmd_opts, "    '{n}' = {oa}");
           if let Some(ref sa) = sa {
             let _ = writeln!(cmd_subs, "    '{n}' = {sa}");
@@ -664,9 +622,8 @@ pub fn generate_completions(shell: Shell) -> String {
       }
       for o in ROOT_O {
         let od = ps(o.desc);
-        let _ = writeln!(rflags, "    @{{ Name = '--{}'; Desc = '{od}' }}", o.long);
-        for c in o.all_shorts() {
-          let _ = writeln!(rflags, "    @{{ Name = '-{c}'; Desc = '{od}' }}");
+        for n in std::iter::once(format!("--{}", o.long)).chain(o.all_shorts().map(|c| format!("-{c}"))) {
+          let _ = writeln!(rflags, "    {}", ps_entry(n, &od, None));
         }
       }
       format!(
@@ -675,7 +632,6 @@ pub fn generate_completions(shell: Shell) -> String {
     }
   }
 }
-
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod runtime_actions {
   use super::*;
@@ -686,7 +642,6 @@ mod runtime_actions {
   use crate::runtime::diagnostics::{DEFAULT_WIT_VERSION, resolve_wit_contract};
   use cordis_logger::OutputFormat;
   use cordis_package_wasm::WasmResourceProfile;
-
   #[derive(Debug, Default)]
   struct Parsed {
     pos: Vec<String>,
@@ -787,8 +742,7 @@ mod runtime_actions {
         (end, i) = (true, i + 1);
         continue;
       }
-      let (opt, inline, lbl) = if let Some(rest) = tok.strip_prefix("--") {
-        let (name, inl) = rest.split_once('=').map_or((rest, None), |(n, v)| (n, Some(v.to_string())));
+      let (opt, inline, lbl) = if let Some((name, inl)) = split_long_opt(tok) {
         let Some(&o) = idx.by_long.get(name) else {
           let ns: Vec<&str> = spec.options.iter().map(|o| o.long).collect();
           let h = find_closest_match(name, &ns).map_or_else(String::new, |m| format!(" (did you mean `--{m}`?)"));
@@ -797,17 +751,15 @@ mod runtime_actions {
         };
         (o, inl, format!("--{name}"))
       } else {
-        // POSIX Utility Syntax Guideline 5 short-flag clustering:
-        // one or more boolean short flags followed by at most one value-taking short flag.
         let body = &tok[1..];
-        let mut found_val: Option<(&'static OptSpec, Option<String>, String)> = None;
+        let mut found_val: Option<(&'static OptSpec, Option<&str>, String)> = None;
         for (byte_pos, ch) in body.char_indices() {
           let &o = idx.by_short.get(&ch).ok_or_else(|| syn(spec.name, unknown_short_opt_msg(spec, ch)))?;
           if matches!(o.kind, OptKind::Bool) {
             p.flags.insert(o.long, true);
           } else {
             let rem = &body[byte_pos + ch.len_utf8()..];
-            let inl = rem.strip_prefix('=').map(ToString::to_string).or_else(|| (!rem.is_empty()).then(|| rem.to_string()));
+            let inl = rem.strip_prefix('=').or_else(|| (!rem.is_empty()).then_some(rem));
             found_val = Some((o, inl, format!("-{ch}")));
             break;
           }
@@ -819,28 +771,14 @@ mod runtime_actions {
         val_opt
       };
       if matches!(opt.kind, OptKind::Bool) {
-        let b = match inline.as_deref() {
-          None => true,
-          Some(raw) => parse_bool_val(spec.name, &lbl, raw)?,
-        };
-        p.flags.insert(opt.long, b);
+        p.flags.insert(opt.long, inline.map_or(Ok(true), |raw| parse_bool_val(spec.name, &lbl, raw))?);
         i += 1;
       } else {
-        let v = match inline {
-          Some(v) => {
-            i += 1;
-            v
-          }
-          None => {
-            let v = args.get(i + 1).ok_or_else(|| syn(spec.name, format!("option `{lbl}` requires a value")))?;
-            i += 2;
-            v.clone()
-          }
-        };
-        if !opt.values.is_empty() && !opt.values.iter().any(|&allowed| allowed.eq_ignore_ascii_case(&v)) {
-          return Err(syn(spec.name, format_invalid_opt_value(&lbl, &v, opt.values)));
+        let v = take_opt_val(args, &mut i, inline, spec.name, || format!("option `{lbl}` requires a value"))?;
+        if !opt.values.is_empty() && !opt.values.iter().any(|&allowed| allowed.eq_ignore_ascii_case(v)) {
+          return Err(syn(spec.name, format_invalid_opt_value(&lbl, v, opt.values)));
         }
-        p.vals.entry(opt.long).or_default().push(v);
+        p.vals.entry(opt.long).or_default().push(v.to_owned());
       }
     }
     Ok(p)
@@ -856,7 +794,6 @@ mod runtime_actions {
   }
 
   define_opts! {
-    #[derive(Eq)] pub struct ScaffoldActionOptions { target: Option<String>, template: Option<String>, yes: bool, force: bool, ignore_existing: bool, git: bool, dry_run: bool }
     pub struct RunOptions { config: WorkerConfig, in_process: bool, env: EnvLoadOptions }
     pub struct DevOptions { config: WorkerConfig, build: BuildRunOptions, plugins: Vec<String>, skip_build: bool, debounce_ms: u64, hmr_port: u16, hmr_port_explicit: bool, no_hmr: bool, env: EnvLoadOptions }
     #[derive(Eq)] pub struct BuildOptions { path: String, build: BuildRunOptions, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, plugins: Vec<String>, json: bool }
@@ -871,20 +808,6 @@ mod runtime_actions {
     #[derive(Eq)] pub struct VerifyWasmOptions { wasm_path: String, sig_path: Option<String>, trust_keys: Vec<String>, plugin_name: Option<String> }
   }
 
-  impl ScaffoldActionOptions {
-    pub fn to_create_args(&self) -> crate::cli::scaffold::CreateArgs {
-      crate::cli::scaffold::CreateArgs {
-        dry_run: self.dry_run,
-        forced: self.force,
-        ignore_existing: self.ignore_existing,
-        git: self.git,
-        template: self.template.clone(),
-        yes: self.yes,
-        project: self.target.clone(),
-      }
-    }
-  }
-
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub enum ManifestAction {
     Compile { input_path: String, out_path: Option<String> },
@@ -897,8 +820,8 @@ mod runtime_actions {
   pub enum CliAction {
     None,
     Output(String),
-    Init(ScaffoldActionOptions),
-    New(ScaffoldActionOptions),
+    Init(crate::cli::scaffold::CreateArgs),
+    New(crate::cli::scaffold::CreateArgs),
     Run(RunOptions),
     Dev(Box<DevOptions>),
     Build(BuildOptions),
@@ -1019,11 +942,11 @@ mod runtime_actions {
         if force && ignore_existing {
           return Err(syn(c, "cannot use `--force` and `--ignore-existing` together"));
         }
-        let o = ScaffoldActionOptions {
-          target: p.pos.first().cloned().or_else(|| (c == "init").then(|| ".".into())),
+        let o = crate::cli::scaffold::CreateArgs {
+          project: p.pos.first().cloned().or_else(|| (c == "init").then(|| ".".into())),
           template: p.sopt("template"),
           yes: p.fl("yes"),
-          force,
+          forced: force,
           ignore_existing,
           git: p.fl("git"),
           dry_run: p.fl("dry-run"),
@@ -1083,11 +1006,12 @@ mod runtime_actions {
       }
       "config" => {
         p.max_pos(c, 1)?;
+        let format = p.opt("format").map(|f| ConfigFormat::parse(f).map_err(|e| syn(c, e))).transpose()?.unwrap_or_default();
         Ok(CliAction::Config(ConfigOptions {
           path,
           env,
           config_overrides: merge_overrides(base.config_overrides, &p, c)?,
-          format: p.opt("format").map(|f| ConfigFormat::parse(f).map_err(|e| syn(c, e))).transpose()?.unwrap_or_default(),
+          format,
           key: p.sopt("key"),
           origins: p.fl("origins"),
           diff: p.sopt("diff"),
@@ -1185,10 +1109,10 @@ pub mod scaffold {
   use serde::{Deserialize, Serialize};
   use std::path::{Component, Path, PathBuf};
 
-  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-  pub struct TemplateFile {
-    pub path: &'static str,
-    pub contents: &'static str,
+  pub_structs! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct TemplateFile { path: &'static str, contents: &'static str }
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] pub struct CreateArgs { dry_run: bool, forced: bool, ignore_existing: bool, git: bool, template: Option<String>, yes: bool, project: Option<String> }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct ScaffoldOptions { name: String, version: String, template: String }
   }
   const fn tf(path: &'static str, contents: &'static str) -> TemplateFile {
     TemplateFile { path, contents }
@@ -1282,23 +1206,6 @@ pub mod scaffold {
     format!("unknown template \"{tpl}\".{}Supported templates: {SUPPORTED_TEMPLATE_NAMES}", h.as_deref().unwrap_or(" "))
   }
 
-  #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct CreateArgs {
-    pub dry_run: bool,
-    pub forced: bool,
-    pub ignore_existing: bool,
-    pub git: bool,
-    pub template: Option<String>,
-    pub yes: bool,
-    pub project: Option<String>,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct ScaffoldOptions {
-    pub name: String,
-    pub version: String,
-    pub template: String,
-  }
   impl Default for ScaffoldOptions {
     fn default() -> Self {
       Self { name: "cordis".into(), version: env!("CARGO_PKG_VERSION").into(), template: "rust-app".into() }
@@ -1459,7 +1366,6 @@ pub mod scaffold {
       }
       Ok(())
     }
-
     #[doc(hidden)]
     pub fn ensure_safe_overwrite_target(root: &Path, cwd: &Path, proj: &str) -> Result<(), String> {
       match cordis_fs::canonicalize_confined(root, cwd, true) {
@@ -1468,7 +1374,6 @@ pub mod scaffold {
         Err(cordis_fs::ConfineError::BaseIo(e) | cordis_fs::ConfineError::TargetIo(e)) => Err(e.to_string()),
       }
     }
-
     #[doc(hidden)]
     pub fn prepare_dir(r: &Path, cwd: &Path, p: &str, st: &TargetState, ign: bool) -> Result<(), String> {
       (|| -> Res {
@@ -1493,7 +1398,6 @@ pub mod scaffold {
       })()
       .map_err(|e| e.to_string())
     }
-
     #[doc(hidden)]
     pub fn write_template_files(root: &Path, proj: &str, tpl: BuiltinTemplate, ign: bool) -> Result<(), String> {
       let mut log = Vec::new();
@@ -1534,7 +1438,6 @@ pub mod scaffold {
       }
       res.map_err(|e| e.to_string())
     }
-
     fn pick_tpl<R: BufRead>(a: &CreateArgs, o: &ScaffoldOptions, r: &mut R) -> Res<BuiltinTemplate> {
       let t = a.template.as_deref().unwrap_or("").trim();
       if !t.is_empty() {
@@ -1561,7 +1464,6 @@ pub mod scaffold {
       }
     }
   }
-
   #[cfg(not(target_arch = "wasm32"))]
   pub use native::{TargetState, ensure_safe_overwrite_target, prepare_dir, run_scaffold_with_args, run_scaffold_with_args_reader, write_template_files};
 }
@@ -1576,99 +1478,83 @@ pub mod env {
     DEFAULT_MAX_ENV_FILE_BYTES, EnvConfig, EnvError, EnvMap, EnvParseDiagnostic, EnvParseDiagnosticKind, EnvValueSource, FileReader, LoadedEnv, ParsedEnvEntry, expand_env, is_sensitive_key,
     load_env_from_files, load_env_with_config, parse_dotenv, parse_dotenv_with_diagnostics, parser, try_resolve_env_files,
   };
-
   /// Shared `.env` cascade loader for CLI commands (`check`, `doctor`, `config`, `run`, `dev`, `build`).
   #[cfg(feature = "runtime")]
   pub mod loader {
-    #[cfg(not(target_arch = "wasm32"))]
-    use std::collections::BTreeMap;
-
-    #[cfg(not(target_arch = "wasm32"))]
-    use cordis_fs::env::{
-      DEFAULT_MAX_ENV_FILE_BYTES, EnvConfig, EnvError, EnvLoadOptions, EnvMap, EnvValueSource, FileReader, FsFileReader, load_env_from_files, read_bounded_regular_file, try_resolve_env_files,
-    };
     use cordis_fs::env::{EnvParseDiagnostic, LoadedEnv};
-
-    #[derive(Debug, Clone, PartialEq)]
-    pub struct CliEnvResult {
-      pub loaded: LoadedEnv,
-      pub disabled: bool,
-      pub mode: String,
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn resolve_effective_mode(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> String {
-      opts.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()).or_else(|| penv.get("CORDIS_ENV").map(|m| m.trim()).filter(|m| !m.is_empty())).unwrap_or("development").to_string()
+    pub_structs! {
+      #[derive(Debug, Clone, PartialEq)] pub struct CliEnvResult { loaded: LoadedEnv, disabled: bool, mode: String }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn build_env_config(opts: &EnvLoadOptions) -> EnvConfig {
-      EnvConfig { mode: opts.mode.clone(), env_file_path: opts.env_files.clone(), ..EnvConfig::default() }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn resolve_cli_env_files(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> Result<Vec<String>, EnvError> {
-      if opts.env_files.is_empty() {
-        return try_resolve_env_files(&build_env_config(opts), penv);
+    mod native {
+      use super::*;
+      use cordis_fs::env::{
+        DEFAULT_MAX_ENV_FILE_BYTES, EnvConfig, EnvError, EnvLoadOptions, EnvMap, EnvValueSource, FileReader, FsFileReader, load_env_from_files, read_bounded_regular_file, try_resolve_env_files,
+      };
+      use std::collections::BTreeMap;
+      pub fn resolve_effective_mode(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> String {
+        opts.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()).or_else(|| penv.get("CORDIS_ENV").map(|m| m.trim()).filter(|m| !m.is_empty())).unwrap_or("development").to_string()
       }
-      opts
-        .env_files
-        .iter()
-        .map(|raw| {
-          if raw.as_bytes().contains(&0) {
-            Err(EnvError::Config("env_file_path must not contain NUL bytes".into()))
-          } else if raw.trim().is_empty() {
-            Err(EnvError::Config("env_file_path must not contain empty file paths".into()))
-          } else {
-            Ok(raw.trim().to_string())
-          }
-        })
-        .collect()
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn load_cli_env_with_reader(reader: &dyn FileReader, penv: &BTreeMap<String, String>, opts: &EnvLoadOptions) -> Result<CliEnvResult, EnvError> {
-      let mode = resolve_effective_mode(opts, penv);
-      if opts.no_env {
-        let sources = penv.keys().map(|k| (k.clone(), EnvValueSource::ProcessEnv)).collect();
-        return Ok(CliEnvResult { loaded: LoadedEnv { env: EnvMap::new(penv.clone()), file_keys: Vec::new(), diagnostics: Vec::new(), sources }, disabled: true, mode });
+      pub fn build_env_config(opts: &EnvLoadOptions) -> EnvConfig {
+        EnvConfig { mode: opts.mode.clone(), env_file_path: opts.env_files.clone(), ..EnvConfig::default() }
       }
-      let cfg = build_env_config(opts);
-      let files = if opts.env_files.is_empty() { try_resolve_env_files(&cfg, penv)? } else { resolve_cli_env_files(opts, penv)? };
-      let loaded = load_env_from_files(reader, penv, &files, !opts.env_files.is_empty(), &cfg)?;
-      Ok(CliEnvResult { loaded, disabled: false, mode })
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    struct ExplicitCliEnvReader(std::path::PathBuf);
-    #[cfg(not(target_arch = "wasm32"))]
-    impl FileReader for ExplicitCliEnvReader {
-      fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
-        if path.as_bytes().contains(&0) {
-          return Err(EnvError::Config(format!("{path}: path contains NUL byte")));
+      pub fn resolve_cli_env_files(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> Result<Vec<String>, EnvError> {
+        if opts.env_files.is_empty() {
+          return try_resolve_env_files(&build_env_config(opts), penv);
         }
-        let full = cordis_fs::resolve_relative_path(&self.0, path);
-        read_bounded_regular_file(&full, &full, DEFAULT_MAX_ENV_FILE_BYTES)
+        opts
+          .env_files
+          .iter()
+          .map(|raw| {
+            if raw.as_bytes().contains(&0) {
+              Err(EnvError::Config("env_file_path must not contain NUL bytes".into()))
+            } else if raw.trim().is_empty() {
+              Err(EnvError::Config("env_file_path must not contain empty file paths".into()))
+            } else {
+              Ok(raw.trim().to_string())
+            }
+          })
+          .collect()
+      }
+      pub fn load_cli_env_with_reader(reader: &dyn FileReader, penv: &BTreeMap<String, String>, opts: &EnvLoadOptions) -> Result<CliEnvResult, EnvError> {
+        let mode = resolve_effective_mode(opts, penv);
+        if opts.no_env {
+          let sources = penv.keys().map(|k| (k.clone(), EnvValueSource::ProcessEnv)).collect();
+          return Ok(CliEnvResult { loaded: LoadedEnv { env: EnvMap::new(penv.clone()), file_keys: Vec::new(), diagnostics: Vec::new(), sources }, disabled: true, mode });
+        }
+        let cfg = build_env_config(opts);
+        let files = if opts.env_files.is_empty() { try_resolve_env_files(&cfg, penv)? } else { resolve_cli_env_files(opts, penv)? };
+        let loaded = load_env_from_files(reader, penv, &files, !opts.env_files.is_empty(), &cfg)?;
+        Ok(CliEnvResult { loaded, disabled: false, mode })
+      }
+      struct ExplicitCliEnvReader(std::path::PathBuf);
+      impl FileReader for ExplicitCliEnvReader {
+        fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
+          if path.as_bytes().contains(&0) {
+            return Err(EnvError::Config(format!("{path}: path contains NUL byte")));
+          }
+          let full = cordis_fs::resolve_relative_path(&self.0, path);
+          read_bounded_regular_file(&full, &full, DEFAULT_MAX_ENV_FILE_BYTES)
+        }
+      }
+      pub fn resolve_env_base_dir(config_path: &str) -> std::path::PathBuf {
+        cordis_fs::non_empty_parent(std::path::Path::new(config_path)).map_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")), std::path::Path::to_path_buf)
+      }
+      pub fn load_cli_env_for_config(config_path: &str, opts: &EnvLoadOptions) -> Result<CliEnvResult, EnvError> {
+        load_cli_env_for_config_with_process_env(config_path, opts, &std::env::vars().collect())
+      }
+      pub fn load_cli_env_for_config_with_process_env(config_path: &str, opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> Result<CliEnvResult, EnvError> {
+        let base_dir = resolve_env_base_dir(config_path);
+        if !opts.env_files.is_empty() { load_cli_env_with_reader(&ExplicitCliEnvReader(base_dir), penv, opts) } else { load_cli_env_with_reader(&FsFileReader::new(base_dir), penv, opts) }
       }
     }
-
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn resolve_env_base_dir(config_path: &str) -> std::path::PathBuf {
-      cordis_fs::non_empty_parent(std::path::Path::new(config_path)).map_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")), std::path::Path::to_path_buf)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn load_cli_env_for_config(config_path: &str, opts: &EnvLoadOptions) -> Result<CliEnvResult, EnvError> {
-      load_cli_env_for_config_with_process_env(config_path, opts, &std::env::vars().collect())
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn load_cli_env_for_config_with_process_env(config_path: &str, opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> Result<CliEnvResult, EnvError> {
-      let base_dir = resolve_env_base_dir(config_path);
-      if !opts.env_files.is_empty() { load_cli_env_with_reader(&ExplicitCliEnvReader(base_dir), penv, opts) } else { load_cli_env_with_reader(&FsFileReader::new(base_dir), penv, opts) }
-    }
-
+    pub use native::*;
     const DANGEROUS_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "RUSTC", "RUSTDOC", "CARGO_BUILD_", "CARGO_TARGET_", "CARGO_ENV_", "CARGO_REGISTRIES_", "CARGO_HTTP_", "CARGO_NET_"];
     const DANGEROUS_ENV_EXACT: &[&str] = &[
       "PATH", "IFS", "ENV", "BASH_ENV", "ZDOTDIR", "GCONV_PATH", "LOCPATH", "HOSTALIASES", "RESOLV_HOST_CONF", "TMPDIR", "WASI_SDK_PATH", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_HOME",
       "PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE", "NODE_OPTIONS", "NODE_PATH", "GOFLAGS", "GOENV", "GOPATH", "GOCACHE", "CC", "CXX",
     ];
-
     /// Returns `true` if `key` is an invalid or security-sensitive environment variable name.
     pub fn is_dangerous_env_key(key: &str) -> bool {
       let t = key.trim();
@@ -1701,7 +1587,6 @@ pub mod env {
       }
     }
   }
-
   #[cfg(not(target_arch = "wasm32"))]
   #[doc(hidden)]
   pub mod io {

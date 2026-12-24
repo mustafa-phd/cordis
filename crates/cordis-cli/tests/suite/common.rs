@@ -180,37 +180,66 @@ pub(crate) async fn wait_watcher_ready(watcher: &std::sync::Arc<cordis_fs::Watch
   tokio::time::timeout(std::time::Duration::from_secs(4), rx).await.expect("watcher ready timeout").expect("watcher ready signal");
 }
 
-/// Wrapper over a streaming ntex SSE response body for deterministic chunk polling.
+/// Wrapper over a streaming cordis-server SSE response body for deterministic chunk polling.
 #[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
-pub(crate) struct SseBodyStream(std::pin::Pin<Box<ntex::http::body::ResponseBody<ntex::http::body::Body>>>);
+pub(crate) struct SseBodyStream(cordis_server::BoxByteStream);
 
 #[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
 impl SseBodyStream {
-  pub(crate) fn from_response(resp: &mut ntex::web::HttpResponse) -> Self {
-    let body = resp.take_body();
-    assert!(
-      matches!(body, ntex::http::body::ResponseBody::Body(ntex::http::body::Body::Message(_)) | ntex::http::body::ResponseBody::Other(ntex::http::body::Body::Message(_))),
-      "expected streaming SSE body, got {body:?}"
-    );
-    Self(Box::pin(body))
+  pub(crate) fn from_response(resp: &mut cordis_server::HttpResponseData) -> Self {
+    match std::mem::replace(&mut resp.body, cordis_server::FinalizedBody::Empty) {
+      cordis_server::FinalizedBody::Stream { stream, .. } => Self(stream.into_inner().expect("stream lock")),
+      _ => panic!("expected streaming SSE body"),
+    }
   }
 
-  pub(crate) async fn next_chunk_raw(&mut self) -> Option<Result<ntex::util::Bytes, std::rc::Rc<dyn std::error::Error>>> {
-    use ntex::http::body::MessageBody;
-
-    std::future::poll_fn(|cx| self.0.as_mut().poll_next_chunk(cx)).await
+  pub(crate) async fn next_chunk_raw(&mut self) -> Option<Result<Vec<u8>, cordis_server::ServerError>> {
+    futures_util::StreamExt::next(&mut self.0).await.map(|r| r.map(|b| b.to_vec()))
   }
 
   pub(crate) async fn next_chunk(&mut self) -> String {
     let chunk = tokio::time::timeout(std::time::Duration::from_secs(2), self.next_chunk_raw()).await.expect("SSE chunk timeout").expect("SSE stream ended").expect("SSE chunk ok");
-    String::from_utf8(chunk.to_vec()).expect("UTF-8 SSE")
+    String::from_utf8(chunk).expect("UTF-8 SSE")
   }
 }
 
-/// Reads the first SSE chunk from a streaming ntex `HttpResponse`.
+/// Reads the first SSE chunk from a streaming cordis-server `HttpResponseData`.
 #[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
-pub(crate) async fn next_sse_chunk(resp: &mut ntex::web::HttpResponse) -> String {
+pub(crate) async fn next_sse_chunk(resp: &mut cordis_server::HttpResponseData) -> String {
   SseBodyStream::from_response(resp).next_chunk().await
+}
+
+#[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
+pub(crate) struct HmrTestClient {
+  _ctx: cordis_core::Context,
+  server: cordis_server::Server,
+  handle: std::sync::Arc<cordis_server::FallbackHandle>,
+}
+
+#[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
+impl Drop for HmrTestClient {
+  fn drop(&mut self) {
+    self.handle.dispose();
+  }
+}
+
+#[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
+impl HmrTestClient {
+  pub(crate) fn new(ctrl: &cordis_cli::builder::hmr::HmrHttpControl) -> Self {
+    let ctx = cordis_core::Context::new();
+    let server = cordis_server::Server::new_in_memory(&ctx, cordis_server::ServerConfig::default()).expect("in-memory server");
+    let handle = ctrl.mount(&ctx, &server).expect("mount HMR HTTP control");
+    Self { _ctx: ctx, server, handle }
+  }
+
+  pub(crate) async fn send(&self, method: &str, uri: &str, headers: &[(&str, &str)], body: &[u8]) -> cordis_server::HttpResponseData {
+    let mut hdrs = cordis_server::Headers::new();
+    for (k, v) in headers {
+      hdrs.append(*k, *v);
+    }
+    let req = cordis_server::Request::new(method, uri, hdrs, (!body.is_empty()).then(|| body.to_vec()), cordis_server::BodyLimit::default());
+    self.server.inject(req).await
+  }
 }
 
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
@@ -490,10 +519,11 @@ pub(crate) mod wasm_helpers {
   }
 
   #[cfg(feature = "hmr")]
-  pub(crate) fn extract_body_bytes(resp: ntex::web::HttpResponse) -> ntex::util::Bytes {
-    match resp.body() {
-      ntex::http::body::ResponseBody::Body(ntex::http::body::Body::Bytes(bytes)) => bytes.clone(),
-      other => panic!("expected in-memory Bytes body, got: {other:?}"),
+  pub(crate) fn extract_body_bytes(resp: cordis_server::HttpResponseData) -> Vec<u8> {
+    match resp.body {
+      cordis_server::FinalizedBody::Bytes(bytes) => bytes.to_vec(),
+      cordis_server::FinalizedBody::Empty => Vec::new(),
+      _ => panic!("expected in-memory Bytes body"),
     }
   }
 }

@@ -359,24 +359,22 @@ async fn include_accepts_typed_wasm_manifests_and_enforces_signed_sidecar_immuta
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hmr_sse_stream_encodes_reload_events_with_wire_envelope() {
   use cordis_cli::builder::hmr::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, WasmHmr};
-  use ntex::util::Bytes;
-  use ntex::web::test::TestRequest;
 
   let ctx = Context::new();
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
   let hmr = WasmHmr::with_defaults(ctx, loader);
   let ctrl = HmrHttpControl::new(hmr.clone());
   let token = ctrl.auth_token().to_owned();
+  let client = crate::common::HmrTestClient::new(&ctrl);
 
-  let req_js = TestRequest::get().uri(HMR_CLIENT_ROUTE).header("host", "127.0.0.1:3000").to_http_request();
-  let resp_js = ctrl.handle_ntex_request(&req_js, Bytes::new()).await;
-  assert_eq!(resp_js.status(), 200);
-  let cookie_token = resp_js.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().trim().strip_prefix(&format!("{HMR_SESSION_COOKIE_NAME}=")).unwrap().to_owned();
+  let resp_js = client.send("GET", HMR_CLIENT_ROUTE, &[("host", "127.0.0.1:3000")], &[]).await;
+  assert_eq!(resp_js.status, 200);
+  let cookie_token = resp_js.headers.get("set-cookie").unwrap().split(';').next().unwrap().trim().strip_prefix(&format!("{HMR_SESSION_COOKIE_NAME}=")).unwrap().to_owned();
   assert_ne!(cookie_token, token);
 
-  let req = TestRequest::get().uri(HMR_EVENTS_ROUTE).header("host", "127.0.0.1:3000").header("cookie", format!("{HMR_SESSION_COOKIE_NAME}={cookie_token}")).to_http_request();
-  let mut resp = ctrl.handle_ntex_request(&req, Bytes::new()).await;
-  assert_eq!(resp.status(), 200);
+  let cookie_hdr = format!("{HMR_SESSION_COOKIE_NAME}={cookie_token}");
+  let mut resp = client.send("GET", HMR_EVENTS_ROUTE, &[("host", "127.0.0.1:3000"), ("cookie", &cookie_hdr)], &[]).await;
+  assert_eq!(resp.status, 200);
 
   let _ = hmr.publish_custom_event("ui:refresh", "v2").expect("publish custom event");
 
