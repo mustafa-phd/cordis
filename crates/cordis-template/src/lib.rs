@@ -1341,7 +1341,7 @@ impl<'a> Scanner<'a> {
             && let Some((op, routed)) = self.try_scan_tag(named_slots.is_some())?
           {
             Self::flush_lit(&mut ops, &mut lit);
-            if let (Some(slots), Some(sname)) = (named_slots.as_deref_mut(), routed) {
+            if let (Some(slots), Some(sname)) = (named_slots.as_deref_mut(), routed.filter(|s| s != DEFAULT_SLOT)) {
               slots.entry(sname).or_default().push(op);
             } else {
               ops.push(op);
@@ -1351,8 +1351,16 @@ impl<'a> Scanner<'a> {
               let (open, mut elem_ops, mut elem_lit, mut detected_slot) = (self.i, Vec::new(), String::new(), None);
               let (tag_name, self_closing) = self.scan_html_start_tag(&mut elem_ops, &mut elem_lit, Some(&mut detected_slot))?;
               if let Some(sname) = detected_slot {
-                Self::flush_lit(&mut ops, &mut lit);
-                slots.entry(sname).or_default().extend(self.finish_slotted_html_element(open, tag_name, self_closing, elem_ops, elem_lit)?);
+                let slotted_ops = self.finish_slotted_html_element(open, tag_name, self_closing, elem_ops, elem_lit)?;
+                if sname == DEFAULT_SLOT {
+                  if !slotted_ops.is_empty() {
+                    Self::flush_lit(&mut ops, &mut lit);
+                    Self::push_ops(&mut ops, slotted_ops);
+                  }
+                } else {
+                  Self::flush_lit(&mut ops, &mut lit);
+                  Self::push_ops(slots.entry(sname).or_default(), slotted_ops);
+                }
               } else {
                 if !elem_ops.is_empty() {
                   Self::flush_lit(&mut ops, &mut lit);
@@ -1464,7 +1472,11 @@ impl<'a> Scanner<'a> {
       && let Some((sname, mut elem)) = extract_raw_open_tag_slot(tag, &header[nlen..])
     {
       elem.push_str(&self.src[after_open..full_end]);
-      Self::push_lit(slots.entry(sname).or_default(), elem);
+      if sname == DEFAULT_SLOT {
+        lit.push_str(&elem);
+      } else {
+        Self::push_lit(slots.entry(sname).or_default(), elem);
+      }
     } else {
       lit.push_str(&self.src[open..full_end]);
     }
@@ -2836,21 +2848,33 @@ impl TemplateCache {
   }
   #[cfg(target_arch = "wasm32")]
   fn update_path_index(&mut self, _id: TemplateId, _path: &Path, _add: bool) {}
+  fn max_unbound(&self) -> usize {
+    self.max_artifacts.saturating_mul(2)
+  }
   pub fn set_max_artifacts(&mut self, cap: usize) {
     self.max_artifacts = cap.max(1);
     self.evict_paths_to(self.max_artifacts);
-    self.prune_unbound_to(self.max_artifacts.saturating_mul(2));
+    self.prune_unbound_to(self.max_unbound());
+  }
+  fn prune_unbound_entry(&mut self, tid: TemplateId) {
+    let Some(rdeps) = self.entries.get_mut(&tid).filter(|e| e.hash.is_none()).map(|e| std::mem::take(&mut e.rdeps)) else {
+      return;
+    };
+    for parent in rdeps {
+      if let Some(p) = self.entries.get_mut(&parent) {
+        p.deps.remove(&tid);
+      }
+    }
+    self.set_dependencies_inner(tid, HashSet::new());
+    self.prune_if_orphan(tid);
   }
   fn prune_unbound_to(&mut self, target: usize) {
     while self.entries.len().saturating_sub(self.bound_paths) > target {
       let Some(tid) = self.unbound_queue.pop_front() else { break };
-      if self.entries.get(&tid).is_some_and(|e| e.hash.is_none() && e.rdeps.is_empty()) {
-        self.set_dependencies_inner(tid, HashSet::new());
-        self.prune_if_orphan(tid);
-      }
+      self.prune_unbound_entry(tid);
     }
     if self.unbound_queue.len() > target.saturating_mul(2).saturating_add(64) {
-      self.unbound_queue.retain(|tid| self.entries.get(tid).is_some_and(|e| e.hash.is_none() && e.rdeps.is_empty()));
+      self.unbound_queue.retain(|tid| self.entries.get(tid).is_some_and(|e| e.hash.is_none()));
     }
   }
   pub fn max_artifacts(&self) -> usize {
@@ -2956,12 +2980,12 @@ impl TemplateCache {
     }
   }
   fn evict_paths_to(&mut self, target: usize) {
-    let (mut detached, mut detached_paths) = (Vec::new(), Vec::new());
+    let (mut detached, mut detached_paths, mut cleared_ref, mut queued_unbound) = (Vec::new(), Vec::new(), false, false);
     while self.bound_paths > target {
       let Some((tid, g)) = self.evict_queue.pop_front() else { break };
       let Some(entry) = self.entries.get(&tid).filter(|e| e.hash.is_some() && e.path_gen == g) else { continue };
       if entry.referenced.swap(false, AtomicOrdering::AcqRel) {
-        self.resolved.eviction_epoch.fetch_add(1, AtomicOrdering::Release);
+        cleared_ref = true;
         self.evict_queue.push_back((tid, g));
         continue;
       }
@@ -2970,13 +2994,23 @@ impl TemplateCache {
         self.release_ref(tid, h);
         self.set_dependencies_inner(tid, HashSet::new());
         self.prune_if_orphan(tid);
+        if self.entries.contains_key(&tid) {
+          self.unbound_queue.push_back(tid);
+          queued_unbound = true;
+        }
         detached.push(tid);
         detached_paths.push(path);
       }
     }
+    if cleared_ref {
+      self.resolved.eviction_epoch.fetch_add(1, AtomicOrdering::Release);
+    }
     if !detached.is_empty() {
       let affected = self.reverse_dependents_many(detached);
       self.resolved.invalidate_paths(detached_paths.iter().map(Arc::as_ref).chain(affected.iter().filter_map(|id| self.entries.get(id).map(|e| e.path.as_ref()))));
+    }
+    if queued_unbound {
+      self.prune_unbound_to(self.max_unbound());
     }
   }
   fn release_ref(&mut self, id: TemplateId, hash: Blake3Hash) {
@@ -3004,7 +3038,8 @@ impl TemplateCache {
       self.release_ref(id, p);
     }
     self.artifacts.entry(hash).or_insert_with(|| Artifact { tpl: Arc::clone(tpl), ids: HashSet::new() }).ids.insert(id);
-    let deps = tpl.imports.iter().filter_map(|i| resolve_rel(path, &i.path)).map(|p| self.intern_path_raw(p)).filter(|&d| d != id).collect();
+    let interned_deps: Vec<TemplateId> = tpl.imports.iter().filter_map(|i| resolve_rel(path, &i.path)).map(|p| self.intern_path_bounded(p)).filter(|&d| d != id).collect();
+    let deps = interned_deps.into_iter().filter(|d| self.entries.contains_key(d)).collect();
     self.set_dependencies_inner(id, deps);
     let affected = self.reverse_dependents_many([id]);
     self.invalidate_resolved(&affected);
@@ -3038,15 +3073,17 @@ impl TemplateCache {
     self.entries.insert(id, Entry::new(path));
     id
   }
-  pub fn intern_path(&mut self, path: impl AsRef<Path>) -> TemplateId {
-    let pb = normalize_path(path.as_ref());
+  fn intern_path_bounded(&mut self, pb: PathBuf) -> TemplateId {
     if let Some(&id) = self.path_to_id.get(pb.as_path()) {
       return id;
     }
-    self.prune_unbound_to(self.max_artifacts.saturating_mul(2).saturating_sub(1));
+    self.prune_unbound_to(self.max_unbound().saturating_sub(1));
     let id = self.intern_path_raw(pb);
     self.unbound_queue.push_back(id);
     id
+  }
+  pub fn intern_path(&mut self, path: impl AsRef<Path>) -> TemplateId {
+    self.intern_path_bounded(normalize_path(path.as_ref()))
   }
   fn set_dependencies_inner(&mut self, parent: TemplateId, deps: HashSet<TemplateId>) {
     let old_deps = self.entries.get_mut(&parent).map(|e| std::mem::take(&mut e.deps)).unwrap_or_default();

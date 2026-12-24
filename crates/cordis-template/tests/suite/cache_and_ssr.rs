@@ -2172,3 +2172,95 @@ fn clock_eviction_retains_hot_hits_under_concurrent_rendering_and_shrinking() {
   assert!(svc.get_by_path("hot/Page.cordis").is_some(), "hot page should survive CLOCK eviction");
   assert!(svc.get_by_path("hot/Leaf.cordis").is_some(), "hot leaf component should survive CLOCK eviction");
 }
+
+#[test]
+fn bind_caps_missing_import_unbound_entries_and_preserves_bound_edges() {
+  let mut cache = TemplateCache::new();
+  cache.set_max_artifacts(4);
+  let max_unbound = cache.max_artifacts() * 2;
+
+  // 1. A single template referencing many non-existent imports must respect max_unbound().
+  let mut many_imports = String::from("---\n");
+  for i in 0..60 {
+    many_imports.push_str(&format!("import M{i} from \"./missing_{i}.cordis\";\n"));
+  }
+  many_imports.push_str("---\n<p>single</p>");
+  cache.compile_and_insert("pages/single.cordis", &many_imports).unwrap();
+  assert!(cache.get_by_path("pages/single.cordis").is_some());
+  assert!(cache.entry_count() <= 1 + max_unbound, "unbound missing imports must be capped, got {}", cache.entry_count());
+
+  // 2. Multiple bound templates referencing many non-existent imports must stay within bound + max_unbound
+  //    while preserving bound entries and active dependency edges to real components.
+  cache.invalidate_path("pages/single.cordis");
+  let real = cache.compile_and_insert("components/Real.cordis", "<b>real</b>").unwrap();
+  for page_idx in 0..3 {
+    let mut src = String::from("---\nimport Real from \"../components/Real.cordis\";\n");
+    for i in 0..30 {
+      src.push_str(&format!("import G{i} from \"../ghost/p{page_idx}_m{i}.cordis\";\n"));
+    }
+    src.push_str("---\n<main><Real /></main>");
+    cache.compile_and_insert(format!("pages/p{page_idx}.cordis"), &src).unwrap();
+    assert!(cache.entry_count() <= 4 + max_unbound, "entry_count exceeded bound + max_unbound: {}", cache.entry_count());
+  }
+
+  // Bound templates remain intact and active dependency edges to `Real.cordis` still invalidate dependents.
+  assert!(cache.get_by_path("components/Real.cordis").is_some());
+  assert!(cache.get_by_path("pages/p0.cordis").is_some());
+  assert!(cache.get_by_path("pages/p1.cordis").is_some());
+  assert!(cache.get_by_path("pages/p2.cordis").is_some());
+
+  let invalidated = cache.invalidate_path("components/Real.cordis");
+  assert!(invalidated.contains(&real.id));
+  assert!(cache.get_by_path("pages/p0.cordis").is_none());
+  assert!(cache.get_by_path("pages/p1.cordis").is_none());
+  assert!(cache.get_by_path("pages/p2.cordis").is_none());
+
+  // 3. Repeated re-binds of a path with distinct missing imports remain bounded and shrink cleanly.
+  for round in 0..20 {
+    let mut src = String::from("---\n");
+    for i in 0..12 {
+      src.push_str(&format!("import R{i} from \"./round_{round}_m{i}.cordis\";\n"));
+    }
+    src.push_str(&format!("---\n<p>round-{round}</p>"));
+    cache.compile_and_insert("pages/churn.cordis", &src).unwrap();
+    assert!(cache.entry_count() <= 1 + max_unbound, "re-bind churn exceeded cap: {}", cache.entry_count());
+  }
+
+  cache.set_max_artifacts(2);
+  assert!(cache.entry_count() <= 2 + 4, "shrinking cap must bound entries, got {}", cache.entry_count());
+}
+
+#[test]
+fn clock_eviction_second_chance_and_bounds_under_pressure() {
+  let mut cache = TemplateCache::new();
+  cache.set_max_artifacts(4);
+
+  cache.compile_and_insert("a.cordis", "<p>a</p>").unwrap();
+  cache.compile_and_insert("b.cordis", "<p>b</p>").unwrap();
+  cache.compile_and_insert("c.cordis", "<p>c</p>").unwrap();
+  cache.compile_and_insert("d.cordis", "<p>d</p>").unwrap();
+
+  // Touch `a` and `b` so they get a CLOCK second chance.
+  assert!(cache.get_by_path("a.cordis").is_some());
+  assert!(cache.get_by_path("b.cordis").is_some());
+
+  // Inserting `e` and `f` sweeps past `a` and `b` (clearing their reference bits and requeuing them)
+  // and evicts unreferenced `c` and `d`. Queue order becomes [a(0), b(0), e(0), f(0)].
+  cache.compile_and_insert("e.cordis", "<p>e</p>").unwrap();
+  cache.compile_and_insert("f.cordis", "<p>f</p>").unwrap();
+  assert!(cache.get_by_path("c.cordis").is_none(), "unreferenced c should be evicted");
+  assert!(cache.get_by_path("d.cordis").is_none(), "unreferenced d should be evicted");
+  assert_eq!(cache.artifact_count(), 4);
+  assert_eq!(cache.entry_count(), 4);
+
+  // Without re-touching `a` or `b`, inserting `g` and `h` must now evict `a` and `b`
+  // (proving their second-chance reference bits were cleared on the prior sweep).
+  cache.compile_and_insert("g.cordis", "<p>g</p>").unwrap();
+  cache.compile_and_insert("h.cordis", "<p>h</p>").unwrap();
+  assert!(cache.get_by_path("a.cordis").is_none(), "a should be evicted once its second chance is consumed");
+  assert!(cache.get_by_path("b.cordis").is_none(), "b should be evicted once its second chance is consumed");
+  assert!(cache.get_by_path("e.cordis").is_some(), "e should still be present");
+  assert!(cache.get_by_path("f.cordis").is_some(), "f should still be present");
+  assert_eq!(cache.artifact_count(), 4);
+  assert_eq!(cache.entry_count(), 4);
+}
