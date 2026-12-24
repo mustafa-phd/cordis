@@ -1616,10 +1616,16 @@ mod host_abi_and_ledger {
     tampered_nb.body.not_before = Some(500);
     assert!(matches!(verify_wasm_envelope_at(&store, &wasm, &tampered_nb, Some("win-plugin"), None, 1_500), Err(WasmHostError::InvalidSignature { .. })));
 
-    // 5. Inverted window in a deserialized/tampered envelope is rejected.
+    // 5. Inverted window in a deserialized/tampered envelope is rejected both in-memory and at wire decode time.
     let mut tampered_inv = env.clone();
     tampered_inv.body.not_before = Some(3_000);
     tampered_inv.body.expires_at = Some(2_000);
+    let inv_wire_bytes = encode_wasm_envelope(&tampered_inv).expect("encode inverted envelope for wire decode test");
+    let inv_decode_err = decode_wasm_envelope(&inv_wire_bytes).unwrap_err();
+    assert!(
+      matches!(inv_decode_err, WasmHostError::InvalidSignatureEnvelope { ref reason } if reason.contains("inverted")),
+      "expected wire-level InvalidSignatureEnvelope for inverted window, got {inv_decode_err:?}"
+    );
     assert!(matches!(verify_wasm_envelope_at(&store, &wasm, &tampered_inv, Some("win-plugin"), None, 2_500), Err(WasmHostError::InvalidSignatureEnvelope { .. })));
 
     // 6. WasmPluginLoader rejects expired and not-yet-valid artifacts and records `wasm.rejected` in the ledger.
@@ -1636,12 +1642,83 @@ mod host_abi_and_ledger {
     let future_ts = u64::MAX - 10;
     let future_env = sign_wasm_artifact_deterministic_with_window(kp.secret_key(), &wasm, Some("future-plugin".into()), None, Some(future_ts), None).unwrap();
     let future_err = loader
-      .compile(WasmSource::Bytes { name: "future-plugin".into(), bytes: wasm }, CompileOptions { envelope: Some(future_env), ..CompileOptions::default() })
+      .compile(WasmSource::Bytes { name: "future-plugin".into(), bytes: wasm.clone() }, CompileOptions { envelope: Some(future_env), ..CompileOptions::default() })
       .await
       .err()
       .expect("not-yet-valid artifact must fail");
     assert!(matches!(future_err, WasmHostError::SignatureNotYetValid { not_before, .. } if not_before == future_ts), "expected SignatureNotYetValid, got {future_err:?}");
 
     assert!(loader.ledger_len() >= 2, "expected at least 2 wasm.rejected ledger entries, got {}", loader.ledger_len());
+
+    // 7. TrustGatedPassthrough fallback with expired / not-yet-valid signature & key validity windows.
+    use cordis_package_wasm::{WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmPluginManifest};
+
+    let fallback_caps = WasmCapabilitySet::deny_all().with_allowed_inject(["safe"]);
+    let base_manifest = WasmPluginManifest::new("windowed-passthrough").with_inject(["safe", "privileged"]);
+
+    // 7a. Expired signature window -> resolve_manifest_inject falls back, compile rejects with SignatureExpired.
+    let expired_sig = sign_wasm_artifact_deterministic_with_window(kp.secret_key(), &wasm, Some(base_manifest.name.clone()), Some(&base_manifest), Some(1), Some(2)).unwrap();
+    let expired_manifest = base_manifest.clone().with_signature(expired_sig);
+    let passthrough_loader = WasmPluginLoader::with_defaults()
+      .unwrap()
+      .with_trust_store(TrustStore::new().with_key(kp.public_key().clone()))
+      .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+      .with_capability_ceiling(WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback: fallback_caps.clone() });
+    let expired_inject = passthrough_loader.resolve_manifest_inject(&expired_manifest);
+    assert!(expired_inject.contains("safe") && !expired_inject.contains("privileged"), "expired signature must fall back to fallback allowlist");
+    let expired_manifest_err = passthrough_loader
+      .compile(WasmSource::Bytes { name: base_manifest.name.clone(), bytes: wasm.clone() }, CompileOptions { manifest: Some(expired_manifest), ..CompileOptions::default() })
+      .await
+      .err()
+      .expect("expired manifest signature must be rejected");
+    assert!(matches!(expired_manifest_err, WasmHostError::SignatureExpired { expires_at: 2, .. }), "expected SignatureExpired, got {expired_manifest_err:?}");
+
+    // 7b. Not-yet-valid signature window -> resolve_manifest_inject falls back, compile rejects with SignatureNotYetValid.
+    let future_sig = sign_wasm_artifact_deterministic_with_window(kp.secret_key(), &wasm, Some(base_manifest.name.clone()), Some(&base_manifest), Some(future_ts), None).unwrap();
+    let future_manifest = base_manifest.clone().with_signature(future_sig);
+    let future_inject = passthrough_loader.resolve_manifest_inject(&future_manifest);
+    assert!(future_inject.contains("safe") && !future_inject.contains("privileged"), "not-yet-valid signature must fall back to fallback allowlist");
+    let future_manifest_err = passthrough_loader
+      .compile(WasmSource::Bytes { name: base_manifest.name.clone(), bytes: wasm.clone() }, CompileOptions { manifest: Some(future_manifest), ..CompileOptions::default() })
+      .await
+      .err()
+      .expect("not-yet-valid manifest signature must be rejected");
+    assert!(matches!(future_manifest_err, WasmHostError::SignatureNotYetValid { not_before, .. } if not_before == future_ts), "expected SignatureNotYetValid, got {future_manifest_err:?}");
+
+    // 7c. Expired & not-yet-valid TrustStore key windows -> resolve_manifest_inject falls back, compile rejects.
+    let valid_sig = sign_wasm_artifact_deterministic_with_window(kp.secret_key(), &wasm, Some(base_manifest.name.clone()), Some(&base_manifest), None, None).unwrap();
+    let signed_manifest = base_manifest.clone().with_signature(valid_sig);
+
+    let mut expired_key_store = TrustStore::new();
+    expired_key_store.insert_with_window(kp.public_key().clone(), Some(1), Some(2)).unwrap();
+    let expired_key_loader = WasmPluginLoader::with_defaults()
+      .unwrap()
+      .with_trust_store(expired_key_store)
+      .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+      .with_capability_ceiling(WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback: fallback_caps.clone() });
+    let ek_inject = expired_key_loader.resolve_manifest_inject(&signed_manifest);
+    assert!(ek_inject.contains("safe") && !ek_inject.contains("privileged"), "expired trust key must fall back to fallback allowlist");
+    let ek_err = expired_key_loader
+      .compile(WasmSource::Bytes { name: base_manifest.name.clone(), bytes: wasm.clone() }, CompileOptions { manifest: Some(signed_manifest.clone()), ..CompileOptions::default() })
+      .await
+      .err()
+      .expect("expired trust key must reject signed manifest");
+    assert!(matches!(ek_err, WasmHostError::SignatureExpired { expires_at: 2, .. }), "expected SignatureExpired, got {ek_err:?}");
+
+    let mut future_key_store = TrustStore::new();
+    future_key_store.insert_with_window(kp.public_key().clone(), Some(future_ts), None).unwrap();
+    let future_key_loader = WasmPluginLoader::with_defaults()
+      .unwrap()
+      .with_trust_store(future_key_store)
+      .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+      .with_capability_ceiling(WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback: fallback_caps });
+    let fk_inject = future_key_loader.resolve_manifest_inject(&signed_manifest);
+    assert!(fk_inject.contains("safe") && !fk_inject.contains("privileged"), "not-yet-valid trust key must fall back to fallback allowlist");
+    let fk_err = future_key_loader
+      .compile(WasmSource::Bytes { name: base_manifest.name.clone(), bytes: wasm }, CompileOptions { manifest: Some(signed_manifest), ..CompileOptions::default() })
+      .await
+      .err()
+      .expect("not-yet-valid trust key must reject signed manifest");
+    assert!(matches!(fk_err, WasmHostError::SignatureNotYetValid { not_before, .. } if not_before == future_ts), "expected SignatureNotYetValid, got {fk_err:?}");
   }
 }

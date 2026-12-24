@@ -705,22 +705,35 @@ pub mod services {
       };
     }
 
+    macro_rules! impl_http_request_common {
+      ($($ty:ty),+ $(,)?) => {
+        $(impl $ty {
+          pub fn header(&self, name: &str) -> Option<&str> {
+            self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+          }
+          pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+            self.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+          }
+          pub fn query_param(&self, name: &str) -> Option<&str> {
+            self.query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+          }
+          pub fn query_params<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+            self.query.iter().filter(move |(k, _)| k == name).map(|(_, v)| v.as_str())
+          }
+          pub fn param(&self, name: &str) -> Option<&str> {
+            self.params.get(name).map(String::as_str)
+          }
+          #[inline]
+          pub fn validate_headers(&self) -> Result<(), &'static str> {
+            super::http::validate_http_headers(&self.headers)
+          }
+        })+
+      };
+    }
+
+    impl_http_request_common!(HttpRequestEnvelope, HttpStreamingRequestEnvelope);
+
     impl HttpRequestEnvelope {
-      pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
-      }
-      pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
-      }
-      pub fn query_param(&self, name: &str) -> Option<&str> {
-        self.query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
-      }
-      pub fn query_params<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.query.iter().filter(move |(k, _)| k == name).map(|(_, v)| v.as_str())
-      }
-      pub fn param(&self, name: &str) -> Option<&str> {
-        self.params.get(name).map(String::as_str)
-      }
       pub fn text(&self) -> Result<&str, Utf8Error> {
         core::str::from_utf8(&self.body)
       }
@@ -730,32 +743,6 @@ pub mod services {
       #[cfg(feature = "json")]
       pub fn json<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
         serde_json::from_slice(&self.body)
-      }
-      #[inline]
-      pub fn validate_headers(&self) -> Result<(), &'static str> {
-        super::http::validate_http_headers(&self.headers)
-      }
-    }
-
-    impl HttpStreamingRequestEnvelope {
-      pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
-      }
-      pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
-      }
-      pub fn query_param(&self, name: &str) -> Option<&str> {
-        self.query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
-      }
-      pub fn query_params<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.query.iter().filter(move |(k, _)| k == name).map(|(_, v)| v.as_str())
-      }
-      pub fn param(&self, name: &str) -> Option<&str> {
-        self.params.get(name).map(String::as_str)
-      }
-      #[inline]
-      pub fn validate_headers(&self) -> Result<(), &'static str> {
-        super::http::validate_http_headers(&self.headers)
       }
     }
 

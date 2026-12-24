@@ -635,10 +635,17 @@ async fn kv_list_keys_page_pagination_edge_cases_and_capabilities() {
   let zero_lim = store.list_keys_page("s", None, None, Some(0), 1024).unwrap();
   assert_eq!(zero_lim, KvListKeysPageResponse { keys: Vec::new(), next_cursor: None });
 
-  // Empty-string key "" must not repeat when cursor is Some("").
+  // max_bytes < 2 must fail closed even on empty or missing stores (empty page encodes to 2 bytes).
+  assert!(store.list_keys_page("absent", None, None, None, 0).unwrap_err().contains("exceeds maximum allowed"));
+  assert!(store.list_keys_page("absent", None, None, None, 1).unwrap_err().contains("exceeds maximum allowed"));
+  assert!(store.list_keys_page("empty", None, None, Some(0), 1).unwrap_err().contains("exceeds maximum allowed"));
+
+  // Empty-string key "" must not repeat when cursor is Some(""), and prefix: Some("") matches all keys.
   store.set("empty".into(), String::new(), b"empty-val".to_vec(), None).unwrap();
   store.set("empty".into(), "a".into(), b"a-val".to_vec(), None).unwrap();
   store.set("empty".into(), "b".into(), b"b-val".to_vec(), None).unwrap();
+  let all_with_empty_prefix = store.list_keys_page("empty", Some(""), None, Some(10), 1024).unwrap();
+  assert_eq!(all_with_empty_prefix, KvListKeysPageResponse { keys: vec![String::new(), "a".into(), "b".into()], next_cursor: None });
   let p1 = store.list_keys_page("empty", None, None, Some(1), 1024).unwrap();
   assert_eq!(p1, KvListKeysPageResponse { keys: vec![String::new()], next_cursor: Some(String::new()) });
   let p2 = store.list_keys_page("empty", None, p1.next_cursor.as_deref(), Some(2), 1024).unwrap();
@@ -798,6 +805,25 @@ async fn kv_versioned_cas_semantics_and_concurrent_contention() {
 
   let bad_ttl = encode_postcard(&KvCompareAndSwapRequest { store: "cas".into(), key: "rpc".into(), expected_version: None, value: b"x".to_vec(), ttl_ms: Some(u64::MAX) }).unwrap();
   assert!(svc.call_with_context(&host, "compare_and_swap", bad_ttl).await.is_err());
+
+  // Denied caller on compare_and_swap is rejected.
+  let cas_denied_req = encode_postcard(&KvCompareAndSwapRequest { store: "cas".into(), key: "rpc".into(), expected_version: None, value: b"denied".to_vec(), ttl_ms: None }).unwrap();
+  assert!(svc.call_with_context(&denied, "compare_and_swap", cas_denied_req).await.is_err());
+
+  // max_payload_bytes overflow on compare_and_swap is rejected.
+  let tiny_limits = WasmResourceLimits { max_payload_bytes: 24, ..Default::default() };
+  let allowed_tiny = WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::from(["cas".to_owned()])), &tiny_limits);
+  let oversized_cas = encode_postcard(&KvCompareAndSwapRequest { store: "cas".into(), key: "k".into(), expected_version: None, value: vec![b'z'; 64], ttl_ms: None }).unwrap();
+  let cap_err = svc.call_with_context(&allowed_tiny, "compare_and_swap", oversized_cas).await.unwrap_err();
+  assert!(cap_err.contains("exceeds") || cap_err.contains("limit"), "expected payload limit error, got {cap_err}");
+
+  // RPC compare_and_swap with ttl_ms == Some(0) on missing store & conflicting version returns Conflict without creating phantom buckets.
+  let ghost_zero_ttl = encode_postcard(&KvCompareAndSwapRequest { store: "ghost-rpc".into(), key: "k".into(), expected_version: None, value: Vec::new(), ttl_ms: Some(0) }).unwrap();
+  let ghost_resp: KvCompareAndSwapResponse = decode_postcard(&svc.call_with_context(&host, "compare_and_swap", ghost_zero_ttl).await.unwrap()).unwrap();
+  assert_eq!(ghost_resp.result, KvCasResult::Conflict { current_version: None });
+  let conflict_zero_ttl = encode_postcard(&KvCompareAndSwapRequest { store: "cas".into(), key: "rpc".into(), expected_version: Some(999_999), value: Vec::new(), ttl_ms: Some(0) }).unwrap();
+  let conflict_resp: KvCompareAndSwapResponse = decode_postcard(&svc.call_with_context(&host, "compare_and_swap", conflict_zero_ttl).await.unwrap()).unwrap();
+  assert!(matches!(conflict_resp.result, KvCasResult::Conflict { current_version: Some(_) }));
 }
 
 #[cfg(feature = "bridges")]
@@ -849,6 +875,44 @@ async fn kv_batch_get_set_delete_atomicity_and_quotas() {
   assert_eq!(store.total_bytes(), total_bytes_before);
   assert!(store.get("b", "k3").is_none());
 
+  // Mid-batch atomicity: an invalid entry (oversized value or overflowing TTL) rejects the entire batch with zero partial writes.
+  let keys_before_mid = store.total_keys();
+  let bytes_before_mid = store.total_bytes();
+  let store_bytes_before_mid = store.store_bytes("b");
+  let oversized_mid_err =
+    store.set_many("b".into(), vec![KvSetEntry { key: "m1".into(), value: b"ok".to_vec(), ttl_ms: None }, KvSetEntry { key: "m2".into(), value: vec![b'z'; 16], ttl_ms: None }], Some(8)).unwrap_err();
+  assert!(oversized_mid_err.contains("exceeds maximum"), "unexpected err: {oversized_mid_err}");
+  assert!(store.get("b", "m1").is_none(), "valid prefix entry must not be written on mid-batch value overflow");
+  assert_eq!((store.total_keys(), store.total_bytes(), store.store_bytes("b")), (keys_before_mid, bytes_before_mid, store_bytes_before_mid));
+
+  let bad_ttl_mid_err = store
+    .set_many("b".into(), vec![KvSetEntry { key: "m1".into(), value: b"ok".to_vec(), ttl_ms: None }, KvSetEntry { key: "m2".into(), value: b"v".to_vec(), ttl_ms: Some(u64::MAX) }], Some(1024))
+    .unwrap_err();
+  assert!(bad_ttl_mid_err.contains("exceeds maximum"), "unexpected err: {bad_ttl_mid_err}");
+  assert!(store.get("b", "m1").is_none(), "valid prefix entry must not be written on mid-batch TTL overflow");
+  assert_eq!((store.total_keys(), store.total_bytes(), store.store_bytes("b")), (keys_before_mid, bytes_before_mid, store_bytes_before_mid));
+
+  // set_many with ttl_ms == Some(0) deletes existing keys and updates byte/key accounting accurately.
+  store.set_many("b".into(), vec![KvSetEntry { key: "k1".into(), value: Vec::new(), ttl_ms: Some(0) }, KvSetEntry { key: "k3".into(), value: b"hi".to_vec(), ttl_ms: None }], Some(1024)).unwrap();
+  assert!(store.get("b", "k1").is_none());
+  assert_eq!(store.get("b", "k3").as_deref(), Some(b"hi".as_slice()));
+  assert_eq!(store.store_bytes("b"), ("k2".len() + 3) + ("k3".len() + 2));
+  // Restore k1 and remove k3 to keep subsequent assertions aligned.
+  store.set_many("b".into(), vec![KvSetEntry { key: "k3".into(), value: Vec::new(), ttl_ms: Some(0) }, KvSetEntry { key: "k1".into(), value: b"new".to_vec(), ttl_ms: None }], Some(1024)).unwrap();
+  assert_eq!(store.store_bytes("b"), ("k1".len() + 3) + ("k2".len() + 3));
+
+  // Global-quota retry after purge_all_expired: expired entries in another store are reclaimed so set_many succeeds.
+  let retry_store = KvStore::new().with_max_keys_per_store(4).with_max_total_keys(2).with_max_bytes_per_store(64).with_max_total_bytes(32);
+  retry_store.set("stale".into(), "s1".into(), vec![b'a'; 12], Some(50)).unwrap();
+  retry_store.set("stale".into(), "s2".into(), vec![b'b'; 12], Some(50)).unwrap();
+  retry_store.advance_clock(Duration::from_millis(100));
+  retry_store
+    .set_many("fresh".into(), vec![KvSetEntry { key: "f1".into(), value: vec![b'c'; 10], ttl_ms: None }, KvSetEntry { key: "f2".into(), value: vec![b'd'; 10], ttl_ms: None }], Some(1024))
+    .expect("set_many must retry after purging expired entries in other stores");
+  assert_eq!(retry_store.total_keys(), 2);
+  assert_eq!(retry_store.store_bytes("stale"), 0);
+  assert_eq!(retry_store.store_bytes("fresh"), 24);
+
   // Batch item cap enforced on set_many, get_many, delete_many.
   let five_keys: Vec<String> = (0..5).map(|i| format!("k{i}")).collect();
   assert!(store.get_many("b", &five_keys).unwrap_err().contains("batch size"));
@@ -878,9 +942,11 @@ async fn kv_batch_get_set_delete_atomicity_and_quotas() {
   let host = WasmRpcCallerContext::host();
   svc.call_with_context(&host, "set_many", set_req).await.unwrap();
   let get_req = encode_postcard(&KvGetManyRequest { store: "b".into(), keys: vec!["r1".into(), "nope".into()] }).unwrap();
+  assert!(svc.call_with_context(&denied, "get_many", get_req.clone()).await.is_err());
   let get_resp: KvGetManyResponse = decode_postcard(&svc.call_with_context(&host, "get_many", get_req).await.unwrap()).unwrap();
   assert_eq!(get_resp.values, vec![Some(b"ab".to_vec()), None]);
   let del_req = encode_postcard(&KvDeleteManyRequest { store: "b".into(), keys: vec!["r1".into(), "r1".into()] }).unwrap();
+  assert!(svc.call_with_context(&denied, "delete_many", del_req.clone()).await.is_err());
   let del_resp: KvDeleteManyResponse = decode_postcard(&svc.call_with_context(&host, "delete_many", del_req).await.unwrap()).unwrap();
   assert_eq!(del_resp.deleted, 1);
 }

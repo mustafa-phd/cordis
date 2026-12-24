@@ -1896,22 +1896,27 @@ pub mod kv {
       }
     }
 
+    fn check_store_quota(&self, store: &str, bucket: &StoreBucket, removed_keys: usize, added_keys: usize, old_bytes: usize, new_bytes: usize) -> Result<usize, String> {
+      let max_keys_per_store = self.max_keys_per_store.load(Ordering::Acquire);
+      let next_store_keys = bucket.entries.len().saturating_sub(removed_keys).checked_add(added_keys).ok_or_else(|| "kv store key count overflow".to_owned())?;
+      if next_store_keys > max_keys_per_store {
+        return Err(format!("kv store {store:?} key limit exceeded (max {max_keys_per_store} keys per store)"));
+      }
+      let max_bytes_per_store = self.max_bytes_per_store.load(Ordering::Acquire);
+      let next_store_bytes = bucket.bytes.saturating_sub(old_bytes).checked_add(new_bytes).ok_or_else(|| "kv store byte size overflow".to_owned())?;
+      if next_store_bytes > max_bytes_per_store {
+        return Err(format!("kv store {store:?} byte limit exceeded ({next_store_bytes} > {max_bytes_per_store} bytes)"));
+      }
+      Ok(next_store_bytes)
+    }
+
     fn put_into_bucket(&self, store: &str, bucket: &mut StoreBucket, key: &str, value: Vec<u8>, expires_at: Option<Instant>) -> PutBucketResult {
       let new_bytes = key.len().checked_add(value.len()).ok_or_else(|| Err("kv entry byte size overflow".to_owned()))?;
       let (old_bytes, is_new_key) = match bucket.entries.get(key) {
         Some(e) => (key.len().saturating_add(e.value.len()), false),
         None => (0, true),
       };
-      let max_keys_per_store = self.max_keys_per_store.load(Ordering::Acquire);
-      let next_store_keys = bucket.entries.len().checked_add(usize::from(is_new_key)).ok_or_else(|| Err("kv store key count overflow".to_owned()))?;
-      if next_store_keys > max_keys_per_store {
-        return Err(Err(format!("kv store {store:?} key limit exceeded (max {max_keys_per_store} keys per store)")));
-      }
-      let max_bytes_per_store = self.max_bytes_per_store.load(Ordering::Acquire);
-      let next_store_bytes = bucket.bytes.saturating_sub(old_bytes).checked_add(new_bytes).ok_or_else(|| Err("kv store byte size overflow".to_owned()))?;
-      if next_store_bytes > max_bytes_per_store {
-        return Err(Err(format!("kv store {store:?} byte limit exceeded ({next_store_bytes} > {max_bytes_per_store} bytes)")));
-      }
+      let next_store_bytes = self.check_store_quota(store, bucket, 0, usize::from(is_new_key), old_bytes, new_bytes).map_err(Err)?;
       if let Err(err) = self.try_reserve_global(usize::from(is_new_key), old_bytes, new_bytes) {
         return Err(Ok((err, value)));
       }
@@ -2385,16 +2390,7 @@ pub mod kv {
             new_bytes = new_bytes.checked_add(entry_bytes).ok_or_else(|| Err("kv store byte size overflow".to_owned()))?;
           }
         }
-        let max_keys_per_store = self.inner.max_keys_per_store.load(Ordering::Acquire);
-        let next_store_keys = g.entries.len().saturating_sub(removed_keys).checked_add(added_keys).ok_or_else(|| Err("kv store key count overflow".to_owned()))?;
-        if next_store_keys > max_keys_per_store {
-          return Err(Err(format!("kv store {store:?} key limit exceeded (max {max_keys_per_store} keys per store)")));
-        }
-        let max_bytes_per_store = self.inner.max_bytes_per_store.load(Ordering::Acquire);
-        let next_store_bytes = g.bytes.saturating_sub(old_bytes).checked_add(new_bytes).ok_or_else(|| Err("kv store byte size overflow".to_owned()))?;
-        if next_store_bytes > max_bytes_per_store {
-          return Err(Err(format!("kv store {store:?} byte limit exceeded ({next_store_bytes} > {max_bytes_per_store} bytes)")));
-        }
+        let next_store_bytes = self.inner.check_store_quota(&store, g, removed_keys, added_keys, old_bytes, new_bytes).map_err(Err)?;
         let net_add_keys = added_keys.saturating_sub(removed_keys);
         self.inner.try_reserve_global(net_add_keys, old_bytes, new_bytes).map_err(Ok)?;
         if removed_keys > added_keys {
@@ -2493,16 +2489,7 @@ pub mod kv {
           Some(e) => (key.len().saturating_add(e.value.len()), false),
           None => (0, true),
         };
-        let max_keys_per_store = self.inner.max_keys_per_store.load(Ordering::Acquire);
-        let next_store_keys = g.entries.len().checked_add(usize::from(is_new_key)).ok_or_else(|| Err("kv store key count overflow".to_owned()))?;
-        if next_store_keys > max_keys_per_store {
-          return Err(Err(format!("kv store {store:?} key limit exceeded (max {max_keys_per_store} keys per store)")));
-        }
-        let max_bytes_per_store = self.inner.max_bytes_per_store.load(Ordering::Acquire);
-        let next_store_bytes = g.bytes.saturating_sub(old_bytes).checked_add(new_bytes).ok_or_else(|| Err("kv store byte size overflow".to_owned()))?;
-        if next_store_bytes > max_bytes_per_store {
-          return Err(Err(format!("kv store {store:?} byte limit exceeded ({next_store_bytes} > {max_bytes_per_store} bytes)")));
-        }
+        let next_store_bytes = self.inner.check_store_quota(store, g, 0, usize::from(is_new_key), old_bytes, new_bytes).map_err(Err)?;
         if let Err(err) = self.inner.try_reserve_global(usize::from(is_new_key), old_bytes, new_bytes) {
           slot = Some(v);
           return Err(Ok(err));
@@ -2824,8 +2811,8 @@ pub mod kv {
             }
             Some(exp_ms) => {
               let remaining = Duration::from_millis(exp_ms.saturating_sub(now_ms));
-              let expires_at = now_instant.checked_add(remaining);
-              self.store.restore_entry(store, key.clone(), value, expires_at, version)?;
+              let expires_at = now_instant.checked_add(remaining).ok_or_else(|| format!("kv log record expiry overflow for key {key:?} in {}", path.display()))?;
+              self.store.restore_entry(store, key.clone(), value, Some(expires_at), version)?;
               log.wall_expiries.insert(key, exp_ms);
             }
             None => {
@@ -4734,7 +4721,7 @@ pub mod ssr {
             if in_ssr_render() {
               return Err("re-entrant SSR render_fragment call is forbidden".to_owned());
             }
-            let (slot_res, head) = tokio::join!(bridge.render_slot_raw(&req.fragment, &req.props), bridge.collect_head_elements(&req.path, &req.fragment));
+            let (slot_res, head) = futures_util::future::join(bridge.render_slot_raw(&req.fragment, &req.props), bridge.collect_head_elements(&req.path, &req.fragment)).await;
             let body = match slot_res {
               Some((text, _)) => SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text(text)]),
               None => SsrFragmentBody::Text(req.path.clone()),

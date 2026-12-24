@@ -4,7 +4,7 @@ use crate::limits::{DEFAULT_FUEL_ASYNC_YIELD_INTERVAL, WasmDiskCacheConfig, Wasm
 use crate::manifest::{WasmConfigSchema, WasmPluginManifest, WasmWasiPolicy, WasmWasiPreopenMode, parse_blake3_hex, read_regular_file_bounded_io, read_regular_file_relative_bounded_io};
 use crate::safe_open::{CapDir, SafeOpenOptions, create_dir_all_leaf_nofollow, is_symlink_io_error, open_dir_nofollow, open_file_nofollow_in_dir};
 use crate::signature::{
-  TrustStore, VerifiedWasmArtifact, WasmSignedEnvelope, WasmTrustPolicy, decode_wasm_envelope, manifest_canonical_digest, verify_wasm_envelope_with_digest_at, wasm_signature_sidecar_path,
+  TrustStore, VerifiedWasmArtifact, WasmSignedEnvelope, WasmTrustPolicy, decode_wasm_envelope, manifest_canonical_digest, verify_wasm_envelope_with_digest, wasm_signature_sidecar_path,
 };
 use crate::wasm_policy::FORBIDDEN_NATIVE_EXTENSIONS;
 use cordis_core::lock::{lock, read, write};
@@ -2335,8 +2335,7 @@ impl WasmPluginHandle {
           if self.pool.factory.aborted.load(Ordering::Acquire) {
             return Err(aborted());
           }
-          let notified = self.pool.instance_event.notified();
-          tokio::pin!(notified);
+          let mut notified = pin!(self.pool.instance_event.notified());
           notified.as_mut().enable();
 
           let mut acquired = None;
@@ -3901,10 +3900,6 @@ impl WasmPluginLoader {
     let Some(ref env) = m.signature else {
       return false;
     };
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    if env.version != crate::signature::WASM_SIGNATURE_ENVELOPE_VERSION || self.trust_store.resolve_key_at(&env.key_id, now).is_err() {
-      return false;
-    }
     let digest = match m.expected_blake3.as_deref() {
       Some(hex) => match parse_blake3_hex(hex) {
         Ok(d) => d,
@@ -3913,7 +3908,7 @@ impl WasmPluginLoader {
       None => env.body.artifact_digest,
     };
     let expected_name = (!m.name.trim().is_empty()).then_some(m.name.as_str()).filter(|_| env.body.plugin_name.is_some());
-    verify_wasm_envelope_with_digest_at(&self.trust_store, digest, env, expected_name, Some(m), now).is_ok()
+    verify_wasm_envelope_with_digest(&self.trust_store, digest, env, expected_name, Some(m)).is_ok()
   }
 
   pub fn resolve_manifest_inject(&self, m: &WasmPluginManifest) -> Inject {
@@ -4036,8 +4031,7 @@ impl WasmPluginLoader {
     }
     let signer_key_id = if let Some(ref env) = manifest.signature {
       let expected_name = (!manifest.name.trim().is_empty()).then_some(manifest.name.as_str()).filter(|_| env.body.plugin_name.is_some());
-      let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-      let verified = verify_wasm_envelope_with_digest_at(&self.trust_store, digest, env, expected_name, Some(manifest), now).inspect_err(|_| reject(Some(env.key_id)))?;
+      let verified = verify_wasm_envelope_with_digest(&self.trust_store, digest, env, expected_name, Some(manifest)).inspect_err(|_| reject(Some(env.key_id)))?;
       verified.signer_key_id
     } else {
       existing_signer
@@ -4126,8 +4120,7 @@ impl WasmPluginLoader {
   }
 
   fn verify_envelope_sync(&self, name: &str, digest: Blake3Hash, env: &WasmSignedEnvelope, manifest: Option<&WasmPluginManifest>) -> Result<VerifiedWasmArtifact, WasmHostError> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    verify_wasm_envelope_with_digest_at(&self.trust_store, digest, env, Some(name), manifest, now).inspect_err(|_| self.record_ledger_event("wasm.rejected", name, digest, Some(env.key_id)))
+    verify_wasm_envelope_with_digest(&self.trust_store, digest, env, Some(name), manifest).inspect_err(|_| self.record_ledger_event("wasm.rejected", name, digest, Some(env.key_id)))
   }
 
   fn load_sidecar_envelope_sync(&self, path: &Path, name: &str, bytes: &[u8], digest: Option<Blake3Hash>) -> Result<WasmSignedEnvelope, WasmHostError> {
