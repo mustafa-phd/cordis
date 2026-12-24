@@ -2898,3 +2898,110 @@ fn event_bus_concurrent_emit_and_remove_reclaims_idle_listeners() {
   d_cap.dispose_sync().unwrap();
   assert_eq!(weak_captured.strong_count(), 0, "idle EventBus must reclaim cached listener snapshots when last listener is removed");
 }
+
+#[test]
+fn event_bus_stripe_cache_stays_bounded_above_512_distinct_active_topics() {
+  struct MissingTopic;
+  impl EventKey for MissingTopic {
+    const NAME: &'static str = "bound/missing";
+    type Mode = SyncMode;
+    type Payload = ();
+    type Output = ();
+  }
+
+  macro_rules! for_600_topics {
+    ($cb:ident $(, $arg:expr)*) => {{
+      macro_rules! ten {
+        ($p1:literal, $p2:literal) => {
+          $cb!($($arg,)* concat!($p1, $p2, "0"));
+          $cb!($($arg,)* concat!($p1, $p2, "1"));
+          $cb!($($arg,)* concat!($p1, $p2, "2"));
+          $cb!($($arg,)* concat!($p1, $p2, "3"));
+          $cb!($($arg,)* concat!($p1, $p2, "4"));
+          $cb!($($arg,)* concat!($p1, $p2, "5"));
+          $cb!($($arg,)* concat!($p1, $p2, "6"));
+          $cb!($($arg,)* concat!($p1, $p2, "7"));
+          $cb!($($arg,)* concat!($p1, $p2, "8"));
+          $cb!($($arg,)* concat!($p1, $p2, "9"));
+        };
+      }
+      macro_rules! hundred {
+        ($p1:literal) => {
+          ten!($p1, "0");
+          ten!($p1, "1");
+          ten!($p1, "2");
+          ten!($p1, "3");
+          ten!($p1, "4");
+          ten!($p1, "5");
+          ten!($p1, "6");
+          ten!($p1, "7");
+          ten!($p1, "8");
+          ten!($p1, "9");
+        };
+      }
+      hundred!("bound/0");
+      hundred!("bound/1");
+      hundred!("bound/2");
+      hundred!("bound/3");
+      hundred!("bound/4");
+      hundred!("bound/5");
+    }};
+  }
+  macro_rules! register_and_emit_1 {
+    ($root:expr, $hits:expr, $disps:expr, $name:expr) => {{
+      struct T;
+      impl EventKey for T {
+        const NAME: &'static str = $name;
+        type Mode = SyncMode;
+        type Payload = ();
+        type Output = ();
+      }
+      let h = Arc::clone(&$hits);
+      $disps.push(
+        $root
+          .on::<T, _>(
+            move |_| {
+              h.fetch_add(1, Ordering::Relaxed);
+              Ok(())
+            },
+            EventOptions::default(),
+          )
+          .unwrap(),
+      );
+      $root.emit::<T>(&()).unwrap();
+    }};
+  }
+  macro_rules! emit_only_1 {
+    ($root:expr, $name:expr) => {{
+      struct T;
+      impl EventKey for T {
+        const NAME: &'static str = $name;
+        type Mode = SyncMode;
+        type Payload = ();
+        type Output = ();
+      }
+      $root.emit::<T>(&()).unwrap();
+    }};
+  }
+
+  let root = Context::new();
+  let hits = Arc::new(AtomicUsize::new(0));
+  let mut disps = Vec::with_capacity(600);
+
+  for_600_topics!(register_and_emit_1, root, hits, disps);
+  assert_eq!(hits.load(Ordering::SeqCst), 600);
+
+  // Emit all 600 distinct topics at a single stable epoch so every snapshot attempts to cache.
+  for_600_topics!(emit_only_1, root);
+  root.emit::<MissingTopic>(&()).unwrap();
+
+  assert_eq!(hits.load(Ordering::SeqCst), 1200);
+  let max_entries = root.events().max_stripe_cache_len();
+  assert!(max_entries <= 512, "EventStripe cache must stay bounded at <= 512 entries, got {max_entries}");
+  assert!(max_entries > 0, "EventStripe cache should remain active after bounded rollover");
+
+  for d in disps {
+    d.dispose_sync().unwrap();
+  }
+  assert_eq!(root.events().max_stripe_cache_len(), 0);
+}

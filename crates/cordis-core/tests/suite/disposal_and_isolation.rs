@@ -1,8 +1,7 @@
 use crate::common::noop_component;
 use crate::{define_event, define_service};
 use cordis_core::{
-  AsyncCascadeMode, Component, Context, CoreError, CoreErrorKind, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, Disposable, EffectOutput, EventKey, EventOptions, FiberOptions, FiberSnapshot,
-  FiberState, SyncMode,
+  AsyncCascadeMode, Component, Context, CoreError, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, Disposable, EffectOutput, EventKey, EventOptions, FiberOptions, FiberSnapshot, FiberState, SyncMode,
 };
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -631,7 +630,7 @@ async fn panicking_sync_plugin_rolls_back_partial_effects_and_transitions_to_fai
     other => panic!("expected Failed snapshot, got {other:?}"),
   }
   assert_eq!(*rolled_back.lock().unwrap(), vec![2, 1]);
-  assert!(reported.lock().unwrap().iter().any(|e| matches!(e.kind(), CoreErrorKind::Panic(msg) if msg.contains("sync plugin explosion"))));
+  assert!(reported.lock().unwrap().iter().any(|e| matches!(e, CoreError::Panic(msg) if msg.contains("sync plugin explosion"))));
 
   let healthy = root.use_component(Component::new(|_ctx| Ok(EffectOutput::None))).unwrap();
   healthy.await_active().await.unwrap();
@@ -697,7 +696,7 @@ fn panicking_sync_disposer_returns_panic_error_and_runs_siblings_in_lifo() {
   let group = root.effect(move || Ok(EffectOutput::children(vec![d1, d2, d3])), Some("group")).unwrap();
 
   let err = group.dispose_sync().unwrap_err();
-  assert!(matches!(err.kind(), CoreErrorKind::Panic(msg) if msg.contains("sync disposer boom")), "expected CoreError::Panic, got {err:?}");
+  assert!(matches!(err, CoreError::Panic(ref msg) if msg.contains("sync disposer boom")), "expected CoreError::Panic, got {err:?}");
   assert_eq!(*order.lock().unwrap(), vec![3, 2, 1]);
 }
 
@@ -732,7 +731,7 @@ async fn panicking_async_disposer_returns_panic_error_and_runs_siblings_in_lifo(
   let group = root.effect(move || Ok(EffectOutput::children(vec![d1, d2, d3])), Some("async-group")).unwrap();
 
   let err = group.dispose().await.unwrap_err();
-  assert!(matches!(err.kind(), CoreErrorKind::Panic(msg) if msg.contains("async disposer boom")), "expected CoreError::Panic, got {err:?}");
+  assert!(matches!(err, CoreError::Panic(ref msg) if msg.contains("async disposer boom")), "expected CoreError::Panic, got {err:?}");
   assert_eq!(*order.lock().unwrap(), vec![3, 2, 1]);
 }
 
@@ -769,10 +768,10 @@ async fn panicking_bail_and_cascade_listeners_isolate_panics() {
   let root = Context::new();
 
   root.on::<SyncBail, _>(|_| panic!("bail boom"), EventOptions::default()).unwrap();
-  assert!(matches!(root.events().bail::<SyncBail, _>(&1).unwrap_err().kind(), CoreErrorKind::Panic(m) if m.contains("bail boom")));
+  assert!(matches!(root.events().bail::<SyncBail, _>(&1).unwrap_err(), CoreError::Panic(m) if m.contains("bail boom")));
 
   root.events().on_cascade_async::<AsyncCascade, _>(|_, _| Box::pin(async { panic!("async cascade boom") }), EventOptions::default()).unwrap();
-  assert!(matches!(root.events().cascade_async::<AsyncCascade, _>(Arc::new(1), || Box::pin(async { Ok(1) })).await.unwrap_err().kind(), CoreErrorKind::Panic(m) if m.contains("async cascade boom")));
+  assert!(matches!(root.events().cascade_async::<AsyncCascade, _>(Arc::new(1), || Box::pin(async { Ok(1) })).await.unwrap_err(), CoreError::Panic(m) if m.contains("async cascade boom")));
 }
 
 #[tokio::test]

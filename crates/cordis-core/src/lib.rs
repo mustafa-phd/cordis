@@ -187,12 +187,8 @@ mod error {
     Panic(String),
     Custom(String),
   }
-  pub type CoreErrorKind = CoreError;
-
   impl CoreError {
     fwd! {
-      #[inline] pub fn kind(&self) -> &Self => self;
-      #[inline] pub fn into_kind(self) -> Self => self;
       pub fn aborted() -> Self => Self::Aborted;
       pub fn custom(msg: impl Into<String>) -> Self => Self::Custom(msg.into());
     }
@@ -291,7 +287,7 @@ mod lru {
   }
 }
 
-pub use error::{AggregateError, CoreError, CoreErrorKind};
+pub use error::{AggregateError, CoreError};
 pub use lru::LruCache;
 pub use runtime::{
   AbortController, AbortSignal, AbortSubscription, AbortedFuture, AbortedReasonFuture, AsyncCascadeMode, CallableService, Component, ComponentRegistry, ComponentRuntime, Context,
