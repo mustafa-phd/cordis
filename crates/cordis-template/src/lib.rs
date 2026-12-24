@@ -1096,6 +1096,12 @@ fn is_tag_end(bytes: &[u8], i: usize, end: usize) -> bool {
   b == b'>' || (b == b'/' && i + 1 < end && bytes[i + 1] == b'>')
 }
 
+fn push_space(lit: &mut String, need_space: bool) {
+  if need_space {
+    lit.push(' ');
+  }
+}
+
 struct Scanner<'a> {
   src: &'a str,
   line_starts: &'a [usize],
@@ -1227,19 +1233,13 @@ impl<'a> Scanner<'a> {
               if let Some(sname) = detected_slot {
                 let slotted_ops = self.finish_slotted_html_element(open, tag_name, self_closing, elem_ops, elem_lit)?;
                 if sname == DEFAULT_SLOT {
-                  if !slotted_ops.is_empty() {
-                    Self::flush_lit(&mut ops, &mut lit);
-                    Self::push_ops(&mut ops, slotted_ops);
-                  }
+                  Self::flush_push(&mut ops, &mut lit, slotted_ops);
                 } else {
                   Self::flush_lit(&mut ops, &mut lit);
                   Self::push_ops(slots.entry(sname).or_default(), slotted_ops);
                 }
               } else {
-                if !elem_ops.is_empty() {
-                  Self::flush_lit(&mut ops, &mut lit);
-                  Self::push_ops(&mut ops, elem_ops);
-                }
+                Self::flush_push(&mut ops, &mut lit, elem_ops);
                 lit.push_str(&elem_lit);
               }
             } else {
@@ -1258,6 +1258,12 @@ impl<'a> Scanner<'a> {
     }
     Self::flush_lit(&mut ops, &mut lit);
     Ok(ops)
+  }
+  fn flush_push(ops: &mut Vec<IrOp>, lit: &mut String, extra: Vec<IrOp>) {
+    if !extra.is_empty() {
+      Self::flush_lit(ops, lit);
+      Self::push_ops(ops, extra);
+    }
   }
   fn finish_slotted_html_element(&mut self, open: usize, tag: &str, self_closing: bool, mut elem_ops: Vec<IrOp>, elem_lit: String) -> Result<Vec<IrOp>, TemplateError> {
     let is_tpl = tag.eq_ignore_ascii_case("template");
@@ -1352,10 +1358,7 @@ impl<'a> Scanner<'a> {
       Self::flush_lit(&mut elem_ops, &mut elem_lit);
       Self::push_ops(slots.entry(sname).or_default(), elem_ops);
     } else {
-      if !elem_ops.is_empty() {
-        Self::flush_lit(ops, lit);
-        Self::push_ops(ops, elem_ops);
-      }
+      Self::flush_push(ops, lit, elem_ops);
       lit.push_str(&elem_lit);
     }
     Ok(true)
@@ -1404,9 +1407,7 @@ impl<'a> Scanner<'a> {
         let need_space = stripped && ws_start == attr_start && !lit.ends_with(|c: char| c.is_ascii_whitespace());
         lit.push_str(&self.src[ws_start..self.i]);
         if self.rest().starts_with("{{") {
-          if need_space {
-            lit.push(' ');
-          }
+          push_space(lit, need_space);
           lit.push('{');
           self.i += 2;
         } else {
@@ -1455,9 +1456,7 @@ impl<'a> Scanner<'a> {
       } else if is_reserved_cordis_attr(attr.name) || (is_dom_id_attr(attr.name) && attr.val.is_none_or(|(_, _, rs, re)| is_blocked_fragment_id(&decode_entities(&self.src[rs..re])))) {
         stripped = true;
       } else {
-        if need_space {
-          lit.push(' ');
-        }
+        push_space(lit, need_space);
         lit.push_str(&self.src[ws_start..self.i]);
         stripped = false;
       }
@@ -1477,6 +1476,14 @@ impl<'a> Scanner<'a> {
         }
       })
     };
+    let is_all_static = |parts: &[IrOp]| parts.iter().all(|p| matches!(p, IrOp::StaticHtml(_)));
+    let decode_static = |parts: &mut [IrOp]| {
+      visit_static_ops(parts, |s| {
+        if let Cow::Owned(d) = decode_entities(s) {
+          *s = d;
+        }
+      });
+    };
     let single_expr = |parts: &mut Vec<IrOp>| {
       (parts.len() == 1 && matches!(parts[0], IrOp::TextExpr { .. })).then(|| match parts.pop() {
         Some(IrOp::TextExpr { expr, span, .. }) => (expr, span),
@@ -1485,27 +1492,21 @@ impl<'a> Scanner<'a> {
     };
     if is_reserved_cordis_attr(attr.name) {
       let parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::ForbiddenAttr)?;
-      if !parts.iter().all(|p| matches!(p, IrOp::StaticHtml(_))) {
+      if !is_all_static(&parts) {
         Self::flush_lit(ops, lit);
         collect_forbidden_exprs(parts, ops);
       }
       Ok(true)
     } else if is_dom_id_attr(attr.name) {
       let (mut parts, q) = (self.scan_sub_range(raw_start, raw_end, EscapeContext::AttrQuoted)?, quoted.unwrap_or('"'));
-      visit_static_ops(&mut parts, |s| {
-        if let Cow::Owned(d) = decode_entities(s) {
-          *s = d;
-        }
-      });
-      if parts.iter().all(|p| matches!(p, IrOp::StaticHtml(_))) {
+      decode_static(&mut parts);
+      if is_all_static(&parts) {
         let mut combined = String::new();
         push_static(&mut combined, parts);
         if is_blocked_fragment_id(&combined) {
           return Ok(true);
         }
-        if need_space {
-          lit.push(' ');
-        }
+        push_space(lit, need_space);
         lit.push_str(&self.src[ws_start..val_start]);
         lit.push(q);
         write_escaped_attr(&combined, lit);
@@ -1514,19 +1515,15 @@ impl<'a> Scanner<'a> {
       } else {
         Self::flush_lit(ops, lit);
         let mut prefix = String::with_capacity(usize::from(need_space) + (val_start - ws_start));
-        if need_space {
-          prefix.push(' ');
-        }
+        push_space(&mut prefix, need_space);
         prefix.push_str(&self.src[ws_start..val_start]);
         ops.push(IrOp::GuardedAttr { prefix, quote: q, parts, span: self.sp(raw_start) });
         Ok(true)
       }
     } else if is_event_handler_attr(attr.name) || is_srcdoc_attr(attr.name) {
       let parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::ForbiddenAttr)?;
-      if parts.iter().all(|p| matches!(p, IrOp::StaticHtml(_))) {
-        if need_space {
-          lit.push(' ');
-        }
+      if is_all_static(&parts) {
+        push_space(lit, need_space);
         lit.push_str(&self.src[ws_start..raw_start]);
         push_static(lit, parts);
         if let Some(q) = quoted {
@@ -1541,12 +1538,10 @@ impl<'a> Scanner<'a> {
     } else if let Some(kind) = url_kind {
       let ctx = if kind == SanitizedAttrKind::Url { EscapeContext::UrlAttr } else { EscapeContext::SrcsetAttr };
       let (mut parts, q) = (self.scan_sub_range(raw_start, raw_end, ctx)?, quoted.unwrap_or('"'));
-      if need_space {
-        lit.push(' ');
-      }
+      push_space(lit, need_space);
       lit.push_str(&self.src[ws_start..val_start]);
       lit.push(q);
-      if parts.iter().all(|p| matches!(p, IrOp::StaticHtml(_))) {
+      if is_all_static(&parts) {
         if quoted.is_none() {
           visit_static_ops(&mut parts, escape_dquotes);
         }
@@ -1556,11 +1551,7 @@ impl<'a> Scanner<'a> {
         if let Some((expr, span)) = single_expr(&mut parts) {
           ops.push(IrOp::TextExpr { expr, span, context: ctx });
         } else {
-          visit_static_ops(&mut parts, |s| {
-            if let Cow::Owned(d) = decode_entities(s) {
-              *s = d;
-            }
-          });
+          decode_static(&mut parts);
           ops.push(IrOp::SanitizedAttr { kind, parts, span: self.sp(raw_start) });
         }
       }
@@ -1568,9 +1559,7 @@ impl<'a> Scanner<'a> {
       Ok(false)
     } else {
       let mut parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::AttrQuoted)?;
-      if need_space {
-        lit.push(' ');
-      }
+      push_space(lit, need_space);
       if let Some(q) = quoted {
         lit.push_str(&self.src[ws_start..raw_start]);
         Self::flush_lit(ops, lit);
@@ -2153,24 +2142,20 @@ struct SlotScope<'a> {
 }
 impl<'a> SlotScope<'a> {
   fn new(slots: &'a BTreeMap<String, Vec<IrOp>>, parent: EvalFrame<'a>) -> Self {
-    let states = match slots.len() {
-      1 => {
-        if let Some((k, ops)) = slots.iter().next() {
-          SlotStates::Single((k.as_str(), ops.as_slice(), RefCell::new(SlotState::Unrendered)))
-        } else {
-          SlotStates::Inline { entries: [const { None }; INLINE_SLOTS_CAP], len: 0 }
-        }
+    let states = if slots.len() == 1
+      && let Some((k, ops)) = slots.iter().next()
+    {
+      SlotStates::Single((k.as_str(), ops.as_slice(), RefCell::new(SlotState::Unrendered)))
+    } else if slots.len() <= INLINE_SLOTS_CAP {
+      let mut entries: [Option<SlotEntry<'a>>; INLINE_SLOTS_CAP] = [const { None }; INLINE_SLOTS_CAP];
+      let mut len = 0;
+      for (k, ops) in slots {
+        entries[len] = Some((k.as_str(), ops.as_slice(), RefCell::new(SlotState::Unrendered)));
+        len += 1;
       }
-      n if n <= INLINE_SLOTS_CAP => {
-        let mut entries: [Option<SlotEntry<'a>>; INLINE_SLOTS_CAP] = [const { None }; INLINE_SLOTS_CAP];
-        let mut len = 0;
-        for (k, ops) in slots {
-          entries[len] = Some((k.as_str(), ops.as_slice(), RefCell::new(SlotState::Unrendered)));
-          len += 1;
-        }
-        SlotStates::Inline { entries, len }
-      }
-      _ => SlotStates::Map(slots.iter().map(|(k, ops)| (k.as_str(), (ops.as_slice(), RefCell::new(SlotState::Unrendered)))).collect()),
+      SlotStates::Inline { entries, len }
+    } else {
+      SlotStates::Map(slots.iter().map(|(k, ops)| (k.as_str(), (ops.as_slice(), RefCell::new(SlotState::Unrendered)))).collect())
     };
     Self { states, parent }
   }
@@ -2461,6 +2446,17 @@ fn take_cancel_error(cancel: Option<&Arc<AtomicBool>>, slot_errors: Option<&Slot
   is_cancelled(cancel).then(|| TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()))
 }
 
+fn poll_cancellable<T>(cancel: Option<&Arc<AtomicBool>>, slot_errors: Option<&SlotErrorStore>, poll_inner: impl FnOnce() -> Poll<T>) -> Result<Poll<T>, TemplateError> {
+  if let Some(err) = take_cancel_error(cancel, slot_errors) {
+    return Err(err);
+  }
+  let poll = poll_inner();
+  if let Some(err) = take_cancel_error(cancel, slot_errors) {
+    return Err(err);
+  }
+  Ok(poll)
+}
+
 pub struct TemplateStream {
   inner: Option<HtmlStream>,
   cancel: Option<Arc<AtomicBool>>,
@@ -2473,22 +2469,17 @@ impl Stream for TemplateStream {
     let Some(inner) = this.inner.as_mut() else {
       return Poll::Ready(None);
     };
-    if let Some(err) = take_cancel_error(this.cancel.as_ref(), this.slot_errors.as_ref()) {
-      this.inner = None;
-      return Poll::Ready(Some(Err(err)));
-    }
-    let poll = Pin::new(inner).poll_next(cx);
-    if let Some(err) = take_cancel_error(this.cancel.as_ref(), this.slot_errors.as_ref()) {
-      this.inner = None;
-      return Poll::Ready(Some(Err(err)));
-    }
-    match poll {
-      Poll::Ready(Some(r)) => Poll::Ready(Some(r.map_err(|e| map_ssr_err_with_slot(e, this.slot_errors.as_ref())))),
-      Poll::Ready(None) => {
+    match poll_cancellable(this.cancel.as_ref(), this.slot_errors.as_ref(), || Pin::new(inner).poll_next(cx)) {
+      Err(err) => {
+        this.inner = None;
+        Poll::Ready(Some(Err(err)))
+      }
+      Ok(Poll::Ready(Some(r))) => Poll::Ready(Some(r.map_err(|e| map_ssr_err_with_slot(e, this.slot_errors.as_ref())))),
+      Ok(Poll::Ready(None)) => {
         this.inner = None;
         Poll::Ready(None)
       }
-      Poll::Pending => Poll::Pending,
+      Ok(Poll::Pending) => Poll::Pending,
     }
   }
 }
@@ -2524,18 +2515,10 @@ pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateVal
 }
 async fn await_cancellable<T>(fut: impl std::future::Future<Output = Result<T, SsrError>>, cancel: Option<&Arc<AtomicBool>>, slot_errors: &SlotErrorStore) -> Result<T, TemplateError> {
   let mut fut = std::pin::pin!(fut);
-  std::future::poll_fn(|cx| {
-    if let Some(err) = take_cancel_error(cancel, Some(slot_errors)) {
-      return Poll::Ready(Err(err));
-    }
-    let poll = fut.as_mut().poll(cx);
-    if let Some(err) = take_cancel_error(cancel, Some(slot_errors)) {
-      return Poll::Ready(Err(err));
-    }
-    match poll {
-      Poll::Ready(res) => Poll::Ready(res.map_err(|e| map_ssr_err_with_slot(e, Some(slot_errors)))),
-      Poll::Pending => Poll::Pending,
-    }
+  std::future::poll_fn(|cx| match poll_cancellable(cancel, Some(slot_errors), || fut.as_mut().poll(cx)) {
+    Err(err) => Poll::Ready(Err(err)),
+    Ok(Poll::Ready(res)) => Poll::Ready(res.map_err(|e| map_ssr_err_with_slot(e, Some(slot_errors)))),
+    Ok(Poll::Pending) => Poll::Pending,
   })
   .await
 }
@@ -2975,8 +2958,7 @@ impl TemplateCache {
       return;
     };
     if !rdeps.is_empty() {
-      let affected = self.reverse_dependents_many(rdeps.iter().copied());
-      self.invalidate_resolved(&affected);
+      self.invalidate_reverse(rdeps.iter().copied());
     }
     for parent in rdeps {
       if let Some(p) = self.entries.get_mut(&parent) {
@@ -3051,18 +3033,24 @@ impl TemplateCache {
   fn invalidate_resolved(&self, ids: &[TemplateId]) {
     self.resolved.invalidate_paths(ids.iter().filter_map(|id| self.entries.get(id).map(|e| e.path.as_ref())));
   }
-  pub fn add_dependency(&mut self, parent: TemplateId, dep: TemplateId) {
-    if parent == dep || !self.entries.contains_key(&parent) || !self.entries.contains_key(&dep) {
-      return;
-    }
+  fn invalidate_reverse(&self, roots: impl IntoIterator<Item = TemplateId>) {
+    let affected = self.reverse_dependents_many(roots);
+    self.invalidate_resolved(&affected);
+  }
+  fn link_dep(&mut self, parent: TemplateId, dep: TemplateId) {
     if let Some(p) = self.entries.get_mut(&parent) {
       p.deps.insert(dep);
     }
     if let Some(d) = self.entries.get_mut(&dep) {
       d.rdeps.insert(parent);
     }
-    let affected = self.reverse_dependents_many([parent]);
-    self.invalidate_resolved(&affected);
+  }
+  pub fn add_dependency(&mut self, parent: TemplateId, dep: TemplateId) {
+    if parent == dep || !self.entries.contains_key(&parent) || !self.entries.contains_key(&dep) {
+      return;
+    }
+    self.link_dep(parent, dep);
+    self.invalidate_reverse([parent]);
   }
   fn evict_root_ids(&mut self, ids: Vec<TemplateId>) -> Vec<TemplateId> {
     if ids.is_empty() {
@@ -3230,16 +3218,10 @@ impl TemplateCache {
         self.parents_with_pruned_unbound.remove(&parent_id);
       }
       for parent_id in reattached {
-        if let Some(p) = self.entries.get_mut(&parent_id) {
-          p.deps.insert(id);
-        }
-        if let Some(d) = self.entries.get_mut(&id) {
-          d.rdeps.insert(parent_id);
-        }
+        self.link_dep(parent_id, id);
       }
     }
-    let affected = self.reverse_dependents_many([id]);
-    self.invalidate_resolved(&affected);
+    self.invalidate_reverse([id]);
   }
   fn reverse_dependents_many(&self, roots: impl IntoIterator<Item = TemplateId>) -> Vec<TemplateId> {
     let (mut seen, mut q, mut out) = (HashSet::new(), VecDeque::new(), Vec::new());
@@ -3310,8 +3292,7 @@ impl TemplateCache {
       return;
     }
     self.set_dependencies_inner(parent, deps);
-    let affected = self.reverse_dependents_many([parent]);
-    self.invalidate_resolved(&affected);
+    self.invalidate_reverse([parent]);
   }
   fn detach_evict_entry(&mut self, id: TemplateId, skip_if_hash: Option<Blake3Hash>) -> Option<Blake3Hash> {
     let e = self.entries.get_mut(&id)?;
@@ -3882,14 +3863,7 @@ mod watcher_impl {
             Some(evicted)
           }
           WatchEventKind::Remove | WatchEventKind::Create | WatchEventKind::Modify if is_template_path(&path) => Some(lock::write(&cache).evict_paths(&path_keys)),
-          WatchEventKind::Any => {
-            if lock::read(&cache).has_dir_prefixes(&path_keys) {
-              let evicted = lock::write(&cache).evict_dir_prefixes(&path_keys, false);
-              (!evicted.is_empty()).then_some(evicted)
-            } else {
-              None
-            }
-          }
+          WatchEventKind::Any => lock::read(&cache).has_dir_prefixes(&path_keys).then(|| lock::write(&cache).evict_dir_prefixes(&path_keys, false)).filter(|e| !e.is_empty()),
           _ => None,
         };
         if let (Some(invalidated), Some(l)) = (inv, on_inv.as_ref()) {
