@@ -4781,9 +4781,10 @@ mod transport_native {
             }
           }
           _ => {
+            let max_line = if matches!(phase, ProxyWritePhase::ChunkCrLf) { 2 } else { MAX_PROXY_LINE_BYTES };
             let single_len = if line_buf.is_empty() { src.iter().next().and_then(|first| memchr::memchr(b'\n', first).map(|r| r + 1)) } else { None };
             if let Some(line_len) = single_len {
-              if line_len > MAX_PROXY_LINE_BYTES {
+              if line_len > max_line {
                 return fail_line_too_large(phase, src, line_buf);
               }
               let res = {
@@ -4804,7 +4805,7 @@ mod transport_native {
               found
             });
             let take = lf.map_or(src.len(), |i| i + 1);
-            if line_buf.len().saturating_add(take) > MAX_PROXY_LINE_BYTES {
+            if line_buf.len().saturating_add(take) > max_line {
               return fail_line_too_large(phase, src, line_buf);
             }
             if lf.is_some() {

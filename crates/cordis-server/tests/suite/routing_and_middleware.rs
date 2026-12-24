@@ -4553,4 +4553,330 @@ mod middleware_and_security {
 
     ctx.fiber().dispose().await.unwrap();
   }
+
+  #[tokio::test]
+  async fn server_typed_app_state_inject_live_http_and_ext_isolation() {
+    use cordis_server::{BodyLimit, FinalizedBody, Headers, Request};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct AppTag(String);
+    #[derive(Debug)]
+    struct HitCounter(AtomicUsize);
+
+    let body_text = |body: FinalizedBody| match body {
+      FinalizedBody::Bytes(b) => String::from_utf8(b.to_vec()).unwrap(),
+      _ => String::new(),
+    };
+
+    let ctx = Context::new();
+    let server = start_server(&ctx, ServerConfig::default()).await;
+
+    assert!(!server.has_state::<AppTag>());
+    assert!(server.state::<AppTag>().is_none());
+    assert!(server.remove_state::<AppTag>().is_none());
+
+    server.with_state(AppTag("v1".into())).with_state(HitCounter(AtomicUsize::new(0)));
+    assert!(server.has_state::<AppTag>() && server.has_state::<HitCounter>());
+    assert_eq!(server.state::<AppTag>().unwrap().0, "v1");
+
+    let prev = server.set_state(AppTag("v2".into())).expect("set_state must return previous value");
+    assert_eq!(prev.0, "v1");
+    assert_eq!(server.state::<AppTag>().unwrap().0, "v2");
+
+    server
+      .get_async(&ctx, "/state", |req, res| async move {
+        let had_ext_before = req.has_ext::<AppTag>();
+        req.insert_ext(AppTag("per-req".into()));
+        let state_tag = req.state::<AppTag>().map(|t| t.0.clone()).unwrap_or_default();
+        let ext_tag = req.ext::<AppTag>().map(|t| t.0.clone()).unwrap_or_default();
+        let hits = req.state::<HitCounter>().map(|c| c.0.fetch_add(1, Ordering::SeqCst) + 1).unwrap_or(0);
+        res.text(format!("state={state_tag};ext={ext_tag};had_ext={had_ext_before};has_state={};hits={hits}", req.has_state::<AppTag>()));
+        Ok(())
+      })
+      .unwrap();
+
+    // 1. Server::inject path
+    let inj = server.inject(Request::new("GET", "/state", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!(inj.status, 200);
+    assert_eq!(body_text(inj.body), "state=v2;ext=per-req;had_ext=false;has_state=true;hits=1");
+
+    // 2. Live ntex HTTP path — Request::ext must reset while Request::state persists
+    let live = send(&server, TestRequest::get("/state")).await;
+    assert_eq!(live.status, 200);
+    assert_eq!(live.text(), "state=v2;ext=per-req;had_ext=false;has_state=true;hits=2");
+
+    // 3. remove_state clears state for subsequent requests
+    let removed = server.remove_state::<AppTag>().expect("remove_state must return removed value");
+    assert_eq!(removed.0, "v2");
+    assert!(!server.has_state::<AppTag>());
+    let after_rm = server.inject(Request::new("GET", "/state", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!(body_text(after_rm.body), "state=;ext=per-req;had_ext=false;has_state=false;hits=3");
+
+    // Removing last state restores empty fast-path
+    assert!(server.remove_state::<HitCounter>().is_some());
+    assert!(!server.has_state::<HitCounter>());
+    let empty_req = server.inject(Request::new("GET", "/state", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!(body_text(empty_req.body), "state=;ext=per-req;had_ext=false;has_state=false;hits=0");
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn server_global_hooks_order_short_circuit_fallbacks_and_disposal() {
+    use bytes::Bytes;
+    use cordis_server::{BodyLimit, Headers, HttpResponseData, Request, RouteOptions, async_handler, async_middleware};
+    use std::sync::Mutex;
+
+    let ctx = Context::new();
+    let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+    let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let child = Context::new();
+    let t = Arc::clone(&trace);
+    let pre_handle = server
+      .pre_handler(&child, move |req, res| {
+        let t = Arc::clone(&t);
+        async move {
+          t.lock().unwrap().push(format!("pre1:{}", req.path()));
+          if req.path() == "/short-pre" {
+            res.status(401).text("blocked-by-pre");
+          }
+          Ok(None)
+        }
+      })
+      .unwrap();
+
+    let t = Arc::clone(&trace);
+    let _mw_handle = server
+      .middleware(
+        &child,
+        async_middleware(move |req, res, next| {
+          let t = Arc::clone(&t);
+          async move {
+            t.lock().unwrap().push("mw1:before".into());
+            if req.path() == "/short-mw" {
+              return Ok(Some(HttpResponseData::new(403, Bytes::from_static(b"blocked-by-mw"))));
+            }
+            let out = next().await;
+            t.lock().unwrap().push("mw1:after".into());
+            let _ = res;
+            out
+          }
+        }),
+      )
+      .unwrap();
+
+    let t = Arc::clone(&trace);
+    let _wrap_handle = server
+      .wrap(&child, move |_req, _res, next| {
+        let t = Arc::clone(&t);
+        async move {
+          t.lock().unwrap().push("wrap2:before".into());
+          let out = next().await;
+          t.lock().unwrap().push("wrap2:after".into());
+          out
+        }
+      })
+      .unwrap();
+
+    let t = Arc::clone(&trace);
+    let _send_handle = server
+      .on_send(&child, move |_req, res| {
+        let t = Arc::clone(&t);
+        async move {
+          t.lock().unwrap().push("on_send".into());
+          res.set_header("x-global-send", "1");
+          Ok(())
+        }
+      })
+      .unwrap();
+
+    let t = Arc::clone(&trace);
+    server
+      .get_async(&ctx, "/ok", move |_req, res| {
+        let t = Arc::clone(&t);
+        async move {
+          t.lock().unwrap().push("handler".into());
+          res.text("ok");
+          Ok(())
+        }
+      })
+      .unwrap();
+
+    let t = Arc::clone(&trace);
+    server
+      .prefix_fallback(
+        &ctx,
+        "/fb",
+        async_handler(move |_req, res| {
+          let t = Arc::clone(&t);
+          async move {
+            t.lock().unwrap().push("fallback".into());
+            res.status(200).text("from-fb");
+            Ok(())
+          }
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+
+    // 1. Matched route executes pre_handler -> middleware -> wrap -> handler -> wrap(after) -> mw(after) -> on_send
+    let r = server.inject(Request::new("GET", "/ok", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!((r.status, r.headers.get("x-global-send").as_deref()), (200, Some("1")));
+    assert_eq!(*trace.lock().unwrap(), vec!["pre1:/ok", "mw1:before", "wrap2:before", "handler", "wrap2:after", "mw1:after", "on_send"]);
+
+    // 2. Fallback dispatch is wrapped by global hooks too
+    trace.lock().unwrap().clear();
+    let fb = server.inject(Request::new("GET", "/fb/any", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!((fb.status, fb.headers.get("x-global-send").as_deref()), (200, Some("1")));
+    assert_eq!(*trace.lock().unwrap(), vec!["pre1:/fb/any", "mw1:before", "wrap2:before", "fallback", "wrap2:after", "mw1:after", "on_send"]);
+
+    // 3. 404 and 405 also pass through pre_handler, middleware, wrap, and on_send
+    trace.lock().unwrap().clear();
+    let nf = server.inject(Request::new("GET", "/missing", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!((nf.status, nf.headers.get("x-global-send").as_deref()), (404, Some("1")));
+    assert_eq!(*trace.lock().unwrap(), vec!["pre1:/missing", "mw1:before", "wrap2:before", "wrap2:after", "mw1:after", "on_send"]);
+
+    trace.lock().unwrap().clear();
+    let mna = server.inject(Request::new("POST", "/ok", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!((mna.status, mna.headers.get("x-global-send").as_deref()), (405, Some("1")));
+    assert_eq!(*trace.lock().unwrap(), vec!["pre1:/ok", "mw1:before", "wrap2:before", "wrap2:after", "mw1:after", "on_send"]);
+
+    // 4. Short-circuit in pre_handler skips middlewares & route, still runs on_send
+    trace.lock().unwrap().clear();
+    let sp = server.inject(Request::new("GET", "/short-pre", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!((sp.status, sp.headers.get("x-global-send").as_deref()), (401, Some("1")));
+    assert_eq!(*trace.lock().unwrap(), vec!["pre1:/short-pre", "on_send"]);
+
+    // 5. Short-circuit in middleware skips inner wrap & route, still runs on_send
+    trace.lock().unwrap().clear();
+    let sm = server.inject(Request::new("GET", "/short-mw", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!((sm.status, sm.headers.get("x-global-send").as_deref()), (403, Some("1")));
+    assert_eq!(*trace.lock().unwrap(), vec!["pre1:/short-mw", "mw1:before", "on_send"]);
+
+    // 6. Manual handle disposal stops only that hook
+    pre_handle.dispose();
+    trace.lock().unwrap().clear();
+    let after_pre = server.inject(Request::new("GET", "/ok", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!(after_pre.status, 200);
+    assert_eq!(*trace.lock().unwrap(), vec!["mw1:before", "wrap2:before", "handler", "wrap2:after", "mw1:after", "on_send"]);
+
+    // 7. Fiber disposal removes all remaining hooks registered on child
+    child.fiber().dispose().await.unwrap();
+    trace.lock().unwrap().clear();
+    let after_fiber = server.inject(Request::new("GET", "/ok", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!((after_fiber.status, after_fiber.headers.get("x-global-send")), (200, None));
+    assert_eq!(*trace.lock().unwrap(), vec!["handler"]);
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn server_global_on_error_routes_404_405_panics_and_fallback() {
+    use cordis_server::{BodyLimit, FinalizedBody, Headers, Request, ServerError};
+    use std::sync::Mutex;
+
+    let err_status = |err: &ServerError| match err {
+      ServerError::Http(e) => e.status,
+      _ => 500,
+    };
+    let body_text = |body: FinalizedBody| match body {
+      FinalizedBody::Bytes(b) => String::from_utf8(b.to_vec()).unwrap(),
+      _ => String::new(),
+    };
+
+    let ctx = Context::new();
+    let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    server.get_async(&ctx, "/err", |_req, _res| async move { Err(ServerError::bad_request("bad input").with_code("BAD_IN")) }).unwrap();
+    server.get_async(&ctx, "/panic", |_req, _res| async move { panic!("boom-panic") }).unwrap();
+    server.get_async(&ctx, "/passthrough", |_req, _res| async move { Err(ServerError::not_found("let default format")) }).unwrap();
+
+    let child = Context::new();
+    let s1 = Arc::clone(&seen);
+    let _h1 = server
+      .on_error(&child, move |err, req, _res| {
+        let s1 = Arc::clone(&s1);
+        async move {
+          s1.lock().unwrap().push(format!("h1:{}:{}", req.path(), err_status(&err)));
+          Ok(())
+        }
+      })
+      .unwrap();
+
+    let s2 = Arc::clone(&seen);
+    let _h2 = server
+      .on_error(&child, move |err, req, res| {
+        let s2 = Arc::clone(&s2);
+        async move {
+          let code = err_status(&err);
+          s2.lock().unwrap().push(format!("h2:{}:{code}", req.path()));
+          if req.path() != "/passthrough" {
+            res.status(code).set_header("x-custom-err", "yes").text(format!("handled:{code}"));
+          }
+          Ok(())
+        }
+      })
+      .unwrap();
+
+    let s3 = Arc::clone(&seen);
+    let _h3 = server
+      .on_error(&child, move |_err, req, _res| {
+        let s3 = Arc::clone(&s3);
+        async move {
+          s3.lock().unwrap().push(format!("h3:{}", req.path()));
+          Ok(())
+        }
+      })
+      .unwrap();
+
+    // Route error, 404, 405, and panic are intercepted by h2; h3 does NOT run once h2 finalizes.
+    for (method, path, expected_status) in [("GET", "/err", 400), ("GET", "/missing", 404), ("POST", "/err", 405), ("GET", "/panic", 500)] {
+      seen.lock().unwrap().clear();
+      let r = server.inject(Request::new(method, path, Headers::new(), None, BodyLimit::default())).await;
+      assert_eq!((r.status, r.headers.get("x-custom-err").as_deref()), (expected_status, Some("yes")));
+      assert_eq!(body_text(r.body), format!("handled:{expected_status}"));
+      assert_eq!(*seen.lock().unwrap(), vec![format!("h1:{path}:{expected_status}"), format!("h2:{path}:{expected_status}")]);
+    }
+
+    // When no callback finalizes, all callbacks run and built-in Legacy JSON fallback formats the response.
+    seen.lock().unwrap().clear();
+    let pt = server.inject(Request::new("GET", "/passthrough", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!((pt.status, pt.headers.get("content-type").as_deref()), (404, Some("application/json")));
+    assert_eq!(*seen.lock().unwrap(), vec!["h1:/passthrough:404", "h2:/passthrough:404", "h3:/passthrough"]);
+
+    // After fiber disposal, on_error callbacks stop running and built-in formatting applies to /err.
+    child.fiber().dispose().await.unwrap();
+    seen.lock().unwrap().clear();
+    let after = server.inject(Request::new("GET", "/err", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!((after.status, after.headers.get("content-type").as_deref(), after.headers.get("x-custom-err")), (400, Some("application/json"), None));
+    assert!(seen.lock().unwrap().is_empty());
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[cfg(feature = "rate-limit")]
+  #[test]
+  fn rate_limit_o1_bounded_eviction_and_simultaneous_expiry() {
+    use cordis_server::rate_limit::{RateLimitConfig, RateLimitStore};
+    use std::time::Instant;
+
+    let t0 = Instant::now();
+    let store = RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 10_000, max_keys: 64, ..RateLimitConfig::default() });
+    // Fill all shards with active keys, then transition all of them to throttled, then churn with new keys.
+    for i in 0..256usize {
+      let k = format!("promo-{i}");
+      assert!(store.check_at(&k, t0).allowed);
+      assert!(store.check_at(&k, t0).allowed);
+      assert!(!store.check_at(&k, t0).allowed);
+    }
+    // Simultaneous mass expiry: every key expires at t1, and new keys + reused keys must be admitted cleanly in O(1).
+    let t1 = t0 + Duration::from_millis(10_000);
+    for i in 0..256usize {
+      let r = store.check_at(&format!("promo-{i}"), t1);
+      assert!(r.allowed && r.remaining == 1);
+    }
+  }
 }
