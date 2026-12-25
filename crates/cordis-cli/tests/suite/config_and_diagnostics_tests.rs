@@ -3181,3 +3181,93 @@ fn doctor_synthetic_plugin_ids_corrupt_sidecar_resign_and_dotenv_propagation() {
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "from-raw-penv");
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn doctor_sign_fix_resolves_manifest_name_priority_and_plugin_name_flag() {
+  use cordis_package_wasm::{WasmPluginManifest, decode_wasm_envelope, encode_postcard, verify_wasm_envelope};
+
+  let dir = TestProject::new("doctor-sign-manifest-priority");
+  let keys_dir = dir.create_dir("keys");
+  let sk_path = keys_dir.join("dev.ml-dsa-65.sk");
+  let pk_path = keys_dir.join("dev.ml-dsa-65.pk");
+  run_keygen(&KeygenOptions { out_secret: sk_path.to_string_lossy().into_owned(), out_public: pk_path.to_string_lossy().into_owned(), role: Default::default(), out_trust_store: None, force: true })
+    .expect("keygen");
+  let host_path = BTreeMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default())]);
+  let wasm_bytes = build_static_plugin_wasm(b"v1", b"ev1");
+
+  dir.create_dir("src");
+  dir.write_file("manifest_plug.wasm", &wasm_bytes);
+  let sidecar_man = WasmPluginManifest::new("manifest-canonical");
+  dir.write_file("manifest_plug.manifest.postcard", encode_postcard(&sidecar_man).unwrap());
+
+  dir.write_file("blank_manifest.wasm", &wasm_bytes);
+  let blank_man = WasmPluginManifest::new("   ");
+  dir.write_file("blank_manifest.manifest.postcard", encode_postcard(&blank_man).unwrap());
+
+  dir.write_file("stem_only.wasm", &wasm_bytes);
+  dir.write_file("same_stem.wasm", &wasm_bytes);
+  dir.write_file("manual_stem.wasm", &wasm_bytes);
+
+  dir.write_file("corrupt_man.wasm", &wasm_bytes);
+  dir.write_file("corrupt_man.manifest.postcard", b"not-a-valid-manifest");
+
+  let cfg = dir.write_file(
+    "cordis.yml",
+    concat!(
+      "- id: cfg-alias\n", "  name: ./manifest_plug.wasm\n", "  source: ./src\n", "  build: [sh, -c, \"true\"]\n", "  sign_key: ./keys/dev.ml-dsa-65.sk\n", "- id: blank-manifest-id\n",
+      "  name: ./blank_manifest.wasm\n", "  source: ./src\n", "  build: [sh, -c, \"true\"]\n", "  sign_key: ./keys/dev.ml-dsa-65.sk\n", "- id: cfg-custom-id\n", "  name: ./stem_only.wasm\n",
+      "  source: ./src\n", "  build: [sh, -c, \"true\"]\n", "  sign_key: ./keys/dev.ml-dsa-65.sk\n", "- id: same_stem\n", "  name: ./same_stem.wasm\n", "  source: ./src\n",
+      "  build: [sh, -c, \"true\"]\n", "  sign_key: ./keys/dev.ml-dsa-65.sk\n", "- id: manual-custom-id\n", "  name: ./manual_stem.wasm\n", "- id: corrupt-man-id\n", "  name: ./corrupt_man.wasm\n",
+      "  source: ./src\n", "  build: [sh, -c, \"true\"]\n", "  sign_key: ./keys/dev.ml-dsa-65.sk\n",
+    ),
+  );
+
+  let mk_opts = |fix: bool| DoctorOptions {
+    path: cfg.to_string_lossy().into_owned(),
+    target: None,
+    extra_plugins: vec![],
+    trust_keys: vec!["./keys/dev.ml-dsa-65.pk".into()],
+    allow_unsigned_wasm: false,
+    env: no_env_opts(),
+    config_overrides: vec![],
+    json: false,
+    fix,
+    dry_run: false,
+  };
+
+  let before = run_doctor(&mk_opts(false), Some(&host_path), Some(dir.path()));
+  fn check_cmd<'a>(rep: &'a cordis_cli::DoctorReport, name: &str) -> Option<&'a str> {
+    rep.checks.iter().find(|c| c.name == name).unwrap().fix_command.as_deref()
+  }
+  assert_eq!(check_cmd(&before, "plugin:./manifest_plug.wasm"), Some("cordis sign-wasm ./manifest_plug.wasm --key ./keys/dev.ml-dsa-65.sk"));
+  assert_eq!(check_cmd(&before, "plugin:./blank_manifest.wasm"), Some("cordis sign-wasm ./blank_manifest.wasm --key ./keys/dev.ml-dsa-65.sk --plugin-name blank-manifest-id"));
+  assert_eq!(check_cmd(&before, "plugin:./stem_only.wasm"), Some("cordis sign-wasm ./stem_only.wasm --key ./keys/dev.ml-dsa-65.sk --plugin-name cfg-custom-id"));
+  assert_eq!(check_cmd(&before, "plugin:./same_stem.wasm"), Some("cordis sign-wasm ./same_stem.wasm --key ./keys/dev.ml-dsa-65.sk"));
+  assert_eq!(check_cmd(&before, "plugin:./manual_stem.wasm"), Some("cordis sign-wasm ./manual_stem.wasm --key ./cordis.ml-dsa-65.sk --plugin-name manual-custom-id"));
+  let corrupt_check = before.checks.iter().find(|c| c.name == "plugin:./corrupt_man.wasm").unwrap();
+  assert_eq!(corrupt_check.status, CheckStatus::Fail);
+  assert!(!corrupt_check.fixable, "corrupt sidecar manifest must skip sign remediation");
+
+  let fixed = run_doctor(&mk_opts(true), Some(&host_path), Some(dir.path()));
+  for name in ["plugin:./manifest_plug.wasm", "plugin:./blank_manifest.wasm", "plugin:./stem_only.wasm", "plugin:./same_stem.wasm"] {
+    let ch = fixed.checks.iter().find(|c| c.name == name).unwrap();
+    assert_eq!(ch.status, CheckStatus::Pass, "{name} must pass after doctor --fix: {ch:?}");
+  }
+  assert_eq!(fixed.fixes.len(), 4, "corrupt manifest and manual plugin must not be auto-fixed: {:?}", fixed.fixes);
+  assert!(fixed.fixes.iter().all(|f| f.status == DoctorFixStatus::Applied));
+  assert!(!dir.path().join("corrupt_man.wasm.sig").exists(), "corrupt sidecar manifest must not produce a signature");
+
+  let store = load_trust_store_from_paths(&["./keys/dev.ml-dsa-65.pk".into()], Some(dir.path())).expect("load trust store");
+  let manifest_env = decode_wasm_envelope(&std::fs::read(dir.path().join("manifest_plug.wasm.sig")).unwrap()).expect("decode manifest_plug.wasm.sig");
+  assert_eq!(manifest_env.body.plugin_name.as_deref(), Some("manifest-canonical"));
+  verify_wasm_envelope(&store, &wasm_bytes, &manifest_env, Some("manifest-canonical"), Some(&sidecar_man)).expect("manifest-priority signature must verify");
+
+  let stem_env = decode_wasm_envelope(&std::fs::read(dir.path().join("stem_only.wasm.sig")).unwrap()).expect("decode stem_only.wasm.sig");
+  assert_eq!(stem_env.body.plugin_name.as_deref(), Some("cfg-custom-id"));
+  verify_wasm_envelope(&store, &wasm_bytes, &stem_env, Some("cfg-custom-id"), None).expect("config-id signature must verify");
+
+  let blank_env = decode_wasm_envelope(&std::fs::read(dir.path().join("blank_manifest.wasm.sig")).unwrap()).expect("decode blank_manifest.wasm.sig");
+  assert_eq!(blank_env.body.plugin_name.as_deref(), Some("blank-manifest-id"));
+  verify_wasm_envelope(&store, &wasm_bytes, &blank_env, Some("blank-manifest-id"), Some(&blank_man)).expect("blank-manifest fallback signature must verify");
+}

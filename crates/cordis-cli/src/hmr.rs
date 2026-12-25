@@ -216,7 +216,8 @@ impl WasmHmr {
     let digest = Self::hash_bounded_file(&key, limits.max_wasm_module_bytes).unwrap_or(Blake3Hash::ZERO);
     let sig_digest = Self::hash_sidecar(&key);
     let manifest_digest = Self::hash_manifest_sidecar(&key);
-    lock(&self.inner.plugins).insert(key.clone(), Entry { component, generation: 1, manifest: Arc::new(manifest), observer, digest, sig_digest, manifest_digest, reload_context });
+    let source_component_id = component.id();
+    lock(&self.inner.plugins).insert(key.clone(), Entry { component, source_component_id, generation: 1, manifest: Arc::new(manifest), observer, digest, sig_digest, manifest_digest, reload_context });
     Ok(key)
   }
   pub fn unregister(&self, path: impl AsRef<Path>) -> bool {
@@ -229,6 +230,10 @@ impl WasmHmr {
   }
   pub fn get_component(&self, path: impl AsRef<Path>) -> Option<CoreComponent> {
     self.find(path.as_ref()).map(|(_, e)| e.component)
+  }
+  #[cfg_attr(not(feature = "builder"), allow(dead_code))]
+  pub(crate) fn source_component_id(&self, path: impl AsRef<Path>) -> Option<u64> {
+    self.find(path.as_ref()).map(|(_, e)| e.source_component_id)
   }
   pub fn component_generation(&self, path: impl AsRef<Path>) -> Option<u64> {
     self.find(path.as_ref()).map(|(_, e)| e.generation)
@@ -714,7 +719,7 @@ pub const fn loopback_bind_addr(port: u16) -> SocketAddr {
   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
 }
 priv_structs! {
-  #[derive(Clone)] struct Entry { component: CoreComponent, generation: u64, manifest: Arc<WasmPluginManifest>, observer: Option<WasmPluginObserver>, digest: Blake3Hash, sig_digest: Option<Blake3Hash>, manifest_digest: Option<Blake3Hash>, reload_context: Option<WasmDeclReloadContext> }
+  #[derive(Clone)] struct Entry { component: CoreComponent, source_component_id: u64, generation: u64, manifest: Arc<WasmPluginManifest>, observer: Option<WasmPluginObserver>, digest: Blake3Hash, sig_digest: Option<Blake3Hash>, manifest_digest: Option<Blake3Hash>, reload_context: Option<WasmDeclReloadContext> }
   struct Inner { ctx: Context, loader: WasmPluginLoader, config: HmrConfig, plugins: Mutex<HashMap<PathBuf, Entry>>, reload_lock: AsyncMutex<()>, events_tx: broadcast::Sender<HmrEventEnvelope>, next_seq: AtomicU64, watches: Mutex<Vec<(Arc<Watcher>, Option<PathBuf>, Box<dyn FnOnce() + Send>)>>, #[cfg(feature = "template")] template_caches: Mutex<HashMap<usize, TrackedTemplateCache>>, #[cfg(feature = "template")] template_registry_unsubs: Mutex<HashMap<usize, Box<dyn FnOnce() + Send>>>, debounce: Mutex<Option<(mpsc::Sender<Change>, Arc<AtomicBool>, JoinHandle<()>)>> }
   #[derive(Clone)] pub struct WasmHmr { inner: Arc<Inner> }
   #[derive(Clone)] pub struct HmrHttpControl { hmr: WasmHmr, auth_token: Arc<str>, auth_digest: Blake3Hash, events_cookie_token: Arc<str>, events_cookie_digest: Blake3Hash, sse_permits: Arc<tokio::sync::Semaphore> }

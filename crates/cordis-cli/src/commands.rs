@@ -523,15 +523,26 @@ fn run_doctor_pass(
     }
     if let Some(ref st) = store {
       let se = |e: &dyn std::fmt::Display| format!("signature verification failed: {e}");
+      let sidecar = match load_confined_sidecar_manifest(&p, Some(base)) {
+        Ok(s) => s,
+        Err(e) => {
+          checks.push(dcheck(&lbl, Fail, se(&e)));
+          continue;
+        }
+      };
+      let explicit_id = decl_id.as_deref().or_else(|| matched_build.and_then(|(_, b)| b.id.as_deref()));
+      let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&p, None, sidecar.as_ref().map(|(_, m)| m), explicit_id);
+      let has_sidecar_name = sidecar.as_ref().is_some_and(|(_, m)| !m.name.trim().is_empty());
+      let file_stem = p.file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty());
+      let name_arg = (!has_sidecar_name).then(|| expected_name.as_deref().filter(|n| Some(*n) != file_stem)).flatten().map_or_else(String::new, |n| format!(" --plugin-name {n}"));
       let mut push_sign_remediation = |err_msg: String, resign: bool| {
         let verb = if resign { "Re-sign" } else { "Sign" };
         if let Some(sk_raw) = matched_build.and_then(|(_, b)| b.sign_key.as_deref()) {
           let sk_path = resolve_rel(base, sk_raw);
-          let cmd = format!("cordis sign-wasm {raw} --key {sk_raw}");
+          let cmd = format!("cordis sign-wasm {raw} --key {sk_raw}{name_arg}");
           checks.push(dcheck_with_fix(&lbl, Fail, err_msg, Some(format!("{verb} `{raw}` with configured ML-DSA-65 secret key `{sk_raw}`")), Some(cmd.clone()), true));
           if collect_fixes {
-            let plugin_name = decl_id.clone().or_else(|| matched_build.and_then(|(_, b)| b.id.clone()));
-            planned.push(PlannedDoctorFix::SignPlugin { check: lbl.clone(), wasm_path: p.clone(), sign_key_path: sk_path, plugin_name, command: cmd });
+            planned.push(PlannedDoctorFix::SignPlugin { check: lbl.clone(), wasm_path: p.clone(), sign_key_path: sk_path, plugin_name: expected_name.clone(), command: cmd });
           }
         } else {
           checks.push(dcheck_with_fix(
@@ -539,16 +550,9 @@ fn run_doctor_pass(
             Fail,
             err_msg,
             Some(format!("{verb} `{raw}` with a trusted ML-DSA-65 secret key")),
-            Some(format!("cordis sign-wasm {raw} --key {DEFAULT_SECRET_KEY_PATH}")),
+            Some(format!("cordis sign-wasm {raw} --key {DEFAULT_SECRET_KEY_PATH}{name_arg}")),
             false,
           ));
-        }
-      };
-      let sidecar = match load_confined_sidecar_manifest(&p, Some(base)) {
-        Ok(s) => s,
-        Err(e) => {
-          checks.push(dcheck(&lbl, Fail, se(&e)));
-          continue;
         }
       };
       let sig_path = wasm_signature_sidecar_path(&p);
@@ -572,8 +576,6 @@ fn run_doctor_pass(
           continue;
         }
       };
-      let explicit_id = decl_id.as_deref().or_else(|| matched_build.and_then(|(_, b)| b.id.as_deref()));
-      let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&p, None, sidecar.as_ref().map(|(_, m)| m), explicit_id);
       match verify_wasm_envelope(st, &bytes, &env, expected_name.as_deref(), sidecar.as_ref().map(|(_, m)| m)) {
         Ok(_) => checks.push(dcheck(&lbl, Pass, "valid WASM component and signature")),
         Err(e) => push_sign_remediation(se(&e), true),

@@ -2804,3 +2804,59 @@ fn parse_fs_intercept_standalone_restrictions_fail_closed() {
   let bad_key = ConfigValue::object(vec![("root".into(), cfg_val!("data")), ("typo".into(), cfg_val!(true))]);
   assert!(parse_fs_intercept(&bad_key).is_err(), "unknown key in fs intercept must fail closed");
 }
+
+#[cfg(all(feature = "hmr", feature = "builder"))]
+crate::common::mt_test!(sync_hmr_wasm_plugins_refreshes_after_config_reload_and_preserves_normal_hmr, async {
+  let dir = TestProject::new("hmr-sync-config-reload");
+  let wasm_path = dir.path().join("plug.wasm");
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(&wasm_path, build_static_plugin_wasm(b"v1", b"ev1")).unwrap();
+  std::fs::write(&cfg_path, "- id: plug\n  name: ./plug.wasm\n  inject:\n    - std:custom\n  events:\n    - ev1\n").unwrap();
+
+  let ctx = Context::new();
+  let _prov_custom = ctx.provide_named("std:custom", Arc::new(1u32)).expect("provide std:custom");
+  let _prov_extra = ctx.provide_named("std:extra", Arc::new(2u32)).expect("provide std:extra");
+  let fs = Fs::new();
+  let _mount = fs.mount("file://", Arc::new(LocalFs::new())).unwrap();
+
+  let loader = crate::common::allow_unsigned_wasm_loader().with_allowed_inject(["std:custom", "std:extra"]).with_allowed_events(["ev1", "ev2"]);
+  let icfg = IncludeConfig { path: Url::from_file_path(&cfg_path).unwrap().to_string(), ..Default::default() };
+  let inc = Include::start_with_wasm_loader(ctx.clone(), fs, icfg, ComponentMap::new(), loader.clone()).await.expect("start include");
+  inc.settle().await.expect("settle include");
+
+  let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
+  sync_hmr_wasm_plugins(&hmr, &inc.wasm_plugins());
+  assert_eq!(hmr.component_generation(&wasm_path), Some(1));
+
+  // 1. Normal HMR reload advances component and generation; subsequent sync without config reload must keep them.
+  std::fs::write(&wasm_path, build_static_plugin_wasm(b"v2", b"ev1")).unwrap();
+  let ev1 = hmr.reload_path(&wasm_path).await;
+  assert!(matches!(ev1, ReloadEvent::Reloaded { replaced_fibers: 1, .. }), "expected initial HMR reload to replace 1 fiber, got: {ev1:?}");
+  let hmr_comp_id = hmr.get_component(&wasm_path).expect("hmr component after v2").id();
+  assert_eq!(hmr.component_generation(&wasm_path), Some(2));
+
+  sync_hmr_wasm_plugins(&hmr, &inc.wasm_plugins());
+  assert_eq!(hmr.get_component(&wasm_path).expect("hmr component after noop sync").id(), hmr_comp_id, "sync without config reload must preserve HMR component");
+  assert_eq!(hmr.component_generation(&wasm_path), Some(2), "sync without config reload must preserve HMR generation");
+
+  // 2. Live config reload respawns the inner fiber with a new CoreComponent and reload_context.
+  std::fs::write(&cfg_path, "- id: plug\n  name: ./plug.wasm\n  inject:\n    - std:custom\n    - std:extra\n  events:\n    - ev1\n    - ev2\n").unwrap();
+  inc.refresh().await.expect("refresh include config");
+  inc.settle().await.expect("settle refreshed include");
+
+  sync_hmr_wasm_plugins(&hmr, &inc.wasm_plugins());
+  assert_eq!(hmr.component_generation(&wasm_path), Some(1), "sync after config reload must re-register respawned component");
+  assert_ne!(hmr.get_component(&wasm_path).expect("respawned component").id(), hmr_comp_id);
+
+  std::fs::write(&wasm_path, build_static_plugin_wasm(b"v3", b"ev2")).unwrap();
+  let ev2 = hmr.reload_path(&wasm_path).await;
+  assert!(matches!(ev2, ReloadEvent::Reloaded { replaced_fibers, .. } if replaced_fibers >= 1), "HMR reload after config reload + sync must replace live fiber, got: {ev2:?}");
+  let comp_v3 = hmr.get_component(&wasm_path).expect("hmr component after v3");
+  assert!(comp_v3.inject_deps().contains("std:extra"), "updated decl inject deps must survive HMR reload after config reload");
+  let man_v3 = hmr.manifest(&wasm_path).expect("hmr manifest after v3");
+  assert!(man_v3.allowed_events.contains("ev2"), "updated inline manifest events must survive HMR reload after config reload");
+
+  hmr.dispose();
+  inc.dispose().await.unwrap();
+  ctx.fiber().dispose().await.unwrap();
+});
