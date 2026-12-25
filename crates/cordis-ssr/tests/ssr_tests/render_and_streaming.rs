@@ -656,7 +656,7 @@ fn island_directives_and_runtime_contract() {
     "data-cordis-island=\"VisibleEmptyMargin\" data-cordis-client=\"visible\" data-cordis-props=",
     "data-cordis-island=\"MediaIsland\" data-cordis-client=\"media\" data-cordis-media=\"(min-width: 768px)\"",
     "data-cordis-island=\"OnlyIsland\" data-cordis-client=\"only\" data-cordis-only=\"wasm\"", "data-cordis-island=\"OnlyNoHint\" data-cordis-client=\"only\" data-cordis-props=",
-    "data-cordis-island=\"DefaultIsland\" data-cordis-props=", "if(!customElements.get('cordis-island'))", "Document.prototype", "EventTarget.prototype", "window.$cordisIslands",
+    "data-cordis-island=\"DefaultIsland\" data-cordis-props=", "if (!customElements.get('cordis-island'))", "Document.prototype", "EventTarget.prototype", "window.$cordisIslands",
     "window.$cordisRegisterIsland", "DOMContentLoaded", "data-cordis-margin", "rootMargin", "atob(", "new Uint8Array(", "requestIdleCallback", "cancelIdleCallback", "setTimeout", "clearTimeout",
     "IntersectionObserver", "disconnect()", "matchMedia", "removeEventListener", "disconnectedCallback()",
   ] {
@@ -730,7 +730,7 @@ async fn island_runtime_streaming_dedupe_and_escaped_csp_nonce() {
   let make_page = || doc([h("title").text("Nonce")], [make_island("First", Some(ClientDirective::Load)), make_island("Second", Some(ClientDirective::Visible(None)))]);
   let make_async = || doc([h("title").text("Async")], [make_island("First", Some(ClientDirective::Load)), suspense("loading", async { make_island("Second", Some(ClientDirective::Idle(None))) })]);
   let nonce = "n1_2-3+4/5==";
-  let expected_open = "<script nonce=\"n1_2-3+4/5==\">if(!customElements.get('cordis-island'))";
+  let expected_open = "<script nonce=\"n1_2-3+4/5==\">if (!customElements.get('cordis-island'))";
 
   let sync_html = render_to_string_with_options(make_page(), &RenderOptions::new().with_nonce(nonce)).await.unwrap();
   assert_eq!(sync_html.matches(ISLAND_RUNTIME_MARKER).count(), 1);
@@ -766,7 +766,7 @@ async fn island_runtime_streaming_dedupe_and_escaped_csp_nonce() {
   assert_eq!(shell.matches(ISLAND_RUNTIME_MARKER).count(), 0);
   let c1 = next_ok(&mut stream).await;
   assert_eq!(c1.matches(ISLAND_RUNTIME_MARKER).count(), 1);
-  assert!(c1.find("<script nonce=\"tok-42\">if(!customElements.get('cordis-island'))").unwrap() < c1.find("<script nonce=\"tok-42\">$cordisRC(0)</script>").unwrap());
+  assert!(c1.find("<script nonce=\"tok-42\">if (!customElements.get('cordis-island'))").unwrap() < c1.find("<script nonce=\"tok-42\">$cordisRC(0)</script>").unwrap());
   open_second();
   let c2 = next_ok(&mut stream).await;
   assert!(c2.matches(ISLAND_RUNTIME_MARKER).count() == 0 && c2.contains("data-cordis-island=\"StreamedB\""));
@@ -799,8 +799,8 @@ async fn out_of_order_suspense_streaming_and_nested_slots() {
   assert!(c0.contains("<template id=\"cordis-s-1\" data-cordis-s=\"1\"></template><span>loading fast...</span><!--/cordis-s-1-->"));
   assert!(!c0.contains("<div id=\"cordis-s-") && !c0.ends_with("</body></html>") && c0.ends_with("</script>") && !c0.contains("document.querySelector"));
   for needle in [
-    "<script>window.$cordisRC=", "Document.prototype", "byId('cordis-c-'+i)", "byId('cordis-s-'+i)", "n.nodeType===8&&n.nodeValue===end", "s.replaceWith(t.content)", "t.remove()",
-    "aria-live','polite'", "role','status'", "preventScroll:true", "e.setAttribute('tabindex','-1')", "Object.getOwnPropertyDescriptor(dp,p)",
+    "<script>window.$cordisRC =", "Document.prototype", "byId('cordis-c-' + i)", "byId('cordis-s-' + i)", "n.nodeType === 8 && n.nodeValue === end", "s.replaceWith(t.content)", "t.remove()",
+    "aria-live', 'polite'", "role', 'status'", "preventScroll: true", "e.setAttribute('tabindex', '-1')", "Object.getOwnPropertyDescriptor(dp, p)",
     "a[href],button:not([disabled]),input:not([disabled]):not([type=\"hidden\"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])",
   ] {
     assert!(c0.contains(needle), "missing {needle}");
@@ -875,7 +875,7 @@ async fn csp_nonce_html5_markers_byte_stream_and_64_wave_stress() {
   // CSP nonce on swap scripts, BoxByteStream, static omits runtime
   let nonce_chunks = collect_stream(h("div").child(suspense("wait", async { h("p").text("done") })), Some(RenderOptions::new().with_nonce("abc123+/="))).await;
   assert_eq!(nonce_chunks.len(), 2);
-  assert!(nonce_chunks[0].contains("<script nonce=\"abc123+/=\">window.$cordisRC=") && nonce_chunks[1].contains("<script nonce=\"abc123+/=\">$cordisRC(0)</script>"));
+  assert!(nonce_chunks[0].contains("<script nonce=\"abc123+/=\">window.$cordisRC =") && nonce_chunks[1].contains("<script nonce=\"abc123+/=\">$cordisRC(0)</script>"));
   let byte_html = collect_bytes(h("div").child(suspense("wait", async { h("em").text("hi") })), no_nonce_opts()).await;
   assert!(byte_html.contains("<template id=\"cordis-s-0\" data-cordis-s=\"0\"></template>wait<!--/cordis-s-0-->") && byte_html.contains("<em>hi</em>"));
   assert_eq!(collect_stream(h("p").text("static only"), None).await, vec!["<p>static only</p>"]);
@@ -986,7 +986,7 @@ async fn in_order_streaming_prefix_reverse_order_and_deferred_head() {
   let dh_full = collect_stream_str(dh, Some(in_order_opts(ErrorMode::Fallback))).await;
   assert!(dh_full.starts_with("<!doctype html><html lang=\"en\"><head><title>Shell Title</title><meta name=\"description\" content=\"sync-hoisted\"></head><body>"));
   assert!(dh_full.contains("<template id=\"cordis-head-0\"><title>Late Title</title></template>"));
-  assert!(dh_full.contains("window.$cordisRC=") && dh_full.contains("<script>$cordisRC(0)</script>"));
+  assert!(dh_full.contains("window.$cordisRC =") && dh_full.contains("<script>$cordisRC(0)</script>"));
   assert!(dh_full.ends_with("<article>Deferred</article></body></html>"));
 }
 
@@ -1569,7 +1569,7 @@ async fn streaming_template_scan_blocks_empty_comment_script_esc_split_prefix_an
 #[tokio::test]
 async fn in_order_streaming_defers_island_runtime_until_final_chunk() {
   let nonce = "io_n1-2+3/4=";
-  let expected_open = "<script nonce=\"io_n1-2+3/4=\">if(!customElements.get('cordis-island'))";
+  let expected_open = "<script nonce=\"io_n1-2+3/4=\">if (!customElements.get('cordis-island'))";
 
   // Multi-chunk InOrder: chunk 1 has an island, chunk 2 resolves another island with children.
   // Runtime must NOT appear in chunk 1; it must appear once in the final chunk before </body></html>.
@@ -1615,13 +1615,13 @@ async fn in_order_streaming_defers_island_runtime_until_final_chunk() {
   let fc2 = next_ok(&mut fstream).await;
   assert!(fstream.next().await.is_none());
   assert_eq!(fc2.matches(ISLAND_RUNTIME_MARKER).count(), 1);
-  assert!(fc2.starts_with("<script nonce=\"frag-nonce\">if(!customElements.get('cordis-island'))") && fc2.ends_with("</script>"));
+  assert!(fc2.starts_with("<script nonce=\"frag-nonce\">if (!customElements.get('cordis-island'))") && fc2.ends_with("</script>"));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 const ISLAND_RUNTIME_VM_TEST_JS: &str = r#"
 const runtimeSrc = process.env.CORDIS_RUNTIME_JS;
-assert.ok(runtimeSrc && runtimeSrc.startsWith("if(!customElements.get('cordis-island'))"));
+assert.ok(runtimeSrc && runtimeSrc.startsWith("if (!customElements.get('cordis-island'))"));
 function createEnv(preIslands) {
   const { map: defs, api: customElements } = makeRegistry();
   const docListeners = new Map(), docEvents = [], ioCalls = [], idleCbs = [], mediaListeners = new Map(), activeTimers = new Map();
@@ -1926,7 +1926,7 @@ fn island_idle_timeout_and_module_url_sanitization() {
 #[cfg(not(target_arch = "wasm32"))]
 const ISLAND_LAZY_AND_TIMEOUT_VM_TEST_JS: &str = r#"
 const runtimeSrc = process.env.CORDIS_RUNTIME_JS;
-assert.ok(runtimeSrc && runtimeSrc.startsWith("if(!customElements.get('cordis-island'))"));
+assert.ok(runtimeSrc && runtimeSrc.startsWith("if (!customElements.get('cordis-island'))"));
 
 function createLazyEnv(moduleLoader) {
   const { map: defs, api: customElements } = makeRegistry();
@@ -2193,8 +2193,8 @@ async fn streaming_output_byte_and_suspense_fanout_caps_across_modes() {
     assert!(matches!(render_to_string_with_options(tree, o).await, Err(SsrError::Limit(_))));
   }
 
-  // Shell under 3000-byte cap succeeds for small deferred payload
-  let mut ooo_def = render_stream_with_options(h("div").child(suspense("wait", async { h("p").text("y".repeat(256)) })), no_nonce.clone().with_max_output_bytes(Some(3000)));
+  // Shell under 4500-byte cap succeeds for small deferred payload
+  let mut ooo_def = render_stream_with_options(h("div").child(suspense("wait", async { h("p").text("y".repeat(256)) })), no_nonce.clone().with_max_output_bytes(Some(4500)));
   let _shell = next_ok(&mut ooo_def).await;
 
   // Streaming limit rejections across OutOfOrder & InOrder (initial & deferred chunks, flat & nested fan-out)
@@ -2202,7 +2202,7 @@ async fn streaming_output_byte_and_suspense_fanout_caps_across_modes() {
     (h("p").text("x".repeat(128)), big_opts, false),
     (h("p").text("x".repeat(128)), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(64)), false),
     (h("div").child(suspense("wait", async { h("p").text("y".repeat(256)) })), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(64)), true),
-    (h("div").child(suspense("w", async { h("p").text("z".repeat(2048)) })), no_nonce.with_max_output_bytes(Some(3000)), true),
+    (h("div").child(suspense("w", async { h("p").text("z".repeat(2048)) })), no_nonce.with_max_output_bytes(Some(4500)), true),
     (make_fanout(), cap3_opts, false),
     (make_fanout(), in_order_opts(ErrorMode::Fallback).with_max_suspense_boundaries(Some(3)), false),
     (make_nested_fanout(), cap2_opts, true),
@@ -2314,8 +2314,8 @@ async fn csp_nonce_per_request_fails_closed_when_missing_and_generate_nonce_vali
   let req_opts = missing_opts.for_request();
   let expected_nonce = req_opts.nonce.clone().expect("for_request populates nonce");
   let ooo_ok = collect_stream_str(h("div").child(suspense("loading", async { make_island("Counter", Some(ClientDirective::Load)) })), Some(req_opts)).await;
-  assert!(ooo_ok.contains(&format!("<script nonce=\"{expected_nonce}\">window.$cordisRC=")));
-  assert!(ooo_ok.contains(&format!("<script nonce=\"{expected_nonce}\">if(!customElements.get('cordis-island'))")));
+  assert!(ooo_ok.contains(&format!("<script nonce=\"{expected_nonce}\">window.$cordisRC =")));
+  assert!(ooo_ok.contains(&format!("<script nonce=\"{expected_nonce}\">if (!customElements.get('cordis-island'))")));
   assert!(ooo_ok.contains(&format!("<script nonce=\"{expected_nonce}\">$cordisRC(0)</script>")));
 }
 
@@ -2350,7 +2350,7 @@ async fn in_order_late_head_tags_merge_dedupe_confine_and_propagate_nonce() {
   let c1 = next_ok(&mut stream).await;
   assert!(c1.contains("<template id=\"cordis-head-0\"><title>Late 1</title><meta name=\"description\" content=\"late-desc\"><link rel=\"stylesheet\" href=\"/late-1.css\">&lt;/template><script>evil()</script></template>"));
   assert!(!c1.contains("/base.css"));
-  assert_eq!(c1.matches("<script nonce=\"io-n1\">window.$cordisRC=").count(), 1);
+  assert_eq!(c1.matches("<script nonce=\"io-n1\">window.$cordisRC =").count(), 1);
   assert!(c1.contains("<script nonce=\"io-n1\">$cordisRC(0)</script>"));
   assert!(c1.contains("<section>s1</section>"));
 
@@ -2359,7 +2359,7 @@ async fn in_order_late_head_tags_merge_dedupe_confine_and_propagate_nonce() {
   assert!(stream.next().await.is_none());
   assert!(c2.contains("<template id=\"cordis-head-1\"><link rel=\"stylesheet\" href=\"/late-2.css\"><link rel=\"preload\" href=\"/font.woff2\" as=\"font\"></template>"));
   assert!(!c2.contains("/base.css") && !c2.contains("/late-1.css"));
-  assert_eq!(c2.matches("window.$cordisRC=").count(), 0, "swap runtime must not be duplicated");
+  assert_eq!(c2.matches("window.$cordisRC =").count(), 0, "swap runtime must not be duplicated");
   assert!(c2.contains("<script nonce=\"io-n1\">$cordisRC(1)</script>"));
   assert!(c2.ends_with("<section>s2</section></body></html>"));
 
@@ -3033,7 +3033,7 @@ async fn prepare_stream_synthesizes_link_preload_headers_and_partially_blocked_s
   assert!(shell.contains("<link rel=\"stylesheet\" href=\"/static/product.css\">"));
   assert!(shell.contains("loading-reviews"));
   assert!(!shell.contains("streamed-reviews"));
-  assert!(shell.contains(&format!("<script nonce=\"{expected_nonce}\">window.$cordisRC=")));
+  assert!(shell.contains(&format!("<script nonce=\"{expected_nonce}\">window.$cordisRC =")));
 
   open_suspense();
   let chunk = next_ok(&mut stream).await;
@@ -3544,7 +3544,7 @@ async fn pre_encode_byte_budget_enforced_for_islands_and_element_attrs_with_exac
   assert!(matches!(render_to_string_with_options(big_island(), &small_cap).await, Err(SsrError::Limit(_))));
   assert_limit_err(big_island(), small_cap.clone(), false).await;
   assert_limit_err(big_island(), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(512)), false).await;
-  assert_limit_err(h("div").child(suspense("wait", async move { big_island() })), no_nonce.clone().with_max_output_bytes(Some(3200)), true).await;
+  assert_limit_err(h("div").child(suspense("wait", async move { big_island() })), no_nonce.clone().with_max_output_bytes(Some(4600)), true).await;
 
   // 3. Large single, cumulative, and srcset element attrs rejected across buffered, OutOfOrder, InOrder, and template-scanned OOO slot
   let big_attr = || h("div").attr("data-payload", "a".repeat(2048));
@@ -3565,7 +3565,7 @@ async fn pre_encode_byte_budget_enforced_for_islands_and_element_attrs_with_exac
     }
     h("img").attr("srcset", srcset)
   };
-  for (make_tree, ooo_cap) in [(big_attr as fn() -> Html, 3200usize), (cumulative_attrs as fn() -> Html, 3200usize), (big_srcset as fn() -> Html, 3200usize)] {
+  for (make_tree, ooo_cap) in [(big_attr as fn() -> Html, 4600usize), (cumulative_attrs as fn() -> Html, 4600usize), (big_srcset as fn() -> Html, 4600usize)] {
     assert!(matches!(render_to_string_with_options(make_tree(), &small_cap).await, Err(SsrError::Limit(_))));
     assert_limit_err(make_tree(), small_cap.clone(), false).await;
     assert_limit_err(make_tree(), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(512)), false).await;
