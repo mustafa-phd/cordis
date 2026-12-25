@@ -1444,7 +1444,8 @@ async fn wildcard_dispatch_delimiters_priority_merge_scopes_once_and_subscriber(
   assert!(root.on_pattern_default("", |_| Ok(())).is_err());
   assert!(root.on_pattern_default("user", |_| Ok(())).is_err());
   assert!(root.on_pattern_default("user*", |_| Ok(())).is_err());
-  assert!(root.on_pattern_default("user.*.created", |_| Ok(())).is_err());
+  assert!(root.on_pattern_default("user..*", |_| Ok(())).is_err());
+  assert!(root.on_pattern_default("user.a/b.*", |_| Ok(())).is_err());
 
   let push = |tag: &'static str, log: &Arc<Mutex<Vec<String>>>| {
     let l = Arc::clone(log);
@@ -1457,13 +1458,16 @@ async fn wildcard_dispatch_delimiters_priority_merge_scopes_once_and_subscriber(
 
   let d_any = root.on_any(push("any", &log), EventOptions::priority(100)).unwrap();
   let d_dot = root.on_pattern("user.*", push("dot", &log), EventOptions::priority(-20)).unwrap();
-  let d_slash = root.on_pattern("http/*", push("slash", &log), EventOptions::priority(-10)).unwrap();
-  let d_colon = root.on_pattern("auth:*", push("colon", &log), EventOptions::priority(-10)).unwrap();
-  let _d_child_wild = child.on_pattern("user.*", push("child-dot", &log), EventOptions::priority(-30)).unwrap();
+  let d_dot_multi = root.on_pattern("user.**", push("dot-multi", &log), EventOptions::priority(-15)).unwrap();
+  let d_slash = root.on_pattern("http/**", push("slash", &log), EventOptions::priority(-10)).unwrap();
+  let d_colon = root.on_pattern("auth:**", push("colon", &log), EventOptions::priority(-10)).unwrap();
+  let _d_child_wild = child.on_pattern("user.**", push("child-dot", &log), EventOptions::priority(-30)).unwrap();
   let _d_once_any = root.once_any(push("once-any", &log), EventOptions::priority(-5)).unwrap();
 
-  assert_eq!(root.listener_priority("*", &d_any), Some(100));
+  assert_eq!(root.listener_priority("**", &d_any), Some(100));
+  assert_eq!(root.listener_priority("*", &d_any), None);
   assert_eq!(root.listener_priority("user.*", &d_dot), Some(-20));
+  assert_eq!(root.listener_priority("user.**", &d_dot_multi), Some(-15));
 
   let l_exact = Arc::clone(&log);
   let _d_exact = root
@@ -1476,16 +1480,16 @@ async fn wildcard_dispatch_delimiters_priority_merge_scopes_once_and_subscriber(
     )
     .unwrap();
 
-  // Lower-number-first merge across prefix (-20), once-any (-5), exact (0), any (100); child-dot (-30) skipped on root.
+  // Lower-number-first merge across user.* (-20), user.** (-15), once-any (-5), exact (0), any (100); child-dot (-30) skipped on root.
   root.emit::<UserCreated>(&1).unwrap();
-  assert_eq!(*log.lock().unwrap(), vec!["dot:user.created:1", "once-any:user.created:1", "exact:user.created:1", "any:user.created:1"]);
+  assert_eq!(*log.lock().unwrap(), vec!["dot:user.created:1", "dot-multi:user.created:1", "once-any:user.created:1", "exact:user.created:1", "any:user.created:1"]);
 
-  // Child emit includes child-dot (-30), while once-any is already consumed.
+  // Child emit includes child-dot (-30) and user.** (-15), while user.* does NOT over-match 3-segment user.profile.updated and once-any is already consumed.
   log.lock().unwrap().clear();
   child.emit::<UserProfileUpdated>(&2).unwrap();
-  assert_eq!(*log.lock().unwrap(), vec!["child-dot:user.profile.updated:2", "dot:user.profile.updated:2", "any:user.profile.updated:2"]);
+  assert_eq!(*log.lock().unwrap(), vec!["child-dot:user.profile.updated:2", "dot-multi:user.profile.updated:2", "any:user.profile.updated:2"]);
 
-  // Prefix delimiter boundary: "user.*" does NOT match "user_extra.created".
+  // Prefix delimiter boundary: "user.*" / "user.**" do NOT match "user_extra.created".
   log.lock().unwrap().clear();
   root.emit::<UserExtra>(&3).unwrap();
   assert_eq!(*log.lock().unwrap(), vec!["any:user_extra.created:3"]);
@@ -1499,7 +1503,7 @@ async fn wildcard_dispatch_delimiters_priority_merge_scopes_once_and_subscriber(
   root.emit::<AuthLogin>(&5).unwrap();
   assert_eq!(*log.lock().unwrap(), vec!["colon:auth:session:login:5", "any:auth:session:login:5"]);
 
-  for d in [d_any, d_dot, d_slash, d_colon] {
+  for d in [d_any, d_dot, d_dot_multi, d_slash, d_colon] {
     d.dispose_sync().unwrap();
   }
 
@@ -1915,25 +1919,29 @@ fn wildcard_introspection_event_names_listeners_count_has_hooks_and_priority() {
   let d_exact = root.on::<UserCreated, _>(|_| Ok(()), EventOptions::priority(0).with_label("exact-user")).unwrap();
 
   // event_names() includes live wildcard patterns deduplicated and sorted alongside exact names.
-  assert_eq!(root.event_names(), vec!["*", "auth:*", "http/*", "user.*", UserCreated::NAME]);
+  assert_eq!(root.event_names(), vec!["**", "auth:*", "http/*", "user.*", UserCreated::NAME]);
 
   // Querying a wildcard pattern returns ONLY live listeners registered on that pattern.
-  let star_list = root.listeners("*");
+  let star_list = root.listeners("**");
   assert_eq!(star_list.len(), 1);
-  assert_eq!(star_list[0].event, "*");
+  assert_eq!(star_list[0].event, "**");
   assert_eq!(star_list[0].kind, EventListenerKind::Wildcard);
   assert_eq!(star_list[0].label.as_deref(), Some("catch-all"));
-  assert_eq!(root.listener_count("*"), 1);
-  assert!(root.has_hooks("*"));
-  assert_eq!(root.listener_priority("*", &d_any), Some(50));
-  assert_eq!(root.listener_priority("*", &d_user), None);
+  assert_eq!(root.listener_count("**"), 1);
+  assert!(root.has_hooks("**"));
+  assert_eq!(root.listener_priority("**", &d_any), Some(50));
+  assert_eq!(root.listener_priority("**", &d_user), None);
+  assert_eq!(root.listener_count("*"), 0);
+  assert!(!root.has_hooks("*"));
 
   let user_pat_all = root.listeners("user.*");
   assert_eq!(user_pat_all.len(), 2);
   assert_eq!(user_pat_all.iter().map(|l| l.label.as_deref()).collect::<Vec<_>>(), vec![Some("child-wild"), Some("user-wild")]);
   assert!(user_pat_all.iter().all(|l| l.event == "user.*" && l.kind == EventListenerKind::Wildcard));
   assert_eq!(root.listener_count("user.*"), 2);
+  assert_eq!(root.listener_count("user.**"), 0);
   assert!(root.has_hooks("user.*"));
+  assert!(!root.has_hooks("user.**"));
   assert_eq!(root.listeners_in_scope("user.*").len(), 1);
   assert_eq!(child.listeners_in_scope("user.*").len(), 2);
   assert_eq!(root.listener_priority("user.*", &d_user), Some(-10));
@@ -1948,7 +1956,7 @@ fn wildcard_introspection_event_names_listeners_count_has_hooks_and_priority() {
       (Some("child-wild"), -20, EventListenerKind::Wildcard, "user.*"),
       (Some("user-wild"), -10, EventListenerKind::Wildcard, "user.*"),
       (Some("exact-user"), 0, EventListenerKind::Sync, UserCreated::NAME),
-      (Some("catch-all"), 50, EventListenerKind::Wildcard, "*"),
+      (Some("catch-all"), 50, EventListenerKind::Wildcard, "**"),
     ]
   );
   assert_eq!(root.listener_count_of::<UserCreated>(), 4);
@@ -1964,10 +1972,11 @@ fn wildcard_introspection_event_names_listeners_count_has_hooks_and_priority() {
   assert_eq!(root.listener_priority_of::<UserCreated>(&d_http), None);
   assert_eq!(root.listener_priority_of::<UserCreated>(&d_auth), None);
 
-  // Wildcard-only concrete event (no exact listeners) still reports matching wildcards consistently.
+  // Wildcard-only 3-segment concrete event: user.* must NOT over-match; only catch-all (**) matches.
   assert!(root.has_hooks_of::<UserProfileUpdated>());
-  assert_eq!(root.listener_count_of::<UserProfileUpdated>(), 3);
-  assert_eq!(root.listeners_of::<UserProfileUpdated>().len(), 3);
+  assert_eq!(root.listener_count_of::<UserProfileUpdated>(), 1);
+  assert_eq!(root.listeners_of::<UserProfileUpdated>().len(), 1);
+  assert_eq!(root.listeners_of::<UserProfileUpdated>()[0].event, "**");
 
   // once_pattern firing removes it from event_names, listeners, count, has_hooks, and priority (even mid-emit).
   let mid_count = Arc::new(AtomicUsize::new(usize::MAX));
@@ -2500,9 +2509,10 @@ async fn async_wildcard_priority_ordering_once_error_panic_and_subscriptions() {
   let root = Context::new();
   let child = root.with_child_scope();
 
-  // Invalid pattern returns an error.
+  // Invalid patterns return an error.
   assert!(root.on_pattern_async("order", |_| async { Ok(()) }, EventOptions::default()).is_err());
-  assert!(root.once_pattern_async("order.*.done", |_| async { Ok(()) }, EventOptions::default()).is_err());
+  assert!(root.once_pattern_async("order..*", |_| async { Ok(()) }, EventOptions::default()).is_err());
+  assert!(root.once_pattern_async("order.a/b.*", |_| async { Ok(()) }, EventOptions::default()).is_err());
 
   // 1. Lower-number-first priority ordering across exact, sync wildcard, and async wildcard.
   let order = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -2603,7 +2613,7 @@ async fn async_wildcard_priority_ordering_once_error_panic_and_subscriptions() {
   assert_eq!(root.listener_priority("order.*", &d_async_w0), Some(0));
   assert_eq!(root.listener_priority(OrderCreatedAsync::NAME, &d_async_w0), Some(0));
   assert!(root.event_names().contains(&"order.*".to_owned()));
-  assert!(root.event_names().contains(&"*".to_owned()));
+  assert!(root.event_names().contains(&"**".to_owned()));
   let infos = root.listeners_of::<OrderCreatedAsync>();
   assert_eq!(infos.len(), 6);
   assert_eq!(infos[0].kind, EventListenerKind::AsyncWildcard);
@@ -4328,4 +4338,310 @@ async fn fast_async_and_fast_cascade_paths_handle_errors_disposal_and_double_nex
     .unwrap();
   let err = root.cascade_async::<FastCascEv, _>(Arc::new(1), || Box::pin(std::future::ready(Ok(1)))).await.unwrap_err();
   assert!(err.to_string().contains("called multiple times"));
+}
+
+cordis_core::event_key!(SingleSegPing => "ping", i32);
+cordis_core::event_key!(BareError => "error", i32);
+cordis_core::event_key!(AppError => "app.error", i32);
+cordis_core::event_key!(DeepAppError => "a.b.error", i32);
+cordis_core::event_key!(HttpError => "http/error", i32);
+cordis_core::event_key!(BareUser => "user", i32);
+cordis_core::event_key!(UserSlashCreated => "user/created", i32);
+cordis_core::event_key!(UserColonCreated => "user:created", i32);
+cordis_core::event_key!(AppReady => "app.ready", i32);
+cordis_core::event_key!(AppDbReady => "app.db.ready", i32);
+cordis_core::event_key!(AppDbPoolReady => "app.db.pool.ready", i32);
+cordis_core::event_key!(AppDbReadyExtra => "app.db.ready.extra", i32);
+cordis_core::event_key!(FooXBarY => "foo.x.bar.y", i32);
+cordis_core::event_key!(FooXBarYZ => "foo.x.bar.y.z", i32);
+cordis_core::event_key!(HttpApiV1 => "http/api/v1", i32);
+cordis_core::event_key!(HttpDotApiV1 => "http.api.v1", i32);
+cordis_core::event_key!(AuthOauthLogin => "auth:oauth:login", i32);
+cordis_core::event_key!(AuthSlashOauthLogin => "auth/oauth/login", i32);
+cordis_core::event_key!(DoubleM => "m.m", i32);
+cordis_core::event_key!(PathologicalEnd => "a.x.y.z.b", i32);
+cordis_core::event_key!(UserProfileUpdatedAsync => "user.profile.updated", AsyncMode, i32);
+cordis_core::event_key!(AppDbReadyAsync => "app.db.ready", AsyncMode, i32);
+cordis_core::event_key!(OrderDelayedOosAsync => "order.delayed.out_of_stock", AsyncMode, i32);
+
+#[test]
+fn segment_wildcard_trie_leading_middle_trailing_combined_delimiters_and_validation() {
+  let root = Context::new();
+
+  // Invalid patterns rejected.
+  for bad in ["", "user", "user.created", "user*", "*user", "a*b", "***", "user..*", ".*", "user.", "user.*.", "user.profile/updated.*", "http/*/v1:get", "a.b:*"] {
+    assert!(root.on_pattern_default(bad, |_| Ok(())).is_err(), "expected invalid pattern to be rejected: {bad}");
+  }
+
+  let log = Arc::new(Mutex::new(Vec::<String>::new()));
+  let push = |tag: &'static str, log: &Arc<Mutex<Vec<String>>>| {
+    let l = Arc::clone(log);
+    move |ev: &cordis_core::WildcardEvent<'_>| {
+      let val = ev.downcast_payload::<i32>().copied().unwrap_or(-1);
+      l.lock().unwrap().push(format!("{tag}:{}:{val}", ev.name));
+      Ok(())
+    }
+  };
+
+  let d_single_any = root.on_pattern("*", push("star", &log), EventOptions::priority(90)).unwrap();
+  let d_catch_all = root.on_pattern("**", push("dstar", &log), EventOptions::priority(100)).unwrap();
+  let d_user_single = root.on_pattern("user.*", push("u.*", &log), EventOptions::priority(-20)).unwrap();
+  let d_user_multi = root.on_pattern("user.**", push("u.**", &log), EventOptions::priority(-10)).unwrap();
+  let d_lead_single = root.on_pattern("*.error", push("*.err", &log), EventOptions::priority(-15)).unwrap();
+  let d_lead_multi = root.on_pattern("**.error", push("**.err", &log), EventOptions::priority(-5)).unwrap();
+  let d_mid_single = root.on_pattern("user.*.updated", push("u.*.upd", &log), EventOptions::priority(-25)).unwrap();
+  let d_mid_multi = root.on_pattern("app.**.ready", push("app.**.rdy", &log), EventOptions::priority(-12)).unwrap();
+  let d_combined = root.on_pattern("foo.*.bar.*", push("foo.*.bar.*", &log), EventOptions::priority(0)).unwrap();
+  let d_slash_mid = root.on_pattern("http/*/v1", push("http/*/v1", &log), EventOptions::priority(0)).unwrap();
+  let d_colon_mid = root.on_pattern("auth:*:login", push("auth:*:login", &log), EventOptions::priority(0)).unwrap();
+  let d_multi_dedup = root.on_pattern("**.m.**", push("**.m.**", &log), EventOptions::priority(0)).unwrap();
+  let d_collapsed = root.on_pattern("a.**.**.**.b", push("a.**.b", &log), EventOptions::priority(0)).unwrap();
+
+  let l_exact = Arc::clone(&log);
+  let d_exact = root
+    .on::<UserProfileUpdated, _>(
+      move |v| {
+        l_exact.lock().unwrap().push(format!("exact:user.profile.updated:{v}"));
+        Ok(())
+      },
+      EventOptions::priority(-15),
+    )
+    .unwrap();
+
+  // Introspection distinguishes "*" vs "**" and "user.*" vs "user.**", and canonicalizes adjacent "**".
+  let names = root.event_names();
+  for expected in ["*", "**", "*.error", "**.m.**", "**.error", "a.**.b", "app.**.ready", "auth:*:login", "foo.*.bar.*", "http/*/v1", "user.*", "user.**", "user.*.updated", UserProfileUpdated::NAME] {
+    assert!(names.contains(&expected.to_owned()), "missing {expected} in {names:?}");
+  }
+  assert_eq!(root.listener_count("*"), 1);
+  assert_eq!(root.listener_count("**"), 1);
+  assert_eq!(root.listener_count("user.*"), 1);
+  assert_eq!(root.listener_count("user.**"), 1);
+  assert_eq!(root.listener_count("a.**.**.**.b"), 1);
+  assert_eq!(root.listener_count("a.**.b"), 1);
+  assert_eq!(root.listener_priority("user.*", &d_user_single), Some(-20));
+  assert_eq!(root.listener_priority("user.*", &d_user_multi), None);
+  assert_eq!(root.listener_priority("user.**", &d_user_multi), Some(-10));
+  assert_eq!(root.listener_priority("user.**", &d_user_single), None);
+  assert_eq!(root.listener_priority("*", &d_single_any), Some(90));
+  assert_eq!(root.listener_priority("**", &d_catch_all), Some(100));
+  assert_eq!(root.listeners("user.*")[0].event, "user.*");
+  assert_eq!(root.listeners("user.**")[0].event, "user.**");
+
+  // Single-segment event matches "*" and "**" only.
+  root.emit::<SingleSegPing>(&1).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["star:ping:1", "dstar:ping:1"]);
+
+  // Trailing single-segment user.* matches user.created, NOT user.profile.updated or bare user.
+  log.lock().unwrap().clear();
+  root.emit::<UserCreated>(&2).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["u.*:user.created:2", "u.**:user.created:2", "dstar:user.created:2"]);
+
+  log.lock().unwrap().clear();
+  root.emit::<UserProfileUpdated>(&3).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["u.*.upd:user.profile.updated:3", "exact:user.profile.updated:3", "u.**:user.profile.updated:3", "dstar:user.profile.updated:3",]);
+
+  log.lock().unwrap().clear();
+  root.emit::<BareUser>(&4).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["u.**:user:4", "star:user:4", "dstar:user:4"]);
+
+  // Leading *.error vs **.error and delimiter isolation.
+  log.lock().unwrap().clear();
+  root.emit::<BareError>(&5).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["**.err:error:5", "star:error:5", "dstar:error:5"]);
+
+  log.lock().unwrap().clear();
+  root.emit::<AppError>(&6).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["*.err:app.error:6", "**.err:app.error:6", "dstar:app.error:6"]);
+
+  log.lock().unwrap().clear();
+  root.emit::<DeepAppError>(&7).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["**.err:a.b.error:7", "dstar:a.b.error:7"]);
+
+  log.lock().unwrap().clear();
+  root.emit::<HttpError>(&8).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["dstar:http/error:8"]);
+
+  // Delimiter isolation: user.* and user.** do NOT match user/created or user:created.
+  log.lock().unwrap().clear();
+  root.emit::<UserSlashCreated>(&9).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["dstar:user/created:9"]);
+
+  log.lock().unwrap().clear();
+  root.emit::<UserColonCreated>(&10).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["dstar:user:created:10"]);
+
+  // Mid-path multi-segment app.**.ready.
+  for (ev_tag, expected) in [
+    ("ready", vec!["app.**.rdy:app.ready:11", "dstar:app.ready:11"]),
+    ("db", vec!["app.**.rdy:app.db.ready:12", "dstar:app.db.ready:12"]),
+    ("pool", vec!["app.**.rdy:app.db.pool.ready:13", "dstar:app.db.pool.ready:13"]),
+    ("extra", vec!["dstar:app.db.ready.extra:14"]),
+  ] {
+    log.lock().unwrap().clear();
+    match ev_tag {
+      "ready" => root.emit::<AppReady>(&11).unwrap(),
+      "db" => root.emit::<AppDbReady>(&12).unwrap(),
+      "pool" => root.emit::<AppDbPoolReady>(&13).unwrap(),
+      _ => root.emit::<AppDbReadyExtra>(&14).unwrap(),
+    }
+    assert_eq!(*log.lock().unwrap(), expected);
+  }
+
+  // Combined wildcards foo.*.bar.*.
+  log.lock().unwrap().clear();
+  root.emit::<FooXBarY>(&15).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["foo.*.bar.*:foo.x.bar.y:15", "dstar:foo.x.bar.y:15"]);
+
+  log.lock().unwrap().clear();
+  root.emit::<FooXBarYZ>(&16).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["dstar:foo.x.bar.y.z:16"]);
+
+  // '/' and ':' mid-path wildcards with delimiter isolation.
+  log.lock().unwrap().clear();
+  root.emit::<HttpApiV1>(&17).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["http/*/v1:http/api/v1:17", "dstar:http/api/v1:17"]);
+
+  log.lock().unwrap().clear();
+  root.emit::<HttpDotApiV1>(&18).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["dstar:http.api.v1:18"]);
+
+  log.lock().unwrap().clear();
+  root.emit::<AuthOauthLogin>(&19).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["auth:*:login:auth:oauth:login:19", "dstar:auth:oauth:login:19"]);
+
+  log.lock().unwrap().clear();
+  root.emit::<AuthSlashOauthLogin>(&20).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["dstar:auth/oauth/login:20"]);
+
+  // Multi-** pattern deduplication (**.m.** on m.m must fire exactly once) and collapsed a.**.**.**.b.
+  log.lock().unwrap().clear();
+  root.emit::<DoubleM>(&21).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["**.m.**:m.m:21", "dstar:m.m:21"]);
+
+  log.lock().unwrap().clear();
+  root.emit::<PathologicalEnd>(&22).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["a.**.b:a.x.y.z.b:22", "dstar:a.x.y.z.b:22"]);
+
+  // Disposing user.* preserves user.** cleanly.
+  d_user_single.dispose_sync().unwrap();
+  assert_eq!(root.listener_count("user.*"), 0);
+  assert_eq!(root.listener_count("user.**"), 1);
+  log.lock().unwrap().clear();
+  root.emit::<UserCreated>(&23).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["u.**:user.created:23", "dstar:user.created:23"]);
+
+  for d in [d_single_any, d_catch_all, d_user_multi, d_lead_single, d_lead_multi, d_mid_single, d_mid_multi, d_combined, d_slash_mid, d_colon_mid, d_multi_dedup, d_collapsed, d_exact] {
+    d.dispose_sync().unwrap();
+  }
+  assert!(root.event_names().is_empty());
+  assert!(!root.has_any_hooks());
+}
+
+#[tokio::test]
+async fn segment_wildcard_trie_async_scopes_once_tracing_and_disposal() {
+  let root = Context::new();
+  let child = root.with_child_scope();
+  let log = Arc::new(Mutex::new(Vec::<String>::new()));
+
+  let l = Arc::clone(&log);
+  let d_order_single = root
+    .on_pattern_async(
+      "order.*",
+      move |ev| {
+        let l = Arc::clone(&l);
+        async move {
+          l.lock().unwrap().push(format!("order.*:{}", ev.name));
+          Ok(())
+        }
+      },
+      EventOptions::priority(-10).with_label("order-single"),
+    )
+    .unwrap();
+
+  let l = Arc::clone(&log);
+  let d_order_multi = root
+    .on_pattern_async(
+      "order.**",
+      move |ev| {
+        let l = Arc::clone(&l);
+        async move {
+          l.lock().unwrap().push(format!("order.**:{}", ev.name));
+          Ok(())
+        }
+      },
+      EventOptions::priority(0).with_label("order-multi"),
+    )
+    .unwrap();
+
+  let l = Arc::clone(&log);
+  let d_mid_once = root
+    .once_pattern_async(
+      "user.*.updated",
+      move |ev| {
+        let l = Arc::clone(&l);
+        async move {
+          let v = ev.downcast_payload::<i32>().copied().unwrap_or(-1);
+          l.lock().unwrap().push(format!("once-mid:{}:{v}", ev.name));
+          Ok(())
+        }
+      },
+      EventOptions::priority(-20).with_label("once-mid"),
+    )
+    .unwrap();
+
+  let l = Arc::clone(&log);
+  let d_child_mid = child
+    .on_pattern_async(
+      "app.**.ready",
+      move |ev| {
+        let l = Arc::clone(&l);
+        async move {
+          let v = ev.downcast_payload::<i32>().copied().unwrap_or(-1);
+          l.lock().unwrap().push(format!("child-app:{}:{v}", ev.name));
+          Ok(())
+        }
+      },
+      EventOptions::priority(5).with_label("child-app"),
+    )
+    .unwrap();
+
+  // order.* does NOT match order.delayed.out_of_stock, while order.** DOES.
+  root.emit_async::<OrderDelayedOosAsync>(Arc::new(1)).await.unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["order.**:order.delayed.out_of_stock"]);
+
+  // once_pattern_async on mid-path wildcard fires once and auto-disposes.
+  log.lock().unwrap().clear();
+  root.emit_async::<UserProfileUpdatedAsync>(Arc::new(42)).await.unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["once-mid:user.profile.updated:42"]);
+  assert_eq!(root.listener_count("user.*.updated"), 0);
+  assert_eq!(root.listener_priority("user.*.updated", &d_mid_once), None);
+  log.lock().unwrap().clear();
+  root.emit_async::<UserProfileUpdatedAsync>(Arc::new(43)).await.unwrap();
+  assert!(log.lock().unwrap().is_empty());
+
+  // Traced async dispatch respects scopes for mid-path multi-segment wildcards.
+  let rep_root = root.emit_async_traced::<AppDbReadyAsync>(Arc::new(7)).await;
+  assert!(rep_root.called.is_empty());
+  assert_eq!(rep_root.skipped.len(), 1);
+  assert_eq!(rep_root.skipped[0].reason, SkipReason::OutOfScope);
+  assert!(rep_root.skipped[0].wildcard);
+
+  let rep_child = child.emit_async_traced::<AppDbReadyAsync>(Arc::new(8)).await;
+  assert_eq!(rep_child.called.len(), 1);
+  assert_eq!(rep_child.called[0].label.as_deref(), Some("child-app"));
+  assert!(rep_child.called[0].wildcard);
+  assert_eq!(*log.lock().unwrap(), vec!["child-app:app.db.ready:8"]);
+
+  // Sync traced dispatch on mid-path wildcard.
+  let d_sync_mid = root.on_pattern("user.*.updated", |_| Ok(()), EventOptions::priority(0).with_label("sync-mid")).unwrap();
+  let rep_sync = root.emit_traced::<UserProfileUpdated>(&9);
+  assert_eq!(rep_sync.called.len(), 1);
+  assert_eq!(rep_sync.called[0].label.as_deref(), Some("sync-mid"));
+  assert!(rep_sync.called[0].wildcard);
+
+  for d in [d_order_single, d_order_multi, d_child_mid, d_sync_mid] {
+    d.dispose_sync().unwrap();
+  }
+  assert!(root.event_names().is_empty());
 }
