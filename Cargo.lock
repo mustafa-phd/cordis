@@ -497,7 +497,6 @@ dependencies = [
  "ipnet",
  "memchr",
  "ntex",
- "percent-encoding",
  "rustls",
  "serde",
  "serde_json",
