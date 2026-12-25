@@ -55,7 +55,6 @@ impl<B> SignedEnvelope<B> {
   /// Fails closed with [`IntegrityError::ClockUnavailable`] on `wasm32` or if the system clock
   /// precedes `UNIX_EPOCH`; callers in those environments must use
   /// [`Self::verify_with_trust_store_for_role_at`].
-  #[allow(clippy::too_many_arguments)]
   pub fn verify_with_trust_store_for_role(
     &self, expected_version: u16, store: &TrustStore, required_role: KeyRoles, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8], label: &str,
   ) -> Result<Blake3Hash, IntegrityError> {
