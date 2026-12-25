@@ -265,11 +265,22 @@ fn formatting_sanitization_typed_values_and_postcard_bounds() {
 
 #[test]
 fn rotation_policy_parse_and_display() {
-  for (raw, canon) in [("none", "none"), ("DAILY", "daily"), ("size:512", "size:512b"), ("size:2kb", "size:2kb"), ("size:10MB", "size:10mb"), ("daily-or-size:1gb", "daily-or-size:1gb")] {
+  for (raw, canon) in [
+    ("none", "none"),
+    ("DAILY", "daily"),
+    ("HOURLY", "hourly"),
+    ("minutely", "minutely"),
+    ("size:512", "size:512b"),
+    ("size:2kb", "size:2kb"),
+    ("size:10MB", "size:10mb"),
+    ("daily-or-size:1gb", "daily-or-size:1gb"),
+    ("hourly-or-size:4kb", "hourly-or-size:4kb"),
+    ("MINUTELY-OR-SIZE:2MB", "minutely-or-size:2mb"),
+  ] {
     let p: RotationPolicy = raw.parse().unwrap();
     assert_eq!(p.to_string(), canon);
   }
-  for bad in ["", "size:0", "size:0mb", "daily-or-size:0", "size:10tb", "hourly", "size:-1"] {
+  for bad in ["", "size:0", "size:0mb", "daily-or-size:0", "hourly-or-size:0", "minutely-or-size:0", "hourly-or-size:0kb", "minutely-or-size:0mb", "size:10tb", "weekly", "size:-1"] {
     assert!(bad.parse::<RotationPolicy>().is_err(), "expected error for {bad:?}");
   }
 }
@@ -1789,4 +1800,181 @@ fn public_format_api_custom_exporter_and_float_guards() {
     assert!(scratch.as_bytes().is_empty(), "scratch buffer must be cleared on feature-gate error");
     assert!(encode_record(json_opts, &sample).unwrap_err().contains("requires the `json` feature"));
   }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_hourly_minutely_and_mixed_cadence_pruning() {
+  const HOUR_MS: u64 = 3_600_000;
+  const MIN_MS: u64 = 60_000;
+
+  let dir = TempDir::new("cadence-rot");
+  // Zero byte limits rejected for HourlyOrSize and MinutelyOrSize.
+  assert!(FileExporter::new(FileExporterConfig::new(dir.path().join("z.log")).with_rotation(RotationPolicy::HourlyOrSize(0))).is_err());
+  assert!(FileExporter::new(FileExporterConfig::new(dir.path().join("z.log")).with_rotation(RotationPolicy::MinutelyOrSize(0))).is_err());
+
+  // 1. Pure Hourly rotation + sequence jump past existing hourly archive.
+  let h_dir = TempDir::new("file-hourly");
+  let h_path = h_dir.path().join("h.log");
+  std::fs::write(h_dir.path().join("h.log.1970-01-01-01.000001"), "preexisting-1\n").unwrap();
+  std::fs::write(h_dir.path().join("h.log.1970-01-01-01.000004"), "preexisting-4\n").unwrap();
+  {
+    let exp = FileExporter::new(FileExporterConfig::new(&h_path).with_rotation(RotationPolicy::Hourly)).unwrap();
+    exp.export(&make_msg(1, HOUR_MS + 10, "h", LoggerType::Info, "hour1-a")).unwrap();
+    exp.export(&make_msg(2, HOUR_MS + 20, "h", LoggerType::Info, "hour1-b")).unwrap();
+    exp.flush();
+    assert_eq!(list_rotated(h_dir.path(), "h.log."), vec!["h.log.1970-01-01-01.000001".to_owned(), "h.log.1970-01-01-01.000004".to_owned()], "same-hour writes must not rotate under Hourly");
+    exp.export(&make_msg(3, 2 * HOUR_MS + 10, "h", LoggerType::Info, "hour2")).unwrap();
+    exp.export(&make_msg(4, 3 * HOUR_MS + 10, "h", LoggerType::Info, "hour3")).unwrap();
+    exp.flush();
+  }
+  assert_eq!(
+    list_rotated(h_dir.path(), "h.log."),
+    vec!["h.log.1970-01-01-01.000001".to_owned(), "h.log.1970-01-01-01.000004".to_owned(), "h.log.1970-01-01-01.000005".to_owned(), "h.log.1970-01-01-02.000001".to_owned()]
+  );
+  let h1_content = std::fs::read_to_string(h_dir.path().join("h.log.1970-01-01-01.000005")).unwrap();
+  assert!(h1_content.contains("hour1-a") && h1_content.contains("hour1-b"));
+  assert!(std::fs::read_to_string(&h_path).unwrap().contains("hour3"));
+
+  // 2. HourlyOrSize rotates on both size limit within the same hour and hour rollover.
+  let hs_dir = TempDir::new("file-hourly-size");
+  let hs_path = hs_dir.path().join("hs.log");
+  {
+    let exp = FileExporter::new(FileExporterConfig::new(&hs_path).with_rotation(RotationPolicy::HourlyOrSize(80))).unwrap();
+    exp.export(&make_msg(1, 5 * HOUR_MS + 1, "hs", LoggerType::Info, &"A".repeat(50))).unwrap();
+    exp.export(&make_msg(2, 5 * HOUR_MS + 2, "hs", LoggerType::Info, &"B".repeat(50))).unwrap();
+    exp.export(&make_msg(3, 6 * HOUR_MS + 1, "hs", LoggerType::Info, "hour6")).unwrap();
+    exp.flush();
+  }
+  assert_eq!(list_rotated(hs_dir.path(), "hs.log."), vec!["hs.log.1970-01-01-05.000001".to_owned(), "hs.log.1970-01-01-05.000002".to_owned()]);
+  assert!(std::fs::read_to_string(&hs_path).unwrap().contains("hour6"));
+
+  // 3. Pure Minutely rotation across minute and hour boundaries.
+  let m_dir = TempDir::new("file-minutely");
+  let m_path = m_dir.path().join("m.log");
+  {
+    let exp = FileExporter::new(FileExporterConfig::new(&m_path).with_rotation(RotationPolicy::Minutely)).unwrap();
+    exp.export(&make_msg(1, 59 * MIN_MS + 100, "m", LoggerType::Info, "min59-a")).unwrap();
+    exp.export(&make_msg(2, 59 * MIN_MS + 200, "m", LoggerType::Info, "min59-b")).unwrap();
+    exp.flush();
+    assert!(list_rotated(m_dir.path(), "m.log.").is_empty(), "same-minute writes must not rotate under Minutely");
+    exp.export(&make_msg(3, 60 * MIN_MS + 100, "m", LoggerType::Info, "hour1-min00")).unwrap();
+    exp.export(&make_msg(4, 61 * MIN_MS + 100, "m", LoggerType::Info, "hour1-min01")).unwrap();
+    exp.flush();
+  }
+  assert_eq!(list_rotated(m_dir.path(), "m.log."), vec!["m.log.1970-01-01-00-59.000001".to_owned(), "m.log.1970-01-01-01-00.000001".to_owned()]);
+  assert!(std::fs::read_to_string(&m_path).unwrap().contains("hour1-min01"));
+
+  // 4. MinutelyOrSize rotates on size within the same minute and on minute rollover.
+  let ms_dir = TempDir::new("file-minutely-size");
+  let ms_path = ms_dir.path().join("ms.log");
+  {
+    let exp = FileExporter::new(FileExporterConfig::new(&ms_path).with_rotation(RotationPolicy::MinutelyOrSize(80))).unwrap();
+    exp.export(&make_msg(1, 10 * MIN_MS + 1, "ms", LoggerType::Info, &"X".repeat(50))).unwrap();
+    exp.export(&make_msg(2, 10 * MIN_MS + 2, "ms", LoggerType::Info, &"Y".repeat(50))).unwrap();
+    exp.export(&make_msg(3, 11 * MIN_MS + 1, "ms", LoggerType::Info, "min11")).unwrap();
+    exp.flush();
+  }
+  assert_eq!(list_rotated(ms_dir.path(), "ms.log."), vec!["ms.log.1970-01-01-00-10.000001".to_owned(), "ms.log.1970-01-01-00-10.000002".to_owned()]);
+  assert!(std::fs::read_to_string(&ms_path).unwrap().contains("min11"));
+
+  // 5. Mixed-cadence chronological pruning with max_files=Some(3) preserves newest across daily/hourly/minutely and skips symlinks.
+  let mix_dir = TempDir::new("file-mixed-cadence");
+  let mix_path = mix_dir.path().join("mix.log");
+  let unrelated = mix_dir.path().join("notes.txt");
+  std::fs::write(&unrelated, "keep\n").unwrap();
+  std::fs::write(mix_dir.path().join("mix.log.1970-01-01.000001"), "daily\n").unwrap();
+  std::fs::write(mix_dir.path().join("mix.log.1970-01-01-02.000001"), "hourly-02\n").unwrap();
+  std::fs::write(mix_dir.path().join("mix.log.1970-01-01-02-30.000001"), "minutely-02-30\n").unwrap();
+  std::fs::write(mix_dir.path().join("mix.log.1970-01-01-03.000001"), "hourly-03\n").unwrap();
+  #[cfg(unix)]
+  let sym_archive = {
+    let target = mix_dir.path().join("victim.txt");
+    std::fs::write(&target, "untouched\n").unwrap();
+    let sym = mix_dir.path().join("mix.log.1970-01-01-00.000001");
+    symlink(&target, &sym).unwrap();
+    sym
+  };
+  {
+    let exp = FileExporter::new(FileExporterConfig::new(&mix_path).with_rotation(RotationPolicy::Minutely).with_max_files(Some(3))).unwrap();
+    // 1970-01-01 03:15 UTC -> 1970-01-01 03:16 UTC creates mix.log.1970-01-01-03-15.000001 and prunes oldest 2 regular archives.
+    exp.export(&make_msg(1, 3 * HOUR_MS + 15 * MIN_MS + 1, "mix", LoggerType::Info, "m315")).unwrap();
+    exp.export(&make_msg(2, 3 * HOUR_MS + 16 * MIN_MS + 1, "mix", LoggerType::Info, "m316")).unwrap();
+    exp.flush();
+    assert_eq!(exp.last_error(), None);
+  }
+  let mut remaining = list_rotated(mix_dir.path(), "mix.log.");
+  #[cfg(unix)]
+  {
+    assert!(sym_archive.symlink_metadata().unwrap().file_type().is_symlink(), "mixed-cadence pruning must never unlink symlinked archive");
+    remaining.retain(|n| n != "mix.log.1970-01-01-00.000001");
+  }
+  assert_eq!(
+    remaining,
+    vec!["mix.log.1970-01-01-02-30.000001".to_owned(), "mix.log.1970-01-01-03-15.000001".to_owned(), "mix.log.1970-01-01-03.000001".to_owned()],
+    "mixed-cadence pruning must retain the 3 chronologically newest archives"
+  );
+  assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "keep\n");
+  assert!(std::fs::read_to_string(&mix_path).unwrap().contains("m316"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn coalesced_batch_encode_errors_preserve_prior_records_and_error_slot() {
+  let dir = TempDir::new("coalesced-err");
+
+  // 1. Coalesced FileExporter (RotationPolicy::None) with JSON: valid records followed by NaN/Infinity must be preserved and ErrorSlot must retain the error.
+  #[cfg(feature = "json")]
+  {
+    let json_path = dir.path().join("coalesced.jsonl");
+    let cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_queue_capacity(64).with_backpressure(BackpressureMode::Block);
+    let jexp = FileExporter::new(FileExporterConfig::new(&json_path).with_exporter_config(cfg)).unwrap();
+
+    for i in 1..=5u64 {
+      jexp.export(&make_msg(i, 1_700_000_000_000 + i, "batch", LoggerType::Info, &format!("valid-{i}"))).unwrap();
+    }
+    let mut nan_msg = make_msg(6, 1_700_000_000_006, "batch", LoggerType::Info, "bad-nan");
+    nan_msg.args.push(LogValue::Float(f64::NAN));
+    let nan_err = jexp.export(&nan_msg).unwrap_err();
+    assert!(nan_err.contains("non-finite"), "unexpected error: {nan_err}");
+    jexp.flush();
+    assert_eq!(jexp.last_error().as_deref(), Some(nan_err.as_str()), "flushing prior valid records must not clear recorded encode error");
+
+    let mut inf_msg = make_msg(7, 1_700_000_000_007, "batch", LoggerType::Info, "bad-inf");
+    inf_msg.args.push(LogValue::Float(f64::INFINITY));
+    let inf_err = jexp.export(&inf_msg).unwrap_err();
+    assert!(inf_err.contains("non-finite"), "unexpected error: {inf_err}");
+    jexp.flush();
+    assert_eq!(jexp.last_error().as_deref(), Some(inf_err.as_str()));
+
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&json_path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 5, "all 5 valid records prior to encode errors must be preserved");
+    for (idx, line) in lines.iter().enumerate() {
+      assert_eq!(line["args"], serde_json::json!([format!("valid-{}", idx + 1)]));
+    }
+
+    // Dedicated coalesced ConsoleExporter (queue_capacity != DEFAULT_QUEUE_CAPACITY) with JSON.
+    let cexp = ConsoleExporter::with_config(ExporterConfig::new().with_format(OutputFormat::Json).with_queue_capacity(64).with_backpressure(BackpressureMode::Block));
+    cexp.export(&make_msg(1, 1_700_000_000_001, "cb", LoggerType::Info, "console-valid")).unwrap();
+    let cerr = cexp.export(&nan_msg).unwrap_err();
+    assert!(cerr.contains("non-finite"));
+    cexp.flush();
+    assert_eq!(cexp.last_error().as_deref(), Some(cerr.as_str()), "dedicated coalesced ConsoleExporter must retain encode error after flush");
+  }
+
+  // 2. Coalesced FileExporter (RotationPolicy::None) with Postcard: valid coalesced frames followed by a failing JSON export_with_config must preserve all valid Postcard frames and retain ErrorSlot.
+  let pc_path = dir.path().join("coalesced.bin");
+  let pc_cfg = ExporterConfig::new().with_format(OutputFormat::Postcard).with_queue_capacity(64).with_backpressure(BackpressureMode::Block);
+  let pexp = FileExporter::new(FileExporterConfig::new(&pc_path).with_exporter_config(pc_cfg)).unwrap();
+  let expected: Vec<Message> = (1..=6u64).map(|i| make_msg(i, 1_700_000_000_000 + i, "pc-batch", LoggerType::Info, &format!("frame-{i}"))).collect();
+  for m in &expected {
+    pexp.export(m).unwrap();
+  }
+  let json_cfg = ExporterConfig::new().with_format(OutputFormat::Json);
+  let mut bad_json = make_msg(99, 1_700_000_000_099, "pc-batch", LoggerType::Info, "bad-interleaved");
+  bad_json.args.push(LogValue::Float(f64::NAN));
+  let inter_err = pexp.export_with_config(&Arc::new(bad_json), &json_cfg).unwrap_err();
+  pexp.flush();
+  assert_eq!(pexp.last_error().as_deref(), Some(inter_err.as_str()), "flushing coalesced Postcard batch must not clear recorded encode error");
+  assert_eq!(decode_postcard_frames(&std::fs::read(&pc_path).unwrap()), expected, "all valid coalesced Postcard frames must be preserved");
 }

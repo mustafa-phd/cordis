@@ -82,34 +82,28 @@ enum Utf8Control {
 }
 
 #[inline]
-fn match_utf8_control(bytes: &[u8], i: usize, include_line_sep: bool) -> Option<(Utf8Control, usize)> {
-  match bytes[i] {
-    0xC2 if i + 1 < bytes.len() && bytes[i + 1] <= 0x9F => Some((Utf8Control::C1(bytes[i + 1]), 2)),
-    0xD8 if i + 1 < bytes.len() && bytes[i + 1] == 0x9C => Some((Utf8Control::Bidi(0x061C), 2)),
-    0xE2 if i + 2 < bytes.len() => {
-      let (b1, b2) = (bytes[i + 1], bytes[i + 2]);
-      if b1 == 0x80 && matches!(b2, 0x8E..=0x8F | 0xAA..=0xAE) {
-        Some((Utf8Control::Bidi(0x2000 | u16::from(b2 & 0x3F)), 3))
-      } else if include_line_sep && b1 == 0x80 && matches!(b2, 0xA8..=0xA9) {
-        Some((Utf8Control::LineSep(0x2000 | u16::from(b2 & 0x3F)), 3))
-      } else if b1 == 0x81 && matches!(b2, 0xA6..=0xA9) {
-        Some((Utf8Control::Bidi(0x2040 | u16::from(b2 & 0x3F)), 3))
-      } else {
-        None
-      }
-    }
+const fn classify_control_cp(cp: u32, include_line_sep: bool) -> Option<Utf8Control> {
+  match cp {
+    0x0080..=0x009F => Some(Utf8Control::C1(cp as u8)),
+    0x061C | 0x200E..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 => Some(Utf8Control::Bidi(cp as u16)),
+    0x2028..=0x2029 if include_line_sep => Some(Utf8Control::LineSep(cp as u16)),
     _ => None,
   }
 }
 
-fn is_bidi_char(c: char) -> bool {
-  matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+#[inline]
+fn match_utf8_control(bytes: &[u8], i: usize, include_line_sep: bool) -> Option<(Utf8Control, usize)> {
+  let (cp, width) = match bytes[i] {
+    0xC2 if i + 1 < bytes.len() => (u32::from(bytes[i + 1]), 2),
+    0xD8 if i + 1 < bytes.len() => (0x0600 | u32::from(bytes[i + 1] & 0x3F), 2),
+    0xE2 if i + 2 < bytes.len() => (0x2000 | (u32::from(bytes[i + 1] & 0x3F) << 6) | u32::from(bytes[i + 2] & 0x3F), 3),
+    _ => return None,
+  };
+  classify_control_cp(cp, include_line_sep).map(|ctrl| (ctrl, width))
 }
-fn is_pretty_unsafe_char(c: char) -> bool {
-  (c.is_control() && c != '\t') || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}') || is_bidi_char(c)
-}
+
 fn is_pretty_quote_trigger(c: char) -> bool {
-  c.is_whitespace() || matches!(c, '=' | '"' | '\\') || is_pretty_unsafe_char(c)
+  c.is_whitespace() || matches!(c, '=' | '"' | '\\') || (c.is_control() && c != '\t') || classify_control_cp(c as u32, true).is_some()
 }
 
 const PRETTY_TRIGGERS: [u8; 256] = {
@@ -427,6 +421,7 @@ mod json_ser {
   }
 
   pub(super) fn write_json_record(out: &mut Vec<u8>, msg: &Message) -> Result<(), String> {
+    let base = out.len();
     out.reserve(128 + msg.name.len() + msg.args.len() * 24 + msg.bindings.len_hint() * 32);
     let res = (|| -> Result<(), String> {
       out.extend_from_slice(b"{\"sn\":");
@@ -461,7 +456,7 @@ mod json_ser {
       Ok(())
     })();
     if res.is_err() {
-      out.clear();
+      out.truncate(base);
     }
     res
   }
@@ -535,6 +530,14 @@ pub(crate) fn with_encoded_record<R>(opts: FormatOptions, msg: &Message, f: impl
   })
 }
 
+struct ExtendVec<'a>(&'a mut Vec<u8>);
+impl Extend<u8> for ExtendVec<'_> {
+  #[inline]
+  fn extend<T: IntoIterator<Item = u8>>(&mut self, iter: T) {
+    self.0.extend(iter);
+  }
+}
+
 pub(crate) fn encode_record_append(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
   match opts.format {
     OutputFormat::Pretty => {
@@ -543,18 +546,17 @@ pub(crate) fn encode_record_append(opts: FormatOptions, msg: &Message, scratch: 
     }
     #[cfg(feature = "json")]
     OutputFormat::Json => {
-      let base = scratch.buf.len();
-      if let Err(e) = json_ser::write_json_record(&mut scratch.buf, msg) {
-        scratch.buf.truncate(base);
-        return Err(e);
-      }
+      json_ser::write_json_record(&mut scratch.buf, msg)?;
     }
     #[cfg(not(feature = "json"))]
     OutputFormat::Json => return Err("json output format requires the `json` feature".into()),
     OutputFormat::Postcard => {
       let base = scratch.buf.len();
       scratch.buf.extend_from_slice(&[0u8; 4]);
-      scratch.buf = postcard::to_extend(msg, std::mem::take(&mut scratch.buf)).map_err(|e| e.to_string())?;
+      if let Err(e) = postcard::to_extend(msg, ExtendVec(&mut scratch.buf)) {
+        scratch.buf.truncate(base);
+        return Err(e.to_string());
+      }
       let Ok(len) = u32::try_from(scratch.buf.len() - base - 4) else {
         scratch.buf.truncate(base);
         return Err("postcard frame > u32".to_owned());

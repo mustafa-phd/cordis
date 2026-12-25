@@ -101,28 +101,25 @@ impl Bindings {
           }
         }
         if has_dup {
-          items.dedup_by(|later, earlier| {
-            let eq = later.0 == earlier.0;
-            if eq {
-              std::mem::swap(earlier, later);
-            }
-            eq
-          });
+          Self::dedup_keep_last(&mut items);
         }
       }
       _ => {
         items.sort_by(|a, b| a.0.cmp(&b.0));
-        items.dedup_by(|later, earlier| {
-          let eq = later.0 == earlier.0;
-          if eq {
-            std::mem::swap(earlier, later);
-          }
-          eq
-        });
+        Self::dedup_keep_last(&mut items);
       }
     }
     let len = if parent.is_none() { items.len() } else { usize::MAX };
     Self { parent, overlay: items, len: AtomicUsize::new(len) }
+  }
+  fn dedup_keep_last(items: &mut Vec<(String, LogValue)>) {
+    items.dedup_by(|later, earlier| {
+      let eq = later.0 == earlier.0;
+      if eq {
+        std::mem::swap(earlier, later);
+      }
+      eq
+    });
   }
   pub(crate) fn try_for_each_entry<E>(&self, mut f: impl FnMut(&str, &LogValue) -> Result<(), E>) -> Result<(), E> {
     let Some(parent) = self.parent.as_deref() else {

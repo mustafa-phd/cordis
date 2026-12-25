@@ -7,8 +7,12 @@ pub enum RotationPolicy {
   #[default]
   None,
   Daily,
+  Hourly,
+  Minutely,
   Size(u64),
   DailyOrSize(u64),
+  HourlyOrSize(u64),
+  MinutelyOrSize(u64),
 }
 impl RotationPolicy {
   const UNITS: [(&str, u64); 3] = [("gb", 1024 * 1024 * 1024), ("mb", 1024 * 1024), ("kb", 1024)];
@@ -18,6 +22,8 @@ impl RotationPolicy {
     let (pfx, rest) = match t {
       _ if t.eq_ignore_ascii_case("none") => return Ok(Self::None),
       _ if t.eq_ignore_ascii_case("daily") => return Ok(Self::Daily),
+      _ if t.eq_ignore_ascii_case("hourly") => return Ok(Self::Hourly),
+      _ if t.eq_ignore_ascii_case("minutely") => return Ok(Self::Minutely),
       _ => t.split_once(':').ok_or_else(err)?,
     };
     let s = rest.trim();
@@ -28,6 +34,8 @@ impl RotationPolicy {
     match pfx {
       _ if pfx.eq_ignore_ascii_case("size") => Ok(Self::Size(bytes)),
       _ if pfx.eq_ignore_ascii_case("daily-or-size") => Ok(Self::DailyOrSize(bytes)),
+      _ if pfx.eq_ignore_ascii_case("hourly-or-size") => Ok(Self::HourlyOrSize(bytes)),
+      _ if pfx.eq_ignore_ascii_case("minutely-or-size") => Ok(Self::MinutelyOrSize(bytes)),
       _ => Err(err()),
     }
   }
@@ -43,8 +51,12 @@ impl fmt::Display for RotationPolicy {
     let (pfx, n) = match *self {
       Self::None => return f.write_str("none"),
       Self::Daily => return f.write_str("daily"),
+      Self::Hourly => return f.write_str("hourly"),
+      Self::Minutely => return f.write_str("minutely"),
       Self::Size(n) => ("size", n),
       Self::DailyOrSize(n) => ("daily-or-size", n),
+      Self::HourlyOrSize(n) => ("hourly-or-size", n),
+      Self::MinutelyOrSize(n) => ("minutely-or-size", n),
     };
     if let Some((u, d)) = Self::UNITS.into_iter().find(|&(_, d)| n > 0 && n.is_multiple_of(d)) { write!(f, "{pfx}:{}{u}", n / d) } else { write!(f, "{pfx}:{n}b") }
   }
@@ -67,42 +79,112 @@ mod file {
   use crate::message::Message;
   use crate::sink::{ErrorSlot, ExporterConfig, LazyWorker, impl_sink_exporter};
 
-  const DAY_SECS: u64 = 86_400;
-  const DAY_MS: u64 = DAY_SECS * 1_000;
   const MAX_SCAN_DIR_ENTRIES: usize = 16_384;
+
+  #[derive(Clone, Copy, PartialEq, Eq)]
+  enum Cadence {
+    Daily,
+    Hourly,
+    Minutely,
+  }
+  impl Cadence {
+    const fn from_policy(policy: RotationPolicy) -> Self {
+      match policy {
+        RotationPolicy::None | RotationPolicy::Daily | RotationPolicy::Size(_) | RotationPolicy::DailyOrSize(_) => Self::Daily,
+        RotationPolicy::Hourly | RotationPolicy::HourlyOrSize(_) => Self::Hourly,
+        RotationPolicy::Minutely | RotationPolicy::MinutelyOrSize(_) => Self::Minutely,
+      }
+    }
+    const fn bucket_secs(self) -> u64 {
+      match self {
+        Self::Daily => 86_400,
+        Self::Hourly => 3_600,
+        Self::Minutely => 60,
+      }
+    }
+    const fn bucket_ms(self) -> u64 {
+      self.bucket_secs() * 1_000
+    }
+    #[inline]
+    const fn bucket_of_ms(self, ts_ms: u64) -> u64 {
+      ts_ms / self.bucket_ms()
+    }
+    #[inline]
+    const fn bucket_of_secs(self, ts_secs: u64) -> u64 {
+      ts_secs / self.bucket_secs()
+    }
+  }
 
   fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
   }
 
-  fn utc_date_bytes(days: u64) -> Option<[u8; 10]> {
+  fn utc_stamp_bytes(cadence: Cadence, bucket: u64) -> Option<([u8; 16], usize)> {
+    let (days, hour, min) = match cadence {
+      Cadence::Daily => (bucket, 0usize, 0usize),
+      Cadence::Hourly => (bucket / 24, (bucket % 24) as usize, 0usize),
+      Cadence::Minutely => (bucket / 1_440, ((bucket % 1_440) / 60) as usize, (bucket % 60) as usize),
+    };
     let (y, m, d) = cordis_core::civil_from_days(days as i64);
     if !(0..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
       return None;
     }
     let (yh, yl) = (((y / 100) as usize) * 2, ((y % 100) as usize) * 2);
     let (mi, di) = ((m as usize) * 2, (d as usize) * 2);
-    Some([DEC_DIGITS_LUT[yh], DEC_DIGITS_LUT[yh + 1], DEC_DIGITS_LUT[yl], DEC_DIGITS_LUT[yl + 1], b'-', DEC_DIGITS_LUT[mi], DEC_DIGITS_LUT[mi + 1], b'-', DEC_DIGITS_LUT[di], DEC_DIGITS_LUT[di + 1]])
+    let mut buf = [0u8; 16];
+    buf[..10].copy_from_slice(&[
+      DEC_DIGITS_LUT[yh],
+      DEC_DIGITS_LUT[yh + 1],
+      DEC_DIGITS_LUT[yl],
+      DEC_DIGITS_LUT[yl + 1],
+      b'-',
+      DEC_DIGITS_LUT[mi],
+      DEC_DIGITS_LUT[mi + 1],
+      b'-',
+      DEC_DIGITS_LUT[di],
+      DEC_DIGITS_LUT[di + 1],
+    ]);
+    let len = match cadence {
+      Cadence::Daily => 10,
+      Cadence::Hourly => {
+        let hi = hour * 2;
+        buf[10..13].copy_from_slice(&[b'-', DEC_DIGITS_LUT[hi], DEC_DIGITS_LUT[hi + 1]]);
+        13
+      }
+      Cadence::Minutely => {
+        let (hi, mni) = (hour * 2, min * 2);
+        buf[10..16].copy_from_slice(&[b'-', DEC_DIGITS_LUT[hi], DEC_DIGITS_LUT[hi + 1], b'-', DEC_DIGITS_LUT[mni], DEC_DIGITS_LUT[mni + 1]]);
+        16
+      }
+    };
+    Some((buf, len))
   }
 
-  fn parse_archive_name(base: &str, name: &str) -> Option<([u8; 10], u64)> {
+  fn parse_archive_name(base: &str, name: &str) -> Option<([u8; 16], u64)> {
     let suf = name.strip_prefix(base)?.strip_prefix('.')?;
-    let b = suf.as_bytes();
-    let ok = b.len() >= 12 && b[4] == b'-' && b[7] == b'-' && b[10] == b'.' && b.iter().enumerate().all(|(i, c)| matches!(i, 4 | 7 | 10) || c.is_ascii_digit());
-    ok.then(|| Some((b[..10].try_into().ok()?, suf[11..].parse().ok()?)))?
+    let (stamp, seq_str) = suf.split_once('.')?;
+    let sb = stamp.as_bytes();
+    let valid_stamp = matches!(sb.len(), 10 | 13 | 16) && sb.iter().enumerate().all(|(i, &c)| if matches!(i, 4 | 7 | 10 | 13) { c == b'-' } else { c.is_ascii_digit() });
+    let valid_seq = !seq_str.is_empty() && seq_str.bytes().all(|c| c.is_ascii_digit());
+    if !valid_stamp || !valid_seq {
+      return None;
+    }
+    let mut key = [0u8; 16];
+    key[..sb.len()].copy_from_slice(sb);
+    Some((key, seq_str.parse().ok()?))
   }
 
-  type ArchiveEntry = ([u8; 10], u64, OsString, bool);
-  type CachedArchive = ([u8; 10], u64, OsString);
+  type ArchiveEntry = ([u8; 16], u64, OsString, bool);
+  type CachedArchive = ([u8; 16], u64, OsString);
 
   fn scan_archives(dir: &CapDir, base: &str) -> io::Result<Vec<ArchiveEntry>> {
     let mut out = Vec::new();
     for entry in dir.entries()?.take(MAX_SCAN_DIR_ENTRIES) {
       let entry = entry?;
       let name = entry.file_name();
-      if let Some((date, seq)) = name.to_str().and_then(|n| parse_archive_name(base, n)) {
+      if let Some((stamp, seq)) = name.to_str().and_then(|n| parse_archive_name(base, n)) {
         let is_regular = entry.file_type().is_ok_and(|ft| ft.is_file());
-        out.push((date, seq, name, is_regular));
+        out.push((stamp, seq, name, is_regular));
       }
     }
     Ok(out)
@@ -152,16 +234,18 @@ mod file {
     dir: CapDir,
     file_name: OsString,
     file_name_str: String,
+    cadence: Cadence,
     file: Option<BufWriter<File>>,
     size: u64,
-    day: Option<u64>,
-    last_archive_day: Option<u64>,
-    last_date_bytes: [u8; 10],
+    bucket: Option<u64>,
+    last_archive_bucket: Option<u64>,
+    last_stamp_bytes: [u8; 16],
+    last_stamp_len: usize,
     seq: u64,
     archives: Option<VecDeque<CachedArchive>>,
   }
   impl FileState {
-    fn open_new(path: &Path) -> io::Result<Self> {
+    fn open_new(path: &Path, cadence: Cadence) -> io::Result<Self> {
       let bad = || invalid("invalid log file name");
       if path.as_os_str().is_empty() || has_trailing_separator(path) {
         return Err(bad());
@@ -169,35 +253,50 @@ mod file {
       let file_name = path.file_name().ok_or_else(bad)?;
       let file_name_str = file_name.to_str().ok_or_else(bad)?.to_owned();
       let dir = create_dir_all_nofollow(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")), true)?;
-      let mut state = Self { dir, file_name: file_name.to_os_string(), file_name_str, file: None, size: 0, day: None, last_archive_day: None, last_date_bytes: [0u8; 10], seq: 0, archives: None };
+      let mut state = Self {
+        dir,
+        file_name: file_name.to_os_string(),
+        file_name_str,
+        cadence,
+        file: None,
+        size: 0,
+        bucket: None,
+        last_archive_bucket: None,
+        last_stamp_bytes: [0u8; 16],
+        last_stamp_len: 0,
+        seq: 0,
+        archives: None,
+      };
       state.open_in_dir(None)?;
       Ok(state)
     }
-    fn open_in_dir(&mut self, override_day: Option<u64>) -> io::Result<()> {
+    fn open_in_dir(&mut self, override_bucket: Option<u64>) -> io::Result<()> {
       let file = open_regular_file_in_dir(&self.dir, &self.file_name, true)?;
       let meta = file.metadata()?;
       let size = meta.len();
-      let mtime_day = (size > 0).then(|| meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() / DAY_SECS)).flatten();
-      (self.file, self.size, self.day) = (Some(BufWriter::with_capacity(128 * 1024, file)), size, override_day.or(self.day).or(mtime_day));
+      let mtime_bucket = (size > 0).then(|| meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| self.cadence.bucket_of_secs(d.as_secs()))).flatten();
+      (self.file, self.size, self.bucket) = (Some(BufWriter::with_capacity(128 * 1024, file)), size, override_bucket.or(self.bucket).or(mtime_bucket));
       Ok(())
     }
-    fn day_crossed(&mut self, msg_day: u64) -> bool {
-      let crossed = self.day.is_some_and(|cur| msg_day > cur && self.size > 0);
-      if !crossed && self.day.is_none_or(|cur| msg_day > cur) {
-        self.day = Some(msg_day);
+    #[inline]
+    fn bucket_crossed(&mut self, msg_bucket: u64) -> bool {
+      let crossed = self.bucket.is_some_and(|cur| msg_bucket > cur && self.size > 0);
+      if !crossed && self.bucket.is_none_or(|cur| msg_bucket > cur) {
+        self.bucket = Some(msg_bucket);
       }
       crossed
     }
-    fn next_archive_name(&mut self, archive_day: u64) -> io::Result<(String, [u8; 10], u64)> {
-      let same_day = self.last_archive_day == Some(archive_day);
-      let date_bytes = if same_day { self.last_date_bytes } else { utc_date_bytes(archive_day).ok_or_else(|| invalid("invalid archive date"))? };
-      let date = std::str::from_utf8(&date_bytes).map_err(|_| invalid("invalid archive date"))?;
+    fn next_archive_name(&mut self, archive_bucket: u64) -> io::Result<(String, [u8; 16], u64)> {
+      let same_bucket = self.last_archive_bucket == Some(archive_bucket);
+      let (stamp_bytes, stamp_len) =
+        if same_bucket { (self.last_stamp_bytes, self.last_stamp_len) } else { utc_stamp_bytes(self.cadence, archive_bucket).ok_or_else(|| invalid("invalid archive date"))? };
+      let stamp = std::str::from_utf8(&stamp_bytes[..stamp_len]).map_err(|_| invalid("invalid archive date"))?;
       let next_seq = |s: u64| s.checked_add(1).ok_or_else(|| invalid("archive sequence overflow"));
-      let (mut seq, mut scanned) = (if same_day { next_seq(self.seq)? } else { 1 }, false);
-      let mut cand = String::with_capacity(self.file_name_str.len() + 20);
+      let (mut seq, mut scanned) = (if same_bucket { next_seq(self.seq)? } else { 1 }, false);
+      let mut cand = String::with_capacity(self.file_name_str.len() + 26);
       cand.push_str(&self.file_name_str);
       cand.push('.');
-      cand.push_str(date);
+      cand.push_str(stamp);
       cand.push('.');
       let prefix_len = cand.len();
       loop {
@@ -206,12 +305,12 @@ mod file {
         let _ = write!(cand, "{seq:06}");
         match self.dir.symlink_metadata(&cand) {
           Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            (self.last_archive_day, self.last_date_bytes, self.seq) = (Some(archive_day), date_bytes, seq);
-            return Ok((cand, date_bytes, seq));
+            (self.last_archive_bucket, self.last_stamp_bytes, self.last_stamp_len, self.seq) = (Some(archive_bucket), stamp_bytes, stamp_len, seq);
+            return Ok((cand, stamp_bytes, seq));
           }
           Ok(_) if !scanned => {
             scanned = true;
-            let max_seq = scan_archives(&self.dir, &self.file_name_str)?.into_iter().filter(|(d, _, _, _)| d == &date_bytes).map(|(_, s, _, _)| s).max().unwrap_or(seq);
+            let max_seq = scan_archives(&self.dir, &self.file_name_str)?.into_iter().filter(|(d, _, _, _)| d == &stamp_bytes).map(|(_, s, _, _)| s).max().unwrap_or(seq);
             seq = next_seq(max_seq.max(seq))?;
           }
           Ok(_) => seq = next_seq(seq)?,
@@ -246,7 +345,7 @@ mod file {
       }
       Ok(())
     }
-    fn rotate(&mut self, archive_day: u64, next_day: u64) -> io::Result<()> {
+    fn rotate(&mut self, archive_bucket: u64, next_bucket: u64) -> io::Result<()> {
       if let Some(mut f) = self.file.take() {
         f.flush()?;
       }
@@ -254,14 +353,14 @@ mod file {
         Ok(m) if m.file_type().is_symlink() => return Err(invalid("symlinked log file")),
         Ok(m) if !m.is_file() => return Err(invalid("log path is not a regular file")),
         Ok(_) => {
-          let (target, date_bytes, seq) = self.next_archive_name(archive_day)?;
+          let (target, stamp_bytes, seq) = self.next_archive_name(archive_bucket)?;
           self.dir.rename(&self.file_name, &self.dir, &target)?;
-          self.record_archive((date_bytes, seq, OsString::from(target)));
+          self.record_archive((stamp_bytes, seq, OsString::from(target)));
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
       }
-      self.open_in_dir(Some(next_day))?;
+      self.open_in_dir(Some(next_bucket))?;
       Ok(())
     }
   }
@@ -275,10 +374,13 @@ mod file {
   }
   impl FileExporter {
     pub fn new(config: FileExporterConfig) -> io::Result<Self> {
-      if matches!(config.rotation, RotationPolicy::Size(0) | RotationPolicy::DailyOrSize(0)) || config.max_files == Some(0) || config.exporter.queue_capacity == 0 {
+      if matches!(config.rotation, RotationPolicy::Size(0) | RotationPolicy::DailyOrSize(0) | RotationPolicy::HourlyOrSize(0) | RotationPolicy::MinutelyOrSize(0))
+        || config.max_files == Some(0)
+        || config.exporter.queue_capacity == 0
+      {
         return Err(invalid("rotation size, max_files, and queue_capacity must be greater than 0"));
       }
-      let state = FileState::open_new(&config.path)?;
+      let state = FileState::open_new(&config.path, Cadence::from_policy(config.rotation))?;
       let (queue_capacity, backpressure) = (config.exporter.queue_capacity, config.exporter.backpressure);
       Ok(Self {
         config: config.exporter,
@@ -307,23 +409,23 @@ mod file {
           (|| -> io::Result<()> {
             let (rec_len, cur_size) = (bytes.len() as u64, state.size);
             let over_size = |l| cur_size > 0 && cur_size.saturating_add(rec_len) > l;
-            let (rotate, d) = match rotation {
+            let (rotate, b) = match rotation {
               RotationPolicy::None => (false, 0),
-              RotationPolicy::Daily => {
-                let d = ts / DAY_MS;
-                (state.day_crossed(d), d)
+              RotationPolicy::Daily | RotationPolicy::Hourly | RotationPolicy::Minutely => {
+                let b = state.cadence.bucket_of_ms(ts);
+                (state.bucket_crossed(b), b)
               }
               RotationPolicy::Size(l) => {
                 let rot = over_size(l);
-                (rot, if rot { ts / DAY_MS } else { 0 })
+                (rot, if rot { state.cadence.bucket_of_ms(ts) } else { 0 })
               }
-              RotationPolicy::DailyOrSize(l) => {
-                let d = ts / DAY_MS;
-                (state.day_crossed(d) || over_size(l), d)
+              RotationPolicy::DailyOrSize(l) | RotationPolicy::HourlyOrSize(l) | RotationPolicy::MinutelyOrSize(l) => {
+                let b = state.cadence.bucket_of_ms(ts);
+                (state.bucket_crossed(b) || over_size(l), b)
               }
             };
             if rotate {
-              state.rotate(state.day.unwrap_or(d), d)?;
+              state.rotate(state.bucket.unwrap_or(b), b)?;
               *dirty = false;
             }
             if state.file.is_none() {
