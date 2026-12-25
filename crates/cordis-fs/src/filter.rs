@@ -34,27 +34,39 @@ impl CompiledWatchFilter {
     for entry in entries {
       let (neg, raw) = entry.strip_prefix('!').map_or((false, entry.as_str()), |r| (true, r));
       let segs = norm_rel(raw).ok_or_else(|| FsError::invalid_path(None, format!("filter entry {entry:?} leads outside the watched directory")))?;
-      let base: Vec<_> = segs
-        .iter()
-        .map_while(|s| match scan_glob(s, s, false, &mut 0) {
-          Ok(ScannedGlob::Literal(l)) => Some(l),
-          _ => None,
-        })
-        .collect();
-      let pat = if base.len() < segs.len() {
+      let mut base_len = 0usize;
+      let mut base = String::new();
+      for &s in &segs {
+        if !s.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'*' | b'?' | b'[')) {
+          if !base.is_empty() {
+            base.push('/');
+          }
+          base.push_str(s);
+          base_len += 1;
+        } else if let Ok(ScannedGlob::Literal(l)) = scan_glob(s, s, false, &mut 0) {
+          if !base.is_empty() {
+            base.push('/');
+          }
+          base.push_str(&l);
+          base_len += 1;
+        } else {
+          break;
+        }
+      }
+      let pat = if base_len < segs.len() {
         let joined = segs.join("/");
-        let fg = match scan_glob(&joined, &joined, false, &mut 0)? {
-          ScannedGlob::Pattern { fg, .. } if fast_glob::validate(&fg).is_ok() => Some(fg),
+        let compiled = match scan_glob(&joined, &joined, false, &mut 0)? {
+          ScannedGlob::Pattern { fg, .. } => {
+            let pre = fg_globstar_prefix(&fg);
+            CompiledGlob::compile_validated(fg, pre)
+          }
           _ => None,
         };
-        Some(fg.map(|fg| {
-          let pre = fg_globstar_prefix(&fg);
-          CompiledGlob::compile(fg, pre)
-        }))
+        Some(compiled)
       } else {
         None
       };
-      rules.push((neg, base.join("/"), pat));
+      rules.push((neg, base, pat));
     }
     let pred: FilterPredicate = Arc::new(move |path: &str, is_dir: bool| {
       let best = rules.iter().enumerate().rev().find(|(_, (_, base, pat))| {
@@ -102,7 +114,7 @@ fn norm_rel(raw: &str) -> Option<Vec<&str>> {
 }
 fn matches_upward(compiled: &CompiledGlob, path: &str, min_len: usize) -> bool {
   let trimmed = path.trim_start_matches('/');
-  if matches!(compiled, CompiledGlob::PrefixTree(_)) {
+  if matches!(compiled, CompiledGlob::PrefixTree(_) | CompiledGlob::AnyDepthDir(_)) {
     return compiled.is_match(trimmed);
   }
   let mut end = path.len();

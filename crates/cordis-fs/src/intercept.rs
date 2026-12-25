@@ -3,10 +3,7 @@ use super::{
   path::{FastHashMap, normalize_prefix},
 };
 use serde::{Deserialize, Serialize};
-use std::{
-  collections::HashMap,
-  ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign},
-};
+use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 use url::Url;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct FsPermissionSet(u8);
@@ -106,7 +103,7 @@ impl FsIntercept {
       (Some(lhs), Some(rhs)) => {
         let (la, rb) = (normalize_rules(lhs, true).unwrap_or_default(), normalize_rules(rhs, true).unwrap_or_default());
         let (idx_a, idx_b) = (PolicyIndex::from_rules(&la), PolicyIndex::from_rules(&rb));
-        let (mut out, mut seen) = (Vec::new(), HashMap::new());
+        let (mut out, mut seen) = (Vec::with_capacity(la.len() + rb.len()), FastHashMap::default());
         for (rules, idx) in [(&rb, &idx_a), (&la, &idx_b)] {
           for r in rules {
             merge_rule(&mut out, &mut seen, r.prefix.clone(), r.permissions & idx.ancestors_perms(&r.prefix), true);
@@ -118,7 +115,7 @@ impl FsIntercept {
     Self { rules, base_url }
   }
 }
-fn merge_rule(out: &mut Vec<FsInterceptRule>, seen: &mut HashMap<String, usize>, prefix: String, perms: FsPermissionSet, skip_empty: bool) {
+fn merge_rule(out: &mut Vec<FsInterceptRule>, seen: &mut FastHashMap<String, usize>, prefix: String, perms: FsPermissionSet, skip_empty: bool) {
   if skip_empty && perms.is_empty() {
     return;
   }
@@ -130,7 +127,7 @@ fn merge_rule(out: &mut Vec<FsInterceptRule>, seen: &mut HashMap<String, usize>,
   }
 }
 fn normalize_rules(raw: &[FsInterceptRule], skip_invalid: bool) -> FsResult<Vec<FsInterceptRule>> {
-  let (mut norm, mut seen) = (Vec::with_capacity(raw.len()), HashMap::with_capacity(raw.len()));
+  let (mut norm, mut seen) = (Vec::with_capacity(raw.len()), FastHashMap::default());
   for r in raw {
     if skip_invalid && r.permissions.is_empty() {
       continue;
@@ -167,22 +164,39 @@ pub(super) fn trie_segs<'a>(root_seg: &'a str, tail: &'a str) -> impl Iterator<I
 #[derive(Debug, Clone)]
 struct TrieNode<T> {
   value: Option<T>,
-  children: FastHashMap<String, TrieNode<T>>,
+  children: Vec<(String, TrieNode<T>)>,
 }
 impl<T> Default for TrieNode<T> {
   fn default() -> Self {
-    Self { value: None, children: FastHashMap::default() }
+    Self { value: None, children: Vec::new() }
   }
 }
 impl<T> TrieNode<T> {
+  #[inline]
+  fn get_child(&self, seg: &str) -> Option<&TrieNode<T>> {
+    if self.children.len() <= 8 {
+      self.children.iter().find(|(k, _)| k.as_str() == seg).map(|(_, v)| v)
+    } else {
+      self.children.binary_search_by(|(k, _)| k.as_str().cmp(seg)).ok().map(|i| &self.children[i].1)
+    }
+  }
+  fn get_or_insert_child(&mut self, seg: &str) -> &mut TrieNode<T> {
+    match self.children.binary_search_by(|(k, _)| k.as_str().cmp(seg)) {
+      Ok(i) => &mut self.children[i].1,
+      Err(i) => {
+        self.children.insert(i, (seg.to_owned(), TrieNode::default()));
+        &mut self.children[i].1
+      }
+    }
+  }
   fn remove_path(&mut self, segs: &[&str]) -> bool {
     match segs.split_first() {
       None => self.value = None,
       Some((&first, rest)) => {
-        if let Some(child) = self.children.get_mut(first)
-          && child.remove_path(rest)
+        if let Ok(i) = self.children.binary_search_by(|(k, _)| k.as_str().cmp(first))
+          && self.children[i].1.remove_path(rest)
         {
-          self.children.remove(first);
+          self.children.remove(i);
         }
       }
     }
@@ -192,39 +206,56 @@ impl<T> TrieNode<T> {
 #[derive(Debug, Clone)]
 pub(crate) struct UrlPrefixTrie<T> {
   pub(crate) catch_all: Option<T>,
-  pub(crate) schemes: FastHashMap<String, T>,
-  prefixes: FastHashMap<String, TrieNode<T>>,
+  schemes: Vec<(String, T)>,
+  prefixes: Vec<(String, TrieNode<T>)>,
 }
 impl<T> Default for UrlPrefixTrie<T> {
   fn default() -> Self {
-    Self { catch_all: None, schemes: FastHashMap::default(), prefixes: FastHashMap::default() }
+    Self { catch_all: None, schemes: Vec::new(), prefixes: Vec::new() }
   }
 }
 impl<T> UrlPrefixTrie<T> {
+  #[inline]
+  pub(crate) fn get_scheme(&self, sc: &str) -> Option<&T> {
+    self.schemes.iter().find(|(k, _)| k.as_str() == sc).map(|(_, v)| v)
+  }
+  fn get_or_insert_prefix_root(&mut self, sc: &str) -> &mut TrieNode<T> {
+    if let Some(i) = self.prefixes.iter().position(|(k, _)| k.as_str() == sc) {
+      &mut self.prefixes[i].1
+    } else {
+      self.prefixes.push((sc.to_owned(), TrieNode::default()));
+      let last = self.prefixes.len() - 1;
+      &mut self.prefixes[last].1
+    }
+  }
   pub(crate) fn get_or_insert_with(&mut self, prefix: &str, init: impl FnOnce() -> T) -> Option<&mut T> {
     if prefix.is_empty() {
       return Some(self.catch_all.get_or_insert_with(init));
     }
     if let Some(sc) = prefix.strip_suffix(':') {
-      return Some(self.schemes.entry(sc.to_owned()).or_insert_with(init));
+      return if let Some(i) = self.schemes.iter().position(|(k, _)| k.as_str() == sc) {
+        Some(&mut self.schemes[i].1)
+      } else {
+        self.schemes.push((sc.to_owned(), init()));
+        let last = self.schemes.len() - 1;
+        Some(&mut self.schemes[last].1)
+      };
     }
     let (sc, root_seg, tail) = url_segments(prefix)?;
-    Some(trie_segs(root_seg, tail).fold(self.prefixes.entry(sc.to_owned()).or_default(), |n, s| n.children.entry(s.to_owned()).or_default()).value.get_or_insert_with(init))
+    Some(trie_segs(root_seg, tail).fold(self.get_or_insert_prefix_root(sc), |n, s| n.get_or_insert_child(s)).value.get_or_insert_with(init))
   }
   pub(crate) fn insert_unique(&mut self, prefix: &str, value: T) -> Result<(), Option<&T>> {
     let slot = if prefix.is_empty() {
       &mut self.catch_all
     } else if let Some(sc) = prefix.strip_suffix(':') {
-      return match self.schemes.entry(sc.to_owned()) {
-        std::collections::hash_map::Entry::Occupied(e) => Err(Some(e.into_mut())),
-        std::collections::hash_map::Entry::Vacant(e) => {
-          e.insert(value);
-          Ok(())
-        }
-      };
+      if let Some(i) = self.schemes.iter().position(|(k, _)| k.as_str() == sc) {
+        return Err(Some(&self.schemes[i].1));
+      }
+      self.schemes.push((sc.to_owned(), value));
+      return Ok(());
     } else {
       let Some((sc, root_seg, tail)) = url_segments(prefix) else { return Err(None) };
-      &mut trie_segs(root_seg, tail).fold(self.prefixes.entry(sc.to_owned()).or_default(), |n, s| n.children.entry(s.to_owned()).or_default()).value
+      &mut trie_segs(root_seg, tail).fold(self.get_or_insert_prefix_root(sc), |n, s| n.get_or_insert_child(s)).value
     };
     if slot.is_some() {
       return Err(slot.as_ref());
@@ -236,25 +267,58 @@ impl<T> UrlPrefixTrie<T> {
     if prefix.is_empty() {
       self.catch_all = None;
     } else if let Some(sc) = prefix.strip_suffix(':') {
-      self.schemes.remove(sc);
+      if let Some(i) = self.schemes.iter().position(|(k, _)| k.as_str() == sc) {
+        self.schemes.swap_remove(i);
+      }
     } else if let Some((sc, root_seg, tail)) = url_segments(prefix)
-      && self.prefixes.get_mut(sc).is_some_and(|r| r.remove_path(&trie_segs(root_seg, tail).collect::<Vec<_>>()))
+      && let Some(i) = self.prefixes.iter().position(|(k, _)| k.as_str() == sc)
+      && self.prefixes[i].1.remove_path(&trie_segs(root_seg, tail).collect::<Vec<_>>())
     {
-      self.prefixes.remove(sc);
+      self.prefixes.swap_remove(i);
     }
   }
+  #[inline]
   pub(crate) fn walk_prefixes<'a>(&'a self, sc: &str, url: &str, mut visit: impl FnMut(&'a T) -> bool) {
-    let (Some(mut node), Some((_, root_seg, tail))) = (self.prefixes.get(sc), url_segments(url)) else { return };
+    let Some((_, first_node)) = self.prefixes.iter().find(|(k, _)| k.as_str() == sc) else { return };
+    let mut node = first_node;
+    let Some((_, root_seg, tail)) = url_segments(url) else { return };
     if node.value.as_ref().is_some_and(&mut visit) {
       return;
     }
     for seg in trie_segs(root_seg, tail) {
-      let Some(next) = node.children.get(seg) else { break };
+      let Some(next) = node.get_child(seg) else { break };
       node = next;
       if node.value.as_ref().is_some_and(&mut visit) {
         return;
       }
     }
+  }
+}
+
+#[inline]
+fn flat_prefix_matches(trimmed: &str, url: &str) -> bool {
+  if trimmed.ends_with('/') {
+    url.starts_with(trimmed) || (url.len() + 1 == trimmed.len() && trimmed.starts_with(url))
+  } else {
+    url.len() >= trimmed.len() && url.starts_with(trimmed) && (url.len() == trimmed.len() || url.as_bytes()[trimmed.len()] == b'/')
+  }
+}
+
+#[inline]
+fn cmp_prefix_with_url(slash_prefix: &str, url: &str) -> std::cmp::Ordering {
+  let (pb, ub) = (slash_prefix.as_bytes(), url.as_bytes());
+  let min_len = pb.len().min(ub.len());
+  match pb[..min_len].cmp(&ub[..min_len]) {
+    std::cmp::Ordering::Equal => {
+      if pb.len() <= ub.len() {
+        std::cmp::Ordering::Less
+      } else if pb.len() == ub.len() + 1 && pb[ub.len()] == b'/' {
+        std::cmp::Ordering::Equal
+      } else {
+        pb[ub.len()].cmp(&b'/')
+      }
+    }
+    ord => ord,
   }
 }
 
@@ -266,21 +330,68 @@ struct PolicyEntry {
   prefix_path: Option<std::sync::Arc<std::path::Path>>,
 }
 #[derive(Debug, Clone, Default)]
-struct PolicyIndex(UrlPrefixTrie<PolicyEntry>);
+enum PolicyFastPath {
+  #[default]
+  None,
+  Flat(Vec<(String, PolicyEntry)>),
+  DisjointSorted(Vec<(String, PolicyEntry)>),
+}
+#[derive(Debug, Clone, Default)]
+struct PolicyIndex {
+  trie: UrlPrefixTrie<PolicyEntry>,
+  fast: PolicyFastPath,
+}
 impl PolicyIndex {
   fn insert(&mut self, prefix: &str, perms: FsPermissionSet, store_key: bool) {
     if perms.is_empty() {
       return;
     }
     let is_prefix = !prefix.is_empty() && !prefix.ends_with(':');
-    if let Some(entry) = self.0.get_or_insert_with(prefix, PolicyEntry::default) {
+    if let Some(entry) = self.trie.get_or_insert_with(prefix, PolicyEntry::default) {
       entry.perms |= perms;
       if is_prefix && store_key && entry.prefix_url.is_none() {
-        entry.prefix_url = Url::parse(trim_prefix_key(prefix)).ok();
+        let trimmed = trim_prefix_key(prefix);
+        entry.prefix_url = Url::parse(trimmed).ok();
         #[cfg(not(target_arch = "wasm32"))]
         {
           entry.prefix_path = entry.prefix_url.as_ref().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok()).map(|p| std::sync::Arc::from(p.into_boxed_path()));
         }
+      }
+    }
+  }
+  fn finalize_fast(&mut self, rules: &[FsInterceptRule]) {
+    let mut entries = Vec::new();
+    let mut all_slash = true;
+    for r in rules {
+      if r.permissions.is_empty() || r.prefix.is_empty() || r.prefix.ends_with(':') {
+        continue;
+      }
+      all_slash &= r.prefix.ends_with('/');
+      let trimmed = trim_prefix_key(&r.prefix);
+      let prefix_url = Url::parse(trimmed).ok();
+      #[cfg(not(target_arch = "wasm32"))]
+      let prefix_path = prefix_url.as_ref().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok()).map(|p| std::sync::Arc::from(p.into_boxed_path()));
+      entries.push((
+        r.prefix.clone(),
+        trimmed.to_owned(),
+        PolicyEntry {
+          perms: r.permissions,
+          prefix_url,
+          #[cfg(not(target_arch = "wasm32"))]
+          prefix_path,
+        },
+      ));
+    }
+    if entries.len() <= 8 {
+      entries.sort_by_key(|(_, trimmed, _)| trimmed.len());
+      self.fast = PolicyFastPath::Flat(entries.into_iter().map(|(_, trimmed, e)| (trimmed, e)).collect());
+      return;
+    }
+    if all_slash {
+      entries.sort_unstable_by(|(a, _, _), (b, _, _)| a.cmp(b));
+      let disjoint = entries.windows(2).all(|w| !w[1].0.starts_with(w[0].0.as_str()));
+      if disjoint {
+        self.fast = PolicyFastPath::DisjointSorted(entries.into_iter().map(|(slash_pre, _, e)| (slash_pre, e)).collect());
       }
     }
   }
@@ -289,27 +400,59 @@ impl PolicyIndex {
     rules.iter().for_each(|r| idx.insert(&r.prefix, r.permissions, false));
     idx
   }
+  #[inline]
   fn base_perms(&self, sc: &str) -> FsPermissionSet {
-    self.0.catch_all.as_ref().map_or(FsPermissionSet::NONE, |e| e.perms) | self.0.schemes.get(sc).map_or(FsPermissionSet::NONE, |e| e.perms)
+    self.trie.catch_all.as_ref().map_or(FsPermissionSet::NONE, |e| e.perms) | self.trie.get_scheme(sc).map_or(FsPermissionSet::NONE, |e| e.perms)
   }
   fn ancestors_perms(&self, prefix: &str) -> FsPermissionSet {
     if prefix.is_empty() {
-      return self.0.catch_all.as_ref().map_or(FsPermissionSet::NONE, |e| e.perms);
+      return self.trie.catch_all.as_ref().map_or(FsPermissionSet::NONE, |e| e.perms);
     }
     if let Some(sc) = prefix.strip_suffix(':') {
       return self.base_perms(sc);
     }
-    let Some((sc, _, _)) = url_segments(prefix) else { return self.0.catch_all.as_ref().map_or(FsPermissionSet::NONE, |e| e.perms) };
+    let Some((sc, _, _)) = url_segments(prefix) else { return self.trie.catch_all.as_ref().map_or(FsPermissionSet::NONE, |e| e.perms) };
     let mut g = self.base_perms(sc);
-    self.0.walk_prefixes(sc, prefix, |e| {
+    self.trie.walk_prefixes(sc, prefix, |e| {
       g |= e.perms;
       false
     });
     g
   }
+  #[inline]
   fn match_trie(&self, url: &Url, req: FsPermissionSet) -> Option<&PolicyEntry> {
-    let (mut g, mut hit) = (self.base_perms(url.scheme()), None);
-    self.0.walk_prefixes(url.scheme(), url.as_str(), |e| {
+    let mut g = self.base_perms(url.scheme());
+    match &self.fast {
+      PolicyFastPath::Flat(flat) => {
+        let s = url.as_str();
+        for (pre, e) in flat {
+          if flat_prefix_matches(pre, s) && !e.perms.is_empty() && e.prefix_url.is_some() {
+            g |= e.perms;
+            if g.contains(req) {
+              return Some(e);
+            }
+          }
+        }
+        return None;
+      }
+      PolicyFastPath::DisjointSorted(sorted) => {
+        let s = url.as_str();
+        let idx = sorted.partition_point(|(p, _)| cmp_prefix_with_url(p, s) != std::cmp::Ordering::Greater);
+        if idx > 0 {
+          let (pre, e) = &sorted[idx - 1];
+          if (s.starts_with(pre.as_str()) || (s.len() + 1 == pre.len() && pre.starts_with(s))) && !e.perms.is_empty() && e.prefix_url.is_some() {
+            g |= e.perms;
+            if g.contains(req) {
+              return Some(e);
+            }
+          }
+        }
+        return None;
+      }
+      PolicyFastPath::None => {}
+    }
+    let mut hit = None;
+    self.trie.walk_prefixes(url.scheme(), url.as_str(), |e| {
       if !e.perms.is_empty() && e.prefix_url.is_some() {
         g |= e.perms;
         if g.contains(req) {
@@ -334,6 +477,7 @@ impl FsPolicy {
     let norm = intercept.rules.as_deref().map(|raw| normalize_rules(raw, false)).transpose()?;
     if let Some(ref rules) = norm {
       rules.iter().for_each(|r| index.insert(&r.prefix, r.permissions, true));
+      index.finalize_fast(rules);
     }
     Ok(Self { intercept: FsIntercept { rules: norm, base_url: intercept.base_url }, unrestricted, index })
   }

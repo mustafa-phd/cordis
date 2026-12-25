@@ -109,13 +109,20 @@ impl FsProvider for LocalFs {
     Box::pin(async move { Some(fut.await) })
   }
   fn read_bytes(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
-    self.run(url, ctx, true, |p, _, ctx, roots, url| {
-      let (mut sf, meta) = open_local(&p, ctx.primary_root(), Some(&roots), &url, Op::Read, SafeOpenOptions::read_only(), None)?;
-      let len = usize::try_from(meta.len()).unwrap_or(0);
-      if len == 0 {
-        return Ok(Vec::new());
-      }
-      read_chunk_std(&mut sf, len, &url)
+    let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
+    Box::pin(async move {
+      spawn_fs(move || {
+        let (p, t) = super::io_util::to_path_cow(&url)?;
+        assert_file(t, &url)?;
+        let e = super::io_util::to_entry(&p);
+        let (mut sf, meta) = open_local(&e, ctx.primary_root(), Some(&roots), &url, Op::Read, SafeOpenOptions::read_only(), None)?;
+        let len = usize::try_from(meta.len()).unwrap_or(0);
+        if len == 0 {
+          return Ok(Vec::new());
+        }
+        read_chunk_std(&mut sf, len, &url)
+      })
+      .await
     })
   }
   fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
@@ -165,11 +172,11 @@ impl FsProvider for LocalFs {
   fn write_bytes(&self, url: Url, data: Vec<u8>, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
     let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
     Box::pin(async move {
-      let (p, t) = to_path(&url)?;
-      assert_file(t, &url)?;
       if opts.atomic {
         validate_write_opts(&opts, &url)?;
         spawn_fs(move || {
+          let (p, t) = super::io_util::to_path_cow(&url)?;
+          assert_file(t, &url)?;
           let (gf, target) = open_atomic_temp(&p, ctx.primary_root(), Some(&roots), &url, &opts)?;
           commit_atomic_temp(gf, &data, target, &url, &opts)
         })
@@ -177,7 +184,9 @@ impl FsProvider for LocalFs {
         return Ok(WriteResult::default());
       }
       spawn_fs(move || {
-        let (mut file, created) = open_for_write(&p, ctx.primary_root(), Some(&roots), &url, &opts)?;
+        let (p, t) = super::io_util::to_path_cow(&url)?;
+        assert_file(t, &url)?;
+        let (mut file, created) = open_for_write(&p, ctx.primary_root(), Some(&roots), &url, &opts, false)?;
         let res = (|| -> std::io::Result<()> {
           if !data.is_empty() {
             file.write_all(&data)?;
@@ -221,7 +230,7 @@ impl FsProvider for LocalFs {
         return Ok(WriteResult::default());
       }
       let (op_p, op_u, o_ctx, o_rs, o_opts) = (p.clone(), Arc::clone(&u_arc), ctx.clone(), Arc::clone(&roots), opts.clone());
-      let (sf, created) = spawn_fs(move || open_for_write(&op_p, o_ctx.primary_root(), Some(&o_rs), &op_u, &o_opts)).await?;
+      let (sf, created) = spawn_fs(move || open_for_write(&op_p, o_ctx.primary_root(), Some(&o_rs), &op_u, &o_opts, true)).await?;
       let res = match stream_write_chunks(sf, body, &u_arc, false, opts.exclusive, |f, b| f.write_all(b)).await {
         Ok((mut f, pending)) => {
           let (u, sync) = (Arc::clone(&u_arc), opts.sync);
@@ -302,14 +311,36 @@ impl FsProvider for LocalFs {
     })
   }
   fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
-    self.run(url, ctx, false, move |e, t, ctx, r, u| stat_sync(&e, ctx.primary_root(), Some(&r), follow, t, &u))
+    let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
+    Box::pin(async move {
+      spawn_fs(move || {
+        let (p, t) = super::io_util::to_path_cow(&url)?;
+        let e = super::io_util::to_entry(&p);
+        stat_sync(&e, ctx.primary_root(), Some(&roots), follow, t, &url)
+      })
+      .await
+    })
   }
   fn readdir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
     let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
     Box::pin(async move {
-      let (p, _) = to_path(&url)?;
-      let entry = to_entry_owned(p);
       let (first, cont, url) = spawn_fs(move || {
+        let (p, _) = super::io_util::to_path_cow(&url)?;
+        let entry = super::io_util::to_entry(&p);
+        if let Some(rp) = ctx.primary_root()
+          && let Ok(rel) = super::confinement::clean_rel_cow(rp, &entry, &url)
+          && let Ok(vd) = super::confinement::get_or_open_root(Some(&roots), rp, &url, Op::Other)
+        {
+          let fast = if rel.as_os_str().is_empty() { vd.dir.entries() } else { vd.dir.read_dir(&*rel) };
+          match fast {
+            Ok(mut iter) => {
+              let (first, done) = read_dir_batch(&mut iter, true, &url, READDIR_BATCH);
+              return Ok((first, (!done).then_some((iter, true)), url));
+            }
+            Err(e) if !super::io_util::is_escape_err(&e) => return Err(super::io_util::err_for(true, e, &url, Op::Other)),
+            Err(_) => {}
+          }
+        }
         let mut target = Target::open(&entry, ctx.primary_root(), Some(&roots), &url, Op::Other, false, false)?;
         let is_conf = target.confined;
         let mut iter = target.run_io(true, true, &url, Op::Other, false, Target::read_dir)?;
@@ -337,7 +368,7 @@ impl FsProvider for LocalFs {
     Box::pin(async move {
       spawn_fs(move || {
         let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &url, Op::Other, false)));
-        resolve_and_stat_with_root(&url, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow)
+        resolve_and_stat_with_root(&url, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, None)
       })
       .await
     })
@@ -351,7 +382,8 @@ impl FsProvider for LocalFs {
       let (len, follow) = (urls.len(), opts.follow);
       spawn_fs(move || {
         let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &urls[0], Op::Other, false)));
-        Ok(urls.iter().map(|u| resolve_and_stat_with_root(u, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow)).collect())
+        let mut batch_parent = None;
+        Ok(urls.iter().map(|u| resolve_and_stat_with_root(u, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, Some(&mut batch_parent))).collect())
       })
       .await
       .unwrap_or_else(|e| vec![Err(e); len])

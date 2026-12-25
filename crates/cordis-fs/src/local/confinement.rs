@@ -1,5 +1,5 @@
 use super::{
-  io_util::{Op, cap_meta, cap_to_stats, decode_os, denied, err_for, has_trailing_sep, inv, io_err, is_escape_err, not_dir, path_to_url, to_entry, to_entry_owned, to_path},
+  io_util::{Op, cap_meta, cap_to_stats, decode_os, denied, err_for, has_trailing_sep, inv, io_err, is_escape_err, join_rel_to_url, not_dir, path_to_url, to_entry, to_entry_owned, to_path},
   ops::{ensure_dir_stats, walk_missing_ancestors},
 };
 use crate::{
@@ -19,6 +19,7 @@ pub use cordis_integrity::safe_open::{CapDir, SafeOpenOptions};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
+  borrow::Cow,
   collections::{HashMap, VecDeque},
   ffi::{OsStr, OsString},
   fs::File,
@@ -277,8 +278,15 @@ pub(super) fn new_root_cache() -> RootCache {
   RootCache::new()
 }
 
+pub(super) fn clean_rel_cow<'a>(root: &Path, path: &'a Path, url: &Url) -> FsResult<Cow<'a, Path>> {
+  let stripped = path.strip_prefix(root).map_err(|_| denied(url, "escapes confinement"))?;
+  if stripped.components().all(|c| matches!(c, Component::Normal(_))) {
+    return Ok(Cow::Borrowed(stripped));
+  }
+  normalize_confined_rel_path(stripped).map(Cow::Owned).ok_or_else(|| denied(url, "escapes confinement"))
+}
 pub(super) fn clean_rel(root: &Path, path: &Path, url: &Url) -> FsResult<PathBuf> {
-  path.strip_prefix(root).ok().and_then(normalize_confined_rel_path).ok_or_else(|| denied(url, "escapes confinement"))
+  clean_rel_cow(root, path, url).map(Cow::into_owned)
 }
 
 // Canonical confinement layer backed by `open_dir_nofollow`.
@@ -316,6 +324,7 @@ pub(super) struct ConfinedDir {
   pub(super) root: PathBuf,
   entry_root: PathBuf,
   pub(super) canon_root: PathBuf,
+  pub(super) canon_root_url: Option<Url>,
   has_distinct_canon: bool,
   pub(super) dir: CapDir,
   #[cfg(unix)]
@@ -329,15 +338,20 @@ impl ConfinedDir {
     let dev_ino = verify_dir_identity(&dir, root, &canon_root, url, op, "confinement root changed")?;
     let entry_root = to_entry(root).into_owned();
     let has_distinct_canon = entry_root != canon_root;
+    let canon_root_url = Url::from_directory_path(&canon_root).ok();
     Ok(Self {
       root: root.to_path_buf(),
       entry_root,
       canon_root,
+      canon_root_url,
       has_distinct_canon,
       dir,
       #[cfg(unix)]
       dev_ino,
     })
+  }
+  pub(super) fn join_canon_url(&self, rel: &Path, dir: bool, orig: &Url) -> FsResult<Url> {
+    join_rel_to_url(self.canon_root_url.as_ref(), &self.canon_root, rel, dir, orig)
   }
   pub(super) fn rel_for(&self, p: &Path, url: &Url) -> FsResult<PathBuf> {
     let entry = to_entry(p);
@@ -686,40 +700,64 @@ fn reopen_rel_dir(root_dir: &CapDir, rel: &Path) -> io::Result<CapDir> {
 pub(super) fn resolve_rel_in_dir(
   root_dir: &CapDir, root: &Path, canon_root: &Path, rel: &Path, trailing: bool, url: &Url, deep_missing: bool,
 ) -> FsResult<(PathBuf, bool, Option<CapMetadata>, Option<CapDir>)> {
-  let mut queue: VecDeque<OsString> = rel.components().filter_map(|c| if let Component::Normal(s) = c { Some(s.to_os_string()) } else { None }).collect();
+  let mut comps = rel.components().filter_map(|c| if let Component::Normal(s) = c { Some(s) } else { None }).peekable();
+  let mut queue: Option<VecDeque<OsString>> = None;
   let (mut cur_rel, mut cur_dir, mut dir_flag, mut links) = (PathBuf::new(), None::<CapDir>, trailing, 0usize);
-  let drain_missing = |cur_rel: &mut PathBuf, seg: &OsStr, q: VecDeque<OsString>, df: bool, e: io::Error| -> FsResult<(PathBuf, bool, Option<CapMetadata>, Option<CapDir>)> {
-    ensure(deep_missing, || err_for(true, e, url, Op::Other))?;
-    cur_rel.push(seg);
-    for rem in q {
-      if rem == OsStr::new("..") { ensure(cur_rel.pop(), || denied(url, "escapes confinement"))? } else { cur_rel.push(decode_os(&rem, url)?) }
-    }
-    Ok((std::mem::take(cur_rel), df, None, None))
-  };
-  while let Some(seg) = queue.pop_front() {
-    if seg == OsStr::new("..") {
+  loop {
+    let seg: Cow<'_, OsStr> = if let Some(s) = queue.as_mut().and_then(VecDeque::pop_front) {
+      Cow::Owned(s)
+    } else if let Some(s) = comps.next() {
+      Cow::Borrowed(s)
+    } else {
+      break;
+    };
+    let seg_os: &OsStr = &seg;
+    if seg_os == OsStr::new("..") {
       ensure(cur_rel.pop(), || denied(url, "escapes confinement"))?;
-      while queue.front().is_some_and(|s| s == OsStr::new("..")) {
-        queue.pop_front();
+      while queue.as_ref().and_then(VecDeque::front).is_some_and(|s| s == OsStr::new("..")) {
+        if let Some(q) = queue.as_mut() {
+          q.pop_front();
+        }
         ensure(cur_rel.pop(), || denied(url, "escapes confinement"))?;
       }
-      cur_dir = if cur_rel.as_os_str().is_empty() || queue.is_empty() { None } else { Some(reopen_rel_dir(root_dir, &cur_rel).map_err(|e| err_for(true, e, url, Op::Other))?) };
+      let more = queue.as_ref().is_some_and(|q| !q.is_empty()) || comps.peek().is_some();
+      cur_dir = if cur_rel.as_os_str().is_empty() || !more { None } else { Some(reopen_rel_dir(root_dir, &cur_rel).map_err(|e| err_for(true, e, url, Op::Other))?) };
       continue;
     }
-    let (is_last, base, seg_path) = (queue.is_empty(), cur_dir.as_ref().unwrap_or(root_dir), Path::new(&seg));
+    let is_last = queue.as_ref().is_none_or(VecDeque::is_empty) && comps.peek().is_none();
+    let (base, seg_path) = (cur_dir.as_ref().unwrap_or(root_dir), Path::new(seg_os));
+    let drain_missing = |cur_rel: &mut PathBuf,
+                         seg: &OsStr,
+                         q: Option<VecDeque<OsString>>,
+                         rem_comps: &mut dyn Iterator<Item = &OsStr>,
+                         df: bool,
+                         e: io::Error|
+     -> FsResult<(PathBuf, bool, Option<CapMetadata>, Option<CapDir>)> {
+      ensure(deep_missing, || err_for(true, e, url, Op::Other))?;
+      cur_rel.push(seg);
+      if let Some(q) = q {
+        for rem in q {
+          if rem == OsStr::new("..") { ensure(cur_rel.pop(), || denied(url, "escapes confinement"))? } else { cur_rel.push(decode_os(&rem, url)?) }
+        }
+      }
+      for rem in rem_comps {
+        cur_rel.push(decode_os(rem, url)?);
+      }
+      Ok((std::mem::take(cur_rel), df, None, None))
+    };
     let meta = if !is_last {
-      match open_dir_step(base, &seg, true) {
+      match open_dir_step(base, seg_os, true) {
         Ok(next_dir) => {
-          cur_rel.push(&seg);
+          cur_rel.push(seg_os);
           cur_dir = Some(next_dir);
           continue;
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => return drain_missing(&mut cur_rel, &seg, queue, dir_flag, e),
+        Err(e) if e.kind() == ErrorKind::NotFound => return drain_missing(&mut cur_rel, seg_os, queue, &mut comps, dir_flag, e),
         Err(hop_err) => match base.symlink_metadata(seg_path) {
           Ok(m) if m.file_type().is_symlink() => m,
           Ok(m) if !m.is_dir() => return Err(not_dir(url)),
           Ok(_) => return Err(err_for(true, hop_err, url, Op::Other)),
-          Err(e) if e.kind() == ErrorKind::NotFound => return drain_missing(&mut cur_rel, &seg, queue, dir_flag, e),
+          Err(e) if e.kind() == ErrorKind::NotFound => return drain_missing(&mut cur_rel, seg_os, queue, &mut comps, dir_flag, e),
           Err(e) => return Err(err_for(true, e, url, Op::Other)),
         },
       }
@@ -727,7 +765,7 @@ pub(super) fn resolve_rel_in_dir(
       match base.symlink_metadata(seg_path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-          cur_rel.push(&seg);
+          cur_rel.push(seg_os);
           return Ok((cur_rel, dir_flag, None, cur_dir));
         }
         Err(e) => return Err(err_for(true, e, url, Op::Other)),
@@ -745,10 +783,10 @@ pub(super) fn resolve_rel_in_dir(
       } else {
         target.as_path()
       };
-      push_target_front(&mut queue, target_rel, url)?;
+      push_target_front(queue.get_or_insert_with(VecDeque::new), target_rel, url)?;
     } else {
       ensure(meta.is_dir() || (is_last && !dir_flag), || not_dir(url))?;
-      cur_rel.push(&seg);
+      cur_rel.push(seg_os);
       if is_last {
         return Ok((cur_rel, false, Some(meta), cur_dir));
       }
@@ -758,11 +796,12 @@ pub(super) fn resolve_rel_in_dir(
 }
 pub(super) fn resolve_realpath_sync(path: &Path, trailing: bool, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, deep_missing: bool) -> FsResult<Url> {
   if let Some(rp) = root {
-    let rel = clean_rel(rp, &to_entry(path), url)?;
+    let entry = to_entry(path);
+    let rel = clean_rel_cow(rp, &entry, url)?;
     return match ConfinedRoot::open(rp, cache, url, Op::Other, false) {
       Ok(ConfinedRoot::Dir(vd)) => {
         let (cur_rel, trail_u, _) = vd.resolve_rel(&rel, trailing, url, deep_missing)?;
-        path_to_url(&vd.canon_root.join(&cur_rel), trail_u, url)
+        vd.join_canon_url(&cur_rel, trail_u, url)
       }
       Ok(ConfinedRoot::File { identity, .. }) => {
         ensure(rel.as_os_str().is_empty() && !trailing, || not_dir(url))?;

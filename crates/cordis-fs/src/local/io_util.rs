@@ -9,6 +9,7 @@ use cap_std::fs::{Dir as CapDir, Metadata as CapMetadata};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
+  borrow::Cow,
   ffi::OsStr,
   fs::Metadata,
   io::{self, ErrorKind},
@@ -113,6 +114,19 @@ pub(super) fn to_path(url: &Url) -> FsResult<(PathBuf, bool)> {
   let trail = (b.ends_with(b"/") || (cfg!(windows) && b.ends_with(b"\\"))) && p.parent().is_some();
   Ok((p, trail))
 }
+pub(super) fn to_path_cow(url: &Url) -> FsResult<(Cow<'_, Path>, bool)> {
+  ensure(url.scheme() == "file", || inv(url, "expected file URL"))?;
+  #[cfg(unix)]
+  {
+    let path_str = url.path();
+    if path_str.starts_with('/') && url.host_str().is_none_or(|h| h.is_empty() || h == "localhost") && !path_str.as_bytes().contains(&b'%') {
+      let trail = path_str.len() > 1 && path_str.as_bytes()[path_str.len() - 1] == b'/';
+      return Ok((Cow::Borrowed(Path::new(path_str)), trail));
+    }
+  }
+  let (p, trail) = to_path(url)?;
+  Ok((Cow::Owned(p), trail))
+}
 pub(super) fn to_entry(p: &Path) -> std::borrow::Cow<'_, Path> {
   let b = p.as_os_str().as_encoded_bytes();
   if !(b.ends_with(b"/") || (cfg!(windows) && b.ends_with(b"\\"))) {
@@ -141,6 +155,42 @@ pub(super) fn path_to_url(p: &Path, dir: bool, orig: &Url) -> FsResult<Url> {
   }
   Ok(u)
 }
+pub(super) fn join_rel_to_url(base_url: Option<&Url>, canon_root: &Path, rel: &Path, dir: bool, orig: &Url) -> FsResult<Url> {
+  #[cfg(unix)]
+  if let Some(base) = base_url {
+    if rel.as_os_str().is_empty() {
+      let mut u = base.clone();
+      if !dir && u.path().len() > 1 && u.path().ends_with('/') {
+        let trimmed = u.path().trim_end_matches('/').to_owned();
+        u.set_path(&trimmed);
+      }
+      return Ok(u);
+    }
+    if let Some(rs) = rel.to_str()
+      && rs.as_bytes().iter().all(|&b| b > 0x20 && !matches!(b, b'%' | b'?' | b'#' | b'\\') && b < 0x80)
+    {
+      let bp = base.path().trim_end_matches('/');
+      let total = bp.len() + 1 + rs.len() + usize::from(dir);
+      if total <= 512 {
+        let mut buf = [0u8; 512];
+        buf[..bp.len()].copy_from_slice(bp.as_bytes());
+        buf[bp.len()] = b'/';
+        buf[bp.len() + 1..bp.len() + 1 + rs.len()].copy_from_slice(rs.as_bytes());
+        if dir {
+          buf[total - 1] = b'/';
+        }
+        if let Ok(p) = std::str::from_utf8(&buf[..total]) {
+          let mut out = base.clone();
+          out.set_path(p);
+          return Ok(out);
+        }
+      }
+    }
+  }
+  #[cfg(not(unix))]
+  let _ = base_url;
+  path_to_url(&canon_root.join(rel), dir, orig)
+}
 pub(super) fn entry_type_of(f: bool, d: bool, s: bool) -> EntryType {
   match (f, d, s) {
     (true, _, _) => EntryType::File,
@@ -149,12 +199,36 @@ pub(super) fn entry_type_of(f: bool, d: bool, s: bool) -> EntryType {
     _ => EntryType::Other,
   }
 }
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+fn push_hex_u128(buf: &mut [u8], pos: &mut usize, mut v: u128) {
+  let start = *pos;
+  loop {
+    buf[*pos] = HEX_LOWER[(v & 0xf) as usize];
+    *pos += 1;
+    v >>= 4;
+    if v == 0 {
+      break;
+    }
+  }
+  buf[start..*pos].reverse();
+}
 pub(super) fn version_str(len: u64, modified: Option<SystemTime>, di: Option<(u64, u64)>) -> String {
   let mt = modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-  match di {
-    Some((d, i)) => format!("{d:x}:{i:x}:{len:x}:{mt:x}"),
-    None => format!("{len:x}:{mt:x}"),
+  let mut buf = [0u8; 96];
+  let mut pos = 0usize;
+  if let Some((d, i)) = di {
+    push_hex_u128(&mut buf, &mut pos, d as u128);
+    buf[pos] = b':';
+    pos += 1;
+    push_hex_u128(&mut buf, &mut pos, i as u128);
+    buf[pos] = b':';
+    pos += 1;
   }
+  push_hex_u128(&mut buf, &mut pos, len as u128);
+  buf[pos] = b':';
+  pos += 1;
+  push_hex_u128(&mut buf, &mut pos, mt);
+  std::str::from_utf8(&buf[..pos]).map_or_else(|_| format!("{len:x}:{mt:x}"), str::to_owned)
 }
 pub(super) fn to_version(m: &Metadata) -> String {
   #[cfg(unix)]

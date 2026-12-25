@@ -6,7 +6,7 @@ use crate::{
   entry::clamp_range,
   error::{ensure, fserr},
   now_millis,
-  path::{FastHashMap, FastHashSet, MAX_LINKS, ensure_trailing_slash, push_encoded_path},
+  path::{FastHashMap, MAX_LINKS, ensure_trailing_slash, push_encoded_path},
   percent_decode_segment, resolve_path,
 };
 use cordis_core::lock::{read, write};
@@ -88,16 +88,43 @@ fn pop_seg(buf: &mut String) {
   }
 }
 
+enum PendingEvents {
+  One((String, bool, WatchEventKind)),
+  Many(Vec<(String, bool, WatchEventKind)>),
+}
+impl PendingEvents {
+  fn is_empty(&self) -> bool {
+    matches!(self, Self::Many(v) if v.is_empty())
+  }
+  fn as_slice(&self) -> &[(String, bool, WatchEventKind)] {
+    match self {
+      Self::One(ev) => std::slice::from_ref(ev),
+      Self::Many(v) => v.as_slice(),
+    }
+  }
+}
 struct PendingBatch {
   root: String,
-  events: Vec<(String, bool, WatchEventKind)>,
+  events: PendingEvents,
 }
 fn pending_one(has_watchers: bool, root: String, key: String, is_dir: bool, kind: WatchEventKind) -> Option<PendingBatch> {
-  has_watchers.then(|| PendingBatch { root, events: vec![(key, is_dir, kind)] })
+  has_watchers.then_some(PendingBatch { root, events: PendingEvents::One((key, is_dir, kind)) })
 }
 
-fn format_version(v: u64) -> String {
-  format!("v{v}")
+fn format_version(mut v: u64) -> String {
+  let mut buf = [0u8; 21];
+  let mut i = buf.len();
+  loop {
+    i -= 1;
+    buf[i] = b'0' + (v % 10) as u8;
+    v /= 10;
+    if v == 0 {
+      break;
+    }
+  }
+  i -= 1;
+  buf[i] = b'v';
+  std::str::from_utf8(&buf[i..]).map_or_else(|_| format!("v{v}"), str::to_owned)
 }
 fn matches_version(v: u64, expected: &str) -> bool {
   expected.strip_prefix('v').and_then(|s| s.parse::<u64>().ok()) == Some(v)
@@ -217,7 +244,7 @@ impl WatchHub {
     {
       let reg = read(&self.registry);
       let Some(rw) = reg.roots.get(&batch.root) else { return };
-      for (key, is_dir, kind) in &batch.events {
+      for (key, is_dir, kind) in batch.events.as_slice() {
         let mut url_cache: Option<Url> = None;
         let mut visit_prefix = |pre: &str| {
           let Some(subs) = rw.by_prefix.get(pre) else { return };
@@ -284,7 +311,7 @@ impl Loc {
 #[derive(Default)]
 struct RootStore {
   entries: FastHashMap<String, Entry>,
-  children: FastHashMap<String, FastHashSet<String>>,
+  children: FastHashMap<String, FastHashMap<String, EntryType>>,
   symlink_count: usize,
 }
 impl RootStore {
@@ -301,7 +328,8 @@ impl RootStore {
     self.entries.contains_key(key)
   }
   fn insert(&mut self, key: String, entry: Entry) -> Option<Entry> {
-    let new_sym = entry.is_symlink();
+    let et = entry.entry_type();
+    let new_sym = et == EntryType::Symlink;
     let prev = self.entries.insert(key.clone(), entry);
     if new_sym {
       self.symlink_count += 1;
@@ -309,14 +337,14 @@ impl RootStore {
     if prev.as_ref().is_some_and(Entry::is_symlink) {
       self.symlink_count = self.symlink_count.saturating_sub(1);
     }
-    if prev.is_none() && !key.is_empty() {
+    if !key.is_empty() && prev.as_ref().is_none_or(|p| p.entry_type() != et) {
       let (parent, name) = split_parent_name(&key);
-      if let Some(set) = self.children.get_mut(parent) {
-        set.insert(name.to_owned());
+      if let Some(map) = self.children.get_mut(parent) {
+        map.insert(name.to_owned(), et);
       } else {
-        let mut set = FastHashSet::default();
-        set.insert(name.to_owned());
-        self.children.insert(parent.to_owned(), set);
+        let mut map = FastHashMap::default();
+        map.insert(name.to_owned(), et);
+        self.children.insert(parent.to_owned(), map);
       }
     }
     prev
@@ -328,9 +356,9 @@ impl RootStore {
     }
     if !key.is_empty() {
       let (parent, name) = split_parent_name(key);
-      if let Some(set) = self.children.get_mut(parent) {
-        set.remove(name);
-        if set.is_empty() {
+      if let Some(map) = self.children.get_mut(parent) {
+        map.remove(name);
+        if map.is_empty() {
           self.children.remove(parent);
         }
       }
@@ -352,24 +380,8 @@ impl RootStore {
   fn direct_children(&self, key: &str) -> Vec<FsResult<DirEntry>> {
     let Some(names) = self.children.get(key) else { return Vec::new() };
     let mut out = Vec::with_capacity(names.len());
-    if key.is_empty() {
-      for name in names {
-        if let Some(e) = self.entries.get(name.as_str()) {
-          out.push(Ok(DirEntry { name: name.clone(), entry_type: e.entry_type() }));
-        }
-      }
-    } else {
-      let mut buf = String::with_capacity(key.len() + 32);
-      buf.push_str(key);
-      buf.push('/');
-      let prefix_len = buf.len();
-      for name in names {
-        buf.truncate(prefix_len);
-        buf.push_str(name);
-        if let Some(e) = self.entries.get(buf.as_str()) {
-          out.push(Ok(DirEntry { name: name.clone(), entry_type: e.entry_type() }));
-        }
-      }
+    for (name, &entry_type) in names {
+      out.push(Ok(DirEntry { name: name.clone(), entry_type }));
     }
     out
   }
@@ -378,7 +390,7 @@ impl RootStore {
     let mut queue = VecDeque::from([root_key.to_owned()]);
     while let Some(k) = queue.pop_front() {
       if let Some(names) = self.children.get(&k) {
-        for name in names {
+        for name in names.keys() {
           queue.push_back(join_key(&k, name));
         }
       }
@@ -813,6 +825,21 @@ impl FsProvider for MemoryFs {
     SupportedOps { hard_link: false, ..SupportedOps::ALL }
   }
   fn resolve_watch_url(&self, url: &Url) -> Option<FsResult<Url>> {
+    if url.path().starts_with('/')
+      && url.query().is_none()
+      && url.fragment().is_none()
+      && let Some((key, _)) = fast_key(url)
+    {
+      let root = fast_root(url);
+      let st = read(&self.state);
+      match st.roots.get(root.as_ref()) {
+        None => return Some(Ok(url.clone())),
+        Some(store) if store.symlink_count == 0 && (key.is_empty() || store.contains_key(key) || store.get(split_parent_name(key).0).is_some_and(Entry::is_dir)) => {
+          return Some(Ok(url.clone()));
+        }
+        _ => {}
+      }
+    }
     Some(locate(url.clone()).and_then(|loc| {
       let st = read(&self.state);
       let (key, _) = st.resolve(&loc.root, &loc.segs, &loc.url, DEEP)?;
@@ -999,7 +1026,7 @@ impl FsProvider for MemoryFs {
           creates.push((new_k, is_d, kind));
         }
         removes.extend(creates);
-        Some(PendingBatch { root: sl.root, events: removes })
+        Some(PendingBatch { root: sl.root, events: PendingEvents::Many(removes) })
       } else {
         for (_, new_k, entry) in detached.into_iter().rev() {
           store.insert(new_k, entry);
@@ -1034,7 +1061,7 @@ impl FsProvider for MemoryFs {
         }
       }
       store.touch_parent(&key, now);
-      let pending = (hw && !events.is_empty()).then_some(PendingBatch { root: loc.root, events });
+      let pending = (hw && !events.is_empty()).then_some(PendingBatch { root: loc.root, events: PendingEvents::Many(events) });
       Ok(((), pending))
     })
   }

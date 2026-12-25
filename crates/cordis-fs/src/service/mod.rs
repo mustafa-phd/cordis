@@ -309,7 +309,12 @@ impl Fs {
     })))
   }
   async fn prep_confined(&self, url: &Url, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, name: &str, fl: bool) -> FsResult<(Mount, Url, OpContext)> {
-    let fast_root = conf_root(self.policy.as_deref(), url, url, req, name)?;
+    let Some(pol) = self.policy.as_deref() else {
+      let m = self.route(url)?;
+      m.require_op(chk, name, url)?;
+      return Ok((m, url.clone(), OpContext::unconfined()));
+    };
+    let fast_root = conf_root(Some(pol), url, url, req, name)?;
     let m = self.route(url)?;
     m.require_op(chk, name, url)?;
     if m.provider.capabilities().local_confinement
@@ -317,7 +322,7 @@ impl Fs {
     {
       return Ok((m, url.clone(), op_ctx(Some(root))));
     }
-    let (c, ctx) = resolve_target_with(self.policy.as_deref(), &m, url, req, name, fl).await?;
+    let (c, ctx) = resolve_target_with(Some(pol), &m, url, req, name, fl).await?;
     Ok((m, c, ctx))
   }
   async fn run_op_resolved<T>(
@@ -459,7 +464,8 @@ impl Fs {
     self.readdir_stream_resolved(dir_url).await
   }
   pub async fn readdir(&self, p: impl Into<PathInput>) -> FsResult<Vec<ReaddirEntry>> {
-    let (mut st, mut out) = (self.readdir_stream(p).await?, Vec::new());
+    let mut st = self.readdir_stream(p).await?;
+    let mut out = Vec::with_capacity(st.size_hint().0);
     while let Some(e) = st.next().await.transpose()? {
       out.push(ReaddirEntry { name: e.name, entry_type: e.entry_type });
     }
@@ -605,7 +611,7 @@ impl Fs {
     {
       let target = if opts.atomic {
         ensure(!is_dir_url(url), || fserr(FsErrorCode::IsADirectory, url, "expected file"))?;
-        temporary_url(url, None)?
+        crate::path::sibling_probe_url(url)?
       } else {
         url.clone()
       };
