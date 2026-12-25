@@ -264,3 +264,40 @@ fn run_perf_benchmarks() {
     black_box(format_set_cookie(black_box("session_id"), black_box("tok_0123456789abcdef"), black_box(&cookie_opts)).unwrap());
   });
 }
+
+#[cfg(feature = "static-files")]
+#[test]
+#[ignore]
+fn bench_static_files_get() {
+  use cordis_fs::{Fs, LocalFs};
+  use cordis_server::static_files::{self, StaticConfig};
+  use std::sync::Arc;
+
+  let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+  let dir = std::env::temp_dir().join(format!("cordis-static-bench-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  std::fs::write(dir.join("1k.bin"), vec![b'a'; 1024]).unwrap();
+  std::fs::write(dir.join("4k.bin"), vec![b'b'; 4 * 1024]).unwrap();
+  std::fs::write(dir.join("32k.bin"), vec![b'c'; 32 * 1024]).unwrap();
+
+  let ctx = Context::new();
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  ctx.provide(Arc::new(fs)).unwrap();
+  let srv = Server::new_in_memory(&ctx, ServerConfig { compression: CompressionConfig { enabled: false, ..CompressionConfig::default() }, ..ServerConfig::default() }).unwrap();
+  static_files::register(&ctx, StaticConfig { root: dir.to_string_lossy().into_owned(), fallthrough: false, ..StaticConfig::default() }).unwrap();
+
+  for (name, path, expected_len) in [("static_get_1k", "/1k.bin", 1024usize), ("static_get_4k", "/4k.bin", 4 * 1024), ("static_get_32k", "/32k.bin", 32 * 1024)] {
+    let req = Request::get(path);
+    let check = rt.block_on(srv.inject(req.clone()));
+    assert_eq!(check.status, 200);
+    assert!(matches!(check.body, cordis_server::FinalizedBody::Bytes(ref b) if b.len() == expected_len));
+    bench(name, 2_000, || {
+      let resp = rt.block_on(srv.inject(black_box(req.clone())));
+      black_box(resp.status);
+    });
+  }
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
