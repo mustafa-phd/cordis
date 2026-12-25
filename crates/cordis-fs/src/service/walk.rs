@@ -17,13 +17,17 @@ struct WalkFrame {
   rel: String,
   depth: usize,
 }
+enum WalkTask {
+  Enter(WalkFrame),
+  Leave(WalkEntry),
+}
 struct WalkState {
   fs: Fs,
   opts: WalkOptions,
   exclude: Option<GlobMatcher>,
   matcher: Option<GlobMatcher>,
-  stack: Vec<WalkFrame>,
-  frame_dirs: Vec<WalkFrame>,
+  stack: Vec<WalkTask>,
+  frame_dirs: Vec<(WalkFrame, Option<WalkEntry>)>,
   cur: Option<WalkFrame>,
   pending: Vec<(String, EntryType)>,
   rel_buf: String,
@@ -54,12 +58,18 @@ impl WalkState {
       if yield_dir {
         let mut du = url.clone();
         ensure_trailing_slash(&mut du);
-        self.frame_dirs.push(WalkFrame { url: Arc::new(du), canon: canon.map(Arc::new), rel: rel.clone(), depth: depth + 1 });
-        return Some(WalkEntry { url, relative_path: rel, entry_type: EntryType::Directory, depth });
+        let frame = WalkFrame { url: Arc::new(du), canon: canon.map(Arc::new), rel: rel.clone(), depth: depth + 1 };
+        let entry = WalkEntry { url, relative_path: rel, entry_type: EntryType::Directory, depth };
+        if self.opts.contents_first {
+          self.frame_dirs.push((frame, Some(entry)));
+          return None;
+        }
+        self.frame_dirs.push((frame, None));
+        return Some(entry);
       }
       let mut du = url;
       ensure_trailing_slash(&mut du);
-      self.frame_dirs.push(WalkFrame { url: Arc::new(du), canon: canon.map(Arc::new), rel, depth: depth + 1 });
+      self.frame_dirs.push((WalkFrame { url: Arc::new(du), canon: canon.map(Arc::new), rel, depth: depth + 1 }, None));
       return None;
     }
     yield_dir.then_some(WalkEntry { url, relative_path: rel, entry_type: EntryType::Directory, depth })
@@ -70,7 +80,7 @@ impl WalkState {
       return Ok(false);
     }
     let canon = if self.opts.follow_symlinks { self.visit_canon(self.fs.realpath(&root_url).await?).map(Arc::new) } else { None };
-    self.stack.push(WalkFrame { url: Arc::new(root_url), canon, rel: String::new(), depth: 1 });
+    self.stack.push(WalkTask::Enter(WalkFrame { url: Arc::new(root_url), canon, rel: String::new(), depth: 1 }));
     Ok(true)
   }
   async fn next_item(&mut self) -> Option<FsResult<WalkEntry>> {
@@ -166,8 +176,19 @@ impl WalkState {
         continue;
       }
       self.cur = None;
-      self.stack.extend(self.frame_dirs.drain(..).rev());
-      let frame = self.stack.pop()?;
+      for (frame, leave) in self.frame_dirs.drain(..).rev() {
+        if let Some(entry) = leave {
+          self.stack.push(WalkTask::Leave(entry));
+        }
+        self.stack.push(WalkTask::Enter(frame));
+      }
+      let frame = match self.stack.pop()? {
+        WalkTask::Leave(entry) => {
+          self.yielded += 1;
+          return Some(Ok(entry));
+        }
+        WalkTask::Enter(frame) => frame,
+      };
       if !self.permits_read(&frame.url) {
         continue;
       }

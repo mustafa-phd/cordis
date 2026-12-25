@@ -1,7 +1,8 @@
+pub(super) use super::safe_open_prim::{has_trailing_separator, is_eloop};
 use crate::{
   EntryType, FsError, FsErrorCode, FsResult, Stats,
   error::{ensure, fserr},
-  path::ensure_trailing_slash,
+  path::{HEX_LOWER, ensure_trailing_slash},
 };
 #[cfg(unix)]
 use cap_std::fs::MetadataExt as CapMetadataExt;
@@ -26,17 +27,6 @@ pub(super) enum Op {
   Other,
 }
 
-pub(super) fn is_eloop(err: &io::Error) -> bool {
-  #[cfg(unix)]
-  {
-    err.raw_os_error() == Some(libc::ELOOP)
-  }
-  #[cfg(not(unix))]
-  {
-    let _ = err;
-    false
-  }
-}
 pub(super) fn classify_io(err: &io::Error, op: Op) -> FsErrorCode {
   use {ErrorKind as K, FsErrorCode as C};
   #[cfg(windows)]
@@ -105,13 +95,12 @@ pub(super) fn map_open_err(e: io::Error, u: &Url, op: Op, im: Option<&str>, conf
   }
 }
 pub(super) fn has_trailing_sep(s: &str) -> bool {
-  s.ends_with('/') || (cfg!(windows) && s.ends_with('\\'))
+  has_trailing_separator(Path::new(s))
 }
 pub(super) fn to_path(url: &Url) -> FsResult<(PathBuf, bool)> {
   ensure(url.scheme() == "file", || inv(url, "expected file URL"))?;
   let p = url.to_file_path().map_err(|()| inv(url, "invalid file URL"))?;
-  let b = p.as_os_str().as_encoded_bytes();
-  let trail = (b.ends_with(b"/") || (cfg!(windows) && b.ends_with(b"\\"))) && p.parent().is_some();
+  let trail = has_trailing_separator(&p) && p.parent().is_some();
   Ok((p, trail))
 }
 pub(super) fn to_path_cow(url: &Url) -> FsResult<(Cow<'_, Path>, bool)> {
@@ -128,8 +117,7 @@ pub(super) fn to_path_cow(url: &Url) -> FsResult<(Cow<'_, Path>, bool)> {
   Ok((Cow::Owned(p), trail))
 }
 pub(super) fn to_entry(p: &Path) -> std::borrow::Cow<'_, Path> {
-  let b = p.as_os_str().as_encoded_bytes();
-  if !(b.ends_with(b"/") || (cfg!(windows) && b.ends_with(b"\\"))) {
+  if !has_trailing_separator(p) {
     return std::borrow::Cow::Borrowed(p);
   }
   let s = p.as_os_str().to_string_lossy();
@@ -199,7 +187,6 @@ pub(super) fn entry_type_of(f: bool, d: bool, s: bool) -> EntryType {
     _ => EntryType::Other,
   }
 }
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 fn push_hex_u128(buf: &mut [u8], pos: &mut usize, mut v: u128) {
   let start = *pos;
   loop {

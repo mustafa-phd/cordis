@@ -1,12 +1,12 @@
 use crate::common::watch_rx;
 use cordis_fs::{
-  CompiledWatchFilter, CopyOptions, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, GlobMatcher, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, assert_location,
+  CompiledWatchFilter, CopyOptions, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, GlobMatcher, WalkOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, assert_location,
   is_temporary_file, is_url, resolve_path,
 };
 #[cfg(feature = "memory")]
 use cordis_fs::{EntryType, FileTimes, Fs, FsProvider, MemoryFs, MemoryTree, OpContext, RemoveOptions, StatOptions, WriteOptions};
 #[cfg(feature = "memory")]
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 #[cfg(feature = "memory")]
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1375,4 +1375,122 @@ async fn memory_fs_stats_timestamps_set_times_and_copy_preservation() {
   let st_xfile = fs.stat("mem2:///dir_copy/sub/f.txt").await.unwrap();
   assert_eq!(st_xfile.atime_ms, Some(target_atime));
   assert_eq!(st_xfile.mtime_ms, target_mtime);
+}
+
+#[test]
+fn walk_options_serde_defaults_contents_first_false() {
+  let defaults = WalkOptions::default();
+  assert!(!defaults.contents_first);
+
+  let from_empty: WalkOptions = serde_json::from_str("{}").unwrap();
+  assert_eq!(from_empty, defaults);
+
+  // Legacy serialized payload without `contents_first` deserializes cleanly.
+  let legacy = r#"{"min_depth":1,"max_depth":3,"follow_symlinks":true,"include_dirs":false,"max_entries":10,"exclude":["*.tmp"]}"#;
+  let parsed: WalkOptions = serde_json::from_str(legacy).unwrap();
+  assert_eq!(parsed.min_depth, 1);
+  assert_eq!(parsed.max_depth, Some(3));
+  assert!(parsed.follow_symlinks);
+  assert!(!parsed.include_dirs);
+  assert!(!parsed.contents_first);
+  assert_eq!(parsed.max_entries, Some(10));
+  assert_eq!(parsed.exclude, vec!["*.tmp".to_owned()]);
+
+  let enabled = WalkOptions { contents_first: true, ..Default::default() };
+  let json = serde_json::to_string(&enabled).unwrap();
+  let roundtrip: WalkOptions = serde_json::from_str(&json).unwrap();
+  assert!(roundtrip.contents_first);
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn walk_contents_first_ordering_filters_limits_glob_and_symlinks() {
+  let mem = Arc::new(MemoryFs::new());
+  let fs = Fs::new();
+  let _guard = fs.mount("mem:", mem).unwrap();
+
+  fs.mkdir_all("mem:///root/a/sub").await.unwrap();
+  fs.mkdir_all("mem:///root/c").await.unwrap();
+  fs.mkdir_all("mem:///root/empty").await.unwrap();
+  fs.mkdir_all("mem:///root/ignored").await.unwrap();
+  fs.write_file("mem:///root/a/sub/deep.txt", "d").await.unwrap();
+  fs.write_file("mem:///root/a/1.txt", "1").await.unwrap();
+  fs.write_file("mem:///root/b.txt", "b").await.unwrap();
+  fs.write_file("mem:///root/c/2.txt", "2").await.unwrap();
+  fs.write_file("mem:///root/ignored/secret.txt", "s").await.unwrap();
+
+  let collect = |opts: WalkOptions| {
+    let fs = fs.clone();
+    async move { fs.walk_with("mem:///root/", opts).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| (e.relative_path, e.entry_type, e.depth)).collect::<Vec<_>>() }
+  };
+
+  // Post-order: every nested entry is emitted before its parent directory, and empty dirs are emitted.
+  let cf = collect(WalkOptions { contents_first: true, exclude: vec!["ignored/**".into()], ..Default::default() }).await;
+  let rels: Vec<&str> = cf.iter().map(|(p, _, _)| p.as_str()).collect();
+  let pos = |name: &str| rels.iter().position(|&p| p == name).unwrap_or_else(|| panic!("missing {name} in {rels:?}"));
+  assert!(pos("a/sub/deep.txt") < pos("a/sub"), "child must precede parent: {rels:?}");
+  assert!(pos("a/sub") < pos("a"), "subdir must precede parent: {rels:?}");
+  assert!(pos("a/1.txt") < pos("a"), "file must precede parent: {rels:?}");
+  assert!(pos("c/2.txt") < pos("c"), "c child must precede c: {rels:?}");
+  assert!(rels.contains(&"empty"), "empty dir must be emitted: {rels:?}");
+  assert!(rels.contains(&"b.txt"), "root file must be emitted: {rels:?}");
+  assert!(!rels.iter().any(|p| p.starts_with("ignored")), "excluded subtree must be omitted: {rels:?}");
+
+  // Same entry set as pre-order walk.
+  let pre = collect(WalkOptions { contents_first: false, exclude: vec!["ignored/**".into()], ..Default::default() }).await;
+  let mut cf_sorted = cf.clone();
+  let mut pre_sorted = pre.clone();
+  cf_sorted.sort_by(|a, b| a.0.cmp(&b.0));
+  pre_sorted.sort_by(|a, b| a.0.cmp(&b.0));
+  assert_eq!(cf_sorted, pre_sorted);
+
+  // min_depth: depth-1 dirs omitted, depth-2 subdir emitted after its depth-3 child.
+  let min2 = collect(WalkOptions { contents_first: true, min_depth: 2, exclude: vec!["ignored/**".into()], ..Default::default() }).await;
+  let min2_rels: Vec<&str> = min2.iter().map(|(p, _, _)| p.as_str()).collect();
+  assert!(!min2_rels.contains(&"a") && !min2_rels.contains(&"c") && !min2_rels.contains(&"empty") && !min2_rels.contains(&"b.txt"));
+  let p_deep = min2_rels.iter().position(|&p| p == "a/sub/deep.txt").unwrap();
+  let p_sub = min2_rels.iter().position(|&p| p == "a/sub").unwrap();
+  assert!(p_deep < p_sub, "a/sub/deep.txt must precede a/sub: {min2_rels:?}");
+
+  // max_depth = 1: descend is false, so depth-1 dirs are yielded immediately without children.
+  let max1 = collect(WalkOptions { contents_first: true, max_depth: Some(1), exclude: vec!["ignored/**".into()], ..Default::default() }).await;
+  let max1_rels: Vec<&str> = max1.iter().map(|(p, _, _)| p.as_str()).collect();
+  assert_eq!(max1_rels, vec!["a", "b.txt", "c", "empty"]);
+
+  // max_depth = 2: a/sub is at max_depth (descend == false), yielded before parent `a` without descending into `a/sub/deep.txt`.
+  let max2 = collect(WalkOptions { contents_first: true, max_depth: Some(2), exclude: vec!["ignored/**".into()], ..Default::default() }).await;
+  let max2_rels: Vec<&str> = max2.iter().map(|(p, _, _)| p.as_str()).collect();
+  assert!(!max2_rels.contains(&"a/sub/deep.txt"));
+  assert!(max2_rels.iter().position(|&p| p == "a/sub").unwrap() < max2_rels.iter().position(|&p| p == "a").unwrap());
+  assert!(max2_rels.iter().position(|&p| p == "a/1.txt").unwrap() < max2_rels.iter().position(|&p| p == "a").unwrap());
+
+  // include_dirs: false omits all directories.
+  let files_only = collect(WalkOptions { contents_first: true, include_dirs: false, exclude: vec!["ignored/**".into()], ..Default::default() }).await;
+  assert!(files_only.iter().all(|(_, et, _)| *et == EntryType::File));
+  assert_eq!(files_only.len(), 4);
+
+  // max_entries strictly caps output without emitting extra pending Leave entries.
+  for cap in [0usize, 1, 2, 3, 5] {
+    let capped = collect(WalkOptions { contents_first: true, max_entries: Some(cap), exclude: vec!["ignored/**".into()], ..Default::default() }).await;
+    assert_eq!(capped.len(), cap, "max_entries={cap} produced {:?}", capped);
+  }
+
+  // glob_with + contents_first emits matching children before matching parent dirs.
+  let globbed =
+    fs.glob_with("mem:///root/", ["a/**"], WalkOptions { contents_first: true, ..Default::default() }).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect::<Vec<_>>();
+  let gpos = |name: &str| globbed.iter().position(|p| p == name).unwrap_or_else(|| panic!("missing {name} in {globbed:?}"));
+  assert!(gpos("a/sub/deep.txt") < gpos("a/sub"));
+  assert!(gpos("a/sub") < gpos("a"));
+  assert!(gpos("a/1.txt") < gpos("a"));
+
+  // follow_symlinks + contents_first: symlinked dir emits children before itself, cycles do not loop.
+  fs.mkdir_all("mem:///ext/nested").await.unwrap();
+  fs.write_file("mem:///ext/nested/leaf.txt", "leaf").await.unwrap();
+  fs.symlink("/ext", "mem:///root/ext_link").await.unwrap();
+  fs.symlink("/root", "mem:///ext/nested/loop_back").await.unwrap();
+  let followed = collect(WalkOptions { contents_first: true, follow_symlinks: true, exclude: vec!["ignored/**".into()], ..Default::default() }).await;
+  let frels: Vec<&str> = followed.iter().map(|(p, _, _)| p.as_str()).collect();
+  let fpos = |name: &str| frels.iter().position(|&p| p == name).unwrap_or_else(|| panic!("missing {name} in {frels:?}"));
+  assert!(fpos("ext_link/nested/leaf.txt") < fpos("ext_link/nested"));
+  assert!(fpos("ext_link/nested") < fpos("ext_link"));
 }

@@ -76,7 +76,7 @@ fn invalid(msg: String) -> io::Error {
 fn symlink_err(name: &OsStr) -> io::Error {
   invalid(format!("path {} must not be a symlink", Path::new(name).display()))
 }
-fn is_eloop(e: &io::Error) -> bool {
+pub(super) fn is_eloop(e: &io::Error) -> bool {
   #[cfg(unix)]
   {
     e.raw_os_error() == Some(libc::ELOOP)

@@ -174,18 +174,14 @@ impl FsProvider for LocalFs {
     Box::pin(async move {
       if opts.atomic {
         validate_write_opts(&opts, &url)?;
-        spawn_fs(move || {
-          let (p, t) = super::io_util::to_path_cow(&url)?;
-          assert_file(t, &url)?;
-          let (gf, target) = open_atomic_temp(&p, ctx.primary_root(), Some(&roots), &url, &opts)?;
-          commit_atomic_temp(gf, &data, target, &url, &opts)
-        })
-        .await?;
-        return Ok(WriteResult::default());
       }
       spawn_fs(move || {
         let (p, t) = super::io_util::to_path_cow(&url)?;
         assert_file(t, &url)?;
+        if opts.atomic {
+          let (gf, target) = open_atomic_temp(&p, ctx.primary_root(), Some(&roots), &url, &opts)?;
+          return commit_atomic_temp(gf, &data, target, &url, &opts);
+        }
         let (mut file, created) = open_for_write(&p, ctx.primary_root(), Some(&roots), &url, &opts, false)?;
         let res = (|| -> std::io::Result<()> {
           if !data.is_empty() {

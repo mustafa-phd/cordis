@@ -1,5 +1,6 @@
 use crate::error::{FsError, FsResult, ensure, inv_path, not_sup};
 pub use cordis_core::FastBuildHasher;
+use cordis_integrity::codec::hex_nibble;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use std::{
   collections::hash_map::RandomState,
@@ -108,17 +109,7 @@ pub(crate) fn next_temp_id() -> u64 {
   z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
   (z ^ (z >> 31)) & ((1u64 << 48) - 1)
 }
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-
-#[inline]
-fn hex_val(b: u8) -> Option<u8> {
-  match b {
-    b'0'..=b'9' => Some(b - b'0'),
-    b'a'..=b'f' => Some(b - b'a' + 10),
-    b'A'..=b'F' => Some(b - b'A' + 10),
-    _ => None,
-  }
-}
+pub(crate) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 pub(crate) fn next_temp_name(avoid_leaf: &str) -> String {
   let avoid = avoid_leaf.trim_end_matches(['.', ' ']);
@@ -274,6 +265,17 @@ fn has_byte_swar(word: u64, byte: u8) -> bool {
   (x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080) != 0
 }
 
+#[inline]
+fn decode_percent_byte(b: &[u8], i: usize) -> Option<(u8, usize)> {
+  if b[i] == b'%' {
+    let hi = hex_nibble(*b.get(i + 1)?)?;
+    let lo = hex_nibble(*b.get(i + 2)?)?;
+    Some(((hi << 4) | lo, i + 3))
+  } else {
+    Some((b[i], i + 1))
+  }
+}
+
 #[cold]
 fn decode_percent_slow(b: &[u8], start: usize) -> Option<String> {
   let first = start + b[start..].iter().position(|&c| c == b'%')?;
@@ -281,15 +283,9 @@ fn decode_percent_slow(b: &[u8], start: usize) -> Option<String> {
   out.extend_from_slice(&b[..first]);
   let mut i = first;
   while i < b.len() {
-    if b[i] == b'%' {
-      let hi = hex_val(*b.get(i + 1)?)?;
-      let lo = hex_val(*b.get(i + 2)?)?;
-      out.push((hi << 4) | lo);
-      i += 3;
-    } else {
-      out.push(b[i]);
-      i += 1;
-    }
+    let (byte, next) = decode_percent_byte(b, i)?;
+    out.push(byte);
+    i = next;
   }
   String::from_utf8(out).ok()
 }
@@ -464,40 +460,29 @@ pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<
     }
   }
 }
+fn validate_decoded_segment(decoded: &[u8], check_utf8: bool, hierarchical: bool, url: &Url, href: &str) -> FsResult<()> {
+  if check_utf8 && std::str::from_utf8(decoded).is_err() {
+    return Err(inv_path(url, format!("invalid percent-encoding in {url}")));
+  }
+  ensure(!(hierarchical && decoded.contains(&b'/')), || inv_path(url, format!("encoded '/' disallowed: {href}")))?;
+  ensure(decoded != b"." && decoded != b"..", || inv_path(url, format!("encoded dot segment disallowed: {href}")))
+}
 fn check_percent_segment(seg: &str, hierarchical: bool, url: &Url, href: &str) -> FsResult<()> {
   let b = seg.as_bytes();
   if b.len() <= 256 {
     let mut buf = [0u8; 256];
     let (mut i, mut len, mut has_non_ascii) = (0usize, 0usize, false);
     while i < b.len() {
-      let byte = if b[i] == b'%' {
-        let hi = b.get(i + 1).copied().and_then(hex_val).ok_or_else(|| inv_path(url, format!("invalid percent-encoding in {url}")))?;
-        let lo = b.get(i + 2).copied().and_then(hex_val).ok_or_else(|| inv_path(url, format!("invalid percent-encoding in {url}")))?;
-        i += 3;
-        (hi << 4) | lo
-      } else {
-        let v = b[i];
-        i += 1;
-        v
-      };
-      if hierarchical && byte == b'/' {
-        return Err(inv_path(url, format!("encoded '/' disallowed: {href}")));
-      }
+      let (byte, next) = decode_percent_byte(b, i).ok_or_else(|| inv_path(url, format!("invalid percent-encoding in {url}")))?;
+      i = next;
       has_non_ascii |= byte >= 0x80;
       buf[len] = byte;
       len += 1;
     }
-    let decoded = &buf[..len];
-    if has_non_ascii && std::str::from_utf8(decoded).is_err() {
-      return Err(inv_path(url, format!("invalid percent-encoding in {url}")));
-    }
-    ensure(decoded != b"." && decoded != b"..", || inv_path(url, format!("encoded dot segment disallowed: {href}")))?;
-    return Ok(());
+    return validate_decoded_segment(&buf[..len], has_non_ascii, hierarchical, url, href);
   }
   let decoded = decode_percent_strict(seg).ok_or_else(|| inv_path(url, format!("invalid percent-encoding in {url}")))?;
-  ensure(!(hierarchical && decoded.contains('/')), || inv_path(url, format!("encoded '/' disallowed: {href}")))?;
-  ensure(!matches!(decoded.as_str(), "." | ".."), || inv_path(url, format!("encoded dot segment disallowed: {href}")))?;
-  Ok(())
+  validate_decoded_segment(decoded.as_bytes(), false, hierarchical, url, href)
 }
 pub fn assert_location(url: &Url) -> FsResult<()> {
   let href = url.as_str();
@@ -551,50 +536,36 @@ pub(crate) fn decoded_leaf(url: &Url, trim_slash: bool) -> String {
   let raw = path.rsplit('/').next().unwrap_or(if trim_slash { "" } else { path });
   percent_decode_segment(raw, url).unwrap_or_else(|_| raw.to_owned())
 }
-pub(crate) fn sibling_probe_url(url: &Url) -> FsResult<Url> {
-  let name = if url.path().ends_with("/.cordis-000000000000.tmp") { ".cordis-000000000001.tmp" } else { ".cordis-000000000000.tmp" };
-  if is_hierarchical(url)
-    && url.query().is_none()
-    && url.fragment().is_none()
-    && let Some(pos) = url.as_str().rfind('/')
+fn fast_parent_prefix(url: &Url) -> Option<&str> {
+  (is_hierarchical(url) && url.query().is_none() && url.fragment().is_none()).then(|| url.as_str().rfind('/').map(|pos| &url.as_str()[..=pos])).flatten()
+}
+fn join_sibling_url(url: &Url, fast_par: Option<&str>, name: &str) -> FsResult<Url> {
+  if let Some(par) = fast_par
+    && par.len() + name.len() <= 512
   {
-    let par = &url.as_str()[..=pos];
     let total = par.len() + name.len();
-    if total <= 512 {
-      let mut buf = [0u8; 512];
-      buf[..par.len()].copy_from_slice(par.as_bytes());
-      buf[par.len()..total].copy_from_slice(name.as_bytes());
-      if let Ok(full) = std::str::from_utf8(&buf[..total])
-        && let Ok(u) = Url::parse(full)
-      {
-        return Ok(u);
-      }
+    let mut buf = [0u8; 512];
+    buf[..par.len()].copy_from_slice(par.as_bytes());
+    buf[par.len()..total].copy_from_slice(name.as_bytes());
+    if let Ok(full) = std::str::from_utf8(&buf[..total])
+      && let Ok(u) = Url::parse(full)
+    {
+      return Ok(u);
     }
   }
   url.join(name).map_err(|e| not_sup(url, format!("cannot stage beside {url}")).with_cause(e))
 }
+pub(crate) fn sibling_probe_url(url: &Url) -> FsResult<Url> {
+  let name = if url.path().ends_with("/.cordis-000000000000.tmp") { ".cordis-000000000001.tmp" } else { ".cordis-000000000000.tmp" };
+  join_sibling_url(url, fast_parent_prefix(url), name)
+}
 
 pub(crate) fn temporary_url(url: &Url, occupied: Option<&Url>) -> FsResult<Url> {
   let leaf = decoded_leaf(url, false);
-  let fast_par = (is_hierarchical(url) && url.query().is_none() && url.fragment().is_none()).then(|| url.as_str().rfind('/').map(|pos| &url.as_str()[..=pos])).flatten();
+  let fast_par = fast_parent_prefix(url);
   loop {
     let name = next_temp_name(&leaf);
-    let cand = if let Some(par) = fast_par
-      && par.len() + name.len() <= 512
-    {
-      let mut buf = [0u8; 512];
-      buf[..par.len()].copy_from_slice(par.as_bytes());
-      buf[par.len()..par.len() + name.len()].copy_from_slice(name.as_bytes());
-      if let Ok(full) = std::str::from_utf8(&buf[..par.len() + name.len()])
-        && let Ok(u) = Url::parse(full)
-      {
-        u
-      } else {
-        url.join(&name).map_err(|e| not_sup(url, format!("cannot stage beside {url}")).with_cause(e))?
-      }
-    } else {
-      url.join(&name).map_err(|e| not_sup(url, format!("cannot stage beside {url}")).with_cause(e))?
-    };
+    let cand = join_sibling_url(url, fast_par, &name)?;
     if occupied.is_none_or(|o| o.as_str() != cand.as_str()) {
       return Ok(cand);
     }

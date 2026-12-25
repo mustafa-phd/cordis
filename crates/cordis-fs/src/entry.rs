@@ -86,17 +86,19 @@ impl ReaddirEntry {
   }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WalkOptions {
   pub min_depth: usize,
   pub max_depth: Option<usize>,
   pub follow_symlinks: bool,
   pub include_dirs: bool,
+  pub contents_first: bool,
   pub max_entries: Option<usize>,
   pub exclude: Vec<String>,
 }
 impl Default for WalkOptions {
   fn default() -> Self {
-    Self { min_depth: 0, max_depth: None, follow_symlinks: false, include_dirs: true, max_entries: None, exclude: Vec::new() }
+    Self { min_depth: 0, max_depth: None, follow_symlinks: false, include_dirs: true, contents_first: false, max_entries: None, exclude: Vec::new() }
   }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -111,23 +111,24 @@ fn pending_one(has_watchers: bool, root: String, key: String, is_dir: bool, kind
   has_watchers.then_some(PendingBatch { root, events: PendingEvents::One((key, is_dir, kind)) })
 }
 
-fn format_version(mut v: u64) -> String {
-  let mut buf = [0u8; 21];
-  let mut i = buf.len();
-  loop {
-    i -= 1;
-    buf[i] = b'0' + (v % 10) as u8;
-    v /= 10;
-    if v == 0 {
-      break;
-    }
+fn format_version(v: u64) -> String {
+  let mut buf = [0u8; 20];
+  let digits = cordis_integrity::ascii::fmt_u64(v, &mut buf);
+  let mut out = String::with_capacity(1 + digits.len());
+  out.push('v');
+  if let Ok(s) = std::str::from_utf8(digits) {
+    out.push_str(s);
   }
-  i -= 1;
-  buf[i] = b'v';
-  std::str::from_utf8(&buf[i..]).map_or_else(|_| format!("v{v}"), str::to_owned)
+  out
 }
 fn matches_version(v: u64, expected: &str) -> bool {
   expected.strip_prefix('v').and_then(|s| s.parse::<u64>().ok()) == Some(v)
+}
+fn check_file_target(trail: bool, is_root: bool, has_im: bool, url: &Url) -> FsResult<()> {
+  ensure(!trail && !is_root, || fserr(if has_im { FsErrorCode::VersionMismatch } else { FsErrorCode::IsADirectory }, url, "is a directory"))
+}
+fn check_virtual_root<T>(st: &State, root: &str, is_root: bool, on_virtual_root: Option<fn() -> T>) -> Option<T> {
+  (is_root && !st.roots.contains_key(root)).then_some(on_virtual_root).flatten().map(|vr| vr())
 }
 
 enum EntryKind {
@@ -324,7 +325,7 @@ impl Loc {
     self.segs.join("/")
   }
   fn check_file(&self, has_im: bool) -> FsResult<()> {
-    ensure(!self.trail && !self.segs.is_empty(), || fserr(if has_im { FsErrorCode::VersionMismatch } else { FsErrorCode::IsADirectory }, &self.url, "is a directory"))
+    check_file_target(self.trail, self.segs.is_empty(), has_im, &self.url)
   }
 }
 
@@ -346,6 +347,9 @@ impl RootStore {
   }
   fn contains_key(&self, key: &str) -> bool {
     self.entries.contains_key(key)
+  }
+  fn can_fast_write(&self, key: &str) -> bool {
+    self.symlink_count == 0 && (self.contains_key(key) || self.get(split_parent_name(key).0).is_some_and(Entry::is_dir))
   }
   fn insert(&mut self, key: String, entry: Entry) -> Option<Entry> {
     let et = entry.entry_type();
@@ -728,15 +732,12 @@ impl MemoryFs {
   ) -> FsResult<T> {
     if let Some((key, trail)) = fast_key(&url) {
       if file_only {
-        ensure(!trail && !key.is_empty(), || fserr(if has_im { FsErrorCode::VersionMismatch } else { FsErrorCode::IsADirectory }, &url, "is a directory"))?;
+        check_file_target(trail, key.is_empty(), has_im, &url)?;
       }
       let root = fast_root(&url);
       let st = read(&self.state);
-      if key.is_empty()
-        && !st.roots.contains_key(root.as_ref())
-        && let Some(vr) = on_virtual_root
-      {
-        return Ok(vr());
+      if let Some(vr) = check_virtual_root(&st, root.as_ref(), key.is_empty(), on_virtual_root) {
+        return Ok(vr);
       }
       if let Some(store) = st.roots.get(root.as_ref())
         && store.symlink_count == 0
@@ -750,11 +751,8 @@ impl MemoryFs {
       loc.check_file(has_im)?;
     }
     let st = read(&self.state);
-    if loc.segs.is_empty()
-      && !st.roots.contains_key(&loc.root)
-      && let Some(vr) = on_virtual_root
-    {
-      return Ok(vr());
+    if let Some(vr) = check_virtual_root(&st, &loc.root, loc.segs.is_empty(), on_virtual_root) {
+      return Ok(vr);
     }
     let mode = if follow || loc.trail { FOLLOW } else { NO_FOLLOW };
     let (key, exists) =
@@ -801,7 +799,7 @@ impl MemoryFs {
     let mut incoming = Some(incoming);
     let has_im = opts.if_match.is_some();
     if let Some((key, trail)) = fast_key(&url) {
-      ensure(!trail && !key.is_empty(), || fserr(if has_im { FsErrorCode::VersionMismatch } else { FsErrorCode::IsADirectory }, &url, "is a directory"))?;
+      check_file_target(trail, key.is_empty(), has_im, &url)?;
       let root = fast_root(&url);
       let fast = self.with_write(|st, hw| {
         let now = now_millis();
@@ -812,7 +810,7 @@ impl MemoryFs {
           return Ok((None, None));
         }
         store.ensure_root(now);
-        if !store.contains_key(key) && !store.get(split_parent_name(key).0).is_some_and(Entry::is_dir) {
+        if !store.can_fast_write(key) {
           return Ok((None, None));
         }
         let (res, pending) = self.commit_write(st, (root.as_ref(), key), incoming.take().unwrap_or_default(), &opts, &url, (hw, now))?;
@@ -831,7 +829,7 @@ impl MemoryFs {
       let (key, _) = st
         .resolve(&loc.root, &loc.segs, &loc.url, if opts.exclusive { NO_FOLLOW_MISS } else { FOLLOW_MISS })
         .map_err(|e| if e.code == FsErrorCode::NotFound && has_im { fserr(FsErrorCode::VersionMismatch, &loc.url, "version mismatch") } else { e })?;
-      ensure(!key.is_empty(), || fserr(if has_im { FsErrorCode::VersionMismatch } else { FsErrorCode::IsADirectory }, &loc.url, "is a directory"))?;
+      check_file_target(false, key.is_empty(), has_im, &loc.url)?;
       self.commit_write(st, (&loc.root, &key), incoming, &opts, &loc.url, (hw, now))
     })
   }
@@ -854,7 +852,7 @@ impl FsProvider for MemoryFs {
       let st = read(&self.state);
       match st.roots.get(root.as_ref()) {
         None => return Some(Ok(url.clone())),
-        Some(store) if store.symlink_count == 0 && (key.is_empty() || store.contains_key(key) || store.get(split_parent_name(key).0).is_some_and(Entry::is_dir)) => {
+        Some(store) if (key.is_empty() && store.symlink_count == 0) || store.can_fast_write(key) => {
           return Some(Ok(url.clone()));
         }
         _ => {}

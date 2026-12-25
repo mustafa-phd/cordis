@@ -305,17 +305,66 @@ fn verify_dir_identity(dir: &CapDir, root: &Path, canon: &Path, url: &Url, op: O
   Ok((dm.dev(), dm.ino()))
 }
 
+fn ancestors_are_real_dirs(path: &Path) -> bool {
+  let mut cur = path.parent();
+  while let Some(anc) = cur {
+    if anc.as_os_str().is_empty() || anc.parent().is_none() {
+      break;
+    }
+    let ok = std::fs::symlink_metadata(anc).is_ok_and(|m| {
+      #[cfg(unix)]
+      let live = m.nlink() > 0;
+      #[cfg(not(unix))]
+      let live = true;
+      live && !m.file_type().is_symlink() && m.is_dir()
+    });
+    if !ok {
+      return false;
+    }
+    cur = anc.parent();
+  }
+  true
+}
+
+#[cfg(target_os = "linux")]
+fn proc_fd_path_matches(dir: &CapDir, expected: &Path) -> Option<bool> {
+  use std::os::fd::{AsFd as _, AsRawFd as _};
+  let fd = dir.as_fd().as_raw_fd();
+  if fd < 0 {
+    return Some(false);
+  }
+  let mut num = [0u8; 20];
+  let digits = cordis_integrity::ascii::fmt_u64(fd as u64, &mut num);
+  let mut buf = [0u8; 40];
+  const PREFIX: &[u8] = b"/proc/self/fd/";
+  buf[..PREFIX.len()].copy_from_slice(PREFIX);
+  buf[PREFIX.len()..PREFIX.len() + digits.len()].copy_from_slice(digits);
+  let path_str = std::str::from_utf8(&buf[..PREFIX.len() + digits.len()]).ok()?;
+  match std::fs::read_link(path_str) {
+    Ok(actual) => Some(actual == expected),
+    Err(_) => None,
+  }
+}
+
 fn dir_is_live(dir: &CapDir, entry_path: &Path, canon: &Path, has_distinct_canon: bool, #[cfg(unix)] dev_ino: (u64, u64)) -> bool {
   #[cfg(unix)]
   {
-    let _ = dir;
     let same = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.nlink() > 0 && !m.file_type().is_symlink() && m.is_dir() && (m.dev(), m.ino()) == dev_ino);
-    same(entry_path) && (!has_distinct_canon || same(canon))
+    #[cfg(target_os = "linux")]
+    if let Some(matches_canon) = proc_fd_path_matches(dir, canon) {
+      return matches_canon && same(entry_path) && (!has_distinct_canon || (same(canon) && ancestors_are_real_dirs(entry_path)));
+    }
+    dir.dir_metadata().is_ok_and(|m| m.nlink() > 0 && (m.dev(), m.ino()) == dev_ino)
+      && same(entry_path)
+      && ancestors_are_real_dirs(entry_path)
+      && (!has_distinct_canon || (same(canon) && ancestors_are_real_dirs(canon)))
   }
   #[cfg(not(unix))]
   {
     let _ = (dir, has_distinct_canon);
-    std::fs::symlink_metadata(entry_path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir() && std::fs::canonicalize(entry_path).ok().as_deref() == Some(canon))
+    std::fs::symlink_metadata(entry_path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+      && ancestors_are_real_dirs(entry_path)
+      && std::fs::canonicalize(entry_path).ok().as_deref() == Some(canon)
   }
 }
 
