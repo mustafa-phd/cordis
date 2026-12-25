@@ -1,8 +1,10 @@
+use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::hash_map::RandomState;
+use std::collections::{BinaryHeap, HashMap};
 use std::future::Future;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -35,7 +37,6 @@ use super::proxy_wire::{HttpProxyConnector, ProxyBase, ProxyConnectConnector, Tl
 use super::{FetchFuture, FetchInit, HttpTransport};
 use crate::body::{HttpResponse, RequestBody, bytes_to_native, native_to_bytes};
 use crate::error::HttpError;
-use crate::fxhash::{FxHashMap, FxHasher};
 use crate::headers::HttpHeaders;
 use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
 #[cfg(feature = "tls")]
@@ -50,7 +51,7 @@ const AUTHORITY_TARGET_CAP: usize = 4096;
 crate::fwd_methods! {
   fn net_err(m: &str, u: &str, r: impl Into<String>) -> HttpError { HttpError::network(m, u, r, None) }
   fn join_handles(hs: Vec<JoinHandle<()>>) { for h in hs { let _ = h.join(); } }
-  fn hash_ascii_lower(s: &str, h: &mut impl Hasher) { for b in s.bytes() { b.to_ascii_lowercase().hash(h); } }
+  fn hash_ascii_lower(s: &str, h: &mut impl Hasher) { s.len().hash(h); for b in s.bytes() { b.to_ascii_lowercase().hash(h); } }
   fn client_shared_cfg(tag: &'static str, no_ka: bool, lifetime_secs: Option<u16>) -> SharedCfg { let mut cfg = ClientConfig::new().set_response_timeout(Millis::ZERO); cfg = if no_ka { cfg.set_h1_keepalive(Seconds::ZERO) } else if let Some(lt) = lifetime_secs { cfg.set_h1_keepalive(Seconds((H1_KEEP_ALIVE_SECS as u16).min(lt))).set_h1_lifetime(Seconds(lt)).set_h2_lifetime(Seconds(lt)) } else { cfg.set_h1_keepalive(Seconds(H1_KEEP_ALIVE_SECS as u16)) }; SharedCfg::new(tag).add(cfg).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build() }
   fn is_stale_disconnect(e: &ClientError) -> bool { match e { ClientError::Connect(ntex::client::error::ConnectError::Disconnected(None)) => true, ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_e))) | ClientError::Send(io_e) => matches!(io_e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionAborted), _ => false } }
 }
@@ -63,8 +64,8 @@ const CONNECT_DEADLINE_COMPACT_MIN: usize = 64;
 #[derive(Default)]
 pub struct ConnectDeadlines {
   next_id: u64,
-  entries: FxHashMap<String, Vec<(Option<SocketAddr>, ConnectDeadlineQueue)>>,
-  live: FxHashMap<u64, oneshot::Receiver<()>>,
+  entries: HashMap<String, Vec<(Option<SocketAddr>, ConnectDeadlineQueue)>>,
+  live: HashMap<u64, oneshot::Receiver<()>>,
   queued: usize,
 }
 impl ConnectDeadlines {
@@ -154,7 +155,7 @@ impl Drop for ConnectDeadlineGuard {
 #[derive(Clone)]
 struct PooledClient {
   client: Client,
-  deadlines: Rc<RefCell<ConnectDeadlines>>,
+  deadlines: Option<Rc<RefCell<ConnectDeadlines>>>,
 }
 
 #[derive(Clone)]
@@ -216,14 +217,23 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for SsrfDirectConnector {
 }
 
 fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>> + Clone + 'static>(
-  conn: C, tls: &TlsArg, tag: &'static str, no_ka: bool, lifetime_secs: Option<u16>, deadlines: Rc<RefCell<ConnectDeadlines>>,
+  conn: C, tls: &TlsArg, tag: &'static str, no_ka: bool, lifetime_secs: Option<u16>, deadlines: Option<Rc<RefCell<ConnectDeadlines>>>,
 ) -> Client {
-  let b = Client::builder().connector(TimeoutConnector { inner: conn.clone(), deadlines: Rc::clone(&deadlines) });
-  #[cfg(feature = "tls")]
-  let b = b.tls_connector(TimeoutConnector { inner: TlsConnector::from(Arc::clone(tls)).connector(conn), deadlines });
-  #[cfg(not(feature = "tls"))]
-  let _ = tls;
-  b.build(client_shared_cfg(tag, no_ka, lifetime_secs))
+  if let Some(deadlines) = deadlines {
+    let b = Client::builder().connector(TimeoutConnector { inner: conn.clone(), deadlines: Rc::clone(&deadlines) });
+    #[cfg(feature = "tls")]
+    let b = b.tls_connector(TimeoutConnector { inner: TlsConnector::from(Arc::clone(tls)).connector(conn), deadlines });
+    #[cfg(not(feature = "tls"))]
+    let _ = tls;
+    b.build(client_shared_cfg(tag, no_ka, lifetime_secs))
+  } else {
+    let b = Client::builder().connector(conn.clone());
+    #[cfg(feature = "tls")]
+    let b = b.tls_connector(TlsConnector::from(Arc::clone(tls)).connector(conn));
+    #[cfg(not(feature = "tls"))]
+    let _ = tls;
+    b.build(client_shared_cfg(tag, no_ka, lifetime_secs))
+  }
 }
 
 enum WorkerCmd {
@@ -262,6 +272,7 @@ pub struct NtexHttpTransport {
   workers: OnceLock<Vec<mpsc::UnboundedSender<WorkerCmd>>>,
   handles: Mutex<Vec<JoinHandle<()>>>,
   next_worker: AtomicUsize,
+  worker_hasher: RandomState,
   closed: Arc<AtomicBool>,
   dns: SsrfDnsCache,
   pin_ttl: Duration,
@@ -297,6 +308,7 @@ impl NtexHttpTransport {
       workers: OnceLock::new(),
       handles: Mutex::new(Vec::new()),
       next_worker: AtomicUsize::new(0),
+      worker_hasher: RandomState::new(),
       closed: Arc::new(AtomicBool::new(true)),
       dns: SsrfDnsCache::new(),
       pin_ttl: Duration::from_millis(DEFAULT_DNS_CACHE_TTL_MS),
@@ -326,6 +338,7 @@ impl NtexHttpTransport {
       workers: OnceLock::new(),
       handles: Mutex::new(Vec::new()),
       next_worker: AtomicUsize::new(0),
+      worker_hasher: RandomState::new(),
       closed: Arc::new(AtomicBool::new(false)),
       dns,
       pin_ttl,
@@ -372,7 +385,7 @@ impl NtexHttpTransport {
     if init.proxy.is_none() && url.host_str().is_none() {
       return self.next_worker.fetch_add(1, Ordering::Relaxed) % n;
     }
-    let mut h = FxHasher::default();
+    let mut h = self.worker_hasher.build_hasher();
     if let Some(p) = &init.proxy {
       p.is_https.hash(&mut h);
       hash_ascii_lower(&p.host, &mut h);
@@ -474,31 +487,205 @@ struct PoolKeyBase {
   no_ka: bool,
   bp: bool,
   lb: bool,
+  has_connect_timeout: bool,
   dns_gen: u64,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy)]
+enum PoolKeyTargetRef<'a> {
+  Direct,
+  Proxy { is_https: bool, proxy_https: bool, host: &'a str, port: u16, proxy_addr: Option<SocketAddr>, auth: Option<[u8; 32]> },
+}
+impl PoolKeyTargetRef<'_> {
+  fn to_owned(self) -> PoolKeyTarget {
+    match self {
+      Self::Direct => PoolKeyTarget::Direct,
+      Self::Proxy { is_https, proxy_https, host, port, proxy_addr, auth } => PoolKeyTarget::Proxy { is_https, proxy_https, host: host.to_ascii_lowercase(), port, proxy_addr, auth },
+    }
+  }
+}
+impl PartialEq for PoolKeyTargetRef<'_> {
+  fn eq(&self, other: &Self) -> bool {
+    match (self, other) {
+      (Self::Direct, Self::Direct) => true,
+      (
+        Self::Proxy { is_https: a1, proxy_https: b1, host: h1, port: p1, proxy_addr: pa1, auth: au1 },
+        Self::Proxy { is_https: a2, proxy_https: b2, host: h2, port: p2, proxy_addr: pa2, auth: au2 },
+      ) => a1 == a2 && b1 == b2 && p1 == p2 && pa1 == pa2 && au1 == au2 && h1.eq_ignore_ascii_case(h2),
+      _ => false,
+    }
+  }
+}
+impl Eq for PoolKeyTargetRef<'_> {}
+impl Hash for PoolKeyTargetRef<'_> {
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    std::mem::discriminant(self).hash(state);
+    if let Self::Proxy { is_https, proxy_https, host, port, proxy_addr, auth } = self {
+      is_https.hash(state);
+      proxy_https.hash(state);
+      hash_ascii_lower(host, state);
+      port.hash(state);
+      proxy_addr.hash(state);
+      auth.hash(state);
+    }
+  }
+}
+#[derive(Debug, Clone)]
 enum PoolKeyTarget {
   Direct,
   Proxy { is_https: bool, proxy_https: bool, host: String, port: u16, proxy_addr: Option<SocketAddr>, auth: Option<[u8; 32]> },
+}
+impl PoolKeyTarget {
+  fn as_ref(&self) -> PoolKeyTargetRef<'_> {
+    match self {
+      Self::Direct => PoolKeyTargetRef::Direct,
+      Self::Proxy { is_https, proxy_https, host, port, proxy_addr, auth } => {
+        PoolKeyTargetRef::Proxy { is_https: *is_https, proxy_https: *proxy_https, host: host.as_str(), port: *port, proxy_addr: *proxy_addr, auth: *auth }
+      }
+    }
+  }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum PoolTargetIsolation {
   Shared,
   Isolated(Option<SocketAddr>),
 }
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy)]
+struct ClientPoolKeyRef<'a> {
+  base: PoolKeyBase,
+  target: PoolKeyTargetRef<'a>,
+  isolation: PoolTargetIsolation,
+}
+impl ClientPoolKeyRef<'_> {
+  fn to_owned(self) -> ClientPoolKey {
+    ClientPoolKey { base: self.base, target: self.target.to_owned(), isolation: self.isolation }
+  }
+}
+#[derive(Debug, Clone)]
 struct ClientPoolKey {
   base: PoolKeyBase,
   target: PoolKeyTarget,
   isolation: PoolTargetIsolation,
 }
+impl ClientPoolKey {
+  fn as_ref(&self) -> ClientPoolKeyRef<'_> {
+    ClientPoolKeyRef { base: self.base, target: self.target.as_ref(), isolation: self.isolation }
+  }
+}
+trait ClientPoolLookup {
+  fn as_pool_ref(&self) -> ClientPoolKeyRef<'_>;
+}
+impl ClientPoolLookup for ClientPoolKey {
+  fn as_pool_ref(&self) -> ClientPoolKeyRef<'_> {
+    self.as_ref()
+  }
+}
+impl ClientPoolLookup for ClientPoolKeyRef<'_> {
+  fn as_pool_ref(&self) -> ClientPoolKeyRef<'_> {
+    *self
+  }
+}
+impl<'a> Borrow<dyn ClientPoolLookup + 'a> for ClientPoolKey {
+  fn borrow(&self) -> &(dyn ClientPoolLookup + 'a) {
+    self
+  }
+}
+impl PartialEq for dyn ClientPoolLookup + '_ {
+  fn eq(&self, other: &Self) -> bool {
+    let (a, b) = (self.as_pool_ref(), other.as_pool_ref());
+    a.base == b.base && a.isolation == b.isolation && a.target == b.target
+  }
+}
+impl Eq for dyn ClientPoolLookup + '_ {}
+impl Hash for dyn ClientPoolLookup + '_ {
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    let r = self.as_pool_ref();
+    r.base.hash(state);
+    r.target.hash(state);
+    r.isolation.hash(state);
+  }
+}
+impl PartialEq for ClientPoolKey {
+  fn eq(&self, other: &Self) -> bool {
+    (self as &dyn ClientPoolLookup) == (other as &dyn ClientPoolLookup)
+  }
+}
+impl Eq for ClientPoolKey {}
+impl Hash for ClientPoolKey {
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    (self as &dyn ClientPoolLookup).hash(state);
+  }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy)]
+struct AuthorityKeyRef<'a> {
+  pool: ClientPoolKeyRef<'a>,
+  is_https: bool,
+  host: &'a str,
+  port: u16,
+}
+impl AuthorityKeyRef<'_> {
+  fn to_owned(self) -> AuthorityKey {
+    AuthorityKey { pool: self.pool.to_owned(), is_https: self.is_https, host: self.host.to_ascii_lowercase(), port: self.port }
+  }
+}
+#[derive(Debug, Clone)]
 struct AuthorityKey {
   pool: ClientPoolKey,
   is_https: bool,
   host: String,
   port: u16,
+}
+impl AuthorityKey {
+  fn as_ref(&self) -> AuthorityKeyRef<'_> {
+    AuthorityKeyRef { pool: self.pool.as_ref(), is_https: self.is_https, host: self.host.as_str(), port: self.port }
+  }
+}
+trait AuthorityLookup {
+  fn as_auth_ref(&self) -> AuthorityKeyRef<'_>;
+}
+impl AuthorityLookup for AuthorityKey {
+  fn as_auth_ref(&self) -> AuthorityKeyRef<'_> {
+    self.as_ref()
+  }
+}
+impl AuthorityLookup for AuthorityKeyRef<'_> {
+  fn as_auth_ref(&self) -> AuthorityKeyRef<'_> {
+    *self
+  }
+}
+impl<'a> Borrow<dyn AuthorityLookup + 'a> for AuthorityKey {
+  fn borrow(&self) -> &(dyn AuthorityLookup + 'a) {
+    self
+  }
+}
+impl PartialEq for dyn AuthorityLookup + '_ {
+  fn eq(&self, other: &Self) -> bool {
+    let (a, b) = (self.as_auth_ref(), other.as_auth_ref());
+    a.is_https == b.is_https && a.port == b.port && a.pool.base == b.pool.base && a.pool.isolation == b.pool.isolation && a.pool.target == b.pool.target && a.host.eq_ignore_ascii_case(b.host)
+  }
+}
+impl Eq for dyn AuthorityLookup + '_ {}
+impl Hash for dyn AuthorityLookup + '_ {
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    let r = self.as_auth_ref();
+    r.pool.base.hash(state);
+    r.pool.target.hash(state);
+    r.pool.isolation.hash(state);
+    r.is_https.hash(state);
+    hash_ascii_lower(r.host, state);
+    r.port.hash(state);
+  }
+}
+impl PartialEq for AuthorityKey {
+  fn eq(&self, other: &Self) -> bool {
+    (self as &dyn AuthorityLookup) == (other as &dyn AuthorityLookup)
+  }
+}
+impl Eq for AuthorityKey {}
+impl Hash for AuthorityKey {
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    (self as &dyn AuthorityLookup).hash(state);
+  }
 }
 
 struct AuthorityEntry {
@@ -508,22 +695,22 @@ struct AuthorityEntry {
 }
 
 struct AuthorityTargets {
-  entries: FxHashMap<AuthorityKey, AuthorityEntry>,
+  entries: HashMap<AuthorityKey, AuthorityEntry>,
   chains: [Chain<AuthorityKey>; 2],
   cap: usize,
 }
 impl AuthorityTargets {
   fn with_capacity(cap: usize) -> Self {
-    Self { entries: FxHashMap::default(), chains: [Chain::new(), Chain::new()], cap }
+    Self { entries: HashMap::new(), chains: [Chain::new(), Chain::new()], cap }
   }
   fn clear(&mut self) {
     self.entries.clear();
     self.chains = [Chain::new(), Chain::new()];
   }
-  fn resolve(&mut self, key: AuthorityKey, addr: Option<SocketAddr>, lifetime: Duration) -> PoolTargetIsolation {
+  fn resolve(&mut self, key: AuthorityKeyRef<'_>, addr: Option<SocketAddr>, lifetime: Duration) -> PoolTargetIsolation {
     let now = Instant::now();
     let lane = usize::from(key.pool.base.bp);
-    if let Some(entry) = self.entries.get_mut(&key) {
+    if let Some(entry) = self.entries.get_mut(&key as &dyn AuthorityLookup) {
       if entry.addr == addr || entry.expires_at <= now {
         entry.addr = addr;
         entry.expires_at = now + lifetime;
@@ -550,8 +737,9 @@ impl AuthorityTargets {
         return PoolTargetIsolation::Isolated(addr);
       }
     }
-    let node = self.chains[lane].push_back(key.clone());
-    self.entries.insert(key, AuthorityEntry { addr, expires_at: now + lifetime, node });
+    let owned = key.to_owned();
+    let node = self.chains[lane].push_back(owned.clone());
+    self.entries.insert(owned, AuthorityEntry { addr, expires_at: now + lifetime, node });
     PoolTargetIsolation::Shared
   }
 }
@@ -652,38 +840,40 @@ fn map_client_err(e: &ClientError, init: &FetchInit, url_str: &str, req_to: Opti
   }
 }
 
-fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKey, tls: &TlsArg) -> PooledClient {
+fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg) -> PooledClient {
   let mut pool = env.pool.borrow_mut();
-  if let Some(pooled) = pool.get(key) {
+  if let Some(pooled) = pool.get(&key as &dyn ClientPoolLookup) {
     return pooled.clone();
   }
-  let PoolKeyBase { no_ka, bp, lb, .. } = key.base;
+  let PoolKeyBase { no_ka, bp, lb, has_connect_timeout, .. } = key.base;
   let lifetime_secs = (bp && !no_ka && !env.pin_ttl.is_zero()).then(|| env.pin_ttl.as_secs().clamp(1, u16::MAX as u64) as u16);
-  let deadlines = Rc::new(RefCell::new(ConnectDeadlines::default()));
-  let client = match (&key.target, &init.proxy) {
-    (PoolKeyTarget::Proxy { is_https: true, proxy_https, proxy_addr, .. }, Some(proxy)) => build_ntex_client(
-      ProxyConnectConnector { base: ProxyBase::new(proxy.host.clone(), proxy.port, *proxy_addr, bp, *proxy_https, tls), auth: proxy.authorization.clone(), sanitized: proxy.sanitized_url.clone() },
+  let deadlines = has_connect_timeout.then(|| Rc::new(RefCell::new(ConnectDeadlines::default())));
+  let client = match (key.target, &init.proxy) {
+    (PoolKeyTargetRef::Proxy { is_https: true, proxy_https, proxy_addr, .. }, Some(proxy)) => build_ntex_client(
+      ProxyConnectConnector { base: ProxyBase::new(proxy.host.clone(), proxy.port, proxy_addr, bp, proxy_https, tls), auth: proxy.authorization.clone(), sanitized: proxy.sanitized_url.clone() },
       tls,
       if no_ka { "cordis-http-proxy-connect-noka" } else { "cordis-http-proxy-connect" },
       no_ka,
       lifetime_secs,
-      Rc::clone(&deadlines),
+      deadlines.as_ref().map(Rc::clone),
     ),
-    (PoolKeyTarget::Proxy { is_https: false, proxy_https, proxy_addr, .. }, Some(proxy)) => Client::builder()
-      .connector(TimeoutConnector { inner: HttpProxyConnector(ProxyBase::new(proxy.host.clone(), proxy.port, *proxy_addr, bp, *proxy_https, tls)), deadlines: Rc::clone(&deadlines) })
-      .build(client_shared_cfg(if no_ka { "cordis-http-proxy-http-noka" } else { "cordis-http-proxy-http" }, no_ka, lifetime_secs)),
+    (PoolKeyTargetRef::Proxy { is_https: false, proxy_https, proxy_addr, .. }, Some(proxy)) => {
+      let inner = HttpProxyConnector(ProxyBase::new(proxy.host.clone(), proxy.port, proxy_addr, bp, proxy_https, tls));
+      let cfg = client_shared_cfg(if no_ka { "cordis-http-proxy-http-noka" } else { "cordis-http-proxy-http" }, no_ka, lifetime_secs);
+      if let Some(dl) = deadlines.as_ref() { Client::builder().connector(TimeoutConnector { inner, deadlines: Rc::clone(dl) }).build(cfg) } else { Client::builder().connector(inner).build(cfg) }
+    }
     _ if bp => build_ntex_client(
       SsrfDirectConnector { tcp: TcpConnector::new(), lb },
       tls,
       if no_ka { "cordis-http-direct-ssrf-noka" } else { "cordis-http-direct-ssrf" },
       no_ka,
       lifetime_secs,
-      Rc::clone(&deadlines),
+      deadlines.as_ref().map(Rc::clone),
     ),
-    _ => build_ntex_client(TcpConnector::new(), tls, if no_ka { "cordis-http-direct-noka" } else { "cordis-http-direct" }, no_ka, lifetime_secs, Rc::clone(&deadlines)),
+    _ => build_ntex_client(TcpConnector::new(), tls, if no_ka { "cordis-http-direct-noka" } else { "cordis-http-direct" }, no_ka, lifetime_secs, deadlines.as_ref().map(Rc::clone)),
   };
   let pooled = PooledClient { client, deadlines };
-  pool.insert(key.clone(), pooled.clone());
+  pool.insert(key.to_owned(), pooled.clone());
   pooled
 }
 
@@ -755,16 +945,15 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       no_ka,
       bp: init.block_private_ips,
       lb: init.allow_loopback,
+      has_connect_timeout: connect_timeout.is_some(),
       dns_gen: if init.block_private_ips { env.dns.generation() } else { 0 },
     };
     let proxy_auth_digest = init.proxy.as_ref().and_then(|p| p.auth_digest());
-    let shared_pool_key = ClientPoolKey {
+    let shared_pool_key = ClientPoolKeyRef {
       base: base_key,
       target: match &init.proxy {
-        Some(proxy) => {
-          PoolKeyTarget::Proxy { is_https, proxy_https: proxy.is_https, host: proxy.host.to_ascii_lowercase(), port: proxy.port, proxy_addr: resolved_proxy_addr, auth: proxy_auth_digest }
-        }
-        None => PoolKeyTarget::Direct,
+        Some(proxy) => PoolKeyTargetRef::Proxy { is_https, proxy_https: proxy.is_https, host: proxy.host.as_str(), port: proxy.port, proxy_addr: resolved_proxy_addr, auth: proxy_auth_digest },
+        None => PoolKeyTargetRef::Direct,
       },
       isolation: PoolTargetIsolation::Shared,
     };
@@ -772,7 +961,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
     let can_retry_stale = matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE) && init.body.is_replayable() && !wants_close && !is_https;
     let add_close = init.keep_alive == Some(false) && !init.headers.as_ntex().contains_key(&CONNECTION);
-    let target_host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let target_host = url.host_str().unwrap_or("");
     let target_port = url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 });
     let ka_lifetime =
       if init.block_private_ips && !no_ka && !env.pin_ttl.is_zero() { Duration::from_secs(env.pin_ttl.as_secs().clamp(1, u16::MAX as u64)) } else { Duration::from_secs(H1_KEEP_ALIVE_SECS) };
@@ -794,8 +983,11 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       if add_close {
         req.headers_mut().append(CONNECTION, HeaderValue::from_static("close"));
       }
-      let attempt_deadline = connect_timeout.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)).map(|dl| (dl, ms)));
-      let deadline_guard = attempt_deadline.map(|dl| ConnectDeadlines::register(&pooled.deadlines, req.get_uri().as_str(), addr, dl));
+      let deadline_guard = pooled
+        .deadlines
+        .as_ref()
+        .and_then(|dls| connect_timeout.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)).map(|dl| (dls, dl, ms))))
+        .map(|(dls, dl, ms)| ConnectDeadlines::register(dls, req.get_uri().as_str(), addr, (dl, ms)));
       async move {
         let _deadline_guard = deadline_guard;
         match body {
@@ -824,10 +1016,10 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       let isolation = if no_ka {
         PoolTargetIsolation::Shared
       } else {
-        env.authority_targets.borrow_mut().resolve(AuthorityKey { pool: shared_pool_key.clone(), is_https, host: target_host.clone(), port: target_port }, addr, ka_lifetime)
+        env.authority_targets.borrow_mut().resolve(AuthorityKeyRef { pool: shared_pool_key, is_https, host: target_host, port: target_port }, addr, ka_lifetime)
       };
-      let pool_key = ClientPoolKey { isolation, ..shared_pool_key.clone() };
-      let client = get_or_build_client(&env, &init, &pool_key, &tls);
+      let pool_key = ClientPoolKeyRef { isolation, ..shared_pool_key };
+      let client = get_or_build_client(&env, &init, pool_key, &tls);
       let is_last = idx + 1 == addr_count;
       let attempt_body = if !is_last || can_retry_stale { init.body.try_clone_replayable().unwrap_or_else(|| std::mem::take(&mut init.body)) } else { std::mem::take(&mut init.body) };
       let res = match run_with_timeout_and_abort(send_once(&client, attempt_body, addr), attempt_to, init.signal.as_ref(), &init.method, &url_str).await {

@@ -35,10 +35,6 @@ impl std::io::Write for NativeBytesWriter {
   }
 }
 
-macro_rules! fwd_methods {
-  ($($sig:item)*) => { $($sig)* };
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CompressionEncoding {
   Br,
@@ -331,9 +327,6 @@ pub struct HttpResponse {
   pub url: String,
   pub body: ResponseBody,
   meta: Option<HttpRequestMeta>,
-}
-macro_rules! fwd_methods {
-  ($($sig:item)*) => { $($sig)* };
 }
 macro_rules! status_preds {
   ($($f:ident => $lo:literal .. $hi:literal),*) => { $(pub fn $f(&self) -> bool { ($lo..$hi).contains(&self.status) })* };

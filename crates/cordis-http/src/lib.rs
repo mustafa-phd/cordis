@@ -9,12 +9,18 @@ macro_rules! fwd_methods {
 }
 pub(crate) use fwd_methods;
 
+macro_rules! option_setters {
+  ($($f:ident: $t:ty),* $(,)?) => {
+    $(pub fn $f(mut self, v: $t) -> Self { self.$f = Some(v); self })*
+  };
+}
+pub(crate) use option_setters;
+
 mod body;
 mod client;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub mod codec;
 mod error;
-mod fxhash;
 mod headers;
 mod proxy;
 mod retry;

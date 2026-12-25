@@ -57,20 +57,18 @@ crate::fwd_methods! {
   pub(crate) fn check_redirect_scheme(method: &str, from_url: &str, next_url: &Url) -> Result<(), HttpError> { if matches!(next_url.scheme(), "http" | "https") { Ok(()) } else { Err(HttpError::redirect_error(method, from_url, format!("disallowed redirect scheme: {}", next_url.scheme()))) } }
 }
 
-pub fn resolve_url(raw: &str, base_url: Option<&str>, params: &[(String, String)]) -> Result<Url, HttpError> {
-  let mut url = if let Some(b) = base_url
-    && matches!(raw.as_bytes().first(), Some(b'/' | b'?' | b'#'))
-  {
-    let parsed_base = Url::parse(b).map_err(|e| HttpError::invalid_url(format!("invalid base_url: {e}")))?;
-    parsed_base.join(raw).map_err(|e| HttpError::invalid_url(format!("invalid relative URL: {e}")))?
+fn resolve_url_inner<'a>(raw: &str, base: impl FnOnce() -> Result<Option<Cow<'a, Url>>, HttpError>, params: &[(String, String)]) -> Result<Url, HttpError> {
+  let join = |b: &Url| b.join(raw).map_err(|e| HttpError::invalid_url(format!("invalid relative URL: {e}")));
+  let mut url = if matches!(raw.as_bytes().first(), Some(b'/' | b'?' | b'#')) {
+    match base()? {
+      Some(b) => join(&b)?,
+      None => Url::parse(raw).map_err(|e| HttpError::invalid_url(format!("invalid URL '{raw}': {e}")))?,
+    }
   } else {
     match Url::parse(raw) {
       Ok(u) => u,
-      Err(e1) => match base_url {
-        Some(b) => {
-          let parsed_base = Url::parse(b).map_err(|e| HttpError::invalid_url(format!("invalid base_url: {e}")))?;
-          parsed_base.join(raw).map_err(|e| HttpError::invalid_url(format!("invalid relative URL: {e}")))?
-        }
+      Err(e1) => match base()? {
+        Some(b) => join(&b)?,
         None => return Err(HttpError::invalid_url(format!("invalid URL '{raw}': {e1}"))),
       },
     }
@@ -79,6 +77,10 @@ pub fn resolve_url(raw: &str, base_url: Option<&str>, params: &[(String, String)
     url.query_pairs_mut().extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str())));
   }
   Ok(url)
+}
+
+pub fn resolve_url(raw: &str, base_url: Option<&str>, params: &[(String, String)]) -> Result<Url, HttpError> {
+  resolve_url_inner(raw, || base_url.map(|b| Url::parse(b).map(Cow::Owned).map_err(|e| HttpError::invalid_url(format!("invalid base_url: {e}")))).transpose(), params)
 }
 
 pub fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
@@ -120,20 +122,7 @@ pub fn sanitize_url(raw: &str) -> String {
 }
 
 pub(crate) fn resolve_url_with_base(raw: &str, base: Option<&Url>, params: &[(String, String)]) -> Result<Url, HttpError> {
-  let mut url = if let Some(b) = base
-    && matches!(raw.as_bytes().first(), Some(b'/' | b'?' | b'#'))
-  {
-    b.join(raw).map_err(|e| HttpError::invalid_url(format!("invalid relative URL: {e}")))?
-  } else {
-    Url::parse(raw).or_else(|e1| match base {
-      Some(b) => b.join(raw).map_err(|e| HttpError::invalid_url(format!("invalid relative URL: {e}"))),
-      None => Err(HttpError::invalid_url(format!("invalid URL '{raw}': {e1}"))),
-    })?
-  };
-  if !params.is_empty() {
-    url.query_pairs_mut().extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-  }
-  Ok(url)
+  resolve_url_inner(raw, || Ok(base.map(Cow::Borrowed)), params)
 }
 
 pub(crate) fn normalize_method(mut s: String) -> String {
