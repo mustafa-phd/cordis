@@ -1,5 +1,5 @@
 use super::store::{WasmStoreState, charge_host_call};
-use crate::wire::services::http::{is_forbidden_http_header, is_valid_http_field_value_bytes};
+use crate::wire::services::http::{MAX_HTTP_HEADER_NAME_BYTES, MAX_HTTP_HEADER_VALUE_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES, is_forbidden_http_header, is_valid_http_field_value_bytes};
 use cordis_core::lock::lock;
 use cordis_http::{
   BoxByteStream, Bytes, Http, HttpConfig, HttpError, RedirectAction, RedirectMode, RequestBody, RequestConfig, ResponseBody, is_blocked_hostname_for_policy, is_blocked_ip_for_policy,
@@ -19,10 +19,10 @@ use wasmtime::component::{Linker, Resource, ResourceType};
 use wasmtime_wasi::ResourceTable;
 use wasmtime_wasi::p2::{DynInputStream, DynOutputStream, DynPollable, InputStream, OutputStream, Pollable, StreamError, StreamResult, subscribe};
 
-const MAX_WASI_HTTP_HEADERS: usize = 256;
-const MAX_WASI_HTTP_HEADER_NAME_BYTES: usize = 256;
-const MAX_WASI_HTTP_HEADER_VALUE_BYTES: usize = 8 * 1024;
-const MAX_WASI_HTTP_TOTAL_HEADER_BYTES: usize = 64 * 1024;
+const MAX_WASI_HTTP_HEADERS: usize = MAX_HTTP_HEADERS;
+const MAX_WASI_HTTP_HEADER_NAME_BYTES: usize = MAX_HTTP_HEADER_NAME_BYTES;
+const MAX_WASI_HTTP_HEADER_VALUE_BYTES: usize = MAX_HTTP_HEADER_VALUE_BYTES;
+const MAX_WASI_HTTP_TOTAL_HEADER_BYTES: usize = MAX_HTTP_TOTAL_HEADER_BYTES;
 const MAX_WASI_HTTP_METHOD_BYTES: usize = 32;
 const WASI_HTTP_WRITE_CHUNK_LIMIT: usize = 64 * 1024;
 const WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY: usize = 4;
@@ -213,8 +213,8 @@ impl TrackedHttpResource {
 pub(super) struct WasiHttpTaskTracker {
   tasks: Vec<tokio::task::AbortHandle>,
   permits: Vec<Arc<Mutex<Option<OwnedSemaphorePermit>>>>,
-  child_pollables: Vec<(u32, TrackedHttpResource)>,
-  resources: Vec<(u32, TrackedHttpResource)>,
+  child_pollables: std::collections::HashMap<u32, TrackedHttpResource>,
+  resources: std::collections::HashMap<u32, TrackedHttpResource>,
   buffered_response: Option<Result<CapturedOutgoingResponse, ErrorCode>>,
   peak_tracked: usize,
   streaming_response: bool,
@@ -240,21 +240,6 @@ impl WasiHttpTaskTracker {
   fn is_streaming_response(&self) -> bool {
     self.streaming_response
   }
-  #[inline]
-  fn remove_by_rep(list: &mut Vec<(u32, TrackedHttpResource)>, rep: u32) {
-    if let Some(pos) = list.iter().rposition(|(r, _)| *r == rep) {
-      list.swap_remove(pos);
-    }
-  }
-
-  #[inline]
-  fn upsert_by_rep(list: &mut Vec<(u32, TrackedHttpResource)>, rep: u32, val: TrackedHttpResource) {
-    if let Some((_, existing)) = list.iter_mut().rev().find(|(r, _)| *r == rep) {
-      *existing = val;
-    } else {
-      list.push((rep, val));
-    }
-  }
 
   #[inline]
   fn record_peak(&mut self) {
@@ -276,42 +261,42 @@ impl WasiHttpTaskTracker {
     let res = table.push(val)?;
     let rep = res.rep();
     if !self.child_pollables.is_empty() {
-      Self::remove_by_rep(&mut self.child_pollables, rep);
+      self.child_pollables.remove(&rep);
     }
-    Self::upsert_by_rep(&mut self.resources, rep, TrackedHttpResource::Typed(rep, delete_typed_resource::<T>, collect_child_pollables::<T>));
+    self.resources.insert(rep, TrackedHttpResource::Typed(rep, delete_typed_resource::<T>, collect_child_pollables::<T>));
     self.record_peak();
     Ok(res)
   }
 
   fn track_input_stream(&mut self, rep: u32, token: &Arc<()>) {
     if !self.child_pollables.is_empty() {
-      Self::remove_by_rep(&mut self.child_pollables, rep);
+      self.child_pollables.remove(&rep);
     }
-    Self::upsert_by_rep(&mut self.resources, rep, TrackedHttpResource::InputStream(rep, Arc::downgrade(token)));
+    self.resources.insert(rep, TrackedHttpResource::InputStream(rep, Arc::downgrade(token)));
     self.record_peak();
   }
 
   fn track_output_stream(&mut self, rep: u32, token: &Arc<()>) {
     if !self.child_pollables.is_empty() {
-      Self::remove_by_rep(&mut self.child_pollables, rep);
+      self.child_pollables.remove(&rep);
     }
-    Self::upsert_by_rep(&mut self.resources, rep, TrackedHttpResource::OutputStream(rep, Arc::downgrade(token)));
+    self.resources.insert(rep, TrackedHttpResource::OutputStream(rep, Arc::downgrade(token)));
     self.record_peak();
   }
 
   fn track_child_pollable<P: Send + 'static>(&mut self, pollable_rep: u32, parent_rep: u32) {
     if !self.resources.is_empty() {
-      Self::remove_by_rep(&mut self.resources, pollable_rep);
+      self.resources.remove(&pollable_rep);
     }
-    Self::upsert_by_rep(&mut self.child_pollables, pollable_rep, TrackedHttpResource::ChildPollable { pollable_rep, parent_rep, has_exact_child: parent_has_exact_child::<P> });
+    self.child_pollables.insert(pollable_rep, TrackedHttpResource::ChildPollable { pollable_rep, parent_rep, has_exact_child: parent_has_exact_child::<P> });
     self.record_peak();
   }
 
   #[inline]
   fn untrack_resource(&mut self, rep: u32) {
-    Self::remove_by_rep(&mut self.resources, rep);
+    self.resources.remove(&rep);
     if !self.child_pollables.is_empty() {
-      Self::remove_by_rep(&mut self.child_pollables, rep);
+      self.child_pollables.remove(&rep);
     }
   }
 
@@ -334,11 +319,11 @@ impl WasiHttpTaskTracker {
     }
     self.abort_all();
     // Delete child pollables before parent resources, verifying exact child membership.
-    for (_, entry) in self.child_pollables.drain(..) {
+    for (_, entry) in self.child_pollables.drain() {
       let _ = entry.delete_from(table);
     }
     let mut deferred = Vec::new();
-    for (_, entry) in self.resources.drain(..) {
+    for (_, entry) in self.resources.drain() {
       if entry.delete_from(table) {
         deferred.push(entry);
       }

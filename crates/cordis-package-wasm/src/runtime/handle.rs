@@ -86,6 +86,8 @@ pub struct CompiledWasmPlugin {
   pub(super) digest: Blake3Hash,
   pub(super) signer_key_id: Option<Blake3Hash>,
   pub(super) verified_manifest_digest: Option<Blake3Hash>,
+  pub(super) verified_manifest_envelope: Option<Arc<crate::signature::WasmSignedEnvelope>>,
+  pub(super) trust_store_epoch: u64,
   pub(super) plugin_pre: Arc<PluginPre>,
 }
 
@@ -793,6 +795,39 @@ impl WasmPluginHandle {
     let bg_overflow = Arc::clone(&inbound_overflowed);
 
     tokio::spawn(async move {
+      struct StreamingInvocationGuard {
+        observer: Option<WasmPluginObserver>,
+        started: Option<Instant>,
+        recorded: bool,
+      }
+      impl StreamingInvocationGuard {
+        fn record(&mut self, live: &LivePluginInstance, initial_fuel: u64, err: Option<&WasmHostError>) {
+          if self.recorded {
+            return;
+          }
+          self.recorded = true;
+          if let (Some(obs), Some(started)) = (&self.observer, self.started) {
+            let rem = live.store.get_fuel().unwrap_or(initial_fuel);
+            obs.record_invocation(initial_fuel.saturating_sub(rem), u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+            if let Some(e) = err {
+              obs.record_error(e);
+            }
+          }
+        }
+        fn disarm(&mut self) {
+          self.recorded = true;
+        }
+      }
+      impl Drop for StreamingInvocationGuard {
+        fn drop(&mut self) {
+          if !self.recorded
+            && let (Some(obs), Some(started)) = (&self.observer, self.started)
+          {
+            obs.record_invocation(0, u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+          }
+        }
+      }
+      let mut inv_guard = StreamingInvocationGuard { observer: host.factory.spec.observer.clone(), started, recorded: false };
       let mut deadline = deadline;
       let mut dispose_rx = dispose_rx;
       let outcome = {
@@ -818,21 +853,26 @@ impl WasmPluginHandle {
         }
       };
       let Some(outcome) = outcome else {
+        inv_guard.record(&live, initial_fuel, None);
         drop(live);
         return;
       };
       let err_ctx = || WasmErrorContext::new(&*plugin_name, stage).with_event(label_str);
       match outcome {
         None => {
-          let _ = bg_done_tx.send(Err(WasmHostError::GuestError(format!("plugin \"{plugin_name}\" has been disposed")).with_context(err_ctx())));
+          let err = WasmHostError::GuestError(format!("plugin \"{plugin_name}\" has been disposed")).with_context(err_ctx());
+          inv_guard.record(&live, initial_fuel, Some(&err));
+          let _ = bg_done_tx.send(Err(err));
           drop(live);
         }
         Some(Err(dur)) => {
-          Self::record_timeout_invocation(&host, &live, started, initial_fuel);
-          let _ = bg_done_tx.send(Err(WasmHostError::CallTimedOut { timeout: dur }.with_context(err_ctx().with_trap(WasmTrapKind::CallTimedOut { timeout: dur }))));
+          let err = WasmHostError::CallTimedOut { timeout: dur }.with_context(err_ctx().with_trap(WasmTrapKind::CallTimedOut { timeout: dur }));
+          inv_guard.record(&live, initial_fuel, Some(&err));
+          let _ = bg_done_tx.send(Err(err));
           drop(live);
         }
         Some(Ok(Ok(()))) => {
+          inv_guard.disarm();
           Self::checkin_instance(&host, &plugin_name, live, permit, 0, started, initial_fuel, timeout, &mut deadline, &mut dispose_rx).await;
           let _ = bg_done_tx.send(Ok(()));
         }
@@ -843,6 +883,7 @@ impl WasmPluginHandle {
           } else {
             contextualize_wasmtime_error(&plugin_name, stage, Some(label_str), &host.factory.spec.limits, err, ex)
           };
+          inv_guard.record(&live, initial_fuel, Some(&mapped));
           let _ = bg_done_tx.send(Err(mapped));
           drop(live);
         }

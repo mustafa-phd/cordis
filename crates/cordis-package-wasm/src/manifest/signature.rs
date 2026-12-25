@@ -220,8 +220,22 @@ pub fn verify_wasm_envelope_with_digest(
   verify_wasm_envelope_with_digest_at(store, actual, env, expected_name, expected_manifest, current_unix_secs()?)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn verify_wasm_envelope_with_precomputed_digest(
+  store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>,
+) -> Result<VerifiedWasmArtifact, WasmHostError> {
+  verify_wasm_envelope_with_precomputed_digest_at(store, actual, env, expected_name, expected_manifest_name, expected_manifest_digest, current_unix_secs()?)
+}
+
 pub fn verify_wasm_envelope_with_digest_at(
   store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>, now_unix_secs: u64,
+) -> Result<VerifiedWasmArtifact, WasmHostError> {
+  let expected_manifest_digest = expected_manifest.map(manifest_canonical_digest);
+  verify_wasm_envelope_with_precomputed_digest_at(store, actual, env, expected_name, expected_manifest.map(|m| m.name.as_str()), expected_manifest_digest, now_unix_secs)
+}
+
+fn verify_wasm_envelope_with_precomputed_digest_at(
+  store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>, now_unix_secs: u64,
 ) -> Result<VerifiedWasmArtifact, WasmHostError> {
   if env.version != WASM_SIGNATURE_ENVELOPE_VERSION {
     return Err(sig_err(format!("unsupported signature envelope version {} (expected {WASM_SIGNATURE_ENVELOPE_VERSION})", env.version)));
@@ -256,19 +270,18 @@ pub fn verify_wasm_envelope_with_digest_at(
   {
     return Err(WasmHostError::PluginNameMismatch { expected: exp.to_owned(), actual: env.body.plugin_name.clone() });
   }
-  match (env.body.manifest_digest, expected_manifest) {
-    (Some(expected_md), Some(manifest)) => {
-      let actual_md = manifest_canonical_digest(manifest);
+  match (env.body.manifest_digest, expected_manifest_digest) {
+    (Some(expected_md), Some(actual_md)) => {
       if expected_md != actual_md {
         return Err(WasmHostError::IntegrityMismatch {
-          plugin_name: expected_name.unwrap_or(&manifest.name).to_owned(),
+          plugin_name: expected_name.or(expected_manifest_name).unwrap_or("<unknown>").to_owned(),
           reason: "signature envelope manifest_digest does not match canonical manifest".into(),
         });
       }
     }
-    (None, Some(manifest)) => {
+    (None, Some(_)) => {
       return Err(WasmHostError::IntegrityMismatch {
-        plugin_name: expected_name.unwrap_or(&manifest.name).to_owned(),
+        plugin_name: expected_name.or(expected_manifest_name).unwrap_or("<unknown>").to_owned(),
         reason: "signature envelope manifest_digest does not match canonical manifest".into(),
       });
     }

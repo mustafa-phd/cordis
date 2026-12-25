@@ -180,82 +180,111 @@ fn wasi_http_into_response_handler_trait_and_declarative_macros() {
 
 #[test]
 fn wasi_http_outgoing_native_validation_and_options() {
-  // Without wasm32+wasi-http, send returns Unsupported
+  use cordis_package_sdk::wasi_http::{send_streaming, send_streaming_with_options, start_streaming_request};
+
+  // Without wasm32+wasi-http, send and streaming send return Unsupported
   let err = send(&Request::get("/no-handler")).unwrap_err();
   assert!(matches!(err, HttpError::Unsupported(_)));
+  assert!(matches!(send_streaming(&Request::get("/no-handler")), Err(HttpError::Unsupported(_))));
+  assert!(matches!(start_streaming_request(&Request::post("/upload"), None), Err(HttpError::Unsupported(_))));
 
   // Invalid headers are rejected before invoking transport
-  let bad_hdr = send(&Request::get("/bad").header("bad\r\nheader", "val")).unwrap_err();
-  assert!(matches!(bad_hdr, HttpError::InvalidHeader(_)));
+  let bad_req = Request::get("/bad").header("bad\r\nheader", "val");
+  assert!(matches!(send(&bad_req), Err(HttpError::InvalidHeader(_))));
+  assert!(matches!(send_streaming(&bad_req), Err(HttpError::InvalidHeader(_))));
+  assert!(matches!(start_streaming_request(&bad_req, None), Err(HttpError::InvalidHeader(_))));
 
   // Timeout options convert ms -> ns accurately
   let opts = RequestOptions::new().connect_timeout_ms(500).first_byte_timeout_ms(1000).between_bytes_timeout_ms(250);
   assert_eq!(opts.connect_timeout_ns, Some(500_000_000));
   assert_eq!(opts.first_byte_timeout_ns, Some(1_000_000_000));
   assert_eq!(opts.between_bytes_timeout_ns, Some(250_000_000));
-  assert!(matches!(send_with_options(&Request::get("/upstream"), Some(&opts), DEFAULT_MAX_HTTP_BODY_BYTES).unwrap_err(), HttpError::Unsupported(_)));
+  assert!(matches!(send_with_options(&Request::get("/upstream"), Some(&opts), DEFAULT_MAX_HTTP_BODY_BYTES), Err(HttpError::Unsupported(_))));
+  assert!(matches!(send_streaming_with_options(&Request::get("/upstream"), Some(&opts)), Err(HttpError::Unsupported(_))));
 }
 
 #[test]
-fn wasi_http_streaming_request_and_response_incremental_chunks() {
+fn wasi_http_router_params_wildcards_method_dispatch_404_and_405() {
   use cordis_package_sdk::streaming_http_handler;
-  use cordis_package_sdk::wasi_http::{IncomingBodyStream, ResponseWriter, StreamingHttpHandler, StreamingRequest, dispatch_streaming_chunks, dispatch_streaming_handler};
+  use cordis_package_sdk::wasi_http::{ResponseWriter, RouteParams, Router, StreamingRequest, StreamingRouter};
 
-  // IncomingBodyStream splits oversized chunks and reads incrementally
-  let mut stream = IncomingBodyStream::from_chunks([b"hello ".to_vec(), b"streaming ".to_vec(), b"world!".to_vec()]);
-  assert_eq!(stream.next_chunk(4).expect("chunk 1"), Some(b"hell".to_vec()));
-  assert_eq!(stream.next_chunk(4).expect("chunk 2"), Some(b"o ".to_vec()));
-  assert_eq!(stream.read_to_end(64).expect("rest"), b"streaming world!");
-  assert_eq!(stream.next_chunk(8).expect("eof"), None);
+  let mut router = Router::new();
+  router
+    .get("/", |_req, _params| Response::text("root"))
+    .get("/users/me", |_req, _params| Response::text("static-me"))
+    .get("/users/:id", |_req, params| {
+      let id: u64 = params.parse("id").unwrap_or(0);
+      Response::text(format!("user:{id}"))
+    })
+    .delete("/users/{id}", |_req, params| Response::text(format!("delete:{}", params.get("id").unwrap_or(""))))
+    .get("/users/:id/posts/{post_id}", |_req, params| Response::text(format!("u={} p={}", params.get("id").unwrap_or(""), params.get("post_id").unwrap_or(""))))
+    .get("/files/*path", |_req, params| Response::text(format!("file:{}", params.get("path").unwrap_or(""))))
+    .get("/assets/{*rest}", |_req, params| Response::text(format!("asset:{}", params.get("rest").unwrap_or(""))))
+    .any("/health", |req, _params| Response::text(format!("ok:{}", req.method())))
+    .get("/api/:ver/static", |_req, params| Response::text(format!("ver:{}", params.get("ver").unwrap_or(""))))
+    .get("/api/*fallback", |_req, params| Response::text(format!("fb:{}", params.get("fallback").unwrap_or(""))));
 
-  // read_to_end enforces max_bytes
-  let mut big_stream = IncomingBodyStream::from_bytes_chunked(&[b'x'; 20], 7);
-  let err = big_stream.read_to_end(10).unwrap_err();
-  assert_eq!(err, HttpError::BodyTooLarge { size: 14, limit: 10 });
+  // Static root & static priority over param
+  assert_eq!(router.handle(Request::get("/")).body_text().unwrap(), "root");
+  assert_eq!(router.handle(Request::get("/users/me")).body_text().unwrap(), "static-me");
 
-  // StreamingHttpHandler reads incoming chunks and emits SSE/chunked response incrementally
-  streaming_http_handler!(EchoUpperStream, |mut req: StreamingRequest, res: ResponseWriter| {
-    let mut writer = res.start(200, vec![(String::from("content-type"), String::from("text/event-stream")), (String::from("x-path"), String::from(req.path()))])?;
-    while let Some(chunk) = req.body.next_chunk(5)? {
-      let upper = String::from_utf8_lossy(&chunk).to_ascii_uppercase();
-      writer.write_str(&format!("data: {upper}\n\n"))?;
-    }
-    writer.finish()
+  // Named params (:id and {id}) + query stripping + typed parse
+  assert_eq!(router.handle(Request::get("/users/42?expand=true")).body_text().unwrap(), "user:42");
+  assert_eq!(router.handle(Request::delete("/users/99")).body_text().unwrap(), "delete:99");
+  assert_eq!(router.handle(Request::get("/users/7/posts/abc")).body_text().unwrap(), "u=7 p=abc");
+
+  // Wildcard capture (*path and {*rest})
+  assert_eq!(router.handle(Request::get("/files/a/b/c.txt")).body_text().unwrap(), "file:a/b/c.txt");
+  assert_eq!(router.handle(Request::get("/assets/js/app.min.js")).body_text().unwrap(), "asset:js/app.min.js");
+
+  // Backtracking from param branch to wildcard fallback
+  assert_eq!(router.handle(Request::get("/api/v1/static")).body_text().unwrap(), "ver:v1");
+  assert_eq!(router.handle(Request::get("/api/v1/other/path")).body_text().unwrap(), "fb:v1/other/path");
+
+  // Wildcard method (any)
+  assert_eq!(router.handle(Request::post("/health")).body_text().unwrap(), "ok:POST");
+  assert_eq!(router.handle(Request::get("/health")).body_text().unwrap(), "ok:GET");
+
+  // Automatic 405 Method Not Allowed with sorted Allow header
+  let not_allowed = router.handle(Request::post("/users/42"));
+  assert_eq!(not_allowed.status_code(), 405);
+  assert_eq!(not_allowed.header_value("allow"), Some("DELETE, GET"));
+
+  // Automatic 404 Not Found
+  let not_found = router.handle(Request::get("/does/not/exist"));
+  assert_eq!(not_found.status_code(), 404);
+
+  // RouteParams empty helper
+  let empty = RouteParams::new();
+  assert!(empty.is_empty());
+  assert_eq!(empty.len(), 0);
+  assert_eq!(empty.get("id"), None);
+
+  // StreamingRouter & streaming_http_handler! macro compile cleanly on native
+  streaming_http_handler!(EchoStream, |req: StreamingRequest, res: ResponseWriter| {
+    let mut sr = StreamingRouter::new();
+    sr.get("/stream/:id", |_req, params, writer| writer.send(Response::text(format!("id={}", params.get("id").unwrap_or("")))));
+    sr.handle(req, res)
   });
+  let _ = core::any::type_name::<EchoStream>();
+}
 
-  let req = StreamingRequest::new(Method::Post, "/events?room=1", IncomingBodyStream::from_chunks([b"first".to_vec(), b"second".to_vec()])).header("x-req", "ok");
-  assert_eq!(req.query_param("room"), Some("1"));
-  assert_eq!(req.header_value("x-req"), Some("ok"));
+#[test]
+fn wire_encode_into_bounded_reuses_caller_buffer() {
+  use cordis_package_sdk::codec::{DEFAULT_MAX_WIRE_PAYLOAD_BYTES, decode, encode_into_bounded};
 
-  let (status, headers, chunks) = dispatch_streaming_chunks::<EchoUpperStream>(req).expect("streaming dispatch");
-  assert_eq!(status, 200);
-  assert_eq!(headers.iter().find(|(k, _)| k == "x-path").map(|(_, v)| v.as_str()), Some("/events"));
-  assert_eq!(chunks, vec![b"data: FIRST\n\n".to_vec(), b"data: SECON\n\n".to_vec(), b"data: D\n\n".to_vec()]);
+  let mut buf = Vec::with_capacity(256);
+  let initial_ptr = buf.as_ptr();
+  let initial_cap = buf.capacity();
 
-  // Buffered convenience dispatch over a StreamingHttpHandler
-  let resp = dispatch_streaming_handler::<EchoUpperStream>(Request::post("/sse").body("abc")).expect("dispatch_streaming_handler");
-  assert_eq!(resp.status_code(), 200);
-  assert_eq!(resp.body_text().expect("utf8"), "data: ABC\n\n");
-
-  // ResponseWriter validates status and headers and supports buffered send()
-  struct BadStatusHandler;
-  impl StreamingHttpHandler for BadStatusHandler {
-    fn handle(_req: StreamingRequest, res: ResponseWriter) -> Result<(), HttpError> {
-      let _ = res.start(99, Vec::new())?;
-      Ok(())
-    }
+  for i in 0..16u64 {
+    let item = ItemDto { id: i, label: format!("item-{i}") };
+    encode_into_bounded(&item, &mut buf, DEFAULT_MAX_WIRE_PAYLOAD_BYTES).expect("encode_into_bounded");
+    assert_eq!(buf.as_ptr(), initial_ptr, "caller buffer should be reused without reallocating");
+    assert_eq!(buf.capacity(), initial_cap);
+    let decoded: ItemDto = decode(&buf).expect("decode");
+    assert_eq!(decoded, item);
   }
-  assert_eq!(dispatch_streaming_handler::<BadStatusHandler>(Request::get("/")).unwrap_err(), HttpError::InvalidStatus(99));
-
-  struct BufferedSendHandler;
-  impl StreamingHttpHandler for BufferedSendHandler {
-    fn handle(_req: StreamingRequest, res: ResponseWriter) -> Result<(), HttpError> {
-      res.send(Response::text("buffered-via-writer").status(201))
-    }
-  }
-  let buffered = dispatch_streaming_handler::<BufferedSendHandler>(Request::get("/")).expect("buffered send");
-  assert_eq!(buffered.status_code(), 201);
-  assert_eq!(buffered.body_text().expect("utf8"), "buffered-via-writer");
 }
 
 #[test]

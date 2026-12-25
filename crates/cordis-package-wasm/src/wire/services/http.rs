@@ -7,7 +7,13 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub use cordis_integrity::{is_valid_http_field_value, is_valid_http_field_value_bytes, is_valid_http_header_value, is_valid_http_token, validate_http_headers};
 
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "wasi-http", feature = "bridge-http")))]
+pub const MAX_HTTP_HEADERS: usize = 256;
+pub const MAX_HTTP_HEADER_NAME_BYTES: usize = 256;
+pub const MAX_HTTP_HEADER_VALUE_BYTES: usize = 8 * 1024;
+pub const MAX_HTTP_TOTAL_HEADER_BYTES: usize = 64 * 1024;
+pub const MAX_HTTP_METHOD_BYTES: usize = 64;
+
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "wasi-http", feature = "bridge-http", feature = "bridge-server")))]
 #[inline]
 pub(crate) fn is_forbidden_http_header(name: &str) -> bool {
   match name.len() {
@@ -15,12 +21,58 @@ pub(crate) fn is_forbidden_http_header(name: &str) -> bool {
     4 => name.eq_ignore_ascii_case("host"),
     7 => name.eq_ignore_ascii_case("upgrade") || name.eq_ignore_ascii_case("trailer"),
     10 => name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("keep-alive"),
+    14 => name.eq_ignore_ascii_case("content-length"),
     16 => name.eq_ignore_ascii_case("proxy-connection"),
     17 => name.eq_ignore_ascii_case("transfer-encoding"),
     18 => name.eq_ignore_ascii_case("proxy-authenticate"),
     19 => name.eq_ignore_ascii_case("proxy-authorization"),
     _ => false,
   }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "bridge-server"))]
+pub(crate) fn validate_http_status(status: u16) -> Result<u16, String> {
+  if !(100..=599).contains(&status) {
+    return Err(alloc::format!("invalid HTTP status code {status} (expected 100..=599)"));
+  }
+  Ok(status)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "bridge-http"))]
+pub(crate) fn validate_outbound_http_method(method: &str) -> Result<&str, String> {
+  if method.is_empty() || method.len() > MAX_HTTP_METHOD_BYTES || !is_valid_http_token(method) {
+    return Err(alloc::format!("invalid HTTP method {method:?}"));
+  }
+  if method.eq_ignore_ascii_case("CONNECT") || method.eq_ignore_ascii_case("TRACE") {
+    return Err(alloc::format!("forbidden outbound HTTP method {method:?}"));
+  }
+  Ok(method)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "bridge-http", feature = "bridge-server")))]
+pub(crate) fn validate_http_headers_bounded<'a>(headers: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Result<(), String> {
+  let mut count = 0usize;
+  let mut total_bytes = 0usize;
+  for (name, value) in headers {
+    count += 1;
+    if count > MAX_HTTP_HEADERS {
+      return Err(alloc::format!("HTTP header count exceeds limit ({MAX_HTTP_HEADERS})"));
+    }
+    if name.len() > MAX_HTTP_HEADER_NAME_BYTES || !is_valid_http_token(name) {
+      return Err(alloc::format!("invalid HTTP header name {name:?}"));
+    }
+    if value.len() > MAX_HTTP_HEADER_VALUE_BYTES || !is_valid_http_field_value_bytes(value) {
+      return Err(alloc::format!("invalid HTTP header value for {name:?}"));
+    }
+    if is_forbidden_http_header(name) {
+      return Err(alloc::format!("forbidden HTTP header {name:?}"));
+    }
+    total_bytes = total_bytes.saturating_add(name.len()).saturating_add(value.len());
+    if total_bytes > MAX_HTTP_TOTAL_HEADER_BYTES {
+      return Err(alloc::format!("HTTP headers total size exceeds limit ({MAX_HTTP_TOTAL_HEADER_BYTES} bytes)"));
+    }
+  }
+  Ok(())
 }
 
 pub fn push_http_header(headers: &mut Vec<(String, String)>, name: impl Into<String>, value: impl Into<String>) {

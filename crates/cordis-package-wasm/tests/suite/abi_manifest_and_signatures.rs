@@ -1235,3 +1235,117 @@ async fn manifest_bound_signature_fails_closed_when_manifest_missing() {
   let compiled = loader.compile(WasmSource::File(wasm_path), CompileOptions { manifest: Some(manifest), ..Default::default() }).await.unwrap().unwrap();
   assert_eq!(compiled.name(), "bound-plugin");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn per_plugin_ceiling_spoofing_signed_rename_trust_store_rotation_and_wasi_none() {
+  use std::collections::HashMap;
+
+  let wasm = build_plugin(91);
+  let kp_old = MlDsa65Keypair::from_seed(&[0x51u8; ML_DSA_65_SEED_LEN]);
+  let kp_new = MlDsa65Keypair::from_seed(&[0x52u8; ML_DSA_65_SEED_LEN]);
+
+  // 1. One-step load_bytes unsigned manifest name spoofing must NOT escalate to another plugin's PerPlugin ceiling.
+  let mut ceilings = HashMap::new();
+  ceilings.insert("privileged".to_owned(), WasmCapabilitySet::deny_all().with_allowed_inject(["secret_svc"]));
+  ceilings.insert("restricted".to_owned(), WasmCapabilitySet::deny_all().with_allowed_inject(["safe_svc"]));
+  let policy = WasmCapabilityCeilingPolicy::PerPlugin { ceilings: Arc::new(ceilings), default: WasmCapabilitySet::deny_all() };
+
+  let unsigned_loader = default_loader().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_capability_ceiling(policy.clone());
+  let spoof_manifest = WasmPluginManifest::new("privileged").with_inject(["secret_svc"]);
+  let spoof_comp = unsigned_loader.load_bytes("untrusted", wasm.clone(), ComponentOptions::new().with_manifest(spoof_manifest)).await.expect("load unsigned");
+  assert!(!spoof_comp.inject_deps().contains("secret_svc"), "unsigned manifest must not inherit privileged PerPlugin ceiling");
+
+  // 2. Strict two-step signed rename must clamp capabilities to the verified renamed plugin's PerPlugin ceiling,
+  //    NOT the original source name's higher ceiling.
+  let strict_loader = default_loader().with_trust_store(TrustStore::new().with_key(kp_old.public_key().clone())).with_trust_policy(WasmTrustPolicy::Strict).with_capability_ceiling(policy.clone());
+  let mut rename_manifest = WasmPluginManifest::new("restricted").with_inject(["secret_svc", "safe_svc"]);
+  let rename_env = sign_wasm_artifact(kp_old.secret_key(), &wasm, Some("restricted".into()), Some(&rename_manifest)).unwrap();
+  rename_manifest.signature = Some(rename_env);
+  let compiled_renamed = compile_bytes(&strict_loader, "privileged", wasm.clone(), opts_manifest(rename_manifest.clone())).await.expect("compile signed rename");
+  assert_eq!(compiled_renamed.name(), "restricted");
+  let renamed_comp = strict_loader.into_component(compiled_renamed.clone(), ComponentOptions::new().with_manifest(rename_manifest.clone())).expect("into_component signed rename");
+  assert!(renamed_comp.inject_deps().contains("safe_svc"), "renamed plugin should receive its own PerPlugin ceiling");
+  assert!(!renamed_comp.inject_deps().contains("secret_svc"), "renamed plugin must not inherit source plugin's privileged ceiling");
+
+  // 3. Whitespace-trimmed name consistency & invalid inline signature fallback in resolve_manifest_inject.
+  let padded_manifest = WasmPluginManifest::new("  privileged  ").with_inject(["secret_svc"]);
+  assert!(strict_loader.resolve_manifest_inject(&padded_manifest).contains("secret_svc"));
+  let bad_sig_env = sign_wasm_artifact(kp_new.secret_key(), &wasm, Some("privileged".into()), Some(&padded_manifest)).unwrap();
+  let bad_sig_manifest = padded_manifest.with_signature(bad_sig_env);
+  assert!(!strict_loader.resolve_manifest_inject(&bad_sig_manifest).contains("secret_svc"), "invalid inline signature must fall back to default ceiling");
+
+  // 4. Atomic trust store rotation via replace_trust_store invalidates compiled proof from previous epoch.
+  strict_loader.replace_trust_store(TrustStore::new().with_key(kp_new.public_key().clone()));
+  let rotated_err = strict_loader.into_component(compiled_renamed, ComponentOptions::new().with_manifest(rename_manifest)).err().expect("old key must be rejected");
+  assert!(matches!(rotated_err, WasmHostError::UntrustedKey { .. }), "old key proof must be invalidated after replace_trust_store: {rotated_err:?}");
+
+  // New key is immediately accepted by the same loader without rebuilding it.
+  let mut new_manifest = WasmPluginManifest::new("restricted").with_inject(["safe_svc"]);
+  new_manifest.signature = Some(sign_wasm_artifact(kp_new.secret_key(), &wasm, Some("restricted".into()), Some(&new_manifest)).unwrap());
+  let new_comp = strict_loader.load_bytes("restricted", wasm.clone(), ComponentOptions::new().with_manifest(new_manifest)).await.expect("new key accepted after rotation");
+  assert!(new_comp.inject_deps().contains("safe_svc"));
+
+  // 5. Manifest-less load (`manifest: None`) with configured preopened_dirs clamps cleanly.
+  let tmp = TempDir::new("wasi-none-preopen");
+  let preopen_policy = WasmWasiPolicy::default().with_read_only_dir(tmp.path().to_string_lossy().into_owned(), "/data");
+  let wasi_loader = default_loader().with_wasi_policy(preopen_policy);
+  let _no_manifest_comp = wasi_loader.load_bytes("no-manifest", wasm, ComponentOptions::new()).await.expect("wasi: None with preopened_dir");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn decl_wasm_manifest_schema_matches_runtime_signed_manifest_and_rejects_legacy_fields() {
+  use cordis_package_wasm::{WasmManifestLimits, decl_wasm_manifest_schema};
+
+  let wasm = build_plugin(92);
+  let kp = MlDsa65Keypair::from_seed(&[0x63u8; ML_DSA_65_SEED_LEN]);
+  let mut manifest = WasmPluginManifest::new("schema-rt-plugin").with_inject(["logger"]).with_allowed_events(["evt.ok"]);
+  manifest.limits = Some(WasmManifestLimits {
+    max_memory_bytes: Some(16 * 1024 * 1024),
+    max_invocations_per_instance: Some(100),
+    max_idle_memory_bytes: Some(8 * 1024 * 1024),
+    idle_ttl_ms: Some(30_000),
+    ..Default::default()
+  });
+  manifest.wasi = Some(WasmWasiPolicy::default().with_read_only_dir("/tmp", "/mnt"));
+  manifest.signature = Some(sign_wasm_artifact(kp.secret_key(), &wasm, Some("schema-rt-plugin".into()), Some(&manifest)).unwrap());
+
+  fn json_to_config_value(v: serde_json::Value) -> cordis_spec::ConfigValue {
+    match v {
+      serde_json::Value::Null => cordis_spec::ConfigValue::Null,
+      serde_json::Value::Bool(b) => cordis_spec::ConfigValue::Bool(b),
+      serde_json::Value::Number(n) => {
+        if let Some(i) = n.as_i64() {
+          cordis_spec::ConfigValue::Int(i)
+        } else if let Some(u) = n.as_u64() {
+          cordis_spec::ConfigValue::Int(i64::try_from(u).expect("u64 fits i64"))
+        } else {
+          cordis_spec::ConfigValue::Float(n.as_f64().unwrap_or(0.0))
+        }
+      }
+      serde_json::Value::String(s) => cordis_spec::ConfigValue::String(s),
+      serde_json::Value::Array(arr) => cordis_spec::ConfigValue::Array(arr.into_iter().map(json_to_config_value).collect()),
+      serde_json::Value::Object(map) => cordis_spec::ConfigValue::object(map.into_iter().map(|(k, val)| (k, json_to_config_value(val))).collect::<Vec<_>>()),
+    }
+  }
+
+  let schema = decl_wasm_manifest_schema();
+  let json_val = serde_json::to_value(&manifest).expect("serialize manifest to json");
+  let cfg_val = json_to_config_value(json_val);
+  schema.validate(&cfg_val).expect("runtime-valid signed manifest must pass decl_wasm_manifest_schema");
+
+  // Nonexistent limits.max_concurrent_instances must be rejected.
+  let bad_limits = json_to_config_value(serde_json::json!({
+    "name": "bad-limits",
+    "limits": { "max_concurrent_instances": 4 }
+  }));
+  assert!(schema.validate(&bad_limits).is_err(), "nonexistent max_concurrent_instances must be rejected");
+
+  // Legacy signature.algorithm field must be rejected.
+  let bad_sig = json_to_config_value(serde_json::json!({
+    "name": "bad-sig",
+    "signature": { "algorithm": "ml-dsa-65", "key_id": "abc", "signature": "def" }
+  }));
+  assert!(schema.validate(&bad_sig).is_err(), "legacy signature schema must be rejected");
+}
