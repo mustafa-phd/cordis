@@ -6,8 +6,11 @@ use url::Url;
 use crate::error::HttpError;
 
 pub fn mime_type_for_path(path: &str) -> &'static str {
-  let ext = path.rsplit('.').next().unwrap_or("");
-  if ext.len() > 5 || !ext.is_ascii() {
+  let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+  let Some((stem, ext)) = file.rsplit_once('.') else {
+    return "application/octet-stream";
+  };
+  if stem.is_empty() || ext.is_empty() || ext.len() > 5 || !ext.is_ascii() {
     return "application/octet-stream";
   }
   let mut buf = [0u8; 5];

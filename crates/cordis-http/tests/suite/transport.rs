@@ -3436,3 +3436,164 @@ http_test!(concurrent_warm_and_cold_connect_deadlines_are_isolated_per_request, 
   assert_eq!(server.accepted_conns(), 2, "only the initial warm connection and the single timed-out cold attempt should have been accepted");
   ctx.fiber().dispose().await.unwrap();
 });
+
+#[cfg(feature = "tls")]
+http_test!(concurrent_stalled_connect_deadlines_do_not_serialize_or_steal_across_requests, {
+  use std::time::Instant;
+
+  let first_accepted = Arc::new(Notify::new());
+  let first_acc_s = Arc::clone(&first_accepted);
+  let stalled_tls_a = spawn_raw_server(move |tcp| {
+    let first_acc = Arc::clone(&first_acc_s);
+    async move {
+      first_acc.notify_one();
+      let _hold = tcp;
+      std::future::pending::<()>().await;
+    }
+  })
+  .await;
+  let stalled_tls_b = spawn_accept_stall_server().await;
+  let fast_srv = spawn_keep_alive_server("fast-ok").await;
+
+  let (ctx, http) = single_worker_http(HttpConfig::default());
+  let stall_a_base = format!("https://127.0.0.1:{}", stalled_tls_a.port());
+  let stall_b_base = format!("https://127.0.0.1:{}", stalled_tls_b.port());
+
+  // 1. Start a long-deadline TLS connect that stalls in handshake on the single worker.
+  let long_url = format!("{stall_a_base}/long");
+  let short_b_url = format!("{stall_b_base}/short");
+  let queued_first_url = format!("{stall_b_base}/queued-first");
+  let queued_second_url = format!("{stall_b_base}/queued-second");
+  let cleanup_url = format!("{stall_b_base}/cleanup");
+  let long_ctrl = AbortController::new();
+  let long_fut = http.request(&long_url, req().connect_timeout(5_000).headers_timeout(10_000).signal(long_ctrl.signal()));
+  tokio::pin!(long_fut);
+  tokio::select! {
+    res = &mut long_fut => panic!("long stalled TLS connect completed unexpectedly: {res:?}"),
+    () = first_accepted.notified() => {}
+  }
+
+  // 2. While stall_a is stalled for 5s on the single worker, a concurrent request to fast_srv
+  //    must succeed immediately and a concurrent 60ms TLS connect to stall_b must fire in ~60ms
+  //    without serializing behind stall_a or stealing stall_a's 5s deadline.
+  let fast_fut = http.get(fast_srv.url_for("/fast")).connect_timeout(1_000).headers_timeout(5_000).send();
+  let short_start = Instant::now();
+  let short_fut = http.request(&short_b_url, req().connect_timeout(60).headers_timeout(5_000));
+  let (fast_res, short_res) = tokio::join!(timed(fast_fut, "cross-authority request must not serialize behind stalled connect"), timed(short_fut, "other-authority short connect_timeout must fire"));
+  assert_eq!(fast_res.unwrap().text().await.unwrap(), "fast-ok");
+  assert_timeout(&short_res.unwrap_err(), 60);
+  assert!(short_start.elapsed() < Duration::from_secs(2), "short connect_timeout was delayed: {:?}", short_start.elapsed());
+
+  // 3. Concurrent requests to the same stalled TLS authority (200ms + 60ms) each preserve their
+  //    own connect_timeout even when the second request queues behind the first in ntex's pool.
+  let q_start = Instant::now();
+  let q1 = http.request(&queued_first_url, req().connect_timeout(200).headers_timeout(5_000));
+  let q2 = http.request(&queued_second_url, req().connect_timeout(60).headers_timeout(5_000));
+  let (q1_res, q2_res) = tokio::join!(timed(q1, "first same-authority connect_timeout must fire"), timed(q2, "queued same-authority connect_timeout must fire"));
+  assert_timeout(&q1_res.unwrap_err(), 200);
+  assert_timeout(&q2_res.unwrap_err(), 60);
+  assert!(q_start.elapsed() < Duration::from_secs(2), "same-authority concurrent connect_timeouts took too long: {:?}", q_start.elapsed());
+
+  // 4. Cancel the long stalled connect and abort a 5s request on `/cleanup`;
+  //    a follow-up request to `/cleanup` must still enforce its own 50ms connect_timeout.
+  long_ctrl.abort_with_reason("cancel-long-stall");
+  assert_err_code(&timed(long_fut, "aborted stalled connect must exit promptly").await.unwrap_err(), HttpErrorCode::Aborted);
+
+  let cancel_ctrl = AbortController::new();
+  let cancelled_fut = http.request(&cleanup_url, req().connect_timeout(5_000).headers_timeout(10_000).signal(cancel_ctrl.signal()));
+  cancel_ctrl.abort_with_reason("cancel-cleanup-probe");
+  assert_err_code(&cancelled_fut.await.unwrap_err(), HttpErrorCode::Aborted);
+
+  let after_start = Instant::now();
+  let after_err = timed(http.request(&cleanup_url, req().connect_timeout(50).headers_timeout(5_000)), "post-cancel connect_timeout must fire").await.unwrap_err();
+  assert_timeout(&after_err, 50);
+  assert!(after_start.elapsed() < Duration::from_secs(2), "post-cancel connect_timeout took too long: {:?}", after_start.elapsed());
+  ctx.fiber().dispose().await.unwrap();
+});
+
+http_test!(expired_authority_pin_refreshes_on_ip_rotation_and_resumes_shared_pooling, {
+  let (srv_a, srv_b) = (spawn_keep_alive_server("from-a").await, spawn_keep_alive_server("from-b").await);
+  let stalling_srv = spawn_stalling_server(Vec::new(), None).await;
+  let (ctx_canary, http_canary) = single_worker_http(HttpConfig::default());
+  let (ctx, http) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).pool_limit(1).pin_ttl(Duration::from_secs(1)));
+
+  let rotate_url = "http://rotate-pin.cordis.test:8080/probe";
+  let anchor_url = "http://anchor-pin.cordis.test:8080/probe";
+
+  // 1. Establish shared SSRF keep-alive sockets for both authorities pinned to srv_a.
+  assert_eq!(http.get(rotate_url).block_private_ips(true).allow_loopback(true).pinned_addrs(vec![srv_a.addr()]).send().await.unwrap().text().await.unwrap(), "from-a");
+  assert_eq!(http.get(anchor_url).block_private_ips(true).allow_loopback(true).pinned_addrs(vec![srv_a.addr()]).send().await.unwrap().text().await.unwrap(), "from-a");
+  assert_eq!((srv_a.accepted_conns(), srv_b.accepted_conns()), (2, 0));
+
+  // 2. Before pin_ttl expires, rotating rotate_url to srv_b must still isolate (evicting the 1-slot shared client).
+  assert_eq!(http.get(rotate_url).block_private_ips(true).allow_loopback(true).pinned_addrs(vec![srv_b.addr()]).send().await.unwrap().text().await.unwrap(), "from-b");
+  assert_eq!((srv_a.accepted_conns(), srv_b.accepted_conns()), (2, 1));
+
+  // 3. Re-warm anchor_url on the shared client, then let rotate_url's 1s pin expire via a real canary headers_timeout.
+  assert_eq!(http.get(anchor_url).block_private_ips(true).allow_loopback(true).pinned_addrs(vec![srv_a.addr()]).send().await.unwrap().text().await.unwrap(), "from-a");
+  assert_eq!(srv_a.accepted_conns(), 3);
+  let canary_err = timed(http_canary.get(stalling_srv.url_for("/wait-ttl")).headers_timeout(1_100).send(), "ttl canary timeout must fire").await.unwrap_err();
+  assert_timeout(&canary_err, 1_100);
+
+  // 4. Refresh anchor_url on the shared client, then rotate rotate_url to srv_b after its pin expired.
+  //    rotate_url must refresh its expired pin in place and use the shared client instead of isolating and evicting anchor_url.
+  assert_eq!(http.get(anchor_url).block_private_ips(true).allow_loopback(true).pinned_addrs(vec![srv_a.addr()]).send().await.unwrap().text().await.unwrap(), "from-a");
+  let anchor_conns_before = srv_a.accepted_conns();
+  assert_eq!(http.get(rotate_url).block_private_ips(true).allow_loopback(true).pinned_addrs(vec![srv_b.addr()]).send().await.unwrap().text().await.unwrap(), "from-b");
+  assert_eq!(srv_b.accepted_conns(), 2);
+  assert_eq!(http.get(anchor_url).block_private_ips(true).allow_loopback(true).pinned_addrs(vec![srv_a.addr()]).send().await.unwrap().text().await.unwrap(), "from-a");
+  assert_eq!(srv_a.accepted_conns(), anchor_conns_before, "refreshed expired pin must use shared pool and not evict anchor_url");
+  assert_eq!(http.get(rotate_url).block_private_ips(true).allow_loopback(true).pinned_addrs(vec![srv_b.addr()]).send().await.unwrap().text().await.unwrap(), "from-b");
+  assert_eq!(srv_b.accepted_conns(), 2, "rotated authority must reuse its refreshed shared keep-alive socket");
+  ctx.fiber().dispose().await.unwrap();
+  ctx_canary.fiber().dispose().await.unwrap();
+});
+
+http_test!(refreshed_hot_authority_at_cap_does_not_block_eviction_of_expired_entries, {
+  let srv_a = spawn_keep_alive_server("hot-ok").await;
+  let stalling_srv = spawn_stalling_server(Vec::new(), None).await;
+  let (ctx_canary, http_canary) = single_worker_http(HttpConfig::default());
+  let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let closed_addr = closed_listener.local_addr().unwrap();
+  drop(closed_listener);
+
+  let (ctx, http) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).pool_limit(1).pin_ttl(Duration::from_secs(1)));
+  let hot_url = "http://hot-front.cordis.test:8080/probe";
+
+  // 1. Insert hot_url first so it starts at the front of the SSRF authority chain.
+  assert_eq!(http.get(hot_url).block_private_ips(true).allow_loopback(true).pinned_addrs(vec![srv_a.addr()]).send().await.unwrap().text().await.unwrap(), "hot-ok");
+  assert_eq!(srv_a.accepted_conns(), 1);
+
+  // 2. Fill the remaining 4095 authority slots up to AUTHORITY_TARGET_CAP (4096) using an immediately refused address.
+  let mut batch = Vec::with_capacity(64);
+  for i in 0..4095usize {
+    let url = format!("http://fill-{i}.cordis.test:8080/probe");
+    batch.push(http.get(url).block_private_ips(true).allow_loopback(true).pinned_addrs(vec![closed_addr]).send());
+    if batch.len() == 64 || i == 4094 {
+      let results = futures_util::future::join_all(std::mem::take(&mut batch)).await;
+      assert!(results.iter().all(Result::is_err), "refused fill probes should fail quickly");
+    }
+  }
+
+  // 3. Refresh hot_url so it moves to the back of the chain with a fresh 1s TTL,
+  //    then wait 1.1s via canary timeout so all fill-* entries are expired while refreshing
+  //    hot_url midway keeps it live and warms a fresh keep-alive socket on the 1-slot shared client.
+  let c1 = timed(http_canary.get(stalling_srv.url_for("/wait-half")).headers_timeout(500).send(), "first half canary must fire").await.unwrap_err();
+  assert_timeout(&c1, 500);
+  assert_eq!(http.get(hot_url).block_private_ips(true).allow_loopback(true).pinned_addrs(vec![srv_a.addr()]).send().await.unwrap().text().await.unwrap(), "hot-ok");
+
+  let c2 = timed(http_canary.get(stalling_srv.url_for("/wait-expire")).headers_timeout(650).send(), "second half canary must fire").await.unwrap_err();
+  assert_timeout(&c2, 650);
+  assert_eq!(http.get(hot_url).block_private_ips(true).allow_loopback(true).pinned_addrs(vec![srv_a.addr()]).send().await.unwrap().text().await.unwrap(), "hot-ok");
+  let conns_before = srv_a.accepted_conns();
+
+  // 4. A new authority at cap must evict an expired fill-* front and stay in the shared client
+  //    rather than isolating and evicting hot_url's 1-slot shared client.
+  let new_url = "http://after-cap.cordis.test:8080/probe";
+  assert_eq!(http.get(new_url).block_private_ips(true).allow_loopback(true).pinned_addrs(vec![srv_a.addr()]).send().await.unwrap().text().await.unwrap(), "hot-ok");
+  assert_eq!(srv_a.accepted_conns(), conns_before + 1);
+  assert_eq!(http.get(hot_url).block_private_ips(true).allow_loopback(true).pinned_addrs(vec![srv_a.addr()]).send().await.unwrap().text().await.unwrap(), "hot-ok");
+  assert_eq!(srv_a.accepted_conns(), conns_before + 1, "new authority must evict expired fill entry and share pool with hot_url");
+  ctx.fiber().dispose().await.unwrap();
+  ctx_canary.fiber().dispose().await.unwrap();
+});

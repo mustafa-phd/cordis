@@ -470,6 +470,11 @@ async fn headers_dates_freshness_mime_and_live_sanitization() {
     ("/bin/mod.wasm", "application/wasm"),
     ("/archive.tar.gz", "application/octet-stream"),
     ("/no_extension", "application/octet-stream"),
+    ("/html", "application/octet-stream"),
+    ("/dir.v1/svg", "application/octet-stream"),
+    ("/dir.html/", "application/octet-stream"),
+    ("/.html", "application/octet-stream"),
+    ("/.hidden.html", "text/html; charset=utf-8"),
     ("/emoji.🦀", "application/octet-stream"),
   ] {
     assert_eq!(cordis_server::static_files::mime_type_for_path(path), expected);
