@@ -3,7 +3,7 @@ use crate::events::*;
 #[cfg(feature = "compression")]
 use crate::http::compression::{apply_compression_headers, compress_bytes_inner, compress_stream_inner, select_compression};
 use crate::protocol::*;
-use crate::request::{MatchedParams, Request};
+use crate::request::{MatchedParams, Request, lowercase_method};
 use crate::response::{FinalizedBody, HttpResponseData, NativeBody, Response};
 use crate::router::RouteLookup;
 use crate::{Headers, NativeBytes};
@@ -14,7 +14,6 @@ use cordis_http::NativeBytesWriter;
 #[cfg(feature = "compression")]
 use futures_util::StreamExt;
 use futures_util::{FutureExt, future::BoxFuture};
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -61,19 +60,6 @@ impl_delegators! {
   fn req_timeout_err() -> ServerError => HttpError::new(408, Some("Request Timeout")).into();
   fn noop_next() -> RouteNext => { static NOOP: LazyLock<RouteNext> = LazyLock::new(|| Arc::new(|| Box::pin(async { Ok(None) }))); Arc::clone(&NOOP) };
   fn route_bailed(state: &ServerState, req: Request, route: &Arc<RouteDescriptor>) -> bool => state.ctx.bail::<ServerRouteCheckEvent, bool>(&ServerRouteCheckPayload { req, route: Arc::clone(route) }).ok() == Some(Some(true));
-  #[inline]
-  fn lowercase_method(m: &str) -> Cow<'static, str> => match m {
-    "GET" | "get" => Cow::Borrowed("get"),
-    "POST" | "post" => Cow::Borrowed("post"),
-    "PUT" | "put" => Cow::Borrowed("put"),
-    "DELETE" | "delete" => Cow::Borrowed("delete"),
-    "HEAD" | "head" => Cow::Borrowed("head"),
-    "OPTIONS" | "options" => Cow::Borrowed("options"),
-    "PATCH" | "patch" => Cow::Borrowed("patch"),
-    "CONNECT" | "connect" => Cow::Borrowed("connect"),
-    "TRACE" | "trace" => Cow::Borrowed("trace"),
-    _ => Cow::Owned(m.to_ascii_lowercase()),
-  };
 }
 
 pub(super) async fn execute_http_pipeline(state: Arc<ServerState>, req: Request, hbytes: usize) -> HttpResponseData {
@@ -157,6 +143,21 @@ pub(super) async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap:
 }
 
 #[cfg(feature = "compression")]
+async fn try_compress_bytes(comp: &CompressionConfig, ae: Option<&str>, data: &mut HttpResponseData, len: u64, to_bytes: impl FnOnce() -> Bytes) -> Option<Bytes> {
+  let e = select_compression(comp, data.status, ae, &data.headers, Some(len))?;
+  let c = compress_bytes_inner(e, to_bytes()).await.ok()?;
+  apply_compression_headers(&mut data.headers, e);
+  Some(c)
+}
+
+#[cfg(feature = "compression")]
+fn try_select_stream_compression(comp: &CompressionConfig, ae: Option<&str>, data: &mut HttpResponseData, len: Option<u64>) -> Option<CompressionEncoding> {
+  let e = select_compression(comp, data.status, ae, &data.headers, len)?;
+  apply_compression_headers(&mut data.headers, e);
+  Some(e)
+}
+
+#[cfg(feature = "compression")]
 async fn apply_response_compression(comp: &CompressionConfig, ae: Option<&str>, data: &mut HttpResponseData, native: &mut Option<NativeBody>) {
   if !comp.enabled || ae.is_none() {
     if native.is_none()
@@ -170,22 +171,17 @@ async fn apply_response_compression(comp: &CompressionConfig, ae: Option<&str>, 
   let hdr_cl = single_content_length(&data.headers);
   match native.take() {
     Some(NativeBody::Bytes(nb)) => {
-      if let Some(e) = select_compression(comp, data.status, ae, &data.headers, Some(nb.len() as u64))
-        && let Ok(c) = compress_bytes_inner(e, cordis_http::native_to_bytes(nb.clone())).await
-      {
-        apply_compression_headers(&mut data.headers, e);
-        *native = Some(NativeBody::Bytes(cordis_http::bytes_to_native(c)));
-      } else {
-        *native = Some(NativeBody::Bytes(nb));
-      }
+      let out = match try_compress_bytes(comp, ae, data, nb.len() as u64, || cordis_http::native_to_bytes(nb.clone())).await {
+        Some(c) => cordis_http::bytes_to_native(c),
+        None => nb,
+      };
+      *native = Some(NativeBody::Bytes(out));
       return;
     }
     Some(NativeBody::Stream(ns)) => {
-      *native = Some(NativeBody::Stream(if let Some(e) = select_compression(comp, data.status, ae, &data.headers, hdr_cl) {
-        apply_compression_headers(&mut data.headers, e);
-        Box::pin(compress_stream_inner(e, ns.map(|r| r.map(cordis_http::native_to_bytes))).map(|r| r.map(cordis_http::bytes_to_native)))
-      } else {
-        ns
+      *native = Some(NativeBody::Stream(match try_select_stream_compression(comp, ae, data, hdr_cl) {
+        Some(e) => Box::pin(compress_stream_inner(e, ns.map(|r| r.map(cordis_http::native_to_bytes))).map(|r| r.map(cordis_http::bytes_to_native))),
+        None => ns,
       }));
       return;
     }
@@ -193,23 +189,14 @@ async fn apply_response_compression(comp: &CompressionConfig, ae: Option<&str>, 
   }
   match std::mem::replace(&mut data.body, FinalizedBody::Empty) {
     FinalizedBody::Bytes(b) => {
-      if let Some(e) = select_compression(comp, data.status, ae, &data.headers, Some(b.len() as u64))
-        && let Ok(c) = compress_bytes_inner(e, b.clone()).await
-      {
-        apply_compression_headers(&mut data.headers, e);
-        data.body = FinalizedBody::Bytes(c);
-      } else {
-        data.body = FinalizedBody::Bytes(b);
-      }
+      data.body = FinalizedBody::Bytes(try_compress_bytes(comp, ae, data, b.len() as u64, || b.clone()).await.unwrap_or(b));
     }
     FinalizedBody::Stream { stream, content_length } => {
       let len = content_length.or(hdr_cl);
-      if let Some(e) = select_compression(comp, data.status, ae, &data.headers, len) {
-        apply_compression_headers(&mut data.headers, e);
-        data.body = FinalizedBody::Stream { stream: std::sync::Mutex::new(compress_stream_inner(e, into_inner(stream))), content_length: None };
-      } else {
-        data.body = FinalizedBody::Stream { stream, content_length: len };
-      }
+      data.body = match try_select_stream_compression(comp, ae, data, len) {
+        Some(e) => FinalizedBody::Stream { stream: std::sync::Mutex::new(compress_stream_inner(e, into_inner(stream))), content_length: None },
+        None => FinalizedBody::Stream { stream, content_length: len },
+      };
     }
     other => data.body = other,
   }
@@ -223,7 +210,6 @@ struct DeadlineState {
 }
 #[derive(Clone, Default)]
 struct RequestDeadline {
-  timeout_ms: u64,
   base: Option<tokio::time::Instant>,
   state: Option<Arc<DeadlineState>>,
 }
@@ -231,19 +217,16 @@ impl RequestDeadline {
   impl_delegators! {
     fn from_ms(ms: u64, pausable: bool) -> Self => if ms == 0 {
       Self::default()
-    } else if pausable {
-      Self { timeout_ms: ms, base: Some(tokio::time::Instant::now() + Duration::from_millis(ms)), state: Some(Arc::new(DeadlineState::default())) }
     } else {
-      Self { timeout_ms: ms, base: None, state: None }
+      Self { base: Some(tokio::time::Instant::now() + Duration::from_millis(ms)), state: pausable.then(|| Arc::new(DeadlineState::default())) }
     };
-    fn to_pausable(&self) -> Self => if self.timeout_ms > 0 && self.state.is_none() {
-      let base = self.base.or_else(|| Some(tokio::time::Instant::now() + Duration::from_millis(self.timeout_ms)));
-      Self { timeout_ms: self.timeout_ms, base, state: Some(Arc::new(DeadlineState::default())) }
+    fn to_pausable(&self) -> Self => if self.base.is_some() && self.state.is_none() {
+      Self { base: self.base, state: Some(Arc::new(DeadlineState::default())) }
     } else {
       self.clone()
     };
     fn effective(&self) -> Option<tokio::time::Instant> => {
-      let base = self.base.or_else(|| (self.timeout_ms > 0).then(|| tokio::time::Instant::now() + Duration::from_millis(self.timeout_ms)))?;
+      let base = self.base?;
       let extra = self.state.as_ref().map_or(0, |s| s.extra_ns.load(Ordering::Acquire));
       Some(if extra == 0 { base } else { base + Duration::from_nanos(extra) })
     };
@@ -251,17 +234,14 @@ impl RequestDeadline {
   }
 }
 
-async fn with_timeout<T>(ms: u64, fut: impl Future<Output = Res<T>>) -> Res<T> {
-  if ms == 0 {
-    return fut.await;
-  }
+async fn with_lazy_sleep<T>(fut: impl Future<Output = Res<T>>, make_sleep: impl Fn() -> tokio::time::Sleep) -> Res<T> {
   futures_util::pin_mut!(fut);
   let mut sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
   std::future::poll_fn(|cx| {
     if let std::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
       return std::task::Poll::Ready(res);
     }
-    let sl = sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
+    let sl = sleep.get_or_insert_with(|| Box::pin(make_sleep()));
     if sl.as_mut().poll(cx).is_ready() {
       return std::task::Poll::Ready(Err(req_timeout_err()));
     }
@@ -269,26 +249,19 @@ async fn with_timeout<T>(ms: u64, fut: impl Future<Output = Res<T>>) -> Res<T> {
   })
   .await
 }
+async fn with_timeout<T>(ms: u64, fut: impl Future<Output = Res<T>>) -> Res<T> {
+  if ms == 0 { fut.await } else { with_lazy_sleep(fut, || tokio::time::sleep(Duration::from_millis(ms))).await }
+}
 async fn with_deadline<T>(deadline: Option<tokio::time::Instant>, fut: impl Future<Output = Res<T>>) -> Res<T> {
-  let Some(dl) = deadline else { return fut.await };
-  futures_util::pin_mut!(fut);
-  let mut sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
-  std::future::poll_fn(|cx| {
-    if let std::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
-      return std::task::Poll::Ready(res);
-    }
-    let sl = sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(dl)));
-    if sl.as_mut().poll(cx).is_ready() {
-      return std::task::Poll::Ready(Err(req_timeout_err()));
-    }
-    std::task::Poll::Pending
-  })
-  .await
+  match deadline {
+    Some(dl) => with_lazy_sleep(fut, || tokio::time::sleep_until(dl)).await,
+    None => fut.await,
+  }
 }
 async fn with_route_timeout<T>(override_ms: Option<u64>, dl: &RequestDeadline, fut: impl Future<Output = Res<T>>) -> Res<T> {
   let Some(ms) = override_ms else {
-    if dl.state.is_none() && dl.base.is_none() {
-      return with_timeout(dl.timeout_ms, fut).await;
+    if dl.state.is_none() {
+      return with_deadline(dl.base, fut).await;
     }
     return if dl.is_paused() { fut.await } else { with_pausable_deadline(dl, fut).await };
   };

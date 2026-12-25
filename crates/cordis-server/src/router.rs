@@ -1,8 +1,7 @@
-use crate::fxhash::FxHashMap;
 use crate::request::{MatchedParams, ParamVal, ParamVals, RoutePath};
 use crate::{http, protocol};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 const M_GET: u16 = 1 << 0;
@@ -140,7 +139,7 @@ enum StatChildren<E> {
   #[default]
   Empty,
   Small(Vec<(Box<str>, DynamicRadixNode<E>)>),
-  Map(FxHashMap<Box<str>, DynamicRadixNode<E>>),
+  Map(HashMap<Box<str>, DynamicRadixNode<E>>),
 }
 impl<E: Clone> StatChildren<E> {
   #[inline]
@@ -171,7 +170,7 @@ impl<E: Clone> StatChildren<E> {
       && !v.iter().any(|(ek, _)| ek.as_ref() == k)
       && v.len() >= SMALL_STAT_CAP
     {
-      let mut map = FxHashMap::with_capacity_and_hasher(v.len() + 2, Default::default());
+      let mut map = HashMap::with_capacity(v.len() + 2);
       for (ek, node) in std::mem::take(v) {
         map.insert(ek, node);
       }
@@ -367,15 +366,15 @@ pub(crate) enum RouteLookup<'a, E> {
 }
 #[derive(Clone)]
 pub(crate) struct RouteTable<E> {
-  exact: FxHashMap<String, ExactPathEntry<E>>,
+  exact: HashMap<String, ExactPathEntry<E>>,
   dynamic_root: DynamicRadixNode<E>,
   dynamic_count: usize,
-  index: FxHashMap<u64, RouteLocation>,
+  index: HashMap<u64, RouteLocation>,
   descriptors: BTreeMap<u64, Arc<protocol::RouteDescriptor>>,
 }
 impl<E> Default for RouteTable<E> {
   fn default() -> Self {
-    Self { exact: FxHashMap::default(), dynamic_root: DynamicRadixNode::default(), dynamic_count: 0, index: FxHashMap::default(), descriptors: BTreeMap::new() }
+    Self { exact: HashMap::new(), dynamic_root: DynamicRadixNode::default(), dynamic_count: 0, index: HashMap::new(), descriptors: BTreeMap::new() }
   }
 }
 impl<E: Clone> RouteTable<E> {
@@ -519,8 +518,8 @@ impl<E: Clone> RouteTable<E> {
 
 #[derive(Clone, Default)]
 pub(crate) struct PrefixIndex {
-  by_prefix: FxHashMap<String, BTreeSet<u64>>,
-  entries: FxHashMap<u64, String>,
+  by_prefix: HashMap<String, BTreeSet<u64>>,
+  entries: HashMap<u64, String>,
 }
 impl PrefixIndex {
   pub(crate) fn insert(&mut self, id: u64, prefix: &str) {

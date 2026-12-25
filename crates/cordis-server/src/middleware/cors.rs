@@ -36,7 +36,7 @@ impl Default for CorsConfig {
 #[cfg(not(target_arch = "wasm32"))]
 struct CompiledCors {
   origin: OriginPolicy,
-  origin_set: Option<crate::fxhash::FxHashMap<String, ntex::http::header::HeaderValue>>,
+  origin_set: Option<std::collections::HashMap<String, ntex::http::header::HeaderValue>>,
   exact_origin_val: Option<ntex::http::header::HeaderValue>,
   methods_val: Option<ntex::http::header::HeaderValue>,
   allowed_headers_val: Option<ntex::http::header::HeaderValue>,
@@ -54,7 +54,7 @@ impl CompiledCors {
   }
   fn new(cfg: CorsConfig) -> Self {
     let origin_set = if let OriginPolicy::List(ref l) = cfg.origin {
-      let mut m = crate::fxhash::FxHashMap::with_capacity_and_hasher(l.len(), Default::default());
+      let mut m = std::collections::HashMap::with_capacity(l.len());
       for o in l {
         if let Some(hv) = Self::to_hv(o) {
           m.insert(o.clone(), hv);

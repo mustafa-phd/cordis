@@ -6,9 +6,28 @@ pub mod sse;
 
 use crate::Headers;
 
+#[inline]
+pub(crate) fn trim_http_ows(s: &str) -> &str {
+  let bytes = s.as_bytes();
+  let mut start = 0;
+  let mut end = bytes.len();
+  while start < end && matches!(bytes[start], b' ' | b'\t') {
+    start += 1;
+  }
+  while end > start && matches!(bytes[end - 1], b' ' | b'\t') {
+    end -= 1;
+  }
+  &s[start..end]
+}
+
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "static-files", feature = "compression")))]
 pub(crate) fn append_vary_accept_encoding(h: &mut Headers) {
-  if !h.get_all_iter("vary").any(|v| v.split(',').any(|p| p.trim() == "*" || p.trim().eq_ignore_ascii_case("accept-encoding"))) {
+  if !h.get_all_iter("vary").any(|v| {
+    v.split(',').any(|p| {
+      let p = trim_http_ows(p);
+      p == "*" || p.eq_ignore_ascii_case("accept-encoding")
+    })
+  }) {
     h.append_sanitized("vary", "Accept-Encoding");
   }
 }
@@ -22,20 +41,20 @@ fn mtime_to_system_time(mtime_ms: Option<i64>) -> Option<std::time::SystemTime> 
 }
 pub fn is_fresh(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
   fn strip(s: &str) -> &str {
-    let t = s.trim();
+    let t = trim_http_ows(s);
     t.strip_prefix("W/").unwrap_or(t)
   }
   if let Some(inm) = h.get_joined("if-none-match") {
-    let t = inm.trim();
+    let t = trim_http_ows(&inm);
     return t == "*" || etag.is_some_and(|e| t.split(',').any(|x| strip(x) == strip(e)));
   }
   let (Some(ims), Some(res_time)) = (h.get_joined("if-modified-since"), mtime_to_system_time(mtime_ms)) else { return false };
-  httpdate::parse_http_date(ims.trim()).is_ok_and(|ims_time| res_time <= ims_time)
+  httpdate::parse_http_date(trim_http_ows(&ims)).is_ok_and(|ims_time| res_time <= ims_time)
 }
 /// Evaluates an `If-Range` precondition per RFC 9110 §13.1.5.
 pub fn if_range_matches(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
   let Some(ir) = h.get_joined("if-range") else { return true };
-  let val = ir.trim();
+  let val = trim_http_ows(&ir);
   if val.is_empty() || val.starts_with("W/") || val.starts_with("w/") {
     return false;
   }
