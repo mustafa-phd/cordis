@@ -381,7 +381,7 @@ impl<'a> ImportCtx<'a> {
       return Err(self.err(format!("schema nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})")));
     }
     if self.nodes >= MAX_SCHEMA_NODES {
-      return Err(self.err(format!("schema node budget exceeded (limit: {MAX_SCHEMA_NODES})")));
+      return Err(self.err(format!("schema node limit exceeded (limit: {MAX_SCHEMA_NODES})")));
     }
     self.nodes += 1;
     if let Some(ref_val) = obj.get("$ref") {
