@@ -732,7 +732,7 @@ async fn cron_fires_accurately_over_long_interval_without_idle_polling() {
   let upcoming_three = h.next_runs(3);
   assert_eq!(upcoming_three, vec![first_next, first_next + 60_000, first_next + 120_000]);
 
-  let now_ms = cordis_core::now_epoch_ms() as i64;
+  let now_ms = clock_now_ms(&root, &timer);
   let delta_ms = (first_next - now_ms).max(1) as u64;
 
   if delta_ms > 1 {
@@ -968,7 +968,7 @@ async fn cron_in_multi_minute_and_multi_hour_virtual_clock_jumps() {
   let first_min = h_min.next_run().expect("15m cron must report next_run");
   assert_eq!(h_min.next_runs(3), vec![first_min, first_min + FIFTEEN_MIN_MS, first_min + 2 * FIFTEEN_MIN_MS]);
 
-  let delta_ms = (first_min - cordis_core::now_epoch_ms() as i64).max(1) as u64;
+  let delta_ms = (first_min - clock_now_ms(&root, &timer)).max(1) as u64;
   if delta_ms > 5 {
     tokio::time::advance(Duration::from_millis(delta_ms - 5)).await;
     assert!(min_rx.try_recv().is_err());
@@ -1195,7 +1195,7 @@ async fn cron_in_panic_isolation_reports_errors_and_keeps_scheduler_healthy() {
 
   // Tick 1: sync panic inside cron_in callback closure.
   let first_cron = h_cron.next_run().expect("cron next_run");
-  let first_delta = (first_cron - cordis_core::now_epoch_ms() as i64).max(1) as u64;
+  let first_delta = (first_cron - clock_now_ms(&root, &timer)).max(1) as u64;
   tokio::time::advance(Duration::from_millis(first_delta)).await;
   let err_cron_sync = recv_tick(&mut err_rx, "cron_in sync panic report").await;
   assert!(err_cron_sync.contains("timer cron panicked: cron sync boom"), "unexpected error: {err_cron_sync}");
@@ -1307,7 +1307,7 @@ async fn multithreaded_driver_exit_never_spawns_duplicate_drivers() {
       let fired = Arc::clone(&fired);
       let tx = done_tx.clone();
       joins.push(tokio::spawn(async move {
-        b.wait().await;
+        tokio::time::timeout(Duration::from_secs(5), b.wait()).await.expect("timed out waiting at worker barrier");
         for i in 0..OPS_PER_WORKER {
           // Interleave schedule+immediate-cancel (forcing idle driver exit) with zero-delay fires.
           let ephemeral = timer.after_in(&ctx, Duration::from_secs(60), async {});
@@ -1332,7 +1332,7 @@ async fn multithreaded_driver_exit_never_spawns_duplicate_drivers() {
     drop(done_tx);
 
     for j in joins {
-      j.await.expect("worker task must not panic");
+      tokio::time::timeout(Duration::from_secs(5), j).await.expect("timed out joining worker task").expect("worker task must not panic");
     }
     for _ in 0..(WORKERS * OPS_PER_WORKER) {
       recv_tick(&mut done_rx, "multithreaded zero-delay after_in").await;
@@ -1423,7 +1423,7 @@ async fn multithreaded_driver_exit_never_hides_active_jobs_from_introspection() 
     t.join().expect("churn thread must not panic");
   }
   for task in churn_tasks {
-    task.await.expect("churn task must not panic");
+    tokio::time::timeout(Duration::from_secs(5), task).await.expect("timed out joining churn task").expect("churn task must not panic");
   }
 
   assert_eq!(timer.active_count(), 0);
@@ -1552,7 +1552,7 @@ async fn repeating_timer_completion_lock_ordering_prevents_trigger_and_resume_ra
 
     expected += 1;
     release.notify_one();
-    racer.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), racer).await.expect("timed out joining racer task").unwrap();
 
     // Wait until the round's callback finishes and FLAG_RUNNING is cleared under the lock.
     yield_until(|| completed.load(Ordering::Acquire) >= expected && !handle.is_running(), "repeating timer callback completion and FLAG_RUNNING clear").await;
@@ -2646,47 +2646,44 @@ async fn slab_slot_reuse_after_cancel_fiber_does_not_fire_prematurely() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test(start_paused = true)]
-async fn heap_compaction_drops_colliding_stale_entries_on_reused_slot() {
+async fn heap_compact_marked_drops_fiber_entries_and_preserves_reused_slot() {
   const SLOT_MASK: u64 = (1u64 << 24) - 1;
   let root = Context::new();
+  let (child, child_ctx) = spawn_child_ctx(&root).await;
   let timer = TimerService;
 
   let sentinel = timer.after_in(&root, Duration::from_secs(3600), async {});
+  let cancelled_hits = Arc::new(AtomicUsize::new(0));
 
-  // Push > 64 stale 100ms entries onto the same recycled slab slot so driver compaction runs at t=10ms.
-  let mut reused_slot = None;
+  // Schedule 100 timers on child_ctx so disposing child triggers cancel_fiber -> heap_compact_marked.
+  let mut child_slots = Vec::with_capacity(100);
   for _ in 0..100 {
-    let h = timer.after_in(&root, Duration::from_millis(100), async {});
-    let s = h.id() & SLOT_MASK;
-    if let Some(prev) = reused_slot {
-      assert_eq!(s, prev);
-    } else {
-      reused_slot = Some(s);
-    }
-    h.cancel();
+    let ch = Arc::clone(&cancelled_hits);
+    let h = timer.after_in(&child_ctx, Duration::from_millis(100), async move {
+      ch.fetch_add(1, Ordering::SeqCst);
+    });
+    child_slots.push(h.id() & SLOT_MASK);
   }
 
+  child.dispose().await.unwrap();
+  assert_eq!(timer.active_count(), 1);
+
+  // New live timer reuses one of the slab slots freed by cancel_fiber + heap_compact_marked.
   let (tx, mut rx) = mpsc::unbounded_channel();
   let h_live = timer.after_in(&root, Duration::from_millis(500), async move {
     let _ = tx.send(());
   });
-  assert_eq!(Some(h_live.id() & SLOT_MASK), reused_slot);
+  assert!(child_slots.contains(&(h_live.id() & SLOT_MASK)), "live timer must reuse a slab slot freed by cancel_fiber");
 
-  // Wake driver at t=10ms so compaction triggers while all 100 stale 100ms entries are still in the heap.
-  let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
-  let _wake = timer.after_in(&root, Duration::from_millis(10), async move {
-    let _ = wake_tx.send(());
-  });
-  tokio::time::advance(Duration::from_millis(10)).await;
-  recv_tick(&mut wake_rx, "compaction trigger timer").await;
-
-  // Advancing past 100ms must not fire h_live; it must fire only at 500ms.
-  tokio::time::advance(Duration::from_millis(90)).await;
-  assert!(rx.try_recv().is_err(), "compaction must have dropped stale 100ms entries on reused slot");
+  // Advancing past 100ms must not fire any disposed child entry or h_live; h_live must fire only at 500ms.
+  tokio::time::advance(Duration::from_millis(100)).await;
+  assert!(rx.try_recv().is_err(), "heap_compact_marked must have dropped disposed 100ms entries on reused slot");
+  assert_eq!(cancelled_hits.load(Ordering::SeqCst), 0);
   tokio::time::advance(Duration::from_millis(399)).await;
   assert!(rx.try_recv().is_err(), "h_live must not fire before 500ms");
   tokio::time::advance(Duration::from_millis(1)).await;
-  recv_tick(&mut rx, "live 500ms timer after heap compaction").await;
+  recv_tick(&mut rx, "live 500ms timer after heap_compact_marked").await;
+  assert_eq!(cancelled_hits.load(Ordering::SeqCst), 0);
 
   sentinel.cancel();
   root.fiber().dispose().await.unwrap();
@@ -3214,16 +3211,23 @@ async fn max_runs_zero_and_point_in_time_window_boundaries() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test(start_paused = true)]
-async fn four_ary_heap_retain_compaction_past_threshold_preserves_deadline_order() {
+async fn four_ary_heap_compact_marked_preserves_deadline_order_and_indices() {
   let root = Context::new();
+  let (child, child_ctx) = spawn_child_ctx(&root).await;
   let timer = TimerService;
   let (tx, mut rx) = mpsc::unbounded_channel::<usize>();
   let cancelled_hits = Arc::new(AtomicUsize::new(0));
 
-  // Schedule 20 surviving timers in reverse/interleaved deadline order (100ms..=290ms, step 10ms).
-  // Threshold for compaction is 4 * active + 64 = 4 * 20 + 64 = 144.
+  // Schedule 20 surviving timers on root in reverse deadline order (100ms..=290ms, step 10ms)
+  // interleaved with 200 child-fiber timers spanning earlier and later deadlines.
   const SURVIVORS: usize = 20;
-  const STALE_COUNT: usize = 200;
+  const DISPOSED_COUNT: usize = 200;
+  for i in 0..DISPOSED_COUNT / 2 {
+    let ch = Arc::clone(&cancelled_hits);
+    let _ = timer.after_in(&child_ctx, Duration::from_millis(50 + i as u64), async move {
+      ch.fetch_add(1, Ordering::SeqCst);
+    });
+  }
   for i in (0..SURVIVORS).rev() {
     let tx = tx.clone();
     let delay_ms = 100 + (i as u64) * 10;
@@ -3231,30 +3235,32 @@ async fn four_ary_heap_retain_compaction_past_threshold_preserves_deadline_order
       let _ = tx.send(i);
     });
   }
-
-  // Push 200 later-deadline timers and cancel all of them so heap.len() = 220 > 4 * 20 + 64 = 144.
-  for i in 0..STALE_COUNT {
+  let extra_cancel = {
     let ch = Arc::clone(&cancelled_hits);
-    let h = timer.after_in(&root, Duration::from_millis(500 + i as u64), async move {
+    timer.after_in(&root, Duration::from_millis(155), async move {
+      ch.fetch_add(1, Ordering::SeqCst);
+    })
+  };
+  for i in 0..DISPOSED_COUNT / 2 {
+    let ch = Arc::clone(&cancelled_hits);
+    let _ = timer.after_in(&child_ctx, Duration::from_millis(500 + i as u64), async move {
       ch.fetch_add(1, Ordering::SeqCst);
     });
-    h.cancel();
   }
-  assert_eq!(timer.active_count(), SURVIVORS);
 
-  // Wake the driver with a 1ms timer so the driver drains it, peeks the 100ms survivor, and runs TimerHeap::retain().
-  let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
-  let _ = timer.after_in(&root, Duration::from_millis(1), async move {
-    let _ = wake_tx.send(());
-  });
-  tokio::time::advance(Duration::from_millis(1)).await;
-  recv_tick(&mut wake_rx, "compaction wake timer").await;
+  // Disposing child triggers cancel_fiber -> SchedulerInner::heap_compact_marked().
+  child.dispose().await.unwrap();
+  assert_eq!(timer.active_count(), SURVIVORS + 1);
+
+  // Cancel a surviving timer post-compaction to verify heap_idx back-pointers were updated accurately.
+  extra_cancel.cancel();
+  assert_eq!(timer.active_count(), SURVIVORS);
 
   // Advance across all 20 surviving timers and verify the compacted 4-ary heap fires them in exact deadline order.
   let mut fired = Vec::with_capacity(SURVIVORS);
   tokio::time::advance(Duration::from_millis(300)).await;
   for _ in 0..SURVIVORS {
-    fired.push(recv_tick(&mut rx, "post-compaction surviving timer").await);
+    fired.push(recv_tick(&mut rx, "post-compact_marked surviving timer").await);
   }
   assert_eq!(fired, (0..SURVIVORS).collect::<Vec<_>>());
 
@@ -3559,6 +3565,69 @@ async fn service_job_options_timezone_dst_policy_and_next_runs_across_transition
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test(start_paused = true)]
+async fn cron_reschedule_preserves_job_options_timezone_and_dst_policy() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  let ny = CronTimeZone::parse("America/New_York").unwrap();
+  let skip_policy = DstPolicy::new(DstGapPolicy::Skip, DstFoldPolicy::First);
+  let both_policy = DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::Both);
+
+  // 1. Cron -> Cron reschedule via TimerHandle::reschedule preserves timezone + Skip gap policy across 2027-03-14 spring-forward.
+  let start_spring_ms = utc(2027, 3, 13, 0, 0, 0) * 1000;
+  let h_skip = timer
+    .schedule_in(
+      &root,
+      TimerSchedule::Cron(CronSchedule::parse("30 2 * * *").unwrap()),
+      JobOptions::new().with_name("resched-ny-skip").with_timezone(ny).with_dst_policy(skip_policy).with_start_at_ms(start_spring_ms),
+      || async {},
+    )
+    .unwrap();
+  assert_eq!(h_skip.next_runs(2), vec![utc(2027, 3, 13, 7, 30, 0) * 1000, utc(2027, 3, 15, 6, 30, 0) * 1000]);
+
+  // Reschedule with a plain UTC CronSchedule (default timezone & DST policy): job options must still apply.
+  h_skip.reschedule(TimerSchedule::Cron(CronSchedule::parse("45 2 * * *").unwrap())).unwrap();
+  assert_eq!(h_skip.timezone(), Some(ny));
+  assert_eq!(h_skip.dst_policy(), Some(skip_policy));
+  assert_eq!(h_skip.next_runs(2), vec![utc(2027, 3, 13, 7, 45, 0) * 1000, utc(2027, 3, 15, 6, 45, 0) * 1000]);
+
+  // 2. Cron -> Cron reschedule via TimerService::reschedule_by_name preserves timezone + Both fold policy across 2027-11-07 fall-back.
+  let start_fall_ms = utc(2027, 11, 7, 4, 0, 0) * 1000;
+  let h_fold = timer
+    .schedule_in(
+      &root,
+      TimerSchedule::Cron(CronSchedule::parse("30 1 * * *").unwrap()),
+      JobOptions::new().with_name("resched-ny-fold").with_timezone(ny).with_dst_policy(both_policy).with_start_at_ms(start_fall_ms),
+      || async {},
+    )
+    .unwrap();
+  assert_eq!(timer.reschedule_by_name("resched-ny-fold", TimerSchedule::Cron(CronSchedule::parse("15 1 * * *").unwrap())), Ok(true));
+  assert_eq!(h_fold.timezone(), Some(ny));
+  assert_eq!(h_fold.dst_policy(), Some(both_policy));
+  assert_eq!(h_fold.next_runs(3), vec![utc(2027, 11, 7, 5, 15, 0) * 1000, utc(2027, 11, 7, 6, 15, 0) * 1000, utc(2027, 11, 8, 6, 15, 0) * 1000]);
+
+  // 3. Every -> Cron reschedule also applies JobOptions timezone + DST policy.
+  let h_every = timer
+    .schedule_in(
+      &root,
+      TimerSchedule::Every(Duration::from_secs(3600)),
+      JobOptions::new().with_name("resched-every-to-cron").with_timezone(ny).with_dst_policy(skip_policy).with_start_at_ms(start_spring_ms),
+      || async {},
+    )
+    .unwrap();
+  h_every.reschedule(TimerSchedule::Cron(CronSchedule::parse("20 2 * * *").unwrap())).unwrap();
+  assert_eq!(h_every.timezone(), Some(ny));
+  assert_eq!(h_every.dst_policy(), Some(skip_policy));
+  assert_eq!(h_every.next_runs(2), vec![utc(2027, 3, 13, 7, 20, 0) * 1000, utc(2027, 3, 15, 6, 20, 0) * 1000]);
+
+  h_skip.cancel();
+  h_fold.cancel();
+  h_every.cancel();
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
 async fn jobs_ordering_and_active_list_integrity_after_spike_and_drain() {
   let root = Context::new();
   let (child_a, ctx_a) = spawn_child_ctx(&root).await;
@@ -3589,7 +3658,22 @@ async fn jobs_ordering_and_active_list_integrity_after_spike_and_drain() {
     (0..500).map(|i| if i % 2 == 0 { timer.after_in(&root, Duration::from_secs(3600), async {}) } else { timer.after_in(&ctx_b, Duration::from_secs(3600), async {}) }).collect();
   let keep_4 = timer.after_in(&ctx_a, Duration::from_secs(3600), async {});
 
-  // Cancel half the spike directly, dispose child_b to unlink via cancel_fiber, and let oneshots complete.
+  // Schedule staggered surviving timers in reverse deadline order across root and ctx_a
+  // so child_b.dispose() triggers cancel_fiber -> heap_compact_marked across surviving deadlines.
+  const ORDERED_SURVIVORS: usize = 8;
+  let (surv_tx, mut surv_rx) = mpsc::unbounded_channel::<usize>();
+  let mut ordered_ids = Vec::with_capacity(ORDERED_SURVIVORS);
+  for i in (0..ORDERED_SURVIVORS).rev() {
+    let tx = surv_tx.clone();
+    let delay_ms = 50 + (i as u64) * 15;
+    let ctx = if i % 2 == 0 { &root } else { &ctx_a };
+    let h = timer.after_in(ctx, Duration::from_millis(delay_ms), async move {
+      let _ = tx.send(i);
+    });
+    ordered_ids.push(h.id());
+  }
+
+  // Cancel half the spike directly, dispose child_b to unlink via cancel_fiber + heap_compact_marked, and let oneshots complete.
   for (i, h) in spike_before.iter().enumerate() {
     if i % 2 == 0 {
       h.cancel();
@@ -3605,11 +3689,25 @@ async fn jobs_ordering_and_active_list_integrity_after_spike_and_drain() {
   tokio::time::advance(Duration::from_millis(10)).await;
   wait_notified(&all_done, "oneshot spike completion").await;
 
-  let expected_ids = vec![keep_1.id(), keep_2.id(), keep_3.id(), keep_4.id()];
+  let mut expected_ids = vec![keep_1.id(), keep_2.id(), keep_3.id(), keep_4.id()];
+  expected_ids.extend_from_slice(&ordered_ids);
   let listed_ids: Vec<u64> = timer.jobs().into_iter().map(|h| h.id()).collect();
   assert_eq!(listed_ids, expected_ids);
-  assert_eq!(timer.active_count(), 4);
+  assert_eq!(timer.active_count(), 4 + ORDERED_SURVIVORS);
   assert!(timer.jobs().iter().all(TimerHandle::is_active));
+
+  // Advance virtual time past all staggered surviving timers and verify exact deadline firing order after heap_compact_marked.
+  tokio::time::advance(Duration::from_millis(200)).await;
+  let mut fired_order = Vec::with_capacity(ORDERED_SURVIVORS);
+  for _ in 0..ORDERED_SURVIVORS {
+    fired_order.push(recv_tick(&mut surv_rx, "post-cancel_fiber surviving timer").await);
+  }
+  assert_eq!(fired_order, (0..ORDERED_SURVIVORS).collect::<Vec<_>>());
+  assert!(surv_rx.try_recv().is_err());
+
+  let keep_ids = vec![keep_1.id(), keep_2.id(), keep_3.id(), keep_4.id()];
+  assert_eq!(timer.jobs().into_iter().map(|h| h.id()).collect::<Vec<_>>(), keep_ids);
+  assert_eq!(timer.active_count(), 4);
 
   // Unlink middle, head, tail, and last remaining node from active list.
   keep_3.cancel();
@@ -3817,9 +3915,7 @@ async fn batched_oneshot_burst_evicts_and_prunes_idle_scheduler_cleanly() {
   wait_notified(&all_done, "oneshot burst completion").await;
 
   // Yield until CallbackExitGuard::drop finishes for the final task.
-  while timer.active_count() > 0 {
-    tokio::task::yield_now().await;
-  }
+  yield_until(|| timer.active_count() == 0, "oneshot burst active_count drain").await;
   assert!(timer.jobs().is_empty());
 
   // Exercise the concurrent running-oneshot completion + paused-timer cancellation race:
@@ -3830,7 +3926,7 @@ async fn batched_oneshot_burst_evicts_and_prunes_idle_scheduler_cleanly() {
   let gate_clone = Arc::clone(&gate);
   let _running = timer.after_in(&root, Duration::ZERO, async move {
     let _ = started_tx.send(());
-    gate_clone.notified().await;
+    wait_notified(&gate_clone, "gated oneshot release").await;
     let _ = finished_tx.send(());
   });
   let paused = timer.after_in(&root, Duration::from_secs(3600), async {});
@@ -3840,9 +3936,7 @@ async fn batched_oneshot_burst_evicts_and_prunes_idle_scheduler_cleanly() {
   gate.notify_one();
   paused.cancel();
   recv_oneshot(finished_rx, "gated oneshot finished").await.unwrap();
-  while timer.active_count() > 0 {
-    tokio::task::yield_now().await;
-  }
+  yield_until(|| timer.active_count() == 0, "gated oneshot active_count drain").await;
   assert!(timer.jobs().is_empty());
 
   // Scheduling a fresh timer after idle pruning must still fire cleanly.
@@ -3851,9 +3945,7 @@ async fn batched_oneshot_burst_evicts_and_prunes_idle_scheduler_cleanly() {
     let _ = after_tx.send(42u32);
   });
   assert_eq!(recv_oneshot(after_rx, "post-prune fresh oneshot").await.unwrap(), 42);
-  while timer.active_count() > 0 {
-    tokio::task::yield_now().await;
-  }
+  yield_until(|| timer.active_count() == 0, "post-prune fresh oneshot active_count drain").await;
   assert!(timer.jobs().is_empty());
 
   root.fiber().dispose().await.unwrap();

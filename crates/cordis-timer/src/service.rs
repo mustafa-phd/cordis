@@ -1882,7 +1882,15 @@ impl Scheduler {
         job.state.set_kind(TimerKind::Every);
         (NextSchedule::Delay { delay: period, logical: None }, Some(period))
       }
-      (JobBody::Every { .. } | JobBody::Cron { .. }, TimerSchedule::Cron(cron)) => {
+      (JobBody::Every { .. } | JobBody::Cron { .. }, TimerSchedule::Cron(mut cron)) => {
+        if let Some(ref ex) = job.state.extra {
+          if let Some(tz) = ex.timezone {
+            cron = cron.with_timezone(tz).map_err(|_| ScheduleError::InvalidTimezone)?;
+          }
+          if let Some(policy) = ex.dst_policy {
+            cron = cron.with_dst_policy(policy);
+          }
+        }
         let cb = job.body.take_repeat_cb();
         job.body = JobBody::Cron { state: Box::new(CronJobState { schedule: cron, next_target_ms: NONE_TS }), callback: cb };
         job.state.set_kind(TimerKind::Cron);
