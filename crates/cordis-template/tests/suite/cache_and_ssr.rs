@@ -1192,3 +1192,248 @@ async fn cached_sync_mounted_route_inline_fast_path_preserves_nonces_and_redacti
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn transitive_inline_safety_routes_loops_large_and_fanout_through_render_mounted() {
+  use cordis_server::{BodyLimit, FinalizedBody, Headers, Request};
+  use std::task::{Context as TaskContext, Poll, Waker};
+
+  let cfg = TemplateConfig {
+    render_options: RenderOptions::default().with_render_timeout(Some(Duration::from_millis(15))),
+    max_concurrent_renders: 1,
+    limits: cordis_template::VmLimits { max_fuel: 5_000_000, max_loop_iterations: 500_000, max_allocations: 16 * 1024 * 1024, ..Default::default() },
+    ..Default::default()
+  };
+  let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
+
+  let big_body = "x".repeat(20 * 1024);
+  register_templates(
+    &svc,
+    &[
+      ("small_child.cordis", "<span>{label}</span>"),
+      ("small_root.cordis", "---\nimport Child from './small_child.cordis';\n---\n<p><Child label={msg} /></p>"),
+      ("loop_root.cordis", "{#each xs as x}<span>{x}</span>{/each}"),
+      ("slow_loop.cordis", "{#each outer as a}{#each inner as b}<i>{a}:{b}</i>{/each}{/each}"),
+      ("big_child.cordis", &format!("<div>{big_body}</div>")),
+      ("big_root.cordis", "---\nimport Big from './big_child.cordis';\n---\n<Big />"),
+      // Fan-out component graph: L0 -> 2x L1 -> ... -> 2^9 = 512 leaf expansions (> 256 ops)
+      ("fan_leaf.cordis", "<i>a</i>"),
+      ("fan_1.cordis", "---\nimport F from './fan_leaf.cordis';\n---\n<F /><F />"),
+      ("fan_2.cordis", "---\nimport F from './fan_1.cordis';\n---\n<F /><F />"),
+      ("fan_3.cordis", "---\nimport F from './fan_2.cordis';\n---\n<F /><F />"),
+      ("fan_4.cordis", "---\nimport F from './fan_3.cordis';\n---\n<F /><F />"),
+      ("fan_5.cordis", "---\nimport F from './fan_4.cordis';\n---\n<F /><F />"),
+      ("fan_6.cordis", "---\nimport F from './fan_5.cordis';\n---\n<F /><F />"),
+      ("fan_7.cordis", "---\nimport F from './fan_6.cordis';\n---\n<F /><F />"),
+      ("fan_8.cordis", "---\nimport F from './fan_7.cordis';\n---\n<F /><F />"),
+      ("fan_root.cordis", "---\nimport F from './fan_8.cordis';\n---\n<F /><F />"),
+      // Cyclic component graph: A -> B -> A
+      ("cyc_b.cordis", "---\nimport A from './cyc_a.cordis';\n---\n<A />"),
+      ("cyc_a.cordis", "---\nimport B from './cyc_b.cordis';\n---\n<B />"),
+    ],
+  );
+
+  // Warm ResolvedCache for all entries so routes hit get_cached_for_render
+  let loop_props = props([("xs", TemplateValue::List((0..20).map(TemplateValue::Int).collect()))]);
+  let slow_loop_props = props([("outer", TemplateValue::List((0..400).map(TemplateValue::Int).collect())), ("inner", TemplateValue::List((0..400).map(TemplateValue::Int).collect()))]);
+  assert_eq!(svc.render("small_root.cordis", &props([("msg", "ok".into())])).unwrap().html, "<p><span>ok</span></p>");
+  assert!(svc.render("loop_root.cordis", &loop_props).is_ok());
+  assert!(svc.render("slow_loop.cordis", &props([("outer", TemplateValue::List(vec![])), ("inner", TemplateValue::List(vec![]))])).is_ok());
+  assert!(svc.render("big_root.cordis", &HashMap::new()).is_ok());
+  assert!(svc.render("fan_root.cordis", &HashMap::new()).is_ok());
+  assert!(svc.render("cyc_a.cordis", &HashMap::new()).is_err());
+
+  mount_template_route(&ctx, "/small", "small_root.cordis", |_| props([("msg", "ok".into())])).unwrap();
+  mount_template_route(&ctx, "/loop", "loop_root.cordis", move |_| loop_props.clone()).unwrap();
+  mount_template_route(&ctx, "/slow-loop", "slow_loop.cordis", move |_| slow_loop_props.clone()).unwrap();
+  mount_template_route(&ctx, "/big", "big_root.cordis", |_| HashMap::new()).unwrap();
+  mount_template_route(&ctx, "/fan", "fan_root.cordis", |_| HashMap::new()).unwrap();
+  mount_template_route(&ctx, "/cyc", "cyc_a.cordis", |_| HashMap::new()).unwrap();
+
+  let waker = Waker::noop();
+  let mut tcx = TaskContext::from_waker(waker);
+
+  // 1. Small loop-free template with small imported component takes inline fast path (Ready on first poll)
+  let mut small_fut = Box::pin(server.inject(Request::new("GET", "/small", Headers::new(), None, BodyLimit::default())));
+  match small_fut.as_mut().poll(&mut tcx) {
+    Poll::Ready(resp) => {
+      let FinalizedBody::Bytes(bytes) = resp.body else { panic!("expected bytes") };
+      assert_eq!((resp.status, std::str::from_utf8(&bytes).unwrap()), (200, "<p><span>ok</span></p>"));
+    }
+    Poll::Pending => panic!("expected `/small` to complete synchronously on the inline fast path"),
+  }
+
+  // 2. Loop, large imported component, fan-out graph, and cyclic graph must NOT take inline fast path (yield via spawn_blocking)
+  for (route, expected_status) in [("/loop", 200u16), ("/big", 200), ("/fan", 200), ("/cyc", 500)] {
+    let mut fut = Box::pin(server.inject(Request::new("GET", route, Headers::new(), None, BodyLimit::default())));
+    assert!(matches!(fut.as_mut().poll(&mut tcx), Poll::Pending), "expected non-inline route `{route}` to yield to render_mounted (spawn_blocking)");
+    let resp = fut.await;
+    assert_eq!(resp.status, expected_status, "unexpected status for `{route}`");
+  }
+
+  // 3. Heavy loop route honors render_timeout through render_mounted
+  let (st_slow, _, _) = inject_bytes(&server, "/slow-loop").await;
+  assert_eq!(st_slow, 500, "expected heavy loop route to time out via render_mounted");
+
+  // 4. Client drop on non-inline loop route triggers CancelOnDrop and releases the single render permit
+  {
+    let mut drop_fut = Box::pin(server.inject(Request::new("GET", "/slow-loop", Headers::new(), None, BodyLimit::default())));
+    assert!(matches!(drop_fut.as_mut().poll(&mut tcx), Poll::Pending));
+    drop(drop_fut);
+  }
+  let (st_after_drop, _, body_after_drop) = inject_bytes(&server, "/small").await;
+  assert_eq!((st_after_drop, body_after_drop.as_str()), (200, "<p><span>ok</span></p>"));
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn bounded_waiting_maps_and_watcher_retargeting_and_gated_dir_events() {
+  // 1. Missing-import churn under small max_artifacts cap bounds waiting maps (max_unbound = 2 * max_artifacts = 4)
+  let mut cache = TemplateCache::new();
+  cache.set_max_artifacts(2);
+  let imports: String = (0..12).map(|i| format!("import M{i} from './m{i}.cordis';\n")).collect();
+  let parent_src = format!("---\n{imports}---\n<p>parent</p>");
+  cache.compile_and_insert("/app/parent.cordis", &parent_src).unwrap();
+  assert!(cache.get_by_path("/app/parent.cordis").is_some());
+
+  // Oldest waiting dep (m0) was evicted from bounded waiting queue -> removing/creating it does NOT evict parent
+  let ev_old = cache.remove_path("/app/m0.cordis");
+  assert!(ev_old.is_empty(), "evicted waiting dep m0 should not invalidate parent");
+  assert!(cache.get_by_path("/app/parent.cordis").is_some());
+
+  // Newest waiting dep (m11) is still tracked -> file event wakes and invalidates parent
+  let ev_new = cache.remove_path("/app/m11.cordis");
+  assert!(!ev_new.is_empty(), "retained waiting dep m11 must invalidate parent");
+  assert!(cache.get_by_path("/app/parent.cordis").is_none());
+
+  // 2. File creation and directory creation wake pruned waiting parents via watcher
+  let wcache = Arc::new(RwLock::new(TemplateCache::new()));
+  {
+    let mut c = wcache.write().unwrap();
+    c.set_max_artifacts(2);
+    c.compile_and_insert("/root/page.cordis", "---\nimport Sub from './sub/missing.cordis';\n---\n<Sub />").unwrap();
+    // Churn unbound entries to force /root/sub/missing.cordis from entries into waiting_parents_by_dep
+    for i in 0..8 {
+      let _ = c.intern_path(format!("/root/churn/u{i}.cordis"));
+    }
+    assert!(c.get_by_path("/root/page.cordis").is_some());
+  }
+  let harness = MemWatcherHarness::new("mem:///root", Arc::clone(&wcache));
+
+  // Unrelated CreateDir / RemoveDir must skip cache invalidation (no callback emitted)
+  harness.emit("mem:///root/unrelated_dir", WatchEventKind::CreateDir);
+  harness.emit("mem:///root/unrelated_dir", WatchEventKind::RemoveDir);
+  assert!(harness.take_events().is_empty(), "unrelated dir events must not trigger invalidation");
+  assert!(wcache.read().unwrap().get_by_path("/root/page.cordis").is_some());
+
+  // CreateDir on /root/sub wakes waiting parent /root/page.cordis
+  harness.emit("mem:///root/sub", WatchEventKind::CreateDir);
+  assert!(wcache.read().unwrap().get_by_path("/root/page.cordis").is_none(), "CreateDir must wake pruned waiting parent");
+  assert_eq!(harness.take_events().len(), 1);
+
+  // Re-insert and test file Create event waking pruned waiting parent
+  {
+    let mut c = wcache.write().unwrap();
+    c.compile_and_insert("/root/page2.cordis", "---\nimport Missing from './missing2.cordis';\n---\n<Missing />").unwrap();
+    for i in 0..8 {
+      let _ = c.intern_path(format!("/root/churn2/u{i}.cordis"));
+    }
+  }
+  harness.emit("mem:///root/missing2.cordis", WatchEventKind::Create);
+  assert!(wcache.read().unwrap().get_by_path("/root/page2.cordis").is_none(), "Create must wake pruned waiting parent");
+
+  // 3. Symlink root retargeting & deleted symlink root handling (unix)
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::symlink;
+
+    use cordis_fs::{WatchEvent, WatchOptions, Watcher};
+    use cordis_template::TemplateWatcher;
+
+    let tmp = TempDirGuard::new("cordis-tpl-retarget");
+    let target_a = tmp.path().join("target_a");
+    let target_b = tmp.path().join("target_b");
+    std::fs::create_dir_all(&target_a).unwrap();
+    std::fs::create_dir_all(&target_b).unwrap();
+    let link = tmp.path().join("link");
+    symlink(&target_a, &link).unwrap();
+
+    let canon_a = std::fs::canonicalize(&target_a).unwrap();
+    let canon_b = std::fs::canonicalize(&target_b).unwrap();
+    let link_url = url::Url::from_directory_path(&link).unwrap();
+
+    let scache = Arc::new(RwLock::new(TemplateCache::new()));
+    let watcher = Arc::new(Watcher::new(link_url.clone(), WatchOptions::default()));
+    let _tw = TemplateWatcher::attach(Arc::clone(&watcher), Arc::clone(&scache), None);
+
+    // Prime canon_root with target_a
+    scache.write().unwrap().compile_and_insert(link.join("a.cordis"), "<p>a</p>").unwrap();
+    watcher.emit_event(WatchEvent { url: url::Url::from_file_path(canon_a.join("a.cordis")).unwrap(), kind: WatchEventKind::Modify });
+    assert!(scache.read().unwrap().get_by_path(link.join("a.cordis")).is_none());
+
+    // Retarget symlink link -> target_b
+    std::fs::remove_file(&link).unwrap();
+    symlink(&target_b, &link).unwrap();
+
+    scache.write().unwrap().compile_and_insert(link.join("b.cordis"), "<p>b</p>").unwrap();
+    scache.write().unwrap().compile_and_insert(canon_b.join("b.cordis"), "<p>b2</p>").unwrap();
+    watcher.emit_event(WatchEvent { url: url::Url::from_file_path(canon_b.join("b.cordis")).unwrap(), kind: WatchEventKind::Modify });
+    assert!(scache.read().unwrap().get_by_path(link.join("b.cordis")).is_none(), "retargeted symlink must invalidate raw link path");
+    assert!(scache.read().unwrap().get_by_path(canon_b.join("b.cordis")).is_none(), "retargeted symlink must invalidate new canonical path");
+
+    // Deleted symlink root must not panic on subsequent events
+    std::fs::remove_file(&link).unwrap();
+    scache.write().unwrap().compile_and_insert(link.join("c.cordis"), "<p>c</p>").unwrap();
+    watcher.emit_event(WatchEvent { url: link_url, kind: WatchEventKind::RemoveDir });
+    assert!(scache.read().unwrap().get_by_path(link.join("c.cordis")).is_none());
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn call_with_permit_and_cancel_enforces_single_permit_and_cancellation() {
+  let cfg = TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::ZERO, ..Default::default() };
+  let (app, svc) = start_template_service_with_config(cfg).await;
+  let (_child, scoped) = scoped_service(&app, "tenant");
+  svc.register_template("tenant/hello.cordis", "<p>hi {name}</p>").unwrap();
+
+  // Acquire the single permit upfront; concurrent try_acquire must fail with Overloaded
+  let permit = svc.acquire_render_permit().await.unwrap();
+  assert_eq!(svc.try_acquire_render_permit().unwrap_err(), TemplateError::Overloaded);
+
+  // Passing the pre-acquired permit executes without dropping/re-acquiring and releases it on return
+  let resp = TemplateService::call_with_permit_and_cancel(&scoped, TemplateRequest { path: "hello.cordis".into(), props: props([("name", "world".into())]) }, permit, None).unwrap();
+  assert_eq!(resp.html, "<p>hi world</p>");
+  assert!(svc.try_acquire_render_permit().is_ok(), "permit must be released after call_with_permit_and_cancel returns");
+
+  // Pre-cancelled flag returns Cancelled and releases permit
+  let permit2 = svc.acquire_render_permit().await.unwrap();
+  let cancel = Arc::new(AtomicBool::new(true));
+  let err = TemplateService::call_with_permit_and_cancel(&scoped, TemplateRequest { path: "hello.cordis".into(), props: HashMap::new() }, permit2, Some(cancel)).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: cordis_template::VmErrorKind::Cancelled, .. }));
+  assert!(svc.try_acquire_render_permit().is_ok(), "permit must be released after cancelled call_with_permit_and_cancel");
+
+  // Mid-render cancellation via host fn returns Cancelled and releases permit
+  let cancel_mid = Arc::new(AtomicBool::new(false));
+  let cancel_mid_cb = Arc::clone(&cancel_mid);
+  svc.register_host_fn("trip_cancel", move |_| {
+    cancel_mid_cb.store(true, Ordering::Release);
+    Ok(TemplateValue::String("x".into()))
+  });
+  svc.register_template("tenant/mid.cordis", "{#each xs as x}{trip_cancel()}{/each}").unwrap();
+  let permit3 = svc.acquire_render_permit().await.unwrap();
+  let err_mid = TemplateService::call_with_permit_and_cancel(
+    &scoped,
+    TemplateRequest { path: "mid.cordis".into(), props: props([("xs", TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Int(2)]))]) },
+    permit3,
+    Some(cancel_mid),
+  )
+  .unwrap_err();
+  assert!(matches!(err_mid, TemplateError::Vm { kind: cordis_template::VmErrorKind::Cancelled, .. }));
+  assert!(svc.try_acquire_render_permit().is_ok(), "permit must be released after mid-render cancellation");
+
+  app.fiber().dispose().await.unwrap();
+}

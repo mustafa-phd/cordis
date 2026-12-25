@@ -1,7 +1,13 @@
 use cordis_ssr::{TemplateValue, find_byte2, scan_unquoted_bytes};
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::ir::{BinOp, Expr, Frontmatter, TemplateImport, VmLimits};
+use crate::ir::{BinOp, Expr, TemplateImport, VmLimits};
+
+#[derive(Default)]
+pub(crate) struct RawFrontmatter {
+  pub(crate) imports: Vec<TemplateImport>,
+  pub(crate) bindings: Vec<(String, Expr, SourceSpan)>,
+}
 
 pub fn compile_expression(src: &str, base: SourceSpan, limits: &VmLimits) -> Result<Expr, TemplateError> {
   let mut p = ExprParser { s: src, i: 0, base, depth: 0, max_depth: limits.max_depth };
@@ -24,8 +30,8 @@ pub(crate) fn trim_with_lead(s: &str) -> (&str, usize) {
   (s[lead..].trim_end(), lead)
 }
 
-pub(crate) fn compile_frontmatter_with_base(src: &str, base: SourceSpan, limits: &VmLimits) -> Result<Frontmatter, TemplateError> {
-  let (mut fm, mut off, mut line_num) = (Frontmatter::default(), base.offset, base.line);
+pub(crate) fn compile_frontmatter_with_base(src: &str, base: SourceSpan, limits: &VmLimits) -> Result<RawFrontmatter, TemplateError> {
+  let (mut fm, mut off, mut line_num) = (RawFrontmatter::default(), base.offset, base.line);
   for line in src.split_inclusive('\n') {
     let (line_off, cur_line, col_base) = (off, line_num, if line_num == base.line { base.column } else { 1 });
     (off, line_num) = (off + line.len(), line_num + 1);
