@@ -1,7 +1,8 @@
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -152,74 +153,29 @@ impl PortMatcher {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-enum IpTable {
+enum PortTable<K: Eq + Hash> {
   #[default]
   Empty,
-  Small(Vec<(IpAddr, PortMatcher)>),
-  Large(HashMap<IpAddr, PortMatcher>),
+  Small(Vec<(K, PortMatcher)>),
+  Large(HashMap<K, PortMatcher>),
 }
-impl IpTable {
+impl<K: Eq + Hash + Ord> PortTable<K> {
   #[inline]
   fn is_empty(&self) -> bool {
     matches!(self, Self::Empty)
   }
   #[inline]
-  fn get(&self, ip: &IpAddr) -> Option<&PortMatcher> {
+  fn get<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<&PortMatcher>
+  where
+    K: Borrow<Q>,
+  {
     match self {
       Self::Empty => None,
-      Self::Small(list) => list.iter().find_map(|(k, v)| (k == ip).then_some(v)),
-      Self::Large(map) => map.get(ip),
-    }
-  }
-  fn insert_port(&mut self, ip: IpAddr, port: Option<u16>) {
-    let new_pm = || match port {
-      None => PortMatcher::Any,
-      Some(p) => PortMatcher::Single(p),
-    };
-    match self {
-      Self::Empty => *self = Self::Small(vec![(ip, new_pm())]),
-      Self::Small(list) => {
-        if let Some((_, pm)) = list.iter_mut().find(|(k, _)| *k == ip) {
-          pm.add(port);
-        } else if list.len() < 8 {
-          let idx = list.partition_point(|(k, _)| *k < ip);
-          list.insert(idx, (ip, new_pm()));
-        } else {
-          let mut map: HashMap<IpAddr, PortMatcher> = list.drain(..).collect();
-          map.insert(ip, new_pm());
-          *self = Self::Large(map);
-        }
-      }
-      Self::Large(map) => HostPatternSet::insert_port(map, ip, port),
-    }
-  }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-enum DomainTable {
-  #[default]
-  Empty,
-  Small(Vec<(String, PortMatcher)>),
-  Large(HashMap<String, PortMatcher>),
-}
-impl DomainTable {
-  #[inline]
-  fn is_empty(&self) -> bool {
-    matches!(self, Self::Empty)
-  }
-  #[inline]
-  fn get(&self, key: &str) -> Option<&PortMatcher> {
-    match self {
-      Self::Empty => None,
-      Self::Small(list) => {
-        let kb = key.as_bytes();
-        let klen = kb.len();
-        list.iter().find_map(|(k, v)| (k.len() == klen && k.as_bytes() == kb).then_some(v))
-      }
+      Self::Small(list) => list.iter().find_map(|(k, v)| (k.borrow() == key).then_some(v)),
       Self::Large(map) => map.get(key),
     }
   }
-  fn insert_port(&mut self, key: String, port: Option<u16>) {
+  fn insert_port(&mut self, key: K, port: Option<u16>) {
     let new_pm = || match port {
       None => PortMatcher::Any,
       Some(p) => PortMatcher::Single(p),
@@ -233,22 +189,58 @@ impl DomainTable {
           let idx = list.partition_point(|(k, _)| *k < key);
           list.insert(idx, (key, new_pm()));
         } else {
-          let mut map: HashMap<String, PortMatcher> = list.drain(..).collect();
+          let mut map: HashMap<K, PortMatcher> = list.drain(..).collect();
           map.insert(key, new_pm());
           *self = Self::Large(map);
         }
       }
-      Self::Large(map) => HostPatternSet::insert_port(map, key, port),
+      Self::Large(map) => match map.entry(key) {
+        std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().add(port),
+        std::collections::hash_map::Entry::Vacant(e) => {
+          e.insert(new_pm());
+        }
+      },
     }
+  }
+}
+
+fn merge_cidr_ranges<T: Copy + Ord>(mut ranges: Vec<(T, T)>, sat_add_one: fn(T) -> T) -> Vec<(T, T)> {
+  ranges.sort_unstable();
+  let mut merged: Vec<(T, T)> = Vec::with_capacity(ranges.len());
+  for (lo, hi) in ranges {
+    if let Some(last) = merged.last_mut()
+      && lo <= sat_add_one(last.1)
+    {
+      last.1 = last.1.max(hi);
+    } else {
+      merged.push((lo, hi));
+    }
+  }
+  merged
+}
+
+#[inline]
+fn search_cidr_ranges<T: Copy + Ord>(any: bool, ranges: &[(T, T)], bits: T) -> bool {
+  if any {
+    return true;
+  }
+  if ranges.is_empty() {
+    return false;
+  }
+  if ranges.len() <= 8 {
+    ranges.iter().any(|&(lo, hi)| bits >= lo && bits <= hi)
+  } else {
+    let idx = ranges.partition_point(|&(lo, _)| lo <= bits);
+    idx > 0 && bits <= ranges[idx - 1].1
   }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostPatternSet {
   wildcard: bool,
-  ips: IpTable,
-  exact: DomainTable,
-  suffixes: DomainTable,
+  ips: PortTable<IpAddr>,
+  exact: PortTable<String>,
+  suffixes: PortTable<String>,
   min_suffix_len: usize,
   max_suffix_len: usize,
   suffix_len_mask: u64,
@@ -262,17 +254,6 @@ enum ParsedHost<'a> {
   Domain(Cow<'a, str>, Option<u16>),
 }
 impl HostPatternSet {
-  fn insert_port<K: Eq + std::hash::Hash>(map: &mut HashMap<K, PortMatcher>, key: K, port: Option<u16>) {
-    match map.entry(key) {
-      std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().add(port),
-      std::collections::hash_map::Entry::Vacant(e) => {
-        e.insert(match port {
-          None => PortMatcher::Any,
-          Some(p) => PortMatcher::Single(p),
-        });
-      }
-    }
-  }
   fn insert_suffix(&mut self, domain: String, port: Option<u16>) {
     let len = domain.len();
     if self.suffixes.is_empty() {
@@ -320,32 +301,10 @@ impl HostPatternSet {
       }
     }
     if !self.any_v4 && !v4.is_empty() {
-      v4.sort_unstable();
-      let mut merged: Vec<(u32, u32)> = Vec::with_capacity(v4.len());
-      for (lo, hi) in v4 {
-        if let Some(last) = merged.last_mut()
-          && lo <= last.1.saturating_add(1)
-        {
-          last.1 = last.1.max(hi);
-        } else {
-          merged.push((lo, hi));
-        }
-      }
-      self.v4_cidrs = merged;
+      self.v4_cidrs = merge_cidr_ranges(v4, |x| x.saturating_add(1));
     }
     if !self.any_v6 && !v6.is_empty() {
-      v6.sort_unstable();
-      let mut merged: Vec<(u128, u128)> = Vec::with_capacity(v6.len());
-      for (lo, hi) in v6 {
-        if let Some(last) = merged.last_mut()
-          && lo <= last.1.saturating_add(1)
-        {
-          last.1 = last.1.max(hi);
-        } else {
-          merged.push((lo, hi));
-        }
-      }
-      self.v6_cidrs = merged;
+      self.v6_cidrs = merge_cidr_ranges(v6, |x| x.saturating_add(1));
     }
   }
   crate::fwd_methods! {
@@ -354,36 +313,8 @@ impl HostPatternSet {
     #[inline]
     fn matches_cidr(&self, ip: IpAddr) -> bool {
       match ip {
-        IpAddr::V4(a) => {
-          if self.any_v4 {
-            return true;
-          }
-          if self.v4_cidrs.is_empty() {
-            return false;
-          }
-          let bits = u32::from(a);
-          if self.v4_cidrs.len() <= 8 {
-            self.v4_cidrs.iter().any(|&(lo, hi)| bits >= lo && bits <= hi)
-          } else {
-            let idx = self.v4_cidrs.partition_point(|&(lo, _)| lo <= bits);
-            idx > 0 && bits <= self.v4_cidrs[idx - 1].1
-          }
-        }
-        IpAddr::V6(a) => {
-          if self.any_v6 {
-            return true;
-          }
-          if self.v6_cidrs.is_empty() {
-            return false;
-          }
-          let bits = u128::from(a);
-          if self.v6_cidrs.len() <= 8 {
-            self.v6_cidrs.iter().any(|&(lo, hi)| bits >= lo && bits <= hi)
-          } else {
-            let idx = self.v6_cidrs.partition_point(|&(lo, _)| lo <= bits);
-            idx > 0 && bits <= self.v6_cidrs[idx - 1].1
-          }
-        }
+        IpAddr::V4(a) => search_cidr_ranges(self.any_v4, &self.v4_cidrs, u32::from(a)),
+        IpAddr::V6(a) => search_cidr_ranges(self.any_v6, &self.v6_cidrs, u128::from(a)),
       }
     }
     #[inline]

@@ -415,20 +415,6 @@ impl HeaderPatch {
       }
     }
   }
-  pub(crate) fn merged(&self, other: &Self) -> Self {
-    if other.is_empty() {
-      return self.clone();
-    }
-    if self.is_empty() {
-      return other.clone();
-    }
-    let a = self.entries();
-    let b = other.entries();
-    let mut ops = Vec::with_capacity(a.len() + b.len());
-    ops.extend_from_slice(a);
-    ops.extend_from_slice(b);
-    Self { repr: PatchRepr::Many(Arc::new(HeaderPatchInner::new(ops))) }
-  }
   fwd_methods! {
     pub fn new() -> Self { Self::default() }
     #[inline]

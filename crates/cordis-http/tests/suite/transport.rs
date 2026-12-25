@@ -522,7 +522,7 @@ http_test!(deterministic_config_decode_and_redirect_errors_perform_zero_retries,
   })
   .await;
   let (ctx, http) = http_default();
-  let retry_cfg = RetryConfig { max_retries: Some(3), delay: Some(10), backoff_factor: Some(1.0), max_delay: Some(50), jitter: None, status_codes: None, methods: None };
+  let retry_cfg = RetryConfig { max_retries: Some(3), delay: Some(10), backoff_factor: Some(1.0), max_delay: Some(50), jitter: None, status_codes: None, methods: None, ..RetryConfig::default() };
   let fetch_attempts = Arc::new(AtomicUsize::new(0));
   let attempts_clone = Arc::clone(&fetch_attempts);
   let _hook = ctx
@@ -900,6 +900,7 @@ fn config_validation_and_postcard_round_trips() {
       jitter: Some(true),
       status_codes: Some(vec![429, 503]),
       methods: Some(vec!["GET".into(), "HEAD".into()]),
+      ..RetryConfig::default()
     }),
     headers: HeaderPatch::new().set("x-token", "abc").omit("x-drop"),
     ..HttpConfig::default()
@@ -4136,6 +4137,256 @@ http_test!(native_request_body_variants_retries_and_native_stream_uploads, {
   assert_eq!(r_sized.headers.get("x-seen-cl"), Some("7"));
   assert_eq!(r_sized.headers.get("x-seen-ct"), Some("application/octet-stream"));
   assert_eq!(r_sized.bytes().await.unwrap().as_ref(), b"abcdefg");
+
+  ctx.fiber().dispose().await.unwrap();
+});
+
+#[cfg(feature = "compression")]
+http_test!(zstd_window_bomb_and_concatenated_frames_regression, {
+  use cordis_http::CompressionEncoding;
+  use cordis_http::codec::{compress_bytes, decompress_bytes};
+
+  // 1. Real 9-byte Zstd frame declaring windowLog=27 (128 MiB) must be rejected immediately by window_log_max=23 cap.
+  let window_bomb: [u8; 9] = [0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x88, 0x01, 0x00, 0x00];
+  let err = expect_err_code(decompress_bytes(CompressionEncoding::Zstd, &window_bomb, Some(64 * 1024 * 1024), Some(100)), HttpErrorCode::DecodeError);
+  assert!(err.message().contains("decompress:"), "expected zstd decode error, got: {}", err.message());
+
+  // 2. Concatenated Zstd frames (3 independent frames) decompress cleanly in both decompress_bytes and live streaming HTTP.
+  let f1 = compress_bytes(CompressionEncoding::Zstd, b"alpha-frame-1;").unwrap();
+  let f2 = compress_bytes(CompressionEncoding::Zstd, b"beta-frame-2;").unwrap();
+  let f3 = compress_bytes(CompressionEncoding::Zstd, b"gamma-frame-3").unwrap();
+  let mut concat_zstd = Vec::with_capacity(f1.len() + f2.len() + f3.len());
+  concat_zstd.extend_from_slice(&f1);
+  concat_zstd.extend_from_slice(&f2);
+  concat_zstd.extend_from_slice(&f3);
+  let decoded = decompress_bytes(CompressionEncoding::Zstd, &concat_zstd, Some(1024), Some(100)).unwrap();
+  assert_eq!(decoded, b"alpha-frame-1;beta-frame-2;gamma-frame-3");
+
+  // Budget enforced across concatenated Zstd frames (frame 1 fits in 20 bytes, frame 2 exceeds).
+  expect_err_code(decompress_bytes(CompressionEncoding::Zstd, &concat_zstd, Some(20), Some(100)), HttpErrorCode::DecodeError);
+
+  // 3. Concatenated Gzip members and corrupt/truncated gzip handling via flate2 (no hand-rolled header parser).
+  let g1 = compress_bytes(CompressionEncoding::Gzip, b"gz-part-1:").unwrap();
+  let g2 = compress_bytes(CompressionEncoding::Gzip, b"gz-part-2").unwrap();
+  let mut concat_gz = Vec::with_capacity(g1.len() + g2.len());
+  concat_gz.extend_from_slice(&g1);
+  concat_gz.extend_from_slice(&g2);
+  assert_eq!(decompress_bytes(CompressionEncoding::Gzip, &concat_gz, Some(1024), Some(100)).unwrap(), b"gz-part-1:gz-part-2");
+  expect_err_code(decompress_bytes(CompressionEncoding::Gzip, &concat_gz, Some(12), Some(100)), HttpErrorCode::DecodeError);
+  let mut corrupt_gz = g1.clone();
+  let last = corrupt_gz.len() - 1;
+  corrupt_gz[last] ^= 0xFF;
+  expect_err_code(decompress_bytes(CompressionEncoding::Gzip, &corrupt_gz, Some(1024), Some(100)), HttpErrorCode::DecodeError);
+  let mut trailing_garbage = g1.clone();
+  trailing_garbage.extend_from_slice(b"not-gzip");
+  expect_err_code(decompress_bytes(CompressionEncoding::Gzip, &trailing_garbage, Some(1024), Some(100)), HttpErrorCode::DecodeError);
+
+  // 4. Live HTTP server serving window bomb and split concatenated Zstd frames.
+  let (bomb_s, f1_s, f2_s, f3_s) = (window_bomb.to_vec(), f1.clone(), f2.clone(), f3.clone());
+  let server = RouteServer::new()
+    .route("/zstd-window-bomb", move |_| RouteAction::raw(http_raw_response(200, &[("Content-Encoding", "zstd"), ("Content-Length", &bomb_s.len().to_string())], &bomb_s), false))
+    .route("/zstd-concat", move |_| {
+      let wire = http_chunked_typed("text/plain", &[&f1_s, &f2_s, &f3_s], false);
+      // Inject Content-Encoding: zstd header on chunked response.
+      let mut out = b"HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+      let body_start = wire.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+      out.extend_from_slice(&wire[body_start..]);
+      RouteAction::raw(out, false)
+    })
+    .spawn()
+    .await;
+  let (ctx, http) = http_with_base(server.url());
+  let bomb_resp = http.get("/zstd-window-bomb").send().await.unwrap();
+  expect_err_code(bomb_resp.bytes().await, HttpErrorCode::DecodeError);
+  let concat_resp = http.get("/zstd-concat").send().await.unwrap();
+  assert_eq!(concat_resp.text().await.unwrap(), "alpha-frame-1;beta-frame-2;gamma-frame-3");
+  ctx.fiber().dispose().await.unwrap();
+});
+
+#[cfg(feature = "compression")]
+http_test!(current_thread small_chunk_stacked_and_high_expansion_decompression_offloads, {
+  use cordis_http::codec::compress_bytes;
+  use cordis_http::CompressionEncoding;
+
+  // Highly compressible 512 KiB payload compressed with stacked zstd -> gzip (< 8 KiB on the wire).
+  let raw = vec![b'A'; 512 * 1024];
+  let zstd_once = compress_bytes(CompressionEncoding::Zstd, &raw).unwrap();
+  let stacked = compress_bytes(CompressionEncoding::Gzip, &zstd_once).unwrap();
+  assert!(zstd_once.len() < 8 * 1024, "single-layer payload must be < 8 KiB");
+  assert!(stacked.len() < 8 * 1024, "stacked payload must be < 8 KiB");
+
+  let (stacked_s, single_s) = (stacked.clone(), zstd_once.clone());
+  let server = RouteServer::new()
+    .route("/stacked", move |_| {
+      RouteAction::raw(http_raw_response(200, &[("Content-Encoding", "zstd, gzip"), ("Content-Length", &stacked_s.len().to_string())], &stacked_s), false)
+    })
+    .route("/high-exp", move |_| {
+      RouteAction::raw(http_raw_response(200, &[("Content-Encoding", "zstd"), ("Content-Length", &single_s.len().to_string())], &single_s), false)
+    })
+    .spawn()
+    .await;
+
+  let (ctx, http) = http_with_base(server.url());
+  let ticks = Arc::new(AtomicUsize::new(0));
+  let ticks_bg = Arc::clone(&ticks);
+  let ticker = tokio::spawn(async move {
+    for _ in 0..8 {
+      ticks_bg.fetch_add(1, Ordering::SeqCst);
+      tokio::task::yield_now().await;
+    }
+  });
+
+  // Both stacked (< 8 KiB wire) and high-expansion single-layer (< 8 KiB wire, ratio disabled) decompress cleanly on current_thread without starving concurrent tasks.
+  let stacked_bytes = http.get("/stacked").max_decompression_ratio(0).send().await.unwrap().bytes().await.unwrap();
+  assert_eq!(stacked_bytes.len(), raw.len());
+  let high_exp_bytes = http.get("/high-exp").max_decompression_ratio(0).send().await.unwrap().bytes().await.unwrap();
+  assert_eq!(high_exp_bytes.len(), raw.len());
+  ticker.await.unwrap();
+  assert_eq!(ticks.load(Ordering::SeqCst), 8);
+
+  // Stacked decompression with tight ratio limit still rejects bombs cleanly.
+  let bomb_resp = http.get("/stacked").max_decompression_ratio(10).send().await.unwrap();
+  expect_err_code(bomb_resp.bytes().await, HttpErrorCode::DecodeError);
+
+  ctx.fiber().dispose().await.unwrap();
+});
+
+http_test!(final_attempt_non_get_timeout_reports_actual_method, {
+  // 1. Overall timeout on final attempt (both max_retries=0 and after exhausting retries) must report POST/PUT/DELETE/PATCH, never GET.
+  let stall_srv = spawn_stalling_server(Vec::new(), None).await;
+  let (ctx, http) = http_with_base(stall_srv.url());
+  for method in ["POST", "PUT", "DELETE", "PATCH"] {
+    let err = expect_err_code(http.request("/stall", req().method(method).body("payload").timeout(40)).await, HttpErrorCode::Timeout);
+    assert_eq!(err.method(), Some(method), "final-attempt timeout misreported method: {err}");
+    assert!(err.message().contains(method), "timeout message must mention {method}: {}", err.message());
+  }
+
+  // Also test when retries are configured and the FINAL attempt (attempt 1) times out.
+  let attempts = Arc::new(AtomicUsize::new(0));
+  let attempts_s = Arc::clone(&attempts);
+  let retry_then_stall = RouteServer::new()
+    .route("/flaky-stall", move |_| if attempts_s.fetch_add(1, Ordering::SeqCst) == 0 { RouteAction::status(503, b"retry", false) } else { RouteAction::stall(Vec::new(), None) })
+    .spawn()
+    .await;
+  let err_retry = expect_err_code(
+    http.put(retry_then_stall.url_for("/flaky-stall")).body("update").timeout(60).retry(RetryConfig::new().max_retries(1).delay(0).max_delay(0).jitter(false).methods(["PUT"])).send().await,
+    HttpErrorCode::Timeout,
+  );
+  assert_eq!(err_retry.method(), Some("PUT"), "retried final-attempt timeout misreported method: {err_retry}");
+  assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+  // 2. Streaming body deadline timeout on a POST request must also report POST, not GET.
+  let body_stall = spawn_stalling_server(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart".to_vec(), None).await;
+  let resp = http.post(body_stall.url_for("/stream-stall")).body("req").timeout(50).send().await.unwrap();
+  let stream_err = expect_err_code(resp.bytes().await, HttpErrorCode::Timeout);
+  assert_eq!(stream_err.method(), Some("POST"), "streaming body deadline misreported method: {stream_err}");
+
+  ctx.fiber().dispose().await.unwrap();
+});
+
+http_test!(retry_budget_exhaustion_replenishment_and_host_isolation, {
+  use cordis_http::RetryBudgetConfig;
+
+  // Config validation and postcard round-trip for RetryBudgetConfig.
+  let valid_budget = RetryBudgetConfig::new().ttl_ms(10_000).min_retries_per_sec(0).retry_ratio(0.5);
+  let valid_retry = RetryConfig::new().max_retries(5).delay(0).max_delay(0).jitter(false).budget(valid_budget);
+  validate_http_config(&HttpConfig::new().retry(valid_retry.clone())).unwrap();
+  let cfg_bytes = to_postcard_bytes(&HttpConfig::new().retry(valid_retry.clone())).unwrap();
+  let cfg_back: HttpConfig = from_postcard_bytes(&cfg_bytes).unwrap();
+  assert_eq!(cfg_back.retry, Some(valid_retry.clone()));
+
+  assert!(validate_http_config(&HttpConfig::new().retry(RetryConfig::new().budget(RetryBudgetConfig::new().ttl_ms(0)))).is_err());
+  assert!(validate_http_config(&HttpConfig::new().retry(RetryConfig::new().budget(RetryBudgetConfig::new().retry_ratio(-0.1)))).is_err());
+  assert!(validate_http_config(&HttpConfig::new().retry(RetryConfig::new().budget(RetryBudgetConfig::new().retry_ratio(1.5)))).is_err());
+  assert!(validate_http_config(&HttpConfig::new().retry(RetryConfig::new().budget(RetryBudgetConfig::new().retry_ratio(f64::NAN)))).is_err());
+
+  let hits_a = Arc::new(AtomicUsize::new(0));
+  let hits_a_s = Arc::clone(&hits_a);
+  let srv_a = RouteServer::new()
+    .route("/fail", move |_| {
+      hits_a_s.fetch_add(1, Ordering::SeqCst);
+      RouteAction::status(503, b"down", true)
+    })
+    .ok("/ok", b"ok")
+    .spawn()
+    .await;
+
+  let hits_b = Arc::new(AtomicUsize::new(0));
+  let hits_b_s = Arc::clone(&hits_b);
+  let srv_b =
+    RouteServer::new().route("/flaky", move |_| if hits_b_s.fetch_add(1, Ordering::SeqCst) == 0 { RouteAction::status(503, b"once", true) } else { RouteAction::ok(b"recovered-b") }).spawn().await;
+
+  // Budget: 0 min reserve, 0.5 retry_ratio -> every 2 initial requests fund 1 retry.
+  let (ctx, http) = http_client(HttpConfig::new().retry(valid_retry));
+
+  // Request 1 to srv_a: deposits 0.5 (< 1.0) -> 0 retries (1 total hit).
+  let r1 = http.get(srv_a.url_for("/fail")).send().await.unwrap();
+  assert_eq!((r1.status, hits_a.load(Ordering::SeqCst)), (503, 1));
+
+  // Request 2 to srv_a: deposits 0.5 (total 1.0) -> withdraws 1.0 -> 1 retry (2 hits -> 3 cumulative), then stops despite max_retries=5!
+  let r2 = http.get(srv_a.url_for("/fail")).send().await.unwrap();
+  assert_eq!((r2.status, hits_a.load(Ordering::SeqCst)), (503, 3));
+
+  // Replenish srv_a budget with 2 successful /ok requests (+1.0 tokens).
+  assert_eq!(get_text(&http, &srv_a.url_for("/ok")).await, "ok");
+  assert_eq!(get_text(&http, &srv_a.url_for("/ok")).await, "ok");
+
+  // Request 3 to srv_a: deposits 0.5 (total 1.5) -> withdraws 1.0 -> 1 retry (2 hits -> 5 cumulative), remaining 0.5 blocks further retries.
+  let r3 = http.get(srv_a.url_for("/fail")).send().await.unwrap();
+  assert_eq!((r3.status, hits_a.load(Ordering::SeqCst)), (503, 5));
+
+  // Per-authority isolation: srv_b (distinct port) has its own budget and is unaffected by srv_a exhaustion.
+  let rb_cfg = RetryConfig::new().max_retries(2).delay(0).max_delay(0).jitter(false).budget(RetryBudgetConfig::new().ttl_ms(10_000).min_retries_per_sec(1).retry_ratio(0.0));
+  let rb = http.get(srv_b.url_for("/flaky")).retry(rb_cfg).send().await.unwrap();
+  assert_eq!((rb.status, rb.text().await.unwrap().as_str(), hits_b.load(Ordering::SeqCst)), (200, "recovered-b", 2));
+
+  ctx.fiber().dispose().await.unwrap();
+});
+
+http_test!(retry_custom_classifier_overrides_and_falls_back, {
+  use cordis_http::RetryDecision;
+
+  let hits_418 = Arc::new(AtomicUsize::new(0));
+  let hits_418_s = Arc::clone(&hits_418);
+  let hits_503_no = Arc::new(AtomicUsize::new(0));
+  let hits_503_no_s = Arc::clone(&hits_503_no);
+  let hits_503_def = Arc::new(AtomicUsize::new(0));
+  let hits_503_def_s = Arc::clone(&hits_503_def);
+
+  let server = RouteServer::new()
+    .route("/teapot", move |_| if hits_418_s.fetch_add(1, Ordering::SeqCst) == 0 { RouteAction::status(418, b"teapot", true) } else { RouteAction::ok(b"brewed") })
+    .route("/no-retry-503", move |_| {
+      hits_503_no_s.fetch_add(1, Ordering::SeqCst);
+      RouteAction::raw(http_raw_response(503, &[("X-No-Retry", "1"), ("Content-Length", "4")], b"stop"), true)
+    })
+    .route("/default-503", move |_| if hits_503_def_s.fetch_add(1, Ordering::SeqCst) == 0 { RouteAction::status(503, b"retry", true) } else { RouteAction::ok(b"default-ok") })
+    .spawn()
+    .await;
+
+  let base_retry = RetryConfig::new().max_retries(2).delay(0).max_delay(0).jitter(false).classify(|res| match res {
+    Ok(resp) if resp.status == 418 => RetryDecision::Retry,
+    Ok(resp) if resp.headers.get("x-no-retry") == Some("1") => RetryDecision::NoRetry,
+    _ => RetryDecision::Default,
+  });
+
+  // Partial override merge preserves inherited classifier.
+  let merged = base_retry.merge(&RetryConfig::new().max_retries(3));
+  assert!(merged.classifier.is_some());
+  assert_eq!(merged.max_retries, Some(3));
+
+  let (ctx, http) = http_client(HttpConfig::new().base_url(server.url()).retry(merged));
+
+  // 1. RetryDecision::Retry forces retry on 418 (not in default status_codes).
+  let r1 = http.get("/teapot").send().await.unwrap();
+  assert_eq!((r1.status, r1.text().await.unwrap().as_str(), hits_418.load(Ordering::SeqCst)), (200, "brewed", 2));
+
+  // 2. RetryDecision::NoRetry suppresses retry on 503 with X-No-Retry: 1.
+  let r2 = http.get("/no-retry-503").send().await.unwrap();
+  assert_eq!((r2.status, hits_503_no.load(Ordering::SeqCst)), (503, 1));
+
+  // 3. RetryDecision::Default delegates to standard 503 retry policy.
+  let r3 = http.get("/default-503").send().await.unwrap();
+  assert_eq!((r3.status, r3.text().await.unwrap().as_str(), hits_503_def.load(Ordering::SeqCst)), (200, "default-ok", 2));
 
   ctx.fiber().dispose().await.unwrap();
 });

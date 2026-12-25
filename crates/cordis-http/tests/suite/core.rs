@@ -119,12 +119,22 @@ fn test_policy(delay: u64, max_delay: u64, backoff_factor: f64, jitter: bool) ->
     jitter: Some(jitter),
     methods: None,
     status_codes: None,
+    ..RetryConfig::default()
   })
 }
 
 #[test]
 fn jitter_defaults_to_true_and_can_be_disabled() {
-  let default_policy = resolve_retry_policy(&RetryConfig { max_retries: Some(2), delay: Some(100), max_delay: Some(1000), backoff_factor: Some(2.0), jitter: None, methods: None, status_codes: None });
+  let default_policy = resolve_retry_policy(&RetryConfig {
+    max_retries: Some(2),
+    delay: Some(100),
+    max_delay: Some(1000),
+    backoff_factor: Some(2.0),
+    jitter: None,
+    methods: None,
+    status_codes: None,
+    ..RetryConfig::default()
+  });
   assert!(default_policy.jitter);
   let no_jitter = test_policy(100, 500, 2.0, false);
   assert!(!no_jitter.jitter);
@@ -1277,7 +1287,16 @@ http_test!(redirect_follow_manual_and_error, {
 #[cfg(not(target_arch = "wasm32"))]
 http_test!(retry_policy_backoff_retry_after_and_live_retries, {
   // Unit checks on retry helpers
-  let policy = resolve_retry_policy(&RetryConfig { max_retries: Some(3), delay: Some(100), backoff_factor: Some(2.0), max_delay: Some(500), jitter: Some(false), status_codes: None, methods: None });
+  let policy = resolve_retry_policy(&RetryConfig {
+    max_retries: Some(3),
+    delay: Some(100),
+    backoff_factor: Some(2.0),
+    max_delay: Some(500),
+    jitter: Some(false),
+    status_codes: None,
+    methods: None,
+    ..RetryConfig::default()
+  });
   assert_eq!(policy.max_retries, 3);
   assert_eq!(compute_backoff_delay(&policy, 0), Duration::from_millis(100));
   assert_eq!(compute_backoff_delay(&policy, 1), Duration::from_millis(200));
@@ -1303,7 +1322,7 @@ http_test!(retry_policy_backoff_retry_after_and_live_retries, {
   })
   .await;
   let (_ctx, http) = http_client(HttpConfig {
-    retry: Some(RetryConfig { max_retries: Some(3), delay: Some(10), backoff_factor: Some(1.0), max_delay: Some(50), jitter: None, status_codes: None, methods: None }),
+    retry: Some(RetryConfig { max_retries: Some(3), delay: Some(10), backoff_factor: Some(1.0), max_delay: Some(50), jitter: None, status_codes: None, methods: None, ..RetryConfig::default() }),
     ..HttpConfig::default()
   });
   // GET retries and succeeds on 3rd try
@@ -1364,7 +1383,7 @@ http_test!(retry_after_http_date_parsing_and_live_max_delay_clamping, {
   })
   .await;
   let (_ctx, http) = http_client(HttpConfig {
-    retry: Some(RetryConfig { max_retries: Some(2), delay: Some(5), backoff_factor: Some(1.0), max_delay: Some(10), jitter: Some(false), status_codes: None, methods: None }),
+    retry: Some(RetryConfig { max_retries: Some(2), delay: Some(5), backoff_factor: Some(1.0), max_delay: Some(10), jitter: Some(false), status_codes: None, methods: None, ..RetryConfig::default() }),
     ..HttpConfig::default()
   });
   let started = std::time::Instant::now();
@@ -1818,7 +1837,7 @@ http_test!(builder_options_cookies_redirects_limits_retry_abort_and_ssrf, {
   // retry
   let retry_text = http
     .get("/flaky")
-    .retry(RetryConfig { max_retries: Some(2), delay: Some(5), backoff_factor: Some(1.0), max_delay: Some(20), jitter: Some(false), status_codes: None, methods: None })
+    .retry(RetryConfig { max_retries: Some(2), delay: Some(5), backoff_factor: Some(1.0), max_delay: Some(20), jitter: Some(false), status_codes: None, methods: None, ..RetryConfig::default() })
     .send()
     .await
     .unwrap()
@@ -2641,6 +2660,7 @@ async fn fluent_http_config_and_retry_config_builders_parity_and_live_request() 
     jitter: Some(false),
     methods: Some(vec!["GET".into(), "HEAD".into()]),
     status_codes: Some(vec![429, 503]),
+    ..RetryConfig::default()
   };
   assert_eq!(retry_fluent, retry_literal);
   validate_http_config(&HttpConfig::new().retry(retry_fluent.clone())).unwrap();
