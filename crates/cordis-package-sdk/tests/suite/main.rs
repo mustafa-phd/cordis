@@ -124,4 +124,5 @@ pub(crate) mod common {
 
 #[cfg(all(feature = "runtime", feature = "std"))]
 mod runtime_and_rpc;
+mod wasi_wrappers;
 mod wire_and_config;

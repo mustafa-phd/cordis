@@ -12,6 +12,8 @@ default = ["runtime", "std"]
 std = ["cordis-package-wasm/std"]
 runtime = ["std", "dep:wit-bindgen"]
 ssr = ["cordis-package-wasm/ssr"]
+wasi-http = ["dep:wit-bindgen"]
+wasi-cloud = ["dep:wit-bindgen"]
 
 [dependencies]
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
