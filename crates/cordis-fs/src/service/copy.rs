@@ -211,8 +211,12 @@ impl Fs {
           let mut entries = self.readdir_stream(&sd).await?;
           let mut children = Vec::new();
           while let Some(ent) = entries.next().await.transpose()? {
-            let child_dc = dc.as_ref().map(|d| join_child_url(d, &ent.name)).transpose()?;
-            children.push(CopyTask::Visit { src: join_child_url(&sd, &ent.name)?, dst: join_child_url(&dd, &ent.name)?, dst_canon: child_dc, depth: depth + 1 });
+            children.push(CopyTask::Visit {
+              src: join_child_url(&sd, &ent.name)?,
+              dst: join_child_url(&dd, &ent.name)?,
+              dst_canon: dc.as_ref().map(|d| join_child_url(d, &ent.name)).transpose()?,
+              depth: depth + 1,
+            });
           }
           if canon.is_some() || dst_mtime.is_some() {
             stack.push(CopyTask::LeaveDir { canon, dst_mtime });

@@ -1323,38 +1323,41 @@ async fn local_copy_preserve_timestamps_dereference_and_confinement() {
     root.symlink("../a", "mutual/b/to_a");
     assert_eq!(fs.copy_with(root.url("mutual"), root.url("mutual_dst"), CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::InvalidPath);
 
-    // Symlink targeting the destination (including via symlinked parent), its parent, or a destination subdirectory fails immediately with InvalidPath.
-    root.mkdir("dst_containment/real_parent");
-    root.symlink("real_parent", "dst_containment/link_parent");
-    root.mkdir("dst_containment/to_dst_src");
-    root.symlink("../real_parent/to_dst_out", "dst_containment/to_dst_src/out");
+    // Symlink targeting destination, destination's parent, or a destination subdirectory fails with InvalidPath and creates zero nested dirs.
+    root.mkdir("dst_contain/to_dst_src");
+    root.symlink("../to_dst_out", "dst_contain/to_dst_src/out");
     assert_eq!(
-      fs.copy_with(root.url("dst_containment/to_dst_src"), root.url("dst_containment/link_parent/to_dst_out"), CopyOptions { recursive: true, dereference: true, ..Default::default() })
-        .await
-        .unwrap_err()
-        .code,
+      fs.copy_with(root.url("dst_contain/to_dst_src"), root.url("dst_contain/to_dst_out"), CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code,
       FsErrorCode::InvalidPath
     );
-    assert!(!root.join("dst_containment/real_parent/to_dst_out/out").exists());
+    assert!(!root.join("dst_contain/to_dst_out/out").exists());
 
-    root.mkdir("dst_containment/to_parent_src");
-    root.symlink("..", "dst_containment/to_parent_src/up");
+    root.mkdir("dst_contain/to_parent_src");
+    root.symlink("..", "dst_contain/to_parent_src/parent");
     assert_eq!(
-      fs.copy_with(root.url("dst_containment/to_parent_src"), root.url("dst_containment/to_parent_out"), CopyOptions { recursive: true, dereference: true, ..Default::default() })
-        .await
-        .unwrap_err()
-        .code,
+      fs.copy_with(root.url("dst_contain/to_parent_src"), root.url("dst_contain/to_parent_out"), CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code,
       FsErrorCode::InvalidPath
     );
-    assert!(!root.join("dst_containment/to_parent_out/up").exists());
+    assert!(!root.join("dst_contain/to_parent_out/parent").exists());
 
-    root.mkdir("dst_containment/to_sub_src/sub");
-    root.symlink("../../to_sub_out/sub", "dst_containment/to_sub_src/sub/loop");
+    root.mkdir("dst_contain/to_sub_src/sub");
+    root.symlink("../../to_sub_out/sub", "dst_contain/to_sub_src/sub/loop");
     assert_eq!(
-      fs.copy_with(root.url("dst_containment/to_sub_src"), root.url("dst_containment/to_sub_out"), CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code,
+      fs.copy_with(root.url("dst_contain/to_sub_src"), root.url("dst_contain/to_sub_out"), CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code,
       FsErrorCode::InvalidPath
     );
-    assert!(!root.join("dst_containment/to_sub_out/sub/loop").exists());
+    assert!(!root.join("dst_contain/to_sub_out/sub/loop").exists());
+
+    // Symlinked destination parent still canonicalizes and rejects destination containment.
+    root.mkdir("dst_contain/real_base");
+    root.symlink("real_base", "dst_contain/alias_base");
+    root.mkdir("dst_contain/alias_src");
+    root.symlink("../real_base/alias_out", "dst_contain/alias_src/out");
+    assert_eq!(
+      fs.copy_with(root.url("dst_contain/alias_src"), root.url("dst_contain/alias_base/alias_out"), CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code,
+      FsErrorCode::InvalidPath
+    );
+    assert!(!root.join("dst_contain/real_base/alias_out/out").exists());
 
     // Copying a subdirectory into its parent directory remains valid under dereference: true.
     root.write("sub_to_parent/sub/ok.txt", "ok-local");

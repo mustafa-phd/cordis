@@ -1149,35 +1149,32 @@ async fn memory_and_cross_mount_copy_preserve_timestamps_and_dereference() {
   fs.symlink("../a", "memory:///mutual/b/to_a").await.unwrap();
   assert_eq!(fs.copy_with("memory:///mutual", "memory:///mutual_dst", CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::InvalidPath);
 
-  // Symlink targeting the destination, its parent, or a destination subdirectory fails immediately with InvalidPath.
-  fs.mkdir_all("memory:///dst_containment/to_dst_src").await.unwrap();
-  fs.symlink("../to_dst_out", "memory:///dst_containment/to_dst_src/out").await.unwrap();
+  // Symlink targeting destination, destination's parent, or a destination subdirectory fails with InvalidPath and creates zero nested dirs.
+  fs.mkdir_all("memory:///dst_contain/to_dst_src").await.unwrap();
+  fs.symlink("../to_dst_out", "memory:///dst_contain/to_dst_src/out").await.unwrap();
   assert_eq!(
-    fs.copy_with("memory:///dst_containment/to_dst_src", "memory:///dst_containment/to_dst_out", CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code,
+    fs.copy_with("memory:///dst_contain/to_dst_src", "memory:///dst_contain/to_dst_out", CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code,
     FsErrorCode::InvalidPath
   );
-  assert!(!fs.exists("memory:///dst_containment/to_dst_out/out").await.unwrap());
+  assert!(!fs.exists("memory:///dst_contain/to_dst_out/out").await.unwrap());
 
-  fs.mkdir_all("memory:///dst_containment/to_parent_src").await.unwrap();
-  fs.symlink("..", "memory:///dst_containment/to_parent_src/up").await.unwrap();
+  fs.mkdir_all("memory:///dst_contain/to_parent_src").await.unwrap();
+  fs.symlink("..", "memory:///dst_contain/to_parent_src/parent").await.unwrap();
   assert_eq!(
-    fs.copy_with("memory:///dst_containment/to_parent_src", "memory:///dst_containment/to_parent_out", CopyOptions { recursive: true, dereference: true, ..Default::default() })
-      .await
-      .unwrap_err()
-      .code,
+    fs.copy_with("memory:///dst_contain/to_parent_src", "memory:///dst_contain/to_parent_out", CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code,
     FsErrorCode::InvalidPath
   );
-  assert!(!fs.exists("memory:///dst_containment/to_parent_out/up").await.unwrap());
+  assert!(!fs.exists("memory:///dst_contain/to_parent_out/parent").await.unwrap());
 
-  fs.mkdir_all("memory:///dst_containment/to_sub_src/sub").await.unwrap();
-  fs.symlink("../../to_sub_out/sub", "memory:///dst_containment/to_sub_src/sub/loop").await.unwrap();
+  fs.mkdir_all("memory:///dst_contain/to_sub_src/sub").await.unwrap();
+  fs.symlink("../../to_sub_out/sub", "memory:///dst_contain/to_sub_src/sub/loop").await.unwrap();
   assert_eq!(
-    fs.copy_with("memory:///dst_containment/to_sub_src", "memory:///dst_containment/to_sub_out", CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code,
+    fs.copy_with("memory:///dst_contain/to_sub_src", "memory:///dst_contain/to_sub_out", CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code,
     FsErrorCode::InvalidPath
   );
-  assert!(!fs.exists("memory:///dst_containment/to_sub_out/sub/loop").await.unwrap());
+  assert!(!fs.exists("memory:///dst_contain/to_sub_out/sub/loop").await.unwrap());
 
-  // Copying a subdirectory into its parent directory remains valid under dereference: true.
+  // Valid copy of a subdirectory into its parent directory still succeeds under dereference: true.
   fs.mkdir_all("memory:///sub_to_parent/sub").await.unwrap();
   fs.write_file("memory:///sub_to_parent/sub/ok.txt", "ok").await.unwrap();
   fs.copy_with("memory:///sub_to_parent/sub", "memory:///sub_to_parent", CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap();
