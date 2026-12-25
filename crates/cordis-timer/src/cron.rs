@@ -174,32 +174,25 @@ impl CronSchedule {
     }
     let (y0, mon, dom) = civil_from_days(days);
     let month_start_days = days - i64::from(dom - 1);
-    let (sy, sm, sd, cached_dm) = if (self.month & (1 << mon)) != 0 {
+    let (sy, sm) = if (self.month & (1 << mon)) != 0 {
       let dm = self.day_mask_with_start(y0, mon, Some(month_start_days));
-      if (dm & (1 << dom)) != 0 {
-        if let Some((nh, nm, ns)) = self.next_hms_same_day(h, m, s) {
-          return compose_secs(days, nh, nm, ns);
-        }
-        if let Some(d) = next_bit(u64::from(dm), dom + 1) {
-          return compose_secs(month_start_days + i64::from(d - 1), fh, fm, fs);
-        }
-        let (ny, nm) = if mon < 12 { (y0, mon + 1) } else { (y0.checked_add(1)?, 1) };
-        (ny, nm, 1, None)
-      } else {
-        if let Some(d) = next_bit(u64::from(dm), dom) {
-          return compose_secs(month_start_days + i64::from(d - 1), fh, fm, fs);
-        }
-        let (ny, nm) = if mon < 12 { (y0, mon + 1) } else { (y0.checked_add(1)?, 1) };
-        (ny, nm, 1, None)
+      if (dm & (1 << dom)) != 0
+        && let Some((nh, nm, ns)) = self.next_hms_same_day(h, m, s)
+      {
+        return compose_secs(days, nh, nm, ns);
       }
+      if let Some(d) = next_bit(u64::from(dm), dom + 1) {
+        return compose_secs(month_start_days + i64::from(d - 1), fh, fm, fs);
+      }
+      if mon < 12 { (y0, mon + 1) } else { (y0.checked_add(1)?, 1) }
     } else {
-      (y0, mon, dom, None)
+      (y0, mon)
     };
     for y in sy..=sy.saturating_add(40) {
       let mut mc = if y == sy { sm } else { 1 };
       while let Some(mo) = next_bit(u64::from(self.month), mc) {
-        let dm = if y == sy && mo == sm { cached_dm.unwrap_or_else(|| self.day_mask_with_start(y, mo, None)) } else { self.day_mask_with_start(y, mo, None) };
-        if let Some(d) = next_bit(u64::from(dm), if y == sy && mo == sm { sd } else { 1 }) {
+        let dm = self.day_mask_with_start(y, mo, None);
+        if let Some(d) = next_bit(u64::from(dm), 1) {
           return compose_secs(days_from_civil(y, mo, d), fh, fm, fs);
         }
         mc = mo + 1;
