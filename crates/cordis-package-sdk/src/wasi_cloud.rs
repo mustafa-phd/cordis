@@ -164,13 +164,6 @@ pub mod kv {
       &self.bucket
     }
   }
-
-  #[cfg(all(not(target_arch = "wasm32"), feature = "std"))]
-  impl Store {
-    pub(super) fn from_name(name: String) -> Self {
-      Self { name }
-    }
-  }
 }
 
 /// WASI runtime configuration (`wasi:config/store@0.2.0-rc.1`) wrapper.
@@ -374,273 +367,7 @@ mod imp {
   }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "std"))]
-mod imp {
-  use super::config::ConfigError;
-  use super::kv::{KeyResponse, KeyValueEntry, KvError, Store};
-  use super::logging::{Level, LogRecord};
-  use alloc::collections::{BTreeMap, BTreeSet};
-  use alloc::format;
-  use alloc::string::{String, ToString};
-  use alloc::vec::Vec;
-  use core::cell::RefCell;
-
-  /// In-memory WASI Cloud environment for native host unit testing.
-  #[derive(Debug, Clone)]
-  pub struct CloudMock {
-    stores: BTreeMap<String, BTreeMap<String, Vec<u8>>>,
-    denied_stores: BTreeSet<String>,
-    auto_create_stores: bool,
-    kv_page_size: Option<usize>,
-    config: BTreeMap<String, String>,
-    config_error: Option<ConfigError>,
-    logs: Vec<LogRecord>,
-  }
-
-  impl Default for CloudMock {
-    fn default() -> Self {
-      Self { stores: BTreeMap::new(), denied_stores: BTreeSet::new(), auto_create_stores: true, kv_page_size: None, config: BTreeMap::new(), config_error: None, logs: Vec::new() }
-    }
-  }
-
-  impl CloudMock {
-    pub fn new() -> Self {
-      Self::default()
-    }
-
-    /// Pre-creates a named KV store (use `""` for the default store).
-    pub fn with_store(mut self, name: impl Into<String>) -> Self {
-      self.stores.entry(name.into()).or_default();
-      self
-    }
-
-    /// Disables automatic store creation so unknown store names return [`KvError::NoSuchStore`].
-    pub fn strict_stores(mut self) -> Self {
-      self.auto_create_stores = false;
-      self
-    }
-
-    /// Marks `name` as returning [`KvError::AccessDenied`] on open.
-    pub fn deny_store(mut self, name: impl Into<String>) -> Self {
-      self.denied_stores.insert(name.into());
-      self
-    }
-
-    /// Sets the page size used by `Store::list_keys` cursor pagination.
-    pub fn with_kv_page_size(mut self, page_size: usize) -> Self {
-      self.kv_page_size = Some(page_size.max(1));
-      self
-    }
-
-    /// Inserts a pre-populated KV entry.
-    pub fn with_kv(mut self, store: impl Into<String>, key: impl Into<String>, value: impl Into<Vec<u8>>) -> Self {
-      self.stores.entry(store.into()).or_default().insert(key.into(), value.into());
-      self
-    }
-
-    /// Inserts a runtime configuration variable.
-    pub fn with_config(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-      self.config.insert(key.into(), value.into());
-      self
-    }
-
-    /// Forces all `config::get` / `config::get_all` calls to return `err`.
-    pub fn with_config_error(mut self, err: ConfigError) -> Self {
-      self.config_error = Some(err);
-      self
-    }
-
-    /// Inspects a stored KV value after running a test closure.
-    pub fn kv_entry(&self, store: &str, key: &str) -> Option<&[u8]> {
-      self.stores.get(store)?.get(key).map(Vec::as_slice)
-    }
-
-    /// Returns all captured log records in emission order.
-    pub fn logs(&self) -> &[LogRecord] {
-      &self.logs
-    }
-  }
-
-  std::thread_local! {
-    static CLOUD_MOCK: RefCell<Option<CloudMock>> = const { RefCell::new(None) };
-  }
-
-  struct RestoreCloudMock(Option<CloudMock>);
-  impl Drop for RestoreCloudMock {
-    fn drop(&mut self) {
-      CLOUD_MOCK.with(|cell| {
-        *cell.borrow_mut() = self.0.take();
-      });
-    }
-  }
-
-  /// Runs `f` with `mock` installed as the thread-local WASI Cloud backend, returning `(result, updated_mock)`.
-  pub fn with_cloud_mock<R>(mock: CloudMock, f: impl FnOnce() -> R) -> (R, CloudMock) {
-    let prev = CLOUD_MOCK.with(|cell| cell.borrow_mut().replace(mock));
-    let mut guard = RestoreCloudMock(prev);
-    let out = f();
-    let final_mock = CLOUD_MOCK.with(|cell| cell.borrow_mut().take()).unwrap_or_default();
-    CLOUD_MOCK.with(|cell| {
-      *cell.borrow_mut() = guard.0.take();
-    });
-    (out, final_mock)
-  }
-
-  fn with_mock_mut<R>(f: impl FnOnce(&mut CloudMock) -> Result<R, KvError>) -> Result<R, KvError> {
-    CLOUD_MOCK.with(|cell| {
-      let mut borrow = cell.borrow_mut();
-      let Some(mock) = borrow.as_mut() else {
-        return Err(KvError::Other(String::from("wasi:keyvalue is only available on wasm32 with `wasi-cloud` or inside `with_cloud_mock`")));
-      };
-      f(mock)
-    })
-  }
-
-  pub(super) fn kv_open(name: String) -> Result<Store, KvError> {
-    with_mock_mut(|mock| {
-      if mock.denied_stores.contains(&name) {
-        return Err(KvError::AccessDenied);
-      }
-      if !mock.stores.contains_key(&name) {
-        if mock.auto_create_stores {
-          mock.stores.insert(name.clone(), BTreeMap::new());
-        } else {
-          return Err(KvError::NoSuchStore);
-        }
-      }
-      Ok(Store::from_name(name))
-    })
-  }
-
-  pub(super) fn kv_get(store: &Store, key: &str) -> Result<Option<Vec<u8>>, KvError> {
-    with_mock_mut(|mock| {
-      let bucket = mock.stores.get(store.name()).ok_or(KvError::NoSuchStore)?;
-      Ok(bucket.get(key).cloned())
-    })
-  }
-
-  pub(super) fn kv_set(store: &Store, key: &str, value: &[u8]) -> Result<(), KvError> {
-    with_mock_mut(|mock| {
-      let bucket = mock.stores.get_mut(store.name()).ok_or(KvError::NoSuchStore)?;
-      bucket.insert(String::from(key), value.to_vec());
-      Ok(())
-    })
-  }
-
-  pub(super) fn kv_delete(store: &Store, key: &str) -> Result<(), KvError> {
-    with_mock_mut(|mock| {
-      let bucket = mock.stores.get_mut(store.name()).ok_or(KvError::NoSuchStore)?;
-      bucket.remove(key);
-      Ok(())
-    })
-  }
-
-  pub(super) fn kv_exists(store: &Store, key: &str) -> Result<bool, KvError> {
-    with_mock_mut(|mock| {
-      let bucket = mock.stores.get(store.name()).ok_or(KvError::NoSuchStore)?;
-      Ok(bucket.contains_key(key))
-    })
-  }
-
-  pub(super) fn kv_list_keys(store: &Store, cursor: Option<&str>) -> Result<KeyResponse, KvError> {
-    with_mock_mut(|mock| {
-      let bucket = mock.stores.get(store.name()).ok_or(KvError::NoSuchStore)?;
-      let start: usize = match cursor {
-        None => 0,
-        Some(raw) => raw.parse::<usize>().map_err(|_| KvError::Other(format!("invalid cursor \"{raw}\"")))?,
-      };
-      let all_keys: Vec<String> = bucket.keys().cloned().collect();
-      if start >= all_keys.len() {
-        return Ok(KeyResponse { keys: Vec::new(), cursor: None });
-      }
-      let end = match mock.kv_page_size {
-        Some(limit) => start.saturating_add(limit).min(all_keys.len()),
-        None => all_keys.len(),
-      };
-      let next_cursor = (end < all_keys.len()).then(|| end.to_string());
-      Ok(KeyResponse { keys: all_keys[start..end].to_vec(), cursor: next_cursor })
-    })
-  }
-
-  pub(super) fn kv_increment(store: &Store, key: &str, delta: i64) -> Result<i64, KvError> {
-    with_mock_mut(|mock| {
-      let bucket = mock.stores.get_mut(store.name()).ok_or(KvError::NoSuchStore)?;
-      let current = match bucket.get(key) {
-        None => 0i64,
-        Some(bytes) => {
-          let s = core::str::from_utf8(bytes).map_err(|e| KvError::Other(format!("non-utf8 counter value: {e}")))?;
-          s.parse::<i64>().map_err(|e| KvError::Other(format!("non-integer counter value: {e}")))?
-        }
-      };
-      let next = current.checked_add(delta).ok_or_else(|| KvError::Other(String::from("counter integer overflow")))?;
-      bucket.insert(String::from(key), next.to_string().into_bytes());
-      Ok(next)
-    })
-  }
-
-  pub(super) fn kv_get_many(store: &Store, keys: &[impl AsRef<str>]) -> Result<Vec<KeyValueEntry>, KvError> {
-    with_mock_mut(|mock| {
-      let bucket = mock.stores.get(store.name()).ok_or(KvError::NoSuchStore)?;
-      Ok(keys.iter().map(|k| (String::from(k.as_ref()), bucket.get(k.as_ref()).cloned())).collect())
-    })
-  }
-
-  pub(super) fn kv_set_many(store: &Store, entries: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> Result<(), KvError> {
-    with_mock_mut(|mock| {
-      let bucket = mock.stores.get_mut(store.name()).ok_or(KvError::NoSuchStore)?;
-      for (k, v) in entries {
-        bucket.insert(String::from(k.as_ref()), v.as_ref().to_vec());
-      }
-      Ok(())
-    })
-  }
-
-  pub(super) fn kv_delete_many(store: &Store, keys: &[impl AsRef<str>]) -> Result<(), KvError> {
-    with_mock_mut(|mock| {
-      let bucket = mock.stores.get_mut(store.name()).ok_or(KvError::NoSuchStore)?;
-      for k in keys {
-        bucket.remove(k.as_ref());
-      }
-      Ok(())
-    })
-  }
-
-  pub(super) fn config_get(key: &str) -> Result<Option<String>, ConfigError> {
-    CLOUD_MOCK.with(|cell| {
-      let borrow = cell.borrow();
-      let Some(mock) = borrow.as_ref() else {
-        return Err(ConfigError::Other(String::from("wasi:config is only available on wasm32 with `wasi-cloud` or inside `with_cloud_mock`")));
-      };
-      if let Some(err) = &mock.config_error {
-        return Err(err.clone());
-      }
-      Ok(mock.config.get(key).cloned())
-    })
-  }
-
-  pub(super) fn config_get_all() -> Result<Vec<(String, String)>, ConfigError> {
-    CLOUD_MOCK.with(|cell| {
-      let borrow = cell.borrow();
-      let Some(mock) = borrow.as_ref() else {
-        return Err(ConfigError::Other(String::from("wasi:config is only available on wasm32 with `wasi-cloud` or inside `with_cloud_mock`")));
-      };
-      if let Some(err) = &mock.config_error {
-        return Err(err.clone());
-      }
-      Ok(mock.config.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-    })
-  }
-
-  pub(super) fn logging_log(level: Level, context: &str, message: &str) {
-    CLOUD_MOCK.with(|cell| {
-      if let Some(mock) = cell.borrow_mut().as_mut() {
-        mock.logs.push(LogRecord { level, context: String::from(context), message: String::from(message) });
-      }
-    });
-  }
-}
-
-#[cfg(not(any(all(target_arch = "wasm32", feature = "wasi-cloud"), all(not(target_arch = "wasm32"), feature = "std"))))]
+#[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
 mod imp {
   use super::config::ConfigError;
   use super::kv::{KeyResponse, KeyValueEntry, KvError, Store};
@@ -651,36 +378,25 @@ mod imp {
   const UNSUPPORTED_KV: &str = "wasi:keyvalue requires wasm32 with the `wasi-cloud` feature";
   const UNSUPPORTED_CFG: &str = "wasi:config requires wasm32 with the `wasi-cloud` feature";
 
-  pub(super) fn kv_open(_name: String) -> Result<Store, KvError> {
-    Err(KvError::Other(String::from(UNSUPPORTED_KV)))
+  macro_rules! unsupported_kv_stubs {
+    ($($fn:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty;)+) => {
+      $(pub(super) fn $fn($($arg: $ty),*) -> Result<$ret, KvError> { Err(KvError::Other(String::from(UNSUPPORTED_KV))) })+
+    };
   }
-  pub(super) fn kv_get(_store: &Store, _key: &str) -> Result<Option<Vec<u8>>, KvError> {
-    Err(KvError::Other(String::from(UNSUPPORTED_KV)))
+
+  unsupported_kv_stubs! {
+    kv_open(_name: String) -> Store;
+    kv_get(_store: &Store, _key: &str) -> Option<Vec<u8>>;
+    kv_set(_store: &Store, _key: &str, _value: &[u8]) -> ();
+    kv_delete(_store: &Store, _key: &str) -> ();
+    kv_exists(_store: &Store, _key: &str) -> bool;
+    kv_list_keys(_store: &Store, _cursor: Option<&str>) -> KeyResponse;
+    kv_increment(_store: &Store, _key: &str, _delta: i64) -> i64;
+    kv_get_many(_store: &Store, _keys: &[impl AsRef<str>]) -> Vec<KeyValueEntry>;
+    kv_set_many(_store: &Store, _entries: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> ();
+    kv_delete_many(_store: &Store, _keys: &[impl AsRef<str>]) -> ();
   }
-  pub(super) fn kv_set(_store: &Store, _key: &str, _value: &[u8]) -> Result<(), KvError> {
-    Err(KvError::Other(String::from(UNSUPPORTED_KV)))
-  }
-  pub(super) fn kv_delete(_store: &Store, _key: &str) -> Result<(), KvError> {
-    Err(KvError::Other(String::from(UNSUPPORTED_KV)))
-  }
-  pub(super) fn kv_exists(_store: &Store, _key: &str) -> Result<bool, KvError> {
-    Err(KvError::Other(String::from(UNSUPPORTED_KV)))
-  }
-  pub(super) fn kv_list_keys(_store: &Store, _cursor: Option<&str>) -> Result<KeyResponse, KvError> {
-    Err(KvError::Other(String::from(UNSUPPORTED_KV)))
-  }
-  pub(super) fn kv_increment(_store: &Store, _key: &str, _delta: i64) -> Result<i64, KvError> {
-    Err(KvError::Other(String::from(UNSUPPORTED_KV)))
-  }
-  pub(super) fn kv_get_many(_store: &Store, _keys: &[impl AsRef<str>]) -> Result<Vec<KeyValueEntry>, KvError> {
-    Err(KvError::Other(String::from(UNSUPPORTED_KV)))
-  }
-  pub(super) fn kv_set_many(_store: &Store, _entries: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> Result<(), KvError> {
-    Err(KvError::Other(String::from(UNSUPPORTED_KV)))
-  }
-  pub(super) fn kv_delete_many(_store: &Store, _keys: &[impl AsRef<str>]) -> Result<(), KvError> {
-    Err(KvError::Other(String::from(UNSUPPORTED_KV)))
-  }
+
   pub(super) fn config_get(_key: &str) -> Result<Option<String>, ConfigError> {
     Err(ConfigError::Other(String::from(UNSUPPORTED_CFG)))
   }
@@ -689,6 +405,3 @@ mod imp {
   }
   pub(super) fn logging_log(_level: Level, _context: &str, _message: &str) {}
 }
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "std"))]
-pub use imp::{CloudMock, with_cloud_mock};

@@ -49,8 +49,6 @@ pub use plugin::{__apply_trait_plugin, CordisPlugin};
 pub use rpc::http::{HttpRequestStream, HttpResponseStream};
 #[cfg(feature = "runtime")]
 pub use rpc::{kv::KvStore, logger::Logger};
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub use runtime::with_host_call_handler;
 #[cfg(feature = "runtime")]
 pub use runtime::{
   ServiceRouter, call, call_raw, debug, emit, emit_raw, error, info, log, on, on_dispose, on_raw, provide, register_callback, register_callback_raw, trace, unregister_callback, warn,
@@ -74,7 +72,8 @@ pub mod prelude {
     ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpRequestEnvelope,
     HttpRequestStream, HttpResponseEnvelope, HttpResponseStream, HttpStreamingRequestEnvelope, KvStore, Logger, MAX_CONFIG_DECODE_DEPTH, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV,
     SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, Serialize, ServiceRouter, String, ToString, Vec, WireConfigValue, call, call_raw, debug, decode, decode_bounded,
-    decode_bounded_with_depth, emit, emit_raw, encode, encode_bounded, env, error, export_http_handler, export_plugin, format, fs, http, http_handler, info, kv, log, logger, on, on_dispose, on_raw,
-    plugin, provide, register_callback, register_callback_raw, rpc, server, timer, trace, unregister_callback, variables, vec, warn, wasi_cloud, wasi_http,
+    decode_bounded_with_depth, emit, emit_raw, encode, encode_bounded, env, error, export_http_handler, export_plugin, export_streaming_http_handler, format, fs, http, http_handler, info, kv, log,
+    logger, on, on_dispose, on_raw, plugin, provide, register_callback, register_callback_raw, rpc, server, streaming_http_handler, timer, trace, unregister_callback, variables, vec, warn,
+    wasi_cloud, wasi_http,
   };
 }

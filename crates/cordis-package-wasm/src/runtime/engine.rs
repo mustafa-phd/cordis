@@ -29,7 +29,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use wasmtime::component::{Component as WasmComponent, Linker};
-use wasmtime::{Config, Engine, EngineWeak, InstanceAllocationStrategy, PoolingAllocationConfig, Store, Trap, UpdateDeadline};
+use wasmtime::{Cache, CacheConfig, Config, Engine, EngineWeak, InstanceAllocationStrategy, PoolingAllocationConfig, Store, Trap, UpdateDeadline};
 
 const WASM_MAGIC: &[u8] = b"\0asm";
 const WASM_CORE_MODULE_VERSION: &[u8] = b"\x01\x00\x00\x00";
@@ -289,6 +289,28 @@ pub(super) struct BuiltEngineComponents {
   pub(super) linker: Arc<Linker<WasmStoreState>>,
   pub(super) tick_epoch: Arc<AtomicU64>,
   pub(super) epoch_tick_interval: Option<Duration>,
+  pub(super) compilation_cache: Option<Cache>,
+}
+
+fn configure_compilation_cache(cfg: &mut Config, limits: &WasmResourceLimits) -> Result<Option<Cache>, WasmHostError> {
+  if !limits.enable_compilation_cache {
+    return Ok(None);
+  }
+  let mut cache_cfg = CacheConfig::new();
+  if let Some(ref dir) = limits.compilation_cache_dir {
+    std::fs::create_dir_all(dir).map_err(|source| WasmHostError::Io { path: dir.clone(), source })?;
+    cache_cfg.with_directory(dir);
+    let cache = Cache::new(cache_cfg).map_err(|e| WasmHostError::Wasmtime(wasmtime::Error::msg(format!("failed to initialize wasmtime compilation cache at `{}`: {e}", dir.display()))))?;
+    cfg.cache(Some(cache.clone()));
+    return Ok(Some(cache));
+  }
+  match Cache::new(cache_cfg) {
+    Ok(cache) => {
+      cfg.cache(Some(cache.clone()));
+      Ok(Some(cache))
+    }
+    Err(_) => Ok(None),
+  }
 }
 
 pub(super) fn build_engine_components(limits: &WasmResourceLimits) -> Result<BuiltEngineComponents, WasmHostError> {
@@ -300,6 +322,7 @@ pub(super) fn build_engine_components(limits: &WasmResourceLimits) -> Result<Bui
     .epoch_interruption(true)
     .max_wasm_stack(limits.max_wasm_stack_bytes)
     .async_stack_size(limits.max_wasm_stack_bytes.saturating_add(1024 * 1024).max(2 * 1024 * 1024));
+  let compilation_cache = configure_compilation_cache(&mut cfg, limits)?;
   if limits.enable_pooling_allocator {
     let mut p = PoolingAllocationConfig::default();
     let tc = limits.pool_total_component_instances.max(1);
@@ -326,7 +349,7 @@ pub(super) fn build_engine_components(limits: &WasmResourceLimits) -> Result<Bui
   add_host_to_linker(&mut linker)?;
   let tick_epoch = Arc::new(AtomicU64::new(0));
   let epoch_tick_interval = limits.epoch_tick_interval.map(|interval| register_epoch_ticker(&engine, Arc::clone(&tick_epoch), interval));
-  Ok(BuiltEngineComponents { engine, linker: Arc::new(linker), tick_epoch, epoch_tick_interval })
+  Ok(BuiltEngineComponents { engine, linker: Arc::new(linker), tick_epoch, epoch_tick_interval, compilation_cache })
 }
 
 pub(super) fn instantiate_plugin_pre(linker: &Linker<WasmStoreState>, component: &WasmComponent) -> Result<PluginPre, wasmtime::Error> {
@@ -664,66 +687,53 @@ pub(super) fn validate_manifest_config_bytes(schema: &WasmConfigSchema, plugin_n
 }
 
 impl InstanceFactory {
+  fn build_store_state(&self) -> impl FnOnce() -> Result<WasmStoreState, WasmHostError> + Send + 'static {
+    let (s, ctx, root_ctx, wire, event_tx, event_delivery, handle_slot, resources) = (
+      Arc::clone(&self.spec),
+      self.ctx.clone(),
+      self.root_ctx.clone(),
+      self.wire.clone(),
+      self.event_tx.clone(),
+      Arc::clone(&self.event_delivery),
+      self.handle_slot.clone(),
+      Arc::clone(&self.resources),
+    );
+    move || {
+      WasmStoreState::new_with_capabilities(
+        Arc::clone(&s.plugin_name),
+        ctx,
+        root_ctx,
+        wire,
+        s.inject.clone(),
+        Arc::clone(&s.limits),
+        &s.wasi_policy,
+        s.fs_root.clone(),
+        &s.capabilities,
+        s.capability_source,
+        event_tx,
+        event_delivery,
+        s.observer.clone(),
+        Some(handle_slot),
+        resources,
+        s.log_sink.clone(),
+        s.signer.is_some(),
+        #[cfg(feature = "wasi-http")]
+        s.wasi_http.clone(),
+        #[cfg(feature = "wasi-cloud")]
+        s.kv_store.clone(),
+        #[cfg(feature = "wasi-cloud")]
+        s.variables_store.clone(),
+      )
+    }
+  }
+
   pub(super) async fn instantiate_and_apply(&self, is_reapply: bool) -> Result<LivePluginInstance, WasmHostError> {
     let spec = &self.spec;
+    let build_state = self.build_store_state();
     let state = if !spec.wasi_policy.preopened_dirs.is_empty() {
-      let (s, ctx, root_ctx, wire, event_tx, event_delivery, handle_slot, resources) =
-        (Arc::clone(spec), self.ctx.clone(), self.root_ctx.clone(), self.wire.clone(), self.event_tx.clone(), Arc::clone(&self.event_delivery), self.handle_slot.clone(), Arc::clone(&self.resources));
-      tokio::task::spawn_blocking(move || {
-        WasmStoreState::new_with_capabilities(
-          Arc::clone(&s.plugin_name),
-          ctx,
-          root_ctx,
-          wire,
-          s.inject.clone(),
-          Arc::clone(&s.limits),
-          &s.wasi_policy,
-          s.fs_root.clone(),
-          &s.capabilities,
-          s.capability_source,
-          event_tx,
-          event_delivery,
-          s.observer.clone(),
-          Some(handle_slot),
-          resources,
-          s.log_sink.clone(),
-          s.signer.is_some(),
-          #[cfg(feature = "wasi-http")]
-          s.wasi_http.clone(),
-          #[cfg(feature = "wasi-cloud")]
-          s.kv_store.clone(),
-          #[cfg(feature = "wasi-cloud")]
-          s.variables_store.clone(),
-        )
-      })
-      .await
-      .map_err(|e| WasmHostError::from(e).with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Instantiate)))??
+      tokio::task::spawn_blocking(build_state).await.map_err(|e| WasmHostError::from(e).with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Instantiate)))??
     } else {
-      WasmStoreState::new_with_capabilities(
-        Arc::clone(&spec.plugin_name),
-        self.ctx.clone(),
-        self.root_ctx.clone(),
-        self.wire.clone(),
-        spec.inject.clone(),
-        Arc::clone(&spec.limits),
-        &spec.wasi_policy,
-        spec.fs_root.clone(),
-        &spec.capabilities,
-        spec.capability_source,
-        self.event_tx.clone(),
-        Arc::clone(&self.event_delivery),
-        spec.observer.clone(),
-        Some(self.handle_slot.clone()),
-        Arc::clone(&self.resources),
-        spec.log_sink.clone(),
-        spec.signer.is_some(),
-        #[cfg(feature = "wasi-http")]
-        spec.wasi_http.clone(),
-        #[cfg(feature = "wasi-cloud")]
-        spec.kv_store.clone(),
-        #[cfg(feature = "wasi-cloud")]
-        spec.variables_store.clone(),
-      )?
+      build_state()?
     };
     let ConfiguredStore { mut store, deadline_tick, last_deadline_tick } = configure_store(&spec.engine, state, &spec.plugin_name, &spec.limits, &spec.tick_epoch, Some(&self.aborted))?;
     let init_started = spec.limits.max_call_duration.map(|_| Instant::now());

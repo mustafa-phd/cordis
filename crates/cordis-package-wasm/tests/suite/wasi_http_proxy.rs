@@ -2298,3 +2298,356 @@ async fn wasi_http_server_bridge_streams_uploads_and_returns_413_on_overflow() {
 
   fiber.dispose().await.expect("dispose");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_streaming_eof_reuses_pool_flushes_stdio_and_records_telemetry() {
+  use cordis_package_wasm::WasiHttpStreamingIncomingRequest;
+  use futures_util::{StreamExt, stream};
+
+  // Component tracks invocation count in a global (proving pooled instance reuse), writes to stdout,
+  // and streams two chunks before finishing the body.
+  let wasm = compile_wasi_http_component(
+    "stream-eof-reuse",
+    WasiHttpWatSpec {
+      extra_imports: r#"
+  (import "wasi:cli/stdout@0.2.0" (instance $cli-stdout
+    (alias outer 1 $output-stream (type $os-outer))
+    (export "output-stream" (type $os (eq $os-outer)))
+    (export "get-stdout" (func (result (own $os))))
+  ))"#,
+      extra_aliases: r#"(alias export $cli-stdout "get-stdout" (func $get-stdout))"#,
+      extra_lowers: r#"(core func $c-get-stdout (canon lower (func $get-stdout)))"#,
+      extra_core_imports: r#"(import "env" "get-stdout" (func $get-stdout (result i32)))"#,
+      extra_env_exports: r#"(export "get-stdout" (func $c-get-stdout))"#,
+      defs: "(global $calls (mut i32) (i32.const 0)) (global $stdout (mut i32) (i32.const -1))",
+      data: r#"(data (i32.const 1024) "stream-ok\n") (data (i32.const 1040) "chunk-")"#,
+      imports: &["fields-new", "resp-new", "resp-body", "body-write", "stream-write", "stream-drop", "body-finish", "outparam-set"],
+      body: r#"(local $resp i32) (local $body i32) (local $stream i32) (local $n i32)
+        (local.set $n (i32.add (global.get $calls) (i32.const 1)))
+        (global.set $calls (local.get $n))
+        (if (i32.eq (global.get $stdout) (i32.const -1)) (then (global.set $stdout (call $get-stdout))))
+        (call $stream-write (global.get $stdout) (i32.const 1024) (i32.const 10) (i32.const 2048))
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (call $resp-body (local.get $resp) (i32.const 2048)) (local.set $body (i32.load (i32.const 2052)))
+        (call $body-write (local.get $body) (i32.const 2048)) (local.set $stream (i32.load (i32.const 2052)))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+        (call $stream-write (local.get $stream) (i32.const 1040) (i32.const 6) (i32.const 2048))
+        (i32.store8 (i32.const 1056) (i32.add (i32.const 48) (local.get $n)))
+        (call $stream-write (local.get $stream) (i32.const 1056) (i32.const 1) (i32.const 2048))
+        (call $stream-drop (local.get $stream))
+        (call $body-finish (local.get $body) (i32.const 0) (i32.const 0) (i32.const 2048))"#,
+      ..Default::default()
+    },
+  );
+
+  let stdout_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+  let lines_clone = Arc::clone(&stdout_lines);
+  let log_sink: WasmLogSink = Arc::new(move |_, _, msg| lines_clone.lock().unwrap().push(msg.to_owned()));
+  let wasi = WasmWasiPolicy::bounded_logger().with_stdout(true);
+  let observer = WasmPluginObserver::new();
+  let loader = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(1), max_invocations_per_instance: Some(100), wasi_allow_stdout: true, ..Default::default() })
+    .with_wasi_policy(wasi)
+    .with_log_sink(log_sink);
+
+  let ctx = Context::new();
+  let compiled = compile_bytes(&loader, "stream-eof-reuse", wasm, CompileOptions::default()).await.expect("compile");
+  let comp = loader.into_component(compiled, ComponentOptions::new().with_observer(observer.clone())).expect("into_component");
+  let fiber = ctx.use_component(comp).expect("mount");
+  fiber.await_active().await.expect("await active");
+  let handle = observer.latest_handle().expect("plugin handle");
+
+  for expected_call in 1..=2 {
+    let req = WasiHttpStreamingIncomingRequest {
+      method: "GET".to_owned(),
+      scheme: Some("http".to_owned()),
+      authority: Some("localhost".to_owned()),
+      path_with_query: Some("/stream".to_owned()),
+      headers: Vec::new(),
+      body: Box::pin(stream::empty()),
+      max_body_bytes: 1024,
+      between_bytes_timeout: None,
+    };
+    let mut resp = handle.handle_wasi_http_request_streaming(req).await.expect("streaming response");
+    assert_eq!(resp.status, 200);
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.body.next().await {
+      body.extend_from_slice(&chunk.expect("chunk ok"));
+    }
+    drop(resp);
+    assert_eq!(body, format!("chunk-{expected_call}").into_bytes(), "normal EOF must reuse pooled instance rather than destroying it");
+  }
+
+  // Wait deterministically for the background check-in task to finish (acquiring the single-concurrency permit via a trivial call guarantees check-in completed).
+  let probe_req = WasiHttpStreamingIncomingRequest {
+    method: "GET".to_owned(),
+    scheme: Some("http".to_owned()),
+    authority: Some("localhost".to_owned()),
+    path_with_query: Some("/probe".to_owned()),
+    headers: Vec::new(),
+    body: Box::pin(stream::empty()),
+    max_body_bytes: 1024,
+    between_bytes_timeout: None,
+  };
+  let mut probe_resp = handle.handle_wasi_http_request_streaming(probe_req).await.expect("probe streaming response");
+  let mut probe_body = Vec::new();
+  while let Some(chunk) = probe_resp.body.next().await {
+    probe_body.extend_from_slice(&chunk.expect("probe chunk"));
+  }
+  assert_eq!(probe_body, b"chunk-3");
+  assert!(observer.invocation_count() >= 2, "observer must record completed streaming invocations (got {})", observer.invocation_count());
+  assert!(stdout_lines.lock().unwrap().len() >= 2, "stdio must be flushed after normal streaming EOF");
+  fiber.dispose().await.expect("dispose");
+
+  // Premature client disconnect must cancel a long-lived streaming guest promptly so concurrency permits are freed.
+  let infinite_wasm = compile_wasi_http_component(
+    "stream-infinite",
+    WasiHttpWatSpec {
+      data: r#"(data (i32.const 1024) "ping")"#,
+      imports: &["fields-new", "resp-new", "resp-body", "body-write", "stream-write", "outparam-set"],
+      body: r#"(local $resp i32) (local $body i32) (local $stream i32)
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (call $resp-body (local.get $resp) (i32.const 2048)) (local.set $body (i32.load (i32.const 2052)))
+        (call $body-write (local.get $body) (i32.const 2048)) (local.set $stream (i32.load (i32.const 2052)))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+        (loop $forever
+          (call $stream-write (local.get $stream) (i32.const 1024) (i32.const 4) (i32.const 2048))
+          (br $forever))"#,
+      ..Default::default()
+    },
+  );
+  let cancel_loader = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(1), max_call_duration: Some(Duration::from_secs(10)), initial_fuel: None, ..Default::default() });
+  let (cancel_fiber, cancel_handle) = mount_loaded(&ctx, &cancel_loader, "stream-infinite", infinite_wasm).await.expect("mount infinite");
+  let req1 = WasiHttpStreamingIncomingRequest {
+    method: "GET".to_owned(),
+    scheme: Some("http".to_owned()),
+    authority: Some("localhost".to_owned()),
+    path_with_query: Some("/sse".to_owned()),
+    headers: Vec::new(),
+    body: Box::pin(stream::empty()),
+    max_body_bytes: 1024,
+    between_bytes_timeout: None,
+  };
+  let mut resp1 = cancel_handle.handle_wasi_http_request_streaming(req1).await.expect("first sse");
+  let first = resp1.body.next().await.expect("first chunk").expect("chunk ok");
+  assert_eq!(&first[..], b"ping");
+  // Drop client stream prematurely: guest must be cancelled promptly, freeing the sole permit.
+  drop(resp1);
+  let req2 = WasiHttpStreamingIncomingRequest {
+    method: "GET".to_owned(),
+    scheme: Some("http".to_owned()),
+    authority: Some("localhost".to_owned()),
+    path_with_query: Some("/sse".to_owned()),
+    headers: Vec::new(),
+    body: Box::pin(stream::empty()),
+    max_body_bytes: 1024,
+    between_bytes_timeout: None,
+  };
+  let mut resp2 =
+    tokio::time::timeout(Duration::from_secs(3), cancel_handle.handle_wasi_http_request_streaming(req2)).await.expect("permit must be freed promptly after premature client drop").expect("second sse");
+  let second = resp2.body.next().await.expect("second chunk").expect("chunk ok");
+  assert_eq!(&second[..], b"ping");
+  drop(resp2);
+  cancel_fiber.dispose().await.expect("dispose infinite");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_streaming_enforces_response_cap_and_clamps_inbound_limit() {
+  use cordis_package_wasm::WasiHttpStreamingIncomingRequest;
+  use futures_util::{StreamExt, stream};
+
+  // 1. Outgoing streaming response exceeding max_payload_bytes (64) must fail with a size-limit error.
+  let big_resp_wasm = compile_wasi_http_component(
+    "stream-oversized-resp",
+    WasiHttpWatSpec {
+      data: r#"(data (i32.const 1024) "0123456789abcdef0123456789abcdef0123456789abcdef")"#,
+      imports: &["fields-new", "resp-new", "resp-body", "body-write", "stream-write", "stream-drop", "body-finish", "outparam-set"],
+      body: r#"(local $resp i32) (local $body i32) (local $stream i32)
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (call $resp-body (local.get $resp) (i32.const 2048)) (local.set $body (i32.load (i32.const 2052)))
+        (call $body-write (local.get $body) (i32.const 2048)) (local.set $stream (i32.load (i32.const 2052)))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+        ;; Write 48 + 48 = 96 bytes (> 64 byte max_payload_bytes)
+        (call $stream-write (local.get $stream) (i32.const 1024) (i32.const 48) (i32.const 2048))
+        (call $stream-write (local.get $stream) (i32.const 1024) (i32.const 48) (i32.const 2048))
+        (call $stream-drop (local.get $stream))
+        (call $body-finish (local.get $body) (i32.const 0) (i32.const 0) (i32.const 2048))"#,
+      ..Default::default()
+    },
+  );
+  let ctx = Context::new();
+  let resp_loader = permissive_loader(WasmResourceLimits { max_payload_bytes: 64, ..Default::default() });
+  let (resp_fiber, resp_handle) = mount_loaded(&ctx, &resp_loader, "stream-oversized-resp", big_resp_wasm).await.expect("mount");
+  let req = WasiHttpStreamingIncomingRequest {
+    method: "GET".to_owned(),
+    scheme: Some("http".to_owned()),
+    authority: Some("localhost".to_owned()),
+    path_with_query: Some("/big".to_owned()),
+    headers: Vec::new(),
+    body: Box::pin(stream::empty()),
+    max_body_bytes: 64,
+    between_bytes_timeout: None,
+  };
+  let mut resp = resp_handle.handle_wasi_http_request_streaming(req).await.expect("headers received");
+  let mut saw_err = None;
+  while let Some(item) = resp.body.next().await {
+    if let Err(err) = item {
+      saw_err = Some(err.to_string());
+      break;
+    }
+  }
+  let err_msg = saw_err.expect("streaming response exceeding max_payload_bytes must yield an error");
+  assert!(err_msg.contains("exceeds maximum allowed"), "unexpected error: {err_msg}");
+  resp_fiber.dispose().await.expect("dispose");
+
+  // 2. Caller-supplied req.max_body_bytes (1 MiB) must be clamped to WasmResourceLimits.max_inbound_stream_bytes (32).
+  let drain_wasm = compile_wasi_http_component(
+    "stream-inbound-clamp",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 16384,
+      imports: &["req-consume", "in-body-stream", "in-stream-read", "in-stream-drop", "fields-new", "resp-new", "resp-set-status", "outparam-set"],
+      body: r#"(local $ibody i32) (local $is i32) (local $resp i32) (local $failed i32)
+        (call $req-consume (local.get $req) (i32.const 2048))
+        (local.set $ibody (i32.load (i32.const 2052)))
+        (call $in-body-stream (local.get $ibody) (i32.const 2048))
+        (local.set $is (i32.load (i32.const 2052)))
+        (block $eof
+          (loop $rd
+            (call $in-stream-read (local.get $is) (i64.const 1024) (i32.const 2048))
+            (if (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 0)) (then
+              (if (i32.eq (i32.load8_u (i32.const 2052)) (i32.const 0)) (then (local.set $failed (i32.const 1))))
+              (br $eof)))
+            (br $rd)))
+        (call $in-stream-drop (local.get $is))
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (if (local.get $failed) (then (drop (call $resp-set-status (local.get $resp) (i32.const 413)))))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#,
+      ..Default::default()
+    },
+  );
+  let clamp_loader = permissive_loader(WasmResourceLimits { max_inbound_stream_bytes: 32, max_payload_bytes: 1024, ..Default::default() });
+  let (clamp_fiber, clamp_handle) = mount_loaded(&ctx, &clamp_loader, "stream-inbound-clamp", drain_wasm).await.expect("mount clamp");
+  let oversized_req = WasiHttpStreamingIncomingRequest {
+    method: "POST".to_owned(),
+    scheme: Some("http".to_owned()),
+    authority: Some("localhost".to_owned()),
+    path_with_query: Some("/upload".to_owned()),
+    headers: Vec::new(),
+    body: Box::pin(stream::iter(vec![Ok(cordis_http::Bytes::from(vec![b'z'; 64]))])),
+    // Attempt to bypass sandbox limit with 1 MiB caller limit:
+    max_body_bytes: 1024 * 1024,
+    between_bytes_timeout: None,
+  };
+  let clamp_resp = clamp_handle.handle_wasi_http_request_streaming(oversized_req).await.expect("413 response");
+  assert_eq!(clamp_resp.status, 413, "inbound streaming request body limit must be clamped to max_inbound_stream_bytes");
+  clamp_fiber.dispose().await.expect("dispose clamp");
+}
+
+#[cfg(feature = "bridge-server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_streaming_outgoing_post_large_body_exceeding_16kib_no_deadlock() {
+  // Spawn a local HTTP/1.1 upstream server that reads a 64 KiB POST body (4x the 16 KiB bounded channel capacity)
+  // and replies with the received byte count.
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+  let addr = listener.local_addr().expect("local_addr");
+  let server_task = tokio::spawn(async move {
+    let (mut sock, _) = listener.accept().await.expect("accept");
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let header_end = loop {
+      let n = sock.read(&mut buf).await.expect("read headers");
+      assert!(n > 0, "unexpected eof reading headers");
+      raw.extend_from_slice(&buf[..n]);
+      if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        break pos + 4;
+      }
+    };
+    let head = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+    let mut body = raw[header_end..].to_vec();
+    if head.contains("transfer-encoding: chunked") {
+      // Read until terminal "0\r\n\r\n" chunk
+      while !body.windows(5).any(|w| w == b"0\r\n\r\n") {
+        let n = sock.read(&mut buf).await.expect("read chunked body");
+        if n == 0 {
+          break;
+        }
+        body.extend_from_slice(&buf[..n]);
+      }
+      // Decode chunked framing to count raw payload bytes
+      let mut decoded_len = 0usize;
+      let mut cur = body.as_slice();
+      while let Some(pos) = cur.windows(2).position(|w| w == b"\r\n") {
+        let size_str = std::str::from_utf8(&cur[..pos]).expect("hex").trim();
+        let sz = usize::from_str_radix(size_str, 16).expect("hex size");
+        cur = &cur[pos + 2..];
+        if sz == 0 {
+          break;
+        }
+        decoded_len += sz;
+        cur = &cur[sz + 2..];
+      }
+      let reply = format!("received:{decoded_len}");
+      let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+      sock.write_all(resp.as_bytes()).await.expect("write resp");
+    } else {
+      let cl = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+      while body.len() < cl {
+        let n = sock.read(&mut buf).await.expect("read body");
+        if n == 0 {
+          break;
+        }
+        body.extend_from_slice(&buf[..n]);
+      }
+      let reply = format!("received:{}", body.len());
+      let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+      sock.write_all(resp.as_bytes()).await.expect("write resp");
+    }
+  });
+
+  // Guest streams 16 chunks of 4096 bytes = 65,536 bytes (> 16 KiB channel cap) AFTER calling oh-handle.
+  let authority = addr.to_string();
+  let path = "/large-upload";
+  let data = format!(r#"(data (i32.const 1024) "{authority}") (data (i32.const 1280) "{path}")"#);
+  let mut imports = OUTBOUND_FORWARD_IMPORTS.to_vec();
+  imports.extend(["out-req-set-method", "out-req-body"]);
+  let body = format!(
+    r#"(local $oreq i32) (local $req_body i32) (local $req_stream i32) (local $fut i32) (local $poll i32) (local $iresp i32) (local $status i32)
+      (local $ibody i32) (local $istream i32) (local $chunk_ptr i32) (local $chunk_len i32) (local $resp i32) (local $obody i32) (local $ostream i32) (local $i i32)
+      (local.set $oreq (call $out-req-new (call $fields-new)))
+      (drop (call $out-req-set-method (local.get $oreq) (i32.const 2) (i32.const 0) (i32.const 0)))
+      (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+      (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {})))
+      (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const {})))
+      (call $out-req-body (local.get $oreq) (i32.const 2048)) (local.set $req_body (i32.load (i32.const 2052)))
+      (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048))
+      (local.set $fut (i32.load (i32.const 2056)))
+      (call $body-write (local.get $req_body) (i32.const 2048)) (local.set $req_stream (i32.load (i32.const 2052)))
+      (local.set $i (i32.const 0))
+      (loop $wr
+        (call $stream-write (local.get $req_stream) (i32.const 4096) (i32.const 4096) (i32.const 2048))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $wr (i32.lt_u (local.get $i) (i32.const 16))))
+      (call $stream-drop (local.get $req_stream))
+      (call $body-finish (local.get $req_body) (i32.const 0) (i32.const 0) (i32.const 2048))
+      (local.set $poll (call $fut-sub (local.get $fut))) (call $poll-block (local.get $poll)) (call $poll-drop (local.get $poll))
+      (call $fut-get (local.get $fut) (i32.const 2048))
+      {FORWARD_UPSTREAM_BODY_WAT}"#,
+    authority.len(),
+    path.len()
+  );
+  let wasm =
+    compile_wasi_http_component("large-streaming-post", WasiHttpWatSpec { pages: 2, bump_start: 16384, outgoing_handler: true, data: &data, imports: &imports, body: &body, ..Default::default() });
+
+  let ctx = Context::new();
+  let _ = Http::register(&ctx, HttpConfig::default()).expect("register http");
+  let loader = outbound_loader(WasmResourceLimits { max_payload_bytes: 128 * 1024, ..Default::default() }, ["127.0.0.1"]);
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "large-streaming-post", wasm).await.expect("mount");
+  let resp = tokio::time::timeout(Duration::from_secs(5), handle.handle_wasi_http_request(wasi_get_request("localhost", "/trigger")))
+    .await
+    .expect("must not deadlock on >16 KiB outgoing body")
+    .expect("http ok");
+  assert_eq!(resp.status, 200);
+  assert_eq!(resp.body, b"received:65536");
+  server_task.await.expect("server done");
+  fiber.dispose().await.expect("dispose");
+}

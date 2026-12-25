@@ -180,12 +180,9 @@ fn wasi_http_into_response_handler_trait_and_declarative_macros() {
   assert_eq!(anon_mod::run(Request::get("/ok")).body_text().expect("utf8"), "anon:/ok");
 }
 
-#[cfg(feature = "std")]
 #[test]
-fn wasi_http_outgoing_mock_hook_bounds_validation_and_panic_safety() {
-  use cordis_package_sdk::wasi_http::with_outgoing_handler;
-
-  // Without handler installed, send returns Unsupported
+fn wasi_http_outgoing_native_validation_and_options() {
+  // Without wasm32+wasi-http, send returns Unsupported
   let err = send(&Request::get("/no-handler")).unwrap_err();
   assert!(matches!(err, HttpError::Unsupported(_)));
 
@@ -193,138 +190,88 @@ fn wasi_http_outgoing_mock_hook_bounds_validation_and_panic_safety() {
   let bad_hdr = send(&Request::get("/bad").header("bad\r\nheader", "val")).unwrap_err();
   assert!(matches!(bad_hdr, HttpError::InvalidHeader(_)));
 
-  // Outgoing handler receives request + options and enforces response body limit
+  // Timeout options convert ms -> ns accurately
   let opts = RequestOptions::new().connect_timeout_ms(500).first_byte_timeout_ms(1000).between_bytes_timeout_ms(250);
   assert_eq!(opts.connect_timeout_ns, Some(500_000_000));
   assert_eq!(opts.first_byte_timeout_ns, Some(1_000_000_000));
   assert_eq!(opts.between_bytes_timeout_ns, Some(250_000_000));
-
-  with_outgoing_handler(
-    |req, received_opts| {
-      assert_eq!(req.path(), "/upstream");
-      assert_eq!(received_opts.and_then(|o| o.connect_timeout_ns), Some(500_000_000));
-      Ok(Response::text("upstream-ok").header("x-upstream", "1"))
-    },
-    || {
-      let resp = send_with_options(&Request::get("/upstream"), Some(&opts), DEFAULT_MAX_HTTP_BODY_BYTES).expect("send ok");
-      assert_eq!(resp.status_code(), 200);
-      assert_eq!(resp.header_value("x-upstream"), Some("1"));
-      assert_eq!(resp.body_text().expect("utf8"), "upstream-ok");
-
-      // Body size cap enforced on response
-      let err = send_with_options(&Request::get("/upstream"), Some(&opts), 4).unwrap_err();
-      assert_eq!(err, HttpError::BodyTooLarge { size: 11, limit: 4 });
-    },
-  );
-
-  // Panic inside with_outgoing_handler restores previous state cleanly
-  let panicked = std::panic::catch_unwind(|| {
-    with_outgoing_handler(|_, _| Ok(Response::text("never")), || panic!("simulated panic"));
-  });
-  assert!(panicked.is_err());
-  assert!(matches!(send(&Request::get("/after-panic")).unwrap_err(), HttpError::Unsupported(_)));
+  assert!(matches!(send_with_options(&Request::get("/upstream"), Some(&opts), DEFAULT_MAX_HTTP_BODY_BYTES).unwrap_err(), HttpError::Unsupported(_)));
 }
 
-#[cfg(feature = "std")]
 #[test]
-fn wasi_cloud_kv_config_logging_and_edge_cases() {
-  use cordis_package_sdk::wasi_cloud::{CloudMock, with_cloud_mock};
+fn wasi_http_streaming_request_and_response_incremental_chunks() {
+  use cordis_package_sdk::streaming_http_handler;
+  use cordis_package_sdk::wasi_http::{IncomingBodyStream, ResponseWriter, StreamingHttpHandler, StreamingRequest, dispatch_streaming_chunks, dispatch_streaming_handler};
 
-  // Outside mock, kv & config return errors and logging is a safe no-op
+  // IncomingBodyStream splits oversized chunks and reads incrementally
+  let mut stream = IncomingBodyStream::from_chunks([b"hello ".to_vec(), b"streaming ".to_vec(), b"world!".to_vec()]);
+  assert_eq!(stream.next_chunk(4).expect("chunk 1"), Some(b"hell".to_vec()));
+  assert_eq!(stream.next_chunk(4).expect("chunk 2"), Some(b"o ".to_vec()));
+  assert_eq!(stream.read_to_end(64).expect("rest"), b"streaming world!");
+  assert_eq!(stream.next_chunk(8).expect("eof"), None);
+
+  // read_to_end enforces max_bytes
+  let mut big_stream = IncomingBodyStream::from_bytes_chunked(&[b'x'; 20], 7);
+  let err = big_stream.read_to_end(10).unwrap_err();
+  assert_eq!(err, HttpError::BodyTooLarge { size: 14, limit: 10 });
+
+  // StreamingHttpHandler reads incoming chunks and emits SSE/chunked response incrementally
+  streaming_http_handler!(EchoUpperStream, |mut req: StreamingRequest, res: ResponseWriter| {
+    let mut writer = res.start(200, vec![(String::from("content-type"), String::from("text/event-stream")), (String::from("x-path"), String::from(req.path()))])?;
+    while let Some(chunk) = req.body.next_chunk(5)? {
+      let upper = String::from_utf8_lossy(&chunk).to_ascii_uppercase();
+      writer.write_str(&format!("data: {upper}\n\n"))?;
+    }
+    writer.finish()
+  });
+
+  let req = StreamingRequest::new(Method::Post, "/events?room=1", IncomingBodyStream::from_chunks([b"first".to_vec(), b"second".to_vec()])).header("x-req", "ok");
+  assert_eq!(req.query_param("room"), Some("1"));
+  assert_eq!(req.header_value("x-req"), Some("ok"));
+
+  let (status, headers, chunks) = dispatch_streaming_chunks::<EchoUpperStream>(req).expect("streaming dispatch");
+  assert_eq!(status, 200);
+  assert_eq!(headers.iter().find(|(k, _)| k == "x-path").map(|(_, v)| v.as_str()), Some("/events"));
+  assert_eq!(chunks, vec![b"data: FIRST\n\n".to_vec(), b"data: SECON\n\n".to_vec(), b"data: D\n\n".to_vec()]);
+
+  // Buffered convenience dispatch over a StreamingHttpHandler
+  let resp = dispatch_streaming_handler::<EchoUpperStream>(Request::post("/sse").body("abc")).expect("dispatch_streaming_handler");
+  assert_eq!(resp.status_code(), 200);
+  assert_eq!(resp.body_text().expect("utf8"), "data: ABC\n\n");
+
+  // ResponseWriter validates status and headers and supports buffered send()
+  struct BadStatusHandler;
+  impl StreamingHttpHandler for BadStatusHandler {
+    fn handle(_req: StreamingRequest, res: ResponseWriter) -> Result<(), HttpError> {
+      let _ = res.start(99, Vec::new())?;
+      Ok(())
+    }
+  }
+  assert_eq!(dispatch_streaming_handler::<BadStatusHandler>(Request::get("/")).unwrap_err(), HttpError::InvalidStatus(99));
+
+  struct BufferedSendHandler;
+  impl StreamingHttpHandler for BufferedSendHandler {
+    fn handle(_req: StreamingRequest, res: ResponseWriter) -> Result<(), HttpError> {
+      res.send(Response::text("buffered-via-writer").status(201))
+    }
+  }
+  let buffered = dispatch_streaming_handler::<BufferedSendHandler>(Request::get("/")).expect("buffered send");
+  assert_eq!(buffered.status_code(), 201);
+  assert_eq!(buffered.body_text().expect("utf8"), "buffered-via-writer");
+}
+
+#[test]
+fn wasi_cloud_native_unsupported_and_types() {
+  // Outside wasm32+wasi-cloud, kv & config return errors and logging is a safe no-op
   assert!(kv::Store::open_default().is_err());
+  assert!(kv::Store::open("app").is_err());
   assert!(config::get("k").is_err());
   assert!(config::get_all().is_err());
-  logging::info("boot", "no-op outside mock");
-
-  let mock = CloudMock::new()
-    .with_store("")
-    .with_store("app")
-    .deny_store("secret")
-    .strict_stores()
-    .with_kv_page_size(2)
-    .with_kv("", "pre", b"existing".to_vec())
-    .with_config("env", "prod")
-    .with_config("region", "us-west");
-
-  let ((), final_mock) = with_cloud_mock(mock, || {
-    // Store opening rules
-    assert_eq!(kv::Store::open("missing").unwrap_err(), kv::KvError::NoSuchStore);
-    assert_eq!(kv::Store::open("secret").unwrap_err(), kv::KvError::AccessDenied);
-
-    let default_store = kv::Store::open_default().expect("open default");
-    assert_eq!(default_store.name(), "");
-    assert_eq!(default_store.get_str("pre").expect("get pre").as_deref(), Some("existing"));
-    assert!(default_store.exists("pre").expect("exists"));
-    assert!(!default_store.exists("nope").expect("not exists"));
-
-    // Set, get, postcard, delete
-    let dto = ItemDto { id: 9, label: String::from("cloud") };
-    default_store.set_postcard("dto", &dto).expect("set postcard");
-    assert_eq!(default_store.get_postcard::<ItemDto>("dto").expect("get postcard"), Some(dto));
-
-    default_store.set("bad_utf8", &[0xFF, 0xFE]).expect("set raw");
-    assert!(matches!(default_store.get_str("bad_utf8").unwrap_err(), kv::KvError::Utf8(_)));
-    default_store.delete("bad_utf8").expect("delete");
-    assert_eq!(default_store.get("bad_utf8").expect("after delete"), None);
-
-    // Atomic increment & overflow protection
-    let app = kv::Store::open("app").expect("open app");
-    assert_eq!(app.increment("hits", 1).expect("incr 1"), 1);
-    assert_eq!(app.increment("hits", 4).expect("incr +4"), 5);
-    assert_eq!(app.increment("hits", -2).expect("decr -2"), 3);
-    assert!(app.increment("hits", i64::MAX).is_err());
-
-    // Batch operations + cursor pagination
-    app.set_many(&[("a", b"1".as_slice()), ("b", b"2".as_slice()), ("c", b"3".as_slice())]).expect("set_many");
-    let got = app.get_many(&["a", "missing", "c"]).expect("get_many");
-    assert_eq!(got, vec![(String::from("a"), Some(b"1".to_vec())), (String::from("missing"), None), (String::from("c"), Some(b"3".to_vec()))]);
-
-    let page1 = app.list_keys(None).expect("page 1");
-    assert_eq!(page1.keys, vec!["a", "b"]);
-    assert_eq!(page1.cursor.as_deref(), Some("2"));
-    let page2 = app.list_keys(page1.cursor.as_deref()).expect("page 2");
-    assert_eq!(page2.keys, vec!["c", "hits"]);
-    assert_eq!(page2.cursor, None);
-    assert!(app.list_keys(Some("not-a-number")).is_err());
-
-    app.delete_many(&["a", "b"]).expect("delete_many");
-    assert!(!app.exists("a").expect("a deleted"));
-    assert!(app.exists("c").expect("c remains"));
-
-    // Runtime config
-    assert_eq!(config::get("env").expect("get env").as_deref(), Some("prod"));
-    assert_eq!(config::get("missing").expect("get missing"), None);
-    assert_eq!(config::get_or("missing", "fallback").expect("get_or"), "fallback");
-    assert_eq!(config::get_required("region").expect("get_required"), "us-west");
-    assert!(config::get_required("missing").is_err());
-    assert_eq!(config::get_all().expect("get_all"), vec![(String::from("env"), String::from("prod")), (String::from("region"), String::from("us-west"))]);
-
-    // Structured logging across all 6 levels
-    logging::trace("ctx", "t");
-    logging::debug("ctx", "d");
-    logging::info("http", "handled");
-    logging::warn("kv", "slow");
-    logging::error("cfg", "fallback");
-    logging::critical("sys", "oom");
-  });
-
-  // Assert mutated KV state and captured logs
-  assert_eq!(final_mock.kv_entry("app", "hits"), Some(b"3".as_slice()));
-  assert_eq!(final_mock.kv_entry("app", "c"), Some(b"3".as_slice()));
-  assert_eq!(final_mock.logs().len(), 6);
-  assert_eq!(final_mock.logs()[2], logging::LogRecord { level: logging::Level::Info, context: String::from("http"), message: String::from("handled") });
+  logging::trace("ctx", "t");
+  logging::debug("ctx", "d");
+  logging::info("boot", "no-op on native");
+  logging::warn("kv", "w");
+  logging::error("cfg", "e");
+  logging::critical("sys", "c");
   assert_eq!(logging::Level::Critical.to_string(), "critical");
-
-  // Config error propagation + panic safety
-  let (res, _) = with_cloud_mock(CloudMock::new().with_config_error(config::ConfigError::Upstream(String::from("vault unreachable"))), || {
-    assert_eq!(config::get("k").unwrap_err(), config::ConfigError::Upstream(String::from("vault unreachable")));
-    assert_eq!(config::get_all().unwrap_err(), config::ConfigError::Upstream(String::from("vault unreachable")));
-  });
-  assert_eq!(res, ());
-
-  let panicked = std::panic::catch_unwind(|| {
-    with_cloud_mock(CloudMock::new(), || panic!("cloud panic"));
-  });
-  assert!(panicked.is_err());
-  assert!(kv::Store::open_default().is_err());
 }

@@ -1077,32 +1077,191 @@ impl KvStore {
   }
 
   pub fn import_snapshot(&self, bytes: &[u8]) -> Result<usize, String> {
-    let (snapshot, rest) = postcard::take_from_bytes::<KvSnapshot>(bytes).map_err(|e| format!("failed to decode kv snapshot: {e}"))?;
-    if !rest.is_empty() {
-      return Err(format!("kv snapshot contains {} trailing byte(s)", rest.len()));
+    let max_keys_per_store = self.inner.max_keys_per_store.load(Ordering::Acquire);
+    let max_total_keys = self.inner.max_total_keys.load(Ordering::Acquire);
+    let max_bytes_per_store = self.inner.max_bytes_per_store.load(Ordering::Acquire);
+    let max_total_bytes = self.inner.max_total_bytes.load(Ordering::Acquire);
+
+    // Hard upper bound on serialized snapshot size before decoding to prevent OOM/CPU DoS.
+    let max_snapshot_bytes = max_total_bytes.saturating_add(max_total_keys.saturating_mul(64)).saturating_add(4096);
+    if bytes.len() > max_snapshot_bytes {
+      return Err(format!("kv snapshot size ({} bytes) exceeds maximum allowed ({max_snapshot_bytes} bytes)", bytes.len()));
     }
-    if snapshot.version != KV_SNAPSHOT_VERSION {
-      return Err(format!("unsupported kv snapshot version {} (expected {KV_SNAPSHOT_VERSION})", snapshot.version));
+
+    let now = self.inner.now();
+    let (version, mut cur) = postcard::take_from_bytes::<u8>(bytes).map_err(|e| format!("failed to decode kv snapshot: {e}"))?;
+    if version != KV_SNAPSHOT_VERSION {
+      return Err(format!("unsupported kv snapshot version {version} (expected {KV_SNAPSHOT_VERSION})"));
     }
-    for store in &snapshot.stores {
-      for entry in &store.entries {
-        if let Some(ms) = entry.remaining_ttl_ms
+
+    let (store_count, rest) = postcard::take_from_bytes::<usize>(cur).map_err(|e| format!("failed to decode kv snapshot: {e}"))?;
+    cur = rest;
+    let max_stores = max_total_keys.saturating_add(64);
+    if store_count > max_stores || store_count > cur.len() {
+      return Err(format!("kv snapshot store count ({store_count}) exceeds allowed limit"));
+    }
+
+    type StagedKvEntries = std::collections::BTreeMap<String, (Vec<u8>, Option<Instant>)>;
+    let mut staged: std::collections::BTreeMap<String, StagedKvEntries> = std::collections::BTreeMap::new();
+    let mut decoded_entries = 0usize;
+    let mut decoded_bytes = 0usize;
+
+    for _ in 0..store_count {
+      let (name_len, rest) = postcard::take_from_bytes::<usize>(cur).map_err(|e| format!("failed to decode kv snapshot: {e}"))?;
+      if name_len > 1024 || name_len > rest.len() {
+        return Err(format!("kv snapshot store name length ({name_len}) exceeds allowed limit"));
+      }
+      let (name_bytes, rest) = rest.split_at(name_len);
+      let store_name = std::str::from_utf8(name_bytes).map_err(|e| format!("failed to decode kv snapshot store name: {e}"))?.to_owned();
+      cur = rest;
+
+      let (entry_count, rest) = postcard::take_from_bytes::<usize>(cur).map_err(|e| format!("failed to decode kv snapshot: {e}"))?;
+      cur = rest;
+      if entry_count > max_total_keys || entry_count > cur.len() {
+        return Err(format!("kv snapshot entry count ({entry_count}) exceeds global key limit ({max_total_keys})"));
+      }
+      decoded_entries = decoded_entries.checked_add(entry_count).ok_or_else(|| "kv snapshot entry count overflow".to_owned())?;
+      if decoded_entries > max_total_keys {
+        return Err(format!("kv global key limit exceeded (max {max_total_keys} total keys)"));
+      }
+
+      let mut store_staged_bytes = 0usize;
+      for _ in 0..entry_count {
+        let (key_len, rest) = postcard::take_from_bytes::<usize>(cur).map_err(|e| format!("failed to decode kv snapshot: {e}"))?;
+        if key_len > max_bytes_per_store || key_len > max_total_bytes || key_len > rest.len() {
+          return Err(format!("kv snapshot key length ({key_len}) exceeds allowed byte limit"));
+        }
+        let (key_bytes, rest) = rest.split_at(key_len);
+        let key = std::str::from_utf8(key_bytes).map_err(|e| format!("failed to decode kv snapshot key: {e}"))?.to_owned();
+
+        let (val_len, rest) = postcard::take_from_bytes::<usize>(rest).map_err(|e| format!("failed to decode kv snapshot: {e}"))?;
+        if val_len > max_bytes_per_store || val_len > max_total_bytes || val_len > rest.len() {
+          return Err(format!("kv snapshot value length ({val_len}) exceeds allowed byte limit"));
+        }
+        let (val_bytes, rest) = rest.split_at(val_len);
+
+        let (remaining_ttl_ms, rest) = postcard::take_from_bytes::<Option<u64>>(rest).map_err(|e| format!("failed to decode kv snapshot: {e}"))?;
+        cur = rest;
+
+        if let Some(ms) = remaining_ttl_ms
           && ms > MAX_DURATION_MS
         {
           return Err(format!("kv ttl_ms ({ms}) exceeds maximum allowed ({MAX_DURATION_MS}ms)"));
         }
-      }
-    }
-    let mut imported = 0usize;
-    for store in snapshot.stores {
-      for entry in store.entries {
-        if entry.remaining_ttl_ms == Some(0) {
+        if remaining_ttl_ms == Some(0) {
           continue;
         }
-        self.set(store.name.clone(), entry.key, entry.value, entry.remaining_ttl_ms)?;
-        imported = imported.saturating_add(1);
+        let expires_at = self.inner.resolve_expires_at(now, remaining_ttl_ms)?;
+
+        let entry_bytes = key_len.checked_add(val_len).ok_or_else(|| "kv entry byte size overflow".to_owned())?;
+        store_staged_bytes = store_staged_bytes.checked_add(entry_bytes).ok_or_else(|| "kv store byte size overflow".to_owned())?;
+        if store_staged_bytes > max_bytes_per_store {
+          return Err(format!("kv store {store_name:?} byte limit exceeded ({store_staged_bytes} > {max_bytes_per_store} bytes)"));
+        }
+        decoded_bytes = decoded_bytes.checked_add(entry_bytes).ok_or_else(|| "kv global byte size overflow".to_owned())?;
+        if decoded_bytes > max_total_bytes {
+          return Err(format!("kv global byte limit exceeded ({decoded_bytes} > {max_total_bytes} bytes)"));
+        }
+
+        let bucket_map = staged.entry(store_name.clone()).or_default();
+        bucket_map.insert(key, (val_bytes.to_vec(), expires_at));
+        if bucket_map.len() > max_keys_per_store {
+          return Err(format!("kv store {store_name:?} key limit exceeded (max {max_keys_per_store} keys per store)"));
+        }
       }
     }
+
+    if !cur.is_empty() {
+      return Err(format!("kv snapshot contains {} trailing byte(s)", cur.len()));
+    }
+    if staged.is_empty() {
+      return Ok(0);
+    }
+
+    self.inner.purge_all_expired(now);
+
+    // Atomic validation & commit: lock directory + existing target buckets in deterministic sorted order.
+    let mut dir = write(&self.inner.stores);
+    let existing_buckets: Vec<(String, Option<Arc<RwLock<StoreBucket>>>)> = staged.keys().map(|name| (name.clone(), dir.get(name).cloned())).collect();
+    let mut locked_existing: Vec<Option<std::sync::RwLockWriteGuard<'_, StoreBucket>>> = Vec::with_capacity(existing_buckets.len());
+    for (_, maybe_bucket) in &existing_buckets {
+      if let Some(bucket) = maybe_bucket {
+        let mut g = write(bucket);
+        if !g.expiry_heap.is_empty() {
+          let (rk, rb) = g.purge_expired(now);
+          self.inner.apply_purged(rk, rb);
+        }
+        locked_existing.push(Some(g));
+      } else {
+        locked_existing.push(None);
+      }
+    }
+
+    let mut total_added_keys = 0usize;
+    let mut total_old_bytes = 0usize;
+    let mut total_new_bytes = 0usize;
+    let mut planned_store_bytes: Vec<usize> = Vec::with_capacity(staged.len());
+
+    for ((store_name, entries), maybe_guard) in staged.iter().zip(locked_existing.iter()) {
+      let mut store_added_keys = 0usize;
+      let mut store_old_bytes = 0usize;
+      let mut store_new_bytes = 0usize;
+      for (key, (val, _)) in entries {
+        let entry_bytes = key.len().checked_add(val.len()).ok_or_else(|| "kv entry byte size overflow".to_owned())?;
+        store_new_bytes = store_new_bytes.checked_add(entry_bytes).ok_or_else(|| "kv store byte size overflow".to_owned())?;
+        if let Some(g) = maybe_guard
+          && let Some(existing) = g.entries.get(key.as_str())
+        {
+          let old_entry_bytes = key.len().saturating_add(existing.value.len());
+          store_old_bytes = store_old_bytes.saturating_add(old_entry_bytes);
+        } else {
+          store_added_keys = store_added_keys.saturating_add(1);
+        }
+      }
+      let next_store_bytes = if let Some(g) = maybe_guard {
+        self.inner.check_store_quota(store_name, g, 0, store_added_keys, store_old_bytes, store_new_bytes)?
+      } else {
+        if store_added_keys > max_keys_per_store {
+          return Err(format!("kv store {store_name:?} key limit exceeded (max {max_keys_per_store} keys per store)"));
+        }
+        if store_new_bytes > max_bytes_per_store {
+          return Err(format!("kv store {store_name:?} byte limit exceeded ({store_new_bytes} > {max_bytes_per_store} bytes)"));
+        }
+        store_new_bytes
+      };
+      planned_store_bytes.push(next_store_bytes);
+      total_added_keys = total_added_keys.checked_add(store_added_keys).ok_or_else(|| "kv total key count overflow".to_owned())?;
+      total_old_bytes = total_old_bytes.saturating_add(store_old_bytes);
+      total_new_bytes = total_new_bytes.checked_add(store_new_bytes).ok_or_else(|| "kv global byte size overflow".to_owned())?;
+    }
+
+    self.inner.try_reserve_global(total_added_keys, total_old_bytes, total_new_bytes).map_err(KvInner::format_reserve_err)?;
+
+    // Validation & global reservation succeeded; apply all staged entries atomically.
+    let mut imported = 0usize;
+    let mut displaced = Vec::new();
+    for (((store_name, entries), maybe_guard), next_bytes) in staged.into_iter().zip(locked_existing).zip(planned_store_bytes) {
+      if let Some(mut g) = maybe_guard {
+        for (key, (val, expires_at)) in entries {
+          let (_, old, _) = g.insert_entry(&key, val, expires_at, true);
+          if let Some(old) = old {
+            displaced.push(old);
+          }
+          imported = imported.saturating_add(1);
+        }
+        g.bytes = next_bytes;
+      } else {
+        let bucket = dir.get_or_insert(&store_name);
+        let mut g = write(&bucket);
+        for (key, (val, expires_at)) in entries {
+          let _ = g.insert_entry(&key, val, expires_at, true);
+          imported = imported.saturating_add(1);
+        }
+        g.bytes = next_bytes;
+      }
+    }
+    drop(dir);
+    drop(displaced);
     Ok(imported)
   }
 }
