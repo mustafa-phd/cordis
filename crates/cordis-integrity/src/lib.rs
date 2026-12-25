@@ -28,12 +28,14 @@ macro_rules! impl_display_error {
 #[cfg(all(feature = "ledger", feature = "pqc"))]
 mod checkpoint;
 pub mod codec;
+pub mod config_de;
 #[cfg(feature = "pqc")]
 mod envelope;
 #[cfg(feature = "hash")]
 mod error;
 #[cfg(feature = "hash")]
 mod hash;
+pub mod http;
 #[cfg(feature = "ledger")]
 pub mod ledger;
 #[cfg(feature = "pqc")]
@@ -42,19 +44,24 @@ pub mod pqc;
 pub mod safe_open;
 #[cfg(feature = "pqc")]
 mod trust_store;
+pub mod wire;
 
 pub use codec::{
   DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardCodec, PostcardDecodeError, decode_hex_array, decode_hex_bytes, decode_postcard, decode_postcard_bounded,
-  decode_postcard_with_limits, encode_hex_lower, encode_postcard, hex_nibble,
+  decode_postcard_with_limits, encode_hex_lower, encode_postcard, encode_postcard_bounded, hex_nibble,
 };
+pub use config_de::{ConfigDecodeError, ConfigDecodeOptions, ConfigNode, ConfigNodeKind, deserialize_config_node, normalize_config_key};
 #[cfg(feature = "hash")]
 pub use error::IntegrityError;
 #[cfg(feature = "hash")]
 pub use hash::{BLAKE3_HASH_LEN, Blake3Hash, Blake3HashFlavor, Blake3Hasher, blake3_hash, constant_time_eq_32};
+pub use http::{is_valid_http_field_value, is_valid_http_field_value_bytes, is_valid_http_header_value, is_valid_http_token, validate_http_headers};
 #[cfg(feature = "ledger")]
 pub use ledger::*;
+pub use postcard::Error as PostcardError;
 #[cfg(feature = "pqc")]
 pub use pqc::*;
+pub use wire::{DEFAULT_MAX_ENVELOPE_BYTES, DirEntry, EntryType, HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE, Stats};
 
 #[cfg(feature = "std")]
 pub fn sidecar_path_for(path: &std::path::Path, ext: &str) -> std::path::PathBuf {

@@ -1,10 +1,10 @@
 use crate::bridges::encode_rpc_bounded;
 use crate::wire::fs::{
-  DirEntry as FsDirEntry, EntryType as FsEntryType, MkdirRequest as FsMkdirRequest, ReadDirRequest as FsReadDirRequest, ReadDirResponse as FsReadDirResponse,
-  ReadFileRangeRequest as FsReadFileRangeRequest, ReadFileRangeResponse as FsReadFileRangeResponse, ReadFileRequest as FsReadFileRequest, ReadFileResponse as FsReadFileResponse,
-  RemoveRequest as FsRemoveRequest, RenameRequest as FsRenameRequest, StatRequest as FsStatRequest, WriteFileRequest as FsWriteFileRequest, WriteStreamAbortRequest as FsWriteStreamAbortRequest,
-  WriteStreamAbortResponse as FsWriteStreamAbortResponse, WriteStreamChunkRequest as FsWriteStreamChunkRequest, WriteStreamChunkResponse as FsWriteStreamChunkResponse,
-  WriteStreamFinishRequest as FsWriteStreamFinishRequest, WriteStreamOpenRequest as FsWriteStreamOpenRequest, WriteStreamOpenResponse as FsWriteStreamOpenResponse,
+  DirEntry as FsDirEntry, MkdirRequest as FsMkdirRequest, ReadDirRequest as FsReadDirRequest, ReadDirResponse as FsReadDirResponse, ReadFileRangeRequest as FsReadFileRangeRequest,
+  ReadFileRangeResponse as FsReadFileRangeResponse, ReadFileRequest as FsReadFileRequest, ReadFileResponse as FsReadFileResponse, RemoveRequest as FsRemoveRequest, RenameRequest as FsRenameRequest,
+  StatRequest as FsStatRequest, WriteFileRequest as FsWriteFileRequest, WriteStreamAbortRequest as FsWriteStreamAbortRequest, WriteStreamAbortResponse as FsWriteStreamAbortResponse,
+  WriteStreamChunkRequest as FsWriteStreamChunkRequest, WriteStreamChunkResponse as FsWriteStreamChunkResponse, WriteStreamFinishRequest as FsWriteStreamFinishRequest,
+  WriteStreamOpenRequest as FsWriteStreamOpenRequest, WriteStreamOpenResponse as FsWriteStreamOpenResponse,
 };
 use crate::wire::services::SERVICE_FS;
 use crate::{WasmHostError, WasmRpcService, format_capability_denial_with_source};
@@ -396,13 +396,7 @@ impl WasmFsScope {
 }
 
 fn map_entry(e: ReaddirEntry) -> FsDirEntry {
-  let entry_type = match e.entry_type() {
-    cordis_fs::EntryType::File => FsEntryType::File,
-    cordis_fs::EntryType::Directory => FsEntryType::Directory,
-    cordis_fs::EntryType::Symlink => FsEntryType::Symlink,
-    cordis_fs::EntryType::Other => FsEntryType::Other,
-  };
-  FsDirEntry { name: e.name(), entry_type }
+  FsDirEntry { name: e.name(), entry_type: e.entry_type() }
 }
 
 pub fn fs_rpc_service(base_scope: WasmFsScope) -> WasmRpcService {

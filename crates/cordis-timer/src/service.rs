@@ -1,17 +1,16 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
-use std::hash::{BuildHasher, Hasher};
 use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
 use cordis_core::lock::lock;
-use cordis_core::{AbortSignal, AbortSubscription, BoxFuture, Context, CoreError, FiberState, Service};
+use cordis_core::{AbortSignal, AbortSubscription, BoxFuture, Context, CoreError, FastMap, FiberState, Service};
 use tokio::runtime::{Handle as RuntimeHandle, Id as RuntimeId};
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -39,47 +38,11 @@ const SLOT_BITS: u32 = 24;
 const SLOT_MASK: u64 = (1u64 << SLOT_BITS) - 1;
 const NONE_SLOT: u32 = u32::MAX;
 
-#[derive(Default, Clone, Copy)]
-struct FastBuildHasher;
-
-struct FastHasher(u64);
-
-impl BuildHasher for FastBuildHasher {
-  type Hasher = FastHasher;
-  #[inline]
-  fn build_hasher(&self) -> FastHasher {
-    FastHasher(0)
-  }
-}
-
-impl Hasher for FastHasher {
-  #[inline]
-  fn finish(&self) -> u64 {
-    self.0
-  }
-  #[inline]
-  fn write(&mut self, bytes: &[u8]) {
-    for &b in bytes {
-      self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-  }
-  #[inline]
-  fn write_u64(&mut self, i: u64) {
-    self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
-  }
-}
-
-type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
-
 static NEXT_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
-static SCHEDULERS: OnceLock<Mutex<FastMap<RuntimeId, Arc<Scheduler>>>> = OnceLock::new();
+static SCHEDULERS: LazyLock<Mutex<FastMap<RuntimeId, Arc<Scheduler>>>> = LazyLock::new(|| Mutex::new(FastMap::default()));
 
 thread_local! {
   static CACHED_SCHED: RefCell<Option<(RuntimeId, Weak<Scheduler>)>> = const { RefCell::new(None) };
-}
-
-fn schedulers_map() -> &'static Mutex<FastMap<RuntimeId, Arc<Scheduler>>> {
-  SCHEDULERS.get_or_init(|| Mutex::new(HashMap::with_hasher(FastBuildHasher)))
 }
 
 /// Kind of scheduled timer job.
@@ -701,9 +664,9 @@ impl Default for SchedulerInner {
       slots: Vec::new(),
       free_head: NONE_SLOT,
       active_len: 0,
-      overflow_slots: HashMap::with_hasher(FastBuildHasher),
-      by_name: HashMap::with_hasher(FastBuildHasher),
-      fibers: HashMap::with_hasher(FastBuildHasher),
+      overflow_slots: FastMap::default(),
+      by_name: FastMap::default(),
+      fibers: FastMap::default(),
       heap: TimerHeap::default(),
       immediate_triggers: VecDeque::new(),
       active_driver: None,
@@ -974,7 +937,7 @@ fn current_scheduler() -> Option<Arc<Scheduler>> {
   if let Some(sched) = cached_scheduler_for(id) {
     return Some(sched);
   }
-  let sched = lock(schedulers_map()).get(&id).cloned()?;
+  let sched = lock(&SCHEDULERS).get(&id).cloned()?;
   cache_scheduler(id, &sched);
   Some(sched)
 }
@@ -984,7 +947,7 @@ fn get_or_create_scheduler_for(handle: &RuntimeHandle) -> Arc<Scheduler> {
   if let Some(sched) = cached_scheduler_for(id) {
     return sched;
   }
-  let sched = lock(schedulers_map())
+  let sched = lock(&SCHEDULERS)
     .entry(id)
     .or_insert_with(|| {
       Arc::new(Scheduler {
@@ -1492,7 +1455,7 @@ impl Scheduler {
   }
 
   fn prune_if_idle(self: &Arc<Self>) {
-    let mut map = lock(schedulers_map());
+    let mut map = lock(&SCHEDULERS);
     let mut inner = lock(&self.inner);
     self.remove_if_empty_locked(&mut map, &mut inner);
   }
@@ -1516,7 +1479,7 @@ impl Drop for DriverDropGuard {
     if self.disarmed {
       return;
     }
-    let mut map = lock(schedulers_map());
+    let mut map = lock(&SCHEDULERS);
     let mut inner = lock(&self.sched.inner);
     Self::release_locked(&self.sched, self.driver_gen, &mut map, &mut inner);
     self.disarmed = true;
@@ -1787,7 +1750,7 @@ async fn driver_loop(mut guard: DriverDropGuard) {
       }
       None => {
         {
-          let mut map = lock(schedulers_map());
+          let mut map = lock(&SCHEDULERS);
           let mut inner = lock(&sched.inner);
           if inner.is_empty() {
             DriverDropGuard::release_locked(&sched, guard.driver_gen, &mut map, &mut inner);

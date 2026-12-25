@@ -81,6 +81,8 @@ impl ServerError {
 impl_from!(
   HttpError => ServerError : |e| Self::Http(e);
   CoreError => ServerError : |v| match v { CoreError::Panic(m) => Self::Internal(m), o => Self::Core(o) };
+  cordis_integrity::PostcardError => ServerError : |e| Self::internal(format!("postcard error: {e}"));
+  cordis_integrity::PostcardDecodeError => ServerError : |e| Self::internal(format!("postcard error: {e}"));
   std::convert::Infallible => ServerError : |v| match v {}
 );
 impl fmt::Display for ServerError {

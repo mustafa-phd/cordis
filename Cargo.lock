@@ -538,6 +538,7 @@ dependencies = [
 name = "cordis-package-sdk"
 version = "0.1.0"
 dependencies = [
+ "cordis-integrity",
  "cordis-package-wasm",
  "cordis-ssr",
  "postcard",

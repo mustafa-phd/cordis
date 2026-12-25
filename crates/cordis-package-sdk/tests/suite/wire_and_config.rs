@@ -174,7 +174,7 @@ fn http_builders_envelopes_headers_and_bounds() {
   assert_eq!(env_req.param("id"), Some("42"));
   assert_eq!(env_req.param("other"), None);
   assert_eq!(env_req.postcard::<SamplePayload>().unwrap(), payload);
-  assert!(matches!(HttpRequestEnvelope { body: trailing_body, ..env_req.clone() }.postcard::<SamplePayload>(), Err(GuestError::TrailingBytes { remaining: 1 })));
+  assert!(matches!(HttpRequestEnvelope { body: trailing_body, ..env_req.clone() }.postcard::<SamplePayload>().map_err(GuestError::from), Err(GuestError::TrailingBytes { remaining: 1 })));
   assert_eq!(HttpRequestEnvelope { body: b"utf8".to_vec(), ..env_req.clone() }.text().unwrap(), "utf8");
   assert!(HttpRequestEnvelope { body: vec![0xFF, 0xFE], ..env_req.clone() }.text().is_err());
 
@@ -199,13 +199,13 @@ fn http_builders_envelopes_headers_and_bounds() {
   assert_eq!(HttpRequestEnvelope::from_postcard(&req_bytes).unwrap(), env_req);
   let mut req_trail = req_bytes;
   req_trail.push(0x01);
-  assert_eq!(HttpRequestEnvelope::from_postcard_bounded(&req_trail), Err(GuestError::TrailingBytes { remaining: 1 }));
+  assert_eq!(HttpRequestEnvelope::from_postcard_bounded(&req_trail).map_err(GuestError::from), Err(GuestError::TrailingBytes { remaining: 1 }));
   assert_eq!(HttpRequestEnvelope::from_postcard(&req_trail), Err(postcard::Error::DeserializeBadEncoding));
   let big_req = HttpRequestEnvelope { body: vec![0xAA; DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 16], ..env_req.clone() };
-  assert!(matches!(big_req.to_postcard_bounded(), Err(GuestError::PayloadTooLarge { limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES, .. })));
+  assert!(matches!(big_req.to_postcard_bounded().map_err(GuestError::from), Err(GuestError::PayloadTooLarge { limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES, .. })));
   assert_eq!(big_req.to_postcard(), Err(postcard::Error::SerializeBufferFull));
   let raw_big_req = postcard::to_allocvec(&big_req).unwrap();
-  assert!(matches!(HttpRequestEnvelope::from_postcard_bounded(&raw_big_req), Err(GuestError::PayloadTooLarge { limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES, .. })));
+  assert!(matches!(HttpRequestEnvelope::from_postcard_bounded(&raw_big_req).map_err(GuestError::from), Err(GuestError::PayloadTooLarge { limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES, .. })));
   assert_eq!(HttpRequestEnvelope::from_postcard(&raw_big_req), Err(postcard::Error::DeserializeBadEncoding));
 
   let resp = HttpResponseEnvelope::ok(b"hello".to_vec()).header("x-id", "42");
@@ -213,13 +213,13 @@ fn http_builders_envelopes_headers_and_bounds() {
   assert_eq!(HttpResponseEnvelope::from_postcard_bounded(&resp_bytes).unwrap(), resp);
   let mut resp_trail = resp_bytes;
   resp_trail.push(0xFF);
-  assert_eq!(HttpResponseEnvelope::from_postcard_bounded(&resp_trail), Err(GuestError::TrailingBytes { remaining: 1 }));
+  assert_eq!(HttpResponseEnvelope::from_postcard_bounded(&resp_trail).map_err(GuestError::from), Err(GuestError::TrailingBytes { remaining: 1 }));
   assert_eq!(HttpResponseEnvelope::from_postcard(&resp_trail), Err(postcard::Error::DeserializeBadEncoding));
   let big_resp = HttpResponseEnvelope::ok(vec![0xBB; DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 16]);
-  assert!(matches!(big_resp.to_postcard_bounded(), Err(GuestError::PayloadTooLarge { limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES, .. })));
+  assert!(matches!(big_resp.to_postcard_bounded().map_err(GuestError::from), Err(GuestError::PayloadTooLarge { limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES, .. })));
   assert_eq!(big_resp.to_postcard(), Err(postcard::Error::SerializeBufferFull));
   let raw_big_resp = postcard::to_allocvec(&big_resp).unwrap();
-  assert!(matches!(HttpResponseEnvelope::from_postcard_bounded(&raw_big_resp), Err(GuestError::PayloadTooLarge { limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES, .. })));
+  assert!(matches!(HttpResponseEnvelope::from_postcard_bounded(&raw_big_resp).map_err(GuestError::from), Err(GuestError::PayloadTooLarge { limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES, .. })));
   assert_eq!(HttpResponseEnvelope::ok_postcard(&42u32).unwrap().status, 200);
   assert_eq!(HttpResponseEnvelope::ok_postcard(&vec![0xCCu8; DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 16]), Err(postcard::Error::SerializeBufferFull));
 
@@ -247,7 +247,17 @@ fn http_builders_envelopes_headers_and_bounds() {
 #[test]
 fn wire_dtos_log_levels_and_ssr_head_elements_round_trip() {
   // FS + range + write-stream DTOs.
-  assert_rt(&Stats { entry_type: EntryType::File, size: 128, mtime_ms: 1_700_000_000_000, mode: Some(0o644), ino: Some(7), dev: Some(1), version: Some("v1".into()) });
+  assert_rt(&Stats {
+    entry_type: EntryType::File,
+    size: 128,
+    mtime_ms: 1_700_000_000_000,
+    atime_ms: None,
+    birthtime_ms: None,
+    mode: Some(0o644),
+    ino: Some(7),
+    dev: Some(1),
+    version: Some("v1".into()),
+  });
   assert_rt(&ReadDirResponse { entries: vec![DirEntry { name: "a.txt".into(), entry_type: EntryType::File }] });
   assert_rt(&ReadFileRequest { path: "/data/a.txt".into() });
   assert_rt(&ReadFileResponse { data: b"hello".to_vec() });

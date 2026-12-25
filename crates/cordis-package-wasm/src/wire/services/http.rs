@@ -5,51 +5,7 @@ use alloc::vec::Vec;
 use core::str::Utf8Error;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-const HTTP_TCHAR_TABLE: [bool; 256] = {
-  let mut t = [false; 256];
-  let mut i = 0usize;
-  while i < 256 {
-    let b = i as u8;
-    t[i] = b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~');
-    i += 1;
-  }
-  t
-};
-
-const HTTP_FIELD_VALUE_TABLE: [bool; 256] = {
-  let mut t = [false; 256];
-  let mut i = 0usize;
-  while i < 256 {
-    let b = i as u8;
-    t[i] = b == b'\t' || (b >= 0x20 && b != 0x7F);
-    i += 1;
-  }
-  t
-};
-
-/// Returns `true` if `s` is a valid non-empty RFC 9110 HTTP token (`1*tchar`).
-#[inline]
-pub fn is_valid_http_token(s: &str) -> bool {
-  !s.is_empty() && s.bytes().all(|b| HTTP_TCHAR_TABLE[b as usize])
-}
-
-/// Returns `true` if `bytes` is a valid RFC 9110 HTTP field value (`*( HTAB / SP / VCHAR / obs-text )`).
-#[inline]
-pub fn is_valid_http_field_value_bytes(bytes: &[u8]) -> bool {
-  bytes.iter().all(|&b| HTTP_FIELD_VALUE_TABLE[b as usize])
-}
-
-/// Returns `true` if `value` is a valid RFC 9110 HTTP field value (`*( HTAB / SP / VCHAR / obs-text )`).
-#[inline]
-pub fn is_valid_http_field_value(value: &str) -> bool {
-  is_valid_http_field_value_bytes(value.as_bytes())
-}
-
-/// Returns `true` if `s` is a valid RFC 9110 HTTP header value.
-#[inline]
-pub fn is_valid_http_header_value(s: &str) -> bool {
-  is_valid_http_field_value(s)
-}
+pub use cordis_integrity::{is_valid_http_field_value, is_valid_http_field_value_bytes, is_valid_http_header_value, is_valid_http_token, validate_http_headers};
 
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "wasi-http", feature = "bridge-http")))]
 #[inline]
@@ -65,20 +21,6 @@ pub(crate) fn is_forbidden_http_header(name: &str) -> bool {
     19 => name.eq_ignore_ascii_case("proxy-authorization"),
     _ => false,
   }
-}
-
-/// Validates all `(name, value)` HTTP headers in O(n) with zero heap allocations.
-#[inline]
-pub fn validate_http_headers(headers: &[(String, String)]) -> Result<(), &'static str> {
-  for (name, value) in headers {
-    if !is_valid_http_token(name) {
-      return Err("invalid HTTP header name");
-    }
-    if !is_valid_http_header_value(value) {
-      return Err("invalid HTTP header value");
-    }
-  }
-  Ok(())
 }
 
 pub fn push_http_header(headers: &mut Vec<(String, String)>, name: impl Into<String>, value: impl Into<String>) {

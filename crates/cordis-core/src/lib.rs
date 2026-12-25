@@ -20,7 +20,9 @@ pub use fiber::{Disposable, DisposerFn, EffectOutput, Fiber, FiberOptions, Fiber
 pub use futures_util::future::BoxFuture;
 pub use reflect::{Inject, RealmId};
 pub use service::{CallableService, Scoped, Service, ServiceChangePayload, ServiceEvent};
-pub use utils::{AbortController, AbortSignal, AbortSubscription, AggregateError, CoreError, LruCache, chain, civil_from_days, lock, now_epoch_ms, sleep_ms};
+pub use utils::{
+  AbortController, AbortSignal, AbortSubscription, AggregateError, CoreError, FastBuildHasher, FastHasher, FastMap, FastSet, LruCache, chain, civil_from_days, lock, now_epoch_ms, sleep_ms,
+};
 
 pub mod prelude {
   pub use crate::{

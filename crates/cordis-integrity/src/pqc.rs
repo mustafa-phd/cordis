@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
@@ -153,12 +153,7 @@ impl VerifyCacheSet {
   }
 }
 
-static VERIFY_CACHE: OnceLock<[VerifyCacheSet; VERIFY_CACHE_SETS]> = OnceLock::new();
-
-#[inline]
-fn verify_cache_sets() -> &'static [VerifyCacheSet; VERIFY_CACHE_SETS] {
-  VERIFY_CACHE.get_or_init(|| std::array::from_fn(|_| VerifyCacheSet::new()))
-}
+static VERIFY_CACHE: LazyLock<[VerifyCacheSet; VERIFY_CACHE_SETS]> = LazyLock::new(|| std::array::from_fn(|_| VerifyCacheSet::new()));
 
 #[inline]
 fn verify_input_key(key_id: &Blake3Hash, msg: &[u8], ctx: &[u8]) -> Blake3Hash {
@@ -298,7 +293,7 @@ impl MlDsa65PublicKey {
     }
     let cache_key = verify_cache_key(&input_key, sig.as_bytes());
     let words = hash_to_u64x4(&cache_key);
-    let set = &verify_cache_sets()[(words[0] as usize) & (VERIFY_CACHE_SETS - 1)];
+    let set = &VERIFY_CACHE[(words[0] as usize) & (VERIFY_CACHE_SETS - 1)];
     if set.contains(&words) {
       let _ = sig.inner.verified_input.set(input_key);
       return true;

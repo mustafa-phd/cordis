@@ -16,6 +16,7 @@ wasi-http = ["dep:wit-bindgen"]
 wasi-cloud = ["dep:wit-bindgen"]
 
 [dependencies]
+cordis-integrity = { path = "../cordis-integrity", default-features = false }
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
 serde = { workspace = true }
 

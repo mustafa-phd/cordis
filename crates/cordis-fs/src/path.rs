@@ -1,38 +1,19 @@
 use crate::error::{FsError, FsResult, ensure, inv_path, not_sup};
+pub use cordis_core::FastBuildHasher;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use std::{
-  collections::{
-    HashMap, HashSet,
-    hash_map::{DefaultHasher, RandomState},
-  },
+  collections::hash_map::RandomState,
   hash::{BuildHasher, Hasher},
   path::{Path, PathBuf},
   sync::{
-    OnceLock,
+    LazyLock,
     atomic::{AtomicU64, Ordering},
   },
 };
 use url::Url;
 
-#[derive(Clone, Default, Debug)]
-pub struct FastBuildHasher(RandomState);
-
-impl FastBuildHasher {
-  pub fn new() -> Self {
-    Self(RandomState::new())
-  }
-}
-
-impl BuildHasher for FastBuildHasher {
-  type Hasher = DefaultHasher;
-  #[inline]
-  fn build_hasher(&self) -> Self::Hasher {
-    self.0.build_hasher()
-  }
-}
-
-pub(crate) type FastHashMap<K, V> = HashMap<K, V, FastBuildHasher>;
-pub(crate) type FastHashSet<T> = HashSet<T, FastBuildHasher>;
+pub(crate) type FastHashMap<K, V> = cordis_core::FastMap<K, V>;
+pub(crate) type FastHashSet<T> = cordis_core::FastSet<T>;
 
 pub(crate) const ATOMIC_TEMP_ATTEMPTS: usize = 16;
 pub(crate) const ATOMIC_RENAME_RETRIES: usize = 10;
@@ -114,14 +95,14 @@ pub(crate) async fn retry_temp_alloc_async<T, E, Fut: std::future::Future<Output
 pub(crate) async fn retry_on_busy_async<T, E, Fut: std::future::Future<Output = Result<T, (E, bool)>>>(f: impl FnMut() -> Fut) -> Result<T, E> {
   retry_async(ATOMIC_RENAME_RETRIES + 1, f, |r| cordis_core::sleep_ms(rename_retry_delay_ms(r))).await
 }
-static TEMP_SEED: OnceLock<u64> = OnceLock::new();
+static TEMP_SEED: LazyLock<u64> = LazyLock::new(|| {
+  let mut h = RandomState::new().build_hasher();
+  h.write_u64(0x9e3779b97f4a7c15);
+  h.finish()
+});
 
 pub(crate) fn next_temp_id() -> u64 {
-  let seed = *TEMP_SEED.get_or_init(|| {
-    let mut h = RandomState::new().build_hasher();
-    h.write_u64(0x9e3779b97f4a7c15);
-    h.finish()
-  });
+  let seed = *TEMP_SEED;
   let mut z = seed.wrapping_add(TEMP_COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e3779b97f4a7c15));
   z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
   z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);

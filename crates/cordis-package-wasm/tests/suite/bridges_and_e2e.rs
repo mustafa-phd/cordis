@@ -877,7 +877,17 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
           }
           "stat" => {
             let r: StatRequest = rpc_dec(&p)?;
-            rpc_ok(&Stats { entry_type: EntryType::File, size: files.get(&r.path).map_or(0, Vec::len) as u64, mtime_ms: 1, mode: Some(0o644), ino: None, dev: None, version: None })
+            rpc_ok(&Stats {
+              entry_type: EntryType::File,
+              size: files.get(&r.path).map_or(0, Vec::len) as u64,
+              mtime_ms: 1,
+              atime_ms: None,
+              birthtime_ms: None,
+              mode: Some(0o644),
+              ino: None,
+              dev: None,
+              version: None,
+            })
           }
           "read_dir" => {
             let r: ReadDirRequest = rpc_dec(&p)?;
