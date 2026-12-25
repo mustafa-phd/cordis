@@ -293,11 +293,17 @@ impl WasmPluginHandle {
     let mut deadline: Option<Option<tokio::time::Instant>> = None;
     let mut dispose_rx: Option<watch::Receiver<bool>> = None;
 
-    let _permit = match race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), self.host.permits.acquire()).await {
-      None => return Err(disposed()),
-      Some(Ok(Ok(permit))) => permit,
-      Some(Ok(Err(_))) => return Err(disposed()),
-      Some(Err(dur)) => return Err(timed_out(dur)),
+    let _permit = match self.host.permits.try_acquire() {
+      Ok(permit) => permit,
+      Err(tokio::sync::TryAcquireError::Closed) => return Err(disposed()),
+      Err(tokio::sync::TryAcquireError::NoPermits) => {
+        match race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), self.host.permits.acquire()).await {
+          None => return Err(disposed()),
+          Some(Ok(Ok(permit))) => permit,
+          Some(Ok(Err(_))) => return Err(disposed()),
+          Some(Err(dur)) => return Err(timed_out(dur)),
+        }
+      }
     };
     if self.host.disposing.load(Ordering::Acquire) {
       return Err(disposed());
@@ -307,20 +313,16 @@ impl WasmPluginHandle {
     }
     let (popped, expired) = {
       let mut idle = lock(&self.host.idle);
-      let now = self.host.factory.spec.limits.idle_ttl.map(|_| tokio::time::Instant::now());
-      let mut found = None;
       let mut expired = Vec::new();
-      while let Some(inst) = idle.pop() {
-        if let Some(now) = now
-          && inst.is_idle_expired(now)
-        {
-          expired.push(inst);
-          continue;
+      if self.host.factory.spec.limits.idle_ttl.is_some() {
+        let now = tokio::time::Instant::now();
+        while idle.front().is_some_and(|inst| inst.is_idle_expired(now)) {
+          if let Some(inst) = idle.pop_front() {
+            expired.push(inst);
+          }
         }
-        found = Some(inst);
-        break;
       }
-      (found, expired)
+      (idle.pop_back(), expired)
     };
     if !expired.is_empty() {
       let dispose_fut = async {
@@ -389,29 +391,43 @@ impl WasmPluginHandle {
         live.store.data_mut().set_active_event_hops(0);
         #[cfg(feature = "wasi-http")]
         {
-          self.host.wasi_http_peak_tracked.fetch_max(live.store.data().wasi_http_tasks.peak_tracked(), Ordering::Relaxed);
-          live.store.data_mut().reset_wasi_http_state();
+          let peak = live.store.data().wasi_http_tasks.peak_tracked();
+          if peak > self.host.wasi_http_peak_tracked.load(Ordering::Relaxed) {
+            self.host.wasi_http_peak_tracked.fetch_max(peak, Ordering::Relaxed);
+          }
         }
-        #[cfg(feature = "wasi-cloud")]
-        {
-          live.store.data_mut().reset_wasi_cloud_state();
-        }
+        live.store.data_mut().reset_transient_wasi_state();
         live.invocations = live.invocations.saturating_add(1);
-        if live.limits.idle_ttl.is_some() {
-          live.last_used_at = tokio::time::Instant::now();
+        let now = live.limits.idle_ttl.map(|_| tokio::time::Instant::now());
+        if let Some(now) = now {
+          live.last_used_at = now;
         }
         let keep_alive = !live.should_recycle_on_checkin() && !self.host.disposing.load(Ordering::Acquire) && !self.host.factory.aborted.load(Ordering::Acquire);
-        let discarded = if keep_alive {
-          let mut idle = lock(&self.host.idle);
-          if idle.len() < self.host.max_concurrent {
-            idle.push(live);
-            None
+        let (discarded, expired_on_checkin) = {
+          let mut expired = Vec::new();
+          let discarded = if keep_alive {
+            let mut idle = lock(&self.host.idle);
+            if let Some(now) = now {
+              while idle.front().is_some_and(|inst| inst.is_idle_expired(now)) {
+                if let Some(inst) = idle.pop_front() {
+                  expired.push(inst);
+                }
+              }
+            }
+            if idle.len() < self.host.max_concurrent {
+              idle.push_back(live);
+              None
+            } else {
+              Some(live)
+            }
           } else {
             Some(live)
-          }
-        } else {
-          Some(live)
+          };
+          (discarded, expired)
         };
+        for mut inst in expired_on_checkin {
+          let _ = inst.dispose(&self.plugin_name).await;
+        }
         if let Some(mut inst) = discarded {
           let _ = inst.dispose(&self.plugin_name).await;
         }

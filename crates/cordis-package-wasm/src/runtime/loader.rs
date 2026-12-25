@@ -22,7 +22,7 @@ use crate::signature::{
 use cordis_core::lock::lock;
 use cordis_core::{Component, CoreError, EffectOutput, Inject, LruCache};
 use cordis_integrity::{Blake3Hash, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -57,8 +57,8 @@ pub enum WasmSource {
 }
 
 impl WasmSource {
-  pub fn bytes(name: impl Into<String>, bytes: Vec<u8>) -> Self {
-    Self::Bytes { name: name.into(), bytes }
+  pub fn bytes(name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+    Self::Bytes { name: name.into(), bytes: bytes.into() }
   }
   pub fn file(path: impl Into<PathBuf>) -> Self {
     Self::File(path.into())
@@ -825,7 +825,7 @@ impl WasmPluginLoader {
         let host = Arc::new(PluginInstanceHost {
           permits: tokio::sync::Semaphore::new(max_concurrent),
           max_concurrent,
-          idle: Mutex::new(vec![initial]),
+          idle: Mutex::new(VecDeque::from([initial])),
           disposing: AtomicBool::new(false),
           disposed: AtomicBool::new(false),
           dispose_tx,
@@ -880,7 +880,7 @@ impl WasmPluginLoader {
             let _ = delivery_task.await;
             let drain_permits = u32::try_from(host.max_concurrent).unwrap_or(u32::MAX);
             let _all_permits = run_with_timeout(spec.limits.max_call_duration, host.permits.acquire_many(drain_permits)).await.ok();
-            let live_instances: Vec<_> = std::mem::take(&mut *lock(&host.idle));
+            let live_instances = std::mem::take(&mut *lock(&host.idle));
             let mut dispose_err = None;
             for mut live in live_instances {
               if let Err(err) = live.dispose(&spec.plugin_name).await {

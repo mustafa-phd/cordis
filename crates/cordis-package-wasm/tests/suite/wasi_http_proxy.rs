@@ -20,7 +20,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{Barrier, Notify};
+#[cfg(feature = "bridge-server")]
+use tokio::sync::Notify;
+use tokio::sync::{Barrier, oneshot, watch};
 
 const OUTBOUND_FORWARD_IMPORTS: &[&str] = &[
   "fields-new", "out-req-new", "out-req-set-scheme", "out-req-set-authority", "out-req-set-path", "oh-handle", "fut-sub", "poll-block", "poll-drop", "fut-get", "in-resp-status", "in-resp-consume",
@@ -777,8 +779,7 @@ async fn cordis_plugin_checkin_cleans_up_leaked_wasi_http_outbound_permit() {
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
   let authority = format!("127.0.0.1:{}", listener.local_addr().expect("addr").port());
 
-  let release = Arc::new(Notify::new());
-  let rel_server = Arc::clone(&release);
+  let (rel_tx, mut rel_rx) = watch::channel(false);
   let server_task = tokio::spawn(async move {
     let mut held_sockets = Vec::new();
     for _ in 0..2 {
@@ -790,10 +791,10 @@ async fn cordis_plugin_checkin_cleans_up_leaked_wasi_http_outbound_permit() {
             held_sockets.push(sock);
           }
         }
-        _ = rel_server.notified() => break,
+        _ = rel_rx.changed() => break,
       }
     }
-    rel_server.notified().await;
+    let _ = rel_rx.wait_for(|&released| released).await;
     drop(held_sockets);
   });
 
@@ -805,7 +806,7 @@ async fn cordis_plugin_checkin_cleans_up_leaked_wasi_http_outbound_permit() {
   assert_eq!(handle.call_service_bytes("s", "leak", b"").await.expect("first outbound call must succeed"), b"started");
   assert_eq!(handle.call_service_bytes("s", "leak", b"").await.expect("second outbound call must succeed after check-in permit cleanup"), b"started");
 
-  release.notify_waiters();
+  let _ = rel_tx.send(true);
   fiber.dispose().await.expect("dispose plugin");
   server_task.abort();
   let _ = server_task.await;
@@ -816,9 +817,8 @@ async fn wasi_http_streaming_request_body_overflow_aborts_upstream() {
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
   let authority = format!("127.0.0.1:{}", listener.local_addr().expect("addr").port());
   let complete_request_received = Arc::new(AtomicBool::new(false));
-  let conn_closed = Arc::new(Notify::new());
+  let (closed_tx, closed_rx) = oneshot::channel::<()>();
   let complete_c = Arc::clone(&complete_request_received);
-  let closed_c = Arc::clone(&conn_closed);
   let server_task = tokio::spawn(async move {
     if let Ok((mut sock, _)) = listener.accept().await {
       let mut buf = Vec::new();
@@ -836,7 +836,7 @@ async fn wasi_http_streaming_request_body_overflow_aborts_upstream() {
           }
         }
       }
-      closed_c.notify_waiters();
+      let _ = closed_tx.send(());
     }
   });
 
@@ -903,7 +903,7 @@ async fn wasi_http_streaming_request_body_overflow_aborts_upstream() {
   let resp = handle.handle_wasi_http_request(wasi_get_request("localhost", "/trigger")).await.expect("invoke guest");
   assert_eq!((resp.status, resp.body.as_slice()), (200, b"aborted-ok".as_slice()));
 
-  let _ = tokio::time::timeout(Duration::from_secs(2), conn_closed.notified()).await;
+  tokio::time::timeout(Duration::from_secs(2), closed_rx).await.expect("upstream connection must close on streaming body overflow").expect("closed signal");
   assert!(!complete_request_received.load(Ordering::SeqCst), "overflowing streaming request body must abort instead of transmitting a truncated complete request");
 
   fiber.dispose().await.expect("dispose");
@@ -1050,8 +1050,7 @@ async fn wasi_http_sequential_outbound_requests_exceeding_stream_limit_succeed()
 async fn wasi_http_dropping_untaken_future_incoming_response_frees_permit_immediately() {
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
   let authority = format!("127.0.0.1:{}", listener.local_addr().expect("addr").port());
-  let release = Arc::new(Notify::new());
-  let rel_srv = Arc::clone(&release);
+  let (rel_tx, mut rel_rx) = watch::channel(false);
 
   let server_task = tokio::spawn(async move {
     let mut held = Vec::new();
@@ -1067,7 +1066,7 @@ async fn wasi_http_dropping_untaken_future_incoming_response_frees_permit_immedi
             held.push(sock);
           }
         }
-        _ = rel_srv.notified() => break,
+        _ = rel_rx.changed() => break,
       }
     }
     drop(held);
@@ -1132,7 +1131,7 @@ async fn wasi_http_dropping_untaken_future_incoming_response_frees_permit_immedi
   let resp = handle.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("dropping untaken future-incoming-response must free permit immediately");
   assert_eq!((resp.status, resp.body.as_slice()), (200, b"fast".as_slice()));
 
-  release.notify_waiters();
+  let _ = rel_tx.send(true);
   fiber.dispose().await.expect("dispose");
   server_task.abort();
   let _ = server_task.await;
@@ -1142,8 +1141,7 @@ async fn wasi_http_dropping_untaken_future_incoming_response_frees_permit_immedi
 async fn cordis_plugin_apply_outbound_request_resets_wasi_http_permits() {
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
   let authority = format!("127.0.0.1:{}", listener.local_addr().expect("addr").port());
-  let release = Arc::new(Notify::new());
-  let rel_srv = Arc::clone(&release);
+  let (rel_tx, mut rel_rx) = watch::channel(false);
 
   let server_task = tokio::spawn(async move {
     let mut held = Vec::new();
@@ -1156,10 +1154,10 @@ async fn cordis_plugin_apply_outbound_request_resets_wasi_http_permits() {
             held.push(sock);
           }
         }
-        _ = rel_srv.notified() => break,
+        _ = rel_rx.changed() => break,
       }
     }
-    rel_srv.notified().await;
+    let _ = rel_rx.wait_for(|&released| released).await;
     drop(held);
   });
 
@@ -1170,7 +1168,7 @@ async fn cordis_plugin_apply_outbound_request_resets_wasi_http_permits() {
 
   assert_eq!(handle.call_service_bytes("s", "after-apply", b"").await.expect("outbound request after apply must not be starved by leaked init permit"), b"started");
 
-  release.notify_waiters();
+  let _ = rel_tx.send(true);
   fiber.dispose().await.expect("dispose plugin");
   server_task.abort();
   let _ = server_task.await;
@@ -1189,15 +1187,17 @@ async fn wasi_http_proxy_max_concurrent_instances_validation_serialization_and_p
   let in_flight = Arc::new(AtomicUsize::new(0));
   let max_in_flight = Arc::new(AtomicUsize::new(0));
   let arrived = Arc::new(AtomicUsize::new(0));
-  let first_arrived = Arc::new(Notify::new());
-  let release_first = Arc::new(Notify::new());
+  let (first_arrived_tx, first_arrived_rx) = oneshot::channel::<()>();
+  let (release_first_tx, release_first_rx) = oneshot::channel::<()>();
 
-  let (if_srv, mif_srv, arr_srv, fa_srv, rf_srv) = (Arc::clone(&in_flight), Arc::clone(&max_in_flight), Arc::clone(&arrived), Arc::clone(&first_arrived), Arc::clone(&release_first));
+  let (if_srv, mif_srv, arr_srv) = (Arc::clone(&in_flight), Arc::clone(&max_in_flight), Arc::clone(&arrived));
+  let first_arrived_tx = Arc::new(Mutex::new(Some(first_arrived_tx)));
+  let release_first_rx = Arc::new(Mutex::new(Some(release_first_rx)));
   let ser_task = tokio::spawn(async move {
     let mut conns = Vec::new();
     for idx in 0..2 {
       let (mut sock, _) = ser_listener.accept().await.expect("accept ser");
-      let (if_c, mif_c, arr_c, fa_c, rf_c) = (Arc::clone(&if_srv), Arc::clone(&mif_srv), Arc::clone(&arr_srv), Arc::clone(&fa_srv), Arc::clone(&rf_srv));
+      let (if_c, mif_c, arr_c, fa_c, rf_c) = (Arc::clone(&if_srv), Arc::clone(&mif_srv), Arc::clone(&arr_srv), Arc::clone(&first_arrived_tx), Arc::clone(&release_first_rx));
       conns.push(tokio::spawn(async move {
         let mut buf = [0u8; 512];
         let _ = sock.read(&mut buf).await;
@@ -1205,8 +1205,14 @@ async fn wasi_http_proxy_max_concurrent_instances_validation_serialization_and_p
         mif_c.fetch_max(cur, Ordering::SeqCst);
         arr_c.fetch_add(1, Ordering::SeqCst);
         if idx == 0 {
-          fa_c.notify_one();
-          rf_c.notified().await;
+          let tx = fa_c.lock().expect("lock").take();
+          if let Some(tx) = tx {
+            let _ = tx.send(());
+          }
+          let rx = rf_c.lock().expect("lock").take();
+          if let Some(rx) = rx {
+            let _ = rx.await;
+          }
         }
         let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nserial").await;
         if_c.fetch_sub(1, Ordering::SeqCst);
@@ -1225,12 +1231,12 @@ async fn wasi_http_proxy_max_concurrent_instances_validation_serialization_and_p
   let t1 = tokio::spawn(async move { h1.handle_wasi_http_request(wasi_get_request("localhost", "/")).await });
   let t2 = tokio::spawn(async move { h2.handle_wasi_http_request(wasi_get_request("localhost", "/")).await });
 
-  first_arrived.notified().await;
+  tokio::time::timeout(Duration::from_secs(3), first_arrived_rx).await.expect("first request must arrive").expect("first arrived signal");
   for _ in 0..32 {
     tokio::task::yield_now().await;
   }
   assert_eq!((arrived.load(Ordering::SeqCst), in_flight.load(Ordering::SeqCst)), (1, 1));
-  release_first.notify_one();
+  let _ = release_first_tx.send(());
 
   assert_eq!((t1.await.expect("join t1").expect("r1").body.as_slice(), t2.await.expect("join t2").expect("r2").body.as_slice()), (b"serial".as_slice(), b"serial".as_slice()));
   assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
@@ -1405,13 +1411,12 @@ async fn wasi_http_task_tracker_stays_bounded_across_fields_allocate_and_drop_lo
 async fn wasi_http_task_tracker_reset_preserves_reused_dyn_pollable_rep() {
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
   let authority = format!("127.0.0.1:{}", listener.local_addr().expect("addr").port());
-  let release = Arc::new(Notify::new());
-  let rel_srv = Arc::clone(&release);
+  let (rel_tx, rel_rx) = oneshot::channel::<()>();
   let server_task = tokio::spawn(async move {
     if let Ok((mut sock, _)) = listener.accept().await {
       let mut buf = [0u8; 512];
       let _ = sock.read(&mut buf).await;
-      rel_srv.notified().await;
+      let _ = rel_rx.await;
       drop(sock);
     }
   });
@@ -1469,7 +1474,7 @@ async fn wasi_http_task_tracker_reset_preserves_reused_dyn_pollable_rep() {
   assert_eq!(handle.call_service_bytes("s", "setup", b"").await.expect("setup"), b"setup-ok");
   assert_eq!(handle.call_service_bytes("s", "verify", b"").await.expect("reused DynPollable rep must survive WasiHttpTaskTracker::reset"), b"intact");
 
-  release.notify_waiters();
+  let _ = rel_tx.send(());
   fiber.dispose().await.expect("dispose pollable-reuse");
   server_task.abort();
   let _ = server_task.await;
@@ -1581,15 +1586,11 @@ async fn wasi_http_reset_cascades_leaked_stream_child_pollables() {
 
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
   let authority = format!("127.0.0.1:{}", listener.local_addr().expect("addr").port());
-  let cancelled = Arc::new(AtomicUsize::new(0));
-  let all_cancelled = Arc::new(Notify::new());
-  let cancelled_srv = Arc::clone(&cancelled);
-  let notify_srv = Arc::clone(&all_cancelled);
+  let (cancel_tx, mut cancel_rx) = watch::channel(0usize);
   let server_task = tokio::spawn(async move {
     for _ in 0..INVOCATIONS {
       let Ok((mut sock, _)) = listener.accept().await else { break };
-      let cancelled_conn = Arc::clone(&cancelled_srv);
-      let notify_conn = Arc::clone(&notify_srv);
+      let tx = cancel_tx.clone();
       tokio::spawn(async move {
         let mut req_buf = [0u8; 512];
         let _ = sock.read(&mut req_buf).await;
@@ -1598,9 +1599,7 @@ async fn wasi_http_reset_cascades_leaked_stream_child_pollables() {
         let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\npartial").await;
         let mut eof_buf = [0u8; 16];
         let _ = sock.read(&mut eof_buf).await;
-        if cancelled_conn.fetch_add(1, Ordering::AcqRel) + 1 >= INVOCATIONS {
-          notify_conn.notify_waiters();
-        }
+        tx.send_modify(|c| *c += 1);
       });
     }
   });
@@ -1684,12 +1683,109 @@ async fn wasi_http_reset_cascades_leaked_stream_child_pollables() {
   }
   assert_eq!(handle.call_service_bytes("s", "verify", b"").await.expect("unrelated persistent pollable must remain intact"), b"intact");
 
-  if cancelled.load(Ordering::Acquire) < INVOCATIONS {
-    tokio::time::timeout(Duration::from_secs(5), all_cancelled.notified()).await.expect("all leaked upstream ResponseBody streams must be cancelled on reset");
-  }
-  assert_eq!(cancelled.load(Ordering::Acquire), INVOCATIONS);
+  tokio::time::timeout(Duration::from_secs(5), cancel_rx.wait_for(|&c| c >= INVOCATIONS))
+    .await
+    .expect("all leaked upstream ResponseBody streams must be cancelled on reset")
+    .expect("cancel watch open");
+  assert_eq!(*cancel_rx.borrow(), INVOCATIONS);
 
   fiber.dispose().await.expect("dispose");
   server_task.abort();
   let _ = server_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_blocks_ipv6_transition_and_private_ssrf_targets() {
+  let ctx = Context::new();
+  // IPv4-compatible, NAT64, 6to4 private, Teredo private (10.0.0.1 XOR 0xffffffff = f5ff:fffe),
+  // IPv4-translated, and deprecated site-local IPv6 targets must all be blocked by cordis-http SSRF policy.
+  let blocked_authorities = ["[::127.0.0.1]:80", "[64:ff9b::10.0.0.1]:80", "[2002:7f00:0001::1]:80", "[2001:0000:4136:e378:8000:63bf:f5ff:fffe]:80", "[::ffff:0:10.0.0.1]:80", "[fec0::1]:80"];
+  for (idx, authority) in blocked_authorities.iter().enumerate() {
+    let loader = default_loader().with_allowed_outbound_hosts([format!("http://{authority}")]).expect("allow host").with_block_private_ips(true);
+    let wasm = build_wasi_http_outbound_client_wasm(authority, "/ssrf");
+    let (fiber, handle) = mount_loaded(&ctx, &loader, &format!("ipv6-ssrf-{idx}"), wasm).await.expect("mount");
+    let err = handle.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("SSRF target must be denied");
+    assert!(err.to_string().contains("HttpRequestDenied"), "expected HttpRequestDenied for {authority}, got: {err}");
+    fiber.dispose().await.expect("dispose");
+  }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_outbound_request_body_backpressure_and_byte_limit() {
+  const CHUNKS: u32 = 16;
+  const CHUNK_SIZE: usize = 4096;
+  const TOTAL_BYTES: usize = CHUNKS as usize * CHUNK_SIZE;
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+  let authority = format!("127.0.0.1:{}", listener.local_addr().expect("addr").port());
+  let (headers_tx, headers_rx) = oneshot::channel::<()>();
+  let (release_tx, release_rx) = oneshot::channel::<()>();
+  let server_task = tokio::spawn(async move {
+    let (mut sock, _) = listener.accept().await.expect("accept");
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+      let n = sock.read(&mut tmp).await.expect("read hdrs");
+      assert!(n > 0, "unexpected EOF before headers");
+      raw.extend_from_slice(&tmp[..n]);
+      if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        break pos + 4;
+      }
+    };
+    let _ = headers_tx.send(());
+    let _ = release_rx.await;
+    while !raw[header_end..].windows(5).any(|w| w == b"0\r\n\r\n") {
+      let n = sock.read(&mut tmp).await.expect("read body");
+      if n == 0 {
+        break;
+      }
+      raw.extend_from_slice(&tmp[..n]);
+    }
+    let body_wire_len = raw.len() - header_end;
+    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+    body_wire_len
+  });
+
+  // Guest streams 16 x 4 KiB chunks (> bounded channel capacity of 4) through blocking-write-and-flush.
+  let data = format!(r#"(data (i32.const 1024) "{authority}") (data (i32.const 1280) "/upload")"#);
+  let mut imports = OUTBOUND_FORWARD_IMPORTS.to_vec();
+  imports.extend(["out-req-set-method", "out-req-body"]);
+  let body = format!(
+    r#"(local $oreq i32) (local $req_body i32) (local $req_stream i32) (local $fut i32) (local $poll i32) (local $iresp i32) (local $status i32)
+      (local $ibody i32) (local $istream i32) (local $chunk_ptr i32) (local $chunk_len i32) (local $resp i32) (local $obody i32) (local $ostream i32) (local $i i32)
+      (memory.fill (i32.const 16384) (i32.const 65) (i32.const {CHUNK_SIZE}))
+      (local.set $oreq (call $out-req-new (call $fields-new)))
+      (drop (call $out-req-set-method (local.get $oreq) (i32.const 2) (i32.const 0) (i32.const 0)))
+      (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+      (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {auth_len})))
+      (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const 7)))
+      (call $out-req-body (local.get $oreq) (i32.const 2048)) (local.set $req_body (i32.load (i32.const 2052)))
+      (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048)) (local.set $fut (i32.load (i32.const 2056)))
+      (call $body-write (local.get $req_body) (i32.const 2048)) (local.set $req_stream (i32.load (i32.const 2052)))
+      (loop $send
+        (call $stream-write (local.get $req_stream) (i32.const 16384) (i32.const {CHUNK_SIZE}) (i32.const 2048))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $send (i32.lt_u (local.get $i) (i32.const {CHUNKS}))))
+      (call $stream-drop (local.get $req_stream))
+      (call $body-finish (local.get $req_body) (i32.const 0) (i32.const 0) (i32.const 2048))
+      (local.set $poll (call $fut-sub (local.get $fut))) (call $poll-block (local.get $poll)) (call $poll-drop (local.get $poll))
+      (call $fut-get (local.get $fut) (i32.const 2048))
+      {FORWARD_UPSTREAM_BODY_WAT}"#,
+    auth_len = authority.len()
+  );
+  let wasm =
+    compile_wasi_http_component("bounded-req-body", WasiHttpWatSpec { pages: 2, bump_start: 24576, outgoing_handler: true, data: &data, imports: &imports, body: &body, ..Default::default() });
+
+  let ctx = Context::new();
+  let loader = outbound_loader(WasmResourceLimits { max_payload_bytes: 128 * 1024, ..Default::default() }, [format!("http://{authority}")]);
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "bounded-req-body", wasm).await.expect("mount");
+
+  let req_task = tokio::spawn(async move { handle.handle_wasi_http_request(wasi_get_request("localhost", "/")).await });
+  tokio::time::timeout(Duration::from_secs(3), headers_rx).await.expect("headers must arrive").expect("headers signal");
+  let _ = release_tx.send(());
+  let resp = tokio::time::timeout(Duration::from_secs(5), req_task).await.expect("bounded streaming request must complete").expect("join").expect("response");
+  assert_eq!((resp.status, resp.body.as_slice()), (200, b"ok".as_slice()));
+  let wire_len = server_task.await.expect("server join");
+  assert!(wire_len >= TOTAL_BYTES, "expected at least {TOTAL_BYTES} streamed body bytes, got {wire_len}");
+  fiber.dispose().await.expect("dispose");
 }

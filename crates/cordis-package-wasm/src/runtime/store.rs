@@ -363,6 +363,13 @@ impl WasmStoreState {
     self.wasi_cloud_resources.reset(&mut self.wasi_table);
   }
 
+  pub(super) fn reset_transient_wasi_state(&mut self) {
+    #[cfg(feature = "wasi-http")]
+    self.reset_wasi_http_state();
+    #[cfg(feature = "wasi-cloud")]
+    self.reset_wasi_cloud_state();
+  }
+
   pub fn ctx(&self) -> &Context {
     &self.ctx
   }
@@ -572,21 +579,16 @@ impl WasmStoreState {
     self.check_payload_size(payload_len)
   }
 
-  pub(super) async fn host_call_with_service(&mut self, svc: Arc<WasmRpcService>, service: &str, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, String> {
-    let response = match svc.dispatch_with_context(&self.caller_context, method, payload) {
-      WasmRpcOutput::Ready(res) => res?,
-      WasmRpcOutput::Future(fut) => {
-        let fiber_id = self.resources.fiber_id();
-        let in_active_call = active_plugin_fiber_depth(fiber_id) > 0;
-        let call_fut = async { if in_active_call { fut.await } else { with_active_plugin_fiber(fiber_id, fut).await } };
-        match self.caller_context.limits.max_call_duration {
-          Some(dur) => {
-            let budget = if in_active_call { dur.saturating_add(Duration::from_millis(10)) } else { dur };
-            tokio::time::timeout(budget, call_fut).await.map_err(|_| format!("rpc call \"{service}.{method}\" timed out after {}ms", dur.as_millis()))??
-          }
-          None => call_fut.await?,
-        }
+  pub(super) async fn host_call_future(&mut self, fut: futures_util::future::BoxFuture<'static, Result<Vec<u8>, String>>, service: &str, method: &str) -> Result<Vec<u8>, String> {
+    let fiber_id = self.resources.fiber_id();
+    let in_active_call = active_plugin_fiber_depth(fiber_id) > 0;
+    let call_fut = async { if in_active_call { fut.await } else { with_active_plugin_fiber(fiber_id, fut).await } };
+    let response = match self.caller_context.limits.max_call_duration {
+      Some(dur) => {
+        let budget = if in_active_call { dur.saturating_add(Duration::from_millis(10)) } else { dur };
+        tokio::time::timeout(budget, call_fut).await.map_err(|_| format!("rpc call \"{service}.{method}\" timed out after {}ms", dur.as_millis()))??
       }
+      None => call_fut.await?,
     };
     self.check_payload_size(response.len())?;
     Ok(response)
@@ -672,42 +674,68 @@ pub(super) fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtim
     Ok((state.host_emit_slice(state.wire.as_deref(), &topic_str, payload_slice, next_hops),))
   })?;
   inst.func_wrap_async("call", |mut store, (service, method, payload): (WasmStr, WasmStr, WasmList<u8>)| {
-    Box::new(async move {
-      if let Err(err) = charge_host_call(&mut store, "call")? {
-        return Ok((Err(err),));
+    macro_rules! ready_ret {
+      ($val:expr) => {
+        return Box::new(std::future::ready($val))
+      };
+    }
+    match charge_host_call(&mut store, "call") {
+      Ok(Ok(())) => {}
+      Ok(Err(err)) => ready_ret!(Ok((Err(err),))),
+      Err(err) => ready_ret!(Err(err)),
+    }
+    let cacheable = store.data_mut().sync_service_cache_epoch();
+    let pending = {
+      let svc_str = match service.to_str(&store) {
+        Ok(s) => s,
+        Err(err) => ready_ret!(Err(err)),
+      };
+      let meth_str = match method.to_str(&store) {
+        Ok(s) => s,
+        Err(err) => ready_ret!(Err(err)),
+      };
+      let payload_slice = payload.as_le_slice(&store);
+      let state = store.data();
+      let cached_ref = if cacheable { state.service_cache.get(svc_str.as_ref()) } else { None };
+      if let Some(svc) = cached_ref {
+        // Services only enter `service_cache` after passing `validate_host_call` (ident len + capability).
+        if let Err(err) = state.check_ident_len("rpc method name", &meth_str).and_then(|()| state.check_payload_size(payload_slice.len())) {
+          ready_ret!(Ok((Err(err),)));
+        }
+        if let Some(res) = svc.dispatch_sync_borrowed(&state.caller_context, &meth_str, payload_slice) {
+          ready_ret!(Ok((res.and_then(|resp| state.check_payload_size(resp.len()).map(|()| resp)),)));
+        }
+        match svc.dispatch_with_context(&state.caller_context, &meth_str, payload_slice.to_vec()) {
+          WasmRpcOutput::Ready(res) => ready_ret!(Ok((res.and_then(|resp| state.check_payload_size(resp.len()).map(|()| resp)),))),
+          WasmRpcOutput::Future(fut) => (Some(fut), svc_str.into_owned(), meth_str.into_owned()),
+        }
+      } else {
+        if let Err(err) = state.validate_host_call(&svc_str, &meth_str, payload_slice.len()) {
+          ready_ret!(Ok((Err(err),)));
+        }
+        (None, svc_str.into_owned(), meth_str.into_owned())
       }
-      let cacheable = store.data_mut().sync_service_cache_epoch();
-      let (cached_svc, service_owned, method_owned) = {
-        let svc_str = service.to_str(&store)?;
-        let meth_str = method.to_str(&store)?;
+    };
+    let (fut_opt, service_owned, method_owned) = pending;
+    let fut = match fut_opt {
+      Some(fut) => fut,
+      None => {
+        let svc = match store.data_mut().resolve_rpc_service(&service_owned) {
+          Ok(svc) => svc,
+          Err(err) => ready_ret!(Ok((Err(err),))),
+        };
         let payload_slice = payload.as_le_slice(&store);
         let state = store.data();
-        if let Err(err) = state.validate_host_call(&svc_str, &meth_str, payload_slice.len()) {
-          return Ok((Err(err),));
+        if let Some(res) = svc.dispatch_sync_borrowed(&state.caller_context, &method_owned, payload_slice) {
+          ready_ret!(Ok((res.and_then(|resp| state.check_payload_size(resp.len()).map(|()| resp)),)));
         }
-        let cached_ref = if cacheable { state.service_cache.get(svc_str.as_ref()) } else { None };
-        if let Some(svc) = cached_ref
-          && let Some(res) = svc.dispatch_sync_borrowed(&state.caller_context, &meth_str, payload_slice)
-        {
-          return Ok((res.and_then(|resp| state.check_payload_size(resp.len()).map(|()| resp)),));
+        match svc.dispatch_with_context(&state.caller_context, &method_owned, payload_slice.to_vec()) {
+          WasmRpcOutput::Ready(res) => ready_ret!(Ok((res.and_then(|resp| state.check_payload_size(resp.len()).map(|()| resp)),))),
+          WasmRpcOutput::Future(fut) => fut,
         }
-        (cached_ref.cloned(), svc_str.into_owned(), meth_str.into_owned())
-      };
-      let svc = match cached_svc {
-        Some(svc) => svc,
-        None => match store.data_mut().resolve_rpc_service(&service_owned) {
-          Ok(svc) => {
-            if let Some(res) = svc.dispatch_sync_borrowed(&store.data().caller_context, &method_owned, payload.as_le_slice(&store)) {
-              return Ok((res.and_then(|resp| store.data().check_payload_size(resp.len()).map(|()| resp)),));
-            }
-            svc
-          }
-          Err(err) => return Ok((Err(err),)),
-        },
-      };
-      let payload_vec = payload.as_le_slice(&store).to_vec();
-      Ok((store.data_mut().host_call_with_service(svc, &service_owned, &method_owned, payload_vec).await,))
-    })
+      }
+    };
+    Box::new(async move { Ok((store.data_mut().host_call_future(fut, &service_owned, &method_owned).await,)) })
   })?;
   Ok(())
 }

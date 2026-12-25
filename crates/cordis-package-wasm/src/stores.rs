@@ -680,17 +680,17 @@ impl KvStore {
     let now = self.inner.now();
     if ttl_ms == Some(0) {
       let Some(bucket) = self.inner.get_bucket(&store) else {
-        return Ok(KvCasResult::Conflict { current_version: None });
+        return if expected_version.is_none() { Ok(KvCasResult::Swapped { version: 1 }) } else { Ok(KvCasResult::Conflict { current_version: None }) };
       };
       let mut g = write(&bucket);
       let (rk, rb) = g.purge_expired(now);
       let current_version = g.get_live(key.as_str(), now).map(|e| e.version);
-      if current_version != expected_version || current_version.is_none() {
+      if current_version != expected_version {
         drop(g);
         self.inner.apply_purged(rk, rb);
         return Ok(KvCasResult::Conflict { current_version });
       }
-      let removed = g.remove_entry(key.as_str(), true);
+      let removed = if current_version.is_some() { g.remove_entry(key.as_str(), true) } else { None };
       g.next_version = g.next_version.wrapping_add(1);
       let version = g.next_version;
       drop(g);

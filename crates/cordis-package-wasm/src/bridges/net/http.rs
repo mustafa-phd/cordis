@@ -97,7 +97,7 @@ fn build_request_config(url: &str, method: String, headers: Vec<(String, String)
       if !allow_loopback
         && hop.to.host_str().is_some_and(|h| {
           let t = h.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
-          t.eq_ignore_ascii_case("localhost") || t.to_ascii_lowercase().ends_with(".localhost") || t.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+          t.parse::<std::net::IpAddr>().map_or_else(|_| cordis_http::is_blocked_hostname_for_policy(t, false, false), |ip| cordis_http::is_blocked_ip_for_policy(ip, false, false))
         })
       {
         return Err(HttpError::config_error("redirect to loopback host denied"));

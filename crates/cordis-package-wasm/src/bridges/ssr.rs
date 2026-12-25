@@ -416,9 +416,6 @@ fn check_ssr_quota<T>(table: &super::OwnedBridgeTable<T>, owner: Option<u64>, gl
 }
 
 #[cfg(feature = "bridge-template")]
-const TEMPLATE_RENDER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-#[cfg(feature = "bridge-template")]
 fn redact_props_decode_err(err: cordis_integrity::codec::PostcardDecodeError) -> &'static str {
   use cordis_integrity::codec::PostcardDecodeError;
   match err {
@@ -452,11 +449,13 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
             let global_max = g.max_global_head_hooks;
             check_ssr_quota(&g.head_hooks, caller.owner_id(), global_max, caller.max_head_hooks_per_plugin(), "head hook")?;
             let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
+            let encoded = encode_rpc_bounded(&RegisterHeadHookResponse { hook_id: id }, max_bytes)?;
             g.insert_head_hook(id, caller.owner_id(), HeadHookEntry { priority: req.priority, event_name, handle_slot: caller.plugin_handle().cloned(), trusted: caller.is_trusted() });
-            id
+            (id, encoded)
           };
+          let (id, encoded) = id;
           super::register_bridge_cleanup(caller.ctx(), &bridge.inner, id, "ssr:head-hook", "head hook", |g| &mut g.head_hooks, SsrInner::remove_head_hook, |_| {})?;
-          encode_rpc_bounded(&RegisterHeadHookResponse { hook_id: id }, max_bytes)
+          Ok(encoded)
         },
         "unregister_head_hook" (req: UnregisterHeadHookRequest) -> {
           let removed = super::remove_owned_entry(&bridge.inner, req.hook_id, &caller, |g| &g.head_hooks, SsrInner::remove_head_hook, |_| {});
@@ -483,11 +482,13 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
             let global_max = g.max_global_slot_providers;
             check_ssr_quota(&g.slot_providers, caller.owner_id(), global_max, caller.max_head_hooks_per_plugin(), "slot provider")?;
             let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
+            let encoded = encode_rpc_bounded(&RegisterSlotProviderResponse { slot_id: id }, max_bytes)?;
             g.insert_slot_provider(id, caller.owner_id(), SlotProviderEntry { priority: req.priority, slot_name, source, handle_slot: caller.plugin_handle().cloned() });
-            id
+            (id, encoded)
           };
+          let (id, encoded) = id;
           super::register_bridge_cleanup(caller.ctx(), &bridge.inner, id, "ssr:slot-provider", "slot provider", |g| &mut g.slot_providers, SsrInner::remove_slot_provider, |_| {})?;
-          encode_rpc_bounded(&RegisterSlotProviderResponse { slot_id: id }, max_bytes)
+          Ok(encoded)
         },
         "unregister_slot_provider" (req: UnregisterSlotProviderRequest) -> {
           let removed = super::remove_owned_entry(&bridge.inner, req.slot_id, &caller, |g| &g.slot_providers, SsrInner::remove_slot_provider, |_| {});
@@ -518,28 +519,27 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
                 self.0.store(true, Ordering::Release);
               }
             }
+            let render_timeout = svc.render_timeout();
             let permit = svc.acquire_render_permit().await.map_err(|e| e.redacted_message().to_owned())?;
             let cancel = Arc::new(AtomicBool::new(false));
             let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
-            let html = tokio::time::timeout(
-              TEMPLATE_RENDER_TIMEOUT,
-              tokio::task::spawn_blocking(move || {
-                let props = if req.props.is_empty() {
-                  HashMap::new()
-                } else {
-                  cordis_integrity::codec::decode_postcard_bounded::<HashMap<String, cordis_template::TemplateValue>>(&req.props).map_err(|e| redact_props_decode_err(e).to_owned())?
-                };
-                // `TemplateService::call_with_cancel` acquires its own render permit inside `render_buffered`;
-                // release the async-awaited permit immediately before entering it to avoid self-overload at concurrency 1.
-                drop(permit);
-                cordis_template::TemplateService::call_with_cancel(&svc, cordis_template::TemplateRequest { path: req.template_id, props }, Arc::clone(&cancel))
-                  .map(|resp| resp.html)
-                  .map_err(|e| e.redacted_message().to_owned())
-              }),
-            )
-            .await
-            .map_err(|_| cordis_template::VmErrorKind::Cancelled.redacted_label().to_owned())?
-            .map_err(|_| "template render task failed".to_owned())??;
+            let blocking = tokio::task::spawn_blocking(move || {
+              let props = if req.props.is_empty() {
+                HashMap::new()
+              } else {
+                cordis_integrity::codec::decode_postcard_bounded::<HashMap<String, cordis_template::TemplateValue>>(&req.props).map_err(|e| redact_props_decode_err(e).to_owned())?
+              };
+              cordis_template::TemplateService::call_with_permit_and_cancel(&svc, cordis_template::TemplateRequest { path: req.template_id, props }, permit, Arc::clone(&cancel))
+                .map(|resp| resp.html)
+                .map_err(|e| e.redacted_message().to_owned())
+            });
+            let html = match render_timeout {
+              Some(dur) => tokio::time::timeout(dur, blocking)
+                .await
+                .map_err(|_| cordis_template::VmErrorKind::Cancelled.redacted_label().to_owned())?
+                .map_err(|_| "template render task failed".to_owned())??,
+              None => blocking.await.map_err(|_| "template render task failed".to_owned())??,
+            };
             encode_rpc_bounded(&RenderTemplateResponse { html }, max_bytes)
           }
           #[cfg(not(feature = "bridge-template"))]

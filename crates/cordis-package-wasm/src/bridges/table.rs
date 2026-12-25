@@ -93,7 +93,7 @@ impl<T> OwnedBridgeTable<T> {
     self.entries.get(&id).map(|e| &e.value)
   }
 
-  #[cfg(feature = "bridge-server")]
+  #[cfg(any(feature = "bridge-server", feature = "bridge-timer"))]
   pub(super) fn get_mut(&mut self, id: u64) -> Option<&mut T> {
     self.entries.get_mut(&id).map(|e| &mut e.value)
   }
