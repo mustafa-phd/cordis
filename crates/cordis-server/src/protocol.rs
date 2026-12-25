@@ -25,6 +25,21 @@ impl Default for CompressionConfig {
   }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RequestDecompressionConfig {
+  pub enabled: bool,
+  pub encodings: Vec<CompressionEncoding>,
+  pub max_decompression_ratio: usize,
+  pub max_layers: usize,
+}
+impl Default for RequestDecompressionConfig {
+  fn default() -> Self {
+    use CompressionEncoding::*;
+    Self { enabled: true, encodings: vec![Gzip, Deflate, Br, Zstd], max_decompression_ratio: 100, max_layers: 4 }
+  }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BodyLimit {
   Bytes(usize),
@@ -62,7 +77,7 @@ impl Default for SecurityHeadersConfig {
     Self { enabled: true, x_content_type_options: Some("nosniff".into()), x_frame_options: Some("DENY".into()), referrer_policy: Some("no-referrer".into()), custom: Vec::new() }
   }
 }
-cfg_disabled!(CompressionConfig, SecurityHeadersConfig);
+cfg_disabled!(CompressionConfig, RequestDecompressionConfig, SecurityHeadersConfig);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -96,6 +111,7 @@ pub struct ServerConfig {
   pub close_timeout_ms: Option<u64>,
   pub workers: Option<usize>,
   pub compression: CompressionConfig,
+  pub request_decompression: RequestDecompressionConfig,
   pub request_id_header: Option<String>,
   pub keep_alive_ms: u64,
   pub client_request_timeout_ms: u64,
@@ -120,6 +136,7 @@ impl Default for ServerConfig {
       close_timeout_ms: Some(10_000),
       workers: None,
       compression: Default::default(),
+      request_decompression: Default::default(),
       request_id_header: Some("x-request-id".into()),
       keep_alive_ms: 15_000,
       client_request_timeout_ms: 10_000,
@@ -161,14 +178,17 @@ pub struct RouteOptions {
   pub metadata: BTreeMap<String, RouteOptionValue>,
   #[serde(default)]
   pub timeout_ms: Option<u64>,
+  #[serde(default)]
+  pub request_decompression: Option<bool>,
 }
 impl RouteOptions {
   impl_delegators! {
     pub fn new() -> Self => Self::default();
     pub fn with_body_limit(mut self, l: BodyLimit) -> Self => { self.body_limit = Some(l); self };
     pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self => { self.timeout_ms = Some(timeout_ms); self };
+    pub fn with_request_decompression(mut self, enabled: bool) -> Self => { self.request_decompression = Some(enabled); self };
     pub fn with_meta(mut self, k: impl Into<String>, v: impl Into<RouteOptionValue>) -> Self => { self.metadata.insert(k.into(), v.into()); self };
-    pub fn merge_overrides(&mut self, o: &Self) => { self.body_limit = o.body_limit.or(self.body_limit); self.timeout_ms = o.timeout_ms.or(self.timeout_ms); for (k, v) in &o.metadata { self.metadata.insert(k.clone(), v.clone()); } };
+    pub fn merge_overrides(&mut self, o: &Self) => { self.body_limit = o.body_limit.or(self.body_limit); self.timeout_ms = o.timeout_ms.or(self.timeout_ms); self.request_decompression = o.request_decompression.or(self.request_decompression); for (k, v) in &o.metadata { self.metadata.insert(k.clone(), v.clone()); } };
   }
 }
 

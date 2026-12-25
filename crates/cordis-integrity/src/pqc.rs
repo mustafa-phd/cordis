@@ -2,12 +2,12 @@
 //! and revocation-aware [`TrustStore`].
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use fips203::ml_kem_768;
 use fips203::traits::{Decaps as KemDecaps, Encaps as KemEncaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
+use fips204::traits::{KeyGen, SerDes, Signer};
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 pub use zeroize::Zeroizing;
@@ -16,6 +16,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub use crate::envelope::SignedEnvelope;
 use crate::error::{IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, to_arr};
 use crate::hash::{Blake3Hash, blake3_hash, constant_time_eq_32};
+use crate::mldsa65_verify::ExpandedVerifyKey;
 pub use crate::trust_store::{KeyRoles, SignedTrustStoreUpdate, TRUST_STORE_UPDATE_VERSION, TrustStore, TrustStoreUpdate};
 
 pub const ML_DSA_65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
@@ -268,21 +269,63 @@ macro_rules! impl_pqc_keypair {
 }
 
 impl_pqc_arc_bytes!(MlDsa65Signature, ML_DSA_65_SIGNATURE_LEN, "ML-DSA-65 signature");
-impl_pqc_public_key!(MlDsa65PublicKey, MlDsa65PublicKeyInner, ml_dsa_65::PublicKey, ML_DSA_65_PUBLIC_KEY_LEN, "ML-DSA-65 public key");
+
+struct MlDsa65PublicKeyInner {
+  bytes: [u8; ML_DSA_65_PUBLIC_KEY_LEN],
+  key_id: Blake3Hash,
+  verify_cache: OnceLock<Box<ExpandedVerifyKey>>,
+}
+
+#[derive(Clone)]
+pub struct MlDsa65PublicKey {
+  inner: Arc<MlDsa65PublicKeyInner>,
+}
 
 impl MlDsa65PublicKey {
+  fn from_bytes_validated(bytes: [u8; ML_DSA_65_PUBLIC_KEY_LEN]) -> Self {
+    Self { inner: Arc::new(MlDsa65PublicKeyInner { key_id: blake3_hash(&bytes), bytes, verify_cache: OnceLock::new() }) }
+  }
+  fn from_parsed(key: ml_dsa_65::PublicKey) -> Self {
+    Self::from_bytes_validated(key.into_bytes())
+  }
+  pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
+    let bytes = to_arr::<ML_DSA_65_PUBLIC_KEY_LEN>(s, "ML-DSA-65 public key")?;
+    let _ = ml_dsa_65::PublicKey::try_from_bytes(bytes).map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
+    Ok(Self::from_bytes_validated(bytes))
+  }
+  pub fn as_bytes(&self) -> &[u8; ML_DSA_65_PUBLIC_KEY_LEN] {
+    &self.inner.bytes
+  }
+  pub fn to_bytes(&self) -> [u8; ML_DSA_65_PUBLIC_KEY_LEN] {
+    self.inner.bytes
+  }
+  pub fn key_id(&self) -> Blake3Hash {
+    self.inner.key_id
+  }
   #[must_use]
   pub fn verify(&self, msg: &[u8], sig: &MlDsa65Signature, ctx: &[u8]) -> bool {
     if ctx.len() > ML_DSA_65_MAX_CONTEXT_LEN {
       return false;
     }
-    self.inner.key.verify(msg, sig.as_bytes(), ctx)
+    self.inner.verify_cache.get_or_init(|| Box::new(ExpandedVerifyKey::from_pk_bytes(&self.inner.bytes))).verify(msg, sig.as_bytes(), ctx)
   }
   pub fn verify_strict(&self, msg: &[u8], sig: &MlDsa65Signature, ctx: &[u8]) -> Result<(), IntegrityError> {
     check_pqc_ctx(ctx)?;
     self.verify(msg, sig, ctx).then_some(()).ok_or(IntegrityError::VerificationFailed)
   }
 }
+impl PartialEq for MlDsa65PublicKey {
+  fn eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.inner, &other.inner) || (self.inner.key_id == other.inner.key_id && self.inner.bytes == other.inner.bytes)
+  }
+}
+impl Eq for MlDsa65PublicKey {}
+impl fmt::Debug for MlDsa65PublicKey {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("MlDsa65PublicKey").field("key_id", &self.key_id()).finish()
+  }
+}
+impl_pqc_serde!(MlDsa65PublicKey, ML_DSA_65_PUBLIC_KEY_LEN, "ML-DSA-65 public key", as_bytes);
 
 impl_pqc_secret_key!(MlDsa65SecretKey, MlDsa65PublicKey, ml_dsa_65::PrivateKey, ML_DSA_65_SECRET_KEY_LEN, "ML-DSA-65 secret key has been zeroized");
 

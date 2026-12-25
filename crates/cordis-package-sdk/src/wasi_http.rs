@@ -78,28 +78,47 @@ impl Method {
   }
 
   /// Parses an HTTP method string into a [`Method`] variant.
+  #[inline]
   pub fn parse(method: &str) -> Self {
-    if method.eq_ignore_ascii_case("GET") {
-      Self::Get
-    } else if method.eq_ignore_ascii_case("HEAD") {
-      Self::Head
-    } else if method.eq_ignore_ascii_case("POST") {
-      Self::Post
-    } else if method.eq_ignore_ascii_case("PUT") {
-      Self::Put
-    } else if method.eq_ignore_ascii_case("DELETE") {
-      Self::Delete
-    } else if method.eq_ignore_ascii_case("CONNECT") {
-      Self::Connect
-    } else if method.eq_ignore_ascii_case("OPTIONS") {
-      Self::Options
-    } else if method.eq_ignore_ascii_case("TRACE") {
-      Self::Trace
-    } else if method.eq_ignore_ascii_case("PATCH") {
-      Self::Patch
-    } else {
-      Self::Other(String::from(method))
+    const M3: u32 = 0x00DF_DFDF;
+    const M4: u32 = 0xDFDF_DFDF;
+    const M5: u64 = 0x0000_00DF_DFDF_DFDF;
+    const M6: u64 = 0x0000_DFDF_DFDF_DFDF;
+    const M7: u64 = 0x00DF_DFDF_DFDF_DFDF;
+    const GET: u32 = u32::from_le_bytes([b'G', b'E', b'T', 0]);
+    const PUT: u32 = u32::from_le_bytes([b'P', b'U', b'T', 0]);
+    const POST: u32 = u32::from_le_bytes(*b"POST");
+    const HEAD: u32 = u32::from_le_bytes(*b"HEAD");
+    const PATCH: u64 = u64::from_le_bytes([b'P', b'A', b'T', b'C', b'H', 0, 0, 0]);
+    const TRACE: u64 = u64::from_le_bytes([b'T', b'R', b'A', b'C', b'E', 0, 0, 0]);
+    const DELETE: u64 = u64::from_le_bytes([b'D', b'E', b'L', b'E', b'T', b'E', 0, 0]);
+    const OPTIONS: u64 = u64::from_le_bytes([b'O', b'P', b'T', b'I', b'O', b'N', b'S', 0]);
+    const CONNECT: u64 = u64::from_le_bytes([b'C', b'O', b'N', b'N', b'E', b'C', b'T', 0]);
+    match method.as_bytes() {
+      [a, b, c] => match u32::from_le_bytes([*a, *b, *c, 0]) & M3 {
+        GET => return Self::Get,
+        PUT => return Self::Put,
+        _ => {}
+      },
+      [a, b, c, d] => match u32::from_le_bytes([*a, *b, *c, *d]) & M4 {
+        POST => return Self::Post,
+        HEAD => return Self::Head,
+        _ => {}
+      },
+      [a, b, c, d, e] => match u64::from_le_bytes([*a, *b, *c, *d, *e, 0, 0, 0]) & M5 {
+        PATCH => return Self::Patch,
+        TRACE => return Self::Trace,
+        _ => {}
+      },
+      [a, b, c, d, e, f] if (u64::from_le_bytes([*a, *b, *c, *d, *e, *f, 0, 0]) & M6) == DELETE => return Self::Delete,
+      [a, b, c, d, e, f, g] => match u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, 0]) & M7 {
+        OPTIONS => return Self::Options,
+        CONNECT => return Self::Connect,
+        _ => {}
+      },
+      _ => {}
     }
+    Self::Other(String::from(method))
   }
 }
 
@@ -291,16 +310,25 @@ macro_rules! impl_request_meta_accessors {
     }
 
     /// Looks up the first raw query parameter value matching `name`.
+    #[inline]
     pub fn query_param(&self, name: &str) -> Option<&str> {
       let query = self.query()?;
-      for pair in query.split('&') {
-        if pair.is_empty() {
-          continue;
+      let nb = name.as_bytes();
+      let nlen = nb.len();
+      let qb = query.as_bytes();
+      let mut pos = 0usize;
+      while pos < qb.len() {
+        let rem = &qb[pos..];
+        let seg_len = rem.iter().position(|&b| b == b'&').unwrap_or(rem.len());
+        if seg_len > 0 && seg_len >= nlen && (nlen == 0 || rem[0] == nb[0]) && rem[..nlen] == *nb {
+          if seg_len == nlen {
+            return Some("");
+          }
+          if rem[nlen] == b'=' {
+            return Some(&query[pos + nlen + 1..pos + seg_len]);
+          }
         }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if k == name {
-          return Some(v);
-        }
+        pos += seg_len + 1;
       }
       None
     }
@@ -850,31 +878,43 @@ pub fn dispatch_streaming_chunks<H: StreamingHttpHandler>(request: StreamingRequ
   let state = Rc::new(RefCell::new(MemoryResponseState::default()));
   let writer = ResponseWriter { inner: ResponseWriterInner::Memory(Rc::clone(&state)) };
   H::handle(request, writer)?;
-  let st = state.borrow();
+  let mut st = state.borrow_mut();
   if !st.started {
     return Err(HttpError::Transport(String::from("streaming handler returned without starting a response")));
   }
   if !st.finished {
     return Err(HttpError::Transport(String::from("streaming handler did not finish outgoing response body")));
   }
-  Ok((st.status, st.headers.clone(), st.chunks.clone()))
+  Ok((st.status, core::mem::take(&mut st.headers), core::mem::take(&mut st.chunks)))
 }
 
 /// Dispatches a buffered [`Request`] through a [`StreamingHttpHandler`] and collects the streamed [`Response`].
 pub fn dispatch_streaming_handler<H: StreamingHttpHandler>(request: Request) -> Result<Response, HttpError> {
+  let mut queue = VecDeque::new();
+  if !request.body.is_empty() {
+    queue.push_back(request.body);
+  }
   let stream_req = StreamingRequest {
     method: request.method,
     path_with_query: request.path_with_query,
     scheme: request.scheme,
     authority: request.authority,
     headers: request.headers,
-    body: IncomingBodyStream::from_chunks(vec![request.body]),
+    body: IncomingBodyStream { inner: IncomingBodyInner::Memory(queue) },
   };
-  let (status, headers, chunks) = dispatch_streaming_chunks::<H>(stream_req)?;
-  let mut body = Vec::new();
-  for c in chunks {
-    body.extend_from_slice(&c);
-  }
+  let (status, headers, mut chunks) = dispatch_streaming_chunks::<H>(stream_req)?;
+  let body = match chunks.len() {
+    0 => Vec::new(),
+    1 => chunks.pop().unwrap_or_default(),
+    _ => {
+      let total: usize = chunks.iter().map(Vec::len).sum();
+      let mut out = Vec::with_capacity(total);
+      for c in chunks {
+        out.extend_from_slice(&c);
+      }
+      out
+    }
+  };
   Ok(Response { status, headers, body })
 }
 

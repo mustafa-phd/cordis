@@ -2212,3 +2212,231 @@ async fn resolve_and_stat_batch_enforces_policy_on_non_local_file_provider() {
   assert_eq!(batch[0].as_ref().unwrap().url, ok_url);
   assert_eq!(batch[1].as_ref().unwrap_err().code, FsErrorCode::InterceptDenied);
 }
+
+#[tokio::test]
+async fn local_batched_walk_parity_security_submount_and_early_drop() {
+  use cordis_fs::{BoxFuture, Capabilities, DirEntryStream, FsProvider, OpContext, RealpathResult, Stats, SupportedOps, WalkEntry, WalkOptions};
+  use url::Url;
+
+  struct NoFastWalkLocal(LocalFs);
+  impl FsProvider for NoFastWalkLocal {
+    fn capabilities(&self) -> Capabilities {
+      self.0.capabilities()
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      self.0.supported_ops()
+    }
+    fn readdir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<DirEntryStream>> {
+      self.0.readdir(url, ctx)
+    }
+    fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<Stats>> {
+      self.0.stat(url, follow, ctx)
+    }
+    fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<RealpathResult>> {
+      self.0.realpath(url, ctx)
+    }
+  }
+
+  let dir = TestDir::new("local-batched-walk-parity");
+  dir.write("tree/a/sub/deep.rs", "fn deep() {}");
+  dir.write("tree/a/1.txt", "1");
+  dir.write("tree/b.rs", "fn b() {}");
+  dir.write("tree/c/2.rs", "fn c() {}");
+  dir.mkdir("tree/empty");
+  dir.write("tree/skip/hidden.rs", "skip");
+  dir.write("outside/secret.txt", "top-secret");
+
+  #[cfg(unix)]
+  {
+    dir.symlink(dir.join("tree/a/sub"), "tree/link_sub");
+    dir.symlink(dir.join("tree/b.rs"), "tree/link_file");
+    dir.symlink(dir.join("tree/no_such_target"), "tree/broken_link");
+    dir.symlink(dir.join("tree"), "tree/a/cycle_root");
+    dir.symlink(dir.join("outside"), "tree/escape_dir");
+    dir.symlink(dir.join("outside/secret.txt"), "tree/escape_file");
+  }
+
+  let fast_fs = local_fs();
+  let generic_fs = Fs::new();
+  std::mem::forget(generic_fs.mount("file:", Arc::new(NoFastWalkLocal(LocalFs::new()))).unwrap());
+
+  let tree_url = dir.url("tree/");
+  let fast_conf = fast_fs.with_intercept(FsIntercept::allow(tree_url.as_str(), FsPermissionSet::READ)).unwrap();
+  let generic_conf = generic_fs.with_intercept(FsIntercept::allow(tree_url.as_str(), FsPermissionSet::READ)).unwrap();
+
+  let option_sets = [
+    WalkOptions::default(),
+    WalkOptions { min_depth: 2, max_depth: Some(3), ..Default::default() },
+    WalkOptions { max_depth: Some(0), ..Default::default() },
+    WalkOptions { max_entries: Some(4), ..Default::default() },
+    WalkOptions { include_dirs: false, exclude: vec!["skip/".into()], ..Default::default() },
+    WalkOptions { contents_first: true, exclude: vec!["skip/**".into()], ..Default::default() },
+    WalkOptions { follow_symlinks: true, contents_first: true, exclude: vec!["skip/".into()], ..Default::default() },
+    WalkOptions { follow_symlinks: true, max_depth: Some(2), ..Default::default() },
+  ];
+
+  for opts in option_sets {
+    let a: Vec<WalkEntry> = fast_conf.walk_with(&tree_url, opts.clone()).try_collect().await.unwrap();
+    let b: Vec<WalkEntry> = generic_conf.walk_with(&tree_url, opts.clone()).try_collect().await.unwrap();
+    assert_eq!(a, b, "confined walk parity mismatch for {opts:?}");
+    assert!(!a.iter().any(|e| e.relative_path.contains("secret.txt") || e.url.as_str().contains("outside")), "confinement leaked outside target");
+  }
+
+  // Trailing-slash directory globs & followed directory symlinks at max_depth=1 on LocalFs.
+  let dir_glob: Vec<WalkEntry> = fast_conf.glob(&tree_url, ["a/"]).try_collect().await.unwrap();
+  assert_eq!(dir_glob.len(), 1);
+  assert_eq!(dir_glob[0].relative_path, "a");
+  assert_eq!(dir_glob[0].entry_type, EntryType::Directory);
+
+  #[cfg(unix)]
+  {
+    let sym_dir_glob: Vec<WalkEntry> = fast_conf.glob_with(&tree_url, ["link_sub/"], WalkOptions { follow_symlinks: true, ..Default::default() }).try_collect().await.unwrap();
+    assert_eq!(sym_dir_glob.len(), 1);
+    assert_eq!(sym_dir_glob[0].relative_path, "link_sub");
+    assert_eq!(sym_dir_glob[0].entry_type, EntryType::Directory);
+
+    let sym_wild: Vec<WalkEntry> = fast_conf.glob_with(&tree_url, ["link_*/"], WalkOptions { follow_symlinks: true, ..Default::default() }).try_collect().await.unwrap();
+    assert_eq!(sym_wild.iter().map(|e| e.relative_path.as_str()).collect::<Vec<_>>(), vec!["link_sub"]);
+  }
+
+  // Nested sub-mount fallback: mount MemoryFs under tree/virtual/ and verify Fs::walk yields virtual entries.
+  #[cfg(feature = "memory")]
+  {
+    use cordis_fs::MemoryFs;
+    dir.mkdir("tree/virtual");
+    let v_url = dir.url("tree/virtual/");
+    let mem = Arc::new(MemoryFs::new());
+    let _sub = fast_fs.mount(v_url.as_str(), mem).unwrap();
+    fast_fs.mkdir_all(&v_url).await.unwrap();
+    fast_fs.write_file(dir.url("tree/virtual/in_mem.txt"), "hello-mem").await.unwrap();
+    let walked: Vec<String> = fast_fs.walk(&tree_url).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
+    assert!(walked.iter().any(|p| p == "virtual/in_mem.txt"), "nested sub-mount entry missing: {walked:?}");
+  }
+
+  // Early stream drop on > 512 entries (multi-batch) drops cleanly without panicking or hanging.
+  let big = TestDir::new("local-batched-walk-early-drop");
+  for i in 0..600 {
+    big.write(&format!("f_{i:04}.txt"), "x");
+  }
+  let mut stream = fast_fs.walk(big.url("")).take(1);
+  let first = stream.try_next().await.unwrap();
+  assert!(first.is_some());
+  drop(stream);
+}
+
+#[tokio::test]
+async fn local_set_times_directories_and_windows_flag_helper() {
+  // Verify SafeOpenOptions Windows flag construction cross-platform.
+  assert_eq!(SafeOpenOptions::default().windows_open_flags(false), (None, 0));
+  assert_eq!(SafeOpenOptions::default().windows_open_flags(true), (None, 0x0020_0000));
+  assert_eq!(SafeOpenOptions::for_set_times().windows_open_flags(false), (Some(0x0100), 0x0200_0000));
+  assert_eq!(SafeOpenOptions::for_set_times().windows_open_flags(true), (Some(0x0100), 0x0220_0000));
+
+  let dir = TestDir::new("local-set-times-dir");
+  let fs = local_fs();
+  dir.mkdir("sub");
+  dir.write("file.txt", "data");
+
+  let t1 = FileTimes { accessed_ms: Some(1_700_001_000_000), modified_ms: Some(1_700_002_000_000) };
+  fs.set_times(dir.url("sub"), t1).await.unwrap();
+  let st1 = fs.stat(dir.url("sub")).await.unwrap();
+  assert_eq!(st1.mtime_ms, 1_700_002_000_000);
+
+  let t2 = FileTimes { accessed_ms: Some(1_700_003_000_000), modified_ms: Some(1_700_004_000_000) };
+  fs.set_times(dir.url("sub/"), t2).await.unwrap();
+  let st2 = fs.stat(dir.url("sub/")).await.unwrap();
+  assert_eq!(st2.mtime_ms, 1_700_004_000_000);
+
+  // Trailing slash on a regular file must fail with NotADirectory.
+  let err = fs.set_times(dir.url("file.txt/"), t1).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::NotADirectory);
+}
+
+#[tokio::test]
+async fn local_copy_options_exclude_and_deref_symlinks() {
+  let dir = TestDir::new("local-copy-exclude");
+  let fs = local_fs();
+  dir.write("src/keep.rs", "fn main() {}");
+  dir.write("src/skip.log", "noisy");
+  dir.write("src/node_modules/a/index.js", "js");
+  dir.write("src/real/inside.txt", "ok");
+  #[cfg(unix)]
+  dir.symlink(dir.join("src/real"), "src/linked_dir");
+
+  // Invalid glob fails fast before creating dst.
+  let bad = "{".repeat(20) + "x" + &"}".repeat(20);
+  let err = fs.copy_with(dir.url("src"), dir.url("dst_bad"), CopyOptions { recursive: true, exclude: vec![bad], ..Default::default() }).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::InvalidPath);
+  assert!(!dir.join("dst_bad").exists());
+
+  let opts = CopyOptions { recursive: true, dereference: true, exclude: vec!["*.log".into(), "node_modules/".into(), "linked_dir/".into()], ..Default::default() };
+  fs.copy_with(dir.url("src"), dir.url("dst"), opts).await.unwrap();
+  assert!(dir.join("dst/keep.rs").exists());
+  assert!(dir.join("dst/real/inside.txt").exists());
+  assert!(!dir.join("dst/skip.log").exists());
+  assert!(!dir.join("dst/node_modules").exists());
+  assert!(!dir.join("dst/linked_dir").exists());
+}
+
+#[tokio::test]
+async fn local_resolve_and_open_batch_inline_stream_head_and_confinement() {
+  use cordis_fs::{OpenedBody, collect_stream};
+
+  let dir = TestDir::new("local-resolve-open-batch");
+  let fs = local_fs();
+  dir.write("root/small.txt", "hello-small");
+  dir.write("root/empty.txt", "");
+  let big_payload = vec![b'X'; 8192];
+  dir.write("root/big.bin", &big_payload);
+  dir.mkdir("root/subdir");
+  dir.write("outside/secret.txt", "secret");
+  #[cfg(unix)]
+  dir.symlink(dir.join("outside/secret.txt"), "root/escape.txt");
+
+  let root_url = dir.url("root/");
+  let confined = fs.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::READ)).unwrap();
+
+  let urls = [dir.url("root/missing.txt"), dir.url("root/small.txt"), dir.url("root/empty.txt"), dir.url("root/big.bin"), dir.url("root/subdir")];
+
+  // Single-hop batch with inline_limit = 1024.
+  let res = confined.resolve_and_open_batch(&urls, StatOptions::default(), 1024).await.unwrap();
+  assert_eq!(res.len(), 5);
+  assert_eq!(res[0].as_ref().err().map(|e| e.code), Some(FsErrorCode::NotFound));
+  match &res[1].as_ref().unwrap().body {
+    OpenedBody::Inline(b) => {
+      assert_eq!(b, b"hello-small");
+      assert_eq!(res[1].as_ref().unwrap().stats.size, 11);
+    }
+    _ => panic!("expected inline body for small.txt"),
+  }
+  match &res[2].as_ref().unwrap().body {
+    OpenedBody::Inline(b) => assert!(b.is_empty()),
+    _ => panic!("expected inline empty body for empty.txt"),
+  }
+  match &res[4].as_ref().unwrap().body {
+    OpenedBody::None => assert_eq!(res[4].as_ref().unwrap().stats.entry_type, EntryType::Directory),
+    _ => panic!("expected None body for subdir"),
+  }
+  let mut it = res.into_iter();
+  let big = it.nth(3).unwrap().unwrap();
+  assert_eq!(big.stats.size, 8192);
+  match big.body {
+    OpenedBody::Stream(s) => assert_eq!(collect_stream(s).await.unwrap(), big_payload),
+    _ => panic!("expected streaming body for big.bin"),
+  }
+
+  // HEAD mode (inline_limit == 0) returns OpenedBody::None without reading.
+  let head = confined.resolve_and_open_batch(&urls[1..4], StatOptions::default(), 0).await.unwrap();
+  assert!(matches!(head[0].as_ref().unwrap().body, OpenedBody::None));
+  assert!(matches!(head[1].as_ref().unwrap().body, OpenedBody::None));
+  assert!(matches!(head[2].as_ref().unwrap().body, OpenedBody::None));
+
+  // Confined symlink escape is rejected without leaking target path.
+  #[cfg(unix)]
+  {
+    let esc = confined.resolve_and_open_batch(&[dir.url("root/escape.txt")], StatOptions::default(), 1024).await.unwrap();
+    let err = esc[0].as_ref().err().unwrap();
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    assert!(!err.message.contains("outside/secret.txt"));
+  }
+}
