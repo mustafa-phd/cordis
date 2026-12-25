@@ -1353,5 +1353,53 @@ mod scaffold {
       assert!(matches!(parse_args(&sv(&["build", "-w", "-r"]), WorkerConfig::default()).unwrap(), CliAction::Build(o) if o.watch && o.run));
       assert!(matches!(parse_args(&sv(&["build"]), WorkerConfig::default()).unwrap(), CliAction::Build(o) if !o.watch && !o.run));
     }
+
+    #[test]
+    fn help_supports_multi_word_subcommand_queries_and_rejects_invalid_paths() {
+      use crate::common::sv;
+      use cordis_cli::{CliAction, WorkerConfig, parse_args, show_command_help};
+      // Valid multi-word queries via `cordis help <cmd> <sub>` and `show_command_help`.
+      for (args, query, expected) in [
+        (&["help", "manifest", "compile"][..], "manifest compile", "cordis manifest compile <path>"),
+        (&["help", "manifest", "inspect"][..], "manifest inspect", "cordis manifest inspect <path>"),
+        (&["help", "manifest", "validate"][..], "manifest validate", "cordis manifest validate <path>"),
+        (&["help", "wit", "export"][..], "wit export", "cordis wit export"),
+        (&["help", "completions", "bash"][..], "completions bash", "cordis completions bash"),
+        (&["help", "completion", "zsh"][..], "completion zsh", "cordis completions zsh"),
+        (&["help", "completions", "pwsh"][..], "completions pwsh", "cordis completions powershell"),
+      ] {
+        let direct = show_command_help(query).unwrap_or_else(|| panic!("expected show_command_help({query:?}) to succeed"));
+        assert!(direct.contains(expected), "show_command_help({query:?}) missing {expected:?}:\n{direct}");
+        match parse_args(&sv(args), WorkerConfig::default()).unwrap_or_else(|e| panic!("parse_args({args:?}) failed: {e}")) {
+          CliAction::Output(out) => {
+            assert_eq!(out, direct);
+            assert!(out.contains("Global options:"), "subcommand help missing global options:\n{out}");
+          }
+          other => panic!("expected CliAction::Output for {args:?}, got {other:?}"),
+        }
+      }
+
+      // `<cmd> <sub> --help` also resolves focused subcommand help.
+      match parse_args(&sv(&["manifest", "compile", "--help"]), WorkerConfig::default()).unwrap() {
+        CliAction::Output(out) => assert!(out.contains("cordis manifest compile <path>"), "unexpected output:\n{out}"),
+        other => panic!("expected Output, got {other:?}"),
+      }
+
+      // Invalid multi-word help paths are rejected with clear syntax errors.
+      for (args, expected_err) in [
+        (&["help", "manifest", "bogus"][..], "unknown manifest subcommand"),
+        (&["help", "wit", "bogus"][..], "unknown wit subcommand"),
+        (&["help", "completions", "csh"][..], "unknown completions subcommand"),
+        (&["help", "run", "extra"][..], "has no subcommands"),
+        (&["help", "unknowncmd", "sub"][..], "unknown command"),
+        (&["help", "manifest", "compile", "extra"][..], "unexpected argument"),
+      ] {
+        let err = parse_args(&sv(args), WorkerConfig::default()).expect_err(&format!("expected syntax error for {args:?}"));
+        assert!(err.to_string().contains(expected_err), "error for {args:?} did not contain {expected_err:?}: {err}");
+      }
+      assert!(show_command_help("manifest bogus").is_none());
+      assert!(show_command_help("run extra").is_none());
+      assert!(show_command_help("manifest compile extra").is_none());
+    }
   }
 }

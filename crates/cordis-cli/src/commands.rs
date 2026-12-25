@@ -254,8 +254,7 @@ pub fn run_config(o: &ConfigOptions, penv: Option<&BTreeMap<String, String>>) ->
     let entries: Vec<(String, ConfigValue)> = leaves
       .into_iter()
       .map(|leaf| {
-        let origin =
-          crate::config::env_origins_for_path(&active.env_origins, &leaf.positional_path).unwrap_or_else(|| crate::config::lookup_winning_file(&active.file_origins, &leaf.positional_path)).to_owned();
+        let origin = active.env_origins.get(&leaf.positional_path).or_else(|| active.file_origins.get(&leaf.positional_path)).map_or("base", String::as_str).to_owned();
         (leaf.path, ConfigValue::object(vec![("value".into(), leaf.value.clone()), ("origin".into(), ConfigValue::String(origin))]))
       })
       .collect();
@@ -547,9 +546,9 @@ fn diff_resolved_configs(active: &ResolvedConfig, target: &ResolvedConfig, key: 
     if !show_origins {
       return leaf.value.clone();
     }
-    let mut f = vec![("value".into(), leaf.value.clone()), ("origin".into(), ConfigValue::String(crate::config::lookup_winning_file(&res.file_origins, &leaf.positional_path).into()))];
-    if let Some(e) = crate::config::env_origins_for_path(&res.env_origins, &leaf.positional_path) {
-      f.push(("env_origin".into(), ConfigValue::String(e.into())));
+    let mut f = vec![("value".into(), leaf.value.clone()), ("origin".into(), ConfigValue::String(res.file_origins.get(&leaf.positional_path).map_or("base", String::as_str).into()))];
+    if let Some(e) = res.env_origins.get(&leaf.positional_path) {
+      f.push(("env_origin".into(), ConfigValue::String(e.clone())));
     }
     ConfigValue::object(f)
   };
@@ -560,13 +559,13 @@ fn diff_resolved_configs(active: &ResolvedConfig, target: &ResolvedConfig, key: 
       Some(la) if la.value != lb.value => {
         let mut f = vec![("from".into(), la.value.clone()), ("to".into(), lb.value.clone())];
         if show_origins {
-          f.push(("from_origin".into(), ConfigValue::String(crate::config::lookup_winning_file(&active.file_origins, &la.positional_path).into())));
-          f.push(("to_origin".into(), ConfigValue::String(crate::config::lookup_winning_file(&target.file_origins, &lb.positional_path).into())));
-          if let Some(ea) = crate::config::env_origins_for_path(&active.env_origins, &la.positional_path) {
-            f.push(("from_env_origin".into(), ConfigValue::String(ea.into())));
+          f.push(("from_origin".into(), ConfigValue::String(active.file_origins.get(&la.positional_path).map_or("base", String::as_str).into())));
+          f.push(("to_origin".into(), ConfigValue::String(target.file_origins.get(&lb.positional_path).map_or("base", String::as_str).into())));
+          if let Some(ea) = active.env_origins.get(&la.positional_path) {
+            f.push(("from_env_origin".into(), ConfigValue::String(ea.clone())));
           }
-          if let Some(eb) = crate::config::env_origins_for_path(&target.env_origins, &lb.positional_path) {
-            f.push(("to_env_origin".into(), ConfigValue::String(eb.into())));
+          if let Some(eb) = target.env_origins.get(&lb.positional_path) {
+            f.push(("to_env_origin".into(), ConfigValue::String(eb.clone())));
           }
         }
         changed.push((lb.path.clone(), ConfigValue::object(f)));

@@ -421,22 +421,26 @@ pub fn parse_template_intercept(spec: &ConfigValue) -> Result<TemplateInterceptM
     namespace: Option<String>,
     required: Option<bool>,
   }
+  #[cfg(feature = "template")]
+  fn tplerr(m: impl std::fmt::Display) -> CoreError {
+    CoreError::custom(format!("invalid intercept.template: {m}"))
+  }
   let raw = match spec {
     ConfigValue::String(ns) => ns.clone(),
     ConfigValue::Object(_) => {
-      let o: TplObj = crate::config::deserialize_config_value(spec, false, false).map_err(|e| crate::runtime::tplerr(e.to_string()))?;
+      let o: TplObj = crate::config::deserialize_config_value(spec, false, false).map_err(tplerr)?;
       match (o.namespace, o.required) {
         (Some(ns), _) => ns,
         (None, Some(_)) => return Ok(TemplateInterceptMeta { namespace: None }),
-        (None, None) => return Err(crate::runtime::tplerr("namespace must be a non-empty string")),
+        (None, None) => return Err(tplerr("namespace must be a non-empty string")),
       }
     }
-    _ => return Err(crate::runtime::tplerr(format!("expected string or object, got {}", spec.kind()))),
+    _ => return Err(tplerr(format!("expected string or object, got {}", spec.kind()))),
   };
   let ns = raw.trim();
-  ensure(!(ns.is_empty()), || crate::runtime::tplerr("namespace must not be empty"))?;
-  validate_rel_path(ns, "namespace").map_err(|e| crate::runtime::tplerr(e.to_string()))?;
-  ensure(Path::new(ns).components().any(|c| matches!(c, Component::Normal(_))), || crate::runtime::tplerr("invalid namespace path"))?;
+  ensure(!(ns.is_empty()), || tplerr("namespace must not be empty"))?;
+  validate_rel_path(ns, "namespace").map_err(tplerr)?;
+  ensure(Path::new(ns).components().any(|c| matches!(c, Component::Normal(_))), || tplerr("invalid namespace path"))?;
   Ok(TemplateInterceptMeta { namespace: Some(ns.to_owned()) })
 }
 pub fn load_wasm_manifest_file(path: &Path) -> Result<WasmPluginManifest, String> {
@@ -663,7 +667,7 @@ fn parse_field_schema(v: &ConfigValue) -> Result<WasmConfigFieldSchema, String> 
     #[serde(default)]
     secret: bool,
     #[serde(default)]
-    default: Option<serde_json::Value>,
+    default: Option<serde::de::IgnoredAny>,
   }
   let parse_ty = |s: &str| WasmConfigFieldType::parse(s).ok_or_else(|| format!("unknown config_schema field type `{}`", s.trim().to_ascii_lowercase()));
   match v {

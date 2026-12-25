@@ -4955,5 +4955,87 @@ mod wasm_bridges_hardening {
 
       rt.shutdown().await;
     }
+
+    #[cfg(feature = "http")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wasm_std_http_bridge_is_isolated_from_host_http_credentials_and_interceptors() {
+      use cordis_cli::{NativeRuntime, WorkerConfig, build_logger, decode_postcard, encode_postcard};
+      use cordis_http::{Http, HttpConfig, RequestConfig};
+      use cordis_package_wasm::wire::services::SERVICE_HTTP;
+      use cordis_package_wasm::wire::services::http::{HttpRequest as HttpRpcRequest, HttpResponse as HttpRpcResponse};
+      use cordis_package_wasm::{OutboundHostMatcher, WasmResourceLimits, WasmRpcCallerContext, WasmRpcService};
+      use std::collections::{BTreeMap, HashSet};
+      use std::sync::Arc;
+      use tokio::io::{AsyncReadExt, AsyncWriteExt};
+      use tokio::net::TcpListener;
+
+      let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo server");
+      let addr = listener.local_addr().unwrap();
+      let server_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+          tokio::spawn(async move {
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = req_text.as_bytes();
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+            let _ = sock.shutdown().await;
+          });
+        }
+      });
+
+      let dir = TempDir::new("wasm-http-bridge-isolation");
+      let cfg_path = dir.path().join("cordis.yml");
+      std::fs::write(
+        &cfg_path,
+        concat!(
+          "- id: host-http\n", "  name: \"@cordisjs/http\"\n", "  config:\n", "    allow_loopback: true\n", "    block_private_ips: false\n", "    headers:\n", "      ops:\n",
+          "        - - Authorization\n", "          - Set: \"Bearer host-secret-token\"\n", "        - - x-host-default\n", "          - Set: \"host-only-value\"\n",
+        ),
+      )
+      .unwrap();
+
+      let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: crate::common::no_env_opts(), allow_loopback_http: true, ..WorkerConfig::default() };
+      let log_svc = build_logger(&cfg).unwrap();
+      let rt = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() })
+        .await
+        .expect("boot runtime with authenticated @cordisjs/http");
+
+      // Also attach a host Http interceptor on a derived host context to verify host interceptors apply to host Http only.
+      let intercepted_ctx = rt.ctx().intercept::<Http>(HttpConfig::new().header("x-host-intercept", "secret-interceptor-value"));
+
+      // 1. Confirm host Http client DOES send both default auth headers and the host interceptor header.
+      let host_http = rt.ctx().get_named::<Http>("std:http").expect("host std:http registered");
+      let host_client = host_http.for_context(&intercepted_ctx);
+      let host_resp = host_client.request(&format!("http://{addr}/host"), RequestConfig::new().method("GET")).await.expect("host request");
+      let host_echo = String::from_utf8_lossy(&host_resp.bytes().await.unwrap()).to_ascii_lowercase();
+      assert!(host_echo.contains("authorization: bearer host-secret-token"), "host Http should send default Authorization header, got:\n{host_echo}");
+      assert!(host_echo.contains("x-host-default: host-only-value"), "host Http should send default header, got:\n{host_echo}");
+      assert!(host_echo.contains("x-host-intercept: secret-interceptor-value"), "host Http should apply host interceptor, got:\n{host_echo}");
+
+      // 2. Confirm WASM std:http RPC bridge is completely isolated from host headers and interceptors.
+      let wasm_rpc = rt.ctx().get_named::<WasmRpcService>(SERVICE_HTTP).expect("WASM std:http RPC bridge registered");
+      let matcher = Arc::new(OutboundHostMatcher::compile([format!("http://{addr}").as_str()]).unwrap());
+      let limits = WasmResourceLimits::default();
+      let caller = WasmRpcCallerContext::for_plugin(42, Arc::new(HashSet::new()), &limits).with_allowed_outbound_hosts(matcher);
+      let mut rpc_req = HttpRpcRequest::get(format!("http://{addr}/wasm"));
+      rpc_req.headers.push(("x-plugin-hdr".into(), "from-wasm".into()));
+      let raw_resp = wasm_rpc.call_with_context(&caller, "request", encode_postcard(&rpc_req).unwrap()).await.expect("WASM std:http RPC call should succeed");
+      let wasm_resp: HttpRpcResponse = decode_postcard(&raw_resp).expect("decode HttpRpcResponse");
+      assert_eq!(wasm_resp.status, 200);
+      let wasm_echo = String::from_utf8_lossy(&wasm_resp.body).to_ascii_lowercase();
+      assert!(wasm_echo.contains("x-plugin-hdr: from-wasm"), "WASM request should include its own header, got:\n{wasm_echo}");
+      assert!(!wasm_echo.contains("authorization"), "WASM std:http leaked host Authorization header:\n{wasm_echo}");
+      assert!(!wasm_echo.contains("host-secret-token"), "WASM std:http leaked host auth token:\n{wasm_echo}");
+      assert!(!wasm_echo.contains("x-host-default"), "WASM std:http leaked host default header:\n{wasm_echo}");
+      assert!(!wasm_echo.contains("x-host-intercept"), "WASM std:http leaked host interceptor header:\n{wasm_echo}");
+      assert!(!wasm_echo.contains("secret-interceptor-value"), "WASM std:http leaked host interceptor value:\n{wasm_echo}");
+
+      server_task.abort();
+      rt.shutdown().await;
+      log_svc.flush();
+    }
   }
 }

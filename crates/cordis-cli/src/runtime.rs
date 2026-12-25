@@ -39,7 +39,14 @@ use url::Url;
 
 priv_structs! {
   struct EnvReloadEntry { ctx: Context, config: EnvConfig, reader_dir: PathBuf, process_env: Arc<BTreeMap<String, String>> }
-  pub struct RegisteredWasmBridges { pub live_env: LiveEnvMap, pub route_registry: wasm_bridges::ServerRouteRegistry, #[cfg(feature = "http")] pub http_bridge: LateBindingHttpBridge }
+  pub struct RegisteredWasmBridges {
+    pub live_env: LiveEnvMap,
+    pub route_registry: wasm_bridges::ServerRouteRegistry,
+    #[cfg(feature = "http")]
+    pub http_bridge: LateBindingHttpBridge,
+    #[cfg(feature = "http")]
+    http_bridge_ctx: Option<Context>,
+  }
   pub struct NativeRuntime {
     ctx: Context, include: Include, loader: WasmPluginLoader, bridges: RegisteredWasmBridges, env_reload: EnvReloadRegistry,
     #[cfg(feature = "template")] template_services: TemplateServiceRegistry,
@@ -198,14 +205,13 @@ pub fn register_builtin_components_with_wasm_loader(
   #[cfg(not(feature = "server"))]
   let _ = route_registry;
   #[cfg(feature = "http")]
-  reg_sync(map, "@cordisjs/http", move |ctx, decl| {
-    let http = Http::register(&ctx, decode_cv(&decl).map_err(|e| ce("@cordisjs/http config", e))?)?;
-    http_bridge.as_ref().map_or(Ok(EffectOutput::None), |bridge| {
-      let rpc = Arc::new(wasm_bridges::http_client_rpc_service_with_policy(Arc::new(http), wasm_bridges::WasmHttpPolicy::default().with_allow_loopback(allow_loopback_http)));
-      let (gid, b) = (bridge.set_active(rpc), bridge.clone());
-      sync_disposer(move || b.clear_active_if(gid))
-    })
-  });
+  {
+    let _ = (http_bridge, allow_loopback_http);
+    reg_sync(map, "@cordisjs/http", move |ctx, decl| {
+      let _ = Http::register(&ctx, decode_cv(&decl).map_err(|e| ce("@cordisjs/http config", e))?)?;
+      Ok(EffectOutput::None)
+    });
+  }
   #[cfg(not(feature = "http"))]
   let _ = allow_loopback_http;
   #[cfg(feature = "timer")]
@@ -309,8 +315,17 @@ pub fn resolve_watched_env_paths(config_file_path: &Path, env_options: &EnvLoadO
   let dir = parent_dir_or_dot(config_file_path);
   candidates.into_iter().map(|c| resolve_relative_path(dir, c)).collect()
 }
-pub(crate) type WatchHandle = (Arc<Watcher>, Box<dyn FnOnce() + Send>);
-pub(crate) struct EnvWatchGuard(pub(crate) Vec<WatchHandle>);
+type WatchHandle = (Arc<Watcher>, Box<dyn FnOnce() + Send>);
+pub(crate) struct EnvWatchGuard(Vec<WatchHandle>);
+impl EnvWatchGuard {
+  pub(crate) fn new() -> Self {
+    Self(Vec::new())
+  }
+  #[cfg(feature = "builder")]
+  pub(crate) fn push(&mut self, w: Arc<Watcher>, unsub: Box<dyn FnOnce() + Send>) {
+    self.0.push((w, unsub));
+  }
+}
 impl Drop for EnvWatchGuard {
   fn drop(&mut self) {
     for (w, unsub) in self.0.drain(..) {
@@ -444,7 +459,17 @@ impl NativeRuntime {
     let effective_profile = crate::wasm_host::resolve_worker_wasm_profile(config.wasm_profile, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests);
     let capabilities = resolve_worker_wasm_capabilities(&config.wasm_inject, &config.env_allow, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests).map_err(StartupError::boot)?;
     let verified_boot: HashMap<_, _> = verified_sidecars.into_iter().map(|v| (v.path, (v.manifest, v.bytes))).collect();
-    let bridges = register_wasm_rpc_bridges(&ctx, logger, &config.env_allow, Some(Arc::clone(&env_map)), config.allow_loopback_http).map_err(StartupError::boot)?;
+    let has_http_decl = preloaded.effective_tree.iter().any(|item| {
+      let mut found = false;
+      let _ = crate::wasm_host::walk_config_objects(item, &["plugins"], &mut |decl, _es, disabled| -> Result<(), ()> {
+        if !disabled && decl.spec_name() == Some("@cordisjs/http") {
+          found = true;
+        }
+        Ok(())
+      });
+      found
+    });
+    let bridges = register_wasm_rpc_bridges(&ctx, logger, &config.env_allow, Some(Arc::clone(&env_map)), config.allow_loopback_http, !has_http_decl).map_err(StartupError::boot)?;
     let sink_logger = logger.clone();
     let log_sink: cordis_package_wasm::WasmLogSink = Arc::new(move |plugin, level, msg| {
       use cordis_package_wasm::WasmLogLevel::*;
@@ -507,7 +532,7 @@ impl NativeRuntime {
       let (watches, rx) = arm_env_watchers(&fs, by_dir).await;
       (paths, EnvWatchGuard(watches), rx)
     } else {
-      (Vec::new(), EnvWatchGuard(Vec::new()), None)
+      (Vec::new(), EnvWatchGuard::new(), None)
     };
     let include = Include::start_with_wasm_loader_and_preloaded(ctx.clone(), fs.clone(), icfg, components, loader.clone(), preloaded, verified_boot).await.map_err(StartupError::boot)?;
     include.settle().await.map_err(StartupError::boot)?;
@@ -547,11 +572,15 @@ impl NativeRuntime {
     if let Some(task) = self.env_watch_task.take() {
       task.abort();
     }
-    self.env_watches = EnvWatchGuard(Vec::new());
+    self.env_watches = EnvWatchGuard::new();
     let template_ledger = self.ledger_out.is_some().then(|| self.snapshot_template_ledger()).flatten();
     let _ = self.include.dispose().await;
     let _ = self.ctx.fiber().dispose().await;
     self.bridges.dispose();
+    #[cfg(feature = "http")]
+    if let Some(iso_ctx) = self.bridges.http_bridge_ctx.take() {
+      let _ = iso_ctx.fiber().dispose().await;
+    }
     if let Some(out_path) = self.ledger_out.clone() {
       let res = match self.build_unified_ledger(template_ledger).to_postcard().map_err(|e| format!("encode integrity ledger: {e}")) {
         Ok(bytes) => {
@@ -577,6 +606,9 @@ pub async fn build_logger_async(config: &WorkerConfig) -> Result<Arc<LoggerServi
   let cfg = config.clone();
   tokio::task::spawn_blocking(move || build_logger(&cfg)).await.map_err(|e| StartupError::boot(format!("logger init task failed: {e}")))?
 }
+pub(crate) async fn flush_logger_async(svc: Arc<LoggerService>) {
+  let _ = tokio::task::spawn_blocking(move || svc.flush()).await;
+}
 pub async fn run_in_process_with_env(config: WorkerConfig, base_process_env: Option<&BTreeMap<String, String>>) -> Result<i32, StartupError> {
   run_in_process_with_boot_options(config, base_process_env, &[]).await
 }
@@ -585,9 +617,16 @@ pub async fn run_in_process_with_boot_options(
 ) -> Result<i32, StartupError> {
   let mut signals = ShutdownSignals::new().map_err(StartupError::boot)?;
   let svc = build_logger_async(&config).await?;
-  let rt = NativeRuntime::boot(&config, &svc.logger("cordis"), BootOptions { base_process_env, extra_trust_keys, ..Default::default() }).await?;
+  let rt = match NativeRuntime::boot(&config, &svc.logger("cordis"), BootOptions { base_process_env, extra_trust_keys, ..Default::default() }).await {
+    Ok(rt) => rt,
+    Err(e) => {
+      flush_logger_async(svc).await;
+      return Err(e);
+    }
+  };
   let _ = signals.recv().await;
   rt.shutdown().await;
+  flush_logger_async(svc).await;
   Ok(0)
 }
 pub async fn run_supervised_worker(socket_path: &Path) -> Result<i32, IpcError> {
@@ -596,58 +635,58 @@ pub async fn run_supervised_worker(socket_path: &Path) -> Result<i32, IpcError> 
   let Some(IpcMessage::ConfigBootstrap(bs)) = read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE).await? else {
     return Ok(1);
   };
-  let rt = match async {
-    let svc = build_logger_async(&bs.config).await?;
-    NativeRuntime::boot(&bs.config, &svc.logger("worker"), BootOptions::default()).await
-  }
-  .await
-  {
-    Ok(rt) => rt,
+  let (svc, rt) = match build_logger_async(&bs.config).await {
+    Ok(svc) => match NativeRuntime::boot(&bs.config, &svc.logger("worker"), BootOptions::default()).await {
+      Ok(rt) => (svc, rt),
+      Err(e) => {
+        eprintln!("cordis worker boot error: {e}");
+        flush_logger_async(svc).await;
+        return Ok(1);
+      }
+    },
     Err(e) => {
       eprintln!("cordis worker boot error: {e}");
       return Ok(1);
     }
   };
-  if let Err(err) = write_frame(&mut stream, &IpcMessage::Start(StartPayload { daemon: bs.config.daemon.clone() }), DEFAULT_MAX_FRAME_SIZE).await {
+  let exit_code = if let Err(err) = write_frame(&mut stream, &IpcMessage::Start(StartPayload { daemon: bs.config.daemon.clone() }), DEFAULT_MAX_FRAME_SIZE).await {
     eprintln!("cordis worker ipc error: {err}");
-    rt.shutdown().await;
-    return Ok(1);
-  }
-  let (mut rd, mut wr) = stream.into_split();
-  let mut heartbeat = bs.config.daemon.heartbeat_interval_ms.filter(|&ms| ms > 0).or_else(|| bs.config.daemon.heartbeat_timeout_ms.filter(|&ms| ms > 0).map(|ms| (ms / 3).max(1))).map(|ms| {
-    let period = Duration::from_millis(ms);
-    let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    iv
-  });
-  loop {
-    let mut read_fut = std::pin::pin!(read_frame(&mut rd, DEFAULT_MAX_FRAME_SIZE));
-    let msg = loop {
-      tokio::select! {
-        res = &mut read_fut => break res,
-        _ = async { match heartbeat.as_mut() { Some(iv) => { iv.tick().await; } None => std::future::pending::<()>().await } } => {
-          if write_frame(&mut wr, &IpcMessage::Heartbeat(HeartbeatPayload { timestamp_ms: now_epoch_ms() }), DEFAULT_MAX_FRAME_SIZE).await.is_err() { rt.shutdown().await; return Ok(0); }
+    1
+  } else {
+    let (mut rd, mut wr) = stream.into_split();
+    let mut heartbeat = bs.config.daemon.heartbeat_interval_ms.filter(|&ms| ms > 0).or_else(|| bs.config.daemon.heartbeat_timeout_ms.filter(|&ms| ms > 0).map(|ms| (ms / 3).max(1))).map(|ms| {
+      let period = Duration::from_millis(ms);
+      let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+      iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+      iv
+    });
+    loop {
+      let mut read_fut = std::pin::pin!(read_frame(&mut rd, DEFAULT_MAX_FRAME_SIZE));
+      let msg = loop {
+        tokio::select! {
+          res = &mut read_fut => break Some(res),
+          _ = async { match heartbeat.as_mut() { Some(iv) => { iv.tick().await; } None => std::future::pending::<()>().await } } => {
+            if write_frame(&mut wr, &IpcMessage::Heartbeat(HeartbeatPayload { timestamp_ms: now_epoch_ms() }), DEFAULT_MAX_FRAME_SIZE).await.is_err() { break None; }
+          }
+          sig = signals.recv() => {
+            let _ = write_frame(&mut wr, &IpcMessage::Exit(ExitPayload { signal: Some(sig), reason: None }), DEFAULT_MAX_FRAME_SIZE).await;
+            break None;
+          }
         }
-        sig = signals.recv() => {
-          let _ = write_frame(&mut wr, &IpcMessage::Exit(ExitPayload { signal: Some(sig), reason: None }), DEFAULT_MAX_FRAME_SIZE).await;
-          rt.shutdown().await;
-          return Ok(0);
+      };
+      match msg {
+        None | Some(Ok(Some(IpcMessage::Exit(_)) | None)) => break 0,
+        Some(Ok(_)) => {}
+        Some(Err(err)) => {
+          eprintln!("cordis worker ipc error: {err}");
+          break 1;
         }
-      }
-    };
-    match msg {
-      Ok(Some(IpcMessage::Exit(_)) | None) => {
-        rt.shutdown().await;
-        return Ok(0);
-      }
-      Ok(_) => {}
-      Err(err) => {
-        eprintln!("cordis worker ipc error: {err}");
-        rt.shutdown().await;
-        return Ok(1);
       }
     }
-  }
+  };
+  rt.shutdown().await;
+  flush_logger_async(svc).await;
+  Ok(exit_code)
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchBatch<T> {
@@ -833,11 +872,6 @@ pub(crate) fn is_default_ignored_watch_dir(seg: &str) -> bool {
   SET.contains(seg)
 }
 
-#[cfg(feature = "template")]
-pub(crate) fn tplerr(m: impl std::fmt::Display) -> CoreError {
-  CoreError::custom(format!("invalid intercept.template: {m}"))
-}
-
 fn reg_async<F, Fut>(map: &ComponentMap, name: &'static str, f: F)
 where
   F: Fn(Context, Arc<ConfigValue>) -> Fut + Send + Sync + 'static,
@@ -893,7 +927,7 @@ fn sync_disposer<R>(f: impl FnOnce() -> R + Send + 'static) -> Result<EffectOutp
 }
 
 fn register_wasm_rpc_bridges(
-  ctx: &Context, logger: &Logger, env_allow: &[String], initial_env: Option<Arc<BTreeMap<String, String>>>, allow_loopback_http: bool,
+  ctx: &Context, logger: &Logger, env_allow: &[String], initial_env: Option<Arc<BTreeMap<String, String>>>, allow_loopback_http: bool, provide_default_http: bool,
 ) -> Result<RegisteredWasmBridges, CoreError> {
   let allow: HashSet<String> = env_allow.iter().map(|k| k.trim()).filter(|k| !k.is_empty()).map(ToOwned::to_owned).collect();
   let var_allow = allow.clone();
@@ -926,22 +960,31 @@ fn register_wasm_rpc_bridges(
   #[cfg(feature = "timer")]
   pn(ctx, cordis_package_wasm::wire::services::SERVICE_TIMER, wasm_bridges::timer_rpc_service(ctx.clone()))?;
   #[cfg(feature = "http")]
-  let http_bridge = {
+  let (http_bridge, http_bridge_ctx) = {
     let bridge = LateBindingHttpBridge::new();
-    if let Ok(fb) = Http::register(ctx, HttpConfig::default()) {
+    let isolated_ctx = Context::new();
+    let iso_ctx = if let Ok(fb) = Http::register(&isolated_ctx, HttpConfig::default()) {
+      if provide_default_http {
+        pn(ctx, "std:http", fb.clone())?;
+      }
       let pol = wasm_bridges::WasmHttpPolicy::default().with_allow_loopback(allow_loopback_http);
       bridge.set_fallback(Arc::new(wasm_bridges::http_client_rpc_service_with_policy(Arc::new(fb), pol)));
-    }
+      Some(isolated_ctx)
+    } else {
+      None
+    };
     pn(ctx, cordis_package_wasm::wire::services::SERVICE_HTTP, bridge.as_rpc_service())?;
-    bridge
+    (bridge, iso_ctx)
   };
   #[cfg(not(feature = "http"))]
-  let _ = allow_loopback_http;
+  let _ = (allow_loopback_http, provide_default_http);
   Ok(RegisteredWasmBridges {
     live_env,
     route_registry,
     #[cfg(feature = "http")]
     http_bridge,
+    #[cfg(feature = "http")]
+    http_bridge_ctx,
   })
 }
 

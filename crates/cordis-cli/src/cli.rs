@@ -423,25 +423,46 @@ pub fn show_command_list() -> String {
   format!("Cordis CLI v{CORDIS_VERSION}\n\nUsage:\n  {}\n\nGlobal options:\n{opts}\nCommands:\n{cmds}", CMD_SPECS[0].usage)
 }
 pub(crate) const SUBCMD_GLOBAL_O: &[OptSpec] = &[ROOT_O[1], ROOT_O[2], ROOT_O[3]];
-pub fn show_command_help(name: &str) -> Option<String> {
-  if name.is_empty() {
-    return Some(show_command_list());
+fn resolve_subcommand_help(spec: &CmdSpec, sub: &str) -> Option<(&'static str, String)> {
+  match (spec.name, sub) {
+    ("manifest", "compile") => Some(("Compile a JSON/YAML WASM manifest into postcard binary format", "cordis manifest compile <path> [--out <path>]".into())),
+    ("manifest", "inspect") => Some(("Inspect a compiled or JSON WASM manifest", "cordis manifest inspect <path> [--json]".into())),
+    ("manifest", "validate") => Some(("Validate a WASM manifest", "cordis manifest validate <path> [--json]".into())),
+    ("wit", "export") => Some(("Export plugin WIT contract", "cordis wit export [options]".into())),
+    ("completions", s) => Shell::parse(s).ok().map(|sh| ("Generate shell completions", format!("cordis completions {}", sh.as_str()))),
+    _ => spec.subcommands.contains(&sub).then(|| (spec.desc, format!("cordis {} {sub} [options]", spec.name))),
   }
-  let s = find_command(name)?;
-  let al = if s.aliases.is_empty() { String::new() } else { format!("\nAliases: {}\n", s.aliases.join(", ")) };
-  let subs = if s.subcommands.is_empty() {
-    String::new()
+}
+pub fn show_command_help(name: &str) -> Option<String> {
+  let mut parts = name.split_whitespace();
+  let Some(cmd) = parts.next() else {
+    return Some(show_command_list());
+  };
+  let s = find_command(cmd)?;
+  let sub = parts.next();
+  if parts.next().is_some() {
+    return None;
+  }
+  let (desc, usage, al, subs) = if let Some(sub) = sub {
+    let (d, u) = resolve_subcommand_help(s, sub)?;
+    (d, u, String::new(), String::new())
   } else {
-    let mut out = String::from("\nSubcommands:\n");
-    for &sub in s.subcommands {
-      let _ = writeln!(out, "  {sub}");
-    }
-    out
+    let al = if s.aliases.is_empty() { String::new() } else { format!("\nAliases: {}\n", s.aliases.join(", ")) };
+    let subs = if s.subcommands.is_empty() {
+      String::new()
+    } else {
+      let mut out = String::from("\nSubcommands:\n");
+      for &sub in s.subcommands {
+        let _ = writeln!(out, "  {sub}");
+      }
+      out
+    };
+    (s.desc, s.usage.to_owned(), al, subs)
   };
   let opts: String = s.options.iter().map(fmt_opt).collect();
   let op = if opts.is_empty() { String::new() } else { format!("\nOptions:\n{opts}") };
   let gopts: String = SUBCMD_GLOBAL_O.iter().map(fmt_opt).collect();
-  Some(format!("{}\n\nUsage:\n  {}\n{al}{subs}{op}\nGlobal options:\n{gopts}", s.desc, s.usage))
+  Some(format!("{desc}\n\nUsage:\n  {usage}\n{al}{subs}{op}\nGlobal options:\n{gopts}"))
 }
 pub fn format_error_with_color(cmd: &str, msg: &str, use_color: bool) -> String {
   let p = if cmd.is_empty() { String::new() } else { format!(" {cmd}") };
@@ -594,22 +615,36 @@ pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliE
   };
   let p = parse_for_spec(spec, &args[1..])?;
   if p.fl("help") {
-    return Ok(CliAction::Output(show_command_help(spec.name).unwrap_or_else(show_command_list)));
+    let sub_help = p.pos.first().and_then(|sub| show_command_help(&format!("{} {sub}", spec.name)));
+    return Ok(CliAction::Output(sub_help.or_else(|| show_command_help(spec.name)).unwrap_or_else(show_command_list)));
   }
   let (c, path, env) = (spec.name, p.pos0(&base.path), p.env(spec.name)?);
   let graph = || p.opt("graph").map(|g| GraphFormat::parse(g).map_err(|e| syn(c, e))).transpose();
   let req_key = || p.sopt("key").ok_or_else(|| syn(c, "missing required `--key <path>`"));
   let max_p = match c {
     "keygen" | "schema" => 0,
-    "manifest" => 2,
+    "manifest" | "help" => 2,
     _ => 1,
   };
   p.max_pos(c, max_p)?;
   match c {
-    "help" => {
-      let target = p.pos.first().map_or("", String::as_str);
-      show_command_help(target).map(CliAction::Output).ok_or_else(|| syn(c, format_invalid_choice("unknown command", target, &CMD_SPECS[1..].iter().map(|s| s.name).collect::<Vec<_>>(), "")))
-    }
+    "help" => match p.pos.as_slice() {
+      [] => Ok(CliAction::Output(show_command_list())),
+      [cmd] => show_command_help(cmd).map(CliAction::Output).ok_or_else(|| syn(c, format_invalid_choice("unknown command", cmd, &CMD_SPECS[1..].iter().map(|s| s.name).collect::<Vec<_>>(), ""))),
+      [cmd, sub] => {
+        let Some(target) = find_command(cmd) else {
+          return Err(syn(c, format_invalid_choice("unknown command", cmd, &CMD_SPECS[1..].iter().map(|s| s.name).collect::<Vec<_>>(), "")));
+        };
+        show_command_help(&format!("{cmd} {sub}")).map(CliAction::Output).ok_or_else(|| {
+          if target.subcommands.is_empty() {
+            syn(c, format!("command `{}` has no subcommands (unexpected argument `{sub}`)", target.name))
+          } else {
+            syn(c, format_invalid_choice(&format!("unknown {} subcommand", target.name), sub, target.subcommands, ""))
+          }
+        })
+      }
+      _ => Err(syn(c, format!("unexpected argument `{}`", p.pos[2]))),
+    },
     "init" | "new" => {
       let (forced, ignore_existing) = (p.fl("force"), p.fl("ignore-existing"));
       ensure(!(forced && ignore_existing), || syn(c, "cannot use `--force` and `--ignore-existing` together"))?;

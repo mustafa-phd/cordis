@@ -934,8 +934,66 @@ impl HmrHttpControl {
     (vals.len() == 1 && vals[0].len() <= max).then(|| vals[0])
   }
   fn encode_sse(env: &HmrEventEnvelope) -> Result<SseEvent, ServerError> {
-    let event = serde_json::to_value(&env.event).ok().and_then(|v| v.as_object().and_then(|m| m.values().next().cloned())).unwrap_or(serde_json::Value::Null);
-    let data = serde_json::json!({ "seq": env.seq, "timestamp_ms": env.timestamp_ms, "type": env.event.event_type(), "event": event }).to_string();
+    struct EventPayload<'a>(&'a ReloadEvent);
+    impl Serialize for EventPayload<'_> {
+      fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self.0 {
+          ReloadEvent::Connected { latest_seq } => {
+            let mut m = s.serialize_map(Some(1))?;
+            m.serialize_entry("latest_seq", latest_seq)?;
+            m.end()
+          }
+          ReloadEvent::FullReload { reason } => {
+            let mut m = s.serialize_map(Some(1))?;
+            m.serialize_entry("reason", reason)?;
+            m.end()
+          }
+          ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => {
+            let mut m = s.serialize_map(Some(3))?;
+            m.serialize_entry("path", path)?;
+            m.serialize_entry("plugin_name", plugin_name)?;
+            m.serialize_entry("replaced_fibers", replaced_fibers)?;
+            m.end()
+          }
+          ReloadEvent::Failed { path, error } => {
+            let mut m = s.serialize_map(Some(2))?;
+            m.serialize_entry("path", path)?;
+            m.serialize_entry("error", error)?;
+            m.end()
+          }
+          ReloadEvent::Skipped { path, reason } => {
+            let mut m = s.serialize_map(Some(2))?;
+            m.serialize_entry("path", path)?;
+            m.serialize_entry("reason", reason)?;
+            m.end()
+          }
+          ReloadEvent::Custom { event, payload } => {
+            let mut m = s.serialize_map(Some(2))?;
+            m.serialize_entry("event", event)?;
+            m.serialize_entry("payload", payload)?;
+            m.end()
+          }
+          ReloadEvent::CssUpdated { path, href, timestamp_ms } => {
+            let mut m = s.serialize_map(Some(3))?;
+            m.serialize_entry("path", path)?;
+            m.serialize_entry("href", href)?;
+            m.serialize_entry("timestamp_ms", timestamp_ms)?;
+            m.end()
+          }
+        }
+      }
+    }
+    #[derive(Serialize)]
+    struct SsePayload<'a> {
+      seq: u64,
+      timestamp_ms: u64,
+      #[serde(rename = "type")]
+      event_type: &'static str,
+      event: EventPayload<'a>,
+    }
+    let data = serde_json::to_string(&SsePayload { seq: env.seq, timestamp_ms: env.timestamp_ms, event_type: env.event.event_type(), event: EventPayload(&env.event) })
+      .map_err(|e| ServerError::Internal(e.to_string()))?;
     Ok(SseEvent::new().id(env.seq.to_string())?.event(env.event.event_type())?.data(data))
   }
 }

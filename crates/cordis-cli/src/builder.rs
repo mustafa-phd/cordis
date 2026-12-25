@@ -471,17 +471,27 @@ async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max
 }
 
 fn run_cargo_metadata(manifest_path: &Path) -> std::result::Result<CargoMetadata, String> {
-  let fut = async {
-    let cargo = std::env::var_os("CARGO").filter(|v| !v.is_empty()).unwrap_or_else(|| "cargo".into());
-    let mut cmd = tokio::process::Command::new(cargo);
-    cmd.env_clear().envs(preset_build_host_env()).args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"]).arg(manifest_path);
-    let (status, out_bytes, err_bytes) = run_command_bounded(&mut cmd, "cargo metadata", CARGO_METADATA_TIMEOUT, MAX_CMD_OUTPUT_BYTES * 4).await.map_err(|e| e.to_string())?;
-    ensure(status.success(), || format!("cargo metadata failed: {}", String::from_utf8_lossy(&err_bytes).trim()))?;
-    serde_json::from_slice(&out_bytes).map_err(|e| format!("parse cargo metadata JSON: {e}"))
+  let run = |path: PathBuf| -> std::result::Result<CargoMetadata, String> {
+    let fut = async move {
+      let cargo = std::env::var_os("CARGO").filter(|v| !v.is_empty()).unwrap_or_else(|| "cargo".into());
+      let mut cmd = tokio::process::Command::new(cargo);
+      cmd.env_clear().envs(preset_build_host_env()).args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"]).arg(&path);
+      let (status, out_bytes, err_bytes) = run_command_bounded(&mut cmd, "cargo metadata", CARGO_METADATA_TIMEOUT, MAX_CMD_OUTPUT_BYTES * 4).await.map_err(|e| e.to_string())?;
+      ensure(status.success(), || format!("cargo metadata failed: {}", String::from_utf8_lossy(&err_bytes).trim()))?;
+      serde_json::from_slice(&out_bytes).map_err(|e| format!("parse cargo metadata JSON: {e}"))
+    };
+    tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("tokio runtime: {e}"))?.block_on(fut)
   };
-  match tokio::runtime::Handle::try_current() {
-    Ok(h) => h.block_on(fut),
-    Err(_) => tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("tokio runtime: {e}"))?.block_on(fut),
+  let path = manifest_path.to_path_buf();
+  if tokio::runtime::Handle::try_current().is_ok() {
+    std::thread::Builder::new()
+      .name("cordis-cargo-meta".into())
+      .spawn(move || run(path))
+      .map_err(|e| format!("spawn cargo metadata thread: {e}"))?
+      .join()
+      .map_err(|_| "cargo metadata thread panicked".to_owned())?
+  } else {
+    run(path)
   }
 }
 
