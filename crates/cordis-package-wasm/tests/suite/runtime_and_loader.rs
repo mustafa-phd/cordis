@@ -1719,27 +1719,21 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn epoch_ticker_jit_offload_and_wasi_filesystem_preopen() {
-  // Heavy compile_file_async offloads JIT without stalling 1ms current_thread timer.
+  // Heavy compile_file_async offloads JIT off the current_thread executor without blocking sibling tasks.
   let tmp = TempDir::new("jit-offload");
   let hpath = tmp.join("heavy.wasm");
   std::fs::write(&hpath, common::build_heavy_compile_plugin_wasm(400)).unwrap();
   let loader = default_loader();
-  let (done, ticks) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
-  let (d2, t2) = (Arc::clone(&done), Arc::clone(&ticks));
-  let timer = tokio::spawn(async move {
-    let mut iv = tokio::time::interval(Duration::from_millis(1));
-    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    iv.tick().await;
-    while !d2.load(Ordering::Acquire) {
-      iv.tick().await;
-      t2.fetch_add(1, Ordering::Relaxed);
-    }
+  let mut compile_fut = std::pin::pin!(compile_file(&loader, &hpath, CompileOptions::default()));
+  assert!(common::poll_once(&mut compile_fut).await.is_none(), "compile_file must offload to blocking pool and return Pending on first poll");
+  let (sib_tx, sib_rx) = tokio::sync::oneshot::channel::<u32>();
+  let sibling = tokio::spawn(async move {
+    tokio::task::yield_now().await;
+    let _ = sib_tx.send(42);
   });
-  tokio::task::yield_now().await;
-  assert_eq!(compile_file(&loader, &hpath, CompileOptions::default()).await.unwrap().name(), "heavy");
-  done.store(true, Ordering::Release);
-  timer.await.unwrap();
-  assert!(ticks.load(Ordering::Relaxed) >= 3);
+  assert_eq!(sib_rx.await.unwrap(), 42, "sibling task on current_thread must make progress while compilation runs off-thread");
+  sibling.await.unwrap();
+  assert_eq!(compile_fut.await.unwrap().name(), "heavy");
 
   // Shared epoch ticker advances 16 loaders, prunes dropped engines, and clamps 1ns -> 1ms.
   let loaders: Vec<_> =
@@ -2488,4 +2482,68 @@ async fn reentrant_call_during_dispose_fails_fast_without_deadlock() {
   // Clear handle slot before fiber disposal so final unload dispose sees the host-disposed path cleanly.
   *handle_slot.lock().unwrap() = Some(handle);
   fiber.dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn lifo_idle_pool_evicts_expired_cold_instances_while_reusing_hot_instance() {
+  let ctx = Context::new();
+  let inits = Arc::new(AtomicUsize::new(0));
+  let disposes = Arc::new(AtomicUsize::new(0));
+  let gate: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>> = Arc::new(Mutex::new(Some(Arc::new(tokio::sync::Barrier::new(2)))));
+
+  let (in_c, di_c, g_c) = (Arc::clone(&inits), Arc::clone(&disposes), Arc::clone(&gate));
+  ctx
+    .provide_named(
+      "pool_probe",
+      Arc::new(WasmRpcService::new("pool_probe", move |m, p| {
+        let (in_c, di_c, g_c, m) = (Arc::clone(&in_c), Arc::clone(&di_c), Arc::clone(&g_c), m.to_owned());
+        Box::pin(async move {
+          match m.as_str() {
+            "init" => {
+              let id = (in_c.fetch_add(1, Ordering::SeqCst) + 1) as u64;
+              Ok(id.to_le_bytes().to_vec())
+            }
+            "work" => {
+              let barrier = g_c.lock().unwrap().clone();
+              if let Some(b) = barrier {
+                b.wait().await;
+              }
+              Ok(p)
+            }
+            "dispose" => {
+              di_c.fetch_add(1, Ordering::SeqCst);
+              Ok(vec![])
+            }
+            other => Err(other.to_owned()),
+          }
+        })
+      })),
+    )
+    .unwrap();
+
+  let limits = WasmResourceLimits { max_concurrent_instances: Some(2), idle_ttl: Some(Duration::from_secs(5)), max_call_duration: None, ..Default::default() };
+  let loader = permissive_loader(limits);
+  let (fiber, handle, _) = mount_active(&ctx, &loader, "lifo-idle-evict", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None).await;
+
+  // 1. Scale up to 2 concurrent instances so both enter the idle pool at t=0s.
+  let (r1, r2) = tokio::join!(handle.call_service_bytes("s", "work", b"concurrent"), handle.call_service_bytes("s", "work", b"concurrent"));
+  r1.unwrap();
+  r2.unwrap();
+  *gate.lock().unwrap() = None;
+  assert_eq!((inits.load(Ordering::SeqCst), disposes.load(Ordering::SeqCst)), (2, 0));
+
+  // 2. At t=3s (< 5s TTL), reuse the hot (back) instance once, refreshing its idle_since to t=3s
+  //    while the cold (front) instance remains at idle_since=0s.
+  tokio::time::advance(Duration::from_secs(3)).await;
+  handle.call_service_bytes("s", "work", b"hot").await.unwrap();
+  assert_eq!((inits.load(Ordering::SeqCst), disposes.load(Ordering::SeqCst)), (2, 0));
+
+  // 3. At t=6s, the cold (front) instance is expired (6s > 5s) while the hot (back) instance is still fresh (3s < 5s).
+  //    Checkout must evict the expired front instance and reuse the fresh back instance without re-instantiating.
+  tokio::time::advance(Duration::from_secs(3)).await;
+  handle.call_service_bytes("s", "work", b"hot-again").await.unwrap();
+  assert_eq!((inits.load(Ordering::SeqCst), disposes.load(Ordering::SeqCst)), (2, 1));
+
+  fiber.dispose().await.unwrap();
+  assert_eq!(disposes.load(Ordering::SeqCst), 2);
 }

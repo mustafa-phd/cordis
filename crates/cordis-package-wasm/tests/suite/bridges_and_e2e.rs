@@ -1278,7 +1278,7 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
   // 3. Versioned CAS, concurrent 16-worker contention, zero-TTL phantom-bucket guard, TTL overflow.
   let cas = KvStore::new();
   assert!(cas.get_versioned("cas", "k").is_none());
-  assert_eq!(cas.compare_and_swap("ghost".into(), "k".into(), None, b"v".to_vec(), Some(0)).unwrap(), KvCasResult::Conflict { current_version: None });
+  assert!(matches!(cas.compare_and_swap("ghost".into(), "k".into(), None, b"v".to_vec(), Some(0)).unwrap(), KvCasResult::Swapped { version } if version >= 1));
   assert_eq!(cas.compare_and_swap("ghost".into(), "k".into(), Some(1), b"v".to_vec(), Some(10_000)).unwrap(), KvCasResult::Conflict { current_version: None });
   assert_eq!((cas.total_keys(), cas.store_bytes("ghost")), (0, 0));
 
@@ -1371,7 +1371,7 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
     .await
     .is_err()
   );
-  assert_eq!(
+  assert!(matches!(
     rpc_call::<_, KvCompareAndSwapResponse>(
       &cas_svc,
       &host,
@@ -1381,8 +1381,8 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
     .await
     .unwrap()
     .result,
-    KvCasResult::Conflict { current_version: None }
-  );
+    KvCasResult::Swapped { version } if version >= 1
+  ));
 
   // 4. Batch get/set/delete atomicity, rollback, quotas, and global-quota expiry retry.
   let bs = KvStore::new().with_max_keys_per_store(3).with_max_total_keys(4).with_max_bytes_per_store(32).with_max_total_bytes(48).with_max_batch_items(4);
@@ -2622,4 +2622,200 @@ fn kv_increment_zero_ttl_applies_purged_counters_before_early_errors_and_without
   assert_eq!(kv_ok.get("s", "ctr"), None);
   assert_eq!(kv_ok.total_keys(), 1, "only other:keep must remain in total_keys");
   assert_eq!(kv_ok.total_bytes(), keep_bytes, "only other:keep bytes must remain in total_bytes");
+}
+
+#[cfg(feature = "bridges")]
+#[test]
+fn kv_compare_and_swap_zero_ttl_on_absent_key_swaps_without_conflict() {
+  use cordis_package_wasm::wire::services::kv::KvCasResult;
+  let kv = KvStore::new();
+  let res = kv.compare_and_swap("s".into(), "absent".into(), None, b"ephemeral".to_vec(), Some(0)).unwrap();
+  match res {
+    KvCasResult::Swapped { version } => assert!(version >= 1, "expected bumped version >= 1, got {version}"),
+    KvCasResult::Conflict { current_version } => panic!("expected Swapped for absent key with ttl_ms=0, got Conflict({current_version:?})"),
+  }
+  assert_eq!(kv.get("s", "absent"), None, "zero-TTL entry must expire immediately");
+  assert_eq!((kv.total_keys(), kv.total_bytes()), (0, 0));
+}
+
+#[cfg(all(feature = "bridge-ssr", feature = "bridge-template"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssr_render_template_owned_permit_contention_and_custom_render_timeout() {
+  use cordis_package_wasm::wire::services::ssr::{RenderTemplateRequest, RenderTemplateResponse};
+  use cordis_template::{TemplateConfig, TemplateService, TemplateValue as CTemplateValue, template_component_with_config};
+
+  // 1. Owned permit handoff under semaphore contention (max_concurrent_renders = 1):
+  //    two concurrent WASM renders serialize cleanly without exceeding max_in_flight = 1.
+  let ctx = Context::new();
+  let cfg = TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::from_secs(5), ..Default::default() };
+  let tpl_fiber = ctx.use_component(template_component_with_config(cfg)).unwrap();
+  tpl_fiber.await_active().await.unwrap();
+  let templates = ctx.get_service::<TemplateService>().unwrap();
+
+  let in_flight = Arc::new(AtomicUsize::new(0));
+  let max_in_flight = Arc::new(AtomicUsize::new(0));
+  let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+  let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+  let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
+  let release_slot = Arc::new(Mutex::new(Some(release_rx)));
+  let (if_c, mif_c, es_c, rs_c) = (Arc::clone(&in_flight), Arc::clone(&max_in_flight), Arc::clone(&entered_slot), Arc::clone(&release_slot));
+  templates.register_host_fn("contend", move |_| {
+    let cur = if_c.fetch_add(1, Ordering::SeqCst) + 1;
+    mif_c.fetch_max(cur, Ordering::SeqCst);
+    if let Some(tx) = es_c.lock().unwrap().take() {
+      let _ = tx.send(());
+      if let Some(rx) = rs_c.lock().unwrap().take() {
+        let _ = rx.recv();
+      }
+    }
+    if_c.fetch_sub(1, Ordering::SeqCst);
+    Ok(CTemplateValue::String("ok".into()))
+  });
+  templates.register_template("contend.cordis", "<div>{contend()}</div>").unwrap();
+
+  let ssr_svc = Arc::new(ssr_rpc_service(SsrBridge::new()));
+  let caller = WasmRpcCallerContext::host().with_context(ctx.clone());
+  let req_bytes = encode_postcard(&RenderTemplateRequest { template_id: "contend.cordis".into(), props: Vec::new() }).unwrap();
+
+  let t1 = tokio::spawn({
+    let (svc, c, p) = (Arc::clone(&ssr_svc), caller.clone(), req_bytes.clone());
+    async move { svc.call_with_context(&c, "render_template", p).await }
+  });
+  tokio::time::timeout(Duration::from_secs(5), entered_rx).await.expect("first render entered").expect("entered signal");
+  let t2 = tokio::spawn({
+    let (svc, c, p) = (Arc::clone(&ssr_svc), caller.clone(), req_bytes);
+    async move { svc.call_with_context(&c, "render_template", p).await }
+  });
+  for _ in 0..16 {
+    tokio::task::yield_now().await;
+  }
+  assert_eq!(in_flight.load(Ordering::SeqCst), 1, "second render must wait for owned permit");
+  let _ = release_tx.send(());
+  let r1: RenderTemplateResponse = decode_postcard(&t1.await.unwrap().unwrap()).unwrap();
+  let r2: RenderTemplateResponse = decode_postcard(&t2.await.unwrap().unwrap()).unwrap();
+  assert_eq!((r1.html.as_str(), r2.html.as_str(), max_in_flight.load(Ordering::SeqCst)), ("<div>ok</div>", "<div>ok</div>", 1));
+  tpl_fiber.dispose().await.unwrap();
+
+  // 2. Custom TemplateService::render_timeout() is honored by ssr_rpc_service.
+  let ctx2 = Context::new();
+  let mut cfg2 = TemplateConfig::default();
+  cfg2.render_options.render_timeout = Some(Duration::from_millis(40));
+  let tpl_fiber2 = ctx2.use_component(template_component_with_config(cfg2)).unwrap();
+  tpl_fiber2.await_active().await.unwrap();
+  let templates2 = ctx2.get_service::<TemplateService>().unwrap();
+  let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+  let unblock_slot = Arc::new(Mutex::new(Some(unblock_rx)));
+  let us_c = Arc::clone(&unblock_slot);
+  templates2.register_host_fn("stall", move |_| {
+    if let Some(rx) = us_c.lock().unwrap().take() {
+      let _ = rx.recv_timeout(Duration::from_secs(5));
+    }
+    Ok(CTemplateValue::String("late".into()))
+  });
+  templates2.register_template("stall.cordis", "<p>{stall()}</p>").unwrap();
+
+  let ssr_svc2 = ssr_rpc_service(SsrBridge::new());
+  let caller2 = WasmRpcCallerContext::host().with_context(ctx2.clone());
+  let stall_req = encode_postcard(&RenderTemplateRequest { template_id: "stall.cordis".into(), props: Vec::new() }).unwrap();
+  let err =
+    tokio::time::timeout(Duration::from_secs(2), ssr_svc2.call_with_context(&caller2, "render_template", stall_req)).await.expect("custom 40ms render_timeout must fire well within 2s").unwrap_err();
+  assert!(
+    err.contains("timed out") || err.contains("timeout") || err.contains("cancelled") || err.contains("TEMPLATE_TIMEOUT"),
+    "expected timeout/cancel error from custom render_timeout, got: {err}"
+  );
+  let _ = unblock_tx.send(());
+  tpl_fiber2.dispose().await.unwrap();
+}
+
+#[cfg(all(feature = "bridges", feature = "bridge-server", feature = "bridge-timer", feature = "bridge-ssr"))]
+#[tokio::test(start_paused = true)]
+async fn stateful_bridges_encode_failure_leaves_zero_leaked_resources() {
+  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_package_wasm::wire::fs::{WriteStreamOpenRequest, WriteStreamOpenResponse};
+  use cordis_package_wasm::wire::services::server::{RegisterRouteRequest, RegisterRouteResponse};
+  use cordis_package_wasm::wire::services::ssr::{RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest, RegisterSlotProviderResponse, SlotProviderSource};
+  use cordis_package_wasm::wire::services::timer::{
+    ActiveTimerCountResponse, ConflictPolicy, NamedTimerKind, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse,
+  };
+
+  let zero_limits = WasmResourceLimits { max_payload_bytes: 0, max_active_timers: 1, ..Default::default() };
+  let ok_limits = WasmResourceLimits { max_active_timers: 1, ..Default::default() };
+  let root = Context::new();
+  let allowed_events = Arc::new(HashSet::from(["tick".to_owned()]));
+
+  // 1. FS bridge: write_stream_open encode failure must not leak stream table entry or quota slot.
+  let fs = cordis_fs::Fs::new();
+  let _m = fs.mount("mem:///", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+  fs.mkdir_all(url::Url::parse("mem:///sandbox/sub/").unwrap()).await.unwrap();
+  let fs_svc = fs_rpc_service(WasmFsScope::new(fs, url::Url::parse("mem:///sandbox/").unwrap()).unwrap());
+  let fs_caller_fail = WasmRpcCallerContext::for_plugin(101, Arc::new(HashSet::new()), &zero_limits).with_fs_root(Some("sub".into()));
+  let fs_caller_ok = WasmRpcCallerContext::for_plugin(101, Arc::new(HashSet::new()), &ok_limits).with_fs_root(Some("sub".into()));
+  let fs_req = WriteStreamOpenRequest { path: "a.txt".into() };
+  assert!(rpc_call::<_, WriteStreamOpenResponse>(&fs_svc, &fs_caller_fail, "write_stream_open", &fs_req).await.is_err());
+  let opened: WriteStreamOpenResponse = rpc_call(&fs_svc, &fs_caller_ok, "write_stream_open", &fs_req).await.expect("quota slot must not be leaked by encode failure");
+  assert!(opened.stream_id > 0);
+
+  // 2. Server bridge: register_route encode failure must not insert route into registry or mount on server.
+  let server = Server::new_in_memory(&root, ServerConfig::default()).unwrap();
+  let reg = ServerRouteRegistry::new();
+  reg.attach_http_bridge(WasmHttpBridge::new(server.clone())).unwrap();
+  let srv_svc = server_rpc_service(reg.clone());
+  let srv_caller_fail = WasmRpcCallerContext::for_plugin(102, Arc::new(HashSet::new()), &zero_limits).with_context(root.clone());
+  let route_req = RegisterRouteRequest { method: "GET".into(), path: "/encode-fail".into(), event_name: "handle".into() };
+  assert!(rpc_call::<_, RegisterRouteResponse>(&srv_svc, &srv_caller_fail, "register_route", &route_req).await.is_err());
+  assert_eq!(reg.route_count(), 0, "failed register_route must not leak route entry");
+  assert_eq!(server.inject(Request::new("GET", "/encode-fail", Headers::new(), None, BodyLimit::default())).await.status, 404, "failed register_route must not mount route");
+
+  // 3. Timer bridge: schedule / schedule_cron / schedule_named encode failure must not spawn timers or consume quota.
+  let timer_svc = timer_rpc_service(root.clone());
+  let t_caller_fail = WasmRpcCallerContext::for_plugin(103, Arc::clone(&allowed_events), &zero_limits).with_context(root.clone());
+  let t_caller_ok = WasmRpcCallerContext::for_plugin(103, Arc::clone(&allowed_events), &ok_limits).with_context(root.clone());
+  assert!(
+    rpc_call::<_, ScheduleTimerResponse>(&timer_svc, &t_caller_fail, "schedule", &ScheduleTimerRequest { delay_ms: 100, event_name: "tick".into(), payload: Vec::new(), repeat: false }).await.is_err()
+  );
+  assert!(
+    rpc_call::<_, ScheduleTimerResponse>(
+      &timer_svc,
+      &t_caller_fail,
+      "schedule_cron",
+      &ScheduleCronRequest { expression: "0 * * * * *".into(), utc_offset_secs: 0, event_name: "tick".into(), payload: Vec::new() }
+    )
+    .await
+    .is_err()
+  );
+  assert!(
+    rpc_call::<_, ScheduleTimerResponse>(
+      &timer_svc,
+      &t_caller_fail,
+      "schedule_named",
+      &ScheduleNamedTimerRequest { name: "job".into(), kind: NamedTimerKind::Timeout { delay_ms: 100 }, event_name: "tick".into(), payload: Vec::new(), policy: ConflictPolicy::Reject }
+    )
+    .await
+    .is_err()
+  );
+  let active: ActiveTimerCountResponse = rpc_call(&timer_svc, &t_caller_ok, "active_count", &()).await.unwrap();
+  assert_eq!(active.count, 0, "failed timer schedules must leave 0 active timers");
+  let ok_timer: ScheduleTimerResponse = rpc_call(&timer_svc, &t_caller_ok, "schedule", &ScheduleTimerRequest { delay_ms: 100, event_name: "tick".into(), payload: Vec::new(), repeat: false })
+    .await
+    .expect("max_active_timers=1 quota must not be leaked by encode failures");
+  assert!(ok_timer.timer_id > 0);
+
+  // 4. SSR bridge: register_head_hook & register_slot_provider encode failure must not insert entries.
+  let ssr = SsrBridge::new();
+  let ssr_svc = ssr_rpc_service(ssr.clone());
+  let ssr_caller_fail = WasmRpcCallerContext::for_plugin(104, Arc::new(HashSet::new()), &zero_limits).with_context(root.clone());
+  assert!(rpc_call::<_, RegisterHeadHookResponse>(&ssr_svc, &ssr_caller_fail, "register_head_hook", &RegisterHeadHookRequest { event_name: "head_hook".into(), priority: 0 }).await.is_err());
+  assert!(
+    rpc_call::<_, RegisterSlotProviderResponse>(
+      &ssr_svc,
+      &ssr_caller_fail,
+      "register_slot_provider",
+      &RegisterSlotProviderRequest { slot_name: "hero".into(), source: SlotProviderSource::Text("hi".into()), priority: 0 }
+    )
+    .await
+    .is_err()
+  );
+  assert_eq!((ssr.head_hook_count(), ssr.slot_provider_count()), (0, 0), "failed SSR registrations must not leak hooks or slot providers");
+
+  root.fiber().dispose().await.unwrap();
 }

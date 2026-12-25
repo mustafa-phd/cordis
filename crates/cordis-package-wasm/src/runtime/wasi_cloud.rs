@@ -61,6 +61,9 @@ impl WasiCloudResourceTracker {
   /// Deletes only transient per-call `wasi:keyvalue` resources from `table`,
   /// preserving persistent WASI stdio and preopen handles.
   pub(super) fn reset(&mut self, table: &mut ResourceTable) {
+    if self.resources.is_empty() {
+      return;
+    }
     for (rep, kind) in self.resources.drain() {
       match kind {
         TrackedCloudResource::Bucket => {
@@ -521,22 +524,29 @@ impl wasi::logging::logging::Host for WasmStoreState {
   }
 }
 
+macro_rules! wasi_cloud_wrap {
+  ($inst:expr, $err_ctor:expr; $(
+    $wit:literal, $charge:expr => $tr:ident :: $meth:ident ($($arg:ident : $ty:ty),*)
+  ),+ $(,)?) => {
+    $(
+      $inst.func_wrap($wit, |mut store, ($($arg,)*): ($($ty,)*)| {
+        if let Err(err) = charge_host_call(&mut store, $charge)? {
+          return Ok((Err($err_ctor(err)),));
+        }
+        Ok((<WasmStoreState as $tr>::$meth(store.data_mut(), $($arg),*)?,))
+      })?;
+    )+
+  };
+}
+
 macro_rules! link_config_store {
   ($linker:expr, $iface:literal, $pkg:ident) => {{
     use wasi::$pkg::store::{Error, Host};
     let mut inst = $linker.instance($iface)?;
-    inst.func_wrap("get", |mut store, (key,): (String,)| {
-      if let Err(err) = charge_host_call(&mut store, concat!($iface, ".get"))? {
-        return Ok((Err(Error::Upstream(err)),));
-      }
-      Ok((<WasmStoreState as Host>::get(store.data_mut(), key)?,))
-    })?;
-    inst.func_wrap("get-all", |mut store, (): ()| {
-      if let Err(err) = charge_host_call(&mut store, concat!($iface, ".get-all"))? {
-        return Ok((Err(Error::Upstream(err)),));
-      }
-      Ok((<WasmStoreState as Host>::get_all(store.data_mut())?,))
-    })?;
+    wasi_cloud_wrap!(inst, Error::Upstream;
+      "get", concat!($iface, ".get") => Host::get(key: String),
+      "get-all", concat!($iface, ".get-all") => Host::get_all(),
+    );
   }};
 }
 
@@ -546,54 +556,25 @@ macro_rules! link_keyvalue_pkg {
       use wasi::$pkg::store::{Error, Host, HostBucket};
       let mut inst = $linker.instance(concat!("wasi:keyvalue/store@", $ver))?;
       inst.resource("bucket", ResourceType::host::<WasiKvBucket>(), |mut store, rep| <WasmStoreState as HostBucket>::drop(store.data_mut(), Resource::new_own(rep)))?;
-      inst.func_wrap("open", |mut store, (id,): (String,)| {
-        if let Err(err) = charge_host_call(&mut store, concat!("wasi:keyvalue/store@", $ver, ".open"))? {
-          return Ok((Err(Error::Other(err)),));
-        }
-        Ok((<WasmStoreState as Host>::open(store.data_mut(), id)?,))
-      })?;
-      inst.func_wrap("[method]bucket.get", |mut store, (b, key): (Resource<WasiKvBucket>, String)| {
-        if let Err(err) = charge_host_call(&mut store, concat!("wasi:keyvalue/store@", $ver, ".bucket.get"))? {
-          return Ok((Err(Error::Other(err)),));
-        }
-        Ok((<WasmStoreState as HostBucket>::get(store.data_mut(), b, key)?,))
-      })?;
-      inst.func_wrap("[method]bucket.set", |mut store, (b, key, val): (Resource<WasiKvBucket>, String, Vec<u8>)| {
-        if let Err(err) = charge_host_call(&mut store, concat!("wasi:keyvalue/store@", $ver, ".bucket.set"))? {
-          return Ok((Err(Error::Other(err)),));
-        }
-        Ok((<WasmStoreState as HostBucket>::set(store.data_mut(), b, key, val)?,))
-      })?;
-      inst.func_wrap("[method]bucket.delete", |mut store, (b, key): (Resource<WasiKvBucket>, String)| {
-        if let Err(err) = charge_host_call(&mut store, concat!("wasi:keyvalue/store@", $ver, ".bucket.delete"))? {
-          return Ok((Err(Error::Other(err)),));
-        }
-        Ok((<WasmStoreState as HostBucket>::delete(store.data_mut(), b, key)?,))
-      })?;
-      inst.func_wrap("[method]bucket.exists", |mut store, (b, key): (Resource<WasiKvBucket>, String)| {
-        if let Err(err) = charge_host_call(&mut store, concat!("wasi:keyvalue/store@", $ver, ".bucket.exists"))? {
-          return Ok((Err(Error::Other(err)),));
-        }
-        Ok((<WasmStoreState as HostBucket>::exists(store.data_mut(), b, key)?,))
-      })?;
-      inst.func_wrap("[method]bucket.list-keys", |mut store, (b, cursor): (Resource<WasiKvBucket>, Option<String>)| {
-        if let Err(err) = charge_host_call(&mut store, concat!("wasi:keyvalue/store@", $ver, ".bucket.list-keys"))? {
-          return Ok((Err(Error::Other(err)),));
-        }
-        Ok((<WasmStoreState as HostBucket>::list_keys(store.data_mut(), b, cursor)?,))
-      })?;
+      wasi_cloud_wrap!(inst, Error::Other;
+        "open", concat!("wasi:keyvalue/store@", $ver, ".open") => Host::open(id: String),
+        "[method]bucket.get", concat!("wasi:keyvalue/store@", $ver, ".bucket.get") => HostBucket::get(b: Resource<WasiKvBucket>, key: String),
+        "[method]bucket.set", concat!("wasi:keyvalue/store@", $ver, ".bucket.set") => HostBucket::set(b: Resource<WasiKvBucket>, key: String, val: Vec<u8>),
+        "[method]bucket.delete", concat!("wasi:keyvalue/store@", $ver, ".bucket.delete") => HostBucket::delete(b: Resource<WasiKvBucket>, key: String),
+        "[method]bucket.exists", concat!("wasi:keyvalue/store@", $ver, ".bucket.exists") => HostBucket::exists(b: Resource<WasiKvBucket>, key: String),
+        "[method]bucket.list-keys", concat!("wasi:keyvalue/store@", $ver, ".bucket.list-keys") => HostBucket::list_keys(b: Resource<WasiKvBucket>, cursor: Option<String>),
+      );
     }
     {
       use wasi::$pkg::atomics::{CasError, Host, HostCas};
       use wasi::$pkg::store::Error;
       let mut inst = $linker.instance(concat!("wasi:keyvalue/atomics@", $ver))?;
       inst.resource("cas", ResourceType::host::<WasiKvCas>(), |mut store, rep| <WasmStoreState as HostCas>::drop(store.data_mut(), Resource::new_own(rep)))?;
-      inst.func_wrap("increment", |mut store, (b, key, delta): (Resource<WasiKvBucket>, String, i64)| {
-        if let Err(err) = charge_host_call(&mut store, concat!("wasi:keyvalue/atomics@", $ver, ".increment"))? {
-          return Ok((Err(Error::Other(err)),));
-        }
-        Ok((<WasmStoreState as Host>::increment(store.data_mut(), b, key, delta)?,))
-      })?;
+      wasi_cloud_wrap!(inst, Error::Other;
+        "increment", concat!("wasi:keyvalue/atomics@", $ver, ".increment") => Host::increment(b: Resource<WasiKvBucket>, key: String, delta: i64),
+        "[static]cas.new", concat!("wasi:keyvalue/atomics@", $ver, ".cas.new") => HostCas::new(b: Resource<WasiKvBucket>, key: String),
+        "[method]cas.current", concat!("wasi:keyvalue/atomics@", $ver, ".cas.current") => HostCas::current(cas: Resource<WasiKvCas>),
+      );
       inst.func_wrap("swap", |mut store, (cas, val): (Resource<WasiKvCas>, Vec<u8>)| {
         if let Err(err) = charge_host_call(&mut store, concat!("wasi:keyvalue/atomics@", $ver, ".swap"))? {
           let data = store.data_mut();
@@ -603,41 +584,16 @@ macro_rules! link_keyvalue_pkg {
         }
         Ok((<WasmStoreState as Host>::swap(store.data_mut(), cas, val)?,))
       })?;
-      inst.func_wrap("[static]cas.new", |mut store, (b, key): (Resource<WasiKvBucket>, String)| {
-        if let Err(err) = charge_host_call(&mut store, concat!("wasi:keyvalue/atomics@", $ver, ".cas.new"))? {
-          return Ok((Err(Error::Other(err)),));
-        }
-        Ok((<WasmStoreState as HostCas>::new(store.data_mut(), b, key)?,))
-      })?;
-      inst.func_wrap("[method]cas.current", |mut store, (cas,): (Resource<WasiKvCas>,)| {
-        if let Err(err) = charge_host_call(&mut store, concat!("wasi:keyvalue/atomics@", $ver, ".cas.current"))? {
-          return Ok((Err(Error::Other(err)),));
-        }
-        Ok((<WasmStoreState as HostCas>::current(store.data_mut(), cas)?,))
-      })?;
     }
     {
       use wasi::$pkg::batch::Host;
       use wasi::$pkg::store::Error;
       let mut inst = $linker.instance(concat!("wasi:keyvalue/batch@", $ver))?;
-      inst.func_wrap("get-many", |mut store, (b, keys): (Resource<WasiKvBucket>, Vec<String>)| {
-        if let Err(err) = charge_host_call(&mut store, concat!("wasi:keyvalue/batch@", $ver, ".get-many"))? {
-          return Ok((Err(Error::Other(err)),));
-        }
-        Ok((<WasmStoreState as Host>::get_many(store.data_mut(), b, keys)?,))
-      })?;
-      inst.func_wrap("set-many", |mut store, (b, kvs): (Resource<WasiKvBucket>, Vec<(String, Vec<u8>)>)| {
-        if let Err(err) = charge_host_call(&mut store, concat!("wasi:keyvalue/batch@", $ver, ".set-many"))? {
-          return Ok((Err(Error::Other(err)),));
-        }
-        Ok((<WasmStoreState as Host>::set_many(store.data_mut(), b, kvs)?,))
-      })?;
-      inst.func_wrap("delete-many", |mut store, (b, keys): (Resource<WasiKvBucket>, Vec<String>)| {
-        if let Err(err) = charge_host_call(&mut store, concat!("wasi:keyvalue/batch@", $ver, ".delete-many"))? {
-          return Ok((Err(Error::Other(err)),));
-        }
-        Ok((<WasmStoreState as Host>::delete_many(store.data_mut(), b, keys)?,))
-      })?;
+      wasi_cloud_wrap!(inst, Error::Other;
+        "get-many", concat!("wasi:keyvalue/batch@", $ver, ".get-many") => Host::get_many(b: Resource<WasiKvBucket>, keys: Vec<String>),
+        "set-many", concat!("wasi:keyvalue/batch@", $ver, ".set-many") => Host::set_many(b: Resource<WasiKvBucket>, kvs: Vec<(String, Vec<u8>)>),
+        "delete-many", concat!("wasi:keyvalue/batch@", $ver, ".delete-many") => Host::delete_many(b: Resource<WasiKvBucket>, keys: Vec<String>),
+      );
     }
   }};
 }

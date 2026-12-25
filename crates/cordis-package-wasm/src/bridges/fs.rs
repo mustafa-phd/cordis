@@ -526,6 +526,8 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
               }
             }
           }));
+          let stream_id = next_stream_id.fetch_add(1, Ordering::Relaxed);
+          let encoded = encode_rpc_bounded(&FsWriteStreamOpenResponse { stream_id }, max_bytes)?;
           let fs_clone = scope.fs().clone();
           let write_url = url.clone();
           let task = tokio::spawn(async move {
@@ -543,7 +545,6 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
             timeout_ms,
             finished,
           });
-          let stream_id = next_stream_id.fetch_add(1, Ordering::Relaxed);
           reservation.commit(stream_id, Arc::clone(&handle));
           if let Err(err) =
             super::register_bridge_cleanup(caller.ctx(), &write_streams, stream_id, "fs:write-stream", "fs write stream", |g| &mut g.streams, |g, id| g.streams.remove(id), |h| h.cancel())
@@ -551,7 +552,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
             handle.cancel();
             return Err(err);
           }
-          encode_rpc_bounded(&FsWriteStreamOpenResponse { stream_id }, max_bytes)
+          Ok(encoded)
         },
         "write_stream_chunk" (req: FsWriteStreamChunkRequest) => {
           if req.chunk.len() > max_bytes {

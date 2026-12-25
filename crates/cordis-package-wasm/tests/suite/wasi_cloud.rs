@@ -1918,3 +1918,66 @@ async fn wasi_cloud_pooled_checkin_reclaims_leaked_bucket_and_cas_handles_withou
     assert_eq!(&res[1..], b"bumped", "conflict invocation {i} returned wrong conflict CAS snapshot");
   }
 }
+
+#[tokio::test]
+async fn wasi_cloud_cleans_up_resources_leaked_in_apply_and_dispose() {
+  let mem = mem_mod_wat(2, 16384, r#"(data (i32.const 1024) "app")"#);
+  let wat = format!(
+    r#"(component
+  (import "wasi:keyvalue/store@0.2.0-draft2" (instance $kv-store
+    (type $err-def (variant (case "no-such-store") (case "access-denied") (case "other" string)))
+    (export "error" (type $err (eq $err-def)))
+    (export "bucket" (type $bucket (sub resource)))
+    (export "open" (func (param "identifier" string) (result (result (own $bucket) (error $err)))))
+  ))
+  (alias export $kv-store "open" (func $f-open))
+  {mem}
+  (core func $c-open (canon lower (func $f-open) (memory $memory) (realloc $realloc)))
+  (core module $impl
+    (import "env" "memory" (memory 2))
+    (import "env" "open" (func $open (param i32 i32 i32)))
+    (func $leak-two (result i32)
+      (call $open (i32.const 1024) (i32.const 3) (i32.const 512))
+      (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (return (i32.const 1))))
+      (call $open (i32.const 1024) (i32.const 3) (i32.const 512))
+      (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (return (i32.const 2))))
+      (i32.const 0)
+    )
+    (func (export "apply") (param i32 i32) (result i32)
+      (drop (call $leak-two))
+      {OK_UNIT_WAT}
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store8 (i32.const 2048) (call $leak-two))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 2048))
+      (i32.store (i32.const 264) (i32.const 1))
+      (i32.const 256)
+    )
+    (func (export "dispose")
+      (drop (call $leak-two))
+    )
+  )
+  (core instance $impl_inst (instantiate $impl (with "env" (instance
+    (export "memory" (memory $memory))
+    (export "open" (func $c-open))
+  ))))
+  {GUEST_LIFTS_AND_EXPORT_WAT}
+)"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse apply/dispose leaking KV component WAT");
+
+  // Table capacity of 3 can hold at most 3 resources at once. Leaking 2 in `apply`, 2 in each
+  // `on-call`, and 2 in `dispose` only succeeds if `reset_transient_wasi_state` runs after `apply` and `dispose`.
+  let limits = WasmResourceLimits { max_wasi_resources: 3, max_concurrent_instances: Some(1), ..WasmResourceLimits::default() };
+  let loader = permissive_loader(limits).with_kv_store(KvStore::new()).with_allowed_kv_stores(["app"]);
+  let (_ctx, fiber, handle) = load_guest_handle(&loader, "kv-apply-dispose-cleanup", wasm).await.unwrap();
+
+  for i in 0..4 {
+    let res = handle.call_service("s", "open", Vec::new()).await.unwrap();
+    assert_eq!(res, vec![0], "invocation {i} failed because apply/call leaked WASI Cloud handles");
+  }
+
+  fiber.dispose().await.unwrap();
+}

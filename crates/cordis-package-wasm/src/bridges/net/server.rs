@@ -678,7 +678,7 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
             "register_duplex_streaming_route" => RouteMode::DuplexStreaming,
             _ => RouteMode::Buffered,
           };
-          let (id, active_bridge, mount_spec) = {
+          let (id, encoded, active_bridge, mount_spec) = {
             let mut g = lock(&registry.inner);
             if !caller.is_host() {
               validate_plugin_route_path(&req.path, &g.reserved_prefixes, &g.allowed_prefixes)?;
@@ -697,6 +697,7 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
               return Err(format!("route limit exceeded (max {} routes per plugin)", caller.max_routes_per_plugin()));
             }
             let id = registry.next_id.fetch_add(1, Ordering::Relaxed);
+            let encoded = encode_rpc_bounded(&RegisterRouteResponse { route_id: id }, max_bytes)?;
             let rec = RouteRecord {
               spec: RouteMountSpec {
                 method: req.method,
@@ -715,7 +716,7 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
             let spec = g.bridge.as_ref().map(|_| rec.spec.clone());
             let bridge = g.bridge.clone();
             g.insert_route(id, caller.owner_id(), rec);
-            (id, bridge, spec)
+            (id, encoded, bridge, spec)
           };
           if let (Some((bridge_id, bridge)), Some(spec)) = (active_bridge, mount_spec) {
             match ServerRouteRegistry::mount_route(&registry.inner, &registry.next_id, &bridge, &spec) {
@@ -730,7 +731,7 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
             }
           }
           super::super::register_bridge_cleanup(caller.ctx(), &registry.inner, id, "server:route", "route", |g| &mut g.routes, RegistryInner::remove_route, dispose_live_route)?;
-          encode_rpc_bounded(&RegisterRouteResponse { route_id: id }, max_bytes)
+          Ok(encoded)
         },
         "unregister_route" (req: UnregisterRouteRequest) -> {
           let removed = super::super::remove_owned_entry(&registry.inner, req.route_id, &caller, |g| &g.routes, RegistryInner::remove_route, dispose_live_route);
