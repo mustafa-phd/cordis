@@ -435,7 +435,7 @@ impl<'a> ImportCtx<'a> {
       let key = unescape_pointer_segment(raw).map_err(|m| self.err_at(ImportSeg::Field("$ref"), format!("invalid JSON Pointer \"{ptr}\": {m}")))?;
       cur = match cur {
         ConfigValue::Object(o) => o.get(&key),
-        ConfigValue::Array(a) => key.parse::<usize>().ok().and_then(|i| a.get(i)),
+        ConfigValue::Array(a) => parse_pointer_array_index(&key).and_then(|i| a.get(i)),
         _ => None,
       }
       .ok_or_else(|| self.err_at(ImportSeg::Field("$ref"), format!("unresolvable $ref \"{ptr}\"")))?;
@@ -698,4 +698,11 @@ fn unescape_pointer_segment(seg: &str) -> Result<String, &'static str> {
     }
   }
   Ok(out)
+}
+fn parse_pointer_array_index(seg: &str) -> Option<usize> {
+  let bytes = seg.as_bytes();
+  if bytes == b"0" {
+    return Some(0);
+  }
+  if matches!(bytes.first(), Some(b'1'..=b'9')) && bytes[1..].iter().all(u8::is_ascii_digit) { seg.parse().ok() } else { None }
 }

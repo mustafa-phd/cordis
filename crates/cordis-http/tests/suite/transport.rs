@@ -1203,6 +1203,76 @@ http_test!(on_redirect_stop_returns_3xx_response_intact, {
   assert_eq!(hop3_hits.load(Ordering::SeqCst), 0);
 });
 
+http_test!(streaming_body_redirect_follow_stop_and_downgrade_boundaries, {
+  let target_hits = Arc::new(AtomicUsize::new(0));
+  let target_hits_srv = Arc::clone(&target_hits);
+  let downgraded_seen = Arc::new(std::sync::Mutex::new(Vec::<(String, bool, bool, bool, usize)>::new()));
+  let downgraded_srv = Arc::clone(&downgraded_seen);
+  let server = spawn_http_sync(move |req| match req.path.as_str() {
+    "/r307" => (307, vec![("Location".into(), "/never".into()), ("X-Hop".into(), "307".into())], b"stop-307".to_vec()),
+    "/r308" => (308, vec![("Location".into(), "/never".into()), ("X-Hop".into(), "308".into())], b"stop-308".to_vec()),
+    "/never" => {
+      target_hits_srv.fetch_add(1, Ordering::SeqCst);
+      status_resp(200, b"unreachable".to_vec())
+    }
+    "/r303" => {
+      assert_eq!(req.body, b"stream-payload");
+      (303, vec![("Location".into(), "/downgraded".into())], Vec::new())
+    }
+    "/r301" => {
+      assert_eq!(req.body, b"stream-payload");
+      (301, vec![("Location".into(), "/downgraded".into())], Vec::new())
+    }
+    "/r302" => {
+      assert_eq!(req.body, b"stream-payload");
+      (302, vec![("Location".into(), "/downgraded".into())], Vec::new())
+    }
+    "/downgraded" => {
+      downgraded_srv.lock().unwrap().push((
+        req.method.clone(),
+        req.header("content-length").is_some(),
+        req.header("content-type").is_some(),
+        req.header("transfer-encoding").is_some(),
+        req.body.len(),
+      ));
+      status_resp(200, b"reached-get".to_vec())
+    }
+    _ => status_resp(404, Vec::new()),
+  })
+  .await;
+  let (_ctx, http) = http_with_base(server.url());
+  let make_stream = || RequestBody::stream(stream::iter([Ok(Bytes::from_static(b"stream-")), Ok(Bytes::from_static(b"payload"))]), Some("text/plain".into()));
+
+  // 1. 307 / 308 with RedirectMode::Follow cannot replay streaming body and never hit target.
+  for path in ["/r307", "/r308"] {
+    let err = http.post(path).body(make_stream()).redirect(RedirectMode::Follow).send().await.expect_err("streaming 307/308 follow must fail");
+    assert_err_code_msg(&err, HttpErrorCode::RedirectError, "cannot replay streaming body across redirect");
+  }
+  assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+  // 2. 307 / 308 with on_redirect returning RedirectAction::stop() returns 3xx intact without hitting target.
+  for (path, expected_status, expected_hdr, expected_body) in [("/r307", 307, "307", "stop-307"), ("/r308", 308, "308", "stop-308")] {
+    let resp = http.post(path).body(make_stream()).redirect(RedirectMode::Follow).on_redirect(Arc::new(|_| Box::pin(async { Ok(RedirectAction::stop()) }))).send().await.unwrap();
+    assert_eq!(resp.status, expected_status);
+    assert_eq!(resp.headers.get("location"), Some("/never"));
+    assert_eq!(resp.headers.get("x-hop"), Some(expected_hdr));
+    let meta_err = resp.error_for_status_ref().unwrap_err();
+    assert_eq!(meta_err.meta().method.as_deref(), Some("POST"));
+    assert_eq!(meta_err.meta().url.as_deref(), Some(format!("{}{path}", server.url()).as_str()));
+    assert_eq!(resp.text().await.unwrap(), expected_body);
+  }
+  assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+  // 3. POST with streaming body across 303 / 301 / 302 downgrades to GET and strips body + entity headers.
+  for path in ["/r303", "/r301", "/r302"] {
+    let resp = http.post(path).body(make_stream()).redirect(RedirectMode::Follow).send().await.unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text().await.unwrap(), "reached-get");
+  }
+  let seen = downgraded_seen.lock().unwrap();
+  assert_eq!(seen.as_slice(), &[("GET".into(), false, false, false, 0), ("GET".into(), false, false, false, 0), ("GET".into(), false, false, false, 0)]);
+});
+
 http_test!(on_redirect_previous_tracks_history_and_detects_loops, {
   let server = spawn_http_sync(|req| match req.path.as_str() {
     "/a" => (302, vec![("Location".into(), "/b".into())], Vec::new()),

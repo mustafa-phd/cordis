@@ -752,3 +752,97 @@ fn json_schema_import_security_cycles_depth_and_error_paths() {
   let flat_err = SchemaType::from_json_schema(&build_flat_object(MAX_SCHEMA_NODES)).unwrap_err();
   assert!(flat_err.path.starts_with("$.properties.") && flat_err.message.contains("node limit exceeded"), "unexpected error: {flat_err}");
 }
+
+#[test]
+fn json_schema_import_ref_array_pointer_boundaries() {
+  let defs = cfg_val!({
+    "arr" => [{ "type" => "boolean" }, { "type" => "integer", "minimum" => 1 }],
+    "nested" => [{ "items" => [{ "type" => "string", "minLength" => 2 }] }],
+    "scalar" => "not-a-container",
+  });
+
+  // Valid RFC 6901 array indices under both `$defs` and `definitions`.
+  let s0 = SchemaType::from_json_schema(&cfg_val!({ "$defs" => defs.clone(), "$ref" => "#/$defs/arr/0" })).unwrap();
+  assert_eq!(s0, SchemaType::Boolean);
+  assert!(s0.validate(&cfg_val!(true)).is_ok() && s0.resolve(&cfg_val!(false)).unwrap() == cfg_val!(false));
+
+  let s1 = SchemaType::from_json_schema(&cfg_val!({ "definitions" => defs.clone(), "$ref" => "#/definitions/arr/1" })).unwrap();
+  assert_eq!(s1, SchemaType::Integer { min: Some(1), max: None });
+  assert!(s1.validate(&cfg_val!(5)).is_ok() && s1.validate(&cfg_val!(0)).is_err());
+
+  let sn = SchemaType::from_json_schema(&cfg_val!({ "$defs" => defs.clone(), "$ref" => "#/$defs/nested/0/items/0" })).unwrap();
+  assert_eq!(sn, SchemaType::String { min_len: Some(2), max_len: None, one_of: None });
+  assert!(sn.validate(&cfg_val!("ok")).is_ok() && sn.validate(&cfg_val!("x")).is_err());
+
+  // Out-of-bounds, usize overflow, non-numeric, `-`, scalar traversal, leading zeros, and signed indices.
+  for ptr in [
+    "#/$defs/arr/2", "#/$defs/arr/999999999999999999999999999999999999999", "#/$defs/arr/foo", "#/$defs/arr/1a", "#/$defs/arr/", "#/$defs/arr/-", "#/$defs/scalar/0", "#/$defs/scalar/key",
+    "#/$defs/arr/00", "#/$defs/arr/01", "#/$defs/arr/+0", "#/$defs/arr/+1", "#/$defs/arr/-1",
+  ] {
+    let err = SchemaType::from_json_schema(&cfg_val!({ "$defs" => defs.clone(), "$ref" => ptr })).expect_err(ptr);
+    assert_eq!(err.path, "$.$ref", "unexpected path for {ptr}: {err}");
+    assert!(err.message.contains("unresolvable $ref"), "unexpected message for {ptr}: {err}");
+  }
+}
+
+#[test]
+fn json_schema_import_typed_arrays_and_union_keywords() {
+  // Multi-type array (`parse_typed`) + validate & resolve.
+  let multi = SchemaType::from_json_schema(&cfg_val!({ "type" => ["string", "integer"] })).unwrap();
+  assert_eq!(multi, SchemaType::Union { variants: vec![SchemaType::string(), SchemaType::integer()] });
+  assert!(multi.validate(&cfg_val!("hi")).is_ok() && multi.validate(&cfg_val!(7)).is_ok());
+  assert!(multi.validate(&cfg_val!(null)).is_err() && multi.validate(&cfg_val!(true)).is_err());
+  assert_eq!((multi.resolve(&cfg_val!("hi")).unwrap(), multi.resolve(&cfg_val!(7)).unwrap()), (cfg_val!("hi"), cfg_val!(7)));
+
+  // Nullable multi-type array.
+  let opt_multi = SchemaType::from_json_schema(&cfg_val!({ "type" => ["string", "integer", "null"] })).unwrap();
+  assert_eq!(opt_multi, SchemaType::Optional { inner: Box::new(SchemaType::Union { variants: vec![SchemaType::string(), SchemaType::integer()] }) });
+  for v in [cfg_val!(null), cfg_val!("ok"), cfg_val!(42)] {
+    assert!(opt_multi.validate(&v).is_ok());
+    assert_eq!(opt_multi.resolve(&v).unwrap(), v);
+  }
+  assert!(opt_multi.validate(&cfg_val!(false)).is_err());
+
+  // Duplicate type deduplication (single, nullable single, and multi-type).
+  assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => ["string", "string"] })).unwrap(), SchemaType::string());
+  assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => ["string", "null", "string", "null"] })).unwrap(), SchemaType::string().optional());
+  assert_eq!(SchemaType::from_json_schema(&cfg_val!({ "type" => ["string", "integer", "string"] })).unwrap(), SchemaType::Union { variants: vec![SchemaType::string(), SchemaType::integer()] });
+
+  // Nullable multi-branch `oneOf` and `anyOf` exercising both `validate` and `resolve` (with object default).
+  for kw in ["oneOf", "anyOf"] {
+    let null_branch = if kw == "oneOf" { cfg_val!({ "type" => "null" }) } else { cfg_val!({ "const" => null }) };
+    let doc = cfg_val!({
+      kw => [
+        { "type" => "integer", "minimum" => 1 },
+        { "type" => "object", "additionalProperties" => false, "properties" => { "host" => { "type" => "string" }, "port" => { "type" => "integer", "default" => 8080 } }, "required" => ["host"] },
+        null_branch,
+      ]
+    });
+    let schema = SchemaType::from_json_schema(&doc).unwrap();
+    assert!(matches!(&schema, SchemaType::Optional { inner } if matches!(inner.as_ref(), SchemaType::Union { variants } if variants.len() == 2)));
+    assert!(schema.validate(&cfg_val!(null)).is_ok() && schema.validate(&cfg_val!(3)).is_ok());
+    assert!(schema.validate(&cfg_val!({ "host" => "localhost" })).is_ok());
+    assert!(schema.validate(&cfg_val!(0)).is_err() && schema.validate(&cfg_val!(true)).is_err());
+    assert_eq!(schema.resolve(&cfg_val!(null)).unwrap(), cfg_val!(null));
+    assert_eq!(schema.resolve(&cfg_val!(3)).unwrap(), cfg_val!(3));
+    assert_eq!(schema.resolve(&cfg_val!({ "host" => "localhost" })).unwrap(), cfg_val!({ "host" => "localhost", "port" => 8080 }));
+  }
+
+  // Error boundaries for `parse_typed` and `parse_union_keyword`.
+  for (doc, expected_path, needle) in [
+    (cfg_val!({ "type" => [] }), "$.type", "must not be empty"),
+    (cfg_val!({ "type" => ["string", 42] }), "$.type[1]", "expected type name string"),
+    (cfg_val!({ "type" => 123 }), "$.type", "must be a string or array of strings"),
+    (cfg_val!({ "type" => "widget" }), "$.type", "unsupported schema type"),
+    (cfg_val!({ "type" => ["string", "widget"] }), "$.type", "unsupported schema type"),
+    (cfg_val!({ "oneOf" => [] }), "$.oneOf", "must not be empty"),
+    (cfg_val!({ "oneOf" => "bad" }), "$.oneOf", "expected array of schemas"),
+    (cfg_val!({ "anyOf" => 42 }), "$.anyOf", "expected array of schemas"),
+    (cfg_val!({ "oneOf" => [{ "type" => "null" }] }), "$.oneOf", "standalone \"null\""),
+    (cfg_val!({ "anyOf" => [{ "type" => "null" }, { "const" => null }] }), "$.anyOf", "standalone \"null\""),
+  ] {
+    let err = SchemaType::from_json_schema(&doc).expect_err("expected import error");
+    assert_eq!(err.path, expected_path, "unexpected path in: {err}");
+    assert!(err.message.contains(needle), "expected {needle:?} in: {err}");
+  }
+}
