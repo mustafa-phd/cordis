@@ -3,19 +3,21 @@ use super::{
   confinement::{ConfinedRoot, RootCache, Target, new_root_cache, resolve_realpath_sync},
   io_util::{Op, assert_file, denied, io_err, ms_to_system_time, not_dir, to_entry_owned, to_path, to_version},
   ops::{
-    CHUNK, READ_BATCH_CHUNKS, READDIR_BATCH, batched_stream, copy_sync, ensure_dir_stats, hard_link_sync, mkdir_sync, open_for_write, open_local, read_chunk_std, read_dir_batch, read_link_sync,
-    read_to_eof_std, rename_sync, resolve_and_stat_with_root, spawn_fs, stat_sync, stream_write_chunks, symlink_sync, unlink_if_inode,
+    LocalWalkState, READDIR_BATCH, batched_stream, copy_sync, ensure_dir_stats, hard_link_sync, initial_read_len, mkdir_sync, open_for_write, open_local, read_chunk_std, read_dir_batch,
+    read_link_sync, read_to_eof_std, rename_sync, resolve_and_open_with_root, resolve_and_stat_with_root, spawn_fs, stat_sync, stream_from_file, stream_write_chunks, symlink_sync, unlink_if_inode,
+    walk_next_batch,
   },
   safe_open::SafeOpenOptions,
   watcher::watch_path,
 };
 use crate::{
-  BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, CopyOptions, DirEntryStream, EntryType, FileTimes, FsErrorCode, FsPolicy, FsProvider, FsResult, OpContext, RangeCapability,
-  ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps, WatchDisposer, Watcher, WriteOptions, WriteResult,
+  BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, CopyOptions, DirEntryStream, EntryType, FileTimes, FsErrorCode, FsPolicy, FsProvider, FsResult, GlobMatcher, OpContext,
+  RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndOpenResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps, WalkEntry, WalkOptions, WatchDisposer, Watcher, WriteOptions,
+  WriteResult,
   entry::validate_write_opts,
   error::{ensure, fserr},
 };
-use futures_util::stream;
+use futures_util::stream::{self, BoxStream};
 use std::{
   collections::VecDeque,
   io::{Seek, SeekFrom, Write},
@@ -136,34 +138,14 @@ impl FsProvider for LocalFs {
         if start > 0 {
           sf.seek(SeekFrom::Start(start)).map_err(|e| io_err(e, &url, Op::Read))?;
         }
-        let to_read = rem.map_or(CHUNK, |r| r.min(CHUNK as u64) as usize);
+        let to_read = initial_read_len(meta.len(), start, rem);
         let buf = read_chunk_std(&mut sf, to_read, &url)?;
         let (n, rem_after) = (buf.len(), rem.map(|r| r.saturating_sub(buf.len() as u64)));
         Ok((ver, buf, (n == to_read && rem_after != Some(0)).then_some((sf, rem_after)), url))
       })
       .await?;
       let Some((sf, rem)) = cont else { return Ok(ReadResult { stream: crate::bytes_stream(first), version: ver }) };
-      let rest = batched_stream((sf, rem), VecDeque::from([Ok(first)]), url, |(mut sf, mut rem), u| {
-        let (mut batch, mut eof) = (VecDeque::with_capacity(READ_BATCH_CHUNKS), false);
-        for _ in 0..READ_BATCH_CHUNKS {
-          let to_read = rem.map_or(CHUNK, |r| r.min(CHUNK as u64) as usize);
-          if to_read == 0 {
-            break;
-          }
-          let buf = read_chunk_std(&mut sf, to_read, u)?;
-          let n = buf.len();
-          if n > 0 {
-            rem = rem.map(|r| r.saturating_sub(n as u64));
-            batch.push_back(Ok(buf));
-          }
-          if n < to_read {
-            eof = true;
-            break;
-          }
-        }
-        Ok((batch, (!eof && rem != Some(0)).then_some((sf, rem))))
-      });
-      Ok(ReadResult { stream: rest, version: ver })
+      Ok(ReadResult { stream: stream_from_file(sf, Some(first), rem, url), version: ver })
     })
   }
   fn write_bytes(&self, url: Url, data: Vec<u8>, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
@@ -179,12 +161,12 @@ impl FsProvider for LocalFs {
           let (gf, target) = open_atomic_temp(&p, ctx.primary_root(), Some(&roots), &url, &opts)?;
           return commit_atomic_temp(gf, &data, target, &url, &opts);
         }
-        let (mut file, created) = open_for_write(&p, ctx.primary_root(), Some(&roots), &url, &opts, false)?;
+        let (mut file, created, orig_len) = open_for_write(&p, ctx.primary_root(), Some(&roots), &url, &opts, false)?;
         let res = (|| -> std::io::Result<()> {
           if !data.is_empty() {
             file.write_all(&data)?;
           }
-          if !opts.append {
+          if !opts.append && (data.len() as u64) < orig_len {
             file.set_len(data.len() as u64)?;
           }
           if opts.sync {
@@ -223,7 +205,7 @@ impl FsProvider for LocalFs {
         return Ok(WriteResult::default());
       }
       let (op_p, op_u, o_ctx, o_rs, o_opts) = (p.clone(), Arc::clone(&u_arc), ctx.clone(), Arc::clone(&roots), opts.clone());
-      let (sf, created) = spawn_fs(move || open_for_write(&op_p, o_ctx.primary_root(), Some(&o_rs), &op_u, &o_opts, true)).await?;
+      let (sf, created, _) = spawn_fs(move || open_for_write(&op_p, o_ctx.primary_root(), Some(&o_rs), &op_u, &o_opts, true)).await?;
       let res = match stream_write_chunks(sf, body, &u_arc, false, opts.exclusive, |f, b| f.write_all(b)).await {
         Ok((mut f, pending)) => {
           let (u, sync) = (Arc::clone(&u_arc), opts.sync);
@@ -262,7 +244,7 @@ impl FsProvider for LocalFs {
         st = st.set_modified(ms_to_system_time(m, &u)?);
       }
       let mut target = Target::open(&e, ctx.primary_root(), Some(&r), &u, Op::Mut, false, false)?;
-      let spec = if cfg!(windows) { SafeOpenOptions { write: true, ..Default::default() } } else { SafeOpenOptions::read_only() };
+      let spec = if cfg!(windows) { SafeOpenOptions::for_set_times() } else { SafeOpenOptions::read_only() };
       let file = target.run_io(true, t, &u, Op::Mut, false, |tg| tg.open_file(spec))?;
       let meta = file.metadata().map_err(|er| target.map_err(er, &u, Op::Mut))?;
       ensure(!(t && !meta.is_dir()), || not_dir(&u))?;
@@ -381,5 +363,27 @@ impl FsProvider for LocalFs {
       .await
       .unwrap_or_else(|e| vec![Err(e); len])
     })
+  }
+  fn resolve_and_open_batch(&self, urls: &[Url], opts: StatOptions, inline_limit: usize, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndOpenResult>>> {
+    let (urls, roots, ctx) = (urls.to_vec(), Arc::clone(&self.roots), ctx.clone());
+    Box::pin(async move {
+      if urls.is_empty() {
+        return Vec::new();
+      }
+      let (len, follow) = (urls.len(), opts.follow);
+      spawn_fs(move || {
+        let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &urls[0], Op::Other, false)));
+        let mut batch_parent = None;
+        Ok(urls.iter().map(|u| resolve_and_open_with_root(u, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, inline_limit, Some(&mut batch_parent))).collect())
+      })
+      .await
+      .unwrap_or_else(|e| (0..len).map(|_| Err(e.clone())).collect())
+    })
+  }
+  fn walk(
+    &self, root: Url, opts: WalkOptions, exclude: Option<GlobMatcher>, matcher: Option<GlobMatcher>, policy: Option<Arc<FsPolicy>>, ctx: &OpContext,
+  ) -> Option<BoxStream<'static, FsResult<WalkEntry>>> {
+    let state = LocalWalkState::new(root.clone(), ctx.primary_root().map(PathBuf::from), Arc::clone(&self.roots), opts, exclude, matcher, policy);
+    Some(batched_stream(state, VecDeque::new(), root, walk_next_batch))
   }
 }

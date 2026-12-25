@@ -188,10 +188,138 @@ kv_str_rpc_mod!(variables, SERVICE_VARIABLES, crate::services::variables::Variab
 /// HTTP server route registration RPC client (`service = "server"`).
 pub mod server {
   use super::*;
+  use crate::BTreeMap;
+  use crate::codec::{DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError};
+  use crate::runtime::register_callback_raw;
   use crate::services::SERVICE_SERVER;
   use crate::services::server::*;
   pub const METHOD_STREAM_CHUNK: &str = "stream_chunk";
   pub const METHOD_STREAM_CLOSE: &str = "stream_close";
+
+  #[inline]
+  fn read_varint_usize(bytes: &mut &[u8]) -> Result<usize, String> {
+    let (&b0, rest) = bytes.split_first().ok_or_else(|| String::from("postcard deserialize unexpected end"))?;
+    *bytes = rest;
+    if b0 < 0x80 {
+      return Ok(usize::from(b0));
+    }
+    let mut out = u64::from(b0 & 0x7F);
+    let mut shift = 7u32;
+    loop {
+      let (&b, rest) = bytes.split_first().ok_or_else(|| String::from("postcard deserialize unexpected end"))?;
+      *bytes = rest;
+      if shift == 63 && b > 1 {
+        return Err(String::from("postcard deserialize invalid varint"));
+      }
+      out |= u64::from(b & 0x7F) << shift;
+      if b < 0x80 {
+        return usize::try_from(out).map_err(|_| String::from("postcard deserialize invalid varint"));
+      }
+      shift += 7;
+    }
+  }
+
+  #[inline]
+  fn read_bytes<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], String> {
+    let len = read_varint_usize(bytes)?;
+    let (head, rest) = bytes.split_at_checked(len).ok_or_else(|| String::from("postcard deserialize unexpected end"))?;
+    *bytes = rest;
+    Ok(head)
+  }
+
+  #[inline]
+  fn read_string(bytes: &mut &[u8]) -> Result<String, String> {
+    let slice = read_bytes(bytes)?;
+    core::str::from_utf8(slice).map(String::from).map_err(|_| String::from("postcard deserialize invalid UTF-8"))
+  }
+
+  #[inline]
+  fn read_pairs(bytes: &mut &[u8]) -> Result<Vec<(String, String)>, String> {
+    let len = read_varint_usize(bytes)?;
+    if len > bytes.len() / 2 {
+      return Err(String::from("postcard deserialize unexpected end"));
+    }
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+      let k = read_string(bytes)?;
+      let v = read_string(bytes)?;
+      out.push((k, v));
+    }
+    Ok(out)
+  }
+
+  fn decode_http_request(mut bytes: &[u8]) -> Result<HttpRequestEnvelope, String> {
+    if bytes.len() > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
+      return Err(GuestError::PayloadTooLarge { size: bytes.len(), limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES }.to_string());
+    }
+    let method = read_string(&mut bytes)?;
+    let url = read_string(&mut bytes)?;
+    let path = read_string(&mut bytes)?;
+    let query = read_pairs(&mut bytes)?;
+    let headers = read_pairs(&mut bytes)?;
+    let params_len = read_varint_usize(&mut bytes)?;
+    if params_len > bytes.len() / 2 {
+      return Err(String::from("postcard deserialize unexpected end"));
+    }
+    let mut params = BTreeMap::new();
+    for _ in 0..params_len {
+      let k = read_string(&mut bytes)?;
+      let v = read_string(&mut bytes)?;
+      params.insert(k, v);
+    }
+    let body = read_bytes(&mut bytes)?.to_vec();
+    if !bytes.is_empty() {
+      return Err(GuestError::TrailingBytes { remaining: bytes.len() }.to_string());
+    }
+    Ok(HttpRequestEnvelope { method, url, path, query, headers, params, body })
+  }
+
+  #[inline]
+  fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+    if v < 0x80 {
+      out.push(v as u8);
+      return;
+    }
+    while v >= 0x80 {
+      out.push((v as u8) | 0x80);
+      v >>= 7;
+    }
+    out.push(v as u8);
+  }
+
+  #[inline]
+  fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    push_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+  }
+
+  fn encode_http_response(resp: &HttpResponseEnvelope) -> Result<Vec<u8>, String> {
+    let mut cap = 16usize.saturating_add(resp.status_text.len()).saturating_add(resp.body.len());
+    for (k, v) in &resp.headers {
+      cap = cap.saturating_add(k.len()).saturating_add(v.len()).saturating_add(4);
+    }
+    if cap > DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 64 {
+      return crate::encode_str(resp);
+    }
+    let mut out = Vec::with_capacity(cap);
+    push_varint(&mut out, u64::from(resp.status));
+    push_bytes(&mut out, resp.status_text.as_bytes());
+    push_varint(&mut out, resp.headers.len() as u64);
+    for (k, v) in &resp.headers {
+      push_bytes(&mut out, k.as_bytes());
+      push_bytes(&mut out, v.as_bytes());
+    }
+    push_bytes(&mut out, &resp.body);
+    if out.len() > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
+      return Err(GuestError::PayloadTooLarge { size: out.len(), limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES }.to_string());
+    }
+    Ok(out)
+  }
+
+  pub fn on_route<F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static>(event_name: &str, mut handler: F) {
+    register_callback_raw(SERVICE_SERVER, event_name, move |payload| encode_http_response(&handler(decode_http_request(payload)?)?));
+  }
+
   rpc_fns! { SERVICE_SERVER;
     register_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>) => "register_route", &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64;
     register_streaming_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>) => "register_streaming_route", &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64;
@@ -202,7 +330,6 @@ pub mod server {
     unregister_route(route_id: u64) => "unregister_route", &UnregisterRouteRequest { route_id } => UnregisterRouteResponse : removed -> bool;
   }
   callback_wrappers! { SERVICE_SERVER;
-    on on_route(HttpRequestEnvelope) -> HttpResponseEnvelope;
     on on_streaming_route(HttpRequestEnvelope) -> HttpStreamRouteResponse;
     on on_inbound_streaming_route(HttpStreamingRequestEnvelope) -> HttpResponseEnvelope;
     on on_duplex_streaming_route(HttpStreamingRequestEnvelope) -> HttpStreamRouteResponse;

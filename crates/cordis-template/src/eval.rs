@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use cordis_ssr::TemplateValue;
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::ir::{BinOp, ExprId, ExprNode, Frontmatter, HostEntry, HostRegistry, PropSchema, VmLimits};
+use crate::ir::{BinOp, ExecProgram, ExprId, ExprInstr, ExprNode, Frontmatter, HostEntry, HostRegistry, PropSchema, VmLimits};
 
 #[inline]
 pub(crate) fn push_i64_str(out: &mut String, v: i64) {
@@ -117,6 +117,18 @@ impl VmBudget {
     let next = self.allocations.saturating_add(units);
     self.allocations = next;
     if next <= self.limits.max_allocations { Ok(()) } else { Err(TemplateError::vm(VmErrorKind::AllocationLimitExceeded { limit: self.limits.max_allocations }, sp)) }
+  }
+  #[inline]
+  pub(crate) fn has_batch_headroom(&self, fuel: u64, alloc: usize, max_depth: usize) -> bool {
+    self.depth.saturating_add(max_depth) <= self.limits.max_depth
+      && self.allocations.saturating_add(alloc) <= self.limits.max_allocations
+      && self.cancel_floor != u64::MAX
+      && self.fuel_remaining.checked_sub(fuel).is_some_and(|next| next >= self.cancel_floor)
+  }
+  #[inline]
+  pub(crate) fn commit_batch_unchecked(&mut self, fuel: u64, alloc: usize) {
+    self.fuel_remaining -= fuel;
+    self.allocations += alloc;
   }
 }
 
@@ -493,6 +505,309 @@ where
 #[inline]
 pub(crate) fn eval_expr<'a>(expr: ExprId, env: &'a EvalEnv<'a, 'a>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan) -> Result<Cow<'a, TemplateValue>, TemplateError> {
   eval_expr_val(expr, env, hosts, budget, sp).map(EvalVal::into_cow)
+}
+
+pub(crate) enum FastVal<'a, 'e> {
+  Null,
+  Bool(bool),
+  Int(i64),
+  Float(f64),
+  Str(&'a str),
+  Ref(&'e TemplateValue),
+  Owned(TemplateValue),
+}
+impl<'a, 'e> FastVal<'a, 'e> {
+  #[inline]
+  fn from_ref(v: &'e TemplateValue) -> Self {
+    match v {
+      TemplateValue::Null => Self::Null,
+      TemplateValue::Bool(b) => Self::Bool(*b),
+      TemplateValue::Int(n) => Self::Int(*n),
+      TemplateValue::Float(f) => Self::Float(*f),
+      _ => Self::Ref(v),
+    }
+  }
+  #[inline]
+  fn is_truthy(&self) -> bool {
+    match self {
+      Self::Null => false,
+      Self::Bool(b) => *b,
+      Self::Int(n) => *n != 0,
+      Self::Float(f) => *f != 0.0 && !f.is_nan(),
+      Self::Str(s) => !s.is_empty(),
+      Self::Ref(v) => v.is_truthy(),
+      Self::Owned(v) => v.is_truthy(),
+    }
+  }
+  #[inline]
+  fn as_str(&self) -> Option<&str> {
+    match self {
+      Self::Str(s) => Some(s),
+      Self::Ref(TemplateValue::String(s)) | Self::Owned(TemplateValue::String(s)) => Some(s.as_str()),
+      _ => None,
+    }
+  }
+  fn type_name(&self) -> &'static str {
+    match self {
+      Self::Null => "null",
+      Self::Bool(_) => "bool",
+      Self::Int(_) => "int",
+      Self::Float(_) => "float",
+      Self::Str(_) => "string",
+      Self::Ref(v) => v.type_name(),
+      Self::Owned(v) => v.type_name(),
+    }
+  }
+  fn into_template_value(self) -> TemplateValue {
+    match self {
+      Self::Null => TemplateValue::Null,
+      Self::Bool(b) => TemplateValue::Bool(b),
+      Self::Int(n) => TemplateValue::Int(n),
+      Self::Float(f) => TemplateValue::Float(f),
+      Self::Str(s) => TemplateValue::String(s.to_owned()),
+      Self::Ref(v) => v.clone(),
+      Self::Owned(v) => v,
+    }
+  }
+  fn push_to_string(&self, out: &mut String) {
+    match self {
+      Self::Null => {}
+      Self::Bool(true) => out.push_str("true"),
+      Self::Bool(false) => out.push_str("false"),
+      Self::Int(n) => push_i64_str(out, *n),
+      Self::Float(f) => {
+        let _ = write!(out, "{}", TemplateValue::Float(*f));
+      }
+      Self::Str(s) => out.push_str(s),
+      Self::Ref(v) => push_template_val(out, v),
+      Self::Owned(v) => push_template_val(out, v),
+    }
+  }
+  fn alloc_weight_capped(&self, cap: usize) -> usize {
+    match self {
+      Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) => 1,
+      Self::Str(s) => s.len().max(1),
+      Self::Ref(v) => v.alloc_weight_capped(cap),
+      Self::Owned(v) => v.alloc_weight_capped(cap),
+    }
+  }
+}
+
+#[inline]
+fn fast_field<'a, 'e>(val: FastVal<'a, 'e>, field: &str, sp: SourceSpan) -> Result<FastVal<'a, 'e>, TemplateError> {
+  match val {
+    FastVal::Ref(TemplateValue::Map(m)) => Ok(m.get(field).map_or(FastVal::Null, FastVal::from_ref)),
+    FastVal::Owned(TemplateValue::Map(mut m)) => Ok(m.remove(field).map_or(FastVal::Null, FastVal::Owned)),
+    FastVal::Null => Ok(FastVal::Null),
+    FastVal::Ref(TemplateValue::List(xs)) if field == "length" => Ok(FastVal::Int(xs.len() as i64)),
+    FastVal::Owned(TemplateValue::List(xs)) if field == "length" => Ok(FastVal::Int(xs.len() as i64)),
+    FastVal::Str(s) if field == "length" => Ok(FastVal::Int(s.len() as i64)),
+    FastVal::Ref(TemplateValue::String(s)) if field == "length" => Ok(FastVal::Int(s.len() as i64)),
+    FastVal::Owned(TemplateValue::String(s)) if field == "length" => Ok(FastVal::Int(s.len() as i64)),
+    o => Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot access `.{field}` on {}", o.type_name())), sp)),
+  }
+}
+
+#[inline]
+fn fast_eq(l: &FastVal<'_, '_>, r: &FastVal<'_, '_>, budget: &mut VmBudget, sp: SourceSpan) -> Result<bool, TemplateError> {
+  match (l, r) {
+    (FastVal::Int(a), FastVal::Int(b)) => Ok(a == b),
+    (FastVal::Bool(a), FastVal::Bool(b)) => Ok(a == b),
+    (FastVal::Null, FastVal::Null) => Ok(true),
+    (FastVal::Float(a), FastVal::Float(b)) => Ok(a == b),
+    (FastVal::Int(a), FastVal::Float(b)) | (FastVal::Float(b), FastVal::Int(a)) => Ok(cmp_i64_f64(*a, *b) == Some(Ordering::Equal)),
+    _ => {
+      if let (Some(a), Some(b)) = (l.as_str(), r.as_str()) {
+        return Ok(a.len() == b.len() && eval_str_cmp(a, b, budget, sp)? == Ordering::Equal);
+      }
+      match (l, r) {
+        (FastVal::Ref(a), FastVal::Ref(b)) => eval_value_eq(a, b, budget, sp),
+        (FastVal::Ref(a), FastVal::Owned(b)) | (FastVal::Owned(b), FastVal::Ref(a)) => eval_value_eq(a, b, budget, sp),
+        (FastVal::Owned(a), FastVal::Owned(b)) => eval_value_eq(a, b, budget, sp),
+        _ => Ok(false),
+      }
+    }
+  }
+}
+
+pub(crate) fn eval_expr_prog<'a, 'e>(
+  prog: &'a ExecProgram, prog_idx: u32, env: &'e EvalEnv<'a, 'e>, slot_slice: &'e [SlotVal<'e>], budget: &mut VmBudget, sp: SourceSpan, precharged: bool,
+) -> Result<FastVal<'a, 'e>, TemplateError>
+where
+  'a: 'e,
+{
+  let ep = prog.expr_progs[prog_idx as usize];
+  if !precharged {
+    budget.check_depth(ep.max_depth as usize, sp)?;
+    budget.charge_fuel(u64::from(ep.static_fuel), sp)?;
+  }
+  let instrs = &prog.expr_instrs[ep.start as usize..ep.end as usize];
+  let mut stack: [FastVal<'a, 'e>; 32] = [const { FastVal::Null }; 32];
+  let mut top = 0usize;
+  let mut pc = 0usize;
+  while pc < instrs.len() {
+    match instrs[pc] {
+      ExprInstr::PushInt(n) => {
+        stack[top] = FastVal::Int(n);
+        top += 1;
+      }
+      ExprInstr::PushFloat(f) => {
+        stack[top] = FastVal::Float(f);
+        top += 1;
+      }
+      ExprInstr::PushBool(b) => {
+        stack[top] = FastVal::Bool(b);
+        top += 1;
+      }
+      ExprInstr::PushNull => {
+        stack[top] = FastVal::Null;
+        top += 1;
+      }
+      ExprInstr::PushStr { off, len } => {
+        stack[top] = FastVal::Str(prog.pool_str(off, len));
+        top += 1;
+      }
+      ExprInstr::LoadLocal(slot) => {
+        stack[top] = match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
+          SlotVal::Int(n) => FastVal::Int(n),
+          SlotVal::Ref(v) => FastVal::from_ref(v),
+          SlotVal::Empty => FastVal::Null,
+        };
+        top += 1;
+      }
+      ExprInstr::LoadLocalField { slot, field_off, field_len } => {
+        let field = prog.pool_str(field_off, field_len);
+        stack[top] = match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
+          SlotVal::Ref(TemplateValue::Map(m)) => m.get(field).map_or(FastVal::Null, FastVal::from_ref),
+          SlotVal::Empty | SlotVal::Ref(TemplateValue::Null) => FastVal::Null,
+          SlotVal::Ref(v) => fast_field(FastVal::Ref(v), field, sp)?,
+          SlotVal::Int(n) => fast_field(FastVal::Int(n), field, sp)?,
+        };
+        top += 1;
+      }
+      ExprInstr::LoadPropField { field_off, field_len, check_props_key } => {
+        let field = prog.pool_str(field_off, field_len);
+        stack[top] = if check_props_key && let Some(pv) = env.get_prop("props") {
+          budget.check_depth(1, sp)?;
+          budget.charge_fuel(1, sp)?;
+          fast_field(FastVal::Ref(pv), field, sp)?
+        } else {
+          env.get_prop(field).map_or(FastVal::Null, FastVal::from_ref)
+        };
+        top += 1;
+      }
+      ExprInstr::Field { field_off, field_len } => {
+        let base = std::mem::replace(&mut stack[top - 1], FastVal::Null);
+        stack[top - 1] = fast_field(base, prog.pool_str(field_off, field_len), sp)?;
+      }
+      ExprInstr::Not => {
+        let b = !stack[top - 1].is_truthy();
+        stack[top - 1] = FastVal::Bool(b);
+      }
+      ExprInstr::Neg => {
+        stack[top - 1] = match &stack[top - 1] {
+          FastVal::Int(n) => FastVal::Int(n.checked_neg().ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer negation overflow".into()), sp))?),
+          FastVal::Float(f) => FastVal::Float(-*f),
+          o => return Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot negate {}", o.type_name())), sp)),
+        };
+      }
+      ExprInstr::Bin(op) => {
+        let r = std::mem::replace(&mut stack[top - 1], FastVal::Null);
+        let l = std::mem::replace(&mut stack[top - 2], FastVal::Null);
+        top -= 1;
+        stack[top - 1] = match (op, &l, &r) {
+          (BinOp::Add, FastVal::Int(a), FastVal::Int(b)) => FastVal::Int(a.checked_add(*b).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer addition overflow".into()), sp))?),
+          (BinOp::Sub, FastVal::Int(a), FastVal::Int(b)) => FastVal::Int(a.checked_sub(*b).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer subtraction overflow".into()), sp))?),
+          (BinOp::Mul, FastVal::Int(a), FastVal::Int(b)) => {
+            FastVal::Int(a.checked_mul(*b).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer multiplication overflow".into()), sp))?)
+          }
+          (BinOp::Div, FastVal::Int(a), FastVal::Int(b)) => {
+            if *b == 0 {
+              return Err(TemplateError::vm(VmErrorKind::ArithmeticError("division by zero".into()), sp));
+            }
+            FastVal::Int(a.checked_div(*b).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer division overflow".into()), sp))?)
+          }
+          (BinOp::Mod, FastVal::Int(a), FastVal::Int(b)) => {
+            if *b == 0 {
+              return Err(TemplateError::vm(VmErrorKind::ArithmeticError("modulo by zero".into()), sp));
+            }
+            FastVal::Int(a.checked_rem(*b).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer modulo overflow".into()), sp))?)
+          }
+          (BinOp::Lt, FastVal::Int(a), FastVal::Int(b)) => FastVal::Bool(a < b),
+          (BinOp::Le, FastVal::Int(a), FastVal::Int(b)) => FastVal::Bool(a <= b),
+          (BinOp::Gt, FastVal::Int(a), FastVal::Int(b)) => FastVal::Bool(a > b),
+          (BinOp::Ge, FastVal::Int(a), FastVal::Int(b)) => FastVal::Bool(a >= b),
+          (BinOp::Eq, _, _) => FastVal::Bool(fast_eq(&l, &r, budget, sp)?),
+          (BinOp::Ne, _, _) => FastVal::Bool(!fast_eq(&l, &r, budget, sp)?),
+          (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, _, _) => {
+            let ord = match (&l, &r) {
+              (FastVal::Int(x), FastVal::Float(y)) => cmp_i64_f64(*x, *y),
+              (FastVal::Float(x), FastVal::Int(y)) => cmp_i64_f64(*y, *x).map(Ordering::reverse),
+              (FastVal::Float(x), FastVal::Float(y)) => x.partial_cmp(y),
+              _ => match (l.as_str(), r.as_str()) {
+                (Some(x), Some(y)) => Some(eval_str_cmp(x, y, budget, sp)?),
+                _ => return Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot compare {} and {}", l.type_name(), r.type_name())), sp)),
+              },
+            };
+            FastVal::Bool(ord.is_some_and(|o| {
+              matches!((op, o), (BinOp::Lt, Ordering::Less) | (BinOp::Le, Ordering::Less | Ordering::Equal) | (BinOp::Gt, Ordering::Greater) | (BinOp::Ge, Ordering::Greater | Ordering::Equal))
+            }))
+          }
+          (BinOp::Add, _, _) if l.as_str().is_some() || r.as_str().is_some() => {
+            let rem = budget.remaining_alloc();
+            let pre = l.alloc_weight_capped(rem).saturating_add(r.alloc_weight_capped(rem));
+            budget.charge_alloc(pre, sp)?;
+            let s = match (l, r) {
+              (FastVal::Owned(TemplateValue::String(mut a)), r) => {
+                r.push_to_string(&mut a);
+                a
+              }
+              (l, r) => {
+                let cap = l.as_str().map_or(20, str::len) + r.as_str().map_or(20, str::len);
+                let mut s = String::with_capacity(cap);
+                l.push_to_string(&mut s);
+                r.push_to_string(&mut s);
+                s
+              }
+            };
+            charge_extra(budget, s.len(), pre, sp)?;
+            FastVal::Owned(TemplateValue::String(s))
+          }
+          (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod, _, _) => {
+            let lv = l.into_template_value();
+            let rv = r.into_template_value();
+            FastVal::Owned(eval_numeric_binop_float(op, &lv, &rv, sp)?)
+          }
+          (BinOp::Or | BinOp::And, _, _) => unreachable!(),
+        };
+      }
+      ExprInstr::JumpIfFalse { target } => {
+        let cond = std::mem::replace(&mut stack[top - 1], FastVal::Null);
+        top -= 1;
+        if !cond.is_truthy() {
+          pc = target as usize;
+          continue;
+        }
+      }
+      ExprInstr::ShortCircuit { is_or, target } => {
+        if stack[top - 1].is_truthy() == is_or {
+          pc = target as usize;
+          continue;
+        }
+        stack[top - 1] = FastVal::Null;
+        top -= 1;
+      }
+      ExprInstr::Jump { target } => {
+        pc = target as usize;
+        continue;
+      }
+      ExprInstr::ChargeFuel(f) => {
+        budget.charge_fuel(u64::from(f), sp)?;
+      }
+    }
+    pc += 1;
+  }
+  Ok(std::mem::replace(&mut stack[0], FastVal::Null))
 }
 
 #[inline]

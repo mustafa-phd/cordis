@@ -8,13 +8,24 @@ use cordis_core::lock::write;
 use std::sync::Arc;
 use url::Url;
 
-#[derive(Clone)]
-pub(super) struct Mount {
+pub(super) struct MountInner {
   pub(super) id: u64,
-  pub(super) prefix: Arc<str>,
+  pub(super) prefix: Box<str>,
   pub(super) provider: Arc<dyn FsProvider>,
 }
+#[derive(Clone)]
+pub(super) struct Mount(Arc<MountInner>);
+impl std::ops::Deref for Mount {
+  type Target = MountInner;
+  #[inline]
+  fn deref(&self) -> &MountInner {
+    &self.0
+  }
+}
 impl Mount {
+  pub(super) fn new(id: u64, prefix: &str, provider: Arc<dyn FsProvider>) -> Self {
+    Self(Arc::new(MountInner { id, prefix: Box::from(prefix), provider }))
+  }
   pub(super) fn require_op(&self, chk: fn(SupportedOps) -> bool, name: &str, url: &Url) -> FsResult<()> {
     ensure(chk(self.provider.supported_ops()), || not_sup(url, format!("the provider mounted at {} does not support {name}()", self.prefix)))
   }
@@ -39,6 +50,9 @@ impl MountTable {
   }
   pub(super) fn match_url(&self, url: &Url) -> Option<Mount> {
     self.match_url_ref(url).cloned()
+  }
+  pub(super) fn has_submounts(&self, url: &Url) -> bool {
+    self.0.has_descendant(url)
   }
 }
 pub struct MountGuard {

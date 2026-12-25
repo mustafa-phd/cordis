@@ -3556,3 +3556,305 @@ async fn service_job_options_timezone_dst_policy_and_next_runs_across_transition
   h_cron.cancel();
   root.fiber().dispose().await.unwrap();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn jobs_ordering_and_active_list_integrity_after_spike_and_drain() {
+  let root = Context::new();
+  let (child_a, ctx_a) = spawn_child_ctx(&root).await;
+  let (child_b, ctx_b) = spawn_child_ctx(&root).await;
+  let timer = TimerService;
+
+  // Keep handles at head, middle, and tail positions across multiple fibers.
+  let keep_1 = timer.after_in(&root, Duration::from_secs(3600), async {});
+  let spike_before: Vec<_> = (0..200).map(|_| timer.after_in(&ctx_b, Duration::from_secs(3600), async {})).collect();
+  let keep_2 = timer.every_in(&ctx_a, Duration::from_secs(600), || async {});
+
+  // Schedule short-lived oneshots that will complete via batched pending_evictions.
+  let completed = Arc::new(AtomicUsize::new(0));
+  let all_done = Arc::new(tokio::sync::Notify::new());
+  const ONESHOT_SPIKE: usize = 300;
+  for _ in 0..ONESHOT_SPIKE {
+    let completed = Arc::clone(&completed);
+    let all_done = Arc::clone(&all_done);
+    let _ = timer.after_in(&root, Duration::from_millis(5), async move {
+      if completed.fetch_add(1, Ordering::AcqRel) + 1 == ONESHOT_SPIKE {
+        all_done.notify_one();
+      }
+    });
+  }
+
+  let keep_3 = timer.after_in(&root, Duration::from_secs(3600), async {});
+  let spike_after: Vec<_> =
+    (0..500).map(|i| if i % 2 == 0 { timer.after_in(&root, Duration::from_secs(3600), async {}) } else { timer.after_in(&ctx_b, Duration::from_secs(3600), async {}) }).collect();
+  let keep_4 = timer.after_in(&ctx_a, Duration::from_secs(3600), async {});
+
+  // Cancel half the spike directly, dispose child_b to unlink via cancel_fiber, and let oneshots complete.
+  for (i, h) in spike_before.iter().enumerate() {
+    if i % 2 == 0 {
+      h.cancel();
+    }
+  }
+  for (i, h) in spike_after.iter().enumerate() {
+    if i % 2 == 0 {
+      h.cancel();
+    }
+  }
+  child_b.dispose().await.unwrap();
+
+  tokio::time::advance(Duration::from_millis(10)).await;
+  wait_notified(&all_done, "oneshot spike completion").await;
+
+  let expected_ids = vec![keep_1.id(), keep_2.id(), keep_3.id(), keep_4.id()];
+  let listed_ids: Vec<u64> = timer.jobs().into_iter().map(|h| h.id()).collect();
+  assert_eq!(listed_ids, expected_ids);
+  assert_eq!(timer.active_count(), 4);
+  assert!(timer.jobs().iter().all(TimerHandle::is_active));
+
+  // Unlink middle, head, tail, and last remaining node from active list.
+  keep_3.cancel();
+  assert_eq!(timer.jobs().into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![keep_1.id(), keep_2.id(), keep_4.id()]);
+  keep_4.cancel();
+  assert_eq!(timer.jobs().into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![keep_1.id(), keep_2.id()]);
+  keep_1.cancel();
+  assert_eq!(timer.jobs().into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![keep_2.id()]);
+  child_a.dispose().await.unwrap();
+  assert!(timer.jobs().is_empty());
+  assert_eq!(timer.active_count(), 0);
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn named_cancel_and_reschedule_cover_active_inactive_paused_and_running_states() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // Missing names.
+  assert!(!timer.cancel_by_name("does-not-exist"));
+  assert_eq!(timer.reschedule_by_name("does-not-exist", TimerSchedule::After(Duration::from_secs(1))), Ok(false));
+
+  // Active named repeating timer: single-lock reschedule_by_name preserves ID/name and updates firing period.
+  let (tx, mut rx) = mpsc::unbounded_channel();
+  let h = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_secs(60)), JobOptions::new().with_name("named-repeat"), move || {
+      let tx = tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+  let orig_id = h.id();
+  let first_next = h.next_run().unwrap();
+
+  assert_eq!(timer.reschedule_by_name("named-repeat", TimerSchedule::Every(Duration::from_millis(20))), Ok(true));
+  assert_eq!(h.id(), orig_id);
+  assert_eq!(h.name(), Some("named-repeat"));
+  assert!(h.next_run().unwrap() < first_next);
+
+  tokio::time::advance(Duration::from_millis(25)).await;
+  recv_tick(&mut rx, "rescheduled named repeat tick").await;
+  assert_eq!(h.runs(), 1);
+
+  // Paused named timer: reschedule_by_name succeeds and keeps paused state until resumed.
+  assert!(h.pause());
+  assert_eq!(timer.reschedule_by_name("named-repeat", TimerSchedule::Every(Duration::from_millis(15))), Ok(true));
+  assert!(h.is_paused());
+  assert_eq!(h.next_run(), None);
+  assert!(h.resume());
+  tokio::time::advance(Duration::from_millis(20)).await;
+  recv_tick(&mut rx, "resumed rescheduled named repeat tick").await;
+  assert_eq!(h.runs(), 2);
+
+  // Single-lock cancel_by_name cancels once and returns false on subsequent call.
+  assert!(timer.cancel_by_name("named-repeat"));
+  assert!(!timer.cancel_by_name("named-repeat"));
+  assert_eq!(timer.reschedule_by_name("named-repeat", TimerSchedule::Every(Duration::from_millis(10))), Ok(false));
+  assert!(h.is_cancelled());
+  assert!(timer.job_by_name("named-repeat").is_none());
+
+  // Completed named oneshot: returns false / Ok(false) and allows immediate name reuse.
+  let done = Arc::new(tokio::sync::Notify::new());
+  let done_clone = Arc::clone(&done);
+  let _oneshot = timer
+    .schedule_in(&root, TimerSchedule::After(Duration::from_millis(5)), JobOptions::new().with_name("named-oneshot"), move || {
+      let done = Arc::clone(&done_clone);
+      async move {
+        done.notify_one();
+      }
+    })
+    .unwrap();
+  tokio::time::advance(Duration::from_millis(10)).await;
+  wait_notified(&done, "named oneshot completion").await;
+  tokio::task::yield_now().await;
+
+  assert!(timer.job_by_name("named-oneshot").is_none());
+  assert!(!timer.cancel_by_name("named-oneshot"));
+  assert_eq!(timer.reschedule_by_name("named-oneshot", TimerSchedule::After(Duration::from_secs(1))), Ok(false));
+
+  let reused = timer.schedule_in(&root, TimerSchedule::After(Duration::from_secs(60)), JobOptions::new().with_name("named-oneshot"), || async {}).unwrap();
+  assert!(reused.is_active());
+  assert!(timer.cancel_by_name("named-oneshot"));
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn running_oneshot_cancellation_by_handle_name_and_fiber_preserves_exact_state() {
+  struct DropSignal(Option<oneshot::Sender<()>>);
+  impl Drop for DropSignal {
+    fn drop(&mut self) {
+      if let Some(tx) = self.0.take() {
+        let _ = tx.send(());
+      }
+    }
+  }
+
+  let root = Context::new();
+  let timer = TimerService;
+
+  // (a) Cancel running oneshot by handle.
+  let (started_tx, started_rx) = oneshot::channel();
+  let (dropped_tx, dropped_rx) = oneshot::channel();
+  let started_slot = Arc::new(Mutex::new(Some(started_tx)));
+  let dropped_slot = Arc::new(Mutex::new(Some(dropped_tx)));
+  let h1 = timer
+    .schedule_in(&root, TimerSchedule::After(Duration::from_millis(5)), JobOptions::new().with_name("run-cancel-handle"), move || {
+      let started = started_slot.lock().unwrap().take();
+      let dropped = dropped_slot.lock().unwrap().take();
+      async move {
+        let _guard = DropSignal(dropped);
+        if let Some(tx) = started {
+          let _ = tx.send(());
+        }
+        std::future::pending::<()>().await;
+      }
+    })
+    .unwrap();
+  tokio::time::advance(Duration::from_millis(5)).await;
+  recv_oneshot(started_rx, "h1 started").await.unwrap();
+  assert!(h1.is_running());
+  assert_eq!(timer.active_count(), 1);
+  assert_eq!(timer.reschedule_by_name("run-cancel-handle", TimerSchedule::After(Duration::from_secs(5))), Err(ScheduleError::UnsupportedReschedule));
+
+  h1.cancel();
+  recv_oneshot(dropped_rx, "h1 future dropped").await.unwrap();
+  assert!(h1.is_cancelled());
+  assert!(!h1.is_active());
+  assert_eq!(timer.active_count(), 0);
+  assert!(timer.jobs().is_empty());
+  assert!(timer.job_by_name("run-cancel-handle").is_none());
+
+  // (b) Cancel running oneshot by name (single-lock cancel_by_name).
+  let (started_tx, started_rx) = oneshot::channel();
+  let (dropped_tx, dropped_rx) = oneshot::channel();
+  let started_slot = Arc::new(Mutex::new(Some(started_tx)));
+  let dropped_slot = Arc::new(Mutex::new(Some(dropped_tx)));
+  let h2 = timer
+    .schedule_in(&root, TimerSchedule::After(Duration::from_millis(5)), JobOptions::new().with_name("run-cancel-name"), move || {
+      let started = started_slot.lock().unwrap().take();
+      let dropped = dropped_slot.lock().unwrap().take();
+      async move {
+        let _guard = DropSignal(dropped);
+        if let Some(tx) = started {
+          let _ = tx.send(());
+        }
+        std::future::pending::<()>().await;
+      }
+    })
+    .unwrap();
+  tokio::time::advance(Duration::from_millis(5)).await;
+  recv_oneshot(started_rx, "h2 started").await.unwrap();
+  assert!(timer.cancel_by_name("run-cancel-name"));
+  recv_oneshot(dropped_rx, "h2 future dropped").await.unwrap();
+  assert!(h2.is_cancelled());
+  assert_eq!(timer.active_count(), 0);
+  assert!(timer.jobs().is_empty());
+
+  // (c) Cancel running oneshot via fiber disposal.
+  let (child, child_ctx) = spawn_child_ctx(&root).await;
+  let (started_tx, started_rx) = oneshot::channel();
+  let (dropped_tx, dropped_rx) = oneshot::channel();
+  let h3 = timer.after_in(&child_ctx, Duration::from_millis(5), async move {
+    let _guard = DropSignal(Some(dropped_tx));
+    let _ = started_tx.send(());
+    std::future::pending::<()>().await;
+  });
+  tokio::time::advance(Duration::from_millis(5)).await;
+  recv_oneshot(started_rx, "h3 started").await.unwrap();
+  assert_eq!(timer.jobs_in(&child_ctx).len(), 1);
+  child.dispose().await.unwrap();
+  recv_oneshot(dropped_rx, "h3 future dropped").await.unwrap();
+  assert!(h3.is_cancelled());
+  assert_eq!(timer.active_count(), 0);
+  assert!(timer.jobs().is_empty());
+  assert!(timer.jobs_in(&child_ctx).is_empty());
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batched_oneshot_burst_evicts_and_prunes_idle_scheduler_cleanly() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // Burst past PENDING_EVICT_WAKE_THRESHOLD so both threshold and active_count==0 wakeups are exercised.
+  const BURST: usize = 400;
+  let done = Arc::new(AtomicUsize::new(0));
+  let all_done = Arc::new(tokio::sync::Notify::new());
+  for _ in 0..BURST {
+    let done = Arc::clone(&done);
+    let all_done = Arc::clone(&all_done);
+    let _ = timer.after_in(&root, Duration::ZERO, async move {
+      if done.fetch_add(1, Ordering::AcqRel) + 1 == BURST {
+        all_done.notify_one();
+      }
+    });
+  }
+  wait_notified(&all_done, "oneshot burst completion").await;
+
+  // Yield until CallbackExitGuard::drop finishes for the final task.
+  while timer.active_count() > 0 {
+    tokio::task::yield_now().await;
+  }
+  assert!(timer.jobs().is_empty());
+
+  // Exercise the concurrent running-oneshot completion + paused-timer cancellation race:
+  // active_count reaches 0 across two threads while heap is empty.
+  let gate = Arc::new(tokio::sync::Notify::new());
+  let (started_tx, started_rx) = oneshot::channel();
+  let (finished_tx, finished_rx) = oneshot::channel();
+  let gate_clone = Arc::clone(&gate);
+  let _running = timer.after_in(&root, Duration::ZERO, async move {
+    let _ = started_tx.send(());
+    gate_clone.notified().await;
+    let _ = finished_tx.send(());
+  });
+  let paused = timer.after_in(&root, Duration::from_secs(3600), async {});
+  assert!(paused.pause());
+  recv_oneshot(started_rx, "gated oneshot started").await.unwrap();
+
+  gate.notify_one();
+  paused.cancel();
+  recv_oneshot(finished_rx, "gated oneshot finished").await.unwrap();
+  while timer.active_count() > 0 {
+    tokio::task::yield_now().await;
+  }
+  assert!(timer.jobs().is_empty());
+
+  // Scheduling a fresh timer after idle pruning must still fire cleanly.
+  let (after_tx, after_rx) = oneshot::channel();
+  let _fresh = timer.after_in(&root, Duration::ZERO, async move {
+    let _ = after_tx.send(42u32);
+  });
+  assert_eq!(recv_oneshot(after_rx, "post-prune fresh oneshot").await.unwrap(), 42);
+  while timer.active_count() > 0 {
+    tokio::task::yield_now().await;
+  }
+  assert!(timer.jobs().is_empty());
+
+  root.fiber().dispose().await.unwrap();
+}

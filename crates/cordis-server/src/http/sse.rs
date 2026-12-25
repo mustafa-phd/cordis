@@ -16,6 +16,54 @@ type SseBytes = Bytes;
 #[cfg(target_arch = "wasm32")]
 type SseBytesMut = bytes::BytesMut;
 
+#[inline]
+fn has_zero_byte(v: u64) -> u64 {
+  v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080
+}
+
+#[inline]
+fn find_cr_or_lf(bytes: &[u8]) -> Option<usize> {
+  const CR: u64 = u64::from_ne_bytes([b'\r'; 8]);
+  const LF: u64 = u64::from_ne_bytes([b'\n'; 8]);
+  let (chunks, rem) = bytes.as_chunks::<8>();
+  for (ci, chunk) in chunks.iter().enumerate() {
+    let w = u64::from_ne_bytes(*chunk);
+    if (has_zero_byte(w ^ CR) | has_zero_byte(w ^ LF)) != 0 {
+      let base = ci * 8;
+      for (j, &c) in chunk.iter().enumerate() {
+        if c == b'\r' || c == b'\n' {
+          return Some(base + j);
+        }
+      }
+    }
+  }
+  let tail = chunks.len() * 8;
+  for (j, &c) in rem.iter().enumerate() {
+    if c == b'\r' || c == b'\n' {
+      return Some(tail + j);
+    }
+  }
+  None
+}
+
+#[inline]
+fn has_invalid_field_byte(bytes: &[u8], nul: bool) -> bool {
+  const CR: u64 = u64::from_ne_bytes([b'\r'; 8]);
+  const LF: u64 = u64::from_ne_bytes([b'\n'; 8]);
+  let (chunks, rem) = bytes.as_chunks::<8>();
+  for chunk in chunks {
+    let w = u64::from_ne_bytes(*chunk);
+    let mut hit = has_zero_byte(w ^ CR) | has_zero_byte(w ^ LF);
+    if nul {
+      hit |= has_zero_byte(w);
+    }
+    if hit != 0 {
+      return true;
+    }
+  }
+  rem.iter().any(|&c| c == b'\r' || c == b'\n' || (nul && c == 0))
+}
+
 pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SseEvent {
@@ -24,7 +72,7 @@ pub struct SseEvent {
 impl SseEvent {
   fn field(mut self, pfx: &[u8], val: &str, nul: bool) -> Res<Self> {
     let b = val.as_bytes();
-    if b.iter().any(|&c| c == b'\r' || c == b'\n' || (nul && c == 0)) {
+    if has_invalid_field_byte(b, nul) {
       return Err(ServerError::internal("invalid SSE field"));
     }
     self.buf.reserve(pfx.len() + b.len() + 1);
@@ -38,7 +86,7 @@ impl SseEvent {
     self.buf.freeze()
   }
   impl_delegators! {
-    pub fn new() -> Self => Self { buf: SseBytesMut::with_capacity(64) };
+    pub fn new() -> Self => Self { buf: SseBytesMut::with_capacity(128) };
     pub fn event(self, name: impl AsRef<str>) -> Res<Self> => self.field(b"event: ", name.as_ref(), false);
     pub fn id(self, id: impl AsRef<str>) -> Res<Self> => self.field(b"id: ", id.as_ref(), true);
     pub fn retry(mut self, duration: Duration) -> Self => {
@@ -60,9 +108,9 @@ impl SseEvent {
   }
   pub fn data(mut self, data: impl AsRef<str>) -> Self {
     let mut rem = data.as_ref().as_bytes();
-    self.buf.reserve(rem.len() + 7);
+    self.buf.reserve(rem.len() + 28);
     loop {
-      let (line, next) = match rem.iter().position(|&c| c == b'\r' || c == b'\n') {
+      let (line, next) = match find_cr_or_lf(rem) {
         Some(i) => (&rem[..i], Some(&rem[i + 1 + usize::from(rem[i] == b'\r' && rem.get(i + 1) == Some(&b'\n'))..])),
         None => (rem, None),
       };

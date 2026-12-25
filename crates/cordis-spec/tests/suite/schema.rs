@@ -2003,3 +2003,188 @@ fn json_schema_draft_2020_12_prefix_items_roundtrip_and_rejection() {
   assert!(runtime_depth_err.message.contains("nesting depth exceeded"), "got: {runtime_depth_err}");
   assert_compiled_parity(&deep_tuple, &[deep_val]);
 }
+
+#[test]
+fn direct_ast_evaluator_object_error_precedence_and_key_order_parity() {
+  // Error precedence: invalid known field (in input order) > missing required > invalid default > unknown field.
+  let schema = SchemaType::object()
+    .required_field("a", SchemaType::integer_range(Some(0), Some(10)))
+    .required_field("b", SchemaType::string())
+    .field_with_default("c", SchemaType::integer_range(Some(1), Some(5)), ConfigValue::Int(999))
+    .required_field("z", SchemaType::boolean())
+    .build();
+
+  let samples = [
+    // Multiple invalid fields in reverse-alphabetical order: must report $.z (input order), not $.a.
+    cfg_val!({ "z" => "bad", "a" => 99, "b" => "ok" }),
+    // Unknown field before invalid known field: must report invalid known field $.z.
+    cfg_val!({ "extra" => 1, "z" => "bad", "a" => 5, "b" => "ok" }),
+    // Unknown field + missing required field: must report missing required "b".
+    cfg_val!({ "extra" => 1, "a" => 5, "z" => true }),
+    // Unknown field + invalid default (resolve): must report $.c default error before unknown field.
+    cfg_val!({ "extra" => 1, "a" => 5, "b" => "ok", "z" => true }),
+    // Missing required field + invalid default (resolve): must report missing required "b" before $.c.
+    cfg_val!({ "a" => 5, "z" => true }),
+    // Only unknown field (with valid c supplied): must report first unknown field in input order.
+    cfg_val!({ "u2" => 1, "u1" => 2, "a" => 5, "b" => "ok", "c" => 3, "z" => true }),
+  ];
+  assert_compiled_parity(&schema, &samples);
+
+  // Required field with default: validate rejects missing, resolve applies default.
+  let req_with_def = SchemaType::Object {
+    fields: BTreeMap::from([
+      ("req_def".into(), Field::new(SchemaType::integer_range(Some(1), Some(10)), true).with_default(ConfigValue::Int(7))),
+      ("nested".into(), Field::new(SchemaType::object().required_field("x", SchemaType::integer()).field_with_default("y", SchemaType::string(), ConfigValue::String("def_y".into())).build(), true)),
+    ]),
+    strict: true,
+  };
+  let input = cfg_val!({ "nested" => { "x" => 42 } });
+  assert_compiled_parity(&req_with_def, &[input.clone(), cfg_val!({ "nested" => { "x" => 42 }, "req_def" => 3 })]);
+  assert!(req_with_def.validate(&input).is_err());
+  let resolved_direct = req_with_def.resolve(&input).unwrap();
+  let resolved_compiled = req_with_def.compile().resolve(&input).unwrap();
+  assert_eq!(resolved_direct, resolved_compiled);
+  // Exact entry ordering preserved: existing "nested" first, appended default "req_def" second.
+  let keys: Vec<&str> = resolved_direct.as_object().unwrap().iter().map(|(k, _)| k.as_str()).collect();
+  assert_eq!(keys, vec!["nested", "req_def"]);
+
+  // Wide object (> 64 fields) with both valid, invalid, missing, and defaulted fields.
+  let mut wide_b = SchemaType::object();
+  let mut wide_entries = Vec::new();
+  for i in 0..72 {
+    let k = format!("f_{i:02}");
+    if i % 9 == 0 {
+      wide_b = wide_b.field_with_default(&k, SchemaType::integer_range(Some(0), Some(100)), ConfigValue::Int(i as i64));
+    } else {
+      wide_b = wide_b.required_field(&k, SchemaType::integer_range(Some(0), Some(100)));
+      wide_entries.push((k, ConfigValue::Int(i as i64)));
+    }
+  }
+  let wide_schema = wide_b.build();
+  let wide_val = ConfigValue::object(wide_entries.clone());
+  let mut wide_bad = wide_entries.clone();
+  wide_bad[63].1 = ConfigValue::Int(999);
+  let mut wide_unk = wide_entries;
+  wide_unk.push(("extra".into(), ConfigValue::Bool(true)));
+  assert_compiled_parity(&wide_schema, &[wide_val, ConfigValue::object(wide_bad), ConfigValue::object(wide_unk)]);
+}
+
+#[test]
+fn direct_ast_evaluator_all_variants_union_allof_depth_and_unique_parity() {
+  // 1. All 12 SchemaType variants combined in one schema.
+  let all_variants = SchemaType::object()
+    .required_field("b", SchemaType::boolean())
+    .required_field("i", SchemaType::integer_range(Some(-10), Some(10)).exclusive_min_i64(-10).exclusive_max_i64(10))
+    .required_field("n", SchemaType::number_range(Some(0.0), Some(1.0)).exclusive_max_f64(1.0))
+    .required_field("s", SchemaType::one_of(["alpha@example.com", "beta@example.com"]).with_format(StringFormat::Email))
+    .optional_field("opt", SchemaType::integer().optional())
+    .required_field("arr", SchemaType::array(SchemaType::object().field_with_default("k", SchemaType::integer(), ConfigValue::Int(1)).build()).min_items(1).max_items(3).unique_items(true).build())
+    .required_field("tup_closed", SchemaType::tuple([SchemaType::string(), SchemaType::integer()]).closed().build())
+    .required_field("tup_open", SchemaType::tuple([SchemaType::object().field_with_default("v", SchemaType::integer(), ConfigValue::Int(5)).build()]).open().build())
+    .required_field("tup_rest", SchemaType::tuple([SchemaType::string()]).rest(SchemaType::integer()).unique_items(true).build())
+    .required_field("map", SchemaType::map(SchemaType::object().field_with_default("d", SchemaType::boolean(), ConfigValue::Bool(true)).build()))
+    .required_field("uni", SchemaType::union([SchemaType::string(), SchemaType::integer()]))
+    .required_field("one", SchemaType::OneOf { variants: vec![SchemaType::integer_range(Some(0), Some(10)), SchemaType::integer_range(Some(5), Some(20))] })
+    .required_field(
+      "all",
+      SchemaType::all_of([
+        SchemaType::object().lenient().field_with_default("from_first", SchemaType::integer(), ConfigValue::Int(7)).build(),
+        SchemaType::object().lenient().required_field("from_first", SchemaType::integer_range(Some(1), Some(10))).build(),
+      ]),
+    )
+    .build();
+
+  let valid = cfg_val!({
+    "b" => true,
+    "i" => 0,
+    "n" => 0.5,
+    "s" => "alpha@example.com",
+    "opt" => null,
+    "arr" => [{ "k" => 1 }, { "k" => 2 }],
+    "tup_closed" => ["hi", 1],
+    "tup_open" => [{}, "extra_kept"],
+    "tup_rest" => ["tag", 1, 2],
+    "map" => { "m1" => {} },
+    "uni" => "ok",
+    "one" => 2,
+    "all" => {}
+  });
+  let dup_after_default = cfg_val!({
+    "b" => true,
+    "i" => 0,
+    "n" => 0.5,
+    "s" => "alpha@example.com",
+    "arr" => [{}, { "k" => 1 }],
+    "tup_closed" => ["hi", 1],
+    "tup_open" => [{}],
+    "tup_rest" => ["tag", 1, 1],
+    "map" => {},
+    "uni" => 3,
+    "one" => 15,
+    "all" => {}
+  });
+  let ambiguous_oneof = cfg_val!({
+    "b" => true,
+    "i" => 0,
+    "n" => 0.5,
+    "s" => "alpha@example.com",
+    "arr" => [{ "k" => 1 }],
+    "tup_closed" => ["hi", 1],
+    "tup_open" => [{}],
+    "tup_rest" => ["tag", 1],
+    "map" => {},
+    "uni" => false,
+    "one" => 7,
+    "all" => {}
+  });
+  assert_compiled_parity(&all_variants, &[valid, dup_after_default, ambiguous_oneof, cfg_val!(42)]);
+
+  // 2. AllOf where variant 1 creates an owned value via default and variant 2 fails with a nested field path.
+  let allof_owned_err = SchemaType::all_of([
+    SchemaType::object().lenient().field_with_default("injected", SchemaType::integer(), ConfigValue::Int(99)).build(),
+    SchemaType::object().lenient().required_field("injected", SchemaType::integer_range(Some(1), Some(10))).build(),
+  ]);
+  assert_compiled_parity(&allof_owned_err, &[cfg_val!({}), cfg_val!({ "injected" => 5 })]);
+
+  // 3. Union & OneOf: empty variants, > MAX_UNION_REASONS truncation, and OneOf with invalid default on one branch.
+  assert_compiled_parity(&SchemaType::Union { variants: vec![] }, &[cfg_val!(1), cfg_val!("x")]);
+  assert_compiled_parity(&SchemaType::OneOf { variants: vec![] }, &[cfg_val!(1), cfg_val!(null)]);
+
+  let many_variants = SchemaType::Union { variants: (0..12).map(|i| SchemaType::one_of([format!("v{i}")])).collect() };
+  assert_compiled_parity(&many_variants, &[cfg_val!("v11"), cfg_val!("nope"), cfg_val!(123)]);
+
+  let oneof_bad_def = SchemaType::OneOf {
+    variants: vec![
+      SchemaType::object().lenient().field_with_default("x", SchemaType::integer_range(Some(1), Some(5)), ConfigValue::Int(999)).build(),
+      SchemaType::object().lenient().field_with_default("y", SchemaType::integer_range(Some(1), Some(5)), ConfigValue::Int(3)).build(),
+    ],
+  };
+  assert_compiled_parity(&oneof_bad_def, &[cfg_val!({}), cfg_val!({ "x" => 2 })]);
+
+  // 4. Depth boundaries: empty array at depth MAX_SCHEMA_DEPTH - 1 succeeds; non-empty fails at $[...][0].
+  let mut arr_127 = SchemaType::boolean();
+  for _ in 0..MAX_SCHEMA_DEPTH {
+    arr_127 = SchemaType::array(arr_127).build();
+  }
+  let mut empty_at_127 = ConfigValue::Array(vec![]);
+  let mut nonempty_at_127 = ConfigValue::Array(vec![ConfigValue::Bool(true)]);
+  for _ in 0..(MAX_SCHEMA_DEPTH - 1) {
+    empty_at_127 = ConfigValue::Array(vec![empty_at_127]);
+    nonempty_at_127 = ConfigValue::Array(vec![nonempty_at_127]);
+  }
+  assert!(arr_127.validate(&empty_at_127).is_ok());
+  assert_compiled_parity(&arr_127, &[empty_at_127, nonempty_at_127]);
+
+  // 5. Deep Optional inside Union near MAX_SCHEMA_DEPTH (exercises Optional unwrapping in collect_union_reasons).
+  let mut deep_opt = SchemaType::boolean();
+  for _ in 0..10 {
+    deep_opt = deep_opt.optional();
+  }
+  let mut nested_union = SchemaType::union([deep_opt, SchemaType::string()]);
+  let mut nested_val = cfg_val!(42);
+  for _ in 0..(MAX_SCHEMA_DEPTH - 6) {
+    nested_union = SchemaType::array(nested_union).build();
+    nested_val = cfg_val!([nested_val]);
+  }
+  assert_compiled_parity(&nested_union, &[nested_val]);
+}

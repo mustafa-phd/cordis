@@ -26,9 +26,13 @@ cargo run --locked -p cordis-cli -- new my-app --yes
 
 # Or scaffold a Rust cordis:plugin@1.0.0 WebAssembly plugin (`wasm-plugin`)
 cargo run --locked -p cordis-cli -- new my-plugin --template wasm-plugin --yes
+
+# Or scaffold a WASI HTTP (`wasi-http`) or WASI Cloud (`wasi-cloud`) plugin
+cargo run --locked -p cordis-cli -- new my-http-plugin --template wasi-http --yes
+cargo run --locked -p cordis-cli -- new my-cloud-plugin --template wasi-cloud --yes
 ```
 
-Omit `my-app` or `--template` to select the project name and template interactively from the offline catalog (`rust-app`, `wasm-plugin`). For polyglot WebAssembly plugins in C, C++, Go, Python, JavaScript, or TypeScript, start from the reference projects under `examples/wasm-plugin-*` and configure explicit `build: [...]` commands in `cordis.yml`.
+Omit `my-app` or `--template` to select the project name and template interactively from the offline catalog (`rust-app`, `wasm-plugin`, `wasi-http`, `wasi-cloud`). For polyglot WebAssembly plugins in C, C++, Go, Python, JavaScript, or TypeScript, start from the reference projects under `examples/wasm-plugin-*` and configure explicit `build: [...]` commands in `cordis.yml`.
 
 ## Running via `cordis.yml`
 
@@ -76,5 +80,5 @@ For full runnable starter projects in this repository, see:
 - [HTTP Server](./essentials/http-server.md): build fiber-scoped HTTP routes with `cordis-server` and `cordis.yml`.
 - [CLI Reference](./essentials/cli.md): full option tables for `cordis-cli` (`run`, `dev`, `build`, `wit`, `keygen`, `sign-wasm`, `verify-wasm`, `doctor`, and more).
 - [Fiber](./advanced/fiber.md): explore fiber lifecycle states, dynamic configuration updates, and graceful shutdown.
-- [WebAssembly Component Model Plugins](./advanced/rust-wasm-plugins.md): author `cordis:plugin@1.0.0` and `wasi:http/proxy@0.2.0` components with `cordis-package-sdk`, binary `postcard`, and ML-DSA-65 signing.
+- [WebAssembly Component Model Plugins](./advanced/rust-wasm-plugins.md): author `cordis:plugin@1.0.0`, `wasi:http/proxy@0.2.0`, and `cordis:wasi-cloud@0.1.0` components with `cordis-package-sdk`, binary `postcard`, and ML-DSA-65 signing.
 - [API Reference](../reference/cordis/index.md): browse the core reference documentation for `Context`, `Fiber`, `Component`, and `Service`.

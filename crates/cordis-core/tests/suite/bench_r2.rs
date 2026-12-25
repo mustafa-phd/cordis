@@ -736,3 +736,240 @@ fn bench_r2_comprehensive() {
     eprintln!("  {name:<30} {ns:10.2} ns/op");
   }
 }
+
+struct BenchWildExactEv;
+impl EventKey for BenchWildExactEv {
+  const NAME: &'static str = "app/click";
+  type Mode = SyncMode;
+  type Payload = u64;
+  type Output = ();
+}
+
+struct BenchWildOnlyEv;
+impl EventKey for BenchWildOnlyEv {
+  const NAME: &'static str = "app/hover";
+  type Mode = SyncMode;
+  type Payload = u64;
+  type Output = ();
+}
+
+#[test]
+#[ignore = "wildcard dispatch and O(1) disposal release benchmark harness"]
+fn bench_wildcard_and_disposal() {
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  const ROUNDS: usize = 5;
+  let mut results: Vec<(&'static str, f64, &'static str)> = Vec::new();
+
+  // 1. Zero-wildcard exact emit
+  {
+    let root = Context::new();
+    let _d = root
+      .on_default::<BenchWildExactEv, _>(|v| {
+        black_box(*v);
+        Ok(())
+      })
+      .unwrap();
+    let ns = median_ns(ROUNDS, 500_000, || {
+      for i in 0..500_000u64 {
+        root.emit::<BenchWildExactEv>(&i).unwrap();
+      }
+    });
+    results.push(("exact_emit_no_wildcard", ns, "ns/op"));
+  }
+
+  // 2. Exact emit with 1 unrelated wildcard
+  {
+    let root = Context::new();
+    let _d = root
+      .on_default::<BenchWildExactEv, _>(|v| {
+        black_box(*v);
+        Ok(())
+      })
+      .unwrap();
+    let _w = root.on_pattern_default("audit/**", |_| Ok(())).unwrap();
+    let ns = median_ns(ROUNDS, 500_000, || {
+      for i in 0..500_000u64 {
+        root.emit::<BenchWildExactEv>(&i).unwrap();
+      }
+    });
+    results.push(("exact_emit_unrelated_wild", ns, "ns/op"));
+  }
+
+  // 3. Exact emit with 1 matching wildcard
+  {
+    let root = Context::new();
+    let _d = root
+      .on_default::<BenchWildExactEv, _>(|v| {
+        black_box(*v);
+        Ok(())
+      })
+      .unwrap();
+    let _w = root
+      .on_pattern_default("app/*", |ev| {
+        black_box(ev.name);
+        Ok(())
+      })
+      .unwrap();
+    let ns = median_ns(ROUNDS, 200_000, || {
+      for i in 0..200_000u64 {
+        root.emit::<BenchWildExactEv>(&i).unwrap();
+      }
+    });
+    results.push(("exact_emit_matching_wild", ns, "ns/op"));
+  }
+
+  // 4. Wildcard-only 1-pattern emit
+  {
+    let root = Context::new();
+    let _w = root
+      .on_pattern_default("app/*", |ev| {
+        black_box(ev.name);
+        Ok(())
+      })
+      .unwrap();
+    let ns = median_ns(ROUNDS, 200_000, || {
+      for i in 0..200_000u64 {
+        root.emit::<BenchWildOnlyEv>(&i).unwrap();
+      }
+    });
+    results.push(("wild_only_1_pattern", ns, "ns/op"));
+  }
+
+  // 5. Wildcard-only 2-pattern emit
+  {
+    let root = Context::new();
+    let _w1 = root
+      .on_pattern_default("app/*", |ev| {
+        black_box(ev.name);
+        Ok(())
+      })
+      .unwrap();
+    let _w2 = root
+      .on_any_default(|ev| {
+        black_box(ev.name);
+        Ok(())
+      })
+      .unwrap();
+    let ns = median_ns(ROUNDS, 200_000, || {
+      for i in 0..200_000u64 {
+        root.emit::<BenchWildOnlyEv>(&i).unwrap();
+      }
+    });
+    results.push(("wild_only_2_patterns", ns, "ns/op"));
+  }
+
+  // 6. Plugin lifecycle latency (100 plugins registering a shared event listener, mount + dispose)
+  {
+    let ns = median_ns(ROUNDS, 1, || {
+      rt.block_on(async {
+        let root = Context::new();
+        let mut fibers = Vec::with_capacity(100);
+        for i in 0..100u32 {
+          let f = root
+            .use_component(
+              Component::new(|ctx| {
+                let _ = ctx.on_default::<BenchWildExactEv, _>(|v| {
+                  black_box(*v);
+                  Ok(())
+                })?;
+                Ok(EffectOutput::None)
+              })
+              .with_name(format!("plug-{i}")),
+            )
+            .unwrap();
+          fibers.push(f);
+        }
+        for f in &fibers {
+          f.await_active().await.unwrap();
+        }
+        for f in fibers {
+          f.dispose().await.unwrap();
+        }
+      });
+    });
+    results.push(("plugin_lifecycle_100_shared", ns / 1_000_000.0, "ms"));
+  }
+
+  // 7. 500-fiber exact listener disposal (after warming snapshot)
+  {
+    let ns = median_ns(ROUNDS, 1, || {
+      let root = Context::new();
+      let mut disps = Vec::with_capacity(500);
+      for _ in 0..500 {
+        disps.push(root.on_default::<BenchWildExactEv, _>(|_| Ok(())).unwrap());
+      }
+      root.emit::<BenchWildExactEv>(&1).unwrap();
+      let t = Instant::now();
+      for d in disps {
+        d.dispose_sync().unwrap();
+      }
+      black_box(t.elapsed());
+    });
+    results.push(("exact_500_setup_and_dispose", ns / 1_000_000.0, "ms"));
+  }
+
+  // 7b. 500-fiber exact disposal only
+  {
+    let mut samples = Vec::with_capacity(ROUNDS);
+    for _ in 0..=ROUNDS {
+      let root = Context::new();
+      let mut disps = Vec::with_capacity(500);
+      for _ in 0..500 {
+        disps.push(root.on_default::<BenchWildExactEv, _>(|_| Ok(())).unwrap());
+      }
+      root.emit::<BenchWildExactEv>(&1).unwrap();
+      let t = Instant::now();
+      for d in disps {
+        d.dispose_sync().unwrap();
+      }
+      samples.push(t.elapsed().as_nanos() as f64 / 1_000_000.0);
+    }
+    samples.remove(0);
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    results.push(("exact_500_dispose_only", samples[ROUNDS / 2], "ms"));
+  }
+
+  // 8. 500-fiber wildcard disposal only
+  {
+    let mut samples = Vec::with_capacity(ROUNDS);
+    for _ in 0..=ROUNDS {
+      let root = Context::new();
+      let mut disps = Vec::with_capacity(500);
+      for i in 0..500 {
+        disps.push(root.on_pattern_default(format!("svc-{i}/*"), |_| Ok(())).unwrap());
+      }
+      root.emit::<BenchWildOnlyEv>(&1).unwrap();
+      let t = Instant::now();
+      for d in disps {
+        d.dispose_sync().unwrap();
+      }
+      samples.push(t.elapsed().as_nanos() as f64 / 1_000_000.0);
+    }
+    samples.remove(0);
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    results.push(("wild_500_dispose_only", samples[ROUNDS / 2], "ms"));
+  }
+
+  // 9. 2,000 distinct wildcard registrations
+  {
+    let mut samples = Vec::with_capacity(ROUNDS);
+    for _ in 0..=ROUNDS {
+      let root = Context::new();
+      let t = Instant::now();
+      let mut disps = Vec::with_capacity(2_000);
+      for i in 0..2_000 {
+        disps.push(root.on_pattern_default(format!("ns-{i}/*"), |_| Ok(())).unwrap());
+      }
+      samples.push(t.elapsed().as_nanos() as f64 / 1_000_000.0);
+      black_box(disps.len());
+    }
+    samples.remove(0);
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    results.push(("wild_2000_distinct_reg", samples[ROUNDS / 2], "ms"));
+  }
+
+  eprintln!("\n=== WILDCARD & DISPOSAL BENCHMARK MEDIANS ===");
+  for (name, val, unit) in &results {
+    eprintln!("  {name:<30} {val:10.3} {unit}");
+  }
+}

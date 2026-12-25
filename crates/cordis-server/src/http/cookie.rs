@@ -51,20 +51,48 @@ pub fn parse_cookie_header_into(header: &str, out: &mut HashMap<String, String>)
     }
   }
 }
-const COOKIE_VAL_LUT: [bool; 256] = {
-  let mut t = [false; 256];
+// 0 = valid cookie-octet, 1 = invalid
+const COOKIE_VAL_INVALID: [u8; 256] = {
+  let mut t = [1u8; 256];
   let mut b = 0usize;
   while b < 256 {
-    t[b] = matches!(b as u8, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E);
+    if matches!(b as u8, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E) {
+      t[b] = 0;
+    }
     b += 1;
   }
   t
 };
 
+// 0 = valid attr byte (0x20..=0x7E excluding ';'), 1 = invalid
+const COOKIE_ATTR_INVALID: [u8; 256] = {
+  let mut t = [1u8; 256];
+  let mut b = 0x20usize;
+  while b <= 0x7E {
+    if b as u8 != b';' {
+      t[b] = 0;
+    }
+    b += 1;
+  }
+  t
+};
+
+#[inline]
+fn all_valid_lut(bytes: &[u8], lut: &[u8; 256]) -> bool {
+  let mut bad = 0u8;
+  let (chunks, rem) = bytes.as_chunks::<4>();
+  for c in chunks {
+    bad |= lut[c[0] as usize] | lut[c[1] as usize] | lut[c[2] as usize] | lut[c[3] as usize];
+  }
+  for &b in rem {
+    bad |= lut[b as usize];
+  }
+  bad == 0
+}
+
 pub fn format_set_cookie(name: &str, value: &str, opt: &CookieOptions) -> Res<String> {
   let inner = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(value);
-  let ok_v = inner.bytes().all(|b| COOKIE_VAL_LUT[b as usize]);
-  if !cordis_http::is_valid_http_token(name) || !ok_v || ((opt.same_site == Some(SameSite::None) || opt.partitioned) && !opt.secure) {
+  if !cordis_http::is_valid_http_token(name) || !all_valid_lut(inner.as_bytes(), &COOKIE_VAL_INVALID) || ((opt.same_site == Some(SameSite::None) || opt.partitioned) && !opt.secure) {
     return Err(crate::ServerError::internal("invalid cookie"));
   }
   let expires = opt.expires.map(|ts| super::format_http_date(ts).ok_or_else(|| crate::ServerError::internal("invalid cookie attribute"))).transpose()?;
@@ -85,14 +113,14 @@ pub fn format_set_cookie(name: &str, value: &str, opt: &CookieOptions) -> Res<St
     out.push_str(exp);
   }
   if let Some(ref v) = opt.domain {
-    if v.is_empty() || !v.bytes().all(|b| (0x20..=0x7E).contains(&b) && b != b';') {
+    if v.is_empty() || !all_valid_lut(v.as_bytes(), &COOKIE_ATTR_INVALID) {
       return Err(crate::ServerError::internal("invalid cookie attribute"));
     }
     out.push_str("; Domain=");
     out.push_str(v);
   }
   if let Some(ref v) = opt.path {
-    if v.is_empty() || !v.bytes().all(|b| (0x20..=0x7E).contains(&b) && b != b';') {
+    if v.is_empty() || !all_valid_lut(v.as_bytes(), &COOKIE_ATTR_INVALID) {
       return Err(crate::ServerError::internal("invalid cookie attribute"));
     }
     out.push_str("; Path=");

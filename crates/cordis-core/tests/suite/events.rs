@@ -5886,3 +5886,343 @@ async fn work_item_8_ambient_event_bus_tracing_session_and_manual_toggle() {
   root.clear_event_trace();
   assert!(root.event_trace_report().is_empty());
 }
+
+#[test]
+fn wildcard_tls_cache_invalidation_priority_order_and_once_semantics() {
+  struct CacheEv;
+  impl EventKey for CacheEv {
+    const NAME: &'static str = "cache/item";
+    type Mode = SyncMode;
+    type Payload = u32;
+    type Output = ();
+  }
+
+  let root = Context::new();
+  let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+  // Start with exact listener + unrelated wildcard; warm TLS Exact slot.
+  let d_exact = root
+    .on::<CacheEv, _>(
+      {
+        let log = Arc::clone(&log);
+        move |_| {
+          log.lock().unwrap().push("exact:0");
+          Ok(())
+        }
+      },
+      EventOptions::priority(0),
+    )
+    .unwrap();
+  let _d_unrel = root.on_pattern_default("audit/**", |_| Ok(())).unwrap();
+
+  for i in 0..8 {
+    root.emit::<CacheEv>(&i).unwrap();
+  }
+  assert_eq!(*log.lock().unwrap(), vec!["exact:0"; 8]);
+  log.lock().unwrap().clear();
+
+  // Add matching wildcards at lower (-5) and higher (+10) priorities; TLS must invalidate immediately.
+  let d_w_hi = root
+    .on_pattern(
+      "cache/*",
+      {
+        let log = Arc::clone(&log);
+        move |_| {
+          log.lock().unwrap().push("wild:+10");
+          Ok(())
+        }
+      },
+      EventOptions::priority(10),
+    )
+    .unwrap();
+  let d_w_lo = root
+    .on_pattern(
+      "**",
+      {
+        let log = Arc::clone(&log);
+        move |_| {
+          log.lock().unwrap().push("wild:-5");
+          Ok(())
+        }
+      },
+      EventOptions::priority(-5),
+    )
+    .unwrap();
+
+  for i in 0..5 {
+    root.emit::<CacheEv>(&i).unwrap();
+  }
+  assert_eq!(*log.lock().unwrap(), ["wild:-5", "exact:0", "wild:+10"].repeat(5));
+  log.lock().unwrap().clear();
+
+  // Add a once wildcard at priority -10; fires once, then subsequent emits exclude it.
+  let _d_once = root
+    .once_pattern(
+      "cache/*",
+      {
+        let log = Arc::clone(&log);
+        move |_| {
+          log.lock().unwrap().push("once:-10");
+          Ok(())
+        }
+      },
+      EventOptions::priority(-10),
+    )
+    .unwrap();
+
+  root.emit::<CacheEv>(&1).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["once:-10", "wild:-5", "exact:0", "wild:+10"]);
+  log.lock().unwrap().clear();
+
+  for i in 0..4 {
+    root.emit::<CacheEv>(&i).unwrap();
+  }
+  assert_eq!(*log.lock().unwrap(), ["wild:-5", "exact:0", "wild:+10"].repeat(4));
+  log.lock().unwrap().clear();
+
+  // Dispose exact listener -> switches cleanly to wildcard-only cached path.
+  d_exact.dispose_sync().unwrap();
+  for i in 0..5 {
+    root.emit::<CacheEv>(&i).unwrap();
+  }
+  assert_eq!(*log.lock().unwrap(), ["wild:-5", "wild:+10"].repeat(5));
+  log.lock().unwrap().clear();
+
+  // Re-add exact listener at priority -2 -> wildcard-only TLS must invalidate immediately.
+  let d_exact2 = root
+    .on::<CacheEv, _>(
+      {
+        let log = Arc::clone(&log);
+        move |_| {
+          log.lock().unwrap().push("exact:-2");
+          Ok(())
+        }
+      },
+      EventOptions::priority(-2),
+    )
+    .unwrap();
+  for i in 0..4 {
+    root.emit::<CacheEv>(&i).unwrap();
+  }
+  assert_eq!(*log.lock().unwrap(), ["wild:-5", "exact:-2", "wild:+10"].repeat(4));
+  log.lock().unwrap().clear();
+
+  // Dispose both matching wildcards -> back to exact-only with unrelated wildcard active.
+  d_w_lo.dispose_sync().unwrap();
+  d_w_hi.dispose_sync().unwrap();
+  for i in 0..4 {
+    root.emit::<CacheEv>(&i).unwrap();
+  }
+  assert_eq!(*log.lock().unwrap(), vec!["exact:-2"; 4]);
+  d_exact2.dispose_sync().unwrap();
+}
+
+#[test]
+fn wildcard_only_cache_capacity_bound_under_many_unique_events() {
+  #[inline(never)]
+  fn fire<E: EventKey<Mode = SyncMode, Payload = u32>>(ctx: &Context) {
+    ctx.emit::<E>(&1).unwrap();
+    ctx.emit::<E>(&2).unwrap();
+  }
+  macro_rules! emit_5 {
+    ($ctx:expr, $p:ident, $($s:ident),+ $(,)?) => {{
+      $(
+        struct $s;
+        impl EventKey for $s {
+          const NAME: &'static str = concat!("dyn/", stringify!($p), "_", stringify!($s));
+          type Mode = SyncMode;
+          type Payload = u32;
+          type Output = ();
+        }
+        fire::<$s>($ctx);
+      )+
+    }};
+  }
+  macro_rules! emit_80 {
+    ($ctx:expr, $($p:ident),+ $(,)?) => {{
+      $(
+        emit_5!($ctx, $p, S0, S1, S2, S3, S4);
+      )+
+    }};
+  }
+
+  let root = Context::new();
+  let hits = Arc::new(AtomicUsize::new(0));
+  let probe = Arc::new(());
+  let weak = Arc::downgrade(&probe);
+  let disp = root
+    .on_pattern_default("dyn/*", {
+      let hits = Arc::clone(&hits);
+      move |_| {
+        let _ = &probe;
+        hits.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  emit_80!(&root, P00, P01, P02, P03, P04, P05, P06, P07, P08, P09, P10, P11, P12, P13, P14, P15);
+  assert_eq!(hits.load(Ordering::Relaxed), 160);
+
+  // Disposing the wildcard must immediately release its closure even without any subsequent emit.
+  disp.dispose_sync().unwrap();
+  assert!(weak.upgrade().is_none(), "wildcard closure must drop immediately after dispose without emit");
+}
+
+#[test]
+fn immediate_closure_drop_on_exact_and_wildcard_disposal_without_emit() {
+  struct DropEv;
+  impl EventKey for DropEv {
+    const NAME: &'static str = "drop/check";
+    type Mode = SyncMode;
+    type Payload = u32;
+    type Output = ();
+  }
+
+  let root = Context::new();
+
+  // Keep a second exact listener alive so the shard remains non-empty after disposal.
+  let _keep_exact = root.on_default::<DropEv, _>(|_| Ok(())).unwrap();
+  let exact_probe = Arc::new(());
+  let exact_weak = Arc::downgrade(&exact_probe);
+  let d_exact = root
+    .on_default::<DropEv, _>(move |_| {
+      let _ = &exact_probe;
+      Ok(())
+    })
+    .unwrap();
+
+  // Keep a second wildcard listener alive so WildcardRegistry remains non-empty after disposal.
+  let _keep_wild = root.on_pattern_default("other/*", |_| Ok(())).unwrap();
+  let wild_probe = Arc::new(());
+  let wild_weak = Arc::downgrade(&wild_probe);
+  let d_wild = root
+    .on_pattern_default("drop/*", move |_| {
+      let _ = &wild_probe;
+      Ok(())
+    })
+    .unwrap();
+
+  // Warm snapshots and TLS cache with multiple emits.
+  for i in 0..8 {
+    root.emit::<DropEv>(&i).unwrap();
+  }
+
+  // Dispose exact listener without calling emit: closure must drop immediately.
+  d_exact.dispose_sync().unwrap();
+  assert!(exact_weak.upgrade().is_none(), "exact listener closure must drop immediately without emit");
+
+  // Dispose wildcard listener without calling emit: closure must drop immediately.
+  d_wild.dispose_sync().unwrap();
+  assert!(wild_weak.upgrade().is_none(), "wildcard listener closure must drop immediately without emit");
+
+  // Batch once removal across exact + wildcard listeners drops closures immediately on emit return.
+  let once_exact_probe = Arc::new(());
+  let once_exact_weak = Arc::downgrade(&once_exact_probe);
+  let _ = root
+    .once_default::<DropEv, _>(move |_| {
+      let _ = &once_exact_probe;
+      Ok(())
+    })
+    .unwrap();
+  let once_wild_probe = Arc::new(());
+  let once_wild_weak = Arc::downgrade(&once_wild_probe);
+  let _ = root
+    .once_pattern_default("drop/*", move |_| {
+      let _ = &once_wild_probe;
+      Ok(())
+    })
+    .unwrap();
+  root.emit::<DropEv>(&99).unwrap();
+  assert!(once_exact_weak.upgrade().is_none(), "once exact closure must drop immediately after firing");
+  assert!(once_wild_weak.upgrade().is_none(), "once wildcard closure must drop immediately after firing");
+}
+
+#[test]
+fn bulk_500_exact_disposal_and_2000_distinct_wildcard_registrations() {
+  struct BulkEv;
+  impl EventKey for BulkEv {
+    const NAME: &'static str = "bulk/shared";
+    type Mode = SyncMode;
+    type Payload = u32;
+    type Output = ();
+  }
+  struct BulkWildFirst;
+  impl EventKey for BulkWildFirst {
+    const NAME: &'static str = "ns-0/hit";
+    type Mode = SyncMode;
+    type Payload = u32;
+    type Output = ();
+  }
+  struct BulkWildLast;
+  impl EventKey for BulkWildLast {
+    const NAME: &'static str = "ns-1999/hit";
+    type Mode = SyncMode;
+    type Payload = u32;
+    type Output = ();
+  }
+
+  let root = Context::new();
+  let hits = Arc::new(AtomicUsize::new(0));
+  let mut disps = Vec::with_capacity(500);
+  let mut weaks = Vec::with_capacity(500);
+  for _ in 0..500 {
+    let probe = Arc::new(());
+    weaks.push(Arc::downgrade(&probe));
+    let h = Arc::clone(&hits);
+    disps.push(
+      root
+        .on_default::<BulkEv, _>(move |_| {
+          let _ = &probe;
+          h.fetch_add(1, Ordering::Relaxed);
+          Ok(())
+        })
+        .unwrap(),
+    );
+  }
+  root.emit::<BulkEv>(&1).unwrap();
+  assert_eq!(hits.load(Ordering::Relaxed), 500);
+
+  // Dispose all 500 without emitting; every closure must drop immediately on disposal.
+  for (d, w) in disps.into_iter().zip(weaks) {
+    d.dispose_sync().unwrap();
+    assert!(w.upgrade().is_none());
+  }
+  hits.store(0, Ordering::Relaxed);
+  root.emit::<BulkEv>(&2).unwrap();
+  assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+  // 2,000 distinct wildcard registrations.
+  let wild_hits = Arc::new(AtomicUsize::new(0));
+  let mut wdisps = Vec::with_capacity(2_000);
+  for i in 0..2_000 {
+    let h = Arc::clone(&wild_hits);
+    wdisps.push(
+      root
+        .on_pattern_default(format!("ns-{i}/*"), move |_| {
+          h.fetch_add(1, Ordering::Relaxed);
+          Ok(())
+        })
+        .unwrap(),
+    );
+  }
+  root.emit::<BulkWildFirst>(&1).unwrap();
+  root.emit::<BulkWildLast>(&1).unwrap();
+  assert_eq!(wild_hits.load(Ordering::Relaxed), 2);
+
+  // Dispose first 1,000 patterns; ns-0/hit stops matching while ns-1999/hit still matches.
+  for d in wdisps.drain(..1_000) {
+    d.dispose_sync().unwrap();
+  }
+  wild_hits.store(0, Ordering::Relaxed);
+  root.emit::<BulkWildFirst>(&2).unwrap();
+  root.emit::<BulkWildLast>(&2).unwrap();
+  assert_eq!(wild_hits.load(Ordering::Relaxed), 1);
+
+  for d in wdisps {
+    d.dispose_sync().unwrap();
+  }
+  wild_hits.store(0, Ordering::Relaxed);
+  root.emit::<BulkWildLast>(&3).unwrap();
+  assert_eq!(wild_hits.load(Ordering::Relaxed), 0);
+}

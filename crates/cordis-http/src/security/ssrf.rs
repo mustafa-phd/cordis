@@ -70,9 +70,29 @@ impl IpClass {
   }
 }
 
-const fn ipv4_pair(hi: u16, lo: u16) -> Ipv4Addr {
-  Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
-}
+const IPV4_FIRST_OCTET: [u8; 256] = {
+  let mut t = [0u8; 256];
+  t[0] = 1; // Unspecified
+  t[10] = 2; // Private
+  t[127] = 3; // Loopback
+  let mut i = 224usize;
+  while i <= 239 {
+    t[i] = 4; // Multicast
+    i += 1;
+  }
+  while i <= 254 {
+    t[i] = 5; // Reserved
+    i += 1;
+  }
+  t[100] = 6; // CGNAT check
+  t[169] = 7; // LinkLocal check
+  t[172] = 8; // Private check
+  t[192] = 9; // Private / Doc / Reserved check
+  t[198] = 10; // Benchmarking / Doc check
+  t[203] = 11; // Doc check
+  t[255] = 12; // Broadcast / Reserved check
+  t
+};
 
 pub const fn normalize_ip(ip: IpAddr) -> IpAddr {
   match ip {
@@ -84,67 +104,211 @@ pub const fn normalize_ip(ip: IpAddr) -> IpAddr {
   }
 }
 
+#[inline]
 pub const fn classify_ipv4(ip: Ipv4Addr) -> IpClass {
-  match ip.octets() {
-    [0, _, _, _] => IpClass::Unspecified,
-    [10, _, _, _] | [172, 16..=31, _, _] | [192, 168, _, _] => IpClass::Private,
-    [100, 64..=127, _, _] => IpClass::CarrierGradeNat,
-    [127, _, _, _] => IpClass::Loopback,
-    [169, 254, _, _] => IpClass::LinkLocal,
-    [192, 0, 2, _] | [198, 51, 100, _] | [203, 0, 113, _] => IpClass::Documentation,
-    [198, 18 | 19, _, _] => IpClass::Benchmarking,
-    [224..=239, _, _, _] => IpClass::Multicast,
-    [255, 255, 255, 255] => IpClass::Broadcast,
-    [192, 0, 0, _] | [240..=255, _, _, _] => IpClass::Reserved,
-    _ => IpClass::Public,
+  let o = ip.octets();
+  match IPV4_FIRST_OCTET[o[0] as usize] {
+    0 => IpClass::Public,
+    1 => IpClass::Unspecified,
+    2 => IpClass::Private,
+    3 => IpClass::Loopback,
+    4 => IpClass::Multicast,
+    5 => IpClass::Reserved,
+    6 => {
+      if (o[1] & 0xC0) == 64 {
+        IpClass::CarrierGradeNat
+      } else {
+        IpClass::Public
+      }
+    }
+    7 => {
+      if o[1] == 254 {
+        IpClass::LinkLocal
+      } else {
+        IpClass::Public
+      }
+    }
+    8 => {
+      if (o[1] & 0xF0) == 16 {
+        IpClass::Private
+      } else {
+        IpClass::Public
+      }
+    }
+    9 => match o[1] {
+      168 => IpClass::Private,
+      0 => match o[2] {
+        0 => IpClass::Reserved,
+        2 => IpClass::Documentation,
+        _ => IpClass::Public,
+      },
+      _ => IpClass::Public,
+    },
+    10 => {
+      if (o[1] & 0xFE) == 18 {
+        IpClass::Benchmarking
+      } else if o[1] == 51 && o[2] == 100 {
+        IpClass::Documentation
+      } else {
+        IpClass::Public
+      }
+    }
+    11 => {
+      if o[1] == 0 && o[2] == 113 {
+        IpClass::Documentation
+      } else {
+        IpClass::Public
+      }
+    }
+    _ => {
+      if o[1] == 255 && o[2] == 255 && o[3] == 255 {
+        IpClass::Broadcast
+      } else {
+        IpClass::Reserved
+      }
+    }
   }
 }
 
-pub const fn classify_ipv6(ip: Ipv6Addr) -> IpClass {
-  if let Some(v4) = ip.to_ipv4_mapped() {
-    return classify_ipv4(v4);
+#[inline]
+const fn classify_embedded_ipv4(v4_bits: u32) -> IpClass {
+  match classify_ipv4(Ipv4Addr::from_bits(v4_bits)) {
+    IpClass::Public => IpClass::Reserved,
+    other => other,
   }
-  let s = ip.segments();
-  match s {
-    [0, 0, 0, 0, 0, 0, 0, 0] => IpClass::Unspecified,
-    [0, 0, 0, 0, 0, 0, 0, 1] => IpClass::Loopback,
-    [0, 0, 0, 0, 0, 0, hi, lo] => classify_ipv4(ipv4_pair(hi, lo)),
-    [0x0100, 0, 0, 0, _, _, _, _] => IpClass::Discard,
-    [0x2001, 0x0db8, _, _, _, _, _, _] => IpClass::Documentation,
-    [0x0064, 0xff9b, 0, 0, 0, 0, hi, lo] | [0x2002, hi, lo, _, _, _, _, _] => match classify_ipv4(ipv4_pair(hi, lo)) {
-      IpClass::Public => IpClass::Reserved,
-      o => o,
-    },
-    [0x2001, 0, _, _, _, _, hi, lo] => match classify_ipv4(ipv4_pair(!hi, !lo)) {
-      IpClass::Public => IpClass::Reserved,
-      o => o,
-    },
-    [0, 0, 0, 0, 0xffff, 0, _, _] => IpClass::Reserved,
-    [0x0064, 0xff9b, 1, _, _, _, _, _] => IpClass::Private,
-    _ if (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfec0 => IpClass::Private,
-    _ if (s[0] & 0xffc0) == 0xfe80 => IpClass::LinkLocal,
-    _ if (s[0] & 0xff00) == 0xff00 => IpClass::Multicast,
+}
+
+#[inline]
+pub const fn classify_ipv6(ip: Ipv6Addr) -> IpClass {
+  let octets = ip.octets();
+  let s0 = u16::from_be_bytes([octets[0], octets[1]]);
+  if s0 >= 0x2003 && s0 < 0xfc00 {
+    return IpClass::Public;
+  }
+  if s0 >= 0xfc00 {
+    if (s0 & 0xff00) == 0xff00 {
+      return IpClass::Multicast;
+    }
+    if (s0 & 0xffc0) == 0xfe80 {
+      return IpClass::LinkLocal;
+    }
+    if (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfec0 {
+      return IpClass::Private;
+    }
+    return IpClass::Public;
+  }
+  let bits = ip.to_bits();
+  match s0 {
+    0 => {
+      let hi64 = (bits >> 64) as u64;
+      if hi64 != 0 {
+        return IpClass::Public;
+      }
+      let lo64 = bits as u64;
+      if lo64 == 0 {
+        return IpClass::Unspecified;
+      }
+      if lo64 == 1 {
+        return IpClass::Loopback;
+      }
+      let mid = (lo64 >> 32) as u32;
+      if mid == 0xffff || mid == 0 {
+        return classify_ipv4(Ipv4Addr::from_bits(lo64 as u32));
+      }
+      if mid == 0xffff_0000 {
+        return IpClass::Reserved;
+      }
+      IpClass::Public
+    }
+    0x0100 => {
+      if (bits >> 64) == 0x0100_0000_0000_0000 {
+        IpClass::Discard
+      } else {
+        IpClass::Public
+      }
+    }
+    0x0064 => {
+      let s1 = ((bits >> 96) & 0xffff) as u16;
+      if s1 == 0xff9b {
+        let s2 = ((bits >> 80) & 0xffff) as u16;
+        if s2 == 0 && ((bits >> 32) & 0xffff_ffff_ffff) == 0 {
+          return classify_embedded_ipv4(bits as u32);
+        }
+        if s2 == 1 {
+          return IpClass::Private;
+        }
+      }
+      IpClass::Public
+    }
+    0x2001 => {
+      let s1 = ((bits >> 96) & 0xffff) as u16;
+      if s1 == 0x0db8 {
+        IpClass::Documentation
+      } else if s1 == 0 {
+        classify_embedded_ipv4(!(bits as u32))
+      } else {
+        IpClass::Public
+      }
+    }
+    0x2002 => classify_embedded_ipv4(((bits >> 80) & 0xffff_ffff) as u32),
     _ => IpClass::Public,
   }
 }
 
 crate::fwd_methods! {
+  #[inline]
   pub const fn classify_ip(ip: IpAddr) -> IpClass { match ip { IpAddr::V4(v4) => classify_ipv4(v4), IpAddr::V6(v6) => classify_ipv6(v6) } }
+  #[inline]
   pub const fn is_private_ip(ip: IpAddr) -> bool { !classify_ip(ip).is_public() }
+  #[inline]
   pub const fn is_loopback_ip(ip: IpAddr) -> bool { normalize_ip(ip).is_loopback() }
+  #[inline]
   pub const fn is_blocked_ip_for_policy(ip: IpAddr, allow_loopback: bool, block_private_ips: bool) -> bool {
-    if is_loopback_ip(ip) {
-      return !allow_loopback;
-    }
-    match classify_ip(ip) {
-      IpClass::Unspecified => true,
-      IpClass::Loopback => !allow_loopback || block_private_ips,
-      IpClass::Public => false,
-      _ => block_private_ips,
+    match ip {
+      IpAddr::V4(v4) => match classify_ipv4(v4) {
+        IpClass::Public => false,
+        IpClass::Loopback => !allow_loopback,
+        IpClass::Unspecified => true,
+        _ => block_private_ips,
+      },
+      IpAddr::V6(v6) => {
+        let octets = v6.octets();
+        let s0 = u16::from_be_bytes([octets[0], octets[1]]);
+        if s0 >= 0x2003 && s0 < 0xfc00 {
+          return false;
+        }
+        if s0 >= 0xfc00 {
+          return match classify_ipv6(v6) {
+            IpClass::Public => false,
+            _ => block_private_ips,
+          };
+        }
+        let bits = v6.to_bits();
+        if bits == 1 {
+          return !allow_loopback;
+        }
+        if (bits >> 32) == 0xffff {
+          return match classify_ipv4(Ipv4Addr::from_bits(bits as u32)) {
+            IpClass::Public => false,
+            IpClass::Loopback => !allow_loopback,
+            IpClass::Unspecified => true,
+            _ => block_private_ips,
+          };
+        }
+        match classify_ipv6(v6) {
+          IpClass::Public => false,
+          IpClass::Unspecified => true,
+          IpClass::Loopback => !allow_loopback || block_private_ips,
+          _ => block_private_ips,
+        }
+      }
     }
   }
+  #[inline]
   pub const fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool { is_blocked_ip_for_policy(ip, allow_loopback, true) }
+  #[inline]
   pub const fn is_private_ipv4(ip: Ipv4Addr) -> bool { !classify_ipv4(ip).is_public() }
+  #[inline]
   pub const fn is_private_ipv6(ip: Ipv6Addr) -> bool { !classify_ipv6(ip).is_public() }
   #[inline]
   pub(crate) fn normalize_hostname_cow(host: &str) -> Cow<'_, str> {
@@ -159,22 +323,41 @@ crate::fwd_methods! {
     if trimmed.bytes().any(|c| c.is_ascii_uppercase()) { Cow::Owned(trimmed.to_ascii_lowercase()) } else { Cow::Borrowed(trimmed) }
   }
   pub fn normalize_hostname(host: &str) -> String { normalize_hostname_cow(host).into_owned() }
+  #[inline]
   pub fn is_blocked_hostname_for_policy(domain: &str, allow_loopback: bool, block_private_ips: bool) -> bool { is_blocked_hostname_norm(&normalize_hostname_cow(domain), allow_loopback, block_private_ips) }
+  #[inline]
   pub fn is_blocked_hostname(domain: &str) -> bool { is_blocked_hostname_for_policy(domain, false, true) }
 }
 
+#[inline]
 pub(super) fn is_blocked_hostname_norm(h: &str, allow_loopback: bool, block_private_ips: bool) -> bool {
   let bytes = h.as_bytes();
-  if bytes.is_empty() {
+  let len = bytes.len();
+  if len == 0 {
     return true;
   }
-  if (bytes[0].is_ascii_digit() || memchr::memchr(b':', bytes).is_some())
-    && let Ok(ip) = h.parse::<IpAddr>()
+  let b0 = bytes[0];
+  if b0.is_ascii_digit() {
+    if let Ok(ip) = h.parse::<Ipv4Addr>() {
+      return is_blocked_ip_for_policy(IpAddr::V4(ip), allow_loopback, block_private_ips);
+    }
+    if len <= 45
+      && memchr::memchr(b':', bytes).is_some()
+      && let Ok(ip) = h.parse::<Ipv6Addr>()
+    {
+      return is_blocked_ip_for_policy(IpAddr::V6(ip), allow_loopback, block_private_ips);
+    }
+  } else if len <= 45
+    && (b0 == b':' || b0.is_ascii_hexdigit())
+    && bytes.get(1).is_some_and(|&b1| b1 == b':' || b1.is_ascii_hexdigit())
+    && memchr::memchr(b':', bytes).is_some()
+    && let Ok(ip) = h.parse::<Ipv6Addr>()
   {
-    return is_blocked_ip_for_policy(ip, allow_loopback, block_private_ips);
+    return is_blocked_ip_for_policy(IpAddr::V6(ip), allow_loopback, block_private_ips);
   }
-  if block_private_ips && (h == "metadata.google.internal" || h.strip_suffix(".internal").is_some_and(|p| !p.is_empty()) || h.strip_suffix(".local").is_some_and(|p| !p.is_empty())) {
-    return true;
+  match bytes[len - 1] {
+    b'l' if block_private_ips => (len > 6 && bytes.ends_with(b".local")) || (len > 9 && bytes.ends_with(b".internal")),
+    b't' if !allow_loopback => bytes == b"localhost" || (len > 10 && bytes.ends_with(b".localhost")),
+    _ => false,
   }
-  !allow_loopback && (h == "localhost" || h.strip_suffix(".localhost").is_some_and(|p| !p.is_empty()))
 }
