@@ -5,18 +5,33 @@ use std::{cell::Cell, cmp::Ordering, fmt, ops::Deref, slice};
 const OBJECT_INDEX_THRESHOLD: usize = 6;
 const MAX_PREALLOC_CAPACITY: usize = 256;
 const EMPTY_SLOT: u32 = u32::MAX;
+const SLOT_IDX_MASK: u32 = 0x00FF_FFFF;
+const SLOT_TAG_MASK: u32 = 0x7F00_0000;
 pub(super) const I64_MIN_F64: f64 = i64::MIN as f64;
 thread_local! { static SERDE_DEPTH: Cell<usize> = const { Cell::new(0) }; }
 
 #[cfg(feature = "std")]
-static HASH_SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+static HASH_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-#[inline]
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn init_hash_seed() -> u64 {
+  use std::hash::{BuildHasher, RandomState};
+  use std::sync::atomic::Ordering::Relaxed;
+  let s = RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15_u64) | 1;
+  match HASH_SEED.compare_exchange(0, s, Relaxed, Relaxed) {
+    Ok(_) => s,
+    Err(existing) => existing,
+  }
+}
+
+#[inline(always)]
 fn hash_seed() -> u64 {
   #[cfg(feature = "std")]
   {
-    use std::hash::{BuildHasher, RandomState};
-    *HASH_SEED.get_or_init(|| RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15_u64))
+    let s = HASH_SEED.load(std::sync::atomic::Ordering::Relaxed);
+    if s != 0 { s } else { init_hash_seed() }
   }
   #[cfg(not(feature = "std"))]
   {
@@ -24,21 +39,61 @@ fn hash_seed() -> u64 {
   }
 }
 
-#[inline]
+#[inline(always)]
+fn wymix(a: u64, b: u64) -> u64 {
+  let r = u128::from(a).wrapping_mul(u128::from(b));
+  (r as u64) ^ ((r >> 64) as u64)
+}
+
+#[inline(always)]
+fn read_u32(b: &[u8]) -> u64 {
+  u64::from(u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+#[inline(always)]
+fn read_u64(b: &[u8]) -> u64 {
+  u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+#[cold]
+#[inline(never)]
+fn hash_str_long(b: &[u8], seed: u64) -> u64 {
+  const P0: u64 = 0xa076_1d64_78bd_642f;
+  const P1: u64 = 0xe703_7ed1_a0b4_28db;
+  let len = b.len();
+  let mut h = seed ^ P0;
+  let (chunks, _) = b[..len - 1].as_chunks::<16>();
+  for chunk in chunks {
+    h = wymix(read_u64(&chunk[..8]) ^ P1, read_u64(&chunk[8..]) ^ h);
+  }
+  wymix(read_u64(&b[len - 16..len - 8]) ^ P1, read_u64(&b[len - 8..]) ^ h ^ (len as u64))
+}
+
+#[inline(always)]
 pub(super) fn hash_str(s: &str) -> u64 {
-  const K: u64 = 0x517c_c1b7_2722_0a95;
-  let bytes = s.as_bytes();
-  let mut h = hash_seed() ^ (bytes.len() as u64).wrapping_mul(K);
-  let (chunks, rem) = bytes.as_chunks::<8>();
-  for &c in chunks {
-    h = (h.rotate_left(5) ^ u64::from_ne_bytes(c)).wrapping_mul(K);
+  const P1: u64 = 0xe703_7ed1_a0b4_28db;
+  const P2: u64 = 0x8ebc_6af0_9c88_c6e3;
+  let b = s.as_bytes();
+  let len = b.len();
+  let seed = hash_seed();
+  if len > 16 {
+    return hash_str_long(b, seed);
   }
-  for &b in rem {
-    h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
-  }
-  h ^= h >> 33;
-  h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-  h ^ (h >> 33)
+  let (a, c) = if len >= 8 {
+    (read_u64(&b[..8]), read_u64(&b[len - 8..]))
+  } else if len >= 4 {
+    (read_u32(&b[..4]), read_u32(&b[len - 4..]))
+  } else if len > 0 {
+    ((u64::from(b[0]) << 16) | (u64::from(b[len >> 1]) << 8) | u64::from(b[len - 1]), 0)
+  } else {
+    (0, 0)
+  };
+  wymix(a ^ P1, c ^ seed ^ P2 ^ (len as u64))
+}
+
+#[inline(always)]
+fn slot_tag(hash: u64) -> u32 {
+  ((hash >> 57) as u32) << 24
 }
 
 #[derive(Debug, Clone)]
@@ -63,8 +118,8 @@ impl SlotTable {
     next_len * 10 > self.slots.len() * 7
   }
   #[inline]
-  pub(super) fn set_slot(&mut self, slot_pos: usize, entry_idx: usize) {
-    self.slots[slot_pos] = entry_idx as u32;
+  pub(super) fn set_slot(&mut self, slot_pos: usize, hash: u64, entry_idx: usize) {
+    self.slots[slot_pos] = slot_tag(hash) | (entry_idx as u32 & SLOT_IDX_MASK);
   }
   #[inline]
   pub(super) fn insert_new_hashed(&mut self, hash: u64, entry_idx: usize) {
@@ -72,34 +127,40 @@ impl SlotTable {
     while self.slots[pos] != EMPTY_SLOT {
       pos = (pos + 1) & self.mask;
     }
-    self.slots[pos] = entry_idx as u32;
+    self.slots[pos] = slot_tag(hash) | (entry_idx as u32 & SLOT_IDX_MASK);
   }
   #[inline]
   pub(super) fn get_hashed(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Option<usize> {
+    let tag = slot_tag(hash);
     let mut pos = (hash as usize) & self.mask;
     loop {
       let slot = self.slots[pos];
       if slot == EMPTY_SLOT {
         return None;
       }
-      let i = slot as usize;
-      if eq(i) {
-        return Some(i);
+      if (slot & SLOT_TAG_MASK) == tag {
+        let i = (slot & SLOT_IDX_MASK) as usize;
+        if eq(i) {
+          return Some(i);
+        }
       }
       pos = (pos + 1) & self.mask;
     }
   }
   #[inline]
   pub(super) fn lookup_or_empty(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Result<usize, usize> {
+    let tag = slot_tag(hash);
     let mut pos = (hash as usize) & self.mask;
     loop {
       let slot = self.slots[pos];
       if slot == EMPTY_SLOT {
         return Err(pos);
       }
-      let i = slot as usize;
-      if eq(i) {
-        return Ok(i);
+      if (slot & SLOT_TAG_MASK) == tag {
+        let i = (slot & SLOT_IDX_MASK) as usize;
+        if eq(i) {
+          return Ok(i);
+        }
       }
       pos = (pos + 1) & self.mask;
     }
@@ -111,7 +172,7 @@ impl SlotTable {
       if slot == EMPTY_SLOT {
         return;
       }
-      if slot as usize == removed_idx {
+      if (slot & SLOT_IDX_MASK) as usize == removed_idx {
         break;
       }
       pos = (pos + 1) & self.mask;
@@ -124,7 +185,7 @@ impl SlotTable {
         self.slots[hole] = EMPTY_SLOT;
         return;
       }
-      let ideal = (hash_at(slot as usize) as usize) & self.mask;
+      let ideal = (hash_at((slot & SLOT_IDX_MASK) as usize) as usize) & self.mask;
       let dist_cur = cur.wrapping_sub(ideal) & self.mask;
       let dist_hole = cur.wrapping_sub(hole) & self.mask;
       if dist_cur >= dist_hole {
@@ -141,8 +202,8 @@ impl SlotTable {
       if slot == EMPTY_SLOT {
         return;
       }
-      if slot as usize == old_idx {
-        self.slots[pos] = new_idx as u32;
+      if (slot & SLOT_IDX_MASK) as usize == old_idx {
+        self.slots[pos] = (slot & SLOT_TAG_MASK) | (new_idx as u32 & SLOT_IDX_MASK);
         return;
       }
       pos = (pos + 1) & self.mask;
@@ -233,7 +294,23 @@ impl ConfigObject {
   }
   #[inline]
   pub fn get(&self, key: &str) -> Option<&ConfigValue> {
-    self.pos(key).map(|i| &self.entries[i].1)
+    match &self.index {
+      None => {
+        let kb = key.as_bytes();
+        for (k, v) in &self.entries {
+          if k.as_bytes() == kb {
+            return Some(v);
+          }
+        }
+        None
+      }
+      Some(m) => self.get_indexed(m, key),
+    }
+  }
+  #[inline]
+  fn get_indexed(&self, m: &SlotTable, key: &str) -> Option<&ConfigValue> {
+    let kb = key.as_bytes();
+    m.get_hashed(hash_str(key), |i| self.entries[i].0.as_bytes() == kb).map(|i| &self.entries[i].1)
   }
   #[inline]
   pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> {
@@ -248,14 +325,36 @@ impl ConfigObject {
     Self { entries, index }
   }
   pub fn from_entries(entries: Vec<(String, ConfigValue)>) -> Self {
-    let mut m = Self::with_capacity(entries.len());
+    if entries.len() <= OBJECT_INDEX_THRESHOLD {
+      let mut out: Vec<(String, ConfigValue)> = Vec::with_capacity(entries.len());
+      for (k, v) in entries {
+        if let Some(pos) = out.iter().position(|(ek, _)| ek == &k) {
+          out[pos].1 = v;
+        } else {
+          out.push((k, v));
+        }
+      }
+      return Self { entries: out, index: None };
+    }
+    let mut table = SlotTable::with_capacity(entries.len());
+    let mut out: Vec<(String, ConfigValue)> = Vec::with_capacity(entries.len());
     for (k, v) in entries {
-      m.insert(k, v);
+      let h = hash_str(&k);
+      match table.lookup_or_empty(h, |i| out[i].0 == k) {
+        Ok(pos) => out[pos].1 = v,
+        Err(slot_pos) => {
+          table.set_slot(slot_pos, h, out.len());
+          out.push((k, v));
+        }
+      }
     }
-    if m.entries.len() <= OBJECT_INDEX_THRESHOLD {
-      m.index = None;
-    }
-    m
+    let index = (out.len() > OBJECT_INDEX_THRESHOLD).then_some(table);
+    Self { entries: out, index }
+  }
+  #[cold]
+  #[inline(never)]
+  fn rebuild_index(entries: &[(String, ConfigValue)]) -> SlotTable {
+    SlotTable::build(entries.len(), |i| hash_str(&entries[i].0))
   }
   pub fn insert(&mut self, key: impl Into<String>, value: ConfigValue) {
     let key = key.into();
@@ -270,9 +369,9 @@ impl ConfigObject {
           let idx = self.entries.len();
           self.entries.push((key, value));
           if m.needs_grow(self.entries.len()) {
-            *m = SlotTable::build(self.entries.len(), |i| hash_str(&self.entries[i].0));
+            *m = Self::rebuild_index(&self.entries);
           } else {
-            m.set_slot(slot_pos, idx);
+            m.set_slot(slot_pos, h, idx);
           }
           return;
         }
@@ -284,7 +383,7 @@ impl ConfigObject {
     }
     self.entries.push((key, value));
     if self.entries.len() > OBJECT_INDEX_THRESHOLD {
-      self.index = Some(SlotTable::build(self.entries.len(), |i| hash_str(&self.entries[i].0)));
+      self.index = Some(Self::rebuild_index(&self.entries));
     }
   }
   pub fn remove(&mut self, key: &str) -> Option<ConfigValue> {
@@ -341,13 +440,7 @@ impl PartialEq for ConfigObject {
       return false;
     }
     let mut st = Vec::new();
-    for (k, v) in &self.entries {
-      let Some(ov) = other.get(k) else { return false };
-      if !eq_step(v, ov, &mut st) {
-        return false;
-      }
-    }
-    st.is_empty() || eq_stack(st)
+    eq_objects(self, other, &mut st) && (st.is_empty() || eq_stack(st))
   }
 }
 
@@ -456,6 +549,21 @@ pub fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
     }
   }
 }
+#[inline]
+fn eq_objects<'a>(x: &'a ConfigObject, y: &'a ConfigObject, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
+  for (i, (k, v)) in x.entries.iter().enumerate() {
+    let ov = if y.entries[i].0 == *k {
+      &y.entries[i].1
+    } else {
+      let Some(ov) = y.get(k) else { return false };
+      ov
+    };
+    if !eq_step(v, ov, st) {
+      return false;
+    }
+  }
+  true
+}
 pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool {
   if let Some(res) = eq_flat(a, b) {
     return res;
@@ -463,7 +571,7 @@ pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool {
   let mut st = Vec::new();
   let ok = match (a, b) {
     (ConfigValue::Array(x), ConfigValue::Array(y)) => x.iter().zip(y).all(|(a, b)| eq_step(a, b, &mut st)),
-    (ConfigValue::Object(x), ConfigValue::Object(y)) => x.entries.iter().all(|(k, v)| y.get(k).is_some_and(|ov| eq_step(v, ov, &mut st))),
+    (ConfigValue::Object(x), ConfigValue::Object(y)) => eq_objects(x, y, &mut st),
     _ => false,
   };
   ok && (st.is_empty() || eq_stack(st))
@@ -478,7 +586,7 @@ fn eq_stack<'a>(mut st: Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
   while let Some((a, b)) = st.pop() {
     let ok = match (a, b) {
       (ConfigValue::Array(x), ConfigValue::Array(y)) => x.iter().zip(y).all(|(a, b)| eq_step(a, b, &mut st)),
-      (ConfigValue::Object(x), ConfigValue::Object(y)) => x.entries.iter().all(|(k, v)| y.get(k).is_some_and(|ov| eq_step(v, ov, &mut st))),
+      (ConfigValue::Object(x), ConfigValue::Object(y)) => eq_objects(x, y, &mut st),
       _ => false,
     };
     if !ok {

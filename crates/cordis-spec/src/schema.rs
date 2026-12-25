@@ -1,9 +1,9 @@
 pub use crate::eval::SchemaError;
-use crate::value::{ConfigObject, ConfigValue, I64_MIN_F64, de_guarded, de_guarded_seq, ser_guarded};
+use crate::value::{ConfigObject, ConfigValue, I64_MIN_F64, SlotTable, de_guarded, de_guarded_seq, hash_str, ser_guarded};
 use serde::{Deserialize, Serialize};
 use std::{
   borrow::Cow,
-  collections::{BTreeMap, HashMap, HashSet},
+  collections::{BTreeMap, HashSet},
   fmt::Write as _,
 };
 
@@ -264,6 +264,17 @@ impl SchemaType {
     self.write_json_schema(0, &mut e);
     ConfigValue::Object(ConfigObject::from_unique_entries(e))
   }
+  fn json_schema_entry_cap(&self) -> usize {
+    match self {
+      Self::Boolean | Self::Union { .. } | Self::OneOf { .. } | Self::Optional { .. } => 1,
+      Self::Map { .. } | Self::Array { max_items: None, .. } => 2,
+      Self::Array { max_items: Some(_), .. } => 3,
+      Self::Number { min, max, .. } => 1 + usize::from(min.is_some()) + usize::from(max.is_some()),
+      Self::Integer { min, max } => 1 + usize::from(min.is_some()) + usize::from(max.is_some()),
+      Self::String { min_len, max_len, one_of } => 1 + usize::from(min_len.is_some()) + usize::from(max_len.is_some()) + usize::from(one_of.is_some()),
+      Self::Object { fields, strict } => 2 + usize::from(fields.values().any(|f| f.required)) + usize::from(*strict),
+    }
+  }
   fn write_json_schema(&self, depth: usize, out: &mut Vec<(String, ConfigValue)>) {
     use ConfigValue as V;
     if depth >= MAX_SCHEMA_DEPTH {
@@ -271,7 +282,7 @@ impl SchemaType {
     }
     let (int_len, obj) = (|n: usize| V::Int(i64::try_from(n).unwrap_or(i64::MAX)), |e| V::Object(ConfigObject::from_unique_entries(e)));
     let node = |s: &Self| {
-      let mut e = Vec::with_capacity(4);
+      let mut e = Vec::with_capacity(s.json_schema_entry_cap());
       s.write_json_schema(depth + 1, &mut e);
       obj(e)
     };
@@ -302,9 +313,11 @@ impl SchemaType {
         push_opt(out, "maxItems", max_items.map(int_len));
       }
       Self::Object { fields, strict } => {
-        let (mut props, mut req) = (Vec::with_capacity(fields.len()), Vec::new());
+        let req_count = fields.values().filter(|f| f.required).count();
+        let (mut props, mut req) = (Vec::with_capacity(fields.len()), Vec::with_capacity(req_count));
         for (name, field) in fields {
-          let mut prop = Vec::with_capacity(6);
+          let cap = field.schema.json_schema_entry_cap() + usize::from(field.description.is_some()) + usize::from(field.default.is_some());
+          let mut prop = Vec::with_capacity(cap);
           field.schema.write_json_schema(depth + 1, &mut prop);
           push_opt(&mut prop, "description", field.description.clone().map(V::String));
           push_opt(&mut prop, "default", field.default.clone());
@@ -327,61 +340,88 @@ impl SchemaType {
     let Some(root) = value.as_object_ref() else {
       return Err(SchemaError { path: "$".into(), message: format!("expected schema object, got {}", value.kind()) });
     };
-    let mut ctx = ImportCtx { root, active_refs: vec!["#"], segs: Vec::with_capacity(16), nodes: 0, max_depth: 0, ref_cache: HashMap::new() };
-    ctx.parse_object_node(root, 0)
+    let mut ctx = ImportCtx { root, active_refs: Vec::new(), segs: Vec::new(), nodes: 0, max_depth: 0, ref_cache: RefCache::default() };
+    ctx.parse_object_node(root, 0).map(|(s, _, _)| s)
   }
 }
 
-const KW_REF: u16 = 1 << 0;
-const KW_ANY_OF: u16 = 1 << 1;
-const KW_ONE_OF: u16 = 1 << 2;
-const KW_TYPE: u16 = 1 << 3;
-const KW_CONST: u16 = 1 << 4;
-const KW_ENUM: u16 = 1 << 5;
-const KW_MINIMUM: u16 = 1 << 6;
-const KW_MAXIMUM: u16 = 1 << 7;
-const KW_MIN_LEN: u16 = 1 << 8;
-const KW_MAX_LEN: u16 = 1 << 9;
-const KW_ITEMS: u16 = 1 << 10;
-const KW_MAX_ITEMS: u16 = 1 << 11;
-const KW_PROPERTIES: u16 = 1 << 12;
-const KW_REQUIRED: u16 = 1 << 13;
-const KW_ADDL_PROPS: u16 = 1 << 14;
+const ID_REF: usize = 0;
+const ID_ANY_OF: usize = 1;
+const ID_ONE_OF: usize = 2;
+const ID_TYPE: usize = 3;
+const ID_CONST: usize = 4;
+const ID_ENUM: usize = 5;
+const ID_MINIMUM: usize = 6;
+const ID_MAXIMUM: usize = 7;
+const ID_MIN_LEN: usize = 8;
+const ID_MAX_LEN: usize = 9;
+const ID_ITEMS: usize = 10;
+const ID_MAX_ITEMS: usize = 11;
+const ID_PROPERTIES: usize = 12;
+const ID_REQUIRED: usize = 13;
+const ID_ADDL_PROPS: usize = 14;
+const ID_DESCRIPTION: usize = 15;
+const ID_DEFAULT: usize = 16;
 
-/// Standard non-validating JSON Schema metadata/annotation keywords allowed on any schema object.
-fn is_metadata_keyword(k: &str) -> bool {
-  matches!(k, "title" | "description" | "default" | "$schema" | "$id" | "$defs" | "definitions" | "examples" | "$comment" | "deprecated" | "readOnly" | "writeOnly")
+const KW_REF: u16 = 1 << ID_REF;
+const KW_ANY_OF: u16 = 1 << ID_ANY_OF;
+const KW_ONE_OF: u16 = 1 << ID_ONE_OF;
+const KW_TYPE: u16 = 1 << ID_TYPE;
+const KW_CONST: u16 = 1 << ID_CONST;
+const KW_ENUM: u16 = 1 << ID_ENUM;
+const KW_MINIMUM: u16 = 1 << ID_MINIMUM;
+const KW_MAXIMUM: u16 = 1 << ID_MAXIMUM;
+const KW_MIN_LEN: u16 = 1 << ID_MIN_LEN;
+const KW_MAX_LEN: u16 = 1 << ID_MAX_LEN;
+const KW_ITEMS: u16 = 1 << ID_ITEMS;
+const KW_MAX_ITEMS: u16 = 1 << ID_MAX_ITEMS;
+const KW_PROPERTIES: u16 = 1 << ID_PROPERTIES;
+const KW_REQUIRED: u16 = 1 << ID_REQUIRED;
+const KW_ADDL_PROPS: u16 = 1 << ID_ADDL_PROPS;
+
+enum KwKind {
+  Valid(usize),
+  Meta(Option<usize>),
+  Unknown,
 }
-fn keyword_bit(k: &str) -> u16 {
+
+#[inline]
+fn classify_keyword(k: &str) -> KwKind {
   match k {
-    "$ref" => KW_REF,
-    "anyOf" => KW_ANY_OF,
-    "oneOf" => KW_ONE_OF,
-    "type" => KW_TYPE,
-    "const" => KW_CONST,
-    "enum" => KW_ENUM,
-    "minimum" => KW_MINIMUM,
-    "maximum" => KW_MAXIMUM,
-    "minLength" => KW_MIN_LEN,
-    "maxLength" => KW_MAX_LEN,
-    "items" => KW_ITEMS,
-    "maxItems" => KW_MAX_ITEMS,
-    "properties" => KW_PROPERTIES,
-    "required" => KW_REQUIRED,
-    "additionalProperties" => KW_ADDL_PROPS,
-    _ => 0,
+    "$ref" => KwKind::Valid(ID_REF),
+    "anyOf" => KwKind::Valid(ID_ANY_OF),
+    "oneOf" => KwKind::Valid(ID_ONE_OF),
+    "type" => KwKind::Valid(ID_TYPE),
+    "const" => KwKind::Valid(ID_CONST),
+    "enum" => KwKind::Valid(ID_ENUM),
+    "minimum" => KwKind::Valid(ID_MINIMUM),
+    "maximum" => KwKind::Valid(ID_MAXIMUM),
+    "minLength" => KwKind::Valid(ID_MIN_LEN),
+    "maxLength" => KwKind::Valid(ID_MAX_LEN),
+    "items" => KwKind::Valid(ID_ITEMS),
+    "maxItems" => KwKind::Valid(ID_MAX_ITEMS),
+    "properties" => KwKind::Valid(ID_PROPERTIES),
+    "required" => KwKind::Valid(ID_REQUIRED),
+    "additionalProperties" => KwKind::Valid(ID_ADDL_PROPS),
+    "description" => KwKind::Meta(Some(ID_DESCRIPTION)),
+    "default" => KwKind::Meta(Some(ID_DEFAULT)),
+    "title" | "$schema" | "$id" | "$defs" | "definitions" | "examples" | "$comment" | "deprecated" | "readOnly" | "writeOnly" => KwKind::Meta(None),
+    _ => KwKind::Unknown,
   }
 }
-fn is_map_object(obj: &ConfigObject) -> bool {
-  !obj.contains_key("properties") && matches!(obj.get("additionalProperties"), Some(ConfigValue::Object(_)))
+
+#[inline]
+fn is_map_object(seen: u16, vals: &[Option<&ConfigValue>; 17]) -> bool {
+  (seen & KW_PROPERTIES) == 0 && matches!(vals[ID_ADDL_PROPS], Some(ConfigValue::Object(_)))
 }
-fn allowed_keywords_for_type(ty: &str, obj: &ConfigObject) -> Option<u16> {
+#[inline]
+fn allowed_keywords_for_type(ty: &str, seen: u16, vals: &[Option<&ConfigValue>; 17]) -> Option<u16> {
   match ty {
     "boolean" => Some(KW_TYPE),
     "number" | "integer" => Some(KW_TYPE | KW_MINIMUM | KW_MAXIMUM),
     "string" => Some(KW_TYPE | KW_MIN_LEN | KW_MAX_LEN | KW_CONST | KW_ENUM),
     "array" => Some(KW_TYPE | KW_ITEMS | KW_MAX_ITEMS),
-    "object" if is_map_object(obj) => Some(KW_TYPE | KW_ADDL_PROPS),
+    "object" if is_map_object(seen, vals) => Some(KW_TYPE | KW_ADDL_PROPS),
     "object" => Some(KW_TYPE | KW_PROPERTIES | KW_REQUIRED | KW_ADDL_PROPS),
     _ => None,
   }
@@ -398,13 +438,40 @@ struct CachedRef<'a> {
   rel_depth: usize,
   target: &'a ConfigValue,
 }
+#[derive(Default)]
+struct RefCache<'a> {
+  entries: Vec<(&'a str, CachedRef<'a>)>,
+  table: Option<SlotTable>,
+}
+impl<'a> RefCache<'a> {
+  #[inline]
+  fn get(&self, key: &str) -> Option<&CachedRef<'a>> {
+    match &self.table {
+      None => self.entries.iter().find_map(|(k, v)| (*k == key).then_some(v)),
+      Some(t) => t.get_hashed(hash_str(key), |i| self.entries[i].0 == key).map(|i| &self.entries[i].1),
+    }
+  }
+  fn insert(&mut self, key: &'a str, val: CachedRef<'a>) {
+    let idx = self.entries.len();
+    self.entries.push((key, val));
+    if let Some(t) = &mut self.table {
+      if t.needs_grow(self.entries.len()) {
+        *t = SlotTable::build(self.entries.len(), |i| hash_str(self.entries[i].0));
+      } else {
+        t.insert_new_hashed(hash_str(key), idx);
+      }
+    } else if self.entries.len() > 8 {
+      self.table = Some(SlotTable::build(self.entries.len(), |i| hash_str(self.entries[i].0)));
+    }
+  }
+}
 struct ImportCtx<'a> {
   root: &'a ConfigObject,
   active_refs: Vec<&'a str>,
   segs: Vec<ImportSeg<'a>>,
   nodes: usize,
   max_depth: usize,
-  ref_cache: HashMap<&'a str, CachedRef<'a>>,
+  ref_cache: RefCache<'a>,
 }
 impl<'a> ImportCtx<'a> {
   fn path(&self) -> String {
@@ -444,21 +511,22 @@ impl<'a> ImportCtx<'a> {
     let Some(obj) = value.as_object_ref() else {
       return Err(self.err(format!("expected schema object, got {}", value.kind())));
     };
-    self.parse_object_node(obj, depth)
+    self.parse_object_node(obj, depth).map(|(s, _, _)| s)
   }
   fn reject_disallowed_keywords(&mut self, obj: &'a ConfigObject, seen: u16, allowed: u16, context: &str) -> Result<(), SchemaError> {
     if seen & !allowed == 0 {
       return Ok(());
     }
     for (k, _) in obj.as_slice() {
-      let bit = keyword_bit(k);
-      if bit != 0 && (bit & !allowed) != 0 {
+      if let KwKind::Valid(id) = classify_keyword(k)
+        && ((1u16 << id) & !allowed) != 0
+      {
         return Err(self.err_at(ImportSeg::Field(k), format!("unsupported \"{k}\" keyword on {context}")));
       }
     }
     Ok(())
   }
-  fn parse_object_node(&mut self, obj: &'a ConfigObject, depth: usize) -> Result<SchemaType, SchemaError> {
+  fn parse_object_node(&mut self, obj: &'a ConfigObject, depth: usize) -> Result<(SchemaType, Option<&'a ConfigValue>, Option<&'a ConfigValue>), SchemaError> {
     if depth >= MAX_SCHEMA_DEPTH {
       return Err(self.err(format!("schema nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})")));
     }
@@ -467,50 +535,43 @@ impl<'a> ImportCtx<'a> {
     }
     self.nodes += 1;
     self.max_depth = self.max_depth.max(depth);
-    let (mut ref_val, mut any_of, mut one_of, mut type_val) = (None, None, None, None);
+    let mut vals: [Option<&'a ConfigValue>; 17] = [None; 17];
     let mut seen: u16 = 0;
     for (k, v) in obj.as_slice() {
-      let bit = keyword_bit(k);
-      if bit != 0 {
-        seen |= bit;
-        match bit {
-          KW_REF => ref_val = Some(v),
-          KW_ANY_OF => any_of = Some(v),
-          KW_ONE_OF => one_of = Some(v),
-          KW_TYPE => type_val = Some(v),
-          _ => {}
+      match classify_keyword(k) {
+        KwKind::Valid(id) => {
+          seen |= 1u16 << id;
+          vals[id] = Some(v);
         }
-      } else if !is_metadata_keyword(k) {
-        return Err(self.err_at(ImportSeg::Field(k), format!("unsupported JSON Schema keyword \"{k}\"")));
+        KwKind::Meta(Some(id)) => vals[id] = Some(v),
+        KwKind::Meta(None) => {}
+        KwKind::Unknown => return Err(self.err_at(ImportSeg::Field(k), format!("unsupported JSON Schema keyword \"{k}\""))),
       }
     }
-    if let Some(ref_val) = ref_val {
+    let (desc, def) = (vals[ID_DESCRIPTION], vals[ID_DEFAULT]);
+    let schema = if let Some(ref_val) = vals[ID_REF] {
       self.reject_disallowed_keywords(obj, seen, KW_REF, "$ref schema")?;
-      return self.resolve_ref(ref_val, depth);
-    }
-    if let Some(any_of) = any_of {
+      self.resolve_ref(ref_val, depth)?
+    } else if let Some(any_of) = vals[ID_ANY_OF] {
       self.reject_disallowed_keywords(obj, seen, KW_ANY_OF, "anyOf schema")?;
-      return self.with_seg(ImportSeg::Field("anyOf"), |c| c.parse_union_keyword(any_of, false, depth));
-    }
-    if let Some(one_of) = one_of {
+      self.with_seg(ImportSeg::Field("anyOf"), |c| c.parse_union_keyword(any_of, false, depth))?
+    } else if let Some(one_of) = vals[ID_ONE_OF] {
       self.reject_disallowed_keywords(obj, seen, KW_ONE_OF, "oneOf schema")?;
-      return self.with_seg(ImportSeg::Field("oneOf"), |c| c.parse_union_keyword(one_of, true, depth));
-    }
-    if let Some(type_val) = type_val {
-      return self.parse_typed(obj, type_val, seen, depth);
-    }
-    if (seen & (KW_CONST | KW_ENUM)) != 0 {
+      self.with_seg(ImportSeg::Field("oneOf"), |c| c.parse_union_keyword(one_of, true, depth))?
+    } else if let Some(type_val) = vals[ID_TYPE] {
+      self.parse_typed(obj, type_val, seen, &vals, depth)?
+    } else if (seen & (KW_CONST | KW_ENUM)) != 0 {
       self.reject_disallowed_keywords(obj, seen, KW_MIN_LEN | KW_MAX_LEN | KW_CONST | KW_ENUM, "string schema")?;
-      return self.parse_string(obj);
-    }
-    if (seen & (KW_PROPERTIES | KW_ADDL_PROPS)) != 0 {
-      return self.parse_object(obj, seen, depth);
-    }
-    if (seen & KW_ITEMS) != 0 {
+      self.parse_string(&vals)?
+    } else if (seen & (KW_PROPERTIES | KW_ADDL_PROPS)) != 0 {
+      self.parse_object(obj, seen, &vals, depth)?
+    } else if (seen & KW_ITEMS) != 0 {
       self.reject_disallowed_keywords(obj, seen, KW_ITEMS | KW_MAX_ITEMS, "array schema")?;
-      return self.parse_array(obj, depth);
-    }
-    Err(self.err("schema object must specify \"type\", \"$ref\", \"anyOf\", \"oneOf\", \"const\", or \"enum\""))
+      self.parse_array(&vals, depth)?
+    } else {
+      return Err(self.err("schema object must specify \"type\", \"$ref\", \"anyOf\", \"oneOf\", \"const\", or \"enum\""));
+    };
+    Ok((schema, desc, def))
   }
   fn resolve_ref(&mut self, ref_val: &'a ConfigValue, depth: usize) -> Result<SchemaType, SchemaError> {
     let Some(ptr) = ref_val.as_str() else {
@@ -585,7 +646,7 @@ impl<'a> ImportCtx<'a> {
       match k.as_str() {
         "type" if v.as_str() == Some("null") => has_null_type = true,
         "const" if v.is_null() => has_null_const = true,
-        k if is_metadata_keyword(k) => {}
+        k if matches!(classify_keyword(k), KwKind::Meta(_)) => {}
         _ => {
           bad_key.get_or_insert(k.as_str());
         }
@@ -630,9 +691,9 @@ impl<'a> ImportCtx<'a> {
     let union = if exclusive { SchemaType::OneOf { variants: non_null } } else { SchemaType::Union { variants: non_null } };
     Ok(if null_count > 0 { SchemaType::Optional { inner: Box::new(union) } } else { union })
   }
-  fn parse_typed(&mut self, obj: &'a ConfigObject, type_val: &'a ConfigValue, seen: u16, depth: usize) -> Result<SchemaType, SchemaError> {
+  fn parse_typed(&mut self, obj: &'a ConfigObject, type_val: &'a ConfigValue, seen: u16, vals: &[Option<&'a ConfigValue>; 17], depth: usize) -> Result<SchemaType, SchemaError> {
     match type_val {
-      ConfigValue::String(t) => self.parse_single_type(obj, t, seen, true, depth),
+      ConfigValue::String(t) => self.parse_single_type(obj, t, seen, vals, true, depth),
       ConfigValue::Array(arr) => {
         if arr.is_empty() {
           return Err(self.err_at(ImportSeg::Field("type"), "\"type\" array must not be empty"));
@@ -653,11 +714,11 @@ impl<'a> ImportCtx<'a> {
           return Err(self.err_at(ImportSeg::Field("type"), "standalone \"null\" type is not supported"));
         }
         let inner = if non_null.len() == 1 {
-          self.parse_single_type(obj, non_null[0], seen, true, depth)?
+          self.parse_single_type(obj, non_null[0], seen, vals, true, depth)?
         } else {
           let mut allowed: u16 = KW_TYPE;
           for &t in &non_null {
-            let Some(bits) = allowed_keywords_for_type(t, obj) else {
+            let Some(bits) = allowed_keywords_for_type(t, seen, vals) else {
               return Err(self.err_at(ImportSeg::Field("type"), format!("unsupported schema type \"{t}\"")));
             };
             allowed |= bits & !(KW_CONST | KW_ENUM);
@@ -665,7 +726,7 @@ impl<'a> ImportCtx<'a> {
           self.reject_disallowed_keywords(obj, seen, allowed, "multi-type schema")?;
           let mut variants = Vec::with_capacity(non_null.len());
           for t in non_null {
-            variants.push(self.parse_single_type(obj, t, seen, false, depth)?);
+            variants.push(self.parse_single_type(obj, t, seen, vals, false, depth)?);
           }
           SchemaType::Union { variants }
         };
@@ -674,25 +735,25 @@ impl<'a> ImportCtx<'a> {
       _ => Err(self.err_at(ImportSeg::Field("type"), format!("\"type\" must be a string or array of strings, got {}", type_val.kind()))),
     }
   }
-  fn parse_single_type(&mut self, obj: &'a ConfigObject, ty: &str, seen: u16, check_keywords: bool, depth: usize) -> Result<SchemaType, SchemaError> {
-    if check_keywords && let Some(allowed) = allowed_keywords_for_type(ty, obj) {
-      let ctx = if ty == "object" && is_map_object(obj) { "map schema" } else { ty };
+  fn parse_single_type(&mut self, obj: &'a ConfigObject, ty: &str, seen: u16, vals: &[Option<&'a ConfigValue>; 17], check_keywords: bool, depth: usize) -> Result<SchemaType, SchemaError> {
+    if check_keywords && let Some(allowed) = allowed_keywords_for_type(ty, seen, vals) {
+      let ctx = if ty == "object" && is_map_object(seen, vals) { "map schema" } else { ty };
       self.reject_disallowed_keywords(obj, seen, allowed, ctx)?;
     }
     match ty {
       "boolean" => Ok(SchemaType::Boolean),
-      "number" => self.parse_number(obj),
-      "integer" => self.parse_integer(obj),
-      "string" => self.parse_string(obj),
-      "array" => self.parse_array(obj, depth),
-      "object" => self.parse_object(obj, seen, depth),
+      "number" => self.parse_number(vals),
+      "integer" => self.parse_integer(vals),
+      "string" => self.parse_string(vals),
+      "array" => self.parse_array(vals, depth),
+      "object" => self.parse_object(obj, seen, vals, depth),
       "null" => Err(self.err_at(ImportSeg::Field("type"), "standalone \"null\" type is not supported")),
       other => Err(self.err_at(ImportSeg::Field("type"), format!("unsupported schema type \"{other}\""))),
     }
   }
-  fn parse_number(&mut self, obj: &'a ConfigObject) -> Result<SchemaType, SchemaError> {
-    let min = obj.get("minimum").map(|v| self.parse_f64_bound("minimum", v)).transpose()?;
-    let max = obj.get("maximum").map(|v| self.parse_f64_bound("maximum", v)).transpose()?;
+  fn parse_number(&mut self, vals: &[Option<&'a ConfigValue>; 17]) -> Result<SchemaType, SchemaError> {
+    let min = vals[ID_MINIMUM].map(|v| self.parse_f64_bound("minimum", v)).transpose()?;
+    let max = vals[ID_MAXIMUM].map(|v| self.parse_f64_bound("maximum", v)).transpose()?;
     if let (Some(lo), Some(hi)) = (min, max)
       && lo > hi
     {
@@ -700,9 +761,9 @@ impl<'a> ImportCtx<'a> {
     }
     Ok(SchemaType::Number { min, max, integer: false })
   }
-  fn parse_integer(&mut self, obj: &'a ConfigObject) -> Result<SchemaType, SchemaError> {
-    let min = obj.get("minimum").map(|v| self.parse_i64_bound("minimum", v)).transpose()?;
-    let max = obj.get("maximum").map(|v| self.parse_i64_bound("maximum", v)).transpose()?;
+  fn parse_integer(&mut self, vals: &[Option<&'a ConfigValue>; 17]) -> Result<SchemaType, SchemaError> {
+    let min = vals[ID_MINIMUM].map(|v| self.parse_i64_bound("minimum", v)).transpose()?;
+    let max = vals[ID_MAXIMUM].map(|v| self.parse_i64_bound("maximum", v)).transpose()?;
     if let (Some(lo), Some(hi)) = (min, max)
       && lo > hi
     {
@@ -710,50 +771,50 @@ impl<'a> ImportCtx<'a> {
     }
     Ok(SchemaType::Integer { min, max })
   }
-  fn parse_string(&mut self, obj: &'a ConfigObject) -> Result<SchemaType, SchemaError> {
-    let min_len = obj.get("minLength").map(|v| self.parse_usize_bound("minLength", v)).transpose()?;
-    let max_len = obj.get("maxLength").map(|v| self.parse_usize_bound("maxLength", v)).transpose()?;
+  fn parse_string(&mut self, vals: &[Option<&'a ConfigValue>; 17]) -> Result<SchemaType, SchemaError> {
+    let min_len = vals[ID_MIN_LEN].map(|v| self.parse_usize_bound("minLength", v)).transpose()?;
+    let max_len = vals[ID_MAX_LEN].map(|v| self.parse_usize_bound("maxLength", v)).transpose()?;
     if let (Some(lo), Some(hi)) = (min_len, max_len)
       && lo > hi
     {
       return Err(self.err(format!("minLength {lo} exceeds maxLength {hi}")));
     }
-    let one_of = if let Some(cv) = obj.get("const") {
-      if obj.contains_key("enum") {
+    let one_of = if let Some(cv) = vals[ID_CONST] {
+      if vals[ID_ENUM].is_some() {
         return Err(self.err_at(ImportSeg::Field("enum"), "cannot combine \"const\" and \"enum\""));
       }
       let Some(s) = cv.as_str() else {
         return Err(self.err_at(ImportSeg::Field("const"), format!("unsupported non-string \"const\" value of type {}", cv.kind())));
       };
       Some(vec![s.to_owned()])
-    } else if let Some(ev) = obj.get("enum") {
+    } else if let Some(ev) = vals[ID_ENUM] {
       let Some(arr) = ev.as_array() else {
         return Err(self.err_at(ImportSeg::Field("enum"), format!("\"enum\" must be an array, got {}", ev.kind())));
       };
-      let mut vals = Vec::with_capacity(arr.len());
+      let mut out = Vec::with_capacity(arr.len());
       for (i, item) in arr.iter().enumerate() {
         let Some(s) = item.as_str() else {
           return Err(self.err_at2(ImportSeg::Field("enum"), ImportSeg::Index(i), format!("non-string \"enum\" entry of type {}", item.kind())));
         };
-        vals.push(s.to_owned());
+        out.push(s.to_owned());
       }
-      Some(vals)
+      Some(out)
     } else {
       None
     };
     Ok(SchemaType::String { min_len, max_len, one_of })
   }
-  fn parse_array(&mut self, obj: &'a ConfigObject, depth: usize) -> Result<SchemaType, SchemaError> {
-    let Some(items_val) = obj.get("items") else {
+  fn parse_array(&mut self, vals: &[Option<&'a ConfigValue>; 17], depth: usize) -> Result<SchemaType, SchemaError> {
+    let Some(items_val) = vals[ID_ITEMS] else {
       return Err(self.err("array schema requires \"items\""));
     };
     let items = self.with_seg(ImportSeg::Field("items"), |c| c.parse_value(items_val, depth + 1))?;
-    let max_items = obj.get("maxItems").map(|v| self.parse_usize_bound("maxItems", v)).transpose()?;
+    let max_items = vals[ID_MAX_ITEMS].map(|v| self.parse_usize_bound("maxItems", v)).transpose()?;
     Ok(SchemaType::Array { items: Box::new(items), max_items })
   }
-  fn parse_object(&mut self, obj: &'a ConfigObject, seen: u16, depth: usize) -> Result<SchemaType, SchemaError> {
-    let props_opt = obj.get("properties");
-    let ap_opt = obj.get("additionalProperties");
+  fn parse_object(&mut self, obj: &'a ConfigObject, seen: u16, vals: &[Option<&'a ConfigValue>; 17], depth: usize) -> Result<SchemaType, SchemaError> {
+    let props_opt = vals[ID_PROPERTIES];
+    let ap_opt = vals[ID_ADDL_PROPS];
     if props_opt.is_none()
       && let Some(ap_val @ ConfigValue::Object(_)) = ap_opt
     {
@@ -771,19 +832,26 @@ impl<'a> ImportCtx<'a> {
       Some(other) => return Err(self.err_at(ImportSeg::Field("additionalProperties"), format!("\"additionalProperties\" must be a boolean or schema object, got {}", other.kind()))),
     };
     let mut req_keys: Vec<(&'a str, usize)> = Vec::new();
-    let mut req_set: HashSet<&'a str> = HashSet::new();
-    if let Some(req_val) = obj.get("required") {
+    let mut req_table: Option<SlotTable> = None;
+    if let Some(req_val) = vals[ID_REQUIRED] {
       let Some(arr) = req_val.as_array() else {
         return Err(self.err_at(ImportSeg::Field("required"), format!("\"required\" must be an array, got {}", req_val.kind())));
       };
+      req_keys.reserve(arr.len());
       for (i, item) in arr.iter().enumerate() {
         let Some(k) = item.as_str() else {
           return Err(self.err_at2(ImportSeg::Field("required"), ImportSeg::Index(i), format!("expected string in \"required\", got {}", item.kind())));
         };
         req_keys.push((k, i));
-        req_set.insert(k);
+      }
+      if req_keys.len() > 8 {
+        req_table = Some(SlotTable::build(req_keys.len(), |i| hash_str(req_keys[i].0)));
       }
     }
+    let is_required = |name: &str| match &req_table {
+      None => req_keys.iter().any(|&(k, _)| k == name),
+      Some(t) => t.get_hashed(hash_str(name), |i| req_keys[i].0 == name).is_some(),
+    };
     let mut fields = BTreeMap::new();
     if let Some(props_val) = props_opt {
       let Some(props_obj) = props_val.as_object_ref() else {
@@ -795,14 +863,14 @@ impl<'a> ImportCtx<'a> {
             let Some(prop_obj) = prop_val.as_object_ref() else {
               return Err(c.err(format!("expected schema object, got {}", prop_val.kind())));
             };
-            let schema = c.parse_object_node(prop_obj, depth + 1)?;
-            let description = match prop_obj.get("description") {
+            let (schema, desc_opt, def_opt) = c.parse_object_node(prop_obj, depth + 1)?;
+            let description = match desc_opt {
               None => None,
               Some(ConfigValue::String(s)) => Some(s.clone()),
               Some(other) => return Err(c.err_at(ImportSeg::Field("description"), format!("\"description\" must be a string, got {}", other.kind()))),
             };
-            let default = prop_obj.get("default").cloned();
-            Ok(Field { schema, required: req_set.contains(name.as_str()), default, description })
+            let default = def_opt.cloned();
+            Ok(Field { schema, required: is_required(name.as_str()), default, description })
           })?;
           fields.insert(name.clone(), field);
         }
