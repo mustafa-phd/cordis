@@ -595,6 +595,54 @@ fn eq_stack<'a>(mut st: Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
   }
   true
 }
+#[inline(always)]
+fn hash_int_val(i: i64) -> u64 {
+  wymix(0x3002 ^ hash_seed(), i as u64)
+}
+
+fn hash_val_depth(v: &ConfigValue, depth: usize) -> u64 {
+  if depth >= MAX_SCHEMA_DEPTH {
+    return 0x7001;
+  }
+  match v {
+    ConfigValue::Null => 0x1001,
+    ConfigValue::Bool(b) => 0x2000 | u64::from(*b),
+    ConfigValue::Int(i) => hash_int_val(*i),
+    ConfigValue::Float(f) => {
+      if f.is_nan() {
+        0x3001
+      } else if *f == 0.0 {
+        hash_int_val(0)
+      } else if (I64_MIN_F64..-I64_MIN_F64).contains(f) && (*f as i64) as f64 == *f {
+        hash_int_val(*f as i64)
+      } else {
+        wymix(0x3003 ^ hash_seed(), f.to_bits())
+      }
+    }
+    ConfigValue::String(s) => wymix(0x4001, hash_str(s)),
+    ConfigValue::Array(items) => {
+      let mut h = wymix(0x5001, items.len() as u64);
+      for item in items {
+        h = wymix(h ^ 0x9e37_79b9_7f4a_7c15, hash_val_depth(item, depth + 1));
+      }
+      h
+    }
+    ConfigValue::Object(obj) => {
+      let mut acc = 0u64;
+      for (k, val) in obj.as_slice() {
+        let entry_h = wymix(hash_str(k) ^ 0x6001, hash_val_depth(val, depth + 1));
+        acc = acc.wrapping_add(entry_h);
+      }
+      wymix(0x6002 ^ (obj.len() as u64), acc)
+    }
+  }
+}
+
+#[inline]
+pub(super) fn hash_config_value(v: &ConfigValue) -> u64 {
+  hash_val_depth(v, 0)
+}
+
 fn eq_flat(a: &ConfigValue, b: &ConfigValue) -> Option<bool> {
   use ConfigValue as V;
   match (a, b) {

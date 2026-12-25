@@ -26,7 +26,7 @@ fn bench(name: &str, iters: u32, mut f: impl FnMut()) {
 
 fn make_rich_schema() -> SchemaType {
   let item = SchemaType::object()
-    .required_field("id", SchemaType::String { min_len: Some(1), max_len: Some(64), one_of: None })
+    .required_field("id", SchemaType::String { min_len: Some(1), max_len: Some(64), one_of: None, format: None })
     .required_field("kind", SchemaType::one_of((0..32).map(|i| format!("kind_{i:02}"))))
     .required_field("port", SchemaType::integer_range(Some(1), Some(65535)))
     .required_field("ratio", SchemaType::number_range(Some(0.0), Some(1.0)))
@@ -47,7 +47,7 @@ fn make_rich_schema() -> SchemaType {
     .collect();
 
   SchemaType::object()
-    .required_field("name", SchemaType::String { min_len: Some(1), max_len: Some(128), one_of: None })
+    .required_field("name", SchemaType::String { min_len: Some(1), max_len: Some(128), one_of: None, format: None })
     .required_field("items", SchemaType::array(item).max_items(500).build())
     .required_field("event", SchemaType::Union { variants })
     .optional_field("labels", SchemaType::map(SchemaType::string()))
@@ -62,7 +62,7 @@ fn make_obj_schema(n: usize, with_defaults: bool) -> SchemaType {
     if with_defaults && i % 2 == 1 {
       b = b.field_with_default(&k, SchemaType::integer_range(Some(0), Some(100_000)), ConfigValue::Int(i as i64));
     } else if i % 3 == 0 {
-      b = b.required_field(&k, SchemaType::String { min_len: Some(1), max_len: Some(64), one_of: None });
+      b = b.required_field(&k, SchemaType::String { min_len: Some(1), max_len: Some(64), one_of: None, format: None });
     } else if i % 3 == 1 {
       b = b.required_field(&k, SchemaType::integer_range(Some(0), Some(100_000)));
     } else {
