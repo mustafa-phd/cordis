@@ -1019,18 +1019,18 @@ impl WildcardIndex {
       WildMatch::Empty
     }
   }
-  fn has_match(&self, name: &str) -> bool {
+  fn has_match(&self, name: &str, scope: &Scope) -> bool {
     let mut hit = false;
     self.visit_matching(name, |es| {
-      hit = es.iter().any(|h| h.is_alive());
+      hit = es.iter().any(|h| h.check_eligible(scope).is_ok());
       hit
     });
     hit
   }
-  fn has_sync_match(&self, name: &str) -> bool {
+  fn has_sync_match(&self, name: &str, scope: &Scope) -> bool {
     let mut hit = false;
     self.visit_matching(name, |es| {
-      hit = es.iter().any(|h| h.is_alive() && h.is_sync_wildcard());
+      hit = es.iter().any(|h| h.is_sync_wildcard() && h.check_eligible(scope).is_ok());
       hit
     });
     hit
@@ -1242,11 +1242,15 @@ impl EventBus {
   fn exact_count(&self, name: &str) -> usize {
     self.with_snap(name, 0, |s| if s.has_once { s.entries.iter().filter(|h| h.is_alive()).count() } else { s.entries.len() })
   }
-  fn has_any_for(&self, name: &str) -> bool {
-    self.exact_count(name) > 0 || (self.wildcards.count() > 0 && self.wildcards.load_index().has_match(name))
+  #[inline]
+  fn has_exact_in_scope(&self, name: &str, scope: &Scope) -> bool {
+    self.with_snap(name, false, |s| s.entries.iter().any(|h| h.check_eligible(scope).is_ok()))
   }
-  fn has_any_sync_for(&self, name: &str) -> bool {
-    self.exact_count(name) > 0 || (self.wildcards.sync_count() > 0 && self.wildcards.load_index().has_sync_match(name))
+  fn has_any_for(&self, name: &str, scope: &Scope) -> bool {
+    self.has_exact_in_scope(name, scope) || (self.wildcards.count() > 0 && self.wildcards.load_index().has_match(name, scope))
+  }
+  fn has_any_sync_for(&self, name: &str, scope: &Scope) -> bool {
+    self.has_exact_in_scope(name, scope) || (self.wildcards.sync_count() > 0 && self.wildcards.load_index().has_sync_match(name, scope))
   }
   #[inline]
   fn count(&self, name: &str) -> usize {
@@ -1404,21 +1408,19 @@ impl EventBus {
     }
   }
   #[inline(always)]
-  fn run_fast_slice<T>(name: &str, slice: &[(Arc<HookEntry>, T)], mut step: impl FnMut(&T) -> (Result<(), CoreError>, bool)) -> Vec<String> {
-    let (mut errors, mut idx, mut stop) = (Vec::new(), 0usize, false);
-    while idx < slice.len() && !stop {
+  fn run_fast_slice<T>(name: &str, slice: &[(Arc<HookEntry>, T)], control: &mut EventControl, mut step: impl FnMut(&T, &mut EventControl) -> Result<(), CoreError>) -> Vec<String> {
+    let (mut errors, mut idx) = (Vec::new(), 0usize);
+    while idx < slice.len() && !control.is_propagation_stopped() {
       let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        while idx < slice.len() && !stop {
+        while idx < slice.len() && !control.is_propagation_stopped() {
           let (entry, f) = &slice[idx];
           idx += 1;
           if !entry.is_alive() {
             continue;
           }
-          let (r, stopped) = step(f);
-          if let Err(err) = r {
+          if let Err(err) = step(f, control) {
             errors.push(err.to_string());
           }
-          stop = stopped;
         }
       }));
       if let Err(p) = res {
@@ -1437,9 +1439,9 @@ impl EventBus {
           && let Some(fast) = snap.fast_sync.as_ref().and_then(|a| a.downcast_ref::<FastSyncSlice<E::Payload>>())
         {
           let mut claimed = 0usize;
-          let errors = Self::run_fast_slice(E::NAME, fast, |f| {
+          let errors = Self::run_fast_slice(E::NAME, fast, &mut EventControl::default(), |f, _| {
             claimed += 1;
-            (f(payload), false)
+            f(payload)
           });
           return finish_agg(E::NAME, claimed, errors);
         }
@@ -1463,9 +1465,9 @@ impl EventBus {
       && let Some(fast) = snap.fast_sync.as_ref().and_then(|a| a.downcast_ref::<FastSyncSlice<E::Payload>>())
     {
       let mut claimed = 0usize;
-      let errors = Self::run_fast_slice(E::NAME, fast, |f| {
+      let errors = Self::run_fast_slice(E::NAME, fast, &mut EventControl::default(), |f, _| {
         claimed += 1;
-        (f(payload), false)
+        f(payload)
       });
       return finish_agg(E::NAME, claimed, errors);
     }
@@ -1511,7 +1513,7 @@ impl EventBus {
           && let Some(fast) = snap.fast_mut_sync.as_ref().and_then(|a| a.downcast_ref::<FastMutSyncSlice<E::Payload>>())
         {
           let mut control = EventControl::default();
-          let errors = Self::run_fast_slice(E::NAME, fast, |f| (f(payload, &mut control), control.is_propagation_stopped()));
+          let errors = Self::run_fast_slice(E::NAME, fast, &mut control, |f, ctrl| f(payload, ctrl));
           return finish_agg(E::NAME, control.is_propagation_stopped(), errors);
         }
         return self.dispatch_mut_sync_slice::<E>(snap.merged_sync.as_deref().unwrap_or(&snap.entries), scope, payload);
@@ -1534,7 +1536,7 @@ impl EventBus {
       && let Some(fast) = snap.fast_mut_sync.as_ref().and_then(|a| a.downcast_ref::<FastMutSyncSlice<E::Payload>>())
     {
       let mut control = EventControl::default();
-      let errors = Self::run_fast_slice(E::NAME, fast, |f| (f(payload, &mut control), control.is_propagation_stopped()));
+      let errors = Self::run_fast_slice(E::NAME, fast, &mut control, |f, ctrl| f(payload, ctrl));
       return finish_agg(E::NAME, control.is_propagation_stopped(), errors);
     }
     self.dispatch_mut_sync_slice::<E>(snap.merged_sync.as_deref().unwrap_or(&snap.entries), scope, payload)
@@ -1825,7 +1827,7 @@ impl Context {
     self.inner.root.events.emit_mut_in_scope::<E>(&self.inner.scope, payload)
   }
   pub fn emit_mut_with<E: EventKey<Mode = MutSyncMode>>(&self, make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, AggregateError> {
-    if !self.inner.root.events.has_any_sync_for(E::NAME) {
+    if !self.inner.root.events.has_any_sync_for(E::NAME, &self.inner.scope) {
       return Ok(None);
     }
     let mut payload = make_payload();
@@ -1836,7 +1838,7 @@ impl Context {
     self.inner.root.events.emit_mut_async_in_scope::<E>(&self.inner.scope, payload).await
   }
   pub async fn emit_mut_async_with<E: EventKey<Mode = MutAsyncMode>>(&self, make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, CoreError> {
-    if !self.inner.root.events.has_any_sync_for(E::NAME) {
+    if !self.inner.root.events.has_any_sync_for(E::NAME, &self.inner.scope) {
       return Ok(None);
     }
     self.emit_mut_async::<E>(make_payload()).await.map(Some)
@@ -1845,7 +1847,7 @@ impl Context {
     self.inner.root.events.emit_async_in_scope::<E>(&self.inner.scope, payload).await
   }
   pub async fn emit_async_with<E: EventKey<Mode = AsyncMode>>(&self, make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError> {
-    if !self.inner.root.events.has_any_for(E::NAME) {
+    if !self.inner.root.events.has_any_for(E::NAME, &self.inner.scope) {
       return Ok(());
     }
     self.emit_async::<E>(Arc::new(make_payload())).await

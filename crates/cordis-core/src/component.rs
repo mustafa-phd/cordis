@@ -151,6 +151,9 @@ impl Component {
       Box::pin(async move { f(ctx.clone(), downcast_cfg::<C>(&ctx.fiber().name(), cfg)?).await })
     }))
   }
+  pub const fn id(&self) -> u64 {
+    self.id
+  }
   pub fn inject_deps(&self) -> &Inject {
     &self.inject
   }
