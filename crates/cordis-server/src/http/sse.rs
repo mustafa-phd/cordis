@@ -67,6 +67,10 @@ impl SseEvent {
       }
     }
   }
+  pub fn json_data<T: serde::Serialize>(self, data: T) -> Res<Self> {
+    let json = serde_json::to_string(&data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?;
+    Ok(self.data(json))
+  }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseKeepAlive {
@@ -118,5 +122,36 @@ impl crate::Response {
       Poll::Ready(None) => Poll::Ready(None),
       Poll::Pending => ticker.poll_tick(cx).map(|_| Some(Ok(NativeBytes::clone(&frame)))),
     })))
+  }
+}
+/// Server-Sent Events (`text/event-stream`) [`IntoResponse`](crate::IntoResponse) wrapper.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct Sse<S> {
+  stream: S,
+  keep_alive: Option<SseKeepAlive>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl<S> Sse<S> {
+  impl_delegators! {
+    pub fn new(stream: S) -> Self => Self { stream, keep_alive: None };
+    pub fn keep_alive(mut self, keep_alive: SseKeepAlive) -> Self => { self.keep_alive = Some(keep_alive); self };
+  }
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl<S, E> crate::IntoResponse for Sse<S>
+where
+  S: futures_util::Stream<Item = Result<SseEvent, E>> + Send + 'static,
+  E: Into<ServerError> + 'static,
+{
+  fn into_response(self, res: &crate::Response) -> Res<()> {
+    match self.keep_alive {
+      Some(ka) => {
+        res.sse_with_keepalive(self.stream, ka);
+      }
+      None => {
+        res.sse(self.stream);
+      }
+    }
+    Ok(())
   }
 }

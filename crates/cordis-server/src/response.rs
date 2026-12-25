@@ -265,6 +265,25 @@ impl Response {
       (d.body, *fin) = (FinalizedBody::Stream { stream: Mutex::new(s), content_length: None }, true);
     })
   }
+  #[cfg(feature = "ssr")]
+  pub fn set_prepared_stream(&self, prepared: cordis_ssr::PreparedStream) -> &Self {
+    self.with_data(|d, fin| {
+      Self::apply_ssr_options_inner(d, prepared.options());
+      let s = prepared.into_byte_stream(|e| ServerError::internal(e.to_string()));
+      (d.body, *fin) = (FinalizedBody::Stream { stream: Mutex::new(s), content_length: None }, true);
+    })
+  }
+  #[cfg(feature = "ssr")]
+  pub async fn set_html_stream_prepared(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> Res<&Self> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if opts.nonce.is_none() && opts.nonce_policy == cordis_ssr::NoncePolicy::PerRequest {
+      opts.nonce = Some(cordis_ssr::try_generate_csp_nonce().map_err(|e| ServerError::internal(format!("SSR nonce generation failed: {e}")))?);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = &mut opts;
+    let prepared = cordis_ssr::prepare_stream_with_options(html, opts).await.map_err(|e| ServerError::internal(e.to_string()))?;
+    Ok(self.set_prepared_stream(prepared))
+  }
   pub(crate) fn apply_data(&self, d: HttpResponseData) {
     self.with_data(|dst, fin| {
       dst.set_status(d.status);
@@ -324,6 +343,25 @@ pub struct Html<T>(pub T);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Text<T>(pub T);
 
+/// Postcard binary response wrapper (`Content-Type: application/x-cordis-postcard`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Postcard<T>(pub T);
+
+/// HTTP redirect response wrapper delegating to [`Response::redirect_with_status`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Redirect {
+  status: u16,
+  location: String,
+}
+impl Redirect {
+  impl_delegators! {
+    pub fn to(location: impl Into<String>) -> Self => Self { status: 303, location: location.into() };
+    pub fn temporary(location: impl Into<String>) -> Self => Self { status: 307, location: location.into() };
+    pub fn permanent(location: impl Into<String>) -> Self => Self { status: 308, location: location.into() };
+    pub fn with_status(status: u16, location: impl Into<String>) -> Self => Self { status, location: location.into() };
+  }
+}
+
 macro_rules! impl_into_resp {
   ($($(#[$m:meta])* impl[$($g:tt)*] $t:ty => |$s:ident, $r:ident| $b:expr;)*) => {
     $($(#[$m])* impl<$($g)*> IntoResponse for $t { fn into_response($s, $r: &Response) -> Res<()> { $b } })*
@@ -363,8 +401,11 @@ impl_into_resp! {
   };
   impl[] HttpResponseData => |self, r| { r.apply_data(self); Ok(()) };
   impl[T: Serialize] Json<T> => |self, r| { r.json(&self.0)?; Ok(()) };
+  impl[T: Serialize] Postcard<T> => |self, r| { r.postcard(&self.0)?; Ok(()) };
   impl[T: Into<String>] Html<T> => |self, r| { r.html(self.0); Ok(()) };
   impl[T: Into<String>] Text<T> => |self, r| { r.text(self.0); Ok(()) };
+  impl[] Redirect => |self, r| { r.redirect_with_status(self.status, &self.location)?; Ok(()) };
+  #[cfg(feature = "ssr")] impl[] cordis_ssr::PreparedStream => |self, r| { r.set_prepared_stream(self); Ok(()) };
   impl[T: IntoResponse] (u16, T) => |self, r| { self.1.into_response(r)?; r.status(self.0); Ok(()) };
   #[cfg(not(target_arch = "wasm32"))] impl[] ntex::http::StatusCode => |self, r| { r.finish_empty(self.as_u16(), |_| {}); Ok(()) };
   #[cfg(not(target_arch = "wasm32"))] impl[T: IntoResponse] (ntex::http::StatusCode, T) => |self, r| { self.1.into_response(r)?; r.status(self.0.as_u16()); Ok(()) };
