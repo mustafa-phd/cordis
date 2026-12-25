@@ -1498,6 +1498,8 @@ mod runtime_tests {
       // Immediately after !is_running(), callback slot must already be restored so trigger() succeeds.
       assert!(handle.trigger(), "callback slot must be restored when FLAG_RUNNING clears (round {round})");
       entered.notified().await;
+      tokio::task::yield_now().await;
+      assert!(handle.is_running(), "newly triggered invocation must remain marked running (round {round})");
       expected += 1;
       release.notify_one();
       while completed.load(Ordering::Acquire) < expected || handle.is_running() {

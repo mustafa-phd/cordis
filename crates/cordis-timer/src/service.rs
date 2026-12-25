@@ -417,10 +417,19 @@ struct CallbackExitGuard {
   state: Arc<JobState>,
   completed_normally: bool,
   is_oneshot: bool,
+  running_cleared: bool,
+}
+impl CallbackExitGuard {
+  fn clear_running(&mut self) {
+    if !self.running_cleared {
+      self.running_cleared = true;
+      self.state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel);
+    }
+  }
 }
 impl Drop for CallbackExitGuard {
   fn drop(&mut self) {
-    self.state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel);
+    self.clear_running();
     if self.is_oneshot {
       if !self.completed_normally {
         self.state.mark_cancelled();
@@ -587,24 +596,24 @@ impl Scheduler {
     true
   }
 
-  fn complete_repeat_job(self: &Arc<Self>, state: &JobState, job_id: u64, callback: RepeatCallback, due_deadline: Option<Instant>, cron_target_ms: Option<i64>) {
+  fn complete_repeat_job(self: &Arc<Self>, exit_guard: &mut CallbackExitGuard, job_id: u64, callback: RepeatCallback, due_deadline: Option<Instant>, cron_target_ms: Option<i64>) {
     let _enter = self.runtime.enter();
     let now = Instant::now();
     let (spawn_driver, notify_driver, drop_sub) = {
       let mut inner = lock(&self.inner);
       let Some(job) = inner.jobs.get_mut(&job_id) else {
-        state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel);
+        exit_guard.clear_running();
         return;
       };
       if job.state.is_cancelled() || !is_context_live(&job.ctx) {
-        job.state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel);
+        exit_guard.clear_running();
         (None, true, inner.cancel_and_evict(job_id))
       } else {
         match &mut job.payload {
           JobPayload::Every(slot) | JobPayload::Cron { callback: slot, .. } => *slot = Some(callback),
           JobPayload::After(_) => {}
         }
-        job.state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel);
+        exit_guard.clear_running();
         let spec = if job.state.is_paused() {
           if let TimerMeta::Every(period) = job.state.meta {
             job.paused_remaining = Some(period);
@@ -750,7 +759,7 @@ fn spawn_dispatch(sched: &Arc<Scheduler>, dispatch: Dispatch) {
   let (sched_clone, task_ctx, guard_state) = (Arc::clone(sched), ctx.clone(), Arc::clone(&state));
 
   let Ok(tracked) = ctx.fiber().task(async move {
-    let mut exit_guard = CallbackExitGuard { state: guard_state, completed_normally: false, is_oneshot };
+    let mut exit_guard = CallbackExitGuard { state: guard_state, completed_normally: false, is_oneshot, running_cleared: false };
     match action {
       DispatchAction::After(fut) => {
         let completed = race_cancel(&exit_guard.state, &task_ctx, run_guarded(&task_ctx, "timer after", move || fut)).await.unwrap_or(false);
@@ -760,8 +769,9 @@ fn spawn_dispatch(sched: &Arc<Scheduler>, dispatch: Dispatch) {
         let finished = race_cancel(&exit_guard.state, &task_ctx, run_guarded(&task_ctx, label, &mut callback)).await.is_some();
         exit_guard.completed_normally = finished && !exit_guard.state.is_cancelled();
         if exit_guard.completed_normally {
-          sched_clone.complete_repeat_job(&exit_guard.state, job_id, callback, due_deadline, is_cron.then_some(cron_target_ms).flatten());
+          sched_clone.complete_repeat_job(&mut exit_guard, job_id, callback, due_deadline, is_cron.then_some(cron_target_ms).flatten());
         } else {
+          exit_guard.running_cleared = true;
           sched_clone.cancel_running_job(&exit_guard.state, job_id);
         }
       }
