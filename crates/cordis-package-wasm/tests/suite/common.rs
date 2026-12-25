@@ -896,7 +896,9 @@ pub const WASI_HTTP_TYPES_IMPORT_DECL: &str = r#"
     (export "input-stream" (type $is (sub resource)))
     (export "output-stream" (type $os (sub resource)))
     (export "[method]input-stream.blocking-read" (func (param "self" (borrow $is)) (param "len" u64) (result (result (list u8) (error $se)))))
+    (export "[method]input-stream.subscribe" (func (param "self" (borrow $is)) (result (own $p))))
     (export "[method]output-stream.blocking-write-and-flush" (func (param "self" (borrow $os)) (param "contents" (list u8)) (result (result (error $se)))))
+    (export "[method]output-stream.subscribe" (func (param "self" (borrow $os)) (result (own $p))))
   ))
   (alias export $io-streams "input-stream" (type $input-stream))
   (alias export $io-streams "output-stream" (type $output-stream))
@@ -1141,7 +1143,9 @@ fn wasi_http_binding_spec(name: &str) -> (&'static str, &'static str, &'static s
     "in-stream-read" => {
       (r#"(alias export $io-streams "[method]input-stream.blocking-read" (func $in-stream-read))"#, "(canon lower (func $in-stream-read) (memory $memory) (realloc $realloc))", "(param i32 i64 i32)")
     }
+    "in-stream-sub" => (r#"(alias export $io-streams "[method]input-stream.subscribe" (func $in-stream-sub))"#, "(canon lower (func $in-stream-sub))", "(param i32) (result i32)"),
     "in-stream-drop" => ("", "(canon resource.drop $input-stream)", "(param i32)"),
+    "out-stream-sub" => (r#"(alias export $io-streams "[method]output-stream.subscribe" (func $out-stream-sub))"#, "(canon lower (func $out-stream-sub))", "(param i32) (result i32)"),
     other => panic!("unknown wasi-http binding: {other}"),
   }
 }

@@ -2576,3 +2576,50 @@ async fn http_stream_open_oversized_headers_fails_without_leaking_stream_or_quot
   assert!(eof.eof);
   server_task.abort();
 }
+
+#[cfg(feature = "bridges")]
+#[test]
+fn kv_increment_zero_ttl_applies_purged_counters_before_early_errors_and_without_double_subtract() {
+  // 1. Parse error on non-integer key after expired keys are purged must not leak total_keys/total_bytes.
+  let kv_parse = KvStore::new().with_max_total_keys(2).with_max_total_bytes(32);
+  kv_parse.set("s".into(), "exp".into(), b"12345678".to_vec(), Some(50)).unwrap();
+  kv_parse.set("s".into(), "bad".into(), b"not-an-int".to_vec(), None).unwrap();
+  let bad_bytes = "bad".len() + b"not-an-int".len();
+  kv_parse.advance_clock(Duration::from_millis(100));
+
+  let err = kv_parse.increment("s".into(), "bad".into(), 1, Some(0)).unwrap_err();
+  assert!(err.contains("valid i64"), "expected parse error, got: {err}");
+  assert_eq!(kv_parse.total_keys(), 1, "expired key must be subtracted from total_keys on parse error");
+  assert_eq!(kv_parse.total_bytes(), bad_bytes, "expired key bytes must be subtracted from total_bytes on parse error");
+  // Tight global cap (max_total_keys=2, max_total_bytes=32) must accept a new key in another store.
+  kv_parse.set("other".into(), "ok".into(), b"12345678".to_vec(), None).unwrap();
+  assert_eq!(kv_parse.total_keys(), 2);
+
+  // 2. Overflow error on i64::MAX key after expired keys are purged must not leak total_keys/total_bytes.
+  let kv_overflow = KvStore::new().with_max_total_keys(2).with_max_total_bytes(64);
+  let max_val = i64::MAX.to_string().into_bytes();
+  let max_bytes = "max".len() + max_val.len();
+  kv_overflow.set("s".into(), "exp".into(), b"abcdef".to_vec(), Some(50)).unwrap();
+  kv_overflow.set("s".into(), "max".into(), max_val, None).unwrap();
+  kv_overflow.advance_clock(Duration::from_millis(100));
+
+  let err = kv_overflow.increment("s".into(), "max".into(), 1, Some(0)).unwrap_err();
+  assert!(err.contains("overflow"), "expected overflow error, got: {err}");
+  assert_eq!(kv_overflow.total_keys(), 1, "expired key must be subtracted from total_keys on overflow error");
+  assert_eq!(kv_overflow.total_bytes(), max_bytes, "expired key bytes must be subtracted from total_bytes on overflow error");
+  kv_overflow.set("other".into(), "ok".into(), b"123456".to_vec(), None).unwrap();
+  assert_eq!(kv_overflow.total_keys(), 2);
+
+  // 3. Success path with both expired siblings and live target key must subtract each exactly once (no double-subtract).
+  let kv_ok = KvStore::new().with_max_total_keys(3).with_max_total_bytes(64);
+  kv_ok.set("other".into(), "keep".into(), b"stay".to_vec(), None).unwrap();
+  let keep_bytes = "keep".len() + b"stay".len();
+  kv_ok.set("s".into(), "exp".into(), b"gone".to_vec(), Some(50)).unwrap();
+  kv_ok.set("s".into(), "ctr".into(), b"41".to_vec(), None).unwrap();
+  kv_ok.advance_clock(Duration::from_millis(100));
+
+  assert_eq!(kv_ok.increment("s".into(), "ctr".into(), 1, Some(0)).unwrap(), 42);
+  assert_eq!(kv_ok.get("s", "ctr"), None);
+  assert_eq!(kv_ok.total_keys(), 1, "only other:keep must remain in total_keys");
+  assert_eq!(kv_ok.total_bytes(), keep_bytes, "only other:keep bytes must remain in total_bytes");
+}

@@ -375,11 +375,12 @@ impl LivePluginInstance {
       return Ok(());
     }
     self.arm_invocation(self.limits.dispose_fuel, 0).map_err(|e| contextualize_wasmtime_error(plugin_name, WasmLifecycleStage::Dispose, None, &self.limits, e, None))?;
+    let fiber_id = self.store.data().resources.fiber_id();
     #[allow(irrefutable_let_patterns)]
     let LiveBindings::CordisPlugin(plugin_bindings) = &self.bindings else {
       return Ok(());
     };
-    match run_with_timeout(self.limits.max_call_duration, plugin_bindings.cordis_plugin_guest().call_dispose(&mut self.store)).await {
+    match run_with_timeout(self.limits.max_call_duration, with_active_plugin_fiber(fiber_id, plugin_bindings.cordis_plugin_guest().call_dispose(&mut self.store))).await {
       Ok(Ok(())) => {
         self.store.data_mut().flush_stdio();
         Ok(())
