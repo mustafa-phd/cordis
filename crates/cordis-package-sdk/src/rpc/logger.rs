@@ -38,6 +38,26 @@ fn encode_log_prefix(buf: &mut Vec<u8>, level: LogLevel, target: &str, message: 
 }
 
 #[inline]
+fn varint_len(mut val: usize) -> usize {
+  let mut len = 1usize;
+  while val >= 0x80 {
+    val >>= 7;
+    len += 1;
+  }
+  len
+}
+
+#[inline]
+fn str_wire_len(s: &str) -> Option<usize> {
+  varint_len(s.len()).checked_add(s.len())
+}
+
+#[inline]
+fn prefix_wire_len(target: &str, message: &str, preencoded_defaults: &[u8], total_fields: usize) -> Option<usize> {
+  1usize.checked_add(str_wire_len(target)?)?.checked_add(str_wire_len(message)?)?.checked_add(varint_len(total_fields))?.checked_add(preencoded_defaults.len())
+}
+
+#[inline]
 fn check_wire_bound(len: usize) -> Result<(), String> {
   if len > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
     return Err(crate::GuestError::PayloadTooLarge { size: len, limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES }.to_string());
@@ -46,14 +66,14 @@ fn check_wire_bound(len: usize) -> Result<(), String> {
 }
 
 fn log_fast(level: LogLevel, target: &str, message: &str, preencoded_defaults: &[u8], defaults_len: usize) -> Result<(), String> {
+  let total_len = prefix_wire_len(target, message, preencoded_defaults, defaults_len).unwrap_or(usize::MAX);
+  check_wire_bound(total_len)?;
   with_scratch_buf(|buf| {
-    let est = 16 + target.len() + message.len() + preencoded_defaults.len();
-    if buf.capacity() < est {
-      buf.reserve(est - buf.len());
+    if buf.capacity() < total_len {
+      buf.reserve(total_len.saturating_sub(buf.len()));
     }
     encode_log_prefix(buf, level, target, message, defaults_len);
     buf.extend_from_slice(preencoded_defaults);
-    check_wire_bound(buf.len())?;
     call_raw(SERVICE_LOGGER, "log", buf).map(|_| ())
   })
 }
@@ -64,11 +84,18 @@ where
   K: AsRef<str>,
   V: AsRef<str>,
 {
+  let Some(total) = defaults_len.checked_add(extra_len) else {
+    return check_wire_bound(usize::MAX);
+  };
+  let Some(prefix_len) = prefix_wire_len(target, message, preencoded_defaults, total) else {
+    return check_wire_bound(usize::MAX);
+  };
+  let min_total_len = extra_len.checked_mul(2).and_then(|min_extra| prefix_len.checked_add(min_extra)).unwrap_or(usize::MAX);
+  check_wire_bound(min_total_len)?;
   with_scratch_buf(|buf| {
-    let total = defaults_len.checked_add(extra_len).ok_or_else(|| String::from("fields count overflow"))?;
-    let est = 16 + target.len() + message.len() + preencoded_defaults.len() + extra_len.saturating_mul(24);
+    let est = prefix_len.saturating_add(extra_len.saturating_mul(24)).min(DEFAULT_MAX_WIRE_PAYLOAD_BYTES);
     if buf.capacity() < est {
-      buf.reserve(est - buf.len());
+      buf.reserve(est.saturating_sub(buf.len()));
     }
     encode_log_prefix(buf, level, target, message, total);
     buf.extend_from_slice(preencoded_defaults);
@@ -79,16 +106,14 @@ where
         return Err(String::from("fields iterator exceeded size_hint"));
       }
       let (ks, vs) = (k.as_ref(), v.as_ref());
+      let next_len = str_wire_len(ks).and_then(|kl| str_wire_len(vs).and_then(|vl| kl.checked_add(vl))).and_then(|fl| buf.len().checked_add(fl)).unwrap_or(usize::MAX);
+      check_wire_bound(next_len)?;
       push_str_wire(buf, ks);
       push_str_wire(buf, vs);
-      if buf.len() > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
-        return Err(crate::GuestError::PayloadTooLarge { size: buf.len(), limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES }.to_string());
-      }
     }
     if count != extra_len {
       return Err(String::from("fields iterator shorter than size_hint"));
     }
-    check_wire_bound(buf.len())?;
     call_raw(SERVICE_LOGGER, "log", buf).map(|_| ())
   })
 }
@@ -156,7 +181,13 @@ impl Logger {
     match iter.size_hint() {
       (lo, Some(hi)) if lo == hi => log_fast_with_extra(level, &self.target, message.as_ref(), &self.preencoded_fields, self.fields.len(), lo, iter),
       _ => {
-        let extra: Vec<(K, V)> = iter.collect();
+        let mut extra: Vec<(K, V)> = Vec::new();
+        for item in iter {
+          if extra.len() >= DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2 {
+            return check_wire_bound(DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 1);
+          }
+          extra.push(item);
+        }
         let extra_len = extra.len();
         log_fast_with_extra(level, &self.target, message.as_ref(), &self.preencoded_fields, self.fields.len(), extra_len, extra.into_iter())
       }

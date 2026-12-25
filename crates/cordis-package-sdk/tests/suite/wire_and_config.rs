@@ -644,3 +644,65 @@ fn apply_trait_plugin_decodes_deeply_nested_wire_config_and_surfaces_limit_error
     assert!(err.contains(&needle), "expected {needle:?}, got: {err}");
   }
 }
+
+#[cfg(all(feature = "runtime", feature = "std"))]
+#[test]
+fn wire_config_lazy_depth_enforcement_on_unconsumed_container_tails() {
+  use serde::de::{IgnoredAny, MapAccess, Visitor};
+
+  fn nested_arrays(depth: usize, leaf: WireConfigValue) -> WireConfigValue {
+    (0..depth).fold(leaf, |acc, _| cfg_val!([acc]))
+  }
+  fn nested_objects(depth: usize, leaf: WireConfigValue) -> WireConfigValue {
+    (0..depth).fold(leaf, |acc, i| cfg_val!({ format!("k{i}") => acc }))
+  }
+
+  // Custom Deserialize that reads only the first map entry ("keep") and leaves the remaining tail unconsumed.
+  #[derive(Debug, PartialEq, Eq)]
+  struct FirstMapEntryOnly(i64);
+  impl<'de> Deserialize<'de> for FirstMapEntryOnly {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+      struct FirstVisitor;
+      impl<'de> Visitor<'de> for FirstVisitor {
+        type Value = FirstMapEntryOnly;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+          f.write_str("map starting with integer field")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+          let (_, v): (String, i64) = map.next_entry()?.ok_or_else(|| serde::de::Error::custom("empty map"))?;
+          Ok(FirstMapEntryOnly(v))
+        }
+      }
+      deserializer.deserialize_map(FirstVisitor)
+    }
+  }
+
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  struct KeepOnly {
+    keep: i64,
+  }
+
+  // Table-driven ISO 29119 boundary cases around MAX_CONFIG_DECODE_DEPTH (32) for ignored vs unconsumed tails.
+  // Inside a top-level container (depth 0 -> child depth 1):
+  // - child depth = MAX_CONFIG_DECODE_DEPTH - 1 (31) => max leaf depth = 32 (allowed).
+  // - child depth = MAX_CONFIG_DECODE_DEPTH     (32) => max leaf depth = 33 (rejected if visited/ignored).
+  for (child_depth, expect_visited_ok) in [(MAX_CONFIG_DECODE_DEPTH - 1, true), (MAX_CONFIG_DECODE_DEPTH, false), (MAX_CONFIG_DECODE_DEPTH + 4, false)] {
+    let arr_with_tail = cfg_val!([7, nested_arrays(child_depth, cfg_val!(1))]);
+    let obj_with_tail = cfg_val!({ "keep" => 7, "tail" => nested_objects(child_depth, cfg_val!(1)) });
+
+    // Unconsumed container tails are not walked by lazy ConfigSeqAccess / ConfigMapAccess.
+    assert_eq!(decode_wire_config::<(i64,)>(&arr_with_tail).unwrap(), (7,));
+    assert_eq!(decode_wire_config::<FirstMapEntryOnly>(&obj_with_tail).unwrap(), FirstMapEntryOnly(7));
+
+    // Visiting or explicitly ignoring the same tail via serde enforces MAX_CONFIG_DECODE_DEPTH.
+    let arr_visited = decode_wire_config::<(i64, IgnoredAny)>(&arr_with_tail).map(|(v, _)| v);
+    let obj_visited = decode_wire_config::<KeepOnly>(&obj_with_tail).map(|c| c.keep);
+    if expect_visited_ok {
+      assert_eq!(arr_visited.unwrap(), 7);
+      assert_eq!(obj_visited.unwrap(), 7);
+    } else {
+      assert_eq!(arr_visited.unwrap_err(), GuestError::DepthExceeded { max: MAX_CONFIG_DECODE_DEPTH });
+      assert_eq!(obj_visited.unwrap_err(), GuestError::DepthExceeded { max: MAX_CONFIG_DECODE_DEPTH });
+    }
+  }
+}

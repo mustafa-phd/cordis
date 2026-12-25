@@ -1316,3 +1316,184 @@ fn reentrant_encoding_pool_structured_logging_and_dispatch_semantics() {
   });
   assert_eq!(dispatch_typed::<u32, u32>(SERVICE_SERVER, "replace_and_call", &3).unwrap(), 40);
 }
+
+#[test]
+fn fast_logger_rejects_oversized_payloads_and_untrusted_size_hints_without_oom() {
+  let _guard = ResetGuard::new();
+
+  struct LyingHintIter<I> {
+    inner: I,
+    hint: (usize, Option<usize>),
+  }
+  impl<I: Iterator> Iterator for LyingHintIter<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<Self::Item> {
+      self.inner.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+      self.hint
+    }
+  }
+
+  let host_calls = Arc::new(AtomicUsize::new(0));
+  let host_calls_c = Arc::clone(&host_calls);
+  let last_entry = Arc::new(Mutex::new(None::<LogEntry>));
+  let last_entry_c = Arc::clone(&last_entry);
+
+  with_host_call_handler(
+    move |svc, method, payload| {
+      assert_eq!((svc, method), (SERVICE_LOGGER, "log"));
+      host_calls_c.fetch_add(1, Ordering::SeqCst);
+      *last_entry_c.lock().unwrap() = Some(decode(payload).map_err(|e| e.to_string())?);
+      encode(&()).map_err(|e| e.to_string())
+    },
+    || {
+      let oversized_msg = "a".repeat(DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 1);
+      let plain_logger = Logger::new("t");
+      let scoped_logger = Logger::new("t").with_field("k", "v");
+
+      // 1. 4 MiB + 1 byte message fails fast with PayloadTooLarge across all fast logger entrypoints.
+      for err in
+        [rpc::logger::info("t", &oversized_msg).unwrap_err(), plain_logger.info(&oversized_msg).unwrap_err(), scoped_logger.info_with(&oversized_msg, core::iter::empty::<(&str, &str)>()).unwrap_err()]
+      {
+        assert!(err.contains("exceeds limit"), "expected PayloadTooLarge, got: {err}");
+      }
+
+      // 2. Untrusted size_hint() == (usize::MAX, Some(usize::MAX)) fails fast with PayloadTooLarge without panicking or allocating.
+      let max_empty = LyingHintIter { inner: core::iter::empty::<(&str, &str)>(), hint: (usize::MAX, Some(usize::MAX)) };
+      let max_empty_with_defaults = LyingHintIter { inner: core::iter::empty::<(&str, &str)>(), hint: (usize::MAX, Some(usize::MAX)) };
+      let max_oversized = LyingHintIter { inner: core::iter::once(("k", oversized_msg.as_str())), hint: (usize::MAX, Some(usize::MAX)) };
+      for err in [plain_logger.info_with("ok", max_empty).unwrap_err(), scoped_logger.info_with("ok", max_empty_with_defaults).unwrap_err(), plain_logger.info_with("ok", max_oversized).unwrap_err()] {
+        assert!(err.contains("exceeds limit"), "expected PayloadTooLarge for usize::MAX size_hint, got: {err}");
+      }
+
+      // 3. Small size_hint() yielding an oversized field fails before copying/allocating the field payload.
+      let small_hint_huge_field = LyingHintIter { inner: core::iter::once(("big", oversized_msg.as_str())), hint: (1, Some(1)) };
+      assert!(plain_logger.info_with("ok", small_hint_huge_field).unwrap_err().contains("exceeds limit"));
+      assert_eq!(host_calls.load(Ordering::SeqCst), 0);
+
+      // 4. Untrusted non-exact size_hint() == (usize::MAX, None) with small data succeeds without panicking on Vec::with_capacity.
+      let non_exact_huge_hint = LyingHintIter { inner: [("k", "v")].into_iter(), hint: (usize::MAX, None) };
+      plain_logger.info_with("bounded", non_exact_huge_hint).unwrap();
+      assert_eq!(host_calls.load(Ordering::SeqCst), 1);
+      assert_eq!(*last_entry.lock().unwrap(), Some(LogEntry::info("t", "bounded").field("k", "v")));
+
+      // 5. Exact 4 MiB boundary: fits at DEFAULT_MAX_WIRE_PAYLOAD_BYTES, rejected at +1 byte.
+      // Wire bytes for target="t" (2B), level (1B), fields=0 (1B), msg len varint (3B for ~4MiB) => overhead = 7B.
+      let exact_msg = "b".repeat(DEFAULT_MAX_WIRE_PAYLOAD_BYTES - 7);
+      plain_logger.info(&exact_msg).unwrap();
+      assert_eq!(host_calls.load(Ordering::SeqCst), 2);
+      assert_eq!(last_entry.lock().unwrap().as_ref().unwrap().message.len(), exact_msg.len());
+
+      let over_by_one = "b".repeat(DEFAULT_MAX_WIRE_PAYLOAD_BYTES - 6);
+      assert!(plain_logger.info(&over_by_one).unwrap_err().contains("exceeds limit"));
+      assert_eq!(host_calls.load(Ordering::SeqCst), 2);
+    },
+  );
+}
+
+#[test]
+fn fast_logger_varint_boundaries_at_127_and_128_match_postcard() {
+  let _guard = ResetGuard::new();
+
+  let captured = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+  let captured_c = Arc::clone(&captured);
+
+  with_host_call_handler(
+    move |svc, method, payload| {
+      assert_eq!((svc, method), (SERVICE_LOGGER, "log"));
+      captured_c.lock().unwrap().push(payload.to_vec());
+      encode(&()).map_err(|e| e.to_string())
+    },
+    || {
+      // Table-driven ISO 29119 boundaries around 1-byte (127) vs 2-byte (128) varints.
+      // (target_len, msg_len, default_fields, extra_fields, key_len, val_len, non_exact_iter)
+      let cases = [
+        (127usize, 127usize, 0usize, 0usize, 1usize, 1usize, false),
+        (128, 128, 0, 0, 1, 1, false),
+        (4, 4, 127, 0, 1, 1, false),
+        (4, 4, 128, 0, 1, 1, false),
+        (4, 4, 0, 127, 1, 1, false),
+        (4, 4, 0, 128, 1, 1, false),
+        (4, 4, 64, 64, 1, 1, false),
+        (4, 4, 0, 128, 1, 1, true),
+        (4, 4, 1, 1, 127, 128, false),
+        (4, 4, 1, 1, 128, 127, false),
+      ];
+
+      for (target_len, msg_len, default_n, extra_n, key_len, val_len, non_exact) in cases {
+        let target = "t".repeat(target_len);
+        let msg = "m".repeat(msg_len);
+        let key_pad = "k".repeat(key_len.saturating_sub(1));
+        let val_pad = "v".repeat(val_len.saturating_sub(1));
+        let defaults: Vec<(String, String)> = (0..default_n).map(|i| (format!("d{i:03}{key_pad}")[..key_len].to_string(), format!("u{i:03}{val_pad}")[..val_len].to_string())).collect();
+        let extras: Vec<(String, String)> = (0..extra_n).map(|i| (format!("e{i:03}{key_pad}")[..key_len].to_string(), format!("w{i:03}{val_pad}")[..val_len].to_string())).collect();
+
+        let logger = Logger::new(target.clone()).with_fields(defaults.clone());
+        let expected = LogEntry { level: logger::LogLevel::Info, target, message: msg.clone(), fields: defaults.into_iter().chain(extras.clone()).collect() };
+
+        if extra_n == 0 {
+          logger.info(&msg).unwrap();
+        } else if non_exact {
+          logger.info_with(&msg, extras.iter().filter(|_| true).map(|(k, v)| (k.as_str(), v.as_str()))).unwrap();
+        } else {
+          logger.info_with(&msg, extras.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap();
+        }
+
+        let raw = captured.lock().unwrap().pop().expect("captured log payload");
+        assert_eq!(raw, encode(&expected).unwrap(), "wire mismatch for case ({target_len}, {msg_len}, {default_n}, {extra_n}, {key_len}, {val_len}, {non_exact})");
+        assert_eq!(decode::<LogEntry>(&raw).unwrap(), expected);
+      }
+    },
+  );
+}
+
+#[test]
+fn scratch_buf_nested_spills_and_run_disposers_clearing() {
+  let _guard = ResetGuard::new();
+
+  fn nested_call(remaining: usize, payload_len: usize) -> Result<String, GuestError> {
+    let body = format!("d{remaining}:{}", "x".repeat(payload_len));
+    with_host_call_handler(
+      move |svc, method, raw| {
+        assert_eq!((svc, method), ("scratch.test", "echo"));
+        let before: String = decode(raw).map_err(|e| e.to_string())?;
+        let inner = if remaining > 1 { nested_call(remaining - 1, payload_len).map_err(|e| e.to_string())? } else { String::from("leaf") };
+        // Re-decode outer scratch slice after nested calls unwind to prove zero aliasing/corruption.
+        let after: String = decode(raw).map_err(|e| e.to_string())?;
+        assert_eq!(before, after);
+        encode(&format!("{before}>{inner}")).map_err(|e| e.to_string())
+      },
+      || call::<String, String>("scratch.test", "echo", &body),
+    )
+  }
+
+  // Table-driven nesting depths spanning SCRATCH_PRIMARY (1), SCRATCH_SECONDARY (2),
+  // encode_bufs spill pool (3..=6, MAX_SCRATCH_POOL = 4), overflow drop (7), and >64 KiB cap discard.
+  for (depth, payload_len) in [(1usize, 16usize), (2, 16), (3, 16), (6, 32), (7, 32), (7, 32), (3, 70 * 1024)] {
+    let out = nested_call(depth, payload_len).unwrap();
+    assert!(out.starts_with(&format!("d{depth}:")) && out.ends_with(">leaf"), "unexpected nested output for depth={depth}, len={payload_len}");
+  }
+
+  // run_disposers() clears SCRATCH_PRIMARY, SCRATCH_SECONDARY, and encode_bufs and executes disposers LIFO,
+  // even when a disposer itself allocates a fresh scratch buffer via an encoded call.
+  let disposed = Arc::new(Mutex::new(Vec::<String>::new()));
+  let d1 = Arc::clone(&disposed);
+  on_dispose(move || {
+    let res = nested_call(3, 16).unwrap();
+    d1.lock().unwrap().push(format!("first:{res}"));
+  });
+  let d2 = Arc::clone(&disposed);
+  on_dispose(move || {
+    d2.lock().unwrap().push(String::from("second"));
+  });
+
+  run_disposers();
+  let log = disposed.lock().unwrap();
+  assert_eq!(log.len(), 2);
+  assert_eq!(log[0], "second");
+  assert!(log[1].starts_with("first:d3:") && log[1].ends_with(">leaf"));
+
+  // Subsequent nested calls after run_disposers() start with fresh scratch buffers cleanly.
+  assert!(nested_call(7, 24).unwrap().ends_with(">leaf"));
+}
