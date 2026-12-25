@@ -2470,6 +2470,28 @@ async fn static_files_multi_range_fallback_and_if_range_validation() {
 }
 
 #[cfg(feature = "static-files")]
+#[tokio::test]
+async fn static_files_range_unit_is_case_insensitive() {
+  for hdr in ["BYTES=0-10", "Bytes=0-10", " \tByTeS=0-10\t "] {
+    assert_eq!(parse_single_byte_range(hdr, 16), Ok(Some((0, 10))), "hdr={hdr:?}");
+  }
+  assert_eq!(parse_single_byte_range("BYTES=99-100", 16), Err("range"));
+  assert_eq!(parse_single_byte_range("items=0-10", 16), Ok(None));
+  assert_eq!(parse_single_byte_range("\u{00a0}BYTES=0-10", 16), Ok(None));
+
+  let app = StaticApp::no_comp("cordis-static-range-case", &[("sample.txt", b"0123456789abcdef")], |c| c.fallthrough = false).await;
+  for range in ["BYTES=0-10", "Bytes=0-10"] {
+    let r = send_get_hdr(&app.server, "/sample.txt", "range", range).await;
+    assert_eq!(
+      (r.status, r.header("content-range").as_deref(), r.header("content-length").as_deref(), r.body.as_slice()),
+      (206, Some("bytes 0-10/16"), Some("11"), &b"0123456789a"[..]),
+      "range={range:?}"
+    );
+  }
+  app.dispose().await;
+}
+
+#[cfg(feature = "static-files")]
 #[derive(Clone)]
 enum ReadAction {
   Overwrite(Vec<u8>),

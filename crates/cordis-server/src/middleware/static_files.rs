@@ -57,7 +57,11 @@ impl StaticConfig {
   }
 }
 pub fn parse_single_byte_range(hdr: &str, total: u64) -> Result<Option<(u64, u64)>, &'static str> {
-  let Some(spec) = crate::http::trim_http_ows(hdr).strip_prefix("bytes=") else { return Ok(None) };
+  let trimmed = crate::http::trim_http_ows(hdr);
+  if !trimmed.as_bytes().get(..6).is_some_and(|p| p.eq_ignore_ascii_case(b"bytes=")) {
+    return Ok(None);
+  }
+  let spec = &trimmed[6..];
   if spec.contains(',') {
     return Ok(None);
   }

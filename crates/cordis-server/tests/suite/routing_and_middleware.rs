@@ -1931,6 +1931,46 @@ async fn cors_preflight_origin_policies_reflect_and_error_reset() {
   dispose(&ctx_r).await;
 }
 
+#[cfg(feature = "cors")]
+#[tokio::test]
+async fn cors_preserves_preset_native_response_body() {
+  let (ctx, server) = start_no_comp().await;
+  let _preset = on_cascade::<ServerRequestEvent, _, _>(&ctx, |p, next| async move {
+    match p.req.path() {
+      "/preset-text" => {
+        p.res.text("preset-native-text");
+      }
+      "/preset-json" => {
+        p.res.json(&json!({ "ok": true, "source": "middleware" })).unwrap();
+      }
+      _ => {}
+    }
+    next().await
+  });
+  cors::register(&ctx, CorsConfig { origin: OriginPolicy::Exact("https://app.example".into()), credentials: true, exposed_headers: vec!["x-custom".into()], ..CorsConfig::default() }).unwrap();
+  get_sync(&server, &ctx, "/preset-text", |_, _| Ok(()));
+  get_sync(&server, &ctx, "/preset-json", |_, _| Ok(()));
+
+  let txt = send_get_hdr(&server, "/preset-text", "origin", "https://app.example").await;
+  assert_eq!((txt.status, txt.text().as_str()), (200, "preset-native-text"));
+  txt.assert_headers(&[("access-control-allow-origin", Some("https://app.example")), ("access-control-allow-credentials", Some("true")), ("access-control-expose-headers", Some("x-custom"))]);
+  assert!(txt.has_vary("origin"));
+
+  let js = send_get_hdr(&server, "/preset-json", "origin", "https://app.example").await;
+  assert_eq!((js.status, js.json::<Value>()), (200, json!({ "ok": true, "source": "middleware" })));
+  assert_eq!(js.header("access-control-allow-origin").as_deref(), Some("https://app.example"));
+  assert!(js.has_vary("origin"));
+
+  let unm = send_get_hdr(&server, "/preset-text", "origin", "https://other.example").await;
+  assert_eq!((unm.status, unm.text().as_str(), unm.header("access-control-allow-origin")), (200, "preset-native-text", None));
+  assert!(unm.has_vary("origin"));
+
+  let pre = send(&server, TestRequest::options("/preset-text").header("origin", "https://app.example").header("access-control-request-method", "GET")).await;
+  assert_eq!((pre.status, pre.body.as_slice()), (204, &b""[..]));
+  assert_eq!(pre.header("access-control-allow-origin").as_deref(), Some("https://app.example"));
+  dispose(&ctx).await;
+}
+
 // ---------------------------------------------------------------------------
 // ACL
 // ---------------------------------------------------------------------------
