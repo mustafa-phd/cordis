@@ -1386,3 +1386,177 @@ async fn local_copy_preserve_timestamps_dereference_and_confinement() {
     assert!(!root.join("esc_dir_dst/out_dir").exists());
   }
 }
+
+#[tokio::test]
+async fn local_watcher_bounded_seeding_prompt_startup_and_depth_limit() {
+  // 1. Deep (> MAX_SEED_DEPTH = 32) and wide directory tree: watch_with returns promptly without
+  //    blocking on synchronous traversal, tracks shallow dirs, and falls back cleanly on deep dirs.
+  let dir = TestDir::new("watch-bounded-seed");
+  let mut deep = dir.join("deep");
+  for i in 0..48 {
+    deep.push(format!("l{i}"));
+  }
+  std::fs::create_dir_all(&deep).unwrap();
+  for i in 0..128 {
+    dir.mkdir(&format!("wide/w{i}"));
+  }
+  dir.mkdir("shallow_dir");
+
+  let fs = confined_local_fs(&dir.url(""), FsPermissionSet::ALL);
+  let watcher = fs.watch_with(dir.url(""), WatchOptions { debounce_ms: Some(10), filter: None }).unwrap();
+  let (mut stream, _unsub) = watch_rx(&watcher);
+  wait_ready(&watcher).await;
+
+  // Immediate disposal during/after seeding exits cleanly without hanging.
+  let quick = fs.watch_with(dir.url(""), WatchOptions { debounce_ms: Some(10), filter: None }).unwrap();
+  quick.dispose();
+  assert!(quick.is_closed());
+
+  // Removing a shallow directory emits RemoveDir.
+  std::fs::remove_dir(dir.join("shallow_dir")).unwrap();
+  let ev_shallow = next_matching_event(&mut stream, Duration::from_secs(3), |_| {}, |e| e.kind == WatchEventKind::RemoveDir && e.url.as_str().ends_with("/shallow_dir/")).await;
+  assert!(ev_shallow.is_some(), "expected RemoveDir for shallow_dir");
+
+  // Removing a leaf directory beyond MAX_SEED_DEPTH still classifies cleanly via fallback.
+  std::fs::remove_dir(&deep).unwrap();
+  let ev_deep = next_matching_event(&mut stream, Duration::from_secs(3), |_| {}, |e| e.kind == WatchEventKind::RemoveDir && e.url.as_str().ends_with("/l47/")).await;
+  assert!(ev_deep.is_some(), "expected RemoveDir fallback for deep leaf directory");
+  watcher.dispose();
+
+  // 2. Excluded subtrees are skipped during initial seeding while included directories are tracked.
+  let fdir = TestDir::new("watch-seed-filter");
+  fdir.mkdir("included/sub");
+  fdir.mkdir("excluded/a/b/c");
+  let ffs = confined_local_fs(&fdir.url(""), FsPermissionSet::ALL);
+  let fwatch = ffs.watch_with(fdir.url(""), WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Patterns(vec!["included/**".into()])) }).unwrap();
+  let (mut fstream, _funsub) = watch_rx(&fwatch);
+  wait_ready(&fwatch).await;
+
+  std::fs::remove_dir(fdir.join("excluded/a/b/c")).unwrap();
+  std::fs::remove_dir(fdir.join("included/sub")).unwrap();
+  let mut leaked_excluded = false;
+  let ev_inc = next_matching_event(
+    &mut fstream,
+    Duration::from_secs(3),
+    |e| {
+      if e.url.as_str().contains("/excluded/") {
+        leaked_excluded = true;
+      }
+    },
+    |e| e.kind == WatchEventKind::RemoveDir && e.url.as_str().ends_with("/included/sub/"),
+  )
+  .await;
+  assert!(ev_inc.is_some(), "expected RemoveDir for included/sub");
+  assert!(!leaked_excluded, "excluded subtree must not emit events");
+  fwatch.dispose();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_watcher_confined_seeding_skips_symlinks_and_cycles() {
+  let root = TestDir::new("watch-seed-sym-root");
+  let outside = TestDir::new("watch-seed-sym-out");
+  outside.mkdir("ext_sub/nested");
+  outside.write("ext_sub/secret.txt", "classified");
+
+  root.mkdir("real_dir");
+  root.symlink(outside.path(), "escape_dir");
+  root.symlink(root.join("real_dir"), "internal_link");
+  // Cyclic symlink pointing to parent would loop infinitely if seeding followed symlinks.
+  root.symlink("..", "real_dir/self_cycle");
+
+  // 1. Confined watcher skips escaping, internal, and cyclic symlinks during seeding and runtime.
+  let cfs = confined_local_fs(&root.url(""), FsPermissionSet::ALL);
+  let cwatch = cfs.watch_with(root.url(""), WatchOptions { debounce_ms: Some(10), filter: None }).unwrap();
+  let (mut cstream, _cunsub) = watch_rx(&cwatch);
+  wait_ready(&cwatch).await;
+
+  outside.write("ext_sub/mutated.txt", "outside-change");
+  root.mkdir("created_inside");
+  let mut leaked_outside = false;
+  let ev_mk = next_matching_event(
+    &mut cstream,
+    Duration::from_secs(3),
+    |e| {
+      if e.url.as_str().contains("ext_sub") || e.url.as_str().contains("escape_dir") {
+        leaked_outside = true;
+      }
+    },
+    |e| e.kind == WatchEventKind::CreateDir && e.url.as_str().ends_with("/created_inside/"),
+  )
+  .await;
+  assert!(ev_mk.is_some(), "expected CreateDir for created_inside");
+  assert!(!leaked_outside, "confined watcher must not emit events from outside symlink target");
+
+  std::fs::remove_dir(root.join("created_inside")).unwrap();
+  let ev_rm = next_matching_event(&mut cstream, Duration::from_secs(3), |_| {}, |e| e.kind == WatchEventKind::RemoveDir && e.url.as_str().ends_with("/created_inside/")).await;
+  assert!(ev_rm.is_some(), "expected RemoveDir for created_inside");
+  cwatch.dispose();
+
+  // 2. Unconfined watcher also skips cyclic symlinks during seeding without hanging.
+  let ufs = local_fs();
+  let uwatch = ufs.watch_with(root.url(""), WatchOptions { debounce_ms: Some(10), filter: None }).unwrap();
+  let (mut ustream, _uunsub) = watch_rx(&uwatch);
+  wait_ready(&uwatch).await;
+
+  root.mkdir("unconfined_dir");
+  let ev_umk = next_matching_event(&mut ustream, Duration::from_secs(3), |_| {}, |e| e.kind == WatchEventKind::CreateDir && e.url.as_str().ends_with("/unconfined_dir/")).await;
+  assert!(ev_umk.is_some(), "expected CreateDir for unconfined_dir");
+  std::fs::remove_dir(root.join("unconfined_dir")).unwrap();
+  let ev_urm = next_matching_event(&mut ustream, Duration::from_secs(3), |_| {}, |e| e.kind == WatchEventKind::RemoveDir && e.url.as_str().ends_with("/unconfined_dir/")).await;
+  assert!(ev_urm.is_some(), "expected RemoveDir for unconfined_dir");
+  uwatch.dispose();
+}
+
+#[tokio::test]
+async fn local_watcher_runtime_directory_churn_and_remove_dir_tracking() {
+  let dir = TestDir::new("watch-dir-churn");
+  let fs = confined_local_fs(&dir.url(""), FsPermissionSet::ALL);
+  let watcher = fs.watch_with(dir.url(""), WatchOptions { debounce_ms: Some(10), filter: None }).unwrap();
+  let (mut stream, _unsub) = watch_rx(&watcher);
+  let changes = Arc::new(std::sync::Mutex::new(Vec::<url::Url>::new()));
+  let changes_cb = Arc::clone(&changes);
+  let _unsub_change = watcher.on_change(move |u| {
+    changes_cb.lock().expect("lock changes").push(u);
+  });
+  wait_ready(&watcher).await;
+
+  // Rapidly churn directories to exercise runtime known_dirs insertion, removal, and LRU tracking.
+  for i in 0..200 {
+    let p = dir.mkdir(&format!("churn_{i}"));
+    std::fs::remove_dir(p).unwrap();
+  }
+
+  // Create, observe, and rename a tracked directory after churn; verify RemoveDir / CreateDir classification.
+  dir.mkdir("tracked_after_churn");
+  let ev_mk = next_matching_event(&mut stream, Duration::from_secs(3), |_| {}, |e| e.kind == WatchEventKind::CreateDir && e.url.as_str().ends_with("/tracked_after_churn/")).await;
+  assert!(ev_mk.is_some(), "expected CreateDir for tracked_after_churn");
+
+  std::fs::rename(dir.join("tracked_after_churn"), dir.join("renamed_after_churn")).unwrap();
+  let (mut saw_rm, mut saw_new) = (false, false);
+  let _ = next_matching_event(
+    &mut stream,
+    Duration::from_secs(3),
+    |_| {},
+    |e| {
+      if e.kind == WatchEventKind::RemoveDir && e.url.as_str().ends_with("/tracked_after_churn/") {
+        saw_rm = true;
+      }
+      if e.kind == WatchEventKind::CreateDir && e.url.as_str().ends_with("/renamed_after_churn/") {
+        saw_new = true;
+      }
+      saw_rm && saw_new
+    },
+  )
+  .await;
+  assert!(saw_rm, "expected RemoveDir for renamed source directory after churn");
+  assert!(saw_new, "expected CreateDir for renamed destination directory after churn");
+
+  std::fs::remove_dir(dir.join("renamed_after_churn")).unwrap();
+  let ev_rm_final = next_matching_event(&mut stream, Duration::from_secs(3), |_| {}, |e| e.kind == WatchEventKind::RemoveDir && e.url.as_str().ends_with("/renamed_after_churn/")).await;
+  assert!(ev_rm_final.is_some(), "expected RemoveDir for final directory removal");
+
+  let recorded = changes.lock().expect("lock changes");
+  assert!(!recorded.iter().any(|u| u.as_str().contains("tracked_after_churn") || u.as_str().contains("renamed_after_churn")), "directory lifecycle events leaked into on_change: {recorded:?}");
+  watcher.dispose();
+}
