@@ -53,11 +53,13 @@ use tokio::sync::Notify;
 
 use crate::common::{
   FailingSerialize, TestRequest, TraceLog, all_sync, assert_hdrs, connect_loopback, dispose, get_sync, hdrs, head_sync, in_mem, inject_get, inject_get_raw, inject_raw, inject_req, no_comp_cfg,
-  observe_errors, ok_route, on_cascade, on_route_check, open_raw, open_raw_get, post_sync, prefix_text_fallback, read_keep_alive_response, root_text_fallback, send, send_get, send_get_hdr, send_post,
-  send_post_ct, send_raw, start_default, start_no_comp, start_server, start_with, text_route, trace_on_send, trace_pre_noop, trace_wrap_hdr, typed_get, wasm_typed,
+  observe_errors, ok_route, on_cascade, on_route_check, open_raw, open_raw_get, post_sync, read_keep_alive_response, send, send_get, send_get_hdr, send_post, send_post_ct, send_raw, start_default,
+  start_no_comp, start_server, start_with, text_route, trace_on_send, trace_pre_noop, trace_wrap_hdr, typed_get, wasm_typed,
 };
 #[cfg(feature = "tls")]
 use crate::common::{generate_ca, generate_leaf, run_tls_client};
+#[cfg(feature = "acl")]
+use crate::common::{prefix_text_fallback, root_text_fallback};
 
 #[tokio::test]
 async fn routing_params_wildcards_chaining_disposal_intercept_and_tcp_roundtrip() {
@@ -1368,7 +1370,7 @@ async fn cookies_no_content_redirects_and_postcard_body_limits() {
   let lo = send(&server, TestRequest::post("/logout")).await;
   assert_eq!(
     (lo.status(), lo.body().is_empty(), lo.header("content-type"), lo.headers().get_all("set-cookie")),
-    (204, true, None, vec!["session=; Max-Age=0; Domain=example.com; Path=/app; HttpOnly; Secure; SameSite=Strict"])
+    (204, true, None, vec!["session=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Domain=example.com; Path=/app; HttpOnly; Secure; SameSite=Strict"])
   );
 
   // Redirects + validation
@@ -1389,6 +1391,22 @@ async fn cookies_no_content_redirects_and_postcard_body_limits() {
   assert!(res.set_cookie("bad;name", "val", &CookieOptions::new()).is_err() && res.clear_cookie("bad;name", &CookieOptions::new()).is_err());
   let bad_ss = CookieOptions::new().with_same_site(SameSite::None).with_secure(false);
   assert!(res.set_cookie("ok", "val", &bad_ss).is_err() && res.clear_cookie("ok", &bad_ss).is_err());
+  let exp_hdr = format_set_cookie("sid", "v", &CookieOptions::new().with_expires(1_700_000_000)).unwrap();
+  assert!(exp_hdr.contains("; Expires=Tue, 14 Nov 2023 22:13:20 GMT") && !exp_hdr.contains("; Partitioned"));
+  for bad_exp in [253_402_300_800u64, u64::MAX] {
+    let o = CookieOptions::new().with_expires(bad_exp);
+    assert!(format_set_cookie("sid", "v", &o).is_err() && res.set_cookie("sid", "v", &o).is_err());
+  }
+  let bad_part = CookieOptions::new().with_partitioned(true);
+  assert!(format_set_cookie("chips", "v", &bad_part).is_err() && res.set_cookie("chips", "v", &bad_part).is_err() && res.clear_cookie("chips", &bad_part).is_err());
+  let chips_opts = CookieOptions::new().with_path("/embed").with_secure(true).with_same_site(SameSite::None).with_partitioned(true);
+  let chips_hdr = format_set_cookie("chips", "abc", &chips_opts).unwrap();
+  assert_eq!(chips_hdr, "chips=abc; Path=/embed; HttpOnly; Secure; SameSite=None; Partitioned");
+  let clear_res = Response::new();
+  clear_res.clear_cookie("chips", &chips_opts).unwrap();
+  assert_eq!(clear_res.header("set-cookie").as_deref(), Some("chips=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/embed; HttpOnly; Secure; SameSite=None; Partitioned"));
+  let legacy: CookieOptions = serde_json::from_str(r#"{"path":"/","domain":null,"max_age":null,"http_only":true,"secure":false,"same_site":"Lax"}"#).unwrap();
+  assert_eq!((legacy.expires, legacy.partitioned), (None, false));
 
   // Postcard roundtrip, depth/trailing rejection, and body limits (64B, 8MiB, Unlimited)
   let encoded = encode_postcard(&PostcardEcho { id: 7, label: "cordis".into(), tags: vec!["rust".into()] }).unwrap();

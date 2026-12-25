@@ -27,6 +27,8 @@ use cordis_fs::{
 use cordis_server::BodyLimit;
 #[cfg(any(feature = "compression", feature = "tls"))]
 use cordis_server::RouteOptions;
+#[cfg(any(feature = "compression", feature = "static-files"))]
+use cordis_server::Server;
 #[cfg(feature = "compression")]
 use cordis_server::compression::BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD;
 #[cfg(feature = "static-files")]
@@ -37,7 +39,7 @@ use cordis_server::sse::SSE_CONTENT_TYPE;
 use cordis_server::sse::{SseEvent, SseKeepAlive};
 #[cfg(feature = "static-files")]
 use cordis_server::static_files::{self, DotfilesPolicy, StaticConfig, parse_single_byte_range};
-use cordis_server::{BoxNativeByteStream, CompressionConfig, ErrorFormat, FinalizedBody, NativeBytes, Server, ServerError, Sse};
+use cordis_server::{BoxNativeByteStream, CompressionConfig, ErrorFormat, FinalizedBody, NativeBytes, ServerError, Sse};
 #[cfg(feature = "compression")]
 use cordis_server::{CompressionEncoding, HttpResponseData};
 #[cfg(feature = "static-files")]

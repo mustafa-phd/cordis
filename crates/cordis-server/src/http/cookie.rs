@@ -13,13 +13,17 @@ pub struct CookieOptions {
   pub path: Option<String>,
   pub domain: Option<String>,
   pub max_age: Option<i64>,
+  #[serde(default)]
+  pub expires: Option<u64>,
   pub http_only: bool,
   pub secure: bool,
   pub same_site: Option<SameSite>,
+  #[serde(default)]
+  pub partitioned: bool,
 }
 impl Default for CookieOptions {
   fn default() -> Self {
-    Self { path: Some("/".into()), domain: None, max_age: None, http_only: true, secure: false, same_site: Some(SameSite::Lax) }
+    Self { path: Some("/".into()), domain: None, max_age: None, expires: None, http_only: true, secure: false, same_site: Some(SameSite::Lax), partitioned: false }
   }
 }
 impl CookieOptions {
@@ -28,9 +32,11 @@ impl CookieOptions {
     pub fn with_path(mut self, p: impl Into<String>) -> Self => { self.path = Some(p.into()); self };
     pub fn with_domain(mut self, d: impl Into<String>) -> Self => { self.domain = Some(d.into()); self };
     pub fn with_max_age(mut self, secs: i64) -> Self => { self.max_age = Some(secs); self };
+    pub fn with_expires(mut self, unix_secs: u64) -> Self => { self.expires = Some(unix_secs); self };
     pub fn with_http_only(mut self, http_only: bool) -> Self => { self.http_only = http_only; self };
     pub fn with_secure(mut self, secure: bool) -> Self => { self.secure = secure; self };
     pub fn with_same_site(mut self, ss: SameSite) -> Self => { self.same_site = Some(ss); self };
+    pub fn with_partitioned(mut self, partitioned: bool) -> Self => { self.partitioned = partitioned; self };
   }
 }
 pub fn parse_cookie_header_into(header: &str, out: &mut HashMap<String, String>) {
@@ -58,10 +64,11 @@ const COOKIE_VAL_LUT: [bool; 256] = {
 pub fn format_set_cookie(name: &str, value: &str, opt: &CookieOptions) -> Res<String> {
   let inner = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(value);
   let ok_v = inner.bytes().all(|b| COOKIE_VAL_LUT[b as usize]);
-  if !cordis_http::is_valid_http_token(name) || !ok_v || (opt.same_site == Some(SameSite::None) && !opt.secure) {
+  if !cordis_http::is_valid_http_token(name) || !ok_v || ((opt.same_site == Some(SameSite::None) || opt.partitioned) && !opt.secure) {
     return Err(crate::ServerError::internal("invalid cookie"));
   }
-  let extra = opt.domain.as_ref().map_or(0, |d| 9 + d.len()) + opt.path.as_ref().map_or(0, |p| 7 + p.len()) + 56;
+  let expires = opt.expires.map(|ts| super::format_http_date(ts).ok_or_else(|| crate::ServerError::internal("invalid cookie attribute"))).transpose()?;
+  let extra = opt.domain.as_ref().map_or(0, |d| 9 + d.len()) + opt.path.as_ref().map_or(0, |p| 7 + p.len()) + expires.as_ref().map_or(0, |e| 10 + e.len()) + if opt.partitioned { 13 } else { 0 } + 56;
   let mut out = String::with_capacity(name.len() + 1 + value.len() + extra);
   out.push_str(name);
   out.push('=');
@@ -72,6 +79,10 @@ pub fn format_set_cookie(name: &str, value: &str, opt: &CookieOptions) -> Res<St
     if let Ok(s) = std::str::from_utf8(crate::fmt_i64(ma, &mut buf)) {
       out.push_str(s);
     }
+  }
+  if let Some(ref exp) = expires {
+    out.push_str("; Expires=");
+    out.push_str(exp);
   }
   if let Some(ref v) = opt.domain {
     if v.is_empty() || !v.bytes().all(|b| (0x20..=0x7E).contains(&b) && b != b';') {
@@ -99,6 +110,9 @@ pub fn format_set_cookie(name: &str, value: &str, opt: &CookieOptions) -> Res<St
       SameSite::Lax => "; SameSite=Lax",
       SameSite::None => "; SameSite=None",
     });
+  }
+  if opt.partitioned {
+    out.push_str("; Partitioned");
   }
   Ok(out)
 }
