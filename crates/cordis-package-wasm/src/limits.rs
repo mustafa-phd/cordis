@@ -117,9 +117,7 @@ mod native {
     pub max_wasi_resources: usize,
     pub event_queue_capacity: usize,
     pub max_cached_components: usize,
-    pub max_concurrent_instances: usize,
-    pub prewarm_instances: usize,
-    pub min_idle_instances: usize,
+    pub max_concurrent_instances: Option<usize>,
     pub enable_pooling_allocator: bool,
     pub pool_total_component_instances: u32,
     pub pool_total_memories: u32,
@@ -185,9 +183,7 @@ mod native {
         max_wasi_resources: DEFAULT_MAX_WASI_RESOURCES,
         event_queue_capacity: DEFAULT_EVENT_QUEUE_CAPACITY,
         max_cached_components: DEFAULT_MAX_CACHED_COMPONENTS,
-        max_concurrent_instances: 1,
-        prewarm_instances: 1,
-        min_idle_instances: 1,
+        max_concurrent_instances: None,
         enable_pooling_allocator: true,
         pool_total_component_instances: DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES,
         pool_total_memories: DEFAULT_POOL_TOTAL_MEMORIES,
@@ -218,6 +214,7 @@ mod native {
     }
     pub fn validate(&self) -> Result<(), WasmHostError> {
       for (bad, name) in [
+        (self.max_concurrent_instances == Some(0), "max_concurrent_instances"),
         (self.epoch_tick_interval == Some(Duration::ZERO), "epoch_tick_interval"),
         (self.max_invocations_per_instance == Some(0), "max_invocations_per_instance"),
         (self.max_idle_memory_bytes == Some(0), "max_idle_memory_bytes"),
@@ -261,7 +258,10 @@ mod native {
       cf!(and wasi_allow_stdout, wasi_allow_stderr, wasi_allow_env, wasi_allow_args, wasi_allow_wall_clock, wasi_allow_monotonic_clock);
       o.min_timer_interval_ms = self.min_timer_interval_ms.max(c.min_timer_interval_ms);
       o.init_fuel = clamp_opt(self.effective_init_fuel(), c.effective_init_fuel(), Ord::min);
-      cf!(opt_min initial_fuel, dispose_fuel, epoch_deadline, max_call_duration, fuel_async_yield_interval, max_host_calls, max_invocations_per_instance, max_idle_memory_bytes, idle_ttl);
+      cf!(
+        opt_min max_concurrent_instances, initial_fuel, dispose_fuel, epoch_deadline, max_call_duration, fuel_async_yield_interval, max_host_calls, max_invocations_per_instance, max_idle_memory_bytes,
+        idle_ttl
+      );
       o.host_call_fuel_cost = clamp_opt(self.host_call_fuel_cost, c.host_call_fuel_cost, Ord::max);
       o
     }
