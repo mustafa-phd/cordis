@@ -67,6 +67,7 @@ struct BoundedMutVec<'a> {
 impl Flavor for BoundedMutVec<'_> {
   type Output = ();
 
+  #[inline]
   fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
     let next_len = self.buf.len().saturating_add(1);
     if next_len > self.limit {
@@ -77,6 +78,7 @@ impl Flavor for BoundedMutVec<'_> {
     Ok(())
   }
 
+  #[inline]
   fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
     let next_len = self.buf.len().saturating_add(data.len());
     if next_len > self.limit {
@@ -87,12 +89,14 @@ impl Flavor for BoundedMutVec<'_> {
     Ok(())
   }
 
+  #[inline]
   fn finalize(self) -> Result<Self::Output, postcard::Error> {
     Ok(())
   }
 }
 
 #[doc(hidden)]
+#[inline]
 pub fn encode_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, max_bytes: usize) -> Result<(), GuestError> {
   buf.clear();
   let mut overflow_size = None;
@@ -123,12 +127,29 @@ pub fn encode_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, 
 /// ));
 /// # Ok::<(), GuestError>(())
 /// ```
+#[inline]
 pub fn encode_bounded<T: Serialize + ?Sized>(value: &T, max_bytes: usize) -> Result<Vec<u8>, GuestError> {
   let mut buf = Vec::with_capacity(INITIAL_ENCODE_CAPACITY.min(max_bytes));
   encode_into_bounded(value, &mut buf, max_bytes)?;
   Ok(buf)
 }
 
+/// Zero-copy bounded decoder for flat (non-recursive) postcard structs.
+/// Enforces `max_bytes` and rejects trailing unread bytes identically to [`decode_bounded`].
+#[doc(hidden)]
+#[inline]
+pub fn decode_bounded_borrowed<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8], max_bytes: usize) -> Result<T, GuestError> {
+  if bytes.len() > max_bytes {
+    return Err(GuestError::PayloadTooLarge { size: bytes.len(), limit: max_bytes });
+  }
+  let (val, rest) = postcard::take_from_bytes::<T>(bytes)?;
+  if !rest.is_empty() {
+    return Err(GuestError::TrailingBytes { remaining: rest.len() });
+  }
+  Ok(val)
+}
+
+#[inline]
 pub fn decode_bounded_with_depth<T: DeserializeOwned>(bytes: &[u8], max_bytes: usize, max_depth: usize) -> Result<T, GuestError> {
   decode_postcard_with_limits(bytes, max_bytes, max_depth).map_err(|err| match err {
     PostcardDecodeError::PayloadTooLarge { actual, max } => GuestError::PayloadTooLarge { size: actual, limit: max },
@@ -138,14 +159,17 @@ pub fn decode_bounded_with_depth<T: DeserializeOwned>(bytes: &[u8], max_bytes: u
   })
 }
 
+#[inline]
 pub fn decode_bounded<T: DeserializeOwned>(bytes: &[u8], max_bytes: usize) -> Result<T, GuestError> {
   decode_bounded_with_depth(bytes, max_bytes, DEFAULT_MAX_WIRE_DEPTH)
 }
 
+#[inline]
 pub fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, GuestError> {
   encode_bounded(value, DEFAULT_MAX_WIRE_PAYLOAD_BYTES)
 }
 
+#[inline]
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError> {
   decode_bounded(bytes, DEFAULT_MAX_WIRE_PAYLOAD_BYTES)
 }

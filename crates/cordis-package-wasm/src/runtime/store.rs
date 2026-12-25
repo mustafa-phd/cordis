@@ -60,27 +60,35 @@ pub(super) struct BoundedStdioBuffer {
 
 #[derive(Clone)]
 pub(super) struct BoundedStdioStream {
-  pub(super) buffer: Arc<Mutex<BoundedStdioBuffer>>,
+  pub(super) buffer: Option<Arc<Mutex<BoundedStdioBuffer>>>,
   pub(super) max_line_bytes: usize,
   pub(super) max_buffer_bytes: usize,
-  pub(super) non_empty: Arc<AtomicBool>,
+  pub(super) non_empty: Option<Arc<AtomicBool>>,
 }
 
 impl BoundedStdioStream {
   pub(super) fn new(max_line_bytes: usize, max_buffer_bytes: usize) -> Self {
-    Self { buffer: Arc::new(Mutex::new(BoundedStdioBuffer::default())), max_line_bytes: max_line_bytes.min(max_buffer_bytes), max_buffer_bytes, non_empty: Arc::new(AtomicBool::new(false)) }
+    let max_line_bytes = max_line_bytes.min(max_buffer_bytes);
+    if max_buffer_bytes == 0 || max_line_bytes == 0 {
+      return Self::disabled();
+    }
+    Self { buffer: Some(Arc::new(Mutex::new(BoundedStdioBuffer::default()))), max_line_bytes, max_buffer_bytes, non_empty: Some(Arc::new(AtomicBool::new(false))) }
   }
   pub(super) fn disabled() -> Self {
-    Self::new(0, 0)
+    Self { buffer: None, max_line_bytes: 0, max_buffer_bytes: 0, non_empty: None }
   }
+  #[inline]
   pub(super) fn is_non_empty(&self) -> bool {
-    self.non_empty.load(Ordering::Acquire)
+    self.non_empty.as_ref().is_some_and(|b| b.load(Ordering::Acquire))
   }
   pub(super) fn write_bytes(&self, bytes: &[u8]) {
-    if self.max_buffer_bytes == 0 || self.max_line_bytes == 0 || bytes.is_empty() {
+    let (Some(buffer), Some(non_empty)) = (&self.buffer, &self.non_empty) else {
+      return;
+    };
+    if bytes.is_empty() {
       return;
     }
-    let mut g = lock(&self.buffer);
+    let mut g = lock(buffer);
     let mut cursor = bytes;
     while !cursor.is_empty() && g.bytes.len() < self.max_buffer_bytes {
       let (seg, nl, rest) = match cursor.iter().position(|&b| b == b'\n') {
@@ -92,13 +100,13 @@ impl BoundedStdioStream {
         if take > 0 {
           g.bytes.extend_from_slice(&seg[..take]);
           g.current_line_len = g.current_line_len.saturating_add(take);
-          self.non_empty.store(true, Ordering::Release);
+          non_empty.store(true, Ordering::Release);
         }
       }
       if nl {
         if g.bytes.len() < self.max_buffer_bytes {
           g.bytes.push(b'\n');
-          self.non_empty.store(true, Ordering::Release);
+          non_empty.store(true, Ordering::Release);
         }
         g.current_line_len = 0;
       }
@@ -106,11 +114,14 @@ impl BoundedStdioStream {
     }
   }
   pub(super) fn drain_bytes(&self) -> Vec<u8> {
-    if !self.is_non_empty() {
+    let (Some(buffer), Some(non_empty)) = (&self.buffer, &self.non_empty) else {
+      return Vec::new();
+    };
+    if !non_empty.load(Ordering::Acquire) {
       return Vec::new();
     }
-    let mut g = lock(&self.buffer);
-    self.non_empty.store(false, Ordering::Release);
+    let mut g = lock(buffer);
+    non_empty.store(false, Ordering::Release);
     g.current_line_len = 0;
     std::mem::take(&mut g.bytes)
   }
@@ -205,8 +216,12 @@ pub struct WasmStoreState {
   pub(super) variables_store: Option<crate::stores::VariablesStore>,
   pub(super) stdout_stream: BoundedStdioStream,
   pub(super) stderr_stream: BoundedStdioStream,
+  pub(super) stdio_enabled: bool,
   pub(super) max_stdio_line_bytes: usize,
   pub(super) max_stdio_buffer_bytes: usize,
+  pub(super) max_payload_bytes: usize,
+  pub(super) max_host_calls: Option<u32>,
+  pub(super) host_call_fuel_cost: u64,
   pub(super) log_sink: Option<WasmLogSink>,
   pub(super) ctx: Context,
   pub(super) root_ctx: Context,
@@ -214,9 +229,11 @@ pub struct WasmStoreState {
   pub(super) inject: Inject,
   pub(super) caller_context: Arc<WasmRpcCallerContext>,
   pub(super) event_tx: mpsc::Sender<SharedWasmEvent>,
+  pub(super) event_delivery: Arc<super::engine::LazyEventDelivery>,
   pub(super) observer: Option<WasmPluginObserver>,
   pub(super) slot_id: u64,
   pub(super) resources: Arc<PluginResourceRegistry>,
+  pub(super) last_service: Option<(Arc<str>, Arc<WasmRpcService>)>,
   pub(super) service_cache: HashMap<String, Arc<WasmRpcService>>,
   pub(super) service_cache_epoch: (u64, u64),
   pub(super) host_calls_used: u32,
@@ -242,18 +259,33 @@ impl WasmStoreState {
 
   #[allow(clippy::too_many_arguments)]
   pub(super) fn new_with_capabilities(
-    plugin_name: Arc<str>, ctx: Context, inject: Inject, limits: Arc<WasmResourceLimits>, wp: &WasmWasiPolicy, fs_root: Option<Arc<str>>, cap: &WasmCapabilitySet, capability_source: CapabilitySource,
-    event_tx: mpsc::Sender<SharedWasmEvent>, observer: Option<WasmPluginObserver>, handle_slot: Option<WasmPluginHandleSlot>, resources: Arc<PluginResourceRegistry>, log_sink: Option<WasmLogSink>,
-    trusted: bool, #[cfg(feature = "wasi-http")] wasi_http: wasi_http::WasiHttpHostState, #[cfg(feature = "wasi-cloud")] kv_store: Option<crate::stores::KvStore>,
+    plugin_name: Arc<str>, ctx: Context, root_ctx: Context, wire: Option<Arc<Wire>>, inject: Inject, limits: Arc<WasmResourceLimits>, wp: &WasmWasiPolicy, fs_root: Option<Arc<str>>,
+    cap: &WasmCapabilitySet, capability_source: CapabilitySource, event_tx: mpsc::Sender<SharedWasmEvent>, event_delivery: Arc<super::engine::LazyEventDelivery>, observer: Option<WasmPluginObserver>,
+    handle_slot: Option<WasmPluginHandleSlot>, resources: Arc<PluginResourceRegistry>, log_sink: Option<WasmLogSink>, trusted: bool,
+    #[cfg(feature = "wasi-http")] wasi_http: wasi_http::WasiHttpHostState, #[cfg(feature = "wasi-cloud")] kv_store: Option<crate::stores::KvStore>,
     #[cfg(feature = "wasi-cloud")] variables_store: Option<crate::stores::VariablesStore>,
   ) -> Result<Self, WasmHostError> {
     let slot_id = resources.alloc_slot_id();
     let max_buf = wp.max_stdio_buffer_bytes.unwrap_or(limits.effective_max_stdio_buffer_bytes()).min(limits.effective_max_stdio_buffer_bytes());
     let max_line = wp.max_stdio_line_bytes.unwrap_or(limits.effective_max_stdio_line_bytes()).min(limits.effective_max_stdio_line_bytes()).min(max_buf);
-    let mk = |allow: bool| if allow { BoundedStdioStream::new(max_line, max_buf) } else { BoundedStdioStream::disabled() };
-    let (stdout_stream, stderr_stream) = (mk(wp.effective_allow_stdout()), mk(wp.effective_allow_stderr()));
+    let allow_out = wp.effective_allow_stdout() && max_buf > 0 && max_line > 0;
+    let allow_err = wp.effective_allow_stderr() && max_buf > 0 && max_line > 0;
+    let stdio_enabled = allow_out || allow_err;
     let mut wb = wasmtime_wasi::WasiCtxBuilder::new();
-    wb.stdout(stdout_stream.clone()).stderr(stderr_stream.clone());
+    let stdout_stream = if allow_out {
+      let s = BoundedStdioStream::new(max_line, max_buf);
+      wb.stdout(s.clone());
+      s
+    } else {
+      BoundedStdioStream::disabled()
+    };
+    let stderr_stream = if allow_err {
+      let s = BoundedStdioStream::new(max_line, max_buf);
+      wb.stderr(s.clone());
+      s
+    } else {
+      BoundedStdioStream::disabled()
+    };
     if !wp.args.is_empty() {
       wb.args(&wp.args);
     }
@@ -283,6 +315,9 @@ impl WasmStoreState {
     let store_limits = TrackingStoreLimits::new(limits.build_store_limits());
     let invocation_fuel_budget = limits.effective_init_fuel();
     let max_wasi_resources = limits.max_wasi_resources.max(1);
+    let max_payload_bytes = limits.max_payload_bytes;
+    let max_host_calls = limits.max_host_calls;
+    let host_call_fuel_cost = limits.host_call_fuel_cost.unwrap_or(0);
     let mut wasi_table = wasmtime_wasi::ResourceTable::new();
     wasi_table.set_max_capacity(max_wasi_resources);
     let caller_context = Arc::new(WasmRpcCallerContext {
@@ -298,8 +333,6 @@ impl WasmStoreState {
       active_event_hops: Arc::new(AtomicU8::new(0)),
       is_reapply: Arc::new(AtomicBool::new(false)),
     });
-    let root_ctx = ctx.root();
-    let wire = Wire::for_context(&root_ctx).ok();
     let service_cache_epoch = (resources.service_epoch(), wire.as_ref().map_or(0, |w| w.service_epoch()));
     Ok(Self {
       limits: store_limits,
@@ -317,8 +350,12 @@ impl WasmStoreState {
       variables_store,
       stdout_stream,
       stderr_stream,
+      stdio_enabled,
       max_stdio_line_bytes: max_line,
       max_stdio_buffer_bytes: max_buf,
+      max_payload_bytes,
+      max_host_calls,
+      host_call_fuel_cost,
       log_sink,
       ctx,
       root_ctx,
@@ -326,9 +363,11 @@ impl WasmStoreState {
       inject,
       caller_context,
       event_tx,
+      event_delivery,
       observer,
       slot_id,
       service_cache_epoch,
+      last_service: None,
       service_cache: HashMap::new(),
       resources,
       host_calls_used: 0,
@@ -395,8 +434,9 @@ impl WasmStoreState {
     }
   }
 
+  #[inline]
   pub(super) fn flush_stdio_inner(&mut self, take_excerpt: bool) -> Option<String> {
-    if !self.stdout_stream.is_non_empty() && !self.stderr_stream.is_non_empty() {
+    if !self.stdio_enabled || (!self.stdout_stream.is_non_empty() && !self.stderr_stream.is_non_empty()) {
       return None;
     }
     let (out, err) = (self.stdout_stream.drain_bytes(), self.stderr_stream.drain_bytes());
@@ -424,13 +464,15 @@ impl WasmStoreState {
     self.flush_stdio_inner(true)
   }
 
+  #[inline]
   pub(super) fn check_payload_size(&self, len: usize) -> Result<(), String> {
-    let max = self.caller_context.max_payload_bytes();
+    let max = self.max_payload_bytes;
     (len <= max).then_some(()).ok_or_else(|| format!("payload size {len} exceeds maximum allowed {max} bytes"))
   }
 
+  #[inline]
   pub(super) fn check_ident_len(&self, kind: &str, value: &str) -> Result<(), String> {
-    let max = MAX_HOST_IDENT_BYTES.min(self.caller_context.max_payload_bytes());
+    let max = MAX_HOST_IDENT_BYTES.min(self.max_payload_bytes);
     (value.len() <= max).then_some(()).ok_or_else(|| format!("{kind} length {} exceeds maximum allowed {max} bytes", value.len()))
   }
 
@@ -451,16 +493,21 @@ impl WasmStoreState {
     self.wire.as_deref()
   }
 
+  #[inline]
   pub(super) fn sync_service_cache_epoch(&mut self) -> bool {
     let ctx_epoch = self.resources.service_epoch();
     if ctx_epoch == UNCACHED_SERVICE_EPOCH {
-      self.service_cache.clear();
+      if self.last_service.is_some() || !self.service_cache.is_empty() {
+        self.last_service = None;
+        self.service_cache.clear();
+      }
       self.service_cache_epoch = (ctx_epoch, 0);
       return false;
     }
     let wire_epoch = self.cached_wire_ref().map_or(0, |w| w.service_epoch());
     let cur = (ctx_epoch, wire_epoch);
     if self.service_cache_epoch != cur {
+      self.last_service = None;
       self.service_cache.clear();
       self.service_cache_epoch = cur;
     }
@@ -469,12 +516,22 @@ impl WasmStoreState {
 
   pub(super) fn resolve_rpc_service(&mut self, service: &str) -> Result<Arc<WasmRpcService>, String> {
     let cacheable = self.sync_service_cache_epoch();
-    if cacheable && let Some(cached) = self.service_cache.get(service) {
-      return Ok(Arc::clone(cached));
+    if cacheable {
+      if let Some((k, svc)) = &self.last_service
+        && k.as_ref() == service
+      {
+        return Ok(Arc::clone(svc));
+      }
+      if let Some(cached) = self.service_cache.get(service) {
+        let svc = Arc::clone(cached);
+        self.last_service = Some((Arc::from(service), Arc::clone(&svc)));
+        return Ok(svc);
+      }
     }
     let resolved = self.ctx.get_named::<WasmRpcService>(service).map(|svc| svc.into_inner()).or_else(|| self.cached_wire_ref().and_then(|wire| wire.get_service(service)));
     if let Some(svc) = resolved {
       if cacheable {
+        self.last_service = Some((Arc::from(service), Arc::clone(&svc)));
         self.service_cache.insert(service.to_owned(), Arc::clone(&svc));
       }
       return Ok(svc);
@@ -503,6 +560,7 @@ impl WasmStoreState {
   }
 
   pub(super) fn host_subscribe_validated(&mut self, topic: String) -> Result<(), String> {
+    self.event_delivery.ensure_started();
     self.resources.subscribe(self.slot_id, &self.root_ctx, topic, self.event_tx.clone(), self.observer.clone())
   }
 
@@ -595,25 +653,28 @@ impl WasmStoreState {
   }
 }
 
+#[inline]
 pub(super) fn charge_host_call(store: &mut StoreContextMut<'_, WasmStoreState>, import_name: &str) -> wasmtime::Result<Result<(), String>> {
-  let next_calls = store.data().host_calls_used.saturating_add(1);
-  if let Some(max_calls) = store.data().caller_context.limits.max_host_calls
+  let state = store.data();
+  let next_calls = state.host_calls_used.saturating_add(1);
+  if let Some(max_calls) = state.max_host_calls
     && next_calls > max_calls
   {
     return Ok(Err(format!("host call limit exceeded on `{import_name}`: max {max_calls} host calls per invocation")));
   }
-  let fuel_cost = store.data().caller_context.limits.host_call_fuel_cost.unwrap_or(0);
-  if fuel_cost > 0
-    && let Ok(remaining) = store.get_fuel()
-  {
-    if store.data().invocation_fuel_budget.is_some() {
-      if remaining < fuel_cost {
-        let _ = store.set_fuel(0);
-        return Err(wasmtime::Error::from(Trap::OutOfFuel));
+  let fuel_cost = state.host_call_fuel_cost;
+  if fuel_cost > 0 {
+    let has_budget = state.invocation_fuel_budget.is_some();
+    if let Ok(remaining) = store.get_fuel() {
+      if has_budget {
+        if remaining < fuel_cost {
+          let _ = store.set_fuel(0);
+          return Err(wasmtime::Error::from(Trap::OutOfFuel));
+        }
+        store.set_fuel(remaining - fuel_cost)?;
+      } else {
+        let _ = store.set_fuel(remaining.saturating_sub(fuel_cost));
       }
-      store.set_fuel(remaining - fuel_cost)?;
-    } else {
-      let _ = store.set_fuel(remaining.saturating_sub(fuel_cost));
     }
   }
   store.data_mut().host_calls_used = next_calls;
@@ -696,7 +757,17 @@ pub(super) fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtim
       };
       let payload_slice = payload.as_le_slice(&store);
       let state = store.data();
-      let cached_ref = if cacheable { state.service_cache.get(svc_str.as_ref()) } else { None };
+      let cached_ref = if cacheable {
+        if let Some((k, svc)) = &state.last_service
+          && k.as_ref() == svc_str.as_ref()
+        {
+          Some(svc)
+        } else {
+          state.service_cache.get(svc_str.as_ref())
+        }
+      } else {
+        None
+      };
       if let Some(svc) = cached_ref {
         // Services only enter `service_cache` after passing `validate_host_call` (ident len + capability).
         if let Err(err) = state.check_ident_len("rpc method name", &meth_str).and_then(|()| state.check_payload_size(payload_slice.len())) {

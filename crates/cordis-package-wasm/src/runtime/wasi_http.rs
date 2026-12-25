@@ -6,8 +6,7 @@ use cordis_http::{
   is_valid_http_field_value, is_valid_http_token,
 };
 use futures_util::{StreamExt, stream};
-use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -177,12 +176,29 @@ impl TrackedHttpResource {
 pub(super) struct WasiHttpTaskTracker {
   tasks: Vec<tokio::task::AbortHandle>,
   permits: Vec<Arc<Mutex<Option<OwnedSemaphorePermit>>>>,
-  child_pollables: HashMap<u32, TrackedHttpResource>,
-  resources: HashMap<u32, TrackedHttpResource>,
+  child_pollables: Vec<(u32, TrackedHttpResource)>,
+  resources: Vec<(u32, TrackedHttpResource)>,
   peak_tracked: usize,
 }
 
 impl WasiHttpTaskTracker {
+  #[inline]
+  fn remove_by_rep(list: &mut Vec<(u32, TrackedHttpResource)>, rep: u32) {
+    if let Some(pos) = list.iter().rposition(|(r, _)| *r == rep) {
+      list.swap_remove(pos);
+    }
+  }
+
+  #[inline]
+  fn upsert_by_rep(list: &mut Vec<(u32, TrackedHttpResource)>, rep: u32, val: TrackedHttpResource) {
+    if let Some((_, existing)) = list.iter_mut().rev().find(|(r, _)| *r == rep) {
+      *existing = val;
+    } else {
+      list.push((rep, val));
+    }
+  }
+
+  #[inline]
   fn record_peak(&mut self) {
     self.peak_tracked = self.peak_tracked.max(self.resources.len() + self.child_pollables.len());
   }
@@ -201,33 +217,44 @@ impl WasiHttpTaskTracker {
   fn push_resource<T: Send + 'static>(&mut self, table: &mut ResourceTable, val: T) -> Result<Resource<T>, wasmtime_wasi::ResourceTableError> {
     let res = table.push(val)?;
     let rep = res.rep();
-    self.child_pollables.remove(&rep);
-    self.resources.insert(rep, TrackedHttpResource::Typed(rep, delete_typed_resource::<T>, collect_child_pollables::<T>));
+    if !self.child_pollables.is_empty() {
+      Self::remove_by_rep(&mut self.child_pollables, rep);
+    }
+    Self::upsert_by_rep(&mut self.resources, rep, TrackedHttpResource::Typed(rep, delete_typed_resource::<T>, collect_child_pollables::<T>));
     self.record_peak();
     Ok(res)
   }
 
   fn track_input_stream(&mut self, rep: u32, token: &Arc<()>) {
-    self.child_pollables.remove(&rep);
-    self.resources.insert(rep, TrackedHttpResource::InputStream(rep, Arc::downgrade(token)));
+    if !self.child_pollables.is_empty() {
+      Self::remove_by_rep(&mut self.child_pollables, rep);
+    }
+    Self::upsert_by_rep(&mut self.resources, rep, TrackedHttpResource::InputStream(rep, Arc::downgrade(token)));
     self.record_peak();
   }
 
   fn track_output_stream(&mut self, rep: u32, token: &Arc<()>) {
-    self.child_pollables.remove(&rep);
-    self.resources.insert(rep, TrackedHttpResource::OutputStream(rep, Arc::downgrade(token)));
+    if !self.child_pollables.is_empty() {
+      Self::remove_by_rep(&mut self.child_pollables, rep);
+    }
+    Self::upsert_by_rep(&mut self.resources, rep, TrackedHttpResource::OutputStream(rep, Arc::downgrade(token)));
     self.record_peak();
   }
 
   fn track_child_pollable<P: Send + 'static>(&mut self, pollable_rep: u32, parent_rep: u32) {
-    self.resources.remove(&pollable_rep);
-    self.child_pollables.insert(pollable_rep, TrackedHttpResource::ChildPollable { pollable_rep, parent_rep, has_exact_child: parent_has_exact_child::<P> });
+    if !self.resources.is_empty() {
+      Self::remove_by_rep(&mut self.resources, pollable_rep);
+    }
+    Self::upsert_by_rep(&mut self.child_pollables, pollable_rep, TrackedHttpResource::ChildPollable { pollable_rep, parent_rep, has_exact_child: parent_has_exact_child::<P> });
     self.record_peak();
   }
 
+  #[inline]
   fn untrack_resource(&mut self, rep: u32) {
-    self.resources.remove(&rep);
-    self.child_pollables.remove(&rep);
+    Self::remove_by_rep(&mut self.resources, rep);
+    if !self.child_pollables.is_empty() {
+      Self::remove_by_rep(&mut self.child_pollables, rep);
+    }
   }
 
   pub(super) fn abort_all(&mut self) {
@@ -247,11 +274,11 @@ impl WasiHttpTaskTracker {
     }
     self.abort_all();
     // Delete child pollables before parent resources, verifying exact child membership.
-    for (_, entry) in self.child_pollables.drain() {
+    for (_, entry) in self.child_pollables.drain(..) {
       let _ = entry.delete_from(table);
     }
     let mut deferred = Vec::new();
-    for (_, entry) in self.resources.drain() {
+    for (_, entry) in self.resources.drain(..) {
       if entry.delete_from(table) {
         deferred.push(entry);
       }
@@ -291,14 +318,8 @@ impl Drop for WasiHttpTaskTracker {
 
 #[derive(Default)]
 struct FieldsInner {
-  entries: HashMap<String, Vec<Bytes>>,
-  entry_count: usize,
+  entries: Vec<(String, Vec<u8>)>,
   total_bytes: usize,
-}
-
-#[inline]
-fn lower_key(name: &str) -> Cow<'_, str> {
-  if name.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(name.to_ascii_lowercase()) } else { Cow::Borrowed(name) }
 }
 
 fn validate_header_name(name: &str) -> Result<(), HeaderError> {
@@ -323,27 +344,26 @@ fn validate_header_value(value: &[u8]) -> Result<(), HeaderError> {
 
 impl FieldsInner {
   fn from_entries_unchecked_immutable(entries: Vec<(String, Vec<u8>)>) -> Self {
-    let mut out = Self::default();
-    for (k, v) in entries {
-      if out.entry_count >= MAX_WASI_HTTP_HEADERS {
+    let mut out = Self { entries: Vec::with_capacity(entries.len().min(MAX_WASI_HTTP_HEADERS)), total_bytes: 0 };
+    for (mut k, v) in entries {
+      if out.entries.len() >= MAX_WASI_HTTP_HEADERS {
         break;
       }
       let add = k.len().saturating_add(v.len());
       if out.total_bytes.saturating_add(add) > MAX_WASI_HTTP_TOTAL_HEADER_BYTES {
         break;
       }
-      let key = lower_key(&k).into_owned();
+      k.make_ascii_lowercase();
       out.total_bytes = out.total_bytes.saturating_add(add);
-      out.entry_count += 1;
-      out.entries.entry(key).or_default().push(Bytes::from(v));
+      out.entries.push((k, v));
     }
     out
   }
 
-  fn append(&mut self, name: String, value: Vec<u8>) -> Result<(), HeaderError> {
+  fn append(&mut self, mut name: String, value: Vec<u8>) -> Result<(), HeaderError> {
     validate_header_name(&name)?;
     validate_header_value(&value)?;
-    if self.entry_count >= MAX_WASI_HTTP_HEADERS {
+    if self.entries.len() >= MAX_WASI_HTTP_HEADERS {
       return Err(HeaderError::Other(format!("header count exceeds limit ({MAX_WASI_HTTP_HEADERS})")));
     }
     let add = name.len().saturating_add(value.len());
@@ -351,25 +371,26 @@ impl FieldsInner {
     if next_total > MAX_WASI_HTTP_TOTAL_HEADER_BYTES {
       return Err(HeaderError::Other(format!("header section exceeds limit ({MAX_WASI_HTTP_TOTAL_HEADER_BYTES} bytes)")));
     }
-    let key = lower_key(&name).into_owned();
+    name.make_ascii_lowercase();
     self.total_bytes = next_total;
-    self.entry_count += 1;
-    self.entries.entry(key).or_default().push(Bytes::from(value));
+    self.entries.push((name, value));
     Ok(())
   }
 
-  fn set(&mut self, name: String, values: Vec<Vec<u8>>) -> Result<(), HeaderError> {
+  fn set(&mut self, mut name: String, values: Vec<Vec<u8>>) -> Result<(), HeaderError> {
     validate_header_name(&name)?;
     for v in &values {
       validate_header_value(v)?;
     }
-    let key = lower_key(&name).into_owned();
-    let (removed_count, removed_bytes) = self.entries.get(&key).map_or((0, 0), |vs| {
-      let bytes = vs.iter().fold(0usize, |acc, v| acc.saturating_add(key.len().saturating_add(v.len())));
-      (vs.len(), bytes)
-    });
-    let added_bytes = values.iter().try_fold(0usize, |acc, v| acc.checked_add(key.len().saturating_add(v.len()))).ok_or_else(|| HeaderError::Other("header section size overflow".to_owned()))?;
-    let next_count = self.entry_count.saturating_sub(removed_count).saturating_add(values.len());
+    let (mut removed_count, mut removed_bytes) = (0usize, 0usize);
+    for (k, v) in &self.entries {
+      if k.eq_ignore_ascii_case(&name) {
+        removed_count += 1;
+        removed_bytes = removed_bytes.saturating_add(k.len().saturating_add(v.len()));
+      }
+    }
+    let added_bytes = values.iter().try_fold(0usize, |acc, v| acc.checked_add(name.len().saturating_add(v.len()))).ok_or_else(|| HeaderError::Other("header section size overflow".to_owned()))?;
+    let next_count = self.entries.len().saturating_sub(removed_count).saturating_add(values.len());
     if next_count > MAX_WASI_HTTP_HEADERS {
       return Err(HeaderError::Other(format!("header count exceeds limit ({MAX_WASI_HTTP_HEADERS})")));
     }
@@ -377,93 +398,79 @@ impl FieldsInner {
     if next_total > MAX_WASI_HTTP_TOTAL_HEADER_BYTES {
       return Err(HeaderError::Other(format!("header section exceeds limit ({MAX_WASI_HTTP_TOTAL_HEADER_BYTES} bytes)")));
     }
-    if values.is_empty() {
-      self.entries.remove(&key);
-    } else {
-      self.entries.insert(key, values.into_iter().map(Bytes::from).collect());
+    if removed_count > 0 {
+      self.entries.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
     }
-    self.entry_count = next_count;
+    if !values.is_empty() {
+      name.make_ascii_lowercase();
+      let mut key = Some(name);
+      let mut it = values.into_iter().peekable();
+      while let Some(v) = it.next() {
+        let k = if it.peek().is_some() { key.clone() } else { key.take() };
+        if let Some(k) = k {
+          self.entries.push((k, v));
+        }
+      }
+    }
     self.total_bytes = next_total;
     Ok(())
   }
 
   fn delete(&mut self, name: &str) -> Result<(), HeaderError> {
     validate_header_name(name)?;
-    let key = lower_key(name);
-    if let Some(removed) = self.entries.remove(key.as_ref()) {
-      let removed_bytes = removed.iter().fold(0usize, |acc, v| acc.saturating_add(key.len().saturating_add(v.len())));
-      self.entry_count = self.entry_count.saturating_sub(removed.len());
-      self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
-    }
+    let mut removed_bytes = 0usize;
+    self.entries.retain(|(k, v)| {
+      if k.eq_ignore_ascii_case(name) {
+        removed_bytes = removed_bytes.saturating_add(k.len().saturating_add(v.len()));
+        false
+      } else {
+        true
+      }
+    });
+    self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
     Ok(())
   }
 
   fn get(&self, name: &str) -> Vec<Vec<u8>> {
-    let key = lower_key(name);
-    self.entries.get(key.as_ref()).map_or_else(Vec::new, |vs| vs.iter().map(|b| b.to_vec()).collect())
+    self.entries.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()).collect()
   }
 
   fn has(&self, name: &str) -> bool {
-    let key = lower_key(name);
-    self.entries.get(key.as_ref()).is_some_and(|vs| !vs.is_empty())
+    self.entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
   }
 
   fn clone_sanitized(&self) -> Self {
-    let mut out = Self::default();
-    for (k, vs) in &self.entries {
-      if validate_header_name(k).is_err() {
+    let mut out = Self { entries: Vec::with_capacity(self.entries.len()), total_bytes: 0 };
+    for (k, v) in &self.entries {
+      if validate_header_name(k).is_err() || validate_header_value(v).is_err() {
         continue;
       }
-      for v in vs {
-        if validate_header_value(v).is_err() {
-          continue;
-        }
-        if out.entry_count >= MAX_WASI_HTTP_HEADERS {
-          return out;
-        }
-        let add = k.len().saturating_add(v.len());
-        let Some(next_total) = out.total_bytes.checked_add(add).filter(|&n| n <= MAX_WASI_HTTP_TOTAL_HEADER_BYTES) else {
-          continue;
-        };
-        out.total_bytes = next_total;
-        out.entry_count += 1;
-        out.entries.entry(k.clone()).or_default().push(Bytes::clone(v));
+      if out.entries.len() >= MAX_WASI_HTTP_HEADERS {
+        return out;
       }
+      let add = k.len().saturating_add(v.len());
+      let Some(next_total) = out.total_bytes.checked_add(add).filter(|&n| n <= MAX_WASI_HTTP_TOTAL_HEADER_BYTES) else {
+        continue;
+      };
+      out.total_bytes = next_total;
+      out.entries.push((k.clone(), v.clone()));
     }
     out
   }
 
-  fn into_entries(self, already_sanitized: bool) -> Vec<(String, Vec<u8>)> {
-    let mut out = Vec::with_capacity(self.entry_count);
-    for (k, vs) in self.entries {
-      if !already_sanitized && validate_header_name(&k).is_err() {
-        continue;
-      }
-      let mut key = Some(k);
-      let mut it = vs.into_iter().filter(|v| already_sanitized || validate_header_value(v).is_ok()).peekable();
-      while let Some(v) = it.next() {
-        let k_out = if it.peek().is_some() { key.clone() } else { key.take() };
-        if let Some(k_out) = k_out {
-          out.push((k_out, v.to_vec()));
-        }
-      }
+  fn into_entries(mut self, already_sanitized: bool) -> Vec<(String, Vec<u8>)> {
+    if already_sanitized {
+      return self.entries;
     }
-    out
+    self.entries.retain(|(k, v)| validate_header_name(k).is_ok() && validate_header_value(v).is_ok());
+    self.entries
   }
 
   fn snapshot_entries(&self, sanitize: bool) -> Vec<(String, Vec<u8>)> {
-    let mut out = Vec::with_capacity(self.entry_count);
-    for (k, vs) in &self.entries {
-      if sanitize && validate_header_name(k).is_err() {
-        continue;
-      }
-      for v in vs {
-        if !sanitize || validate_header_value(v).is_ok() {
-          out.push((k.clone(), v.to_vec()));
-        }
-      }
+    if !sanitize {
+      return self.entries.clone();
     }
-    out
+    self.entries.iter().filter(|(k, v)| validate_header_name(k).is_ok() && validate_header_value(v).is_ok()).cloned().collect()
   }
 }
 
@@ -501,7 +508,7 @@ impl WasiHttpFields {
   fn clone_mutable(&self) -> Self {
     let cloned = if self.sanitized {
       let inner = self.inner();
-      FieldsInner { entries: inner.entries.clone(), entry_count: inner.entry_count, total_bytes: inner.total_bytes }
+      FieldsInner { entries: inner.entries.clone(), total_bytes: inner.total_bytes }
     } else {
       self.inner().clone_sanitized()
     };
@@ -1723,22 +1730,17 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
       cfg = cfg.body_timeout(ms);
     }
 
-    for (k, vs) in &req.headers.inner().entries {
-      if !req.headers.sanitized && validate_header_name(k).is_err() {
+    for (k, v) in &req.headers.inner().entries {
+      if !req.headers.sanitized && (validate_header_name(k).is_err() || validate_header_value(v).is_err()) {
         return Ok(Err(ErrorCode::HttpProtocolError));
       }
-      for v in vs {
-        if !req.headers.sanitized && validate_header_value(v).is_err() {
-          return Ok(Err(ErrorCode::HttpProtocolError));
-        }
-        let Ok(v_str) = std::str::from_utf8(v) else {
-          return Ok(Err(ErrorCode::HttpProtocolError));
-        };
-        if !is_valid_http_field_value(v_str) {
-          return Ok(Err(ErrorCode::HttpProtocolError));
-        }
-        cfg.config.headers.push_append(k.clone(), v_str.to_owned());
+      let Ok(v_str) = std::str::from_utf8(v) else {
+        return Ok(Err(ErrorCode::HttpProtocolError));
+      };
+      if !is_valid_http_field_value(v_str) {
+        return Ok(Err(ErrorCode::HttpProtocolError));
       }
+      cfg.config.headers.push_append(k.clone(), v_str.to_owned());
     }
 
     let redirect_caller = Arc::clone(&self.caller_context);

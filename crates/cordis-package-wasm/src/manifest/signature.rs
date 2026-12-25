@@ -6,7 +6,7 @@ use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash, si
 pub use cordis_integrity::{KeyRoles, SignedEnvelope, TrustStore};
 use cordis_spec::ConfigValue;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const WASM_SIGNATURE_ENVELOPE_VERSION: u16 = 1;
@@ -89,21 +89,32 @@ impl<'a> CanonicalConfigValue<'a> {
   }
 }
 
-type CanonicalSchemaField<'a> = (&'a str, bool, bool, Option<CanonicalConfigValue<'a>>);
+struct CanonicalSchemaFields<'a>(&'a BTreeMap<String, super::WasmConfigFieldSchema>);
+
+impl Serialize for CanonicalSchemaFields<'_> {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(self.0.iter().map(|(k, f)| (k.as_str(), (f.field_type.as_str(), f.required, f.secret, f.default.as_ref().map(CanonicalConfigValue::from_value)))))
+  }
+}
 
 #[derive(Serialize)]
 struct CanonicalManifest<'a> {
   name: &'a str,
-  sets: [BTreeSet<&'a str>; 7],
+  sets: [Vec<&'a str>; 7],
   fs_root: Option<&'a str>,
   profile: Option<&'a str>,
   limits: Option<&'a WasmManifestLimits>,
   wasi: Option<&'a WasmWasiPolicy>,
-  config_schema: Option<(bool, BTreeMap<&'a str, CanonicalSchemaField<'a>>)>,
+  config_schema: Option<(bool, CanonicalSchemaFields<'a>)>,
 }
 
-fn sorted_set(set: &HashSet<String>) -> BTreeSet<&str> {
-  set.iter().map(String::as_str).collect()
+fn sorted_set(set: &HashSet<String>) -> Vec<&str> {
+  if set.is_empty() {
+    return Vec::new();
+  }
+  let mut out: Vec<&str> = set.iter().map(String::as_str).collect();
+  out.sort_unstable();
+  out
 }
 
 /// Computes a deterministic canonical BLAKE3 digest of all policy-bearing fields in `m`
@@ -124,10 +135,7 @@ pub fn manifest_canonical_digest(m: &WasmPluginManifest) -> Blake3Hash {
     profile: m.profile.map(|p| p.as_str()),
     limits: m.limits.as_ref(),
     wasi: m.wasi.as_ref(),
-    config_schema: m.config_schema.as_ref().map(|s| {
-      let fields = s.fields.iter().map(|(k, f)| (k.as_str(), (f.field_type.as_str(), f.required, f.secret, f.default.as_ref().map(CanonicalConfigValue::from_value)))).collect();
-      (s.strict, fields)
-    }),
+    config_schema: m.config_schema.as_ref().map(|s| (s.strict, CanonicalSchemaFields(&s.fields))),
   };
   hash_canonical_postcard(MANIFEST_DIGEST_DOMAIN, &canonical)
 }

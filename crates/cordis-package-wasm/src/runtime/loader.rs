@@ -1,11 +1,11 @@
 use super::capability::{CapabilitySource, WasmCapabilityCeilingPolicy, WasmCapabilitySet};
 use super::engine::{
-  ComponentSpec, InstanceFactory, PluginInstanceHost, build_engine_components, default_plugin_name_from_path, extract_config_bytes, handle_delivery_err, has_wasm_sig_suffix, instantiate_plugin_pre,
+  ComponentSpec, InstanceFactory, LazyEventDelivery, PluginInstanceHost, build_engine_components, default_plugin_name_from_path, extract_config_bytes, has_wasm_sig_suffix, instantiate_plugin_pre,
   record_wasm_ledger_event, resolve_manifest_plugin_name, validate_fs_root, validate_manifest_config_bytes, validate_wasm_component_header, validate_wasm_file_path,
 };
 use super::handle::{
   CachedCompiledPlugin, CompiledWasmPlugin, InFlightCompileGuard, InFlightCompileMap, InFlightCompileOutcome, InFlightCompileSender, PluginPre, WasmPluginHandle, WasmPluginHandleSlot,
-  WasmPluginObserver, current_active_plugin_stack, run_with_timeout, with_inherited_plugin_stack,
+  WasmPluginObserver, current_active_plugin_stack, run_with_timeout,
 };
 use super::rpc::PluginResourceRegistry;
 use super::store::WasmStoreState;
@@ -685,15 +685,24 @@ impl WasmPluginLoader {
 
   /// Compiles a WASM plugin from bytes or a `.wasm` file with optional signature envelope, manifest, and skip-if-digest caching.
   pub async fn compile(&self, source: WasmSource, options: CompileOptions) -> Result<Option<CompiledWasmPlugin>, WasmHostError> {
-    let err_info = match &source {
-      WasmSource::Bytes { name, .. } => Err(options.manifest.as_ref().map_or_else(|| name.clone(), |m| resolve_manifest_plugin_name(m, None))),
-      WasmSource::File(path) => Ok(path.clone()),
+    const INLINE_PREPARE_MAX_BYTES: usize = 256 * 1024;
+    let run_inline = matches!(&source, WasmSource::Bytes { bytes, .. } if bytes.len() <= INLINE_PREPARE_MAX_BYTES)
+      && self.trust_policy != WasmTrustPolicy::Strict
+      && options.envelope.is_none()
+      && options.manifest.as_ref().is_none_or(|m| m.signature.is_none());
+    let prepared = if run_inline {
+      self.prepare_input(source, options)?
+    } else {
+      let err_info = match &source {
+        WasmSource::Bytes { name, .. } => Err(options.manifest.as_ref().map_or_else(|| name.clone(), |m| resolve_manifest_plugin_name(m, None))),
+        WasmSource::File(path) => Ok(path.clone()),
+      };
+      let loader = self.clone();
+      tokio::task::spawn_blocking(move || loader.prepare_input(source, options)).await.map_err(|e| match err_info {
+        Ok(path) => WasmHostError::Io { path, source: std::io::Error::other(e.to_string()) },
+        Err(name) => WasmHostError::from(e).with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile)),
+      })??
     };
-    let loader = self.clone();
-    let prepared = tokio::task::spawn_blocking(move || loader.prepare_input(source, options)).await.map_err(|e| match err_info {
-      Ok(path) => WasmHostError::Io { path, source: std::io::Error::other(e.to_string()) },
-      Err(name) => WasmHostError::from(e).with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile)),
-    })??;
     let Some(prepared) = prepared else {
       return Ok(None);
     };
@@ -732,8 +741,7 @@ impl WasmPluginLoader {
     let plugin_name = if !m.name.trim().is_empty() { m.name.clone() } else { compiled.name().to_owned() };
     let v = self.verify_manifest_integrity(m, &plugin_name, compiled.signer_key_id, digest)?;
     compiled.signer_key_id = v.signer_key_id;
-    let manifest_digest = manifest_canonical_digest(m);
-    let manifest_sig_verified = m.signature.is_some() || (compiled.signer_key_id.is_some() && compiled.verified_manifest_digest == Some(manifest_digest));
+    let manifest_sig_verified = m.signature.is_some() || (compiled.signer_key_id.is_some() && compiled.verified_manifest_digest.is_some_and(|d| d == manifest_canonical_digest(m)));
     if self.trust_policy == WasmTrustPolicy::Strict
       && (compiled.signer_key_id().is_none() || (m.has_policy_overrides() && !manifest_sig_verified) || (!manifest_sig_verified && !m.name.trim().is_empty() && m.name != compiled.name()))
     {
@@ -780,7 +788,7 @@ impl WasmPluginLoader {
       kv_store: self.kv_store.clone(),
       #[cfg(feature = "wasi-cloud")]
       variables_store: self.variables_store.clone(),
-      fs_root,
+      fs_root: fs_root.map(Arc::from),
       log_sink: self.log_sink.clone(),
       capabilities,
       capability_source,
@@ -807,7 +815,22 @@ impl WasmPluginLoader {
         });
         let handle_slot = WasmPluginHandleSlot::new();
         let resources = PluginResourceRegistry::new(&ctx, spec.limits.max_subscriptions, spec.limits.max_provided_services);
-        let factory = InstanceFactory { spec: Arc::clone(&spec), ctx: ctx.clone(), event_tx, handle_slot: handle_slot.clone(), resources: Arc::clone(&resources), aborted, config_bytes };
+        let delivery_stack = current_active_plugin_stack();
+        let event_delivery = LazyEventDelivery::new(event_rx, ctx.clone(), spec.observer.clone(), handle_slot.clone(), delivery_stack);
+        let root_ctx = ctx.root();
+        let wire = super::wire::Wire::for_context(&root_ctx).ok();
+        let factory = InstanceFactory {
+          spec: Arc::clone(&spec),
+          ctx: ctx.clone(),
+          root_ctx,
+          wire,
+          event_tx,
+          event_delivery: Arc::clone(&event_delivery),
+          handle_slot: handle_slot.clone(),
+          resources: Arc::clone(&resources),
+          aborted,
+          config_bytes,
+        };
         let initial = factory.instantiate_and_apply(false).await?;
         #[cfg(feature = "wasi-http")]
         let default_concurrent = match spec.plugin_pre.world() {
@@ -836,54 +859,32 @@ impl WasmPluginLoader {
         });
         let handle = WasmPluginHandle { plugin_name: Arc::clone(&spec.plugin_name), host: Arc::clone(&host) };
         handle_slot.set(handle.clone());
+        event_delivery.mark_ready();
         if let Some(obs) = &spec.observer {
-          obs.record_handle(handle.clone());
+          obs.record_handle(handle);
         }
         record_wasm_ledger_event(&spec.ledger, if spec.signer.is_some() { "wasm.load" } else { "wasm.load.unsigned" }, &spec.plugin_name, spec.digest, spec.signer);
-        let (dh, dc, dobs) = (handle, ctx, spec.observer.clone());
-        let delivery_stack = current_active_plugin_stack();
-        let mut event_rx = event_rx;
-        let delivery_task = tokio::spawn(with_inherited_plugin_stack(delivery_stack, async move {
-          while dh.is_alive().await {
-            let Some(env) = event_rx.recv().await else {
-              break;
-            };
-            if !dh.is_alive().await {
-              break;
-            }
-            let res = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(dh.call_event_with_hops(&env.topic, &env.payload, env.hops))).await;
-            match res {
-              Ok(Ok(())) => {}
-              Ok(Err(err)) => {
-                if !handle_delivery_err(dh.is_alive().await, &dobs, &dc, &err) {
-                  break;
-                }
-              }
-              Err(payload) => {
-                let msg = payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str)).unwrap_or("event delivery task panicked");
-                let err = WasmHostError::TaskJoin(format!("task panicked: {msg}")).with_context(WasmErrorContext::new(dh.name(), WasmLifecycleStage::Event));
-                let _ = handle_delivery_err(true, &dobs, &dc, &err);
-              }
-            }
-          }
-        }));
         Ok(EffectOutput::async_disposer(move || {
-          let (spec, slot, host) = (Arc::clone(&spec), handle_slot.clone(), Arc::clone(&host));
+          let (spec, slot, host, event_delivery) = (Arc::clone(&spec), handle_slot.clone(), Arc::clone(&host), Arc::clone(&event_delivery));
           Box::pin(async move {
             host.disposing.store(true, Ordering::Release);
             let _ = host.dispose_tx.send(true);
             host.factory.aborted.store(true, Ordering::Release);
-            spec.engine.increment_epoch();
             slot.clear();
             host.resources.close();
-            delivery_task.abort();
-            let _ = delivery_task.await;
+            event_delivery.shutdown().await;
             let drain_permits = u32::try_from(host.max_concurrent).unwrap_or(u32::MAX);
-            let _all_permits = run_with_timeout(spec.limits.max_call_duration, host.permits.acquire_many(drain_permits)).await.ok();
+            let _all_permits = match host.permits.try_acquire_many(drain_permits) {
+              Ok(permits) => Some(Ok(permits)),
+              Err(_) => {
+                spec.engine.increment_epoch();
+                run_with_timeout(spec.limits.max_call_duration, host.permits.acquire_many(drain_permits)).await.ok()
+              }
+            };
             let live_instances = std::mem::take(&mut *lock(&host.idle));
             let mut dispose_err = None;
             for mut live in live_instances {
-              if let Err(err) = live.dispose(&spec.plugin_name).await {
+              if let Err(err) = live.dispose(&spec.plugin_name, true).await {
                 dispose_err = Some(err);
               }
               drop(live);
