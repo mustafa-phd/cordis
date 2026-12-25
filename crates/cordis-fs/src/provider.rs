@@ -168,6 +168,17 @@ pub trait FsProvider: Send + Sync {
     let fut = self.read(url, ReadOptions::default(), ctx);
     Box::pin(async move { collect_stream(fut.await?.stream).await })
   }
+  fn readdir_all(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<DirEntry>>> {
+    let fut = self.readdir(url, ctx);
+    Box::pin(async move {
+      let mut st = fut.await?;
+      let mut out = Vec::with_capacity(st.size_hint().0);
+      while let Some(item) = st.next().await {
+        out.push(item?);
+      }
+      Ok(out)
+    })
+  }
   fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
     let ctx = ctx.clone();
     Box::pin(async move {

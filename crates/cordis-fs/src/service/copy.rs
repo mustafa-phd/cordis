@@ -109,7 +109,7 @@ impl Fs {
       item
     }));
     let write_opts = WriteOptions { exclusive: use_exclusive, ..Default::default() };
-    if let Err(err) = self.write_source(to, WriteSource::Stream(counted), write_opts).await {
+    if let Err(err) = self.write_source(to.clone(), WriteSource::Stream(counted), write_opts).await {
       if !opts.force && err.code == FsErrorCode::AlreadyExists {
         return self.handle_copy_exist(dm, to, err, opts.error_on_exist).await;
       }

@@ -9,7 +9,7 @@ use super::{
 use crate::{
   FsError, FsErrorCode, FsResult, Stats,
   error::{ensure, fserr},
-  path::MAX_LINKS,
+  path::{FastHashMap, MAX_LINKS},
 };
 use cap_std::{
   ambient_authority,
@@ -20,7 +20,7 @@ use cordis_core::lock::{read, write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
   borrow::Cow,
-  collections::{HashMap, VecDeque},
+  collections::VecDeque,
   ffi::{OsStr, OsString},
   fs::File,
   io::{self, ErrorKind},
@@ -228,12 +228,12 @@ struct RootEntry {
 }
 
 pub(super) struct RootCache {
-  entries: RwLock<HashMap<PathBuf, RootEntry>>,
+  entries: RwLock<FastHashMap<PathBuf, RootEntry>>,
   clock: AtomicU64,
 }
 impl RootCache {
   pub(super) fn new() -> Self {
-    Self { entries: RwLock::new(HashMap::with_capacity(ROOT_CACHE_MAX)), clock: AtomicU64::new(0) }
+    Self { entries: RwLock::new(FastHashMap::with_capacity_and_hasher(ROOT_CACHE_MAX, Default::default())), clock: AtomicU64::new(0) }
   }
   pub(super) fn len(&self) -> usize {
     read(&self.entries).len()
@@ -327,7 +327,28 @@ fn ancestors_are_real_dirs(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn proc_fd_path_matches(dir: &CapDir, expected: &Path) -> Option<bool> {
+fn make_proc_fd_path(dir: &CapDir) -> Option<PathBuf> {
+  use std::os::fd::{AsFd as _, AsRawFd as _};
+  let fd = dir.as_fd().as_raw_fd();
+  if fd < 0 {
+    return None;
+  }
+  let mut num = [0u8; 20];
+  let digits = cordis_integrity::ascii::fmt_u64(fd as u64, &mut num);
+  let mut s = String::with_capacity(14 + digits.len());
+  s.push_str("/proc/self/fd/");
+  s.push_str(std::str::from_utf8(digits).ok()?);
+  Some(PathBuf::from(s))
+}
+
+#[cfg(target_os = "linux")]
+fn proc_fd_path_matches(dir: &CapDir, cached_proc_path: Option<&Path>, expected: &Path) -> Option<bool> {
+  if let Some(p) = cached_proc_path {
+    return match std::fs::read_link(p) {
+      Ok(actual) => Some(actual == expected),
+      Err(_) => None,
+    };
+  }
   use std::os::fd::{AsFd as _, AsRawFd as _};
   let fd = dir.as_fd().as_raw_fd();
   if fd < 0 {
@@ -346,12 +367,12 @@ fn proc_fd_path_matches(dir: &CapDir, expected: &Path) -> Option<bool> {
   }
 }
 
-fn dir_is_live(dir: &CapDir, entry_path: &Path, canon: &Path, has_distinct_canon: bool, #[cfg(unix)] dev_ino: (u64, u64)) -> bool {
+fn dir_is_live(dir: &CapDir, #[cfg(target_os = "linux")] cached_proc_path: Option<&Path>, entry_path: &Path, canon: &Path, has_distinct_canon: bool, #[cfg(unix)] dev_ino: (u64, u64)) -> bool {
   #[cfg(unix)]
   {
     let same = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.nlink() > 0 && !m.file_type().is_symlink() && m.is_dir() && (m.dev(), m.ino()) == dev_ino);
     #[cfg(target_os = "linux")]
-    if let Some(matches_canon) = proc_fd_path_matches(dir, canon) {
+    if let Some(matches_canon) = proc_fd_path_matches(dir, cached_proc_path, canon) {
       return matches_canon && same(entry_path) && (!has_distinct_canon || (same(canon) && ancestors_are_real_dirs(entry_path)));
     }
     dir.dir_metadata().is_ok_and(|m| m.nlink() > 0 && (m.dev(), m.ino()) == dev_ino)
@@ -376,6 +397,8 @@ pub(super) struct ConfinedDir {
   pub(super) canon_root_url: Option<Url>,
   has_distinct_canon: bool,
   pub(super) dir: CapDir,
+  #[cfg(target_os = "linux")]
+  proc_fd_path: Option<PathBuf>,
   #[cfg(unix)]
   dev_ino: (u64, u64),
 }
@@ -388,6 +411,8 @@ impl ConfinedDir {
     let entry_root = to_entry(root).into_owned();
     let has_distinct_canon = entry_root != canon_root;
     let canon_root_url = Url::from_directory_path(&canon_root).ok();
+    #[cfg(target_os = "linux")]
+    let proc_fd_path = make_proc_fd_path(&dir);
     Ok(Self {
       root: root.to_path_buf(),
       entry_root,
@@ -395,6 +420,8 @@ impl ConfinedDir {
       canon_root_url,
       has_distinct_canon,
       dir,
+      #[cfg(target_os = "linux")]
+      proc_fd_path,
       #[cfg(unix)]
       dev_ino,
     })
@@ -408,7 +435,13 @@ impl ConfinedDir {
   }
   pub(super) fn is_still_valid(&self) -> bool {
     dir_is_live(
-      &self.dir, &self.entry_root, &self.canon_root, self.has_distinct_canon, #[cfg(unix)]
+      &self.dir,
+      #[cfg(target_os = "linux")]
+      self.proc_fd_path.as_deref(),
+      &self.entry_root,
+      &self.canon_root,
+      self.has_distinct_canon,
+      #[cfg(unix)]
       self.dev_ino,
     )
   }
@@ -476,6 +509,8 @@ impl FileRootIdentity {
     self.canon_path.parent().is_some_and(|cp| {
       dir_is_live(
         dir,
+        #[cfg(target_os = "linux")]
+        None,
         &entry_par,
         cp,
         entry_par.as_ref() != cp,

@@ -287,7 +287,7 @@ impl Fs {
     pub async fn read_bytes(&self, p: impl Into<PathInput>) -> FsResult<Vec<u8>> => self.run_op(p, FsPermissionSet::READ, |o| o.read, "read", true, |p, c, ctx| p.read_bytes(c, ctx)).await;
     pub async fn read_text(&self, p: impl Into<PathInput>) -> FsResult<String> => Ok(decode_utf8_strip_bom(self.read_bytes(p).await?));
     pub async fn write_file(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>) -> FsResult<WriteResult> => self.write_file_with(p, d, WriteOptions::default()).await;
-    pub async fn write_file_with(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>, o: WriteOptions) -> FsResult<WriteResult> => self.write_source(&self.resolve(p)?, d.into(), o).await;
+    pub async fn write_file_with(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>, o: WriteOptions) -> FsResult<WriteResult> => self.write_source(self.resolve(p)?, d.into(), o).await;
     pub async fn set_permissions(&self, p: impl Into<PathInput>, mode: u32) -> FsResult<()> => self.run_op(p, FsPermissionSet::WRITE, |o| o.set_permissions, "set_permissions", true, |p, c, ctx| p.set_permissions(c, mode, ctx)).await;
     pub async fn truncate(&self, p: impl Into<PathInput>, len: u64) -> FsResult<()> => self.run_op(p, FsPermissionSet::WRITE, |o| o.truncate, "truncate", true, |p, c, ctx| p.truncate(c, len, ctx)).await;
     pub async fn set_times(&self, p: impl Into<PathInput>, times: FileTimes) -> FsResult<()> => self.run_op(p, FsPermissionSet::WRITE, |o| o.set_times, "set_times", true, |p, c, ctx| p.set_times(c, times, ctx)).await;
@@ -328,6 +328,11 @@ impl Fs {
   async fn run_op_resolved<T>(
     &self, u: Url, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, op: &str, fl: bool, f: impl for<'a> FnOnce(&'a dyn FsProvider, Url, &'a OpContext) -> BoxFuture<'a, FsResult<T>>,
   ) -> FsResult<T> {
+    if self.policy.is_none() {
+      let m = self.route(&u)?;
+      m.require_op(chk, op, &u)?;
+      return f(m.provider.as_ref(), u, &OpContext::unconfined()).await;
+    }
     let (m, c, ctx) = self.prep_confined(&u, req, chk, op, fl).await?;
     f(m.provider.as_ref(), c, &ctx).await.map_err(|e| self.redact_err(e, &u, req, op))
   }
@@ -457,6 +462,9 @@ impl Fs {
   pub(super) async fn readdir_stream_resolved(&self, dir_url: Url) -> FsResult<DirEntryStream> {
     self.run_op_resolved(dir_url, FsPermissionSet::READ, |o| o.readdir, "readdir", true, |p, c, ctx| p.readdir(c, ctx)).await
   }
+  pub(super) async fn readdir_all_resolved(&self, dir_url: Url) -> FsResult<Vec<crate::DirEntry>> {
+    self.run_op_resolved(dir_url, FsPermissionSet::READ, |o| o.readdir, "readdir", true, |p, c, ctx| p.readdir_all(c, ctx)).await
+  }
   pub async fn readdir_stream(&self, p: impl Into<PathInput>) -> FsResult<DirEntryStream> {
     let mut dir_url = self.resolve(p)?;
     ensure(is_hierarchical(&dir_url), || inv_path(&dir_url, format!("non-hierarchical {dir_url}")))?;
@@ -464,12 +472,10 @@ impl Fs {
     self.readdir_stream_resolved(dir_url).await
   }
   pub async fn readdir(&self, p: impl Into<PathInput>) -> FsResult<Vec<ReaddirEntry>> {
-    let mut st = self.readdir_stream(p).await?;
-    let mut out = Vec::with_capacity(st.size_hint().0);
-    while let Some(e) = st.next().await.transpose()? {
-      out.push(ReaddirEntry { name: e.name, entry_type: e.entry_type });
-    }
-    Ok(out)
+    let mut dir_url = self.resolve(p)?;
+    ensure(is_hierarchical(&dir_url), || inv_path(&dir_url, format!("non-hierarchical {dir_url}")))?;
+    ensure_trailing_slash(&mut dir_url);
+    Ok(self.readdir_all_resolved(dir_url).await?.into_iter().map(|e| ReaddirEntry { name: e.name, entry_type: e.entry_type }).collect())
   }
   pub async fn realpath(&self, p: impl Into<PathInput>) -> FsResult<Url> {
     let u = self.resolve(p)?;
@@ -494,7 +500,7 @@ impl Fs {
     {
       let mut st = write(&self.inner.state);
       let id = st.next_mount_id;
-      st.mounts.insert(Mount { id, prefix: Arc::from(key.as_str()), provider }).map_err(|o| FsError::new(FsErrorCode::AlreadyExists, None, format!("mount {key} overlaps {o}")))?;
+      st.mounts.insert(Mount::new(id, &key, provider)).map_err(|o| FsError::new(FsErrorCode::AlreadyExists, None, format!("mount {key} overlaps {o}")))?;
       st.next_mount_id += 1;
     }
     self.reroute_watchers();
@@ -586,36 +592,41 @@ impl Fs {
         .map_err(|e| redact_err_any(policy.as_deref(), e, &[(&req_url, FsPermissionSet::READ)], "read"))
     })
   }
-  async fn write_source(&self, url: &Url, source: WriteSource, opts: WriteOptions) -> FsResult<WriteResult> {
-    self.check_policy(url, FsPermissionSet::WRITE, "write")?;
-    validate_write_opts(&opts, url)?;
-    let mount = self.route(url)?;
-    mount.require_op(|o| o.write, "write", url)?;
-    let redact = |e| self.redact_err(e, url, FsPermissionSet::WRITE, "write");
+  async fn write_source(&self, url: Url, source: WriteSource, opts: WriteOptions) -> FsResult<WriteResult> {
+    let fast_root = conf_root(self.policy.as_deref(), &url, &url, FsPermissionSet::WRITE, "write")?;
+    validate_write_opts(&opts, &url)?;
+    let mount = self.route(&url)?;
+    mount.require_op(|o| o.write, "write", &url)?;
     let (p, caps, ops) = (mount.provider.as_ref(), mount.provider.capabilities(), mount.provider.supported_ops());
-    ensure(!opts.append || caps.append, || not_sup(url, "append not supported"))?;
-    ensure(!opts.exclusive || caps.exclusive, || not_sup(url, "exclusive write not supported"))?;
+    ensure(!opts.append || caps.append, || not_sup(&url, "append not supported"))?;
+    ensure(!opts.exclusive || caps.exclusive, || not_sup(&url, "exclusive write not supported"))?;
     let staged = opts.atomic && !caps.atomic;
-    ensure(!staged || (!opts.exclusive && caps.exclusive && ops.rename && ops.remove), || not_sup(url, "atomic write not supported"))?;
+    ensure(!staged || (!opts.exclusive && caps.exclusive && ops.rename && ops.remove), || not_sup(&url, "atomic write not supported"))?;
     let native = opts.if_match.is_some() && !staged && caps.conditional.write;
-    ensure(opts.if_match.is_none() || native || has_ver_stat(p), || not_sup(url, "conditional write not supported"))?;
+    ensure(opts.if_match.is_none() || native || has_ver_stat(p), || not_sup(&url, "conditional write not supported"))?;
     let if_match = opts.if_match;
     let mut fwd = WriteOptions { atomic: opts.atomic && !staged, if_match: if native { if_match.clone() } else { None }, ..opts };
     let dispatch_write = |dest: Url, src: WriteSource, opts: WriteOptions, ctx: &OpContext| match src {
       WriteSource::Bytes(b) => p.write_bytes(dest, b, opts, ctx),
       WriteSource::Stream(s) => p.write(dest, s, opts, ctx),
     };
+    if self.policy.is_none() && !staged && !(opts.exclusive && ops.realpath) && (if_match.is_none() || native) {
+      return dispatch_write(url, source, fwd, &OpContext::unconfined()).await;
+    }
+    let url = &url;
+    let redact = |e| self.redact_err(e, url, FsPermissionSet::WRITE, "write");
     if !staged
       && caps.local_confinement
       && let Some(pol) = self.policy.as_deref()
     {
-      let target = if opts.atomic {
+      let root = if opts.atomic {
         ensure(!is_dir_url(url), || fserr(FsErrorCode::IsADirectory, url, "expected file"))?;
-        crate::path::sibling_probe_url(url)?
+        let target = crate::path::sibling_probe_url(url)?;
+        conf_root(Some(pol), &target, url, FsPermissionSet::WRITE, "write")?
       } else {
-        url.clone()
+        fast_root
       };
-      if let Some(root) = conf_root(Some(pol), &target, url, FsPermissionSet::WRITE, "write")? {
+      if let Some(root) = root {
         return dispatch_write(url.clone(), source, fwd, &OpContext::from_arcs(Some(root), None)).await.map_err(redact);
       }
     }

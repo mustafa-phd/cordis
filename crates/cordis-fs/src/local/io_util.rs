@@ -199,8 +199,7 @@ fn push_hex_u128(buf: &mut [u8], pos: &mut usize, mut v: u128) {
   }
   buf[start..*pos].reverse();
 }
-pub(super) fn version_str(len: u64, modified: Option<SystemTime>, di: Option<(u64, u64)>) -> String {
-  let mt = modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+fn version_str_nanos(len: u64, mt: u128, di: Option<(u64, u64)>) -> String {
   let mut buf = [0u8; 96];
   let mut pos = 0usize;
   if let Some((d, i)) = di {
@@ -217,12 +216,37 @@ pub(super) fn version_str(len: u64, modified: Option<SystemTime>, di: Option<(u6
   push_hex_u128(&mut buf, &mut pos, mt);
   std::str::from_utf8(&buf[..pos]).map_or_else(|_| format!("{len:x}:{mt:x}"), str::to_owned)
 }
+#[cfg(not(unix))]
+pub(super) fn version_str(len: u64, modified: Option<SystemTime>, di: Option<(u64, u64)>) -> String {
+  let mt = modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+  version_str_nanos(len, mt, di)
+}
+#[cfg(unix)]
+#[inline]
+fn unix_ts_to_ms(sec: i64, nsec: i64) -> i64 {
+  if sec >= 0 {
+    sec.saturating_mul(1000).saturating_add(nsec / 1_000_000)
+  } else {
+    let neg_secs = sec.unsigned_abs();
+    let ns = nsec.clamp(0, 999_999_999) as u64;
+    let total_ms = if ns == 0 { neg_secs.saturating_mul(1000) } else { neg_secs.saturating_sub(1).saturating_mul(1000).saturating_add((1_000_000_000 - ns) / 1_000_000) };
+    i64::try_from(total_ms).map_or(i64::MIN, |v| -v)
+  }
+}
+#[cfg(unix)]
+#[inline]
+fn unix_ts_to_nanos(sec: i64, nsec: i64) -> u128 {
+  if sec >= 0 { (sec as u128) * 1_000_000_000 + (nsec.clamp(0, 999_999_999) as u128) } else { 0 }
+}
 pub(super) fn to_version(m: &Metadata) -> String {
   #[cfg(unix)]
-  let di = Some((m.dev(), m.ino()));
+  {
+    version_str_nanos(m.len(), unix_ts_to_nanos(m.mtime(), m.mtime_nsec()), Some((m.dev(), m.ino())))
+  }
   #[cfg(not(unix))]
-  let di = None;
-  version_str(m.len(), m.modified().ok(), di)
+  {
+    version_str(m.len(), m.modified().ok(), None)
+  }
 }
 fn system_time_to_ms(t: SystemTime) -> i64 {
   match t.duration_since(UNIX_EPOCH) {
@@ -232,25 +256,44 @@ fn system_time_to_ms(t: SystemTime) -> i64 {
 }
 pub(super) fn cap_to_stats(m: &CapMetadata) -> Stats {
   let ft = m.file_type();
-  #[cfg(unix)]
-  let (mode, di) = (m.mode() & 0o7777, Some((m.dev(), m.ino())));
-  #[cfg(not(unix))]
-  let (mode, di) = (if m.permissions().readonly() { 0o444 } else { 0o666 }, None);
-  let modified = m.modified().ok().map(cap_std::time::SystemTime::into_std);
-  let atime_ms = m.accessed().ok().map(cap_std::time::SystemTime::into_std).map(system_time_to_ms);
-  let birthtime_ms = m.created().ok().map(cap_std::time::SystemTime::into_std).map(system_time_to_ms);
   let et = entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink());
-  let mtime_ms = modified.map_or(0, system_time_to_ms);
-  Stats {
-    entry_type: et,
-    size: if et == EntryType::File { m.len() } else { 0 },
-    mtime_ms,
-    atime_ms,
-    birthtime_ms,
-    mode: Some(mode),
-    version: (et == EntryType::File).then(|| version_str(m.len(), modified, di)),
-    dev: di.map(|(d, _)| d),
-    ino: di.map(|(_, i)| i),
+  let birthtime_ms = m.created().ok().map(cap_std::time::SystemTime::into_std).map(system_time_to_ms);
+  #[cfg(unix)]
+  {
+    let (mode, di) = (m.mode() & 0o7777, (m.dev(), m.ino()));
+    let (mtime_sec, mtime_nsec) = (m.mtime(), m.mtime_nsec());
+    let mtime_ms = unix_ts_to_ms(mtime_sec, mtime_nsec);
+    let atime_ms = Some(unix_ts_to_ms(m.atime(), m.atime_nsec()));
+    let len = if et == EntryType::File { m.len() } else { 0 };
+    Stats {
+      entry_type: et,
+      size: len,
+      mtime_ms,
+      atime_ms,
+      birthtime_ms,
+      mode: Some(mode),
+      version: (et == EntryType::File).then(|| version_str_nanos(len, unix_ts_to_nanos(mtime_sec, mtime_nsec), Some(di))),
+      dev: Some(di.0),
+      ino: Some(di.1),
+    }
+  }
+  #[cfg(not(unix))]
+  {
+    let mode = if m.permissions().readonly() { 0o444 } else { 0o666 };
+    let modified = m.modified().ok().map(cap_std::time::SystemTime::into_std);
+    let atime_ms = m.accessed().ok().map(cap_std::time::SystemTime::into_std).map(system_time_to_ms);
+    let mtime_ms = modified.map_or(0, system_time_to_ms);
+    Stats {
+      entry_type: et,
+      size: if et == EntryType::File { m.len() } else { 0 },
+      mtime_ms,
+      atime_ms,
+      birthtime_ms,
+      mode: Some(mode),
+      version: (et == EntryType::File).then(|| version_str(m.len(), modified, None)),
+      dev: None,
+      ino: None,
+    }
   }
 }
 pub(super) fn cap_meta(dir: &CapDir, rel: &Path, follow: bool) -> io::Result<CapMetadata> {
