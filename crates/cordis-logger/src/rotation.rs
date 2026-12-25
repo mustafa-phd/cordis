@@ -290,22 +290,22 @@ mod file {
         msg,
         opts,
         &self.last_error,
-        move |state, dirty, msg, bytes| {
+        move |state, dirty, ts, _is_stderr, bytes| {
           (|| -> io::Result<()> {
             let (rec_len, cur_size) = (bytes.len() as u64, state.size);
             let over_size = |l| cur_size > 0 && cur_size.saturating_add(rec_len) > l;
             let (rotate, d) = match rotation {
               RotationPolicy::None => (false, 0),
               RotationPolicy::Daily => {
-                let d = msg.ts / DAY_MS;
+                let d = ts / DAY_MS;
                 (state.day_crossed(d), d)
               }
               RotationPolicy::Size(l) => {
                 let rot = over_size(l);
-                (rot, if rot { msg.ts / DAY_MS } else { 0 })
+                (rot, if rot { ts / DAY_MS } else { 0 })
               }
               RotationPolicy::DailyOrSize(l) => {
-                let d = msg.ts / DAY_MS;
+                let d = ts / DAY_MS;
                 (state.day_crossed(d) || over_size(l), d)
               }
             };

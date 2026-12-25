@@ -1402,3 +1402,234 @@ fn file_exporter_concurrent_write_and_shutdown_never_drops_accepted_records() {
     }
   }
 }
+
+#[test]
+fn cached_bindings_len_across_empty_parent_overlay_overlap_and_dups() {
+  let empty = Bindings::default();
+  assert_eq!(empty.len(), 0);
+  assert!(empty.is_empty());
+  assert_eq!(empty.iter().count(), 0);
+
+  let from_empty_arc = Bindings::from_parent(Arc::new(BTreeMap::new()));
+  assert_eq!(from_empty_arc.len(), 0);
+  assert!(from_empty_arc.is_empty());
+  assert_eq!(empty, from_empty_arc);
+
+  let svc = service_clean();
+  let r = rec(LoggerLevel::Trace);
+  svc.register_exporter(r.clone());
+
+  // Overlay-only with duplicate keys.
+  let root = svc.logger("len:root");
+  root.info_fields(vec!["overlay-only".into()], [("b", LogValue::Int(1)), ("a", LogValue::Int(2)), ("b", LogValue::Int(3)), ("a", LogValue::Int(4))]);
+  let m0 = &r.snapshot()[0];
+  assert_eq!(m0.bindings.len(), 2);
+  assert!(!m0.bindings.is_empty());
+  assert_eq!(m0.bindings.iter().count(), 2);
+  assert_eq!(m0.bindings.get("a"), Some(&LogValue::Int(4)));
+  assert_eq!(m0.bindings.get("b"), Some(&LogValue::Int(3)));
+
+  // 32 parent keys + 16 overlay keys (8 overlapping, 8 new, plus duplicates).
+  let parent_fields: Vec<(String, LogValue)> = (0..32).map(|i| (format!("p{i:02}"), LogValue::Int(i as i64))).collect();
+  let child = root.child(parent_fields);
+  child.info(vec!["parent-only".into()]);
+  let m1 = &r.snapshot()[1];
+  assert_eq!(m1.bindings.len(), 32);
+  assert_eq!(m1.bindings.iter().count(), 32);
+
+  let mut overlay_fields: Vec<(String, LogValue)> =
+    (0..16).map(|i| if i < 8 { (format!("p{:02}", i * 2), LogValue::Int(100 + i as i64)) } else { (format!("n{i:02}"), LogValue::Uint(i as u64)) }).collect();
+  overlay_fields.push(("p00".into(), LogValue::Int(999)));
+  overlay_fields.push(("n08".into(), LogValue::Uint(888)));
+  child.info_fields(vec!["merged".into()], overlay_fields);
+
+  let m2 = &r.snapshot()[2];
+  assert_eq!(m2.bindings.len(), 40);
+  assert_eq!(m2.bindings.iter().count(), 40);
+  assert_eq!(m2.bindings.get("p00"), Some(&LogValue::Int(999)));
+  assert_eq!(m2.bindings.get("n08"), Some(&LogValue::Uint(888)));
+  assert_ne!(m2.bindings, m1.bindings);
+
+  let flat: Bindings = m2.bindings.iter().map(|(k, v)| (k.to_owned(), v.clone())).collect();
+  assert_eq!(flat.len(), 40);
+  assert_eq!(m2.bindings, flat);
+  let rt = Message::from_postcard(&m2.to_postcard().unwrap()).unwrap();
+  assert_eq!(rt.bindings.len(), 40);
+  assert_eq!(rt, **m2);
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[test]
+fn aba_safe_logger_bindings_replacement_rejects_non_finite_floats() {
+  let dir = TempDir::new("aba-bindings");
+  let path = dir.path().join("aba.jsonl");
+  let svc = service_clean();
+  let jexp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json))).unwrap());
+  let obs = rec(LoggerLevel::Trace);
+  svc.register_exporter(jexp.clone());
+  svc.register_exporter(obs.clone());
+
+  let mut log = svc.logger("aba").child([("metric", LogValue::Float(1.0)), ("ok", LogValue::Bool(true))]);
+  log.info(vec!["clean".into()]);
+  jexp.flush();
+  assert_eq!(jexp.last_error(), None);
+
+  // Repeatedly drop and replace log.bindings with same-sized Arc<BTreeMap> containing non-finite floats.
+  for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+    log.bindings = Arc::new(BTreeMap::new());
+    log.bindings = Arc::new(BTreeMap::from([("metric".into(), LogValue::Float(bad_val)), ("ok".into(), LogValue::Bool(true))]));
+    log.info(vec!["should-reject".into()]);
+    let err = jexp.last_error().expect("replaced bindings with non-finite float must be rejected");
+    assert!(err.contains("cannot serialize non-finite float to JSON"), "unexpected error: {err}");
+
+    // Shadowing the non-finite parent binding with a finite overlay value must succeed.
+    log.info_fields(vec!["shadowed-ok".into()], [("metric", LogValue::Float(2.5))]);
+  }
+  jexp.flush();
+  jexp.shutdown();
+
+  let raw = std::fs::read_to_string(&path).unwrap();
+  assert!(!raw.contains("should-reject"), "rejected records with non-finite floats must never be written:\n{raw}");
+  assert_eq!(obs.error_reports(), 3, "each replaced non-finite binding failure must be reported");
+  let parsed: Vec<serde_json::Value> = raw.lines().map(|line| serde_json::from_str(line).expect("every written line must be valid JSON")).collect();
+  let aba_lines: Vec<&serde_json::Value> = parsed.iter().filter(|v| v["name"] == "aba").collect();
+  assert_eq!(aba_lines.len(), 4, "expected 1 clean + 3 shadowed aba lines, got:\n{raw}");
+  for v in aba_lines {
+    assert_eq!(v["bindings"]["ok"], serde_json::json!(true));
+  }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[test]
+fn json_synchronous_non_finite_rejection_and_shadowed_parent_acceptance() {
+  let dir = TempDir::new("json-sync-reject");
+  let path = dir.path().join("sync.jsonl");
+  let jexp = FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json))).unwrap();
+
+  for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+    // Non-finite in args.
+    let mut msg = make_msg(1, 10, "sync", LoggerType::Info, "arg-bad");
+    msg.args.push(LogValue::Float(bad));
+    let err = jexp.export(&msg).unwrap_err();
+    assert!(err.contains("cannot serialize non-finite float to JSON"), "unexpected error: {err}");
+    assert_eq!(jexp.last_error().as_deref(), Some(err.as_str()));
+
+    // Non-finite in parent bindings.
+    let mut msg = make_msg(2, 20, "sync", LoggerType::Info, "bind-bad");
+    msg.bindings = Bindings::from(BTreeMap::from([("f".into(), LogValue::Float(bad))]));
+    let err = jexp.export(&msg).unwrap_err();
+    assert!(err.contains("cannot serialize non-finite float to JSON"), "unexpected error: {err}");
+  }
+
+  // Verify nothing was written on rejected exports.
+  jexp.flush();
+  assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+
+  // Shadowed parent non-finite floats must be accepted synchronously and produce valid JSON.
+  let svc = service_clean();
+  let cap = rec(LoggerLevel::Trace);
+  svc.register_exporter(cap.clone());
+  let log = svc.logger("sync:shadow").child([("nan", LogValue::Float(f64::NAN)), ("inf", LogValue::Float(f64::INFINITY)), ("ninf", LogValue::Float(f64::NEG_INFINITY))]);
+  log.info_fields(vec!["all-shadowed".into()], [("nan", LogValue::Int(1)), ("inf", LogValue::Int(2)), ("ninf", LogValue::Int(3))]);
+  jexp.export_shared(&cap.snapshot()[0]).expect("all shadowed non-finite parent floats must be accepted");
+  jexp.flush();
+  jexp.shutdown();
+
+  let raw = std::fs::read_to_string(&path).unwrap();
+  let lines: Vec<&str> = raw.lines().collect();
+  assert_eq!(lines.len(), 1);
+  let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+  assert_eq!(v["bindings"], serde_json::json!({"inf": 2, "nan": 1, "ninf": 3}));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_sharded_out_of_order_failure_suppression_and_recovery() {
+  struct ShardedGate {
+    entered: Mutex<Option<mpsc::Sender<()>>>,
+    release: Mutex<Option<mpsc::Receiver<()>>>,
+    fail: AtomicBool,
+  }
+  impl Exporter for ShardedGate {
+    fn config(&self) -> ExporterConfig {
+      ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8())
+    }
+    fn export(&self, msg: &Message) -> Result<(), String> {
+      if msg.args.first().and_then(LogValue::as_str) == Some("stale-gate") {
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+          let _ = tx.send(());
+        }
+        if let Some(rx) = self.release.lock().unwrap().take() {
+          let _ = rx.recv();
+        }
+        return Err("stale-err".into());
+      }
+      if self.fail.load(Ordering::Acquire) { Err("fresh-err".into()) } else { Ok(()) }
+    }
+  }
+
+  let (e_tx, e_rx) = mpsc::channel();
+  let (r_tx, r_rx) = mpsc::channel();
+  let gated = Arc::new(ShardedGate { entered: Mutex::new(Some(e_tx)), release: Mutex::new(Some(r_rx)), fail: AtomicBool::new(false) });
+  let obs = rec(LoggerLevel::Trace);
+  let svc = service_clean();
+  svc.register_exporter(gated.clone());
+  svc.register_exporter(obs.clone());
+
+  // 1. Start a stale failing record on a background thread.
+  let svc_stale = svc.clone();
+  let stale_t = std::thread::spawn(move || svc_stale.logger("stale").info(vec!["stale-gate".into()]));
+  e_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+  // 2. Complete newer healthy records across 8 distinct threads (distinct ExporterStatus shards).
+  let barrier = Arc::new(Barrier::new(8));
+  let ok_threads: Vec<_> = (0..8usize)
+    .map(|t| {
+      let (svc_t, b) = (svc.clone(), Arc::clone(&barrier));
+      std::thread::spawn(move || {
+        let log = svc_t.logger(format!("ok:{t}"));
+        b.wait();
+        for i in 0..16usize {
+          log.info(vec![format!("ok-{t}-{i}").into()]);
+        }
+      })
+    })
+    .collect();
+  for h in ok_threads {
+    h.join().unwrap();
+  }
+
+  // 3. Release stale failure -> reports error #1.
+  r_tx.send(()).unwrap();
+  stale_t.join().unwrap();
+  assert_eq!(obs.error_reports(), 1);
+
+  // 4. Subsequent failure after intervening multi-shard successes must NOT be suppressed -> error #2.
+  gated.fail.store(true, Ordering::Release);
+  let fail_barrier = Arc::new(Barrier::new(4));
+  let fail_threads: Vec<_> = (0..4usize)
+    .map(|t| {
+      let (svc_t, b) = (svc.clone(), Arc::clone(&fail_barrier));
+      std::thread::spawn(move || {
+        let log = svc_t.logger(format!("fail:{t}"));
+        b.wait();
+        for i in 0..8usize {
+          log.info(vec![format!("fail-{t}-{i}").into()]);
+        }
+      })
+    })
+    .collect();
+  for h in fail_threads {
+    h.join().unwrap();
+  }
+  assert_eq!(obs.error_reports(), 2, "first post-recovery failure must report and consecutive failures across threads must be suppressed");
+
+  // 5. Recovery on a fresh thread (distinct shard) must allow a subsequent failure to report -> error #3.
+  gated.fail.store(false, Ordering::Release);
+  let svc_rec = svc.clone();
+  std::thread::spawn(move || svc_rec.logger("recover").info(vec!["recovered".into()])).join().unwrap();
+  gated.fail.store(true, Ordering::Release);
+  let svc_after = svc.clone();
+  std::thread::spawn(move || svc_after.logger("after").info(vec!["fail-again".into()])).join().unwrap();
+  assert_eq!(obs.error_reports(), 3, "failure after cross-thread recovery must report again");
+}
