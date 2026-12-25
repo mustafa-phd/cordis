@@ -1,5 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::cell::Cell;
+use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -409,7 +410,7 @@ fn merge_bindings<K: Into<String>>(base: &BindingsArc, extra: impl IntoIterator<
 pub struct Logger {
   pub name: String,
   pub level: Option<u8>,
-  pub bindings: BindingsArc,
+  bindings: BindingsArc,
   shared_name: Arc<str>,
   service: LoggerService,
 }
@@ -424,6 +425,9 @@ macro_rules! impl_logger_levels {
   };
 }
 impl Logger {
+  pub fn bindings(&self) -> &BTreeMap<String, LogValue> {
+    &self.bindings
+  }
   pub fn child<K: Into<String>>(&self, extra: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     let bindings = merge_bindings(&self.bindings, extra);
     Self { name: self.name.clone(), level: self.level, bindings, shared_name: Arc::clone(&self.shared_name), service: self.service.clone() }

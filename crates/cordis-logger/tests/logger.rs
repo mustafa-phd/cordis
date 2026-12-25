@@ -24,8 +24,8 @@ use cordis_core::Service as _;
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_logger::{BackpressureMode, ConsoleExporter, DEFAULT_QUEUE_CAPACITY, FileExporter, FileExporterConfig};
 use cordis_logger::{
-  Bindings, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat,
-  PostcardDecodeError, RotationPolicy,
+  Bindings, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, EncodeScratch, Exporter, ExporterConfig, FormatOptions, LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, Message,
+  OutputFormat, PostcardDecodeError, RotationPolicy, encode_record, encode_record_into,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1460,41 +1460,49 @@ fn cached_bindings_len_across_empty_parent_overlay_overlap_and_dups() {
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
 #[test]
-fn aba_safe_logger_bindings_replacement_rejects_non_finite_floats() {
-  let dir = TempDir::new("aba-bindings");
-  let path = dir.path().join("aba.jsonl");
+fn child_logger_bindings_encapsulation_and_non_finite_float_rejection() {
+  let dir = TempDir::new("child-bindings");
+  let path = dir.path().join("child.jsonl");
   let svc = service_clean();
   let jexp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json))).unwrap());
   let obs = rec(LoggerLevel::Trace);
   svc.register_exporter(jexp.clone());
   svc.register_exporter(obs.clone());
 
-  let mut log = svc.logger("aba").child([("metric", LogValue::Float(1.0)), ("ok", LogValue::Bool(true))]);
-  log.info(vec!["clean".into()]);
+  let root = svc.logger("encap");
+  assert!(root.bindings().is_empty());
+  let base = root.child([("metric", LogValue::Float(1.0)), ("ok", LogValue::Bool(true))]);
+  assert_eq!(base.bindings().get("metric"), Some(&LogValue::Float(1.0)));
+  assert_eq!(base.bindings().get("ok"), Some(&LogValue::Bool(true)));
+  base.info(vec!["clean".into()]);
   jexp.flush();
   assert_eq!(jexp.last_error(), None);
 
-  // Repeatedly drop and replace log.bindings with same-sized Arc<BTreeMap> containing non-finite floats.
   for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-    log.bindings = Arc::new(BTreeMap::new());
-    log.bindings = Arc::new(BTreeMap::from([("metric".into(), LogValue::Float(bad_val)), ("ok".into(), LogValue::Bool(true))]));
-    log.info(vec!["should-reject".into()]);
-    let err = jexp.last_error().expect("replaced bindings with non-finite float must be rejected");
+    let bad_child = base.child([("metric", LogValue::Float(bad_val))]);
+    assert_eq!(bad_child.bindings().len(), 2);
+    bad_child.info(vec!["should-reject".into()]);
+    let err = jexp.last_error().expect("child bindings with non-finite float must be rejected");
     assert!(err.contains("cannot serialize non-finite float to JSON"), "unexpected error: {err}");
 
     // Shadowing the non-finite parent binding with a finite overlay value must succeed.
-    log.info_fields(vec!["shadowed-ok".into()], [("metric", LogValue::Float(2.5))]);
+    bad_child.info_fields(vec!["shadowed-overlay-ok".into()], [("metric", LogValue::Float(2.5))]);
+
+    // Shadowing via a further child logger with a finite value must also succeed.
+    let fixed_child = bad_child.child([("metric", LogValue::Float(3.5))]);
+    assert_eq!(fixed_child.bindings().get("metric"), Some(&LogValue::Float(3.5)));
+    fixed_child.info(vec!["shadowed-child-ok".into()]);
   }
   jexp.flush();
   jexp.shutdown();
 
   let raw = std::fs::read_to_string(&path).unwrap();
   assert!(!raw.contains("should-reject"), "rejected records with non-finite floats must never be written:\n{raw}");
-  assert_eq!(obs.error_reports(), 3, "each replaced non-finite binding failure must be reported");
+  assert_eq!(obs.error_reports(), 3, "each non-finite child binding failure must be reported");
   let parsed: Vec<serde_json::Value> = raw.lines().map(|line| serde_json::from_str(line).expect("every written line must be valid JSON")).collect();
-  let aba_lines: Vec<&serde_json::Value> = parsed.iter().filter(|v| v["name"] == "aba").collect();
-  assert_eq!(aba_lines.len(), 4, "expected 1 clean + 3 shadowed aba lines, got:\n{raw}");
-  for v in aba_lines {
+  let encap_lines: Vec<&serde_json::Value> = parsed.iter().filter(|v| v["name"] == "encap").collect();
+  assert_eq!(encap_lines.len(), 7, "expected 1 clean + 3 overlay-shadowed + 3 child-shadowed lines, got:\n{raw}");
+  for v in encap_lines {
     assert_eq!(v["bindings"]["ok"], serde_json::json!(true));
   }
 }
@@ -1632,4 +1640,153 @@ fn concurrent_sharded_out_of_order_failure_suppression_and_recovery() {
   let svc_after = svc.clone();
   std::thread::spawn(move || svc_after.logger("after").info(vec!["fail-again".into()])).join().unwrap();
   assert_eq!(obs.error_reports(), 3, "failure after cross-thread recovery must report again");
+}
+
+#[test]
+fn public_format_api_custom_exporter_and_float_guards() {
+  // FormatOptions Default, PartialEq, Eq, and from_config.
+  let default_opts = FormatOptions::default();
+  assert_eq!(default_opts, FormatOptions { format: OutputFormat::Pretty, timestamps: false, ansi: false });
+  let cfg = ExporterConfig::new().with_format(OutputFormat::Pretty).with_timestamps(true).with_ansi(true);
+  assert_eq!(FormatOptions::from_config(&cfg), FormatOptions { format: OutputFormat::Pretty, timestamps: true, ansi: true });
+  assert_ne!(FormatOptions::from_config(&cfg), default_opts);
+
+  // Custom Exporter reusing FormatOptions::from_config, EncodeScratch, encode_record_into, and maybe_shrink.
+  struct CustomFormattedExporter {
+    config: ExporterConfig,
+    scratch: Mutex<EncodeScratch>,
+    frames: Mutex<Vec<Vec<u8>>>,
+    max_retain: usize,
+  }
+  impl CustomFormattedExporter {
+    fn new(config: ExporterConfig, max_retain: usize) -> Self {
+      Self { config, scratch: Mutex::new(EncodeScratch::new(128)), frames: Mutex::new(Vec::new()), max_retain }
+    }
+    fn take_frames(&self) -> Vec<Vec<u8>> {
+      std::mem::take(&mut *self.frames.lock().unwrap())
+    }
+  }
+  impl Exporter for CustomFormattedExporter {
+    fn config(&self) -> ExporterConfig {
+      self.config.clone()
+    }
+    fn export(&self, message: &Message) -> Result<(), String> {
+      let opts = FormatOptions::from_config(&self.config);
+      let mut scratch = self.scratch.lock().unwrap();
+      encode_record_into(opts, message, &mut scratch)?;
+      self.frames.lock().unwrap().push(scratch.as_bytes().to_vec());
+      scratch.maybe_shrink(self.max_retain);
+      Ok(())
+    }
+    fn export_with_config(&self, message: &Arc<Message>, config: &ExporterConfig) -> Result<(), String> {
+      let opts = FormatOptions::from_config(config);
+      let mut scratch = self.scratch.lock().unwrap();
+      encode_record_into(opts, message, &mut scratch)?;
+      self.frames.lock().unwrap().push(scratch.as_bytes().to_vec());
+      scratch.maybe_shrink(self.max_retain);
+      Ok(())
+    }
+  }
+
+  let sample = Message {
+    sn: 7,
+    ts: 1_700_000_000_042,
+    name: Arc::from("auth role=admin"),
+    kind: LoggerType::Warn,
+    level: LoggerLevel::Warn.as_u8(),
+    args: vec![LogValue::from("line1\r\nforged\x1b[31m\u{202E}rtl"), LogValue::Float(1.25)],
+    bindings: Bindings::from(BTreeMap::from([("k".into(), LogValue::from("v"))])),
+  };
+
+  // 1. Pretty format: timestamps + ANSI + CRLF/ESC/bidi escaping + maybe_shrink buffer reuse.
+  let pretty_exp =
+    Arc::new(CustomFormattedExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()).with_format(OutputFormat::Pretty).with_timestamps(true).with_ansi(true), 1024));
+  pretty_exp.export(&sample).unwrap();
+  let big_msg = Message {
+    sn: 8,
+    ts: 1_700_000_000_500,
+    name: Arc::from("big"),
+    kind: LoggerType::Info,
+    level: LoggerLevel::Info.as_u8(),
+    args: vec![LogValue::from("X".repeat(8192))],
+    bindings: Bindings::default(),
+  };
+  pretty_exp.export(&big_msg).unwrap();
+  pretty_exp.export(&sample).unwrap();
+  let frames = pretty_exp.take_frames();
+  assert_eq!(frames.len(), 3);
+  assert_eq!(frames[0], frames[2]);
+  let pretty_line = std::str::from_utf8(&frames[0]).unwrap();
+  assert!(pretty_line.starts_with("\x1b[2m22:13:20.042\x1b[0m \x1b[33m[W]\x1b[0m \"auth role=admin\" "));
+  assert!(pretty_line.contains("\\r\\nforged\\x1b[31m\\u{202e}rtl"));
+  assert!(pretty_line.ends_with(" 1.25 k=v\n"));
+  assert_eq!(encode_record(FormatOptions::from_config(&pretty_exp.config()), &sample).unwrap(), frames[0]);
+
+  // Pretty without timestamps/ANSI.
+  let plain_pretty = encode_record(FormatOptions::default(), &sample).unwrap();
+  let plain_str = std::str::from_utf8(&plain_pretty).unwrap();
+  assert!(plain_str.starts_with("[W] \"auth role=admin\" "));
+  assert!(!plain_str.contains('\x1b'));
+
+  // 2. Postcard format: 4-byte big-endian length framing round-trip via custom exporter + encode_record.
+  let svc = service_clean();
+  let pc_exp = Arc::new(CustomFormattedExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()).with_format(OutputFormat::Postcard), 4096));
+  svc.register_exporter(pc_exp.clone());
+  let child = svc.logger("ext:pc").child([("env", LogValue::from("prod"))]);
+  assert_eq!(child.bindings().get("env"), Some(&LogValue::from("prod")));
+  child.info(vec![LogValue::from("framed")]);
+  let pc_frames = pc_exp.take_frames();
+  assert_eq!(pc_frames.len(), 1);
+  let frame = &pc_frames[0];
+  let payload_len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+  assert_eq!(payload_len, frame.len() - 4);
+  let decoded = Message::from_postcard(&frame[4..]).unwrap();
+  assert_eq!(decoded.name.as_ref(), "ext:pc");
+  assert_eq!(decoded.bindings.get("env"), Some(&LogValue::from("prod")));
+  assert_eq!(encode_record(FormatOptions { format: OutputFormat::Postcard, timestamps: false, ansi: false }, &decoded).unwrap(), *frame);
+
+  // 3. JSON format: sanitized NDJSON, non-finite float rejection (both args & untrusted Bindings::from_parent), and missing-feature error.
+  let json_opts = FormatOptions { format: OutputFormat::Json, timestamps: true, ansi: false };
+  #[cfg(feature = "json")]
+  {
+    let json_exp = CustomFormattedExporter::new(ExporterConfig::new().with_format(OutputFormat::Json), 4096);
+    json_exp.export(&sample).unwrap();
+    let json_frames = json_exp.take_frames();
+    assert_eq!(json_frames.len(), 1);
+    let raw = std::str::from_utf8(&json_frames[0]).unwrap();
+    assert!(raw.ends_with('\n'));
+    assert!(!raw.contains('\u{202E}'));
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+    assert_eq!(parsed["args"], serde_json::json!(["line1\r\nforged\x1b[31m\\u{202e}rtl", 1.25]));
+    assert_eq!(parsed["bindings"], serde_json::json!({"k": "v"}));
+    assert_eq!(encode_record(json_opts, &sample).unwrap(), json_frames[0]);
+
+    // Direct encode_record / encode_record_into rejection clears scratch buffer for NaN, +Inf, -Inf.
+    let mut scratch = EncodeScratch::default();
+    encode_record_into(FormatOptions::default(), &sample, &mut scratch).unwrap();
+    assert!(!scratch.as_bytes().is_empty());
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+      let mut bad_arg = sample.clone();
+      bad_arg.args.push(LogValue::Float(bad));
+      let err = encode_record_into(json_opts, &bad_arg, &mut scratch).unwrap_err();
+      assert!(err.contains("cannot serialize non-finite float to JSON"), "unexpected error: {err}");
+      assert!(scratch.as_bytes().is_empty(), "scratch buffer must be cleared on JSON encode error");
+      assert!(encode_record(json_opts, &bad_arg).unwrap_err().contains("cannot serialize non-finite float to JSON"));
+
+      let mut bad_bind = sample.clone();
+      bad_bind.bindings = Bindings::from_parent(Arc::new(BTreeMap::from([("bad".into(), LogValue::Float(bad))])));
+      let err = encode_record(json_opts, &bad_bind).unwrap_err();
+      assert!(err.contains("cannot serialize non-finite float to JSON"), "unexpected error: {err}");
+    }
+  }
+  #[cfg(not(feature = "json"))]
+  {
+    let mut scratch = EncodeScratch::default();
+    encode_record_into(FormatOptions::default(), &sample, &mut scratch).unwrap();
+    assert!(!scratch.as_bytes().is_empty());
+    let err = encode_record_into(json_opts, &sample, &mut scratch).unwrap_err();
+    assert!(err.contains("requires the `json` feature"), "unexpected error: {err}");
+    assert!(scratch.as_bytes().is_empty(), "scratch buffer must be cleared on feature-gate error");
+    assert!(encode_record(json_opts, &sample).unwrap_err().contains("requires the `json` feature"));
+  }
 }

@@ -492,14 +492,14 @@ mod json_ser {
   }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct FormatOptions {
-  pub(crate) format: OutputFormat,
-  pub(crate) timestamps: bool,
-  pub(crate) ansi: bool,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FormatOptions {
+  pub format: OutputFormat,
+  pub timestamps: bool,
+  pub ansi: bool,
 }
 impl FormatOptions {
-  pub(crate) const fn from_config(cfg: &ExporterConfig) -> Self {
+  pub const fn from_config(cfg: &ExporterConfig) -> Self {
     Self { format: cfg.format, timestamps: cfg.timestamps, ansi: cfg.ansi }
   }
 }
@@ -512,21 +512,29 @@ impl fmt::Write for Utf8Buf<'_> {
   }
 }
 
-pub(crate) struct EncodeScratch {
+pub struct EncodeScratch {
   pub(crate) buf: Vec<u8>,
   last_sec_start: u64,
   last_sec_end: u64,
   last_hms: [u8; 8],
 }
+impl Default for EncodeScratch {
+  fn default() -> Self {
+    Self::new(0)
+  }
+}
 impl EncodeScratch {
-  pub(crate) fn new(cap: usize) -> Self {
+  pub fn new(cap: usize) -> Self {
     Self { buf: Vec::with_capacity(cap), last_sec_start: 0, last_sec_end: 0, last_hms: *b"00:00:00" }
   }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn maybe_shrink(&mut self, max_retain: usize) {
+  #[inline]
+  pub fn as_bytes(&self) -> &[u8] {
+    &self.buf
+  }
+  pub fn maybe_shrink(&mut self, max_retain: usize) {
     if self.buf.capacity() > max_retain {
       self.buf.clear();
-      self.buf.shrink_to(4096);
+      self.buf.shrink_to(max_retain.min(4096));
     }
   }
 }
@@ -572,14 +580,23 @@ pub(crate) fn encode_record_append(opts: FormatOptions, msg: &Message, scratch: 
       let base = scratch.buf.len();
       scratch.buf.extend_from_slice(&[0u8; 4]);
       scratch.buf = postcard::to_extend(msg, std::mem::take(&mut scratch.buf)).map_err(|e| e.to_string())?;
-      let len = u32::try_from(scratch.buf.len() - base - 4).map_err(|_| "postcard frame > u32".to_owned())?;
+      let Ok(len) = u32::try_from(scratch.buf.len() - base - 4) else {
+        scratch.buf.truncate(base);
+        return Err("postcard frame > u32".to_owned());
+      };
       scratch.buf[base..base + 4].copy_from_slice(&len.to_be_bytes());
     }
   }
   Ok(())
 }
 
-pub(crate) fn encode_record_into(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
+pub fn encode_record_into(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
   scratch.buf.clear();
   encode_record_append(opts, msg, scratch)
+}
+
+pub fn encode_record(opts: FormatOptions, msg: &Message) -> Result<Vec<u8>, String> {
+  let mut scratch = EncodeScratch::default();
+  encode_record_into(opts, msg, &mut scratch)?;
+  Ok(scratch.buf)
 }
