@@ -4,7 +4,7 @@ use crate::{
   head::{HeadCollector, HeadKeySet, collect_link_headers_from_nodes},
   html::{Attrs, ClientDirective, Html, raw},
   response::{DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SUSPENSE_BOUNDARIES, ErrorFallback, ErrorMode, NoncePolicy, RenderOptions, ResponseMeta, StreamingMode, TimeoutFuture, require_script_nonce},
-  sanitize::{has_ascii_prefix, is_blocked_fragment_id, is_rawtext_or_rcdata_tag, is_void_tag, lower_ascii, sanitize_url_slice, valid_name, visit_sanitized_srcset_attr},
+  sanitize::{AttrKind, classify_attr, classify_tag, has_ascii_prefix, is_blocked_fragment_id, is_rawtext_or_rcdata_tag, lower_ascii, sanitize_url_slice, visit_sanitized_srcset_attr},
   scan::find_head_close,
   template_scan::TemplateScanState,
 };
@@ -259,60 +259,24 @@ where
 
 fn write_elem_attrs(attrs: &Attrs, out: &mut String) {
   for (n, v) in attrs {
-    if !valid_name(n) {
-      continue;
-    }
-    let first = n.as_bytes()[0] | 0x20;
-    let mut is_url = false;
-    let mut is_srcset = false;
-    match first {
-      b'o' if n.len() > 2 && (n.as_bytes()[1] | 0x20) == b'n' => continue,
-      b'd' => {
-        if has_ascii_prefix(n, b"data-cordis") {
+    match classify_attr(n) {
+      AttrKind::Blocked => continue,
+      AttrKind::DomId => {
+        if is_blocked_fragment_id(v) {
           continue;
         }
-        is_url = n.eq_ignore_ascii_case("data");
+        write_attr(out, n, v);
       }
-      b's' => {
-        if n.eq_ignore_ascii_case("srcdoc") {
-          continue;
-        }
-        if n.eq_ignore_ascii_case("src") {
-          is_url = true;
-        } else if n.eq_ignore_ascii_case("srcset") {
-          is_srcset = true;
-        }
+      AttrKind::Url => write_attr(out, n, sanitize_url_slice(v)),
+      AttrKind::Srcset => {
+        out.extend([" ", n, "=\""]);
+        let Ok(()) = visit_sanitized_srcset_attr::<std::convert::Infallible>(v, |seg| {
+          write_escaped_attr(seg, out);
+          Ok(())
+        });
+        out.push('"');
       }
-      b'i' => {
-        if n.eq_ignore_ascii_case("id") {
-          if is_blocked_fragment_id(v) {
-            continue;
-          }
-        } else if n.eq_ignore_ascii_case("imagesrcset") {
-          is_srcset = true;
-        }
-      }
-      b'n' if n.eq_ignore_ascii_case("name") && is_blocked_fragment_id(v) => continue,
-      b'h' => is_url = n.eq_ignore_ascii_case("href"),
-      b'a' => is_url = n.eq_ignore_ascii_case("action"),
-      b'b' => is_url = n.eq_ignore_ascii_case("background"),
-      b'c' => is_url = n.eq_ignore_ascii_case("cite"),
-      b'f' => is_url = n.eq_ignore_ascii_case("formaction"),
-      b'p' => is_url = n.eq_ignore_ascii_case("poster"),
-      b'x' => is_url = n.eq_ignore_ascii_case("xlink:href"),
-      _ => {}
-    }
-    if is_url {
-      write_attr(out, n, sanitize_url_slice(v));
-    } else if is_srcset {
-      out.extend([" ", n, "=\""]);
-      let Ok(()) = visit_sanitized_srcset_attr::<std::convert::Infallible>(v, |seg| {
-        write_escaped_attr(seg, out);
-        Ok(())
-      });
-      out.push('"');
-    } else {
-      write_attr(out, n, v);
+      AttrKind::Normal => write_attr(out, n, v),
     }
   }
 }
@@ -393,24 +357,28 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
             }
           }
         }
-        Html::Element(tag, _, ch) if !valid_name(tag) => push_rev(st, std::mem::take(ch)),
         Html::Element(tag, attrs, ch) => {
           let tag = *tag;
-          let skip_close = tmpl.as_deref().is_some_and(|s| tag.eq_ignore_ascii_case("plaintext") && s.is_html_data());
+          let flags = classify_tag(tag);
+          if !flags.is_valid() {
+            push_rev(st, std::mem::take(ch));
+            continue;
+          }
+          let skip_close = flags.is_plaintext() && tmpl.as_deref().is_some_and(TemplateScanState::is_html_data);
           emit_tpl(
             &mut tmpl,
             out,
             &mut scratch,
-            |s| !is_template_scan_special_tag(tag) && s.is_root_html_data(),
+            |s| !flags.is_special_tmpl() && s.is_root_html_data(),
             |o| {
               o.extend(["<", tag]);
               write_elem_attrs(attrs, o);
               o.push('>');
             },
           );
-          if !is_void_tag(tag) {
+          if !flags.is_void() {
             let ch = std::mem::take(ch);
-            if tag.eq_ignore_ascii_case("head") && tmpl.is_none() {
+            if flags.is_head() && tmpl.is_none() {
               if let Mode::InOrder(segs, _) = &mut mode {
                 push_seg(segs, out, Seg::HeadTag(tag, ch), budget);
               } else if let Some(hs) = head.as_deref_mut() {
@@ -426,7 +394,7 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
               }
             } else {
               if !skip_close {
-                if track_rawtext && is_rawtext_or_rcdata_tag(tag) {
+                if track_rawtext && flags.is_rawtext_or_rcdata() {
                   rawtext_depth += 1;
                 }
                 st.push(Frame::Close(tag));

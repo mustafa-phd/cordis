@@ -142,44 +142,53 @@ pub fn scan_unquoted_bytes(bytes: &[u8], mut f: impl FnMut(usize, u8) -> bool) -
   None
 }
 
+const BRACE_LUT: [u8; 256] = {
+  let mut t = [0u8; 256];
+  t[b'{' as usize] = 1;
+  t[b'}' as usize] = 2;
+  t[b'"' as usize] = 3;
+  t[b'\'' as usize] = 4;
+  t
+};
+
 /// Finds the matching `}` for an already-opened `{`, skipping nested `{...}` and quoted strings.
 pub fn find_closing_brace(text: &str) -> Option<usize> {
   let bytes = text.as_bytes();
   let mut depth = 0usize;
   let mut i = 0usize;
-  let mut next_quote = memchr2(b'"', b'\'', bytes);
   while i < bytes.len() {
-    let limit = next_quote.unwrap_or(bytes.len());
-    if let Some(off) = memchr2(b'{', b'}', &bytes[i..limit]) {
-      let pos = i + off;
-      if bytes[pos] == b'{' {
+    match BRACE_LUT[bytes[i] as usize] {
+      0 => i += 1,
+      1 => {
         depth += 1;
-      } else if depth == 0 {
-        return Some(pos);
-      } else {
-        depth -= 1;
+        i += 1;
       }
-      i = pos + 1;
-      continue;
-    }
-    let qpos = next_quote?;
-    let q = bytes[qpos];
-    let mut cur = qpos + 1;
-    loop {
-      let off = memchr2(q, b'\\', &bytes[cur..])?;
-      cur += off;
-      if bytes[cur] == b'\\' {
-        cur += 2;
-        if cur > bytes.len() {
-          return None;
+      2 => {
+        if depth == 0 {
+          return Some(i);
         }
-      } else {
-        cur += 1;
-        break;
+        depth -= 1;
+        i += 1;
+      }
+      _ => {
+        let q = bytes[i];
+        i += 1;
+        while i < bytes.len() {
+          let b = bytes[i];
+          if b == b'\\' {
+            i += 2;
+            if i > bytes.len() {
+              return None;
+            }
+          } else if b == q {
+            i += 1;
+            break;
+          } else {
+            i += 1;
+          }
+        }
       }
     }
-    i = cur;
-    next_quote = memchr2(b'"', b'\'', &bytes[i..]).map(|off| i + off);
   }
   None
 }

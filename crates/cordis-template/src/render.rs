@@ -18,7 +18,7 @@ use cordis_ssr::{
 use futures_util::{future::BoxFuture, stream::Stream};
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
-use crate::eval::{EvalEnv, InlineMap, LoopFrame, Props, STR_CMP_CHUNK, VmBudget, charge_extra, eval_expr, run_frontmatter};
+use crate::eval::{EvalEnv, InlineMap, LoopFrame, Props, STR_CMP_CHUNK, VmBudget, charge_extra, eval_expr, push_i64_str, run_frontmatter};
 use crate::ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_SLOT, EscapeContext, HostRegistry, IrOp, PropArg, SanitizedAttrKind, VmLimits};
 
 type ScopeMap = HashMap<Arc<str>, (Arc<Path>, Arc<CompiledTemplate>)>;
@@ -231,7 +231,10 @@ fn write_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, segs: &mu
     }
     TemplateValue::Null => Ok(()),
     TemplateValue::Bool(b) => write_str_mode(if *b { "true" } else { "false" }, budget, sp, segs, mode, 0),
-    TemplateValue::Int(_) | TemplateValue::Float(_) => write_charged(if quote { 3 } else { 1 }, 0, quote, budget, sp, segs, |buf| {
+    TemplateValue::Int(n) => write_charged(if quote { 3 } else { 1 }, 0, quote, budget, sp, segs, |buf| {
+      push_i64_str(buf, *n);
+    }),
+    TemplateValue::Float(_) => write_charged(if quote { 3 } else { 1 }, 0, quote, budget, sp, segs, |buf| {
       let _ = write!(buf, "{v}");
     }),
     TemplateValue::String(s) => write_str_mode(s, budget, sp, segs, mode, 0),
@@ -569,12 +572,15 @@ impl Eval<'_> {
           if slice.is_empty() {
             self.with_op_depth(*span, |e| e.ops(else_ops, frame, out))?;
           } else {
-            let mut lf = LoopFrame { item_name: item, item: &slice[0], index_name: index.as_deref(), index: TemplateValue::Int(0), parent: frames };
-            for (i, elem) in slice.iter().enumerate() {
-              self.budget.charge_loop_iteration(*span)?;
-              (lf.item, lf.index) = (elem, TemplateValue::Int(i as i64));
-              self.with_op_depth(*span, |e| e.ops(body, EvalFrame { frames: Some(&lf), ..frame }, out))?;
-            }
+            self.with_op_depth(*span, |e| {
+              let mut lf = LoopFrame { item_name: item, item: &slice[0], index_name: index.as_deref(), index: TemplateValue::Int(0), parent: frames };
+              for (i, elem) in slice.iter().enumerate() {
+                e.budget.charge_loop_iteration(*span)?;
+                (lf.item, lf.index) = (elem, TemplateValue::Int(i as i64));
+                e.ops(body, EvalFrame { frames: Some(&lf), ..frame }, out)?;
+              }
+              Ok(())
+            })?;
           }
         }
         IrOp::SlotOutlet { name, fallback } => {

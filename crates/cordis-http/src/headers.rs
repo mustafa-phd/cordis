@@ -4,53 +4,55 @@ use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
 
-const TCHAR_LUT: [bool; 256] = {
-  let mut t = [false; 256];
-  let mut b = 0usize;
-  while b < 256 {
-    t[b] = matches!(
-      b as u8,
-      b'0'..=b'9'
-        | b'A'..=b'Z'
-        | b'a'..=b'z'
-        | b'!'
-        | b'#'
-        | b'$'
-        | b'%'
-        | b'&'
-        | b'\''
-        | b'*'
-        | b'+'
-        | b'-'
-        | b'.'
-        | b'^'
-        | b'_'
-        | b'`'
-        | b'|'
-        | b'~'
-    );
-    b += 1;
+const TCHAR_LUT: [u8; 256] = {
+  let mut t = [0u8; 256];
+  let mut i = 0usize;
+  while i < 256 {
+    let b = i as u8;
+    if b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~') {
+      t[i] = 1;
+    }
+    i += 1;
   }
   t
 };
 
-const FIELD_VAL_LUT: [bool; 256] = {
-  let mut t = [false; 256];
-  let mut b = 0usize;
-  while b < 256 {
-    t[b] = b == b'\t' as usize || (b >= 0x20 && b <= 0x7E) || b >= 0x80;
-    b += 1;
+const FIELD_VAL_LUT: [u8; 256] = {
+  let mut t = [0u8; 256];
+  let mut i = 0usize;
+  while i < 256 {
+    let b = i as u8;
+    if b == b'\t' || (b >= 0x20 && b != 0x7F) {
+      t[i] = 1;
+    }
+    i += 1;
   }
   t
 };
+
+#[inline]
+fn is_valid_field_bytes(bytes: &[u8]) -> bool {
+  const LO: u64 = 0x2020_2020_2020_2020;
+  const ONE: u64 = 0x0101_0101_0101_0101;
+  const HI: u64 = 0x8080_8080_8080_8080;
+  let (chunks, rem) = bytes.as_chunks::<8>();
+  for chunk in chunks {
+    let w = u64::from_ne_bytes(*chunk);
+    // Fast-path: all 8 bytes in 0x20..=0x7E (printable ASCII).
+    if ((w.wrapping_sub(LO) | w.wrapping_add(ONE)) & HI) != 0 && !chunk.iter().all(|&b| FIELD_VAL_LUT[b as usize] != 0) {
+      return false;
+    }
+  }
+  rem.iter().all(|&b| FIELD_VAL_LUT[b as usize] != 0)
+}
 
 fwd_methods! {
   /// Returns `true` if `s` is a valid non-empty RFC 9110 HTTP token (`1*tchar`).
   #[inline]
-  pub fn is_valid_http_token(s: &str) -> bool { !s.is_empty() && s.bytes().all(|b| TCHAR_LUT[b as usize]) }
+  pub fn is_valid_http_token(s: &str) -> bool { !s.is_empty() && s.bytes().all(|b| TCHAR_LUT[b as usize] != 0) }
   /// Returns `true` if `value` is a valid RFC 9110 HTTP field value (`*( HTAB / SP / VCHAR / obs-text )`).
   #[inline]
-  pub fn is_valid_http_field_value(value: &str) -> bool { value.bytes().all(|b| FIELD_VAL_LUT[b as usize]) }
+  pub fn is_valid_http_field_value(value: &str) -> bool { is_valid_field_bytes(value.as_bytes()) }
   /// Returns `true` if `s` is a valid RFC 9110 HTTP header value.
   #[inline]
   pub fn is_valid_http_header_value(s: &str) -> bool { is_valid_http_field_value(s) }
@@ -288,12 +290,17 @@ impl HttpHeaders {
     Some(prev)
   }
   pub fn retain_keys(&mut self, mut keep: impl FnMut(&str) -> bool) {
-    let drop_keys: Vec<_> = self.map.keys().filter(|k| !keep(k.as_str())).cloned().collect();
-    if !drop_keys.is_empty() {
+    let mut drop_keys: Option<Vec<ntex::http::header::HeaderName>> = None;
+    for k in self.map.keys() {
+      if !keep(k.as_str()) {
+        drop_keys.get_or_insert_with(Vec::new).push(k.clone());
+      }
+    }
+    if let Some(drop_keys) = drop_keys {
       let map = Arc::make_mut(&mut self.map);
-      drop_keys.into_iter().for_each(|k| {
+      for k in drop_keys {
         map.remove(k);
-      });
+      }
     }
   }
   pub fn write_to_ntex(&self, out: &mut ntex::http::HeaderMap) {

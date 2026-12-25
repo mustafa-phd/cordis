@@ -283,7 +283,9 @@ impl<E: Clone> DynamicRadixNode<E> {
       }
       return;
     };
-    if let Some(c) = self.stat.get(h) {
+    if !self.stat.is_empty()
+      && let Some(c) = self.stat.get(h)
+    {
       c.visit(rest, mask, cap, on_route);
     }
     if let Some(ref c) = self.param {

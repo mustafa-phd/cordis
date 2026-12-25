@@ -30,12 +30,11 @@ pub(crate) fn write_attr(o: &mut String, name: &str, val: &str) {
   o.push('"');
 }
 
-const LO: u64 = 0x0101_0101_0101_0101;
-const HI: u64 = 0x8080_8080_8080_8080;
+const MASK_7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
 
 #[inline(always)]
 const fn has_zero_byte(x: u64) -> u64 {
-  x.wrapping_sub(LO) & !x & HI
+  !(((x & MASK_7F) + MASK_7F) | x | MASK_7F)
 }
 
 #[inline(always)]

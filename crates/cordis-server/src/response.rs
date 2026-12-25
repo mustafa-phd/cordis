@@ -61,8 +61,22 @@ pub struct HttpResponseData {
 impl HttpResponseData {
   impl_delegators! {
     pub fn new(status: u16, body: impl Into<Bytes>) -> Self => Self { status, status_text: None, headers: Headers::new(), body: FinalizedBody::from_bytes(body.into()), force_close: false };
-    pub fn text(status: u16, text: impl Into<String>) -> Self => Self::new(status, text.into().into_bytes()).with_header("content-type", "text/plain; charset=utf-8");
-    pub fn json[T: Serialize + ?Sized](status: u16, value: &T) -> Res<Self> => Ok(Self::new(status, serde_json::to_vec(value).map_err(|e| ServerError::internal(e.to_string()))?).with_header("content-type", "application/json"));
+    pub fn text(status: u16, text: impl Into<String>) -> Self => {
+      let mut r = Self::new(status, text.into().into_bytes());
+      #[cfg(not(target_arch = "wasm32"))]
+      r.headers.set_ntex_header(ntex::http::header::CONTENT_TYPE, ntex::http::header::HeaderValue::from_static("text/plain; charset=utf-8"));
+      #[cfg(target_arch = "wasm32")]
+      r.headers.set_str("content-type", "text/plain; charset=utf-8");
+      r
+    };
+    pub fn json[T: Serialize + ?Sized](status: u16, value: &T) -> Res<Self> => {
+      let mut r = Self::new(status, serde_json::to_vec(value).map_err(|e| ServerError::internal(e.to_string()))?);
+      #[cfg(not(target_arch = "wasm32"))]
+      r.headers.set_ntex_header(ntex::http::header::CONTENT_TYPE, ntex::http::header::HeaderValue::from_static("application/json"));
+      #[cfg(target_arch = "wasm32")]
+      r.headers.set_str("content-type", "application/json");
+      Ok(r)
+    };
     pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self => { self.headers.set_sanitized(k.as_ref(), &v.into()); self };
     pub fn body_bytes(&self) -> Option<&[u8]> => self.body.as_bytes();
     #[cfg(not(target_arch = "wasm32"))]
@@ -171,7 +185,9 @@ impl Response {
     #[cfg(target_arch = "wasm32")]
     fn finish_with_ct(&self, ct: &str, overwrite_ct: bool, b: Vec<u8>) -> &Self => {
       let mut g = lock(&self.inner);
-      if overwrite_ct || !g.data.headers.has("content-type") { g.data.headers.set_str("content-type", ct); }
+      if overwrite_ct || !g.data.headers.has("content-type") {
+        g.data.headers.set_str("content-type", ct);
+      }
       g.set_vec(b);
       self
     };
