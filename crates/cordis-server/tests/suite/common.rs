@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "compression")]
 use bytes::Bytes;
@@ -23,8 +23,8 @@ use cordis_server::ServerTlsConfig;
 #[cfg(feature = "static-files")]
 use cordis_server::static_files::{self, StaticConfig};
 use cordis_server::{
-  BodyLimit, BoxByteStream, CompressionConfig, FinalizedBody, Headers, HttpRequestEnvelope, HttpResponseData, HttpResponseEnvelope, HttpRoute, Request, Response, RouteOptions, RoutePath, Server,
-  ServerConfig, ServerError, ServerErrorEvent, ServerRouteCheckEvent, ServerRouteCheckPayload,
+  BodyLimit, BoxByteStream, CompressionConfig, FallbackHandle, FinalizedBody, Headers, HttpMiddleware, HttpRequestEnvelope, HttpResponseData, HttpResponseEnvelope, HttpRoute, IntoResponse, Request,
+  Response, RouteOptions, RoutePath, Server, ServerConfig, ServerError, ServerErrorEvent, ServerRouteCheckEvent, ServerRouteCheckPayload, async_middleware, typed_handler,
 };
 use futures_util::StreamExt;
 #[cfg(feature = "compression")]
@@ -314,6 +314,25 @@ impl TestResponse {
   pub fn json<T: serde::de::DeserializeOwned>(&self) -> T {
     serde_json::from_slice(&self.body).expect("valid JSON response body")
   }
+  pub fn assert_headers(&self, expected: &[(&str, Option<&str>)]) {
+    assert_hdrs(&self.headers, expected);
+  }
+  pub fn has_vary(&self, token: &str) -> bool {
+    self.headers.get_all("vary").iter().any(|v| v.eq_ignore_ascii_case(token))
+  }
+}
+
+pub fn assert_hdrs(headers: &Headers, expected: &[(&str, Option<&str>)]) {
+  for &(name, val) in expected {
+    assert_eq!(headers.get_joined(name).as_deref(), val, "header {name}");
+  }
+}
+
+pub struct FailingSerialize(pub &'static str);
+impl serde::Serialize for FailingSerialize {
+  fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+    Err(serde::ser::Error::custom(self.0))
+  }
 }
 
 async fn body_bytes(body: FinalizedBody) -> Vec<u8> {
@@ -340,6 +359,18 @@ pub async fn collect_stream(mut stream: BoxByteStream) -> Vec<u8> {
     out.extend_from_slice(&item.expect("stream chunk"));
   }
   out
+}
+
+pub async fn assert_stream_err(mut stream: BoxByteStream, needle: &str) {
+  let mut saw_err = false;
+  while let Some(item) = stream.next().await {
+    if let Err(e) = item {
+      assert!(e.to_string().contains(needle), "expected error containing {needle:?}, got: {e}");
+      saw_err = true;
+      break;
+    }
+  }
+  assert!(saw_err && stream.next().await.is_none(), "expected immediate termination after error {needle:?}");
 }
 
 pub fn write_files(root: &Path, files: &[(&str, &[u8])]) {
@@ -556,6 +587,54 @@ pub fn ok_route(server: &Server, ctx: &Context, path: &str) {
   text_route(server, ctx, "GET", path, "ok");
 }
 
+pub fn typed_get<F, Fut, R>(server: &Server, ctx: &Context, path: &str, f: F) -> Arc<HttpRoute>
+where
+  F: Fn(Request) -> Fut + Send + Sync + 'static,
+  Fut: std::future::Future<Output = R> + Send + 'static,
+  R: IntoResponse + 'static,
+{
+  server.get(ctx, path, typed_handler(f), RouteOptions::new()).unwrap()
+}
+
+pub fn prefix_text_fallback(server: &Server, ctx: &Context, prefix: impl Into<String>, status: u16, body: &'static str) -> Arc<FallbackHandle> {
+  server.prefix_fallback(ctx, prefix.into(), Arc::new(move |_, _, _| Box::pin(async move { Ok(Some(HttpResponseData::text(status, body))) })), RouteOptions::new()).unwrap()
+}
+
+pub fn root_text_fallback(server: &Server, ctx: &Context, status: u16, body: &'static str) -> Arc<FallbackHandle> {
+  server.fallback(ctx, Arc::new(move |_, _, _| Box::pin(async move { Ok(Some(HttpResponseData::text(status, body))) }))).unwrap()
+}
+
+pub fn trace_pre_noop(trace: &TraceLog, label: &'static str) -> impl Fn(Request, Response) -> std::future::Ready<Result<Option<HttpResponseData>, ServerError>> + Send + Sync + 'static {
+  let t = trace.clone();
+  move |_, _| {
+    t.push(label);
+    std::future::ready(Ok(None))
+  }
+}
+
+pub fn trace_on_send(trace: &TraceLog, label: &'static str, hdr: &'static str, val: &'static str) -> impl Fn(Request, Response) -> std::future::Ready<Result<(), ServerError>> + Send + Sync + 'static {
+  let t = trace.clone();
+  move |_, res| {
+    res.set_header(hdr, val);
+    t.push(label);
+    std::future::ready(Ok(()))
+  }
+}
+
+pub fn trace_wrap_hdr(trace: &TraceLog, before: &'static str, after: &'static str, hdr: &'static str, val: &'static str) -> HttpMiddleware {
+  let t = trace.clone();
+  async_middleware(move |_, res, next| {
+    let t = t.clone();
+    async move {
+      t.push(before);
+      let out = next().await?;
+      res.set_header(hdr, val);
+      t.push(after);
+      Ok(out)
+    }
+  })
+}
+
 pub fn on_cascade<E, F, Fut>(ctx: &Context, f: F) -> Disposable
 where
   E: EventKey<Mode = AsyncCascadeMode>,
@@ -636,6 +715,53 @@ pub async fn open_raw(server: &Server, wire: &[u8]) -> TcpStream {
 
 pub async fn open_raw_get(server: &Server, path: &str) -> TcpStream {
   open_raw(server, format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", server.port()).as_bytes()).await
+}
+
+pub async fn read_stream_until_eof_paced(server: &Server, path: &str, mut on_chunk: impl FnMut(&str)) -> String {
+  let mut stream = open_raw_get(server, path).await;
+  let (mut raw, mut buf) = (Vec::new(), [0u8; 2048]);
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while let Ok(n) = stream.read(&mut buf).await {
+      if n == 0 {
+        break;
+      }
+      raw.extend_from_slice(&buf[..n]);
+      on_chunk(&String::from_utf8_lossy(&raw));
+    }
+  })
+  .await
+  .expect("stream response timed out");
+  String::from_utf8_lossy(&raw).into_owned()
+}
+
+pub async fn read_keep_alive_response(stream: &mut TcpStream) -> (u16, Vec<u8>) {
+  let (mut raw, mut buf) = (Vec::new(), [0u8; 4096]);
+  let head_end = tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      let n = stream.read(&mut buf).await.expect("read keep-alive head");
+      assert!(n > 0, "unexpected EOF while reading keep-alive response");
+      raw.extend_from_slice(&buf[..n]);
+      if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        return pos;
+      }
+    }
+  })
+  .await
+  .expect("keep-alive response head timed out");
+  let head = std::str::from_utf8(&raw[..head_end]).expect("UTF-8 head");
+  let status: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+  let cl: usize = head.lines().skip(1).filter_map(|l| l.split_once(':')).find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length")).map(|(_, v)| v.trim().parse().unwrap()).unwrap_or(0);
+  let total = head_end + 4 + cl;
+  tokio::time::timeout(Duration::from_secs(3), async {
+    while raw.len() < total {
+      let n = stream.read(&mut buf).await.expect("read keep-alive body");
+      assert!(n > 0, "unexpected EOF while reading keep-alive body");
+      raw.extend_from_slice(&buf[..n]);
+    }
+  })
+  .await
+  .expect("keep-alive response body timed out");
+  (status, raw[head_end + 4..total].to_vec())
 }
 
 pub async fn send_raw(server: &Server, wire: &[u8]) -> Vec<u8> {
