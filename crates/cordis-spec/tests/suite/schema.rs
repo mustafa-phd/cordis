@@ -846,3 +846,207 @@ fn json_schema_import_typed_arrays_and_union_keywords() {
     assert!(err.message.contains(needle), "expected {needle:?} in: {err}");
   }
 }
+
+fn assert_compiled_parity(schema: &SchemaType, cases: &[ConfigValue]) {
+  let compiled = schema.compile();
+  for val in cases {
+    assert_eq!(compiled.validate(val), schema.validate(val), "validate parity mismatch for {val:?}");
+    let s_res = schema.resolve(val);
+    let c_res = compiled.resolve(val);
+    assert_eq!(c_res, s_res, "resolve parity mismatch for {val:?}");
+    if let (Ok(ConfigValue::Object(so)), Ok(ConfigValue::Object(co))) = (&s_res, &c_res) {
+      assert_eq!(co.as_slice(), so.as_slice(), "resolve deterministic field order mismatch for {val:?}");
+    }
+  }
+}
+
+#[test]
+fn compiled_schema_is_send_sync_and_matches_schema_type_parity() {
+  fn assert_send_sync<T: Send + Sync>() {}
+  assert_send_sync::<cordis_spec::CompiledSchema>();
+
+  // 1. Primitives, numbers, integers, strings, and large one_of enums.
+  assert_compiled_parity(&SchemaType::Boolean, &[cfg_val!(true), cfg_val!(false), cfg_val!(1), cfg_val!(null)]);
+  assert_compiled_parity(
+    &SchemaType::Number { min: Some(-2.5), max: Some(10.0), integer: true },
+    &[cfg_val!(0), cfg_val!(4.0), cfg_val!(-3), cfg_val!(10.5), cfg_val!(4.25), cfg_val!(f64::NAN), cfg_val!("x")],
+  );
+  assert_compiled_parity(&SchemaType::Integer { min: Some(-10), max: Some(10) }, &[cfg_val!(-10), cfg_val!(10.0), cfg_val!(-11), cfg_val!(11), cfg_val!(2.5), cfg_val!(9_223_372_036_854_775_808.0)]);
+  let one_of_64 = SchemaType::one_of((0..64).map(|i| format!("opt_{i:02}")));
+  assert_compiled_parity(&one_of_64, &[cfg_val!("opt_00"), cfg_val!("opt_63"), cfg_val!("missing"), cfg_val!(42)]);
+  assert_compiled_parity(&SchemaType::String { min_len: Some(2), max_len: Some(4), one_of: None }, &[cfg_val!("hé"), cfg_val!("🚀"), cfg_val!("abcde")]);
+
+  // 2. Nested strict & lenient objects, defaults, required+default, arrays, and maps.
+  let mut req_def_fields = BTreeMap::new();
+  req_def_fields.insert("host".into(), Field::new(SchemaType::string(), true));
+  req_def_fields.insert("port".into(), Field::new(SchemaType::integer_range(Some(1), Some(65535)), true).with_default(cfg_val!(8080)));
+  req_def_fields.insert("mode".into(), Field::new(one_of_64.clone(), false).with_default(cfg_val!("opt_01")));
+  req_def_fields.insert("tags".into(), Field::new(SchemaType::array(SchemaType::string()).max_items(3).build(), false));
+  req_def_fields.insert("labels".into(), Field::new(SchemaType::map(SchemaType::integer_range(Some(0), None)), false));
+  req_def_fields.insert("nested".into(), Field::new(SchemaType::object().field_with_default("enabled", SchemaType::boolean(), cfg_val!(true)).build(), false));
+  let strict_obj = SchemaType::Object { fields: req_def_fields.clone(), strict: true };
+  let lenient_obj = SchemaType::Object { fields: req_def_fields, strict: false };
+  let obj_cases = vec![
+    cfg_val!({ "host" => "localhost", "port" => 3000 }),
+    cfg_val!({ "host" => "localhost" }), // missing required field with default: validate errs, resolve succeeds
+    cfg_val!({ "port" => 3000 }),        // missing required field without default
+    cfg_val!({ "host" => "localhost", "port" => 3000, "extra" => 1 }),
+    cfg_val!({ "host" => "localhost", "port" => 3000, "nested" => {}, "tags" => ["a", "b"], "labels" => { "k" => 5 } }),
+    cfg_val!({ "host" => "localhost", "port" => 3000, "tags" => ["a", "b", "c", "d"] }),
+    cfg_val!({ "host" => "localhost", "port" => 3000, "labels" => { "bad" => -1 } }),
+    cfg_val!(42),
+  ];
+  assert_compiled_parity(&strict_obj, &obj_cases);
+  assert_compiled_parity(&lenient_obj, &obj_cases);
+
+  // 3. Wide object (> 64 fields) exercising FieldMask::Heap bitset path.
+  let mut wide_builder = SchemaType::object();
+  let mut wide_entries = Vec::new();
+  for i in 0..96_i64 {
+    let name = format!("f{i:03}");
+    if i % 2 == 0 {
+      wide_builder = wide_builder.required_field(&name, SchemaType::integer());
+      wide_entries.push((name, cfg_val!(i)));
+    } else {
+      wide_builder = wide_builder.field_with_default(&name, SchemaType::integer(), cfg_val!(i * 10));
+    }
+  }
+  let wide_schema = wide_builder.build();
+  let mut wide_missing = wide_entries.clone();
+  wide_missing.pop();
+  let mut wide_extra = wide_entries.clone();
+  wide_extra.push(("unknown_99".into(), cfg_val!(1)));
+  assert_compiled_parity(&wide_schema, &[ConfigValue::object(wide_entries), ConfigValue::object(wide_missing), ConfigValue::object(wide_extra)]);
+
+  // 4. Tagged unions (both <= 8 linear and > 8 hashed) & untagged unions.
+  for n in [4usize, 16] {
+    let variants: Vec<SchemaType> = (0..n)
+      .map(|i| {
+        SchemaType::object()
+          .required_field("kind", SchemaType::one_of([format!("v{i}")]))
+          .required_field("x", SchemaType::integer())
+          .field_with_default("d", SchemaType::boolean(), cfg_val!(true))
+          .build()
+      })
+      .collect();
+    let union_s = SchemaType::union(variants);
+    assert_compiled_parity(
+      &union_s,
+      &[
+        cfg_val!({ "kind" => "v0", "x" => 1 }),
+        cfg_val!({ "kind" => format!("v{}", n - 1), "x" => 9 }),
+        cfg_val!({ "kind" => "unknown", "x" => 1 }),
+        cfg_val!({ "kind" => "v0", "x" => "bad" }),
+        cfg_val!("not-an-object"),
+      ],
+    );
+  }
+  let untagged = SchemaType::union([SchemaType::string().optional(), SchemaType::integer_range(Some(10), None)]);
+  assert_compiled_parity(&untagged, &[cfg_val!(null), cfg_val!("ok"), cfg_val!(12), cfg_val!(5), cfg_val!(false)]);
+
+  // 5. Depth limit boundaries.
+  let mut s_ok = SchemaType::integer();
+  let mut v_ok = cfg_val!(1);
+  for _ in 0..(MAX_SCHEMA_DEPTH - 1) {
+    s_ok = SchemaType::array(s_ok).build();
+    v_ok = cfg_val!([v_ok]);
+  }
+  assert_compiled_parity(&s_ok, &[v_ok.clone()]);
+  let s_too_deep = SchemaType::array(s_ok).build();
+  assert_compiled_parity(&s_too_deep, &[cfg_val!([v_ok])]);
+}
+
+#[test]
+fn json_schema_import_shared_ref_dag_memoization_cycles_and_bomb_guard() {
+  // 1. Shared $defs and definitions DAG with multiple $ref pointers.
+  let dag_doc = cfg_val!({
+    "type" => "object",
+    "additionalProperties" => false,
+    "$defs" => {
+      "Leaf" => { "type" => "integer", "minimum" => 0, "maximum" => 100 },
+      "Pair" => {
+        "type" => "object",
+        "additionalProperties" => false,
+        "properties" => {
+          "a" => { "$ref" => "#/$defs/Leaf" },
+          "b" => { "$ref" => "#/$defs/Leaf" }
+        },
+        "required" => ["a", "b"]
+      }
+    },
+    "properties" => {
+      "first" => { "$ref" => "#/$defs/Pair" },
+      "second" => { "$ref" => "#/$defs/Pair" },
+      "third" => { "$ref" => "#/$defs/Pair" }
+    },
+    "required" => ["first", "second", "third"]
+  });
+  let schema = SchemaType::from_json_schema(&dag_doc).unwrap();
+  let compiled = schema.compile();
+  let ok_val = cfg_val!({
+    "first" => { "a" => 1, "b" => 2 },
+    "second" => { "a" => 3, "b" => 4 },
+    "third" => { "a" => 5, "b" => 100 }
+  });
+  let bad_val = cfg_val!({
+    "first" => { "a" => 1, "b" => 2 },
+    "second" => { "a" => 3, "b" => 101 },
+    "third" => { "a" => 5, "b" => 6 }
+  });
+  assert_eq!(compiled.validate(&ok_val), Ok(()));
+  assert_eq!(compiled.validate(&bad_val), schema.validate(&bad_val));
+  assert_eq!(compiled.validate(&bad_val).unwrap_err().path, "$.second.b");
+
+  // 2. Circular $ref still rejected with memoization enabled.
+  let cycle_doc = cfg_val!({
+    "$defs" => {
+      "A" => { "$ref" => "#/$defs/B" },
+      "B" => { "$ref" => "#/$defs/A" }
+    },
+    "$ref" => "#/$defs/A"
+  });
+  let cycle_err = SchemaType::from_json_schema(&cycle_doc).unwrap_err();
+  assert!(cycle_err.message.contains("circular $ref"), "unexpected cycle error: {cycle_err}");
+
+  // 3. Exponential DAG expansion bomb (only 15 $defs in JSON, 2^15 > MAX_SCHEMA_NODES expanded nodes).
+  let mut bomb_defs = vec![("D0".into(), cfg_val!({ "type" => "integer" }))];
+  for i in 1..=15 {
+    let prev = format!("#/$defs/D{}", i - 1);
+    bomb_defs.push((
+      format!("D{i}"),
+      cfg_val!({
+        "type" => "object",
+        "properties" => {
+          "l" => { "$ref" => prev.clone() },
+          "r" => { "$ref" => prev }
+        }
+      }),
+    ));
+  }
+  let bomb_doc = cfg_val!({
+    "$defs" => ConfigValue::object(bomb_defs),
+    "$ref" => "#/$defs/D15"
+  });
+  let bomb_err = SchemaType::from_json_schema(&bomb_doc).unwrap_err();
+  assert!(bomb_err.message.contains("schema node limit exceeded"), "expected node limit error for DAG bomb, got: {bomb_err}");
+
+  // 4. Cached $ref referenced at shallow depth (ok) and deep depth (exceeds MAX_SCHEMA_DEPTH).
+  let mut deep_leaf = cfg_val!({ "type" => "integer" });
+  for _ in 0..70 {
+    deep_leaf = cfg_val!({ "type" => "array", "items" => deep_leaf });
+  }
+  let mut deep_wrapper = cfg_val!({ "$ref" => "#/$defs/DeepLeaf" });
+  for _ in 0..70 {
+    deep_wrapper = cfg_val!({ "type" => "array", "items" => deep_wrapper });
+  }
+  let depth_cache_doc = cfg_val!({
+    "type" => "object",
+    "$defs" => { "DeepLeaf" => deep_leaf },
+    "properties" => {
+      "shallow" => { "$ref" => "#/$defs/DeepLeaf" },
+      "too_deep" => deep_wrapper
+    }
+  });
+  let depth_err = SchemaType::from_json_schema(&depth_cache_doc).unwrap_err();
+  assert!(depth_err.message.contains("nesting depth exceeded"), "expected depth error on cached ref, got: {depth_err}");
+}

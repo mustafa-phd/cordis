@@ -542,3 +542,48 @@ fn config_object_key_index_large_churn_and_backward_shift() {
   }
   assert_object_matches(&obj, &expected);
 }
+
+#[test]
+fn config_object_adversarial_hash_patterns_and_postcard_roundtrip() {
+  // Known FNV-1a 64-bit collision pairs plus 8-byte suffix patterns that previously collided on low bits.
+  let mut entries: Vec<(String, ConfigValue)> = ["costarring", "liquid", "declinate", "macallums", "altarage", "zinke", "altarages", "zinkes", "liquid\x00a", "costarring\x00a"]
+    .into_iter()
+    .enumerate()
+    .map(|(i, k)| (k.to_owned(), ConfigValue::Int(i as i64)))
+    .collect();
+  for i in 0..2_048_i64 {
+    entries.push((format!("field_{i:02}"), ConfigValue::Int(i + 100)));
+  }
+
+  let mut obj = ConfigObject::from_entries(entries.clone());
+  assert_eq!(obj.len(), entries.len());
+  for (k, v) in &entries {
+    assert_eq!(obj.get(k), Some(v), "lookup mismatch for {k}");
+  }
+
+  // Overwrite, swap_remove backward-shift deletion, and equality checks across adversarial keys.
+  obj.insert("costarring", ConfigValue::Int(9999));
+  assert_eq!(obj.get("costarring"), Some(&ConfigValue::Int(9999)));
+  assert_eq!(obj.get("liquid"), Some(&ConfigValue::Int(1)));
+
+  let mut expected = entries.clone();
+  expected[0].1 = ConfigValue::Int(9999);
+  for k in ["liquid", "declinate", "field_00", "field_31", "field_512", "field_2047"] {
+    let idx = expected.iter().position(|(ek, _)| ek == k).unwrap();
+    let exp_v = expected.swap_remove(idx).1;
+    assert_eq!(obj.remove(k), Some(exp_v));
+    assert_eq!(obj.get(k), None);
+  }
+  assert_eq!(obj.as_slice(), expected.as_slice());
+
+  // Reversed insertion order still compares equal via PartialEq and round-trips through postcard.
+  let mut rev_entries = expected.clone();
+  rev_entries.reverse();
+  let rev_obj = ConfigObject::from_entries(rev_entries);
+  assert_eq!(obj, rev_obj);
+
+  let encoded = postcard::to_allocvec(&obj).unwrap();
+  let decoded: ConfigObject = decode_strict(&encoded).unwrap();
+  assert_eq!(decoded.as_slice(), obj.as_slice());
+  assert_eq!(decoded, obj);
+}
