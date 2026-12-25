@@ -206,6 +206,53 @@ async fn recv_tick<T>(rx: &mut mpsc::UnboundedReceiver<T>, what: &str) -> T {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+async fn wait_notified(notify: &tokio::sync::Notify, what: &str) {
+  tokio::time::timeout(Duration::from_secs(5), notify.notified()).await.unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn wait_notified_wall(notify: &tokio::sync::Notify, what: &str) {
+  let deadline = std::time::Instant::now() + Duration::from_secs(5);
+  let mut fut = std::pin::pin!(notify.notified());
+  std::future::poll_fn(|cx| {
+    if std::future::Future::poll(fut.as_mut(), cx).is_ready() {
+      return std::task::Poll::Ready(());
+    }
+    assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+    std::task::Poll::Pending
+  })
+  .await;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn recv_oneshot<T>(rx: oneshot::Receiver<T>, what: &str) -> Result<T, oneshot::error::RecvError> {
+  tokio::time::timeout(Duration::from_secs(5), rx).await.unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn spawn_child_ctx(root: &Context) -> (cordis_core::Fiber, Context) {
+  let slot = Arc::new(Mutex::new(None::<Context>));
+  let s = Arc::clone(&slot);
+  let child = root
+    .inject(cordis_core::Inject::default(), move |ctx| {
+      *s.lock().unwrap() = Some(ctx);
+      Ok(EffectOutput::None)
+    })
+    .unwrap();
+  child.await_active().await.unwrap();
+  let ctx = slot.lock().unwrap().clone().unwrap();
+  (child, ctx)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn clock_now_ms(root: &Context, timer: &TimerService) -> i64 {
+  let probe = timer.after_in(root, Duration::ZERO, async {});
+  let now = probe.next_run().unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
+  probe.cancel();
+  now
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test(start_paused = true)]
 async fn after_fires_once_handles_zero_delay_cancel_and_disposal() {
   assert_eq!(TimerService::NAME, "std:timer");
@@ -856,16 +903,7 @@ async fn service_job_lookup_listing_and_fiber_scoped_introspection() {
   let root = Context::new();
   let timer = TimerService;
 
-  let child_ctx_slot = Arc::new(Mutex::new(None::<Context>));
-  let slot = Arc::clone(&child_ctx_slot);
-  let child = root
-    .inject(cordis_core::Inject::default(), move |ctx| {
-      *slot.lock().unwrap() = Some(ctx);
-      Ok(EffectOutput::None)
-    })
-    .unwrap();
-  child.await_active().await.unwrap();
-  let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
+  let (child, child_ctx) = spawn_child_ctx(&root).await;
 
   let h_root = timer.after_in(&root, Duration::from_secs(30), async {});
   let h_every = timer.every_in(&child_ctx, Duration::from_secs(10), || async {});
@@ -1486,7 +1524,7 @@ async fn repeating_timer_completion_lock_ordering_prevents_trigger_and_resume_ra
     let (e, r, c) = (Arc::clone(&e_cl), Arc::clone(&r_cl), Arc::clone(&c_cl));
     async move {
       e.notify_one();
-      r.notified().await;
+      wait_notified(&r, "repeating timer callback release").await;
       c.fetch_add(1, Ordering::AcqRel);
     }
   });
@@ -1496,7 +1534,7 @@ async fn repeating_timer_completion_lock_ordering_prevents_trigger_and_resume_ra
   let mut expected = 0usize;
   for round in 1..=40 {
     assert!(handle.trigger() || handle.is_running());
-    entered.notified().await;
+    wait_notified(&entered, "repeating timer callback entry").await;
     assert!(handle.is_running());
 
     let h_race = handle.clone();
@@ -1518,7 +1556,7 @@ async fn repeating_timer_completion_lock_ordering_prevents_trigger_and_resume_ra
     assert!(handle.is_active(), "repeating timer must remain active after round {round}");
     // Immediately after !is_running(), callback slot must already be restored so trigger() succeeds.
     assert!(handle.trigger(), "callback slot must be restored when FLAG_RUNNING clears (round {round})");
-    entered.notified().await;
+    wait_notified(&entered, "re-triggered repeating timer callback entry").await;
     tokio::task::yield_now().await;
     assert!(handle.is_running(), "newly triggered invocation must remain marked running (round {round})");
     expected += 1;
@@ -1539,27 +1577,18 @@ async fn oneshot_in_flight_visibility_completion_and_pause_rejection() {
   let root = Context::new();
   let timer = TimerService;
 
-  let child_ctx_slot = Arc::new(Mutex::new(None::<Context>));
-  let slot = Arc::clone(&child_ctx_slot);
-  let child = root
-    .inject(cordis_core::Inject::default(), move |ctx| {
-      *slot.lock().unwrap() = Some(ctx);
-      Ok(EffectOutput::None)
-    })
-    .unwrap();
-  child.await_active().await.unwrap();
-  let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
+  let (_child, child_ctx) = spawn_child_ctx(&root).await;
 
   let entered = Arc::new(tokio::sync::Notify::new());
   let release = Arc::new(tokio::sync::Notify::new());
   let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
   let handle = timer.after_in(&child_ctx, Duration::from_millis(20), async move {
     e_cl.notify_one();
-    r_cl.notified().await;
+    wait_notified(&r_cl, "oneshot visibility callback release").await;
   });
 
   tokio::time::advance(Duration::from_millis(20)).await;
-  entered.notified().await;
+  wait_notified(&entered, "oneshot visibility callback entry").await;
 
   // While the async callback is running, the one-shot job must remain visible across all service APIs.
   assert!(handle.is_active());
@@ -1615,12 +1644,12 @@ async fn oneshot_in_flight_panic_and_cancellation_evict_and_wake_driver() {
   let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
   let h_panic = timer.after_in(&root, Duration::from_millis(10), async move {
     e_cl.notify_one();
-    r_cl.notified().await;
+    wait_notified(&r_cl, "oneshot panic callback release").await;
     panic!("oneshot in-flight boom");
   });
 
   tokio::time::advance(Duration::from_millis(10)).await;
-  entered.notified().await;
+  wait_notified(&entered, "oneshot panic callback entry").await;
   assert!(h_panic.is_active() && h_panic.is_running());
   assert_eq!(timer.active_count(), 1);
   assert!(timer.job(h_panic.id()).is_some());
@@ -1652,7 +1681,7 @@ async fn oneshot_in_flight_panic_and_cancellation_evict_and_wake_driver() {
   });
 
   tokio::time::advance(Duration::from_millis(10)).await;
-  entered_cancel.notified().await;
+  wait_notified(&entered_cancel, "oneshot cancel callback entry").await;
   assert!(h_cancel.is_active() && h_cancel.is_running());
   assert_eq!(timer.active_count(), 2);
   assert!(timer.job(h_cancel.id()).is_some());
@@ -1749,16 +1778,7 @@ async fn concurrent_context_disposal_during_registration_prunes_idle_scheduler()
 
   let cron = CronSchedule::parse("0 0 0 1 1 *").unwrap();
   for round in 0..80usize {
-    let child_ctx_slot = Arc::new(Mutex::new(None::<Context>));
-    let slot = Arc::clone(&child_ctx_slot);
-    let child = root
-      .inject(cordis_core::Inject::default(), move |ctx| {
-        *slot.lock().unwrap() = Some(ctx);
-        Ok(EffectOutput::None)
-      })
-      .unwrap();
-    child.await_active().await.unwrap();
-    let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
+    let (child, child_ctx) = spawn_child_ctx(&root).await;
 
     let gate = Arc::new(std::sync::Barrier::new(2));
     let g_reg = Arc::clone(&gate);
@@ -1913,11 +1933,11 @@ async fn sole_unreachable_cron_eviction_wakes_driver_and_prunes_scheduler() {
     let (e, r) = (Arc::clone(&e_cl), Arc::clone(&r_cl));
     async move {
       e.notify_one();
-      r.notified().await;
+      wait_notified_wall(&r, "sole unreachable cron callback release").await;
     }
   });
   assert!(h_complete.trigger());
-  entered.notified().await;
+  wait_notified(&entered, "sole unreachable cron callback entry").await;
   assert!(h_complete.is_running());
 
   tokio::time::advance(Duration::from_secs(10_000_000_000_000_000)).await;
@@ -2232,16 +2252,7 @@ async fn named_timers_lookup_duplicate_rejection_cancel_completion_and_fiber_dis
   assert!(!h2.is_cancelled());
 
   // 4. Child fiber disposal evicts all named jobs owned by that fiber.
-  let child_ctx = Arc::new(Mutex::new(None::<Context>));
-  let cc = Arc::clone(&child_ctx);
-  let child = root
-    .inject(cordis_core::Inject::default(), move |ctx| {
-      *cc.lock().unwrap() = Some(ctx);
-      Ok(EffectOutput::None)
-    })
-    .unwrap();
-  child.await_active().await.unwrap();
-  let cctx = child_ctx.lock().unwrap().clone().unwrap();
+  let (child, cctx) = spawn_child_ctx(&root).await;
 
   let h_child = timer.schedule_in(&cctx, TimerSchedule::Every(Duration::from_secs(10)), JobOptions::new().with_name("child-job"), || async {}).unwrap();
   assert!(timer.has_job("child-job"));
@@ -2318,9 +2329,7 @@ async fn execution_bounds_max_runs_start_at_end_at_and_next_runs() {
   assert!(rx.try_recv().is_err());
 
   // 3. start_at_ms + end_at_ms window on Every.
-  let probe = timer.after_in(&root, Duration::from_millis(0), async {});
-  let base_ms = probe.next_run().unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
-  probe.cancel();
+  let base_ms = clock_now_ms(&root, &timer);
   let start_ms = base_ms + 200;
   let end_ms = base_ms + 300;
   let (w_tx, mut w_rx) = mpsc::unbounded_channel();
@@ -2358,9 +2367,7 @@ async fn execution_bounds_max_runs_start_at_end_at_and_next_runs() {
   assert!(w_rx.try_recv().is_err());
 
   // 4. Cron with start_at_ms, end_at_ms, and max_runs.
-  let cron_probe = timer.after_in(&root, Duration::from_millis(0), async {});
-  let now_ms = cron_probe.next_run().unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
-  cron_probe.cancel();
+  let now_ms = clock_now_ms(&root, &timer);
   let aligned_start = ((now_ms / 1_000) + 5) * 1_000;
   let aligned_end = aligned_start + 3_000;
   let (c_tx, mut c_rx) = mpsc::unbounded_channel();
@@ -2485,7 +2492,7 @@ async fn reschedule_in_place_idle_paused_running_and_unsupported() {
         let _ = started_tx.send(());
         let gate = release_rx.lock().unwrap().take();
         if let Some(rx) = gate {
-          let _ = rx.await;
+          let _ = recv_oneshot(rx, "in-flight reschedule callback release").await;
         }
         inf_c.fetch_sub(1, Ordering::SeqCst);
       }
@@ -2535,7 +2542,7 @@ async fn reschedule_in_place_idle_paused_running_and_unsupported() {
         let _ = tx.send(());
         let gate = rx.lock().unwrap().take();
         if let Some(rx) = gate {
-          let _ = rx.await;
+          let _ = recv_oneshot(rx, "oneshot reschedule callback release").await;
         }
       }
     })
@@ -3088,5 +3095,169 @@ async fn jitter_is_bounded_distinct_across_jobs_and_drift_free() {
   }
   yield_until(|| !h_drift.is_active(), "drift test max_runs finish").await;
 
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn max_runs_zero_and_point_in_time_window_boundaries() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // 1. max_runs = Some(0) finishes immediately across After, Every, and Cron without firing or holding names.
+  let zero_hits = Arc::new(AtomicUsize::new(0));
+  for (name, sched) in [
+    ("zero-after", TimerSchedule::After(Duration::from_millis(10))),
+    ("zero-every", TimerSchedule::Every(Duration::from_millis(10))),
+    ("zero-cron", TimerSchedule::Cron(CronSchedule::parse("* * * * * *").unwrap())),
+  ] {
+    let zh = Arc::clone(&zero_hits);
+    let h = timer
+      .schedule_in(&root, sched, JobOptions::new().with_name(name).with_max_runs(0), move || {
+        let zh = Arc::clone(&zh);
+        async move {
+          zh.fetch_add(1, Ordering::SeqCst);
+        }
+      })
+      .unwrap();
+    assert!(!h.is_active() && !h.is_cancelled(), "{name} must finish immediately");
+    assert_eq!(h.max_runs(), Some(0));
+    assert_eq!(h.next_run(), None);
+    assert!(h.next_runs(4).is_empty());
+    assert!(!h.trigger(), "trigger() must reject max_runs=0 job {name}");
+    assert!(!timer.has_job(name), "{name} must be evicted immediately");
+  }
+  assert_eq!(timer.active_count(), 0);
+  tokio::time::advance(Duration::from_secs(2)).await;
+  assert_eq!(zero_hits.load(Ordering::SeqCst), 0);
+
+  // 2. start_at_ms == end_at_ms point-in-time window for Every: fires once at exact instant, then auto-finishes.
+  let base_ms = clock_now_ms(&root, &timer);
+  let exact_ms = base_ms + 100;
+  let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+  let h_eq_every = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(25)), JobOptions::new().with_name("eq-every").with_start_at_ms(exact_ms).with_end_at_ms(exact_ms), move || {
+      let tx = ev_tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+  assert_eq!(h_eq_every.next_run(), Some(exact_ms));
+  assert_eq!(h_eq_every.next_runs(5), vec![exact_ms]);
+
+  // 3. start_at_ms == end_at_ms for After: clamped target <= exact_ms fires once; target > exact_ms finishes immediately.
+  let (aft_tx, mut aft_rx) = mpsc::unbounded_channel();
+  let h_eq_after = timer
+    .schedule_in(&root, TimerSchedule::After(Duration::from_millis(50)), JobOptions::new().with_name("eq-after").with_start_at_ms(exact_ms).with_end_at_ms(exact_ms), move || {
+      let tx = aft_tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+  assert_eq!(h_eq_after.next_run(), Some(exact_ms));
+
+  let h_eq_after_miss =
+    timer.schedule_in(&root, TimerSchedule::After(Duration::from_millis(200)), JobOptions::new().with_name("eq-after-miss").with_start_at_ms(exact_ms).with_end_at_ms(exact_ms), || async {}).unwrap();
+  assert!(!h_eq_after_miss.is_active() && !h_eq_after_miss.is_cancelled());
+  assert!(!timer.has_job("eq-after-miss"));
+
+  tokio::time::advance(Duration::from_millis(99)).await;
+  assert!(ev_rx.try_recv().is_err());
+  assert!(aft_rx.try_recv().is_err());
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut ev_rx, "point-in-time Every tick").await;
+  recv_tick(&mut aft_rx, "point-in-time After tick").await;
+  yield_until(|| !h_eq_every.is_active() && !h_eq_after.is_active(), "point-in-time Every/After finish").await;
+  assert_eq!((h_eq_every.runs(), h_eq_after.runs()), (1, 1));
+  assert!(!timer.has_job("eq-every") && !timer.has_job("eq-after"));
+
+  // 4. start_at_ms == end_at_ms for Cron: fires once when aligned to a matching second, finishes immediately when off-second.
+  let now_ms = clock_now_ms(&root, &timer);
+  let cron_sec = ((now_ms / 1_000) + 3) * 1_000;
+  let h_eq_cron_miss = timer
+    .schedule_in(
+      &root,
+      TimerSchedule::Cron(CronSchedule::parse("* * * * * *").unwrap()),
+      JobOptions::new().with_name("eq-cron-miss").with_start_at_ms(cron_sec + 500).with_end_at_ms(cron_sec + 500),
+      || async {},
+    )
+    .unwrap();
+  assert!(!h_eq_cron_miss.is_active() && !h_eq_cron_miss.is_cancelled());
+  assert!(!timer.has_job("eq-cron-miss"));
+
+  let (cr_tx, mut cr_rx) = mpsc::unbounded_channel();
+  let h_eq_cron = timer
+    .schedule_in(&root, TimerSchedule::Cron(CronSchedule::parse("* * * * * *").unwrap()), JobOptions::new().with_name("eq-cron").with_start_at_ms(cron_sec).with_end_at_ms(cron_sec), move || {
+      let tx = cr_tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    })
+    .unwrap();
+  assert_eq!(h_eq_cron.next_run(), Some(cron_sec));
+  assert_eq!(h_eq_cron.next_runs(5), vec![cron_sec]);
+  let delta = (cron_sec - now_ms).max(1) as u64;
+  tokio::time::advance(Duration::from_millis(delta)).await;
+  recv_tick(&mut cr_rx, "point-in-time Cron tick").await;
+  yield_until(|| !h_eq_cron.is_active() && !timer.has_job("eq-cron"), "point-in-time Cron finish").await;
+  assert_eq!(h_eq_cron.runs(), 1);
+  tokio::time::advance(Duration::from_secs(2)).await;
+  assert!(cr_rx.try_recv().is_err());
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn four_ary_heap_retain_compaction_past_threshold_preserves_deadline_order() {
+  let root = Context::new();
+  let timer = TimerService;
+  let (tx, mut rx) = mpsc::unbounded_channel::<usize>();
+  let cancelled_hits = Arc::new(AtomicUsize::new(0));
+
+  // Schedule 20 surviving timers in reverse/interleaved deadline order (100ms..=290ms, step 10ms).
+  // Threshold for compaction is 4 * active + 64 = 4 * 20 + 64 = 144.
+  const SURVIVORS: usize = 20;
+  const STALE_COUNT: usize = 200;
+  for i in (0..SURVIVORS).rev() {
+    let tx = tx.clone();
+    let delay_ms = 100 + (i as u64) * 10;
+    let _ = timer.after_in(&root, Duration::from_millis(delay_ms), async move {
+      let _ = tx.send(i);
+    });
+  }
+
+  // Push 200 later-deadline timers and cancel all of them so heap.len() = 220 > 4 * 20 + 64 = 144.
+  for i in 0..STALE_COUNT {
+    let ch = Arc::clone(&cancelled_hits);
+    let h = timer.after_in(&root, Duration::from_millis(500 + i as u64), async move {
+      ch.fetch_add(1, Ordering::SeqCst);
+    });
+    h.cancel();
+  }
+  assert_eq!(timer.active_count(), SURVIVORS);
+
+  // Wake the driver with a 1ms timer so the driver drains it, peeks the 100ms survivor, and runs TimerHeap::retain().
+  let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
+  let _ = timer.after_in(&root, Duration::from_millis(1), async move {
+    let _ = wake_tx.send(());
+  });
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut wake_rx, "compaction wake timer").await;
+
+  // Advance across all 20 surviving timers and verify the compacted 4-ary heap fires them in exact deadline order.
+  let mut fired = Vec::with_capacity(SURVIVORS);
+  tokio::time::advance(Duration::from_millis(300)).await;
+  for _ in 0..SURVIVORS {
+    fired.push(recv_tick(&mut rx, "post-compaction surviving timer").await);
+  }
+  assert_eq!(fired, (0..SURVIVORS).collect::<Vec<_>>());
+
+  tokio::time::advance(Duration::from_secs(2)).await;
+  assert!(rx.try_recv().is_err());
+  assert_eq!(cancelled_hits.load(Ordering::SeqCst), 0);
+  assert_eq!(timer.active_count(), 0);
   root.fiber().dispose().await.unwrap();
 }
