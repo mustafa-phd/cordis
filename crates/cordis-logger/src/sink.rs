@@ -249,7 +249,7 @@ mod backend {
   enum RecordPayload {
     Message { msg: Arc<Message>, opts: FormatOptions },
     Encoded { start: usize, end: usize, ts: u64, is_stderr: bool },
-    BatchScratch { ts: u64, is_stderr: bool, err: Option<String> },
+    BatchScratch { ts: u64, is_stderr: bool, err: Option<Box<str>> },
   }
   enum WorkerCmd<P = ()> {
     Write { payload: RecordPayload, err_gen: u32, extra: P },
@@ -407,7 +407,7 @@ mod backend {
                       scratch.buf.clear();
                       let mut batch_err = None;
                       if let Err(e) = encode_record_append(opts, &msg, &mut scratch) {
-                        batch_err = Some(e);
+                        batch_err = Some(e.into_boxed_str());
                       } else {
                         while scratch.buf.len() < WORKER_BATCH_FLUSH_BYTES {
                           let can_merge = matches!(
@@ -425,7 +425,7 @@ mod backend {
                                 merged = merged.wrapping_add(1);
                               }
                               Err(e) => {
-                                batch_err = Some(e);
+                                batch_err = Some(e.into_boxed_str());
                                 break;
                               }
                             }
@@ -623,12 +623,16 @@ mod backend {
       .inspect_err(|err| ctx.last_error.set_err(err.clone()));
     }
     match init() {
-      Ok(w) if ctx.pre_encode && (ctx.mode == BackpressureMode::Block || w.q.queued.load(Ordering::Relaxed) < w.q.cap) => {
-        with_encoded_record(opts, msg, |bytes| send_encoded(w, bytes, ts, is_stderr, extra, &ctx)).inspect_err(|err| ctx.last_error.set_err(err.clone()))
-      }
       Ok(w) => {
-        let err_gen = ctx.last_error.epoch_relaxed();
-        w.send_with(|_| WorkerCmd::Write { payload: RecordPayload::Message { msg: Arc::clone(msg), opts }, err_gen, extra }, ctx.mode, ctx.dropped, ctx.last_error, ctx.label)
+        let q = w.q.queued.load(Ordering::Relaxed);
+        let has_room = ctx.mode == BackpressureMode::Block || q < w.q.cap;
+        let should_pre_encode = has_room && (ctx.pre_encode || (w.q.cap >= 64 && q >= w.q.cap / 2));
+        if should_pre_encode {
+          with_encoded_record(opts, msg, |bytes| send_encoded(w, bytes, ts, is_stderr, extra, &ctx)).inspect_err(|err| ctx.last_error.set_err(err.clone()))
+        } else {
+          let err_gen = ctx.last_error.epoch_relaxed();
+          w.send_with(|_| WorkerCmd::Write { payload: RecordPayload::Message { msg: Arc::clone(msg), opts }, err_gen, extra }, ctx.mode, ctx.dropped, ctx.last_error, ctx.label)
+        }
       }
       Err(err) => {
         ctx.last_error.set_err(err.clone());
@@ -645,7 +649,7 @@ mod backend {
         if !scratch.buf.is_empty() {
           write(ts, is_stderr, &scratch.buf)?;
         }
-        err.map_or(Ok(()), Err)
+        err.map_or(Ok(()), |e| Err(e.into_string()))
       }
       RecordPayload::Message { msg, opts } => {
         encode_record_into(opts, &msg, scratch)?;
