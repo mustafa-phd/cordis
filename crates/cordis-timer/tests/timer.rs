@@ -1674,3 +1674,131 @@ async fn oneshot_in_flight_panic_and_cancellation_evict_and_wake_driver() {
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn unreachable_cron_under_paused_virtual_time_evicts_and_allows_continued_scheduling() {
+  let metrics = tokio::runtime::Handle::current().metrics();
+  let baseline = metrics.num_alive_tasks();
+  let root = Context::new();
+  let timer = TimerService;
+
+  // Establish a scheduler with a paused sentinel so virtual time advancement saturates VirtualClock::now_ms().
+  let sentinel = timer.after_in(&root, Duration::from_secs(3600), async {});
+  assert!(sentinel.pause());
+  assert_eq!(timer.active_count(), 1);
+
+  // Advance virtual time far enough that VirtualClock::now_ms() saturates to i64::MAX,
+  // making any cron schedule unreachable (next_utc_millis_after returns None).
+  tokio::time::advance(Duration::from_secs(10_000_000_000_000_000)).await;
+
+  let cron_fired = Arc::new(AtomicUsize::new(0));
+  let cf = Arc::clone(&cron_fired);
+  let h_unreachable = timer.cron_in(&root, CronSchedule::parse("0 0 0 29 2 *").unwrap(), move || {
+    let cf = Arc::clone(&cf);
+    async move {
+      cf.fetch_add(1, Ordering::SeqCst);
+    }
+  });
+  assert!(!h_unreachable.is_active(), "unreachable cron must not remain active");
+  assert!(!h_unreachable.is_cancelled(), "unreachable cron must finish cleanly rather than report cancelled");
+  assert_eq!(h_unreachable.next_run(), None);
+  assert!(h_unreachable.next_runs(3).is_empty());
+  assert_eq!(timer.active_count(), 1, "only the sentinel job should remain counted");
+  assert!(timer.job(h_unreachable.id()).is_none());
+
+  // Cancel sentinel and wait for the driver to exit and remove the saturated scheduler from SCHEDULERS.
+  sentinel.cancel();
+  assert_eq!(timer.active_count(), 0);
+  assert!(timer.jobs().is_empty());
+  wait_for_alive_tasks(&metrics, baseline, "driver exit after unreachable cron and sentinel cancel").await;
+
+  // Scheduling a new timer on the same runtime must create a fresh Scheduler (with a fresh VirtualClock,
+  // not the old saturated one) and fire normally under paused virtual time.
+  let (tx, mut rx) = mpsc::unbounded_channel();
+  let before_ms = cordis_core::now_epoch_ms() as i64;
+  let h_fresh = timer.after_in(&root, Duration::from_millis(250), async move {
+    let _ = tx.send(());
+  });
+  assert!(h_fresh.is_active());
+  let next_run = h_fresh.next_run().expect("fresh timer must report next_run");
+  assert!(next_run < before_ms + 60_000, "fresh scheduler must have reset VirtualClock instead of reusing leaked saturated scheduler (next_run={next_run}, before_ms={before_ms})");
+
+  tokio::time::advance(Duration::from_millis(250)).await;
+  recv_tick(&mut rx, "fresh after_in tick after unreachable cron").await;
+  assert_eq!(cron_fired.load(Ordering::SeqCst), 0);
+  assert!(!h_fresh.is_active() && !h_fresh.is_cancelled());
+  assert_eq!(timer.active_count(), 0);
+  wait_for_alive_tasks(&metrics, baseline, "driver exit after fresh timer completes").await;
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn concurrent_context_disposal_during_registration_prunes_idle_scheduler() {
+  let rt_handle = tokio::runtime::Handle::current();
+  let metrics = rt_handle.metrics();
+  let root = Context::new();
+  let timer = TimerService;
+  let baseline = metrics.num_alive_tasks();
+
+  let cron = CronSchedule::parse("0 0 0 1 1 *").unwrap();
+  for round in 0..80usize {
+    let child_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+    let slot = Arc::clone(&child_ctx_slot);
+    let child = root
+      .inject(cordis_core::Inject::default(), move |ctx| {
+        *slot.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .unwrap();
+    child.await_active().await.unwrap();
+    let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
+
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let g_reg = Arc::clone(&gate);
+    let reg_handle = rt_handle.clone();
+    let reg_cron = cron.clone();
+    let registrar = std::thread::spawn(move || {
+      let _enter = reg_handle.enter();
+      g_reg.wait();
+      match round % 3 {
+        0 => timer.after_in(&child_ctx, Duration::from_secs(3600), async {}),
+        1 => timer.every_in(&child_ctx, Duration::from_secs(3600), || async {}),
+        _ => timer.cron_in(&child_ctx, reg_cron, || async {}),
+      }
+    });
+
+    gate.wait();
+    child.dispose().await.unwrap();
+    let h = registrar.join().expect("registrar thread must not panic");
+    assert!(h.is_cancelled() && !h.is_active(), "disposed registration must settle as cancelled (round {round})");
+    assert_eq!(timer.active_count(), 0);
+    assert!(timer.jobs().is_empty());
+    wait_for_alive_tasks(&metrics, baseline, "idle scheduler cleanup after concurrent disposal").await;
+
+    // Advance paused virtual time by 1 hour: if an idle Scheduler leaked in SCHEDULERS during
+    // the raced registration, its VirtualClock would carry a +1h lead into the next timer's next_run().
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    let before_ms = cordis_core::now_epoch_ms() as i64;
+    let probe = timer.after_in(&root, Duration::from_secs(1), async {});
+    let probe_next = probe.next_run().expect("probe timer must report next_run");
+    assert!(probe_next < before_ms + 60_000, "leaked idle scheduler retained stale VirtualClock lead after round {round} (probe_next={probe_next}, before_ms={before_ms})");
+    probe.cancel();
+    wait_for_alive_tasks(&metrics, baseline, "driver exit after probe cancel").await;
+  }
+
+  // Verify continued normal scheduling on the same runtime after concurrent disposal churn.
+  let (tx, mut rx) = mpsc::unbounded_channel();
+  let h_ok = timer.after_in(&root, Duration::from_millis(50), async move {
+    let _ = tx.send(());
+  });
+  tokio::time::advance(Duration::from_millis(50)).await;
+  recv_tick(&mut rx, "normal after_in tick after concurrent disposal churn").await;
+  assert!(!h_ok.is_active() && !h_ok.is_cancelled());
+  assert_eq!(timer.active_count(), 0);
+  wait_for_alive_tasks(&metrics, baseline, "driver exit after post-churn normal timer").await;
+
+  root.fiber().dispose().await.unwrap();
+}
