@@ -1228,6 +1228,20 @@ async fn wait_for_alive_tasks(metrics: &tokio::runtime::RuntimeMetrics, expected
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+async fn yield_until(mut ready: impl FnMut() -> bool, context: &str) {
+  const MAX_YIELDS: usize = 1_000_000;
+  let deadline = std::time::Instant::now() + Duration::from_secs(5);
+  for _ in 0..MAX_YIELDS {
+    if ready() {
+      return;
+    }
+    assert!(std::time::Instant::now() < deadline, "timed out waiting for {context}");
+    tokio::task::yield_now().await;
+  }
+  assert!(ready(), "exceeded {MAX_YIELDS} yields waiting for {context}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multithreaded_driver_exit_never_spawns_duplicate_drivers() {
   let handle = tokio::runtime::Handle::current();
@@ -1500,9 +1514,7 @@ async fn repeating_timer_completion_lock_ordering_prevents_trigger_and_resume_ra
     racer.await.unwrap();
 
     // Wait until the round's callback finishes and FLAG_RUNNING is cleared under the lock.
-    while completed.load(Ordering::Acquire) < expected || handle.is_running() {
-      tokio::task::yield_now().await;
-    }
+    yield_until(|| completed.load(Ordering::Acquire) >= expected && !handle.is_running(), "repeating timer callback completion and FLAG_RUNNING clear").await;
     assert!(handle.is_active(), "repeating timer must remain active after round {round}");
     // Immediately after !is_running(), callback slot must already be restored so trigger() succeeds.
     assert!(handle.trigger(), "callback slot must be restored when FLAG_RUNNING clears (round {round})");
@@ -1511,9 +1523,7 @@ async fn repeating_timer_completion_lock_ordering_prevents_trigger_and_resume_ra
     assert!(handle.is_running(), "newly triggered invocation must remain marked running (round {round})");
     expected += 1;
     release.notify_one();
-    while completed.load(Ordering::Acquire) < expected || handle.is_running() {
-      tokio::task::yield_now().await;
-    }
+    yield_until(|| completed.load(Ordering::Acquire) >= expected && !handle.is_running(), "re-triggered repeating timer callback completion and FLAG_RUNNING clear").await;
   }
 
   handle.cancel();
@@ -1568,9 +1578,7 @@ async fn oneshot_in_flight_visibility_completion_and_pause_rejection() {
 
   // Normal completion evicts the job and wakes the idle driver to exit cleanly.
   release.notify_one();
-  while handle.is_running() {
-    tokio::task::yield_now().await;
-  }
+  yield_until(|| !handle.is_running(), "oneshot normal completion to clear FLAG_RUNNING").await;
 
   assert!(!handle.is_active());
   assert!(!handle.is_running());
@@ -1623,9 +1631,7 @@ async fn oneshot_in_flight_panic_and_cancellation_evict_and_wake_driver() {
   release.notify_one();
   let msg = recv_tick(&mut err_rx, "oneshot panic error event").await;
   assert!(msg.contains("oneshot in-flight boom"), "unexpected panic message: {msg}");
-  while h_panic.is_running() {
-    tokio::task::yield_now().await;
-  }
+  yield_until(|| !h_panic.is_running(), "oneshot panic to clear FLAG_RUNNING").await;
 
   assert!(!h_panic.is_active());
   assert!(!h_panic.is_running());
@@ -1658,9 +1664,7 @@ async fn oneshot_in_flight_panic_and_cancellation_evict_and_wake_driver() {
   assert_eq!(timer.active_count(), 1);
   assert!(timer.job(h_cancel.id()).is_none());
 
-  while h_cancel.is_running() {
-    tokio::task::yield_now().await;
-  }
+  yield_until(|| !h_cancel.is_running(), "oneshot cancellation to clear FLAG_RUNNING").await;
 
   // CallbackExitGuard::drop after cancel must not double-decrement active_count.
   assert_eq!(timer.active_count(), 1);
@@ -1800,5 +1804,211 @@ async fn concurrent_context_disposal_during_registration_prunes_idle_scheduler()
   assert_eq!(timer.active_count(), 0);
   wait_for_alive_tasks(&metrics, baseline, "driver exit after post-churn normal timer").await;
 
+  root.fiber().dispose().await.unwrap();
+}
+
+#[test]
+fn cron_boundary_wrap_steps_u32_overflow_and_all_days_wild_fast_path() {
+  // 1. Wrap-around stepped ranges (start > end, step > 1) and u32::MAX step saturation.
+  let wrap_step_cases: &[(&str, i64, &[i64])] = &[
+    ("0 22-02/10 * * *", utc(2026, 1, 1, 21, 59, 59), &[utc(2026, 1, 1, 22, 0, 0), utc(2026, 1, 2, 22, 0, 0)]),
+    ("0 22-02/5 * * *", utc(2026, 1, 1, 21, 59, 59), &[utc(2026, 1, 1, 22, 0, 0), utc(2026, 1, 2, 22, 0, 0)]),
+    ("0 22-02/4 * * *", utc(2026, 1, 1, 21, 59, 59), &[utc(2026, 1, 1, 22, 0, 0), utc(2026, 1, 2, 2, 0, 0), utc(2026, 1, 2, 22, 0, 0)]),
+    ("58-3/3 * * * *", utc(2026, 1, 1, 0, 57, 59), &[utc(2026, 1, 1, 0, 58, 0), utc(2026, 1, 1, 1, 1, 0), utc(2026, 1, 1, 1, 58, 0)]),
+    ("0 0 30-2/2 * *", utc(2026, 1, 29, 0, 0, 0), &[utc(2026, 1, 30, 0, 0, 0), utc(2026, 2, 1, 0, 0, 0), utc(2026, 3, 1, 0, 0, 0), utc(2026, 3, 30, 0, 0, 0)]),
+    ("0 0 1 NOV-FEB/2 *", utc(2026, 10, 31, 0, 0, 0), &[utc(2026, 11, 1, 0, 0, 0), utc(2027, 1, 1, 0, 0, 0), utc(2027, 11, 1, 0, 0, 0)]),
+    ("0 0 * * FRI-TUE/2", utc(2026, 1, 1, 0, 0, 0), &[utc(2026, 1, 2, 0, 0, 0), utc(2026, 1, 4, 0, 0, 0), utc(2026, 1, 6, 0, 0, 0), utc(2026, 1, 9, 0, 0, 0)]),
+    ("0 0 * * 7-2/2", utc(2026, 1, 3, 0, 0, 0), &[utc(2026, 1, 4, 0, 0, 0), utc(2026, 1, 6, 0, 0, 0), utc(2026, 1, 11, 0, 0, 0)]),
+    ("0 22-02/4294967295 * * *", utc(2026, 1, 1, 21, 59, 59), &[utc(2026, 1, 1, 22, 0, 0), utc(2026, 1, 2, 22, 0, 0)]),
+    ("1-5/4294967295 * * * *", utc(2026, 1, 1, 0, 0, 59), &[utc(2026, 1, 1, 0, 1, 0), utc(2026, 1, 1, 1, 1, 0)]),
+  ];
+  for &(expr, after, expected) in wrap_step_cases {
+    let sched = CronSchedule::parse(expr).unwrap_or_else(|e| panic!("expected valid cron {expr:?}: {e}"));
+    assert_eq!(upcoming(&sched, after, expected.len()), expected, "wrap-step mismatch for {expr:?}");
+  }
+
+  // 2. parse_u32 overflow boundaries: u32::MAX parses (valid step, out-of-range value); u32::MAX + 1 & mul-10 overflow reject as invalid token.
+  let max_step = CronSchedule::parse("*/4294967295 * * * *").unwrap();
+  assert_eq!(upcoming(&max_step, utc(2026, 1, 1, 0, 0, 0), 2), vec![utc(2026, 1, 1, 1, 0, 0), utc(2026, 1, 1, 2, 0, 0)]);
+  let max_val_err = CronSchedule::parse("4294967295 * * * *").unwrap_err().to_string();
+  assert!(max_val_err.contains("out of range"), "expected out-of-range error for u32::MAX value, got: {max_val_err}");
+
+  for overflow_expr in ["*/4294967296 * * * *", "4294967296 * * * *", "*/4294967300 * * * *", "*/99999999999 * * * *", "0 0 L-4294967296 * *", "0 0 4294967296W * *", "0 0 * * 1#4294967296"] {
+    let err = CronSchedule::parse(overflow_expr).unwrap_err().to_string();
+    assert!(err.contains("invalid token"), "expected parse_u32 overflow rejection for {overflow_expr:?}, got: {err}");
+  }
+
+  // 3. ALL_DAYS_WILD calendar-free fast path: same-day advances, midnight/leap/year/pre-1970/offset rollovers, overflow None, and non-wildcard parity.
+  let fast_path_cases: &[(&str, i32, i64, Option<i64>)] = &[
+    ("10,30 15,45 8,20 * * *", 0, utc(2026, 6, 10, 8, 15, 9), Some(utc(2026, 6, 10, 8, 15, 10))),
+    ("10,30 15,45 8,20 * * *", 0, utc(2026, 6, 10, 8, 15, 30), Some(utc(2026, 6, 10, 8, 45, 10))),
+    ("10,30 15,45 8,20 * * *", 0, utc(2026, 6, 10, 8, 45, 30), Some(utc(2026, 6, 10, 20, 15, 10))),
+    ("10,30 15,45 8,20 * * *", 0, utc(2026, 6, 10, 20, 45, 30), Some(utc(2026, 6, 11, 8, 15, 10))),
+    ("0 0 0 ? 1-12 ?", 0, utc(2024, 2, 28, 23, 59, 59), Some(utc(2024, 2, 29, 0, 0, 0))),
+    ("0 0 0 * JAN-DEC ?", 0, utc(2025, 2, 28, 23, 59, 59), Some(utc(2025, 3, 1, 0, 0, 0))),
+    ("0 0 0 ? * *", 0, utc(2025, 12, 31, 23, 59, 59), Some(utc(2026, 1, 1, 0, 0, 0))),
+    ("0 0 0 * * *", 0, utc(1969, 12, 31, 23, 59, 59), Some(utc(1970, 1, 1, 0, 0, 0))),
+    ("0 0 0 * * *", 19_800, utc(2026, 6, 10, 18, 29, 59), Some(utc(2026, 6, 10, 18, 30, 0))),
+    ("0 0 0 * * *", -18_000, utc(2026, 6, 11, 4, 59, 59), Some(utc(2026, 6, 11, 5, 0, 0))),
+    ("0 0 0 * * *", 0, i64::MAX, None),
+    ("0 0 0 * * *", 0, i64::MAX - 10, None),
+    ("0 0 0 * * *", 3600, i64::MAX - 3600, None),
+  ];
+  for &(expr, offset, after, expected) in fast_path_cases {
+    let sched = CronSchedule::parse_with_offset(expr, offset).unwrap_or_else(|e| panic!("failed to parse {expr:?}: {e}"));
+    assert_eq!(sched.next_utc_secs_after(after), expected, "fast-path mismatch for {expr:?} offset={offset} after={after}");
+  }
+
+  // Verify calendar-free fast path matches the full calendar path bit-for-bit on boundary dates.
+  let fast = CronSchedule::parse("5 30 23 * * *").unwrap();
+  let slow = CronSchedule::parse("5 30 23 1-31 * *").unwrap();
+  for probe in [utc(1969, 12, 31, 23, 30, 5), utc(2024, 2, 28, 23, 30, 5), utc(2025, 2, 28, 23, 30, 5), utc(2026, 12, 31, 23, 30, 5)] {
+    assert_eq!(fast.next_utc_secs_after(probe), slow.next_utc_secs_after(probe), "fast vs calendar path diverged at {probe}");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn sole_unreachable_cron_eviction_wakes_driver_and_prunes_scheduler() {
+  let metrics = tokio::runtime::Handle::current().metrics();
+  let baseline = metrics.num_alive_tasks();
+  let root = Context::new();
+  let timer = TimerService;
+
+  // 1. Sole paused cron job becomes unreachable upon resume(): schedule_or_evict must wake the parked driver and prune SCHEDULERS.
+  let h_resume = timer.cron_in(&root, CronSchedule::parse("0 0 0 29 2 *").unwrap(), || async {});
+  assert!(h_resume.is_active());
+  assert_eq!(timer.active_count(), 1);
+  wait_for_alive_tasks(&metrics, baseline + 1, "single driver alive for sole cron job").await;
+
+  assert!(h_resume.pause());
+  // Advance virtual time far enough to saturate VirtualClock::now_ms() to i64::MAX while the driver is parked.
+  tokio::time::advance(Duration::from_secs(10_000_000_000_000_000)).await;
+  assert!(h_resume.resume());
+
+  assert!(!h_resume.is_active() && !h_resume.is_cancelled(), "unreachable cron must finish cleanly on resume");
+  assert_eq!(h_resume.next_run(), None);
+  assert_eq!(timer.active_count(), 0);
+  assert!(timer.job(h_resume.id()).is_none());
+  assert!(timer.jobs().is_empty());
+  wait_for_alive_tasks(&metrics, baseline, "driver exit after sole unreachable cron eviction on resume").await;
+
+  // Confirm the empty saturated Scheduler was removed from SCHEDULERS by verifying a fresh VirtualClock on the next timer.
+  let before_ms = cordis_core::now_epoch_ms() as i64;
+  let (tx1, mut rx1) = mpsc::unbounded_channel();
+  let h_fresh1 = timer.after_in(&root, Duration::from_millis(50), async move {
+    let _ = tx1.send(());
+  });
+  let next1 = h_fresh1.next_run().expect("fresh timer must report next_run");
+  assert!(next1 < before_ms + 60_000, "leaked saturated Scheduler after resume eviction (next1={next1}, before_ms={before_ms})");
+  tokio::time::advance(Duration::from_millis(50)).await;
+  recv_tick(&mut rx1, "fresh timer after resume eviction").await;
+  wait_for_alive_tasks(&metrics, baseline, "driver exit after fresh timer 1").await;
+
+  // 2. Sole running cron job becomes unreachable upon callback completion: complete_repeat_job -> schedule_or_evict must also wake and prune.
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let release = Arc::new(tokio::sync::Notify::new());
+  let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
+  let h_complete = timer.cron_in(&root, CronSchedule::parse("0 0 0 29 2 *").unwrap(), move || {
+    let (e, r) = (Arc::clone(&e_cl), Arc::clone(&r_cl));
+    async move {
+      e.notify_one();
+      r.notified().await;
+    }
+  });
+  assert!(h_complete.trigger());
+  entered.notified().await;
+  assert!(h_complete.is_running());
+
+  tokio::time::advance(Duration::from_secs(10_000_000_000_000_000)).await;
+  release.notify_one();
+  yield_until(|| !h_complete.is_running(), "sole unreachable cron callback completion").await;
+
+  assert!(!h_complete.is_active() && !h_complete.is_cancelled(), "unreachable cron must finish cleanly on completion");
+  assert_eq!(timer.active_count(), 0);
+  assert!(timer.job(h_complete.id()).is_none());
+  wait_for_alive_tasks(&metrics, baseline, "driver exit after sole unreachable cron eviction on completion").await;
+
+  let before_ms2 = cordis_core::now_epoch_ms() as i64;
+  let (tx2, mut rx2) = mpsc::unbounded_channel();
+  let h_fresh2 = timer.after_in(&root, Duration::from_millis(50), async move {
+    let _ = tx2.send(());
+  });
+  let next2 = h_fresh2.next_run().expect("fresh timer 2 must report next_run");
+  assert!(next2 < before_ms2 + 60_000, "leaked saturated Scheduler after completion eviction (next2={next2}, before_ms2={before_ms2})");
+  tokio::time::advance(Duration::from_millis(50)).await;
+  recv_tick(&mut rx2, "fresh timer after completion eviction").await;
+  wait_for_alive_tasks(&metrics, baseline, "driver exit after fresh timer 2").await;
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn by_fiber_swap_remove_reindexing_under_out_of_order_cancellation() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  let child_slot = Arc::new(Mutex::new(None::<Context>));
+  let slot = Arc::clone(&child_slot);
+  let child = root
+    .inject(cordis_core::Inject::default(), move |ctx| {
+      *slot.lock().unwrap() = Some(ctx);
+      Ok(EffectOutput::None)
+    })
+    .unwrap();
+  child.await_active().await.unwrap();
+  let child_ctx = child_slot.lock().unwrap().clone().unwrap();
+
+  // Hold an unrelated root sentinel to verify cross-fiber isolation throughout all permutations.
+  let root_sentinel = timer.after_in(&root, Duration::from_secs(3600), async {});
+
+  // Table of out-of-order cancellation permutations exercising swap_remove head, middle, tail, and moved-tail re-indexing.
+  let permutations: &[(&str, &[usize])] = &[
+    ("head-then-swapped-tail", &[0, 4, 1, 3, 2]),
+    ("middle-out-swapped-chain", &[2, 4, 0, 3, 1]),
+    ("tail-first-no-move", &[4, 3, 2, 1, 0]),
+    ("head-first-repeated-swap", &[0, 1, 2, 3, 4]),
+    ("alternating-ends", &[0, 4, 3, 1, 2]),
+  ];
+
+  for &(label, order) in permutations {
+    let handles: Vec<TimerHandle> = (0..5)
+      .map(|i| match i % 3 {
+        0 => timer.after_in(&child_ctx, Duration::from_secs(3600), async {}),
+        1 => timer.every_in(&child_ctx, Duration::from_secs(3600), || async {}),
+        _ => timer.cron_in(&child_ctx, CronSchedule::parse("0 0 0 1 1 *").unwrap(), || async {}),
+      })
+      .collect();
+    let mut alive: Vec<u64> = handles.iter().map(TimerHandle::id).collect();
+    assert_eq!(timer.jobs_in(&child_ctx).into_iter().map(|h| h.id()).collect::<Vec<_>>(), alive, "{label}: initial jobs_in");
+    assert_eq!(timer.active_count(), 6, "{label}: initial active_count");
+
+    for &idx in order {
+      let id = handles[idx].id();
+      handles[idx].cancel();
+      alive.retain(|&x| x != id);
+      assert!(timer.job(id).is_none(), "{label}: cancelled job {id} must be evicted");
+      assert_eq!(timer.jobs_in(&child_ctx).into_iter().map(|h| h.id()).collect::<Vec<_>>(), alive, "{label}: jobs_in after cancelling idx={idx}");
+      assert_eq!(timer.active_count(), 1 + alive.len(), "{label}: active_count after cancelling idx={idx}");
+      assert_eq!(timer.jobs_in(&root).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![root_sentinel.id()], "{label}: root sentinel preserved");
+    }
+    assert!(timer.jobs_in(&child_ctx).is_empty(), "{label}: fiber list must be empty");
+  }
+
+  // Re-adding jobs after emptying by_fiber & fiber_subs must re-subscribe so child disposal still cancels them.
+  let h_re1 = timer.after_in(&child_ctx, Duration::from_secs(3600), async {});
+  let h_re2 = timer.after_in(&child_ctx, Duration::from_secs(3600), async {});
+  let h_re3 = timer.after_in(&child_ctx, Duration::from_secs(3600), async {});
+  h_re1.cancel(); // swaps h_re3 into slot 0
+  assert_eq!(timer.jobs_in(&child_ctx).into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h_re2.id(), h_re3.id()]);
+
+  child.dispose().await.unwrap();
+  assert!(h_re2.is_cancelled() && h_re3.is_cancelled(), "re-subscribed fiber must cancel remaining jobs on dispose");
+  assert!(timer.jobs_in(&child_ctx).is_empty());
+  assert_eq!(timer.active_count(), 1);
+
+  root_sentinel.cancel();
+  assert_eq!(timer.active_count(), 0);
   root.fiber().dispose().await.unwrap();
 }
