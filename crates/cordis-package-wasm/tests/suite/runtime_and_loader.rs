@@ -2318,3 +2318,174 @@ async fn on_demand_instantiation_enforces_caller_deadline() {
   init2_release.notify_waiters();
   fiber.dispose().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn idle_expired_disposal_shares_call_deadline_and_aborts_on_host_dispose() {
+  // 1. Multiple idle-expired instances share a single max_call_duration deadline.
+  {
+    let ctx = Context::new();
+    let init_count = Arc::new(AtomicU64::new(0));
+    let work_barrier = Arc::new(Barrier::new(2));
+    let disp_count = Arc::new(AtomicUsize::new(0));
+    let disp1_entered = Arc::new(Notify::new());
+    let disp1_release = Arc::new(Notify::new());
+    let disp2_entered = Arc::new(Notify::new());
+    let disp2_release = Arc::new(Notify::new());
+
+    let (ic, wb, dc, d1e, d1r, d2e, d2r) =
+      (Arc::clone(&init_count), Arc::clone(&work_barrier), Arc::clone(&disp_count), Arc::clone(&disp1_entered), Arc::clone(&disp1_release), Arc::clone(&disp2_entered), Arc::clone(&disp2_release));
+    ctx
+      .provide_named(
+        "pool_probe",
+        Arc::new(WasmRpcService::new("pool_probe", move |m, p| {
+          let (ic, wb, dc, d1e, d1r, d2e, d2r, m) = (Arc::clone(&ic), Arc::clone(&wb), Arc::clone(&dc), Arc::clone(&d1e), Arc::clone(&d1r), Arc::clone(&d2e), Arc::clone(&d2r), m.to_owned());
+          Box::pin(async move {
+            match m.as_str() {
+              "init" => Ok((ic.fetch_add(1, Ordering::SeqCst) + 1).to_le_bytes().to_vec()),
+              "work" => {
+                wb.wait().await;
+                Ok(p)
+              }
+              "dispose" => {
+                let n = dc.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                  d1e.notify_one();
+                  d1r.notified().await;
+                } else if n == 1 {
+                  d2e.notify_one();
+                  d2r.notified().await;
+                }
+                Ok(vec![])
+              }
+              other => Err(other.to_owned()),
+            }
+          })
+        })),
+      )
+      .unwrap();
+
+    let limits = WasmResourceLimits { max_concurrent_instances: Some(2), idle_ttl: Some(Duration::from_secs(5)), max_call_duration: Some(Duration::from_millis(500)), ..Default::default() };
+    let loader = permissive_loader(limits);
+    let (fiber, handle, _) = mount_active(&ctx, &loader, "idle-disp-deadline", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None).await;
+
+    // Warm 2 concurrent instances into the idle pool.
+    let (h1, h2) = (handle.clone(), handle.clone());
+    let (r1, r2) = tokio::join!(h1.call_service_bytes("s", "work", b"1"), h2.call_service_bytes("s", "work", b"2"));
+    r1.unwrap();
+    r2.unwrap();
+
+    // Expire both idle instances.
+    tokio::time::advance(Duration::from_secs(6)).await;
+
+    // Call #3 must share a single 500ms deadline across both idle disposals.
+    let h3 = handle.clone();
+    let call3 = tokio::spawn(async move { h3.call_service_bytes("s", "work", b"3").await });
+    disp1_entered.notified().await;
+    tokio::time::advance(Duration::from_millis(300)).await;
+    disp1_release.notify_one();
+
+    // Second disposal starts at +300ms with only 200ms remaining on call #3's deadline.
+    disp2_entered.notified().await;
+    tokio::time::advance(Duration::from_millis(250)).await;
+    let err = call3.await.unwrap().expect_err("multiple idle disposals must share one max_call_duration deadline");
+    assert!(matches!(err.trap_kind(), Some(WasmTrapKind::CallTimedOut { .. })), "expected CallTimedOut, got {err:?}");
+
+    disp2_release.notify_waiters();
+    fiber.dispose().await.unwrap();
+  }
+
+  // 2. Host disposal aborts an in-flight idle disposal loop even when max_call_duration is None.
+  {
+    let ctx = Context::new();
+    let init_count = Arc::new(AtomicU64::new(0));
+    let disp_entered = Arc::new(Notify::new());
+    let disp_release = Arc::new(Notify::new());
+    let (ic, de, dr) = (Arc::clone(&init_count), Arc::clone(&disp_entered), Arc::clone(&disp_release));
+    ctx
+      .provide_named(
+        "pool_probe",
+        Arc::new(WasmRpcService::new("pool_probe", move |m, p| {
+          let (ic, de, dr, m) = (Arc::clone(&ic), Arc::clone(&de), Arc::clone(&dr), m.to_owned());
+          Box::pin(async move {
+            match m.as_str() {
+              "init" => Ok((ic.fetch_add(1, Ordering::SeqCst) + 1).to_le_bytes().to_vec()),
+              "work" => Ok(p),
+              "dispose" => {
+                de.notify_one();
+                dr.notified().await;
+                Ok(vec![])
+              }
+              other => Err(other.to_owned()),
+            }
+          })
+        })),
+      )
+      .unwrap();
+
+    let limits = WasmResourceLimits { max_concurrent_instances: Some(1), idle_ttl: Some(Duration::from_secs(5)), max_call_duration: None, ..Default::default() };
+    let loader = permissive_loader(limits);
+    let (fiber, handle, _) = mount_active(&ctx, &loader, "idle-disp-abort", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None).await;
+
+    handle.call_service_bytes("s", "work", b"1").await.unwrap();
+    tokio::time::advance(Duration::from_secs(6)).await;
+
+    let h2 = handle.clone();
+    let call2 = tokio::spawn(async move { h2.call_service_bytes("s", "work", b"2").await });
+    disp_entered.notified().await;
+
+    // Host disposal must abort call2 immediately without waiting for disp_release.
+    let dispose_task = tokio::spawn(async move { fiber.dispose().await });
+    let err = call2.await.unwrap().expect_err("host disposal must abort idle disposal loop");
+    assert!(err.to_string().contains("disposed"), "expected disposed error, got: {err}");
+
+    disp_release.notify_waiters();
+    dispose_task.await.unwrap().unwrap();
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reentrant_call_during_dispose_fails_fast_without_deadlock() {
+  let ctx = Context::new();
+  let handle_slot: Arc<Mutex<Option<WasmPluginHandle>>> = Arc::new(Mutex::new(None));
+  let reentrant_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+  let (hs, re) = (Arc::clone(&handle_slot), Arc::clone(&reentrant_err));
+  ctx
+    .provide_named(
+      "pool_probe",
+      Arc::new(WasmRpcService::new("pool_probe", move |m, p| {
+        let (hs, re, m) = (Arc::clone(&hs), Arc::clone(&re), m.to_owned());
+        Box::pin(async move {
+          match m.as_str() {
+            "init" => Ok(1u64.to_le_bytes().to_vec()),
+            "work" => Ok(p),
+            "dispose" => {
+              let h = hs.lock().unwrap().clone().expect("handle populated");
+              let err = h.call_service_bytes("s", "ping", b"").await.expect_err("re-entrant call during dispose must fail fast").to_string();
+              *re.lock().unwrap() = Some(err);
+              Ok(vec![])
+            }
+            other => Err(other.to_owned()),
+          }
+        })
+      })),
+    )
+    .unwrap();
+
+  // Concurrency 1 + idle_ttl triggers LivePluginInstance::dispose while run_call holds _permit.
+  let limits = WasmResourceLimits { max_concurrent_instances: Some(1), idle_ttl: Some(Duration::from_secs(5)), max_call_duration: Some(Duration::from_secs(30)), ..Default::default() };
+  let loader = permissive_loader(limits);
+  let (fiber, handle, _) = mount_active(&ctx, &loader, "dispose-reentrancy", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None).await;
+  *handle_slot.lock().unwrap() = Some(handle.clone());
+
+  handle.call_service_bytes("s", "work", b"first").await.unwrap();
+  tokio::time::advance(Duration::from_secs(6)).await;
+  handle.call_service_bytes("s", "work", b"second").await.unwrap();
+
+  let recorded = reentrant_err.lock().unwrap().clone().expect("dispose hook must have attempted re-entrant call");
+  assert!(recorded.contains("re-entrant call cycle detected"), "expected re-entrant cycle error instead of deadlock/timeout, got: {recorded}");
+
+  // Clear handle slot before fiber disposal so final unload dispose sees the host-disposed path cleanly.
+  *handle_slot.lock().unwrap() = Some(handle);
+  fiber.dispose().await.unwrap();
+}

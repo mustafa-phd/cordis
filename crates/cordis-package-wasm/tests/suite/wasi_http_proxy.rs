@@ -1573,3 +1573,123 @@ async fn wasi_http_blocks_forbidden_header_smuggling_and_post_set_mutation_into_
     f.dispose().await.expect("dispose");
   }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_reset_cascades_leaked_stream_child_pollables() {
+  const MAX_RESOURCES: usize = 32;
+  const INVOCATIONS: usize = MAX_RESOURCES + 8;
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+  let authority = format!("127.0.0.1:{}", listener.local_addr().expect("addr").port());
+  let cancelled = Arc::new(AtomicUsize::new(0));
+  let all_cancelled = Arc::new(Notify::new());
+  let cancelled_srv = Arc::clone(&cancelled);
+  let notify_srv = Arc::clone(&all_cancelled);
+  let server_task = tokio::spawn(async move {
+    for _ in 0..INVOCATIONS {
+      let Ok((mut sock, _)) = listener.accept().await else { break };
+      let cancelled_conn = Arc::clone(&cancelled_srv);
+      let notify_conn = Arc::clone(&notify_srv);
+      tokio::spawn(async move {
+        let mut req_buf = [0u8; 512];
+        let _ = sock.read(&mut req_buf).await;
+        // Send headers and partial body of an unfinished streaming response, then wait for
+        // the client to cancel/close the socket when StreamingWasiInputStream is dropped.
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\npartial").await;
+        let mut eof_buf = [0u8; 16];
+        let _ = sock.read(&mut eof_buf).await;
+        if cancelled_conn.fetch_add(1, Ordering::AcqRel) + 1 >= INVOCATIONS {
+          notify_conn.notify_waiters();
+        }
+      });
+    }
+  });
+
+  let data = format!(r#"(data (i32.const 1024) "{authority}") (data (i32.const 1280) "/stream") (data (i32.const 1400) "init-ok") (data (i32.const 1416) "leak-ok") (data (i32.const 1432) "intact")"#);
+  let defs = "(global $saved_poll (mut i32) (i32.const 0))";
+  let body = format!(
+    r#"(func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+    (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param i32) (param i32) (result i32)
+      (local $oreq i32) (local $fut i32) (local $poll i32) (local $iresp i32) (local $ibody i32) (local $istream i32)
+      (local $resp i32) (local $obody i32) (local $ostream i32)
+      ;; 'i' => create an unrelated persistent monotonic-clock pollable that must survive all resets
+      (if (i32.eq (i32.load8_u (local.get $mp)) (i32.const 105))
+        (then
+          (global.set $saved_poll (call $clock-sub (i64.const 1000000000000)))
+          (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 1400)) (i32.store (i32.const 264) (i32.const 7))
+          (return (i32.const 256))))
+      ;; 'l' => leak subscribed incoming and outgoing HTTP body streams and their child pollables
+      (if (i32.eq (i32.load8_u (local.get $mp)) (i32.const 108))
+        (then
+          (local.set $oreq (call $out-req-new (call $fields-new)))
+          (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+          (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {})))
+          (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const 7)))
+          (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048))
+          (local.set $fut (i32.load (i32.const 2056)))
+          (local.set $poll (call $fut-sub (local.get $fut))) (call $poll-block (local.get $poll)) (call $poll-drop (local.get $poll))
+          (call $fut-get (local.get $fut) (i32.const 2048))
+          (local.set $iresp (i32.load (i32.const 2072)))
+          (call $in-resp-consume (local.get $iresp) (i32.const 2048))
+          (local.set $ibody (i32.load (i32.const 2052)))
+          (call $in-body-stream (local.get $ibody) (i32.const 2048))
+          (local.set $istream (i32.load (i32.const 2052)))
+          ;; Subscribe to incoming stream and leak both $istream and its child DynPollable
+          (drop (call $in-stream-sub (local.get $istream)))
+          ;; Also create an outgoing response body stream, subscribe, and leak both stream and pollable
+          (local.set $resp (call $resp-new (call $fields-new)))
+          (call $resp-body (local.get $resp) (i32.const 2048))
+          (local.set $obody (i32.load (i32.const 2052)))
+          (call $body-write (local.get $obody) (i32.const 2048))
+          (local.set $ostream (i32.load (i32.const 2052)))
+          (drop (call $out-stream-sub (local.get $ostream)))
+          (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 1416)) (i32.store (i32.const 264) (i32.const 7))
+          (return (i32.const 256))))
+      ;; 'v' => verify unrelated persistent monotonic-clock pollable survived all resets
+      (drop (call $poll-ready (global.get $saved_poll)))
+      (call $poll-drop (global.get $saved_poll))
+      (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 1432)) (i32.store (i32.const 264) (i32.const 6))
+      (i32.const 256))
+    (func (export "dispose"))"#,
+    authority.len()
+  );
+  let wasm = compile_wasi_http_component(
+    "stream-child-pollable-leak",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 8192,
+      outgoing_handler: true,
+      mono_clock: true,
+      cordis_guest: true,
+      data: &data,
+      imports: &[
+        "fields-new", "out-req-new", "out-req-set-scheme", "out-req-set-authority", "out-req-set-path", "oh-handle", "fut-sub", "poll-block", "poll-ready", "poll-drop", "fut-get", "in-resp-consume",
+        "in-body-stream", "in-stream-sub", "resp-new", "resp-body", "body-write", "out-stream-sub", "clock-sub",
+      ],
+      defs,
+      body: &body,
+      ..Default::default()
+    },
+  );
+
+  let limits = WasmResourceLimits { max_concurrent_instances: Some(1), max_wasi_resources: MAX_RESOURCES, max_open_http_streams: 2, ..Default::default() };
+  let loader = outbound_loader(limits, [format!("http://{authority}")]);
+  let ctx = Context::new();
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "stream-pollable-cascade", wasm).await.expect("mount");
+
+  assert_eq!(handle.call_service_bytes("s", "init", b"").await.expect("init"), b"init-ok");
+  for i in 0..INVOCATIONS {
+    assert_eq!(handle.call_service_bytes("s", "leak", b"").await.unwrap_or_else(|e| panic!("invocation {i}/{INVOCATIONS} failed (table or stream leak): {e}")), b"leak-ok");
+  }
+  assert_eq!(handle.call_service_bytes("s", "verify", b"").await.expect("unrelated persistent pollable must remain intact"), b"intact");
+
+  if cancelled.load(Ordering::Acquire) < INVOCATIONS {
+    tokio::time::timeout(Duration::from_secs(5), all_cancelled.notified()).await.expect("all leaked upstream ResponseBody streams must be cancelled on reset");
+  }
+  assert_eq!(cancelled.load(Ordering::Acquire), INVOCATIONS);
+
+  fiber.dispose().await.expect("dispose");
+  server_task.abort();
+  let _ = server_task.await;
+}

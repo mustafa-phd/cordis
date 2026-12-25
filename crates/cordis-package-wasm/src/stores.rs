@@ -458,11 +458,12 @@ impl KvStore {
       };
       let mut g = write(&bucket);
       let (rk, rb) = g.purge_expired(now);
+      self.inner.apply_purged(rk, rb);
       let (current, _) = Self::parse_i64_entry(g.get_live(key.as_str(), now))?;
       let next = current.checked_add(delta).ok_or_else(|| "kv increment overflow".to_owned())?;
       let removed = g.remove_entry(key.as_str(), true);
       drop(g);
-      self.inner.finish_removed(rk, rb, removed);
+      self.inner.finish_removed(0, 0, removed);
       return Ok(next);
     }
     let explicit_exp = self.inner.resolve_expires_at(now, ttl_ms)?;

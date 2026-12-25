@@ -4,7 +4,7 @@ use cordis_core::lock::lock;
 use cordis_http::{BoxByteStream, Bytes, Http, HttpConfig, HttpError, RedirectAction, RedirectMode, RequestBody, RequestConfig, ResponseBody, is_valid_http_field_value, is_valid_http_token};
 use futures_util::{StreamExt, stream};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
@@ -114,8 +114,18 @@ impl WasiHttpHostState {
   }
 }
 
-fn delete_typed_resource<T: Send + 'static>(table: &mut ResourceTable, rep: u32) {
-  let _ = table.delete(Resource::<T>::new_own(rep));
+fn delete_typed_resource<T: Send + 'static>(table: &mut ResourceTable, rep: u32) -> bool {
+  matches!(table.delete(Resource::<T>::new_own(rep)), Err(wasmtime_wasi::ResourceTableError::HasChildren))
+}
+
+fn collect_child_pollables<T: Send + 'static>(table: &ResourceTable, parent_rep: u32, out: &mut HashSet<usize>) {
+  if let Ok(children) = table.iter_children(&Resource::<T>::new_borrow(parent_rep)) {
+    for child in children {
+      if let Some(p) = child.downcast_ref::<DynPollable>() {
+        out.insert(std::ptr::from_ref(p) as usize);
+      }
+    }
+  }
 }
 
 fn parent_has_exact_child<T: Send + 'static>(table: &ResourceTable, parent_rep: u32, pollable_rep: u32) -> bool {
@@ -126,19 +136,28 @@ fn parent_has_exact_child<T: Send + 'static>(table: &ResourceTable, parent_rep: 
 }
 
 enum TrackedHttpResource {
-  Typed(u32, fn(&mut ResourceTable, u32)),
+  Typed(u32, fn(&mut ResourceTable, u32) -> bool, fn(&ResourceTable, u32, &mut HashSet<usize>)),
   InputStream(u32, Weak<()>),
   OutputStream(u32, Weak<()>),
   ChildPollable { pollable_rep: u32, parent_rep: u32, has_exact_child: fn(&ResourceTable, u32, u32) -> bool },
 }
 
 impl TrackedHttpResource {
-  fn delete_from(self, table: &mut ResourceTable) {
+  fn delete_from(&self, table: &mut ResourceTable) -> bool {
     match self {
-      Self::Typed(r, del) => del(table, r),
-      Self::InputStream(r, alive) if alive.strong_count() > 0 => delete_typed_resource::<DynInputStream>(table, r),
-      Self::OutputStream(r, alive) if alive.strong_count() > 0 => delete_typed_resource::<DynOutputStream>(table, r),
-      Self::ChildPollable { pollable_rep, parent_rep, has_exact_child } if has_exact_child(table, parent_rep, pollable_rep) => delete_typed_resource::<DynPollable>(table, pollable_rep),
+      Self::Typed(r, del, _) => del(table, *r),
+      Self::InputStream(r, alive) if alive.strong_count() > 0 => delete_typed_resource::<DynInputStream>(table, *r),
+      Self::OutputStream(r, alive) if alive.strong_count() > 0 => delete_typed_resource::<DynOutputStream>(table, *r),
+      Self::ChildPollable { pollable_rep, parent_rep, has_exact_child } if has_exact_child(table, *parent_rep, *pollable_rep) => delete_typed_resource::<DynPollable>(table, *pollable_rep),
+      _ => false,
+    }
+  }
+
+  fn collect_child_pollables(&self, table: &ResourceTable, out: &mut HashSet<usize>) {
+    match self {
+      Self::Typed(r, _, collect) => collect(table, *r, out),
+      Self::InputStream(r, alive) if alive.strong_count() > 0 => collect_child_pollables::<DynInputStream>(table, *r, out),
+      Self::OutputStream(r, alive) if alive.strong_count() > 0 => collect_child_pollables::<DynOutputStream>(table, *r, out),
       _ => {}
     }
   }
@@ -173,7 +192,7 @@ impl WasiHttpTaskTracker {
     let res = table.push(val)?;
     let rep = res.rep();
     self.child_pollables.remove(&rep);
-    self.resources.insert(rep, TrackedHttpResource::Typed(rep, delete_typed_resource::<T>));
+    self.resources.insert(rep, TrackedHttpResource::Typed(rep, delete_typed_resource::<T>, collect_child_pollables::<T>));
     self.record_peak();
     Ok(res)
   }
@@ -216,10 +235,37 @@ impl WasiHttpTaskTracker {
     self.abort_all();
     // Delete child pollables before parent resources, verifying exact child membership.
     for (_, entry) in self.child_pollables.drain() {
-      entry.delete_from(table);
+      let _ = entry.delete_from(table);
     }
+    let mut deferred = Vec::new();
     for (_, entry) in self.resources.drain() {
-      entry.delete_from(table);
+      if entry.delete_from(table) {
+        deferred.push(entry);
+      }
+    }
+    if deferred.is_empty() {
+      return;
+    }
+    // Cascade-delete untracked child DynPollables (e.g. from wasi:io/streams subscribe())
+    // owned by deferred tracked HTTP parents, leaving unrelated pollables untouched.
+    let mut child_ptrs = HashSet::new();
+    for entry in &deferred {
+      entry.collect_child_pollables(table, &mut child_ptrs);
+    }
+    if !child_ptrs.is_empty() {
+      let child_reps: Vec<u32> = table
+        .iter_mut()
+        .filter_map(|(rep, entry)| {
+          let p = entry.downcast_ref::<DynPollable>()?;
+          child_ptrs.contains(&(std::ptr::from_ref(p) as usize)).then_some(rep)
+        })
+        .collect();
+      for rep in child_reps {
+        let _ = delete_typed_resource::<DynPollable>(table, rep);
+      }
+    }
+    for entry in deferred {
+      let _ = entry.delete_from(table);
     }
   }
 }

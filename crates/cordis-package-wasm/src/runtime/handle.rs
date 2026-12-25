@@ -298,8 +298,17 @@ impl WasmPluginHandle {
       }
       (found, expired)
     };
-    for mut inst in expired {
-      let _ = inst.dispose(&self.plugin_name).await;
+    if !expired.is_empty() {
+      let dispose_fut = async {
+        for mut inst in expired {
+          let _ = inst.dispose(&self.plugin_name).await;
+        }
+      };
+      match race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), dispose_fut).await {
+        None => return Err(disposed()),
+        Some(Ok(())) => {}
+        Some(Err(dur)) => return Err(timed_out(dur)),
+      }
     }
     let mut live = match popped {
       Some(l) => l,
