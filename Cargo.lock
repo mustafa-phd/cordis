@@ -512,9 +512,8 @@ name = "cordis-integrity"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "cap-std",
+ "fips203",
  "fips204",
- "libc",
  "postcard",
  "serde",
  "serde_json",
@@ -527,6 +526,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "cordis-core",
+ "cordis-fs",
  "cordis-integrity",
  "postcard",
  "serde",
@@ -1115,6 +1115,18 @@ name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+
+[[package]]
+name = "fips203"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "602e37d80ffd53e1b6037a91bbc471d94bd18a6d1f86493b721b7ef4609a013c"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha3",
+ "subtle",
+ "zeroize",
+]
 
 [[package]]
 name = "fips204"

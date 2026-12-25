@@ -75,6 +75,7 @@ impl SseEvent {
       }
     }
   }
+  #[cfg(feature = "json")]
   pub fn json_data<T: serde::Serialize>(self, data: T) -> Res<Self> {
     #[cfg(not(target_arch = "wasm32"))]
     {

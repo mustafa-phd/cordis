@@ -11,6 +11,7 @@ repository.workspace = true
 default = ["tls", "compression"]
 tls = ["dep:rustls", "dep:webpki-roots", "ntex/rustls"]
 compression = ["dep:brotli", "dep:flate2", "dep:zstd"]
+json = ["dep:serde_json"]
 
 [dependencies]
 base64 = { workspace = true }
@@ -23,7 +24,7 @@ ipnet = { workspace = true }
 memchr = { workspace = true }
 percent-encoding = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, optional = true }
 serde_urlencoded = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 

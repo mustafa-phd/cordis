@@ -133,41 +133,6 @@ pub(crate) fn check_version(actual: u16, expected: u16, label: &str) -> Result<(
   (actual == expected).then_some(()).ok_or_else(|| version_err(actual, expected, label))
 }
 
-#[cfg(feature = "pqc")]
-std::thread_local! {
-  static DECODE_ERR: core::cell::Cell<Option<IntegrityError>> = const { core::cell::Cell::new(None) };
-}
-
-#[cfg(feature = "pqc")]
-pub(crate) struct DecodeGuard(Option<IntegrityError>);
-
-#[cfg(feature = "pqc")]
-impl DecodeGuard {
-  pub(crate) fn enter() -> Self {
-    Self(DECODE_ERR.replace(None))
-  }
-  pub(crate) fn take_err(&self) -> Option<IntegrityError> {
-    DECODE_ERR.take()
-  }
-}
-
-#[cfg(feature = "pqc")]
-impl Drop for DecodeGuard {
-  fn drop(&mut self) {
-    DECODE_ERR.set(self.0.take());
-  }
-}
-
-#[cfg(any(feature = "ledger", feature = "pqc"))]
-pub(crate) fn record_decode_err<E: serde::de::Error>(err: IntegrityError) -> E {
-  let msg = err.to_string();
-  #[cfg(feature = "pqc")]
-  DECODE_ERR.set(Some(err));
-  #[cfg(not(feature = "pqc"))]
-  let _ = err;
-  E::custom(msg)
-}
-
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 pub(crate) fn de_bounded_seq<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str) -> Result<alloc::vec::Vec<T>, D::Error> {
   struct SeqVisitor<T>(usize, &'static str, core::marker::PhantomData<T>);
@@ -180,14 +145,14 @@ pub(crate) fn de_bounded_seq<'de, T: serde::Deserialize<'de>, D: serde::Deserial
       if let Some(hint) = seq.size_hint()
         && hint > self.0
       {
-        return Err(record_decode_err(IntegrityError::LimitExceeded { kind: self.1, limit: self.0, actual: hint }));
+        return Err(serde::de::Error::custom(IntegrityError::LimitExceeded { kind: self.1, limit: self.0, actual: hint }));
       }
       let cap = seq.size_hint().map_or(0, |h| h.min(self.0).min(1024));
       let mut out = alloc::vec::Vec::with_capacity(cap);
       while let Some(item) = seq.next_element()? {
         if out.len() >= self.0 {
           let actual = out.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0));
-          return Err(record_decode_err(IntegrityError::LimitExceeded { kind: self.1, limit: self.0, actual }));
+          return Err(serde::de::Error::custom(IntegrityError::LimitExceeded { kind: self.1, limit: self.0, actual }));
         }
         out.push(item);
       }

@@ -16,12 +16,14 @@ use bytes::Bytes;
 use cordis_core::Context;
 #[cfg(feature = "tls")]
 use cordis_http::HttpTlsConfig;
+#[cfg(feature = "json")]
 use cordis_integrity::codec::{decode_postcard_bounded, encode_postcard};
 #[cfg(feature = "tls")]
 use cordis_server::ServerTlsConfig;
 use cordis_server::accept::negotiate_media_type;
 #[cfg(feature = "acl")]
 use cordis_server::acl::{self, AclConfig, AllowedHosts};
+#[cfg(feature = "json")]
 use cordis_server::cookie::{CookieOptions, SameSite, format_set_cookie};
 #[cfg(feature = "cors")]
 use cordis_server::cors::{self, CorsConfig, OriginPolicy};
@@ -30,14 +32,17 @@ use cordis_server::forwarded::{IpRange, TrustProxyConfig, parse_ip};
 use cordis_server::http::{format_http_date, is_fresh};
 #[cfg(feature = "rate-limit")]
 use cordis_server::rate_limit::{self, RateLimitConfig, RateLimitResult, RateLimitStore};
+#[cfg(feature = "json")]
 use cordis_server::sse::SseEvent;
 #[cfg(feature = "tls")]
 use cordis_server::tls::build_ntex_tls_server_config;
 use cordis_server::{
-  BodyLimit, CompressionConfig, ErrorFormat, FinalizedBody, ForceCloseConnections, Headers, Html, HttpError, HttpResponseData, HttpResponseEnvelope, IntoResponse, Json, POSTCARD_CONTENT_TYPE,
-  Postcard, Redirect, Request, Response, RouteHooks, RouteOptions, RoutePatternDescriptor, Server, ServerConfig, ServerError, ServerErrorEvent, ServerIntercept, ServerRequestEvent,
-  ServerRouteRequestEvent, Sse, StatusCode, Text, async_handler, async_middleware,
+  BodyLimit, CompressionConfig, ErrorFormat, FinalizedBody, ForceCloseConnections, Headers, Html, HttpError, HttpResponseData, HttpResponseEnvelope, IntoResponse, POSTCARD_CONTENT_TYPE, Postcard,
+  Redirect, Request, Response, RouteHooks, RouteOptions, RoutePatternDescriptor, Server, ServerConfig, ServerError, ServerErrorEvent, ServerIntercept, ServerRequestEvent, ServerRouteRequestEvent,
+  StatusCode, Text, async_handler, async_middleware,
 };
+#[cfg(feature = "json")]
+use cordis_server::{Json, Sse};
 #[cfg(feature = "ssr")]
 use cordis_ssr::{RenderOptions, h};
 use futures_util::future::join_all;
@@ -46,15 +51,19 @@ use futures_util::stream;
 use ntex::http::Method;
 #[cfg(feature = "tls")]
 use rcgen::ExtendedKeyUsagePurpose;
+#[cfg(feature = "json")]
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "json")]
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
+#[cfg(feature = "json")]
+use crate::common::send_post_ct;
 use crate::common::{
   FailingSerialize, TestRequest, TraceLog, all_sync, assert_hdrs, connect_loopback, dispose, get_sync, hdrs, head_sync, in_mem, inject_get, inject_get_raw, inject_raw, inject_req, no_comp_cfg,
-  observe_errors, ok_route, on_cascade, on_route_check, open_raw, open_raw_get, post_sync, read_keep_alive_response, send, send_get, send_get_hdr, send_post, send_post_ct, send_raw, start_default,
-  start_no_comp, start_server, start_with, text_route, trace_on_send, trace_pre_noop, trace_wrap_hdr, typed_get, wasm_typed,
+  observe_errors, ok_route, on_cascade, on_route_check, open_raw, open_raw_get, post_sync, read_keep_alive_response, send, send_get, send_get_hdr, send_post, send_raw, start_default, start_no_comp,
+  start_server, start_with, text_route, trace_on_send, trace_pre_noop, trace_wrap_hdr, typed_get, wasm_typed,
 };
 #[cfg(feature = "tls")]
 use crate::common::{generate_ca, generate_leaf, run_tls_client};
@@ -1131,6 +1140,7 @@ async fn error_hooks_reset_pre_error_response_and_on_send_inspection() {
 // Extractors, Cookies, Redirects, Postcard, Accept Negotiation, Status Text
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "json")]
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct SearchQuery {
   q: String,
@@ -1138,26 +1148,31 @@ struct SearchQuery {
   page: u32,
   tag: Option<String>,
 }
+#[cfg(feature = "json")]
 fn default_page() -> u32 {
   1
 }
+#[cfg(feature = "json")]
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct OptionalQuery {
   q: Option<String>,
   #[serde(default)]
   limit: u32,
 }
+#[cfg(feature = "json")]
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct LoginForm {
   username: String,
   remember: bool,
   note: Option<String>,
 }
+#[cfg(feature = "json")]
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct OrgItemParams {
   org: String,
   id: u64,
 }
+#[cfg(feature = "json")]
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct PostcardEcho {
   id: u64,
@@ -1165,6 +1180,7 @@ struct PostcardEcho {
   tags: Vec<String>,
 }
 
+#[cfg(feature = "json")]
 #[tokio::test]
 async fn extractors_json_form_query_and_params() {
   #[derive(Debug, PartialEq, Deserialize, Serialize)]
@@ -1286,6 +1302,7 @@ async fn extractors_json_form_query_and_params() {
   dispose(&ctx).await;
 }
 
+#[cfg(feature = "json")]
 #[tokio::test]
 async fn cookies_no_content_redirects_and_postcard_body_limits() {
   #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1443,11 +1460,13 @@ async fn cookies_no_content_redirects_and_postcard_body_limits() {
   dispose(&ctx).await;
 }
 
+#[cfg(feature = "json")]
 async fn named_user_handler(req: Request, res: Response) -> Result<(), ServerError> {
   res.json(&json!({ "user_id": req.param_as::<u64>("id")? }))?;
   Ok(())
 }
 
+#[cfg(feature = "json")]
 #[tokio::test]
 async fn ergonomic_async_handlers_on_server_and_route_group() {
   let (ctx, server) = start_default().await;
@@ -1595,7 +1614,13 @@ async fn accept_negotiation_rfc9110_malformed_params_and_406() {
   get_sync(&server, &ctx, "/negotiate", |req, res| {
     match req.accepts(&["application/json", "text/plain"]) {
       Some("application/json") => {
+        #[cfg(feature = "json")]
         res.json(&json!({ "ok": true }))?;
+        #[cfg(not(feature = "json"))]
+        {
+          res.set_header("content-type", "application/json");
+          res.bytes(Bytes::from_static(br#"{"ok":true}"#));
+        }
       }
       Some("text/plain") => {
         res.text("ok");
@@ -1958,6 +1983,7 @@ async fn cors_preserves_preset_native_response_body() {
       "/preset-text" => {
         p.res.text("preset-native-text");
       }
+      #[cfg(feature = "json")]
       "/preset-json" => {
         p.res.json(&json!({ "ok": true, "source": "middleware" })).unwrap();
       }
@@ -1974,10 +2000,13 @@ async fn cors_preserves_preset_native_response_body() {
   txt.assert_headers(&[("access-control-allow-origin", Some("https://app.example")), ("access-control-allow-credentials", Some("true")), ("access-control-expose-headers", Some("x-custom"))]);
   assert!(txt.has_vary("origin"));
 
-  let js = send_get_hdr(&server, "/preset-json", "origin", "https://app.example").await;
-  assert_eq!((js.status, js.json::<Value>()), (200, json!({ "ok": true, "source": "middleware" })));
-  assert_eq!(js.header("access-control-allow-origin").as_deref(), Some("https://app.example"));
-  assert!(js.has_vary("origin"));
+  #[cfg(feature = "json")]
+  {
+    let js = send_get_hdr(&server, "/preset-json", "origin", "https://app.example").await;
+    assert_eq!((js.status, js.json::<Value>()), (200, json!({ "ok": true, "source": "middleware" })));
+    assert_eq!(js.header("access-control-allow-origin").as_deref(), Some("https://app.example"));
+    assert!(js.has_vary("origin"));
+  }
 
   let unm = send_get_hdr(&server, "/preset-text", "origin", "https://other.example").await;
   assert_eq!((unm.status, unm.text().as_str(), unm.header("access-control-allow-origin")), (200, "preset-native-text", None));
@@ -2295,6 +2324,7 @@ fn trust_proxy_cidrs_presets_ipv4_mapped_large_o1_and_cross_crate_parity() {
 #[tokio::test]
 async fn precompiled_matchers_and_tagged_serde_roundtrips_json_and_postcard() {
   fn assert_rt<T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(val: &T) {
+    #[cfg(feature = "json")]
     assert_eq!(&serde_json::from_str::<T>(&serde_json::to_string(val).unwrap()).unwrap(), val);
     assert_eq!(&cordis_integrity::codec::decode_postcard_bounded::<T>(&cordis_integrity::codec::encode_postcard(val).unwrap()).unwrap(), val);
   }
@@ -2308,6 +2338,7 @@ async fn precompiled_matchers_and_tagged_serde_roundtrips_json_and_postcard() {
   for c in [&acl_none, &acl_any, &acl_list] {
     assert_rt(c);
   }
+  #[cfg(feature = "json")]
   assert_ne!(serde_json::to_string(&acl_none.allowed_hosts).unwrap(), serde_json::to_string(&acl_any.allowed_hosts).unwrap());
   let acl_m = acl_list.compile();
   for (h, ok) in [
@@ -3763,19 +3794,22 @@ async fn typed_handlers_per_route_hooks_fluent_request_and_response_body_helpers
     })
     .unwrap();
 
-  let hooks = RouteHooks::new().on_send(|_, res| async move {
-    res.set_header("x-route-hook", "applied");
-    Ok(())
-  });
-  server
-    .on_with_hooks(&ctx, "POST", "/echo-json", RouteOptions::new(), hooks, |req, res| async move {
-      let mut payload: serde_json::Value = req.json().await?;
-      payload["hdr"] = serde_json::json!(req.header_first("x-custom").unwrap_or(""));
-      payload["ip"] = serde_json::json!(req.remote_addr().unwrap_or(""));
-      res.status(201).json(&payload)?;
+  #[cfg(feature = "json")]
+  {
+    let hooks = RouteHooks::new().on_send(|_, res| async move {
+      res.set_header("x-route-hook", "applied");
       Ok(())
-    })
-    .unwrap();
+    });
+    server
+      .on_with_hooks(&ctx, "POST", "/echo-json", RouteOptions::new(), hooks, |req, res| async move {
+        let mut payload: serde_json::Value = req.json().await?;
+        payload["hdr"] = serde_json::json!(req.header_first("x-custom").unwrap_or(""));
+        payload["ip"] = serde_json::json!(req.remote_addr().unwrap_or(""));
+        res.status(201).json(&payload)?;
+        Ok(())
+      })
+      .unwrap();
+  }
 
   server
     .on_with_hooks(
@@ -3804,11 +3838,14 @@ async fn typed_handlers_per_route_hooks_fluent_request_and_response_body_helpers
   let r_empty = server.inject(Request::delete("/empty")).await;
   assert_eq!((r_empty.status, r_empty.body.as_bytes()), (204, Some(&b""[..])));
 
-  let req_json = Request::post("/echo-json").with_header("x-custom", "fluent").with_remote_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7))).with_json(&serde_json::json!({ "ok": true })).unwrap();
-  let r_json = server.inject(req_json).await;
-  assert_eq!((r_json.status, r_json.headers.get("x-route-hook")), (201, Some("applied")));
-  let parsed: serde_json::Value = r_json.into_json().await.unwrap();
-  assert_eq!(parsed, serde_json::json!({ "ok": true, "hdr": "fluent", "ip": "10.0.0.7" }));
+  #[cfg(feature = "json")]
+  {
+    let req_json = Request::post("/echo-json").with_header("x-custom", "fluent").with_remote_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7))).with_json(&serde_json::json!({ "ok": true })).unwrap();
+    let r_json = server.inject(req_json).await;
+    assert_eq!((r_json.status, r_json.headers.get("x-route-hook")), (201, Some("applied")));
+    let parsed: serde_json::Value = r_json.into_json().await.unwrap();
+    assert_eq!(parsed, serde_json::json!({ "ok": true, "hdr": "fluent", "ip": "10.0.0.7" }));
+  }
 
   let r_stream = server.inject(Request::get("/stream-body")).await;
   assert_eq!((r_stream.status, r_stream.headers.get("x-stream-hook"), r_stream.body_bytes()), (200, Some("yes"), None));
@@ -3839,13 +3876,19 @@ async fn overflow_route_params_and_live_worker_snapshot_updates() {
     assert_eq!(materialized.named.get("e").map(String::as_str), Some(by_param.2.as_str()));
     assert_eq!(materialized.named.get("rest").map(String::as_str), Some(by_param.4.as_str()));
     assert_eq!(materialized.wildcard.as_deref(), Some(by_param.4.as_str()));
+    #[cfg(feature = "json")]
     res.json(&parsed)?;
+    #[cfg(not(feature = "json"))]
+    res.postcard(&parsed)?;
     Ok(())
   });
 
   let r = send_get(&srv, "/deep/alpha/42/hello%20world/delta/eps%2Filon/99/tail/one%20two").await;
   assert_eq!(r.status, 200);
+  #[cfg(feature = "json")]
   let parsed: DeepParams = serde_json::from_slice(&r.body).unwrap();
+  #[cfg(not(feature = "json"))]
+  let parsed: DeepParams = cordis_integrity::codec::decode_postcard_bounded(&r.body).unwrap();
   assert_eq!(parsed, DeepParams { a: "alpha".into(), b: 42, c: "hello world".into(), d: "delta".into(), e: "eps/ilon".into(), f: 99, rest: "tail/one two".into() });
 
   // Live multi-worker DispatchSnapshot invalidation: route + app_state + global hook added after initial requests.
@@ -4120,6 +4163,7 @@ async fn truncated_content_length_response_stream_aborts_instead_of_stalling() {
 
 #[tokio::test]
 async fn typed_into_response_wrappers_axum_style_ergonomics() {
+  #[cfg(feature = "json")]
   #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
   struct Item {
     id: u32,
@@ -4129,6 +4173,7 @@ async fn typed_into_response_wrappers_axum_style_ergonomics() {
   let (ctx, srv) = in_mem(ServerConfig::default());
   srv.handle(&ctx, "GET", "/text", |_| async { Text("hello-text") }).unwrap();
   srv.handle(&ctx, "GET", "/html", |_| async { Html("<h1>hi</h1>") }).unwrap();
+  #[cfg(feature = "json")]
   srv
     .handle(&ctx, "GET", "/json/:id", |req| async move {
       let id: u32 = req.param_as("id")?;
@@ -4137,6 +4182,7 @@ async fn typed_into_response_wrappers_axum_style_ergonomics() {
     .unwrap();
   typed_get(&srv, &ctx, "/nocontent", |_| async { StatusCode::NO_CONTENT });
   srv.group(&ctx, "/api").handle("GET", "/hdr", |_| async { (hdrs(&[("x-custom", "yes")]), (202u16, Text("accepted"))) }).unwrap();
+  #[cfg(feature = "json")]
   srv
     .on(&ctx, "GET", "/res-send", |_, res| async move {
       res.send((StatusCode::OK, Json(Item { id: 9, name: "direct".into() })))?;
@@ -4158,13 +4204,16 @@ async fn typed_into_response_wrappers_axum_style_ergonomics() {
     assert_eq!(r.into_text().await.unwrap(), exp_body, "path={path}");
   }
 
-  let r3 = srv.inject(Request::get("/json/7")).await;
-  assert_eq!((r3.status, r3.headers.get("content-type")), (201, Some("application/json")));
-  assert_eq!(r3.into_json::<Item>().await.unwrap(), Item { id: 7, name: "widget".into() });
-  assert_eq!(srv.inject(Request::get("/json/not-a-num")).await.status, 400);
+  #[cfg(feature = "json")]
+  {
+    let r3 = srv.inject(Request::get("/json/7")).await;
+    assert_eq!((r3.status, r3.headers.get("content-type")), (201, Some("application/json")));
+    assert_eq!(r3.into_json::<Item>().await.unwrap(), Item { id: 7, name: "widget".into() });
+    assert_eq!(srv.inject(Request::get("/json/not-a-num")).await.status, 400);
 
-  let r6 = srv.inject(Request::get("/res-send")).await;
-  assert_eq!((r6.status, r6.into_json::<Item>().await.unwrap()), (200, Item { id: 9, name: "direct".into() }));
+    let r6 = srv.inject(Request::get("/res-send")).await;
+    assert_eq!((r6.status, r6.into_json::<Item>().await.unwrap()), (200, Item { id: 9, name: "direct".into() }));
+  }
 
   let direct = (StatusCode::ACCEPTED, Text("standalone")).to_response_data().unwrap();
   assert_eq!((direct.status, direct.into_text().await.unwrap().as_str()), (202, "standalone"));
@@ -4301,15 +4350,30 @@ async fn status_tuple_into_response_overrides_inner_status_and_propagates_errors
     let res = Response::new();
     res.status(418);
     let err = if is_u16 {
-      (201u16, Json(FailingSerialize("forced serialization failure"))).into_response(&res)
+      #[cfg(feature = "json")]
+      {
+        (201u16, Json(FailingSerialize("forced serialization failure"))).into_response(&res)
+      }
+      #[cfg(not(feature = "json"))]
+      {
+        (201u16, Postcard(FailingSerialize("forced serialization failure"))).into_response(&res)
+      }
     } else {
-      (StatusCode::ACCEPTED, Json(FailingSerialize("forced serialization failure"))).into_response(&res)
+      #[cfg(feature = "json")]
+      {
+        (StatusCode::ACCEPTED, Json(FailingSerialize("forced serialization failure"))).into_response(&res)
+      }
+      #[cfg(not(feature = "json"))]
+      {
+        (StatusCode::ACCEPTED, Postcard(FailingSerialize("forced serialization failure"))).into_response(&res)
+      }
     };
     assert!(err.is_err());
     assert_eq!((res.status_code(), res.is_finalized()), (418, false));
   }
 }
 
+#[cfg(feature = "json")]
 #[tokio::test]
 async fn outer_headers_tuple_overrides_inner_response_headers_and_short_circuits_on_error() {
   let (ctx, srv) = in_mem(ServerConfig::default());

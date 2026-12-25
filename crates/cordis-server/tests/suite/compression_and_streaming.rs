@@ -29,6 +29,8 @@ use cordis_server::BodyLimit;
 use cordis_server::RouteOptions;
 #[cfg(any(feature = "compression", feature = "static-files"))]
 use cordis_server::Server;
+#[cfg(feature = "json")]
+use cordis_server::Sse;
 #[cfg(feature = "compression")]
 use cordis_server::compression::BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD;
 #[cfg(feature = "static-files")]
@@ -39,7 +41,7 @@ use cordis_server::sse::SSE_CONTENT_TYPE;
 use cordis_server::sse::{SseEvent, SseKeepAlive};
 #[cfg(feature = "static-files")]
 use cordis_server::static_files::{self, DotfilesPolicy, StaticConfig, parse_single_byte_range};
-use cordis_server::{BoxNativeByteStream, CompressionConfig, ErrorFormat, FinalizedBody, NativeBytes, ServerError, Sse};
+use cordis_server::{BoxNativeByteStream, CompressionConfig, ErrorFormat, FinalizedBody, NativeBytes, ServerError};
 #[cfg(feature = "compression")]
 use cordis_server::{CompressionEncoding, HttpResponseData};
 #[cfg(feature = "static-files")]
@@ -73,11 +75,13 @@ use crate::common::no_comp_cfg;
 use crate::common::text_route;
 #[cfg(feature = "compression")]
 use crate::common::{ALL_ENCS, assert_compressed_get, assert_stream_roundtrip, decompress_all, inject_compressed_bytes, inject_compressed_stream, make_repeated_chunks, yielding_stream};
-use crate::common::{FailingSerialize, TestRequest, collect_stream, dispose, get_sync, hdrs, inject_raw, read_stream_until_eof_paced, send, send_ae, send_get, start_no_comp, start_with, typed_get};
+#[cfg(feature = "json")]
+use crate::common::{FailingSerialize, typed_get};
 #[cfg(feature = "static-files")]
 use crate::common::{
   HookedLocalFs, StaticApp, TempDirGuard, connect_loopback, mount_static, mount_static_no_comp, read_keep_alive_response, root_text_fallback, send_get_hdr, start_server, write_files,
 };
+use crate::common::{TestRequest, collect_stream, dispose, get_sync, hdrs, inject_raw, read_stream_until_eof_paced, send, send_ae, send_get, start_no_comp, start_with};
 #[cfg(feature = "ssr")]
 use crate::common::{TestResponse, in_mem};
 #[cfg(feature = "tls")]
@@ -234,6 +238,7 @@ async fn sse_retry_comment_keepalive_and_cr_injection() {
   dispose(&ctx).await;
 }
 
+#[cfg(feature = "json")]
 #[tokio::test]
 async fn sse_wrapper_and_json_data_over_typed_handlers() {
   #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]

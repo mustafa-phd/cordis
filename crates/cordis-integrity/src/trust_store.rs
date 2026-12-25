@@ -67,9 +67,9 @@ impl Hasher for FoldBlake3Hasher {
 type Blake3Map<V> = HashMap<Blake3Hash, V, FoldBlake3BuildHasher>;
 type Blake3Set = HashSet<Blake3Hash, FoldBlake3BuildHasher>;
 use crate::envelope::SignedEnvelope;
-use crate::error::{IntegrityError, check_version, de_bounded_seq};
+use crate::error::{IntegrityError, check_version, de_bounded_seq, version_err};
 use crate::hash::{Blake3Hash, blake3_hash};
-use crate::pqc::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, MlDsa65SecretKey, current_unix_secs};
+use crate::pqc::{ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs};
 
 pub const TRUST_STORE_UPDATE_VERSION: u16 = 1;
 const TRUST_STORE_UPDATE_CONTEXT: &[u8] = b"cordis:integrity:trust-store-update:v1";
@@ -223,11 +223,6 @@ fn check_revoked_cap(existing: &Blake3Set, incoming: &Blake3Set) -> Result<(), I
   Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn has_ext_ci(name: &str, exts: &[&str]) -> bool {
-  exts.iter().any(|ext| name.len() >= ext.len() && name.as_bytes()[name.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes()))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TrustStoreEntry {
   key: MlDsa65PublicKey,
@@ -278,10 +273,37 @@ impl TrustStoreUpdate {
     SignedEnvelope::sign_with(sk, TRUST_STORE_UPDATE_VERSION, Self { version, expires_at, store }, Self::signing_payload, TRUST_STORE_UPDATE_CONTEXT, true)
   }
   pub fn from_postcard(bytes: &[u8]) -> Result<SignedTrustStoreUpdate, IntegrityError> {
-    SignedEnvelope::<Self>::from_postcard(bytes, TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL)
+    Self::from_postcard_with_max_bytes(bytes, DEFAULT_MAX_POSTCARD_BYTES)
   }
   pub fn from_postcard_with_max_bytes(bytes: &[u8], max_bytes: usize) -> Result<SignedTrustStoreUpdate, IntegrityError> {
-    SignedEnvelope::<Self>::from_postcard_with_max_bytes(bytes, max_bytes, TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL)
+    if bytes.len() > max_bytes {
+      return Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit: max_bytes, actual: bytes.len() });
+    }
+    let bad = || IntegrityError::Serialization(format!("failed to decode {TRUST_STORE_UPDATE_LABEL}: invalid encoding"));
+    let (v_u64, rem) = read_varint_u64(bytes, false).map_err(|_| bad())?;
+    let envelope_version = u16::try_from(v_u64).map_err(|_| bad())?;
+    if envelope_version != TRUST_STORE_UPDATE_VERSION {
+      return Err(version_err(envelope_version, TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL));
+    }
+    let (key_id_bytes, rem) = read_exact_32(rem).ok_or_else(bad)?;
+    let (body_version, rem) = read_varint_u64(rem, false).map_err(|_| bad())?;
+    let (expires_at, rem) = read_varint_u64(rem, false).map_err(|_| bad())?;
+    let (store, rem) = TrustStore::decode_canonical_wire_prefix(rem)?;
+    let (sig_len_u64, rem) = read_varint_u64(rem, false).map_err(|_| bad())?;
+    let sig_len = usize::try_from(sig_len_u64).map_err(|_| bad())?;
+    if sig_len != ML_DSA_65_SIGNATURE_LEN {
+      return Err(bad());
+    }
+    let (sig_bytes, rem) = rem.split_at_checked(ML_DSA_65_SIGNATURE_LEN).ok_or_else(bad)?;
+    if !rem.is_empty() {
+      return Err(IntegrityError::Serialization(format!("failed to decode {TRUST_STORE_UPDATE_LABEL} (unexpected {} trailing byte(s))", rem.len())));
+    }
+    Ok(SignedEnvelope {
+      version: envelope_version,
+      key_id: Blake3Hash::from_bytes(key_id_bytes),
+      body: Self { version: body_version, expires_at, store },
+      signature: MlDsa65Signature::try_from_slice(sig_bytes)?,
+    })
   }
 }
 
@@ -589,8 +611,17 @@ impl TrustStore {
     Err(seed_err.unwrap_or_else(|| IntegrityError::Serialization("failed to decode ML-DSA-65 public key or trust bundle".into())))
   }
 
-  /// Decodes a full `TrustStore` bundle (5-tuple, or legacy 4-tuple, 3-tuple, or 2-tuple), a single
-  /// postcard-encoded `MlDsa65PublicKey`, or raw `ML_DSA_65_PUBLIC_KEY_LEN` bytes in a single pass.
+  fn decode_canonical_wire_prefix(bytes: &[u8]) -> Result<(Self, &[u8]), IntegrityError> {
+    let (keys, revoked, rem) = decode_keys_and_revoked_wire(bytes).map_err(|err| err.unwrap_or_else(|| IntegrityError::Serialization("failed to decode trust store".into())))?;
+    let (windows, rem) = decode_windows_wire(rem)?;
+    let (version, rem) = read_varint_u64(rem, false).map_err(|_| IntegrityError::Serialization("failed to decode trust store version".into()))?;
+    let (roles, rem) = decode_roles_wire(rem)?;
+    let store = Self::from_wire(keys, revoked, Some(windows), version, Some(roles))?;
+    Ok((store, rem))
+  }
+
+  /// Decodes a canonical 5-tuple `TrustStore` bundle, a single postcard-encoded `MlDsa65PublicKey`,
+  /// or raw `ML_DSA_65_PUBLIC_KEY_LEN` bytes.
   pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
     if bytes.len() > DEFAULT_MAX_POSTCARD_BYTES {
       return Err(IntegrityError::LimitExceeded { kind: "trust store bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: bytes.len() });
@@ -598,35 +629,15 @@ impl TrustStore {
     if let Some(store) = Self::try_raw_key(bytes) {
       return Ok(store);
     }
-    let (keys, revoked, mut rem) = match decode_keys_and_revoked_wire(bytes) {
-      Ok(v) => v,
-      Err(err) => return Self::decode_single_key_or_err(bytes, err),
-    };
-    let windows = if rem.is_empty() {
-      None
-    } else {
-      let (w, tail) = decode_windows_wire(rem)?;
-      rem = tail;
-      Some(w)
-    };
-    let version = if rem.is_empty() {
-      0
-    } else {
-      let (v, tail) = read_varint_u64(rem, false).map_err(|_| IntegrityError::Serialization("failed to decode trust store version".into()))?;
-      rem = tail;
-      v
-    };
-    let roles = if rem.is_empty() {
-      None
-    } else {
-      let (r, tail) = decode_roles_wire(rem)?;
-      rem = tail;
-      Some(r)
-    };
-    if !rem.is_empty() {
-      return Err(IntegrityError::Serialization(format!("failed to decode trust store (unexpected {} trailing byte(s))", rem.len())));
+    match Self::decode_canonical_wire_prefix(bytes) {
+      Ok((store, rem)) => {
+        if !rem.is_empty() {
+          return Err(IntegrityError::Serialization(format!("failed to decode trust store (unexpected {} trailing byte(s))", rem.len())));
+        }
+        Ok(store)
+      }
+      Err(err) => Self::decode_single_key_or_err(bytes, Some(err)),
     }
-    Self::from_wire(keys, revoked, windows, version, roles)
   }
 
   pub fn digest(&self, domain: &[u8]) -> Blake3Hash {
@@ -695,76 +706,6 @@ impl TrustStore {
       None => blake3_hash(&buf[..off]),
     }
   }
-
-  /// Loads a [`TrustStore`] from a single regular file or a directory of `.pk` / `.pub` /
-  /// `.trust.postcard` files with strict symlink/non-regular-file rejection and size/count bounds.
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn load_from_path(path: &std::path::Path) -> Result<Self, IntegrityError> {
-    use crate::safe_open::{PathTarget, open_path_nofollow, open_regular_file_in_dir};
-
-    let mut scratch = Vec::new();
-    match open_path_nofollow(path).map_err(|e| if e.kind() == std::io::ErrorKind::InvalidData { IntegrityError::Serialization(e.to_string()) } else { path_io_err(path, e) })? {
-      PathTarget::File(file) => {
-        read_bounded_file_into(file, || path.to_path_buf(), Self::DEFAULT_MAX_TRUST_STORE_FILE_BYTES, &mut scratch)?;
-        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| has_ext_ci(n, &[".pk", ".pub"])) && scratch.len() == ML_DSA_65_PUBLIC_KEY_LEN {
-          return Ok(Self::new().with_key(MlDsa65PublicKey::try_from_slice(&scratch)?));
-        }
-        Self::from_postcard(&scratch)
-      }
-      PathTarget::Dir(dir) => {
-        let mut names = Vec::new();
-        for (seen, entry) in dir.entries().map_err(|e| path_io_err(path, e))?.enumerate() {
-          if seen >= Self::DEFAULT_MAX_TRUST_STORE_DIR_FILES {
-            return Err(IntegrityError::LimitExceeded { kind: "trust key directory entries", limit: Self::DEFAULT_MAX_TRUST_STORE_DIR_FILES, actual: seen + 1 });
-          }
-          let entry = entry.map_err(|e| path_io_err(path, e))?;
-          let name = entry.file_name();
-          if !name.to_str().is_some_and(|n| has_ext_ci(n, &[".pk", ".pub", ".trust.postcard"])) {
-            continue;
-          }
-          let ft = entry.file_type().map_err(|e| path_io_err(&path.join(&name), e))?;
-          if ft.is_symlink() {
-            let p = path.join(&name);
-            return Err(path_io_err(&p, format!("trust key path {} must be a regular file, not a symlink", p.display())));
-          } else if ft.is_file() {
-            names.push(name);
-          } else if !ft.is_dir() {
-            let p = path.join(&name);
-            return Err(path_io_err(&p, format!("path {} is not a regular file", p.display())));
-          }
-        }
-        names.sort_unstable();
-        let mut store = Self::new();
-        for name in names {
-          let file = open_regular_file_in_dir(&dir, &name, false).map_err(|e| path_io_err(&path.join(&name), e))?;
-          read_bounded_file_into(file, || path.join(&name), Self::DEFAULT_MAX_TRUST_STORE_FILE_BYTES, &mut scratch)?;
-          if name.to_str().is_some_and(|n| has_ext_ci(n, &[".pk", ".pub"])) && scratch.len() == ML_DSA_65_PUBLIC_KEY_LEN {
-            let pk = MlDsa65PublicKey::try_from_slice(&scratch)?;
-            let id = pk.key_id();
-            if !store.revoked.contains(&id) {
-              upsert_entry(&mut store.keys, id, TrustStoreEntry { key: pk, not_before: None, expires_at: None, roles: KeyRoles::OPERATIONAL }, Some(Self::DEFAULT_MAX_TRUST_STORE_KEYS))?;
-            }
-          } else {
-            store.try_extend_from(Self::from_postcard(&scratch)?)?;
-          }
-        }
-        Ok(store)
-      }
-    }
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn path_io_err(path: &std::path::Path, msg: impl fmt::Display) -> IntegrityError {
-  IntegrityError::Io { path: path.display().to_string(), message: msg.to_string() }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn read_bounded_file_into(file: std::fs::File, err_path: impl Fn() -> std::path::PathBuf, max: usize, buf: &mut Vec<u8>) -> Result<(), IntegrityError> {
-  crate::safe_open::read_bounded_file_into(file, max, buf).map_err(|e| match e {
-    crate::safe_open::BoundedReadError::Io(io) => path_io_err(&err_path(), io),
-    crate::safe_open::BoundedReadError::TooLarge(actual) => IntegrityError::LimitExceeded { kind: "trust store file bytes", limit: max, actual },
-  })
 }
 
 type ValidityWindow = (Option<u64>, Option<u64>);

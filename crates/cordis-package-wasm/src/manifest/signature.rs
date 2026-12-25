@@ -1,9 +1,9 @@
 use super::{WasmManifestLimits, WasmPluginManifest, WasmWasiPolicy};
 use crate::error::WasmHostError;
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_integrity::MlDsa65SecretKey;
 use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash, sidecar_path_for};
 pub use cordis_integrity::{KeyRoles, SignedEnvelope, TrustStore};
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_integrity::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, MlDsa65SecretKey};
 use cordis_spec::ConfigValue;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -264,4 +264,78 @@ pub fn verify_wasm_envelope_with_digest_at(
     (None, None) => {}
   }
   Ok(VerifiedWasmArtifact { digest: actual, signer_key_id: Some(env.key_id) })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn has_ext_ci(name: &str, exts: &[&str]) -> bool {
+  exts.iter().any(|ext| name.len() >= ext.len() && name.as_bytes()[name.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn trust_path_io_err(path: &Path, msg: impl std::fmt::Display) -> IntegrityError {
+  IntegrityError::Io { path: path.display().to_string(), message: msg.to_string() }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_bounded_trust_file(file: std::fs::File, err_path: impl Fn() -> PathBuf, max: usize, buf: &mut Vec<u8>) -> Result<(), IntegrityError> {
+  cordis_fs::local::safe_open::read_bounded_file_into(file, max, buf).map_err(|e| match e {
+    cordis_fs::local::safe_open::BoundedReadError::Io(io) => trust_path_io_err(&err_path(), io),
+    cordis_fs::local::safe_open::BoundedReadError::TooLarge(actual) => IntegrityError::LimitExceeded { kind: "trust store file bytes", limit: max, actual },
+  })
+}
+
+/// Loads a [`TrustStore`] from a single regular file or a directory of `.pk` / `.pub` /
+/// `.trust.postcard` files with strict symlink/non-regular-file rejection and size/count bounds.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_trust_store_from_path(path: &Path) -> Result<TrustStore, IntegrityError> {
+  use cordis_fs::local::safe_open::{PathTarget, open_path_nofollow, open_regular_file_in_dir};
+
+  let mut scratch = Vec::new();
+  match open_path_nofollow(path).map_err(|e| if e.kind() == std::io::ErrorKind::InvalidData { IntegrityError::Serialization(e.to_string()) } else { trust_path_io_err(path, e) })? {
+    PathTarget::File(file) => {
+      read_bounded_trust_file(file, || path.to_path_buf(), TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES, &mut scratch)?;
+      if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| has_ext_ci(n, &[".pk", ".pub"])) && scratch.len() == ML_DSA_65_PUBLIC_KEY_LEN {
+        return Ok(TrustStore::new().with_key(MlDsa65PublicKey::try_from_slice(&scratch)?));
+      }
+      TrustStore::from_postcard(&scratch)
+    }
+    PathTarget::Dir(dir) => {
+      let mut names = Vec::new();
+      for (seen, entry) in dir.entries().map_err(|e| trust_path_io_err(path, e))?.enumerate() {
+        if seen >= TrustStore::DEFAULT_MAX_TRUST_STORE_DIR_FILES {
+          return Err(IntegrityError::LimitExceeded { kind: "trust key directory entries", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_DIR_FILES, actual: seen + 1 });
+        }
+        let entry = entry.map_err(|e| trust_path_io_err(path, e))?;
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(|n| has_ext_ci(n, &[".pk", ".pub", ".trust.postcard"])) {
+          continue;
+        }
+        let ft = entry.file_type().map_err(|e| trust_path_io_err(&path.join(&name), e))?;
+        if ft.is_symlink() {
+          let p = path.join(&name);
+          return Err(trust_path_io_err(&p, format!("trust key path {} must be a regular file, not a symlink", p.display())));
+        } else if ft.is_file() {
+          names.push(name);
+        } else if !ft.is_dir() {
+          let p = path.join(&name);
+          return Err(trust_path_io_err(&p, format!("path {} is not a regular file", p.display())));
+        }
+      }
+      names.sort_unstable();
+      let mut store = TrustStore::new();
+      for name in names {
+        let file = open_regular_file_in_dir(&dir, &name, false).map_err(|e| trust_path_io_err(&path.join(&name), e))?;
+        read_bounded_trust_file(file, || path.join(&name), TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES, &mut scratch)?;
+        if name.to_str().is_some_and(|n| has_ext_ci(n, &[".pk", ".pub"])) && scratch.len() == ML_DSA_65_PUBLIC_KEY_LEN {
+          let pk = MlDsa65PublicKey::try_from_slice(&scratch)?;
+          if !store.is_revoked(&pk.key_id()) {
+            store.insert(pk)?;
+          }
+        } else {
+          store.try_extend_from(TrustStore::from_postcard(&scratch)?)?;
+        }
+      }
+      Ok(store)
+    }
+  }
 }

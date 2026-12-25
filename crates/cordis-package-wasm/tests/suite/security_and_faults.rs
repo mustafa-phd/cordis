@@ -921,20 +921,20 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
   let over_pk = dir.join("oversized.pk");
   std::fs::write(&over_pk, vec![0x55u8; oversized_len]).unwrap();
   assert!(
-    matches!(TrustStore::load_from_path(&over_pk), Err(IntegrityError::LimitExceeded { limit, actual, .. }) if limit == TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES && actual == oversized_len)
+    matches!(cordis_package_wasm::load_trust_store_from_path(&over_pk), Err(IntegrityError::LimitExceeded { limit, actual, .. }) if limit == TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES && actual == oversized_len)
   );
 
   let dir_over = dir.join("dir-over");
   std::fs::create_dir_all(&dir_over).unwrap();
   std::fs::write(dir_over.join("bad.pub"), vec![0x77u8; oversized_len]).unwrap();
-  assert!(matches!(TrustStore::load_from_path(&dir_over), Err(IntegrityError::LimitExceeded { .. })));
+  assert!(matches!(cordis_package_wasm::load_trust_store_from_path(&dir_over), Err(IntegrityError::LimitExceeded { .. })));
 
   let dir_many = dir.join("dir-many");
   std::fs::create_dir_all(&dir_many).unwrap();
   for i in 0..=TrustStore::DEFAULT_MAX_TRUST_STORE_DIR_FILES {
     std::fs::write(dir_many.join(format!("e-{i:04}.txt")), b"x").unwrap();
   }
-  assert!(matches!(TrustStore::load_from_path(&dir_many), Err(IntegrityError::LimitExceeded { limit, .. }) if limit == TrustStore::DEFAULT_MAX_TRUST_STORE_DIR_FILES));
+  assert!(matches!(cordis_package_wasm::load_trust_store_from_path(&dir_many), Err(IntegrityError::LimitExceeded { limit, .. }) if limit == TrustStore::DEFAULT_MAX_TRUST_STORE_DIR_FILES));
 
   let small = dir.join("small.bin");
   std::fs::write(&small, b"hello-bounded").unwrap();
@@ -1012,16 +1012,16 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
     let single_key = real_parent.join("trusted.trust.postcard");
     std::fs::write(&single_key, &key_bytes).unwrap();
     std::fs::write(keys_dir.join("k1.trust.postcard"), &key_bytes).unwrap();
-    assert!(TrustStore::load_from_path(&single_key).unwrap().get(&kp.public_key().key_id()).is_some());
-    assert!(TrustStore::load_from_path(&keys_dir).unwrap().get(&kp.public_key().key_id()).is_some());
-    assert!(matches!(TrustStore::load_from_path(&sym_parent.join("trusted.trust.postcard")), Err(IntegrityError::Io { .. })));
-    assert!(matches!(TrustStore::load_from_path(&sym_parent.join("keys")), Err(IntegrityError::Io { .. })));
+    assert!(cordis_package_wasm::load_trust_store_from_path(&single_key).unwrap().get(&kp.public_key().key_id()).is_some());
+    assert!(cordis_package_wasm::load_trust_store_from_path(&keys_dir).unwrap().get(&kp.public_key().key_id()).is_some());
+    assert!(matches!(cordis_package_wasm::load_trust_store_from_path(&sym_parent.join("trusted.trust.postcard")), Err(IntegrityError::Io { .. })));
+    assert!(matches!(cordis_package_wasm::load_trust_store_from_path(&sym_parent.join("keys")), Err(IntegrityError::Io { .. })));
     let sym_keys = base.join("sym-keys");
     symlink(&keys_dir, &sym_keys).unwrap();
-    assert!(matches!(TrustStore::load_from_path(&sym_keys), Err(IntegrityError::Io { .. })));
-    assert!(matches!(TrustStore::load_from_path(&std::path::PathBuf::from(format!("{}/", sym_keys.display()))), Err(IntegrityError::Io { .. })));
+    assert!(matches!(cordis_package_wasm::load_trust_store_from_path(&sym_keys), Err(IntegrityError::Io { .. })));
+    assert!(matches!(cordis_package_wasm::load_trust_store_from_path(&std::path::PathBuf::from(format!("{}/", sym_keys.display()))), Err(IntegrityError::Io { .. })));
     symlink(&single_key, keys_dir.join("evil.trust.postcard")).unwrap();
-    assert!(matches!(TrustStore::load_from_path(&keys_dir), Err(IntegrityError::Io { .. })));
+    assert!(matches!(cordis_package_wasm::load_trust_store_from_path(&keys_dir), Err(IntegrityError::Io { .. })));
   }
 
   // validate_fs_root negative cases & manifest fs_root intersection.

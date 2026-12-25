@@ -2168,9 +2168,12 @@ fn proxy_no_proxy_env_loading_debug_and_serde_defaults() {
   let cfg_low = ProxyConfig::from_env_with(|k| lower_only.get(k).map(|v| (*v).to_owned()));
   assert_eq!(cfg_low.no_proxy.as_deref(), Some("localhost, .corp.example"));
   // Backward compatibility: serde JSON without `no_proxy` defaults to None.
-  let legacy: ProxyConfig = serde_json::from_str(r#"{"http_proxy":"http://proxy.local:8080","https_proxy":null,"all_proxy":null}"#).unwrap();
-  assert_eq!(legacy.no_proxy, None);
-  assert_eq!(legacy.http_proxy.as_deref(), Some("http://proxy.local:8080"));
+  #[cfg(feature = "json")]
+  {
+    let legacy: ProxyConfig = serde_json::from_str(r#"{"http_proxy":"http://proxy.local:8080","https_proxy":null,"all_proxy":null}"#).unwrap();
+    assert_eq!(legacy.no_proxy, None);
+    assert_eq!(legacy.http_proxy.as_deref(), Some("http://proxy.local:8080"));
+  }
 }
 
 #[test]

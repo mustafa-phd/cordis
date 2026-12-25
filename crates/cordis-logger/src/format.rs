@@ -24,9 +24,9 @@ impl OutputFormat {
   }
 }
 
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+use cordis_integrity::ascii::{DEC_DIGITS_LUT, fmt_i64, fmt_u64};
 
-pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 const SWAR_LO: u64 = 0x0101_0101_0101_0101;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
@@ -58,40 +58,15 @@ const fn swar_has_utf8_ctrl_lead(w: u64) -> bool {
 }
 
 #[inline]
-fn push_u64(buf: &mut Vec<u8>, mut n: u64) {
-  if n < 10 {
-    buf.push(b'0' + n as u8);
-    return;
-  }
+fn push_u64(buf: &mut Vec<u8>, n: u64) {
   let mut tmp = [0u8; 20];
-  let mut pos = 20;
-  while n >= 100 {
-    let d = ((n % 100) as usize) * 2;
-    n /= 100;
-    pos -= 2;
-    tmp[pos] = DEC_DIGITS_LUT[d];
-    tmp[pos + 1] = DEC_DIGITS_LUT[d + 1];
-  }
-  if n >= 10 {
-    let d = (n as usize) * 2;
-    pos -= 2;
-    tmp[pos] = DEC_DIGITS_LUT[d];
-    tmp[pos + 1] = DEC_DIGITS_LUT[d + 1];
-  } else {
-    pos -= 1;
-    tmp[pos] = b'0' + n as u8;
-  }
-  buf.extend_from_slice(&tmp[pos..]);
+  buf.extend_from_slice(fmt_u64(n, &mut tmp));
 }
 
 #[inline]
 fn push_i64(buf: &mut Vec<u8>, n: i64) {
-  if n < 0 {
-    buf.push(b'-');
-    push_u64(buf, n.unsigned_abs());
-  } else {
-    push_u64(buf, n as u64);
-  }
+  let mut tmp = [0u8; 21];
+  buf.extend_from_slice(fmt_i64(n, &mut tmp));
 }
 
 #[inline]

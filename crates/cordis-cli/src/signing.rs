@@ -205,7 +205,7 @@ pub fn load_trust_store_from_paths_with_fallback(paths: &[String], primary_base:
         primary
       }
     };
-    store.try_extend_from(cordis_package_wasm::TrustStore::load_from_path(&res).map_err(|e| format!("load trust key: {e}"))?).map_err(|e| format!("merge trust store: {e}"))?;
+    store.try_extend_from(cordis_package_wasm::load_trust_store_from_path(&res).map_err(|e| format!("load trust key: {e}"))?).map_err(|e| format!("merge trust store: {e}"))?;
   }
   Ok(store)
 }
@@ -306,7 +306,8 @@ pub fn run_verify_ledger(o: &VerifyLedgerOptions) -> Result<VerifyLedgerOutput, 
   let cp = LedgerCheckpoint::from_postcard(&read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES).map_err(|e| format!("read checkpoint: {e}"))?).map_err(|e| format!("invalid checkpoint: {e}"))?;
   let store = load_trust_store_from_paths(&o.trust_keys, None)?;
   let now_unix_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "system clock precedes UNIX epoch".to_owned())?.as_secs();
-  ledger.verify_checkpoint_with_trust_store_at(&cp, &store, now_unix_secs).map_err(|e| match e {
+  let policy = cordis_integrity::VerifyPolicy::with_trust_store(&store).at(now_unix_secs);
+  ledger.verify_checkpoint(&cp, &policy).map_err(|e| match e {
     cordis_integrity::IntegrityError::UntrustedKey(id) => format!("checkpoint signed by untrusted key {id}"),
     other => format!("verify checkpoint failed: {other}"),
   })?;

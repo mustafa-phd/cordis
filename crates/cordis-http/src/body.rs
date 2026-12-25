@@ -70,6 +70,7 @@ pub type BoxByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, HttpError>> + S
 #[cfg(not(target_arch = "wasm32"))]
 pub type BoxNativeByteStream = Pin<Box<dyn Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send>>;
 
+#[cfg(feature = "json")]
 fn decode_json_bytes<T: DeserializeOwned>(b: &[u8]) -> Result<T, HttpError> {
   serde_json::from_slice(b).map_err(|e| HttpError::decode_error(format!("JSON decode: {e}")))
 }
@@ -132,6 +133,7 @@ impl RequestBody {
     pub fn text(s: impl Into<String>) -> Self { Self::bytes_with_content_type(Bytes::from(s.into().into_bytes()), "text/plain; charset=utf-8") }
     pub fn bytes(data: impl Into<Bytes>) -> Self { Self::Bytes { data: data.into(), content_type: None } }
     pub fn bytes_with_content_type(data: impl Into<Bytes>, ct: impl Into<String>) -> Self { Self::Bytes { data: data.into(), content_type: Some(ct.into()) } }
+    #[cfg(feature = "json")]
     pub fn json<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
       #[cfg(not(target_arch = "wasm32"))]
       {
@@ -455,6 +457,7 @@ impl HttpResponse {
     pub fn cancel(&self) { self.body.cancel() }
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, HttpError> { self.body.chunk().await }
     pub async fn bytes(&self) -> Result<Bytes, HttpError> { self.body.bytes().await }
+    #[cfg(feature = "json")]
     pub async fn json<T: DeserializeOwned>(&self) -> Result<T, HttpError> { decode_json_bytes(&self.bytes().await?) }
     pub async fn postcard<T: DeserializeOwned>(&self) -> Result<T, HttpError> { from_postcard_bytes(&self.bytes().await?) }
   }
@@ -484,6 +487,7 @@ impl HttpResponse {
       Err(e) => Ok(String::from_utf8_lossy(e.as_bytes()).into_owned()),
     }
   }
+  #[cfg(feature = "json")]
   pub async fn json_bytes(&self) -> Result<Bytes, HttpError> {
     let b = self.bytes().await?;
     let _: serde::de::IgnoredAny = decode_json_bytes(&b)?;

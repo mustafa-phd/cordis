@@ -64,9 +64,9 @@ fn keygen_role_scoped_trust_bundles_enforce_separation_of_duties() {
   assert_eq!(root_ts, &custom_root_ts);
   assert!(wasm_ts.is_file() && cp_ts.is_file() && root_ts.is_file());
 
-  let wasm_store = TrustStore::load_from_path(wasm_ts).unwrap();
-  let cp_store = TrustStore::load_from_path(cp_ts).unwrap();
-  let root_store = TrustStore::load_from_path(root_ts).unwrap();
+  let wasm_store = cordis_package_wasm::load_trust_store_from_path(wasm_ts).unwrap();
+  let cp_store = cordis_package_wasm::load_trust_store_from_path(cp_ts).unwrap();
+  let root_store = cordis_package_wasm::load_trust_store_from_path(root_ts).unwrap();
   assert_eq!(wasm_store.roles(&wasm_kg.key_id), Some(KeyRoles::WASM_PLUGIN));
   assert_eq!(cp_store.roles(&cp_kg.key_id), Some(KeyRoles::CHECKPOINT));
   assert_eq!(root_store.roles(&root_kg.key_id), Some(KeyRoles::ROOT));
@@ -117,7 +117,7 @@ fn keygen_role_scoped_trust_bundles_enforce_separation_of_duties() {
 
     let sk = cordis_cli::load_secret_key(&kg.secret_key_path).unwrap();
     let update = TrustStoreUpdate::sign_deterministic(&sk, 1, 2_000, TrustStore::new()).unwrap();
-    let mut store = TrustStore::load_from_path(ts_path).unwrap();
+    let mut store = cordis_package_wasm::load_trust_store_from_path(ts_path).unwrap();
     let upd_res = store.apply_signed_update_at(&update, 1_000);
     if expected_role == KeyRoles::ROOT {
       assert_eq!(upd_res.unwrap(), kg.key_id);
@@ -372,7 +372,10 @@ fn ephemeral_dev_keys_are_scoped_to_wasm_plugin_role_only() {
   let mut ledger = IntegrityLedger::new();
   ledger.append("dev", blake3_hash(b"x")).unwrap();
   let cp = ledger.sign_checkpoint(kp.secret_key()).unwrap();
-  assert_eq!(ledger.verify_checkpoint_with_trust_store_at(&cp, &store, 1_000), Err(IntegrityError::UnauthorizedRole { key_id, required: KeyRoles::CHECKPOINT, actual: KeyRoles::WASM_PLUGIN }));
+  assert_eq!(
+    ledger.verify_checkpoint(&cp, &cordis_integrity::VerifyPolicy::with_trust_store(&store).at(1_000)),
+    Err(IntegrityError::UnauthorizedRole { key_id, required: KeyRoles::CHECKPOINT, actual: KeyRoles::WASM_PLUGIN })
+  );
 
   // 3. Rejects trust-store updates with UnauthorizedRole.
   let mut store_for_update = store;

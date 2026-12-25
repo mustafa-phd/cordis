@@ -17,6 +17,7 @@ rate-limit = ["forwarded"]
 ssr = ["dep:cordis-ssr"]
 tls = ["ntex/rustls", "cordis-http/tls"]
 compression = ["cordis-http/compression"]
+json = ["dep:serde_json"]
 
 [dependencies]
 bytes = { workspace = true }
@@ -27,7 +28,7 @@ cordis-ssr = { path = "../cordis-ssr", optional = true }
 futures-util = { workspace = true }
 httpdate = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, optional = true }
 serde_urlencoded = { workspace = true }
 url = { workspace = true }
 

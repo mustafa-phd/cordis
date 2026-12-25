@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, read_exact_32, read_varint_u64, varint_len_u64, write_varint_u64};
 use crate::envelope::{SignedEnvelope, SignedEnvelopeRef};
-use crate::error::{IntegrityError, check_version, record_decode_err, ser_err, version_err};
+use crate::error::{IntegrityError, check_version, ser_err, version_err};
 use crate::hash::{Blake3Hash, Blake3Hasher, blake3_hash};
 use crate::ledger::IntegrityLedger;
 use crate::pqc::{ML_DSA_65_SIGNATURE_LEN, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs};
@@ -18,6 +18,55 @@ pub const MAX_LEDGER_ORIGIN_BYTES: usize = 256;
 const LEDGER_CHECKPOINT_CONTEXT: &[u8] = b"cordis:integrity:ledger-checkpoint:v1";
 const LEDGER_CHECKPOINT_DOMAIN: &[u8] = b"cordis:integrity:ledger-checkpoint:v1\0";
 const LEDGER_CHECKPOINT_LABEL: &str = "ledger checkpoint";
+
+/// Verification key source for [`VerifyPolicy`].
+#[derive(Debug, Clone, Copy)]
+pub enum VerifyKey<'a> {
+  PublicKey(&'a MlDsa65PublicKey),
+  TrustStore(&'a TrustStore),
+}
+
+/// Consolidated verification policy for [`LedgerCheckpoint`] and [`IntegrityLedger`] checks.
+#[derive(Debug, Clone, Copy)]
+pub struct VerifyPolicy<'a> {
+  pub origin: &'a str,
+  pub key: VerifyKey<'a>,
+  pub now_unix_secs: Option<u64>,
+}
+
+impl<'a> VerifyPolicy<'a> {
+  pub const fn with_public_key(pk: &'a MlDsa65PublicKey) -> Self {
+    Self { origin: DEFAULT_LEDGER_ORIGIN, key: VerifyKey::PublicKey(pk), now_unix_secs: None }
+  }
+  pub const fn with_trust_store(store: &'a TrustStore) -> Self {
+    Self { origin: DEFAULT_LEDGER_ORIGIN, key: VerifyKey::TrustStore(store), now_unix_secs: None }
+  }
+  pub const fn with_origin(mut self, origin: &'a str) -> Self {
+    self.origin = origin;
+    self
+  }
+  pub const fn at(mut self, now_unix_secs: u64) -> Self {
+    self.now_unix_secs = Some(now_unix_secs);
+    self
+  }
+  fn resolve_key(&self, key_id: &Blake3Hash) -> Result<&'a MlDsa65PublicKey, IntegrityError> {
+    match self.key {
+      VerifyKey::PublicKey(pk) => {
+        if *key_id != pk.key_id() {
+          return Err(IntegrityError::VerificationFailed);
+        }
+        Ok(pk)
+      }
+      VerifyKey::TrustStore(store) => {
+        let now = match self.now_unix_secs {
+          Some(ts) => ts,
+          None => current_unix_secs("VerifyPolicy::at")?,
+        };
+        store.resolve_key_for_role_at(key_id, KeyRoles::CHECKPOINT, now)
+      }
+    }
+  }
+}
 
 fn validate_origin(origin: &str) -> Result<(), IntegrityError> {
   if origin.is_empty() {
@@ -37,7 +86,7 @@ fn de_bounded_origin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D
       write!(f, "non-empty ledger checkpoint origin (max {MAX_LEDGER_ORIGIN_BYTES} bytes)")
     }
     fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
-      validate_origin(v).map_err(record_decode_err)?;
+      validate_origin(v).map_err(de::Error::custom)?;
       Ok(v.to_owned())
     }
   }
@@ -78,24 +127,6 @@ impl<'de> Deserialize<'de> for LedgerCheckpoint {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
     SignedEnvelope::<CheckpointBody>::deserialize(d).map(Self::from_envelope)
   }
-}
-
-macro_rules! fwd_trust_variants {
-  ($base:ident, $orig_fn:ident, $ts:ident, $ts_at:ident, $orig_ts_at:ident, ($($p:ident: $pt:ty),*), ($($cp:ident),*), $call:expr) => {
-    pub fn $base(&self, $($p: $pt,)* pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
-      self.$orig_fn($($p,)* DEFAULT_LEDGER_ORIGIN, pk)
-    }
-    pub fn $ts(&self, $($p: $pt,)* store: &TrustStore) -> Result<(), IntegrityError> {
-      self.$orig_ts_at($($p,)* DEFAULT_LEDGER_ORIGIN, store, current_unix_secs(stringify!($ts_at))?)
-    }
-    pub fn $ts_at(&self, $($p: $pt,)* store: &TrustStore, now: u64) -> Result<(), IntegrityError> {
-      self.$orig_ts_at($($p,)* DEFAULT_LEDGER_ORIGIN, store, now)
-    }
-    pub fn $orig_ts_at(&self, $($p: $pt,)* origin: &str, store: &TrustStore, now: u64) -> Result<(), IntegrityError> {
-      $($cp.check_origin(origin)?;)*
-      $call(self, $($p,)* origin, store, now)
-    }
-  };
 }
 
 impl LedgerCheckpoint {
@@ -216,27 +247,11 @@ impl LedgerCheckpoint {
     validate_origin(&self.origin)?;
     pk.verify_strict(Self::signing_payload_for_origin(self.version, &self.origin, self.entry_count, &self.head_hash, &self.key_id).as_bytes(), &self.signature, LEDGER_CHECKPOINT_CONTEXT)
   }
-  pub fn verify_signature(&self, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
+  /// Verifies this checkpoint's version, origin binding, and ML-DSA-65 signature under `policy`.
+  pub fn verify(&self, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
     check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
-    if self.key_id != pk.key_id() {
-      return Err(IntegrityError::VerificationFailed);
-    }
-    self.verify_with_resolved(pk)
-  }
-  pub fn verify_signature_with_trust_store_at(&self, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
-    check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
-    self.verify_with_resolved(store.resolve_key_for_role_at(&self.key_id, KeyRoles::CHECKPOINT, now_unix_secs)?)
-  }
-  pub fn verify_signature_for_origin(&self, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
-    self.check_origin(expected_origin)?;
-    self.verify_signature(pk)
-  }
-  pub fn verify_signature_with_trust_store(&self, store: &TrustStore) -> Result<(), IntegrityError> {
-    self.verify_signature_with_trust_store_at(store, current_unix_secs("verify_signature_with_trust_store_at")?)
-  }
-  pub fn verify_signature_for_origin_with_trust_store_at(&self, expected_origin: &str, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
-    self.check_origin(expected_origin)?;
-    self.verify_signature_with_trust_store_at(store, now_unix_secs)
+    self.check_origin(policy.origin)?;
+    self.verify_with_resolved(policy.resolve_key(&self.key_id)?)
   }
 }
 
@@ -254,47 +269,6 @@ impl IntegrityLedger {
     )
     .map(LedgerCheckpoint::from_envelope)
   }
-  pub fn verify_checkpoint_for_origin(&self, cp: &LedgerCheckpoint, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
-    check_version(cp.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
-    cp.check_origin(expected_origin)?;
-    let actual_count = self.total_count();
-    if cp.entry_count != actual_count {
-      return Err(IntegrityError::SequenceMismatch { index: self.len(), expected: cp.entry_count, actual: actual_count });
-    }
-    let actual_head = self.head();
-    if cp.head_hash != actual_head {
-      return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint head".into(), expected: cp.head_hash, actual: actual_head });
-    }
-    if cp.key_id != pk.key_id() {
-      return Err(IntegrityError::VerificationFailed);
-    }
-    self.ensure_verified()?;
-    cp.verify_with_resolved(pk)
-  }
-  pub fn verify_extends_checkpoint_for_origin(&self, earlier: &LedgerCheckpoint, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
-    check_version(earlier.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
-    earlier.check_origin(expected_origin)?;
-    self.verify_prefix(earlier.entry_count, &earlier.head_hash)?;
-    earlier.verify_signature(pk)
-  }
-  fn verify_continuity_with_keys(
-    &self, earlier: &LedgerCheckpoint, earlier_pk: &MlDsa65PublicKey, newer: &LedgerCheckpoint, newer_pk: &MlDsa65PublicKey, expected_origin: &str,
-  ) -> Result<(), IntegrityError> {
-    check_version(earlier.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
-    check_version(newer.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
-    earlier.check_origin(expected_origin)?;
-    newer.check_origin(expected_origin)?;
-    if newer.entry_count < earlier.entry_count {
-      return Err(IntegrityError::SequenceMismatch { index: self.len(), expected: earlier.entry_count, actual: newer.entry_count });
-    }
-    if newer.entry_count == earlier.entry_count && newer.head_hash != earlier.head_hash {
-      return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint continuity".into(), expected: earlier.head_hash, actual: newer.head_hash });
-    }
-    self.verify_prefix(earlier.entry_count, &earlier.head_hash)?;
-    self.verify_prefix(newer.entry_count, &newer.head_hash)?;
-    earlier.verify_signature(earlier_pk)?;
-    newer.verify_signature(newer_pk)
-  }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn sign_checkpoint(&self, sk: &MlDsa65SecretKey) -> Result<LedgerCheckpoint, IntegrityError> {
     self.build_cp(sk, DEFAULT_LEDGER_ORIGIN, false)
@@ -309,29 +283,47 @@ impl IntegrityLedger {
   pub fn sign_checkpoint_for_origin_deterministic(&self, sk: &MlDsa65SecretKey, origin: &str) -> Result<LedgerCheckpoint, IntegrityError> {
     self.build_cp(sk, origin, true)
   }
-  pub fn verify_checkpoint_continuity_for_origin(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
-    self.verify_continuity_with_keys(earlier, pk, newer, pk, expected_origin)
+  /// Verifies that `cp` matches this ledger's current count and head hash under `policy`.
+  pub fn verify_checkpoint(&self, cp: &LedgerCheckpoint, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
+    check_version(cp.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
+    cp.check_origin(policy.origin)?;
+    let actual_count = self.total_count();
+    if cp.entry_count != actual_count {
+      return Err(IntegrityError::SequenceMismatch { index: self.len(), expected: cp.entry_count, actual: actual_count });
+    }
+    let actual_head = self.head();
+    if cp.head_hash != actual_head {
+      return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint head".into(), expected: cp.head_hash, actual: actual_head });
+    }
+    let pk = policy.resolve_key(&cp.key_id)?;
+    self.ensure_verified()?;
+    cp.verify_with_resolved(pk)
   }
-  fwd_trust_variants!(
-    verify_checkpoint, verify_checkpoint_for_origin, verify_checkpoint_with_trust_store, verify_checkpoint_with_trust_store_at,
-    verify_checkpoint_for_origin_with_trust_store_at,
-    (cp: &LedgerCheckpoint), (cp), |s: &Self, cp: &LedgerCheckpoint, o, st: &TrustStore, now| s.verify_checkpoint_for_origin(cp, o, st.resolve_key_for_role_at(&cp.key_id, KeyRoles::CHECKPOINT, now)?)
-  );
-  fwd_trust_variants!(
-    verify_extends_checkpoint, verify_extends_checkpoint_for_origin, verify_extends_checkpoint_with_trust_store, verify_extends_checkpoint_with_trust_store_at,
-    verify_extends_checkpoint_for_origin_with_trust_store_at,
-    (cp: &LedgerCheckpoint), (cp), |s: &Self, cp: &LedgerCheckpoint, o, st: &TrustStore, now| s.verify_extends_checkpoint_for_origin(cp, o, st.resolve_key_for_role_at(&cp.key_id, KeyRoles::CHECKPOINT, now)?)
-  );
-  fwd_trust_variants!(
-    verify_checkpoint_continuity, verify_checkpoint_continuity_for_origin, verify_checkpoint_continuity_with_trust_store, verify_checkpoint_continuity_with_trust_store_at,
-    verify_checkpoint_continuity_for_origin_with_trust_store_at,
-    (a: &LedgerCheckpoint, b: &LedgerCheckpoint), (a, b),
-    |s: &Self, a: &LedgerCheckpoint, b: &LedgerCheckpoint, o, st: &TrustStore, now| s.verify_continuity_with_keys(
-      a,
-      st.resolve_key_for_role_at(&a.key_id, KeyRoles::CHECKPOINT, now)?,
-      b,
-      st.resolve_key_for_role_at(&b.key_id, KeyRoles::CHECKPOINT, now)?,
-      o,
-    )
-  );
+  /// Verifies that this ledger is an append-only extension of `earlier` under `policy`.
+  pub fn verify_extends_checkpoint(&self, earlier: &LedgerCheckpoint, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
+    check_version(earlier.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
+    earlier.check_origin(policy.origin)?;
+    let pk = policy.resolve_key(&earlier.key_id)?;
+    self.verify_prefix(earlier.entry_count, &earlier.head_hash)?;
+    earlier.verify_with_resolved(pk)
+  }
+  /// Verifies monotonic continuity from `earlier` to `newer` against this ledger under `policy`.
+  pub fn verify_checkpoint_continuity(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
+    check_version(earlier.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
+    check_version(newer.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
+    earlier.check_origin(policy.origin)?;
+    newer.check_origin(policy.origin)?;
+    let earlier_pk = policy.resolve_key(&earlier.key_id)?;
+    let newer_pk = policy.resolve_key(&newer.key_id)?;
+    if newer.entry_count < earlier.entry_count {
+      return Err(IntegrityError::SequenceMismatch { index: self.len(), expected: earlier.entry_count, actual: newer.entry_count });
+    }
+    if newer.entry_count == earlier.entry_count && newer.head_hash != earlier.head_hash {
+      return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint continuity".into(), expected: earlier.head_hash, actual: newer.head_hash });
+    }
+    self.verify_prefix(earlier.entry_count, &earlier.head_hash)?;
+    self.verify_prefix(newer.entry_count, &newer.head_hash)?;
+    earlier.verify_with_resolved(earlier_pk)?;
+    newer.verify_with_resolved(newer_pk)
+  }
 }

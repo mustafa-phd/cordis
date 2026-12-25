@@ -6,25 +6,13 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 #[cfg(feature = "hash")]
 use std::collections::HashMap;
-#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
-use std::ffi::OsStr;
-#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
-use std::io::{self, Read as _, Write as _};
-#[cfg(all(any(feature = "pqc", feature = "safe-open"), not(target_arch = "wasm32"), unix))]
-use std::os::unix::fs::symlink;
-#[cfg(any(feature = "std", all(feature = "safe-open", not(target_arch = "wasm32"))))]
+#[cfg(feature = "std")]
 use std::path::Path;
-#[cfg(all(any(feature = "pqc", feature = "safe-open"), not(target_arch = "wasm32"), unix))]
-use std::process::Command;
-#[cfg(all(any(feature = "pqc", feature = "safe-open"), not(target_arch = "wasm32")))]
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cordis_integrity::codec::{
   DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardCodec, PostcardDecodeError, decode_hex_array, decode_hex_bytes, decode_postcard, decode_postcard_bounded,
   decode_postcard_with_limits, encode_hex_lower, encode_postcard, hex_nibble,
 };
-#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
-use cordis_integrity::safe_open::{PathTarget, create_dir_all_nofollow, open_path_nofollow, open_regular_file_in_dir};
 #[cfg(feature = "hash")]
 use cordis_integrity::{BLAKE3_HASH_LEN, Blake3HashFlavor, constant_time_eq_32};
 #[cfg(any(feature = "hash", feature = "ledger", feature = "pqc"))]
@@ -34,23 +22,13 @@ use cordis_integrity::{Blake3Hasher, blake3_hash};
 #[cfg(feature = "ledger")]
 use cordis_integrity::{DEFAULT_LEDGER_MAX_ENTRIES, IntegrityLedger, LedgerEntry, LedgerLimits};
 #[cfg(all(feature = "ledger", feature = "pqc"))]
-use cordis_integrity::{DEFAULT_LEDGER_ORIGIN, LedgerCheckpoint, MAX_LEDGER_ORIGIN_BYTES};
+use cordis_integrity::{DEFAULT_LEDGER_ORIGIN, LedgerCheckpoint, MAX_LEDGER_ORIGIN_BYTES, VerifyPolicy};
 #[cfg(feature = "pqc")]
 use cordis_integrity::{
-  KeyRoles, ML_DSA_65_MAX_CONTEXT_LEN, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SECRET_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature,
+  KeyRoles, ML_DSA_65_MAX_CONTEXT_LEN, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SECRET_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, ML_KEM_768_CIPHERTEXT_LEN, ML_KEM_768_PUBLIC_KEY_LEN, ML_KEM_768_SECRET_KEY_LEN,
+  ML_KEM_768_SEED_LEN, ML_KEM_768_SESSION_KEY_LEN, MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, MlKem768Ciphertext, MlKem768Keypair, MlKem768PublicKey, MlKem768SecretKey,
   SignedEnvelope, TRUST_STORE_UPDATE_VERSION, TrustStore, TrustStoreUpdate, Zeroizing,
 };
-
-#[cfg(all(any(feature = "pqc", feature = "safe-open"), not(target_arch = "wasm32")))]
-fn unique_temp_dir(tag: &str, create: bool) -> std::path::PathBuf {
-  static NEXT: AtomicUsize = AtomicUsize::new(1);
-  let dir = std::env::temp_dir().join(format!("cordis-integrity-{tag}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-  let _ = std::fs::remove_dir_all(&dir);
-  if create {
-    std::fs::create_dir_all(&dir).unwrap();
-  }
-  dir
-}
 
 #[test]
 fn postcard_and_hex_codecs_enforce_bounds_and_strict_decoding() {
@@ -598,9 +576,9 @@ fn trust_store_windows_revocation_merge_serde_and_signed_envelope() {
   assert_eq!(rt, store);
   assert_eq!(rt.digest(b"dom"), store.digest(b"dom"));
 
+  // Legacy 2-tuple is rejected; raw key and single postcard key still decode.
   let legacy_wire = encode_postcard(&(vec![kp1.public_key().clone()], vec![id2])).unwrap();
-  let legacy_rt = TrustStore::from_postcard(&legacy_wire).unwrap();
-  assert!(legacy_rt.contains(&id1) && legacy_rt.is_revoked(&id2));
+  assert!(TrustStore::from_postcard(&legacy_wire).is_err());
   assert!(TrustStore::from_postcard(kp1.public_key().as_bytes()).unwrap().contains(&id1));
   // Single postcard-encoded MlDsa65PublicKey (leading varint 1952 > DEFAULT_MAX_TRUST_STORE_KEYS) must still decode.
   let single_pk_wire = encode_postcard(kp1.public_key()).unwrap();
@@ -956,15 +934,29 @@ fn trust_store_iterators_merge_intersections_and_deserialization_errors() {
   assert_eq!(store.revoked_len(), 1);
 
   // 3. Wire deserialization intersects duplicate keys, rejects disjoint duplicates, and never swallows window errors.
-  let dup_ok = encode_postcard(&(vec![kp2.public_key().clone(), kp2.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(100u64)), (Some(50u64), Some(80u64))])).unwrap();
+  let dup_ok = encode_postcard(&(
+    vec![kp2.public_key().clone(), kp2.public_key().clone()],
+    Vec::<Blake3Hash>::new(),
+    vec![(Some(10u64), Some(100u64)), (Some(50u64), Some(80u64))],
+    0u64,
+    vec![KeyRoles::OPERATIONAL.bits(), KeyRoles::OPERATIONAL.bits()],
+  ))
+  .unwrap();
   let dup_store = TrustStore::from_postcard(&dup_ok).unwrap();
   assert_eq!(dup_store.validity_window(&id2), Some((Some(50), Some(80))));
 
-  let dup_disjoint = encode_postcard(&(vec![kp2.public_key().clone(), kp2.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(20u64)), (Some(30u64), Some(40u64))])).unwrap();
+  let dup_disjoint = encode_postcard(&(
+    vec![kp2.public_key().clone(), kp2.public_key().clone()],
+    Vec::<Blake3Hash>::new(),
+    vec![(Some(10u64), Some(20u64)), (Some(30u64), Some(40u64))],
+    0u64,
+    vec![KeyRoles::OPERATIONAL.bits(), KeyRoles::OPERATIONAL.bits()],
+  ))
+  .unwrap();
   assert!(matches!(TrustStore::from_postcard(&dup_disjoint), Err(IntegrityError::InvalidKey(_))));
 
-  // Truncated or corrupt 3rd tuple element in postcard must NOT fall back to legacy 2-tuple and drop windows.
-  let valid_windowed = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(20u64))])).unwrap();
+  // Truncated or corrupt 3rd tuple element in postcard must be rejected.
+  let valid_windowed = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(20u64))], 0u64, vec![KeyRoles::OPERATIONAL.bits()])).unwrap();
   let truncated_windows = &valid_windowed[..valid_windowed.len() - 1];
   assert!(TrustStore::from_postcard(truncated_windows).is_err());
 
@@ -972,7 +964,7 @@ fn trust_store_iterators_merge_intersections_and_deserialization_errors() {
   corrupt_windows.extend_from_slice(&[1u8, 0xFF]); // invalid Option tag in windows sequence
   assert!(TrustStore::from_postcard(&corrupt_windows).is_err());
 
-  let mismatched_windows = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new(), Vec::<(Option<u64>, Option<u64>)>::new())).unwrap();
+  let mismatched_windows = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new(), Vec::<(Option<u64>, Option<u64>)>::new(), 0u64, vec![KeyRoles::OPERATIONAL.bits()])).unwrap();
   assert!(matches!(TrustStore::from_postcard(&mismatched_windows), Err(IntegrityError::Serialization(_))));
 
   // Strict serde_json deserialization propagates errors and preserves valid windows and version.
@@ -1036,21 +1028,22 @@ fn trust_store_version_persists_across_reload_and_supports_legacy_wire_formats()
   assert_eq!(reloaded_mut.apply_signed_update_at(&v6_update, 500).unwrap(), rotated_id);
   assert_eq!(reloaded_mut.version(), 6);
 
-  // 3. Backward-compatible decoding of 3-tuple (keys, revoked, windows) and legacy 2-tuple (keys, revoked) with version == 0.
+  // 3. Legacy 2/3/4-tuple wire formats are rejected; canonical 5-tuple and trailing-byte checks enforced.
   let v3_wire = encode_postcard(&(vec![root_kp.public_key().clone()], vec![revoked_id], vec![(Some(100u64), Some(2_000u64))])).unwrap();
-  let v3_store = TrustStore::from_postcard(&v3_wire).unwrap();
-  assert_eq!(v3_store.version(), 0);
-  assert_eq!(v3_store.validity_window(&root_id), Some((Some(100), Some(2_000))));
-  assert!(v3_store.is_revoked(&revoked_id));
+  assert!(TrustStore::from_postcard(&v3_wire).is_err());
 
   let v2_wire = encode_postcard(&(vec![root_kp.public_key().clone()], vec![revoked_id])).unwrap();
-  let v2_store = TrustStore::from_postcard(&v2_wire).unwrap();
-  assert_eq!(v2_store.version(), 0);
-  assert_eq!(v2_store.validity_window(&root_id), Some((None, None)));
-  assert!(v2_store.is_revoked(&revoked_id));
+  assert!(TrustStore::from_postcard(&v2_wire).is_err());
 
-  // 4. Truncated multi-byte version varint in 4-tuple must NOT silently fall back to 3-tuple with version 0.
-  let high_ver_wire = encode_postcard(&(vec![root_kp.public_key().clone()], vec![revoked_id], vec![(Some(100u64), Some(2_000u64))], 128u64)).unwrap();
+  let v4_wire = encode_postcard(&(vec![root_kp.public_key().clone()], vec![revoked_id], vec![(Some(100u64), Some(2_000u64))], 128u64)).unwrap();
+  assert!(TrustStore::from_postcard(&v4_wire).is_err());
+
+  let mut trailing_v5 = store.to_postcard().unwrap();
+  trailing_v5.push(0x00);
+  assert!(TrustStore::from_postcard(&trailing_v5).is_err());
+
+  // 4. Truncated multi-byte version varint in canonical 5-tuple is rejected.
+  let high_ver_wire = encode_postcard(&(vec![root_kp.public_key().clone()], vec![revoked_id], vec![(Some(100u64), Some(2_000u64))], 128u64, vec![KeyRoles::ROOT.bits()])).unwrap();
   assert_eq!(TrustStore::from_postcard(&high_ver_wire).unwrap().version(), 128);
   assert!(TrustStore::from_postcard(&high_ver_wire[..high_ver_wire.len() - 1]).is_err());
 
@@ -1105,7 +1098,9 @@ fn trust_store_extend_from_propagates_capacity_and_window_errors_without_mutatin
     raw[..8].copy_from_slice(&(i as u64).to_le_bytes());
     wire_keys.push(MlDsa65PublicKey::try_from_slice(&raw).unwrap());
   }
-  let full_wire = encode_postcard(&(wire_keys, Vec::<Blake3Hash>::new())).unwrap();
+  let full_windows = vec![(None::<u64>, None::<u64>); wire_keys.len()];
+  let full_roles = vec![KeyRoles::OPERATIONAL.bits(); wire_keys.len()];
+  let full_wire = encode_postcard(&(wire_keys, Vec::<Blake3Hash>::new(), full_windows, 0u64, full_roles)).unwrap();
   key_base.extend_from(TrustStore::from_postcard(&full_wire).unwrap()).unwrap();
   assert_eq!(key_base.len(), TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS);
 
@@ -1117,65 +1112,6 @@ fn trust_store_extend_from_propagates_capacity_and_window_errors_without_mutatin
   );
   assert_eq!(key_base.len(), TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS);
   assert!(!key_base.contains(&id2));
-}
-
-#[cfg(all(feature = "pqc", not(target_arch = "wasm32")))]
-#[test]
-fn trust_store_load_from_path_confinement_symlinks_and_fifos() {
-  let dir = unique_temp_dir("trust", true);
-
-  let kp1 = MlDsa65Keypair::from_seed(&[11; 32]);
-  let kp2 = MlDsa65Keypair::from_seed(&[12; 32]);
-  let pk1_path = dir.join("k1.pk");
-  std::fs::write(&pk1_path, kp1.public_key().as_bytes()).unwrap();
-  let bundle_path = dir.join("b.trust.postcard");
-  std::fs::write(&bundle_path, TrustStore::new().with_key(kp2.public_key().clone()).to_postcard().unwrap()).unwrap();
-
-  assert!(TrustStore::load_from_path(&pk1_path).unwrap().contains(&kp1.public_key().key_id()));
-  let loaded = TrustStore::load_from_path(&dir).unwrap();
-  assert!(loaded.contains(&kp1.public_key().key_id()) && loaded.contains(&kp2.public_key().key_id()));
-
-  // Scratch buffer reuse across varying file sizes & revoked key in .pk file stays revoked without error.
-  let kp3 = MlDsa65Keypair::from_seed(&[13; 32]);
-  let mut rev_bundle = TrustStore::new();
-  rev_bundle.revoke(kp3.public_key().key_id());
-  std::fs::write(dir.join("00-rev.trust.postcard"), rev_bundle.to_postcard().unwrap()).unwrap();
-  std::fs::write(dir.join("zz-revoked.pk"), kp3.public_key().as_bytes()).unwrap();
-  let loaded_with_rev = TrustStore::load_from_path(&dir).unwrap();
-  assert!(loaded_with_rev.is_revoked(&kp3.public_key().key_id()));
-  assert!(!loaded_with_rev.contains(&kp3.public_key().key_id()));
-  assert!(loaded_with_rev.contains(&kp1.public_key().key_id()) && loaded_with_rev.contains(&kp2.public_key().key_id()));
-
-  // Trailing bytes after 4-tuple rejected.
-  let mut trailing_v4 = TrustStore::new().with_key(kp1.public_key().clone()).to_postcard().unwrap();
-  trailing_v4.push(0x00);
-  assert!(TrustStore::from_postcard(&trailing_v4).is_err());
-
-  // Trailing slash on regular file rejected.
-  assert!(TrustStore::load_from_path(std::path::Path::new(&format!("{}/", pk1_path.display()))).is_err());
-
-  #[cfg(unix)]
-  {
-    // Non-key symlink ignored, key symlink rejected, ancestor symlink rejected, FIFO rejected.
-    let sym_ignored = dir.join("notes.txt");
-    symlink(&pk1_path, &sym_ignored).unwrap();
-    assert!(TrustStore::load_from_path(&dir).is_ok());
-
-    let sym_key = dir.join("evil.pub");
-    symlink(&pk1_path, &sym_key).unwrap();
-    assert!(matches!(TrustStore::load_from_path(&sym_key), Err(IntegrityError::Io { .. })));
-    assert!(matches!(TrustStore::load_from_path(&dir), Err(IntegrityError::Io { .. })));
-    std::fs::remove_file(&sym_key).unwrap();
-
-    let sym_dir = dir.join("sym-ancestor");
-    symlink(&dir, &sym_dir).unwrap();
-    assert!(matches!(TrustStore::load_from_path(&sym_dir.join("k1.pk")), Err(IntegrityError::Io { .. })));
-
-    let fifo = dir.join("trap.pk");
-    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-    assert!(TrustStore::load_from_path(&fifo).is_err());
-  }
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(feature = "pqc")]
@@ -1237,60 +1173,6 @@ fn trust_store_remove_and_window_merge_conflicts() {
   assert!(matches!(store.resolve_key_at(&id1, 199), Err(IntegrityError::NotYetValid { .. })));
   assert!(store.resolve_key_at(&id1, 200).is_ok());
   assert!(matches!(store.resolve_key_at(&id1, 201), Err(IntegrityError::Expired { .. })));
-}
-
-#[cfg(all(feature = "pqc", not(target_arch = "wasm32")))]
-#[test]
-fn trust_store_load_from_path_caps_and_merge_conflicts() {
-  let root = unique_temp_dir("trust-caps", true);
-
-  let kp = MlDsa65Keypair::from_seed(&[94; 32]);
-  let id = kp.public_key().key_id();
-
-  // 1. File-size cap enforced on both single-file and directory loads.
-  let oversized_len = TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES + 1;
-  let oversized_dir = root.join("oversized");
-  std::fs::create_dir_all(&oversized_dir).unwrap();
-  let oversized_file = oversized_dir.join("too-big.trust.postcard");
-  std::fs::File::create(&oversized_file).unwrap().set_len(oversized_len as u64).unwrap();
-  let expected_size_err = Err(IntegrityError::LimitExceeded { kind: "trust store file bytes", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES, actual: oversized_len });
-  assert_eq!(TrustStore::load_from_path(&oversized_file), expected_size_err);
-  assert_eq!(TrustStore::load_from_path(&oversized_dir), expected_size_err);
-
-  // 2. Directory file-count cap: exact DEFAULT_MAX_TRUST_STORE_DIR_FILES succeeds, +1 fails with LimitExceeded.
-  let count_dir = root.join("dir-cap");
-  std::fs::create_dir_all(&count_dir).unwrap();
-  std::fs::write(count_dir.join("valid.pk"), kp.public_key().as_bytes()).unwrap();
-  for i in 1..TrustStore::DEFAULT_MAX_TRUST_STORE_DIR_FILES {
-    std::fs::write(count_dir.join(format!("ignored-{i:03}.txt")), b"").unwrap();
-  }
-  let at_cap = TrustStore::load_from_path(&count_dir).unwrap();
-  assert!(at_cap.contains(&id));
-
-  std::fs::write(count_dir.join("overflow.txt"), b"").unwrap();
-  assert_eq!(
-    TrustStore::load_from_path(&count_dir),
-    Err(IntegrityError::LimitExceeded { kind: "trust key directory entries", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_DIR_FILES, actual: TrustStore::DEFAULT_MAX_TRUST_STORE_DIR_FILES + 1 })
-  );
-
-  // 3. Directory load intersects overlapping windows and rejects conflicting windows across bundle files.
-  let merge_dir = root.join("merge-windows");
-  std::fs::create_dir_all(&merge_dir).unwrap();
-  let mut w1 = TrustStore::new();
-  w1.insert_with_window(kp.public_key().clone(), Some(100), Some(200)).unwrap();
-  let mut w2 = TrustStore::new();
-  w2.insert_with_window(kp.public_key().clone(), Some(150), Some(250)).unwrap();
-  std::fs::write(merge_dir.join("a.trust.postcard"), w1.to_postcard().unwrap()).unwrap();
-  std::fs::write(merge_dir.join("b.trust.postcard"), w2.to_postcard().unwrap()).unwrap();
-  let merged = TrustStore::load_from_path(&merge_dir).unwrap();
-  assert_eq!(merged.validity_window(&id), Some((Some(150), Some(200))));
-
-  let mut w3 = TrustStore::new();
-  w3.insert_with_window(kp.public_key().clone(), Some(201), Some(300)).unwrap();
-  std::fs::write(merge_dir.join("c.trust.postcard"), w3.to_postcard().unwrap()).unwrap();
-  assert!(matches!(TrustStore::load_from_path(&merge_dir), Err(IntegrityError::InvalidKey(_))));
-
-  let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(feature = "pqc")]
@@ -1448,13 +1330,16 @@ fn trust_store_key_roles_separation_of_duties_wire_digest_and_merge() {
   let empty_bits = encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(None::<u64>, None::<u64>)], 0u64, vec![0x00u8])).unwrap();
   assert!(matches!(TrustStore::from_postcard(&empty_bits), Err(IntegrityError::Serialization(_))));
 
-  // Legacy 2-tuple, 3-tuple, 4-tuple, raw key, and single postcard key all decode as OPERATIONAL (never ROOT).
+  // Legacy 2-tuple, 3-tuple, and 4-tuple wire formats are rejected; single postcard key and raw key decode as OPERATIONAL (never ROOT).
   let legacy_2 = encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new())).unwrap();
   let legacy_3 = encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(20u64))])).unwrap();
   let legacy_4 = encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(20u64))], 7u64)).unwrap();
+  for legacy in [legacy_2.as_slice(), legacy_3.as_slice(), legacy_4.as_slice()] {
+    assert!(TrustStore::from_postcard(legacy).is_err());
+  }
   let single_pk = encode_postcard(root_kp.public_key()).unwrap();
-  for legacy in [legacy_2.as_slice(), legacy_3.as_slice(), legacy_4.as_slice(), single_pk.as_slice(), root_kp.public_key().as_bytes()] {
-    let decoded = TrustStore::from_postcard(legacy).unwrap();
+  for single in [single_pk.as_slice(), root_kp.public_key().as_bytes()] {
+    let decoded = TrustStore::from_postcard(single).unwrap();
     assert_eq!(decoded.roles(&root_id), Some(KeyRoles::OPERATIONAL));
     assert!(!decoded.roles(&root_id).unwrap().contains(KeyRoles::ROOT));
   }
@@ -1500,76 +1385,6 @@ fn trust_store_key_roles_separation_of_duties_wire_digest_and_merge() {
   assert_eq!(op_bundle.roles(&wasm_id), Some(KeyRoles::WASM_PLUGIN));
 }
 
-#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
-#[test]
-fn safe_open_primitives_reject_traversal_symlinks_and_fifos() {
-  let root = unique_temp_dir("safe-open", false);
-
-  // 1. Empty paths rejected.
-  assert_eq!(create_dir_all_nofollow(Path::new(""), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-  assert_eq!(open_path_nofollow(Path::new("")).err().unwrap().kind(), io::ErrorKind::InvalidInput);
-
-  // 2. Happy path: nested directory creation, regular file append/read, and open_path_nofollow targets.
-  let nested = root.join("sub").join("deep");
-  let cap_dir = create_dir_all_nofollow(&nested, true).unwrap();
-  {
-    let mut f = open_regular_file_in_dir(&cap_dir, OsStr::new("data.bin"), true).unwrap();
-    f.write_all(b"hello-safe-open").unwrap();
-  }
-  {
-    let mut f = open_regular_file_in_dir(&cap_dir, OsStr::new("data.bin"), false).unwrap();
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).unwrap();
-    assert_eq!(buf, b"hello-safe-open");
-  }
-  let data_path = nested.join("data.bin");
-  assert!(matches!(open_path_nofollow(&data_path), Ok(PathTarget::File(_))));
-  assert!(matches!(open_path_nofollow(&nested), Ok(PathTarget::Dir(_))));
-  assert!(matches!(open_path_nofollow(Path::new(&format!("{}/", nested.display()))), Ok(PathTarget::Dir(_))));
-  assert!(open_path_nofollow(Path::new(&format!("{}/", data_path.display()))).is_err());
-
-  // Opening a subdirectory via open_regular_file_in_dir fails closed.
-  let _ = create_dir_all_nofollow(&nested.join("child"), true).unwrap();
-  assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("child"), false).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-
-  // 3. Parent traversal ('..') rejected across all three primitives.
-  assert_eq!(create_dir_all_nofollow(&nested.join("..").join("escape"), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-  assert_eq!(open_path_nofollow(&nested.join("..").join("deep").join("data.bin")).err().unwrap().kind(), io::ErrorKind::InvalidInput);
-  assert_eq!(open_path_nofollow(&nested.join("..")).err().unwrap().kind(), io::ErrorKind::InvalidInput);
-  assert!(open_regular_file_in_dir(&cap_dir, OsStr::new(".."), false).is_err());
-  assert!(open_regular_file_in_dir(&cap_dir, OsStr::new("../data.bin"), false).is_err());
-
-  // 4. Symlinks (leaf and intermediate) and FIFOs rejected without following or blocking on Unix.
-  #[cfg(unix)]
-  {
-    let leaf_sym_file = nested.join("leaf-file.lnk");
-    symlink(&data_path, &leaf_sym_file).unwrap();
-    assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("leaf-file.lnk"), false).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("leaf-file.lnk"), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(open_path_nofollow(&leaf_sym_file).err().unwrap().kind(), io::ErrorKind::InvalidInput);
-
-    let leaf_sym_dir = root.join("sym-dir");
-    symlink(&nested, &leaf_sym_dir).unwrap();
-    assert_eq!(create_dir_all_nofollow(&leaf_sym_dir, true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(open_path_nofollow(&leaf_sym_dir).err().unwrap().kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(open_path_nofollow(Path::new(&format!("{}/", leaf_sym_dir.display()))).err().unwrap().kind(), io::ErrorKind::InvalidInput);
-
-    // Intermediate symlink component rejected.
-    assert_eq!(create_dir_all_nofollow(&leaf_sym_dir.join("next"), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(open_path_nofollow(&leaf_sym_dir.join("data.bin")).err().unwrap().kind(), io::ErrorKind::InvalidInput);
-
-    // FIFO rejected without blocking.
-    let fifo = nested.join("pipe.fifo");
-    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-    assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("pipe.fifo"), false).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("pipe.fifo"), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(open_path_nofollow(&fifo).err().unwrap().kind(), io::ErrorKind::InvalidData);
-    assert!(create_dir_all_nofollow(&fifo, true).is_err());
-  }
-
-  let _ = std::fs::remove_dir_all(&root);
-}
-
 #[cfg(all(feature = "ledger", feature = "pqc"))]
 #[test]
 fn ledger_checkpoint_sign_verify_trust_store_and_tamper() {
@@ -1580,51 +1395,56 @@ fn ledger_checkpoint_sign_verify_trust_store_and_tamper() {
   let wire = cp.to_postcard().unwrap();
   let rt = LedgerCheckpoint::from_postcard(&wire).unwrap();
   assert_eq!(rt, cp);
-  assert!(ledger.verify_checkpoint(&rt, kp.public_key()).is_ok());
+  let pk_policy = VerifyPolicy::with_public_key(kp.public_key());
+  assert!(ledger.verify_checkpoint(&rt, &pk_policy).is_ok());
 
   let mut store = TrustStore::new();
   // Untrusted key rejected before trusting.
-  assert!(matches!(rt.verify_signature_with_trust_store_at(&store, 150), Err(IntegrityError::UntrustedKey(_))));
-  assert!(matches!(ledger.verify_checkpoint_with_trust_store_at(&rt, &store, 150), Err(IntegrityError::UntrustedKey(_))));
+  assert!(matches!(rt.verify(&VerifyPolicy::with_trust_store(&store).at(150)), Err(IntegrityError::UntrustedKey(_))));
+  assert!(matches!(ledger.verify_checkpoint(&rt, &VerifyPolicy::with_trust_store(&store).at(150)), Err(IntegrityError::UntrustedKey(_))));
 
   store.insert_with_window(kp.public_key().clone(), Some(100), Some(200)).unwrap();
   // Boundary and interior timestamps: not-yet-valid, valid [100, 200], expired.
-  assert!(matches!(rt.verify_signature_with_trust_store_at(&store, 99), Err(IntegrityError::NotYetValid { not_before: 100, now: 99, .. })));
-  assert!(matches!(ledger.verify_checkpoint_with_trust_store_at(&rt, &store, 99), Err(IntegrityError::NotYetValid { not_before: 100, now: 99, .. })));
+  assert!(matches!(rt.verify(&VerifyPolicy::with_trust_store(&store).at(99)), Err(IntegrityError::NotYetValid { not_before: 100, now: 99, .. })));
+  assert!(matches!(ledger.verify_checkpoint(&rt, &VerifyPolicy::with_trust_store(&store).at(99)), Err(IntegrityError::NotYetValid { not_before: 100, now: 99, .. })));
   for valid_ts in [100, 150, 200] {
-    assert!(rt.verify_signature_with_trust_store_at(&store, valid_ts).is_ok());
-    assert!(ledger.verify_checkpoint_with_trust_store_at(&rt, &store, valid_ts).is_ok());
+    let pol = VerifyPolicy::with_trust_store(&store).at(valid_ts);
+    assert!(rt.verify(&pol).is_ok());
+    assert!(ledger.verify_checkpoint(&rt, &pol).is_ok());
   }
-  assert!(matches!(rt.verify_signature_with_trust_store_at(&store, 201), Err(IntegrityError::Expired { expires_at: 200, now: 201, .. })));
-  assert!(matches!(ledger.verify_checkpoint_with_trust_store_at(&rt, &store, 201), Err(IntegrityError::Expired { expires_at: 200, now: 201, .. })));
+  assert!(matches!(rt.verify(&VerifyPolicy::with_trust_store(&store).at(201)), Err(IntegrityError::Expired { expires_at: 200, now: 201, .. })));
+  assert!(matches!(ledger.verify_checkpoint(&rt, &VerifyPolicy::with_trust_store(&store).at(201)), Err(IntegrityError::Expired { expires_at: 200, now: 201, .. })));
 
-  // Non-_at trust-store helpers enforce real-clock expiration on native targets and fail closed on wasm32.
+  // Non-_at trust-store policies enforce real-clock expiration on native targets and fail closed on wasm32.
+  let store_pol = VerifyPolicy::with_trust_store(&store);
   #[cfg(not(target_arch = "wasm32"))]
   {
-    assert!(matches!(rt.verify_signature_with_trust_store(&store), Err(IntegrityError::Expired { expires_at: 200, .. })));
-    assert!(matches!(ledger.verify_checkpoint_with_trust_store(&rt, &store), Err(IntegrityError::Expired { expires_at: 200, .. })));
-    assert!(matches!(ledger.verify_extends_checkpoint_with_trust_store(&rt, &store), Err(IntegrityError::Expired { expires_at: 200, .. })));
-    assert!(matches!(ledger.verify_checkpoint_continuity_with_trust_store(&rt, &rt, &store), Err(IntegrityError::Expired { expires_at: 200, .. })));
+    assert!(matches!(rt.verify(&store_pol), Err(IntegrityError::Expired { expires_at: 200, .. })));
+    assert!(matches!(ledger.verify_checkpoint(&rt, &store_pol), Err(IntegrityError::Expired { expires_at: 200, .. })));
+    assert!(matches!(ledger.verify_extends_checkpoint(&rt, &store_pol), Err(IntegrityError::Expired { expires_at: 200, .. })));
+    assert!(matches!(ledger.verify_checkpoint_continuity(&rt, &rt, &store_pol), Err(IntegrityError::Expired { expires_at: 200, .. })));
     let unbounded = TrustStore::new().with_key(kp.public_key().clone());
-    assert!(rt.verify_signature_with_trust_store(&unbounded).is_ok());
-    assert!(ledger.verify_checkpoint_with_trust_store(&rt, &unbounded).is_ok());
+    let unbounded_pol = VerifyPolicy::with_trust_store(&unbounded);
+    assert!(rt.verify(&unbounded_pol).is_ok());
+    assert!(ledger.verify_checkpoint(&rt, &unbounded_pol).is_ok());
   }
   #[cfg(target_arch = "wasm32")]
   {
-    assert!(matches!(rt.verify_signature_with_trust_store(&store), Err(IntegrityError::ClockUnavailable(_))));
-    assert!(matches!(ledger.verify_checkpoint_with_trust_store(&rt, &store), Err(IntegrityError::ClockUnavailable(_))));
-    assert!(matches!(ledger.verify_extends_checkpoint_with_trust_store(&rt, &store), Err(IntegrityError::ClockUnavailable(_))));
-    assert!(matches!(ledger.verify_checkpoint_continuity_with_trust_store(&rt, &rt, &store), Err(IntegrityError::ClockUnavailable(_))));
+    assert!(matches!(rt.verify(&store_pol), Err(IntegrityError::ClockUnavailable(_))));
+    assert!(matches!(ledger.verify_checkpoint(&rt, &store_pol), Err(IntegrityError::ClockUnavailable(_))));
+    assert!(matches!(ledger.verify_extends_checkpoint(&rt, &store_pol), Err(IntegrityError::ClockUnavailable(_))));
+    assert!(matches!(ledger.verify_checkpoint_continuity(&rt, &rt, &store_pol), Err(IntegrityError::ClockUnavailable(_))));
   }
 
   // Revoking key rejects both signature and checkpoint verification.
   store.revoke(kp.public_key().key_id());
-  assert!(matches!(rt.verify_signature_with_trust_store_at(&store, 150), Err(IntegrityError::RevokedKey(_))));
-  assert!(matches!(ledger.verify_checkpoint_with_trust_store_at(&rt, &store, 150), Err(IntegrityError::RevokedKey(_))));
+  let rev_pol = VerifyPolicy::with_trust_store(&store).at(150);
+  assert!(matches!(rt.verify(&rev_pol), Err(IntegrityError::RevokedKey(_))));
+  assert!(matches!(ledger.verify_checkpoint(&rt, &rev_pol), Err(IntegrityError::RevokedKey(_))));
 
   // Appending to ledger invalidates checkpoint count match.
   ledger.append("next", blake3_hash(b"v2")).unwrap();
-  assert!(matches!(ledger.verify_checkpoint(&rt, kp.public_key()), Err(IntegrityError::SequenceMismatch { .. })));
+  assert!(matches!(ledger.verify_checkpoint(&rt, &pk_policy), Err(IntegrityError::SequenceMismatch { .. })));
 
   // Verify fixed-buffer signing_payload matches streaming Blake3Hasher byte-for-byte.
   assert_eq!(cp.origin, cordis_integrity::DEFAULT_LEDGER_ORIGIN);
@@ -1659,36 +1479,43 @@ fn ledger_checkpoint_explicit_origin_prevents_cross_log_replay() {
   let json_rt: LedgerCheckpoint = serde_json::from_str(&serde_json::to_string(&cp_a1).unwrap()).unwrap();
   assert_eq!(json_rt, cp_a1);
 
+  let pk_a = VerifyPolicy::with_public_key(kp.public_key()).with_origin("prod/audit-log-a");
+  let pk_b = VerifyPolicy::with_public_key(kp.public_key()).with_origin("prod/audit-log-b");
+  let ts_a = VerifyPolicy::with_trust_store(&store).with_origin("prod/audit-log-a").at(150);
+  let ts_b = VerifyPolicy::with_trust_store(&store).with_origin("prod/audit-log-b").at(150);
+
   // Valid verification against matching origin succeeds.
-  assert!(rt_a1.verify_signature_for_origin("prod/audit-log-a", kp.public_key()).is_ok());
-  assert!(rt_a1.verify_signature_for_origin_with_trust_store_at("prod/audit-log-a", &store, 150).is_ok());
-  assert!(ledger.verify_checkpoint_for_origin(&rt_a1, "prod/audit-log-a", kp.public_key()).is_ok());
-  assert!(ledger.verify_checkpoint_for_origin_with_trust_store_at(&rt_a1, "prod/audit-log-a", &store, 150).is_ok());
+  assert!(rt_a1.verify(&pk_a).is_ok());
+  assert!(rt_a1.verify(&ts_a).is_ok());
+  assert!(ledger.verify_checkpoint(&rt_a1, &pk_a).is_ok());
+  assert!(ledger.verify_checkpoint(&rt_a1, &ts_a).is_ok());
 
   // Cross-origin replay rejected across all verification entry points (including default origin).
-  assert!(matches!(rt_a1.verify_signature_for_origin("prod/audit-log-b", kp.public_key()), Err(IntegrityError::OriginMismatch { .. })));
-  assert!(matches!(rt_a1.verify_signature_for_origin_with_trust_store_at("prod/audit-log-b", &store, 150), Err(IntegrityError::OriginMismatch { .. })));
-  assert!(matches!(ledger.verify_checkpoint_for_origin(&rt_a1, "prod/audit-log-b", kp.public_key()), Err(IntegrityError::OriginMismatch { .. })));
-  assert!(matches!(ledger.verify_checkpoint_for_origin_with_trust_store_at(&rt_a1, "prod/audit-log-b", &store, 150), Err(IntegrityError::OriginMismatch { .. })));
-  assert!(matches!(ledger.verify_checkpoint(&rt_a1, kp.public_key()), Err(IntegrityError::OriginMismatch { expected, actual }) if expected == DEFAULT_LEDGER_ORIGIN && actual == "prod/audit-log-a"));
+  assert!(matches!(rt_a1.verify(&pk_b), Err(IntegrityError::OriginMismatch { .. })));
+  assert!(matches!(rt_a1.verify(&ts_b), Err(IntegrityError::OriginMismatch { .. })));
+  assert!(matches!(ledger.verify_checkpoint(&rt_a1, &pk_b), Err(IntegrityError::OriginMismatch { .. })));
+  assert!(matches!(ledger.verify_checkpoint(&rt_a1, &ts_b), Err(IntegrityError::OriginMismatch { .. })));
+  assert!(
+    matches!(ledger.verify_checkpoint(&rt_a1, &VerifyPolicy::with_public_key(kp.public_key())), Err(IntegrityError::OriginMismatch { expected, actual }) if expected == DEFAULT_LEDGER_ORIGIN && actual == "prod/audit-log-a")
+  );
 
   // Mutating origin in-memory invalidates the ML-DSA-65 signature (proving cryptographic binding).
   let mut forged_origin = rt_a1.clone();
   forged_origin.origin = "prod/audit-log-b".into();
-  assert!(matches!(forged_origin.verify_signature_for_origin("prod/audit-log-b", kp.public_key()), Err(IntegrityError::VerificationFailed)));
-  assert!(matches!(ledger.verify_checkpoint_for_origin(&forged_origin, "prod/audit-log-b", kp.public_key()), Err(IntegrityError::VerificationFailed)));
+  assert!(matches!(forged_origin.verify(&pk_b), Err(IntegrityError::VerificationFailed)));
+  assert!(matches!(ledger.verify_checkpoint(&forged_origin, &pk_b), Err(IntegrityError::VerificationFailed)));
 
   // Extension and continuity checks enforce matching origin and reject mixed-origin pairs.
   ledger.append("step", blake3_hash(b"v2")).unwrap();
   let cp_a2 = ledger.sign_checkpoint_for_origin_deterministic(kp.secret_key(), "prod/audit-log-a").unwrap();
   let cp_b2 = ledger.sign_checkpoint_for_origin_deterministic(kp.secret_key(), "prod/audit-log-b").unwrap();
-  assert!(ledger.verify_extends_checkpoint_for_origin(&cp_a1, "prod/audit-log-a", kp.public_key()).is_ok());
-  assert!(ledger.verify_extends_checkpoint_for_origin_with_trust_store_at(&cp_a1, "prod/audit-log-a", &store, 150).is_ok());
-  assert!(matches!(ledger.verify_extends_checkpoint_for_origin(&cp_a1, "prod/audit-log-b", kp.public_key()), Err(IntegrityError::OriginMismatch { .. })));
-  assert!(ledger.verify_checkpoint_continuity_for_origin(&cp_a1, &cp_a2, "prod/audit-log-a", kp.public_key()).is_ok());
-  assert!(ledger.verify_checkpoint_continuity_for_origin_with_trust_store_at(&cp_a1, &cp_a2, "prod/audit-log-a", &store, 150).is_ok());
-  assert!(matches!(ledger.verify_checkpoint_continuity_for_origin(&cp_a1, &cp_b2, "prod/audit-log-a", kp.public_key()), Err(IntegrityError::OriginMismatch { .. })));
-  assert!(matches!(ledger.verify_checkpoint_continuity_for_origin_with_trust_store_at(&cp_b1, &cp_a2, "prod/audit-log-a", &store, 150), Err(IntegrityError::OriginMismatch { .. })));
+  assert!(ledger.verify_extends_checkpoint(&cp_a1, &pk_a).is_ok());
+  assert!(ledger.verify_extends_checkpoint(&cp_a1, &ts_a).is_ok());
+  assert!(matches!(ledger.verify_extends_checkpoint(&cp_a1, &pk_b), Err(IntegrityError::OriginMismatch { .. })));
+  assert!(ledger.verify_checkpoint_continuity(&cp_a1, &cp_a2, &pk_a).is_ok());
+  assert!(ledger.verify_checkpoint_continuity(&cp_a1, &cp_a2, &ts_a).is_ok());
+  assert!(matches!(ledger.verify_checkpoint_continuity(&cp_a1, &cp_b2, &pk_a), Err(IntegrityError::OriginMismatch { .. })));
+  assert!(matches!(ledger.verify_checkpoint_continuity(&cp_b1, &cp_a2, &ts_a), Err(IntegrityError::OriginMismatch { .. })));
 
   // Empty and oversized origins rejected fail-closed on sign and postcard decode.
   assert!(matches!(ledger.sign_checkpoint_for_origin_deterministic(kp.secret_key(), ""), Err(IntegrityError::Serialization(_))));
@@ -1718,6 +1545,8 @@ fn ledger_checkpoint_explicit_origin_prevents_cross_log_replay() {
 fn ledger_checkpoint_continuity_verifies_extensions_key_rotation_and_rejects_rollback_truncation_fork() {
   let kp1 = MlDsa65Keypair::from_seed(&[31; 32]);
   let kp2 = MlDsa65Keypair::from_seed(&[32; 32]);
+  let pk1_pol = VerifyPolicy::with_public_key(kp1.public_key());
+  let pk2_pol = VerifyPolicy::with_public_key(kp2.public_key());
 
   let mut ledger = IntegrityLedger::with_max_entries(4);
   let cp0 = ledger.sign_checkpoint_deterministic(kp1.secret_key()).unwrap();
@@ -1726,9 +1555,9 @@ fn ledger_checkpoint_continuity_verifies_extensions_key_rotation_and_rejects_rol
   let cp2 = ledger.sign_checkpoint_deterministic(kp1.secret_key()).unwrap();
 
   // Valid extension from cp0 -> cp2 and zero-growth cp2 -> cp2.
-  assert!(ledger.verify_extends_checkpoint(&cp0, kp1.public_key()).is_ok());
-  assert!(ledger.verify_checkpoint_continuity(&cp0, &cp2, kp1.public_key()).is_ok());
-  assert!(ledger.verify_checkpoint_continuity(&cp2, &cp2, kp1.public_key()).is_ok());
+  assert!(ledger.verify_extends_checkpoint(&cp0, &pk1_pol).is_ok());
+  assert!(ledger.verify_checkpoint_continuity(&cp0, &cp2, &pk1_pol).is_ok());
+  assert!(ledger.verify_checkpoint_continuity(&cp2, &cp2, &pk1_pol).is_ok());
 
   // Append more entries and rotate signing key to kp2 for newer checkpoint.
   ledger.append("e2", blake3_hash(b"2")).unwrap();
@@ -1739,35 +1568,36 @@ fn ledger_checkpoint_continuity_verifies_extensions_key_rotation_and_rejects_rol
   store.insert_with_window(kp1.public_key().clone(), Some(100), Some(200)).unwrap();
   store.insert_with_window(kp2.public_key().clone(), Some(150), Some(300)).unwrap();
 
+  let pol_175 = VerifyPolicy::with_trust_store(&store).at(175);
   // Key rotation + validity windows enforced.
-  assert!(ledger.verify_extends_checkpoint_with_trust_store_at(&cp2, &store, 175).is_ok());
-  assert!(ledger.verify_checkpoint_continuity_with_trust_store_at(&cp2, &cp4, &store, 175).is_ok());
-  assert!(matches!(ledger.verify_checkpoint_continuity_with_trust_store_at(&cp2, &cp4, &store, 120), Err(IntegrityError::NotYetValid { .. })));
-  assert!(matches!(ledger.verify_checkpoint_continuity_with_trust_store_at(&cp2, &cp4, &store, 250), Err(IntegrityError::Expired { .. })));
+  assert!(ledger.verify_extends_checkpoint(&cp2, &pol_175).is_ok());
+  assert!(ledger.verify_checkpoint_continuity(&cp2, &cp4, &pol_175).is_ok());
+  assert!(matches!(ledger.verify_checkpoint_continuity(&cp2, &cp4, &VerifyPolicy::with_trust_store(&store).at(120)), Err(IntegrityError::NotYetValid { .. })));
+  assert!(matches!(ledger.verify_checkpoint_continuity(&cp2, &cp4, &VerifyPolicy::with_trust_store(&store).at(250)), Err(IntegrityError::Expired { .. })));
 
   // Rollback: newer checkpoint has smaller entry_count than earlier.
-  assert!(matches!(ledger.verify_checkpoint_continuity_with_trust_store_at(&cp4, &cp2, &store, 175), Err(IntegrityError::SequenceMismatch { expected: 4, actual: 2, .. })));
+  assert!(matches!(ledger.verify_checkpoint_continuity(&cp4, &cp2, &pol_175), Err(IntegrityError::SequenceMismatch { expected: 4, actual: 2, .. })));
 
   // Tail truncation: ledger shorter than newer checkpoint.
   let mut short_ledger = IntegrityLedger::new();
   short_ledger.append("e0", blake3_hash(b"0")).unwrap();
   short_ledger.append("e1", blake3_hash(b"1")).unwrap();
-  assert!(matches!(short_ledger.verify_checkpoint_continuity_with_trust_store_at(&cp2, &cp4, &store, 175), Err(IntegrityError::SequenceMismatch { expected: 4, actual: 2, .. })));
-  assert!(matches!(short_ledger.verify_extends_checkpoint(&cp4, kp2.public_key()), Err(IntegrityError::SequenceMismatch { expected: 4, actual: 2, .. })));
+  assert!(matches!(short_ledger.verify_checkpoint_continuity(&cp2, &cp4, &pol_175), Err(IntegrityError::SequenceMismatch { expected: 4, actual: 2, .. })));
+  assert!(matches!(short_ledger.verify_extends_checkpoint(&cp4, &pk2_pol), Err(IntegrityError::SequenceMismatch { expected: 4, actual: 2, .. })));
 
   // Front truncation via eviction: cp2 sits right at evicted_count==2 (still valid), then evicting one more breaks continuity.
   ledger.append("e4", blake3_hash(b"4")).unwrap();
   ledger.append("e5", blake3_hash(b"5")).unwrap();
   assert_eq!(ledger.evicted_count(), 2);
   let cp6 = ledger.sign_checkpoint_deterministic(kp2.secret_key()).unwrap();
-  assert!(ledger.verify_checkpoint_continuity_with_trust_store_at(&cp2, &cp6, &store, 175).is_ok());
+  assert!(ledger.verify_checkpoint_continuity(&cp2, &cp6, &pol_175).is_ok());
   // cp0 (count 0 < evicted_count 2) is now truncated.
-  assert!(matches!(ledger.verify_checkpoint_continuity_with_trust_store_at(&cp0, &cp6, &store, 175), Err(IntegrityError::SequenceMismatch { expected: 0, actual: 2, .. })));
+  assert!(matches!(ledger.verify_checkpoint_continuity(&cp0, &cp6, &pol_175), Err(IntegrityError::SequenceMismatch { expected: 0, actual: 2, .. })));
 
   ledger.append("e6", blake3_hash(b"6")).unwrap();
   assert_eq!(ledger.evicted_count(), 3);
   let cp7 = ledger.sign_checkpoint_deterministic(kp2.secret_key()).unwrap();
-  assert!(matches!(ledger.verify_checkpoint_continuity_with_trust_store_at(&cp2, &cp7, &store, 175), Err(IntegrityError::SequenceMismatch { expected: 2, actual: 3, .. })));
+  assert!(matches!(ledger.verify_checkpoint_continuity(&cp2, &cp7, &pol_175), Err(IntegrityError::SequenceMismatch { expected: 2, actual: 3, .. })));
 
   // Fork detection: diverging ledger history at same or greater height.
   let mut forked = IntegrityLedger::new();
@@ -1778,20 +1608,20 @@ fn ledger_checkpoint_continuity_verifies_extensions_key_rotation_and_rejects_rol
   forked.append("e3", blake3_hash(b"3")).unwrap();
   let cp4_fork = forked.sign_checkpoint_deterministic(kp2.secret_key()).unwrap();
 
-  assert!(matches!(forked.verify_extends_checkpoint(&cp2, kp1.public_key()), Err(IntegrityError::DigestMismatch { .. })));
-  assert!(matches!(forked.verify_checkpoint_continuity(&cp2, &cp2_fork, kp1.public_key()), Err(IntegrityError::DigestMismatch { .. })));
-  assert!(matches!(forked.verify_checkpoint_continuity_with_trust_store_at(&cp2, &cp4_fork, &store, 175), Err(IntegrityError::DigestMismatch { .. })));
+  assert!(matches!(forked.verify_extends_checkpoint(&cp2, &pk1_pol), Err(IntegrityError::DigestMismatch { .. })));
+  assert!(matches!(forked.verify_checkpoint_continuity(&cp2, &cp2_fork, &pk1_pol), Err(IntegrityError::DigestMismatch { .. })));
+  assert!(matches!(forked.verify_checkpoint_continuity(&cp2, &cp4_fork, &pol_175), Err(IntegrityError::DigestMismatch { .. })));
 
   // Forged signature on newer checkpoint rejected.
   let mut bad_cp4 = cp4_fork.clone();
   let mut bad_sig = *bad_cp4.signature.as_bytes();
   bad_sig[0] ^= 0xFF;
   bad_cp4.signature = MlDsa65Signature::from_bytes(bad_sig);
-  assert!(matches!(forked.verify_checkpoint_continuity_with_trust_store_at(&cp2_fork, &bad_cp4, &store, 175), Err(IntegrityError::VerificationFailed)));
+  assert!(matches!(forked.verify_checkpoint_continuity(&cp2_fork, &bad_cp4, &pol_175), Err(IntegrityError::VerificationFailed)));
 
   // Revoked signer rejected.
   store.revoke(kp1.public_key().key_id());
-  assert!(matches!(forked.verify_checkpoint_continuity_with_trust_store_at(&cp2_fork, &cp4_fork, &store, 175), Err(IntegrityError::RevokedKey(_))));
+  assert!(matches!(forked.verify_checkpoint_continuity(&cp2_fork, &cp4_fork, &VerifyPolicy::with_trust_store(&store).at(175)), Err(IntegrityError::RevokedKey(_))));
 }
 
 #[cfg(all(feature = "ledger", feature = "pqc"))]
@@ -1820,20 +1650,21 @@ fn ledger_checkpoint_enforces_checkpoint_key_role() {
   let cp_root_2 = ledger.sign_checkpoint_deterministic(root_kp.secret_key()).unwrap();
   let cp_wasm_2 = ledger.sign_checkpoint_deterministic(wasm_kp.secret_key()).unwrap();
 
+  let pol = VerifyPolicy::with_trust_store(&store).at(100);
   // CHECKPOINT key succeeds across all trust-store verifiers.
-  assert!(cp_ok_2.verify_signature_with_trust_store_at(&store, 100).is_ok());
-  assert!(ledger.verify_checkpoint_with_trust_store_at(&cp_ok_2, &store, 100).is_ok());
-  assert!(ledger.verify_extends_checkpoint_with_trust_store_at(&cp_ok_1, &store, 100).is_ok());
-  assert!(ledger.verify_checkpoint_continuity_with_trust_store_at(&cp_ok_1, &cp_ok_2, &store, 100).is_ok());
+  assert!(cp_ok_2.verify(&pol).is_ok());
+  assert!(ledger.verify_checkpoint(&cp_ok_2, &pol).is_ok());
+  assert!(ledger.verify_extends_checkpoint(&cp_ok_1, &pol).is_ok());
+  assert!(ledger.verify_checkpoint_continuity(&cp_ok_1, &cp_ok_2, &pol).is_ok());
 
   // ROOT-only and WASM_PLUGIN-only keys are rejected with UnauthorizedRole across all verifiers.
   for (cp_early, cp_late, id, actual) in [(&cp_root, &cp_root_2, root_id, KeyRoles::ROOT), (&cp_wasm, &cp_wasm_2, wasm_id, KeyRoles::WASM_PLUGIN)] {
     let expected = Err(IntegrityError::UnauthorizedRole { key_id: id, required: KeyRoles::CHECKPOINT, actual });
-    assert_eq!(cp_late.verify_signature_with_trust_store_at(&store, 100), expected);
-    assert_eq!(ledger.verify_checkpoint_with_trust_store_at(cp_late, &store, 100), expected);
-    assert_eq!(ledger.verify_extends_checkpoint_with_trust_store_at(cp_early, &store, 100), expected);
-    assert_eq!(ledger.verify_checkpoint_continuity_with_trust_store_at(cp_early, &cp_ok_2, &store, 100), expected);
-    assert_eq!(ledger.verify_checkpoint_continuity_with_trust_store_at(&cp_ok_1, cp_late, &store, 100), expected);
+    assert_eq!(cp_late.verify(&pol), expected);
+    assert_eq!(ledger.verify_checkpoint(cp_late, &pol), expected);
+    assert_eq!(ledger.verify_extends_checkpoint(cp_early, &pol), expected);
+    assert_eq!(ledger.verify_checkpoint_continuity(cp_early, &cp_ok_2, &pol), expected);
+    assert_eq!(ledger.verify_checkpoint_continuity(&cp_ok_1, cp_late, &pol), expected);
   }
   assert_eq!(store.roles(&cp_id), Some(KeyRoles::CHECKPOINT));
 }
@@ -1959,4 +1790,76 @@ fn trust_store_from_postcard_handles_4096_shared_prefix_revocations_cleanly() {
   unrevoked[..8].copy_from_slice(&shared_prefix);
   unrevoked[8..16].copy_from_slice(&(count as u64).to_le_bytes());
   assert!(!rt.is_revoked(&Blake3Hash::from_bytes(unrevoked)));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn ml_kem_768_round_trip_domain_separated_session_key_and_tamper() {
+  // 1. Deterministic keygen from (d, z) seeds and deterministic encapsulation/decapsulation.
+  let d = [0x42u8; ML_KEM_768_SEED_LEN];
+  let z = [0x24u8; ML_KEM_768_SEED_LEN];
+  let kp_a = MlKem768Keypair::from_seed(&d, &z);
+  let kp_b = MlKem768Keypair::from_seed(&d, &z);
+  assert_eq!(kp_a.public_key(), kp_b.public_key());
+  assert_eq!(kp_a.public_key().as_bytes().len(), ML_KEM_768_PUBLIC_KEY_LEN);
+  let sk_bytes = kp_a.secret_key().try_to_bytes().unwrap();
+  assert_eq!(sk_bytes.len(), ML_KEM_768_SECRET_KEY_LEN);
+  let sk_rt = MlKem768SecretKey::try_from_slice(&sk_bytes[..]).unwrap();
+  assert_eq!(sk_rt.public_key_ref(), kp_a.public_key());
+
+  let (ct, session_enc) = kp_a.public_key().encapsulate_from_seed(&[0x19u8; ML_KEM_768_SEED_LEN]);
+  assert_eq!(ct.as_bytes().len(), ML_KEM_768_CIPHERTEXT_LEN);
+  assert_eq!(session_enc.as_bytes().len(), ML_KEM_768_SESSION_KEY_LEN);
+  let session_dec = kp_a.decapsulate(&ct).unwrap();
+  assert_eq!(session_enc, session_dec);
+  assert_eq!(sk_rt.decapsulate(&ct).unwrap(), session_enc);
+
+  // 2. Keyed BLAKE3 MAC tag verification under derived session key.
+  let tag = session_enc.tag(b"frame-payload");
+  assert!(session_dec.verify_tag(b"frame-payload", &tag));
+  assert!(!session_dec.verify_tag(b"frame-tampered", &tag));
+
+  // 3. Tampered ciphertext yields implicit-rejection session key that differs and fails tag verification.
+  let mut bad_ct_bytes = *ct.as_bytes();
+  bad_ct_bytes[0] ^= 0x01;
+  let bad_ct = MlKem768Ciphertext::from_bytes(bad_ct_bytes);
+  let bad_session = kp_a.decapsulate(&bad_ct).unwrap();
+  assert_ne!(bad_session, session_enc);
+  assert!(!bad_session.verify_tag(b"frame-payload", &tag));
+
+  // 4. Random keygen + encapsulation on non-wasm32 targets.
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let rand_kp = MlKem768Keypair::generate().unwrap();
+    let (rand_ct, rand_enc) = rand_kp.public_key().encapsulate().unwrap();
+    let rand_dec = rand_kp.decapsulate(&rand_ct).unwrap();
+    assert_eq!(rand_enc, rand_dec);
+  }
+
+  // 5. Postcard / slice validation rejects invalid lengths.
+  assert!(MlKem768PublicKey::try_from_slice(&[0u8; 16]).is_err());
+  assert!(MlKem768SecretKey::try_from_slice(&[0u8; 16]).is_err());
+  assert!(MlKem768Ciphertext::try_from_slice(&[0u8; 16]).is_err());
+  let pk_wire = encode_postcard(kp_a.public_key()).unwrap();
+  assert_eq!(decode_postcard::<MlKem768PublicKey>(&pk_wire).unwrap(), *kp_a.public_key());
+  let ct_wire = encode_postcard(&ct).unwrap();
+  assert_eq!(decode_postcard::<MlKem768Ciphertext>(&ct_wire).unwrap(), ct);
+}
+
+#[test]
+fn ascii_integer_formatting_matches_std_display() {
+  use cordis_integrity::ascii::{fmt_i64, fmt_u64, fmt_u128};
+
+  let mut buf_u64 = [0u8; 20];
+  for n in [0u64, 1, 9, 10, 99, 100, 999, 1000, 12_345_678, u64::MAX - 1, u64::MAX] {
+    assert_eq!(fmt_u64(n, &mut buf_u64), n.to_string().as_bytes());
+  }
+  let mut buf_i64 = [0u8; 21];
+  for n in [i64::MIN, i64::MIN + 1, -1_000_000, -100, -10, -1, 0, 1, 10, 100, i64::MAX - 1, i64::MAX] {
+    assert_eq!(fmt_i64(n, &mut buf_i64), n.to_string().as_bytes());
+  }
+  let mut buf_u128 = [0u8; 40];
+  for n in [0u128, 1, 99, 100, u64::MAX as u128, (u64::MAX as u128) + 1, u128::MAX - 1, u128::MAX] {
+    assert_eq!(fmt_u128(n, &mut buf_u128), n.to_string().as_bytes());
+  }
 }

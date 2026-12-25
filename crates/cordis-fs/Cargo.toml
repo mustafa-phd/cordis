@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = ["local", "memory"]
-local = ["dep:cap-std", "cordis-integrity/safe-open", "dep:libc", "dep:notify", "dep:tokio"]
+local = ["dep:cap-std", "dep:libc", "dep:notify", "dep:tokio"]
 memory = []
 
 [dependencies]

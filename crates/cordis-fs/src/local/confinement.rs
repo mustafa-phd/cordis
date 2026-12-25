@@ -1,3 +1,7 @@
+#[cfg(unix)]
+pub use super::safe_open_prim::CapMetadataExt;
+use super::safe_open_prim::{BoundedReadError, open_ambient_dir, open_dir_step, open_leaf_nofollow_in_dir, read_bounded_file_into, split_anchor_comps, walk_dirs_nofollow};
+pub use super::safe_open_prim::{CapDir, SafeOpenOptions};
 use super::{
   io_util::{Op, cap_meta, cap_to_stats, decode_os, denied, err_for, has_trailing_sep, inv, io_err, is_escape_err, join_rel_to_url, not_dir, path_to_url, to_entry, to_entry_owned, to_path},
   ops::{ensure_dir_stats, walk_missing_ancestors},
@@ -12,10 +16,6 @@ use cap_std::{
   fs::{Metadata as CapMetadata, Permissions as CapPermissions},
 };
 use cordis_core::lock::{read, write};
-#[cfg(unix)]
-pub use cordis_integrity::safe_open::CapMetadataExt;
-use cordis_integrity::safe_open::{BoundedReadError, open_ambient_dir, open_dir_step, open_leaf_nofollow_in_dir, read_bounded_file_into, split_anchor_comps, walk_dirs_nofollow};
-pub use cordis_integrity::safe_open::{CapDir, SafeOpenOptions};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{

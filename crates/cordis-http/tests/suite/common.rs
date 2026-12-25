@@ -427,6 +427,7 @@ pub fn ok_text(body: impl Into<Vec<u8>>) -> HttpReply {
   (200, vec![("Content-Type".into(), "text/plain".into())], body.into())
 }
 
+#[cfg(feature = "json")]
 pub fn ok_json<T: serde::Serialize>(val: &T) -> HttpReply {
   (200, vec![("Content-Type".into(), "application/json".into())], serde_json::to_vec(val).unwrap())
 }
