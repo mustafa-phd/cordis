@@ -4192,6 +4192,73 @@ mod middleware_and_security {
   }
 
   #[tokio::test]
+  async fn typed_postcard_and_redirect_into_response_wrappers_and_validation() {
+    use cordis_server::{IntoResponse, POSTCARD_CONTENT_TYPE, Postcard, Redirect, StatusCode, typed_handler};
+
+    #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+    struct WireItem {
+      id: u32,
+      label: String,
+    }
+
+    struct FailingSerialize;
+    impl serde::Serialize for FailingSerialize {
+      fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("postcard serialize boom"))
+      }
+    }
+
+    let (ctx, srv) = start_no_comp().await;
+    srv.handle(&ctx, "GET", "/postcard", |_| async { Postcard(WireItem { id: 42, label: "wire".into() }) }).unwrap();
+    srv.handle(&ctx, "GET", "/postcard-created", |_| async { (StatusCode::CREATED, Postcard(WireItem { id: 7, label: "created".into() })) }).unwrap();
+    srv.get(&ctx, "/postcard-err", typed_handler(|_| async { Postcard(FailingSerialize) }), RouteOptions::new()).unwrap();
+    srv.handle(&ctx, "GET", "/redir-to", |_| async { Redirect::to("/dest") }).unwrap();
+    srv.handle(&ctx, "GET", "/redir-temp", |_| async { Redirect::temporary("/temp") }).unwrap();
+    srv.handle(&ctx, "GET", "/redir-perm", |_| async { Redirect::permanent("/perm") }).unwrap();
+    srv.handle(&ctx, "GET", "/redir-found", |_| async { Redirect::with_status(302, "/found") }).unwrap();
+    srv.handle(&ctx, "GET", "/redir-hdr", |_| async { (crate::common::hdrs(&[("x-redir", "1")]), Redirect::to("/with-hdr")) }).unwrap();
+    srv.handle(&ctx, "GET", "/redir-bad-status", |_| async { Redirect::with_status(200, "/nope") }).unwrap();
+    srv.handle(&ctx, "GET", "/redir-bad-loc", |_| async { Redirect::to("/bad\r\nX-Evil: 1") }).unwrap();
+
+    let pc = send_get(&srv, "/postcard").await;
+    assert_eq!((pc.status(), pc.header("content-type").as_deref()), (200, Some(POSTCARD_CONTENT_TYPE)));
+    assert_eq!(cordis_integrity::codec::decode_postcard::<WireItem>(pc.body()).unwrap(), WireItem { id: 42, label: "wire".into() });
+
+    let pc_created = send_get(&srv, "/postcard-created").await;
+    assert_eq!((pc_created.status(), pc_created.header("content-type").as_deref()), (201, Some(POSTCARD_CONTENT_TYPE)));
+    assert_eq!(cordis_integrity::codec::decode_postcard::<WireItem>(pc_created.body()).unwrap(), WireItem { id: 7, label: "created".into() });
+
+    let pc_err = send_get(&srv, "/postcard-err").await;
+    assert_eq!(pc_err.status(), 500);
+    assert!(Postcard(FailingSerialize).to_response_data().is_err());
+
+    for (path, status, loc) in [("/redir-to", 303, "/dest"), ("/redir-temp", 307, "/temp"), ("/redir-perm", 308, "/perm"), ("/redir-found", 302, "/found")] {
+      let r = send_get(&srv, path).await;
+      assert_eq!((r.status(), r.header("location").as_deref(), r.body().is_empty()), (status, Some(loc), true), "{path}");
+    }
+
+    let rh = send_get(&srv, "/redir-hdr").await;
+    assert_eq!((rh.status(), rh.header("location").as_deref(), rh.header("x-redir").as_deref(), rh.body().is_empty()), (303, Some("/with-hdr"), Some("1"), true));
+
+    assert_eq!(send_get(&srv, "/redir-bad-status").await.status(), 500);
+    assert_eq!(send_get(&srv, "/redir-bad-loc").await.status(), 500);
+
+    for bad in [
+      Redirect::with_status(200, "/ok"),
+      Redirect::with_status(299, "/low"),
+      Redirect::with_status(400, "/high"),
+      Redirect::to(""),
+      Redirect::to("/bad\nloc"),
+      Redirect::to("/bad\0loc"),
+      Redirect::to("/bad\x7floc"),
+    ] {
+      assert!(bad.to_response_data().is_err());
+    }
+
+    dispose(&ctx).await;
+  }
+
+  #[tokio::test]
   async fn typed_handler_unit_and_unit_tuples_finalize_empty_without_404_fallback() {
     use cordis_server::{HttpError, IntoResponse, Response, StatusCode, typed_handler};
 

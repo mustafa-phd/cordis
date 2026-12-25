@@ -210,6 +210,93 @@ async fn sse_retry_comment_keepalive_and_cr_injection() {
   dispose(&ctx).await;
 }
 
+#[tokio::test]
+async fn sse_wrapper_and_json_data_over_typed_handlers() {
+  use cordis_server::{RouteOptions, Sse, typed_handler};
+
+  #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+  struct Tick {
+    seq: u32,
+    msg: String,
+  }
+
+  struct FailingSerialize;
+  impl serde::Serialize for FailingSerialize {
+    fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+      Err(serde::ser::Error::custom("sse json boom"))
+    }
+  }
+
+  // SseEvent::json_data with borrowed and owned payloads plus serialization failure.
+  let borrowed = Tick { seq: 1, msg: "hello".into() };
+  let b_frame = SseEvent::new().event("tick").unwrap().json_data(&borrowed).unwrap().into_bytes();
+  assert_eq!(&b_frame[..], b"event: tick\ndata: {\"seq\":1,\"msg\":\"hello\"}\n\n");
+  let o_frame = SseEvent::new().json_data(Tick { seq: 2, msg: "owned".into() }).unwrap().into_bytes();
+  assert_eq!(&o_frame[..], b"data: {\"seq\":2,\"msg\":\"owned\"}\n\n");
+  assert!(SseEvent::new().json_data(FailingSerialize).is_err());
+
+  let (ctx, server) = start_no_comp().await;
+  server
+    .handle(&ctx, "GET", "/typed-sse", |_| async {
+      let ev1 = SseEvent::new().event("tick")?.id("1")?.json_data(Tick { seq: 1, msg: "alpha".into() })?;
+      let ev2 = SseEvent::new().event("tick")?.id("2")?.json_data(Tick { seq: 2, msg: "beta".into() })?;
+      Ok::<_, ServerError>(Sse::new(stream::iter([Ok::<_, ServerError>(ev1), Ok(ev2)])))
+    })
+    .unwrap();
+
+  let send_second = Arc::new(Notify::new());
+  let send_second_h = Arc::clone(&send_second);
+  server
+    .get(
+      &ctx,
+      "/typed-sse-ka",
+      typed_handler(move |_| {
+        let gate = Arc::clone(&send_second_h);
+        async move {
+          let (tx, mut rx) = mpsc::channel::<Result<SseEvent, ServerError>>(4);
+          tokio::spawn(async move {
+            let _ = tx.send(SseEvent::new().json_data(Tick { seq: 10, msg: "first".into() })).await;
+            gate.notified().await;
+            let _ = tx.send(SseEvent::new().json_data(Tick { seq: 11, msg: "second".into() })).await;
+          });
+          let ka = SseKeepAlive::new().interval(Duration::from_millis(25)).text("hb")?;
+          Ok::<_, ServerError>(Sse::new(stream::poll_fn(move |cx| rx.poll_recv(cx))).keep_alive(ka))
+        }
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  let resp = send_get(&server, "/typed-sse").await;
+  assert_eq!((resp.status(), resp.header("content-type").as_deref(), resp.header("cache-control").as_deref()), (200, Some("text/event-stream"), Some("no-cache")));
+  assert_eq!(resp.text(), "event: tick\nid: 1\ndata: {\"seq\":1,\"msg\":\"alpha\"}\n\nevent: tick\nid: 2\ndata: {\"seq\":2,\"msg\":\"beta\"}\n\n");
+
+  let mut stream = open_raw_get(&server, "/typed-sse-ka").await;
+  let (mut raw, mut buf, mut released) = (Vec::new(), [0u8; 1024], false);
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while let Ok(n) = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await {
+      if n == 0 {
+        break;
+      }
+      raw.extend_from_slice(&buf[..n]);
+      let s = String::from_utf8_lossy(&raw);
+      if !released && s.contains("data: {\"seq\":10,\"msg\":\"first\"}\n\n") && s.contains(":hb\n\n") {
+        released = true;
+        send_second.notify_one();
+      }
+    }
+  })
+  .await
+  .expect("typed SSE keep-alive stream timed out");
+  let ka_text = String::from_utf8_lossy(&raw);
+  assert!(
+    ka_text.contains("HTTP/1.1 200") && ka_text.contains("data: {\"seq\":10,\"msg\":\"first\"}\n\n") && ka_text.contains(":hb\n\n") && ka_text.contains("data: {\"seq\":11,\"msg\":\"second\"}\n\n"),
+    "unexpected typed SSE keep-alive output: {ka_text}"
+  );
+
+  dispose(&ctx).await;
+}
+
 #[cfg(feature = "compression")]
 #[tokio::test]
 async fn buffered_and_streaming_compression_single_worker_roundtrip_and_responsiveness() {
@@ -1227,6 +1314,228 @@ mod ssr {
 
     let FinalizedBody::Stream { stream, .. } = inject_raw(&server, "GET", "/fallback-err", &[]).await.body else { panic!("expected stream") };
     assert!(String::from_utf8(collect_stream(stream.into_inner().unwrap()).await).unwrap().contains("temporarily unavailable"));
+    dispose(&ctx).await;
+  }
+
+  #[tokio::test]
+  async fn prepared_stream_blocking_metadata_link_headers_streaming_suspense_and_strict_errors() {
+    use std::time::Duration;
+
+    use crate::common::open_raw_get;
+    use cordis_server::{RouteOptions, ServerError, typed_handler};
+    use cordis_ssr::{Html, blocking, fragment, prepare_stream_with_options, try_blocking};
+    use tokio::sync::Notify;
+
+    let (ctx, server) = start_no_comp().await;
+    let suspense_gate = Arc::new(Notify::new());
+    let late_write_succeeded = Arc::new(AtomicBool::new(true));
+
+    // 1. set_html_stream_prepared: Html::Blocking commits status, custom headers, synthesized Link headers,
+    //    per-request CSP nonce, seals ResponseMeta, and streams non-blocking Html::Suspense incrementally.
+    let gate_h = Arc::clone(&suspense_gate);
+    let late_h = Arc::clone(&late_write_succeeded);
+    server
+      .get_async(&ctx, "/prepared-blocking", move |_, res| {
+        let gate = Arc::clone(&gate_h);
+        let late = Arc::clone(&late_h);
+        async move {
+          let meta = ResponseMeta::new();
+          let blocking_meta = meta.clone();
+          let late_meta = meta.clone();
+          let page = document(
+            "en",
+            h("head").child(h("title").text("Prepared")).child(h("link").attr("rel", "stylesheet").attr("href", "/static/base.css")),
+            h("body")
+              .child(blocking(async move {
+                assert!(blocking_meta.set_status(201));
+                assert!(blocking_meta.insert_header("x-critical", "resolved"));
+                assert!(blocking_meta.append_header("set-cookie", "a=1; Path=/"));
+                assert!(blocking_meta.append_header("set-cookie", "b=2; HttpOnly"));
+                fragment([
+                  Html::Head(vec![
+                    h("link").attr("rel", "stylesheet").attr("href", "/static/product.css"),
+                    h("link").attr("rel", "modulepreload").attr("href", "/static/product.js"),
+                    h("link").attr("rel", "preload").attr("href", "/static/font.woff2").attr("as", "font").attr("crossorigin", "anonymous"),
+                  ]),
+                  h("main").text("critical-product-data"),
+                ])
+              }))
+              .child(suspense(h("p").text("loading-reviews"), async move {
+                gate.notified().await;
+                late.store(late_meta.set_status(418) || late_meta.insert_header("x-late", "bad"), Ordering::SeqCst);
+                h("section").text("streamed-reviews")
+              })),
+          );
+          let opts = RenderOptions::new().with_response_meta(meta.clone());
+          res.set_html_stream_prepared(page, opts).await?;
+          assert!(meta.is_sealed());
+          Ok(())
+        }
+      })
+      .unwrap();
+
+    // 2. emit_link_headers = false suppresses Link preload headers while still rotating per-request CSP nonces.
+    server
+      .get_async(&ctx, "/prepared-no-links", |_, res| async move {
+        let page = document(
+          "en",
+          h("head").child(h("title").text("NoLinks")).child(h("link").attr("rel", "stylesheet").attr("href", "/static/only.css")),
+          h("body").child(suspense(h("p").text("loading"), async { h("p").text("done") })),
+        );
+        res.set_html_stream_prepared(page, RenderOptions::new().with_emit_link_headers(false)).await?;
+        Ok(())
+      })
+      .unwrap();
+
+    // 3. Html::Blocking redirect commits 302 + Location before streaming.
+    server
+      .get_async(&ctx, "/prepared-redirect", |_, res| async move {
+        let meta = ResponseMeta::new();
+        let blocking_meta = meta.clone();
+        let page = document(
+          "en",
+          h("head").child(h("title").text("Auth")),
+          h("body").child(blocking(async move {
+            assert!(blocking_meta.redirect(302, "/login"));
+            h("p").text("Redirecting")
+          })),
+        );
+        res.set_html_stream_prepared(page, RenderOptions::new().with_response_meta(meta)).await?;
+        Ok(())
+      })
+      .unwrap();
+
+    // 4. ErrorMode::Strict failure inside Html::Blocking aborts BEFORE HTTP 200 commits.
+    server
+      .get_async(&ctx, "/prepared-strict-err", |_, res| async move {
+        let page = document("en", h("head").child(h("title").text("Strict")), h("body").child(try_blocking(async { Err::<Html, SsrError>(SsrError::Deferred("critical-loader-failed".into())) })));
+        res.set_html_stream_prepared(page, RenderOptions::new().with_error_mode(ErrorMode::Strict)).await?;
+        Ok(())
+      })
+      .unwrap();
+
+    // 5. Direct Response::set_prepared_stream.
+    server
+      .get_async(&ctx, "/set-prepared", |_, res| async move {
+        let meta = ResponseMeta::new();
+        let blocking_meta = meta.clone();
+        let page = document(
+          "en",
+          h("head").child(h("title").text("Direct")).child(h("link").attr("rel", "stylesheet").attr("href", "/static/direct.css")),
+          h("body").child(blocking(async move {
+            assert!(blocking_meta.set_status(202));
+            assert!(blocking_meta.insert_header("x-direct", "ok"));
+            h("p").text("direct-prepared-body")
+          })),
+        );
+        let prepared =
+          prepare_stream_with_options(page, RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_response_meta(meta)).await.map_err(|e| ServerError::internal(e.to_string()))?;
+        res.set_prepared_stream(prepared);
+        Ok(())
+      })
+      .unwrap();
+
+    // 6. IntoResponse for cordis_ssr::PreparedStream via typed_handler.
+    server
+      .get(
+        &ctx,
+        "/into-response-prepared",
+        typed_handler(|_| async {
+          let meta = ResponseMeta::new();
+          let blocking_meta = meta.clone();
+          let page = document(
+            "en",
+            h("head").child(h("title").text("Typed")).child(h("link").attr("rel", "modulepreload").attr("href", "/static/app.js")),
+            h("body")
+              .child(blocking(async move {
+                assert!(blocking_meta.set_status(201));
+                assert!(blocking_meta.insert_header("x-typed-ssr", "yes"));
+                h("main").text("typed-blocking-ok")
+              }))
+              .child(suspense(h("p").text("wait"), async { h("span").text("typed-suspense-ok") })),
+          );
+          let opts = RenderOptions::new().with_nonce("typed-prepared-nonce").with_response_meta(meta);
+          prepare_stream_with_options(page, opts).await.map_err(|e| ServerError::internal(e.to_string()))
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+
+    // Verify #1 incrementally over raw HTTP so we prove the shell + headers commit BEFORE suspense resolves.
+    let mut raw_stream = open_raw_get(&server, "/prepared-blocking").await;
+    let (mut raw, mut buf, mut released) = (Vec::new(), [0u8; 2048], false);
+    tokio::time::timeout(Duration::from_secs(5), async {
+      while let Ok(n) = tokio::io::AsyncReadExt::read(&mut raw_stream, &mut buf).await {
+        if n == 0 {
+          break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+        let so_far = String::from_utf8_lossy(&raw);
+        if !released && so_far.contains("critical-product-data") && so_far.contains("loading-reviews") {
+          assert!(!so_far.contains("streamed-reviews"), "suspense resolved before gate opened");
+          released = true;
+          suspense_gate.notify_one();
+        }
+      }
+    })
+    .await
+    .expect("prepared streaming response timed out");
+    assert!(released, "initial shell must flush before suspense gate opens");
+    let raw_text = String::from_utf8_lossy(&raw);
+    let (head_str, body_str) = raw_text.split_once("\r\n\r\n").expect("valid HTTP response");
+    assert!(head_str.starts_with("HTTP/1.1 201 "), "expected 201 status: {head_str}");
+    let head_lower = head_str.to_ascii_lowercase();
+    assert!(head_lower.contains("x-critical: resolved"));
+    assert!(head_lower.contains("content-type: text/html; charset=utf-8"));
+    assert!(head_lower.contains("x-content-type-options: nosniff"));
+    assert!(head_lower.contains("cache-control: no-store"));
+    assert!(head_str.contains("a=1; Path=/") && head_str.contains("b=2; HttpOnly"));
+    for expected_link in [
+      "</static/base.css>; rel=preload; as=style", "</static/product.css>; rel=preload; as=style", "</static/product.js>; rel=modulepreload",
+      "</static/font.woff2>; rel=preload; as=font; crossorigin=anonymous",
+    ] {
+      assert!(head_str.contains(expected_link), "missing Link preload header {expected_link} in:\n{head_str}");
+    }
+    let csp_line = head_str.lines().find(|l| l.to_ascii_lowercase().starts_with("content-security-policy:")).expect("CSP header present");
+    let nonce = csp_line.split_once(':').unwrap().1.trim().strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix('\'')).expect("CSP nonce directive");
+    assert_eq!(nonce.len(), 22);
+    assert!(body_str.contains(&format!("<script nonce=\"{nonce}\">")));
+    assert!(body_str.contains("critical-product-data") && body_str.contains("streamed-reviews"));
+    assert!(!late_write_succeeded.load(Ordering::SeqCst), "late ResponseMeta writes inside suspense must be rejected");
+
+    // Verify #2: no Link headers when disabled, and per-request CSP nonce rotates.
+    let nl1 = send_get(&server, "/prepared-no-links").await;
+    let nl2 = send_get(&server, "/prepared-no-links").await;
+    assert!(nl1.header("link").is_none() && nl2.header("link").is_none());
+    assert_ne!(assert_csp_nonce(&nl1), assert_csp_nonce(&nl2));
+
+    // Verify #3: blocking redirect.
+    let redir = send_get(&server, "/prepared-redirect").await;
+    assert_eq!((redir.status(), redir.header("location").as_deref()), (302, Some("/login")));
+    assert!(redir.text().contains("Redirecting"));
+
+    // Verify #4: strict blocking error returns HTTP 500 (before HTTP 200 commits).
+    let strict_err = send_get(&server, "/prepared-strict-err").await;
+    assert_eq!(strict_err.status(), 500);
+    assert!(!strict_err.text().contains("<!doctype html>"));
+
+    // Verify #5: set_prepared_stream.
+    let direct = send_get(&server, "/set-prepared").await;
+    assert_eq!(
+      (direct.status(), direct.header("x-direct").as_deref(), direct.header("link").as_deref(), direct.header("content-security-policy")),
+      (202, Some("ok"), Some("</static/direct.css>; rel=preload; as=style"), None)
+    );
+    assert!(direct.text().contains("direct-prepared-body"));
+
+    // Verify #6: IntoResponse for PreparedStream.
+    let typed = send_get(&server, "/into-response-prepared").await;
+    assert_eq!(
+      (typed.status(), typed.header("x-typed-ssr").as_deref(), typed.header("link").as_deref(), typed.header("content-security-policy").as_deref()),
+      (201, Some("yes"), Some("</static/app.js>; rel=modulepreload"), Some("script-src 'nonce-typed-prepared-nonce'"))
+    );
+    let typed_html = typed.text();
+    assert!(typed_html.contains("typed-blocking-ok") && typed_html.contains("typed-suspense-ok") && typed_html.contains("<script nonce=\"typed-prepared-nonce\">"));
+
     dispose(&ctx).await;
   }
 }

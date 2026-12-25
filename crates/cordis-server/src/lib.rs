@@ -66,6 +66,8 @@ pub(crate) fn fmt_stack<const N: usize>(val: impl std::fmt::Display, buf: &mut [
 pub use events::*;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub use http::compression;
+#[cfg(not(target_arch = "wasm32"))]
+pub use http::sse::Sse;
 pub use http::{accept, cookie, sse};
 #[cfg(feature = "acl")]
 pub use middleware::acl;
@@ -81,7 +83,7 @@ pub use middleware::static_files;
 pub use ntex::http::StatusCode;
 pub use protocol::*;
 pub use request::{Request, RouteParams, RoutePath};
-pub use response::{FinalizedBody, Html, HttpResponseData, IntoResponse, Json, Response, Text};
+pub use response::{FinalizedBody, Html, HttpResponseData, IntoResponse, Json, Postcard, Redirect, Response, Text};
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{FallbackHandle, HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server, ServerHookHandle, async_handler, async_middleware, typed_handler};
 pub use wasm::{WasmHttpHandler, WasmPluginHandler};
