@@ -121,13 +121,26 @@ fn intersect_windows(id: &Blake3Hash, a: (Option<u64>, Option<u64>), b: (Option<
   Ok((not_before, expires_at))
 }
 
+fn validate_roles(id: &Blake3Hash, roles: KeyRoles) -> Result<(), IntegrityError> {
+  if roles.is_empty() {
+    return Err(IntegrityError::InvalidKey(format!("ML-DSA-65 key {id} must have at least one non-empty KeyRoles bit")));
+  }
+  Ok(())
+}
+
 fn upsert_entry(keys: &mut HashMap<Blake3Hash, TrustStoreEntry>, id: Blake3Hash, entry: TrustStoreEntry, max_keys: Option<usize>) -> Result<(), IntegrityError> {
+  validate_roles(&id, entry.roles)?;
   let cur_len = keys.len();
   match keys.entry(id) {
     Entry::Occupied(mut occ) => {
       let existing = occ.get_mut();
-      (existing.not_before, existing.expires_at) = intersect_windows(&id, (existing.not_before, existing.expires_at), (entry.not_before, entry.expires_at))?;
-      existing.roles &= entry.roles;
+      let next_window = intersect_windows(&id, (existing.not_before, existing.expires_at), (entry.not_before, entry.expires_at))?;
+      let next_roles = existing.roles & entry.roles;
+      if next_roles.is_empty() {
+        return Err(IntegrityError::InvalidKey(format!("disjoint roles for ML-DSA-65 key {id}: {} & {} yields NONE", existing.roles, entry.roles)));
+      }
+      (existing.not_before, existing.expires_at) = next_window;
+      existing.roles = next_roles;
     }
     Entry::Vacant(vac) => {
       if let Some(limit) = max_keys
@@ -272,7 +285,7 @@ impl TrustStore {
   #[inline]
   pub fn resolve_key_for_role_at(&self, id: &Blake3Hash, required: KeyRoles, now_unix_secs: u64) -> Result<&MlDsa65PublicKey, IntegrityError> {
     let entry = self.resolve_entry_at(id, now_unix_secs)?;
-    if !entry.roles.contains(required) {
+    if required.is_empty() || !entry.roles.contains(required) {
       return Err(IntegrityError::UnauthorizedRole { key_id: *id, required, actual: entry.roles });
     }
     Ok(&entry.key)
@@ -358,6 +371,7 @@ impl TrustStore {
     if self.revoked.contains(&id) {
       return Err(IntegrityError::InvalidKey(format!("cannot insert revoked ML-DSA-65 key {id}")));
     }
+    validate_roles(&id, roles)?;
     validate_window(&id, not_before, expires_at)?;
     upsert_entry(&mut self.keys, id, TrustStoreEntry { key: pk, not_before, expires_at, roles }, Some(Self::DEFAULT_MAX_TRUST_STORE_KEYS))?;
     Ok(id)
@@ -379,7 +393,11 @@ impl TrustStore {
       }
       if let Some(existing) = self.keys.get(id) {
         intersect_windows(id, (existing.not_before, existing.expires_at), (entry.not_before, entry.expires_at))?;
+        if (existing.roles & entry.roles).is_empty() {
+          return Err(IntegrityError::InvalidKey(format!("disjoint roles for ML-DSA-65 key {id}: {} & {} yields NONE", existing.roles, entry.roles)));
+        }
       } else {
+        validate_roles(id, entry.roles)?;
         new_keys += 1;
       }
     }
@@ -425,7 +443,13 @@ impl TrustStore {
     for (idx, key) in wire_keys.into_iter().enumerate() {
       let (not_before, expires_at) = windows.as_ref().map_or((None, None), |w| w[idx]);
       let key_roles = match roles.as_ref() {
-        Some(r) => KeyRoles::from_bits(r[idx]).ok_or_else(|| IntegrityError::Serialization(format!("invalid trust store key roles bitmask 0x{:02x}", r[idx])))?,
+        Some(r) => {
+          let parsed = KeyRoles::from_bits(r[idx]).ok_or_else(|| IntegrityError::Serialization(format!("invalid trust store key roles bitmask 0x{:02x}", r[idx])))?;
+          if parsed.is_empty() {
+            return Err(IntegrityError::Serialization(format!("empty trust store key roles bitmask 0x{:02x}", r[idx])));
+          }
+          parsed
+        }
         None => KeyRoles::OPERATIONAL,
       };
       let id = key.key_id();

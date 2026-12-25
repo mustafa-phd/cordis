@@ -340,6 +340,17 @@ pub struct BootOptions<'a> {
   pub preloaded_env: Option<&'a CliEnvResult>,
   pub extra_trust_keys: &'a [MlDsa65PublicKey],
 }
+pub fn build_runtime_trust_store(trust_keys: &[String], extra_keys: &[MlDsa65PublicKey], primary_base: Option<&Path>, fallback_base: Option<&Path>) -> Result<Option<TrustStore>, String> {
+  (!trust_keys.is_empty() || !extra_keys.is_empty())
+    .then(|| {
+      let mut store = if trust_keys.is_empty() { TrustStore::new() } else { load_trust_store_from_paths_with_fallback(trust_keys, primary_base, fallback_base)? };
+      for pk in extra_keys {
+        store.insert_with_roles(pk.clone(), cordis_integrity::KeyRoles::WASM_PLUGIN).map_err(|e| e.to_string())?;
+      }
+      Ok(store)
+    })
+    .transpose()
+}
 /// Read-only handle to a runtime's live reloaded environment map.
 #[derive(Clone)]
 pub struct LiveEnvReader(LiveEnvMap);
@@ -441,14 +452,7 @@ impl NativeRuntime {
       let (trust_keys_b, extra_keys_b, base_dir_b, cfg_dir_b, wasm_plugins_b, tree_b) =
         (config.trust_keys.clone(), opts.extra_trust_keys.to_vec(), base_dir.clone(), cfg_dir.clone(), config.wasm_plugins.clone(), preloaded.effective_tree.clone());
       tokio::task::spawn_blocking(move || -> Result<_, StartupError> {
-        let trust_store = (!trust_keys_b.is_empty() || !extra_keys_b.is_empty())
-          .then(|| {
-            let mut store =
-              if trust_keys_b.is_empty() { TrustStore::new() } else { load_trust_store_from_paths_with_fallback(&trust_keys_b, Some(&base_dir_b), Some(&cfg_dir_b)).map_err(StartupError::boot)? };
-            extra_keys_b.into_iter().try_for_each(|pk| store.insert(pk).map(|_| ()).map_err(StartupError::boot))?;
-            Ok(store)
-          })
-          .transpose()?;
+        let trust_store = build_runtime_trust_store(&trust_keys_b, &extra_keys_b, Some(&base_dir_b), Some(&cfg_dir_b)).map_err(StartupError::boot)?;
         let verified_sidecars = crate::wasm_host::collect_verified_sidecars(&wasm_plugins_b, &cfg_dir_b, &tree_b, trust_store.as_ref(), MAX_WASM_FILE_BYTES);
         Ok((trust_store, verified_sidecars))
       })

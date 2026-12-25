@@ -49,22 +49,17 @@ impl<B> SignedEnvelope<B> {
     }
     self.verify_resolved(pk, payload_digest, ctx)
   }
-  /// Verifies the envelope against `store` at current UNIX time, enforcing key validity windows.
+  /// Verifies the envelope against `store` for `required_role` at current UNIX time, enforcing
+  /// key validity windows and role authorization.
   ///
   /// Fails closed with [`IntegrityError::ClockUnavailable`] on `wasm32` or if the system clock
   /// precedes `UNIX_EPOCH`; callers in those environments must use
-  /// [`Self::verify_with_trust_store_at`].
-  pub fn verify_with_trust_store(
-    &self, expected_version: u16, store: &TrustStore, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8], label: &str,
+  /// [`Self::verify_with_trust_store_for_role_at`].
+  #[allow(clippy::too_many_arguments)]
+  pub fn verify_with_trust_store_for_role(
+    &self, expected_version: u16, store: &TrustStore, required_role: KeyRoles, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8], label: &str,
   ) -> Result<Blake3Hash, IntegrityError> {
-    self.verify_with_trust_store_at(expected_version, store, current_unix_secs("verify_with_trust_store_at")?, payload_digest, ctx, label)
-  }
-  pub fn verify_with_trust_store_at(
-    &self, expected_version: u16, store: &TrustStore, now_unix_secs: u64, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8], label: &str,
-  ) -> Result<Blake3Hash, IntegrityError> {
-    check_version(self.version, expected_version, label)?;
-    self.verify_resolved(store.resolve_key_at(&self.key_id, now_unix_secs)?, payload_digest, ctx)?;
-    Ok(self.key_id)
+    self.verify_with_trust_store_for_role_at(expected_version, store, required_role, current_unix_secs("verify_with_trust_store_for_role_at")?, payload_digest, ctx, label)
   }
   #[allow(clippy::too_many_arguments)]
   pub fn verify_with_trust_store_for_role_at(

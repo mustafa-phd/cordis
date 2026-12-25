@@ -193,7 +193,7 @@ fn wasm_envelope_enforces_wasm_plugin_key_role() {
   store.insert(op_kp.public_key().clone()).unwrap(); // OPERATIONAL includes WASM_PLUGIN
   store.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
   store.insert_with_roles(cp_kp.public_key().clone(), KeyRoles::CHECKPOINT).unwrap();
-  store.insert_with_roles(none_kp.public_key().clone(), KeyRoles::NONE).unwrap();
+  assert!(matches!(store.insert_with_roles(none_kp.public_key().clone(), KeyRoles::NONE), Err(cordis_integrity::IntegrityError::InvalidKey(_))));
 
   let sign_for = |kp: &MlDsa65Keypair| {
     let body =
@@ -208,8 +208,8 @@ fn wasm_envelope_enforces_wasm_plugin_key_role() {
     assert_eq!(verified.signer_key_id, Some(kp.public_key().key_id()));
   }
 
-  // ROOT-only, CHECKPOINT-only, and NONE keys are rejected with UnauthorizedKeyRole.
-  for (kp, expected_actual) in [(&root_kp, KeyRoles::ROOT), (&cp_kp, KeyRoles::CHECKPOINT), (&none_kp, KeyRoles::NONE)] {
+  // ROOT-only and CHECKPOINT-only keys are rejected with UnauthorizedKeyRole.
+  for (kp, expected_actual) in [(&root_kp, KeyRoles::ROOT), (&cp_kp, KeyRoles::CHECKPOINT)] {
     let env = sign_for(kp);
     let err = verify_wasm_envelope_with_digest_at(&store, digest, &env, Some("role-plugin"), None, 1_000).unwrap_err();
     assert!(matches!(

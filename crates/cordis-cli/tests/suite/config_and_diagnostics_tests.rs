@@ -675,7 +675,8 @@ fn secret_key_permissions_and_symlink_output_are_hardened() {
   let sk = dir.path().join("test.ml-dsa-65.sk");
   let pk = dir.path().join("test.ml-dsa-65.pk");
 
-  run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into_owned(), out_public: pk.to_string_lossy().into_owned(), force: false }).expect("keygen should succeed");
+  run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into_owned(), out_public: pk.to_string_lossy().into_owned(), role: Default::default(), out_trust_store: None, force: false })
+    .expect("keygen should succeed");
 
   // 0o600 secret key passes permission validation.
   assert!(validate_secret_key_permissions(&sk).is_ok());
@@ -708,8 +709,14 @@ fn secret_key_permissions_and_symlink_output_are_hardened() {
     std::fs::write(&target, "untouched").unwrap();
     let link = dir.path().join("symlink.sk");
     std::os::unix::fs::symlink(&target, &link).unwrap();
-    let err = run_keygen(&KeygenOptions { out_secret: link.to_string_lossy().into_owned(), out_public: dir.path().join("symlink.pk").to_string_lossy().into_owned(), force: true })
-      .expect_err("symlink secret key output must be rejected");
+    let err = run_keygen(&KeygenOptions {
+      out_secret: link.to_string_lossy().into_owned(),
+      out_public: dir.path().join("symlink.pk").to_string_lossy().into_owned(),
+      role: Default::default(),
+      out_trust_store: None,
+      force: true,
+    })
+    .expect_err("symlink secret key output must be rejected");
     assert!(err.contains("symlink"), "unexpected error: {err}");
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
   }
@@ -2504,7 +2511,9 @@ crate::common::mt_test!(native_runtime_persists_unified_ledger_verify_tampering_
   assert!(u.entry_count == decoded.total_count() && u.head_hash == decoded.head() && u.signature_path.is_none() && u.signer_key_id.is_none() && u.to_string().contains("Verified integrity ledger"));
 
   let (sk_path, pk_path) = (dir.path().join("audit.sk"), dir.path().join("audit.pk"));
-  let kg = run_keygen(&KeygenOptions { out_secret: sk_path.to_string_lossy().into_owned(), out_public: pk_path.to_string_lossy().into_owned(), force: true }).unwrap();
+  let kg =
+    run_keygen(&KeygenOptions { out_secret: sk_path.to_string_lossy().into_owned(), out_public: pk_path.to_string_lossy().into_owned(), role: Default::default(), out_trust_store: None, force: true })
+      .unwrap();
   assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: None, trust_keys: vec![pk_path.to_string_lossy().into_owned()] }).unwrap_err().contains("read checkpoint"));
 
   let signed = run_sign_ledger(&SignLedgerOptions { ledger_path: ls.clone(), secret_key_path: sk_path.to_string_lossy().into_owned(), out_path: None }).unwrap();
@@ -2522,7 +2531,8 @@ crate::common::mt_test!(native_runtime_persists_unified_ledger_verify_tampering_
   assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: Some(sig_s.clone()), trust_keys: Vec::new() }).unwrap_err().contains("--trust-key"));
 
   let (other_sk, other_pk) = (dir.path().join("other.sk"), dir.path().join("other.pk"));
-  run_keygen(&KeygenOptions { out_secret: other_sk.to_string_lossy().into_owned(), out_public: other_pk.to_string_lossy().into_owned(), force: true }).unwrap();
+  run_keygen(&KeygenOptions { out_secret: other_sk.to_string_lossy().into_owned(), out_public: other_pk.to_string_lossy().into_owned(), role: Default::default(), out_trust_store: None, force: true })
+    .unwrap();
   assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: None, trust_keys: vec![other_pk.to_string_lossy().into_owned()] }).unwrap_err().contains("untrusted"));
 
   let mut bad_sig = std::fs::read(&signed.signature_path).unwrap();
@@ -2551,7 +2561,7 @@ crate::common::mt_test!(native_runtime_persists_unified_ledger_verify_tampering_
   let (sk_rb, pk_ex) = (dir.path().join("rollback.sk"), dir.path().join("existing.pk"));
   std::fs::write(&pk_ex, b"already-here").unwrap();
   assert!(
-    run_keygen(&KeygenOptions { out_secret: sk_rb.to_string_lossy().into_owned(), out_public: pk_ex.to_string_lossy().into_owned(), force: false })
+    run_keygen(&KeygenOptions { out_secret: sk_rb.to_string_lossy().into_owned(), out_public: pk_ex.to_string_lossy().into_owned(), role: Default::default(), out_trust_store: None, force: false })
       .unwrap_err()
       .contains("refusing to overwrite existing public key")
   );
@@ -2752,7 +2762,8 @@ fn doctor_structured_fix_hints_dry_run_and_real_auto_fix() {
   std::fs::create_dir_all(&keys_dir).unwrap();
   let sk_path = keys_dir.join("dev.ml-dsa-65.sk");
   let pk_path = keys_dir.join("dev.ml-dsa-65.pk");
-  run_keygen(&KeygenOptions { out_secret: sk_path.to_string_lossy().into_owned(), out_public: pk_path.to_string_lossy().into_owned(), force: true }).expect("keygen");
+  run_keygen(&KeygenOptions { out_secret: sk_path.to_string_lossy().into_owned(), out_public: pk_path.to_string_lossy().into_owned(), role: Default::default(), out_trust_store: None, force: true })
+    .expect("keygen");
 
   // 2. Real auto-fix for missing plugin signature when `sign_key` is configured.
   let sign_src = dir.path().join("sign_src");
@@ -2884,7 +2895,8 @@ fn doctor_auto_fix_failure_branches_and_mixed_report() {
   let keys_dir = dir.create_dir("keys");
   let sk_path = keys_dir.join("dev.ml-dsa-65.sk");
   let pk_path = keys_dir.join("dev.ml-dsa-65.pk");
-  run_keygen(&KeygenOptions { out_secret: sk_path.to_string_lossy().into_owned(), out_public: pk_path.to_string_lossy().into_owned(), force: true }).expect("keygen");
+  run_keygen(&KeygenOptions { out_secret: sk_path.to_string_lossy().into_owned(), out_public: pk_path.to_string_lossy().into_owned(), role: Default::default(), out_trust_store: None, force: true })
+    .expect("keygen");
 
   let base_opts = |path: &std::path::Path, trust_keys: Vec<String>, allow_unsigned_wasm: bool| DoctorOptions {
     path: path.to_string_lossy().into_owned(),

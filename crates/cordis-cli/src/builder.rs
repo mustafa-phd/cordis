@@ -4,8 +4,8 @@ use crate::config::{WorkerConfig, extract_plugin_builds, resolve_config_sync};
 use crate::env::{CliEnvResult, EnvLoadOptions, is_dangerous_env_key, load_cli_env_for_config, resolve_base_process_env};
 use crate::runtime::{WatchDebouncer, next_debounced_batch};
 use crate::signing::{
-  BuildRunOptions, PluginBuildConfig, PluginPolicyError, PluginToolchain, load_secret_key, load_trust_store_from_paths_with_fallback, resolve_wasm_signing_plugin_name,
-  validate_secret_key_permissions, validate_wit_world, write_file_atomic,
+  BuildRunOptions, PluginBuildConfig, PluginPolicyError, PluginToolchain, load_secret_key, load_trust_store_from_paths_with_fallback, validate_secret_key_permissions, validate_wit_world,
+  write_file_atomic,
 };
 use crate::wasm_host::load_confined_sidecar_manifest;
 use crate::{
@@ -869,8 +869,9 @@ async fn build_single_plugin_with_timeout(
     };
     let signed = sk.is_some();
     if let Some(key) = sk {
-      let plugin_name = resolve_wasm_signing_plugin_name(&post_spec.output_path, None, post_spec.explicit_id.as_deref());
-      atomic_write_wasm_signature(&post_spec.output_path, &sign_wasm_artifact(&key, &bytes, plugin_name, None).map_err(bmsg)?)?;
+      let sidecar = load_confined_sidecar_manifest(&post_spec.output_path, None).map_err(bmsg)?.map(|(_, m)| m);
+      let plugin_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&post_spec.output_path, None, sidecar.as_ref(), post_spec.explicit_id.as_deref());
+      atomic_write_wasm_signature(&post_spec.output_path, &sign_wasm_artifact(&key, &bytes, plugin_name, sidecar.as_ref()).map_err(bmsg)?)?;
     }
     Ok((bytes.len(), signed))
   })
@@ -986,7 +987,8 @@ pub(crate) fn check_unselected_signed(specs: &[ResolvedPluginBuild], selected: &
           Err(err) if err.kind() == std::io::ErrorKind::NotFound => sidecar.as_ref().and_then(|(_, m)| m.signature.clone()),
           Err(_) => None,
         };
-        env.and_then(|e| verify_wasm_envelope(st, &wb, &e, None, sidecar.as_ref().map(|(_, m)| m)).ok()).is_some()
+        let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&u.output_path, None, sidecar.as_ref().map(|(_, m)| m), u.explicit_id.as_deref());
+        env.and_then(|e| verify_wasm_envelope(st, &wb, &e, expected_name.as_deref(), sidecar.as_ref().map(|(_, m)| m)).ok()).is_some()
       })
     })
     .map(|u| u.id.as_str())

@@ -2516,7 +2516,7 @@ fn diagnostics_rejects_oversized_and_non_regular_files() {
   // 4. Doctor rejects oversized signature sidecar
   let sk = dir.path().join("k.sk");
   let pk = dir.path().join("k.pk");
-  run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), force: true }).unwrap();
+  run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: true }).unwrap();
   let valid_wasm = dir.path().join("ok.wasm");
   std::fs::write(&valid_wasm, VALID_COMPONENT_WASM).unwrap();
   let sidecar = cordis_package_wasm::wasm_signature_sidecar_path(&valid_wasm);
@@ -2563,13 +2563,14 @@ async fn integrity_rejects_oversized_and_non_regular_files() {
   // 2. Valid keypair for sign/verify checks
   let sk = dir.path().join("dev.sk");
   let pk = dir.path().join("dev.pk");
-  run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), force: true }).unwrap();
+  run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: true }).unwrap();
 
   // 3. Sign/verify WASM: oversized WASM, directory WASM, oversized signature sidecar
   let big_wasm = dir.path().join("big.wasm");
   create_sparse_file(&big_wasm, (MAX_WASM_FILE_BYTES + 1) as u64);
   let err_sign_wasm =
-    run_sign_wasm(&SignWasmOptions { wasm_path: big_wasm.to_string_lossy().into(), secret_key_path: sk.to_string_lossy().into(), out_path: None, plugin_name: Some("p".into()) }).unwrap_err();
+    run_sign_wasm(&SignWasmOptions { wasm_path: big_wasm.to_string_lossy().into(), secret_key_path: sk.to_string_lossy().into(), out_path: None, plugin_name: Some("p".into()), manifest_path: None })
+      .unwrap_err();
   assert!(err_sign_wasm.contains("exceeds maximum allowed size"), "got: {err_sign_wasm}");
 
   let ok_wasm = dir.path().join("ok.wasm");
@@ -2581,6 +2582,7 @@ async fn integrity_rejects_oversized_and_non_regular_files() {
     sig_path: Some(big_sig.to_string_lossy().into()),
     trust_keys: vec![pk.to_string_lossy().into()],
     plugin_name: None,
+    manifest_path: None,
   })
   .unwrap_err();
   assert!(err_verify_sig.contains("exceeds maximum allowed size"), "got: {err_verify_sig}");
@@ -2782,7 +2784,8 @@ fn atomic_0o600_secret_key_generation_cleans_up_temp_files_and_rejects_symlinks(
   let pk = dir.path().join("atomic.ml-dsa-65.pk");
 
   // 1. Fresh generation (force = false) creates valid key with 0o600 permissions and no leftover temp files.
-  let out = run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into_owned(), out_public: pk.to_string_lossy().into_owned(), force: false }).expect("initial keygen should succeed");
+  let out = run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into_owned(), out_public: pk.to_string_lossy().into_owned(), role: Default::default(), out_trust_store: None, force: false })
+    .expect("initial keygen should succeed");
   assert_eq!(out.secret_key_path, sk);
   assert_eq!(out.public_key_path, pk);
   assert!(load_secret_key(&sk).is_ok());
@@ -2799,7 +2802,7 @@ fn atomic_0o600_secret_key_generation_cleans_up_temp_files_and_rejects_symlinks(
     let initial_ino = meta_initial.ino();
 
     // 2. Overwriting with force = true atomically swaps in a new 0o600 inode.
-    run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into_owned(), out_public: pk.to_string_lossy().into_owned(), force: true })
+    run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into_owned(), out_public: pk.to_string_lossy().into_owned(), role: Default::default(), out_trust_store: None, force: true })
       .expect("forced keygen should atomically replace existing key");
     let meta_replaced = std::fs::symlink_metadata(&sk).unwrap();
     assert_eq!(meta_replaced.permissions().mode() & 0o777, 0o600);
@@ -2819,8 +2822,14 @@ fn atomic_0o600_secret_key_generation_cleans_up_temp_files_and_rejects_symlinks(
 
     for (label, link) in [("live", &live_link), ("dangling", &dangling_link)] {
       for force in [false, true] {
-        let err = run_keygen(&KeygenOptions { out_secret: link.to_string_lossy().into_owned(), out_public: dir.path().join(format!("{label}-{force}.pk")).to_string_lossy().into_owned(), force })
-          .expect_err("symlink destination must be rejected");
+        let err = run_keygen(&KeygenOptions {
+          out_secret: link.to_string_lossy().into_owned(),
+          out_public: dir.path().join(format!("{label}-{force}.pk")).to_string_lossy().into_owned(),
+          role: Default::default(),
+          out_trust_store: None,
+          force,
+        })
+        .expect_err("symlink destination must be rejected");
         assert!(err.contains("symlink"), "expected symlink error for {label} (force={force}), got: {err}");
       }
     }

@@ -1258,17 +1258,19 @@ async fn ml_dsa_65_keygen_sign_verify_and_unix_hardening() {
   let sk = dir.path().join("signing.sk");
   let pk = dir.path().join("signing.pk");
 
-  let out = run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), force: false }).unwrap();
+  let out = run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: false }).unwrap();
   assert_eq!(out.secret_key_path, sk);
   assert!(load_secret_key(&sk).is_ok());
   assert!(load_secret_key_async(&sk).await.is_ok());
 
   // Without --force, existing key refuses overwrite
-  assert!(run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), force: false }).is_err());
+  assert!(run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: false }).is_err());
 
   // Without --force, if public key already exists, no orphan secret key is left behind
   let orphan_sk = dir.path().join("orphan.sk");
-  assert!(run_keygen(&KeygenOptions { out_secret: orphan_sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), force: false }).is_err());
+  assert!(
+    run_keygen(&KeygenOptions { out_secret: orphan_sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: false }).is_err()
+  );
   assert!(!orphan_sk.exists());
 
   #[cfg(unix)]
@@ -1279,7 +1281,7 @@ async fn ml_dsa_65_keygen_sign_verify_and_unix_hardening() {
     let ino1 = meta1.ino();
 
     // --force atomically replaces with a new 0o600 inode
-    run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), force: true }).unwrap();
+    run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: true }).unwrap();
     let meta2 = std::fs::symlink_metadata(&sk).unwrap();
     assert_eq!(meta2.permissions().mode() & 0o777, 0o600);
     assert_ne!(ino1, meta2.ino());
@@ -1290,7 +1292,16 @@ async fn ml_dsa_65_keygen_sign_verify_and_unix_hardening() {
     let link_sk = dir.path().join("link.sk");
     std::os::unix::fs::symlink(&victim, &link_sk).unwrap();
     for force in [false, true] {
-      assert!(run_keygen(&KeygenOptions { out_secret: link_sk.to_string_lossy().into(), out_public: dir.path().join("link.pk").to_string_lossy().into(), force }).is_err());
+      assert!(
+        run_keygen(&KeygenOptions {
+          out_secret: link_sk.to_string_lossy().into(),
+          out_public: dir.path().join("link.pk").to_string_lossy().into(),
+          role: Default::default(),
+          out_trust_store: None,
+          force,
+        })
+        .is_err()
+      );
     }
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
   }
@@ -1298,24 +1309,40 @@ async fn ml_dsa_65_keygen_sign_verify_and_unix_hardening() {
   // sign-wasm rejects non-component WASM headers and signs/verifies valid components
   let core_wasm = dir.path().join("core.wasm");
   std::fs::write(&core_wasm, CORE_MODULE_WASM).unwrap();
-  assert!(run_sign_wasm(&SignWasmOptions { wasm_path: core_wasm.to_string_lossy().into(), secret_key_path: sk.to_string_lossy().into(), out_path: None, plugin_name: Some("core".into()) }).is_err());
+  assert!(
+    run_sign_wasm(&SignWasmOptions {
+      wasm_path: core_wasm.to_string_lossy().into(),
+      secret_key_path: sk.to_string_lossy().into(),
+      out_path: None,
+      plugin_name: Some("core".into()),
+      manifest_path: None,
+    })
+    .is_err()
+  );
 
   let comp_wasm = dir.path().join("plugin.wasm");
   std::fs::write(&comp_wasm, VALID_COMPONENT_WASM).unwrap();
-  let signed =
-    run_sign_wasm(&SignWasmOptions { wasm_path: comp_wasm.to_string_lossy().into(), secret_key_path: sk.to_string_lossy().into(), out_path: None, plugin_name: Some("demo".into()) }).unwrap();
+  let signed = run_sign_wasm(&SignWasmOptions {
+    wasm_path: comp_wasm.to_string_lossy().into(),
+    secret_key_path: sk.to_string_lossy().into(),
+    out_path: None,
+    plugin_name: Some("demo".into()),
+    manifest_path: None,
+  })
+  .unwrap();
   let verified = run_verify_wasm(&VerifyWasmOptions {
     wasm_path: comp_wasm.to_string_lossy().into(),
     sig_path: Some(signed.signature_path.to_string_lossy().into()),
     trust_keys: vec![pk.to_string_lossy().into()],
     plugin_name: Some("demo".into()),
+    manifest_path: None,
   })
   .unwrap();
   assert_eq!(verified.plugin_name.as_deref(), Some("demo"));
 
   // Diagnostics: check & doctor pass for valid signed component + fail for native plugin
   let cfg = dir.path().join("cordis.yml");
-  std::fs::write(&cfg, "plugins:\n  - name: ./plugin.wasm\n").unwrap();
+  std::fs::write(&cfg, "plugins:\n  - id: demo\n    name: ./plugin.wasm\n").unwrap();
   let check_rep = run_check(
     &cordis_cli::CheckOptions { path: cfg.to_string_lossy().into_owned(), extra_plugins: [].to_vec(), env: EnvLoadOptions::default().clone(), config_overrides: Vec::new(), json: false, graph: None },
     Some(&BTreeMap::new()),
