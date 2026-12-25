@@ -1,6 +1,6 @@
 use crate::{
   error::SsrError,
-  html::{Html, document, h},
+  html::{Attrs, Html, document, fragment, h, raw},
   http::format_link_header,
   response::{ErrorMode, RenderOptions, ResponseMeta, await_timeout},
   sanitize::lower_ascii,
@@ -130,6 +130,12 @@ impl<K, V> Default for SmallMap<K, V> {
 }
 
 impl<K: Eq + Hash, V> SmallMap<K, V> {
+  fn get(&self, k: &K) -> Option<&V> {
+    match self {
+      Self::Small(entries) => entries.iter().find_map(|(ek, ev)| (ek == k).then_some(ev)),
+      Self::Large(m) => m.get(k),
+    }
+  }
   fn insert_if_absent(&mut self, k: K, v: V) -> bool {
     match self {
       Self::Small(entries) => {
@@ -174,6 +180,55 @@ impl<K: Eq + Hash, V> SmallMap<K, V> {
 }
 
 #[derive(Default)]
+pub(crate) struct AttrCollector {
+  entries: Attrs,
+  index: SmallMap<Cow<'static, str>, usize>,
+}
+
+impl AttrCollector {
+  pub(crate) fn is_empty(&self) -> bool {
+    self.entries.is_empty()
+  }
+  pub(crate) fn as_slice(&self) -> &[(Cow<'static, str>, Cow<'static, str>)] {
+    &self.entries
+  }
+  pub(crate) fn into_attrs(self) -> Attrs {
+    self.entries
+  }
+  pub(crate) fn push(&mut self, k: Cow<'static, str>, v: Cow<'static, str>) {
+    let key = cow_lower(k);
+    if let Some(&idx) = self.index.get(&key) {
+      if key.as_ref() == "class" {
+        if !v.is_empty() {
+          let cur = &mut self.entries[idx].1;
+          if cur.is_empty() {
+            *cur = v;
+          } else {
+            let s = cur.to_mut();
+            s.push(' ');
+            s.push_str(&v);
+          }
+        }
+      } else {
+        self.entries[idx].1 = v;
+      }
+      return;
+    }
+    if self.entries.len() >= DEFAULT_MAX_HEAD_ELEMENTS {
+      return;
+    }
+    let idx = self.entries.len();
+    self.index.insert_if_absent(key.clone(), idx);
+    self.entries.push((key, v));
+  }
+  pub(crate) fn extend(&mut self, attrs: impl IntoIterator<Item = (Cow<'static, str>, Cow<'static, str>)>) {
+    for (k, v) in attrs {
+      self.push(k, v);
+    }
+  }
+}
+
+#[derive(Default)]
 pub(crate) struct HeadKeySet(SmallMap<HeadKey, ()>);
 
 impl HeadKeySet {
@@ -183,19 +238,24 @@ impl HeadKeySet {
 }
 
 #[derive(Default)]
-pub(crate) struct HeadCollector(pub(crate) Vec<Html>, SmallMap<HeadKey, usize>);
+pub(crate) struct HeadCollector {
+  pub(crate) nodes: Vec<Html>,
+  keys: SmallMap<HeadKey, usize>,
+  pub(crate) html_attrs: AttrCollector,
+  pub(crate) body_attrs: AttrCollector,
+}
 
 impl HeadCollector {
   #[inline]
   fn push_leaf(&mut self, n: Html) {
-    if self.0.len() >= DEFAULT_MAX_HEAD_ELEMENTS {
+    if self.nodes.len() >= DEFAULT_MAX_HEAD_ELEMENTS {
       return;
     }
     match head_key(&n) {
-      None => self.0.push(n),
+      None => self.nodes.push(n),
       Some(k) => {
-        if self.1.insert_if_absent(k, self.0.len()) {
-          self.0.push(n);
+        if self.keys.insert_if_absent(k, self.nodes.len()) {
+          self.nodes.push(n);
         }
       }
     }
@@ -205,11 +265,15 @@ impl HeadCollector {
     for mut root in items {
       match &mut root {
         Html::Empty => {}
+        Html::HtmlAttrs(a) => self.html_attrs.extend(std::mem::take(a)),
+        Html::BodyAttrs(a) => self.body_attrs.extend(std::mem::take(a)),
         Html::Fragment(v) | Html::Head(v) => {
           stack.extend(std::mem::take(v).into_iter().rev().map(|c| (1usize, c)));
           while let Some((depth, mut n)) = stack.pop() {
             match &mut n {
               Html::Empty => {}
+              Html::HtmlAttrs(a) => self.html_attrs.extend(std::mem::take(a)),
+              Html::BodyAttrs(a) => self.body_attrs.extend(std::mem::take(a)),
               Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(std::mem::take(v).into_iter().rev().map(|c| (depth + 1, c))),
               Html::Fragment(_) | Html::Head(_) => {}
               _ => self.push_leaf(n),
@@ -219,6 +283,18 @@ impl HeadCollector {
         _ => self.push_leaf(root),
       }
     }
+  }
+  pub(crate) fn take_root_attrs(&mut self) -> (AttrCollector, AttrCollector) {
+    (std::mem::take(&mut self.html_attrs), std::mem::take(&mut self.body_attrs))
+  }
+  fn into_nodes_with_root_attrs(mut self) -> Vec<Html> {
+    if !self.html_attrs.is_empty() {
+      self.nodes.push(Html::HtmlAttrs(self.html_attrs.into_attrs()));
+    }
+    if !self.body_attrs.is_empty() {
+      self.nodes.push(Html::BodyAttrs(self.body_attrs.into_attrs()));
+    }
+    self.nodes
   }
   fn retain_new(self, seen: &mut HeadKeySet, em: &mut HeadKeySet) -> Vec<Html> {
     self.retain_by(|k| {
@@ -236,16 +312,16 @@ impl HeadCollector {
   }
   fn retain_by(mut self, mut keep: impl FnMut(HeadKey) -> bool) -> Vec<Html> {
     let mut drop_idx: Option<Vec<bool>> = None;
-    self.1.for_each(|k, i| {
+    self.keys.for_each(|k, i| {
       if !keep(k) {
-        drop_idx.get_or_insert_with(|| vec![false; self.0.len()])[i] = true;
+        drop_idx.get_or_insert_with(|| vec![false; self.nodes.len()])[i] = true;
       }
     });
     if let Some(drop_idx) = drop_idx {
       let mut it = drop_idx.into_iter();
-      self.0.retain(|_| !it.next().unwrap_or(false));
+      self.nodes.retain(|_| !it.next().unwrap_or(false));
     }
-    self.0
+    self.nodes
   }
   pub(crate) fn filter_emit_once(self, em: &mut HeadKeySet) -> Vec<Html> {
     self.retain_by(|k| !k.emit_once() || em.insert(k))
@@ -253,7 +329,14 @@ impl HeadCollector {
   pub(crate) fn filter_resolved(node: Html, seen: &mut HeadKeySet, em: &mut HeadKeySet) -> Html {
     let mut hc = Self::default();
     hc.extend([node]);
+    let (html_attrs, body_attrs) = hc.take_root_attrs();
     let mut kept = hc.retain_new(seen, em);
+    if !html_attrs.is_empty() {
+      kept.push(Html::HtmlAttrs(html_attrs.into_attrs()));
+    }
+    if !body_attrs.is_empty() {
+      kept.push(Html::BodyAttrs(body_attrs.into_attrs()));
+    }
     match kept.len() {
       0 => Html::Empty,
       1 => kept.pop().unwrap_or(Html::Empty),
@@ -303,11 +386,30 @@ impl RenderHead {
     self.0.push(HeadHook::Async(Box::new(move |info| Box::pin(f(info)))));
     self
   }
-  fn wrap(lang: &'static str, info: &PageInfo, extra: Vec<Html>, body: Html) -> Html {
+  fn wrap(lang: &'static str, info: &PageInfo, extra: Vec<Html>, mut body: Html) -> Html {
     let mut c = HeadCollector::default();
     c.extend([h("meta").attr("charset", "utf-8"), h("meta").attr("name", "viewport").attr("content", "width=device-width, initial-scale=1"), h("title").text(info.title.clone())]);
     c.extend(extra);
-    document(lang, h("head").children(c.0), body)
+    if c.html_attrs.is_empty() && c.body_attrs.is_empty() {
+      return document(lang, h("head").children(c.nodes), body);
+    }
+    let mut html_merged = AttrCollector::default();
+    html_merged.push(Cow::Borrowed("lang"), Cow::Borrowed(lang));
+    html_merged.extend(c.html_attrs.into_attrs());
+    let body_node = if c.body_attrs.is_empty() {
+      body
+    } else if let Html::Element(tag, ref mut attrs, _) = body
+      && tag.eq_ignore_ascii_case("body")
+    {
+      let mut merged = AttrCollector::default();
+      merged.extend(std::mem::take(attrs));
+      merged.extend(c.body_attrs.into_attrs());
+      *attrs = merged.into_attrs();
+      body
+    } else {
+      Html::Fragment(vec![Html::BodyAttrs(c.body_attrs.into_attrs()), body])
+    };
+    fragment([raw("<!doctype html>"), Html::Element("html", html_merged.into_attrs(), vec![h("head").children(c.nodes), body_node])])
   }
   pub fn collect(&self, info: &PageInfo) -> Vec<Html> {
     let mut c = HeadCollector::default();
@@ -316,7 +418,7 @@ impl RenderHead {
         c.extend(f(info));
       }
     }
-    c.0
+    c.into_nodes_with_root_attrs()
   }
   /// Collects deduplicated RFC 8288 HTTP `Link` preload header values from synchronous head hooks.
   pub fn collect_link_headers(&self, info: &PageInfo) -> Vec<String> {
@@ -352,7 +454,7 @@ impl RenderHead {
         },
       }
     }
-    Ok(c.0)
+    Ok(c.into_nodes_with_root_attrs())
   }
   pub async fn collect_async(&self, info: &PageInfo) -> Vec<Html> {
     self.collect_async_with_options(info, &RenderOptions::default()).await.unwrap_or_default()
