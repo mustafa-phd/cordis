@@ -1,17 +1,25 @@
 use super::{Fs, WriteSource, conf_root, mount::Mount, op_ctx, redact_err_any, resolve_parent_popping, resolve_policy_url_with, resolve_target_with};
 use crate::{
-  ByteStream, CopyOptions, EntryType, FsError, FsErrorCode, FsPermissionSet, FsResult, OpContext, PathInput, RemoveOptions, Stats, WriteOptions,
+  ByteStream, CopyOptions, EntryType, FileTimes, FsError, FsErrorCode, FsPermissionSet, FsResult, OpContext, PathInput, RemoveOptions, Stats, WriteOptions,
   error::{ensure, fserr, inv_path},
   path::{ensure_trailing_slash, join_child_url, strip_trailing_slash},
 };
 use futures_util::StreamExt;
-use std::sync::{
-  Arc,
-  atomic::{AtomicU64, Ordering},
+use std::{
+  collections::HashSet,
+  sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+  },
 };
 use url::Url;
 
 const MAX_COPY_DEPTH: usize = 64;
+
+enum CopyTask {
+  Visit { src: Url, dst: Url, depth: usize },
+  LeaveDir { canon: Option<Url>, dst_mtime: Option<(Url, i64)> },
+}
 
 impl Fs {
   pub(super) async fn lstat_dest(&self, dm: &Mount, url: &Url, op: &str) -> FsResult<Stats> {
@@ -94,6 +102,7 @@ impl Fs {
       }
       item
     }));
+    let src_mtime = if opts.preserve_timestamps && sops.stat && dops.set_times { Some(self.stat(from).await?.mtime_ms) } else { None };
     let write_opts = WriteOptions { exclusive: use_exclusive, ..Default::default() };
     if let Err(err) = self.write_source(to, WriteSource::Stream(counted), write_opts).await {
       if !opts.force && err.code == FsErrorCode::AlreadyExists {
@@ -103,6 +112,9 @@ impl Fs {
         let _ = self.remove_with(to, RemoveOptions { recursive: false, force: true }).await;
       }
       return Err(err);
+    }
+    if let Some(mtime_ms) = src_mtime {
+      self.set_times(to, FileTimes { accessed_ms: None, modified_ms: Some(mtime_ms) }).await?;
     }
     Ok(total.load(Ordering::Relaxed))
   }
@@ -122,11 +134,14 @@ impl Fs {
     let (from, to) = (self.resolve(src)?, self.resolve(dest)?);
     let (sm, dm) = self.route_pair(&from, FsPermissionSet::READ, &to, FsPermissionSet::WRITE, "copy")?;
     if opts.recursive {
-      if sm.provider.supported_ops().stat && self.lstat(&from).await?.entry_type == EntryType::Directory {
-        ensure(!Self::is_same_or_descendant(&from, &to), || inv_path(&to, format!("cannot copy {from} into {to}")))?;
-        if sm.provider.supported_ops().realpath || dm.provider.supported_ops().realpath {
-          let (sc, dc) = (self.resolve_for_containment(&from).await, self.resolve_for_containment(&to).await);
-          ensure(!Self::is_same_or_descendant(&sc, &dc), || inv_path(&to, format!("cannot copy {from} into {to}")))?;
+      if sm.provider.supported_ops().stat {
+        let st = if opts.dereference { self.stat(&from).await? } else { self.lstat(&from).await? };
+        if st.entry_type == EntryType::Directory {
+          ensure(!Self::is_same_or_descendant(&from, &to), || inv_path(&to, format!("cannot copy {from} into {to}")))?;
+          if sm.provider.supported_ops().realpath || dm.provider.supported_ops().realpath {
+            let (sc, dc) = (self.resolve_for_containment(&from).await, self.resolve_for_containment(&to).await);
+            ensure(!Self::is_same_or_descendant(&sc, &dc), || inv_path(&to, format!("cannot copy {from} into {to}")))?;
+          }
         }
       }
       return self.copy_tree_tracked(from, to, opts).await.0;
@@ -139,13 +154,34 @@ impl Fs {
     (res, created_root)
   }
   async fn copy_tree_inner(&self, from: Url, to: Url, opts: CopyOptions, created_root: &mut bool) -> FsResult<u64> {
-    let (mut stack, mut total) = (vec![(from, to, 0usize)], 0u64);
-    while let Some((src, dst, depth)) = stack.pop() {
+    let (mut stack, mut ancestors, mut total) = (vec![CopyTask::Visit { src: from, dst: to, depth: 0 }], HashSet::new(), 0u64);
+    while let Some(task) = stack.pop() {
+      let (src, dst, depth) = match task {
+        CopyTask::LeaveDir { canon, dst_mtime } => {
+          if let Some(c) = canon {
+            ancestors.remove(&c);
+          }
+          if let Some((dir_dst, mtime_ms)) = dst_mtime {
+            self.set_times(&dir_dst, FileTimes { accessed_ms: None, modified_ms: Some(mtime_ms) }).await?;
+          }
+          continue;
+        }
+        CopyTask::Visit { src, dst, depth } => (src, dst, depth),
+      };
       ensure(depth <= MAX_COPY_DEPTH, || inv_path(&src, format!("copy tree depth exceeds {MAX_COPY_DEPTH}")))?;
       let (sm, dm) = self.route_pair(&src, FsPermissionSet::READ, &dst, FsPermissionSet::WRITE, "copy")?;
-      let et = if sm.provider.supported_ops().stat { self.lstat(&src).await?.entry_type } else { EntryType::File };
+      let st = if sm.provider.supported_ops().stat { Some(if opts.dereference { self.stat(&src).await? } else { self.lstat(&src).await? }) } else { None };
+      let et = st.as_ref().map_or(EntryType::File, |s| s.entry_type);
       match et {
         EntryType::Directory => {
+          let canon = if opts.dereference && sm.provider.supported_ops().realpath {
+            let mut c = self.realpath(&src).await?;
+            ensure_trailing_slash(&mut c);
+            ensure(ancestors.insert(c.clone()), || inv_path(&src, format!("symlink cycle detected at {src}")))?;
+            Some(c)
+          } else {
+            None
+          };
           if opts.recursive && dm.provider.supported_ops().stat {
             match self.lstat_dest(&dm, &strip_trailing_slash(&dst), "copy").await {
               Ok(st) if st.entry_type == EntryType::Directory => {}
@@ -163,13 +199,17 @@ impl Fs {
             self.mkdir(&dst).await?;
             *created_root |= depth == 0;
           }
+          let dst_mtime = (opts.preserve_timestamps && dm.provider.supported_ops().set_times).then(|| st.as_ref().map(|s| (dst.clone(), s.mtime_ms))).flatten();
           let (mut sd, mut dd) = (src, dst);
           ensure_trailing_slash(&mut sd);
           ensure_trailing_slash(&mut dd);
           let mut entries = self.readdir_stream(&sd).await?;
           let mut children = Vec::new();
           while let Some(ent) = entries.next().await.transpose()? {
-            children.push((join_child_url(&sd, &ent.name)?, join_child_url(&dd, &ent.name)?, depth + 1));
+            children.push(CopyTask::Visit { src: join_child_url(&sd, &ent.name)?, dst: join_child_url(&dd, &ent.name)?, depth: depth + 1 });
+          }
+          if canon.is_some() || dst_mtime.is_some() {
+            stack.push(CopyTask::LeaveDir { canon, dst_mtime });
           }
           stack.extend(children.into_iter().rev());
         }

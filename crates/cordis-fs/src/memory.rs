@@ -701,10 +701,10 @@ impl FsProvider for MemoryFs {
       sl.check_file(false)?;
       dl.check_file(false)?;
       let (s_key, s_ok) = st.resolve(&sl.root, &sl.segs, &sl.url, FOLLOW)?;
-      let Entry { kind: EntryKind::File { data, .. }, mode, .. } = st.entry_if(&sl.root, &s_key, s_ok).ok_or_else(|| err(FsErrorCode::NotFound, &sl.url))? else {
+      let Entry { kind: EntryKind::File { data, .. }, mode, mtime, .. } = st.entry_if(&sl.root, &s_key, s_ok).ok_or_else(|| err(FsErrorCode::NotFound, &sl.url))? else {
         return Err(err(FsErrorCode::IsADirectory, &sl.url));
       };
-      let (data, mode, len) = (Arc::clone(data), *mode, data.len() as u64);
+      let (data, mode, src_mtime, len) = (Arc::clone(data), *mode, *mtime, data.len() as u64);
       ensure(len <= self.max_file_bytes, || size_limit_err(len, self.max_file_bytes, &dl.url))?;
       let now = now_millis();
       st.root_mut(&dl.root, now);
@@ -722,7 +722,8 @@ impl FsProvider for MemoryFs {
       let ver = st.next_version();
       let store = st.root_mut(&dl.root, now);
       store.touch_parent(&d_key, now);
-      store.insert(d_key.clone(), Entry::file_arc(data, now, mode, ver));
+      let dst_mtime = if opts.preserve_timestamps { src_mtime } else { now };
+      store.insert(d_key.clone(), Entry::file_arc(data, dst_mtime, mode, ver));
       Ok((len, pending_one(hw, dl.root, d_key, false, if created { WatchEventKind::Create } else { WatchEventKind::Modify })))
     })
   }

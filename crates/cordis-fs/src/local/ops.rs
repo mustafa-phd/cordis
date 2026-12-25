@@ -196,6 +196,16 @@ pub(super) fn copy_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&
       w.set_len(0).map_err(map)?;
     }
     let n = io::copy(&mut r, &mut w).map_err(map)?;
+    if opts.preserve_timestamps {
+      let mut times = std::fs::FileTimes::new();
+      if let Ok(a) = sm.accessed() {
+        times = times.set_accessed(a);
+      }
+      if let Ok(m) = sm.modified() {
+        times = times.set_modified(m);
+      }
+      w.set_times(times).map_err(map)?;
+    }
     w.set_permissions(sm.permissions()).map_err(map)?;
     Ok(n)
   })();

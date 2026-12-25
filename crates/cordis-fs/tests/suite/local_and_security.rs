@@ -360,9 +360,9 @@ async fn local_fs_copy_policies_recursive_merge_and_fileref_lifecycle() {
   dir.write("src.txt", "fresh-content");
   dir.write("dst.txt", "keep");
   let (src_u, dst_u) = (dir.url("src.txt"), dir.url("dst.txt"));
-  assert_eq!(fs.copy_with(&src_u, &dst_u, CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap(), 0);
+  assert_eq!(fs.copy_with(&src_u, &dst_u, CopyOptions { force: false, ..Default::default() }).await.unwrap(), 0);
   assert_eq!(fs.read_text(&dst_u).await.unwrap(), "keep");
-  assert_eq!(fs.copy_with(&src_u, &dst_u, CopyOptions { recursive: false, force: false, error_on_exist: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.copy_with(&src_u, &dst_u, CopyOptions { force: false, error_on_exist: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
   assert_eq!(fs.read_text(&dst_u).await.unwrap(), "keep");
   assert_eq!(fs.copy_with(&src_u, &dst_u, CopyOptions::default()).await.unwrap(), 13);
   assert_eq!(fs.read_text(&dst_u).await.unwrap(), "fresh-content");
@@ -374,21 +374,21 @@ async fn local_fs_copy_policies_recursive_merge_and_fileref_lifecycle() {
   dir.write("tree_dst/shared.txt", "dst-ver");
   let (ts_u, td_u) = (dir.url("tree_src"), dir.url("tree_dst"));
 
-  assert_eq!(fs.copy_with(&ts_u, &td_u, CopyOptions { recursive: true, force: false, error_on_exist: false }).await.unwrap(), 3);
+  assert_eq!(fs.copy_with(&ts_u, &td_u, CopyOptions { recursive: true, force: false, ..Default::default() }).await.unwrap(), 3);
   assert_eq!(fs.read_text(dir.url("tree_dst/pre.txt")).await.unwrap(), "pre-existing");
   assert_eq!(fs.read_text(dir.url("tree_dst/shared.txt")).await.unwrap(), "dst-ver");
   assert_eq!(fs.read_text(dir.url("tree_dst/nested/new.txt")).await.unwrap(), "new");
 
-  assert_eq!(fs.copy_with(&ts_u, &td_u, CopyOptions { recursive: true, force: false, error_on_exist: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
-  assert_eq!(fs.copy_with(&ts_u, &td_u, CopyOptions { recursive: true, force: true, error_on_exist: false }).await.unwrap(), 10);
+  assert_eq!(fs.copy_with(&ts_u, &td_u, CopyOptions { recursive: true, force: false, error_on_exist: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.copy_with(&ts_u, &td_u, CopyOptions { recursive: true, ..Default::default() }).await.unwrap(), 10);
   assert_eq!(fs.read_text(dir.url("tree_dst/shared.txt")).await.unwrap(), "src-ver");
   assert_eq!(fs.read_text(dir.url("tree_dst/pre.txt")).await.unwrap(), "pre-existing");
 
   // Directory-over-file and file-over-directory collisions fail cleanly.
   dir.write("plain_file", "stay");
-  assert_eq!(fs.copy_with(&ts_u, dir.url("plain_file"), CopyOptions { recursive: true, force: true, error_on_exist: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.copy_with(&ts_u, dir.url("plain_file"), CopyOptions { recursive: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
   assert_eq!(fs.read_text(dir.url("plain_file")).await.unwrap(), "stay");
-  assert_eq!(fs.copy_with(&src_u, &td_u, CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap_err().code, FsErrorCode::IsADirectory);
+  assert_eq!(fs.copy_with(&src_u, &td_u, CopyOptions { force: false, ..Default::default() }).await.unwrap_err().code, FsErrorCode::IsADirectory);
 
   // FileRef slice guards and Fs lifecycle methods on LocalFs.
   let fref = fs.file(&src_u).unwrap();
@@ -399,7 +399,7 @@ async fn local_fs_copy_policies_recursive_merge_and_fileref_lifecycle() {
 
   let cp_u = dir.url("via_ref.txt");
   assert_eq!(fs.copy(&src_u, &cp_u).await.unwrap(), 13);
-  assert_eq!(fs.copy_with(&src_u, &cp_u, CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap(), 0);
+  assert_eq!(fs.copy_with(&src_u, &cp_u, CopyOptions { force: false, ..Default::default() }).await.unwrap(), 0);
   let mv_u = dir.url("via_ref_moved.txt");
   fs.rename(&cp_u, &mv_u).await.unwrap();
   assert!(!fs.exists(&cp_u).await.unwrap());
@@ -426,7 +426,7 @@ async fn local_confined_copy_and_merge_preserve_nofollow_safety() {
   let out_str = outside.path().to_string_lossy().to_string();
 
   // Escaping destination symlink is blocked under both force: true and force: false.
-  for opts in [CopyOptions::default(), CopyOptions { recursive: false, force: false, error_on_exist: false }, CopyOptions { recursive: false, force: false, error_on_exist: true }] {
+  for opts in [CopyOptions::default(), CopyOptions { force: false, ..Default::default() }, CopyOptions { force: false, error_on_exist: true, ..Default::default() }] {
     let err = fs.copy_with(root.url("src/a.txt"), root.url("dst_escape.txt"), opts).await.unwrap_err();
     assert_eq!(err.code, FsErrorCode::InterceptDenied);
     assert!(!err.message.contains(&out_str));
@@ -434,15 +434,15 @@ async fn local_confined_copy_and_merge_preserve_nofollow_safety() {
   assert_eq!(std::fs::read_to_string(&secret).unwrap(), "untouched");
 
   // Recursive merge rejects escaping directory symlink and internal directory symlink (never follows symlink as merge dir).
-  let err_dir = fs.copy_with(root.url("src"), root.url("dst_escape_dir"), CopyOptions { recursive: true, force: true, error_on_exist: false }).await.unwrap_err();
+  let err_dir = fs.copy_with(root.url("src"), root.url("dst_escape_dir"), CopyOptions { recursive: true, ..Default::default() }).await.unwrap_err();
   assert!(matches!(err_dir.code, FsErrorCode::InterceptDenied | FsErrorCode::AlreadyExists));
   assert!(!outside.join("a.txt").exists());
-  let err_int = fs.copy_with(root.url("src"), root.url("internal_dir_link/"), CopyOptions { recursive: true, force: true, error_on_exist: false }).await.unwrap_err();
+  let err_int = fs.copy_with(root.url("src"), root.url("internal_dir_link/"), CopyOptions { recursive: true, ..Default::default() }).await.unwrap_err();
   assert_eq!(err_int.code, FsErrorCode::AlreadyExists);
   assert!(!root.join("real_dir/a.txt").exists());
 
   // Internal file symlink is skipped under force: false without modifying target.
-  assert_eq!(fs.copy_with(root.url("src/a.txt"), root.url("internal_file_link"), CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap(), 0);
+  assert_eq!(fs.copy_with(root.url("src/a.txt"), root.url("internal_file_link"), CopyOptions { force: false, ..Default::default() }).await.unwrap(), 0);
   assert_eq!(fs.read_text(root.url("target.txt")).await.unwrap(), "internal");
 }
 
@@ -467,7 +467,7 @@ async fn copy_tree_depth_cap_and_local_copy_failure_cleanup() {
   {
     let proc_mem = url::Url::from_file_path("/proc/self/mem").unwrap();
     let dst = dir.join("no_leak.bin");
-    let res = fs.copy_with(proc_mem, dir.url("no_leak.bin"), CopyOptions { recursive: false, force: false, error_on_exist: true }).await;
+    let res = fs.copy_with(proc_mem, dir.url("no_leak.bin"), CopyOptions { force: false, error_on_exist: true, ..Default::default() }).await;
     assert!(res.is_err(), "copying /proc/self/mem should fail on read");
     assert!(!dst.exists(), "failed copy_with(force: false) must not leak destination file");
   }
@@ -560,31 +560,31 @@ async fn copy_with_write_only_destination_local_and_memory() {
 
     // Non-force file copy: absent destination succeeds.
     admin.write_file(su("single.txt"), "payload").await.unwrap();
-    let n = scoped.copy_with(su("single.txt"), du("fresh.txt"), CopyOptions { recursive: false, force: false, error_on_exist: true }).await.unwrap();
+    let n = scoped.copy_with(su("single.txt"), du("fresh.txt"), CopyOptions { force: false, error_on_exist: true, ..Default::default() }).await.unwrap();
     assert_eq!(n, 7);
     assert_eq!(admin.read_text(du("fresh.txt")).await.unwrap(), "payload");
 
     // Non-force file copy: existing file skips when error_on_exist=false and errors when error_on_exist=true.
-    assert_eq!(scoped.copy_with(su("single.txt"), du("existing.txt"), CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap(), 0);
+    assert_eq!(scoped.copy_with(su("single.txt"), du("existing.txt"), CopyOptions { force: false, ..Default::default() }).await.unwrap(), 0);
     assert_eq!(admin.read_text(du("existing.txt")).await.unwrap(), "keep-me");
-    assert_eq!(scoped.copy_with(su("single.txt"), du("existing.txt"), CopyOptions { recursive: false, force: false, error_on_exist: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+    assert_eq!(scoped.copy_with(su("single.txt"), du("existing.txt"), CopyOptions { force: false, error_on_exist: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
 
     // Non-force file copy: existing directory returns IsADirectory.
     admin.mkdir_all(du("existing_dir")).await.unwrap();
-    assert_eq!(scoped.copy_with(su("single.txt"), du("existing_dir"), CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap_err().code, FsErrorCode::IsADirectory);
+    assert_eq!(scoped.copy_with(su("single.txt"), du("existing_dir"), CopyOptions { force: false, ..Default::default() }).await.unwrap_err().code, FsErrorCode::IsADirectory);
 
     // Recursive directory copy into absent and existing write-only destination.
     admin.mkdir_all(su("tree/sub")).await.unwrap();
     admin.write_file(su("tree/a.txt"), "aaa").await.unwrap();
     admin.write_file(su("tree/sub/b.txt"), "bbbb").await.unwrap();
-    let total = scoped.copy_with(su("tree"), du("copied_tree"), CopyOptions { recursive: true, force: false, error_on_exist: true }).await.unwrap();
+    let total = scoped.copy_with(su("tree"), du("copied_tree"), CopyOptions { recursive: true, force: false, error_on_exist: true, ..Default::default() }).await.unwrap();
     assert_eq!(total, 7);
     assert_eq!(admin.read_text(du("copied_tree/a.txt")).await.unwrap(), "aaa");
     assert_eq!(admin.read_text(du("copied_tree/sub/b.txt")).await.unwrap(), "bbbb");
 
     // Recursive merge into existing write-only destination directory.
     admin.write_file(su("tree/sub/c.txt"), "cc").await.unwrap();
-    let merged = scoped.copy_with(su("tree"), du("copied_tree"), CopyOptions { recursive: true, force: false, error_on_exist: false }).await.unwrap();
+    let merged = scoped.copy_with(su("tree"), du("copied_tree"), CopyOptions { recursive: true, force: false, ..Default::default() }).await.unwrap();
     assert_eq!(merged, 2);
     assert_eq!(admin.read_text(du("copied_tree/sub/c.txt")).await.unwrap(), "cc");
 
@@ -595,19 +595,22 @@ async fn copy_with_write_only_destination_local_and_memory() {
       admin.symlink("target.txt", su("sym_src/link")).await.unwrap();
 
       // Initial recursive copy creates the symlink; verify link itself is write-only (lstat denied).
-      scoped.copy_with(su("sym_src"), du("sym_dst"), CopyOptions { recursive: true, force: false, error_on_exist: true }).await.unwrap();
+      scoped.copy_with(su("sym_src"), du("sym_dst"), CopyOptions { recursive: true, force: false, error_on_exist: true, ..Default::default() }).await.unwrap();
       assert_eq!(admin.read_link(du("sym_dst/link")).await.unwrap(), "target.txt");
       assert_eq!(scoped.lstat(du("sym_dst/link")).await.unwrap_err().code, FsErrorCode::InterceptDenied);
 
       // Collision with existing symlink: force=false + error_on_exist=false skips; error_on_exist=true returns AlreadyExists; force=true replaces.
-      scoped.copy_with(su("sym_src"), du("sym_dst"), CopyOptions { recursive: true, force: false, error_on_exist: false }).await.unwrap();
-      assert_eq!(scoped.copy_with(su("sym_src"), du("sym_dst"), CopyOptions { recursive: true, force: false, error_on_exist: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
-      scoped.copy_with(su("sym_src"), du("sym_dst"), CopyOptions { recursive: true, force: true, error_on_exist: false }).await.unwrap();
+      scoped.copy_with(su("sym_src"), du("sym_dst"), CopyOptions { recursive: true, force: false, ..Default::default() }).await.unwrap();
+      assert_eq!(
+        scoped.copy_with(su("sym_src"), du("sym_dst"), CopyOptions { recursive: true, force: false, error_on_exist: true, ..Default::default() }).await.unwrap_err().code,
+        FsErrorCode::AlreadyExists
+      );
+      scoped.copy_with(su("sym_src"), du("sym_dst"), CopyOptions { recursive: true, ..Default::default() }).await.unwrap();
       assert_eq!(admin.read_link(du("sym_dst/link")).await.unwrap(), "target.txt");
 
       // Symlink colliding with an existing directory returns IsADirectory.
       admin.mkdir_all(du("sym_dir_hit/link")).await.unwrap();
-      assert_eq!(scoped.copy_with(su("sym_src"), du("sym_dir_hit"), CopyOptions { recursive: true, force: true, error_on_exist: false }).await.unwrap_err().code, FsErrorCode::IsADirectory);
+      assert_eq!(scoped.copy_with(su("sym_src"), du("sym_dir_hit"), CopyOptions { recursive: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::IsADirectory);
     }
 
     // Write-denied destination is rejected with InterceptDenied.
@@ -1219,5 +1222,122 @@ async fn atomic_write_rejects_mid_stream_root_rotation_for_subdir_and_file_roots
     let err = write_task.await.unwrap().unwrap_err();
     assert_eq!(err.code, FsErrorCode::InterceptDenied);
     assert_eq!(std::fs::read_to_string(foutside.join("secret.txt")).unwrap(), "keep-secret");
+  }
+}
+
+#[tokio::test]
+async fn local_copy_preserve_timestamps_dereference_and_confinement() {
+  let root = TestDir::new("cp-ts-deref-root");
+  let outside = TestDir::new("cp-ts-deref-out");
+  let secret = outside.write("secret.txt", "outside-secret");
+  let fs = local_fs();
+
+  let t_root = 1_650_000_000_000i64;
+  let t_sub = 1_660_000_000_000i64;
+  let t_file_a = 1_670_000_000_000i64;
+  let t_file_b = 1_680_000_000_000i64;
+
+  // Build local source tree with distinct historical timestamps.
+  root.write("src/a.txt", "local-alpha");
+  root.write("src/sub/b.txt", "local-bravo");
+  fs.set_times(root.url("src/a.txt"), FileTimes { accessed_ms: Some(t_file_a), modified_ms: Some(t_file_a) }).await.unwrap();
+  fs.set_times(root.url("src/sub/b.txt"), FileTimes { accessed_ms: Some(t_file_b), modified_ms: Some(t_file_b) }).await.unwrap();
+  fs.set_times(root.url("src/sub"), FileTimes { accessed_ms: Some(t_sub), modified_ms: Some(t_sub) }).await.unwrap();
+  fs.set_times(root.url("src"), FileTimes { accessed_ms: Some(t_root), modified_ms: Some(t_root) }).await.unwrap();
+
+  // Single-file LocalFs copy preserves timestamps (even on read-only source files).
+  #[cfg(unix)]
+  fs.set_permissions(root.url("src/a.txt"), 0o444).await.unwrap();
+  fs.copy_with(root.url("src/a.txt"), root.url("single_no_ts.txt"), CopyOptions::default()).await.unwrap();
+  assert!(fs.stat(root.url("single_no_ts.txt")).await.unwrap().mtime_ms > t_file_a);
+  fs.copy_with(root.url("src/a.txt"), root.url("single_ts.txt"), CopyOptions { preserve_timestamps: true, ..Default::default() }).await.unwrap();
+  assert_eq!(fs.stat(root.url("single_ts.txt")).await.unwrap().mtime_ms, t_file_a);
+  #[cfg(unix)]
+  {
+    assert_eq!(fs.stat(root.url("single_ts.txt")).await.unwrap().mode.unwrap() & 0o777, 0o444);
+    fs.set_permissions(root.url("src/a.txt"), 0o644).await.unwrap();
+    fs.set_permissions(root.url("single_ts.txt"), 0o644).await.unwrap();
+    fs.set_permissions(root.url("single_no_ts.txt"), 0o644).await.unwrap();
+    fs.set_times(root.url("src/a.txt"), FileTimes { accessed_ms: Some(t_file_a), modified_ms: Some(t_file_a) }).await.unwrap();
+    fs.set_times(root.url("src"), FileTimes { accessed_ms: Some(t_root), modified_ms: Some(t_root) }).await.unwrap();
+  }
+
+  // Recursive LocalFs copy preserves file and directory timestamps in reverse post-order.
+  fs.copy_with(root.url("src"), root.url("dst_tree"), CopyOptions { recursive: true, preserve_timestamps: true, ..Default::default() }).await.unwrap();
+  assert_eq!(fs.stat(root.url("dst_tree/a.txt")).await.unwrap().mtime_ms, t_file_a);
+  assert_eq!(fs.stat(root.url("dst_tree/sub/b.txt")).await.unwrap().mtime_ms, t_file_b);
+  assert_eq!(fs.stat(root.url("dst_tree/sub")).await.unwrap().mtime_ms, t_sub);
+  assert_eq!(fs.stat(root.url("dst_tree")).await.unwrap().mtime_ms, t_root);
+
+  // Cross-mount LocalFs <-> MemoryFs timestamp preservation.
+  #[cfg(feature = "memory")]
+  {
+    let _mg = fs.mount("memory:", std::sync::Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+    fs.copy_with(root.url("src"), "memory:///from_local", CopyOptions { recursive: true, preserve_timestamps: true, ..Default::default() }).await.unwrap();
+    assert_eq!(fs.stat("memory:///from_local/a.txt").await.unwrap().mtime_ms, t_file_a);
+    assert_eq!(fs.stat("memory:///from_local/sub/b.txt").await.unwrap().mtime_ms, t_file_b);
+    assert_eq!(fs.stat("memory:///from_local/sub").await.unwrap().mtime_ms, t_sub);
+    assert_eq!(fs.stat("memory:///from_local").await.unwrap().mtime_ms, t_root);
+
+    fs.copy_with("memory:///from_local", root.url("from_mem"), CopyOptions { recursive: true, preserve_timestamps: true, ..Default::default() }).await.unwrap();
+    assert_eq!(fs.stat(root.url("from_mem/a.txt")).await.unwrap().mtime_ms, t_file_a);
+    assert_eq!(fs.stat(root.url("from_mem/sub/b.txt")).await.unwrap().mtime_ms, t_file_b);
+    assert_eq!(fs.stat(root.url("from_mem/sub")).await.unwrap().mtime_ms, t_sub);
+    assert_eq!(fs.stat(root.url("from_mem")).await.unwrap().mtime_ms, t_root);
+  }
+
+  #[cfg(unix)]
+  {
+    // Symlink dereferencing on LocalFs (file symlink, directory symlink, non-cyclic sibling symlinks).
+    root.write("shared/item.txt", "shared-local");
+    fs.set_times(root.url("shared/item.txt"), FileTimes { accessed_ms: None, modified_ms: Some(t_file_b) }).await.unwrap();
+    fs.set_times(root.url("shared"), FileTimes { accessed_ms: None, modified_ms: Some(t_sub) }).await.unwrap();
+    root.mkdir("sym_src");
+    root.symlink("../src/a.txt", "sym_src/file_link");
+    root.symlink("../shared", "sym_src/dir_a");
+    root.symlink("../shared", "sym_src/dir_b");
+
+    fs.copy_with(root.url("sym_src"), root.url("sym_deref"), CopyOptions { recursive: true, dereference: true, preserve_timestamps: true, ..Default::default() }).await.unwrap();
+    assert_eq!(fs.lstat(root.url("sym_deref/file_link")).await.unwrap().entry_type, EntryType::File);
+    assert_eq!(fs.read_text(root.url("sym_deref/file_link")).await.unwrap(), "local-alpha");
+    assert_eq!(fs.stat(root.url("sym_deref/file_link")).await.unwrap().mtime_ms, t_file_a);
+    for d in ["dir_a", "dir_b"] {
+      assert_eq!(fs.lstat(root.url(&format!("sym_deref/{d}"))).await.unwrap().entry_type, EntryType::Directory);
+      assert_eq!(fs.read_text(root.url(&format!("sym_deref/{d}/item.txt"))).await.unwrap(), "shared-local");
+      assert_eq!(fs.stat(root.url(&format!("sym_deref/{d}/item.txt"))).await.unwrap().mtime_ms, t_file_b);
+      assert_eq!(fs.stat(root.url(&format!("sym_deref/{d}"))).await.unwrap().mtime_ms, t_sub);
+    }
+
+    // Broken symlink under dereference: true returns NotFound.
+    root.mkdir("broken_src");
+    root.symlink("nonexistent.txt", "broken_src/dangling");
+    assert_eq!(fs.copy_with(root.url("broken_src"), root.url("broken_dst"), CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::NotFound);
+
+    // Symlink cycle (ancestor back-link and mutual 2-cycle) under dereference: true returns InvalidPath.
+    root.mkdir("cycle_src/sub");
+    root.symlink("..", "cycle_src/sub/back");
+    assert_eq!(fs.copy_with(root.url("cycle_src"), root.url("cycle_dst"), CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::InvalidPath);
+    root.mkdir("mutual/a");
+    root.mkdir("mutual/b");
+    root.symlink("../b", "mutual/a/to_b");
+    root.symlink("../a", "mutual/b/to_a");
+    assert_eq!(fs.copy_with(root.url("mutual"), root.url("mutual_dst"), CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::InvalidPath);
+
+    // Confined LocalFs rejects escaping file and directory symlinks under dereference: true with InterceptDenied.
+    let cfs = confined_local_fs(&root.url(""), FsPermissionSet::ALL);
+    let out_str = outside.path().to_string_lossy().to_string();
+    root.mkdir("esc_file_src");
+    root.symlink(&secret, "esc_file_src/leak.txt");
+    let e_file = cfs.copy_with(root.url("esc_file_src"), root.url("esc_file_dst"), CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err();
+    assert_eq!(e_file.code, FsErrorCode::InterceptDenied);
+    assert!(!e_file.message.contains(&out_str));
+    assert!(!root.join("esc_file_dst/leak.txt").exists());
+
+    root.mkdir("esc_dir_src");
+    root.symlink(outside.path(), "esc_dir_src/out_dir");
+    let e_dir = cfs.copy_with(root.url("esc_dir_src"), root.url("esc_dir_dst"), CopyOptions { recursive: true, dereference: true, ..Default::default() }).await.unwrap_err();
+    assert_eq!(e_dir.code, FsErrorCode::InterceptDenied);
+    assert!(!e_dir.message.contains(&out_str));
+    assert!(!root.join("esc_dir_dst/out_dir").exists());
   }
 }

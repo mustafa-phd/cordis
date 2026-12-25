@@ -52,10 +52,12 @@ pub struct CopyOptions {
   pub recursive: bool,
   pub force: bool,
   pub error_on_exist: bool,
+  pub dereference: bool,
+  pub preserve_timestamps: bool,
 }
 impl Default for CopyOptions {
   fn default() -> Self {
-    Self { recursive: false, force: true, error_on_exist: false }
+    Self { recursive: false, force: true, error_on_exist: false, dereference: false, preserve_timestamps: false }
   }
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
