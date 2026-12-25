@@ -4369,6 +4369,122 @@ mod middleware_and_security {
     assert_eq!((res_sc.status_code(), res_sc.is_finalized()), (418, false));
   }
 
+  #[tokio::test]
+  async fn outer_headers_tuple_overrides_typed_responses_and_short_circuits_on_inner_error() {
+    use cordis_server::http::sse::SseEvent;
+    use cordis_server::{Headers, IntoResponse, Json, Postcard, Redirect, Response, RouteOptions, Sse, StatusCode, typed_handler};
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct Payload {
+      ok: bool,
+    }
+    struct FailingSerialize;
+    impl Serialize for FailingSerialize {
+      fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("forced serialization failure"))
+      }
+    }
+
+    let (ctx, srv) = in_mem(ServerConfig::default());
+    srv
+      .get(
+        &ctx,
+        "/json",
+        typed_handler(|_| async {
+          let h = crate::common::hdrs(&[("content-type", "application/problem+json"), ("x-outer", "1")]);
+          (h, Json(Payload { ok: true }))
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+    srv
+      .get(
+        &ctx,
+        "/postcard",
+        typed_handler(|_| async {
+          let h = crate::common::hdrs(&[("content-type", "application/vnd.custom+postcard")]);
+          (h, Postcard(Payload { ok: true }))
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+    srv
+      .get(
+        &ctx,
+        "/redirect",
+        typed_handler(|_| async {
+          let h = crate::common::hdrs(&[("location", "/outer-dest"), ("cache-control", "no-store")]);
+          (h, Redirect::to("/inner-dest"))
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+    srv
+      .get(
+        &ctx,
+        "/sse",
+        typed_handler(|_| async {
+          let h = crate::common::hdrs(&[("cache-control", "no-store"), ("content-type", "text/event-stream; charset=utf-8")]);
+          let stream = futures_util::stream::iter(vec![Ok::<SseEvent, ServerError>(SseEvent::new().data("hi"))]);
+          (h, Sse::new(stream))
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+    srv
+      .get(
+        &ctx,
+        "/nested",
+        typed_handler(|_| async {
+          let mut inner_h = Headers::new().with("x-layer", "inner").with("x-keep", "inner-only");
+          inner_h.append("set-cookie", "a=1; Path=/");
+          let mut outer_h = Headers::new().with("x-layer", "outer").with("content-type", "application/vnd.nested+json");
+          outer_h.append("set-cookie", "b=2; Path=/");
+          (StatusCode::CREATED, (outer_h, (inner_h, Json(Payload { ok: true }))))
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+
+    let r_json = srv.inject(Request::get("/json")).await;
+    assert_eq!(r_json.headers.get_all("content-type"), vec!["application/problem+json"]);
+    assert_eq!(r_json.headers.get("x-outer"), Some("1"));
+
+    let r_pc = srv.inject(Request::get("/postcard")).await;
+    assert_eq!(r_pc.headers.get_all("content-type"), vec!["application/vnd.custom+postcard"]);
+
+    let r_redir = srv.inject(Request::get("/redirect")).await;
+    assert_eq!(r_redir.status, 303);
+    assert_eq!(r_redir.headers.get_all("location"), vec!["/outer-dest"]);
+    assert_eq!(r_redir.headers.get("cache-control"), Some("no-store"));
+
+    let r_sse = srv.inject(Request::get("/sse")).await;
+    assert_eq!(r_sse.headers.get_all("content-type"), vec!["text/event-stream; charset=utf-8"]);
+    assert_eq!(r_sse.headers.get_all("cache-control"), vec!["no-store"]);
+    assert_eq!(r_sse.into_text().await.unwrap(), "data: hi\n\n");
+
+    let r_nested = srv.inject(Request::get("/nested")).await;
+    assert_eq!(r_nested.status, 201);
+    assert_eq!(r_nested.headers.get_all("content-type"), vec!["application/vnd.nested+json"]);
+    assert_eq!(r_nested.headers.get_all("x-layer"), vec!["outer"]);
+    assert_eq!(r_nested.headers.get("x-keep"), Some("inner-only"));
+    assert_eq!(r_nested.headers.get_all("set-cookie"), vec!["a=1; Path=/", "b=2; Path=/"]);
+
+    // Inner IntoResponse error must short-circuit without mutating Response headers.
+    let res_err = Response::new();
+    let outer = crate::common::hdrs(&[("x-should-not-apply", "1"), ("content-type", "application/problem+json")]);
+    assert!((outer, Json(FailingSerialize)).into_response(&res_err).is_err());
+    assert!(!res_err.has_header("x-should-not-apply"));
+    assert!(!res_err.has_header("content-type"));
+    assert!(!res_err.is_finalized());
+
+    let res_redir_err = Response::new();
+    assert!((crate::common::hdrs(&[("x-should-not-apply", "1")]), Redirect::to("")).into_response(&res_redir_err).is_err());
+    assert!(!res_redir_err.has_header("x-should-not-apply"));
+    assert!(!res_redir_err.is_finalized());
+  }
+
   async fn read_keep_alive_response(stream: &mut tokio::net::TcpStream) -> (u16, Vec<u8>) {
     let mut raw = Vec::new();
     let mut buf = [0u8; 1024];

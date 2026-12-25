@@ -3572,4 +3572,90 @@ mod hardening_and_perf {
     }
     ctx.fiber().dispose().await.unwrap();
   });
+
+  #[cfg(feature = "tls")]
+  http_test!(concurrent_warm_and_cold_same_host_requests_do_not_steal_connect_deadlines, {
+    use crate::common::tls_pki::{build_default_tls_server_config, test_tls_config};
+    use cordis_http::{HttpConfig, NtexTransportConfig};
+    use std::io::{Read, Write};
+    use tokio::sync::Notify;
+
+    let slow_received = Arc::new(Notify::new());
+    let slow_release = Arc::new(Notify::new());
+    let conn_idx = Arc::new(AtomicUsize::new(0));
+    let tls_cfg = build_default_tls_server_config();
+    let (slow_rx_s, slow_rel_s, conn_idx_s) = (Arc::clone(&slow_received), Arc::clone(&slow_release), Arc::clone(&conn_idx));
+    // Connection 1 completes TLS and serves /warm + /slow-warm; subsequent connections stall during TLS handshake.
+    let server = spawn_raw_server(move |tcp| {
+      let (tls_cfg, slow_rx, slow_rel, idx) = (Arc::clone(&tls_cfg), Arc::clone(&slow_rx_s), Arc::clone(&slow_rel_s), conn_idx_s.fetch_add(1, Ordering::SeqCst));
+      async move {
+        if idx > 0 {
+          let _hold = tcp;
+          std::future::pending::<()>().await;
+          return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+          let Ok(std_tcp) = tcp.into_std() else { return };
+          let _ = (std_tcp.set_nonblocking(false), std_tcp.set_read_timeout(Some(Duration::from_secs(5))), std_tcp.set_write_timeout(Some(Duration::from_secs(5))));
+          let Ok(mut conn) = rustls::ServerConnection::new(tls_cfg) else { return };
+          let mut tcp_ref = &std_tcp;
+          let mut stream = rustls::Stream::new(&mut conn, &mut tcp_ref);
+          let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
+          loop {
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+              match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+              }
+            }
+            let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+            buf.drain(..head_end);
+            let body: &[u8] = if head.starts_with("GET /warm ") {
+              b"warm-ok"
+            } else if head.starts_with("GET /slow-warm ") {
+              slow_rx.notify_one();
+              tokio::runtime::Handle::current().block_on(slow_rel.notified());
+              b"slow-warm-ok"
+            } else {
+              b"reuse-ok"
+            };
+            if stream.write_all(&http_ok_response(body, true)).is_err() || stream.flush().is_err() {
+              return;
+            }
+          }
+        })
+        .await;
+      }
+    })
+    .await;
+
+    let (ctx, http) = http_with_ntex(HttpConfig::default().with_tls(test_tls_config()), NtexTransportConfig::new().workers(1).tls(test_tls_config()));
+    let base = format!("https://localhost:{}", server.port());
+    // 1. Warm the keep-alive TLS connection.
+    assert_eq!(http.get(format!("{base}/warm")).connect_timeout(2_000).headers_timeout(5_000).send().await.unwrap().text().await.unwrap(), "warm-ok");
+    assert_eq!(server.accepted_conns(), 1);
+
+    // 2. Start a warm keep-alive request with a very short connect_timeout (25ms) that stays in flight past 25ms.
+    let slow_fut = http.get(format!("{base}/slow-warm")).connect_timeout(25).headers_timeout(5_000).send();
+    tokio::pin!(slow_fut);
+    tokio::select! {
+      res = &mut slow_fut => panic!("warm slow request finished before server received it: {res:?}"),
+      () = slow_received.notified() => {}
+    }
+    // 3. Concurrently launch a cold request to the SAME host with connect_timeout=90ms.
+    //    It must NOT steal the warm request's expired 25ms deadline, and must time out at 90ms.
+    let cold_err = tokio::select! {
+      res = &mut slow_fut => panic!("warm slow request should still be waiting for headers: {res:?}"),
+      res = timed(http.get(format!("{base}/cold-1")).connect_timeout(90).headers_timeout(5_000).send(), "cold request must enforce its own 90ms connect_timeout") => res.unwrap_err(),
+    };
+    assert_timeout(&cold_err, 90);
+    // 4. Release the warm request and verify keep-alive connection reuse still works.
+    slow_release.notify_one();
+    assert_eq!(slow_fut.await.unwrap().text().await.unwrap(), "slow-warm-ok");
+    let before_reuse = server.accepted_conns();
+    assert_eq!(http.get(format!("{base}/reuse")).connect_timeout(1_000).headers_timeout(5_000).send().await.unwrap().text().await.unwrap(), "reuse-ok");
+    assert_eq!(server.accepted_conns(), before_reuse, "warm keep-alive connection must remain reusable after concurrent cold connect timeout");
+    ctx.fiber().dispose().await.unwrap();
+  });
 }

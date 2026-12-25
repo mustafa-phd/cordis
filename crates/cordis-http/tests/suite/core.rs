@@ -1205,6 +1205,41 @@ mod client_and_requests {
       (srv, rx)
     }
 
+    http_test!(headers_override_from_replaces_keys_preserves_multi_values_set_cookie_and_fast_paths, {
+      // 1. Empty other is a no-op.
+      let mut base = HttpHeaders::new().with("content-type", "application/json");
+      base.override_from(&HttpHeaders::new());
+      assert_eq!(base.get_all("content-type"), vec!["application/json"]);
+
+      // 2. Empty self takes other via fast path.
+      let mut empty = HttpHeaders::new();
+      let mut incoming = HttpHeaders::new().with("content-type", "application/problem+json");
+      incoming.append("vary", "origin");
+      incoming.append("vary", "accept-encoding");
+      incoming.append("set-cookie", "outer=1; Path=/");
+      empty.override_from(&incoming);
+      assert_eq!(empty.get_all("content-type"), vec!["application/problem+json"]);
+      assert_eq!(empty.get_all("vary"), vec!["origin", "accept-encoding"]);
+      assert_eq!(empty.get_all("set-cookie"), vec!["outer=1; Path=/"]);
+
+      // 3. Non-empty self: colliding non-set-cookie keys are replaced (preserving multi-values in other),
+      //    set-cookie is preserved & appended, and non-colliding keys in self are preserved.
+      let mut dst = HttpHeaders::new().with("content-type", "application/json").with("x-keep", "yes");
+      dst.append("vary", "accept");
+      dst.append("set-cookie", "inner=1; Path=/");
+      let mut src = HttpHeaders::new().with("Content-Type", "application/problem+json");
+      src.append("Vary", "origin");
+      src.append("Vary", "accept-encoding");
+      src.append("Set-Cookie", "outer=2; Path=/");
+      src.append("Set-Cookie", "outer=3; Path=/");
+      dst.override_from(&src);
+
+      assert_eq!(dst.get_all("content-type"), vec!["application/problem+json"]);
+      assert_eq!(dst.get_all("vary"), vec!["origin", "accept-encoding"]);
+      assert_eq!(dst.get_all("set-cookie"), vec!["inner=1; Path=/", "outer=2; Path=/", "outer=3; Path=/"]);
+      assert_eq!(dst.get_all("x-keep"), vec!["yes"]);
+    });
+
     http_test!(multi_value_headers_patch_merge_postcard_and_transport, {
       // 1. HeaderPatch::append / set / omit & HttpHeaders multi-value operations + postcard round-trip
       let patch1 = HeaderPatch::new().set("X-Trace", "first").append("Cookie", "a=1").append("Cookie", "b=2").append("Accept", "text/html").append("Accept", "application/json");

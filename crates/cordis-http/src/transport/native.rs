@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -18,7 +18,7 @@ use ntex::client::{Client, ClientConfig, error::ClientError};
 use ntex::connect::{Connect, ConnectError, Connector as TcpConnector};
 use ntex::http::Method;
 use ntex::http::header::{CONNECTION, CONTENT_LENGTH, HOST, HeaderValue, PROXY_AUTHORIZATION, TRANSFER_ENCODING};
-use ntex::io::{Base, Filter, Io, IoConfig};
+use ntex::io::{Base, Filter, FilterBuf, FilterLayer, Io, IoConfig, Layer};
 use ntex::service::{Ctx, Service};
 use ntex::time::{Millis, Seconds, timeout};
 #[cfg(feature = "tls")]
@@ -43,6 +43,7 @@ use crate::url::{check_redirect_scheme, sanitize_parsed_url};
 
 const H1_KEEP_ALIVE_SECS: u64 = 60;
 const INLINE_BODY_LIMIT: usize = 64 * 1024;
+const AUTHORITY_TARGET_LIMIT: usize = 4096;
 
 crate::fwd_methods! {
   fn net_err(m: &str, u: &str, r: impl Into<String>) -> HttpError { HttpError::network(m, u, r, None) }
@@ -52,90 +53,137 @@ crate::fwd_methods! {
   fn is_stale_disconnect(e: &ClientError) -> bool { match e { ClientError::Connect(ntex::client::error::ConnectError::Disconnected(None)) => true, ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_e))) | ClientError::Send(io_e) => matches!(io_e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionAborted), _ => false } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ConnectDeadlineKey {
-  host: String,
-  port: u16,
-  addr: Option<SocketAddr>,
-}
-
-fn norm_connect_host(host: &str) -> String {
-  host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase()
-}
-
-type ConnectDeadlineMap = HashMap<ConnectDeadlineKey, Vec<(u64, Option<(Instant, u64)>)>>;
+type ConnectDeadlineSlot = Rc<Cell<Option<(Instant, u64)>>>;
+type PendingConnectDeadlines = Rc<RefCell<VecDeque<Option<(Instant, u64)>>>>;
 
 #[derive(Clone, Default)]
-struct ConnectDeadlines {
-  next_id: Rc<Cell<u64>>,
-  entries: Rc<RefCell<ConnectDeadlineMap>>,
+struct ConnectDeadlineState {
+  active: ConnectDeadlineSlot,
+  pending: PendingConnectDeadlines,
+  write_epoch: Rc<Cell<u64>>,
 }
 
-impl ConnectDeadlines {
-  fn push(&self, key: ConnectDeadlineKey, timeout_ms: Option<u64>) -> ConnectDeadlineGuard {
-    let id = self.next_id.get().wrapping_add(1);
-    self.next_id.set(id);
-    let spec = timeout_ms.filter(|&ms| ms > 0).and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)).map(|dl| (dl, ms)));
-    self.entries.borrow_mut().entry(key.clone()).or_default().push((id, spec));
-    ConnectDeadlineGuard { entries: Rc::clone(&self.entries), key, id }
+#[derive(Debug)]
+struct ConnWriteTracker(Rc<Cell<u64>>);
+
+impl FilterLayer for ConnWriteTracker {
+  fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+    buf.with_read_buffers(|src, dst| {
+      if let Some(b) = src.take()
+        && !b.is_empty()
+      {
+        if dst.is_empty() {
+          *dst = b;
+        } else {
+          dst.extend_from_slice(&b);
+        }
+      }
+    });
+    Ok(())
   }
 
-  fn take(&self, key: &ConnectDeadlineKey) -> Option<(Instant, u64)> {
-    let mut map = self.entries.borrow_mut();
-    let list = map.get_mut(key)?;
-    let (_, spec) = list.pop()?;
-    if list.is_empty() {
-      map.remove(key);
-    }
-    spec
+  fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+    self.0.set(self.0.get().wrapping_add(1));
+    buf.with_write_buffers(|src, dst| {
+      if !src.is_empty() {
+        src.move_to(dst);
+      }
+    });
+    Ok(())
   }
 }
 
-struct ConnectDeadlineGuard {
-  entries: Rc<RefCell<ConnectDeadlineMap>>,
-  key: ConnectDeadlineKey,
-  id: u64,
+struct RestoreConnectDeadline<'a> {
+  slot: &'a Cell<Option<(Instant, u64)>>,
+  prev: Option<(Instant, u64)>,
 }
 
-impl Drop for ConnectDeadlineGuard {
+impl Drop for RestoreConnectDeadline<'_> {
   fn drop(&mut self) {
-    let mut map = self.entries.borrow_mut();
-    if let Some(list) = map.get_mut(&self.key) {
-      if let Some(pos) = list.iter().rposition(|(id, _)| *id == self.id) {
-        list.remove(pos);
-      }
-      if list.is_empty() {
-        map.remove(&self.key);
+    self.slot.set(self.prev);
+  }
+}
+
+async fn with_connect_deadline<F, T>(state: ConnectDeadlineState, deadline: Option<(Instant, u64)>, fut: F) -> Result<T, NtexError<ClientError>>
+where
+  F: Future<Output = Result<T, NtexError<ClientError>>>,
+{
+  futures_util::pin_mut!(fut);
+  let mut connected = false;
+  let mut pushed_pending = false;
+  let mut connect_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+  future::poll_fn(|cx| {
+    let prev = state.active.replace(deadline);
+    let _restore = RestoreConnectDeadline { slot: &state.active, prev };
+    let w0 = state.write_epoch.get();
+    if let std::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
+      return std::task::Poll::Ready(res);
+    }
+    if !connected {
+      if state.write_epoch.get() != w0 {
+        connected = true;
+        connect_sleep = None;
+      } else {
+        if !pushed_pending {
+          pushed_pending = true;
+          let mut q = state.pending.borrow_mut();
+          if q.len() >= 256 {
+            q.pop_front();
+          }
+          q.push_back(deadline);
+        }
+        if let Some((dl, ms)) = deadline {
+          let rem = dl.saturating_duration_since(Instant::now());
+          if rem.is_zero() {
+            return std::task::Poll::Ready(Err(NtexError::from(ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io::Error::new(
+              io::ErrorKind::TimedOut,
+              format!("connect timeout after {ms}ms"),
+            )))))));
+          }
+          let sl = connect_sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(rem)));
+          if sl.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Err(NtexError::from(ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io::Error::new(
+              io::ErrorKind::TimedOut,
+              format!("connect timeout after {ms}ms"),
+            )))))));
+          }
+        }
       }
     }
-  }
+    std::task::Poll::Pending
+  })
+  .await
 }
 
 #[derive(Clone)]
 struct TimeoutConnector<S> {
   inner: S,
-  deadlines: ConnectDeadlines,
+  deadlines: ConnectDeadlineState,
 }
-impl<S> Service<SharedCfg, Connect<ntex::url::Url>> for TimeoutConnector<S>
+impl<F, S> Service<SharedCfg, Connect<ntex::url::Url>> for TimeoutConnector<S>
 where
-  S: Service<SharedCfg, Connect<ntex::url::Url>, Error = NtexError<ConnectError>>,
+  F: Filter,
+  S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>>,
 {
-  type Res = S::Res;
+  type Res = Io<Layer<ConnWriteTracker, F>>;
   type Error = NtexError<ConnectError>;
 
-  async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
-    let key = ConnectDeadlineKey { host: norm_connect_host(req.host()), port: req.port(), addr: req.addrs().next() };
-    let deadline = self.deadlines.take(&key);
-    let fut = ctx.call(&self.inner, req);
-    match deadline {
-      Some((dl, ms)) => {
-        let rem = dl.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-          return Err(conn_err(io::ErrorKind::TimedOut, format!("connect timeout after {ms}ms")));
+  fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> impl Future<Output = Result<Self::Res, Self::Error>> {
+    let deadline = self.deadlines.active.get().or_else(|| self.deadlines.pending.borrow_mut().pop_front().flatten());
+    let write_epoch = Rc::clone(&self.deadlines.write_epoch);
+    async move {
+      let fut = ctx.call(&self.inner, req);
+      let io = match deadline {
+        Some((dl, ms)) => {
+          let rem = dl.saturating_duration_since(Instant::now());
+          if rem.is_zero() {
+            return Err(conn_err(io::ErrorKind::TimedOut, format!("connect timeout after {ms}ms")));
+          }
+          timeout(rem, fut).await.map_err(|_| conn_err(io::ErrorKind::TimedOut, format!("connect timeout after {ms}ms")))??
         }
-        timeout(rem, fut).await.map_err(|_| conn_err(io::ErrorKind::TimedOut, format!("connect timeout after {ms}ms")))?
-      }
-      None => fut.await,
+        None => fut.await?,
+      };
+      Ok(io.add_filter(ConnWriteTracker(write_epoch)))
     }
   }
 }
@@ -165,7 +213,7 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for SsrfDirectConnector {
 }
 
 fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>> + Clone + 'static>(
-  conn: C, tls: &TlsArg, tag: &'static str, no_ka: bool, lifetime_secs: Option<u16>, deadlines: ConnectDeadlines,
+  conn: C, tls: &TlsArg, tag: &'static str, no_ka: bool, lifetime_secs: Option<u16>, deadlines: ConnectDeadlineState,
 ) -> Client {
   let b = Client::builder().connector(TimeoutConnector { inner: conn.clone(), deadlines: deadlines.clone() });
   #[cfg(feature = "tls")]
@@ -430,23 +478,98 @@ enum PoolKeyTarget {
   Direct,
   Proxy { is_https: bool, proxy_https: bool, host: String, port: u16, proxy_addr: Option<SocketAddr>, auth: Option<[u8; 32]> },
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PoolTargetIsolation {
+  Shared,
+  Isolated(Option<SocketAddr>),
+}
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ClientPoolKey {
   base: PoolKeyBase,
   target: PoolKeyTarget,
+  isolation: PoolTargetIsolation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AuthorityTargetKey {
+  pool: ClientPoolKey,
+  is_https: bool,
+  host: String,
+  port: u16,
+}
+
+struct AuthorityTargetRegistry {
+  entries: HashMap<AuthorityTargetKey, (Option<SocketAddr>, Instant)>,
+  order: VecDeque<AuthorityTargetKey>,
+  cap: usize,
+}
+
+impl AuthorityTargetRegistry {
+  fn with_capacity(cap: usize) -> Self {
+    Self { entries: HashMap::with_capacity(cap.min(64)), order: VecDeque::new(), cap }
+  }
+
+  fn clear(&mut self) {
+    self.entries.clear();
+    self.order.clear();
+  }
+
+  fn resolve(&mut self, key: AuthorityTargetKey, target: Option<SocketAddr>, ttl: Duration) -> PoolTargetIsolation {
+    let now = Instant::now();
+    let exp = now.checked_add(ttl).unwrap_or(now);
+    if let Some((bound, bound_exp)) = self.entries.get_mut(&key) {
+      if *bound == target {
+        *bound_exp = exp;
+        return PoolTargetIsolation::Shared;
+      }
+      if *bound_exp <= now {
+        *bound = target;
+        *bound_exp = exp;
+        return PoolTargetIsolation::Shared;
+      }
+      return PoolTargetIsolation::Isolated(target);
+    }
+    if self.entries.len() >= self.cap {
+      let mut checked = 0usize;
+      while self.entries.len() >= self.cap && checked < 4 {
+        let Some(oldest) = self.order.pop_front() else {
+          break;
+        };
+        checked += 1;
+        if self.entries.get(&oldest).is_some_and(|(_, e)| *e <= now) {
+          self.entries.remove(&oldest);
+        } else if self.entries.contains_key(&oldest) {
+          self.order.push_back(oldest);
+        }
+      }
+      if self.entries.len() >= self.cap {
+        return PoolTargetIsolation::Isolated(target);
+      }
+    }
+    self.entries.insert(key.clone(), (target, exp));
+    self.order.push_back(key);
+    PoolTargetIsolation::Shared
+  }
 }
 
 #[derive(Clone)]
 struct WorkerEnv {
   pool: Rc<RefCell<LruCache<ClientPoolKey, Client>>>,
-  connect_deadlines: ConnectDeadlines,
+  authority_targets: Rc<RefCell<AuthorityTargetRegistry>>,
+  deadlines: ConnectDeadlineState,
   dns: SsrfDnsCache,
   pin_ttl: Duration,
 }
 
 fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, dns: SsrfDnsCache, pin_ttl: Duration) {
   ntex::rt::System::new("cordis-http", ntex::rt::DefaultRuntime).block_on(async move {
-    let env = WorkerEnv { pool: Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1)))), connect_deadlines: ConnectDeadlines::default(), dns, pin_ttl };
+    let env = WorkerEnv {
+      pool: Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1)))),
+      authority_targets: Rc::new(RefCell::new(AuthorityTargetRegistry::with_capacity(AUTHORITY_TARGET_LIMIT))),
+      deadlines: ConnectDeadlineState::default(),
+      dns,
+      pin_ttl,
+    };
     while let Some(cmd) = rx.recv().await {
       match cmd {
         WorkerCmd::Fetch { url, init, tls, tls_digest, reply } => {
@@ -455,6 +578,8 @@ fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, dns: 
         }
         WorkerCmd::Shutdown => {
           env.pool.borrow_mut().drain_all();
+          env.authority_targets.borrow_mut().clear();
+          env.deadlines.pending.borrow_mut().clear();
           break;
         }
       }
@@ -526,14 +651,25 @@ fn map_client_err(e: &ClientError, init: &FetchInit, url_str: &str, req_to: Opti
   }
 }
 
+fn keep_alive_ttl(bp: bool, no_ka: bool, pin_ttl: Duration) -> (Option<u16>, Duration) {
+  if no_ka {
+    (None, Duration::ZERO)
+  } else if bp && !pin_ttl.is_zero() {
+    let lt = pin_ttl.as_secs().clamp(1, u16::MAX as u64) as u16;
+    (Some(lt), Duration::from_secs(u64::from(lt).saturating_add(1)))
+  } else {
+    (None, Duration::from_secs(H1_KEEP_ALIVE_SECS + 1))
+  }
+}
+
 fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKey, tls: &TlsArg) -> Client {
   let mut pool = env.pool.borrow_mut();
   if let Some(client) = pool.get(key) {
     return client.clone();
   }
   let PoolKeyBase { no_ka, bp, lb, .. } = key.base;
-  let lifetime_secs = (bp && !no_ka && !env.pin_ttl.is_zero()).then(|| env.pin_ttl.as_secs().clamp(1, u16::MAX as u64) as u16);
-  let deadlines = env.connect_deadlines.clone();
+  let (lifetime_secs, _) = keep_alive_ttl(bp, no_ka, env.pin_ttl);
+  let deadlines = env.deadlines.clone();
   let client = match (&key.target, &init.proxy) {
     (PoolKeyTarget::Proxy { is_https: true, proxy_https, proxy_addr, .. }, Some(proxy)) => build_ntex_client(
       ProxyConnectConnector { base: ProxyBase::new(proxy.host.clone(), proxy.port, *proxy_addr, bp, *proxy_https, tls), auth: proxy.authorization.clone(), sanitized: proxy.sanitized_url.clone() },
@@ -626,7 +762,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       dns_gen: if init.block_private_ips { env.dns.generation() } else { 0 },
     };
     let proxy_auth_digest = init.proxy.as_ref().and_then(|p| p.auth_digest());
-    let pool_key = ClientPoolKey {
+    let shared_pool_key = ClientPoolKey {
       base: base_key,
       target: match &init.proxy {
         Some(proxy) => {
@@ -634,14 +770,19 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
         }
         None => PoolKeyTarget::Direct,
       },
+      isolation: PoolTargetIsolation::Shared,
+    };
+    let (_, authority_ttl) = keep_alive_ttl(init.block_private_ips, no_ka, env.pin_ttl);
+    let authority_key = AuthorityTargetKey {
+      pool: shared_pool_key.clone(),
+      is_https,
+      host: url.host_str().unwrap_or("").to_ascii_lowercase(),
+      port: url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }),
     };
     let proxy_auth = init.proxy.as_ref().filter(|_| !is_https && !init.headers.as_ntex().contains_key(&PROXY_AUTHORIZATION)).and_then(|p| p.authorization.as_deref());
     let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
     let can_retry_stale = matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE) && init.body.is_replayable() && !wants_close && !is_https;
     let add_close = init.keep_alive == Some(false) && !init.headers.as_ntex().contains_key(&CONNECTION);
-    let connect_host = norm_connect_host(url.host_str().unwrap_or(""));
-    let connect_port = url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 });
-    let client = get_or_build_client(&env, &init, &pool_key, &tls);
 
     let send_once = |client: &Client, body: RequestBody, addr: Option<SocketAddr>| {
       let mut req = client.request(method.clone(), url.as_str());
@@ -660,10 +801,8 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       if add_close {
         req.headers_mut().append(CONNECTION, HeaderValue::from_static("close"));
       }
-      let deadlines = env.connect_deadlines.clone();
-      let deadline_key = ConnectDeadlineKey { host: connect_host.clone(), port: connect_port, addr };
-      async move {
-        let _deadline_guard = deadlines.push(deadline_key, connect_timeout);
+      let deadline = connect_timeout.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)).map(|dl| (dl, ms)));
+      with_connect_deadline(env.deadlines.clone(), deadline, async move {
         match body {
           RequestBody::Empty => req.send().await,
           RequestBody::Bytes { data, .. } => req.send_body(bytes_to_native(data)).await,
@@ -672,7 +811,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
             req.send_stream(s.map(|r| r.map(bytes_to_native).map_err(|e| io::Error::other(e.to_string())))).await
           }
         }
-      }
+      })
     };
 
     let addr_count = resolved_pinned.as_ref().map_or(1, Vec::len);
@@ -687,6 +826,9 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     for idx in 0..addr_count {
       let attempt_to = remaining_to()?;
       let addr = resolved_pinned.as_ref().map(|v| v[idx]);
+      let isolation = if no_ka { PoolTargetIsolation::Shared } else { env.authority_targets.borrow_mut().resolve(authority_key.clone(), addr, authority_ttl) };
+      let attempt_pool_key = if isolation == PoolTargetIsolation::Shared { shared_pool_key.clone() } else { ClientPoolKey { isolation, ..shared_pool_key.clone() } };
+      let client = get_or_build_client(&env, &init, &attempt_pool_key, &tls);
       let is_last = idx + 1 == addr_count;
       let attempt_body = if !is_last || can_retry_stale { init.body.try_clone_replayable().unwrap_or_else(|| std::mem::take(&mut init.body)) } else { std::mem::take(&mut init.body) };
       let res = match run_with_timeout_and_abort(send_once(&client, attempt_body, addr), attempt_to, init.signal.as_ref(), &init.method, &url_str).await {
