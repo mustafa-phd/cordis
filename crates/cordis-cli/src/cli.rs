@@ -610,6 +610,56 @@ define_opts! {
   #[derive(Eq)] pub struct VerifyWasmOptions { wasm_path: String, sig_path: Option<String>, trust_keys: Vec<String>, plugin_name: Option<String>, manifest_path: Option<String> }
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+impl Default for DevOptions {
+  fn default() -> Self {
+    Self {
+      config: WorkerConfig::default(),
+      build: BuildRunOptions::default(),
+      plugins: Vec::new(),
+      skip_build: false,
+      debounce_ms: DEFAULT_DEV_DEBOUNCE_MS,
+      hmr_port: DEFAULT_DEV_HMR_PORT,
+      hmr_port_explicit: false,
+      no_hmr: false,
+      env: EnvLoadOptions::default(),
+    }
+  }
+}
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+impl Default for BuildOptions {
+  fn default() -> Self {
+    Self {
+      path: crate::DEFAULT_CONFIG_PATH.into(),
+      build: BuildRunOptions::default(),
+      env: EnvLoadOptions::default(),
+      config_overrides: Vec::new(),
+      plugins: Vec::new(),
+      trust_keys: Vec::new(),
+      allow_unsigned_wasm: false,
+      json: false,
+      watch: false,
+      run: false,
+    }
+  }
+}
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+impl Default for DoctorOptions {
+  fn default() -> Self {
+    Self {
+      path: crate::DEFAULT_CONFIG_PATH.into(),
+      target: None,
+      extra_plugins: Vec::new(),
+      trust_keys: Vec::new(),
+      allow_unsigned_wasm: false,
+      env: EnvLoadOptions::default(),
+      config_overrides: Vec::new(),
+      json: false,
+      fix: false,
+      dry_run: false,
+    }
+  }
+}
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManifestAction {
   Compile { input_path: String, out_path: Option<String> },

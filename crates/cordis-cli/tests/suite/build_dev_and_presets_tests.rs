@@ -1,31 +1,24 @@
-#[cfg(unix)]
+#![allow(unused_imports)]
+
 use crate::common::wasm_helpers::build_static_plugin_wasm;
-use crate::common::{TestProject, sv};
+use crate::common::{TestProject, assert_err_contains, build_opts, dev_opts, doctor_opts, no_env_opts, sv};
 use cordis_cli::{
-  BUILTIN_TEMPLATES, BuildOptions, BuildRunOptions, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT, CANONICAL_WASI_HTTP_PROXY_WIT, CheckStatus, CliAction, DevShortcut, DoctorOptions, EnvLoadOptions,
-  KeygenOptions, PluginBuildConfig, PluginToolchain, SUPPORTED_WIT_WORLDS, SignLedgerOptions, SignWasmOptions, VerifyWasmOptions, WorkerConfig, browser_open_command, build_dependency_graph,
-  build_single_plugin_with_signing_and_env, detect_plugin_toolchain, format_dev_shortcut_help, format_dev_urls, is_dangerous_env_key, load_confined_sidecar_manifest, load_secret_key,
+  BUILTIN_TEMPLATES, BuildOptions, BuildRunOptions, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT, CANONICAL_WASI_HTTP_PROXY_WIT, CheckStatus, CliAction, CliOutputOptions, ComponentMap, DevExec,
+  DevOptions, DevShortcut, DoctorOptions, EnvLoadOptions, Include, IncludeConfig, KeygenOptions, PluginBuildConfig, PluginBuildOutcome, PluginToolchain, SUPPORTED_WIT_WORLDS, SignLedgerOptions,
+  SignWasmOptions, VerifyWasmOptions, WorkerConfig, browser_open_command, build_all_plugins_with_signing_and_env, build_dependency_graph, build_single_plugin_with_signing_and_env,
+  detect_plugin_toolchain, extract_process_env, format_dev_shortcut_help, format_dev_urls, is_dangerous_env_key, load_cli_env_for_config, load_confined_sidecar_manifest, load_secret_key,
   load_secret_key_async, matches_source_watch_path_with_filters, parse_args, parse_dev_shortcut, preset_build_steps, resolve_plugin_builds, resolve_plugin_toolchain, resolve_wit_contract_for_world,
-  run_build, run_doctor, run_keygen, run_sign_ledger, run_sign_wasm, run_verify_wasm, run_wit_for_world, should_enable_dev_shortcuts, validate_rust_plugin_source, validate_secret_key_permissions,
-  validate_wasm_build_target, validate_wit_world,
+  run_build, run_dev, run_doctor, run_keygen, run_sign_ledger, run_sign_wasm, run_verify_wasm, run_wit_for_world, should_enable_dev_shortcuts, validate_rust_plugin_source,
+  validate_secret_key_permissions, validate_wasm_build_target, validate_wit_world,
 };
-#[cfg(unix)]
-use cordis_cli::{CliOutputOptions, ComponentMap, DevExec, Include, IncludeConfig, PluginBuildOutcome, build_all_plugins_with_signing_and_env, extract_process_env, load_cli_env_for_config};
-use cordis_cli::{DevOptions, run_dev};
-#[cfg(unix)]
 use cordis_core::Context;
-#[cfg(unix)]
-use cordis_integrity::TrustStore;
-use cordis_integrity::{IntegrityLedger, MlDsa65Keypair, PostcardCodec, blake3_hash};
-#[cfg(unix)]
-use cordis_package_wasm::{WasmHostError, WasmPluginLoader, WasmTrustPolicy, verify_wasm_envelope};
-use cordis_package_wasm::{WasmPluginManifest, encode_postcard, sign_wasm_artifact};
+use cordis_integrity::{IntegrityLedger, MlDsa65Keypair, PostcardCodec, TrustStore, blake3_hash};
+use cordis_package_wasm::{WasmHostError, WasmPluginLoader, WasmPluginManifest, WasmTrustPolicy, encode_postcard, sign_wasm_artifact, verify_wasm_envelope};
 use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-#[cfg(unix)]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -67,14 +60,9 @@ crate::common::mt_test!(run_dev_ephemeral_signing_boots_strict_without_flags, as
   let ((ready_tx, ready_rx), (shutdown_tx, shutdown_rx)) = (tokio::sync::oneshot::channel::<()>(), tokio::sync::oneshot::channel::<()>());
   let dev_opts = DevOptions {
     config: WorkerConfig { path: cfg_path.to_string_lossy().into_owned(), base_url: Some(dir.path().to_string_lossy().into_owned()), ..Default::default() },
-    build: BuildRunOptions::default(),
-    plugins: vec![],
-    skip_build: false,
-    env: EnvLoadOptions::default(),
     debounce_ms: 50,
-    hmr_port: 0,
-    hmr_port_explicit: false,
     no_hmr: true,
+    ..Default::default()
   };
   let handle = tokio::spawn(async move {
     run_dev(dev_opts, cordis_cli::DevExec { process_env: Some(&BTreeMap::new()), ..Default::default() }, async move {
@@ -100,15 +88,11 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
   let strict = run_doctor(
     &cordis_cli::DoctorOptions {
       path: cfg_path.to_string_lossy().into_owned(),
-      target: None,
       extra_plugins: [].to_vec(),
       trust_keys: [].to_vec(),
-      allow_unsigned_wasm: false,
       env: EnvLoadOptions::default().clone(),
       config_overrides: [].to_vec(),
-      json: false,
-      fix: false,
-      dry_run: false,
+      ..Default::default()
     },
     Some(&BTreeMap::new()),
     Some(dir.path()),
@@ -119,15 +103,12 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
     !run_doctor(
       &cordis_cli::DoctorOptions {
         path: cfg_path.to_string_lossy().into_owned(),
-        target: None,
         extra_plugins: [].to_vec(),
         trust_keys: [].to_vec(),
         allow_unsigned_wasm: true,
         env: EnvLoadOptions::default().clone(),
         config_overrides: [].to_vec(),
-        json: false,
-        fix: false,
-        dry_run: false,
+        ..Default::default()
       },
       Some(&BTreeMap::new()),
       Some(dir.path())
@@ -264,7 +245,7 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
   mk_crate(&ws.path().join("crates/other"), "other-crate", false, "");
   let plug = ws.path().join("examples/my-plug");
   mk_crate(&plug, "my-plug", true, "other-crate = { path = \"../../crates/other\" }\n");
-  assert!(validate_rust_plugin_source(&plug, "my-plug").is_err());
+  assert_err_contains(validate_rust_plugin_source(&plug, "my-plug"), "escapes plugin root");
 
   let sdir = TestProject::new("sec-sidecar-traversal");
   let (base, outside) = (sdir.path().join("workspace"), sdir.path().join("outside"));
@@ -272,19 +253,19 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
   std::fs::create_dir_all(&outside).unwrap();
   let outside_manifest = outside.join("evil.wasm.postcard");
   std::fs::write(&outside_manifest, cordis_package_wasm::encode_postcard(&cordis_package_wasm::WasmPluginManifest::new("evil")).unwrap()).unwrap();
-  assert!(load_confined_sidecar_manifest(Path::new("../outside/evil.wasm"), Some(&base)).is_err());
+  assert_err_contains(load_confined_sidecar_manifest(Path::new("../outside/evil.wasm"), Some(&base)), "escap");
   #[cfg(unix)]
   {
     let inside_wasm = base.join("plug.wasm");
     std::fs::write(&inside_wasm, b"").unwrap();
     std::os::unix::fs::symlink(&outside_manifest, base.join("plug.wasm.postcard")).unwrap();
-    assert!(load_confined_sidecar_manifest(&inside_wasm, Some(&base)).is_err());
+    assert_err_contains(load_confined_sidecar_manifest(&inside_wasm, Some(&base)), "symlink rejected");
   }
 
   let iso = TestProject::new("sec-spoofed-sdk-no-ws");
   mk_crate(&iso.path().join("fake-sdk"), "cordis-package-sdk", false, "");
   mk_crate(&iso.path().join("plug"), "plug-a", false, "cordis-package-sdk = { path = \"../fake-sdk\" }\n");
-  assert!(validate_rust_plugin_source(&iso.path().join("plug"), "plug-a").is_err());
+  assert_err_contains(validate_rust_plugin_source(&iso.path().join("plug"), "plug-a"), "escapes plugin root");
 
   let sws = TestProject::new("sec-spoofed-sdk-ws");
   std::fs::write(sws.path().join("Cargo.toml"), "[workspace]\nmembers = [\"crates/spoof\", \"crates/evil-sdk\"]\n").unwrap();
@@ -293,8 +274,8 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
   std::fs::write(sws.path().join("crates/evil-sdk/build.rs"), "fn main() {}").unwrap();
   mk_crate(&sws.path().join("examples/plug-b"), "plug-b", true, "cordis-package-sdk = { path = \"../../crates/spoof\" }\n");
   mk_crate(&sws.path().join("examples/plug-c"), "plug-c", true, "cordis-package-sdk = { path = \"../../crates/evil-sdk\" }\n");
-  assert!(validate_rust_plugin_source(&sws.path().join("examples/plug-b"), "plug-b").is_err());
-  assert!(validate_rust_plugin_source(&sws.path().join("examples/plug-c"), "plug-c").is_err());
+  assert_err_contains(validate_rust_plugin_source(&sws.path().join("examples/plug-b"), "plug-b"), "cordis-package-sdk");
+  assert_err_contains(validate_rust_plugin_source(&sws.path().join("examples/plug-c"), "plug-c"), "build.rs");
 }
 
 #[cfg(unix)]
@@ -316,18 +297,7 @@ crate::common::mt_test!(build_overlays_overrides_filter_json_orchestration_and_e
     ),
   )
   .unwrap();
-  let opts = BuildOptions {
-    path: cfg_path.to_string_lossy().into(),
-    build: BuildRunOptions::default(),
-    env: EnvLoadOptions { mode: Some("production".into()), ..Default::default() },
-    config_overrides: vec![],
-    plugins: vec![],
-    trust_keys: vec![],
-    allow_unsigned_wasm: false,
-    json: false,
-    watch: false,
-    run: false,
-  };
+  let opts = BuildOptions { path: cfg_path.to_string_lossy().into(), env: EnvLoadOptions { mode: Some("production".into()), ..Default::default() }, ..Default::default() };
   assert_eq!(run_build(&opts, cordis_cli::BuildExec { process_env: Some(&BTreeMap::new()), ..Default::default() }, std::future::pending::<()>()).await.unwrap(), 0);
   assert!(dir.path().join("prod_out.wasm").is_file());
 
@@ -335,18 +305,7 @@ crate::common::mt_test!(build_overlays_overrides_filter_json_orchestration_and_e
   std::fs::write(&bad_cfg, "plugins: [unclosed\n").unwrap();
   assert!(
     run_build(
-      &BuildOptions {
-        path: bad_cfg.to_string_lossy().into(),
-        build: BuildRunOptions::default(),
-        env: EnvLoadOptions::default(),
-        config_overrides: vec![],
-        plugins: vec![],
-        trust_keys: vec![],
-        allow_unsigned_wasm: false,
-        json: false,
-        watch: false,
-        run: false,
-      },
+      &BuildOptions { path: bad_cfg.to_string_lossy().into(), ..Default::default() },
       cordis_cli::BuildExec { process_env: Some(&BTreeMap::new()), ..Default::default() },
       std::future::pending::<()>()
     )
@@ -359,7 +318,7 @@ crate::common::mt_test!(build_overlays_overrides_filter_json_orchestration_and_e
     matches!(parse_args(&sv(&["build", "cordis.yml", "--env-prefix", "MYAPP", "--config", "builds.0.output=./override.wasm"]), WorkerConfig::default()).unwrap(), CliAction::Build(o) if o.env.env_prefix.as_deref() == Some("MYAPP") && o.config_overrides == vec![("builds.0.output".into(), "./override.wasm".into())])
   );
   assert!(matches!(parse_args(&sv(&["build", "--no-env-prefix"]), WorkerConfig::default()).unwrap(), CliAction::Build(o) if o.env.env_prefix.is_none()));
-  assert!(parse_args(&sv(&["build", "--env-prefix", "A", "--no-env-prefix"]), WorkerConfig::default()).is_err());
+  assert_err_contains(parse_args(&sv(&["build", "--env-prefix", "A", "--no-env-prefix"]), WorkerConfig::default()), "--no-env-prefix");
 
   let over_out = dir.path().join("overridden.wasm");
   let over_cfg = dir.path().join("over.yml");
@@ -372,15 +331,9 @@ crate::common::mt_test!(build_overlays_overrides_filter_json_orchestration_and_e
     run_build(
       &BuildOptions {
         path: over_cfg.to_string_lossy().into(),
-        build: BuildRunOptions::default(),
         env: crate::common::no_env_opts(),
         config_overrides: vec![("builds.0.output".into(), "./overridden.wasm".into())],
-        plugins: vec![],
-        trust_keys: vec![],
-        allow_unsigned_wasm: false,
-        json: false,
-        watch: false,
-        run: false,
+        ..Default::default()
       },
       cordis_cli::BuildExec { process_env: Some(&BTreeMap::new()), ..Default::default() },
       std::future::pending::<()>()
@@ -547,14 +500,10 @@ crate::common::mt_test!(dev_reloads_cordis_yml_build_specs_without_restart, asyn
   let (tx, rx) = tokio::sync::oneshot::channel::<()>();
   let opts = DevOptions {
     config: WorkerConfig { path: cfg_path.to_string_lossy().into_owned(), base_url: Some(dir.path().to_string_lossy().into_owned()), allow_unsigned_wasm: true, watch: true, ..Default::default() },
-    build: BuildRunOptions::default(),
-    plugins: vec![],
-    skip_build: false,
     debounce_ms: 40,
-    hmr_port: 0,
-    hmr_port_explicit: false,
     no_hmr: true,
     env: env_opts,
+    ..Default::default()
   };
   let dev_task = tokio::spawn(async move {
     run_dev(opts, cordis_cli::DevExec { cli_env: Some(&env_res), output: CliOutputOptions::default(), ready: Some(ready_tx), ..Default::default() }, async move {
@@ -641,14 +590,10 @@ crate::common::mt_test!(dev_shortcut_dispatch_rebuilds_and_quits_and_non_tty_fal
   let env_res = cordis_cli::load_cli_env_for_config(&cfg_path.to_string_lossy(), &env_opts, Some(&BTreeMap::new())).unwrap();
   let make_opts = || DevOptions {
     config: WorkerConfig { path: cfg_path.to_string_lossy().into_owned(), base_url: Some(dir.path().to_string_lossy().into_owned()), allow_unsigned_wasm: true, watch: true, ..Default::default() },
-    build: BuildRunOptions::default(),
-    plugins: vec![],
-    skip_build: false,
     debounce_ms: 25,
-    hmr_port: 0,
-    hmr_port_explicit: false,
     no_hmr: true,
     env: crate::common::no_env_opts(),
+    ..Default::default()
   };
 
   let wait_file = |p: std::path::PathBuf| async move {
@@ -725,18 +670,7 @@ crate::common::mt_test!(build_watch_reloads_edited_dotenv_keys_and_preserves_pro
   std::fs::write(&cfg_path, &cfg_body).unwrap();
 
   let (sh_tx, sh_rx) = tokio::sync::oneshot::channel::<()>();
-  let opts = BuildOptions {
-    path: cfg_path.to_string_lossy().into_owned(),
-    build: BuildRunOptions::default(),
-    env: EnvLoadOptions::default(),
-    config_overrides: vec![],
-    plugins: vec![],
-    trust_keys: vec![],
-    allow_unsigned_wasm: true,
-    json: false,
-    watch: true,
-    run: false,
-  };
+  let opts = BuildOptions { path: cfg_path.to_string_lossy().into_owned(), allow_unsigned_wasm: true, watch: true, ..Default::default() };
   let penv = BTreeMap::from([("OS_OVERRIDE".into(), "from-os".into())]);
   let task = tokio::spawn(async move {
     run_build(&opts, cordis_cli::BuildExec { process_env: Some(&penv), ..Default::default() }, async move {
@@ -840,14 +774,9 @@ crate::common::mt_test!(dev_watch_reloads_edited_dotenv_keys_and_preserves_proce
       env: EnvLoadOptions::default(),
       ..Default::default()
     },
-    build: BuildRunOptions::default(),
-    plugins: vec![],
-    skip_build: false,
     debounce_ms: 40,
-    hmr_port: 0,
-    hmr_port_explicit: false,
     no_hmr: true,
-    env: EnvLoadOptions::default(),
+    ..Default::default()
   };
   let dev_task = tokio::spawn(async move {
     run_dev(opts, cordis_cli::DevExec { cli_env: Some(&env_res), output: CliOutputOptions::default(), ready: Some(ready_tx), ..Default::default() }, async move {
@@ -939,18 +868,7 @@ crate::common::mt_test!(build_watch_recovers_from_dotenv_deletion_invalid_utf8_a
   std::fs::write(&cfg_path, &cfg_body).unwrap();
 
   let (sh_tx, sh_rx) = tokio::sync::oneshot::channel::<()>();
-  let opts = BuildOptions {
-    path: cfg_path.to_string_lossy().into_owned(),
-    build: BuildRunOptions::default(),
-    env: EnvLoadOptions::default(),
-    config_overrides: vec![],
-    plugins: vec![],
-    trust_keys: vec![],
-    allow_unsigned_wasm: true,
-    json: false,
-    watch: true,
-    run: false,
-  };
+  let opts = BuildOptions { path: cfg_path.to_string_lossy().into_owned(), allow_unsigned_wasm: true, watch: true, ..Default::default() };
   let penv = BTreeMap::new();
   let task = tokio::spawn(async move {
     run_build(&opts, cordis_cli::BuildExec { process_env: Some(&penv), ..Default::default() }, async move {
@@ -1084,14 +1002,9 @@ crate::common::mt_test!(dev_watch_recovers_from_dotenv_deletion_invalid_utf8_and
       env: EnvLoadOptions::default(),
       ..Default::default()
     },
-    build: BuildRunOptions::default(),
-    plugins: vec![],
-    skip_build: false,
     debounce_ms: 40,
-    hmr_port: 0,
-    hmr_port_explicit: false,
     no_hmr: true,
-    env: EnvLoadOptions::default(),
+    ..Default::default()
   };
   let dev_task = tokio::spawn(async move {
     run_dev(opts, cordis_cli::DevExec { cli_env: Some(&env_res), output: CliOutputOptions::default(), ready: Some(ready_tx), ..Default::default() }, async move {
@@ -1222,14 +1135,9 @@ crate::common::mt_test!(dev_preboot_failure_recovers_when_dotenv_is_restored, as
       env: EnvLoadOptions::default(),
       ..Default::default()
     },
-    build: BuildRunOptions::default(),
-    plugins: vec![],
-    skip_build: false,
     debounce_ms: 40,
-    hmr_port: 0,
-    hmr_port_explicit: false,
     no_hmr: true,
-    env: EnvLoadOptions::default(),
+    ..Default::default()
   };
   let dev_task = tokio::spawn(async move {
     run_dev(opts, cordis_cli::DevExec { process_env: Some(&penv), output: CliOutputOptions::default(), ready: Some(ready_tx), ..Default::default() }, async move {
@@ -2153,18 +2061,7 @@ async fn build_watch_builds_initially_and_exits_cleanly_on_shutdown() {
   )
   .unwrap();
 
-  let opts = BuildOptions {
-    path: cfg_path.to_string_lossy().into(),
-    build: BuildRunOptions::default(),
-    env: crate::common::no_env_opts(),
-    config_overrides: vec![],
-    plugins: vec![],
-    trust_keys: vec![],
-    allow_unsigned_wasm: false,
-    json: false,
-    watch: true,
-    run: false,
-  };
+  let opts = BuildOptions { path: cfg_path.to_string_lossy().into(), env: crate::common::no_env_opts(), watch: true, ..Default::default() };
   let env = load_cli_env_for_config(&opts.path, &opts.env, None).unwrap();
   let code = run_build(&opts, cordis_cli::BuildExec { cli_env: Some(&env), output: CliOutputOptions::default(), ..Default::default() }, std::future::ready(()))
     .await
@@ -2180,10 +2077,10 @@ async fn hardening_target_validation_key_loader_env_scrubbing_and_build_trust_fl
     assert_eq!(validate_wasm_build_target(valid).unwrap(), valid);
   }
   for bad in ["", "--release", "-Zbuild-std", "wasm32-wasip2 --release", "wasm32/wasip2", "..", "wasm32..wasip2", "wasm32\0wasip2", " wasm32-wasip2"] {
-    assert!(validate_wasm_build_target(bad).is_err(), "expected invalid target `{bad}` to be rejected");
-    assert!(parse_args(&sv(&["build", "--target", bad]), WorkerConfig::default()).is_err(), "build --target `{bad}` must fail");
-    assert!(parse_args(&sv(&["dev", "--target", bad]), WorkerConfig::default()).is_err(), "dev --target `{bad}` must fail");
-    assert!(parse_args(&sv(&["doctor", "--target", bad]), WorkerConfig::default()).is_err(), "doctor --target `{bad}` must fail");
+    assert_err_contains(validate_wasm_build_target(bad), "target");
+    assert_err_contains(parse_args(&sv(&["build", "--target", bad]), WorkerConfig::default()), "target");
+    assert_err_contains(parse_args(&sv(&["dev", "--target", bad]), WorkerConfig::default()), "target");
+    assert_err_contains(parse_args(&sv(&["doctor", "--target", bad]), WorkerConfig::default()), "target");
   }
   let dir = TestProject::new("hardening-wave");
   let bad_opts = BuildRunOptions { target: "--release".into(), ..Default::default() };
@@ -2201,7 +2098,7 @@ async fn hardening_target_validation_key_loader_env_scrubbing_and_build_trust_fl
     output: "p.wasm".into(),
     artifact: None,
   };
-  assert!(resolve_plugin_builds(dir.path(), &[sample_cfg], &bad_opts).is_err());
+  assert_err_contains(resolve_plugin_builds(dir.path(), &[sample_cfg], &bad_opts), "target");
 
   // 2. Symlink & permissive mode rejection on secret key loader (sync + async).
   #[cfg(unix)]
@@ -2211,9 +2108,9 @@ async fn hardening_target_validation_key_loader_env_scrubbing_and_build_trust_fl
     run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: true }).unwrap();
     let link = dir.path().join("k-link.sk");
     symlink(&sk, &link).unwrap();
-    assert!(validate_secret_key_permissions(&link).is_err(), "symlink secret key must be rejected");
-    assert!(load_secret_key(&link).is_err(), "load_secret_key must reject symlinks");
-    assert!(load_secret_key_async(&link).await.is_err(), "load_secret_key_async must reject symlinks");
+    assert_err_contains(validate_secret_key_permissions(&link), "symbolic link");
+    assert_err_contains(load_secret_key(&link), "symbolic link");
+    assert_err_contains(load_secret_key_async(&link).await, "symbolic link");
 
     std::fs::set_permissions(&sk, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(load_secret_key(&sk).unwrap_err().contains("0644"), "load_secret_key must reject 0644 mode");
@@ -2245,7 +2142,7 @@ async fn hardening_target_validation_key_loader_env_scrubbing_and_build_trust_fl
   assert_eq!(v, "0.2.0");
   assert!(wit_src.contains("package wasi:http@0.2.0;"));
   assert!(run_wit_for_world("0.2.0", "wasi-http", None).unwrap().contains("world proxy"));
-  assert!(resolve_wit_contract_for_world("9.9.9", "wasi-http").is_err());
+  assert_err_contains(resolve_wit_contract_for_world("9.9.9", "wasi-http"), "9.9.9");
 
   // 5. `--world` honored in resolve_plugin_builds & exported as CORDIS_WIT_WORLD to build command.
   #[cfg(unix)]
@@ -2294,18 +2191,7 @@ async fn hardening_target_validation_key_loader_env_scrubbing_and_build_trust_fl
   let cfg_path = sub_cfg_dir.join("cordis.yml");
   std::fs::write(&cfg_path, "- id: bound-plug\n  name: ./bound.wasm\n").unwrap();
   let report = run_doctor(
-    &DoctorOptions {
-      path: cfg_path.to_string_lossy().into(),
-      target: None,
-      extra_plugins: vec![],
-      trust_keys: vec!["keys/root.pk".into()],
-      allow_unsigned_wasm: false,
-      env: crate::common::no_env_opts(),
-      config_overrides: vec![],
-      json: false,
-      fix: false,
-      dry_run: false,
-    },
+    &DoctorOptions { path: cfg_path.to_string_lossy().into(), trust_keys: vec!["keys/root.pk".into()], env: crate::common::no_env_opts(), ..Default::default() },
     Some(&BTreeMap::new()),
     None,
   );
@@ -2334,13 +2220,10 @@ async fn dev_auto_trusts_explicit_sign_key_under_strict_policy() {
   let dev_opts = DevOptions {
     config: cfg,
     build: BuildRunOptions { sign_key: Some(sk.to_string_lossy().into()), ..Default::default() },
-    plugins: vec![],
-    skip_build: false,
     debounce_ms: 20,
-    hmr_port: 0,
-    hmr_port_explicit: false,
     no_hmr: true,
     env: crate::common::no_env_opts(),
+    ..Default::default()
   };
   let code =
     run_dev(dev_opts, DevExec { cli_env: Some(&env), ..Default::default() }, std::future::ready(())).await.expect("cordis dev with --sign-key must auto-trust its derived pubkey under strict policy");

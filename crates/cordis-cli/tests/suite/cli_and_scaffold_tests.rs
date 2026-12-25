@@ -1,49 +1,32 @@
-#[cfg(not(target_arch = "wasm32"))]
-use crate::common::{TestProject, cfg_val, sv};
-use cordis_cli::{BUILTIN_TEMPLATES, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT, SUPPORTED_TEMPLATE_NAMES, format_unknown_template_error, to_valid_cargo_name, validate_template_rel_path};
-#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
+#![allow(unused_imports)]
+
+use crate::common::{TestProject, assert_err_contains, cfg_val, sv};
+#[cfg(feature = "json")]
+use cordis_cli::export_config_json_schema;
 use cordis_cli::{
-  BuildError, BuildRunOptions, BuildSummary, DevWatchEvent, PluginBuildOutcome, PluginBuildSuccess, WatchDebouncer, diff_plugin_specs, format_build_summary_lines, load_cli_env_for_config,
-  next_debounced_batch, reload_dev_specs_on_watch_batch, run_dev,
+  BUILTIN_TEMPLATES, BuildRunOptions, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT, CANONICAL_WASI_HTTP_PROXY_WIT, CMD_SPECS, CliAction, CliError, ColorChoice, ConfigFormat, ConfigOutput, CreateArgs,
+  DeclarativeWasiHttpRoute, DependencyGraphSnapshot, GraphFormat, InfoOptions, ManifestAction, SUPPORTED_TEMPLATE_NAMES, ScaffoldOptions, Shell, TargetState, WatchDebouncer, WorkerConfig,
+  bind_cli_overrides, discover_config_path, ensure_safe_overwrite_target, extract_global_options, extract_plugin_builds, find_closest_match, find_command, format_dependency_graph,
+  format_error_with_color, format_unknown_template_error, generate_completions, load_cli_env_for_config, next_debounced_batch, parse_args, parse_decl_wasi_http_routes, parse_yaml, prepare_dir,
+  run_check, run_manifest, run_scaffold_with_args, run_scaffold_with_args_reader, run_wit_for_world, show_command_help, show_command_list, to_valid_cargo_name, try_collect_info,
+  validate_template_rel_path, write_template_files,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_cli::{
-  CANONICAL_WASI_HTTP_PROXY_WIT, CMD_SPECS, CliAction, CliError, ColorChoice, ConfigFormat, CreateArgs, DeclarativeWasiHttpRoute, GraphFormat, ScaffoldOptions, Shell, TargetState, WorkerConfig,
-  bind_cli_overrides, discover_config_path, ensure_safe_overwrite_target, extract_global_options, extract_plugin_builds, find_closest_match, find_command, format_error_with_color,
-  generate_completions, parse_args, parse_decl_wasi_http_routes, parse_yaml, prepare_dir, run_scaffold_with_args, run_scaffold_with_args_reader, run_wit_for_world, show_command_help,
-  show_command_list, write_template_files,
-};
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-use cordis_cli::{ConfigOutput, DependencyGraphSnapshot, InfoOptions, ManifestAction, export_config_json_schema, format_dependency_graph, run_check, run_manifest, try_collect_info};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "builder")]
+use cordis_cli::{BuildError, BuildSummary, DevWatchEvent, PluginBuildOutcome, PluginBuildSuccess, diff_plugin_specs, format_build_summary_lines, reload_dev_specs_on_watch_batch, run_dev};
 use cordis_logger::OutputFormat;
-#[cfg(not(target_arch = "wasm32"))]
 use cordis_package_wasm::WasmResourceProfile;
-#[cfg(not(target_arch = "wasm32"))]
 use cordis_spec::ConfigValue;
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 use std::collections::BTreeMap;
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::Cursor;
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-use std::io::Write;
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+use std::io::{Cursor, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(not(target_arch = "wasm32"))]
-use std::path::Path;
-use std::path::PathBuf;
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
 use std::sync::Arc;
-#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
 use std::time::Duration;
-#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
 use tokio::sync::mpsc;
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "builder")]
 fn run_bin(args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
   let mut cmd = Command::new(env!("CARGO_BIN_EXE_cordis"));
@@ -54,7 +37,6 @@ fn run_bin(args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
   cmd.output().unwrap()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn help_and_completions_cover_commands_aliases_globals_paths_and_enums() {
   for c in ["run", "start", "validate"] {
@@ -125,7 +107,6 @@ fn help_and_completions_cover_commands_aliases_globals_paths_and_enums() {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn global_options_extraction_color_and_short_flag_clusters() {
   type Case<'a> = (&'a [&'a str], Option<&'a str>, bool, ColorChoice, &'a [&'a str]);
@@ -184,7 +165,6 @@ fn global_options_extraction_color_and_short_flag_clusters() {
   assert!(!format_error_with_color("check", "bad flag", false).contains("\x1b["));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn parse_args_core_commands_aliases_flags_rotation_and_clustering() {
   match parse_args(&sv(&["check", "app.yml", "--json", "--mode", "production"]), WorkerConfig::default()).unwrap() {
@@ -333,7 +313,6 @@ fn parse_args_core_commands_aliases_flags_rotation_and_clustering() {
   assert!(parse_args(&sv(&["keygen", "-fs"]), WorkerConfig::default()).unwrap_err().to_string().contains("requires a value"));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "builder")]
 #[test]
 fn subprocess_cwd_exit_codes_quiet_color_and_keygen_scaffold_flags() {
@@ -421,7 +400,6 @@ fn subprocess_cwd_exit_codes_quiet_color_and_keygen_scaffold_flags() {
   assert!(!keep_dir.path().join("proj/existing.txt").exists() && keep_dir.path().join("proj/cordis.yml").is_file());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn discover_config_path_walks_ancestors_prefers_yml_over_yaml_and_skips_dirs() {
   let root = TestProject::new("discover-cfg");
@@ -445,7 +423,6 @@ fn discover_config_path_walks_ancestors_prefers_yml_over_yaml_and_skips_dirs() {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn cli_docs_match_cmd_specs_and_relative_links_exist() {
   let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -510,7 +487,6 @@ fn cli_docs_match_cmd_specs_and_relative_links_exist() {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "builder")]
 #[tokio::test]
 async fn dev_watch_overflow_and_quiet_log_level_e2e() {
@@ -581,7 +557,7 @@ async fn dev_watch_overflow_and_quiet_log_level_e2e() {
   assert!(run_case(&["--quiet", "dev", "--no-hmr", "--skip-build", "--log-level", "warn"], "override.log").await.contains("skipping .env watcher candidate"));
 }
 
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+#[cfg(feature = "builder")]
 #[test]
 fn check_info_mermaid_manifest_and_schema_regressions() {
   // 1. Check resolves overlays & env without --config overrides and fails on bad overlay
@@ -656,7 +632,7 @@ fn check_info_mermaid_manifest_and_schema_regressions() {
   assert!(!env_schema["properties"].as_object().unwrap().contains_key("populate"));
 }
 
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+#[cfg(feature = "builder")]
 #[cfg(unix)]
 #[test]
 fn build_propagates_dotenv_variables_into_spawned_child_processes() {
@@ -685,7 +661,7 @@ fn build_propagates_dotenv_variables_into_spawned_child_processes() {
   assert_eq!(std::fs::read_to_string(&captured).unwrap(), "hello-from-dotenv");
 }
 
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+#[cfg(feature = "builder")]
 struct CliRes {
   code: i32,
   stdout: String,
@@ -695,7 +671,7 @@ struct CliRes {
   _dir: Option<TestProject>,
 }
 
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+#[cfg(feature = "builder")]
 fn run_in(cwd: &Path, args: &[&str], stdin_data: Option<&str>) -> CliRes {
   let mut child = Command::new(env!("CARGO_BIN_EXE_cordis")).current_dir(cwd).arg("new").args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
   if let (Some(mut stdin), Some(data)) = (child.stdin.take(), stdin_data) {
@@ -707,7 +683,7 @@ fn run_in(cwd: &Path, args: &[&str], stdin_data: Option<&str>) -> CliRes {
   CliRes { code: out.status.code().unwrap_or(1), stdout, stderr, output, cwd: cwd.to_path_buf(), _dir: None }
 }
 
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+#[cfg(feature = "builder")]
 fn run_cli(args: &[&str], stdin_data: Option<&str>) -> CliRes {
   let dir = TestProject::new("run");
   let mut res = run_in(&dir, args, stdin_data);
@@ -715,7 +691,7 @@ fn run_cli(args: &[&str], stdin_data: Option<&str>) -> CliRes {
   res
 }
 
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+#[cfg(feature = "builder")]
 #[test]
 fn dry_run_force_symlink_ancestors_and_git_behaviors() {
   // 1. Dry-run (fresh, existing with --force, non-empty without --force)
@@ -818,7 +794,7 @@ fn dry_run_force_symlink_ancestors_and_git_behaviors() {
   assert_eq!(std::fs::read_to_string(swd.join("cwd.txt")).unwrap(), "keep-me");
 }
 
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+#[cfg(feature = "builder")]
 #[test]
 fn interactive_eof_template_picker_and_non_empty_dot() {
   // 1. EOF on project name, template picker, non-empty dir, existing file
@@ -878,7 +854,7 @@ fn interactive_eof_template_picker_and_non_empty_dot() {
   assert!(r_ign.code == 0 && std::fs::read_to_string(cwd_ign.join("keep.txt")).unwrap() == "safe" && cwd_ign.join("Cargo.toml").is_file());
 }
 
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+#[cfg(feature = "builder")]
 #[test]
 fn scaffolds_builtin_templates_api_and_rejects_legacy_templates() {
   // 1. Default rust-app offline
@@ -1098,14 +1074,12 @@ fn embedded_template_contents_and_wit_match_canonical_invariants() {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn run_reader(cwd: &Path, args: CreateArgs, input: &[u8]) -> (i32, u64) {
   let mut cur = Cursor::new(input.to_vec());
   let code = run_scaffold_with_args_reader(ScaffoldOptions::default(), args, cwd, &mut cur);
   (code, cur.position())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn eof_ancestry_safety_and_symlink_guards() {
   let cwd = TestProject::new("eof-project-name");
@@ -1121,14 +1095,14 @@ fn eof_ancestry_safety_and_symlink_guards() {
   std::fs::create_dir_all(&child).unwrap();
   std::fs::create_dir_all(&app2).unwrap();
   for (t, label) in [(nested.as_path(), "."), (nested.join("..").as_path(), ".."), (app.as_path(), "app"), (base.path(), "base")] {
-    assert!(ensure_safe_overwrite_target(t, &nested, label).is_err());
+    assert_err_contains(ensure_safe_overwrite_target(t, &nested, label), "ancestor directory");
   }
   #[cfg(unix)]
   assert!(ensure_safe_overwrite_target(Path::new("/"), &nested, "/").unwrap_err().contains("ancestor directory"));
 
   let missing = base.join("does-not-exist");
-  assert!(ensure_safe_overwrite_target(&missing, &nested, "does-not-exist").is_err());
-  assert!(ensure_safe_overwrite_target(&child, &missing, "child").is_err());
+  assert_err_contains(ensure_safe_overwrite_target(&missing, &nested, "does-not-exist"), "No such file");
+  assert_err_contains(ensure_safe_overwrite_target(&child, &missing, "child"), "No such file");
   assert!(ensure_safe_overwrite_target(&child, &nested, "child").is_ok());
   assert!(ensure_safe_overwrite_target(&app, &app2, "app").is_ok());
   assert!(ensure_safe_overwrite_target(&app2, &app, "app2").is_ok());
@@ -1153,12 +1127,11 @@ fn eof_ancestry_safety_and_symlink_guards() {
     std::fs::create_dir_all(&real_sub).unwrap();
     symlink(&real_parent, &linked).unwrap();
     let scwd = linked.join("sub");
-    assert!(ensure_safe_overwrite_target(&real_sub, &scwd, "sub").is_err());
-    assert!(ensure_safe_overwrite_target(&real_parent, &scwd, "real").is_err());
+    assert_err_contains(ensure_safe_overwrite_target(&real_sub, &scwd, "sub"), "ancestor directory");
+    assert_err_contains(ensure_safe_overwrite_target(&real_parent, &scwd, "real"), "ancestor directory");
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn ignore_existing_interactive_prompts_conflicts_and_partial_rollback() {
   // 1. ignore_existing into non-empty `.` preserves existing files
@@ -1292,7 +1265,6 @@ fn ignore_existing_interactive_prompts_conflicts_and_partial_rollback() {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn cli_bind_flags_on_run_dev_and_build_watch_run_flags() {
   // 1. run --port / --host / --listen coexist with --config dot-path overrides.
@@ -1336,7 +1308,6 @@ fn cli_bind_flags_on_run_dev_and_build_watch_run_flags() {
   assert!(matches!(parse_args(&sv(&["build"]), WorkerConfig::default()).unwrap(), CliAction::Build(o) if !o.watch && !o.run));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn help_supports_multi_word_subcommand_queries_and_rejects_invalid_paths() {
   // Valid multi-word queries via `cordis help <cmd> <sub>` and `show_command_help`.
@@ -1383,7 +1354,6 @@ fn help_supports_multi_word_subcommand_queries_and_rejects_invalid_paths() {
   assert!(show_command_help("manifest compile extra").is_none());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn wasi_http_scaffold_wit_export_help_and_completions_integration() {
   // 1. Template discovery, alias, help text, and shell completions.
@@ -1460,7 +1430,6 @@ fn wasi_http_scaffold_wit_export_help_and_completions_integration() {
   );
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "builder")]
 #[tokio::test]
 async fn reload_dev_specs_on_watch_batch_returns_errors_for_malformed_yaml_and_invalid_dotenv() {
@@ -1515,7 +1484,6 @@ async fn reload_dev_specs_on_watch_batch_returns_errors_for_malformed_yaml_and_i
   assert_eq!(ok_specs[0].id, "plug-a");
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[test]
 fn wit_export_wasi_cloud_writes_world_and_all_deps_matching_canonical_tree() {
   let dir = TestProject::new("wit-export-wasi-cloud");
@@ -1541,10 +1509,9 @@ fn wit_export_wasi_cloud_writes_world_and_all_deps_matching_canonical_tree() {
     assert_eq!(exported, canonical, "exported {rel} drifted from canonical crates/cordis-package-wasm/wit/wasi-cloud/{rel}");
   }
 
-  assert!(run_wit_for_world("9.9.9", "wasi-cloud", None).is_err(), "invalid wasi-cloud version must fail");
+  assert_err_contains(run_wit_for_world("9.9.9", "wasi-cloud", None), "9.9.9");
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[test]
 fn wit_export_wasi_http_writes_full_tree_for_dir_and_dot_wit_paths_and_wasi_cloud_scaffold_works() {
   let dir = TestProject::new("wit-wasi-http-and-cloud-scaffold");
@@ -1616,7 +1583,7 @@ fn wit_export_wasi_http_writes_full_tree_for_dir_and_dot_wit_paths_and_wasi_clou
   assert_eq!(cloud_builds[0].world.as_deref(), Some("wasi-cloud"));
 }
 
-#[cfg(all(feature = "runtime", feature = "json", not(target_arch = "wasm32")))]
+#[cfg(feature = "json")]
 #[test]
 fn cli_parses_variable_and_kv_store_flags_on_run_and_dev() {
   let dir = TestProject::new("cli-var-kv-flags");
@@ -1653,12 +1620,11 @@ fn cli_parses_variable_and_kv_store_flags_on_run_and_dev() {
   }
 
   // Invalid variable specs are rejected cleanly.
-  assert!(parse_args(&sv(&["run", "--variable", "MISSING_EQ"]), WorkerConfig::default()).is_err());
-  assert!(parse_args(&sv(&["run", "--variable", "=empty_key"]), WorkerConfig::default()).is_err());
-  assert!(parse_args(&sv(&["run", "--variable", "@"]), WorkerConfig::default()).is_err());
+  assert_err_contains(parse_args(&sv(&["run", "--variable", "MISSING_EQ"]), WorkerConfig::default()), "KEY=VALUE");
+  assert_err_contains(parse_args(&sv(&["run", "--variable", "=empty_key"]), WorkerConfig::default()), "empty");
+  assert_err_contains(parse_args(&sv(&["run", "--variable", "@"]), WorkerConfig::default()), "path cannot be empty");
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[test]
 fn wasi_cloud_and_wasi_http_scaffolds_and_wit_file_export_work() {
   let dir = TestProject::new("wasi-templates-and-wit-file");

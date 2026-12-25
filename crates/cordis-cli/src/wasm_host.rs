@@ -158,8 +158,8 @@ enum F {
 }
 impl F {
   fn ty(self) -> SchemaType {
-    let s = || SchemaType::String { min_len: None, max_len: None, one_of: None };
-    let sa = || SchemaType::Array { items: Box::new(s()), max_items: None };
+    let s = SchemaType::string;
+    let sa = || SchemaType::array(s()).build();
     match self {
       Self::Str => s(),
       Self::Bool => SchemaType::Boolean,
@@ -167,7 +167,7 @@ impl F {
       Self::StrArr => sa(),
       Self::StrOrArr => SchemaType::Union { variants: vec![s(), sa()] },
       Self::Inject => SchemaType::Union { variants: vec![s(), sa(), SchemaType::object().lenient().build()] },
-      Self::Enum(vs) => SchemaType::String { min_len: None, max_len: None, one_of: Some(vs.iter().map(|&v| v.to_owned()).collect()) },
+      Self::Enum(vs) => SchemaType::one_of(vs.iter().copied()),
     }
   }
 }
@@ -178,10 +178,10 @@ pub fn decl_wasm_manifest_schema() -> &'static SchemaType {
 #[cfg(feature = "template")]
 fn template_service_config_schema() -> &'static SchemaType {
   static SCHEMA: std::sync::LazyLock<SchemaType> = std::sync::LazyLock::new(|| {
-    let u1 = || SchemaType::Integer { min: Some(1), max: None };
-    let u0 = || SchemaType::Integer { min: Some(0), max: None };
-    let s1 = || SchemaType::String { min_len: Some(1), max_len: None, one_of: None };
-    let en = |vs: &[&str]| SchemaType::String { min_len: None, max_len: None, one_of: Some(vs.iter().map(|&v| v.to_owned()).collect()) };
+    let u1 = || SchemaType::integer_range(Some(1), None);
+    let u0 = || SchemaType::integer_range(Some(0), None);
+    let s1 = || SchemaType::String { min_len: Some(1), max_len: None, one_of: None, format: None };
+    let en = |vs: &[&str]| SchemaType::one_of(vs.iter().copied());
     let route_detailed = SchemaType::object()
       .field("template", s1(), true)
       .with_description("Relative template path to render")
@@ -196,9 +196,8 @@ fn template_service_config_schema() -> &'static SchemaType {
       .field("stream", SchemaType::Boolean, false)
       .with_description("Enable streaming HTML responses")
       .build();
-    let routes_schema = SchemaType::Union {
-      variants: vec![SchemaType::Map { values: Box::new(SchemaType::Union { variants: vec![s1(), route_detailed] }) }, SchemaType::Array { items: Box::new(route_list_item), max_items: None }],
-    };
+    let routes_schema =
+      SchemaType::Union { variants: vec![SchemaType::Map { values: Box::new(SchemaType::Union { variants: vec![s1(), route_detailed] }) }, SchemaType::array(route_list_item).build()] };
     let render_options_schema = SchemaType::object()
       .field("nonce_policy", en(&["per_request", "per-request", "perrequest", "disabled", "none"]), false)
       .with_description("CSP nonce policy for rendered responses")
@@ -646,7 +645,7 @@ fn obj_table(mut b: ObjectBuilder, fields: &[(&str, F)]) -> ObjectBuilder {
 
 fn builtin_schemas() -> &'static [SchemaType; 2] {
   static SCHEMAS: LazyLock<[SchemaType; 2]> = LazyLock::new(|| {
-    let arr_of = |t: SchemaType| SchemaType::Array { items: Box::new(t), max_items: None };
+    let arr_of = |t: SchemaType| SchemaType::array(t).build();
     let plugin_spec = obj_table(
       SchemaType::object().lenient(),
       &[

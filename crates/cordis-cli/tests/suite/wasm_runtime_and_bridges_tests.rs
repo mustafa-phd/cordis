@@ -1,207 +1,81 @@
-#[cfg(not(target_arch = "wasm32"))]
-use crate::common::build_static_plugin_wasm;
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+#![allow(unused_imports)]
+
+#[cfg(feature = "http")]
 use crate::common::spawn_test_http_server;
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-use crate::common::wasm_helpers::build_minimal_plugin_wasm as minimal_component_wasm;
-#[cfg(all(any(feature = "hmr", feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
+#[cfg(feature = "template")]
 use crate::common::wasm_helpers::build_render_template_wasm;
-#[cfg(all(any(feature = "http", feature = "server"), not(target_arch = "wasm32")))]
-use crate::common::wasm_helpers::escape_wat_bytes as wat_bytes;
-#[cfg(all(any(feature = "http", feature = "runtime", feature = "server"), not(target_arch = "wasm32")))]
-use crate::common::wasm_helpers::{HostImports, build_guest_component_wasm};
+#[cfg(feature = "server")]
+use crate::common::wasm_helpers::build_wasi_http_responder_wasm;
+use crate::common::wasm_helpers::{HostImports, build_guest_component_wasm, build_minimal_plugin_wasm as minimal_component_wasm, build_static_plugin_wasm, escape_wat_bytes as wat_bytes};
 use crate::common::{TestProject, cfg_val};
-#[cfg(all(any(feature = "runtime", feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
-use cordis_cli::ConfigValue;
-#[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
-use cordis_cli::HmrConfig;
-#[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
-use cordis_cli::ReloadEvent;
-#[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
-use cordis_cli::WasmHmr;
-#[cfg(all(any(feature = "hmr", feature = "runtime", feature = "server", feature = "ssr"), not(target_arch = "wasm32")))]
-use cordis_cli::WorkerConfig;
-use cordis_cli::decl_wasm_manifest_schema;
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_cli::load_confined_sidecar_manifest;
-#[cfg(any(all(feature = "runtime", not(target_arch = "wasm32")), not(target_arch = "wasm32")))]
-use cordis_cli::parse_decl_wasm_manifest;
-#[cfg(all(not(target_arch = "wasm32"), feature = "template"))]
-use cordis_cli::parse_template_config_value;
-#[cfg(all(any(feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
-use cordis_cli::parse_template_intercept;
-#[cfg(all(any(feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
-use cordis_cli::wasm_bridges::SsrBridge;
-#[cfg(all(feature = "server", feature = "ssr", feature = "timer", not(target_arch = "wasm32")))]
-use cordis_cli::wasm_bridges::VariablesStore;
-#[cfg(all(any(feature = "http", feature = "server"), not(target_arch = "wasm32")))]
-use cordis_cli::wasm_bridges::WasmHttpBridge;
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
-use cordis_cli::wasm_bridges::WasmHttpPolicy;
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
-use cordis_cli::wasm_bridges::http_client_rpc_service_with_policy;
-#[cfg(all(not(target_arch = "wasm32"), feature = "http"))]
-use cordis_cli::wasm_bridges::http_client_rpc_service_with_upload_limit;
-#[cfg(all(any(feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
-use cordis_cli::wasm_bridges::ssr_rpc_service;
-#[cfg(all(feature = "timer", not(target_arch = "wasm32")))]
+#[cfg(feature = "timer")]
 use cordis_cli::wasm_bridges::timer_rpc_service;
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_cli::wasm_bridges::{KvStore, env_rpc_service_with_keys, fs_rpc_service_with_max_dir_entries, kv_rpc_service};
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+use cordis_cli::wasm_bridges::{KvStore, WasmFsScope, env_rpc_service_with_keys, fs_rpc_service, fs_rpc_service_with_max_dir_entries, kv_rpc_service};
+#[cfg(feature = "server")]
 use cordis_cli::wasm_bridges::{ServerRouteRegistry, server_rpc_service};
-#[cfg(any(not(target_arch = "wasm32"), all(not(target_arch = "wasm32"), unix)))]
-use cordis_cli::wasm_bridges::{WasmFsScope, fs_rpc_service};
-#[cfg(all(any(feature = "hmr", feature = "runtime", feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
-use cordis_cli::{ComponentMap, Include, IncludeConfig};
-#[cfg(all(not(target_arch = "wasm32"), feature = "hmr"))]
-use cordis_cli::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl};
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-use cordis_cli::{IncludeError, config_value_to_wire, validate_decl_wasm_config};
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_cli::{NativeRuntime, build_logger};
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_cli::{WasmSpawnerState, dump_yaml, normalize_config_keys, parse_decl_wasi_http_routes, parse_fs_intercept};
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_core::Context;
-#[cfg(all(not(target_arch = "wasm32"), feature = "timer"))]
-use cordis_core::EventOptions;
-#[cfg(all(any(feature = "hmr", feature = "http", feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
-use cordis_core::{Component, EffectOutput, Inject};
-#[cfg(all(any(feature = "hmr", feature = "http", feature = "server", feature = "timer"), not(target_arch = "wasm32")))]
-use cordis_core::{FiberOptions, FiberSnapshot};
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_fs::LocalFs;
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_fs::MemoryFs;
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_fs::{Fs, FsProvider};
-#[cfg(all(not(target_arch = "wasm32"), feature = "http"))]
-use cordis_http::RequestConfig;
-#[cfg(all(any(feature = "http", feature = "server"), not(target_arch = "wasm32")))]
-use cordis_http::{Http, HttpConfig};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "ssr")]
+use cordis_cli::wasm_bridges::{SsrBridge, VariablesStore, ssr_rpc_service};
+#[cfg(feature = "http")]
+use cordis_cli::wasm_bridges::{WasmHttpBridge, WasmHttpPolicy, http_client_rpc_service_with_policy, http_client_rpc_service_with_upload_limit};
+use cordis_cli::{
+  ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, NativeRuntime, WasmSpawnerState, WorkerConfig, build_logger, config_value_to_wire, decl_wasm_manifest_schema, dump_yaml,
+  load_confined_sidecar_manifest, normalize_config_keys, parse_decl_wasi_http_routes, parse_decl_wasm_manifest, parse_fs_intercept, validate_decl_wasm_config,
+};
+#[cfg(feature = "hmr")]
+use cordis_cli::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrConfig, HmrHttpControl, ReloadEvent, WasmHmr};
+#[cfg(feature = "template")]
+use cordis_cli::{parse_template_config_value, parse_template_intercept};
+use cordis_core::{Component, Context, EffectOutput, EventOptions, FiberOptions, FiberSnapshot, Inject};
+use cordis_fs::{Fs, FsProvider, LocalFs, MemoryFs};
+#[cfg(feature = "http")]
+use cordis_http::{Http, HttpConfig, RequestConfig};
 use cordis_integrity::MlDsa65Keypair;
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-use cordis_package_sdk::SERVICE_SERVER;
-#[cfg(all(any(feature = "hmr", feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
-use cordis_package_sdk::SERVICE_SSR;
-#[cfg(all(feature = "timer", not(target_arch = "wasm32")))]
-use cordis_package_sdk::SERVICE_TIMER;
-#[cfg(any(not(target_arch = "wasm32"), all(not(target_arch = "wasm32"), unix)))]
-use cordis_package_sdk::fs::{MkdirRequest as FsMkdirRequest, WriteFileRequest as FsWriteFileRequest};
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_package_sdk::fs::{ReadDirRequest as FsReadDirRequest, ReadDirResponse as FsReadDirResponse, RenameRequest as FsRenameRequest, StatRequest as FsStatRequest};
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_package_sdk::fs::{ReadFileRequest as FsReadFileRequest, ReadFileResponse as FsReadFileResponse};
-#[cfg(not(target_arch = "wasm32"))]
+use cordis_package_sdk::fs::{
+  MkdirRequest as FsMkdirRequest, ReadDirRequest as FsReadDirRequest, ReadDirResponse as FsReadDirResponse, ReadFileRequest as FsReadFileRequest, ReadFileResponse as FsReadFileResponse,
+  RenameRequest as FsRenameRequest, StatRequest as FsStatRequest, WriteFileRequest as FsWriteFileRequest,
+};
 use cordis_package_sdk::services::env::{EnvGetRequest, EnvGetResponse, EnvListResponse};
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
-use cordis_package_sdk::services::http::HttpRequest as HttpRpcRequest;
-#[cfg(all(not(target_arch = "wasm32"), feature = "http"))]
-use cordis_package_sdk::services::http::HttpResponse as HttpRpcResponse;
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 use cordis_package_sdk::services::http::{
-  HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadRequest, HttpStreamReadResponse,
+  HttpRequest as HttpRpcRequest, HttpResponse as HttpRpcResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse,
+  HttpStreamReadRequest, HttpStreamReadResponse, HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
 };
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
-use cordis_package_sdk::services::http::{HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse};
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_package_sdk::services::kv::KvGetRequest;
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_package_sdk::services::kv::{KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest};
-#[cfg(all(any(feature = "http", feature = "server"), not(target_arch = "wasm32")))]
-use cordis_package_sdk::services::server::HttpResponseEnvelope;
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-use cordis_package_sdk::services::server::RegisterRouteRequest;
-#[cfg(all(any(feature = "http", feature = "server"), not(target_arch = "wasm32")))]
-use cordis_package_sdk::services::server::{HttpStreamChunkResponse, HttpStreamRouteCloseResponse, HttpStreamRouteResponse, UnregisterRouteResponse};
-#[cfg(all(any(feature = "http", feature = "server"), not(target_arch = "wasm32")))]
-use cordis_package_sdk::services::server::{RegisterRouteResponse, UnregisterRouteRequest};
-#[cfg(all(not(target_arch = "wasm32"), feature = "ssr"))]
+use cordis_package_sdk::services::kv::{
+  KvGetRequest, KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest,
+};
+use cordis_package_sdk::services::server::{
+  HttpResponseEnvelope, HttpStreamChunkResponse, HttpStreamRouteCloseResponse, HttpStreamRouteResponse, RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse,
+};
 use cordis_package_sdk::services::ssr::{
-  FragmentBody as SsrFragmentBody, HeadElement as SsrHeadElement, HtmlNode as SsrHtmlNode, RegisterHeadHookResponse, RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse,
-  UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
+  FragmentBody as SsrFragmentBody, HeadElement as SsrHeadElement, HtmlNode as SsrHtmlNode, RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest,
+  RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse, RenderTemplateRequest, RenderTemplateResponse, SlotProviderSource, UnregisterHeadHookRequest,
+  UnregisterHeadHookResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
 };
-#[cfg(all(any(feature = "server", feature = "ssr", feature = "timer"), not(target_arch = "wasm32")))]
-use cordis_package_sdk::services::ssr::{RegisterHeadHookRequest, RegisterSlotProviderRequest, SlotProviderSource};
-#[cfg(all(any(feature = "hmr", feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
-use cordis_package_sdk::services::ssr::{RenderTemplateRequest, RenderTemplateResponse};
-#[cfg(all(feature = "timer", not(target_arch = "wasm32")))]
-use cordis_package_sdk::services::timer::ScheduleTimerRequest;
-#[cfg(all(not(target_arch = "wasm32"), feature = "timer"))]
 use cordis_package_sdk::services::timer::{
   CancelTimerRequest, CancelTimerResponse, ConflictPolicy, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse, ResumeNamedTimerResponse,
-  ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerResponse,
+  ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse,
 };
-#[cfg(not(target_arch = "wasm32"))]
 use cordis_package_sdk::services::variables::{VariableGetRequest, VariableGetResponse, VariableListKeysResponse};
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_package_sdk::{SERVICE_ENV, SERVICE_VARIABLES};
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
-use cordis_package_wasm::OutboundHostMatcher;
-#[cfg(all(not(target_arch = "wasm32"), feature = "timer"))]
-use cordis_package_wasm::WasmEvent;
-#[cfg(all(any(feature = "hmr", feature = "http", feature = "server", feature = "timer"), not(target_arch = "wasm32")))]
-use cordis_package_wasm::WasmPluginConfig;
-#[cfg(all(not(target_arch = "wasm32"), feature = "ssr"))]
-use cordis_package_wasm::WasmPluginHandleSlot;
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_package_wasm::WasmPluginLoader;
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_package_wasm::WasmResourceLimits;
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_package_wasm::WasmResourceProfile;
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_package_wasm::WasmRpcCallerContext;
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_package_wasm::WasmRpcService;
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_package_wasm::WasmTrustPolicy;
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_package_wasm::decode_postcard;
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_package_wasm::encode_postcard;
-#[cfg(all(not(target_arch = "wasm32"), feature = "http"))]
+use cordis_package_sdk::{SERVICE_ENV, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES};
+#[cfg(feature = "http")]
 use cordis_package_wasm::wire::services::SERVICE_HTTP;
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-use cordis_package_wasm::{WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits, WasmWasiPolicy, WasmWasiStdioMode};
-#[cfg(any(all(feature = "runtime", not(target_arch = "wasm32")), not(target_arch = "wasm32")))]
-use cordis_package_wasm::{WasmPluginManifest, sign_wasm_artifact};
-#[cfg(all(any(feature = "http", feature = "server"), not(target_arch = "wasm32")))]
+use cordis_package_wasm::{
+  OutboundHostMatcher, WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmEvent, WasmManifestLimits, WasmPluginConfig, WasmPluginHandleSlot, WasmPluginLoader, WasmPluginManifest,
+  WasmResourceLimits, WasmResourceProfile, WasmRpcCallerContext, WasmRpcService, WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode, decode_postcard, encode_postcard, sign_wasm_artifact,
+};
+#[cfg(feature = "server")]
 use cordis_server::{Server, ServerConfig};
 use cordis_spec::SchemaType;
-#[cfg(all(any(feature = "hmr", feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
-use cordis_template::TemplateConfig;
-#[cfg(all(any(feature = "hmr", feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
-use cordis_template::TemplateService;
-#[cfg(all(any(feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
-use cordis_template::{SourceSpan, TemplateError, VmErrorKind};
-#[cfg(all(any(feature = "ssr", feature = "template"), not(target_arch = "wasm32")))]
-use cordis_template::{TemplateInterceptMeta, TemplateValue};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "template")]
+use cordis_template::{SourceSpan, TemplateConfig, TemplateError, TemplateInterceptMeta, TemplateService, TemplateValue, VmErrorKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
-#[cfg(all(not(target_arch = "wasm32"), unix))]
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::Arc;
-#[cfg(all(any(feature = "hmr", feature = "http", feature = "server", feature = "ssr", feature = "template", feature = "timer"), not(target_arch = "wasm32")))]
-use std::sync::Mutex;
-#[cfg(all(any(feature = "http", feature = "server", feature = "timer"), not(target_arch = "wasm32")))]
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Duration;
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
-use std::time::Instant;
-#[cfg(all(any(feature = "hmr", feature = "http", feature = "server"), not(target_arch = "wasm32")))]
-use tokio::io::AsyncReadExt;
-#[cfg(all(any(feature = "hmr", feature = "http", feature = "server"), not(target_arch = "wasm32")))]
-use tokio::io::AsyncWriteExt;
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-#[cfg(all(any(feature = "http", feature = "server", feature = "timer"), not(target_arch = "wasm32")))]
 use tokio::sync::Notify;
-#[cfg(not(target_arch = "wasm32"))]
 use url::Url;
 
 #[test]
@@ -209,7 +83,6 @@ fn decl_wasm_manifest_schema_is_object() {
   assert!(matches!(decl_wasm_manifest_schema(), SchemaType::Object { .. }));
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[test]
 fn parses_manifest_and_validates_config_schema() {
   let decl =
@@ -229,7 +102,6 @@ fn parses_manifest_and_validates_config_schema() {
   assert!(validate_decl_wasm_config("./p.wasm", Some(&cfg_val!([1])), schema).is_err());
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn loads_executes_and_unloads_real_wasm_plugin_with_ledger() {
   let ws = TestProject::new("exec");
@@ -252,7 +124,6 @@ async fn loads_executes_and_unloads_real_wasm_plugin_with_ledger() {
   table.verify_ledger().expect("wasm ledger valid after unload");
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn rejects_wasm_path_traversal_absolute_file_url_and_symlink_escape() {
   let ws = TestProject::new("confine");
@@ -278,7 +149,6 @@ async fn rejects_wasm_path_traversal_absolute_file_url_and_symlink_escape() {
   }
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn rejects_inline_override_of_signed_sidecar_manifest() {
   let ws = TestProject::new("signed-sidecar");
@@ -298,7 +168,6 @@ async fn rejects_inline_override_of_signed_sidecar_manifest() {
   assert!(matches!(err, IncludeError::Host(ref h) if h.code == "INVALID_WASM_MANIFEST" && h.message.contains("signed sidecar")), "got: {err:?}");
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[test]
 fn parses_shorthand_config_schema_numeric_types_and_defaults() {
   let decl = cfg_val!({
@@ -341,7 +210,6 @@ fn parses_shorthand_config_schema_numeric_types_and_defaults() {
   assert!(validate_decl_wasm_config("./schema.wasm", Some(&bad_int_cfg), schema).is_err());
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[test]
 fn parses_camel_case_aliases_inject_map_hex_signature_and_null_stripping() {
   let blake3_upper = "A".repeat(64);
@@ -389,7 +257,6 @@ fn parses_camel_case_aliases_inject_map_hex_signature_and_null_stripping() {
   assert_eq!(m.expected_blake3.as_deref(), Some(blake3_upper.to_ascii_lowercase().as_str()));
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[test]
 fn rejects_unknown_limits_and_wasi_fields_and_invalid_hex_signature() {
   let bad_limits = cfg_val!({ "name": "./bad.wasm", "limits": { "bogus_limit": 10 } });
@@ -408,7 +275,6 @@ fn rejects_unknown_limits_and_wasi_fields_and_invalid_hex_signature() {
   assert!(parse_decl_wasm_manifest(&bad_schema).is_err());
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn signed_sidecar_postcard_round_trip_and_fill_vs_override_semantics() {
   let ws = TestProject::new("signed-fill");
@@ -456,7 +322,7 @@ async fn signed_sidecar_postcard_round_trip_and_fill_vs_override_semantics() {
   inc.dispose().await.expect("dispose");
 }
 
-#[cfg(all(feature = "runtime", feature = "json", not(target_arch = "wasm32")))]
+#[cfg(feature = "json")]
 #[tokio::test]
 async fn declarative_manifest_preserves_allowed_provides_and_max_provided_services_and_rejects_signed_conflicts() {
   // 1. Schema exposes allowed_provides/allowedProvides and max_provided_services/maxProvidedServices.
@@ -544,7 +410,7 @@ async fn declarative_manifest_preserves_allowed_provides_and_max_provided_servic
   rt.shutdown().await;
 }
 
-#[cfg(all(feature = "runtime", feature = "http", not(target_arch = "wasm32")))]
+#[cfg(feature = "http")]
 #[tokio::test]
 async fn unverified_sidecar_cannot_escalate_capabilities_or_profile_while_verified_sidecar_succeeds() {
   let ws = TestProject::new("sidecar-trust-boundary");
@@ -624,7 +490,6 @@ async fn unverified_sidecar_cannot_escalate_capabilities_or_profile_while_verifi
   rt_trusted.shutdown().await;
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[cfg(unix)]
 #[tokio::test]
 async fn confined_sidecar_loader_rejects_symlinks_and_canonicalization_failures() {
@@ -661,7 +526,6 @@ async fn confined_sidecar_loader_rejects_symlinks_and_canonicalization_failures(
   assert!(matches!(err_inc, IncludeError::Host(ref h) if h.code == "INVALID_WASM_MANIFEST" && h.message.contains("symlink")), "got: {err_inc:?}");
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 crate::common::mt_test!(native_runtime_enforces_per_plugin_wasm_capability_ceilings_without_cross_plugin_leakage, async {
   // Real WASM component whose `on-call` dispatches by method name:
   //   "emit_alpha"    -> host::emit("alpha:evt", b"hi")
@@ -795,9 +659,9 @@ crate::common::mt_test!(native_runtime_enforces_per_plugin_wasm_capability_ceili
   assert_eq!(probe_a.call("provide_alpha", Vec::new()).await.expect("plugin-a provide svc_a"), b"ok");
 
   // Plugin B is denied all of Plugin A's capabilities even though both run in the same NativeRuntime.
-  assert!(probe_b.call("emit_alpha", Vec::new()).await.is_err(), "plugin-b must NOT be allowed to emit plugin-a's event");
-  assert!(probe_b.call("kv_get", kv_payload).await.is_err(), "plugin-b must NOT be allowed to call plugin-a's injected std:kv");
-  assert!(probe_b.call("provide_alpha", Vec::new()).await.is_err(), "plugin-b must NOT be allowed to provide plugin-a's service");
+  crate::common::assert_err_contains(probe_b.call("emit_alpha", Vec::new()).await, "not permitted");
+  crate::common::assert_err_contains(probe_b.call("kv_get", kv_payload).await, "not");
+  crate::common::assert_err_contains(probe_b.call("provide_alpha", Vec::new()).await, "not permitted");
 
   rt.shutdown().await;
 
@@ -831,20 +695,20 @@ crate::common::mt_test!(native_runtime_enforces_per_plugin_wasm_capability_ceili
   let sp_b = rt_s.ctx().service_named::<WasmRpcService>("probe_b").expect("signed probe_b");
   assert_eq!(sp_a.call("emit_alpha", Vec::new()).await.expect("signed-a emit alpha:evt"), b"ok");
   assert_eq!(sp_a.call("provide_alpha", Vec::new()).await.expect("signed-a provide svc_a"), b"ok");
-  assert!(sp_b.call("emit_alpha", Vec::new()).await.is_err(), "signed-a allowed_events must not leak to signed-b");
-  assert!(sp_b.call("provide_alpha", Vec::new()).await.is_err(), "signed-a allowed_provides must not leak to signed-b");
+  crate::common::assert_err_contains(sp_b.call("emit_alpha", Vec::new()).await, "not permitted");
+  crate::common::assert_err_contains(sp_b.call("provide_alpha", Vec::new()).await, "not permitted");
 
   rt_s.shutdown().await;
 });
 
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+#[cfg(feature = "http")]
 fn plugin_caller(owner_id: u64, addr: std::net::SocketAddr, limits: &WasmResourceLimits) -> WasmRpcCallerContext {
   let host_rule = format!("http://{addr}");
   let matcher = Arc::new(OutboundHostMatcher::compile([host_rule.as_str()]).expect("compile outbound host matcher"));
   WasmRpcCallerContext::for_plugin(owner_id, Arc::new(HashSet::new()), limits).with_allowed_outbound_hosts(matcher)
 }
 
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+#[cfg(feature = "http")]
 crate::common::mt_test!(http_bridge_clamps_timeout_against_policy_resource_limits_and_redirects, async {
   // Stalled server: accepts connections and hangs.
   let stall_hits = Arc::new(AtomicUsize::new(0));
@@ -918,7 +782,7 @@ crate::common::mt_test!(http_bridge_clamps_timeout_against_policy_resource_limit
   redir_task.abort();
 });
 
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+#[cfg(feature = "http")]
 crate::common::mt_test!(http_bridge_streams_over_1mib_download_in_bounded_chunks, async {
   const TOTAL_BYTES: usize = 1_572_864; // 1.5 MiB
   const MAX_PAYLOAD: usize = 64 * 1024; // 64 KiB
@@ -989,7 +853,7 @@ crate::common::mt_test!(http_bridge_streams_over_1mib_download_in_bounded_chunks
   server_task.abort();
 });
 
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+#[cfg(feature = "http")]
 crate::common::mt_test!(http_bridge_streams_over_1mib_upload_and_reads_response, async {
   const TOTAL_BYTES: usize = 1_310_720; // 1.25 MiB
   const MAX_PAYLOAD: usize = 64 * 1024; // 64 KiB
@@ -1092,7 +956,7 @@ crate::common::mt_test!(http_bridge_streams_over_1mib_upload_and_reads_response,
   assert_eq!(server_received, expected);
 });
 
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+#[cfg(feature = "http")]
 crate::common::mt_test!(http_bridge_enforces_stream_quota_owner_isolation_and_fiber_disposal, async {
   // Server sends 200 headers immediately, then keeps body open for 30s.
   let (addr, server_task) = spawn_test_http_server(|mut sock| async move {
@@ -1171,7 +1035,7 @@ crate::common::mt_test!(http_bridge_enforces_stream_quota_owner_isolation_and_fi
   server_task.abort();
 });
 
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+#[cfg(feature = "http")]
 #[cfg(feature = "server")]
 crate::common::mt_test!(server_bridge_streams_over_1mib_inbound_response_from_wasm_plugin, async {
   const CHUNK_LEN: usize = 32 * 1024; // 32 KiB per chunk (fits well inside 64 KiB max_payload_bytes)
@@ -1315,7 +1179,7 @@ crate::common::mt_test!(server_bridge_streams_over_1mib_inbound_response_from_wa
   let _ = server.close().await;
 });
 
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+#[cfg(feature = "http")]
 crate::common::mt_test!(http_bridge_repeated_stream_open_close_cycles_and_fiber_disposal, async {
   let (addr, server_task) = spawn_test_http_server(|mut sock| async move {
     let mut buf = [0u8; 512];
@@ -1366,7 +1230,7 @@ crate::common::mt_test!(http_bridge_repeated_stream_open_close_cycles_and_fiber_
   server_task.abort();
 });
 
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+#[cfg(feature = "http")]
 #[cfg(feature = "server")]
 crate::common::mt_test!(server_bridge_unregister_detaches_disposer_and_reattach_prunes_stale_routes, async {
   let registry = ServerRouteRegistry::new();
@@ -1439,7 +1303,7 @@ crate::common::mt_test!(server_bridge_unregister_detaches_disposer_and_reattach_
   let _ = server.close().await;
 });
 
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+#[cfg(feature = "http")]
 #[cfg(feature = "server")]
 #[tokio::test]
 async fn server_bridge_calls_stream_close_on_host_abort_but_not_guest_eof() {
@@ -1606,7 +1470,7 @@ async fn server_bridge_calls_stream_close_on_host_abort_but_not_guest_eof() {
   assert_eq!(run_mode("guest_eof").await, 0, "clean guest EOF must not trigger redundant stream_close");
 }
 
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+#[cfg(feature = "http")]
 #[cfg(feature = "server")]
 crate::common::mt_test!(wasm_server_routes_preserve_multi_value_headers_for_buffered_and_streaming, async {
   async fn run_multi_header(streaming: bool) -> String {
@@ -1660,26 +1524,22 @@ crate::common::mt_test!(wasm_server_routes_preserve_multi_value_headers_for_buff
   }
 });
 
-#[cfg(not(target_arch = "wasm32"))]
 #[allow(dead_code)]
 async fn rpc_ok<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(svc: &WasmRpcService, caller: &WasmRpcCallerContext, method: &str, req: &Req) -> Resp {
   let raw = svc.call_with_context(caller, method, encode_postcard(req).unwrap()).await.unwrap_or_else(|e| panic!("{method} failed: {e}"));
   decode_postcard(&raw).unwrap_or_else(|e| panic!("decode {method}: {e}"))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[allow(dead_code)]
 async fn rpc_unit<Req: serde::Serialize>(svc: &WasmRpcService, caller: &WasmRpcCallerContext, method: &str, req: &Req) {
   svc.call_with_context(caller, method, encode_postcard(req).unwrap()).await.unwrap_or_else(|e| panic!("{method} failed: {e}"));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[allow(dead_code)]
 async fn rpc_err<Req: serde::Serialize>(svc: &WasmRpcService, caller: &WasmRpcCallerContext, method: &str, req: &Req) -> String {
   svc.call_with_context(caller, method, encode_postcard(req).unwrap()).await.unwrap_err()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn kv_list_keys_and_prefix_enforce_caller_max_payload_bytes() {
   let store = KvStore::new();
@@ -1733,7 +1593,6 @@ async fn kv_list_keys_and_prefix_enforce_caller_max_payload_bytes() {
   assert_eq!(all_resp.keys, vec!["alpha:1", "alpha:2", "beta:1"]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "http")]
 crate::common::mt_test!(http_bridge_clamps_zero_timeout_and_enforces_wall_clock_timeout, async {
   // 1. Stalled TCP server that accepts a connection and never sends a response.
@@ -1790,7 +1649,6 @@ crate::common::mt_test!(http_bridge_clamps_zero_timeout_and_enforces_wall_clock_
   ok_task.abort();
 });
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "ssr")]
 crate::common::mt_test!(ssr_plugin_wires_render_head_async_hook_to_ssr_bridge, async {
   let tmp = crate::common::TestProject::new("ssr-wiring");
@@ -1817,7 +1675,6 @@ crate::common::mt_test!(ssr_plugin_wires_render_head_async_hook_to_ssr_bridge, a
   rt.shutdown().await;
 });
 
-#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn kv_bridge_rejects_overflow_ttl_and_preserves_zero_ttl() {
   let store = KvStore::new();
@@ -1845,7 +1702,6 @@ async fn kv_bridge_rejects_overflow_ttl_and_preserves_zero_ttl() {
   assert_eq!(resp.value, None);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "ssr")]
 #[test]
 fn ssr_bridge_render_head_elements_sanitizes_style_and_link_href() {
@@ -1890,7 +1746,6 @@ fn ssr_bridge_render_head_elements_sanitizes_style_and_link_href() {
   assert!(safe_html.contains("href=\"http://example.com/feed\""), "http URL must be preserved: {safe_html}");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "timer")]
 #[tokio::test(start_paused = true)]
 async fn timer_bridge_enforces_named_owner_isolation_quotas_and_delay_bounds() {
@@ -1985,7 +1840,6 @@ async fn timer_bridge_enforces_named_owner_isolation_quotas_and_delay_bounds() {
   ctx.fiber().dispose().await.unwrap();
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test(flavor = "current_thread")]
 async fn fs_bridge_confines_symlinks_caches_sub_scopes_and_supports_lazy_root_and_mem_mount() {
   let tmp = crate::common::TestProject::new("fs-bridge-hardening");
@@ -2014,22 +1868,22 @@ async fn fs_bridge_confines_symlinks_caches_sub_scopes_and_supports_lazy_root_an
 
     // 1. write_file through symlinked dir must be denied.
     let wf = encode_postcard(&FsWriteFileRequest { path: "escape_link/canary.txt".into(), data: b"ESCAPED".to_vec() }).unwrap();
-    assert!(rpc.call_with_context(&plugin, "write_file", wf).await.is_err());
+    crate::common::assert_err_contains(rpc.call_with_context(&plugin, "write_file", wf).await, "escap");
     assert!(!outside_dir.join("canary.txt").exists());
 
     // 2. write_file targeting dangling symlink leaf pointing outside must be denied.
     let wf_leaf = encode_postcard(&FsWriteFileRequest { path: "leaf_link".into(), data: b"ESCAPED".to_vec() }).unwrap();
-    assert!(rpc.call_with_context(&plugin, "write_file", wf_leaf).await.is_err());
+    crate::common::assert_err_contains(rpc.call_with_context(&plugin, "write_file", wf_leaf).await, "symlink");
     assert!(!outside_dir.join("leaf_target.txt").exists());
 
     // 3. mkdir (recursive) through symlinked dir must be denied.
     let mk = encode_postcard(&FsMkdirRequest { path: "escape_link/a/b/canary_dir".into(), recursive: true }).unwrap();
-    assert!(rpc.call_with_context(&plugin, "mkdir", mk).await.is_err());
+    crate::common::assert_err_contains(rpc.call_with_context(&plugin, "mkdir", mk).await, "escap");
     assert!(!outside_dir.join("a").exists());
 
     // 4. rename destination through symlinked dir must be denied.
     let rn = encode_postcard(&FsRenameRequest { from: "inside.txt".into(), to: "escape_link/renamed.txt".into() }).unwrap();
-    assert!(rpc.call_with_context(&plugin, "rename", rn).await.is_err());
+    crate::common::assert_err_contains(rpc.call_with_context(&plugin, "rename", rn).await, "escap");
     assert!(!outside_dir.join("renamed.txt").exists());
     assert!(sandbox_dir.join("inside.txt").exists());
   }
@@ -2074,7 +1928,6 @@ async fn fs_bridge_confines_symlinks_caches_sub_scopes_and_supports_lazy_root_an
   assert_eq!(mem_resp.data, b"mem-ok");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(all(feature = "hmr", feature = "template"))]
 crate::common::mt_test!(hmr_watch_dir_attaches_template_watcher_publishes_reload_and_disposes, async {
   let tmp = crate::common::TestProject::new("hmr-tpl");
@@ -2126,7 +1979,6 @@ crate::common::mt_test!(hmr_watch_dir_attaches_template_watcher_publishes_reload
   assert!(tpl_svc.get_by_path(&tpl_path).is_some(), "disposed TemplateWatcher must no longer invalidate cache");
 });
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "template")]
 #[test]
 fn parse_template_config_value_applies_max_artifacts() {
@@ -2151,7 +2003,6 @@ fn parse_template_config_value_applies_max_artifacts() {
   assert!(parse_template_config_value(&crate::common::cfg_val!({ "render_permit_timeout_ms": -1 })).is_err(), "negative render_permit_timeout_ms must be rejected");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "ssr")]
 #[tokio::test]
 async fn ssr_bridge_quota_priority_disposal_dead_handle_fallback_and_missing_template_service() {
@@ -2225,7 +2076,6 @@ async fn ssr_bridge_quota_priority_disposal_dead_handle_fallback_and_missing_tem
   assert_eq!(bridge.slot_provider_count(), before_slots, "slot provider must be cleaned up on fiber dispose");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn fs_bridge_bounded_read_rejects_oversized_file_and_guards_root_rename() {
   let mem_url = Url::parse("mem:///").unwrap();
@@ -2248,7 +2098,6 @@ async fn fs_bridge_bounded_read_rejects_oversized_file_and_guards_root_rename() 
   assert!(rename_root_err.contains("cannot rename sandbox root"), "got: {rename_root_err}");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "timer")]
 #[tokio::test]
 async fn timer_bridge_cleans_up_timers_on_plugin_fiber_unload() {
@@ -2288,7 +2137,6 @@ async fn timer_bridge_cleans_up_timers_on_plugin_fiber_unload() {
   root.fiber().dispose().await.unwrap();
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn kv_increment_atomic_signed_updates_ttl_overflow_and_capabilities() {
   let store = KvStore::new();
@@ -2299,7 +2147,7 @@ async fn kv_increment_atomic_signed_updates_ttl_overflow_and_capabilities() {
 
   // 1. Disallowed store is rejected.
   let denied = encode_postcard(&KvIncrementRequest { store: "secret".into(), key: "hits".into(), delta: 1, ttl_ms: None }).unwrap();
-  assert!(rpc.call_with_context(&caller, "increment", denied).await.is_err());
+  crate::common::assert_err_contains(rpc.call_with_context(&caller, "increment", denied).await, "not");
 
   // 2. Missing key starts at 0 and supports positive & negative signed deltas.
   let inc1: KvIncrementResponse = decode_postcard(
@@ -2315,16 +2163,16 @@ async fn kv_increment_atomic_signed_updates_ttl_overflow_and_capabilities() {
 
   // 3. Overflow rejected cleanly without corrupting stored value.
   let ovf = encode_postcard(&KvIncrementRequest { store: "counters".into(), key: "hits".into(), delta: i64::MIN, ttl_ms: None }).unwrap();
-  assert!(rpc.call_with_context(&caller, "increment", ovf).await.is_err());
+  crate::common::assert_err_contains(rpc.call_with_context(&caller, "increment", ovf).await, "overflow");
 
   // 4. Non-integer existing value rejected cleanly.
   rpc.call_with_context(&caller, "set", encode_postcard(&KvSetRequest { store: "counters".into(), key: "bad".into(), value: b"not-a-number".to_vec() }).unwrap()).await.unwrap();
   let bad_inc = encode_postcard(&KvIncrementRequest { store: "counters".into(), key: "bad".into(), delta: 1, ttl_ms: None }).unwrap();
-  assert!(rpc.call_with_context(&caller, "increment", bad_inc).await.is_err());
+  crate::common::assert_err_contains(rpc.call_with_context(&caller, "increment", bad_inc).await, "integer");
 
   // 5. Optional TTL: u64::MAX rejected; 0 expires immediately.
   let bad_ttl = encode_postcard(&KvIncrementRequest { store: "counters".into(), key: "ttl-k".into(), delta: 1, ttl_ms: Some(u64::MAX) }).unwrap();
-  assert!(rpc.call_with_context(&caller, "increment", bad_ttl).await.is_err());
+  crate::common::assert_err_contains(rpc.call_with_context(&caller, "increment", bad_ttl).await, "ttl");
   let zero_ttl: KvIncrementResponse = decode_postcard(
     &rpc.call_with_context(&caller, "increment", encode_postcard(&KvIncrementRequest { store: "counters".into(), key: "ttl-k".into(), delta: 1, ttl_ms: Some(0) }).unwrap()).await.unwrap(),
   )
@@ -2335,7 +2183,6 @@ async fn kv_increment_atomic_signed_updates_ttl_overflow_and_capabilities() {
   assert_eq!(get_after.value, None);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 crate::common::mt_test!(cordis_env_fails_closed_when_env_allow_is_empty_and_isolates_process_env, async {
   let tmp = crate::common::TestProject::new("env-live");
   let dir = tmp.path();
@@ -2391,7 +2238,6 @@ crate::common::mt_test!(cordis_env_fails_closed_when_env_allow_is_empty_and_isol
   rt2.shutdown().await;
 });
 
-#[cfg(not(target_arch = "wasm32"))]
 crate::common::mt_test!(cordis_variables_enforces_host_env_allowlist_preserves_explicit_values_and_filters_hot_reload, async {
   let tmp = crate::common::TestProject::new("variables-env-allow");
   let dir = tmp.path();
@@ -2458,10 +2304,7 @@ crate::common::mt_test!(cordis_variables_enforces_host_env_allowlist_preserves_e
   assert_eq!(get_var(&var_svc, &plugin, "ALLOWED_PROCESS").await.as_deref(), Some("from-process"));
   assert_eq!(get_var(&var_svc, &plugin, "SECRET_DOTENV").await, None);
   assert_eq!(get_var(&var_svc, &plugin, "CANARY_SECRET_VAR").await, None);
-  assert!(
-    var_svc.call_with_context(&plugin, "get", encode_postcard(&VariableGetRequest { key: "HOST_ONLY_ALLOWED".into() }).unwrap()).await.is_err(),
-    "key outside manifest allowed_variables must be rejected"
-  );
+  crate::common::assert_err_contains(var_svc.call_with_context(&plugin, "get", encode_postcard(&VariableGetRequest { key: "HOST_ONLY_ALLOWED".into() }).unwrap()).await, "HOST_ONLY_ALLOWED");
   let initial_list: VariableListKeysResponse = decode_postcard(&var_svc.call_with_context(&plugin, "list_keys", vec![]).await.unwrap()).unwrap();
   assert_eq!(initial_list.keys, vec!["ALLOWED_DOTENV", "ALLOWED_PROCESS"]);
 
@@ -2483,7 +2326,6 @@ crate::common::mt_test!(cordis_variables_enforces_host_env_allowlist_preserves_e
   rt_watch.shutdown().await;
 });
 
-#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn kv_store_enforces_quotas_byte_accounting_and_compacts_expiry_heap() {
   // 1. Per-store and global key-count quotas.
@@ -2554,7 +2396,6 @@ async fn kv_store_enforces_quotas_byte_accounting_and_compacts_expiry_heap() {
   assert!(ttl_store.expiry_heap_len() <= 64, "expiry_heap grew unboundedly: {}", ttl_store.expiry_heap_len());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(all(feature = "server", feature = "http"))]
 crate::common::mt_test!(server_bridge_enforces_quotas_fiber_disposal_and_inbound_body_cap, async {
   // 1. Per-plugin and global route quotas + fiber disposal cleanup (both regular and streaming routes).
@@ -2635,7 +2476,6 @@ crate::common::mt_test!(server_bridge_enforces_quotas_fiber_disposal_and_inbound
   let _ = server.close().await;
 });
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "ssr")]
 #[tokio::test]
 async fn ssr_bridge_reload_clears_disposed_slot_provider_without_shadowing() {
@@ -2673,7 +2513,6 @@ async fn ssr_bridge_reload_clears_disposed_slot_provider_without_shadowing() {
   assert_eq!(bridge.slot_provider_count(), 0);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "timer")]
 #[tokio::test(start_paused = true)]
 async fn timer_bridge_disposal_and_paused_named_timeout_cleanup_deterministic() {
@@ -2759,7 +2598,6 @@ async fn timer_bridge_disposal_and_paused_named_timeout_cleanup_deterministic() 
   root.fiber().dispose().await.unwrap();
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "http")]
 crate::common::mt_test!(http_bridge_buffered_request_fails_fast_at_max_payload_bytes, async {
   // Server advertises a 1 MiB Content-Length and then stalls without sending the body.
@@ -2791,7 +2629,6 @@ crate::common::mt_test!(http_bridge_buffered_request_fails_fast_at_max_payload_b
   server_task.abort();
 });
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "timer")]
 #[tokio::test(start_paused = true)]
 async fn timer_bridge_repeated_fire_cancel_replace_cycles_and_fiber_disposal() {
@@ -2851,7 +2688,6 @@ async fn timer_bridge_repeated_fire_cancel_replace_cycles_and_fiber_disposal() {
   root.fiber().dispose().await.unwrap();
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(all(feature = "ssr", feature = "template"))]
 #[tokio::test]
 async fn ssr_render_template_rejects_deeply_nested_props_and_renders_shallow_props() {
@@ -2886,7 +2722,6 @@ async fn ssr_render_template_rejects_deeply_nested_props_and_renders_shallow_pro
   ctx.fiber().dispose().await.unwrap();
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "ssr")]
 #[tokio::test]
 async fn ssr_bridge_repeated_register_unregister_cycles_and_fiber_disposal() {
@@ -2919,7 +2754,6 @@ async fn ssr_bridge_repeated_register_unregister_cycles_and_fiber_disposal() {
   assert_eq!(bridge.slot_provider_count(), 0);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(all(feature = "ssr", feature = "template"))]
 #[tokio::test]
 async fn ssr_render_template_enforces_template_namespace_bounds() {
@@ -2970,7 +2804,6 @@ async fn ssr_render_template_enforces_template_namespace_bounds() {
   root_ctx.fiber().dispose().await.unwrap();
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "ssr")]
 #[tokio::test]
 async fn ssr_bridge_rejects_reentrant_render_fragment_immediately() {
@@ -3097,7 +2930,6 @@ async fn ssr_bridge_rejects_reentrant_render_fragment_immediately() {
   assert_eq!(bridge.head_hook_count(), 0);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(all(feature = "ssr", feature = "server", feature = "timer"))]
 #[tokio::test]
 async fn secondary_prewarm_apply_deduplicates_ssr_server_and_timer_registrations() {
@@ -3147,8 +2979,7 @@ async fn secondary_prewarm_apply_deduplicates_ssr_server_and_timer_registrations
   assert_eq!(vars.list_keys(&caller), vec!["dyn_a".to_owned(), "dyn_c".to_owned(), "static_b".to_owned()]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(all(feature = "ssr", feature = "template", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "ssr", feature = "template"))]
 #[tokio::test]
 async fn declarative_template_intercepts_and_injects_confine_wasm_plugins_and_redact_errors() {
   let obj = |entries: Vec<(&str, ConfigValue)>| ConfigValue::object(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>());
@@ -3339,7 +3170,6 @@ async fn declarative_template_intercepts_and_injects_confine_wasm_plugins_and_re
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn kv_zero_ttl_deletes_without_inserting_or_charging_quota_and_list_keys_matches_exact_postcard_varints() {
   // 1. set(..., Some(0)) and increment(..., Some(0)) delete existing keys without inserting expired entries or charging quota.
@@ -3392,7 +3222,6 @@ fn kv_zero_ttl_deletes_without_inserting_or_charging_quota_and_list_keys_matches
   assert!(many_store.list_keys_bounded("many", None, exact_many - 1).is_err());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(unix)]
 #[tokio::test]
 async fn wasm_fs_scope_confines_policy_rejects_symlink_fs_root_and_does_not_cache_uncanonicalized() {
@@ -3416,7 +3245,7 @@ async fn wasm_fs_scope_confines_policy_rejects_symlink_fs_root_and_does_not_cach
 
   // 1. Symlinked fs_root (inside, outside, or dangling) must be rejected by sub_scope_async.
   for bad_root in ["link_inside", "link_outside", "link_dangling"] {
-    assert!(base_scope.sub_scope_async(bad_root).await.is_err(), "symlinked fs_root {bad_root:?} must be rejected");
+    crate::common::assert_err_contains(base_scope.sub_scope_async(bad_root).await, "symlink");
   }
 
   // 2. Uncanonicalized lazy_root is not marked canonicalized and is not cached in scope_cache;
@@ -3432,7 +3261,7 @@ async fn wasm_fs_scope_confines_policy_rejects_symlink_fs_root_and_does_not_cach
   // Now replace swapped_lazy with a symlink pointing outside; because it wasn't cached, the next call must reject it!
   symlink(&outside_dir, ws_dir.join("swapped_lazy")).unwrap();
   let write_err = rpc.call_with_context(&lazy_caller, "write_file", encode_postcard(&FsWriteFileRequest { path: "pwn.txt".into(), data: b"x".to_vec() }).unwrap()).await;
-  assert!(write_err.is_err(), "swapped symlink fs_root must be rejected instead of hitting stale cache");
+  crate::common::assert_err_contains(write_err, "symlink");
   assert!(!outside_dir.join("pwn.txt").exists());
 
   // 3. resolve_canonical_for_write rejects dangling symlink leaf directly.
@@ -3453,7 +3282,6 @@ async fn wasm_fs_scope_confines_policy_rejects_symlink_fs_root_and_does_not_cach
   assert!(inside_dir.join("ok_dir").is_dir());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(all(feature = "ssr", feature = "template"))]
 #[tokio::test(flavor = "current_thread")]
 async fn ssr_render_template_offloads_to_blocking_pool_and_redacts_all_error_variants() {
@@ -3539,8 +3367,7 @@ async fn ssr_render_template_offloads_to_blocking_pool_and_redacts_all_error_var
   ctx.fiber().dispose().await.unwrap();
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(all(feature = "ssr", feature = "template", feature = "hmr", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "ssr", feature = "template", feature = "hmr"))]
 #[tokio::test]
 async fn optional_template_inject_starts_when_absent_confines_wasm_when_present_and_fails_closed() {
   let dir = crate::common::TestProject::new("opt-tpl-wasm");
@@ -3696,8 +3523,6 @@ async fn optional_template_inject_starts_when_absent_confines_wasm_when_present_
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 crate::common::mt_test!(native_runtime_fs_root_ceiling_confines_std_fs_and_denies_escapes_or_omitted_root, async {
   // Real WASM component whose `apply` registers `svc_name` via `host::provide` and whose
   // `on-call` forwards `(service="std:fs", method="read_file", payload)` to `host::call`.
@@ -3763,7 +3588,7 @@ crate::common::mt_test!(native_runtime_fs_root_ceiling_confines_std_fs_and_denie
   // 0b. Explicitly configuring wasm_fs_root = "." must fail closed at boot.
   let mut dot_cfg = default_cfg.clone();
   dot_cfg.wasm_fs_root = Some(".".into());
-  assert!(crate::common::try_boot_runtime(&dot_cfg).await.is_err(), "NativeRuntime must reject wasm_fs_root = '.'");
+  crate::common::assert_err_contains(crate::common::try_boot_runtime(&dot_cfg).await, "unconfined workspace root");
 
   // 1-3. With explicit confined wasm_fs_root = Some("data"), fs-confined works inside data/, escapes fail, and omitted fs_root is denied.
   let mut cfg = default_cfg;
@@ -3791,8 +3616,7 @@ crate::common::mt_test!(native_runtime_fs_root_ceiling_confines_std_fs_and_denie
   rt.shutdown().await;
 });
 
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(all(feature = "ssr", feature = "template", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "ssr", feature = "template"))]
 crate::common::mt_test!(ssr_render_template_redacts_cancelled_and_cancels_blocking_task_on_drop, async {
   // 1. Verify centralized TemplateError::redacted_message() for Cancelled.
   assert_eq!(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()).redacted_message(), "template eval error: cancelled");
@@ -3853,7 +3677,6 @@ crate::common::mt_test!(ssr_render_template_redacts_cancelled_and_cancels_blocki
   assert!((1..=2).contains(&executed), "CancelOnDrop must halt blocking VM early instead of running all 500 iterations, observed {executed} step() calls");
 });
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "server")]
 #[tokio::test]
 async fn server_rpc_route_prefix_isolation_blocks_reserved_traversal_and_unscoped_paths() {
@@ -3916,7 +3739,6 @@ async fn server_rpc_route_prefix_isolation_blocks_reserved_traversal_and_unscope
   assert_eq!(scoped.route_count(), 0);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "http")]
 crate::common::mt_test!(http_stream_upload_enforces_cumulative_byte_limit_and_releases_slot, async {
   let (addr, server_task) = spawn_test_http_server(|mut sock| async move {
@@ -3971,7 +3793,6 @@ crate::common::mt_test!(http_stream_upload_enforces_cumulative_byte_limit_and_re
   server_task.abort();
 });
 
-#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn fs_read_dir_enforces_entry_count_and_payload_byte_caps() {
   let tmp = TestProject::new("fs-readdir-cap");
@@ -4006,7 +3827,6 @@ async fn fs_read_dir_enforces_entry_count_and_payload_byte_caps() {
   assert_eq!(ok_resp.entries.len(), 10);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn wasm_fs_scope_invalid_url_and_native_runtime_boot_propagates_error() {
   let tmp = TestProject::new("fs-scope-err");
@@ -4026,7 +3846,6 @@ async fn wasm_fs_scope_invalid_url_and_native_runtime_boot_propagates_error() {
   assert!(crate::common::try_boot_runtime_with_env(&cfg, Some(&penv)).await.is_err());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "ssr")]
 #[tokio::test]
 async fn ssr_bridge_indexed_head_and_slot_ordering_quotas_and_fiber_cleanup() {
@@ -4094,7 +3913,6 @@ async fn ssr_bridge_indexed_head_and_slot_ordering_quotas_and_fiber_cleanup() {
   assert!(bridge.render_slot("sidebar", &[]).await.is_none());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn config_direct_deserializer_handles_camel_case_and_nested_values() {
   // Exercise direct ConfigValue deserialization through parse_decl_wasm_manifest (limits uses camelCase->snake_case + null skipping)
@@ -4129,7 +3947,6 @@ fn config_direct_deserializer_handles_camel_case_and_nested_values() {
   assert!(norm.as_object().is_some_and(|m| m.iter().any(|(k, _)| k == "limits")));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn include_accepts_typed_wasm_manifests_and_enforces_signed_sidecar_immutability() {
   let tmp = TestProject::new("typed-manifest");
@@ -4171,7 +3988,6 @@ async fn include_accepts_typed_wasm_manifests_and_enforces_signed_sidecar_immuta
   assert!(matches!(err, IncludeError::Host(ref h) if h.code == "INVALID_WASM_MANIFEST" && h.message.contains("signed sidecar")), "got: {err:?}");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "hmr")]
 crate::common::mt_test!(hmr_sse_stream_encodes_reload_events_with_wire_envelope, async {
   let ctx = Context::new();
@@ -4207,7 +4023,6 @@ crate::common::mt_test!(hmr_sse_stream_encodes_reload_events_with_wire_envelope,
   hmr.dispose();
 });
 
-#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kv_store_per_bucket_concurrency_lazy_ttl_and_cross_store_quota_purge() {
   // 1. Multi-threaded concurrent reads/writes across independent store buckets.
@@ -4285,7 +4100,6 @@ async fn kv_store_per_bucket_concurrency_lazy_ttl_and_cross_store_quota_purge() 
   assert_eq!(pref_resp.keys, vec!["b1", "b2"]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn signed_wasm_boot_uses_prevalidated_manifests_and_async_loader_init() {
   // 1. WasmSpawnerState initializes loader off-thread via OnceCell without holding std::sync::Mutex.
@@ -4323,7 +4137,6 @@ async fn signed_wasm_boot_uses_prevalidated_manifests_and_async_loader_init() {
   rt.shutdown().await;
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn inline_allowed_events_alias_and_deep_config_recursion_guard() {
   // 1. allowedEvents camelCase alias is preserved alongside allowed_events / events.
@@ -4343,8 +4156,8 @@ fn inline_allowed_events_alias_and_deep_config_recursion_guard() {
   assert_eq!((valid_routes[1].method.as_str(), valid_routes[1].path.as_str()), ("POST", "/items"));
   assert_eq!((valid_routes[2].method.as_str(), valid_routes[2].path.as_str(), valid_routes[2].max_body_bytes), ("PUT", "/items/1", 4096));
 
-  assert!(parse_decl_wasi_http_routes(&crate::common::cfg_val!({ "routes": "NOPE /bad" })).is_err());
-  assert!(parse_decl_wasi_http_routes(&crate::common::cfg_val!({ "routes": "GET relative/path" })).is_err());
+  crate::common::assert_err_contains(parse_decl_wasi_http_routes(&crate::common::cfg_val!({ "routes": "NOPE /bad" })), "NOPE");
+  crate::common::assert_err_contains(parse_decl_wasi_http_routes(&crate::common::cfg_val!({ "routes": "GET relative/path" })), "/");
 
   // 3. Deeply nested ConfigValue (> MAX_EVAL_DEPTH) fails cleanly instead of overflowing the stack.
   let mut deep = cfg_val!("leaf");
@@ -4357,147 +4170,7 @@ fn inline_allowed_events_alias_and_deep_config_recursion_guard() {
   assert!(!dumped.is_empty());
 }
 
-#[cfg(all(feature = "server", feature = "runtime", not(target_arch = "wasm32")))]
-fn build_wasi_http_responder_wasm(status: u16, body: &str) -> Vec<u8> {
-  let body_len = body.len();
-  let wat = format!(
-    r#"(component
-  (import "wasi:io/error@0.2.0" (instance $io-error (export "error" (type $e (sub resource)))))
-  (alias export $io-error "error" (type $error))
-  (import "wasi:io/poll@0.2.0" (instance $io-poll
-    (export "pollable" (type $p (sub resource)))
-    (export "[method]pollable.ready" (func (param "self" (borrow $p)) (result bool)))
-    (export "[method]pollable.block" (func (param "self" (borrow $p))))
-  ))
-  (alias export $io-poll "pollable" (type $pollable))
-  (import "wasi:io/streams@0.2.0" (instance $io-streams
-    (alias outer 1 $error (type $e-outer))
-    (export "error" (type $e (eq $e-outer)))
-    (alias outer 1 $pollable (type $p-outer))
-    (export "pollable" (type $p (eq $p-outer)))
-    (type $se-def (variant (case "last-operation-failed" (own $e)) (case "closed")))
-    (export "stream-error" (type $se (eq $se-def)))
-    (export "input-stream" (type $is (sub resource)))
-    (export "output-stream" (type $os (sub resource)))
-    (export "[method]output-stream.blocking-write-and-flush" (func (param "self" (borrow $os)) (param "contents" (list u8)) (result (result (error $se)))))
-  ))
-  (alias export $io-streams "output-stream" (type $output-stream))
-  (import "wasi:http/types@0.2.0" (instance $http-types
-    (alias outer 1 $output-stream (type $os-outer))
-    (export "output-stream" (type $os (eq $os-outer)))
-    (type $dns-def (record (field "rcode" (option string)) (field "info-code" (option u16))))
-    (export "DNS-error-payload" (type $dns (eq $dns-def)))
-    (type $tls-def (record (field "alert-id" (option u8)) (field "alert-message" (option string))))
-    (export "TLS-alert-received-payload" (type $tls (eq $tls-def)))
-    (type $fsp-def (record (field "field-name" (option string)) (field "field-size" (option u32))))
-    (export "field-size-payload" (type $fsp (eq $fsp-def)))
-    (type $ec-def (variant
-      (case "DNS-timeout") (case "DNS-error" $dns) (case "destination-not-found") (case "destination-unavailable")
-      (case "destination-IP-prohibited") (case "destination-IP-unroutable") (case "connection-refused") (case "connection-terminated")
-      (case "connection-timeout") (case "connection-read-timeout") (case "connection-write-timeout") (case "connection-limit-reached")
-      (case "TLS-protocol-error") (case "TLS-certificate-error") (case "TLS-alert-received" $tls) (case "HTTP-request-denied")
-      (case "HTTP-request-length-required") (case "HTTP-request-body-size" (option u64)) (case "HTTP-request-method-invalid")
-      (case "HTTP-request-URI-invalid") (case "HTTP-request-URI-too-long") (case "HTTP-request-header-section-size" (option u32))
-      (case "HTTP-request-header-size" (option $fsp)) (case "HTTP-request-trailer-section-size" (option u32))
-      (case "HTTP-request-trailer-size" $fsp) (case "HTTP-response-incomplete") (case "HTTP-response-header-section-size" (option u32))
-      (case "HTTP-response-header-size" $fsp) (case "HTTP-response-body-size" (option u64)) (case "HTTP-response-trailer-section-size" (option u32))
-      (case "HTTP-response-trailer-size" $fsp) (case "HTTP-response-transfer-coding" (option string)) (case "HTTP-response-content-coding" (option string))
-      (case "HTTP-response-timeout") (case "HTTP-upgrade-failed") (case "HTTP-protocol-error") (case "loop-detected")
-      (case "configuration-error") (case "internal-error" (option string))
-    ))
-    (export "error-code" (type $ec (eq $ec-def)))
-    (type $he-def (variant (case "invalid-syntax") (case "forbidden") (case "immutable")))
-    (export "header-error" (type $he (eq $he-def)))
-    (export "fields" (type $fields (sub resource)))
-    (export "incoming-request" (type $inc-req (sub resource)))
-    (export "response-outparam" (type $resp-out (sub resource)))
-    (export "outgoing-response" (type $out-resp (sub resource)))
-    (export "outgoing-body" (type $out-body (sub resource)))
-    (export "[constructor]fields" (func (result (own $fields))))
-    (export "[method]fields.append" (func (param "self" (borrow $fields)) (param "name" string) (param "value" (list u8)) (result (result (error $he)))))
-    (export "[constructor]outgoing-response" (func (param "headers" (own $fields)) (result (own $out-resp))))
-    (export "[method]outgoing-response.set-status-code" (func (param "self" (borrow $out-resp)) (param "status-code" u16) (result (result))))
-    (export "[method]outgoing-response.body" (func (param "self" (borrow $out-resp)) (result (result (own $out-body)))))
-    (export "[method]outgoing-body.write" (func (param "self" (borrow $out-body)) (result (result (own $os)))))
-    (export "[static]outgoing-body.finish" (func (param "this" (own $out-body)) (param "trailers" (option (own $fields))) (result (result (error $ec)))))
-    (export "[static]response-outparam.set" (func (param "param" (own $resp-out)) (param "response" (result (own $out-resp) (error $ec)))))
-  ))
-  (core module $mem-mod
-    (memory (export "memory") 1)
-    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096)
-    (data (i32.const 1024) "content-type")
-    (data (i32.const 1040) "text/plain")
-    (data (i32.const 1100) "{body}")
-  )
-  (core instance $mem-inst (instantiate $mem-mod))
-  (alias core export $mem-inst "memory" (core memory $mem))
-  (alias core export $mem-inst "realloc" (core func $realloc))
-  (alias export $http-types "[constructor]fields" (func $fields-new))
-  (alias export $http-types "[method]fields.append" (func $fields-append))
-  (alias export $http-types "[constructor]outgoing-response" (func $resp-new))
-  (alias export $http-types "[method]outgoing-response.set-status-code" (func $resp-set-status))
-  (alias export $http-types "[method]outgoing-response.body" (func $resp-body))
-  (alias export $http-types "[method]outgoing-body.write" (func $body-write))
-  (alias export $http-types "[static]outgoing-body.finish" (func $body-finish))
-  (alias export $http-types "[static]response-outparam.set" (func $outparam-set))
-  (alias export $io-streams "[method]output-stream.blocking-write-and-flush" (func $stream-write))
-  (alias export $io-streams "output-stream" (type $os-ty))
-  (core func $c-fields-new (canon lower (func $fields-new)))
-  (core func $c-fields-append (canon lower (func $fields-append) (memory $mem)))
-  (core func $c-resp-new (canon lower (func $resp-new)))
-  (core func $c-resp-set-status (canon lower (func $resp-set-status)))
-  (core func $c-resp-body (canon lower (func $resp-body) (memory $mem)))
-  (core func $c-body-write (canon lower (func $body-write) (memory $mem)))
-  (core func $c-body-finish (canon lower (func $body-finish) (memory $mem) (realloc $realloc)))
-  (core func $c-outparam-set (canon lower (func $outparam-set) (memory $mem)))
-  (core func $c-stream-write (canon lower (func $stream-write) (memory $mem) (realloc $realloc)))
-  (core func $c-stream-drop (canon resource.drop $os-ty))
-  (core module $impl
-    (import "env" "memory" (memory 1))
-    (import "env" "fields-new" (func $fields-new (result i32)))
-    (import "env" "fields-append" (func $fields-append (param i32 i32 i32 i32 i32 i32)))
-    (import "env" "resp-new" (func $resp-new (param i32) (result i32)))
-    (import "env" "resp-set-status" (func $resp-set-status (param i32 i32) (result i32)))
-    (import "env" "resp-body" (func $resp-body (param i32 i32)))
-    (import "env" "body-write" (func $body-write (param i32 i32)))
-    (import "env" "body-finish" (func $body-finish (param i32 i32 i32 i32)))
-    (import "env" "outparam-set" (func $outparam-set (param i32 i32 i32 i32 i64 i32 i32 i32 i32)))
-    (import "env" "stream-write" (func $stream-write (param i32 i32 i32 i32)))
-    (import "env" "stream-drop" (func $stream-drop (param i32)))
-    (func (export "handle") (param $req i32) (param $out i32)
-      (local $hdrs i32) (local $resp i32) (local $body i32) (local $stream i32)
-      (local.set $hdrs (call $fields-new))
-      (call $fields-append (local.get $hdrs) (i32.const 1024) (i32.const 12) (i32.const 1040) (i32.const 10) (i32.const 2048))
-      (local.set $resp (call $resp-new (local.get $hdrs)))
-      (drop (call $resp-set-status (local.get $resp) (i32.const {status})))
-      (call $resp-body (local.get $resp) (i32.const 2048))
-      (local.set $body (i32.load (i32.const 2052)))
-      (call $body-write (local.get $body) (i32.const 2048))
-      (local.set $stream (i32.load (i32.const 2052)))
-      (call $stream-write (local.get $stream) (i32.const 1100) (i32.const {body_len}) (i32.const 2048))
-      (call $stream-drop (local.get $stream))
-      (call $body-finish (local.get $body) (i32.const 0) (i32.const 0) (i32.const 2048))
-      (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
-    )
-  )
-  (core instance $impl-inst (instantiate $impl (with "env" (instance
-    (export "memory" (memory $mem)) (export "fields-new" (func $c-fields-new)) (export "fields-append" (func $c-fields-append))
-    (export "resp-new" (func $c-resp-new)) (export "resp-set-status" (func $c-resp-set-status)) (export "resp-body" (func $c-resp-body))
-    (export "body-write" (func $c-body-write)) (export "body-finish" (func $c-body-finish)) (export "outparam-set" (func $c-outparam-set))
-    (export "stream-write" (func $c-stream-write)) (export "stream-drop" (func $c-stream-drop))
-  ))))
-  (alias export $http-types "incoming-request" (type $inc-req))
-  (alias export $http-types "response-outparam" (type $resp-out))
-  (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out)) (canon lift (core func $impl-inst "handle")))
-  (instance $ih (export "incoming-request" (type $inc-req)) (export "response-outparam" (type $resp-out)) (export "handle" (func $lifted-handle)))
-  (export "wasi:http/incoming-handler@0.2.0" (instance $ih))
-)"#
-  );
-  wat::parse_str(&wat).expect("parse wasi:http responder component WAT")
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(all(feature = "server", feature = "hmr", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "server", feature = "hmr"))]
 #[tokio::test]
 async fn declarative_wasi_http_routes_mount_at_startup_and_rebind_on_hmr_reload() {
   async fn http_get(port: u16, path: &str) -> String {
@@ -4540,7 +4213,6 @@ async fn declarative_wasi_http_routes_mount_at_startup_and_rebind_on_hmr_reload(
   rt.shutdown().await;
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "http")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wasm_std_http_bridge_is_isolated_from_host_http_credentials_and_interceptors() {
@@ -4616,7 +4288,6 @@ async fn wasm_std_http_bridge_is_isolated_from_host_http_credentials_and_interce
   log_svc.flush();
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn parse_decl_wasi_http_routes_normalizes_star_to_all() {
   let decl = cfg_val!({
@@ -4641,8 +4312,7 @@ fn parse_decl_wasi_http_routes_normalizes_star_to_all() {
   );
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(all(feature = "server", feature = "runtime"))]
+#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn declarative_wasi_http_wildcard_route_matches_all_methods() {
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4674,7 +4344,6 @@ async fn declarative_wasi_http_wildcard_route_matches_all_methods() {
   log_svc.flush();
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn native_runtime_wires_wasi_cloud_with_shared_kv_env_allowlist_and_logging() {
   let wat = r#"(component
@@ -4857,7 +4526,7 @@ async fn native_runtime_wires_wasi_cloud_with_shared_kv_env_allowlist_and_loggin
   assert!(log_text.contains("[wasi-cloud-cli] boot-ok"), "expected WASI logging output in runtime log, got:\n{log_text}");
 }
 
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[cfg(feature = "server")]
 #[tokio::test]
 async fn live_config_reload_mounts_and_unmounts_declarative_wasi_http_routes() {
   async fn http_get(port: u16, path: &str) -> String {
@@ -4900,7 +4569,6 @@ async fn live_config_reload_mounts_and_unmounts_declarative_wasi_http_routes() {
   rt.shutdown().await;
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn cli_variable_flags_populate_wasi_cloud_variables_store() {
   use cordis_package_wasm::wire::services::variables::{VariableGetRequest, VariableGetResponse};
@@ -4935,7 +4603,6 @@ async fn cli_variable_flags_populate_wasi_cloud_variables_store() {
   rt.shutdown().await;
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn signed_wasm_sig_boot_preserves_capabilities_and_profile_with_blank_manifest_name() {
   use cordis_package_wasm::WasmResourceProfile;
@@ -5001,7 +4668,6 @@ async fn signed_wasm_sig_boot_preserves_capabilities_and_profile_with_blank_mani
   rt.shutdown().await;
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn kv_store_persists_across_runtime_restarts_and_memory_mode_skips_disk() {
   use cordis_package_wasm::wire::services::kv::{KvGetRequest, KvGetResponse, KvSetRequest};
@@ -5054,7 +4720,7 @@ async fn kv_store_persists_across_runtime_restarts_and_memory_mode_skips_disk() 
   assert!(!mem_dir.path().join("memory").exists(), "--kv-store memory must not create a file named memory");
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "template"))]
+#[cfg(feature = "template")]
 #[test]
 fn parse_template_config_value_applies_render_options() {
   let cfg = parse_template_config_value(&crate::common::cfg_val!({
@@ -5081,12 +4747,11 @@ fn parse_template_config_value_applies_render_options() {
   assert_eq!(cfg.render_options.max_suspense_boundaries, Some(16));
   assert!(!cfg.render_options.emit_link_headers);
 
-  assert!(parse_template_config_value(&crate::common::cfg_val!({ "render_options": { "error_mode": "bogus" } })).is_err());
-  assert!(parse_template_config_value(&crate::common::cfg_val!({ "dir": "../escape" })).is_err());
-  assert!(parse_template_config_value(&crate::common::cfg_val!({ "routes": { "no-leading-slash": "index.cordis" } })).is_err());
+  crate::common::assert_err_contains(parse_template_config_value(&crate::common::cfg_val!({ "render_options": { "error_mode": "bogus" } })), "error_mode");
+  crate::common::assert_err_contains(parse_template_config_value(&crate::common::cfg_val!({ "dir": "../escape" })), "..");
+  crate::common::assert_err_contains(parse_template_config_value(&crate::common::cfg_val!({ "routes": { "no-leading-slash": "index.cordis" } })), "/");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn kv_store_empty_shutdown_overwrites_stale_snapshot_preventing_resurrection() {
   use cordis_package_wasm::wire::services::kv::{KvDeleteRequest, KvGetRequest, KvGetResponse, KvSetRequest};
@@ -5121,7 +4786,6 @@ async fn kv_store_empty_shutdown_overwrites_stale_snapshot_preventing_resurrecti
   rt3.shutdown().await;
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn invalid_live_config_reload_prevalidates_and_preserves_active_wasm_plugin() {
   let dir = TestProject::new("live-reload-prevalidate");
@@ -5155,7 +4819,6 @@ async fn invalid_live_config_reload_prevalidates_and_preserves_active_wasm_plugi
   rt.shutdown().await;
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn short_template_alias_normalizes_to_std_template_in_inject_spec() {
   let list_decl = cfg_val!({ "inject": ["template"] });

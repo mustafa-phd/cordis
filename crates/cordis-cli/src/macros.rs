@@ -132,7 +132,7 @@ pub(crate) type FxHashMap<K, V> = std::collections::HashMap<K, V, FxBuildHasher>
 pub(crate) type FxHashSet<K> = std::collections::HashSet<K, FxBuildHasher>;
 
 #[inline]
-#[allow(dead_code)]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn push_u64(out: &mut String, mut n: u64) {
   let mut buf = [0u8; 20];
   let mut i = 20;
@@ -150,7 +150,7 @@ pub(crate) fn push_u64(out: &mut String, mut n: u64) {
 }
 
 #[inline]
-#[allow(dead_code)]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn push_i64(out: &mut String, n: i64) {
   if n < 0 {
     out.push('-');

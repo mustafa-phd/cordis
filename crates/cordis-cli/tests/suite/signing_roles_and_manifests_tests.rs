@@ -1,4 +1,4 @@
-use crate::common::{TestProject, no_env_opts, sv};
+use crate::common::{TestProject, assert_err_contains, no_env_opts, sv};
 #[cfg(feature = "json")]
 use cordis_cli::{CheckStatus, DoctorOptions, run_doctor};
 use cordis_cli::{
@@ -30,7 +30,7 @@ fn cli_parses_keygen_role_trust_store_and_manifest_flags() {
       other => panic!("expected Keygen for {raw}, got {other:?}"),
     }
   }
-  assert!(parse_args(&sv(&["keygen", "--role", "bogus"]), WorkerConfig::default()).is_err());
+  assert_err_contains(parse_args(&sv(&["keygen", "--role", "bogus"]), WorkerConfig::default()), "invalid value `bogus` for `--role`");
 
   match parse_args(&sv(&["sign-wasm", "p.wasm", "--key", "k.sk", "--manifest", "m.json"]), WorkerConfig::default()).unwrap() {
     CliAction::SignWasm(o) => assert_eq!(o.manifest_path.as_deref(), Some("m.json")),
@@ -165,18 +165,7 @@ fn sign_verify_and_doctor_bind_sidecar_manifests_and_reject_tamper_or_rename() {
   let cfg_path = dir.path().join("cordis.yml");
   std::fs::write(&cfg_path, "plugins:\n  - name: ./policy_plug.wasm\n").unwrap();
   let doc_ok = run_doctor(
-    &DoctorOptions {
-      path: cfg_path.to_string_lossy().into(),
-      target: None,
-      extra_plugins: vec![],
-      trust_keys: vec![ts.to_string_lossy().into()],
-      allow_unsigned_wasm: false,
-      env: no_env_opts(),
-      config_overrides: vec![],
-      json: false,
-      fix: false,
-      dry_run: false,
-    },
+    &DoctorOptions { path: cfg_path.to_string_lossy().into(), trust_keys: vec![ts.to_string_lossy().into()], env: no_env_opts(), ..Default::default() },
     Some(&BTreeMap::new()),
     Some(dir.path()),
   );
@@ -192,18 +181,7 @@ fn sign_verify_and_doctor_bind_sidecar_manifests_and_reject_tamper_or_rename() {
   assert!(verify_tampered.contains("manifest_digest"), "got: {verify_tampered}");
 
   let doc_tampered = run_doctor(
-    &DoctorOptions {
-      path: cfg_path.to_string_lossy().into(),
-      target: None,
-      extra_plugins: vec![],
-      trust_keys: vec![ts.to_string_lossy().into()],
-      allow_unsigned_wasm: false,
-      env: no_env_opts(),
-      config_overrides: vec![],
-      json: false,
-      fix: false,
-      dry_run: false,
-    },
+    &DoctorOptions { path: cfg_path.to_string_lossy().into(), trust_keys: vec![ts.to_string_lossy().into()], env: no_env_opts(), ..Default::default() },
     Some(&BTreeMap::new()),
     Some(dir.path()),
   );
@@ -225,18 +203,7 @@ fn sign_verify_and_doctor_bind_sidecar_manifests_and_reject_tamper_or_rename() {
   let renamed_cfg = dir.path().join("renamed.yml");
   std::fs::write(&renamed_cfg, "plugins:\n  - name: ./renamed_plug.wasm\n").unwrap();
   let doc_renamed = run_doctor(
-    &DoctorOptions {
-      path: renamed_cfg.to_string_lossy().into(),
-      target: None,
-      extra_plugins: vec![],
-      trust_keys: vec![ts.to_string_lossy().into()],
-      allow_unsigned_wasm: false,
-      env: no_env_opts(),
-      config_overrides: vec![],
-      json: false,
-      fix: false,
-      dry_run: false,
-    },
+    &DoctorOptions { path: renamed_cfg.to_string_lossy().into(), trust_keys: vec![ts.to_string_lossy().into()], env: no_env_opts(), ..Default::default() },
     Some(&BTreeMap::new()),
     Some(dir.path()),
   );
@@ -266,15 +233,15 @@ fn sign_verify_and_doctor_bind_sidecar_manifests_and_reject_tamper_or_rename() {
   })
   .unwrap();
   std::fs::write(&custom_manifest_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
-  assert!(
+  assert_err_contains(
     run_verify_wasm(&VerifyWasmOptions {
       wasm_path: custom_wasm.to_string_lossy().into(),
       sig_path: None,
       trust_keys: vec![ts.to_string_lossy().into()],
       plugin_name: None,
       manifest_path: Some(custom_manifest_path.to_string_lossy().into()),
-    })
-    .is_err()
+    }),
+    "manifest",
   );
 }
 
@@ -348,12 +315,10 @@ async fn build_sign_key_binds_sidecar_manifest_and_unselected_rejects_renamed_ar
       config: dev_cfg,
       build: BuildRunOptions { sign_key: Some(sk.to_string_lossy().into()), ..Default::default() },
       plugins: vec!["plug-a".into()],
-      skip_build: false,
       debounce_ms: 50,
-      hmr_port: 0,
-      hmr_port_explicit: false,
       no_hmr: true,
       env: no_env_opts(),
+      ..Default::default()
     },
     DevExec::default(),
     std::future::pending(),
@@ -443,12 +408,10 @@ async fn check_unselected_signed_rejects_corrupted_and_symlinked_sidecars() {
       config: dev_cfg.clone(),
       build: BuildRunOptions { sign_key: Some(sk.to_string_lossy().into()), ..Default::default() },
       plugins: vec!["plug-a".into()],
-      skip_build: false,
       debounce_ms: 50,
-      hmr_port: 0,
-      hmr_port_explicit: false,
       no_hmr: true,
       env: no_env_opts(),
+      ..Default::default()
     },
     DevExec::default(),
     std::future::pending(),
@@ -470,12 +433,10 @@ async fn check_unselected_signed_rejects_corrupted_and_symlinked_sidecars() {
         config: dev_cfg,
         build: BuildRunOptions { sign_key: Some(sk.to_string_lossy().into()), ..Default::default() },
         plugins: vec!["plug-a".into()],
-        skip_build: false,
         debounce_ms: 50,
-        hmr_port: 0,
-        hmr_port_explicit: false,
         no_hmr: true,
         env: no_env_opts(),
+        ..Default::default()
       },
       DevExec::default(),
       std::future::pending(),
@@ -517,13 +478,8 @@ async fn build_run_collects_and_deduplicates_per_plugin_sign_key_trust_keys() {
     path: yml.to_string_lossy().into(),
     build: BuildRunOptions { sign_key: Some(cli_sk.to_string_lossy().into()), ..Default::default() },
     env: no_env_opts(),
-    config_overrides: vec![],
-    plugins: vec![],
-    trust_keys: vec![],
-    allow_unsigned_wasm: false,
-    json: false,
-    watch: false,
     run: true,
+    ..Default::default()
   };
   let keys = collect_build_trust_keys_for_options(&opts, &env_res).await.expect("collect_build_trust_keys_for_options");
   let key_ids: Vec<_> = keys.iter().map(|k| k.key_id()).collect();
@@ -532,7 +488,6 @@ async fn build_run_collects_and_deduplicates_per_plugin_sign_key_trust_keys() {
   assert!(key_ids.contains(&kg_plug.key_id));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn detached_wasm_sig_rejects_conflicting_inline_overlays_and_preserves_identical_overlays_in_strict_and_permissive_modes() {
   use cordis_cli::{BootOptions, NativeRuntime, build_logger};
@@ -619,7 +574,7 @@ async fn detached_wasm_sig_rejects_conflicting_inline_overlays_and_preserves_ide
   inc.dispose().await.expect("dispose");
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[cfg(feature = "json")]
 #[tokio::test]
 async fn detached_wasm_sig_rejects_cli_manifest_override_and_wasm_inject_and_protects_capabilities() {
   use cordis_cli::{BootOptions, NativeRuntime, build_logger, resolve_worker_wasm_capabilities};
@@ -731,7 +686,7 @@ async fn detached_wasm_sig_rejects_cli_manifest_override_and_wasm_inject_and_pro
   }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "hmr"))]
+#[cfg(feature = "hmr")]
 #[tokio::test]
 async fn detached_wasm_sig_hmr_reload_enforces_overlay_immutability_in_strict_and_permissive_modes() {
   use cordis_cli::{BootOptions, NativeRuntime, ReloadEvent, WasmDeclReloadContext, WasmHmr, build_logger};
@@ -788,7 +743,7 @@ async fn detached_wasm_sig_hmr_reload_enforces_overlay_immutability_in_strict_an
   }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "hmr"))]
+#[cfg(feature = "hmr")]
 #[tokio::test]
 async fn unsigned_plugin_overlays_and_hmr_reload_continue_working_without_regressions() {
   use cordis_cli::{BootOptions, NativeRuntime, ReloadEvent, WasmHmr, build_logger};

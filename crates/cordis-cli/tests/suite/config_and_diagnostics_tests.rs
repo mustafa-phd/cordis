@@ -1,54 +1,30 @@
-#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
-use crate::common::base_config_opts;
-use crate::common::{TestProject, cfg_val, obj};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::common::{build_static_plugin_wasm, no_env_opts, sv};
-#[cfg(all(not(target_arch = "wasm32"), feature = "server"))]
-use cordis_cli::resolve_config_sync;
-#[cfg(all(not(target_arch = "wasm32"), feature = "builder", not(feature = "hmr")))]
-use cordis_cli::run_dev;
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_cli::validate_builtin_service_config;
-#[cfg(not(target_arch = "wasm32"))]
+#![allow(unused_imports)]
+
+use crate::common::{TestProject, assert_err_contains, base_config_opts, build_static_plugin_wasm, cfg_val, doctor_opts, no_env_opts, obj, sv};
 use cordis_cli::{
-  BUILTIN_SERVICE_FEATURES, CheckStatus, CliError, DEFAULT_ENV_PREFIX, DoctorFixStatus, DoctorOptions, EnvConfig, EnvError, EnvLoadOptions, InfoOptions, KeygenOptions, SignLedgerOptions,
-  VerifyLedgerOptions, builtin_service_feature, check_yaml_content, compiled_features, format_doctor_report, format_info, load_secret_key, load_secret_key_async, load_trust_store_from_paths,
-  parse_cli_config_value, resolve_cli_env_files, run_doctor, run_keygen, run_sign_ledger, run_verify_ledger, try_collect_info, try_resolve_env_files, validate_secret_key_permissions,
+  BUILTIN_SERVICE_FEATURES, CheckStatus, CliAction, CliError, ComponentMap, ConfigValue, DEFAULT_ENV_PREFIX, DoctorFixStatus, DoctorOptions, EnvConfig, EnvError, EnvLoadOptions, GROUP_NAME, Group,
+  GroupAction, Include, IncludeConfig, IncludeError, InfoOptions, KeygenOptions, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_INTERPOLATION_DEPTH, NativeRuntime, PatchOptions, PathSegment, SignLedgerOptions,
+  VerifyLedgerOptions, WorkerConfig, apply_patches, build_logger, build_spec_spawner, builtin_service_feature, check_yaml_content, compiled_features, format_doctor_report, format_info,
+  interpolate_env_with, load_secret_key, load_secret_key_async, load_trust_store_from_paths, overlay_layers_to_patches, parse_args, parse_cli_config_value, parse_fs_intercept, parse_overlay_yaml,
+  parse_yaml, resolve_cli_env_files, resolve_config_sync, resolve_core_scalar, resolve_overlay_paths, run_doctor, run_keygen, run_sign_ledger, run_verify_ledger, try_collect_info,
+  try_resolve_env_files, validate_builtin_service_config, validate_mode_name, validate_secret_key_permissions,
 };
-#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
-use cordis_cli::{BuildError, validate_rust_plugin_source};
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_cli::{CliAction, WorkerConfig, parse_args};
+#[cfg(feature = "builder")]
+use cordis_cli::{BuildError, run_dev, validate_rust_plugin_source};
+#[cfg(feature = "json")]
 use cordis_cli::{
-  ComponentMap, ConfigValue, GROUP_NAME, Group, GroupAction, Include, IncludeConfig, IncludeError, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_INTERPOLATION_DEPTH, PatchOptions, PathSegment, apply_patches,
-  build_spec_spawner, interpolate_env_with, overlay_layers_to_patches, parse_fs_intercept, parse_overlay_yaml, parse_yaml, resolve_core_scalar, resolve_overlay_paths, validate_mode_name,
-};
-#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
-use cordis_cli::{ConfigFormat, ConfigOptions, ConfigOutput, DependencyGraphSnapshot, GraphFormat, REDACTED_VALUE, dump_yaml, format_dependency_graph, run_check, run_config};
-#[cfg(any(not(target_arch = "wasm32"), all(not(target_arch = "wasm32"), not(feature = "server"))))]
-use cordis_cli::{NativeRuntime, build_logger};
-#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
-use cordis_cli::{
-  builtin_config_schema, decl_wasm_manifest_schema, export_config_json_schema, export_schema_type_json_schema, format_report_json, matches_env_watch_path, run_schema, run_schema_file,
+  ConfigFormat, ConfigOptions, ConfigOutput, DependencyGraphSnapshot, GraphFormat, REDACTED_VALUE, builtin_config_schema, decl_wasm_manifest_schema, dump_json, dump_json_array, dump_yaml,
+  export_config_json_schema, export_schema_type_json_schema, format_dependency_graph, format_report_json, matches_env_watch_path, run_check, run_config, run_schema, run_schema_file,
   run_schema_for_type,
 };
-#[cfg(feature = "json")]
-use cordis_cli::{dump_json, dump_json_array};
 use cordis_core::{Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, FiberSnapshot};
 use cordis_fs::{Fs, FsProvider, LocalFs, PathInput};
-#[cfg(not(target_arch = "wasm32"))]
 use cordis_integrity::{IntegrityLedger, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, TrustStore};
-#[cfg(not(target_arch = "wasm32"))]
 use cordis_logger::{Exporter, Message};
 use cordis_package_wasm::wasm_policy::is_forbidden_native_extension;
-#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
 use cordis_spec::SchemaType;
-#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
 use cordis_spec::schema::MAX_SCHEMA_DEPTH;
-#[cfg(not(target_arch = "wasm32"))]
-use std::collections::HashSet;
-use std::collections::{BTreeMap, HashMap};
-#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -364,7 +340,6 @@ fn stress_incremental_id_index_and_o1_set_override() {
   assert_eq!(members[0].get("disabled"), Some(&cfg_val!(true)));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn cli_parses_env_prefix_and_rejects_conflicts() {
   assert_eq!(DEFAULT_ENV_PREFIX, "CORDIS");
@@ -396,7 +371,6 @@ fn cli_parses_env_prefix_and_rejects_conflicts() {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn cli_parses_repeatable_config_overrides_and_rejects_malformed() {
   for cmd in ["run", "dev", "info", "check", "config", "doctor"] {
@@ -423,7 +397,6 @@ fn cli_parses_repeatable_config_overrides_and_rejects_malformed() {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn parse_cli_config_value_uses_json_with_scalar_coercion_fallback() {
   assert_eq!(parse_cli_config_value("8080"), cfg_val!(8080));
@@ -439,7 +412,7 @@ fn parse_cli_config_value_uses_json_with_scalar_coercion_fallback() {
   assert_eq!(parse_cli_config_value(""), ConfigValue::String(String::new()));
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[cfg(feature = "json")]
 #[test]
 fn config_prefixed_env_binding_origins_diff_and_redaction() {
   let dir = crate::common::TestProject::new("prefixed-env").with_config("- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: 127.0.0.1\n    port: 3000\n    api_token: base-token\n");
@@ -498,7 +471,7 @@ fn config_prefixed_env_binding_origins_diff_and_redaction() {
   assert!(to_env_origin.contains("EnvPrefixed") && to_env_origin.contains("CORDIS__SRV__PORT") && to_env_origin.contains(".env.production:1"), "unexpected diff to_env_origin: {to_env_origin}");
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[cfg(feature = "json")]
 #[test]
 fn config_cli_overrides_origins_redaction_check_and_doctor() {
   let dir = crate::common::TestProject::new("cli-overrides").with_config("server:\n  host: 127.0.0.1\n  port: 3000\napi_token: base-secret\n");
@@ -553,15 +526,12 @@ fn config_cli_overrides_origins_redaction_check_and_doctor() {
   let doc_rep = run_doctor(
     &cordis_cli::DoctorOptions {
       path: decl_cfg.to_string_lossy().into_owned(),
-      target: None,
       extra_plugins: [].to_vec(),
       trust_keys: [].to_vec(),
       allow_unsigned_wasm: true,
       env: EnvLoadOptions::default().clone(),
       config_overrides: [("p1.config.mode".into(), "staging".into())].to_vec(),
-      json: false,
-      fix: false,
-      dry_run: false,
+      ..Default::default()
     },
     Some(&BTreeMap::new()),
     Some(dir.path()),
@@ -569,7 +539,7 @@ fn config_cli_overrides_origins_redaction_check_and_doctor() {
   assert!(doc_rep.checks.iter().any(|c| c.name == "config" && c.status == CheckStatus::Pass));
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[cfg(feature = "json")]
 crate::common::mt_test!(worker_applies_prefixed_env_hot_reload_and_cli_config_overrides, async {
   let dir = TestProject::new("worker-overrides");
   let cfg_path = dir.path().join("cordis.yml");
@@ -630,7 +600,6 @@ crate::common::mt_test!(worker_applies_prefixed_env_hot_reload_and_cli_config_ov
   rt2.shutdown().await;
 });
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "builder")]
 #[test]
 fn cargo_gate_enforces_symlink_containment_and_blocks_cargo_config_overrides() {
@@ -679,7 +648,6 @@ fn cargo_gate_enforces_symlink_containment_and_blocks_cargo_config_overrides() {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn secret_key_permissions_and_symlink_output_are_hardened() {
   let dir = TestProject::new("sk-hardening");
@@ -733,7 +701,6 @@ fn secret_key_permissions_and_symlink_output_are_hardened() {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 crate::common::mt_test!(runtime_cli_overrides_beat_prefixed_env_preserve_literals_survive_watch_and_reject_native_libs, async {
   let dir = TestProject::new("cli-ovr-stage");
   let cfg_path = dir.path().join("cordis.yml");
@@ -795,7 +762,6 @@ crate::common::mt_test!(runtime_cli_overrides_beat_prefixed_env_preserve_literal
   assert!(err.to_string().contains("NATIVE_MODULE_REJECTED") || err.to_string().contains("forbidden"), "unexpected error: {err}");
 });
 
-#[cfg(not(target_arch = "wasm32"))]
 crate::common::mt_test!(env_load_errors_propagate_on_boot_info_and_reject_blank_entries, async {
   struct NotifyExporter(Arc<Notify>);
   impl Exporter for NotifyExporter {
@@ -1937,13 +1903,13 @@ crate::common::mt_test!(spawn_decl_fiber_disposal_during_start_inner_disposes_la
   assert_eq!(disposed_count.load(Ordering::SeqCst), 2, "both initial and late child must be disposed (zero leaks)");
 });
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[cfg(feature = "json")]
 fn run_json(opts: &ConfigOptions, penv: &BTreeMap<String, String>) -> serde_json::Value {
   let ConfigOutput::Text(s) = run_config(opts, Some(penv)).expect("text output") else { panic!("expected text") };
   serde_json::from_str(&s).expect("valid json")
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[cfg(feature = "json")]
 #[test]
 fn config_overlays_origins_errors_doctor_and_yaml_round_trip() {
   let penv = BTreeMap::new();
@@ -1983,18 +1949,7 @@ fn config_overlays_origins_errors_doctor_and_yaml_round_trip() {
     let err = run_config(&o, Some(&penv)).unwrap_err();
     assert!(err.contains(needle), "{name}: {err}");
     let rep = run_doctor(
-      &cordis_cli::DoctorOptions {
-        path: c.to_string_lossy().into_owned(),
-        target: None,
-        extra_plugins: [].to_vec(),
-        trust_keys: [].to_vec(),
-        allow_unsigned_wasm: true,
-        env: o.env.clone(),
-        config_overrides: Vec::new(),
-        json: false,
-        fix: false,
-        dry_run: false,
-      },
+      &cordis_cli::DoctorOptions { path: c.to_string_lossy().into_owned(), extra_plugins: [].to_vec(), trust_keys: [].to_vec(), allow_unsigned_wasm: true, env: o.env.clone(), ..Default::default() },
       Some(&penv),
       Some(d.path()),
     );
@@ -2006,15 +1961,11 @@ fn config_overlays_origins_errors_doctor_and_yaml_round_trip() {
     run_doctor(
       &cordis_cli::DoctorOptions {
         path: cok.to_string_lossy().into_owned(),
-        target: None,
         extra_plugins: [].to_vec(),
         trust_keys: [].to_vec(),
         allow_unsigned_wasm: true,
         env: EnvLoadOptions::default().clone(),
-        config_overrides: Vec::new(),
-        json: false,
-        fix: false,
-        dry_run: false,
+        ..Default::default()
       },
       Some(&penv),
       Some(dok.path())
@@ -2071,7 +2022,7 @@ fn config_overlays_origins_errors_doctor_and_yaml_round_trip() {
   assert!(mmd.starts_with("graph TD\n") && mmd.contains("  isolated_node\n") && !mmd.contains("  alpha\n") && mmd.contains("  root --> alpha\n") && mmd.contains("  root --> \"@cordisjs/server\"\n"));
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[cfg(feature = "json")]
 #[test]
 fn config_diff_modes_shifted_arrays_key_origins_nested_groups_and_fallbacks() {
   let penv = BTreeMap::new();
@@ -2194,7 +2145,7 @@ fn config_diff_modes_shifted_arrays_key_origins_nested_groups_and_fallbacks() {
   assert_eq!((&ch5["tags.1"]["from"], &ch5["tags.1"]["to"]), (&serde_json::json!("beta"), &serde_json::json!("gamma")));
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[cfg(feature = "json")]
 #[test]
 fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
   let cases: &[(Option<&str>, &str, &[&str])] = &[
@@ -2216,7 +2167,7 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
       assert!(props.contains_key(*prop), "schema {svc:?} missing {prop}");
     }
   }
-  assert!(export_config_json_schema(Some("@cordisjs/nonexistent")).is_err());
+  assert_err_contains(export_config_json_schema(Some("@cordisjs/nonexistent")), "unknown");
 
   let root: serde_json::Value = serde_json::from_str(&export_config_json_schema(None).unwrap()).unwrap();
   assert_eq!(root["properties"]["plugins"]["items"]["required"], serde_json::json!(["name"]));
@@ -2248,13 +2199,13 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
 
   // Custom plugin schema + depth cutoff
   let plugin_schema = SchemaType::object()
-    .field("api_key", SchemaType::String { min_len: Some(8), max_len: Some(64), one_of: None }, true)
+    .field("api_key", SchemaType::String { min_len: Some(8), max_len: Some(64), one_of: None, format: None }, true)
     .with_description("API authentication token")
-    .field_with_default("mode", SchemaType::String { min_len: None, max_len: None, one_of: Some(vec!["fast".into(), "safe".into()]) }, cfg_val!("safe"))
+    .field_with_default("mode", SchemaType::one_of(["fast", "safe"]), cfg_val!("safe"))
     .with_description("Execution mode")
-    .field("concurrency", SchemaType::Integer { min: Some(1), max: Some(32) }, false)
-    .field("tags", SchemaType::Array { items: Box::new(SchemaType::String { min_len: None, max_len: None, one_of: None }), max_items: Some(10) }, false)
-    .field("labels", SchemaType::Map { values: Box::new(SchemaType::String { min_len: None, max_len: None, one_of: None }) }, false)
+    .field("concurrency", SchemaType::integer_range(Some(1), Some(32)), false)
+    .field("tags", SchemaType::array(SchemaType::string()).max_items(10).build(), false)
+    .field("labels", SchemaType::map(SchemaType::string()), false)
     .build();
   let val: serde_json::Value = serde_json::from_str(&export_schema_type_json_schema(&plugin_schema, Some("my-plugin"), Some("Custom WASM plugin config")).unwrap()).unwrap();
   assert_eq!(
@@ -2275,7 +2226,7 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
 
   let mut deep = SchemaType::Boolean;
   for _ in 0..(MAX_SCHEMA_DEPTH + 16) {
-    deep = SchemaType::Array { items: Box::new(deep), max_items: None };
+    deep = SchemaType::array(deep).build();
   }
   let deep_raw = export_schema_type_json_schema(&deep, Some("deep-plugin"), None).unwrap();
   assert!(
@@ -2299,7 +2250,7 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
   assert!(
     matches!(parse_args(&sv(&["schema", "--schema", "plugin.schema.json", "--out", "out.json"]), WorkerConfig::default()), Ok(CliAction::Schema { service: None, schema_path: Some(p), out_path: Some(o) }) if p == "plugin.schema.json" && o == "out.json")
   );
-  assert!(parse_args(&sv(&["schema", "--service", "server", "--schema", "plugin.schema.json"]), WorkerConfig::default()).is_err());
+  assert_err_contains(parse_args(&sv(&["schema", "--service", "server", "--schema", "plugin.schema.json"]), WorkerConfig::default()), "cannot be used together");
 
   let dir = TestProject::new("schema-export-cli");
   let manifest_out = dir.path().join("wasm-manifest.schema.json");
@@ -2308,8 +2259,8 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
   assert_eq!((&mj["title"], &mj["additionalProperties"]), (&serde_json::json!("wasm-manifest"), &serde_json::json!(false)));
 
   let custom = SchemaType::object()
-    .field("endpoint", SchemaType::String { min_len: Some(1), max_len: None, one_of: None }, true)
-    .field("retries", SchemaType::Integer { min: Some(0), max: Some(5) }, false)
+    .field("endpoint", SchemaType::String { min_len: Some(1), max_len: None, one_of: None, format: None }, true)
+    .field("retries", SchemaType::integer_range(Some(0), Some(5)), false)
     .build();
   let direct_out = dir.path().join("direct.schema.json");
   run_schema_for_type(&custom, Some("custom-direct"), Some("Direct export"), Some(direct_out.to_str().unwrap())).unwrap();
@@ -2374,7 +2325,6 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn feature_table_info_doctor_and_check_diagnostics() {
   assert_eq!(BUILTIN_SERVICE_FEATURES.len(), 6);
@@ -2410,15 +2360,11 @@ fn feature_table_info_doctor_and_check_diagnostics() {
   let doctor = run_doctor(
     &cordis_cli::DoctorOptions {
       path: cfg_path.to_string_lossy().into_owned(),
-      target: None,
       extra_plugins: [].to_vec(),
       trust_keys: [].to_vec(),
       allow_unsigned_wasm: true,
       env: env_opts.clone(),
-      config_overrides: Vec::new(),
-      json: false,
-      fix: false,
-      dry_run: false,
+      ..Default::default()
     },
     Some(&BTreeMap::new()),
     Some(dir.path()),
@@ -2438,7 +2384,6 @@ fn feature_table_info_doctor_and_check_diagnostics() {
   assert!(check_yaml_content("- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    port: 8080\n", "cordis.yml", "development").is_ok());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(not(feature = "server"))]
 #[tokio::test]
 async fn slim_build_reports_feature_disabled_for_uncompiled_builtin_services() {
@@ -2463,7 +2408,6 @@ async fn slim_build_reports_feature_disabled_for_uncompiled_builtin_services() {
   assert!(boot_msg.contains("FEATURE_DISABLED") && boot_msg.contains("--features server") && !boot_msg.contains("MODULE_NOT_FOUND"));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(all(feature = "builder", not(feature = "hmr")))]
 #[tokio::test]
 async fn slim_build_dev_rejects_explicit_hmr_port_and_warns_without_hmr() {
@@ -2479,7 +2423,6 @@ async fn slim_build_dev_rejects_explicit_hmr_port_and_warns_without_hmr() {
   assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--features hmr"));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn cli_parses_ledger_flags_and_enforces_trust_store_windows_and_revocation() {
   assert!(
@@ -2488,12 +2431,12 @@ fn cli_parses_ledger_flags_and_enforces_trust_store_windows_and_revocation() {
   assert!(
     matches!(parse_args(&sv(&["dev", "cordis.yml", "--ledger-out", "dev.ledger.postcard"]), WorkerConfig::default()).unwrap(), CliAction::Dev(o) if o.config.ledger_out.as_deref() == Some("dev.ledger.postcard"))
   );
-  assert!(parse_args(&sv(&["run", "--ledger-out", "  "]), WorkerConfig::default()).is_err());
+  assert_err_contains(parse_args(&sv(&["run", "--ledger-out", "  "]), WorkerConfig::default()), "empty");
   assert_eq!(
     parse_args(&sv(&["verify-ledger", "runtime.ledger.postcard", "--sig", "custom.sig", "--trust-key", "k1.pk", "--trust-key", "k2.pk"]), WorkerConfig::default()).unwrap(),
     CliAction::VerifyLedger(VerifyLedgerOptions { ledger_path: "runtime.ledger.postcard".into(), sig_path: Some("custom.sig".into()), trust_keys: vec!["k1.pk".into(), "k2.pk".into()] })
   );
-  assert!(parse_args(&sv(&["verify-ledger"]), WorkerConfig::default()).is_err());
+  assert_err_contains(parse_args(&sv(&["verify-ledger"]), WorkerConfig::default()), "ledger");
 
   let dir = TestProject::new("ledger-trust-windows");
   let (ledger_path, sk_path, pk_path) = (dir.path().join("run.ledger.postcard"), dir.path().join("signer.sk"), dir.path().join("signer.pk"));
@@ -2539,7 +2482,6 @@ fn cli_parses_ledger_flags_and_enforces_trust_store_windows_and_revocation() {
   assert_eq!(verify_store("valid.ts", &valid).unwrap().signer_key_id, Some(key_id));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 crate::common::mt_test!(native_runtime_persists_unified_ledger_verify_tampering_and_keygen_boundaries, async {
   let dir = TestProject::new("ledger-e2e");
   let (cfg_path, wasm_path, ledger_path) = (dir.path().join("cordis.yml"), dir.path().join("hello.wasm"), dir.path().join("nested/runtime.ledger.postcard"));
@@ -2599,8 +2541,9 @@ crate::common::mt_test!(native_runtime_persists_unified_ledger_verify_tampering_
   *bad_sig.last_mut().unwrap() ^= 0x01;
   let bad_sig_path = dir.path().join("tampered.sig");
   std::fs::write(&bad_sig_path, &bad_sig).unwrap();
-  assert!(
-    run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: Some(bad_sig_path.to_string_lossy().into_owned()), trust_keys: vec![pk_path.to_string_lossy().into_owned()] }).is_err()
+  assert_err_contains(
+    run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: Some(bad_sig_path.to_string_lossy().into_owned()), trust_keys: vec![pk_path.to_string_lossy().into_owned()] }),
+    "signature",
   );
 
   let mut bad_ledger = raw.clone();
@@ -2608,9 +2551,10 @@ crate::common::mt_test!(native_runtime_persists_unified_ledger_verify_tampering_
   bad_ledger[mid] ^= 0x01;
   let bad_lp = dir.path().join("tampered.ledger.postcard");
   std::fs::write(&bad_lp, &bad_ledger).unwrap();
-  assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: bad_lp.to_string_lossy().into_owned(), sig_path: None, trust_keys: Vec::new() }).is_err());
-  assert!(
-    run_verify_ledger(&VerifyLedgerOptions { ledger_path: bad_lp.to_string_lossy().into_owned(), sig_path: Some(sig_s.clone()), trust_keys: vec![pk_path.to_string_lossy().into_owned()] }).is_err()
+  assert_err_contains(run_verify_ledger(&VerifyLedgerOptions { ledger_path: bad_lp.to_string_lossy().into_owned(), sig_path: None, trust_keys: Vec::new() }), "ledger");
+  assert_err_contains(
+    run_verify_ledger(&VerifyLedgerOptions { ledger_path: bad_lp.to_string_lossy().into_owned(), sig_path: Some(sig_s.clone()), trust_keys: vec![pk_path.to_string_lossy().into_owned()] }),
+    "ledger",
   );
 
   let multi =
@@ -2658,7 +2602,7 @@ crate::common::mt_test!(native_runtime_persists_unified_ledger_verify_tampering_
   assert!(load_secret_key_async(&bad_env_path).await.unwrap_err().contains("unsupported secret key version 99"));
 });
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[cfg(feature = "json")]
 crate::common::mt_test!(env_watcher_ignores_nested_env_files_and_directory_events, async {
   let watched: HashSet<String> = [".env".to_owned(), ".env.local".to_owned()].into_iter().collect();
   assert!(matches_env_watch_path(&watched, ".env", false));
@@ -2727,7 +2671,6 @@ crate::common::mt_test!(env_watcher_ignores_nested_env_files_and_directory_event
   rt.shutdown().await;
 });
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "server")]
 #[test]
 fn config_de_decodes_pascal_case_enum_variants_and_deduplicates_mixed_case_overlays() {
@@ -2754,7 +2697,6 @@ fn config_de_decodes_pascal_case_enum_variants_and_deduplicates_mixed_case_overl
   validate_builtin_service_config("@cordisjs/server", srv_cfg).expect("PascalCase enum variants and mixed-case overlay keys must decode cleanly");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn load_trust_store_from_paths_fails_closed_on_capacity_cap_and_disjoint_windows() {
   let dir = TestProject::new("trust-store-fail-closed");
@@ -2795,7 +2737,6 @@ fn load_trust_store_from_paths_fails_closed_on_capacity_cap_and_disjoint_windows
   assert!(cap_err.contains("merge trust store") || cap_err.contains("limit"), "unexpected capacity error: {cap_err}");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "http")]
 #[test]
 fn config_de_rejects_non_finite_floats_instead_of_coercing_to_null() {
@@ -2806,7 +2747,6 @@ fn config_de_rejects_non_finite_floats_instead_of_coercing_to_null() {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn doctor_structured_fix_hints_dry_run_and_real_auto_fix() {
   const VALID_COMPONENT_WASM_A: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
@@ -2836,15 +2776,12 @@ fn doctor_structured_fix_hints_dry_run_and_real_auto_fix() {
 
   let base_opts = |path: &std::path::Path, trust_keys: Vec<String>, allow_unsigned_wasm: bool, fix: bool, dry_run: bool| DoctorOptions {
     path: path.to_string_lossy().into_owned(),
-    target: None,
-    extra_plugins: vec![],
     trust_keys,
     allow_unsigned_wasm,
     env: no_env_opts(),
-    config_overrides: vec![],
-    json: false,
     fix,
     dry_run,
+    ..Default::default()
   };
   let host_path = BTreeMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default())]);
 
@@ -2949,7 +2886,6 @@ fn doctor_structured_fix_hints_dry_run_and_real_auto_fix() {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn doctor_auto_fix_failure_branches_and_mixed_report() {
   const VALID_COMPONENT_WASM_A: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
@@ -2963,15 +2899,11 @@ fn doctor_auto_fix_failure_branches_and_mixed_report() {
 
   let base_opts = |path: &std::path::Path, trust_keys: Vec<String>, allow_unsigned_wasm: bool| DoctorOptions {
     path: path.to_string_lossy().into_owned(),
-    target: None,
-    extra_plugins: vec![],
     trust_keys,
     allow_unsigned_wasm,
     env: no_env_opts(),
-    config_overrides: vec![],
-    json: false,
     fix: true,
-    dry_run: false,
+    ..Default::default()
   };
   let host_path = BTreeMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default())]);
 
@@ -3063,7 +2995,6 @@ fn doctor_auto_fix_failure_branches_and_mixed_report() {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn doctor_synthetic_plugin_ids_corrupt_sidecar_resign_and_dotenv_propagation() {
   const VALID_COMPONENT_WASM_A: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
@@ -3085,18 +3016,7 @@ fn doctor_synthetic_plugin_ids_corrupt_sidecar_resign_and_dotenv_propagation() {
     concat!("- name: ./dist/first.wasm\n", "  source: ./src_a\n", "  build: [sh, -c, \"true\"]\n", "- name: ./dist/second.wasm\n", "  source: ./src_b\n", "  build: [sh, -c, \"true\"]\n",),
   );
   let dry_unnamed = run_doctor(
-    &DoctorOptions {
-      path: unnamed_cfg.to_string_lossy().into_owned(),
-      target: None,
-      extra_plugins: vec![],
-      trust_keys: vec![],
-      allow_unsigned_wasm: true,
-      env: no_env_opts(),
-      config_overrides: vec![],
-      json: false,
-      fix: true,
-      dry_run: true,
-    },
+    &DoctorOptions { path: unnamed_cfg.to_string_lossy().into_owned(), allow_unsigned_wasm: true, env: no_env_opts(), fix: true, dry_run: true, ..Default::default() },
     Some(&host_path),
     Some(dir.path()),
   );
@@ -3139,18 +3059,7 @@ fn doctor_synthetic_plugin_ids_corrupt_sidecar_resign_and_dotenv_propagation() {
     ),
   );
   let dry_sig = run_doctor(
-    &DoctorOptions {
-      path: sig_cfg.to_string_lossy().into_owned(),
-      target: None,
-      extra_plugins: vec![],
-      trust_keys: vec!["./keys/dev.ml-dsa-65.pk".into()],
-      allow_unsigned_wasm: false,
-      env: no_env_opts(),
-      config_overrides: vec![],
-      json: false,
-      fix: true,
-      dry_run: true,
-    },
+    &DoctorOptions { path: sig_cfg.to_string_lossy().into_owned(), trust_keys: vec!["./keys/dev.ml-dsa-65.pk".into()], env: no_env_opts(), fix: true, dry_run: true, ..Default::default() },
     Some(&host_path),
     Some(dir.path()),
   );
@@ -3165,18 +3074,7 @@ fn doctor_synthetic_plugin_ids_corrupt_sidecar_resign_and_dotenv_propagation() {
   assert!(ch_manual.fix_command.is_none());
 
   let fixed_sig = run_doctor(
-    &DoctorOptions {
-      path: sig_cfg.to_string_lossy().into_owned(),
-      target: None,
-      extra_plugins: vec![],
-      trust_keys: vec!["./keys/dev.ml-dsa-65.pk".into()],
-      allow_unsigned_wasm: false,
-      env: no_env_opts(),
-      config_overrides: vec![],
-      json: false,
-      fix: true,
-      dry_run: false,
-    },
+    &DoctorOptions { path: sig_cfg.to_string_lossy().into_owned(), trust_keys: vec!["./keys/dev.ml-dsa-65.pk".into()], env: no_env_opts(), fix: true, ..Default::default() },
     Some(&host_path),
     Some(dir.path()),
   );
@@ -3204,22 +3102,7 @@ fn doctor_synthetic_plugin_ids_corrupt_sidecar_resign_and_dotenv_propagation() {
     );
     let env_cfg = env_dir.write_file("cordis.yml", format!("- id: env-plug\n  name: ./dist/env_plug.wasm\n  source: ./plug_src\n  build: [sh, '{}']\n", build_sh.display()));
 
-    let rep = run_doctor(
-      &DoctorOptions {
-        path: env_cfg.to_string_lossy().into_owned(),
-        target: None,
-        extra_plugins: vec![],
-        trust_keys: vec![],
-        allow_unsigned_wasm: true,
-        env: EnvLoadOptions::default(),
-        config_overrides: vec![],
-        json: false,
-        fix: true,
-        dry_run: false,
-      },
-      Some(&host_path),
-      Some(env_dir.path()),
-    );
+    let rep = run_doctor(&DoctorOptions { path: env_cfg.to_string_lossy().into_owned(), allow_unsigned_wasm: true, fix: true, ..Default::default() }, Some(&host_path), Some(env_dir.path()));
     assert!(!rep.has_failures(), "expected doctor --fix with .env to pass: {:?} fixes={:?}", rep.checks, rep.fixes);
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "from-dotenv-42");
 
@@ -3230,15 +3113,10 @@ fn doctor_synthetic_plugin_ids_corrupt_sidecar_resign_and_dotenv_propagation() {
     let rep_fb = run_doctor(
       &DoctorOptions {
         path: env_cfg.to_string_lossy().into_owned(),
-        target: None,
-        extra_plugins: vec![],
-        trust_keys: vec![],
         allow_unsigned_wasm: true,
         env: EnvLoadOptions { env_files: vec!["nonexistent.env".into()], ..EnvLoadOptions::default() },
-        config_overrides: vec![],
-        json: false,
         fix: true,
-        dry_run: false,
+        ..Default::default()
       },
       Some(&fallback_penv),
       Some(env_dir.path()),
@@ -3249,7 +3127,6 @@ fn doctor_synthetic_plugin_ids_corrupt_sidecar_resign_and_dotenv_propagation() {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn doctor_sign_fix_resolves_manifest_name_priority_and_plugin_name_flag() {
   use cordis_package_wasm::{WasmPluginManifest, decode_wasm_envelope, encode_postcard, verify_wasm_envelope};
@@ -3290,18 +3167,7 @@ fn doctor_sign_fix_resolves_manifest_name_priority_and_plugin_name_flag() {
     ),
   );
 
-  let mk_opts = |fix: bool| DoctorOptions {
-    path: cfg.to_string_lossy().into_owned(),
-    target: None,
-    extra_plugins: vec![],
-    trust_keys: vec!["./keys/dev.ml-dsa-65.pk".into()],
-    allow_unsigned_wasm: false,
-    env: no_env_opts(),
-    config_overrides: vec![],
-    json: false,
-    fix,
-    dry_run: false,
-  };
+  let mk_opts = |fix: bool| DoctorOptions { path: cfg.to_string_lossy().into_owned(), trust_keys: vec!["./keys/dev.ml-dsa-65.pk".into()], env: no_env_opts(), fix, ..Default::default() };
 
   let before = run_doctor(&mk_opts(false), Some(&host_path), Some(dir.path()));
   fn check_cmd<'a>(rep: &'a cordis_cli::DoctorReport, name: &str) -> Option<&'a str> {
@@ -3339,7 +3205,6 @@ fn doctor_sign_fix_resolves_manifest_name_priority_and_plugin_name_flag() {
   verify_wasm_envelope(&store, &wasm_bytes, &blank_env, Some("blank-manifest-id"), Some(&blank_man)).expect("blank-manifest fallback signature must verify");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn doctor_fix_fails_closed_on_tampered_wasm_corrupted_sig_and_manifest_mismatch() {
   use cordis_package_wasm::{WasmPluginManifest, encode_postcard, encode_wasm_envelope, sign_wasm_artifact};
@@ -3390,18 +3255,7 @@ fn doctor_fix_fails_closed_on_tampered_wasm_corrupted_sig_and_manifest_mismatch(
 
   let host_path = BTreeMap::from([("PATH".into(), std::env::var("PATH").unwrap_or_default())]);
   let report = run_doctor(
-    &DoctorOptions {
-      path: dir.cfg_path().to_string_lossy().into(),
-      target: None,
-      extra_plugins: vec![],
-      trust_keys: vec!["./keys/dev.ml-dsa-65.pk".into()],
-      allow_unsigned_wasm: false,
-      env: no_env_opts(),
-      config_overrides: vec![],
-      json: false,
-      fix: true,
-      dry_run: false,
-    },
+    &DoctorOptions { path: dir.cfg_path().to_string_lossy().into(), trust_keys: vec!["./keys/dev.ml-dsa-65.pk".into()], env: no_env_opts(), fix: true, ..Default::default() },
     Some(&host_path),
     Some(dir.path()),
   );
@@ -3418,7 +3272,7 @@ fn doctor_fix_fails_closed_on_tampered_wasm_corrupted_sig_and_manifest_mismatch(
   assert_eq!(std::fs::read(dir.path().join("mismatch.wasm.sig")).unwrap(), mismatch_sig, "mismatch.wasm.sig must remain untouched");
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[cfg(feature = "json")]
 #[test]
 fn decl_pos_index_preserves_earliest_mixed_case_declaration_order() {
   let ws = TestProject::new("decl-pos-ci-order").with_config(

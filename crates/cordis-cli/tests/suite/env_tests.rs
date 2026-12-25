@@ -1,17 +1,20 @@
+#![allow(unused_imports)]
+
 #[cfg(feature = "runtime")]
-use crate::common::{TestProject, cfg_val};
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+use crate::common::{TestProject, assert_err_contains, cfg_val};
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use cordis_cli::wasm_bridges::ServerRouteRegistry;
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 use cordis_cli::{
-  BuildError, DEFAULT_IGNORED_WATCH_DIRS, KeygenOptions, NativeRuntime, PluginToolchain, ResolvedPluginBuild, SignWasmOptions, Supervisor, VerifyWasmOptions, WorkerConfig, WorkerLaunchSpec,
-  build_single_plugin_with_signing_and_env, check_yaml_content, is_allowed_preset_compiler, load_secret_key, load_secret_key_async, matches_source_watch_path_with_filters, normalize_config_keys,
-  parse_args, parse_env_config_value, parse_yaml, preset_build_steps, register_builtin_components_with_wasm_loader, resolve_watched_env_paths, run_check, run_doctor, run_keygen, run_sign_wasm,
-  run_verify_wasm, validate_polyglot_plugin_source, validate_rust_plugin_source,
+  BuildError, DEFAULT_IGNORED_WATCH_DIRS, PluginToolchain, ResolvedPluginBuild, build_single_plugin_with_signing_and_env, is_allowed_preset_compiler, matches_source_watch_path_with_filters,
+  preset_build_steps, resolve_watched_env_paths, validate_polyglot_plugin_source, validate_rust_plugin_source,
 };
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use cordis_cli::{
-  ComponentMap, ConfigValue, DEFAULT_ENV_SEPARATOR, Include, IncludeConfig, PatchOptions, apply_patches, bind_cli_overrides, bind_prefixed_env, coerce_env_scalar, resolve_config_sync,
+  ComponentMap, ConfigValue, DEFAULT_ENV_SEPARATOR, FsFileReader, Include, IncludeConfig, KeygenOptions, NativeRuntime, PatchOptions, SignWasmOptions, Supervisor, VerifyWasmOptions, WorkerConfig,
+  WorkerLaunchSpec, apply_patches, bind_cli_overrides, bind_prefixed_env, check_yaml_content, coerce_env_scalar, extra_env_pairs, format_env_parse_warning, is_dangerous_env_key,
+  load_cli_env_for_config, load_cli_env_with_reader, load_secret_key, load_secret_key_async, normalize_config_keys, parse_args, parse_env_config_value, parse_yaml,
+  register_builtin_components_with_wasm_loader, resolve_cli_env_files, resolve_config_sync, run_check, run_doctor, run_keygen, run_sign_wasm, run_verify_wasm,
 };
 use cordis_cli::{
   DEFAULT_ENV_PREFIX, DEFAULT_MAX_ENV_FILE_BYTES, EnvConfig, EnvError, EnvLoadOptions, EnvMap, EnvParseDiagnostic, EnvParseDiagnosticKind, EnvValueSource, ExpandHooks, FileReader, LoadedEnv,
@@ -19,29 +22,18 @@ use cordis_cli::{
   push_str_capped, try_resolve_env_files,
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-use cordis_cli::{FsFileReader, extra_env_pairs, format_env_parse_warning, is_dangerous_env_key, load_cli_env_for_config, load_cli_env_with_reader, resolve_cli_env_files};
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-use cordis_core::FiberOptions;
-#[cfg(feature = "runtime")]
-use cordis_core::{Component, Context, EffectOutput};
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+use cordis_core::{Component, Context, EffectOutput, FiberOptions};
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use cordis_fs::Fs;
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use cordis_logger::LoggerService;
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use cordis_package_wasm::{WasmResourceLimits, WasmResourceProfile};
-use std::collections::BTreeMap;
-#[cfg(feature = "runtime")]
-use std::collections::HashMap;
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-use std::collections::HashSet;
-#[cfg(all(unix, feature = "builder", not(target_arch = "wasm32")))]
+use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 use std::path::Path;
-#[cfg(feature = "runtime")]
 use std::sync::{Arc, Mutex};
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 use std::time::{Duration, Instant};
 
 #[test]
@@ -1169,22 +1161,22 @@ fn p1_cli_env_loads_absolute_and_symlinked_env_files_and_tracks_watch_paths() {
     let link = secret_dir.path().join("mounted.env");
     std::os::unix::fs::symlink(&real_secret, &link).unwrap();
     let sym_opts = EnvLoadOptions { mode: Some("production".into()), env_files: vec![link.to_string_lossy().into_owned()], no_env: false, ..EnvLoadOptions::default() };
-    assert!(load_cli_env_for_config(cfg.to_str().unwrap(), &sym_opts, Some(&BTreeMap::new())).is_err());
+    assert_err_contains(load_cli_env_for_config(cfg.to_str().unwrap(), &sym_opts, Some(&BTreeMap::new())), "symbolic link");
     let sym_watched = resolve_watched_env_paths(&cfg, &sym_opts, &BTreeMap::new());
     assert!(sym_watched.contains(&link));
   }
 
   // Reject directory, NUL byte, and oversized explicit --env-file
   let dir_opts = EnvLoadOptions { mode: None, env_files: vec![secret_dir.path().to_string_lossy().into_owned()], no_env: false, ..EnvLoadOptions::default() };
-  assert!(load_cli_env_for_config(cfg.to_str().unwrap(), &dir_opts, Some(&BTreeMap::new())).is_err());
+  assert_err_contains(load_cli_env_for_config(cfg.to_str().unwrap(), &dir_opts, Some(&BTreeMap::new())), "regular file");
 
   let nul_opts = EnvLoadOptions { mode: None, env_files: vec!["bad\0.env".into()], no_env: false, ..EnvLoadOptions::default() };
-  assert!(load_cli_env_for_config(cfg.to_str().unwrap(), &nul_opts, Some(&BTreeMap::new())).is_err());
+  assert_err_contains(load_cli_env_for_config(cfg.to_str().unwrap(), &nul_opts, Some(&BTreeMap::new())), "nul");
 
   let big_file = secret_dir.path().join("big.env");
   std::fs::write(&big_file, vec![b'A'; 1024 * 1024 + 16]).unwrap();
   let big_opts = EnvLoadOptions { mode: None, env_files: vec![big_file.to_string_lossy().into_owned()], no_env: false, ..EnvLoadOptions::default() };
-  assert!(load_cli_env_for_config(cfg.to_str().unwrap(), &big_opts, Some(&BTreeMap::new())).is_err());
+  assert_err_contains(load_cli_env_for_config(cfg.to_str().unwrap(), &big_opts, Some(&BTreeMap::new())), "exceeds");
 }
 
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
@@ -1247,7 +1239,7 @@ fn rust_gen_ignore_preset_and_wasm_component_header_validation() {
   let bad_crate = TestProject::new("sec");
   std::fs::write(bad_crate.path().join("Cargo.toml"), "[package]\nname=\"p\"\nversion=\"0.1.0\"\n").unwrap();
   std::fs::write(bad_crate.path().join("build.rs"), "fn main() {}\n").unwrap();
-  assert!(validate_rust_plugin_source(bad_crate.path(), "bad").is_err());
+  assert_err_contains(validate_rust_plugin_source(bad_crate.path(), "bad"), "plugin policy violation");
 }
 
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
@@ -1263,12 +1255,16 @@ async fn ml_dsa_65_keygen_sign_verify_and_unix_hardening() {
   assert!(load_secret_key_async(&sk).await.is_ok());
 
   // Without --force, existing key refuses overwrite
-  assert!(run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: false }).is_err());
+  assert_err_contains(
+    run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: false }),
+    "refusing to overwrite existing secret key",
+  );
 
   // Without --force, if public key already exists, no orphan secret key is left behind
   let orphan_sk = dir.path().join("orphan.sk");
-  assert!(
-    run_keygen(&KeygenOptions { out_secret: orphan_sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: false }).is_err()
+  assert_err_contains(
+    run_keygen(&KeygenOptions { out_secret: orphan_sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), role: Default::default(), out_trust_store: None, force: false }),
+    "refusing to overwrite existing public key",
   );
   assert!(!orphan_sk.exists());
 
@@ -1291,15 +1287,15 @@ async fn ml_dsa_65_keygen_sign_verify_and_unix_hardening() {
     let link_sk = dir.path().join("link.sk");
     std::os::unix::fs::symlink(&victim, &link_sk).unwrap();
     for force in [false, true] {
-      assert!(
+      assert_err_contains(
         run_keygen(&KeygenOptions {
           out_secret: link_sk.to_string_lossy().into(),
           out_public: dir.path().join("link.pk").to_string_lossy().into(),
           role: Default::default(),
           out_trust_store: None,
           force,
-        })
-        .is_err()
+        }),
+        "symlink",
       );
     }
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
@@ -1308,15 +1304,15 @@ async fn ml_dsa_65_keygen_sign_verify_and_unix_hardening() {
   // sign-wasm rejects non-component WASM headers and signs/verifies valid components
   let core_wasm = dir.path().join("core.wasm");
   std::fs::write(&core_wasm, CORE_MODULE_WASM).unwrap();
-  assert!(
+  assert_err_contains(
     run_sign_wasm(&SignWasmOptions {
       wasm_path: core_wasm.to_string_lossy().into(),
       secret_key_path: sk.to_string_lossy().into(),
       out_path: None,
       plugin_name: Some("core".into()),
       manifest_path: None,
-    })
-    .is_err()
+    }),
+    "component",
   );
 
   let comp_wasm = dir.path().join("plugin.wasm");
@@ -1350,15 +1346,10 @@ async fn ml_dsa_65_keygen_sign_verify_and_unix_hardening() {
   let doc_rep = run_doctor(
     &cordis_cli::DoctorOptions {
       path: cfg.to_string_lossy().into_owned(),
-      target: None,
       extra_plugins: [].to_vec(),
       trust_keys: [pk.to_string_lossy().into()].to_vec(),
-      allow_unsigned_wasm: false,
       env: EnvLoadOptions::default().clone(),
-      config_overrides: Vec::new(),
-      json: false,
-      fix: false,
-      dry_run: false,
+      ..Default::default()
     },
     Some(&BTreeMap::new()),
     Some(dir.path()),
