@@ -1330,42 +1330,72 @@ pub(super) fn finalize_captured_response(captured: CapturedOutgoingResponse) -> 
   Ok(WasiHttpOutgoingResponseData { status, headers, body: std::mem::take(&mut g.data), trailers })
 }
 
-pub(super) fn into_streaming_response(captured: CapturedOutgoingResponse, client_drop_tx: oneshot::Sender<()>) -> Result<WasiHttpStreamingOutgoingResponse, String> {
-  let CapturedOutgoingResponse::Streaming { status, headers, channel, rx } = captured else {
-    return Err("internal error: expected streaming wasi:http response".to_owned());
-  };
-  let Some(rx) = rx else {
-    return Err("internal error: streaming response body receiver already consumed".to_owned());
-  };
-  let body: BoxByteStream = Box::pin(stream::unfold((rx, channel, Some(client_drop_tx), false), |(mut rx, chan, drop_tx, done)| async move {
+pub(super) struct ClientCancelGuard(Option<oneshot::Sender<()>>);
+
+impl ClientCancelGuard {
+  pub(super) fn new(tx: oneshot::Sender<()>) -> Self {
+    Self(Some(tx))
+  }
+  pub(super) fn disarm(&mut self) {
+    self.0 = None;
+  }
+}
+
+impl Drop for ClientCancelGuard {
+  fn drop(&mut self) {
+    if let Some(tx) = self.0.take() {
+      let _ = tx.send(());
+    }
+  }
+}
+
+fn body_channel_stream(
+  rx: mpsc::Receiver<Result<Bytes, HttpError>>, channel: Arc<Mutex<BodyChannel>>, kind: &'static str, cancel_guard: Option<ClientCancelGuard>,
+) -> impl futures_util::Stream<Item = Result<Bytes, HttpError>> + Send + 'static {
+  stream::unfold((rx, channel, cancel_guard, false), move |(mut rx, chan, mut guard, done)| async move {
     if done {
       return None;
     }
     match rx.recv().await {
       Some(item) => {
         let is_err = item.is_err();
-        Some((item, (rx, chan, drop_tx, is_err)))
+        if is_err && let Some(g) = guard.as_mut() {
+          g.disarm();
+        }
+        Some((item, (rx, chan, guard, is_err)))
       }
       None => {
         let (overflowed, aborted, finished, max) = {
           let g = lock(&chan);
           (g.overflowed, g.aborted, g.finished, g.max_bytes)
         };
+        if let Some(g) = guard.as_mut() {
+          g.disarm();
+        }
         if overflowed {
           let msg = match max {
-            Some(m) => format!("HTTP response body exceeds maximum allowed ({m} bytes)"),
-            None => "HTTP response body size limit exceeded".to_owned(),
+            Some(m) => format!("HTTP {kind} body exceeds maximum allowed ({m} bytes)"),
+            None => format!("HTTP {kind} body size limit exceeded"),
           };
-          Some((Err(HttpError::config_error(msg)), (rx, chan, drop_tx, true)))
+          Some((Err(HttpError::config_error(msg)), (rx, chan, guard, true)))
         } else if aborted || !finished {
-          Some((Err(HttpError::config_error("outgoing response body dropped before finish")), (rx, chan, drop_tx, true)))
+          Some((Err(HttpError::config_error(format!("outgoing {kind} body dropped before finish"))), (rx, chan, guard, true)))
         } else {
-          drop(drop_tx);
           None
         }
       }
     }
-  }));
+  })
+}
+
+pub(super) fn into_streaming_response(captured: CapturedOutgoingResponse, cancel_guard: ClientCancelGuard) -> Result<WasiHttpStreamingOutgoingResponse, String> {
+  let CapturedOutgoingResponse::Streaming { status, headers, channel, rx } = captured else {
+    return Err("internal error: expected streaming wasi:http response".to_owned());
+  };
+  let Some(rx) = rx else {
+    return Err("internal error: streaming response body receiver already consumed".to_owned());
+  };
+  let body: BoxByteStream = Box::pin(body_channel_stream(rx, channel, "response", Some(cancel_guard)));
   Ok(WasiHttpStreamingOutgoingResponse { status, headers, body })
 }
 
@@ -1708,11 +1738,11 @@ impl wasi::http::types::HostFutureTrailers for WasmStoreState {
 impl wasi::http::types::HostOutgoingResponse for WasmStoreState {
   fn new(&mut self, headers: Resource<WasiHttpFields>) -> wasmtime::Result<Resource<WasiHttpOutgoingResponse>> {
     let fields = self.delete_http(headers)?.into_owned_mutable();
+    let max_bytes = self.caller_context.max_payload_bytes();
     let body = if self.wasi_http_tasks.is_streaming_response() {
-      let (channel, rx) = BodyChannel::new(BodyChannelKind::Response, None, WASI_HTTP_RESP_BODY_CHANNEL_CAPACITY);
+      let (channel, rx) = BodyChannel::new(BodyChannelKind::Response, Some(max_bytes), WASI_HTTP_RESP_BODY_CHANNEL_CAPACITY);
       OutgoingResponseBodyState::Streaming { channel, rx: Some(rx) }
     } else {
-      let max_bytes = self.caller_context.max_payload_bytes();
       OutgoingResponseBodyState::Buffered(ResponseBodyBuffer::new(max_bytes))
     };
     self.push_http(WasiHttpOutgoingResponse { status_code: 200, headers: fields, body, body_taken: false })
@@ -1984,34 +2014,7 @@ impl wasi::http::outgoing_handler::Host for WasmStoreState {
           }
         } else {
           let chan_ref = Arc::clone(&req.body_channel);
-          cfg.body = RequestBody::stream(
-            stream::unfold((rx, chan_ref, false), |(mut rx, chan, done)| async move {
-              if done {
-                return None;
-              }
-              match rx.recv().await {
-                Some(item) => {
-                  let is_err = item.is_err();
-                  Some((item, (rx, chan, is_err)))
-                }
-                None => {
-                  let (overflowed, aborted, finished, max) = {
-                    let g = lock(&chan);
-                    (g.overflowed, g.aborted, g.finished, g.max_bytes)
-                  };
-                  if overflowed {
-                    let max_val = max.unwrap_or(0);
-                    Some((Err(HttpError::config_error(format!("HTTP request body exceeds maximum allowed ({max_val} bytes)"))), (rx, chan, true)))
-                  } else if aborted || !finished {
-                    Some((Err(HttpError::config_error("outgoing request body dropped before finish")), (rx, chan, true)))
-                  } else {
-                    None
-                  }
-                }
-              }
-            }),
-            None,
-          );
+          cfg.body = RequestBody::stream(body_channel_stream(rx, chan_ref, "request", None), None);
         }
       }
     }

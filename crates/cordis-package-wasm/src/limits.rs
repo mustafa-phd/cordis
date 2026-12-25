@@ -138,6 +138,8 @@ mod native {
     pub max_invocations_per_instance: Option<u64>,
     pub max_idle_memory_bytes: Option<usize>,
     pub idle_ttl: Option<Duration>,
+    pub enable_compilation_cache: bool,
+    pub compilation_cache_dir: Option<std::path::PathBuf>,
   }
   impl Default for WasmResourceLimits {
     fn default() -> Self {
@@ -204,6 +206,8 @@ mod native {
         max_invocations_per_instance: None,
         max_idle_memory_bytes: None,
         idle_ttl: None,
+        enable_compilation_cache: true,
+        compilation_cache_dir: None,
       }
     }
     pub const fn effective_init_fuel(&self) -> Option<u64> {
@@ -255,7 +259,7 @@ mod native {
         max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, max_outbound_http_timeout_ms, max_open_http_streams, max_inbound_stream_bytes, max_wasi_resources,
         event_queue_capacity, max_table_elements, max_instances, max_tables, max_memories,
       );
-      cf!(and wasi_allow_stdout, wasi_allow_stderr, wasi_allow_env, wasi_allow_args, wasi_allow_wall_clock, wasi_allow_monotonic_clock);
+      cf!(and wasi_allow_stdout, wasi_allow_stderr, wasi_allow_env, wasi_allow_args, wasi_allow_wall_clock, wasi_allow_monotonic_clock, enable_compilation_cache);
       o.min_timer_interval_ms = self.min_timer_interval_ms.max(c.min_timer_interval_ms);
       o.init_fuel = clamp_opt(self.effective_init_fuel(), c.effective_init_fuel(), Ord::min);
       cf!(

@@ -28,8 +28,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
-use wasmtime::Engine;
 use wasmtime::component::{Component as WasmComponent, Linker};
+use wasmtime::{Cache, Engine};
 
 struct PreparedWasmMeta {
   name: String,
@@ -148,6 +148,7 @@ impl ResolvedModuleTarget<'_> {
 pub struct WasmPluginLoader {
   engine: Engine,
   linker: Arc<Linker<WasmStoreState>>,
+  compilation_cache: Option<Cache>,
   limits: WasmResourceLimits,
   wasi_policy: WasmWasiPolicy,
   #[cfg(feature = "wasi-http")]
@@ -197,6 +198,7 @@ impl WasmPluginLoader {
     Ok(Self {
       engine: built.engine,
       linker: built.linker,
+      compilation_cache: built.compilation_cache,
       limits,
       wasi_policy,
       #[cfg(feature = "wasi-http")]
@@ -299,6 +301,9 @@ impl WasmPluginLoader {
     module_root(&self) -> Option<&Path> => self.module_root.as_deref();
     capabilities(&self) -> &WasmCapabilitySet => self.capability_ceiling.as_allowlist();
     capability_ceiling(&self) -> &WasmCapabilityCeilingPolicy => &self.capability_ceiling;
+    compilation_cache_dir(&self) -> Option<&Path> => self.compilation_cache.as_ref().map(|c| c.directory().as_path());
+    compilation_cache_hits(&self) -> usize => self.compilation_cache.as_ref().map_or(0, Cache::cache_hits);
+    compilation_cache_misses(&self) -> usize => self.compilation_cache.as_ref().map_or(0, Cache::cache_misses);
   }
   fn record_ledger_event(&self, kind: &str, name: &str, digest: Blake3Hash, signer: Option<Blake3Hash>) {
     record_wasm_ledger_event(&self.ledger, kind, name, digest, signer);

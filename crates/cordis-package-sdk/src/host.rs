@@ -20,31 +20,6 @@ mod imp {
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
   use crate::{HostLogLevel, String, Vec};
-  use alloc::boxed::Box;
-  use core::cell::Cell;
-
-  type HostCallHandler = Box<dyn FnMut(&str, &str, &[u8]) -> Result<Vec<u8>, String>>;
-
-  std::thread_local! {
-    static HOST_CALL_HANDLER: Cell<Option<HostCallHandler>> = const { Cell::new(None) };
-  }
-
-  struct RestoreHostCallHandler(Option<HostCallHandler>);
-  impl Drop for RestoreHostCallHandler {
-    fn drop(&mut self) {
-      HOST_CALL_HANDLER.with(|cell| cell.set(self.0.take()));
-    }
-  }
-
-  /// Installs a thread-local native host RPC call handler for the duration of `f`.
-  pub(crate) fn with_call_handler<F, R>(handler: F, f: impl FnOnce() -> R) -> R
-  where
-    F: FnMut(&str, &str, &[u8]) -> Result<Vec<u8>, String> + 'static,
-  {
-    let prev = HOST_CALL_HANDLER.with(|cell| cell.replace(Some(Box::new(handler))));
-    let _guard = RestoreHostCallHandler(prev);
-    f()
-  }
 
   const UNSUPPORTED_HOST_MSG: &str = "cordis:plugin/host@1.0.0 is only available on wasm32 targets";
   fn unsupported<T>() -> Result<T, String> {
@@ -60,21 +35,9 @@ mod imp {
   pub(crate) fn provide(_service: &str) -> Result<(), String> {
     unsupported()
   }
-  #[inline]
-  pub(crate) fn call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-    let Some(mut handler) = HOST_CALL_HANDLER.with(Cell::take) else {
-      return unsupported();
-    };
-    let res = handler(service, method, payload);
-    HOST_CALL_HANDLER.with(|cell| {
-      if let Some(existing) = cell.replace(Some(handler)) {
-        cell.set(Some(existing));
-      }
-    });
-    res
+  pub(crate) fn call(_service: &str, _method: &str, _payload: &[u8]) -> Result<Vec<u8>, String> {
+    unsupported()
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use imp::with_call_handler;
 pub(crate) use imp::{call, emit, log, provide, subscribe};

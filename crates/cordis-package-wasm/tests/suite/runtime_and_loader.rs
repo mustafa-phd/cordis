@@ -2672,3 +2672,23 @@ async fn inline_checkin_disposal_releases_permit_and_interrupts_on_fiber_dispose
   assert_eq!(res, b"ok");
   fiber_b.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn wasmtime_disk_compilation_cache_persists_across_loader_restarts() {
+  let cache_dir = TempDir::new("wasmtime-disk-cache");
+  let wasm = build_static_plugin_wasm(&[], &[]);
+
+  // First loader with a fresh disk cache directory: compiles from scratch (cache miss).
+  let limits1 = WasmResourceLimits { enable_compilation_cache: true, compilation_cache_dir: Some(cache_dir.path().to_path_buf()), ..Default::default() };
+  let loader1 = permissive_loader(limits1);
+  assert_eq!(loader1.compilation_cache_dir(), Some(cache_dir.path()));
+  let _compiled1 = compile_bytes(&loader1, "disk-cache-probe", wasm.clone()).await.expect("first compile");
+  assert!(loader1.compilation_cache_misses() >= 1, "first compile should populate the disk cache");
+  drop(loader1);
+
+  // Second loader simulating a process restart pointing at the same cache directory: hits disk cache.
+  let limits2 = WasmResourceLimits { enable_compilation_cache: true, compilation_cache_dir: Some(cache_dir.path().to_path_buf()), ..Default::default() };
+  let loader2 = permissive_loader(limits2);
+  let _compiled2 = compile_bytes(&loader2, "disk-cache-probe", wasm).await.expect("second compile");
+  assert!(loader2.compilation_cache_hits() >= 1, "restarted loader must reuse cached compiled artifact from disk (hits={})", loader2.compilation_cache_hits());
+}

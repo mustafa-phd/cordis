@@ -2259,4 +2259,20 @@ fn kv_store_postcard_snapshot_export_import_ttl_and_quotas() {
   let mut trailing = bytes;
   trailing.push(0x42);
   assert!(KvStore::new().import_snapshot(&trailing).is_err());
+
+  // Crafted huge varint length prefixes must be rejected without OOM.
+  let crafted_huge_stores = [1u8, 0xff, 0xff, 0xff, 0xff, 0x0f];
+  assert!(KvStore::new().import_snapshot(&crafted_huge_stores).is_err());
+  let crafted_huge_entries = [1u8, 1u8, 1u8, b'a', 0xff, 0xff, 0xff, 0xff, 0x0f];
+  assert!(KvStore::new().import_snapshot(&crafted_huge_entries).is_err());
+
+  // Atomicity: when an import exceeds quota on a later entry, live KV state must remain completely unmutated.
+  let live = KvStore::new().with_max_total_keys(2);
+  live.set("app".to_owned(), "existing".to_owned(), b"keep".to_vec(), None).unwrap();
+  let err = live.import_snapshot(&multi_bytes).unwrap_err();
+  assert!(err.contains("limit"), "unexpected error: {err}");
+  assert_eq!(live.total_keys(), 1);
+  assert_eq!(live.get("app", "existing"), Some(b"keep".to_vec()));
+  assert_eq!(live.get("app", "k1"), None);
+  assert_eq!(live.get("app", "k2"), None);
 }
