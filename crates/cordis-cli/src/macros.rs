@@ -51,7 +51,6 @@ macro_rules! str_enum {
     impl fmt::Display for $n { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) } }
   };
 }
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 macro_rules! ref_getters {
   ($($(#[$m:meta])* $fn:ident -> $ty:ty : |$s:ident| $body:expr);* $(;)?) => {
     $($(#[$m])* pub fn $fn(&self) -> $ty { let $s = self; $body })*

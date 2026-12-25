@@ -29,6 +29,11 @@ use url::Url;
 priv_structs! {
   pub(crate) struct DevWatchContext { pub(crate) fs: Fs, _fs_mount: cordis_fs::MountGuard, pub(crate) tx: mpsc::Sender<DevWatchEvent>, pub(crate) rx: mpsc::Receiver<DevWatchEvent>, pub(crate) overflow: Arc<AtomicBool>, pub(crate) fs_debounce_ms: u64, pub(crate) plugin_ws: EnvWatchGuard, pub(crate) config_ws: EnvWatchGuard }
   pub(crate) struct ReloadedWatchSpecs { pub(crate) env: CliEnvResult, pub(crate) specs: Option<(Vec<ResolvedPluginBuild>, EnvWatchGuard, Vec<ResolvedPluginBuild>)> }
+  pub(crate) struct WatchReloadConfig {
+    pub(crate) config_path: String, pub(crate) build: BuildRunOptions, pub(crate) env: EnvLoadOptions, pub(crate) base_process_env: BTreeMap<String, String>,
+    pub(crate) config_overrides: Vec<(String, String)>, pub(crate) plugins: Vec<String>, pub(crate) fs: Fs, pub(crate) fs_debounce_ms: u64,
+    pub(crate) tx: mpsc::Sender<DevWatchEvent>, pub(crate) overflow: Arc<AtomicBool>, pub(crate) log_prefix: &'static str,
+  }
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "builder", feature = "hmr"))]
@@ -175,6 +180,19 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   let win = Duration::from_millis(opts.debounce_ms.max(10));
   let max_wait = win.saturating_mul(4);
   let DevWatchContext { fs, _fs_mount, tx, mut rx, overflow, fs_debounce_ms, mut plugin_ws, config_ws } = start_watch_context(&specs, &opts.config.path, opts.debounce_ms).await?;
+  let reload_cfg = Arc::new(WatchReloadConfig::new(
+    opts.config.path.clone(),
+    opts.build.clone(),
+    opts.config.env.clone(),
+    base_process_env.clone(),
+    opts.config.config_overrides.clone(),
+    opts.plugins.clone(),
+    &fs,
+    fs_debounce_ms,
+    &tx,
+    &overflow,
+    "cordis dev",
+  ));
   tokio::pin!(shutdown);
   if !opts.skip_build && !specs.is_empty() {
     let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key.clone(), Some(current_env.loaded.env.as_map())).await;
@@ -184,18 +202,10 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
       eprintln!("cordis dev: initial build failed; watching for source changes before booting runtime...");
       let mut deb = WatchDebouncer::with_limits(win, max_wait, specs.len().max(1));
       while !failed.is_empty() {
-        let batch = tokio::select! {
-          () = &mut shutdown => return Ok(1),
-          b = next_debounced_batch(&mut rx, &overflow, &mut deb) => match b { Some(b) => b, None => return Ok(1) }
-        };
+        let Some(batch) = (tokio::select! { () = &mut shutdown => None, b = next_debounced_batch(&mut rx, &overflow, &mut deb) => b }) else { return Ok(1) };
         let overflowed = batch.overflowed || overflow.swap(false, Ordering::AcqRel);
         let mut reloaded_cfg = false;
-        if let Some(reloaded) = reload_and_rewatch_specs(
-          &batch.items, overflowed, &opts.config.path, &opts.build, &opts.config.env, &base_process_env, &opts.config.config_overrides, &opts.plugins, &fs, fs_debounce_ms, &tx, &overflow, &specs,
-          "cordis dev",
-        )
-        .await
-        {
+        if let Some(reloaded) = reload_cfg.reload_on_batch(&batch.items, overflowed, &specs).await {
           let env_changed = reloaded.env.loaded.env != current_env.loaded.env;
           current_env = reloaded.env;
           if let Some((new_specs, new_ws, _)) = reloaded.specs {
@@ -204,19 +214,18 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
             if specs.is_empty() {
               break;
             }
-          } else if env_changed {
-            reloaded_cfg = true;
+          } else {
+            reloaded_cfg = env_changed;
           }
         }
         let rebuild: Vec<ResolvedPluginBuild> = if reloaded_cfg || overflowed {
           specs.clone()
         } else {
           let mut wanted = failed.clone();
-          batch.items.into_iter().for_each(|ev| {
-            if let DevWatchEvent::Plugin(id) = ev {
-              wanted.insert(id);
-            }
-          });
+          wanted.extend(batch.items.into_iter().filter_map(|ev| match ev {
+            DevWatchEvent::Plugin(id) => Some(id),
+            _ => None,
+          }));
           specs.iter().filter(|sp| wanted.contains(&sp.id)).cloned().collect()
         };
         if rebuild.is_empty() {
@@ -252,11 +261,11 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     hmr.bind_template_registry(rt.template_services());
     let cfg_dir = parent_dir_or_dot(Path::new(&opts.config.path)).to_path_buf();
     sync_hmr_wasm_plugins_async(&hmr, rt.include(), &fs, std::slice::from_ref(&cfg_dir)).await;
-    let srv_res = match HmrHttpControl::try_new(hmr.clone()).map_err(crate::builder::bmsg) {
+    let srv = match HmrHttpControl::try_new(hmr.clone()).map_err(crate::builder::bmsg) {
       Ok(ctrl) => HmrServerHandle::start(opts.hmr_port, ctrl).await.map_err(crate::builder::bmsg),
       Err(e) => Err(e),
     };
-    let srv = match srv_res {
+    let srv = match srv {
       Ok(srv) => srv,
       Err(e) => {
         hmr.dispose();
@@ -289,17 +298,6 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     }
   }
   let has_runtime_env_watch = rt.env_watch_count() > 0;
-  let bg_cfg = Arc::new((
-    opts.config.path.clone(),
-    opts.build.clone(),
-    opts.config.env.clone(),
-    opts.config.config_overrides.clone(),
-    opts.plugins.clone(),
-    fs.clone(),
-    tx.clone(),
-    Arc::clone(&overflow),
-    base_process_env,
-  ));
   let bg_state = Arc::new(std::sync::Mutex::new((specs, plugin_ws, Arc::new(current_env.loaded.env.as_map().clone()))));
   let (bg_state_main, kc, jobs, live_env, initial_len, ov_task) =
     (Arc::clone(&bg_state), key, opts.build.jobs, rt.live_env(), bg_state.lock().unwrap_or_else(|e| e.into_inner()).0.len().max(1), Arc::clone(&overflow));
@@ -321,19 +319,14 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   let task = tokio::spawn(async move {
     let deb = WatchDebouncer::with_limits(win, max_wait, initial_len);
     run_debounced_channel_loop(rx, ov_task, deb, move |batch| {
-      let (bg_state, bg_cfg, kc, live_env) = (Arc::clone(&bg_state), Arc::clone(&bg_cfg), kc.clone(), live_env.clone());
+      let (bg_state, reload_cfg, kc, live_env) = (Arc::clone(&bg_state), Arc::clone(&reload_cfg), kc.clone(), live_env.clone());
       #[cfg(feature = "hmr")]
       let (hmr_bg, include_bg) = (hmr_bg.clone(), include_bg.clone());
       async move {
-        let mut dirty = Vec::new();
-        let mut reloaded_env_map = None;
-        let overflowed = batch.overflowed || bg_cfg.7.swap(false, Ordering::AcqRel);
+        let (mut dirty, mut reloaded_env_map) = (Vec::new(), None);
+        let overflowed = batch.overflowed || reload_cfg.overflow.swap(false, Ordering::AcqRel);
         let cur_specs = bg_state.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
-        if let Some(reloaded) = reload_and_rewatch_specs(
-          &batch.items, overflowed, &bg_cfg.0, &bg_cfg.1, &bg_cfg.2, &bg_cfg.8, &bg_cfg.3, &bg_cfg.4, &bg_cfg.5, fs_debounce_ms, &bg_cfg.6, &bg_cfg.7, &cur_specs, "cordis dev",
-        )
-        .await
-        {
+        if let Some(reloaded) = reload_cfg.reload_on_batch(&batch.items, overflowed, &cur_specs).await {
           let next_env = Arc::new(reloaded.env.loaded.env.as_map().clone());
           reloaded_env_map = Some(Arc::clone(&next_env));
           let mut guard = bg_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -370,7 +363,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
               }
             }
             if !rebuilt.is_empty() {
-              sync_hmr_wasm_plugins_async(hmr_bg, &include_bg, &bg_cfg.5, &[]).await;
+              sync_hmr_wasm_plugins_async(hmr_bg, &include_bg, &reload_cfg.fs, &[]).await;
               log_hmr_reload_events(&hmr_bg.reload_paths(&rebuilt).await, output);
             }
           }
@@ -492,21 +485,10 @@ fn active_dev_server_url(rt: &NativeRuntime) -> Option<String> {
   #[cfg(feature = "server")]
   {
     let srv = rt.ctx().get_named::<cordis_server::Server>("std:server")?;
-    let (mut host, mut scheme) = ("127.0.0.1".to_owned(), "http");
-    for decl in rt.include().effective_tree() {
-      if decl.spec_name() == Some("@cordisjs/server")
-        && let Some(cfg) = decl.get("config")
-      {
-        if let Some(h) = cfg.get("host").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-          host = h.to_owned();
-        }
-        if cfg.get("tls").is_some_and(|v| !matches!(v, ConfigValue::Null)) {
-          scheme = "https";
-        }
-        break;
-      }
-    }
-    let display_host = match host.as_str() {
+    let cfg = rt.include().effective_tree().into_iter().find(|d| d.spec_name() == Some("@cordisjs/server")).and_then(|d| d.get("config").cloned());
+    let host = cfg.as_ref().and_then(|c| c.get("host")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("127.0.0.1");
+    let scheme = if cfg.as_ref().and_then(|c| c.get("tls")).is_some_and(|v| !matches!(v, ConfigValue::Null)) { "https" } else { "http" };
+    let display_host = match host {
       "0.0.0.0" => "127.0.0.1".to_owned(),
       "::" | "[::]" => "[::1]".to_owned(),
       h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
@@ -665,29 +647,33 @@ async fn reload_dev_specs_with_env_on_watch_batch(
   Some(tokio::task::spawn_blocking(move || reload_dev_specs(&cp, &bo, &eo, &pe, &ov, &pl)).await.map_err(|e| crate::builder::bctx("reload dev specs task failed", e)).and_then(|r| r))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn reload_and_rewatch_specs(
-  batch_items: &[DevWatchEvent], overflowed: bool, config_path: &str, build_opts: &BuildRunOptions, env_opts: &EnvLoadOptions, base_process_env: &BTreeMap<String, String>,
-  config_overrides: &[(String, String)], plugins_filter: &[String], fs: &Fs, fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>, current_specs: &[ResolvedPluginBuild],
-  log_prefix: &str,
-) -> Option<ReloadedWatchSpecs> {
-  match reload_dev_specs_with_env_on_watch_batch(batch_items, overflowed, config_path, build_opts, env_opts, base_process_env, config_overrides, plugins_filter).await? {
-    Ok((new_specs, env)) => {
-      let (changed_any, changed) = diff_plugin_specs(current_specs, &new_specs);
-      if !changed_any {
-        return Some(ReloadedWatchSpecs { env, specs: None });
-      }
-      match spawn_plugin_watchers(fs, &new_specs, fs_debounce_ms, tx, overflow).await {
-        Ok(new_ws) => Some(ReloadedWatchSpecs { env, specs: Some((new_specs, new_ws, changed)) }),
-        Err(e) => {
-          eprintln!("{log_prefix}: failed to update plugin watchers after config reload: {e}");
-          Some(ReloadedWatchSpecs { env, specs: None })
+impl WatchReloadConfig {
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn new(
+    config_path: String, build: BuildRunOptions, env: EnvLoadOptions, base_process_env: BTreeMap<String, String>, config_overrides: Vec<(String, String)>, plugins: Vec<String>, fs: &Fs,
+    fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>, log_prefix: &'static str,
+  ) -> Self {
+    Self { config_path, build, env, base_process_env, config_overrides, plugins, fs: fs.clone(), fs_debounce_ms, tx: tx.clone(), overflow: Arc::clone(overflow), log_prefix }
+  }
+  pub(crate) async fn reload_on_batch(&self, batch_items: &[DevWatchEvent], overflowed: bool, current_specs: &[ResolvedPluginBuild]) -> Option<ReloadedWatchSpecs> {
+    match reload_dev_specs_with_env_on_watch_batch(batch_items, overflowed, &self.config_path, &self.build, &self.env, &self.base_process_env, &self.config_overrides, &self.plugins).await? {
+      Ok((new_specs, env)) => {
+        let (changed_any, changed) = diff_plugin_specs(current_specs, &new_specs);
+        if !changed_any {
+          return Some(ReloadedWatchSpecs { env, specs: None });
+        }
+        match spawn_plugin_watchers(&self.fs, &new_specs, self.fs_debounce_ms, &self.tx, &self.overflow).await {
+          Ok(new_ws) => Some(ReloadedWatchSpecs { env, specs: Some((new_specs, new_ws, changed)) }),
+          Err(e) => {
+            eprintln!("{}: failed to update plugin watchers after config reload: {e}", self.log_prefix);
+            Some(ReloadedWatchSpecs { env, specs: None })
+          }
         }
       }
-    }
-    Err(e) => {
-      eprintln!("{log_prefix}: failed to reload build specs from {config_path}: {e}");
-      None
+      Err(e) => {
+        eprintln!("{}: failed to reload build specs from {}: {e}", self.log_prefix, self.config_path);
+        None
+      }
     }
   }
 }

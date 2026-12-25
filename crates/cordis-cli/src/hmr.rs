@@ -22,7 +22,7 @@ use futures_util::future::join_all;
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,23 +36,8 @@ use url::{Host, Url};
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(50);
 pub const DEFAULT_MAX_WAIT: Duration = Duration::from_millis(250);
 pub fn is_css_path(path: &str) -> bool {
-  let b = path.as_bytes();
-  let mut end = b.len();
-  for (i, &c) in b.iter().enumerate() {
-    if c == b'#' || c == b'?' {
-      end = i;
-      break;
-    }
-  }
-  let clean = path[..end].trim().as_bytes();
-  let len = clean.len();
-  if len <= 4 || matches!(clean[len - 1], b'/' | b'\\') {
-    return false;
-  }
-  if !clean[len - 4..].eq_ignore_ascii_case(b".css") {
-    return false;
-  }
-  !matches!(clean[len - 5], b'/' | b'\\')
+  let clean = path.split(['#', '?']).next().unwrap_or(path).trim().as_bytes();
+  clean.len() > 4 && clean[clean.len() - 4..].eq_ignore_ascii_case(b".css") && !matches!(clean[clean.len() - 5], b'/' | b'\\')
 }
 pub_structs! {
   #[derive(Debug, Clone)] pub struct HmrConfig { debounce: Duration, max_wait: Duration, max_pending: usize, channel_capacity: usize }
@@ -172,13 +157,7 @@ impl WasmHmr {
   }
   #[cfg(feature = "template")]
   fn normalize_watch_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-      if !matches!(comp, std::path::Component::CurDir) {
-        out.push(comp);
-      }
-    }
-    out
+    path.components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect()
   }
   pub fn new(ctx: Context, loader: WasmPluginLoader, config: HmrConfig) -> Self {
     let (events_tx, _) = broadcast::channel(config.channel_capacity.max(1));
@@ -224,9 +203,7 @@ impl WasmHmr {
     ensure(is_wasm_path(&s), || HmrError::Invalid(format!("only .wasm: {}", p.display())))?;
     let l = &self.inner.loader;
     manifest.validate().map_err(HmrError::WasmHost)?;
-    let limits = l.resolve_manifest_limits(&manifest).map_err(HmrError::WasmHost)?;
-    l.resolve_manifest_wasi_policy(&manifest).map_err(HmrError::WasmHost)?;
-    l.resolve_manifest_fs_root(&manifest).map_err(HmrError::WasmHost)?;
+    let limits = crate::wasm_host::validate_manifest_policy(l, &manifest).map_err(HmrError::WasmHost)?;
     let existing_key = lock(&self.inner.plugins).get_key_value(p).map(|(k, _)| k.clone());
     let key = existing_key.unwrap_or_else(|| Self::canon(p));
     let digest = Self::hash_bounded_file(&key, limits.max_wasm_module_bytes).unwrap_or(Blake3Hash::ZERO);
@@ -347,33 +324,23 @@ impl WasmHmr {
         WasmHmr { inner }.publish_event(ReloadEvent::Skipped { path: url.to_string(), reason: "non-file:// URL".into() });
         return;
       }
-      let Ok(mut p) = url.to_file_path() else {
-        return;
-      };
-      let mut is_sig = false;
-      let mut is_manifest = false;
-      if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-        if let Some(stem) = fname.strip_suffix(".sig").or_else(|| fname.strip_suffix(".SIG")).filter(|s| is_wasm_path(s)) {
-          p = p.with_file_name(stem);
-          is_sig = true;
-        } else if let Some(wasm_name) = Self::sidecar_manifest_wasm_name(fname) {
-          p = p.with_file_name(wasm_name);
-          is_manifest = true;
-        }
-      }
-      let c = Self::canon(&p);
-      let ch = if is_css_path(&c.to_string_lossy()) {
-        let rel = closure_root.as_deref().and_then(|r| c.strip_prefix(r).ok()).unwrap_or_else(|| c.file_name().map(Path::new).unwrap_or(&c));
-        let href = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
-        Change::Css(c, href)
-      } else if is_sig {
-        Change::WasmSig(c)
-      } else if is_manifest {
-        Change::WasmManifest(c)
-      } else if is_wasm_path(&c.to_string_lossy()) {
-        Change::Wasm(c)
+      let Ok(p) = url.to_file_path() else { return };
+      let fname = p.file_name().and_then(|n| n.to_str());
+      let ch = if let Some(stem) = fname.and_then(|f| f.strip_suffix(".sig").or_else(|| f.strip_suffix(".SIG"))).filter(|s| is_wasm_path(s)) {
+        Change::WasmSig(Self::canon(&p.with_file_name(stem)))
+      } else if let Some(wasm_name) = fname.and_then(Self::sidecar_manifest_wasm_name) {
+        Change::WasmManifest(Self::canon(&p.with_file_name(wasm_name)))
       } else {
-        return;
+        let c = Self::canon(&p);
+        let cs = c.to_string_lossy();
+        if is_css_path(&cs) {
+          let rel = closure_root.as_deref().and_then(|r| c.strip_prefix(r).ok()).unwrap_or_else(|| c.file_name().map(Path::new).unwrap_or(&c));
+          Change::Css(c.clone(), format!("/{}", rel.to_string_lossy().replace('\\', "/")))
+        } else if is_wasm_path(&cs) {
+          Change::Wasm(c)
+        } else {
+          return;
+        }
       };
       if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(ch) {
         overflow.store(true, Ordering::Release);
@@ -505,29 +472,20 @@ impl WasmHmr {
       match ev {
         TemplateServiceEvent::Added(svc) => {
           let cache = svc.cache();
-          let root = reg_cb.root_for_cache(&cache);
-          hmr.on_template_cache_added(cache, root);
+          hmr.on_template_cache_added(Arc::clone(&cache), reg_cb.root_for_cache(&cache));
         }
         TemplateServiceEvent::Removed(svc) => hmr.on_template_cache_removed(svc.cache()),
       }
     });
-    let dup = {
-      let mut unsubs = lock(&self.inner.template_registry_unsubs);
-      if let std::collections::hash_map::Entry::Vacant(v) = unsubs.entry(reg_key) {
-        v.insert(unsub);
-        None
-      } else {
-        Some(unsub)
-      }
-    };
-    if let Some(unsub) = dup {
+    if let std::collections::hash_map::Entry::Vacant(v) = lock(&self.inner.template_registry_unsubs).entry(reg_key) {
+      v.insert(unsub);
+    } else {
       return unsub();
     }
-    initial.into_iter().for_each(|svc| {
+    for svc in initial {
       let cache = svc.cache();
-      let root = registry.root_for_cache(&cache);
-      self.on_template_cache_added(cache, root);
-    });
+      self.on_template_cache_added(Arc::clone(&cache), registry.root_for_cache(&cache));
+    }
   }
   #[cfg(feature = "template")]
   pub fn attach_template_watcher(&self, watcher: Arc<Watcher>, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>) {
@@ -598,12 +556,7 @@ impl WasmHmr {
           .map_err(|er| format!("{}: {}", er.0, er.1))
       } else {
         match load_confined_sidecar_manifest(&prep_key, sidecar_base) {
-          Ok(Some((_, loaded))) => prep_loader
-            .resolve_manifest_limits(&loaded)
-            .and_then(|_| prep_loader.resolve_manifest_wasi_policy(&loaded))
-            .and_then(|_| prep_loader.resolve_manifest_fs_root(&loaded))
-            .map(|_| Arc::new(loaded))
-            .map_err(|er| er.to_string()),
+          Ok(Some((_, loaded))) => crate::wasm_host::validate_manifest_policy(&prep_loader, &loaded).map(|_| Arc::new(loaded)).map_err(|er| er.to_string()),
           Ok(None) => Ok(prep_manifest),
           Err(er) => Err(er),
         }
@@ -982,21 +935,15 @@ impl HmrHttpControl {
       return false;
     }
     let allow_ss = matches!((req.method(), req.path()), ("GET" | "HEAD", HMR_CLIENT_ROUTE) | ("GET", HMR_EVENTS_ROUTE));
-    let (mut saw_ss, mut sfs_count) = (false, 0usize);
-    for t in req.headers().get_all("sec-fetch-site") {
-      sfs_count += 1;
-      if sfs_count > 1 || t.len() > 32 {
-        return false;
-      }
-      let trimmed = t.trim();
-      if trimmed.eq_ignore_ascii_case("same-origin") || trimmed.eq_ignore_ascii_case("none") {
-        // allowed
-      } else if allow_ss && trimmed.eq_ignore_ascii_case("same-site") {
-        saw_ss = true;
-      } else {
-        return false;
-      }
-    }
+    let saw_ss = match req.headers().get_all("sec-fetch-site").as_slice() {
+      [] => false,
+      [t] if t.len() <= 32 => match t.trim() {
+        s if s.eq_ignore_ascii_case("same-origin") || s.eq_ignore_ascii_case("none") => false,
+        s if allow_ss && s.eq_ignore_ascii_case("same-site") => true,
+        _ => return false,
+      },
+      _ => return false,
+    };
     [("origin", 128, false), ("referer", 2048, true)].into_iter().all(|(n, max, ap)| req.headers().get_all(n).into_iter().all(|s| s.len() <= max && Self::is_loopback(s.trim(), ap)))
       && (!saw_ss || req.headers().has("origin") || req.headers().has("referer"))
   }
@@ -1022,66 +969,49 @@ impl HmrHttpControl {
     (vals.len() == 1 && vals[0].len() <= max).then(|| vals[0])
   }
   fn encode_sse(env: &HmrEventEnvelope) -> Result<SseEvent, ServerError> {
-    struct EventPayload<'a>(&'a ReloadEvent);
-    impl Serialize for EventPayload<'_> {
-      fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        match self.0 {
-          ReloadEvent::Connected { latest_seq } => {
-            let mut m = s.serialize_map(Some(1))?;
-            m.serialize_entry("latest_seq", latest_seq)?;
-            m.end()
-          }
-          ReloadEvent::FullReload { reason } => {
-            let mut m = s.serialize_map(Some(1))?;
-            m.serialize_entry("reason", reason)?;
-            m.end()
-          }
-          ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => {
-            let mut m = s.serialize_map(Some(3))?;
-            m.serialize_entry("path", path)?;
-            m.serialize_entry("plugin_name", plugin_name)?;
-            m.serialize_entry("replaced_fibers", replaced_fibers)?;
-            m.end()
-          }
-          ReloadEvent::Failed { path, error } => {
-            let mut m = s.serialize_map(Some(2))?;
-            m.serialize_entry("path", path)?;
-            m.serialize_entry("error", error)?;
-            m.end()
-          }
-          ReloadEvent::Skipped { path, reason } => {
-            let mut m = s.serialize_map(Some(2))?;
-            m.serialize_entry("path", path)?;
-            m.serialize_entry("reason", reason)?;
-            m.end()
-          }
-          ReloadEvent::Custom { event, payload } => {
-            let mut m = s.serialize_map(Some(2))?;
-            m.serialize_entry("event", event)?;
-            m.serialize_entry("payload", payload)?;
-            m.end()
-          }
-          ReloadEvent::CssUpdated { path, href, timestamp_ms } => {
-            let mut m = s.serialize_map(Some(3))?;
-            m.serialize_entry("path", path)?;
-            m.serialize_entry("href", href)?;
-            m.serialize_entry("timestamp_ms", timestamp_ms)?;
-            m.end()
-          }
+    let mut data = String::with_capacity(192);
+    let _ = write!(data, "{{\"seq\":{},\"timestamp_ms\":{},\"type\":\"{}\",\"event\":{{", env.seq, env.timestamp_ms, env.event.event_type());
+    let qs = |o: &mut String, pairs: &[(&str, &str)]| {
+      for (i, &(k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+          o.push(',');
         }
+        let _ = write!(o, "\"{k}\":");
+        crate::yaml::write_yaml_quoted(o, v);
+      }
+    };
+    match &env.event {
+      ReloadEvent::Connected { latest_seq } => _ = write!(data, "\"latest_seq\":{latest_seq}"),
+      ReloadEvent::FullReload { reason } => qs(&mut data, &[("reason", reason)]),
+      ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => {
+        qs(&mut data, &[("path", path), ("plugin_name", plugin_name)]);
+        let _ = write!(data, ",\"replaced_fibers\":{replaced_fibers}");
+      }
+      ReloadEvent::Failed { path, error } => {
+        let phase = match error.phase {
+          ReloadErrorPhase::Compile => "compile",
+          ReloadErrorPhase::SettleRollback => "settle_rollback",
+        };
+        qs(&mut data, &[("path", path)]);
+        data.push_str(",\"error\":{");
+        qs(&mut data, &[("phase", phase), ("plugin_name", &error.plugin_name), ("path", &error.path), ("message", &error.message)]);
+        data.push_str(",\"fiber_ids\":[");
+        for (i, id) in error.fiber_ids.iter().enumerate() {
+          if i > 0 {
+            data.push(',');
+          }
+          push_u64(&mut data, *id);
+        }
+        data.push_str("]}");
+      }
+      ReloadEvent::Skipped { path, reason } => qs(&mut data, &[("path", path), ("reason", reason)]),
+      ReloadEvent::Custom { event, payload } => qs(&mut data, &[("event", event), ("payload", payload)]),
+      ReloadEvent::CssUpdated { path, href, timestamp_ms } => {
+        qs(&mut data, &[("path", path), ("href", href)]);
+        let _ = write!(data, ",\"timestamp_ms\":{timestamp_ms}");
       }
     }
-    #[derive(Serialize)]
-    struct SsePayload<'a> {
-      seq: u64,
-      timestamp_ms: u64,
-      #[serde(rename = "type")]
-      event_type: &'static str,
-      event: EventPayload<'a>,
-    }
-    let data = serde_json::to_string(&SsePayload { seq: env.seq, timestamp_ms: env.timestamp_ms, event_type: env.event.event_type(), event: EventPayload(&env.event) })
-      .map_err(|e| ServerError::Internal(e.to_string()))?;
+    data.push_str("}}");
     let mut id_buf = String::with_capacity(20);
     push_u64(&mut id_buf, env.seq);
     Ok(SseEvent::new().id(id_buf)?.event(env.event.event_type())?.data(data))

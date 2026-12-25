@@ -54,8 +54,15 @@ mod app {
       .fold(s.replacen("OK:", "\x1b[32mOK:\x1b[0m", 1), |acc, (k, v)| acc.replace(k, v))
   }
   fn emit_report<T: serde::Serialize>(cmd: &str, json: bool, v: &T, fmt: impl FnOnce(&T) -> String, to_err: bool, color_out: bool, color_err: bool) {
-    let text = if json { format_report_json(v).unwrap_or_else(|e| die(cmd, e, color_err)) } else { colorize_report(fmt(v), if to_err { color_err } else { color_out }) };
-    if to_err && !json { eprintln!("{text}") } else { println!("{text}") }
+    #[cfg(feature = "json")]
+    if json {
+      println!("{}", format_report_json(v).unwrap_or_else(|e| die(cmd, e, color_err)));
+      return;
+    }
+    #[cfg(not(feature = "json"))]
+    let _ = (cmd, json);
+    let text = colorize_report(fmt(v), if to_err { color_err } else { color_out });
+    if to_err { eprintln!("{text}") } else { println!("{text}") }
   }
   fn emit_graph(cmd: &str, path: &str, env_opts: &EnvLoadOptions, overrides: &[(String, String)], gf: GraphFormat, use_color: bool) {
     let snap = build_dependency_graph(Path::new(path), env_opts, None, overrides).unwrap_or_else(|e| die(cmd, e, use_color));
@@ -68,26 +75,32 @@ mod app {
     }
     r
   }
-  fn launch_dev(cmd: &str, dev: DevOptions, env: &CliEnvResult, output: CliOutputOptions, c_err: bool) {
-    exit_if(
-      run_async(
-        async move {
-          let mut signals = ShutdownSignals::new().unwrap_or_else(|e| die(cmd, format!("register shutdown signals: {e}"), c_err));
-          run_dev(dev, DevExec { cli_env: Some(env), output, enable_tty_shortcuts: true, ..Default::default() }, async move {
-            let _ = signals.recv().await;
-          })
-          .await
-        },
-        c_err,
-      )
-      .unwrap_or_else(|e| die(cmd, e, c_err)),
-    );
-  }
-  fn run_worker_in_process(cmd: &str, mut cfg: WorkerConfig, extra_trust_keys: &[cordis_integrity::MlDsa65PublicKey], quiet: bool, c_err: bool) {
-    let cp = cfg.path.clone();
+  fn apply_quiet(cfg: &mut WorkerConfig, quiet: bool) {
     if quiet && cfg.log_level.is_none() {
       cfg.log_level = Some("error".to_owned());
     }
+  }
+  fn run_with_signals<E: std::fmt::Display, F: std::future::Future<Output = Result<i32, E>>>(
+    cmd: &str, c_err: bool, f: impl FnOnce(std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>) -> F,
+  ) -> i32 {
+    run_async(
+      async move {
+        let mut signals = ShutdownSignals::new().unwrap_or_else(|e| die(cmd, format!("register shutdown signals: {e}"), c_err));
+        f(Box::pin(async move {
+          let _ = signals.recv().await;
+        }))
+        .await
+      },
+      c_err,
+    )
+    .unwrap_or_else(|e| die(cmd, e, c_err))
+  }
+  fn launch_dev(cmd: &str, dev: DevOptions, env: &CliEnvResult, output: CliOutputOptions, c_err: bool) {
+    exit_if(run_with_signals(cmd, c_err, |sig| run_dev(dev, DevExec { cli_env: Some(env), output, enable_tty_shortcuts: true, ..Default::default() }, sig)));
+  }
+  fn run_worker_in_process(cmd: &str, mut cfg: WorkerConfig, extra_trust_keys: &[cordis_integrity::MlDsa65PublicKey], quiet: bool, c_err: bool) {
+    let cp = cfg.path.clone();
+    apply_quiet(&mut cfg, quiet);
     exit_if(run_async(run_in_process_with_boot_options(cfg, None, extra_trust_keys), c_err).unwrap_or_else(|e| die(cmd, format_startup_error("cordis error", &e, Some(&cp)), c_err)));
   }
 
@@ -151,20 +164,22 @@ mod app {
       CliAction::Completions(sh) => print!("{}", generate_completions(sh)),
       CliAction::Build(o) => {
         let env = load_env(&o.path, &o.env, quiet, c_err);
-        if o.watch && o.run {
-          let mut config = WorkerConfig {
-            path: o.path,
+        let mk_cfg = |o: &BuildOptions, watch: bool| {
+          let mut c = WorkerConfig {
+            path: o.path.clone(),
             mode: Some(env.mode.clone()),
-            watch: true,
+            watch,
             env: o.env.clone(),
-            config_overrides: o.config_overrides,
-            trust_keys: o.trust_keys,
+            config_overrides: o.config_overrides.clone(),
+            trust_keys: o.trust_keys.clone(),
             allow_unsigned_wasm: o.allow_unsigned_wasm,
             ..WorkerConfig::default()
           };
-          if quiet && config.log_level.is_none() {
-            config.log_level = Some("error".to_owned());
-          }
+          apply_quiet(&mut c, quiet);
+          c
+        };
+        if o.watch && o.run {
+          let config = mk_cfg(&o, true);
           launch_dev(
             "build",
             DevOptions {
@@ -185,38 +200,14 @@ mod app {
         } else {
           let exec = BuildExec { cli_env: Some(&env), output: out_opts, ..Default::default() };
           let code = if o.watch {
-            run_async(
-              async {
-                let mut signals = ShutdownSignals::new().unwrap_or_else(|e| die("build", format!("register shutdown signals: {e}"), c_err));
-                run_build(&o, exec, async move {
-                  let _ = signals.recv().await;
-                })
-                .await
-              },
-              c_err,
-            )
+            run_with_signals("build", c_err, |sig| run_build(&o, exec, sig))
           } else {
-            run_async(run_build(&o, exec, std::future::ready(())), c_err)
-          }
-          .unwrap_or_else(|e| die("build", e, c_err));
+            run_async(run_build(&o, exec, std::future::ready(())), c_err).unwrap_or_else(|e| die("build", e, c_err))
+          };
           exit_if(code);
           if o.run {
             let extra_trust_keys = run_async(collect_build_trust_keys_for_options(&o, &env), c_err).unwrap_or_else(|e| die("build", e, c_err));
-            run_worker_in_process(
-              "build",
-              WorkerConfig {
-                path: o.path,
-                mode: Some(env.mode),
-                env: o.env,
-                config_overrides: o.config_overrides,
-                trust_keys: o.trust_keys,
-                allow_unsigned_wasm: o.allow_unsigned_wasm,
-                ..WorkerConfig::default()
-              },
-              &extra_trust_keys,
-              quiet,
-              c_err,
-            );
+            run_worker_in_process("build", mk_cfg(&o, false), &extra_trust_keys, quiet, c_err);
           }
         }
       }
@@ -232,9 +223,7 @@ mod app {
         if r.in_process {
           run_worker_in_process("", r.config, &[], quiet, c_err);
         } else {
-          if quiet && r.config.log_level.is_none() {
-            r.config.log_level = Some("error".to_owned());
-          }
+          apply_quiet(&mut r.config, quiet);
           let mut sp = WorkerLaunchSpec::current_exe().unwrap_or_else(|e| die("", e, c_err));
           if !env.disabled && !r.config.watch {
             sp.extra_env.extend(extra_env_pairs(&env.loaded));

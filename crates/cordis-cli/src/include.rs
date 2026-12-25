@@ -158,16 +158,12 @@ impl GroupState {
     }
   }
   fn compact_removed(&mut self, removed_slots: &HashSet<usize>) {
-    let mut write = 0;
-    for read in 0..self.config.len() {
-      if !removed_slots.contains(&read) {
-        if write != read {
-          self.config.swap(write, read);
-        }
-        write += 1;
-      }
-    }
-    self.config.truncate(write);
+    let mut i = 0;
+    self.config.retain(|_| {
+      let keep = !removed_slots.contains(&i);
+      i += 1;
+      keep
+    });
     self.rebuild_config_index();
   }
 }
@@ -214,9 +210,6 @@ impl Group {
     };
     self.apply_actions(&actions, Some(next))?;
     Ok(actions)
-  }
-  fn apply_actions_with_config(&self, actions: &[GroupAction], next_config: Vec<ConfigValue>) -> Result<(), CoreError> {
-    self.apply_actions(actions, Some(next_config))
   }
   fn dispose_fibers_bg(&self, fibers: Vec<Fiber>) {
     for f in fibers {
@@ -391,7 +384,7 @@ impl Drop for WatchGuard {
 }
 impl IncludeInner {
   fn commit_staged(&mut self, staged: StagedReconcile) -> Result<(), IncludeError> {
-    self.group.apply_actions_with_config(&staged.actions, staged.effective_tree.clone())?;
+    self.group.apply_actions(&staged.actions, Some(staged.effective_tree.clone()))?;
     self.effective_tree = staged.effective_tree;
     self.revision = self.revision.wrapping_add(1);
     Ok(())
@@ -420,7 +413,7 @@ impl Include {
     let (content, ov_texts, digest) = Self::read_config_sources(fs, &url, &overlay_urls).await?;
     let (base_items, overlay_layers) = Self::parse_config_sources(url.as_str(), &content, ov_texts)?;
     let fallback_env;
-    let env = match config.env.as_deref() {
+    let env: &HashMap<String, String> = match config.env.as_deref() {
       Some(e) => e,
       None => {
         fallback_env = std::env::vars().collect();
@@ -443,7 +436,7 @@ impl Include {
   fn resolve_config_urls(fs: &Fs, path: &str, mode: Option<&str>) -> Result<(Url, [Option<Url>; 3]), IncludeError> {
     let url = fs.resolve(PathInput::from(path))?;
     let p = url.path();
-    ensure(!(!(p.ends_with(".yml") || p.ends_with(".yaml") || p.ends_with(".json"))), || IncludeError::UnsupportedExtension(p.to_owned()))?;
+    ensure(p.ends_with(".yml") || p.ends_with(".yaml") || p.ends_with(".json"), || IncludeError::UnsupportedExtension(p.to_owned()))?;
     let overlay_urls = resolve_overlay_paths(p, mode).map_err(|e| IncludeError::InvalidConfig(e.to_string()))?.map(|o| {
       o.map(|ov_path| {
         let mut u = url.clone();
@@ -596,42 +589,34 @@ impl Include {
         s.watch_notify.notify_one();
       }
     });
-    let task = {
-      let (bg, notify) = (self.clone(), Arc::clone(&st.watch_notify));
-      Some(tokio::spawn(async move {
-        use std::time::Duration;
+    let (bg, notify) = (self.clone(), Arc::clone(&st.watch_notify));
+    let task = Some(tokio::spawn(async move {
+      loop {
+        notify.notified().await;
         loop {
-          notify.notified().await;
-          'cycle: loop {
+          if lock(&bg.state.inner).disposed {
+            return;
+          }
+          let mut res = bg.flush().await;
+          let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+          while res.is_err() && tokio::time::Instant::now() < deadline {
             if lock(&bg.state.inner).disposed {
               return;
             }
-            let mut res = bg.flush().await;
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-            while res.is_err() {
-              if lock(&bg.state.inner).disposed {
-                return;
-              }
-              let now = tokio::time::Instant::now();
-              if now >= deadline {
-                break;
-              }
-              let next_tick = (now + Duration::from_millis(30)).min(deadline);
-              tokio::select! { biased; _ = notify.notified() => {}, _ = tokio::time::sleep_until(next_tick) => {} }
-              if lock(&bg.state.inner).disposed {
-                return;
-              }
-              bg.state.dirty_read.store(true, Ordering::SeqCst);
-              res = bg.flush().await;
+            let next_tick = (tokio::time::Instant::now() + std::time::Duration::from_millis(30)).min(deadline);
+            tokio::select! { biased; _ = notify.notified() => {}, _ = tokio::time::sleep_until(next_tick) => {} }
+            if lock(&bg.state.inner).disposed {
+              return;
             }
-            if res.is_ok() && bg.state.dirty_read.load(Ordering::SeqCst) {
-              continue 'cycle;
-            }
-            break 'cycle;
+            bg.state.dirty_read.store(true, Ordering::SeqCst);
+            res = bg.flush().await;
+          }
+          if !(res.is_ok() && bg.state.dirty_read.load(Ordering::SeqCst)) {
+            break;
           }
         }
-      }))
-    };
+      }
+    }));
     lock(&st.inner).watch = Some(WatchGuard { watcher, unsub: Some(unsub), task });
     Ok(())
   }
@@ -681,22 +666,23 @@ impl Include {
     self.state.dirty_read.store(true, Ordering::SeqCst);
     self.flush().await
   }
+  fn bump_revision_with(&self, f: impl FnOnce(&mut IncludeInner)) {
+    let mut i = lock(&self.state.inner);
+    f(&mut i);
+    i.revision = i.revision.wrapping_add(1);
+  }
   pub async fn refresh_with_env(&self, env: Arc<HashMap<String, String>>) -> Result<(), IncludeError> {
-    {
-      let mut i = lock(&self.state.inner);
+    self.bump_revision_with(|i| {
       i.env = env;
       i.env_dirty = true;
-      i.revision = i.revision.wrapping_add(1);
-    }
+    });
     self.refresh().await
   }
   pub async fn refresh_with_patches(&self, patches: Vec<PatchOptions>) -> Result<(), IncludeError> {
-    {
-      let mut i = lock(&self.state.inner);
+    self.bump_revision_with(|i| {
       i.programmatic_patches = patches;
       i.patches_dirty = true;
-      i.revision = i.revision.wrapping_add(1);
-    }
+    });
     self.refresh().await
   }
   pub async fn flush(&self) -> Result<(), IncludeError> {
@@ -743,13 +729,7 @@ fn fmt_path(path: &[PathSegment]) -> String {
 
 fn diff_group(prev: &[ConfigValue], next: &[ConfigValue]) -> Vec<GroupAction> {
   if prev.is_empty() {
-    let mut actions = Vec::with_capacity(next.len());
-    for d in next {
-      if let Some(id) = d.spec_id() {
-        actions.push(GroupAction::Create { id: id.to_owned(), config: d.clone() });
-      }
-    }
-    return actions;
+    return next.iter().filter_map(|d| d.spec_id().map(|id| GroupAction::Create { id: id.to_owned(), config: d.clone() })).collect();
   }
   if prev == next {
     return Vec::new();
@@ -760,8 +740,7 @@ fn diff_group(prev: &[ConfigValue], next: &[ConfigValue]) -> Vec<GroupAction> {
       prev_map.insert(id, (idx, d));
     }
   }
-  let mut matched = vec![false; prev.len()];
-  let mut actions = Vec::new();
+  let (mut matched, mut actions) = (vec![false; prev.len()], Vec::new());
   for d in next {
     let Some(id) = d.spec_id() else { continue };
     match prev_map.get(id) {
@@ -774,13 +753,7 @@ fn diff_group(prev: &[ConfigValue], next: &[ConfigValue]) -> Vec<GroupAction> {
       }
     }
   }
-  for (idx, d) in prev.iter().enumerate() {
-    if !matched[idx]
-      && let Some(id) = d.spec_id()
-    {
-      actions.push(GroupAction::Remove { id: id.to_owned() });
-    }
-  }
+  actions.extend(prev.iter().enumerate().filter(|&(idx, _)| !matched[idx]).filter_map(|(_, d)| d.spec_id().map(|id| GroupAction::Remove { id: id.to_owned() })));
   actions
 }
 
@@ -790,40 +763,28 @@ fn decl_id(decl: &ConfigValue) -> Option<&str> {
 
 fn ensure_valid(decls: &[ConfigValue]) -> Result<(), CoreError> {
   let mut seen: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(decls.len(), Default::default());
-  let mut valid = true;
-  for d in decls {
-    let Some(obj) = d.as_object_ref() else {
-      valid = false;
-      break;
-    };
-    let Some(id) = obj.get("id").and_then(ConfigValue::as_str).filter(|s| !s.is_empty()) else {
-      valid = false;
-      break;
-    };
-    if !seen.insert(id) {
-      valid = false;
-      break;
-    }
-  }
-  if valid {
+  if decls.iter().all(|d| d.as_object_ref().and_then(|o| o.get("id")).and_then(ConfigValue::as_str).is_some_and(|id| !id.is_empty() && seen.insert(id))) {
     return Ok(());
   }
   let mut counts: FxHashMap<&str, usize> = FxHashMap::with_capacity_and_hasher(decls.len(), Default::default());
   for id in decls.iter().filter_map(decl_id).filter(|s| !s.is_empty()) {
     *counts.entry(id).or_default() += 1;
   }
-  let mut issues = Vec::new();
-  for (i, d) in decls.iter().enumerate() {
-    if d.as_object_ref().is_none() {
-      issues.push(format!("declaration must be an object (at {i})"));
-    } else if let Some(msg) = match decl_id(d) {
-      None | Some("") => Some(format!("id is required (at {i}.id)")),
-      Some(id) if counts.get(id).copied().unwrap_or(0) > 1 => Some(format!("duplicate id {id} (at {i}.id)")),
-      _ => None,
-    } {
-      issues.push(msg);
-    }
-  }
+  let issues: Vec<String> = decls
+    .iter()
+    .enumerate()
+    .filter_map(|(i, d)| {
+      if d.as_object_ref().is_none() {
+        Some(format!("declaration must be an object (at {i})"))
+      } else {
+        match decl_id(d) {
+          None | Some("") => Some(format!("id is required (at {i}.id)")),
+          Some(id) if counts.get(id).copied().unwrap_or(0) > 1 => Some(format!("duplicate id {id} (at {i}.id)")),
+          _ => None,
+        }
+      }
+    })
+    .collect();
   Err(CoreError::custom(format!("invalid group config: {}", issues.join("; "))))
 }
 
@@ -839,16 +800,18 @@ fn normalize_service_alias(name: &str) -> &str {
   if name == "template" { TEMPLATE_SERVICE_NAME } else { name }
 }
 
+fn add_inject_meta<T: Send + Sync + 'static>(inj: Inject, optional: bool, name: String, meta: T) -> Inject {
+  if optional { inj.optional_named_meta(name, meta) } else { inj.with_named_meta(name, meta) }
+}
+
 fn parse_decl_inject(decl: &ConfigValue) -> Result<Inject, CoreError> {
   let Some(raw) = decl.get("inject") else { return Ok(Inject::empty()) };
   let mut inject = Inject::empty();
   match raw {
     ConfigValue::String(n) if !n.is_empty() => inject = inject.with_name(normalize_service_alias(n).to_owned()),
     ConfigValue::Array(items) => {
-      for n in items.iter().filter_map(ConfigValue::as_str) {
-        if !n.is_empty() {
-          inject = inject.with_name(normalize_service_alias(n).to_owned());
-        }
+      for n in items.iter().filter_map(ConfigValue::as_str).filter(|s| !s.is_empty()) {
+        inject = inject.with_name(normalize_service_alias(n).to_owned());
       }
     }
     ConfigValue::Object(entries) => {
@@ -861,19 +824,12 @@ fn parse_decl_inject(decl: &ConfigValue) -> Result<Inject, CoreError> {
         match raw_spec {
           ConfigValue::Bool(false) | ConfigValue::Null => {}
           ConfigValue::Bool(true) => inject = inject.with_name(canon.to_owned()),
-          ConfigValue::Object(obj) if optional && obj.iter().all(|(k, _)| k == "required") => {
-            inject = inject.optional_name(canon.to_owned());
-          }
-          other if svc == Fs::NAME => {
-            let meta = parse_fs_intercept(other)?;
-            inject = if optional { inject.optional_named_meta(svc.clone(), meta) } else { inject.with_named_meta(svc.clone(), meta) };
-          }
+          ConfigValue::Object(obj) if optional && obj.iter().all(|(k, _)| k == "required") => inject = inject.optional_name(canon.to_owned()),
+          other if svc == Fs::NAME => inject = add_inject_meta(inject, optional, svc.clone(), parse_fs_intercept(other)?),
           other if svc == TEMPLATE_SERVICE_NAME || svc == "template" => {
             #[cfg(feature = "template")]
             {
-              let meta = parse_template_intercept(other)?;
-              let target = TEMPLATE_SERVICE_NAME.to_owned();
-              inject = if optional { inject.optional_named_meta(target, meta) } else { inject.with_named_meta(target, meta) };
+              inject = add_inject_meta(inject, optional, TEMPLATE_SERVICE_NAME.to_owned(), parse_template_intercept(other)?);
             }
             #[cfg(not(feature = "template"))]
             {
@@ -881,9 +837,7 @@ fn parse_decl_inject(decl: &ConfigValue) -> Result<Inject, CoreError> {
               return Err(crate::wasm_host::cerr("built-in service `std:template` is not enabled in this build"));
             }
           }
-          other => {
-            inject = if optional { inject.optional_named_meta(svc.clone(), other.clone()) } else { inject.with_named_meta(svc.clone(), other.clone()) };
-          }
+          other => inject = add_inject_meta(inject, optional, svc.clone(), other.clone()),
         }
       }
     }
@@ -951,10 +905,7 @@ fn validate_decl_target(decl: &ConfigValue, components: &ComponentMap, anc_dis: 
     }
     return Ok(());
   }
-  if dis || components.contains(name) {
-    return Ok(());
-  }
-  if is_wasm_path(name) {
+  if dis || components.contains(name) || is_wasm_path(name) {
     return Ok(());
   }
   if let Some(cap) = builtin_service_feature(name)
@@ -1124,33 +1075,16 @@ fn validate_wasm_actions_sync(
   preloaded_manifests: &HashMap<String, cordis_package_wasm::WasmPluginManifest>, verified_manifests: &HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest>,
 ) -> Result<HashMap<(Option<String>, String), (std::path::PathBuf, cordis_package_wasm::WasmPluginManifest)>, HostError> {
   let mut out = HashMap::new();
-  let ctx = (base_dir, loader, components, preloaded_manifests, verified_manifests);
-  #[allow(clippy::type_complexity)]
-  fn walk(
-    decl: &ConfigValue,
-    ctx: (
-      Option<&std::path::Path>,
-      Option<&cordis_package_wasm::WasmPluginLoader>,
-      &ComponentMap,
-      &HashMap<String, cordis_package_wasm::WasmPluginManifest>,
-      &HashMap<std::path::PathBuf, cordis_package_wasm::WasmPluginManifest>,
-    ),
-    anc_dis: bool, out: &mut HashMap<(Option<String>, String), (std::path::PathBuf, cordis_package_wasm::WasmPluginManifest)>,
-  ) -> Result<(), HostError> {
-    let (dis, name) = (anc_dis || is_decl_disabled(decl), crate::wasm_host::decl_name(decl));
-    if name == GROUP_NAME {
-      for item in extract_group_items_slice(decl) {
-        walk(item, ctx, dis, out)?;
-      }
-    } else if !dis && !ctx.2.contains(name) && is_wasm_path(name) {
-      let prepared = crate::wasm_host::prepare_wasm_decl_with_verified(decl, name, ctx.0, ctx.1, ctx.3, ctx.4).map_err(|(c, m)| HostError::new(c, m))?;
-      out.insert((decl.spec_id().map(str::to_owned), name.to_owned()), prepared);
-    }
-    Ok(())
-  }
   for a in actions {
     if let GroupAction::Create { config, .. } | GroupAction::Update { config, .. } = a {
-      walk(config, ctx, false, &mut out)?;
+      crate::wasm_host::walk_config_objects(config, &[], &mut |decl, _, dis| {
+        let name = crate::wasm_host::decl_name(decl);
+        if !dis && name != GROUP_NAME && !components.contains(name) && is_wasm_path(name) {
+          let prepared = crate::wasm_host::prepare_wasm_decl_with_verified(decl, name, base_dir, loader, preloaded_manifests, verified_manifests).map_err(|(c, m)| HostError::new(c, m))?;
+          out.insert((decl.spec_id().map(str::to_owned), name.to_owned()), prepared);
+        }
+        Ok(())
+      })?;
     }
   }
   Ok(out)

@@ -18,6 +18,7 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 cordis-core = { path = "../cordis-core" }
 cordis-integrity = { path = "../cordis-integrity" }
+cordis-spec = { path = "../cordis-spec" }
 futures-util = { workspace = true }
 httpdate = { workspace = true }
 ipnet = { workspace = true }
