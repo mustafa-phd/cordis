@@ -252,7 +252,9 @@ impl Response {
     self.with_data(|d, fin| {
       *fin = false;
       (d.status, d.status_text, d.body) = (200, None, FinalizedBody::Empty);
-      d.headers.retain_keys(|k| KEEP.contains(&k));
+      if !d.headers.is_empty() {
+        d.headers.retain_keys(|k| KEEP.contains(&k));
+      }
     });
   }
   pub fn redirect_with_status(&self, status: u16, location: impl AsRef<str>) -> Res<&Self> {
@@ -335,6 +337,21 @@ impl Response {
       dst.force_close |= d.force_close;
       (dst.body, *fin) = (d.body, true);
     });
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn into_native(self) -> (HttpResponseData, Option<NativeBody>) {
+    match Arc::try_unwrap(self.inner) {
+      Ok(mutex) => {
+        let inner = cordis_core::lock::into_inner(mutex);
+        (inner.data, inner.native)
+      }
+      Err(arc) => {
+        let mut g = lock(&arc);
+        g.finalized = true;
+        let st = g.data.status;
+        (std::mem::replace(&mut g.data, HttpResponseData::new(st, Bytes::new())), g.native.take())
+      }
+    }
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn finalize_native(&self) -> (HttpResponseData, Option<NativeBody>) {

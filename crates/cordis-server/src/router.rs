@@ -99,17 +99,19 @@ impl_delegators! {
   #[inline]
   fn method_matches(em: u16, entry_m: &str, rm: u16, req_m: &str) -> bool => (em & rm) != 0 && (em != M_CUSTOM || entry_m.eq_ignore_ascii_case(req_m));
   fn format_allow_header_from_mask(mut mask: u16) -> String => {
-    const ALLOW_METHODS: [(&str, u16); 9] = [
-      ("CONNECT", M_CONNECT), ("DELETE", M_DELETE), ("GET", M_GET), ("HEAD", M_HEAD),
-      ("OPTIONS", M_OPTIONS), ("PATCH", M_PATCH), ("POST", M_POST), ("PUT", M_PUT), ("TRACE", M_TRACE),
-    ];
+    const ALLOW_METHODS: [(&str, u16); 9] = [("CONNECT", M_CONNECT), ("DELETE", M_DELETE), ("GET", M_GET), ("HEAD", M_HEAD), ("OPTIONS", M_OPTIONS), ("PATCH", M_PATCH), ("POST", M_POST), ("PUT", M_PUT), ("TRACE", M_TRACE)];
     if mask != 0 {
       mask |= M_OPTIONS;
-      if (mask & M_GET) != 0 {
-        mask |= M_HEAD;
+      if (mask & M_GET) != 0 { mask |= M_HEAD; }
+    }
+    let mut out = String::with_capacity(48);
+    for (name, bit) in ALLOW_METHODS {
+      if (mask & bit) != 0 {
+        if !out.is_empty() { out.push_str(", "); }
+        out.push_str(name);
       }
     }
-    ALLOW_METHODS.into_iter().filter_map(|(name, bit)| ((mask & bit) != 0).then_some(name)).collect::<Vec<_>>().join(", ")
+    out
   };
 }
 
@@ -516,12 +518,171 @@ impl<E: Clone> DynamicRadixNode<E> {
     }
     removed
   }
+  fn visit_exact_path<'a>(&self, mut path: &'a str, cap: &mut ParamCap<'a>) -> bool {
+    let saved_len = cap.len();
+    let mut node = self;
+    let mut hit = false;
+    loop {
+      let Some((h, rest)) = next_seg(path) else {
+        hit = !node.ids.is_empty() || !node.wc.is_empty();
+        break;
+      };
+      if !node.wc.is_empty() {
+        hit = true;
+        break;
+      }
+      if let Some(c) = node.stat.get(h)
+        && c.visit_exact_path(rest, cap)
+      {
+        hit = true;
+        break;
+      }
+      if let Some(ref edges) = node.inline {
+        for (matcher, c) in edges.iter() {
+          let before = cap.len();
+          if matcher.match_seg(h, cap) {
+            let matched = c.visit_exact_path(rest, cap);
+            cap.truncate(before);
+            if matched {
+              cap.truncate(saved_len);
+              return true;
+            }
+          }
+        }
+      }
+      if let Some(ref c) = node.param {
+        cap.push(h);
+        node = c;
+        path = rest;
+        continue;
+      }
+      break;
+    }
+    cap.truncate(saved_len);
+    hit
+  }
+}
+
+#[inline]
+fn strip_prefix_seg<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+  if let Some(rest) = path.strip_prefix(prefix) {
+    if rest.is_empty() {
+      return Some("");
+    }
+    let rb = rest.as_bytes();
+    if rb[0] == b'/' {
+      let mut i = 1usize;
+      while i < rb.len() && rb[i] == b'/' {
+        i += 1;
+      }
+      return Some(&rest[i..]);
+    }
+    return None;
+  }
+  if !path.contains("//") {
+    return None;
+  }
+  let mut cur = path;
+  for seg in prefix.split('/') {
+    let (h, rest) = next_seg(cur)?;
+    if h != seg {
+      return None;
+    }
+    cur = rest;
+  }
+  Some(cur)
+}
+
+#[derive(Clone, Default)]
+enum CompiledStat<E> {
+  #[default]
+  Empty,
+  One(Box<str>, Box<CompiledNode<E>>),
+  Small(Box<[(Box<str>, CompiledNode<E>)]>),
+  Map(RouteMap<Box<str>, CompiledNode<E>>),
+}
+impl<E> CompiledStat<E> {
+  #[inline]
+  fn is_empty(&self) -> bool {
+    matches!(self, Self::Empty)
+  }
+  #[inline]
+  fn get(&self, k: &str) -> Option<&CompiledNode<E>> {
+    match self {
+      Self::Empty => None,
+      Self::One(ek, node) => (ek.as_ref() == k).then_some(node.as_ref()),
+      Self::Small(v) => v.iter().find_map(|(ek, node)| (ek.as_ref() == k).then_some(node)),
+      Self::Map(m) => m.get(k),
+    }
+  }
+}
+
+type CompiledInlineEdges<E> = Box<[(InlineMatcher, CompiledNode<E>)]>;
+type MatchedEntry<'a, E> = (u64, &'a E, Option<Arc<MatchedParams>>);
+
+#[derive(Clone)]
+struct CompiledNode<E> {
+  mask: u16,
+  prefix: Box<str>,
+  stat: CompiledStat<E>,
+  inline: Option<CompiledInlineEdges<E>>,
+  param: Option<Box<CompiledNode<E>>>,
+  wc: Box<[CompiledRoute<E>]>,
+  ids: Box<[CompiledRoute<E>]>,
+}
+impl<E> Default for CompiledNode<E> {
+  fn default() -> Self {
+    Self { mask: 0, prefix: Box::from(""), stat: CompiledStat::Empty, inline: None, param: None, wc: Box::new([]), ids: Box::new([]) }
+  }
+}
+impl<E: Clone> CompiledNode<E> {
+  fn from_dynamic(mut node: &DynamicRadixNode<E>) -> Self {
+    let mut prefix = String::new();
+    while node.ids.is_empty() && node.wc.is_empty() && node.inline.is_none() && node.param.is_none() {
+      if let StatChildren::One(ref seg, ref child) = node.stat {
+        if !prefix.is_empty() {
+          prefix.push('/');
+        }
+        prefix.push_str(seg);
+        node = child;
+      } else {
+        break;
+      }
+    }
+    let stat = match &node.stat {
+      StatChildren::Empty => CompiledStat::Empty,
+      StatChildren::One(k, c) => CompiledStat::One(k.clone(), Box::new(Self::from_dynamic(c))),
+      StatChildren::Small(v) => CompiledStat::Small(v.iter().map(|(k, c)| (k.clone(), Self::from_dynamic(c))).collect()),
+      StatChildren::Map(m) => {
+        let mut out = RouteMap::with_capacity_and_hasher(m.len(), FastBuildHasher::default());
+        for (k, c) in m {
+          out.insert(k.clone(), Self::from_dynamic(c));
+        }
+        CompiledStat::Map(out)
+      }
+    };
+    Self {
+      mask: node.bits.mask,
+      prefix: prefix.into_boxed_str(),
+      stat,
+      inline: node.inline.as_ref().map(|v| v.iter().map(|(m, c)| (m.clone(), Self::from_dynamic(c))).collect()),
+      param: node.param.as_ref().map(|c| Box::new(Self::from_dynamic(c))),
+      wc: node.wc.clone().into_boxed_slice(),
+      ids: node.ids.clone().into_boxed_slice(),
+    }
+  }
+}
+impl<E> CompiledNode<E> {
   fn visit<'a, 's>(&'s self, mut path: &'a str, mask: u16, cap: &mut ParamCap<'a>, on_route: &mut impl FnMut(&'s CompiledRoute<E>, &[&'a str], Option<&'a str>)) {
     let saved_len = cap.len();
     let mut node = self;
     loop {
-      if (node.bits.mask & mask) == 0 {
+      if (node.mask & mask) == 0 {
         break;
+      }
+      if !node.prefix.is_empty() {
+        let Some(rest) = strip_prefix_seg(path, &node.prefix) else { break };
+        path = rest;
       }
       let Some((h, rest)) = next_seg(path) else {
         let slice = cap.as_slice();
@@ -564,7 +725,7 @@ impl<E: Clone> DynamicRadixNode<E> {
       }
       if let Some(ref edges) = node.inline {
         for (matcher, c) in edges.iter() {
-          if (c.bits.mask & mask) == 0 {
+          if (c.mask & mask) == 0 {
             continue;
           }
           let before = cap.len();
@@ -834,20 +995,90 @@ impl<E: Clone> RouteTable<E> {
   pub(crate) fn descriptors(&self) -> Vec<protocol::RouteDescriptor> {
     self.descriptors.values().map(|d| (**d).clone()).collect()
   }
+  pub(crate) fn compile_snapshot(&self) -> CompiledRouteTable<E> {
+    let mut exact = RouteMap::with_capacity_and_hasher(self.exact.len(), FastBuildHasher::default());
+    let mut exact_len_mask = 0u64;
+    let mut cap = ParamCap::new();
+    for (k, slot) in &self.exact {
+      let full_key: Box<str> = if k.is_empty() { Box::from("/") } else { format!("/{k}").into_boxed_str() };
+      exact_len_mask |= 1u64 << full_key.len().min(63);
+      let has_dynamic_overlap = self.dynamic_count > 0 && {
+        cap.clear();
+        self.dynamic_root.visit_exact_path(k, &mut cap)
+      };
+      exact.insert(full_key, CompiledExactEntry { mask: slot.bits.mask, has_dynamic_overlap, routes: slot.routes.clone().into_boxed_slice() });
+    }
+    CompiledRouteTable {
+      exact,
+      exact_len_mask,
+      dynamic_root: CompiledNode::from_dynamic(&self.dynamic_root),
+      dynamic_count: self.dynamic_count,
+      all_methods_mask: self.all_methods.mask,
+      descriptors: self.descriptors.values().cloned().collect(),
+    }
+  }
+}
+
+#[derive(Clone)]
+struct CompiledExactEntry<E> {
+  mask: u16,
+  has_dynamic_overlap: bool,
+  routes: Box<[CompiledRoute<E>]>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CompiledRouteTable<E> {
+  exact: RouteMap<Box<str>, CompiledExactEntry<E>>,
+  exact_len_mask: u64,
+  dynamic_root: CompiledNode<E>,
+  dynamic_count: usize,
+  all_methods_mask: u16,
+  descriptors: Box<[Arc<protocol::RouteDescriptor>]>,
+}
+impl<E> Default for CompiledRouteTable<E> {
+  fn default() -> Self {
+    Self { exact: RouteMap::with_hasher(FastBuildHasher::default()), exact_len_mask: 0, dynamic_root: CompiledNode::default(), dynamic_count: 0, all_methods_mask: 0, descriptors: Box::new([]) }
+  }
+}
+impl<E> CompiledRouteTable<E> {
+  pub(crate) fn descriptors(&self) -> Vec<protocol::RouteDescriptor> {
+    self.descriptors.iter().map(|d| (**d).clone()).collect()
+  }
   pub(crate) fn server_allow_header(&self) -> String {
-    let mut mask = self.all_methods.mask | M_OPTIONS;
+    let mut mask = self.all_methods_mask | M_OPTIONS;
     if (mask & M_ALL) != 0 {
       mask |= M_GET | M_HEAD | M_POST | M_PUT | M_PATCH | M_DELETE | M_OPTIONS;
     }
     format_allow_header_from_mask(mask)
   }
+  #[inline]
+  fn lookup_exact<'s>(&'s self, path: &str) -> Option<&'s CompiledExactEntry<E>> {
+    if self.exact_len_mask == 0 {
+      return None;
+    }
+    if (self.exact_len_mask & (1u64 << path.len().min(63))) != 0
+      && let Some(hit) = self.exact.get(path)
+    {
+      return Some(hit);
+    }
+    let b = path.as_bytes();
+    if b.len() > 1 && b[0] == b'/' && b[b.len() - 1] > b' ' && b[b.len() - 1] != b'/' && !path.contains("//") {
+      return None;
+    }
+    let norm = normalize_rel_path(path);
+    if norm.is_empty() {
+      return self.exact.get("/");
+    }
+    let key = format!("/{norm}");
+    if (self.exact_len_mask & (1u64 << key.len().min(63))) != 0 { self.exact.get(key.as_str()) } else { None }
+  }
   fn visit_matching<'a, 's>(
-    &'s self, exact_hit: Option<&'s ExactPathEntry<E>>, paths: (&'a str, &'a str), mask: u16, cap: &mut ParamCap<'a>, pred: impl Fn(&CompiledRoute<E>) -> bool,
+    &'s self, exact_hit: Option<&'s CompiledExactEntry<E>>, paths: (&'a str, &'a str), mask: u16, cap: &mut ParamCap<'a>, pred: impl Fn(&CompiledRoute<E>) -> bool,
     mut on_hit: impl FnMut(u64, &'s E, Option<MatchedParams>),
   ) {
     let (full_path, trimmed) = paths;
     if let Some(ex) = exact_hit
-      && (ex.bits.mask & mask) != 0
+      && (ex.mask & mask) != 0
     {
       for r in &ex.routes {
         if pred(r) {
@@ -855,7 +1086,7 @@ impl<E: Clone> RouteTable<E> {
         }
       }
     }
-    if self.dynamic_count > 0 {
+    if self.dynamic_count > 0 && (self.dynamic_root.mask & mask) != 0 {
       cap.clear();
       self.dynamic_root.visit(trimmed, mask, cap, &mut |r, cap, wc| {
         if pred(r) {
@@ -865,14 +1096,51 @@ impl<E: Clone> RouteTable<E> {
     }
   }
   pub(crate) fn lookup<'s>(&'s self, method: &str, path: &str, has_route_check: bool) -> RouteLookup<'s, E> {
-    let trimmed = trim_path_slashes(path);
     let req_mask = request_match_mask(method);
-    let exact_hit = if self.exact_len_mask == 0 {
-      None
-    } else {
-      let exact_key = normalize_trimmed(trimmed);
-      if (self.exact_len_mask & (1u64 << exact_key.len().min(63))) != 0 { self.exact.get(exact_key.as_ref()) } else { None }
-    };
+    let exact_hit = self.lookup_exact(path);
+    if let Some(ex) = exact_hit
+      && !ex.has_dynamic_overlap
+    {
+      if (ex.mask & req_mask) != 0 {
+        if ex.routes.len() == 1 {
+          let r = &ex.routes[0];
+          if method_matches(r.method_mask, &r.method, req_mask, method) {
+            return RouteLookup::Single(&r.entry, None);
+          }
+        } else {
+          let (mut first, mut multi): (Option<&'s E>, Vec<MatchedEntry<'s, E>>) = (None, Vec::new());
+          let mut first_id = 0u64;
+          for r in &ex.routes {
+            if method_matches(r.method_mask, &r.method, req_mask, method) {
+              if !multi.is_empty() {
+                multi.push((r.id, &r.entry, None));
+              } else if let Some(pe) = first.take() {
+                multi.extend([(first_id, pe, None), (r.id, &r.entry, None)]);
+              } else {
+                first = Some(&r.entry);
+                first_id = r.id;
+              }
+            }
+          }
+          if !multi.is_empty() {
+            return RouteLookup::Matched(multi);
+          }
+          if let Some(e) = first {
+            return RouteLookup::Single(e, None);
+          }
+        }
+      }
+      let other_mask = ex.mask & !M_ALL;
+      if other_mask == 0 {
+        return RouteLookup::NotFound;
+      }
+      if !has_route_check && (other_mask & M_CUSTOM) == 0 {
+        return RouteLookup::MethodNotAllowed(format_allow_header_from_mask(other_mask));
+      }
+      let list: Vec<_> = ex.routes.iter().filter(|r| r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method)).map(|r| (r.id, &r.entry, None)).collect();
+      return if list.is_empty() { RouteLookup::NotFound } else { RouteLookup::OtherMethods(list) };
+    }
+    let trimmed = trim_path_slashes(path);
     let (mut cap, mut first, mut multi): (_, Option<(u64, &'s E, Option<MatchedParams>)>, _) = (ParamCap::new(), None, Vec::new());
     self.visit_matching(
       exact_hit,
@@ -904,8 +1172,8 @@ impl<E: Clone> RouteTable<E> {
     if let Some((_, e, p)) = first {
       return RouteLookup::Single(e, p);
     }
-    let mut other_mask = exact_hit.map_or(0, |ex| ex.bits.mask & !M_ALL);
-    if self.dynamic_count > 0 {
+    let mut other_mask = exact_hit.map_or(0, |ex| ex.mask & !M_ALL);
+    if self.dynamic_count > 0 && (self.dynamic_root.mask & !M_ALL) != 0 {
       cap.clear();
       self.dynamic_root.visit(trimmed, !M_ALL, &mut cap, &mut |r, _, _| other_mask |= r.method_mask & !M_ALL);
     }

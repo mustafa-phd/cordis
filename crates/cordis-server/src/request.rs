@@ -272,19 +272,44 @@ impl Clone for RequestInner {
   }
 }
 
-// 0 = invalid, 1 = valid target byte, 2 = '%'
+// 0 = valid target byte, 1 = '%', 2 = invalid
 const TARGET_BYTE_LUT: [u8; 256] = {
-  let mut t = [0u8; 256];
+  let mut t = [2u8; 256];
   let mut i = 0x21usize;
   while i < 0x7f {
     let b = i as u8;
     if !matches!(b, b'#' | b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}') {
-      t[i] = if b == b'%' { 2 } else { 1 };
+      t[i] = if b == b'%' { 1 } else { 0 };
     }
     i += 1;
   }
   t
 };
+
+#[inline]
+fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
+  let mask = u64::from_ne_bytes([needle; 8]);
+  let (chunks, rem) = haystack.as_chunks::<8>();
+  for (ci, chunk) in chunks.iter().enumerate() {
+    let v = u64::from_ne_bytes(*chunk) ^ mask;
+    let z = v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
+    if z != 0 {
+      let base = ci * 8;
+      for (j, &b) in chunk.iter().enumerate() {
+        if b == needle {
+          return Some(base + j);
+        }
+      }
+    }
+  }
+  let tail_start = chunks.len() * 8;
+  for (j, &b) in rem.iter().enumerate() {
+    if b == needle {
+      return Some(tail_start + j);
+    }
+  }
+  None
+}
 
 #[derive(Clone)]
 pub struct Request {
@@ -371,7 +396,7 @@ impl Request {
     fn limit_to_usize(lim: BodyLimit) -> usize => match lim { BodyLimit::Bytes(n) => n, BodyLimit::Unlimited => 0 };
     #[inline]
     fn build(method: Cow<'static, str>, url: String, headers: Headers, body: IncomingBody, lim: BodyLimit, remote_ip: Option<std::net::IpAddr>) -> Self => {
-      let path_len = url.as_bytes().iter().position(|&b| b == b'?').unwrap_or(url.len());
+      let path_len = find_byte_swar(url.as_bytes(), b'?').unwrap_or(url.len());
       Self { inner: Arc::new(Self::new_inner(method, url, path_len, headers, body, Self::limit_to_usize(lim), remote_ip)), #[cfg(not(target_arch = "wasm32"))] params: None }
     };
   }
@@ -382,15 +407,18 @@ impl Request {
     if bytes.is_empty() {
       return false;
     }
-    let mut has_pct = false;
-    for &c in bytes {
-      match TARGET_BYTE_LUT[c as usize] {
-        1 => {}
-        2 => has_pct = true,
-        _ => return false,
-      }
+    let mut acc = 0u8;
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    for c in chunks {
+      acc |= TARGET_BYTE_LUT[c[0] as usize] | TARGET_BYTE_LUT[c[1] as usize] | TARGET_BYTE_LUT[c[2] as usize] | TARGET_BYTE_LUT[c[3] as usize];
     }
-    if has_pct && cordis_http::decode_percent_strict(t).is_err() {
+    for &c in rem {
+      acc |= TARGET_BYTE_LUT[c as usize];
+    }
+    if (acc & 2) != 0 {
+      return false;
+    }
+    if (acc & 1) != 0 && cordis_http::decode_percent_strict(t).is_err() {
       return false;
     }
     if bytes[0] == b'/' && m.as_bytes() != b"CONNECT" {
@@ -413,14 +441,27 @@ impl Request {
     pub fn path(&self) -> &str => &self.inner.url[..self.inner.path_len];
     pub fn query_param(&self, key: &str) -> Option<&str> => {
       if self.inner.path_len == self.inner.url.len() { return None; }
-      let raw = &self.inner.url[self.inner.path_len + 1..];
-      if self.inner.lazy.get().and_then(|l| l.query.get()).is_none() && !raw.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+      if self.inner.lazy.get().and_then(|l| l.query.get()).is_none() {
+        let raw = &self.inner.url[self.inner.path_len + 1..];
+        let mut saw_encoded_key = false;
+        let mut fallback = false;
         for part in raw.split('&') {
           if part.is_empty() { continue; }
           let (k, v) = part.split_once('=').unwrap_or((part, ""));
-          if k == key { return Some(v); }
+          if !saw_encoded_key && k == key {
+            if !v.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+              return Some(v);
+            }
+            fallback = true;
+            break;
+          }
+          if !saw_encoded_key && k.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+            saw_encoded_key = true;
+          }
         }
-        return None;
+        if !saw_encoded_key && !fallback {
+          return None;
+        }
       }
       let q = self.query();
       if q.len() <= 12 {
@@ -474,8 +515,28 @@ impl Request {
     pub(crate) fn with_params_arc(&self, params: Arc<MatchedParams>) -> Self => Self { inner: Arc::clone(&self.inner), params: Some(params) };
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
-    pub(crate) fn set_body_limit(&self, lim: BodyLimit) => { self.inner.body_limit.store(Self::limit_to_usize(lim), Ordering::Release); };
-    pub fn cookie(&self, name: &str) -> Option<&str> => self.cookies().get(name).map(String::as_str);
+    pub(crate) fn set_body_limit(&self, lim: BodyLimit) => {
+      let n = Self::limit_to_usize(lim);
+      if self.inner.body_limit.load(Ordering::Relaxed) != n {
+        self.inner.body_limit.store(n, Ordering::Release);
+      }
+    };
+    pub fn cookie(&self, name: &str) -> Option<&str> => {
+      if name.is_empty() { return None; }
+      if let Some(map) = self.inner.lazy.get().and_then(|l| l.cookies.get()) {
+        return map.get(name).map(String::as_str);
+      }
+      for header in self.inner.headers.get_all_iter("cookie") {
+        for part in header.split(';') {
+          if let Some((k, v)) = part.split_once('=')
+            && http::trim_http_ows(k) == name
+          {
+            return Some(http::trim_http_ows(v).trim_matches('"'));
+          }
+        }
+      }
+      None
+    };
     fn effective_body_limit(&self) -> Option<usize> => { let n = self.inner.body_limit.load(Ordering::Acquire); (n > 0).then_some(n) };
     fn take_body(&self) -> IncomingBody => std::mem::replace(&mut *lock(&self.inner.body), IncomingBody::Consumed);
     pub fn query(&self) -> &[(String, String)] => if self.inner.path_len == self.inner.url.len() { &[] } else { self.lazy().query.get_or_init(|| url::form_urlencoded::parse(&self.inner.url.as_bytes()[self.inner.path_len + 1..]).into_owned().collect()) };

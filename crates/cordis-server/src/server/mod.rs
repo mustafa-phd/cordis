@@ -5,7 +5,7 @@ use crate::extract::Handler;
 use crate::protocol::*;
 use crate::request::{AppStateMap, Request, RoutePath};
 use crate::response::{HttpResponseData, Response};
-use crate::router::{PrefixIndex, RouteTable, prefix_from_path};
+use crate::router::{CompiledRouteTable, PrefixIndex, RouteTable, prefix_from_path};
 #[cfg(feature = "tls")]
 use crate::tls::build_ntex_tls_server_config;
 use crate::wasm::*;
@@ -92,7 +92,7 @@ impl GlobalHooks {
 
 #[derive(Clone, Default)]
 struct DispatchSnapshot {
-  routes: Arc<RouteTable<Arc<RouteEntry>>>,
+  routes: Arc<CompiledRouteTable<Arc<RouteEntry>>>,
   global_hooks: Arc<GlobalHookSnapshot>,
   app_state: Arc<AppStateMap>,
   fallbacks: Arc<FallbackTable>,
@@ -145,7 +145,7 @@ impl ServerState {
   fn flush_dirty_locked(m: &mut DispatchMutable, next: &mut DispatchSnapshot) -> bool {
     let mut changed = false;
     if m.routes_dirty {
-      next.routes = Arc::new(m.routes.clone());
+      next.routes = Arc::new(m.routes.compile_snapshot());
       m.routes_dirty = false;
       changed = true;
     }
