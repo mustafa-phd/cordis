@@ -457,6 +457,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "futures-util",
+ "postcard",
  "serde",
  "tokio",
 ]
@@ -467,12 +468,12 @@ version = "0.1.0"
 dependencies = [
  "cap-std",
  "cordis-core",
+ "cordis-integrity",
  "fast-glob",
  "futures-util",
  "libc",
  "notify",
  "percent-encoding",
- "postcard",
  "serde",
  "serde_json",
  "tokio",
@@ -490,7 +491,8 @@ dependencies = [
  "cordis-integrity",
  "flate2",
  "futures-util",
- "httpdate",
+ "httparse",
+ "ipnet",
  "memchr",
  "ntex",
  "percent-encoding",
@@ -527,6 +529,7 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -537,7 +540,6 @@ dependencies = [
  "cordis-ssr",
  "postcard",
  "serde",
- "serde_json",
  "wit-bindgen",
 ]
 
@@ -545,7 +547,6 @@ dependencies = [
 name = "cordis-package-wasm"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "cordis-core",
  "cordis-fs",
  "cordis-http",
@@ -579,10 +580,8 @@ dependencies = [
  "cordis-ssr",
  "futures-util",
  "httpdate",
- "memchr",
+ "mime",
  "ntex",
- "percent-encoding",
- "postcard",
  "rcgen",
  "serde",
  "serde_json",
@@ -624,7 +623,6 @@ dependencies = [
  "cordis-fs",
  "cordis-integrity",
  "cordis-server",
- "cordis-spec",
  "cordis-ssr",
  "futures-util",
  "serde",
