@@ -616,20 +616,23 @@ fn check_info_mermaid_manifest_and_schema_regressions() {
   }
 
   // 4. Manifest validate --json escapes special chars
-  let mdir = TestProject::new("manifest-json");
-  let weird = mdir.path().join("quoted\"name\\manifest.json");
-  std::fs::write(&weird, r#"{"name":"demo"}"#).unwrap();
-  let _ = run_manifest(&ManifestAction::Validate { path: weird.to_string_lossy().into_owned(), json: true });
-  let mout = run_bin(&["manifest", "validate", "--json", weird.to_str().unwrap()], &[]);
-  let parsed: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&mout.stdout).trim()).unwrap();
-  assert!(parsed.get("valid").is_some() && parsed["path"] == weird.to_string_lossy().as_ref());
+  #[cfg(feature = "json")]
+  {
+    let mdir = TestProject::new("manifest-json");
+    let weird = mdir.path().join("quoted\"name\\manifest.json");
+    std::fs::write(&weird, r#"{"name":"demo"}"#).unwrap();
+    let _ = run_manifest(&ManifestAction::Validate { path: weird.to_string_lossy().into_owned(), json: true });
+    let mout = run_bin(&["manifest", "validate", "--json", weird.to_str().unwrap()], &[]);
+    let parsed: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&mout.stdout).trim()).unwrap();
+    assert!(parsed.get("valid").is_some() && parsed["path"] == weird.to_string_lossy().as_ref());
 
-  // 5. Exported config JSON schema omits stale js, ts, populate
-  let schema: serde_json::Value = serde_json::from_str(&export_config_json_schema(None).unwrap()).unwrap();
-  let toolchains: Vec<&str> = schema["properties"]["builds"]["items"]["properties"]["toolchain"]["enum"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
-  assert_eq!(toolchains, vec!["auto", "rust"]);
-  let env_schema: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("@cordisjs/env")).unwrap()).unwrap();
-  assert!(!env_schema["properties"].as_object().unwrap().contains_key("populate"));
+    // 5. Exported config JSON schema omits stale js, ts, populate
+    let schema: serde_json::Value = serde_json::from_str(&export_config_json_schema(None).unwrap()).unwrap();
+    let toolchains: Vec<&str> = schema["properties"]["builds"]["items"]["properties"]["toolchain"]["enum"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert_eq!(toolchains, vec!["auto", "rust"]);
+    let env_schema: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("@cordisjs/env")).unwrap()).unwrap();
+    assert!(!env_schema["properties"].as_object().unwrap().contains_key("populate"));
+  }
 }
 
 #[cfg(feature = "builder")]
@@ -1677,4 +1680,45 @@ fn wasi_cloud_and_wasi_http_scaffolds_and_wit_file_export_work() {
   cordis_cli::run_wit_for_world("0.1.0", "wasi-cloud", Some(existing_file.to_str().unwrap())).expect("overwrite existing file path");
   assert!(existing_file.is_file());
   assert!(std::fs::read_to_string(&existing_file).unwrap().contains("package cordis:wasi-cloud"));
+}
+
+#[cfg(all(feature = "runtime", not(feature = "json")))]
+#[test]
+fn logger_json_output_format_returns_feature_error_without_json_feature() {
+  let msg = cordis_logger::Message {
+    sn: 1,
+    ts: 0,
+    name: std::sync::Arc::from("test"),
+    kind: cordis_logger::LoggerType::Info,
+    level: 2,
+    args: vec![cordis_logger::LogValue::String("hello".into())],
+    bindings: Default::default(),
+  };
+  let err = cordis_logger::encode_record(cordis_logger::FormatOptions { format: cordis_logger::OutputFormat::Json, ..Default::default() }, &msg)
+    .expect_err("OutputFormat::Json must fail when json feature is disabled");
+  assert!(err.contains("json"), "unexpected error: {err}");
+}
+
+#[cfg(all(feature = "builder", not(feature = "json")))]
+#[test]
+fn cli_json_flags_fail_fast_without_json_feature() {
+  let dir = TestProject::new("cli-json-disabled");
+  let cfg_path = dir.write_file("cordis.yml", "[]\n");
+  let cfg_str = cfg_path.to_str().unwrap();
+  let bin = env!("CARGO_BIN_EXE_cordis");
+
+  for (label, args) in [
+    ("info", vec!["info", "--json", cfg_str]),
+    ("check", vec!["check", "--json", cfg_str]),
+    ("check-quiet", vec!["--quiet", "check", "--json", cfg_str]),
+    ("doctor", vec!["doctor", "--json", cfg_str]),
+    ("doctor-quiet", vec!["--quiet", "doctor", "--json", cfg_str]),
+    ("build", vec!["build", "--json", cfg_str]),
+  ] {
+    let out = std::process::Command::new(bin).args(&args).output().unwrap_or_else(|e| panic!("spawn cordis {label}: {e}"));
+    assert!(!out.status.success(), "{label} --json must fail with non-zero exit without json feature");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("requires the `json` feature"), "{label} stderr missing feature diagnostic: {stderr}");
+    assert!(out.stdout.is_empty(), "{label} stdout must stay empty on feature error, got: {}", String::from_utf8_lossy(&out.stdout));
+  }
 }

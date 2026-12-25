@@ -307,7 +307,7 @@ crate::common::mt_test!(native_runtime_watch_reloads_config_and_env_files, async
   let penv = BTreeMap::new();
   let rt = NativeRuntime::boot(&cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() }).await.expect("boot watch runtime");
 
-  let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::dump_json).collect::<Vec<_>>().join("\n");
+  let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join("\n");
   assert!(tree_json(&rt).contains("initial-mode"), "expected initial env value in effective tree: {}", tree_json(&rt));
 
   // OS watches are registered synchronously before boot_with_env returns;
@@ -612,7 +612,7 @@ crate::common::mt_test!(native_runtime_env_watcher_reloads_under_continuous_writ
   let penv = BTreeMap::new();
   let rt = NativeRuntime::boot(&cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() }).await.expect("boot watch runtime");
 
-  let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::dump_json).collect::<Vec<_>>().join("\n");
+  let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join("\n");
   assert!(tree_json(&rt).contains("v0"));
 
   let (svc_notify, _svc_sub) = subscribe_service_notify(&rt);
@@ -2003,7 +2003,7 @@ fn export_config_json_schema_preserves_all_service_schemas() {
     ("server", "@cordisjs/server", "port"),
     ("@cordisjs/server", "@cordisjs/server", "max_header_bytes"),
     ("http", "@cordisjs/http", "block_private_ips"),
-    ("@cordisjs/http", "@cordisjs/http", "max_sse_event_bytes"),
+    ("@cordisjs/http", "@cordisjs/http", "max_body_bytes"),
     ("env", "@cordisjs/env", "env_prefix"),
     ("template", "@cordisjs/template", "max_fuel"),
   ] {

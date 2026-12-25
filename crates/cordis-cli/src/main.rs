@@ -60,7 +60,9 @@ mod app {
       return;
     }
     #[cfg(not(feature = "json"))]
-    let _ = (cmd, json);
+    if json {
+      die(cmd, format!("`cordis {cmd} --json` requires the `json` feature"), color_err);
+    }
     let text = colorize_report(fmt(v), if to_err { color_err } else { color_out });
     if to_err { eprintln!("{text}") } else { println!("{text}") }
   }

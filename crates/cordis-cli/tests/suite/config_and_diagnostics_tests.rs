@@ -2177,15 +2177,15 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
 
   let server: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("@cordisjs/server")).unwrap()).unwrap();
   assert_eq!(
-    (&server["properties"]["host"]["default"], &server["properties"]["port"]["minimum"], &server["properties"]["port"]["maximum"], &server["properties"]["workers"]["minimum"]),
+    (&server["properties"]["host"]["default"], &server["properties"]["port"]["minimum"], &server["properties"]["port"]["maximum"], &server["properties"]["workers"]["anyOf"][0]["minimum"]),
     (&serde_json::json!("127.0.0.1"), &serde_json::json!(0), &serde_json::json!(65535), &serde_json::json!(1))
   );
-  assert_eq!(server["properties"]["error_format"]["enum"], serde_json::json!(["json", "text", "html"]));
+  assert_eq!(server["properties"]["error_format"]["enum"], serde_json::json!(["Legacy", "ProblemDetails"]));
 
   let http: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("@cordisjs/http")).unwrap()).unwrap();
   assert_eq!(
-    (&http["properties"]["headers"]["additionalProperties"]["type"], &http["properties"]["redirect"]["enum"], &http["properties"]["max_decompression_ratio"]["minimum"]),
-    (&serde_json::json!("string"), &serde_json::json!(["follow", "error", "manual"]), &serde_json::json!(1))
+    (&http["properties"]["headers"]["properties"]["ops"]["type"], &http["properties"]["redirect"]["anyOf"][0]["enum"], &http["properties"]["max_decompression_ratio"]["anyOf"][0]["minimum"]),
+    (&serde_json::json!("array"), &serde_json::json!(["follow", "error", "manual"]), &serde_json::json!(0))
   );
 
   let manifest: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("wasm-manifest")).unwrap()).unwrap();
@@ -2280,7 +2280,7 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
   // Runtime SchemaType::validate parity
   let obj = |pairs: Vec<(&str, ConfigValue)>| ConfigValue::object(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>());
   let (server_schema, _, _) = builtin_config_schema(Some("@cordisjs/server")).unwrap();
-  assert!(server_schema.validate(&obj(vec![("port", cfg_val!(8080)), ("error_format", cfg_val!("json"))])).is_ok());
+  assert!(server_schema.validate(&obj(vec![("port", cfg_val!(8080)), ("error_format", cfg_val!("Legacy"))])).is_ok());
   for bad in [obj(vec![("port", cfg_val!(70000))]), obj(vec![("port", cfg_val!(-1))]), obj(vec![("error_format", cfg_val!("xml"))])] {
     assert!(server_schema.validate(&bad).is_err());
   }
