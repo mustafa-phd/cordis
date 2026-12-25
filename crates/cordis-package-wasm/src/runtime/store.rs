@@ -195,6 +195,10 @@ pub struct WasmStoreState {
   pub(super) wasi_http: wasi_http::WasiHttpHostState,
   #[cfg(feature = "wasi-http")]
   pub(super) wasi_http_tasks: wasi_http::WasiHttpTaskTracker,
+  #[cfg(feature = "wasi-cloud")]
+  pub(super) kv_store: Option<crate::stores::KvStore>,
+  #[cfg(feature = "wasi-cloud")]
+  pub(super) variables_store: Option<crate::stores::VariablesStore>,
   pub(super) stdout_stream: BoundedStdioStream,
   pub(super) stderr_stream: BoundedStdioStream,
   pub(super) max_stdio_line_bytes: usize,
@@ -236,7 +240,8 @@ impl WasmStoreState {
   pub(super) fn new_with_capabilities(
     plugin_name: Arc<str>, ctx: Context, inject: Inject, limits: Arc<WasmResourceLimits>, wp: &WasmWasiPolicy, fs_root: Option<Arc<str>>, cap: &WasmCapabilitySet, capability_source: CapabilitySource,
     event_tx: mpsc::Sender<SharedWasmEvent>, observer: Option<WasmPluginObserver>, handle_slot: Option<WasmPluginHandleSlot>, resources: Arc<PluginResourceRegistry>, log_sink: Option<WasmLogSink>,
-    trusted: bool, #[cfg(feature = "wasi-http")] wasi_http: wasi_http::WasiHttpHostState,
+    trusted: bool, #[cfg(feature = "wasi-http")] wasi_http: wasi_http::WasiHttpHostState, #[cfg(feature = "wasi-cloud")] kv_store: Option<crate::stores::KvStore>,
+    #[cfg(feature = "wasi-cloud")] variables_store: Option<crate::stores::VariablesStore>,
   ) -> Result<Self, WasmHostError> {
     let slot_id = resources.alloc_slot_id();
     let max_buf = wp.max_stdio_buffer_bytes.unwrap_or(limits.effective_max_stdio_buffer_bytes()).min(limits.effective_max_stdio_buffer_bytes());
@@ -299,6 +304,10 @@ impl WasmStoreState {
       wasi_http,
       #[cfg(feature = "wasi-http")]
       wasi_http_tasks: wasi_http::WasiHttpTaskTracker::default(),
+      #[cfg(feature = "wasi-cloud")]
+      kv_store,
+      #[cfg(feature = "wasi-cloud")]
+      variables_store,
       stdout_stream,
       stderr_stream,
       max_stdio_line_bytes: max_line,

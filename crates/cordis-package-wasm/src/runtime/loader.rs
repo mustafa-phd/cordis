@@ -152,6 +152,10 @@ pub struct WasmPluginLoader {
   wasi_policy: WasmWasiPolicy,
   #[cfg(feature = "wasi-http")]
   wasi_http: wasi_http::WasiHttpHostState,
+  #[cfg(feature = "wasi-cloud")]
+  kv_store: Option<crate::stores::KvStore>,
+  #[cfg(feature = "wasi-cloud")]
+  variables_store: Option<crate::stores::VariablesStore>,
   wasi_policy_error: Option<String>,
   fs_root: Option<String>,
   log_sink: Option<WasmLogSink>,
@@ -197,6 +201,10 @@ impl WasmPluginLoader {
       wasi_policy,
       #[cfg(feature = "wasi-http")]
       wasi_http: wasi_http::WasiHttpHostState::new(),
+      #[cfg(feature = "wasi-cloud")]
+      kv_store: None,
+      #[cfg(feature = "wasi-cloud")]
+      variables_store: None,
       wasi_policy_error: None,
       fs_root: None,
       log_sink,
@@ -255,6 +263,16 @@ impl WasmPluginLoader {
   pub fn allow_loopback_http(&self) -> bool {
     self.wasi_http.allow_loopback
   }
+  #[cfg(feature = "wasi-cloud")]
+  pub fn with_kv_store(mut self, store: crate::stores::KvStore) -> Self {
+    self.kv_store = Some(store);
+    self
+  }
+  #[cfg(feature = "wasi-cloud")]
+  pub fn with_variables_store(mut self, store: crate::stores::VariablesStore) -> Self {
+    self.variables_store = Some(store);
+    self
+  }
   opt_builders! {
     with_trust_policy(p: WasmTrustPolicy) => trust_policy = p;
     with_trust_store(s: TrustStore) => trust_store = Arc::new(s);
@@ -275,6 +293,8 @@ impl WasmPluginLoader {
     verify_ledger(&self) -> Result<(), IntegrityError> => lock(&self.ledger).verify();
     fs_root(&self) -> Option<&str> => self.fs_root.as_deref();
     log_sink(&self) -> Option<&WasmLogSink> => self.log_sink.as_ref();
+    #[cfg(feature = "wasi-cloud")] kv_store(&self) -> Option<&crate::stores::KvStore> => self.kv_store.as_ref();
+    #[cfg(feature = "wasi-cloud")] variables_store(&self) -> Option<&crate::stores::VariablesStore> => self.variables_store.as_ref();
     wasi_policy(&self) -> &WasmWasiPolicy => &self.wasi_policy;
     module_root(&self) -> Option<&Path> => self.module_root.as_deref();
     capabilities(&self) -> &WasmCapabilitySet => self.capability_ceiling.as_allowlist();
@@ -756,6 +776,10 @@ impl WasmPluginLoader {
       wasi_policy,
       #[cfg(feature = "wasi-http")]
       wasi_http: self.wasi_http.for_plugin(max_open_http_streams),
+      #[cfg(feature = "wasi-cloud")]
+      kv_store: self.kv_store.clone(),
+      #[cfg(feature = "wasi-cloud")]
+      variables_store: self.variables_store.clone(),
       fs_root,
       log_sink: self.log_sink.clone(),
       capabilities,

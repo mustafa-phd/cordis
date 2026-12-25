@@ -4,6 +4,8 @@ mod handle;
 mod loader;
 mod rpc;
 mod store;
+#[cfg(feature = "wasi-cloud")]
+mod wasi_cloud;
 #[cfg(feature = "wasi-http")]
 mod wasi_http;
 mod wire;

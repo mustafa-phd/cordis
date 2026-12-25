@@ -1,0 +1,16 @@
+package cordis:wasi-cloud@0.1.0;
+
+world wasi-cloud {
+    import wasi:config/store@0.2.0-draft-2024-09-27;
+    import wasi:config/store@0.2.0-rc.1;
+
+    import wasi:keyvalue/store@0.2.0-draft;
+    import wasi:keyvalue/atomics@0.2.0-draft;
+    import wasi:keyvalue/batch@0.2.0-draft;
+
+    import wasi:keyvalue/store@0.2.0-draft2;
+    import wasi:keyvalue/atomics@0.2.0-draft2;
+    import wasi:keyvalue/batch@0.2.0-draft2;
+
+    import wasi:logging/logging@0.1.0-draft;
+}

@@ -25,6 +25,8 @@ pub mod limits;
 pub mod manifest;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 mod runtime;
+#[cfg(all(any(feature = "bridges", feature = "wasi-cloud"), not(target_arch = "wasm32")))]
+mod stores;
 #[cfg(feature = "host")]
 pub mod wasm_policy;
 pub mod wire;
@@ -61,6 +63,8 @@ pub mod loader {
   };
   #[cfg(feature = "wasi-http")]
   pub use crate::runtime::{WasiHttpIncomingRequestData, WasiHttpOutgoingResponseData};
+  #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
+  pub use crate::stores::{KvStore, VariablesStore};
 }
 #[cfg(feature = "host")]
 pub use manifest::signature;
