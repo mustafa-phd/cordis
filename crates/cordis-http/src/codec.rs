@@ -293,6 +293,43 @@ crate::fwd_methods! {
   pub async fn compress_bytes_offload(enc: CompressionEncoding, input: Bytes, offload_threshold: usize) -> io::Result<Bytes> { maybe_offload(input.len() >= offload_threshold, move || compress_bytes(enc, &input).map(Bytes::from)).await? }
 }
 
+enum ChunkBatch {
+  Empty,
+  Single(Bytes),
+  Multi(Vec<u8>),
+}
+impl ChunkBatch {
+  fn len(&self) -> usize {
+    match self {
+      Self::Empty => 0,
+      Self::Single(b) => b.len(),
+      Self::Multi(v) => v.len(),
+    }
+  }
+  fn as_slice(&self) -> &[u8] {
+    match self {
+      Self::Empty => &[],
+      Self::Single(b) => b.as_ref(),
+      Self::Multi(v) => v.as_slice(),
+    }
+  }
+  fn push(&mut self, chunk: Bytes) {
+    if chunk.is_empty() {
+      return;
+    }
+    match self {
+      Self::Empty => *self = Self::Single(chunk),
+      Self::Single(first) => {
+        let mut v = Vec::with_capacity(first.len().saturating_add(chunk.len()));
+        v.extend_from_slice(first);
+        v.extend_from_slice(&chunk);
+        *self = Self::Multi(v);
+      }
+      Self::Multi(v) => v.extend_from_slice(&chunk),
+    }
+  }
+}
+
 pub fn compress_stream<E, S>(enc: CompressionEncoding, inp: S, offload_threshold: usize, map_err: fn(io::Error) -> E) -> Pin<Box<dyn Stream<Item = Result<Bytes, E>> + Send>>
 where
   E: Send + 'static,
@@ -301,14 +338,14 @@ where
   Box::pin(stream::unfold(Some((inp, None::<StreamEncoder>, 0usize)), move |st| async move {
     let (mut inp, mut enc_state, mut total_in) = st?;
     loop {
-      let (mut buf, mut eof) = (Vec::new(), false);
+      let (mut batch, mut eof) = (ChunkBatch::Empty, false);
       match inp.next().await {
         Some(Ok(c)) if c.is_empty() => continue,
         Some(Ok(c)) => {
-          buf.extend_from_slice(&c);
-          while buf.len() < offload_threshold {
+          batch.push(c);
+          while batch.len() < offload_threshold {
             match futures_util::FutureExt::now_or_never(inp.next()) {
-              Some(Some(Ok(m))) => buf.extend_from_slice(&m),
+              Some(Some(Ok(m))) => batch.push(m),
               Some(Some(Err(e))) => return Some((Err(e), None)),
               Some(None) => {
                 eof = true;
@@ -317,20 +354,21 @@ where
               None => break,
             }
           }
-          total_in = total_in.saturating_add(buf.len());
+          total_in = total_in.saturating_add(batch.len());
         }
         Some(Err(e)) => return Some((Err(e), None)),
         None => eof = true,
       }
-      let offload = buf.len() >= offload_threshold || (eof && total_in >= offload_threshold);
+      let offload = batch.len() >= offload_threshold || (eof && total_in >= offload_threshold);
       let step = maybe_offload(offload, move || {
+        let data = batch.as_slice();
         let mut e = enc_state.unwrap_or_else(|| StreamEncoder::new(enc));
         if eof {
-          (None, e.finish(&buf).map(Bytes::from))
-        } else if buf.is_empty() {
+          (None, e.finish(data).map(Bytes::from))
+        } else if data.is_empty() {
           (Some(e), Ok(Bytes::new()))
         } else {
-          match e.push(&buf) {
+          match e.push(data) {
             Ok(v) => (Some(e), Ok(v)),
             Err(err) => (None, Err(err)),
           }

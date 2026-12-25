@@ -2401,13 +2401,78 @@ mod extra_runtime_and_builder_tests {
     });
   }
 
+  #[cfg(feature = "compression")]
+  #[tokio::test]
+  async fn compress_stream_single_chunk_and_coalescing_paths() {
+    use cordis_http::{Bytes, CompressionEncoding, codec::compress_stream};
+    use futures_util::{StreamExt, stream};
+    use std::io::Read as _;
+    fn decompress_all(enc: CompressionEncoding, data: &[u8]) -> Vec<u8> {
+      let mut out = Vec::new();
+      match enc {
+        CompressionEncoding::Gzip => {
+          flate2::read::GzDecoder::new(data).read_to_end(&mut out).unwrap();
+        }
+        CompressionEncoding::Deflate => {
+          flate2::read::ZlibDecoder::new(data).read_to_end(&mut out).unwrap();
+        }
+        CompressionEncoding::Br => {
+          brotli::Decompressor::new(data, 4096).read_to_end(&mut out).unwrap();
+        }
+      }
+      out
+    }
+    let threshold = 8 * 1024;
+    let large_chunk = Bytes::from((0..(threshold + 1024)).map(|i| ((i * 29) % 251) as u8).collect::<Vec<u8>>());
+    let small_chunk = Bytes::from_static(b"sole-small-chunk-before-eof");
+    let multi_chunks = vec![Bytes::from(vec![b'a'; 3 * 1024]), Bytes::new(), Bytes::from(vec![b'b'; 3 * 1024]), Bytes::from(vec![b'c'; 4 * 1024]), Bytes::from_static(b"tail-bytes")];
+    let multi_expected: Vec<u8> = multi_chunks.iter().flat_map(|c| c.iter().copied()).collect();
+
+    for enc in [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Br] {
+      // 1. Single large chunk >= offload_threshold (bypasses staging Vec).
+      let mut s = compress_stream(enc, stream::iter(vec![Ok::<Bytes, std::io::Error>(large_chunk.clone())]), threshold, |e| e);
+      let mut out = Vec::new();
+      while let Some(c) = s.next().await {
+        out.extend_from_slice(&c.unwrap());
+      }
+      assert_eq!(decompress_all(enc, &out), large_chunk.as_ref(), "single large chunk mismatch for {enc:?}");
+
+      // 2. Single small chunk before EOF (bypasses staging Vec).
+      let mut s = compress_stream(enc, stream::iter(vec![Ok::<Bytes, std::io::Error>(small_chunk.clone())]), threshold, |e| e);
+      let mut out = Vec::new();
+      while let Some(c) = s.next().await {
+        out.extend_from_slice(&c.unwrap());
+      }
+      assert_eq!(decompress_all(enc, &out), small_chunk.as_ref(), "single small chunk mismatch for {enc:?}");
+
+      // 3. Multi-chunk coalescing across offload_threshold (with empty chunk interleaved).
+      let inp = stream::iter(multi_chunks.clone().into_iter().map(Ok::<Bytes, std::io::Error>));
+      let mut s = compress_stream(enc, inp, threshold, |e| e);
+      let mut out = Vec::new();
+      while let Some(c) = s.next().await {
+        out.extend_from_slice(&c.unwrap());
+      }
+      assert_eq!(decompress_all(enc, &out), multi_expected, "multi-chunk coalescing mismatch for {enc:?}");
+    }
+
+    // 4. Stream error during coalescing propagates immediately.
+    let err_stream = stream::iter(vec![Ok(Bytes::from_static(b"part1")), Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "boom"))]);
+    let mut s = compress_stream(CompressionEncoding::Gzip, err_stream, threshold, |e| e);
+    let err = s.next().await.expect("expected stream item").expect_err("expected stream error");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+  }
+
   #[test]
   fn bytes_to_native_and_tls_config_digest_caching() {
     use cordis_http::{Bytes, HttpTlsConfig, bytes_to_native};
-    // bytes_to_native handles empty, uniquely-owned, and shared/sliced Bytes accurately.
+    // bytes_to_native handles empty, uniquely-owned, shared-Arc, and sliced Bytes accurately.
     assert!(bytes_to_native(Bytes::new()).is_empty());
     let owned = Bytes::from(vec![1u8, 2, 3, 4, 5]);
     assert_eq!(bytes_to_native(owned).as_ref(), &[1, 2, 3, 4, 5]);
+    let arc_shared = Bytes::from(vec![10u8, 20, 30, 40, 50]);
+    let arc_clone = arc_shared.clone();
+    assert_eq!(bytes_to_native(arc_shared).as_ref(), &[10, 20, 30, 40, 50]);
+    assert_eq!(arc_clone.as_ref(), &[10, 20, 30, 40, 50]);
     let shared_base = Bytes::from_static(b"hello-world");
     let shared_slice = shared_base.slice(6..11);
     assert_eq!(bytes_to_native(shared_slice).as_ref(), b"world");

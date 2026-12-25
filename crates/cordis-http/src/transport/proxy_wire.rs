@@ -194,16 +194,19 @@ impl Decoder for ConnectCodec {
   fn decode(&self, src: &mut NtexBytesMut) -> Result<Option<Self::Item>, Self::Error> {
     let inv = |m: &'static str| io::Error::new(io::ErrorKind::InvalidData, m);
     let scan = &src[..src.len().min(MAX_HEAD_BYTES)];
-    if has_bare_lf(scan) {
+    let head_end = scan.windows(4).position(|w| w == b"\r\n\r\n");
+    let lf_slice = head_end.map_or(scan, |end| &scan[..end]);
+    if has_bare_lf(lf_slice) {
       return Err(inv("bare LF in proxy CONNECT response"));
     }
+    let Some(end) = head_end else {
+      return if src.len() > MAX_HEAD_BYTES { Err(inv("proxy CONNECT response header too large")) } else { Ok(None) };
+    };
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut resp = httparse::Response::new(&mut headers);
-    let head_len = match resp.parse(scan) {
+    let head_len = match resp.parse(&scan[..end + 4]) {
       Ok(httparse::Status::Complete(n)) => n,
-      Ok(httparse::Status::Partial) if src.len() <= MAX_HEAD_BYTES => return Ok(None),
-      Ok(httparse::Status::Partial) => return Err(inv("proxy CONNECT response header too large")),
-      Err(_) => return Err(inv("malformed proxy CONNECT response")),
+      Ok(httparse::Status::Partial) | Err(_) => return Err(inv("malformed proxy CONNECT response")),
     };
     let code = resp.code.and_then(|c| StatusCode::from_u16(c).ok()).ok_or_else(|| inv("invalid HTTP status code in proxy CONNECT response"))?;
     let reason = resp.reason.filter(|s| is_valid_http_field_value(s)).ok_or_else(|| inv("malformed proxy CONNECT response"))?.trim().to_owned();
