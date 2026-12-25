@@ -131,10 +131,12 @@ fn http_validators_json_depth_and_template_value_bounds() {
   assert_eq!(TemplateValue::from_postcard(&encoded).expect("decode TemplateValue"), val);
   let mut with_trailing = encoded.clone();
   with_trailing.push(0x00);
-  let oversized = vec![0u8; 2 * 1024 * 1024];
-  for bad_bytes in [&[][..], &encoded[..1], &encoded[..encoded.len() - 1], &[0xFF, 0xFF, 0xFF], &with_trailing, &oversized] {
-    assert!(TemplateValue::from_postcard(bad_bytes).is_err());
+  let oversized = vec![0u8; cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES + 1];
+  for bad_bytes in [&[][..], &encoded[..1], &encoded[..encoded.len() - 1], &[0xFF, 0xFF, 0xFF]] {
+    assert!(matches!(TemplateValue::from_postcard(bad_bytes), Err(cordis_integrity::codec::PostcardDecodeError::Postcard(_))));
   }
+  assert!(matches!(TemplateValue::from_postcard(&with_trailing), Err(cordis_integrity::codec::PostcardDecodeError::TrailingBytes { count: 1 })));
+  assert!(matches!(TemplateValue::from_postcard(&oversized), Err(cordis_integrity::codec::PostcardDecodeError::PayloadTooLarge { .. })));
 
   for (v, truthy, tname) in [
     (TemplateValue::Null, false, "null"),
@@ -186,8 +188,8 @@ fn http_validators_json_depth_and_template_value_bounds() {
     let hm = std::collections::HashMap::from([("alpha".to_owned(), TemplateValue::Int(7))]);
     let hm_bytes = postcard::to_allocvec(&hm).expect("encode map");
     assert_eq!(TemplateValue::from_postcard_map(&hm_bytes).expect("decode map"), hm);
-    assert!(TemplateValue::from_postcard_map(&hm_bytes[..hm_bytes.len() - 1]).is_err());
-    assert!(TemplateValue::from_postcard_map(&oversized).is_err());
+    assert!(matches!(TemplateValue::from_postcard_map(&hm_bytes[..hm_bytes.len() - 1]), Err(cordis_integrity::codec::PostcardDecodeError::Postcard(_))));
+    assert!(matches!(TemplateValue::from_postcard_map(&oversized), Err(cordis_integrity::codec::PostcardDecodeError::PayloadTooLarge { .. })));
   }
 
   #[cfg(feature = "json")]

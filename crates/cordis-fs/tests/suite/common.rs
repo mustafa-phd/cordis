@@ -103,7 +103,7 @@ pub async fn wait_ready(w: &Arc<Watcher>) {
     }
   });
   if !w.is_ready() {
-    let _ = rx.await;
+    tokio::time::timeout(Duration::from_secs(5), rx).await.expect("timed out waiting for watcher readiness").expect("watcher ready channel closed before readiness");
   }
 }
 

@@ -3824,3 +3824,129 @@ fn head_hoisting_html5_template_foreign_self_closing_end_tag_quotes_and_doctype_
     assert_eq!(out, format!("{doctype_prefix}{tag}{body_rest}"), "doctype fallback prepended before DOCTYPE for case: {label}");
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn rec_walk_depth_64_boundary_sync_and_streaming() {
+  // Exercise REC_WALK_DEPTH = 64 transition from recursive fast path into iterative stack fallback.
+  for depth in [63usize, 64, 65, 96] {
+    let mut leaf: Html = h("span").attr("data-d", depth.to_string()).text("leaf");
+    for level in (0..depth).rev() {
+      leaf = h("div").attr("data-l", level.to_string()).child(leaf);
+    }
+    let sync_out = render_sync(leaf);
+    let mut expected = String::new();
+    for level in 0..depth {
+      expected.push_str(&format!("<div data-l=\"{level}\">"));
+    }
+    expected.push_str(&format!("<span data-d=\"{depth}\">leaf</span>"));
+    for _ in 0..depth {
+      expected.push_str("</div>");
+    }
+    assert_eq!(sync_out, expected, "sync REC_WALK_DEPTH={depth} mismatch");
+
+    // Also verify streaming + Suspense boundary nested beyond depth 64 (iterative stack EndSlot + Close).
+    let (open, wait) = make_gate();
+    open();
+    let mut node: Html = suspense(h("b").text("fb"), async move {
+      wait.await;
+      h("em").text("deep-async")
+    });
+    for _ in 0..depth {
+      node = h("section").child(node);
+    }
+    let stream_out = collect_stream_str(body_doc([node]), Some(no_nonce_opts())).await;
+    let open_sections = "<section>".repeat(depth);
+    let close_sections = "</section>".repeat(depth);
+    assert!(stream_out.contains(&open_sections), "streaming depth={depth} missing nested opens");
+    assert!(stream_out.contains(&close_sections), "streaming depth={depth} missing nested closes");
+    assert!(stream_out.contains("<em>deep-async</em>"), "streaming depth={depth} missing resolved suspense");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn in_flight_small_to_large_transition_beyond_16_boundaries() {
+  // IN_FLIGHT_SMALL_CAP = 16: test both 16 (Small) and 20 (transitions Small -> Large FuturesUnordered).
+  for count in [16usize, 20] {
+    let mut gates = Vec::with_capacity(count);
+    let mut slots = Vec::with_capacity(count);
+    for i in 0..count {
+      let (open, wait) = make_gate();
+      gates.push(open);
+      slots.push(suspense(h("span").text(format!("fb-{i}")), async move {
+        wait.await;
+        h("p").attr("data-slot", i.to_string()).text(format!("done-{i}"))
+      }));
+    }
+    let mut stream = render_stream_with_options(body_doc(slots), no_nonce_opts());
+    let shell = next_ok(&mut stream).await;
+    for i in 0..count {
+      assert!(shell.contains(&format!("fb-{i}")), "count={count}: missing fallback {i} in shell");
+    }
+
+    // Resolve in reverse order so FuturesUnordered polls out-of-order completions.
+    let mut chunks = String::new();
+    for open in gates.into_iter().rev() {
+      open();
+      chunks.push_str(&next_ok(&mut stream).await);
+    }
+    drain_stream(&mut stream, &mut chunks).await;
+    for i in 0..count {
+      assert!(chunks.contains(&format!("<p data-slot=\"{i}\">done-{i}</p>")), "count={count}: missing resolved slot {i}");
+    }
+  }
+}
+
+#[test]
+fn small_map_head_and_attr_collector_transition_beyond_16_entries() {
+  // HEAD_SMALL_CAP = 16: push 20 distinct head keys + duplicates of both early (index 0) and late (index 19) keys.
+  let mut head_nodes = Vec::new();
+  for i in 0..20usize {
+    head_nodes.push(meta(format!("k{i:02}"), format!("v{i:02}")));
+  }
+  head_nodes.push(meta("k00", "dup-early"));
+  head_nodes.push(meta("k19", "dup-late"));
+
+  // Push 20 distinct hoisted root attributes on <html> + duplicate `class` before and after the 17th attr.
+  let mut root_a = html_attrs().attr("class", "c-early");
+  for i in 0..19usize {
+    root_a = root_a.attr(format!("data-h{i:02}"), format!("val{i:02}"));
+  }
+  let root_b = html_attrs().attr("class", "c-late").attr("data-h00", "override-00").attr("data-h18", "override-18");
+
+  let rendered = render_sync(document("en", h("head"), h("body").children([Html::Head(head_nodes), root_a, root_b, h("main").text("ok")])));
+
+  // All 20 head keys emitted once with first-writer-wins semantics across Small -> Large transition.
+  for i in 0..20usize {
+    let expected = format!("<meta name=\"k{i:02}\" content=\"v{i:02}\">");
+    assert_eq!(rendered.matches(&expected).count(), 1, "head key k{i:02} count mismatch");
+  }
+  assert!(!rendered.contains("dup-early") && !rendered.contains("dup-late"));
+
+  // All 20 html attrs preserved; `class` merged across transition; later duplicate non-class attrs overwrite.
+  assert!(rendered.contains("class=\"c-early c-late\""), "class merge failed across SmallMap transition: {rendered}");
+  assert!(rendered.contains("data-h00=\"override-00\""), "early key overwrite failed after SmallMap transition");
+  assert!(rendered.contains("data-h18=\"override-18\""), "late key overwrite failed after SmallMap transition");
+  for i in 1..18usize {
+    assert!(rendered.contains(&format!("data-h{i:02}=\"val{i:02}\"")), "missing data-h{i:02}");
+  }
+}
+
+#[test]
+fn client_directive_idle_zero_timeout_omits_timeout_attribute() {
+  fn open_tag(html: &str) -> &str {
+    &html[..html.find('>').expect("island open tag")]
+  }
+  let idle_none = render_sync(make_island("a", Some(ClientDirective::Idle(None))));
+  let idle_zero = render_sync(make_island("b", Some(ClientDirective::Idle(Some(0)))));
+  let idle_pos = render_sync(make_island("c", Some(ClientDirective::Idle(Some(250)))));
+
+  let tag_none = open_tag(&idle_none);
+  let tag_zero = open_tag(&idle_zero);
+  let tag_pos = open_tag(&idle_pos);
+
+  assert!(tag_none.contains("data-cordis-client=\"idle\"") && !tag_none.contains("data-cordis-timeout"), "Idle(None) unexpected tag: {tag_none}");
+  assert!(tag_zero.contains("data-cordis-client=\"idle\"") && !tag_zero.contains("data-cordis-timeout"), "Idle(Some(0)) must omit data-cordis-timeout: {tag_zero}");
+  assert!(tag_pos.contains("data-cordis-client=\"idle\"") && tag_pos.contains("data-cordis-timeout=\"250\""), "Idle(Some(250)) must emit data-cordis-timeout: {tag_pos}");
+}
