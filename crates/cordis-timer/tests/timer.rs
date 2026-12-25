@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
-use cordis_core::{Context, EffectOutput, ErrorEvent, Service as _};
+use cordis_core::{Context, CoreError, EffectOutput, ErrorEvent, Service as _};
 use cordis_timer::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
 #[cfg(not(target_arch = "wasm32"))]
-use cordis_timer::{JobOptions, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
+use cordis_timer::{JobOptions, MisfirePolicy, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::sync::{mpsc, oneshot};
 
@@ -2553,6 +2553,540 @@ async fn reschedule_in_place_idle_paused_running_and_unsupported() {
   yield_until(|| !h_after.is_active(), "oneshot completion").await;
   // Completed After rejected.
   assert_eq!(h_after.reschedule(TimerSchedule::After(Duration::from_millis(50))), Err(ScheduleError::UnsupportedReschedule));
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn slab_slot_reuse_after_cancel_does_not_fire_prematurely() {
+  const SLOT_MASK: u64 = (1u64 << 24) - 1;
+  let root = Context::new();
+  let timer = TimerService;
+
+  // Hold a long sentinel so the scheduler stays live and the free list is reused.
+  let sentinel = timer.after_in(&root, Duration::from_secs(3600), async {});
+
+  let h_short = timer.after_in(&root, Duration::from_millis(50), async {});
+  let short_slot = h_short.id() & SLOT_MASK;
+  h_short.cancel();
+
+  let (tx, mut rx) = mpsc::unbounded_channel();
+  let h_long = timer.after_in(&root, Duration::from_millis(500), async move {
+    let _ = tx.send(());
+  });
+  assert_eq!(h_long.id() & SLOT_MASK, short_slot, "long timer must reuse cancelled short timer's slab slot");
+
+  tokio::time::advance(Duration::from_millis(50)).await;
+  assert!(rx.try_recv().is_err(), "reused slot must not fire at cancelled short timer's 50ms deadline");
+  assert!(h_long.is_active());
+
+  tokio::time::advance(Duration::from_millis(449)).await;
+  assert!(rx.try_recv().is_err(), "reused slot must not fire before its own 500ms deadline");
+
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut rx, "long timer on reused slot").await;
+  assert!(!h_long.is_active() && !h_long.is_cancelled());
+
+  sentinel.cancel();
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn slab_slot_reuse_after_cancel_fiber_does_not_fire_prematurely() {
+  const SLOT_MASK: u64 = (1u64 << 24) - 1;
+  let root = Context::new();
+  let timer = TimerService;
+
+  let sentinel = timer.after_in(&root, Duration::from_secs(3600), async {});
+
+  let child_slot = Arc::new(Mutex::new(None::<Context>));
+  let slot_ref = Arc::clone(&child_slot);
+  let child = root
+    .inject(cordis_core::Inject::default(), move |ctx| {
+      *slot_ref.lock().unwrap() = Some(ctx);
+      Ok(EffectOutput::None)
+    })
+    .unwrap();
+  child.await_active().await.unwrap();
+  let child_ctx = child_slot.lock().unwrap().clone().unwrap();
+
+  let h_child = timer.after_in(&child_ctx, Duration::from_millis(50), async {});
+  let recycled_slot = h_child.id() & SLOT_MASK;
+  child.dispose().await.unwrap();
+  assert!(h_child.is_cancelled());
+
+  let (tx, mut rx) = mpsc::unbounded_channel();
+  let h_long = timer.after_in(&root, Duration::from_millis(500), async move {
+    let _ = tx.send(());
+  });
+  assert_eq!(h_long.id() & SLOT_MASK, recycled_slot, "new timer must reuse cancel_fiber-evicted slab slot");
+
+  tokio::time::advance(Duration::from_millis(50)).await;
+  assert!(rx.try_recv().is_err(), "reused slot from cancel_fiber must not fire at 50ms");
+  tokio::time::advance(Duration::from_millis(449)).await;
+  assert!(rx.try_recv().is_err(), "reused slot from cancel_fiber must not fire before 500ms");
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut rx, "long timer on cancel_fiber reused slot").await;
+
+  sentinel.cancel();
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn heap_compaction_drops_colliding_stale_entries_on_reused_slot() {
+  const SLOT_MASK: u64 = (1u64 << 24) - 1;
+  let root = Context::new();
+  let timer = TimerService;
+
+  let sentinel = timer.after_in(&root, Duration::from_secs(3600), async {});
+
+  // Push > 64 stale 100ms entries onto the same recycled slab slot so driver compaction runs at t=10ms.
+  let mut reused_slot = None;
+  for _ in 0..100 {
+    let h = timer.after_in(&root, Duration::from_millis(100), async {});
+    let s = h.id() & SLOT_MASK;
+    if let Some(prev) = reused_slot {
+      assert_eq!(s, prev);
+    } else {
+      reused_slot = Some(s);
+    }
+    h.cancel();
+  }
+
+  let (tx, mut rx) = mpsc::unbounded_channel();
+  let h_live = timer.after_in(&root, Duration::from_millis(500), async move {
+    let _ = tx.send(());
+  });
+  assert_eq!(Some(h_live.id() & SLOT_MASK), reused_slot);
+
+  // Wake driver at t=10ms so compaction triggers while all 100 stale 100ms entries are still in the heap.
+  let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
+  let _wake = timer.after_in(&root, Duration::from_millis(10), async move {
+    let _ = wake_tx.send(());
+  });
+  tokio::time::advance(Duration::from_millis(10)).await;
+  recv_tick(&mut wake_rx, "compaction trigger timer").await;
+
+  // Advancing past 100ms must not fire h_live; it must fire only at 500ms.
+  tokio::time::advance(Duration::from_millis(90)).await;
+  assert!(rx.try_recv().is_err(), "compaction must have dropped stale 100ms entries on reused slot");
+  tokio::time::advance(Duration::from_millis(399)).await;
+  assert!(rx.try_recv().is_err(), "h_live must not fire before 500ms");
+  tokio::time::advance(Duration::from_millis(1)).await;
+  recv_tick(&mut rx, "live 500ms timer after heap compaction").await;
+
+  sentinel.cancel();
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn misfire_policies_every_delay_skip_burst_and_fire_once_now() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // Helper: schedule Every(100ms) where tick 1 sleeps 250ms (finishing at t=350ms, missing t=200ms and t=300ms).
+  let schedule_slow_first = |opts: JobOptions| {
+    let (tx, rx) = mpsc::unbounded_channel::<u64>();
+    let n = Arc::new(AtomicUsize::new(0));
+    let n_cl = Arc::clone(&n);
+    let h = timer
+      .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(100)), opts, move || {
+        let idx = n_cl.fetch_add(1, Ordering::SeqCst) + 1;
+        let tx = tx.clone();
+        async move {
+          let _ = tx.send(idx as u64);
+          if idx == 1 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+          }
+        }
+      })
+      .unwrap();
+    (h, rx)
+  };
+
+  // 1. Delay (explicit & default): finishes at t=350ms -> next tick at t=450ms (100ms after completion).
+  let (h_delay, mut rx_delay) = schedule_slow_first(JobOptions::new().with_misfire(MisfirePolicy::Delay));
+  assert_eq!(h_delay.misfire(), Some(MisfirePolicy::Delay));
+  assert_eq!(h_delay.run_timeout(), None);
+  assert_eq!(h_delay.jitter(), None);
+  tokio::time::advance(Duration::from_millis(100)).await;
+  assert_eq!(recv_tick(&mut rx_delay, "delay tick 1").await, 1);
+  tokio::time::advance(Duration::from_millis(250)).await;
+  yield_until(|| !h_delay.is_running(), "delay tick 1 finish").await;
+  tokio::time::advance(Duration::from_millis(99)).await;
+  assert!(rx_delay.try_recv().is_err());
+  tokio::time::advance(Duration::from_millis(1)).await;
+  assert_eq!(recv_tick(&mut rx_delay, "delay tick 2").await, 2);
+  h_delay.cancel();
+
+  // 2. Skip: finishes at t=350ms -> skips t=200ms & t=300ms, aligns to grid t=400ms (50ms later).
+  let (h_skip, mut rx_skip) = schedule_slow_first(JobOptions::new().with_misfire(MisfirePolicy::Skip));
+  assert_eq!(h_skip.misfire(), Some(MisfirePolicy::Skip));
+  tokio::time::advance(Duration::from_millis(100)).await;
+  assert_eq!(recv_tick(&mut rx_skip, "skip tick 1").await, 1);
+  tokio::time::advance(Duration::from_millis(250)).await;
+  yield_until(|| !h_skip.is_running(), "skip tick 1 finish").await;
+  tokio::time::advance(Duration::from_millis(49)).await;
+  assert!(rx_skip.try_recv().is_err());
+  tokio::time::advance(Duration::from_millis(1)).await;
+  assert_eq!(recv_tick(&mut rx_skip, "skip tick 2 aligned to grid").await, 2);
+  h_skip.cancel();
+
+  // 3. Burst: finishes at t=350ms -> catches up t=200ms & t=300ms immediately, then resumes on grid t=400ms.
+  let (h_burst, mut rx_burst) = schedule_slow_first(JobOptions::new().with_misfire(MisfirePolicy::Burst));
+  tokio::time::advance(Duration::from_millis(100)).await;
+  assert_eq!(recv_tick(&mut rx_burst, "burst tick 1").await, 1);
+  tokio::time::advance(Duration::from_millis(250)).await;
+  assert_eq!(recv_tick(&mut rx_burst, "burst catch-up tick 2").await, 2);
+  assert_eq!(recv_tick(&mut rx_burst, "burst catch-up tick 3").await, 3);
+  yield_until(|| !h_burst.is_running(), "burst catch-up settle").await;
+  assert!(rx_burst.try_recv().is_err(), "burst must not overshoot past caught-up grid");
+  tokio::time::advance(Duration::from_millis(49)).await;
+  assert!(rx_burst.try_recv().is_err());
+  tokio::time::advance(Duration::from_millis(1)).await;
+  assert_eq!(recv_tick(&mut rx_burst, "burst resumed grid tick 4").await, 4);
+  h_burst.cancel();
+
+  // 4. Burst respects max_runs during catch-up.
+  let (h_burst_cap, mut rx_burst_cap) = schedule_slow_first(JobOptions::new().with_misfire(MisfirePolicy::Burst).with_max_runs(2));
+  tokio::time::advance(Duration::from_millis(100)).await;
+  assert_eq!(recv_tick(&mut rx_burst_cap, "burst max_runs tick 1").await, 1);
+  tokio::time::advance(Duration::from_millis(250)).await;
+  assert_eq!(recv_tick(&mut rx_burst_cap, "burst max_runs tick 2").await, 2);
+  yield_until(|| !h_burst_cap.is_active(), "burst max_runs auto-finish").await;
+  assert!(rx_burst_cap.try_recv().is_err());
+  assert_eq!(h_burst_cap.runs(), 2);
+
+  // 5. FireOnceNow: finishes at t=350ms -> fires exactly ONE immediate catch-up tick, then next at t=450ms.
+  let (h_once, mut rx_once) = schedule_slow_first(JobOptions::new().with_misfire(MisfirePolicy::FireOnceNow));
+  tokio::time::advance(Duration::from_millis(100)).await;
+  assert_eq!(recv_tick(&mut rx_once, "fire_once_now tick 1").await, 1);
+  tokio::time::advance(Duration::from_millis(250)).await;
+  assert_eq!(recv_tick(&mut rx_once, "fire_once_now catch-up tick 2").await, 2);
+  yield_until(|| !h_once.is_running(), "fire_once_now catch-up settle").await;
+  assert!(rx_once.try_recv().is_err(), "fire_once_now must fire only one catch-up tick");
+  tokio::time::advance(Duration::from_millis(99)).await;
+  assert!(rx_once.try_recv().is_err());
+  tokio::time::advance(Duration::from_millis(1)).await;
+  assert_eq!(recv_tick(&mut rx_once, "fire_once_now resumed tick 3").await, 3);
+  h_once.cancel();
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn misfire_policies_cron_delay_skip_burst_and_fire_once_now() {
+  let root = Context::new();
+  let timer = TimerService;
+  let every_sec = CronSchedule::parse("* * * * * *").unwrap();
+
+  let schedule_slow_cron = |opts: JobOptions| {
+    let (tx, rx) = mpsc::unbounded_channel::<u64>();
+    let n = Arc::new(AtomicUsize::new(0));
+    let n_cl = Arc::clone(&n);
+    let h = timer
+      .schedule_in(&root, TimerSchedule::Cron(every_sec.clone()), opts, move || {
+        let idx = n_cl.fetch_add(1, Ordering::SeqCst) + 1;
+        let tx = tx.clone();
+        async move {
+          let _ = tx.send(idx as u64);
+          if idx == 1 {
+            // Sleep 3500ms, missing +1s, +2s, +3s cron boundaries.
+            tokio::time::sleep(Duration::from_millis(3500)).await;
+          }
+        }
+      })
+      .unwrap();
+    (h, rx)
+  };
+
+  // Helper to advance precisely to the first cron boundary.
+  let advance_to_first = |h: &TimerHandle| {
+    let first = h.next_run().expect("cron next_run");
+    let probe = timer.after_in(&root, Duration::ZERO, async {});
+    let now_ms = probe.next_run().unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
+    probe.cancel();
+    Duration::from_millis(first.saturating_sub(now_ms).max(1) as u64)
+  };
+
+  // 1. Skip (and Delay): skips +1s, +2s, +3s and fires next at +4s (500ms after completion).
+  for policy in [MisfirePolicy::Skip, MisfirePolicy::Delay] {
+    let (h, mut rx) = schedule_slow_cron(JobOptions::new().with_misfire(policy));
+    tokio::time::advance(advance_to_first(&h)).await;
+    assert_eq!(recv_tick(&mut rx, "cron skip/delay tick 1").await, 1);
+    tokio::time::advance(Duration::from_millis(3500)).await;
+    yield_until(|| !h.is_running(), "cron skip/delay tick 1 finish").await;
+    assert!(rx.try_recv().is_err());
+    tokio::time::advance(Duration::from_millis(499)).await;
+    assert!(rx.try_recv().is_err());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert_eq!(recv_tick(&mut rx, "cron skip/delay next boundary tick 2").await, 2);
+    h.cancel();
+  }
+
+  // 2. Burst: catches up all 3 missed ticks (+1s, +2s, +3s) immediately, then fires +4s 500ms later.
+  let (h_burst, mut rx_burst) = schedule_slow_cron(JobOptions::new().with_misfire(MisfirePolicy::Burst));
+  tokio::time::advance(advance_to_first(&h_burst)).await;
+  assert_eq!(recv_tick(&mut rx_burst, "cron burst tick 1").await, 1);
+  tokio::time::advance(Duration::from_millis(3500)).await;
+  assert_eq!(recv_tick(&mut rx_burst, "cron burst catch-up 2").await, 2);
+  assert_eq!(recv_tick(&mut rx_burst, "cron burst catch-up 3").await, 3);
+  assert_eq!(recv_tick(&mut rx_burst, "cron burst catch-up 4").await, 4);
+  yield_until(|| !h_burst.is_running(), "cron burst catch-up settle").await;
+  assert!(rx_burst.try_recv().is_err());
+  tokio::time::advance(Duration::from_millis(499)).await;
+  assert!(rx_burst.try_recv().is_err());
+  tokio::time::advance(Duration::from_millis(1)).await;
+  assert_eq!(recv_tick(&mut rx_burst, "cron burst resumed tick 5").await, 5);
+  h_burst.cancel();
+
+  // 3. FireOnceNow: fires ONE immediate catch-up tick at +3500ms, then resumes at +4s (500ms later).
+  let (h_once, mut rx_once) = schedule_slow_cron(JobOptions::new().with_misfire(MisfirePolicy::FireOnceNow));
+  tokio::time::advance(advance_to_first(&h_once)).await;
+  assert_eq!(recv_tick(&mut rx_once, "cron fire_once_now tick 1").await, 1);
+  tokio::time::advance(Duration::from_millis(3500)).await;
+  assert_eq!(recv_tick(&mut rx_once, "cron fire_once_now catch-up 2").await, 2);
+  yield_until(|| !h_once.is_running(), "cron fire_once_now settle").await;
+  assert!(rx_once.try_recv().is_err(), "cron FireOnceNow must fire only one catch-up tick");
+  tokio::time::advance(Duration::from_millis(499)).await;
+  assert!(rx_once.try_recv().is_err());
+  tokio::time::advance(Duration::from_millis(1)).await;
+  assert_eq!(recv_tick(&mut rx_once, "cron fire_once_now resumed tick 3").await, 3);
+  h_once.cancel();
+
+  // 4. FireOnceNow respects end_at_ms when overdue and past end_at_ms.
+  let probe = timer.after_in(&root, Duration::ZERO, async {});
+  let now_ms = probe.next_run().unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
+  probe.cancel();
+  let end_ms = ((now_ms / 1_000) + 2) * 1_000;
+  let (h_end, mut rx_end) = schedule_slow_cron(JobOptions::new().with_misfire(MisfirePolicy::FireOnceNow).with_end_at_ms(end_ms));
+  tokio::time::advance(advance_to_first(&h_end)).await;
+  assert_eq!(recv_tick(&mut rx_end, "cron end_at tick 1").await, 1);
+  tokio::time::advance(Duration::from_millis(3500)).await;
+  yield_until(|| !h_end.is_active(), "cron end_at eviction").await;
+  assert!(rx_end.try_recv().is_err());
+  assert_eq!(h_end.runs(), 1);
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn run_timeout_validation_and_recovery_for_every_cron_and_after() {
+  struct DropFlag(Arc<AtomicBool>);
+  impl Drop for DropFlag {
+    fn drop(&mut self) {
+      self.0.store(true, Ordering::SeqCst);
+    }
+  }
+
+  let root = Context::new();
+  let timer = TimerService;
+
+  // 1. Zero-duration run_timeout is rejected consistently.
+  let err = timer.schedule_in(&root, TimerSchedule::After(Duration::from_millis(10)), JobOptions::new().with_run_timeout(Duration::ZERO), || async {}).unwrap_err();
+  assert_eq!(err, ScheduleError::InvalidTimeout);
+  assert!(!err.to_string().is_empty());
+
+  let (err_tx, mut err_rx) = mpsc::unbounded_channel::<CoreError>();
+  let _err_sub = root
+    .on_error(move |rep| {
+      let _ = err_tx.send(rep.error.clone());
+      Ok(())
+    })
+    .unwrap();
+
+  // 2. Every: hung callback times out, drops future, reports CoreError::Timeout, and resumes next tick.
+  let every_dropped = Arc::new(AtomicBool::new(false));
+  let every_calls = Arc::new(AtomicUsize::new(0));
+  let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<usize>();
+  let (ed, ec) = (Arc::clone(&every_dropped), Arc::clone(&every_calls));
+  let h_every = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(100)), JobOptions::new().with_name("hung-every").with_run_timeout(Duration::from_millis(30)), move || {
+      let n = ec.fetch_add(1, Ordering::SeqCst) + 1;
+      let ed = Arc::clone(&ed);
+      let tx = ev_tx.clone();
+      async move {
+        let _ = tx.send(n);
+        if n == 1 {
+          let _flag = DropFlag(ed);
+          std::future::pending::<()>().await;
+        }
+      }
+    })
+    .unwrap();
+  assert_eq!(h_every.run_timeout(), Some(Duration::from_millis(30)));
+
+  tokio::time::advance(Duration::from_millis(100)).await;
+  assert_eq!(recv_tick(&mut ev_rx, "every tick 1 start").await, 1);
+  assert!(h_every.is_running());
+
+  tokio::time::advance(Duration::from_millis(30)).await;
+  let timeout_err = recv_tick(&mut err_rx, "every timeout error").await;
+  assert_eq!(timeout_err, CoreError::Timeout { component: Some("hung-every".into()), phase: "timer every".into(), timeout_ms: Some(30) });
+  yield_until(|| !h_every.is_running(), "every timeout clear FLAG_RUNNING").await;
+  assert!(every_dropped.load(Ordering::SeqCst), "timed-out Every future must be dropped");
+  assert!(h_every.is_active());
+
+  // Next tick fires 100ms after timeout completion (Delay default).
+  tokio::time::advance(Duration::from_millis(100)).await;
+  assert_eq!(recv_tick(&mut ev_rx, "every tick 2 recovery").await, 2);
+  h_every.cancel();
+
+  // 3. Cron: hung callback times out, drops future, reports CoreError::Timeout, and fires next boundary.
+  let cron_dropped = Arc::new(AtomicBool::new(false));
+  let cron_calls = Arc::new(AtomicUsize::new(0));
+  let (cr_tx, mut cr_rx) = mpsc::unbounded_channel::<usize>();
+  let (cd, cc) = (Arc::clone(&cron_dropped), Arc::clone(&cron_calls));
+  let h_cron = timer
+    .schedule_in(&root, TimerSchedule::Cron(CronSchedule::parse("* * * * * *").unwrap()), JobOptions::new().with_name("hung-cron").with_run_timeout(Duration::from_millis(50)), move || {
+      let n = cc.fetch_add(1, Ordering::SeqCst) + 1;
+      let cd = Arc::clone(&cd);
+      let tx = cr_tx.clone();
+      async move {
+        let _ = tx.send(n);
+        if n == 1 {
+          let _flag = DropFlag(cd);
+          std::future::pending::<()>().await;
+        }
+      }
+    })
+    .unwrap();
+
+  let first = h_cron.next_run().expect("cron next_run");
+  let probe = timer.after_in(&root, Duration::ZERO, async {});
+  let now_ms = probe.next_run().unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
+  probe.cancel();
+  tokio::time::advance(Duration::from_millis(first.saturating_sub(now_ms).max(1) as u64)).await;
+  assert_eq!(recv_tick(&mut cr_rx, "cron tick 1 start").await, 1);
+
+  tokio::time::advance(Duration::from_millis(50)).await;
+  let cron_err = recv_tick(&mut err_rx, "cron timeout error").await;
+  assert_eq!(cron_err, CoreError::Timeout { component: Some("hung-cron".into()), phase: "timer cron".into(), timeout_ms: Some(50) });
+  yield_until(|| !h_cron.is_running(), "cron timeout clear FLAG_RUNNING").await;
+  assert!(cron_dropped.load(Ordering::SeqCst), "timed-out Cron future must be dropped");
+  assert!(h_cron.is_active());
+
+  tokio::time::advance(Duration::from_millis(950)).await;
+  assert_eq!(recv_tick(&mut cr_rx, "cron tick 2 recovery").await, 2);
+  h_cron.cancel();
+
+  // 4. After: hung callback times out, drops future, reports CoreError::Timeout, and evicts cleanly.
+  let after_dropped = Arc::new(AtomicBool::new(false));
+  let ad = Arc::clone(&after_dropped);
+  let (af_tx, mut af_rx) = mpsc::unbounded_channel::<()>();
+  let h_after = timer
+    .schedule_in(&root, TimerSchedule::After(Duration::from_millis(20)), JobOptions::new().with_name("hung-after").with_run_timeout(Duration::from_millis(30)), move || {
+      let ad = Arc::clone(&ad);
+      let tx = af_tx.clone();
+      async move {
+        let _ = tx.send(());
+        let _flag = DropFlag(ad);
+        std::future::pending::<()>().await;
+      }
+    })
+    .unwrap();
+
+  tokio::time::advance(Duration::from_millis(20)).await;
+  recv_tick(&mut af_rx, "after tick start").await;
+  assert!(h_after.is_running());
+
+  tokio::time::advance(Duration::from_millis(30)).await;
+  let after_err = recv_tick(&mut err_rx, "after timeout error").await;
+  assert_eq!(after_err, CoreError::Timeout { component: Some("hung-after".into()), phase: "timer after".into(), timeout_ms: Some(30) });
+  yield_until(|| !h_after.is_active() && !h_after.is_running(), "after timeout eviction").await;
+  assert!(after_dropped.load(Ordering::SeqCst), "timed-out After future must be dropped");
+  assert!(timer.job(h_after.id()).is_none());
+  assert!(!timer.has_job("hung-after"));
+  assert_eq!(timer.active_count(), 0);
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn jitter_is_bounded_distinct_across_jobs_and_drift_free() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  // 1. 16 identical-period jobs with jitter(40ms) fire within [100ms, 140ms] at distinct instants.
+  let base = tokio::time::Instant::now();
+  let (tx, mut rx) = mpsc::unbounded_channel::<(usize, Duration)>();
+  let mut handles = Vec::new();
+  for i in 0..16usize {
+    let tx = tx.clone();
+    let h = timer
+      .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(100)), JobOptions::new().with_jitter(Duration::from_millis(40)), move || {
+        let tx = tx.clone();
+        async move {
+          let _ = tx.send((i, tokio::time::Instant::now().saturating_duration_since(base)));
+        }
+      })
+      .unwrap();
+    assert_eq!(h.jitter(), Some(Duration::from_millis(40)));
+    handles.push(h);
+  }
+
+  let mut first_fires = vec![None; 16];
+  for _ in 0..150 {
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    while let Ok((i, elapsed)) = rx.try_recv() {
+      if first_fires[i].is_none() {
+        first_fires[i] = Some(elapsed);
+      }
+    }
+    if first_fires.iter().all(Option::is_some) {
+      break;
+    }
+  }
+  let mut distinct = std::collections::BTreeSet::new();
+  for (i, fired_at) in first_fires.into_iter().enumerate() {
+    let d = fired_at.unwrap_or_else(|| panic!("job {i} did not fire within jitter window"));
+    assert!(d >= Duration::from_millis(100) && d <= Duration::from_millis(140), "job {i} fired outside [100ms, 140ms]: {d:?}");
+    distinct.insert(d);
+  }
+  assert!(distinct.len() > 1, "jittered jobs should produce distinct wakeups, got {distinct:?}");
+  for h in handles {
+    h.cancel();
+  }
+
+  // 2. Multi-tick drift-free check: 10 ticks of Every(100ms) + jitter(40ms) stay anchored to k*100ms + [0, 40ms].
+  let drift_base = tokio::time::Instant::now();
+  let (dtx, mut drx) = mpsc::unbounded_channel::<Duration>();
+  let h_drift = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(100)), JobOptions::new().with_jitter(Duration::from_millis(40)).with_max_runs(10), move || {
+      let tx = dtx.clone();
+      async move {
+        let _ = tx.send(tokio::time::Instant::now().saturating_duration_since(drift_base));
+      }
+    })
+    .unwrap();
+
+  let mut tick_times = Vec::with_capacity(10);
+  for _ in 0..1100 {
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    while let Ok(elapsed) = drx.try_recv() {
+      tick_times.push(elapsed);
+    }
+    if tick_times.len() == 10 {
+      break;
+    }
+  }
+  assert_eq!(tick_times.len(), 10);
+  for (idx, &elapsed) in tick_times.iter().enumerate() {
+    let k = (idx as u64) + 1;
+    let lo = Duration::from_millis(k * 100);
+    let hi = Duration::from_millis(k * 100 + 40);
+    assert!(elapsed >= lo && elapsed <= hi, "tick {k} drifted outside [{lo:?}, {hi:?}]: {elapsed:?}");
+  }
+  yield_until(|| !h_drift.is_active(), "drift test max_runs finish").await;
 
   root.fiber().dispose().await.unwrap();
 }

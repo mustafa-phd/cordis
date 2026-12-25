@@ -7,4 +7,4 @@ mod service;
 
 pub use cron::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
 #[cfg(not(target_arch = "wasm32"))]
-pub use service::{JobOptions, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
+pub use service::{JobOptions, MisfirePolicy, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
