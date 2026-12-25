@@ -136,15 +136,22 @@ pub enum PathInput {
   Url(Url),
   Path(String),
   Segments(Vec<String>),
+  InvalidOsPath(PathBuf),
+}
+fn path_input_from_os(p: &Path) -> PathInput {
+  match p.to_str() {
+    Some(s) => PathInput::Path(s.to_owned()),
+    None => PathInput::InvalidOsPath(p.to_path_buf()),
+  }
 }
 impl_from!(PathInput =>
   Url: |u| Self::Url(u),
   &Url: |u| Self::Url(u.clone()),
   String: |p| Self::Path(p),
   &str: |p| Self::Path(p.to_owned()),
-  &Path: |p| Self::Path(p.to_string_lossy().into_owned()),
-  PathBuf: |p| Self::Path(p.to_string_lossy().into_owned()),
-  &PathBuf: |p| Self::Path(p.to_string_lossy().into_owned()),
+  &Path: |p| path_input_from_os(p),
+  PathBuf: |p| match p.into_os_string().into_string() { Ok(s) => Self::Path(s), Err(os) => Self::InvalidOsPath(PathBuf::from(os)) },
+  &PathBuf: |p| path_input_from_os(p),
   Vec<String>: |s| Self::Segments(s),
   &[&str]: |s| Self::Segments(s.iter().map(|v| (*v).to_owned()).collect()),
 );
@@ -372,6 +379,7 @@ fn is_simple_rel_path(s: &str, base: &Url) -> bool {
 pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<Url> {
   let (input, bad) = (path.into(), |m: &str, inp: &PathInput| FsError::invalid_path(None, format!("{m}: {inp:?}")));
   match &input {
+    PathInput::InvalidOsPath(p) => Err(FsError::invalid_path(None, format!("non-UTF-8 OS path: {p:?}"))),
     PathInput::Url(u) => Ok(u.clone()),
     PathInput::Path(s) if is_url(s) => Url::parse(s).map_err(|e| FsError::invalid_path(None, format!("invalid URL {s:?}")).with_cause(e)),
     _ => {
@@ -454,7 +462,7 @@ pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<
           reference.push_str("./");
           write_segments(ns.iter().map(String::as_str), &dir, &mut reference);
         }
-        PathInput::Url(_) => unreachable!(),
+        PathInput::Url(_) | PathInput::InvalidOsPath(_) => unreachable!(),
       }
       dir.join(&reference).map_err(|e| bad("join failed", &input).with_cause(e))
     }

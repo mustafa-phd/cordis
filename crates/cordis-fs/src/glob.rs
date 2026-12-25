@@ -27,7 +27,10 @@ fn has_path_segment(path: &str, seg: &str) -> bool {
     if (idx == 0 || pb[idx - 1] == b'/') && (end == pb.len() || pb[end] == b'/') {
       return true;
     }
-    start = idx + 1;
+    let Some(off) = pb[end..].iter().position(|&b| b == b'/') else {
+      return false;
+    };
+    start = end + off + 1;
   }
   false
 }

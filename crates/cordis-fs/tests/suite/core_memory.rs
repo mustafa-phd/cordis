@@ -1494,3 +1494,16 @@ async fn walk_contents_first_ordering_filters_limits_glob_and_symlinks() {
   assert!(fpos("ext_link/nested/leaf.txt") < fpos("ext_link/nested"));
   assert!(fpos("ext_link/nested") < fpos("ext_link"));
 }
+
+#[test]
+fn glob_matcher_multibyte_utf8_any_depth_dir_no_panic() {
+  for (pattern, seg) in [("**/é/**", "é"), ("**/日本語/**", "日本語"), ("**/🚀/**", "🚀")] {
+    let m = GlobMatcher::try_new([pattern]).unwrap();
+    for matching in [seg.to_string(), format!("{seg}/file.txt"), format!("a/{seg}/b.txt"), format!("a/b/{seg}"), format!("pre{seg}/{seg}/x"), format!("{seg}suf/{seg}")] {
+      assert!(m.is_match(&matching), "expected {pattern} to match {matching:?}");
+    }
+    for non_matching in [format!("pre{seg}/x"), format!("{seg}suf/x"), format!("pre{seg}suf/x"), format!("{seg}{seg}"), format!("a/pre{seg}/b/{seg}suf/c"), "a/b/c".to_string()] {
+      assert!(!m.is_match(&non_matching), "expected {pattern} not to match {non_matching:?}");
+    }
+  }
+}

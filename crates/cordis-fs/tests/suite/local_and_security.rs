@@ -2066,3 +2066,132 @@ async fn local_walk_contents_first_and_follow_symlinks() {
     assert!(fpos("ext_link/inner") < fpos("ext_link"));
   }
 }
+
+#[tokio::test]
+async fn local_fs_virtual_procfs_and_growing_file_reads() {
+  use cordis_fs::{FsProvider, OpContext, ReadOptions};
+  use std::io::Write;
+
+  let fs = local_fs();
+  let dir = TestDir::new("local-eof-reads");
+
+  // Empty regular file returns empty bytes.
+  dir.write("empty.bin", []);
+  assert!(fs.read_bytes(dir.url("empty.bin")).await.unwrap().is_empty());
+
+  // Growing file: open stream when file is 300 KiB (> CHUNK), then append 100 KiB before draining.
+  let initial = vec![b'A'; 300 * 1024];
+  let appended = vec![b'B'; 100 * 1024];
+  let grow_path = dir.write("growing.bin", &initial);
+  let grow_url = dir.url("growing.bin");
+
+  let provider = LocalFs::new();
+  let rd = provider.read(grow_url.clone(), ReadOptions::default(), &OpContext::unconfined()).await.unwrap();
+  {
+    let mut f = std::fs::OpenOptions::new().append(true).open(&grow_path).unwrap();
+    f.write_all(&appended).unwrap();
+    f.flush().unwrap();
+  }
+  let mut collected = Vec::new();
+  let mut stream = rd.stream;
+  while let Some(chunk) = stream.try_next().await.unwrap() {
+    collected.extend_from_slice(&chunk);
+  }
+  let mut expected = initial;
+  expected.extend_from_slice(&appended);
+  assert_eq!(collected.len(), expected.len());
+  assert_eq!(collected, expected);
+
+  // Explicit range reads: end <= start returns empty; end > len reads to EOF.
+  let slice_url = dir.url("range.txt");
+  dir.write("range.txt", b"0123456789");
+  let fref = fs.file(&slice_url).unwrap();
+  assert!(fref.slice(Some(5), Some(5)).bytes().await.unwrap().is_empty());
+  assert!(fref.slice(Some(8), Some(3)).bytes().await.unwrap().is_empty());
+  assert_eq!(fref.slice(Some(2), Some(6)).bytes().await.unwrap(), b"2345");
+  assert_eq!(fref.slice(Some(6), Some(999)).bytes().await.unwrap(), b"6789");
+
+  #[cfg(target_os = "linux")]
+  {
+    let comm_path = Path::new("/proc/self/comm");
+    if let Ok(std_comm) = std::fs::read(comm_path) {
+      let comm_url = url::Url::from_file_path(comm_path).unwrap();
+      assert_eq!(fs.read_bytes(&comm_url).await.unwrap(), std_comm);
+      let streamed = fs.file(&comm_url).unwrap().bytes().await.unwrap();
+      assert_eq!(streamed, std_comm);
+      assert!(!std_comm.is_empty());
+      let prefix_end = std_comm.len().min(3) as i64;
+      assert_eq!(fs.file(&comm_url).unwrap().slice(Some(0), Some(prefix_end)).bytes().await.unwrap(), &std_comm[..prefix_end as usize]);
+      assert!(fs.file(&comm_url).unwrap().slice(Some(prefix_end), Some(prefix_end)).bytes().await.unwrap().is_empty());
+    }
+
+    let status_path = Path::new("/proc/self/status");
+    if let Ok(std_status) = std::fs::read(status_path) {
+      assert!(!std_status.is_empty());
+      let status_url = url::Url::from_file_path(status_path).unwrap();
+      let rb = fs.read_bytes(&status_url).await.unwrap();
+      let st = fs.file(&status_url).unwrap().bytes().await.unwrap();
+      assert!(rb.starts_with(b"Name:\t"), "expected procfs status header, got {:?}", String::from_utf8_lossy(&rb));
+      assert!(st.starts_with(b"Name:\t"), "expected streamed procfs status header");
+    }
+  }
+}
+
+#[cfg(unix)]
+#[test]
+fn path_input_rejects_non_utf8_os_paths_without_aliasing() {
+  use cordis_fs::resolve_path;
+  use std::ffi::OsStr;
+  use std::os::unix::ffi::OsStrExt;
+  use std::path::PathBuf;
+
+  let base = url::Url::parse("file:///workspace/").unwrap();
+  let fs = Fs::with_base_url(&base).unwrap();
+
+  let bad_a = PathBuf::from(OsStr::from_bytes(b"file_\x80.txt"));
+  let bad_b = PathBuf::from(OsStr::from_bytes(b"file_\xff.txt"));
+
+  for p in [&bad_a, &bad_b] {
+    assert_eq!(resolve_path(p.as_path(), None).unwrap_err().code, FsErrorCode::InvalidPath);
+    assert_eq!(resolve_path(p.as_path(), Some(&base)).unwrap_err().code, FsErrorCode::InvalidPath);
+    assert_eq!(resolve_path(p.clone(), None).unwrap_err().code, FsErrorCode::InvalidPath);
+    assert_eq!(resolve_path(p.clone(), Some(&base)).unwrap_err().code, FsErrorCode::InvalidPath);
+    assert_eq!(resolve_path(p, None).unwrap_err().code, FsErrorCode::InvalidPath);
+    assert_eq!(resolve_path(p, Some(&base)).unwrap_err().code, FsErrorCode::InvalidPath);
+    assert_eq!(fs.resolve(p.as_path()).unwrap_err().code, FsErrorCode::InvalidPath);
+    assert_eq!(fs.resolve(p.clone()).unwrap_err().code, FsErrorCode::InvalidPath);
+    assert_eq!(fs.resolve(p).unwrap_err().code, FsErrorCode::InvalidPath);
+  }
+
+  let valid = PathBuf::from("dir/valid_file.txt");
+  let expected = resolve_path("dir/valid_file.txt", Some(&base)).unwrap();
+  assert_eq!(resolve_path(valid.as_path(), Some(&base)).unwrap(), expected);
+  assert_eq!(resolve_path(valid.clone(), Some(&base)).unwrap(), expected);
+  assert_eq!(resolve_path(&valid, Some(&base)).unwrap(), expected);
+  assert_eq!(fs.resolve(&valid).unwrap(), expected);
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn resolve_and_stat_batch_enforces_policy_on_non_local_file_provider() {
+  use cordis_fs::MemoryFs;
+
+  let fs = Fs::new();
+  std::mem::forget(fs.mount("file:", Arc::new(MemoryFs::new())).expect("mount memory on file:"));
+
+  let ok_url = url::Url::parse("file:///allowed/ok.txt").unwrap();
+  let escape_url = url::Url::parse("file:///allowed/dangling_escape").unwrap();
+  fs.mkdir_all("file:///allowed/").await.unwrap();
+  fs.write_file(&ok_url, "hello").await.unwrap();
+  fs.symlink("/outside/nonexistent.txt", &escape_url).await.unwrap();
+
+  let confined = fs.with_intercept(FsIntercept::allow("file:///allowed/", FsPermissionSet::READ)).unwrap();
+
+  let single_err = confined.resolve_and_stat(&escape_url).await.unwrap_err();
+  assert_eq!(single_err.code, FsErrorCode::InterceptDenied);
+
+  let batch = confined.resolve_and_stat_batch(&[ok_url.clone(), escape_url.clone()], StatOptions::default()).await.unwrap();
+  assert_eq!(batch.len(), 2);
+  assert_eq!(batch[0].as_ref().unwrap().url, ok_url);
+  assert_eq!(batch[1].as_ref().unwrap_err().code, FsErrorCode::InterceptDenied);
+}
