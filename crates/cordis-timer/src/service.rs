@@ -421,7 +421,8 @@ impl SchedulerInner {
       if let Some(j) = self.jobs.get(&job_id) {
         j.state.mark_finished();
       }
-      (None, false, self.evict_job(job_id))
+      let sub = self.evict_job(job_id);
+      (None, self.active_driver.is_some() && self.jobs.is_empty(), sub)
     }
   }
 }
